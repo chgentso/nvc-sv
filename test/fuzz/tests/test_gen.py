@@ -53,7 +53,7 @@ class TestGen(unittest.TestCase):
 
     def test_unknown_tier(self):
         with self.assertRaises(ValueError):
-            gen.generate(0, tier="S1")
+            gen.generate(0, tier="S9")
 
 
 if __name__ == "__main__":
