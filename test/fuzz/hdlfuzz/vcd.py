@@ -92,23 +92,50 @@ class Vcd:
         self.events = {}                      # name -> [(time, value)]
         self.dup_ids = 0
         self.end_time = 0                     # last #time marker in the file
+        self.scale = 1                        # file time unit in fs
 
     def names(self):
         return self.events.keys()
 
 
+_UNITS = {"fs": 1, "ps": 10**3, "ns": 10**6, "us": 10**9, "ms": 10**12,
+          "s": 10**15}
+_RANGE = re.compile(r"\[\d+:\d+\]$")
+
+
+def _timescale(text):
+    m = re.search(r"(\d+)\s*(fs|ps|ns|us|ms|s)\b", text)
+    return int(m.group(1)) * _UNITS[m.group(2)] if m else 1
+
+
 def parse(path):
+    """Times are in fs whatever the file's $timescale; a vector range at
+    the end of a name (nvc writes "v[7:0]", others a separate token) is
+    dropped, so the same signal has the same name in every tool."""
     vcd = Vcd()
     codes = defaultdict(list)                 # id code -> [names]
     scope = []
     t = 0
     hdr = True
+    ts_text = None
     with open(path, "r", errors="replace") as f:
         for raw in f:
             s = raw.strip()
             if not s:
                 continue
             if hdr:
+                if ts_text is not None:
+                    ts_text += " " + s
+                    if "$end" in s:
+                        vcd.scale = _timescale(ts_text)
+                        ts_text = None
+                    continue
+                if s.startswith("$timescale"):
+                    ts_text = s
+                    if "$end" in s:
+                        vcd.scale = _timescale(s)
+                        ts_text = None
+                    continue
                 if s.startswith("$scope"):
                     p = s.split()
                     scope.append(p[2] if len(p) > 2 else "")
@@ -119,7 +146,7 @@ def parse(path):
                     p = s.split()
                     # $var type width code name [range] $end
                     if len(p) >= 6:
-                        name = ".".join(scope + [p[4]]).lower()
+                        name = ".".join(scope + [_RANGE.sub("", p[4])]).lower()
                         if p[4].lower() in ("[", "]"):
                             continue
                         if name in vcd.events:
@@ -133,7 +160,7 @@ def parse(path):
             c = s[0]
             if c == "#":
                 try:
-                    t = int(s[1:])
+                    t = int(s[1:]) * vcd.scale
                     vcd.end_time = max(vcd.end_time, t)
                 except ValueError:
                     pass
@@ -182,3 +209,15 @@ def final_series(events, reduce=False):
 def cut_before(events_by_name, t):
     """The same map with every change at time t or later removed."""
     return {n: [e for e in ev if e[0] < t] for n, ev in events_by_name.items()}
+
+
+def from_time(events_by_name, t):
+    """The same map starting at time t: the changes before t are replaced
+    by the value they leave, stamped t (what happens before t is not
+    compared, its end state is)."""
+    out = {}
+    for n, ev in events_by_name.items():
+        before = [e for e in ev if e[0] < t]
+        out[n] = ([(t, before[-1][1])] if before else []) + \
+            [e for e in ev if e[0] >= t]
+    return out

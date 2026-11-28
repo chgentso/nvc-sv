@@ -69,6 +69,20 @@ def parse_seeds(s):
     return range(int(a), int(b or a) + 1)
 
 
+def find_tool(spec, name):
+    """--icarus/--verilator value: a path, 'none', or 'auto' (PATH, then
+    $OSS_CAD_SUITE/bin)."""
+    if spec == "none" or not spec:
+        return None
+    if spec != "auto":
+        return spec
+    p = shutil.which(name)
+    oss = os.environ.get("OSS_CAD_SUITE")
+    if p is None and oss and os.path.exists(os.path.join(oss, "bin", name)):
+        p = os.path.join(oss, "bin", name)
+    return p
+
+
 def make_tools(args, cache_root):
     b = run.Build(args.build, args.label)
     tools = run.Tools(b, cache_root=cache_root, timeout=args.timeout,
@@ -77,6 +91,9 @@ def make_tools(args, cache_root):
     if g == "auto":
         g = shutil.which("ghdl")
     tools.ghdl = g if g and g != "none" else None
+    tools.iverilog = find_tool(args.icarus, "iverilog")
+    tools.verilator = find_tool(args.verilator, "verilator")
+    tools.verilator_every = args.verilator_every
     run.probe_build(b, run.worker_env(tools))
     return tools
 
@@ -85,7 +102,16 @@ def add_common(ap):
     ap.add_argument("--build", required=True, help="nvc build directory")
     ap.add_argument("--label", default="nvc")
     ap.add_argument("--ghdl", default="auto", help="ghdl binary, auto or none")
-    ap.add_argument("--configs", default=",".join(run.DEFAULT_CONFIGS))
+    ap.add_argument("--configs", default=None,
+                    help="comma list; default: %s (VHDL), %s (SV)" % (
+                        ",".join(run.DEFAULT_CONFIGS),
+                        ",".join(run.DEFAULT_CONFIGS_SV)))
+    ap.add_argument("--icarus", default="auto",
+                    help="iverilog binary, auto or none (SV cases)")
+    ap.add_argument("--verilator", default="auto",
+                    help="verilator binary, auto or none (clean SV cases)")
+    ap.add_argument("--verilator-every", type=int, default=3,
+                    help="run Verilator on 1 in N clean SV cases")
     ap.add_argument("--timeout", type=int, default=run.TOOL_TIMEOUT)
     ap.add_argument("--nvc-run-arg", action="append", metavar="ARG",
                     help="extra argument of every nvc run step (triage, "
@@ -97,7 +123,7 @@ def add_common(ap):
 def cmd_run(args):
     work = os.path.abspath(args.work)
     tools = make_tools(args, os.path.join(work, "cache"))
-    names = args.configs.split(",")
+    names = args.configs.split(",") if args.configs else None
     status = 0
     for d in find_cases(args.cases):
         case = caseio.load_case(d)
@@ -109,7 +135,8 @@ def cmd_run(args):
             with open(os.path.join(ld, k + ".log"), "w") as f:
                 f.write("outcome=%s stage=%s rc=%d\n%s" % (
                     r.outcome, r.stage, r.rc, r.text))
-        v = compare.compare_case(results, report_stable=args.report_stable)
+        v = compare.compare_case(results, report_stable=args.report_stable,
+                                 meta=dict(case.meta, lang=case.lang))
         print("%s: %s" % (case.name, " ".join(
             "%s=%s" % (k, r.outcome) for k, r in results.items())))
         for n in v.notes:
@@ -137,9 +164,13 @@ def cmd_campaign(args):
 
     def wargs(i, n):
         a = ["--build", args.build, "--label", args.label, "--ghdl",
-             args.ghdl, "--configs", args.configs, "--out", out,
+             args.ghdl, "--out", out, "--icarus", args.icarus,
+             "--verilator", args.verilator, "--verilator-every",
+             str(args.verilator_every),
              "--timeout", str(args.timeout), "--shard", "%d/%d" % (i, n),
              "--tier", args.tier]
+        if args.configs:
+            a += ["--configs", args.configs]
         if args.report_stable:
             a.append("--report-stable")
         for x in args.nvc_run_arg or ():
@@ -168,7 +199,7 @@ def cmd_worker(args):
     i, n = map(int, args.shard.split("/"))
     wdir = os.path.join(out, "work", "w%d" % i)
     tools = make_tools(args, wdir)
-    names = args.configs.split(",")
+    names = args.configs.split(",") if args.configs else None
     if args.cases:
         paths = find_cases(args.cases)[i::n]
         items = ((os.path.basename(p), caseio.load_case(p)) for p in paths)
@@ -193,6 +224,22 @@ def cmd_buckets(args):
         print("%5d  %s  %s  [%s]" % (
             e["count"], s, ",".join(e["cases"]),
             " ".join("%s:%d" % kv for kv in e["configs"].items())))
+    return 0
+
+
+def cmd_probe(args):
+    from . import probe
+    work = os.path.abspath(args.work)
+    tools = make_tools(args, os.path.join(work, "cache"))
+    times = [int(x) for x in args.times.split(",")] if args.times else None
+    if args.isolate:
+        path, _, sig = args.isolate.rpartition(".")
+        for line in probe.isolate(tools, args.case, args.a, args.b, work,
+                                  path, sig, times[0] if times else 0):
+            print(line)
+        return 0
+    for line in probe.probe(tools, args.case, args.a, args.b, work, times):
+        print(line)
     return 0
 
 
@@ -221,6 +268,21 @@ def register(sub):
         else:
             p.add_argument("--shard", required=True)
         p.set_defaults(fn=fn)
+
+    p = sub.add_parser("probe", help="SV triage: first signals where two "
+                       "configurations differ")
+    add_common(p)
+    p.add_argument("case")
+    p.add_argument("--work", required=True)
+    p.add_argument("--a", default="ref")
+    p.add_argument("--b", default="icarus")
+    p.add_argument("--times", help="comma list of ns (default: every ns)")
+    p.add_argument("--isolate", metavar="PATH.SIGNAL",
+                   help="after a probe run: evaluate the combinational "
+                   "driver of the signal alone with the probed values at "
+                   "the first --times entry and show differing "
+                   "subexpressions")
+    p.set_defaults(fn=cmd_probe)
 
     p = sub.add_parser("buckets", help="summarise cases.jsonl of a campaign")
     p.add_argument("out")
