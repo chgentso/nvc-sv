@@ -3521,3 +3521,5 @@ vhdl_island_spec_mix1 shell
 vhdl_island_spec_reduce1 shell
 vhdl_island_spec_default1 shell
 vlog_island_pack3 shell
+vpi_island_mem1 verilog,vpi,gold,$NVC_ISLAND_MEM_RELEASE_MIN=4096
+vlog_island_memrel1 shell
