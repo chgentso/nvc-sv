@@ -1,7 +1,7 @@
 set -xe
 
 # Seeded actions of the late-observer probe (test/vpi/vpi_probe.c) on a design
-# with RTL islands in a hierarchy: 12 seeds of random reads, value-change
+# with RTL islands in a hierarchy: 2 seeds of random reads, value-change
 # callbacks registered and removed, and scans, at random times in the middle
 # of the run.  Every island mode must log what --rtl-islands=off logs for
 # every seed.
@@ -43,8 +43,8 @@ endmodule
 EOF
 
 export NVC_PROBE_DRIVE=0
-PROBE_SEEDS="1 2 3 4 5 6 7 8 9 10 11 12"
+PROBE_SEEDS="1 2"
 probe_modes vpi_probe top t.sv
 
-grep -q '^=== seed 12' ref.log
-test "$(grep -c '^P digest' ref.log)" = 12
+grep -q '^=== seed 2' ref.log
+test "$(grep -c '^P digest' ref.log)" = 2

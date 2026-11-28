@@ -3532,7 +3532,10 @@ vpi_probe_mem1 shell
 vpi_probe_t0_1 shell
 vhpi_probe_force1 shell
 vpi_probe_rand1 shell
+vpi_probe_rand2 shell
+vpi_probe_rand3 shell
 vhpi_probe_rand1 shell
+vhpi_probe_rand2 shell
 vpi_probe_force1 shell
 vpi_probe_late1 shell
 vlog_island_monitor_late1 shell
