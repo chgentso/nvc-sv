@@ -47,6 +47,11 @@ RULE_NODELTA = "x-reports-without-delta"
 RULE_CUT = "x-cut-at-early-end"
 RULE_IEEE = "x-ieee-warnings-apart"
 
+# Probe configurations (run.PROBE_CONFIGS): compared with their own
+# reference run, which has the same late-observer plug-in
+PROBE_REF = "pref"
+PROBE_NAMES = frozenset(("pref", "pdefault", "pnospec", "pnofast"))
+
 UNIT_FS = {"fs": 1, "ps": 10**3, "ns": 10**6, "us": 10**9, "ms": 10**12,
            "sec": 10**15, "s": 10**15}
 
@@ -420,7 +425,7 @@ def compare_case(results, ref="ref", levels=("L0", "L1", "L3"),
     (nvc configs: L0, L1; GHDL: L0, L2, L3)."""
     v = Verdict()
     r = results.get(ref)
-    if r is None:
+    if r is None and not (PROBE_NAMES & set(results)):
         v.notes.append("no reference result")
         return v
     # level 0 findings of single configs (class C: legal code must not
@@ -437,9 +442,17 @@ def compare_case(results, ref="ref", levels=("L0", "L1", "L3"),
         if name == ref or not res.available:
             continue
         if res.config == "ghdl":
-            _cross(v, r, res, levels)
+            if r is not None:
+                _cross(v, r, res, levels)
             continue
-        _nvc_pair(v, r, res, levels, report_stable)
+        # a probe configuration has its own reference run (same plug-in)
+        if name in PROBE_NAMES:
+            pref = results.get(PROBE_REF)
+            if name != PROBE_REF and pref is not None and pref.available:
+                _nvc_pair(v, pref, res, levels, report_stable)
+            continue
+        if r is not None:
+            _nvc_pair(v, r, res, levels, report_stable)
     _blame(v, results, ref)
     return v
 
@@ -476,7 +489,7 @@ def _nvc_pair(v, ref, res, levels, stable):
             v.info["%s.vcd_strict_equal" % res.config] = strict_eq
             if d:
                 v.diffs.append(d)
-        else:
+        elif res.config not in PROBE_NAMES:
             v.notes.append("%s: no waveform to compare" % res.config)
 
 
@@ -511,6 +524,8 @@ def _cross(v, ref, g, levels):
 
 def _blame(v, results, ref):
     """Majority rule: islands differ from ref; whom does GHDL side with?"""
+    if ref not in results:
+        return
     isl = [d for d in v.diffs if d.ref == ref and d.cfg != "ghdl"
            and d.level in ("L1", "L0")]
     g = results.get("ghdl")

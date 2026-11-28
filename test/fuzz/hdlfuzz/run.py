@@ -36,6 +36,7 @@ import shutil
 import signal
 import subprocess
 import time
+import zlib
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -77,6 +78,7 @@ class Config:
     run_env: Tuple[Tuple[str, str], ...] = ()
     waves: bool = True
     needs: Tuple[str, ...] = ()           # capabilities the build must have
+    probe: bool = False                   # run with the late-observer plug-in
 
     def elab_key(self):
         return (self.tool, self.elab_args, self.elab_env)
@@ -97,9 +99,61 @@ CONFIGS: Dict[str, Config] = {c.name: c for c in (
     Config("specA", elab_env=_SPEC,
            run_env=(("NVC_ISLAND_SPEC_FORCE", "A"),)),
     Config("ghdl", tool="ghdl"),
+    # The late-observer probe (test/vpi/vpi_probe.c, test/vhpi/vhpi_probe.c):
+    # the same island modes with a plug-in that reads, puts and attaches
+    # value-change callbacks at times taken from a per-case seed.  Waves are
+    # off (a wave dump makes every signal published, which is what the probe
+    # tests are about); each probe configuration is compared with "pref".
+    Config("pref", elab_args=("--rtl-islands=off",), waves=False,
+           needs=("rtl_islands", "probe"), probe=True),
+    Config("pdefault", waves=False, needs=("probe",), probe=True),
+    Config("pnospec", elab_env=(("NVC_ISLAND_SPEC", "0"),), waves=False,
+           needs=("probe",), probe=True),
+    Config("pnofast", run_args=("--no-island-fast",), waves=False,
+           needs=("no_island_fast", "probe"), probe=True),
 )}
 DEFAULT_CONFIGS = ("ref", "default", "nospec", "nofast", "spec", "specA",
                    "ghdl")
+PROBE_REF = "pref"
+PROBE_CONFIGS = ("pref", "pdefault", "pnospec", "pnofast")
+
+
+def expand_configs(names):
+    """Configuration names with the group name "probe" replaced by the probe
+    configurations."""
+    out = []
+    for n in names:
+        out.extend(PROBE_CONFIGS if n == "probe" else (n,))
+    return out
+
+
+def probe_plugin(build, case):
+    """Path of the plug-in that holds the probe for the language of the case
+    (vhpi_test or vpi_test, which select the probe by TEST_NAME), or None."""
+    name = "vhpi_test" if case.lang == "vhdl" else "vpi_test"
+    for ext in (".so", ".dll", ".dylib"):
+        path = os.path.join(build.lib, name + ext)
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def probe_env(case):
+    """Environment of the probe: the seed follows the case name, so a case
+    always sees the same actions.  HDLFUZZ_PROBE_DRIVE=1 lets the probe put
+    and force values as well (default: it only observes) and
+    HDLFUZZ_PROBE_COUNT sets the number of actions, HDLFUZZ_PROBE_STRICT=1
+    logs the delta cycles and keeps the order of the callbacks."""
+    seed = zlib.crc32(case.name.encode()) & 0xffffff
+    span = int(case.meta.get("end_time_ns", 200)) or 200
+    return {
+        "TEST_NAME": "vhpi_probe" if case.lang == "vhdl" else "vpi_probe",
+        "NVC_PROBE_SEED": str(seed),
+        "NVC_PROBE_COUNT": os.environ.get("HDLFUZZ_PROBE_COUNT", "40"),
+        "NVC_PROBE_SPAN": str(span),
+        "NVC_PROBE_DRIVE": os.environ.get("HDLFUZZ_PROBE_DRIVE", "0"),
+        "NVC_PROBE_STRICT": os.environ.get("HDLFUZZ_PROBE_STRICT", "0"),
+    }
 
 
 @dataclass
@@ -214,7 +268,10 @@ def probe_build(build: Build, tools_env=None):
                           tools_env or dict(os.environ), 30)
     build.caps = {"report_order": "--report-order" in text,
                   "rtl_islands": "--rtl-islands" in text,
-                  "no_island_fast": "--no-island-fast" in text}
+                  "no_island_fast": "--no-island-fast" in text,
+                  "probe": any(os.path.exists(os.path.join(build.lib, n + e))
+                               for n in ("vhpi_test", "vpi_test")
+                               for e in (".so", ".dll", ".dylib"))}
     _, vtext, _, _ = call([build.bin, "--version"], os.getcwd(),
                           tools_env or dict(os.environ), 30)
     build.version = (vtext.splitlines() or ["?"])[0]
@@ -267,12 +324,20 @@ def run_nvc(tools: Tools, case, cfg: Config, workdir, elab_done: dict,
     wave = os.path.join(workdir, "wave_%s.vcd" % cfg.name)
     cmd = _nvc_base(tools, case, edir) + ["-r"] + list(cfg.run_args) + \
         list(tools.nvc_run_args)
+    env = dict(base_env)
+    env.update(dict(cfg.run_env))
+    if cfg.probe:
+        plugin = probe_plugin(tools.build, case)
+        if plugin is None:
+            res.available, res.outcome = False, "unsupported"
+            res.text = "build lacks the probe plug-in for " + case.lang
+            return res
+        cmd.append("--load=" + plugin)
+        env.update(probe_env(case))
     cmd += ["--stop-time=" + case.stop_time, "--stop-delta=%d" % STOP_DELTA]
     if waves:
         cmd += ["--wave=" + wave, "--format=vcd", "--dump-arrays"]
     cmd += [case.top]
-    env = dict(base_env)
-    env.update(dict(cfg.run_env))
     rc, text, to, w = call(cmd, edir, env, tools.timeout)
     res.stage, res.rc, res.text, res.wall = "run", rc, text, w
     res.outcome = finished(case, classify(rc, text, to), text)

@@ -97,7 +97,7 @@ def add_common(ap):
 def cmd_run(args):
     work = os.path.abspath(args.work)
     tools = make_tools(args, os.path.join(work, "cache"))
-    names = args.configs.split(",")
+    names = run.expand_configs(args.configs.split(","))
     status = 0
     for d in find_cases(args.cases):
         case = caseio.load_case(d)
@@ -168,7 +168,7 @@ def cmd_worker(args):
     i, n = map(int, args.shard.split("/"))
     wdir = os.path.join(out, "work", "w%d" % i)
     tools = make_tools(args, wdir)
-    names = args.configs.split(",")
+    names = run.expand_configs(args.configs.split(","))
     if args.cases:
         paths = find_cases(args.cases)[i::n]
         items = ((os.path.basename(p), caseio.load_case(p)) for p in paths)
