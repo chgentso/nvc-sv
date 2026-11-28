@@ -33,6 +33,7 @@
 #include "rt/model.h"
 #include "rt/sva.h"
 #include "lib.h"
+#include "svsim/svsim-lower.h"
 #include "type.h"
 #include "vlog/vlog-defs.h"
 #include "vlog/vlog-island.h"
@@ -41024,13 +41025,16 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
       vlog_island_register_gen_scope(mc, qual, parent);
 
    vlog_island_lower_ctx_t *island_ctx = NULL;
+   vlog_svsim_ctx_t *svsim_ctx = NULL;
    if (islands_enabled && !is_gen_body) {
       const bool is_mixed =
          (tree_decls(trans) > 0 && tree_kind(tree_decl(trans, 0)) == T_HIER)
          ? (tree_ports(trans) > 0)
          : vlog_island_body_is_mixed(body);
-      island_ctx = vlog_island_lower_prepare(body, is_mixed,
-                                             mu, cover_counts);
+      svsim_ctx = vlog_svsim_prepare(body, qual, is_mixed, mu, cover_counts);
+      if (svsim_ctx == NULL)
+         island_ctx = vlog_island_lower_prepare(body, is_mixed,
+                                                mu, cover_counts);
    }
 
    const int nstmts = tree_stmts(trans);
@@ -41051,6 +41055,8 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
             break;   // Lowered as shared signal above
          if (island_ctx != NULL && hset_contains(island_ctx->fused_stmts, s))
             break;   // Lowered into combinational island function
+         if (vlog_svsim_owns(svsim_ctx, s))
+            break;   // Lowered into an svsim cone
          if (is_gen_body && islands_enabled
              && (vlog_kind(s) == V_ASSIGN || vlog_kind(s) == V_ALWAYS)
              && vlog_island_gen_stmt_fused(mc, qual, s))
@@ -41129,6 +41135,7 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
    }
 
    vlog_island_lower_emit_init(island_ctx, mu, self);
+   vlog_svsim_emit_init(svsim_ctx, mu, self);
    if (is_gen_body && islands_enabled && parent != NULL)
       vlog_island_emit_gen_local_attaches(mc, mu, body, qual, parent);
 
@@ -41161,6 +41168,8 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
                 && vlog_subkind(s) == V_GATE_ALIAS)
                break;
             if (island_ctx != NULL && hset_contains(island_ctx->fused_stmts, s))
+               break;
+            if (vlog_svsim_owns(svsim_ctx, s))
                break;
             if (is_gen_body && islands_enabled
                 && (vlog_kind(s) == V_ASSIGN || vlog_kind(s) == V_ALWAYS)
@@ -41204,6 +41213,8 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
 
    vlog_island_lower_emit_funcs(island_ctx, mc, body, qual);
    vlog_island_lower_free(island_ctx);
+   vlog_svsim_emit_funcs(svsim_ctx, mc, body, qual);
+   vlog_svsim_free(svsim_ctx);
 }
 
 static void vlog_lower_island_always(vlog_gen_t *g, vlog_node_t s)

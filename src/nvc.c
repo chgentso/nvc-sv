@@ -42,6 +42,7 @@
 #include "scan.h"
 #include "scandeps.h"
 #include "sdf/sdf-phase.h"
+#include "svsim/svsim-lower.h"
 #include "tcl/tcl-shell.h"
 #include "thread.h"
 #include "vhpi/vhpi-model.h"
@@ -226,6 +227,7 @@ enum {
    OPT_CLI_TWO_STATE,
    OPT_CLI_THREADS,
    OPT_CLI_REPORT_ORDER,
+   OPT_CLI_SV_ENGINE,
 };
 
 static void parse_rtl_islands_option(const char *arg)
@@ -239,6 +241,17 @@ static void parse_rtl_islands_option(const char *arg)
    else
       fatal("invalid $bold$--rtl-islands$$ option '%s' "
             "(expected off, module, or hier)", arg);
+}
+
+static void parse_sv_engine_option(const char *arg)
+{
+   if (strcasecmp(arg, "fast") == 0)
+      opt_set_int(OPT_SV_ENGINE, SV_ENGINE_FAST);
+   else if (strcasecmp(arg, "islands") == 0)
+      opt_set_int(OPT_SV_ENGINE, SV_ENGINE_ISLANDS);
+   else
+      fatal("invalid $bold$--sv-engine$$ option '%s' "
+            "(expected islands or fast)", arg);
 }
 
 static void parse_two_state_option(const char *arg)
@@ -953,6 +966,7 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       { "no-jit-cache",    no_argument,       0, OPT_CLI_NO_JIT_CACHE },
       { "jit-cache-dir",   required_argument, 0, OPT_CLI_JIT_CACHE_DIR },
       { "rtl-islands",     optional_argument, 0, OPT_CLI_RTL_ISLANDS },
+      { "sv-engine",       required_argument, 0, OPT_CLI_SV_ENGINE },
       { "dump-islands",    no_argument,       0, OPT_CLI_DUMP_ISLANDS },
       { "2state",          optional_argument, 0, OPT_CLI_TWO_STATE },
       { "island-spec",     no_argument,       0, OPT_CLI_ISLAND_SPEC },
@@ -1041,6 +1055,9 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
          break;
       case OPT_CLI_RTL_ISLANDS:
          parse_rtl_islands_option(optarg);
+         break;
+      case OPT_CLI_SV_ENGINE:
+         parse_sv_engine_option(optarg);
          break;
       case OPT_CLI_TWO_STATE:
          parse_two_state_option(optarg);
@@ -1152,6 +1169,9 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
    meta.debug_stmts = opt_get_int(OPT_DEBUG_STMTS);
    meta.black_boxes = elab_black_boxes() > 0;
    meta.rtl_islands = opt_get_int(OPT_RTL_ISLANDS);
+   if (meta.rtl_islands == RTL_ISLANDS_HIER
+       && opt_get_int(OPT_SV_ENGINE) == SV_ENGINE_FAST)
+      meta.rtl_islands = RTL_ISLANDS_META_SVSIM;
    meta.two_state = opt_get_int(OPT_TWO_STATE);
    meta.island_spec = opt_get_int(OPT_ISLAND_SPEC);
 
@@ -1610,7 +1630,16 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
    // wanted if the design was elaborated with --debug-stmts
    if (meta->debug_stmts)
       opt_set_int(OPT_DEBUG_STMTS, 1);
-   opt_set_int(OPT_RTL_ISLANDS, meta->rtl_islands);
+   // --sv-engine=fast is stored in the spare value of the rtl_islands
+   // field: the engine is used as elaborated
+   if (meta->rtl_islands == RTL_ISLANDS_META_SVSIM) {
+      opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+      opt_set_int(OPT_SV_ENGINE, SV_ENGINE_FAST);
+   }
+   else {
+      opt_set_int(OPT_RTL_ISLANDS, meta->rtl_islands);
+      opt_set_int(OPT_SV_ENGINE, SV_ENGINE_ISLANDS);
+   }
    if (meta->two_state && opt_get_int(OPT_TWO_STATE) == TWO_STATE_OFF)
       opt_set_int(OPT_TWO_STATE, meta->two_state);
    // Speculative two-state islands: as elaborated, unless turned off for
@@ -1664,6 +1693,14 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
 
    if (nplusargs > 0)
       vpi_set_plusargs(nplusargs, plusargs);
+
+   // In M1 of --sv-engine=fast, waveforms, VPI/VHPI libraries and the
+   // slow island dispatch run the whole design in RTL islands.  This only
+   // takes effect when the design is lowered here (not with -e and -r in
+   // one command, where elaboration lowered it already)
+   vlog_svsim_set_run_fallback(wave_fname != NULL || pli_plugins != NULL
+                               || state->plugins != NULL
+                               || !opt_get_int(OPT_ISLAND_FAST));
 
    if (state->model == NULL) {
       state->model = model_new(state->jit, state->cover);
@@ -2997,6 +3034,9 @@ static void usage(void)
            { "--no-save", "Do not save the elaborated design to disk" },
            { "--rtl-islands[={off,module,hier}]",
              "Enable compiled RTL island partitioning (default hier)" },
+           { "--sv-engine={islands,fast}",
+             "Run SystemVerilog RTL in compiled islands (default) or in "
+             "the experimental fine-grained engine" },
            { "--2state[={off,islands,all}]",
              "Enable 2-state SystemVerilog simulation (default off)" },
            { "--island-spec, --no-island-spec",
@@ -3328,6 +3368,7 @@ int main(int argc, char **argv)
       { "no-jit-cache",  no_argument,       0, OPT_CLI_NO_JIT_CACHE },
       { "jit-cache-dir", required_argument, 0, OPT_CLI_JIT_CACHE_DIR },
       { "rtl-islands",   optional_argument, 0, OPT_CLI_RTL_ISLANDS },
+      { "sv-engine",     required_argument, 0, OPT_CLI_SV_ENGINE },
       { "dump-islands",  no_argument,       0, OPT_CLI_DUMP_ISLANDS },
       { "2state",        optional_argument, 0, OPT_CLI_TWO_STATE },
       { "threads",       required_argument, 0, OPT_CLI_THREADS },
@@ -3425,6 +3466,9 @@ int main(int argc, char **argv)
          break;
       case OPT_CLI_RTL_ISLANDS:
          parse_rtl_islands_option(optarg);
+         break;
+      case OPT_CLI_SV_ENGINE:
+         parse_sv_engine_option(optarg);
          break;
       case OPT_CLI_TWO_STATE:
          parse_two_state_option(optarg);

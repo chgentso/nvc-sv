@@ -1,0 +1,71 @@
+//
+//  Copyright (C) 2026  Nick Gasson
+//
+//  This program is free software: you can redistribute it and/or modify
+//  it under the terms of the GNU General Public License as published by
+//  the Free Software Foundation, either version 3 of the License, or
+//  (at your option) any later version.
+//
+//  This program is distributed in the hope that it will be useful,
+//  but WITHOUT ANY WARRANTY; without even the implied warranty of
+//  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+//  GNU General Public License for more details.
+//
+//  You should have received a copy of the GNU General Public License
+//  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+//
+
+#ifndef _SVSIM_LOWER_H
+#define _SVSIM_LOWER_H
+
+// Lowering side of --sv-engine=fast, called from vlog_lower_instance in
+// place of the vlog_island_lower_* functions.  A body for which
+// vlog_svsim_prepare returns NULL is lowered into RTL islands as before.
+
+#include "prim.h"
+#include "hash.h"
+#include "mir/mir-node.h"
+#include "mir/mir-unit.h"
+
+// Why a design or a body is not run by svsim
+typedef enum {
+   SVSIM_FB_NONE,
+   // Whole design (the engine is off for every body)
+   SVSIM_FB_ENGINE_OFF,     // --sv-engine=fast not given
+   SVSIM_FB_ISLANDS_MODE,   // --rtl-islands=off or module
+   SVSIM_FB_DEBUG_STMTS,    // --debug-stmts
+   SVSIM_FB_COVER,          // Statement or branch coverage
+   SVSIM_FB_THREADS,        // Simulation threads > 1
+   SVSIM_FB_RUN_OPTION,     // --wave, VPI/VHPI library, --no-island-fast
+   // One body
+   SVSIM_FB_MIXED,          // Mixed-language shim or VHDL-bound body
+   SVSIM_FB_GEN_BODY,       // Generate scope body (shared lowering)
+   SVSIM_FB_NOT_IMPLEMENTED,
+   SVSIM_FB_LAST = SVSIM_FB_NOT_IMPLEMENTED
+} svsim_fallback_t;
+
+typedef struct {
+   hset_t   *owned_stmts;   // Processes and assigns lowered as cones
+   void     *priv;
+} vlog_svsim_ctx_t;
+
+// Design-level decision for the current lowering run
+svsim_fallback_t vlog_svsim_design_fallback(bool cover_counts);
+void vlog_svsim_set_run_fallback(bool fallback);
+const char *vlog_svsim_fallback_str(svsim_fallback_t why);
+
+vlog_svsim_ctx_t *vlog_svsim_prepare(vlog_node_t body, ident_t qual,
+                                     bool is_mixed, mir_unit_t *inst_mu,
+                                     bool cover_counts);
+void vlog_svsim_emit_init(vlog_svsim_ctx_t *ctx, mir_unit_t *inst_mu,
+                          mir_value_t self);
+void vlog_svsim_emit_funcs(vlog_svsim_ctx_t *ctx, mir_context_t *mc,
+                           vlog_node_t body, ident_t qual);
+void vlog_svsim_free(vlog_svsim_ctx_t *ctx);
+
+static inline bool vlog_svsim_owns(const vlog_svsim_ctx_t *ctx, void *stmt)
+{
+   return ctx != NULL && hset_contains(ctx->owned_stmts, stmt);
+}
+
+#endif  // _SVSIM_LOWER_H

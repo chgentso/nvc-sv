@@ -97,6 +97,7 @@ typedef enum {
    OPT_ISLAND_SPEC,
    OPT_SIM_THREADS,
    OPT_REPORT_ORDER,
+   OPT_SV_ENGINE,
 
    OPT_LAST_NAME
 } opt_name_t;
@@ -106,6 +107,16 @@ typedef enum {
    RTL_ISLANDS_MODULE = 1,
    RTL_ISLANDS_HIER = 2,
 } rtl_islands_mode_t;
+
+// Library meta value of rtl_islands for --rtl-islands=hier with
+// --sv-engine=fast: the spare value of the two-bit field, so the library
+// format does not change.  Never a value of OPT_RTL_ISLANDS.
+#define RTL_ISLANDS_META_SVSIM 3
+
+typedef enum {
+   SV_ENGINE_ISLANDS = 0,
+   SV_ENGINE_FAST = 1,
+} sv_engine_t;
 
 typedef enum {
    TWO_STATE_OFF = 0,

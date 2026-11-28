@@ -1,0 +1,78 @@
+set -xe
+
+# --sv-engine=fast is stored in the library meta data of the elaborated
+# design and, while the engine has no cone lowering yet, every body falls
+# back to RTL islands: output must be identical to the default engine,
+# and NVC_SVSIM_STATS=1 names the reason per body
+
+unset NVC_SV_ENGINE NVC_ISLAND_FAST
+export NVC_RTL_ISLANDS=hier
+
+cat >eng1.sv <<'EOF2'
+module eng1_unit(input logic clk, input logic rst_n, input logic [7:0] d,
+                 output logic [7:0] q, output logic [7:0] y,
+                 output logic [7:0] rd);
+  logic [7:0] mem [0:3];
+  logic [7:0] s1, s2;
+  logic div;
+  always_ff @(posedge clk or negedge rst_n)
+    if (!rst_n) begin q <= 8'h00; div <= 1'b0; end
+    else begin q <= d; div <= ~div; mem[d[1:0]] <= d ^ 8'h5a; end
+  always @* s1 = q + 8'd1;
+  always_comb s2 = s1 + 8'd1;
+  assign y = s2 ^ 8'h0f;
+  always_ff @(posedge div) rd <= mem[q[1:0]];
+endmodule
+
+module eng1;
+  logic clk = 0, rst_n = 0; logic [7:0] d = 8'h03;
+  wire [7:0] q, y, rd;
+  eng1_unit u(.*);
+  always @(q) $info("q=%h", q);
+  always @(y) $info("y=%h", y);
+  always @(rd) $info("rd=%h", rd);
+  always #5 clk = ~clk;
+  always @(negedge clk) d <= d + 8'd7;
+  initial begin
+    #12 rst_n = 1;
+    #80 $display("end q=%h y=%h rd=%h", q, y, rd);
+    $finish;
+  end
+endmodule
+EOF2
+
+nvc --work=wd -a eng1.sv -e eng1
+nvc --work=wf -a eng1.sv -e --sv-engine=fast eng1
+NVC_SV_ENGINE=fast nvc --work=we -a eng1.sv -e eng1
+
+# Debug builds report code sizes, which differ between libraries
+run() {
+  local tag=$1; shift
+  env "$@" >$tag.raw 2>&1
+  grep -v '^\*\* Debug:' $tag.raw > $tag.txt || true
+}
+
+run d nvc --work=wd -r eng1
+run f nvc --work=wf -r eng1
+run e nvc --work=we -r eng1
+diff -u d.txt f.txt
+diff -u d.txt e.txt
+grep -q '^end q=' d.txt
+
+# The engine comes from the library, not from the run's environment
+run fs NVC_SVSIM_STATS=1 nvc --work=wf -r eng1
+grep -q '^SVSIM: WF.ENG1_UNIT#0 islands (not implemented)$' fs.txt
+run ds NVC_SVSIM_STATS=1 NVC_SV_ENGINE=fast nvc --work=wd -r eng1
+! grep -q '^SVSIM:' ds.txt
+grep -v '^SVSIM:' fs.txt > fs.cmp
+diff -u d.txt fs.cmp
+
+# Waveforms run the whole design in islands in this version
+run fw NVC_SVSIM_STATS=1 nvc --work=wf -r --wave=eng1.vcd --format=vcd eng1
+grep -q '^SVSIM: WF.ENG1_UNIT#0 islands (run option)$' fw.txt
+
+# Elaboration and run in one command
+run g NVC_SVSIM_STATS=1 nvc --work=wg -a eng1.sv -e --sv-engine=fast eng1 -r
+grep -q '^SVSIM: WG.ENG1_UNIT#0 islands (not implemented)$' g.txt
+grep -v '^SVSIM:' g.txt > g.cmp
+diff -u d.txt g.cmp

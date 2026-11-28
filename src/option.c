@@ -164,6 +164,18 @@ static int get_rtl_islands_env(void)
             "(expected off, module, or hier)", env);
 }
 
+static int get_sv_engine_env(void)
+{
+   const char *env = getenv("NVC_SV_ENGINE");
+   if (env == NULL || *env == '\0' || strcasecmp(env, "islands") == 0)
+      return SV_ENGINE_ISLANDS;
+   else if (strcasecmp(env, "fast") == 0)
+      return SV_ENGINE_FAST;
+   else
+      fatal("invalid value '%s' for NVC_SV_ENGINE "
+            "(expected islands or fast)", env);
+}
+
 static int get_report_order_env(void)
 {
    // Values of report_order_t
@@ -288,6 +300,7 @@ void set_default_options(void)
    opt_set_int(OPT_ISLAND_SPEC, get_bool_env("NVC_ISLAND_SPEC", 1));
    opt_set_int(OPT_SIM_THREADS, get_sim_threads_env());
    opt_set_int(OPT_REPORT_ORDER, get_report_order_env());
+   opt_set_int(OPT_SV_ENGINE, get_sv_engine_env());
 }
 
 bool opt_black_box_allowed(const char *lib)

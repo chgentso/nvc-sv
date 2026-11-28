@@ -16,7 +16,9 @@
 //
 
 #include "test_util.h"
+#include "option.h"
 #include "svsim/svsim.h"
+#include "svsim/svsim-lower.h"
 
 #include <string.h>
 #include <stdlib.h>
@@ -172,6 +174,32 @@ START_TEST(test_desc_reject)
 }
 END_TEST
 
+START_TEST(test_design_fallback)
+{
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_ISLANDS);
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+   ck_assert_int_eq(vlog_svsim_design_fallback(false), SVSIM_FB_ENGINE_OFF);
+
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_FAST);
+   opt_set_int(OPT_SIM_THREADS, 1);
+   ck_assert_int_eq(vlog_svsim_design_fallback(false), SVSIM_FB_NONE);
+   ck_assert_int_eq(vlog_svsim_design_fallback(true), SVSIM_FB_COVER);
+
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_MODULE);
+   ck_assert_int_eq(vlog_svsim_design_fallback(false),
+                    SVSIM_FB_ISLANDS_MODE);
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+
+   vlog_svsim_set_run_fallback(true);
+   ck_assert_int_eq(vlog_svsim_design_fallback(false), SVSIM_FB_RUN_OPTION);
+   ck_assert_str_eq(vlog_svsim_fallback_str(SVSIM_FB_RUN_OPTION),
+                    "run option");
+   vlog_svsim_set_run_fallback(false);
+
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_ISLANDS);
+}
+END_TEST
+
 Suite *get_svsim_tests(void)
 {
    Suite *s = suite_create("svsim");
@@ -179,6 +207,7 @@ Suite *get_svsim_tests(void)
    TCase *tc = nvc_unit_test();
    tcase_add_test(tc, test_desc_round_trip);
    tcase_add_test(tc, test_desc_reject);
+   tcase_add_test(tc, test_design_fallback);
    suite_add_tcase(s, tc);
 
    return s;
