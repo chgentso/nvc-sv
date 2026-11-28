@@ -11940,8 +11940,13 @@ static mir_value_t vlog_lower_with_context(vlog_gen_t *g, vlog_node_t v,
 
          vlog_cover_ternary(g, v, value);
 
-         const bool is_signed =
+         bool is_signed =
             vlog_is_signed(left_expr) && vlog_is_signed(right_expr);
+
+         // The operands are extended as unsigned in an unsigned context
+         // even when both are signed (11.8.2)
+         if (!mir_is_null(context) && mir_is_vector_type(g->mu, context))
+            is_signed &= mir_get_signed(g->mu, context);
 
          // A class handle or string has the type of its operands
          vlog_node_t optype = vlog_get_type(v);
