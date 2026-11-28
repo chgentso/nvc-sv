@@ -177,8 +177,10 @@ typedef struct {
    uint32_t       island_state_stride;
    uint32_t       island_proc_id;
    const vlog_island_t *island;          // Island of a comb function
+   const vlog_island_t *island_plan;     // Also in the reset function
    const bool    *island_fused;
    int            island_cur_proc;       // Process lowered, -1 if none
+   mir_value_t   *island_run_vals;       // Guard values to keep after run
    mir_value_t    unique_pend;   // Unique reports may be queued
    uint8_t        island_spec;   // VLOG_ISLAND_SPEC_* variant lowered
    bool           in_island_comb;
@@ -41501,7 +41503,7 @@ static void vlog_island_arm_snapshot(vlog_gen_t *g, const island_proc_t *ip)
    mir_type_t t_vec64 = mir_vec2_type(mu, 64, false);
    mir_value_t word = mir_build_select(
       mu, t_vec64, init,
-      mir_const_vec(mu, t_vec64, ISLAND_ARM_ARMED, 0),
+      mir_const_vec(mu, t_vec64, ISLAND_ARM_PENDING, 0),
       mir_const_vec(mu, t_vec64, ISLAND_ARM_WAITING, 0));
    mir_build_island_store(mu, g->island_state,
                           mir_const(mu, t_offset, ip->arm_off),
@@ -41513,10 +41515,16 @@ static mir_block_t vlog_island_arm_check(vlog_gen_t *g, const island_proc_t *ip)
 {
    // Skip a fused always @(...) block until one of its event expressions
    // has a value different from the one it had when the simulation started
-   // (see island_layout_arm).  Returns the block after the process.
+   // (see island_layout_arm), and after that until one has a value
+   // different from the one it had when the block last ran.  Returns the
+   // block after the process.
    mir_unit_t *mu = g->mu;
    mir_type_t t_offset = mir_offset_type(mu);
    mir_type_t t_vec64 = mir_vec2_type(mu, 64, false);
+
+   mir_value_t *values LOCAL = xmalloc_array(ip->n_arm, sizeof(mir_value_t));
+   if (!vlog_island_arm_values(g, ip, values))
+      return MIR_NULL_BLOCK;   // Never WAITING: see the snapshot
 
    mir_value_t word = mir_build_cast(
       mu, t_offset,
@@ -41528,40 +41536,39 @@ static mir_block_t vlog_island_arm_check(vlog_gen_t *g, const island_proc_t *ip)
                                        mir_const(mu, t_offset,
                                                  ISLAND_ARM_WAITING));
 
-   mir_block_t check_bb = mir_add_block(mu);
-   mir_block_t arm_bb = mir_add_block(mu);
-   mir_block_t body_bb = mir_add_block(mu);
-   mir_block_t skip_bb = mir_add_block(mu);
-   mir_build_cond(mu, waiting, check_bb, body_bb);
+   mir_value_t changed = mir_build_cmp(mu, MIR_CMP_EQ, word,
+                                       mir_const(mu, t_offset,
+                                                 ISLAND_ARM_PENDING));
+   vlog_node_t ctrl = vlog_island_event_ctrl(ip->stmt);
+   for (uint32_t k = 0; k < ip->n_arm; k++) {
+      changed = mir_build_or(mu, changed,
+                             vlog_island_arm_changed(g, ip, k, values[k]));
 
-   mir_set_cursor(mu, check_bb, MIR_APPEND);
-   mir_value_t *values LOCAL = xmalloc_array(ip->n_arm, sizeof(mir_value_t));
-   if (vlog_island_arm_values(g, ip, values)) {
-      mir_value_t changed = mir_const(mu, mir_bool_type(mu), 0);
-      for (uint32_t k = 0; k < ip->n_arm; k++) {
-         changed = mir_build_or(mu, changed,
-                                vlog_island_arm_changed(g, ip, k, values[k]));
-
-         // Set by the runtime when an input had an event (RT_ISIG_ARM_EVT)
-         const island_sig_t *s = &(g->island->sigs[ip->arm_sig[k]]);
-         assert(s->arm_evt);
-         mir_value_t evt = mir_build_cast(
-            mu, t_offset,
-            vlog_island_arm_plane(g, t_vec64, s->a_off - 8));
-         changed = mir_build_or(
-            mu, changed,
-            mir_build_cmp(mu, MIR_CMP_NEQ, evt, mir_const(mu, t_offset, 0)));
-      }
-      mir_build_cond(mu, changed, arm_bb, skip_bb);
+      // Set by the runtime when an input had an event (RT_ISIG_ARM_EVT)
+      // and never cleared: only tested while waiting for the first event,
+      // and only when the event expression is the whole signal
+      const island_sig_t *s = &(g->island->sigs[ip->arm_sig[k]]);
+      assert(s->arm_evt);
+      vlog_node_t ev = vlog_value(vlog_param(ctrl, k));
+      if (vlog_kind(ev) != V_REF)
+         continue;
+      mir_value_t evt = mir_build_cast(
+         mu, t_offset, vlog_island_arm_plane(g, t_vec64, s->a_off - 8));
+      mir_value_t hit = mir_build_and(
+         mu, waiting,
+         mir_build_cmp(mu, MIR_CMP_NEQ, evt, mir_const(mu, t_offset, 0)));
+      changed = mir_build_or(mu, changed, hit);
    }
-   else
-      mir_build_jump(mu, arm_bb);   // Never WAITING: see the snapshot
 
+   mir_block_t arm_bb = mir_add_block(mu);
+   mir_block_t skip_bb = mir_add_block(mu);
+   mir_build_cond(mu, changed, arm_bb, skip_bb);
+
+   // The values are kept when the block has run (vlog_island_run_done),
+   // so a speculative variant that deopts in the block keeps none
    mir_set_cursor(mu, arm_bb, MIR_APPEND);
-   vlog_island_arm_set(g, ip, ISLAND_ARM_ARMED);
-   mir_build_jump(mu, body_bb);
-
-   mir_set_cursor(mu, body_bb, MIR_APPEND);
+   g->island_run_vals = xmalloc_array(ip->n_arm, sizeof(mir_value_t));
+   memcpy(g->island_run_vals, values, ip->n_arm * sizeof(mir_value_t));
    return skip_bb;
 }
 
@@ -41654,12 +41661,148 @@ static void vlog_island_arm_after_store(vlog_gen_t *g, uint32_t a_off,
          }
 
          mir_set_cursor(mu, arm_bb, MIR_APPEND);
-         vlog_island_arm_set(g, ip, ISLAND_ARM_ARMED);
+         vlog_island_arm_set(g, ip, ISLAND_ARM_PENDING);
          mir_build_jump(mu, cont_bb);
 
          mir_set_cursor(mu, cont_bb, MIR_APPEND);
          break;   // One test per block
       }
+   }
+}
+
+static mir_value_t vlog_island_guard_load(vlog_gen_t *g, const island_sig_t *s,
+                                          uint32_t a_off)
+{
+   mir_unit_t *mu = g->mu;
+   mir_type_t t_offset = mir_offset_type(mu);
+   const uint32_t plane = s->nwords * s->nelems * 8u;
+   mir_type_t type = s->two_state ? mir_vec2_type(mu, s->width, false)
+      : mir_vec4_type(mu, s->width, false);
+   return mir_build_island_load(
+      mu, type, g->island_state, mir_const(mu, t_offset, a_off),
+      mir_const(mu, t_offset, s->two_state ? -1 : (int64_t)(a_off + plane)),
+      mir_const(mu, t_offset, 0));
+}
+
+static void vlog_island_guard_store(vlog_gen_t *g, const island_sig_t *s,
+                                    uint32_t a_off, mir_value_t value)
+{
+   mir_unit_t *mu = g->mu;
+   mir_type_t t_offset = mir_offset_type(mu);
+   const uint32_t plane = s->nwords * s->nelems * 8u;
+   mir_build_island_store(
+      mu, g->island_state, mir_const(mu, t_offset, a_off),
+      mir_const(mu, t_offset, s->two_state ? -1 : (int64_t)(a_off + plane)),
+      mir_const(mu, t_offset, 0), value);
+}
+
+static void vlog_island_guard_snapshot(vlog_gen_t *g, const island_proc_t *ip)
+{
+   // At the end of the reset evaluation: an always @* block waits for a
+   // signal it reads to change from the value it has when the simulation
+   // starts, or runs after the event a continuously driven signal with a
+   // 0 or 1 bit has at time zero (see fire_init_events)
+   mir_unit_t *mu = g->mu;
+   mir_type_t t_offset = mir_offset_type(mu);
+   const vlog_island_t *isl = g->island_plan;
+   mir_value_t init = mir_const(mu, mir_bool_type(mu), 0);
+   for (uint32_t k = 0; k < ip->n_guard; k++) {
+      const island_sig_t *s = &(isl->sigs[ip->guard_sig[k]]);
+      mir_value_t cur = vlog_island_guard_load(g, s, s->a_off);
+      vlog_island_guard_store(g, s, ip->guard_snap[k], cur);
+      if (!ip->guard_init[k])
+         continue;
+      if (s->two_state) {
+         init = mir_const(mu, mir_bool_type(mu), 1);
+         continue;
+      }
+      mir_type_t t_bits = mir_vec2_type(mu, s->width, false);
+      const uint32_t plane = s->nwords * s->nelems * 8u;
+      mir_value_t bbits = mir_build_island_load(
+         mu, t_bits, g->island_state, mir_const(mu, t_offset, s->a_off + plane),
+         mir_const(mu, t_offset, -1), mir_const(mu, t_offset, 0));
+      mir_value_t known = mir_build_unary(mu, MIR_VEC_BIT_NOT, t_bits, bbits);
+      init = mir_build_or(mu, init, mir_build_test(
+                             mu, mir_build_unary(mu, MIR_VEC_BIT_OR, t_bits,
+                                                 known)));
+   }
+
+   mir_type_t t_vec64 = mir_vec2_type(mu, 64, false);
+   mir_value_t word = mir_build_select(
+      mu, t_vec64, init, mir_const_vec(mu, t_vec64, ISLAND_GUARD_RUN, 0),
+      mir_const_vec(mu, t_vec64, ISLAND_GUARD_CHECK, 0));
+   mir_build_island_store(mu, g->island_state,
+                          mir_const(mu, t_offset, ip->guard_off),
+                          mir_const(mu, t_offset, -1),
+                          mir_const(mu, t_offset, 0), word);
+}
+
+static mir_block_t vlog_island_guard_check(vlog_gen_t *g,
+                                           const island_proc_t *ip)
+{
+   // Run an always @* or always_comb block only when a signal it reads
+   // changed since it last ran (island_proc_t guard_off), as without
+   // islands; returns the block after the process
+   mir_unit_t *mu = g->mu;
+   mir_type_t t_offset = mir_offset_type(mu);
+   mir_type_t t_vec64 = mir_vec2_type(mu, 64, false);
+   const vlog_island_t *isl = g->island;
+
+   mir_value_t word = mir_build_cast(
+      mu, t_offset,
+      mir_build_island_load(mu, t_vec64, g->island_state,
+                            mir_const(mu, t_offset, ip->guard_off),
+                            mir_const(mu, t_offset, -1),
+                            mir_const(mu, t_offset, 0)));
+   mir_value_t changed = mir_build_cmp(mu, MIR_CMP_EQ, word,
+                                       mir_const(mu, t_offset,
+                                                 ISLAND_GUARD_RUN));
+   mir_value_t *cur LOCAL = xmalloc_array(ip->n_guard, sizeof(mir_value_t));
+   for (uint32_t k = 0; k < ip->n_guard; k++) {
+      const island_sig_t *s = &(isl->sigs[ip->guard_sig[k]]);
+      cur[k] = vlog_island_guard_load(g, s, s->a_off);
+      mir_value_t old = vlog_island_guard_load(g, s, ip->guard_snap[k]);
+      mir_type_t type = mir_get_type(mu, cur[k]);
+      changed = mir_build_or(
+         mu, changed,
+         mir_build_test(mu, mir_build_binary(mu, MIR_VEC_CASE_NEQ, type,
+                                             old, cur[k])));
+   }
+
+   mir_block_t run_bb = mir_add_block(mu);
+   mir_block_t skip_bb = mir_add_block(mu);
+   mir_build_cond(mu, changed, run_bb, skip_bb);
+
+   mir_set_cursor(mu, run_bb, MIR_APPEND);
+   g->island_run_vals = xmalloc_array(ip->n_guard, sizeof(mir_value_t));
+   memcpy(g->island_run_vals, cur, ip->n_guard * sizeof(mir_value_t));
+   return skip_bb;
+}
+
+static void vlog_island_run_done(vlog_gen_t *g, const island_proc_t *ip)
+{
+   // After a guarded block ran: the values its next run is compared with
+   mir_unit_t *mu = g->mu;
+   mir_type_t t_offset = mir_offset_type(mu);
+   mir_type_t t_vec64 = mir_vec2_type(mu, 64, false);
+   if (ip->arm_off != 0) {
+      for (uint32_t k = 0; k < ip->n_arm; k++)
+         vlog_island_arm_store(g, ip, k, g->island_run_vals[k]);
+      vlog_island_arm_set(g, ip, ISLAND_ARM_ARMED);
+   }
+   else {
+      const vlog_island_t *isl = g->island;
+      for (uint32_t k = 0; k < ip->n_guard; k++) {
+         const island_sig_t *s = &(isl->sigs[ip->guard_sig[k]]);
+         vlog_island_guard_store(g, s, ip->guard_snap[k],
+                                 g->island_run_vals[k]);
+      }
+      mir_build_island_store(mu, g->island_state,
+                             mir_const(mu, t_offset, ip->guard_off),
+                             mir_const(mu, t_offset, -1),
+                             mir_const(mu, t_offset, 0),
+                             mir_const_vec(mu, t_vec64, ISLAND_GUARD_CHECK,
+                                           0));
    }
 }
 
@@ -41672,6 +41815,8 @@ static void vlog_lower_island_comb_proc(vlog_gen_t *g, const island_proc_t *ip,
    mir_block_t after_bb = MIR_NULL_BLOCK;
    if (ip->arm_off != 0)
       after_bb = vlog_island_arm_check(g, ip);
+   else if (ip->guard_off != 0 && g->island != NULL)
+      after_bb = vlog_island_guard_check(g, ip);
 
    if (ip->kind == IPROC_ASSIGN)
       vlog_assign_variable(g, vlog_target(s), MIR_NULL_VALUE, vlog_value(s));
@@ -41692,8 +41837,12 @@ static void vlog_lower_island_comb_proc(vlog_gen_t *g, const island_proc_t *ip,
    }
 
    if (!mir_is_null(after_bb)) {
-      if (!mir_block_finished(g->mu, MIR_NULL_BLOCK))
+      if (!mir_block_finished(g->mu, MIR_NULL_BLOCK)) {
+         vlog_island_run_done(g, ip);
          mir_build_jump(g->mu, after_bb);
+      }
+      free(g->island_run_vals);
+      g->island_run_vals = NULL;
       mir_set_cursor(g->mu, after_bb, MIR_APPEND);
    }
    else if (mir_block_finished(g->mu, MIR_NULL_BLOCK)) {
@@ -41926,6 +42075,8 @@ static void vlog_lower_island_comb_body(vlog_gen_t *g, const vlog_island_t *isl,
          const uint32_t pidx = isl->topo_order[c];
          if (fused_proc[pidx] && isl->procs[pidx].arm_off != 0)
             vlog_island_arm_snapshot(g, &(isl->procs[pidx]));
+         else if (fused_proc[pidx] && isl->procs[pidx].guard_star)
+            vlog_island_guard_snapshot(g, &(isl->procs[pidx]));
       }
    }
 
@@ -41966,6 +42117,7 @@ static mir_unit_t *vlog_lower_island_comb_fn_impl(mir_context_t *mc,
       .two_state      = opt_get_int(OPT_TWO_STATE) >= TWO_STATE_ISLANDS,
       .island_spec    = spec,
       .island         = skip_comb ? NULL : isl,
+      .island_plan    = isl,
       .island_fused   = fused_proc,
       .island_cur_proc = -1,
    };

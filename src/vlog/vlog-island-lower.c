@@ -1424,7 +1424,8 @@ vlog_island_lower_ctx_t *vlog_island_lower_prepare(vlog_node_t body,
                has_always_comb = true;
             else
                has_assign = true;
-            if (isl->procs[pidx].arm_off != 0)
+            if (isl->procs[pidx].arm_off != 0
+                || isl->procs[pidx].guard_star)
                has_arm = true;
          }
 

@@ -9366,6 +9366,28 @@ static bool island_eligible_sv_reset(const rt_island_t *isl)
 static inline bool island_call_comb(jit_t *jit, rt_model_t *m, rt_island_t *isl,
                                     tlab_t *tlab);
 
+// An island not settled before time zero (island_eligible_sv_reset) still
+// records the values its always @(...) and always @* blocks wait to change
+// from: the reset function runs and its signal values are put back
+static bool island_sv_reset_snapshot(jit_t *jit, rt_island_t *isl,
+                                     tlab_t *tlab)
+{
+   uint8_t *saved = xmalloc(MAX(1u, isl->state_bytes));
+   memcpy(saved, isl->state, isl->state_bytes);
+   jit_scalar_t args[] = {
+      { .pointer = isl->reset_eval_ctx },
+      { .pointer = isl->state },
+   };
+   const bool ok = jit_vfastcall(jit, isl->reset_eval_handle, args,
+                                 ARRAY_LEN(args), NULL, 0, tlab);
+   for (uint32_t j = 0; j < isl->nsigs; j++) {
+      const rt_island_sig_t *s = &(isl->sigs[j]);
+      island_copy_sig_buf(isl->state, saved, s);
+   }
+   free(saved);
+   return ok;
+}
+
 bool rt_island_eval_sv_reset(jit_t *jit, rt_model_t *m, rt_island_mgr_t *mgr,
                              tlab_t *tlab, bool first_pass, bool *progress_out)
 {
@@ -9379,10 +9401,19 @@ bool rt_island_eval_sv_reset(jit_t *jit, rt_model_t *m, rt_island_mgr_t *mgr,
    bool progress = false;
    for (unsigned i = 0; i < mgr->islands.count; i++) {
       rt_island_t *isl = mgr->islands.items[i];
-      if (!island_eligible_sv_reset(isl))
+      if (!island_eligible_sv_reset(isl)) {
+         if (first_pass && !isl->is_vhdl
+             && isl->reset_eval_handle != JIT_HANDLE_INVALID
+             && !island_sv_reset_snapshot(jit, isl, tlab))
+            return false;
          continue;
+      }
 
-      bool need_eval = isl->dirty;
+      // The reset function records the values the always @(...) and
+      // always @* blocks of the island wait to change from: always on the
+      // first pass
+      bool need_eval = isl->dirty
+         || (first_pass && isl->reset_eval_handle != JIT_HANDLE_INVALID);
       for (uint32_t j = 0; j < isl->n_in_sigs; j++) {
          rt_island_sig_t *s = &(isl->sigs[isl->in_sigs[j]]);
          if (s->flags & RT_ISIG_DIRECT_LINK) {
