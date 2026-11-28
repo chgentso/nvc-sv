@@ -115,7 +115,9 @@ def run_one(tools, case, config_names, out, worker_dir, tier="", seed=None,
                                    meta=meta)
     sigs = verdict.signatures(group=True)
     reproduced = None
-    if sigs and confirm:
+    # class B differences (SV order or glitches inside a time step) are
+    # deterministic in nvc and need no second run
+    if confirm and [x for x in sigs if "within-time" not in x]:
         wd2 = wd + "-again"
         res2 = run.run_case(tools, case, config_names, wd2)
         v2 = compare.compare_case(res2, report_stable=report_stable,

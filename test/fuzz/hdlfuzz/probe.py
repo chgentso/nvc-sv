@@ -51,7 +51,11 @@ def probe_signals(case):
     out = []
     for path, m in instances(case):
         for s in m.signals:
-            if isinstance(s.t, svir.SvMem) or s.kind == "clk":
+            if s.kind == "clk":
+                continue
+            if isinstance(s.t, svir.SvMem):
+                for k in range(s.t.depth):
+                    out.append(("%s.%s[%d]" % (path, s.name, k), s))
                 continue
             out.append(("%s.%s" % (path, s.name), s))
     return out
@@ -177,8 +181,6 @@ def isolate_source(case, path, signal, values):
         return None, "no combinational driver of %s" % signal
     reads, writes = svir.item_rw(it)
     sig = {s.name: s for s in m.signals}
-    if any(isinstance(sig[r].t, svir.SvMem) for r in reads if r in sig):
-        return None, "driver reads a memory"
     out = ["module iso;"]
     for td in m.typedefs:
         f = " ".join("%s %s;" % (emit_sv.vdecl(x.t), x.name)
@@ -188,6 +190,15 @@ def isolate_source(case, path, signal, values):
         out.append("  localparam int %s = %d;" % (lp.name, lp.value))
     for r in sorted(reads):
         if r not in sig:
+            continue
+        if isinstance(sig[r].t, svir.SvMem):
+            mt = sig[r].t
+            vs = [values.get("%s[%d]" % (r, k)) for k in range(mt.depth)]
+            if None in vs:
+                return None, "no probe value of memory %s" % r
+            out.append("  %s %s [0:%d] = '{%s};" % (
+                emit_sv.vdecl(mt.elem), r, mt.depth - 1,
+                ", ".join("%d'b%s" % (len(v), v) for v in vs)))
             continue
         v = values.get(r)
         if v is None:
@@ -233,6 +244,9 @@ def isolate(tools, casedir, a, b, work, path, signal, time):
     values = {n[len(pre):]: v for (t, n), v in pv.items()
               if t == time and n.startswith(pre) and "." not in
               n[len(pre):]}
+    if not values:
+        return ["no probe values at %d ns (run the probe with --times "
+                "%d first)" % (time, time)]
     text, texts = isolate_source(case, path, signal, values)
     if text is None:
         return [texts]
