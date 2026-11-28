@@ -51,8 +51,6 @@ def probe_signals(case):
     out = []
     for path, m in instances(case):
         for s in m.signals:
-            if s.kind == "clk":
-                continue
             if isinstance(s.t, svir.SvMem):
                 for k in range(s.t.depth):
                     out.append(("%s.%s[%d]" % (path, s.name, k), s))
