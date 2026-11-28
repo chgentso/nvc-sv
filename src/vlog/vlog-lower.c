@@ -5776,6 +5776,21 @@ static bool vlog_has_side_effects(vlog_node_t v)
    case V_BINARY:
       return vlog_has_side_effects(vlog_left(v))
          || vlog_has_side_effects(vlog_right(v));
+   case V_CONCAT:
+      {
+         if (vlog_params(v) == 0 || vlog_is_string(v))
+            return true;
+         if (vlog_has_value(v) && vlog_has_side_effects(vlog_value(v)))
+            return true;
+
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++) {
+            if (vlog_has_side_effects(vlog_param(v, i)))
+               return true;
+         }
+
+         return false;
+      }
    default:
       return true;
    }
@@ -6808,7 +6823,19 @@ static mir_value_t vlog_lower_binary(vlog_gen_t *g, vlog_node_t v,
       mir_value_t def = mir_const_vec(g->mu, t_logic, op == V_BINARY_LOG_OR, 0);
       mir_build_store(g->mu, var, def);
 
-      mir_value_t test = vlog_lower_test(g, left);
+      mir_value_t test;
+      if (op == V_BINARY_LOG_AND && mir_is(g->mu, left, MIR_TYPE_VEC4)) {
+         // The right operand is skipped only when the left is known to
+         // be false: an unknown left operand can still give x (11.4.7)
+         mir_type_t t_left = mir_get_type(g->mu, left);
+         mir_value_t zero = vlog_lower_zero(g, t_left);
+         test = mir_build_test(
+            g->mu, mir_build_binary(g->mu, MIR_VEC_CASE_NEQ, t_left,
+                                    left, zero));
+      }
+      else
+         test = vlog_lower_test(g, left);
+
       if (op == V_BINARY_LOG_OR)
          mir_build_cond(g->mu, test, skip_bb, guard_bb);
       else

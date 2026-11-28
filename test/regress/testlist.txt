@@ -3522,3 +3522,4 @@ vhdl_island_spec_reduce1 shell
 vhdl_island_spec_default1 shell
 vlog_island_pack3 shell
 vlog_condsign1 verilog,gold
+vlog_logandx1 verilog,gold
