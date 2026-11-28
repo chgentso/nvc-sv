@@ -240,7 +240,7 @@ def cmd_probe(args):
     if args.isolate:
         path, _, sig = args.isolate.rpartition(".")
         for line in probe.isolate(tools, args.case, args.a, args.b, work,
-                                  path, sig, times[0] if times else 0):
+                                  path, sig, times[-1] if times else 0):
             print(line)
         return 0
     for line in probe.probe(tools, args.case, args.a, args.b, work, times):

@@ -162,10 +162,40 @@ def _stmt_exprs(ss, out):
 
 def driver(m, name):
     for it in svir.walk_items(m.items):
-        if isinstance(it, (svir.SAssign, svir.SComb)) and \
+        if isinstance(it, (svir.SAssign, svir.SComb, svir.SFF)) and \
            name in svir.item_rw(it)[1]:
             return it
     return None
+
+
+def _blocking(ss):
+    out = []
+    for s in ss:
+        s = svir.SAsg(s.target, s.value, False) if isinstance(s, svir.SAsg) \
+            else s
+        if isinstance(s, svir.SIf):
+            s = svir.SIf(s.cond, _blocking(s.then),
+                         _blocking(s.els) if s.els else None)
+        elif isinstance(s, svir.SCase):
+            s = svir.SCase(s.kind, s.qual, s.sel,
+                           [svir.SItem(i.labels, _blocking(i.body))
+                            for i in s.items],
+                           _blocking(s.default) if s.default is not None
+                           else None)
+        out.append(s)
+    return out
+
+
+def ff_as_comb(it):
+    """One execution of a flip-flop body as a combinational block (NBAs
+    made blocking, the reset branch kept), for isolation with the values
+    just before the clock edge."""
+    body = it.body
+    if it.reset:
+        r = svir.SRef(svir.SvT(1), it.reset.signal)
+        cond = r if it.reset.level == "1" else svir.SUn(svir.SvT(1), "!", r)
+        body = [svir.SIf(cond, it.reset.body, it.body)]
+    return svir.SComb(it.label, False, it.locals, _blocking(body))
 
 
 def isolate_source(case, path, signal, values):
@@ -179,8 +209,13 @@ def isolate_source(case, path, signal, values):
     it = driver(m, signal)
     if it is None:
         return None, "no combinational driver of %s" % signal
+    ff = isinstance(it, svir.SFF)
+    if ff:
+        it = ff_as_comb(it)
     reads, writes = svir.item_rw(it)
     sig = {s.name: s for s in m.signals}
+    if ff:
+        reads |= writes          # partial writes keep the old value
     out = ["module iso;"]
     for td in m.typedefs:
         f = " ".join("%s %s;" % (emit_sv.vdecl(x.t), x.name)
@@ -205,7 +240,7 @@ def isolate_source(case, path, signal, values):
             return None, "no probe value of %s" % r
         out.append("  %s %s = %d'b%s;" % (emit_sv.vdecl(sig[r].t), r,
                                           len(v), v))
-    for w in sorted(writes):
+    for w in sorted(writes - reads):
         out.append("  %s %s;" % (emit_sv.vdecl(sig[w].t), w))
     out += emit_sv.item(m, it)
     locs = {l.name for l in getattr(it, "locals", [])}
@@ -219,7 +254,8 @@ def isolate_source(case, path, signal, values):
         if svir.expr_reads(e) & locs:
             continue
         t = emit_sv.expr(e)
-        if t not in texts and not isinstance(e, (svir.SConst, svir.SRef)):
+        if t not in texts and not isinstance(e, (svir.SConst, svir.SRef,
+                                                 svir.SIdx)):
             texts.append(t)
     out.append("  initial begin")
     out.append("    #1;")
@@ -241,6 +277,9 @@ def isolate(tools, casedir, a, b, work, path, signal, time):
     with open(os.path.join(work, "probe-%s.log" % a)) as f:
         pv = parse_probe(f.read())
     pre = path + "."
+    m = dict(instances(case)).get(path)
+    if m is not None and isinstance(driver(m, signal), svir.SFF):
+        time -= 1                # a flip-flop: the values before the edge
     values = {n[len(pre):]: v for (t, n), v in pv.items()
               if t == time and n.startswith(pre) and "." not in
               n[len(pre):]}
