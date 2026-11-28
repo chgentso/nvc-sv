@@ -5114,6 +5114,13 @@ static void svsim_instance(jit_func_t *func, jit_anchor_t *caller,
    args[0].integer = 0;
 }
 
+static void svsim_mark(jit_func_t *func, jit_anchor_t *caller,
+                       jit_scalar_t *args, tlab_t *tlab)
+{
+   x_svsim_mark(args[0].pointer, (uint32_t)args[1].integer);
+   args[0].integer = 0;
+}
+
 static void svsim_finish(jit_func_t *func, jit_anchor_t *caller,
                          jit_scalar_t *args, tlab_t *tlab)
 {
@@ -7083,7 +7090,8 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       island_variant_a_i = NULL, island_bind_a_i = NULL,
       island_add_dom_a_i = NULL, unique_flush_i = NULL, unique_warn_i = NULL,
       unique_pending_i = NULL, island_set_reset_i = NULL,
-      svsim_module_i = NULL, svsim_instance_i = NULL, svsim_finish_i = NULL;
+      svsim_module_i = NULL, svsim_instance_i = NULL, svsim_finish_i = NULL,
+      svsim_mark_i = NULL;
 
    INIT_ONCE({
          dispatch_func_i    = ident_new("__nvc_protected_dispatch_func");
@@ -7111,6 +7119,7 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
          svsim_module_i     = ident_new("__svsim_module");
          svsim_instance_i   = ident_new("__svsim_instance");
          svsim_finish_i     = ident_new("__svsim_finish");
+         svsim_mark_i       = ident_new("__svsim_mark");
 
          const bool want_intrinsics = !!opt_get_int(OPT_JIT_INTRINSICS);
 
@@ -7163,6 +7172,8 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       return svsim_instance;
    else if (name == svsim_finish_i)
       return svsim_finish;
+   else if (name == svsim_mark_i)
+      return svsim_mark;
    else if (name == island_set_reset_i)
       return sv_island_set_reset_comb;
    else if (name == island_bind_i)

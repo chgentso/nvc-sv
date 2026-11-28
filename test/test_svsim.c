@@ -232,6 +232,7 @@ START_TEST(test_intrinsics)
    ck_assert_ptr_nonnull(jit_bind_intrinsic(ident_new("__svsim_module")));
    ck_assert_ptr_nonnull(jit_bind_intrinsic(ident_new("__svsim_instance")));
    ck_assert_ptr_nonnull(jit_bind_intrinsic(ident_new("__svsim_finish")));
+   ck_assert_ptr_nonnull(jit_bind_intrinsic(ident_new("__svsim_mark")));
 }
 END_TEST
 
