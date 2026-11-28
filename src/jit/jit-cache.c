@@ -17,6 +17,7 @@
 
 #include "util.h"
 #include "array.h"
+#include "ident.h"
 #include "jit/jit-cache.h"
 #include "jit/jit-priv.h"
 #include "option.h"
@@ -86,6 +87,11 @@ static inline void cache_cond_wait(cache_cond_t *c, cache_mutex_t *m) {
 #define JIT_CACHE_MAX_SIZE  (256u * 1024u * 1024u)
 #define JIT_CACHE_STALE_SEC 3600
 
+#define JIT_HINT_MAGIC      UINT32_C(0x4e564348)   // "NVCH"
+#define JIT_HINT_VERSION    1
+#define JIT_HINT_MAX        (1u << 18)
+#define JIT_HINT_FILE       "hints"
+
 typedef struct {
    uint32_t magic;
    uint16_t abi_version;
@@ -114,6 +120,11 @@ struct _jit_cache {
    cache_mutex_t      inflight_mtx;
    cache_cond_t       inflight_cv;
    A(jit_cache_key_t) inflight;
+   bool               hints_loaded;
+   uint64_t          *hint_tab;
+   size_t             hint_tabsz;
+   size_t             hint_count;
+   A(uint64_t)        hint_new;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -663,6 +674,10 @@ void jit_cache_free(jit_cache_t *cache)
    if (cache == NULL)
       return;
 
+   jit_cache_save_hints(cache);
+   free(cache->hint_tab);
+   ACLEAR(cache->hint_new);
+
    ACLEAR(cache->inflight);
    cache_cond_destroy(&cache->inflight_cv);
    cache_mutex_destroy(&cache->inflight_mtx);
@@ -694,6 +709,208 @@ const char *jit_cache_dir(jit_cache_t *cache)
    SCOPED_LOCK(cache->lock);
    refresh_cache_dir_locked(cache);
    return cache->dir;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Hot-function hints
+//
+// The names of the functions that reached the tier-up threshold are kept
+// next to the cached objects as 64-bit hashes, oldest first, so that a
+// later run can install their code from the cache at the first call
+// instead of interpreting them until they become hot again.  A hint is
+// only a guess: the object is still found by its full key, and a missing
+// object just means the function is interpreted as without a hint.
+
+typedef struct {
+   uint32_t magic;
+   uint16_t version;
+   uint16_t reserved;
+   uint32_t count;
+   uint32_t reserved2;
+} jit_hint_hdr_t;
+
+STATIC_ASSERT(sizeof(jit_hint_hdr_t) == 16);
+
+static uint64_t hint_hash(const jit_func_t *f)
+{
+   // FNV-1a over the name and the shape of the code, so a function with
+   // the same name in another design rarely matches; zero marks an empty
+   // slot in the table
+   uint64_t h = UINT64_C(0xcbf29ce484222325);
+   for (const char *p = istr(f->name); *p; p++)
+      h = (h ^ (uint8_t)*p) * UINT64_C(0x100000001b3);
+
+   const uint32_t shape[] = { f->nirs, f->nregs, f->framesz, f->cpoolsz };
+   for (int i = 0; i < ARRAY_LEN(shape); i++)
+      h = (h ^ shape[i]) * UINT64_C(0x100000001b3);
+
+   return h ?: 1;
+}
+
+static bool hint_tab_find(const jit_cache_t *cache, uint64_t h)
+{
+   if (cache->hint_tabsz == 0)
+      return false;
+
+   const size_t mask = cache->hint_tabsz - 1;
+   for (size_t i = h & mask; cache->hint_tab[i] != 0; i = (i + 1) & mask) {
+      if (cache->hint_tab[i] == h)
+         return true;
+   }
+   return false;
+}
+
+static bool hint_tab_insert(jit_cache_t *cache, uint64_t h)
+{
+   if (2 * (cache->hint_count + 1) > cache->hint_tabsz) {
+      const size_t newsz = MAX(1024, cache->hint_tabsz * 2);
+      uint64_t *old = cache->hint_tab;
+      const size_t oldsz = cache->hint_tabsz;
+      cache->hint_tab = xcalloc_array(newsz, sizeof(uint64_t));
+      cache->hint_tabsz = newsz;
+      cache->hint_count = 0;
+      for (size_t i = 0; i < oldsz; i++) {
+         if (old[i] != 0)
+            hint_tab_insert(cache, old[i]);
+      }
+      free(old);
+   }
+
+   const size_t mask = cache->hint_tabsz - 1;
+   size_t i = h & mask;
+   for (; cache->hint_tab[i] != 0; i = (i + 1) & mask) {
+      if (cache->hint_tab[i] == h)
+         return false;
+   }
+
+   cache->hint_tab[i] = h;
+   cache->hint_count++;
+   return true;
+}
+
+static uint64_t *hint_read_file(const char *path, uint32_t *count)
+{
+   *count = 0;
+
+   int fd = open(path, O_RDONLY | O_BINARY);
+   if (fd < 0)
+      return NULL;
+
+   jit_hint_hdr_t hdr;
+   uint64_t *hashes = NULL;
+   if (read_all(fd, &hdr, sizeof(hdr)) && hdr.magic == JIT_HINT_MAGIC
+       && hdr.version == JIT_HINT_VERSION && hdr.count <= JIT_HINT_MAX) {
+      hashes = xmalloc_array(MAX(hdr.count, 1), sizeof(uint64_t));
+      if (read_all(fd, hashes, hdr.count * sizeof(uint64_t)))
+         *count = hdr.count;
+      else {
+         free(hashes);
+         hashes = NULL;
+      }
+   }
+
+   close(fd);
+   return hashes;
+}
+
+static void hint_load_locked(jit_cache_t *cache)
+{
+   assert_lock_held(&cache->lock);
+
+   cache->hints_loaded = true;
+
+   refresh_cache_dir_locked(cache);
+   if (!cache->enabled || cache->dir == NULL)
+      return;
+
+   char *path LOCAL = xasprintf("%s/" JIT_HINT_FILE, cache->dir);
+   uint32_t count;
+   uint64_t *hashes = hint_read_file(path, &count);
+   for (uint32_t i = 0; i < count; i++)
+      hint_tab_insert(cache, hashes[i]);
+   free(hashes);
+}
+
+bool jit_cache_was_hot(jit_cache_t *cache, const jit_func_t *f)
+{
+   if (cache == NULL || f->name == NULL || !opt_get_int(OPT_JIT_CACHE))
+      return false;
+
+   const uint64_t h = hint_hash(f);
+
+   SCOPED_LOCK(cache->lock);
+   if (!cache->hints_loaded)
+      hint_load_locked(cache);
+   return hint_tab_find(cache, h);
+}
+
+void jit_cache_mark_hot(jit_cache_t *cache, const jit_func_t *f)
+{
+   if (cache == NULL || f->name == NULL || !opt_get_int(OPT_JIT_CACHE))
+      return;
+
+   const uint64_t h = hint_hash(f);
+
+   SCOPED_LOCK(cache->lock);
+   if (!cache->hints_loaded)
+      hint_load_locked(cache);
+   if (cache->enabled && hint_tab_insert(cache, h))
+      APUSH(cache->hint_new, h);
+}
+
+void jit_cache_save_hints(jit_cache_t *cache)
+{
+   if (cache == NULL || cache->hint_new.count == 0)
+      return;
+
+   char *dir LOCAL = cache_dup_dir(cache, true);
+   if (dir == NULL)
+      return;
+
+   // Other runs may have added hints since this one loaded the file: merge
+   // ours at the end and drop the oldest past the limit
+   char *path LOCAL = xasprintf("%s/" JIT_HINT_FILE, dir);
+   uint32_t count;
+   uint64_t *old = hint_read_file(path, &count);
+
+   jit_cache_t merged = {};
+   for (uint32_t i = 0; i < count; i++)
+      hint_tab_insert(&merged, old[i]);
+
+   uint64_t *all = xmalloc_array(count + cache->hint_new.count,
+                                 sizeof(uint64_t));
+   size_t nall = 0;
+   for (uint32_t i = 0; i < count; i++)
+      all[nall++] = old[i];
+   for (unsigned i = 0; i < cache->hint_new.count; i++) {
+      if (hint_tab_insert(&merged, cache->hint_new.items[i]))
+         all[nall++] = cache->hint_new.items[i];
+   }
+
+   free(old);
+   free(merged.hint_tab);
+   ACLEAR(cache->hint_new);
+
+   const size_t first = nall > JIT_HINT_MAX ? nall - JIT_HINT_MAX : 0;
+   const jit_hint_hdr_t hdr = {
+      .magic   = JIT_HINT_MAGIC,
+      .version = JIT_HINT_VERSION,
+      .count   = nall - first,
+   };
+
+   const uint64_t seq = atomic_fetch_add(&cache->tmp_seq, 1);
+   char *tmp LOCAL = xasprintf("%s/.tmp." JIT_HINT_FILE ".%lu.%d.%" PRIu64,
+                               dir, (unsigned long)getpid(), thread_id(), seq);
+
+   int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_BINARY, 0644);
+   if (fd >= 0) {
+      const bool ok = write_all(fd, &hdr, sizeof(hdr))
+         && write_all(fd, all + first, hdr.count * sizeof(uint64_t));
+      if (close(fd) != 0 || !ok || cache_rename(tmp, path) != 0)
+         (void)unlink(tmp);
+   }
+
+   free(all);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1381,6 +1598,9 @@ void jit_cache_clear(void)
    char *dir LOCAL = resolve_cache_dir();
    if (dir == NULL)
       return;
+
+   char *hints LOCAL = xasprintf("%s/" JIT_HINT_FILE, dir);
+   (void)unlink(hints);
 
    DIR *root = opendir(dir);
    if (root == NULL)

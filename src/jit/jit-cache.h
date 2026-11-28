@@ -78,6 +78,10 @@ void jit_cache_store(jit_cache_t *cache, const jit_cache_key_t *key,
 
 void jit_cache_clear(void);
 
+bool jit_cache_was_hot(jit_cache_t *cache, const jit_func_t *f);
+void jit_cache_mark_hot(jit_cache_t *cache, const jit_func_t *f);
+void jit_cache_save_hints(jit_cache_t *cache);
+
 void jit_cache_hex(const jit_cache_key_t *key, char out[65]);
 void jit_cache_sha256(const void *data, size_t len, uint8_t out[32]);
 

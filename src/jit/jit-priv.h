@@ -364,6 +364,8 @@ typedef struct _jit_func {
    unsigned        signal_only : 1;
    unsigned        deps_prepared : 1;
    unsigned        mt_unsafe : 1;
+   unsigned        hint_pending : 1;
+   unsigned        was_hot : 1;
 } jit_func_t;
 
 // The code generator knows the layout of this struct
@@ -421,6 +423,7 @@ void jit_hexdump(const unsigned char *data, size_t sz, int blocksz,
                  const void *highlight, const char *prefix);
 void **jit_get_privdata_ptr(jit_t *j, jit_func_t *f);
 void jit_tier_up(jit_func_t *f);
+void jit_check_hint(jit_func_t *f);
 jit_thread_local_t *jit_thread_local(void);
 void jit_fill_irbuf(jit_func_t *f);
 jit_entry_fn_t jit_bind_intrinsic(ident_t name);

@@ -1151,9 +1151,18 @@ void jit_interp(jit_func_t *f, jit_anchor_t *caller, jit_scalar_t *args,
       }
    }
 
-   if (relaxed_load(&f->next_tier) != NULL && thread_id() == 0
-       && --(f->hotness) <= 0)
-      jit_tier_up(f);
+   if (relaxed_load(&f->next_tier) != NULL && thread_id() == 0) {
+      if (unlikely(f->hint_pending))
+         jit_check_hint(f);
+      if (--(f->hotness) <= 0) {
+         jit_tier_up(f);
+
+         // Code for a function that was hot in an earlier run can be
+         // installed straight from the cache
+         if ((entry = load_acquire(&f->entry)) != jit_interp)
+            return (*entry)(f, caller, args, tlab);
+      }
+   }
 
    jit_anchor_t anchor = {
       .caller    = caller,
