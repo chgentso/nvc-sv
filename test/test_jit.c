@@ -2277,6 +2277,15 @@ START_TEST(test_cache_sha256)
       ck_assert_str_eq(hex, vectors[i].hex);
    }
 
+   // Many blocks: one million times 'a'
+   char *million LOCAL = xmalloc(1000000);
+   memset(million, 'a', 1000000);
+   jit_cache_key_t key;
+   jit_cache_sha256(million, 1000000, key.bytes);
+   char hex[65];
+   jit_cache_hex(&key, hex);
+   ck_assert_str_eq(hex, "cdc76e5c9914fb9281a1c7e284d73e67"
+                    "f1809a48a497200e046d39ccc7112cd0");
 }
 END_TEST
 

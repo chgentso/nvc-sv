@@ -36,6 +36,11 @@
 #include <time.h>
 #include <unistd.h>
 
+#if defined __x86_64__ && (defined __GNUC__ || defined __clang__)
+#include <cpuid.h>
+#include <immintrin.h>
+#endif
+
 #if defined(__linux__) || defined(__FreeBSD__)
 #include <elf.h>
 #include <link.h>
@@ -142,26 +147,27 @@ static inline uint32_t rotr32(uint32_t x, unsigned n)
    return (x >> n) | (x << (32 - n));
 }
 
-static void sha256_transform(sha256_t *ctx, const uint8_t block[64])
+static const uint32_t sha256_k[64] = {
+   0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
+   0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+   0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+   0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+   0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+   0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+   0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+   0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+   0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+   0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+   0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
+   0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+   0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
+   0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+   0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+   0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+};
+
+static void sha256_transform_c(sha256_t *ctx, const uint8_t block[64])
 {
-   static const uint32_t k[64] = {
-      0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
-      0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
-      0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
-      0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
-      0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
-      0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
-      0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
-      0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
-      0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
-      0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
-      0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
-      0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
-      0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
-      0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
-      0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
-      0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
-   };
 
    uint32_t w[64];
    for (int i = 0; i < 16; i++)
@@ -190,7 +196,7 @@ static void sha256_transform(sha256_t *ctx, const uint8_t block[64])
    for (int i = 0; i < 64; i++) {
       const uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
       const uint32_t ch = (e & f) ^ ((~e) & g);
-      const uint32_t t1 = h + S1 + ch + k[i] + w[i];
+      const uint32_t t1 = h + S1 + ch + sha256_k[i] + w[i];
       const uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
       const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
       const uint32_t t2 = S0 + maj;
@@ -215,6 +221,88 @@ static void sha256_transform(sha256_t *ctx, const uint8_t block[64])
    ctx->state[7] += h;
 }
 
+#if defined __x86_64__ && (defined __GNUC__ || defined __clang__)
+#define HAVE_SHA_NI 1
+
+// The same compression function with the SHA extensions: computing cache
+// keys hashes megabytes of IR for big functions while the simulation waits
+__attribute__((target("sha,sse4.1,ssse3")))
+static void sha256_transform_ni(sha256_t *ctx, const uint8_t block[64])
+{
+   const __m128i bswap =
+      _mm_set_epi64x(0x0c0d0e0f08090a0bull, 0x0405060700010203ull);
+
+   __m128i tmp = _mm_loadu_si128((const __m128i *)&ctx->state[0]);
+   __m128i state1 = _mm_loadu_si128((const __m128i *)&ctx->state[4]);
+   tmp = _mm_shuffle_epi32(tmp, 0xb1);                // CDAB
+   state1 = _mm_shuffle_epi32(state1, 0x1b);          // EFGH
+   __m128i state0 = _mm_alignr_epi8(tmp, state1, 8);  // ABEF
+   state1 = _mm_blend_epi16(state1, tmp, 0xf0);       // CDGH
+
+   const __m128i abef_save = state0;
+   const __m128i cdgh_save = state1;
+
+   __m128i w[4];
+   for (int i = 0; i < 16; i++) {
+      if (i < 4) {
+         const __m128i m = _mm_loadu_si128((const __m128i *)(block + 16 * i));
+         w[i] = _mm_shuffle_epi8(m, bswap);
+      }
+      else {
+         // W[t] = s1(W[t-2]) + W[t-7] + s0(W[t-15]) + W[t-16]
+         __m128i x = _mm_sha256msg1_epu32(w[i & 3], w[(i + 1) & 3]);
+         x = _mm_add_epi32(x, _mm_alignr_epi8(w[(i + 3) & 3],
+                                              w[(i + 2) & 3], 4));
+         w[i & 3] = _mm_sha256msg2_epu32(x, w[(i + 3) & 3]);
+      }
+
+      __m128i msg = _mm_add_epi32(
+         w[i & 3], _mm_loadu_si128((const __m128i *)&sha256_k[4 * i]));
+      state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+      msg = _mm_shuffle_epi32(msg, 0x0e);
+      state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+   }
+
+   state0 = _mm_add_epi32(state0, abef_save);
+   state1 = _mm_add_epi32(state1, cdgh_save);
+
+   tmp = _mm_shuffle_epi32(state0, 0x1b);              // FEBA
+   state1 = _mm_shuffle_epi32(state1, 0xb1);           // DCHG
+   state0 = _mm_blend_epi16(tmp, state1, 0xf0);        // DCBA
+   state1 = _mm_alignr_epi8(state1, tmp, 8);           // ABEF
+
+   _mm_storeu_si128((__m128i *)&ctx->state[0], state0);
+   _mm_storeu_si128((__m128i *)&ctx->state[4], state1);
+}
+
+static bool sha256_have_ni(void)
+{
+   unsigned a, b, c, d;
+   if (!__get_cpuid(1, &a, &b, &c, &d))
+      return false;
+   else if (!(c & bit_SSE4_1) || !(c & bit_SSSE3))
+      return false;
+   else if (!__get_cpuid_count(7, 0, &a, &b, &c, &d))
+      return false;
+   else
+      return (b & bit_SHA) != 0;
+}
+#endif
+
+static void sha256_transform(sha256_t *ctx, const uint8_t block[64])
+{
+#ifdef HAVE_SHA_NI
+   static int have_ni = -1;
+   if (unlikely(relaxed_load(&have_ni) < 0))
+      relaxed_store(&have_ni, sha256_have_ni());
+   if (likely(have_ni)) {
+      sha256_transform_ni(ctx, block);
+      return;
+   }
+#endif
+   sha256_transform_c(ctx, block);
+}
+
 static void sha256_init(sha256_t *ctx)
 {
    ctx->state[0] = 0x6a09e667u;
@@ -229,7 +317,7 @@ static void sha256_init(sha256_t *ctx)
    ctx->buflen   = 0;
 }
 
-static void sha256_update(sha256_t *ctx, const void *data, size_t len)
+static void sha256_update_slow(sha256_t *ctx, const void *data, size_t len)
 {
    const uint8_t *p = data;
    ctx->bitlen += (uint64_t)len * 8;
@@ -257,6 +345,18 @@ static void sha256_update(sha256_t *ctx, const void *data, size_t len)
       memcpy(ctx->buf, p, len);
       ctx->buflen = len;
    }
+}
+
+static inline void sha256_update(sha256_t *ctx, const void *data, size_t len)
+{
+   // Keys are built from many small fields: append those to the buffer
+   if (likely(ctx->buflen + len < sizeof(ctx->buf))) {
+      memcpy(ctx->buf + ctx->buflen, data, len);
+      ctx->buflen += len;
+      ctx->bitlen += (uint64_t)len * 8;
+   }
+   else
+      sha256_update_slow(ctx, data, len);
 }
 
 static void sha256_final(sha256_t *ctx, uint8_t out[32])
