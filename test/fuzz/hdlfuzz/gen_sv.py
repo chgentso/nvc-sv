@@ -38,6 +38,7 @@ designs race free; svir.check() verifies the per-signal facts.
 
 from . import svir
 from .svir import (SvT, SvField, SvStruct, SvMem, SRef, SConst, SGVar, SBsel,
+                   SIdx,
                    SPsel, SIpsel, SFsel, SMsel, SCat, SRep, SUn, SBin, SCond,
                    SCast, SAsg, SIf, SItem, SCase, SLocal, SSignal, SPort,
                    SAssign, SComb, SReset, SFF, SPMap, SInst, SGenFor,
@@ -76,11 +77,11 @@ PROFILE_WEIGHTS = [("default", 30), ("comb", 10), ("ff", 10), ("wide", 8),
                    ("hier", 10), ("xheavy", 8), ("ram", 10), ("multiclk", 8),
                    ("tiny", 6)]
 
-IDX = SvT(32, True, True)       # type of constant indexes (printed decimal)
+IDX = SvT(32, True, True)       # type of constant indexes (int)
 
 
 def idxc(n):
-    return SConst(IDX, format(n & 0xffffffff, "032b"))
+    return SIdx(IDX, n)
 
 
 def clog2(n):

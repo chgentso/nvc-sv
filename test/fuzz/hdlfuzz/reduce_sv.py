@@ -195,7 +195,8 @@ class Reducer:
             except (IndexError, KeyError, AttributeError, TypeError):
                 continue
             if not hasattr(e, "t") or isinstance(e, (svir.SConst,
-                                                     svir.SGVar)):
+                                                     svir.SGVar,
+                                                     svir.SIdx)):
                 continue
             cands = []
             for f in ("a", "b", "c"):
@@ -206,8 +207,7 @@ class Reducer:
                 if getattr(p, "t", None) == e.t:
                     cands.append(p)
             t = e.t
-            if isinstance(t, svir.SvT) and not (t.w == 32 and t.signed and
-                                                t.bit):
+            if isinstance(t, svir.SvT):
                 cands.append(svir.SConst(t, "0" * t.w))
                 if not t.bit and not _in_index(path):
                     cands.append(svir.SConst(t, "x" * t.w))

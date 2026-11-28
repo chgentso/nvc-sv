@@ -97,6 +97,14 @@ class SConst:
     value: str
 
 
+@node("sv_idx")
+class SIdx:
+    """Constant index or start of a select, printed as a decimal int
+    (t is the 32-bit int type)."""
+    t: Any
+    value: int
+
+
 @node("sv_gvar")
 class SGVar:
     """Generate variable in an index: mul*var + add (32-bit int)."""
@@ -468,7 +476,8 @@ def expr_reads(e, out=None):
     elif isinstance(e, SMsel):
         out.add(e.mem)
         expr_reads(e.idx, out)
-    elif isinstance(e, (SConst, SGVar)) or e is None or isinstance(e, int):
+    elif isinstance(e, (SConst, SGVar, SIdx)) or e is None or \
+            isinstance(e, int):
         pass
     elif isinstance(e, SBsel):
         expr_reads(e.base, out)
@@ -613,11 +622,14 @@ class _Check:
             if e.var not in gvars:
                 self.err(where, "generate variable out of scope")
             return SvT(32, True, True)
+        if isinstance(e, SIdx):
+            if not isinstance(e.value, int) or e.value < 0:
+                self.err(where, "bad index constant")
+            return SvT(32, True, True)
         if isinstance(e, SBsel):
             bt = self.expr(where, e.base, env, gvars)
             self._idx(where, e.idx, env, gvars)
-            if isinstance(e.idx, SConst) and bt and \
-               int(e.idx.value, 2) >= bt.w:
+            if isinstance(e.idx, SIdx) and bt and e.idx.value >= bt.w:
                 self.err(where, "constant bit select out of range")
             return SvT(1, False, bt.bit if bt else False)
         if isinstance(e, SPsel):
@@ -629,8 +641,8 @@ class _Check:
         if isinstance(e, SIpsel):
             bt = self.expr(where, e.base, env, gvars)
             self._idx(where, e.start, env, gvars)
-            if isinstance(e.start, SConst) and bt:
-                s = int(e.start.value, 2)
+            if isinstance(e.start, SIdx) and bt:
+                s = e.start.value
                 lo = s - e.width + 1 if e.down else s
                 if lo < 0 or lo + e.width > bt.w:
                     self.err(where, "constant indexed select out of range")

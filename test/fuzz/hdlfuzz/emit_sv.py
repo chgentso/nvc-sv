@@ -18,7 +18,8 @@
 """SV IR -> SystemVerilog text (dut.sv, tb.sv).  Deterministic; every
 operator is parenthesised, so the text has no precedence question."""
 
-from .svir import (SvT, SvStruct, SvMem, SRef, SConst, SGVar, SBsel, SPsel,
+from .svir import (SvT, SvStruct, SvMem, SRef, SConst, SGVar, SIdx, SBsel,
+                   SPsel,
                    SIpsel, SFsel, SMsel, SCat, SRep, SUn, SBin, SCond, SCast,
                    SAsg, SIf, SCase, SAssign, SComb, SFF, SInst, SGenFor,
                    SGenIf, SMonitor, TB_NAME, FIRST_NS, width)
@@ -39,9 +40,6 @@ def vdecl(t):
 
 
 def const(t, v):
-    if t.w == 32 and t.signed and t.bit:
-        n = int(v, 2)
-        return str(n - (1 << 32) if n >> 31 else n)
     s = "s" if t.signed else ""
     if t.w > 16 and all(c in "01" for c in v) and t.w % 4 == 0:
         return "%d'%sh%s" % (t.w, s, "%0*x" % (t.w // 4, int(v, 2)))
@@ -63,6 +61,8 @@ def expr(e):
         return const(e.t, e.value)
     if isinstance(e, SGVar):
         return gvar(e)
+    if isinstance(e, SIdx):
+        return str(e.value)
     if isinstance(e, SBsel):
         return "%s[%s]" % (expr(e.base), expr(e.idx))
     if isinstance(e, SPsel):
