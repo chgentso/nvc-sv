@@ -3119,16 +3119,16 @@ static void island_layout_arm(analyze_ctx_t *ctx, vlog_island_t *isl,
          bytes += sig->two_state ? plane : 2u * plane;
          n++;
       }
-      if (!ok || n == 0 || bytes > ISLAND_GUARD_MAX_BYTES)
+      if (!ok || bytes > ISLAND_GUARD_MAX_BYTES)
          continue;
 
       ip->guard_off = offset;
       offset += 8u;
       ip->guard_star = star;
       ip->n_guard = n;
-      ip->guard_sig = xmalloc_array(n, sizeof(uint32_t));
-      ip->guard_snap = xmalloc_array(n, sizeof(uint32_t));
-      ip->guard_init = xmalloc_array(n, sizeof(bool));
+      ip->guard_sig = xmalloc_array(MAX(n, 1u), sizeof(uint32_t));
+      ip->guard_snap = xmalloc_array(MAX(n, 1u), sizeof(uint32_t));
+      ip->guard_init = xmalloc_array(MAX(n, 1u), sizeof(bool));
       uint32_t k = 0;
       for (uint32_t r = 0; r < ip->nreads; r++) {
          if (island_proc_writes(ip, ip->reads[r]))

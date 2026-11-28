@@ -412,6 +412,10 @@ typedef struct _rt_island {
    struct _island_clk_group *clk_fanout;   // RT_ISIG_CLK_FANOUT
 } rt_island_t;
 
+// Flags of rt_island_set_reset_comb
+#define RT_ISLAND_RESET_SKIP   (1u << 0)   // Reset function only records
+#define RT_ISLAND_RESET_COMB0  (1u << 1)   // Has an always_comb block
+
 // rt_island_t.spec_sv: a SystemVerilog island running a speculative variant
 #define RT_ISLAND_SPEC_SV_A    (1u << 0)   // "$a": state must stay all 0/1
 #define RT_ISLAND_SPEC_SV_FB   (1u << 1)   // Keep RT_ISIG_SPEC_FB signals
@@ -581,7 +585,7 @@ void *rt_island_begin(rt_model_t *m, rt_island_mgr_t **mgr_p,
                       uint32_t state_bytes, uint32_t nsigs,
                       uint32_t ndomains);
 void rt_island_set_reset_comb(void *handle, jit_handle_t reset_handle,
-                              void *reset_ctx, bool skip_reset);
+                              void *reset_ctx, uint32_t flags);
 void rt_island_set_sparse(void *handle, uint32_t sparse_log_off,
                           uint32_t total_state_bytes);
 void rt_island_sparse_write(void *isl_ptr, uint32_t sig_idx,

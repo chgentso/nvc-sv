@@ -5111,7 +5111,7 @@ static void sv_island_set_reset_comb(jit_func_t *func, jit_anchor_t *caller,
                                      jit_scalar_t *args, tlab_t *tlab)
 {
    x_sv_island_set_reset_comb(args[0].pointer, args[1].pointer,
-                              args[2].integer != 0);
+                              (uint32_t)args[2].integer);
    args[0].integer = 0;
 }
 

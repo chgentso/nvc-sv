@@ -2179,12 +2179,15 @@ _Static_assert(offsetof(rt_island_sparse_log_t, data) == 288, "sparse log data")
 _Static_assert(sizeof(rt_island_sparse_entry_t) == 16, "sparse entry size");
 
 void rt_island_set_reset_comb(void *handle, jit_handle_t reset_handle,
-                              void *reset_ctx, bool skip_reset)
+                              void *reset_ctx, uint32_t flags)
 {
    rt_island_t *isl = handle;
    isl->reset_eval_handle = reset_handle;
    isl->reset_eval_ctx = reset_ctx;
-   isl->skip_sv_reset = skip_reset;
+   isl->skip_sv_reset = !!(flags & RT_ISLAND_RESET_SKIP);
+   // An always_comb block runs once at time zero (island_publish_late)
+   if (flags & RT_ISLAND_RESET_COMB0)
+      isl->has_reset_late = true;
 }
 
 void rt_island_set_sparse(void *handle, uint32_t sparse_log_off,

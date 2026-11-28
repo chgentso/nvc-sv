@@ -11091,12 +11091,12 @@ void *x_sv_island_begin(struct _ffi_closure *closure, uint32_t state_bytes,
 }
 
 void x_sv_island_set_reset_comb(void *handle, struct _ffi_closure *closure,
-                                bool skip_reset)
+                                uint32_t flags)
 {
    ffi_closure_t *c = (ffi_closure_t *)closure;
    jit_handle_t rh = c != NULL ? c->handle : JIT_HANDLE_INVALID;
    void *rctx = (c != NULL && c->nargs > 0) ? c->args[0].pointer : NULL;
-   rt_island_set_reset_comb(handle, rh, rctx, skip_reset);
+   rt_island_set_reset_comb(handle, rh, rctx, flags);
 }
 
 void x_sv_island_set_sparse(void *handle, uint32_t sparse_log_off,

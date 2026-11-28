@@ -41822,7 +41822,8 @@ static mir_block_t vlog_island_guard_check(vlog_gen_t *g,
    mir_value_t changed = mir_build_cmp(mu, MIR_CMP_EQ, word,
                                        mir_const(mu, t_offset,
                                                  ISLAND_GUARD_RUN));
-   mir_value_t *cur LOCAL = xmalloc_array(ip->n_guard, sizeof(mir_value_t));
+   mir_value_t *cur LOCAL = xmalloc_array(MAX(ip->n_guard, 1u),
+                                          sizeof(mir_value_t));
    for (uint32_t k = 0; k < ip->n_guard; k++) {
       const island_sig_t *s = &(isl->sigs[ip->guard_sig[k]]);
       cur[k] = vlog_island_guard_load(g, s, s->a_off);
@@ -41839,7 +41840,8 @@ static mir_block_t vlog_island_guard_check(vlog_gen_t *g,
    mir_build_cond(mu, changed, run_bb, skip_bb);
 
    mir_set_cursor(mu, run_bb, MIR_APPEND);
-   g->island_run_vals = xmalloc_array(ip->n_guard, sizeof(mir_value_t));
+   g->island_run_vals = xmalloc_array(MAX(ip->n_guard, 1u),
+                                      sizeof(mir_value_t));
    memcpy(g->island_run_vals, cur, ip->n_guard * sizeof(mir_value_t));
    return skip_bb;
 }

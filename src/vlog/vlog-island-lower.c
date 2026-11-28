@@ -1717,10 +1717,22 @@ void vlog_island_lower_emit_init(vlog_island_lower_ctx_t *ctx,
          else
             r_cl = mir_const(inst_mu, t_offset, 0);
 
+         // An always_comb block runs at time zero even when it assigns
+         // nothing the island publishes (only reports a violation)
+         bool has_comb0 = false;
+         for (uint32_t p = 0; p < isl->nprocs && !has_comb0; p++) {
+            const island_proc_t *ip = &(isl->procs[p]);
+            if (m2->fused_proc[p] && ip->kind == IPROC_COMB) {
+               const vlog_always_kind_t ak = vlog_subkind(ip->stmt);
+               has_comb0 = ak == V_ALWAYS_COMB || ak == V_ALWAYS_COMB_DONE;
+            }
+         }
+         const unsigned rflags = (m2->skip_sv_reset ? RT_ISLAND_RESET_SKIP : 0)
+            | (has_comb0 ? RT_ISLAND_RESET_COMB0 : 0);
          mir_value_t r_args[] = {
             handle,
             r_cl,
-            mir_const(inst_mu, t_offset, m2->skip_sv_reset ? 1 : 0),
+            mir_const(inst_mu, t_offset, rflags),
          };
          mir_value_t r_res = mir_build_fcall(
             inst_mu, ident_new("__sv_island_set_reset_comb"),
