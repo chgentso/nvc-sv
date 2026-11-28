@@ -3546,3 +3546,10 @@ vpi_probe_force2 shell
 vlog_island_gclk_delta1 shell
 vpi_probe_finish1 shell
 vhpi_probe_put1 shell
+vlog_condsign1 verilog,gold
+vlog_logandx1 verilog,gold
+vlog_negx1 verilog,gold
+vlog_redshift1 verilog,gold
+vlog_condstruct1 verilog,gold
+vlog_memsens1 verilog,gold
+vlog_initev2 verilog,gold

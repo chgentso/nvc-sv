@@ -206,8 +206,30 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
             root = vlog_value(root);
 
          if (v != root && vlog_kind(root) == V_REF && vlog_has_ref(root)
-             && hset_contains(set, vlog_ref(root)))
+             && hset_contains(set, vlog_ref(root))) {
+            // The variable is already in the list or is local but the
+            // indices of the selects are still read
+            for (vlog_node_t it = v; it != root; it = vlog_value(it)) {
+               switch (vlog_kind(it)) {
+               case V_BIT_SELECT:
+                  {
+                     const int nparams = vlog_params(it);
+                     for (int i = 0; i < nparams; i++)
+                        build_sensitivity(ctrl, vlog_param(it, i), set,
+                                          is_comb);
+                  }
+                  break;
+               case V_PART_SELECT:
+                  build_sensitivity(ctrl, vlog_left(it), set, is_comb);
+                  if (vlog_subkind(it) != V_RANGE_CONST)
+                     build_sensitivity(ctrl, vlog_right(it), set, is_comb);
+                  break;
+               default:
+                  break;
+               }
+            }
             break;
+         }
 
          vlog_node_t lsp = is_non_event_root(root) ? NULL
             : vlog_longest_static_prefix(v);

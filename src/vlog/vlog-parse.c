@@ -1664,13 +1664,16 @@ static vlog_node_t p_integral_number(void)
             return v;
          }
       }
-      return p_unsigned_number();
+      vlog_node_t v = p_unsigned_number();
+      vlog_set_flags(v, VLOG_F_UNSIZED);
+      return v;
    }
    else {
       number_t n;
-      bool fill = false;
+      bool fill = false, unsized = false;
       if (consume(tNUMBER)) {
          const char *text = state.last_lval.str;
+         unsized = text[0] == '\'';
          if (text[0] == '\'' && text[1] != 's' && text[1] != 'S'
              && strchr("01xXzZ", text[1]) != NULL && text[2] == '\0') {
             // Unbased unsized literal fills the context
@@ -1689,6 +1692,8 @@ static vlog_node_t p_integral_number(void)
       vlog_set_number(v, n);
       if (fill)
          vlog_set_flags(v, VLOG_F_FILL);
+      else if (unsized)
+         vlog_set_flags(v, VLOG_F_UNSIZED);
       vlog_set_loc(v, CURRENT_LOC);
       return v;
    }

@@ -637,6 +637,7 @@ typedef enum {
    VLOG_F_IMPLICIT = VLOG_F_FORWARD, // On a constraint prototype without extern
    VLOG_F_CALLER = VLOG_F_FORWARD,   // On the this of a name in local::
    VLOG_F_OPEN_PACKED = VLOG_F_WILDCARD,  // On an unsized packed dimension
+   VLOG_F_UNSIZED = VLOG_F_EXTERN,   // On a number literal without a size
    VLOG_F_IMPLICIT_NET = VLOG_F_FORWARD,  // On the type of a net declared by its use
    VLOG_F_OVERRIDABLE = VLOG_F_GENERIC,   // On a local parameter bound to a parameter
    VLOG_F_OVERRIDDEN = VLOG_F_FILL,       // ... or type parameter given a value by the instance
