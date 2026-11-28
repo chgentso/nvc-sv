@@ -193,6 +193,7 @@ typedef struct _rt_model {
    bool               sva_flush;
    bool               finished;
    bool               blocking_update;
+   bool               procq_is_current;
    bool               psl_cover_assert;
    bool               has_verilog;
    bool               has_level_trigger;
@@ -4625,7 +4626,9 @@ static void procq_do(rt_model_t *m, rt_wakeable_t *obj, defer_fn_t fn,
    }
    else {
       deferq_do(&m->procq, fn, arg);
-      m->quiet.next_is_delta |= m->blocking_update;
+      // A process woken by a blocking update runs in the next delta cycle,
+      // except while the islands evaluate before the processes of this one
+      m->quiet.next_is_delta |= m->blocking_update & !m->procq_is_current;
    }
 
    set_pending(obj);
@@ -5776,6 +5779,9 @@ static void model_cycle_body(rt_model_t *m)
    run_callbacks(m, START_OF_PROCESSES);
 
    if (unlikely(m->islands != NULL)) {
+      // Processes woken here run in this delta cycle, as when the
+      // continuous assignments the islands replace update their nets
+      m->procq_is_current = true;
       rt_island_promote_deferred(m->islands);
       if (unlikely(m->has_verilog) && rt_island_has_sv_dirty(m->islands)) {
          for (unsigned pass = 0; pass < 16; pass++) {
@@ -5794,9 +5800,10 @@ static void model_cycle_body(rt_model_t *m)
             if (!rt_island_has_sv_dirty(m->islands))
                break;
          }
-         if (unlikely(m->force_stop))
-            return;
       }
+      m->procq_is_current = false;
+      if (unlikely(m->force_stop))
+         return;
    }
 
    if (m->shuffle)
