@@ -18,12 +18,15 @@ python3 -m hdlfuzz campaign --build <nvc build dir> --seeds 0..4999 --tier V1 \
                             --workers 2 --out /tmp/camp
 python3 -m hdlfuzz buckets  /tmp/camp                          # bucket summary
 python3 -m unittest discover -s tests -t .                     # unit tests (no simulator needed)
+python3 -m hdlfuzz gen --tier S1 --cases 0..9 --out /tmp/svcases  # SystemVerilog cases
+python3 -m hdlfuzz probe   CASE --build <dir> --work W --a ref --b icarus  # SV triage
+python3 -m hdlfuzz reduce  CASE --build <dir> --work W --a ref --b default --out DIR
 ```
 
 ## Cases
 
 A case is a directory with `case.json` (`format`, `run`, `ir`), `dut.vhd` and
-`tb.vhd`; the top entity is `fz_tb`, the design instance `dut`. See
+`tb.vhd` (tier V1) or `dut.sv` and `tb.sv` (tier S1); the top entity is `fz_tb`, the design instance `dut`. See
 [FORMAT.md](FORMAT.md). The same seed always gives the same bytes. Hand-written
 cases in the same layout live in `cases/`.
 
@@ -37,6 +40,21 @@ three deltas after it, so delta-timing bugs are exercised. Observers: per-signal
 monitors (`FZ M`), a per-cycle sampler (`FZ S`), a final dump (`FZ F`), the end
 marker (`FZ END`) and an optional VCD.
 
+Tier S1 (`hdlfuzz/gen_sv.py`, `--tier S1`): SystemVerilog RTL. `assign`,
+`always_comb`, `always @*`, `always_ff` / `always` flip-flops on both edges
+with sync or async reset, blocking and non-blocking assignments, if, case,
+casez (unique, unique0, priority), logic and bit vectors of 1 to 130 bits,
+signed and unsigned, `* / %` (x on division by zero), shifts, reductions,
+concatenation, replication, constant, dynamic and indexed part selects (in
+and out of range), `?:` with x conditions, casts, packed structs, memories
+with read and write ports, generate for / if, three levels of hierarchy, a
+second clock, a gated and a divided clock, x/z on inputs; nine profiles
+and two observer profiles (`full`: monitors in every module, VCD, internal
+final dump; `sparse`: sampled and final outputs only).  The designs are
+race free by construction (a time grid per event kind, FORMAT.md "SV
+timing"), so every difference between simulators is either a bug or one
+of the named class B rules below.
+
 ## Configurations (`--configs`, default all)
 
 | name | what |
@@ -48,6 +66,15 @@ marker (`FZ END`) and an optional VCD.
 | `spec` | elaborated with `NVC_ISLAND_SPEC=1` (speculative 2-state islands), run with `NVC_ISLAND_SPEC_START=0` (promotion from the start) |
 | `specA` | `spec` plus `NVC_ISLAND_SPEC_FORCE=A` (all eligible islands in 2-state from t=0) |
 | `ghdl` | GHDL, when `--ghdl` points at a binary (`auto` searches `PATH`) |
+| `stress` | `NVC_ISLAND_SPEC_STRESS=2` (promotion check every delta, deopt of every Mode A island each 2 deltas), from the start |
+| `icarus` | Icarus Verilog (`iverilog -g2012`), SV cases; `--icarus auto` searches `PATH`, then `$OSS_CAD_SUITE/bin` |
+| `verilator` | Verilator `--binary --timing`, clean SV cases only, 1 in `--verilator-every` (default 3) by seed |
+| `svsim`, `svsim_arm0`, `svsim_2s0` | the planned SV engine (`--sv-engine=fast`, with `NVC_SVSIM_ARM=0` / `NVC_SVSIM_2S=0`); skipped while the build lacks the option |
+
+Default list: VHDL `ref default nospec nofast spec specA ghdl`; SV `ref
+default nospec nofast specA stress icarus verilator`.  A configuration is a
+named entry in `run.CONFIGS` (elaboration and run arguments and
+environment, capabilities it needs), so new ones need no generator change.
 
 A configuration whose option the build does not know is skipped with a note.
 `--nvc-run-arg` adds arguments to every nvc run step (for triage, e.g.
@@ -65,6 +92,27 @@ reports inside one delta are not sorted before comparing.
 - L2: nvc reports against GHDL as a multiset per time, without deltas.
 - L3: nvc VCD against GHDL VCD on common names, nine values reduced to four,
   last value per time.
+
+SV cases:
+
+- L1 (nvc configurations against `ref`): output lines in order and the
+  VCD, exactly.  Class B, deterministic, not rerun: `order-within-time`
+  (only the order of lines inside one time step differs) and
+  `glitch-within-time` (also the number of changes a monitor sees inside a
+  time step, or whether it saw the time-0 event, while every end-of-step,
+  sampler and final value agrees); the VCD form is
+  `l1-vcd/.../glitch-within-time` (rule `B-sv-order-within-time`; process
+  order in the active region is open, LRM 4.6/4.7).
+- L2 against Icarus: `FZ` lines only (`x-sv-fz-lines-only`); sampler and
+  final values one by one; monitors as per-signal series of the last value
+  per time with equal neighbours merged, starting from the value at the
+  first input application (`x-sv-monitor-last-per-time`,
+  `x-sv-drop-t0-monitor`).
+- L3 against Icarus: VCD on common names from 2 ns on
+  (`x-sv-from-first-input`: Icarus runs `always @*` blocks at time 0).
+- Against Verilator (2-state): sampler lines from `clean_from` and final
+  lines, bits where `ref` has x/z masked (`x-sv-2state-mask`,
+  `x-sv-after-reset`); no monitors, no VCD.
 
 Every normalisation is a named rule recorded with the difference.
 
@@ -98,7 +146,16 @@ smallest cases on disk. Results: `<out>/cases.jsonl`, `<out>/buckets.json`,
 3. Class A: a real bug (islands differ from `ref`, or nvc differs from GHDL
    where the LRM is clear). Class B: an order the LRM leaves open (needs a
    named normalisation rule). Class C: a generator or harness bug.
-4. Reduce the case by hand (the reducer is planned) and add it as a regression
+4. SV cases: `python3 -m hdlfuzz probe <case> --build <build> --work <dir>
+   --a ref --b icarus` prints the signals where two configurations first
+   differ (every signal `$strobe`d every nanosecond); add `--times <ns>
+   --isolate dut.<path>.<signal>` to evaluate that signal's combinational
+   driver alone with the probed values and see which subexpression differs.
+5. SV cases: `python3 -m hdlfuzz reduce <case> --build <build> --work <dir>
+   --a ref --b default --out <dir>` shrinks the case (greedy, on the IR,
+   every candidate legal) while the same kind of difference stays; then
+   finish by hand.
+6. Reduce the case by hand (the reducer is planned) and add it as a regression
    test under `test/regress`; name the test after the root cause.
 
 ## Recall check
@@ -108,14 +165,29 @@ comb-chain delta collapse in 16 of the first 500 V1 seeds (signature
 `l1-report/.../delta-shift/note:fz m #`, first at seed 181). Rerunning this on a
 pre-fix build is the quick check that the fuzzer still finds that class.
 
+Tier S1: a build from before `a22b8a04` (SV islands lost the time-0 value
+changes of always_comb outputs) shows island VCD differences at time 0
+(`l1-vcd/islands-vs-ref/.../t0`) in 15 of the first 200 S1 seeds; the fixed
+build shows none.
+
 ## Status and plan
+
+Tier S1, first campaign (2,000 seeds, about 5,700 cases per hour with two
+workers): no crash, reject or timeout in any nvc configuration; the five
+island configurations always agree with each other (166 cases differ from
+`ref` beyond class B, 883 only in class B); 673 cases differ from Icarus
+and 8 of 178 from Verilator, mostly through a few 4-state expression bugs
+of nvc-sv that both open simulators agree on.  The triage notes and
+reduced repros live with the campaign results, not here.
 
 First campaign (5,000 V1 seeds): zero differences against GHDL; found the
 island slice-wake, a GVN crash, a missing evaluation, extra metavalue warnings
 from islands, report-order differences, and two speculative 2-state value bugs
 (`resize(signed, 1)`, a wide signed multiply). After those fixes, 1,000 seeds
 are exact in `default` and `nofast`; the remaining differences are in `spec` /
-`specA` only. Planned next: the reducer (C4/C5), tier V2 (RAMs, generate,
-functions, records, resets) and an SV tier, more configurations (threads, JIT
-vs interpreter, `-O0`), an observer plugin for VPI/VHPI, and a fixed-seed smoke
-run for the light gate.
+`specA` only. Planned next: the VHDL reducer (C4/C5; `reduce` covers SV
+only), tier V2 (RAMs, generate, functions, records, resets), tier S2/S3
+(intended loops, latches, tasks/functions, force/release, VPI observer),
+the `svsim` configurations once the engine exists, more configurations
+(threads, JIT vs interpreter, `-O0`), an observer plugin for VPI/VHPI, and
+a fixed-seed smoke run for the light gate.
