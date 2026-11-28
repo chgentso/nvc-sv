@@ -64,7 +64,7 @@ run fs NVC_SVSIM_STATS=1 nvc --work=wf -r eng1
 grep -q '^SVSIM: WF.ENG1_UNIT#0 islands (not implemented)$' fs.txt
 run ds NVC_SVSIM_STATS=1 NVC_SV_ENGINE=fast nvc --work=wd -r eng1
 ! grep -q '^SVSIM:' ds.txt
-grep -v '^SVSIM:' fs.txt > fs.cmp
+grep -v '^SVSIM' fs.txt > fs.cmp
 diff -u d.txt fs.cmp
 
 # Waveforms run the whole design in islands in this version
@@ -74,5 +74,5 @@ grep -q '^SVSIM: WF.ENG1_UNIT#0 islands (run option)$' fw.txt
 # Elaboration and run in one command
 run g NVC_SVSIM_STATS=1 nvc --work=wg -a eng1.sv -e --sv-engine=fast eng1 -r
 grep -q '^SVSIM: WG.ENG1_UNIT#0 islands (not implemented)$' g.txt
-grep -v '^SVSIM:' g.txt > g.cmp
+grep -v '^SVSIM' g.txt > g.cmp
 diff -u d.txt g.cmp

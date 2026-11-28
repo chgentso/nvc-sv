@@ -16,23 +16,125 @@
 //
 
 #include "util.h"
+#include "array.h"
+#include "hash.h"
 #include "ident.h"
 #include "option.h"
 #include "svsim/svsim-lower.h"
+#include "svsim/svsim.h"
+#include "vlog/vlog-island-lower.h"
+#include "vlog/vlog-island.h"
 #include "vlog/vlog-node.h"
+#include "vlog/vlog-util.h"
 
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+
+// Cone extraction for --sv-engine=fast
+//
+// The flat island analysis (vlog_island_analyze_flat) classifies the
+// processes of a body and gives their read and write sets.  Each eligible
+// continuous assignment, combinational process and flip-flop process
+// becomes a cone; everything else stays a kernel process and the nets it
+// touches are published.  Then, as the speed spike showed:
+//   - dependencies between cones are taken at bit granularity, so
+//     assignments to different bits of one vector are not a cycle;
+//   - chains whose intermediate nets nobody else sees are merged into one
+//     cone (cone dispatch costs as much as a small cone);
+//   - connected groups of continuous assignments form regions the
+//     runtime may evaluate straight through.
+// The result is the module descriptor of svsim.h.
+
+#define SVSIM_CHUNK_NODES NVC_ISLAND_MAX_NODES
+
+typedef A(uint32_t) u32_list_t;
+
+typedef struct {
+   const island_sig_t *sig;
+   uint32_t            flags;      // svsim_net_flags_t
+   uint32_t            desc;       // Index in the descriptor
+   uint32_t            decl;       // Index in the body declarations
+   bool                child;      // Whole actual of a child port
+   bool                kernel_ref; // Referenced outside the cones
+   u32_list_t          readers;    // Cones (all kinds)
+   u32_list_t          writers;
+} snet_t;
+
+typedef struct {
+   svsim_cone_kind_t kind;
+   uint32_t          flags;        // svsim_cone_flags_t
+   u32_list_t        members;      // Island processes, evaluation order
+   u32_list_t        reads;        // Nets
+   u32_list_t        writes;
+   uint32_t          edge;         // Index into model edges or SVSIM_NONE
+   uint32_t          async_edge;
+   uint32_t          nodes;
+   uint32_t          level;        // Longest combinational path to it
+   uint32_t          rlevel;       // Same, inside its region
+   uint32_t          region;       // Union-find parent over regions
+   uint32_t          rep;          // Union-find parent over merges
+   uint32_t          order;        // Index in the descriptor
+   uint32_t          chunk;
+   uint32_t          local;
+   bool              dead;         // Merged into another cone
+   bool              has_comb;     // Contains a combinational process
+   u32_list_t        succ;         // Combinational successors (bit level)
+} scone_t;
+
+typedef struct {
+   uint32_t net;
+   uint8_t  edge;
+   bool     async;
+} sedge_t;
+
+struct _svsim_model {
+   vlog_node_t         body;
+   ident_t             qual;
+   vlog_island_plan_t *plan;
+   const vlog_island_t *isl;
+   snet_t             *nets;       // [isl->nsigs], sig == NULL if unused
+   uint32_t            nnets;
+   A(scone_t)          cones;
+   A(sedge_t)          edges;
+   uint32_t           *proc_cone;  // [isl->nprocs] or SVSIM_NONE
+   svsim_eject_t      *proc_ej;    // [isl->nprocs]
+   uint32_t            ej_counts[SVSIM_EJ_LAST + 1];
+   uint32_t            n_live;
+   uint32_t            n_merged;
+   uint32_t            n_levels;
+   uint32_t            n_regions;
+   uint32_t            max_region;
+   uint32_t            n_chunks;
+   uint32_t            n_conn_alias;
+   uint32_t            n_conn_expr;
+   uint32_t            n_false_edges;
+   uint32_t            n_cycle_cones;
+   uint32_t            shadow_words;
+   uint32_t           *order;      // Live cones in descriptor order
+};
 
 static bool svsim_run_fallback = false;
 
-static bool svsim_stats_on(void)
+static int svsim_stats_level(void)
+{
+   static int level = -1;
+   if (level < 0) {
+      const char *env = getenv("NVC_SVSIM_STATS");
+      level = (env == NULL || *env == '\0') ? 0 : atoi(env);
+      if (level < 0)
+         level = 0;
+   }
+   return level;
+}
+
+static bool svsim_merge_enabled(void)
 {
    static int on = -1;
    if (on < 0) {
-      const char *env = getenv("NVC_SVSIM_STATS");
-      on = env != NULL && *env != '\0' && *env != '0';
+      const char *env = getenv("NVC_SVSIM_MERGE");
+      on = env == NULL || *env == '\0' || *env != '0';
    }
    return on;
 }
@@ -42,9 +144,18 @@ const char *vlog_svsim_fallback_str(svsim_fallback_t why)
    static const char *map[] = {
       "none", "engine off", "islands mode", "debug statements", "coverage",
       "threads", "run option", "mixed language", "generate body",
-      "not implemented",
+      "not implemented", "interface", "no cones", "comb cycle",
    };
    assert(why <= SVSIM_FB_LAST);
+   return map[why];
+}
+
+static const char *svsim_eject_str(svsim_eject_t why)
+{
+   static const char *map[] = {
+      "none", "island", "generate", "lowering", "shared_write",
+   };
+   assert(why <= SVSIM_EJ_LAST);
    return map[why];
 }
 
@@ -71,29 +182,1160 @@ svsim_fallback_t vlog_svsim_design_fallback(bool cover_counts)
       return SVSIM_FB_NONE;
 }
 
+static void list_add_unique(u32_list_t *l, uint32_t x)
+{
+   for (uint32_t i = 0; i < l->count; i++) {
+      if (l->items[i] == x)
+         return;
+   }
+   APUSH(*l, x);
+}
+
+static bool list_contains(const u32_list_t *l, uint32_t x)
+{
+   for (uint32_t i = 0; i < l->count; i++) {
+      if (l->items[i] == x)
+         return true;
+   }
+   return false;
+}
+
+static uint32_t uf_find(scone_t *cones, uint32_t x, bool region)
+{
+   for (;;) {
+      uint32_t *p = region ? &(cones[x].region) : &(cones[x].rep);
+      if (*p == x)
+         return x;
+      uint32_t *pp = region ? &(cones[*p].region) : &(cones[*p].rep);
+      *p = *pp;   // Path halving
+      x = *p;
+   }
+}
+
+static void svsim_model_free(svsim_model_t *m)
+{
+   if (m == NULL)
+      return;
+
+   for (uint32_t i = 0; i < m->nnets; i++) {
+      ACLEAR(m->nets[i].readers);
+      ACLEAR(m->nets[i].writers);
+   }
+   for (uint32_t i = 0; i < m->cones.count; i++) {
+      scone_t *c = &(m->cones.items[i]);
+      ACLEAR(c->members);
+      ACLEAR(c->reads);
+      ACLEAR(c->writes);
+      ACLEAR(c->succ);
+   }
+   ACLEAR(m->cones);
+   ACLEAR(m->edges);
+   free(m->nets);
+   free(m->proc_cone);
+   free(m->proc_ej);
+   free(m->order);
+   vlog_island_plan_free(m->plan);
+   free(m);
+}
+
+////////////////////////////////////////////////////////////////////////////
+// Process eligibility
+
+static void eject_proc(svsim_model_t *m, uint32_t p, svsim_eject_t why)
+{
+   assert(m->proc_ej[p] == SVSIM_EJ_NONE);
+   m->proc_ej[p] = why;
+}
+
+static void classify_procs(svsim_model_t *m, mir_unit_t *inst_mu)
+{
+   const vlog_island_t *isl = m->isl;
+
+   hash_t *sig_map = hash_new(MAX(16u, isl->nsigs * 2));
+   for (uint32_t i = 0; i < isl->nsigs; i++)
+      hash_put(sig_map, isl->sigs[i].decl, (void *)&(isl->sigs[i]));
+
+   for (uint32_t p = 0; p < isl->nprocs; p++) {
+      const island_proc_t *ip = &(isl->procs[p]);
+      if (ip->from_gen)
+         eject_proc(m, p, SVSIM_EJ_GENERATE);
+      else if (!vlog_island_proc_lowerable(isl, ip, sig_map, inst_mu))
+         eject_proc(m, p, SVSIM_EJ_LOWERING);
+   }
+
+   hash_free(sig_map);
+
+   // A net written by a cone must have no other writer outside the cones:
+   // eject the remaining writers of a net that an ejected process writes
+   bool *kernel_w LOCAL = xcalloc_array(MAX(1u, isl->nsigs), sizeof(bool));
+   bool changed;
+   do {
+      changed = false;
+      for (uint32_t p = 0; p < isl->nprocs; p++) {
+         const island_proc_t *ip = &(isl->procs[p]);
+         if (m->proc_ej[p] == SVSIM_EJ_NONE)
+            continue;
+         for (uint32_t j = 0; j < ip->nwrites; j++)
+            kernel_w[ip->writes[j]] = true;
+      }
+      for (uint32_t p = 0; p < isl->nprocs; p++) {
+         const island_proc_t *ip = &(isl->procs[p]);
+         if (m->proc_ej[p] != SVSIM_EJ_NONE)
+            continue;
+         for (uint32_t j = 0; j < ip->nwrites; j++) {
+            const island_sig_t *s = &(isl->sigs[ip->writes[j]]);
+            const bool in_port = s->port != NULL
+               && vlog_kind(s->port) == V_PORT_DECL
+               && vlog_subkind(s->port) != V_PORT_OUTPUT;
+            if (kernel_w[ip->writes[j]] || in_port) {
+               eject_proc(m, p, SVSIM_EJ_SHARED_WRITE);
+               changed = true;
+               break;
+            }
+         }
+      }
+   } while (changed);
+}
+
+////////////////////////////////////////////////////////////////////////////
+// Nets
+
+typedef struct {
+   svsim_model_t *model;
+   hash_t        *decl_net;   // Declaration -> net index + 1
+} ref_scan_t;
+
+static int net_of_decl(hash_t *decl_net, vlog_node_t decl)
+{
+   if (decl != NULL && vlog_kind(decl) == V_PORT_DECL && vlog_has_ref(decl)) {
+      void *v = hash_get(decl_net, vlog_ref(decl));
+      if (v != NULL)
+         return (int)((uintptr_t)v - 1);
+   }
+   void *v = hash_get(decl_net, decl);
+   return v == NULL ? -1 : (int)((uintptr_t)v - 1);
+}
+
+static void kernel_ref_cb(vlog_node_t v, void *arg)
+{
+   ref_scan_t *rs = arg;
+   if (vlog_kind(v) != V_REF || !vlog_has_ref(v))
+      return;
+
+   const int n = net_of_decl(rs->decl_net, vlog_ref(v));
+   if (n >= 0)
+      rs->model->nets[n].kernel_ref = true;
+}
+
+static void scan_inst_list(svsim_model_t *m, ref_scan_t *rs, vlog_node_t s)
+{
+   const int ninst = vlog_stmts(s);
+   for (int i = 0; i < ninst; i++) {
+      vlog_node_t inst = vlog_stmt(s, i);
+      if (vlog_kind(inst) != V_MOD_INST) {
+         vlog_visit(inst, kernel_ref_cb, rs);
+         continue;
+      }
+
+      const int nconns = vlog_params(inst);
+      for (int j = 0; j < nconns; j++) {
+         vlog_node_t conn = vlog_param(inst, j);
+         if (vlog_kind(conn) != V_PORT_CONN || !vlog_has_value(conn))
+            continue;
+
+         vlog_node_t value = vlog_value(conn);
+         const int n = (vlog_kind(value) == V_REF && vlog_has_ref(value))
+            ? net_of_decl(rs->decl_net, vlog_ref(value)) : -1;
+         if (n >= 0) {
+            // Whole net: the child port can share its storage slot when
+            // the shapes agree (decided when the instances register)
+            m->nets[n].child = true;
+            m->n_conn_alias++;
+         }
+         else if (vlog_kind(value) == V_REF)
+            m->n_conn_alias++;   // Net outside the cones
+         else {
+            // An expression stays a kernel port map in M1: the nets it
+            // reads are published (connect cones need the formal's width
+            // in this instance)
+            vlog_visit(value, kernel_ref_cb, rs);
+            m->n_conn_expr++;
+         }
+      }
+   }
+}
+
+static void build_nets(svsim_model_t *m)
+{
+   const vlog_island_t *isl = m->isl;
+
+   m->nnets = isl->nsigs;
+   m->nets = xcalloc_array(MAX(1u, m->nnets), sizeof(snet_t));
+
+   hash_t *decl_idx = hash_new(64);
+   const int ndecls = vlog_decls(m->body);
+   for (int i = 0; i < ndecls; i++)
+      hash_put(decl_idx, vlog_decl(m->body, i), (void *)(uintptr_t)(i + 1));
+
+   bool *used LOCAL = xcalloc_array(MAX(1u, isl->nsigs), sizeof(bool));
+   for (uint32_t p = 0; p < isl->nprocs; p++) {
+      if (m->proc_ej[p] != SVSIM_EJ_NONE)
+         continue;
+      const island_proc_t *ip = &(isl->procs[p]);
+      for (uint32_t j = 0; j < ip->nreads; j++)
+         used[ip->reads[j]] = true;
+      for (uint32_t j = 0; j < ip->nwrites; j++)
+         used[ip->writes[j]] = true;
+      if (ip->kind == IPROC_FF) {
+         const island_domain_t *dom = &(isl->domains[ip->domain_id]);
+         used[dom->clk_sig] = true;
+         if (dom->rst_sig >= 0)
+            used[dom->rst_sig] = true;
+      }
+   }
+
+   hash_t *decl_net = hash_new(MAX(16u, isl->nsigs * 2));
+   for (uint32_t i = 0; i < isl->nsigs; i++) {
+      if (!used[i])
+         continue;
+
+      const island_sig_t *s = &(isl->sigs[i]);
+      snet_t *n = &(m->nets[i]);
+      n->sig = s;
+      n->desc = SVSIM_NONE;
+
+      void *di = hash_get(decl_idx, s->decl);
+      if (di == NULL && s->port != NULL)
+         di = hash_get(decl_idx, s->port);
+      n->decl = (di == NULL || s->gen_path != NULL)
+         ? SVSIM_NONE : (uint32_t)((uintptr_t)di - 1);
+
+      if (s->port != NULL)
+         n->flags |= SVSIM_NET_PORT;
+      if (s->two_state)
+         n->flags |= SVSIM_NET_TWO_STATE;
+      if (vlog_has_type(s->decl) && vlog_is_signed(s->decl))
+         n->flags |= SVSIM_NET_SIGNED;
+      if (s->glitch_off != 0)
+         n->flags |= SVSIM_NET_GLITCH;
+      // Hierarchical references, forces and the like; a net the island
+      // analysis only shares with a child instance (SHARED_EJECTED) is
+      // classified by the port connection scan below
+      if (s->eject_reason != ISIG_EJ_NONE
+          && s->eject_reason != ISIG_EJ_SHARED_EJECTED)
+         n->kernel_ref = true;
+
+      hash_put(decl_net, s->decl, (void *)(uintptr_t)(i + 1));
+   }
+   hash_free(decl_idx);
+
+   // Everything in the body that is not a cone runs in the kernel and
+   // reads or writes the kernel signals of the nets it names
+   hset_t *cone_stmts = hset_new(64);
+   for (uint32_t p = 0; p < isl->nprocs; p++) {
+      if (m->proc_ej[p] == SVSIM_EJ_NONE)
+         hset_insert(cone_stmts, isl->procs[p].stmt);
+   }
+
+   ref_scan_t rs = { .model = m, .decl_net = decl_net };
+   const int nstmts = vlog_stmts(m->body);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(m->body, i);
+      if (hset_contains(cone_stmts, s))
+         continue;
+      else if (vlog_kind(s) == V_INST_LIST)
+         scan_inst_list(m, &rs, s);
+      else
+         vlog_visit(s, kernel_ref_cb, &rs);
+   }
+   hset_free(cone_stmts);
+   hash_free(decl_net);
+}
+
+////////////////////////////////////////////////////////////////////////////
+// Cones
+
+static uint32_t find_edge(svsim_model_t *m, uint32_t net, uint8_t edge,
+                          bool async)
+{
+   for (uint32_t i = 0; i < m->edges.count; i++) {
+      const sedge_t *e = &(m->edges.items[i]);
+      if (e->net == net && e->edge == edge && e->async == async)
+         return i;
+   }
+   sedge_t e = { .net = net, .edge = edge, .async = async };
+   APUSH(m->edges, e);
+   return m->edges.count - 1;
+}
+
+static bool reads_own_writes(const island_proc_t *ip)
+{
+   for (uint32_t i = 0; i < ip->nreads; i++) {
+      for (uint32_t j = 0; j < ip->nwrites; j++) {
+         if (ip->reads[i] == ip->writes[j])
+            return true;
+      }
+   }
+   return false;
+}
+
+static void build_cones(svsim_model_t *m)
+{
+   const vlog_island_t *isl = m->isl;
+
+   m->proc_cone = xmalloc_array(MAX(1u, isl->nprocs), sizeof(uint32_t));
+
+   for (uint32_t p = 0; p < isl->nprocs; p++) {
+      m->proc_cone[p] = SVSIM_NONE;
+      if (m->proc_ej[p] != SVSIM_EJ_NONE)
+         continue;
+
+      const island_proc_t *ip = &(isl->procs[p]);
+      const uint32_t id = m->cones.count;
+
+      scone_t c = {
+         .edge       = SVSIM_NONE,
+         .async_edge = SVSIM_NONE,
+         .nodes      = ip->node_count,
+         .region     = id,
+         .rep        = id,
+      };
+      APUSH(c.members, p);
+
+      switch (ip->kind) {
+      case IPROC_ASSIGN:
+         c.kind = SVSIM_CONE_ASSIGN;
+         c.flags |= SVSIM_CF_RESET_RUN;
+         break;
+      case IPROC_COMB:
+         c.kind = SVSIM_CONE_COMB;
+         c.has_comb = true;
+         if (ip->arm_off != 0)
+            c.flags |= SVSIM_CF_ARM_WAIT;
+         if (vlog_kind(ip->stmt) == V_ALWAYS) {
+            switch (vlog_subkind(ip->stmt)) {
+            case V_ALWAYS_COMB:
+            case V_ALWAYS_COMB_DONE:
+            case V_ALWAYS_LATCH:
+            case V_ALWAYS_LATCH_DONE:
+               c.flags |= SVSIM_CF_RESET_RUN;
+               break;
+            default:
+               break;
+            }
+         }
+         if (reads_own_writes(ip))
+            c.flags |= SVSIM_CF_SELF_READ;
+         break;
+      case IPROC_FF:
+         {
+            c.kind = SVSIM_CONE_FF;
+            const island_domain_t *dom = &(isl->domains[ip->domain_id]);
+            c.edge = find_edge(m, dom->clk_sig,
+                               dom->clk_posedge
+                               ? SVSIM_EDGE_POS : SVSIM_EDGE_NEG, false);
+            if (dom->rst_sig >= 0)
+               c.async_edge = find_edge(m, dom->rst_sig,
+                                        dom->rst_posedge
+                                        ? SVSIM_EDGE_POS : SVSIM_EDGE_NEG,
+                                        true);
+         }
+         break;
+      }
+
+      for (uint32_t j = 0; j < ip->nreads; j++) {
+         APUSH(c.reads, ip->reads[j]);
+         list_add_unique(&(m->nets[ip->reads[j]].readers), id);
+      }
+      for (uint32_t j = 0; j < ip->nwrites; j++) {
+         APUSH(c.writes, ip->writes[j]);
+         list_add_unique(&(m->nets[ip->writes[j]].writers), id);
+         if (c.kind == SVSIM_CONE_FF
+             && (m->nets[ip->writes[j]].flags & SVSIM_NET_GLITCH))
+            c.flags |= SVSIM_CF_NO_SKIP;
+      }
+
+      APUSH(m->cones, c);
+      m->proc_cone[p] = id;
+   }
+}
+
+////////////////////////////////////////////////////////////////////////////
+// Bit-level combinational graph
+
+static bool proc_range(const island_proc_t *ip, uint32_t sig, bool write,
+                       uint32_t k, uint64_t *lo, uint64_t *hi)
+{
+   const island_bit_range_t *r = write ? ip->wranges : ip->rranges;
+   const uint32_t n = write ? ip->nwranges : ip->nrranges;
+   uint32_t seen = 0;
+   for (uint32_t i = 0; i < n; i++) {
+      if (r[i].sig == sig && seen++ == k) {
+         *lo = r[i].lo;
+         *hi = r[i].hi;
+         return true;
+      }
+   }
+   return false;
+}
+
+// Whether a write of sig by process pu can change a bit process pv reads
+static bool procs_overlap(const vlog_island_t *isl, uint32_t pu, uint32_t pv,
+                          uint32_t sig)
+{
+   const island_proc_t *u = &(isl->procs[pu]);
+   const island_proc_t *v = &(isl->procs[pv]);
+
+   uint64_t wlo, whi, rlo, rhi;
+   if (u->ranges_whole || v->ranges_whole
+       || !proc_range(u, sig, true, 0, &wlo, &whi)
+       || !proc_range(v, sig, false, 0, &rlo, &rhi))
+      return true;   // Whole signal on one side
+
+   for (uint32_t i = 0; proc_range(u, sig, true, i, &wlo, &whi); i++) {
+      for (uint32_t j = 0; proc_range(v, sig, false, j, &rlo, &rhi); j++) {
+         if (wlo <= rhi && rlo <= whi)
+            return true;
+      }
+   }
+   return false;
+}
+
+static void build_graph(svsim_model_t *m)
+{
+   const vlog_island_t *isl = m->isl;
+
+   for (uint32_t n = 0; n < m->nnets; n++) {
+      snet_t *net = &(m->nets[n]);
+      if (net->sig == NULL)
+         continue;
+
+      bool false_edge = false;
+      for (uint32_t i = 0; i < net->writers.count; i++) {
+         const uint32_t u = net->writers.items[i];
+         scone_t *cu = &(m->cones.items[u]);
+         if (cu->kind == SVSIM_CONE_FF)
+            continue;
+         for (uint32_t j = 0; j < net->readers.count; j++) {
+            const uint32_t v = net->readers.items[j];
+            const scone_t *cv = &(m->cones.items[v]);
+            if (u == v || cv->kind == SVSIM_CONE_FF)
+               continue;
+            if (procs_overlap(isl, cu->members.items[0],
+                              cv->members.items[0], n))
+               list_add_unique(&(cu->succ), v);
+            else {
+               false_edge = true;
+               m->n_false_edges++;
+            }
+         }
+      }
+
+      if (false_edge)
+         net->flags |= SVSIM_NET_BITORDER;
+   }
+}
+
+// Kahn's algorithm over the live combinational cones; returns false if
+// a cycle remains and fills topo (live combinational cones) otherwise
+static bool topo_sort(svsim_model_t *m, u32_list_t *topo)
+{
+   const uint32_t ncones = m->cones.count;
+   uint32_t *indeg LOCAL = xcalloc_array(MAX(1u, ncones), sizeof(uint32_t));
+
+   for (uint32_t u = 0; u < ncones; u++) {
+      const scone_t *c = &(m->cones.items[u]);
+      if (c->dead || c->kind == SVSIM_CONE_FF)
+         continue;
+      for (uint32_t i = 0; i < c->succ.count; i++)
+         indeg[c->succ.items[i]]++;
+   }
+
+   uint32_t ncomb = 0;
+   for (uint32_t u = 0; u < ncones; u++) {
+      const scone_t *c = &(m->cones.items[u]);
+      if (c->dead || c->kind == SVSIM_CONE_FF)
+         continue;
+      ncomb++;
+      if (indeg[u] == 0)
+         APUSH(*topo, u);
+   }
+
+   for (uint32_t i = 0; i < topo->count; i++) {
+      const scone_t *c = &(m->cones.items[topo->items[i]]);
+      for (uint32_t j = 0; j < c->succ.count; j++) {
+         if (--indeg[c->succ.items[j]] == 0)
+            APUSH(*topo, c->succ.items[j]);
+      }
+   }
+
+   if (topo->count != ncomb) {
+      m->n_cycle_cones = ncomb - topo->count;
+      return false;
+   }
+   return true;
+}
+
+////////////////////////////////////////////////////////////////////////////
+// Merging single-reader chains
+
+#define NET_OBSERVED (SVSIM_NET_PUB | SVSIM_NET_PORT | SVSIM_NET_CLOCK \
+                      | SVSIM_NET_MEM | SVSIM_NET_GLITCH)
+
+static bool net_hidden(const svsim_model_t *m, uint32_t n)
+{
+   const snet_t *net = &(m->nets[n]);
+   return !net->kernel_ref && !net->child && !(net->flags & NET_OBSERVED)
+      && net->sig->nelems == 1;
+}
+
+static bool mergeable(const scone_t *c)
+{
+   // Only cones that run at time zero and have no state of their own
+   return c->kind != SVSIM_CONE_FF && (c->flags & SVSIM_CF_RESET_RUN)
+      && !(c->flags & (SVSIM_CF_ARM_WAIT | SVSIM_CF_SELF_READ));
+}
+
+// The single cone reading every net u writes, if all are hidden
+static uint32_t sole_reader(svsim_model_t *m, uint32_t u)
+{
+   const scone_t *c = &(m->cones.items[u]);
+   uint32_t reader = SVSIM_NONE;
+
+   for (uint32_t i = 0; i < c->writes.count; i++) {
+      const uint32_t n = c->writes.items[i];
+      const snet_t *net = &(m->nets[n]);
+      if (!net_hidden(m, n))
+         return SVSIM_NONE;
+      for (uint32_t j = 0; j < net->writers.count; j++) {
+         if (uf_find(m->cones.items, net->writers.items[j], false) != u)
+            return SVSIM_NONE;
+      }
+      for (uint32_t j = 0; j < net->readers.count; j++) {
+         const uint32_t r = uf_find(m->cones.items, net->readers.items[j],
+                                    false);
+         if (r == u)
+            continue;
+         else if (reader == SVSIM_NONE)
+            reader = r;
+         else if (reader != r)
+            return SVSIM_NONE;
+      }
+   }
+
+   return reader;
+}
+
+static void merge_into(svsim_model_t *m, uint32_t u, uint32_t v)
+{
+   scone_t *cu = &(m->cones.items[u]);
+   scone_t *cv = &(m->cones.items[v]);
+
+   // u runs first: it precedes v in topological order
+   u32_list_t members = AINIT;
+   for (uint32_t i = 0; i < cu->members.count; i++)
+      APUSH(members, cu->members.items[i]);
+   for (uint32_t i = 0; i < cv->members.count; i++)
+      APUSH(members, cv->members.items[i]);
+   ACLEAR(cv->members);
+   cv->members = members;
+
+   // Reads of v that u produces become internal
+   u32_list_t reads = AINIT;
+   for (uint32_t i = 0; i < cu->reads.count; i++)
+      list_add_unique(&reads, cu->reads.items[i]);
+   for (uint32_t i = 0; i < cv->reads.count; i++) {
+      if (!list_contains(&(cu->writes), cv->reads.items[i]))
+         list_add_unique(&reads, cv->reads.items[i]);
+   }
+   ACLEAR(cv->reads);
+   cv->reads = reads;
+
+   for (uint32_t i = 0; i < cu->writes.count; i++)
+      list_add_unique(&(cv->writes), cu->writes.items[i]);
+
+   if (cu->has_comb) {
+      cv->kind = SVSIM_CONE_COMB;
+      cv->has_comb = true;
+   }
+   else if (cv->kind == SVSIM_CONE_CONNECT && cu->kind == SVSIM_CONE_ASSIGN)
+      cv->kind = SVSIM_CONE_ASSIGN;
+
+   cv->nodes += cu->nodes;
+
+   // u's only successor was v; edges into u are redirected to v by the
+   // caller through rep
+   cu->dead = true;
+   cu->rep = v;
+   m->n_merged++;
+}
+
+static void merge_chains(svsim_model_t *m, const u32_list_t *topo)
+{
+   const uint32_t ncones = m->cones.count;
+
+   for (uint32_t i = 0; i < topo->count; i++) {
+      const uint32_t u = topo->items[i];
+      scone_t *cu = &(m->cones.items[u]);
+      if (cu->dead || !mergeable(cu) || cu->writes.count == 0)
+         continue;
+
+      const uint32_t v = sole_reader(m, u);
+      if (v == SVSIM_NONE)
+         continue;
+
+      scone_t *cv = &(m->cones.items[v]);
+      if (cv->dead || !mergeable(cv) || (cu->has_comb && cv->has_comb)
+          || cu->nodes + cv->nodes > SVSIM_CHUNK_NODES)
+         continue;
+
+      // u's successors are exactly {v} at bit level too (the nets it
+      // writes are read by v alone), so merging cannot form a cycle
+      merge_into(m, u, v);
+   }
+
+   // Successor lists may still name merged cones: redirect to the cone
+   // that absorbed them
+   for (uint32_t u = 0; u < ncones; u++) {
+      scone_t *c = &(m->cones.items[u]);
+      if (c->dead)
+         continue;
+      u32_list_t succ = AINIT;
+      for (uint32_t j = 0; j < c->succ.count; j++) {
+         const uint32_t r = uf_find(m->cones.items, c->succ.items[j], false);
+         if (r != u)
+            list_add_unique(&succ, r);
+      }
+      ACLEAR(c->succ);
+      c->succ = succ;
+   }
+}
+
+////////////////////////////////////////////////////////////////////////////
+// Levels, regions and order
+
+static bool is_latency0(const scone_t *c)
+{
+   return svsim_cone_latency(c->kind) == 0;
+}
+
+static void compute_levels(svsim_model_t *m, const u32_list_t *topo)
+{
+   scone_t *cones = m->cones.items;
+
+   for (uint32_t i = 0; i < topo->count; i++) {
+      scone_t *c = &(cones[topo->items[i]]);
+      if (c->dead)
+         continue;
+      m->n_levels = MAX(m->n_levels, c->level + 1);
+      for (uint32_t j = 0; j < c->succ.count; j++) {
+         scone_t *s = &(cones[c->succ.items[j]]);
+         s->level = MAX(s->level, c->level + 1);
+         if (is_latency0(c) && is_latency0(s)) {
+            s->rlevel = MAX(s->rlevel, c->rlevel + 1);
+            const uint32_t a = uf_find(cones, topo->items[i], true);
+            const uint32_t b = uf_find(cones, c->succ.items[j], true);
+            if (a != b)
+               cones[MAX(a, b)].region = MIN(a, b);
+         }
+      }
+   }
+}
+
+static const svsim_model_t *sort_model;
+
+static int cone_cmp(const void *pa, const void *pb)
+{
+   const uint32_t a = *(const uint32_t *)pa, b = *(const uint32_t *)pb;
+   const scone_t *ca = &(sort_model->cones.items[a]);
+   const scone_t *cb = &(sort_model->cones.items[b]);
+
+   // Latency-0 cones by region then level, then combinational processes
+   // by level, then flip-flops by edge group
+   const int ga = is_latency0(ca) ? 0 : ca->kind == SVSIM_CONE_COMB ? 1 : 2;
+   const int gb = is_latency0(cb) ? 0 : cb->kind == SVSIM_CONE_COMB ? 1 : 2;
+   if (ga != gb)
+      return ga - gb;
+
+   uint64_t ka, kb;
+   if (ga == 0) {
+      ka = ((uint64_t)ca->region << 32) | ca->rlevel;
+      kb = ((uint64_t)cb->region << 32) | cb->rlevel;
+   }
+   else if (ga == 1) {
+      ka = ca->level;
+      kb = cb->level;
+   }
+   else {
+      ka = ca->edge;
+      kb = cb->edge;
+   }
+
+   if (ka != kb)
+      return ka < kb ? -1 : 1;
+   return a < b ? -1 : (a > b);
+}
+
+static void order_cones(svsim_model_t *m)
+{
+   scone_t *cones = m->cones.items;
+   const uint32_t ncones = m->cones.count;
+
+   m->order = xmalloc_array(MAX(1u, ncones), sizeof(uint32_t));
+   m->n_live = 0;
+   for (uint32_t u = 0; u < ncones; u++) {
+      if (!cones[u].dead) {
+         if (is_latency0(&(cones[u])))
+            cones[u].region = uf_find(cones, u, true);
+         m->order[m->n_live++] = u;
+      }
+   }
+
+   sort_model = m;
+   qsort(m->order, m->n_live, sizeof(uint32_t), cone_cmp);
+   sort_model = NULL;
+
+   // Region heads (regions of more than one cone)
+   for (uint32_t i = 0; i < m->n_live; ) {
+      scone_t *c = &(cones[m->order[i]]);
+      if (!is_latency0(c)) {
+         i++;
+         continue;
+      }
+      uint32_t end = i + 1;
+      while (end < m->n_live && is_latency0(&(cones[m->order[end]]))
+             && cones[m->order[end]].region == c->region)
+         end++;
+      if (end - i > 1) {
+         c->flags |= SVSIM_CF_REGION;
+         m->n_regions++;
+         m->max_region = MAX(m->max_region, end - i);
+      }
+      i = end;
+   }
+
+   // Chunk functions of at most SVSIM_CHUNK_NODES nodes
+   uint32_t chunk = 0, local = 0, nodes = 0;
+   for (uint32_t i = 0; i < m->n_live; i++) {
+      scone_t *c = &(cones[m->order[i]]);
+      if (local > 0 && nodes + c->nodes > SVSIM_CHUNK_NODES) {
+         chunk++;
+         local = nodes = 0;
+      }
+      c->order = i;
+      c->chunk = chunk;
+      c->local = local++;
+      nodes += c->nodes;
+   }
+   m->n_chunks = m->n_live > 0 ? chunk + 1 : 0;
+}
+
+////////////////////////////////////////////////////////////////////////////
+// Descriptor
+
+typedef struct {
+   svsim_model_t *model;
+   hset_t        *nba;     // Declarations assigned with <=
+} nba_scan_t;
+
+static void nba_scan_cb(vlog_node_t v, void *arg)
+{
+   nba_scan_t *ns = arg;
+   if (vlog_kind(v) != V_NBASSIGN)
+      return;
+
+   vlog_node_t t = vlog_target(v);
+   while (vlog_kind(t) == V_BIT_SELECT || vlog_kind(t) == V_PART_SELECT
+          || vlog_kind(t) == V_MEMBER_REF)
+      t = vlog_value(t);
+
+   if (vlog_kind(t) == V_REF && vlog_has_ref(t))
+      hset_insert(ns->nba, vlog_ref(t));
+   else if (vlog_kind(t) == V_CONCAT) {
+      for (int i = 0; i < vlog_params(t); i++) {
+         vlog_node_t p = vlog_param(t, i);
+         while (vlog_kind(p) == V_BIT_SELECT || vlog_kind(p) == V_PART_SELECT
+                || vlog_kind(p) == V_MEMBER_REF)
+            p = vlog_value(p);
+         if (vlog_kind(p) == V_REF && vlog_has_ref(p))
+            hset_insert(ns->nba, vlog_ref(p));
+      }
+   }
+}
+
+static uint32_t ff_shadow_words(svsim_model_t *m, const scone_t *c)
+{
+   nba_scan_t ns = { .model = m, .nba = hset_new(16) };
+   for (uint32_t i = 0; i < c->members.count; i++)
+      vlog_visit(m->isl->procs[c->members.items[i]].stmt, nba_scan_cb, &ns);
+
+   uint32_t words = 0, targets = 0;
+   for (uint32_t i = 0; i < c->writes.count; i++) {
+      const island_sig_t *s = m->nets[c->writes.items[i]].sig;
+      if (s->nelems > 1)
+         continue;   // NBA queue
+      if (hset_contains(ns.nba, s->decl)
+          || (s->port != NULL && hset_contains(ns.nba, s->port))) {
+         words += s->nwords;
+         targets++;
+      }
+   }
+   hset_free(ns.nba);
+
+   return words + (targets + 63) / 64;
+}
+
+static void finish_net_flags(svsim_model_t *m)
+{
+   for (uint32_t n = 0; n < m->nnets; n++) {
+      snet_t *net = &(m->nets[n]);
+      if (net->sig == NULL)
+         continue;
+
+      // Every writer is a cone, live or merged into a live one
+      const bool written = net->writers.count > 0;
+
+      const vlog_node_t port = net->sig->port;
+      const bool in_port = port != NULL && vlog_kind(port) == V_PORT_DECL
+         && vlog_subkind(port) == V_PORT_INPUT;
+      const bool out_port = port != NULL && vlog_kind(port) == V_PORT_DECL
+         && vlog_subkind(port) == V_PORT_OUTPUT;
+
+      if (net->kernel_ref)
+         net->flags |= SVSIM_NET_PUB;
+      if (!written && (in_port || net->kernel_ref || net->child))
+         net->flags |= SVSIM_NET_INPUT;
+      if (written && (out_port || net->kernel_ref || net->child))
+         net->flags |= SVSIM_NET_OUTPUT;
+   }
+}
+
+static void *build_desc(svsim_model_t *m, size_t *size)
+{
+   const vlog_island_t *isl = m->isl;
+
+   svsim_desc_builder_t *b = svsim_desc_builder_new(istr(isl->mod_name));
+
+   for (uint32_t n = 0; n < m->nnets; n++) {
+      snet_t *net = &(m->nets[n]);
+      if (net->sig == NULL)
+         continue;
+
+      const island_sig_t *s = net->sig;
+      const uint32_t flags = net->flags & ~(SVSIM_NET_PORT | SVSIM_NET_MEM
+                                            | SVSIM_NET_CLOCK);
+      if (net->flags & SVSIM_NET_PORT)
+         net->desc = svsim_desc_add_port_net(b, istr(s->name), s->width,
+                                             s->nelems, flags, net->decl);
+      else
+         net->desc = svsim_desc_add_net(b, istr(s->name), s->width,
+                                        s->nelems, flags, net->decl);
+   }
+
+   uint32_t *edge_desc LOCAL =
+      xmalloc_array(MAX(1u, m->edges.count), sizeof(uint32_t));
+   for (uint32_t i = 0; i < m->edges.count; i++) {
+      const sedge_t *e = &(m->edges.items[i]);
+      edge_desc[i] = svsim_desc_add_edge(b, m->nets[e->net].desc, e->edge,
+                                         e->async);
+   }
+
+   hash_t *stmt_idx = hash_new(64);
+   const int nstmts = vlog_stmts(m->body);
+   for (int i = 0; i < nstmts; i++)
+      hash_put(stmt_idx, vlog_stmt(m->body, i), (void *)(uintptr_t)(i + 1));
+
+   u32_list_t reads = AINIT, writes = AINIT;
+   m->shadow_words = 0;
+   for (uint32_t i = 0; i < m->n_live; i++) {
+      const scone_t *c = &(m->cones.items[m->order[i]]);
+
+      ATRIM(reads, 0);
+      ATRIM(writes, 0);
+      for (uint32_t j = 0; j < c->reads.count; j++)
+         APUSH(reads, m->nets[c->reads.items[j]].desc);
+      for (uint32_t j = 0; j < c->writes.count; j++)
+         APUSH(writes, m->nets[c->writes.items[j]].desc);
+
+      void *si = hash_get(stmt_idx, isl->procs[c->members.items[0]].stmt);
+      const uint32_t stmt = si == NULL ? SVSIM_NONE
+         : (uint32_t)((uintptr_t)si - 1);
+
+      const uint32_t id = svsim_desc_add_cone(
+         b, c->kind, c->flags, c->chunk, c->local, reads.items, reads.count,
+         writes.items, writes.count,
+         c->edge == SVSIM_NONE ? SVSIM_NONE : edge_desc[c->edge], stmt);
+      assert(id == i);
+
+      if (c->async_edge != SVSIM_NONE)
+         svsim_desc_set_async_edge(b, id, edge_desc[c->async_edge]);
+
+      if (c->kind == SVSIM_CONE_FF)
+         m->shadow_words += ff_shadow_words(m, c);
+   }
+   ACLEAR(reads);
+   ACLEAR(writes);
+   hash_free(stmt_idx);
+
+   svsim_desc_set_shadow_words(b, m->shadow_words);
+
+   void *blob = svsim_desc_finish(b, size);
+   svsim_desc_builder_free(b);
+   return blob;
+}
+
+////////////////////////////////////////////////////////////////////////////
+// Statistics and dump
+
+static void print_summary(const svsim_model_t *m, const svsim_desc_t *d)
+{
+   uint32_t kinds[SVSIM_CONE_LAST + 1] = {};
+   for (uint32_t i = 0; i < d->hdr->ncones; i++)
+      kinds[d->cones[i].kind]++;
+
+   uint32_t npub = 0, nport = 0, nclock = 0, nmem = 0, nbit = 0;
+   for (uint32_t i = 0; i < d->hdr->nnets; i++) {
+      const uint32_t f = d->nets[i].flags;
+      npub += !!(f & SVSIM_NET_PUB);
+      nport += !!(f & SVSIM_NET_PORT);
+      nclock += !!(f & SVSIM_NET_CLOCK);
+      nmem += !!(f & SVSIM_NET_MEM);
+      nbit += !!(f & SVSIM_NET_BITORDER);
+   }
+
+   uint32_t ncone_procs = 0;
+   for (uint32_t p = 0; p < m->isl->nprocs; p++)
+      ncone_procs += (m->proc_ej[p] == SVSIM_EJ_NONE);
+
+   printf("SVSIM-DESC: %s procs=%u/%u cones=%u (assign=%u comb=%u ff=%u "
+          "merged=%u) nets=%u (pub=%u port=%u clock=%u mem=%u bitorder=%u) "
+          "edges=%u levels=%u regions=%u max_region=%u chunks=%u "
+          "shadow=%u block=%u conn(alias=%u expr=%u)",
+          istr(m->qual), ncone_procs, m->plan->n_total_procs, d->hdr->ncones,
+          kinds[SVSIM_CONE_ASSIGN] + kinds[SVSIM_CONE_CONNECT],
+          kinds[SVSIM_CONE_COMB], kinds[SVSIM_CONE_FF], m->n_merged,
+          d->hdr->nnets, npub, nport, nclock, nmem, nbit, d->hdr->nedges,
+          m->n_levels, m->n_regions, m->max_region, d->hdr->nchunks,
+          d->hdr->shadow_words, d->hdr->block_words, m->n_conn_alias,
+          m->n_conn_expr);
+
+   bool first = true;
+   for (int r = 1; r < IPROC_EJ_MAX; r++) {
+      if (m->plan->proc_eject_counts[r] > 0) {
+         printf("%s%s=%u", first ? " ejected:" : " ",
+                vlog_island_proc_eject_str(r), m->plan->proc_eject_counts[r]);
+         first = false;
+      }
+   }
+   for (int r = SVSIM_EJ_ISLAND + 1; r <= SVSIM_EJ_LAST; r++) {
+      if (m->ej_counts[r] > 0) {
+         printf("%s%s=%u", first ? " ejected:" : " ", svsim_eject_str(r),
+                m->ej_counts[r]);
+         first = false;
+      }
+   }
+   printf("\n");
+}
+
+static void print_flags(uint32_t flags, const char *const *names, int n)
+{
+   bool any = false;
+   for (int i = 0; i < n; i++) {
+      if (flags & (1u << i)) {
+         printf("%s%s", any ? "," : " ", names[i]);
+         any = true;
+      }
+   }
+}
+
+static void print_line_of(vlog_node_t s, bool comma)
+{
+   const loc_t *loc = vlog_loc(s);
+   printf("%s%u", comma ? "," : "", loc->first_line);
+}
+
+static void dump_desc(const svsim_model_t *m, const svsim_desc_t *d)
+{
+   static const char *const net_flags[] = {
+      "pub", "clock", "mem", "port", "in", "out", "2s", "signed", "glitch",
+      "bitorder",
+   };
+   static const char *const cone_flags[] = {
+      "fast", "arm_wait", "self_read", "no_skip", "reset_run", "region",
+   };
+
+   for (uint32_t i = 0; i < d->hdr->nnets; i++) {
+      const svsim_net_desc_t *n = &(d->nets[i]);
+      printf("  net %u %s w=%u", i, svsim_desc_str(d, n->name), n->width);
+      if (n->nelems > 1)
+         printf(" x%u", n->nelems);
+      if (n->flags & SVSIM_NET_PORT)
+         printf(" slot=%u", n->offset);
+      else
+         printf(" off=%u", n->offset);
+      print_flags(n->flags, net_flags, ARRAY_LEN(net_flags));
+      printf("\n");
+   }
+
+   for (uint32_t i = 0; i < d->hdr->nedges; i++) {
+      const svsim_edge_desc_t *e = &(d->edges[i]);
+      printf("  edge %u %s %s%s\n", i,
+             e->edge == SVSIM_EDGE_POS ? "posedge"
+             : e->edge == SVSIM_EDGE_NEG ? "negedge" : "anyedge",
+             svsim_desc_str(d, d->nets[e->net].name),
+             e->async ? " async" : "");
+   }
+
+   for (uint32_t i = 0; i < d->hdr->ncones; i++) {
+      const svsim_cone_desc_t *c = &(d->cones[i]);
+      const scone_t *sc = &(m->cones.items[m->order[i]]);
+      printf("  cone %u %s chunk=%u.%u level=%u", i,
+             svsim_cone_kind_str(c->kind), c->chunk, c->local, sc->level);
+      print_flags(c->flags, cone_flags, ARRAY_LEN(cone_flags));
+      if (c->edge != SVSIM_NONE)
+         printf(" edge=%u", c->edge);
+      if (c->async_edge != SVSIM_NONE)
+         printf(" async=%u", c->async_edge);
+      printf(" r=");
+      for (uint32_t j = 0; j < c->nreads; j++)
+         printf("%s%u", j > 0 ? "," : "", d->list[c->reads + j]);
+      printf(" w=");
+      for (uint32_t j = 0; j < c->nwrites; j++)
+         printf("%s%u", j > 0 ? "," : "", d->list[c->writes + j]);
+      printf(" lines=");
+      for (uint32_t j = 0; j < sc->members.count; j++)
+         print_line_of(m->isl->procs[sc->members.items[j]].stmt, j > 0);
+      printf("\n");
+   }
+
+   for (uint32_t p = 0; p < m->isl->nprocs; p++) {
+      if (m->proc_ej[p] == SVSIM_EJ_NONE)
+         continue;
+      printf("  kernel %s line=", svsim_eject_str(m->proc_ej[p]));
+      print_line_of(m->isl->procs[p].stmt, false);
+      printf("\n");
+   }
+
+   for (uint32_t i = 0; i < m->plan->nejected_procs; i++) {
+      const island_ejected_proc_t *ep = &(m->plan->ejected_procs[i]);
+      printf("  kernel %s line=", vlog_island_proc_eject_str(ep->reason));
+      print_line_of(ep->stmt, false);
+      printf("\n");
+   }
+}
+
+////////////////////////////////////////////////////////////////////////////
+// Entry points
+
+static svsim_model_t *svsim_model_build(vlog_node_t body, ident_t qual,
+                                        bool is_mixed, mir_unit_t *inst_mu,
+                                        svsim_fallback_t *why)
+{
+   vlog_island_plan_t *plan = vlog_island_analyze_flat(body, is_mixed);
+   if (plan->nislands == 0) {
+      vlog_island_plan_free(plan);
+      *why = SVSIM_FB_NO_CONES;
+      return NULL;
+   }
+
+   assert(plan->nislands == 1);
+
+   svsim_model_t *m = xcalloc(sizeof(svsim_model_t));
+   m->body = body;
+   m->qual = qual;
+   m->plan = plan;
+   m->isl = plan->islands[0];
+   m->proc_ej = xcalloc_array(MAX(1u, m->isl->nprocs), sizeof(svsim_eject_t));
+
+   classify_procs(m, inst_mu);
+   build_nets(m);
+   build_cones(m);
+
+   m->ej_counts[SVSIM_EJ_ISLAND] = plan->nejected_procs;
+   for (uint32_t p = 0; p < m->isl->nprocs; p++)
+      m->ej_counts[m->proc_ej[p]]++;
+
+   if (m->cones.count == 0) {
+      *why = SVSIM_FB_NO_CONES;
+      return m;
+   }
+
+   build_graph(m);
+
+   u32_list_t topo = AINIT;
+   if (!topo_sort(m, &topo)) {
+      ACLEAR(topo);
+      *why = SVSIM_FB_COMB_CYCLE;
+      return m;
+   }
+
+   if (svsim_merge_enabled())
+      merge_chains(m, &topo);
+
+   compute_levels(m, &topo);
+   ACLEAR(topo);
+
+   order_cones(m);
+   finish_net_flags(m);
+
+   *why = SVSIM_FB_NONE;
+   return m;
+}
+
 vlog_svsim_ctx_t *vlog_svsim_prepare(vlog_node_t body, ident_t qual,
                                      bool is_mixed, mir_unit_t *inst_mu,
                                      bool cover_counts)
 {
-   (void)inst_mu;
-
    svsim_fallback_t why = vlog_svsim_design_fallback(cover_counts);
    if (why == SVSIM_FB_ENGINE_OFF)
       return NULL;   // Silent: the normal case
-   else if (why == SVSIM_FB_NONE) {
+
+   svsim_model_t *m = NULL;
+   vlog_svsim_ctx_t *ctx = NULL;
+   if (why == SVSIM_FB_NONE) {
       if (is_mixed)
          why = SVSIM_FB_MIXED;
       else if (vlog_flags(body) & VLOG_F_GEN_BODY)
          why = SVSIM_FB_GEN_BODY;
+      else if (vlog_flags(body) & VLOG_F_INTERFACE)
+         why = SVSIM_FB_INTERFACE;
       else
-         why = SVSIM_FB_NOT_IMPLEMENTED;   // Cone extraction: chunk L1
+         m = svsim_model_build(body, qual, is_mixed, inst_mu, &why);
    }
 
-   if (svsim_stats_on())
+   if (why == SVSIM_FB_NONE) {
+      ctx = xcalloc(sizeof(vlog_svsim_ctx_t));
+      ctx->model = m;
+      ctx->desc = build_desc(m, &(ctx->desc_size));
+
+      svsim_desc_t d;
+      const char *err;
+      if (!svsim_desc_parse(ctx->desc, ctx->desc_size, &d, &err))
+         fatal_trace("svsim descriptor of %s: %s", istr(qual), err);
+
+      if (svsim_stats_level() > 0)
+         print_summary(m, &d);
+      if (svsim_stats_level() > 1)
+         dump_desc(m, &d);
+
+      // The cones are not lowered yet (chunk L2): the island lowering
+      // still runs the whole body
+      why = SVSIM_FB_NOT_IMPLEMENTED;
+   }
+   else if (m != NULL && svsim_stats_level() > 0 && why == SVSIM_FB_COMB_CYCLE)
+      printf("SVSIM-DESC: %s cycle_cones=%u false_edges=%u\n", istr(qual),
+             m->n_cycle_cones, m->n_false_edges);
+
+   if (svsim_stats_level() > 0)
       printf("SVSIM: %s islands (%s)\n", istr(qual),
              vlog_svsim_fallback_str(why));
 
-   return NULL;
+   if (ctx == NULL)
+      svsim_model_free(m);
+   else if (!ctx->takeover)
+      assert(ctx->owned_stmts == NULL);
+
+   return ctx;
 }
 
 void vlog_svsim_emit_init(vlog_svsim_ctx_t *ctx, mir_unit_t *inst_mu,
@@ -101,7 +1343,11 @@ void vlog_svsim_emit_init(vlog_svsim_ctx_t *ctx, mir_unit_t *inst_mu,
 {
    (void)inst_mu;
    (void)self;
-   assert(ctx == NULL);
+
+   if (ctx == NULL || !ctx->takeover)
+      return;
+
+   fatal_trace("svsim cone lowering is not implemented");
 }
 
 void vlog_svsim_emit_funcs(vlog_svsim_ctx_t *ctx, mir_context_t *mc,
@@ -110,7 +1356,11 @@ void vlog_svsim_emit_funcs(vlog_svsim_ctx_t *ctx, mir_context_t *mc,
    (void)mc;
    (void)body;
    (void)qual;
-   assert(ctx == NULL);
+
+   if (ctx == NULL || !ctx->takeover)
+      return;
+
+   fatal_trace("svsim cone lowering is not implemented");
 }
 
 void vlog_svsim_free(vlog_svsim_ctx_t *ctx)
@@ -120,5 +1370,7 @@ void vlog_svsim_free(vlog_svsim_ctx_t *ctx)
 
    if (ctx->owned_stmts != NULL)
       hset_free(ctx->owned_stmts);
+   svsim_model_free(ctx->model);
+   free(ctx->desc);
    free(ctx);
 }

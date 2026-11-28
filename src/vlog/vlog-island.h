@@ -103,6 +103,14 @@ typedef enum {
    IPROC_EJ_MAX
 } island_proc_eject_reason_t;
 
+// Bits [lo, hi] of island signal sig (bit lo*width.. across the elements
+// of a memory), see island_proc_t wranges and rranges
+typedef struct {
+   uint32_t sig;
+   uint64_t lo;
+   uint64_t hi;
+} island_bit_range_t;
+
 typedef struct {
    vlog_node_t        stmt;
    vlog_node_t        orig_stmt;
@@ -134,6 +142,15 @@ typedef struct {
    uint32_t          *arm_sig;
    bool              *arm_init;
    uint32_t           arm_tmp;   // Scratch planes shared by the island
+   // Only from vlog_island_analyze_flat: the bits of each signal the
+   // process writes and reads.  A signal of writes (reads) with no entry
+   // here is written (read) as a whole; ranges_whole means every signal
+   // is (the process calls a function, for example).
+   island_bit_range_t *wranges;
+   uint32_t            nwranges;
+   island_bit_range_t *rranges;
+   uint32_t            nrranges;
+   bool                ranges_whole;
 } island_proc_t;
 
 // State word of a fused always @(...) block (island_proc_t arm_off)
@@ -214,6 +231,7 @@ typedef struct {
 void vlog_island_set_find_mod(vlog_find_mod_fn_t fn, void *ctx);
 bool vlog_island_body_is_mixed(vlog_node_t body);
 vlog_island_plan_t *vlog_island_analyze(vlog_node_t body, bool is_mixed);
+vlog_island_plan_t *vlog_island_analyze_flat(vlog_node_t body, bool is_mixed);
 vlog_node_t vlog_island_event_ctrl(vlog_node_t s);
 void vlog_island_plan_free(vlog_island_plan_t *plan);
 void vlog_island_dump(const vlog_island_plan_t *plan);

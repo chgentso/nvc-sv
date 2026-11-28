@@ -41,12 +41,30 @@ typedef enum {
    SVSIM_FB_MIXED,          // Mixed-language shim or VHDL-bound body
    SVSIM_FB_GEN_BODY,       // Generate scope body (shared lowering)
    SVSIM_FB_NOT_IMPLEMENTED,
-   SVSIM_FB_LAST = SVSIM_FB_NOT_IMPLEMENTED
+   SVSIM_FB_INTERFACE,      // Interface body
+   SVSIM_FB_NO_CONES,       // No process can be a cone
+   SVSIM_FB_COMB_CYCLE,     // Combinational cycle inside the body
+   SVSIM_FB_LAST = SVSIM_FB_COMB_CYCLE
 } svsim_fallback_t;
 
+// Why one process of an svsim body is not a cone (it runs in the kernel)
+typedef enum {
+   SVSIM_EJ_NONE,
+   SVSIM_EJ_ISLAND,         // Island analysis (reason in the plan)
+   SVSIM_EJ_GENERATE,       // From a generate scope (chunk L5)
+   SVSIM_EJ_LOWERING,       // Not supported by the island storage lowering
+   SVSIM_EJ_SHARED_WRITE,   // Writes a net another process drives
+   SVSIM_EJ_LAST = SVSIM_EJ_SHARED_WRITE
+} svsim_eject_t;
+
+typedef struct _svsim_model svsim_model_t;
+
 typedef struct {
-   hset_t   *owned_stmts;   // Processes and assigns lowered as cones
-   void     *priv;
+   hset_t        *owned_stmts;   // Processes and assigns lowered as cones
+   svsim_model_t *model;         // Cones, nets and the descriptor
+   void          *desc;          // Module descriptor blob
+   size_t         desc_size;
+   bool           takeover;      // Cones replace the island lowering
 } vlog_svsim_ctx_t;
 
 // Design-level decision for the current lowering run
@@ -63,9 +81,16 @@ void vlog_svsim_emit_funcs(vlog_svsim_ctx_t *ctx, mir_context_t *mc,
                            vlog_node_t body, ident_t qual);
 void vlog_svsim_free(vlog_svsim_ctx_t *ctx);
 
+// Whether the island lowering must still run for this body
+static inline bool vlog_svsim_islands_needed(const vlog_svsim_ctx_t *ctx)
+{
+   return ctx == NULL || !ctx->takeover;
+}
+
 static inline bool vlog_svsim_owns(const vlog_svsim_ctx_t *ctx, void *stmt)
 {
-   return ctx != NULL && hset_contains(ctx->owned_stmts, stmt);
+   return ctx != NULL && ctx->owned_stmts != NULL
+      && hset_contains(ctx->owned_stmts, stmt);
 }
 
 #endif  // _SVSIM_LOWER_H

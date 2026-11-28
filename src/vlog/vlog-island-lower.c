@@ -386,6 +386,13 @@ static bool m2_proc_eligible(const vlog_island_t *isl,
    return ok;
 }
 
+bool vlog_island_proc_lowerable(const vlog_island_t *isl,
+                                const island_proc_t *ip, hash_t *sig_map,
+                                mir_unit_t *inst_mu)
+{
+   return m2_proc_eligible(isl, ip, sig_map, inst_mu);
+}
+
 static void m2_compute_boundaries(vlog_island_m2_t *m2)
 {
    const vlog_island_t *isl = m2->isl;

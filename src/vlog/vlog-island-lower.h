@@ -79,6 +79,13 @@ void vlog_island_lower_free(vlog_island_lower_ctx_t *ctx);
 void vlog_island_lower_lazy_gen(bool allow);
 bool vlog_island_lower_keep_arena(void);
 
+// Whether the island storage lowering supports process ip; sig_map maps
+// each declaration to its island_sig_t (--sv-engine=fast uses the same
+// lowering for its cones)
+bool vlog_island_proc_lowerable(const vlog_island_t *isl,
+                                const island_proc_t *ip, hash_t *sig_map,
+                                mir_unit_t *inst_mu);
+
 void vlog_island_register_gen_scope(mir_context_t *mc, ident_t qual,
                                     ident_t parent);
 bool vlog_island_gen_stmt_fused(mir_context_t *mc, ident_t qual,

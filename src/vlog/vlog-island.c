@@ -118,6 +118,7 @@ typedef struct {
    A(gen_proc_item_t) gen_procs;
    A(vlog_node_t)     gen_ext_stmts;
    hset_t            *expanded_gens;
+   bool               flat;          // One island, no size budget
 } analyze_ctx_t;
 
 const char *vlog_island_sig_eject_str(island_sig_eject_reason_t r)
@@ -3719,8 +3720,10 @@ static uint32_t partition_islands(analyze_ctx_t *ctx)
    if (n_elig == 0)
       return 0;
 
-   // Fast path in module mode: all eligible processes fit in a single island
-   if (total_nodes <= NVC_ISLAND_MAX_NODES) {
+   // Fast path in module mode: all eligible processes fit in a single
+   // island.  The flat analysis for --sv-engine=fast never splits: its
+   // unit is the process, not the island.
+   if (total_nodes <= NVC_ISLAND_MAX_NODES || ctx->flat) {
       for (uint32_t i = 0; i < ctx->nprocs; i++) {
          if (ctx->procs[i].eligible)
             ctx->procs[i].island_idx = 0;
@@ -4353,6 +4356,98 @@ static void find_island_copies(const analyze_ctx_t *ctx, vlog_island_t *isl,
    isl->ncopies = copies.count;
 }
 
+typedef struct {
+   const analyze_ctx_t      *ctx;
+   const int                *g_to_l;
+   A(island_bit_range_t)     ranges;
+   vlog_node_t               owner;      // Outermost select being read
+   vlog_node_t               owner_ref;  // Its base reference
+   bool                      whole;
+} range_scan_t;
+
+static void range_scan_push(range_scan_t *rs, int gsig, uint64_t lo,
+                            uint64_t hi)
+{
+   if (gsig < 0 || rs->g_to_l[gsig] < 0)
+      return;
+   island_bit_range_t r = { .sig = rs->g_to_l[gsig], .lo = lo, .hi = hi };
+   APUSH(rs->ranges, r);
+}
+
+static void range_scan_pre(vlog_node_t v, void *arg)
+{
+   range_scan_t *rs = arg;
+   const vlog_kind_t k = vlog_kind(v);
+
+   if (k == V_USER_FCALL || k == V_USER_TCALL) {
+      rs->whole = true;   // Reads inside the function body
+      return;
+   }
+
+   if (k != V_REF && k != V_BIT_SELECT && k != V_PART_SELECT
+       && k != V_MEMBER_REF)
+      return;
+
+   if (rs->owner == NULL) {
+      uint32_t sig;
+      uint64_t lo, hi;
+      if (sv_expr_exact_bit_range(rs->ctx, v, &sig, &lo, &hi, NULL)) {
+         range_scan_push(rs, sig, lo, hi);
+         rs->owner = v;
+         vlog_node_t base = v;
+         while (vlog_kind(base) != V_REF)
+            base = vlog_value(base);
+         rs->owner_ref = base;
+      }
+   }
+   else if (k == V_REF && v != rs->owner_ref && vlog_has_ref(v)) {
+      // A reference in the index of a select: the whole signal
+      const int gsig = find_sig_idx(rs->ctx, vlog_ref(v));
+      if (gsig >= 0) {
+         const sig_meta_t *s = &(rs->ctx->sigs[gsig]);
+         const uint64_t bits = (uint64_t)s->width * s->nelems;
+         range_scan_push(rs, gsig, 0, bits > 0 ? bits - 1 : 0);
+      }
+   }
+}
+
+static void range_scan_post(vlog_node_t v, void *arg)
+{
+   range_scan_t *rs = arg;
+   if (v == rs->owner)
+      rs->owner = rs->owner_ref = NULL;
+}
+
+// Bit ranges written and read by a process, for the flat analysis of
+// --sv-engine=fast: two processes that write and read different bits of
+// one vector (a carry chain split over several assignments) are not a
+// combinational cycle.  Reads are collected over the whole statement,
+// left-hand sides included, which only adds reads of bits the process
+// itself writes.
+static void collect_proc_ranges(const analyze_ctx_t *ctx,
+                                const proc_meta_t *pm, island_proc_t *ip,
+                                const int *g_to_l)
+{
+   A(island_bit_range_t) w = AINIT;
+   for (uint32_t i = 0; i < pm->write_ranges.count; i++) {
+      const sv_write_range_t *wr = &(pm->write_ranges.items[i]);
+      if (g_to_l[wr->sig_idx] < 0)
+         continue;
+      island_bit_range_t r = {
+         .sig = g_to_l[wr->sig_idx], .lo = wr->bit_lo, .hi = wr->bit_hi
+      };
+      APUSH(w, r);
+   }
+   ip->wranges = w.items;
+   ip->nwranges = w.count;
+
+   range_scan_t rs = { .ctx = ctx, .g_to_l = g_to_l };
+   vlog_visit_prepost(pm->stmt, range_scan_pre, range_scan_post, &rs);
+   ip->rranges = rs.ranges.items;
+   ip->nrranges = rs.ranges.count;
+   ip->ranges_whole = rs.whole;
+}
+
 static vlog_island_t *build_island(analyze_ctx_t *ctx, uint32_t island_id)
 {
    vlog_island_t *isl = xcalloc(sizeof(vlog_island_t));
@@ -4613,6 +4708,12 @@ static vlog_island_t *build_island(analyze_ctx_t *ctx, uint32_t island_id)
 
    island_layout_arm(ctx, isl, g_to_l);
 
+   if (ctx->flat) {
+      for (uint32_t i = 0; i < isl->nprocs; i++)
+         collect_proc_ranges(ctx, &(ctx->procs[p_indices.items[i]]),
+                             &(isl->procs[i]), g_to_l);
+   }
+
    find_island_copies(ctx, isl, l_sigs.items, p_indices.items);
 
    run_comb_tarjan_topo(ctx, isl, l_sigs.items, p_indices.items);
@@ -4627,7 +4728,8 @@ static vlog_island_t *build_island(analyze_ctx_t *ctx, uint32_t island_id)
    return isl;
 }
 
-vlog_island_plan_t *vlog_island_analyze(vlog_node_t body, bool is_mixed)
+static vlog_island_plan_t *island_analyze(vlog_node_t body, bool is_mixed,
+                                          bool flat)
 {
    assert(vlog_kind(body) == V_INST_BODY);
 
@@ -4647,6 +4749,7 @@ vlog_island_plan_t *vlog_island_analyze(vlog_node_t body, bool is_mixed)
    analyze_ctx_t ctx = {
       .body     = body,
       .is_mixed = is_mixed,
+      .flat     = flat,
    };
 
    collect_module_sigs(&ctx);
@@ -4710,6 +4813,18 @@ vlog_island_plan_t *vlog_island_analyze(vlog_node_t body, bool is_mixed)
    return plan;
 }
 
+vlog_island_plan_t *vlog_island_analyze(vlog_node_t body, bool is_mixed)
+{
+   return island_analyze(body, is_mixed, false);
+}
+
+// Analysis for --sv-engine=fast: all eligible processes in one island
+// whatever its size, with the bit ranges each process writes and reads
+vlog_island_plan_t *vlog_island_analyze_flat(vlog_node_t body, bool is_mixed)
+{
+   return island_analyze(body, is_mixed, true);
+}
+
 void vlog_island_plan_free(vlog_island_plan_t *plan)
 {
    if (plan == NULL)
@@ -4724,6 +4839,8 @@ void vlog_island_plan_free(vlog_island_plan_t *plan)
          free(isl->procs[j].arm_plane);
          free(isl->procs[j].arm_sig);
          free(isl->procs[j].arm_init);
+         free(isl->procs[j].wranges);
+         free(isl->procs[j].rranges);
       }
       for (uint32_t j = 0; j < isl->ndomains; j++)
          free(isl->domains[j].ff_procs);

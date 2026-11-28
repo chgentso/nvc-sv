@@ -41032,7 +41032,7 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
          ? (tree_ports(trans) > 0)
          : vlog_island_body_is_mixed(body);
       svsim_ctx = vlog_svsim_prepare(body, qual, is_mixed, mu, cover_counts);
-      if (svsim_ctx == NULL)
+      if (vlog_svsim_islands_needed(svsim_ctx))
          island_ctx = vlog_island_lower_prepare(body, is_mixed,
                                                 mu, cover_counts);
    }
