@@ -4715,6 +4715,12 @@ static void wakeup_one(rt_model_t *m, rt_wakeable_t *obj)
             rt_island_input_watch_inline(m, w->user_data, m->blocking_update);
             break;
          }
+         else if (unlikely(w->inline_svsim_input)) {
+            // Input of the svsim engine: copied and marked at once, so
+            // the continuous assignments it feeds settle in this delta
+            rt_svsim_input_watch(m, w);
+            break;
+         }
          else if (unlikely(w->inline_edge)) {
             // A Verilog edge is detected when the value changes, like a
             // trigger, so a change and a change back in one region is
@@ -5223,6 +5229,8 @@ static void reached_iteration_limit(rt_model_t *m)
    deferq_scan(&m->procq, iteration_limit_proc_cb, d);
    deferq_scan(&m->reschedq, iteration_limit_proc_cb, d);
    deferq_scan(&m->driverq, iteration_limit_driver_cb, d);
+   if (unlikely(m->svsim != NULL))
+      rt_svsim_limit_hints(m->svsim, d);
 
    diag_hint(d, NULL, "you can increase this limit with $bold$--stop-delta$$");
    diag_emit(d);
@@ -11096,6 +11104,28 @@ void watch_set_inline_island(rt_watch_t *w, bool enable)
 {
    if (w != NULL)
       w->inline_island_input = enable;
+}
+
+void watch_set_inline_svsim(rt_watch_t *w, bool enable)
+{
+   if (w != NULL)
+      w->inline_svsim_input = enable;
+}
+
+bool model_svsim_iteration_limit(rt_model_t *m, unsigned passes)
+{
+   // A settle of continuous assignments in svsim went `passes` times
+   // round a cycle: the kernel counts each pass of its update loop
+   // towards the delta cycle limit in the same way
+   if (m->stop_delta == 0
+       || (uint64_t)MAX(m->iteration, 0) + passes < (uint64_t)m->stop_delta)
+      return false;
+
+   if (m->iteration < (int)m->stop_delta)
+      m->iteration = m->stop_delta;
+   sync_quiet(m);
+   reached_iteration_limit(m);
+   return true;
 }
 
 void watch_set_inline_edge(rt_watch_t *w, bool enable)

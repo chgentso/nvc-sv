@@ -190,6 +190,21 @@ static int scan_cmd(int start, int argc, char **argv)
    return argc;
 }
 
+static bool run_args_need_islands(int start, int argc, char **argv)
+{
+   // Run options with which --sv-engine=fast falls back to RTL islands
+   // in M1: waveforms, VPI/VHPI libraries, the slow island dispatch
+   const int end = scan_cmd(start, argc, argv);
+   for (int i = start; i < end; i++) {
+      const char *a = argv[i];
+      if (strncmp(a, "--wave", 6) == 0 || strncmp(a, "-w", 2) == 0
+          || strncmp(a, "--load", 6) == 0
+          || strcmp(a, "--no-island-fast") == 0)
+         return true;
+   }
+   return false;
+}
+
 static void bad_option(const char *what, char **argv)
 {
    if (optopt == 0)
@@ -1160,6 +1175,13 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
 
    vhpi_run_callbacks(vhpiCbStartOfElaboration);
 
+   // With -e and -r in one command the run uses this lowering, so the
+   // run options that need the RTL islands take effect here
+   if (next_cmd < argc && argv[next_cmd][1] == 'r')
+      vlog_svsim_set_run_fallback(
+         state->plugins != NULL || !opt_get_int(OPT_ISLAND_FAST)
+         || run_args_need_islands(next_cmd + 1, argc, argv));
+
    tree_t e = elab(tops, ntops, state->jit, state->registry, state->mir,
                    state->cover, NULL, state->model);
 
@@ -1695,9 +1717,8 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
       vpi_set_plusargs(nplusargs, plusargs);
 
    // In M1 of --sv-engine=fast, waveforms, VPI/VHPI libraries and the
-   // slow island dispatch run the whole design in RTL islands.  This only
-   // takes effect when the design is lowered here (not with -e and -r in
-   // one command, where elaboration lowered it already)
+   // slow island dispatch run the whole design in RTL islands (with -e
+   // and -r in one command elaborate() decides it from the run options)
    vlog_svsim_set_run_fallback(wave_fname != NULL || pli_plugins != NULL
                                || state->plugins != NULL
                                || !opt_get_int(OPT_ISLAND_FAST));

@@ -5110,7 +5110,7 @@ static void svsim_instance(jit_func_t *func, jit_anchor_t *caller,
                            jit_scalar_t *args, tlab_t *tlab)
 {
    x_svsim_instance(args[0].pointer, args[1].pointer, args[2].pointer,
-                    args[3].pointer);
+                    args[3].pointer, args[4].pointer);
    args[0].integer = 0;
 }
 

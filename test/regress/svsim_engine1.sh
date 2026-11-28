@@ -76,3 +76,13 @@ run g NVC_SVSIM_STATS=1 nvc --work=wg -a eng1.sv -e --sv-engine=fast eng1 -r
 grep -q '^SVSIM: WG.ENG1_UNIT#0 islands (not implemented)$' g.txt
 grep -v '^SVSIM' g.txt > g.cmp
 diff -u d.txt g.cmp
+
+# Elaboration and run in one command with a waveform: the run options
+# decide the fallback before the elaboration lowers the design
+run gw NVC_SVSIM_STATS=1 nvc --work=wgw -a eng1.sv -e --sv-engine=fast eng1 \
+    -r --wave=gw.vcd --format=vcd
+grep -q '^SVSIM: WGW.ENG1_UNIT#0 islands (run option)$' gw.txt
+! grep -q '(not implemented)' gw.txt
+grep -v '^SVSIM:' gw.txt > gw.cmp
+diff -u d.txt gw.cmp
+test -s gw.vcd
