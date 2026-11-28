@@ -30,6 +30,7 @@
 #include <assert.h>
 #include <ctype.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -45,7 +46,13 @@ typedef struct _jit_interp {
    mspace_t      *mspace;
    jit_anchor_t  *anchor;
    tlab_t        *tlab;
+   unsigned       backedges;
 } jit_interp_t;
+
+// A function that is called only a few times can still spend most of its
+// time in a loop (e.g. an initial block that clears a memory): every this
+// many backward branches count as one call towards the tier-up threshold
+#define INTERP_LOOP_WEIGHT 256
 
 #ifdef DEBUG
 #define JIT_ASSERT(expr) do {                                      \
@@ -623,9 +630,26 @@ static void interp_cset(jit_interp_t *state, jit_ir_t *ir)
    state->regs[ir->result].integer = !!(state->flags);
 }
 
+__attribute__((noinline))
+static void interp_loop_hot(jit_interp_t *state)
+{
+   jit_func_t *f = state->func;
+   if (relaxed_load(&f->next_tier) == NULL || thread_id() != 0)
+      state->backedges = UINT_MAX;   // Already compiled or queued
+   else {
+      state->backedges = INTERP_LOOP_WEIGHT;
+      if (--(f->hotness) <= 0) {
+         f->hotness = 0;
+         jit_tier_up(f);   // Takes effect from the next call
+      }
+   }
+}
+
 static void interp_branch_to(jit_interp_t *state, jit_value_t label)
 {
    JIT_ASSERT(label.kind == JIT_VALUE_LABEL);
+   if (unlikely(label.label < state->pc) && unlikely(--state->backedges == 0))
+      interp_loop_hot(state);
    state->pc = label.label;
    JIT_ASSERT(state->pc < state->func->nirs);
 }
@@ -1151,6 +1175,8 @@ void jit_interp(jit_func_t *f, jit_anchor_t *caller, jit_scalar_t *args,
       }
    }
 
+   // Only the main thread counts calls and loop iterations
+   unsigned backedges = UINT_MAX;
    if (relaxed_load(&f->next_tier) != NULL && thread_id() == 0) {
       if (unlikely(f->hint_pending))
          jit_check_hint(f);
@@ -1162,6 +1188,9 @@ void jit_interp(jit_func_t *f, jit_anchor_t *caller, jit_scalar_t *args,
          if ((entry = load_acquire(&f->entry)) != jit_interp)
             return (*entry)(f, caller, args, tlab);
       }
+
+      if (relaxed_load(&f->next_tier) != NULL)
+         backedges = INTERP_LOOP_WEIGHT;
    }
 
    jit_anchor_t anchor = {
@@ -1190,6 +1219,7 @@ void jit_interp(jit_func_t *f, jit_anchor_t *caller, jit_scalar_t *args,
       .mspace   = jit_get_mspace(f->jit),
       .anchor   = &anchor,
       .tlab     = tlab,
+      .backedges = backedges,
    };
 
    interp_loop(&state);

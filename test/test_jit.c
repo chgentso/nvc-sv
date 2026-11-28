@@ -2818,6 +2818,36 @@ START_TEST(test_cache_hot_hints)
 }
 END_TEST
 
+START_TEST(test_loop_tier_up)
+{
+   input_from_file(TESTDIR "/jit/loop1.vhd");
+   parse_check_and_simplify(T_PACKAGE, T_PACK_BODY);
+
+   opt_set_int(OPT_JIT_CACHE, 0);
+   opt_set_int(OPT_JIT_THRESHOLD, 100);
+   opt_set_int(OPT_JIT_ASYNC, 0);
+
+   jit_t *j = jit_new(get_registry(), get_mir());
+   jit_register_llvm_plugin(j);
+
+   unsigned expect = 0;
+   for (unsigned i = 1; i <= 100000; i++)
+      expect = (expect + i) % 1000;
+
+   // One call with a long loop counts towards the threshold: the next call
+   // runs compiled code
+   jit_handle_t fn = compile_for_test(j, "WORK.PACK.COUNT(N)N");
+   jit_func_t *f = jit_get_func(j, fn);
+   ck_assert_int_eq(jit_call(j, fn, NULL, 100).integer, 50);
+   ck_assert_ptr_eq(f->entry, jit_interp);
+   ck_assert_int_eq(jit_call(j, fn, NULL, 100000).integer, expect);
+   ck_assert_ptr_ne(f->entry, jit_interp);
+   ck_assert_int_eq(jit_call(j, fn, NULL, 100000).integer, expect);
+
+   jit_free(j);
+}
+END_TEST
+
 #ifndef __MINGW32__
 START_TEST(test_fatal_exit_async_llvm)
 {
@@ -2952,6 +2982,7 @@ Suite *get_jit_tests(void)
    tcase_add_test(tc, test_llvm_no_slp);
    tcase_add_test(tc, test_cache_cold_warm_and_corrupt);
    tcase_add_test(tc, test_cache_hot_hints);
+   tcase_add_test(tc, test_loop_tier_up);
 #ifndef __MINGW32__
    tcase_add_test(tc, test_fatal_exit_async_llvm);
 #endif
