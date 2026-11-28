@@ -1367,8 +1367,7 @@ static void bind_hier_ref(vlog_node_t v, jit_handle_t scope,
       if (vlog_kind(target) == V_PORT_DECL && vlog_has_ref(target))
          target = vlog_ref(target);
 
-      if ((vlog_kind(target) == V_VAR_DECL || vlog_kind(target) == V_NET_DECL)
-          && !vlog_is_fixed_unpacked(target)) {
+      if (vlog_kind(target) == V_VAR_DECL || vlog_kind(target) == V_NET_DECL) {
          vlog_node_t vt = vlog_has_type(target) ? vlog_type(target) : NULL;
          vlog_node_t ut = unwrap_verilog_type(vt);
          const bool is_unpacked_agg = ut != NULL
