@@ -428,10 +428,18 @@ static tmod_t *tmod_new(rt_svsim_mgr_t *mgr, const char *name,
                                     edges[i].async);
    for (uint32_t i = 0; i < ncones; i++) {
       const tcone_t *c = &(cones[i]);
-      svsim_desc_add_cone(b, c->kind, c->flags, 0, i, c->reads, c->nreads,
-                          c->writes, c->nwrites,
-                          c->kind == SVSIM_CONE_FF ? eids[c->edge]
-                          : SVSIM_NONE, i);
+      const uint32_t id = svsim_desc_add_cone(
+         b, c->kind, c->flags, 0, i, c->reads, c->nreads, c->writes,
+         c->nwrites, c->kind == SVSIM_CONE_FF ? eids[c->edge] : SVSIM_NONE,
+         i);
+      // An FF cone reading the net of an async group belongs to it, as
+      // the lowering records for always_ff @(posedge clk or negedge rst)
+      for (uint32_t e = 0; c->kind == SVSIM_CONE_FF && e < nedges; e++) {
+         for (uint32_t r = 0; edges[e].async && r < c->nreads; r++) {
+            if (c->reads[r] == edges[e].net)
+               svsim_desc_set_async_edge(b, id, eids[e]);
+         }
+      }
       tm->fns[i] = c->fn;
    }
    svsim_desc_set_shadow_words(b, 3 * ncones);

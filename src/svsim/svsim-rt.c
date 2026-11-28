@@ -1552,20 +1552,12 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
       const svsim_edge_desc_t *ed = &(d->edges[cd->edge]);
       eg_ent_t ent = { inst->net_ids[ed->net], ed->edge, c };
       APUSH(ents, ent);
-      // An FF cone triggered by more edges (async set/reset) is a member
-      // of each of their groups: the other edge descriptors of the
-      // instance on nets the cone reads with the async flag
-      for (uint32_t k = 0; k < d->hdr->nedges; k++) {
-         if (k == cd->edge || !d->edges[k].async)
-            continue;
-         for (uint32_t r = 0; r < cd->nreads; r++) {
-            if (d->list[cd->reads + r] == d->edges[k].net) {
-               eg_ent_t a = { inst->net_ids[d->edges[k].net],
-                              d->edges[k].edge, c };
-               APUSH(ents, a);
-               break;
-            }
-         }
+      // An FF cone with an async set/reset is also a member of its async
+      // group (svsim_cone_desc_t async_edge)
+      if (cd->async_edge != SVSIM_NONE) {
+         const svsim_edge_desc_t *ae = &(d->edges[cd->async_edge]);
+         eg_ent_t a = { inst->net_ids[ae->net], ae->edge, c };
+         APUSH(ents, a);
       }
    }
 
