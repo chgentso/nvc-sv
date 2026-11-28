@@ -4258,7 +4258,8 @@ static bool jit_is_island_func(const jit_func_t *f)
 
    const char *name = istr(f->name);
    return strstr(name, ".$island_") != NULL
-      || strstr(name, ".$vhdl_island_") != NULL;
+      || strstr(name, ".$vhdl_island_") != NULL
+      || strstr(name, ".$svsim_") != NULL;
 }
 
 static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)

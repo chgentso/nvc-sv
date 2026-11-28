@@ -40,6 +40,7 @@
 #include "rt/rorder.h"
 #include "rt/structs.h"
 #include "rt/sva.h"
+#include "svsim/svsim-rt.h"
 #include "thread.h"
 #include "tree.h"
 #include "type.h"
@@ -212,6 +213,7 @@ typedef struct _rt_model {
    sva_batch_list_t   sva_batch_tmp;
    rt_deferred_t     *deferred;
    rt_island_mgr_t   *islands;
+   rt_svsim_mgr_t    *svsim;
    bool               has_fused;
    heap_t            *eventq_heap;
    ihash_t           *res_memo;
@@ -1068,6 +1070,8 @@ void model_free(rt_model_t *m)
 
    rt_island_mgr_free(m->islands);
    m->islands = NULL;
+   rt_svsim_mgr_free(m->svsim);
+   m->svsim = NULL;
 
    if (m->root != NULL)
       cleanup_scope(m, m->root);
@@ -3917,13 +3921,21 @@ void model_reset(rt_model_t *m)
    tlab_reset(thread->tlab);   // No allocations can be live past here
 
    rt_island_reset_all(m->islands);
+   if (unlikely(m->svsim != NULL))
+      rt_svsim_reset(m, m->svsim);
 
-   if (m->islands != NULL) {
+   if (m->islands != NULL || m->svsim != NULL) {
       m->in_reset = true;
       for (unsigned pass = 0; pass < 16; pass++) {
          bool progress = false;
-         if (!rt_island_eval_sv_reset(m->jit, m, m->islands, thread->tlab,
-                                      pass == 0, &progress)) {
+         if (m->islands != NULL
+             && !rt_island_eval_sv_reset(m->jit, m, m->islands, thread->tlab,
+                                         pass == 0, &progress)) {
+            m->force_stop = true;
+            break;
+         }
+         if (unlikely(m->svsim != NULL)
+             && !rt_svsim_eval_reset(m, m->svsim, pass == 0, &progress)) {
             m->force_stop = true;
             break;
          }
@@ -3950,7 +3962,10 @@ void model_reset(rt_model_t *m)
             break;
       }
       m->in_reset = false;
-      rt_island_mark_sv_reset_edges(m->islands);
+      if (m->islands != NULL)
+         rt_island_mark_sv_reset_edges(m->islands);
+      if (unlikely(m->svsim != NULL))
+         rt_svsim_mark_reset_edges(m->svsim);
    }
 
    rorder_window_end();
@@ -5799,6 +5814,12 @@ static void model_cycle_body(rt_model_t *m)
       }
    }
 
+   if (unlikely(m->svsim != NULL)
+       && !rt_svsim_eval(m, m->svsim, SVSIM_SLOT_UPDATE)) {
+      m->force_stop = true;
+      return;
+   }
+
    if (m->shuffle)
       deferq_shuffle(&m->procq);
 
@@ -5824,6 +5845,14 @@ static void model_cycle_body(rt_model_t *m)
             m->force_stop = true;
       }
       if (rt_island_has_dirty(m->islands) || heap_size(m->driving_heap) > 0
+          || heap_size(m->effective_heap) > 0)
+         m->quiet.next_is_delta = true;
+   }
+
+   if (unlikely(m->svsim != NULL)) {
+      if (!m->force_stop && !rt_svsim_eval(m, m->svsim, SVSIM_SLOT_PROCESS))
+         m->force_stop = true;
+      if (rt_svsim_has_dirty(m->svsim) || heap_size(m->driving_heap) > 0
           || heap_size(m->effective_heap) > 0)
          m->quiet.next_is_delta = true;
    }
@@ -5855,7 +5884,8 @@ static void model_cycle_body(rt_model_t *m)
       goto next_delta;
 
    if (unlikely(m->nonblockq.count > 0 || m->nb_packed_q.count > 0
-                || (m->islands != NULL && rt_island_has_ff_commits(m->islands)))) {
+                || (m->islands != NULL && rt_island_has_ff_commits(m->islands))
+                || (m->svsim != NULL && rt_svsim_has_commits(m->svsim)))) {
       TRACE("begin non-blocking assignment region");
       (void)mtp_enter(MTP_NBA);
       if (m->nb_packed_q.count > 0) {
@@ -5872,6 +5902,15 @@ static void model_cycle_body(rt_model_t *m)
             deferq_run(m, &m->nonblockq);
          }
          if (rt_island_has_dirty(m->islands))
+            m->quiet.next_is_delta = true;
+      }
+      if (m->svsim != NULL && rt_svsim_has_commits(m->svsim)) {
+         rt_svsim_commit(m, m->svsim);
+         if (m->reschedq.count > 0) {
+            deferq_swap(&m->reschedq, &m->nonblockq);
+            deferq_run(m, &m->nonblockq);
+         }
+         if (rt_svsim_has_dirty(m->svsim))
             m->quiet.next_is_delta = true;
       }
       (void)mtp_enter(MTP_OTHER);
@@ -11036,6 +11075,11 @@ void rt_island_request_delta(rt_model_t *m)
 jit_t *rt_island_model_jit(rt_model_t *m)
 {
    return m->jit;
+}
+
+rt_svsim_mgr_t **rt_svsim_model_ref(rt_model_t *m)
+{
+   return &(m->svsim);
 }
 
 rt_island_mgr_t *rt_island_model_mgr(rt_model_t *m)

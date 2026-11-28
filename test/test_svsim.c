@@ -19,6 +19,7 @@
 #include "option.h"
 #include "svsim/svsim.h"
 #include "svsim/svsim-lower.h"
+#include "svsim/svsim-rt.h"
 
 #include <string.h>
 #include <stdlib.h>
@@ -200,6 +201,19 @@ START_TEST(test_design_fallback)
 }
 END_TEST
 
+START_TEST(test_owns)
+{
+   rt_signal_t *s = xcalloc(sizeof(rt_signal_t));
+   ck_assert(!rt_svsim_owns(NULL));
+   ck_assert(!rt_svsim_owns(s));
+   s->shared.flags = SIG_F_ISLAND;
+   ck_assert(!rt_svsim_owns(s));
+   s->shared.flags |= SIG_F_SVSIM;
+   ck_assert(rt_svsim_owns(s));
+   free(s);
+}
+END_TEST
+
 Suite *get_svsim_tests(void)
 {
    Suite *s = suite_create("svsim");
@@ -208,6 +222,7 @@ Suite *get_svsim_tests(void)
    tcase_add_test(tc, test_desc_round_trip);
    tcase_add_test(tc, test_desc_reject);
    tcase_add_test(tc, test_design_fallback);
+   tcase_add_test(tc, test_owns);
    suite_add_tcase(s, tc);
 
    return s;

@@ -27,6 +27,7 @@
 #include "rt/mspace.h"
 #include "rt/structs.h"
 #include "rt/sva.h"
+#include "svsim/svsim-rt.h"
 #include "thread.h"
 
 #include <assert.h>
@@ -12723,6 +12724,10 @@ bool rt_island_read_sig(rt_island_mgr_t *mgr, rt_signal_t *sig,
 
 void rt_island_sync_to_signal(rt_model_t *m, rt_signal_t *sig)
 {
+   if (unlikely(rt_svsim_owns(sig))) {
+      rt_svsim_sync_to_signal(m, sig);
+      return;
+   }
    rt_island_mgr_t *mgr = rt_island_model_mgr(m);
    if (mgr == NULL || mgr->sig_map == NULL || sig == NULL)
       return;
@@ -12746,6 +12751,10 @@ void rt_island_sync_to_signal(rt_model_t *m, rt_signal_t *sig)
 
 void rt_island_sync_if_unobserved(rt_model_t *m, rt_signal_t *sig)
 {
+   if (unlikely(rt_svsim_owns(sig))) {
+      rt_svsim_sync_if_unobserved(m, sig);
+      return;
+   }
    rt_island_mgr_t *mgr = rt_island_model_mgr(m);
    if (mgr == NULL || mgr->sig_map == NULL || sig == NULL)
       return;
@@ -12768,6 +12777,10 @@ void rt_island_sync_if_unobserved(rt_model_t *m, rt_signal_t *sig)
 void rt_island_sync_slice_to_signal(rt_model_t *m, rt_signal_t *sig,
                                     uint32_t offset, uint32_t count)
 {
+   if (unlikely(rt_svsim_owns(sig))) {
+      rt_svsim_sync_slice_to_signal(m, sig, offset, count);
+      return;
+   }
    if (count == 0)
       return;
 
@@ -12961,6 +12974,10 @@ static void island_unprune_sig(rt_island_mgr_t *mgr, rt_island_sig_t *s)
 
 void rt_island_on_ext_deposit(rt_model_t *m, rt_signal_t *sig)
 {
+   if (unlikely(rt_svsim_owns(sig))) {
+      rt_svsim_on_ext_deposit(m, sig);
+      return;
+   }
    rt_island_mgr_t *mgr = rt_island_model_mgr(m);
    if (mgr == NULL || mgr->sig_map == NULL || sig == NULL)
       return;
@@ -13003,6 +13020,10 @@ void rt_island_on_ext_deposit(rt_model_t *m, rt_signal_t *sig)
 
 void rt_island_on_observer_attached(rt_model_t *m, rt_signal_t *sig)
 {
+   if (unlikely(rt_svsim_owns(sig))) {
+      rt_svsim_on_observer_attached(m, sig);
+      return;
+   }
    if (unlikely(island_wstats_on))
       island_wb_ra = __builtin_return_address(0);
    rt_island_mgr_t *mgr = rt_island_model_mgr(m);
@@ -13395,6 +13416,8 @@ bool rt_island_put_bytes(rt_model_t *m, rt_signal_t *sig,
                          const uint8_t *bytes, uint32_t offset, uint32_t count,
                          bool is_force)
 {
+   if (unlikely(rt_svsim_owns(sig)))
+      return rt_svsim_put_bytes(m, sig, bytes, offset, count, is_force);
    rt_island_mgr_t *mgr = rt_island_model_mgr(m);
    if (mgr == NULL || mgr->sig_map == NULL || sig == NULL || count == 0)
       return false;
@@ -13486,6 +13509,9 @@ bool rt_island_put_packed(rt_model_t *m, rt_signal_t *sig,
                           uint64_t a_val, uint64_t b_val, uint32_t src_flags,
                           bool is_force)
 {
+   if (unlikely(rt_svsim_owns(sig)))
+      return rt_svsim_put_packed(m, sig, msb_off, count, a_val, b_val,
+                                 src_flags, is_force);
    rt_island_mgr_t *mgr = rt_island_model_mgr(m);
    if (mgr == NULL || mgr->sig_map == NULL || sig == NULL || count == 0)
       return false;
@@ -13619,6 +13645,8 @@ bool rt_island_put_packed(rt_model_t *m, rt_signal_t *sig,
 bool rt_island_vpi_release_slice(rt_model_t *m, rt_signal_t *sig,
                                  uint32_t offset, uint32_t count)
 {
+   if (unlikely(rt_svsim_owns(sig)))
+      return rt_svsim_vpi_release_slice(m, sig, offset, count);
    rt_island_mgr_t *mgr = rt_island_model_mgr(m);
    if (mgr == NULL || mgr->sig_map == NULL || sig == NULL || count == 0)
       return false;
