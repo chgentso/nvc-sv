@@ -173,6 +173,11 @@ typedef struct {
    unsigned char  buf[32];
 } rt_deferred_t;
 
+typedef struct {
+   uint32_t esz;    // Size of one element in bytes
+   uint64_t fill;   // The initial value of every element
+} sig_fill_t;
+
 typedef struct _rt_model {
    tree_t             top;
    hash_t            *scopes;
@@ -212,6 +217,7 @@ typedef struct _rt_model {
    sva_batch_list_t   sva_batch_tmp;
    rt_deferred_t     *deferred;
    rt_island_mgr_t   *islands;
+   hash_t            *sig_fills;   // Large signals: see model_signal_init_fill
    bool               has_fused;
    heap_t            *eventq_heap;
    ihash_t           *res_memo;
@@ -1069,6 +1075,11 @@ void model_free(rt_model_t *m)
    rt_island_mgr_free(m->islands);
    m->islands = NULL;
 
+   if (m->sig_fills != NULL) {
+      hash_free(m->sig_fills);
+      m->sig_fills = NULL;
+   }
+
    if (m->root != NULL)
       cleanup_scope(m, m->root);
 
@@ -1329,6 +1340,11 @@ const void *signal_value(rt_signal_t *s)
 
 const void *signal_last_value(rt_signal_t *s)
 {
+   if (unlikely(s->shared.flags & SIG_F_ISLAND)) {
+      rt_model_t *m = get_model_or_null();
+      if (m != NULL)
+         rt_island_mem_unrelease(m, s);
+   }
    return s->shared.data + s->shared.size;
 }
 
@@ -8908,7 +8924,31 @@ sig_shared_t *x_init_signal(int64_t count, uint32_t size, jit_scalar_t value,
       memcpy(driving, value.pointer, s->shared.size);
    }
 
+   if (scalar && datasz >= rt_island_mem_release_min() && size <= 8) {
+      // The initial value of a large signal that an island may own: the
+      // island gives the kernel copy back and refills it from this
+      sig_fill_t *f = static_alloc(m, sizeof(sig_fill_t));
+      f->esz = size;
+      f->fill = 0;
+      memcpy(&f->fill, s->shared.data, size);
+      if (m->sig_fills == NULL)
+         m->sig_fills = hash_new(16);
+      hash_put(m->sig_fills, s, f);
+   }
+
    return &(s->shared);
+}
+
+bool model_signal_init_fill(rt_model_t *m, const rt_signal_t *s,
+                            uint32_t *esz, uint64_t *fill)
+{
+   const sig_fill_t *f = m->sig_fills != NULL
+      ? hash_get(m->sig_fills, s) : NULL;
+   if (f == NULL)
+      return false;
+   *esz = f->esz;
+   *fill = f->fill;
+   return true;
 }
 
 void x_drive_signal(sig_shared_t *ss, uint32_t offset, int32_t count)
