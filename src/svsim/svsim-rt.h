@@ -81,10 +81,17 @@ bool rt_svsim_vpi_release_slice(rt_model_t *m, rt_signal_t *sig,
                                 uint32_t offset, uint32_t count);
 
 // Registration from the lowered instance init code (wired to intrinsics
-// when the lowering emits them)
+// when the lowering emits them).  x_svsim_module may be called by every
+// instance with the same descriptor and returns the same module.  sigs
+// holds the kernel signal of each local net (NULL for a temporary) and
+// sig_offsets the offset of the net in it (NULL: all zero); local nets
+// of different instances with the same signal and offset are one global
+// net, so a port net collapsed onto its actual shares its storage.
+// port_slots is an array of nports pointers that becomes ctx->slots.
 void *x_svsim_module(const void *desc, size_t size);
 void x_svsim_instance(void *module, svsim_inst_ctx_t *ctx,
-                      sig_shared_t **sigs, uint64_t **port_slots);
+                      sig_shared_t **sigs, const int32_t *sig_offsets,
+                      uint64_t **port_slots);
 void x_svsim_finish(void);
 
 #endif  // _SVSIM_RT_H

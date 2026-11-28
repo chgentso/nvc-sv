@@ -65,9 +65,17 @@
 //     delta cycle.  svsim asks the kernel for another delta cycle while a
 //     latency-1 change is pending (rt_svsim_has_dirty) or commits are
 //     pending (rt_svsim_has_commits).
+//   - A COMB cone is not woken by its own stores (a kernel process is
+//     not waiting while it runs); ASSIGN/CONNECT cones are.
 //   - Combinational cycles: one pass of an ASSIGN cycle counts as one
 //     delta cycle in the reference ("limit of N delta cycles reached");
 //     bodies with a local combinational cycle are not eligible in M1.
+//   - Time zero: every ASSIGN/CONNECT cone evaluates at 0+0 after the
+//     kernel processes started waiting, so its first value is an event
+//     at 0+1; COMB cones with SVSIM_CF_RESET_RUN (always_comb) run in the
+//     reset passes and produce no event; other COMB cones (always @*)
+//     first run when an input changes.  Edges count from the values at
+//     the end of the reset passes.
 
 #include <stdint.h>
 #include <stddef.h>
@@ -185,17 +193,28 @@ typedef struct {
 } svsim_desc_t;
 
 // Per instance context record, the first argument of every generated
-// function.  Owned by the runtime; the generated code reads the fields at
-// these offsets (layout is part of the ABI).
+// function.  The instance init code provides the memory (and the array
+// of nports port slot pointers); the runtime fills every field when the
+// model is reset, after all instances have registered.  The generated
+// code reads the fields at these offsets (layout is part of the ABI).
 typedef struct _svsim_inst_ctx {
    uint64_t  *a_base;       // A plane of the instance block
    intptr_t   plane_delta;  // Bytes from an A word to its B word
    uint64_t **slots;        // A word address of each port slot
    uint64_t  *shadow;       // FF next-value words (A, then B)
-   uint32_t   net_base;     // Global id of local net 0
-   uint32_t   cone_base;    // Global id of local cone 0
+   uint32_t   net_base;     // Informational: instance index
+   uint32_t   cone_base;    // Informational: first cone of the instance
    void      *mgr;          // rt_svsim_mgr_t, for the mark exit
+   const uint32_t *net_ids; // Global net of each local net (port nets
+                            // share the global net of their actual)
 } svsim_inst_ctx_t;
+
+// Mark exit of the generated code: called after a store changed the A or
+// B words of local net `local` (for a memory: any element).  The runtime
+// wakes the readers, detects clock edges, publishes the net when the
+// kernel observes it.  Stores that leave the value unchanged must not
+// call it.
+void x_svsim_mark(svsim_inst_ctx_t *ctx, uint32_t local);
 
 // Generated chunk functions: "<unit>.$svsim_chunk<N>", MIR parameters
 // (context pointer, int32 local, int32 mode), int32 result.  One switch

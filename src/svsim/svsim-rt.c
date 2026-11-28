@@ -170,15 +170,24 @@ void *x_svsim_module(const void *desc, size_t size)
 }
 
 void x_svsim_instance(void *module, svsim_inst_ctx_t *ctx,
-                      sig_shared_t **sigs, uint64_t **port_slots)
+                      sig_shared_t **sigs, const int32_t *sig_offsets,
+                      uint64_t **port_slots)
 {
    (void)module;
    (void)ctx;
    (void)sigs;
+   (void)sig_offsets;
    (void)port_slots;
    fatal_trace("svsim instance registration is not implemented yet");
 }
 
 void x_svsim_finish(void)
 {
+}
+
+void x_svsim_mark(svsim_inst_ctx_t *ctx, uint32_t local)
+{
+   (void)ctx;
+   (void)local;
+   fatal_trace("svsim mark exit is not implemented yet");
 }
