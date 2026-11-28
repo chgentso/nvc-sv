@@ -4987,6 +4987,63 @@ static void vlog_island_store_part(vlog_gen_t *g, const vlog_select_t *lval,
       vlog_island_arm_after_store(g, lval->island_a_off, stride);
 }
 
+// A dynamic part-select of an island signal that only partly overlaps it
+// (count below the select width): store the bits that overlap, one by one,
+// as vlog_store_var_slice does for a variable
+static void vlog_island_store_dynamic(vlog_gen_t *g, const vlog_select_t *lval,
+                                      mir_value_t value, mir_value_t pos,
+                                      uint32_t stride)
+{
+   mir_unit_t *mu = g->mu;
+   mir_type_t t_offset = mir_offset_type(mu);
+   mir_type_t t_value = mir_get_type(mu, value);
+
+   mir_block_t full_bb = mir_add_block(mu);
+   mir_block_t part_bb = mir_add_block(mu);
+   mir_block_t done_bb = mir_add_block(mu);
+
+   mir_value_t is_full = mir_build_cmp(mu, MIR_CMP_EQ, lval->count,
+                                       mir_const(mu, t_offset, lval->size));
+   mir_build_cond(mu, is_full, full_bb, part_bb);
+
+   mir_set_cursor(mu, full_bb, MIR_APPEND);
+   mir_value_t whole = mir_build_extract(
+      mu, mir_vector_slice(mu, t_value, mir_get_size(mu, lval->type)),
+      value, pos);
+   vlog_island_store_part(g, lval, whole, stride);
+   mir_build_jump(mu, done_bb);
+
+   mir_set_cursor(mu, part_bb, MIR_APPEND);
+   mir_value_t zero = mir_const(mu, t_offset, 0);
+   mir_value_t one = mir_const(mu, t_offset, 1);
+   mir_value_t j_var = mir_add_var(mu, t_offset, MIR_NULL_STAMP,
+                                   ident_uniq("ipsj"), MIR_VAR_TEMP);
+   mir_build_store(mu, j_var, zero);
+
+   mir_block_t cond_bb = mir_add_block(mu);
+   mir_block_t body_bb = mir_add_block(mu);
+   mir_build_jump(mu, cond_bb);
+
+   mir_set_cursor(mu, cond_bb, MIR_APPEND);
+   mir_value_t j = mir_build_load(mu, j_var);
+   mir_build_cond(mu, mir_build_cmp(mu, MIR_CMP_LT, j, lval->count),
+                  body_bb, done_bb);
+
+   mir_set_cursor(mu, body_bb, MIR_APPEND);
+   mir_value_t bit = mir_build_extract(mu, mir_vector_slice(mu, t_value, 1),
+                                       value, mir_build_add(mu, t_offset,
+                                                            pos, j));
+   vlog_select_t one_bit = *lval;
+   one_bit.dst_offset = mir_build_add(mu, t_offset, lval->dst_offset, j);
+   one_bit.count = one;
+   one_bit.size = 1;
+   vlog_island_store_part(g, &one_bit, bit, stride);
+   mir_build_store(mu, j_var, mir_build_add(mu, t_offset, j, one));
+   mir_build_jump(mu, cond_bb);
+
+   mir_set_cursor(mu, done_bb, MIR_APPEND);
+}
+
 static void vlog_store_var_slice(vlog_gen_t *g, const vlog_select_t *lv,
                                  mir_value_t cast, int offset,
                                  mir_type_t part_type, bool dynamic_count)
@@ -5455,7 +5512,10 @@ static void vlog_assign_variable(vlog_gen_t *g, vlog_node_t target,
                                     mir_get_size(g->mu, part_type)),
             cast, pos);
 
-         if (lvalues[i].island_sig_plus1 > 0)
+         if (lvalues[i].island_sig_plus1 > 0 && !mir_is_null(merge_bb)
+             && lvalues[i].size > 1)
+            vlog_island_store_dynamic(g, &(lvalues[i]), cast, pos, 0);
+         else if (lvalues[i].island_sig_plus1 > 0)
             vlog_island_store_part(g, &(lvalues[i]), part, 0);
          else {
             if (mir_get_class(g->mu, t_cast)
@@ -15661,13 +15721,18 @@ static void vlog_lower_non_blocking_assignment(vlog_gen_t *g, vlog_node_t v)
          mir_value_t pos = mir_build_add(g->mu, t_offset,
                                          mir_const(g->mu, t_offset, offset),
                                          lvalues[i].src_offset);
-         mir_type_t t_src = mir_get_type(g->mu, source);
-         mir_value_t part = mir_build_extract(
-            g->mu, mir_vector_slice(g->mu, t_src,
-                                    mir_get_size(g->mu, part_type)),
-            source, pos);
-         vlog_island_store_part(g, &(lvalues[i]), part,
-                                g->island_state_stride);
+         if (!mir_is_null(merge_bb) && lvalues[i].size > 1)
+            vlog_island_store_dynamic(g, &(lvalues[i]), source, pos,
+                                      g->island_state_stride);
+         else {
+            mir_type_t t_src = mir_get_type(g->mu, source);
+            mir_value_t part = mir_build_extract(
+               g->mu, mir_vector_slice(g->mu, t_src,
+                                       mir_get_size(g->mu, part_type)),
+               source, pos);
+            vlog_island_store_part(g, &(lvalues[i]), part,
+                                   g->island_state_stride);
+         }
 
          if (!mir_is_null(merge_bb)) {
             mir_build_jump(g->mu, merge_bb);

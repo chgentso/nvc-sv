@@ -3523,3 +3523,4 @@ vhdl_island_spec_default1 shell
 vlog_island_pack3 shell
 vlog_island_delta1 shell
 vlog_island_guard1 shell
+vlog_island_ipsel1 shell
