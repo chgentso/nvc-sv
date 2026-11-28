@@ -49,6 +49,7 @@ lib_vpi_test_so_SOURCES = \
 	test/vpi/vpi_genvar1.c \
 	test/vpi/vpi_island_cb1.c \
 	test/vpi/vpi_island_mem1.c
+	test/vpi/vpi_probe.c
 
 lib_vpi_test_so_CFLAGS  = $(SHLIB_CFLAGS) -I$(top_srcdir)/src/vpi $(AM_CFLAGS)
 lib_vpi_test_so_LDFLAGS = $(SHLIB_LDFLAGS) $(AM_LDFLAGS)

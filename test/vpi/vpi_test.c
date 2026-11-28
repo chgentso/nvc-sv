@@ -257,6 +257,13 @@ static void shared_startup(void)
       }
    }
 
+   // The late-observer probe (vpi_probe.c) is driven by NVC_PROBE_*
+   // variables and serves every test named vpi_probe*
+   if (strncmp(test_name, "vpi_probe", 9) == 0) {
+      vpi_probe_startup();
+      return;
+   }
+
    printf("FAILED: unknown test %s\n", test_name);
 }
 

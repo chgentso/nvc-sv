@@ -75,12 +75,54 @@ Default list: VHDL `ref default nospec nofast spec specA ghdl`; SV `ref
 default nospec nofast specA stress icarus verilator`.  A configuration is a
 named entry in `run.CONFIGS` (elaboration and run arguments and
 environment, capabilities it needs), so new ones need no generator change.
+| `pref`, `pdefault`, `pnospec`, `pnofast` | the `probe` group, see "Late-observer probe" |
 
 A configuration whose option the build does not know is skipped with a note.
 `--nvc-run-arg` adds arguments to every nvc run step (for triage, e.g.
 `--ieee-warnings=off`); `--report-stable` tells the comparison that the build
 orders reports itself (`--report-order=stable`, the default in nvc-sv), so
 reports inside one delta are not sorted before comparing.
+
+## Late-observer probe
+
+A wave dump or a VPI/VHPI client attached from the start makes every signal it
+sees published, so date-stripped VCD equality cannot test what an island does
+for a signal that nobody observes (lazy publishing, pruned outputs, direct
+wires) or for an observer that attaches in the middle of the run. The `probe`
+configuration group (`--configs probe`, or `pref,pdefault,pnospec,pnofast`)
+loads the late-observer probe, which lives in the test plug-ins of the build
+(`test/vpi/vpi_probe.c` in `lib/vpi_test.so` for SystemVerilog,
+`test/vhpi/vhpi_probe.c` in `lib/vhpi_test.so` for VHDL; the build needs
+`make lib/vpi_test.so lib/vhpi_test.so`, the configurations are skipped
+otherwise). At times taken from a per-case seed (a hash of the case name, so
+a case always sees the same actions) the probe reads the value of nets,
+registers and memory words, registers and removes value-change callbacks
+(one signal, or the whole design as a waveform viewer does) and logs what it
+sees. The same case runs with `--rtl-islands=off` (`pref`), with the default
+islands (`pdefault`), with `NVC_ISLAND_SPEC=0` (`pnospec`) and with
+`--no-island-fast` (`pnofast`), without a waveform, and the logs must be
+equal: a difference is a read of a value an island did not keep current, an
+observer attached without the current value, or an event reported in another
+time step. Callbacks of one time step are logged sorted (the order in which
+callbacks of different signals run inside a time step is not compared; set
+`HDLFUZZ_PROBE_STRICT=1` to log the delta cycles and keep the order, which
+also shows callbacks that run one delta cycle off).
+
+| variable | meaning |
+|---|---|
+| `HDLFUZZ_PROBE_COUNT` | number of actions per case (default 40) |
+| `HDLFUZZ_PROBE_DRIVE=1` | the probe also puts, forces and releases random values (default: it only observes; puts and forces on islands are known to differ, see the `vhpi_probe_put1`, `vpi_probe_force2` and `vpi_probe_release2` regression tests) |
+| `HDLFUZZ_PROBE_STRICT=1` | log delta cycles, keep callback order |
+
+The probe has its own regression tests (`vpi_probe_*`, `vhpi_probe_*` in
+`test/regress`): each runs a small design in the four modes and compares the
+logs, scripts are written as `NVC_PROBE_SCRIPT="time:kind:signal[:value];..."`
+(the header of the source files lists the actions). Tests that call `probe_modes_xfail`
+(`test/regress/probe_common.sh`) pin a known island difference and start
+failing when it is fixed. `NVC_ISLAND_LAZY_POISON=1`
+(island.c) overwrites the kernel copy of every unpublished island signal, so a
+read that bypasses the sync hooks fails loudly: run the probe configurations
+and the regression suite with it set.
 
 ## Comparison levels
 
@@ -191,3 +233,6 @@ only), tier V2 (RAMs, generate, functions, records, resets), tier S2/S3
 the `svsim` configurations once the engine exists, more configurations
 (threads, JIT vs interpreter, `-O0`), an observer plugin for VPI/VHPI, and
 a fixed-seed smoke run for the light gate.
+`specA` only. Planned next: the reducer (C4/C5), tier V2 (RAMs, generate,
+functions, records, resets) and an SV tier, more configurations (threads, JIT
+vs interpreter, `-O0`) and a fixed-seed smoke run for the light gate.
