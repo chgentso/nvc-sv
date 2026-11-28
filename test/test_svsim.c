@@ -44,12 +44,13 @@ static void *build_desc(size_t *size)
 
    const uint32_t e_clk = svsim_desc_add_edge(b, clk, SVSIM_EDGE_POS, false);
    const uint32_t e_rst = svsim_desc_add_edge(b, rst, SVSIM_EDGE_NEG, true);
-   (void)e_rst;
 
    const uint32_t ff_reads[] = { d, rst, mem };
    const uint32_t ff_writes[] = { q, mem };
-   svsim_desc_add_cone(b, SVSIM_CONE_FF, SVSIM_CF_FAST, 0, 0,
-                       ff_reads, 3, ff_writes, 2, e_clk, 0);
+   const uint32_t ff = svsim_desc_add_cone(b, SVSIM_CONE_FF, SVSIM_CF_FAST,
+                                           0, 0, ff_reads, 3, ff_writes, 2,
+                                           e_clk, 0);
+   svsim_desc_set_async_edge(b, ff, e_rst);
 
    const uint32_t a_reads[] = { q };
    const uint32_t a_writes[] = { t };
@@ -115,6 +116,8 @@ START_TEST(test_desc_round_trip)
    const svsim_cone_desc_t *ff = &(d.cones[0]);
    ck_assert_int_eq(ff->kind, SVSIM_CONE_FF);
    ck_assert_int_eq(ff->edge, 0);
+   ck_assert_int_eq(ff->async_edge, 1);
+   ck_assert_int_eq(d.cones[1].async_edge, SVSIM_NONE);
    ck_assert_int_eq(ff->nreads, 3);
    ck_assert_int_eq(d.list[ff->reads + 2], 4);
    ck_assert_int_eq(ff->nwrites, 2);
@@ -157,6 +160,11 @@ START_TEST(test_desc_reject)
    ck_assert(!svsim_desc_parse(blob, size, &d, &why));
    ck_assert_str_eq(why, "edge group on a non-FF cone or FF cone without one");
    c[1].edge = SVSIM_NONE;
+
+   c[0].async_edge = 0;   // The clock group is not an async group
+   ck_assert(!svsim_desc_parse(blob, size, &d, &why));
+   ck_assert_str_eq(why, "bad cone async group");
+   c[0].async_edge = 1;
 
    uint32_t *list = (uint32_t *)d.list;
    list[c[2].reads] = 99;

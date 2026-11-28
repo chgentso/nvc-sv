@@ -68,13 +68,42 @@
 //   - Combinational cycles: one pass of an ASSIGN cycle counts as one
 //     delta cycle in the reference ("limit of N delta cycles reached");
 //     bodies with a local combinational cycle are not eligible in M1.
+//
+// Cones and their order (what the lowering guarantees)
+//   - A cone may cover several statements: a chain whose intermediate
+//     nets have a single writer, a single reader cone and no observer is
+//     merged into one cone (never two COMB statements, so the latency of
+//     the chain is unchanged).  Its reads are the reads of the chain from
+//     outside, its writes all nets the chain writes; stmt is the first
+//     statement.  A COMB cone requests a delta cycle when any of its
+//     writes changes.
+//   - The latency-0 cones (ASSIGN, CONNECT) come first, in an order that
+//     is topological at bit granularity: a store by cone u never changes
+//     a bit that a latency-0 cone v < u of the same instance reads.  A
+//     net-level back edge between them (two assignments to different
+//     bits of one vector, flagged SVSIM_NET_BITORDER on the net) is a
+//     false dependency and needs no re-evaluation of v.
+//   - SVSIM_CF_REGION marks the first cone of a region: it and the
+//     following latency-0 cones up to the next region head or the first
+//     cone of another kind form a connected group that may be evaluated
+//     straight through in order, without dirty bits, when any of its
+//     inputs changed (dense activity).  Latency-0 cones outside any
+//     region have no other latency-0 cone among their readers or writers.
+//   - COMB cones follow, then FF cones grouped by edge group, so the
+//     members of a group are contiguous.  An FF cone with an asynchronous
+//     set or reset is a member of its clock group (edge) and of its
+//     async group (async_edge).
+//   - shadow_words: one next-value word per word of each non-memory
+//     non-blocking target of each FF cone, plus one written-mask word per
+//     64 such targets of the cone (the lowering lays them out).
+//     Memories and dynamically indexed targets use the NBA queue.
 
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
 
 #define SVSIM_DESC_MAGIC   0x4d535653u   // "SVSM"
-#define SVSIM_ABI_VERSION  1
+#define SVSIM_ABI_VERSION  2
 
 #define SVSIM_NONE         UINT32_MAX     // Absent index
 
@@ -91,6 +120,9 @@ typedef enum {
    SVSIM_NET_SIGNED    = (1 << 7),
    SVSIM_NET_GLITCH    = (1 << 8),   // Kernel always @(...) reader: every
                                      // store is an event (T89 log)
+   SVSIM_NET_BITORDER  = (1 << 9),   // Net-level back edges between its
+                                     // latency-0 writers and readers are
+                                     // false (ordered per bit)
    SVSIM_NET_STATIC_MASK = 0xffff,
 
    // Run-time only
@@ -113,6 +145,7 @@ typedef enum {
    SVSIM_CF_SELF_READ = (1 << 2),   // Reads its own outputs (latch form)
    SVSIM_CF_NO_SKIP   = (1 << 3),   // FF never skipped (guard list)
    SVSIM_CF_RESET_RUN = (1 << 4),   // Runs in the reset passes at time 0
+   SVSIM_CF_REGION    = (1 << 5),   // First cone of a latency-0 region
 } svsim_cone_flags_t;
 
 typedef enum {
@@ -143,6 +176,8 @@ typedef struct {
    uint32_t writes;     // First entry in the list table
    uint32_t nwrites;    // Local net indices written
    uint32_t edge;       // SVSIM_CONE_FF: edge group, else SVSIM_NONE
+   uint32_t async_edge; // SVSIM_CONE_FF: async set/reset group or
+                        // SVSIM_NONE
    uint32_t stmt;       // Index of the process in the body (diagnostics,
                         // report location), SVSIM_NONE for connects
 } svsim_cone_desc_t;
@@ -242,6 +277,8 @@ uint32_t svsim_desc_add_cone(svsim_desc_builder_t *b, svsim_cone_kind_t kind,
                              const uint32_t *reads, uint32_t nreads,
                              const uint32_t *writes, uint32_t nwrites,
                              uint32_t edge, uint32_t stmt);
+void svsim_desc_set_async_edge(svsim_desc_builder_t *b, uint32_t cone,
+                               uint32_t edge);
 void svsim_desc_set_shadow_words(svsim_desc_builder_t *b, uint32_t words);
 void *svsim_desc_finish(svsim_desc_builder_t *b, size_t *size);
 

@@ -150,6 +150,7 @@ uint32_t svsim_desc_add_cone(svsim_desc_builder_t *b, svsim_cone_kind_t kind,
       .writes  = b->list.count + nreads,
       .nwrites = nwrites,
       .edge    = edge,
+      .async_edge = SVSIM_NONE,
       .stmt    = stmt,
    };
 
@@ -165,6 +166,15 @@ uint32_t svsim_desc_add_cone(svsim_desc_builder_t *b, svsim_cone_kind_t kind,
    APUSH(b->cones, c);
    b->nchunks = MAX(b->nchunks, chunk + 1);
    return b->cones.count - 1;
+}
+
+void svsim_desc_set_async_edge(svsim_desc_builder_t *b, uint32_t cone,
+                               uint32_t edge)
+{
+   assert(cone < b->cones.count && edge < b->edges.count);
+   assert(b->cones.items[cone].kind == SVSIM_CONE_FF);
+   assert(b->edges.items[edge].async);
+   b->cones.items[cone].async_edge = edge;
 }
 
 void svsim_desc_set_shadow_words(svsim_desc_builder_t *b, uint32_t words)
@@ -302,6 +312,10 @@ bool svsim_desc_parse(const void *blob, size_t size, svsim_desc_t *out,
          DESC_FAIL("edge group on a non-FF cone or FF cone without one");
       else if (c->edge != SVSIM_NONE && c->edge >= h->nedges)
          DESC_FAIL("bad cone edge group");
+      else if (c->async_edge != SVSIM_NONE
+               && (c->kind != SVSIM_CONE_FF || c->async_edge >= h->nedges
+                   || !out->edges[c->async_edge].async))
+         DESC_FAIL("bad cone async group");
       else if ((uint64_t)c->reads + c->nreads > h->nlist
                || (uint64_t)c->writes + c->nwrites > h->nlist)
          DESC_FAIL("cone net list outside the list table");
