@@ -5169,6 +5169,27 @@ START_TEST(test_wreal1)
 }
 END_TEST
 
+START_TEST(test_unsizedcat1)
+{
+   const error_t expect[] = {
+      {  8, "unsized constant cannot be an operand of a concatenation" },
+      {  9, "unsized constant cannot be an operand of a concatenation" },
+      { 11, "unsized constant cannot be an operand of a concatenation" },
+      { 12, "unsized constant cannot be an operand of a concatenation" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/vlog/unsizedcat1.sv");
+
+   vlog_check(do_parse_only(V_MODULE));
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -5373,6 +5394,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_fwdrec1);
    tcase_add_test(tc, test_portexpr2);
    tcase_add_test(tc, test_wreal1);
+   tcase_add_test(tc, test_unsizedcat1);
    suite_add_tcase(s, tc);
 
    return s;

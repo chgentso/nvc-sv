@@ -34,6 +34,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 #ifdef __MINGW32__
 #include <malloc.h>
 #endif
@@ -392,6 +395,10 @@ struct _rt_island_mgr {
                                            // may be stale (rt_sdom_prog_t)
    bool                    hier_built;
    bool                    reset_done;
+   hash_t                 *memrel_map;    // Signal -> island_memrel_t
+   A(struct _island_big_state) big_states;   // Mapped island states
+   A(struct _island_memrel *) memrel;
+   uint32_t                memrel_live;   // Entries with released pages
    bool                    late_pending;
    bool                    pub_pending;   // Dormant RT_ISIG_DIRECT_PUB
    bool                    mt_deps_built;
@@ -875,6 +882,10 @@ static inline bool island_sig_published(uint32_t flags)
 
 // NVC_ISLAND_DIRECT_PUB=0 turns RT_ISIG_DIRECT_PUB wires off (diagnosis)
 static bool island_direct_pub_on = true;
+
+// NVC_ISLAND_LAZY_POISON=1: see island_poison_all
+static bool island_poison_on = false;
+static void island_poison_all(rt_island_mgr_t *mgr);
 
 // NVC_ISLAND_PACK=0 turns the packed cluster representation off
 // (island_eval_cluster_bits)
@@ -1380,6 +1391,19 @@ static void island_afree(rt_island_mgr_t *mgr, void *p)
       free(p);
 }
 
+// A big island state is mapped rather than allocated and cleared: the
+// pages are only committed as they are written, so that the islands of
+// large memories do not hold their (still unwritten) states and the kernel
+// copies of the same memories at once (see island_mem_release_early)
+typedef struct _island_big_state {
+   void   *ptr;
+   size_t  bytes;
+} island_big_state_t;
+
+#define ISLAND_BIG_STATE (1u << 20)
+
+static int island_memrel_mode(void);
+
 // Zeroed island state, 64-byte aligned
 static void *island_state_alloc(rt_island_mgr_t *mgr, size_t bytes,
                                 const char *what)
@@ -1387,6 +1411,14 @@ static void *island_state_alloc(rt_island_mgr_t *mgr, size_t bytes,
    void *buf = island_arena_alloc(mgr, bytes);
    if (buf != NULL)
       return buf;
+#if defined __linux__ && !ASAN_ENABLED
+   if (bytes >= ISLAND_BIG_STATE && island_memrel_mode() != 0) {
+      buf = nvc_memalign(64, bytes);
+      const island_big_state_t big = { buf, bytes };
+      APUSH(mgr->big_states, big);
+      return buf;
+   }
+#endif
 #ifdef __MINGW32__
    buf = _aligned_malloc(bytes, 64);
    if (buf == NULL)
@@ -1403,6 +1435,13 @@ static void island_state_free(rt_island_mgr_t *mgr, void *p)
 {
    if (p == NULL || island_in_arena(mgr, p))
       return;
+   for (unsigned i = 0; i < mgr->big_states.count; i++) {
+      if (mgr->big_states.items[i].ptr == p) {
+         nvc_munmap(p, mgr->big_states.items[i].bytes);
+         mgr->big_states.items[i] = mgr->big_states.items[--mgr->big_states.count];
+         return;
+      }
+   }
 #ifdef __MINGW32__
    _aligned_free(p);
 #else
@@ -1895,6 +1934,8 @@ void rt_island_edge_watch_fire(rt_model_t *m, rt_watch_t *w, bool edge)
    }
 }
 
+static void island_mem_free(rt_island_mgr_t *mgr);
+
 rt_island_mgr_t *rt_island_mgr_new(rt_model_t *m)
 {
    rt_island_mgr_t *mgr = xcalloc(sizeof(rt_island_mgr_t));
@@ -1927,6 +1968,8 @@ rt_island_mgr_t *rt_island_mgr_new(rt_model_t *m)
       island_direct_pub_on = (dpub == NULL || atoi(dpub) != 0)
          && opt_get_int(OPT_SIM_THREADS) <= 1;
       island_act_stats = getenv("NVC_ISLAND_ACT_STATS") != NULL;
+      const char *poison = getenv("NVC_ISLAND_LAZY_POISON");
+      island_poison_on = poison != NULL && atoi(poison) != 0;
       const char *ist = getenv("NVC_ISLAND_STATS");
       island_stats_on = ist != NULL && atoi(ist) != 0;
       const char *chk = getenv("NVC_ISLAND_ACT_CHECK");
@@ -2065,6 +2108,8 @@ void rt_island_mgr_free(rt_island_mgr_t *mgr)
    }
    hash_free(mgr->sig_map);
    hash_free(mgr->alias_map);
+   island_mem_free(mgr);
+   ACLEAR(mgr->big_states);
    for (uint32_t i = 0; i < mgr->n_act_info; i++) {
       free(mgr->act_info[i].sigs);
       free(mgr->act_info[i].shadow);
@@ -2992,7 +3037,10 @@ void rt_island_finish(void *handle)
       island_dom_add_watches(m, dom);
    }
 
-   island_init_state_defaults(isl);
+   // The reset writes the defaults again; for the state of a large memory
+   // that is the first write of its pages
+   if (isl->total_state_bytes < ISLAND_BIG_STATE || island_memrel_mode() == 0)
+      island_init_state_defaults(isl);
    island_refresh_domain_descs(isl);
    island_init_act(isl);
    isl->initialized = true;
@@ -3853,6 +3901,10 @@ static void island_sync_out_slice(rt_model_t *m, rt_island_t *isl,
                                   uint32_t local_off, uint32_t local_cnt)
 {
    if (local_cnt == 0)
+      return;
+   // The kernel copy was given back: nothing reads it until an observer
+   // attaches, which refills it from the island state
+   if (unlikely(s->mem_released))
       return;
    if (local_off == 0 && local_cnt >= s->width * s->nelems) {
       island_sync_out_sig(m, isl, s);
@@ -8987,6 +9039,30 @@ static void island_build_hier(rt_island_mgr_t *mgr)
       island_wstat_finalize(mgr);
 }
 
+// A signal whose kernel object only this island sig writes (no other
+// driver, no force) and whether anything in the kernel observes it
+static void island_sig_sole_obs(const rt_island_sig_t *s, bool *sole_out,
+                                bool *obs_out)
+{
+   const rt_signal_t *sig = s->sig;
+   bool sole = true;
+   bool has_any_obs = !!(sig->shared.flags
+                         & (SIG_F_POLL_WATCHED | SIG_F_EXT_READ));
+   const rt_nexus_t *nx = &(sig->nexus);
+   for (uint32_t ni = 0; ni < sig->n_nexus; ni++, nx = nx->chain) {
+      if (!island_nexus_overlaps_sig(nx, s))
+         continue;
+      if (nx->n_sources != 0 || (nx->flags & NET_F_FORCED)) {
+         sole = false;
+         break;
+      }
+      if (nx->outputs != NULL || nx->pending != NULL)
+         has_any_obs = true;
+   }
+   *sole_out = sole;
+   *obs_out = has_any_obs;
+}
+
 static void island_classify_outputs(rt_island_mgr_t *mgr)
 {
    const bool allow_prune = mgr->fast && mgr->hier_built;
@@ -9005,21 +9081,8 @@ static void island_classify_outputs(rt_island_mgr_t *mgr)
              || hash_get(mgr->sig_map, s->sig) != s)
             continue;
 
-         const rt_signal_t *sig = s->sig;
-         bool sole = true;
-         bool has_any_obs = !!(sig->shared.flags
-                               & (SIG_F_POLL_WATCHED | SIG_F_EXT_READ));
-         const rt_nexus_t *nx = &(sig->nexus);
-         for (uint32_t ni = 0; ni < sig->n_nexus; ni++, nx = nx->chain) {
-            if (!island_nexus_overlaps_sig(nx, s))
-               continue;
-            if (nx->n_sources != 0 || (nx->flags & NET_F_FORCED)) {
-               sole = false;
-               break;
-            }
-            if (nx->outputs != NULL || nx->pending != NULL)
-               has_any_obs = true;
-         }
+         bool sole, has_any_obs;
+         island_sig_sole_obs(s, &sole, &has_any_obs);
          if (!sole)
             continue;
 
@@ -9064,12 +9127,405 @@ static void island_classify_outputs(rt_island_mgr_t *mgr)
               (int)mgr->fast, n_sole, n_pruned);
 }
 
+// NVC_ISLAND_LAZY_POISON=1: the kernel copy of an island signal that is not
+// published (pruned, or a direct wire without RT_ISIG_DIRECT_PUB) is
+// overwritten with an invalid pattern before every island entry from the
+// kernel.  A reader that gets the value without going through the sync hooks
+// (rt_island_sync_to_signal and friends, observer attach) then returns
+// garbage instead of a stale but plausible value.  Testing aid only.
+static void island_poison_range(rt_signal_t *sig, int32_t offset,
+                                uint32_t width, uint32_t nelems,
+                                uint8_t elem_size, uint32_t flags)
+{
+   if (sig->shared.flags & SIG_F_PACKED) {
+      const uint32_t sig_w = sig->bit_width;
+      const uint32_t sig_nw = (sig_w + 63u) / 64u;
+      const bool is4 = !!(sig->shared.flags & SIG_F_PACKED4);
+      uint64_t *pa = (uint64_t *)sig->shared.data;
+      uint64_t *pb = is4 ? pa + sig_nw : NULL;
+      for (uint32_t e = 0; e < nelems; e++) {
+         for (uint32_t i = 0; i < width; i++) {
+            const uint32_t msb_bit = (uint32_t)offset + e * width + i;
+            if (msb_bit >= sig_w)
+               return;
+            const uint32_t sig_bit = sig_w - 1u - msb_bit;
+            const uint64_t bit = UINT64_C(1) << (sig_bit & 63u);
+            const uint32_t widx = sig_bit / 64u;
+            // 1 in both planes where the two-state pattern is 1 and a
+            // z in the others: never what a settled design holds
+            if (sig_bit & 1u) {
+               pa[widx] |= bit;
+               if (pb != NULL)
+                  pb[widx] |= bit;
+            }
+            else {
+               pa[widx] &= ~bit;
+               if (pb != NULL)
+                  pb[widx] |= bit;
+            }
+         }
+      }
+   }
+   else if (flags & RT_ISIG_STD_LOGIC9)
+      memset(sig->shared.data + (size_t)offset * elem_size, 0xdb,
+             (size_t)width * nelems * elem_size);
+   else
+      memset(sig->shared.data + offset, 0xdb, (size_t)width * nelems);
+}
+
+static void island_poison_sig(const rt_island_sig_t *s)
+{
+   rt_signal_t *sig = s->sig;
+   if (sig == NULL || (uint64_t)s->width * s->nelems > UINT64_C(1) << 20)
+      return;
+
+   island_poison_range(sig, s->sig_offset, s->width, s->nelems,
+                       s->elem_size, s->flags);
+
+   for (uint32_t a = 0; a < s->n_direct_aliases; a++) {
+      const rt_island_alias_t *al = &(s->direct_aliases[a]);
+      island_poison_range(al->sig, al->sig_offset, s->width, s->nelems,
+                          s->elem_size, s->flags);
+   }
+}
+
+static bool island_poison_wanted(const rt_island_sig_t *s)
+{
+   if (s->sig == NULL || (s->flags & RT_ISIG_OBSERVED)
+       || s->ext_write_watch != NULL)
+      return false;
+   else if (s->flags & RT_ISIG_PRUNED)
+      return true;
+   else if ((s->flags & RT_ISIG_DIRECT_LINK)
+            && !(s->flags & RT_ISIG_DIRECT_PUB))
+      return s->n_direct_targets > 0
+         || (s->direct_src != NULL
+             && !(s->direct_src->flags & RT_ISIG_DIRECT_PUB));
+   else
+      return false;
+}
+
+static void island_poison_all(rt_island_mgr_t *mgr)
+{
+   static unsigned max_sigs;
+   unsigned n = 0;
+
+   for (unsigned i = 0; i < mgr->islands.count; i++) {
+      const rt_island_t *isl = mgr->islands.items[i];
+      for (uint32_t j = 0; j < isl->nsigs; j++) {
+         const rt_island_sig_t *s = &(isl->sigs[j]);
+         if (island_poison_wanted(s)) {
+            island_poison_sig(s);
+            n++;
+         }
+      }
+   }
+
+   // NVC_ISLAND_LAZY_POISON=2 reports the largest number poisoned
+   if (n > max_sigs) {
+      max_sigs = n;
+      if (island_poison_on && getenv("NVC_ISLAND_LAZY_POISON") != NULL
+          && atoi(getenv("NVC_ISLAND_LAZY_POISON")) > 1)
+         fprintf(stderr, "ISLAND_POISON: %u signals\n", n);
+   }
+}
+
 static void island_break_direct_link(rt_model_t *m, rt_island_sig_t *src_s);
+
+////////////////////////////////////////////////////////////////////////////////
+// Kernel copies of island memories
+//
+// A large array that an island owns exists twice: in the island state and
+// as the kernel signal (value, last value and default value of x_init_signal,
+// three bytes per bit).  When nothing observes it, the kernel copy is read
+// once, by rt_island_reset_all, and never again until an observer attaches.
+// The pages are then given back to the system (MADV_DONTNEED) and the signal
+// keeps its publication state: every reader already goes through the sync
+// hooks, which call island_mem_unrelease first.  That restores the three
+// thirds to the initial value x_init_signal recorded, so a partial sync
+// leaves the rest as it was before the release.
+//
+// NVC_ISLAND_MEM_RELEASE=0 switches this off, =2 also makes the released
+// pages inaccessible so that a read that bypasses the hooks faults.
+// NVC_ISLAND_MEM_RELEASE_MIN sets the smallest kernel copy in bytes (tests).
+
+typedef struct _island_memrel {
+   rt_island_sig_t *s;
+   rt_signal_t     *sig;
+   uint8_t         *base;      // Released range, page aligned
+   size_t           len;
+   uint32_t         esz;       // Initial value: one element, repeated
+   uint64_t         fill;
+   bool             released;
+} island_memrel_t;
+
+#define MEMREL_MIN_DEFAULT (1u << 20)
+
+static int island_memrel_mode(void)
+{
+#ifdef __linux__
+   static int mode = -1;
+   if (mode < 0) {
+      const char *env = getenv("NVC_ISLAND_MEM_RELEASE");
+      mode = env == NULL ? 1 : atoi(env);
+      if (mode < 0 || mode > 2 || opt_get_int(OPT_SIM_THREADS) > 1)
+         mode = 0;
+   }
+   return mode;
+#else
+   return 0;
+#endif
+}
+
+size_t rt_island_mem_release_min(void)
+{
+   static size_t min = SIZE_MAX;
+   static bool init = false;
+   if (!init) {
+      if (island_memrel_mode() != 0) {
+         const char *env = getenv("NVC_ISLAND_MEM_RELEASE_MIN");
+         min = env != NULL ? (size_t)atoll(env) : MEMREL_MIN_DEFAULT;
+         min = MAX(min, 3);
+      }
+      init = true;
+   }
+   return min;
+}
+
+static void island_memrel_fill(uint8_t *p, size_t n, uint32_t esz,
+                               uint64_t fill)
+{
+   if (esz == 1) {
+      memset(p, (int)(fill & 0xff), n);
+      return;
+   }
+
+   const size_t first = MIN((size_t)esz, n);
+   memcpy(p, &fill, first);
+   for (size_t done = first; done < n; ) {
+      const size_t chunk = MIN(done, n - done);
+      memcpy(p + done, p, chunk);
+      done += chunk;
+   }
+}
+
+static bool island_memrel_matches(const uint8_t *data, size_t size,
+                                  uint32_t esz, uint64_t fill)
+{
+   // Sample some elements of each third
+   const size_t nelems = size / esz;
+   const uint8_t *pat = (const uint8_t *)&fill;
+   for (int t = 0; t < 3; t++) {
+      for (int k = 0; k < 16; k++) {
+         const size_t e = nelems > 1 ? (nelems - 1) * k / 15 : 0;
+         if (memcmp(data + t * size + e * esz, pat, esz) != 0)
+            return false;
+      }
+   }
+   return true;
+}
+
+// Whether the kernel copy of S may be given back.  EARLY is the test in
+// rt_island_reset_all before the outputs are classified: the signal must be
+// internal then, and the classification checks it again.
+static bool island_mem_eligible(rt_island_mgr_t *mgr, const rt_island_sig_t *s,
+                                bool early)
+{
+   const rt_signal_t *sig = s->sig;
+   if (sig == NULL || sig->shared.size == 0
+       || 3 * (size_t)sig->shared.size < rt_island_mem_release_min())
+      return false;
+   if ((sig->shared.flags & SIG_F_PACKED) || s->sig_offset != 0)
+      return false;
+   if (s->flags & (RT_ISIG_IN | RT_ISIG_OBSERVED | RT_ISIG_DIRECT_LINK
+                   | RT_ISIG_DIRECT_PUB | RT_ISIG_SPARSE_RAM | RT_ISIG_VHDL
+                   | RT_ISIG_STD_LOGIC9 | RT_ISIG_VHDL_SCHED
+                   | RT_ISIG_CLK_FANOUT))
+      return false;
+   if (!(s->flags & (RT_ISIG_COMB_WRITTEN | RT_ISIG_FF_WRITTEN)))
+      return false;
+   if (early ? (s->flags & RT_ISIG_OUT)
+       : ((s->flags & RT_ISIG_OUT) && !(s->flags & RT_ISIG_PRUNED)))
+      return false;
+   if (s->n_direct_targets != 0 || s->direct_src != NULL
+       || s->n_direct_aliases != 0 || s->next_owner != NULL
+       || s->ext_write_watch != NULL
+       || hash_get(mgr->sig_map, sig) != s)
+      return false;
+   if ((size_t)s->width * s->nelems * s->elem_size != sig->shared.size)
+      return false;
+   if (hash_get(mgr->alias_map, sig) != NULL
+       || (mgr->clk_copy_map != NULL && hash_get(mgr->clk_copy_map, sig)))
+      return false;
+
+   bool sole, observed;
+   island_sig_sole_obs(s, &sole, &observed);
+   return sole && !observed;
+}
+
+static void island_mem_release_one(rt_island_mgr_t *mgr, rt_island_sig_t *s,
+                                   size_t *bytes)
+{
+   rt_signal_t *sig = s->sig;
+
+   uint32_t esz;
+   uint64_t fill;
+   if (!model_signal_init_fill(mgr->model, sig, &esz, &fill)
+       || esz != s->elem_size
+       || !island_memrel_matches(sig->shared.data, sig->shared.size, esz, fill))
+      return;
+
+#ifdef __linux__
+   const size_t pagesz = 4096;
+   const uintptr_t lo = (uintptr_t)sig->shared.data;
+   const uintptr_t hi = lo + 3 * (size_t)sig->shared.size;
+   uint8_t *start = (uint8_t *)((lo + pagesz - 1) & ~(uintptr_t)(pagesz - 1));
+   uint8_t *end = (uint8_t *)(hi & ~(uintptr_t)(pagesz - 1));
+   if (end <= start + pagesz)
+      return;
+
+   if (madvise(start, end - start, MADV_DONTNEED) != 0)
+      return;
+   if (island_memrel_mode() == 2
+       && mprotect(start, end - start, PROT_NONE) != 0)
+      return;
+
+   island_memrel_t *r = mgr->memrel_map != NULL
+      ? hash_get(mgr->memrel_map, sig) : NULL;
+   if (r == NULL) {
+      r = xcalloc(sizeof(island_memrel_t));
+      APUSH(mgr->memrel, r);
+   }
+   r->s = s;
+   r->sig = sig;
+   r->base = start;
+   r->len = end - start;
+   r->esz = esz;
+   r->fill = fill;
+   r->released = true;
+   s->mem_released = 1;
+   if (mgr->memrel_map == NULL)
+      mgr->memrel_map = hash_new(64);
+   hash_put(mgr->memrel_map, sig, r);
+   mgr->memrel_live++;
+   *bytes += r->len;
+#endif
+}
+
+static void island_mem_restore(island_memrel_t *r);
+static inline void island_mem_unrelease(rt_island_mgr_t *mgr, rt_signal_t *sig);
+
+// Called by rt_island_reset_all right after the island read the signal:
+// an internal memory nothing else reads gives its kernel copy back at once,
+// so that the copies and the island states are never all live together
+static void island_mem_release_early(rt_island_mgr_t *mgr, rt_island_sig_t *s)
+{
+   if (!mgr->fast || island_memrel_mode() == 0
+       || !island_mem_eligible(mgr, s, true))
+      return;
+
+   size_t bytes = 0;
+   island_mem_release_one(mgr, s, &bytes);
+}
+
+// Run after island_classify_outputs: the early decision is checked against
+// the classified flags, and pruned outputs are released too
+static void island_mem_release_pass(rt_island_mgr_t *mgr)
+{
+   if (!mgr->fast || island_memrel_mode() == 0)
+      return;
+
+   size_t bytes = 0;
+   uint32_t n_back = 0;
+   for (unsigned i = 0; i < mgr->islands.count; i++) {
+      rt_island_t *isl = mgr->islands.items[i];
+      for (uint32_t j = 0; j < isl->nsigs; j++) {
+         rt_island_sig_t *s = &(isl->sigs[j]);
+         if (s->sig == NULL
+             || 3 * (size_t)s->sig->shared.size < rt_island_mem_release_min())
+            continue;
+         else if (s->mem_released) {
+            if (!island_mem_eligible(mgr, s, false)) {
+               island_mem_unrelease(mgr, s->sig);
+               n_back++;
+            }
+         }
+         else if (mgr->hier_built && island_mem_eligible(mgr, s, false))
+            island_mem_release_one(mgr, s, &bytes);
+      }
+   }
+
+   if (opt_get_int(OPT_DUMP_ISLANDS))
+      fprintf(stderr, "ISLAND_MEM: released=%u (late %zu bytes, restored %u)\n",
+              mgr->memrel_live, bytes, n_back);
+}
+
+static void island_mem_restore(island_memrel_t *r)
+{
+   if (!r->released)
+      return;
+   r->released = false;
+   r->s->mem_released = 0;
+
+#ifdef __linux__
+   if (island_memrel_mode() == 2)
+      mprotect(r->base, r->len, PROT_READ | PROT_WRITE);
+#endif
+
+   island_memrel_fill(r->sig->shared.data, 3 * (size_t)r->sig->shared.size,
+                      r->esz, r->fill);
+}
+
+static void island_mem_unrelease_slow(rt_island_mgr_t *mgr, rt_signal_t *sig)
+{
+   island_memrel_t *r = mgr->memrel_map != NULL
+      ? hash_get(mgr->memrel_map, sig) : NULL;
+   if (r != NULL && r->released) {
+      island_mem_restore(r);
+      mgr->memrel_live--;
+   }
+}
+
+static inline void island_mem_unrelease(rt_island_mgr_t *mgr, rt_signal_t *sig)
+{
+   if (unlikely(mgr->memrel_live != 0))
+      island_mem_unrelease_slow(mgr, sig);
+}
+
+static void island_mem_unrelease_all(rt_island_mgr_t *mgr)
+{
+   for (unsigned i = 0; mgr->memrel_live != 0 && i < mgr->memrel.count; i++) {
+      island_memrel_t *r = mgr->memrel.items[i];
+      if (r->released) {
+         island_mem_restore(r);
+         mgr->memrel_live--;
+      }
+   }
+}
+
+static void island_mem_free(rt_island_mgr_t *mgr)
+{
+   for (unsigned i = 0; i < mgr->memrel.count; i++)
+      free(mgr->memrel.items[i]);
+   ACLEAR(mgr->memrel);
+   if (mgr->memrel_map != NULL)
+      hash_free(mgr->memrel_map);
+   mgr->memrel_map = NULL;
+}
+
+void rt_island_mem_unrelease(rt_model_t *m, rt_signal_t *sig)
+{
+   rt_island_mgr_t *mgr = rt_island_model_mgr(m);
+   if (mgr != NULL)
+      island_mem_unrelease(mgr, sig);
+}
 
 void rt_island_reset_all(rt_island_mgr_t *mgr)
 {
    if (mgr == NULL)
       return;
+
+   island_mem_unrelease_all(mgr);
 
    // A reset after time zero (restart) goes back to the input watches of
    // the RT_ISIG_DIRECT_PUB readers and the copies kept by a leader
@@ -9162,8 +9618,10 @@ void rt_island_reset_all(rt_island_mgr_t *mgr)
          s->flags &= ~(RT_ISIG_LAST_OUT_VALID | RT_ISIG_MIX_MEMO);
          if (s->watch != NULL)
             watch_set_inline_island(s->watch, allow_inline);
-         if (s->sig != NULL)
+         if (s->sig != NULL) {
             island_sync_in_sig(isl, s);
+            island_mem_release_early(mgr, s);
+         }
       }
       if (isl->next_state != NULL)
          memcpy(isl->next_state, isl->state, isl->state_bytes);
@@ -9285,6 +9743,7 @@ void rt_island_reset_all(rt_island_mgr_t *mgr)
    }
 
    island_classify_outputs(mgr);
+   island_mem_release_pass(mgr);
 
    for (unsigned i = 0; i < mgr->islands.count; i++) {
       rt_island_t *isl = mgr->islands.items[i];
@@ -10807,6 +11266,8 @@ static void island_publish_late(rt_island_mgr_t *mgr)
 bool rt_island_eval_dirty(jit_t *jit, rt_model_t *m, rt_island_mgr_t *mgr,
                           tlab_t *tlab)
 {
+   if (unlikely(island_poison_on) && mgr != NULL)
+      island_poison_all(mgr);
    if (unlikely(mgr->late_pending))
       island_publish_late(mgr);
    return rt_island_eval_dirty_mode(jit, m, mgr, tlab, false);
@@ -10815,6 +11276,8 @@ bool rt_island_eval_dirty(jit_t *jit, rt_model_t *m, rt_island_mgr_t *mgr,
 bool rt_island_eval_sv_dirty(jit_t *jit, rt_model_t *m, rt_island_mgr_t *mgr,
                              tlab_t *tlab)
 {
+   if (unlikely(island_poison_on) && mgr != NULL)
+      island_poison_all(mgr);
    return rt_island_eval_dirty_mode(jit, m, mgr, tlab, true);
 }
 
@@ -11805,6 +12268,8 @@ static void island_eval_ff_tramp(void *arg)
 bool rt_island_eval_ff(jit_t *jit, rt_model_t *m, rt_island_mgr_t *mgr,
                        tlab_t *tlab)
 {
+   if (unlikely(island_poison_on) && mgr != NULL)
+      island_poison_all(mgr);
    if (mgr == NULL
        || (mgr->ff_sample_q.count == 0 && mgr->super_sample_q.count == 0))
       return true;
@@ -12641,6 +13106,8 @@ static void island_eval_clusters_tramp(void *arg)
 
 void rt_island_commit_ff(rt_model_t *m, rt_island_mgr_t *mgr, tlab_t *tlab)
 {
+   if (unlikely(island_poison_on) && mgr != NULL)
+      island_poison_all(mgr);
    if (mgr == NULL
        || (mgr->ff_commit_q.count == 0 && mgr->super_commit_q.count == 0))
       return;
@@ -12760,6 +13227,7 @@ void rt_island_sync_to_signal(rt_model_t *m, rt_signal_t *sig)
    rt_island_mgr_t *mgr = rt_island_model_mgr(m);
    if (mgr == NULL || mgr->sig_map == NULL || sig == NULL)
       return;
+   island_mem_unrelease(mgr, sig);
 
    rt_island_sig_t *s = hash_get(mgr->sig_map, sig);
    for (; s != NULL; s = s->next_owner) {
@@ -12783,6 +13251,7 @@ void rt_island_sync_if_unobserved(rt_model_t *m, rt_signal_t *sig)
    rt_island_mgr_t *mgr = rt_island_model_mgr(m);
    if (mgr == NULL || mgr->sig_map == NULL || sig == NULL)
       return;
+   island_mem_unrelease(mgr, sig);
 
    rt_island_sig_t *s = hash_get(mgr->sig_map, sig);
    for (; s != NULL; s = s->next_owner) {
@@ -12808,6 +13277,7 @@ void rt_island_sync_slice_to_signal(rt_model_t *m, rt_signal_t *sig,
    rt_island_mgr_t *mgr = rt_island_model_mgr(m);
    if (mgr == NULL || mgr->sig_map == NULL || sig == NULL)
       return;
+   island_mem_unrelease(mgr, sig);
 
    rt_island_sig_t *s = hash_get(mgr->sig_map, sig);
    for (; s != NULL; s = s->next_owner) {
@@ -12985,6 +13455,7 @@ static void island_unprune_sig(rt_island_mgr_t *mgr, rt_island_sig_t *s)
 {
    if (!(s->flags & RT_ISIG_PRUNED))
       return;
+   island_mem_unrelease(mgr, s->sig);
    s->flags &= ~(RT_ISIG_PRUNED | RT_ISIG_LAST_OUT_VALID);
    s->flags |= RT_ISIG_OBSERVED;
    if (mgr->reset_done)
@@ -12998,6 +13469,7 @@ void rt_island_on_ext_deposit(rt_model_t *m, rt_signal_t *sig)
    rt_island_mgr_t *mgr = rt_island_model_mgr(m);
    if (mgr == NULL || mgr->sig_map == NULL || sig == NULL)
       return;
+   island_mem_unrelease(mgr, sig);
 
    island_spec_put_sig(mgr, sig, false);
    island_wb_cur = WB_EXT_DEPOSIT;
@@ -13042,6 +13514,7 @@ void rt_island_on_observer_attached(rt_model_t *m, rt_signal_t *sig)
    rt_island_mgr_t *mgr = rt_island_model_mgr(m);
    if (mgr == NULL || mgr->sig_map == NULL || sig == NULL)
       return;
+   island_mem_unrelease(mgr, sig);
 
    sig->shared.flags &= ~(SIG_F_FAST_NOOP | SIG_F_FAST_DIRECT);
    island_wb_cur = WB_OBSERVER;
@@ -13263,6 +13736,8 @@ bool rt_island_vpi_put(rt_model_t *m, rt_signal_t *sig,
    rt_island_mgr_t *mgr = rt_island_model_mgr(m);
    if (mgr == NULL || mgr->sig_map == NULL || sig == NULL)
       return false;
+   if (is_force)
+      island_mem_unrelease(mgr, sig);
 
    island_spec_put_sig(mgr, sig, is_force);
    island_wb_cur = WB_VPI_PUT;
@@ -13432,6 +13907,8 @@ bool rt_island_put_bytes(rt_model_t *m, rt_signal_t *sig,
    rt_island_mgr_t *mgr = rt_island_model_mgr(m);
    if (mgr == NULL || mgr->sig_map == NULL || sig == NULL || count == 0)
       return false;
+   if (is_force)
+      island_mem_unrelease(mgr, sig);
 
    island_spec_put_sig(mgr, sig, is_force);
    island_wb_cur = WB_VPI_PUT;
@@ -13523,6 +14000,8 @@ bool rt_island_put_packed(rt_model_t *m, rt_signal_t *sig,
    rt_island_mgr_t *mgr = rt_island_model_mgr(m);
    if (mgr == NULL || mgr->sig_map == NULL || sig == NULL || count == 0)
       return false;
+   if (is_force)
+      island_mem_unrelease(mgr, sig);
 
    island_spec_put_sig(mgr, sig, is_force);
    island_wb_cur = WB_VPI_PUT;
@@ -13656,6 +14135,7 @@ bool rt_island_vpi_release_slice(rt_model_t *m, rt_signal_t *sig,
    rt_island_mgr_t *mgr = rt_island_model_mgr(m);
    if (mgr == NULL || mgr->sig_map == NULL || sig == NULL || count == 0)
       return false;
+   island_mem_unrelease(mgr, sig);
 
    island_spec_pin_sig(mgr, sig, RT_ISLAND_DEOPT_PUT);
    island_wb_cur = WB_VPI_PUT;

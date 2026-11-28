@@ -257,6 +257,7 @@ typedef struct _rt_island_sig {
    uint32_t                nelems;
    uint32_t                nwords;
    uint8_t                 elem_size;
+   uint8_t                 mem_released;   // Kernel copy released (MEM1)
    uint64_t                last_out_a;
    uint64_t                last_out_b;
    rt_watch_t             *ext_write_watch;
@@ -639,5 +640,9 @@ void rt_island_request_delta(rt_model_t *m);
 jit_t *rt_island_model_jit(rt_model_t *m);
 rt_island_mgr_t *rt_island_model_mgr(rt_model_t *m);
 rt_scope_t *rt_island_model_active_scope(rt_model_t *m);
+
+// Kernel copies of unobserved island memories (see island_mem_release_pass)
+size_t rt_island_mem_release_min(void);
+void rt_island_mem_unrelease(rt_model_t *m, rt_signal_t *sig);
 
 #endif  // _RT_ISLAND_H

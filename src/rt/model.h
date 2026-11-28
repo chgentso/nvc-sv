@@ -146,6 +146,8 @@ void ename_free_cache(rt_model_t *m);
 
 const void *signal_value(rt_signal_t *s);
 const void *signal_last_value(rt_signal_t *s);
+bool model_signal_init_fill(rt_model_t *m, const rt_signal_t *s,
+                            uint32_t *esz, uint64_t *fill);
 uint8_t signal_size(rt_signal_t *s);
 uint32_t signal_width(rt_signal_t *s);
 size_t signal_expand(rt_signal_t *s, uint64_t *buf, size_t max);

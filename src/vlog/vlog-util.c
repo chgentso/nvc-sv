@@ -2542,6 +2542,12 @@ vlog_node_t vlog_get_type(vlog_node_t v)
          vlog_node_t type = vlog_get_type(vlog_left(v));
          if (type == NULL)
             type = vlog_get_type(vlog_right(v));
+         if (type != NULL && (vlog_kind(type) == V_STRUCT_DECL
+                              || vlog_kind(type) == V_UNION_DECL)
+             && (vlog_flags(type) & VLOG_F_PACKED)
+             && (vlog_get_type(vlog_left(v)) != type
+                 || vlog_get_type(vlog_right(v)) != type))
+            return NULL;   // An integral vector of the larger width (11.6.1)
          if (type != NULL && (vlog_kind(type) == V_CLASS_DECL
                               || vlog_kind(type) == V_STRUCT_DECL
                               || vlog_kind(type) == V_UNION_DECL

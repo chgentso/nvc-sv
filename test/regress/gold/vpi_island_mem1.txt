@@ -1,0 +1,73 @@
+t8 u.mem[0]=xxxxxxxx
+t8 u.mem[37]=xxxxxxxx
+t8 u.sh[341]=xxxxxxxx
+10 k=0 q=xx q2=xx
+510 k=50 q=15 q2=xx
+1000: read
+t1000 u.mem[0]=00000101
+t1000 u.mem[37]=00010000
+t1000 u.mem[74]=xxxxxxxx
+t1000 u.mem[8000]=xxxxxxxx
+t1000 u.sh[368]=00010001
+t1000 u.sh[8000]=xxxxxxxx
+1010 k=100 q=xx q2=xx
+1105: change mem[74]=b4
+1155: change mem[74]=eb
+1255: change mem[74]=59
+1305: change mem[74]=90
+1405: change mem[74]=fe
+1455: change mem[74]=35
+1500: write
+t1500 u.mem[5]=10100101
+t1500 u.sh[8001]=00111100
+t1500 u.mem[0]=00000101
+1510 k=150 q=61 q2=xx
+1555: change mem[74]=a3
+1605: change mem[74]=da
+1705: change mem[74]=48
+1755: change mem[74]=7f
+1855: change mem[74]=ed
+1905: change mem[74]=24
+2000: force
+t2000 u.mem[37]=01110111
+t2000 u.mem[38]=xxxxxxxx
+2005: change mem[74]=92
+2010 k=200 q=87 q2=xx
+2055: change mem[74]=c9
+2155: change mem[74]=37
+2205: change mem[74]=6e
+2305: change mem[74]=dc
+2355: change mem[74]=13
+2455: change mem[74]=81
+2500: release
+t2500 u.mem[37]=01110111
+t2500 u.mem[5]=10100101
+2505: change mem[74]=b8
+2510 k=250 q=xx q2=xx
+2605: change mem[74]=26
+2655: change mem[74]=5d
+2755: change mem[74]=cb
+2805: change mem[74]=02
+2905: change mem[74]=70
+2955: change mem[74]=a7
+3010 k=300 q=d3 q2=xx
+3055: change mem[74]=15
+3105: change mem[74]=4c
+3205: change mem[74]=ba
+3255: change mem[74]=f1
+3355: change mem[74]=5f
+3405: change mem[74]=96
+3505: change mem[74]=04
+3510 k=350 q=f9 q2=xx
+3555: change mem[74]=3b
+3655: change mem[74]=a9
+3705: change mem[74]=e0
+3805: change mem[74]=4e
+3855: change mem[74]=85
+3900: read again
+t3900 u.mem[74]=10000101
+t3900 u.mem[5]=10100101
+t3900 u.mem[8000]=xxxxxxxx
+t3900 u.sh[8001]=00111100
+3955: change mem[74]=f3
+4030 end q=f3 q2=xx

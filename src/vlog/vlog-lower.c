@@ -5704,6 +5704,9 @@ static void vlog_assign_variable(vlog_gen_t *g, vlog_node_t target,
    }
 }
 
+static mir_value_t vlog_widen_vector(vlog_gen_t *g, mir_value_t value,
+                                     mir_type_t context);
+
 static mir_value_t vlog_lower_unary(vlog_gen_t *g, vlog_node_t v,
                                     mir_type_t context)
 {
@@ -5755,13 +5758,17 @@ static mir_value_t vlog_lower_unary(vlog_gen_t *g, vlog_node_t v,
 
       mir_value_t cast = mir_build_cast(g->mu, type, input);
       mir_value_t result = mir_build_unary(g->mu, mop, type, cast);
-      if (!negate)
-         return result;
+      if (negate) {
+         mir_type_t otype = mir_get_type(g->mu, result);
+         assert(mir_get_size(g->mu, otype) == 1);
 
-      mir_type_t otype = mir_get_type(g->mu, result);
-      assert(mir_get_size(g->mu, otype) == 1);
+         result = mir_build_unary(g->mu, MIR_VEC_BIT_NOT, otype, result);
+      }
 
-      return mir_build_unary(g->mu, MIR_VEC_BIT_NOT, otype, result);
+      // The one-bit result of a reduction or logical negation is extended
+      // to the width of the context before an operator such as a shift
+      // uses it (11.6.1)
+      return vlog_widen_vector(g, result, context);
    }
    else {
       mir_type_t type = mir_get_type(g->mu, input);
@@ -5838,6 +5845,21 @@ static bool vlog_has_side_effects(vlog_node_t v)
    case V_BINARY:
       return vlog_has_side_effects(vlog_left(v))
          || vlog_has_side_effects(vlog_right(v));
+   case V_CONCAT:
+      {
+         if (vlog_params(v) == 0 || vlog_is_string(v))
+            return true;
+         if (vlog_has_value(v) && vlog_has_side_effects(vlog_value(v)))
+            return true;
+
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++) {
+            if (vlog_has_side_effects(vlog_param(v, i)))
+               return true;
+         }
+
+         return false;
+      }
    default:
       return true;
    }
@@ -6870,7 +6892,19 @@ static mir_value_t vlog_lower_binary(vlog_gen_t *g, vlog_node_t v,
       mir_value_t def = mir_const_vec(g->mu, t_logic, op == V_BINARY_LOG_OR, 0);
       mir_build_store(g->mu, var, def);
 
-      mir_value_t test = vlog_lower_test(g, left);
+      mir_value_t test;
+      if (op == V_BINARY_LOG_AND && mir_is(g->mu, left, MIR_TYPE_VEC4)) {
+         // The right operand is skipped only when the left is known to
+         // be false: an unknown left operand can still give x (11.4.7)
+         mir_type_t t_left = mir_get_type(g->mu, left);
+         mir_value_t zero = vlog_lower_zero(g, t_left);
+         test = mir_build_test(
+            g->mu, mir_build_binary(g->mu, MIR_VEC_CASE_NEQ, t_left,
+                                    left, zero));
+      }
+      else
+         test = vlog_lower_test(g, left);
+
       if (op == V_BINARY_LOG_OR)
          mir_build_cond(g->mu, test, skip_bb, guard_bb);
       else
@@ -12002,8 +12036,13 @@ static mir_value_t vlog_lower_with_context(vlog_gen_t *g, vlog_node_t v,
 
          vlog_cover_ternary(g, v, value);
 
-         const bool is_signed =
+         bool is_signed =
             vlog_is_signed(left_expr) && vlog_is_signed(right_expr);
+
+         // The operands are extended as unsigned in an unsigned context
+         // even when both are signed (11.8.2)
+         if (!mir_is_null(context) && mir_is_vector_type(g->mu, context))
+            is_signed &= mir_get_signed(g->mu, context);
 
          // A class handle or string has the type of its operands
          vlog_node_t optype = vlog_get_type(v);
@@ -39513,6 +39552,11 @@ static void vlog_lower_var_decl_ex(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
    else
       value = mir_const(g->mu, ti->unpacked, LOGIC_X);
 
+   // A two-state variable starts at zero rather than x (see
+   // fire_init_events)
+   if (mir_get_class(g->mu, ti->type) == MIR_TYPE_VEC2)
+      extra_flags |= SIG_F_TWO_STATE;
+
    mir_value_t count = mir_const(g->mu, t_offset, total_size);
    mir_value_t size = mir_const(g->mu, t_offset, ti->elemsz);
    mir_value_t flags = mir_const(g->mu, t_offset, extra_flags);
@@ -41527,7 +41571,8 @@ static void vlog_island_arm_set(vlog_gen_t *g, const island_proc_t *ip,
                           mir_const_vec(g->mu, t_vec64, state, 0));
 }
 
-static void vlog_island_arm_snapshot(vlog_gen_t *g, const island_proc_t *ip)
+static void vlog_island_arm_snapshot(vlog_gen_t *g, const vlog_island_t *isl,
+                                     const island_proc_t *ip)
 {
    // At the end of the reset evaluation: the values the event expressions
    // of a fused always @(...) block have when the simulation starts
@@ -41549,7 +41594,15 @@ static void vlog_island_arm_snapshot(vlog_gen_t *g, const island_proc_t *ip)
          continue;
 
       mir_type_t type = mir_get_type(mu, values[k]);
-      if (mir_get_class(mu, type) == MIR_TYPE_VEC2) {
+      if (mir_get_class(mu, type) == MIR_TYPE_VEC2
+          && isl->sigs[ip->arm_sig[k]].two_state) {
+         // A two-state variable which is still zero has not changed
+         mir_value_t any = mir_build_test(
+            mu, mir_build_unary(mu, MIR_VEC_BIT_OR, type, values[k]));
+         init = mir_build_or(mu, init, any);
+         continue;
+      }
+      else if (mir_get_class(mu, type) == MIR_TYPE_VEC2) {
          init = mir_const(mu, mir_bool_type(mu), 1);
          break;
       }
@@ -41778,7 +41831,11 @@ static void vlog_island_guard_snapshot(vlog_gen_t *g, const island_proc_t *ip)
       if (!ip->guard_init[k])
          continue;
       if (s->two_state) {
-         init = mir_const(mu, mir_bool_type(mu), 1);
+         // A two-state variable which is still zero has not changed
+         init = mir_build_or(mu, init, mir_build_test(
+                                mu, mir_build_unary(mu, MIR_VEC_BIT_OR,
+                                                    mir_get_type(mu, cur),
+                                                    cur)));
          continue;
       }
       mir_type_t t_bits = mir_vec2_type(mu, s->width, false);
@@ -42141,7 +42198,7 @@ static void vlog_lower_island_comb_body(vlog_gen_t *g, const vlog_island_t *isl,
       for (uint32_t c = 0; c < isl->ntopo; c++) {
          const uint32_t pidx = isl->topo_order[c];
          if (fused_proc[pidx] && isl->procs[pidx].arm_off != 0)
-            vlog_island_arm_snapshot(g, &(isl->procs[pidx]));
+            vlog_island_arm_snapshot(g, isl, &(isl->procs[pidx]));
          else if (fused_proc[pidx] && isl->procs[pidx].guard_star)
             vlog_island_guard_snapshot(g, &(isl->procs[pidx]));
       }

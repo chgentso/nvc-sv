@@ -63,6 +63,11 @@ if "-r" in a:
         delta = 3
     print("** Note: 4ns+%d: d=0A tick=3\\n    Process :tb:p at tb.vhd:5" %
           delta, file=sys.stderr)
+    if any(x.startswith("--load=") for x in a):
+        v = "01" if (mode == "probe" and not off) else "10"
+        print("** Note: 5ns+0: P 5 get :TB:Q " + v + " seed=" +
+              os.environ.get("NVC_PROBE_SEED", "-"), file=sys.stderr)
+        print("P 6 final top.q " + v + " " + os.environ.get("TEST_NAME", "-"))
     w = [x for x in a if x.startswith("--wave=")]
     if w:
         glitch = "" if (mode == "collapse" and not off) else 'b1 "\\n'
@@ -105,6 +110,7 @@ class StubTest(unittest.TestCase):
         t = self.tmp.name
         mkscript(os.path.join(t, "nvc", "bin", "nvc-sv"), STUB_NVC)
         os.makedirs(os.path.join(t, "nvc", "lib"))
+        open(os.path.join(t, "nvc", "lib", "vhpi_test.so"), "w").close()
         mkscript(os.path.join(t, "ghdl"), STUB_GHDL)
         cd = os.path.join(t, "cases", "chain")
         os.makedirs(cd)
@@ -157,6 +163,36 @@ class StubTest(unittest.TestCase):
                       sigs)
         self.assertEqual(v.blame, "no-witness")
         self.assertFalse(any(s.startswith("l1-report/ref") for s in sigs))
+
+    def test_probe_configs(self):
+        names = run.expand_configs(["probe"])
+        self.assertEqual(names, list(run.PROBE_CONFIGS))
+        res = self.run_case("", names)
+        self.assertEqual({r.outcome for r in res.values()}, {"ok"})
+        self.assertIsNone(res["pref"].wave)
+        self.assertIn("seed=", res["pref"].text)
+        self.assertIn("vhpi_probe", res["pref"].text)
+        # one seed per case: every probe configuration sees the same actions
+        seeds = {r.text.split("seed=")[1].split()[0] for r in res.values()}
+        self.assertEqual(len(seeds), 1)
+        self.assertEqual(compare.compare_case(res).diffs, [])
+
+    def test_probe_difference(self):
+        res = self.run_case("probe", run.expand_configs(["probe"]))
+        v = compare.compare_case(res)
+        sigs = v.signatures(group=True)
+        self.assertTrue(sigs)
+        self.assertTrue(all(s.startswith("l1-report/islands-vs-pref")
+                            for s in sigs), sigs)
+        self.assertEqual(sorted(v.configs()[sigs[0]]),
+                         ["pdefault", "pnofast", "pnospec"])
+
+    def test_probe_plugin_missing(self):
+        os.remove(os.path.join(self.tools.build.lib, "vhpi_test.so"))
+        self.tools.build.caps = {}
+        res = self.run_case("", run.expand_configs(["probe"]))
+        self.assertFalse(res["pdefault"].available)
+        self.assertEqual(compare.compare_case(res).diffs, [])
 
     def test_crash_only_in_spec(self):
         res = self.run_case("crash")
