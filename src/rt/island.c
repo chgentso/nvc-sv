@@ -9831,6 +9831,20 @@ static inline bool island_call_comb(jit_t *jit, rt_model_t *m, rt_island_t *isl,
 // An island not settled before time zero (island_eligible_sv_reset) still
 // records the values its always @(...) and always @* blocks wait to change
 // from: the reset function runs and its signal values are put back
+// An output computed before time zero by the continuous assignments of the
+// island: as the driver of a continuous assignment, it gives the signal an
+// event when the simulation starts if the value has a 0 or 1 bit
+// (fire_init_events)
+static void island_reset_out_sig(rt_model_t *m, rt_island_t *isl,
+                                 rt_island_sig_t *s)
+{
+   island_sync_out_sig(m, isl, s);
+   if (s->sig != NULL && (s->flags & RT_ISIG_COMB_WRITTEN)
+       && !(s->flags & (RT_ISIG_PROC_COMB | RT_ISIG_FF_WRITTEN)))
+      rt_model_add_init_event(m, s->sig, s->sig_offset,
+                              s->width * s->nelems);
+}
+
 static bool island_sv_reset_snapshot(jit_t *jit, rt_island_t *isl,
                                      tlab_t *tlab)
 {
@@ -9976,21 +9990,21 @@ bool rt_island_eval_sv_reset(jit_t *jit, rt_model_t *m, rt_island_mgr_t *mgr,
          for (uint32_t j = 0; j < isl->n_ext_out_sigs; j++) {
             rt_island_sig_t *os = &(isl->sigs[isl->ext_out_sigs[j]]);
             if (likely(!(os->flags & skip)))
-               island_sync_out_sig(m, isl, os);
+               island_reset_out_sig(m, isl, os);
          }
       }
       else {
          for (uint32_t j = 0; j < isl->n_out_sigs; j++) {
             rt_island_sig_t *os = &(isl->sigs[isl->out_sigs[j]]);
             if (likely(!(os->flags & skip)))
-               island_sync_out_sig(m, isl, os);
+               island_reset_out_sig(m, isl, os);
          }
       }
       if (unlikely(isl->n_obs_sigs > 0)) {
          for (uint32_t j = 0; j < isl->n_obs_sigs; j++) {
             rt_island_sig_t *os = &(isl->sigs[isl->obs_sigs[j]]);
             if (likely(!(os->flags & skip)))
-               island_sync_out_sig(m, isl, os);
+               island_reset_out_sig(m, isl, os);
          }
       }
 

@@ -11122,6 +11122,23 @@ void watch_set_inline_edge(rt_watch_t *w, bool enable)
       w->inline_edge = enable;
 }
 
+void rt_model_add_init_event(rt_model_t *m, rt_signal_t *s, uint32_t offset,
+                             uint32_t count)
+{
+   // As x_put_driver for a continuous assignment an island evaluates
+   // before time zero
+   if (!(s->shared.flags & SIG_F_INIT_EVENT) || m->now != 0
+       || m->iteration > 0)
+      return;
+   for (int i = 0; i < m->init_events.count; i++) {
+      const init_event_t *ev = &(m->init_events.items[i]);
+      if (ev->signal == s && ev->offset == offset && ev->count == count)
+         return;
+   }
+   const init_event_t ev = { s, offset, count };
+   APUSH(m->init_events, ev);
+}
+
 bool rt_model_has_init_event(const rt_model_t *m, const rt_signal_t *s)
 {
    if (m == NULL || s == NULL)
