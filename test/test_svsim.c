@@ -16,6 +16,8 @@
 //
 
 #include "test_util.h"
+#include "ident.h"
+#include "jit/jit-priv.h"
 #include "option.h"
 #include "svsim/svsim.h"
 #include "svsim/svsim-lower.h"
@@ -222,6 +224,15 @@ START_TEST(test_owns)
 }
 END_TEST
 
+START_TEST(test_intrinsics)
+{
+   // Registration calls emitted by the lowering bind to the runtime
+   ck_assert_ptr_nonnull(jit_bind_intrinsic(ident_new("__svsim_module")));
+   ck_assert_ptr_nonnull(jit_bind_intrinsic(ident_new("__svsim_instance")));
+   ck_assert_ptr_nonnull(jit_bind_intrinsic(ident_new("__svsim_finish")));
+}
+END_TEST
+
 Suite *get_svsim_tests(void)
 {
    Suite *s = suite_create("svsim");
@@ -231,6 +242,7 @@ Suite *get_svsim_tests(void)
    tcase_add_test(tc, test_desc_reject);
    tcase_add_test(tc, test_design_fallback);
    tcase_add_test(tc, test_owns);
+   tcase_add_test(tc, test_intrinsics);
    suite_add_tcase(s, tc);
 
    return s;

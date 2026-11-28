@@ -28,6 +28,7 @@
 #include "rt/model.h"
 #include "rt/structs.h"
 #include "rt/sva.h"
+#include "svsim/svsim-rt.h"
 #include "thirdparty/svrand.h"
 #include "vpi/vpi-model.h"
 #include "thread.h"
@@ -5098,6 +5099,28 @@ static void sv_poll_fired(jit_func_t *func, jit_anchor_t *caller,
    args[0].integer = 0;
 }
 
+static void svsim_module(jit_func_t *func, jit_anchor_t *caller,
+                         jit_scalar_t *args, tlab_t *tlab)
+{
+   args[0].pointer = x_svsim_module(args[0].pointer,
+                                    (size_t)args[1].integer);
+}
+
+static void svsim_instance(jit_func_t *func, jit_anchor_t *caller,
+                           jit_scalar_t *args, tlab_t *tlab)
+{
+   x_svsim_instance(args[0].pointer, args[1].pointer, args[2].pointer,
+                    args[3].pointer);
+   args[0].integer = 0;
+}
+
+static void svsim_finish(jit_func_t *func, jit_anchor_t *caller,
+                         jit_scalar_t *args, tlab_t *tlab)
+{
+   x_svsim_finish();
+   args[0].integer = 0;
+}
+
 static void sv_island_begin(jit_func_t *func, jit_anchor_t *caller,
                             jit_scalar_t *args, tlab_t *tlab)
 {
@@ -7059,7 +7082,8 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       island_set_sparse_i = NULL, island_sparse_write_i = NULL,
       island_variant_a_i = NULL, island_bind_a_i = NULL,
       island_add_dom_a_i = NULL, unique_flush_i = NULL, unique_warn_i = NULL,
-      unique_pending_i = NULL, island_set_reset_i = NULL;
+      unique_pending_i = NULL, island_set_reset_i = NULL,
+      svsim_module_i = NULL, svsim_instance_i = NULL, svsim_finish_i = NULL;
 
    INIT_ONCE({
          dispatch_func_i    = ident_new("__nvc_protected_dispatch_func");
@@ -7084,6 +7108,9 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
          unique_flush_i     = ident_new("__sv_unique_flush");
          unique_warn_i      = ident_new("__sv_unique_warn");
          unique_pending_i   = ident_new("__sv_unique_pending");
+         svsim_module_i     = ident_new("__svsim_module");
+         svsim_instance_i   = ident_new("__svsim_instance");
+         svsim_finish_i     = ident_new("__svsim_finish");
 
          const bool want_intrinsics = !!opt_get_int(OPT_JIT_INTRINSICS);
 
@@ -7130,6 +7157,12 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       return protected_dispatch_proc;
    else if (name == island_begin_i)
       return sv_island_begin;
+   else if (name == svsim_module_i)
+      return svsim_module;
+   else if (name == svsim_instance_i)
+      return svsim_instance;
+   else if (name == svsim_finish_i)
+      return svsim_finish;
    else if (name == island_set_reset_i)
       return sv_island_set_reset_comb;
    else if (name == island_bind_i)
