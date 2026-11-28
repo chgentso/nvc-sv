@@ -876,6 +876,10 @@ static inline bool island_sig_published(uint32_t flags)
 // NVC_ISLAND_DIRECT_PUB=0 turns RT_ISIG_DIRECT_PUB wires off (diagnosis)
 static bool island_direct_pub_on = true;
 
+// NVC_ISLAND_LAZY_POISON=1: see island_poison_all
+static bool island_poison_on = false;
+static void island_poison_all(rt_island_mgr_t *mgr);
+
 // NVC_ISLAND_PACK=0 turns the packed cluster representation off
 // (island_eval_cluster_bits)
 static bool island_pack_on = true;
@@ -1927,6 +1931,8 @@ rt_island_mgr_t *rt_island_mgr_new(rt_model_t *m)
       island_direct_pub_on = (dpub == NULL || atoi(dpub) != 0)
          && opt_get_int(OPT_SIM_THREADS) <= 1;
       island_act_stats = getenv("NVC_ISLAND_ACT_STATS") != NULL;
+      const char *poison = getenv("NVC_ISLAND_LAZY_POISON");
+      island_poison_on = poison != NULL && atoi(poison) != 0;
       const char *ist = getenv("NVC_ISLAND_STATS");
       island_stats_on = ist != NULL && atoi(ist) != 0;
       const char *chk = getenv("NVC_ISLAND_ACT_CHECK");
@@ -9061,6 +9067,109 @@ static void island_classify_outputs(rt_island_mgr_t *mgr)
               (int)mgr->fast, n_sole, n_pruned);
 }
 
+// NVC_ISLAND_LAZY_POISON=1: the kernel copy of an island signal that is not
+// published (pruned, or a direct wire without RT_ISIG_DIRECT_PUB) is
+// overwritten with an invalid pattern before every island entry from the
+// kernel.  A reader that gets the value without going through the sync hooks
+// (rt_island_sync_to_signal and friends, observer attach) then returns
+// garbage instead of a stale but plausible value.  Testing aid only.
+static void island_poison_range(rt_signal_t *sig, int32_t offset,
+                                uint32_t width, uint32_t nelems,
+                                uint8_t elem_size, uint32_t flags)
+{
+   if (sig->shared.flags & SIG_F_PACKED) {
+      const uint32_t sig_w = sig->bit_width;
+      const uint32_t sig_nw = (sig_w + 63u) / 64u;
+      const bool is4 = !!(sig->shared.flags & SIG_F_PACKED4);
+      uint64_t *pa = (uint64_t *)sig->shared.data;
+      uint64_t *pb = is4 ? pa + sig_nw : NULL;
+      for (uint32_t e = 0; e < nelems; e++) {
+         for (uint32_t i = 0; i < width; i++) {
+            const uint32_t msb_bit = (uint32_t)offset + e * width + i;
+            if (msb_bit >= sig_w)
+               return;
+            const uint32_t sig_bit = sig_w - 1u - msb_bit;
+            const uint64_t bit = UINT64_C(1) << (sig_bit & 63u);
+            const uint32_t widx = sig_bit / 64u;
+            // 1 in both planes where the two-state pattern is 1 and a
+            // z in the others: never what a settled design holds
+            if (sig_bit & 1u) {
+               pa[widx] |= bit;
+               if (pb != NULL)
+                  pb[widx] |= bit;
+            }
+            else {
+               pa[widx] &= ~bit;
+               if (pb != NULL)
+                  pb[widx] |= bit;
+            }
+         }
+      }
+   }
+   else if (flags & RT_ISIG_STD_LOGIC9)
+      memset(sig->shared.data + (size_t)offset * elem_size, 0xdb,
+             (size_t)width * nelems * elem_size);
+   else
+      memset(sig->shared.data + offset, 0xdb, (size_t)width * nelems);
+}
+
+static void island_poison_sig(const rt_island_sig_t *s)
+{
+   rt_signal_t *sig = s->sig;
+   if (sig == NULL || (uint64_t)s->width * s->nelems > UINT64_C(1) << 20)
+      return;
+
+   island_poison_range(sig, s->sig_offset, s->width, s->nelems,
+                       s->elem_size, s->flags);
+
+   for (uint32_t a = 0; a < s->n_direct_aliases; a++) {
+      const rt_island_alias_t *al = &(s->direct_aliases[a]);
+      island_poison_range(al->sig, al->sig_offset, s->width, s->nelems,
+                          s->elem_size, s->flags);
+   }
+}
+
+static bool island_poison_wanted(const rt_island_sig_t *s)
+{
+   if (s->sig == NULL || (s->flags & RT_ISIG_OBSERVED)
+       || s->ext_write_watch != NULL)
+      return false;
+   else if (s->flags & RT_ISIG_PRUNED)
+      return true;
+   else if ((s->flags & RT_ISIG_DIRECT_LINK)
+            && !(s->flags & RT_ISIG_DIRECT_PUB))
+      return s->n_direct_targets > 0
+         || (s->direct_src != NULL
+             && !(s->direct_src->flags & RT_ISIG_DIRECT_PUB));
+   else
+      return false;
+}
+
+static void island_poison_all(rt_island_mgr_t *mgr)
+{
+   static unsigned max_sigs;
+   unsigned n = 0;
+
+   for (unsigned i = 0; i < mgr->islands.count; i++) {
+      const rt_island_t *isl = mgr->islands.items[i];
+      for (uint32_t j = 0; j < isl->nsigs; j++) {
+         const rt_island_sig_t *s = &(isl->sigs[j]);
+         if (island_poison_wanted(s)) {
+            island_poison_sig(s);
+            n++;
+         }
+      }
+   }
+
+   // NVC_ISLAND_LAZY_POISON=2 reports the largest number poisoned
+   if (n > max_sigs) {
+      max_sigs = n;
+      if (island_poison_on && getenv("NVC_ISLAND_LAZY_POISON") != NULL
+          && atoi(getenv("NVC_ISLAND_LAZY_POISON")) > 1)
+         fprintf(stderr, "ISLAND_POISON: %u signals\n", n);
+   }
+}
+
 static void island_break_direct_link(rt_model_t *m, rt_island_sig_t *src_s);
 
 void rt_island_reset_all(rt_island_mgr_t *mgr)
@@ -10773,6 +10882,8 @@ static void island_publish_late(rt_island_mgr_t *mgr)
 bool rt_island_eval_dirty(jit_t *jit, rt_model_t *m, rt_island_mgr_t *mgr,
                           tlab_t *tlab)
 {
+   if (unlikely(island_poison_on) && mgr != NULL)
+      island_poison_all(mgr);
    if (unlikely(mgr->late_pending))
       island_publish_late(mgr);
    return rt_island_eval_dirty_mode(jit, m, mgr, tlab, false);
@@ -10781,6 +10892,8 @@ bool rt_island_eval_dirty(jit_t *jit, rt_model_t *m, rt_island_mgr_t *mgr,
 bool rt_island_eval_sv_dirty(jit_t *jit, rt_model_t *m, rt_island_mgr_t *mgr,
                              tlab_t *tlab)
 {
+   if (unlikely(island_poison_on) && mgr != NULL)
+      island_poison_all(mgr);
    return rt_island_eval_dirty_mode(jit, m, mgr, tlab, true);
 }
 
@@ -11771,6 +11884,8 @@ static void island_eval_ff_tramp(void *arg)
 bool rt_island_eval_ff(jit_t *jit, rt_model_t *m, rt_island_mgr_t *mgr,
                        tlab_t *tlab)
 {
+   if (unlikely(island_poison_on) && mgr != NULL)
+      island_poison_all(mgr);
    if (mgr == NULL
        || (mgr->ff_sample_q.count == 0 && mgr->super_sample_q.count == 0))
       return true;
@@ -12607,6 +12722,8 @@ static void island_eval_clusters_tramp(void *arg)
 
 void rt_island_commit_ff(rt_model_t *m, rt_island_mgr_t *mgr, tlab_t *tlab)
 {
+   if (unlikely(island_poison_on) && mgr != NULL)
+      island_poison_all(mgr);
    if (mgr == NULL
        || (mgr->ff_commit_q.count == 0 && mgr->super_commit_q.count == 0))
       return;
