@@ -5642,6 +5642,9 @@ static void vlog_assign_variable(vlog_gen_t *g, vlog_node_t target,
    }
 }
 
+static mir_value_t vlog_widen_vector(vlog_gen_t *g, mir_value_t value,
+                                     mir_type_t context);
+
 static mir_value_t vlog_lower_unary(vlog_gen_t *g, vlog_node_t v,
                                     mir_type_t context)
 {
@@ -5693,13 +5696,17 @@ static mir_value_t vlog_lower_unary(vlog_gen_t *g, vlog_node_t v,
 
       mir_value_t cast = mir_build_cast(g->mu, type, input);
       mir_value_t result = mir_build_unary(g->mu, mop, type, cast);
-      if (!negate)
-         return result;
+      if (negate) {
+         mir_type_t otype = mir_get_type(g->mu, result);
+         assert(mir_get_size(g->mu, otype) == 1);
 
-      mir_type_t otype = mir_get_type(g->mu, result);
-      assert(mir_get_size(g->mu, otype) == 1);
+         result = mir_build_unary(g->mu, MIR_VEC_BIT_NOT, otype, result);
+      }
 
-      return mir_build_unary(g->mu, MIR_VEC_BIT_NOT, otype, result);
+      // The one-bit result of a reduction or logical negation is extended
+      // to the width of the context before an operator such as a shift
+      // uses it (11.6.1)
+      return vlog_widen_vector(g, result, context);
    }
    else {
       mir_type_t type = mir_get_type(g->mu, input);
