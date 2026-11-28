@@ -53,9 +53,17 @@ probe_modes() {
 # difference: the test passes while at least one island mode still differs
 # from --rtl-islands=off and fails when all four agree, so whoever fixes the
 # bug sees it and turns the test into a plain probe_modes test.  NOTE says
-# what differs.
+# what differs.  With NVC_RTL_ISLANDS=off in the environment (a gate mode that
+# runs the suite without islands) there is nothing to differ and the test
+# passes.
 probe_modes_xfail() {
   _note=$1; shift
+  case ${NVC_RTL_ISLANDS:-hier} in
+    off|0)
+      # Islands are off for the whole run (a gate mode): nothing differs
+      echo "islands are off: no difference to pin ($_note)"
+      return 0 ;;
+  esac
   if (probe_modes "$@" >xfail.diff 2>&1); then
     echo "now identical in every mode: $_note" >&2
     echo "use probe_modes instead of probe_modes_xfail in this test" >&2

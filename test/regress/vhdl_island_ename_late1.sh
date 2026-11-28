@@ -3,7 +3,7 @@ set -xe
 # VHDL external names to signals of RTL islands that are bound late: the
 # names are evaluated by a process at 33 ns, 62 ns and later, after the
 # islands have been running for a while, and a process waits on one of
-# them.  What the process reads and when it wakes must be the same in every
+# them, with the history attributes of one of them.  What the process reads and when it wakes must be the same in every
 # island mode.
 
 . "$TESTDIR/regress/probe_common.sh"
@@ -66,7 +66,9 @@ begin
     wait for 29 ns;
     report "c1=" & to_hstring(c1) & " q2=" & to_hstring(<< signal .top.q2 : unsigned(3 downto 0) >>);
     wait for 40 ns;
-    report "c1=" & to_hstring(c1) & " gclk=" & std_logic'image(<< signal .top.gclk : std_logic >>);
+    report "c1=" & to_hstring(c1) & " gclk=" & std_logic'image(<< signal .top.gclk : std_logic >>)
+      & " last=" & to_hstring(c1'last_value) & " age=" & time'image(c1'last_event)
+      & " stable=" & boolean'image(c1'stable(3 ns));
     wait for 31 ns;
     std.env.finish;
   end process;
