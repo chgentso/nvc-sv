@@ -1,0 +1,3 @@
+lib_libnvc_a_SOURCES += \
+	src/svsim/svsim.h \
+	src/svsim/svsim-desc.c

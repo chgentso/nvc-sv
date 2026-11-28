@@ -1,0 +1,345 @@
+//
+//  Copyright (C) 2026  Nick Gasson
+//
+//  This program is free software: you can redistribute it and/or modify
+//  it under the terms of the GNU General Public License as published by
+//  the Free Software Foundation, either version 3 of the License, or
+//  (at your option) any later version.
+//
+//  This program is distributed in the hope that it will be useful,
+//  but WITHOUT ANY WARRANTY; without even the implied warranty of
+//  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+//  GNU General Public License for more details.
+//
+//  You should have received a copy of the GNU General Public License
+//  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+//
+
+#include "util.h"
+#include "array.h"
+#include "svsim/svsim.h"
+
+#include <assert.h>
+#include <string.h>
+
+typedef A(svsim_net_desc_t) net_list_t;
+typedef A(svsim_cone_desc_t) cone_list_t;
+typedef A(svsim_edge_desc_t) edge_list_t;
+typedef A(uint32_t) u32_list_t;
+typedef A(char) char_list_t;
+
+struct _svsim_desc_builder {
+   net_list_t  nets;
+   cone_list_t cones;
+   edge_list_t edges;
+   u32_list_t  list;
+   char_list_t strtab;
+   uint32_t    name;
+   uint32_t    block_words;
+   uint32_t    nports;
+   uint32_t    shadow_words;
+   uint32_t    nchunks;
+};
+
+static inline size_t svsim_align8(size_t n)
+{
+   return (n + 7) & ~(size_t)7;
+}
+
+svsim_desc_builder_t *svsim_desc_builder_new(const char *module)
+{
+   svsim_desc_builder_t *b = xcalloc(sizeof(svsim_desc_builder_t));
+   APUSH(b->strtab, '\0');   // Offset zero is the empty string
+   b->name = svsim_desc_add_string(b, module);
+   return b;
+}
+
+void svsim_desc_builder_free(svsim_desc_builder_t *b)
+{
+   if (b == NULL)
+      return;
+
+   ACLEAR(b->nets);
+   ACLEAR(b->cones);
+   ACLEAR(b->edges);
+   ACLEAR(b->list);
+   ACLEAR(b->strtab);
+   free(b);
+}
+
+uint32_t svsim_desc_add_string(svsim_desc_builder_t *b, const char *str)
+{
+   if (str == NULL || *str == '\0')
+      return 0;
+
+   const uint32_t off = b->strtab.count;
+   for (const char *p = str; *p; p++)
+      APUSH(b->strtab, *p);
+   APUSH(b->strtab, '\0');
+   return off;
+}
+
+static uint32_t svsim_desc_push_net(svsim_desc_builder_t *b, const char *name,
+                                    uint32_t width, uint32_t nelems,
+                                    uint32_t flags, uint32_t decl,
+                                    uint32_t offset)
+{
+   assert(width > 0 && nelems > 0);
+   assert((flags & ~SVSIM_NET_STATIC_MASK) == 0);
+
+   svsim_net_desc_t n = {
+      .name   = svsim_desc_add_string(b, name),
+      .width  = width,
+      .nelems = nelems,
+      .nwords = (width + 63) / 64,
+      .offset = offset,
+      .flags  = flags | (nelems > 1 ? SVSIM_NET_MEM : 0),
+      .decl   = decl,
+   };
+   APUSH(b->nets, n);
+   return b->nets.count - 1;
+}
+
+uint32_t svsim_desc_add_net(svsim_desc_builder_t *b, const char *name,
+                            uint32_t width, uint32_t nelems, uint32_t flags,
+                            uint32_t decl)
+{
+   assert(!(flags & SVSIM_NET_PORT));
+   const uint32_t nwords = (width + 63) / 64;
+   const uint32_t offset = b->block_words;
+   b->block_words += nwords * nelems;
+   return svsim_desc_push_net(b, name, width, nelems, flags, decl, offset);
+}
+
+uint32_t svsim_desc_add_port_net(svsim_desc_builder_t *b, const char *name,
+                                 uint32_t width, uint32_t nelems,
+                                 uint32_t flags, uint32_t decl)
+{
+   return svsim_desc_push_net(b, name, width, nelems, flags | SVSIM_NET_PORT,
+                              decl, b->nports++);
+}
+
+uint32_t svsim_desc_add_edge(svsim_desc_builder_t *b, uint32_t net,
+                             svsim_edge_kind_t edge, bool async)
+{
+   assert(net < b->nets.count);
+   b->nets.items[net].flags |= SVSIM_NET_CLOCK;
+
+   svsim_edge_desc_t e = { .net = net, .edge = edge, .async = async };
+   APUSH(b->edges, e);
+   return b->edges.count - 1;
+}
+
+uint32_t svsim_desc_add_cone(svsim_desc_builder_t *b, svsim_cone_kind_t kind,
+                             uint32_t flags, uint32_t chunk, uint32_t local,
+                             const uint32_t *reads, uint32_t nreads,
+                             const uint32_t *writes, uint32_t nwrites,
+                             uint32_t edge, uint32_t stmt)
+{
+   assert(kind <= SVSIM_CONE_LAST);
+   assert((kind == SVSIM_CONE_FF) == (edge != SVSIM_NONE));
+   assert(chunk <= UINT16_MAX && flags <= UINT8_MAX);
+
+   svsim_cone_desc_t c = {
+      .kind    = kind,
+      .flags   = flags,
+      .chunk   = chunk,
+      .local   = local,
+      .reads   = b->list.count,
+      .nreads  = nreads,
+      .writes  = b->list.count + nreads,
+      .nwrites = nwrites,
+      .edge    = edge,
+      .stmt    = stmt,
+   };
+
+   for (uint32_t i = 0; i < nreads; i++) {
+      assert(reads[i] < b->nets.count);
+      APUSH(b->list, reads[i]);
+   }
+   for (uint32_t i = 0; i < nwrites; i++) {
+      assert(writes[i] < b->nets.count);
+      APUSH(b->list, writes[i]);
+   }
+
+   APUSH(b->cones, c);
+   b->nchunks = MAX(b->nchunks, chunk + 1);
+   return b->cones.count - 1;
+}
+
+void svsim_desc_set_shadow_words(svsim_desc_builder_t *b, uint32_t words)
+{
+   b->shadow_words = words;
+}
+
+void *svsim_desc_finish(svsim_desc_builder_t *b, size_t *size)
+{
+   const size_t s_hdr   = svsim_align8(sizeof(svsim_desc_header_t));
+   const size_t s_nets  = svsim_align8(b->nets.count * sizeof(svsim_net_desc_t));
+   const size_t s_cones =
+      svsim_align8(b->cones.count * sizeof(svsim_cone_desc_t));
+   const size_t s_edges =
+      svsim_align8(b->edges.count * sizeof(svsim_edge_desc_t));
+   const size_t s_list  = svsim_align8(b->list.count * sizeof(uint32_t));
+   const size_t s_str   = svsim_align8(b->strtab.count);
+   const size_t total = s_hdr + s_nets + s_cones + s_edges + s_list + s_str;
+
+   char *blob = xcalloc(total);
+
+   svsim_desc_header_t *h = (svsim_desc_header_t *)blob;
+   h->magic        = SVSIM_DESC_MAGIC;
+   h->abi          = SVSIM_ABI_VERSION;
+   h->nnets        = b->nets.count;
+   h->ncones       = b->cones.count;
+   h->nedges       = b->edges.count;
+   h->nlist        = b->list.count;
+   h->nchunks      = b->nchunks;
+   h->nports       = b->nports;
+   h->block_words  = b->block_words;
+   h->shadow_words = b->shadow_words;
+   h->strtab_bytes = b->strtab.count;
+   h->name         = b->name;
+   h->total_bytes  = total;
+
+   char *p = blob + s_hdr;
+   if (b->nets.count > 0)
+      memcpy(p, b->nets.items, b->nets.count * sizeof(svsim_net_desc_t));
+   p += s_nets;
+   if (b->cones.count > 0)
+      memcpy(p, b->cones.items, b->cones.count * sizeof(svsim_cone_desc_t));
+   p += s_cones;
+   if (b->edges.count > 0)
+      memcpy(p, b->edges.items, b->edges.count * sizeof(svsim_edge_desc_t));
+   p += s_edges;
+   if (b->list.count > 0)
+      memcpy(p, b->list.items, b->list.count * sizeof(uint32_t));
+   p += s_list;
+   memcpy(p, b->strtab.items, b->strtab.count);
+
+   *size = total;
+   return blob;
+}
+
+#define DESC_FAIL(msg) do { *why = (msg); return false; } while (0)
+
+bool svsim_desc_parse(const void *blob, size_t size, svsim_desc_t *out,
+                      const char **why)
+{
+   const char *dummy;
+   if (why == NULL)
+      why = &dummy;
+
+   if (blob == NULL || size < sizeof(svsim_desc_header_t))
+      DESC_FAIL("descriptor too small");
+   else if (((uintptr_t)blob & 7) != 0)
+      DESC_FAIL("descriptor not aligned");
+
+   const svsim_desc_header_t *h = blob;
+   if (h->magic != SVSIM_DESC_MAGIC)
+      DESC_FAIL("bad descriptor magic");
+   else if (h->abi != SVSIM_ABI_VERSION)
+      DESC_FAIL("descriptor ABI version mismatch");
+   else if (h->total_bytes != size)
+      DESC_FAIL("descriptor size mismatch");
+
+   const size_t s_hdr   = svsim_align8(sizeof(svsim_desc_header_t));
+   const size_t s_nets  = svsim_align8((size_t)h->nnets
+                                       * sizeof(svsim_net_desc_t));
+   const size_t s_cones = svsim_align8((size_t)h->ncones
+                                       * sizeof(svsim_cone_desc_t));
+   const size_t s_edges = svsim_align8((size_t)h->nedges
+                                       * sizeof(svsim_edge_desc_t));
+   const size_t s_list  = svsim_align8((size_t)h->nlist * sizeof(uint32_t));
+   const size_t s_str   = svsim_align8(h->strtab_bytes);
+
+   if (s_hdr + s_nets + s_cones + s_edges + s_list + s_str != size)
+      DESC_FAIL("descriptor section sizes do not add up");
+
+   const char *base = blob;
+   out->hdr    = h;
+   out->nets   = (const svsim_net_desc_t *)(base + s_hdr);
+   out->cones  = (const svsim_cone_desc_t *)(base + s_hdr + s_nets);
+   out->edges  = (const svsim_edge_desc_t *)(base + s_hdr + s_nets + s_cones);
+   out->list   = (const uint32_t *)(base + s_hdr + s_nets + s_cones + s_edges);
+   out->strtab = base + s_hdr + s_nets + s_cones + s_edges + s_list;
+
+   if (h->strtab_bytes == 0 || out->strtab[0] != '\0'
+       || out->strtab[h->strtab_bytes - 1] != '\0')
+      DESC_FAIL("bad string table");
+   else if (h->name >= h->strtab_bytes)
+      DESC_FAIL("bad module name");
+
+   for (uint32_t i = 0; i < h->nnets; i++) {
+      const svsim_net_desc_t *n = &(out->nets[i]);
+      if (n->width == 0 || n->nelems == 0 || n->nwords != (n->width + 63) / 64)
+         DESC_FAIL("bad net shape");
+      else if (n->name >= h->strtab_bytes)
+         DESC_FAIL("bad net name");
+      else if (n->flags & SVSIM_NET_PORT) {
+         if (n->offset >= h->nports)
+            DESC_FAIL("bad port slot");
+      }
+      else if ((uint64_t)n->offset + (uint64_t)n->nwords * n->nelems
+               > h->block_words)
+         DESC_FAIL("net outside the instance block");
+   }
+
+   for (uint32_t i = 0; i < h->nedges; i++) {
+      const svsim_edge_desc_t *e = &(out->edges[i]);
+      if (e->net >= h->nnets || e->edge == 0 || e->edge > SVSIM_EDGE_ANY)
+         DESC_FAIL("bad edge group");
+      else if (!(out->nets[e->net].flags & SVSIM_NET_CLOCK))
+         DESC_FAIL("edge group on a net without the clock flag");
+   }
+
+   for (uint32_t i = 0; i < h->ncones; i++) {
+      const svsim_cone_desc_t *c = &(out->cones[i]);
+      if (c->kind > SVSIM_CONE_LAST)
+         DESC_FAIL("bad cone kind");
+      else if (c->chunk >= h->nchunks)
+         DESC_FAIL("bad cone chunk");
+      else if ((c->kind == SVSIM_CONE_FF) != (c->edge != SVSIM_NONE))
+         DESC_FAIL("edge group on a non-FF cone or FF cone without one");
+      else if (c->edge != SVSIM_NONE && c->edge >= h->nedges)
+         DESC_FAIL("bad cone edge group");
+      else if ((uint64_t)c->reads + c->nreads > h->nlist
+               || (uint64_t)c->writes + c->nwrites > h->nlist)
+         DESC_FAIL("cone net list outside the list table");
+
+      for (uint32_t j = 0; j < c->nreads; j++) {
+         if (out->list[c->reads + j] >= h->nnets)
+            DESC_FAIL("bad cone read");
+      }
+      for (uint32_t j = 0; j < c->nwrites; j++) {
+         if (out->list[c->writes + j] >= h->nnets)
+            DESC_FAIL("bad cone write");
+      }
+   }
+
+   *why = NULL;
+   return true;
+}
+
+const char *svsim_desc_str(const svsim_desc_t *d, uint32_t off)
+{
+   assert(off < d->hdr->strtab_bytes);
+   return d->strtab + off;
+}
+
+const char *svsim_cone_kind_str(svsim_cone_kind_t kind)
+{
+   static const char *map[] = { "assign", "connect", "comb", "ff" };
+   assert(kind <= SVSIM_CONE_LAST);
+   return map[kind];
+}
+
+unsigned svsim_cone_latency(svsim_cone_kind_t kind)
+{
+   switch (kind) {
+   case SVSIM_CONE_ASSIGN:
+   case SVSIM_CONE_CONNECT:
+      return 0;
+   default:
+      return 1;
+   }
+}
