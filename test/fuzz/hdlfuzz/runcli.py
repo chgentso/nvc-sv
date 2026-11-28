@@ -231,7 +231,12 @@ def cmd_probe(args):
     from . import probe
     work = os.path.abspath(args.work)
     tools = make_tools(args, os.path.join(work, "cache"))
-    times = [int(x) for x in args.times.split(",")] if args.times else None
+    times = None
+    if args.times and ".." in args.times:
+        lo, hi = args.times.split("..")
+        times = list(range(int(lo), int(hi) + 1))
+    elif args.times:
+        times = [int(x) for x in args.times.split(",")]
     if args.isolate:
         path, _, sig = args.isolate.rpartition(".")
         for line in probe.isolate(tools, args.case, args.a, args.b, work,
@@ -285,7 +290,7 @@ def register(sub):
     p.add_argument("--work", required=True)
     p.add_argument("--a", default="ref")
     p.add_argument("--b", default="icarus")
-    p.add_argument("--times", help="comma list of ns (default: every ns)")
+    p.add_argument("--times", help="comma list or range A..B of ns (default: every ns)")
     p.add_argument("--isolate", metavar="PATH.SIGNAL",
                    help="after a probe run: evaluate the combinational "
                    "driver of the signal alone with the probed values at "

@@ -73,10 +73,9 @@ class Reducer:
             with open(os.path.join(d, n), "w") as f:
                 f.write(t)
         c = caseio.load_case(d)
-        res = run.run_case(self.tools, c, [self.a, self.b],
-                           os.path.join(self.work, "run%d" % (self.n % 2)))
-        shutil.rmtree(os.path.join(self.work, "run%d" % (self.n % 2)),
-                      ignore_errors=True)
+        rd = os.path.join(self.work, "run")
+        shutil.rmtree(rd, ignore_errors=True)
+        res = run.run_case(self.tools, c, [self.a, self.b], rd)
         ok = all(r.outcome in ("ok", "failure") for r in res.values())
         v = compare.compare_case(res, ref=self.a,
                                  meta=dict(c.meta, lang="sv")) if ok else None
