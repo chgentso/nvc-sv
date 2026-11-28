@@ -381,9 +381,12 @@ static void generate(uint64_t seed, int count, uint64_t span, bool drive)
 
 static void parse_script(const char *script)
 {
-   char *copy = strdup(script), *save = NULL;
-   for (char *item = strtok_r(copy, ";", &save); item != NULL;
-        item = strtok_r(NULL, ";", &save)) {
+   char *copy = strdup(script), *next;
+   for (char *item = copy; item != NULL && *item; item = next) {
+      next = strchr(item, ';');
+      if (next != NULL)
+         *next++ = '\0';
+
       char *f[4] = { NULL, NULL, NULL, NULL };
       char *p = item;
       for (int i = 0; i < 4; i++) {
