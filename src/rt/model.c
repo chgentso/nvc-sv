@@ -5476,7 +5476,7 @@ static void fire_init_events(rt_model_t *m)
    // A net driven to 0 or 1 when the simulation starts has an event so
    // processes waiting for it run in the next delta cycle whatever order
    // they were started in.  A net which is still z has not changed from
-   // its initial value.
+   // its initial value, nor has a two-state variable which is still zero.
 
    for (int i = 0; i < m->init_events.count; i++) {
       const init_event_t *ev = &(m->init_events.items[i]);
@@ -5488,8 +5488,17 @@ static void fire_init_events(rt_model_t *m)
             continue;
 
          bool known = false;
-         if (s->shared.flags & SIG_F_PACKED2)
-            known = s->bit_width > 0;
+         if (s->shared.flags & SIG_F_PACKED2) {
+            const uint32_t w = s->bit_width;
+            const int nwords = (w + 63) / 64;
+            const uint64_t *abits = (const uint64_t *)s->shared.data;
+            for (int j = 0; j < nwords && !known; j++) {
+               const uint64_t mask = (j == nwords - 1 && (w & 63))
+                  ? ((UINT64_C(1) << (w & 63)) - 1) : ~UINT64_C(0);
+               if (abits[j] & mask)
+                  known = true;
+            }
+         }
          else {
             const uint32_t w = s->bit_width;
             const int nwords = (w + 63) / 64;
@@ -5519,8 +5528,14 @@ static void fire_init_events(rt_model_t *m)
 
          const unsigned char *eff = nexus_effective(n);
          bool known = false;
-         for (int j = 0; j < n->size * n->width; j++)
-            known |= (eff[j] & 2) == 0;   // Neither x nor z
+         if (ev->signal->shared.flags & SIG_F_TWO_STATE) {
+            for (int j = 0; j < n->size * n->width; j++)
+               known |= (eff[j] & 3) == 1;   // Not the initial zero
+         }
+         else {
+            for (int j = 0; j < n->size * n->width; j++)
+               known |= (eff[j] & 2) == 0;   // Neither x nor z
+         }
 
          if (known) {
             notify_event(m, n);

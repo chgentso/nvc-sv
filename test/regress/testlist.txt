@@ -3527,3 +3527,4 @@ vlog_negx1 verilog,gold
 vlog_redshift1 verilog,gold
 vlog_condstruct1 verilog,gold
 vlog_memsens1 verilog,gold
+vlog_initev2 verilog,gold

@@ -39485,6 +39485,11 @@ static void vlog_lower_var_decl_ex(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
    else
       value = mir_const(g->mu, ti->unpacked, LOGIC_X);
 
+   // A two-state variable starts at zero rather than x (see
+   // fire_init_events)
+   if (mir_get_class(g->mu, ti->type) == MIR_TYPE_VEC2)
+      extra_flags |= SIG_F_TWO_STATE;
+
    mir_value_t count = mir_const(g->mu, t_offset, total_size);
    mir_value_t size = mir_const(g->mu, t_offset, ti->elemsz);
    mir_value_t flags = mir_const(g->mu, t_offset, extra_flags);
@@ -41499,7 +41504,8 @@ static void vlog_island_arm_set(vlog_gen_t *g, const island_proc_t *ip,
                           mir_const_vec(g->mu, t_vec64, state, 0));
 }
 
-static void vlog_island_arm_snapshot(vlog_gen_t *g, const island_proc_t *ip)
+static void vlog_island_arm_snapshot(vlog_gen_t *g, const vlog_island_t *isl,
+                                     const island_proc_t *ip)
 {
    // At the end of the reset evaluation: the values the event expressions
    // of a fused always @(...) block have when the simulation starts
@@ -41521,7 +41527,15 @@ static void vlog_island_arm_snapshot(vlog_gen_t *g, const island_proc_t *ip)
          continue;
 
       mir_type_t type = mir_get_type(mu, values[k]);
-      if (mir_get_class(mu, type) == MIR_TYPE_VEC2) {
+      if (mir_get_class(mu, type) == MIR_TYPE_VEC2
+          && isl->sigs[ip->arm_sig[k]].two_state) {
+         // A two-state variable which is still zero has not changed
+         mir_value_t any = mir_build_test(
+            mu, mir_build_unary(mu, MIR_VEC_BIT_OR, type, values[k]));
+         init = mir_build_or(mu, init, any);
+         continue;
+      }
+      else if (mir_get_class(mu, type) == MIR_TYPE_VEC2) {
          init = mir_const(mu, mir_bool_type(mu), 1);
          break;
       }
@@ -41964,7 +41978,7 @@ static void vlog_lower_island_comb_body(vlog_gen_t *g, const vlog_island_t *isl,
       for (uint32_t c = 0; c < isl->ntopo; c++) {
          const uint32_t pidx = isl->topo_order[c];
          if (fused_proc[pidx] && isl->procs[pidx].arm_off != 0)
-            vlog_island_arm_snapshot(g, &(isl->procs[pidx]));
+            vlog_island_arm_snapshot(g, isl, &(isl->procs[pidx]));
       }
    }
 

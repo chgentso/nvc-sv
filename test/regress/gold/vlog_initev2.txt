@@ -1,0 +1,7 @@
+c event 0110
+vlog_initev2.u3 event 0101
+vlog_initev2.u4 event 0110
+vlog_initev2.u5 event 0000
+xxxx xxxx 0101 0111
+vlog_initev2.u2 event 0010
+xxxx 0111 0101 0111
