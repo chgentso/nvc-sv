@@ -3536,3 +3536,8 @@ vhpi_probe_rand1 shell
 vpi_probe_force1 shell
 vpi_probe_late1 shell
 vlog_island_monitor_late1 shell
+vpi_probe_release2 shell
+vpi_probe_force2 shell
+vlog_island_gclk_delta1 shell
+vpi_probe_finish1 shell
+vhpi_probe_put1 shell
