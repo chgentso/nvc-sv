@@ -1463,6 +1463,104 @@ static void vlog_check_pattern_target(vlog_node_t target, vlog_node_t pat)
    }
 }
 
+static bool vlog_is_packed_target(vlog_node_t target)
+{
+   // The target of an assignment is a packed integral object, so a
+   // concatenation assigned to it is not an unpacked array concatenation
+
+   vlog_node_t root = target;
+   while (vlog_kind(root) == V_PART_SELECT)
+      root = vlog_value(root);
+
+   if (vlog_kind(root) != V_REF || !vlog_has_ref(root))
+      return false;
+
+   vlog_node_t decl = vlog_ref(root);
+   switch (vlog_kind(decl)) {
+   case V_VAR_DECL:
+   case V_NET_DECL:
+   case V_PORT_DECL:
+   case V_LOCAL_DECL:
+      break;
+   default:
+      return false;
+   }
+
+   if (vlog_is_fixed_unpacked(decl) || !vlog_has_type(decl))
+      return false;
+
+   vlog_node_t type = vlog_get_type(vlog_type(decl));
+   if (type == NULL || vlog_kind(type) != V_DATA_TYPE)
+      return false;
+
+   switch (vlog_subkind(type)) {
+   case DT_LOGIC:
+   case DT_BIT:
+   case DT_INTEGER:
+   case DT_INT:
+   case DT_BYTE:
+   case DT_SHORTINT:
+   case DT_LONGINT:
+   case DT_IMPLICIT:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static void vlog_check_unsized_concat(vlog_node_t v, bool packed)
+{
+   // Unsized constant numbers are not allowed in a concatenation as the
+   // width of each operand is needed (11.4.12).  Only a concatenation
+   // which is known to be packed is checked as an unpacked array
+   // concatenation can hold them.
+
+   switch (vlog_kind(v)) {
+   case V_CONCAT:
+      {
+         packed |= vlog_has_value(v);
+
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++) {
+            vlog_node_t p = vlog_param(v, i);
+            if (packed && vlog_kind(p) == V_NUMBER
+                && (vlog_flags(p) & VLOG_F_UNSIZED))
+               error_at(vlog_loc(p), "unsized constant cannot be an operand "
+                        "of a concatenation");
+            else
+               vlog_check_unsized_concat(p, packed);
+         }
+      }
+      break;
+   case V_BINARY:
+      switch (vlog_subkind(v)) {
+      case V_BINARY_LOG_EQ:
+      case V_BINARY_LOG_NEQ:
+      case V_BINARY_CASE_EQ:
+      case V_BINARY_CASE_NEQ:
+         // Unpacked arrays can be compared
+         vlog_check_unsized_concat(vlog_left(v), false);
+         vlog_check_unsized_concat(vlog_right(v), false);
+         break;
+      default:
+         vlog_check_unsized_concat(vlog_left(v), true);
+         vlog_check_unsized_concat(vlog_right(v), true);
+         break;
+      }
+      break;
+   case V_UNARY:
+      vlog_check_unsized_concat(vlog_value(v), true);
+      break;
+   case V_COND_EXPR:
+      vlog_check_unsized_concat(vlog_value(v), true);
+      vlog_check_unsized_concat(vlog_left(v), packed);
+      vlog_check_unsized_concat(vlog_right(v), packed);
+      break;
+   default:
+      break;
+   }
+}
+
 static void vlog_check_nbassign(vlog_node_t v)
 {
    if (in_final)
@@ -1499,6 +1597,7 @@ static void vlog_check_nbassign(vlog_node_t v)
    vlog_check_unpacked_scalar_assign(target, value, rmask);
    vlog_check_pattern_target(target, value);
    vlog_check_modport_write(target);
+   vlog_check_unsized_concat(value, vlog_is_packed_target(target));
 }
 
 static void vlog_check_bassign(vlog_node_t v)
@@ -1517,6 +1616,7 @@ static void vlog_check_bassign(vlog_node_t v)
    vlog_check_unpacked_scalar_assign(target, value, rmask);
    vlog_check_pattern_target(target, value);
    vlog_check_modport_write(target);
+   vlog_check_unsized_concat(value, vlog_is_packed_target(target));
 }
 
 static void vlog_check_assign(vlog_node_t v)
@@ -1533,6 +1633,7 @@ static void vlog_check_assign(vlog_node_t v)
    vlog_check_unpacked_scalar_assign(target, value, rmask);
    vlog_check_pattern_target(target, value);
    vlog_check_modport_write(target);
+   vlog_check_unsized_concat(value, vlog_is_packed_target(target));
 }
 
 static void vlog_force_auto_cb(vlog_node_t v, void *ctx)
