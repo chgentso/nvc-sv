@@ -3523,3 +3523,16 @@ vhdl_island_spec_default1 shell
 vlog_island_pack3 shell
 vlog_island_hiermem1 verilog
 island_poison1 shell
+vpi_probe_xclk1 shell
+vpi_probe_release1 shell
+vhpi_probe_cb1 shell
+vpi_probe_viewer1 shell
+vhdl_island_ename_late1 shell
+vpi_probe_mem1 shell
+vpi_probe_t0_1 shell
+vhpi_probe_force1 shell
+vpi_probe_rand1 shell
+vhpi_probe_rand1 shell
+vpi_probe_force1 shell
+vpi_probe_late1 shell
+vlog_island_monitor_late1 shell
