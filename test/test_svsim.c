@@ -22,6 +22,8 @@
 #include "svsim/svsim-rt.h"
 
 #include <string.h>
+#include <inttypes.h>
+#include "rt/structs.h"
 #include <stdlib.h>
 
 // A small module: clk, rst, d inputs, a 4-element memory, a register, a
@@ -214,6 +216,1420 @@ START_TEST(test_owns)
 }
 END_TEST
 
+////////////////////////////////////////////////////////////////////////////////
+// Runtime tests: hand-built descriptors with C cone functions, driven by a
+// mock kernel that follows the slot order of model_cycle_body.  Expected
+// deltas are the --rtl-islands=off results of the K0 delta note.
+
+#define MAX_TNETS  16
+#define MAX_TCONES 16
+#define MAX_LOG    256
+#define MAX_STIM   64
+
+typedef struct _tmod tmod_t;
+typedef int32_t (*tcone_fn_t)(tmod_t *tm, svsim_inst_ctx_t *ctx,
+                              uint32_t mode);
+
+typedef struct {
+   const char *name;
+   uint32_t    width;
+   uint32_t    flags;
+   bool        port;
+   int         sig;      // Index of the fake kernel signal, or -1
+} tnet_t;
+
+struct _tmod {
+   rt_svsim_module_t  *mod;
+   const svsim_desc_t *d;
+   void               *blob;
+   tcone_fn_t          fns[MAX_TCONES];
+   uint32_t            nnets;
+   uint32_t            sigmap[MAX_TNETS];
+};
+
+typedef enum { ST_UPDATE, ST_BLOCKING, ST_NBA } stim_kind_t;
+
+typedef struct {
+   int64_t     t;
+   int         delta;
+   stim_kind_t kind;
+   uint32_t    net;      // Global net
+   uint64_t    a, b;
+   bool        done;
+} tstim_t;
+
+typedef struct {
+   uint32_t net;
+   uint64_t a, b;
+   int64_t  t;
+   int      delta;       // Delta in which observers see it; -1 = reset
+} tlog_t;
+
+typedef struct {
+   rt_svsim_mgr_t *mgr;
+   int64_t         now;
+   int             delta;
+   bool            next_is_delta;
+   bool            in_reset;
+   int             slot;          // -1 = outside the svsim slots
+   int             stop_delta;
+   bool            limit_hit;
+   int64_t         limit_t;
+   int             requests;
+   tlog_t          log[MAX_LOG];
+   unsigned        nlog;
+   tstim_t         stim[MAX_STIM];
+   unsigned        nstim;
+   uint64_t        kcopy_a[64], kcopy_b[64];   // Kernel copy per net
+   bool            kcopy_valid[64];
+} tkernel_t;
+
+static tkernel_t *tk;   // The kernel of the running test
+
+static void tk_publish(void *arg, rt_svsim_mgr_t *mgr, uint32_t net)
+{
+   tkernel_t *k = arg;
+   uint64_t a[4], b[4];
+   rt_svsim_net_value(mgr, net, a, b);
+
+   ck_assert_int_lt(net, 64);
+   if (k->kcopy_valid[net] && k->kcopy_a[net] == a[0]
+       && k->kcopy_b[net] == b[0])
+      return;   // A deposit of the same value is no event
+   k->kcopy_valid[net] = true;
+   k->kcopy_a[net] = a[0];
+   k->kcopy_b[net] = b[0];
+
+   ck_assert_int_lt(k->nlog, MAX_LOG);
+   tlog_t *l = &(k->log[k->nlog++]);
+   l->net = net;
+   l->a = a[0];
+   l->b = b[0];
+   l->t = k->now;
+   if (k->in_reset)
+      l->delta = -1;
+   else if (k->slot == SVSIM_SLOT_UPDATE)
+      l->delta = k->delta;   // Processes of this delta wake
+   else {
+      l->delta = k->delta + 1;
+      k->next_is_delta = true;   // A waiting process woke
+   }
+}
+
+static void tk_request_delta(void *arg)
+{
+   tkernel_t *k = arg;
+   k->requests++;
+   k->next_is_delta = true;
+}
+
+static bool tk_limit(void *arg, rt_svsim_mgr_t *mgr, unsigned passes)
+{
+   (void)mgr;
+   tkernel_t *k = arg;
+   if (k->delta + (int)passes < k->stop_delta)
+      return false;
+   k->limit_hit = true;
+   k->limit_t = k->now;
+   k->delta = k->stop_delta;
+   return true;
+}
+
+static const svsim_kernel_ops_t tk_ops = {
+   .publish         = tk_publish,
+   .request_delta   = tk_request_delta,
+   .iteration_limit = tk_limit,
+};
+
+static rt_signal_t *fake_sigs[32];
+static unsigned n_fake_sigs;
+
+static int fake_sig(uint32_t width, uint64_t a, uint64_t b)
+{
+   const uint32_t nwords = (width + 63) / 64;
+   rt_signal_t *s = xcalloc(sizeof(rt_signal_t) + 4 * nwords * 8);
+   s->bit_width = width;
+   s->shared.flags = SIG_F_PACKED4;
+   s->shared.size = 2 * nwords * 8;
+   uint64_t *data = (uint64_t *)s->shared.data;
+   data[0] = a;
+   data[nwords] = b;
+   ck_assert_int_lt(n_fake_sigs, ARRAY_LEN(fake_sigs));
+   fake_sigs[n_fake_sigs] = s;
+   return n_fake_sigs++;
+}
+
+#define SIG_X(w) fake_sig((w), (w) >= 64 ? ~UINT64_C(0) : ((UINT64_C(1) << (w)) - 1), \
+                          (w) >= 64 ? ~UINT64_C(0) : ((UINT64_C(1) << (w)) - 1))
+
+static int32_t tchunk(void *aux, svsim_inst_ctx_t *ctx, uint32_t local,
+                      uint32_t mode)
+{
+   tmod_t *tm = aux;
+   ck_assert_int_lt(local, MAX_TCONES);
+   ck_assert_ptr_nonnull(tm->fns[local]);
+   return (*tm->fns[local])(tm, ctx, mode);
+}
+
+typedef struct {
+   svsim_cone_kind_t kind;
+   uint32_t          flags;
+   uint32_t          reads[4];
+   uint32_t          nreads;
+   uint32_t          writes[2];
+   uint32_t          nwrites;
+   int               edge;     // FF: index into edges[]
+   tcone_fn_t        fn;
+} tcone_t;
+
+typedef struct {
+   uint32_t          net;
+   svsim_edge_kind_t edge;
+   bool              async;
+} tedge_t;
+
+static tmod_t *tmod_new(rt_svsim_mgr_t *mgr, const char *name,
+                        const tnet_t *nets, uint32_t nnets,
+                        const tedge_t *edges, uint32_t nedges,
+                        const tcone_t *cones, uint32_t ncones)
+{
+   tmod_t *tm = xcalloc(sizeof(tmod_t));
+   svsim_desc_builder_t *b = svsim_desc_builder_new(name);
+   for (uint32_t i = 0; i < nnets; i++) {
+      if (nets[i].port)
+         svsim_desc_add_port_net(b, nets[i].name, nets[i].width, 1,
+                                 nets[i].flags, i);
+      else
+         svsim_desc_add_net(b, nets[i].name, nets[i].width, 1,
+                            nets[i].flags, i);
+   }
+   uint32_t eids[8];
+   for (uint32_t i = 0; i < nedges; i++)
+      eids[i] = svsim_desc_add_edge(b, edges[i].net, edges[i].edge,
+                                    edges[i].async);
+   for (uint32_t i = 0; i < ncones; i++) {
+      const tcone_t *c = &(cones[i]);
+      svsim_desc_add_cone(b, c->kind, c->flags, 0, i, c->reads, c->nreads,
+                          c->writes, c->nwrites,
+                          c->kind == SVSIM_CONE_FF ? eids[c->edge]
+                          : SVSIM_NONE, i);
+      tm->fns[i] = c->fn;
+   }
+   svsim_desc_set_shadow_words(b, 3 * ncones);
+   size_t size;
+   tm->blob = svsim_desc_finish(b, &size);
+   svsim_desc_builder_free(b);
+
+   tm->mod = rt_svsim_add_module(mgr, tm->blob, size);
+   tm->d = rt_svsim_module_desc(tm->mod);
+   tm->nnets = nnets;
+   rt_svsim_module_set_chunk(tm->mod, 0, tchunk, tm);
+   return tm;
+}
+
+typedef struct {
+   svsim_inst_ctx_t ctx;
+   uint64_t        *slots[MAX_TNETS];
+} tinst_t;
+
+static tinst_t *tinst_new(rt_svsim_mgr_t *mgr, tmod_t *tm, const tnet_t *nets,
+                          const int *sigs)
+{
+   tinst_t *ti = xcalloc(sizeof(tinst_t));
+   sig_shared_t *ss[MAX_TNETS];
+   for (uint32_t i = 0; i < tm->nnets; i++) {
+      const int si = sigs != NULL ? sigs[i] : nets[i].sig;
+      ss[i] = si >= 0 ? &(fake_sigs[si]->shared) : NULL;
+   }
+   rt_svsim_add_instance(mgr, tm->mod, &(ti->ctx), ss, NULL, ti->slots);
+   return ti;
+}
+
+// Value access for the cone functions
+static uint64_t *tn_a(tmod_t *tm, svsim_inst_ctx_t *ctx, uint32_t k)
+{
+   const svsim_net_desc_t *nd = &(tm->d->nets[k]);
+   return (nd->flags & SVSIM_NET_PORT)
+      ? ctx->slots[nd->offset] : ctx->a_base + nd->offset;
+}
+
+static uint64_t *tn_b(tmod_t *tm, svsim_inst_ctx_t *ctx, uint32_t k)
+{
+   return (uint64_t *)((char *)tn_a(tm, ctx, k) + ctx->plane_delta);
+}
+
+static uint64_t tmask(tmod_t *tm, uint32_t k)
+{
+   const uint32_t w = tm->d->nets[k].width;
+   return w >= 64 ? ~UINT64_C(0) : (UINT64_C(1) << w) - 1;
+}
+
+static bool tget(tmod_t *tm, svsim_inst_ctx_t *ctx, uint32_t k, uint64_t *v)
+{
+   // False if the value has unknown bits
+   *v = tn_a(tm, ctx, k)[0];
+   return tn_b(tm, ctx, k)[0] == 0;
+}
+
+static void tset(tmod_t *tm, svsim_inst_ctx_t *ctx, uint32_t k, uint64_t a,
+                 uint64_t b)
+{
+   const uint64_t m = tmask(tm, k);
+   uint64_t *pa = tn_a(tm, ctx, k), *pb = tn_b(tm, ctx, k);
+   if (pa[0] != (a & m) || pb[0] != (b & m)) {
+      pa[0] = a & m;
+      pb[0] = b & m;
+      rt_svsim_mark(ctx, k);
+   }
+}
+
+static void tset_val(tmod_t *tm, svsim_inst_ctx_t *ctx, uint32_t k,
+                     uint64_t v, bool known)
+{
+   if (known)
+      tset(tm, ctx, k, v, 0);
+   else
+      tset(tm, ctx, k, ~UINT64_C(0), ~UINT64_C(0));
+}
+
+// FF shadow: slot s holds (a, written) in plane A and b in plane B
+static void tff_sample(svsim_inst_ctx_t *ctx, uint32_t s, uint64_t a,
+                       uint64_t b, uint32_t shadow_words)
+{
+   ctx->shadow[3 * s] = a;
+   ctx->shadow[3 * s + 1] = 1;
+   ctx->shadow[shadow_words + 3 * s] = b;
+}
+
+static void tff_commit(tmod_t *tm, svsim_inst_ctx_t *ctx, uint32_t s,
+                       uint32_t k)
+{
+   const uint32_t sw = tm->d->hdr->shadow_words;
+   if (ctx->shadow[3 * s + 1]) {
+      ctx->shadow[3 * s + 1] = 0;
+      tset(tm, ctx, k, ctx->shadow[3 * s], ctx->shadow[sw + 3 * s]);
+   }
+}
+
+static void tk_init(tkernel_t *k)
+{
+   memset(k, 0, sizeof(tkernel_t));
+   k->mgr = rt_svsim_mgr_new(NULL, &tk_ops, k);
+   k->stop_delta = 1000;
+   k->slot = -1;
+   tk = k;
+   n_fake_sigs = 0;
+}
+
+static void tk_stim(tkernel_t *k, int64_t t, int delta, stim_kind_t kind,
+                    uint32_t net, uint64_t a, uint64_t b)
+{
+   ck_assert_int_lt(k->nstim, MAX_STIM);
+   k->stim[k->nstim++] = (tstim_t){ t, delta, kind, net, a, b, false };
+}
+
+static void tk_apply(tkernel_t *k, stim_kind_t kind)
+{
+   for (unsigned i = 0; i < k->nstim; i++) {
+      tstim_t *s = &(k->stim[i]);
+      if (s->done || s->kind != kind || s->t != k->now)
+         continue;
+      if (kind != ST_NBA && s->delta != k->delta)
+         continue;
+      s->done = true;
+      uint64_t a[2] = { s->a, 0 }, b[2] = { s->b, 0 };
+      rt_svsim_ingress(k->mgr, s->net, a, b, kind != ST_UPDATE);
+   }
+}
+
+static void tk_reset(tkernel_t *k)
+{
+   // Initial kernel copies: the fake signal values
+   rt_svsim_reset(NULL, k->mgr);
+   for (uint32_t g = 0; g < 64; g++)
+      k->kcopy_valid[g] = false;
+   k->in_reset = true;
+   for (unsigned pass = 0; pass < 16; pass++) {
+      bool progress = false;
+      ck_assert(rt_svsim_eval_reset(NULL, k->mgr, pass == 0, &progress));
+      if (!progress)
+         break;
+   }
+   k->in_reset = false;
+   rt_svsim_mark_reset_edges(k->mgr);
+}
+
+static bool tk_cycle(tkernel_t *k)
+{
+   rt_svsim_mgr_t *mgr = k->mgr;
+   const bool is_delta = k->next_is_delta;
+   k->next_is_delta = false;
+   if (is_delta)
+      k->delta++;
+   else
+      k->delta = 0;
+
+   tk_apply(k, ST_UPDATE);
+
+   k->slot = SVSIM_SLOT_UPDATE;
+   if (!rt_svsim_eval(NULL, mgr, SVSIM_SLOT_UPDATE))
+      return false;
+   k->slot = -1;
+
+   tk_apply(k, ST_BLOCKING);
+
+   k->slot = SVSIM_SLOT_PROCESS;
+   if (!rt_svsim_eval(NULL, mgr, SVSIM_SLOT_PROCESS))
+      return false;
+   if (rt_svsim_has_dirty(mgr))
+      k->next_is_delta = true;
+
+   if (!k->next_is_delta) {
+      k->slot = SVSIM_SLOT_NBA;
+      tk_apply(k, ST_NBA);
+      if (rt_svsim_has_commits(mgr)) {
+         rt_svsim_commit(NULL, mgr);
+         if (rt_svsim_has_dirty(mgr))
+            k->next_is_delta = true;
+      }
+   }
+   k->slot = -1;
+
+   if (k->next_is_delta && k->delta + 1 >= k->stop_delta) {
+      k->limit_hit = true;   // As reached_iteration_limit
+      k->limit_t = k->now;
+      return false;
+   }
+   return true;
+}
+
+static bool tk_later_delta(tkernel_t *k)
+{
+   for (unsigned i = 0; i < k->nstim; i++) {
+      const tstim_t *st = &(k->stim[i]);
+      if (!st->done && st->t == k->now && st->kind != ST_NBA
+          && st->delta > k->delta)
+         return true;
+   }
+   return false;
+}
+
+static void tk_run(tkernel_t *k, int64_t tmax)
+{
+   k->now = 0;
+   k->next_is_delta = false;
+   tk_reset(k);
+   for (;;) {
+      if (!tk_cycle(k))
+         return;
+      if (!k->next_is_delta && tk_later_delta(k))
+         k->next_is_delta = true;   // A process waits for a later delta
+      if (k->next_is_delta)
+         continue;
+      int64_t next = INT64_MAX;
+      for (unsigned i = 0; i < k->nstim; i++) {
+         if (!k->stim[i].done && k->stim[i].t > k->now)
+            next = MIN(next, k->stim[i].t);
+      }
+      if (next == INT64_MAX || next > tmax)
+         return;
+      k->now = next;
+   }
+}
+
+// "t+d=v" strings of the events of net g, for comparison
+static const char *tk_events(tkernel_t *k, uint32_t g)
+{
+   static char buf[1024];
+   char *p = buf;
+   *p = '\0';
+   for (unsigned i = 0; i < k->nlog; i++) {
+      const tlog_t *l = &(k->log[i]);
+      if (l->net != g)
+         continue;
+      if (p != buf)
+         *p++ = ' ';
+      if (l->delta < 0)
+         p += sprintf(p, "init=");
+      else
+         p += sprintf(p, "%"PRIi64"+%d=", l->t, l->delta);
+      if (l->b != 0)
+         p += sprintf(p, "x");
+      else
+         p += sprintf(p, "%"PRIu64, l->a);
+   }
+   return buf;
+}
+
+static uint64_t tk_value(tkernel_t *k, uint32_t g, bool *known)
+{
+   uint64_t a[4], b[4];
+   rt_svsim_net_value(k->mgr, g, a, b);
+   if (known != NULL)
+      *known = (b[0] == 0);
+   return a[0];
+}
+
+static void tk_free(tkernel_t *k)
+{
+   rt_svsim_mgr_free(k->mgr);
+   for (unsigned i = 0; i < n_fake_sigs; i++)
+      free(fake_sigs[i]);
+   n_fake_sigs = 0;
+}
+
+#define CONE_FN(name) \
+   static int32_t name(tmod_t *tm, svsim_inst_ctx_t *ctx, uint32_t mode)
+
+////////////////////////////////////////////////////////////////////////////////
+// Continuous assignments across a port: latency 0, one global net
+
+enum { S1P_Q, S1P_A, S1P_NNETS };
+enum { S1C_PA, S1C_B, S1C_W, S1C_NNETS };
+
+CONE_FN(s1_assign_a)   // assign a = q + 1
+{
+   (void)mode;
+   uint64_t q;
+   const bool k = tget(tm, ctx, S1P_Q, &q);
+   tset_val(tm, ctx, S1P_A, q + 1, k);
+   return SVSIM_OK;
+}
+
+CONE_FN(s1_assign_b)   // assign b = pa + 1; assign w = {pa, pa, ...}
+{
+   (void)mode;
+   uint64_t pa;
+   const bool k = tget(tm, ctx, S1C_PA, &pa);
+   tset_val(tm, ctx, S1C_B, pa + 1, k);
+   return SVSIM_OK;
+}
+
+START_TEST(test_rt_assign_chain)
+{
+   tkernel_t k;
+   tk_init(&k);
+
+   const int sq = fake_sig(8, 0, 0), sa = SIG_X(8), sb = SIG_X(8);
+   const tnet_t pn[] = {
+      { "q", 8, SVSIM_NET_INPUT, false, sq },
+      { "a", 8, SVSIM_NET_PUB | SVSIM_NET_OUTPUT, false, sa },
+   };
+   const tcone_t pc[] = {
+      { SVSIM_CONE_ASSIGN, 0, { S1P_Q }, 1, { S1P_A }, 1, -1, s1_assign_a },
+   };
+   const tnet_t cn[] = {
+      { "pa", 8, 0, true, sa },
+      { "b", 8, SVSIM_NET_PUB | SVSIM_NET_OUTPUT, false, sb },
+      { "w", 8, 0, false, -1 },
+   };
+   const tcone_t cc[] = {
+      { SVSIM_CONE_ASSIGN, 0, { S1C_PA }, 1, { S1C_B }, 1, -1, s1_assign_b },
+   };
+
+   tmod_t *child = tmod_new(k.mgr, "child", cn, S1C_NNETS, NULL, 0, cc, 1);
+   tinst_t *ci = tinst_new(k.mgr, child, cn, NULL);   // Before the parent
+   tmod_t *parent = tmod_new(k.mgr, "parent", pn, S1P_NNETS, NULL, 0, pc, 1);
+   tinst_t *pi = tinst_new(k.mgr, parent, pn, NULL);
+
+   ck_assert(rt_svsim_finish_now(k.mgr));
+
+   // The port net is the global net of its actual and reaches its words
+   // through the port slot
+   const uint32_t gq = rt_svsim_net_id(&(pi->ctx), S1P_Q);
+   const uint32_t ga = rt_svsim_net_id(&(pi->ctx), S1P_A);
+   const uint32_t gb = rt_svsim_net_id(&(ci->ctx), S1C_B);
+   ck_assert_int_eq(rt_svsim_net_id(&(ci->ctx), S1C_PA), ga);
+   ck_assert_ptr_eq(ci->slots[0], pi->ctx.a_base + 1);
+   ck_assert_int_eq(pi->ctx.plane_delta, ci->ctx.plane_delta);
+
+   // Level order: the parent's assignment before the child's although
+   // the child registered first
+   ck_assert_int_lt(rt_svsim_cone_rank(k.mgr, &(pi->ctx), 0),
+                    rt_svsim_cone_rank(k.mgr, &(ci->ctx), 0));
+
+   tk_stim(&k, 10, 1, ST_UPDATE, gq, 5, 0);
+   tk_stim(&k, 20, 1, ST_UPDATE, gq, 0, 1);   // z
+   tk_run(&k, 100);
+
+   // Time zero: the first values are events at 0+1; then the same delta
+   // as the input change, through the port, in one settle
+   ck_assert_str_eq(tk_events(&k, ga), "0+1=1 10+1=6 20+1=x");
+   ck_assert_str_eq(tk_events(&k, gb), "0+1=2 10+1=7 20+1=x");
+   ck_assert(!k.limit_hit);
+
+   tk_free(&k);
+   free(ci);
+   free(pi);
+   free(child->blob);
+   free(child);
+   free(parent->blob);
+   free(parent);
+}
+END_TEST
+#define TFREE_MOD(tm) do { free((tm)->blob); free(tm); } while (0)
+
+////////////////////////////////////////////////////////////////////////////////
+// Combinational processes: one delta per changing stage (K0 m1, c1)
+
+enum { S2_Q, S2_S1, S2_S2, S2_E, S2_NNETS };
+
+CONE_FN(s2_s1)   // always @* s1 = q + 1
+{
+   (void)mode;
+   uint64_t v;
+   const bool k = tget(tm, ctx, S2_Q, &v);
+   tset_val(tm, ctx, S2_S1, v + 1, k);
+   return SVSIM_OK;
+}
+
+CONE_FN(s2_s2)   // always_comb s2 = s1 + 1
+{
+   uint64_t v;
+   const bool k = tget(tm, ctx, S2_S1, &v);
+   ck_assert(mode == SVSIM_MODE_EXACT || mode == SVSIM_MODE_RESET);
+   tset_val(tm, ctx, S2_S2, v + 1, k);
+   return SVSIM_OK;
+}
+
+CONE_FN(s2_e)   // assign e = s2 + 1
+{
+   (void)mode;
+   uint64_t v;
+   const bool k = tget(tm, ctx, S2_S2, &v);
+   tset_val(tm, ctx, S2_E, v + 1, k);
+   return SVSIM_OK;
+}
+
+START_TEST(test_rt_comb_latency)
+{
+   tkernel_t k;
+   tk_init(&k);
+
+   const uint32_t pub = SVSIM_NET_PUB | SVSIM_NET_OUTPUT;
+   const tnet_t n[] = {
+      { "q", 8, SVSIM_NET_INPUT, false, fake_sig(8, 0, 0) },
+      { "s1", 8, pub, false, SIG_X(8) },
+      { "s2", 8, pub, false, SIG_X(8) },
+      { "e", 8, pub, false, SIG_X(8) },
+   };
+   // Registered in reverse order: the level order must not depend on it
+   const tcone_t c[] = {
+      { SVSIM_CONE_ASSIGN, 0, { S2_S2 }, 1, { S2_E }, 1, -1, s2_e },
+      { SVSIM_CONE_COMB, SVSIM_CF_RESET_RUN, { S2_S1 }, 1, { S2_S2 }, 1, -1,
+        s2_s2 },
+      { SVSIM_CONE_COMB, SVSIM_CF_ARM_WAIT, { S2_Q }, 1, { S2_S1 }, 1, -1,
+        s2_s1 },
+   };
+   tmod_t *tm = tmod_new(k.mgr, "m", n, S2_NNETS, NULL, 0, c, 3);
+   tinst_t *ti = tinst_new(k.mgr, tm, n, NULL);
+   ck_assert(rt_svsim_finish_now(k.mgr));
+
+   const uint32_t gq = rt_svsim_net_id(&(ti->ctx), S2_Q);
+   tk_stim(&k, 10, 1, ST_UPDATE, gq, 4, 0);
+   tk_stim(&k, 20, 1, ST_UPDATE, gq, 4, 0);   // No change: no delta
+   tk_stim(&k, 30, 3, ST_UPDATE, gq, 9, 0);
+   tk_run(&k, 100);
+
+   // always @* does not run at time zero; always_comb runs in the reset
+   // passes (s1 still x: no change); the assignment behind a process is
+   // visible with the process output
+   ck_assert_str_eq(tk_events(&k, rt_svsim_net_id(&(ti->ctx), S2_S1)),
+                    "10+2=5 30+4=10");
+   ck_assert_str_eq(tk_events(&k, rt_svsim_net_id(&(ti->ctx), S2_S2)),
+                    "10+3=6 30+5=11");
+   ck_assert_str_eq(tk_events(&k, rt_svsim_net_id(&(ti->ctx), S2_E)),
+                    "10+3=7 30+5=12");
+
+   tk_free(&k);
+   free(ti);
+   TFREE_MOD(tm);
+}
+END_TEST
+
+////////////////////////////////////////////////////////////////////////////////
+// Flip-flops: NBA region after an empty active region (K0 g1, g2)
+
+enum { S3_CLK, S3_EN, S3_D, S3_GC, S3_GA, S3_Q1, S3_Q2, S3_Q3, S3_NNETS };
+
+CONE_FN(s3_gc)   // always_comb gclk_c = clk & en
+{
+   (void)mode;
+   uint64_t c, e;
+   const bool k = tget(tm, ctx, S3_CLK, &c) & tget(tm, ctx, S3_EN, &e);
+   tset_val(tm, ctx, S3_GC, c & e, k);
+   return SVSIM_OK;
+}
+
+CONE_FN(s3_ga)   // assign gclk_a = clk & en
+{
+   (void)mode;
+   uint64_t c, e;
+   const bool k = tget(tm, ctx, S3_CLK, &c) & tget(tm, ctx, S3_EN, &e);
+   tset_val(tm, ctx, S3_GA, c & e, k);
+   return SVSIM_OK;
+}
+
+static int32_t s3_ff(tmod_t *tm, svsim_inst_ctx_t *ctx, uint32_t mode,
+                     uint32_t slot, uint32_t src, uint32_t add, uint32_t dst)
+{
+   if (mode == SVSIM_MODE_COMMIT) {
+      tff_commit(tm, ctx, slot, dst);
+      return SVSIM_OK;
+   }
+   ck_assert_int_eq(mode, SVSIM_MODE_SAMPLE);
+   uint64_t v;
+   if (tget(tm, ctx, src, &v))
+      tff_sample(ctx, slot, (v + add) & 0xff, 0, tm->d->hdr->shadow_words);
+   else
+      tff_sample(ctx, slot, 0xff, 0xff, tm->d->hdr->shadow_words);
+   return SVSIM_OK;
+}
+
+CONE_FN(s3_ff1) { return s3_ff(tm, ctx, mode, 0, S3_D, 0, S3_Q1); }
+CONE_FN(s3_ff2) { return s3_ff(tm, ctx, mode, 1, S3_D, 1, S3_Q2); }
+CONE_FN(s3_ff3) { return s3_ff(tm, ctx, mode, 2, S3_Q1, 0, S3_Q3); }
+
+static void s3_run(bool with_comb_gate, const char *q1, const char *q2,
+                   const char *q3)
+{
+   tkernel_t k;
+   tk_init(&k);
+
+   const uint32_t pub = SVSIM_NET_PUB | SVSIM_NET_OUTPUT;
+   const tnet_t n[] = {
+      { "clk", 1, SVSIM_NET_INPUT, false, fake_sig(1, 0, 0) },
+      { "en", 1, SVSIM_NET_INPUT, false, fake_sig(1, 1, 0) },
+      { "d", 8, SVSIM_NET_INPUT, false, fake_sig(8, 3, 0) },
+      { "gclk_c", 1, 0, false, -1 },
+      { "gclk_a", 1, 0, false, -1 },
+      { "q1", 8, pub, false, fake_sig(8, 0, 0) },
+      { "q2", 8, pub, false, SIG_X(8) },
+      { "q3", 8, pub, false, SIG_X(8) },
+   };
+   const tedge_t e[] = {
+      { S3_CLK, SVSIM_EDGE_POS, false },
+      { S3_GC, SVSIM_EDGE_POS, false },
+      { S3_GA, SVSIM_EDGE_POS, false },
+   };
+   const uint32_t gate_edge = with_comb_gate ? 1 : 2;
+   const tcone_t c[] = {
+      { SVSIM_CONE_COMB, SVSIM_CF_RESET_RUN, { S3_CLK, S3_EN }, 2,
+        { S3_GC }, 1, -1, s3_gc },
+      { SVSIM_CONE_ASSIGN, 0, { S3_CLK, S3_EN }, 2, { S3_GA }, 1, -1, s3_ga },
+      { SVSIM_CONE_FF, 0, { S3_D }, 1, { S3_Q1 }, 1, 0, s3_ff1 },
+      { SVSIM_CONE_FF, 0, { S3_D }, 1, { S3_Q2 }, 1, gate_edge, s3_ff2 },
+      { SVSIM_CONE_FF, 0, { S3_Q1 }, 1, { S3_Q3 }, 1, gate_edge, s3_ff3 },
+   };
+   tmod_t *tm = tmod_new(k.mgr, "m", n, S3_NNETS, e, 3, c, 5);
+   tinst_t *ti = tinst_new(k.mgr, tm, n, NULL);
+   ck_assert(rt_svsim_finish_now(k.mgr));
+
+   const uint32_t gclk = rt_svsim_net_id(&(ti->ctx), S3_CLK);
+   const uint32_t gd = rt_svsim_net_id(&(ti->ctx), S3_D);
+   tk_stim(&k, 10, 1, ST_UPDATE, gclk, 1, 0);
+   tk_stim(&k, 15, 1, ST_UPDATE, gclk, 0, 0);
+   tk_stim(&k, 18, 0, ST_NBA, gd, 7, 0);
+   tk_stim(&k, 20, 1, ST_UPDATE, gclk, 1, 0);
+   tk_run(&k, 100);
+
+   ck_assert_str_eq(tk_events(&k, rt_svsim_net_id(&(ti->ctx), S3_Q1)), q1);
+   ck_assert_str_eq(tk_events(&k, rt_svsim_net_id(&(ti->ctx), S3_Q2)), q2);
+   ck_assert_str_eq(tk_events(&k, rt_svsim_net_id(&(ti->ctx), S3_Q3)), q3);
+
+   tk_free(&k);
+   free(ti);
+   TFREE_MOD(tm);
+}
+
+START_TEST(test_rt_ff_delta)
+{
+   // Gate by a continuous assignment: every FF samples in the delta of
+   // the clock edge (d0 = T+1), register outputs at d0+1; q3 samples the
+   // old q1 (same-step sampling)
+   s3_run(false, "10+2=3 20+2=7", "10+2=4 20+2=8", "10+2=0 20+2=3");
+
+   // Gate by a combinational process (unpublished): the gated FFs sample
+   // one delta later and the NBA region waits for them, so q1 moves too
+   s3_run(true, "10+3=3 20+3=7", "10+3=4 20+3=8", "10+3=0 20+3=3");
+}
+END_TEST
+
+////////////////////////////////////////////////////////////////////////////////
+// Clock divider and a copy of the derived clock (K0 p1)
+
+enum { S4_CLK, S4_D, S4_DIV, S4_DIVC, S4_Q2, S4_Q3, S4_NNETS };
+
+CONE_FN(s4_div)
+{
+   if (mode == SVSIM_MODE_COMMIT) {
+      tff_commit(tm, ctx, 0, S4_DIV);
+      return SVSIM_OK;
+   }
+   uint64_t v;
+   const bool k = tget(tm, ctx, S4_DIV, &v);
+   tff_sample(ctx, 0, k ? !v : 1, k ? 0 : 1, tm->d->hdr->shadow_words);
+   return SVSIM_OK;
+}
+
+CONE_FN(s4_copy)
+{
+   (void)mode;
+   tset(tm, ctx, S4_DIVC, tn_a(tm, ctx, S4_DIV)[0], tn_b(tm, ctx, S4_DIV)[0]);
+   return SVSIM_OK;
+}
+
+CONE_FN(s4_q2) { return s3_ff(tm, ctx, mode, 1, S4_D, 0, S4_Q2); }
+CONE_FN(s4_q3) { return s3_ff(tm, ctx, mode, 2, S4_D, 0, S4_Q3); }
+
+START_TEST(test_rt_divider)
+{
+   tkernel_t k;
+   tk_init(&k);
+
+   const uint32_t pub = SVSIM_NET_PUB | SVSIM_NET_OUTPUT;
+   const tnet_t n[] = {
+      { "clk", 1, SVSIM_NET_INPUT, false, fake_sig(1, 0, 0) },
+      { "d", 8, SVSIM_NET_INPUT, false, fake_sig(8, 3, 0) },
+      { "div", 1, pub, false, fake_sig(1, 0, 0) },
+      { "divc", 1, 0, false, -1 },
+      { "q2", 8, pub, false, SIG_X(8) },
+      { "q3", 8, pub, false, SIG_X(8) },
+   };
+   const tedge_t e[] = {
+      { S4_CLK, SVSIM_EDGE_POS, false },
+      { S4_DIV, SVSIM_EDGE_POS, false },
+      { S4_DIVC, SVSIM_EDGE_POS, false },
+   };
+   const tcone_t c[] = {
+      { SVSIM_CONE_FF, 0, { S4_DIV }, 1, { S4_DIV }, 1, 0, s4_div },
+      { SVSIM_CONE_ASSIGN, 0, { S4_DIV }, 1, { S4_DIVC }, 1, -1, s4_copy },
+      { SVSIM_CONE_FF, 0, { S4_D }, 1, { S4_Q2 }, 1, 1, s4_q2 },
+      { SVSIM_CONE_FF, 0, { S4_D }, 1, { S4_Q3 }, 1, 2, s4_q3 },
+   };
+   tmod_t *tm = tmod_new(k.mgr, "m", n, S4_NNETS, e, 3, c, 4);
+   tinst_t *ti = tinst_new(k.mgr, tm, n, NULL);
+   ck_assert(rt_svsim_finish_now(k.mgr));
+
+   const uint32_t gclk = rt_svsim_net_id(&(ti->ctx), S4_CLK);
+   tk_stim(&k, 10, 1, ST_UPDATE, gclk, 1, 0);
+   tk_stim(&k, 15, 1, ST_UPDATE, gclk, 0, 0);
+   tk_stim(&k, 20, 1, ST_UPDATE, gclk, 1, 0);
+   tk_run(&k, 100);
+
+   // The copy of the divided clock (latency 0) clocks q3 in the same
+   // delta as q2
+   ck_assert_str_eq(tk_events(&k, rt_svsim_net_id(&(ti->ctx), S4_DIV)),
+                    "10+2=1 20+2=0");
+   ck_assert_str_eq(tk_events(&k, rt_svsim_net_id(&(ti->ctx), S4_Q2)),
+                    "10+3=3");
+   ck_assert_str_eq(tk_events(&k, rt_svsim_net_id(&(ti->ctx), S4_Q3)),
+                    "10+3=3");
+
+   tk_free(&k);
+   free(ti);
+   TFREE_MOD(tm);
+}
+END_TEST
+
+////////////////////////////////////////////////////////////////////////////////
+// Edges with unknown values (IEEE 1800-2017 table 9-2), async reset group
+
+enum { S5_CLK, S5_RST, S5_P, S5_N, S5_A, S5_R, S5_NNETS };
+
+static int32_t s5_count(tmod_t *tm, svsim_inst_ctx_t *ctx, uint32_t mode,
+                        uint32_t slot, uint32_t dst)
+{
+   if (mode == SVSIM_MODE_COMMIT) {
+      tff_commit(tm, ctx, slot, dst);
+      return SVSIM_OK;
+   }
+   uint64_t v;
+   ck_assert(tget(tm, ctx, dst, &v));
+   tff_sample(ctx, slot, v + 1, 0, tm->d->hdr->shadow_words);
+   return SVSIM_OK;
+}
+
+CONE_FN(s5_p) { return s5_count(tm, ctx, mode, 0, S5_P); }
+CONE_FN(s5_n) { return s5_count(tm, ctx, mode, 1, S5_N); }
+CONE_FN(s5_a) { return s5_count(tm, ctx, mode, 2, S5_A); }
+CONE_FN(s5_r) { return s5_count(tm, ctx, mode, 3, S5_R); }
+
+START_TEST(test_rt_x_edges)
+{
+   tkernel_t k;
+   tk_init(&k);
+
+   const tnet_t n[] = {
+      { "clk", 1, SVSIM_NET_INPUT, false, fake_sig(1, 0, 0) },
+      { "rst_n", 1, SVSIM_NET_INPUT, false, fake_sig(1, 1, 0) },
+      { "p", 8, 0, false, fake_sig(8, 0, 0) },
+      { "n", 8, 0, false, fake_sig(8, 0, 0) },
+      { "a", 8, 0, false, fake_sig(8, 0, 0) },
+      { "r", 8, 0, false, fake_sig(8, 0, 0) },
+   };
+   const tedge_t e[] = {
+      { S5_CLK, SVSIM_EDGE_POS, false },
+      { S5_CLK, SVSIM_EDGE_NEG, false },
+      { S5_CLK, SVSIM_EDGE_ANY, false },
+      { S5_RST, SVSIM_EDGE_NEG, true },
+   };
+   const tcone_t c[] = {
+      { SVSIM_CONE_FF, 0, { S5_P }, 1, { S5_P }, 1, 0, s5_p },
+      { SVSIM_CONE_FF, 0, { S5_N }, 1, { S5_N }, 1, 1, s5_n },
+      { SVSIM_CONE_FF, 0, { S5_A }, 1, { S5_A }, 1, 2, s5_a },
+      // always_ff @(posedge clk or negedge rst_n): one sample per delta
+      // even when both edges arrive together
+      { SVSIM_CONE_FF, 0, { S5_R, S5_RST }, 2, { S5_R }, 1, 0, s5_r },
+   };
+   tmod_t *tm = tmod_new(k.mgr, "m", n, S5_NNETS, e, 4, c, 4);
+   tinst_t *ti = tinst_new(k.mgr, tm, n, NULL);
+   ck_assert(rt_svsim_finish_now(k.mgr));
+
+   const uint32_t gclk = rt_svsim_net_id(&(ti->ctx), S5_CLK);
+   const uint32_t grst = rt_svsim_net_id(&(ti->ctx), S5_RST);
+   // 0 -> 1 -> x -> 1 -> z -> 0 -> x -> z -> 1
+   tk_stim(&k, 10, 1, ST_UPDATE, gclk, 1, 0);   // pos
+   tk_stim(&k, 20, 1, ST_UPDATE, gclk, 1, 1);   // neg
+   tk_stim(&k, 30, 1, ST_UPDATE, gclk, 1, 0);   // pos
+   tk_stim(&k, 40, 1, ST_UPDATE, gclk, 0, 1);   // neg
+   tk_stim(&k, 50, 1, ST_UPDATE, gclk, 0, 0);   // neg
+   tk_stim(&k, 60, 1, ST_UPDATE, gclk, 1, 1);   // pos
+   tk_stim(&k, 70, 1, ST_UPDATE, gclk, 0, 1);   // neither
+   tk_stim(&k, 80, 1, ST_UPDATE, gclk, 1, 0);   // pos
+   tk_stim(&k, 85, 1, ST_UPDATE, grst, 0, 0);   // async group
+   tk_stim(&k, 90, 1, ST_UPDATE, gclk, 0, 0);   // neg
+   tk_stim(&k, 95, 1, ST_UPDATE, grst, 1, 0);
+   tk_stim(&k, 100, 1, ST_UPDATE, gclk, 1, 0);  // pos, together with
+   tk_stim(&k, 100, 1, ST_UPDATE, grst, 0, 0);  // the reset edge
+   tk_run(&k, 200);
+
+   bool known;
+   ck_assert_int_eq(tk_value(&k, rt_svsim_net_id(&(ti->ctx), S5_P), &known),
+                    5);
+   ck_assert(known);
+   ck_assert_int_eq(tk_value(&k, rt_svsim_net_id(&(ti->ctx), S5_N), NULL), 4);
+   ck_assert_int_eq(tk_value(&k, rt_svsim_net_id(&(ti->ctx), S5_A), NULL),
+                    10);
+   // posedge clk: 10 30 60 80 100; negedge rst_n: 85 (100 is one sample)
+   ck_assert_int_eq(tk_value(&k, rt_svsim_net_id(&(ti->ctx), S5_R), NULL), 6);
+
+   tk_free(&k);
+   free(ti);
+   TFREE_MOD(tm);
+}
+END_TEST
+
+////////////////////////////////////////////////////////////////////////////////
+// Oscillation: delta cycle limit for a cycle of continuous assignments
+// across instances (passes) and of processes (delta cycles); a false
+// cycle at net granularity settles
+
+enum { S6_EN, S6_IN, S6_OUT, S6_NNETS };
+
+CONE_FN(s6_inv)   // out = en ? ~in : 0
+{
+   (void)mode;
+   uint64_t en, in;
+   const bool k = tget(tm, ctx, S6_EN, &en) & tget(tm, ctx, S6_IN, &in);
+   tset_val(tm, ctx, S6_OUT, en ? !in : 0, k);
+   return SVSIM_OK;
+}
+
+CONE_FN(s6_buf)   // out = in
+{
+   (void)mode;
+   tset(tm, ctx, S6_OUT, tn_a(tm, ctx, S6_IN)[0], tn_b(tm, ctx, S6_IN)[0]);
+   return SVSIM_OK;
+}
+
+static void s6_run(svsim_cone_kind_t kind, int stop, bool *hit,
+                   int64_t *when, int *delta)
+{
+   tkernel_t k;
+   tk_init(&k);
+   k.stop_delta = stop;
+
+   const int sen = fake_sig(1, 0, 0), sx = fake_sig(1, 0, 0),
+      sy = fake_sig(1, 0, 0);
+   // Instance 1: x = en ? ~y : 0; instance 2: y = x
+   const tnet_t n1[] = {
+      { "en", 1, SVSIM_NET_INPUT, false, sen },
+      { "in", 1, 0, true, sy },
+      { "out", 1, 0, false, sx },
+   };
+   const tnet_t n2[] = {
+      { "en", 1, SVSIM_NET_INPUT, true, sen },
+      { "in", 1, 0, true, sx },
+      { "out", 1, 0, false, sy },
+   };
+   const uint32_t flags = kind == SVSIM_CONE_COMB ? SVSIM_CF_RESET_RUN : 0;
+   const tcone_t c1[] = {
+      { kind, flags, { S6_EN, S6_IN }, 2, { S6_OUT }, 1, -1, s6_inv },
+   };
+   const tcone_t c2[] = {
+      { kind, flags, { S6_IN }, 1, { S6_OUT }, 1, -1, s6_buf },
+   };
+   tmod_t *m1 = tmod_new(k.mgr, "inv", n1, S6_NNETS, NULL, 0, c1, 1);
+   tmod_t *m2 = tmod_new(k.mgr, "buf", n2, S6_NNETS, NULL, 0, c2, 1);
+   tinst_t *i1 = tinst_new(k.mgr, m1, n1, NULL);
+   tinst_t *i2 = tinst_new(k.mgr, m2, n2, NULL);
+   ck_assert(rt_svsim_finish_now(k.mgr));
+
+   tk_stim(&k, 10, 1, ST_UPDATE, rt_svsim_net_id(&(i1->ctx), S6_EN), 1, 0);
+   tk_run(&k, 100);
+
+   *hit = k.limit_hit;
+   *when = k.limit_t;
+   *delta = k.delta;
+
+   tk_free(&k);
+   free(i1);
+   free(i2);
+   TFREE_MOD(m1);
+   TFREE_MOD(m2);
+}
+
+enum { S7_I, S7_V, S7_NNETS };
+
+CONE_FN(s7_lo)   // assign v[0] = i
+{
+   (void)mode;
+   uint64_t *a = tn_a(tm, ctx, S7_V), *b = tn_b(tm, ctx, S7_V);
+   tset(tm, ctx, S7_V, (a[0] & ~1) | (tn_a(tm, ctx, S7_I)[0] & 1),
+        (b[0] & ~1) | (tn_b(tm, ctx, S7_I)[0] & 1));
+   return SVSIM_OK;
+}
+
+CONE_FN(s7_hi)   // assign v[1] = v[0]
+{
+   (void)mode;
+   uint64_t *a = tn_a(tm, ctx, S7_V), *b = tn_b(tm, ctx, S7_V);
+   tset(tm, ctx, S7_V, (a[0] & 1) | ((a[0] & 1) << 1),
+        (b[0] & 1) | ((b[0] & 1) << 1));
+   return SVSIM_OK;
+}
+
+START_TEST(test_rt_oscillation)
+{
+   bool hit;
+   int64_t when;
+   int delta;
+
+   s6_run(SVSIM_CONE_ASSIGN, 100, &hit, &when, &delta);
+   ck_assert(hit);
+   ck_assert_int_eq(when, 10);
+   ck_assert_int_eq(delta, 100);
+
+   s6_run(SVSIM_CONE_COMB, 50, &hit, &when, &delta);
+   ck_assert(hit);
+   ck_assert_int_eq(when, 10);
+   ck_assert_int_eq(delta, 49);
+
+   // v[1] = v[0] reads the net it writes: a cycle at net granularity
+   // that settles after one more pass
+   tkernel_t k;
+   tk_init(&k);
+   k.stop_delta = 10;
+   const tnet_t n[] = {
+      { "i", 1, SVSIM_NET_INPUT, false, fake_sig(1, 0, 0) },
+      { "v", 2, SVSIM_NET_PUB, false, fake_sig(2, 0, 0) },
+   };
+   const tcone_t c[] = {
+      { SVSIM_CONE_ASSIGN, 0, { S7_V }, 1, { S7_V }, 1, -1, s7_hi },
+      { SVSIM_CONE_ASSIGN, 0, { S7_I, S7_V }, 2, { S7_V }, 1, -1, s7_lo },
+   };
+   tmod_t *tm = tmod_new(k.mgr, "m", n, S7_NNETS, NULL, 0, c, 2);
+   tinst_t *ti = tinst_new(k.mgr, tm, n, NULL);
+   ck_assert(rt_svsim_finish_now(k.mgr));
+   tk_stim(&k, 10, 1, ST_UPDATE, rt_svsim_net_id(&(ti->ctx), S7_I), 1, 0);
+   tk_run(&k, 100);
+   ck_assert(!k.limit_hit);
+   ck_assert_str_eq(tk_events(&k, rt_svsim_net_id(&(ti->ctx), S7_V)),
+                    "10+1=3");
+   tk_free(&k);
+   free(ti);
+   TFREE_MOD(tm);
+}
+END_TEST
+
+////////////////////////////////////////////////////////////////////////////////
+// Inputs written by a process (blocking) and in the NBA region (K0 n1)
+
+enum { S8_B, S8_F, S8_XB, S8_CB, S8_NNETS };
+
+CONE_FN(s8_xb)   // assign xb = b ^ f
+{
+   (void)mode;
+   uint64_t b, f;
+   const bool k = tget(tm, ctx, S8_B, &b) & tget(tm, ctx, S8_F, &f);
+   tset_val(tm, ctx, S8_XB, b ^ f, k);
+   return SVSIM_OK;
+}
+
+CONE_FN(s8_cb)   // always_comb cb = b + 1
+{
+   (void)mode;
+   uint64_t b;
+   const bool k = tget(tm, ctx, S8_B, &b);
+   tset_val(tm, ctx, S8_CB, b + 1, k);
+   return SVSIM_OK;
+}
+
+START_TEST(test_rt_ingress)
+{
+   tkernel_t k;
+   tk_init(&k);
+
+   const uint32_t pub = SVSIM_NET_PUB | SVSIM_NET_OUTPUT;
+   const tnet_t n[] = {
+      { "b", 8, SVSIM_NET_INPUT, false, fake_sig(8, 0, 0) },
+      { "f", 8, 0, false, fake_sig(8, 0, 0) },
+      { "xb", 8, pub, false, fake_sig(8, 0, 0) },
+      { "cb", 8, pub, false, fake_sig(8, 1, 0) },
+   };
+   const tcone_t c[] = {
+      { SVSIM_CONE_ASSIGN, 0, { S8_B, S8_F }, 2, { S8_XB }, 1, -1, s8_xb },
+      { SVSIM_CONE_COMB, SVSIM_CF_RESET_RUN, { S8_B }, 1, { S8_CB }, 1, -1,
+        s8_cb },
+   };
+   tmod_t *tm = tmod_new(k.mgr, "m", n, S8_NNETS, NULL, 0, c, 2);
+   tinst_t *ti = tinst_new(k.mgr, tm, n, NULL);
+   ck_assert(rt_svsim_finish_now(k.mgr));
+
+   const uint32_t gb = rt_svsim_net_id(&(ti->ctx), S8_B);
+   tk_stim(&k, 10, 0, ST_BLOCKING, gb, 1, 0);   // b = 1 at 10+0
+   tk_stim(&k, 20, 0, ST_NBA, gb, 2, 0);        // b <= 2 at 20+0
+   tk_run(&k, 100);
+
+   // Blocking write at T+0: assignment output at T+1 (with the input),
+   // the process output at T+2; NBA at T+0: T+1 and T+2 again, and the
+   // change in the NBA region asked the kernel for a delta cycle
+   ck_assert_str_eq(tk_events(&k, rt_svsim_net_id(&(ti->ctx), S8_XB)),
+                    "10+1=1 20+1=2");
+   ck_assert_str_eq(tk_events(&k, rt_svsim_net_id(&(ti->ctx), S8_CB)),
+                    "10+2=2 20+2=3");
+   ck_assert_int_eq(k.requests, 1);
+
+   tk_free(&k);
+   free(ti);
+   TFREE_MOD(tm);
+}
+END_TEST
+
+////////////////////////////////////////////////////////////////////////////////
+// Time zero (K0 rule 5): assignment outputs of initialised inputs are
+// events at 0+1, always_comb outputs computed at time zero are not, always
+// @* waits for a first event, a process behind an assignment output at 0+2
+
+enum { S9_A, S9_XA, S9_CA, S9_WA, S9_CR, S9_NNETS };
+
+CONE_FN(s9_xa) { (void)mode; uint64_t v; bool k = tget(tm, ctx, S9_A, &v);
+   tset_val(tm, ctx, S9_XA, v + 1, k); return SVSIM_OK; }
+CONE_FN(s9_ca) { (void)mode; uint64_t v; bool k = tget(tm, ctx, S9_A, &v);
+   tset_val(tm, ctx, S9_CA, v + 1, k); return SVSIM_OK; }
+CONE_FN(s9_wa) { (void)mode; uint64_t v; bool k = tget(tm, ctx, S9_A, &v);
+   tset_val(tm, ctx, S9_WA, v + 2, k); return SVSIM_OK; }
+CONE_FN(s9_cr) { (void)mode; uint64_t v; bool k = tget(tm, ctx, S9_XA, &v);
+   tset_val(tm, ctx, S9_CR, v + 1, k); return SVSIM_OK; }
+
+START_TEST(test_rt_time_zero)
+{
+   tkernel_t k;
+   tk_init(&k);
+
+   const uint32_t pub = SVSIM_NET_PUB | SVSIM_NET_OUTPUT;
+   const tnet_t n[] = {
+      { "a", 8, SVSIM_NET_INPUT, false, fake_sig(8, 0, 0) },
+      { "xa", 8, pub, false, SIG_X(8) },
+      { "ca", 8, pub, false, SIG_X(8) },
+      { "wa", 8, pub, false, SIG_X(8) },
+      { "cr", 8, pub, false, SIG_X(8) },
+   };
+   const tcone_t c[] = {
+      { SVSIM_CONE_ASSIGN, 0, { S9_A }, 1, { S9_XA }, 1, -1, s9_xa },
+      { SVSIM_CONE_COMB, SVSIM_CF_RESET_RUN, { S9_A }, 1, { S9_CA }, 1, -1,
+        s9_ca },
+      { SVSIM_CONE_COMB, SVSIM_CF_ARM_WAIT, { S9_A }, 1, { S9_WA }, 1, -1,
+        s9_wa },
+      { SVSIM_CONE_COMB, SVSIM_CF_RESET_RUN, { S9_XA }, 1, { S9_CR }, 1, -1,
+        s9_cr },
+   };
+   tmod_t *tm = tmod_new(k.mgr, "m", n, S9_NNETS, NULL, 0, c, 4);
+   tinst_t *ti = tinst_new(k.mgr, tm, n, NULL);
+   ck_assert(rt_svsim_finish_now(k.mgr));
+
+   tk_stim(&k, 10, 1, ST_UPDATE, rt_svsim_net_id(&(ti->ctx), S9_A), 5, 0);
+   tk_run(&k, 100);
+
+   ck_assert_str_eq(tk_events(&k, rt_svsim_net_id(&(ti->ctx), S9_XA)),
+                    "0+1=1 10+1=6");
+   ck_assert_str_eq(tk_events(&k, rt_svsim_net_id(&(ti->ctx), S9_CA)),
+                    "init=1 10+2=6");
+   ck_assert_str_eq(tk_events(&k, rt_svsim_net_id(&(ti->ctx), S9_WA)),
+                    "10+2=7");
+   ck_assert_str_eq(tk_events(&k, rt_svsim_net_id(&(ti->ctx), S9_CR)),
+                    "0+2=2 10+2=7");
+
+   tk_free(&k);
+   free(ti);
+   TFREE_MOD(tm);
+}
+END_TEST
+
+////////////////////////////////////////////////////////////////////////////////
+// A clock written twice by one process in one evaluation (a zero-width
+// pulse): each store is an edge, as for a kernel process waiting on it
+
+enum { S10_GO, S10_C, S10_CNT, S10_NNETS };
+
+CONE_FN(s10_pulse)   // always @(go) begin c = 1; c = 0; end
+{
+   (void)mode;
+   tset(tm, ctx, S10_C, 1, 0);
+   tset(tm, ctx, S10_C, 0, 0);
+   return SVSIM_OK;
+}
+
+CONE_FN(s10_cnt) { return s5_count(tm, ctx, mode, 0, S10_CNT); }
+
+START_TEST(test_rt_pulse)
+{
+   tkernel_t k;
+   tk_init(&k);
+
+   const tnet_t n[] = {
+      { "go", 1, SVSIM_NET_INPUT, false, fake_sig(1, 0, 0) },
+      { "c", 1, 0, false, fake_sig(1, 0, 0) },
+      { "cnt", 8, SVSIM_NET_PUB, false, fake_sig(8, 0, 0) },
+   };
+   const tedge_t e[] = { { S10_C, SVSIM_EDGE_POS, false } };
+   const tcone_t c[] = {
+      { SVSIM_CONE_COMB, SVSIM_CF_ARM_WAIT, { S10_GO }, 1, { S10_C }, 1, -1,
+        s10_pulse },
+      { SVSIM_CONE_FF, 0, { S10_CNT }, 1, { S10_CNT }, 1, 0, s10_cnt },
+   };
+   tmod_t *tm = tmod_new(k.mgr, "m", n, S10_NNETS, e, 1, c, 2);
+   tinst_t *ti = tinst_new(k.mgr, tm, n, NULL);
+   ck_assert(rt_svsim_finish_now(k.mgr));
+
+   const uint32_t ggo = rt_svsim_net_id(&(ti->ctx), S10_GO);
+   tk_stim(&k, 10, 1, ST_UPDATE, ggo, 1, 0);
+   tk_stim(&k, 20, 1, ST_UPDATE, ggo, 0, 0);
+   tk_run(&k, 100);
+
+   // The process runs at T+1, the FF samples at T+2, commits after it
+   ck_assert_str_eq(tk_events(&k, rt_svsim_net_id(&(ti->ctx), S10_CNT)),
+                    "10+3=1 20+3=2");
+
+   tk_free(&k);
+   free(ti);
+   TFREE_MOD(tm);
+}
+END_TEST
+
+////////////////////////////////////////////////////////////////////////////////
+// Wide nets: a 72-bit port whose actual is a kernel net (storage outside
+// any instance block), copied by a continuous assignment
+
+enum { S11_X, S11_Y, S11_NNETS };
+
+CONE_FN(s11_copy)
+{
+   (void)mode;
+   const uint64_t *xa = tn_a(tm, ctx, S11_X), *xb = tn_b(tm, ctx, S11_X);
+   uint64_t *ya = tn_a(tm, ctx, S11_Y), *yb = tn_b(tm, ctx, S11_Y);
+   if (ya[0] != xa[0] || ya[1] != xa[1] || yb[0] != xb[0] || yb[1] != xb[1]) {
+      ya[0] = xa[0];
+      ya[1] = xa[1];
+      yb[0] = xb[0];
+      yb[1] = xb[1];
+      rt_svsim_mark(ctx, S11_Y);
+   }
+   return SVSIM_OK;
+}
+
+START_TEST(test_rt_wide)
+{
+   tkernel_t k;
+   tk_init(&k);
+
+   const tnet_t n[] = {
+      { "x", 72, SVSIM_NET_INPUT, true, fake_sig(72, 0, 0) },
+      { "y", 72, 0, false, -1 },
+   };
+   const tcone_t c[] = {
+      { SVSIM_CONE_ASSIGN, 0, { S11_X }, 1, { S11_Y }, 1, -1, s11_copy },
+   };
+   tmod_t *tm = tmod_new(k.mgr, "m", n, S11_NNETS, NULL, 0, c, 1);
+   tinst_t *ti = tinst_new(k.mgr, tm, n, NULL);
+   ck_assert(rt_svsim_finish_now(k.mgr));
+
+   rt_svsim_stats_t st;
+   rt_svsim_get_stats(k.mgr, &st);
+   ck_assert_int_eq(st.nnets, 2);
+   ck_assert_int_eq(st.arena_words, 2 + 2);   // y in the block, then x
+   ck_assert_ptr_eq(ti->slots[0], ti->ctx.a_base + 2);
+
+   tk_reset(&k);
+   const uint32_t gx = rt_svsim_net_id(&(ti->ctx), S11_X);
+   const uint32_t gy = rt_svsim_net_id(&(ti->ctx), S11_Y);
+   ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_UPDATE));
+   ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_PROCESS));
+
+   // Bits above the width are dropped on ingress
+   const uint64_t a[2] = { 0x0123456789abcdefull, 0xffffffffffffff5aull };
+   const uint64_t b[2] = { 0x10, 0 };
+   rt_svsim_ingress(k.mgr, gx, a, b, false);
+   ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_UPDATE));
+   uint64_t ya[2], yb[2];
+   rt_svsim_net_value(k.mgr, gy, ya, yb);
+   ck_assert_uint_eq(ya[0], a[0]);
+   ck_assert_uint_eq(ya[1], 0x5a);
+   ck_assert_uint_eq(yb[0], 0x10);
+   ck_assert_uint_eq(yb[1], 0);
+   ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_PROCESS));
+   ck_assert(!rt_svsim_has_dirty(k.mgr));
+
+   tk_free(&k);
+   free(ti);
+   TFREE_MOD(tm);
+}
+END_TEST
+
+////////////////////////////////////////////////////////////////////////////////
+// A large synthetic graph: chains of continuous assignments through the
+// ports of many instances.  Checks levelization and settling at scale;
+// with NVC_SVSIM_BENCH=<instances>,<cones>,<rounds> it prints the
+// registration time and the dispatch cost per cone visit.
+
+static int32_t bench_cone(void *aux, svsim_inst_ctx_t *ctx, uint32_t local,
+                          uint32_t mode)
+{
+   (void)mode;
+   if (aux == (void *)2)
+      return SVSIM_OK;   // Dispatch cost only
+   // Net 0 is the input port, net c + 1 (block word c) the output of cone
+   // c; its input is the output of cone c - 1 (chain) or the port (star)
+   const uint64_t *in = (local == 0 || aux != NULL)
+      ? ctx->slots[0] : ctx->a_base + local - 1;
+   uint64_t *out = ctx->a_base + local;
+   const uint64_t v = (in[0] + 1) & 0xff;
+   if (*out != v) {
+      *out = v;
+      *(uint64_t *)((char *)out + ctx->plane_delta) = 0;
+      x_svsim_mark(ctx, local + 1);
+   }
+   return SVSIM_OK;
+}
+
+START_TEST(test_rt_scale)
+{
+   unsigned ninst = 200, ncones = 50, rounds = 4, star = 0;
+   const char *env = getenv("NVC_SVSIM_BENCH");
+   if (env != NULL)
+      sscanf(env, "%u,%u,%u,%u", &ninst, &ncones, &rounds, &star);
+
+   tkernel_t k;
+   tk_init(&k);
+
+   const uint64_t t0 = get_timestamp_ns();
+
+   svsim_desc_builder_t *b = svsim_desc_builder_new("stage");
+   svsim_desc_add_port_net(b, "in", 8, 1, SVSIM_NET_INPUT, 0);
+   for (unsigned c = 0; c < ncones; c++)
+      svsim_desc_add_net(b, NULL, 8, 1, 0, SVSIM_NONE);
+   for (unsigned c = 0; c < ncones; c++) {
+      const uint32_t r = star ? 0 : c, w = c + 1;
+      svsim_desc_add_cone(b, SVSIM_CONE_ASSIGN, 0, 0, c, &r, 1, &w, 1,
+                          SVSIM_NONE, c);
+   }
+   size_t size;
+   void *blob = svsim_desc_finish(b, &size);
+   svsim_desc_builder_free(b);
+
+   rt_svsim_module_t *mod = rt_svsim_add_module(k.mgr, blob, size);
+   rt_svsim_module_set_chunk(mod, 0, bench_cone,
+                             star == 2 ? (void *)2 : star ? mod : NULL);
+
+   // Kernel signals only for the connections; registered last to first
+   // so that the level order differs from the registration order
+   rt_signal_t **conn = xcalloc_array(ninst + 1, sizeof(rt_signal_t *));
+   for (unsigned i = 0; i <= ninst; i++) {
+      conn[i] = xcalloc(sizeof(rt_signal_t) + 32);
+      conn[i]->bit_width = 8;
+      conn[i]->shared.flags = SIG_F_PACKED4;
+      conn[i]->shared.size = 16;
+   }
+
+   svsim_inst_ctx_t *ctx = xcalloc_array(ninst, sizeof(svsim_inst_ctx_t));
+   uint64_t **slots = xcalloc_array(ninst, sizeof(uint64_t *));
+   sig_shared_t **sigs = xcalloc_array(ncones + 1, sizeof(sig_shared_t *));
+   for (unsigned j = 0; j < ninst; j++) {
+      const unsigned i = ninst - 1 - j;
+      sigs[0] = &(conn[i]->shared);
+      sigs[ncones] = &(conn[i + 1]->shared);
+      rt_svsim_add_instance(k.mgr, mod, &(ctx[i]), sigs, NULL, &(slots[i]));
+   }
+
+   ck_assert(rt_svsim_finish_now(k.mgr));
+   const uint64_t t1 = get_timestamp_ns();
+
+   rt_svsim_stats_t st;
+   rt_svsim_get_stats(k.mgr, &st);
+   ck_assert_int_eq(st.ncones, ninst * ncones);
+   ck_assert_int_eq(st.nnets, ninst * ncones + 1);
+
+   // Level order follows the chain
+   if (!star && ninst > 1)
+      ck_assert_int_lt(rt_svsim_cone_rank(k.mgr, &(ctx[0]), ncones - 1),
+                       rt_svsim_cone_rank(k.mgr, &(ctx[1]), 0));
+
+   tk_reset(&k);
+   ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_UPDATE));
+   ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_PROCESS));
+
+   const uint32_t gin = rt_svsim_net_id(&(ctx[0]), 0);
+   const uint32_t gout = rt_svsim_net_id(&(ctx[ninst - 1]), ncones);
+   rt_svsim_get_stats(k.mgr, &st);
+   const uint64_t v0 = st.visits;
+   const uint64_t t2 = get_timestamp_ns();
+   for (unsigned r = 0; r < rounds; r++) {
+      const uint64_t a = r + 1, zero = 0;
+      rt_svsim_ingress(k.mgr, gin, &a, &zero, false);
+      ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_UPDATE));
+      ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_PROCESS));
+   }
+   const uint64_t t3 = get_timestamp_ns();
+   rt_svsim_get_stats(k.mgr, &st);
+
+   bool known = true;
+   if (star == 2)
+      ck_assert_int_eq(st.visits - v0, (uint64_t)rounds * ncones);
+   else {
+      ck_assert_int_eq(st.visits - v0, (uint64_t)rounds * ninst * ncones);
+      ck_assert_int_eq(tk_value(&k, gout, &known),
+                       (rounds + ninst * (star ? 1 : ncones)) & 0xff);
+   }
+   ck_assert(known);
+
+   if (env != NULL)
+      printf("svsim bench: %u instances x %u cones: registration + build "
+             "%.3f s, %"PRIu64" visits, %.2f ns per visit\n", ninst, ncones,
+             (t1 - t0) / 1e9, st.visits - v0,
+             (double)(t3 - t2) / (double)(st.visits - v0));
+
+   tk_free(&k);
+   for (unsigned i = 0; i <= ninst; i++)
+      free(conn[i]);
+   free(conn);
+   free(ctx);
+   free(slots);
+   free(sigs);
+   free(blob);
+}
+END_TEST
+
 Suite *get_svsim_tests(void)
 {
    Suite *s = suite_create("svsim");
@@ -223,6 +1639,17 @@ Suite *get_svsim_tests(void)
    tcase_add_test(tc, test_desc_reject);
    tcase_add_test(tc, test_design_fallback);
    tcase_add_test(tc, test_owns);
+   tcase_add_test(tc, test_rt_assign_chain);
+   tcase_add_test(tc, test_rt_comb_latency);
+   tcase_add_test(tc, test_rt_ff_delta);
+   tcase_add_test(tc, test_rt_divider);
+   tcase_add_test(tc, test_rt_x_edges);
+   tcase_add_test(tc, test_rt_oscillation);
+   tcase_add_test(tc, test_rt_ingress);
+   tcase_add_test(tc, test_rt_time_zero);
+   tcase_add_test(tc, test_rt_pulse);
+   tcase_add_test(tc, test_rt_wide);
+   tcase_add_test(tc, test_rt_scale);
    suite_add_tcase(s, tc);
 
    return s;

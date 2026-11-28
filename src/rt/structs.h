@@ -354,6 +354,7 @@ typedef struct _rt_watch {
    bool            inline_island_input;
    bool            inline_edge;
    bool            edge_seen;
+   bool            inline_svsim_input;
    rt_signal_t    *signals[];
 } rt_watch_t;
 

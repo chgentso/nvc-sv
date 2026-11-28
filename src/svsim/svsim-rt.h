@@ -25,12 +25,41 @@
 // a module descriptor.
 
 #include "prim.h"
+#include "diag.h"
 #include "rt/model.h"
 #include "rt/defs.h"
 #include "rt/structs.h"
 #include "svsim/svsim.h"
 
 typedef struct _rt_svsim_mgr rt_svsim_mgr_t;
+typedef struct _rt_svsim_module rt_svsim_module_t;
+
+// A chunk function as the runtime calls it: generated code is reached
+// through a trampoline that passes `aux` (e.g. the JIT function), test
+// code directly.  Returns an svsim_result_t.
+typedef int32_t (*svsim_chunk_fn_t)(void *aux, svsim_inst_ctx_t *ctx,
+                                    uint32_t local, uint32_t mode);
+
+// What svsim needs from the kernel.  NULL ops in rt_svsim_mgr_new select
+// the model.c implementation; unit tests provide their own.
+typedef struct {
+   // Deposit the current value of global net `net` on its kernel signal
+   void (*publish)(void *arg, rt_svsim_mgr_t *mgr, uint32_t net);
+   // Ask for another delta cycle (a change in the NBA region)
+   void (*request_delta)(void *arg);
+   // A latency-0 settle made `passes` passes over a cycle: true if that
+   // reaches the delta cycle limit (the kernel has reported it)
+   bool (*iteration_limit)(void *arg, rt_svsim_mgr_t *mgr, unsigned passes);
+} svsim_kernel_ops_t;
+
+typedef struct {
+   uint32_t nnets;
+   uint32_t ncones;
+   uint32_t ncomb;
+   uint32_t ngroups;
+   uint32_t arena_words;
+   uint64_t visits;
+} rt_svsim_stats_t;
 
 // Kernel slots of a delta cycle (model_cycle_body)
 typedef enum {
@@ -50,7 +79,43 @@ static inline bool rt_svsim_owns(const rt_signal_t *s)
 
 // Model (model.c)
 rt_svsim_mgr_t **rt_svsim_model_ref(rt_model_t *m);
+bool model_svsim_iteration_limit(rt_model_t *m, unsigned passes);
+void watch_set_inline_svsim(rt_watch_t *w, bool enable);
+
+// Manager and registration (svsim-rt.c)
+rt_svsim_mgr_t *rt_svsim_mgr_new(rt_model_t *m, const svsim_kernel_ops_t *ops,
+                                 void *ops_arg);
 void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr);
+rt_svsim_module_t *rt_svsim_add_module(rt_svsim_mgr_t *mgr, const void *blob,
+                                       size_t size);
+void rt_svsim_module_set_chunk(rt_svsim_module_t *mod, uint32_t chunk,
+                               svsim_chunk_fn_t fn, void *aux);
+const svsim_desc_t *rt_svsim_module_desc(rt_svsim_module_t *mod);
+void rt_svsim_add_instance(rt_svsim_mgr_t *mgr, rt_svsim_module_t *mod,
+                           svsim_inst_ctx_t *ctx, sig_shared_t **sigs,
+                           const int32_t *sig_offsets, uint64_t **port_slots);
+bool rt_svsim_finish_now(rt_svsim_mgr_t *mgr);
+
+// Mark exit (same as x_svsim_mark, for C cones)
+void rt_svsim_mark(svsim_inst_ctx_t *ctx, uint32_t local);
+
+// Ingress: the kernel changed the value of global net g (a and b hold
+// nwords * nelems words).  `blocking` is true outside the update phase
+// (a process or the NBA region wrote the input).
+void rt_svsim_ingress(rt_svsim_mgr_t *mgr, uint32_t g, const uint64_t *a,
+                      const uint64_t *b, bool blocking);
+void rt_svsim_input_watch(rt_model_t *m, rt_watch_t *w);
+
+// Delta cycle limit: hints naming the active cones
+void rt_svsim_limit_hints(rt_svsim_mgr_t *mgr, diag_t *d);
+
+// Introspection
+uint32_t rt_svsim_net_id(svsim_inst_ctx_t *ctx, uint32_t local);
+void rt_svsim_net_value(rt_svsim_mgr_t *mgr, uint32_t g, uint64_t *a,
+                        uint64_t *b);
+uint32_t rt_svsim_cone_rank(rt_svsim_mgr_t *mgr, svsim_inst_ctx_t *ctx,
+                            uint32_t local_cone);
+void rt_svsim_get_stats(rt_svsim_mgr_t *mgr, rt_svsim_stats_t *st);
 
 // Time zero (model.c reset_scope/reset loop)
 void rt_svsim_reset(rt_model_t *m, rt_svsim_mgr_t *mgr);
