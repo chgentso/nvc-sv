@@ -55,6 +55,7 @@ RULE_LAST = "x-sv-monitor-last-per-time"
 RULE_2STATE = "x-sv-2state-mask"
 RULE_CLEAN_FROM = "x-sv-after-reset"
 RULE_ORDER_TIME = "B-sv-order-within-time"
+RULE_SV_DELTA = "B-sv-delta"
 
 UNIT_FS = {"fs": 1, "ps": 10**3, "ns": 10**6, "us": 10**9, "ms": 10**12,
            "sec": 10**15, "s": 10**15}
@@ -212,11 +213,17 @@ def is_ieee_warning(it):
         bool(IEEE_WARN.search(it.msg.split("\n")[0]))
 
 
-def compare_reports(res_a, res_b, stable=False, ieee=False):
+def compare_reports(res_a, res_b, stable=False, ieee=False, nodelta=False):
     """L1 report text of config a against reference b.  The IEEE package
-    warnings are left out here; ieee=True compares only those."""
+    warnings are left out here; ieee=True compares only those.  nodelta:
+    the delta of every record is ignored (SV, rule B-sv-delta)."""
     a = parse_nvc(res_a.text, drop_process=True)
     b = parse_nvc(res_b.text, drop_process=True)
+    if nodelta:
+        a = [Rec(x.sev, x.time, 0, x.msg) if isinstance(x, Rec) else x
+             for x in a]
+        b = [Rec(x.sev, x.time, 0, x.msg) if isinstance(x, Rec) else x
+             for x in b]
     a = [x for x in a if is_ieee_warning(x) == ieee]
     b = [x for x in b if is_ieee_warning(x) == ieee]
     rules = [RULE_PROC, RULE_IEEE]
@@ -481,7 +488,20 @@ def _nvc_pair(v, ref, res, levels, stable, meta=None):
         found = False
         for ieee in (False, True):
             d = compare_reports(res, ref, stable, ieee)
-            if d and (meta or {}).get("lang") == "sv" and not ieee:
+            if d and d.kind == "delta-shift" and \
+               (meta or {}).get("lang") == "sv":
+                # SV islands evaluate a time step in fewer deltas: the delta
+                # of a report (deferred unique/priority violations,
+                # $finish) is not an LRM value
+                d2 = compare_reports(res, ref, stable, ieee, nodelta=True)
+                if d2 is None:
+                    d.kind = "delta-within-time"
+                    d.rules.append(RULE_SV_DELTA)
+                else:
+                    d = d2
+                    d.rules.append(RULE_SV_DELTA)
+            if d and (meta or {}).get("lang") == "sv" and not ieee and \
+               "within-time" not in d.kind:
                 k = sv_within_time(res, ref)
                 if k:
                     d.kind = k

@@ -184,5 +184,34 @@ class TestCheckSv(unittest.TestCase):
                                 for e in svir.errors(bad)))
 
 
+class TestReduceHelpers(unittest.TestCase):
+    def test_paths_and_prune(self):
+        from hdlfuzz import reduce_sv
+        c = gen_sv.generate(17, "hier")
+        paths = list(reduce_sv._expr_paths(c))
+        self.assertTrue(paths)
+        p = paths[0]
+        e = reduce_sv._get(c, p)
+        reduce_sv._set(c, p, svir.SConst(e.t, "0" * e.t.w))
+        self.assertIsInstance(reduce_sv._get(c, p), svir.SConst)
+        self.assertTrue(list(reduce_sv._stmt_list_paths(c)))
+        top = next(m for m in c.design.modules if m.name == "m0")
+        top.items = [it for it in top.items
+                     if not isinstance(it, svir.SInst)]
+        reduce_sv._prune_modules(c)
+        self.assertEqual([m.name for m in c.design.modules], ["m0"])
+
+    def test_target_keys(self):
+        from hdlfuzz import compare, reduce_sv
+        v = compare.Verdict()
+        v.diffs.append(compare.Difference("L1", "report", "default", "ref",
+                                          "glitch-within-time", "x"))
+        self.assertEqual(reduce_sv.target_keys(v), set())
+        v.diffs.append(compare.Difference("L1", "vcd", "nofast", "ref",
+                                          "value", "vec/later"))
+        self.assertEqual(reduce_sv.target_keys(v),
+                         {("l1-vcd", "islands-vs-ref", "value")})
+
+
 if __name__ == "__main__":
     unittest.main()

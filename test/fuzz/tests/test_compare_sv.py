@@ -138,6 +138,21 @@ class TestWithinTime(unittest.TestCase):
                          ["l1-report/islands-vs-ref/order-within-time/"
                           "plain:fz m #"])
 
+    def test_report_delta(self):
+        w = "** Warning: 85ns+%d: unique case violation: no item\n"
+        a = REF + w % 1
+        b = REF + w % 3
+        v = compare.compare_case({"ref": rr("ref", b),
+                                  "default": rr("default", a)},
+                                 meta={"lang": "sv"})
+        self.assertEqual(v.signatures(True)[0].split("/")[2],
+                         "delta-within-time")
+        c = REF + w.replace("85ns", "90ns") % 1
+        v = compare.compare_case({"ref": rr("ref", b),
+                                  "default": rr("default", c)},
+                                 meta={"lang": "sv"})
+        self.assertEqual(v.signatures(True)[0].split("/")[2], "time-shift")
+
 
 VCD_NVC = """\
 $date x $end

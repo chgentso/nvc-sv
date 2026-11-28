@@ -243,6 +243,15 @@ def cmd_probe(args):
     return 0
 
 
+def cmd_reduce(args):
+    from . import reduce_sv
+    work = os.path.abspath(args.work)
+    tools = make_tools(args, os.path.join(work, "cache"))
+    reduce_sv.reduce_case(tools, args.case, args.a, args.b,
+                          os.path.abspath(args.out), work, args.budget)
+    return 0
+
+
 def register(sub):
     """Add the runner subcommands to an argparse subparsers object (used by
     hdlfuzz.__main__: `runcli.register(sub)`)."""
@@ -283,6 +292,17 @@ def register(sub):
                    "the first --times entry and show differing "
                    "subexpressions")
     p.set_defaults(fn=cmd_probe)
+
+    p = sub.add_parser("reduce", help="SV: shrink a case while configs a "
+                       "and b still differ the same way")
+    add_common(p)
+    p.add_argument("case")
+    p.add_argument("--work", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--a", default="ref")
+    p.add_argument("--b", default="default")
+    p.add_argument("--budget", type=int, default=600, help="seconds")
+    p.set_defaults(fn=cmd_reduce)
 
     p = sub.add_parser("buckets", help="summarise cases.jsonl of a campaign")
     p.add_argument("out")
