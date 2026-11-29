@@ -11770,6 +11770,11 @@ static mir_value_t vlog_lower_with_context(vlog_gen_t *g, vlog_node_t v,
             mir_value_t value = vlog_lower_rvalue_select(g, v);
             return vlog_widen_vector(g, value, context);
          }
+         else if (vlog_is_fixed_unpacked(decl) && vlog_size(decl) > 1) {
+            // All the elements of an unpacked array as for a simple name
+            mir_value_t value = vlog_lower_rvalue_select(g, v);
+            return vlog_widen_vector(g, value, context);
+         }
 
          vlog_node_t dtype = (vlog_kind(decl) == V_LOCAL_DECL
                               && (vlog_flags(decl) & VLOG_F_FORWARD))
