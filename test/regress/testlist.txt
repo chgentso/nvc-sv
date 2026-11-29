@@ -3591,3 +3591,4 @@ svsim_md2       shell
 svsim_run1      shell
 svsim_mark1     shell
 vlog_wide_inline2 verilog,gold
+vlog_wide_inline3 verilog,gold
