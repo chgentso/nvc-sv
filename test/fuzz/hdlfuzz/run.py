@@ -79,6 +79,10 @@ class Config:
     waves: bool = True
     needs: Tuple[str, ...] = ()           # capabilities the build must have
     probe: bool = False                   # run with the late-observer plug-in
+    byname: bool = False                  # probe resolves signals by name late
+    # access setting (--access / --access-file) of the run: "", "auto",
+    # "full" or "file"; "{access_file}" in run_args is the case's file
+    access: str = ""
 
     def elab_key(self):
         return (self.tool, self.elab_args, self.elab_env)
@@ -127,6 +131,54 @@ CONFIGS: Dict[str, Config] = {c.name: c for c in (
            needs=("probe",), probe=True),
     Config("pnofast", run_args=("--no-island-fast",), waves=False,
            needs=("no_island_fast", "probe"), probe=True),
+    # Reduced visibility (--access, --access-file; skipped with a note while
+    # the build lacks them).  "full" is today's behaviour, "auto" the
+    # reduced default, "file" adds the random access file of the case.  The
+    # access option goes on the run step; svsim_* also select the fast SV
+    # engine at elaboration.  Results must equal "ref" whatever the setting.
+    Config("acc_auto", run_args=("--access=auto",), needs=("access",),
+           access="auto"),
+    Config("acc_full", run_args=("--access=full",), needs=("access",),
+           access="full"),
+    Config("acc_file", run_args=("--access-file={access_file}",),
+           needs=("access_file",), access="file"),
+    Config("svsim_auto", elab_args=("--sv-engine=fast",),
+           run_args=("--access=auto",), needs=("sv_engine", "access"),
+           access="auto"),
+    Config("svsim_full", elab_args=("--sv-engine=fast",),
+           run_args=("--access=full",), needs=("sv_engine", "access"),
+           access="full"),
+    Config("svsim_file", elab_args=("--sv-engine=fast",),
+           run_args=("--access-file={access_file}",),
+           needs=("sv_engine", "access_file"), access="file"),
+    # Late requests by name under every access setting.  The reference is
+    # "paref" (islands off, no access option); a signal the simulator reports
+    # as not visible is accepted, a different value is not.
+    Config("paref", elab_args=("--rtl-islands=off",), waves=False,
+           needs=("rtl_islands", "probe"), probe=True, byname=True),
+    Config("padefault", waves=False, needs=("probe",), probe=True,
+           byname=True),
+    Config("paauto", run_args=("--access=auto",), waves=False,
+           needs=("probe", "access"), probe=True, byname=True,
+           access="auto"),
+    Config("pafull", run_args=("--access=full",), waves=False,
+           needs=("probe", "access"), probe=True, byname=True,
+           access="full"),
+    Config("pafile", run_args=("--access-file={access_file}",), waves=False,
+           needs=("probe", "access_file"), probe=True, byname=True,
+           access="file"),
+    Config("pasvauto", elab_args=("--sv-engine=fast",),
+           run_args=("--access=auto",), waves=False,
+           needs=("probe", "sv_engine", "access"), probe=True, byname=True,
+           access="auto"),
+    Config("pasvfull", elab_args=("--sv-engine=fast",),
+           run_args=("--access=full",), waves=False,
+           needs=("probe", "sv_engine", "access"), probe=True, byname=True,
+           access="full"),
+    Config("pasvfile", elab_args=("--sv-engine=fast",),
+           run_args=("--access-file={access_file}",), waves=False,
+           needs=("probe", "sv_engine", "access_file"), probe=True,
+           byname=True, access="file"),
 )}
 DEFAULT_CONFIGS = ("ref", "default", "nospec", "nofast", "spec", "specA",
                    "ghdl")
@@ -139,14 +191,23 @@ def default_configs(lang):
     return DEFAULT_CONFIGS_SV if lang == "sv" else DEFAULT_CONFIGS
 PROBE_REF = "pref"
 PROBE_CONFIGS = ("pref", "pdefault", "pnospec", "pnofast")
+# reduced visibility groups: "vis" (results equal to ref) and "pvis" (late
+# requests by name: a value equal to the reference's, or "not visible")
+VIS_CONFIGS = ("acc_auto", "acc_full", "acc_file", "svsim_auto", "svsim_full",
+               "svsim_file")
+PROBE_ACCESS_REF = "paref"
+PROBE_ACCESS_CONFIGS = ("paref", "padefault", "paauto", "pafull", "pafile",
+                        "pasvauto", "pasvfull", "pasvfile")
+GROUPS = {"probe": PROBE_CONFIGS, "vis": VIS_CONFIGS,
+          "pvis": PROBE_ACCESS_CONFIGS}
 
 
 def expand_configs(names):
-    """Configuration names with the group name "probe" replaced by the probe
-    configurations."""
+    """Configuration names with the group names "probe", "vis" and "pvis"
+    replaced by their configurations."""
     out = []
     for n in names:
-        out.extend(PROBE_CONFIGS if n == "probe" else (n,))
+        out.extend(GROUPS.get(n, (n,)))
     return out
 
 
@@ -177,6 +238,15 @@ def probe_env(case):
         "NVC_PROBE_DRIVE": os.environ.get("HDLFUZZ_PROBE_DRIVE", "0"),
         "NVC_PROBE_STRICT": os.environ.get("HDLFUZZ_PROBE_STRICT", "0"),
     }
+
+
+def case_access_file(case):
+    """Path of the access file of a case, or None."""
+    name = case.meta.get("access_file")
+    if not name:
+        return None
+    path = os.path.join(case.dir, name)
+    return path if os.path.exists(path) else None
 
 
 @dataclass
@@ -296,6 +366,8 @@ def probe_build(build: Build, tools_env=None):
                   "rtl_islands": "--rtl-islands" in text,
                   "no_island_fast": "--no-island-fast" in text,
                   "sv_engine": "--sv-engine" in text,
+                  "access": re.search(r'--access(?![-\w])', text) is not None,
+                  "access_file": "--access-file" in text,
                   "probe": any(os.path.exists(os.path.join(build.lib, n + e))
                                for n in ("vhpi_test", "vpi_test")
                                for e in (".so", ".dll", ".dylib"))}
@@ -349,7 +421,15 @@ def run_nvc(tools: Tools, case, cfg: Config, workdir, elab_done: dict,
         return res
     res.elab_text = text
     wave = os.path.join(workdir, "wave_%s.vcd" % cfg.name)
-    cmd = _nvc_base(tools, case, edir) + ["-r"] + list(cfg.run_args) + \
+    run_args = list(cfg.run_args)
+    if any("{access_file}" in a for a in run_args):
+        af = case_access_file(case)
+        if af is None:
+            res.available, res.outcome = False, "unsupported"
+            res.text = "case has no access file"
+            return res
+        run_args = [a.replace("{access_file}", af) for a in run_args]
+    cmd = _nvc_base(tools, case, edir) + ["-r"] + run_args + \
         list(tools.nvc_run_args)
     env = dict(base_env)
     env.update(dict(cfg.run_env))
@@ -361,6 +441,8 @@ def run_nvc(tools: Tools, case, cfg: Config, workdir, elab_done: dict,
             return res
         cmd.append("--load=" + plugin)
         env.update(probe_env(case))
+        if cfg.byname:
+            env["NVC_PROBE_BYNAME"] = "1"
     cmd += ["--stop-time=" + case.stop_time, "--stop-delta=%d" % STOP_DELTA]
     if waves:
         cmd += ["--wave=" + wave, "--format=vcd", "--dump-arrays"]

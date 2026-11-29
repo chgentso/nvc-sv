@@ -34,6 +34,17 @@
 //                         cycle, and keep the order of the callbacks
 //                         (default: plain lines on the standard output, the
 //                         callbacks of a time step logged sorted)
+//   NVC_PROBE_BYNAME=1    resolve the signal of every action again with
+//                         vhpi_handle_by_name at the time of the action
+//                         (an application that asks for signals by name,
+//                         late); a script may then name signals the
+//                         discovery did not list
+//
+// A request on a signal the simulator does not keep visible fails with an
+// error whose text contains "not visible".  The probe logs that as the
+// value "<hidden>" (get, scan, final) or as "hidden" (cbreg, put, force and
+// release): a comparison accepts a hidden signal where the reference run has
+// a value, but never a different value.
 
 #include "vhpi_user.h"
 
@@ -82,6 +93,7 @@ static uint64_t     rng_state;
 static uint64_t digest = UINT64_C(0xcbf29ce484222325);
 static unsigned log_lines;
 static bool     strict;     // NVC_PROBE_STRICT=1
+static bool     byname;     // NVC_PROBE_BYNAME=1
 
 #define CB_MAX 8192
 
@@ -194,6 +206,23 @@ static const char *fmt_time(uint64_t fs)
    return b;
 }
 
+#define HIDDEN "<hidden>"
+
+// True if the last VHPI call failed because the signal is not visible
+static bool vhpi_hidden(void)
+{
+   vhpiErrorInfoT info;
+   if (vhpi_check_error(&info) == 0 || info.message == NULL)
+      return false;
+   return strstr(info.message, "not visible") != NULL;
+}
+
+// "ok", "fail" or "hidden" for the result of a call that returns a status
+static const char *status(bool ok)
+{
+   return ok ? "ok" : vhpi_hidden() ? "hidden" : "fail";
+}
+
 // The value as text; the format is the one the object has by default
 // and std_logic and bit values come as the string of their literals
 static const char *get_text(vhpiHandleT h, sig_class_t *cls_out)
@@ -208,7 +237,7 @@ static const char *get_text(vhpiHandleT h, sig_class_t *cls_out)
    };
 
    if (vhpi_get_value(h, &v) != 0)
-      return "(error)";
+      return vhpi_hidden() ? HIDDEN : "(error)";
 
    switch (v.format) {
    case vhpiLogicVal:
@@ -479,7 +508,7 @@ static void add_cb(probe_sig_t *s)
    };
    s->cb = vhpi_register_cb(&cbd, vhpiReturnCb);
    plog("P %s cbreg %s %s", fmt_time(now_fs()), s->name,
-        s->cb != NULL ? "ok" : "fail");
+        status(s->cb != NULL));
 }
 
 static void del_cb(probe_sig_t *s)
@@ -498,7 +527,22 @@ static void run_action(const action_t *a)
    probe_sig_t *s = NULL;
    if (a->kind != A_SCAN && a->kind != A_END && a->kind != A_CBALL
        && a->kind != A_UNCBALL) {
-      const int idx = a->sig >= 0 ? a->sig : find_sig(a->name ?: "");
+      int idx = a->sig >= 0 ? a->sig : find_sig(a->name ?: "");
+      if (byname) {
+         // Ask for the signal by name now, as a late client does
+         char *name = strdup(idx >= 0 ? sigs[idx].name : a->name ?: "");
+         vhpiHandleT h = *name
+            ? vhpi_handle_by_name(name, NULL) : NULL;
+         if (h != NULL && idx < 0) {
+            add_sig(h);
+            idx = find_sig(name);
+         }
+         else if (h != NULL)
+            sigs[idx].handle = h;
+         else
+            idx = -1;
+         free(name);
+      }
       if (idx < 0) {
          plog("P %s nosig %s", fmt_time(t), a->name ?: "?");
          return;
@@ -547,7 +591,7 @@ static void run_action(const action_t *a)
                        a->kind == A_PUT ? vhpiDepositPropagate
                        : vhpiForcePropagate);
       plog("P %s %s %s %s", fmt_time(t), op, s->name,
-                  ok ? "ok" : "error");
+                  ok ? "ok" : vhpi_hidden() ? "hidden" : "error");
       plog("P %s get %s %s", fmt_time(t), s->name,
                   get_text(s->handle, NULL));
       break;
@@ -612,6 +656,8 @@ static void on_start(const vhpiCbDataT *cb)
 
    const char *st = getenv("NVC_PROBE_STRICT");
    strict = st != NULL && atoi(st) != 0;
+   const char *bn = getenv("NVC_PROBE_BYNAME");
+   byname = bn != NULL && atoi(bn) != 0;
 
    const char *script = getenv("NVC_PROBE_SCRIPT");
    const char *seed = getenv("NVC_PROBE_SEED");

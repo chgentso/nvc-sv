@@ -33,6 +33,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
+from . import access as accessmod
 from . import vcd as vcdmod
 from .signatures import Difference, mask, mask_report, single_difference
 
@@ -61,6 +62,14 @@ RULE_SV_DELTA = "B-sv-delta"
 # reference run, which has the same late-observer plug-in
 PROBE_REF = "pref"
 PROBE_NAMES = frozenset(("pref", "pdefault", "pnospec", "pnofast"))
+# Probe configurations under reduced visibility (run.PROBE_ACCESS_CONFIGS):
+# late requests by name, compared with "paref" by access.compare_probe_access
+PROBE_ACCESS_REF = "paref"
+PROBE_ACCESS_NAMES = frozenset(("paref", "padefault", "paauto", "pafull",
+                                "pafile", "pasvauto", "pasvfull", "pasvfile"))
+PROBE_ACCESS_ACCESS = {"paauto": "auto", "pasvauto": "auto",
+                       "pafull": "full", "pasvfull": "full",
+                       "pafile": "file", "pasvfile": "file"}
 
 UNIT_FS = {"fs": 1, "ps": 10**3, "ns": 10**6, "us": 10**9, "ms": 10**12,
            "sec": 10**15, "s": 10**15}
@@ -448,7 +457,7 @@ def compare_case(results, ref="ref", levels=("L0", "L1", "L3"),
     meta = meta or {}
     v = Verdict()
     r = results.get(ref)
-    if r is None and not (PROBE_NAMES & set(results)):
+    if r is None and not ((PROBE_NAMES | PROBE_ACCESS_NAMES) & set(results)):
         v.notes.append("no reference result")
         return v
     # level 0 findings of single configs (class C: legal code must not
@@ -469,6 +478,12 @@ def compare_case(results, ref="ref", levels=("L0", "L1", "L3"),
                 _cross(v, r, res, levels)
             continue
         # a probe configuration has its own reference run (same plug-in)
+        if name in PROBE_ACCESS_NAMES:
+            paref = results.get(PROBE_ACCESS_REF)
+            if name != PROBE_ACCESS_REF and paref is not None and \
+               paref.available:
+                _probe_access_pair(v, paref, res, meta)
+            continue
         if name in PROBE_NAMES:
             pref = results.get(PROBE_REF)
             if name != PROBE_REF and pref is not None and pref.available:
@@ -541,6 +556,28 @@ def _nvc_pair(v, ref, res, levels, stable, meta=None):
                 v.diffs.append(d)
         elif res.config not in PROBE_NAMES:
             v.notes.append("%s: no waveform to compare" % res.config)
+
+
+def _probe_access_pair(v, ref, res, meta):
+    """Late requests by name: a value equal to the reference run's or the
+    not-visible error, hidden consistently (access.compare_probe_access)."""
+    if _bad(ref) or _bad(res):
+        return
+    if res.outcome != ref.outcome:
+        v.diffs.append(Difference(
+            "L0", "outcome", res.config, ref.config, "",
+            "%s-%s" % (res.outcome, ref.outcome),
+            "outcome %s vs ref %s" % (res.outcome, ref.outcome)))
+        return
+    meta = meta or {}
+    d = accessmod.compare_probe_access(
+        res.text, ref.text, res.config, ref.config,
+        PROBE_ACCESS_ACCESS.get(res.config, ""), meta.get("observed", ()),
+        accessmod.parse_specs(meta.get("access", ())))
+    if d:
+        v.diffs.append(d)
+    hid = accessmod.hidden_names(accessmod.parse_probe(res.text))
+    v.info["%s.hidden_names" % res.config] = len(hid)
 
 
 def _ended_early(a, b):

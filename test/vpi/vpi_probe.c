@@ -40,6 +40,17 @@
 //   NVC_PROBE_STRICT=1    also log the delta cycle and keep the order of the
 //                         callbacks (default: the callbacks of a time step
 //                         are logged sorted, without the delta cycle)
+//   NVC_PROBE_BYNAME=1    resolve the signal of every action again with
+//                         vpi_handle_by_name at the time of the action (an
+//                         application that asks for signals by name, late);
+//                         a script may then name signals the discovery did
+//                         not list
+//
+// A request on a signal the simulator does not keep visible fails with an
+// error whose text contains "not visible".  The probe logs that as the
+// value "<hidden>" (get, scan, final), as "hidden" (cbreg, put, force and
+// release) and registers no callback for it: a comparison accepts a hidden
+// signal where the reference run has a value, but never a different value.
 //
 // Every line of the log starts with "P " and the time (and delta cycle), and
 // the last line is "P digest <lines> <hash>" over all the others, so a
@@ -109,6 +120,7 @@ static uint64_t now(void)
 static uint64_t digest = UINT64_C(0xcbf29ce484222325);
 static unsigned log_lines;
 static bool     strict;     // NVC_PROBE_STRICT=1
+static bool     byname;     // NVC_PROBE_BYNAME=1
 
 #define CB_MAX 8192
 
@@ -193,10 +205,23 @@ static const char *stamp(void)
    return b;
 }
 
+#define HIDDEN "<hidden>"
+
+// True if the last VPI call failed because the signal is not visible
+static bool vpi_hidden(void)
+{
+   s_vpi_error_info info;
+   if (vpi_chk_error(&info) == 0 || info.message == NULL)
+      return false;
+   return strstr(info.message, "not visible") != NULL;
+}
+
 static const char *get_bin(vpiHandle h)
 {
    s_vpi_value v = { .format = vpiBinStrVal };
    vpi_get_value(h, &v);
+   if (v.value.str == NULL && vpi_hidden())
+      return HIDDEN;
    return v.value.str != NULL ? v.value.str : "(null)";
 }
 
@@ -204,6 +229,12 @@ static bool vpi_failed(void)
 {
    s_vpi_error_info info;
    return vpi_chk_error(&info) != 0;
+}
+
+// "ok", "fail" or "hidden" for the result of a call that returns a status
+static const char *status(bool ok)
+{
+   return ok ? "ok" : vpi_hidden() ? "hidden" : "fail";
 }
 
 static void add_sig(const char *name, vpiHandle h)
@@ -448,7 +479,7 @@ static void add_cb(probe_sig_t *s)
       .user_data = (PLI_BYTE8 *)s,
    };
    s->cb = vpi_register_cb(&cbd);
-   plog("P %s cbreg %s %s", stamp(), s->name, s->cb != NULL ? "ok" : "fail");
+   plog("P %s cbreg %s %s", stamp(), s->name, status(s->cb != NULL));
 }
 
 static void del_cb(probe_sig_t *s)
@@ -466,7 +497,21 @@ static void run_action(const action_t *a)
    probe_sig_t *s = NULL;
    if (a->kind != A_SCAN && a->kind != A_END && a->kind != A_CBALL
        && a->kind != A_UNCBALL) {
-      const int idx = a->sig >= 0 ? a->sig : find_sig(a->name ?: "");
+      int idx = a->sig >= 0 ? a->sig : find_sig(a->name ?: "");
+      if (byname) {
+         // Ask for the signal by name now, as a late client does
+         char *name = strdup(idx >= 0 ? sigs[idx].name : a->name ?: "");
+         vpiHandle h = *name ? vpi_handle_by_name(name, NULL) : NULL;
+         if (h != NULL && idx < 0 && vpi_get(vpiSize, h) > 0) {
+            add_sig(name, h);
+            idx = find_sig(name);
+         }
+         else if (h != NULL && idx >= 0)
+            sigs[idx].handle = h;
+         else
+            idx = -1;
+         free(name);
+      }
       if (idx < 0) {
          plog("P %s nosig %s", stamp(), a->name ?: "?");
          return;
@@ -475,9 +520,24 @@ static void run_action(const action_t *a)
    }
 
    switch (a->kind) {
-   case A_GET:
-      plog("P %s get %s %s", stamp(), s->name, get_bin(s->handle));
+   case A_GET: {
+      const char *val = get_bin(s->handle);
+      plog("P %s get %s %s", stamp(), s->name, val);
+#ifdef vpiNvcAccess
+      // The property of the object must agree with what a read does (0:
+      // hidden).  Only a disagreement is logged, so the line never appears
+      // in a run without reduced visibility.
+      const bool hidden = strcmp(val, HIDDEN) == 0;
+      const PLI_INT32 acc = vpi_get(vpiNvcAccess, s->handle);
+      if (hidden && acc > 0)
+         plog("P %s ERROR %s is hidden but vpiNvcAccess is %d", stamp(),
+              s->name, (int)acc);
+      else if (!hidden && acc == 0)
+         plog("P %s ERROR %s is readable but vpiNvcAccess is 0", stamp(),
+              s->name);
+#endif
       break;
+   }
 
    case A_CB:
       add_cb(s);
@@ -511,7 +571,7 @@ static void run_action(const action_t *a)
          put_value(s, a->value ?: "0",
                    a->kind == A_PUT ? vpiNoDelay : vpiForceFlag);
       plog("P %s %s %s %s", stamp(), op, s->name,
-                 vpi_failed() ? "error" : "ok");
+                 vpi_hidden() ? "hidden" : vpi_failed() ? "error" : "ok");
       // The value after the call: a force or a put on a signal an island
       // owns must be visible at once
       plog("P %s get %s %s", stamp(), s->name, get_bin(s->handle));
@@ -572,6 +632,8 @@ static PLI_INT32 on_start(p_cb_data cb)
 
    const char *st = getenv("NVC_PROBE_STRICT");
    strict = st != NULL && atoi(st) != 0;
+   const char *bn = getenv("NVC_PROBE_BYNAME");
+   byname = bn != NULL && atoi(bn) != 0;
 
    const char *script = getenv("NVC_PROBE_SCRIPT");
    const char *seed = getenv("NVC_PROBE_SEED");
