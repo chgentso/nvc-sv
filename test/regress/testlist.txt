@@ -3577,3 +3577,4 @@ jit_reopt1      shell
 jit_reopt2      shell
 vpi_probe_memrel1 shell
 vlog_hierref_array1 verilog,gold
+vlog_hierinit1  verilog,gold
