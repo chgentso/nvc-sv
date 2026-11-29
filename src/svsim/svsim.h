@@ -125,7 +125,7 @@
 #include <stdbool.h>
 
 #define SVSIM_DESC_MAGIC   0x4d535653u   // "SVSM"
-#define SVSIM_ABI_VERSION  9
+#define SVSIM_ABI_VERSION  10
 
 #define SVSIM_NONE         UINT32_MAX     // Absent index
 
@@ -224,8 +224,21 @@ typedef struct {
                         // report location), SVSIM_NONE for connects
    uint32_t name;       // Name of that process in the string table (the
                         // name of its kernel process), or SVSIM_NONE
-   uint32_t pad;
+   uint32_t sens;       // SVSIM_CONE_COMB of an always @(...) block with
+                        // an event expression that selects part of a net:
+                        // entry of its event table in the list table, or
+                        // SVSIM_NONE.  list[sens] is the number n of
+                        // expressions, ORed with SVSIM_SENS_RECHECK, then
+                        // n triples (local net, first bit, last bit): bit
+                        // 0 is the most significant bit of element 0 (the
+                        // numbering of island_bit_range_t)
 } svsim_cone_desc_t;
+
+// The cone may read bits outside its event expressions (or calls a
+// function): it runs only when one of them changed, also after its first
+// run.  Without it, the runtime tests the expressions only until the cone
+// first ran (running it again with unchanged inputs changes nothing)
+#define SVSIM_SENS_RECHECK  (UINT32_C(1) << 31)
 
 typedef struct {
    uint32_t net;        // Local net index of the clock or async reset
@@ -392,6 +405,9 @@ void svsim_desc_set_async_edge(svsim_desc_builder_t *b, uint32_t cone,
                                uint32_t edge);
 void svsim_desc_set_cone_name(svsim_desc_builder_t *b, uint32_t cone,
                               const char *name);
+void svsim_desc_set_cone_sens(svsim_desc_builder_t *b, uint32_t cone,
+                              const uint32_t *triples, uint32_t n,
+                              bool recheck);
 void svsim_desc_set_nchild(svsim_desc_builder_t *b, uint32_t net,
                            uint32_t nchild);
 void svsim_desc_set_shadow_words(svsim_desc_builder_t *b, uint32_t words);

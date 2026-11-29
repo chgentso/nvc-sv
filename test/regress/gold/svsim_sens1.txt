@@ -1,0 +1,10 @@
+10 o1=xxxx y=x z=xxxx v=0111 u=x100
+20 o1=xxxx y=0 z=0010 v=0111 u=x100
+30 o1=xxxx y=0 z=0010 v=0111 u=x100
+40 o1=xxxx y=0 z=0100 v=0111 u=x100
+50 o1=xxxx y=0 z=0100 v=0111 u=x100
+60 o1=xxxx y=0 z=0110 v=0111 u=x100
+70 o1=xxxx y=0 z=0110 v=0111 u=x100
+80 o1=xxxx y=0 z=0000 v=0111 u=x100
+90 o1=xxxx y=0 z=0000 v=0111 u=x100
+100 o1=xxxx y=0 z=0010 v=0111 u=x100

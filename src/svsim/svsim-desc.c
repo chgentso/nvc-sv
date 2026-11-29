@@ -153,6 +153,7 @@ uint32_t svsim_desc_add_cone(svsim_desc_builder_t *b, svsim_cone_kind_t kind,
       .async_edge = SVSIM_NONE,
       .stmt    = stmt,
       .name    = SVSIM_NONE,
+      .sens    = SVSIM_NONE,
    };
 
    for (uint32_t i = 0; i < nreads; i++) {
@@ -181,6 +182,24 @@ void svsim_desc_set_cone_name(svsim_desc_builder_t *b, uint32_t cone,
 {
    assert(cone < b->cones.count);
    b->cones.items[cone].name = svsim_desc_add_string(b, name);
+}
+
+void svsim_desc_set_cone_sens(svsim_desc_builder_t *b, uint32_t cone,
+                              const uint32_t *triples, uint32_t n,
+                              bool recheck)
+{
+   assert(cone < b->cones.count);
+   assert(b->cones.items[cone].kind == SVSIM_CONE_COMB);
+   assert(n > 0 && n < SVSIM_SENS_RECHECK);
+   b->cones.items[cone].sens = b->list.count;
+   APUSH(b->list, n | (recheck ? SVSIM_SENS_RECHECK : 0));
+   for (uint32_t i = 0; i < n; i++) {
+      assert(triples[3 * i] < b->nets.count);
+      assert(triples[3 * i + 1] <= triples[3 * i + 2]);
+      APUSH(b->list, triples[3 * i]);
+      APUSH(b->list, triples[3 * i + 1]);
+      APUSH(b->list, triples[3 * i + 2]);
+   }
 }
 
 void svsim_desc_set_async_edge(svsim_desc_builder_t *b, uint32_t cone,
@@ -342,6 +361,21 @@ bool svsim_desc_parse(const void *blob, size_t size, svsim_desc_t *out,
       for (uint32_t j = 0; j < c->nwrites; j++) {
          if (out->list[c->writes + j] >= h->nnets)
             DESC_FAIL("bad cone write");
+      }
+
+      if (c->sens != SVSIM_NONE) {
+         if (c->kind != SVSIM_CONE_COMB || c->sens >= h->nlist)
+            DESC_FAIL("bad cone event table");
+         const uint32_t n = out->list[c->sens] & ~SVSIM_SENS_RECHECK;
+         if (n == 0 || (uint64_t)c->sens + 1 + 3 * (uint64_t)n > h->nlist)
+            DESC_FAIL("cone event table outside the list table");
+         for (uint32_t j = 0; j < n; j++) {
+            const uint32_t *t = out->list + c->sens + 1 + 3 * j;
+            if (t[0] >= h->nnets || t[1] > t[2]
+                || (uint64_t)t[2] >= (uint64_t)out->nets[t[0]].width
+                   * out->nets[t[0]].nelems)
+               DESC_FAIL("bad cone event expression");
+         }
       }
    }
 
