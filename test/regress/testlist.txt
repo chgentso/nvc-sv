@@ -3599,3 +3599,4 @@ svsim_rsig1     shell
 svsim_memrel1   shell
 svsim_memrel2   shell
 svsim_release1  shell
+svsim_fwdoff1   shell

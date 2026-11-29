@@ -860,6 +860,8 @@ static void svsim_forward(rt_svsim_mgr_t *mgr, uint32_t g)
    }
 }
 
+static void svsim_mtab_update(rt_svsim_mgr_t *mgr, uint32_t g);
+
 // Edge forwarding stops when a quiet copy is written, forced or observed
 // from outside: the copies are marked again and test their own edges
 static void svsim_edge_fwd_off(rt_svsim_mgr_t *mgr)
@@ -885,15 +887,25 @@ static void svsim_edge_fwd_off(rt_svsim_mgr_t *mgr)
          mgr->nets[mgr->fwd[i].net].a_off = mgr->fwd[i].a_off;
    }
 
+   // Each net has its own edge groups again: a source with none of its
+   // own no longer tests edges for its copies, and the copies are no
+   // longer quiet; the mark table follows the flags
    uint32_t *tmp = mgr->net_groups;
    mgr->net_groups = mgr->own_groups;
    mgr->own_groups = tmp;
    for (uint32_t g = 0; g < mgr->nnets; g++) {
       svsim_net_t *n = &(mgr->nets[g]);
+      svsim_hot_t *h = &(mgr->hot[g]);
+      const uint32_t old = h->flags;
       n->eg_lo = mgr->own_eg[2 * g];
       n->eg_hi = mgr->own_eg[2 * g + 1];
-      if (mgr->hot[g].flags & SVSIM_NET_FWDQ)
+      if (old & SVSIM_NET_FWDQ)
          n->last_clk = svsim_edge_bit0(mgr, g);
+      h->flags &= ~(SVSIM_NET_FWDQ | SVSIM_NET_EDGES);
+      if (n->eg_hi > n->eg_lo)
+         h->flags |= SVSIM_NET_EDGES;
+      if (h->flags != old)
+         svsim_mtab_update(mgr, g);
    }
 }
 
