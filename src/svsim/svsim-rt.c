@@ -73,8 +73,10 @@
 #define SVSIM_NET_TOUCHALL (1u << 28)   // Memory in touch_all
 #define SVSIM_NET_KOBS     (1u << 29)   // Kernel processes wait on it
 #define SVSIM_NET_GLITCHQ  (1u << 30)   // In the glitch list
+#define SVSIM_NET_FWD      (1u << 23)   // Source of copies the runtime
+                                        // makes (svsim_forward)
 #define SVSIM_NET_SLOW     (SVSIM_NET_PUB | SVSIM_NET_GLITCH | SVSIM_NET_EDGES \
-                            | SVSIM_NET_FORCED)
+                            | SVSIM_NET_FORCED | SVSIM_NET_FWD)
 
 typedef enum {
    PHASE_AFTER,   // NBA region and the update phase of the next cycle
@@ -222,6 +224,13 @@ typedef struct {
    uint32_t elem;
 } svsim_touch_t;
 
+// A copy the runtime makes (svsim_forward): the net and the word offset
+// of its A plane
+typedef struct {
+   uint32_t net;
+   uint32_t a_off;
+} svsim_fwd_t;
+
 typedef A(rt_svsim_module_t *) module_list_t;
 typedef A(svsim_inst_t) inst_list_t;
 typedef A(uint32_t) u32_list_t;
@@ -256,6 +265,8 @@ struct _rt_svsim_mgr {
    svsim_mtab_t   *mtab;         // Mark tables of all instances
    uint32_t       *mtab_lo;      // [nnets + 1]: entries of each net in
    uint32_t       *mtab_ent;     // mtab_ent[mtab_lo[g]..mtab_lo[g + 1])
+   uint32_t       *fwd_lo;       // [nnets + 1]: nets copied from each net
+   svsim_fwd_t    *fwd;          // in fwd[fwd_lo[g]..fwd_lo[g + 1])
    hash_t         *sig_map;      // rt_signal_t * -> first net + 1
    uint32_t       *sig_next;     // Next net on the same signal + 1
 
@@ -303,6 +314,8 @@ struct _rt_svsim_mgr {
                                  // not mark (NVC_SVSIM_UNMARKED)
    bool            runs;         // Runs of cones in one call
                                  // (SVSIM_MODE_RUN, NVC_SVSIM_RUN)
+   bool            fwd_on;       // Copies made by the runtime
+                                 // (NVC_SVSIM_FWD)
 
    // Statistics
    uint64_t        n_visits;
@@ -312,6 +325,7 @@ struct _rt_svsim_mgr {
    uint64_t        n_group_skips;   // Edge groups skipped as a whole
    uint64_t        n_fast;       // Calls of a 2-state variant
    uint64_t        n_runs;       // Calls in SVSIM_MODE_RUN
+   uint64_t        n_fwd;        // Copies made by the runtime
    uint64_t        n_deopt[SVSIM_DEOPT_COUNT];
 };
 
@@ -686,6 +700,8 @@ static void svsim_forced_store(rt_svsim_mgr_t *mgr, uint32_t g)
    free(heap);
 }
 
+static void svsim_forward(rt_svsim_mgr_t *mgr, uint32_t g);
+
 __attribute__((noinline))
 static void svsim_mark_slow(rt_svsim_mgr_t *mgr, uint32_t g)
 {
@@ -696,6 +712,8 @@ static void svsim_mark_slow(rt_svsim_mgr_t *mgr, uint32_t g)
       svsim_forced_store(mgr, g);
       if (h->flags & SVSIM_NET_EDGES)
          svsim_edge_test(mgr, g);
+      if (h->flags & SVSIM_NET_FWD)
+         svsim_forward(mgr, g);
       return;
    }
 
@@ -709,6 +727,9 @@ static void svsim_mark_slow(rt_svsim_mgr_t *mgr, uint32_t g)
       h->flags |= SVSIM_NET_QUEUED;
       APUSH(mgr->pubq, g);
    }
+
+   if (h->flags & SVSIM_NET_FWD)
+      svsim_forward(mgr, g);
 }
 
 __attribute__((noinline))
@@ -759,6 +780,35 @@ static inline void svsim_mark(rt_svsim_mgr_t *mgr, uint32_t g)
       svsim_arm(mgr, mgr->fan[i]);
    if (unlikely(h->flags & SVSIM_NET_SLOW))
       svsim_mark_slow(mgr, g);
+}
+
+// Copies (SVSIM_CF_COPY) of net g that the runtime makes when g changes,
+// in place of a call of their cone: the copy changes its net and marks it
+// as the cone would (the cone runs in the same slot, after the source
+// changed, so the copy takes the value of the source when it runs).  The
+// cone itself only runs where its dirty bit is set directly: at time zero,
+// after a release.
+__attribute__((noinline))
+static void svsim_forward(rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   const uint32_t nwords = mgr->nets[g].nwords;
+   const uint64_t *sa = net_a(mgr, g), *sb = net_b(mgr, g);
+   for (uint32_t i = mgr->fwd_lo[g]; i < mgr->fwd_lo[g + 1]; i++) {
+      const uint32_t d = mgr->fwd[i].net;
+      uint64_t *da = mgr->arena + mgr->fwd[i].a_off;
+      uint64_t *db = da + mgr->arena_words;
+      bool changed = false;
+      for (uint32_t w = 0; w < nwords; w++) {
+         if (da[w] != sa[w] || db[w] != sb[w]) {
+            da[w] = sa[w];
+            db[w] = sb[w];
+            changed = true;
+         }
+      }
+      mgr->n_fwd++;
+      if (changed)
+         svsim_mark(mgr, d);
+   }
 }
 
 void x_svsim_mark(svsim_inst_ctx_t *ctx, uint32_t local)
@@ -1736,6 +1786,8 @@ rt_svsim_mgr_t *rt_svsim_mgr_new(rt_model_t *m, const svsim_kernel_ops_t *ops,
    mgr->unmarked = uenv == NULL || *uenv == '\0' || *uenv != '0';
    const char *renv = getenv("NVC_SVSIM_RUN");
    mgr->runs = renv == NULL || *renv == '\0' || *renv != '0';
+   const char *wenv = getenv("NVC_SVSIM_FWD");
+   mgr->fwd_on = wenv == NULL || *wenv == '\0' || *wenv != '0';
    return mgr;
 }
 
@@ -1749,10 +1801,11 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
       const uint64_t total = mgr->n_ff_runs + mgr->n_ff_skips;
       fprintf(stderr, "SVSIM-RT: ff=%u groups=%u samples=%"PRIu64
               " skipped=%"PRIu64" (%.1f%%) group-skips=%"PRIu64
-              " visits=%"PRIu64" runs=%"PRIu64" arm=%s\n", mgr->nff,
+              " visits=%"PRIu64" runs=%"PRIu64" copies=%"PRIu64
+              " arm=%s\n", mgr->nff,
               mgr->ngroups, mgr->n_ff_runs, mgr->n_ff_skips,
               total ? 100.0 * mgr->n_ff_skips / total : 0.0,
-              mgr->n_group_skips, mgr->n_visits, mgr->n_runs,
+              mgr->n_group_skips, mgr->n_visits, mgr->n_runs, mgr->n_fwd,
               mgr->arm_on ? "on" : "off");
    }
    const char *senv = getenv("NVC_SVSIM_STATS");
@@ -1819,6 +1872,8 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
    free(mgr->mtab);
    free(mgr->mtab_lo);
    free(mgr->mtab_ent);
+   free(mgr->fwd_lo);
+   free(mgr->fwd);
    free(mgr->sig_next);
    free(mgr->disp);
    free(mgr->cone_stmt);
@@ -3029,6 +3084,58 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
       free(by_id);
    }
 
+   // Copies the runtime makes itself (svsim_forward): a copy cone that
+   // is the only writer of its net, not on a cycle, leaves the fan-out of
+   // its source (NVC_SVSIM_FWD=0 keeps every copy a cone)
+   uint8_t *fwd_cone LOCAL = xcalloc_array(MAX(ncomb, 1), sizeof(uint8_t));
+   mgr->fwd_lo = xcalloc_array(nnets + 1, sizeof(uint32_t));
+   if (mgr->fwd_on) {
+      uint8_t *ffw LOCAL = xcalloc_array(MAX(nnets, 1), sizeof(uint8_t));
+      for (uint32_t c = ncomb; c < ncones; c++) {
+         const svsim_inst_t *inst = &(mgr->insts.items[cref[c].inst]);
+         const svsim_desc_t *d = &(inst->mod->desc);
+         const svsim_cone_desc_t *cd = &(d->cones[cref[c].local]);
+         for (uint32_t w = 0; w < cd->nwrites; w++)
+            ffw[inst->net_ids[d->list[cd->writes + w]]] = 1;
+      }
+
+      u32_list_t pairs = AINIT;   // (source, copy)
+      for (uint32_t c = 0; c < ncomb; c++) {
+         const svsim_inst_t *inst = &(mgr->insts.items[cref[c].inst]);
+         const svsim_desc_t *d = &(inst->mod->desc);
+         const svsim_cone_desc_t *cd = &(d->cones[cref[c].local]);
+         if (!(cd->flags & SVSIM_CF_COPY) || cyc[c] || cd->nreads != 1
+             || cd->nwrites != 1 || cd->kind != SVSIM_CONE_ASSIGN)
+            continue;
+         const uint32_t gs = inst->net_ids[d->list[cd->reads]];
+         const uint32_t gd = inst->net_ids[d->list[cd->writes]];
+         const svsim_net_t *ns = &(mgr->nets[gs]), *nd = &(mgr->nets[gd]);
+         const uint32_t two = SVSIM_NET_TWO_STATE;
+         if (gs == gd || ns->width != nd->width || ns->nwords != nd->nwords
+             || ns->nelems != 1 || nd->nelems != 1 || ffw[gd]
+             || mgr->net_writer[gd] != rank[c]
+             || (mgr->hot[gs].flags & two) != (mgr->hot[gd].flags & two))
+            continue;
+         fwd_cone[c] = 1;
+         APUSH(pairs, gs);
+         APUSH(pairs, gd);
+         mgr->fwd_lo[gs + 1]++;
+      }
+      for (uint32_t g = 0; g < nnets; g++)
+         mgr->fwd_lo[g + 1] += mgr->fwd_lo[g];
+      mgr->fwd = xmalloc_array(MAX(mgr->fwd_lo[nnets], 1),
+                               sizeof(svsim_fwd_t));
+      uint32_t *fill LOCAL = xmalloc_array(MAX(nnets, 1), sizeof(uint32_t));
+      memcpy(fill, mgr->fwd_lo, nnets * sizeof(uint32_t));
+      for (unsigned i = 0; i < pairs.count; i += 2) {
+         const uint32_t gd = pairs.items[i + 1];
+         const svsim_fwd_t f = { gd, mgr->nets[gd].a_off };
+         mgr->fwd[fill[pairs.items[i]]++] = f;
+         mgr->hot[pairs.items[i]].flags |= SVSIM_NET_FWD;
+      }
+      ACLEAR(pairs);
+   }
+
    // Fan-out per net: latency-0 readers, then process readers, by rank
    uint32_t *fan = xmalloc_array(MAX(rd_lo[nnets], 1), sizeof(uint32_t));
    for (uint32_t g = 0; g < nnets; g++) {
@@ -3037,6 +3144,8 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
       uint32_t out = start;
       h->fan_lo = start;
       for (uint32_t k = rd_lo[g]; k < rd_lo[g + 1]; k++) {
+         if (fwd_cone[rd_cones[k]])
+            continue;   // svsim_forward
          const uint32_t id = rank[rd_cones[k]];
          const bool l0 = svsim_cone_latency(mgr->disp[id].kind) == 0;
          fan[out++] = id | (l0 ? 0 : SVSIM_FAN_PROC);
