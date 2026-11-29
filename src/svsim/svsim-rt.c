@@ -3635,14 +3635,13 @@ static bool svsim_mem_release(rt_svsim_mgr_t *mgr, uint32_t g)
    if (!model_signal_init_fill(mgr->model, sig, &esz, &fill) || esz != 1)
       return false;
 
-   // Still the initial value: sample some bytes of each third
+   // Still the initial value in every byte of the three thirds: svsim
+   // takes its value from the fill byte and svsim_mem_unrelease refills
+   // all of them with it
    const size_t size = sig->shared.size;
-   for (int t = 0; t < 3; t++) {
-      for (int k = 0; k < 16; k++) {
-         if (sig->shared.data[t * size + (size - 1) * k / 15] != (fill & 0xff))
-            return false;
-      }
-   }
+   if (sig->shared.data[0] != (fill & 0xff)
+       || memcmp(sig->shared.data, sig->shared.data + 1, 3 * size - 1) != 0)
+      return false;
 
    const size_t pagesz = 4096;
    const uintptr_t lo = (uintptr_t)sig->shared.data;
