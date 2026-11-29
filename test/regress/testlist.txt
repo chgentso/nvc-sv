@@ -3606,3 +3606,7 @@ vlog_wide_inline5 verilog,gold
 svsim_wide1     shell
 svsim_wide2     shell
 svsim_strict1   shell
+svsim_memrel2   shell
+svsim_release1  shell
+svsim_fwdoff1   shell
+vpi_probe_memrel1 shell
