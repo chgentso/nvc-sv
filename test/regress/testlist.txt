@@ -3599,3 +3599,9 @@ svsim_rsig1     shell
 svsim_memrel1   shell
 svsim_uniq1     shell
 svsim_excl1     shell
+vlog_wide_inline2 verilog,gold
+vlog_wide_inline3 verilog,gold
+vlog_wide_inline4 verilog,gold
+vlog_wide_inline5 verilog,gold
+svsim_wide1     shell
+svsim_wide2     shell
