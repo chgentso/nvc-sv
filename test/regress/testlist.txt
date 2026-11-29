@@ -3559,3 +3559,4 @@ vlog_island_guard1 shell
 vlog_island_ipsel1 shell
 vlog_island_t0warn1 shell
 vlog_island_initev1 shell
+vlog_island_guard2 shell

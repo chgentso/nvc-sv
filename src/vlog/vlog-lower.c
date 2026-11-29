@@ -41339,63 +41339,13 @@ static void vlog_lower_island_always(vlog_gen_t *g, vlog_node_t s)
    }
 }
 
-// What vlog_stmt_unique_kind finds
-#define UNIQ_DIRECT 1   // A unique, unique0 or priority statement
-#define UNIQ_CALLED 2   // One in a subprogram the statement calls
-
-typedef struct {
-   unsigned  found;
-   unsigned  in_call;
-   hset_t   *seen_funcs;
-} vlog_unique_scan_t;
-
-static void vlog_unique_scan_cb(vlog_node_t v, void *ctx)
-{
-   vlog_unique_scan_t *sc = ctx;
-   if (sc->found & UNIQ_CALLED)
-      return;
-
-   switch (vlog_kind(v)) {
-   case V_IF:
-   case V_CASE:
-      if (vlog_flags(v) & (VLOG_F_UNIQUE | VLOG_F_UNIQUE0 | VLOG_F_PRIORITY))
-         sc->found |= sc->in_call ? UNIQ_CALLED : UNIQ_DIRECT;
-      break;
-   case V_USER_FCALL:
-   case V_USER_TCALL:
-      if (vlog_has_ref(v)) {
-         vlog_node_t decl = vlog_ref(v);
-         if (sc->seen_funcs == NULL)
-            sc->seen_funcs = hset_new(8);
-         if (!hset_contains(sc->seen_funcs, decl)) {
-            hset_insert(sc->seen_funcs, decl);
-            sc->in_call++;
-            vlog_visit(decl, vlog_unique_scan_cb, sc);
-            sc->in_call--;
-         }
-      }
-      break;
-   default:
-      break;
-   }
-}
-
-static unsigned vlog_stmt_unique_kind(vlog_node_t v)
-{
-   vlog_unique_scan_t sc = {};
-   vlog_visit(v, vlog_unique_scan_cb, &sc);
-   if (sc.seen_funcs != NULL)
-      hset_free(sc.seen_funcs);
-   return sc.found;
-}
-
 static void vlog_island_unique_begin(vlog_gen_t *g)
 {
    // The queued unique violation reports of a fused process are dropped
    // when it runs again in the same time step.  Calling out for that on
    // every run is costly and nothing is queued almost always: read once
    // whether anything is, and note it when this function queues a report
-   // itself (UNIQ_DIRECT), so the flush is called only when needed
+   // itself (VLOG_UNIQ_DIRECT), so the flush is called only when needed
 
    mir_type_t t_offset = mir_offset_type(g->mu);
    g->unique_pend = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
@@ -41414,7 +41364,7 @@ static void vlog_island_emit_unique_flush(vlog_gen_t *g, uint32_t pidx,
       mir_const(g->mu, t_offset, pidx + 1),
    };
 
-   if (kind & UNIQ_CALLED) {
+   if (kind & VLOG_UNIQ_CALLED) {
       // A report from a called subprogram is keyed by the process this
       // call names (x_sv_unique_flush) and is not noted in unique_pend
       mir_value_t f_res = mir_build_fcall(g->mu, ident_new("__sv_unique_flush"),
@@ -41835,6 +41785,67 @@ static void vlog_island_guard_store(vlog_gen_t *g, const island_sig_t *s,
       mir_const(mu, t_offset, 0), value);
 }
 
+static mir_value_t vlog_island_guard_value(vlog_gen_t *g,
+                                           const island_proc_t *ip, uint32_t k)
+{
+   // The current value guard entry K of a run guard compares
+   if (ip->guard_expr != NULL)
+      return vlog_lower_rvalue(g, ip->guard_expr[k]);
+
+   const island_sig_t *s = &(g->island->sigs[ip->guard_sig[k]]);
+   return vlog_island_guard_load(g, s, s->a_off);
+}
+
+static mir_value_t vlog_island_guard_old(vlog_gen_t *g, const island_proc_t *ip,
+                                         uint32_t k, mir_type_t type)
+{
+   // The value guard entry K had when the block last ran
+   if (ip->guard_expr == NULL) {
+      const island_sig_t *s = &(g->island->sigs[ip->guard_sig[k]]);
+      return vlog_island_guard_load(g, s, ip->guard_snap[k]);
+   }
+
+   mir_unit_t *mu = g->mu;
+   mir_type_t t_offset = mir_offset_type(mu);
+   const bool two_state = mir_get_class(mu, type) == MIR_TYPE_VEC2;
+   return mir_build_island_load(
+      mu, type, g->island_state, mir_const(mu, t_offset, ip->guard_snap[k]),
+      mir_const(mu, t_offset, two_state ? -1
+                : (int64_t)(ip->guard_snap[k] + ip->guard_plane[k])),
+      mir_const(mu, t_offset, 0));
+}
+
+static void vlog_island_guard_keep(vlog_gen_t *g, const island_proc_t *ip,
+                                   uint32_t k, mir_value_t value)
+{
+   if (ip->guard_expr == NULL) {
+      const island_sig_t *s = &(g->island->sigs[ip->guard_sig[k]]);
+      vlog_island_guard_store(g, s, ip->guard_snap[k], value);
+      return;
+   }
+
+   mir_unit_t *mu = g->mu;
+   mir_type_t t_offset = mir_offset_type(mu);
+   const bool two_state =
+      mir_get_class(mu, mir_get_type(mu, value)) == MIR_TYPE_VEC2;
+   mir_build_island_store(
+      mu, g->island_state, mir_const(mu, t_offset, ip->guard_snap[k]),
+      mir_const(mu, t_offset, two_state ? -1
+                : (int64_t)(ip->guard_snap[k] + ip->guard_plane[k])),
+      mir_const(mu, t_offset, 0), value);
+}
+
+static bool vlog_island_guard_fits(vlog_gen_t *g, const island_proc_t *ip,
+                                   uint32_t k, mir_value_t value)
+{
+   if (!mir_is_vector(g->mu, value))
+      return false;
+
+   mir_type_t type = mir_get_type(g->mu, value);
+   const uint32_t nbytes = ((mir_get_size(g->mu, type) + 63u) / 64u) * 8u;
+   return nbytes <= ip->guard_plane[k];
+}
+
 static void vlog_island_guard_snapshot(vlog_gen_t *g, const island_proc_t *ip)
 {
    // At the end of the reset evaluation: an always @* block waits for a
@@ -41885,12 +41896,12 @@ static mir_block_t vlog_island_guard_check(vlog_gen_t *g,
                                            bool recheck)
 {
    // Run an always @* or always_comb block only when a signal it reads
-   // changed since it last ran (island_proc_t guard_off), as without
-   // islands; returns the block after the process
+   // (an expression of the implicit sensitivity list of an always_comb
+   // block) changed since it last ran (island_proc_t guard_off), as
+   // without islands; returns the block after the process
    mir_unit_t *mu = g->mu;
    mir_type_t t_offset = mir_offset_type(mu);
    mir_type_t t_vec64 = mir_vec2_type(mu, 64, false);
-   const vlog_island_t *isl = g->island;
 
    mir_value_t word = mir_build_cast(
       mu, t_offset,
@@ -41917,10 +41928,11 @@ static mir_block_t vlog_island_guard_check(vlog_gen_t *g,
    mir_value_t *cur LOCAL = xmalloc_array(MAX(ip->n_guard, 1u),
                                           sizeof(mir_value_t));
    for (uint32_t k = 0; k < ip->n_guard; k++) {
-      const island_sig_t *s = &(isl->sigs[ip->guard_sig[k]]);
-      cur[k] = vlog_island_guard_load(g, s, s->a_off);
-      mir_value_t old = vlog_island_guard_load(g, s, ip->guard_snap[k]);
+      cur[k] = vlog_island_guard_value(g, ip, k);
+      if (ip->guard_expr != NULL && !vlog_island_guard_fits(g, ip, k, cur[k]))
+         fatal_trace("guard expression does not fit its copy");
       mir_type_t type = mir_get_type(mu, cur[k]);
+      mir_value_t old = vlog_island_guard_old(g, ip, k, type);
       changed = mir_build_or(
          mu, changed,
          mir_build_test(mu, mir_build_binary(mu, MIR_VEC_CASE_NEQ, type,
@@ -41961,12 +41973,8 @@ static void vlog_island_run_done(vlog_gen_t *g, const island_proc_t *ip)
       vlog_island_arm_set(g, ip, ISLAND_ARM_ARMED);
    }
    else {
-      const vlog_island_t *isl = g->island;
-      for (uint32_t k = 0; k < ip->n_guard; k++) {
-         const island_sig_t *s = &(isl->sigs[ip->guard_sig[k]]);
-         vlog_island_guard_store(g, s, ip->guard_snap[k],
-                                 g->island_run_vals[k]);
-      }
+      for (uint32_t k = 0; k < ip->n_guard; k++)
+         vlog_island_guard_keep(g, ip, k, g->island_run_vals[k]);
       mir_build_island_store(mu, g->island_state,
                              mir_const(mu, t_offset, ip->guard_off),
                              mir_const(mu, t_offset, -1),

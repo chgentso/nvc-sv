@@ -144,13 +144,22 @@ typedef struct {
    // runs, see ISLAND_GUARD_*), guard_snap[k] the a-plane offset of the
    // copy of island signal guard_sig[k] (b plane after it), guard_init[k]
    // as arm_init; guard_star for always @*, which waits for an event at
-   // time zero
+   // time zero.  The guard of an always_comb block compares the values of
+   // the expressions of its implicit sensitivity list (guard_expr[k], with
+   // its b plane guard_plane[k] bytes after guard_snap[k]) instead of
+   // whole signals; guard_expr is NULL for an always @* block.
    uint32_t           guard_off;
    uint32_t           n_guard;
    uint32_t          *guard_sig;
    uint32_t          *guard_snap;
+   uint32_t          *guard_plane;
+   vlog_node_t       *guard_expr;
    bool              *guard_init;
    bool               guard_star;
+   // Reports unique or priority violations and so must not run again
+   // without an event, but neither guard_off nor arm_off can tell exactly
+   // when it has one: the block is not fused
+   bool               no_fuse;
 } island_proc_t;
 
 // State word of an island_proc_t run guard

@@ -104,4 +104,10 @@ int64_t vlog_round_time(int64_t fs, unsigned log10);
 
 int64_t vlog_label_hash(ident_t name);
 
+// What vlog_stmt_unique_kind finds
+#define VLOG_UNIQ_DIRECT 1   // A unique, unique0 or priority statement
+#define VLOG_UNIQ_CALLED 2   // One in a subprogram the statement calls
+
+unsigned vlog_stmt_unique_kind(vlog_node_t v);
+
 #endif  // _VLOG_UTIL_H

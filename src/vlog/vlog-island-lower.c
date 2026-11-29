@@ -308,7 +308,7 @@ static bool m2_proc_eligible(const vlog_island_t *isl,
    if (ip->kind != IPROC_ASSIGN && ip->kind != IPROC_COMB
        && ip->kind != IPROC_FF)
       return false;
-   if (ip->self_loop)
+   if (ip->self_loop || ip->no_fuse)
       return false;
 
    if (ip->kind == IPROC_FF) {
