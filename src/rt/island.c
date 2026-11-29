@@ -14142,8 +14142,13 @@ bool rt_island_put_packed(rt_model_t *m, rt_signal_t *sig,
    return true;
 }
 
-bool rt_island_vpi_release_slice(rt_model_t *m, rt_signal_t *sig,
-                                 uint32_t offset, uint32_t count)
+// Release a forced slice of an island signal.  IMMEDIATE is true for a
+// VPI release, where a net takes the value of its drivers at once.  A
+// procedural release statement is not immediate: as for kernel signals the
+// net keeps the forced value until its drivers are evaluated again in the
+// next delta cycle.
+bool rt_island_release_slice(rt_model_t *m, rt_signal_t *sig,
+                             uint32_t offset, uint32_t count, bool immediate)
 {
    rt_island_mgr_t *mgr = rt_island_model_mgr(m);
    if (mgr == NULL || mgr->sig_map == NULL || sig == NULL || count == 0)
@@ -14290,6 +14295,11 @@ bool rt_island_vpi_release_slice(rt_model_t *m, rt_signal_t *sig,
          continue;
       }
       else if ((s->flags & RT_ISIG_COMB_WRITTEN)
+               && isl->eval_handle != JIT_HANDLE_INVALID && !immediate) {
+         island_mark_dirty(isl);
+         rt_island_request_delta(m);
+      }
+      else if ((s->flags & RT_ISIG_COMB_WRITTEN)
           && isl->eval_handle != JIT_HANDLE_INVALID) {
          island_eval_comb_now(m, isl);
          if (s->flags & RT_ISIG_DIRECT_LINK) {
@@ -14352,6 +14362,12 @@ bool rt_island_vpi_release_slice(rt_model_t *m, rt_signal_t *sig,
                                                   &cov, &cov_heap);
    free(cov_heap);
    return all_covered;
+}
+
+bool rt_island_vpi_release_slice(rt_model_t *m, rt_signal_t *sig,
+                                 uint32_t offset, uint32_t count)
+{
+   return rt_island_release_slice(m, sig, offset, count, true);
 }
 
 void rt_island_vpi_release(rt_model_t *m, rt_signal_t *sig)
