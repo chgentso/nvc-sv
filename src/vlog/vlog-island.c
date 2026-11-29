@@ -3189,6 +3189,7 @@ static void island_layout_arm(analyze_ctx_t *ctx, vlog_island_t *isl,
          continue;
 
       const bool reports = vlog_stmt_unique_kind(ip->stmt) != 0;
+      ip->reports = reports;
 
       if (ip->arm_off != 0) {
          // The event expressions are compared by value, but a whole

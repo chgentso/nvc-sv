@@ -171,6 +171,7 @@ typedef struct {
    // without an event, but neither guard_off nor arm_off can tell exactly
    // when it has one: the block is not fused
    bool               no_fuse;
+   bool               reports;   // Has unique or priority statements
 } island_proc_t;
 
 // State word of an island_proc_t run guard

@@ -41758,6 +41758,37 @@ static void vlog_island_arm_after_store(vlog_gen_t *g, uint32_t a_off,
             mir_build_cmp(mu, MIR_CMP_EQ, word,
                           mir_const(mu, t_offset, ISLAND_ARM_WAITING));
 
+         // The bits of the signal the event expressions select, zero if
+         // one is not a constant select
+         const island_sig_t *s = &(isl->sigs[ip->arm_sig[k]]);
+         uint64_t mask = 0;
+         bool whole = false;
+         for (uint32_t j = k; j < ip->n_arm; j++) {
+            if (ip->arm_sig[j] != ip->arm_sig[k])
+               continue;
+            else if (vlog_kind(vlog_value(vlog_param(ctrl, j))) == V_REF)
+               whole = true;
+            else if (ip->arm_mask[j] == 0) {
+               mask = 0;
+               break;
+            }
+            else
+               mask |= ip->arm_mask[j];
+         }
+         if (whole && s->nelems == 1 && s->width <= 64)
+            mask = ~UINT64_C(0) >> (64 - s->width);
+         else if (whole)
+            mask = 0;
+
+         // A block which reports unique or priority violations also runs
+         // again after an update which changes those bits and a later one
+         // of the time step which restores them
+         if (stride != 0 && ip->reports && mask != 0)
+            waiting = mir_build_or(
+               mu, waiting,
+               mir_build_cmp(mu, MIR_CMP_EQ, word,
+                             mir_const(mu, t_offset, ISLAND_ARM_ARMED)));
+
          mir_block_t check_bb = mir_add_block(mu);
          mir_block_t arm_bb = mir_add_block(mu);
          mir_block_t cont_bb = mir_add_block(mu);
@@ -41769,9 +41800,7 @@ static void vlog_island_arm_after_store(vlog_gen_t *g, uint32_t a_off,
             // update is an event when its value differs from the one
             // before, so the updates of the time step have one when a
             // value differs from the current one
-            const island_sig_t *s = &(isl->sigs[ip->arm_sig[k]]);
             mir_type_t t_bits = mir_vec2_type(mu, s->width, false);
-            const uint64_t mask = ip->arm_mask[k];
             mir_value_t neq = mir_const(mu, mir_bool_type(mu), 0);
             if (s->nelems != 1)
                neq = mir_const(mu, mir_bool_type(mu), 1);
