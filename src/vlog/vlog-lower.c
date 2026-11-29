@@ -42909,6 +42909,9 @@ static void vlog_svsim_fast_entry(vlog_gen_t *g, uint32_t cone)
    g->island_spec = VLOG_ISLAND_SPEC_UNCHECKED;
 }
 
+// Dirty bits of following cones a cone of a run (SVSIM_MODE_RUN) tests
+#define SVSIM_RUN_WINDOW 4
+
 // Chunk function of --sv-engine=fast: int fn(context, a_base, svsim
 // context, local, mode) with one case per cone (svsim/svsim.h).  Nets are
 // read and written through the island storage accessors with the offsets
@@ -42985,7 +42988,21 @@ void vlog_lower_svsim_chunk(mir_context_t *mc, vlog_node_t body, ident_t qual,
       blocks[i] = mir_add_block(mu);
       cases[i] = mir_const(mu, t_offset, ch->cone_local[i]);
    }
-   mir_build_case(mu, local, def_bb, cases, blocks, ch->ncones);
+   // The case label being evaluated: SVSIM_MODE_RUN moves on to the next
+   // dirty cone through the same switch (run_bb)
+   mir_value_t cur = mir_add_var(mu, t_offset, MIR_NULL_STAMP,
+                                 ident_new("cur"), MIR_VAR_TEMP);
+   mir_build_store(mu, cur, local);
+   mir_block_t disp_bb = mir_add_block(mu);
+   mir_build_jump(mu, disp_bb);
+
+   mir_set_cursor(mu, disp_bb, MIR_APPEND);
+   mir_build_case(mu, mir_build_load(mu, cur), def_bb, cases, blocks,
+                  ch->ncones);
+
+   mir_block_t ret_bb = mir_add_block(mu);
+   mir_block_t run_bb = mir_add_block(mu);
+
 
    for (uint32_t i = 0; i < ch->ncones; i++) {
       mir_set_cursor(mu, blocks[i], MIR_APPEND);
@@ -43044,8 +43061,95 @@ void vlog_lower_svsim_chunk(mir_context_t *mc, vlog_node_t body, ident_t qual,
       for (uint32_t k = ch->cone_first[i]; k < ch->cone_first[i + 1]; k++)
          vlog_lower_svsim_proc(&g, &(isl->procs[ch->procs[k]]));
 
+      if (ip0->kind == IPROC_FF || i + 1 == ch->ncones
+          || isl->procs[ch->procs[ch->cone_first[i + 1]]].kind == IPROC_FF)
+         mir_build_return(mu, mir_const(mu, t_offset, 0));
+      else {
+         // SVSIM_MODE_RUN goes on with the next dirty cone of the run
+         mir_value_t is_run = mir_build_cmp(
+            mu, MIR_CMP_EQ, mode, mir_const(mu, t_offset, SVSIM_MODE_RUN));
+         mir_build_cond(mu, is_run, run_bb, ret_bb);
+      }
+   }
+
+   // Next cone of a run (SVSIM_MODE_RUN): the dirty bits of the
+   // SVSIM_RUN_WINDOW labels after the current one, from the word that
+   // holds the first of them (aligned as the runtime's stores are).  The
+   // first that is set is evaluated next if it is inside the run, after
+   // its bit is cleared: in order, so a mark by a cone of the run that
+   // wakes a later one is seen.  Otherwise (also for bits in the next
+   // word) the runtime finds the next dirty cone.
+   {
+      mir_set_cursor(mu, run_bb, MIR_APPEND);
+      mir_type_t t_u64 = mir_vec2_type(mu, 64, false);
+      mir_value_t no_b = mir_const(mu, t_offset, -1);
+      mir_value_t zero = mir_const(mu, t_offset, 0);
+      mir_value_t label = mir_build_load(mu, cur);
+      mir_value_t base = mir_build_island_load(
+         mu, t_u64, svctx, mir_const(mu, t_offset, ch->run_base_off),
+         no_b, zero);
+      mir_value_t rel = mir_build_island_load(
+         mu, t_u64, svctx, mir_const(mu, t_offset, ch->dirty_off),
+         no_b, zero);
+      mir_value_t end = mir_build_cast(
+         mu, t_offset,
+         mir_build_island_load(mu, t_u64, svctx,
+                               mir_const(mu, t_offset, ch->run_end_off),
+                               no_b, zero));
+      mir_value_t bit = mir_build_binary(
+         mu, MIR_VEC_ADD, t_u64, base,
+         mir_build_binary(mu, MIR_VEC_ADD, t_u64,
+                          mir_build_cast(mu, t_u64, label),
+                          mir_const_vec(mu, t_u64, 1, 0)));
+      mir_value_t woff = mir_build_binary(
+         mu, MIR_VEC_SLL, t_u64,
+         mir_build_binary(mu, MIR_VEC_SRL, t_u64, bit,
+                          mir_const_vec(mu, t_u64, 6, 0)),
+         mir_const_vec(mu, t_u64, 3, 0));
+      mir_value_t addr = mir_build_cast(
+         mu, t_offset, mir_build_binary(mu, MIR_VEC_ADD, t_u64, rel, woff));
+      mir_value_t shift = mir_build_binary(mu, MIR_VEC_BIT_AND, t_u64, bit,
+                                           mir_const_vec(mu, t_u64, 63, 0));
+      mir_value_t word = mir_build_island_load(mu, t_u64, svctx, addr,
+                                               no_b, zero);
+      mir_value_t win = mir_build_binary(mu, MIR_VEC_SRL, t_u64, word, shift);
+
+      for (uint32_t k = 0; k < SVSIM_RUN_WINDOW; k++) {
+         mir_value_t set = mir_build_test(
+            mu, mir_build_binary(mu, MIR_VEC_BIT_AND, t_u64, win,
+                                 mir_const_vec(mu, t_u64,
+                                               UINT64_C(1) << k, 0)));
+         mir_block_t hit_bb = mir_add_block(mu);
+         mir_block_t miss_bb = mir_add_block(mu);
+         mir_build_cond(mu, set, hit_bb, miss_bb);
+
+         mir_set_cursor(mu, hit_bb, MIR_APPEND);
+         mir_value_t next = mir_build_add(mu, t_offset, label,
+                                          mir_const(mu, t_offset, k + 1));
+         mir_block_t clear_bb = mir_add_block(mu);
+         mir_build_cond(mu, mir_build_cmp(mu, MIR_CMP_GEQ, next, end),
+                        ret_bb, clear_bb);
+
+         mir_set_cursor(mu, clear_bb, MIR_APPEND);
+         mir_value_t mask = mir_build_binary(
+            mu, MIR_VEC_SLL, t_u64, mir_const_vec(mu, t_u64, 1, 0),
+            mir_build_binary(mu, MIR_VEC_ADD, t_u64, shift,
+                             mir_const_vec(mu, t_u64, k, 0)));
+         mir_build_island_store(
+            mu, svctx, addr, no_b, zero,
+            mir_build_binary(mu, MIR_VEC_BIT_AND, t_u64, word,
+                             mir_build_unary(mu, MIR_VEC_BIT_NOT, t_u64,
+                                             mask)));
+         mir_build_store(mu, cur, next);
+         mir_build_jump(mu, disp_bb);
+
+         mir_set_cursor(mu, miss_bb, MIR_APPEND);
+      }
       mir_build_return(mu, mir_const(mu, t_offset, 0));
    }
+
+   mir_set_cursor(mu, ret_bb, MIR_APPEND);
+   mir_build_return(mu, mir_const(mu, t_offset, 0));
 
    mir_set_cursor(mu, def_bb, MIR_APPEND);
    mir_build_return(mu, mir_const(mu, t_offset, -1));

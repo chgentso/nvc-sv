@@ -125,7 +125,7 @@
 #include <stdbool.h>
 
 #define SVSIM_DESC_MAGIC   0x4d535653u   // "SVSM"
-#define SVSIM_ABI_VERSION  6
+#define SVSIM_ABI_VERSION  8
 
 #define SVSIM_NONE         UINT32_MAX     // Absent index
 
@@ -279,6 +279,13 @@ typedef struct _svsim_inst_ctx {
                             // share the global net of their actual)
    void      *inst;         // Instance context of the generated code
    intptr_t   next_delta;   // Bytes from an A word to its next value (A')
+   intptr_t   dirty_rel;    // Bytes from this context to the first word of
+                            // the runtime's dirty bit set of
+                            // combinational cones (SVSIM_MODE_RUN)
+   intptr_t   run_base;     // SVSIM_MODE_RUN: dirty bit of case label 0
+                            // (bit of `local` minus `local`)
+   uint64_t   run_end;      // SVSIM_MODE_RUN: case label after the run
+   void      *marks;        // Runtime only: mark table of the local nets
 } svsim_inst_ctx_t;
 
 // A context the runtime allocates for generated code (x_svsim_inst_new)
@@ -312,9 +319,9 @@ void x_svsim_glitch(svsim_inst_ctx_t *ctx, uint32_t local);
 // Generated chunk functions: "<unit>.$svsim_chunk<N>", MIR parameters
 // (instance context, a_base, svsim_inst_ctx_t pointer, local, mode),
 // integer result.  One switch over the local cone index; several cones
-// of one instance may be evaluated in one call when the mode says so
-// (batching, chunk Q1).  The instance init code registers them with
-// x_svsim_chunk (a closure over the instance context).
+// of one instance may be evaluated in one call (SVSIM_MODE_RUN).  The
+// instance init code registers them with x_svsim_chunk (a closure over
+// the instance context).
 typedef enum {
    SVSIM_MODE_EXACT  = 0,   // 4-state evaluation of a comb cone
    SVSIM_MODE_FAST   = 1,   // 2-state variant (SVSIM_CF_FAST)
@@ -322,6 +329,16 @@ typedef enum {
    SVSIM_MODE_SAMPLE_FAST = 3,
    SVSIM_MODE_COMMIT = 4,   // FF cone: copy the next values that differ
    SVSIM_MODE_RESET  = 5,   // Time-zero evaluation
+   SVSIM_MODE_RUN    = 6,   // Combinational cone `local` (exact), then
+                            // each following case label up to the
+                            // context's run_end whose dirty bit is set,
+                            // in order: the bit of label L is
+                            // run_base + L in the bit set at
+                            // dirty_rel; the function clears it before it
+                            // evaluates that cone (the runtime has cleared
+                            // the bit of `local`).  The runtime only asks
+                            // for runs of cones that cannot wake a cone
+                            // at or before themselves.
 } svsim_mode_t;
 
 // Result of a generated function.  A deopt code of a 2-state variant

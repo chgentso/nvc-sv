@@ -83,6 +83,9 @@ typedef struct {
    uint32_t        next_off;    // Context: byte offset of next_delta
    uint32_t        mark_all_off;  // Context: byte offset of mark_all
    uint32_t        slot_off;    // Context: byte offset of slot offsets
+   uint32_t        dirty_off;   // Context: byte offsets of dirty_rel,
+   uint32_t        run_base_off;  // run_base and run_end
+   uint32_t        run_end_off;   // (SVSIM_MODE_RUN)
    uint32_t        ncones;
    const uint32_t *cone_local;  // [ncones] case label
    const uint32_t *cone_first;  // [ncones + 1] into procs
