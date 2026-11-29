@@ -11236,6 +11236,23 @@ void model_svsim_init_event(rt_model_t *m, rt_signal_t *s, uint32_t offset,
    }
 }
 
+void model_svsim_t0_event(rt_model_t *m, rt_signal_t *s, uint32_t offset,
+                          uint32_t count)
+{
+   // An event of an svsim net at 0+0 without a change of the kernel
+   // signal, which holds the value already (rt_svsim_on_observer_attached)
+   if (s->shared.flags & SIG_F_PACKED) {
+      notify_event(m, &(s->nexus));
+      return;
+   }
+
+   rt_nexus_t *n = split_nexus(m, s, offset, count);
+   for (int left = count; left > 0; n = n->chain) {
+      left -= n->width;
+      notify_event(m, n);
+   }
+}
+
 void model_svsim_release(rt_model_t *m, rt_signal_t *s, uint32_t offset,
                          uint32_t count)
 {

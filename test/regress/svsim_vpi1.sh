@@ -11,15 +11,24 @@ set -xe
 #   vpi_island4  deposits from the start-of-simulation callback (clk z->1)
 #                are no edge at 0+0: the flip-flops keep their initial values
 #   vpi_island5  force and release of unconnected outputs
+#   vpi_island_cb1  value-change callbacks registered at the start of the
+#                simulation see the first value of always_comb outputs at
+#                time zero (output equal to the gold file)
 
 unset NVC_SV_ENGINE NVC_ISLAND_FAST NVC_RTL_ISLANDS NVC_ACCESS
 export NVC_SVSIM_STRICT=1 NVC_SVSIM_STATS=1
 
-for t in vpi3 vpi_island2 vpi_island4 vpi_island5; do
+for t in vpi3 vpi_island2 vpi_island4 vpi_island5 vpi_island_cb1; do
   nvc --work=w_$t -a $TESTDIR/regress/$t.sv -e --sv-engine=fast $t
   TEST_NAME=$t nvc --work=w_$t -r --load=$NVC_PLUGIN_PATH/vpi_test.so $t \
     > $t.log 2>&1 || { cat $t.log; exit 1; }
   grep -q '^SVSIM: .* svsim (' $t.log
   grep -q 'PASSED' $t.log
   ! grep -q 'FAILED' $t.log
+  # Every line of a gold file in the output
+  if [ -f $TESTDIR/regress/gold/$t.txt ]; then
+    grep -v -e '^SVSIM' -e 'loading plugin' -e '^\*\* Debug:' $t.log \
+      | diff -u $TESTDIR/regress/gold/$t.txt - > $t.diff || true
+    if grep '^-[^-]' $t.diff; then exit 1; fi
+  fi
 done
