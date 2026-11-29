@@ -4809,8 +4809,10 @@ static vlog_island_t *build_island(analyze_ctx_t *ctx, uint32_t island_id)
       // the island or a domain clocked by it can wait for its changes
       // (the island logic only reads its final value)
       dst->glitch_off = 0;
+      dst->multi_nba = nba_sites[l_sigs.items[i]] > 1
+         && sig_write[l_sigs.items[i]];
       if (dst->nelems == 1 && dst->nwords <= RT_ISLAND_GLITCH_MAX_WORDS
-          && nba_sites[l_sigs.items[i]] > 1 && sig_write[l_sigs.items[i]]
+          && dst->multi_nba
           && (dst->kind == ISIG_BOUNDARY_OUT || dst->kind == ISIG_CLOCK
               || dst->kind == ISIG_RESET)) {
          dst->glitch_off = offset;

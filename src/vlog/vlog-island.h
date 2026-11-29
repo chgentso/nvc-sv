@@ -72,6 +72,7 @@ typedef struct {
    uint32_t                  nwords;
    uint32_t                  touch_off;   // Element write log or zero
    uint32_t                  glitch_off;  // Overwritten NBA log or zero
+   bool                      multi_nba;   // May get several NBAs in a step
    bool                      arm_evt;     // Event word before a_off
 } island_sig_t;
 

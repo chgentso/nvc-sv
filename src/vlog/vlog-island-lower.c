@@ -1397,6 +1397,37 @@ vlog_island_lower_ctx_t *vlog_island_lower_prepare(vlog_node_t body,
                changed = true;
             }
          }
+         // Each non-blocking assignment is an update event, so a
+         // combinational process of the island which is not fused wakes up
+         // when one changes a register it reads and a later one of the
+         // time step restores the old value.  The commit publishes only the
+         // final value of a register without an overwritten value log
+         // (glitch_off): its flip-flop processes are not fused either.  A
+         // flip-flop process only samples the register at its clock edge.
+         for (uint32_t p = 0; p < isl->nprocs; p++) {
+            const island_proc_t *rp = &(isl->procs[p]);
+            if (m2->fused_proc[p] || rp->kind == IPROC_FF)
+               continue;
+            for (uint32_t j = 0; j < rp->nreads; j++) {
+               const island_sig_t *s = &(isl->sigs[rp->reads[j]]);
+               if (!s->multi_nba || s->glitch_off != 0 || s->nelems != 1)
+                  continue;
+               for (uint32_t q = 0; q < isl->nprocs; q++) {
+                  const island_proc_t *wp = &(isl->procs[q]);
+                  if (!m2->fused_proc[q] || wp->kind != IPROC_FF)
+                     continue;
+                  bool writes = false;
+                  for (uint32_t w = 0; w < wp->nwrites && !writes; w++)
+                     writes = wp->writes[w] == rp->reads[j];
+                  if (!writes)
+                     continue;
+                  m2->fused_proc[q] = false;
+                  if (wp->from_gen)
+                     hset_insert(ej_gen_orig, wp->orig_stmt);
+                  changed = true;
+               }
+            }
+         }
       } while (changed);
       hset_free(ej_gen_orig);
 
