@@ -354,6 +354,12 @@ bool access_is_full(const char **why)
    return full;
 }
 
+bool access_has_specs(void)
+{
+   access_finalise();
+   return specs.count > 0;
+}
+
 access_level_t access_match_path(const char *path, const char **why)
 {
    access_finalise();

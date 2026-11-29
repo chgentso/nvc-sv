@@ -1,0 +1,6 @@
+                  10 q2=x hl=ef w=89 dbg=57
+                  20 q2=2 hl=bf w=95 dbg=50
+                  30 q2=5 hl=8f w=a1 dbg=5d
+                  40 q2=8 hl=5f w=ad dbg=5e
+                  50 q2=11 hl=2f w=b9 dbg=5b
+                  60 q2=14 hl=fe w=89 dbg=44

@@ -24,6 +24,7 @@
 #include "rt/island.h"
 #include "rt/model.h"
 #include "rt/structs.h"
+#include "svsim/svsim-plan.h"
 #include "tcl/tcl-priv.h"
 #include "tcl/tcl-shell.h"
 #include "tcl/tcl-structs.h"
@@ -172,17 +173,84 @@ static shell_object_t *get_object(tcl_shell_t *sh, const char *name)
    return obj;
 }
 
-static shell_signal_t *get_signal(tcl_shell_t *sh, const char *name)
+static bool shell_check_access(tcl_shell_t *sh, const char *name,
+                               shell_signal_t *ss, bool write)
 {
-   shell_object_t *obj = get_object(sh, name);
-   if (obj == NULL)
+   // A Verilog signal the access plan hides (--access) cannot be read or
+   // written, whether or not it has a kernel signal
+
+   if (svsim_plan_current() == NULL)
+      return true;
+
+   char *msg = NULL;
+
+   if (ss != NULL) {
+      rt_signal_t *s = ss->signal;
+      if (s->where == NULL || tree_kind(s->where) != T_VERILOG
+          || s->parent == NULL)
+         return true;
+
+      if (svsim_plan_check(s->parent->where, tree_vlog(s->where), NULL,
+                           write, &msg))
+         return true;
+   }
+   else {
+      // No object of that name: the signal may have been left out
+      const char *slash = strrchr(name, '/');
+      if (slash == NULL || slash[1] == '\0')
+         return true;
+
+      LOCAL_TEXT_BUF prefix = tb_new();
+      tb_catn(prefix, name, slash - name + 1);
+      const char *rest = slash + 1;
+      shell_object_t *obj;
+      while ((obj = hash_get(sh->namemap, ident_new(tb_get(prefix)))) == NULL
+             || obj->kind != SHELL_REGION) {
+         // A region further up: the rest names scopes below it
+         if (tb_len(prefix) <= 1)
+            return true;
+         tb_trim(prefix, tb_len(prefix) - 1);
+         const char *up = strrchr(tb_get(prefix), '/');
+         if (up == NULL)
+            return true;
+         tb_trim(prefix, up - tb_get(prefix) + 1);
+         rest = name + tb_len(prefix);
+      }
+
+      shell_region_t *r = container_of(obj, shell_region_t, obj);
+      if (svsim_plan_check_path(r->scope->where, rest, write, &msg))
+         return true;
+   }
+
+   tcl_error(sh, "%s", msg);
+   free(msg);
+   return false;
+}
+
+static shell_signal_t *get_signal_access(tcl_shell_t *sh, const char *name,
+                                         bool write)
+{
+   shell_object_t *obj = hash_get(sh->namemap, ident_new(name));
+   if (obj == NULL) {
+      if (shell_check_access(sh, name, NULL, write))
+         tcl_error(sh, "cannot find name '%s'", name);
       return NULL;
+   }
    else if (obj->kind != SHELL_SIGNAL) {
       tcl_error(sh, "'%s' is not a signal", name);
       return NULL;
    }
 
-   return container_of(obj, shell_signal_t, obj);
+   shell_signal_t *ss = container_of(obj, shell_signal_t, obj);
+   if (!shell_check_access(sh, name, ss, write))
+      return NULL;
+
+   return ss;
+}
+
+static shell_signal_t *get_signal(tcl_shell_t *sh, const char *name)
+{
+   return get_signal_access(sh, name, false);
 }
 
 static const char restart_help[] =
@@ -550,7 +618,7 @@ static int shell_cmd_force(ClientData cd, Tcl_Interp *interp,
    const char *signame = Tcl_GetString(objv[1]);
    const char *valstr = Tcl_GetString(objv[2]);
 
-   shell_signal_t *ss = get_signal(sh, signame);
+   shell_signal_t *ss = get_signal_access(sh, signame, true);
    if (ss == NULL)
       return TCL_ERROR;
 
@@ -617,7 +685,7 @@ static int shell_cmd_noforce(ClientData cd, Tcl_Interp *interp,
          }
       }
       else {
-         shell_signal_t *ss = get_signal(sh, signame);
+         shell_signal_t *ss = get_signal_access(sh, signame, true);
          if (ss == NULL)
             return TCL_ERROR;
 

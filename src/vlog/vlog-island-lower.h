@@ -79,6 +79,10 @@ void vlog_island_lower_free(vlog_island_lower_ctx_t *ctx);
 void vlog_island_lower_lazy_gen(bool allow);
 bool vlog_island_lower_keep_arena(void);
 
+// While set, the declarations in DECLS count as signals of the instance
+// although their kernel signals are not made yet (svsim, --access)
+void vlog_island_set_pending(hset_t *decls);
+
 // Whether the island storage lowering supports process ip; sig_map maps
 // each declaration to its island_sig_t (--sv-engine=fast uses the same
 // lowering for its cones)

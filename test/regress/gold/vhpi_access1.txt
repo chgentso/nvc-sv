@@ -1,0 +1,6 @@
+(init): :vhpi_access1:y: found
+(init): :vhpi_access1:dut:w: signal vhpi_access1.dut.vhpi_access1_vtop.w is not visible; rerun with --access=r:vhpi_access1.dut.vhpi_access1_vtop.* (or --access=full)
+(init): :vhpi_access1:dut:u0:t1: signal vhpi_access1.dut.vhpi_access1_vtop.u0.t1 is not visible; rerun with --access=r:vhpi_access1.dut.vhpi_access1_vtop.u0.* (or --access=full)
+(init): :vhpi_access1:dut:cnt: suffix cnt not found in prefix of class vhpiCompInstStmtK
+(init): :vhpi_access1:dut:nothere: suffix nothere not found in prefix of class vhpiCompInstStmtK
+cnt=9

@@ -55,6 +55,7 @@ lib_vhpi_test_so_SOURCES = \
 	test/vhpi/vhpi30.c \
 	test/vhpi/vhpi31.c \
 	test/vhpi/vhpi32.c \
+	test/vhpi/vhpi_access1.c \
 	test/vhpi/vhpi33.c \
 	test/vhpi/vhpi34.c \
 	test/vhpi/vhpi35.c \

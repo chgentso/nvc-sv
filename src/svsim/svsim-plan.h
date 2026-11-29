@@ -44,9 +44,35 @@ access_level_t svsim_plan_level(svsim_plan_t *p, tree_t block,
                                 vlog_node_t decl, text_buf_t *why);
 
 // Whether a run-time tool may read (or with WRITE also write) DECL in
-// BLOCK; if not MSG is set to the diagnostic text, which names NAME
+// BLOCK; if not MSG is set to the diagnostic text, which names NAME, or
+// with NAME NULL the path of the signal in the plan
 bool svsim_plan_check(tree_t block, vlog_node_t decl, const char *name,
                       bool write, char **msg);
+
+// Visibility check of a Verilog signal that a run-time tool names by a
+// path below the instance or generate scope BLOCK ('/', '.' or ':'
+// between the names, the last one the signal), when no other model of the
+// tool knows the signal (Tcl, VHPI): false with MSG if the plan hides it;
+// MSG names the signal by its path in the plan
+bool svsim_plan_check_path(tree_t block, const char *path, bool write,
+                           char **msg);
+
+// Whether every instance of BODY hides DECL by the observers known before
+// the lowering, that is without the kernel processes of the body
+bool svsim_plan_body_hidden(svsim_plan_t *p, vlog_node_t body,
+                            vlog_node_t decl);
+
+// What svsim found when it lowered BODY: the nets of its cones
+// (MODELLED) and those of them that kernel processes of the body read or
+// write (KERNEL).  For those nets the kernel processes take the place of
+// the procedural code the plan finds from the tree.
+void svsim_plan_set_kernel(svsim_plan_t *p, vlog_node_t body,
+                           vlog_node_t *modelled, unsigned nmodelled,
+                           vlog_node_t *kernel, unsigned nkernel);
+
+// After the lowering: observers which depend on the levels of other
+// signals (ports of child instances)
+void svsim_plan_finalise(svsim_plan_t *p);
 
 // --access-report: one line per signal with its level and the reason,
 // then a summary

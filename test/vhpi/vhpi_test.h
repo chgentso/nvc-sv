@@ -69,6 +69,7 @@ void vhpi29_startup(void);
 void vhpi30_startup(void);
 void vhpi31_startup(void);
 void vhpi32_startup(void);
+void vhpi_access1_startup(void);
 void vhpi33_startup(void);
 void vhpi34_startup(void);
 void vhpi36_startup(void);

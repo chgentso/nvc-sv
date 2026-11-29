@@ -125,7 +125,7 @@
 #include <stdbool.h>
 
 #define SVSIM_DESC_MAGIC   0x4d535653u   // "SVSM"
-#define SVSIM_ABI_VERSION  9
+#define SVSIM_ABI_VERSION  10
 
 #define SVSIM_NONE         UINT32_MAX     // Absent index
 
@@ -155,6 +155,11 @@ typedef enum {
                                      // reads it and nothing the lowering
                                      // sees observes it
                                      // (svsim_inst_ctx_t.mark_all)
+   SVSIM_NET_HIDDEN    = (1 << 13),  // No kernel signal: hidden by the
+                                     // access plan (--access) and only
+                                     // used by cones
+   SVSIM_NET_ZINIT     = (1 << 14),  // Without a kernel signal starts as
+                                     // z (a net), not x
    SVSIM_NET_STATIC_MASK = 0xffff,
 
    // Run-time only
@@ -183,6 +188,8 @@ typedef enum {
                                     // of the same width and value set: the
                                     // runtime may copy the words itself
                                     // when the read net changes
+   SVSIM_CF_REPORT    = (1 << 7),   // May issue a report or warning: never
+                                    // dead (rt svsim_find_dead)
 } svsim_cone_flags_t;
 
 typedef enum {

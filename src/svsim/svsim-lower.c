@@ -74,6 +74,7 @@ typedef struct {
    uint32_t            nchild;     // Whole actual of this many child ports
    bool                used;       // Read or written by a cone
    bool                kernel_ref; // Referenced outside the cones
+   bool                hidden;     // No kernel signal (decide_hidden)
    u32_list_t          readers;    // Cones (all kinds)
    u32_list_t          writers;
 } snet_t;
@@ -1866,6 +1867,78 @@ static void decide_unmarked(svsim_model_t *m)
    free(ffw);
 }
 
+static void report_cb(vlog_node_t v, void *arg)
+{
+   switch (vlog_kind(v)) {
+   case V_SYS_TCALL:
+   case V_ASSERT:
+   case V_ASSUME:
+   case V_COVER:
+   case V_EXPECT:
+      *(bool *)arg = true;
+      break;
+   case V_CASE:
+   case V_IF:
+      if (vlog_flags(v) & (VLOG_F_UNIQUE | VLOG_F_UNIQUE0 | VLOG_F_PRIORITY))
+         *(bool *)arg = true;
+      break;
+   default:
+      break;
+   }
+}
+
+// Cones that may issue a report or warning (unique and priority checks,
+// assertions, system tasks): never removed as dead by the runtime
+static void decide_report(svsim_model_t *m)
+{
+   for (uint32_t i = 0; i < m->n_live; i++) {
+      scone_t *c = &(m->cones.items[m->order[i]]);
+      bool report = false;
+      for (uint32_t j = 0; j < c->members.count && !report; j++)
+         vlog_visit(m->isl->procs[c->members.items[j]].stmt, report_cb,
+                    &report);
+      if (report)
+         c->flags |= SVSIM_CF_REPORT;
+   }
+}
+
+// Nets of the access plan's hidden set (svsim_plan_body_hidden) that
+// only cones read and write and that no kernel process, port or child
+// instance needs get no kernel signal: the lowering leaves the signal
+// out, the runtime keeps the value in the arena only
+static void decide_hidden(svsim_model_t *m, hset_t *hide)
+{
+   if (hide == NULL)
+      return;
+
+   hset_t *obs = hset_new(16);
+   for (uint32_t i = 0; i < m->obs.count; i++)
+      hset_insert(obs, m->obs.items[i].decl);
+
+   const uint32_t seen = SVSIM_NET_PUB | SVSIM_NET_PORT | SVSIM_NET_INPUT
+      | SVSIM_NET_OUTPUT | SVSIM_NET_GLITCH | SVSIM_NET_OBSERVER
+      | SVSIM_NET_OBS_PORT;
+
+   for (uint32_t n = 0; n < m->nnets; n++) {
+      snet_t *net = &(m->nets[n]);
+      const island_sig_t *s = net->sig;
+      if (s == NULL || s->port != NULL || s->gen_path != NULL
+          || !hset_contains(hide, s->decl) || hset_contains(obs, s->decl))
+         continue;
+      else if (!net->used || net->writers.count == 0 || net->kernel_ref
+               || net->nchild > 0 || (net->flags & seen)
+               || s->eject_reason != ISIG_EJ_NONE)
+         continue;
+
+      net->hidden = true;
+      net->flags |= SVSIM_NET_HIDDEN;
+      if (vlog_kind(s->decl) == V_NET_DECL)
+         net->flags |= SVSIM_NET_ZINIT;
+   }
+
+   hset_free(obs);
+}
+
 static void finish_net_flags(svsim_model_t *m)
 {
    for (uint32_t n = 0; n < m->nnets; n++) {
@@ -2074,11 +2147,11 @@ static void dump_desc(const svsim_model_t *m, const svsim_desc_t *d)
 {
    static const char *const net_flags[] = {
       "pub", "clock", "mem", "port", "in", "out", "2s", "signed", "glitch",
-      "bitorder", "observer", "obs_port", "unmarked",
+      "bitorder", "observer", "obs_port", "unmarked", "hidden", "zinit",
    };
    static const char *const cone_flags[] = {
       "fast", "arm_wait", "self_read", "no_skip", "reset_run", "region",
-      "copy",
+      "copy", "report",
    };
 
    for (uint32_t i = 0; i < d->hdr->nnets; i++) {
@@ -2194,7 +2267,7 @@ static void svsim_takeover(vlog_svsim_ctx_t *ctx, const svsim_desc_t *d)
 
 static svsim_model_t *svsim_model_build(vlog_node_t body, ident_t qual,
                                         bool is_mixed, mir_unit_t *inst_mu,
-                                        svsim_fallback_t *why)
+                                        hset_t *hide, svsim_fallback_t *why)
 {
    vlog_island_plan_t *plan = vlog_island_analyze_flat(body, is_mixed);
    if (plan->nislands == 0) {
@@ -2246,6 +2319,8 @@ static svsim_model_t *svsim_model_build(vlog_node_t body, ident_t qual,
    decide_fast(m);
    decide_copies(m);
    decide_unmarked(m);
+   decide_hidden(m, hide);
+   decide_report(m);
    assign_chunks(m);
 
    *why = SVSIM_FB_NONE;
@@ -2254,7 +2329,7 @@ static svsim_model_t *svsim_model_build(vlog_node_t body, ident_t qual,
 
 vlog_svsim_ctx_t *vlog_svsim_prepare(vlog_node_t body, ident_t qual,
                                      bool is_mixed, mir_unit_t *inst_mu,
-                                     bool cover_counts)
+                                     bool cover_counts, hset_t *hide)
 {
    svsim_fallback_t why = vlog_svsim_design_fallback(cover_counts);
    if (why == SVSIM_FB_ENGINE_OFF)
@@ -2276,7 +2351,7 @@ vlog_svsim_ctx_t *vlog_svsim_prepare(vlog_node_t body, ident_t qual,
       else if (svsim_excluded(qual))
          why = SVSIM_FB_EXCLUDED;
       else
-         m = svsim_model_build(body, qual, is_mixed, inst_mu, &why);
+         m = svsim_model_build(body, qual, is_mixed, inst_mu, hide, &why);
    }
 
    if (why == SVSIM_FB_NONE) {
@@ -2366,6 +2441,8 @@ void vlog_svsim_emit_init(vlog_svsim_ctx_t *ctx, mir_unit_t *inst_mu,
          gen_nets = true;
          continue;
       }
+      else if (m->nets[i].hidden)
+         continue;   // No kernel signal
 
       int hops = 0;
       mir_value_t var = mir_search_object(inst_mu, isl->sigs[i].decl, &hops);
@@ -2560,6 +2637,40 @@ void vlog_svsim_emit_funcs(vlog_svsim_ctx_t *ctx, mir_context_t *mc,
    ACLEAR(rfirst);
    ACLEAR(restore);
    ACLEAR(fast);
+}
+
+bool vlog_svsim_hidden(const vlog_svsim_ctx_t *ctx, vlog_node_t decl)
+{
+   if (ctx == NULL || !ctx->takeover)
+      return false;
+
+   const svsim_model_t *m = ctx->model;
+   for (uint32_t n = 0; n < m->nnets; n++) {
+      if (m->nets[n].hidden && m->nets[n].sig->decl == decl)
+         return true;
+   }
+
+   return false;
+}
+
+void vlog_svsim_kernel_refs(const vlog_svsim_ctx_t *ctx,
+                            void (*fn)(vlog_node_t, bool, void *), void *arg)
+{
+   // The declarations of the nets of the body svsim knows, and whether a
+   // kernel process reads or writes them
+
+   if (ctx == NULL || !ctx->takeover)
+      return;
+
+   const svsim_model_t *m = ctx->model;
+   for (uint32_t n = 0; n < m->nnets; n++) {
+      const island_sig_t *s = &(m->isl->sigs[n]);
+      if (s->gen_path == NULL)
+         (*fn)(s->decl, m->nets[n].kernel_ref, arg);
+   }
+
+   for (uint32_t i = 0; i < m->obs.count; i++)
+      (*fn)(m->obs.items[i].decl, m->obs.items[i].kernel_ref, arg);
 }
 
 void vlog_svsim_free(vlog_svsim_ctx_t *ctx)

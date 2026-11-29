@@ -34,6 +34,7 @@
 #include "rt/sva.h"
 #include "lib.h"
 #include "svsim/svsim-lower.h"
+#include "svsim/svsim-plan.h"
 #include "svsim/svsim.h"
 #include "type.h"
 #include "vlog/vlog-defs.h"
@@ -41143,6 +41144,69 @@ static void vlog_collect_unfused_reads_cb(vlog_node_t v, void *arg)
    }
 }
 
+static bool vlog_instance_is_mixed(vlog_node_t body, tree_t trans)
+{
+   return (tree_decls(trans) > 0 && tree_kind(tree_decl(trans, 0)) == T_HIER)
+      ? (tree_ports(trans) > 0)
+      : vlog_island_body_is_mixed(body);
+}
+
+static void vlog_svsim_kernel_cb(vlog_node_t decl, bool kernel, void *arg)
+{
+   A(vlog_node_t) *lists = arg;
+   APUSH(lists[0], decl);
+   if (kernel)
+      APUSH(lists[1], decl);
+}
+
+static hset_t *vlog_svsim_hide_set(vlog_node_t body, tree_t trans,
+                                   mir_unit_t *mu, cover_data_t *cover,
+                                   hash_t *alias_rep)
+{
+   // With an access plan (--access not full) the nets the plan hides in
+   // every instance of a body svsim may run get no kernel signal yet:
+   // svsim decides which of them only its cones need (vlog_svsim_hidden),
+   // the others get theirs once it has
+
+   svsim_plan_t *plan = svsim_plan_current();
+   if (plan == NULL
+       || vlog_svsim_design_fallback(cover_enabled(cover, COVER_MASK_ALL))
+          != SVSIM_FB_NONE
+       || (vlog_flags(body) & (VLOG_F_GEN_BODY | VLOG_F_INTERFACE))
+       || vlog_instance_is_mixed(body, trans))
+      return NULL;
+
+   hset_t *hide = NULL;
+   const int ndecls = vlog_decls(body);
+   for (int i = 0, hops; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(body, i);
+      switch (vlog_kind(d)) {
+      case V_NET_DECL:
+      case V_VAR_DECL:
+         break;
+      default:
+         continue;
+      }
+
+      const bool is_var = vlog_kind(d) == V_VAR_DECL;
+      if (vlog_has_value(d)
+          || (is_var && (vlog_flags(d)
+                         & (VLOG_F_SIGNAL_STATIC | VLOG_F_USERNET)))
+          || vlog_nettype_of(d) != NULL || vlog_is_real(d)
+          || vlog_is_dynamic_type(vlog_get_type(d))
+          || (alias_rep != NULL && hash_get(alias_rep, d) != NULL)
+          || !mir_is_null(mir_search_object(mu, d, &hops))   // Port
+          || !svsim_plan_body_hidden(plan, body, d))
+         continue;
+
+      if (hide == NULL)
+         hide = hset_new(64);
+      hset_insert(hide, d);
+   }
+
+   return hide;
+}
+
 void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
                          tree_t trans, cover_data_t *cover, cover_obj_t cscope)
 {
@@ -41333,8 +41397,13 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
                                 !(vlog_flags(body) & VLOG_F_INTERFACE));
    }
 
+   hset_t *hide = vlog_svsim_hide_set(body, trans, mu, cover, alias_rep);
+
    for (int i = 0, hops; i < vlog_ndecls; i++) {
       vlog_node_t d = vlog_decl(body, i);
+
+      if (hide != NULL && hset_contains(hide, d))
+         continue;   // Decided after vlog_svsim_prepare
 
       switch (vlog_kind(d)) {
       case V_PORT_DECL:
@@ -41460,13 +41529,39 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
    vlog_island_lower_ctx_t *island_ctx = NULL;
    vlog_svsim_ctx_t *svsim_ctx = NULL;
    if (islands_enabled && !is_gen_body) {
-      const bool is_mixed =
-         (tree_decls(trans) > 0 && tree_kind(tree_decl(trans, 0)) == T_HIER)
-         ? (tree_ports(trans) > 0)
-         : vlog_island_body_is_mixed(body);
+      const bool is_mixed = vlog_instance_is_mixed(body, trans);
       // Any coverage observes the kernel signals: the design falls back
+      vlog_island_set_pending(hide);
       svsim_ctx = vlog_svsim_prepare(body, qual, is_mixed, mu,
-                                     cover_enabled(cover, COVER_MASK_ALL));
+                                     cover_enabled(cover, COVER_MASK_ALL),
+                                     hide);
+      vlog_island_set_pending(NULL);
+
+      if (hide != NULL) {
+         // The kernel signals of the nets svsim does not leave out, in
+         // the order of their declarations
+         for (int i = 0; i < vlog_ndecls; i++) {
+            vlog_node_t d = vlog_decl(body, i);
+            if (!hset_contains(hide, d) || vlog_svsim_hidden(svsim_ctx, d))
+               continue;
+            else if (vlog_kind(d) == V_NET_DECL)
+               vlog_lower_net_decl(&g, d, hash_get(map, d), resfn, 0);
+            else
+               vlog_lower_var_decl_ex(&g, d, hash_get(map, d),
+                                      SIG_F_INIT_EVENT, true);
+         }
+      }
+
+      svsim_plan_t *plan = svsim_plan_current();
+      if (plan != NULL && svsim_ctx != NULL) {
+         A(vlog_node_t) lists[2] = { AINIT, AINIT };
+         vlog_svsim_kernel_refs(svsim_ctx, vlog_svsim_kernel_cb, lists);
+         svsim_plan_set_kernel(plan, body, lists[0].items, lists[0].count,
+                               lists[1].items, lists[1].count);
+         ACLEAR(lists[0]);
+         ACLEAR(lists[1]);
+      }
+
       if (vlog_svsim_islands_needed(svsim_ctx))
          island_ctx = vlog_island_lower_prepare(body, is_mixed,
                                                 mu, cover_counts);
@@ -41644,6 +41739,8 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
    vlog_lower_cleanup(&g);
 
    hash_free(map);
+   if (hide != NULL)
+      hset_free(hide);
 
    mir_optimise(mu, MIR_PASS_O1);
    mir_put_unit(mc, mu);
