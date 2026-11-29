@@ -162,6 +162,16 @@ static int svsim_stats_level(void)
    return level;
 }
 
+// NVC_SVSIM_STRICT=1: a design-wide fallback of --sv-engine=fast to the RTL
+// islands is an error instead of a silent change of engine (used by the
+// differential fuzzer, whose svsim runs must really run svsim); fallbacks
+// of single bodies are not affected
+static bool svsim_strict(void)
+{
+   const char *env = getenv("NVC_SVSIM_STRICT");
+   return env != NULL && *env != '\0' && *env != '0';
+}
+
 static bool svsim_merge_enabled(void)
 {
    static int on = -1;
@@ -2219,6 +2229,10 @@ vlog_svsim_ctx_t *vlog_svsim_prepare(vlog_node_t body, ident_t qual,
    svsim_fallback_t why = vlog_svsim_design_fallback(cover_counts);
    if (why == SVSIM_FB_ENGINE_OFF)
       return NULL;   // Silent: the normal case
+
+   if (why != SVSIM_FB_NONE && svsim_strict())
+      fatal("NVC_SVSIM_STRICT: --sv-engine=fast falls back to RTL islands "
+            "for the whole design (%s)", vlog_svsim_fallback_str(why));
 
    svsim_model_t *m = NULL;
    vlog_svsim_ctx_t *ctx = NULL;
