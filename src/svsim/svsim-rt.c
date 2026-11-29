@@ -91,12 +91,14 @@ typedef struct {
 } svsim_bits_t;
 
 // Hot part of a global net: the fan-out of combinational cones in
-// fan[lo..hi), cone ids with SVSIM_FAN_PROC set for processes
+// fan[lo..hi), cone ids with SVSIM_FAN_PROC set for processes, then the
+// flip-flop cones a change of the net arms in fan[hi..ff_hi), as indices
+// into the FF arrays (cone id - ncomb)
 typedef struct {
    uint32_t flags;
    uint32_t fan_lo;
    uint32_t fan_hi;
-   uint32_t pad;
+   uint32_t ff_hi;
 } svsim_hot_t;
 
 #define SVSIM_FAN_PROC  (UINT32_C(1) << 31)
@@ -134,11 +136,26 @@ typedef struct {
    uint32_t mem_lo;     // FF cone ids in ffmem[mem_lo..mem_hi)
    uint32_t mem_hi;
    uint32_t serial;     // Delta serial it is queued for, or 0
+   uint32_t narmed;     // Armed members (svsim_arm)
 } svsim_egroup_t;
 
+// Armed flip-flop skipping: an FF cone whose read set did not change
+// since it last ran computes the next values it computed then, which its
+// commit already made the current values (it is the only writer of those
+// nets, or the cone is armed by every change of them), so its sample and
+// commit are skipped.  A cone is armed by any change of a net it reads
+// (data, enable, synchronous or asynchronous set/reset level, memory
+// index, the memory), of a net it writes that has another writer, and by
+// every write from outside (VPI put, deposit, $readmemh, hierarchical
+// write, release); a cone that writes a net with a glitch reader, reads
+// or writes a forced net or left a glitch in its last sample is never
+// skipped.  NVC_SVSIM_ARM=0 runs every cone on each edge.
 typedef struct {
    uint32_t serial;     // Delta serial of the last sample
    uint8_t  in_commit;
+   uint8_t  armed;      // Inputs changed since the last sample
+   uint8_t  pinned;     // Never skipped
+   uint32_t group[2];   // Edge groups (clock, async) or SVSIM_NONE
 } svsim_ffstate_t;
 
 struct _rt_svsim_module {
@@ -216,6 +233,11 @@ struct _rt_svsim_mgr {
    u32_list_t      self_snap;    // Their values before the cone runs
    uint32_t       *cone_inst;
    svsim_ffstate_t *ff;          // Indexed by cone id - ncomb
+   uint32_t        nff;
+   uint32_t       *ffw_lo;       // [nnets + 1]: FF writers of each net in
+   uint32_t       *ffw;          // ffw[ffw_lo[g]..ffw_lo[g + 1])
+   bool            arm_on;       // Armed skipping (NVC_SVSIM_ARM)
+   uint32_t        cur_ff;       // FF being sampled, or SVSIM_NONE
 
    // Edge groups
    uint32_t        ngroups;
@@ -241,6 +263,9 @@ struct _rt_svsim_mgr {
    // Statistics
    uint64_t        n_visits;
    uint64_t        n_marks;
+   uint64_t        n_ff_runs;    // FF samples
+   uint64_t        n_ff_skips;   // FF cones skipped on their edge
+   uint64_t        n_group_skips;   // Edge groups skipped as a whole
 };
 
 static void svsim_kernel_publish(void *arg, rt_svsim_mgr_t *mgr,
@@ -424,6 +449,64 @@ static inline bool svsim_is_negedge(uint8_t old_v, uint8_t new_v)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// Armed flip-flops
+
+static inline void svsim_arm(rt_svsim_mgr_t *mgr, uint32_t k)
+{
+   svsim_ffstate_t *fs = &(mgr->ff[k]);
+   if (fs->armed)
+      return;
+   fs->armed = 1;
+   mgr->groups[fs->group[0]].narmed++;
+   if (fs->group[1] != SVSIM_NONE)
+      mgr->groups[fs->group[1]].narmed++;
+}
+
+static inline void svsim_disarm(rt_svsim_mgr_t *mgr, uint32_t k)
+{
+   svsim_ffstate_t *fs = &(mgr->ff[k]);
+   if (!fs->armed || fs->pinned)
+      return;
+   fs->armed = 0;
+   mgr->groups[fs->group[0]].narmed--;
+   if (fs->group[1] != SVSIM_NONE)
+      mgr->groups[fs->group[1]].narmed--;
+}
+
+static void svsim_arm_all(rt_svsim_mgr_t *mgr)
+{
+   for (uint32_t k = 0; k < mgr->nff; k++)
+      svsim_arm(mgr, k);
+}
+
+// A write from outside the cones (VPI put, deposit, $readmemh,
+// hierarchical write, release) changed net g: the FF cones that write it
+// run on their next edge, as they would assign it again
+static void svsim_arm_writers(rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   if (mgr->ffw_lo == NULL)
+      return;
+   for (uint32_t i = mgr->ffw_lo[g]; i < mgr->ffw_lo[g + 1]; i++)
+      svsim_arm(mgr, mgr->ffw[i]);
+}
+
+// Net g is forced: the FF cones that read or write it are never skipped
+static void svsim_pin_net(rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   if (mgr->ffw_lo == NULL)
+      return;
+   const svsim_hot_t *h = &(mgr->hot[g]);
+   for (uint32_t i = h->fan_hi; i < h->ff_hi; i++) {
+      svsim_arm(mgr, mgr->fan[i]);
+      mgr->ff[mgr->fan[i]].pinned = 1;
+   }
+   for (uint32_t i = mgr->ffw_lo[g]; i < mgr->ffw_lo[g + 1]; i++) {
+      svsim_arm(mgr, mgr->ffw[i]);
+      mgr->ff[mgr->ffw[i]].pinned = 1;
+   }
+}
+
+////////////////////////////////////////////////////////////////////////////////
 // Marks
 
 static void svsim_trigger(rt_svsim_mgr_t *mgr, uint32_t group)
@@ -595,6 +678,8 @@ static inline void svsim_mark(rt_svsim_mgr_t *mgr, uint32_t g)
    const uint32_t *fan = mgr->fan;
    for (uint32_t i = h->fan_lo; i < h->fan_hi; i++)
       bits_set(&(mgr->l0), fan[i] & ~SVSIM_FAN_PROC);
+   for (uint32_t i = h->fan_hi; i < h->ff_hi; i++)
+      svsim_arm(mgr, fan[i]);
    if (unlikely(h->flags & SVSIM_NET_SLOW))
       svsim_mark_slow(mgr, g);
 }
@@ -640,6 +725,8 @@ static void svsim_mark_elem(rt_svsim_mgr_t *mgr, uint32_t g, uint32_t elem)
 
    for (uint32_t i = h->fan_lo; i < h->fan_hi; i++)
       bits_set(&(mgr->l0), mgr->fan[i] & ~SVSIM_FAN_PROC);
+   for (uint32_t i = h->fan_hi; i < h->ff_hi; i++)
+      svsim_arm(mgr, mgr->fan[i]);
    (*mgr->ops->publish_elem)(mgr->ops_arg, mgr, g, elem);
 }
 
@@ -652,6 +739,11 @@ void x_svsim_glitch(svsim_inst_ctx_t *ctx, uint32_t local)
       h->flags |= SVSIM_NET_GLITCHQ;
       APUSH(mgr->glitches, g);
    }
+
+   // Running the sample again with the same inputs leaves the same glitch,
+   // an event for the readers of the register: it is not skipped next time
+   if (mgr->cur_ff != SVSIM_NONE)
+      svsim_arm(mgr, mgr->cur_ff);
 }
 
 // Copies words [off, off + count) of memory g from its next values; true
@@ -849,15 +941,32 @@ static bool svsim_settle_l0(rt_svsim_mgr_t *mgr)
 static bool svsim_sample_ffs(rt_svsim_mgr_t *mgr)
 {
    u32_list_t *trig = mgr->trig_cur;
+   const uint32_t ncomb = mgr->ncomb;
    for (unsigned i = 0; i < trig->count; i++) {
       const svsim_egroup_t *eg = &(mgr->groups[trig->items[i]]);
+      if (eg->narmed == 0) {
+         // No member is armed: the whole group is skipped
+         mgr->n_ff_skips += eg->mem_hi - eg->mem_lo;
+         mgr->n_group_skips++;
+         continue;
+      }
       for (uint32_t j = eg->mem_lo; j < eg->mem_hi; j++) {
          const uint32_t id = mgr->ffmem[j];
-         svsim_ffstate_t *fs = &(mgr->ff[id - mgr->ncomb]);
+         const uint32_t k = id - ncomb;
+         svsim_ffstate_t *fs = &(mgr->ff[k]);
          if (fs->serial == mgr->serial)
             continue;   // Already sampled in this delta (other edge)
+         else if (!fs->armed) {
+            mgr->n_ff_skips++;
+            continue;
+         }
          fs->serial = mgr->serial;
-         if (!svsim_call(mgr, id, SVSIM_MODE_SAMPLE))
+         svsim_disarm(mgr, k);   // Marks of its inputs from now on arm it
+         mgr->cur_ff = k;
+         mgr->n_ff_runs++;
+         const bool ok = svsim_call(mgr, id, SVSIM_MODE_SAMPLE);
+         mgr->cur_ff = SVSIM_NONE;
+         if (!ok)
             return false;
          if (!fs->in_commit) {
             fs->in_commit = 1;
@@ -1394,6 +1503,10 @@ rt_svsim_mgr_t *rt_svsim_mgr_new(rt_model_t *m, const svsim_kernel_ops_t *ops,
    mgr->phase   = PHASE_AFTER;
    mgr->serial  = 1;
    mgr->pass_limit = SVSIM_DEFAULT_PASS_LIMIT;
+   mgr->cur_ff  = SVSIM_NONE;
+
+   const char *arm = getenv("NVC_SVSIM_ARM");
+   mgr->arm_on = arm == NULL || *arm == '\0' || *arm != '0';
    return mgr;
 }
 
@@ -1401,6 +1514,17 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
 {
    if (mgr == NULL)
       return;
+
+   const char *stats = getenv("NVC_SVSIM_RTSTATS");
+   if (stats != NULL && *stats != '\0' && *stats != '0' && mgr->finished) {
+      const uint64_t total = mgr->n_ff_runs + mgr->n_ff_skips;
+      fprintf(stderr, "SVSIM-RT: ff=%u groups=%u samples=%"PRIu64
+              " skipped=%"PRIu64" (%.1f%%) group-skips=%"PRIu64
+              " visits=%"PRIu64" arm=%s\n", mgr->nff, mgr->ngroups,
+              mgr->n_ff_runs, mgr->n_ff_skips,
+              total ? 100.0 * mgr->n_ff_skips / total : 0.0,
+              mgr->n_group_skips, mgr->n_visits, mgr->arm_on ? "on" : "off");
+   }
 
    for (unsigned i = 0; i < mgr->modules.count; i++) {
       rt_svsim_module_t *mod = mgr->modules.items[i];
@@ -1452,6 +1576,8 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
    ACLEAR(mgr->self_snap);
    free(mgr->cone_inst);
    free(mgr->ff);
+   free(mgr->ffw_lo);
+   free(mgr->ffw);
    free(mgr->groups);
    free(mgr->ffmem);
    free(mgr->net_groups);
@@ -2194,6 +2320,121 @@ static void svsim_boundary_pub(rt_svsim_mgr_t *mgr)
    free(parent);
 }
 
+// Flip-flop state: edge groups, the FF writers of each net and the FF part
+// of each net's fan-out (svsim_arm)
+static void svsim_build_arming(rt_svsim_mgr_t *mgr, const svsim_cref_t *cref)
+{
+   const uint32_t ncomb = mgr->ncomb, nff = mgr->ncones - ncomb;
+   const uint32_t nnets = mgr->nnets;
+   mgr->nff = nff;
+
+   for (uint32_t k = 0; k < nff; k++)
+      mgr->ff[k].group[0] = mgr->ff[k].group[1] = SVSIM_NONE;
+   for (uint32_t i = 0; i < mgr->ngroups; i++) {
+      const svsim_egroup_t *eg = &(mgr->groups[i]);
+      for (uint32_t j = eg->mem_lo; j < eg->mem_hi; j++) {
+         svsim_ffstate_t *fs = &(mgr->ff[mgr->ffmem[j] - ncomb]);
+         fs->group[fs->group[0] == SVSIM_NONE ? 0 : 1] = i;
+      }
+   }
+   for (uint32_t k = 0; k < nff; k++)
+      assert(mgr->ff[k].group[0] != SVSIM_NONE);   // Every FF has a clock
+
+   // Writers of each net (any cone kind), and FF writers as a CSR
+   uint32_t *nwr = xcalloc_array(nnets + 1, sizeof(uint32_t));
+   mgr->ffw_lo = xcalloc_array(nnets + 1, sizeof(uint32_t));
+   for (uint32_t c = 0; c < mgr->ncones; c++) {
+      const svsim_inst_t *inst = &(mgr->insts.items[cref[c].inst]);
+      const svsim_desc_t *d = &(inst->mod->desc);
+      const svsim_cone_desc_t *cd = &(d->cones[cref[c].local]);
+      for (uint32_t w = 0; w < cd->nwrites; w++) {
+         const uint32_t g = inst->net_ids[d->list[cd->writes + w]];
+         nwr[g]++;
+         if (c >= ncomb)
+            mgr->ffw_lo[g + 1]++;
+      }
+   }
+   for (uint32_t g = 0; g < nnets; g++)
+      mgr->ffw_lo[g + 1] += mgr->ffw_lo[g];
+   mgr->ffw = xmalloc_array(MAX(mgr->ffw_lo[nnets], 1), sizeof(uint32_t));
+   uint32_t *fill = xmalloc_array(MAX(nnets, 1), sizeof(uint32_t));
+   memcpy(fill, mgr->ffw_lo, nnets * sizeof(uint32_t));
+
+   // Nets that arm each FF cone: its reads, and its writes that another
+   // cone writes too (a change by the other writer is undone when this
+   // one runs again)
+   uint32_t *stamp = xmalloc_array(MAX(nnets, 1), sizeof(uint32_t));
+   for (uint32_t g = 0; g < nnets; g++)
+      stamp[g] = SVSIM_NONE;
+   uint32_t *ffr_lo = xcalloc_array(nnets + 1, sizeof(uint32_t));
+   u32_list_t pairs = AINIT;   // (net, ff) pairs
+   for (uint32_t c = ncomb; c < mgr->ncones; c++) {
+      const uint32_t k = c - ncomb;
+      const svsim_inst_t *inst = &(mgr->insts.items[cref[c].inst]);
+      const svsim_desc_t *d = &(inst->mod->desc);
+      const svsim_cone_desc_t *cd = &(d->cones[cref[c].local]);
+      svsim_ffstate_t *fs = &(mgr->ff[k]);
+
+      fs->pinned = !mgr->arm_on || !!(cd->flags & SVSIM_CF_NO_SKIP);
+      for (uint32_t w = 0; w < cd->nwrites; w++) {
+         const uint32_t g = inst->net_ids[d->list[cd->writes + w]];
+         mgr->ffw[fill[g]++] = k;
+      }
+
+      if (!mgr->arm_on)
+         continue;
+
+      for (uint32_t r = 0; r < cd->nreads; r++) {
+         const uint32_t g = inst->net_ids[d->list[cd->reads + r]];
+         if (stamp[g] != k) {
+            stamp[g] = k;
+            APUSH(pairs, g);
+            APUSH(pairs, k);
+            ffr_lo[g + 1]++;
+         }
+      }
+      for (uint32_t w = 0; w < cd->nwrites; w++) {
+         const uint32_t g = inst->net_ids[d->list[cd->writes + w]];
+         if (nwr[g] > 1 && stamp[g] != k) {
+            stamp[g] = k;
+            APUSH(pairs, g);
+            APUSH(pairs, k);
+            ffr_lo[g + 1]++;
+         }
+      }
+   }
+
+   // The fan-out of each net becomes its combinational readers followed
+   // by the FF cones it arms
+   for (uint32_t g = 0; g < nnets; g++)
+      ffr_lo[g + 1] += ffr_lo[g];
+   const uint32_t ncombfan = nnets > 0 ? mgr->hot[nnets - 1].fan_hi : 0;
+   uint32_t *fan = xmalloc_array(MAX(ncombfan + ffr_lo[nnets], 1),
+                                 sizeof(uint32_t));
+   uint32_t out = 0;
+   for (uint32_t g = 0; g < nnets; g++) {
+      svsim_hot_t *h = &(mgr->hot[g]);
+      const uint32_t lo = out;
+      for (uint32_t i = h->fan_lo; i < h->fan_hi; i++)
+         fan[out++] = mgr->fan[i];
+      h->fan_lo = lo;
+      h->fan_hi = out;
+      fill[g] = out;
+      out += ffr_lo[g + 1] - ffr_lo[g];
+      h->ff_hi = out;
+   }
+   for (unsigned i = 0; i < pairs.count; i += 2)
+      fan[fill[pairs.items[i]]++] = pairs.items[i + 1];
+   free(mgr->fan);
+   mgr->fan = fan;
+
+   ACLEAR(pairs);
+   free(ffr_lo);
+   free(stamp);
+   free(fill);
+   free(nwr);
+}
+
 static void svsim_finish(rt_svsim_mgr_t *mgr)
 {
    assert(!mgr->finished);
@@ -2497,6 +2738,8 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
       }
    }
 
+   svsim_build_arming(mgr, cref);
+
    svsim_boundary_pub(mgr);
 
    bits_init(&(mgr->l0), ncones);
@@ -2619,6 +2862,9 @@ void rt_svsim_reset(rt_model_t *m, rt_svsim_mgr_t *mgr)
    }
 
    svsim_sync_all_next(mgr);
+
+   // Every FF cone runs on its first edge
+   svsim_arm_all(mgr);
 
    // Continuous assignments evaluate at 0+0 (start-up); combinational
    // processes that run at time zero (always_comb) in the reset passes
@@ -2855,8 +3101,10 @@ void rt_svsim_on_ext_deposit(rt_model_t *m, rt_signal_t *sig)
    rt_svsim_mgr_t *mgr = *rt_svsim_model_ref(m);
    if (mgr == NULL || mgr->sig_map == NULL)
       return;
-   FOR_SIG_NETS(mgr, sig, g)
+   FOR_SIG_NETS(mgr, sig, g) {
+      svsim_arm_writers(mgr, g);
       svsim_ingest_signal(mgr, g, model_blocking_update(m));
+   }
 }
 
 void rt_svsim_on_observer_attached(rt_model_t *m, rt_signal_t *sig)
@@ -2892,6 +3140,7 @@ static void svsim_ext_write(rt_model_t *m, rt_signal_t *sig, uint32_t offset,
       if (offset >= n->sig_off + n->width * n->nelems
           || offset + count <= n->sig_off)
          continue;   // Another net on the signal
+      svsim_arm_writers(mgr, g);
       if (!svsim_ingest_bits(mgr, g, offset, offset + count, blocking))
          svsim_ingest_signal(mgr, g, blocking);
    }
@@ -2902,8 +3151,10 @@ static void svsim_set_forced(rt_model_t *m, rt_signal_t *sig)
    rt_svsim_mgr_t *mgr = *rt_svsim_model_ref(m);
    if (mgr == NULL || mgr->sig_map == NULL)
       return;
-   FOR_SIG_NETS(mgr, sig, g)
+   FOR_SIG_NETS(mgr, sig, g) {
       mgr->hot[g].flags |= SVSIM_NET_FORCED;
+      svsim_pin_net(mgr, g);
+   }
 }
 
 bool rt_svsim_put_bytes(rt_model_t *m, rt_signal_t *sig,
@@ -2964,6 +3215,7 @@ bool rt_svsim_vpi_release_slice(rt_model_t *m, rt_signal_t *sig,
       const uint32_t w = mgr->net_writer[g];
       if (w != SVSIM_NONE && svsim_cone_latency(mgr->disp[w].kind) == 0)
          bits_set(&(mgr->l0), w);
+      svsim_arm_writers(mgr, g);
       svsim_hot_t *h = &(mgr->hot[g]);
       if (!(h->flags & SVSIM_NET_QUEUED)) {
          h->flags |= SVSIM_NET_QUEUED;
@@ -3035,6 +3287,8 @@ void rt_svsim_get_stats(rt_svsim_mgr_t *mgr, rt_svsim_stats_t *st)
    st->ncomb   = mgr->ncomb;
    st->ngroups = mgr->ngroups;
    st->visits  = mgr->n_visits;
+   st->ff_runs  = mgr->n_ff_runs;
+   st->ff_skips = mgr->n_ff_skips;
    st->arena_words = mgr->arena_words;
 }
 

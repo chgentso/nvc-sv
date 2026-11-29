@@ -986,6 +986,78 @@ START_TEST(test_rt_ff_delta)
 END_TEST
 
 ////////////////////////////////////////////////////////////////////////////////
+// Armed flip-flop skipping: an FF cone runs on its edge only when a net
+// it reads changed since its last sample
+
+static void s3_arm_run(bool arm, uint64_t runs, uint64_t skips)
+{
+   if (!arm)
+      setenv("NVC_SVSIM_ARM", "0", 1);
+   tkernel_t k;
+   tk_init(&k);
+   unsetenv("NVC_SVSIM_ARM");
+
+   const uint32_t pub = SVSIM_NET_PUB | SVSIM_NET_OUTPUT;
+   const tnet_t n[] = {
+      { "clk", 1, SVSIM_NET_INPUT, false, fake_sig(1, 0, 0) },
+      { "en", 1, SVSIM_NET_INPUT, false, fake_sig(1, 1, 0) },
+      { "d", 8, SVSIM_NET_INPUT, false, fake_sig(8, 3, 0) },
+      { "gclk_c", 1, 0, false, -1 },
+      { "gclk_a", 1, 0, false, -1 },
+      { "q1", 8, pub, false, fake_sig(8, 0, 0) },
+      { "q2", 8, pub, false, SIG_X(8) },
+      { "q3", 8, pub, false, SIG_X(8) },
+   };
+   const tedge_t e[] = { { S3_CLK, SVSIM_EDGE_POS, false } };
+   // The comb cones only size the FF shadow (slot 2 of s3_ff3)
+   const tcone_t c[] = {
+      { SVSIM_CONE_COMB, SVSIM_CF_RESET_RUN, { S3_CLK, S3_EN }, 2,
+        { S3_GC }, 1, -1, s3_gc },
+      { SVSIM_CONE_ASSIGN, 0, { S3_CLK, S3_EN }, 2, { S3_GA }, 1, -1, s3_ga },
+      { SVSIM_CONE_FF, 0, { S3_D }, 1, { S3_Q1 }, 1, 0, s3_ff1 },
+      { SVSIM_CONE_FF, 0, { S3_Q1 }, 1, { S3_Q3 }, 1, 0, s3_ff3 },
+   };
+   tmod_t *tm = tmod_new(k.mgr, "m", n, S3_NNETS, e, 1, c, 4);
+   tinst_t *ti = tinst_new(k.mgr, tm, n, NULL);
+   ck_assert(rt_svsim_finish_now(k.mgr));
+
+   const uint32_t gclk = rt_svsim_net_id(&(ti->ctx), S3_CLK);
+   const uint32_t gd = rt_svsim_net_id(&(ti->ctx), S3_D);
+   for (int t = 10; t <= 40; t += 10) {
+      tk_stim(&k, t, 1, ST_UPDATE, gclk, 1, 0);
+      tk_stim(&k, t + 5, 1, ST_UPDATE, gclk, 0, 0);
+   }
+   tk_stim(&k, 25, 0, ST_NBA, gd, 7, 0);
+   tk_run(&k, 100);
+
+   // Same values with and without skipping
+   ck_assert_str_eq(tk_events(&k, rt_svsim_net_id(&(ti->ctx), S3_Q1)),
+                    "10+2=3 30+2=7");
+   ck_assert_str_eq(tk_events(&k, rt_svsim_net_id(&(ti->ctx), S3_Q3)),
+                    "10+2=0 20+2=3 40+2=7");
+
+   rt_svsim_stats_t st;
+   rt_svsim_get_stats(k.mgr, &st);
+   ck_assert_int_eq(st.ff_runs, runs);
+   ck_assert_int_eq(st.ff_skips, skips);
+
+   tk_free(&k);
+   free(ti);
+   TFREE_MOD(tm);
+}
+
+START_TEST(test_rt_ff_arm)
+{
+   // Both cones run on the first edge; then q1 only after d changed
+   // (30), q3 only after q1 changed (20, 40)
+   s3_arm_run(true, 5, 3);
+
+   // NVC_SVSIM_ARM=0: every cone on every edge
+   s3_arm_run(false, 8, 0);
+}
+END_TEST
+
+////////////////////////////////////////////////////////////////////////////////
 // Clock divider and a copy of the derived clock (K0 p1)
 
 enum { S4_CLK, S4_D, S4_DIV, S4_DIVC, S4_Q2, S4_Q3, S4_NNETS };
@@ -1674,6 +1746,7 @@ Suite *get_svsim_tests(void)
    tcase_add_test(tc, test_rt_assign_chain);
    tcase_add_test(tc, test_rt_comb_latency);
    tcase_add_test(tc, test_rt_ff_delta);
+   tcase_add_test(tc, test_rt_ff_arm);
    tcase_add_test(tc, test_rt_divider);
    tcase_add_test(tc, test_rt_x_edges);
    tcase_add_test(tc, test_rt_oscillation);

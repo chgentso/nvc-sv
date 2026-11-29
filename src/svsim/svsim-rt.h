@@ -62,6 +62,8 @@ typedef struct {
    uint32_t ngroups;
    uint32_t arena_words;
    uint64_t visits;
+   uint64_t ff_runs;    // FF cone samples
+   uint64_t ff_skips;   // FF cones skipped on their edge (not armed)
 } rt_svsim_stats_t;
 
 // Kernel slots of a delta cycle (model_cycle_body)

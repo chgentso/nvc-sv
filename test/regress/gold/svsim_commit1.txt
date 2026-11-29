@@ -1,0 +1,12 @@
+10 w2=5a00000000000000000000000 w4=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx5a cnt=90 lo=5a hi=a5
+20 w2=5a5a000000000000000000000 w4=xxxxxxxxxxxxxxxxxxxxxxxxxxxxx5a5a cnt=180 lo=5a hi=a5
+30 w2=ff5a5a0000000000000000000 w4=xxxxxxxxxxxxxxxxxxxxxxxxxxx5a5aff cnt=435 lo=fe hi=00
+40 w2=ffff5a5a00000000000000000 w4=xxxxxxxxxxxxxxxxxxxxxxxxx5a5affff cnt=690 lo=fe hi=00
+50 w2=ffffff5a5a000000000000000 w4=Xffxxxxxxxxxxxxxxxxxxxxxx5a5affff cnt=945 lo=ff hi=zz
+60 w2=ffffffff5a5a0000000000000 w4=Xffxxxxxxxxxxxxxxxxxxxxxx5a5affff cnt=1200 lo=ff hi=zz
+70 w2=01ffffffff5a5a00000000000 w4=Xx1xxxxxxxxxxxxxxxxxxxxxx5a5affff cnt=0 lo=x1 hi=zz
+80 w2=0101ffffffff5a5a000000000 w4=Xx1xxxxxxxxxxxxxxxxxxxxxx5a5affff cnt=0 lo=x1 hi=zz
+90 w2=010101ffffffff5a5a0000000 w4=1xxxxxxxxxxxxxxxxxxxxxx5a5affffx1 cnt=0 lo=x0 hi=xe
+100 w2=00010101ffffffff5a5a00000 w4=xxxxxxxxxxxxxxxxxxxxx5a5affffx100 cnt=0 lo=00 hi=ff
+110 w2=0000010101ffffffff5a5a000 w4=xxxxxxxxxxxxxxxxxxx5a5affffx10000 cnt=0 lo=00 hi=ff
+120 w2=000000010101ffffffff5a5a0 w4=xxxxxxxxxxxxxxxxx5a5affffx1000000 cnt=0 lo=00 hi=ff

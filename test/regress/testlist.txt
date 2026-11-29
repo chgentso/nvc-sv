@@ -3570,3 +3570,8 @@ svsim_ff1       shell
 svsim_mem1      shell
 svsim_ff2       shell
 svsim_fin1      shell
+svsim_arm_ext1  shell
+svsim_arm_func1 shell
+svsim_arm_async1 shell
+svsim_arm_multi1 shell
+svsim_commit1   shell
