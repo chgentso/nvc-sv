@@ -125,7 +125,7 @@
 #include <stdbool.h>
 
 #define SVSIM_DESC_MAGIC   0x4d535653u   // "SVSM"
-#define SVSIM_ABI_VERSION  7
+#define SVSIM_ABI_VERSION  8
 
 #define SVSIM_NONE         UINT32_MAX     // Absent index
 
@@ -282,6 +282,7 @@ typedef struct _svsim_inst_ctx {
    intptr_t   run_base;     // SVSIM_MODE_RUN: dirty bit of case label 0
                             // (bit of `local` minus `local`)
    uint64_t   run_end;      // SVSIM_MODE_RUN: case label after the run
+   void      *marks;        // Runtime only: mark table of the local nets
 } svsim_inst_ctx_t;
 
 // A context the runtime allocates for generated code (x_svsim_inst_new)
