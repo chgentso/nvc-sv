@@ -211,7 +211,11 @@ SV cases:
   (only the order of lines inside one time step differs) and
   `glitch-within-time` (also the number of changes a monitor sees inside a
   time step, or whether it saw the time-0 event, while every end-of-step,
-  sampler and final value agrees); the VCD form is
+  sampler and final value agrees and the other reports are the same in
+  every time step, in any order and delta cycle) and `reports-within-time`
+  (as that, but a violation report repeats a different number of times
+  inside a time step: the number of evaluations of a case statement
+  follows the glitches); the VCD form is
   `l1-vcd/.../glitch-within-time` (rule `B-sv-order-within-time`; process
   order in the active region is open, LRM 4.6/4.7).
 - L2 against Icarus: `FZ` lines only (`x-sv-fz-lines-only`); sampler and

@@ -828,7 +828,9 @@ def sv_within_time(res_a, res_b):
     of changes inside a time step but every sampler, final and end-of-step
     monitor value agrees and the reports are the same in every time step
     (the LRM leaves both open in SV: process order in the active region,
-    LRM 4.6/4.7, and the 2026-11-29 per-time-step rule), else None."""
+    LRM 4.6/4.7, and the 2026-11-29 per-time-step rule),
+    "reports-within-time" if the reports differ only in how often they
+    repeat inside a time step, else None."""
     if sv_order_only(res_a, res_b):
         return "order-within-time"
     a, b = fz_lines(res_a.text), fz_lines(res_b.text)
@@ -844,9 +846,15 @@ def sv_within_time(res_a, res_b):
         return None
     # non-FZ lines (warnings, $finish note): the same reports in every time
     # step, in any order and in any delta cycle (per-time-step equivalence)
-    if _report_steps(res_a) != _report_steps(res_b):
-        return None
-    return "glitch-within-time"
+    ra, rb = _report_steps(res_a), _report_steps(res_b)
+    if ra == rb:
+        return "glitch-within-time"
+    if set(ra) == set(rb):
+        # a violation report repeats with every evaluation of its case
+        # statement, and the number of evaluations in a time step follows
+        # the glitches: the same reports at the same times, other counts
+        return "reports-within-time"
+    return None
 
 
 def _report_steps(res):

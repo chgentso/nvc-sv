@@ -144,12 +144,32 @@ class TestWithinTime(unittest.TestCase):
             u.replace("85ns", "95ns")
         self.assertIsNone(compare.sv_within_time(rr("default", b),
                                                  rr("ref", a)))
-        # a report missing or doubled is not B either
+        # a report missing is not B either; a doubled one only repeats
         c = REF.replace("FZ M 12 m0.s1 0011",
                         "FZ M 12 m0.s1 0111\nFZ M 12 m0.s1 0011")
         self.assertIsNone(compare.sv_within_time(rr("default", c),
                                                  rr("ref", a)))
-        self.assertIsNone(compare.sv_within_time(rr("default", c + u + u),
+        self.assertEqual(compare.sv_within_time(rr("default", c + u + u),
+                                                rr("ref", a)),
+                         "reports-within-time")
+
+    def test_report_repeats_are_class_b(self):
+        """A violation report repeated per evaluation: same time steps,
+        other counts."""
+        u = "** Warning: 85ns+1: unique case violation: no item\n"
+        a = REF + u + u + u
+        b = REF + u.replace("+1", "+2")
+        self.assertEqual(compare.sv_within_time(rr("default", b),
+                                                rr("ref", a)),
+                         "reports-within-time")
+        v = compare.compare_case({"ref": rr("ref", a),
+                                  "default": rr("default", b)},
+                                 meta={"lang": "sv"})
+        self.assertEqual(v.signatures(True)[0].split("/")[2],
+                         "reports-within-time")
+        # a report that vanishes from its time step is still a difference
+        c = REF
+        self.assertIsNone(compare.sv_within_time(rr("default", c),
                                                  rr("ref", a)))
 
     def test_value_is_not_b(self):
