@@ -21,6 +21,7 @@
 #include "hash.h"
 #include "ident.h"
 #include "jit/jit-priv.h"
+#include "svsim/svsim.h"
 #include "option.h"
 #include "printf.h"
 #include "thread.h"
@@ -353,6 +354,7 @@ code_cache_t *code_cache_new(void)
    shash_put(s, "nvc.pack", &__nvc_pack);
    shash_put(s, "nvc.unpack", &__nvc_unpack);
    shash_put(s, "nvc.vec4op", &__nvc_vec4op);
+   shash_put(s, "nvc.svsim_mark", &x_svsim_mark);
    shash_put(s, "nvc.drive_signal", &fast_drive_signal);
    shash_put(s, "nvc.sched_event", &fast_sched_event);
    shash_put(s, "nvc.sched_active", &fast_sched_active);

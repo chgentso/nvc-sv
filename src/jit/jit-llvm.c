@@ -162,6 +162,7 @@ typedef enum {
    LLVM_SCHED_INACTIVE,
    LLVM_LENGTH_FAIL,
    LLVM_INDEX_FAIL,
+   LLVM_SVSIM_MARK,
 
    LLVM_LAST_FN,
 } llvm_fn_t;
@@ -1196,6 +1197,20 @@ static LLVMValueRef llvm_get_fn(llvm_obj_t *obj, llvm_fn_t which)
          llvm_add_func_attr(obj, fn, FUNC_ATTR_NOCAPTURE, 1);
          llvm_add_func_attr(obj, fn, FUNC_ATTR_NOCAPTURE, 2);
          llvm_add_func_attr(obj, fn, FUNC_ATTR_NOCAPTURE, 3);
+      }
+      break;
+
+   case LLVM_SVSIM_MARK:
+      {
+         LLVMTypeRef args[] = {
+            obj->types[LLVM_PTR],
+            obj->types[LLVM_INT32]
+         };
+         obj->fntypes[which] = LLVMFunctionType(obj->types[LLVM_VOID], args,
+                                                ARRAY_LEN(args), false);
+
+         fn = llvm_add_fn(obj, "nvc.svsim_mark", obj->fntypes[which]);
+         llvm_add_func_attr(obj, fn, FUNC_ATTR_NOUNWIND, -1);
       }
       break;
 
@@ -2268,8 +2283,49 @@ static void cgen_op_csel(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
    cgen_sext_result(obj, cgb, ir, result);
 }
 
+static bool cgen_direct_call(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
+{
+#ifndef LLVM_HAS_OPAQUE_POINTERS
+   return false;
+#else
+   // The mark exit of --sv-engine=fast generated code is called for most
+   // stores that change a net: call the runtime function directly instead
+   // of through the entry of the intrinsic (which cannot fail or unwind)
+   static ident_t svsim_mark_i = NULL;
+   if (svsim_mark_i == NULL)
+      svsim_mark_i = ident_new("__svsim_mark");
+
+   jit_func_t *callee = jit_get_func(cgb->func->source->jit, ir->arg1.handle);
+   if (callee->name != svsim_mark_i)
+      return false;
+
+   // The relocation slot of the callee is still allocated in the order of
+   // the calls (jit_cache_prepare_slots)
+   if (cgb->func->use_relocs)
+      cgb->func->reloc_cursor++;
+
+   LLVMTypeRef int64_type = obj->types[LLVM_INT64];
+   LLVMValueRef ctx = LLVMBuildLoad2(obj->builder, int64_type,
+                                     cgb->func->argcache[0], "");
+   LLVMValueRef local = LLVMBuildLoad2(obj->builder, int64_type,
+                                       cgb->func->argcache[1], "");
+   LLVMValueRef args[] = {
+      LLVMBuildIntToPtr(obj->builder, ctx, obj->types[LLVM_PTR], ""),
+      LLVMBuildTrunc(obj->builder, local, obj->types[LLVM_INT32], ""),
+   };
+   llvm_call_fn(obj, LLVM_SVSIM_MARK, args, ARRAY_LEN(args));
+
+   // The intrinsic's result
+   LLVMBuildStore(obj->builder, llvm_int64(obj, 0), cgb->func->argcache[0]);
+   return true;
+#endif
+}
+
 static void cgen_op_call(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
 {
+   if (cgen_direct_call(obj, cgb, ir))
+      return;
+
    cgen_sync_irpos(obj, cgb, ir);
 
    LLVMValueRef fptr;

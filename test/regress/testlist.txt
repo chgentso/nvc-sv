@@ -3579,5 +3579,6 @@ svsim_2s1       shell
 svsim_force1    shell
 svsim_chunk1    shell
 svsim_chunk2    shell
+svsim_jitcache1 shell
 vlog_wide_inline1 verilog,gold
 vlog_wide_slice1 verilog,gold
