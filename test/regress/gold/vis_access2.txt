@@ -1,0 +1,18 @@
+r  vis_access2.clk  read or written by procedural code (vis_access2.sv:27)
+r  vis_access2.din  read or written by procedural code (vis_access2.sv:28)
+r  vis_access2.dout  read or written by procedural code (vis_access2.sv:28)
+-  vis_access2.dut.w  not needed before time zero
+r  vis_access2.dut.u  connected to a visible port (vis_access2.sv:22)
+r  vis_access2.dut.clk  connected to a visible port (vis_access2.sv:22)
+-  vis_access2.dut.a  not needed before time zero
+-  vis_access2.dut.y  not needed before time zero
+r  vis_access2.dut.u0.t  $dumpvars (vis_access2.sv:29)
+r  vis_access2.dut.u0.clk  $dumpvars (vis_access2.sv:29)
+r  vis_access2.dut.u0.a  $dumpvars (vis_access2.sv:29)
+r  vis_access2.dut.u0.q  $dumpvars (vis_access2.sv:29)
+-  vis_access2.dut.u1.t  not needed before time zero
+-  vis_access2.dut.u1.clk  not needed before time zero
+-  vis_access2.dut.u1.a  not needed before time zero
+-  vis_access2.dut.u1.q  not needed before time zero
+r  vis_access2.dut.c0.clk  read or written by procedural code (vis_access2.sv:13)
+r  vis_access2.dut.c0.v  read or written by procedural code (vis_access2.sv:13)

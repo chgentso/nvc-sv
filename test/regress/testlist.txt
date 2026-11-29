@@ -3593,6 +3593,9 @@ svsim_mark1     shell
 svsim_census1   shell
 vis_access1     shell
 vpi_access1     verilog,vpi,gold,$NVC_ACCESS=auto
+vhpi_access1    mixed,vhpi,gold,$NVC_ACCESS=auto
+vis_tcl1        shell,tcl
+vis_access2     shell
 svsim_force2    shell
 svsim_copy1     shell
 svsim_rsig1     shell

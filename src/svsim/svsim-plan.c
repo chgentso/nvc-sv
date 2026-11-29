@@ -52,6 +52,8 @@ typedef enum {
    OBS_DEPOSIT,
    OBS_PROCEDURAL,
    OBS_DUMPVARS,
+   OBS_KERNEL,
+   OBS_CHILD_PORT,
    OBS_OPTION,
    OBS_UNKNOWN,
    OBS_LAST = OBS_UNKNOWN
@@ -72,6 +74,8 @@ static const char *obs_str[] = {
    [OBS_DEPOSIT]      = "$readmem or $deposit target",
    [OBS_PROCEDURAL]   = "read or written by procedural code",
    [OBS_DUMPVARS]     = "$dumpvars",
+   [OBS_KERNEL]       = "read or written by a kernel process",
+   [OBS_CHILD_PORT]   = "connected to a visible port",
    [OBS_OPTION]       = "access option",
    [OBS_UNKNOWN]      = "not in the plan",
 };
@@ -92,7 +96,20 @@ typedef struct _plan_block {
    bool         iface;
    hash_t      *marks;     // Declaration -> obs_t for this instance
    struct _plan_block *next_same_body;
+   struct _plan_block *parent;   // Enclosing Verilog instance or scope
 } plan_block_t;
+
+typedef struct {
+   char *suffix;            // Normalised name of the scope
+   int   levels;            // 0 for every level below
+} dumpscope_t;
+
+// What svsim found for the nets of a body it runs (svsim_plan_set_kernel):
+// the nets of its cones, and those that kernel processes read or write
+typedef struct {
+   hset_t *modelled;
+   hset_t *kernel;
+} kernel_refs_t;
 
 typedef struct {
    vlog_node_t    decl;
@@ -106,21 +123,28 @@ struct _svsim_plan {
    A(plan_block_t *) blocks;   // In tree order
    hash_t           *block_map;
    hash_t           *obs;      // Declaration -> obs_t
+   hash_t           *proc;     // Declaration -> obs_t (procedural code)
+   hash_t           *kernel;   // Body -> kernel_refs_t
    A(obs_t *)        obs_pool;
    hset_t           *bodies;   // Bodies scanned
    hset_t           *port_nets;
    hash_t           *drivers;  // Declaration -> continuous drivers
    hash_t           *body_first;   // Body -> first plan_block_t
    A(href_t)         hrefs;
-   bool              dumpvars;
+   bool              dumpvars;     // Every signal
+   bool              dumpvars_seen;
    loc_t             dumpvars_loc;
+   A(dumpscope_t)    dumpscopes;
+   bool              finalised;
 };
 
 typedef struct {
-   svsim_plan_t *plan;
-   vlog_node_t   top;
-   const loc_t  *loc;
-   bool          procedural;
+   svsim_plan_t  *plan;
+   vlog_node_t    top;
+   const loc_t   *loc;
+   bool           procedural;
+   hash_t        *marks;
+   access_level_t level;
 } mark_ctx_t;
 
 static svsim_plan_t *current_plan = NULL;
@@ -251,6 +275,75 @@ static void mark_target(mark_ctx_t *mc, vlog_node_t v, obs_kind_t kind)
    }
 }
 
+static void mark_dumpvars(mark_ctx_t *mc, vlog_node_t v)
+{
+   // $dumpvars with no scope reads every signal, else the signals of the
+   // scopes it names down to the given number of levels (0 for all) and
+   // the variables it names; a name relative to the calling module
+   // matches every instance whose path ends with it
+
+   svsim_plan_t *p = mc->plan;
+   if (p->dumpvars)
+      return;
+
+   const int nparams = vlog_params(v);
+   int64_t levels = 0;
+   if (nparams > 0 && !vlog_get_const(vlog_param(v, 0), &levels))
+      levels = 0;
+
+   bool all = nparams < 2;
+   for (int i = 1; i < nparams && !all; i++) {
+      vlog_node_t a = vlog_param(v, i);
+      LOCAL_TEXT_BUF tb = tb_new();
+      switch (vlog_kind(a)) {
+      case V_REF:
+         if (vlog_has_ref(a) && plan_decl(vlog_ref(a)) != NULL) {
+            mark(p, vlog_ref(a), ACCESS_READ, OBS_DUMPVARS, vlog_loc(v));
+            continue;
+         }
+         access_normalise(istr(vlog_ident(a)), tb);
+         break;
+      case V_HIER_REF:
+         if (vlog_has_ref(a) && plan_decl(vlog_ref(a)) != NULL) {
+            add_href(p, a, ACCESS_READ, OBS_DUMPVARS, vlog_loc(v));
+            continue;
+         }
+         else if (vlog_has_value(a) && !href_path(vlog_value(a), tb)) {
+            all = true;
+            continue;
+         }
+         if (vlog_ident(a) != ident_new("$self")) {
+            if (tb_len(tb) > 0)
+               tb_append(tb, '.');
+            access_normalise(istr(vlog_ident(a)), tb);
+         }
+         break;
+      default:
+         all = true;
+         continue;
+      }
+
+      if (tb_len(tb) == 0)
+         all = true;
+      else {
+         dumpscope_t ds = {
+            .suffix = tb_claim(tb),
+            .levels = levels < 0 ? 0 : levels,
+         };
+         APUSH(p->dumpscopes, ds);
+      }
+   }
+
+   if (all) {
+      p->dumpvars = true;
+      p->dumpvars_loc = *vlog_loc(v);
+   }
+   else if (!p->dumpvars_seen)
+      p->dumpvars_loc = *vlog_loc(v);
+
+   p->dumpvars_seen = true;
+}
+
 static void mark_cb(vlog_node_t v, void *arg)
 {
    mark_ctx_t *mc = arg;
@@ -258,7 +351,8 @@ static void mark_cb(vlog_node_t v, void *arg)
    switch (vlog_kind(v)) {
    case V_REF:
       if (mc->procedural && vlog_has_ref(v))
-         mark(mc->plan, vlog_ref(v), ACCESS_READ, OBS_PROCEDURAL, mc->loc);
+         mark_in(mc->plan, mc->plan->proc, vlog_ref(v), ACCESS_READ,
+                 OBS_PROCEDURAL, mc->loc);
       break;
    case V_HIER_REF:
       if (vlog_has_ref(v))
@@ -288,12 +382,8 @@ static void mark_cb(vlog_node_t v, void *arg)
             mark_target(mc, vlog_param(v, 1), OBS_DEPOSIT);
          else if (strcmp(name, "$deposit") == 0 && nparams >= 1)
             mark_target(mc, vlog_param(v, 0), OBS_DEPOSIT);
-         else if (strcmp(name, "$dumpvars") == 0 && !mc->plan->dumpvars) {
-            // Every signal: the scopes named by the arguments are not
-            // resolved yet
-            mc->plan->dumpvars = true;
-            mc->plan->dumpvars_loc = *vlog_loc(v);
-         }
+         else if (strcmp(name, "$dumpvars") == 0)
+            mark_dumpvars(mc, v);
       }
       break;
    default:
@@ -667,7 +757,7 @@ static void scan_body(svsim_plan_t *p, vlog_node_t body)
 // Instances
 
 static void walk_block(svsim_plan_t *p, tree_t b, const char *ppath,
-                       bool parent_vhdl, bool top)
+                       plan_block_t *parent, bool parent_vhdl, bool top)
 {
    if (tree_kind(b) != T_BLOCK || tree_decls(b) == 0)
       return;
@@ -697,6 +787,7 @@ static void walk_block(svsim_plan_t *p, tree_t b, const char *ppath,
       pb->mixed = parent_vhdl;
       pb->shim  = find_vhdl_shim_entity(b) != NULL;
       pb->iface = !!(vlog_flags(body) & VLOG_F_INTERFACE);
+      pb->parent = parent;
 
       APUSH(p->blocks, pb);
       hash_put(p->block_map, b, pb);
@@ -715,9 +806,11 @@ static void walk_block(svsim_plan_t *p, tree_t b, const char *ppath,
       }
    }
 
+   plan_block_t *self = is_vlog ? p->blocks.items[p->blocks.count - 1] : NULL;
+
    const int nstmts = tree_stmts(b);
    for (int i = 0; i < nstmts; i++)
-      walk_block(p, tree_stmt(b, i), tb_get(tb), !is_vlog, false);
+      walk_block(p, tree_stmt(b, i), tb_get(tb), self, !is_vlog, false);
 }
 
 static bool path_ends_with(const char *path, const char *suffix)
@@ -790,6 +883,8 @@ svsim_plan_t *svsim_plan_build(tree_t top)
    svsim_plan_t *p = xcalloc(sizeof(svsim_plan_t));
    p->block_map = hash_new(256);
    p->obs       = hash_new(1024);
+   p->proc      = hash_new(1024);
+   p->kernel    = hash_new(64);
    p->bodies    = hset_new(256);
    p->port_nets = hset_new(256);
    p->drivers   = hash_new(1024);
@@ -797,7 +892,7 @@ svsim_plan_t *svsim_plan_build(tree_t top)
 
    const int ntops = tree_stmts(top);
    for (int i = 0; i < ntops; i++)
-      walk_block(p, tree_stmt(top, i), NULL, false, true);
+      walk_block(p, tree_stmt(top, i), NULL, NULL, false, true);
 
    resolve_hrefs(p);
 
@@ -827,6 +922,21 @@ void svsim_plan_free(svsim_plan_t *p)
    for (int i = 0; i < p->obs_pool.count; i++)
       free(p->obs_pool.items[i]);
    ACLEAR(p->obs_pool);
+
+   for (int i = 0; i < p->dumpscopes.count; i++)
+      free(p->dumpscopes.items[i].suffix);
+   ACLEAR(p->dumpscopes);
+
+   const void *key;
+   void *value;
+   for (hash_iter_t it = HASH_BEGIN; hash_iter(p->kernel, &it, &key, &value); ) {
+      kernel_refs_t *kr = value;
+      hset_free(kr->modelled);
+      hset_free(kr->kernel);
+      free(kr);
+   }
+   hash_free(p->kernel);
+   hash_free(p->proc);
 
    hash_free(p->block_map);
    hash_free(p->obs);
@@ -865,9 +975,35 @@ static void decl_path(const plan_block_t *pb, vlog_node_t decl,
    access_normalise(id, tb);
 }
 
-static access_level_t block_level(svsim_plan_t *p, const plan_block_t *pb,
-                                  vlog_node_t decl, obs_kind_t *kind,
-                                  const loc_t **loc, const char **why)
+static bool dumpvars_scope(svsim_plan_t *p, const plan_block_t *pb)
+{
+   // Whether $dumpvars names this instance or a scope above it within the
+   // number of levels it was given
+
+   for (int i = 0; i < p->dumpscopes.count; i++) {
+      const dumpscope_t *ds = &(p->dumpscopes.items[i]);
+      LOCAL_TEXT_BUF tb = tb_new();
+      tb_cat(tb, pb->path);
+      for (int depth = 0; ; depth++) {
+         if (ds->levels > 0 && depth >= ds->levels)
+            break;
+         else if (path_ends_with(tb_get(tb), ds->suffix))
+            return true;
+
+         const char *dot = strrchr(tb_get(tb), '.');
+         if (dot == NULL)
+            break;
+         tb_trim(tb, dot - tb_get(tb));
+      }
+   }
+
+   return false;
+}
+
+static access_level_t block_level_ex(svsim_plan_t *p, const plan_block_t *pb,
+                                     vlog_node_t decl, bool procedural,
+                                     obs_kind_t *kind, const loc_t **loc,
+                                     const char **why)
 {
    access_level_t level = ACCESS_NONE;
    *kind = OBS_NONE;
@@ -893,12 +1029,25 @@ static access_level_t block_level(svsim_plan_t *p, const plan_block_t *pb,
    if (o != NULL)
       CONSIDER(o->level, o->kind, &(o->loc));
 
+   if (procedural) {
+      // In a body run by svsim the kernel processes are those it did not
+      // make cones of: they read and write the nets it found for them,
+      // whatever their form (svsim_plan_set_kernel)
+      const kernel_refs_t *kr = hash_get(p->kernel, pb->body);
+      if (kr != NULL && hset_contains(kr->modelled, decl)) {
+         if (hset_contains(kr->kernel, decl))
+            CONSIDER(ACCESS_READ, OBS_KERNEL, NULL);
+      }
+      else if ((o = hash_get(p->proc, decl)) != NULL)
+         CONSIDER(o->level, o->kind, &(o->loc));
+   }
+
    if (pb->marks != NULL && (o = hash_get(pb->marks, decl)) != NULL)
       CONSIDER(o->level, o->kind, &(o->loc));
 
    if (pb->iface)
       CONSIDER(ACCESS_READ, OBS_INTERFACE, NULL);
-   if (p->dumpvars)
+   if (p->dumpvars || (p->dumpscopes.count > 0 && dumpvars_scope(p, pb)))
       CONSIDER(ACCESS_READ, OBS_DUMPVARS, &(p->dumpvars_loc));
 
    if (level < ACCESS_RW) {
@@ -918,6 +1067,259 @@ static access_level_t block_level(svsim_plan_t *p, const plan_block_t *pb,
 #undef CONSIDER
 
    return level;
+}
+
+static access_level_t block_level(svsim_plan_t *p, const plan_block_t *pb,
+                                  vlog_node_t decl, obs_kind_t *kind,
+                                  const loc_t **loc, const char **why)
+{
+   return block_level_ex(p, pb, decl, true, kind, loc, why);
+}
+
+static bool propagates(obs_kind_t kind)
+{
+   // Observers of a child port which also observe the actual: the code
+   // that reads or writes the port reads or writes the same storage
+   switch (kind) {
+   case OBS_NONE:
+   case OBS_TOP_PORT:
+   case OBS_INTERFACE:
+   case OBS_DUMPVARS:
+   case OBS_OPTION:
+   case OBS_UNKNOWN:
+      return false;
+   default:
+      return true;
+   }
+}
+
+static vlog_node_t conn_formal(vlog_node_t cb, vlog_node_t conn, int pos)
+{
+   const int nports = vlog_ports(cb);
+   for (int n = 0; n < nports; n++) {
+      vlog_node_t ref = vlog_port(cb, n);
+      if (vlog_kind(ref) != V_REF || !vlog_has_ref(ref))
+         continue;
+      vlog_node_t pd = vlog_ref(ref);
+      if (vlog_has_ident(conn) ? vlog_ident(pd) == vlog_ident(conn) : n == pos)
+         return pd;
+   }
+
+   return NULL;
+}
+
+static void actual_read_cb(vlog_node_t v, void *arg)
+{
+   mark_ctx_t *mc = arg;
+   if (vlog_kind(v) == V_REF && vlog_has_ref(v))
+      mark_in(mc->plan, mc->marks, vlog_ref(v), mc->level, OBS_CHILD_PORT,
+              mc->loc);
+}
+
+static void propagate_child_ports(svsim_plan_t *p)
+{
+   // A port that an observer of section 1 makes visible in a child
+   // instance makes the nets of its actual visible in the parent: a
+   // bound instance or a checker reads its ports in kernel processes, and
+   // a port connected to a whole net is that net.  Children follow their
+   // parents in the block list, so one pass from the end reaches every
+   // level.
+
+   hash_t *body_insts = hash_new(64);   // Body -> (name -> V_MOD_INST)
+
+   for (int i = p->blocks.count - 1; i >= 0; i--) {
+      plan_block_t *cpb = p->blocks.items[i];
+      plan_block_t *ppb = cpb->parent;
+      if (ppb == NULL || cpb->shim || cpb->iface)
+         continue;
+
+      hash_t *insts = hash_get(body_insts, ppb->body);
+      if (insts == NULL) {
+         insts = hash_new(16);
+         hash_put(body_insts, ppb->body, insts);
+         const int nbs = vlog_stmts(ppb->body);
+         for (int j = 0; j < nbs; j++) {
+            vlog_node_t list = vlog_stmt(ppb->body, j);
+            if (vlog_kind(list) != V_INST_LIST)
+               continue;
+
+            const int ninsts = vlog_stmts(list);
+            for (int k = 0; k < ninsts; k++) {
+               vlog_node_t inst = vlog_stmt(list, k);
+               if (vlog_kind(inst) == V_MOD_INST && vlog_has_ident(inst))
+                  hash_put(insts, vlog_ident(inst), inst);
+            }
+         }
+      }
+
+      vlog_node_t inst = hash_get(insts, tree_ident(cpb->block));
+      if (inst == NULL)
+         continue;
+
+      const int nconns = vlog_params(inst);
+      for (int j = 0; j < nconns; j++) {
+         vlog_node_t conn = vlog_param(inst, j);
+         if (vlog_kind(conn) != V_PORT_CONN || !vlog_has_value(conn))
+            continue;
+
+         vlog_node_t formal = plan_decl(conn_formal(cpb->body, conn, j));
+         if (formal == NULL)
+            continue;
+
+         obs_kind_t kind;
+         const loc_t *loc;
+         const char *spec;
+         const access_level_t level =
+            block_level(p, cpb, formal, &kind, &loc, &spec);
+         if (level == ACCESS_NONE || !propagates(kind))
+            continue;
+
+         if (ppb->marks == NULL)
+            ppb->marks = hash_new(16);
+
+         mark_ctx_t mc = {
+            .plan  = p,
+            .marks = ppb->marks,
+            .level = level,
+            .loc   = vlog_loc(conn),
+         };
+         vlog_visit(vlog_value(conn), actual_read_cb, &mc);
+      }
+   }
+
+   const void *key;
+   void *value;
+   for (hash_iter_t it = HASH_BEGIN;
+        hash_iter(body_insts, &it, &key, &value); )
+      hash_free(value);
+   hash_free(body_insts);
+}
+
+void svsim_plan_finalise(svsim_plan_t *p)
+{
+   if (p == NULL || p->finalised)
+      return;
+
+   p->finalised = true;
+   propagate_child_ports(p);
+}
+
+bool svsim_plan_body_hidden(svsim_plan_t *p, vlog_node_t body,
+                            vlog_node_t decl)
+{
+   // Hidden in every instance of the body by the observers known without
+   // the kernel processes, which svsim decides when it lowers the body
+
+   if ((decl = plan_decl(decl)) == NULL)
+      return false;
+
+   const plan_block_t *pb = hash_get(p->body_first, body);
+   if (pb == NULL)
+      return false;
+
+   for (; pb != NULL; pb = pb->next_same_body) {
+      obs_kind_t kind;
+      const loc_t *loc;
+      const char *spec;
+      if (block_level_ex(p, pb, decl, false, &kind, &loc, &spec)
+          != ACCESS_NONE)
+         return false;
+   }
+
+   return true;
+}
+
+void svsim_plan_set_kernel(svsim_plan_t *p, vlog_node_t body,
+                           vlog_node_t *modelled, unsigned nmodelled,
+                           vlog_node_t *kernel, unsigned nkernel)
+{
+   kernel_refs_t *kr = hash_get(p->kernel, body);
+   if (kr == NULL) {
+      kr = xcalloc(sizeof(kernel_refs_t));
+      kr->modelled = hset_new(MAX(16, nmodelled * 2));
+      kr->kernel = hset_new(MAX(16, nkernel * 2));
+      hash_put(p->kernel, body, kr);
+   }
+
+   for (unsigned i = 0; i < nmodelled; i++) {
+      vlog_node_t d = plan_decl(modelled[i]);
+      if (d != NULL)
+         hset_insert(kr->modelled, d);
+   }
+
+   for (unsigned i = 0; i < nkernel; i++) {
+      vlog_node_t d = plan_decl(kernel[i]);
+      if (d != NULL)
+         hset_insert(kr->kernel, d);
+   }
+}
+
+static bool name_eq(ident_t id, const char *name, size_t len)
+{
+   const char *str = istr(id);
+   return strncasecmp(str, name, len) == 0 && str[len] == '\0';
+}
+
+bool svsim_plan_check_path(tree_t block, const char *path, bool write,
+                           char **msg)
+{
+   // PATH names generate scopes or instances below BLOCK, then a signal
+   // declared there, with '/', '.' or ':' between the names
+
+   if (current_plan == NULL || block == NULL)
+      return true;
+
+   const char *elem = path;
+   for (;;) {
+      while (*elem == '/' || *elem == '.' || *elem == ':')
+         elem++;
+      const size_t len = strcspn(elem, "/.:");
+      if (len == 0)
+         return true;
+
+      const char *next = elem + len;
+      while (*next == '/' || *next == '.' || *next == ':')
+         next++;
+
+      if (*next != '\0') {
+         tree_t child = NULL;
+         const int nstmts = tree_stmts(block);
+         for (int i = 0; i < nstmts && child == NULL; i++) {
+            tree_t s = tree_stmt(block, i);
+            if (tree_kind(s) == T_BLOCK && name_eq(tree_ident(s), elem, len))
+               child = s;
+         }
+
+         if (child == NULL)
+            return true;
+
+         block = child;
+         elem = next;
+         continue;
+      }
+
+      const plan_block_t *pb = hash_get(current_plan->block_map, block);
+      if (pb == NULL)
+         return true;
+
+      const int ndecls = vlog_decls(pb->body);
+      for (int i = 0; i < ndecls; i++) {
+         vlog_node_t d = vlog_decl(pb->body, i);
+         switch (vlog_kind(d)) {
+         case V_NET_DECL:
+         case V_VAR_DECL:
+         case V_PORT_DECL:
+            if (name_eq(vlog_ident(d), elem, len)) {
+               return svsim_plan_check(block, d, NULL, write, msg);
+            }
+            break;
+         default:
+            break;
+         }
+      }
+
+      return true;
+   }
 }
 
 static void format_why(obs_kind_t kind, const loc_t *loc, const char *spec,
@@ -964,6 +1366,14 @@ bool svsim_plan_check(tree_t block, vlog_node_t decl, const char *name,
    // also be forced and deposited
    if (svsim_plan_level(current_plan, block, decl, NULL) != ACCESS_NONE)
       return true;
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   if (name == NULL) {
+      const plan_block_t *pb = hash_get(current_plan->block_map, block);
+      assert(pb != NULL);   // Else visible
+      decl_path(pb, plan_decl(decl), tb);
+      name = tb_get(tb);
+   }
 
    const char *dot = strrchr(name, '.');
    const int scope_len = dot == NULL ? strlen(name) : dot - name;

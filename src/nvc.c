@@ -192,6 +192,9 @@ static int scan_cmd(int start, int argc, char **argv)
    return argc;
 }
 
+static svsim_plan_t *access_plan_new(tree_t top);
+static svsim_plan_t *access_plan_ready(svsim_plan_t *p);
+
 static bool run_args_need_islands(int start, int argc, char **argv)
 {
    // Run options with which --sv-engine=fast falls back to RTL islands
@@ -1759,37 +1762,18 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
                                || state->plugins != NULL
                                || !opt_get_int(OPT_ISLAND_FAST));
 
+   svsim_plan_t *access_plan = access_plan_new(top);
+
+   // With -e and -r in one command the design was lowered while it was
+   // elaborated, before the plan existed: the nets it hides keep their
+   // kernel signals then (lowering again in the same process is not safe)
    if (state->model == NULL) {
       state->model = model_new(state->jit, state->cover);
       vlog_set_fold_context(state->mir, state->jit);
       reheat(top, state->registry, state->mir, state->cover, state->model);
    }
 
-   svsim_plan_t *access_plan = NULL;
-   const bool access_full = access_is_full(NULL);
-   if (!access_full || access_report_file() != NULL) {
-      access_plan = svsim_plan_build(top);
-
-      const char *report = access_report_file();
-      if (report != NULL && *report != '\0') {
-         FILE *f = fopen(report, "w");
-         if (f == NULL)
-            fatal_errno("cannot create %s", report);
-         svsim_plan_report(access_plan, f);
-         fclose(f);
-      }
-      else if (report != NULL)
-         svsim_plan_report(access_plan, stdout);
-
-      if (access_full) {
-         svsim_plan_free(access_plan);
-         access_plan = NULL;
-      }
-      else {
-         access_print_notes();
-         svsim_plan_set_current(access_plan);
-      }
-   }
+   access_plan = access_plan_ready(access_plan);
 
    if (nplusargs > 0)
       vhpi_set_plusargs(state->vhpi, nplusargs, plusargs);
@@ -1845,6 +1829,51 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
    argv += next_cmd - 1;
 
    return rc == 0 && argc > 1 ? process_command(argc, argv, state) : rc;
+}
+
+static svsim_plan_t *access_plan_new(tree_t top)
+{
+   // The plan of signal visibility is made before the design is lowered:
+   // the svsim lowering leaves out the kernel signals of hidden nets
+
+   const bool full = access_is_full(NULL);
+   if (full && access_report_file() == NULL)
+      return NULL;
+
+   svsim_plan_t *p = svsim_plan_build(top);
+   if (!full)
+      svsim_plan_set_current(p);
+
+   return p;
+}
+
+static svsim_plan_t *access_plan_ready(svsim_plan_t *p)
+{
+   // After the lowering: the report, and the plan the run-time checks use
+
+   if (p == NULL)
+      return NULL;
+
+   svsim_plan_finalise(p);
+
+   const char *report = access_report_file();
+   if (report != NULL && *report != '\0') {
+      FILE *f = fopen(report, "w");
+      if (f == NULL)
+         fatal_errno("cannot create %s", report);
+      svsim_plan_report(p, f);
+      fclose(f);
+   }
+   else if (report != NULL)
+      svsim_plan_report(p, stdout);
+
+   if (access_is_full(NULL)) {
+      svsim_plan_free(p);
+      return NULL;
+   }
+
+   access_print_notes();
+   return p;
 }
 
 static int print_deps_cmd(int argc, char **argv, cmd_state_t *state)
@@ -2360,12 +2389,17 @@ static int do_cmd(int argc, char **argv, cmd_state_t *state)
    }
 
    access_imply_full("--do");
+   access_finalise();
+
+   svsim_plan_t *access_plan = top != NULL ? access_plan_new(top) : NULL;
 
    if (top != NULL && state->model == NULL) {
       state->model = model_new(state->jit, NULL);
       vlog_set_fold_context(state->mir, state->jit);
       reheat(top, state->registry, state->mir, NULL, state->model);
    }
+
+   access_plan = access_plan_ready(access_plan);
 
    if (state->model != NULL) {
       vhpi_context_initialise(state->vhpi, top, state->model, state->jit);
@@ -2384,11 +2418,13 @@ static int do_cmd(int argc, char **argv, cmd_state_t *state)
    for (int i = optind; i < next_cmd; i++) {
       if (!shell_do(sh, argv[i])) {
          shell_free(sh);
+         svsim_plan_free(access_plan);
          return EXIT_FAILURE;
       }
    }
 
    shell_free(sh);
+   svsim_plan_free(access_plan);
 #else
    fatal("compiled without TCL support");
 #endif
@@ -2454,12 +2490,17 @@ static int interact_cmd(int argc, char **argv, cmd_state_t *state)
    }
 
    access_imply_full("-i");
+   access_finalise();
+
+   svsim_plan_t *access_plan = top != NULL ? access_plan_new(top) : NULL;
 
    if (top != NULL && state->model == NULL) {
       state->model = model_new(state->jit, NULL);
       vlog_set_fold_context(state->mir, state->jit);
       reheat(top, state->registry, state->mir, NULL, state->model);
    }
+
+   access_plan = access_plan_ready(access_plan);
 
    if (state->model != NULL) {
       vhpi_context_initialise(state->vhpi, top, state->model, state->jit);
@@ -2474,6 +2515,7 @@ static int interact_cmd(int argc, char **argv, cmd_state_t *state)
    shell_interact(sh);
 
    shell_free(sh);
+   svsim_plan_free(access_plan);
 #else
    fatal("compiled without TCL support");
 #endif

@@ -30,6 +30,7 @@
 #include "rt/model.h"
 #include "rt/mtprof.h"
 #include "rt/structs.h"
+#include "svsim/svsim-plan.h"
 #include "tree.h"
 #include "type.h"
 #include "vhpi/vhpi-macros.h"
@@ -2831,6 +2832,8 @@ vhpiHandleT vhpi_handle(vhpiOneToOneT type, vhpiHandleT referenceHandle)
    return NULL;
 }
 
+static bool vhpi_is_verilog_block(tree_t t);
+
 DLLEXPORT
 vhpiHandleT vhpi_handle_by_name(const char *name, vhpiHandleT scope)
 {
@@ -2915,6 +2918,24 @@ vhpiHandleT vhpi_handle_by_name(const char *name, vhpiHandleT scope)
       }
 
       if (!found) {
+         // A signal of a Verilog module is not a VHPI object, but one the
+         // access plan hides (--access) gives the same error as in VPI
+         char *msg = NULL;
+         if (region != NULL && vhpi_is_verilog_block(where->tree)) {
+            LOCAL_TEXT_BUF rest = tb_new();
+            tb_cat(rest, elem);
+            for (char *e; (e = strtok_r(NULL, ":.", &saveptr)); ) {
+               tb_append(rest, '.');
+               tb_cat(rest, e);
+            }
+            if (!svsim_plan_check_path(where->tree, tb_get(rest), false,
+                                       &msg)) {
+               vhpi_error(vhpiError, obj_loc(where), "%s", msg);
+               free(msg);
+               return NULL;
+            }
+         }
+
          vhpi_error(vhpiError, obj_loc(where), "suffix %s not found in prefix "
                     "of class %s", elem, vhpi_class_str(where->kind));
          return NULL;
