@@ -4867,12 +4867,10 @@ static void vlog_island_write(vlog_gen_t *g, mir_value_t a_off,
    mir_build_island_store(g->mu, g->island_state, a_off, b_off, elem, value);
 }
 
-static bool vlog_island_single_word_slice(vlog_gen_t *g,
-                                          const vlog_select_t *sel,
-                                          unsigned slice_w,
-                                          uint32_t *byte_off_out,
-                                          unsigned *word_w_out,
-                                          unsigned *in_word_pos_out)
+static bool vlog_island_slice_words(vlog_gen_t *g, const vlog_select_t *sel,
+                                    unsigned slice_w, uint32_t *byte_off_out,
+                                    unsigned *word_w_out,
+                                    unsigned *in_word_pos_out)
 {
    if (sel->island_width <= 64 || slice_w == 0 || slice_w > 64)
       return false;
@@ -4894,11 +4892,15 @@ static bool vlog_island_single_word_slice(vlog_gen_t *g,
    const uint32_t msb = W - (uint32_t)pos - 1u;
    const uint32_t w0 = lsb >> 6;
    const uint32_t w1 = msb >> 6;
-   if (w0 != w1)
-      return false;
+   if (w1 > w0 + 1 || (w1 > w0 && W <= 128))
+      return false;   // A value of two words is accessed as a whole
 
+   // The slice lies in word w0, or in words w0 and w0 + 1 of a value wider
+   // than two words, which are then accessed as one value of up to 128
+   // bits instead of the whole value
    const uint32_t nwords = (W + 63u) >> 6;
-   const unsigned word_w = ((w0 + 1u) * 64u <= W) ? 64u : (W - w0 * 64u);
+   const unsigned word_w = ((w1 + 1u) * 64u <= W)
+      ? (w1 - w0 + 1u) * 64u : (W - w0 * 64u);
    const unsigned in_word_pos = (w0 * 64u + word_w) - (W - (uint32_t)pos);
 
    *byte_off_out = ((uint32_t)elem_c * nwords + w0) * 8u;
@@ -4964,8 +4966,8 @@ static void vlog_island_store_part_raw(vlog_gen_t *g,
 
    uint32_t wbyte_off = 0;
    unsigned word_w = 0, in_word_pos = 0;
-   if (vlog_island_single_word_slice(g, lval, part_w, &wbyte_off, &word_w,
-                                     &in_word_pos)) {
+   if (vlog_island_slice_words(g, lval, part_w, &wbyte_off, &word_w,
+                               &in_word_pos)) {
       mir_type_t word_t = lval->island_two_state
          ? mir_vec2_type(g->mu, word_w, false)
          : mir_vec4_type(g->mu, word_w, false);
@@ -10356,8 +10358,8 @@ static mir_value_t vlog_lower_full_select(vlog_gen_t *g,
    if (select->island_sig_plus1 > 0) {
       uint32_t wbyte_off = 0;
       unsigned word_w = 0, in_word_pos = 0;
-      if (vlog_island_single_word_slice(g, select, select->size, &wbyte_off,
-                                        &word_w, &in_word_pos)) {
+      if (vlog_island_slice_words(g, select, select->size, &wbyte_off,
+                                  &word_w, &in_word_pos)) {
          mir_type_t t_offset = mir_offset_type(g->mu);
          mir_type_t word_t = select->island_two_state
             ? mir_vec2_type(g->mu, word_w, false)

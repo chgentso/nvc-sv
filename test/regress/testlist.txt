@@ -3580,3 +3580,4 @@ svsim_force1    shell
 svsim_chunk1    shell
 svsim_chunk2    shell
 vlog_wide_inline1 verilog,gold
+vlog_wide_slice1 verilog,gold
