@@ -306,6 +306,9 @@ class SInst:
     label: str
     module: str
     ports: List[SPMap]
+    # overrides of module parameters (#(.P(v))); a parameter not listed keeps
+    # its default
+    params: List[Any] = field(default_factory=list)   # SLParam
 
 
 @node("sv_genfor")
@@ -346,6 +349,10 @@ class SModule:
     lparams: List[SLParam]
     signals: List[SSignal]
     items: List[Any]
+    # overridable parameters, `module m #(parameter int P = v)`: readable
+    # constants inside the module, set per instance (whole-design
+    # optimisation tests: constants through the hierarchy)
+    params: List[SLParam] = field(default_factory=list)
 
 
 @node("sv_design")
@@ -396,6 +403,9 @@ class STb:
     observe: Any            # ir.Observe
     dump: List[str]         # hierarchical names (below dut) in the final dump
     clean_from: int = 0     # first sampler cycle of the 2-state projection
+    # access specs ("r:GLOB", "rw:GLOB", "-GLOB") of the access file of the
+    # case (--access-file); empty: the case has no access file
+    access: List[str] = field(default_factory=list)
 
 
 @node("sv_case_")
@@ -782,7 +792,7 @@ class _Check:
                 self.err(where, "bad port direction")
             self.ty(where, p.t)
             decl(p.name, p.t)
-        for lp in m.lparams:
+        for lp in m.lparams + m.params:
             decl(lp.name, SvT(32, True, True))
         for s in m.signals:
             if s.name not in env:
@@ -805,7 +815,7 @@ class _Check:
                          (n, drivers[n], what))
             drivers[n] = what
 
-        lpar = {lp.name for lp in m.lparams}
+        lpar = {lp.name for lp in m.lparams + m.params}
         items = list(m.items)
         for it in items:
             self.item(where, it, env, sig, drive, mods, lpar, ())
@@ -902,6 +912,13 @@ class _Check:
                 self.err(where, "unknown module %s" % it.module)
                 return
             formals = {p.name: p for p in child.ports}
+            known = {lp.name for lp in child.params}
+            for lp in it.params:
+                if lp.name not in known:
+                    self.err(where, "%s: %s is not a parameter of %s" %
+                             (it.label, lp.name, it.module))
+            if len({lp.name for lp in it.params}) != len(it.params):
+                self.err(where, "%s: parameter overridden twice" % it.label)
             seen = set()
             for pm in it.ports:
                 p = formals.get(pm.formal)

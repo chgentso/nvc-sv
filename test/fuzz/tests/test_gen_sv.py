@@ -215,3 +215,215 @@ class TestReduceHelpers(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def unread_nets(m, mods):
+    """Non-port nets of module m that nothing reads: no item, no instance
+    input, no output port."""
+    read = set()
+    for it in svir.walk_items(m.items):
+        if isinstance(it, svir.SInst):
+            ins = {p.name for p in mods[it.module].ports if p.dir == "in"}
+            read |= {pm.actual for pm in it.ports if pm.formal in ins}
+        else:
+            read |= svir.item_rw(it)[0]
+    ports = {p.name for p in m.ports}
+    return {s.name for s in m.signals
+            if s.name not in ports and s.name not in read
+            and not isinstance(s.t, svir.SvMem)
+            and s.kind in ("comb", "reg", "star")}
+
+
+def instance_count(case):
+    n = {}
+    for m in case.design.modules:
+        for it in svir.walk_items(m.items):
+            if isinstance(it, svir.SInst):
+                n[it.module] = n.get(it.module, 0) + 1
+    return n
+
+
+class TestReduced(unittest.TestCase):
+    """Tier S1R: most of the design is unobserved."""
+
+    def test_observers(self):
+        for seed in range(40):
+            c = gen.generate(seed, "S1R")
+            self.assertEqual(svir.errors(c), [], "seed %d" % seed)
+            self.assertIn("obs:reduced", c.features)
+            self.assertFalse(c.tb.observe.vcd)
+            self.assertFalse(c.tb.observe.monitors)
+            self.assertTrue(c.tb.observe.sampler and c.tb.observe.final)
+            self.assertFalse([it for m in c.design.modules
+                              for it in svir.walk_items(m.items)
+                              if isinstance(it, svir.SMonitor)])
+            self.assertGreaterEqual(len(c.tb.dump), 1)
+            self.assertLessEqual(len(c.tb.dump), 6)
+
+    def test_dump_names_exist(self):
+        """Every dumped name is a net below dut: scope labels then the net."""
+        for seed in range(40):
+            c = gen.generate(seed, "S1R")
+            mods = {m.name: m for m in c.design.modules}
+            for name in c.tb.dump:
+                *scopes, net = name.split(".")
+                m = mods[c.design.top]
+                for lab in scopes:
+                    inst = next(it for it in m.items
+                                if isinstance(it, svir.SInst)
+                                and it.label == lab)
+                    m = mods[inst.module]
+                self.assertIn(net, {s.name for s in m.signals})
+            tb = casefile.render(c)["tb.sv"]
+            for name in c.tb.dump:
+                self.assertIn('"FZ F dut.%s %%b", dut.%s' % (name, name), tb)
+
+    def test_observed_in_run_info(self):
+        c = gen.generate(3, "S1R")
+        run_ = json.loads(casefile.render(c)["case.json"])["run"]
+        self.assertEqual(run_["observers"], "reduced")
+        for n in c.tb.dump:
+            self.assertIn("fz_tb.dut." + n, run_["observed"])
+        self.assertIn("fz_tb.clk", run_["observed"])
+
+    def test_access_file(self):
+        with_file = 0
+        for seed in range(60):
+            c = gen.generate(seed, "S1R")
+            files = casefile.render(c)
+            run_ = json.loads(files["case.json"])["run"]
+            if c.tb.access:
+                with_file += 1
+                self.assertEqual(run_["access_file"], "access.txt")
+                lines = [x for x in files["access.txt"].splitlines()
+                         if not x.startswith("#")]
+                self.assertEqual(lines, c.tb.access)
+                for spec in c.tb.access:
+                    g = spec.split(":", 1)[-1].lstrip("-")
+                    self.assertTrue(g.startswith("fz_tb.dut"), spec)
+            else:
+                self.assertIsNone(run_["access_file"])
+                self.assertNotIn("access.txt", files)
+        self.assertTrue(10 < with_file < 55, with_file)
+
+    def test_deterministic_and_cleanly_written(self):
+        a = casefile.render(gen.generate(7, "S1R"))
+        self.assertEqual(a, casefile.render(gen.generate(7, "S1R")))
+        with tempfile.TemporaryDirectory() as d:
+            casefile.write_case(gen.generate(7, "S1R"), d)
+            case = caseio.load_case(d)
+            self.assertFalse(case.waves)
+
+    def test_default_tier_unchanged(self):
+        """S1 never draws the new observer profile or the wdo profile and
+        has no access file."""
+        self.assertNotIn("wdo", [p for p, _ in gen_sv.PROFILE_WEIGHTS])
+        for seed in range(60):
+            c = gen.generate(seed, "S1")
+            self.assertNotIn("obs:reduced", c.features)
+            self.assertEqual(c.tb.access, [])
+            self.assertNotIn("access.txt", casefile.render(c))
+            for m in c.design.modules:
+                self.assertEqual(m.params, [])
+
+
+class TestWdo(unittest.TestCase):
+    """Tier S1W: targets for whole-design optimisation."""
+
+    def test_legal_round_trip_and_profile(self):
+        for seed in range(80):
+            c = gen.generate(seed, "S1W")
+            self.assertEqual(c.profile, "wdo")
+            self.assertEqual(svir.errors(c), [], "seed %d" % seed)
+            files = casefile.render(c)
+            c2 = ir.from_json(json.loads(files["case.json"])["ir"])
+            self.assertEqual(c, c2)
+            self.assertEqual(casefile.render(c2), files)
+
+    def test_observers_weights(self):
+        seen = set()
+        for seed in range(80):
+            seen |= {f for f in gen.generate(seed, "S1W").features
+                     if f.startswith("obs:")}
+        self.assertEqual(seen, {"obs:reduced", "obs:sparse", "obs:full"})
+
+    def test_features(self):
+        seen = set()
+        for seed in range(80):
+            seen |= set(gen.generate(seed, "S1W").features)
+        for f in ("wdo-const", "wdo-param", "wdo-dead", "wdo-shared", "hier",
+                  "genif"):
+            self.assertIn(f, seen)
+
+    def test_one_clock_domain(self):
+        for seed in range(40):
+            c = gen.generate(seed, "S1W")
+            for m in c.design.modules:
+                self.assertFalse({"clk2", "gclk", "cdiv"}
+                                 & {p.name for p in m.ports}, seed)
+            self.assertEqual([k.port for k in c.tb.clocks], ["clk"])
+
+    def test_shared_bodies_differ_per_instance(self):
+        shared = varying_params = varying_consts = 0
+        for seed in range(60):
+            c = gen.generate(seed, "S1W")
+            mods = {m.name: m for m in c.design.modules}
+            counts = instance_count(c)
+            for name, n in counts.items():
+                if n < 2:
+                    continue
+                shared += 1
+                insts = [it for m in c.design.modules
+                         for it in svir.walk_items(m.items)
+                         if isinstance(it, svir.SInst) and it.module == name]
+                if len({tuple((x.name, x.value) for x in it.params)
+                        for it in insts}) > 1:
+                    varying_params += 1
+                if len({tuple(pm.actual for pm in it.ports)
+                        for it in insts}) > 1:
+                    varying_consts += 1
+        self.assertGreater(shared, 40)
+        self.assertGreater(varying_params, 10)
+        self.assertGreater(varying_consts, 20)
+
+    def test_module_parameters(self):
+        for seed in range(30):
+            c = gen.generate(seed, "S1W")
+            mods = {m.name: m for m in c.design.modules}
+            self.assertTrue(all(m.params for m in c.design.modules))
+            for m in c.design.modules:
+                for it in svir.walk_items(m.items):
+                    if isinstance(it, svir.SInst):
+                        known = {p.name for p in mods[it.module].params}
+                        self.assertLessEqual({p.name for p in it.params},
+                                             known)
+            dut = casefile.render(c)["dut.sv"]
+            self.assertIn("#(parameter int par0 = ", dut)
+
+    def test_constant_tie_offs(self):
+        n = 0
+        for seed in range(30):
+            c = gen.generate(seed, "S1W")
+            for m in c.design.modules:
+                consts = {it.target.name for it in m.items
+                          if isinstance(it, svir.SAssign)
+                          and isinstance(it.value, svir.SConst)}
+                for it in svir.walk_items(m.items):
+                    if isinstance(it, svir.SInst):
+                        n += sum(pm.actual in consts for pm in it.ports)
+        self.assertGreater(n, 30)
+
+    def test_dead_logic(self):
+        """Nets nothing reads exist in most designs; a dumped net is an
+        observer, so it does not count."""
+        with_dead = 0
+        for seed in range(40):
+            c = gen.generate(seed, "S1W")
+            mods = {m.name: m for m in c.design.modules}
+            if any(unread_nets(m, mods) for m in c.design.modules):
+                with_dead += 1
+        self.assertGreater(with_dead, 30)
+
+    def test_old_tiers_unaffected_by_new_profile(self):
+        self.assertIn("wdo", gen_sv.PROFILES)
+        self.assertNotIn("wdo", [p for p, _ in gen_sv.PROFILE_WEIGHTS])

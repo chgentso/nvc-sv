@@ -219,7 +219,7 @@ def isolate_source(case, path, signal, values):
         f = " ".join("%s %s;" % (emit_sv.vdecl(x.t), x.name)
                      for x in td.fields)
         out.append("  typedef struct packed { %s } %s;" % (f, td.name))
-    for lp in m.lparams:
+    for lp in m.lparams + m.params:
         out.append("  localparam int %s = %d;" % (lp.name, lp.value))
     for r in sorted(reads):
         if r not in sig:

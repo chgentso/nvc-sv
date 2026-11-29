@@ -163,7 +163,11 @@ def item(m, it, ind=2):
     if isinstance(it, SInst):
         pm = ",\n".join("%s    .%s(%s)" % (p, x.formal, x.actual)
                         for x in it.ports)
-        return ["%s%s %s (\n%s);" % (p, it.module, it.label, pm)]
+        ov = ""
+        if it.params:
+            ov = " #(%s)" % ", ".join(".%s(%d)" % (x.name, x.value)
+                                      for x in it.params)
+        return ["%s%s%s %s (\n%s);" % (p, it.module, ov, it.label, pm)]
     if isinstance(it, SGenFor):
         out = ["%sfor (genvar %s = 0; %s < %d; %s++) begin : %s" %
                (p, it.var, it.var, it.n, it.var, it.label)]
@@ -191,7 +195,11 @@ def module(m):
     out = []
     ports = ",\n".join("  %s %s %s" % ("input" if p.dir == "in" else "output",
                                        vdecl(p.t), p.name) for p in m.ports)
-    out.append("module %s (\n%s);" % (m.name, ports))
+    hdr = ""
+    if m.params:
+        hdr = " #(%s)" % ", ".join("parameter int %s = %d" % (x.name, x.value)
+                                   for x in m.params)
+    out.append("module %s%s (\n%s);" % (m.name, hdr, ports))
     for td in m.typedefs:
         f = " ".join("%s %s;" % (vdecl(x.t), x.name) for x in td.fields)
         out.append("  typedef struct packed { %s } %s;" % (f, td.name))

@@ -71,6 +71,12 @@ PROFILES = {
                      clocks=True),
     "tiny": dict(n_in=(1, 2), n_out=(1, 1), n_reg=(1, 2), n_comb=(1, 2),
                  depth=2, wide=5, children=(0, 0), hier=0, xz=30),
+    # Whole-design optimisation stress (tier S1W, never drawn by the default
+    # weights): constant tie-offs, module parameters set per instance, small
+    # modules instantiated several times with differing constant ports, dead
+    # logic and unread instance outputs; one clock domain
+    "wdo": dict(n_in=(2, 4), n_out=(2, 4), n_reg=(2, 5), n_comb=(3, 6),
+                depth=2, wide=6, children=(2, 4), hier=3, xz=15, wdo=True),
 }
 
 PROFILE_WEIGHTS = [("default", 30), ("comb", 10), ("ff", 10), ("wide", 8),
@@ -78,6 +84,11 @@ PROFILE_WEIGHTS = [("default", 30), ("comb", 10), ("ff", 10), ("wide", 8),
                    ("tiny", 6)]
 
 IDX = SvT(32, True, True)       # type of constant indexes (int)
+
+# observer profiles of the testbench: full (monitors in every module, VCD),
+# sparse (sampled and final outputs), reduced (the same plus a final dump of
+# a few selected internal nets, no VCD: most of the design is unobserved)
+OBSERVERS = ("full", "sparse", "reduced")
 
 
 def idxc(n):
@@ -108,6 +119,9 @@ class _Mod:
         self.counters = {}
         self.clocks = []        # clock names usable by flip-flops
         self.reset = None       # (name, level)
+        self.params = []        # overridable parameters (wdo)
+        self.dead = set()       # nets no live logic reads (wdo)
+        self.consts = []        # (name, type) of constant-driven nets (wdo)
 
     def fresh(self, prefix):
         k = self.counters.get(prefix, 0)
@@ -116,7 +130,7 @@ class _Mod:
 
 
 class SvGen:
-    def __init__(self, seed, profile=None, observers=None):
+    def __init__(self, seed, profile=None, observers=None, obs_weights=None):
         self.seed = seed
         self.rng = Rng(seed)
         top = self.rng.fork("profile")
@@ -141,6 +155,8 @@ class SvGen:
             "oor": (not self.clean) and sw.chance(60),
         }
         multi = self.p.get("clocks") or sw.chance(25)
+        if self.p.get("wdo"):
+            multi = False
         self.clk2 = multi
         self.gclk = multi and sw.chance(60)
         self.cdiv = multi and sw.chance(60)
@@ -150,10 +166,15 @@ class SvGen:
         else:
             self.reset = None
         obs = self.rng.fork("observe")
-        self.observers = observers or obs.weighted([("full", 70),
+        self.observers = observers or obs.weighted(obs_weights or
+                                                   [("full", 70),
                                                     ("sparse", 30)])
-        if self.observers not in ("full", "sparse"):
-            raise ValueError("observers must be full or sparse")
+        if self.observers not in OBSERVERS:
+            raise ValueError("observers must be one of %s" %
+                             ", ".join(OBSERVERS))
+        # whole-design stress and reduced visibility have their own streams
+        self.wrng = self.rng.fork("wdo") if self.p.get("wdo") else None
+        self.deadmode = False
         full = self.observers == "full"
         self.observe = Observe(vcd=full and obs.chance(85), monitors=full,
                                sampler=True, final=True)
@@ -216,6 +237,8 @@ class SvGen:
         out = []
         for n, s in m.signals.items():
             if s.kind in ("clk", "gen", "mem") or n == "rst":
+                continue
+            if n in m.dead and not self.deadmode:
                 continue
             if quiet and not s.quiet:
                 continue
@@ -668,8 +691,11 @@ class SvGen:
         pl = self.pool(m)
         if not pl:
             return
-        lp = SLParam("lp%d" % len(m.lparams), rng.range(0, 9))
-        m.lparams.append(lp)
+        if self.wrng is not None and m.params and self.wrng.chance(60):
+            lp = self.wrng.choice(m.params)     # set per instance
+        else:
+            lp = SLParam("lp%d" % len(m.lparams), rng.range(0, 9))
+            m.lparams.append(lp)
         t = self.vtype()
         n = m.fresh("s")
         arms = []
@@ -825,6 +851,114 @@ class SvGen:
                 m.items.append(SFF(m.fresh("p"), rclk, "pos", rs, [], body,
                                    False))
 
+    # ------------------------------------------- whole-design (wdo)
+
+    def wdo_const_net(self, m, t):
+        """A net driven by a constant (a tie-off); returns its name."""
+        name = m.fresh("k")
+        item = SAssign(m.fresh("a"), SRef(as_vec(t), name), self.const(t))
+        self.add_sig(m, name, t, "comb", self.next_rank(), False, [])
+        m.items.append(item)
+        m.consts.append((name, t))
+        self.features.add("wdo-const")
+        return name
+
+    def wdo_paramnet(self, m):
+        """A net computed from a module parameter only: a constant inside
+        one instance, different between instances."""
+        w = self.wrng
+        pt = SvT(32, True, True)
+        e = SRef(pt, w.choice(m.params).name)
+        for _ in range(w.range(1, 2)):
+            c = SConst(pt, w.bits(8).rjust(32, "0"))
+            op = w.choice(["+", "-", "*", "^"])
+            e = SBin(bin_type(op, e.t, c.t), op, e, c)
+        name = m.fresh("s")
+        item = SAssign(m.fresh("a"), SRef(pt, name), e)
+        self.add_sig(m, name, pt, "comb", self.next_rank(), False, [])
+        m.items.append(item)
+        self.features.add("wdo-param")
+
+    def wdo_dead(self, m):
+        """Logic whose results no live logic reads: no output port, no
+        instance input, no observer.  Dead names stay out of the pool, so
+        only other dead logic reads them."""
+        w = self.wrng
+        before = set(m.signals)
+        self.deadmode = True
+        try:
+            k = w.weighted([("assign", 40), ("comb", 30), ("ff", 30)])
+            if k == "assign":
+                self.new_assign(m)
+            elif k == "comb":
+                self.new_comb(m, False)
+            else:
+                for clock, edge, regs, rk in self.plan_regs(m, w.range(1, 3)):
+                    self.make_ff(m, clock, edge, regs, rk)
+            if w.chance(50):
+                self.new_assign(m)       # a second link of the dead chain
+        finally:
+            self.deadmode = False
+        m.dead |= set(m.signals) - before
+        self.features.add("wdo-dead")
+
+    def wdo_child(self, m, depth):
+        """A small module instantiated 2 to 4 times in m: the instances
+        share one body, but differ in constant ports, parameters and in
+        whether their outputs are read."""
+        w = self.wrng
+        pl = [(n, s) for n, s in m.signals.items()
+              if s.kind not in ("clk", "gen", "mem") and isinstance(s.t, SvT)
+              and n != "rst" and n not in m.dead]
+        if not pl:
+            return
+        picks = w.sample(pl, w.range(1, min(3, len(pl))))
+        ports = []          # (formal, type, same-typed actuals, constants)
+        for j, (n, s) in enumerate(picks):
+            same = [x for x, xs in pl if as_vec(xs.t) == as_vec(s.t)]
+            consts = [self.wdo_const_net(m, s.t)
+                      for _ in range(w.range(1, 2))]
+            ports.append(("i%d" % j, s.t, same, consts))
+        self.n_mod += 1
+        name = "m%d" % self.n_mod
+        # every actual is older than the module, so its rank is covered;
+        # the port takes any value of the one clock domain
+        facts = SSignal("i", SvT(1), False, None, "in", self.rank, False,
+                        ["c0", "off"])
+        mod, cm = self.module(name, depth + 1,
+                              [(pn, t, facts) for pn, t, _, _ in ports],
+                              m.clocks, m.reset, w.range(1, 2))
+        mparams = list(mod.params)
+        # one constant per port shared by all instances, or varying
+        fixed = [w.choice(c) for _, _, _, c in ports]
+        for _ in range(w.range(2, 4)):
+            label = m.fresh("u")
+            pms = [SPMap(c, c) for c in m.clocks]
+            if m.reset:
+                pms.append(SPMap(m.reset[0], m.reset[0]))
+            for j, (pn, t, same, consts) in enumerate(ports):
+                r = w.below(100)
+                act = fixed[j] if r < 35 else w.choice(consts) if r < 60 \
+                    else w.choice(same)
+                pms.append(SPMap(pn, act))
+            outs = []
+            for p in mod.ports:
+                if p.dir != "out":
+                    continue
+                inner = cm.signals[p.name]
+                an = m.fresh("s")
+                self.add_sig(m, an, p.t, "inst", inner.rank, inner.quiet,
+                             inner.times)
+                if w.chance(35):
+                    outs.append(an)          # nobody reads this output
+                pms.append(SPMap(p.name, an))
+            ov = [SLParam(lp.name, w.range(0, 9)) for lp in mparams
+                  if w.chance(70)]
+            m.items.append(SInst(label, name, pms, ov))
+            m.dead |= set(outs)
+        self.features.add("hier")
+        self.features.add("wdo-shared")
+
     # ---------------------------------------------------------- modules
 
     def module(self, name, depth, inputs, clocks, reset, n_out):
@@ -844,6 +978,9 @@ class SvGen:
             m.ports.append(SPort(reset[0], "in", SvT(1, False, False, True)))
             self.add_sig(m, reset[0], SvT(1, False, False, True), "clk", 0,
                          True, ["off"], port=True)
+        if self.wrng is not None:
+            for j in range(self.wrng.range(1, 2)):
+                m.params.append(SLParam("par%d" % j, self.wrng.range(0, 9)))
         for pn, t, f in inputs:
             m.ports.append(SPort(pn, "in", t))
             # a bit input port has no value change at time 0, but nvc-sv
@@ -860,6 +997,12 @@ class SvGen:
         n_comb = rng.range(*p["n_comb"])
         n_child = rng.range(*p["children"]) if depth < p["hier"] else 0
         steps = ["comb"] * n_comb + ["child"] * n_child
+        if self.wrng is not None:
+            w = self.wrng
+            for _ in range(w.range(1, 3)):
+                t = self.vtype()
+                self.wdo_const_net(m, t)
+            steps += ["dead"] * w.range(1, 3) + ["paramnet"] * w.range(1, 2)
         if self.sw["genfor"]:
             steps.append("genfor")
         if self.sw["genif"]:
@@ -867,7 +1010,14 @@ class SvGen:
         rng.shuffle(steps)
         for st in steps:
             if st == "child":
-                self.child(m, depth)
+                if self.wrng is not None and self.wrng.chance(70):
+                    self.wdo_child(m, depth)
+                else:
+                    self.child(m, depth)
+            elif st == "dead":
+                self.wdo_dead(m)
+            elif st == "paramnet":
+                self.wdo_paramnet(m)
             elif st == "genfor":
                 self.new_genfor(m)
             elif st == "genif":
@@ -887,6 +1037,7 @@ class SvGen:
             on = m.fresh("o")
             regs = [(n, s) for n, s in m.signals.items()
                     if s.kind == "reg" and isinstance(s.t, SvT)
+                    and n not in m.dead
                     and n not in [o for o, _ in outs]]
             pl = self.pool(m)
             if regs and rng.chance(25):
@@ -910,7 +1061,7 @@ class SvGen:
                 m.items.append(SMonitor(m.fresh("mon"), n))
         mod = SModule(name, m.ports, m.typedefs, m.lparams,
                       [m.signals[n] for n in [x.name for x in m.ports]] +
-                      [m.signals[n] for n in m.order], m.items)
+                      [m.signals[n] for n in m.order], m.items, m.params)
         self.modules.append(mod)
         return mod, m
 
@@ -959,7 +1110,7 @@ class SvGen:
         name = "m%d" % self.n_mod
         pl = [(n, s) for n, s in m.signals.items()
               if s.kind not in ("clk", "gen", "mem") and isinstance(s.t, SvT)
-              and n != "rst"]
+              and n != "rst" and n not in m.dead]
         if not pl:
             return
         k = rng.range(1, min(4, len(pl)))
@@ -1034,6 +1185,61 @@ class SvGen:
         return STb(PERIOD, cycles, clocks, reset, inputs, self.observe, dump,
                    clean_from)
 
+    def tree(self):
+        """([(scope, module)] of every instance below the top module, top
+        first, scope "" for it and "u0.u1" below; instances of one module
+        have one entry each)."""
+        mods = {m.name: m for m in self.modules}
+        out = []
+
+        def walk(scope, m):
+            out.append((scope, m))
+            for it in m.items:
+                if isinstance(it, SInst):
+                    walk(scope + "." + it.label if scope else it.label,
+                         mods[it.module])
+        walk("", mods["m0"])
+        return out
+
+    def reduced_tb(self, tb):
+        """Reduced visibility: the final dump names a few nets anywhere in
+        the hierarchy (live or dead, in shared bodies), the access file lists
+        random scopes and nets.  Both come from their own streams."""
+        rng = self.rng.fork("reduced")
+        inst = self.tree()
+        nets = []
+        for scope, m in inst:
+            for sg in m.signals:
+                if sg.kind in ("reg", "comb", "star", "inst", "in") and \
+                   isinstance(sg.t, (SvT, SvStruct)) and sg.name != "rst":
+                    nets.append(("%s.%s" % (scope, sg.name)) if scope
+                                else sg.name)
+        if self.observers == "reduced" and nets:
+            tb.dump = sorted(rng.sample(nets, rng.range(1, min(6,
+                                                               len(nets)))))
+        specs = []
+        if self.observers != "full" and rng.chance(65):
+            scopes = [sc for sc, _ in inst]
+            for _ in range(rng.range(1, 4)):
+                sc = rng.choice(scopes)
+                base = "fz_tb.dut" + ("." + sc if sc else "")
+                k = rng.weighted([("star", 40), ("deep", 15), ("net", 35),
+                                  ("pat", 10)])
+                mods = [m for s2, m in inst if s2 == sc]
+                names = [sg.name for sg in mods[0].signals]
+                if k == "star":
+                    g = base + ".*"
+                elif k == "deep":
+                    g = base + ".**"
+                elif k == "net" and names:
+                    g = base + "." + rng.choice(names)
+                else:
+                    g = base + "." + rng.choice("sro") + "*"
+                pre = rng.weighted([("r:", 40), ("rw:", 30), ("", 20),
+                                    ("-", 10)])
+                specs.append(pre + g)
+        tb.access = specs
+
     def generate(self):
         ins = self.top_inputs()
         clocks = ["clk"] + (["clk2"] if self.clk2 else [])
@@ -1045,6 +1251,8 @@ class SvGen:
             tb.dump = [n for n in tm.order
                        if tm.signals[n].kind in ("reg", "comb", "star")
                        and not isinstance(tm.signals[n].t, SvMem)][:12]
+        if self.observers == "reduced" or self.wrng is not None:
+            self.reduced_tb(tb)
         feats = sorted(self.features | {"obs:" + self.observers} |
                        ({"clean"} if self.clean else set()))
         return SvCase(1,
@@ -1052,5 +1260,5 @@ class SvGen:
                       SDesign("m0", self.modules), tb)
 
 
-def generate(seed, profile=None, observers=None):
-    return SvGen(seed, profile, observers).generate()
+def generate(seed, profile=None, observers=None, obs_weights=None):
+    return SvGen(seed, profile, observers, obs_weights).generate()
