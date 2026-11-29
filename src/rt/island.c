@@ -9312,17 +9312,16 @@ static void island_memrel_fill(uint8_t *p, size_t n, uint32_t esz,
 static bool island_memrel_matches(const uint8_t *data, size_t size,
                                   uint32_t esz, uint64_t fill)
 {
-   // Sample some elements of each third
-   const size_t nelems = size / esz;
-   const uint8_t *pat = (const uint8_t *)&fill;
-   for (int t = 0; t < 3; t++) {
-      for (int k = 0; k < 16; k++) {
-         const size_t e = nelems > 1 ? (nelems - 1) * k / 15 : 0;
-         if (memcmp(data + t * size + e * esz, pat, esz) != 0)
-            return false;
-      }
-   }
-   return true;
+   // Every element of the three thirds must hold the initial value as
+   // island_mem_restore refills all of them with it: the first element
+   // is the pattern and every byte equals the one ESZ bytes before it
+   const size_t total = 3 * size;
+   if (total < esz || total % esz != 0)
+      return false;
+   else if (memcmp(data, &fill, esz) != 0)
+      return false;
+   else
+      return memcmp(data, data + esz, total - esz) == 0;
 }
 
 // Whether the kernel copy of S may be given back.  EARLY is the test in
