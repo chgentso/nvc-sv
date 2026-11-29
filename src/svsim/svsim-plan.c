@@ -1,0 +1,1047 @@
+//
+//  Copyright (C) 2026  Nick Gasson
+//
+//  This program is free software: you can redistribute it and/or modify
+//  it under the terms of the GNU General Public License as published by
+//  the Free Software Foundation, either version 3 of the License, or
+//  (at your option) any later version.
+//
+//  This program is distributed in the hope that it will be useful,
+//  but WITHOUT ANY WARRANTY; without even the implied warranty of
+//  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+//  GNU General Public License for more details.
+//
+//  You should have received a copy of the GNU General Public License
+//  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+//
+
+#include "util.h"
+#include "access.h"
+#include "array.h"
+#include "common.h"
+#include "diag.h"
+#include "hash.h"
+#include "ident.h"
+#include "svsim/svsim-plan.h"
+#include "tree.h"
+#include "vlog/vlog-node.h"
+#include "vlog/vlog-util.h"
+
+#include <assert.h>
+#include <inttypes.h>
+#include <stdlib.h>
+#include <string.h>
+
+// The observers of section 1 of the visibility plan: what makes a signal
+// visible without any option.  Everything here is known from the
+// elaborated tree.  A missed observer gives a "not visible" error, never
+// a wrong value, so the rules lean towards visible.
+
+typedef enum {
+   OBS_NONE,
+   OBS_TOP_PORT,
+   OBS_MIXED,
+   OBS_INOUT,
+   OBS_RESOLVED,
+   OBS_MULTI_DRIVER,
+   OBS_KERNEL_TYPE,
+   OBS_INTERFACE,
+   OBS_HIER_REF,
+   OBS_HIER_WRITE,
+   OBS_FORCE,
+   OBS_DEPOSIT,
+   OBS_PROCEDURAL,
+   OBS_DUMPVARS,
+   OBS_OPTION,
+   OBS_UNKNOWN,
+   OBS_LAST = OBS_UNKNOWN
+} obs_kind_t;
+
+static const char *obs_str[] = {
+   [OBS_NONE]         = "not needed before time zero",
+   [OBS_TOP_PORT]     = "port of a top-level unit",
+   [OBS_MIXED]        = "mixed-language boundary",
+   [OBS_INOUT]        = "inout port",
+   [OBS_RESOLVED]     = "resolved net",
+   [OBS_MULTI_DRIVER] = "several continuous drivers",
+   [OBS_KERNEL_TYPE]  = "real, string, class or dynamic type",
+   [OBS_INTERFACE]    = "interface signal",
+   [OBS_HIER_REF]     = "hierarchical reference",
+   [OBS_HIER_WRITE]   = "hierarchical assignment",
+   [OBS_FORCE]        = "force or procedural assign",
+   [OBS_DEPOSIT]      = "$readmem or $deposit target",
+   [OBS_PROCEDURAL]   = "read or written by procedural code",
+   [OBS_DUMPVARS]     = "$dumpvars",
+   [OBS_OPTION]       = "access option",
+   [OBS_UNKNOWN]      = "not in the plan",
+};
+
+typedef struct {
+   access_level_t level;
+   obs_kind_t     kind;
+   loc_t          loc;
+} obs_t;
+
+typedef struct _plan_block {
+   tree_t       block;
+   vlog_node_t  body;
+   char        *path;      // Normalised
+   bool         top;
+   bool         mixed;     // Ports connected to VHDL
+   bool         shim;      // Generated shim for a VHDL entity
+   bool         iface;
+   hash_t      *marks;     // Declaration -> obs_t for this instance
+   struct _plan_block *next_same_body;
+} plan_block_t;
+
+typedef struct {
+   vlog_node_t    decl;
+   char          *suffix;   // Instance path of the prefix, or NULL
+   access_level_t level;
+   obs_kind_t     kind;
+   loc_t          loc;
+} href_t;
+
+struct _svsim_plan {
+   A(plan_block_t *) blocks;   // In tree order
+   hash_t           *block_map;
+   hash_t           *obs;      // Declaration -> obs_t
+   A(obs_t *)        obs_pool;
+   hset_t           *bodies;   // Bodies scanned
+   hset_t           *port_nets;
+   hash_t           *drivers;  // Declaration -> continuous drivers
+   hash_t           *body_first;   // Body -> first plan_block_t
+   A(href_t)         hrefs;
+   bool              dumpvars;
+   loc_t             dumpvars_loc;
+};
+
+typedef struct {
+   svsim_plan_t *plan;
+   vlog_node_t   top;
+   const loc_t  *loc;
+   bool          procedural;
+} mark_ctx_t;
+
+static svsim_plan_t *current_plan = NULL;
+
+static vlog_node_t plan_decl(vlog_node_t d)
+{
+   if (d != NULL && vlog_kind(d) == V_PORT_DECL && vlog_has_ref(d))
+      d = vlog_ref(d);
+
+   if (d == NULL)
+      return NULL;
+
+   switch (vlog_kind(d)) {
+   case V_NET_DECL:
+   case V_VAR_DECL:
+      return d;
+   default:
+      return NULL;
+   }
+}
+
+static void mark_in(svsim_plan_t *p, hash_t *h, vlog_node_t decl,
+                    access_level_t level, obs_kind_t kind, const loc_t *loc)
+{
+   if ((decl = plan_decl(decl)) == NULL)
+      return;
+
+   obs_t *o = hash_get(h, decl);
+   if (o == NULL) {
+      o = xcalloc(sizeof(obs_t));
+      APUSH(p->obs_pool, o);
+      hash_put(h, decl, o);
+   }
+   else if (o->level >= level)
+      return;
+
+   o->level = level;
+   o->kind = kind;
+   o->loc = loc != NULL ? *loc : LOC_INVALID;
+}
+
+static void mark(svsim_plan_t *p, vlog_node_t decl, access_level_t level,
+                 obs_kind_t kind, const loc_t *loc)
+{
+   mark_in(p, p->obs, decl, level, kind, loc);
+}
+
+static bool href_path(vlog_node_t mr, text_buf_t *tb)
+{
+   if (vlog_kind(mr) != V_MOD_REF)
+      return false;
+   else if (vlog_has_value(mr) && !href_path(vlog_value(mr), tb))
+      return false;
+
+   if (tb_len(tb) > 0)
+      tb_append(tb, '.');
+   access_normalise(istr(vlog_ident(mr)), tb);
+
+   const int nparams = vlog_params(mr);
+   for (int i = 0; i < nparams; i++) {
+      int64_t index;
+      if (!vlog_get_const(vlog_param(mr, i), &index))
+         return false;
+      tb_printf(tb, "[%"PRIi64"]", index);
+   }
+
+   return true;
+}
+
+static void add_href(svsim_plan_t *p, vlog_node_t href, access_level_t level,
+                     obs_kind_t kind, const loc_t *loc)
+{
+   // Resolved to the instances it names once all are known
+
+   vlog_node_t decl = plan_decl(vlog_ref(href));
+   if (decl == NULL)
+      return;
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   href_t h = {
+      .decl  = decl,
+      .level = level,
+      .kind  = kind,
+      .loc   = *loc,
+   };
+   if (vlog_has_value(href) && href_path(vlog_value(href), tb)
+       && tb_len(tb) > 0)
+      h.suffix = tb_claim(tb);
+
+   APUSH(p->hrefs, h);
+}
+
+static vlog_node_t target_root(vlog_node_t v)
+{
+   for (;;) {
+      switch (vlog_kind(v)) {
+      case V_BIT_SELECT:
+      case V_PART_SELECT:
+         v = vlog_value(v);
+         break;
+      default:
+         return v;
+      }
+   }
+}
+
+static void mark_target(mark_ctx_t *mc, vlog_node_t v, obs_kind_t kind)
+{
+   if (vlog_kind(v) == V_CONCAT) {
+      const int nparams = vlog_params(v);
+      for (int i = 0; i < nparams; i++)
+         mark_target(mc, vlog_param(v, i), kind);
+      return;
+   }
+
+   vlog_node_t root = target_root(v);
+   switch (vlog_kind(root)) {
+   case V_REF:
+      if (kind != OBS_HIER_WRITE && vlog_has_ref(root))
+         mark(mc->plan, vlog_ref(root), ACCESS_RW, kind, vlog_loc(v));
+      break;
+   case V_HIER_REF:
+      if (vlog_has_ref(root))
+         add_href(mc->plan, root, ACCESS_RW, kind, vlog_loc(v));
+      break;
+   default:
+      break;
+   }
+}
+
+static void mark_cb(vlog_node_t v, void *arg)
+{
+   mark_ctx_t *mc = arg;
+
+   switch (vlog_kind(v)) {
+   case V_REF:
+      if (mc->procedural && vlog_has_ref(v))
+         mark(mc->plan, vlog_ref(v), ACCESS_READ, OBS_PROCEDURAL, mc->loc);
+      break;
+   case V_HIER_REF:
+      if (vlog_has_ref(v))
+         add_href(mc->plan, v, ACCESS_READ, OBS_HIER_REF, vlog_loc(v));
+      break;
+   case V_FORCE:
+   case V_RELEASE:
+   case V_DEASSIGN:
+      mark_target(mc, vlog_target(v), OBS_FORCE);
+      break;
+   case V_ASSIGN:
+      if (v != mc->top)   // Procedural continuous assignment
+         mark_target(mc, vlog_target(v), OBS_FORCE);
+      else
+         mark_target(mc, vlog_target(v), OBS_HIER_WRITE);
+      break;
+   case V_BASSIGN:
+   case V_NBASSIGN:
+      mark_target(mc, vlog_target(v), OBS_HIER_WRITE);
+      break;
+   case V_SYS_TCALL:
+      {
+         const char *name = istr(vlog_ident(v));
+         const int nparams = vlog_params(v);
+         if ((strcmp(name, "$readmemh") == 0
+              || strcmp(name, "$readmemb") == 0) && nparams >= 2)
+            mark_target(mc, vlog_param(v, 1), OBS_DEPOSIT);
+         else if (strcmp(name, "$deposit") == 0 && nparams >= 1)
+            mark_target(mc, vlog_param(v, 0), OBS_DEPOSIT);
+         else if (strcmp(name, "$dumpvars") == 0 && !mc->plan->dumpvars) {
+            // Every signal: the scopes named by the arguments are not
+            // resolved yet
+            mc->plan->dumpvars = true;
+            mc->plan->dumpvars_loc = *vlog_loc(v);
+         }
+      }
+      break;
+   default:
+      break;
+   }
+}
+
+static void scan_tree(svsim_plan_t *p, vlog_node_t top, vlog_node_t v,
+                      bool procedural)
+{
+   mark_ctx_t mc = {
+      .plan       = p,
+      .top        = top,
+      .loc        = vlog_loc(v),
+      .procedural = procedural,
+   };
+   vlog_visit(v, mark_cb, &mc);
+}
+
+////////////////////////////////////////////////////////////////////////////
+// Which statements of a body run as procedural code that reads or writes
+// signals from outside the logic (testbench code, $display, assertions,
+// tasks): everything except continuous assignments without a delay and
+// always blocks with a single event control at the top and no timing,
+// system tasks or other side effects inside
+
+typedef struct {
+   bool procedural;
+} classify_t;
+
+static bool pure_sys_fcall(ident_t id)
+{
+   static const char *pure[] = {
+      "$signed", "$unsigned", "$clog2", "$bits", "$countones", "$countbits",
+      "$onehot", "$onehot0", "$isunknown", "$size", "$left", "$right",
+      "$low", "$high", "$increment", "$dimensions", "$unpacked_dimensions",
+      "$itor", "$rtoi", "$bitstoreal", "$realtobits",
+   };
+
+   const char *name = istr(id);
+   for (size_t i = 0; i < ARRAY_LEN(pure); i++) {
+      if (strcmp(name, pure[i]) == 0)
+         return true;
+   }
+
+   return false;
+}
+
+static void classify_cb(vlog_node_t v, void *arg)
+{
+   classify_t *c = arg;
+
+   switch (vlog_kind(v)) {
+   case V_TIMING:
+   case V_EVENT_CONTROL:
+   case V_DELAY_CONTROL:
+   case V_WAIT:
+   case V_FORK:
+   case V_FORK_CTRL:
+   case V_FOREVER:
+   case V_SYS_TCALL:
+   case V_USER_TCALL:
+   case V_VOID_CALL:
+   case V_METHOD_CALL:
+   case V_CLASS_NEW:
+   case V_DYNAMIC_NEW:
+   case V_SUPER_CALL:
+   case V_FORCE:
+   case V_RELEASE:
+   case V_DEASSIGN:
+   case V_ASSIGN:
+   case V_ASSERT:
+   case V_ASSUME:
+   case V_COVER:
+   case V_EXPECT:
+   case V_EVENT_TRIGGER:
+   case V_DISABLE:
+   case V_HIER_REF:
+   case V_STD_RANDOMIZE:
+   case V_RANDCASE:
+      c->procedural = true;
+      break;
+   case V_SYS_FCALL:
+      if (!pure_sys_fcall(vlog_ident(v)))
+         c->procedural = true;
+      break;
+   case V_USER_FCALL:
+      if (!vlog_has_ref(v))
+         c->procedural = true;
+      else {
+         vlog_node_t f = vlog_ref(v);
+         if (vlog_kind(f) != V_FUNC_DECL || (vlog_flags(f) & VLOG_F_DPI))
+            c->procedural = true;
+      }
+      break;
+   default:
+      break;
+   }
+}
+
+static bool always_is_procedural(vlog_node_t s)
+{
+   if (vlog_stmts(s) != 1)
+      return true;
+
+   vlog_node_t s0 = vlog_stmt(s, 0);
+   classify_t c = {};
+
+   if (vlog_kind(s0) == V_TIMING) {
+      if (vlog_kind(vlog_value(s0)) != V_EVENT_CONTROL)
+         return true;
+
+      const int nstmts = vlog_stmts(s0);
+      for (int i = 0; i < nstmts; i++)
+         vlog_visit(vlog_stmt(s0, i), classify_cb, &c);
+   }
+   else {
+      switch (vlog_subkind(s)) {
+      case V_ALWAYS_COMB:
+      case V_ALWAYS_LATCH:
+         vlog_visit(s0, classify_cb, &c);
+         break;
+      case V_ALWAYS_COMB_DONE:
+      case V_ALWAYS_LATCH_DONE:
+         // The event control at the end of the block was made up
+         if (vlog_kind(s0) == V_SEQ_BLOCK) {
+            const int nstmts = vlog_stmts(s0);
+            for (int i = 0; i < nstmts - 1; i++)
+               vlog_visit(vlog_stmt(s0, i), classify_cb, &c);
+         }
+         else
+            vlog_visit(s0, classify_cb, &c);
+         break;
+      default:
+         return true;
+      }
+   }
+
+   return c.procedural;
+}
+
+static void add_driver(svsim_plan_t *p, vlog_node_t decl, const loc_t *loc)
+{
+   if ((decl = plan_decl(decl)) == NULL)
+      return;
+
+   const uintptr_t n = (uintptr_t)hash_get(p->drivers, decl) + 1;
+   hash_put(p->drivers, decl, (void *)n);
+   if (n == 2)
+      mark(p, decl, ACCESS_RW, OBS_MULTI_DRIVER, loc);
+}
+
+static void count_driver(svsim_plan_t *p, vlog_node_t target)
+{
+   if (vlog_kind(target) == V_CONCAT) {
+      const int nparams = vlog_params(target);
+      for (int i = 0; i < nparams; i++)
+         count_driver(p, vlog_param(target, i));
+   }
+   else if (vlog_kind(target) == V_REF && vlog_has_ref(target)) {
+      // A select drives only some of the bits: not counted
+      add_driver(p, vlog_ref(target), vlog_loc(target));
+   }
+}
+
+static vlog_node_t child_body(tree_t c)
+{
+   if (tree_kind(c) != T_BLOCK || tree_decls(c) == 0)
+      return NULL;
+
+   tree_t hier = tree_decl(c, 0);
+   if (tree_kind(hier) != T_HIER || tree_subkind(hier) != T_VERILOG
+       || tree_kind(tree_ref(hier)) != T_VERILOG)
+      return NULL;
+
+   return tree_vlog(tree_ref(hier));
+}
+
+static bool has_inout_port(vlog_node_t body)
+{
+   const int nports = vlog_ports(body);
+   for (int i = 0; i < nports; i++) {
+      vlog_node_t ref = vlog_port(body, i);
+      if (vlog_kind(ref) != V_REF || !vlog_has_ref(ref))
+         continue;
+
+      vlog_node_t pd = vlog_ref(ref);
+      if (vlog_kind(pd) == V_PORT_DECL
+          && (vlog_subkind(pd) == V_PORT_INOUT
+              || vlog_subkind(pd) == V_PORT_REF))
+         return true;
+   }
+
+   return false;
+}
+
+static void mark_inout_actuals(svsim_plan_t *p, tree_t b, vlog_node_t body)
+{
+   // The actual of an inout port is a resolved net shared with the child:
+   // the formals are those of the body of each child instance
+
+   mark_ctx_t mc = { .plan = p };
+   hash_t *insts = NULL;
+
+   const int nstmts = tree_stmts(b);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t cb = child_body(tree_stmt(b, i));
+      if (cb == NULL || !has_inout_port(cb))
+         continue;
+
+      if (insts == NULL) {
+         insts = hash_new(64);
+         const int nbs = vlog_stmts(body);
+         for (int j = 0; j < nbs; j++) {
+            vlog_node_t list = vlog_stmt(body, j);
+            if (vlog_kind(list) != V_INST_LIST)
+               continue;
+
+            const int ninsts = vlog_stmts(list);
+            for (int k = 0; k < ninsts; k++) {
+               vlog_node_t inst = vlog_stmt(list, k);
+               if (vlog_kind(inst) == V_MOD_INST)
+                  hash_put(insts, vlog_ident(inst), inst);
+            }
+         }
+      }
+
+      vlog_node_t inst = hash_get(insts, tree_ident(tree_stmt(b, i)));
+      if (inst == NULL)
+         continue;
+
+      const int nports = vlog_ports(cb);
+      const int nconns = vlog_params(inst);
+      for (int j = 0; j < nconns; j++) {
+         vlog_node_t conn = vlog_param(inst, j);
+         if (vlog_kind(conn) != V_PORT_CONN || !vlog_has_value(conn))
+            continue;
+
+         vlog_node_t formal = NULL;
+         for (int n = 0; n < nports && formal == NULL; n++) {
+            vlog_node_t ref = vlog_port(cb, n);
+            if (vlog_kind(ref) != V_REF || !vlog_has_ref(ref))
+               continue;
+            vlog_node_t pd = vlog_ref(ref);
+            if (vlog_has_ident(conn) ? vlog_ident(pd) == vlog_ident(conn)
+                : n == j)
+               formal = pd;
+         }
+
+         if (formal != NULL && vlog_kind(formal) == V_PORT_DECL
+             && (vlog_subkind(formal) == V_PORT_INOUT
+                 || vlog_subkind(formal) == V_PORT_REF))
+            mark_target(&mc, vlog_value(conn), OBS_INOUT);
+      }
+   }
+
+   if (insts != NULL)
+      hash_free(insts);
+}
+
+static void scan_body(svsim_plan_t *p, vlog_node_t body)
+{
+   if (hset_contains(p->bodies, body))
+      return;
+
+   hset_insert(p->bodies, body);
+
+   const int nports = vlog_ports(body);
+   for (int i = 0; i < nports; i++) {
+      vlog_node_t ref = vlog_port(body, i);
+      if (vlog_kind(ref) != V_REF || !vlog_has_ref(ref))
+         continue;
+
+      vlog_node_t pd = vlog_ref(ref);
+      if (vlog_kind(pd) != V_PORT_DECL)
+         continue;
+
+      vlog_node_t net = plan_decl(pd);
+      if (net == NULL)
+         continue;
+
+      hset_insert(p->port_nets, net);
+
+      switch (vlog_subkind(pd)) {
+      case V_PORT_INOUT:
+      case V_PORT_REF:
+         mark(p, net, ACCESS_RW, OBS_INOUT, vlog_loc(pd));
+         break;
+      default:
+         break;
+      }
+   }
+
+   const int ndecls = vlog_decls(body);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(body, i);
+      switch (vlog_kind(d)) {
+      case V_NET_DECL:
+         switch (vlog_subkind(d)) {
+         case V_NET_TRI:
+         case V_NET_TRIAND:
+         case V_NET_TRIOR:
+         case V_NET_TRIREG:
+         case V_NET_TRI0:
+         case V_NET_TRI1:
+         case V_NET_WAND:
+         case V_NET_WOR:
+         case V_NET_SUPPLY0:
+         case V_NET_SUPPLY1:
+            mark(p, d, ACCESS_RW, OBS_RESOLVED, vlog_loc(d));
+            break;
+         default:
+            break;
+         }
+         if (vlog_is_real(d) || vlog_is_dynamic_type(vlog_get_type(d)))
+            mark(p, d, ACCESS_RW, OBS_KERNEL_TYPE, vlog_loc(d));
+         if (vlog_has_value(d)) {
+            add_driver(p, d, vlog_loc(d));
+            scan_tree(p, d, vlog_value(d), false);
+         }
+         break;
+      case V_VAR_DECL:
+         if (vlog_flags(d) & VLOG_F_USERNET)
+            mark(p, d, ACCESS_RW, OBS_RESOLVED, vlog_loc(d));
+         if (vlog_is_real(d) || vlog_is_dynamic_type(vlog_get_type(d)))
+            mark(p, d, ACCESS_RW, OBS_KERNEL_TYPE, vlog_loc(d));
+         if (vlog_has_value(d))
+            scan_tree(p, d, vlog_value(d), false);
+         break;
+      case V_TASK_DECL:
+      case V_FUNC_DECL:
+      case V_CLASS_DECL:
+         // Called from procedural code, or may be
+         scan_tree(p, d, d, true);
+         break;
+      default:
+         break;
+      }
+   }
+
+   const int nstmts = vlog_stmts(body);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(body, i);
+      switch (vlog_kind(s)) {
+      case V_ASSIGN:
+         count_driver(p, vlog_target(s));
+         scan_tree(p, s, s, vlog_has_delay(s));
+         break;
+      case V_ALWAYS:
+         scan_tree(p, s, s, always_is_procedural(s));
+         break;
+      case V_INST_LIST:
+      case V_GATE_INST:
+      case V_UDP_TABLE:
+      case V_SPECIFY:
+         // Only hierarchical references are observers here
+         scan_tree(p, s, s, false);
+         break;
+      case V_IF_GENERATE:
+      case V_FOR_GENERATE:
+      case V_GEN_BLOCK:
+         break;   // Separate blocks in the elaborated tree
+      default:
+         scan_tree(p, s, s, true);
+         break;
+      }
+   }
+}
+
+////////////////////////////////////////////////////////////////////////////
+// Instances
+
+static void walk_block(svsim_plan_t *p, tree_t b, const char *ppath,
+                       bool parent_vhdl, bool top)
+{
+   if (tree_kind(b) != T_BLOCK || tree_decls(b) == 0)
+      return;
+
+   tree_t hier = tree_decl(b, 0);
+   if (tree_kind(hier) != T_HIER)
+      return;
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   if (ppath != NULL) {
+      tb_cat(tb, ppath);
+      tb_append(tb, '.');
+   }
+   access_normalise(istr(tree_ident(b)), tb);
+
+   const bool is_vlog = tree_subkind(hier) == T_VERILOG
+      && tree_kind(tree_ref(hier)) == T_VERILOG;
+
+   if (is_vlog) {
+      vlog_node_t body = tree_vlog(tree_ref(hier));
+
+      plan_block_t *pb = xcalloc(sizeof(plan_block_t));
+      pb->block = b;
+      pb->body  = body;
+      pb->path  = xstrdup(tb_get(tb));
+      pb->top   = top;
+      pb->mixed = parent_vhdl;
+      pb->shim  = find_vhdl_shim_entity(b) != NULL;
+      pb->iface = !!(vlog_flags(body) & VLOG_F_INTERFACE);
+
+      APUSH(p->blocks, pb);
+      hash_put(p->block_map, b, pb);
+
+      plan_block_t *first = hash_get(p->body_first, body);
+      if (first == NULL)
+         hash_put(p->body_first, body, pb);
+      else {
+         pb->next_same_body = first->next_same_body;
+         first->next_same_body = pb;
+      }
+
+      if (first == NULL) {
+         scan_body(p, body);
+         mark_inout_actuals(p, b, body);
+      }
+   }
+
+   const int nstmts = tree_stmts(b);
+   for (int i = 0; i < nstmts; i++)
+      walk_block(p, tree_stmt(b, i), tb_get(tb), !is_vlog, false);
+}
+
+static bool path_ends_with(const char *path, const char *suffix)
+{
+   const size_t plen = strlen(path), slen = strlen(suffix);
+   if (plen < slen || strcmp(path + plen - slen, suffix) != 0)
+      return false;
+
+   return plen == slen || path[plen - slen - 1] == '.';
+}
+
+static void resolve_hrefs(svsim_plan_t *p)
+{
+   // A hierarchical reference makes its target visible in the instances
+   // whose path ends with the names of its prefix, or if none does (a
+   // name relative to an enclosing module, an interface port) in every
+   // instance of the body which declares it
+
+   if (p->hrefs.count == 0)
+      return;
+
+   hset_t *targets = hset_new(p->hrefs.count * 2);
+   for (int i = 0; i < p->hrefs.count; i++)
+      hset_insert(targets, p->hrefs.items[i].decl);
+
+   hash_t *decl_body = hash_new(p->hrefs.count * 2);
+   for (int i = 0; i < p->blocks.count; i++) {
+      const plan_block_t *pb = p->blocks.items[i];
+      if (hash_get(p->body_first, pb->body) != pb)
+         continue;
+
+      const int ndecls = vlog_decls(pb->body);
+      for (int j = 0; j < ndecls; j++) {
+         vlog_node_t d = vlog_decl(pb->body, j);
+         if (hset_contains(targets, d))
+            hash_put(decl_body, d, pb->body);
+      }
+   }
+
+   for (int i = 0; i < p->hrefs.count; i++) {
+      href_t *h = &(p->hrefs.items[i]);
+      vlog_node_t body = hash_get(decl_body, h->decl);
+
+      int matched = 0;
+      if (body != NULL && h->suffix != NULL) {
+         for (plan_block_t *pb = hash_get(p->body_first, body);
+              pb != NULL; pb = pb->next_same_body) {
+            if (!path_ends_with(pb->path, h->suffix))
+               continue;
+
+            if (pb->marks == NULL)
+               pb->marks = hash_new(16);
+            mark_in(p, pb->marks, h->decl, h->level, h->kind, &(h->loc));
+            matched++;
+         }
+      }
+
+      if (matched == 0)
+         mark(p, h->decl, h->level, h->kind, &(h->loc));
+   }
+
+   hash_free(decl_body);
+   hset_free(targets);
+}
+
+svsim_plan_t *svsim_plan_build(tree_t top)
+{
+   assert(tree_kind(top) == T_ELAB);
+
+   svsim_plan_t *p = xcalloc(sizeof(svsim_plan_t));
+   p->block_map = hash_new(256);
+   p->obs       = hash_new(1024);
+   p->bodies    = hset_new(256);
+   p->port_nets = hset_new(256);
+   p->drivers   = hash_new(1024);
+   p->body_first = hash_new(256);
+
+   const int ntops = tree_stmts(top);
+   for (int i = 0; i < ntops; i++)
+      walk_block(p, tree_stmt(top, i), NULL, false, true);
+
+   resolve_hrefs(p);
+
+   return p;
+}
+
+void svsim_plan_free(svsim_plan_t *p)
+{
+   if (p == NULL)
+      return;
+
+   if (current_plan == p)
+      current_plan = NULL;
+
+   for (int i = 0; i < p->blocks.count; i++) {
+      if (p->blocks.items[i]->marks != NULL)
+         hash_free(p->blocks.items[i]->marks);
+      free(p->blocks.items[i]->path);
+      free(p->blocks.items[i]);
+   }
+   ACLEAR(p->blocks);
+
+   for (int i = 0; i < p->hrefs.count; i++)
+      free(p->hrefs.items[i].suffix);
+   ACLEAR(p->hrefs);
+
+   for (int i = 0; i < p->obs_pool.count; i++)
+      free(p->obs_pool.items[i]);
+   ACLEAR(p->obs_pool);
+
+   hash_free(p->block_map);
+   hash_free(p->obs);
+   hash_free(p->drivers);
+   hash_free(p->body_first);
+   hset_free(p->bodies);
+   hset_free(p->port_nets);
+   free(p);
+}
+
+void svsim_plan_set_current(svsim_plan_t *p)
+{
+   current_plan = p;
+}
+
+svsim_plan_t *svsim_plan_current(void)
+{
+   return current_plan;
+}
+
+static void decl_path(const plan_block_t *pb, vlog_node_t decl,
+                      text_buf_t *tb)
+{
+   tb_cat(tb, pb->path);
+   tb_append(tb, '.');
+
+   // A static variable of a named block has a unique suffix
+   const char *id = istr(vlog_ident(decl));
+   const char *suffix = strstr(id, "$static");
+   LOCAL_TEXT_BUF raw = tb_new();
+   if (suffix != NULL) {
+      tb_catn(raw, id, suffix - id);
+      id = tb_get(raw);
+   }
+
+   access_normalise(id, tb);
+}
+
+static access_level_t block_level(svsim_plan_t *p, const plan_block_t *pb,
+                                  vlog_node_t decl, obs_kind_t *kind,
+                                  const loc_t **loc, const char **why)
+{
+   access_level_t level = ACCESS_NONE;
+   *kind = OBS_NONE;
+   *loc = NULL;
+   *why = NULL;
+
+#define CONSIDER(l, k, lc) do {                     \
+      if ((l) > level) {                            \
+         level = (l); *kind = (k); *loc = (lc);     \
+      }                                             \
+   } while (0)
+
+   const bool is_port = hset_contains(p->port_nets, decl);
+
+   if (pb->shim)
+      CONSIDER(ACCESS_RW, OBS_MIXED, NULL);
+   if (is_port && pb->top)
+      CONSIDER(ACCESS_RW, OBS_TOP_PORT, NULL);
+   if (is_port && pb->mixed)
+      CONSIDER(ACCESS_RW, OBS_MIXED, NULL);
+
+   const obs_t *o = hash_get(p->obs, decl);
+   if (o != NULL)
+      CONSIDER(o->level, o->kind, &(o->loc));
+
+   if (pb->marks != NULL && (o = hash_get(pb->marks, decl)) != NULL)
+      CONSIDER(o->level, o->kind, &(o->loc));
+
+   if (pb->iface)
+      CONSIDER(ACCESS_READ, OBS_INTERFACE, NULL);
+   if (p->dumpvars)
+      CONSIDER(ACCESS_READ, OBS_DUMPVARS, &(p->dumpvars_loc));
+
+   if (level < ACCESS_RW) {
+      LOCAL_TEXT_BUF tb = tb_new();
+      decl_path(pb, decl, tb);
+
+      const char *spec = NULL;
+      const access_level_t ol = access_match_path(tb_get(tb), &spec);
+      if (ol > level) {
+         level = ol;
+         *kind = OBS_OPTION;
+         *loc = NULL;
+         *why = spec;
+      }
+   }
+
+#undef CONSIDER
+
+   return level;
+}
+
+static void format_why(obs_kind_t kind, const loc_t *loc, const char *spec,
+                       text_buf_t *tb)
+{
+   if (kind == OBS_OPTION && spec != NULL)
+      tb_cat(tb, spec);
+   else {
+      tb_cat(tb, obs_str[kind]);
+      if (loc != NULL && !loc_invalid_p(loc))
+         tb_printf(tb, " (%s:%d)", loc_file_str(loc), loc->first_line);
+   }
+}
+
+access_level_t svsim_plan_level(svsim_plan_t *p, tree_t block,
+                                vlog_node_t decl, text_buf_t *why)
+{
+   const plan_block_t *pb = hash_get(p->block_map, block);
+   vlog_node_t d = plan_decl(decl);
+   if (pb == NULL || d == NULL) {
+      if (why != NULL)
+         tb_cat(why, obs_str[OBS_UNKNOWN]);
+      return ACCESS_RW;
+   }
+
+   obs_kind_t kind;
+   const loc_t *loc;
+   const char *spec;
+   const access_level_t level = block_level(p, pb, d, &kind, &loc, &spec);
+
+   if (why != NULL)
+      format_why(kind, loc, spec, why);
+
+   return level;
+}
+
+bool svsim_plan_check(tree_t block, vlog_node_t decl, const char *name,
+                      bool write, char **msg)
+{
+   if (current_plan == NULL || block == NULL)
+      return true;
+
+   // Reading and writing are not told apart yet: a visible signal can
+   // also be forced and deposited
+   if (svsim_plan_level(current_plan, block, decl, NULL) != ACCESS_NONE)
+      return true;
+
+   const char *dot = strrchr(name, '.');
+   const int scope_len = dot == NULL ? strlen(name) : dot - name;
+
+   *msg = xasprintf("signal %s is not visible; rerun with --access=%s:%.*s%s "
+                    "(or --access=full)", name, write ? "rw" : "r",
+                    scope_len, name, dot == NULL ? "" : ".*");
+   return false;
+}
+
+void svsim_plan_report(svsim_plan_t *p, FILE *f)
+{
+   const char *full_why;
+   const bool full = access_is_full(&full_why);
+
+   fprintf(f, "# Signal visibility (--access-report)\n");
+   if (full)
+      fprintf(f, "# In effect: every signal can be read and written (%s);\n"
+              "# the levels below are those without full visibility\n",
+              full_why);
+   else
+      fprintf(f, "# In effect: the levels below\n");
+   fprintf(f, "# level  signal  reason\n");
+
+   unsigned counts[3] = {}, by_kind[OBS_LAST + 1] = {}, nbodies = 0;
+
+   LOCAL_TEXT_BUF path = tb_new();
+   LOCAL_TEXT_BUF why = tb_new();
+   hset_t *seen = hset_new(256);
+   for (int i = 0; i < p->blocks.count; i++) {
+      const plan_block_t *pb = p->blocks.items[i];
+
+      if (!hset_contains(seen, pb->body)) {
+         hset_insert(seen, pb->body);
+         nbodies++;
+      }
+
+      const int ndecls = vlog_decls(pb->body);
+      for (int j = 0; j < ndecls; j++) {
+         vlog_node_t d = vlog_decl(pb->body, j);
+         if (vlog_kind(d) != V_NET_DECL && vlog_kind(d) != V_VAR_DECL)
+            continue;
+         else if (istr(vlog_ident(d))[0] == '$')
+            continue;   // Made by the compiler
+
+         obs_kind_t kind;
+         const loc_t *loc;
+         const char *spec;
+         const access_level_t level =
+            block_level(p, pb, d, &kind, &loc, &spec);
+
+         tb_rewind(path);
+         decl_path(pb, d, path);
+
+         tb_rewind(why);
+         format_why(kind, loc, spec, why);
+
+         fprintf(f, "%-2s %s  %s\n", access_level_str(level), tb_get(path),
+                 tb_get(why));
+
+         counts[level]++;
+         by_kind[kind]++;
+      }
+   }
+
+   hset_free(seen);
+
+   const unsigned total = counts[0] + counts[1] + counts[2];
+   fprintf(f, "# %u signals in %u instances (%u bodies): %u rw, %u r, "
+           "%u hidden (%.1f%%)\n", total, p->blocks.count,
+           nbodies, counts[ACCESS_RW], counts[ACCESS_READ],
+           counts[ACCESS_NONE],
+           total ? 100.0 * counts[ACCESS_NONE] / total : 0.0);
+
+   for (int k = OBS_NONE + 1; k <= OBS_LAST; k++) {
+      if (by_kind[k] > 0)
+         fprintf(f, "#   %-38s %u\n", obs_str[k], by_kind[k]);
+   }
+
+   fflush(f);
+}

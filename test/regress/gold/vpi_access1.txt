@@ -1,0 +1,9 @@
+u1.t2=3 din=3
+u1.t2 = 3
+get u0.t1: signal vpi_access1.u0.t1 is not visible; rerun with --access=r:vpi_access1.u0.* (or --access=full)
+get u0.t2: signal vpi_access1.u0.t2 is not visible; rerun with --access=r:vpi_access1.u0.* (or --access=full)
+get u0.t1[0]: signal vpi_access1.u0.t1 is not visible; rerun with --access=r:vpi_access1.u0.* (or --access=full)
+put w: signal vpi_access1.w is not visible; rerun with --access=rw:vpi_access1.* (or --access=full)
+cb u1.t1: signal vpi_access1.u1.t1 is not visible; rerun with --access=r:vpi_access1.u1.* (or --access=full)
+dout=3
+PASSED

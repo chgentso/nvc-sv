@@ -7,4 +7,6 @@ lib_libnvc_a_SOURCES += \
 	src/svsim/svsim-lower.h \
 	src/svsim/svsim-lower.c \
 	src/svsim/svsim-rt.h \
-	src/svsim/svsim-rt.c
+	src/svsim/svsim-rt.c \
+	src/svsim/svsim-plan.h \
+	src/svsim/svsim-plan.c

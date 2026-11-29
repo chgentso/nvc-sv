@@ -43,6 +43,7 @@
 #include "rt/mtprof.h"
 #include "rt/mspace.h"
 #include "rt/structs.h"
+#include "svsim/svsim-plan.h"
 #include "tree.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
@@ -256,6 +257,7 @@ typedef struct {
    vlog_node_t      rnode;     // Node with the unpacked dimensions
    unsigned         npath;     // Steps to a value held in memory
    const vpi_step_t *path;
+   bool             hidden_reported;
 } c_abstractDecl;
 
 typedef struct {
@@ -432,6 +434,7 @@ static c_abstractDecl *build_mem_array(c_abstractDecl *base, vlog_node_t rnode,
 static storage_t vpi_mem_layout(vlog_node_t type, unsigned *size);
 static const char *vpi_obj_name(c_vpiObject *obj);
 static const char *vpi_obj_fullname(c_vpiObject *obj);
+static bool vpi_check_access(c_abstractDecl *decl, bool write);
 static c_abstractDecl *build_dyn_array(c_abstractDecl *base, vlog_node_t where,
                                        c_abstractScope *scope,
                                        vlog_node_t type, PLI_INT32 kind,
@@ -6617,6 +6620,10 @@ vpiHandle vpi_register_cb(p_cb_data cb_data_p)
       c_port *p = is_port(obj);
       if (p != NULL && p->low != NULL)
          obj = p->low;
+
+      c_abstractDecl *d = is_abstractDecl(obj);
+      if (d != NULL && !vpi_check_access(d, false))
+         return NULL;
    }
 
    if ((cb_data_p->reason == cbAfterDelay
@@ -7872,6 +7879,43 @@ PLI_BYTE8 *vpi_get_str(PLI_INT32 property, vpiHandle object)
    return NULL;
 }
 
+static bool vpi_check_access(c_abstractDecl *decl, bool write)
+{
+   // A signal the visibility plan hides (see --access) cannot be read,
+   // written or watched, whether or not it still has storage
+
+   if (svsim_plan_current() == NULL)
+      return true;
+
+   c_abstractDecl *root = decl;
+   while (root->parent != NULL) {
+      c_abstractDecl *pd = is_abstractDecl(root->parent);
+      if (pd == NULL)
+         break;
+      root = pd;
+   }
+
+   if (root->scope == NULL || root->scope->block == NULL)
+      return true;
+
+   char *msg = NULL;
+   if (svsim_plan_check(root->scope->block, root->where,
+                        vpi_obj_fullname(&(root->object)), write, &msg))
+      return true;
+
+   vpi_error(vpiError, &(decl->object.loc), "%s", msg);
+
+   if (!root->hidden_reported && !opt_get_int(OPT_PLI_DEBUG)) {
+      root->hidden_reported = true;
+      diag_t *d = diag_new(DIAG_ERROR, NULL);
+      diag_printf(d, "%s", msg);
+      diag_emit(d);
+   }
+
+   free(msg);
+   return false;
+}
+
 DLLEXPORT
 void vpi_get_value(vpiHandle handle, p_vpi_value value_p)
 {
@@ -7962,7 +8006,9 @@ void vpi_get_value(vpiHandle handle, p_vpi_value value_p)
    }
 
    c_abstractDecl *decl = is_valueDecl(obj);
-   if (decl != NULL && vpi_value_decl(decl, value_p))
+   if (decl != NULL && !vpi_check_access(decl, false))
+      return;
+   else if (decl != NULL && vpi_value_decl(decl, value_p))
       return;
 
    vpi_error(vpiError, &(obj->loc), "cannot evaluate %s", handle_pp(handle));
@@ -8075,7 +8121,9 @@ vpiHandle vpi_put_value(vpiHandle handle, p_vpi_value value_p,
 
    c_abstractDecl *decl = is_valueDecl(obj);
    if (decl != NULL) {
-      if (vpi_put_decl(decl, value_p, time_p, flags)
+      if (!vpi_check_access(decl, true))
+         return NULL;
+      else if (vpi_put_decl(decl, value_p, time_p, flags)
           && (flags & 0xff) == vpiReleaseFlag && value_p != NULL)
          vpi_value_decl(decl, value_p);
       return NULL;

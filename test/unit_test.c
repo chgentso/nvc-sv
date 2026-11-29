@@ -114,6 +114,7 @@ int main(int argc, char **argv)
    nfail += RUN_TESTS(vlog);
    nfail += RUN_TESTS(island);
    nfail += RUN_TESTS(svsim);
+   nfail += RUN_TESTS(access);
    nfail += RUN_TESTS(sdf);
 #ifdef ENABLE_TCL
    nfail += RUN_TESTS(shell);
