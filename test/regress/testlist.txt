@@ -3591,3 +3591,4 @@ svsim_md2       shell
 svsim_run1      shell
 svsim_mark1     shell
 vis_access1     shell
+vpi_access1     verilog,vpi,gold,$NVC_ACCESS=auto
