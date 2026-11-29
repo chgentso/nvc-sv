@@ -175,7 +175,11 @@ registration, put, force, release).  `hdlfuzz/access.py` compares the log
 with the reference run:
 
 - a signal that is not hidden has the reference's value, line by line, so a
-  stale value is a difference (`l1-probe/.../stale-value`);
+  stale value is a difference (`l1-probe/.../stale-value`); in SV the
+  callbacks of a signal in one time step count as one (its last value), a
+  callback the reference has and the configuration lacks is accepted (the
+  islands do not report glitches or x-to-x changes) and one only the
+  configuration has is `extra-callback`;
 - hidden is a property of the signal: hidden in some lines and readable in
   others is `hidden-flips`;
 - nothing is hidden under `--access=full` (`hidden-under-full`), nothing the
