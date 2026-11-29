@@ -35,6 +35,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
+
 // Run-time manager of --sv-engine=fast.
 //
 // Registration (x_svsim_module, x_svsim_instance) only records the
@@ -74,8 +78,13 @@
 #define SVSIM_NET_TOUCHALL (1u << 28)   // Memory in touch_all
 #define SVSIM_NET_KOBS     (1u << 29)   // Kernel processes wait on it
 #define SVSIM_NET_GLITCHQ  (1u << 30)   // In the glitch list
+#define SVSIM_NET_FWD      (1u << 23)   // Source of copies the runtime
+                                        // makes (svsim_forward)
+#define SVSIM_NET_FWDQ     (1u << 22)   // Quiet copy (svsim_build_edge_fwd)
+#define SVSIM_NET_MEMREL   (1u << 21)   // Kernel copy given back
+                                        // (svsim_mem_release)
 #define SVSIM_NET_SLOW     (SVSIM_NET_PUB | SVSIM_NET_GLITCH | SVSIM_NET_EDGES \
-                            | SVSIM_NET_FORCED)
+                            | SVSIM_NET_FORCED | SVSIM_NET_FWD)
 
 typedef enum {
    PHASE_AFTER,   // NBA region and the update phase of the next cycle
@@ -224,6 +233,21 @@ typedef struct {
 } svsim_touch_t;
 
 typedef struct _svsim_census svsim_census_t;   // svsim-census-rt.h
+// A copy the runtime makes (svsim_forward): the net and the word offset
+// of its A plane
+typedef struct {
+   uint32_t net;
+   uint32_t a_off;
+   uint32_t quiet;      // Not marked while edge forwarding is on
+} svsim_fwd_t;
+
+// The kernel copy of a memory given back to the system (svsim_mem_release)
+typedef struct {
+   uint32_t  net;
+   uint8_t  *base;      // Released range, page aligned
+   size_t    len;
+   uint8_t   fill;      // Initial value of every byte of the signal
+} svsim_memrel_t;
 
 typedef A(rt_svsim_module_t *) module_list_t;
 typedef A(svsim_inst_t) inst_list_t;
@@ -259,6 +283,15 @@ struct _rt_svsim_mgr {
    svsim_mtab_t   *mtab;         // Mark tables of all instances
    uint32_t       *mtab_lo;      // [nnets + 1]: entries of each net in
    uint32_t       *mtab_ent;     // mtab_ent[mtab_lo[g]..mtab_lo[g + 1])
+   uint32_t       *fwd_lo;       // [nnets + 1]: nets copied from each net
+   svsim_fwd_t    *fwd;          // in fwd[fwd_lo[g]..fwd_lo[g + 1])
+   uint32_t       *fwd_qhi;      // [nnets]: end of the copies of g that
+                                 // svsim_forward visits with edge_fwd
+   bool            edge_fwd;     // Edge groups of quiet copies merged
+                                 // into their sources
+   uint32_t       *own_groups;   // Saved net_groups and eg_lo/eg_hi
+   uint32_t       *own_eg;       // ranges (2 per net) of each net
+   A(svsim_memrel_t) memrel;     // Kernel copies given back
    hash_t         *sig_map;      // rt_signal_t * -> first net + 1
    uint32_t       *sig_next;     // Next net on the same signal + 1
 
@@ -306,6 +339,8 @@ struct _rt_svsim_mgr {
                                  // not mark (NVC_SVSIM_UNMARKED)
    bool            runs;         // Runs of cones in one call
                                  // (SVSIM_MODE_RUN, NVC_SVSIM_RUN)
+   bool            fwd_on;       // Copies made by the runtime
+                                 // (NVC_SVSIM_FWD)
 
    // Statistics
    uint64_t        n_visits;
@@ -315,6 +350,8 @@ struct _rt_svsim_mgr {
    uint64_t        n_group_skips;   // Edge groups skipped as a whole
    uint64_t        n_fast;       // Calls of a 2-state variant
    uint64_t        n_runs;       // Calls in SVSIM_MODE_RUN
+   uint64_t        n_fwd;        // Copies made by the runtime
+   uint32_t        n_quiet;      // Quiet copies (svsim_build_edge_fwd)
    uint64_t        n_deopt[SVSIM_DEOPT_COUNT];
 
    svsim_census_t *cen;          // NVC_SVSIM_CENSUS, else NULL
@@ -322,6 +359,10 @@ struct _rt_svsim_mgr {
 
 static svsim_census_t *census_new(void);
 static void census_report(rt_svsim_mgr_t *mgr);
+// Iterates over the global nets on a kernel signal
+#define FOR_SIG_NETS(mgr, sig, g)                                        \
+   for (uint32_t g = (uint32_t)(uintptr_t)hash_get((mgr)->sig_map, (sig)); \
+        g-- != 0; g = (mgr)->sig_next[g])
 
 static void svsim_kernel_publish(void *arg, rt_svsim_mgr_t *mgr,
                                  uint32_t net);
@@ -694,18 +735,25 @@ static void svsim_forced_store(rt_svsim_mgr_t *mgr, uint32_t g)
    free(heap);
 }
 
+static void svsim_forward(rt_svsim_mgr_t *mgr, uint32_t g);
+
 __attribute__((noinline))
 static void svsim_mark_slow(rt_svsim_mgr_t *mgr, uint32_t g)
 {
    svsim_hot_t *h = &(mgr->hot[g]);
 
-   if (h->flags & SVSIM_NET_EDGES)
-      svsim_edge_test(mgr, g);
-
    if (h->flags & SVSIM_NET_FORCED) {
+      // The edges are those of the value it takes back
       svsim_forced_store(mgr, g);
+      if (h->flags & SVSIM_NET_EDGES)
+         svsim_edge_test(mgr, g);
+      if (h->flags & SVSIM_NET_FWD)
+         svsim_forward(mgr, g);
       return;
    }
+
+   if (h->flags & SVSIM_NET_EDGES)
+      svsim_edge_test(mgr, g);
 
    if (h->flags & SVSIM_NET_GLITCH)
       svsim_publish_now(mgr, g);   // Every store is an event
@@ -714,6 +762,9 @@ static void svsim_mark_slow(rt_svsim_mgr_t *mgr, uint32_t g)
       h->flags |= SVSIM_NET_QUEUED;
       APUSH(mgr->pubq, g);
    }
+
+   if (h->flags & SVSIM_NET_FWD)
+      svsim_forward(mgr, g);
 }
 
 __attribute__((noinline))
@@ -771,6 +822,85 @@ static inline void svsim_mark(rt_svsim_mgr_t *mgr, uint32_t g)
       svsim_arm(mgr, mgr->fan[i]);
    if (unlikely(h->flags & SVSIM_NET_SLOW))
       svsim_mark_slow(mgr, g);
+}
+
+// Copies (SVSIM_CF_COPY) of net g that the runtime makes when g changes,
+// in place of a call of their cone: the copy changes its net and marks it
+// as the cone would (the cone runs in the same slot, after the source
+// changed, so the copy takes the value of the source when it runs).  The
+// cone itself only runs where its dirty bit is set directly: at time zero,
+// after a release.
+__attribute__((noinline))
+static void svsim_forward(rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   const uint32_t nwords = mgr->nets[g].nwords;
+   const uint64_t *sa = net_a(mgr, g), *sb = net_b(mgr, g);
+   const uint32_t hi = mgr->edge_fwd ? mgr->fwd_qhi[g] : mgr->fwd_lo[g + 1];
+   for (uint32_t i = mgr->fwd_lo[g]; i < hi; i++) {
+      const uint32_t d = mgr->fwd[i].net;
+      if (mgr->fwd[i].quiet && mgr->edge_fwd) {
+         // Shares the storage of g (svsim_build_edge_fwd): only its own
+         // copies that are not quiet need a store
+         svsim_forward(mgr, d);
+         continue;
+      }
+      uint64_t *da = mgr->arena + mgr->fwd[i].a_off;
+      uint64_t *db = da + mgr->arena_words;
+      bool changed = false;
+      for (uint32_t w = 0; w < nwords; w++) {
+         if (da[w] != sa[w] || db[w] != sb[w]) {
+            da[w] = sa[w];
+            db[w] = sb[w];
+            changed = true;
+         }
+      }
+      mgr->n_fwd++;
+      if (changed)
+         svsim_mark(mgr, d);
+   }
+}
+
+// Edge forwarding stops when a quiet copy is written, forced or observed
+// from outside: the copies are marked again and test their own edges
+static void svsim_edge_fwd_off(rt_svsim_mgr_t *mgr)
+{
+   if (!mgr->edge_fwd)
+      return;
+   mgr->edge_fwd = false;
+
+   // The quiet copies take back storage of their own, with the value of
+   // the storage they shared
+   for (uint32_t i = 0; i < mgr->fwd_lo[mgr->nnets]; i++) {
+      if (!mgr->fwd[i].quiet)
+         continue;
+      const uint32_t d = mgr->fwd[i].net;
+      const svsim_net_t *n = &(mgr->nets[d]);
+      uint64_t *ra = mgr->arena + mgr->fwd[i].a_off;
+      memcpy(ra, net_a(mgr, d), n->nwords * sizeof(uint64_t));
+      memcpy(ra + mgr->arena_words, net_b(mgr, d),
+             n->nwords * sizeof(uint64_t));
+   }
+   for (uint32_t i = 0; i < mgr->fwd_lo[mgr->nnets]; i++) {
+      if (mgr->fwd[i].quiet)
+         mgr->nets[mgr->fwd[i].net].a_off = mgr->fwd[i].a_off;
+   }
+
+   uint32_t *tmp = mgr->net_groups;
+   mgr->net_groups = mgr->own_groups;
+   mgr->own_groups = tmp;
+   for (uint32_t g = 0; g < mgr->nnets; g++) {
+      svsim_net_t *n = &(mgr->nets[g]);
+      n->eg_lo = mgr->own_eg[2 * g];
+      n->eg_hi = mgr->own_eg[2 * g + 1];
+      if (mgr->hot[g].flags & SVSIM_NET_FWDQ)
+         n->last_clk = svsim_edge_bit0(mgr, g);
+   }
+}
+
+static inline void svsim_check_fwdq(rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   if (unlikely(mgr->hot[g].flags & SVSIM_NET_FWDQ))
+      svsim_edge_fwd_off(mgr);
 }
 
 void x_svsim_mark(svsim_inst_ctx_t *ctx, uint32_t local)
@@ -1420,6 +1550,17 @@ static void svsim_read_signal_range(rt_svsim_mgr_t *mgr, uint32_t g,
                                     uint32_t e_lo, uint32_t e_hi,
                                     uint64_t *a, uint64_t *b);
 
+// Bits [lo, lo + count) of a packed plane of nw words, count <= 64
+static inline uint64_t svsim_get_bits(const uint64_t *src, uint32_t nw,
+                                      uint32_t lo, uint32_t count)
+{
+   const uint32_t w = lo / 64, sh = lo & 63;
+   uint64_t v = src[w] >> sh;
+   if (sh != 0 && sh + count > 64 && w + 1 < nw)
+      v |= src[w + 1] << (64 - sh);
+   return count == 64 ? v : v & ((UINT64_C(1) << count) - 1);
+}
+
 // Reads the kernel signal of a net into a/b (nwords * nelems each)
 static void svsim_read_signal(rt_svsim_mgr_t *mgr, uint32_t g,
                               uint64_t *a, uint64_t *b)
@@ -1452,17 +1593,17 @@ static void svsim_read_signal_range(rt_svsim_mgr_t *mgr, uint32_t g,
          return;
       }
 
-      // Bits [sig_off, sig_off + width * nelems) counted from the MSB
+      // Bits [sig_off, sig_off + width * nelems) counted from the MSB:
+      // bit 0 of element e is bit lo of the signal counted from the LSB
       for (uint32_t e = e_lo; e < e_hi; e++) {
-         for (uint32_t i = 0; i < n->width; i++) {
-            const uint32_t msb_bit = n->sig_off + e * n->width + i;
-            const uint32_t sbit = sig_w - 1 - msb_bit;
-            const uint32_t dbit = n->width - 1 - i;
-            const uint32_t dw = (e - e_lo) * n->nwords + dbit / 64;
-            a[dw] |= ((src_a[sbit / 64] >> (sbit & 63)) & 1) << (dbit & 63);
+         const uint32_t lo = sig_w - (n->sig_off + (e + 1) * n->width);
+         uint64_t *da = a + (e - e_lo) * n->nwords;
+         uint64_t *db = b + (e - e_lo) * n->nwords;
+         for (uint32_t w = 0; w < n->nwords; w++) {
+            const uint32_t count = MIN(64, n->width - w * 64);
+            da[w] = svsim_get_bits(src_a, sig_nw, lo + w * 64, count);
             if (src_b != NULL)
-               b[dw] |= ((src_b[sbit / 64] >> (sbit & 63)) & 1)
-                  << (dbit & 63);
+               db[w] = svsim_get_bits(src_b, sig_nw, lo + w * 64, count);
          }
       }
       return;
@@ -1474,7 +1615,28 @@ static void svsim_read_signal_range(rt_svsim_mgr_t *mgr, uint32_t g,
    const bool is_std = !!(sig->shared.flags & SIG_F_STD_LOGIC);
    const uint8_t *src = sig->shared.data + n->sig_off + e_lo * n->width;
    for (uint32_t e = 0; e < e_hi - e_lo; e++) {
-      for (uint32_t i = 0; i < n->width; i++) {
+      uint32_t i = 0;
+      if (!is_std) {
+         // Eight bits at a time: bit 0 of byte k (the more significant
+         // first) goes to bit 7 - k
+         const uint64_t gather = UINT64_C(0x8040201008040201);
+         const uint64_t ones = UINT64_C(0x0101010101010101);
+         for (; i + 8 <= n->width; i += 8, src += 8) {
+            uint64_t x;
+            memcpy(&x, src, sizeof(x));
+            const uint64_t ra = ((x & ones) * gather) >> 56;
+            const uint64_t rb = (((x >> 1) & ones) * gather) >> 56;
+            const uint32_t lo = n->width - 8 - i;   // Lowest bit written
+            const uint32_t dw = e * n->nwords + lo / 64, sh = lo & 63;
+            a[dw] |= ra << sh;
+            b[dw] |= rb << sh;
+            if (sh > 56) {
+               a[dw + 1] |= ra >> (64 - sh);
+               b[dw + 1] |= rb >> (64 - sh);
+            }
+         }
+      }
+      for (; i < n->width; i++) {
          uint8_t v = *src++;
          v = is_std ? (v < 9 ? std_map[v] : 3) : (v & 3);
          const uint32_t dbit = n->width - 1 - i;
@@ -1770,6 +1932,8 @@ rt_svsim_mgr_t *rt_svsim_mgr_new(rt_model_t *m, const svsim_kernel_ops_t *ops,
          mgr->unmarked = false;   // and every change of a net
       }
    }
+   const char *wenv = getenv("NVC_SVSIM_FWD");
+   mgr->fwd_on = wenv == NULL || *wenv == '\0' || *wenv != '0';
    return mgr;
 }
 
@@ -1786,10 +1950,13 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
       const uint64_t total = mgr->n_ff_runs + mgr->n_ff_skips;
       fprintf(stderr, "SVSIM-RT: ff=%u groups=%u samples=%"PRIu64
               " skipped=%"PRIu64" (%.1f%%) group-skips=%"PRIu64
-              " visits=%"PRIu64" runs=%"PRIu64" arm=%s\n", mgr->nff,
+              " visits=%"PRIu64" runs=%"PRIu64" copies=%"PRIu64
+              " quiet=%u%s memrel=%u arm=%s\n", mgr->nff,
               mgr->ngroups, mgr->n_ff_runs, mgr->n_ff_skips,
               total ? 100.0 * mgr->n_ff_skips / total : 0.0,
-              mgr->n_group_skips, mgr->n_visits, mgr->n_runs,
+              mgr->n_group_skips, mgr->n_visits, mgr->n_runs, mgr->n_fwd,
+              mgr->n_quiet, mgr->own_groups != NULL && !mgr->edge_fwd
+              ? " (off)" : "", mgr->memrel.count,
               mgr->arm_on ? "on" : "off");
    }
    const char *senv = getenv("NVC_SVSIM_STATS");
@@ -1856,6 +2023,12 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
    free(mgr->mtab);
    free(mgr->mtab_lo);
    free(mgr->mtab_ent);
+   free(mgr->fwd_lo);
+   free(mgr->fwd);
+   free(mgr->own_groups);
+   ACLEAR(mgr->memrel);
+   free(mgr->fwd_qhi);
+   free(mgr->own_eg);
    free(mgr->sig_next);
    free(mgr->disp);
    free(mgr->cone_stmt);
@@ -3069,6 +3242,58 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
       free(by_id);
    }
 
+   // Copies the runtime makes itself (svsim_forward): a copy cone that
+   // is the only writer of its net, not on a cycle, leaves the fan-out of
+   // its source (NVC_SVSIM_FWD=0 keeps every copy a cone)
+   uint8_t *fwd_cone LOCAL = xcalloc_array(MAX(ncomb, 1), sizeof(uint8_t));
+   mgr->fwd_lo = xcalloc_array(nnets + 1, sizeof(uint32_t));
+   if (mgr->fwd_on) {
+      uint8_t *ffw LOCAL = xcalloc_array(MAX(nnets, 1), sizeof(uint8_t));
+      for (uint32_t c = ncomb; c < ncones; c++) {
+         const svsim_inst_t *inst = &(mgr->insts.items[cref[c].inst]);
+         const svsim_desc_t *d = &(inst->mod->desc);
+         const svsim_cone_desc_t *cd = &(d->cones[cref[c].local]);
+         for (uint32_t w = 0; w < cd->nwrites; w++)
+            ffw[inst->net_ids[d->list[cd->writes + w]]] = 1;
+      }
+
+      u32_list_t pairs = AINIT;   // (source, copy)
+      for (uint32_t c = 0; c < ncomb; c++) {
+         const svsim_inst_t *inst = &(mgr->insts.items[cref[c].inst]);
+         const svsim_desc_t *d = &(inst->mod->desc);
+         const svsim_cone_desc_t *cd = &(d->cones[cref[c].local]);
+         if (!(cd->flags & SVSIM_CF_COPY) || cyc[c] || cd->nreads != 1
+             || cd->nwrites != 1 || cd->kind != SVSIM_CONE_ASSIGN)
+            continue;
+         const uint32_t gs = inst->net_ids[d->list[cd->reads]];
+         const uint32_t gd = inst->net_ids[d->list[cd->writes]];
+         const svsim_net_t *ns = &(mgr->nets[gs]), *nd = &(mgr->nets[gd]);
+         const uint32_t two = SVSIM_NET_TWO_STATE;
+         if (gs == gd || ns->width != nd->width || ns->nwords != nd->nwords
+             || ns->nelems != 1 || nd->nelems != 1 || ffw[gd]
+             || mgr->net_writer[gd] != rank[c]
+             || (mgr->hot[gs].flags & two) != (mgr->hot[gd].flags & two))
+            continue;
+         fwd_cone[c] = 1;
+         APUSH(pairs, gs);
+         APUSH(pairs, gd);
+         mgr->fwd_lo[gs + 1]++;
+      }
+      for (uint32_t g = 0; g < nnets; g++)
+         mgr->fwd_lo[g + 1] += mgr->fwd_lo[g];
+      mgr->fwd = xmalloc_array(MAX(mgr->fwd_lo[nnets], 1),
+                               sizeof(svsim_fwd_t));
+      uint32_t *fill LOCAL = xmalloc_array(MAX(nnets, 1), sizeof(uint32_t));
+      memcpy(fill, mgr->fwd_lo, nnets * sizeof(uint32_t));
+      for (unsigned i = 0; i < pairs.count; i += 2) {
+         const uint32_t gd = pairs.items[i + 1];
+         const svsim_fwd_t f = { gd, mgr->nets[gd].a_off };
+         mgr->fwd[fill[pairs.items[i]]++] = f;
+         mgr->hot[pairs.items[i]].flags |= SVSIM_NET_FWD;
+      }
+      ACLEAR(pairs);
+   }
+
    // Fan-out per net: latency-0 readers, then process readers, by rank
    uint32_t *fan = xmalloc_array(MAX(rd_lo[nnets], 1), sizeof(uint32_t));
    for (uint32_t g = 0; g < nnets; g++) {
@@ -3077,6 +3302,8 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
       uint32_t out = start;
       h->fan_lo = start;
       for (uint32_t k = rd_lo[g]; k < rd_lo[g + 1]; k++) {
+         if (fwd_cone[rd_cones[k]])
+            continue;   // svsim_forward
          const uint32_t id = rank[rd_cones[k]];
          const bool l0 = svsim_cone_latency(mgr->disp[id].kind) == 0;
          fan[out++] = id | (l0 ? 0 : SVSIM_FAN_PROC);
@@ -3271,6 +3498,221 @@ static void svsim_sync_all_next(rt_svsim_mgr_t *mgr)
    memcpy(mgr->arena + 2 * aw, mgr->arena, 2 * aw * sizeof(uint64_t));
 }
 
+// A copy the runtime makes (svsim_forward) is quiet when nothing but its
+// edge groups looks at it: no cone reads it, the kernel does not observe
+// it, it is not forced.  It then shares the storage of its source (only
+// the runtime reads it: its copy cone, which still writes its own storage
+// at time zero, stores the same value), and the edge test of the source
+// triggers its groups as well (the copy has the same edges); the groups
+// of a net become its own and those of its quiet copies, recursively.
+// Turned off for good by svsim_edge_fwd_off.
+static void svsim_build_edge_fwd(rt_svsim_mgr_t *mgr)
+{
+   const uint32_t nnets = mgr->nnets;
+   if (mgr->fwd == NULL || mgr->fwd_lo[nnets] == 0)
+      return;
+
+   const uint32_t loud = (SVSIM_NET_SLOW & ~(SVSIM_NET_EDGES | SVSIM_NET_FWD))
+      | SVSIM_NET_KOBS | SVSIM_NET_WATCHED;
+   bool any = false;
+   for (uint32_t i = 0; i < mgr->fwd_lo[nnets]; i++) {
+      const uint32_t d = mgr->fwd[i].net;
+      const svsim_hot_t *h = &(mgr->hot[d]);
+      if (!(h->flags & loud) && h->fw_lo == h->fw_hi
+          && h->fan_hi == h->ff_hi) {
+         mgr->fwd[i].quiet = 1;
+         mgr->n_quiet++;
+         any = true;
+      }
+   }
+   if (!any)
+      return;
+
+   mgr->own_eg = xmalloc_array(2 * (size_t)MAX(nnets, 1), sizeof(uint32_t));
+   for (uint32_t g = 0; g < nnets; g++) {
+      mgr->own_eg[2 * g] = mgr->nets[g].eg_lo;
+      mgr->own_eg[2 * g + 1] = mgr->nets[g].eg_hi;
+   }
+
+   // Groups of g and its quiet copies, depth first
+   A(uint32_t) merged = AINIT;
+   u32_list_t stack = AINIT;
+   for (uint32_t g = 0; g < nnets; g++) {
+      const uint32_t lo = merged.count;
+      APUSH(stack, g);
+      while (stack.count > 0) {
+         const uint32_t n = stack.items[--stack.count];
+         for (uint32_t k = mgr->own_eg[2 * n]; k < mgr->own_eg[2 * n + 1]; k++)
+            APUSH(merged, mgr->net_groups[k]);
+         for (uint32_t i = mgr->fwd_lo[n]; i < mgr->fwd_lo[n + 1]; i++) {
+            if (mgr->fwd[i].quiet)
+               APUSH(stack, mgr->fwd[i].net);
+         }
+      }
+      mgr->nets[g].eg_lo = lo;
+      mgr->nets[g].eg_hi = merged.count;
+      if (merged.count > lo)
+         mgr->hot[g].flags |= SVSIM_NET_EDGES;
+   }
+
+   for (uint32_t i = 0; i < mgr->fwd_lo[nnets]; i++) {
+      if (mgr->fwd[i].quiet)
+         mgr->hot[mgr->fwd[i].net].flags |= SVSIM_NET_FWDQ;
+   }
+
+   // The copies of each net in the order: not quiet, quiet with copies of
+   // their own, quiet; svsim_forward visits the first two kinds
+   mgr->fwd_qhi = xmalloc_array(MAX(nnets, 1), sizeof(uint32_t));
+   for (uint32_t g = 0; g < nnets; g++) {
+      const uint32_t lo = mgr->fwd_lo[g], hi = mgr->fwd_lo[g + 1];
+      uint32_t out = lo;
+      for (int pass = 0; pass < 3; pass++) {
+         for (uint32_t i = out; i < hi; i++) {
+            const svsim_fwd_t f = mgr->fwd[i];
+            const bool sub = !!(mgr->hot[f.net].flags & SVSIM_NET_FWD);
+            const int kind = !f.quiet ? 0 : sub ? 1 : 2;
+            if (kind == pass) {
+               mgr->fwd[i] = mgr->fwd[out];
+               mgr->fwd[out++] = f;
+            }
+         }
+         if (pass == 1)
+            mgr->fwd_qhi[g] = out;
+      }
+   }
+
+   // Quiet copies share the storage of the first net up their chain that
+   // is not quiet: top down from each such net
+   for (uint32_t g = 0; g < nnets; g++) {
+      if (mgr->hot[g].flags & SVSIM_NET_FWDQ)
+         continue;
+      APUSH(stack, g);
+      while (stack.count > 0) {
+         const uint32_t n = stack.items[--stack.count];
+         for (uint32_t i = mgr->fwd_lo[n]; i < mgr->fwd_lo[n + 1]; i++) {
+            if (mgr->fwd[i].quiet) {
+               mgr->nets[mgr->fwd[i].net].a_off = mgr->nets[g].a_off;
+               APUSH(stack, mgr->fwd[i].net);
+            }
+         }
+      }
+   }
+   ACLEAR(stack);
+
+   mgr->own_groups = mgr->net_groups;
+   mgr->net_groups = merged.items;   // Ownership moves
+   mgr->edge_fwd = true;
+}
+
+// The kernel signal of a large memory that nothing in the kernel reads is
+// read only at reset, and never again until an observer attaches or a
+// value is synced into it: when it still holds the initial value of the
+// signal (x_init_signal: one byte, repeated), svsim takes its first value
+// from that byte and gives the pages of the three thirds (value, last
+// value, default) back to the system, as the islands do with their
+// memories (NVC_ISLAND_MEM_RELEASE, NVC_ISLAND_MEM_RELEASE_MIN).  Every
+// path to the kernel copy calls svsim_mem_unrelease first, which fills it
+// with the initial value again.
+static bool svsim_mem_release(rt_svsim_mgr_t *mgr, uint32_t g)
+{
+#ifdef __linux__
+   const svsim_net_t *n = &(mgr->nets[g]);
+   rt_signal_t *sig = n->sig;
+   const uint32_t avoid = SVSIM_NET_PUB | SVSIM_NET_GLITCH | SVSIM_NET_INPUT
+      | SVSIM_NET_KOBS | SVSIM_NET_WATCHED | SVSIM_NET_FORCED
+      | SVSIM_NET_MEMREL;
+   if (n->nelems < 2 || sig == NULL || !n->written || n->sig_off != 0
+       || (mgr->hot[g].flags & avoid) || mgr->model == NULL
+       || (sig->shared.flags & (SIG_F_PACKED | SIG_F_STD_LOGIC))
+       || (size_t)n->width * n->nelems != sig->shared.size
+       || 3 * (size_t)sig->shared.size < rt_island_mem_release_min()
+       || mgr->sig_next[g] != 0
+       || (uintptr_t)hash_get(mgr->sig_map, sig) != g + 1)
+      return false;
+
+   uint32_t esz;
+   uint64_t fill;
+   if (!model_signal_init_fill(mgr->model, sig, &esz, &fill) || esz != 1)
+      return false;
+
+   // Still the initial value: sample some bytes of each third
+   const size_t size = sig->shared.size;
+   for (int t = 0; t < 3; t++) {
+      for (int k = 0; k < 16; k++) {
+         if (sig->shared.data[t * size + (size - 1) * k / 15] != (fill & 0xff))
+            return false;
+      }
+   }
+
+   const size_t pagesz = 4096;
+   const uintptr_t lo = (uintptr_t)sig->shared.data;
+   const uintptr_t hi = lo + 3 * size;
+   uint8_t *start = (uint8_t *)((lo + pagesz - 1) & ~(uintptr_t)(pagesz - 1));
+   uint8_t *end = (uint8_t *)(hi & ~(uintptr_t)(pagesz - 1));
+   if (end <= start + pagesz)
+      return false;
+
+   // The bytes outside the released pages still hold the initial value
+   if (madvise(start, end - start, MADV_DONTNEED) != 0)
+      return false;
+
+   const svsim_memrel_t r = {
+      .net  = g,
+      .base = start,
+      .len  = end - start,
+      .fill = fill & 0xff,
+   };
+   APUSH(mgr->memrel, r);
+   mgr->hot[g].flags |= SVSIM_NET_MEMREL;
+   return true;
+#else
+   return false;
+#endif
+}
+
+static void svsim_mem_unrelease(rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   if (likely(!(mgr->hot[g].flags & SVSIM_NET_MEMREL)))
+      return;
+   mgr->hot[g].flags &= ~SVSIM_NET_MEMREL;
+   for (unsigned i = 0; i < mgr->memrel.count; i++) {
+      svsim_memrel_t *r = &(mgr->memrel.items[i]);
+      if (r->net == g && r->base != NULL) {
+         memset(r->base, r->fill, r->len);
+         r->base = NULL;
+      }
+   }
+}
+
+static void svsim_mem_unrelease_sig(rt_svsim_mgr_t *mgr, rt_signal_t *sig)
+{
+   FOR_SIG_NETS(mgr, sig, g)
+      svsim_mem_unrelease(mgr, g);
+}
+
+void rt_svsim_mem_unrelease(rt_model_t *m, rt_signal_t *sig)
+{
+   rt_svsim_mgr_t *mgr = *rt_svsim_model_ref(m);
+   if (mgr != NULL && mgr->sig_map != NULL && mgr->memrel.count > 0)
+      svsim_mem_unrelease_sig(mgr, sig);
+}
+
+// Initial value of memory g from the byte its kernel copy was filled with
+// (one byte per bit, b << 1 | a)
+static void svsim_mem_fill(rt_svsim_mgr_t *mgr, uint32_t g, uint8_t fill)
+{
+   const svsim_net_t *n = &(mgr->nets[g]);
+   uint64_t *a = net_a(mgr, g), *b = net_b(mgr, g);
+   const uint64_t tm = top_mask(n->width);
+   for (uint32_t e = 0; e < n->nelems; e++) {
+      for (uint32_t w = 0; w < n->nwords; w++) {
+         const uint64_t msk = (w == n->nwords - 1) ? tm : ~UINT64_C(0);
+         a[e * n->nwords + w] = (fill & 1) ? msk : 0;
+         b[e * n->nwords + w] = (fill & 2) ? msk : 0;
+      }
+   }
+}
+
 void rt_svsim_reset(rt_model_t *m, rt_svsim_mgr_t *mgr)
 {
    (void)m;
@@ -3280,6 +3722,7 @@ void rt_svsim_reset(rt_model_t *m, rt_svsim_mgr_t *mgr)
    if (!mgr->finished) {
       svsim_finish(mgr);
       svsim_attach_kernel(mgr);
+      svsim_build_edge_fwd(mgr);
       svsim_build_mtab(mgr);
    }
 
@@ -3287,9 +3730,14 @@ void rt_svsim_reset(rt_model_t *m, rt_svsim_mgr_t *mgr)
    // initial values, inputs), else x (4-state) or 0 (2-state)
    for (uint32_t g = 0; g < mgr->nnets; g++) {
       const svsim_net_t *n = &(mgr->nets[g]);
+      if ((mgr->hot[g].flags & SVSIM_NET_FWDQ) && mgr->edge_fwd)
+         continue;   // Shares the storage of its source
+      svsim_mem_unrelease(mgr, g);   // A second reset
       const uint32_t words = n->nwords * n->nelems;
       uint64_t *a = net_a(mgr, g), *b = net_b(mgr, g);
-      if (n->sig != NULL)
+      if (n->sig != NULL && svsim_mem_release(mgr, g))
+         svsim_mem_fill(mgr, g, mgr->memrel.items[mgr->memrel.count - 1].fill);
+      else if (n->sig != NULL)
          svsim_read_signal(mgr, g, a, b);
       else if (mgr->hot[g].flags & SVSIM_NET_TWO_STATE) {
          memset(a, 0, words * sizeof(uint64_t));
@@ -3463,11 +3911,6 @@ void rt_svsim_mark_reset_edges(rt_svsim_mgr_t *mgr)
 ////////////////////////////////////////////////////////////////////////////////
 // External access to svsim-owned signals
 
-// Iterates over the global nets on a kernel signal
-#define FOR_SIG_NETS(mgr, sig, g)                                        \
-   for (uint32_t g = (uint32_t)(uintptr_t)hash_get((mgr)->sig_map, (sig)); \
-        g-- != 0; g = (mgr)->sig_next[g])
-
 // Writes the svsim value of net g into its kernel signal without an
 // event: the kernel signal of a net nobody observed is stale, and a read
 // or a new observer takes the current value from it (an event here would
@@ -3478,6 +3921,7 @@ static void svsim_sync_silent(rt_svsim_mgr_t *mgr, uint32_t g)
    rt_signal_t *sig = n->sig;
    if (sig == NULL || (mgr->hot[g].flags & SVSIM_NET_FORCED))
       return;
+   svsim_mem_unrelease(mgr, g);
 
    const uint64_t *a = net_a(mgr, g), *b = net_b(mgr, g);
 
@@ -3558,6 +4002,8 @@ void rt_svsim_on_ext_deposit(rt_model_t *m, rt_signal_t *sig)
    if (mgr == NULL || mgr->sig_map == NULL)
       return;
    FOR_SIG_NETS(mgr, sig, g) {
+      svsim_check_fwdq(mgr, g);
+      svsim_mem_unrelease(mgr, g);
       svsim_arm_writers(mgr, g);
       svsim_ingest_signal(mgr, g, model_blocking_update(m));
    }
@@ -3570,6 +4016,8 @@ void rt_svsim_on_observer_attached(rt_model_t *m, rt_signal_t *sig)
    if (mgr == NULL || mgr->sig_map == NULL)
       return;
    FOR_SIG_NETS(mgr, sig, g) {
+      svsim_check_fwdq(mgr, g);
+      svsim_mem_unrelease(mgr, g);
       svsim_hot_t *h = &(mgr->hot[g]);
       if (mgr->nets[g].written && !(h->flags & SVSIM_NET_WATCHED)) {
          if (!(h->flags & SVSIM_NET_PUB))
@@ -3598,6 +4046,7 @@ static void svsim_ext_write(rt_model_t *m, rt_signal_t *sig, uint32_t offset,
       if (offset >= n->sig_off + n->width * n->nelems
           || offset + count <= n->sig_off)
          continue;   // Another net on the signal
+      svsim_check_fwdq(mgr, g);
       svsim_arm_writers(mgr, g);
       if (unlikely(mgr->cen != NULL))
          census_ingress(mgr, g);   // A write from outside
@@ -3612,6 +4061,8 @@ static void svsim_set_forced(rt_model_t *m, rt_signal_t *sig)
    if (mgr == NULL || mgr->sig_map == NULL)
       return;
    FOR_SIG_NETS(mgr, sig, g) {
+      svsim_check_fwdq(mgr, g);
+      svsim_mem_unrelease(mgr, g);
       mgr->hot[g].flags |= SVSIM_NET_FORCED;
       svsim_mtab_update(mgr, g);
       svsim_pin_net(mgr, g);
@@ -3636,6 +4087,7 @@ bool rt_svsim_put_bytes(rt_model_t *m, rt_signal_t *sig,
                         bool is_force)
 {
    rt_svsim_mgr_t *mgr = *rt_svsim_model_ref(m);
+   rt_svsim_mem_unrelease(m, sig);   // Before the kernel copy changes
    bool silent = !is_force && mgr != NULL && mgr->sig_map != NULL;
    if (silent) {
       FOR_SIG_NETS(mgr, sig, g)
@@ -3658,6 +4110,7 @@ bool rt_svsim_put_packed(rt_model_t *m, rt_signal_t *sig, uint32_t msb_off,
                          uint32_t count, uint64_t a_val, uint64_t b_val,
                          uint32_t src_flags, bool is_force)
 {
+   rt_svsim_mem_unrelease(m, sig);   // Before the kernel copy changes
    if (is_force) {
       rt_island_force_unowned_packed(m, sig, msb_off, count, a_val, b_val,
                                      src_flags);
@@ -3683,9 +4136,12 @@ bool rt_svsim_vpi_release_slice(rt_model_t *m, rt_signal_t *sig,
    if (mgr == NULL || mgr->sig_map == NULL)
       return false;
 
+   rt_svsim_mem_unrelease(m, sig);
    model_svsim_release(m, sig, offset, count);
 
    FOR_SIG_NETS(mgr, sig, g) {
+      svsim_check_fwdq(mgr, g);
+      svsim_mem_unrelease(mgr, g);
       const uint32_t w = mgr->net_writer[g];
       if (w != SVSIM_NONE && svsim_cone_latency(mgr->disp[w].kind) == 0)
          bits_set(&(mgr->l0), w);
@@ -3771,6 +4227,7 @@ bool rt_svsim_finish_now(rt_svsim_mgr_t *mgr)
    if (!mgr->finished) {
       svsim_finish(mgr);
       svsim_attach_kernel(mgr);
+      svsim_build_edge_fwd(mgr);
       svsim_build_mtab(mgr);
    }
    return true;

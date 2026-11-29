@@ -141,6 +141,7 @@ void rt_svsim_commit(rt_model_t *m, rt_svsim_mgr_t *mgr);
 
 // External access to svsim-owned signals (forwarded from island.c)
 void rt_svsim_sync_to_signal(rt_model_t *m, rt_signal_t *sig);
+void rt_svsim_mem_unrelease(rt_model_t *m, rt_signal_t *sig);
 void rt_svsim_sync_if_unobserved(rt_model_t *m, rt_signal_t *sig);
 void rt_svsim_sync_slice_to_signal(rt_model_t *m, rt_signal_t *sig,
                                    uint32_t offset, uint32_t count);

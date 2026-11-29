@@ -9516,6 +9516,10 @@ static void island_mem_free(rt_island_mgr_t *mgr)
 
 void rt_island_mem_unrelease(rt_model_t *m, rt_signal_t *sig)
 {
+   if (unlikely(rt_svsim_owns(sig))) {
+      rt_svsim_mem_unrelease(m, sig);
+      return;
+   }
    rt_island_mgr_t *mgr = rt_island_model_mgr(m);
    if (mgr != NULL)
       island_mem_unrelease(mgr, sig);
