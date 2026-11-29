@@ -1,10 +1,10 @@
 set -xe
 
 # Chunk functions of --sv-engine=fast (svsim_chunk1.sv): seven cones with
-# 2-state variants need two chunk functions, one without the variants;
-# the output equals that of --rtl-islands=off
+# 2-state variants (NVC_SVSIM_2S=1) need two chunk functions, one without
+# the variants; the output equals that of --rtl-islands=off
 
-unset NVC_SV_ENGINE NVC_ISLAND_FAST NVC_RTL_ISLANDS NVC_SVSIM_2S_LOWER
+unset NVC_SV_ENGINE NVC_ISLAND_FAST NVC_RTL_ISLANDS NVC_SVSIM_2S
 
 nodebug() {
   grep -v -e '^\*\* Debug:' -e '\$finish called' -e '^   Initial procedure' \
@@ -13,9 +13,10 @@ nodebug() {
 
 nvc --work=woff -a $TESTDIR/regress/svsim_chunk1.sv \
     -e --rtl-islands=off svsim_chunk1 -r 2>&1 | nodebug > off.txt
-NVC_SVSIM_STATS=1 nvc --work=wf -a $TESTDIR/regress/svsim_chunk1.sv \
-    -e --sv-engine=fast svsim_chunk1 -r 2>&1 | nodebug > f.raw
-NVC_SVSIM_STATS=1 NVC_SVSIM_2S_LOWER=0 nvc --work=wx \
+NVC_SVSIM_2S=1 NVC_SVSIM_STATS=1 nvc --work=wf \
+    -a $TESTDIR/regress/svsim_chunk1.sv -e --sv-engine=fast svsim_chunk1 \
+    -r 2>&1 | nodebug > f.raw
+NVC_SVSIM_STATS=1 nvc --work=wx \
     -a $TESTDIR/regress/svsim_chunk1.sv -e --sv-engine=fast svsim_chunk1 \
     -r 2>&1 | nodebug > x.raw
 

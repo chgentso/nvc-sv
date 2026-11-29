@@ -215,7 +215,7 @@ class TestVcdSv(unittest.TestCase):
 class TestRunSv(unittest.TestCase):
     def test_configs(self):
         self.assertEqual(run.default_configs("sv"), run.DEFAULT_CONFIGS_SV)
-        for n in ("svsim", "svsim_arm0", "svsim_2s0"):
+        for n in ("svsim", "svsim_arm0", "svsim_2s0", "svsim_2s1"):
             self.assertIn("sv_engine", run.CONFIGS[n].needs)
         self.assertIn(("NVC_ISLAND_SPEC_STRESS", "2"),
                       run.CONFIGS["stress"].run_env)

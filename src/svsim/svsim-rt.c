@@ -238,7 +238,7 @@ struct _rt_svsim_mgr {
    u32_list_t      pubq;
    uint32_t        pass_limit;
 
-   bool            fast2s;       // Run 2-state variants (NVC_SVSIM_2S)
+   bool            fast2s;       // Run 2-state variants (NVC_SVSIM_2S=1)
    bool            unmarked;     // Stores of SVSIM_NET_UNMARKED nets do
                                  // not mark (NVC_SVSIM_UNMARKED)
 
@@ -1411,7 +1411,7 @@ rt_svsim_mgr_t *rt_svsim_mgr_new(rt_model_t *m, const svsim_kernel_ops_t *ops,
    mgr->pass_limit = SVSIM_DEFAULT_PASS_LIMIT;
 
    const char *fenv = getenv("NVC_SVSIM_2S");
-   mgr->fast2s = fenv == NULL || *fenv == '\0' || *fenv != '0';
+   mgr->fast2s = fenv != NULL && *fenv != '\0' && *fenv != '0';
    const char *uenv = getenv("NVC_SVSIM_UNMARKED");
    mgr->unmarked = uenv == NULL || *uenv == '\0' || *uenv != '0';
    return mgr;

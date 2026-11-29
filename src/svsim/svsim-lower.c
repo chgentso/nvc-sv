@@ -1422,12 +1422,17 @@ static uint32_t ff_shadow_words(svsim_model_t *m, const scone_t *c)
 // reads and writes one with blocking assignments has no 2-state variant.
 #define SVSIM_FAST_RESTORE_WORDS 32
 
+// Off unless NVC_SVSIM_2S=1: with the unknown planes tested at every
+// evaluation the variants cost more than they save (C906 CoreMark: 911 G
+// instructions without them, 997 G with them compiled in but not run,
+// 1020 G running them); they become useful once a cone can know that its
+// inputs are clean without loading their unknown planes
 static bool svsim_fast_enabled(void)
 {
    static int on = -1;
    if (on < 0) {
-      const char *env = getenv("NVC_SVSIM_2S_LOWER");
-      on = env == NULL || *env == '\0' || *env != '0';
+      const char *env = getenv("NVC_SVSIM_2S");
+      on = env != NULL && *env != '\0' && *env != '0';
    }
    return on;
 }

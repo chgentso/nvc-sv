@@ -110,6 +110,9 @@ CONFIGS: Dict[str, Config] = {c.name: c for c in (
            run_env=(("NVC_SVSIM_ARM", "0"),), needs=("sv_engine",)),
     Config("svsim_2s0", elab_args=("--sv-engine=fast",),
            run_env=(("NVC_SVSIM_2S", "0"),), needs=("sv_engine",)),
+    # 2-state cone variants, off by default (svsim-lower.c)
+    Config("svsim_2s1", elab_args=("--sv-engine=fast",),
+           run_env=(("NVC_SVSIM_2S", "1"),), needs=("sv_engine",)),
     Config("icarus", tool="icarus"),
     Config("verilator", tool="verilator", waves=False),
     # The late-observer probe (test/vpi/vpi_probe.c, test/vhpi/vhpi_probe.c):
