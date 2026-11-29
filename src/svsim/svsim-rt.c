@@ -2766,14 +2766,67 @@ void rt_svsim_mark_reset_edges(rt_svsim_mgr_t *mgr)
    for (uint32_t g = (uint32_t)(uintptr_t)hash_get((mgr)->sig_map, (sig)); \
         g-- != 0; g = (mgr)->sig_next[g])
 
+// Writes the svsim value of net g into its kernel signal without an
+// event: the kernel signal of a net nobody observed is stale, and a read
+// or a new observer takes the current value from it (an event here would
+// be spurious, and a deposit can run triggers of the reader itself)
+static void svsim_sync_silent(rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   const svsim_net_t *n = &(mgr->nets[g]);
+   rt_signal_t *sig = n->sig;
+   if (sig == NULL || (mgr->hot[g].flags & SVSIM_NET_FORCED))
+      return;
+
+   const uint64_t *a = net_a(mgr, g), *b = net_b(mgr, g);
+
+   if (sig->shared.flags & SIG_F_PACKED) {
+      const uint32_t sig_w = sig->bit_width;
+      const uint32_t sig_nw = (sig_w + 63) / 64;
+      const bool is4 = !!(sig->shared.flags & SIG_F_PACKED4);
+      uint64_t *dst_a = (uint64_t *)sig->shared.data;
+      uint64_t *dst_b = is4 ? dst_a + sig_nw : NULL;
+      for (uint32_t e = 0; e < n->nelems; e++) {
+         for (uint32_t i = 0; i < n->width; i++) {
+            const uint32_t msb_bit = n->sig_off + e * n->width + i;
+            const uint32_t sbit = sig_w - 1 - msb_bit;
+            const uint32_t dbit = n->width - 1 - i;
+            const uint32_t w = e * n->nwords + dbit / 64;
+            const uint64_t va = (a[w] >> (dbit & 63)) & 1;
+            const uint64_t vb = (b[w] >> (dbit & 63)) & 1;
+            const uint64_t m = UINT64_C(1) << (sbit & 63);
+            if (dst_b == NULL)
+               dst_a[sbit / 64] = (dst_a[sbit / 64] & ~m) | (va & ~vb ? m : 0);
+            else {
+               dst_a[sbit / 64] = (dst_a[sbit / 64] & ~m) | (va ? m : 0);
+               dst_b[sbit / 64] = (dst_b[sbit / 64] & ~m) | (vb ? m : 0);
+            }
+         }
+      }
+      return;
+   }
+
+   static const uint8_t to_std[4] = { 2, 3, 4, 1 };
+   const bool is_std = !!(sig->shared.flags & SIG_F_STD_LOGIC);
+   uint8_t *p = sig->shared.data + n->sig_off;
+   for (uint32_t e = 0; e < n->nelems; e++) {
+      for (uint32_t i = 0; i < n->width; i++) {
+         const uint32_t bit = n->width - 1 - i;
+         const uint32_t w = e * n->nwords + bit / 64;
+         const uint8_t v = ((a[w] >> (bit & 63)) & 1)
+            | (((b[w] >> (bit & 63)) & 1) << 1);
+         *p++ = is_std ? to_std[v] : v;
+      }
+   }
+}
+
 static void svsim_sync_all_on(rt_model_t *m, rt_signal_t *sig)
 {
    rt_svsim_mgr_t *mgr = *rt_svsim_model_ref(m);
    if (mgr == NULL || mgr->sig_map == NULL)
       return;
    FOR_SIG_NETS(mgr, sig, g) {
-      if (mgr->nets[g].written)
-         svsim_publish_now(mgr, g);
+      if (mgr->nets[g].written && !(mgr->hot[g].flags & SVSIM_NET_PUB))
+         svsim_sync_silent(mgr, g);
    }
 }
 
@@ -2813,9 +2866,11 @@ void rt_svsim_on_observer_attached(rt_model_t *m, rt_signal_t *sig)
    if (mgr == NULL || mgr->sig_map == NULL)
       return;
    FOR_SIG_NETS(mgr, sig, g) {
-      if (mgr->nets[g].written) {
-         mgr->hot[g].flags |= SVSIM_NET_PUB | SVSIM_NET_WATCHED;
-         svsim_publish_now(mgr, g);
+      svsim_hot_t *h = &(mgr->hot[g]);
+      if (mgr->nets[g].written && !(h->flags & SVSIM_NET_WATCHED)) {
+         if (!(h->flags & SVSIM_NET_PUB))
+            svsim_sync_silent(mgr, g);
+         h->flags |= SVSIM_NET_PUB | SVSIM_NET_WATCHED;
       }
    }
 }
