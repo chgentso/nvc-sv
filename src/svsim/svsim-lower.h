@@ -44,7 +44,8 @@ typedef enum {
    SVSIM_FB_INTERFACE,      // Interface body
    SVSIM_FB_NO_CONES,       // No process can be a cone
    SVSIM_FB_COMB_CYCLE,     // Combinational cycle inside the body
-   SVSIM_FB_LAST = SVSIM_FB_COMB_CYCLE
+   SVSIM_FB_EXCLUDED,       // Body named in NVC_SVSIM_EXCLUDE
+   SVSIM_FB_LAST = SVSIM_FB_EXCLUDED
 } svsim_fallback_t;
 
 // Why one process of an svsim body is not a cone (it runs in the kernel)

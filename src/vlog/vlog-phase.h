@@ -98,7 +98,7 @@ typedef struct {
 
 void vlog_lower_svsim_chunk(mir_context_t *mc, vlog_node_t body, ident_t qual,
                             ident_t sym, const vlog_svsim_chunk_t *chunk);
-bool vlog_svsim_stmt_ok(vlog_node_t stmt);
+bool vlog_svsim_stmt_unique(vlog_node_t stmt);
 
 void vlog_cover_block(vlog_node_t body, cover_data_t *db, cover_obj_t cs);
 void vlog_cover_bind(vlog_node_t body, cover_data_t *db, cover_obj_t cs);

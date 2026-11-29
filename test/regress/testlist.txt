@@ -3597,3 +3597,5 @@ svsim_force2    shell
 svsim_copy1     shell
 svsim_rsig1     shell
 svsim_memrel1   shell
+svsim_uniq1     shell
+svsim_excl1     shell

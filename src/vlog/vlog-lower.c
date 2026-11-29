@@ -16163,6 +16163,14 @@ static void vlog_report_warning(vlog_gen_t *g, vlog_node_t v, const char *msg)
    mir_build_report(g->mu, ptr, len, severity, locus);
 }
 
+static mir_value_t vlog_unique_key(vlog_gen_t *g)
+{
+   // The queued unique violation reports of an island process are keyed
+   // by the island state and the process; an svsim cone's state is shared
+   // by all instances of the body, its instance context is not
+   return g->svsim != NULL ? g->svsim_ctx : g->island_state;
+}
+
 static void vlog_report_unique_warning(vlog_gen_t *g, vlog_node_t v,
                                        const char *msg)
 {
@@ -16175,7 +16183,7 @@ static void vlog_report_unique_warning(vlog_gen_t *g, vlog_node_t v,
    mir_type_t t_ptr = mir_pointer_type(g->mu, mir_int_type(g->mu, 0, 255));
 
    mir_value_t ctx = !mir_is_null(g->island_state)
-      ? g->island_state : mir_build_null(g->mu, t_ptr);
+      ? vlog_unique_key(g) : mir_build_null(g->mu, t_ptr);
    mir_value_t pid = mir_const(g->mu, t_offset, g->island_proc_id);
    mir_value_t buf = mir_const_string(g->mu, msg);
    mir_value_t ptr = mir_build_address_of(g->mu, buf);
@@ -41707,7 +41715,7 @@ static void vlog_island_emit_unique_flush(vlog_gen_t *g, uint32_t pidx,
 {
    mir_type_t t_offset = mir_offset_type(g->mu);
    mir_value_t f_args[] = {
-      g->island_state,
+      vlog_unique_key(g),
       mir_const(g->mu, t_offset, pidx + 1),
    };
 
@@ -42741,16 +42749,25 @@ mir_unit_t *vlog_lower_island_ff_unit(mir_context_t *mc, vlog_node_t body,
    return mu;
 }
 
-bool vlog_svsim_stmt_ok(vlog_node_t stmt)
+bool vlog_svsim_stmt_unique(vlog_node_t stmt)
 {
-   // Unique and priority violation reports are queued per island process
-   // (vlog_island_emit_unique_flush): not supported in an svsim cone yet
-   return vlog_stmt_unique_kind(stmt) == 0;
+   return vlog_stmt_unique_kind(stmt) != 0;
 }
 
 static void vlog_lower_svsim_proc(vlog_gen_t *g, const island_proc_t *ip)
 {
    vlog_node_t s = ip->stmt;
+
+   // Unique and priority violation reports are queued per instance and
+   // process, and a new run drops those of the previous one in the same
+   // time step, as for a fused island process
+   const unsigned ukind = vlog_stmt_unique_kind(s);
+   if (ukind != 0) {
+      const uint32_t pidx = ip - g->svsim->isl->procs;
+      vlog_island_unique_begin(g);
+      vlog_island_emit_unique_flush(g, pidx, ukind);
+      g->island_proc_id = pidx + 1;
+   }
    if (ip->kind == IPROC_ASSIGN)
       vlog_assign_variable(g, vlog_target(s), MIR_NULL_VALUE, vlog_value(s));
    else if (ip->kind == IPROC_FF) {
@@ -42774,6 +42791,9 @@ static void vlog_lower_svsim_proc(vlog_gen_t *g, const island_proc_t *ip)
       else
          vlog_lower_island_always(g, s);
    }
+
+   g->island_proc_id = 0;
+   g->unique_pend = MIR_NULL_VALUE;
 
    if (mir_block_finished(g->mu, MIR_NULL_BLOCK)) {
       mir_block_t cont = mir_add_block(g->mu);

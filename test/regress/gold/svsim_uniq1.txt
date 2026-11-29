@@ -1,0 +1,11 @@
+** Warning: 1ns+1: unique case violation: no case item matches and there is no default
+** Warning: 3ns+2: unique case violation: no case item matches and there is no default
+** Warning: 5ns+1: priority case violation: no case item matches and there is no default
+** Warning: 15ns+1: priority case violation: no case item matches and there is no default
+** Warning: 25ns+1: priority case violation: no case item matches and there is no default
+** Warning: 35ns+1: priority case violation: no case item matches and there is no default
+** Warning: 35ns+1: priority case violation: no case item matches and there is no default
+** Warning: 45ns+1: priority case violation: no case item matches and there is no default
+** Warning: 45ns+1: priority case violation: no case item matches and there is no default
+** Warning: 55ns+1: priority case violation: no case item matches and there is no default
+63 y0=1 y1=4 q0=1 q1=x
