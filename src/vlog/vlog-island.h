@@ -106,6 +106,14 @@ typedef enum {
    IPROC_EJ_MAX
 } island_proc_eject_reason_t;
 
+// Bits [lo, hi] of island signal sig (bit lo*width.. across the elements
+// of a memory), see island_proc_t arm_lo and arm_hi
+typedef struct {
+   uint32_t sig;
+   uint64_t lo;
+   uint64_t hi;
+} island_bit_range_t;
+
 typedef struct {
    vlog_node_t        stmt;
    vlog_node_t        orig_stmt;
@@ -141,6 +149,17 @@ typedef struct {
    // whole signal, else zero
    uint64_t          *arm_mask;
    uint32_t           arm_tmp;   // Scratch planes shared by the island
+   // Bits [arm_lo[k], arm_hi[k]] of island signal arm_sig[k] that event
+   // expression k selects, numbered as island_bit_range_t (the whole
+   // signal unless a constant select); arm_dyn when an expression selects
+   // with a non-constant index (the range is then the whole signal).
+   // arm_recheck when running the block again without an event can change
+   // its outputs: it reads a bit outside its event expressions or calls a
+   // function, so an armed block must still test its expressions
+   uint64_t          *arm_lo;
+   uint64_t          *arm_hi;
+   bool               arm_dyn;
+   bool               arm_recheck;
    // An always @* block without arm_off runs only after a signal it reads
    // and does not write changed from its value at time zero, and one that
    // reports unique or priority violations (or such an always_comb block)
