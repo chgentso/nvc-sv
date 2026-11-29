@@ -929,7 +929,8 @@ void svsim_plan_free(svsim_plan_t *p)
 
    const void *key;
    void *value;
-   for (hash_iter_t it = HASH_BEGIN; hash_iter(p->kernel, &it, &key, &value); ) {
+   for (hash_iter_t it = HASH_BEGIN;
+        hash_iter(p->kernel, &it, &key, &value); ) {
       kernel_refs_t *kr = value;
       hset_free(kr->modelled);
       hset_free(kr->kernel);
@@ -1050,7 +1051,7 @@ static access_level_t block_level_ex(svsim_plan_t *p, const plan_block_t *pb,
    if (p->dumpvars || (p->dumpscopes.count > 0 && dumpvars_scope(p, pb)))
       CONSIDER(ACCESS_READ, OBS_DUMPVARS, &(p->dumpvars_loc));
 
-   if (level < ACCESS_RW) {
+   if (level < ACCESS_RW && access_has_specs()) {
       LOCAL_TEXT_BUF tb = tb_new();
       decl_path(pb, decl, tb);
 

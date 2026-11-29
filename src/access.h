@@ -73,6 +73,9 @@ bool access_is_explicit(void);
 // dotted path in lower case) and the specification which gave it
 access_level_t access_match_path(const char *path, const char **why);
 
+// Whether any access specification or implied set names signals by glob
+bool access_has_specs(void);
+
 // Lower case dotted form of a hierarchical name or glob (':' and '.'
 // separate levels, a leading separator is dropped)
 void access_normalise(const char *name, text_buf_t *tb);
