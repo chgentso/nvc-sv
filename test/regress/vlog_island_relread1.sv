@@ -1,6 +1,6 @@
-// A net driven by a continuous assignment in an island keeps the forced
-// value after a procedural release until its driver is evaluated again,
-// as with --rtl-islands=off
+// A net driven by a continuous assignment in an island takes the value of its
+// drivers immediately upon procedural release (IEEE 1800-2017 10.6.2), both
+// with islands enabled and with --rtl-islands=off.
 module relread1_and(input a, input b, output y);
    assign y = a & b;
 endmodule

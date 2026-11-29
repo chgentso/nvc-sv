@@ -7356,13 +7356,13 @@ void release_signal(rt_model_t *m, rt_signal_t *s, int offset, size_t count)
 
    RT_LOCK(s->lock);
 
+   const bool immediate = is_sv_immediate(s);
+
    if (unlikely(s->shared.flags & SIG_F_ISLAND)) {
       assert(m->can_create_delta);
-      if (rt_island_release_slice(m, s, offset, count, false))
+      if (rt_island_release_slice(m, s, offset, count, immediate))
          return;
    }
-
-   const bool immediate = is_sv_immediate(s);
 
    if (unlikely(s->shared.flags & SIG_F_PACKED)) {
       assert(m->can_create_delta);

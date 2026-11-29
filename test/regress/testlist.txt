@@ -3582,3 +3582,4 @@ vlog_island_relread1 verilog,gold
 svforce_imm1    verilog
 svforce_imm2    verilog
 svforce_imm3    verilog,gold
+vlog_island_force_imm1 verilog

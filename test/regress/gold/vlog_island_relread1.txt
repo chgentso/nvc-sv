@@ -1,9 +1,9 @@
 0 negedge y
 10 posedge y
 20 negedge y
-30 after release y=0
+30 after release y=1
 30 posedge y
 30 #0 y=1
-50 after release y=1
+50 after release y=0
 50 negedge y
 51 y=0
