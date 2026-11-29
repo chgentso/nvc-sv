@@ -3583,3 +3583,4 @@ svsim_gen1      shell
 svsim_pubw1     shell
 svsim_gen2      shell
 svsim_md1       shell
+svsim_md2       shell

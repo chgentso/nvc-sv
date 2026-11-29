@@ -1925,6 +1925,15 @@ static vlog_node_t unwrap_typedef(vlog_node_t t)
    return t;
 }
 
+// A constant select index.  For --sv-engine=fast also an expression
+// the front end left unfolded, such as a sum of macro values
+static bool sv_select_const(const analyze_ctx_t *ctx, vlog_node_t v,
+                            int64_t *out)
+{
+   return vlog_get_const(v, out)
+      || (ctx->flat && gen_eval_const(v, NULL, out));
+}
+
 static bool sv_expr_exact_bit_range(const analyze_ctx_t *ctx, vlog_node_t expr,
                                     uint32_t *sig_idx_out, uint64_t *bit_lo_out,
                                     uint64_t *bit_hi_out, hset_t *locals)
@@ -2012,7 +2021,7 @@ static bool sv_expr_exact_bit_range(const analyze_ctx_t *ctx, vlog_node_t expr,
          const unsigned np = vlog_params(step);
          for (unsigned p = 0; p < np && exact; p++) {
             int64_t iv;
-            if (!vlog_get_const(vlog_param(step, p), &iv)) {
+            if (!sv_select_const(ctx, vlog_param(step, p), &iv)) {
                exact = false;
                break;
             }
@@ -2098,16 +2107,16 @@ static bool sv_expr_exact_bit_range(const analyze_ctx_t *ctx, vlog_node_t expr,
          int64_t sl = 0, sr = 0;
          const unsigned rk = vlog_subkind(step);
          if (rk == V_RANGE_CONST) {
-            if (!vlog_get_const(vlog_left(step), &sl)
-                || !vlog_get_const(vlog_right(step), &sr)) {
+            if (!sv_select_const(ctx, vlog_left(step), &sl)
+                || !sv_select_const(ctx, vlog_right(step), &sr)) {
                exact = false;
                break;
             }
          }
          else if (rk == V_RANGE_POS || rk == V_RANGE_NEG) {
             int64_t base, sw;
-            if (!vlog_get_const(vlog_left(step), &base)
-                || !vlog_get_const(vlog_right(step), &sw) || sw <= 0) {
+            if (!sv_select_const(ctx, vlog_left(step), &base)
+                || !sv_select_const(ctx, vlog_right(step), &sw) || sw <= 0) {
                exact = false;
                break;
             }
