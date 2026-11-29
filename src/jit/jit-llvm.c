@@ -183,13 +183,19 @@ typedef struct _cgen_block cgen_block_t;
 
 #if defined __APPLE__ && defined ARCH_ARM64
 #define JIT_CODE_MODEL LLVMCodeModelSmall
-#define USE_ELF_RELOCS 0
+#define ELF_RELOCS_DEFAULT 0
 #elif defined __linux__ && defined ARCH_X86_64
 #define JIT_CODE_MODEL LLVMCodeModelLarge
-#define USE_ELF_RELOCS 1
+#define ELF_RELOCS_DEFAULT 1
 #else
 #define JIT_CODE_MODEL LLVMCodeModelJITDefault
-#define USE_ELF_RELOCS 0
+#define ELF_RELOCS_DEFAULT 0
+#endif
+
+#ifndef USE_ELF_RELOCS
+// Build with -DUSE_ELF_RELOCS=0 to test the relocation table used on
+// other platforms
+#define USE_ELF_RELOCS ELF_RELOCS_DEFAULT
 #endif
 
 #if ENABLE_DWARF
@@ -4314,6 +4320,27 @@ static void jit_llvm_arm_reopt(jit_func_t *f)
    store_release(&f->entry, jit_llvm_reopt_stub);
 }
 
+// Give the function the relocation table for code about to be loaded for
+// it; takes ownership of the table
+static void jit_llvm_set_relocs(jit_func_t *f, void **relocs,
+                                unsigned nrelocs)
+{
+   if (f->relocs != NULL) {
+      // Code loaded earlier for this function, i.e. the unoptimised code
+      // of a huge island function being replaced by optimised code, may
+      // be running on another thread and reads the table through f: the
+      // table depends only on the JIT IR so keep it rather than replace
+      // and leak it under that code
+      assert(nrelocs == f->nrelocs);
+      assert(memcmp(relocs, f->relocs, nrelocs * sizeof(void *)) == 0);
+      free(relocs);
+   }
+   else {
+      f->relocs  = relocs;
+      f->nrelocs = nrelocs;
+   }
+}
+
 // Load an object from the code cache and install it as the function's entry
 // point; takes ownership of the object and of the relocation array
 static void jit_llvm_install_cached(llvm_jit_state_t *state, jit_func_t *f,
@@ -4336,15 +4363,15 @@ static void jit_llvm_install_cached(llvm_jit_state_t *state, jit_func_t *f,
    }
 
    blob->func = f;
-   f->relocs  = relocs;
-   f->nrelocs = nrelocs;
+   jit_llvm_set_relocs(f, relocs, nrelocs);
 
    const uint8_t *base = blob->wptr;
    const void *entry_addr = blob->wptr;
 
    code_load_object(blob, obj, size);
    if (USE_ELF_RELOCS) {
-      free(relocs);
+      // Resolved into the code while loading it
+      free(f->relocs);
       f->relocs  = NULL;
       f->nrelocs = 0;
    }
@@ -4633,15 +4660,15 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
    }
 
    blob->func = f;
-   f->relocs  = relocs;
-   f->nrelocs = nrelocs;
+   jit_llvm_set_relocs(f, relocs, nrelocs);
 
    const uint8_t *base = blob->wptr;
    const void *entry_addr = blob->wptr;
 
    code_load_object(blob, objdata, objsz);
    if (USE_ELF_RELOCS) {
-      free(relocs);
+      // Resolved into the code while loading it
+      free(f->relocs);
       f->relocs  = NULL;
       f->nrelocs = 0;
    }
