@@ -3606,3 +3606,4 @@ vlog_wide_inline5 verilog,gold
 svsim_wide1     shell
 svsim_wide2     shell
 svsim_strict1   shell
+vlog_island_recheck1 shell

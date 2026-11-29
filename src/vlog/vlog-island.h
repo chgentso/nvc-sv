@@ -144,6 +144,17 @@ typedef struct {
    uint32_t          *arm_sig;
    bool              *arm_init;
    uint32_t           arm_tmp;   // Scratch planes shared by the island
+   // Bits [arm_lo[k], arm_hi[k]] of island signal arm_sig[k] that event
+   // expression k selects, numbered as island_bit_range_t (the whole
+   // signal unless a constant select); arm_dyn when an expression selects
+   // with a non-constant index (the range is then the whole signal).
+   // arm_recheck when running the block again without an event can change
+   // its outputs: it reads a bit outside its event expressions or calls a
+   // function, so an armed block must still test its expressions
+   uint64_t          *arm_lo;
+   uint64_t          *arm_hi;
+   bool               arm_dyn;
+   bool               arm_recheck;
    // Only from vlog_island_analyze_flat: the bits of each signal the
    // process writes and reads.  A signal of writes (reads) with no entry
    // here is written (read) as a whole; ranges_whole means every signal
