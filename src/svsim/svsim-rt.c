@@ -4455,6 +4455,29 @@ bool rt_svsim_vpi_release_slice(rt_model_t *m, rt_signal_t *sig,
    return true;
 }
 
+static bool svsim_settle_now(rt_model_t *m, rt_svsim_mgr_t *mgr, void *arg)
+{
+   if (!svsim_settle_l0(mgr))
+      return false;
+   svsim_flush_publish(mgr);
+   return true;
+}
+
+void rt_svsim_release_now(rt_model_t *m, rt_signal_t *sig)
+{
+   // A net a VPI application released takes the value of its writer at
+   // once (release_signal_now; a procedural release waits for the next
+   // delta cycle, as the kernel's release_signal does): the writer that
+   // rt_svsim_vpi_release_slice woke runs and the net is published, so
+   // that a read in the same callback sees it
+   rt_svsim_mgr_t *mgr = *rt_svsim_model_ref(m);
+   if (mgr == NULL || !mgr->finished || mgr->t0_pending || mgr->error
+       || svsim_batch_args != NULL || bits_empty(&(mgr->l0)))
+      return;
+
+   (void)svsim_run_guarded(m, mgr, svsim_settle_now, NULL);
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 // Introspection (tests, statistics)
 

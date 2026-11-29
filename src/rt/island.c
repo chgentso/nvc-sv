@@ -14386,6 +14386,14 @@ bool rt_island_vpi_release_slice(rt_model_t *m, rt_signal_t *sig,
    return all_covered;
 }
 
+void rt_island_vpi_release_now(rt_model_t *m, rt_signal_t *sig)
+{
+   // After rt_island_vpi_release_slice of a net: the islands evaluated
+   // its writer already (island_eval_comb_now), svsim does it now
+   if (unlikely(rt_svsim_owns(sig)))
+      rt_svsim_release_now(m, sig);
+}
+
 void rt_island_vpi_release(rt_model_t *m, rt_signal_t *sig)
 {
    if (sig == NULL)
