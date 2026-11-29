@@ -3554,3 +3554,8 @@ vlog_condstruct1 verilog,gold
 vlog_memsens1 verilog,gold
 vlog_initev2 verilog,gold
 jitcache_hot1   shell
+vlog_island_delta1 shell
+vlog_island_guard1 shell
+vlog_island_ipsel1 shell
+vlog_island_t0warn1 shell
+vlog_island_initev1 shell

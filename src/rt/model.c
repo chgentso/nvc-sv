@@ -198,6 +198,7 @@ typedef struct _rt_model {
    bool               sva_flush;
    bool               finished;
    bool               blocking_update;
+   bool               procq_is_current;
    bool               psl_cover_assert;
    bool               has_verilog;
    bool               has_level_trigger;
@@ -4641,7 +4642,9 @@ static void procq_do(rt_model_t *m, rt_wakeable_t *obj, defer_fn_t fn,
    }
    else {
       deferq_do(&m->procq, fn, arg);
-      m->quiet.next_is_delta |= m->blocking_update;
+      // A process woken by a blocking update runs in the next delta cycle,
+      // except while the islands evaluate before the processes of this one
+      m->quiet.next_is_delta |= m->blocking_update & !m->procq_is_current;
    }
 
    set_pending(obj);
@@ -5807,6 +5810,9 @@ static void model_cycle_body(rt_model_t *m)
    run_callbacks(m, START_OF_PROCESSES);
 
    if (unlikely(m->islands != NULL)) {
+      // Processes woken here run in this delta cycle, as when the
+      // continuous assignments the islands replace update their nets
+      m->procq_is_current = true;
       rt_island_promote_deferred(m->islands);
       if (unlikely(m->has_verilog) && rt_island_has_sv_dirty(m->islands)) {
          for (unsigned pass = 0; pass < 16; pass++) {
@@ -5825,9 +5831,10 @@ static void model_cycle_body(rt_model_t *m)
             if (!rt_island_has_sv_dirty(m->islands))
                break;
          }
-         if (unlikely(m->force_stop))
-            return;
       }
+      m->procq_is_current = false;
+      if (unlikely(m->force_stop))
+         return;
    }
 
    if (m->shuffle)
@@ -11115,6 +11122,23 @@ void watch_set_inline_edge(rt_watch_t *w, bool enable)
       w->inline_edge = enable;
 }
 
+void rt_model_add_init_event(rt_model_t *m, rt_signal_t *s, uint32_t offset,
+                             uint32_t count)
+{
+   // As x_put_driver for a continuous assignment an island evaluates
+   // before time zero
+   if (!(s->shared.flags & SIG_F_INIT_EVENT) || m->now != 0
+       || m->iteration > 0)
+      return;
+   for (int i = 0; i < m->init_events.count; i++) {
+      const init_event_t *ev = &(m->init_events.items[i]);
+      if (ev->signal == s && ev->offset == offset && ev->count == count)
+         return;
+   }
+   const init_event_t ev = { s, offset, count };
+   APUSH(m->init_events, ev);
+}
+
 bool rt_model_has_init_event(const rt_model_t *m, const rt_signal_t *s)
 {
    if (m == NULL || s == NULL)
@@ -11139,12 +11163,12 @@ void *x_sv_island_begin(struct _ffi_closure *closure, uint32_t state_bytes,
 }
 
 void x_sv_island_set_reset_comb(void *handle, struct _ffi_closure *closure,
-                                bool skip_reset)
+                                uint32_t flags)
 {
    ffi_closure_t *c = (ffi_closure_t *)closure;
    jit_handle_t rh = c != NULL ? c->handle : JIT_HANDLE_INVALID;
    void *rctx = (c != NULL && c->nargs > 0) ? c->args[0].pointer : NULL;
-   rt_island_set_reset_comb(handle, rh, rctx, skip_reset);
+   rt_island_set_reset_comb(handle, rh, rctx, flags);
 }
 
 void x_sv_island_set_sparse(void *handle, uint32_t sparse_log_off,

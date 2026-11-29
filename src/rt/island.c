@@ -2224,12 +2224,15 @@ _Static_assert(offsetof(rt_island_sparse_log_t, data) == 288, "sparse log data")
 _Static_assert(sizeof(rt_island_sparse_entry_t) == 16, "sparse entry size");
 
 void rt_island_set_reset_comb(void *handle, jit_handle_t reset_handle,
-                              void *reset_ctx, bool skip_reset)
+                              void *reset_ctx, uint32_t flags)
 {
    rt_island_t *isl = handle;
    isl->reset_eval_handle = reset_handle;
    isl->reset_eval_ctx = reset_ctx;
-   isl->skip_sv_reset = skip_reset;
+   isl->skip_sv_reset = !!(flags & RT_ISLAND_RESET_SKIP);
+   // An always_comb block runs once at time zero (island_publish_late)
+   if (flags & RT_ISLAND_RESET_COMB0)
+      isl->has_reset_late = true;
 }
 
 void rt_island_set_sparse(void *handle, uint32_t sparse_log_off,
@@ -9825,6 +9828,42 @@ static bool island_eligible_sv_reset(const rt_island_t *isl)
 static inline bool island_call_comb(jit_t *jit, rt_model_t *m, rt_island_t *isl,
                                     tlab_t *tlab);
 
+// An island not settled before time zero (island_eligible_sv_reset) still
+// records the values its always @(...) and always @* blocks wait to change
+// from: the reset function runs and its signal values are put back
+// An output computed before time zero by the continuous assignments of the
+// island: as the driver of a continuous assignment, it gives the signal an
+// event when the simulation starts if the value has a 0 or 1 bit
+// (fire_init_events)
+static void island_reset_out_sig(rt_model_t *m, rt_island_t *isl,
+                                 rt_island_sig_t *s)
+{
+   island_sync_out_sig(m, isl, s);
+   if (s->sig != NULL && (s->flags & RT_ISIG_COMB_WRITTEN)
+       && !(s->flags & (RT_ISIG_PROC_COMB | RT_ISIG_FF_WRITTEN)))
+      rt_model_add_init_event(m, s->sig, s->sig_offset,
+                              s->width * s->nelems);
+}
+
+static bool island_sv_reset_snapshot(jit_t *jit, rt_island_t *isl,
+                                     tlab_t *tlab)
+{
+   uint8_t *saved = xmalloc(MAX(1u, isl->state_bytes));
+   memcpy(saved, isl->state, isl->state_bytes);
+   jit_scalar_t args[] = {
+      { .pointer = isl->reset_eval_ctx },
+      { .pointer = isl->state },
+   };
+   const bool ok = jit_vfastcall(jit, isl->reset_eval_handle, args,
+                                 ARRAY_LEN(args), NULL, 0, tlab);
+   for (uint32_t j = 0; j < isl->nsigs; j++) {
+      const rt_island_sig_t *s = &(isl->sigs[j]);
+      island_copy_sig_buf(isl->state, saved, s);
+   }
+   free(saved);
+   return ok;
+}
+
 bool rt_island_eval_sv_reset(jit_t *jit, rt_model_t *m, rt_island_mgr_t *mgr,
                              tlab_t *tlab, bool first_pass, bool *progress_out)
 {
@@ -9838,10 +9877,19 @@ bool rt_island_eval_sv_reset(jit_t *jit, rt_model_t *m, rt_island_mgr_t *mgr,
    bool progress = false;
    for (unsigned i = 0; i < mgr->islands.count; i++) {
       rt_island_t *isl = mgr->islands.items[i];
-      if (!island_eligible_sv_reset(isl))
+      if (!island_eligible_sv_reset(isl)) {
+         if (first_pass && !isl->is_vhdl
+             && isl->reset_eval_handle != JIT_HANDLE_INVALID
+             && !island_sv_reset_snapshot(jit, isl, tlab))
+            return false;
          continue;
+      }
 
-      bool need_eval = isl->dirty;
+      // The reset function records the values the always @(...) and
+      // always @* blocks of the island wait to change from: always on the
+      // first pass
+      bool need_eval = isl->dirty
+         || (first_pass && isl->reset_eval_handle != JIT_HANDLE_INVALID);
       for (uint32_t j = 0; j < isl->n_in_sigs; j++) {
          rt_island_sig_t *s = &(isl->sigs[isl->in_sigs[j]]);
          if (s->flags & RT_ISIG_DIRECT_LINK) {
@@ -9942,21 +9990,21 @@ bool rt_island_eval_sv_reset(jit_t *jit, rt_model_t *m, rt_island_mgr_t *mgr,
          for (uint32_t j = 0; j < isl->n_ext_out_sigs; j++) {
             rt_island_sig_t *os = &(isl->sigs[isl->ext_out_sigs[j]]);
             if (likely(!(os->flags & skip)))
-               island_sync_out_sig(m, isl, os);
+               island_reset_out_sig(m, isl, os);
          }
       }
       else {
          for (uint32_t j = 0; j < isl->n_out_sigs; j++) {
             rt_island_sig_t *os = &(isl->sigs[isl->out_sigs[j]]);
             if (likely(!(os->flags & skip)))
-               island_sync_out_sig(m, isl, os);
+               island_reset_out_sig(m, isl, os);
          }
       }
       if (unlikely(isl->n_obs_sigs > 0)) {
          for (uint32_t j = 0; j < isl->n_obs_sigs; j++) {
             rt_island_sig_t *os = &(isl->sigs[isl->obs_sigs[j]]);
             if (likely(!(os->flags & skip)))
-               island_sync_out_sig(m, isl, os);
+               island_reset_out_sig(m, isl, os);
          }
       }
 

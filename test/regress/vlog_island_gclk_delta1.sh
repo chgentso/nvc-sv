@@ -1,11 +1,9 @@
 set -xe
 
-# KNOWN DIFFERENCE (an island bug, visible in the reports): when a second leaf
-# island is clocked by a clock that a continuous assignment derives, the
-# register output of the first leaf changes one delta cycle later than with
-# --rtl-islands=off at some clock edges (the reports of an observer show
-# 5ns+3 instead of 5ns+2).  Found with the late-observer probe, which sees
-# the same shift in its strict log.
+# With a second leaf island clocked by a clock that a continuous assignment
+# derives, the register output of the first leaf changes in the same delta
+# cycle as with --rtl-islands=off (it changed one delta cycle later at some
+# edges until c6321802).  Found with the late-observer probe.
 
 . "$TESTDIR/regress/probe_common.sh"
 
@@ -32,4 +30,4 @@ module top;
 endmodule
 EOF
 
-probe_modes_xfail "register output delta cycle next to a derived clock" none top t.sv
+probe_modes none top t.sv
