@@ -170,9 +170,15 @@ typedef struct {
    uint32_t          local;
    uint8_t           kind;
    uint8_t           flags;
-   uint16_t          run_n;   // Cones of the run starting here (labels
-                              // local..local + run_n - 1), SVSIM_MODE_RUN
+   uint16_t          run_n : 14;   // Cones of the run starting here (labels
+                                   // local..local + run_n - 1),
+                                   // SVSIM_MODE_RUN
+   uint16_t          snap : 1;     // Has nets in self_nets (svsim_self_snap)
+   uint16_t          hold : 1;     // Its marks wait for the end of its run
+                                   // (svsim_call_held)
 } svsim_disp_t;
+
+#define SVSIM_RUN_MAX  ((1u << 14) - 1)
 
 typedef struct {
    uint32_t net;
@@ -265,6 +271,9 @@ struct _rt_svsim_mgr {
    bool            finished;
    bool            error;
    bool            in_reset;
+   bool            mark_hold;    // A cone with disp.hold is running
+   uint8_t         mark_slow;    // in_reset | mark_hold: x_svsim_mark
+                                 // leaves its fast path
    bool            t0_pending;   // Latency-0 start-up at 0+0 not done
    bool            t0_published; // 2-state nets published at reset
    svsim_phase_t   phase;
@@ -304,7 +313,9 @@ struct _rt_svsim_mgr {
    uint32_t       *cone_name;
    uint32_t       *net_writer;   // Combinational cone writing a net
    uint32_t       *self_lo;      // [ncomb + 1] into self_nets
-   uint32_t       *self_nets;    // Nets an always_comb cone reads and writes
+   uint32_t       *self_nets;    // Nets an always_comb cone reads and
+                                 // writes, or every net a cone with
+                                 // disp.hold writes
    u32_list_t      self_snap;    // Their values before the cone runs
    uint32_t       *cone_inst;
    uint32_t       *cone_local;   // Index of the cone in its descriptor
@@ -316,6 +327,8 @@ struct _rt_svsim_mgr {
    uint32_t       *ffw_lo;       // [nnets + 1]: FF writers of each net in
    uint32_t       *ffw;          // ffw[ffw_lo[g]..ffw_lo[g + 1])
    bool            arm_on;       // Armed skipping (NVC_SVSIM_ARM)
+   bool            hold_on;      // Held marks of cones on a cycle of
+                                 // several cones (NVC_SVSIM_HOLD)
    uint32_t        cur_ff;       // FF being sampled, or SVSIM_NONE
 
    // Edge groups
@@ -931,10 +944,18 @@ static inline void svsim_check_fwdq(rt_svsim_mgr_t *mgr, uint32_t g)
       svsim_edge_fwd_off(mgr);
 }
 
+// While a cone with disp.hold runs, the stores it makes to nets that are
+// not forced wake nobody: the runtime compares those nets with their
+// values before the run when it ends (svsim_call_held)
+static inline bool svsim_mark_held(rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   return !(mgr->hot[g].flags & SVSIM_NET_FORCED);
+}
+
 void x_svsim_mark(svsim_inst_ctx_t *ctx, uint32_t local)
 {
    rt_svsim_mgr_t *mgr = ctx->mgr;
-   if (likely(!mgr->in_reset)) {
+   if (likely(!mgr->mark_slow)) {
       const svsim_mtab_t *e = (const svsim_mtab_t *)ctx->marks + local;
       if (e->kind != MARK_SLOW) {
          if (e->kind == MARK_WORD) {
@@ -961,6 +982,8 @@ void x_svsim_mark(svsim_inst_ctx_t *ctx, uint32_t local)
          return;
       }
    }
+   else if (mgr->mark_hold && svsim_mark_held(mgr, ctx->net_ids[local]))
+      return;
    svsim_mark(mgr, ctx->net_ids[local]);
 }
 
@@ -1038,7 +1061,10 @@ static void svsim_build_mtab(rt_svsim_mgr_t *mgr)
 
 void rt_svsim_mark(svsim_inst_ctx_t *ctx, uint32_t local)
 {
-   svsim_mark(ctx->mgr, ctx->net_ids[local]);
+   rt_svsim_mgr_t *mgr = ctx->mgr;
+   if (mgr->mark_hold && svsim_mark_held(mgr, ctx->net_ids[local]))
+      return;
+   svsim_mark(mgr, ctx->net_ids[local]);
 }
 
 void x_svsim_touch(svsim_inst_ctx_t *ctx, uint32_t local, int64_t elem)
@@ -1254,6 +1280,56 @@ static bool svsim_self_same(rt_svsim_mgr_t *mgr, uint32_t id)
    return true;
 }
 
+// A combinational cone on a cycle through other combinational cones (of
+// other bodies: the lowering keeps such cycles inside one body in the
+// kernel, eject_wake_cycles) may store a net more than once in one run, a
+// default value and then the value of a branch.  Each such store would
+// wake the readers even when the run ends with the value the net had, and
+// around the cycle these transient stores wake the cones forever (a ready
+// signal of a handshake set to 0 and back to 1 in each cone), where the
+// kernel settles.  Its marks wait for the end of the run: then only the
+// nets that end with another value wake their readers, test their edges
+// and are published, which drops zero-width glitches only (IEEE 1800
+// per-time-step equivalence).  self_nets holds every net it writes and
+// self_snap their values before the run.
+static bool svsim_call_held(rt_svsim_mgr_t *mgr, uint32_t id, uint32_t mode)
+{
+   assert(!mgr->mark_hold);
+   mgr->mark_hold = true;
+   mgr->mark_slow = true;
+   const bool ok = svsim_call(mgr, id, mode);
+   mgr->mark_hold = false;
+   mgr->mark_slow = mgr->in_reset;
+   if (!ok)
+      return false;
+
+   uint32_t j = 0;
+   for (uint32_t i = mgr->self_lo[id]; i < mgr->self_lo[id + 1]; i++) {
+      const uint32_t g = mgr->self_nets[i];
+      const svsim_net_t *n = &(mgr->nets[g]);
+      const uint32_t nw = n->nwords * n->nelems;
+      bool changed = false;
+      for (uint32_t k = 0; k < nw; k++, j += 4) {
+         const uint64_t a = net_a(mgr, g)[k], b = net_b(mgr, g)[k];
+         const uint32_t *v = mgr->self_snap.items + j;
+         changed |= a != (v[0] | ((uint64_t)v[1] << 32))
+            || b != (v[2] | ((uint64_t)v[3] << 32));
+      }
+      if (changed && !(mgr->hot[g].flags & SVSIM_NET_FORCED))
+         svsim_mark(mgr, g);   // A forced net was marked at the store
+   }
+   return true;
+}
+
+static inline bool svsim_call_snap(rt_svsim_mgr_t *mgr, uint32_t id,
+                                   uint32_t mode)
+{
+   svsim_self_snap(mgr, id);
+   if (mgr->disp[id].hold)
+      return svsim_call_held(mgr, id, mode);
+   return svsim_call(mgr, id, mode);
+}
+
 // Drains the latency-0 cones in level order until none is dirty.  Every
 // mark at or behind the scan position (a cycle in the global graph) is one
 // more pass, which the kernel counts like an update-phase iteration
@@ -1295,11 +1371,12 @@ static bool svsim_settle_l0(rt_svsim_mgr_t *mgr)
             break;
          }
 
-         const bool self = (mgr->disp[id].flags & SVSIM_CF_SELF_READ)
-            && id < mgr->ncomb && mgr->self_lo[id] != mgr->self_lo[id + 1];
-         if (unlikely(self))
-            svsim_self_snap(mgr, id);
-         if (!svsim_call(mgr, id, SVSIM_MODE_EXACT))
+         const bool self = mgr->disp[id].snap;
+         if (unlikely(self)) {
+            if (!svsim_call_snap(mgr, id, SVSIM_MODE_EXACT))
+               return false;
+         }
+         else if (!svsim_call(mgr, id, SVSIM_MODE_EXACT))
             return false;
 
          bits = *wp;
@@ -1971,6 +2048,8 @@ rt_svsim_mgr_t *rt_svsim_mgr_new(rt_model_t *m, const svsim_kernel_ops_t *ops,
 
    const char *arm = getenv("NVC_SVSIM_ARM");
    mgr->arm_on = arm == NULL || *arm == '\0' || *arm != '0';
+   const char *henv = getenv("NVC_SVSIM_HOLD");
+   mgr->hold_on = henv == NULL || *henv == '\0' || *henv != '0';
 
    const char *fenv = getenv("NVC_SVSIM_2S");
    mgr->fast2s = fenv != NULL && *fenv != '\0' && *fenv != '0';
@@ -2579,8 +2658,11 @@ static void census_after_finish(rt_svsim_mgr_t *mgr, const svsim_cref_t *cref,
 // algorithm (iterative), then a topological order of the components that
 // keeps the registration order where the graph allows; cones of a cycle
 // keep their registration order.  Returns the order as cone indices and
-// sets cyc[c] for a cone on a cycle (a component of more than one cone,
-// or a cone that reads a net it writes).
+// sets cyc[c] for a cone on a cycle: SVSIM_CYC_SCC for a component of more
+// than one cone, SVSIM_CYC_SELF for a cone that reads a net it writes.
+#define SVSIM_CYC_SELF 1
+#define SVSIM_CYC_SCC  2
+
 static uint32_t *svsim_levelize(rt_svsim_mgr_t *mgr, const svsim_cref_t *cref,
                                 uint32_t ncomb, const uint32_t *wr_lo,
                                 const uint32_t *wr_list, const uint32_t *rd_lo,
@@ -2683,11 +2765,13 @@ static uint32_t *svsim_levelize(rt_svsim_mgr_t *mgr, const svsim_cref_t *cref,
    for (uint32_t k = 0; k < ncomp; k++)
       cfirst[k + 1] += cfirst[k];
    for (uint32_t c = 0; c < ncomb; c++) {
-      cyc[c] = cfirst[comp[c] + 1] - cfirst[comp[c]] > 1;
-      for (uint32_t w = wr_lo[c]; w < wr_lo[c + 1] && !cyc[c]; w++) {
+      cyc[c] = cfirst[comp[c] + 1] - cfirst[comp[c]] > 1 ? SVSIM_CYC_SCC : 0;
+      for (uint32_t w = wr_lo[c]; w < wr_lo[c + 1]; w++) {
          const uint32_t net = wr_list[w];
-         for (uint32_t r = rd_lo[net]; r < rd_lo[net + 1]; r++)
-            cyc[c] |= (rd_cones[r] == c);
+         for (uint32_t r = rd_lo[net]; r < rd_lo[net + 1]; r++) {
+            if (rd_cones[r] == c)
+               cyc[c] |= SVSIM_CYC_SELF;
+         }
       }
    }
    {
@@ -3268,7 +3352,7 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
       const svsim_disp_t *n = &(mgr->disp[id + 1]);
       if (in_run[id] && id + 1 < ncomb && in_run[id + 1]
           && n->ctx == e->ctx && n->aux == e->aux
-          && n->local == e->local + 1 && n->run_n < UINT16_MAX)
+          && n->local == e->local + 1 && n->run_n < SVSIM_RUN_MAX)
          e->run_n = n->run_n + 1;
       else
          e->run_n = 1;
@@ -3293,7 +3377,9 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
          mgr->hot[g].flags |= SVSIM_NET_INITEV;
    }
 
-   // Nets an always_comb cone reads and writes (svsim_self_wake)
+   // Nets an always_comb cone reads and writes (svsim_self_same), or
+   // every net a combinational process on a cycle through other cones
+   // writes (svsim_call_held)
    mgr->self_lo = xcalloc_array(ncomb + 1, sizeof(uint32_t));
    {
       u32_list_t self = AINIT;
@@ -3302,14 +3388,28 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
          by_id[rank[c]] = c;
       for (uint32_t id = 0; id < ncomb; id++) {
          mgr->self_lo[id] = self.count;
-         const svsim_disp_t *e = &(mgr->disp[id]);
-         if (e->kind != SVSIM_CONE_COMB || !(e->flags & SVSIM_CF_SELF_READ)
-             || (e->flags & SVSIM_CF_ARM_WAIT))
+         svsim_disp_t *e = &(mgr->disp[id]);
+         if (e->kind != SVSIM_CONE_COMB)
             continue;
          const uint32_t c = by_id[id];
          const svsim_inst_t *inst = &(mgr->insts.items[cref[c].inst]);
          const svsim_desc_t *d = &(inst->mod->desc);
          const svsim_cone_desc_t *cd = &(d->cones[cref[c].local]);
+         if ((cyc[c] & SVSIM_CYC_SCC) && mgr->hold_on) {
+            for (uint32_t w = 0; w < cd->nwrites; w++) {
+               const uint32_t g = inst->net_ids[d->list[cd->writes + w]];
+               bool dup = false;
+               for (uint32_t k = mgr->self_lo[id]; k < self.count && !dup; k++)
+                  dup = self.items[k] == g;
+               if (!dup)
+                  APUSH(self, g);
+            }
+            e->hold = e->snap = self.count > mgr->self_lo[id];
+            continue;
+         }
+         else if (!(e->flags & SVSIM_CF_SELF_READ)
+                  || (e->flags & SVSIM_CF_ARM_WAIT))
+            continue;
          for (uint32_t r = 0; r < cd->nreads; r++) {
             const uint32_t rl = d->list[cd->reads + r];
             for (uint32_t w = 0; w < cd->nwrites; w++) {
@@ -3320,6 +3420,8 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
             }
          }
       }
+      for (uint32_t id = 0; id < ncomb; id++)
+         mgr->disp[id].snap |= mgr->self_lo[id + 1] > mgr->self_lo[id];
       mgr->self_lo[ncomb] = self.count;
       mgr->self_nets = self.items;   // Ownership moves
       free(by_id);
@@ -4107,6 +4209,7 @@ static bool svsim_eval_reset_inner(rt_model_t *m, rt_svsim_mgr_t *mgr,
    // again on each pass as the kernel's own drivers settle.  An always @*
    // block first runs on an event: one woken here runs at 0+0.
    mgr->in_reset = true;
+   mgr->mark_slow = true;
 
    for (uint32_t g = 0; g < mgr->nnets; g++) {
       if ((mgr->hot[g].flags & SVSIM_NET_INPUT) && mgr->nets[g].sig != NULL
@@ -4131,10 +4234,9 @@ static bool svsim_eval_reset_inner(rt_model_t *m, rt_svsim_mgr_t *mgr,
             continue;
          bits_clear(l0, id);
          l0->lo = l0->nw;
-         const bool self = mgr->self_lo[id] != mgr->self_lo[id + 1];
-         if (self)
-            svsim_self_snap(mgr, id);
-         ok = svsim_call(mgr, id, SVSIM_MODE_RESET);
+         const bool self = mgr->disp[id].snap;
+         ok = self ? svsim_call_snap(mgr, id, SVSIM_MODE_RESET)
+            : svsim_call(mgr, id, SVSIM_MODE_RESET);
          if (ok && self && bits_test(l0, id) && svsim_self_same(mgr, id))
             bits_clear(l0, id);   // See svsim_settle_l0
          // A cone woken at or behind this one needs another sweep
@@ -4165,6 +4267,7 @@ static bool svsim_eval_reset_inner(rt_model_t *m, rt_svsim_mgr_t *mgr,
       svsim_flush_publish(mgr);
 
    mgr->in_reset = false;
+   mgr->mark_slow = mgr->mark_hold;
 
    if (progress != NULL && mgr->n_visits != before)
       *progress = true;
