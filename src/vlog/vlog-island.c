@@ -1925,6 +1925,15 @@ static vlog_node_t unwrap_typedef(vlog_node_t t)
    return t;
 }
 
+// A constant select index.  For --sv-engine=fast also an expression
+// the front end left unfolded, such as a sum of macro values
+static bool sv_select_const(const analyze_ctx_t *ctx, vlog_node_t v,
+                            int64_t *out)
+{
+   return vlog_get_const(v, out)
+      || (ctx->flat && gen_eval_const(v, NULL, out));
+}
+
 static bool sv_expr_exact_bit_range(const analyze_ctx_t *ctx, vlog_node_t expr,
                                     uint32_t *sig_idx_out, uint64_t *bit_lo_out,
                                     uint64_t *bit_hi_out, hset_t *locals)
@@ -2012,7 +2021,7 @@ static bool sv_expr_exact_bit_range(const analyze_ctx_t *ctx, vlog_node_t expr,
          const unsigned np = vlog_params(step);
          for (unsigned p = 0; p < np && exact; p++) {
             int64_t iv;
-            if (!vlog_get_const(vlog_param(step, p), &iv)) {
+            if (!sv_select_const(ctx, vlog_param(step, p), &iv)) {
                exact = false;
                break;
             }
@@ -2098,16 +2107,16 @@ static bool sv_expr_exact_bit_range(const analyze_ctx_t *ctx, vlog_node_t expr,
          int64_t sl = 0, sr = 0;
          const unsigned rk = vlog_subkind(step);
          if (rk == V_RANGE_CONST) {
-            if (!vlog_get_const(vlog_left(step), &sl)
-                || !vlog_get_const(vlog_right(step), &sr)) {
+            if (!sv_select_const(ctx, vlog_left(step), &sl)
+                || !sv_select_const(ctx, vlog_right(step), &sr)) {
                exact = false;
                break;
             }
          }
          else if (rk == V_RANGE_POS || rk == V_RANGE_NEG) {
             int64_t base, sw;
-            if (!vlog_get_const(vlog_left(step), &base)
-                || !vlog_get_const(vlog_right(step), &sw) || sw <= 0) {
+            if (!sv_select_const(ctx, vlog_left(step), &base)
+                || !sv_select_const(ctx, vlog_right(step), &sw) || sw <= 0) {
                exact = false;
                break;
             }
@@ -3577,7 +3586,7 @@ static void check_all_procs(analyze_ctx_t *ctx)
 }
 
 static bool sv_procs_write_conflict(const proc_meta_t *a, const proc_meta_t *b,
-                                    uint32_t si)
+                                    uint32_t si, bool flat)
 {
    if ((a->kind == IPROC_FF) != (b->kind == IPROC_FF)) {
       // Allow disjoint comb + FF writes on the same signal when the comb
@@ -3586,7 +3595,11 @@ static bool sv_procs_write_conflict(const proc_meta_t *a, const proc_meta_t *b,
       if (comb->reads.count > 0)
          return true;
    }
-   else if (a->kind == IPROC_FF) {
+   else if (a->kind == IPROC_FF && !flat) {
+      // An island evaluates one clock domain at a time; --sv-engine=fast
+      // samples each flip-flop process on its own edge and commits the
+      // nets it writes from the next values, whose other bits equal the
+      // state outside the sample-commit window of their writers
       if (a->clk_sig_idx != b->clk_sig_idx || a->clk_posedge != b->clk_posedge
           || a->rst_sig_idx != b->rst_sig_idx
           || (a->rst_sig_idx >= 0 && a->rst_posedge != b->rst_posedge))
@@ -3681,23 +3694,27 @@ static void resolve_multi_drivers(analyze_ctx_t *ctx)
             conflict = true;
 
          // Generate-local signals must remain purely island-internal
-         for (uint32_t j = 0; j < p->reads.count && !conflict; j++) {
+         // (--sv-engine=fast binds their kernel signals, so they may be
+         // boundary signals like any other)
+         const bool gl_internal = !ctx->flat;
+         for (uint32_t j = 0; j < p->reads.count && !conflict
+                 && gl_internal; j++) {
             const sig_meta_t *sm = &(ctx->sigs[p->reads.items[j]]);
             if (sm->is_gen_local
                 && (sm->ext_read || sm->ext_written || sm->is_external))
                conflict = true;
          }
-         if (!conflict && p->clk_sig_idx >= 0
+         if (!conflict && gl_internal && p->clk_sig_idx >= 0
              && ctx->sigs[p->clk_sig_idx].is_gen_local)
             conflict = true;
-         if (!conflict && p->rst_sig_idx >= 0
+         if (!conflict && gl_internal && p->rst_sig_idx >= 0
              && ctx->sigs[p->rst_sig_idx].is_gen_local)
             conflict = true;
 
          for (uint32_t j = 0; j < p->writes.count && !conflict; j++) {
             const uint32_t si = p->writes.items[j];
             sig_meta_t *sm = &(ctx->sigs[si]);
-            if (sm->is_gen_local
+            if (sm->is_gen_local && gl_internal
                 && (sm->ext_read || sm->ext_written || sm->is_external)) {
                conflict = true;
                break;
@@ -3706,8 +3723,15 @@ static void resolve_multi_drivers(analyze_ctx_t *ctx)
                conflict = true;
                break;
             }
+            // A kernel always @(...) block waits on it.  With
+            // --sv-engine=fast publishing the net is enough for a
+            // continuous assignment, which stores it once per evaluation
+            // (an event in every time step in which it changes); a
+            // combinational process may store it more than once in one
+            // activation, and the block must see each change (9.4.2)
             if (sm->level_watched
-                && (p->kind == IPROC_COMB || p->kind == IPROC_ASSIGN)) {
+                && (p->kind == IPROC_COMB
+                    || (p->kind == IPROC_ASSIGN && !ctx->flat))) {
                conflict = true;
                break;
             }
@@ -3728,7 +3752,8 @@ static void resolve_multi_drivers(analyze_ctx_t *ctx)
                         break;
                      }
                   }
-                  if (q_writes && sv_procs_write_conflict(p, q, si)) {
+                  if (q_writes
+                      && sv_procs_write_conflict(p, q, si, ctx->flat)) {
                      sm->ext_written = true;
                      mark_sig_external(sm, ISIG_EJ_MULTI_DRIVER);
                      conflict = true;
@@ -4867,6 +4892,23 @@ static vlog_island_plan_t *island_analyze(vlog_node_t body, bool is_mixed,
       }
    }
 
+   if (flat) {
+      const int nstmts = vlog_stmts(body);
+      for (int i = 0; i < nstmts && ctx.expanded_gens != NULL; i++) {
+         vlog_node_t s = vlog_stmt(body, i);
+         if (!hset_contains(ctx.expanded_gens, s))
+            continue;
+         plan->expanded_gens = xrealloc_array(plan->expanded_gens,
+                                              plan->nexpanded_gens + 1,
+                                              sizeof(vlog_node_t));
+         plan->expanded_gens[plan->nexpanded_gens++] = s;
+      }
+      plan->ngen_ext_stmts = ctx.gen_ext_stmts.count;
+      plan->gen_ext_stmts = ctx.gen_ext_stmts.items;
+      ctx.gen_ext_stmts.items = NULL;
+      ctx.gen_ext_stmts.count = 0;
+   }
+
    for (uint32_t i = 0; i < ctx.nprocs; i++) {
       ACLEAR(ctx.procs[i].reads);
       ACLEAR(ctx.procs[i].writes);
@@ -4927,6 +4969,8 @@ void vlog_island_plan_free(vlog_island_plan_t *plan)
 
    free(plan->islands);
    free(plan->ejected_procs);
+   free(plan->expanded_gens);
+   free(plan->gen_ext_stmts);
    free(plan);
 }
 

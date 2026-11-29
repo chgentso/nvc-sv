@@ -250,6 +250,14 @@ typedef struct {
    uint32_t               n_fused_procs;
    uint32_t               n_ejected_sigs;
    bool                   has_mixed_ports;
+   // Only from vlog_island_analyze_flat: the generate constructs of the
+   // body that were expanded into processes (from_gen) and generate-local
+   // signals, and the other statements of their scopes (instances,
+   // initial blocks and the like) with the expansion's substitutions
+   vlog_node_t           *expanded_gens;
+   uint32_t               nexpanded_gens;
+   vlog_node_t           *gen_ext_stmts;
+   uint32_t               ngen_ext_stmts;
 } vlog_island_plan_t;
 
 void vlog_island_set_find_mod(vlog_find_mod_fn_t fn, void *ctx);

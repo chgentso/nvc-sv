@@ -171,8 +171,10 @@ void x_svsim_finish(void);
 
 // Registration from generated code: x_svsim_inst_new allocates the
 // context of an instance (with the port slot offsets after it), x_svsim_bind
-// gives the kernel signal of a local net and x_svsim_chunk a chunk function
-// as a closure over the instance context
+// gives the kernel signal of a local net (local SVSIM_NONE: the generate-
+// local net named after the path of the signal's scope below the
+// instance, see svsim_net_desc_t.name; other signals are ignored) and
+// x_svsim_chunk a chunk function as a closure over the instance context
 void *x_svsim_inst_new(void *module);
 void x_svsim_bind(void *ctx, uint32_t local, sig_shared_t *ss,
                   int32_t offset);

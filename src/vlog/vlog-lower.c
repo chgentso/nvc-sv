@@ -41531,8 +41531,10 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
 
    vlog_island_lower_emit_init(island_ctx, mu, self);
    vlog_svsim_emit_init(svsim_ctx, mu, self);
-   if (is_gen_body && islands_enabled && parent != NULL)
+   if (is_gen_body && islands_enabled && parent != NULL) {
       vlog_island_emit_gen_local_attaches(mc, mu, body, qual, parent);
+      vlog_svsim_emit_gen_binds(mc, mu, body, qual);
+   }
 
    if (opt_get_int(OPT_RTL_ISLANDS) == RTL_ISLANDS_HIER) {
       unfused_read_ctx_t rc = {

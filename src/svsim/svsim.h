@@ -187,7 +187,10 @@ typedef enum {
 } svsim_edge_kind_t;
 
 typedef struct {
-   uint32_t name;       // Offset of the declared name in the string table
+   uint32_t name;       // Offset of the declared name in the string table;
+                        // a net declared in a generate scope (decl is
+                        // SVSIM_NONE) is named after the scope path,
+                        // "%BLK[2]%INNER.name" for BLK[2].INNER.name
    uint32_t width;      // Bits per element
    uint32_t nelems;     // 1 for a vector, element count of a memory
    uint32_t nwords;     // 64-bit words per element per plane

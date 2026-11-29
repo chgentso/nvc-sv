@@ -20,6 +20,7 @@
 #include "diag.h"
 #include "hash.h"
 #include "ident.h"
+#include "object.h"
 #include "tree.h"
 #include "vlog/vlog-node.h"
 #include "jit/jit.h"
@@ -163,6 +164,7 @@ struct _rt_svsim_module {
    const void       *blob;
    svsim_chunk_fn_t *chunk_fn;
    void            **chunk_aux;
+   shash_t          *gen_names;   // Generate-local net path -> local + 1
 };
 
 typedef struct {
@@ -1571,6 +1573,8 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
       }
       free(mod->chunk_fn);
       free(mod->chunk_aux);
+      if (mod->gen_names != NULL)
+         shash_free(mod->gen_names);
       free(mod);
    }
    ACLEAR(mgr->modules);
@@ -1773,6 +1777,47 @@ void *x_svsim_inst_new(void *module)
    return ctx;
 }
 
+// The generate-local net of an instance that the kernel signal of a
+// generate scope below it stands for: the lowering names such a net
+// "%BLK[2]%INNER.name" after its generate scope path, the kernel scope of
+// the signal is "<instance>.BLK[2].INNER"
+static uint32_t svsim_gen_local(svsim_inst_t *inst, sig_shared_t *ss)
+{
+   rt_svsim_module_t *mod = inst->mod;
+   const svsim_desc_t *d = &(mod->desc);
+
+   if (mod->gen_names == NULL) {
+      mod->gen_names = shash_new(64);
+      LOCAL_TEXT_BUF tb = tb_new();
+      for (uint32_t k = 0; k < d->hdr->nnets; k++) {
+         const svsim_net_desc_t *nd = &(d->nets[k]);
+         const char *name = svsim_desc_str(d, nd->name);
+         if (nd->decl != SVSIM_NONE || name[0] != '%')
+            continue;
+         tb_rewind(tb);
+         for (const char *p = name + 1; *p != '\0'; p++)
+            tb_append(tb, *p == '%' ? '.' : *p);
+         shash_put(mod->gen_names, tb_get(tb), (void *)(uintptr_t)(k + 1));
+      }
+   }
+
+   rt_signal_t *sig = container_of(ss, rt_signal_t, shared);
+   if (inst->scope == NULL || sig->parent == NULL || sig->where == NULL)
+      return SVSIM_NONE;
+
+   const char *iname = istr(inst->scope->name);
+   const size_t ilen = strlen(iname);
+   const char *pname = istr(sig->parent->name);
+   if (strncmp(pname, iname, ilen) != 0 || pname[ilen] != '.')
+      return SVSIM_NONE;
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   tb_printf(tb, "%s.%s", pname + ilen + 1,
+             istr(object_ident((object_t *)sig->where)));
+   const uintptr_t v = (uintptr_t)shash_get(mod->gen_names, tb_get(tb));
+   return v == 0 ? SVSIM_NONE : v - 1;
+}
+
 void x_svsim_bind(void *ctx, uint32_t local, sig_shared_t *ss,
                   int32_t offset)
 {
@@ -1780,6 +1825,8 @@ void x_svsim_bind(void *ctx, uint32_t local, sig_shared_t *ss,
    rt_svsim_mgr_t *mgr = c->mgr;
    assert(!mgr->finished && c->net_base < mgr->insts.count);
    svsim_inst_t *inst = &(mgr->insts.items[c->net_base]);
+   if (local == SVSIM_NONE && (local = svsim_gen_local(inst, ss)) == SVSIM_NONE)
+      return;   // Not a net of the cones
    assert(inst->ctx == c && local < inst->mod->desc.hdr->nnets);
    inst->sigs[local] = ss;
    inst->sig_offsets[local] = offset;

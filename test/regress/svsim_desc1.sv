@@ -54,8 +54,8 @@ module d_loop(input logic a, output logic y);
   assign y = q;
 endmodule
 
-// A net observed by a kernel process is published; the process stays in
-// the kernel
+// A net a kernel process waits on is published, its writer is a cone; the
+// process stays in the kernel
 module d_pub(input logic clk, input logic [3:0] a, output logic [3:0] y);
   logic [3:0] s;
   assign s = a + 4'd2;
@@ -63,8 +63,8 @@ module d_pub(input logic clk, input logic [3:0] a, output logic [3:0] y);
   always @(s) if (s == 4'hf) $display("s full");
 endmodule
 
-// Latch, signed and 2-state nets, a generate loop (stays in the kernel in
-// M1) and a net written by an initial block feeding a cone
+// Latch, signed and 2-state nets, a generate loop (a cone per iteration)
+// and a net written by an initial block feeding a cone
 module d_misc(input logic [3:0] a, input logic en, output logic [3:0] l,
               output int s, output logic [3:0] g, output logic [3:0] k2);
   logic signed [7:0] sv;

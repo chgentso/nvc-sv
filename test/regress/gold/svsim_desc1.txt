@@ -57,29 +57,30 @@ SVSIM-DESC: WF.D_BITS#0 procs=4/4 cones=4 (assign=4 comb=0 ff=0 merged=0) nets=2
 SVSIM: WF.D_BITS#0 svsim (4 cones)
 SVSIM-DESC: WF.D_LOOP#0 cycle_cones=3 false_edges=0
 SVSIM: WF.D_LOOP#0 islands (comb cycle)
-SVSIM-DESC: WF.D_PUB#0 procs=1/3 cones=1 (assign=1 comb=0 ff=0 merged=0) nets=2 (pub=1 port=1 clock=0 mem=0 bitorder=0) edges=0 levels=1 regions=0 max_region=0 chunks=1 shadow=0 block=1 conn(alias=0 expr=0) ejected:syscall=1 multi_driver_target=1
-  net 0 s w=4 off=0 pub,in
-  net 1 y w=4 slot=0 port,out
-  cone 0 assign chunk=0.0 level=0 reset_run r=0 w=1 lines=62
-  kernel multi_driver_target line=61
+SVSIM-DESC: WF.D_PUB#0 procs=2/3 cones=2 (assign=2 comb=0 ff=0 merged=0) nets=3 (pub=1 port=2 clock=0 mem=0 bitorder=0) edges=0 levels=2 regions=1 max_region=2 chunks=1 shadow=0 block=1 conn(alias=0 expr=0) ejected:syscall=1
+  net 0 a w=4 slot=0 port,in
+  net 1 s w=4 off=0 pub
+  net 2 y w=4 slot=1 port,out
+  cone 0 assign chunk=0.0 level=0 reset_run,region r=0 w=1 lines=61
+  cone 1 assign chunk=0.1 level=1 reset_run r=1 w=2 lines=62
   kernel syscall line=63
-SVSIM: WF.D_PUB#0 svsim (1 cones)
-SVSIM-DESC: WF.D_MISC#0 procs=3/9 cones=2 (assign=2 comb=0 ff=0 merged=1) nets=6 (pub=3 port=4 clock=0 mem=0 bitorder=0) edges=0 levels=1 regions=0 max_region=0 chunks=1 shadow=0 block=2 conn(alias=0 expr=0) ejected:initial=1 latch=1 generate=4
+SVSIM: WF.D_PUB#0 svsim (2 cones)
+SVSIM-DESC: WF.D_MISC#0 procs=7/9 cones=6 (assign=6 comb=0 ff=0 merged=1) nets=6 (pub=2 port=4 clock=0 mem=0 bitorder=0) edges=0 levels=1 regions=0 max_region=0 chunks=1 shadow=0 block=2 conn(alias=0 expr=0) ejected:initial=1 latch=1
   net 0 a w=4 slot=0 pub,port,in
   net 1 sv w=8 off=0 signed,unmarked
   net 2 s w=32 slot=1 port,out,2s,signed
   net 3 k w=4 off=1 pub,in
   net 4 k2 w=4 slot=2 port,out
-  net 5 g w=4 slot=3 pub,port
+  net 5 g w=4 slot=3 port,out
   cone 0 assign chunk=0.0 level=0 reset_run r=0 w=2,1 lines=73,74
   cone 1 assign chunk=0.1 level=0 reset_run r=3,0 w=4 lines=79
-  kernel generate line=76
-  kernel generate line=76
-  kernel generate line=76
-  kernel generate line=76
+  cone 2 assign chunk=0.2 level=0 reset_run r=0 w=5 lines=76
+  cone 3 assign chunk=0.3 level=0 reset_run r=0 w=5 lines=76
+  cone 4 assign chunk=0.4 level=0 reset_run r=0 w=5 lines=76
+  cone 5 assign chunk=0.5 level=0 reset_run r=0 w=5 lines=76
   kernel latch line=72
   kernel initial line=78
-SVSIM: WF.D_MISC#0 svsim (2 cones)
+SVSIM: WF.D_MISC#0 svsim (6 cones)
 SVSIM-DESC: WF.D_TEMP#0 procs=3/3 cones=2 (assign=0 comb=2 ff=0 merged=1) nets=8 (pub=0 port=4 clock=0 mem=0 bitorder=0) edges=0 levels=1 regions=0 max_region=0 chunks=1 shadow=0 block=4 conn(alias=0 expr=0)
   net 0 a w=8 slot=0 port,in
   net 1 b w=8 slot=1 port,in

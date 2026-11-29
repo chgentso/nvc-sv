@@ -1,0 +1,12 @@
+20 sel=0000 best=0 any=0 t2=0
+30 sel=0011 best=4 any=1 t2=0
+40 sel=0110 best=4 any=1 t2=1
+50 sel=1001 best=5 any=1 t2=0
+60 sel=1100 best=1 any=1 t2=1
+70 sel=1111 best=5 any=1 t2=1
+80 sel=0010 best=5 any=1 t2=0
+90 sel=0101 best=7 any=1 t2=1
+100 sel=1000 best=5 any=1 t2=0
+110 sel=1001 best=6 any=1 t2=0
+120 sel=1010 best=7 any=1 t2=0
+130 sel=0001 best=1 any=1 t2=0
