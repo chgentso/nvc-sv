@@ -15045,12 +15045,6 @@ static void vlog_lower_force_one(vlog_gen_t *g, vlog_node_t v,
       return;
    }
 
-   // The forced value of a variable is seen immediately
-   if (is_var) {
-      mir_build_release(g->mu, nets, lvalue->count);
-      vlog_assign_variable(g, target, cast, NULL);
-   }
-
    mir_value_t src = packed
       ? vlog_packed_lvalue_slice(g, cast, 0, lvalue)
       : vlog_force_source(g, lvalue, cast);

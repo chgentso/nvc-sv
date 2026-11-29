@@ -14154,11 +14154,11 @@ bool rt_island_put_packed(rt_model_t *m, rt_signal_t *sig,
    return true;
 }
 
-// Release a forced slice of an island signal.  IMMEDIATE is true for a
-// VPI release, where a net takes the value of its drivers at once.  A
-// procedural release statement is not immediate: as for kernel signals the
-// net keeps the forced value until its drivers are evaluated again in the
-// next delta cycle.
+// Release a forced slice of an island signal.  IMMEDIATE is true for
+// SystemVerilog procedural and VPI releases (IEEE 1800-2017 10.6.2), where
+// a released net immediately takes the value of its drivers.  It is false
+// for VHDL procedural releases (IEEE 1076), which take effect in the next
+// delta cycle.
 bool rt_island_release_slice(rt_model_t *m, rt_signal_t *sig,
                              uint32_t offset, uint32_t count, bool immediate)
 {
@@ -14301,18 +14301,26 @@ bool rt_island_release_slice(rt_model_t *m, rt_signal_t *sig,
          }
       }
 
+      if (!released_any) {
+         free(saved);
+         continue;
+      }
+
       if ((s->flags & (RT_ISIG_PROC_COMB | RT_ISIG_VHDL)) == RT_ISIG_PROC_COMB) {
          // A variable written by an always_comb block keeps the forced value
          // until the block assigns it again (IEEE 1800-2017 10.6.2)
+         free(saved);
          continue;
       }
       else if ((s->flags & RT_ISIG_COMB_WRITTEN)
                && isl->eval_handle != JIT_HANDLE_INVALID && !immediate) {
+         free(saved);
          island_mark_dirty(isl);
          rt_island_request_delta(m);
       }
       else if ((s->flags & RT_ISIG_COMB_WRITTEN)
           && isl->eval_handle != JIT_HANDLE_INVALID) {
+         free(saved);
          island_eval_comb_now(m, isl);
          if (s->flags & RT_ISIG_DIRECT_LINK) {
             for (uint32_t t = 0; t < s->n_direct_targets; t++) {
@@ -14330,26 +14338,23 @@ bool rt_island_release_slice(rt_model_t *m, rt_signal_t *sig,
             island_sync_sig_raw(isl, s, true);
       }
       else {
-         if (released_any && saved != NULL) {
+         if (saved != NULL) {
             island_flush_out_slice(m, isl, s, r_start - s_start,
                                    r_end - r_start);
             island_defer_sig_state(isl, s, saved);
             continue;
          }
-         free(saved);
-         if (released_any) {
-            island_flush_out_slice(m, isl, s, r_start - s_start,
-                                   r_end - r_start);
-            if (s->flags & RT_ISIG_DIRECT_LINK) {
-               for (uint32_t t = 0; t < s->n_direct_targets; t++) {
-                  rt_island_sig_t *dst_s = s->direct_targets[t];
-                  if (island_copy_direct_sig(s, dst_s)
-                      && (dst_s->flags & RT_ISIG_COMB_READ)
-                      && dst_s->isl->eval_handle != JIT_HANDLE_INVALID) {
-                     island_direct_wake(dst_s->isl,
-                                        !!(s->flags & RT_ISIG_DIRECT_PUB));
-                     rt_island_request_delta(m);
-                  }
+         island_flush_out_slice(m, isl, s, r_start - s_start,
+                                r_end - r_start);
+         if (s->flags & RT_ISIG_DIRECT_LINK) {
+            for (uint32_t t = 0; t < s->n_direct_targets; t++) {
+               rt_island_sig_t *dst_s = s->direct_targets[t];
+               if (island_copy_direct_sig(s, dst_s)
+                   && (dst_s->flags & RT_ISIG_COMB_READ)
+                   && dst_s->isl->eval_handle != JIT_HANDLE_INVALID) {
+                  island_direct_wake(dst_s->isl,
+                                     !!(s->flags & RT_ISIG_DIRECT_PUB));
+                  rt_island_request_delta(m);
                }
             }
          }
