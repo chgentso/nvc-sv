@@ -3592,3 +3592,4 @@ svsim_run1      shell
 svsim_mark1     shell
 svsim_force2    shell
 svsim_copy1     shell
+svsim_rsig1     shell

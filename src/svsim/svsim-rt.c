@@ -1443,6 +1443,17 @@ static void svsim_read_signal_range(rt_svsim_mgr_t *mgr, uint32_t g,
                                     uint32_t e_lo, uint32_t e_hi,
                                     uint64_t *a, uint64_t *b);
 
+// Bits [lo, lo + count) of a packed plane of nw words, count <= 64
+static inline uint64_t svsim_get_bits(const uint64_t *src, uint32_t nw,
+                                      uint32_t lo, uint32_t count)
+{
+   const uint32_t w = lo / 64, sh = lo & 63;
+   uint64_t v = src[w] >> sh;
+   if (sh != 0 && sh + count > 64 && w + 1 < nw)
+      v |= src[w + 1] << (64 - sh);
+   return count == 64 ? v : v & ((UINT64_C(1) << count) - 1);
+}
+
 // Reads the kernel signal of a net into a/b (nwords * nelems each)
 static void svsim_read_signal(rt_svsim_mgr_t *mgr, uint32_t g,
                               uint64_t *a, uint64_t *b)
@@ -1475,17 +1486,17 @@ static void svsim_read_signal_range(rt_svsim_mgr_t *mgr, uint32_t g,
          return;
       }
 
-      // Bits [sig_off, sig_off + width * nelems) counted from the MSB
+      // Bits [sig_off, sig_off + width * nelems) counted from the MSB:
+      // bit 0 of element e is bit lo of the signal counted from the LSB
       for (uint32_t e = e_lo; e < e_hi; e++) {
-         for (uint32_t i = 0; i < n->width; i++) {
-            const uint32_t msb_bit = n->sig_off + e * n->width + i;
-            const uint32_t sbit = sig_w - 1 - msb_bit;
-            const uint32_t dbit = n->width - 1 - i;
-            const uint32_t dw = (e - e_lo) * n->nwords + dbit / 64;
-            a[dw] |= ((src_a[sbit / 64] >> (sbit & 63)) & 1) << (dbit & 63);
+         const uint32_t lo = sig_w - (n->sig_off + (e + 1) * n->width);
+         uint64_t *da = a + (e - e_lo) * n->nwords;
+         uint64_t *db = b + (e - e_lo) * n->nwords;
+         for (uint32_t w = 0; w < n->nwords; w++) {
+            const uint32_t count = MIN(64, n->width - w * 64);
+            da[w] = svsim_get_bits(src_a, sig_nw, lo + w * 64, count);
             if (src_b != NULL)
-               b[dw] |= ((src_b[sbit / 64] >> (sbit & 63)) & 1)
-                  << (dbit & 63);
+               db[w] = svsim_get_bits(src_b, sig_nw, lo + w * 64, count);
          }
       }
       return;
@@ -1497,7 +1508,28 @@ static void svsim_read_signal_range(rt_svsim_mgr_t *mgr, uint32_t g,
    const bool is_std = !!(sig->shared.flags & SIG_F_STD_LOGIC);
    const uint8_t *src = sig->shared.data + n->sig_off + e_lo * n->width;
    for (uint32_t e = 0; e < e_hi - e_lo; e++) {
-      for (uint32_t i = 0; i < n->width; i++) {
+      uint32_t i = 0;
+      if (!is_std) {
+         // Eight bits at a time: bit 0 of byte k (the more significant
+         // first) goes to bit 7 - k
+         const uint64_t gather = UINT64_C(0x8040201008040201);
+         const uint64_t ones = UINT64_C(0x0101010101010101);
+         for (; i + 8 <= n->width; i += 8, src += 8) {
+            uint64_t x;
+            memcpy(&x, src, sizeof(x));
+            const uint64_t ra = ((x & ones) * gather) >> 56;
+            const uint64_t rb = (((x >> 1) & ones) * gather) >> 56;
+            const uint32_t lo = n->width - 8 - i;   // Lowest bit written
+            const uint32_t dw = e * n->nwords + lo / 64, sh = lo & 63;
+            a[dw] |= ra << sh;
+            b[dw] |= rb << sh;
+            if (sh > 56) {
+               a[dw + 1] |= ra >> (64 - sh);
+               b[dw + 1] |= rb >> (64 - sh);
+            }
+         }
+      }
+      for (; i < n->width; i++) {
          uint8_t v = *src++;
          v = is_std ? (v < 9 ? std_map[v] : 3) : (v & 3);
          const uint32_t dbit = n->width - 1 - i;
