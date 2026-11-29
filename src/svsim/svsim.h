@@ -301,8 +301,14 @@ typedef enum {
    SVSIM_MODE_RESET  = 5,   // Time-zero evaluation
 } svsim_mode_t;
 
-// Result of a generated function.  A deopt code is returned before any
-// store (the runtime then runs the exact variant in the same slot).
+// Result of a generated function.  A deopt code of a 2-state variant
+// (SVSIM_CF_FAST) asks the runtime to run the exact variant in the same
+// slot.  It may follow stores of the cone: those are the stores the exact
+// variant makes first on the same path, with the same values (the inputs
+// were all 0/1), and the variant puts back every net the cone may read
+// before it writes it, so the exact variant starts from the values the
+// cone started with.  Marks, touches and glitch calls made before the
+// deopt are made again or are without effect.
 typedef enum {
    SVSIM_OK            = 0,
    SVSIM_DEOPT_UNKNOWN = 1,   // An input has unknown bits
@@ -311,6 +317,10 @@ typedef enum {
    SVSIM_DEOPT_DIV0    = 4,   // Division or modulus by zero
    SVSIM_DEOPT_MEMROW  = 5,   // Memory row with unknown bits
    SVSIM_DEOPT_REPORT  = 6,   // A report must be issued (exact path)
+   SVSIM_DEOPT_XSTORE  = 7,   // A value to store has unknown bits (x/z
+                              // literal, division by zero, select out of
+                              // range): computed again by the exact variant
+   SVSIM_DEOPT_COUNT,
    SVSIM_ERROR         = -1,  // Run-time error, already reported
 } svsim_result_t;
 
