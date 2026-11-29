@@ -135,6 +135,10 @@ typedef struct {
    uint32_t          *arm_plane;
    uint32_t          *arm_sig;
    bool              *arm_init;
+   // Bits of signal arm_sig[k] event expression k selects, when it is a
+   // constant select of a signal of at most 64 bits which is not the
+   // whole signal, else zero
+   uint64_t          *arm_mask;
    uint32_t           arm_tmp;   // Scratch planes shared by the island
    // An always @* block without arm_off runs only after a signal it reads
    // and does not write changed from its value at time zero, and one that

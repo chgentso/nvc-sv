@@ -1924,9 +1924,10 @@ static vlog_node_t unwrap_typedef(vlog_node_t t)
    return t;
 }
 
-static bool sv_expr_exact_bit_range(const analyze_ctx_t *ctx, vlog_node_t expr,
-                                    uint32_t *sig_idx_out, uint64_t *bit_lo_out,
-                                    uint64_t *bit_hi_out, hset_t *locals)
+static bool sv_expr_bit_range(const analyze_ctx_t *ctx, vlog_node_t expr,
+                              uint32_t *sig_idx_out, uint64_t *bit_lo_out,
+                              uint64_t *bit_hi_out, hset_t *locals,
+                              bool *exact_out)
 {
    vlog_node_t steps[16];
    int nsteps = 0;
@@ -2148,7 +2149,18 @@ static bool sv_expr_exact_bit_range(const analyze_ctx_t *ctx, vlog_node_t expr,
       *bit_lo_out = 0;
       *bit_hi_out = total_bits > 0 ? total_bits - 1 : 0;
    }
+   if (exact_out != NULL)
+      *exact_out = exact;
    return true;
+}
+
+static bool sv_expr_exact_bit_range(const analyze_ctx_t *ctx, vlog_node_t expr,
+                                    uint32_t *sig_idx_out, uint64_t *bit_lo_out,
+                                    uint64_t *bit_hi_out, hset_t *locals)
+{
+   // The whole signal when the range is not known
+   return sv_expr_bit_range(ctx, expr, sig_idx_out, bit_lo_out, bit_hi_out,
+                            locals, NULL);
 }
 
 static void record_lvalue_write_ranges(check_ctx_t *cc, vlog_node_t lhs)
@@ -3067,6 +3079,26 @@ static bool island_expr_in_elem(analyze_ctx_t *ctx, const vlog_island_t *isl,
    return hi - lo < sig->width && lo / sig->width == hi / sig->width;
 }
 
+static uint64_t island_select_mask(analyze_ctx_t *ctx, const island_sig_t *sig,
+                                   vlog_node_t expr)
+{
+   // The bits of an island signal of at most 64 bits a constant select
+   // selects, counting from the least significant, or zero
+   if (vlog_kind(expr) == V_REF || sig->nelems != 1 || sig->width > 64)
+      return 0;
+
+   uint32_t gs;
+   uint64_t lo, hi;
+   bool exact;
+   if (!sv_expr_bit_range(ctx, expr, &gs, &lo, &hi, NULL, &exact) || !exact)
+      return 0;
+
+   // The offsets count from the most significant bit
+   const uint64_t width = hi - lo + 1;
+   const uint64_t lsb = sig->width - 1 - hi;
+   return (width == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << width) - 1)) << lsb;
+}
+
 static void island_layout_arm(analyze_ctx_t *ctx, vlog_island_t *isl,
                               const int *g_to_l)
 {
@@ -3108,8 +3140,11 @@ static void island_layout_arm(analyze_ctx_t *ctx, vlog_island_t *isl,
       ip->arm_plane = xmalloc_array(np, sizeof(uint32_t));
       ip->arm_sig = xmalloc_array(np, sizeof(uint32_t));
       ip->arm_init = xmalloc_array(np, sizeof(bool));
+      ip->arm_mask = xcalloc_array(np, sizeof(uint64_t));
       for (unsigned k = 0; k < np; k++) {
          const island_sig_t *sig = &(isl->sigs[lidx[k]]);
+         ip->arm_mask[k] = island_select_mask(ctx, sig,
+                                              vlog_value(vlog_param(ctrl, k)));
          const uint32_t plane = sig->nwords * sig->nelems * 8u;
          ip->arm_snap[k] = offset;
          ip->arm_plane[k] = plane;
@@ -4898,6 +4933,7 @@ void vlog_island_plan_free(vlog_island_plan_t *plan)
          free(isl->procs[j].arm_plane);
          free(isl->procs[j].arm_sig);
          free(isl->procs[j].arm_init);
+         free(isl->procs[j].arm_mask);
          free(isl->procs[j].guard_sig);
          free(isl->procs[j].guard_snap);
          free(isl->procs[j].guard_plane);

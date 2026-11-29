@@ -41761,6 +41761,7 @@ static void vlog_island_arm_after_store(vlog_gen_t *g, uint32_t a_off,
             // value differs from the current one
             const island_sig_t *s = &(isl->sigs[ip->arm_sig[k]]);
             mir_type_t t_bits = mir_vec2_type(mu, s->width, false);
+            const uint64_t mask = ip->arm_mask[k];
             mir_value_t neq = mir_const(mu, mir_bool_type(mu), 0);
             if (s->nelems != 1)
                neq = mir_const(mu, mir_bool_type(mu), 1);
@@ -41772,19 +41773,32 @@ static void vlog_island_arm_after_store(vlog_gen_t *g, uint32_t a_off,
                      vlog_island_arm_plane(g, t_bits, plane_off[pl]);
                   mir_value_t next =
                      vlog_island_arm_plane(g, t_bits, plane_off[pl] + stride);
-                  neq = mir_build_or(
-                     mu, neq,
-                     mir_build_test(mu, mir_build_binary(mu, MIR_VEC_LOG_NEQ,
-                                                         t_bits, cur, next)));
+                  mir_value_t diff;
+                  if (mask != 0)
+                     diff = mir_build_binary(
+                        mu, MIR_VEC_BIT_AND, t_bits,
+                        mir_build_binary(mu, MIR_VEC_BIT_XOR, t_bits, cur,
+                                         next),
+                        mir_const_vec(mu, t_bits, mask, 0));
+                  else
+                     diff = mir_build_binary(mu, MIR_VEC_LOG_NEQ, t_bits,
+                                             cur, next);
+                  neq = mir_build_or(mu, neq, mir_build_test(mu, diff));
                }
             }
             mir_block_t evt_bb = mir_add_block(mu);
             mir_build_cond(mu, neq, evt_bb, cont_bb);
 
             // The commit sets the signal's event word to one and evaluates
-            // the island (island_commit_domain)
+            // the island (island_commit_domain).  That word is only tested
+            // for an event expression which is the whole signal: a block
+            // waiting on a part of it has the event when an update changes
+            // that part, even when a later update of the time step restores
+            // the old value (r <= 0; r <= 'x)
             mir_set_cursor(mu, evt_bb, MIR_APPEND);
             assert(s->arm_evt);
+            if (mask != 0)
+               vlog_island_arm_set(g, ip, ISLAND_ARM_PENDING);
             mir_build_island_store(mu, g->island_state,
                                    mir_const(mu, t_offset, s->a_off - 8),
                                    mir_const(mu, t_offset, -1),
