@@ -52,7 +52,12 @@
 //     runtime may evaluate straight through.
 // The result is the module descriptor of svsim.h.
 
-#define SVSIM_CHUNK_NODES NVC_ISLAND_MAX_NODES
+// Size limit of a chunk function and of a merged cone, in island analysis
+// nodes.  The JIT compiles a function of more than 32768 JIT instructions
+// without optimisation (jit_llvm_base_olevel), and a node of a cone
+// lowers to 4-16 JIT instructions (more with vectors wider than 64 bits),
+// so a chunk of NVC_ISLAND_MAX_NODES nodes often ran unoptimised code
+#define SVSIM_CHUNK_NODES 2000
 
 typedef A(uint32_t) u32_list_t;
 
