@@ -1,0 +1,8 @@
+W=65: 2300 checks, 0 errors
+W=100: 2300 checks, 0 errors
+W=128: 2300 checks, 0 errors
+W=129: 2300 checks, 0 errors
+W=200: 2300 checks, 0 errors
+W=256: 2300 checks, 0 errors
+W=265: 2300 checks, 0 errors
+W=512: 920 checks, 0 errors
