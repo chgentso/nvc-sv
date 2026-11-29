@@ -49,10 +49,10 @@ EOF2
 } > guard3.sv
 
 NVC_RTL_ISLANDS=off nvc --work=woff -a guard3.sv -e guard3
-nvc --work=won -a guard3.sv -e guard3
+NVC_RTL_ISLANDS=hier nvc --work=won -a guard3.sv -e guard3
 NVC_RTL_ISLANDS=off nvc --work=woff -r guard3 2>&1 \
    | sed -e 's/\(ns\|ms\)+[0-9]*:/\1:/' -e '/^\*\* Debug: /d' > off.txt
-NVC_DUMP_ISLANDS=1 nvc --work=won -r guard3 2>&1 \
+NVC_RTL_ISLANDS=hier NVC_DUMP_ISLANDS=1 nvc --work=won -r guard3 2>&1 \
    | sed -e 's/\(ns\|ms\)+[0-9]*:/\1:/' -e '/^\*\* Debug: /d' > def.txt
 cat off.txt
 test $(grep -c 'unique case violation' off.txt) = 2
