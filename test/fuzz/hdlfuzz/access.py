@@ -26,7 +26,11 @@ fails with "... is not visible ...".  The late-observer probe
 put, force, release).  What must hold, whatever is visible:
 
   1. a signal that is not hidden has the value of the reference run, line by
-     line (never a stale value);
+     line (never a stale value); in SystemVerilog the value-change callbacks
+     of a signal in one time step count as one, with its last value, and a
+     callback that the reference run has and the configuration has not is
+     accepted (glitches, changes to the same value), but not the other way
+     round and not another value;
   2. a signal is hidden in all its lines or in none (hidden is a property of
      the signal, not of the moment);
   3. nothing is hidden under --access=full, nothing the testbench itself
@@ -114,17 +118,18 @@ def parse_probe(text):
     line is not part of it (it follows from the others)."""
     out = []
     for line in text.splitlines():
-        m = _LINE.match(line.strip())
+        line = line.strip()
+        if line.startswith("P digest "):
+            continue            # "P digest <lines> <hash>": no time field
+        m = _LINE.match(line)
         if not m:
             continue
         kind, name, rest = m.group(2), m.group(3), m.group(4) or ""
-        if kind == "digest":
-            continue
         if kind not in NAMED:
             # header, end and error lines keep their text
             rest = " ".join(x for x in (name, rest) if x)
             name = None
-        out.append((kind, name, rest, line.strip()))
+        out.append((kind, name, rest, line))
     return out
 
 
@@ -134,6 +139,16 @@ def _is_hidden(kind, rest):
     if kind in STATUS:
         return rest == HIDDEN_STATUS
     return False
+
+
+def cb_groups(lines):
+    """{(time, name): last value} of the value-change callbacks of a log:
+    the callbacks of one signal in one time step count as one."""
+    g = {}
+    for k, n, r, raw in lines:
+        if k == "cb":
+            g[(_LINE.match(raw).group(1), n)] = r
+    return g
 
 
 def hidden_names(lines):
@@ -146,11 +161,12 @@ def _diff(cfg, ref, kind, shape, detail, rules=()):
 
 
 def compare_probe_access(cfg_text, ref_text, cfg, ref, access="",
-                         observed=(), specs=()):
+                         observed=(), specs=(), sv=False):
     """First difference of the late-observer log of configuration cfg
     against the reference run, or None.  access: "full" (nothing may be
     hidden), "auto" or "file"; observed: names that are always visible;
-    specs: parsed access file lines (names they request must be visible)."""
+    specs: parsed access file lines (names they request must be visible);
+    sv: SystemVerilog, callbacks compared per time step."""
     a, b = parse_probe(cfg_text), parse_probe(ref_text)
     rules = ["x-hidden-signal-accepted"]
     for k, n, r, raw in a:
@@ -180,6 +196,25 @@ def compare_probe_access(cfg_text, ref_text, cfg, ref, access="",
                          "%s is in the access file but hidden" % n, rules)
     keep_a = [x for x in a if x[1] not in hid]
     keep_b = [x for x in b if x[1] not in hid]
+    if sv:
+        # glitches may vanish and so may callbacks of changes to the value a
+        # signal had: every callback of the configuration (one per signal
+        # and time step, last value) must be one of the reference run, the
+        # other lines are compared without callbacks
+        ga, gb = cb_groups(keep_a), cb_groups(keep_b)
+        for key in sorted(ga):
+            if key not in gb:
+                return _diff(cfg, ref, "extra-callback", "",
+                             "callback of %s at %s is not in the reference "
+                             "run" % (key[1], key[0]), rules)
+            if ga[key] != gb[key]:
+                return _diff(cfg, ref, "stale-value",
+                             mask_report("P cb " + key[1] + " " + gb[key]),
+                             "callback of %s at %s: config %s vs ref %s" %
+                             (key[1], key[0], ga[key][:40], gb[key][:40]),
+                             rules)
+        keep_a = [x for x in keep_a if x[0] != "cb"]
+        keep_b = [x for x in keep_b if x[0] != "cb"]
     n = min(len(keep_a), len(keep_b))
     i = next((k for k in range(n) if keep_a[k][3] != keep_b[k][3]), None)
     if i is None:

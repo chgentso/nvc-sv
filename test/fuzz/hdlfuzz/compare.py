@@ -573,7 +573,8 @@ def _probe_access_pair(v, ref, res, meta):
     d = accessmod.compare_probe_access(
         res.text, ref.text, res.config, ref.config,
         PROBE_ACCESS_ACCESS.get(res.config, ""), meta.get("observed", ()),
-        accessmod.parse_specs(meta.get("access", ())))
+        accessmod.parse_specs(meta.get("access", ())),
+        meta.get("lang") == "sv")
     if d:
         v.diffs.append(d)
     hid = accessmod.hidden_names(accessmod.parse_probe(res.text))

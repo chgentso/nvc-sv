@@ -103,7 +103,11 @@ class TestParse(unittest.TestCase):
         self.assertEqual(ls[0][0], "signals")
         self.assertIsNone(ls[0][1])
         self.assertEqual(ls[1][:3], ("get", "fz_tb.dut.a", "0101"))
-        self.assertNotIn("digest", [x[0] for x in ls])
+        self.assertEqual(len(ls), 14)
+        self.assertFalse([x for x in ls if "digest" in x[3]])
+        # a digest that differs is not a difference: the lines are compared
+        t = REF.replace("0123456789abcdef", "fedcba9876543210")
+        self.assertEqual(access.parse_probe(t), ls)
         self.assertEqual(access.hidden_names(ls), set())
 
     def test_hidden(self):
@@ -166,6 +170,42 @@ class TestCompare(unittest.TestCase):
         t = REF.replace("P 99 end", "P 99 ERROR fz_tb.dut.a is hidden but "
                         "vpiNvcAccess is 1\nP 99 end")
         self.assertEqual(cmp(t).kind, "probe-error")
+
+    def test_sv_callbacks_per_time_step(self):
+        """SV: glitches may vanish, so the callbacks of one signal in one
+        time step count as one with the last value, and a callback the
+        reference has and the configuration has not is accepted; a
+        different value or a callback only the configuration has is not."""
+        ref = REF.replace("P 12 cb fz_tb.dut.u0.b 1111\n",
+                          "P 12 cb fz_tb.dut.u0.b 0000\n"
+                          "P 12 cb fz_tb.dut.u0.b 1111\n"
+                          "P 12 cb fz_tb.dut.a 0111\n"
+                          "P 12 cb fz_tb.dut.a 0101\n")
+        # no glitch, and no callback for a: accepted
+        self.assertIsNone(access.compare_probe_access(
+            REF, ref, "paauto", "paref", "auto", sv=True))
+        # VHDL (default): every callback counts
+        self.assertIsNotNone(access.compare_probe_access(
+            REF, ref, "paauto", "paref", "auto"))
+        # a wrong end-of-step value is a difference
+        bad = REF.replace("P 12 cb fz_tb.dut.u0.b 1111",
+                          "P 12 cb fz_tb.dut.u0.b 1011")
+        self.assertEqual(access.compare_probe_access(
+            bad, ref, "paauto", "paref", "auto", sv=True).kind,
+            "stale-value")
+        # a callback the reference run does not have
+        extra = REF.replace("P 12 cb fz_tb.dut.u0.b 1111\n",
+                            "P 12 cb fz_tb.dut.u0.b 1111\n"
+                            "P 14 cb fz_tb.dut.u0.b 1111\n")
+        self.assertEqual(access.compare_probe_access(
+            extra, ref, "paauto", "paref", "auto", sv=True).kind,
+            "extra-callback")
+        # the other lines are still compared
+        stale = REF.replace("P 15 scan fz_tb.dut.a 0101",
+                            "P 15 scan fz_tb.dut.a 0111")
+        self.assertEqual(access.compare_probe_access(
+            stale, ref, "paauto", "paref", "auto", sv=True).kind,
+            "stale-value")
 
     def test_callback_lines_of_hidden_signal_in_ref(self):
         # the reference has callbacks, the hidden run has none
