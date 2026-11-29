@@ -2049,10 +2049,14 @@ static void cgen_op_asr(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
    if (ir->arg2.kind == JIT_VALUE_INT64 && (uint64_t)ir->arg2.int64 < 64)
       cgb->outregs[ir->result] = shift;
    else {
+      // A shift by 64 or more fills with the sign bit, as in the
+      // interpreter (the LLVM shift is poison there)
       LLVMValueRef inrange = LLVMBuildICmp(obj->builder, LLVMIntULT, arg2,
                                            llvm_int64(obj, 64), "");
+      LLVMValueRef fill = LLVMBuildAShr(obj->builder, arg1,
+                                        llvm_int64(obj, 63), "");
       cgb->outregs[ir->result] = LLVMBuildSelect(obj->builder, inrange, shift,
-                                                 llvm_int64(obj, 0), "");
+                                                 fill, "");
    }
 }
 
