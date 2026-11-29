@@ -8,12 +8,14 @@ set -xe
 #                assignment at once
 #   vpi_island2  late value-change callback; a forced value reads back at
 #                once; release of a net an always_comb block writes
+#   vpi_island4  deposits from the start-of-simulation callback (clk z->1)
+#                are no edge at 0+0: the flip-flops keep their initial values
 #   vpi_island5  force and release of unconnected outputs
 
 unset NVC_SV_ENGINE NVC_ISLAND_FAST NVC_RTL_ISLANDS NVC_ACCESS
 export NVC_SVSIM_STRICT=1 NVC_SVSIM_STATS=1
 
-for t in vpi3 vpi_island2 vpi_island5; do
+for t in vpi3 vpi_island2 vpi_island4 vpi_island5; do
   nvc --work=w_$t -a $TESTDIR/regress/$t.sv -e --sv-engine=fast $t
   TEST_NAME=$t nvc --work=w_$t -r --load=$NVC_PLUGIN_PATH/vpi_test.so $t \
     > $t.log 2>&1 || { cat $t.log; exit 1; }

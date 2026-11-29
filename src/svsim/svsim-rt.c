@@ -684,6 +684,12 @@ static void svsim_edge_test(rt_svsim_mgr_t *mgr, uint32_t g)
 
    if (mgr->in_reset)
       return;   // Edges are armed after the reset passes
+   else if (unlikely(mgr->t0_pending) && mgr->phase == PHASE_AFTER
+            && !n->written && n->sig != NULL && mgr->model != NULL
+            && !rt_model_has_init_event(mgr->model, n->sig))
+      return;   // A change in the update phase of 0+0 (a deposit from a
+                // start-of-simulation callback) is before the kernel's
+                // edge-triggered processes start waiting
 
    // A whole-net change of a wider net is an event for SVSIM_EDGE_ANY
    // even when bit 0 is unchanged
