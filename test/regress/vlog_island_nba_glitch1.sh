@@ -142,6 +142,7 @@ grep -q 'VHDL_ISLAND_ELAB: .* islands=[1-9]' fast/vout.txt
 
 for m in fast nofast; do
    for f in out.norm err.norm w.norm vout.norm verr.norm v.norm; do
+      sed -i '/^\*\* Debug: /d' off/$f $m/$f   # debug builds only: JIT code footprint etc.
       diff -u off/$f $m/$f
    done
 done

@@ -65,6 +65,7 @@ grep -q "PASSED sva_island" sva_m4.out
 
 nvc-sv -a sva_island.sv -e --rtl-islands=off tb_sva
 nvc-sv -r tb_sva > sva_off.out
+sed -i '/^\*\* Debug: /d' sva_off.out sva_m4.out   # debug builds only: JIT code footprint etc.
 diff -u sva_off.out sva_m4.out
 
 # 2. VHDL external name reading, watching, forcing, and releasing fused SV island internals
@@ -174,6 +175,7 @@ grep -q "PASSED ename_island" ename_m4.out
 
 nvc-sv --std=2008 -a ename_island_dut.sv ename_island_tb.vhd -e --rtl-islands=off ename_island_tb
 nvc-sv --std=2008 -r ename_island_tb > ename_off.out 2>&1
+sed -i '/^\*\* Debug: /d' ename_off.out ename_m4.out   # debug builds only: JIT code footprint etc.
 diff -u ename_off.out ename_m4.out
 
 # 3. SV hierarchical ref reading & watching island internals + FST internal dump diff
@@ -223,6 +225,7 @@ grep -q "PASSED hier_island" hier_m4.out
 
 nvc-sv -a hier_island.sv -e --rtl-islands=off tb_hier_island
 nvc-sv -r --wave=hier_off.fst tb_hier_island > hier_off.out
+sed -i '/^\*\* Debug: /d' hier_off.out hier_m4.out   # debug builds only: JIT code footprint etc.
 diff -u hier_off.out hier_m4.out
 fst2vcd -f hier_m4.fst | sed '/^\$date/,/^\$end/d' > hier_m4.vcd
 fst2vcd -f hier_off.fst | sed '/^\$date/,/^\$end/d' > hier_off.vcd

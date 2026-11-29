@@ -301,4 +301,5 @@ grep -q 'VALERR islands=1 fused_procs=2/3' v_dump.log
 ! nvc --std=2008 --work=v_b -r valerr > vb.log 2>&1
 cat voff.log
 grep -q "value BLUE outside of WARM_T range RED to GREEN for attribute 'VAL" voff.log
+sed -i '/^\*\* Debug: /d' voff.log vb.log   # debug builds only: JIT code footprint etc.
 diff -u voff.log vb.log
