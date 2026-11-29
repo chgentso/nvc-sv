@@ -71,7 +71,7 @@ of the named class B rules below.
 | `stress` | `NVC_ISLAND_SPEC_STRESS=2` (promotion check every delta, deopt of every Mode A island each 2 deltas), from the start |
 | `icarus` | Icarus Verilog (`iverilog -g2012`), SV cases; `--icarus auto` searches `PATH`, then `$OSS_CAD_SUITE/bin` |
 | `verilator` | Verilator `--binary --timing`, clean SV cases only, 1 in `--verilator-every` (default 3) by seed |
-| `svsim`, `svsim_arm0`, `svsim_2s0`, `svsim_2s1` | the planned SV engine (`--sv-engine=fast`, with `NVC_SVSIM_ARM=0` / `NVC_SVSIM_2S=0` / `NVC_SVSIM_2S=1`, the 2-state cone variants that are off by default); skipped while the build lacks the option |
+| `svsim`, `svsim_arm0`, `svsim_2s0`, `svsim_2s1` | the SV engine (`--sv-engine=fast`, with `NVC_SVSIM_ARM=0` / `NVC_SVSIM_2S=0` / `NVC_SVSIM_2S=1`, the 2-state cone variants that are off by default); skipped while the build lacks the option; see "svsim configurations" |
 
 Default list: VHDL `ref default nospec nofast spec specA ghdl`; SV `ref
 default nospec nofast specA stress icarus verilator`.  A configuration is a
@@ -79,13 +79,38 @@ named entry in `run.CONFIGS` (elaboration and run arguments and
 environment, capabilities it needs), so new ones need no generator change.
 | `pref`, `pdefault`, `pnospec`, `pnofast` | the `probe` group, see "Late-observer probe" |
 | `acc_auto`, `acc_full`, `acc_file`, `svsim_auto`, `svsim_full`, `svsim_file` | the `vis` group, see "Reduced visibility" |
-| `paref`, `padefault`, `paauto`, `pafull`, `pafile`, `pasvauto`, `pasvfull`, `pasvfile` | the `pvis` group (late requests by name), see "Reduced visibility" |
+| `paref`, `padefault`, `paauto`, `pafull`, `pafile` | the `pvis` group (late requests by name), see "Reduced visibility" |
 
 A configuration whose option the build does not know is skipped with a note.
 `--nvc-run-arg` adds arguments to every nvc run step (for triage, e.g.
 `--ieee-warnings=off`); `--report-stable` tells the comparison that the build
 orders reports itself (`--report-order=stable`, the default in nvc-sv), so
 reports inside one delta are not sorted before comparing.
+
+## svsim configurations
+
+A configuration with `--sv-engine=fast` (`Config.svsim`) runs the SV engine
+only if nothing makes the whole design fall back to the RTL islands.  A
+waveform (`--wave`), a VPI/VHPI plug-in (`--load`, the probe) and
+`--no-island-fast` do (`nvc.c`, `run_args_need_islands`), and the fall back is
+silent, so a run that looks like svsim can test the islands.  Therefore:
+
+- svsim configurations run **without a waveform and without a plug-in**
+  (`waves=False`, never `probe`); they are compared with the reference by
+  the report text, the sampler and the final lines (the monitor lines of the
+  `full` profile as well), not by VCD.  There is no svsim probe
+  configuration.
+- every svsim run sets `NVC_SVSIM_STRICT=1`: a design-wide fallback is a
+  fatal error, which the comparison reports as
+  `l0-svsim-fallback/<config>/<reason>` (class C).
+- every svsim run sets `NVC_SVSIM_STATS=1`; the `SVSIM:` lines of the run
+  are parsed and removed from the text (`RunResult.engine`, `svsim_bodies`,
+  `svsim_fallbacks`).  A run in which no body was run by the engine
+  (every body fell back for its own reason, such as `no cones`) is reported
+  as `l0-svsim-not-used/<config>/<reasons>`, so it cannot count as evidence
+  for svsim.  `verdict.info["<config>.svsim_bodies"]` and the campaign's
+  `cases.jsonl` keep the number of bodies per run (`hdlfuzz svsimuse <out>`
+  summarises it).
 
 ## Late-observer probe
 
@@ -156,9 +181,9 @@ also when the case has no access file):
 | name | what |
 |---|---|
 | `acc_auto`, `acc_full`, `acc_file` | `-r --access=auto`, `--access=full`, `--access-file=<case>/access.txt`, default engine |
-| `svsim_auto`, `svsim_full`, `svsim_file` | the same with `--sv-engine=fast` at elaboration |
+| `svsim_auto`, `svsim_full`, `svsim_file` | the same with `--sv-engine=fast` at elaboration (svsim configurations, no waveform) |
 | `paref` | probe run by name, `--rtl-islands=off` (reference of the group) |
-| `padefault`, `paauto`, `pafull`, `pafile`, `pasvauto`, `pasvfull`, `pasvfile` | probe run by name with the default engine, or with `--sv-engine=fast`, and the access setting |
+| `padefault`, `paauto`, `pafull`, `pafile` | probe run by name with the default engine and the access setting (there is no svsim variant: the probe is a VPI plug-in and svsim falls back to the islands with one) |
 
 The access option goes on the run step (`-r`).  The first group is compared
 with `ref` like every nvc configuration (reports, end-of-step sampler and

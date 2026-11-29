@@ -66,10 +66,8 @@ PROBE_NAMES = frozenset(("pref", "pdefault", "pnospec", "pnofast"))
 # late requests by name, compared with "paref" by access.compare_probe_access
 PROBE_ACCESS_REF = "paref"
 PROBE_ACCESS_NAMES = frozenset(("paref", "padefault", "paauto", "pafull",
-                                "pafile", "pasvauto", "pasvfull", "pasvfile"))
-PROBE_ACCESS_ACCESS = {"paauto": "auto", "pasvauto": "auto",
-                       "pafull": "full", "pasvfull": "full",
-                       "pafile": "file", "pasvfile": "file"}
+                                "pafile"))
+PROBE_ACCESS_ACCESS = {"paauto": "auto", "pafull": "full", "pafile": "file"}
 
 UNIT_FS = {"fs": 1, "ps": 10**3, "ns": 10**6, "us": 10**9, "ms": 10**12,
            "sec": 10**15, "s": 10**15}
@@ -467,9 +465,13 @@ def compare_case(results, ref="ref", levels=("L0", "L1", "L3"),
         if not res.available:
             v.notes.append("%s unavailable: %s" % (name, res.outcome))
             continue
-        d = single_difference(res)
+        d = svsim_engine_difference(res)
+        if d is None:
+            d = single_difference(res)
         if d:
             v.diffs.append(d)
+        if res.svsim_run:
+            v.info["%s.svsim_bodies" % name] = res.svsim_bodies
     for name, res in results.items():
         if name == ref or not res.available:
             continue
@@ -499,9 +501,33 @@ def compare_case(results, ref="ref", levels=("L0", "L1", "L3"),
     return v
 
 
+STRICT_RE = re.compile(r'NVC_SVSIM_STRICT: [^\n]*\(([^)\n]*)\)')
+
+
+def svsim_engine_difference(res):
+    """An svsim configuration must have run svsim (run.Config.svsim): a
+    design-wide fallback to the RTL islands is refused by the build
+    (NVC_SVSIM_STRICT, class C "svsim-fallback"), and a run in which no body
+    was taken by the engine proves nothing about it ("svsim-not-used", the
+    per-body reasons are the shape).  A run that failed for another reason
+    is judged by its outcome."""
+    if not res.svsim_run:
+        return None
+    m = STRICT_RE.search(res.text)
+    if m:
+        return Difference("L0", "svsim-fallback", res.config, "", "",
+                          mask(m.group(1)), res.text.strip()[:200])
+    if res.outcome == "ok" and res.engine != "svsim":
+        why = ",".join(sorted(set(res.svsim_fallbacks))) or "no engine line"
+        return Difference("L0", "svsim-not-used", res.config, "", "",
+                          mask(why), "no body ran svsim: " + why)
+    return None
+
+
 def _bad(res):
     return res.outcome in ("crash", "timeout", "unsupported", "reject",
-                           "deltalimit", "incomplete")
+                           "deltalimit", "incomplete") or \
+        bool(res.svsim_run and STRICT_RE.search(res.text))
 
 
 def _nvc_pair(v, ref, res, levels, stable, meta=None):

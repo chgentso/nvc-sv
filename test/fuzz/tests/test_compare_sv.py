@@ -261,6 +261,82 @@ class TestVcdSv(unittest.TestCase):
             self.assertEqual(n, 1)
 
 
+class TestSvsimEngine(unittest.TestCase):
+    """An svsim configuration has to prove that it ran svsim."""
+
+    def run_of(self, text, outcome="ok"):
+        r = RunResult("svsim", outcome=outcome)
+        r.svsim_run = True
+        r.text = run.parse_svsim_stats(r, text)
+        return r
+
+    def test_stats_lines_are_removed_and_counted(self):
+        r = self.run_of("FZ END\nSVSIM: WORK.A svsim (3 cones)\n"
+                        "SVSIM-DESC: WORK.A procs=1/1\n"
+                        "SVSIM: WORK.B islands (no cones)\nFZ S 1 x=1\n")
+        self.assertEqual(r.text, "FZ END\nFZ S 1 x=1\n")
+        self.assertEqual((r.engine, r.svsim_bodies, r.svsim_fallbacks),
+                         ("svsim", 1, ("no cones",)))
+        self.assertIsNone(compare.svsim_engine_difference(r))
+
+    def test_no_body_taken(self):
+        r = self.run_of("FZ END\nSVSIM: WORK.B islands (no cones)\n")
+        self.assertEqual(r.engine, "islands")
+        d = compare.svsim_engine_difference(r)
+        self.assertEqual(d.signature(), "l0-svsim-not-used/svsim/no cones")
+        r = self.run_of("FZ END\n")
+        self.assertEqual(r.engine, "")
+        self.assertEqual(compare.svsim_engine_difference(r).what,
+                         "svsim-not-used")
+
+    def test_strict_error(self):
+        r = self.run_of("** Fatal: NVC_SVSIM_STRICT: --sv-engine=fast falls "
+                        "back to RTL islands for the whole design (run "
+                        "option)\n", "failure")
+        d = compare.svsim_engine_difference(r)
+        self.assertEqual(d.signature(), "l0-svsim-fallback/svsim/run option")
+
+    def test_verdict(self):
+        res = {"ref": rr("ref", REF),
+               "svsim": self.run_of(REF + "SVSIM: WORK.A svsim (1 cones)\n")}
+        v = compare.compare_case(res, meta={"lang": "sv"})
+        self.assertEqual(v.diffs, [])
+        self.assertEqual(v.info["svsim.svsim_bodies"], 1)
+        res["svsim"] = self.run_of(REF + "SVSIM: WORK.A islands (generate "
+                                   "body)\n")
+        v = compare.compare_case(res, meta={"lang": "sv"})
+        self.assertEqual(v.signatures(),
+                         ["l0-svsim-not-used/svsim/generate body"])
+
+    def test_campaign_summary(self):
+        import json
+        from hdlfuzz import campaign
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "cases.jsonl")
+            recs = [
+                {"info": {"svsim.svsim_bodies": 3}, "configs": {}},
+                {"info": {"svsim.svsim_bodies": 0},
+                 "configs": {"l0-svsim-not-used/svsim/no cones":
+                             ["svsim"]}},
+                {"info": {}, "configs": {
+                    "l0-svsim-fallback/svsim/run option": ["svsim"]}},
+            ]
+            with open(path, "w") as f:
+                for r in recs:
+                    f.write(json.dumps(r) + "\n")
+            u = campaign.svsim_use(path)
+        self.assertEqual(u["svsim"], dict(runs=2, svsim=1, not_used=1,
+                                          fallback=1, bodies=3))
+
+    def test_configs_never_use_waves_or_plugins(self):
+        for n, c in run.CONFIGS.items():
+            if c.svsim:
+                self.assertFalse(c.waves, n)
+                self.assertFalse(c.probe, n)
+                self.assertIn("--sv-engine=fast", c.elab_args)
+            self.assertFalse(c.probe and "--sv-engine=fast" in c.elab_args, n)
+
+
 class TestRunSv(unittest.TestCase):
     def test_configs(self):
         self.assertEqual(run.default_configs("sv"), run.DEFAULT_CONFIGS_SV)

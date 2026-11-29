@@ -83,6 +83,11 @@ class Config:
     # access setting (--access / --access-file) of the run: "", "auto",
     # "full" or "file"; "{access_file}" in run_args is the case's file
     access: str = ""
+    # runs the SV engine (--sv-engine=fast): no waveform and no plug-in (both
+    # make the whole design fall back to the RTL islands), run with
+    # NVC_SVSIM_STRICT=1 and NVC_SVSIM_STATS=1 so that a fallback is an error
+    # and the result records whether svsim took the DUT
+    svsim: bool = False
 
     def elab_key(self):
         return (self.tool, self.elab_args, self.elab_env)
@@ -107,16 +112,23 @@ CONFIGS: Dict[str, Config] = {c.name: c for c in (
     # a deopt of every Mode A island each 2 deltas
     Config("stress", run_env=(("NVC_ISLAND_SPEC_STRESS", "2"),
                               ("NVC_ISLAND_SPEC_START", "0"))),
-    # SV engine (planned): skipped with a note while the build lacks the
-    # option; the env variants switch off parts of it
-    Config("svsim", elab_args=("--sv-engine=fast",), needs=("sv_engine",)),
-    Config("svsim_arm0", elab_args=("--sv-engine=fast",),
-           run_env=(("NVC_SVSIM_ARM", "0"),), needs=("sv_engine",)),
-    Config("svsim_2s0", elab_args=("--sv-engine=fast",),
-           run_env=(("NVC_SVSIM_2S", "0"),), needs=("sv_engine",)),
+    # SV engine: skipped with a note while the build lacks the option; the
+    # env variants switch off parts of it.  Never with a waveform or a
+    # plug-in (they make the design fall back to the RTL islands): the
+    # results are compared by the report text, the sampler and the final
+    # dump, and the run must prove it ran svsim (see Config.svsim).
+    Config("svsim", elab_args=("--sv-engine=fast",), waves=False,
+           needs=("sv_engine",), svsim=True),
+    Config("svsim_arm0", elab_args=("--sv-engine=fast",), waves=False,
+           run_env=(("NVC_SVSIM_ARM", "0"),), needs=("sv_engine",),
+           svsim=True),
+    Config("svsim_2s0", elab_args=("--sv-engine=fast",), waves=False,
+           run_env=(("NVC_SVSIM_2S", "0"),), needs=("sv_engine",),
+           svsim=True),
     # 2-state cone variants, off by default (svsim-lower.c)
-    Config("svsim_2s1", elab_args=("--sv-engine=fast",),
-           run_env=(("NVC_SVSIM_2S", "1"),), needs=("sv_engine",)),
+    Config("svsim_2s1", elab_args=("--sv-engine=fast",), waves=False,
+           run_env=(("NVC_SVSIM_2S", "1"),), needs=("sv_engine",),
+           svsim=True),
     Config("icarus", tool="icarus"),
     Config("verilator", tool="verilator", waves=False),
     # The late-observer probe (test/vpi/vpi_probe.c, test/vhpi/vhpi_probe.c):
@@ -143,17 +155,20 @@ CONFIGS: Dict[str, Config] = {c.name: c for c in (
     Config("acc_file", run_args=("--access-file={access_file}",),
            needs=("access_file",), access="file"),
     Config("svsim_auto", elab_args=("--sv-engine=fast",),
-           run_args=("--access=auto",), needs=("sv_engine", "access"),
-           access="auto"),
+           run_args=("--access=auto",), waves=False,
+           needs=("sv_engine", "access"), access="auto", svsim=True),
     Config("svsim_full", elab_args=("--sv-engine=fast",),
-           run_args=("--access=full",), needs=("sv_engine", "access"),
-           access="full"),
+           run_args=("--access=full",), waves=False,
+           needs=("sv_engine", "access"), access="full", svsim=True),
     Config("svsim_file", elab_args=("--sv-engine=fast",),
-           run_args=("--access-file={access_file}",),
-           needs=("sv_engine", "access_file"), access="file"),
+           run_args=("--access-file={access_file}",), waves=False,
+           needs=("sv_engine", "access_file"), access="file", svsim=True),
     # Late requests by name under every access setting.  The reference is
     # "paref" (islands off, no access option); a signal the simulator reports
-    # as not visible is accepted, a different value is not.
+    # as not visible is accepted, a different value is not.  There is no
+    # svsim variant: a late request needs a VPI plug-in, and with a plug-in
+    # the whole design falls back to the RTL islands (an svsim "pasv*" run
+    # tested the islands and was counted as svsim evidence).
     Config("paref", elab_args=("--rtl-islands=off",), waves=False,
            needs=("rtl_islands", "probe"), probe=True, byname=True),
     Config("padefault", waves=False, needs=("probe",), probe=True,
@@ -167,18 +182,6 @@ CONFIGS: Dict[str, Config] = {c.name: c for c in (
     Config("pafile", run_args=("--access-file={access_file}",), waves=False,
            needs=("probe", "access_file"), probe=True, byname=True,
            access="file"),
-    Config("pasvauto", elab_args=("--sv-engine=fast",),
-           run_args=("--access=auto",), waves=False,
-           needs=("probe", "sv_engine", "access"), probe=True, byname=True,
-           access="auto"),
-    Config("pasvfull", elab_args=("--sv-engine=fast",),
-           run_args=("--access=full",), waves=False,
-           needs=("probe", "sv_engine", "access"), probe=True, byname=True,
-           access="full"),
-    Config("pasvfile", elab_args=("--sv-engine=fast",),
-           run_args=("--access-file={access_file}",), waves=False,
-           needs=("probe", "sv_engine", "access_file"), probe=True,
-           byname=True, access="file"),
 )}
 DEFAULT_CONFIGS = ("ref", "default", "nospec", "nofast", "spec", "specA",
                    "ghdl")
@@ -196,8 +199,7 @@ PROBE_CONFIGS = ("pref", "pdefault", "pnospec", "pnofast")
 VIS_CONFIGS = ("acc_auto", "acc_full", "acc_file", "svsim_auto", "svsim_full",
                "svsim_file")
 PROBE_ACCESS_REF = "paref"
-PROBE_ACCESS_CONFIGS = ("paref", "padefault", "paauto", "pafull", "pafile",
-                        "pasvauto", "pasvfull", "pasvfile")
+PROBE_ACCESS_CONFIGS = ("paref", "padefault", "paauto", "pafull", "pafile")
 GROUPS = {"probe": PROBE_CONFIGS, "vis": VIS_CONFIGS,
           "pvis": PROBE_ACCESS_CONFIGS}
 
@@ -291,6 +293,14 @@ class RunResult:
     wall: float = 0.0
     elab_text: str = ""
     available: bool = True                # False: tool could not handle the case
+    # svsim configs (Config.svsim): "svsim" when the SV engine took at least
+    # one body of the design, "islands" when no body was taken (every body
+    # fell back to the RTL islands for a per-body reason), "" for other
+    # configs or when the run printed no engine line (crash, strict error)
+    svsim_run: bool = False               # an SV engine config (Config.svsim)
+    engine: str = ""
+    svsim_bodies: int = 0                 # bodies run by svsim
+    svsim_fallbacks: Tuple[str, ...] = () # per-body fallback reasons
 
 
 def worker_env(tools: Tools, extra=None):
@@ -433,6 +443,11 @@ def run_nvc(tools: Tools, case, cfg: Config, workdir, elab_done: dict,
         list(tools.nvc_run_args)
     env = dict(base_env)
     env.update(dict(cfg.run_env))
+    if cfg.svsim:
+        # a design-wide fallback to the islands is an error, and the engine
+        # of every body is printed (see parse_svsim_stats)
+        env["NVC_SVSIM_STRICT"] = "1"
+        env["NVC_SVSIM_STATS"] = "1"
     if cfg.probe:
         plugin = probe_plugin(tools.build, case)
         if plugin is None:
@@ -448,11 +463,42 @@ def run_nvc(tools: Tools, case, cfg: Config, workdir, elab_done: dict,
         cmd += ["--wave=" + wave, "--format=vcd", "--dump-arrays"]
     cmd += [case.top]
     rc, text, to, w = call(cmd, edir, env, tools.timeout)
+    if cfg.svsim:
+        res.svsim_run = True
+        text = parse_svsim_stats(res, text)
     res.stage, res.rc, res.text, res.wall = "run", rc, text, w
     res.outcome = finished(case, classify(rc, text, to), text)
     if waves and os.path.exists(wave):
         res.wave = wave
     return res
+
+
+SVSIM_TAKEN_RE = re.compile(r'^SVSIM: (\S+) svsim \((\d+) cones\)$')
+SVSIM_FALLBACK_RE = re.compile(r'^SVSIM: (\S+) islands \((.*)\)$')
+
+
+def parse_svsim_stats(res: RunResult, text):
+    """Engine of an svsim run from the NVC_SVSIM_STATS lines (taken bodies,
+    per-body fallback reasons); returns the text without those lines, which
+    the reference runs do not print."""
+    keep = []
+    for line in text.splitlines():
+        m = SVSIM_TAKEN_RE.match(line)
+        if m:
+            res.svsim_bodies += 1
+            continue
+        m = SVSIM_FALLBACK_RE.match(line)
+        if m:
+            res.svsim_fallbacks += (m.group(2),)
+            continue
+        if line.startswith("SVSIM"):
+            continue
+        keep.append(line)
+    if res.svsim_bodies:
+        res.engine = "svsim"
+    elif res.svsim_fallbacks:
+        res.engine = "islands"
+    return "\n".join(keep) + ("\n" if text.endswith("\n") else "")
 
 
 def _stage_fail(rc, text, to):

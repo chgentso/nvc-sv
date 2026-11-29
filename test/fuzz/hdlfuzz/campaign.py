@@ -219,6 +219,42 @@ def build_buckets(jsonl, keep_n=3):
             for s, e in sorted(b.items())}
 
 
+def svsim_use(jsonl):
+    """Per svsim configuration: {runs, svsim (runs in which the engine took
+    at least one body), not_used (no body taken), fallback (design-wide
+    fallback refused by NVC_SVSIM_STRICT), bodies (bodies taken in all
+    runs)}, from the "<config>.svsim_bodies" info and the L0 signatures of
+    cases.jsonl.  A configuration "ran svsim" only in the svsim column."""
+    use = {}
+    if not os.path.exists(jsonl):
+        return use
+    with open(jsonl) as f:
+        for line in f:
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            for k, n in r.get("info", {}).items():
+                if not k.endswith(".svsim_bodies"):
+                    continue
+                cfg = k[:-len(".svsim_bodies")]
+                u = use.setdefault(cfg, dict(runs=0, svsim=0, not_used=0,
+                                             fallback=0, bodies=0))
+                u["runs"] += 1
+                u["bodies"] += n
+                if n:
+                    u["svsim"] += 1
+            for sig, cfgs in r.get("configs", {}).items():
+                for kind, col in (("l0-svsim-not-used/", "not_used"),
+                                  ("l0-svsim-fallback/", "fallback")):
+                    if sig.startswith(kind):
+                        for c in cfgs:
+                            use.setdefault(c, dict(
+                                runs=0, svsim=0, not_used=0, fallback=0,
+                                bodies=0))[col] += 1
+    return use
+
+
 def write_buckets(out):
     b = build_buckets(os.path.join(out, "cases.jsonl"))
     with open(os.path.join(out, "buckets.json"), "w") as f:
