@@ -3575,3 +3575,6 @@ svsim_arm_func1 shell
 svsim_arm_async1 shell
 svsim_arm_multi1 shell
 svsim_commit1   shell
+svsim_2s1       shell
+svsim_force1    shell
+svsim_chunk1    shell

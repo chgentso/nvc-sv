@@ -69,7 +69,7 @@ of the named class B rules below.
 | `stress` | `NVC_ISLAND_SPEC_STRESS=2` (promotion check every delta, deopt of every Mode A island each 2 deltas), from the start |
 | `icarus` | Icarus Verilog (`iverilog -g2012`), SV cases; `--icarus auto` searches `PATH`, then `$OSS_CAD_SUITE/bin` |
 | `verilator` | Verilator `--binary --timing`, clean SV cases only, 1 in `--verilator-every` (default 3) by seed |
-| `svsim`, `svsim_arm0`, `svsim_2s0` | the planned SV engine (`--sv-engine=fast`, with `NVC_SVSIM_ARM=0` / `NVC_SVSIM_2S=0`); skipped while the build lacks the option |
+| `svsim`, `svsim_arm0`, `svsim_2s0`, `svsim_2s1` | the planned SV engine (`--sv-engine=fast`, with `NVC_SVSIM_ARM=0` / `NVC_SVSIM_2S=0` / `NVC_SVSIM_2S=1`, the 2-state cone variants that are off by default); skipped while the build lacks the option |
 
 Default list: VHDL `ref default nospec nofast spec specA ghdl`; SV `ref
 default nospec nofast specA stress icarus verilator`.  A configuration is a

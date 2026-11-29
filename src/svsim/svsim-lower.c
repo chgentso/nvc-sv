@@ -87,6 +87,8 @@ typedef struct {
    bool              dead;         // Merged into another cone
    bool              has_comb;     // Contains a combinational process
    u32_list_t        succ;         // Combinational successors (bit level)
+   u32_list_t        restore;      // SVSIM_CF_FAST: nets its 2-state
+                                   // variant puts back before a deopt
 } scone_t;
 
 typedef struct {
@@ -249,6 +251,7 @@ static void svsim_model_free(svsim_model_t *m)
       ACLEAR(c->reads);
       ACLEAR(c->writes);
       ACLEAR(c->succ);
+      ACLEAR(c->restore);
    }
    ACLEAR(m->cones);
    ACLEAR(m->edges);
@@ -675,15 +678,206 @@ static uint32_t find_edge(svsim_model_t *m, uint32_t net, uint8_t edge,
    return m->edges.count - 1;
 }
 
-static bool reads_own_writes(const island_proc_t *ip)
+// Variables a combinational process may read before it writes them
+// ("early" reads).  A variable the process assigns as a whole with a
+// blocking assignment on every path before it reads it does not make its
+// value an input: the process need not wake when it changes (its own
+// stores included), and the 2-state variant need not put it back
+// (decide_fast).  Anything not understood counts as an early read.
+typedef struct {
+   hset_t *early;     // Declarations read before they are assigned
+   bool    unknown;   // A call: every read is early
+} early_ctx_t;
+
+typedef A(vlog_node_t) defd_t;   // Assigned on every path so far
+
+static bool defd_has(const defd_t *d, vlog_node_t n)
 {
-   for (uint32_t i = 0; i < ip->nreads; i++) {
-      for (uint32_t j = 0; j < ip->nwrites; j++) {
-         if (ip->reads[i] == ip->writes[j])
-            return true;
-      }
+   for (unsigned i = 0; i < d->count; i++) {
+      if (d->items[i] == n)
+         return true;
    }
    return false;
+}
+
+static void defd_add(defd_t *d, vlog_node_t n)
+{
+   if (!defd_has(d, n))
+      APUSH(*d, n);
+}
+
+static void defd_copy(defd_t *dst, const defd_t *src)
+{
+   ATRIM(*dst, 0);
+   for (unsigned i = 0; i < src->count; i++)
+      APUSH(*dst, src->items[i]);
+}
+
+static void defd_intersect(defd_t *acc, const defd_t *other)
+{
+   unsigned k = 0;
+   for (unsigned i = 0; i < acc->count; i++) {
+      if (defd_has(other, acc->items[i]))
+         acc->items[k++] = acc->items[i];
+   }
+   ATRIM(*acc, k);
+}
+
+static void early_ref_cb(vlog_node_t v, void *arg)
+{
+   void **a = arg;
+   early_ctx_t *ec = a[0];
+   const defd_t *defd = a[1];
+   switch (vlog_kind(v)) {
+   case V_USER_FCALL:
+   case V_USER_TCALL:
+      ec->unknown = true;
+      return;
+   case V_REF:
+      if (vlog_has_ref(v)) {
+         vlog_node_t d = vlog_ref(v);
+         if (defd == NULL || !defd_has(defd, d)) {
+            hset_insert(ec->early, d);
+         }
+      }
+      return;
+   default:
+      return;
+   }
+}
+
+static void early_scan(early_ctx_t *ec, vlog_node_t expr, const defd_t *defd)
+{
+   void *arg[2] = { ec, (void *)defd };
+   vlog_visit(expr, early_ref_cb, arg);
+}
+
+static void early_stmt(early_ctx_t *ec, vlog_node_t s, defd_t *defd);
+
+// The branches of an if or case: what each assigns on every path, and
+// with an else or default branch what all of them do
+static void early_branches(early_ctx_t *ec, vlog_node_t *const *stmts,
+                           const unsigned *nstmts, unsigned nbranch,
+                           bool complete, defd_t *defd)
+{
+   defd_t acc = AINIT, d = AINIT;
+   for (unsigned b = 0; b < nbranch; b++) {
+      defd_copy(&d, defd);
+      for (unsigned j = 0; j < nstmts[b]; j++)
+         early_stmt(ec, stmts[b][j], &d);
+      if (b == 0)
+         defd_copy(&acc, &d);
+      else
+         defd_intersect(&acc, &d);
+   }
+   if (complete && nbranch > 0)
+      defd_copy(defd, &acc);
+   ACLEAR(acc);
+   ACLEAR(d);
+}
+
+// Walks statement S with DEFD the variables assigned on every path so far
+static void early_stmt(early_ctx_t *ec, vlog_node_t s, defd_t *defd)
+{
+   switch (vlog_kind(s)) {
+   case V_ALWAYS:
+   case V_SEQ_BLOCK:
+      for (unsigned i = 0; i < vlog_stmts(s); i++)
+         early_stmt(ec, vlog_stmt(s, i), defd);
+      break;
+   case V_TIMING:
+      // The event control (for always_comb and @* the implicit list of
+      // what the body reads) only says when the body runs: a run caused
+      // by a variable the body assigns before it reads it changes nothing
+      for (unsigned i = 0; i < vlog_stmts(s); i++)
+         early_stmt(ec, vlog_stmt(s, i), defd);
+      break;
+   case V_BASSIGN:
+      {
+         if (vlog_has_delay(s)) {
+            ec->unknown = true;
+            break;
+         }
+         early_scan(ec, vlog_value(s), defd);
+         vlog_node_t t = vlog_target(s);
+         const int n = vlog_kind(t) == V_CONCAT ? vlog_params(t) : 1;
+         for (int i = 0; i < n; i++) {
+            vlog_node_t ti = vlog_kind(t) == V_CONCAT ? vlog_param(t, i) : t;
+            if (vlog_kind(ti) == V_REF && vlog_has_ref(ti))
+               defd_add(defd, vlog_ref(ti));
+            else
+               early_scan(ec, ti, defd);   // Selects keep the other bits
+         }
+      }
+      break;
+   case V_IF:
+   case V_CASE:
+      {
+         const bool is_if = vlog_kind(s) == V_IF;
+         const unsigned nb = is_if ? vlog_conds(s) : vlog_stmts(s);
+         if (!is_if)
+            early_scan(ec, vlog_value(s), defd);
+         bool complete = false;
+         vlog_node_t **stmts = xmalloc_array(MAX(nb, 1u), sizeof(void *));
+         unsigned *ns = xmalloc_array(MAX(nb, 1u), sizeof(unsigned));
+         for (unsigned i = 0; i < nb; i++) {
+            vlog_node_t c = is_if ? vlog_cond(s, i) : vlog_stmt(s, i);
+            if (is_if) {
+               if (vlog_has_value(c))
+                  early_scan(ec, vlog_value(c), defd);
+               else
+                  complete = true;
+            }
+            else {
+               for (unsigned p = 0; p < vlog_params(c); p++)
+                  early_scan(ec, vlog_param(c, p), defd);
+               complete |= vlog_params(c) == 0;
+            }
+            ns[i] = vlog_stmts(c);
+            stmts[i] = xmalloc_array(MAX(ns[i], 1u), sizeof(vlog_node_t));
+            for (unsigned j = 0; j < ns[i]; j++)
+               stmts[i][j] = vlog_stmt(c, j);
+         }
+         early_branches(ec, stmts, ns, nb, complete, defd);
+         for (unsigned i = 0; i < nb; i++)
+            free(stmts[i]);
+         free(stmts);
+         free(ns);
+      }
+      break;
+   default:
+      // Loops and anything else: every variable it mentions is read
+      // early, and it assigns nothing on every path
+      early_scan(ec, s, defd);
+      break;
+   }
+}
+
+// Island signal SIG of process IP may be read by it before it writes it
+static bool early_read(const early_ctx_t *ec, const island_sig_t *sig)
+{
+   if (ec->unknown)
+      return true;
+   vlog_node_t d = sig->decl;
+   if (hset_contains(ec->early, d))
+      return true;
+   if (sig->port != NULL && hset_contains(ec->early, sig->port))
+      return true;
+   if (vlog_kind(d) == V_PORT_DECL && vlog_has_ref(d)
+       && hset_contains(ec->early, vlog_ref(d)))
+      return true;
+   return false;
+}
+
+static void early_analyse(const island_proc_t *ip, early_ctx_t *ec)
+{
+   ec->early = hset_new(16);
+   ec->unknown = ip->kind != IPROC_COMB;
+   if (!ec->unknown) {
+      defd_t defd = AINIT;
+      early_stmt(ec, ip->stmt, &defd);
+      ACLEAR(defd);
+   }
 }
 
 static void build_cones(svsim_model_t *m)
@@ -731,8 +925,6 @@ static void build_cones(svsim_model_t *m)
                break;
             }
          }
-         if (reads_own_writes(ip))
-            c.flags |= SVSIM_CF_SELF_READ;
          break;
       case IPROC_FF:
          {
@@ -750,16 +942,33 @@ static void build_cones(svsim_model_t *m)
          break;
       }
 
+      // A variable the process assigns before it reads it is not an
+      // input (early_stmt)
+      early_ctx_t ec;
+      early_analyse(ip, &ec);
       for (uint32_t j = 0; j < ip->nreads; j++) {
+         bool written = false;
+         for (uint32_t k = 0; k < ip->nwrites && !written; k++)
+            written = ip->writes[k] == ip->reads[j];
+         if (written && !early_read(&ec, &(isl->sigs[ip->reads[j]])))
+            continue;
          APUSH(c.reads, ip->reads[j]);
          list_add_unique(&(m->nets[ip->reads[j]].readers), id);
       }
+      hset_free(ec.early);
       for (uint32_t j = 0; j < ip->nwrites; j++) {
          APUSH(c.writes, ip->writes[j]);
          list_add_unique(&(m->nets[ip->writes[j]].writers), id);
          if (c.kind == SVSIM_CONE_FF
              && (m->nets[ip->writes[j]].flags & SVSIM_NET_GLITCH))
             c.flags |= SVSIM_CF_NO_SKIP;
+      }
+
+      if (c.kind == SVSIM_CONE_COMB) {
+         for (uint32_t j = 0; j < c.reads.count; j++) {
+            if (list_contains(&(c.writes), c.reads.items[j]))
+               c.flags |= SVSIM_CF_SELF_READ;
+         }
       }
 
       APUSH(m->cones, c);
@@ -1122,18 +1331,27 @@ static void order_cones(svsim_model_t *m)
       i = end;
    }
 
-   // Chunk functions of at most SVSIM_CHUNK_NODES nodes
+   for (uint32_t i = 0; i < m->n_live; i++)
+      cones[m->order[i]].order = i;
+}
+
+// Chunk functions of at most SVSIM_CHUNK_NODES nodes, a cone with a
+// 2-state variant counting twice: a chunk function that grows past the
+// size the JIT compiles with optimisation (jit_llvm_base_olevel) runs
+// unoptimised code
+static void assign_chunks(svsim_model_t *m)
+{
    uint32_t chunk = 0, local = 0, nodes = 0;
    for (uint32_t i = 0; i < m->n_live; i++) {
-      scone_t *c = &(cones[m->order[i]]);
-      if (local > 0 && nodes + c->nodes > SVSIM_CHUNK_NODES) {
+      scone_t *c = &(m->cones.items[m->order[i]]);
+      const uint32_t cn = (c->flags & SVSIM_CF_FAST) ? 2 * c->nodes : c->nodes;
+      if (local > 0 && nodes + cn > SVSIM_CHUNK_NODES) {
          chunk++;
          local = nodes = 0;
       }
-      c->order = i;
       c->chunk = chunk;
       c->local = local++;
-      nodes += c->nodes;
+      nodes += cn;
    }
    m->n_chunks = m->n_live > 0 ? chunk + 1 : 0;
 }
@@ -1191,6 +1409,205 @@ static uint32_t ff_shadow_words(svsim_model_t *m, const scone_t *c)
    hset_free(ns.nba);
 
    return words + (targets + 63) / 64;
+}
+
+// The 2-state variant of a cone (SVSIM_CF_FAST, vlog_svsim_fast_entry)
+// may return a deopt code after some of its stores; the exact variant then
+// runs from the values the cone started with.  Its stores before the
+// deopt point are the ones the exact variant makes on the same path, so
+// only a net that the cone may read before it writes it must be put back:
+// a net a process reads and writes with a blocking assignment.  Merged
+// cones are in evaluation order, so a net one member writes and a later
+// one reads needs nothing.  A memory cannot be put back: a cone that
+// reads and writes one with blocking assignments has no 2-state variant.
+#define SVSIM_FAST_RESTORE_WORDS 32
+
+// Off unless NVC_SVSIM_2S=1: with the unknown planes tested at every
+// evaluation the variants cost more than they save (C906 CoreMark: 911 G
+// instructions without them, 997 G with them compiled in but not run,
+// 1020 G running them); they become useful once a cone can know that its
+// inputs are clean without loading their unknown planes
+static bool svsim_fast_enabled(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *env = getenv("NVC_SVSIM_2S");
+      on = env != NULL && *env != '\0' && *env != '0';
+   }
+   return on;
+}
+
+// A continuous assignment that only moves bits (a reference, a constant
+// select, a concatenation): its 2-state variant would load and store as
+// much as the exact one, after testing the unknown bits
+static bool expr_moves_bits(vlog_node_t v)
+{
+   switch (vlog_kind(v)) {
+   case V_REF:
+   case V_NUMBER:
+      return true;
+   case V_BIT_SELECT:
+      for (unsigned i = 0; i < vlog_params(v); i++) {
+         if (vlog_kind(vlog_param(v, i)) != V_NUMBER)
+            return false;
+      }
+      return expr_moves_bits(vlog_value(v));
+   case V_PART_SELECT:
+      return vlog_kind(vlog_left(v)) == V_NUMBER
+         && vlog_kind(vlog_right(v)) == V_NUMBER
+         && expr_moves_bits(vlog_value(v));
+   case V_CONCAT:
+      for (unsigned i = 0; i < vlog_params(v); i++) {
+         if (!expr_moves_bits(vlog_param(v, i)))
+            return false;
+      }
+      return true;
+   default:
+      return false;
+   }
+}
+
+static void decide_fast(svsim_model_t *m)
+{
+   if (!svsim_fast_enabled())
+      return;
+
+   const vlog_island_t *isl = m->isl;
+   for (uint32_t i = 0; i < m->n_live; i++) {
+      scone_t *c = &(m->cones.items[m->order[i]]);
+
+      bool four_state = false;
+      for (uint32_t j = 0; j < c->reads.count && !four_state; j++) {
+         const island_sig_t *s = m->nets[c->reads.items[j]].sig;
+         four_state = !s->two_state || s->nelems > 1;
+      }
+      if (!four_state)
+         continue;   // The exact variant is already two-state
+      else if (2 * c->nodes > SVSIM_CHUNK_NODES)
+         continue;   // Both variants would not fit one chunk function
+
+      bool moves = true;
+      for (uint32_t k = 0; k < c->members.count && moves; k++) {
+         const island_proc_t *ip = &(isl->procs[c->members.items[k]]);
+         moves = ip->kind == IPROC_ASSIGN
+            && expr_moves_bits(vlog_value(ip->stmt));
+      }
+      if (moves)
+         continue;
+
+      // A net needs putting back when the first member that reads it
+      // comes no later than the first that writes it with a blocking
+      // assignment
+      bool ok = true;
+      uint32_t words = 0;
+      for (uint32_t k = 0; k < c->members.count && ok; k++) {
+         const island_proc_t *ip = &(isl->procs[c->members.items[k]]);
+         nba_scan_t ns = { .model = m, .nba = NULL };
+         if (ip->kind == IPROC_FF) {
+            ns.nba = hset_new(16);
+            vlog_visit(ip->stmt, nba_scan_cb, &ns);
+         }
+         early_ctx_t ec;
+         early_analyse(ip, &ec);
+         for (uint32_t j = 0; j < ip->nwrites && ok; j++) {
+            const uint32_t w = ip->writes[j];
+            const island_sig_t *s = &(isl->sigs[w]);
+            if (list_contains(&(c->restore), w))
+               continue;
+            if (!early_read(&ec, s)) {
+               // Assigned before it is read: by this member on every
+               // path, and no earlier member reads it (merged cones are
+               // in evaluation order and the earlier members' reads are
+               // checked when they are visited)
+               bool earlier = false;
+               for (uint32_t q = 0; q < k && !earlier; q++) {
+                  const island_proc_t *iq =
+                     &(isl->procs[c->members.items[q]]);
+                  for (uint32_t r = 0; r < iq->nreads && !earlier; r++)
+                     earlier = iq->reads[r] == w;
+               }
+               if (!earlier)
+                  continue;
+            }
+            if (ns.nba != NULL
+                && (hset_contains(ns.nba, s->decl)
+                    || (s->port != NULL && hset_contains(ns.nba, s->port))))
+               continue;   // Non-blocking: written to the next values
+
+            bool read_first = false, written_before = false;
+            for (uint32_t q = 0; q <= k && !read_first; q++) {
+               const island_proc_t *iq = &(isl->procs[c->members.items[q]]);
+               for (uint32_t r = 0; r < iq->nreads && !read_first; r++)
+                  read_first = iq->reads[r] == w;
+               if (q < k) {
+                  for (uint32_t x = 0; x < iq->nwrites; x++)
+                     written_before |= iq->writes[x] == w;
+                  if (written_before)
+                     break;
+               }
+            }
+            if (!read_first || written_before)
+               continue;
+
+            if (s->nelems > 1)
+               ok = false;
+            else {
+               words += 2 * s->nwords;
+               APUSH(c->restore, w);
+            }
+         }
+         if (ns.nba != NULL)
+            hset_free(ns.nba);
+         hset_free(ec.early);
+      }
+
+      if (ok && words <= SVSIM_FAST_RESTORE_WORDS)
+         c->flags |= SVSIM_CF_FAST;
+      else
+         ATRIM(c->restore, 0);
+   }
+}
+
+// A net that only its combinational writer cone sees (no cone reads it,
+// nothing in the kernel or another instance observes it, no edge group)
+// needs no mark after a store: the mark would wake nobody and publish
+// nothing.  Only a forced value would have to be put back, so the
+// generated store still marks once the instance may have a forced net
+// (SVSIM_NET_UNMARKED, svsim_inst_ctx_t.mark_all).  So does the store of
+// a net that a kernel process turns out to observe at run time (a
+// hierarchical name in another module).
+static void decide_unmarked(svsim_model_t *m)
+{
+   uint32_t *nread = xcalloc_array(MAX(1u, m->nnets), sizeof(uint32_t));
+   uint32_t *nwrite = xcalloc_array(MAX(1u, m->nnets), sizeof(uint32_t));
+   bool *ffw = xcalloc_array(MAX(1u, m->nnets), sizeof(bool));
+   for (uint32_t i = 0; i < m->n_live; i++) {
+      const scone_t *c = &(m->cones.items[m->order[i]]);
+      for (uint32_t j = 0; j < c->reads.count; j++)
+         nread[c->reads.items[j]]++;
+      for (uint32_t j = 0; j < c->writes.count; j++) {
+         nwrite[c->writes.items[j]]++;
+         ffw[c->writes.items[j]] |= c->kind == SVSIM_CONE_FF;
+      }
+   }
+   for (uint32_t i = 0; i < m->edges.count; i++)
+      nread[m->edges.items[i].net]++;
+
+   const uint32_t seen = SVSIM_NET_PUB | SVSIM_NET_PORT | SVSIM_NET_CLOCK
+      | SVSIM_NET_MEM | SVSIM_NET_INPUT | SVSIM_NET_OUTPUT | SVSIM_NET_GLITCH
+      | SVSIM_NET_OBSERVER | SVSIM_NET_OBS_PORT;
+
+   for (uint32_t n = 0; n < m->nnets; n++) {
+      snet_t *net = &(m->nets[n]);
+      if (net->sig != NULL && net->sig->nelems == 1 && !net->kernel_ref
+          && net->nchild == 0 && !(net->flags & seen) && nread[n] == 0
+          && nwrite[n] == 1 && !ffw[n])
+         net->flags |= SVSIM_NET_UNMARKED;
+   }
+
+   free(nread);
+   free(nwrite);
+   free(ffw);
 }
 
 static void finish_net_flags(svsim_model_t *m)
@@ -1388,7 +1805,7 @@ static void dump_desc(const svsim_model_t *m, const svsim_desc_t *d)
 {
    static const char *const net_flags[] = {
       "pub", "clock", "mem", "port", "in", "out", "2s", "signed", "glitch",
-      "bitorder", "observer", "obs_port",
+      "bitorder", "observer", "obs_port", "unmarked",
    };
    static const char *const cone_flags[] = {
       "fast", "arm_wait", "self_read", "no_skip", "reset_run", "region",
@@ -1434,6 +1851,12 @@ static void dump_desc(const svsim_model_t *m, const svsim_desc_t *d)
       printf(" w=");
       for (uint32_t j = 0; j < c->nwrites; j++)
          printf("%s%u", j > 0 ? "," : "", d->list[c->writes + j]);
+      if (sc->restore.count > 0) {
+         printf(" restore=");
+         for (uint32_t j = 0; j < sc->restore.count; j++)
+            printf("%s%u", j > 0 ? "," : "",
+                   m->nets[sc->restore.items[j]].desc);
+      }
       printf(" lines=");
       for (uint32_t j = 0; j < sc->members.count; j++)
          print_line_of(m->isl->procs[sc->members.items[j]].stmt, j > 0);
@@ -1550,6 +1973,9 @@ static svsim_model_t *svsim_model_build(vlog_node_t body, ident_t qual,
 
    order_cones(m);
    finish_net_flags(m);
+   decide_fast(m);
+   decide_unmarked(m);
+   assign_chunks(m);
 
    *why = SVSIM_FB_NONE;
    return m;
@@ -1716,10 +2142,18 @@ void vlog_svsim_emit_funcs(vlog_svsim_ctx_t *ctx, mir_context_t *mc,
    svsim_model_t *m = ctx->model;
 
    u32_list_t local = AINIT, first = AINIT, procs = AINIT;
+   u32_list_t rfirst = AINIT, restore = AINIT;
+   A(bool) fast = AINIT;
+   bool *unmarked LOCAL = xcalloc_array(MAX(1u, m->nnets), sizeof(bool));
+   for (uint32_t n = 0; n < m->nnets; n++)
+      unmarked[n] = !!(m->nets[n].flags & SVSIM_NET_UNMARKED);
    for (uint32_t c = 0; c < m->n_chunks; c++) {
       ATRIM(local, 0);
       ATRIM(first, 0);
       ATRIM(procs, 0);
+      ATRIM(rfirst, 0);
+      ATRIM(restore, 0);
+      ATRIM(fast, 0);
       for (uint32_t i = 0; i < m->n_live; i++) {
          const scone_t *sc = &(m->cones.items[m->order[i]]);
          if (sc->chunk != c)
@@ -1728,8 +2162,13 @@ void vlog_svsim_emit_funcs(vlog_svsim_ctx_t *ctx, mir_context_t *mc,
          APUSH(first, procs.count);
          for (uint32_t j = 0; j < sc->members.count; j++)
             APUSH(procs, sc->members.items[j]);
+         APUSH(fast, !!(sc->flags & SVSIM_CF_FAST));
+         APUSH(rfirst, restore.count);
+         for (uint32_t j = 0; j < sc->restore.count; j++)
+            APUSH(restore, sc->restore.items[j]);
       }
       APUSH(first, procs.count);
+      APUSH(rfirst, restore.count);
 
       const vlog_svsim_chunk_t chunk = {
          .isl        = m->isl,
@@ -1737,13 +2176,18 @@ void vlog_svsim_emit_funcs(vlog_svsim_ctx_t *ctx, mir_context_t *mc,
          .sig_slot   = m->sig_slot,
          .sig_word   = m->sig_word,
          .sig_multi  = m->sig_multi,
+         .sig_unmarked = unmarked,
          .plane_off  = offsetof(svsim_inst_ctx_t, plane_delta),
          .next_off   = offsetof(svsim_inst_ctx_t, next_delta),
+         .mark_all_off = offsetof(svsim_inst_ctx_t, mark_all),
          .slot_off   = SVSIM_CTX_SLOT_OFF,
          .ncones     = local.count,
          .cone_local = local.items,
          .cone_first = first.items,
          .procs      = procs.items,
+         .cone_fast  = fast.items,
+         .restore_first = rfirst.items,
+         .restore    = restore.items,
       };
       vlog_lower_svsim_chunk(mc, body, qual, svsim_chunk_sym(qual, c),
                              &chunk);
@@ -1752,6 +2196,9 @@ void vlog_svsim_emit_funcs(vlog_svsim_ctx_t *ctx, mir_context_t *mc,
    ACLEAR(local);
    ACLEAR(first);
    ACLEAR(procs);
+   ACLEAR(rfirst);
+   ACLEAR(restore);
+   ACLEAR(fast);
 }
 
 void vlog_svsim_free(vlog_svsim_ctx_t *ctx)
