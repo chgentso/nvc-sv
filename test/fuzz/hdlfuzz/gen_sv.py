@@ -175,6 +175,10 @@ class SvGen:
         # whole-design stress and reduced visibility have their own streams
         self.wrng = self.rng.fork("wdo") if self.p.get("wdo") else None
         self.deadmode = False
+        # > 0 while a module that is instantiated several times (and what
+        # it instantiates) is generated: a monitor prints "module.signal",
+        # which would name the signals of all its instances
+        self.shared = 0
         full = self.observers == "full"
         self.observe = Observe(vcd=full and obs.chance(85), monitors=full,
                                sampler=True, final=True)
@@ -925,9 +929,11 @@ class SvGen:
         # the port takes any value of the one clock domain
         facts = SSignal("i", SvT(1), False, None, "in", self.rank, False,
                         ["c0", "off"])
+        self.shared += 1
         mod, cm = self.module(name, depth + 1,
                               [(pn, t, facts) for pn, t, _, _ in ports],
                               m.clocks, m.reset, w.range(1, 2))
+        self.shared -= 1
         mparams = list(mod.params)
         # one constant per port shared by all instances, or varying
         fixed = [w.choice(c) for _, _, _, c in ports]
@@ -1054,7 +1060,7 @@ class SvGen:
                          port=True)
             m.items.append(item)
             outs.append((on, t))
-        if self.observe.monitors:
+        if self.observe.monitors and not self.shared:
             cands = [n for n, s in m.signals.items()
                      if s.kind in ("reg", "comb", "star", "inst")]
             for n in rng.sample(cands, min(len(cands), rng.range(1, 6))):

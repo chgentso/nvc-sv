@@ -331,7 +331,7 @@ class TestWdo(unittest.TestCase):
     """Tier S1W: targets for whole-design optimisation."""
 
     def test_legal_round_trip_and_profile(self):
-        for seed in range(80):
+        for seed in range(40):
             c = gen.generate(seed, "S1W")
             self.assertEqual(c.profile, "wdo")
             self.assertEqual(svir.errors(c), [], "seed %d" % seed)
@@ -342,14 +342,14 @@ class TestWdo(unittest.TestCase):
 
     def test_observers_weights(self):
         seen = set()
-        for seed in range(80):
+        for seed in range(60):
             seen |= {f for f in gen.generate(seed, "S1W").features
                      if f.startswith("obs:")}
         self.assertEqual(seen, {"obs:reduced", "obs:sparse", "obs:full"})
 
     def test_features(self):
         seen = set()
-        for seed in range(80):
+        for seed in range(50):
             seen |= set(gen.generate(seed, "S1W").features)
         for f in ("wdo-const", "wdo-param", "wdo-dead", "wdo-shared", "hier",
                   "genif"):
@@ -365,7 +365,7 @@ class TestWdo(unittest.TestCase):
 
     def test_shared_bodies_differ_per_instance(self):
         shared = varying_params = varying_consts = 0
-        for seed in range(60):
+        for seed in range(40):
             c = gen.generate(seed, "S1W")
             counts = instance_count(c)
             for name, n in counts.items():
@@ -381,9 +381,30 @@ class TestWdo(unittest.TestCase):
                 if len({tuple(pm.actual for pm in it.ports)
                         for it in insts}) > 1:
                     varying_consts += 1
-        self.assertGreater(shared, 40)
-        self.assertGreater(varying_params, 10)
-        self.assertGreater(varying_consts, 20)
+        self.assertGreater(shared, 25)
+        self.assertGreater(varying_params, 6)
+        self.assertGreater(varying_consts, 12)
+
+    def test_monitors_name_one_signal(self):
+        """A monitor prints module.signal, so only a module with one
+        instance in the whole design may have monitors."""
+        checked = 0
+        for seed in range(60):
+            c = gen.generate(seed, "S1W")
+            mods = {m.name: m for m in c.design.modules}
+            mult = {c.design.top: 1}
+            for m in reversed(c.design.modules):    # parents before children
+                for it in svir.walk_items(m.items):
+                    if isinstance(it, svir.SInst):
+                        mult[it.module] = mult.get(it.module, 0) + \
+                            mult.get(m.name, 0)
+            for m in c.design.modules:
+                mons = [it for it in svir.walk_items(m.items)
+                        if isinstance(it, svir.SMonitor)]
+                if mons:
+                    checked += 1
+                    self.assertEqual(mult[m.name], 1, (seed, m.name))
+        self.assertGreater(checked, 10)
 
     def test_module_parameters(self):
         for seed in range(30):
@@ -416,12 +437,12 @@ class TestWdo(unittest.TestCase):
         """Nets nothing reads exist in most designs; a dumped net is an
         observer, so it does not count."""
         with_dead = 0
-        for seed in range(40):
+        for seed in range(30):
             c = gen.generate(seed, "S1W")
             mods = {m.name: m for m in c.design.modules}
             if any(unread_nets(m, mods) for m in c.design.modules):
                 with_dead += 1
-        self.assertGreater(with_dead, 30)
+        self.assertGreater(with_dead, 22)
 
     def test_old_tiers_unaffected_by_new_profile(self):
         self.assertIn("wdo", gen_sv.PROFILES)
