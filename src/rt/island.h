@@ -410,7 +410,7 @@ typedef struct _rt_island {
    bool                   has_direct_pub;   // A RT_ISIG_DIRECT_PUB source
    rt_island_copy_t      *copies;
    uint32_t               n_copies;
-   struct _island_clk_group *clk_fanout;   // RT_ISIG_CLK_FANOUT
+   struct _island_clk_group *clk_fanout;   // RT_ISIG_CLK_FANOUT groups
 } rt_island_t;
 
 // Flags of rt_island_set_reset_comb
