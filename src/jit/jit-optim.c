@@ -690,7 +690,7 @@ static void jit_lvn_shr(jit_ir_t *ir, lvn_state_t *state)
 {
    int64_t lhs, rhs;
    if (lvn_can_fold(ir, state, &lhs, &rhs) && rhs >= 0 && rhs < 64)
-      lvn_convert_mov(ir, state, LVN_CONST(lhs >> rhs));
+      lvn_convert_mov(ir, state, LVN_CONST((uint64_t)lhs >> rhs));
    else if (lvn_is_const(ir->arg2, state, &rhs) && rhs == 0)
       lvn_convert_mov(ir, state, ir->arg1);
    else
