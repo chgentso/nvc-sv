@@ -2,7 +2,8 @@ set -xe
 
 # Copies the svsim runtime makes itself (svsim_copy1.sv,
 # SVSIM_CF_COPY): the output equals that of --rtl-islands=off and that
-# with every copy run as a cone (NVC_SVSIM_FWD=0)
+# with every copy run as a cone (NVC_SVSIM_FWD=0); the clock copies only
+# FFs look at are quiet (svsim_build_edge_fwd)
 
 unset NVC_SV_ENGINE NVC_ISLAND_FAST NVC_RTL_ISLANDS NVC_SVSIM_2S NVC_SVSIM_FWD
 
@@ -24,5 +25,5 @@ diff -u $TESTDIR/regress/gold/svsim_copy1.txt off.txt
 diff -u off.txt f.txt
 diff -u off.txt n.txt
 
-grep -q '^SVSIM-RT: .* copies=[1-9]' f.raw
+grep -q '^SVSIM-RT: .* copies=[1-9][0-9]* quiet=[1-9] ' f.raw
 grep -q '^SVSIM-RT: .* copies=0 ' n.raw
