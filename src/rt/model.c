@@ -5930,7 +5930,10 @@ static void model_cycle_body(rt_model_t *m)
    }
 
    if (unlikely(m->svsim != NULL)) {
-      if (!m->force_stop && !rt_svsim_eval(m, m->svsim, SVSIM_SLOT_PROCESS))
+      // Also when a process of this delta cycle stopped the simulation:
+      // the flip-flops its edge triggered sample in this delta cycle and
+      // the NBA region still commits (final blocks read the values)
+      if (!rt_svsim_eval(m, m->svsim, SVSIM_SLOT_PROCESS))
          m->force_stop = true;
       // What svsim outputs woke (kernel processes, assignments, islands)
       // runs in the next delta cycle
