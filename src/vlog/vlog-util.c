@@ -653,7 +653,7 @@ unsigned vlog_size(vlog_node_t v)
    case V_PARAM_DECL:
    case V_LOCALPARAM:
       {
-         unsigned size = 1;
+         uint64_t size = 1;
 
          const int nranges = vlog_ranges(v);
          for (int i = 0; i < nranges; i++)
@@ -664,7 +664,9 @@ unsigned vlog_size(vlog_node_t v)
              && !vlog_is_dynamic_type(v))
             size *= vlog_size(vlog_type(v));
 
-         return size;
+         // Saturate so that a huge declaration is rejected by the caller
+         // rather than wrapping around
+         return MIN(size, UINT32_MAX);
       }
    case V_FUNC_DECL:
    case V_ENUM_NAME:

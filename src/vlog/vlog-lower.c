@@ -37374,10 +37374,22 @@ static void vlog_lower_assign_process(vlog_gen_t *g, vlog_node_t v)
 
 // Value of the initialiser of a variable: a vector of all its elements or
 // for a real array a pointer to the elements
+static int vlog_decl_total_size(vlog_node_t v, const type_info_t *ti)
+{
+   // Number of scalar elements of a signal or variable: the count and
+   // offsets of signals are 32-bit so larger declarations cannot be lowered
+   const uint64_t total = (uint64_t)ti->size * vlog_size(v);
+   if (total > INT32_MAX)
+      fatal_at(vlog_loc(v), "sorry, %pQ has %"PRIu64" bits which is greater "
+               "than the maximum supported %d", vlog_ident(v), total,
+               INT32_MAX);
+   return total;
+}
+
 static mir_value_t vlog_lower_var_init_value(vlog_gen_t *g, vlog_node_t v,
                                              const type_info_t *ti)
 {
-   const int total_size = ti->size * vlog_size(v);
+   const int total_size = vlog_decl_total_size(v, ti);
 
    mir_value_t cast;
    if (vlog_kind(vlog_value(v)) == V_PATTERN_EXPR
@@ -37487,7 +37499,7 @@ static void vlog_lower_var_init_process(vlog_gen_t *g, vlog_node_t v)
       // The value of an unpacked array is built as for an initialiser
       // without hierarchical references in vlog_lower_var_decl_ex
       mir_type_t t_offset = mir_offset_type(g->mu);
-      const unsigned total_size = ti->size * vlog_size(v);
+      const unsigned total_size = vlog_decl_total_size(v, ti);
       mir_value_t count = mir_const(g->mu, t_offset, total_size);
       mir_value_t cast = vlog_lower_var_init_value(g, v, ti);
 
@@ -38848,7 +38860,7 @@ static void vlog_lower_net_signal(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
    assert(wrap != NULL);
 
    const type_info_t *ti = vlog_type_info(g, vlog_type(v));
-   const int total_size = ti->size * vlog_size(v);
+   const int total_size = vlog_decl_total_size(v, ti);
 
    // An undriven trireg holds x with medium charge strength (6.6.4)
    const bool trireg =
@@ -39570,7 +39582,7 @@ static void vlog_lower_var_decl_ex(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
 
    mir_type_t t_offset = mir_offset_type(g->mu);
 
-   const int total_size = ti->size * vlog_size(v);
+   const int total_size = vlog_decl_total_size(v, ti);
 
    assert(wrap != NULL);
 
