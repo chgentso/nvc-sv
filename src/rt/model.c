@@ -11239,12 +11239,48 @@ void model_svsim_init_event(rt_model_t *m, rt_signal_t *s, uint32_t offset,
 void model_svsim_release(rt_model_t *m, rt_signal_t *s, uint32_t offset,
                          uint32_t count)
 {
-   // Releases a signal svsim owns without the island hooks: the forced
-   // bits take the value of the drivers at once, then svsim deposits its
-   // own value
+   // Releases a signal svsim owns without the island hooks.  The kernel
+   // drivers of the signal are not those of svsim (it deposits its
+   // values), so the released bits keep the forced value here rather
+   // than take that of the kernel drivers (z for a net svsim drives):
+   // svsim deposits the value of the net's writer when it next runs, a
+   // change then being one event, as the driver of a released net gives
+   // the net its value in a later delta cycle without svsim; a variable
+   // keeps its value until it is next assigned (IEEE 1800-2017 10.6.2)
    const uint32_t island = s->shared.flags & SIG_F_ISLAND;
    s->shared.flags &= ~SIG_F_ISLAND;
-   release_signal_now(m, s, offset, count);
+
+   if (s->shared.flags & SIG_F_PACKED) {
+      // The driving value takes the forced bits, so that release_packed
+      // leaves the value as it is
+      const uint32_t width = s->bit_width;
+      const int nwords = (width + 63) / 64;
+      const bool is4 = !!(s->shared.flags & SIG_F_PACKED4);
+      const uint64_t *eff_a = (const uint64_t *)s->shared.data;
+      uint64_t *drv_a = (uint64_t *)(s->shared.data + 2 * s->shared.size);
+      const uint32_t lsb_off = width - offset - count;
+      for (uint32_t i = lsb_off; count > 0 && i < lsb_off + count; i++) {
+         const uint64_t bit = UINT64_C(1) << (i % 64);
+         drv_a[i / 64] = (drv_a[i / 64] & ~bit) | (eff_a[i / 64] & bit);
+         if (is4)
+            drv_a[nwords + i / 64] = (drv_a[nwords + i / 64] & ~bit)
+               | (eff_a[nwords + i / 64] & bit);
+      }
+      release_packed(m, s, offset, count, true);
+   }
+   else if (count > 0) {
+      RT_LOCK(s->lock);
+      rt_nexus_t *n = split_nexus(m, s, offset, count);
+      for (int left = count; left > 0; n = n->chain) {
+         left -= n->width;
+         assert(left >= 0);
+         if (n->flags & NET_F_FORCED) {
+            n->flags &= ~NET_F_FORCED;
+            get_pseudo_source(m, n, SOURCE_FORCING)->disconnected = 1;
+         }
+      }
+   }
+
    s->shared.flags |= island;
 }
 

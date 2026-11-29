@@ -3598,3 +3598,4 @@ svsim_copy1     shell
 svsim_rsig1     shell
 svsim_memrel1   shell
 svsim_memrel2   shell
+svsim_release1  shell
