@@ -150,6 +150,8 @@ typedef struct {
 } jit_batch_ctx_t;
 
 void jit_batch_begin(jit_t *j, jit_batch_ctx_t *ctx);
+void jit_call_args_guarded(jit_t *j, jit_handle_t handle, jit_scalar_t *args,
+                           tlab_t *tlab);
 void jit_batch_end(const jit_batch_ctx_t *ctx);
 void *jit_try_resolve_native(jit_t *j, jit_handle_t handle,
                              jit_fast_entry_fn_t *entry_out);

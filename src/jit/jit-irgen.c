@@ -4686,15 +4686,64 @@ static void irgen_op_load_packed(jit_irgen_t *g, mir_value_t n)
       j_recv(g, bbits, 1);
 }
 
+// The offsets of an island load or store are constants for RTL islands;
+// --sv-engine=fast passes run-time offsets (port slots, the distance of
+// the unknown plane) for some nets
+typedef struct {
+   int64_t     a_c, b_c;   // Constant part
+   jit_value_t a_v, b_v;   // Run-time part or JIT_VALUE_INVALID
+   bool        has_b;      // Unknown plane present
+} irgen_island_off_t;
+
+static void irgen_island_offsets(jit_irgen_t *g, mir_value_t n,
+                                 irgen_island_off_t *o)
+{
+   o->a_c = o->b_c = 0;
+   o->a_v = o->b_v = (jit_value_t){ .kind = JIT_VALUE_INVALID };
+
+   mir_value_t a_arg = mir_get_arg(g->mu, n, 1);
+   mir_value_t b_arg = mir_get_arg(g->mu, n, 2);
+   if (!mir_get_const(g->mu, a_arg, &(o->a_c)))
+      o->a_v = irgen_get_value(g, a_arg);
+
+   if (mir_get_const(g->mu, b_arg, &(o->b_c)))
+      o->has_b = o->b_c >= 0;
+   else {
+      o->b_v = irgen_get_value(g, b_arg);
+      o->has_b = true;
+   }
+}
+
+static jit_value_t irgen_island_plane_addr(jit_irgen_t *g, jit_value_t base,
+                                           int64_t off_c, jit_value_t off_v,
+                                           int64_t extra)
+{
+   if (off_v.kind == JIT_VALUE_INVALID)
+      return jit_addr_from_value(base, off_c + extra);
+
+   jit_value_t ptr = irgen_alloc_temp(g);
+   if (jit_value_is_addr(base)) {
+      jit_value_t b = irgen_alloc_temp(g);
+      irgen_lea(g, b, base);
+      j_add(g, ptr, b, off_v);
+   }
+   else
+      j_add(g, ptr, base, off_v);
+   return jit_addr_from_value(ptr, off_c + extra);
+}
+
 static void irgen_island_addrs(jit_irgen_t *g, jit_value_t state,
-                               int64_t a_off, int64_t b_off,
+                               const irgen_island_off_t *o,
                                mir_value_t elem_arg, size_t wbytes,
                                jit_value_t *a_addr, jit_value_t *b_addr)
 {
    int64_t elem_c = 0;
    if (mir_get_const(g->mu, elem_arg, &elem_c)) {
-      *a_addr = jit_addr_from_value(state, a_off + elem_c * (int64_t)wbytes);
-      *b_addr = jit_addr_from_value(state, b_off + elem_c * (int64_t)wbytes);
+      const int64_t extra = elem_c * (int64_t)wbytes;
+      *a_addr = irgen_island_plane_addr(g, state, o->a_c, o->a_v, extra);
+      *b_addr = o->has_b
+         ? irgen_island_plane_addr(g, state, o->b_c, o->b_v, extra)
+         : (jit_value_t){ .kind = JIT_VALUE_INVALID };
    }
    else {
       jit_value_t elem_v = irgen_get_value(g, elem_arg);
@@ -4709,18 +4758,18 @@ static void irgen_island_addrs(jit_irgen_t *g, jit_value_t state,
       }
       else
          j_add(g, base, state, ebytes);
-      *a_addr = jit_addr_from_value(base, a_off);
-      *b_addr = jit_addr_from_value(base, b_off);
+      *a_addr = irgen_island_plane_addr(g, base, o->a_c, o->a_v, 0);
+      *b_addr = o->has_b
+         ? irgen_island_plane_addr(g, base, o->b_c, o->b_v, 0)
+         : (jit_value_t){ .kind = JIT_VALUE_INVALID };
    }
 }
 
 static void irgen_op_island_load(jit_irgen_t *g, mir_value_t n)
 {
    jit_value_t state = irgen_get_arg(g, n, 0);
-   int64_t a_off = 0, b_off = -1;
-   if (!mir_get_const(g->mu, mir_get_arg(g->mu, n, 1), &a_off)
-       || !mir_get_const(g->mu, mir_get_arg(g->mu, n, 2), &b_off))
-      should_not_reach_here();
+   irgen_island_off_t off;
+   irgen_island_offsets(g, n, &off);
 
    mir_type_t res_t = mir_get_type(g->mu, n);
    const int W = mir_get_size(g->mu, res_t);
@@ -4729,7 +4778,7 @@ static void irgen_op_island_load(jit_irgen_t *g, mir_value_t n)
    const bool res_is4 = mir_get_class(g->mu, res_t) == MIR_TYPE_VEC4;
 
    jit_value_t a_addr, b_addr;
-   irgen_island_addrs(g, state, a_off, b_off, mir_get_arg(g->mu, n, 3),
+   irgen_island_addrs(g, state, &off, mir_get_arg(g->mu, n, 3),
                       wbytes, &a_addr, &b_addr);
 
    jit_value_t abits = irgen_get_slot(g, n, 0);
@@ -4739,7 +4788,7 @@ static void irgen_op_island_load(jit_irgen_t *g, mir_value_t n)
    if (W <= 64) {
       j_load(g, JIT_SZ_64, abits, a_addr);
       if (res_is4) {
-         if (b_off >= 0)
+         if (off.has_b)
             j_load(g, JIT_SZ_64, bbits, b_addr);
          else
             j_mov(g, bbits, jit_value_from_int64(0));
@@ -4757,7 +4806,7 @@ static void irgen_op_island_load(jit_irgen_t *g, mir_value_t n)
       j_mov(g, cnt, jit_value_from_int64(wbytes));
       macro_copy(g, abits, aptr, cnt);
       j_add(g, bbits, abits, jit_value_from_int64(wbytes));
-      if (b_off >= 0) {
+      if (off.has_b) {
          jit_value_t bptr = irgen_alloc_temp(g);
          irgen_lea(g, bptr, b_addr);
          j_mov(g, cnt, jit_value_from_int64(wbytes));
@@ -4778,10 +4827,8 @@ static void irgen_op_island_load(jit_irgen_t *g, mir_value_t n)
 static void irgen_op_island_store(jit_irgen_t *g, mir_value_t n)
 {
    jit_value_t state = irgen_get_arg(g, n, 0);
-   int64_t a_off = 0, b_off = -1;
-   if (!mir_get_const(g->mu, mir_get_arg(g->mu, n, 1), &a_off)
-       || !mir_get_const(g->mu, mir_get_arg(g->mu, n, 2), &b_off))
-      should_not_reach_here();
+   irgen_island_off_t off;
+   irgen_island_offsets(g, n, &off);
 
    mir_value_t val = mir_get_arg(g->mu, n, 4);
    mir_type_t val_t = mir_get_type(g->mu, val);
@@ -4793,7 +4840,7 @@ static void irgen_op_island_store(jit_irgen_t *g, mir_value_t n)
       ? ((UINT64_C(1) << (W & 63)) - 1) : ~UINT64_C(0);
 
    jit_value_t a_addr, b_addr;
-   irgen_island_addrs(g, state, a_off, b_off, mir_get_arg(g->mu, n, 3),
+   irgen_island_addrs(g, state, &off, mir_get_arg(g->mu, n, 3),
                       wbytes, &a_addr, &b_addr);
 
    if (W <= 64) {
@@ -4805,7 +4852,7 @@ static void irgen_op_island_store(jit_irgen_t *g, mir_value_t n)
       }
       j_store(g, JIT_SZ_64, va, a_addr);
 
-      if (b_off >= 0) {
+      if (off.has_b) {
          if (val_is4) {
             jit_value_t vb = irgen_get_arg_slot(g, n, 4, 1);
             if (W < 64) {
@@ -4834,7 +4881,7 @@ static void irgen_op_island_store(jit_irgen_t *g, mir_value_t n)
       j_store(g, JIT_SZ_64, lw, la);
    }
 
-   if (b_off >= 0) {
+   if (off.has_b) {
       jit_value_t bptr = irgen_alloc_temp(g);
       irgen_lea(g, bptr, b_addr);
       j_mov(g, cnt, jit_value_from_int64(wbytes));

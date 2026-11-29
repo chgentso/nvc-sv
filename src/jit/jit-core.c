@@ -1209,6 +1209,16 @@ void jit_fastcall_guarded(jit_t *j, jit_handle_t handle, jit_scalar_t *result,
    *result = args[0];
 }
 
+// Inside a batch (jit_batch_begin): call HANDLE with the arguments
+// already in ARGS (the batch argument array); results replace them
+void jit_call_args_guarded(jit_t *j, jit_handle_t handle, jit_scalar_t *args,
+                           tlab_t *tlab)
+{
+   jit_func_t *f = jit_get_func(j, handle);
+   jit_entry_fn_t entry = load_acquire(&f->entry);
+   (*entry)(f, NULL, args, tlab);
+}
+
 void jit_batch_begin(jit_t *j, jit_batch_ctx_t *ctx)
 {
    jit_thread_local_t *thread = jit_thread_local();
