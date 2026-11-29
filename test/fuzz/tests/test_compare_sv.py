@@ -117,21 +117,28 @@ class TestWithinTime(unittest.TestCase):
                          "order-within-time")
 
     def test_glitch_and_time0(self):
-        b = REF.replace("FZ M 0 m0.s1 0000\n", "").replace(
-            "FZ M 2 m0.s1 0001", "FZ M 2 m0.s1 0101\nFZ M 2 m0.s1 0001")
+        """The run under test lost the time-0 event and a glitch of the
+        reference: a glitch that vanished."""
+        g = REF.replace("FZ M 2 m0.s1 0001",
+                        "FZ M 2 m0.s1 0101\nFZ M 2 m0.s1 0001")
+        b = REF.replace("FZ M 0 m0.s1 0000\n", "")
         self.assertEqual(compare.sv_within_time(rr("default", b),
-                                                rr("ref", REF)),
+                                                rr("ref", g)),
                          "glitch-within-time")
+        # the other way round it is a glitch the reference did not have
+        self.assertEqual(compare.sv_within_time(rr("default", g),
+                                                rr("ref", REF)),
+                         "extra-glitch-within-time")
 
     def test_reports_equal_per_time_step(self):
         """Two violation reports of one time step in the other order, in
-        other delta cycles, with a monitor glitch: per-time-step equal."""
+        other delta cycles, with a monitor glitch of the reference:
+        per-time-step equal."""
         u = "** Warning: 85ns+1: unique case violation: no item\n"
         p = "** Warning: 85ns+2: priority case violation: no item\n"
-        a = REF + u + p
-        b = REF.replace("FZ M 12 m0.s1 0011",
-                        "FZ M 12 m0.s1 0111\nFZ M 12 m0.s1 0011") + \
-            p.replace("+2", "+0") + u.replace("+1", "+3")
+        a = REF.replace("FZ M 12 m0.s1 0011",
+                        "FZ M 12 m0.s1 0111\nFZ M 12 m0.s1 0011") + u + p
+        b = REF + p.replace("+2", "+0") + u.replace("+1", "+3")
         self.assertEqual(compare.sv_within_time(rr("default", b),
                                                 rr("ref", a)),
                          "glitch-within-time")
@@ -144,20 +151,22 @@ class TestWithinTime(unittest.TestCase):
             u.replace("85ns", "95ns")
         self.assertIsNone(compare.sv_within_time(rr("default", b),
                                                  rr("ref", a)))
-        # a report missing is not B either; a doubled one only repeats
+        # a report missing is not B either; a doubled one is not a glitch
+        # that vanished
         c = REF.replace("FZ M 12 m0.s1 0011",
                         "FZ M 12 m0.s1 0111\nFZ M 12 m0.s1 0011")
         self.assertIsNone(compare.sv_within_time(rr("default", c),
                                                  rr("ref", a)))
-        self.assertEqual(compare.sv_within_time(rr("default", c + u + u),
-                                                rr("ref", a)),
-                         "reports-within-time")
+        self.assertIsNone(compare.sv_within_time(rr("default", c + u + u),
+                                                 rr("ref", a)))
+
+    GL85 = "FZ M 85 m0.s1 0111\nFZ M 85 m0.s1 0011\n"
 
     def test_report_repeats_are_class_b(self):
-        """A violation report repeated per evaluation: same time steps,
-        other counts."""
+        """A violation report repeated per evaluation: same time steps, the
+        run under test repeats less, and the monitors show the glitch."""
         u = "** Warning: 85ns+1: unique case violation: no item\n"
-        a = REF + u + u + u
+        a = REF + self.GL85 + u + u + u
         b = REF + u.replace("+1", "+2")
         self.assertEqual(compare.sv_within_time(rr("default", b),
                                                 rr("ref", a)),
@@ -167,9 +176,79 @@ class TestWithinTime(unittest.TestCase):
                                  meta={"lang": "sv"})
         self.assertEqual(v.signatures(True)[0].split("/")[2],
                          "reports-within-time")
-        # a report that vanishes from its time step is still a difference
-        c = REF
-        self.assertIsNone(compare.sv_within_time(rr("default", c),
+
+    def test_report_repeats_need_a_glitch(self):
+        u = "** Warning: 85ns+1: unique case violation: no item\n"
+        # monitors exist and agree at 85 ns: the repeat has no witness
+        a = REF + u + u
+        b = REF + u
+        self.assertIsNone(compare.sv_within_time(rr("default", b),
+                                                 rr("ref", a)))
+        # more repeats in the run under test than in the reference: with a
+        # witness a glitch the reference did not have (own kind), without
+        # one a difference
+        a = REF + self.GL85 + u
+        b = REF + u + u
+        self.assertEqual(compare.sv_within_time(rr("default", b),
+                                                rr("ref", a)),
+                         "extra-reports-within-time")
+        self.assertIsNone(compare.sv_within_time(rr("default", b),
+                                                 rr("ref", REF + u)))
+        # a glitch in another time step is no witness
+        a = REF + self.GL85.replace("85", "75") + u + u
+        b = REF + u
+        self.assertIsNone(compare.sv_within_time(rr("default", b),
+                                                 rr("ref", a)))
+
+    def test_report_vanishes_with_its_glitch(self):
+        u = "** Warning: 85ns+1: unique case violation: no item\n"
+        a = REF + self.GL85 + u
+        # the whole report is gone: the evaluation a transient caused
+        self.assertEqual(compare.sv_within_time(rr("default", REF),
+                                                rr("ref", a)),
+                         "reports-within-time")
+        # without the witness it is a missing report
+        self.assertIsNone(compare.sv_within_time(rr("default", REF),
+                                                 rr("ref", REF + u)))
+        # a report of another kind never vanishes
+        w = "** Warning: 85ns+1: something else\n"
+        self.assertIsNone(compare.sv_within_time(
+            rr("default", REF), rr("ref", REF + self.GL85 + w)))
+
+    def test_initial_x_is_not_a_change(self):
+        """A run that shows the unchanged initial x of a monitor (after a
+        glitch) and one that is silent agree."""
+        ref = REF
+        cfg = REF.replace("FZ END", "FZ M 3 m1.q 000\nFZ M 3 m1.q xxx\nFZ END")
+        a = compare.sv_monitor_events(compare.fz_lines(cfg))
+        b = compare.sv_monitor_events(compare.fz_lines(ref))
+        sa, sb = compare.sv_monitor_series(a, b)
+        self.assertEqual(sa, sb)
+        # but a first value that is not x is a change
+        cfg = REF.replace("FZ END", "FZ M 3 m1.q 000\nFZ END")
+        a = compare.sv_monitor_events(compare.fz_lines(cfg))
+        sa, sb = compare.sv_monitor_series(a, b)
+        self.assertNotEqual(sa, sb)
+
+    def test_report_repeats_without_monitors_or_at_time0(self):
+        u = "** Warning: %s+1: unique case violation: no item\n"
+        sparse = "FZ S 0 o0=0011 o1=1x\nFZ F o0 0011\nFZ END\n"
+        # sparse observer profile (no monitor lines): no evidence either way
+        self.assertEqual(compare.sv_within_time(
+            rr("default", sparse + u % "85ns"),
+            rr("ref", sparse + (u % "85ns") * 2)), "reports-within-time")
+        # time 0: the order of the initial evaluations is not defined
+        a = REF + (u % "0ms") * 3
+        b = REF + (u % "0ms") * 5
+        self.assertEqual(compare.sv_within_time(rr("default", b),
+                                                rr("ref", a)),
+                         "reports-within-time")
+
+    def test_only_violation_reports_may_repeat(self):
+        w = "** Warning: 85ns+1: something else\n"
+        a = REF + self.GL85 + w + w
+        b = REF + w
+        self.assertIsNone(compare.sv_within_time(rr("default", b),
                                                  rr("ref", a)))
 
     def test_value_is_not_b(self):

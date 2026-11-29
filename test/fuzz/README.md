@@ -242,9 +242,27 @@ SV cases:
   time step, or whether it saw the time-0 event, while every end-of-step,
   sampler and final value agrees and the other reports are the same in
   every time step, in any order and delta cycle) and `reports-within-time`
-  (as that, but a violation report repeats a different number of times
-  inside a time step: the number of evaluations of a case statement
-  follows the glitches); the VCD form is
+  (as that, but a unique or priority violation report repeats a different
+  number of times inside a time step: the report is made by every evaluation
+  of the case statement, also by one at a transient value).  The contract is
+  that a glitch may vanish.  `glitch-within-time` and `reports-within-time`
+  are that case (the run under test has a subsequence of the reference's
+  monitor lines, and repeats a report no more often); `extra-glitch-within-time`
+  and `extra-reports-within-time` are the run under test showing a monitor
+  line or a repeat the reference does not (a zero-width glitch that the
+  reference coalesced, for instance a process that writes a variable twice
+  and is evaluated twice): still class B, but counted apart so that it is
+  seen.  `reports-within-time` holds only when all of this is true: every report
+  that repeats differently, or is made in one run only, is a violation
+  report; and after time 0 the monitors show a glitch in that time step (a different raw line sequence for some signal;
+  with no monitors, the `sparse` profile, there is no witness and the repeat
+  is accepted; at time 0 the order of the initial evaluations is open, LRM
+  9.2.2.2.2, so the count is not checked).  Anything else is a class A
+  candidate such as `extra-record` or `missing-record`).  In the per-signal
+  monitor series an all-x first value is taken as the initial value of the
+  variable when the other run printed nothing for it at or before that time
+  (a monitor prints on events only, so the unchanged initial x appears in one
+  run only after a glitch); the VCD form is
   `l1-vcd/.../glitch-within-time` (rule `B-sv-order-within-time`; process
   order in the active region is open, LRM 4.6/4.7).
 - L2 against Icarus: `FZ` lines only (`x-sv-fz-lines-only`); sampler and
