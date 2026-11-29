@@ -3099,6 +3099,23 @@ static uint64_t island_select_mask(analyze_ctx_t *ctx, const island_sig_t *sig,
    return (width == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << width) - 1)) << lsb;
 }
 
+static bool island_event_in_elem(analyze_ctx_t *ctx, vlog_node_t ev)
+{
+   // False if the expression of an event selects more than one element of
+   // an unpacked array signal
+   uint32_t gs;
+   uint64_t lo, hi;
+   if (vlog_kind(ev) != V_EVENT
+       || !sv_expr_exact_bit_range(ctx, vlog_value(ev), &gs, &lo, &hi, NULL))
+      return true;
+
+   const sig_meta_t *s = &(ctx->sigs[gs]);
+   if (s->nelems <= 1)
+      return true;
+
+   return hi - lo < s->width && lo / s->width == hi / s->width;
+}
+
 static void island_layout_arm(analyze_ctx_t *ctx, vlog_island_t *isl,
                               const int *g_to_l)
 {
@@ -3367,6 +3384,21 @@ static void check_always_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
       else {
          for (unsigned i = 0; i < vlog_stmts(s) && ok; i++)
             ok = check_stmt(&cc, vlog_stmt(s, i));
+      }
+
+      // A block which reports unique or priority violations must run
+      // again only after an event on its sensitivity list, which a run
+      // guard cannot tell for more than one element of an unpacked array
+      // (island_layout_arm)
+      vlog_node_t comb_ctrl;
+      if (ok && vlog_stmt_unique_kind(s) != 0
+          && (comb_ctrl = island_comb_ctrl(s)) != NULL) {
+         for (unsigned i = 0; i < vlog_params(comb_ctrl) && ok; i++) {
+            if (!island_event_in_elem(ctx, vlog_param(comb_ctrl, i))) {
+               fail_proc(&cc, IPROC_EJ_NON_RTL_SENSITIVITY);
+               ok = false;
+            }
+         }
       }
 
       if (ok) {
