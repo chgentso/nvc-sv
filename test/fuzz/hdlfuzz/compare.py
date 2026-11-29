@@ -55,6 +55,7 @@ RULE_LAST = "x-sv-monitor-last-per-time"
 RULE_2STATE = "x-sv-2state-mask"
 RULE_CLEAN_FROM = "x-sv-after-reset"
 RULE_ORDER_TIME = "B-sv-order-within-time"
+RULE_SV_STEP = "sv-per-time-step"
 RULE_SV_DELTA = "B-sv-delta"
 
 # Probe configurations (run.PROBE_CONFIGS): compared with their own
@@ -500,10 +501,19 @@ def _nvc_pair(v, ref, res, levels, stable, meta=None):
         return
     if "L1" in levels:
         found = False
+        sv = (meta or {}).get("lang") == "sv"
         for ieee in (False, True):
             d = compare_reports(res, ref, stable, ieee)
-            if d and d.kind == "delta-shift" and \
-               (meta or {}).get("lang") == "sv":
+            if d and sv:
+                # islands must equal the reference per time step: a
+                # difference which is not one is class B (below), else
+                # name the first time step that differs
+                d2 = compare_reports_sv(res, ref, ieee)
+                if d2 is not None:
+                    v.diffs.append(d2)
+                    found = True
+                    continue
+            if d and d.kind == "delta-shift" and sv:
                 # SV islands evaluate a time step in fewer deltas: the delta
                 # of a report (deferred unique/priority violations,
                 # $finish) is not an LRM value
@@ -514,12 +524,12 @@ def _nvc_pair(v, ref, res, levels, stable, meta=None):
                 else:
                     d = d2
                     d.rules.append(RULE_SV_DELTA)
-            if d and (meta or {}).get("lang") == "sv" and not ieee and \
-               "within-time" not in d.kind:
-                k = sv_within_time(res, ref)
-                if k:
-                    d.kind = k
-                    d.rules.append(RULE_ORDER_TIME)
+            if d and sv and "within-time" not in d.kind:
+                # equal per time step: the order of records inside a time
+                # step or a change and change back of a monitor differs
+                k = sv_within_time(res, ref) if not ieee else None
+                d.kind = k or "order-within-time"
+                d.rules += [RULE_ORDER_TIME, RULE_SV_STEP]
             if d:
                 v.diffs.append(d)
                 found = True
@@ -810,6 +820,94 @@ def sv_within_time(res_a, res_b):
     if other != other_b:
         return None
     return "glitch-within-time"
+
+
+FZ_MON = re.compile(r"^FZ M (\d+) ")
+
+
+def _sv_steps(text, ieee):
+    """Items of an SV run split by time step: {time_fs: Counter of report
+    records (severity, message)}, the monitor lines and the other lines in
+    order (sampler, final and end lines, which carry no time)."""
+    recs, untimed = {}, []
+    for it in parse_nvc(text, drop_process=True):
+        if isinstance(it, Rec):
+            if is_ieee_warning(it) != ieee:
+                continue
+            t = time_fs(*re.match(r'([\d.]+)([a-z]+)', it.time).groups())
+            recs.setdefault(t, Counter())[(it.sev, it.msg)] += 1
+        elif not ieee and not FZ_MON.match(it):
+            untimed.append(it)
+    return recs, untimed
+
+
+def compare_reports_sv(res_a, res_b, ieee=False):
+    """L1 report text of SV config a against reference b, per time step
+    (rule sv-per-time-step): islands must equal the reference in the
+    report records of each time step, in any order and delta, in the value
+    of each monitored signal at the end of each time step (a change and
+    change back inside one step may vanish) and in the sampler, final and
+    end lines.  Returns a Difference naming the first time step that
+    differs, or None."""
+    ra, ua = _sv_steps(res_a.text, ieee)
+    rb, ub = _sv_steps(res_b.text, ieee)
+    rules = [RULE_PROC, RULE_IEEE, RULE_SV_STEP, RULE_SV_DELTA,
+             RULE_ORDER_TIME]
+    what = "ieee" if ieee else "report"
+
+    def rec(sev_msg):
+        return Rec(sev_msg[0], "", 0, sev_msg[1])
+
+    def unmatched(steps, other, t):
+        # (sev, msg) left over at time t after matching the other side
+        return steps.get(t, Counter()) - other.get(t, Counter())
+
+    for t in sorted(set(ra) | set(rb)):
+        only_a, only_b = unmatched(ra, rb, t), unmatched(rb, ra, t)
+        if not only_a and not only_b:
+            continue
+        if only_a and only_b:
+            x, y = sorted(only_a)[0], sorted(only_b)[0]
+            return Difference("L1", what, res_a.config, res_b.config,
+                              "text-change", _item_shape(rec(y)),
+                              "at %dfs: config %s vs ref %s"
+                              % (t, x[1][:60], y[1][:60]), rules)
+        side, other, extra = (only_a, rb, True) if only_a \
+            else (only_b, ra, False)
+        x = sorted(side)[0]
+        moved = [u for u in sorted(set(ra) | set(rb)) if u != t
+                 and (unmatched(rb, ra, u) if extra
+                      else unmatched(ra, rb, u))[x] > 0]
+        if moved:
+            kind = "time-shift"
+        else:
+            kind = "extra-record" if extra else "missing-record"
+        return Difference("L1", what, res_a.config, res_b.config, kind,
+                          _item_shape(rec(x)),
+                          "at %dfs: %s %s%s" % (
+                              t, "config has" if extra else "config lacks",
+                              x[1][:60], " (at %dfs in the other)" % moved[0]
+                              if moved else ""), rules)
+
+    if ieee:
+        return None
+
+    fa, fb = fz_lines(res_a.text), fz_lines(res_b.text)
+    sa, sb = sv_monitor_series(sv_monitor_events(fa), sv_monitor_events(fb),
+                               start=1)
+    if sa != sb:
+        widths = {n: len(e[0][1]) for n, e in list(sa.items()) +
+                  list(sb.items()) if e}
+        d = diff_event_maps(sa, sb, widths, "L1", res_a.config, res_b.config)
+        d.what = "monitor"
+        d.rules = rules + [RULE_T0_MON, RULE_LAST]
+        return d
+
+    d = diff_items(ua, ub)
+    if d is None:
+        return None
+    return Difference("L1", what, res_a.config, res_b.config, d[0], d[1],
+                      d[2], rules)
 
 
 def vcd_end_of_step_equal(res_a, res_b):

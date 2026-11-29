@@ -154,6 +154,89 @@ class TestWithinTime(unittest.TestCase):
         self.assertEqual(v.signatures(True)[0].split("/")[2], "time-shift")
 
 
+STEPS = """\
+FZ M 0 m0.s1 0000
+** Warning: 0ms+1: priority case violation: no case item matches
+FZ M 2 m0.s1 0001
+FZ S 0 o0=0001
+** Warning: 10ns+1: priority case violation: no case item matches
+FZ M 10 m0.s1 0011
+** Warning: 10ns+2: unique case violation: no case item matches
+FZ S 1 o0=0011
+FZ M 20 m0.s1 0111
+FZ S 2 o0=0111
+FZ END
+** Note: 29ns+0: $finish called
+"""
+
+W10 = "** Warning: 10ns+1: priority case violation: no case item matches\n"
+W20 = "** Warning: 20ns+1: priority case violation: no case item matches\n"
+
+
+class TestPerTimeStep(unittest.TestCase):
+    def cmp(self, a, b=STEPS):
+        return compare.compare_reports_sv(rr("default", a), rr("ref", b))
+
+    def case(self, a, b=STEPS):
+        v = compare.compare_case({"ref": rr("ref", b),
+                                  "default": rr("default", a)},
+                                 meta={"lang": "sv"})
+        return v.signatures(True)
+
+    def test_equal(self):
+        self.assertIsNone(self.cmp(STEPS))
+
+    def test_order_and_delta_within_step(self):
+        # the two warnings of 10 ns swapped, other deltas, and printed
+        # after the sampler line of that step
+        a = STEPS.replace(W10, "").replace(
+            "** Warning: 10ns+2: unique", "** Warning: 10ns+1: unique")
+        a = a.replace("FZ S 1 o0=0011\n", "FZ S 1 o0=0011\n" +
+                      W10.replace("+1", "+3"))
+        self.assertIsNone(self.cmp(a))
+        sig = self.case(a)
+        self.assertEqual(len(sig), 1)
+        self.assertIn("within-time", sig[0])
+
+    def test_extra_warning(self):
+        # one more report in a later step shifts every line after it: the
+        # difference is the extra record, not a sampler line
+        a = STEPS.replace("FZ M 20 m0.s1 0111\n",
+                          "FZ M 20 m0.s1 0111\n" + W20)
+        d = self.cmp(a)
+        self.assertEqual(d.kind, "extra-record")
+        self.assertTrue(d.shape.startswith("warning:priority case"))
+        self.assertIn("20000000fs", d.detail)
+        self.assertIn(compare.RULE_SV_STEP, d.rules)
+        sig = self.case(a)
+        self.assertEqual(sig[0].split("/")[:3],
+                         ["l1-report", "islands-vs-ref", "extra-record"])
+        self.assertEqual(self.cmp(STEPS, a).kind, "missing-record")
+
+    def test_time_shift(self):
+        a = STEPS.replace(W10, "").replace("FZ M 20 m0.s1 0111\n",
+                                           "FZ M 20 m0.s1 0111\n" + W20)
+        self.assertEqual(self.cmp(a).kind, "time-shift")
+
+    def test_text_change(self):
+        a = STEPS.replace("10ns+2: unique case", "10ns+2: unique0 case")
+        self.assertEqual(self.cmp(a).kind, "text-change")
+
+    def test_sample_value(self):
+        d = self.cmp(STEPS.replace("FZ S 1 o0=0011", "FZ S 1 o0=0010"))
+        self.assertEqual(d.kind, "text-change")
+        self.assertTrue(d.shape.startswith("plain:FZ S"))
+
+    def test_monitor_glitch_and_value(self):
+        # a change and change back inside one step may vanish
+        a = STEPS.replace("FZ M 10 m0.s1 0011\n",
+                          "FZ M 10 m0.s1 0010\nFZ M 10 m0.s1 0011\n")
+        self.assertIsNone(self.cmp(a))
+        d = self.cmp(STEPS.replace("FZ M 20 m0.s1 0111",
+                                   "FZ M 20 m0.s1 0110"))
+        self.assertEqual((d.what, d.kind), ("monitor", "value"))
+
+
 VCD_NVC = """\
 $date x $end
 $timescale 1fs $end
