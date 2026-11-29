@@ -127,7 +127,8 @@ typedef struct {
    uint32_t          local;
    uint8_t           kind;
    uint8_t           flags;
-   uint16_t          pad;
+   uint16_t          run_n;   // Cones of the run starting here (labels
+                              // local..local + run_n - 1), SVSIM_MODE_RUN
 } svsim_disp_t;
 
 typedef struct {
@@ -263,6 +264,8 @@ struct _rt_svsim_mgr {
    bool            fast2s;       // Run 2-state variants (NVC_SVSIM_2S=1)
    bool            unmarked;     // Stores of SVSIM_NET_UNMARKED nets do
                                  // not mark (NVC_SVSIM_UNMARKED)
+   bool            runs;         // Runs of cones in one call
+                                 // (SVSIM_MODE_RUN, NVC_SVSIM_RUN)
 
    // Statistics
    uint64_t        n_visits;
@@ -271,6 +274,7 @@ struct _rt_svsim_mgr {
    uint64_t        n_ff_skips;   // FF cones skipped on their edge
    uint64_t        n_group_skips;   // Edge groups skipped as a whole
    uint64_t        n_fast;       // Calls of a 2-state variant
+   uint64_t        n_runs;       // Calls in SVSIM_MODE_RUN
    uint64_t        n_deopt[SVSIM_DEOPT_COUNT];
 };
 
@@ -356,6 +360,18 @@ static inline uint32_t bits_first_word(svsim_bits_t *b)
 static inline bool bits_empty(svsim_bits_t *b)
 {
    return bits_first_word(b) >= b->nw;
+}
+
+// Summary bits of words [lo, hi] after the words changed in place
+static inline void bits_resummarise(svsim_bits_t *b, uint32_t lo, uint32_t hi)
+{
+   for (uint32_t w = lo; w <= hi; w++) {
+      const uint64_t bit = UINT64_C(1) << (w & 63);
+      if (b->w[w] != 0)
+         b->s[w >> 6] |= bit;
+      else
+         b->s[w >> 6] &= ~bit;
+   }
 }
 
 static inline uint64_t bits_take_word(svsim_bits_t *b, uint32_t w)
@@ -842,6 +858,27 @@ static inline bool svsim_call(rt_svsim_mgr_t *mgr, uint32_t id, uint32_t mode)
    return false;
 }
 
+// A run of combinational cones of one chunk function in one call
+// (SVSIM_MODE_RUN): the cone `id` and each later cone of the run whose
+// dirty bit is set.  No cone of a run wakes a cone at or before itself
+// (svsim_finish).
+static inline bool svsim_call_run(rt_svsim_mgr_t *mgr, uint32_t id)
+{
+   const svsim_disp_t *e = &(mgr->disp[id]);
+   svsim_inst_ctx_t *ctx = e->ctx;
+   mgr->n_visits++;
+   mgr->n_runs++;
+   ctx->run_base = (intptr_t)id - (intptr_t)e->local;
+   ctx->run_end = e->local + e->run_n;
+   const int32_t rc = (*e->fn)(e->aux, ctx, e->local, SVSIM_MODE_RUN);
+   if (likely(rc == SVSIM_OK))
+      return true;
+   else if (rc > 0)
+      fatal_trace("svsim cone %u returned deopt code %d from a run", id, rc);
+   mgr->error = true;
+   return false;
+}
+
 static bool svsim_count_pass(rt_svsim_mgr_t *mgr, unsigned *passes)
 {
    if (!(*mgr->ops->iteration_limit)(mgr->ops_arg, mgr, ++(*passes)))
@@ -906,8 +943,26 @@ static bool svsim_settle_l0(rt_svsim_mgr_t *mgr)
          *wp = bits & ~(UINT64_C(1) << bit);
 
          const uint32_t id = w * 64 + bit;
-         const bool self = id < mgr->ncomb
-            && mgr->self_lo[id] != mgr->self_lo[id + 1];
+
+         // The context of the next dirty cone of this word is most likely
+         // not in the cache (one per instance)
+         const uint64_t rest = bits & (bits - 1);
+         if (rest != 0)
+            __builtin_prefetch(mgr->disp[w * 64 + __builtin_ctzll(rest)].ctx);
+
+         const uint32_t run_n = mgr->disp[id].run_n;
+         if (run_n > 1) {
+            // The run clears the bits of the cones it evaluates and wakes
+            // only later ones: go on from the first dirty cone
+            if (!svsim_call_run(mgr, id))
+               return false;
+            bits_resummarise(b, w, (id + run_n - 1) >> 6);
+            b->lo = w;
+            break;
+         }
+
+         const bool self = (mgr->disp[id].flags & SVSIM_CF_SELF_READ)
+            && id < mgr->ncomb && mgr->self_lo[id] != mgr->self_lo[id + 1];
          if (unlikely(self))
             svsim_self_snap(mgr, id);
          if (!svsim_call(mgr, id, SVSIM_MODE_EXACT))
@@ -1527,6 +1582,8 @@ rt_svsim_mgr_t *rt_svsim_mgr_new(rt_model_t *m, const svsim_kernel_ops_t *ops,
    mgr->fast2s = fenv != NULL && *fenv != '\0' && *fenv != '0';
    const char *uenv = getenv("NVC_SVSIM_UNMARKED");
    mgr->unmarked = uenv == NULL || *uenv == '\0' || *uenv != '0';
+   const char *renv = getenv("NVC_SVSIM_RUN");
+   mgr->runs = renv == NULL || *renv == '\0' || *renv != '0';
    return mgr;
 }
 
@@ -1540,10 +1597,11 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
       const uint64_t total = mgr->n_ff_runs + mgr->n_ff_skips;
       fprintf(stderr, "SVSIM-RT: ff=%u groups=%u samples=%"PRIu64
               " skipped=%"PRIu64" (%.1f%%) group-skips=%"PRIu64
-              " visits=%"PRIu64" arm=%s\n", mgr->nff, mgr->ngroups,
-              mgr->n_ff_runs, mgr->n_ff_skips,
+              " visits=%"PRIu64" runs=%"PRIu64" arm=%s\n", mgr->nff,
+              mgr->ngroups, mgr->n_ff_runs, mgr->n_ff_skips,
               total ? 100.0 * mgr->n_ff_skips / total : 0.0,
-              mgr->n_group_skips, mgr->n_visits, mgr->arm_on ? "on" : "off");
+              mgr->n_group_skips, mgr->n_visits, mgr->n_runs,
+              mgr->arm_on ? "on" : "off");
    }
    const char *senv = getenv("NVC_SVSIM_STATS");
    if (senv != NULL && atoi(senv) > 0 && mgr->finished) {
@@ -2042,11 +2100,13 @@ typedef struct {
 // global net graph: the strongly connected components with Tarjan's
 // algorithm (iterative), then a topological order of the components that
 // keeps the registration order where the graph allows; cones of a cycle
-// keep their registration order.  Returns the order as cone indices.
+// keep their registration order.  Returns the order as cone indices and
+// sets cyc[c] for a cone on a cycle (a component of more than one cone,
+// or a cone that reads a net it writes).
 static uint32_t *svsim_levelize(rt_svsim_mgr_t *mgr, const svsim_cref_t *cref,
                                 uint32_t ncomb, const uint32_t *wr_lo,
                                 const uint32_t *wr_list, const uint32_t *rd_lo,
-                                const uint32_t *rd_cones)
+                                const uint32_t *rd_cones, uint8_t *cyc)
 {
    // Successors of cone c: readers of every net c writes
    uint32_t *index = xmalloc_array(MAX(ncomb, 1), sizeof(uint32_t));
@@ -2062,8 +2122,6 @@ static uint32_t *svsim_levelize(rt_svsim_mgr_t *mgr, const svsim_cref_t *cref,
 
    for (uint32_t c = 0; c < ncomb; c++)
       index[c] = UINT32_MAX;
-
-   (void)cref;
 
    // Strongly connected components (comp)
    for (uint32_t root = 0; root < ncomb; root++) {
@@ -2146,6 +2204,14 @@ static uint32_t *svsim_levelize(rt_svsim_mgr_t *mgr, const svsim_cref_t *cref,
    }
    for (uint32_t k = 0; k < ncomp; k++)
       cfirst[k + 1] += cfirst[k];
+   for (uint32_t c = 0; c < ncomb; c++) {
+      cyc[c] = cfirst[comp[c] + 1] - cfirst[comp[c]] > 1;
+      for (uint32_t w = wr_lo[c]; w < wr_lo[c + 1] && !cyc[c]; w++) {
+         const uint32_t net = wr_list[w];
+         for (uint32_t r = rd_lo[net]; r < rd_lo[net + 1]; r++)
+            cyc[c] |= (rd_cones[r] == c);
+      }
+   }
    {
       uint32_t *fill = xmalloc_array(MAX(ncomp, 1), sizeof(uint32_t));
       memcpy(fill, cfirst, ncomp * sizeof(uint32_t));
@@ -2169,22 +2235,36 @@ static uint32_t *svsim_levelize(rt_svsim_mgr_t *mgr, const svsim_cref_t *cref,
          HEAP_SWAP(i, (i - 1) / 2);
    }
 
-   while (nheap > 0) {
-      const uint32_t k = heap[0];
-      heap[0] = heap[--nheap];
-      for (uint32_t i = 0;;) {
-         uint32_t m = i;
-         const uint32_t l = 2 * i + 1, r = 2 * i + 2;
-         if (l < nheap && HEAP_LESS(l, m))
-            m = l;
-         if (r < nheap && HEAP_LESS(r, m))
-            m = r;
-         if (m == i)
-            break;
-         HEAP_SWAP(i, m);
-         i = m;
-      }
+   // A component taken out of order (the next cone of the instance) is
+   // skipped when it comes out of the heap
+   uint8_t *done = xcalloc_array(MAX(ncomp, 1), sizeof(uint8_t));
+   uint32_t chained = UINT32_MAX;
 
+   while (nheap > 0 || chained != UINT32_MAX) {
+      uint32_t k;
+      if (chained != UINT32_MAX) {
+         k = chained;
+         chained = UINT32_MAX;
+      }
+      else {
+         k = heap[0];
+         heap[0] = heap[--nheap];
+         for (uint32_t i = 0;;) {
+            uint32_t m = i;
+            const uint32_t l = 2 * i + 1, r = 2 * i + 2;
+            if (l < nheap && HEAP_LESS(l, m))
+               m = l;
+            if (r < nheap && HEAP_LESS(r, m))
+               m = r;
+            if (m == i)
+               break;
+            HEAP_SWAP(i, m);
+            i = m;
+         }
+         if (done[k])
+            continue;
+      }
+      done[k] = 1;
       for (uint32_t j = cfirst[k]; j < cfirst[k + 1]; j++) {
          const uint32_t c = cmem[j];
          order[norder++] = c;
@@ -2201,7 +2281,18 @@ static uint32_t *svsim_levelize(rt_svsim_mgr_t *mgr, const svsim_cref_t *cref,
             }
          }
       }
+
+      // The next cone of the same instance goes next if it is ready, so
+      // that consecutive cones of a chunk function form runs
+      // (SVSIM_MODE_RUN)
+      const uint32_t last = cmem[cfirst[k + 1] - 1];
+      if (last + 1 < ncomb && cref[last + 1].inst == cref[last].inst) {
+         const uint32_t t = comp[last + 1];
+         if (t != k && indeg[t] == 0 && !done[t])
+            chained = t;
+      }
    }
+   free(done);
 #undef HEAP_LESS
 #undef HEAP_SWAP
 
@@ -2561,8 +2652,9 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
       rd_lo[nnets] = out;
    }
 
+   uint8_t *cyc LOCAL = xcalloc_array(MAX(ncomb, 1), sizeof(uint8_t));
    uint32_t *order = svsim_levelize(mgr, cref, ncomb, wr_lo, wr_list,
-                                    rd_lo, rd_cones);
+                                    rd_lo, rd_cones, cyc);
    uint32_t *rank = xmalloc_array(MAX(ncomb, 1), sizeof(uint32_t));
    for (uint32_t i = 0; i < ncomb; i++)
       rank[order[i]] = i;
@@ -2623,6 +2715,29 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
       mgr->cone_stmt[id] = cd->stmt;
       mgr->cone_name[id] = cd->name;
       mgr->cone_inst[id] = cref[c].inst;
+   }
+
+   // Runs (SVSIM_MODE_RUN): consecutive case labels of one chunk function
+   // of one instance at consecutive places in the level order.  A cone of
+   // a run must not wake a cone at or before itself (none is on a cycle)
+   // nor need the checks of svsim_settle_l0 after it ran (always_comb
+   // blocks that read their own writes, always @(...) blocks)
+   uint8_t *in_run LOCAL = xcalloc_array(MAX(ncomb, 1), sizeof(uint8_t));
+   for (uint32_t c = 0; c < ncomb; c++) {
+      const svsim_disp_t *e = &(mgr->disp[rank[c]]);
+      in_run[rank[c]] = mgr->runs && !cyc[c] && e->fn == svsim_jit_chunk
+         && !(e->flags & (SVSIM_CF_SELF_READ | SVSIM_CF_ARM_WAIT))
+         && !((e->flags & SVSIM_CF_FAST) && mgr->fast2s);
+   }
+   for (uint32_t id = ncomb; id-- > 0; ) {
+      svsim_disp_t *e = &(mgr->disp[id]);
+      const svsim_disp_t *n = &(mgr->disp[id + 1]);
+      if (in_run[id] && id + 1 < ncomb && in_run[id + 1]
+          && n->ctx == e->ctx && n->aux == e->aux
+          && n->local == e->local + 1 && n->run_n < UINT16_MAX)
+         e->run_n = n->run_n + 1;
+      else
+         e->run_n = 1;
    }
 
    mgr->net_writer = xmalloc_array(MAX(nnets, 1), sizeof(uint32_t));
@@ -2781,6 +2896,10 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
 
    bits_init(&(mgr->l0), ncones);
    bits_init(&(mgr->reset_todo), ncones);
+   for (unsigned i = 0; i < mgr->insts.count; i++) {
+      svsim_inst_ctx_t *ctx = mgr->insts.items[i].ctx;
+      ctx->dirty_rel = (char *)mgr->l0.w - (char *)ctx;
+   }
    mgr->trig_cur  = &(mgr->trig_a);
    mgr->trig_next = &(mgr->trig_b);
 
