@@ -95,6 +95,7 @@ typedef struct {
    uint32_t          local;
    bool              dead;         // Merged into another cone
    bool              has_comb;     // Contains a combinational process
+   bool              unique;       // Has unique/unique0/priority checks
    u32_list_t        succ;         // Combinational successors (bit level)
    u32_list_t        restore;      // SVSIM_CF_FAST: nets its 2-state
                                    // variant puts back before a deopt
@@ -488,8 +489,7 @@ static void classify_procs(svsim_model_t *m, mir_unit_t *inst_mu)
 
       if (forced)
          eject_proc(m, p, SVSIM_EJ_FORCED);
-      else if (!vlog_island_proc_lowerable(isl, ip, sig_map, inst_mu)
-               || !vlog_svsim_stmt_ok(ip->stmt))
+      else if (!vlog_island_proc_lowerable(isl, ip, sig_map, inst_mu))
          eject_proc(m, p, SVSIM_EJ_LOWERING);
       else if (ip->kind == IPROC_FF && nba_multi(m, ip))
          eject_proc(m, p, SVSIM_EJ_GLITCH);
@@ -1080,6 +1080,15 @@ static void build_cones(svsim_model_t *m)
       };
       APUSH(c.members, p);
 
+      // A run of a process with unique, unique0 or priority checks drops
+      // the violation reports it queued earlier in the time step and may
+      // queue new ones (vlog_lower_svsim_proc): it must run exactly when
+      // the kernel would run the process, at every clock edge for a
+      // flip-flop and never as part of another cone
+      c.unique = vlog_svsim_stmt_unique(ip->stmt);
+      if (c.unique && ip->kind == IPROC_FF)
+         c.flags |= SVSIM_CF_NO_SKIP;
+
       switch (ip->kind) {
       case IPROC_ASSIGN:
          c.kind = SVSIM_CONE_ASSIGN;
@@ -1287,7 +1296,8 @@ static bool mergeable(const scone_t *c)
 {
    // Only cones that run at time zero and have no state of their own
    return c->kind != SVSIM_CONE_FF && (c->flags & SVSIM_CF_RESET_RUN)
-      && !(c->flags & (SVSIM_CF_ARM_WAIT | SVSIM_CF_SELF_READ));
+      && !(c->flags & (SVSIM_CF_ARM_WAIT | SVSIM_CF_SELF_READ))
+      && !c->unique;
 }
 
 // The single cone reading every net u writes, if all are hidden
