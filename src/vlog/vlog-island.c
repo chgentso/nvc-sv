@@ -3577,7 +3577,7 @@ static void check_all_procs(analyze_ctx_t *ctx)
 }
 
 static bool sv_procs_write_conflict(const proc_meta_t *a, const proc_meta_t *b,
-                                    uint32_t si)
+                                    uint32_t si, bool flat)
 {
    if ((a->kind == IPROC_FF) != (b->kind == IPROC_FF)) {
       // Allow disjoint comb + FF writes on the same signal when the comb
@@ -3586,7 +3586,11 @@ static bool sv_procs_write_conflict(const proc_meta_t *a, const proc_meta_t *b,
       if (comb->reads.count > 0)
          return true;
    }
-   else if (a->kind == IPROC_FF) {
+   else if (a->kind == IPROC_FF && !flat) {
+      // An island evaluates one clock domain at a time; --sv-engine=fast
+      // samples each flip-flop process on its own edge and commits the
+      // nets it writes from the next values, whose other bits equal the
+      // state outside the sample-commit window of their writers
       if (a->clk_sig_idx != b->clk_sig_idx || a->clk_posedge != b->clk_posedge
           || a->rst_sig_idx != b->rst_sig_idx
           || (a->rst_sig_idx >= 0 && a->rst_posedge != b->rst_posedge))
@@ -3739,7 +3743,8 @@ static void resolve_multi_drivers(analyze_ctx_t *ctx)
                         break;
                      }
                   }
-                  if (q_writes && sv_procs_write_conflict(p, q, si)) {
+                  if (q_writes
+                      && sv_procs_write_conflict(p, q, si, ctx->flat)) {
                      sm->ext_written = true;
                      mark_sig_external(sm, ISIG_EJ_MULTI_DRIVER);
                      conflict = true;
