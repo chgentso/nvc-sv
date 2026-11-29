@@ -3570,3 +3570,4 @@ vlog_wide_inline1 verilog,gold
 vlog_wide_slice1 verilog,gold
 vlog_wide_inline2 verilog,gold
 vlog_wide_inline3 verilog,gold
+vlog_wide_inline4 verilog,gold

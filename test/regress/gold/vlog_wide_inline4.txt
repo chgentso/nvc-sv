@@ -1,0 +1,16 @@
+W=65: case hits 6372
+W=65: 1900 checks, 0 errors
+W=100: case hits 6360
+W=100: 1900 checks, 0 errors
+W=128: case hits 6284
+W=128: 1900 checks, 0 errors
+W=129: case hits 6378
+W=129: 1900 checks, 0 errors
+W=200: case hits 6316
+W=200: 1900 checks, 0 errors
+W=256: case hits 6320
+W=256: 1900 checks, 0 errors
+W=265: case hits 6316
+W=265: 1900 checks, 0 errors
+W=512: case hits 2556
+W=512: 760 checks, 0 errors
