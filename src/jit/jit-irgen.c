@@ -5503,6 +5503,16 @@ static void irgen_op_unary(jit_irgen_t *g, mir_value_t n)
    case MIR_VEC_SUB:
       j_neg(g, abits, input);
       j_and(g, abits, abits, imask);
+
+      if (mir_is(g->mu, arg1, MIR_TYPE_VEC4)) {
+         // Any unknown bit makes the whole result unknown
+         j_and(g, tmp, xbits, imask);
+         j_cmp(g, JIT_CC_NE, tmp, jit_value_from_int64(0));
+         j_cset(g, tmp);
+         j_neg(g, tmp, tmp);
+         xbits = irgen_alloc_temp(g);
+         j_and(g, xbits, tmp, imask);
+      }
       break;
    case MIR_VEC_BIT_OR:
       {

@@ -52,6 +52,12 @@ def slug(sig):
 def versions(tools, out):
     info = {"nvc": tools.build.version, "nvc_build": os.path.basename(
         tools.build.path), "python": sys.version.split()[0]}
+    for k in ("iverilog", "verilator"):
+        b = getattr(tools, k, None)
+        if b:
+            _, text, _, _ = run.call([b, "-V" if k == "iverilog" else
+                                      "--version"], out, dict(os.environ), 30)
+            info[k] = (text.splitlines() or ["?"])[0]
     if tools.ghdl:
         _, text, _, _ = run.call([tools.ghdl, "--version"], out,
                                  dict(os.environ), 30)
@@ -104,13 +110,18 @@ def run_one(tools, case, config_names, out, worker_dir, tier="", seed=None,
     t0 = time.time()
     wd = os.path.join(worker_dir, "case-" + case.name)
     results = run.run_case(tools, case, config_names, wd)
-    verdict = compare.compare_case(results, report_stable=report_stable)
+    meta = dict(case.meta, lang=case.lang)
+    verdict = compare.compare_case(results, report_stable=report_stable,
+                                   meta=meta)
     sigs = verdict.signatures(group=True)
     reproduced = None
-    if sigs and confirm:
+    # class B differences (SV order or glitches inside a time step) are
+    # deterministic in nvc and need no second run
+    if confirm and [x for x in sigs if "within-time" not in x]:
         wd2 = wd + "-again"
         res2 = run.run_case(tools, case, config_names, wd2)
-        v2 = compare.compare_case(res2, report_stable=report_stable)
+        v2 = compare.compare_case(res2, report_stable=report_stable,
+                                  meta=meta)
         again = set(v2.signatures(group=True))
         reproduced = bool(set(sigs) & again)
         verdict.notes.append("reproduced" if reproduced
@@ -127,7 +138,7 @@ def run_one(tools, case, config_names, out, worker_dir, tier="", seed=None,
         "info": verdict.info, "reproduced": reproduced,
         "size": case.source_size(), "time": round(time.time() - t0, 3),
     }
-    if stats and case.lang == "vhdl":
+    if stats:
         rec["islands"] = run.island_stats(tools, case, wd)
     if sigs:
         keep(out, case, results, verdict, rec)

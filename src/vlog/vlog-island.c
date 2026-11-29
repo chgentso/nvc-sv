@@ -3023,6 +3023,15 @@ static bool island_sig_init_event(analyze_ctx_t *ctx, const vlog_island_t *isl,
    return false;
 }
 
+static bool island_proc_writes(const island_proc_t *ip, uint32_t sig)
+{
+   for (uint32_t w = 0; w < ip->nwrites; w++) {
+      if (ip->writes[w] == sig)
+         return true;
+   }
+   return false;
+}
+
 static void island_layout_arm(analyze_ctx_t *ctx, vlog_island_t *isl,
                               const int *g_to_l)
 {
@@ -3073,6 +3082,67 @@ static void island_layout_arm(analyze_ctx_t *ctx, vlog_island_t *isl,
          ip->arm_init[k] = island_sig_init_event(ctx, isl, gidx[k], lidx[k]);
          offset += 2u * plane;
          tmp_bytes = MAX(tmp_bytes, 2u * plane);
+      }
+   }
+
+   // Run guards (island_proc_t guard_off): the block is fused, so its
+   // sensitivity is the signals it reads, all of them island signals,
+   // except those it writes itself
+   int *l_to_g LOCAL = xmalloc_array(MAX(1u, isl->nsigs), sizeof(int));
+   for (uint32_t gs = 0; gs < ctx->nsigs; gs++) {
+      if (g_to_l[gs] >= 0)
+         l_to_g[g_to_l[gs]] = gs;
+   }
+   for (uint32_t i = 0; i < isl->nprocs; i++) {
+      island_proc_t *ip = &(isl->procs[i]);
+      if (ip->kind != IPROC_COMB || ip->arm_off != 0)
+         continue;
+
+      const vlog_always_kind_t ak = vlog_subkind(ip->stmt);
+      bool star = false;
+      if (ak == V_ALWAYS_PLAIN) {
+         vlog_node_t ctrl = vlog_island_event_ctrl(ip->stmt);
+         if (ctrl == NULL || vlog_params(ctrl) > 0)
+            continue;   // An event list not on island signals
+         star = true;
+      }
+      else if (ak != V_ALWAYS_COMB && ak != V_ALWAYS_COMB_DONE)
+         continue;
+
+      uint32_t n = 0, bytes = 0;
+      bool ok = true;
+      for (uint32_t r = 0; r < ip->nreads && ok; r++) {
+         if (island_proc_writes(ip, ip->reads[r]))
+            continue;
+         const island_sig_t *sig = &(isl->sigs[ip->reads[r]]);
+         const uint32_t plane = sig->nwords * sig->nelems * 8u;
+         ok = sig->nelems == 1 && sig->nwords <= ISLAND_GUARD_MAX_WORDS;
+         bytes += sig->two_state ? plane : 2u * plane;
+         n++;
+      }
+      if (!ok || bytes > ISLAND_GUARD_MAX_BYTES)
+         continue;
+
+      ip->guard_off = offset;
+      offset += 8u;
+      ip->guard_star = star;
+      ip->n_guard = n;
+      ip->guard_sig = xmalloc_array(MAX(n, 1u), sizeof(uint32_t));
+      ip->guard_snap = xmalloc_array(MAX(n, 1u), sizeof(uint32_t));
+      ip->guard_init = xmalloc_array(MAX(n, 1u), sizeof(bool));
+      uint32_t k = 0;
+      for (uint32_t r = 0; r < ip->nreads; r++) {
+         if (island_proc_writes(ip, ip->reads[r]))
+            continue;
+         const uint32_t lidx = ip->reads[r];
+         const island_sig_t *sig = &(isl->sigs[lidx]);
+         const uint32_t plane = sig->nwords * sig->nelems * 8u;
+         ip->guard_sig[k] = lidx;
+         ip->guard_snap[k] = offset;
+         ip->guard_init[k] = island_sig_init_event(ctx, isl, l_to_g[lidx],
+                                                   lidx);
+         offset += sig->two_state ? plane : 2u * plane;
+         k++;
       }
    }
 
@@ -4841,6 +4911,9 @@ void vlog_island_plan_free(vlog_island_plan_t *plan)
          free(isl->procs[j].arm_init);
          free(isl->procs[j].wranges);
          free(isl->procs[j].rranges);
+         free(isl->procs[j].guard_sig);
+         free(isl->procs[j].guard_snap);
+         free(isl->procs[j].guard_init);
       }
       for (uint32_t j = 0; j < isl->ndomains; j++)
          free(isl->domains[j].ff_procs);

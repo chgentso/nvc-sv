@@ -2276,6 +2276,16 @@ START_TEST(test_cache_sha256)
       jit_cache_hex(&key, hex);
       ck_assert_str_eq(hex, vectors[i].hex);
    }
+
+   // Many blocks: one million times 'a'
+   char *million LOCAL = xmalloc(1000000);
+   memset(million, 'a', 1000000);
+   jit_cache_key_t key;
+   jit_cache_sha256(million, 1000000, key.bytes);
+   char hex[65];
+   jit_cache_hex(&key, hex);
+   ck_assert_str_eq(hex, "cdc76e5c9914fb9281a1c7e284d73e67"
+                    "f1809a48a497200e046d39ccc7112cd0");
 }
 END_TEST
 
@@ -2746,6 +2756,107 @@ START_TEST(test_cache_cold_warm_and_corrupt)
 }
 END_TEST
 
+START_TEST(test_cache_hot_hints)
+{
+   char tmpl[] = "/tmp/nvc-jitcache-hints-XXXXXX";
+   char *dir = mkdtemp(tmpl);
+   ck_assert_ptr_nonnull(dir);
+
+   input_from_file(TESTDIR "/jit/context1.vhd");
+   parse_check_and_simplify(T_PACKAGE, T_PACK_BODY);
+
+   opt_set_int(OPT_JIT_CACHE, 1);
+   opt_set_str(OPT_JIT_CACHE_DIR, dir);
+   opt_set_int(OPT_JIT_THRESHOLD, 100);
+   opt_set_int(OPT_JIT_ASYNC, 0);
+
+   // First run: GET_ELT is interpreted until it reaches the threshold
+   {
+      jit_t *j = jit_new(get_registry(), get_mir());
+      jit_register_llvm_plugin(j);
+
+      jit_handle_t handle = jit_lazy_compile(j, ident_new("WORK.PACK"));
+      void *ctx = jit_link(j, handle);
+      fail_if(ctx == NULL);
+
+      jit_handle_t fn1 = compile_for_test(j, "WORK.PACK.GET_ELT(N)I");
+      jit_func_t *f1 = jit_get_func(j, fn1);
+      ck_assert_int_eq(jit_call(j, fn1, ctx, 1).integer, 10);
+      ck_assert_ptr_eq(f1->entry, jit_interp);
+
+      for (int i = 0; i < 150; i++)
+         ck_assert_int_eq(jit_call(j, fn1, ctx, 1 + i % 5).integer,
+                          10 * (1 + i % 5));
+      ck_assert_ptr_ne(f1->entry, jit_interp);
+
+      jit_free(j);
+   }
+
+   char *hints LOCAL = xasprintf("%s/hints", dir);
+   struct stat st;
+   ck_assert_int_eq(stat(hints, &st), 0);
+
+   // Second run: the code comes from the cache at the first call
+   {
+      jit_t *j = jit_new(get_registry(), get_mir());
+      jit_register_llvm_plugin(j);
+
+      jit_handle_t handle = jit_lazy_compile(j, ident_new("WORK.PACK"));
+      void *ctx = jit_link(j, handle);
+      fail_if(ctx == NULL);
+
+      jit_handle_t fn1 = compile_for_test(j, "WORK.PACK.GET_ELT(N)I");
+      jit_func_t *f1 = jit_get_func(j, fn1);
+      ck_assert_int_eq(jit_call(j, fn1, ctx, 3).integer, 30);
+      ck_assert_ptr_ne(f1->entry, jit_interp);
+
+      // Never hot: still interpreted
+      jit_handle_t fn2 = compile_for_test(j, "WORK.PACK.NESTED_GET_ELT(N)I");
+      jit_func_t *f2 = jit_get_func(j, fn2);
+      ck_assert_int_eq(jit_call(j, fn2, ctx, 5).integer, 50);
+      ck_assert_ptr_eq(f2->entry, jit_interp);
+
+      jit_free(j);
+   }
+
+   jit_cache_clear();
+   ck_assert_int_ne(stat(hints, &st), 0);
+
+   opt_set_int(OPT_JIT_CACHE, 0);
+   rm_cache_dir(dir);
+}
+END_TEST
+
+START_TEST(test_loop_tier_up)
+{
+   input_from_file(TESTDIR "/jit/loop1.vhd");
+   parse_check_and_simplify(T_PACKAGE, T_PACK_BODY);
+
+   opt_set_int(OPT_JIT_CACHE, 0);
+   opt_set_int(OPT_JIT_THRESHOLD, 100);
+   opt_set_int(OPT_JIT_ASYNC, 0);
+
+   jit_t *j = jit_new(get_registry(), get_mir());
+   jit_register_llvm_plugin(j);
+
+   unsigned expect = 0;
+   for (unsigned i = 1; i <= 100000; i++)
+      expect = (expect + i) % 1000;
+
+   // One call with a long loop counts towards the threshold: the next call
+   // runs compiled code
+   jit_handle_t fn = compile_for_test(j, "WORK.PACK.COUNT(N)N");
+   jit_func_t *f = jit_get_func(j, fn);
+   ck_assert_int_eq(jit_call(j, fn, NULL, 100).integer, 50);
+   ck_assert_ptr_eq(f->entry, jit_interp);
+   ck_assert_int_eq(jit_call(j, fn, NULL, 100000).integer, expect);
+   ck_assert_ptr_ne(f->entry, jit_interp);
+   ck_assert_int_eq(jit_call(j, fn, NULL, 100000).integer, expect);
+
+   jit_free(j);
+}
+END_TEST
+
 #ifndef __MINGW32__
 START_TEST(test_fatal_exit_async_llvm)
 {
@@ -2879,6 +2990,8 @@ Suite *get_jit_tests(void)
 #ifdef ENABLE_LLVM
    tcase_add_test(tc, test_llvm_no_slp);
    tcase_add_test(tc, test_cache_cold_warm_and_corrupt);
+   tcase_add_test(tc, test_cache_hot_hints);
+   tcase_add_test(tc, test_loop_tier_up);
 #ifndef __MINGW32__
    tcase_add_test(tc, test_fatal_exit_async_llvm);
 #endif

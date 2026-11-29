@@ -9,7 +9,7 @@ import argparse
 import os
 import sys
 
-from . import casefile, gen, ir, runcli
+from . import casefile, gen, gen_sv, ir, runcli, svir
 from .prng import case_seed
 
 
@@ -36,7 +36,8 @@ def cmd_emit(args):
 def cmd_check(args):
     bad = 0
     for p in args.cases:
-        errs = ir.errors(casefile.load_case(p))
+        c = casefile.load_case(p)
+        errs = svir.errors(c) if casefile.is_sv(c) else ir.errors(c)
         for e in errs:
             print("%s: %s" % (p, e))
         bad += bool(errs)
@@ -52,7 +53,8 @@ def main(argv=None):
     g.add_argument("--campaign", type=int, default=None,
                    help="campaign seed: seed of case k is case_seed(campaign, k)")
     g.add_argument("--tier", default="V1")
-    g.add_argument("--profile", default=None, choices=sorted(gen.PROFILES))
+    g.add_argument("--profile", default=None,
+                   choices=sorted(set(gen.PROFILES) | set(gen_sv.PROFILES)))
     g.add_argument("--out", required=True)
     g.add_argument("--subdirs", action="store_true",
                    help="write cNNNNNN/ subdirectories even for one case")

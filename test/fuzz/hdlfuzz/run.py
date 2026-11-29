@@ -36,6 +36,7 @@ import shutil
 import signal
 import subprocess
 import time
+import zlib
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -70,13 +71,14 @@ def finished(case, outcome, text):
 @dataclass(frozen=True)
 class Config:
     name: str
-    tool: str = "nvc"                     # "nvc" | "ghdl"
+    tool: str = "nvc"                     # "nvc" | "ghdl" | "icarus" | "verilator"
     elab_args: Tuple[str, ...] = ()
     elab_env: Tuple[Tuple[str, str], ...] = ()
     run_args: Tuple[str, ...] = ()
     run_env: Tuple[Tuple[str, str], ...] = ()
     waves: bool = True
     needs: Tuple[str, ...] = ()           # capabilities the build must have
+    probe: bool = False                   # run with the late-observer plug-in
 
     def elab_key(self):
         return (self.tool, self.elab_args, self.elab_env)
@@ -97,9 +99,81 @@ CONFIGS: Dict[str, Config] = {c.name: c for c in (
     Config("specA", elab_env=_SPEC,
            run_env=(("NVC_ISLAND_SPEC_FORCE", "A"),)),
     Config("ghdl", tool="ghdl"),
+    # Deopt stress of speculative islands: promotion check every delta and
+    # a deopt of every Mode A island each 2 deltas
+    Config("stress", run_env=(("NVC_ISLAND_SPEC_STRESS", "2"),
+                              ("NVC_ISLAND_SPEC_START", "0"))),
+    # SV engine (planned): skipped with a note while the build lacks the
+    # option; the env variants switch off parts of it
+    Config("svsim", elab_args=("--sv-engine=fast",), needs=("sv_engine",)),
+    Config("svsim_arm0", elab_args=("--sv-engine=fast",),
+           run_env=(("NVC_SVSIM_ARM", "0"),), needs=("sv_engine",)),
+    Config("svsim_2s0", elab_args=("--sv-engine=fast",),
+           run_env=(("NVC_SVSIM_2S", "0"),), needs=("sv_engine",)),
+    Config("icarus", tool="icarus"),
+    Config("verilator", tool="verilator", waves=False),
+    # The late-observer probe (test/vpi/vpi_probe.c, test/vhpi/vhpi_probe.c):
+    # the same island modes with a plug-in that reads, puts and attaches
+    # value-change callbacks at times taken from a per-case seed.  Waves are
+    # off (a wave dump makes every signal published, which is what the probe
+    # tests are about); each probe configuration is compared with "pref".
+    Config("pref", elab_args=("--rtl-islands=off",), waves=False,
+           needs=("rtl_islands", "probe"), probe=True),
+    Config("pdefault", waves=False, needs=("probe",), probe=True),
+    Config("pnospec", elab_env=(("NVC_ISLAND_SPEC", "0"),), waves=False,
+           needs=("probe",), probe=True),
+    Config("pnofast", run_args=("--no-island-fast",), waves=False,
+           needs=("no_island_fast", "probe"), probe=True),
 )}
 DEFAULT_CONFIGS = ("ref", "default", "nospec", "nofast", "spec", "specA",
                    "ghdl")
+# tier S1 (SystemVerilog)
+DEFAULT_CONFIGS_SV = ("ref", "default", "nospec", "nofast", "specA", "stress",
+                      "icarus", "verilator")
+
+
+def default_configs(lang):
+    return DEFAULT_CONFIGS_SV if lang == "sv" else DEFAULT_CONFIGS
+PROBE_REF = "pref"
+PROBE_CONFIGS = ("pref", "pdefault", "pnospec", "pnofast")
+
+
+def expand_configs(names):
+    """Configuration names with the group name "probe" replaced by the probe
+    configurations."""
+    out = []
+    for n in names:
+        out.extend(PROBE_CONFIGS if n == "probe" else (n,))
+    return out
+
+
+def probe_plugin(build, case):
+    """Path of the plug-in that holds the probe for the language of the case
+    (vhpi_test or vpi_test, which select the probe by TEST_NAME), or None."""
+    name = "vhpi_test" if case.lang == "vhdl" else "vpi_test"
+    for ext in (".so", ".dll", ".dylib"):
+        path = os.path.join(build.lib, name + ext)
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def probe_env(case):
+    """Environment of the probe: the seed follows the case name, so a case
+    always sees the same actions.  HDLFUZZ_PROBE_DRIVE=1 lets the probe put
+    and force values as well (default: it only observes) and
+    HDLFUZZ_PROBE_COUNT sets the number of actions, HDLFUZZ_PROBE_STRICT=1
+    logs the delta cycles and keeps the order of the callbacks."""
+    seed = zlib.crc32(case.name.encode()) & 0xffffff
+    span = int(case.meta.get("end_time_ns", 200)) or 200
+    return {
+        "TEST_NAME": "vhpi_probe" if case.lang == "vhdl" else "vpi_probe",
+        "NVC_PROBE_SEED": str(seed),
+        "NVC_PROBE_COUNT": os.environ.get("HDLFUZZ_PROBE_COUNT", "40"),
+        "NVC_PROBE_SPAN": str(span),
+        "NVC_PROBE_DRIVE": os.environ.get("HDLFUZZ_PROBE_DRIVE", "0"),
+        "NVC_PROBE_STRICT": os.environ.get("HDLFUZZ_PROBE_STRICT", "0"),
+    }
 
 
 @dataclass
@@ -125,6 +199,9 @@ class Tools:
     """Everything a run needs from the outside world."""
     build: Build
     ghdl: Optional[str] = None            # path of the ghdl binary or None
+    iverilog: Optional[str] = None        # Icarus compiler (vvp next to it)
+    verilator: Optional[str] = None       # verilator binary
+    verilator_every: int = 3              # run Verilator on 1 in N clean cases
     cache_root: str = ""                  # worker-private scratch (JIT cache, tmp)
     timeout: int = TOOL_TIMEOUT
     nvc_run_args: tuple = ()              # extra args of every nvc -r (triage)
@@ -214,7 +291,11 @@ def probe_build(build: Build, tools_env=None):
                           tools_env or dict(os.environ), 30)
     build.caps = {"report_order": "--report-order" in text,
                   "rtl_islands": "--rtl-islands" in text,
-                  "no_island_fast": "--no-island-fast" in text}
+                  "no_island_fast": "--no-island-fast" in text,
+                  "sv_engine": "--sv-engine" in text,
+                  "probe": any(os.path.exists(os.path.join(build.lib, n + e))
+                               for n in ("vhpi_test", "vpi_test")
+                               for e in (".so", ".dll", ".dylib"))}
     _, vtext, _, _ = call([build.bin, "--version"], os.getcwd(),
                           tools_env or dict(os.environ), 30)
     build.version = (vtext.splitlines() or ["?"])[0]
@@ -224,13 +305,13 @@ def probe_build(build: Build, tools_env=None):
 # ------------------------------------------------------------------ nvc
 
 def _std_arg(case):
-    return "--std=" + case.std
+    return ["--std=" + case.std] if case.lang == "vhdl" else []
 
 
 def _nvc_base(tools, case, workdir):
     # the library 'work' lives in the cwd of each call (the elab dir)
-    return [tools.build.bin, "-L" + tools.build.lib, _std_arg(case),
-            "--work=work"]
+    return [tools.build.bin, "-L" + tools.build.lib] + _std_arg(case) + \
+        ["--work=work"]
 
 
 def run_nvc(tools: Tools, case, cfg: Config, workdir, elab_done: dict,
@@ -267,12 +348,20 @@ def run_nvc(tools: Tools, case, cfg: Config, workdir, elab_done: dict,
     wave = os.path.join(workdir, "wave_%s.vcd" % cfg.name)
     cmd = _nvc_base(tools, case, edir) + ["-r"] + list(cfg.run_args) + \
         list(tools.nvc_run_args)
+    env = dict(base_env)
+    env.update(dict(cfg.run_env))
+    if cfg.probe:
+        plugin = probe_plugin(tools.build, case)
+        if plugin is None:
+            res.available, res.outcome = False, "unsupported"
+            res.text = "build lacks the probe plug-in for " + case.lang
+            return res
+        cmd.append("--load=" + plugin)
+        env.update(probe_env(case))
     cmd += ["--stop-time=" + case.stop_time, "--stop-delta=%d" % STOP_DELTA]
     if waves:
         cmd += ["--wave=" + wave, "--format=vcd", "--dump-arrays"]
     cmd += [case.top]
-    env = dict(base_env)
-    env.update(dict(cfg.run_env))
     rc, text, to, w = call(cmd, edir, env, tools.timeout)
     res.stage, res.rc, res.text, res.wall = "run", rc, text, w
     res.outcome = finished(case, classify(rc, text, to), text)
@@ -334,12 +423,97 @@ def run_ghdl(tools: Tools, case, cfg: Config, workdir, waves=None) -> RunResult:
     return res
 
 
+# --------------------------------------------------------------- Icarus
+
+def _unavailable(cfg, why):
+    return RunResult(cfg.name, outcome="unsupported", available=False,
+                     text=why)
+
+
+def run_icarus(tools: Tools, case, cfg: Config, workdir,
+               waves=None) -> RunResult:
+    """iverilog -g2012 + vvp.  A compile error drops the tool for the case
+    (an Icarus limitation is not an nvc finding); its text is kept."""
+    if case.lang != "sv" or not tools.iverilog:
+        return _unavailable(cfg, "no icarus" if case.lang == "sv"
+                            else "not an SV case")
+    res = RunResult(cfg.name)
+    waves = cfg.waves and case.waves if waves is None else waves
+    d = os.path.join(workdir, "icarus")
+    os.makedirs(d, exist_ok=True)
+    env = worker_env(tools)
+    vvp = os.path.join(os.path.dirname(tools.iverilog), "vvp")
+    rc, text, to, w = call([tools.iverilog, "-g2012", "-o", "sim.vvp"] +
+                           case.files, d, env, tools.timeout)
+    if rc != 0 or to:
+        res.stage, res.rc, res.text, res.available = "analyse", rc, text, \
+            False
+        res.outcome = _stage_fail(rc, text, to)
+        return res
+    cmd = [vvp, "-n", "sim.vvp"] + (["+fzvcd"] if waves else [])
+    rc, text, to, w = call(cmd, d, env, tools.timeout)
+    res.stage, res.rc, res.text, res.wall = "run", rc, text, w
+    res.outcome = finished(case, classify(rc, text, to), text)
+    wave = os.path.join(d, "fz.vcd")
+    if waves and os.path.exists(wave):
+        res.wave = wave
+    return res
+
+
+# ------------------------------------------------------------ Verilator
+
+VERILATOR_FLAGS = ("--binary", "--timing", "-Wno-fatal", "-Wno-lint",
+                   "-Wno-style", "--x-assign", "0", "--x-initial", "0",
+                   "-O0", "--no-assert-case", "--build-jobs", "1",
+                   "-MAKEFLAGS",
+                   "OPT_FAST=-O0 OPT_SLOW=-O0 OPT_GLOBAL=-O0")
+
+
+def verilator_wanted(tools: Tools, case):
+    """Verilator is 2-state and costs ~5 s per case: only clean cases, and
+    of those 1 in verilator_every (by seed, else by name)."""
+    if not tools.verilator or case.lang != "sv" or \
+       not case.meta.get("clean"):
+        return False
+    n = max(1, tools.verilator_every)
+    key = case.meta.get("seed")
+    if key is None:
+        key = int(hashlib.sha256(case.name.encode()).hexdigest()[:8], 16)
+    return key % n == 0
+
+
+def run_verilator(tools: Tools, case, cfg: Config, workdir) -> RunResult:
+    if not verilator_wanted(tools, case):
+        return _unavailable(cfg, "verilator: not selected (4-state case, "
+                            "sampling or no binary)")
+    res = RunResult(cfg.name)
+    d = os.path.join(workdir, "verilator")
+    os.makedirs(d, exist_ok=True)
+    env = worker_env(tools)
+    rc, text, to, w = call([tools.verilator] + list(VERILATOR_FLAGS) +
+                           ["--Mdir", "vl", "--top-module", case.top, "-o",
+                            "vt"] + case.files, d, env,
+                           max(tools.timeout, 120))
+    if rc != 0 or to:
+        res.stage, res.rc, res.text, res.available = "analyse", rc, text, \
+            False
+        res.outcome = _stage_fail(rc, text, to)
+        return res
+    rc, text, to, w = call([os.path.join(d, "vl", "vt")], d, env,
+                           tools.timeout)
+    res.stage, res.rc, res.text, res.wall = "run", rc, text, w
+    res.outcome = finished(case, classify(rc, text, to), text)
+    return res
+
+
 # ------------------------------------------------------------- one case
 
-def run_case(tools: Tools, case, config_names=DEFAULT_CONFIGS, workdir=None,
+def run_case(tools: Tools, case, config_names=None, workdir=None,
              configs=None) -> Dict[str, RunResult]:
     """Run all configs of a case; returns name -> RunResult."""
     configs = configs or CONFIGS
+    if config_names is None:
+        config_names = default_configs(case.lang)
     workdir = workdir or os.path.join(tools.cache_root or ".", "case-" +
                                       case.name)
     os.makedirs(workdir, exist_ok=True)
@@ -357,6 +531,10 @@ def run_case(tools: Tools, case, config_names=DEFAULT_CONFIGS, workdir=None,
                                   text="build lacks " + ",".join(missing))
         elif cfg.tool == "ghdl":
             out[name] = run_ghdl(tools, case, cfg, workdir)
+        elif cfg.tool == "icarus":
+            out[name] = run_icarus(tools, case, cfg, workdir)
+        elif cfg.tool == "verilator":
+            out[name] = run_verilator(tools, case, cfg, workdir)
         else:
             out[name] = run_nvc(tools, case, cfg, workdir, elab_done)
     return out
@@ -390,6 +568,16 @@ def parse_island_stats(text, dut_scope=None):
             scope.startswith(dut_scope + ".")
 
     for line in text.splitlines():
+        # SV: per module "ISLAND_MODULE <name> (<unit>): islands=N
+        # procs=F/T"; the testbench module is not counted
+        m = re.match(r'ISLAND_MODULE (\S+) \(.*?\): islands=(\d+) '
+                     r'procs=(\d+)/(\d+)', line)
+        if m:
+            if m.group(1) != "fz_tb":
+                st["islands"] += int(m.group(2))
+                st["fused_procs"] += int(m.group(3))
+                st["total_procs"] += int(m.group(4))
+            continue
         m = re.search(r'VHDL_ISLAND_ELAB: (\S+) .*?islands=(\d+) '
                       r'fused_procs=(\d+)/(\d+)', line)
         if m and mine(m.group(1)):

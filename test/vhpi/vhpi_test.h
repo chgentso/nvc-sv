@@ -74,6 +74,8 @@ void vhpi34_startup(void);
 void vhpi36_startup(void);
 void vhpi37_startup(void);
 void vhpi_rorder1_startup(void);
+// The late-observer probe, for every test named vhpi_probe*
+void vhpi_probe_startup(void);
 void vhpi35_startup(void);
 void issue744_startup(void);
 void issue762_startup(void);

@@ -174,6 +174,11 @@ typedef struct {
    unsigned char  buf[32];
 } rt_deferred_t;
 
+typedef struct {
+   uint32_t esz;    // Size of one element in bytes
+   uint64_t fill;   // The initial value of every element
+} sig_fill_t;
+
 typedef struct _rt_model {
    tree_t             top;
    hash_t            *scopes;
@@ -194,6 +199,7 @@ typedef struct _rt_model {
    bool               sva_flush;
    bool               finished;
    bool               blocking_update;
+   bool               procq_is_current;
    bool               psl_cover_assert;
    bool               has_verilog;
    bool               has_level_trigger;
@@ -214,6 +220,7 @@ typedef struct _rt_model {
    rt_deferred_t     *deferred;
    rt_island_mgr_t   *islands;
    rt_svsim_mgr_t    *svsim;
+   hash_t            *sig_fills;   // Large signals: see model_signal_init_fill
    bool               has_fused;
    heap_t            *eventq_heap;
    ihash_t           *res_memo;
@@ -1073,6 +1080,11 @@ void model_free(rt_model_t *m)
    rt_svsim_mgr_free(m->svsim);
    m->svsim = NULL;
 
+   if (m->sig_fills != NULL) {
+      hash_free(m->sig_fills);
+      m->sig_fills = NULL;
+   }
+
    if (m->root != NULL)
       cleanup_scope(m, m->root);
 
@@ -1333,6 +1345,11 @@ const void *signal_value(rt_signal_t *s)
 
 const void *signal_last_value(rt_signal_t *s)
 {
+   if (unlikely(s->shared.flags & SIG_F_ISLAND)) {
+      rt_model_t *m = get_model_or_null();
+      if (m != NULL)
+         rt_island_mem_unrelease(m, s);
+   }
    return s->shared.data + s->shared.size;
 }
 
@@ -4640,7 +4657,9 @@ static void procq_do(rt_model_t *m, rt_wakeable_t *obj, defer_fn_t fn,
    }
    else {
       deferq_do(&m->procq, fn, arg);
-      m->quiet.next_is_delta |= m->blocking_update;
+      // A process woken by a blocking update runs in the next delta cycle,
+      // except while the islands evaluate before the processes of this one
+      m->quiet.next_is_delta |= m->blocking_update & !m->procq_is_current;
    }
 
    set_pending(obj);
@@ -5499,7 +5518,7 @@ static void fire_init_events(rt_model_t *m)
    // A net driven to 0 or 1 when the simulation starts has an event so
    // processes waiting for it run in the next delta cycle whatever order
    // they were started in.  A net which is still z has not changed from
-   // its initial value.
+   // its initial value, nor has a two-state variable which is still zero.
 
    for (int i = 0; i < m->init_events.count; i++) {
       const init_event_t *ev = &(m->init_events.items[i]);
@@ -5511,8 +5530,17 @@ static void fire_init_events(rt_model_t *m)
             continue;
 
          bool known = false;
-         if (s->shared.flags & SIG_F_PACKED2)
-            known = s->bit_width > 0;
+         if (s->shared.flags & SIG_F_PACKED2) {
+            const uint32_t w = s->bit_width;
+            const int nwords = (w + 63) / 64;
+            const uint64_t *abits = (const uint64_t *)s->shared.data;
+            for (int j = 0; j < nwords && !known; j++) {
+               const uint64_t mask = (j == nwords - 1 && (w & 63))
+                  ? ((UINT64_C(1) << (w & 63)) - 1) : ~UINT64_C(0);
+               if (abits[j] & mask)
+                  known = true;
+            }
+         }
          else {
             const uint32_t w = s->bit_width;
             const int nwords = (w + 63) / 64;
@@ -5542,8 +5570,14 @@ static void fire_init_events(rt_model_t *m)
 
          const unsigned char *eff = nexus_effective(n);
          bool known = false;
-         for (int j = 0; j < n->size * n->width; j++)
-            known |= (eff[j] & 2) == 0;   // Neither x nor z
+         if (ev->signal->shared.flags & SIG_F_TWO_STATE) {
+            for (int j = 0; j < n->size * n->width; j++)
+               known |= (eff[j] & 3) == 1;   // Not the initial zero
+         }
+         else {
+            for (int j = 0; j < n->size * n->width; j++)
+               known |= (eff[j] & 2) == 0;   // Neither x nor z
+         }
 
          if (known) {
             notify_event(m, n);
@@ -5799,6 +5833,9 @@ static void model_cycle_body(rt_model_t *m)
    run_callbacks(m, START_OF_PROCESSES);
 
    if (unlikely(m->islands != NULL)) {
+      // Processes woken here run in this delta cycle, as when the
+      // continuous assignments the islands replace update their nets
+      m->procq_is_current = true;
       rt_island_promote_deferred(m->islands);
       if (unlikely(m->has_verilog) && rt_island_has_sv_dirty(m->islands)) {
          for (unsigned pass = 0; pass < 16; pass++) {
@@ -5817,9 +5854,10 @@ static void model_cycle_body(rt_model_t *m)
             if (!rt_island_has_sv_dirty(m->islands))
                break;
          }
-         if (unlikely(m->force_stop))
-            return;
       }
+      m->procq_is_current = false;
+      if (unlikely(m->force_stop))
+         return;
    }
 
    if (unlikely(m->svsim != NULL)) {
@@ -8990,7 +9028,31 @@ sig_shared_t *x_init_signal(int64_t count, uint32_t size, jit_scalar_t value,
       memcpy(driving, value.pointer, s->shared.size);
    }
 
+   if (scalar && datasz >= rt_island_mem_release_min() && size <= 8) {
+      // The initial value of a large signal that an island may own: the
+      // island gives the kernel copy back and refills it from this
+      sig_fill_t *f = static_alloc(m, sizeof(sig_fill_t));
+      f->esz = size;
+      f->fill = 0;
+      memcpy(&f->fill, s->shared.data, size);
+      if (m->sig_fills == NULL)
+         m->sig_fills = hash_new(16);
+      hash_put(m->sig_fills, s, f);
+   }
+
    return &(s->shared);
+}
+
+bool model_signal_init_fill(rt_model_t *m, const rt_signal_t *s,
+                            uint32_t *esz, uint64_t *fill)
+{
+   const sig_fill_t *f = m->sig_fills != NULL
+      ? hash_get(m->sig_fills, s) : NULL;
+   if (f == NULL)
+      return false;
+   *esz = f->esz;
+   *fill = f->fill;
+   return true;
 }
 
 void x_drive_signal(sig_shared_t *ss, uint32_t offset, int32_t count)
@@ -11199,6 +11261,23 @@ void watch_set_inline_edge(rt_watch_t *w, bool enable)
       w->inline_edge = enable;
 }
 
+void rt_model_add_init_event(rt_model_t *m, rt_signal_t *s, uint32_t offset,
+                             uint32_t count)
+{
+   // As x_put_driver for a continuous assignment an island evaluates
+   // before time zero
+   if (!(s->shared.flags & SIG_F_INIT_EVENT) || m->now != 0
+       || m->iteration > 0)
+      return;
+   for (int i = 0; i < m->init_events.count; i++) {
+      const init_event_t *ev = &(m->init_events.items[i]);
+      if (ev->signal == s && ev->offset == offset && ev->count == count)
+         return;
+   }
+   const init_event_t ev = { s, offset, count };
+   APUSH(m->init_events, ev);
+}
+
 bool rt_model_has_init_event(const rt_model_t *m, const rt_signal_t *s)
 {
    if (m == NULL || s == NULL)
@@ -11223,12 +11302,12 @@ void *x_sv_island_begin(struct _ffi_closure *closure, uint32_t state_bytes,
 }
 
 void x_sv_island_set_reset_comb(void *handle, struct _ffi_closure *closure,
-                                bool skip_reset)
+                                uint32_t flags)
 {
    ffi_closure_t *c = (ffi_closure_t *)closure;
    jit_handle_t rh = c != NULL ? c->handle : JIT_HANDLE_INVALID;
    void *rctx = (c != NULL && c->nargs > 0) ? c->args[0].pointer : NULL;
-   rt_island_set_reset_comb(handle, rh, rctx, skip_reset);
+   rt_island_set_reset_comb(handle, rh, rctx, flags);
 }
 
 void x_sv_island_set_sparse(void *handle, uint32_t sparse_log_off,

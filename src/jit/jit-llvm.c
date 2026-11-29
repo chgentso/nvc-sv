@@ -4262,6 +4262,108 @@ static bool jit_is_island_func(const jit_func_t *f)
       || strstr(name, ".$svsim_") != NULL;
 }
 
+static llvm_opt_level_t jit_llvm_base_olevel(const jit_func_t *f, bool *huge)
+{
+   // Huge generated processes (e.g. large register decoders) trigger
+   // superlinear register allocation / scheduling at LLVMCodeGenLevelDefault,
+   // blocking the background JIT worker queue for tens of seconds.
+   *huge = f->nirs > 32768;
+   return (!*huge && jit_is_island_func(f)) ? LLVM_O2 : LLVM_O0;
+}
+
+// Load an object from the code cache and install it as the function's entry
+// point; takes ownership of the object and of the relocation array
+static void jit_llvm_install_cached(llvm_jit_state_t *state, jit_func_t *f,
+                                    void *obj, size_t size, void **relocs,
+                                    unsigned nrelocs, uint64_t start_us,
+                                    const char *note)
+{
+   if (jit_is_shutdown(f->jit)) {
+      free(obj);
+      free(relocs);
+      return;
+   }
+
+   const size_t hint = size + MAX(8192, size / 4);
+   code_blob_t *blob = code_blob_new(state->code, f->name, hint);
+   if (blob == NULL) {
+      free(obj);
+      free(relocs);
+      return;
+   }
+
+   blob->func = f;
+   f->relocs  = relocs;
+   f->nrelocs = nrelocs;
+
+   const uint8_t *base = blob->wptr;
+   const void *entry_addr = blob->wptr;
+
+   code_load_object(blob, obj, size);
+   if (USE_ELF_RELOCS) {
+      free(relocs);
+      f->relocs  = NULL;
+      f->nrelocs = 0;
+   }
+
+   const size_t loaded = blob->wptr - base;
+   code_blob_finalise(blob, &(f->entry));
+
+   free(obj);
+
+   if (opt_get_int(OPT_JIT_LOG)) {
+      const uint64_t end_us = get_timestamp_us();
+      debugf("%s at %p [%zu bytes in %"PRIi64" us] %s",
+             f->name ? istr(f->name) : "(anon)",
+             entry_addr, loaded, end_us - start_us, note);
+   }
+}
+
+// Install the function from the code cache if it is there, without compiling
+static bool jit_llvm_cached(jit_t *j, jit_handle_t handle, void *context)
+{
+   llvm_jit_state_t *state = context;
+
+   if (jit_is_shutdown(j) || !jit_cache_enabled(state->cache))
+      return false;
+
+   jit_func_t *f = jit_get_func(j, handle);
+
+   const uint64_t start_us = get_timestamp_us();
+
+   bool huge;
+   const llvm_opt_level_t base_olevel = jit_llvm_base_olevel(f, &huge);
+
+   jit_cache_key_t key;
+   void **relocs = NULL;
+   unsigned nrelocs = 0;
+   jit_cache_prepare(state->cache, f, huge, (uint8_t)base_olevel, &key,
+                     &relocs, &nrelocs, NULL);
+
+   void *obj = NULL;
+   size_t size = 0;
+   if (!jit_cache_lookup(state->cache, &key, &obj, &size)) {
+      free(relocs);
+      return false;
+   }
+
+   jit_llvm_install_cached(state, f, obj, size, relocs, nrelocs, start_us,
+                           "[cache hit] [was hot]");
+   return load_acquire(&f->entry) != jit_interp;
+}
+
+static bool jit_llvm_was_hot(jit_t *j, jit_handle_t handle, void *context)
+{
+   llvm_jit_state_t *state = context;
+   return jit_cache_was_hot(state->cache, jit_get_func(j, handle));
+}
+
+static void jit_llvm_mark_hot(jit_t *j, jit_handle_t handle, void *context)
+{
+   llvm_jit_state_t *state = context;
+   jit_cache_mark_hot(state->cache, jit_get_func(j, handle));
+}
+
 static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
 {
    if (jit_is_shutdown(j))
@@ -4279,13 +4381,9 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
 
    const uint64_t start_us = get_timestamp_us();
 
-   // Huge generated processes (e.g. large register decoders) trigger
-   // superlinear register allocation / scheduling at LLVMCodeGenLevelDefault,
-   // blocking the background JIT worker queue for tens of seconds.
-   const bool huge = f->nirs > 32768;
+   bool huge;
+   const llvm_opt_level_t base_olevel = jit_llvm_base_olevel(f, &huge);
    const bool is_island = jit_is_island_func(f);
-   const llvm_opt_level_t base_olevel =
-      (!huge && is_island) ? LLVM_O2 : LLVM_O0;
 
    const bool cache_on = jit_cache_enabled(state->cache);
 
@@ -4312,45 +4410,8 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
       if (jit_cache_lookup_or_claim(state->cache, &key, f->jit, &cached_obj,
                                     &cached_sz, &claimed)) {
          free(slot_map);
-         if (jit_is_shutdown(f->jit)) {
-            free(cached_obj);
-            free(relocs);
-            return;
-         }
-
-         const size_t hint = cached_sz + MAX(8192, cached_sz / 4);
-         code_blob_t *blob = code_blob_new(state->code, f->name, hint);
-         if (blob == NULL) {
-            free(cached_obj);
-            free(relocs);
-            return;
-         }
-
-         blob->func = f;
-         f->relocs  = relocs;
-         f->nrelocs = nrelocs;
-
-         const uint8_t *base = blob->wptr;
-         const void *entry_addr = blob->wptr;
-
-         code_load_object(blob, cached_obj, cached_sz);
-         if (USE_ELF_RELOCS) {
-            free(relocs);
-            f->relocs  = NULL;
-            f->nrelocs = 0;
-         }
-
-         const size_t size = blob->wptr - base;
-         code_blob_finalise(blob, &(f->entry));
-
-         free(cached_obj);
-
-         if (opt_get_int(OPT_JIT_LOG)) {
-            const uint64_t end_us = get_timestamp_us();
-            debugf("%s at %p [%zu bytes in %"PRIi64" us] [cache hit]",
-                   f->name ? istr(f->name) : "(anon)",
-                   entry_addr, size, end_us - start_us);
-         }
+         jit_llvm_install_cached(state, f, cached_obj, cached_sz, relocs,
+                                 nrelocs, start_us, "[cache hit]");
          return;
       }
 
@@ -4519,9 +4580,12 @@ static void jit_llvm_cleanup(void *context)
 }
 
 static const jit_plugin_t jit_llvm = {
-   .init    = jit_llvm_init,
-   .cgen    = jit_llvm_cgen,
-   .cleanup = jit_llvm_cleanup
+   .init     = jit_llvm_init,
+   .cgen     = jit_llvm_cgen,
+   .cleanup  = jit_llvm_cleanup,
+   .cached   = jit_llvm_cached,
+   .was_hot  = jit_llvm_was_hot,
+   .mark_hot = jit_llvm_mark_hot,
 };
 
 void jit_register_llvm_plugin(jit_t *j)

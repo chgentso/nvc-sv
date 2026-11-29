@@ -1,0 +1,1056 @@
+#
+#  Copyright (C) 2026  Nick Gasson
+#
+#  This program is free software: you can redistribute it and/or modify
+#  it under the terms of the GNU General Public License as published by
+#  the Free Software Foundation, either version 3 of the License, or
+#  (at your option) any later version.
+#
+#  This program is distributed in the hope that it will be useful,
+#  but WITHOUT ANY WARRANTY; without even the implied warranty of
+#  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+#  GNU General Public License for more details.
+#
+#  You should have received a copy of the GNU General Public License
+#  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+#
+
+"""Seed + profile -> SV IR, legal and race free by construction (tier S1).
+
+Content: continuous assignments, always_comb, always @*, always_ff and
+plain always flip-flops on both edges with sync or async reset (or none),
+blocking and non-blocking assignments, if / case / casez (with unique,
+unique0, priority), logic and bit vectors of 1-130 bits, signed and
+unsigned, arithmetic incl. * / % (x on division by zero), shifts (logical
+and arithmetic), reductions, concatenation and replication, constant,
+dynamic and indexed part selects (in and out of range), ?: with x
+conditions, casts, packed structs, unpacked memories with read and write
+ports, generate for / if, hierarchy up to three levels, a second clock, a
+gated clock and a divided clock, x/z on inputs.
+
+Timing grid (ns, see FORMAT.md "SV timing"): clk edges at times = 0 mod 10,
+clk2 / gated / divided clock edges at 5 mod 10, input offsets and reset
+edges at 2,3,4,6,7,8 mod 10, sampler and final dump at 9 mod 10.  No two
+kinds of event share a time step except where the LRM orders them (NBA
+inputs at clock edges, clocks of one source), which is what makes the
+designs race free; svir.check() verifies the per-signal facts.
+"""
+
+from . import svir
+from .svir import (SvT, SvField, SvStruct, SvMem, SRef, SConst, SGVar, SBsel,
+                   SIdx,
+                   SPsel, SIpsel, SFsel, SMsel, SCat, SRep, SUn, SBin, SCond,
+                   SCast, SAsg, SIf, SItem, SCase, SLocal, SSignal, SPort,
+                   SAssign, SComb, SReset, SFF, SPMap, SInst, SGenFor,
+                   SLParam, SGenIf, SMonitor, SModule, SDesign, SClock,
+                   STbReset, SInput, STb, SvCase, bin_type, as_vec)
+from .ir import Observe
+from .prng import Rng
+
+GEN_VERSION = 1
+MAX_W = 130
+PERIOD = 20
+
+PROFILES = {
+    "default": dict(n_in=(1, 4), n_out=(1, 3), n_reg=(2, 6), n_comb=(3, 7),
+                    depth=3, wide=10, children=(0, 2), hier=2, xz=30),
+    "comb": dict(n_in=(2, 4), n_out=(1, 3), n_reg=(1, 3), n_comb=(6, 12),
+                 depth=4, wide=8, children=(0, 1), hier=1, xz=30),
+    "ff": dict(n_in=(1, 3), n_out=(1, 3), n_reg=(5, 10), n_comb=(1, 4),
+               depth=3, wide=8, children=(0, 1), hier=1, xz=30),
+    "wide": dict(n_in=(1, 3), n_out=(1, 3), n_reg=(2, 5), n_comb=(2, 5),
+                 depth=3, wide=60, children=(0, 1), hier=1, xz=30),
+    "hier": dict(n_in=(1, 3), n_out=(1, 2), n_reg=(1, 3), n_comb=(1, 4),
+                 depth=2, wide=8, children=(1, 2), hier=3, xz=30),
+    "xheavy": dict(n_in=(2, 4), n_out=(1, 3), n_reg=(2, 5), n_comb=(3, 6),
+                   depth=3, wide=10, children=(0, 1), hier=1, xz=80),
+    "ram": dict(n_in=(2, 4), n_out=(1, 3), n_reg=(1, 4), n_comb=(2, 5),
+                depth=3, wide=8, children=(0, 1), hier=1, xz=30, rams=(1, 3)),
+    "multiclk": dict(n_in=(1, 4), n_out=(1, 3), n_reg=(3, 8), n_comb=(2, 6),
+                     depth=3, wide=8, children=(0, 2), hier=2, xz=30,
+                     clocks=True),
+    "tiny": dict(n_in=(1, 2), n_out=(1, 1), n_reg=(1, 2), n_comb=(1, 2),
+                 depth=2, wide=5, children=(0, 0), hier=0, xz=30),
+}
+
+PROFILE_WEIGHTS = [("default", 30), ("comb", 10), ("ff", 10), ("wide", 8),
+                   ("hier", 10), ("xheavy", 8), ("ram", 10), ("multiclk", 8),
+                   ("tiny", 6)]
+
+IDX = SvT(32, True, True)       # type of constant indexes (int)
+
+
+def idxc(n):
+    return SIdx(IDX, n)
+
+
+def clog2(n):
+    k = 0
+    while (1 << k) < n:
+        k += 1
+    return k
+
+
+def is_pow2(n):
+    return n > 0 and n & (n - 1) == 0
+
+
+class _Mod:
+    def __init__(self, name, depth):
+        self.name = name
+        self.depth = depth
+        self.ports = []
+        self.typedefs = []
+        self.lparams = []
+        self.signals = {}       # name -> SSignal (ports included)
+        self.order = []         # declaration order of non-port signals
+        self.items = []
+        self.counters = {}
+        self.clocks = []        # clock names usable by flip-flops
+        self.reset = None       # (name, level)
+
+    def fresh(self, prefix):
+        k = self.counters.get(prefix, 0)
+        self.counters[prefix] = k + 1
+        return "%s%d" % (prefix, k)
+
+
+class SvGen:
+    def __init__(self, seed, profile=None, observers=None):
+        self.seed = seed
+        self.rng = Rng(seed)
+        top = self.rng.fork("profile")
+        self.profile = profile or top.weighted(PROFILE_WEIGHTS)
+        if self.profile not in PROFILES:
+            raise ValueError("unknown profile %r" % self.profile)
+        self.p = PROFILES[self.profile]
+        sw = self.rng.fork("swarm")
+        self.clean = self.profile != "xheavy" and sw.chance(30)
+        self.sw = {
+            "mul": sw.chance(50), "div": sw.chance(40), "shift": sw.chance(60),
+            "reduce": sw.chance(50), "cat": sw.chance(70), "cond": sw.chance(60),
+            "case": sw.chance(60), "casez": sw.chance(40), "qual": sw.chance(30),
+            "signed": sw.chance(70), "bit": sw.chance(35), "cast": sw.chance(40),
+            "dynidx": sw.chance(60), "ipsel": sw.chance(60),
+            "struct": sw.chance(40), "star": sw.chance(50),
+            "nba_comb": sw.chance(20), "plain_ff": sw.chance(30),
+            "negedge": sw.chance(30), "locals": sw.chance(40),
+            "genfor": sw.chance(35), "genif": sw.chance(25),
+            "partial": sw.chance(50), "ram": sw.chance(25) or "rams" in self.p,
+            "xconst": (not self.clean) and sw.chance(30),
+            "oor": (not self.clean) and sw.chance(60),
+        }
+        multi = self.p.get("clocks") or sw.chance(25)
+        self.clk2 = multi
+        self.gclk = multi and sw.chance(60)
+        self.cdiv = multi and sw.chance(60)
+        if self.clean or sw.chance(75):
+            self.reset = ("rst", sw.choice(["1", "1", "0"]),
+                          sw.choice(["sync", "async", "mixed"]))
+        else:
+            self.reset = None
+        obs = self.rng.fork("observe")
+        self.observers = observers or obs.weighted([("full", 70),
+                                                    ("sparse", 30)])
+        if self.observers not in ("full", "sparse"):
+            raise ValueError("observers must be full or sparse")
+        full = self.observers == "full"
+        self.observe = Observe(vcd=full and obs.chance(85), monitors=full,
+                               sampler=True, final=True)
+        self.rank = 0
+        self.n_mod = 0
+        self.modules = []
+        self.features = set()
+        self.in_modes = {}
+
+    # ---------------------------------------------------------- facts
+
+    def next_rank(self):
+        self.rank += 1
+        return self.rank
+
+    def width(self, rng=None):
+        rng = rng or self.rng
+        if rng.chance(self.p["wide"]):
+            self.features.add("wide")
+            return rng.range(65, MAX_W)
+        lo, hi = rng.weighted([((1, 8), 45), ((9, 32), 35), ((33, 64), 20)])
+        return rng.range(lo, hi)
+
+    def vtype(self, w=None):
+        rng = self.rng
+        w = w or self.width()
+        signed = self.sw["signed"] and rng.chance(35)
+        bit = self.sw["bit"] and rng.chance(25)
+        scalar = w == 1 and rng.chance(50)
+        return SvT(w, signed, bit, scalar)
+
+    def add_sig(self, m, name, t, kind, rank, quiet, times, net=False,
+                init=None, port=None):
+        s = SSignal(name, t, net, init, kind, rank, quiet,
+                    sorted(set(times)))
+        m.signals[name] = s
+        if port is None:
+            m.order.append(name)
+        return s
+
+    def facts(self, m, names):
+        """(max rank, all quiet, union of times) of a set of names."""
+        rk, q, ts = 0, True, set()
+        for n in names:
+            s = m.signals.get(n)
+            if s is None:
+                continue
+            if s.kind not in ("reg", "mem", "clk", "gen"):
+                rk = max(rk, s.rank)
+            q = q and s.quiet
+            ts |= set(s.times)
+        return rk, q, ts
+
+    # ----------------------------------------------------- expressions
+
+    def pool(self, m, quiet=False, nodv=False, upto=None):
+        """Readable data names: (name, type).  quiet: only names without
+        an event at time 0; nodv: no names that change at the clk2 edge;
+        upto: only combinational names of a lower rank."""
+        out = []
+        for n, s in m.signals.items():
+            if s.kind in ("clk", "gen", "mem") or n == "rst":
+                continue
+            if quiet and not s.quiet:
+                continue
+            if nodv and "c2p" in s.times:
+                continue
+            if upto is not None and s.kind not in ("reg",) and \
+               s.rank >= upto:
+                continue
+            out.append((n, s.t))
+        return out
+
+    def mems(self, m, quiet=False, nodv=False):
+        return [(n, s.t) for n, s in m.signals.items() if s.kind == "mem"
+                and not (nodv and "c2p" in s.times)]
+
+    def const(self, t, xz=None):
+        rng = self.rng
+        xz = self.sw["xconst"] if xz is None else xz
+        if xz and not t.bit and rng.chance(8):
+            self.features.add("xconst")
+            return SConst(t, rng.bits(t.w, "01xz" if rng.chance(50)
+                                      else "01x"))
+        k = rng.below(10)
+        if k == 0:
+            v = "0" * t.w
+        elif k == 1:
+            v = "1" * t.w
+        elif k == 2 and t.w > 1:
+            v = "0" * (t.w - 1) + "1"
+        else:
+            v = rng.bits(t.w)
+        return SConst(t, v)
+
+    def ref(self, n, t):
+        return SRef(as_vec(t), n)
+
+    def narrow(self, pl, k, lo=0, hi=None):
+        """An expression of exactly k bits (unsigned) from the pool, used
+        as a dynamic index.  Without a usable name: a constant, in
+        [lo, hi] when hi is given (an index constant must be in range)."""
+        rng = self.rng
+        cands = [(n, t) for n, t in pl if svir.width(t) >= k]
+        if cands and rng.chance(85):
+            n, t = rng.choice(cands)
+            w = svir.width(t)
+            r = self.ref(n, t)
+            if (w == k and not as_vec(t).signed) or as_vec(t).scalar:
+                return r
+            lo = rng.range(0, w - k)
+            return SPsel(SvT(k, False, as_vec(t).bit), r, lo + k - 1, lo)
+        if hi is not None:
+            return idxc(rng.range(lo, hi))
+        return self.const(SvT(k, False, False), xz=False)
+
+    def leaf(self, m, pl, mems, gvar=None):
+        rng = self.rng
+        opts = []
+        if pl:
+            opts += [("ref", 40), ("bsel", 12), ("psel", 12)]
+            if self.sw["ipsel"]:
+                opts.append(("ipsel", 10))
+            if any(isinstance(t, SvStruct) for _, t in pl):
+                opts.append(("fsel", 15))
+        if mems:
+            opts.append(("msel", 18))
+        opts.append(("const", 10 if opts else 1))
+        k = rng.weighted(opts)
+        if k == "const":
+            return self.const(self.vtype(rng.range(1, 16) if rng.chance(70)
+                                         else None))
+        if k == "msel":
+            n, t = rng.choice(mems)
+            return SMsel(t.elem, n, self.addr(pl, t.depth))
+        if k == "fsel":
+            n, t = rng.choice([x for x in pl if isinstance(x[1], SvStruct)])
+            f = rng.choice(t.fields)
+            return SFsel(f.t, self.ref(n, t), f.name)
+        n, t = rng.choice(pl)
+        r = self.ref(n, t)
+        vt = as_vec(t)
+        w = vt.w
+        if k == "ref" or w == 1:
+            return r
+        if k == "bsel":
+            return SBsel(SvT(1, False, vt.bit), r, self.index(pl, w))
+        if k == "psel":
+            hi = rng.range(0, w - 1)
+            lo = rng.range(0, hi)
+            return SPsel(SvT(hi - lo + 1, False, vt.bit), r, hi, lo)
+        # indexed part select
+        width = rng.range(1, w)
+        down = rng.chance(40)
+        if self.sw["dynidx"] and rng.chance(50):
+            if self.clean:
+                kk = clog2(w - width + 1)
+                if (1 << kk) - 1 + width > w:
+                    kk -= 1
+                if kk >= 1 and not down:
+                    self.features.add("ipsel-dyn")
+                    return SIpsel(SvT(width, False, vt.bit), r,
+                                  self.narrow(pl, kk, 0, w - width), width,
+                                  False)
+            elif self.sw["oor"]:
+                self.features.add("ipsel-oor")
+                return SIpsel(SvT(width, False, vt.bit), r,
+                              self.narrow(pl, rng.range(1, clog2(w) + 1),
+                                          width - 1 if down else 0,
+                                          w - 1 if down else w - width),
+                              width, down)
+        if down:
+            start = rng.range(width - 1, w - 1)
+        else:
+            start = rng.range(0, w - width)
+        return SIpsel(SvT(width, False, vt.bit), r, idxc(start), width, down)
+
+    def index(self, pl, w):
+        """Bit index into w bits: constant in range, or dynamic (out of
+        range possible unless the case is clean)."""
+        rng = self.rng
+        if self.sw["dynidx"] and rng.chance(40):
+            if self.clean:
+                if is_pow2(w):
+                    return self.narrow(pl, clog2(w), 0, w - 1)
+            else:
+                self.features.add("bsel-dyn")
+                return self.narrow(pl, max(1, clog2(w) + (1 if self.sw["oor"]
+                                                          else 0)), 0, w - 1)
+        return idxc(rng.range(0, w - 1))
+
+    def addr(self, pl, depth):
+        k = clog2(depth) or 1
+        if self.clean:
+            return self.narrow(pl, k, 0, depth - 1)
+        if self.sw["oor"] and self.rng.chance(30):
+            self.features.add("mem-oor")
+            k += 1
+        return self.narrow(pl, k, 0, depth - 1)
+
+    def expr(self, m, pl, mems, depth):
+        rng = self.rng
+        if depth <= 0 or rng.chance(25):
+            return self.leaf(m, pl, mems)
+        opts = [("bin", 40), ("un", 10)]
+        if self.sw["shift"]:
+            opts.append(("shift", 10))
+        if self.sw["cond"]:
+            opts.append(("cond", 12))
+        if self.sw["cat"]:
+            opts += [("cat", 10), ("rep", 3)]
+        if self.sw["cast"]:
+            opts.append(("cast", 6))
+        k = rng.weighted(opts)
+        d = depth - 1
+        if k == "un":
+            a = self.expr(m, pl, mems, d)
+            ops = [("~", 4), ("-", 2), ("!", 1)]
+            if self.sw["reduce"]:
+                ops += [("&", 1), ("|", 1), ("^", 2), ("~&", 1), ("~|", 1),
+                        ("~^", 1)]
+            op = rng.weighted(ops)
+            t = a.t if op in ("~", "-") else SvT(1, False, a.t.bit)
+            return SUn(t, op, a)
+        if k == "bin":
+            a = self.expr(m, pl, mems, d)
+            b = self.expr(m, pl, mems, d)
+            ops = [("+", 8), ("-", 6), ("&", 5), ("|", 5), ("^", 5),
+                   ("~^", 1), ("==", 2), ("!=", 2), ("<", 2), (">=", 2),
+                   ("<=", 1), (">", 1), ("===", 1), ("!==", 1), ("&&", 1),
+                   ("||", 1)]
+            if self.sw["mul"]:
+                ops.append(("*", 4))
+            if self.sw["div"]:
+                ops += [("/", 3), ("%", 2)]
+            op = rng.weighted(ops)
+            if op in ("/", "%"):
+                self.features.add("div")
+                if self.clean:
+                    one = SConst(SvT(1, False, b.t.bit), "1")
+                    b = SBin(bin_type("|", b.t, one.t), "|", b, one)
+            if op in ("*", "/", "%") and a.t.w + b.t.w > 200:
+                op = "+"
+            return SBin(bin_type(op, a.t, b.t), op, a, b)
+        if k == "shift":
+            a = self.expr(m, pl, mems, d)
+            op = rng.choice(["<<", ">>", "<<<", ">>>"])
+            if rng.chance(50):
+                n = self.const(SvT(rng.range(2, 8), False, False), xz=False)
+            else:
+                n = self.narrow(pl, rng.range(1, 7))
+            self.features.add("shift")
+            return SBin(bin_type(op, a.t, n.t), op, a, n)
+        if k == "cond":
+            c = self.expr(m, pl, mems, d)
+            a = self.expr(m, pl, mems, d)
+            b = self.expr(m, pl, mems, d)
+            return SCond(SvT(max(a.t.w, b.t.w), a.t.signed and b.t.signed,
+                             a.t.bit and b.t.bit), c, a, b)
+        if k == "cat":
+            parts = [self.expr(m, pl, mems, d) for _ in range(rng.range(2, 3))]
+            while sum(p.t.w for p in parts) > MAX_W and len(parts) > 1:
+                parts.pop()
+            if len(parts) == 1:
+                return parts[0]
+            return SCat(SvT(sum(p.t.w for p in parts), False,
+                            all(p.t.bit for p in parts)), parts)
+        if k == "rep":
+            a = self.expr(m, pl, mems, d)
+            n = rng.range(2, 4)
+            if n * a.t.w > MAX_W:
+                return a
+            return SRep(SvT(n * a.t.w, False, a.t.bit), n, a)
+        # cast
+        a = self.expr(m, pl, mems, d)
+        kind = rng.choice(["signed", "unsigned", "size"])
+        if kind == "size":
+            w = rng.range(1, MAX_W) if rng.chance(30) else \
+                max(1, a.t.w + rng.range(-4, 4))
+            return SCast(SvT(min(w, MAX_W), a.t.signed, a.t.bit), "size", a)
+        return SCast(SvT(a.t.w, kind == "signed", a.t.bit), kind, a)
+
+    def cond1(self, m, pl, mems, depth):
+        """A condition: mostly a comparison or a single bit."""
+        rng = self.rng
+        if rng.chance(50):
+            a = self.expr(m, pl, mems, depth)
+            b = self.expr(m, pl, mems, max(0, depth - 1))
+            op = rng.choice(["==", "!=", "<", ">", "<=", ">=", "===", "!=="])
+            return SBin(SvT(1, False, a.t.bit and b.t.bit), op, a, b)
+        return self.expr(m, pl, mems, depth)
+
+    # ------------------------------------------------------ statements
+
+    def partial_target(self, m, pl, n, t):
+        """A select of name n as an assignment target."""
+        rng = self.rng
+        r = self.ref(n, t)
+        vt = as_vec(t)
+        if isinstance(t, SvStruct) and rng.chance(60):
+            f = rng.choice(t.fields)
+            return SFsel(f.t, r, f.name)
+        if vt.w == 1 or not self.sw["partial"] or rng.chance(40):
+            return r
+        k = rng.choice(["bsel", "psel", "ipsel"])
+        if k == "bsel":
+            return SBsel(SvT(1, False, vt.bit), r, self.index(pl, vt.w))
+        if k == "psel":
+            hi = rng.range(0, vt.w - 1)
+            lo = rng.range(0, hi)
+            return SPsel(SvT(hi - lo + 1, False, vt.bit), r, hi, lo)
+        width = rng.range(1, vt.w)
+        if not self.clean and self.sw["oor"] and rng.chance(40):
+            self.features.add("write-oor")
+            return SIpsel(SvT(width, False, vt.bit), r,
+                          self.narrow(pl, clog2(vt.w) + 1, 0, vt.w - width),
+                          width, False)
+        start = rng.range(0, vt.w - width)
+        return SIpsel(SvT(width, False, vt.bit), r, idxc(start), width, False)
+
+    def body(self, m, pl, mems, targets, nba, depth, mem_tgts=()):
+        """Control statements writing some of the targets."""
+        rng = self.rng
+        out = []
+        for _ in range(rng.range(1, 3)):
+            k = rng.weighted([("asg", 30), ("if", 40)] +
+                             ([("case", 30)] if self.sw["case"] else []))
+            if k == "asg":
+                out.append(self.asg(m, pl, mems, targets, nba, mem_tgts))
+            elif k == "if":
+                c = self.cond1(m, pl, mems, 2)
+                th = [self.asg(m, pl, mems, targets, nba, mem_tgts)
+                      for _ in range(rng.range(1, 2))]
+                if depth > 0 and rng.chance(30):
+                    th += self.body(m, pl, mems, targets, nba, depth - 1,
+                                    mem_tgts)
+                el = None
+                if rng.chance(60):
+                    el = [self.asg(m, pl, mems, targets, nba, mem_tgts)
+                          for _ in range(rng.range(1, 2))]
+                out.append(SIf(c, th, el))
+            else:
+                out.append(self.case(m, pl, mems, targets, nba, depth,
+                                     mem_tgts))
+        return out
+
+    def case(self, m, pl, mems, targets, nba, depth, mem_tgts):
+        rng = self.rng
+        sel = self.narrow(pl, rng.range(1, 4)) if rng.chance(60) else \
+            self.expr(m, pl, mems, 1)
+        if sel.t.w > 6:
+            sel = SPsel(SvT(4, False, sel.t.bit), sel, 3, 0) \
+                if isinstance(sel, SRef) else self.narrow(pl, 3)
+        w = sel.t.w
+        kind = "casez" if self.sw["casez"] and rng.chance(50) else "case"
+        qual = rng.choice(["unique", "unique0", "priority"]) \
+            if self.sw["qual"] and rng.chance(50) else ""
+        alpha = "01?" if kind == "casez" else "01"
+        if not self.clean and kind == "case" and rng.chance(15):
+            alpha = "01x"
+        items, seen = [], set()
+        for _ in range(rng.range(1, min(5, 1 << w))):
+            labs = []
+            for _ in range(rng.range(1, 2)):
+                lab = rng.bits(w, alpha)
+                if lab not in seen:
+                    seen.add(lab)
+                    labs.append(lab)
+            if labs:
+                items.append(SItem(labs, [self.asg(m, pl, mems, targets, nba,
+                                                   mem_tgts)]))
+        if kind == "casez" or qual or "x" in alpha:
+            self.features.add("case-" + (qual or kind))
+        dflt = None
+        if rng.chance(60):
+            dflt = [self.asg(m, pl, mems, targets, nba, mem_tgts)]
+        return SCase(kind, qual, sel, items, dflt)
+
+    def asg(self, m, pl, mems, targets, nba, mem_tgts=()):
+        rng = self.rng
+        if mem_tgts and rng.chance(40):
+            n, t = rng.choice(mem_tgts)
+            return SAsg(SMsel(t.elem, n, self.addr(pl, t.depth)),
+                        self.expr(m, pl, mems, 2), True)
+        n, t = rng.choice(targets)
+        tg = self.partial_target(m, pl, n, t)
+        return SAsg(tg, self.expr(m, pl, mems, self.p["depth"]), nba)
+
+    def locals_(self, m, pl, mems, blk):
+        """Block-local temporaries assigned first (blocking)."""
+        if not self.sw["locals"] or not self.rng.chance(50):
+            return [], [], pl
+        locs, stmts = [], []
+        pl2 = list(pl)
+        for _ in range(self.rng.range(1, 2)):
+            name = m.fresh("v")
+            t = self.vtype()
+            e = self.expr(m, pl2, mems, self.p["depth"])
+            locs.append(SLocal(name, t))
+            stmts.append(SAsg(SRef(t, name), e, False))
+            pl2.append((name, t))
+        self.features.add("locals")
+        return locs, stmts, pl2
+
+    # ----------------------------------------------------------- items
+
+    def new_comb(self, m, star):
+        """always_comb or always @* writing 1-2 new signals."""
+        rng = self.rng
+        pl = self.pool(m, quiet=star)
+        mems = self.mems(m) if not star else self.mems(m, quiet=True)
+        if not pl:
+            return
+        label = m.fresh("p")
+        locs, pre, pl2 = self.locals_(m, pl, mems, label)
+        rd = set()
+        targets = []
+        for _ in range(rng.range(1, 2)):
+            t = self.struct_type(m) if self.sw["struct"] and rng.chance(25) \
+                else self.vtype()
+            targets.append((m.fresh("s"), t))
+        nba = star and self.sw["nba_comb"] and rng.chance(50)
+        defaults = [SAsg(SRef(as_vec(t), n),
+                         self.expr(m, pl2, mems, self.p["depth"]), nba)
+                    for n, t in targets]
+        body = self.body(m, pl2, mems, targets, nba, 1)
+        item = SComb(label, star, locs, pre + defaults + body)
+        rd = svir.item_rw(item)[0]
+        rk, q, ts = self.facts(m, rd)
+        r = self.next_rank()
+        for n, t in targets:
+            self.add_sig(m, n, t, "star" if star else "comb", r,
+                         star, ts)
+        m.items.append(item)
+        self.features.add("star" if star else "always_comb")
+        if nba:
+            self.features.add("nba-comb")
+
+    def new_assign(self, m):
+        rng = self.rng
+        pl = self.pool(m)
+        if not pl:
+            return
+        t = self.struct_type(m) if self.sw["struct"] and rng.chance(15) \
+            else self.vtype()
+        n = m.fresh("s")
+        e = self.expr(m, pl, self.mems(m), self.p["depth"])
+        item = SAssign(m.fresh("a"), SRef(as_vec(t), n), e)
+        rk, q, ts = self.facts(m, svir.item_rw(item)[0])
+        self.add_sig(m, n, t, "comb", self.next_rank(), False, ts)
+        m.items.append(item)
+
+    def struct_type(self, m):
+        if m.typedefs and self.rng.chance(50):
+            return self.rng.choice(m.typedefs)
+        fields = []
+        for _ in range(self.rng.range(2, 4)):
+            ft = self.vtype(self.rng.range(1, 24))
+            ft = SvT(ft.w, ft.signed, ft.bit, False)
+            fields.append(SvField(m.fresh("f"), ft))
+        st = SvStruct(m.fresh("st") + "_t", fields)
+        m.typedefs.append(st)
+        self.features.add("struct")
+        return st
+
+    def new_genfor(self, m):
+        rng = self.rng
+        pl = [(n, t) for n, t in self.pool(m) if svir.width(t) >= 2]
+        if not pl:
+            return
+        n = rng.range(2, 16)
+        srcs = [(x, t) for x, t in pl if svir.width(t) >= n]
+        if not srcs:
+            return
+        name = m.fresh("s")
+        var = m.fresh("g")
+        t = SvT(n, False, False)
+        sub = []
+        reads = set()
+
+        def bit():
+            x, xt = rng.choice(srcs)
+            w = svir.width(xt)
+            if rng.chance(50):
+                g = SGVar(IDX, var, 1, rng.range(0, w - n))
+            else:
+                g = SGVar(IDX, var, -1, rng.range(n - 1, w - 1))
+            reads.add(x)
+            return SBsel(SvT(1, False, as_vec(xt).bit), self.ref(x, xt), g)
+
+        a = bit()
+        if rng.chance(70):
+            b = bit()
+            op = rng.choice(["&", "|", "^"])
+            a = SBin(bin_type(op, a.t, b.t), op, a, b)
+        if rng.chance(30):
+            c = self.leaf(m, pl, [])
+            reads |= svir.expr_reads(c)
+            red = SUn(SvT(1, False, c.t.bit), "^", c)
+            a = SBin(bin_type("^", a.t, red.t), "^", a, red)
+        sub.append(SAssign(m.fresh("a"),
+                           SBsel(SvT(1, False, False), SRef(t, name),
+                                 SGVar(IDX, var, 1, 0)), a))
+        rk, q, ts = self.facts(m, reads)
+        self.add_sig(m, name, t, "comb", self.next_rank(), False, ts,
+                     net=True)
+        m.items.append(SGenFor(m.fresh("gf"), var, n, sub))
+        self.features.add("genfor")
+
+    def new_genif(self, m):
+        rng = self.rng
+        pl = self.pool(m)
+        if not pl:
+            return
+        lp = SLParam("lp%d" % len(m.lparams), rng.range(0, 9))
+        m.lparams.append(lp)
+        t = self.vtype()
+        n = m.fresh("s")
+        arms = []
+        for _ in range(2):
+            e = self.expr(m, pl, self.mems(m), self.p["depth"])
+            arms.append([SAssign(m.fresh("a"), SRef(t, n), e)])
+        item = SGenIf(m.fresh("gi"), lp.name, rng.choice(["<", ">", "==",
+                                                          "!="]),
+                      rng.range(0, 9), arms[0], arms[1])
+        reads = set()
+        for arm in arms:
+            reads |= svir.item_rw(arm[0])[0]
+        rk, q, ts = self.facts(m, reads)
+        self.add_sig(m, n, t, "comb", self.next_rank(), False, ts)
+        m.items.append(item)
+        self.features.add("genif")
+
+    def plan_regs(self, m, n):
+        """Declare n registers with a clock domain each; returns groups
+        [(clock, edge, [(name, type)])]."""
+        rng = self.rng
+        groups = []
+        left = n
+        while left > 0:
+            k = min(left, rng.range(1, 3))
+            left -= k
+            clock = rng.choice(m.clocks)
+            edge = "pos"
+            if clock in ("clk", "clk2") and self.sw["negedge"] and \
+               rng.chance(30):
+                edge = "neg"
+            regs = []
+            for _ in range(k):
+                t = self.struct_type(m) if self.sw["struct"] and \
+                    rng.chance(15) else self.vtype()
+                regs.append((m.fresh("r"), t))
+            groups.append([clock, edge, regs, None])
+        for g in groups:
+            g[3] = self.reset_kind(m, g[0])
+            for name, t in g[2]:
+                self.add_sig(m, name, t, "reg", 0, True,
+                             self.domain_times(g[0], g[1], g[3]))
+        return groups
+
+    def reset_kind(self, m, clock):
+        if m.reset is None:
+            return None
+        kind = self.reset[2]
+        if self.clean and clock != "clk":
+            return "async"
+        if not self.clean and self.rng.chance(15):
+            return None
+        if kind == "mixed":
+            return self.rng.choice(["sync", "async"])
+        return kind
+
+    @staticmethod
+    def domain_times(clock, edge, reset):
+        if clock == "cdiv":
+            t = {"dv"}
+        elif clock == "gclk":
+            t = {"c2p"}
+        elif clock == "clk2":
+            t = {"c2p" if edge == "pos" else "c2n"}
+        else:
+            t = {"c0"}
+        if reset == "async":
+            t.add("off")
+        return t
+
+    def make_ff(self, m, clock, edge, regs, reset):
+        rng = self.rng
+        nodv = clock == "cdiv"
+        pl = self.pool(m, nodv=nodv)
+        mems = self.mems(m, nodv=nodv)
+        label = m.fresh("p")
+        locs, pre, pl2 = self.locals_(m, pl, mems, label)
+        targets = [(n, t) for n, t in regs]
+        body = pre + self.body(m, pl2, mems, targets, True, 1)
+        rst = None
+        if reset:
+            rn, lvl = m.reset
+            rb = [SAsg(SRef(as_vec(t), n), self.const(as_vec(t), xz=False),
+                       True) for n, t in regs]
+            rst = SReset(rn, lvl, reset == "async", rb)
+            self.features.add("reset-" + reset)
+        plain = self.sw["plain_ff"] and rng.chance(40)
+        m.items.append(SFF(label, clock, edge, rst, locs, body, plain))
+        if edge == "neg":
+            self.features.add("negedge")
+        if clock != "clk":
+            self.features.add("clock-" + clock)
+
+    def new_ram(self, m):
+        rng = self.rng
+        pl = self.pool(m)
+        if not pl:
+            return
+        w = self.width() if rng.chance(30) else rng.range(1, 16)
+        depth = rng.choice([2, 4, 8, 16, 32]) if self.clean or rng.chance(60) \
+            else rng.range(3, 40)
+        elem = SvT(w, self.sw["signed"] and rng.chance(30),
+                   self.sw["bit"] and rng.chance(25))
+        init = None
+        if self.clean or rng.chance(40):
+            init = rng.bits(w) if rng.chance(30) else "0" * w
+        name = m.fresh("mem")
+        clock = rng.choice(m.clocks)
+        times = self.domain_times(clock, "pos", None)
+        s = SSignal(name, SvMem(elem, depth, init), False, None, "mem", 0,
+                    True, sorted(times))
+        nodv = clock == "cdiv"
+        wpl = self.pool(m, nodv=nodv)
+        we = self.cond1(m, wpl, [], 1)
+        wr = SAsg(SMsel(elem, name, self.addr(wpl, depth)),
+                  self.expr(m, wpl, self.mems(m, nodv=nodv), 2), True)
+        m.signals[name] = s
+        m.order.append(name)
+        m.items.append(SFF(m.fresh("p"), clock, "pos", None, [],
+                           [SIf(we, [wr], None)],
+                           self.sw["plain_ff"] and rng.chance(40)))
+        self.features.add("ram")
+        if init is not None:
+            self.features.add("ram-init")
+        # read ports
+        for _ in range(rng.range(1, 2)):
+            if rng.chance(50):
+                rd = m.fresh("s")
+                pl = self.pool(m)
+                e = SMsel(elem, name, self.addr(pl, depth))
+                item = SAssign(m.fresh("a"), SRef(elem, rd), e)
+                rk, q, ts = self.facts(m, svir.item_rw(item)[0])
+                self.add_sig(m, rd, elem, "comb", self.next_rank(), False, ts)
+                m.items.append(item)
+            else:
+                rclk = rng.choice(m.clocks)
+                rst = self.reset_kind(m, rclk)
+                nodv = rclk == "cdiv"
+                if nodv and "c2p" in times:
+                    rclk, nodv = "clk", False
+                    rst = self.reset_kind(m, rclk)
+                rpl = self.pool(m, nodv=nodv)
+                rdn = m.fresh("r")
+                self.add_sig(m, rdn, elem, "reg", 0, True,
+                             self.domain_times(rclk, "pos", rst))
+                body = [SAsg(SRef(elem, rdn),
+                             SMsel(elem, name, self.addr(rpl, depth)), True)]
+                rs = None
+                if rst:
+                    rs = SReset(m.reset[0], m.reset[1], rst == "async",
+                                [SAsg(SRef(elem, rdn),
+                                      self.const(elem, xz=False), True)])
+                m.items.append(SFF(m.fresh("p"), rclk, "pos", rs, [], body,
+                                   False))
+
+    # ---------------------------------------------------------- modules
+
+    def module(self, name, depth, inputs, clocks, reset, n_out):
+        """inputs: [(port, type, SSignal facts of the actual)]."""
+        rng = self.rng
+        p = self.p
+        m = _Mod(name, depth)
+        m.clocks = list(clocks)
+        m.reset = reset
+        for c in clocks:
+            if c in ("gclk", "cdiv") and depth == 0:
+                continue
+            m.ports.append(SPort(c, "in", SvT(1, False, False, True)))
+            self.add_sig(m, c, SvT(1, False, False, True), "clk", 0, True,
+                         [], port=True)
+        if reset:
+            m.ports.append(SPort(reset[0], "in", SvT(1, False, False, True)))
+            self.add_sig(m, reset[0], SvT(1, False, False, True), "clk", 0,
+                         True, ["off"], port=True)
+        for pn, t, f in inputs:
+            m.ports.append(SPort(pn, "in", t))
+            # a bit input port has no value change at time 0, but nvc-sv
+            # wakes always @* readers of it (a known difference); not quiet,
+            # so @* blocks do not read it
+            q = f.quiet and not t.bit
+            self.add_sig(m, pn, t, "in", f.rank, q, f.times, port=True)
+        if depth == 0:
+            self.top_clocks(m)
+        groups = self.plan_regs(m, rng.range(*p["n_reg"]))
+        if self.sw["ram"] or "rams" in p:
+            for _ in range(rng.range(*p.get("rams", (1, 1)))):
+                self.new_ram(m)
+        n_comb = rng.range(*p["n_comb"])
+        n_child = rng.range(*p["children"]) if depth < p["hier"] else 0
+        steps = ["comb"] * n_comb + ["child"] * n_child
+        if self.sw["genfor"]:
+            steps.append("genfor")
+        if self.sw["genif"]:
+            steps.append("genif")
+        rng.shuffle(steps)
+        for st in steps:
+            if st == "child":
+                self.child(m, depth)
+            elif st == "genfor":
+                self.new_genfor(m)
+            elif st == "genif":
+                self.new_genif(m)
+            else:
+                k = rng.weighted([("assign", 40), ("comb", 40)] +
+                                 ([("star", 25)] if self.sw["star"] else []))
+                if k == "assign":
+                    self.new_assign(m)
+                else:
+                    self.new_comb(m, k == "star")
+        for clock, edge, regs, reset_k in groups:
+            self.make_ff(m, clock, edge, regs, reset_k)
+        # outputs: a register or a continuous assignment
+        outs = []
+        for _ in range(n_out):
+            on = m.fresh("o")
+            regs = [(n, s) for n, s in m.signals.items()
+                    if s.kind == "reg" and isinstance(s.t, SvT)
+                    and n not in [o for o, _ in outs]]
+            pl = self.pool(m)
+            if regs and rng.chance(25):
+                rn, rs = rng.choice(regs)
+                t = rs.t
+                e = SRef(t, rn)
+            else:
+                t = self.vtype()
+                e = self.expr(m, pl, self.mems(m), p["depth"])
+            item = SAssign(m.fresh("a"), SRef(t, on), e)
+            rk, q, ts = self.facts(m, svir.item_rw(item)[0])
+            m.ports.append(SPort(on, "out", t))
+            self.add_sig(m, on, t, "comb", self.next_rank(), False, ts,
+                         port=True)
+            m.items.append(item)
+            outs.append((on, t))
+        if self.observe.monitors:
+            cands = [n for n, s in m.signals.items()
+                     if s.kind in ("reg", "comb", "star", "inst")]
+            for n in rng.sample(cands, min(len(cands), rng.range(1, 6))):
+                m.items.append(SMonitor(m.fresh("mon"), n))
+        mod = SModule(name, m.ports, m.typedefs, m.lparams,
+                      [m.signals[n] for n in [x.name for x in m.ports]] +
+                      [m.signals[n] for n in m.order], m.items)
+        self.modules.append(mod)
+        return mod, m
+
+    def top_clocks(self, m):
+        """Gated and divided clocks of the top module (from clk2)."""
+        if self.gclk:
+            reset_k = self.reset_kind(m, "clk2") if m.reset else None
+            self.add_sig(m, "gen_l", SvT(1, False, False, True), "reg", 0,
+                         True, self.domain_times("clk2", "neg", reset_k))
+            pl = [(n, s.t) for n, s in m.signals.items() if s.kind == "in"]
+            e = self.expr(m, pl, [], 1) if pl else self.const(SvT(1))
+            e1 = SUn(SvT(1, False, e.t.bit), "|", e)
+            rst = None
+            if reset_k:
+                rst = SReset(m.reset[0], m.reset[1], reset_k == "async",
+                             [SAsg(SRef(SvT(1, False, False, True), "gen_l"),
+                                   SConst(SvT(1), "1"), True)])
+            m.items.append(SFF("pgen", "clk2", "neg", rst, [],
+                               [SAsg(SRef(SvT(1, False, False, True),
+                                          "gen_l"), e1, True)]))
+            self.add_sig(m, "gclk", SvT(1, False, False, True), "gen", 0,
+                         True, [])
+            m.items.append(SAssign("agclk", SRef(SvT(1, False, False, True),
+                                                 "gclk"),
+                                   SBin(SvT(1), "&",
+                                        SRef(SvT(1, False, False, True),
+                                             "clk2"),
+                                        SRef(SvT(1, False, False, True),
+                                             "gen_l"))))
+            m.clocks.append("gclk")
+            self.features.add("gclk")
+        if self.cdiv:
+            self.add_sig(m, "cdiv", SvT(1, False, False, True), "gen", 0,
+                         True, [], init="0")
+            m.items.append(SFF("pcdiv", "clk2", "pos", None, [],
+                               [SAsg(SRef(SvT(1, False, False, True), "cdiv"),
+                                     SUn(SvT(1, False, False, True), "~",
+                                         SRef(SvT(1, False, False, True),
+                                              "cdiv")), True)], True))
+            m.clocks.append("cdiv")
+            self.features.add("cdiv")
+
+    def child(self, m, depth):
+        rng = self.rng
+        self.n_mod += 1
+        name = "m%d" % self.n_mod
+        pl = [(n, s) for n, s in m.signals.items()
+              if s.kind not in ("clk", "gen", "mem") and isinstance(s.t, SvT)
+              and n != "rst"]
+        if not pl:
+            return
+        k = rng.range(1, min(4, len(pl)))
+        picks = rng.sample(pl, k)
+        inputs = [("i%d" % j, s.t, s) for j, (n, s) in enumerate(picks)]
+        mod, cm = self.module(name, depth + 1, inputs, m.clocks, m.reset,
+                              rng.range(1, 3))
+        label = m.fresh("u")
+        pms = [SPMap(c, c) for c in m.clocks]
+        if m.reset:
+            pms.append(SPMap(m.reset[0], m.reset[0]))
+        pms += [SPMap("i%d" % j, n) for j, (n, s) in enumerate(picks)]
+        for p in mod.ports:
+            if p.dir != "out":
+                continue
+            inner = cm.signals[p.name]
+            an = m.fresh("s")
+            self.add_sig(m, an, p.t, "inst", inner.rank, inner.quiet,
+                         inner.times)
+            pms.append(SPMap(p.name, an))
+        m.items.append(SInst(label, name, pms))
+        self.features.add("hier")
+
+    # --------------------------------------------------------- testbench
+
+    def top_inputs(self):
+        rng = self.rng.fork("inputs")
+        modes = rng.sample(["fall", "rise", "offset"], rng.range(1, 3))
+        ins = []
+        for j in range(rng.range(*self.p["n_in"])):
+            t = self.vtype()
+            mode = rng.choice(modes)
+            off = rng.choice(svir.OFFSETS) if mode == "offset" else 0
+            times = ["off"] + (["c0"] if mode != "offset" else [])
+            # the testbench drives a 4-state variable: see the bit-port
+            # note in module()
+            f = SSignal("i%d" % j, t, False, None, "in", 0, not t.bit, times)
+            ins.append(("i%d" % j, t, f, mode, off))
+        return ins
+
+    def gen_tb(self, top, ins):
+        rng = self.rng.fork("tb")
+        cycles = rng.range(20, 60)
+        clocks = [SClock("clk", PERIOD // 2, PERIOD // 2)]
+        if self.clk2:
+            half = rng.choice([10, 20, 30])
+            clocks.append(SClock("clk2", half, rng.choice([5, 15, 25])))
+        reset = None
+        clean_from = 0
+        if self.reset:
+            r = rng.range(1, 3)
+            level = self.reset[1]
+            reset = STbReset("rst", level, 3, 3 + r * PERIOD)
+            clean_from = r + 1
+        inputs = []
+        for name, t, f, mode, off in ins:
+            vals = []
+            hold = rng.choice([0, 20, 50, 80])
+            for c in range(cycles):
+                if vals and rng.chance(hold):
+                    vals.append(vals[-1])
+                    continue
+                v = self.const(t, xz=False).value
+                if c > 0 and not self.clean and rng.chance(self.p["xz"] // 4):
+                    v = "".join(ch if rng.chance(70) else rng.choice("xz")
+                                for ch in v)
+                    self.features.add("xz-input")
+                vals.append(v)
+            inputs.append(SInput(name, mode, off, vals))
+            self.features.add("in-" + mode)
+        dump = []
+        return STb(PERIOD, cycles, clocks, reset, inputs, self.observe, dump,
+                   clean_from)
+
+    def generate(self):
+        ins = self.top_inputs()
+        clocks = ["clk"] + (["clk2"] if self.clk2 else [])
+        reset = (self.reset[0], self.reset[1]) if self.reset else None
+        top, tm = self.module("m0", 0, [(n, t, f) for n, t, f, _, _ in ins],
+                              clocks, reset, self.rng.range(*self.p["n_out"]))
+        tb = self.gen_tb(top, ins)
+        if self.observers == "full":
+            tb.dump = [n for n in tm.order
+                       if tm.signals[n].kind in ("reg", "comb", "star")
+                       and not isinstance(tm.signals[n].t, SvMem)][:12]
+        feats = sorted(self.features | {"obs:" + self.observers} |
+                       ({"clean"} if self.clean else set()))
+        return SvCase(1,
+                      self.seed, "S1", self.profile, feats, self.clean,
+                      SDesign("m0", self.modules), tb)
+
+
+def generate(seed, profile=None, observers=None):
+    return SvGen(seed, profile, observers).generate()

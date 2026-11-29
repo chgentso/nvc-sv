@@ -115,3 +115,64 @@ and read `VHDL_ISLAND_ELAB: ... fused_procs=F/T`.  Monitor processes
 (`monK`, no signal writes) and the testbench processes are never fused by
 design; count the fused share over the DUT processes without monitors
 (`VHDL_ISLAND_REJECT` lines name the rejected process keys).
+
+## SystemVerilog cases (tier S1)
+
+`gen.generate(seed, tier="S1")` (or `gen_sv.generate(seed, profile,
+observers)`) returns an `svir.SvCase`; `casefile` writes `case.json`,
+`dut.sv` (all modules, children first, `` `timescale 1ns/1ns``) and
+`tb.sv` (module `fz_tb`, DUT instance `dut`).  The IR nodes are in
+`hdlfuzz/svir.py` (kinds `sv_*`, same JSON machinery as `ir.py`);
+`svir.check()` re-verifies legality and race freedom.
+
+```
+nvc -a dut.sv tb.sv -e [opts] fz_tb -r --stop-time=<stop_time_ns>ns
+iverilog -g2012 -o sim.vvp dut.sv tb.sv && vvp -n sim.vvp [+fzvcd]
+verilator --binary --timing --x-assign 0 --x-initial 0 --no-assert-case \
+          --top-module fz_tb dut.sv tb.sv        # clean cases only
+```
+
+`+fzvcd` makes the testbench call `$dumpfile("fz.vcd")` / `$dumpvars`
+(Icarus); nvc writes its VCD with `--wave`.
+
+Extra `run` keys: `lang` = `"sv"`, `std` = `"1800-2017"`, `seed`,
+`observers` (`full` or `sparse`), `clean` (no x/z by construction: every
+register reset, memories initialised, division guarded, indexes in
+range, no x/z inputs or constants) and `clean_from` (first sampler cycle
+of the 2-state projection, after reset).  `end_time_ns` is
+`cycles*period + 9`.
+
+### SV timing (period P = 20 ns)
+
+Every kind of event has its own residue of the time modulo 10 ns, so no
+two of them share a time step unless the LRM orders them:
+
+| time mod 10 | events |
+|---|---|
+| 0 | `clk` edges (rising at `c*P + 10`, falling at `c*P`); inputs of mode `fall`/`rise` (NBA at the falling / rising edge of cycle `c`) |
+| 1 | at 1 ns only: every clock goes from x to 0 (the falling edge happens where all processes wait, not at time 0) |
+| 2-4, 6-8 | value 0 of every input (blocking, at 2 ns); inputs of mode `offset` (blocking at the rising edge + 2..8 ns); reset assertion (3 ns) and release (`3 + k*P`) |
+| 5 | `clk2` edges (first toggle at 5/15/25 ns, half period 10/20/30 ns); the gated clock `gclk = clk2 & gen_l` (`gen_l` changes at the falling edge of `clk2`); the divided clock `cdiv` (toggles at the rising edge of `clk2`) |
+| 9 | sampler (`FZ S`, at `c*P + 19`) and final dump (`FZ F`, `FZ END`, then `$finish`) |
+
+Rules the generator keeps (and `svir.check()` verifies with the facts
+`rank`, `quiet` and `times` recorded on every signal): one driver per
+variable; combinational drivers read lower ranks, registers or inputs;
+`always @*` reads only names without an event at time 0 (it does not run
+at time 0 by itself); flip-flops on `cdiv` (they run in a later NBA
+iteration of the `clk2` time step) read no name that changes at the
+`clk2` rising edge; reset values are constants.
+
+### SV observers
+
+| Line | Source | When |
+|---|---|---|
+| `FZ M <time> <module>.<signal> <value>` | `always @(sig) $display` in the design module (`full` profile) | on every event the process sees |
+| `FZ S <cycle> <o>=<v> ...` | testbench | at `c*P + 19` |
+| `FZ F <name> <value>` | testbench | outputs, and in the `full` profile up to 12 internal signals of the top module (`dut.<name>`) |
+| `FZ END` | testbench | last line before `$finish` |
+
+Values are `%b` (MSB first, `x`/`z` in lower case), times in ns.  The
+`sparse` profile has no monitors and no VCD: monitors make every
+observed net a published boundary net and would hide bugs in nets
+nobody watches.

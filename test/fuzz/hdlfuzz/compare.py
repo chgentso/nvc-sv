@@ -46,6 +46,21 @@ RULE_FINISH = "x-drop-finish-note"
 RULE_NODELTA = "x-reports-without-delta"
 RULE_CUT = "x-cut-at-early-end"
 RULE_IEEE = "x-ieee-warnings-apart"
+# SV cross-tool rules (tier S1)
+RULE_FZ_ONLY = "x-sv-fz-lines-only"
+RULE_T0_MON = "x-sv-drop-t0-monitor"
+RULE_FROM_FIRST = "x-sv-from-first-input"
+SV_START_NS = 2          # svir.FIRST_NS: first input application
+RULE_LAST = "x-sv-monitor-last-per-time"
+RULE_2STATE = "x-sv-2state-mask"
+RULE_CLEAN_FROM = "x-sv-after-reset"
+RULE_ORDER_TIME = "B-sv-order-within-time"
+RULE_SV_DELTA = "B-sv-delta"
+
+# Probe configurations (run.PROBE_CONFIGS): compared with their own
+# reference run, which has the same late-observer plug-in
+PROBE_REF = "pref"
+PROBE_NAMES = frozenset(("pref", "pdefault", "pnospec", "pnofast"))
 
 UNIT_FS = {"fs": 1, "ps": 10**3, "ns": 10**6, "us": 10**9, "ms": 10**12,
            "sec": 10**15, "s": 10**15}
@@ -203,11 +218,17 @@ def is_ieee_warning(it):
         bool(IEEE_WARN.search(it.msg.split("\n")[0]))
 
 
-def compare_reports(res_a, res_b, stable=False, ieee=False):
+def compare_reports(res_a, res_b, stable=False, ieee=False, nodelta=False):
     """L1 report text of config a against reference b.  The IEEE package
-    warnings are left out here; ieee=True compares only those."""
+    warnings are left out here; ieee=True compares only those.  nodelta:
+    the delta of every record is ignored (SV, rule B-sv-delta)."""
     a = parse_nvc(res_a.text, drop_process=True)
     b = parse_nvc(res_b.text, drop_process=True)
+    if nodelta:
+        a = [Rec(x.sev, x.time, 0, x.msg) if isinstance(x, Rec) else x
+             for x in a]
+        b = [Rec(x.sev, x.time, 0, x.msg) if isinstance(x, Rec) else x
+             for x in b]
     a = [x for x in a if is_ieee_warning(x) == ieee]
     b = [x for x in b if is_ieee_warning(x) == ieee]
     rules = [RULE_PROC, RULE_IEEE]
@@ -325,7 +346,7 @@ def common_series(va, vb):
     return fa, fb, wb
 
 
-def compare_vcd_cross(res_a, res_b, cut=False):
+def compare_vcd_cross(res_a, res_b, cut=False, start=None):
     """L3: config a (nvc) against b (other tool); returns (Difference|None,
     number of common names).  cut=True: a run ended early (fatal or failure)
     and each tool dumps a different part of the last time step, so everything
@@ -337,6 +358,10 @@ def compare_vcd_cross(res_a, res_b, cut=False):
         va.events = vcdmod.cut_before(va.events, t)
         vb.events = vcdmod.cut_before(vb.events, t)
         rules.append(RULE_CUT)
+    if start is not None:
+        va.events = vcdmod.from_time(va.events, start)
+        vb.events = vcdmod.from_time(vb.events, start)
+        rules.append(RULE_FROM_FIRST)
     fa, fb, wb = common_series(va, vb)
     d = diff_event_maps(fa, fb, wb, "L3", res_a.config, res_b.config,
                         series=True)
@@ -415,12 +440,15 @@ class Verdict:
 
 
 def compare_case(results, ref="ref", levels=("L0", "L1", "L3"),
-                 report_stable=False):
+                 report_stable=False, meta=None):
     """Compare the config results of one case against the reference config
-    (nvc configs: L0, L1; GHDL: L0, L2, L3)."""
+    (nvc configs: L0, L1; GHDL and Icarus: L0, L2, L3; Verilator: L0 and
+    the 2-state projection of the sampler and final lines).  meta is the
+    case's run block (clean_from for the 2-state projection)."""
+    meta = meta or {}
     v = Verdict()
     r = results.get(ref)
-    if r is None:
+    if r is None and not (PROBE_NAMES & set(results)):
         v.notes.append("no reference result")
         return v
     # level 0 findings of single configs (class C: legal code must not
@@ -437,9 +465,21 @@ def compare_case(results, ref="ref", levels=("L0", "L1", "L3"),
         if name == ref or not res.available:
             continue
         if res.config == "ghdl":
-            _cross(v, r, res, levels)
+            if r is not None:
+                _cross(v, r, res, levels)
             continue
-        _nvc_pair(v, r, res, levels, report_stable)
+        # a probe configuration has its own reference run (same plug-in)
+        if name in PROBE_NAMES:
+            pref = results.get(PROBE_REF)
+            if name != PROBE_REF and pref is not None and pref.available:
+                _nvc_pair(v, pref, res, levels, report_stable, meta)
+            continue
+        if r is None:
+            continue
+        if res.config in ("icarus", "verilator"):
+            _cross_sv(v, r, res, levels, meta)
+            continue
+        _nvc_pair(v, r, res, levels, report_stable, meta)
     _blame(v, results, ref)
     return v
 
@@ -449,7 +489,7 @@ def _bad(res):
                            "deltalimit", "incomplete")
 
 
-def _nvc_pair(v, ref, res, levels, stable):
+def _nvc_pair(v, ref, res, levels, stable, meta=None):
     if _bad(ref) or _bad(res):
         return
     if "L0" in levels and res.outcome != ref.outcome:
@@ -462,6 +502,24 @@ def _nvc_pair(v, ref, res, levels, stable):
         found = False
         for ieee in (False, True):
             d = compare_reports(res, ref, stable, ieee)
+            if d and d.kind == "delta-shift" and \
+               (meta or {}).get("lang") == "sv":
+                # SV islands evaluate a time step in fewer deltas: the delta
+                # of a report (deferred unique/priority violations,
+                # $finish) is not an LRM value
+                d2 = compare_reports(res, ref, stable, ieee, nodelta=True)
+                if d2 is None:
+                    d.kind = "delta-within-time"
+                    d.rules.append(RULE_SV_DELTA)
+                else:
+                    d = d2
+                    d.rules.append(RULE_SV_DELTA)
+            if d and (meta or {}).get("lang") == "sv" and not ieee and \
+               "within-time" not in d.kind:
+                k = sv_within_time(res, ref)
+                if k:
+                    d.kind = k
+                    d.rules.append(RULE_ORDER_TIME)
             if d:
                 v.diffs.append(d)
                 found = True
@@ -474,9 +532,14 @@ def _nvc_pair(v, ref, res, levels, stable):
         if res.wave and ref.wave:
             d, strict_eq = compare_vcd_nvc(res, ref)
             v.info["%s.vcd_strict_equal" % res.config] = strict_eq
+            if d and (meta or {}).get("lang") == "sv" and \
+               vcd_end_of_step_equal(res, ref):
+                d.kind = "glitch-within-time"
+                d.shape = ""
+                d.rules.append(RULE_ORDER_TIME)
             if d:
                 v.diffs.append(d)
-        else:
+        elif res.config not in PROBE_NAMES:
             v.notes.append("%s: no waveform to compare" % res.config)
 
 
@@ -510,10 +573,14 @@ def _cross(v, ref, g, levels):
 
 
 def _blame(v, results, ref):
-    """Majority rule: islands differ from ref; whom does GHDL side with?"""
-    isl = [d for d in v.diffs if d.ref == ref and d.cfg != "ghdl"
+    """Majority rule: islands differ from ref; whom does GHDL (Icarus for
+    SV) side with?"""
+    if ref not in results:
+        return
+    isl = [d for d in v.diffs if d.ref == ref and
+           d.cfg not in ("ghdl", "icarus", "verilator")
            and d.level in ("L1", "L0")]
-    g = results.get("ghdl")
+    g = results.get("ghdl") or results.get("icarus")
     if not isl:
         return
     if g is None or not g.available or not g.wave:
@@ -523,9 +590,10 @@ def _blame(v, results, ref):
     if other is None or not other.wave:
         v.blame = "islands"
         return
+    st = SV_START_NS * UNIT_FS["ns"] if g.config == "icarus" else None
     d_ref, _ = compare_vcd_cross(results[ref], g,
-                                 _ended_early(results[ref], g))
-    d_oth, _ = compare_vcd_cross(other, g, _ended_early(other, g))
+                                 _ended_early(results[ref], g), st)
+    d_oth, _ = compare_vcd_cross(other, g, _ended_early(other, g), st)
     if d_ref is None and d_oth is not None:
         v.blame = "islands"
     elif d_ref is not None and d_oth is None:
@@ -534,3 +602,221 @@ def _blame(v, results, ref):
         v.blame = "no-witness"         # L3 cannot see delta-level differences
     else:
         v.blame = "unknown"
+
+
+# ------------------------------------------------- SV cross tool (tier S1)
+
+FZ_LINE = re.compile(r"^FZ (M|S|F|END)\b ?(.*)$")
+
+
+def fz_lines(text):
+    """Observer lines of an SV run, in order: (kind, payload)."""
+    out = []
+    for line in text.splitlines():
+        m = FZ_LINE.match(line.strip())
+        if m:
+            out.append((m.group(1), m.group(2).strip()))
+    return out
+
+
+def sv_monitor_events(lines):
+    """name -> [(time, value)] of the monitor lines, in order."""
+    ev = {}
+    for kind, p in lines:
+        if kind != "M":
+            continue
+        parts = p.split()
+        if len(parts) != 3 or not parts[0].isdigit():
+            continue
+        ev.setdefault(parts[1], []).append((int(parts[0]),
+                                             parts[2].lower()))
+    return ev
+
+
+def _t0_value(ev, start):
+    v = [x for t, x in ev if t < start]
+    return v[-1] if v else None
+
+
+def sv_monitor_series(ev_a, ev_b, start=SV_START_NS):
+    """Per-signal series of two tools: the last value per time,
+    consecutive equal values merged, time 0 left out.  The LRM fixes
+    neither whether an `always @(s)` monitor sees an event at time 0 (it
+    may start after it) nor how many changes inside one time step it sees;
+    it fixes the value at the end of each time step.  A tool that printed
+    nothing at time 0 starts from the other tool's time-0 value, so a
+    change and change back after time 0 is not a difference."""
+    out_a, out_b = {}, {}
+    for n in set(ev_a) | set(ev_b):
+        ea, eb = ev_a.get(n, []), ev_b.get(n, [])
+        init = _t0_value(ea, start)
+        if init is None:
+            init = _t0_value(eb, start)
+        for ev, out in ((ea, out_a), (eb, out_b)):
+            seq = ([(0, init)] if init is not None else []) + \
+                [e for e in ev if e[0] >= start]
+            ser = [e for e in vcdmod.final_series(seq) if e[0] > 0]
+            if ser:
+                out[n] = ser
+    return out_a, out_b
+
+
+def _samples(lines):
+    """('S', cycle) / ('F', name) -> {field: value}."""
+    out = {}
+    for kind, p in lines:
+        if kind == "S":
+            parts = p.split()
+            out[("S", int(parts[0]))] = dict(x.split("=", 1)
+                                              for x in parts[1:] if "=" in x)
+        elif kind == "F":
+            parts = p.split()
+            if len(parts) == 2:
+                out[("F", parts[0])] = {parts[0]: parts[1]}
+    return out
+
+
+def mask_2state(ref_v, other_v):
+    """Both values with the bit positions where the 4-state reference has
+    x or z removed (a 2-state tool has 0 or a random value there)."""
+    keep = [i for i, c in enumerate(ref_v.lower()) if c not in "xz"]
+    if len(ref_v) != len(other_v):
+        return ref_v, other_v
+    return ("".join(ref_v[i] for i in keep),
+            "".join(other_v[i] for i in keep))
+
+
+def _wclass(v):
+    return _width_class(len(v))
+
+
+def compare_fz(res_nvc, res_other, two_state=False, clean_from=0):
+    """L2 of an SV case: sampler and final lines value by value; monitors
+    as per-signal series (not for a 2-state tool).  Returns a Difference
+    or None."""
+    a, b = fz_lines(res_nvc.text), fz_lines(res_other.text)
+    rules = [RULE_FZ_ONLY]
+    sa, sb = _samples(a), _samples(b)
+    if two_state:
+        rules += [RULE_2STATE, RULE_CLEAN_FROM]
+    keys = sorted(set(sa) | set(sb), key=lambda k: (k[0], str(k[1]).zfill(9)))
+    for k in keys:
+        if two_state and k[0] == "S" and k[1] < clean_from:
+            continue
+        if k not in sa or k not in sb:
+            kind = "missing-record" if k not in sb else "extra-record"
+            return Difference("L2", "fz", res_other.config, res_nvc.config,
+                              kind, k[0].lower(),
+                              "%s %s only in %s" % (k[0], k[1],
+                                                    "nvc" if k in sa
+                                                    else "other"), rules)
+        for f in sorted(set(sa[k]) | set(sb[k])):
+            x, y = sa[k].get(f, "-"), sb[k].get(f, "-")
+            if two_state:
+                x, y = mask_2state(x, y)
+            if x.lower() != y.lower():
+                what = "sample" if k[0] == "S" else "final"
+                return Difference(
+                    "L2", "fz", res_other.config, res_nvc.config,
+                    "value", "%s/%s" % (what, _wclass(x)),
+                    "%s %s %s: nvc %s other %s" % (k[0], k[1], f, x, y),
+                    rules)
+    if not two_state:
+        ma, mb = sv_monitor_series(sv_monitor_events(a),
+                                   sv_monitor_events(b))
+        widths = {n: len(e[0][1]) for n, e in list(ma.items()) +
+                  list(mb.items()) if e}
+        d = diff_event_maps(mb, ma, widths, "L2", res_other.config,
+                            res_nvc.config)
+        if d:
+            d.what = "monitor"
+            d.rules = rules + [RULE_T0_MON, RULE_LAST]
+            return d
+    end_a = any(k == "END" for k, _ in a)
+    end_b = any(k == "END" for k, _ in b)
+    if end_a != end_b:
+        return Difference("L2", "fz", res_other.config, res_nvc.config,
+                          "missing-record" if end_a else "extra-record",
+                          "end", "end marker in one tool only", rules)
+    return None
+
+
+def _cross_sv(v, ref, o, levels, meta):
+    if _bad(ref) or _bad(o):
+        return
+    if "L0" in levels and o.outcome != ref.outcome:
+        v.diffs.append(Difference(
+            "L0", "outcome", o.config, ref.config, "",
+            "%s-%s" % (o.outcome, ref.outcome),
+            "outcome %s vs ref %s" % (o.outcome, ref.outcome)))
+        return
+    two = o.config == "verilator"
+    d = compare_fz(ref, o, two, int(meta.get("clean_from", 0)))
+    if d:
+        v.diffs.append(d)
+    if "L3" in levels and not two and ref.wave and o.wave:
+        d, ncommon = compare_vcd_cross(ref, o, _ended_early(ref, o),
+                                       SV_START_NS * UNIT_FS["ns"])
+        v.info["%s.common_names" % o.config] = ncommon
+        if ncommon == 0:
+            v.notes.append("L3: no common names with %s" % o.config)
+        if d:
+            d.cfg, d.ref = o.config, ref.config
+            v.diffs.append(d)
+
+
+def sv_order_only(res_a, res_b):
+    """True if two nvc SV outputs differ only in the order of lines inside
+    one time step (monitor and sampler lines carry their time; a class B
+    question for the island contract, not an LRM violation)."""
+    def key(text):
+        groups, cur, t = [], [], None
+        for line in text.splitlines():
+            m = re.match(r"^FZ M (\d+) ", line)
+            tt = int(m.group(1)) if m else t
+            if tt != t and cur:
+                groups.append(sorted(cur))
+                cur = []
+            t = tt
+            cur.append(line)
+        groups.append(sorted(cur))
+        return groups
+    return key(res_a.text) == key(res_b.text)
+
+
+def sv_within_time(res_a, res_b):
+    """Class B check of two nvc SV outputs that differ: "order-within-time"
+    if only the order of lines inside one time step differs,
+    "glitch-within-time" if in addition monitors show a different number
+    of changes inside a time step but every sampler, final and end-of-step
+    monitor value agrees (the LRM leaves both open in SV: process order in
+    the active region, LRM 4.6/4.7), else None."""
+    if sv_order_only(res_a, res_b):
+        return "order-within-time"
+    a, b = fz_lines(res_a.text), fz_lines(res_b.text)
+    if _samples(a) != _samples(b):
+        return None
+    if [x for x in a if x[0] == "END"] != [x for x in b if x[0] == "END"]:
+        return None
+    # time 0 folded into the start value (an always @(s) monitor may start
+    # after the time-0 event, LRM 9.2.2.2 / 4.7)
+    sa, sb = sv_monitor_series(sv_monitor_events(a), sv_monitor_events(b),
+                               start=1)
+    if sa != sb:
+        return None
+    # non-FZ lines (warnings, $finish note) in the same order
+    other = [l for l in res_a.text.splitlines() if not l.startswith("FZ ")]
+    other_b = [l for l in res_b.text.splitlines() if not l.startswith("FZ ")]
+    if other != other_b:
+        return None
+    return "glitch-within-time"
+
+
+def vcd_end_of_step_equal(res_a, res_b):
+    """The two waveforms agree on the last value of every signal at every
+    time (they may differ in changes inside one time step)."""
+    va, vb = vcdmod.parse(res_a.wave), vcdmod.parse(res_b.wave)
+    if set(va.events) != set(vb.events):
+        return False
+    return all(vcdmod.final_series(va.events[n]) ==
+               vcdmod.final_series(vb.events[n]) for n in va.events)

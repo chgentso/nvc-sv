@@ -56,7 +56,7 @@ _FRAME_SKIP = re.compile(
 # campaign buckets them as one ("islands") and keeps the per-config detail.
 ISLAND_CONFIGS = frozenset(("default", "nospec", "nofast", "module", "spec",
                             "specA", "stress", "threads", "jit", "interp",
-                            "O0"))
+                            "O0", "pdefault", "pnospec", "pnofast"))
 GROUP = "islands"
 
 

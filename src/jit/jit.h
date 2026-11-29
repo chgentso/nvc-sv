@@ -54,6 +54,12 @@ typedef struct {
    void *(*init)(jit_t *);
    void (*cgen)(jit_t *, jit_handle_t, void *);
    void (*cleanup)(void *);
+   // Optional: install code from a persistent cache without compiling
+   bool (*cached)(jit_t *, jit_handle_t, void *);
+   // Optional: whether the function was hot in an earlier run, and
+   // remembering that it is hot in this one
+   bool (*was_hot)(jit_t *, jit_handle_t, void *);
+   void (*mark_hot)(jit_t *, jit_handle_t, void *);
 } jit_plugin_t;
 
 typedef struct {

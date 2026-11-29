@@ -129,6 +129,13 @@ static void shared_startup(void)
       }
    }
 
+   // The late-observer probe (vhpi_probe.c) is driven by NVC_PROBE_*
+   // variables and serves every test named vhpi_probe*
+   if (strncmp(test_name, "vhpi_probe", 10) == 0) {
+      vhpi_probe_startup();
+      return;
+   }
+
    vhpi_assert(vhpiFailure, "unknown test %s", test_name);
 }
 
