@@ -4284,13 +4284,41 @@ static llvm_opt_level_t jit_llvm_base_olevel(const jit_func_t *f, bool *huge)
 
 static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context);
 
+static unsigned jit_longest_block(const jit_func_t *f)
+{
+   // Number of JIT IR instructions in the longest straight-line block
+   unsigned longest = 0;
+   for (unsigned i = 0, first = 0; i < f->nirs; i++) {
+      const jit_ir_t *ir = &(f->irbuf[i]);
+      if (ir->target)
+         first = i;
+
+      longest = MAX(longest, i - first + 1);
+
+      if (ir->op == J_JUMP || ir->op == J_RET || ir->op == MACRO_CASE
+          || ir->op == MACRO_REEXEC)
+         first = i + 1;
+   }
+
+   return longest;
+}
+
+// Optimised code generation time grows faster than linearly with the
+// length of a basic block (instruction selection, scheduling and the
+// two-address pass work on whole blocks): an island function of 135k JIT
+// IR instructions with a 120k block takes 12 s at O2 where one of 86k with
+// short blocks takes 1.9 s.  The compile cannot be interrupted, so a
+// simulation that ends while it runs would wait for it at exit
+#define JIT_REOPT_MAX_BLOCK 65536
+
 static bool jit_llvm_can_reopt(const jit_func_t *f)
 {
    // Island functions run for the whole simulation: worth optimising when
    // hot even when huge (O2 costs about 15-30 times as much compile time
    // as O0 here, so only after the unoptimised code has run for a while)
    return f->nirs > JIT_HUGE_IRS && jit_is_island_func(f)
-      && opt_get_int(OPT_JIT_REOPT_THRESHOLD) > 0;
+      && opt_get_int(OPT_JIT_REOPT_THRESHOLD) > 0
+      && jit_longest_block(f) <= JIT_REOPT_MAX_BLOCK;
 }
 
 static void jit_llvm_reopt_stub(jit_func_t *f, jit_anchor_t *caller,
@@ -4684,7 +4712,8 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
       debugf("%s at %p [%zu bytes in %"PRIi64" us] [%u irs%s]%s",
              f->name ? istr(f->name) : "(anon)",
              entry_addr, size, end_us - start_us, f->nirs,
-             unopt ? " O0" : "", cache_on ? " [cache miss]" : "");
+             unopt ? (reoptable ? " O0" : " O0 only") : "",
+             cache_on ? " [cache miss]" : "");
    }
 
  skip_load:

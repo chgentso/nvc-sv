@@ -3566,3 +3566,4 @@ vlog_island_nbaglitch1 shell
 vlog_island_nbaglitch2 shell
 vlog_island_nbaglitch3 shell
 jit_reopt1      shell
+jit_reopt2      shell

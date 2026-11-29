@@ -2547,7 +2547,7 @@ START_TEST(test_llvm_huge_reopt)
    // again with optimisation once hot, and an earlier run's optimised code
    // is installed from the cache straight away
    const char *name = "WORK.BIG.$island_comb0";
-   const int nops = 17000;   // Two JIT instructions each
+   const int nops = 17000;   // At least two JIT instructions each
 
    char tmpl[] = "/tmp/nvc-jit-reopt-XXXXXX";
    char *dir = mkdtemp(tmpl);
@@ -2573,8 +2573,15 @@ START_TEST(test_llvm_huge_reopt)
 
    mir_value_t three = mir_const(mu, t_int, 3);
    mir_value_t acc = x;
-   for (int i = 0; i < nops; i++)
+   for (int i = 0; i < nops; i++) {
+      if (i > 0 && i % 4000 == 0) {
+         // Short blocks: see test_llvm_huge_block_no_reopt
+         mir_block_t next = mir_add_block(mu);
+         mir_build_jump(mu, next);
+         mir_set_cursor(mu, next, MIR_APPEND);
+      }
       acc = mir_build_add(mu, t_int, mir_build_mul(mu, t_int, acc, three), x);
+   }
 
    mir_build_return(mu, acc);
 
@@ -2621,6 +2628,65 @@ START_TEST(test_llvm_huge_reopt)
    }
 
    rm_cache_dir(dir);
+   opt_set_int(OPT_JIT_REOPT_THRESHOLD, 20000);
+}
+END_TEST
+
+START_TEST(test_llvm_huge_block_no_reopt)
+{
+   // Optimised code generation time grows faster than linearly with the
+   // length of a basic block and cannot be interrupted, so a huge island
+   // function with a very long block keeps its unoptimised code
+   const char *name = "WORK.BIG.$island_comb1";
+   const int nops = 33000;   // At least two JIT instructions each, one block
+
+   opt_set_int(OPT_JIT_CACHE, 0);
+   opt_set_int(OPT_JIT_THRESHOLD, 1);
+   opt_set_int(OPT_JIT_ASYNC, 0);
+   opt_set_int(OPT_JIT_REOPT_THRESHOLD, 1);
+
+   mir_context_t *mc = get_mir();
+
+   mir_unit_t *mu = mir_unit_new(mc, ident_new(name), NULL,
+                                 MIR_UNIT_FUNCTION, NULL);
+
+   mir_type_t t_int = mir_int_type(mu, INT64_MIN, INT64_MAX);
+   mir_set_result(mu, t_int);
+
+   mir_add_param(mu, mir_context_type(mu, ident_new("WORK")), MIR_NULL_STAMP,
+                 ident_new("context"));
+   mir_value_t x = mir_add_param(mu, t_int, MIR_NULL_STAMP, ident_new("x"));
+
+   mir_value_t three = mir_const(mu, t_int, 3);
+   mir_value_t acc = x;
+   for (int i = 0; i < nops; i++)
+      acc = mir_build_add(mu, t_int, mir_build_mul(mu, t_int, acc, three), x);
+
+   mir_build_return(mu, acc);
+
+   mir_optimise(mu, MIR_PASS_O1);
+   mir_put_unit(mc, mu);
+
+   jit_t *j = jit_new(get_registry(), mc);
+   jit_register_llvm_plugin(j);
+
+   jit_handle_t h = jit_lazy_compile(j, ident_new(name));
+   jit_func_t *f = jit_get_func(j, h);
+
+   for (int k = 0; k < 3; k++) {
+      uint64_t expect = k + 1;
+      for (int i = 0; i < nops; i++)
+         expect = expect * 3 + (k + 1);
+
+      const int64_t r = jit_call(j, h, NULL, (int64_t)(k + 1)).integer;
+      ck_assert_int_eq(r, (int64_t)expect);
+      ck_assert_ptr_ne(f->entry, jit_interp);
+      ck_assert_uint_gt(f->nirs, 65536);
+      ck_assert_int_eq(f->reopt, 0);
+      ck_assert_ptr_null(f->reopt_entry);
+   }
+
+   jit_free(j);
    opt_set_int(OPT_JIT_REOPT_THRESHOLD, 20000);
 }
 END_TEST
@@ -3076,6 +3142,7 @@ Suite *get_jit_tests(void)
 #ifdef ENABLE_LLVM
    tcase_add_test(tc, test_llvm_no_slp);
    tcase_add_test(tc, test_llvm_huge_reopt);
+   tcase_add_test(tc, test_llvm_huge_block_no_reopt);
    tcase_add_test(tc, test_cache_cold_warm_and_corrupt);
    tcase_add_test(tc, test_cache_hot_hints);
    tcase_add_test(tc, test_loop_tier_up);
