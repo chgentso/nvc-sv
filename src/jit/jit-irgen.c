@@ -2634,7 +2634,53 @@ static void irgen_op_cast(jit_irgen_t *g, mir_value_t n)
          arg_size = mir_get_size(g->mu, arg_type);
       }
 
-      if (result_size > 64 && (result_size + 63) / 64 <= WIDE_INLINE_WORDS
+      const bool zext_copy = result_size > 64 && !arg_signed
+         && (result_size + 63) / 64 > WIDE_INLINE_WORDS
+         && (result_size + 63) / 64 <= 64
+         && (arg_size <= 64 || (arg_size + 63) / 64 <= (result_size + 63) / 64)
+         && !(result_kind == MIR_TYPE_VEC2 && arg_class == MIR_TYPE_VEC4);
+      if (zext_copy) {
+         // A copy of the words of the value with the rest cleared
+         const int nwords = (result_size + 63) / 64;
+         const int awords = (arg_size + 63) / 64;
+         const size_t wbytes = nwords * sizeof(uint64_t);
+         const bool two = result_kind == MIR_TYPE_VEC4;
+
+         jit_value_t ares = irgen_get_slot(g, n, 0), bres = ares;
+         g->used_tlab = true;
+         macro_lalloc(g, ares, jit_value_from_int64((two ? 2 : 1) * wbytes));
+         if (two) {
+            bres = irgen_get_slot(g, n, 1);
+            j_add(g, bres, ares, jit_value_from_int64(wbytes));
+         }
+
+         jit_value_t asrc[2] = { abits, bbits };
+         jit_value_t cnt = irgen_alloc_temp(g);
+         for (int p = 0; p < (two ? 2 : 1); p++) {
+            jit_value_t dst = p == 0 ? ares : bres;
+            const bool absent = asrc[p].kind == JIT_VALUE_INT64
+               && asrc[p].int64 == 0;
+            int copied = 0;
+            if (absent)
+               ;
+            else if (arg_size <= 64) {
+               j_store(g, JIT_SZ_64, asrc[p], jit_addr_from_value(dst, 0));
+               copied = 1;
+            }
+            else {
+               j_mov(g, cnt, jit_value_from_int64(awords * sizeof(uint64_t)));
+               macro_copy(g, dst, asrc[p], cnt);
+               copied = awords;
+            }
+            if (copied < nwords) {
+               jit_value_t tail = irgen_alloc_temp(g);
+               j_add(g, tail, dst, jit_value_from_int64(copied * 8));
+               j_mov(g, cnt, jit_value_from_int64((nwords - copied) * 8));
+               macro_bzero(g, jit_addr_from_value(tail, 0), cnt);
+            }
+         }
+      }
+      else if (result_size > 64 && (result_size + 63) / 64 <= WIDE_INLINE_WORDS
           && (arg_size <= 64 || (arg_size + 63) / 64 <= WIDE_INLINE_WORDS)) {
          // Extension to a vector in memory (as __nvc_vec4op)
          const int nwords = (result_size + 63) / 64;
@@ -6389,8 +6435,8 @@ static void irgen_op_insert(jit_irgen_t *g, mir_value_t n)
    const int full_words = (full_size + 63) / 64;
    const int part_words = (part_size + 63) / 64;
    const bool is_const = pos.kind == JIT_VALUE_INT64;
-   if (full_size > 64 && full_words <= WIDE_INLINE_WORDS
-       && part_words <= WIDE_INLINE_WORDS
+   if (full_size > 64 && part_words <= WIDE_INLINE_WORDS
+       && (full_words <= WIDE_INLINE_WORDS || part_size <= 64)
        && (is_const ? (pos.int64 >= 0 && pos.int64 <= full_size - part_size)
            : part_size <= 64)) {
       // A copy of the value in memory with the part stored over it (as
@@ -6422,9 +6468,10 @@ static void irgen_op_insert(jit_irgen_t *g, mir_value_t n)
             j_add(g, bbits, abits, jit_value_from_int64(wbytes));
       }
 
-      if (!is_const) {
-         // The words the part lands in are not known so copy the value
-         // and merge the part into the copy
+      if (!is_const || full_words > WIDE_INLINE_WORDS) {
+         // The words the part lands in are not known, or there are too many
+         // words to move one at a time, so copy the value and merge the
+         // part into the copy
          const unsigned temps0 = g->next_temp;
          jit_value_t cnt = irgen_alloc_temp(g);
          for (int p = 0; p < nplanes; p++) {
@@ -6443,7 +6490,10 @@ static void irgen_op_insert(jit_irgen_t *g, mir_value_t n)
             ? ~UINT64_C(0) >> (64 - part_size) : ~UINT64_C(0);
 
          jit_value_t bpos = irgen_alloc_temp(g);
-         j_sub(g, bpos, jit_value_from_int64(full_size - part_size), pos);
+         if (is_const)
+            j_mov(g, bpos, jit_value_from_int64(bitpos));
+         else
+            j_sub(g, bpos, jit_value_from_int64(full_size - part_size), pos);
 
          jit_value_t word = irgen_alloc_temp(g);
          j_shr(g, word, bpos, jit_value_from_int64(6));
@@ -6648,8 +6698,9 @@ static void irgen_op_extract(jit_irgen_t *g, mir_value_t n)
       }
       return;
    }
-   else if (arg_size > 64 && (arg_size + 63) / 64 <= WIDE_INLINE_WORDS
-            && (size > 64 ? (size + 63) / 64 <= WIDE_INLINE_WORDS : true)
+   else if (arg_size > 64
+            && (size > 64 ? (arg_size + 63) / 64 <= WIDE_INLINE_WORDS
+                && (size + 63) / 64 <= WIDE_INLINE_WORDS : true)
             && (pos.kind != JIT_VALUE_INT64
                 || (pos.int64 >= 0 && pos.int64 <= arg_size - size))) {
       // Any position of a value in memory, a run-time one included, and a
