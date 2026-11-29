@@ -1369,6 +1369,11 @@ size_t signal_expand(rt_signal_t *s, uint64_t *buf, size_t max)
       if (m != NULL)
          rt_island_sync_if_unobserved(m, s);
    }
+   return signal_expand_observed(s, buf, max);
+}
+
+size_t signal_expand_observed(rt_signal_t *s, uint64_t *buf, size_t max)
+{
    if (s->shared.flags & SIG_F_PACKED) {
       const uint32_t total = s->bit_width;
       const int nwords = (total + 63) / 64;

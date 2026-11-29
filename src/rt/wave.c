@@ -120,6 +120,7 @@ typedef struct _wave_dumper {
    uint64_t       last_flush_us;
    uint64_t       last_flush_time;
    uint64_t       last_time;
+   bool           steady;       // Initial values written
    jit_t         *jit;
    hash_t        *typecache;
    hash_t        *vlog_data;    // Net declaration to the dumped data
@@ -210,10 +211,30 @@ static inline void fst_write_binary(uint64_t val, size_t size, char *buf)
    buf[size] = '\0';
 }
 
+// The initial values are read before the simulation has started, when an
+// island may not yet have published a signal.  After that every dumped
+// signal has an observer, which an island serves by publishing the signal
+// whenever it changes, so the kernel copy is current in a callback and the
+// lookup of the owning island in signal_value can be skipped
+static inline const void *wave_value(const fst_data_t *data)
+{
+   if (unlikely(!data->dumper->steady))
+      return wave_value(data);
+   return data->signal->shared.data;
+}
+
+static inline size_t wave_expand(const fst_data_t *data, uint64_t *buf,
+                                 size_t max)
+{
+   if (unlikely(!data->dumper->steady))
+      return signal_expand(data->signal, buf, max);
+   return signal_expand_observed(data->signal, buf, max);
+}
+
 static void fst_fmt_int(rt_watch_t *w, fst_data_t *data)
 {
    uint64_t val[data->count];
-   signal_expand(data->signal, val, data->count);
+   wave_expand(data, val, data->count);
 
    for (int i = 0; i < data->count; i++) {
       char buf[data->type->size + 1];
@@ -225,14 +246,14 @@ static void fst_fmt_int(rt_watch_t *w, fst_data_t *data)
 
 static void fst_fmt_real(rt_watch_t *w, fst_data_t *data)
 {
-   const void *buf = signal_value(data->signal);
+   const void *buf = wave_value(data);
    fstWriterEmitValueChange(data->dumper->fst_ctx, data->handle[0], buf);
 }
 
 static void fst_fmt_physical(rt_watch_t *w, fst_data_t *data)
 {
    uint64_t val;
-   signal_expand(data->signal, &val, 1);
+   wave_expand(data, &val, 1);
 
    fst_unit_t *unit = data->type->u.units;
    while ((val % unit->mult) != 0)
@@ -248,7 +269,7 @@ static void fst_fmt_physical(rt_watch_t *w, fst_data_t *data)
 
 static void fst_fmt_chars(rt_watch_t *w, fst_data_t *data)
 {
-   const uint8_t *p = signal_value(data->signal);
+   const uint8_t *p = wave_value(data);
    for (int i = 0; i < data->count; i++, p += data->size) {
       if (likely(data->type->u.map != NULL)) {
          char buf[data->size];
@@ -266,7 +287,7 @@ static void fst_fmt_chars(rt_watch_t *w, fst_data_t *data)
 static void fst_fmt_enum(rt_watch_t *w, fst_data_t *data)
 {
    uint64_t val[data->count];
-   signal_expand(data->signal, val, data->count);
+   wave_expand(data, val, data->count);
 
    for (int i = 0; i < data->count; i++) {
       fst_enum_t *e = &(data->type->u.literals);
@@ -283,7 +304,7 @@ static void fst_fmt_enum(rt_watch_t *w, fst_data_t *data)
 
 static void fst_fmt_verilog(rt_watch_t *w, fst_data_t *data)
 {
-   const uint8_t *p = signal_value(data->signal) + data->offset;
+   const uint8_t *p = wave_value(data) + data->offset;
    for (int i = 0; i < data->count; i++, p += data->size) {
       char buf[data->size];
       for (int j = 0; j < data->size; j++)
@@ -297,7 +318,7 @@ static void fst_fmt_verilog_packed4(rt_watch_t *w, fst_data_t *data)
    rt_signal_t *s = data->signal;
    const uint32_t width = s->bit_width;
    const int nwords = (width + 63) / 64;
-   const uint64_t *abits = (const uint64_t *)signal_value(s);
+   const uint64_t *abits = (const uint64_t *)wave_value(data);
    const uint64_t *bbits = abits + nwords;
 
    char buf[data->size];
@@ -315,7 +336,7 @@ static void fst_fmt_verilog_packed2(rt_watch_t *w, fst_data_t *data)
 {
    rt_signal_t *s = data->signal;
    const uint32_t width = s->bit_width;
-   const uint64_t *abits = (const uint64_t *)signal_value(s);
+   const uint64_t *abits = (const uint64_t *)wave_value(data);
 
    char buf[data->size];
    const uint32_t start = data->offset;
@@ -1471,6 +1492,7 @@ static void fst_flush(rt_model_t *m, void *arg)
 void wave_dumper_restart(wave_dumper_t *wd, rt_model_t *m, jit_t *jit)
 {
    wd->last_time = UINT64_MAX;
+   wd->steady    = false;
    wd->model     = m;
    wd->jit       = jit;
 
@@ -1493,6 +1515,7 @@ void wave_dumper_restart(wave_dumper_t *wd, rt_model_t *m, jit_t *jit)
       fst_data_t *data = wd->dumped.items[i];
       fst_event_cb(0, data->signal, data->watch, data);
    }
+   wd->steady = true;
 
    mtp_tag_fn(fst_event_cb, MTP_WAVE);
    mtp_tag_fn(fst_flush, MTP_WAVE);

@@ -151,6 +151,10 @@ bool model_signal_init_fill(rt_model_t *m, const rt_signal_t *s,
 uint8_t signal_size(rt_signal_t *s);
 uint32_t signal_width(rt_signal_t *s);
 size_t signal_expand(rt_signal_t *s, uint64_t *buf, size_t max);
+// As signal_expand for a signal an observer is attached to (a value change
+// callback): an island publishes such a signal as it changes, so the kernel
+// copy is current and the lookup of the owning island can be skipped
+size_t signal_expand_observed(rt_signal_t *s, uint64_t *buf, size_t max);
 void force_signal(rt_model_t *m, rt_signal_t *s, const void *values,
                   int offset, size_t count);
 void release_signal(rt_model_t *m, rt_signal_t *s, int offset, size_t count);
