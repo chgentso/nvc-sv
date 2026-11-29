@@ -236,6 +236,14 @@ class TestPerTimeStep(unittest.TestCase):
                                    "FZ M 20 m0.s1 0110"))
         self.assertEqual((d.what, d.kind), ("monitor", "value"))
 
+    def test_monitor_glitch_from_initial_x(self):
+        # no time-0 line: a change from the initial x and back inside one
+        # step is a glitch, a change that stays is not
+        a = STEPS + "FZ M 3 m0.s9 000\nFZ M 3 m0.s9 xxx\n"
+        self.assertIsNone(self.cmp(a))
+        d = self.cmp(STEPS + "FZ M 3 m0.s9 000\n")
+        self.assertEqual((d.what, d.kind), ("monitor", "extra-signal"))
+
 
 VCD_NVC = """\
 $date x $end

@@ -893,8 +893,17 @@ def compare_reports_sv(res_a, res_b, ieee=False):
         return None
 
     fa, fb = fz_lines(res_a.text), fz_lines(res_b.text)
-    sa, sb = sv_monitor_series(sv_monitor_events(fa), sv_monitor_events(fb),
-                               start=1)
+    ea, eb = sv_monitor_events(fa), sv_monitor_events(fb)
+    for n in set(ea) | set(eb):
+        # a monitor which printed nothing at time 0 in either run starts
+        # from the initial value of a 4-state variable, so a change and
+        # change back inside a later step is not a difference
+        a, b = ea.get(n, []), eb.get(n, [])
+        if any(t < 1 for t, _ in a + b):
+            continue
+        init = [(0, "x" * len((a or b)[0][1]))]
+        ea[n], eb[n] = init + a, init + b
+    sa, sb = sv_monitor_series(ea, eb, start=1)
     if sa != sb:
         widths = {n: len(e[0][1]) for n, e in list(sa.items()) +
                   list(sb.items()) if e}
