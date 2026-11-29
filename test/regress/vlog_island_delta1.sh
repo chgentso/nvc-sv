@@ -39,6 +39,9 @@ nvc --work=won -r delta1 >def.txt 2>&1
 nvc --work=won -r --no-island-fast delta1 >nofast.txt 2>&1
 NVC_ISLAND_SPEC=0 nvc --work=w0 -a delta1.sv -e delta1 -r >spec0.txt 2>&1
 grep -q '5ns+2: q=3' off.txt
+sed -i '/^\*\* Debug: /d' off.txt def.txt   # debug builds only: JIT code footprint
 diff -u off.txt def.txt
+sed -i '/^\*\* Debug: /d' off.txt nofast.txt   # debug builds only: JIT code footprint
 diff -u off.txt nofast.txt
+sed -i '/^\*\* Debug: /d' off.txt spec0.txt   # debug builds only: JIT code footprint
 diff -u off.txt spec0.txt
