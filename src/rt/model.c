@@ -7067,7 +7067,7 @@ static void release_packed(rt_model_t *m, rt_signal_t *s, uint32_t msb_off,
       return;
 
    if (unlikely(s->shared.flags & SIG_F_ISLAND)
-       && rt_island_vpi_release_slice(m, s, msb_off, count))
+       && rt_island_release_slice(m, s, msb_off, count, immediate))
       return;
 
    if (!(s->nexus.flags & NET_F_FORCED))
@@ -7263,7 +7263,7 @@ void release_signal(rt_model_t *m, rt_signal_t *s, int offset, size_t count)
 
    if (unlikely(s->shared.flags & SIG_F_ISLAND)) {
       assert(m->can_create_delta);
-      if (rt_island_vpi_release_slice(m, s, offset, count))
+      if (rt_island_release_slice(m, s, offset, count, false))
          return;
    }
 
