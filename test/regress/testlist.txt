@@ -3608,3 +3608,4 @@ svsim_wide2     shell
 svsim_strict1   shell
 vlog_island_recheck1 shell
 svsim_sens1     shell
+svsim_nbaglitch1 shell

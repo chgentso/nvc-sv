@@ -606,6 +606,38 @@ static void classify_procs(svsim_model_t *m, mir_unit_t *inst_mu)
             changed = true;
          }
       }
+      // Each non-blocking assignment is an update event (IEEE 1800-2017
+      // 10.4.2): r <= 0; r <= 'x changes r and changes it back, which
+      // wakes a combinational process reading r.  A flip-flop cone commits
+      // only the final value of a register without an overwritten value
+      // log (glitch_off), so a combinational process in the kernel that
+      // reads such a register (one an execution of its flip-flop process
+      // may assign twice, island_sig_t multi_nba) would never see the
+      // change: its flip-flop writers stay in the kernel too (cone readers
+      // see the glitch through x_svsim_glitch)
+      for (uint32_t p = 0; p < isl->nprocs; p++) {
+         const island_proc_t *rp = &(isl->procs[p]);
+         if (m->proc_ej[p] == SVSIM_EJ_NONE || rp->kind == IPROC_FF)
+            continue;
+         for (uint32_t j = 0; j < rp->nreads; j++) {
+            const uint32_t sig = rp->reads[j];
+            const island_sig_t *s = &(isl->sigs[sig]);
+            if (!s->multi_nba || s->glitch_off != 0 || s->nelems != 1)
+               continue;
+            for (uint32_t q = 0; q < isl->nprocs; q++) {
+               const island_proc_t *wp = &(isl->procs[q]);
+               if (m->proc_ej[q] != SVSIM_EJ_NONE || wp->kind != IPROC_FF)
+                  continue;
+               for (uint32_t k = 0; k < wp->nwrites; k++) {
+                  if (wp->writes[k] == sig) {
+                     eject_proc(m, q, SVSIM_EJ_GLITCH);
+                     changed = true;
+                     break;
+                  }
+               }
+            }
+         }
+      }
       for (uint32_t p = 0; p < isl->nprocs; p++) {
          const island_proc_t *ip = &(isl->procs[p]);
          if (m->proc_ej[p] == SVSIM_EJ_NONE)
