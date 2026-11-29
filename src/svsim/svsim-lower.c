@@ -1331,18 +1331,27 @@ static void order_cones(svsim_model_t *m)
       i = end;
    }
 
-   // Chunk functions of at most SVSIM_CHUNK_NODES nodes
+   for (uint32_t i = 0; i < m->n_live; i++)
+      cones[m->order[i]].order = i;
+}
+
+// Chunk functions of at most SVSIM_CHUNK_NODES nodes, a cone with a
+// 2-state variant counting twice: a chunk function that grows past the
+// size the JIT compiles with optimisation (jit_llvm_base_olevel) runs
+// unoptimised code
+static void assign_chunks(svsim_model_t *m)
+{
    uint32_t chunk = 0, local = 0, nodes = 0;
    for (uint32_t i = 0; i < m->n_live; i++) {
-      scone_t *c = &(cones[m->order[i]]);
-      if (local > 0 && nodes + c->nodes > SVSIM_CHUNK_NODES) {
+      scone_t *c = &(m->cones.items[m->order[i]]);
+      const uint32_t cn = (c->flags & SVSIM_CF_FAST) ? 2 * c->nodes : c->nodes;
+      if (local > 0 && nodes + cn > SVSIM_CHUNK_NODES) {
          chunk++;
          local = nodes = 0;
       }
-      c->order = i;
       c->chunk = chunk;
       c->local = local++;
-      nodes += c->nodes;
+      nodes += cn;
    }
    m->n_chunks = m->n_live > 0 ? chunk + 1 : 0;
 }
@@ -1469,6 +1478,8 @@ static void decide_fast(svsim_model_t *m)
       }
       if (!four_state)
          continue;   // The exact variant is already two-state
+      else if (2 * c->nodes > SVSIM_CHUNK_NODES)
+         continue;   // Both variants would not fit one chunk function
 
       bool moves = true;
       for (uint32_t k = 0; k < c->members.count && moves; k++) {
@@ -1959,6 +1970,7 @@ static svsim_model_t *svsim_model_build(vlog_node_t body, ident_t qual,
    finish_net_flags(m);
    decide_fast(m);
    decide_unmarked(m);
+   assign_chunks(m);
 
    *why = SVSIM_FB_NONE;
    return m;
