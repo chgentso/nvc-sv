@@ -67,6 +67,15 @@
 
 #define WHITESPACE " \t\r\n"
 #define TIMEOUT    10
+
+// Seconds a test may run: TIMEOUT, or NVC_REGR_TIMEOUT for slow builds
+// (e.g. AddressSanitizer)
+static unsigned test_timeout(void)
+{
+   const char *env = getenv("NVC_REGR_TIMEOUT");
+   const int n = env ? atoi(env) : 0;
+   return n > 0 ? n : TIMEOUT;
+}
 #define OUTFILE    ".test.out"
 
 #define ANSI_RESET      0
@@ -210,7 +219,7 @@ static DWORD win32_timeout_thread(LPVOID lpParam)
 {
    HANDLE hProcess = (HANDLE)lpParam;
 
-   if (WaitForSingleObject(hProcess, TIMEOUT * 1000) == WAIT_TIMEOUT) {
+   if (WaitForSingleObject(hProcess, test_timeout() * 1000) == WAIT_TIMEOUT) {
       if (!TerminateProcess(hProcess, 0x500))
          win32_error("TerminateProcess");
    }
@@ -697,7 +706,7 @@ static run_status_t run_cmd(FILE *log, arglist_t **args)
 
       signal(SIGALRM, signal_handler);
       signal(SIGCHLD, signal_handler);
-      alarm(TIMEOUT);
+      alarm(test_timeout());
       pause();
       signal(SIGALRM, SIG_DFL);
       signal(SIGCHLD, SIG_DFL);
