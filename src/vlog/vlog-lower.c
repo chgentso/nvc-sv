@@ -41629,7 +41629,8 @@ static void vlog_island_arm_snapshot(vlog_gen_t *g, const vlog_island_t *isl,
                           mir_const(mu, t_offset, 0), word);
 }
 
-static mir_block_t vlog_island_arm_check(vlog_gen_t *g, const island_proc_t *ip)
+static mir_block_t vlog_island_arm_check(vlog_gen_t *g, const island_proc_t *ip,
+                                         bool recheck)
 {
    // Skip a fused always @(...) block until one of its event expressions
    // has a value different from the one it had when the simulation started
@@ -41653,6 +41654,19 @@ static mir_block_t vlog_island_arm_check(vlog_gen_t *g, const island_proc_t *ip)
    mir_value_t waiting = mir_build_cmp(mu, MIR_CMP_EQ, word,
                                        mir_const(mu, t_offset,
                                                  ISLAND_ARM_WAITING));
+
+   // Running a block whose inputs did not change again changes nothing
+   // unless it reports a violation (RECHECK): skip the tests once armed
+   mir_block_t body_bb = MIR_NULL_BLOCK;
+   if (!recheck) {
+      body_bb = mir_add_block(mu);
+      mir_block_t check_bb = mir_add_block(mu);
+      mir_value_t armed = mir_build_cmp(mu, MIR_CMP_EQ, word,
+                                        mir_const(mu, t_offset,
+                                                  ISLAND_ARM_ARMED));
+      mir_build_cond(mu, armed, body_bb, check_bb);
+      mir_set_cursor(mu, check_bb, MIR_APPEND);
+   }
 
    mir_value_t changed = mir_build_cmp(mu, MIR_CMP_EQ, word,
                                        mir_const(mu, t_offset,
@@ -41682,9 +41696,16 @@ static mir_block_t vlog_island_arm_check(vlog_gen_t *g, const island_proc_t *ip)
    mir_block_t skip_bb = mir_add_block(mu);
    mir_build_cond(mu, changed, arm_bb, skip_bb);
 
+   mir_set_cursor(mu, arm_bb, MIR_APPEND);
+   if (!recheck) {
+      vlog_island_arm_set(g, ip, ISLAND_ARM_ARMED);
+      mir_build_jump(mu, body_bb);
+      mir_set_cursor(mu, body_bb, MIR_APPEND);
+      return skip_bb;
+   }
+
    // The values are kept when the block has run (vlog_island_run_done),
    // so a speculative variant that deopts in the block keeps none
-   mir_set_cursor(mu, arm_bb, MIR_APPEND);
    g->island_run_vals = xmalloc_array(ip->n_arm, sizeof(mir_value_t));
    memcpy(g->island_run_vals, values, ip->n_arm * sizeof(mir_value_t));
    return skip_bb;
@@ -41860,7 +41881,8 @@ static void vlog_island_guard_snapshot(vlog_gen_t *g, const island_proc_t *ip)
 }
 
 static mir_block_t vlog_island_guard_check(vlog_gen_t *g,
-                                           const island_proc_t *ip)
+                                           const island_proc_t *ip,
+                                           bool recheck)
 {
    // Run an always @* or always_comb block only when a signal it reads
    // changed since it last ran (island_proc_t guard_off), as without
@@ -41876,6 +41898,19 @@ static mir_block_t vlog_island_guard_check(vlog_gen_t *g,
                             mir_const(mu, t_offset, ip->guard_off),
                             mir_const(mu, t_offset, -1),
                             mir_const(mu, t_offset, 0)));
+   // Without RECHECK only an always @* block waiting for its first event
+   // is tested (vlog_island_arm_check)
+   mir_block_t body_bb = MIR_NULL_BLOCK;
+   if (!recheck) {
+      body_bb = mir_add_block(mu);
+      mir_block_t check_bb = mir_add_block(mu);
+      mir_value_t ran = mir_build_cmp(mu, MIR_CMP_EQ, word,
+                                      mir_const(mu, t_offset,
+                                                ISLAND_GUARD_ALWAYS));
+      mir_build_cond(mu, ran, body_bb, check_bb);
+      mir_set_cursor(mu, check_bb, MIR_APPEND);
+   }
+
    mir_value_t changed = mir_build_cmp(mu, MIR_CMP_EQ, word,
                                        mir_const(mu, t_offset,
                                                  ISLAND_GUARD_RUN));
@@ -41897,6 +41932,17 @@ static mir_block_t vlog_island_guard_check(vlog_gen_t *g,
    mir_build_cond(mu, changed, run_bb, skip_bb);
 
    mir_set_cursor(mu, run_bb, MIR_APPEND);
+   if (!recheck) {
+      mir_build_island_store(mu, g->island_state,
+                             mir_const(mu, t_offset, ip->guard_off),
+                             mir_const(mu, t_offset, -1),
+                             mir_const(mu, t_offset, 0),
+                             mir_const_vec(mu, t_vec64, ISLAND_GUARD_ALWAYS,
+                                           0));
+      mir_build_jump(mu, body_bb);
+      mir_set_cursor(mu, body_bb, MIR_APPEND);
+      return skip_bb;
+   }
    g->island_run_vals = xmalloc_array(MAX(ip->n_guard, 1u),
                                       sizeof(mir_value_t));
    memcpy(g->island_run_vals, cur, ip->n_guard * sizeof(mir_value_t));
@@ -41936,11 +41982,15 @@ static void vlog_lower_island_comb_proc(vlog_gen_t *g, const island_proc_t *ip,
    vlog_node_t s = ip->stmt;
    g->island_cur_proc = pidx;
 
+   // A block that reports unique or priority case violations must not
+   // run again without an event: it would report them again
+   const bool recheck = ip->kind == IPROC_COMB && ukind[pidx] != 0;
    mir_block_t after_bb = MIR_NULL_BLOCK;
    if (ip->arm_off != 0)
-      after_bb = vlog_island_arm_check(g, ip);
-   else if (ip->guard_off != 0 && g->island != NULL)
-      after_bb = vlog_island_guard_check(g, ip);
+      after_bb = vlog_island_arm_check(g, ip, recheck);
+   else if (ip->guard_off != 0 && g->island != NULL
+            && (recheck || ip->guard_star))
+      after_bb = vlog_island_guard_check(g, ip, recheck);
 
    if (ip->kind == IPROC_ASSIGN)
       vlog_assign_variable(g, vlog_target(s), MIR_NULL_VALUE, vlog_value(s));
@@ -41962,7 +42012,8 @@ static void vlog_lower_island_comb_proc(vlog_gen_t *g, const island_proc_t *ip,
 
    if (!mir_is_null(after_bb)) {
       if (!mir_block_finished(g->mu, MIR_NULL_BLOCK)) {
-         vlog_island_run_done(g, ip);
+         if (g->island_run_vals != NULL)
+            vlog_island_run_done(g, ip);
          mir_build_jump(g->mu, after_bb);
       }
       free(g->island_run_vals);

@@ -136,8 +136,10 @@ typedef struct {
    uint32_t          *arm_sig;
    bool              *arm_init;
    uint32_t           arm_tmp;   // Scratch planes shared by the island
-   // An always @* or always_comb block without arm_off runs only when a
-   // signal it reads and does not write changed since it last ran:
+   // An always @* block without arm_off runs only after a signal it reads
+   // and does not write changed from its value at time zero, and one that
+   // reports unique or priority violations (or such an always_comb block)
+   // only when one changed since it last ran:
    // guard_off is the offset of its state word (0 if the block always
    // runs, see ISLAND_GUARD_*), guard_snap[k] the a-plane offset of the
    // copy of island signal guard_sig[k] (b plane after it), guard_init[k]
@@ -154,6 +156,7 @@ typedef struct {
 // State word of an island_proc_t run guard
 #define ISLAND_GUARD_RUN    0   // Runs on the next evaluation
 #define ISLAND_GUARD_CHECK  1   // Runs when a guard signal changed
+#define ISLAND_GUARD_ALWAYS 2   // Has run: runs on every evaluation
 
 // State word of a fused always @(...) block (island_proc_t arm_off)
 #define ISLAND_ARM_NONE     0   // No snapshot: the block always runs
