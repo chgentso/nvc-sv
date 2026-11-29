@@ -85,6 +85,10 @@ typedef struct {
    const uint32_t *cone_local;  // [ncones] case label
    const uint32_t *cone_first;  // [ncones + 1] into procs
    const uint32_t *procs;       // Island processes, evaluation order
+   const bool     *cone_fast;   // [ncones] with a 2-state variant
+   const uint32_t *restore_first;  // [ncones + 1] into restore
+   const uint32_t *restore;     // Island signals the 2-state variant puts
+                                // back before it returns a deopt code
 } vlog_svsim_chunk_t;
 
 void vlog_lower_svsim_chunk(mir_context_t *mc, vlog_node_t body, ident_t qual,

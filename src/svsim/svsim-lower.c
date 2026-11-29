@@ -87,6 +87,8 @@ typedef struct {
    bool              dead;         // Merged into another cone
    bool              has_comb;     // Contains a combinational process
    u32_list_t        succ;         // Combinational successors (bit level)
+   u32_list_t        restore;      // SVSIM_CF_FAST: nets its 2-state
+                                   // variant puts back before a deopt
 } scone_t;
 
 typedef struct {
@@ -249,6 +251,7 @@ static void svsim_model_free(svsim_model_t *m)
       ACLEAR(c->reads);
       ACLEAR(c->writes);
       ACLEAR(c->succ);
+      ACLEAR(c->restore);
    }
    ACLEAR(m->cones);
    ACLEAR(m->edges);
@@ -679,7 +682,8 @@ static uint32_t find_edge(svsim_model_t *m, uint32_t net, uint8_t edge,
 // ("early" reads).  A variable the process assigns as a whole with a
 // blocking assignment on every path before it reads it does not make its
 // value an input: the process need not wake when it changes (its own
-// stores included).  Anything not understood counts as an early read.
+// stores included), and the 2-state variant need not put it back
+// (decide_fast).  Anything not understood counts as an early read.
 typedef struct {
    hset_t *early;     // Declarations read before they are assigned
    bool    unknown;   // A call: every read is early
@@ -1398,6 +1402,117 @@ static uint32_t ff_shadow_words(svsim_model_t *m, const scone_t *c)
    return words + (targets + 63) / 64;
 }
 
+// The 2-state variant of a cone (SVSIM_CF_FAST, vlog_svsim_fast_entry)
+// may return a deopt code after some of its stores; the exact variant then
+// runs from the values the cone started with.  Its stores before the
+// deopt point are the ones the exact variant makes on the same path, so
+// only a net that the cone may read before it writes it must be put back:
+// a net a process reads and writes with a blocking assignment.  Merged
+// cones are in evaluation order, so a net one member writes and a later
+// one reads needs nothing.  A memory cannot be put back: a cone that
+// reads and writes one with blocking assignments has no 2-state variant.
+#define SVSIM_FAST_RESTORE_WORDS 32
+
+static bool svsim_fast_enabled(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *env = getenv("NVC_SVSIM_2S_LOWER");
+      on = env == NULL || *env == '\0' || *env != '0';
+   }
+   return on;
+}
+
+static void decide_fast(svsim_model_t *m)
+{
+   if (!svsim_fast_enabled())
+      return;
+
+   const vlog_island_t *isl = m->isl;
+   for (uint32_t i = 0; i < m->n_live; i++) {
+      scone_t *c = &(m->cones.items[m->order[i]]);
+
+      bool four_state = false;
+      for (uint32_t j = 0; j < c->reads.count && !four_state; j++) {
+         const island_sig_t *s = m->nets[c->reads.items[j]].sig;
+         four_state = !s->two_state || s->nelems > 1;
+      }
+      if (!four_state)
+         continue;   // The exact variant is already two-state
+
+      // A net needs putting back when the first member that reads it
+      // comes no later than the first that writes it with a blocking
+      // assignment
+      bool ok = true;
+      uint32_t words = 0;
+      for (uint32_t k = 0; k < c->members.count && ok; k++) {
+         const island_proc_t *ip = &(isl->procs[c->members.items[k]]);
+         nba_scan_t ns = { .model = m, .nba = NULL };
+         if (ip->kind == IPROC_FF) {
+            ns.nba = hset_new(16);
+            vlog_visit(ip->stmt, nba_scan_cb, &ns);
+         }
+         early_ctx_t ec;
+         early_analyse(ip, &ec);
+         for (uint32_t j = 0; j < ip->nwrites && ok; j++) {
+            const uint32_t w = ip->writes[j];
+            const island_sig_t *s = &(isl->sigs[w]);
+            if (list_contains(&(c->restore), w))
+               continue;
+            if (!early_read(&ec, s)) {
+               // Assigned before it is read: by this member on every
+               // path, and no earlier member reads it (merged cones are
+               // in evaluation order and the earlier members' reads are
+               // checked when they are visited)
+               bool earlier = false;
+               for (uint32_t q = 0; q < k && !earlier; q++) {
+                  const island_proc_t *iq =
+                     &(isl->procs[c->members.items[q]]);
+                  for (uint32_t r = 0; r < iq->nreads && !earlier; r++)
+                     earlier = iq->reads[r] == w;
+               }
+               if (!earlier)
+                  continue;
+            }
+            if (ns.nba != NULL
+                && (hset_contains(ns.nba, s->decl)
+                    || (s->port != NULL && hset_contains(ns.nba, s->port))))
+               continue;   // Non-blocking: written to the next values
+
+            bool read_first = false, written_before = false;
+            for (uint32_t q = 0; q <= k && !read_first; q++) {
+               const island_proc_t *iq = &(isl->procs[c->members.items[q]]);
+               for (uint32_t r = 0; r < iq->nreads && !read_first; r++)
+                  read_first = iq->reads[r] == w;
+               if (q < k) {
+                  for (uint32_t x = 0; x < iq->nwrites; x++)
+                     written_before |= iq->writes[x] == w;
+                  if (written_before)
+                     break;
+               }
+            }
+            if (!read_first || written_before)
+               continue;
+
+            if (s->nelems > 1)
+               ok = false;
+            else {
+               words += 2 * s->nwords;
+               APUSH(c->restore, w);
+            }
+         }
+         if (ns.nba != NULL)
+            hset_free(ns.nba);
+         hset_free(ec.early);
+      }
+
+      if (ok && words <= SVSIM_FAST_RESTORE_WORDS)
+         c->flags |= SVSIM_CF_FAST;
+      else
+         ATRIM(c->restore, 0);
+   }
+}
+
 static void finish_net_flags(svsim_model_t *m)
 {
    for (uint32_t n = 0; n < m->nnets; n++) {
@@ -1639,6 +1754,12 @@ static void dump_desc(const svsim_model_t *m, const svsim_desc_t *d)
       printf(" w=");
       for (uint32_t j = 0; j < c->nwrites; j++)
          printf("%s%u", j > 0 ? "," : "", d->list[c->writes + j]);
+      if (sc->restore.count > 0) {
+         printf(" restore=");
+         for (uint32_t j = 0; j < sc->restore.count; j++)
+            printf("%s%u", j > 0 ? "," : "",
+                   m->nets[sc->restore.items[j]].desc);
+      }
       printf(" lines=");
       for (uint32_t j = 0; j < sc->members.count; j++)
          print_line_of(m->isl->procs[sc->members.items[j]].stmt, j > 0);
@@ -1755,6 +1876,7 @@ static svsim_model_t *svsim_model_build(vlog_node_t body, ident_t qual,
 
    order_cones(m);
    finish_net_flags(m);
+   decide_fast(m);
 
    *why = SVSIM_FB_NONE;
    return m;
@@ -1921,11 +2043,15 @@ void vlog_svsim_emit_funcs(vlog_svsim_ctx_t *ctx, mir_context_t *mc,
    svsim_model_t *m = ctx->model;
 
    u32_list_t local = AINIT, first = AINIT, procs = AINIT;
+   u32_list_t rfirst = AINIT, restore = AINIT;
+   A(bool) fast = AINIT;
    for (uint32_t c = 0; c < m->n_chunks; c++) {
       ATRIM(local, 0);
       ATRIM(first, 0);
       ATRIM(procs, 0);
-
+      ATRIM(rfirst, 0);
+      ATRIM(restore, 0);
+      ATRIM(fast, 0);
       for (uint32_t i = 0; i < m->n_live; i++) {
          const scone_t *sc = &(m->cones.items[m->order[i]]);
          if (sc->chunk != c)
@@ -1934,8 +2060,13 @@ void vlog_svsim_emit_funcs(vlog_svsim_ctx_t *ctx, mir_context_t *mc,
          APUSH(first, procs.count);
          for (uint32_t j = 0; j < sc->members.count; j++)
             APUSH(procs, sc->members.items[j]);
+         APUSH(fast, !!(sc->flags & SVSIM_CF_FAST));
+         APUSH(rfirst, restore.count);
+         for (uint32_t j = 0; j < sc->restore.count; j++)
+            APUSH(restore, sc->restore.items[j]);
       }
       APUSH(first, procs.count);
+      APUSH(rfirst, restore.count);
 
       const vlog_svsim_chunk_t chunk = {
          .isl        = m->isl,
@@ -1950,6 +2081,9 @@ void vlog_svsim_emit_funcs(vlog_svsim_ctx_t *ctx, mir_context_t *mc,
          .cone_local = local.items,
          .cone_first = first.items,
          .procs      = procs.items,
+         .cone_fast  = fast.items,
+         .restore_first = rfirst.items,
+         .restore    = restore.items,
       };
       vlog_lower_svsim_chunk(mc, body, qual, svsim_chunk_sym(qual, c),
                              &chunk);
@@ -1958,6 +2092,9 @@ void vlog_svsim_emit_funcs(vlog_svsim_ctx_t *ctx, mir_context_t *mc,
    ACLEAR(local);
    ACLEAR(first);
    ACLEAR(procs);
+   ACLEAR(rfirst);
+   ACLEAR(restore);
+   ACLEAR(fast);
 }
 
 void vlog_svsim_free(vlog_svsim_ctx_t *ctx)

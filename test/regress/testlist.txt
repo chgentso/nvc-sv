@@ -3570,3 +3570,4 @@ svsim_ff1       shell
 svsim_mem1      shell
 svsim_ff2       shell
 svsim_fin1      shell
+svsim_2s1       shell

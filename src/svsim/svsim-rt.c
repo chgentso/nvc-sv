@@ -238,9 +238,13 @@ struct _rt_svsim_mgr {
    u32_list_t      pubq;
    uint32_t        pass_limit;
 
+   bool            fast2s;       // Run 2-state variants (NVC_SVSIM_2S)
+
    // Statistics
    uint64_t        n_visits;
    uint64_t        n_marks;
+   uint64_t        n_fast;       // Calls of a 2-state variant
+   uint64_t        n_deopt[SVSIM_DEOPT_COUNT];
 };
 
 static void svsim_kernel_publish(void *arg, rt_svsim_mgr_t *mgr,
@@ -715,11 +719,20 @@ static inline bool svsim_call(rt_svsim_mgr_t *mgr, uint32_t id, uint32_t mode)
 {
    const svsim_disp_t *e = &(mgr->disp[id]);
    mgr->n_visits++;
+   if ((e->flags & SVSIM_CF_FAST) && mgr->fast2s
+       && (mode == SVSIM_MODE_EXACT || mode == SVSIM_MODE_SAMPLE)) {
+      // The 2-state variant (svsim.h, "Result of a generated function")
+      mode = (mode == SVSIM_MODE_SAMPLE)
+         ? SVSIM_MODE_SAMPLE_FAST : SVSIM_MODE_FAST;
+      mgr->n_fast++;
+   }
    int32_t rc = (*e->fn)(e->aux, e->ctx, e->local, mode);
    if (likely(rc == SVSIM_OK))
       return true;
    else if (rc > 0) {
-      // Deopt: nothing was stored, run the exact variant
+      // Deopt: run the exact variant
+      if (rc < SVSIM_DEOPT_COUNT)
+         mgr->n_deopt[rc]++;
       const uint32_t exact = (mode == SVSIM_MODE_SAMPLE_FAST)
          ? SVSIM_MODE_SAMPLE : SVSIM_MODE_EXACT;
       if (mode != exact) {
@@ -1394,6 +1407,9 @@ rt_svsim_mgr_t *rt_svsim_mgr_new(rt_model_t *m, const svsim_kernel_ops_t *ops,
    mgr->phase   = PHASE_AFTER;
    mgr->serial  = 1;
    mgr->pass_limit = SVSIM_DEFAULT_PASS_LIMIT;
+
+   const char *fenv = getenv("NVC_SVSIM_2S");
+   mgr->fast2s = fenv == NULL || *fenv == '\0' || *fenv != '0';
    return mgr;
 }
 
@@ -1401,6 +1417,24 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
 {
    if (mgr == NULL)
       return;
+
+   const char *senv = getenv("NVC_SVSIM_STATS");
+   if (senv != NULL && atoi(senv) > 0 && mgr->finished) {
+      uint64_t ndeopt = 0;
+      for (int i = 1; i < SVSIM_DEOPT_COUNT; i++)
+         ndeopt += mgr->n_deopt[i];
+      printf("SVSIM-RUN: visits=%"PRIu64" fast=%"PRIu64" deopt=%"PRIu64
+             " (%.2f%% of fast) unknown=%"PRIu64" memrow=%"PRIu64
+             " xstore=%"PRIu64" other=%"PRIu64"\n",
+             mgr->n_visits, mgr->n_fast, ndeopt,
+             mgr->n_fast ? 100.0 * ndeopt / mgr->n_fast : 0.0,
+             mgr->n_deopt[SVSIM_DEOPT_UNKNOWN],
+             mgr->n_deopt[SVSIM_DEOPT_MEMROW],
+             mgr->n_deopt[SVSIM_DEOPT_XSTORE],
+             ndeopt - mgr->n_deopt[SVSIM_DEOPT_UNKNOWN]
+             - mgr->n_deopt[SVSIM_DEOPT_MEMROW]
+             - mgr->n_deopt[SVSIM_DEOPT_XSTORE]);
+   }
 
    for (unsigned i = 0; i < mgr->modules.count; i++) {
       rt_svsim_module_t *mod = mgr->modules.items[i];

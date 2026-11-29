@@ -14,14 +14,14 @@ SVSIM-DESC: WF.D_TOP#0 procs=1/1 cones=1 (assign=1 comb=0 ff=0 merged=0) nets=14
   net 11 r w=1 off=10 child=1 observer
   net 12 v w=1 off=11 child=2 observer
   net 13 yl w=1 off=12 child=1 observer
-  cone 0 assign chunk=0.0 level=0 reset_run r=0,1,2,3,4 w=5 lines=117
+  cone 0 assign chunk=0.0 level=0 fast,reset_run r=0,1,2,3,4 w=5 lines=117
 SVSIM: WF.D_TOP#0 svsim (1 cones)
 SVSIM-DESC: WF.D_CHAIN#0 procs=3/3 cones=1 (assign=1 comb=0 ff=0 merged=2) nets=4 (pub=0 port=2 clock=0 mem=0 bitorder=0) edges=0 levels=1 regions=0 max_region=0 chunks=1 shadow=0 block=2 conn(alias=0 expr=0)
   net 0 a w=8 slot=0 port,in
   net 1 t1 w=8 off=0
   net 2 t2 w=8 off=1
   net 3 y w=8 slot=1 port,out
-  cone 0 assign chunk=0.0 level=0 reset_run r=0 w=3,2,1 lines=7,8,9
+  cone 0 assign chunk=0.0 level=0 fast,reset_run r=0 w=3,2,1 lines=7,8,9
 SVSIM: WF.D_CHAIN#0 svsim (1 cones)
 SVSIM-DESC: WF.D_COMB#0 procs=4/4 cones=2 (assign=0 comb=2 ff=0 merged=2) nets=6 (pub=0 port=4 clock=0 mem=0 bitorder=0) edges=0 levels=1 regions=0 max_region=0 chunks=1 shadow=0 block=2 conn(alias=0 expr=0)
   net 0 a w=4 slot=0 port,in
@@ -30,8 +30,8 @@ SVSIM-DESC: WF.D_COMB#0 procs=4/4 cones=2 (assign=0 comb=2 ff=0 merged=2) nets=6
   net 3 c w=4 off=1
   net 4 y w=4 slot=2 port,out
   net 5 z w=4 slot=3 port,out
-  cone 0 comb chunk=0.0 level=0 reset_run r=0,1 w=4,3,2 lines=16,17,18
-  cone 1 comb chunk=0.1 level=0 arm_wait r=0,1 w=5 lines=19
+  cone 0 comb chunk=0.0 level=0 fast,reset_run r=0,1 w=4,3,2 lines=16,17,18
+  cone 1 comb chunk=0.1 level=0 fast,arm_wait r=0,1 w=5 lines=19
 SVSIM: WF.D_COMB#0 svsim (2 cones)
 SVSIM-DESC: WF.D_FF#0 procs=2/3 cones=2 (assign=0 comb=0 ff=2 merged=0) nets=7 (pub=3 port=6 clock=2 mem=1 bitorder=0) edges=2 levels=0 regions=0 max_region=0 chunks=1 shadow=4 block=4 conn(alias=0 expr=0) ejected:glitch=1
   net 0 rst_n w=1 slot=0 clock,port,in
@@ -43,24 +43,24 @@ SVSIM-DESC: WF.D_FF#0 procs=2/3 cones=2 (assign=0 comb=0 ff=2 merged=0) nets=7 (
   net 6 rd w=8 slot=5 port,out
   edge 0 posedge clk
   edge 1 negedge rst_n async
-  cone 0 ff chunk=0.0 level=0 edge=0 async=1 r=0,1 w=2,3 lines=27
-  cone 1 ff chunk=0.1 level=0 edge=0 r=3,2 w=6 lines=37
+  cone 0 ff chunk=0.0 level=0 fast edge=0 async=1 r=0,1 w=2,3 lines=27
+  cone 1 ff chunk=0.1 level=0 fast edge=0 r=3,2 w=6 lines=37
   kernel glitch line=33
 SVSIM: WF.D_FF#0 svsim (2 cones)
 SVSIM-DESC: WF.D_BITS#0 procs=4/4 cones=4 (assign=4 comb=0 ff=0 merged=0) nets=2 (pub=0 port=2 clock=0 mem=0 bitorder=1) edges=0 levels=4 regions=1 max_region=4 chunks=1 shadow=0 block=0 conn(alias=0 expr=0)
   net 0 a w=1 slot=0 port,in
   net 1 v w=4 slot=1 port,out,bitorder
-  cone 0 assign chunk=0.0 level=0 reset_run,region r=0 w=1 lines=43
-  cone 1 assign chunk=0.1 level=1 reset_run r=1 w=1 lines=44
-  cone 2 assign chunk=0.2 level=2 reset_run r=1,0 w=1 lines=45
-  cone 3 assign chunk=0.3 level=3 reset_run r=1 w=1 lines=46
+  cone 0 assign chunk=0.0 level=0 fast,reset_run,region r=0 w=1 lines=43
+  cone 1 assign chunk=0.1 level=1 fast,reset_run r=1 w=1 restore=1 lines=44
+  cone 2 assign chunk=0.2 level=2 fast,reset_run r=1,0 w=1 restore=1 lines=45
+  cone 3 assign chunk=0.3 level=3 fast,reset_run r=1 w=1 restore=1 lines=46
 SVSIM: WF.D_BITS#0 svsim (4 cones)
 SVSIM-DESC: WF.D_LOOP#0 cycle_cones=3 false_edges=0
 SVSIM: WF.D_LOOP#0 islands (comb cycle)
 SVSIM-DESC: WF.D_PUB#0 procs=1/3 cones=1 (assign=1 comb=0 ff=0 merged=0) nets=2 (pub=1 port=1 clock=0 mem=0 bitorder=0) edges=0 levels=1 regions=0 max_region=0 chunks=1 shadow=0 block=1 conn(alias=0 expr=0) ejected:syscall=1 multi_driver_target=1
   net 0 s w=4 off=0 pub,in
   net 1 y w=4 slot=0 port,out
-  cone 0 assign chunk=0.0 level=0 reset_run r=0 w=1 lines=62
+  cone 0 assign chunk=0.0 level=0 fast,reset_run r=0 w=1 lines=62
   kernel multi_driver_target line=61
   kernel syscall line=63
 SVSIM: WF.D_PUB#0 svsim (1 cones)
@@ -71,8 +71,8 @@ SVSIM-DESC: WF.D_MISC#0 procs=3/9 cones=2 (assign=2 comb=0 ff=0 merged=1) nets=6
   net 3 k w=4 off=1 pub,in
   net 4 k2 w=4 slot=2 port,out
   net 5 g w=4 slot=3 pub,port
-  cone 0 assign chunk=0.0 level=0 reset_run r=0 w=2,1 lines=73,74
-  cone 1 assign chunk=0.1 level=0 reset_run r=3,0 w=4 lines=79
+  cone 0 assign chunk=0.0 level=0 fast,reset_run r=0 w=2,1 lines=73,74
+  cone 1 assign chunk=0.1 level=0 fast,reset_run r=3,0 w=4 lines=79
   kernel generate line=76
   kernel generate line=76
   kernel generate line=76
@@ -89,6 +89,6 @@ SVSIM-DESC: WF.D_TEMP#0 procs=3/3 cones=2 (assign=0 comb=2 ff=0 merged=1) nets=8
   net 5 y w=8 slot=2 port,out
   net 6 w w=8 off=3
   net 7 z w=8 slot=3 port,out
-  cone 0 comb chunk=0.0 level=0 reset_run r=0,1 w=5,2,3,4 lines=87,93
-  cone 1 comb chunk=0.1 level=0 self_read,reset_run r=0,1,6 w=6,7 lines=94
+  cone 0 comb chunk=0.0 level=0 fast,reset_run r=0,1 w=5,2,3,4 lines=87,93
+  cone 1 comb chunk=0.1 level=0 fast,self_read,reset_run r=0,1,6 w=6,7 restore=6 lines=94
 SVSIM: WF.D_TEMP#0 svsim (2 cones)
