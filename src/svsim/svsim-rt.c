@@ -1948,19 +1948,23 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
    const char *stats = getenv("NVC_SVSIM_RTSTATS");
    if (stats != NULL && *stats != '\0' && *stats != '0' && mgr->finished) {
       const uint64_t total = mgr->n_ff_runs + mgr->n_ff_skips;
-      unsigned npub = 0;
-      for (uint32_t g = 0; g < mgr->nnets; g++)
+      unsigned npub = 0, nhidden = 0;
+      for (uint32_t g = 0; g < mgr->nnets; g++) {
          npub += !!(mgr->hot[g].flags & SVSIM_NET_PUB);
+         nhidden += mgr->nets[g].sig == NULL
+            && (mgr->hot[g].flags & SVSIM_NET_HIDDEN);
+      }
       fprintf(stderr, "SVSIM-RT: ff=%u groups=%u samples=%"PRIu64
               " skipped=%"PRIu64" (%.1f%%) group-skips=%"PRIu64
               " visits=%"PRIu64" runs=%"PRIu64" copies=%"PRIu64
-              " quiet=%u%s memrel=%u arm=%s pub=%u\n", mgr->nff,
+              " quiet=%u%s memrel=%u arm=%s pub=%u hidden=%u\n",
+              mgr->nff,
               mgr->ngroups, mgr->n_ff_runs, mgr->n_ff_skips,
               total ? 100.0 * mgr->n_ff_skips / total : 0.0,
               mgr->n_group_skips, mgr->n_visits, mgr->n_runs, mgr->n_fwd,
               mgr->n_quiet, mgr->own_groups != NULL && !mgr->edge_fwd
               ? " (off)" : "", mgr->memrel.count,
-              mgr->arm_on ? "on" : "off", npub);
+              mgr->arm_on ? "on" : "off", npub, nhidden);
    }
    const char *senv = getenv("NVC_SVSIM_STATS");
    if (senv != NULL && atoi(senv) > 0 && mgr->finished) {
@@ -3760,6 +3764,18 @@ void rt_svsim_reset(rt_model_t *m, rt_svsim_mgr_t *mgr)
       else if (mgr->hot[g].flags & SVSIM_NET_TWO_STATE) {
          memset(a, 0, words * sizeof(uint64_t));
          memset(b, 0, words * sizeof(uint64_t));
+      }
+      else if ((mgr->hot[g].flags & (SVSIM_NET_HIDDEN | SVSIM_NET_ZINIT))
+               == (SVSIM_NET_HIDDEN | SVSIM_NET_ZINIT)) {
+         // A hidden net starts as z, as its kernel signal would have
+         const uint64_t tm = top_mask(n->width);
+         for (uint32_t e = 0; e < n->nelems; e++) {
+            for (uint32_t w = 0; w < n->nwords; w++) {
+               const uint64_t msk = (w == n->nwords - 1) ? tm : ~UINT64_C(0);
+               a[e * n->nwords + w] = 0;
+               b[e * n->nwords + w] = msk;
+            }
+         }
       }
       else {
          const uint64_t tm = top_mask(n->width);

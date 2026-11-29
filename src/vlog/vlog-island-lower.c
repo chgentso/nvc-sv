@@ -93,6 +93,15 @@ static bool m2_func_is_pure(m2_check_t *mc, vlog_node_t fn)
    return pure;
 }
 
+// Declarations whose kernel signals the instance lowering has put off
+// until svsim decided which of them it needs (vlog_island_set_pending)
+static hset_t *m2_pending_decls = NULL;
+
+void vlog_island_set_pending(hset_t *decls)
+{
+   m2_pending_decls = decls;
+}
+
 static bool m2_decl_in_island(mir_unit_t *inst_mu, hash_t *sig_map,
                               vlog_node_t decl)
 {
@@ -102,6 +111,8 @@ static bool m2_decl_in_island(mir_unit_t *inst_mu, hash_t *sig_map,
 
    if (isig->gen_path != NULL)
       return true;   // Generate-local signal attached when child block runs
+   else if (m2_pending_decls != NULL && hset_contains(m2_pending_decls, decl))
+      return true;   // Signal made later if needed
 
    int hops = 0;
    mir_value_t var = mir_search_object(inst_mu, decl, &hops);

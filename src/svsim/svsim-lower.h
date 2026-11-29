@@ -76,9 +76,12 @@ svsim_fallback_t vlog_svsim_design_fallback(bool cover_counts);
 void vlog_svsim_set_run_fallback(bool fallback);
 const char *vlog_svsim_fallback_str(svsim_fallback_t why);
 
+// HIDE: declarations the access plan hides in every instance of the
+// body, whose kernel signals the lowering has not made yet; those that
+// only cones need stay without (vlog_svsim_hidden)
 vlog_svsim_ctx_t *vlog_svsim_prepare(vlog_node_t body, ident_t qual,
                                      bool is_mixed, mir_unit_t *inst_mu,
-                                     bool cover_counts);
+                                     bool cover_counts, hset_t *hide);
 void vlog_svsim_emit_init(vlog_svsim_ctx_t *ctx, mir_unit_t *inst_mu,
                           mir_value_t self);
 void vlog_svsim_emit_gen_binds(mir_context_t *mc, mir_unit_t *mu,
@@ -86,6 +89,14 @@ void vlog_svsim_emit_gen_binds(mir_context_t *mc, mir_unit_t *mu,
 void vlog_svsim_emit_funcs(vlog_svsim_ctx_t *ctx, mir_context_t *mc,
                            vlog_node_t body, ident_t qual);
 void vlog_svsim_free(vlog_svsim_ctx_t *ctx);
+
+// Whether DECL of the HIDE set of vlog_svsim_prepare has no kernel signal
+bool vlog_svsim_hidden(const vlog_svsim_ctx_t *ctx, vlog_node_t decl);
+
+// Calls FN for each net of the body svsim knows with whether a kernel
+// process reads or writes it
+void vlog_svsim_kernel_refs(const vlog_svsim_ctx_t *ctx,
+                            void (*fn)(vlog_node_t, bool, void *), void *arg);
 
 // Whether the island lowering must still run for this body
 static inline bool vlog_svsim_islands_needed(const vlog_svsim_ctx_t *ctx)
