@@ -116,7 +116,7 @@
 #include <stdbool.h>
 
 #define SVSIM_DESC_MAGIC   0x4d535653u   // "SVSM"
-#define SVSIM_ABI_VERSION  5
+#define SVSIM_ABI_VERSION  6
 
 #define SVSIM_NONE         UINT32_MAX     // Absent index
 
@@ -140,6 +140,12 @@ typedef enum {
                                      // (whole actual of child ports) so
                                      // the runtime sees its readers
    SVSIM_NET_OBS_PORT  = (1 << 11),  // Observer of a port of the body
+   SVSIM_NET_UNMARKED  = (1 << 12),  // Its combinational writer stores it
+                                     // without the mark exit unless the
+                                     // context says otherwise: no cone
+                                     // reads it and nothing the lowering
+                                     // sees observes it
+                                     // (svsim_inst_ctx_t.mark_all)
    SVSIM_NET_STATIC_MASK = 0xffff,
 
    // Run-time only
@@ -252,7 +258,10 @@ typedef struct _svsim_inst_ctx {
    uint64_t **slots;        // A word address of each port slot
    uint64_t  *shadow;       // FF next-value words (A, then B)
    uint32_t   net_base;     // Informational: instance index
-   uint32_t   cone_base;    // Informational: first cone of the instance
+   uint32_t   mark_all;     // Non-zero once stores of the instance's
+                            // SVSIM_NET_UNMARKED nets must mark: a net
+                            // may be forced, or a kernel process or VPI
+                            // observes such a net (hierarchical name)
    void      *mgr;          // rt_svsim_mgr_t, for the mark exit
    const uint32_t *net_ids; // Global net of each local net (port nets
                             // share the global net of their actual)
@@ -270,7 +279,9 @@ typedef struct _svsim_inst_ctx {
 // B words of local net `local` (for a memory: any element).  The runtime
 // wakes the readers, detects clock edges, publishes the net when the
 // kernel observes it.  Stores that leave the value unchanged must not
-// call it.
+// call it.  A combinational store of an SVSIM_NET_UNMARKED net calls it
+// only while the context's `mark_all` is non-zero (a forced value must be
+// put back at once, an observer needs the publication).
 void x_svsim_mark(svsim_inst_ctx_t *ctx, uint32_t local);
 
 // Called by a sample after a non-blocking assignment wrote element `elem`

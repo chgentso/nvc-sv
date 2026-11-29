@@ -2341,7 +2341,7 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
       ctx->next_delta  = 2 * (intptr_t)block_words * sizeof(uint64_t);
       ctx->shadow      = mgr->shadow + shadow_off;
       ctx->net_base    = i;
-      ctx->cone_base   = 0;
+      ctx->mark_all    = 0;
       ctx->mgr         = mgr;
       ctx->net_ids     = inst->net_ids;
       shadow_off += 2 * inst->mod->desc.hdr->shadow_words;
