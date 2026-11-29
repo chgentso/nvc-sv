@@ -4810,12 +4810,39 @@ static void vlog_svsim_store(vlog_gen_t *g, mir_value_t a_off,
       : mir_vec2_type(mu, size, false);
    value = mir_build_cast(mu, type, value);
 
+   // A part-select assignment to a wide net changes it only if the part
+   // differs so compare the part and make the new value of the net only
+   // when it is stored
+   mir_value_t part = MIR_NULL_VALUE, part_pos = MIR_NULL_VALUE;
+   if (net4 && size > 64 && mir_get_op(mu, value) == MIR_OP_INSERT) {
+      mir_value_t src = mir_get_arg(mu, value, 1);
+      mir_value_t p = mir_get_arg(mu, value, 0);
+      if (mir_get_op(mu, src) == MIR_OP_ISLAND_LOAD
+          && mir_get_class(mu, mir_get_type(mu, p)) == MIR_TYPE_VEC4
+          && mir_equals(mir_get_arg(mu, src, 0), g->island_state)
+          && mir_equals(mir_get_arg(mu, src, 1), a_off)
+          && mir_equals(mir_get_arg(mu, src, 2), b_off)
+          && mir_equals(mir_get_arg(mu, src, 3), elem)) {
+         part = p;
+         part_pos = mir_get_arg(mu, value, 2);
+      }
+   }
+
    mir_value_t old = mir_build_island_load(mu, type, g->island_state, a_off,
                                            b_off, elem);
    const bool is4 = mir_get_class(mu, type) == MIR_TYPE_VEC4;
-   mir_value_t neq = mir_build_test(
-      mu, mir_build_binary(mu, is4 ? MIR_VEC_CASE_NEQ : MIR_VEC_LOG_NEQ,
-                           type, old, value));
+   mir_value_t neq;
+   if (!mir_is_null(part)) {
+      mir_type_t part_type = mir_get_type(mu, part);
+      mir_value_t old_part = mir_build_extract(mu, part_type, old, part_pos);
+      neq = mir_build_test(
+         mu, mir_build_binary(mu, MIR_VEC_CASE_NEQ, part_type, old_part,
+                              part));
+   }
+   else
+      neq = mir_build_test(
+         mu, mir_build_binary(mu, is4 ? MIR_VEC_CASE_NEQ : MIR_VEC_LOG_NEQ,
+                              type, old, value));
 
    mir_block_t store_bb = mir_add_block(mu);
    if (mir_is_null(cont_bb))
@@ -4823,6 +4850,11 @@ static void vlog_svsim_store(vlog_gen_t *g, mir_value_t a_off,
    mir_build_cond(mu, neq, store_bb, cont_bb);
 
    mir_set_cursor(mu, store_bb, MIR_APPEND);
+   if (!mir_is_null(part)) {
+      mir_value_t cur = mir_build_island_load(mu, type, g->island_state, a_off,
+                                              b_off, elem);
+      value = mir_build_insert(mu, part, cur, part_pos);
+   }
    mir_build_island_store(mu, g->island_state, a_off, b_off, elem, value);
 
    mir_value_t args[] = {
