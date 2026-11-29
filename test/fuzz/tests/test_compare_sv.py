@@ -123,6 +123,35 @@ class TestWithinTime(unittest.TestCase):
                                                 rr("ref", REF)),
                          "glitch-within-time")
 
+    def test_reports_equal_per_time_step(self):
+        """Two violation reports of one time step in the other order, in
+        other delta cycles, with a monitor glitch: per-time-step equal."""
+        u = "** Warning: 85ns+1: unique case violation: no item\n"
+        p = "** Warning: 85ns+2: priority case violation: no item\n"
+        a = REF + u + p
+        b = REF.replace("FZ M 12 m0.s1 0011",
+                        "FZ M 12 m0.s1 0111\nFZ M 12 m0.s1 0011") + \
+            p.replace("+2", "+0") + u.replace("+1", "+3")
+        self.assertEqual(compare.sv_within_time(rr("default", b),
+                                                rr("ref", a)),
+                         "glitch-within-time")
+
+    def test_reports_in_another_time_step_are_not_b(self):
+        u = "** Warning: 85ns+1: unique case violation: no item\n"
+        a = REF + u
+        b = REF.replace("FZ M 12 m0.s1 0011",
+                        "FZ M 12 m0.s1 0111\nFZ M 12 m0.s1 0011") + \
+            u.replace("85ns", "95ns")
+        self.assertIsNone(compare.sv_within_time(rr("default", b),
+                                                 rr("ref", a)))
+        # a report missing or doubled is not B either
+        c = REF.replace("FZ M 12 m0.s1 0011",
+                        "FZ M 12 m0.s1 0111\nFZ M 12 m0.s1 0011")
+        self.assertIsNone(compare.sv_within_time(rr("default", c),
+                                                 rr("ref", a)))
+        self.assertIsNone(compare.sv_within_time(rr("default", c + u + u),
+                                                 rr("ref", a)))
+
     def test_value_is_not_b(self):
         b = REF.replace("FZ M 12 m0.s1 0011", "FZ M 12 m0.s1 0111")
         self.assertIsNone(compare.sv_within_time(rr("default", b),

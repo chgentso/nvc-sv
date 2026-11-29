@@ -826,8 +826,9 @@ def sv_within_time(res_a, res_b):
     if only the order of lines inside one time step differs,
     "glitch-within-time" if in addition monitors show a different number
     of changes inside a time step but every sampler, final and end-of-step
-    monitor value agrees (the LRM leaves both open in SV: process order in
-    the active region, LRM 4.6/4.7), else None."""
+    monitor value agrees and the reports are the same in every time step
+    (the LRM leaves both open in SV: process order in the active region,
+    LRM 4.6/4.7, and the 2026-11-29 per-time-step rule), else None."""
     if sv_order_only(res_a, res_b):
         return "order-within-time"
     a, b = fz_lines(res_a.text), fz_lines(res_b.text)
@@ -841,12 +842,23 @@ def sv_within_time(res_a, res_b):
                                start=1)
     if sa != sb:
         return None
-    # non-FZ lines (warnings, $finish note) in the same order
-    other = [l for l in res_a.text.splitlines() if not l.startswith("FZ ")]
-    other_b = [l for l in res_b.text.splitlines() if not l.startswith("FZ ")]
-    if other != other_b:
+    # non-FZ lines (warnings, $finish note): the same reports in every time
+    # step, in any order and in any delta cycle (per-time-step equivalence)
+    if _report_steps(res_a) != _report_steps(res_b):
         return None
     return "glitch-within-time"
+
+
+def _report_steps(res):
+    """Multiset of (time, severity, message) of the reports of a run and
+    of its other plain lines, without FZ lines, delta cycles and order."""
+    c = Counter()
+    for it in parse_nvc(res.text, drop_process=True):
+        if isinstance(it, Rec):
+            c[(it.time, it.sev, it.msg)] += 1
+        elif not it.startswith("FZ "):
+            c[("", "", it)] += 1
+    return c
 
 
 def vcd_end_of_step_equal(res_a, res_b):
