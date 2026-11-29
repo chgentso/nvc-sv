@@ -136,7 +136,10 @@ verilator --binary --timing --x-assign 0 --x-initial 0 --no-assert-case \
 (Icarus); nvc writes its VCD with `--wave`.
 
 Extra `run` keys: `lang` = `"sv"`, `std` = `"1800-2017"`, `seed`,
-`observers` (`full` or `sparse`), `clean` (no x/z by construction: every
+`observers` (`full`, `sparse` or `reduced`), `observed` (names the
+testbench itself reads or writes, always visible: the top ports as
+testbench variables and the nets of the final dump), `access_file`
+(`"access.txt"` or null) and `access` (its lines), `clean` (no x/z by construction: every
 register reset, memories initialised, division guarded, indexes in
 range, no x/z inputs or constants) and `clean_from` (first sampler cycle
 of the 2-state projection, after reset).  `end_time_ns` is
@@ -171,6 +174,23 @@ iteration of the `clk2` time step) read no name that changes at the
 | `FZ S <cycle> <o>=<v> ...` | testbench | at `c*P + 19` |
 | `FZ F <name> <value>` | testbench | outputs, and in the `full` profile up to 12 internal signals of the top module (`dut.<name>`) |
 | `FZ END` | testbench | last line before `$finish` |
+
+The `reduced` profile (tier S1R) is `sparse` plus a final dump of one to
+six nets anywhere below the DUT (`FZ F dut.u0.u1.s3 <value>`, a
+hierarchical read from the testbench), so most nets are unobserved and the
+dumped ones are observers by construction.  `access.txt`, when present, has
+one spec per line (`r:GLOB`, `rw:GLOB`, `-GLOB`, `#` comments) over paths
+like `fz_tb.dut.u0.*`.
+
+### SV whole-design cases (tier S1W)
+
+Profile `wdo`: modules may have parameters (`SModule.params`, printed
+`module m #(parameter int par0 = 5)`), set per instance (`SInst.params`,
+`m #(.par0(7)) u0 (...)`) and read like constants (generate-if
+conditions, nets computed from them); nets driven by a constant
+(`assign k0 = 5'b11000;`) wired to instance ports; a small module
+instantiated two to four times in one parent; dead logic (nets and
+registers nothing reads) and unread instance outputs.  One clock domain.
 
 Values are `%b` (MSB first, `x`/`z` in lower case), times in ns.  The
 `sparse` profile has no monitors and no VCD: monitors make every

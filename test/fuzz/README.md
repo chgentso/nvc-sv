@@ -19,6 +19,8 @@ python3 -m hdlfuzz campaign --build <nvc build dir> --seeds 0..4999 --tier V1 \
 python3 -m hdlfuzz buckets  /tmp/camp                          # bucket summary
 python3 -m unittest discover -s tests -t .                     # unit tests (no simulator needed)
 python3 -m hdlfuzz gen --tier S1 --cases 0..9 --out /tmp/svcases  # SystemVerilog cases
+python3 -m hdlfuzz gen --tier S1R --cases 0..9 --out /tmp/svr      # SV, reduced visibility
+python3 -m hdlfuzz gen --tier S1W --cases 0..9 --out /tmp/svw      # SV, whole-design optimisation targets
 python3 -m hdlfuzz probe   CASE --build <dir> --work W --a ref --b icarus  # SV triage
 python3 -m hdlfuzz reduce  CASE --build <dir> --work W --a ref --b default --out DIR
 ```
@@ -40,7 +42,7 @@ three deltas after it, so delta-timing bugs are exercised. Observers: per-signal
 monitors (`FZ M`), a per-cycle sampler (`FZ S`), a final dump (`FZ F`), the end
 marker (`FZ END`) and an optional VCD.
 
-Tier S1 (`hdlfuzz/gen_sv.py`, `--tier S1`): SystemVerilog RTL. `assign`,
+Tier S1 (`hdlfuzz/gen_sv.py`, `--tier S1`; `S1R` and `S1W` in "Reduced visibility and whole-design optimisation"): SystemVerilog RTL. `assign`,
 `always_comb`, `always @*`, `always_ff` / `always` flip-flops on both edges
 with sync or async reset, blocking and non-blocking assignments, if, case,
 casez (unique, unique0, priority), logic and bit vectors of 1 to 130 bits,
@@ -76,6 +78,8 @@ default nospec nofast specA stress icarus verilator`.  A configuration is a
 named entry in `run.CONFIGS` (elaboration and run arguments and
 environment, capabilities it needs), so new ones need no generator change.
 | `pref`, `pdefault`, `pnospec`, `pnofast` | the `probe` group, see "Late-observer probe" |
+| `acc_auto`, `acc_full`, `acc_file`, `svsim_auto`, `svsim_full`, `svsim_file` | the `vis` group, see "Reduced visibility" |
+| `paref`, `padefault`, `paauto`, `pafull`, `pafile`, `pasvauto`, `pasvfull`, `pasvfile` | the `pvis` group (late requests by name), see "Reduced visibility" |
 
 A configuration whose option the build does not know is skipped with a note.
 `--nvc-run-arg` adds arguments to every nvc run step (for triage, e.g.
@@ -113,6 +117,7 @@ also shows callbacks that run one delta cycle off).
 | `HDLFUZZ_PROBE_COUNT` | number of actions per case (default 40) |
 | `HDLFUZZ_PROBE_DRIVE=1` | the probe also puts, forces and releases random values (default: it only observes; puts and forces on islands are known to differ, see the `vhpi_probe_put1`, `vpi_probe_force2` and `vpi_probe_release2` regression tests) |
 | `HDLFUZZ_PROBE_STRICT=1` | log delta cycles, keep callback order |
+| `NVC_PROBE_BYNAME=1` | resolve the signal of every action by name at the time of the action (the `pa*` configurations set it), see "Reduced visibility" |
 
 The probe has its own regression tests (`vpi_probe_*`, `vhpi_probe_*` in
 `test/regress`): each runs a small design in the four modes and compares the
@@ -123,6 +128,70 @@ failing when it is fixed. `NVC_ISLAND_LAZY_POISON=1`
 (island.c) overwrites the kernel copy of every unpublished island signal, so a
 read that bypasses the sync hooks fails loudly: run the probe configurations
 and the regression suite with it set.
+
+## Reduced visibility and whole-design optimisation
+
+Two SV tiers and two configuration groups test an engine that keeps most
+signals hidden (`--access=auto`) and optimises the design as a whole
+(constants through ports, inlining of small instances, dead logic removed).
+Nothing in them depends on the optimisation: every result must equal the
+reference run, so they find an optimisation that changes a visible value, a
+report or the time of an event, and a hidden signal that answers a late
+request with a stale value.
+
+Tiers (`--tier`, also `hdlfuzz gen --tier`):
+
+| tier | content |
+|---|---|
+| `S1R` | the S1 designs with the `reduced` observer profile: no monitors, no VCD, the sampler and the final dump of the outputs, plus a final dump (`FZ F dut.<scope>.<net>`, hierarchical reads from the testbench) of one to six nets picked anywhere in the hierarchy, live or not. About 65% of the cases carry an access file (`access.txt`, random `r:` / `rw:` / `-` specs over scopes and nets) |
+| `S1W` | the `wdo` design profile with observers drawn from `reduced` 60%, `sparse` 30%, `full` 10%: constant tie-offs (`assign k = <constant>`) feeding ports, module parameters (`#(parameter int par0 = 5)`) set per instance and used in generate-if conditions and constant nets, small modules instantiated two to four times with differing constant ports and parameter overrides (shared bodies, so a body-wide fact must hold in every instance), dead logic (combinational cones and registers nobody reads) and instance outputs that nobody reads; one clock domain |
+
+The `S1` tier and its seeds are unchanged (same `dut.sv` and `tb.sv` for
+every seed); `wdo` is never drawn by its profile weights.
+
+Configurations (`--configs ref,default,svsim,vis`; each is skipped with a
+note while the build lacks `--access` or `--access-file`, and `*_file`
+also when the case has no access file):
+
+| name | what |
+|---|---|
+| `acc_auto`, `acc_full`, `acc_file` | `-r --access=auto`, `--access=full`, `--access-file=<case>/access.txt`, default engine |
+| `svsim_auto`, `svsim_full`, `svsim_file` | the same with `--sv-engine=fast` at elaboration |
+| `paref` | probe run by name, `--rtl-islands=off` (reference of the group) |
+| `padefault`, `paauto`, `pafull`, `pafile`, `pasvauto`, `pasvfull`, `pasvfile` | probe run by name with the default engine, or with `--sv-engine=fast`, and the access setting |
+
+The access option goes on the run step (`-r`).  The first group is compared
+with `ref` like every nvc configuration (reports, end-of-step sampler and
+final lines; class B rules as usual).
+
+Late requests by name: with `NVC_PROBE_BYNAME=1` (set by the `pa*`
+configurations) the probe resolves the signal of every action again with
+`vpi_handle_by_name` / `vhpi_handle_by_name` at the time of the action, as
+a client that attaches late does, and a script may name signals the
+discovery did not list.  A request on a signal the simulator reports as not
+visible (error text containing "not visible") is logged as the value
+`<hidden>` (get, scan, final) or the status `hidden` (callback
+registration, put, force, release).  `hdlfuzz/access.py` compares the log
+with the reference run:
+
+- a signal that is not hidden has the reference's value, line by line, so a
+  stale value is a difference (`l1-probe/.../stale-value`);
+- hidden is a property of the signal: hidden in some lines and readable in
+  others is `hidden-flips`;
+- nothing is hidden under `--access=full` (`hidden-under-full`), nothing the
+  testbench reads (`hidden-observer`: the `observed` list of case.json) and
+  nothing the access file asks for (`hidden-requested`, the last matching
+  line wins and `-` removes);
+- when the VPI header defines `vpiNvcAccess` the probe also logs a line
+  `P <t> ERROR ...` if the property and the read disagree.
+
+Smoke run (500 seeds, two workers):
+
+```
+HDLFUZZ_ALLOW_CAMPAIGN=1 HDLFUZZ_SLOT_SH=<slot script> python3 -m hdlfuzz campaign \
+  --build <build> --tier S1W --seeds 0..499 --workers 2 --out <dir> \
+  --configs ref,default,svsim,vis,pvis --icarus none --verilator none --ghdl none
+```
 
 ## Comparison levels
 
