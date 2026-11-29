@@ -177,7 +177,7 @@ static const char *svsim_eject_str(svsim_eject_t why)
 {
    static const char *map[] = {
       "none", "island", "generate", "lowering", "shared_write", "forced",
-      "glitch",
+      "glitch", "wake_cycle",
    };
    assert(why <= SVSIM_EJ_LAST);
    return map[why];
@@ -351,6 +351,117 @@ static void eject_proc(svsim_model_t *m, uint32_t p, svsim_eject_t why)
    m->proc_ej[p] = why;
 }
 
+// Combinational processes that wake each other through nets at net
+// granularity: each writes a net another one reads, around a cycle.  A
+// combinational cone may store a net more than once in one run (a
+// default value, then the value of a branch), and each store that changes
+// the net wakes its readers even when the run ends with the value it
+// started with; the runtime suppresses that only for a cone woken by its
+// own stores (svsim_self_same).  Around a cycle of two or more cones such
+// transient stores wake the cones forever, where the kernel, which waits
+// on the elements and bits a process reads, settles: those processes
+// stay in the kernel.
+static void eject_wake_cycles(svsim_model_t *m)
+{
+   const vlog_island_t *isl = m->isl;
+   const uint32_t np = isl->nprocs;
+
+   bool *comb LOCAL = xcalloc_array(MAX(1u, np), sizeof(bool));
+   uint32_t ncomb = 0;
+   for (uint32_t p = 0; p < np; p++) {
+      comb[p] = isl->procs[p].kind == IPROC_COMB
+         && m->proc_ej[p] == SVSIM_EJ_NONE;
+      ncomb += comb[p];
+   }
+   if (ncomb < 2)
+      return;
+
+   // Combinational readers of each signal (CSR)
+   uint32_t *rlo LOCAL = xcalloc_array(isl->nsigs + 1, sizeof(uint32_t));
+   for (uint32_t p = 0; p < np; p++) {
+      for (uint32_t j = 0; comb[p] && j < isl->procs[p].nreads; j++)
+         rlo[isl->procs[p].reads[j] + 1]++;
+   }
+   for (uint32_t i = 0; i < isl->nsigs; i++)
+      rlo[i + 1] += rlo[i];
+   uint32_t *rd LOCAL = xmalloc_array(MAX(1u, rlo[isl->nsigs]),
+                                      sizeof(uint32_t));
+   uint32_t *fill LOCAL = xmalloc_array(MAX(1u, isl->nsigs), sizeof(uint32_t));
+   memcpy(fill, rlo, isl->nsigs * sizeof(uint32_t));
+   for (uint32_t p = 0; p < np; p++) {
+      for (uint32_t j = 0; comb[p] && j < isl->procs[p].nreads; j++)
+         rd[fill[isl->procs[p].reads[j]]++] = p;
+   }
+
+   // Tarjan's algorithm, iterative; an edge p -> q when p writes a signal
+   // q reads.  Frames walk p's writes and each write's readers.
+   typedef struct { uint32_t p, w, r; } frame_t;
+   uint32_t *index LOCAL = xmalloc_array(MAX(1u, np), sizeof(uint32_t));
+   uint32_t *low LOCAL = xmalloc_array(MAX(1u, np), sizeof(uint32_t));
+   bool *onstack LOCAL = xcalloc_array(MAX(1u, np), sizeof(bool));
+   uint32_t *stack LOCAL = xmalloc_array(MAX(1u, np), sizeof(uint32_t));
+   frame_t *frames LOCAL = xmalloc_array(MAX(1u, np), sizeof(frame_t));
+   for (uint32_t p = 0; p < np; p++)
+      index[p] = UINT32_MAX;
+
+   uint32_t next = 0, sp = 0;
+   for (uint32_t root = 0; root < np; root++) {
+      if (!comb[root] || index[root] != UINT32_MAX)
+         continue;
+
+      uint32_t fp = 0;
+      frames[fp++] = (frame_t){ root, 0, UINT32_MAX };
+      index[root] = low[root] = next++;
+      stack[sp++] = root;
+      onstack[root] = true;
+
+      while (fp > 0) {
+         frame_t *f = &(frames[fp - 1]);
+         const island_proc_t *ip = &(isl->procs[f->p]);
+         bool pushed = false;
+         while (f->w < ip->nwrites && !pushed) {
+            const uint32_t sig = ip->writes[f->w];
+            if (f->r == UINT32_MAX)
+               f->r = rlo[sig];
+            if (f->r >= rlo[sig + 1]) {
+               f->w++;
+               f->r = UINT32_MAX;
+               continue;
+            }
+            const uint32_t q = rd[f->r++];
+            if (q == f->p)
+               continue;
+            else if (index[q] == UINT32_MAX) {
+               index[q] = low[q] = next++;
+               stack[sp++] = q;
+               onstack[q] = true;
+               frames[fp++] = (frame_t){ q, 0, UINT32_MAX };
+               pushed = true;
+            }
+            else if (onstack[q])
+               low[f->p] = MIN(low[f->p], index[q]);
+         }
+         if (pushed)
+            continue;
+
+         const uint32_t p = f->p;
+         if (low[p] == index[p]) {
+            uint32_t n = 0, base = sp;
+            do {
+               onstack[stack[--base]] = false;
+               n++;
+            } while (stack[base] != p);
+            for (uint32_t k = base; k < sp && n > 1; k++)
+               eject_proc(m, stack[k], SVSIM_EJ_WAKE_CYCLE);
+            sp = base;
+         }
+         fp--;
+         if (fp > 0)
+            low[frames[fp - 1].p] = MIN(low[frames[fp - 1].p], low[p]);
+      }
+   }
+}
+
 static void classify_procs(svsim_model_t *m, mir_unit_t *inst_mu)
 {
    const vlog_island_t *isl = m->isl;
@@ -378,6 +489,8 @@ static void classify_procs(svsim_model_t *m, mir_unit_t *inst_mu)
    }
 
    hash_free(sig_map);
+
+   eject_wake_cycles(m);
 
    // A net written by a cone must have no other writer outside the cones:
    // eject the remaining writers of a net that an ejected process writes
