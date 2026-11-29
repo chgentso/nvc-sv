@@ -1,8 +1,8 @@
 set -xe
 
 # Boundaries of svsim bodies (see svsim_comb2.sv): the output equals that
-# of --rtl-islands=off (it has no delta numbers), with the bodies taken
-# over except the one with a generate block
+# of --rtl-islands=off (it has no delta numbers), with every body taken
+# over, the assignment in a generate scope as a cone of its module
 
 unset NVC_SV_ENGINE NVC_ISLAND_FAST NVC_RTL_ISLANDS
 
@@ -27,4 +27,4 @@ diff -u <(LC_ALL=C sort off.txt) <(LC_ALL=C sort f.txt)
 for m in SVSIM_COMB2 B_BUF B_MIX B_PAIR; do
   grep -q "^SVSIM: WF.$m#0 svsim (" f.raw
 done
-grep -q '^SVSIM: WF.B_GEN#0 islands (no cones)$' f.raw
+grep -q '^SVSIM: WF.B_GEN#0 svsim (1 cones)$' f.raw

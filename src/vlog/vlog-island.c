@@ -4867,6 +4867,23 @@ static vlog_island_plan_t *island_analyze(vlog_node_t body, bool is_mixed,
       }
    }
 
+   if (flat) {
+      const int nstmts = vlog_stmts(body);
+      for (int i = 0; i < nstmts && ctx.expanded_gens != NULL; i++) {
+         vlog_node_t s = vlog_stmt(body, i);
+         if (!hset_contains(ctx.expanded_gens, s))
+            continue;
+         plan->expanded_gens = xrealloc_array(plan->expanded_gens,
+                                              plan->nexpanded_gens + 1,
+                                              sizeof(vlog_node_t));
+         plan->expanded_gens[plan->nexpanded_gens++] = s;
+      }
+      plan->ngen_ext_stmts = ctx.gen_ext_stmts.count;
+      plan->gen_ext_stmts = ctx.gen_ext_stmts.items;
+      ctx.gen_ext_stmts.items = NULL;
+      ctx.gen_ext_stmts.count = 0;
+   }
+
    for (uint32_t i = 0; i < ctx.nprocs; i++) {
       ACLEAR(ctx.procs[i].reads);
       ACLEAR(ctx.procs[i].writes);
@@ -4927,6 +4944,8 @@ void vlog_island_plan_free(vlog_island_plan_t *plan)
 
    free(plan->islands);
    free(plan->ejected_procs);
+   free(plan->expanded_gens);
+   free(plan->gen_ext_stmts);
    free(plan);
 }
 

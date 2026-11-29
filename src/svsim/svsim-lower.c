@@ -54,6 +54,10 @@
 
 #define SVSIM_CHUNK_NODES NVC_ISLAND_MAX_NODES
 
+// Variable of the instance init unit that holds the svsim instance
+// context, read by the init code of its generate scopes
+#define SVSIM_INST_VAR "$svsim_inst"
+
 typedef A(uint32_t) u32_list_t;
 
 typedef struct {
@@ -477,9 +481,7 @@ static void classify_procs(svsim_model_t *m, mir_unit_t *inst_mu)
          forced |= isl->sigs[ip->writes[j]].eject_reason
             == ISIG_EJ_FORCE_TARGET;
 
-      if (ip->from_gen)
-         eject_proc(m, p, SVSIM_EJ_GENERATE);
-      else if (forced)
+      if (forced)
          eject_proc(m, p, SVSIM_EJ_FORCED);
       else if (!vlog_island_proc_lowerable(isl, ip, sig_map, inst_mu)
                || !vlog_svsim_stmt_ok(ip->stmt))
@@ -492,12 +494,48 @@ static void classify_procs(svsim_model_t *m, mir_unit_t *inst_mu)
 
    eject_wake_cycles(m);
 
+   // A statement of a generate scope is one process of each expansion
+   // (iteration) of its scope, but the scope bodies are lowered once per
+   // statement, which is either a cone in every expansion or in none
+   // (vlog_island_add_gen_fused): a statement that the island analysis
+   // or svsim ejects in one expansion runs in the kernel in all of them
+   hset_t *gen_ej = hset_new(16);
+   if (m->plan->nexpanded_gens > 0) {
+      hset_t *body_stmts = hset_new(64);
+      const int nstmts = vlog_stmts(m->body);
+      for (int i = 0; i < nstmts; i++)
+         hset_insert(body_stmts, vlog_stmt(m->body, i));
+      for (uint32_t i = 0; i < m->plan->nejected_procs; i++) {
+         vlog_node_t st = m->plan->ejected_procs[i].stmt;
+         if (!hset_contains(body_stmts, st) && vlog_has_ident(st))
+            hset_insert(gen_ej, vlog_ident(st));
+      }
+      hset_free(body_stmts);
+   }
+
    // A net written by a cone must have no other writer outside the cones:
    // eject the remaining writers of a net that an ejected process writes
    bool *kernel_w LOCAL = xcalloc_array(MAX(1u, isl->nsigs), sizeof(bool));
    bool changed;
    do {
       changed = false;
+      for (uint32_t p = 0; p < isl->nprocs; p++) {
+         const island_proc_t *ip = &(isl->procs[p]);
+         if (!ip->from_gen || !vlog_has_ident(ip->orig_stmt))
+            continue;
+         else if (m->proc_ej[p] != SVSIM_EJ_NONE)
+            hset_insert(gen_ej, vlog_ident(ip->orig_stmt));
+      }
+      for (uint32_t p = 0; p < isl->nprocs; p++) {
+         const island_proc_t *ip = &(isl->procs[p]);
+         if (!ip->from_gen || m->proc_ej[p] != SVSIM_EJ_NONE)
+            continue;
+         else if (!vlog_has_ident(ip->orig_stmt)
+                  || hset_contains(gen_ej, vlog_ident(ip->orig_stmt))) {
+            eject_proc(m, p, SVSIM_EJ_GENERATE);
+            changed = true;
+         }
+      }
       for (uint32_t p = 0; p < isl->nprocs; p++) {
          const island_proc_t *ip = &(isl->procs[p]);
          if (m->proc_ej[p] == SVSIM_EJ_NONE)
@@ -522,6 +560,8 @@ static void classify_procs(svsim_model_t *m, mir_unit_t *inst_mu)
          }
       }
    } while (changed);
+
+   hset_free(gen_ej);
 }
 
 ////////////////////////////////////////////////////////////////////////////
@@ -742,16 +782,35 @@ static void build_nets(svsim_model_t *m)
    for (int i = 0; i < ndecls; i++)
       vlog_visit(vlog_decl(m->body, i), kernel_ref_cb, &rs);
 
+   hset_t *expanded = hset_new(16);
+   for (uint32_t i = 0; i < m->plan->nexpanded_gens; i++)
+      hset_insert(expanded, m->plan->expanded_gens[i]);
+
    const int nstmts = vlog_stmts(m->body);
    for (int i = 0; i < nstmts; i++) {
       vlog_node_t s = vlog_stmt(m->body, i);
-      if (hset_contains(cone_stmts, s))
+      if (hset_contains(cone_stmts, s) || hset_contains(expanded, s))
          continue;
       else if (vlog_kind(s) == V_INST_LIST)
          scan_inst_list(m, &rs, s);
       else
          vlog_visit(s, kernel_ref_cb, &rs);
    }
+
+   // The generate constructs the analysis expanded: the expansions of the
+   // statements that run in the kernel (which name the generate-local
+   // nets of their own expansion), and the other statements of the scopes
+   if (m->plan->nexpanded_gens > 0) {
+      for (uint32_t i = 0; i < m->plan->nejected_procs; i++)
+         vlog_visit(m->plan->ejected_procs[i].stmt, kernel_ref_cb, &rs);
+      for (uint32_t p = 0; p < isl->nprocs; p++) {
+         if (isl->procs[p].from_gen && m->proc_ej[p] != SVSIM_EJ_NONE)
+            vlog_visit(isl->procs[p].stmt, kernel_ref_cb, &rs);
+      }
+      for (uint32_t i = 0; i < m->plan->ngen_ext_stmts; i++)
+         vlog_visit(m->plan->gen_ext_stmts[i], kernel_ref_cb, &rs);
+   }
+   hset_free(expanded);
    hset_free(cone_stmts);
    hash_free(decl_net);
 
@@ -2192,9 +2251,16 @@ void vlog_svsim_emit_init(vlog_svsim_ctx_t *ctx, mir_unit_t *inst_mu,
                                       t_ptr, MIR_NULL_STAMP, i_args,
                                       ARRAY_LEN(i_args));
 
+   bool gen_nets = false;
    for (uint32_t i = 0; i < isl->nsigs; i++) {
       if (m->sig_net[i] == SVSIM_NONE)
          continue;
+      else if (isl->sigs[i].gen_path != NULL) {
+         // Its kernel signal is created by the init code of the generate
+         // scope, which binds it by name (vlog_svsim_emit_gen_binds)
+         gen_nets = true;
+         continue;
+      }
 
       int hops = 0;
       mir_value_t var = mir_search_object(inst_mu, isl->sigs[i].decl, &hops);
@@ -2231,6 +2297,23 @@ void vlog_svsim_emit_init(vlog_svsim_ctx_t *ctx, mir_unit_t *inst_mu,
       mir_build_consume(inst_mu, res);
    }
 
+   if (gen_nets) {
+      mir_value_t var = mir_add_var(inst_mu, t_ptr, MIR_NULL_STAMP,
+                                    ident_new(SVSIM_INST_VAR), 0);
+      mir_build_store(inst_mu, var, inst);
+   }
+
+   // The generate scope bodies skip the statements run as cones
+   mir_context_t *mc = mir_get_context(inst_mu);
+   for (uint32_t i = 0; i < m->n_live; i++) {
+      const scone_t *sc = &(m->cones.items[m->order[i]]);
+      for (uint32_t j = 0; j < sc->members.count; j++) {
+         const island_proc_t *ip = &(isl->procs[sc->members.items[j]]);
+         if (ip->from_gen)
+            vlog_island_add_gen_fused(mc, m->qual, ip->orig_stmt);
+      }
+   }
+
    for (uint32_t c = 0; c < m->n_chunks; c++) {
       mir_value_t cl_args[] = { self };
       mir_value_t closure = mir_build_closure(inst_mu,
@@ -2243,6 +2326,63 @@ void vlog_svsim_emit_init(vlog_svsim_ctx_t *ctx, mir_unit_t *inst_mu,
                                         t_offset, MIR_NULL_STAMP, c_args,
                                         ARRAY_LEN(c_args));
       mir_build_consume(inst_mu, res);
+   }
+}
+
+// Init code of a generate scope (qual) inside a body run by svsim: binds
+// the kernel signals of the scope's nets to the generate-local nets of the
+// body's cones.  The runtime finds the net by the path of the signal below
+// the instance (x_svsim_bind with SVSIM_NONE), as a shared generate body
+// serves all iterations; signals of nets that are not cone nets are
+// ignored.
+void vlog_svsim_emit_gen_binds(mir_context_t *mc, mir_unit_t *mu,
+                               vlog_node_t body, ident_t qual)
+{
+   if (opt_get_int(OPT_SV_ENGINE) != SV_ENGINE_FAST)
+      return;
+
+   int hops = 0;
+   ident_t root = vlog_island_gen_root(mc, qual, &hops);
+   if (root == NULL || hops <= 0)
+      return;
+
+   mir_shape_t *root_shape = mir_get_shape(mc, root);
+   if (root_shape == NULL)
+      return;
+
+   const int slot = mir_find_slot(root_shape, ident_new(SVSIM_INST_VAR));
+   if (slot < 0)
+      return;
+
+   mir_type_t t_offset = mir_offset_type(mu);
+   mir_value_t inst = MIR_NULL_VALUE;
+
+   const int ndecls = vlog_decls(body);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(body, i);
+      const vlog_kind_t dk = vlog_kind(d);
+      if (dk != V_VAR_DECL && dk != V_NET_DECL)
+         continue;
+
+      int dhops = 0;
+      mir_value_t dvar = mir_search_object(mu, d, &dhops);
+      if (mir_is_null(dvar) || dhops != 0
+          || !mir_points_to(mu, dvar, MIR_TYPE_SIGNAL))
+         continue;
+
+      if (mir_is_null(inst))
+         inst = mir_build_load(mu, mir_build_var_upref(mu, hops, slot));
+
+      mir_value_t args[] = {
+         inst,
+         mir_const(mu, t_offset, SVSIM_NONE),
+         mir_build_load(mu, dvar),
+         mir_const(mu, t_offset, 0),
+      };
+      mir_value_t res = mir_build_fcall(mu, ident_new("__svsim_bind"),
+                                        t_offset, MIR_NULL_STAMP, args,
+                                        ARRAY_LEN(args));
+      mir_build_consume(mu, res);
    }
 }
 

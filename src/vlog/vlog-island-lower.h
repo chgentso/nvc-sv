@@ -90,6 +90,13 @@ void vlog_island_register_gen_scope(mir_context_t *mc, ident_t qual,
                                     ident_t parent);
 bool vlog_island_gen_stmt_fused(mir_context_t *mc, ident_t qual,
                                 vlog_node_t stmt);
+// A generate-scope statement of the body qual (the root of its generate
+// scopes) that runs inside compiled code: the generate scope bodies skip
+// it (--sv-engine=fast cones use this as the island lowering does)
+void vlog_island_add_gen_fused(mir_context_t *mc, ident_t qual,
+                               vlog_node_t orig);
+// The body whose generate scope qual is, and how many scopes up it is
+ident_t vlog_island_gen_root(mir_context_t *mc, ident_t qual, int *hops);
 void vlog_island_emit_gen_local_attaches(mir_context_t *mc, mir_unit_t *mu,
                                          vlog_node_t body, ident_t qual,
                                          ident_t parent);

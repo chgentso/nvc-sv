@@ -614,6 +614,27 @@ bool vlog_island_gen_stmt_fused(mir_context_t *mc, ident_t qual,
    return set != NULL && hset_contains(set, vlog_ident(stmt));
 }
 
+void vlog_island_add_gen_fused(mir_context_t *mc, ident_t qual,
+                               vlog_node_t orig)
+{
+   if (orig == NULL || !vlog_has_ident(orig))
+      return;
+   island_shared_cache_t *cache = island_get_shared_cache(mc);
+   hset_t *fgen = hash_get(cache->mod_fused_gen, qual);
+   if (fgen == NULL) {
+      fgen = hset_new(32);
+      APUSH(cache->owned_hsets, fgen);
+      hash_put(cache->mod_fused_gen, qual, fgen);
+   }
+   hset_insert(fgen, vlog_ident(orig));
+}
+
+ident_t vlog_island_gen_root(mir_context_t *mc, ident_t qual, int *hops)
+{
+   island_shared_cache_t *cache = island_get_shared_cache(mc);
+   return island_find_gen_root(cache, qual, hops);
+}
+
 static uint64_t island_gen_key_hash_from_path(ident_t gen_path,
                                               ident_t orig_name)
 {

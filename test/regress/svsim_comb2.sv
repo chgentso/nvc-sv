@@ -19,7 +19,7 @@ module b_pair(input logic [3:0] a, output logic [3:0] y, output logic [3:0] n);
   always @(mid) $display("%0t pair mid=%h", $time, mid);
 endmodule
 
-module b_gen(input logic a, output logic y);   // Generate: RTL islands
+module b_gen(input logic a, output logic y);   // Generate scope: a cone
   if (1) begin : g
     assign y = a;
   end

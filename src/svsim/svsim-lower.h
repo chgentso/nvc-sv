@@ -51,7 +51,8 @@ typedef enum {
 typedef enum {
    SVSIM_EJ_NONE,
    SVSIM_EJ_ISLAND,         // Island analysis (reason in the plan)
-   SVSIM_EJ_GENERATE,       // From a generate scope (chunk L5)
+   SVSIM_EJ_GENERATE,       // Generate statement another expansion of
+                            // which runs in the kernel
    SVSIM_EJ_LOWERING,       // Not supported by the island storage lowering
    SVSIM_EJ_SHARED_WRITE,   // Writes a net another process drives
    SVSIM_EJ_FORCED,         // Writes a net that is forced or released
@@ -80,6 +81,8 @@ vlog_svsim_ctx_t *vlog_svsim_prepare(vlog_node_t body, ident_t qual,
                                      bool cover_counts);
 void vlog_svsim_emit_init(vlog_svsim_ctx_t *ctx, mir_unit_t *inst_mu,
                           mir_value_t self);
+void vlog_svsim_emit_gen_binds(mir_context_t *mc, mir_unit_t *mu,
+                               vlog_node_t body, ident_t qual);
 void vlog_svsim_emit_funcs(vlog_svsim_ctx_t *ctx, mir_context_t *mc,
                            vlog_node_t body, ident_t qual);
 void vlog_svsim_free(vlog_svsim_ctx_t *ctx);
