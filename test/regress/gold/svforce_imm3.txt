@@ -1,0 +1,25 @@
+0 MONITOR mw=11 mr=22
+A active: r1=aa
+B active: r2=bb
+C active: r3=cc
+D active: r4=dd
+A strobe: r1=aa
+B strobe: r2=bb
+C strobe: r3=33
+D strobe: r4=44
+E active: r5=ee
+E strobe: r5=55
+F active: w=10
+F strobe: w=66
+14 DISPLAY after force: mw=aa mr=bb
+14 MONITOR mw=aa mr=bb
+14 STROBE after force: mw=aa mr=bb
+24 DISPLAY while forced: mw=aa mr=bb
+24 STROBE while forced: mw=aa mr=bb
+34 DISPLAY after release: mw=33 mr=bb
+34 MONITOR mw=33 mr=bb
+34 STROBE after release: mw=33 mr=bb
+44 DISPLAY mid-step forced: mw=ff
+44 DISPLAY mid-step released: mw=33
+44 MONITOR mw=33 mr=bb
+44 STROBE mid-step: mw=33

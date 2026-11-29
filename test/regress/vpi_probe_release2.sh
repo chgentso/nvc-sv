@@ -1,9 +1,8 @@
 set -xe
 
-# KNOWN DIFFERENCE (an island bug): release of a memory word that was forced
-# through VPI.  --rtl-islands=off gives back the value the memory has by
-# then, an island keeps the forced value.  The word is forced at 82 and
-# released at 98 in a memory that a register writes in between.
+# Force and release of a memory word through VPI while a flip-flop writes the
+# memory in between.  After release the variable keeps the forced value until
+# the next assignment in every mode (IEEE 1800-2017 10.6.2).
 
 . "$TESTDIR/regress/probe_common.sh"
 
@@ -31,4 +30,4 @@ endmodule
 EOF
 
 export NVC_PROBE_SCRIPT='82:force:top.u1.mem[1]:1111;88:get:top.u1.n;98:release:top.u1.mem[1];99:get:top.u1.mem[1];110:get:top.u1.mem[1];125:scan'
-probe_modes_xfail "release of a forced memory word" vpi_probe top t.sv
+probe_modes vpi_probe top t.sv

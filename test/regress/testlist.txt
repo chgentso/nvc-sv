@@ -3579,3 +3579,6 @@ vpi_probe_memrel1 shell
 vlog_hierref_array1 verilog,gold
 vlog_hierinit1  verilog,gold
 vlog_island_relread1 verilog,gold
+svforce_imm1    verilog
+svforce_imm2    verilog
+svforce_imm3    verilog,gold
