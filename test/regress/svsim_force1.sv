@@ -1,6 +1,6 @@
 // A hierarchical force of a variable that an always_comb block assigns
-// before it reads it (not in the read set of its cone): the block runs
-// again with the forced value
+// before it reads it (not in the read set of its cone, and stored without
+// a mark, SVSIM_NET_UNMARKED): the block runs again with the forced value
 // as with --rtl-islands=off, and after the release keeps it until the
 // variable is next assigned
 

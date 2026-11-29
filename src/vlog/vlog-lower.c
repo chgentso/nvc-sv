@@ -193,6 +193,7 @@ typedef struct {
    mir_value_t    svsim_next;            // Bytes from plane A to plane A'
    mir_value_t   *svsim_base;            // [isl->nsigs] port slot offset
    uint32_t       svsim_store_net;       // Local net of the store lowered
+   uint32_t       svsim_store_sig;       // Its island signal
    bool           svsim_to_next;         // Accesses go to the next values
    bool          *svsim_clean;           // [isl->nsigs] unknown bits tested
                                          // at the entry of a 2-state variant
@@ -4769,6 +4770,37 @@ static void vlog_svsim_store(vlog_gen_t *g, mir_value_t a_off,
       return;
    }
 
+   mir_type_t t_offset = mir_offset_type(mu);
+   mir_block_t cont_bb = MIR_NULL_BLOCK;
+   if (g->svsim->sig_unmarked != NULL
+       && g->svsim->sig_unmarked[g->svsim_store_sig]) {
+      // Nobody needs a mark unless the instance may have a forced net or
+      // an observer of such a net (SVSIM_NET_UNMARKED)
+      // Island loads read whole aligned words: the 32-bit field is
+      // tested in the (little-endian) word that holds it
+      assert((g->svsim->mark_all_off & 3) == 0);
+      const uint32_t word_off = g->svsim->mark_all_off & ~7u;
+      mir_type_t t_u64 = mir_vec2_type(mu, 64, false);
+      mir_value_t word = mir_build_island_load(
+         mu, t_u64, g->svsim_ctx, mir_const(mu, t_offset, word_off),
+         mir_const(mu, t_offset, -1), mir_const(mu, t_offset, 0));
+      const uint64_t mask =
+         UINT64_C(0xffffffff) << ((g->svsim->mark_all_off & 4u) * 8);
+      mir_value_t mark_all = mir_build_binary(
+         mu, MIR_VEC_BIT_AND, t_u64, word,
+         mir_const_vec(mu, t_u64, mask, 0));
+      mir_block_t plain_bb = mir_add_block(mu);
+      mir_block_t mark_bb = mir_add_block(mu);
+      cont_bb = mir_add_block(mu);
+      mir_build_cond(mu, mir_build_test(mu, mark_all), mark_bb, plain_bb);
+
+      mir_set_cursor(mu, plain_bb, MIR_APPEND);
+      mir_build_island_store(mu, g->island_state, a_off, b_off, elem, value);
+      mir_build_jump(mu, cont_bb);
+
+      mir_set_cursor(mu, mark_bb, MIR_APPEND);
+   }
+
    // Compare and store both planes of a four-state net; unknown bits of a
    // value stored into a two-state net become zero
    int64_t b_c = 0;
@@ -4786,13 +4818,13 @@ static void vlog_svsim_store(vlog_gen_t *g, mir_value_t a_off,
                            type, old, value));
 
    mir_block_t store_bb = mir_add_block(mu);
-   mir_block_t cont_bb = mir_add_block(mu);
+   if (mir_is_null(cont_bb))
+      cont_bb = mir_add_block(mu);
    mir_build_cond(mu, neq, store_bb, cont_bb);
 
    mir_set_cursor(mu, store_bb, MIR_APPEND);
    mir_build_island_store(mu, g->island_state, a_off, b_off, elem, value);
 
-   mir_type_t t_offset = mir_offset_type(mu);
    mir_value_t args[] = {
       g->svsim_ctx,
       mir_const(mu, t_offset, g->svsim_store_net),
@@ -5219,6 +5251,7 @@ static void vlog_island_store_part(vlog_gen_t *g, const vlog_select_t *lval,
       // memory
       assert(lval->island_sig_plus1 > 0);
       g->svsim_store_net = g->svsim->sig_net[lval->island_sig_plus1 - 1];
+      g->svsim_store_sig = lval->island_sig_plus1 - 1;
       g->svsim_to_next = stride != 0;
       vlog_island_store_part_raw(g, lval, part, 0);
       g->svsim_to_next = false;

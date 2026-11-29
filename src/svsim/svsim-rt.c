@@ -239,6 +239,8 @@ struct _rt_svsim_mgr {
    uint32_t        pass_limit;
 
    bool            fast2s;       // Run 2-state variants (NVC_SVSIM_2S)
+   bool            unmarked;     // Stores of SVSIM_NET_UNMARKED nets do
+                                 // not mark (NVC_SVSIM_UNMARKED)
 
    // Statistics
    uint64_t        n_visits;
@@ -1410,6 +1412,8 @@ rt_svsim_mgr_t *rt_svsim_mgr_new(rt_model_t *m, const svsim_kernel_ops_t *ops,
 
    const char *fenv = getenv("NVC_SVSIM_2S");
    mgr->fast2s = fenv == NULL || *fenv == '\0' || *fenv != '0';
+   const char *uenv = getenv("NVC_SVSIM_UNMARKED");
+   mgr->unmarked = uenv == NULL || *uenv == '\0' || *uenv != '0';
    return mgr;
 }
 
@@ -2341,7 +2345,7 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
       ctx->next_delta  = 2 * (intptr_t)block_words * sizeof(uint64_t);
       ctx->shadow      = mgr->shadow + shadow_off;
       ctx->net_base    = i;
-      ctx->mark_all    = 0;
+      ctx->mark_all    = !mgr->unmarked;
       ctx->mgr         = mgr;
       ctx->net_ids     = inst->net_ids;
       shadow_off += 2 * inst->mod->desc.hdr->shadow_words;
@@ -2575,6 +2579,18 @@ static bool svsim_kernel_observed(const rt_signal_t *sig)
    return false;
 }
 
+// A kernel process or VPI observes net g, which the lowering did not see
+// (a hierarchical name in another module): if its writer stores it
+// without a mark (SVSIM_NET_UNMARKED), the stores of its instance mark
+// from now on, so that it is published
+static void svsim_need_marks(rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   const svsim_net_t *n = &(mgr->nets[g]);
+   svsim_inst_t *inst = &(mgr->insts.items[n->inst]);
+   if (inst->mod->desc.nets[n->local].flags & SVSIM_NET_UNMARKED)
+      inst->ctx->mark_all = 1;
+}
+
 static void svsim_attach_kernel(rt_svsim_mgr_t *mgr)
 {
    rt_model_t *m = mgr->model;
@@ -2585,8 +2601,10 @@ static void svsim_attach_kernel(rt_svsim_mgr_t *mgr)
       if (n->written) {
          // Storage owned by svsim: external accesses go through island.c
          n->sig->shared.flags |= SIG_F_ISLAND | SIG_F_SVSIM;
-         if (svsim_kernel_observed(n->sig))
+         if (svsim_kernel_observed(n->sig)) {
             mgr->hot[g].flags |= SVSIM_NET_PUB | SVSIM_NET_KOBS;
+            svsim_need_marks(mgr, g);
+         }
       }
 
       // A net a cone writes changes only through svsim and the external
@@ -2905,6 +2923,7 @@ void rt_svsim_on_observer_attached(rt_model_t *m, rt_signal_t *sig)
          if (!(h->flags & SVSIM_NET_PUB))
             svsim_sync_silent(mgr, g);
          h->flags |= SVSIM_NET_PUB | SVSIM_NET_WATCHED;
+         svsim_need_marks(mgr, g);
       }
    }
 }
@@ -2947,6 +2966,11 @@ static void svsim_set_forced(rt_model_t *m, rt_signal_t *sig)
       if (w != SVSIM_NONE)
          bits_set(&(mgr->l0), w);
    }
+
+   // Every store marks from now on, so that a forced value is put back
+   // at once (SVSIM_NET_UNMARKED)
+   for (unsigned i = 0; i < mgr->insts.count; i++)
+      mgr->insts.items[i].ctx->mark_all = 1;
 }
 
 bool rt_svsim_put_bytes(rt_model_t *m, rt_signal_t *sig,

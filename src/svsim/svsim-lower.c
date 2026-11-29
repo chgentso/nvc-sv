@@ -1552,6 +1552,48 @@ static void decide_fast(svsim_model_t *m)
    }
 }
 
+// A net that only its combinational writer cone sees (no cone reads it,
+// nothing in the kernel or another instance observes it, no edge group)
+// needs no mark after a store: the mark would wake nobody and publish
+// nothing.  Only a forced value would have to be put back, so the
+// generated store still marks once the instance may have a forced net
+// (SVSIM_NET_UNMARKED, svsim_inst_ctx_t.mark_all).  So does the store of
+// a net that a kernel process turns out to observe at run time (a
+// hierarchical name in another module).
+static void decide_unmarked(svsim_model_t *m)
+{
+   uint32_t *nread = xcalloc_array(MAX(1u, m->nnets), sizeof(uint32_t));
+   uint32_t *nwrite = xcalloc_array(MAX(1u, m->nnets), sizeof(uint32_t));
+   bool *ffw = xcalloc_array(MAX(1u, m->nnets), sizeof(bool));
+   for (uint32_t i = 0; i < m->n_live; i++) {
+      const scone_t *c = &(m->cones.items[m->order[i]]);
+      for (uint32_t j = 0; j < c->reads.count; j++)
+         nread[c->reads.items[j]]++;
+      for (uint32_t j = 0; j < c->writes.count; j++) {
+         nwrite[c->writes.items[j]]++;
+         ffw[c->writes.items[j]] |= c->kind == SVSIM_CONE_FF;
+      }
+   }
+   for (uint32_t i = 0; i < m->edges.count; i++)
+      nread[m->edges.items[i].net]++;
+
+   const uint32_t seen = SVSIM_NET_PUB | SVSIM_NET_PORT | SVSIM_NET_CLOCK
+      | SVSIM_NET_MEM | SVSIM_NET_INPUT | SVSIM_NET_OUTPUT | SVSIM_NET_GLITCH
+      | SVSIM_NET_OBSERVER | SVSIM_NET_OBS_PORT;
+
+   for (uint32_t n = 0; n < m->nnets; n++) {
+      snet_t *net = &(m->nets[n]);
+      if (net->sig != NULL && net->sig->nelems == 1 && !net->kernel_ref
+          && net->nchild == 0 && !(net->flags & seen) && nread[n] == 0
+          && nwrite[n] == 1 && !ffw[n])
+         net->flags |= SVSIM_NET_UNMARKED;
+   }
+
+   free(nread);
+   free(nwrite);
+   free(ffw);
+}
+
 static void finish_net_flags(svsim_model_t *m)
 {
    for (uint32_t n = 0; n < m->nnets; n++) {
@@ -1747,7 +1789,7 @@ static void dump_desc(const svsim_model_t *m, const svsim_desc_t *d)
 {
    static const char *const net_flags[] = {
       "pub", "clock", "mem", "port", "in", "out", "2s", "signed", "glitch",
-      "bitorder", "observer", "obs_port",
+      "bitorder", "observer", "obs_port", "unmarked",
    };
    static const char *const cone_flags[] = {
       "fast", "arm_wait", "self_read", "no_skip", "reset_run", "region",
@@ -1916,6 +1958,7 @@ static svsim_model_t *svsim_model_build(vlog_node_t body, ident_t qual,
    order_cones(m);
    finish_net_flags(m);
    decide_fast(m);
+   decide_unmarked(m);
 
    *why = SVSIM_FB_NONE;
    return m;
@@ -2084,6 +2127,9 @@ void vlog_svsim_emit_funcs(vlog_svsim_ctx_t *ctx, mir_context_t *mc,
    u32_list_t local = AINIT, first = AINIT, procs = AINIT;
    u32_list_t rfirst = AINIT, restore = AINIT;
    A(bool) fast = AINIT;
+   bool *unmarked LOCAL = xcalloc_array(MAX(1u, m->nnets), sizeof(bool));
+   for (uint32_t n = 0; n < m->nnets; n++)
+      unmarked[n] = !!(m->nets[n].flags & SVSIM_NET_UNMARKED);
    for (uint32_t c = 0; c < m->n_chunks; c++) {
       ATRIM(local, 0);
       ATRIM(first, 0);
@@ -2113,8 +2159,10 @@ void vlog_svsim_emit_funcs(vlog_svsim_ctx_t *ctx, mir_context_t *mc,
          .sig_slot   = m->sig_slot,
          .sig_word   = m->sig_word,
          .sig_multi  = m->sig_multi,
+         .sig_unmarked = unmarked,
          .plane_off  = offsetof(svsim_inst_ctx_t, plane_delta),
          .next_off   = offsetof(svsim_inst_ctx_t, next_delta),
+         .mark_all_off = offsetof(svsim_inst_ctx_t, mark_all),
          .slot_off   = SVSIM_CTX_SLOT_OFF,
          .ncones     = local.count,
          .cone_local = local.items,
