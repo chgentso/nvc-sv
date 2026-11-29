@@ -2876,6 +2876,41 @@ static bool vlog_block_has_modport(tree_t b, ident_t id)
    return false;
 }
 
+static bool vlog_get_const_index(vlog_node_t v, int64_t *value)
+{
+   // The index of an instance array or generate block is folded here as
+   // the expression may not have been simplified yet
+
+   if (vlog_kind(v) == V_BINARY) {
+      int64_t l, r;
+      if (!vlog_get_const_index(vlog_left(v), &l)
+          || !vlog_get_const_index(vlog_right(v), &r))
+         return false;
+
+      switch (vlog_subkind(v)) {
+      case V_BINARY_PLUS:
+         *value = l + r;
+         return true;
+      case V_BINARY_MINUS:
+         *value = l - r;
+         return true;
+      case V_BINARY_TIMES:
+         *value = l * r;
+         return true;
+      case V_BINARY_DIVIDE:
+         *value = r != 0 ? l / r : 0;
+         return r != 0;
+      case V_BINARY_MOD:
+         *value = r != 0 ? l % r : 0;
+         return r != 0;
+      default:
+         return false;
+      }
+   }
+
+   return vlog_get_const(v, value);
+}
+
 ident_t vlog_mod_ref_name(vlog_node_t v)
 {
    // The name of an element of an instance array includes the index
@@ -2891,7 +2926,7 @@ ident_t vlog_mod_ref_name(vlog_node_t v)
    const int nparams = vlog_params(v);
    for (int i = 0; i < nparams; i++) {
       int64_t index;
-      if (!vlog_get_const(vlog_param(v, i), &index)) {
+      if (!vlog_get_const_index(vlog_param(v, i), &index)) {
          error_at(vlog_loc(v), "nonconstant index into instance array %pQ",
                   vlog_ident(v));
          return vlog_ident(v);
