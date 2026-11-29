@@ -1753,6 +1753,44 @@ static void decide_fast(svsim_model_t *m)
 // (SVSIM_NET_UNMARKED, svsim_inst_ctx_t.mark_all).  So does the store of
 // a net that a kernel process turns out to observe at run time (a
 // hierarchical name in another module).
+// A continuous assignment of a whole net to a whole net of the same
+// shape and value set (assign clk_out = clk_in): the runtime may make the
+// copy itself when the source changes (SVSIM_CF_COPY)
+static bool vref_names(vlog_node_t v, const island_sig_t *s)
+{
+   if (vlog_kind(v) != V_REF || !vlog_has_ref(v))
+      return false;
+   vlog_node_t d = vlog_ref(v);
+   return d == s->decl || (s->port != NULL && d == s->port);
+}
+
+static void decide_copies(svsim_model_t *m)
+{
+   const vlog_island_t *isl = m->isl;
+   for (uint32_t i = 0; i < m->n_live; i++) {
+      scone_t *c = &(m->cones.items[m->order[i]]);
+      if (c->kind != SVSIM_CONE_ASSIGN || c->members.count != 1
+          || c->reads.count != 1 || c->writes.count != 1
+          || c->reads.items[0] == c->writes.items[0])
+         continue;
+
+      const island_proc_t *ip = &(isl->procs[c->members.items[0]]);
+      if (ip->kind != IPROC_ASSIGN || vlog_kind(ip->stmt) != V_ASSIGN)
+         continue;
+
+      const island_sig_t *src = &(isl->sigs[c->reads.items[0]]);
+      const island_sig_t *dst = &(isl->sigs[c->writes.items[0]]);
+      if (src->width != dst->width || src->nelems != 1 || dst->nelems != 1
+          || src->two_state != dst->two_state
+          || src->gen_path != NULL || dst->gen_path != NULL)
+         continue;
+
+      if (vref_names(vlog_target(ip->stmt), dst)
+          && vref_names(vlog_value(ip->stmt), src))
+         c->flags |= SVSIM_CF_COPY;
+   }
+}
+
 static void decide_unmarked(svsim_model_t *m)
 {
    uint32_t *nread = xcalloc_array(MAX(1u, m->nnets), sizeof(uint32_t));
@@ -1986,6 +2024,7 @@ static void dump_desc(const svsim_model_t *m, const svsim_desc_t *d)
    };
    static const char *const cone_flags[] = {
       "fast", "arm_wait", "self_read", "no_skip", "reset_run", "region",
+      "copy",
    };
 
    for (uint32_t i = 0; i < d->hdr->nnets; i++) {
@@ -2151,6 +2190,7 @@ static svsim_model_t *svsim_model_build(vlog_node_t body, ident_t qual,
    order_cones(m);
    finish_net_flags(m);
    decide_fast(m);
+   decide_copies(m);
    decide_unmarked(m);
    assign_chunks(m);
 

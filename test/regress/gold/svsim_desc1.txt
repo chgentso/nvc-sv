@@ -62,7 +62,7 @@ SVSIM-DESC: WF.D_PUB#0 procs=2/3 cones=2 (assign=2 comb=0 ff=0 merged=0) nets=3 
   net 1 s w=4 off=0 pub
   net 2 y w=4 slot=1 port,out
   cone 0 assign chunk=0.0 level=0 reset_run,region r=0 w=1 lines=61
-  cone 1 assign chunk=0.1 level=1 reset_run r=1 w=2 lines=62
+  cone 1 assign chunk=0.1 level=1 reset_run,copy r=1 w=2 lines=62
   kernel syscall line=63
 SVSIM: WF.D_PUB#0 svsim (2 cones)
 SVSIM-DESC: WF.D_MISC#0 procs=7/9 cones=6 (assign=6 comb=0 ff=0 merged=1) nets=6 (pub=2 port=4 clock=0 mem=0 bitorder=0) edges=0 levels=1 regions=0 max_region=0 chunks=1 shadow=0 block=2 conn(alias=0 expr=0) ejected:initial=1 latch=1

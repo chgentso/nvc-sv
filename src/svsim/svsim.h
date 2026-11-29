@@ -125,7 +125,7 @@
 #include <stdbool.h>
 
 #define SVSIM_DESC_MAGIC   0x4d535653u   // "SVSM"
-#define SVSIM_ABI_VERSION  8
+#define SVSIM_ABI_VERSION  9
 
 #define SVSIM_NONE         UINT32_MAX     // Absent index
 
@@ -178,6 +178,11 @@ typedef enum {
    SVSIM_CF_NO_SKIP   = (1 << 3),   // FF never skipped (guard list)
    SVSIM_CF_RESET_RUN = (1 << 4),   // Runs in the reset passes at time 0
    SVSIM_CF_REGION    = (1 << 5),   // First cone of a latency-0 region
+   SVSIM_CF_COPY      = (1 << 6),   // SVSIM_CONE_ASSIGN of its one read
+                                    // net to its one write net, whole and
+                                    // of the same width and value set: the
+                                    // runtime may copy the words itself
+                                    // when the read net changes
 } svsim_cone_flags_t;
 
 typedef enum {
