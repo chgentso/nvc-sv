@@ -779,7 +779,9 @@ static void svsim_mark_slow(rt_svsim_mgr_t *mgr, uint32_t g)
    if (h->flags & SVSIM_NET_EDGES)
       svsim_edge_test(mgr, g);
 
-   if (h->flags & SVSIM_NET_GLITCH)
+   if (!mgr->nets[g].written)
+      ;   // Its kernel signal is the source of the value (ingress)
+   else if (h->flags & SVSIM_NET_GLITCH)
       svsim_publish_now(mgr, g);   // Every store is an event
    else if ((h->flags & SVSIM_NET_QUEUED) == 0
             && (h->flags & (SVSIM_NET_PUB | SVSIM_NET_GLITCH))) {
