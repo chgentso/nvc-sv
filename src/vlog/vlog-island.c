@@ -3706,8 +3706,15 @@ static void resolve_multi_drivers(analyze_ctx_t *ctx)
                conflict = true;
                break;
             }
+            // A kernel always @(...) block waits on it.  With
+            // --sv-engine=fast publishing the net is enough for a
+            // continuous assignment, which stores it once per evaluation
+            // (an event in every time step in which it changes); a
+            // combinational process may store it more than once in one
+            // activation, and the block must see each change (9.4.2)
             if (sm->level_watched
-                && (p->kind == IPROC_COMB || p->kind == IPROC_ASSIGN)) {
+                && (p->kind == IPROC_COMB
+                    || (p->kind == IPROC_ASSIGN && !ctx->flat))) {
                conflict = true;
                break;
             }

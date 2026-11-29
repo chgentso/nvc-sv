@@ -54,8 +54,8 @@ module d_loop(input logic a, output logic y);
   assign y = q;
 endmodule
 
-// A net observed by a kernel process is published; the process stays in
-// the kernel
+// A net a kernel process waits on is published, its writer is a cone; the
+// process stays in the kernel
 module d_pub(input logic clk, input logic [3:0] a, output logic [3:0] y);
   logic [3:0] s;
   assign s = a + 4'd2;
