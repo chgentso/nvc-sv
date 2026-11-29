@@ -20,9 +20,9 @@ probe_modes() {
   for _m in ref default nospec nofast; do
     case $_m in
       ref)     _eenv="PROBE_X=1"; _earg="--rtl-islands=off"; _rarg="" ;;
-      default) _eenv="PROBE_X=1"; _earg=""; _rarg="" ;;
-      nospec)  _eenv="NVC_ISLAND_SPEC=0"; _earg=""; _rarg="" ;;
-      nofast)  _eenv="PROBE_X=1"; _earg=""; _rarg="--no-island-fast" ;;
+      default) _eenv="PROBE_X=1 NVC_RTL_ISLANDS=hier"; _earg=""; _rarg="" ;;
+      nospec)  _eenv="NVC_ISLAND_SPEC=0 NVC_RTL_ISLANDS=hier"; _earg=""; _rarg="" ;;
+      nofast)  _eenv="PROBE_X=1 NVC_RTL_ISLANDS=hier"; _earg=""; _rarg="--no-island-fast" ;;
     esac
     # The probes are part of the vpi_test and vhpi_test plug-ins, which
     # select them by the test name (TEST_NAME, vpi_probe* and vhpi_probe*)
