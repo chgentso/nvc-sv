@@ -3605,3 +3605,4 @@ vlog_wide_inline4 verilog,gold
 vlog_wide_inline5 verilog,gold
 svsim_wide1     shell
 svsim_wide2     shell
+svsim_strict1   shell

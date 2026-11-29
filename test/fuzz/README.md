@@ -71,7 +71,7 @@ of the named class B rules below.
 | `stress` | `NVC_ISLAND_SPEC_STRESS=2` (promotion check every delta, deopt of every Mode A island each 2 deltas), from the start |
 | `icarus` | Icarus Verilog (`iverilog -g2012`), SV cases; `--icarus auto` searches `PATH`, then `$OSS_CAD_SUITE/bin` |
 | `verilator` | Verilator `--binary --timing`, clean SV cases only, 1 in `--verilator-every` (default 3) by seed |
-| `svsim`, `svsim_arm0`, `svsim_2s0`, `svsim_2s1` | the planned SV engine (`--sv-engine=fast`, with `NVC_SVSIM_ARM=0` / `NVC_SVSIM_2S=0` / `NVC_SVSIM_2S=1`, the 2-state cone variants that are off by default); skipped while the build lacks the option |
+| `svsim`, `svsim_arm0`, `svsim_2s0`, `svsim_2s1` | the SV engine (`--sv-engine=fast`, with `NVC_SVSIM_ARM=0` / `NVC_SVSIM_2S=0` / `NVC_SVSIM_2S=1`, the 2-state cone variants that are off by default); skipped while the build lacks the option; see "svsim configurations" |
 
 Default list: VHDL `ref default nospec nofast spec specA ghdl`; SV `ref
 default nospec nofast specA stress icarus verilator`.  A configuration is a
@@ -79,13 +79,38 @@ named entry in `run.CONFIGS` (elaboration and run arguments and
 environment, capabilities it needs), so new ones need no generator change.
 | `pref`, `pdefault`, `pnospec`, `pnofast` | the `probe` group, see "Late-observer probe" |
 | `acc_auto`, `acc_full`, `acc_file`, `svsim_auto`, `svsim_full`, `svsim_file` | the `vis` group, see "Reduced visibility" |
-| `paref`, `padefault`, `paauto`, `pafull`, `pafile`, `pasvauto`, `pasvfull`, `pasvfile` | the `pvis` group (late requests by name), see "Reduced visibility" |
+| `paref`, `padefault`, `paauto`, `pafull`, `pafile` | the `pvis` group (late requests by name), see "Reduced visibility" |
 
 A configuration whose option the build does not know is skipped with a note.
 `--nvc-run-arg` adds arguments to every nvc run step (for triage, e.g.
 `--ieee-warnings=off`); `--report-stable` tells the comparison that the build
 orders reports itself (`--report-order=stable`, the default in nvc-sv), so
 reports inside one delta are not sorted before comparing.
+
+## svsim configurations
+
+A configuration with `--sv-engine=fast` (`Config.svsim`) runs the SV engine
+only if nothing makes the whole design fall back to the RTL islands.  A
+waveform (`--wave`), a VPI/VHPI plug-in (`--load`, the probe) and
+`--no-island-fast` do (`nvc.c`, `run_args_need_islands`), and the fall back is
+silent, so a run that looks like svsim can test the islands.  Therefore:
+
+- svsim configurations run **without a waveform and without a plug-in**
+  (`waves=False`, never `probe`); they are compared with the reference by
+  the report text, the sampler and the final lines (the monitor lines of the
+  `full` profile as well), not by VCD.  There is no svsim probe
+  configuration.
+- every svsim run sets `NVC_SVSIM_STRICT=1`: a design-wide fallback is a
+  fatal error, which the comparison reports as
+  `l0-svsim-fallback/<config>/<reason>` (class C).
+- every svsim run sets `NVC_SVSIM_STATS=1`; the `SVSIM:` lines of the run
+  are parsed and removed from the text (`RunResult.engine`, `svsim_bodies`,
+  `svsim_fallbacks`).  A run in which no body was run by the engine
+  (every body fell back for its own reason, such as `no cones`) is reported
+  as `l0-svsim-not-used/<config>/<reasons>`, so it cannot count as evidence
+  for svsim.  `verdict.info["<config>.svsim_bodies"]` and the campaign's
+  `cases.jsonl` keep the number of bodies per run (`hdlfuzz svsimuse <out>`
+  summarises it).
 
 ## Late-observer probe
 
@@ -156,9 +181,9 @@ also when the case has no access file):
 | name | what |
 |---|---|
 | `acc_auto`, `acc_full`, `acc_file` | `-r --access=auto`, `--access=full`, `--access-file=<case>/access.txt`, default engine |
-| `svsim_auto`, `svsim_full`, `svsim_file` | the same with `--sv-engine=fast` at elaboration |
+| `svsim_auto`, `svsim_full`, `svsim_file` | the same with `--sv-engine=fast` at elaboration (svsim configurations, no waveform) |
 | `paref` | probe run by name, `--rtl-islands=off` (reference of the group) |
-| `padefault`, `paauto`, `pafull`, `pafile`, `pasvauto`, `pasvfull`, `pasvfile` | probe run by name with the default engine, or with `--sv-engine=fast`, and the access setting |
+| `padefault`, `paauto`, `pafull`, `pafile` | probe run by name with the default engine and the access setting (there is no svsim variant: the probe is a VPI plug-in and svsim falls back to the islands with one) |
 
 The access option goes on the run step (`-r`).  The first group is compared
 with `ref` like every nvc configuration (reports, end-of-step sampler and
@@ -217,9 +242,27 @@ SV cases:
   time step, or whether it saw the time-0 event, while every end-of-step,
   sampler and final value agrees and the other reports are the same in
   every time step, in any order and delta cycle) and `reports-within-time`
-  (as that, but a violation report repeats a different number of times
-  inside a time step: the number of evaluations of a case statement
-  follows the glitches); the VCD form is
+  (as that, but a unique or priority violation report repeats a different
+  number of times inside a time step: the report is made by every evaluation
+  of the case statement, also by one at a transient value).  The contract is
+  that a glitch may vanish.  `glitch-within-time` and `reports-within-time`
+  are that case (the run under test has a subsequence of the reference's
+  monitor lines, and repeats a report no more often); `extra-glitch-within-time`
+  and `extra-reports-within-time` are the run under test showing a monitor
+  line or a repeat the reference does not (a zero-width glitch that the
+  reference coalesced, for instance a process that writes a variable twice
+  and is evaluated twice): still class B, but counted apart so that it is
+  seen.  `reports-within-time` holds only when all of this is true: every report
+  that repeats differently, or is made in one run only, is a violation
+  report; and after time 0 the monitors show a glitch in that time step (a different raw line sequence for some signal;
+  with no monitors, the `sparse` profile, there is no witness and the repeat
+  is accepted; at time 0 the order of the initial evaluations is open, LRM
+  9.2.2.2.2, so the count is not checked).  Anything else is a class A
+  candidate such as `extra-record` or `missing-record`).  In the per-signal
+  monitor series an all-x first value is taken as the initial value of the
+  variable when the other run printed nothing for it at or before that time
+  (a monitor prints on events only, so the unchanged initial x appears in one
+  run only after a glitch); the VCD form is
   `l1-vcd/.../glitch-within-time` (rule `B-sv-order-within-time`; process
   order in the active region is open, LRM 4.6/4.7).
 - L2 against Icarus: `FZ` lines only (`x-sv-fz-lines-only`); sampler and

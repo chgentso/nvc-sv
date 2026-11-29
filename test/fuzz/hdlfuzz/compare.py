@@ -66,10 +66,8 @@ PROBE_NAMES = frozenset(("pref", "pdefault", "pnospec", "pnofast"))
 # late requests by name, compared with "paref" by access.compare_probe_access
 PROBE_ACCESS_REF = "paref"
 PROBE_ACCESS_NAMES = frozenset(("paref", "padefault", "paauto", "pafull",
-                                "pafile", "pasvauto", "pasvfull", "pasvfile"))
-PROBE_ACCESS_ACCESS = {"paauto": "auto", "pasvauto": "auto",
-                       "pafull": "full", "pasvfull": "full",
-                       "pafile": "file", "pasvfile": "file"}
+                                "pafile"))
+PROBE_ACCESS_ACCESS = {"paauto": "auto", "pafull": "full", "pafile": "file"}
 
 UNIT_FS = {"fs": 1, "ps": 10**3, "ns": 10**6, "us": 10**9, "ms": 10**12,
            "sec": 10**15, "s": 10**15}
@@ -467,9 +465,13 @@ def compare_case(results, ref="ref", levels=("L0", "L1", "L3"),
         if not res.available:
             v.notes.append("%s unavailable: %s" % (name, res.outcome))
             continue
-        d = single_difference(res)
+        d = svsim_engine_difference(res)
+        if d is None:
+            d = single_difference(res)
         if d:
             v.diffs.append(d)
+        if res.svsim_run:
+            v.info["%s.svsim_bodies" % name] = res.svsim_bodies
     for name, res in results.items():
         if name == ref or not res.available:
             continue
@@ -499,9 +501,33 @@ def compare_case(results, ref="ref", levels=("L0", "L1", "L3"),
     return v
 
 
+STRICT_RE = re.compile(r'NVC_SVSIM_STRICT: [^\n]*\(([^)\n]*)\)')
+
+
+def svsim_engine_difference(res):
+    """An svsim configuration must have run svsim (run.Config.svsim): a
+    design-wide fallback to the RTL islands is refused by the build
+    (NVC_SVSIM_STRICT, class C "svsim-fallback"), and a run in which no body
+    was taken by the engine proves nothing about it ("svsim-not-used", the
+    per-body reasons are the shape).  A run that failed for another reason
+    is judged by its outcome."""
+    if not res.svsim_run:
+        return None
+    m = STRICT_RE.search(res.text)
+    if m:
+        return Difference("L0", "svsim-fallback", res.config, "", "",
+                          mask(m.group(1)), res.text.strip()[:200])
+    if res.outcome == "ok" and res.engine != "svsim":
+        why = ",".join(sorted(set(res.svsim_fallbacks))) or "no engine line"
+        return Difference("L0", "svsim-not-used", res.config, "", "",
+                          mask(why), "no body ran svsim: " + why)
+    return None
+
+
 def _bad(res):
     return res.outcome in ("crash", "timeout", "unsupported", "reject",
-                           "deltalimit", "incomplete")
+                           "deltalimit", "incomplete") or \
+        bool(res.svsim_run and STRICT_RE.search(res.text))
 
 
 def _nvc_pair(v, ref, res, levels, stable, meta=None):
@@ -696,6 +722,16 @@ def sv_monitor_series(ev_a, ev_b, start=SV_START_NS):
             ser = [e for e in vcdmod.final_series(seq) if e[0] > 0]
             if ser:
                 out[n] = ser
+        # an all-x first value is the initial value of a 4-state variable
+        # when the other run printed nothing at or before that time: a
+        # monitor only prints on an event, so the unchanged initial x shows
+        # up in one run only if that run saw a glitch (x, a transient, x)
+        for a, b in ((out_a, out_b), (out_b, out_a)):
+            if n in a and set(a[n][0][1].lower()) == {"x"} and \
+               (n not in b or b[n][0][0] > a[n][0][0]):
+                del a[n][0]
+                if not a[n]:
+                    del a[n]
     return out_a, out_b
 
 
@@ -848,14 +884,93 @@ def sv_within_time(res_a, res_b):
     # non-FZ lines (warnings, $finish note): the same reports in every time
     # step, in any order and in any delta cycle (per-time-step equivalence)
     ra, rb = _report_steps(res_a), _report_steps(res_b)
+    extra = monitor_extra_lines(a, b)
     if ra == rb:
-        return "glitch-within-time"
-    if set(ra) == set(rb):
-        # a violation report repeats with every evaluation of its case
-        # statement, and the number of evaluations in a time step follows
-        # the glitches: the same reports at the same times, other counts
-        return "reports-within-time"
+        return "extra-glitch-within-time" if extra else "glitch-within-time"
+    r = reports_glitch_explained(ra, rb, a, b)
+    if r:
+        return ("extra-" if extra or r == "extra" else "") + \
+            "reports-within-time"
     return None
+
+
+VIOLATION_RE = re.compile(r'\b(?:unique0?|priority) \w+ violation\b')
+TIME_RE = re.compile(r'^(\d+(?:\.\d+)?)\s?([a-z]+)$')
+
+
+def _monitor_steps(la, lb):
+    """(signal, time) -> (raw values of la, raw values of lb) of the monitor
+    lines (time 0 left out: a monitor may start after the time-0 event)."""
+    ea, eb = sv_monitor_events(la), sv_monitor_events(lb)
+    steps = {}
+    for n in set(ea) | set(eb):
+        for ev, k in ((ea.get(n, []), 0), (eb.get(n, []), 1)):
+            for t, val in ev:
+                if t > 0:
+                    steps.setdefault((n, t), ([], []))[k].append(val)
+    return steps, bool(eb)
+
+
+def monitor_glitch_times(la, lb):
+    """Times (ns) of the time steps in which two runs show different raw
+    monitor lines for some signal (a glitch that one run saw and the other
+    did not), or None when the reference has no monitors at all (sparse
+    observer profile: there is no evidence either way)."""
+    steps, monitors = _monitor_steps(la, lb)
+    if not monitors:
+        return None
+    return {t for (n, t), (x, y) in steps.items() if x != y}
+
+
+def _subsequence(x, y):
+    it = iter(y)
+    return all(v in it for v in x)
+
+
+def monitor_extra_lines(la, lb):
+    """True if the run under test (la) shows monitor lines in some time
+    step that the reference (lb) does not, i.e. its lines are not a
+    subsequence of the reference's: the LRM-conformant difference is a
+    glitch that vanishes, an extra activation of an `always @(s)` monitor
+    is a glitch the reference did not have (still zero-width, but not the
+    vanishing the contract names, so it gets its own kind)."""
+    steps, _ = _monitor_steps(la, lb)
+    return any(not _subsequence(x, y) for x, y in steps.values())
+
+
+def reports_glitch_explained(ra, rb, la, lb):
+    """Do two nvc SV runs differ in the violation reports only because of
+    zero-width glitches (a report that repeats a different number of times,
+    or is made in one run only, by the evaluation of a case statement that a
+    transient value triggered)?  Only the unique and
+    priority violation reports qualify (the report is made by every
+    evaluation of the case statement, also by one at a transient input
+    value); every other report must repeat equally often, and after time 0
+    the monitors must show a glitch in that time step (a different raw line
+    sequence for some signal; with no monitors, the sparse observer
+    profile, there is no witness and the repeat is accepted).  Time 0 is
+    exempt: the order of the initial evaluations is not defined (LRM
+    9.2.2.2.2).  Returns "vanish" (the run under test repeats no more
+    often than the reference), "extra" (it repeats more often somewhere) or
+    None.  ra and rb are Counters of _report_steps."""
+    glitch = monitor_glitch_times(la, lb)
+    out = "vanish"
+    for key in set(ra) | set(rb):
+        n, m = ra.get(key, 0), rb.get(key, 0)
+        if n == m:
+            continue
+        time, sev, msg = key
+        if sev != "warning" or not VIOLATION_RE.search(msg):
+            return None
+        tm = TIME_RE.match(time)
+        t = time_fs(*tm.groups()) // UNIT_FS["ns"] if tm else -1
+        if t == 0:
+            continue
+        if glitch is not None and t not in glitch:
+            return None
+        if n > m:
+            out = "extra"
+    return out
 
 
 def _report_steps(res):

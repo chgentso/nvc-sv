@@ -233,6 +233,18 @@ def cmd_buckets(args):
     return 0
 
 
+def cmd_svsimuse(args):
+    use = campaign.svsim_use(os.path.join(os.path.abspath(args.out),
+                                          "cases.jsonl"))
+    print("%-12s %7s %7s %9s %9s %8s" % ("config", "runs", "svsim",
+                                         "not-used", "fallback", "bodies"))
+    for c, u in sorted(use.items()):
+        print("%-12s %7d %7d %9d %9d %8d" % (
+            c, u["runs"], u["svsim"], u["not_used"], u["fallback"],
+            u["bodies"]))
+    return 0
+
+
 def cmd_probe(args):
     from . import probe
     work = os.path.abspath(args.work)
@@ -318,6 +330,11 @@ def register(sub):
     p = sub.add_parser("buckets", help="summarise cases.jsonl of a campaign")
     p.add_argument("out")
     p.set_defaults(fn=cmd_buckets)
+
+    p = sub.add_parser("svsimuse", help="how many svsim runs of a campaign "
+                       "really ran svsim")
+    p.add_argument("out")
+    p.set_defaults(fn=cmd_svsimuse)
 
 
 def main(argv=None):

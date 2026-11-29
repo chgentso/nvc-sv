@@ -260,14 +260,17 @@ class TestConfigs(unittest.TestCase):
             self.assertIn(n, run.CONFIGS)
 
     def test_access_settings(self):
-        for n in ("acc_auto", "svsim_auto", "paauto", "pasvauto"):
+        for n in ("acc_auto", "svsim_auto", "paauto"):
             self.assertIn("--access=auto", run.CONFIGS[n].run_args)
-        for n in ("acc_full", "svsim_full", "pafull", "pasvfull"):
+        for n in ("acc_full", "svsim_full", "pafull"):
             self.assertIn("--access=full", run.CONFIGS[n].run_args)
-        for n in ("svsim_auto", "svsim_full", "svsim_file", "pasvauto",
-                  "pasvfull", "pasvfile"):
+        for n in ("svsim_auto", "svsim_full", "svsim_file"):
             self.assertIn("--sv-engine=fast", run.CONFIGS[n].elab_args)
             self.assertIn("sv_engine", run.CONFIGS[n].needs)
+            # no waveform, no plug-in: both make svsim fall back
+            self.assertFalse(run.CONFIGS[n].waves)
+            self.assertFalse(run.CONFIGS[n].probe)
+            self.assertTrue(run.CONFIGS[n].svsim)
         for n in run.PROBE_ACCESS_CONFIGS:
             self.assertTrue(run.CONFIGS[n].probe)
             self.assertTrue(run.CONFIGS[n].byname)
