@@ -1,0 +1,14 @@
+20 valid=0 rdy=0 take=0 cnt=0 got=0
+30 valid=1 rdy=1 take=1 cnt=1 got=1
+40 valid=0 rdy=0 take=0 cnt=1 got=1
+50 valid=1 rdy=1 take=1 cnt=2 got=2
+60 valid=0 rdy=0 take=0 cnt=2 got=2
+70 valid=1 rdy=1 take=1 cnt=3 got=3
+80 valid=0 rdy=0 take=0 cnt=3 got=3
+90 valid=1 rdy=1 take=1 cnt=4 got=4
+100 valid=1 rdy=1 take=1 cnt=5 got=5
+110 valid=1 rdy=1 take=1 cnt=6 got=6
+120 valid=1 rdy=1 take=1 cnt=7 got=7
+130 valid=1 rdy=1 take=1 cnt=8 got=8
+140 valid=1 rdy=0 take=0 cnt=9 got=9
+150 valid=1 rdy=0 take=0 cnt=9 got=9
