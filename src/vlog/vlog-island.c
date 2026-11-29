@@ -3043,6 +3043,12 @@ static bool island_proc_writes(const island_proc_t *ip, uint32_t sig)
    return false;
 }
 
+// A term of an implicit sensitivity list selecting bits of an island signal
+typedef struct {
+   uint32_t gs;
+   uint64_t lo, hi;
+} island_term_key_t;
+
 static vlog_node_t island_comb_ctrl(vlog_node_t s)
 {
    // The implicit sensitivity list of an always_comb block (simp_always)
@@ -3228,6 +3234,9 @@ static void island_layout_arm(analyze_ctx_t *ctx, vlog_island_t *isl,
       const uint32_t nterms =
          comb_ctrl != NULL ? vlog_params(comb_ctrl) : ip->nreads;
       int *term_sig LOCAL = xmalloc_array(MAX(nterms, 1u), sizeof(int));
+      island_term_key_t *keys LOCAL =
+         xmalloc_array(MAX(nterms, 1u), sizeof(island_term_key_t));
+      uint32_t nkeys = 0;
       uint32_t n = 0, bytes = 0;
       bool ok = true;
       for (uint32_t r = 0; r < nterms && ok; r++) {
@@ -3250,6 +3259,22 @@ static void island_layout_arm(analyze_ctx_t *ctx, vlog_island_t *isl,
          term_sig[r] = -1;
          if (island_proc_writes(ip, lidx))
             continue;
+         if (comb_ctrl != NULL) {
+            // The implicit sensitivity list has a term for every read of
+            // a signal: terms selecting the same bits have the same value
+            vlog_node_t expr = vlog_value(vlog_param(comb_ctrl, r));
+            uint32_t tgs;
+            uint64_t tlo, thi;
+            if (sv_expr_exact_bit_range(ctx, expr, &tgs, &tlo, &thi, NULL)) {
+               bool dup = false;
+               for (uint32_t q = 0; q < nkeys && !dup; q++)
+                  dup = keys[q].gs == tgs && keys[q].lo == tlo
+                     && keys[q].hi == thi;
+               if (dup)
+                  continue;
+               keys[nkeys++] = (island_term_key_t){ tgs, tlo, thi };
+            }
+         }
          const island_sig_t *sig = &(isl->sigs[lidx]);
          if (comb_ctrl != NULL) {
             ok = sig->nwords <= ISLAND_GUARD_MAX_WORDS;
