@@ -1344,6 +1344,18 @@ void jit_cache_prepare_slots(jit_cache_t *cache, jit_func_t *f, bool huge,
       *uses_cpool_out = uses_cpool;
 }
 
+void jit_cache_derive_key(const jit_cache_key_t *base, const char *tag,
+                          jit_cache_key_t *key_out)
+{
+   // A second key for other code of the same function without hashing its
+   // IR again
+   sha256_t ctx;
+   sha256_init(&ctx);
+   sha256_update(&ctx, base->bytes, sizeof(base->bytes));
+   hash_str(&ctx, tag);
+   sha256_final(&ctx, key_out->bytes);
+}
+
 void jit_cache_prepare(jit_cache_t *cache, jit_func_t *f, bool huge,
                        uint8_t opt_level, jit_cache_key_t *key_out,
                        void ***relocs_out, unsigned *nrelocs_out,

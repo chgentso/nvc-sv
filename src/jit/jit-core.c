@@ -1711,6 +1711,32 @@ void jit_tier_up(jit_func_t *f)
       (*tier->plugin.cgen)(f->jit, f->handle, tier->context);
 }
 
+void jit_tier_recompile(jit_func_t *f,
+                        void (*cgen)(jit_t *, jit_handle_t, void *))
+{
+   // Compile a function again with the tier that compiled it, e.g. with
+   // optimisation once unoptimised code for a huge function turns out hot
+   jit_tier_t *tier = f->jit->tiers;
+   for (; tier != NULL && tier->plugin.cgen != cgen; tier = tier->next)
+      ;
+
+   if (tier == NULL || jit_is_shutdown(f->jit))
+      return;
+
+   if (load_acquire(&f->state) != JIT_FUNC_READY || f->irbuf == NULL)
+      jit_fill_irbuf(f);
+
+   if (opt_get_int(OPT_JIT_ASYNC) && thread_max_workers() > 1) {
+      jit_pool_t *pool = jit_pool_ensure(f->jit);
+      if (pool != NULL) {
+         jit_pool_enqueue(pool, f, tier);
+         return;
+      }
+   }
+
+   (*cgen)(f->jit, f->handle, tier->context);
+}
+
 void jit_add_tier(jit_t *j, int threshold, const jit_plugin_t *plugin)
 {
    assert(threshold > 0);

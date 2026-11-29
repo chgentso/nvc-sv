@@ -4261,13 +4261,57 @@ static bool jit_is_island_func(const jit_func_t *f)
       || strstr(name, ".$vhdl_island_") != NULL;
 }
 
+// Functions with more JIT IR instructions than this are first compiled
+// without optimisation
+#define JIT_HUGE_IRS 32768
+
 static llvm_opt_level_t jit_llvm_base_olevel(const jit_func_t *f, bool *huge)
 {
    // Huge generated processes (e.g. large register decoders) trigger
    // superlinear register allocation / scheduling at LLVMCodeGenLevelDefault,
-   // blocking the background JIT worker queue for tens of seconds.
-   *huge = f->nirs > 32768;
+   // blocking the background JIT worker queue for tens of seconds.  An
+   // island function compiled like that is compiled again with optimisation
+   // once it turns out hot: see jit_llvm_reopt_stub
+   *huge = f->nirs > JIT_HUGE_IRS;
    return (!*huge && jit_is_island_func(f)) ? LLVM_O2 : LLVM_O0;
+}
+
+static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context);
+
+static bool jit_llvm_can_reopt(const jit_func_t *f)
+{
+   // Island functions run for the whole simulation: worth optimising when
+   // hot even when huge (O2 costs about 15-30 times as much compile time
+   // as O0 here, so only after the unoptimised code has run for a while)
+   return f->nirs > JIT_HUGE_IRS && jit_is_island_func(f)
+      && opt_get_int(OPT_JIT_REOPT_THRESHOLD) > 0;
+}
+
+static void jit_llvm_reopt_stub(jit_func_t *f, jit_anchor_t *caller,
+                                jit_scalar_t *args, tlab_t *tlab)
+{
+   // Entry point of the unoptimised code of a huge island function:
+   // counts calls and requests the optimised compile, which replaces this
+   // entry point when it is ready
+   if (unlikely(relaxed_add(&f->reopt_left, -1) == 0)
+       && atomic_cas(&f->reopt, 0, 1)) {
+      if (opt_get_int(OPT_JIT_LOG))
+         debugf("%s is hot: recompiling with optimisation", istr(f->name));
+      jit_tier_recompile(f, jit_llvm_cgen);
+   }
+
+   (*f->reopt_entry)(f, caller, args, tlab);
+}
+
+static void jit_llvm_arm_reopt(jit_func_t *f)
+{
+   jit_entry_fn_t entry = load_acquire(&f->entry);
+   if (entry == jit_interp || relaxed_load(&f->reopt))
+      return;
+
+   f->reopt_entry = entry;
+   f->reopt_left  = opt_get_int(OPT_JIT_REOPT_THRESHOLD);
+   store_release(&f->entry, jit_llvm_reopt_stub);
 }
 
 // Load an object from the code cache and install it as the function's entry
@@ -4312,10 +4356,40 @@ static void jit_llvm_install_cached(llvm_jit_state_t *state, jit_func_t *f,
 
    if (opt_get_int(OPT_JIT_LOG)) {
       const uint64_t end_us = get_timestamp_us();
-      debugf("%s at %p [%zu bytes in %"PRIi64" us] %s",
+      debugf("%s at %p [%zu bytes in %"PRIi64" us] [%u irs%s] %s",
              f->name ? istr(f->name) : "(anon)",
-             entry_addr, loaded, end_us - start_us, note);
+             entry_addr, loaded, end_us - start_us, f->nirs,
+             f->nirs > JIT_HUGE_IRS && !f->reopt ? " O0" : "", note);
    }
+}
+
+// Key of the optimised code of a huge island function, derived from the key
+// of its unoptimised code
+static void jit_llvm_reopt_key(const jit_cache_key_t *key,
+                               jit_cache_key_t *out)
+{
+   jit_cache_derive_key(key, "reopt:O2", out);
+}
+
+// Install the optimised code of a huge island function from the code
+// cache when an earlier run recompiled it
+static bool jit_llvm_cached_reopt(llvm_jit_state_t *state, jit_func_t *f,
+                                  const jit_cache_key_t *key, void **relocs,
+                                  unsigned nrelocs, uint64_t start_us,
+                                  const char *note)
+{
+   jit_cache_key_t rkey;
+   jit_llvm_reopt_key(key, &rkey);
+
+   void *obj = NULL;
+   size_t size = 0;
+   if (!jit_cache_lookup(state->cache, &rkey, &obj, &size))
+      return false;
+
+   store_release(&f->reopt, 1);
+   jit_llvm_install_cached(state, f, obj, size, relocs, nrelocs, start_us,
+                           note);
+   return true;
 }
 
 // Install the function from the code cache if it is there, without compiling
@@ -4339,6 +4413,11 @@ static bool jit_llvm_cached(jit_t *j, jit_handle_t handle, void *context)
    jit_cache_prepare(state->cache, f, huge, (uint8_t)base_olevel, &key,
                      &relocs, &nrelocs, NULL);
 
+   if (huge && jit_llvm_can_reopt(f)
+       && jit_llvm_cached_reopt(state, f, &key, relocs, nrelocs, start_us,
+                                "[cache hit] [was hot]"))
+      return load_acquire(&f->entry) != jit_interp;
+
    void *obj = NULL;
    size_t size = 0;
    if (!jit_cache_lookup(state->cache, &key, &obj, &size)) {
@@ -4348,6 +4427,8 @@ static bool jit_llvm_cached(jit_t *j, jit_handle_t handle, void *context)
 
    jit_llvm_install_cached(state, f, obj, size, relocs, nrelocs, start_us,
                            "[cache hit] [was hot]");
+   if (huge && jit_llvm_can_reopt(f))
+      jit_llvm_arm_reopt(f);
    return load_acquire(&f->entry) != jit_interp;
 }
 
@@ -4386,6 +4467,10 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
 
    const bool cache_on = jit_cache_enabled(state->cache);
 
+   // Recompiling a hot huge island function with optimisation
+   const bool reoptable = huge && jit_llvm_can_reopt(f);
+   const bool reopt = reoptable && relaxed_load(&f->reopt);
+
    jit_cache_key_t key;
    void **relocs = NULL;
    unsigned nrelocs = 0;
@@ -4404,6 +4489,18 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
          return;
       }
 
+      if (reopt) {
+         jit_cache_key_t rkey;
+         jit_llvm_reopt_key(&key, &rkey);
+         key = rkey;
+      }
+      else if (reoptable
+               && jit_llvm_cached_reopt(state, f, &key, relocs, nrelocs,
+                                        start_us, "[cache hit]")) {
+         free(slot_map);
+         return;
+      }
+
       void *cached_obj = NULL;
       size_t cached_sz = 0;
       if (jit_cache_lookup_or_claim(state->cache, &key, f->jit, &cached_obj,
@@ -4411,6 +4508,8 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
          free(slot_map);
          jit_llvm_install_cached(state, f, cached_obj, cached_sz, relocs,
                                  nrelocs, start_us, "[cache hit]");
+         if (reoptable && !reopt)
+            jit_llvm_arm_reopt(f);
          return;
       }
 
@@ -4423,9 +4522,10 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
       }
    }
 
+   const bool unopt = huge && !reopt;
    LLVMTargetMachineRef tm = llvm_target_machine(
       LLVMRelocStatic, JIT_CODE_MODEL,
-      huge ? LLVMCodeGenLevelNone : LLVMCodeGenLevelDefault);
+      unopt ? LLVMCodeGenLevelNone : LLVMCodeGenLevelDefault);
 
    llvm_obj_t obj = {
       .context = LLVMContextCreate(),
@@ -4487,7 +4587,7 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
 
    llvm_dump_module(obj.module, f->name, "initial");
    llvm_verify_module(obj.module);
-   const llvm_opt_level_t olevel = huge ? LLVM_O0
+   const llvm_opt_level_t olevel = unopt ? LLVM_O0
       : (is_island ? LLVM_O2 : (obj.opt_hint > 0 ? LLVM_O1 : LLVM_O0));
    llvm_optimise(obj.module, obj.target, olevel);
    llvm_dump_module(obj.module, f->name, "final");
@@ -4549,12 +4649,15 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
    const size_t size = blob->wptr - base;
    code_blob_finalise(blob, &(f->entry));
 
+   if (reoptable && !reopt)
+      jit_llvm_arm_reopt(f);
+
    if (opt_get_int(OPT_JIT_LOG)) {
       const uint64_t end_us = get_timestamp_us();
-      debugf("%s at %p [%zu bytes in %"PRIi64" us]%s",
+      debugf("%s at %p [%zu bytes in %"PRIi64" us] [%u irs%s]%s",
              f->name ? istr(f->name) : "(anon)",
-             entry_addr, size, end_us - start_us,
-             cache_on ? " [cache miss]" : "");
+             entry_addr, size, end_us - start_us, f->nirs,
+             unopt ? " O0" : "", cache_on ? " [cache miss]" : "");
    }
 
  skip_load:

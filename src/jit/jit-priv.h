@@ -358,6 +358,9 @@ typedef struct _jit_func {
    jit_handle_t    handle;
    unsigned        hotness;
    jit_tier_t     *next_tier;
+   jit_entry_fn_t  reopt_entry;   // Unoptimised code until the recompile
+   unsigned        reopt_left;    // Calls before recompiling optimised
+   uint8_t         reopt;         // Recompiling or recompiled optimised
    ffi_spec_t      spec;
    object_t       *object;
    frame_layout_t *frame;    // Variables passed to the statement probe
@@ -423,6 +426,8 @@ void jit_hexdump(const unsigned char *data, size_t sz, int blocksz,
                  const void *highlight, const char *prefix);
 void **jit_get_privdata_ptr(jit_t *j, jit_func_t *f);
 void jit_tier_up(jit_func_t *f);
+void jit_tier_recompile(jit_func_t *f,
+                        void (*cgen)(jit_t *, jit_handle_t, void *));
 void jit_check_hint(jit_func_t *f);
 jit_thread_local_t *jit_thread_local(void);
 void jit_fill_irbuf(jit_func_t *f);
