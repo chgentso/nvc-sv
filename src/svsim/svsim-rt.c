@@ -269,6 +269,8 @@ struct _rt_svsim_mgr {
    uint32_t       *mtab_ent;     // mtab_ent[mtab_lo[g]..mtab_lo[g + 1])
    uint32_t       *fwd_lo;       // [nnets + 1]: nets copied from each net
    svsim_fwd_t    *fwd;          // in fwd[fwd_lo[g]..fwd_lo[g + 1])
+   uint32_t       *fwd_qhi;      // [nnets]: end of the copies of g that
+                                 // svsim_forward visits with edge_fwd
    bool            edge_fwd;     // Edge groups of quiet copies merged
                                  // into their sources
    uint32_t       *own_groups;   // Saved net_groups and eg_lo/eg_hi
@@ -800,8 +802,15 @@ static void svsim_forward(rt_svsim_mgr_t *mgr, uint32_t g)
 {
    const uint32_t nwords = mgr->nets[g].nwords;
    const uint64_t *sa = net_a(mgr, g), *sb = net_b(mgr, g);
-   for (uint32_t i = mgr->fwd_lo[g]; i < mgr->fwd_lo[g + 1]; i++) {
+   const uint32_t hi = mgr->edge_fwd ? mgr->fwd_qhi[g] : mgr->fwd_lo[g + 1];
+   for (uint32_t i = mgr->fwd_lo[g]; i < hi; i++) {
       const uint32_t d = mgr->fwd[i].net;
+      if (mgr->fwd[i].quiet && mgr->edge_fwd) {
+         // Shares the storage of g (svsim_build_edge_fwd): only its own
+         // copies that are not quiet need a store
+         svsim_forward(mgr, d);
+         continue;
+      }
       uint64_t *da = mgr->arena + mgr->fwd[i].a_off;
       uint64_t *db = da + mgr->arena_words;
       bool changed = false;
@@ -813,15 +822,7 @@ static void svsim_forward(rt_svsim_mgr_t *mgr, uint32_t g)
          }
       }
       mgr->n_fwd++;
-      if (!changed)
-         continue;
-      else if (mgr->fwd[i].quiet && mgr->edge_fwd) {
-         // Nothing reads it and its edges are those of g, which are
-         // tested with its groups (svsim_build_edge_fwd)
-         if (mgr->hot[d].flags & SVSIM_NET_FWD)
-            svsim_forward(mgr, d);
-      }
-      else
+      if (changed)
          svsim_mark(mgr, d);
    }
 }
@@ -833,6 +834,23 @@ static void svsim_edge_fwd_off(rt_svsim_mgr_t *mgr)
    if (!mgr->edge_fwd)
       return;
    mgr->edge_fwd = false;
+
+   // The quiet copies take back storage of their own, with the value of
+   // the storage they shared
+   for (uint32_t i = 0; i < mgr->fwd_lo[mgr->nnets]; i++) {
+      if (!mgr->fwd[i].quiet)
+         continue;
+      const uint32_t d = mgr->fwd[i].net;
+      const svsim_net_t *n = &(mgr->nets[d]);
+      uint64_t *ra = mgr->arena + mgr->fwd[i].a_off;
+      memcpy(ra, net_a(mgr, d), n->nwords * sizeof(uint64_t));
+      memcpy(ra + mgr->arena_words, net_b(mgr, d),
+             n->nwords * sizeof(uint64_t));
+   }
+   for (uint32_t i = 0; i < mgr->fwd_lo[mgr->nnets]; i++) {
+      if (mgr->fwd[i].quiet)
+         mgr->nets[mgr->fwd[i].net].a_off = mgr->fwd[i].a_off;
+   }
 
    uint32_t *tmp = mgr->net_groups;
    mgr->net_groups = mgr->own_groups;
@@ -1950,6 +1968,7 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
    free(mgr->fwd_lo);
    free(mgr->fwd);
    free(mgr->own_groups);
+   free(mgr->fwd_qhi);
    free(mgr->own_eg);
    free(mgr->sig_next);
    free(mgr->disp);
@@ -3416,10 +3435,12 @@ static void svsim_sync_all_next(rt_svsim_mgr_t *mgr)
 
 // A copy the runtime makes (svsim_forward) is quiet when nothing but its
 // edge groups looks at it: no cone reads it, the kernel does not observe
-// it, it is not forced.  Its value is then stored without a mark, and the
-// edge test of its source triggers its groups as well (the copy has the
-// same edges); the groups of a net become its own and those of its quiet
-// copies, recursively.  Turned off for good by svsim_edge_fwd_off.
+// it, it is not forced.  It then shares the storage of its source (only
+// the runtime reads it: its copy cone, which still writes its own storage
+// at time zero, stores the same value), and the edge test of the source
+// triggers its groups as well (the copy has the same edges); the groups
+// of a net become its own and those of its quiet copies, recursively.
+// Turned off for good by svsim_edge_fwd_off.
 static void svsim_build_edge_fwd(rt_svsim_mgr_t *mgr)
 {
    const uint32_t nnets = mgr->nnets;
@@ -3468,12 +3489,50 @@ static void svsim_build_edge_fwd(rt_svsim_mgr_t *mgr)
       if (merged.count > lo)
          mgr->hot[g].flags |= SVSIM_NET_EDGES;
    }
-   ACLEAR(stack);
 
    for (uint32_t i = 0; i < mgr->fwd_lo[nnets]; i++) {
       if (mgr->fwd[i].quiet)
          mgr->hot[mgr->fwd[i].net].flags |= SVSIM_NET_FWDQ;
    }
+
+   // The copies of each net in the order: not quiet, quiet with copies of
+   // their own, quiet; svsim_forward visits the first two kinds
+   mgr->fwd_qhi = xmalloc_array(MAX(nnets, 1), sizeof(uint32_t));
+   for (uint32_t g = 0; g < nnets; g++) {
+      const uint32_t lo = mgr->fwd_lo[g], hi = mgr->fwd_lo[g + 1];
+      uint32_t out = lo;
+      for (int pass = 0; pass < 3; pass++) {
+         for (uint32_t i = out; i < hi; i++) {
+            const svsim_fwd_t f = mgr->fwd[i];
+            const bool sub = !!(mgr->hot[f.net].flags & SVSIM_NET_FWD);
+            const int kind = !f.quiet ? 0 : sub ? 1 : 2;
+            if (kind == pass) {
+               mgr->fwd[i] = mgr->fwd[out];
+               mgr->fwd[out++] = f;
+            }
+         }
+         if (pass == 1)
+            mgr->fwd_qhi[g] = out;
+      }
+   }
+
+   // Quiet copies share the storage of the first net up their chain that
+   // is not quiet: top down from each such net
+   for (uint32_t g = 0; g < nnets; g++) {
+      if (mgr->hot[g].flags & SVSIM_NET_FWDQ)
+         continue;
+      APUSH(stack, g);
+      while (stack.count > 0) {
+         const uint32_t n = stack.items[--stack.count];
+         for (uint32_t i = mgr->fwd_lo[n]; i < mgr->fwd_lo[n + 1]; i++) {
+            if (mgr->fwd[i].quiet) {
+               mgr->nets[mgr->fwd[i].net].a_off = mgr->nets[g].a_off;
+               APUSH(stack, mgr->fwd[i].net);
+            }
+         }
+      }
+   }
+   ACLEAR(stack);
 
    mgr->own_groups = mgr->net_groups;
    mgr->net_groups = merged.items;   // Ownership moves
@@ -3497,6 +3556,8 @@ void rt_svsim_reset(rt_model_t *m, rt_svsim_mgr_t *mgr)
    // initial values, inputs), else x (4-state) or 0 (2-state)
    for (uint32_t g = 0; g < mgr->nnets; g++) {
       const svsim_net_t *n = &(mgr->nets[g]);
+      if ((mgr->hot[g].flags & SVSIM_NET_FWDQ) && mgr->edge_fwd)
+         continue;   // Shares the storage of its source
       const uint32_t words = n->nwords * n->nelems;
       uint64_t *a = net_a(mgr, g), *b = net_b(mgr, g);
       if (n->sig != NULL)
