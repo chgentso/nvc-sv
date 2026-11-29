@@ -2187,6 +2187,29 @@ START_TEST(test_lvn12)
 }
 END_TEST
 
+START_TEST(test_lvn13)
+{
+   jit_t *j = jit_new(NULL, NULL);
+
+   const char *text1 =
+      "    SHR         R0, #-16, #2 \n"   // Logical: zeros shift in
+      "    ASR         R1, #-16, #2 \n"
+      "    SEND        #0, R0       \n"
+      "    SEND        #1, R1       \n"
+      "    RET                      \n";
+
+   jit_handle_t h1 = jit_assemble(j, ident_new("myfunc1"), text1);
+
+   jit_func_t *f = jit_get_func(j, h1);
+   jit_do_lvn(f);
+
+   check_unary(f, 0, J_MOV, CONST((int64_t)(UINT64_C(-16) >> 2)));
+   check_unary(f, 1, J_MOV, CONST(-4));
+
+   jit_free(j);
+}
+END_TEST
+
 static unsigned count_cache_objs(const char *dir, size_t *total_bytes,
                                  char **first_file)
 {
@@ -3063,6 +3086,7 @@ Suite *get_jit_tests(void)
    tcase_add_test(tc, test_trim1);
    tcase_add_test(tc, test_lvn11);
    tcase_add_test(tc, test_lvn12);
+   tcase_add_test(tc, test_lvn13);
    tcase_add_test(tc, test_cache_sha256);
    tcase_add_test(tc, test_cache_eviction);
    tcase_add_test(tc, test_island_cpool);
