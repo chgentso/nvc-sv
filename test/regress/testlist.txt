@@ -3523,3 +3523,4 @@ vhdl_island_spec_default1 shell
 vlog_island_pack3 shell
 svsim_engine1   shell
 svsim_desc1     shell
+vlog_island_dynpsel1 verilog
