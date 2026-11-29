@@ -360,6 +360,8 @@ struct _rt_island_mgr {
    A(struct _island_clk_group *) clk_groups;
    bool                    clk_elide_pending;
    uint64_t                clk_elide_tried;
+   uint32_t                n_taps;        // Clock copy outputs with a tap
+   uint32_t                n_taps_made;   // Taps ever set up
    A(rt_island_t *)        islands;
    A(rt_island_t *)        dirty_q;
    A(rt_island_t *)        defer_dirty_q;
@@ -7850,6 +7852,8 @@ typedef struct {
    rt_island_sig_t *so;
    uint64_t        *si_a, *si_b;   // b NULL for two-state
    uint64_t        *so_a, *so_b;
+   rt_tap_fn_t      tap_fn;         // Waveform tap of a pruned output
+   void            *tap_user;
 } island_clk_member_t;
 
 typedef struct _island_clk_group {
@@ -8392,6 +8396,69 @@ static bool island_clk_member_same(island_clk_group_t *g,
       && (*island_sig_word(mb->isl, so, true) & 1u) == b;
 }
 
+// A tap watch (watch_set_tap) of a single bit signal is the only observer
+// of the signal's nexuses: the output can stay pruned, with the island
+// delivering each change to the tap
+static void island_unprune_sig(rt_island_mgr_t *mgr, rt_island_sig_t *s);
+
+// Something else needs the kernel signal of a tapped output
+static void island_untap_sig(rt_island_mgr_t *mgr, const rt_island_sig_t *s)
+{
+   for (unsigned i = 0; i < mgr->clk_groups.count; i++) {
+      island_clk_group_t *g = mgr->clk_groups.items[i];
+      for (unsigned k = 0; k < g->kept.count; k++) {
+         island_clk_member_t *mb = &(g->kept.items[k]);
+         if (mb->tap_fn != NULL && mb->so == s) {
+            mb->tap_fn = NULL;
+            mgr->n_taps--;
+         }
+      }
+   }
+}
+
+static bool island_sole_tap(const rt_island_sig_t *so, rt_tap_fn_t *fn,
+                            void **user)
+{
+   rt_signal_t *sig = so->sig;
+   if (so->width != 1 || so->nelems != 1 || so->sig_offset != 0
+       || signal_width(sig) != 1 || opt_get_int(OPT_SIM_THREADS) > 1)
+      return false;
+
+   rt_watch_t *tap = NULL;
+   const rt_nexus_t *nx = &(sig->nexus);
+   for (uint32_t ni = 0; ni < sig->n_nexus; ni++, nx = nx->chain) {
+      if (nx->outputs != NULL || (nx->flags & NET_F_FORCED))
+         return false;
+      else if (nx->pending == NULL)
+         continue;
+      else if (pointer_tag(nx->pending) == 1) {
+         rt_wakeable_t *w = untag_pointer(nx->pending, rt_wakeable_t);
+         if (w->kind != W_WATCH || tap != NULL)
+            return false;
+         tap = container_of(w, rt_watch_t, wakeable);
+      }
+      else {
+         const rt_pending_t *p = untag_pointer(nx->pending, rt_pending_t);
+         for (unsigned i = 0; i < p->count; i++) {
+            rt_wakeable_t *w = p->wake[i];
+            if (w == NULL)
+               continue;
+            else if (w->kind != W_WATCH || tap != NULL)
+               return false;
+            tap = container_of(w, rt_watch_t, wakeable);
+         }
+      }
+   }
+
+   const rt_watch_t *tw;
+   if (tap == NULL || tap->next_slot != 1 || tap->signals[0] != sig
+       || tap->wakeable.zombie
+       || !model_get_tap(so->isl->model, sig, &tw, fn, user) || tw != tap)
+      return false;
+
+   return true;
+}
+
 static void island_activate_clk_elide(rt_island_mgr_t *mgr)
 {
    // Tried once per time step: a member waits for a quiet delta cycle
@@ -8448,6 +8515,12 @@ static void island_activate_clk_elide(rt_island_mgr_t *mgr)
                so->flags &= ~(RT_ISIG_OBSERVED | RT_ISIG_LAST_OUT_VALID);
                so->flags |= RT_ISIG_PRUNED;
             }
+            else if (island_sole_tap(so, &mb->tap_fn, &mb->tap_user)) {
+               so->flags &= ~(RT_ISIG_OBSERVED | RT_ISIG_LAST_OUT_VALID);
+               so->flags |= RT_ISIG_PRUNED;
+               mgr->n_taps++;
+               mgr->n_taps_made++;
+            }
          }
          const bool two = !!(so->flags & RT_ISIG_TWO_STATE);
          mb->so   = so;
@@ -8495,7 +8568,9 @@ static void island_clk_fanout(rt_model_t *m, rt_island_t *isl,
          if (b != 0 && (mb->isl->spec_sv & RT_ISLAND_SPEC_SV_A))
             island_spec_sv_unclean_in(mb->isl);
       }
-      if (!(mb->so->flags & RT_ISIG_PRUNED))
+      if (mb->tap_fn != NULL)
+         (*mb->tap_fn)(mb->tap_user, (unsigned)(a | (b << 1)));
+      else if (!(mb->so->flags & RT_ISIG_PRUNED))
          island_sync_out_sig(m, mb->isl, mb->so);
    }
 }
@@ -8518,6 +8593,12 @@ static void island_clk_unelide(rt_island_mgr_t *mgr, island_clk_group_t *g)
    rt_model_t *m = mgr->model;
    for (unsigned k = 0; k < g->kept.count; k++) {
       island_clk_member_t *mb = &(g->kept.items[k]);
+      if (mb->tap_fn != NULL) {
+         // The tap watch is woken by the kernel signal again
+         mb->tap_fn = NULL;
+         mgr->n_taps--;
+         island_unprune_sig(mgr, mb->so);
+      }
       rt_island_sig_t *si = &(mb->isl->sigs[mb->src]);
       assert(si->watch == NULL);
       si->watch = watch_new(m, island_input_watch_cb, si, WATCH_EVENT, 1);
@@ -8579,9 +8660,10 @@ static void island_clk_copy_free(rt_island_mgr_t *mgr)
             n_pruned += !!(mb->isl->sigs[mb->dst].flags & RT_ISIG_PRUNED);
          }
       }
-      fprintf(stderr, "ISLAND_CLK_COPY: kept=%u pruned=%u broken=%u\n",
-              n_kept, n_pruned, n_broken);
+      fprintf(stderr, "ISLAND_CLK_COPY: kept=%u pruned=%u broken=%u "
+              "taps=%u\n", n_kept, n_pruned, n_broken, mgr->n_taps_made);
    }
+   mgr->n_taps = 0;
    for (unsigned i = 0; i < mgr->clk_groups.count; i++) {
       ACLEAR(mgr->clk_groups.items[i]->sds);
       ACLEAR(mgr->clk_groups.items[i]->members);
@@ -13480,6 +13562,8 @@ static void island_unprune_sig(rt_island_mgr_t *mgr, rt_island_sig_t *s)
 {
    if (!(s->flags & RT_ISIG_PRUNED))
       return;
+   if (unlikely(mgr->n_taps > 0))
+      island_untap_sig(mgr, s);
    island_mem_unrelease(mgr, s->sig);
    s->flags &= ~(RT_ISIG_PRUNED | RT_ISIG_LAST_OUT_VALID);
    s->flags |= RT_ISIG_OBSERVED;

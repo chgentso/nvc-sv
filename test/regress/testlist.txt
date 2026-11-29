@@ -3586,4 +3586,5 @@ vlog_bigconst1 verilog,gold
 vlog_condpat1   verilog,gold
 vlog_genidx1    verilog,gold
 vlog_fwdref1    verilog,gold,relaxed
+vlog_wave_tap1 shell
 vlog_wave_island1 shell

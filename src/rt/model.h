@@ -84,6 +84,21 @@ void model_set_event_cb(rt_model_t *m, rt_signal_t *s, int offset, int count,
                         rt_watch_t *w);
 void watch_set_inline_island(rt_watch_t *w, bool enable);
 void watch_set_inline_edge(rt_watch_t *w, bool enable);
+
+// Let an island deliver the value of the single bit signal a watch is
+// attached to as it changes, with the encoding 0, 1, 2 (z), 3 (x), instead
+// of publishing the signal to the kernel and waking the watch.  Only when
+// nothing else observes the signal: otherwise the watch is woken as usual.
+// The function is called while the islands evaluate and must not run
+// simulation code; the watch callback is not run for such changes.
+void model_set_tap(rt_model_t *m, rt_signal_t *s, rt_watch_t *w,
+                   rt_tap_fn_t fn, void *user);
+bool model_get_tap(rt_model_t *m, const rt_signal_t *s, const rt_watch_t **w,
+                   rt_tap_fn_t *fn, void **user);
+
+// Run fn(m, arg) with the postponed processes and event callbacks of the
+// current time step
+void model_defer_postponed(rt_model_t *m, rt_event_fn_t fn, void *arg);
 rt_sampler_t *model_add_sampler(rt_model_t *m, rt_event_fn_t fn, void *user);
 void model_remove_sampler(rt_model_t *m, rt_sampler_t *s);
 void model_set_timeout_cb(rt_model_t *m, uint64_t when, rt_event_fn_t fn,

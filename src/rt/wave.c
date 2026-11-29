@@ -54,6 +54,7 @@ typedef struct {
 typedef A(glob_t) glob_array_t;
 
 typedef struct _fst_data fst_data_t;
+typedef struct _fst_tap fst_tap_t;
 
 typedef void (*fst_fmt_fn_t)(rt_watch_t *, fst_data_t *);
 
@@ -95,6 +96,17 @@ typedef struct _fst_data {
 
 typedef A(fst_data_t *) data_array_t;
 
+// The last value an island delivered for a single bit signal in the current
+// time step, written to the dump with the other changes of the step
+struct _fst_tap {
+   wave_dumper_t *dumper;
+   fstHandle      handle;
+   uint8_t        value;
+   bool           queued;
+};
+
+typedef A(fst_tap_t *) tap_array_t;
+
 typedef struct {
    int64_t      length;
    int64_t      msb;
@@ -126,6 +138,10 @@ typedef struct _wave_dumper {
    hash_t        *vlog_data;    // Net declaration to the dumped data
    fst_type_t    *datatypes[DT_STRING + 1];
    data_array_t   dumped;
+   tap_array_t    taps;         // Changed in this time step
+   tap_array_t    tap_blocks;   // Allocated blocks of taps
+   fst_tap_t     *tap_next;
+   unsigned       tap_free;
 } wave_dumper_t;
 
 static glob_array_t incl;
@@ -360,6 +376,57 @@ static void fst_event_cb(uint64_t now, rt_signal_t *s, rt_watch_t *w,
 
    if (likely(data != NULL))
       (*data->type->fn)(w, data);
+}
+
+static void fst_tap_flush(rt_model_t *m, void *arg)
+{
+   wave_dumper_t *wd = arg;
+
+   const uint64_t now = model_now(m, NULL);
+   if (now != wd->last_time) {
+      fstWriterEmitTimeChange(wd->fst_ctx, now);
+      wd->last_time = now;
+   }
+
+   static const char map[4] = { '0', '1', 'z', 'x' };
+
+   for (unsigned i = 0; i < wd->taps.count; i++) {
+      fst_tap_t *t = wd->taps.items[i];
+      t->queued = false;
+      fstWriterEmitValueChange(wd->fst_ctx, t->handle, &(map[t->value & 3]));
+   }
+
+   wd->taps.count = 0;
+}
+
+static void fst_tap_cb(void *user, unsigned value)
+{
+   fst_tap_t *t = user;
+   t->value = value;
+
+   if (!t->queued) {
+      t->queued = true;
+
+      wave_dumper_t *wd = t->dumper;
+      if (wd->taps.count == 0)
+         model_defer_postponed(wd->model, fst_tap_flush, wd);
+      APUSH(wd->taps, t);
+   }
+}
+
+static fst_tap_t *fst_new_tap(wave_dumper_t *wd, fstHandle handle)
+{
+   if (wd->tap_free == 0) {
+      wd->tap_free = 1024;
+      wd->tap_next = xcalloc_array(wd->tap_free, sizeof(fst_tap_t));
+      APUSH(wd->tap_blocks, wd->tap_next);
+   }
+
+   fst_tap_t *t = wd->tap_next++;
+   wd->tap_free--;
+   t->dumper = wd;
+   t->handle = handle;
+   return t;
 }
 
 static fst_unit_t *fst_make_unit_map(type_t type)
@@ -1286,6 +1353,10 @@ static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
    const int width = swidth > 0 ? swidth : signal_width(data->signal);
    model_set_event_cb(wd->model, data->signal, soff, width, data->watch);
 
+   if (data->size == 1 && width == 1 && soff == 0 && swidth == 0)
+      model_set_tap(wd->model, data->signal, data->watch, fst_tap_cb,
+                    fst_new_tap(wd, data->handle[0]));
+
    APUSH(wd->dumped, data);
 
    if (wd->vlog_data == NULL)
@@ -1600,6 +1671,10 @@ void wave_dumper_free(wave_dumper_t *wd)
       free(wd->dumped.items[i]);
    ACLEAR(wd->dumped);
 
+   for (unsigned i = 0; i < wd->tap_blocks.count; i++)
+      free(wd->tap_blocks.items[i]);
+   ACLEAR(wd->tap_blocks);
+   ACLEAR(wd->taps);
    hash_free(wd->typecache);
    free(wd);
 }
