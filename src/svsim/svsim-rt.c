@@ -4359,6 +4359,23 @@ static void svsim_set_forced(rt_model_t *m, rt_signal_t *sig)
       mgr->insts.items[i].ctx->mark_all = 1;
 }
 
+// A force from outside (VPI, $deposit-like tools) is seen at once, as the
+// forced value of a variable is in the kernel (vpi_write_signal): bits
+// still forced are released without the island hooks, so that the
+// deposit takes, and the force keeps the value from the next delta cycle
+static void svsim_force_prepare(rt_model_t *m, rt_signal_t *sig,
+                                uint32_t offset, uint32_t count)
+{
+   rt_svsim_mgr_t *mgr = *rt_svsim_model_ref(m);
+   if (mgr == NULL || mgr->sig_map == NULL)
+      return;
+   bool forced = false;
+   FOR_SIG_NETS(mgr, sig, g)
+      forced |= !!(mgr->hot[g].flags & SVSIM_NET_FORCED);
+   if (forced)
+      model_svsim_release(m, sig, offset, count);
+}
+
 bool rt_svsim_put_bytes(rt_model_t *m, rt_signal_t *sig,
                         const uint8_t *bytes, uint32_t offset, uint32_t count,
                         bool is_force)
@@ -4372,6 +4389,8 @@ bool rt_svsim_put_bytes(rt_model_t *m, rt_signal_t *sig,
    }
 
    if (is_force) {
+      svsim_force_prepare(m, sig, offset, count);
+      deposit_signal(m, sig, bytes, offset, count);
       rt_island_force_unowned_bytes(m, sig, bytes, offset, count);
       svsim_set_forced(m, sig);
    }
@@ -4389,6 +4408,9 @@ bool rt_svsim_put_packed(rt_model_t *m, rt_signal_t *sig, uint32_t msb_off,
 {
    rt_svsim_mem_unrelease(m, sig);   // Before the kernel copy changes
    if (is_force) {
+      svsim_force_prepare(m, sig, msb_off, count);
+      rt_island_deposit_unowned_packed(m, sig, msb_off, count, a_val, b_val,
+                                       src_flags);
       rt_island_force_unowned_packed(m, sig, msb_off, count, a_val, b_val,
                                      src_flags);
       svsim_set_forced(m, sig);
