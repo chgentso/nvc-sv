@@ -197,14 +197,12 @@ static svsim_plan_t *access_plan_ready(svsim_plan_t *p);
 
 static bool run_args_need_islands(int start, int argc, char **argv)
 {
-   // Run options with which --sv-engine=fast falls back to RTL islands
-   // in M1: waveforms, VPI/VHPI libraries, the slow island dispatch
+   // Run options with which --sv-engine=fast falls back to RTL islands:
+   // the slow island dispatch (waveforms and VPI/VHPI libraries observe
+   // svsim nets through their kernel signals)
    const int end = scan_cmd(start, argc, argv);
    for (int i = start; i < end; i++) {
-      const char *a = argv[i];
-      if (strncmp(a, "--wave", 6) == 0 || strncmp(a, "-w", 2) == 0
-          || strncmp(a, "--load", 6) == 0
-          || strcmp(a, "--no-island-fast") == 0)
+      if (strcmp(argv[i], "--no-island-fast") == 0)
          return true;
    }
    return false;
@@ -1187,7 +1185,7 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
    // run options that need the RTL islands take effect here
    if (next_cmd < argc && argv[next_cmd][1] == 'r')
       vlog_svsim_set_run_fallback(
-         state->plugins != NULL || !opt_get_int(OPT_ISLAND_FAST)
+         !opt_get_int(OPT_ISLAND_FAST)
          || run_args_need_islands(next_cmd + 1, argc, argv));
 
    tree_t e = elab(tops, ntops, state->jit, state->registry, state->mir,
@@ -1755,12 +1753,12 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
    if (nplusargs > 0)
       vpi_set_plusargs(nplusargs, plusargs);
 
-   // In M1 of --sv-engine=fast, waveforms, VPI/VHPI libraries and the
-   // slow island dispatch run the whole design in RTL islands (with -e
-   // and -r in one command elaborate() decides it from the run options)
-   vlog_svsim_set_run_fallback(wave_fname != NULL || pli_plugins != NULL
-                               || state->plugins != NULL
-                               || !opt_get_int(OPT_ISLAND_FAST));
+   // The slow island dispatch runs the whole design of --sv-engine=fast
+   // in RTL islands (with -e and -r in one command elaborate() decides it
+   // from the run options).  Waveforms and VPI/VHPI libraries do not:
+   // they observe svsim nets through their kernel signals, which svsim
+   // keeps current from the time the observer attaches.
+   vlog_svsim_set_run_fallback(!opt_get_int(OPT_ISLAND_FAST));
 
    svsim_plan_t *access_plan = access_plan_new(top);
 
@@ -3167,7 +3165,8 @@ static void usage(void)
              "Enable compiled RTL island partitioning (default hier)" },
            { "--sv-engine={islands,fast}",
              "Run SystemVerilog RTL in compiled islands (default) or in "
-             "the experimental fine-grained engine" },
+             "the experimental fine-grained engine (also with --wave and "
+             "plug-ins)" },
            { "--2state[={off,islands,all}]",
              "Enable 2-state SystemVerilog simulation (default off)" },
            { "--island-spec, --no-island-spec",

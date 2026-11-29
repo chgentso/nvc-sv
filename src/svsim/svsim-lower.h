@@ -36,7 +36,7 @@ typedef enum {
    SVSIM_FB_DEBUG_STMTS,    // --debug-stmts
    SVSIM_FB_COVER,          // Statement or branch coverage
    SVSIM_FB_THREADS,        // Simulation threads > 1
-   SVSIM_FB_RUN_OPTION,     // --wave, VPI/VHPI library, --no-island-fast
+   SVSIM_FB_RUN_OPTION,     // --no-island-fast
    // One body
    SVSIM_FB_MIXED,          // Mixed-language shim or VHDL-bound body
    SVSIM_FB_GEN_BODY,       // Generate scope body (shared lowering)

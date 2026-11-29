@@ -6,6 +6,10 @@ set -xe
 # domains waiting for a change or an edge, as with NVC_RTL_ISLANDS=off.
 # VHDL signal assignments in one process overwrite the projected waveform
 # instead and give no event.
+# The checks are about the RTL islands (zero-width pulses are exact
+# there): not with the fast SV engine.
+
+unset NVC_SV_ENGINE
 
 cat >glitch1.sv <<'EOF'
 module glitch1;
