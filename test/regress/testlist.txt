@@ -3590,3 +3590,4 @@ svsim_md1       shell
 svsim_md2       shell
 svsim_run1      shell
 svsim_mark1     shell
+svsim_force2    shell

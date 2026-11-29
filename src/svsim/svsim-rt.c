@@ -691,13 +691,16 @@ static void svsim_mark_slow(rt_svsim_mgr_t *mgr, uint32_t g)
 {
    svsim_hot_t *h = &(mgr->hot[g]);
 
-   if (h->flags & SVSIM_NET_EDGES)
-      svsim_edge_test(mgr, g);
-
    if (h->flags & SVSIM_NET_FORCED) {
+      // The edges are those of the value it takes back
       svsim_forced_store(mgr, g);
+      if (h->flags & SVSIM_NET_EDGES)
+         svsim_edge_test(mgr, g);
       return;
    }
+
+   if (h->flags & SVSIM_NET_EDGES)
+      svsim_edge_test(mgr, g);
 
    if (h->flags & SVSIM_NET_GLITCH)
       svsim_publish_now(mgr, g);   // Every store is an event
