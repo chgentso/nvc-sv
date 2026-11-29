@@ -2,6 +2,9 @@ set -xe
 
 # Verify M3 per-signal waveform fallback on otherwise-pruned VHDL and SV
 # island outputs under --island-fast vs --no-island-fast vs NVC_RTL_ISLANDS=off.
+# The checks are about the RTL islands: not with the fast SV engine.
+
+unset NVC_SV_ENGINE
 
 cat >wave_vhdl.vhd <<'EOF'
 library ieee;

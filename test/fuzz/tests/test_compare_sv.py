@@ -407,13 +407,52 @@ class TestSvsimEngine(unittest.TestCase):
         self.assertEqual(u["svsim"], dict(runs=2, svsim=1, not_used=1,
                                           fallback=1, bodies=3))
 
-    def test_configs_never_use_waves_or_plugins(self):
+    def test_configs_with_waves_or_plugins_need_them(self):
+        # waveforms and plug-ins under svsim need a build that keeps svsim
+        # with them (before V4 the whole design fell back to the islands)
         for n, c in run.CONFIGS.items():
+            if "--sv-engine=fast" in c.elab_args:
+                self.assertTrue(c.svsim, n)
             if c.svsim:
-                self.assertFalse(c.waves, n)
-                self.assertFalse(c.probe, n)
                 self.assertIn("--sv-engine=fast", c.elab_args)
-            self.assertFalse(c.probe and "--sv-engine=fast" in c.elab_args, n)
+                if c.waves or c.probe:
+                    self.assertIn("svsim_wave", c.needs, n)
+        self.assertFalse(run.CONFIGS["svsim"].waves)
+        self.assertTrue(run.CONFIGS["svsim_w"].waves)
+        self.assertEqual(run.expand_configs(["psv"]), ["pref", "psvsim"])
+
+
+class TestProbeGlitch(unittest.TestCase):
+    REF = ("P 109 scan t.r0 x\n"
+           "P 499 cbreg t.r0 ok\n"
+           "P 510 cb t.r0 x\n"
+           "P 570 cb t.r0 1\n"
+           "P 590 cb t.r0 x\n"
+           "P 600 get t.r0 x\n"
+           "P digest 6 aaaa\n")
+
+    def test_vanishing_glitch(self):
+        # the callback at 510 reports x after x: a glitch inside the step
+        run = "\n".join(l for l in self.REF.splitlines()
+                        if not l.startswith(("P 510", "P digest"))) + \
+            "\nP digest 5 bbbb\n"
+        self.assertEqual(compare.probe_glitch_only(run, self.REF), "vanish")
+        # a callback in a step where the reference has none is not
+        self.assertIsNone(compare.probe_glitch_only(self.REF, run))
+        # one more callback of a value the reference reports in the step
+        more = self.REF.replace("P 570 cb t.r0 1\n",
+                                "P 570 cb t.r0 1\nP 570 cb t.r0 1\n")
+        self.assertEqual(compare.probe_glitch_only(more, self.REF), "extra")
+        self.assertEqual(compare.probe_glitch_only(self.REF, self.REF),
+                         "same")
+
+    def test_value_change(self):
+        # a callback value the reference never reported in that step
+        run = self.REF.replace("P 570 cb t.r0 1", "P 570 cb t.r0 0")
+        self.assertIsNone(compare.probe_glitch_only(run, self.REF))
+        # a different read is never a glitch
+        run = self.REF.replace("P 600 get t.r0 x", "P 600 get t.r0 0")
+        self.assertIsNone(compare.probe_glitch_only(run, self.REF))
 
 
 class TestRunSv(unittest.TestCase):

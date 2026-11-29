@@ -12,6 +12,9 @@ set -xe
 # a force and release; a register assigned twice in a time step whose
 # change and change back an unfused process counts.  The output and the
 # waveform must be those of --rtl-islands=off in every mode.
+# The checks are about the RTL islands: not with the fast SV engine.
+
+unset NVC_SV_ENGINE
 
 cat >spec1.sv <<'EOF'
 

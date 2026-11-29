@@ -4885,8 +4885,13 @@ static void vpi_write_signal(c_abstractDecl *d, rt_signal_t *s,
             return;
          break;
       case vpiReleaseFlag:
-         if (rt_island_vpi_release_slice(m, s, d->offset, count))
+         if (rt_island_vpi_release_slice(m, s, d->offset, count)) {
+            // A released net takes the value of its drivers at once, as
+            // with release_signal_now below
+            if (!is_var)
+               rt_island_vpi_release_now(m, s);
             return;
+         }
          break;
       case vpiInertialDelay:
       case vpiTransportDelay:

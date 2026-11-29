@@ -83,10 +83,9 @@ class Config:
     # access setting (--access / --access-file) of the run: "", "auto",
     # "full" or "file"; "{access_file}" in run_args is the case's file
     access: str = ""
-    # runs the SV engine (--sv-engine=fast): no waveform and no plug-in (both
-    # make the whole design fall back to the RTL islands), run with
-    # NVC_SVSIM_STRICT=1 and NVC_SVSIM_STATS=1 so that a fallback is an error
-    # and the result records whether svsim took the DUT
+    # runs the SV engine (--sv-engine=fast): run with NVC_SVSIM_STRICT=1 and
+    # NVC_SVSIM_STATS=1 so that a design-wide fallback to the RTL islands is
+    # an error and the result records whether svsim took the DUT
     svsim: bool = False
 
     def elab_key(self):
@@ -113,12 +112,14 @@ CONFIGS: Dict[str, Config] = {c.name: c for c in (
     Config("stress", run_env=(("NVC_ISLAND_SPEC_STRESS", "2"),
                               ("NVC_ISLAND_SPEC_START", "0"))),
     # SV engine: skipped with a note while the build lacks the option; the
-    # env variants switch off parts of it.  Never with a waveform or a
-    # plug-in (they make the design fall back to the RTL islands): the
-    # results are compared by the report text, the sampler and the final
-    # dump, and the run must prove it ran svsim (see Config.svsim).
+    # env variants switch off parts of it.  The run must prove it ran svsim
+    # (see Config.svsim).  "svsim" runs without a waveform (a dump makes
+    # every net published, which hides bugs of the nets svsim keeps to
+    # itself); "svsim_w" with one, compared per time step with "ref".
     Config("svsim", elab_args=("--sv-engine=fast",), waves=False,
            needs=("sv_engine",), svsim=True),
+    Config("svsim_w", elab_args=("--sv-engine=fast",),
+           needs=("sv_engine", "svsim_wave"), svsim=True),
     Config("svsim_arm0", elab_args=("--sv-engine=fast",), waves=False,
            run_env=(("NVC_SVSIM_ARM", "0"),), needs=("sv_engine",),
            svsim=True),
@@ -143,6 +144,9 @@ CONFIGS: Dict[str, Config] = {c.name: c for c in (
            needs=("probe",), probe=True),
     Config("pnofast", run_args=("--no-island-fast",), waves=False,
            needs=("no_island_fast", "probe"), probe=True),
+    Config("psvsim", elab_args=("--sv-engine=fast",), waves=False,
+           needs=("sv_engine", "svsim_wave", "probe"), probe=True,
+           svsim=True),
     # Reduced visibility (--access, --access-file; skipped with a note while
     # the build lacks them).  "full" is today's behaviour, "auto" the
     # reduced default, "file" adds the random access file of the case.  The
@@ -165,10 +169,8 @@ CONFIGS: Dict[str, Config] = {c.name: c for c in (
            needs=("sv_engine", "access_file"), access="file", svsim=True),
     # Late requests by name under every access setting.  The reference is
     # "paref" (islands off, no access option); a signal the simulator reports
-    # as not visible is accepted, a different value is not.  There is no
-    # svsim variant: a late request needs a VPI plug-in, and with a plug-in
-    # the whole design falls back to the RTL islands (an svsim "pasv*" run
-    # tested the islands and was counted as svsim evidence).
+    # as not visible is accepted, a different value is not.  The pasv*
+    # variants run the fast SV engine (with a plug-in since V4).
     Config("paref", elab_args=("--rtl-islands=off",), waves=False,
            needs=("rtl_islands", "probe"), probe=True, byname=True),
     Config("padefault", waves=False, needs=("probe",), probe=True,
@@ -182,6 +184,18 @@ CONFIGS: Dict[str, Config] = {c.name: c for c in (
     Config("pafile", run_args=("--access-file={access_file}",), waves=False,
            needs=("probe", "access_file"), probe=True, byname=True,
            access="file"),
+    Config("pasvauto", elab_args=("--sv-engine=fast",),
+           run_args=("--access=auto",), waves=False,
+           needs=("sv_engine", "svsim_wave", "probe", "access"), probe=True,
+           byname=True, access="auto", svsim=True),
+    Config("pasvfull", elab_args=("--sv-engine=fast",),
+           run_args=("--access=full",), waves=False,
+           needs=("sv_engine", "svsim_wave", "probe", "access"), probe=True,
+           byname=True, access="full", svsim=True),
+    Config("pasvfile", elab_args=("--sv-engine=fast",),
+           run_args=("--access-file={access_file}",), waves=False,
+           needs=("sv_engine", "svsim_wave", "probe", "access_file"),
+           probe=True, byname=True, access="file", svsim=True),
 )}
 DEFAULT_CONFIGS = ("ref", "default", "nospec", "nofast", "spec", "specA",
                    "ghdl")
@@ -194,14 +208,18 @@ def default_configs(lang):
     return DEFAULT_CONFIGS_SV if lang == "sv" else DEFAULT_CONFIGS
 PROBE_REF = "pref"
 PROBE_CONFIGS = ("pref", "pdefault", "pnospec", "pnofast")
+# the probe and the late requests by name under the fast SV engine (SV cases)
+PROBE_SVSIM_CONFIGS = ("pref", "psvsim")
 # reduced visibility groups: "vis" (results equal to ref) and "pvis" (late
 # requests by name: a value equal to the reference's, or "not visible")
 VIS_CONFIGS = ("acc_auto", "acc_full", "acc_file", "svsim_auto", "svsim_full",
                "svsim_file")
 PROBE_ACCESS_REF = "paref"
 PROBE_ACCESS_CONFIGS = ("paref", "padefault", "paauto", "pafull", "pafile")
+PROBE_ACCESS_SVSIM_CONFIGS = ("paref", "pasvauto", "pasvfull", "pasvfile")
 GROUPS = {"probe": PROBE_CONFIGS, "vis": VIS_CONFIGS,
-          "pvis": PROBE_ACCESS_CONFIGS}
+          "pvis": PROBE_ACCESS_CONFIGS, "psv": PROBE_SVSIM_CONFIGS,
+          "pasv": PROBE_ACCESS_SVSIM_CONFIGS}
 
 
 def expand_configs(names):
@@ -376,6 +394,9 @@ def probe_build(build: Build, tools_env=None):
                   "rtl_islands": "--rtl-islands" in text,
                   "no_island_fast": "--no-island-fast" in text,
                   "sv_engine": "--sv-engine" in text,
+                  # svsim runs with waveforms and plug-ins (no fallback)
+                  "svsim_wave": re.search(r"also\s+with\s+--wave", text)
+                  is not None,
                   "access": re.search(r'--access(?![-\w])', text) is not None,
                   "access_file": "--access-file" in text,
                   "probe": any(os.path.exists(os.path.join(build.lib, n + e))
@@ -574,7 +595,8 @@ def run_icarus(tools: Tools, case, cfg: Config, workdir,
     os.makedirs(d, exist_ok=True)
     env = worker_env(tools)
     vvp = os.path.join(os.path.dirname(tools.iverilog), "vvp")
-    rc, text, to, w = call([tools.iverilog, "-g2012", "-o", "sim.vvp"] +
+    rc, text, to, w = call([tools.iverilog, "-g2012", "-DFZ_DUMPVARS",
+                            "-o", "sim.vvp"] +
                            case.files, d, env, tools.timeout)
     if rc != 0 or to:
         res.stage, res.rc, res.text, res.available = "analyse", rc, text, \

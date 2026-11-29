@@ -90,6 +90,8 @@ void model_svsim_release(rt_model_t *m, rt_signal_t *s, uint32_t offset,
                          uint32_t count);
 void model_svsim_init_event(rt_model_t *m, rt_signal_t *s, uint32_t offset,
                             int32_t count);
+void model_svsim_t0_event(rt_model_t *m, rt_signal_t *s, uint32_t offset,
+                          uint32_t count);
 void watch_set_inline_svsim(rt_watch_t *w, bool enable);
 
 // Manager and registration (svsim-rt.c)
@@ -155,6 +157,7 @@ bool rt_svsim_put_packed(rt_model_t *m, rt_signal_t *sig, uint32_t msb_off,
                          uint32_t src_flags, bool is_force);
 bool rt_svsim_vpi_release_slice(rt_model_t *m, rt_signal_t *sig,
                                 uint32_t offset, uint32_t count);
+void rt_svsim_release_now(rt_model_t *m, rt_signal_t *sig);
 
 // Registration from the lowered instance init code (wired to intrinsics
 // when the lowering emits them).  x_svsim_module may be called by every

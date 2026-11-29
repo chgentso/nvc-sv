@@ -337,6 +337,7 @@ struct _rt_svsim_mgr {
    u32_list_t      touch_all;    // Memories to commit as a whole
    u32_list_t      glitches;     // Registers updated and restored
    u32_list_t      pubq;
+   u32_list_t      t0ev;         // Observed from before 0+0 (svsim_t0_events)
    uint32_t        pass_limit;
 
    bool            fast2s;       // Run 2-state variants (NVC_SVSIM_2S=1)
@@ -684,6 +685,12 @@ static void svsim_edge_test(rt_svsim_mgr_t *mgr, uint32_t g)
 
    if (mgr->in_reset)
       return;   // Edges are armed after the reset passes
+   else if (unlikely(mgr->t0_pending) && mgr->phase == PHASE_AFTER
+            && !n->written && n->sig != NULL && mgr->model != NULL
+            && !rt_model_has_init_event(mgr->model, n->sig))
+      return;   // A change in the update phase of 0+0 (a deposit from a
+                // start-of-simulation callback) is before the kernel's
+                // edge-triggered processes start waiting
 
    // A whole-net change of a wider net is an event for SVSIM_EDGE_ANY
    // even when bit 0 is unchanged
@@ -1378,6 +1385,29 @@ static bool svsim_sample_ffs(rt_svsim_mgr_t *mgr)
 ////////////////////////////////////////////////////////////////////////////////
 // Kernel slots
 
+static void svsim_t0_events(rt_model_t *m, rt_svsim_mgr_t *mgr)
+{
+   // Observers attached before the simulation started (value-change
+   // callbacks of a start-of-simulation callback) see the first value of
+   // an always_comb output as a change at 0+0, as when the kernel runs the
+   // block; no process waits yet, so only those observers wake.  A value
+   // still all x is no change.
+   for (unsigned i = 0; i < mgr->t0ev.count; i++) {
+      const uint32_t g = mgr->t0ev.items[i];
+      const svsim_net_t *n = &(mgr->nets[g]);
+      const uint64_t *b = net_b(mgr, g);
+      bool known = !!(mgr->hot[g].flags & SVSIM_NET_TWO_STATE);
+      for (uint32_t w = 0; w < n->nwords * n->nelems && !known; w++) {
+         const uint64_t msk = ((w % n->nwords) == n->nwords - 1)
+            ? top_mask(n->width) : ~UINT64_C(0);
+         known = (~b[w] & msk) != 0;
+      }
+      if (known && m != NULL && n->sig != NULL)
+         model_svsim_t0_event(m, n->sig, n->sig_off, n->width * n->nelems);
+   }
+   ACLEAR(mgr->t0ev);
+}
+
 static bool svsim_eval_inner(rt_model_t *m, rt_svsim_mgr_t *mgr, void *arg)
 {
    const svsim_slot_t slot = *(svsim_slot_t *)arg;
@@ -1388,6 +1418,8 @@ static bool svsim_eval_inner(rt_model_t *m, rt_svsim_mgr_t *mgr, void *arg)
       // processes of this delta cycle run.  At 0+0 they run after the
       // processes have started waiting (SLOT_PROCESS), so their first
       // value is an event as for kernel assignments.
+      if (unlikely(mgr->t0ev.count > 0))
+         svsim_t0_events(m, mgr);
       if (!mgr->t0_pending && !svsim_settle_l0(mgr))
          return false;
       svsim_flush_publish(mgr);
@@ -2081,6 +2113,7 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
    ACLEAR(mgr->trig_b);
    ACLEAR(mgr->commits);
    ACLEAR(mgr->pubq);
+   ACLEAR(mgr->t0ev);
    free(mgr);
 }
 
@@ -4299,6 +4332,17 @@ void rt_svsim_on_observer_attached(rt_model_t *m, rt_signal_t *sig)
       if (mgr->nets[g].written && !(h->flags & SVSIM_NET_WATCHED)) {
          if (!(h->flags & SVSIM_NET_PUB))
             svsim_sync_silent(mgr, g);
+         if (mgr->t0_pending && !mgr->in_reset
+             && mgr->phase == PHASE_AFTER) {
+            // Attached before the simulation starts (a start-of-simulation
+            // callback), not by a process waiting at 0+0: the value an
+            // always_comb block computed in the reset passes is one the
+            // kernel gives the net at 0+0, an event for this observer
+            // then (svsim_t0_events)
+            const uint32_t w = mgr->net_writer[g];
+            if (w != SVSIM_NONE && (mgr->disp[w].flags & SVSIM_CF_RESET_RUN))
+               APUSH(mgr->t0ev, g);
+         }
          h->flags |= SVSIM_NET_PUB | SVSIM_NET_WATCHED;
          svsim_need_marks(mgr, g);
          svsim_mtab_update(mgr, g);
@@ -4359,6 +4403,23 @@ static void svsim_set_forced(rt_model_t *m, rt_signal_t *sig)
       mgr->insts.items[i].ctx->mark_all = 1;
 }
 
+// A force from outside (VPI, $deposit-like tools) is seen at once, as the
+// forced value of a variable is in the kernel (vpi_write_signal): bits
+// still forced are released without the island hooks, so that the
+// deposit takes, and the force keeps the value from the next delta cycle
+static void svsim_force_prepare(rt_model_t *m, rt_signal_t *sig,
+                                uint32_t offset, uint32_t count)
+{
+   rt_svsim_mgr_t *mgr = *rt_svsim_model_ref(m);
+   if (mgr == NULL || mgr->sig_map == NULL)
+      return;
+   bool forced = false;
+   FOR_SIG_NETS(mgr, sig, g)
+      forced |= !!(mgr->hot[g].flags & SVSIM_NET_FORCED);
+   if (forced)
+      model_svsim_release(m, sig, offset, count);
+}
+
 bool rt_svsim_put_bytes(rt_model_t *m, rt_signal_t *sig,
                         const uint8_t *bytes, uint32_t offset, uint32_t count,
                         bool is_force)
@@ -4372,6 +4433,8 @@ bool rt_svsim_put_bytes(rt_model_t *m, rt_signal_t *sig,
    }
 
    if (is_force) {
+      svsim_force_prepare(m, sig, offset, count);
+      deposit_signal(m, sig, bytes, offset, count);
       rt_island_force_unowned_bytes(m, sig, bytes, offset, count);
       svsim_set_forced(m, sig);
    }
@@ -4389,6 +4452,9 @@ bool rt_svsim_put_packed(rt_model_t *m, rt_signal_t *sig, uint32_t msb_off,
 {
    rt_svsim_mem_unrelease(m, sig);   // Before the kernel copy changes
    if (is_force) {
+      svsim_force_prepare(m, sig, msb_off, count);
+      rt_island_deposit_unowned_packed(m, sig, msb_off, count, a_val, b_val,
+                                       src_flags);
       rt_island_force_unowned_packed(m, sig, msb_off, count, a_val, b_val,
                                      src_flags);
       svsim_set_forced(m, sig);
@@ -4431,6 +4497,29 @@ bool rt_svsim_vpi_release_slice(rt_model_t *m, rt_signal_t *sig,
    }
    svsim_after_ingress(mgr, model_blocking_update(m));
    return true;
+}
+
+static bool svsim_settle_now(rt_model_t *m, rt_svsim_mgr_t *mgr, void *arg)
+{
+   if (!svsim_settle_l0(mgr))
+      return false;
+   svsim_flush_publish(mgr);
+   return true;
+}
+
+void rt_svsim_release_now(rt_model_t *m, rt_signal_t *sig)
+{
+   // A net a VPI application released takes the value of its writer at
+   // once (release_signal_now; a procedural release waits for the next
+   // delta cycle, as the kernel's release_signal does): the writer that
+   // rt_svsim_vpi_release_slice woke runs and the net is published, so
+   // that a read in the same callback sees it
+   rt_svsim_mgr_t *mgr = *rt_svsim_model_ref(m);
+   if (mgr == NULL || !mgr->finished || mgr->t0_pending || mgr->error
+       || svsim_batch_args != NULL || bits_empty(&(mgr->l0)))
+      return;
+
+   (void)svsim_run_guarded(m, mgr, svsim_settle_now, NULL);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

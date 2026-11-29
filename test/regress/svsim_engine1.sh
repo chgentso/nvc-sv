@@ -72,9 +72,11 @@ run ds NVC_SVSIM_STATS=1 NVC_SV_ENGINE=fast nvc --work=wd -r eng1
 grep -v '^SVSIM' fs.txt > fs.cmp
 diff -u o.txt fs.cmp
 
-# Waveforms run the whole design in islands in this version
+# A waveform keeps svsim; --no-island-fast runs the whole design in islands
 run fw NVC_SVSIM_STATS=1 nvc --work=wf -r --wave=eng1.vcd --format=vcd eng1
-grep -q '^SVSIM: WF.ENG1_UNIT#0 islands (run option)$' fw.txt
+grep -q '^SVSIM: WF.ENG1_UNIT#0 svsim (4 cones)$' fw.txt
+run fn NVC_SVSIM_STATS=1 nvc --work=wf -r --no-island-fast eng1
+grep -q '^SVSIM: WF.ENG1_UNIT#0 islands (run option)$' fn.txt
 
 # Elaboration and run in one command
 run g NVC_SVSIM_STATS=1 nvc --work=wg -a eng1.sv -e --sv-engine=fast eng1 -r
@@ -82,12 +84,18 @@ grep -q '^SVSIM: WG.ENG1_UNIT#0 svsim (4 cones)$' g.txt
 grep -v '^SVSIM' g.txt > g.cmp
 diff -u o.txt g.cmp
 
-# Elaboration and run in one command with a waveform: the run options
-# decide the fallback before the elaboration lowers the design
+# Elaboration and run in one command: the run options decide the fallback
+# before the elaboration lowers the design (a waveform keeps svsim,
+# --no-island-fast does not)
 run gw NVC_SVSIM_STATS=1 nvc --work=wgw -a eng1.sv -e --sv-engine=fast eng1 \
     -r --wave=gw.vcd --format=vcd
-grep -q '^SVSIM: WGW.ENG1_UNIT#0 islands (run option)$' gw.txt
-! grep -q ' svsim (' gw.txt
-grep -v '^SVSIM:' gw.txt > gw.cmp
-diff -u d.txt gw.cmp
+grep -q '^SVSIM: WGW.ENG1_UNIT#0 svsim (4 cones)$' gw.txt
+grep -v '^SVSIM' gw.txt > gw.cmp
+diff -u o.txt gw.cmp
 test -s gw.vcd
+run gn NVC_SVSIM_STATS=1 nvc --work=wgn -a eng1.sv -e --sv-engine=fast eng1 \
+    -r --no-island-fast
+grep -q '^SVSIM: WGN.ENG1_UNIT#0 islands (run option)$' gn.txt
+! grep -q ' svsim (' gn.txt
+grep -v '^SVSIM:' gn.txt > gn.cmp
+diff -u d.txt gn.cmp

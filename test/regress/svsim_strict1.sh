@@ -1,9 +1,9 @@
 set -xe
 
 # NVC_SVSIM_STRICT=1 makes a design-wide fallback of --sv-engine=fast to
-# the RTL islands an error: a waveform, a plug-in or --no-island-fast at
-# run time used to switch the engine silently.  A run that stays in svsim
-# is unaffected, and so is NVC_SVSIM_STRICT=0.
+# the RTL islands an error: --no-island-fast at run time used to switch the
+# engine silently.  A run that stays in svsim is unaffected (since V4 also
+# with a waveform or a plug-in), and so is NVC_SVSIM_STRICT=0.
 
 unset NVC_SV_ENGINE NVC_ISLAND_FAST NVC_SVSIM_STATS
 export NVC_RTL_ISLANDS=hier
@@ -38,18 +38,18 @@ grep -q '^SVSIM: .*svsim (' ok.txt
 grep -q '^end q=' ok.txt
 
 # strict off: the fallback stays silent and the run works
-NVC_SVSIM_STRICT=0 NVC_SVSIM_STATS=1 nvc --work=w -r --wave=s.fst strict1 \
-    > off.txt 2>&1
+NVC_SVSIM_STRICT=0 NVC_SVSIM_STATS=1 nvc --work=w -r --no-island-fast \
+    strict1 > off.txt 2>&1
 grep -q '^SVSIM: .* islands (run option)' off.txt
 grep -q '^end q=' off.txt
 
-# strict on: each fallback reason is a clear error
-if NVC_SVSIM_STRICT=1 nvc --work=w -r --wave=s.fst strict1 > w.txt 2>&1; then
-  exit 1
-fi
-grep -q 'NVC_SVSIM_STRICT: --sv-engine=fast falls back to RTL islands for the whole design (run option)' w.txt
-! grep -q '^end q=' w.txt
+# a waveform keeps svsim
+NVC_SVSIM_STRICT=1 NVC_SVSIM_STATS=1 nvc --work=w -r --wave=s.fst strict1 \
+    > w.txt 2>&1
+grep -q '^SVSIM: .*svsim (' w.txt
+grep -q '^end q=' w.txt
 
+# strict on: the fallback is a clear error
 if NVC_SVSIM_STRICT=1 nvc --work=w -r --no-island-fast strict1 > n.txt 2>&1; then
   exit 1
 fi

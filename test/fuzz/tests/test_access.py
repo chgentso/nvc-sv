@@ -271,13 +271,13 @@ class TestConfigs(unittest.TestCase):
             self.assertFalse(run.CONFIGS[n].waves)
             self.assertFalse(run.CONFIGS[n].probe)
             self.assertTrue(run.CONFIGS[n].svsim)
-        for n in run.PROBE_ACCESS_CONFIGS:
+        pa = run.PROBE_ACCESS_CONFIGS + run.PROBE_ACCESS_SVSIM_CONFIGS
+        for n in pa:
             self.assertTrue(run.CONFIGS[n].probe)
             self.assertTrue(run.CONFIGS[n].byname)
             self.assertFalse(run.CONFIGS[n].waves)
         # the compare tables follow the run table
-        self.assertEqual(set(run.PROBE_ACCESS_CONFIGS),
-                         set(compare.PROBE_ACCESS_NAMES))
+        self.assertEqual(set(pa), set(compare.PROBE_ACCESS_NAMES))
         for n, a in compare.PROBE_ACCESS_ACCESS.items():
             self.assertEqual(run.CONFIGS[n].access, a)
 

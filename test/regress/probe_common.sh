@@ -9,6 +9,10 @@
 #   default  islands with the default options
 #   nospec   elaborated with NVC_ISLAND_SPEC=0 (no speculative 2-state islands)
 #   nofast   --no-island-fast
+#   svsim    elaborated with --sv-engine=fast, NVC_SVSIM_STRICT=1 (a
+#            fallback of the whole design to the islands is an error);
+#            only for Verilog sources, and not with NVC_RTL_ISLANDS=off or
+#            module in the environment (svsim needs the hierarchical islands)
 #
 # The logs are ref.log, default.log, nospec.log and nofast.log, with the debug
 # lines of the JIT (their sizes differ between runs) and the plug-in path
@@ -17,12 +21,18 @@
 
 probe_modes() {
   _plugin=$1; _top=$2; shift 2
-  for _m in ref default nospec nofast; do
+  _modes="ref default nospec nofast"
+  case "$*" in
+    *.vhd*) ;;   # svsim is for Verilog only
+    *) _modes="$_modes svsim" ;;
+  esac
+  for _m in $_modes; do
     case $_m in
       ref)     _eenv="PROBE_X=1"; _earg="--rtl-islands=off"; _rarg="" ;;
       default) _eenv="PROBE_X=1 NVC_RTL_ISLANDS=hier"; _earg=""; _rarg="" ;;
       nospec)  _eenv="NVC_ISLAND_SPEC=0 NVC_RTL_ISLANDS=hier"; _earg=""; _rarg="" ;;
       nofast)  _eenv="PROBE_X=1 NVC_RTL_ISLANDS=hier"; _earg=""; _rarg="--no-island-fast" ;;
+      svsim)   _eenv="NVC_SVSIM_STRICT=1 NVC_RTL_ISLANDS=hier"; _earg="--sv-engine=fast"; _rarg="" ;;
     esac
     # The probes are part of the vpi_test and vhpi_test plug-ins, which
     # select them by the test name (TEST_NAME, vpi_probe* and vhpi_probe*)
@@ -44,9 +54,13 @@ probe_modes() {
     done
     grep -v -e '^\*\* Debug:' -e 'loading plugin' $_m.raw >$_m.log
   done
-  for _m in default nospec nofast; do
-    diff -u ref.log $_m.log
+  # Every mode is compared (in the condition of probe_modes_xfail set -e
+  # does not stop at the first difference)
+  _rc=0
+  for _m in $_modes; do
+    [ $_m = ref ] || diff -u ref.log $_m.log || _rc=1
   done
+  return $_rc
 }
 
 # probe_modes_xfail NOTE PLUGIN TOP FILE...  is probe_modes for a known

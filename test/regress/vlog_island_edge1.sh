@@ -5,6 +5,10 @@ set -xe
 # change back in one region) is an edge, a change that is not an edge adds
 # no delta cycle, so the waves of a $finish in that time step keep its last
 # changes.  Islands must match NVC_RTL_ISLANDS=off exactly.
+# The checks are about the RTL islands (zero-width pulses are exact
+# there): not with the fast SV engine.
+
+unset NVC_SV_ENGINE
 
 cat >edge1.sv <<'EOF'
 module edge1;

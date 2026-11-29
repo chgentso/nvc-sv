@@ -260,12 +260,16 @@ def testbench(case):
             out.append("  logic [%d:0] %s;" % (width(p.t) - 1, p.name))
     pm = ",\n".join("    .%s(%s)" % (p.name, p.name) for p in top.ports)
     out.append("  %s dut (\n%s);" % (top.name, pm))
+    # Only Icarus dumps through $dumpvars (iverilog -DFZ_DUMPVARS): in nvc
+    # the call would make every signal visible under --access=auto
+    out.append("`ifdef FZ_DUMPVARS")
     out.append("  initial begin")
     out.append('    if ($test$plusargs("fzvcd")) begin')
     out.append('      $dumpfile("fz.vcd");')
     out.append("      $dumpvars(0, %s);" % TB_NAME)
     out.append("    end")
     out.append("  end")
+    out.append("`endif")
     for c in tb.clocks:
         # x until 1 ns, then 0: the first edge (x->0) is at a time where
         # every process waits, unlike time 0
