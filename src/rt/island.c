@@ -7861,6 +7861,7 @@ typedef struct _island_clk_group {
    A(island_clk_member_t) members;    // Exclusive copies the leader can keep
    A(island_clk_member_t) kept;       // Those it keeps: inputs unwatched
    bool                   elided;     // RT_ISIG_CLK_FANOUT is set
+   struct _island_clk_group *next_fanout;   // Of the same leader island
 } island_clk_group_t;
 
 typedef struct _island_clk_copy {
@@ -8464,6 +8465,8 @@ static void island_activate_clk_elide(rt_island_mgr_t *mgr)
       if (g->kept.count > 0 && !g->elided) {
          g->elided = true;
          ls->flags |= RT_ISIG_CLK_FANOUT;
+         // An island can lead several groups (the copies of two clocks)
+         g->next_fanout = g->leader->clk_fanout;
          g->leader->clk_fanout = g;
       }
    }
@@ -8473,6 +8476,8 @@ static void island_clk_fanout(rt_model_t *m, rt_island_t *isl,
                               const rt_island_sig_t *s)
 {
    island_clk_group_t *g = isl->clk_fanout;
+   while (g != NULL && g->leader_dst != s->sig_idx)
+      g = g->next_fanout;
    assert(g != NULL && g->elided);
    const bool two = !!(s->flags & RT_ISIG_TWO_STATE);
    const uint64_t a = *island_sig_word(isl, s, false) & 1u;
@@ -8503,7 +8508,14 @@ static void island_clk_unelide(rt_island_mgr_t *mgr, island_clk_group_t *g)
    g->elided = false;
    g->members.count = 0;   // Not tried again
    g->leader->sigs[g->leader_dst].flags &= ~RT_ISIG_CLK_FANOUT;
-   g->leader->clk_fanout = NULL;
+   for (island_clk_group_t **p = &(g->leader->clk_fanout); *p != NULL;
+        p = &((*p)->next_fanout)) {
+      if (*p == g) {
+         *p = g->next_fanout;
+         break;
+      }
+   }
+   g->next_fanout = NULL;
    rt_model_t *m = mgr->model;
    for (unsigned k = 0; k < g->kept.count; k++) {
       island_clk_member_t *mb = &(g->kept.items[k]);

@@ -3618,3 +3618,7 @@ svsim_vis1      shell
 svsim_wave1     shell
 svsim_vpi1      shell
 svsim_wake2     shell
+vlog_hierref_array1 verilog,gold
+vlog_hierinit1  verilog,gold
+vlog_island_relread1 verilog,gold
+vlog_island_clkcopy2 shell
