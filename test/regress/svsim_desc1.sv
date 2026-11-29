@@ -79,6 +79,24 @@ module d_misc(input logic [3:0] a, input logic en, output logic [3:0] l,
   assign k2 = k ^ a;
 endmodule
 
+// Variables a combinational block assigns on every path before it reads
+// them are not inputs of its cone: no self_read, and the assignment that
+// reads its result is merged; w is read before it is assigned
+module d_temp(input logic [7:0] a, b, output logic [7:0] y, z);
+  logic [7:0] t1, t2, u, w;
+  always_comb begin
+    t1 = a + b;
+    t2 = t1 ^ 8'h0f;
+    if (a[0]) u = t2;
+    else u = t1;
+  end
+  assign y = u;
+  always_comb begin
+    if (a[1]) w = b;
+    z = w;
+  end
+endmodule
+
 // Port connections: a whole net shares a slot, an expression stays a
 // kernel port map and publishes what it reads
 module d_top(input logic clk, rst_n, input logic [7:0] d,
@@ -94,7 +112,9 @@ module d_top(input logic clk, rst_n, input logic [7:0] d,
   d_loop u_loop(.a(d[1]), .y(yl));
   d_pub u_pub(.clk, .a(v), .y());
   d_misc u_misc(.a(d[7:4]), .en(rst_n), .l(), .s(), .g(), .k2());
-  assign y1 = rd + {y2, z2};
+  logic [7:0] ty, tz;
+  d_temp u_temp(.a(d), .b(w), .y(ty), .z(tz));
+  assign y1 = rd + {y2, z2} + ty + tz;
 endmodule
 
 module svsim_desc1;
