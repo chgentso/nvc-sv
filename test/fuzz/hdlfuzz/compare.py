@@ -61,13 +61,15 @@ RULE_SV_DELTA = "B-sv-delta"
 # Probe configurations (run.PROBE_CONFIGS): compared with their own
 # reference run, which has the same late-observer plug-in
 PROBE_REF = "pref"
-PROBE_NAMES = frozenset(("pref", "pdefault", "pnospec", "pnofast"))
+PROBE_NAMES = frozenset(("pref", "pdefault", "pnospec", "pnofast", "psvsim"))
 # Probe configurations under reduced visibility (run.PROBE_ACCESS_CONFIGS):
 # late requests by name, compared with "paref" by access.compare_probe_access
 PROBE_ACCESS_REF = "paref"
 PROBE_ACCESS_NAMES = frozenset(("paref", "padefault", "paauto", "pafull",
-                                "pafile"))
-PROBE_ACCESS_ACCESS = {"paauto": "auto", "pafull": "full", "pafile": "file"}
+                                "pafile", "pasvauto", "pasvfull", "pasvfile"))
+PROBE_ACCESS_ACCESS = {"paauto": "auto", "pasvauto": "auto",
+                       "pafull": "full", "pasvfull": "full",
+                       "pafile": "file", "pasvfile": "file"}
 
 UNIT_FS = {"fs": 1, "ps": 10**3, "ns": 10**6, "us": 10**9, "ms": 10**12,
            "sec": 10**15, "s": 10**15}
@@ -599,7 +601,10 @@ def _probe_access_pair(v, ref, res, meta):
     d = accessmod.compare_probe_access(
         res.text, ref.text, res.config, ref.config,
         PROBE_ACCESS_ACCESS.get(res.config, ""), meta.get("observed", ()),
-        accessmod.parse_specs(meta.get("access", ())),
+        # the case's access specifications are given to the run only by
+        # the --access-file configurations
+        accessmod.parse_specs(meta.get("access", ()))
+        if PROBE_ACCESS_ACCESS.get(res.config, "") == "file" else (),
         meta.get("lang") == "sv")
     if d:
         v.diffs.append(d)
@@ -881,10 +886,15 @@ def sv_within_time(res_a, res_b):
                                start=1)
     if sa != sb:
         return None
+    # late-observer probe lines (P ...): value-change callbacks may differ
+    # by zero-width glitches only, every other probe line must agree
+    pg = probe_glitch_only(res_a.text, res_b.text)
+    if pg is None:
+        return None
     # non-FZ lines (warnings, $finish note): the same reports in every time
     # step, in any order and in any delta cycle (per-time-step equivalence)
-    ra, rb = _report_steps(res_a), _report_steps(res_b)
-    extra = monitor_extra_lines(a, b)
+    ra, rb = _report_steps(res_a, True), _report_steps(res_b, True)
+    extra = monitor_extra_lines(a, b) or pg == "extra"
     if ra == rb:
         return "extra-glitch-within-time" if extra else "glitch-within-time"
     r = reports_glitch_explained(ra, rb, a, b)
@@ -973,16 +983,63 @@ def reports_glitch_explained(ra, rb, la, lb):
     return out
 
 
-def _report_steps(res):
+def _report_steps(res, no_probe=False):
     """Multiset of (time, severity, message) of the reports of a run and
-    of its other plain lines, without FZ lines, delta cycles and order."""
+    of its other plain lines, without FZ lines (and with no_probe without
+    the probe's P lines), delta cycles and order."""
     c = Counter()
     for it in parse_nvc(res.text, drop_process=True):
         if isinstance(it, Rec):
             c[(it.time, it.sev, it.msg)] += 1
-        elif not it.startswith("FZ "):
+        elif not it.startswith("FZ ") and \
+                not (no_probe and it.startswith("P ")):
             c[("", "", it)] += 1
     return c
+
+
+PROBE_LINE_RE = re.compile(r'^P (\d+)(?:\+\d+)? (\S+) (\S+)(?: (\S+))?')
+
+
+def _probe_cb_steps(lines):
+    """(signal, time) -> set of the values of the value-change callbacks
+    of the probe in that time step (the probe sorts the callbacks of a
+    time step, so their order, and with it the last value, is lost)."""
+    steps = {}
+    for line in lines:
+        m = PROBE_LINE_RE.match(line)
+        if m and m.group(2) == "cb" and m.group(4):
+            steps.setdefault((m.group(3), int(m.group(1))), set()).add(
+                m.group(4))
+    return steps
+
+
+def probe_glitch_only(ta, tb):
+    """Late-observer probe logs (P lines) of an SV run (ta) and its
+    reference (tb): "same" if the P lines are equal or there are none,
+    "vanish" if they differ only in value-change callbacks of the
+    reference that the run does not have (zero-width glitches that vanish
+    under the per-time-step rule; a change it misses shows in the reads,
+    which must all agree), "extra" if the run has callbacks in addition
+    whose values the reference reports in the same time step, else None
+    (a callback value the reference never reported in that step)."""
+    pa = [l for l in ta.splitlines() if l.startswith("P ")]
+    pb = [l for l in tb.splitlines() if l.startswith("P ")]
+    if pa == pb:
+        return "same"
+    def is_cb(line):
+        m = PROBE_LINE_RE.match(line)
+        return m is not None and m.group(2) == "cb"
+    def other(ps):
+        return [l for l in ps if not l.startswith("P digest ")
+                and not is_cb(l)]
+    if other(pa) != other(pb):
+        return None
+    sa, sb = _probe_cb_steps(pa), _probe_cb_steps(pb)
+    if any(not v <= sb.get(k, set()) for k, v in sa.items()):
+        return None
+    ca = Counter(l for l in pa if is_cb(l))
+    cb = Counter(l for l in pb if is_cb(l))
+    return "extra" if any(n > cb[k] for k, n in ca.items()) else "vanish"
 
 
 def vcd_end_of_step_equal(res_a, res_b):
