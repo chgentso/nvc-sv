@@ -2425,12 +2425,18 @@ static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
 
          mir_type_t rtype = is_real ? prefix.type
             : vlog_sel_vec_type(g, prefix.type, size);
+         // An element of an unpacked array of a two-state type is held as
+         // four-state but has no X or Z bits (vlog_lvalue_two_state)
+         bool elem_two_state = false;
          if (!is_real) {
             vlog_node_t etype = vlog_select_type(v);
             if (etype != NULL && vlog_is_signed(etype))
                rtype = mir_get_class(g->mu, rtype) == MIR_TYPE_VEC2
                   ? mir_vec2_type(g->mu, size, true)
                   : mir_vec4_type(g->mu, size, true);
+            elem_two_state = vlog_ranges(udecl) > 0
+               && nparams >= vlog_ranges(udecl) && etype != NULL
+               && vlog_is_two_state(etype);
          }
 
          vlog_select_t result = {
@@ -2440,7 +2446,7 @@ static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
             .src_offset       = mir_const(g->mu, t_offset, 0),
             .type             = rtype,
             .size             = size,
-            .two_state        = prefix.two_state
+            .two_state        = prefix.two_state || elem_two_state
                || mir_get_class(g->mu, prefix.type) == MIR_TYPE_VEC2,
             .island_sig_plus1 = prefix.island_sig_plus1,
             .island_need_elem = false,
@@ -5135,6 +5141,51 @@ static void vlog_store_var_slice(vlog_gen_t *g, const vlog_select_t *lv,
    mir_set_cursor(g->mu, done_bb, MIR_APPEND);
 }
 
+static mir_value_t vlog_lvalue_two_state(vlog_gen_t *g,
+                                         const vlog_select_t *lvalues,
+                                         int nlvalues, mir_value_t value)
+{
+   // An element of an unpacked array of a two-state type is held as
+   // four-state: the bits of a value written to it which are X or Z
+   // become zero, as for a two-state variable
+
+   mir_type_t type = mir_get_type(g->mu, value);
+   if (mir_get_class(g->mu, type) != MIR_TYPE_VEC4)
+      return value;
+
+   if (nlvalues == 1) {
+      if (!lvalues[0].two_state
+          || mir_get_class(g->mu, lvalues[0].type) != MIR_TYPE_VEC4)
+         return value;
+
+      mir_type_t t_vec2 = mir_vec2_type(g->mu, mir_get_size(g->mu, type),
+                                        false);
+      return mir_build_cast(g->mu, type, mir_build_cast(g->mu, t_vec2, value));
+   }
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   for (int i = 0, offset = 0; i < nlvalues;
+        offset += lvalues[i].size, i++) {
+      if (!lvalues[i].two_state
+          || mir_get_class(g->mu, lvalues[i].type) != MIR_TYPE_VEC4)
+         continue;
+
+      const unsigned size = mir_get_size(g->mu, lvalues[i].type);
+      mir_type_t t_part = mir_vector_slice(g->mu, type, size);
+      mir_value_t pos = mir_build_add(g->mu, t_offset,
+                                      mir_const(g->mu, t_offset, offset),
+                                      lvalues[i].src_offset);
+      mir_value_t part = mir_build_extract(g->mu, t_part, value, pos);
+      part = mir_build_cast(g->mu, t_part,
+                            mir_build_cast(g->mu,
+                                           mir_vec2_type(g->mu, size, false),
+                                           part));
+      value = mir_build_insert(g->mu, part, value, pos);
+   }
+
+   return value;
+}
+
 static void vlog_assign_variable(vlog_gen_t *g, vlog_node_t target,
                                  mir_value_t value, vlog_node_t rhs)
 {
@@ -5469,7 +5520,8 @@ static void vlog_assign_variable(vlog_gen_t *g, vlog_node_t target,
       return;
    }
 
-   mir_value_t cast = vlog_lower_cast(g, type, value);
+   mir_value_t cast = vlog_lvalue_two_state(
+      g, lvalues, nlvalues, vlog_lower_cast(g, type, value));
 
    bool any_island = false;
    for (int i = 0; i < nlvalues && !any_island; i++)
@@ -15683,7 +15735,8 @@ static void vlog_lower_non_blocking_assignment(vlog_gen_t *g, vlog_node_t v)
          mir_type_t context = vlog_assign_context(g, type, rhs);
          value = vlog_lower_with_context(g, rhs, context);
       }
-      mir_value_t resize = vlog_lower_cast(g, type, value);
+      mir_value_t resize = vlog_lvalue_two_state(
+         g, lvalues, nlvalues, vlog_lower_cast(g, type, value));
       assert(mir_is_vector(g->mu, resize));
 
       source = resize;
