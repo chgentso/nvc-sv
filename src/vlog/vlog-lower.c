@@ -2434,9 +2434,19 @@ static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
                rtype = mir_get_class(g->mu, rtype) == MIR_TYPE_VEC2
                   ? mir_vec2_type(g->mu, size, true)
                   : mir_vec4_type(g->mu, size, true);
-            elem_two_state = vlog_ranges(udecl) > 0
-               && nparams >= vlog_ranges(udecl) && etype != NULL
-               && vlog_is_two_state(etype);
+            int nranges = 0;
+            switch (vlog_kind(udecl)) {
+            case V_VAR_DECL:
+            case V_NET_DECL:
+            case V_TF_PORT_DECL:
+            case V_LOCAL_DECL:
+               nranges = vlog_ranges(udecl);
+               break;
+            default:
+               break;
+            }
+            elem_two_state = nranges > 0 && nparams >= nranges
+               && etype != NULL && vlog_is_two_state(etype);
          }
 
          vlog_select_t result = {
