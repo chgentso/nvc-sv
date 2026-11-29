@@ -158,6 +158,13 @@ typedef struct {
    uint32_t          *guard_snap;
    uint32_t          *guard_plane;
    vlog_node_t       *guard_expr;
+   // Of a block which reports unique or priority violations: the bits of
+   // signal guard_sig[k] its expression selects (see arm_mask, and all
+   // bits for a whole signal), zero if not known.  An update of a
+   // flip-flop process which changes one of them makes the block run
+   // after the commit, even when a later update of the time step restores
+   // the old value.
+   uint64_t          *guard_mask;
    bool              *guard_init;
    bool               guard_star;
    // Reports unique or priority violations and so must not run again

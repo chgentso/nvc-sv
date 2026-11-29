@@ -41834,6 +41834,81 @@ static void vlog_island_arm_after_store(vlog_gen_t *g, uint32_t a_off,
          break;   // One test per block
       }
    }
+
+   if (stride == 0)
+      return;
+
+   // A non-blocking assignment of a flip-flop process which changes the
+   // bits an always_comb block reporting unique or priority violations
+   // reads is an event for it, even when a later update of the time step
+   // restores the old value (island_proc_t guard_mask)
+   for (uint32_t c = 0; c < isl->ntopo; c++) {
+      const uint32_t pidx = isl->topo_order[c];
+      const island_proc_t *ip = &(isl->procs[pidx]);
+      if (ip->guard_off == 0 || ip->guard_mask == NULL
+          || !g->island_fused[pidx] || (int)pidx == g->island_cur_proc)
+         continue;
+
+      for (uint32_t k = 0; k < ip->n_guard; k++) {
+         const island_sig_t *s = &(isl->sigs[ip->guard_sig[k]]);
+         const uint64_t mask = ip->guard_mask[k];
+         if (mask == 0 || s->a_off != a_off)
+            continue;
+
+         assert(s->arm_evt && s->nelems == 1 && s->width <= 64);
+
+         mir_value_t word = mir_build_cast(
+            mu, t_offset,
+            mir_build_island_load(mu, t_vec64, g->island_state,
+                                  mir_const(mu, t_offset, ip->guard_off),
+                                  mir_const(mu, t_offset, -1),
+                                  mir_const(mu, t_offset, 0)));
+         mir_value_t check =
+            mir_build_cmp(mu, MIR_CMP_EQ, word,
+                          mir_const(mu, t_offset, ISLAND_GUARD_CHECK));
+
+         mir_block_t check_bb = mir_add_block(mu);
+         mir_block_t evt_bb = mir_add_block(mu);
+         mir_block_t cont_bb = mir_add_block(mu);
+         mir_build_cond(mu, check, check_bb, cont_bb);
+
+         mir_set_cursor(mu, check_bb, MIR_APPEND);
+         mir_type_t t_bits = mir_vec2_type(mu, s->width, false);
+         mir_value_t neq = mir_const(mu, mir_bool_type(mu), 0);
+         const unsigned nplanes = s->two_state ? 1 : 2;
+         const uint32_t plane_off[2] = { s->a_off, s->b_off };
+         for (unsigned pl = 0; pl < nplanes; pl++) {
+            mir_value_t cur = vlog_island_arm_plane(g, t_bits, plane_off[pl]);
+            mir_value_t next =
+               vlog_island_arm_plane(g, t_bits, plane_off[pl] + stride);
+            mir_value_t diff = mir_build_binary(
+               mu, MIR_VEC_BIT_AND, t_bits,
+               mir_build_binary(mu, MIR_VEC_BIT_XOR, t_bits, cur, next),
+               mir_const_vec(mu, t_bits, mask, 0));
+            neq = mir_build_or(mu, neq, mir_build_test(mu, diff));
+         }
+         mir_build_cond(mu, neq, evt_bb, cont_bb);
+
+         // The commit sees the event word and evaluates the island
+         // (island_commit_domain)
+         mir_set_cursor(mu, evt_bb, MIR_APPEND);
+         mir_build_island_store(mu, g->island_state,
+                                mir_const(mu, t_offset, ip->guard_off),
+                                mir_const(mu, t_offset, -1),
+                                mir_const(mu, t_offset, 0),
+                                mir_const_vec(mu, t_vec64, ISLAND_GUARD_RUN,
+                                              0));
+         mir_build_island_store(mu, g->island_state,
+                                mir_const(mu, t_offset, s->a_off - 8),
+                                mir_const(mu, t_offset, -1),
+                                mir_const(mu, t_offset, 0),
+                                mir_const_vec(mu, t_vec64, 2, 0));
+         mir_build_jump(mu, cont_bb);
+
+         mir_set_cursor(mu, cont_bb, MIR_APPEND);
+         break;   // One test per block
+      }
+   }
 }
 
 static mir_value_t vlog_island_guard_load(vlog_gen_t *g, const island_sig_t *s,
