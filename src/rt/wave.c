@@ -171,18 +171,29 @@ static void fst_close(rt_model_t *m, void *arg)
    }
 
    if (wd->vcdfile) {
-      void *xc = fstReaderOpen(wd->tmpfst);
-      if (xc == NULL)
-         fatal("fstReaderOpen failed for temporary FST file");
+      if (wd->dumped.count == 0) {
+         // The FST writer leaves a file with no variables that the reader
+         // rejects (every signal excluded, or no include glob matched):
+         // write the header of an empty VCD instead
+         fprintf(wd->vcdfile, "$version\n\t%s\n$end\n"
+                 "$timescale\n\t1fs\n$end\n$enddefinitions $end\n",
+                 PACKAGE_STRING);
+      }
+      else {
+         void *xc = fstReaderOpen(wd->tmpfst);
+         if (xc == NULL)
+            fatal("fstReaderOpen failed for temporary FST file");
 
-      fstReaderSetVcdExtensions(xc, 1);
-      if (!fstReaderProcessHier(xc, wd->vcdfile))
-         fatal("fstReaderProcessHier failed");
+         fstReaderSetVcdExtensions(xc, 1);
+         if (!fstReaderProcessHier(xc, wd->vcdfile))
+            fatal("fstReaderProcessHier failed");
 
-      fstReaderSetFacProcessMaskAll(xc);
-      fstReaderIterBlocks(xc, NULL, NULL, wd->vcdfile);
+         fstReaderSetFacProcessMaskAll(xc);
+         fstReaderIterBlocks(xc, NULL, NULL, wd->vcdfile);
 
-      fstReaderClose(xc);
+         fstReaderClose(xc);
+      }
+
       fclose(wd->vcdfile);
       wd->vcdfile = NULL;
 
@@ -1486,6 +1497,9 @@ void wave_dumper_restart(wave_dumper_t *wd, rt_model_t *m, jit_t *jit)
       free(wd->gtkw);
       wd->gtkw = NULL;
    }
+
+   if (wd->dumped.count == 0)
+      warnf("no signals are selected for the waveform dump");
 
    // Emitting the initial values must happen after all FST variables
    // are created to avoid expensive mmap/munmap calls
