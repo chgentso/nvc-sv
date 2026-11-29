@@ -3565,3 +3565,4 @@ vlog_bit_array_x1 verilog,gold
 vlog_island_nbaglitch1 shell
 vlog_island_nbaglitch2 shell
 vlog_island_nbaglitch3 shell
+vpi_probe_memrel1 shell
