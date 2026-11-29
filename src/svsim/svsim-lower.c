@@ -1827,6 +1827,41 @@ static void decide_unmarked(svsim_model_t *m)
    free(ffw);
 }
 
+static void report_cb(vlog_node_t v, void *arg)
+{
+   switch (vlog_kind(v)) {
+   case V_SYS_TCALL:
+   case V_ASSERT:
+   case V_ASSUME:
+   case V_COVER:
+   case V_EXPECT:
+      *(bool *)arg = true;
+      break;
+   case V_CASE:
+   case V_IF:
+      if (vlog_flags(v) & (VLOG_F_UNIQUE | VLOG_F_UNIQUE0 | VLOG_F_PRIORITY))
+         *(bool *)arg = true;
+      break;
+   default:
+      break;
+   }
+}
+
+// Cones that may issue a report or warning (unique and priority checks,
+// assertions, system tasks): never removed as dead by the runtime
+static void decide_report(svsim_model_t *m)
+{
+   for (uint32_t i = 0; i < m->n_live; i++) {
+      scone_t *c = &(m->cones.items[m->order[i]]);
+      bool report = false;
+      for (uint32_t j = 0; j < c->members.count && !report; j++)
+         vlog_visit(m->isl->procs[c->members.items[j]].stmt, report_cb,
+                    &report);
+      if (report)
+         c->flags |= SVSIM_CF_REPORT;
+   }
+}
+
 // Nets of the access plan's hidden set (svsim_plan_body_hidden) that
 // only cones read and write and that no kernel process, port or child
 // instance needs get no kernel signal: the lowering leaves the signal
@@ -2076,7 +2111,7 @@ static void dump_desc(const svsim_model_t *m, const svsim_desc_t *d)
    };
    static const char *const cone_flags[] = {
       "fast", "arm_wait", "self_read", "no_skip", "reset_run", "region",
-      "copy",
+      "copy", "report",
    };
 
    for (uint32_t i = 0; i < d->hdr->nnets; i++) {
@@ -2245,6 +2280,7 @@ static svsim_model_t *svsim_model_build(vlog_node_t body, ident_t qual,
    decide_copies(m);
    decide_unmarked(m);
    decide_hidden(m, hide);
+   decide_report(m);
    assign_chunks(m);
 
    *why = SVSIM_FB_NONE;

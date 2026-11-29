@@ -24,4 +24,4 @@ diff -u off.txt f.txt
 # Published: lo and hi (the kernel writes them), hl and q2 (ports of the
 # instance below the testbench), u0.y (the concatenation), u1.n (slice of
 # w), u1.dbg (hierarchical name); not u0.dbg, u0.n and u1.y
-grep -q '^SVSIM-RT: .* pub=7 hidden=0$' f.raw
+grep -q '^SVSIM-RT: .* pub=7 dead=0 hidden=0$' f.raw

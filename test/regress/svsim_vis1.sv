@@ -1,10 +1,12 @@
-// Nets that --access=auto hides get no kernel signal (see svsim_vis1.sh):
-// values and reports per time step are those of --rtl-islands=off
+// Nets that --access=auto hides get no kernel signal and cones whose
+// writes nothing can see are not scheduled (see svsim_vis1.sh): values and
+// reports per time step are those of --rtl-islands=off
 
 `timescale 1ns/1ns
 
 module svsim_vis1_leaf (input logic clk, rst, input logic [7:0] a,
-                        output logic [7:0] q, output logic [7:0] dbg);
+                        output logic [7:0] q, output logic [7:0] dbg,
+                        output logic [7:0] mon);
    logic [7:0] t1, t2, acc;
    wire  [7:0] w;
    wire  [3:0] und;            // Never driven: z
@@ -26,13 +28,16 @@ module svsim_vis1_leaf (input logic clk, rst, input logic [7:0] a,
    // Dead: feeds only a register and an output nobody connects
    always_ff @(posedge clk) dead_r <= dead_r + t1[3:0];
    assign dbg = {dead_r, dead_r} + t2;
+   assign mon = t2 ^ 8'h11;
 endmodule
 
 module svsim_vis1_mid (input logic clk, rst, input logic [7:0] a,
                        output logic [7:0] y);
    logic [7:0] w0, f;
-   svsim_vis1_leaf u0 (.clk, .rst, .a(a), .q(w0), .dbg());
-   svsim_vis1_leaf u1 (.clk, .rst, .a(f), .q(y), .dbg());
+   wire  [7:0] dbg0;         // Only the actual of a child port, read by
+                             // hierarchical name: its writer is live
+   svsim_vis1_leaf u0 (.clk, .rst, .a(a), .q(w0), .dbg(), .mon(dbg0));
+   svsim_vis1_leaf u1 (.clk, .rst, .a(f), .q(y), .dbg(), .mon());
    assign f = w0 + 8'd3;     // Forced by the testbench: visible
 endmodule
 
@@ -47,6 +52,7 @@ module svsim_vis1;
       #32 rst = 0;
       repeat (4) @(negedge clk) a = a + 7;
       force dut.f = 8'h44;
-      #40 $finish;
+      #40 $display("dbg0=%h", dut.dbg0);
+      $finish;
    end
 endmodule

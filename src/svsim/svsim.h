@@ -188,6 +188,8 @@ typedef enum {
                                     // of the same width and value set: the
                                     // runtime may copy the words itself
                                     // when the read net changes
+   SVSIM_CF_REPORT    = (1 << 7),   // May issue a report or warning: never
+                                    // dead (rt svsim_find_dead)
 } svsim_cone_flags_t;
 
 typedef enum {

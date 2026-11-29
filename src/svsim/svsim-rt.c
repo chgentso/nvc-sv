@@ -27,6 +27,7 @@
 #include "jit/jit-ffi.h"
 #include "rt/island.h"
 #include "svsim/svsim-census.h"
+#include "svsim/svsim-plan.h"
 #include "svsim/svsim-rt.h"
 
 #include <assert.h>
@@ -306,6 +307,10 @@ struct _rt_svsim_mgr {
    uint32_t       *self_nets;    // Nets an always_comb cone reads and writes
    u32_list_t      self_snap;    // Their values before the cone runs
    uint32_t       *cone_inst;
+   uint32_t       *cone_local;   // Index of the cone in its descriptor
+   uint8_t        *cone_cyc;     // Combinational cone on a cycle
+   uint8_t        *cone_dead;    // Never scheduled (svsim_find_dead)
+   uint32_t        n_dead;
    svsim_ffstate_t *ff;          // Indexed by cone id - ncomb
    uint32_t        nff;
    uint32_t       *ffw_lo;       // [nnets + 1]: FF writers of each net in
@@ -583,8 +588,12 @@ static inline void svsim_disarm(rt_svsim_mgr_t *mgr, uint32_t k)
 
 static void svsim_arm_all(rt_svsim_mgr_t *mgr)
 {
-   for (uint32_t k = 0; k < mgr->nff; k++)
-      svsim_arm(mgr, k);
+   for (uint32_t k = 0; k < mgr->nff; k++) {
+      if (mgr->cone_dead != NULL && mgr->cone_dead[mgr->ncomb + k])
+         mgr->ff[k].armed = 1;   // Never samples, never counted
+      else
+         svsim_arm(mgr, k);
+   }
 }
 
 // A write from outside the cones (VPI put, deposit, $readmemh,
@@ -1957,14 +1966,14 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
       fprintf(stderr, "SVSIM-RT: ff=%u groups=%u samples=%"PRIu64
               " skipped=%"PRIu64" (%.1f%%) group-skips=%"PRIu64
               " visits=%"PRIu64" runs=%"PRIu64" copies=%"PRIu64
-              " quiet=%u%s memrel=%u arm=%s pub=%u hidden=%u\n",
+              " quiet=%u%s memrel=%u arm=%s pub=%u dead=%u hidden=%u\n",
               mgr->nff,
               mgr->ngroups, mgr->n_ff_runs, mgr->n_ff_skips,
               total ? 100.0 * mgr->n_ff_skips / total : 0.0,
               mgr->n_group_skips, mgr->n_visits, mgr->n_runs, mgr->n_fwd,
               mgr->n_quiet, mgr->own_groups != NULL && !mgr->edge_fwd
               ? " (off)" : "", mgr->memrel.count,
-              mgr->arm_on ? "on" : "off", npub, nhidden);
+              mgr->arm_on ? "on" : "off", npub, mgr->n_dead, nhidden);
    }
    const char *senv = getenv("NVC_SVSIM_STATS");
    if (senv != NULL && atoi(senv) > 0 && mgr->finished) {
@@ -2045,6 +2054,9 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
    free(mgr->self_nets);
    ACLEAR(mgr->self_snap);
    free(mgr->cone_inst);
+   free(mgr->cone_local);
+   free(mgr->cone_cyc);
+   free(mgr->cone_dead);
    free(mgr->ff);
    free(mgr->ffw_lo);
    free(mgr->ffw);
@@ -3139,6 +3151,8 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
    mgr->cone_stmt = xcalloc_array(MAX(ncones, 1), sizeof(uint32_t));
    mgr->cone_name = xcalloc_array(MAX(ncones, 1), sizeof(uint32_t));
    mgr->cone_inst = xcalloc_array(MAX(ncones, 1), sizeof(uint32_t));
+   mgr->cone_local = xcalloc_array(MAX(ncones, 1), sizeof(uint32_t));
+   mgr->cone_cyc  = xcalloc_array(MAX(ncones, 1), sizeof(uint8_t));
    mgr->ff        = xcalloc_array(MAX(nff, 1), sizeof(svsim_ffstate_t));
 
    uint32_t shadow_off = 0;
@@ -3188,6 +3202,8 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
       mgr->cone_stmt[id] = cd->stmt;
       mgr->cone_name[id] = cd->name;
       mgr->cone_inst[id] = cref[c].inst;
+      mgr->cone_local[id] = cref[c].local;
+      mgr->cone_cyc[id] = c < ncomb && cyc[c];
    }
 
    // Runs (SVSIM_MODE_RUN): consecutive case labels of one chunk function
@@ -3514,6 +3530,219 @@ static void svsim_attach_kernel(rt_svsim_mgr_t *mgr)
    }
 }
 
+// Dead cones (--access not full): cones whose writes reach no live net.
+// Live are the nets something outside the cones can see: published or
+// observed by the kernel, glitch readers, forced, and every net the access
+// plan makes visible under one of its names; then, backwards, the nets a
+// live cone reads (its data, clock and asynchronous nets).  Cones that
+// may report, that write nothing or that are on a combinational cycle (a
+// cycle that does not settle must still stop the run) are live.  A dead
+// cone is never scheduled: it leaves the fan-out of its inputs, its edge
+// groups and the time-zero start-up.  Its nets are hidden, so nothing can
+// read their stale values (NVC_SVSIM_DEAD=0 keeps every cone).
+static void svsim_find_dead(rt_svsim_mgr_t *mgr)
+{
+   svsim_plan_t *plan = svsim_plan_current();
+   if (plan == NULL || mgr->ncones == 0)
+      return;
+
+   const char *env = getenv("NVC_SVSIM_DEAD");
+   if (env != NULL && *env == '0')
+      return;
+
+   const uint32_t nnets = mgr->nnets, ncones = mgr->ncones;
+   const uint32_t ncomb = mgr->ncomb;
+
+   // Nets visible under one of their names
+   uint8_t *named = xcalloc_array(MAX(nnets, 1), sizeof(uint8_t));
+   u32_list_t names = AINIT;
+   for (unsigned i = 0; i < mgr->insts.count; i++) {
+      const svsim_inst_t *inst = &(mgr->insts.items[i]);
+      const svsim_desc_t *d = &(inst->mod->desc);
+      tree_t block = inst->scope != NULL ? inst->scope->where : NULL;
+      vlog_node_t body = NULL;
+      if (block != NULL && tree_kind(block) == T_BLOCK
+          && tree_decls(block) > 0) {
+         tree_t hier = tree_decl(block, 0);
+         if (tree_kind(hier) == T_HIER
+             && tree_kind(tree_ref(hier)) == T_VERILOG)
+            body = tree_vlog(tree_ref(hier));
+      }
+
+      for (uint32_t k = 0; k < d->hdr->nnets; k++) {
+         // An observer net (no storage) names the global nets on its
+         // kernel signal
+         svsim_name_nets(mgr, inst, k, &names);
+
+         bool all = true;
+         for (unsigned t = 0; t < names.count; t++)
+            all &= named[names.items[t]];
+         if (names.count == 0 || all)
+            continue;
+
+         const svsim_net_desc_t *nd = &(d->nets[k]);
+         const char *name = svsim_desc_str(d, nd->name);
+         vlog_node_t decl = NULL;
+         if (body == NULL)
+            ;
+         else if (nd->decl != SVSIM_NONE) {
+            if (nd->decl < (uint32_t)vlog_decls(body))
+               decl = vlog_decl(body, nd->decl);
+         }
+         else if (nd->flags & SVSIM_NET_OBSERVER) {
+            // Observer nets are named by their declaration
+            const int ndecls = vlog_decls(body);
+            for (int j = 0; j < ndecls && decl == NULL; j++) {
+               vlog_node_t dj = vlog_decl(body, j);
+               if (vlog_has_ident(dj) && strcmp(istr(vlog_ident(dj)), name) == 0)
+                  decl = dj;
+            }
+         }
+         else if (name[0] != '%')
+            continue;   // A temporary
+
+         // A net of a generate scope, or one not found: visible
+         const bool vis = decl == NULL
+            || svsim_plan_level(plan, block, decl, NULL) != ACCESS_NONE;
+         for (unsigned t = 0; vis && t < names.count; t++)
+            named[names.items[t]] = 1;
+      }
+   }
+   ACLEAR(names);
+
+   // Writers of each net (CSR)
+   uint32_t *wlo = xcalloc_array(nnets + 1, sizeof(uint32_t));
+   for (uint32_t id = 0; id < ncones; id++) {
+      const svsim_inst_t *inst = &(mgr->insts.items[mgr->cone_inst[id]]);
+      const svsim_desc_t *d = &(inst->mod->desc);
+      const svsim_cone_desc_t *cd = &(d->cones[mgr->cone_local[id]]);
+      for (uint32_t w = 0; w < cd->nwrites; w++)
+         wlo[inst->net_ids[d->list[cd->writes + w]] + 1]++;
+   }
+   for (uint32_t g = 0; g < nnets; g++)
+      wlo[g + 1] += wlo[g];
+   uint32_t *wfill = xmalloc_array(MAX(nnets, 1), sizeof(uint32_t));
+   memcpy(wfill, wlo, nnets * sizeof(uint32_t));
+   uint32_t *wcone = xmalloc_array(MAX(wlo[nnets], 1), sizeof(uint32_t));
+   for (uint32_t id = 0; id < ncones; id++) {
+      const svsim_inst_t *inst = &(mgr->insts.items[mgr->cone_inst[id]]);
+      const svsim_desc_t *d = &(inst->mod->desc);
+      const svsim_cone_desc_t *cd = &(d->cones[mgr->cone_local[id]]);
+      for (uint32_t w = 0; w < cd->nwrites; w++) {
+         const uint32_t g = inst->net_ids[d->list[cd->writes + w]];
+         wcone[wfill[g]++] = id;
+      }
+   }
+   free(wfill);
+
+   uint8_t *nlive = xcalloc_array(MAX(nnets, 1), sizeof(uint8_t));
+   uint8_t *clive = xcalloc_array(MAX(ncones, 1), sizeof(uint8_t));
+   u32_list_t work = AINIT;   // Live cones whose reads are not visited
+
+#define MAKE_LIVE(g) do {                                       \
+      nlive[(g)] = 1;                                           \
+      for (uint32_t _i = wlo[(g)]; _i < wlo[(g) + 1]; _i++) {   \
+         if (!clive[wcone[_i]]) {                               \
+            clive[wcone[_i]] = 1;                               \
+            APUSH(work, wcone[_i]);                             \
+         }                                                      \
+      }                                                         \
+   } while (0)
+
+   const uint32_t seen = SVSIM_NET_PUB | SVSIM_NET_KOBS | SVSIM_NET_GLITCH
+      | SVSIM_NET_FORCED | SVSIM_NET_WATCHED;
+
+   for (uint32_t g = 0; g < nnets; g++) {
+      if ((mgr->hot[g].flags & seen) || named[g])
+         MAKE_LIVE(g);
+   }
+
+   for (uint32_t id = 0; id < ncones; id++) {
+      const svsim_inst_t *inst = &(mgr->insts.items[mgr->cone_inst[id]]);
+      const svsim_cone_desc_t *cd =
+         &(inst->mod->desc.cones[mgr->cone_local[id]]);
+      if (!clive[id] && (cd->nwrites == 0 || mgr->cone_cyc[id]
+                         || (cd->flags & SVSIM_CF_REPORT))) {
+         clive[id] = 1;
+         APUSH(work, id);
+      }
+   }
+
+   while (work.count > 0) {
+      const uint32_t id = work.items[--work.count];
+      const svsim_inst_t *inst = &(mgr->insts.items[mgr->cone_inst[id]]);
+      const svsim_desc_t *d = &(inst->mod->desc);
+      const svsim_cone_desc_t *cd = &(d->cones[mgr->cone_local[id]]);
+
+      uint32_t enets[2] = { SVSIM_NONE, SVSIM_NONE };
+      if (cd->kind == SVSIM_CONE_FF && cd->edge != SVSIM_NONE)
+         enets[0] = inst->net_ids[d->edges[cd->edge].net];
+      if (cd->kind == SVSIM_CONE_FF && cd->async_edge != SVSIM_NONE)
+         enets[1] = inst->net_ids[d->edges[cd->async_edge].net];
+
+      for (uint32_t r = 0; r < cd->nreads + 2; r++) {
+         const uint32_t g = r < cd->nreads
+            ? inst->net_ids[d->list[cd->reads + r]] : enets[r - cd->nreads];
+         if (g != SVSIM_NONE && !nlive[g])
+            MAKE_LIVE(g);
+      }
+   }
+
+#undef MAKE_LIVE
+
+   ACLEAR(work);
+   free(wlo);
+   free(wcone);
+   free(named);
+   free(nlive);
+
+   uint32_t ndead = 0;
+   for (uint32_t id = 0; id < ncones; id++) {
+      clive[id] = !clive[id];   // Now dead
+      ndead += clive[id];
+   }
+
+   if (ndead == 0) {
+      free(clive);
+      return;
+   }
+
+   mgr->n_dead = ndead;
+   mgr->cone_dead = clive;
+
+   // Out of the fan-out of every net: combinational readers, then the FF
+   // cones a change arms
+   for (uint32_t g = 0; g < nnets; g++) {
+      svsim_hot_t *h = &(mgr->hot[g]);
+      uint32_t out = h->fan_lo;
+      for (uint32_t i = h->fan_lo; i < h->fan_hi; i++) {
+         if (!mgr->cone_dead[mgr->fan[i] & ~SVSIM_FAN_PROC])
+            mgr->fan[out++] = mgr->fan[i];
+      }
+      const uint32_t comb_hi = out;
+      for (uint32_t i = h->fan_hi; i < h->ff_hi; i++) {
+         if (!mgr->cone_dead[ncomb + mgr->fan[i]])
+            mgr->fan[out++] = mgr->fan[i];
+      }
+      h->fan_hi = comb_hi;
+      h->ff_hi = out;
+   }
+
+   free(mgr->fanw);
+   svsim_build_fanw(mgr);
+
+   // Out of the edge groups
+   for (uint32_t i = 0; i < mgr->ngroups; i++) {
+      svsim_egroup_t *eg = &(mgr->groups[i]);
+      uint32_t out = eg->mem_lo;
+      for (uint32_t j = eg->mem_lo; j < eg->mem_hi; j++) {
+         if (!mgr->cone_dead[mgr->ffmem[j]])
+            mgr->ffmem[out++] = mgr->ffmem[j];
+      }
+      eg->mem_hi = out;
+   }
+}
+
 static void svsim_sync_all_next(rt_svsim_mgr_t *mgr)
 {
    const size_t aw = mgr->arena_words;
@@ -3744,6 +3973,7 @@ void rt_svsim_reset(rt_model_t *m, rt_svsim_mgr_t *mgr)
    if (!mgr->finished) {
       svsim_finish(mgr);
       svsim_attach_kernel(mgr);
+      svsim_find_dead(mgr);
       svsim_build_edge_fwd(mgr);
       svsim_build_mtab(mgr);
    }
@@ -3807,7 +4037,9 @@ void rt_svsim_reset(rt_model_t *m, rt_svsim_mgr_t *mgr)
    // Continuous assignments evaluate at 0+0 (start-up); combinational
    // processes that run at time zero (always_comb) in the reset passes
    for (uint32_t id = 0; id < mgr->ncomb; id++) {
-      if (svsim_cone_latency(mgr->disp[id].kind) == 0)
+      if (mgr->cone_dead != NULL && mgr->cone_dead[id])
+         continue;
+      else if (svsim_cone_latency(mgr->disp[id].kind) == 0)
          bits_set(&(mgr->l0), id);
       else if (mgr->disp[id].flags & SVSIM_CF_RESET_RUN)
          bits_set(&(mgr->reset_todo), id);
@@ -4261,6 +4493,7 @@ bool rt_svsim_finish_now(rt_svsim_mgr_t *mgr)
    if (!mgr->finished) {
       svsim_finish(mgr);
       svsim_attach_kernel(mgr);
+      svsim_find_dead(mgr);
       svsim_build_edge_fwd(mgr);
       svsim_build_mtab(mgr);
    }
