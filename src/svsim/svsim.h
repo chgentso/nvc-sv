@@ -61,6 +61,15 @@
 //   - SVSIM_CONE_FF: samples in SVSIM_SLOT_PROCESS of the delta in which
 //     its clock edge is visible (next values only), commits in SVSIM_SLOT_NBA,
 //     which runs only once no delta cycle is pending.
+//   - The reads of an FF cone are complete: every net its sample can
+//     depend on (data, enables, synchronous and asynchronous set/reset
+//     levels, memory indices and the memory, nets read inside called
+//     functions); a net only named in the event control (the clock) need
+//     not be listed.  The runtime skips the sample and commit of an FF
+//     cone on its edge when none of its reads changed since its last
+//     sample (armed skipping; NVC_SVSIM_ARM=0 turns it off), so a missing
+//     read is a wrong value.  SVSIM_CF_NO_SKIP keeps a cone running on
+//     every edge.
 //   - A cone is woken by every store that changes a net it reads, its own
 //     stores included (a kernel process with a static sensitivity is
 //     woken by its own writes too); a cycle that does not settle stops
