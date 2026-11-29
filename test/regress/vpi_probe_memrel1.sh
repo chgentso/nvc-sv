@@ -69,13 +69,13 @@ export NVC_ISLAND_MEM_RELEASE_MIN=4096
 export NVC_PROBE_SCRIPT='12:get:top.u2.mem[1];12:get:top.u2.mem[29];14:get:top.u0.mem[4];14:get:top.u1.mem[5];40:get:top.u2.mem[2];40:get:top.u1.mem[3];40:get:top.u0.mem[6];52:force:top.u1.mem[30]:10100101;52:force:top.u2.mem[29]:00001111;60:get:top.q1;75:release:top.u1.mem[30];75:release:top.u2.mem[29];77:get:top.u2.mem[29];96:put:top.u0.mem[31]:01010101;96:put:top.u2.mem[28]:11001100;110:scan;150:scan'
 probe_modes vpi_probe top t.sv
 # Default mode again with the released pages made inaccessible
-NVC_ISLAND_MEM_RELEASE=2 nvc --work=work_default -r --load=vpi_test top \
+NVC_RTL_ISLANDS=hier NVC_ISLAND_MEM_RELEASE=2 nvc --work=work_default -r --load=vpi_test top \
   2>&1 | grep -v -e '^\*\* Debug:' -e 'loading plugin' > prot.log
 sed '1d' ref.log | diff -u - prot.log
 
 grep -q 'get top.u2.mem\[1\] 01011010' ref.log
 
 # The x-initialised memory was released before the client attached
-NVC_DUMP_ISLANDS=1 nvc --work=work_default -r top 2>&1 \
+NVC_RTL_ISLANDS=hier NVC_DUMP_ISLANDS=1 nvc --work=work_default -r top 2>&1 \
   | grep -a '^ISLAND_MEM' | tee mem.log
 grep -q '^ISLAND_MEM: released=1 ' mem.log
