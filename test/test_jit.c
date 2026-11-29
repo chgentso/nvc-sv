@@ -2378,6 +2378,87 @@ START_TEST(test_island_cpool)
 }
 END_TEST
 
+static jit_handle_t build_shift_unit(jit_t *j, const char *name,
+                                     mir_vec_op_t op)
+{
+   mir_context_t *mc = get_mir();
+
+   mir_unit_t *mu = mir_unit_new(mc, ident_new(name), NULL,
+                                 MIR_UNIT_FUNCTION, NULL);
+
+   mir_type_t t_i64 = mir_int_type(mu, INT64_MIN, INT64_MAX);
+   mir_type_t t_vec = mir_vec2_type(mu, 60, true);
+
+   mir_set_result(mu, t_i64);
+
+   mir_add_param(mu, mir_context_type(mu, ident_new("WORK")), MIR_NULL_STAMP,
+                 ident_new("context"));
+   mir_value_t x = mir_add_param(mu, t_i64, MIR_NULL_STAMP, ident_new("x"));
+   mir_value_t n = mir_add_param(mu, t_i64, MIR_NULL_STAMP, ident_new("n"));
+
+   mir_value_t r = mir_build_binary(mu, op, t_vec, mir_build_cast(mu, t_vec, x),
+                                    mir_build_cast(mu, t_vec, n));
+   mir_build_return(mu, mir_build_cast(mu, t_i64, r));
+
+   mir_optimise(mu, MIR_PASS_O1);
+   mir_put_unit(mc, mu);
+
+   return jit_lazy_compile(j, ident_new(name));
+}
+
+static void check_shift_range(jit_t *j, bool compiled)
+{
+   // A shift by 64 or more places: an arithmetic shift right fills with
+   // the sign, the others give zero (the LLVM shift is poison there)
+   static const struct {
+      mir_vec_op_t op;
+      const char  *name;
+      int64_t      x, n, expect;
+   } cases[] = {
+      { MIR_VEC_SRA, "SHIFT_RANGE_SRA", -0x4b78de7, 64, -1 },
+      { MIR_VEC_SRA, "SHIFT_RANGE_SRA", -0x4b78de7, 127, -1 },
+      { MIR_VEC_SRA, "SHIFT_RANGE_SRA", 0x4b78de7, 100, 0 },
+      { MIR_VEC_SRA, "SHIFT_RANGE_SRA", -0x4b78de7, 4, -0x4b78de7 >> 4 },
+      { MIR_VEC_SRL, "SHIFT_RANGE_SRL", -0x4b78de7, 64, 0 },
+      { MIR_VEC_SLL, "SHIFT_RANGE_SLL", -0x4b78de7, 70, 0 },
+   };
+
+   const uint64_t mask = (UINT64_C(1) << 60) - 1;
+   for (int i = 0; i < ARRAY_LEN(cases); i++) {
+      jit_handle_t h = jit_lazy_compile(j, ident_new(cases[i].name));
+      const int64_t r = jit_call(j, h, NULL, cases[i].x, cases[i].n).integer;
+      ck_assert_msg((r & mask) == (cases[i].expect & mask),
+                    "%s %"PRIi64" by %"PRIi64": %"PRIx64, cases[i].name,
+                    cases[i].x, cases[i].n, r & mask);
+      if (compiled)
+         ck_assert_ptr_ne(jit_get_func(j, h)->entry, jit_interp);
+   }
+}
+
+START_TEST(test_shift_range)
+{
+   opt_set_int(OPT_JIT_CACHE, 0);
+   opt_set_int(OPT_JIT_THRESHOLD, 1);
+   opt_set_int(OPT_JIT_ASYNC, 0);
+
+   jit_t *j = jit_new(get_registry(), get_mir());
+   build_shift_unit(j, "SHIFT_RANGE_SRA", MIR_VEC_SRA);
+   build_shift_unit(j, "SHIFT_RANGE_SRL", MIR_VEC_SRL);
+   build_shift_unit(j, "SHIFT_RANGE_SLL", MIR_VEC_SLL);
+
+   check_shift_range(j, false);   // Interpreted
+#ifdef ENABLE_LLVM
+   jit_free(j);
+
+   j = jit_new(get_registry(), get_mir());
+   jit_register_llvm_plugin(j);
+   check_shift_range(j, true);
+#endif
+
+   jit_free(j);
+}
+END_TEST
+
 #ifdef ENABLE_LLVM
 START_TEST(test_llvm_no_slp)
 {
@@ -2987,6 +3068,7 @@ Suite *get_jit_tests(void)
    tcase_add_test(tc, test_island_cpool);
    tcase_add_test(tc, test_cache_multi_instance);
    tcase_add_test(tc, test_cache_binary_id);
+   tcase_add_test(tc, test_shift_range);
 #ifdef ENABLE_LLVM
    tcase_add_test(tc, test_llvm_no_slp);
    tcase_add_test(tc, test_cache_cold_warm_and_corrupt);
