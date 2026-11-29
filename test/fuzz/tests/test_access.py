@@ -333,6 +333,24 @@ class TestRunPlumbing(unittest.TestCase):
                 self.assertEqual((caps["access"], caps["access_file"]),
                                  (a, f), opts)
 
+    def test_worker_removes_generated_cases(self):
+        """Seed mode: the generated case folders do not pile up in the
+        campaign folder (an S1W case.json is several MB)."""
+        from hdlfuzz import runcli
+        with tempfile.TemporaryDirectory() as tmp:
+            b = self.build(tmp, "--rtl-islands")
+            out = os.path.join(tmp, "out")
+            os.makedirs(out)
+            rc = runcli.main(["worker", "--build", b.path, "--out", out,
+                              "--tier", "S1R", "--seeds", "0..2", "--shard",
+                              "0/1", "--ghdl", "none", "--icarus", "none",
+                              "--verilator", "none", "--configs", "ref"])
+            self.assertEqual(rc, 0)
+            with open(os.path.join(out, "cases.jsonl")) as f:
+                self.assertEqual(len(f.readlines()), 3)
+            gen = os.path.join(out, "work", "w0", "gen")
+            self.assertEqual(os.listdir(gen), [])
+
     def test_byname_probe(self):
         res = self.run_cfgs("--access=SPEC", False, ["paauto", "pref"])
         self.assertIn("BYNAME=1", res["paauto"].text)

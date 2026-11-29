@@ -367,7 +367,6 @@ class TestWdo(unittest.TestCase):
         shared = varying_params = varying_consts = 0
         for seed in range(60):
             c = gen.generate(seed, "S1W")
-            mods = {m.name: m for m in c.design.modules}
             counts = instance_count(c)
             for name, n in counts.items():
                 if n < 2:

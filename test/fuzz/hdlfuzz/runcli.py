@@ -210,7 +210,13 @@ def cmd_worker(args):
             for s in seeds:
                 d = generate_case(s, args.tier,
                                   os.path.join(wdir, "gen", "s%d" % s))
-                yield s, caseio.load_case(d)
+                try:
+                    yield s, caseio.load_case(d)
+                finally:
+                    # a failing case was copied to fail/ before the next
+                    # one is asked for; the large tiers (S1W: a case.json of
+                    # several MB) would fill the campaign folder otherwise
+                    shutil.rmtree(d, ignore_errors=True)
         items = gen()
     done = campaign.worker_loop(tools, items, names, out, wdir, args.tier,
                                 report_stable=args.report_stable)
