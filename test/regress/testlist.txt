@@ -3566,3 +3566,4 @@ vlog_island_nbaglitch1 shell
 vlog_island_nbaglitch2 shell
 vlog_island_nbaglitch3 shell
 vlog_island_nbaglitch4 shell
+vlog_wide_inline1 verilog,gold

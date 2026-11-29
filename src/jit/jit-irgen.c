@@ -82,6 +82,8 @@ typedef struct {
    bool            have_frame;   // The layout of the frame has been made
    bool            signal_only;
    frame_layout_t *frame;
+   uint8_t        *uses;        // Uses of each node as an argument (max 2)
+   uint32_t       *def_block;   // Block of each node
 } jit_irgen_t;
 
 static bool irgen_temp_in_state(jit_irgen_t *g, mir_value_t var);
@@ -4940,6 +4942,22 @@ static jit_value_t irgen_arith_xbits(jit_irgen_t *g, jit_value_t left,
    return result;
 }
 
+// Word I of a value wider than 64 bits held in memory at PTR, or zero
+// when PTR is the constant zero of an absent unknown plane
+static jit_value_t irgen_wide_word(jit_irgen_t *g, jit_value_t ptr, int i)
+{
+   if (ptr.kind == JIT_VALUE_INT64 && ptr.int64 == 0)
+      return jit_value_from_int64(0);
+
+   jit_value_t word = irgen_alloc_temp(g);
+   j_load(g, JIT_SZ_64, word, jit_addr_from_value(ptr, i * 8));
+   return word;
+}
+
+// Values of up to this many words are compared and extracted from inline
+// instead of with __nvc_vec4op
+#define WIDE_INLINE_WORDS 8
+
 static void irgen_binary_body(jit_irgen_t *g, mir_value_t n)
 {
    mir_value_t left = mir_get_arg(g->mu, n, 1);
@@ -4965,6 +4983,34 @@ static void irgen_binary_body(jit_irgen_t *g, mir_value_t n)
    assert(mir_get_size(g->mu, mir_get_type(g->mu, right)) == size);
 
    const mir_vec_op_t op = irgen_get_enum(g, n, 0);
+
+   if (size > 64 && (size + 63) / 64 <= WIDE_INLINE_WORDS
+       && (op == MIR_VEC_CASE_EQ || op == MIR_VEC_CASE_NEQ)) {
+      // Case equality of wide values: every word of both planes
+      // (__nvc_vec4op compares whole words too)
+      jit_value_t acc = irgen_alloc_temp(g);
+      j_mov(g, acc, jit_value_from_int64(0));
+      const unsigned temps = g->next_temp;
+      for (int i = 0; i < (size + 63) / 64; i++) {
+         jit_value_t diff = irgen_alloc_temp(g);
+         j_xor(g, diff, irgen_wide_word(g, aleft, i),
+               irgen_wide_word(g, aright, i));
+         j_or(g, acc, acc, diff);
+         if (is_vec4) {
+            j_xor(g, diff, irgen_wide_word(g, bleft, i),
+                  irgen_wide_word(g, bright, i));
+            j_or(g, acc, acc, diff);
+         }
+         g->next_temp = temps;   // Words and difference are dead
+      }
+
+      j_cmp(g, op == MIR_VEC_CASE_EQ ? JIT_CC_EQ : JIT_CC_NE, acc,
+            jit_value_from_int64(0));
+      j_cset(g, irgen_get_slot(g, n, 0));
+      if (is_vec4)
+         j_mov(g, irgen_get_slot(g, n, 1), jit_value_from_int64(0));
+      return;
+   }
 
    bool call_runtime = size > 64 || op == MIR_VEC_EXP || op == MIR_VEC_SEXP;
    if (size == 64 && (op == MIR_VEC_DIV || op == MIR_VEC_MOD))
@@ -5626,7 +5672,75 @@ static void irgen_op_insert(jit_irgen_t *g, mir_value_t n)
          ? irgen_get_slot(g, arg1, 1) : jit_value_from_int64(0);
    }
 
-   if (full_size > 64) {
+   const int full_words = (full_size + 63) / 64;
+   if (full_size > 64 && full_words <= WIDE_INLINE_WORDS && part_size <= 64
+       && pos.kind == JIT_VALUE_INT64 && pos.int64 >= 0
+       && pos.int64 <= full_size - part_size) {
+      // A copy of the value in memory with the part stored over it (as
+      // __nvc_vec4op)
+      const size_t wbytes = full_words * sizeof(uint64_t);
+      const int nplanes = bbits.kind != JIT_VALUE_INVALID ? 2 : 1;
+      const int bitpos = full_size - part_size - pos.int64;
+      const int word = bitpos / 64, shift = bitpos % 64;
+      const uint64_t lmask = part_size < 64
+         ? ~UINT64_C(0) >> (64 - part_size) : ~UINT64_C(0);
+
+      // A value made in this block by another insert or a load from the
+      // island state is a fresh copy: when this insert is its only use it
+      // is updated in place (a concatenation fills one buffer)
+      const bool in_place = arg1.tag == MIR_TAG_NODE
+         && g->uses[arg1.id] == 1
+         && g->def_block[arg1.id] == g->curblock.id
+         && (mir_get_op(g->mu, arg1) == MIR_OP_INSERT
+             || mir_get_op(g->mu, arg1) == MIR_OP_ISLAND_LOAD)
+         && (nplanes == 1 || mir_is(g->mu, arg1, MIR_TYPE_VEC4));
+
+      if (in_place) {
+         j_mov(g, abits, full);
+         if (nplanes == 2)
+            j_mov(g, bbits, bfull);
+      }
+      else {
+         g->used_tlab = true;
+         macro_lalloc(g, abits, jit_value_from_int64(nplanes * wbytes));
+         if (nplanes == 2)
+            j_add(g, bbits, abits, jit_value_from_int64(wbytes));
+      }
+
+      const unsigned temps = g->next_temp;
+      for (int p = 0; p < nplanes; p++) {
+         jit_value_t src = p == 0 ? full : bfull;
+         jit_value_t dst = p == 0 ? abits : bbits;
+         jit_value_t bits = irgen_alloc_temp(g);
+         j_and(g, bits, p == 0 ? part : bpart, jit_value_from_int64(lmask));
+         for (int i = 0; i < full_words; i++) {
+            const bool hit =
+               i == word || (i == word + 1 && shift + part_size > 64);
+            if (in_place && !hit)
+               continue;
+            jit_value_t w = irgen_wide_word(g, src, i);
+            if (hit) {
+               jit_value_t merged = irgen_alloc_temp(g);
+               jit_value_t moved = irgen_alloc_temp(g);
+               if (i == word) {
+                  j_and(g, merged, w, jit_value_from_int64(~(lmask << shift)));
+                  j_shl(g, moved, bits, jit_value_from_int64(shift));
+               }
+               else {
+                  j_and(g, merged, w,
+                        jit_value_from_int64(~(lmask >> (64 - shift))));
+                  j_shr(g, moved, bits, jit_value_from_int64(64 - shift));
+               }
+               j_or(g, merged, merged, moved);
+               w = merged;
+            }
+            j_store(g, JIT_SZ_64, w, jit_addr_from_value(dst, i * 8));
+         }
+         g->next_temp = temps;
+      }
+      return;
+   }
+   else if (full_size > 64) {
       if (bbits.kind == JIT_VALUE_INVALID)
          bpart = bfull = jit_value_from_int64(0);
 
@@ -5689,7 +5803,30 @@ static void irgen_op_extract(jit_irgen_t *g, mir_value_t n)
    const int size = mir_get_size(g->mu, type);
 
    const int arg_size = mir_get_size(g->mu, mir_get_type(g->mu, arg0));
-   if (arg_size > 64) {
+   if (arg_size > 64 && size <= 64 && pos.kind == JIT_VALUE_INT64
+       && pos.int64 >= 0 && pos.int64 <= arg_size - size) {
+      // At most two words of the value in memory (as __nvc_vec4op)
+      const int bitpos = arg_size - size - pos.int64;
+      const int word = bitpos / 64, shift = bitpos % 64;
+      const bool spans = shift != 0 && size > 64 - shift;
+      const int nplanes = bbits.kind != JIT_VALUE_INVALID ? 2 : 1;
+      for (int p = 0; p < nplanes; p++) {
+         jit_value_t src = p == 0 ? full : bfull;
+         jit_value_t dst = p == 0 ? abits : bbits;
+         jit_value_t lo = irgen_wide_word(g, src, word);
+         j_shr(g, dst, lo, jit_value_from_int64(shift));
+         if (spans) {
+            jit_value_t hi = irgen_wide_word(g, src, word + 1);
+            jit_value_t up = irgen_alloc_temp(g);
+            j_shl(g, up, hi, jit_value_from_int64(64 - shift));
+            j_or(g, dst, dst, up);
+         }
+         if (size < 64)
+            j_and(g, dst, dst, irgen_vector_mask(size));
+      }
+      return;
+   }
+   else if (arg_size > 64) {
       j_send(g, 0, full);
       j_send(g, 1, bfull);
       j_send(g, 2, jit_value_from_int64(arg_size));
@@ -6925,6 +7062,23 @@ void jit_irgen(jit_func_t *f, mir_unit_t *mu)
 
    irgen_analyse(g);
 
+   g->uses = xcalloc_array(num_nodes, sizeof(uint8_t));
+   g->def_block = xmalloc_array(num_nodes, sizeof(uint32_t));
+   for (int i = 0; i < nblocks; i++) {
+      mir_block_t b = mir_get_block(g->mu, i);
+      const int nops = mir_count_nodes(g->mu, b);
+      for (int j = 0; j < nops; j++) {
+         mir_value_t n = mir_get_node(g->mu, b, j);
+         g->def_block[n.id] = b.id;
+         const int nargs = mir_count_args(g->mu, n);
+         for (int k = 0; k < nargs; k++) {
+            mir_value_t a = mir_get_arg(g->mu, n, k);
+            if (a.tag == MIR_TAG_NODE && g->uses[a.id] < 2)
+               g->uses[a.id]++;
+         }
+      }
+   }
+
    switch (mir_get_kind(g->mu)) {
    case MIR_UNIT_INSTANCE:
       irgen_instance_entry(g);
@@ -7022,6 +7176,8 @@ void jit_irgen(jit_func_t *f, mir_unit_t *mu)
    ACLEAR(g->temps);
    free(g->blocks);
    free(g->map);
+   free(g->uses);
+   free(g->def_block);
    free(g->vars);
    free(g->params);
    free(g);
