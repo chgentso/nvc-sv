@@ -3584,3 +3584,4 @@ vlog_bigsig2    shell,verilog
 vlog_bigconst1 verilog,gold
 vlog_condpat1   verilog,gold
 vlog_genidx1    verilog,gold
+vlog_fwdref1    verilog,gold,relaxed
