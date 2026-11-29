@@ -106,9 +106,11 @@ grep -q "PASSED hier_m5" hier_m5.out
 
 nvc-sv -a hier_m5.sv -e --rtl-islands=off tb_hier_m5
 nvc-sv -r --wave=hier_off.fst tb_hier_m5 > hier_off.out
+sed -i '/^\*\* Debug: /d' hier_off.out hier_m5.out   # debug builds only: JIT code footprint
 diff -u hier_off.out hier_m5.out
 fst2vcd -f hier_m5.fst | sed '/^\$date/,/^\$end/d' > hier_m5.vcd
 fst2vcd -f hier_off.fst | sed '/^\$date/,/^\$end/d' > hier_off.vcd
+sed -i '/^\*\* Debug: /d' hier_off.vcd hier_m5.vcd   # debug builds only: JIT code footprint
 diff -u hier_off.vcd hier_m5.vcd
 
 # 2. Instance-sharing verification across separate parameter-syntax AST sites
@@ -176,6 +178,7 @@ nvc-sv -r tb_shared_m5 > shared_hier.out
 grep -q "PASSED shared_m5" shared_hier.out
 nvc-sv -a shared_m5.sv -e --rtl-islands=off tb_shared_m5
 nvc-sv -r tb_shared_m5 > shared_off.out
+sed -i '/^\*\* Debug: /d' shared_off.out shared_hier.out   # debug builds only: JIT code footprint
 diff -u shared_off.out shared_hier.out
 
 # 3. Combinational feedback across two child islands (safe back-edge fallback)
@@ -228,6 +231,7 @@ nvc-sv -r tb_cycle_m5 > cycle_hier.out
 grep -q "PASSED cycle_m5" cycle_hier.out
 nvc-sv -a cycle_m5.sv -e --rtl-islands=off tb_cycle_m5
 nvc-sv -r tb_cycle_m5 > cycle_off.out
+sed -i '/^\*\* Debug: /d' cycle_off.out cycle_hier.out   # debug builds only: JIT code footprint
 diff -u cycle_off.out cycle_hier.out
 
 # 4. SystemVerilog interface with tri-state driver resolved against RTL module
@@ -276,6 +280,7 @@ nvc-sv -r tb_iface_m5 > iface_hier.out
 grep -q "PASSED iface_m5" iface_hier.out
 nvc-sv -a iface_m5.sv -e --rtl-islands=off tb_iface_m5
 nvc-sv -r tb_iface_m5 > iface_off.out
+sed -i '/^\*\* Debug: /d' iface_off.out iface_hier.out   # debug builds only: JIT code footprint
 diff -u iface_off.out iface_hier.out
 
 # 5. Generate block driving partial slices of parent packed vector + reverse-order direct link
@@ -338,6 +343,7 @@ grep -Eq "ISLAND_HIER: islands=[0-9]+ super_islands=1 direct_wires=1" gen_hier.o
 nvc-sv -a gen_slice_m5.sv -e --rtl-islands=off tb_gen_slice_m5
 nvc-sv -r tb_gen_slice_m5 > gen_off.out
 grep -v "^ISLAND_HIER:" gen_hier.out > gen_hier_clean.out
+sed -i '/^\*\* Debug: /d' gen_off.out gen_hier_clean.out   # debug builds only: JIT code footprint
 diff -u gen_off.out gen_hier_clean.out
 
 # 6. Island output read by an unfused clocked process (dynamic array write, no watch on data wire)
@@ -407,4 +413,5 @@ nvc-sv -r tb_ext_read_m5 > ext_hier.out
 grep -q "PASSED ext_read_m5" ext_hier.out
 nvc-sv -a ext_read_m5.sv -e --rtl-islands=off tb_ext_read_m5
 nvc-sv -r tb_ext_read_m5 > ext_off.out
+sed -i '/^\*\* Debug: /d' ext_off.out ext_hier.out   # debug builds only: JIT code footprint
 diff -u ext_off.out ext_hier.out

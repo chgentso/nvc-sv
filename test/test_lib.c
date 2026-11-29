@@ -17,6 +17,7 @@
 
 #include "test_util.h"
 #include "common.h"
+#include "fbuf.h"
 #include "lib.h"
 #include "object.h"
 #include "option.h"
@@ -326,6 +327,35 @@ START_TEST(test_lib_save)
 }
 END_TEST
 
+START_TEST(test_old_format)
+{
+   // A design unit analysed by nvc-sv 0.20.x must be rejected with a
+   // clean error: from VHDL-2008 on, lowering a protected type instance
+   // needs the 'PATH_NAME and 'INSTANCE_NAME flags that older versions
+   // did not record at analysis
+   const uint32_t digest_0_20 = 0xe68184d1;
+
+   fbuf_t *f = lib_fbuf_open(work, "TEST_LIB.OLDPACK", FBUF_OUT,
+                             FBUF_CS_ADLER32);
+   fail_if(f == NULL);
+   write_u8('T', f);
+   write_u32(digest_0_20, f);
+   fbuf_put_uint(f, standard());
+   write_u8('\0', f);
+   fbuf_close(f, NULL);
+
+   const error_t expect[] = {
+      { -1, "serialised format digest is e68184d1 expected" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   (void)lib_get(work, ident_new("TEST_LIB.OLDPACK"));
+
+   fail("expected a fatal error");
+}
+END_TEST
+
 #if !ASAN_ENABLED
 START_TEST(test_arena_grow)
 {
@@ -369,6 +399,7 @@ Suite *get_lib_tests(void)
    tcase_add_test(tc_core, test_lib_new);
    tcase_add_test(tc_core, test_lib_fopen);
    tcase_add_test(tc_core, test_lib_save);
+   tcase_add_exit_test(tc_core, test_old_format, 1);
 #if !ASAN_ENABLED
    tcase_add_test(tc_core, test_arena_grow);
 #endif

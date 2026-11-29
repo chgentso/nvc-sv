@@ -74,6 +74,8 @@ run spec0 w0
 grep -q '^3 y=0000 z=0000 u=01 q=xx' off.txt
 test $(grep -c 'unique case violation' off.txt) = 3
 for t in def nofast spec0; do
+  sed -i '/^\*\* Debug: /d' off.txt $t.txt   # debug builds only: JIT code footprint
   diff -u off.txt $t.txt
+  sed -i '/^\*\* Debug: /d' off.norm $t.norm   # debug builds only: JIT code footprint
   diff -u off.norm $t.norm
 done

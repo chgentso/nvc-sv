@@ -35,6 +35,9 @@ nvc --work=won -a initev1.sv -e initev1 -r >def.txt 2>&1
 nvc --work=won -r --no-island-fast initev1 >nofast.txt 2>&1
 NVC_ISLAND_SPEC=0 nvc --work=w0 -a initev1.sv -e initev1 -r >spec0.txt 2>&1
 grep -q '^0 xa=f' off.txt
+sed -i '/^\*\* Debug: /d' off.txt def.txt   # debug builds only: JIT code footprint
 diff -u off.txt def.txt
+sed -i '/^\*\* Debug: /d' off.txt nofast.txt   # debug builds only: JIT code footprint
 diff -u off.txt nofast.txt
+sed -i '/^\*\* Debug: /d' off.txt spec0.txt   # debug builds only: JIT code footprint
 diff -u off.txt spec0.txt

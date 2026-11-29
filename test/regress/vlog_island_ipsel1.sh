@@ -46,6 +46,9 @@ nvc --work=won -a ipsel1.sv -e ipsel1 -r >def.txt 2>&1
 nvc --work=won -r --no-island-fast ipsel1 >nofast.txt 2>&1
 NVC_ISLAND_SPEC=0 nvc --work=w0 -a ipsel1.sv -e ipsel1 -r >spec0.txt 2>&1
 grep -q '^k=12 s=0110000000000000 t=10110001 r=0110011100001010' off.txt
+sed -i '/^\*\* Debug: /d' off.txt def.txt   # debug builds only: JIT code footprint
 diff -u off.txt def.txt
+sed -i '/^\*\* Debug: /d' off.txt nofast.txt   # debug builds only: JIT code footprint
 diff -u off.txt nofast.txt
+sed -i '/^\*\* Debug: /d' off.txt spec0.txt   # debug builds only: JIT code footprint
 diff -u off.txt spec0.txt
