@@ -17,6 +17,7 @@
 
 #include "util.h"
 #include "array.h"
+#include "ident.h"
 #include "jit/jit-cache.h"
 #include "jit/jit-priv.h"
 #include "option.h"
@@ -34,6 +35,11 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+
+#if defined __x86_64__ && (defined __GNUC__ || defined __clang__)
+#include <cpuid.h>
+#include <immintrin.h>
+#endif
 
 #if defined(__linux__) || defined(__FreeBSD__)
 #include <elf.h>
@@ -86,6 +92,11 @@ static inline void cache_cond_wait(cache_cond_t *c, cache_mutex_t *m) {
 #define JIT_CACHE_MAX_SIZE  (256u * 1024u * 1024u)
 #define JIT_CACHE_STALE_SEC 3600
 
+#define JIT_HINT_MAGIC      UINT32_C(0x4e564348)   // "NVCH"
+#define JIT_HINT_VERSION    1
+#define JIT_HINT_MAX        (1u << 18)
+#define JIT_HINT_FILE       "hints"
+
 typedef struct {
    uint32_t magic;
    uint16_t abi_version;
@@ -114,6 +125,11 @@ struct _jit_cache {
    cache_mutex_t      inflight_mtx;
    cache_cond_t       inflight_cv;
    A(jit_cache_key_t) inflight;
+   bool               hints_loaded;
+   uint64_t          *hint_tab;
+   size_t             hint_tabsz;
+   size_t             hint_count;
+   A(uint64_t)        hint_new;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -131,26 +147,27 @@ static inline uint32_t rotr32(uint32_t x, unsigned n)
    return (x >> n) | (x << (32 - n));
 }
 
-static void sha256_transform(sha256_t *ctx, const uint8_t block[64])
+static const uint32_t sha256_k[64] = {
+   0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
+   0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+   0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+   0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+   0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+   0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+   0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+   0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+   0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+   0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+   0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
+   0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+   0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
+   0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+   0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+   0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+};
+
+static void sha256_transform_c(sha256_t *ctx, const uint8_t block[64])
 {
-   static const uint32_t k[64] = {
-      0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
-      0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
-      0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
-      0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
-      0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
-      0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
-      0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
-      0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
-      0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
-      0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
-      0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
-      0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
-      0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
-      0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
-      0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
-      0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
-   };
 
    uint32_t w[64];
    for (int i = 0; i < 16; i++)
@@ -179,7 +196,7 @@ static void sha256_transform(sha256_t *ctx, const uint8_t block[64])
    for (int i = 0; i < 64; i++) {
       const uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
       const uint32_t ch = (e & f) ^ ((~e) & g);
-      const uint32_t t1 = h + S1 + ch + k[i] + w[i];
+      const uint32_t t1 = h + S1 + ch + sha256_k[i] + w[i];
       const uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
       const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
       const uint32_t t2 = S0 + maj;
@@ -204,6 +221,88 @@ static void sha256_transform(sha256_t *ctx, const uint8_t block[64])
    ctx->state[7] += h;
 }
 
+#if defined __x86_64__ && (defined __GNUC__ || defined __clang__)
+#define HAVE_SHA_NI 1
+
+// The same compression function with the SHA extensions: computing cache
+// keys hashes megabytes of IR for big functions while the simulation waits
+__attribute__((target("sha,sse4.1,ssse3")))
+static void sha256_transform_ni(sha256_t *ctx, const uint8_t block[64])
+{
+   const __m128i bswap =
+      _mm_set_epi64x(0x0c0d0e0f08090a0bull, 0x0405060700010203ull);
+
+   __m128i tmp = _mm_loadu_si128((const __m128i *)&ctx->state[0]);
+   __m128i state1 = _mm_loadu_si128((const __m128i *)&ctx->state[4]);
+   tmp = _mm_shuffle_epi32(tmp, 0xb1);                // CDAB
+   state1 = _mm_shuffle_epi32(state1, 0x1b);          // EFGH
+   __m128i state0 = _mm_alignr_epi8(tmp, state1, 8);  // ABEF
+   state1 = _mm_blend_epi16(state1, tmp, 0xf0);       // CDGH
+
+   const __m128i abef_save = state0;
+   const __m128i cdgh_save = state1;
+
+   __m128i w[4];
+   for (int i = 0; i < 16; i++) {
+      if (i < 4) {
+         const __m128i m = _mm_loadu_si128((const __m128i *)(block + 16 * i));
+         w[i] = _mm_shuffle_epi8(m, bswap);
+      }
+      else {
+         // W[t] = s1(W[t-2]) + W[t-7] + s0(W[t-15]) + W[t-16]
+         __m128i x = _mm_sha256msg1_epu32(w[i & 3], w[(i + 1) & 3]);
+         x = _mm_add_epi32(x, _mm_alignr_epi8(w[(i + 3) & 3],
+                                              w[(i + 2) & 3], 4));
+         w[i & 3] = _mm_sha256msg2_epu32(x, w[(i + 3) & 3]);
+      }
+
+      __m128i msg = _mm_add_epi32(
+         w[i & 3], _mm_loadu_si128((const __m128i *)&sha256_k[4 * i]));
+      state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+      msg = _mm_shuffle_epi32(msg, 0x0e);
+      state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+   }
+
+   state0 = _mm_add_epi32(state0, abef_save);
+   state1 = _mm_add_epi32(state1, cdgh_save);
+
+   tmp = _mm_shuffle_epi32(state0, 0x1b);              // FEBA
+   state1 = _mm_shuffle_epi32(state1, 0xb1);           // DCHG
+   state0 = _mm_blend_epi16(tmp, state1, 0xf0);        // DCBA
+   state1 = _mm_alignr_epi8(state1, tmp, 8);           // ABEF
+
+   _mm_storeu_si128((__m128i *)&ctx->state[0], state0);
+   _mm_storeu_si128((__m128i *)&ctx->state[4], state1);
+}
+
+static bool sha256_have_ni(void)
+{
+   unsigned a, b, c, d;
+   if (!__get_cpuid(1, &a, &b, &c, &d))
+      return false;
+   else if (!(c & bit_SSE4_1) || !(c & bit_SSSE3))
+      return false;
+   else if (!__get_cpuid_count(7, 0, &a, &b, &c, &d))
+      return false;
+   else
+      return (b & bit_SHA) != 0;
+}
+#endif
+
+static void sha256_transform(sha256_t *ctx, const uint8_t block[64])
+{
+#ifdef HAVE_SHA_NI
+   static int have_ni = -1;
+   if (unlikely(relaxed_load(&have_ni) < 0))
+      relaxed_store(&have_ni, sha256_have_ni());
+   if (likely(have_ni)) {
+      sha256_transform_ni(ctx, block);
+      return;
+   }
+#endif
+   sha256_transform_c(ctx, block);
+}
+
 static void sha256_init(sha256_t *ctx)
 {
    ctx->state[0] = 0x6a09e667u;
@@ -218,7 +317,7 @@ static void sha256_init(sha256_t *ctx)
    ctx->buflen   = 0;
 }
 
-static void sha256_update(sha256_t *ctx, const void *data, size_t len)
+static void sha256_update_slow(sha256_t *ctx, const void *data, size_t len)
 {
    const uint8_t *p = data;
    ctx->bitlen += (uint64_t)len * 8;
@@ -246,6 +345,18 @@ static void sha256_update(sha256_t *ctx, const void *data, size_t len)
       memcpy(ctx->buf, p, len);
       ctx->buflen = len;
    }
+}
+
+static inline void sha256_update(sha256_t *ctx, const void *data, size_t len)
+{
+   // Keys are built from many small fields: append those to the buffer
+   if (likely(ctx->buflen + len < sizeof(ctx->buf))) {
+      memcpy(ctx->buf + ctx->buflen, data, len);
+      ctx->buflen += len;
+      ctx->bitlen += (uint64_t)len * 8;
+   }
+   else
+      sha256_update_slow(ctx, data, len);
 }
 
 static void sha256_final(sha256_t *ctx, uint8_t out[32])
@@ -663,6 +774,10 @@ void jit_cache_free(jit_cache_t *cache)
    if (cache == NULL)
       return;
 
+   jit_cache_save_hints(cache);
+   free(cache->hint_tab);
+   ACLEAR(cache->hint_new);
+
    ACLEAR(cache->inflight);
    cache_cond_destroy(&cache->inflight_cv);
    cache_mutex_destroy(&cache->inflight_mtx);
@@ -694,6 +809,208 @@ const char *jit_cache_dir(jit_cache_t *cache)
    SCOPED_LOCK(cache->lock);
    refresh_cache_dir_locked(cache);
    return cache->dir;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Hot-function hints
+//
+// The names of the functions that reached the tier-up threshold are kept
+// next to the cached objects as 64-bit hashes, oldest first, so that a
+// later run can install their code from the cache at the first call
+// instead of interpreting them until they become hot again.  A hint is
+// only a guess: the object is still found by its full key, and a missing
+// object just means the function is interpreted as without a hint.
+
+typedef struct {
+   uint32_t magic;
+   uint16_t version;
+   uint16_t reserved;
+   uint32_t count;
+   uint32_t reserved2;
+} jit_hint_hdr_t;
+
+STATIC_ASSERT(sizeof(jit_hint_hdr_t) == 16);
+
+static uint64_t hint_hash(const jit_func_t *f)
+{
+   // FNV-1a over the name and the shape of the code, so a function with
+   // the same name in another design rarely matches; zero marks an empty
+   // slot in the table
+   uint64_t h = UINT64_C(0xcbf29ce484222325);
+   for (const char *p = istr(f->name); *p; p++)
+      h = (h ^ (uint8_t)*p) * UINT64_C(0x100000001b3);
+
+   const uint32_t shape[] = { f->nirs, f->nregs, f->framesz, f->cpoolsz };
+   for (int i = 0; i < ARRAY_LEN(shape); i++)
+      h = (h ^ shape[i]) * UINT64_C(0x100000001b3);
+
+   return h ?: 1;
+}
+
+static bool hint_tab_find(const jit_cache_t *cache, uint64_t h)
+{
+   if (cache->hint_tabsz == 0)
+      return false;
+
+   const size_t mask = cache->hint_tabsz - 1;
+   for (size_t i = h & mask; cache->hint_tab[i] != 0; i = (i + 1) & mask) {
+      if (cache->hint_tab[i] == h)
+         return true;
+   }
+   return false;
+}
+
+static bool hint_tab_insert(jit_cache_t *cache, uint64_t h)
+{
+   if (2 * (cache->hint_count + 1) > cache->hint_tabsz) {
+      const size_t newsz = MAX(1024, cache->hint_tabsz * 2);
+      uint64_t *old = cache->hint_tab;
+      const size_t oldsz = cache->hint_tabsz;
+      cache->hint_tab = xcalloc_array(newsz, sizeof(uint64_t));
+      cache->hint_tabsz = newsz;
+      cache->hint_count = 0;
+      for (size_t i = 0; i < oldsz; i++) {
+         if (old[i] != 0)
+            hint_tab_insert(cache, old[i]);
+      }
+      free(old);
+   }
+
+   const size_t mask = cache->hint_tabsz - 1;
+   size_t i = h & mask;
+   for (; cache->hint_tab[i] != 0; i = (i + 1) & mask) {
+      if (cache->hint_tab[i] == h)
+         return false;
+   }
+
+   cache->hint_tab[i] = h;
+   cache->hint_count++;
+   return true;
+}
+
+static uint64_t *hint_read_file(const char *path, uint32_t *count)
+{
+   *count = 0;
+
+   int fd = open(path, O_RDONLY | O_BINARY);
+   if (fd < 0)
+      return NULL;
+
+   jit_hint_hdr_t hdr;
+   uint64_t *hashes = NULL;
+   if (read_all(fd, &hdr, sizeof(hdr)) && hdr.magic == JIT_HINT_MAGIC
+       && hdr.version == JIT_HINT_VERSION && hdr.count <= JIT_HINT_MAX) {
+      hashes = xmalloc_array(MAX(hdr.count, 1), sizeof(uint64_t));
+      if (read_all(fd, hashes, hdr.count * sizeof(uint64_t)))
+         *count = hdr.count;
+      else {
+         free(hashes);
+         hashes = NULL;
+      }
+   }
+
+   close(fd);
+   return hashes;
+}
+
+static void hint_load_locked(jit_cache_t *cache)
+{
+   assert_lock_held(&cache->lock);
+
+   cache->hints_loaded = true;
+
+   refresh_cache_dir_locked(cache);
+   if (!cache->enabled || cache->dir == NULL)
+      return;
+
+   char *path LOCAL = xasprintf("%s/" JIT_HINT_FILE, cache->dir);
+   uint32_t count;
+   uint64_t *hashes = hint_read_file(path, &count);
+   for (uint32_t i = 0; i < count; i++)
+      hint_tab_insert(cache, hashes[i]);
+   free(hashes);
+}
+
+bool jit_cache_was_hot(jit_cache_t *cache, const jit_func_t *f)
+{
+   if (cache == NULL || f->name == NULL || !opt_get_int(OPT_JIT_CACHE))
+      return false;
+
+   const uint64_t h = hint_hash(f);
+
+   SCOPED_LOCK(cache->lock);
+   if (!cache->hints_loaded)
+      hint_load_locked(cache);
+   return hint_tab_find(cache, h);
+}
+
+void jit_cache_mark_hot(jit_cache_t *cache, const jit_func_t *f)
+{
+   if (cache == NULL || f->name == NULL || !opt_get_int(OPT_JIT_CACHE))
+      return;
+
+   const uint64_t h = hint_hash(f);
+
+   SCOPED_LOCK(cache->lock);
+   if (!cache->hints_loaded)
+      hint_load_locked(cache);
+   if (cache->enabled && hint_tab_insert(cache, h))
+      APUSH(cache->hint_new, h);
+}
+
+void jit_cache_save_hints(jit_cache_t *cache)
+{
+   if (cache == NULL || cache->hint_new.count == 0)
+      return;
+
+   char *dir LOCAL = cache_dup_dir(cache, true);
+   if (dir == NULL)
+      return;
+
+   // Other runs may have added hints since this one loaded the file: merge
+   // ours at the end and drop the oldest past the limit
+   char *path LOCAL = xasprintf("%s/" JIT_HINT_FILE, dir);
+   uint32_t count;
+   uint64_t *old = hint_read_file(path, &count);
+
+   jit_cache_t merged = {};
+   for (uint32_t i = 0; i < count; i++)
+      hint_tab_insert(&merged, old[i]);
+
+   uint64_t *all = xmalloc_array(count + cache->hint_new.count,
+                                 sizeof(uint64_t));
+   size_t nall = 0;
+   for (uint32_t i = 0; i < count; i++)
+      all[nall++] = old[i];
+   for (unsigned i = 0; i < cache->hint_new.count; i++) {
+      if (hint_tab_insert(&merged, cache->hint_new.items[i]))
+         all[nall++] = cache->hint_new.items[i];
+   }
+
+   free(old);
+   free(merged.hint_tab);
+   ACLEAR(cache->hint_new);
+
+   const size_t first = nall > JIT_HINT_MAX ? nall - JIT_HINT_MAX : 0;
+   const jit_hint_hdr_t hdr = {
+      .magic   = JIT_HINT_MAGIC,
+      .version = JIT_HINT_VERSION,
+      .count   = nall - first,
+   };
+
+   const uint64_t seq = atomic_fetch_add(&cache->tmp_seq, 1);
+   char *tmp LOCAL = xasprintf("%s/.tmp." JIT_HINT_FILE ".%lu.%d.%" PRIu64,
+                               dir, (unsigned long)getpid(), thread_id(), seq);
+
+   int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_BINARY, 0644);
+   if (fd >= 0) {
+      const bool ok = write_all(fd, &hdr, sizeof(hdr))
+         && write_all(fd, all + first, hdr.count * sizeof(uint64_t));
+      if (close(fd) != 0 || !ok || cache_rename(tmp, path) != 0)
+         (void)unlink(tmp);
+   }
+
+   free(all);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1381,6 +1698,9 @@ void jit_cache_clear(void)
    char *dir LOCAL = resolve_cache_dir();
    if (dir == NULL)
       return;
+
+   char *hints LOCAL = xasprintf("%s/" JIT_HINT_FILE, dir);
+   (void)unlink(hints);
 
    DIR *root = opendir(dir);
    if (root == NULL)

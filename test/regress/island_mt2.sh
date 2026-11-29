@@ -104,11 +104,14 @@ grep -qE "ISLAND_MODULE .*sv_mt2_unit.*islands=[1-9]" sv_elab.log
 ! grep -q "multi_driver_target=" sv_elab.log
 nvc --work=work_sv --threads=1 -r --format=fst --wave=sv_hier.fst tb_sv_mt2 > sv_h1.out
 nvc --work=work_sv --threads=4 -r tb_sv_mt2 > sv_h4.out
+sed -i '/^\*\* Debug: /d' sv_off.out sv_h1.out   # debug builds only: JIT code footprint etc.
 diff -u sv_off.out sv_h1.out
+sed -i '/^\*\* Debug: /d' sv_off.out sv_h4.out   # debug builds only: JIT code footprint etc.
 diff -u sv_off.out sv_h4.out
 
 nvc --work=work_sv --rtl-islands=hier --2state=islands -e tb_sv_mt2
 nvc --work=work_sv --threads=4 -r tb_sv_mt2 > sv_2s4.out
+sed -i '/^\*\* Debug: /d' sv_off.out sv_2s4.out   # debug builds only: JIT code footprint etc.
 diff -u sv_off.out sv_2s4.out
 
 if command -v fst2vcd >/dev/null 2>&1; then
@@ -254,11 +257,14 @@ nvc --std=2008 --work=work_vhdl --rtl-islands=hier --dump-islands -e tb_vhdl_mt2
 grep -qE "VHDL_ISLAND_ELAB: .*islands=[1-9]" vhdl_elab.log
 nvc --std=2008 --work=work_vhdl --threads=1 -r --format=fst --wave=vhdl_hier.fst tb_vhdl_mt2 > vhdl_h1.out 2>&1
 nvc --std=2008 --work=work_vhdl --threads=4 -r tb_vhdl_mt2 > vhdl_h4.out 2>&1
+sed -i '/^\*\* Debug: /d' vhdl_off.out vhdl_h1.out   # debug builds only: JIT code footprint etc.
 diff -u vhdl_off.out vhdl_h1.out
+sed -i '/^\*\* Debug: /d' vhdl_off.out vhdl_h4.out   # debug builds only: JIT code footprint etc.
 diff -u vhdl_off.out vhdl_h4.out
 
 nvc --std=2008 --work=work_vhdl --rtl-islands=hier --2state=islands -e tb_vhdl_mt2
 nvc --std=2008 --work=work_vhdl --threads=4 -r tb_vhdl_mt2 > vhdl_2s4.out 2>&1
+sed -i '/^\*\* Debug: /d' vhdl_off.out vhdl_2s4.out   # debug builds only: JIT code footprint etc.
 diff -u vhdl_off.out vhdl_2s4.out
 
 if command -v fst2vcd >/dev/null 2>&1; then
@@ -340,11 +346,15 @@ nvc --work=work_sva --threads=1 -r tb_sva_mt2 > sva_off_t1.out
 nvc --work=work_sva --threads=2 -r tb_sva_mt2 > sva_off_t2.out
 nvc --work=work_sva --threads=4 -r tb_sva_mt2 > sva_off_t4.out
 grep -q "^FAIL p=0 " sva_off_t1.out
+sed -i '/^\*\* Debug: /d' sva_off_t1.out sva_off_t2.out   # debug builds only: JIT code footprint etc.
 diff -u sva_off_t1.out sva_off_t2.out
+sed -i '/^\*\* Debug: /d' sva_off_t1.out sva_off_t4.out   # debug builds only: JIT code footprint etc.
 diff -u sva_off_t1.out sva_off_t4.out
 
 nvc --work=work_sva --rtl-islands=hier -e tb_sva_mt2
 nvc --work=work_sva --threads=1 -r tb_sva_mt2 > sva_hier_t1.out
 nvc --work=work_sva --threads=4 -r tb_sva_mt2 > sva_hier_t4.out
+sed -i '/^\*\* Debug: /d' sva_off_t1.out sva_hier_t1.out   # debug builds only: JIT code footprint etc.
 diff -u sva_off_t1.out sva_hier_t1.out
+sed -i '/^\*\* Debug: /d' sva_off_t1.out sva_hier_t4.out   # debug builds only: JIT code footprint etc.
 diff -u sva_off_t1.out sva_hier_t4.out

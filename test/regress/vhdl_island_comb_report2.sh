@@ -148,5 +148,6 @@ NVC_ISLAND_ACT_CHECK=1 nvc --std=2008 --work=w_b -r rep_tb > bchk.log 2>&1
 
 for m in b bnf b0 bchk; do
     canon $m.log > $m.canon
+    sed -i '/^\*\* Debug: /d' off.canon $m.canon   # debug builds only: JIT code footprint etc.
     diff -u off.canon $m.canon
 done

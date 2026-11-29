@@ -111,6 +111,12 @@ struct _jit_pool {
    unsigned       count;
    unsigned       cap;
    unsigned       in_flight;
+   unsigned       next_worker;
+   unsigned       main_workers;
+   jit_func_t   **spec;
+   unsigned       spec_head;
+   unsigned       spec_count;
+   unsigned       spec_cap;
    bool           stop;
    jit_mutex_t    mtx;
    jit_cond_t     cv;
@@ -343,6 +349,13 @@ static jit_handle_t jit_lazy_compile_locked(jit_t *j, ident_t name)
    f->next_tier = j->tiers;
    f->hotness   = f->next_tier ? f->next_tier->threshold : 0;
    f->entry     = entry;
+
+   // Checked at the first call: a function that was hot in an earlier run
+   // is then looked up in the code cache instead of being interpreted until
+   // it reaches the threshold again
+   if (f->next_tier != NULL && entry == jit_interp
+       && f->next_tier->plugin.was_hot != NULL)
+      f->hint_pending = 1;
 
    // Install now to allow circular references in relocations
    jit_install(j, f);
@@ -591,6 +604,8 @@ bool jit_prepare_call(jit_t *j, jit_handle_t handle, unsigned count)
    }
 
    if (entry == jit_interp && relaxed_load(&f->next_tier) != NULL && count > 0) {
+      if (unlikely(f->hint_pending))
+         jit_check_hint(f);
       if (f->hotness <= count) {
          f->hotness = 0;
          jit_tier_up(f);
@@ -1406,6 +1421,8 @@ static void jit_pool_stop_and_join(jit_pool_t *pool)
    pool->head  = 0;
    pool->tail  = 0;
    pool->count = 0;
+   pool->spec_head  = 0;
+   pool->spec_count = 0;
    jit_cond_broadcast(&pool->cv);
    jit_mutex_unlock(&pool->mtx);
 
@@ -1439,9 +1456,20 @@ static void *jit_pool_worker(void *arg)
    jit_init_thread();
 
    jit_pool_t *pool = arg;
+
+   // With more than one worker the second one prefers the functions that
+   // were hot in an earlier run, so those start compiling at their first
+   // call and the others still get what is hot now first
+   jit_mutex_lock(&pool->mtx);
+   const unsigned id = pool->next_worker++;
+   const bool prefer_spec = (id == 1);
+   const bool spec_only = (id >= pool->main_workers);
+   jit_mutex_unlock(&pool->mtx);
+
    for (;;) {
       jit_mutex_lock(&pool->mtx);
-      while (!pool->stop && pool->count == 0)
+      while (!pool->stop && pool->spec_count == 0
+             && (spec_only || pool->count == 0))
          jit_cond_wait(&pool->cv, &pool->mtx);
 
       if (pool->stop) {
@@ -1449,9 +1477,29 @@ static void *jit_pool_worker(void *arg)
          return NULL;
       }
 
-      jit_job_t job = pool->queue[pool->head];
-      pool->head = (pool->head + 1u) & (pool->cap - 1u);
-      pool->count--;
+      jit_job_t job;
+      if (pool->count > 0 && !spec_only
+          && (!prefer_spec || pool->spec_count == 0)) {
+         job = pool->queue[pool->head];
+         pool->head = (pool->head + 1u) & (pool->cap - 1u);
+         pool->count--;
+      }
+      else {
+         // Functions that were hot in an earlier run but are not in the
+         // cache: compiled ahead of the threshold unless the main thread
+         // has claimed them since
+         jit_func_t *f = pool->spec[pool->spec_head];
+         pool->spec_head = (pool->spec_head + 1u) & (pool->spec_cap - 1u);
+         pool->spec_count--;
+         job = (jit_job_t){
+            .func = f,
+            .tier = atomic_xchg(&f->next_tier, NULL),
+         };
+         if (job.tier == NULL) {
+            jit_mutex_unlock(&pool->mtx);
+            continue;
+         }
+      }
       pool->in_flight++;
       jit_mutex_unlock(&pool->mtx);
 
@@ -1481,11 +1529,14 @@ static jit_pool_t *jit_pool_ensure(jit_t *j)
    const unsigned req = sim_threads > 1
       ? (unsigned)MIN(JIT_POOL_MAX_WORKERS, sim_threads)
       : 1u;
-   const unsigned nworkers = MIN(req, thread_max_workers());
+   // A second worker for functions that were hot in an earlier run while
+   // the code cache is filled
+   const unsigned nworkers = MIN(MAX(req, 2u), thread_max_workers());
 
    pool = xcalloc(sizeof(jit_pool_t));
    pool->jit      = j;
    pool->nworkers = nworkers;
+   pool->main_workers = MIN(req, nworkers);
    pool->cap      = 64;
    pool->queue    = xcalloc_array(pool->cap, sizeof(jit_job_t));
    pool->workers  = xcalloc_array(nworkers, sizeof(nvc_thread_t *));
@@ -1534,7 +1585,34 @@ static void jit_pool_enqueue(jit_pool_t *pool, jit_func_t *f, jit_tier_t *tier)
    pool->queue[pool->tail] = (jit_job_t){ .func = f, .tier = tier };
    pool->tail = (pool->tail + 1u) & (pool->cap - 1u);
    pool->count++;
-   jit_cond_signal(&pool->cv);
+   jit_cond_broadcast(&pool->cv);
+   jit_mutex_unlock(&pool->mtx);
+}
+
+static void jit_pool_enqueue_spec(jit_pool_t *pool, jit_func_t *f)
+{
+   jit_mutex_lock(&pool->mtx);
+   if (pool->stop || jit_is_shutdown(pool->jit)) {
+      jit_mutex_unlock(&pool->mtx);
+      return;
+   }
+
+   if (pool->spec_count == pool->spec_cap) {
+      const unsigned newcap = MAX(64, pool->spec_cap * 2u);
+      jit_func_t **newq = xcalloc_array(newcap, sizeof(jit_func_t *));
+      for (unsigned i = 0; i < pool->spec_count; i++)
+         newq[i] = pool->spec[(pool->spec_head + i) & (pool->spec_cap - 1u)];
+      free(pool->spec);
+      pool->spec      = newq;
+      pool->spec_head = 0;
+      pool->spec_cap  = newcap;
+   }
+
+   const unsigned tail =
+      (pool->spec_head + pool->spec_count) & (pool->spec_cap - 1u);
+   pool->spec[tail] = f;
+   pool->spec_count++;
+   jit_cond_broadcast(&pool->cv);
    jit_mutex_unlock(&pool->mtx);
 }
 
@@ -1560,9 +1638,29 @@ static void jit_pool_destroy(jit_t *j)
    jit_cond_destroy(&pool->cv);
    jit_mutex_destroy(&pool->mtx);
    free(pool->queue);
+   free(pool->spec);
    free(pool->workers);
    free(pool);
    store_release(&j->pool, NULL);
+}
+
+void jit_check_hint(jit_func_t *f)
+{
+   // Called by the main thread at the first call of a function that has
+   // not reached the next tier yet
+   if (f->irbuf == NULL)
+      return;   // Needs the shape of the code
+   else if (jit_is_silent(f->jit))
+      return;   // Constant folding relies on the interpreter's depth guard
+
+   f->hint_pending = 0;
+
+   jit_tier_t *tier = relaxed_load(&f->next_tier);
+   if (tier != NULL && (*tier->plugin.was_hot)(f->jit, f->handle,
+                                               tier->context)) {
+      f->was_hot = 1;
+      f->hotness = 1;
+   }
 }
 
 void jit_tier_up(jit_func_t *f)
@@ -1578,7 +1676,30 @@ void jit_tier_up(jit_func_t *f)
    if (load_acquire(&f->state) != JIT_FUNC_READY || f->irbuf == NULL)
       jit_fill_irbuf(f);
 
-   if (opt_get_int(OPT_JIT_ASYNC) && thread_max_workers() > 1) {
+   const bool async = opt_get_int(OPT_JIT_ASYNC) && thread_max_workers() > 1;
+
+   if (f->was_hot) {
+      f->was_hot = 0;
+      if (tier->plugin.cached != NULL
+          && (*tier->plugin.cached)(f->jit, f->handle, tier->context))
+         return;
+
+      // Not in the cache: this call counts towards the threshold, so the
+      // compile queue stays ordered by what is hot in this run, and a
+      // second compile thread compiles it before that
+      if ((f->hotness = tier->threshold - 1) > 0) {
+         store_release(&f->next_tier, tier);
+         jit_pool_t *pool = async ? jit_pool_ensure(f->jit) : NULL;
+         if (pool != NULL)
+            jit_pool_enqueue_spec(pool, f);
+         return;
+      }
+      f->hotness = 0;
+   }
+   else if (tier->plugin.mark_hot != NULL)
+      (*tier->plugin.mark_hot)(f->jit, f->handle, tier->context);
+
+   if (async) {
       jit_pool_t *pool = jit_pool_ensure(f->jit);
       if (pool != NULL) {
          jit_pool_enqueue(pool, f, tier);
