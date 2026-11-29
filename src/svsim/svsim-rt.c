@@ -2936,8 +2936,17 @@ static void svsim_set_forced(rt_model_t *m, rt_signal_t *sig)
    rt_svsim_mgr_t *mgr = *rt_svsim_model_ref(m);
    if (mgr == NULL || mgr->sig_map == NULL)
       return;
-   FOR_SIG_NETS(mgr, sig, g)
+   FOR_SIG_NETS(mgr, sig, g) {
       mgr->hot[g].flags |= SVSIM_NET_FORCED;
+
+      // A block that assigns a variable before it reads it does not have
+      // it in its read set (early_stmt in svsim-lower.c), but runs again
+      // when it is forced, as a block that reads it would: it computes
+      // its other outputs from the forced value
+      const uint32_t w = mgr->net_writer[g];
+      if (w != SVSIM_NONE)
+         bits_set(&(mgr->l0), w);
+   }
 }
 
 bool rt_svsim_put_bytes(rt_model_t *m, rt_signal_t *sig,
