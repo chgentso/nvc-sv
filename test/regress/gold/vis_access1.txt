@@ -1,0 +1,32 @@
+r  vis_access1.clk  read or written by procedural code (vis_access1.sv:49)
+r  vis_access1.din  read or written by procedural code (vis_access1.sv:55)
+r  vis_access1.dout  read or written by procedural code (vis_access1.sv:51)
+rw vis_access1.forced  force or procedural assign (vis_access1.sv:58)
+-  vis_access1.comb  not needed before time zero
+rw vis_access1.mem  $readmem or $deposit target (vis_access1.sv:56)
+rw vis_access1.bus  resolved net (vis_access1.sv:35)
+rw vis_access1.md  several continuous drivers (vis_access1.sv:46)
+rw vis_access1.r  real, string, class or dynamic type (vis_access1.sv:37)
+rw vis_access1.sel  port of a top-level unit
+rw vis_access1.out  port of a top-level unit
+rw vis_access1.bif.data  hierarchical assignment (vis_access1.sv:47)
+-  vis_access1.dut.w  not needed before time zero
+rw vis_access1.dut.io0  inout port (vis_access1.sv:23)
+rw vis_access1.dut.io1  inout port (vis_access1.sv:24)
+-  vis_access1.dut.clk  not needed before time zero
+-  vis_access1.dut.a  not needed before time zero
+-  vis_access1.dut.y  not needed before time zero
+-  vis_access1.dut.u0.t1  not needed before time zero
+-  vis_access1.dut.u0.t2  not needed before time zero
+-  vis_access1.dut.u0.clk  not needed before time zero
+-  vis_access1.dut.u0.a  not needed before time zero
+-  vis_access1.dut.u0.q  not needed before time zero
+rw vis_access1.dut.u0.io  inout port (vis_access1.sv:12)
+r  vis_access1.dut.u1.t1  hierarchical reference (vis_access1.sv:57)
+-  vis_access1.dut.u1.t2  not needed before time zero
+-  vis_access1.dut.u1.clk  not needed before time zero
+-  vis_access1.dut.u1.a  not needed before time zero
+-  vis_access1.dut.u1.q  not needed before time zero
+rw vis_access1.dut.u1.io  inout port (vis_access1.sv:12)
+-  vis_access1.dut.g[0].gw  not needed before time zero
+-  vis_access1.dut.g[1].gw  not needed before time zero

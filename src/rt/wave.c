@@ -1636,6 +1636,14 @@ void wave_include_file(const char *base)
    wave_process_file(exclf, false);
 }
 
+void wave_glob_iter(wave_glob_fn_t fn, void *ctx)
+{
+   for (int i = 0; i < incl.count; i++)
+      (*fn)(incl.items[i].text, true, ctx);
+   for (int i = 0; i < excl.count; i++)
+      (*fn)(excl.items[i].text, false, ctx);
+}
+
 static bool wave_should_dump(rt_scope_t *scope, ident_t id)
 {
    if (excl.count == 0 && incl.count == 0)

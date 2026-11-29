@@ -16,6 +16,7 @@
 //
 
 #include "util.h"
+#include "access.h"
 #include "common.h"
 #include "cov/cov-api.h"
 #include "diag.h"
@@ -39,6 +40,7 @@
 #include "rt/mspace.h"
 #include "rt/rorder.h"
 #include "rt/wave.h"
+#include "svsim/svsim-plan.h"
 #include "scan.h"
 #include "scandeps.h"
 #include "sdf/sdf-phase.h"
@@ -243,6 +245,9 @@ enum {
    OPT_CLI_THREADS,
    OPT_CLI_REPORT_ORDER,
    OPT_CLI_SV_ENGINE,
+   OPT_CLI_ACCESS,
+   OPT_CLI_ACCESS_FILE,
+   OPT_CLI_ACCESS_REPORT,
 };
 
 static void parse_rtl_islands_option(const char *arg)
@@ -1413,6 +1418,11 @@ static void enable_ieee_warnings_cb(rt_model_t *m, void *ctx)
    *ptr = 0;
 }
 
+static void imply_wave_glob_cb(const char *glob, bool include, void *ctx)
+{
+   access_imply_wave_glob(glob, include, "--wave");
+}
+
 static int run_cmd(int argc, char **argv, cmd_state_t *state)
 {
    // Reports from the simulation keep their text form
@@ -1449,6 +1459,9 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
       { "no-island-spec",no_argument,       0, OPT_CLI_NO_ISLAND_SPEC },
       { "threads",       required_argument, 0, OPT_CLI_THREADS },
       { "report-order",  required_argument, 0, OPT_CLI_REPORT_ORDER },
+      { "access",        required_argument, 0, OPT_CLI_ACCESS },
+      { "access-file",   required_argument, 0, OPT_CLI_ACCESS_FILE },
+      { "access-report", optional_argument, 0, OPT_CLI_ACCESS_REPORT },
       { 0, 0, 0, 0 }
    };
 
@@ -1611,6 +1624,15 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
             fatal("invalid $bold$--report-order$$ option '%s' "
                   "(expected stable or immediate)", optarg);
          break;
+      case OPT_CLI_ACCESS:
+         access_add_option(optarg, "--access");
+         break;
+      case OPT_CLI_ACCESS_FILE:
+         access_add_file(optarg);
+         break;
+      case OPT_CLI_ACCESS_REPORT:
+         access_set_report(optarg);
+         break;
       default:
          should_not_reach_here();
       }
@@ -1688,6 +1710,11 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
 
       wave_include_file(argv[optind]);
       dumper = wave_dumper_new(wave_fname, gtkw_fname, top, wave_fmt);
+
+      // The dump reads what it writes: every signal unless include or
+      // exclude globs select some
+      access_imply_wave_glob(NULL, true, "--wave");
+      wave_glob_iter(imply_wave_glob_cb, NULL);
    }
    else if (gtkw_fname != NULL)
       warnf("$bold$--gtkw$$ option has no effect without $bold$--wave$$");
@@ -1697,6 +1724,15 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
 
    if (state->cover == NULL)
       state->cover = load_coverage(meta);
+
+   // Run options which need every signal unless --access says otherwise
+   if (pli_plugins != NULL || state->plugins != NULL)
+      access_imply_full("--load");
+   if (opt_get_int(OPT_DEBUG_STMTS))
+      access_imply_full("--debug-stmts");
+   if (state->cover != NULL)
+      access_imply_read_all("--cover");
+   access_finalise();
 
    if (state->mir == NULL)
       state->mir = mir_context_new();
@@ -1727,6 +1763,32 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
       state->model = model_new(state->jit, state->cover);
       vlog_set_fold_context(state->mir, state->jit);
       reheat(top, state->registry, state->mir, state->cover, state->model);
+   }
+
+   svsim_plan_t *access_plan = NULL;
+   const bool access_full = access_is_full(NULL);
+   if (!access_full || access_report_file() != NULL) {
+      access_plan = svsim_plan_build(top);
+
+      const char *report = access_report_file();
+      if (report != NULL && *report != '\0') {
+         FILE *f = fopen(report, "w");
+         if (f == NULL)
+            fatal_errno("cannot create %s", report);
+         svsim_plan_report(access_plan, f);
+         fclose(f);
+      }
+      else if (report != NULL)
+         svsim_plan_report(access_plan, stdout);
+
+      if (access_full) {
+         svsim_plan_free(access_plan);
+         access_plan = NULL;
+      }
+      else {
+         access_print_notes();
+         svsim_plan_set_current(access_plan);
+      }
    }
 
    if (nplusargs > 0)
@@ -1776,6 +1838,8 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
 
    model_free(state->model);
    state->model = NULL;
+
+   svsim_plan_free(access_plan);
 
    argc -= next_cmd - 1;
    argv += next_cmd - 1;
@@ -2295,6 +2359,8 @@ static int do_cmd(int argc, char **argv, cmd_state_t *state)
          fatal("%s not elaborated", istr(state->top_level));
    }
 
+   access_imply_full("--do");
+
    if (top != NULL && state->model == NULL) {
       state->model = model_new(state->jit, NULL);
       vlog_set_fold_context(state->mir, state->jit);
@@ -2386,6 +2452,8 @@ static int interact_cmd(int argc, char **argv, cmd_state_t *state)
       if (top == NULL)
          fatal("%s not elaborated", istr(state->top_level));
    }
+
+   access_imply_full("-i");
 
    if (top != NULL && state->model == NULL) {
       state->model = model_new(state->jit, NULL);
@@ -3069,6 +3137,13 @@ static void usage(void)
       },
       { "Run options",
         {
+           { "--access={auto,full,[r:|rw:]GLOB,...}",
+             "Signals that run-time tools such as VPI may read (r) or also "
+             "write (rw); auto: those the design and run options need "
+             "(default full; override with NVC_ACCESS)" },
+           { "--access-file=FILE", "Read access globs from FILE, one per line" },
+           { "--access-report[=FILE]",
+             "List the visibility of every signal and why" },
            { "--dump-arrays[=N]",
              "Include nested arrays with up to N elements in waveform dump" },
            { "--exclude=GLOB",

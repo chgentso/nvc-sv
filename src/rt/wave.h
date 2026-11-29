@@ -39,4 +39,8 @@ void wave_include_glob(const char *glob);
 void wave_exclude_glob(const char *glob);
 void wave_include_file(const char *base);
 
+// The --include and --exclude globs and those of the include files
+typedef void (*wave_glob_fn_t)(const char *glob, bool include, void *ctx);
+void wave_glob_iter(wave_glob_fn_t fn, void *ctx);
+
 #endif  // _RT_WAVE_H

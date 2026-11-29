@@ -40,6 +40,7 @@ bin_unit_test_SOURCES = \
 	test/test_vlog.c \
 	test/test_island.c \
 	test/test_svsim.c \
+	test/test_access.c \
 	test/test_mir.h \
 	test/test_mir.c \
 	test/test_cover.c \
