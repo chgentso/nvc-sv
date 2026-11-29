@@ -2220,6 +2220,30 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
 ////////////////////////////////////////////////////////////////////////////////
 // Time zero
 
+// Whether a kernel process or watch already waits on sig, or it is read
+// from outside (a hierarchical reference from another module, which the
+// descriptors cannot see): processes start waiting before the model
+// reset builds the manager
+static bool svsim_kernel_observed(const rt_signal_t *sig)
+{
+   if (sig->shared.flags & (SIG_F_POLL_WATCHED | SIG_F_EXT_READ))
+      return true;
+   const rt_nexus_t *nx = &(sig->nexus);
+   for (uint32_t i = 0; i < sig->n_nexus; i++, nx = nx->chain) {
+      void *pending = nx->pending;
+      if (pending == NULL)
+         continue;
+      else if (pointer_tag(pending) == 1)
+         return true;
+      const rt_pending_t *p = untag_pointer(pending, rt_pending_t);
+      for (unsigned j = 0; j < p->count; j++) {
+         if (p->wake[j] != NULL)
+            return true;
+      }
+   }
+   return false;
+}
+
 static void svsim_attach_kernel(rt_svsim_mgr_t *mgr)
 {
    rt_model_t *m = mgr->model;
@@ -2230,6 +2254,8 @@ static void svsim_attach_kernel(rt_svsim_mgr_t *mgr)
       if (n->written) {
          // Storage owned by svsim: external accesses go through island.c
          n->sig->shared.flags |= SIG_F_ISLAND | SIG_F_SVSIM;
+         if (svsim_kernel_observed(n->sig))
+            mgr->hot[g].flags |= SVSIM_NET_PUB;
       }
 
       // A net a cone writes changes only through svsim and the external

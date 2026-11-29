@@ -426,7 +426,18 @@ static void scan_inst_list(svsim_model_t *m, ref_scan_t *rs, vlog_node_t s)
       const int nconns = vlog_params(inst);
       for (int j = 0; j < nconns; j++) {
          vlog_node_t conn = vlog_param(inst, j);
-         if (vlog_kind(conn) != V_PORT_CONN || !vlog_has_value(conn))
+         if (vlog_kind(conn) == V_PORT_CONN
+             && (vlog_flags(conn) & VLOG_F_WILDCARD)) {
+            // Implicit .* connections: any net of the body may be the
+            // whole actual of a child port, which makes the runtime
+            // publish a written net unless it finds that port
+            for (uint32_t n = 0; n < m->nnets; n++) {
+               if (m->nets[n].sig != NULL && m->nets[n].sig->nelems == 1)
+                  m->nets[n].nchild++;
+            }
+            continue;
+         }
+         else if (vlog_kind(conn) != V_PORT_CONN || !vlog_has_value(conn))
             continue;
 
          vlog_node_t value = vlog_value(conn);
