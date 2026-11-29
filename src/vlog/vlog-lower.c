@@ -3022,12 +3022,83 @@ static mir_value_t vlog_lower_string_bytes(vlog_gen_t *g, vlog_node_t str,
    return result;
 }
 
+static bool vlog_is_array_pattern(vlog_node_t v)
+{
+   // An assignment pattern, or a conditional expression choosing between
+   // them, whose type comes from the unpacked array it is assigned to
+
+   switch (vlog_kind(v)) {
+   case V_PATTERN_EXPR:
+      return true;
+   case V_COND_EXPR:
+      return vlog_is_array_pattern(vlog_left(v))
+         || vlog_is_array_pattern(vlog_right(v));
+   default:
+      return false;
+   }
+}
+
+static mir_value_t vlog_lower_array_pattern(vlog_gen_t *g, vlog_node_t v,
+                                            vlog_node_t *dims, int ndims,
+                                            const type_info_t *eti);
+
+static mir_value_t vlog_lower_array_arm(vlog_gen_t *g, vlog_node_t v,
+                                        vlog_node_t *dims, int ndims,
+                                        const type_info_t *eti,
+                                        mir_type_t t_total)
+{
+   if (vlog_is_array_pattern(v))
+      return vlog_lower_array_pattern(g, v, dims, ndims, eti);
+
+   // An array variable or another array valued expression
+   mir_value_t value = vlog_lower_rvalue(g, v);
+   if (mir_get_class(g->mu, mir_get_type(g->mu, value)) == MIR_TYPE_UARRAY)
+      value = vlog_load_array_of(g, value, v,
+                                 mir_get_size(g->mu, t_total) / eti->size,
+                                 eti);
+   return vlog_lower_cast(g, t_total, value);
+}
+
 static mir_value_t vlog_lower_array_pattern(vlog_gen_t *g, vlog_node_t v,
                                             vlog_node_t *dims, int ndims,
                                             const type_info_t *eti)
 {
    // Positional or keyed assignment pattern for a fixed-size unpacked
    // array held as a flat vector with the first element most significant
+
+   if (vlog_kind(v) == V_COND_EXPR) {
+      // The arms are patterns for the same array: only one is evaluated
+      unsigned count = eti->size;
+      for (int i = 0; i < ndims; i++)
+         count *= vlog_size(dims[i]);
+
+      mir_type_t t_flat = mir_vec4_type(g->mu, count, false);
+      mir_value_t cmp = vlog_lower_test(g, vlog_lower_rvalue(g, vlog_value(v)));
+
+      mir_value_t result = mir_add_var(g->mu, t_flat, MIR_NULL_STAMP,
+                                       ident_uniq("cond"), MIR_VAR_TEMP);
+
+      mir_block_t true_bb = mir_add_block(g->mu);
+      mir_block_t false_bb = mir_add_block(g->mu);
+      mir_block_t merge_bb = mir_add_block(g->mu);
+
+      mir_build_cond(g->mu, cmp, true_bb, false_bb);
+
+      mir_set_cursor(g->mu, true_bb, MIR_APPEND);
+      mir_build_store(g->mu, result,
+                      vlog_lower_array_arm(g, vlog_left(v), dims, ndims, eti,
+                                           t_flat));
+      mir_build_jump(g->mu, merge_bb);
+
+      mir_set_cursor(g->mu, false_bb, MIR_APPEND);
+      mir_build_store(g->mu, result,
+                      vlog_lower_array_arm(g, vlog_right(v), dims, ndims, eti,
+                                           t_flat));
+      mir_build_jump(g->mu, merge_bb);
+
+      mir_set_cursor(g->mu, merge_bb, MIR_APPEND);
+      return mir_build_load(g->mu, result);
+   }
 
    assert(vlog_kind(v) == V_PATTERN_EXPR);
 
@@ -5432,7 +5503,7 @@ static void vlog_assign_variable(vlog_gen_t *g, vlog_node_t target,
                mir_build_copy(g->mu, dst, src, n);
             return;
          }
-         else if (vlog_kind(rhs) == V_PATTERN_EXPR)
+         else if (vlog_is_array_pattern(rhs))
             value = vlog_lower_array_pattern(g, rhs, dims, ndims, eti);
          else if (vlog_kind(rhs) == V_STRING && ndims == 1 && eti->size == 8
                   && mir_is_vector_type(g->mu, eti->type))
@@ -15745,7 +15816,7 @@ static void vlog_lower_non_blocking_assignment(vlog_gen_t *g, vlog_node_t v)
           && vlog_array_elem_info(g, target)->size == 8
           && mir_is_vector_type(g->mu, vlog_array_elem_info(g, target)->type))
          value = vlog_lower_string_bytes(g, rhs, vlog_unpacked_count(dims, 1));
-      else if (nlvalues == 1 && vlog_kind(rhs) == V_PATTERN_EXPR
+      else if (nlvalues == 1 && vlog_is_array_pattern(rhs)
                && (ndims = vlog_unpacked_dims(target, dims)) > 0)
          value = vlog_lower_array_pattern(g, rhs, dims, ndims,
                                           vlog_array_elem_info(g, target));
@@ -37267,7 +37338,7 @@ static void vlog_lower_assign_process(vlog_gen_t *g, vlog_node_t v)
    mir_value_t value;
    vlog_node_t dims[MAX_UNPACKED_DIMS];
    int ndims;
-   if (vlog_kind(rhs) == V_PATTERN_EXPR && vlog_kind(target) != V_CONCAT
+   if (vlog_is_array_pattern(rhs) && vlog_kind(target) != V_CONCAT
        && (ndims = vlog_unpacked_dims(target, dims)) > 0)
       value = vlog_lower_array_pattern(g, rhs, dims, ndims,
                                        vlog_array_elem_info(g, target));
@@ -37374,19 +37445,32 @@ static void vlog_lower_assign_process(vlog_gen_t *g, vlog_node_t v)
 
 // Value of the initialiser of a variable: a vector of all its elements or
 // for a real array a pointer to the elements
+static int vlog_decl_total_size(vlog_node_t v, const type_info_t *ti)
+{
+   // Number of scalar elements of a signal or variable: the count and
+   // offsets of signals are 32-bit so larger declarations cannot be lowered
+   const uint64_t total = (uint64_t)ti->size * vlog_size(v);
+   if (total > INT32_MAX)
+      fatal_at(vlog_loc(v), "sorry, %pQ has %"PRIu64" bits which is greater "
+               "than the maximum supported %d", vlog_ident(v), total,
+               INT32_MAX);
+   return total;
+}
+
 static mir_value_t vlog_lower_var_init_value(vlog_gen_t *g, vlog_node_t v,
                                              const type_info_t *ti)
 {
-   const int total_size = ti->size * vlog_size(v);
+   const int total_size = vlog_decl_total_size(v, ti);
 
    mir_value_t cast;
-   if (vlog_kind(vlog_value(v)) == V_PATTERN_EXPR
-       && vlog_is_fixed_unpacked(v)) {
+   const bool is_real = mir_get_class(g->mu, ti->type) == MIR_TYPE_REAL;
+   if (vlog_is_array_pattern(vlog_value(v)) && vlog_is_fixed_unpacked(v)
+       && (!is_real || vlog_kind(vlog_value(v)) == V_PATTERN_EXPR)) {
       vlog_node_t dims[MAX_UNPACKED_DIMS];
       const int ndims = MIN(vlog_ranges(v), MAX_UNPACKED_DIMS);
       for (int i = 0; i < ndims; i++)
          dims[i] = vlog_range(v, i);
-      if (mir_get_class(g->mu, ti->type) == MIR_TYPE_REAL)
+      if (is_real)
          cast = vlog_real_array_pattern(g, vlog_value(v), dims, ndims, ti);
       else
          cast = vlog_lower_array_pattern(g, vlog_value(v), dims, ndims,
@@ -37487,7 +37571,7 @@ static void vlog_lower_var_init_process(vlog_gen_t *g, vlog_node_t v)
       // The value of an unpacked array is built as for an initialiser
       // without hierarchical references in vlog_lower_var_decl_ex
       mir_type_t t_offset = mir_offset_type(g->mu);
-      const unsigned total_size = ti->size * vlog_size(v);
+      const unsigned total_size = vlog_decl_total_size(v, ti);
       mir_value_t count = mir_const(g->mu, t_offset, total_size);
       mir_value_t cast = vlog_lower_var_init_value(g, v, ti);
 
@@ -38848,7 +38932,7 @@ static void vlog_lower_net_signal(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
    assert(wrap != NULL);
 
    const type_info_t *ti = vlog_type_info(g, vlog_type(v));
-   const int total_size = ti->size * vlog_size(v);
+   const int total_size = vlog_decl_total_size(v, ti);
 
    // An undriven trireg holds x with medium charge strength (6.6.4)
    const bool trireg =
@@ -39570,7 +39654,7 @@ static void vlog_lower_var_decl_ex(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
 
    mir_type_t t_offset = mir_offset_type(g->mu);
 
-   const int total_size = ti->size * vlog_size(v);
+   const int total_size = vlog_decl_total_size(v, ti);
 
    assert(wrap != NULL);
 
@@ -39844,6 +39928,14 @@ static void vlog_store_local_init(vlog_gen_t *g, vlog_node_t d, mir_value_t var)
          vlog_store_flat_array(
             g, var, nelems, ti,
             vlog_lower_string_bytes(g, vlog_value(d), nelems));
+         return;
+      }
+
+      if (vlog_kind(vlog_value(d)) == V_COND_EXPR
+          && vlog_is_array_pattern(vlog_value(d)) && is_vec) {
+         mir_value_t flat =
+            vlog_lower_array_pattern(g, vlog_value(d), dims, ndims, ti);
+         vlog_store_flat_array(g, var, nelems, ti, flat);
          return;
       }
 
@@ -43478,8 +43570,18 @@ mir_unit_t *vlog_lower_thunk(mir_context_t *mc, ident_t parent, vlog_node_t v)
             if ((eclass == MIR_TYPE_VEC2 || eclass == MIR_TYPE_VEC4)
                 && nelems > 0 && ti->size > 0) {
                mir_type_t t_flat = mir_vec4_type(mu, ti->size * nelems, false);
-               mir_value_t packed =
-                  vlog_lower_with_context(&g, vlog_value(v), t_flat);
+               mir_value_t packed;
+               if (vlog_kind(vlog_value(v)) == V_COND_EXPR
+                   && vlog_is_array_pattern(vlog_value(v))) {
+                  vlog_node_t dims[MAX_UNPACKED_DIMS];
+                  const int ndims = MIN(vlog_ranges(v), MAX_UNPACKED_DIMS);
+                  for (int i = 0; i < ndims; i++)
+                     dims[i] = vlog_range(v, i);
+                  packed = vlog_lower_array_pattern(&g, vlog_value(v), dims,
+                                                    ndims, ti);
+               }
+               else
+                  packed = vlog_lower_with_context(&g, vlog_value(v), t_flat);
                if (mir_get_class(mu, mir_get_type(mu, packed))
                    == MIR_TYPE_UARRAY)
                   packed = vlog_load_array_of(&g, packed, vlog_value(v),

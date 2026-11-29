@@ -2263,6 +2263,22 @@ START_TEST(test_issue1678)
 }
 END_TEST
 
+START_TEST(test_fwdref1)
+{
+   input_from_file(TESTDIR "/vlog/fwdref1.sv");
+
+   const error_t expect[] = {
+      {  3, "no visible declaration for 'late'" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   do_parse_only(V_MODULE);
+
+   check_expected_errors();
+}
+END_TEST
+
 START_TEST(test_pp15)
 {
    input_from_file(TESTDIR "/vlog/pp15.v");
@@ -5395,6 +5411,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_portexpr2);
    tcase_add_test(tc, test_wreal1);
    tcase_add_test(tc, test_unsizedcat1);
+   tcase_add_test(tc, test_fwdref1);
    suite_add_tcase(s, tc);
 
    return s;

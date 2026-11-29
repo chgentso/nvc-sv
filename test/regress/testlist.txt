@@ -3580,3 +3580,9 @@ vlog_hierref_array1 verilog,gold
 vlog_hierinit1  verilog,gold
 vlog_island_relread1 verilog,gold
 vlog_island_clkcopy2 shell
+vlog_bigsig1    verilog,gold,slow
+vlog_bigsig2    shell,verilog
+vlog_bigconst1 verilog,gold
+vlog_condpat1   verilog,gold
+vlog_genidx1    verilog,gold
+vlog_fwdref1    verilog,gold,relaxed
