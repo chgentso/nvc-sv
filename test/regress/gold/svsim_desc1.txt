@@ -50,7 +50,7 @@ SVSIM: WF.D_FF#0 svsim (2 cones)
 SVSIM-DESC: WF.D_BITS#0 procs=4/4 cones=4 (assign=4 comb=0 ff=0 merged=0) nets=2 (pub=0 port=2 clock=0 mem=0 bitorder=1) edges=0 levels=4 regions=1 max_region=4 chunks=1 shadow=0 block=0 conn(alias=0 expr=0)
   net 0 a w=1 slot=0 port,in
   net 1 v w=4 slot=1 port,out,bitorder
-  cone 0 assign chunk=0.0 level=0 fast,reset_run,region r=0 w=1 lines=43
+  cone 0 assign chunk=0.0 level=0 reset_run,region r=0 w=1 lines=43
   cone 1 assign chunk=0.1 level=1 fast,reset_run r=1 w=1 restore=1 lines=44
   cone 2 assign chunk=0.2 level=2 fast,reset_run r=1,0 w=1 restore=1 lines=45
   cone 3 assign chunk=0.3 level=3 fast,reset_run r=1 w=1 restore=1 lines=46
@@ -60,7 +60,7 @@ SVSIM: WF.D_LOOP#0 islands (comb cycle)
 SVSIM-DESC: WF.D_PUB#0 procs=1/3 cones=1 (assign=1 comb=0 ff=0 merged=0) nets=2 (pub=1 port=1 clock=0 mem=0 bitorder=0) edges=0 levels=1 regions=0 max_region=0 chunks=1 shadow=0 block=1 conn(alias=0 expr=0) ejected:syscall=1 multi_driver_target=1
   net 0 s w=4 off=0 pub,in
   net 1 y w=4 slot=0 port,out
-  cone 0 assign chunk=0.0 level=0 fast,reset_run r=0 w=1 lines=62
+  cone 0 assign chunk=0.0 level=0 reset_run r=0 w=1 lines=62
   kernel multi_driver_target line=61
   kernel syscall line=63
 SVSIM: WF.D_PUB#0 svsim (1 cones)

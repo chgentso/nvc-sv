@@ -1423,6 +1423,36 @@ static bool svsim_fast_enabled(void)
    return on;
 }
 
+// A continuous assignment that only moves bits (a reference, a constant
+// select, a concatenation): its 2-state variant would load and store as
+// much as the exact one, after testing the unknown bits
+static bool expr_moves_bits(vlog_node_t v)
+{
+   switch (vlog_kind(v)) {
+   case V_REF:
+   case V_NUMBER:
+      return true;
+   case V_BIT_SELECT:
+      for (unsigned i = 0; i < vlog_params(v); i++) {
+         if (vlog_kind(vlog_param(v, i)) != V_NUMBER)
+            return false;
+      }
+      return expr_moves_bits(vlog_value(v));
+   case V_PART_SELECT:
+      return vlog_kind(vlog_left(v)) == V_NUMBER
+         && vlog_kind(vlog_right(v)) == V_NUMBER
+         && expr_moves_bits(vlog_value(v));
+   case V_CONCAT:
+      for (unsigned i = 0; i < vlog_params(v); i++) {
+         if (!expr_moves_bits(vlog_param(v, i)))
+            return false;
+      }
+      return true;
+   default:
+      return false;
+   }
+}
+
 static void decide_fast(svsim_model_t *m)
 {
    if (!svsim_fast_enabled())
@@ -1439,6 +1469,15 @@ static void decide_fast(svsim_model_t *m)
       }
       if (!four_state)
          continue;   // The exact variant is already two-state
+
+      bool moves = true;
+      for (uint32_t k = 0; k < c->members.count && moves; k++) {
+         const island_proc_t *ip = &(isl->procs[c->members.items[k]]);
+         moves = ip->kind == IPROC_ASSIGN
+            && expr_moves_bits(vlog_value(ip->stmt));
+      }
+      if (moves)
+         continue;
 
       // A net needs putting back when the first member that reads it
       // comes no later than the first that writes it with a blocking
