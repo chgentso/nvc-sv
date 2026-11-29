@@ -3581,3 +3581,4 @@ vlog_hierinit1  verilog,gold
 vlog_island_relread1 verilog,gold
 vlog_bigsig1    verilog,gold,slow
 vlog_bigsig2    shell,verilog
+vlog_bigconst1 verilog,gold
