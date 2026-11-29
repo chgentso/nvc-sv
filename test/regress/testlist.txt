@@ -3566,3 +3566,5 @@ vlog_island_ipsel1 shell
 vlog_island_t0warn1 shell
 vlog_island_initev1 shell
 svsim_pub1      shell
+svsim_ff1       shell
+svsim_mem1      shell

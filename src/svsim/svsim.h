@@ -59,7 +59,7 @@
 //     before the NBA region (IEEE 1800 4.4.2: it follows an empty active
 //     region).
 //   - SVSIM_CONE_FF: samples in SVSIM_SLOT_PROCESS of the delta in which
-//     its clock edge is visible (shadow only), commits in SVSIM_SLOT_NBA,
+//     its clock edge is visible (next values only), commits in SVSIM_SLOT_NBA,
 //     which runs only once no delta cycle is pending.
 //   - A cone is woken by every store that changes a net it reads, its own
 //     stores included (a kernel process with a static sensitivity is
@@ -100,17 +100,23 @@
 //     members of a group are contiguous.  An FF cone with an asynchronous
 //     set or reset is a member of its clock group (edge) and of its
 //     async group (async_edge).
-//   - shadow_words: one next-value word per word of each non-memory
-//     non-blocking target of each FF cone, plus one written-mask word per
-//     64 such targets of the cone (the lowering lays them out).
-//     Memories and dynamically indexed targets use the NBA queue.
+//   - Non-blocking assignments of generated FF cones write the next-value
+//     planes: the state arena holds A, B, then A' and B' (next values), so
+//     the next value of a word is next_delta bytes after it.  Outside the
+//     window between a sample and its commit A' and B' equal A and B for
+//     every net an FF cone writes.  In SVSIM_MODE_COMMIT the cone copies
+//     each net it writes from A'/B' when they differ and marks it, except
+//     memories: a sample logs each element it writes (x_svsim_touch) and the
+//     runtime commits the logged elements after the FF cones.
+//   - shadow_words: reserved for hand-built descriptors (unit tests), whose
+//     FF functions keep their own next values in svsim_inst_ctx_t.shadow.
 
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
 
 #define SVSIM_DESC_MAGIC   0x4d535653u   // "SVSM"
-#define SVSIM_ABI_VERSION  4
+#define SVSIM_ABI_VERSION  5
 
 #define SVSIM_NONE         UINT32_MAX     // Absent index
 
@@ -251,6 +257,7 @@ typedef struct _svsim_inst_ctx {
    const uint32_t *net_ids; // Global net of each local net (port nets
                             // share the global net of their actual)
    void      *inst;         // Instance context of the generated code
+   intptr_t   next_delta;   // Bytes from an A word to its next value (A')
 } svsim_inst_ctx_t;
 
 // A context the runtime allocates for generated code (x_svsim_inst_new)
@@ -266,6 +273,12 @@ typedef struct _svsim_inst_ctx {
 // call it.
 void x_svsim_mark(svsim_inst_ctx_t *ctx, uint32_t local);
 
+// Called by a sample after a non-blocking assignment wrote element `elem`
+// of memory `local` into the next-value planes, or with elem < 0 after a
+// store that is not to one element (the whole memory is compared at the
+// commit).  Elements out of range are ignored.
+void x_svsim_touch(svsim_inst_ctx_t *ctx, uint32_t local, int64_t elem);
+
 // Generated chunk functions: "<unit>.$svsim_chunk<N>", MIR parameters
 // (instance context, a_base, svsim_inst_ctx_t pointer, local, mode),
 // integer result.  One switch over the local cone index; several cones
@@ -275,9 +288,9 @@ void x_svsim_mark(svsim_inst_ctx_t *ctx, uint32_t local);
 typedef enum {
    SVSIM_MODE_EXACT  = 0,   // 4-state evaluation of a comb cone
    SVSIM_MODE_FAST   = 1,   // 2-state variant (SVSIM_CF_FAST)
-   SVSIM_MODE_SAMPLE = 2,   // FF cone: evaluate into the shadow, 4-state
+   SVSIM_MODE_SAMPLE = 2,   // FF cone: evaluate into the next values
    SVSIM_MODE_SAMPLE_FAST = 3,
-   SVSIM_MODE_COMMIT = 4,   // FF cone: copy written shadow words
+   SVSIM_MODE_COMMIT = 4,   // FF cone: copy the next values that differ
    SVSIM_MODE_RESET  = 5,   // Time-zero evaluation
 } svsim_mode_t;
 

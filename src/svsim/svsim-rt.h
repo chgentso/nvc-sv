@@ -45,6 +45,9 @@ typedef int32_t (*svsim_chunk_fn_t)(void *aux, svsim_inst_ctx_t *ctx,
 typedef struct {
    // Deposit the current value of global net `net` on its kernel signal
    void (*publish)(void *arg, rt_svsim_mgr_t *mgr, uint32_t net);
+   // Same for element `elem` of a memory only (optional)
+   void (*publish_elem)(void *arg, rt_svsim_mgr_t *mgr, uint32_t net,
+                        uint32_t elem);
    // Ask for another delta cycle (a change in the NBA region)
    void (*request_delta)(void *arg);
    // A latency-0 settle made `passes` passes over a cycle: true if that

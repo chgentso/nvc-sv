@@ -220,6 +220,7 @@ typedef struct _rt_model {
    rt_deferred_t     *deferred;
    rt_island_mgr_t   *islands;
    rt_svsim_mgr_t    *svsim;
+   rt_nexus_t        *wake_nexus;  // Nexus whose event is being notified
    hash_t            *sig_fills;   // Large signals: see model_signal_init_fill
    bool               has_fused;
    heap_t            *eventq_heap;
@@ -4945,7 +4946,9 @@ static void notify_event(rt_model_t *m, rt_nexus_t *n)
 
    sv_poll_notify_sig(n->signal);
 
+   m->wake_nexus = n;
    wakeup_all(m, &(n->pending));
+   m->wake_nexus = NULL;
 }
 
 static void put_effective(rt_model_t *m, rt_nexus_t *n, const void *value)
@@ -7444,7 +7447,9 @@ static void deposit_notify(rt_model_t *m, rt_nexus_t *n)
 
    sv_poll_notify_sig(n->signal);
 
+   m->wake_nexus = n;
    wakeup_all(m, &(n->pending));
+   m->wake_nexus = NULL;
 
    // The effective value of a connected port of mode inout is that
    // of the actual
@@ -7667,6 +7672,12 @@ bool model_can_create_delta(rt_model_t *m)
 bool model_blocking_update(rt_model_t *m)
 {
    return m->blocking_update;
+}
+
+rt_nexus_t *model_wake_nexus(rt_model_t *m)
+{
+   // The nexus whose event wakes the watch that is running inline, if any
+   return m->wake_nexus;
 }
 
 bool model_in_reset(rt_model_t *m)

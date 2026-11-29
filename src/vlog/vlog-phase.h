@@ -78,6 +78,7 @@ typedef struct {
    const int32_t  *sig_slot;    // [isl->nsigs] port slot or -1
    const uint32_t *sig_word;    // [isl->nsigs] word offset in the block
    uint32_t        plane_off;   // Context: byte offset of plane_delta
+   uint32_t        next_off;    // Context: byte offset of next_delta
    uint32_t        slot_off;    // Context: byte offset of slot offsets
    uint32_t        ncones;
    const uint32_t *cone_local;  // [ncones] case label

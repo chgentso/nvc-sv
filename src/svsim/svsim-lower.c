@@ -164,7 +164,6 @@ const char *vlog_svsim_fallback_str(svsim_fallback_t why)
       "none", "engine off", "islands mode", "debug statements", "coverage",
       "threads", "run option", "mixed language", "generate body",
       "not implemented", "interface", "no cones", "comb cycle",
-      "flip-flops", "memories",
    };
    assert(why <= SVSIM_FB_LAST);
    return map[why];
@@ -1387,23 +1386,6 @@ static ident_t svsim_chunk_sym(ident_t qual, uint32_t chunk)
    return ident_sprintf("%s.$svsim_chunk%u", istr(qual), chunk);
 }
 
-static svsim_fallback_t svsim_takeover_check(const svsim_model_t *m,
-                                             const svsim_desc_t *d)
-{
-   for (uint32_t i = 0; i < d->hdr->ncones; i++) {
-      if (d->cones[i].kind == SVSIM_CONE_FF)
-         return SVSIM_FB_FLIPFLOP;
-   }
-
-   for (uint32_t i = 0; i < d->hdr->nnets; i++) {
-      if (d->nets[i].nelems > 1)
-         return SVSIM_FB_MEMORY;
-   }
-
-   (void)m;
-   return SVSIM_FB_NONE;
-}
-
 static void svsim_takeover(vlog_svsim_ctx_t *ctx, const svsim_desc_t *d)
 {
    svsim_model_t *m = ctx->model;
@@ -1530,9 +1512,7 @@ vlog_svsim_ctx_t *vlog_svsim_prepare(vlog_node_t body, ident_t qual,
       if (svsim_stats_level() > 1)
          dump_desc(m, &d);
 
-      why = svsim_takeover_check(m, &d);
-      if (why == SVSIM_FB_NONE)
-         svsim_takeover(ctx, &d);
+      svsim_takeover(ctx, &d);
    }
    else if (m != NULL && svsim_stats_level() > 0 && why == SVSIM_FB_COMB_CYCLE)
       printf("SVSIM-DESC: %s cycle_cones=%u false_edges=%u\n", istr(qual),
@@ -1678,6 +1658,7 @@ void vlog_svsim_emit_funcs(vlog_svsim_ctx_t *ctx, mir_context_t *mc,
          .sig_slot   = m->sig_slot,
          .sig_word   = m->sig_word,
          .plane_off  = offsetof(svsim_inst_ctx_t, plane_delta),
+         .next_off   = offsetof(svsim_inst_ctx_t, next_delta),
          .slot_off   = SVSIM_CTX_SLOT_OFF,
          .ncones     = local.count,
          .cone_local = local.items,

@@ -1,0 +1,73 @@
+7 wa=00 ra=00 rd=1234 rq=xxxx hi=xxxx rom=99 tq=a0 tq2=xx
+11 wa=07 ra=03 rd=xxxx rq=xxxx hi=xxxx rom=11 tq=a3 tq2=xx
+15 wa=0e ra=06 rd=xxxx rq=xxxx hi=xxxx rom=55 tq=a6 tq2=xx
+19 wa=15 ra=09 rd=xxxx rq=xxxx hi=xxxx rom=55 tq=a1 tq2=xx
+23 wa=1c ra=0c rd=xxxx rq=xxxx hi=xxxx rom=11 tq=a4 tq2=a1
+27 wa=03 ra=0f rd=xxxx rq=xxxx hi=xxxx rom=99 tq=a7 tq2=a4
+31 wa=0a ra=12 rd=xxxx rq=xxxx hi=xxxx rom=55 tq=a2 tq2=a7
+35 wa=11 ra=15 rd=e3xx rq=e3xx hi=xxxx rom=55 tq=a5 tq2=a2
+39 wa=18 ra=18 rd=xxxx rq=xxxx hi=xxxx rom=99 tq=a0 tq2=a5
+43 wa=1f ra=1b rd=xxxx rq=xxxx hi=xxxx rom=11 tq=a3 tq2=a8
+47 wa=xX ra=1e rd=xxxx rq=xxxx hi=xxxx rom=55 tq=a6 tq2=a3
+51 wa=02 ra=01 rd=xxxx rq=xxxx hi=xxxx rom=55 tq=a1 tq2=a6
+55 wa=09 ra=1X rd=xxxx rq=xxxx hi=xxxx rom=11 tq=a4 tq2=a1
+59 wa=10 ra=01 rd=xxxx rq=xxxx hi=xxxx rom=99 tq=a7 tq2=a4
+63 wa=17 ra=04 rd=xxxx rq=xxxx hi=xxz1 rom=55 tq=a2 tq2=a7
+67 wa=1e ra=07 rd=xxxx rq=xxxx hi=xxz1 rom=55 tq=a5 tq2=a2
+71 wa=05 ra=0a rd=xx9a rq=xx9a hi=xxz1 rom=99 tq=a0 tq2=a5
+75 wa=0c ra=0d rd=xxxx rq=xxxx hi=xxz1 rom=11 tq=a3 tq2=a8
+79 wa=13 ra=10 rd=xxxx rq=xxxx hi=xxz1 rom=55 tq=a6 tq2=a3
+83 wa=1a ra=13 rd=xxee rq=xxee hi=xxz1 rom=55 tq=a1 tq2=a6
+87 wa=01 ra=16 rd=xxxx rq=xxxx hi=xxz1 rom=11 tq=a4 tq2=a1
+91 wa=08 ra=19 rd=xxxx rq=xxxx hi=xxz1 rom=99 tq=a7 tq2=a4
+95 wa=0f ra=1c rd=xxxx rq=xxxx hi=xxz1 rom=55 tq=a2 tq2=a7
+99 wa=16 ra=1f rd=xxxx rq=xxxx hi=xxz1 rom=55 tq=a5 tq2=a2
+103 wa=1d ra=02 rd=5axx rq=5axx hi=xxz1 rom=99 tq=a0 tq2=a5
+107 wa=04 ra=05 rd=c53c rq=c53c hi=xxz1 rom=11 tq=a3 tq2=a8
+111 wa=0b ra=08 rd=xxxx rq=xxxx hi=xxz1 rom=55 tq=a6 tq2=a3
+115 wa=12 ra=0b rd=xx96 rq=xx96 hi=xxz1 rom=55 tq=a1 tq2=a6
+119 wa=19 ra=0e rd=xx26 rq=xx26 hi=xxz1 rom=11 tq=a4 tq2=a1
+123 wa=00 ra=11 rd=0cxx rq=0cxx hi=xxz1 rom=99 tq=a7 tq2=a4
+127 wa=07 ra=14 rd=xxxx rq=xxxx hi=xxz1 rom=55 tq=a2 tq2=a7
+131 wa=0e ra=17 rd=xxz1 rq=xxz1 hi=xxz1 rom=55 tq=a5 tq2=a2
+135 wa=15 ra=1a rd=xxxx rq=xxxx hi=xxz1 rom=99 tq=a0 tq2=a5
+139 wa=1c ra=1d rd=xxxx rq=xxxx hi=xxz1 rom=11 tq=a3 tq2=a8
+143 wa=03 ra=00 rd=1234 rq=1234 hi=xxz1 rom=55 tq=a6 tq2=a3
+147 wa=0a ra=03 rd=xxxx rq=xxxx hi=xxz1 rom=55 tq=a1 tq2=a6
+151 wa=11 ra=06 rd=xxxx rq=xxxx hi=xxz1 rom=11 tq=a4 tq2=a1
+155 wa=18 ra=09 rd=c230 rq=c230 hi=xxz1 rom=99 tq=a7 tq2=a4
+159 wa=1f ra=0c rd=xxxx rq=xxxx hi=xxz1 rom=55 tq=a2 tq2=a7
+163 wa=06 ra=0f rd=xxe2 rq=xxe2 hi=xxz1 rom=55 tq=a5 tq2=a2
+end rdata=57xx rdata_q=xxe2 hi=xxz1 rq=55 tq=a5 tq2=a5
+mem[0]=1234
+mem[1]=8950
+mem[2]=5axx
+mem[3]=xxxx
+mem[4]=xxxx
+mem[5]=c53c
+mem[6]=xxxx
+mem[7]=xx0a
+mem[8]=xxxx
+mem[9]=c230
+mem[10]=xx9a
+mem[11]=xx96
+mem[12]=xxxx
+mem[13]=xxxx
+mem[14]=xx26
+mem[15]=xxe2
+mem[16]=xxxx
+mem[17]=0cxx
+mem[18]=57xx
+mem[19]=xxee
+mem[20]=xxxx
+mem[21]=e3xx
+mem[22]=0cxx
+mem[23]=xxz1
+mem[24]=xxxx
+mem[25]=xxxx
+mem[26]=xxxx
+mem[27]=xxxx
+mem[28]=xxxx
+mem[29]=xxxx
+mem[30]=xxxx
+mem[31]=xxxx

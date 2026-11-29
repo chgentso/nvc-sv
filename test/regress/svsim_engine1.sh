@@ -1,9 +1,9 @@
 set -xe
 
 # --sv-engine=fast is stored in the library meta data of the elaborated
-# design.  The body here has flip-flops, which the engine does not run
-# yet, so it falls back to RTL islands: output must be identical to the
-# default engine, and NVC_SVSIM_STATS=1 names the reason per body
+# design.  Output must be equivalent to the default engine per time step
+# (delta numbers may differ, so they are removed before the comparison),
+# and NVC_SVSIM_STATS=1 names the engine or the fallback reason per body
 
 unset NVC_SV_ENGINE NVC_ISLAND_FAST
 export NVC_RTL_ISLANDS=hier
@@ -42,6 +42,7 @@ endmodule
 EOF2
 
 nvc --work=wd -a eng1.sv -e eng1
+nvc --work=wo -a eng1.sv -e --rtl-islands=off eng1
 nvc --work=wf -a eng1.sv -e --sv-engine=fast eng1
 NVC_SV_ENGINE=fast nvc --work=we -a eng1.sv -e eng1
 
@@ -49,23 +50,27 @@ NVC_SV_ENGINE=fast nvc --work=we -a eng1.sv -e eng1
 run() {
   local tag=$1; shift
   env "$@" >$tag.raw 2>&1
-  grep -v '^\*\* Debug:' $tag.raw > $tag.txt || true
+  grep -v '^\*\* Debug:' $tag.raw | sed -E 's/(ns|ms)\+[0-9]+:/\1:/' \
+    > $tag.txt || true
 }
 
+# The reference is --rtl-islands=off (RTL islands may report an extra
+# event at time zero, a glitch the engine need not reproduce)
 run d nvc --work=wd -r eng1
+run o nvc --work=wo -r eng1
 run f nvc --work=wf -r eng1
 run e nvc --work=we -r eng1
-diff -u d.txt f.txt
-diff -u d.txt e.txt
+diff -u o.txt f.txt
+diff -u o.txt e.txt
 grep -q '^end q=' d.txt
 
 # The engine comes from the library, not from the run's environment
 run fs NVC_SVSIM_STATS=1 nvc --work=wf -r eng1
-grep -q '^SVSIM: WF.ENG1_UNIT#0 islands (flip-flops)$' fs.txt
+grep -q '^SVSIM: WF.ENG1_UNIT#0 svsim (4 cones)$' fs.txt
 run ds NVC_SVSIM_STATS=1 NVC_SV_ENGINE=fast nvc --work=wd -r eng1
 ! grep -q '^SVSIM:' ds.txt
 grep -v '^SVSIM' fs.txt > fs.cmp
-diff -u d.txt fs.cmp
+diff -u o.txt fs.cmp
 
 # Waveforms run the whole design in islands in this version
 run fw NVC_SVSIM_STATS=1 nvc --work=wf -r --wave=eng1.vcd --format=vcd eng1
@@ -73,16 +78,16 @@ grep -q '^SVSIM: WF.ENG1_UNIT#0 islands (run option)$' fw.txt
 
 # Elaboration and run in one command
 run g NVC_SVSIM_STATS=1 nvc --work=wg -a eng1.sv -e --sv-engine=fast eng1 -r
-grep -q '^SVSIM: WG.ENG1_UNIT#0 islands (flip-flops)$' g.txt
+grep -q '^SVSIM: WG.ENG1_UNIT#0 svsim (4 cones)$' g.txt
 grep -v '^SVSIM' g.txt > g.cmp
-diff -u d.txt g.cmp
+diff -u o.txt g.cmp
 
 # Elaboration and run in one command with a waveform: the run options
 # decide the fallback before the elaboration lowers the design
 run gw NVC_SVSIM_STATS=1 nvc --work=wgw -a eng1.sv -e --sv-engine=fast eng1 \
     -r --wave=gw.vcd --format=vcd
 grep -q '^SVSIM: WGW.ENG1_UNIT#0 islands (run option)$' gw.txt
-! grep -q '(flip-flops)' gw.txt
+! grep -q ' svsim (' gw.txt
 grep -v '^SVSIM:' gw.txt > gw.cmp
 diff -u d.txt gw.cmp
 test -s gw.vcd

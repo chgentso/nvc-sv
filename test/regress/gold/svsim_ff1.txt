@@ -1,0 +1,81 @@
+0 q_ar=00
+5 div rises q_div=xx
+5 clk=1 cnt=xx q_ar=00 q_as=x q_neg=5a q_bits=xxxX w=xxxx sw=xx/xx t=06 two=00 div=1 qd=00 qg=xx p=xx
+7 clk=0 cnt=xx q_ar=00 q_as=x q_neg=51 q_bits=xxxX w=xxxx sw=xx/xx t=06 two=00 div=1 qd=00 qg=xx p=xx
+9 q_ar=0b
+9 clk=1 cnt=xx q_ar=0b q_as=x q_neg=51 q_bits=xxXX w=xxxx sw=xx/xx t=1c two=0b div=0 qd=00 qg=xx p=01
+11 clk=0 cnt=xx q_ar=0b q_as=x q_neg=f8 q_bits=xxXX w=xxxx sw=xx/xx t=1c two=0b div=0 qd=00 qg=xx p=01
+13 q_ar=ad
+13 div rises q_div=00
+13 clk=1 cnt=xx q_ar=ad q_as=x q_neg=f8 q_bits=XXXX w=xxxx sw=xx/xx t=4a two=a2 div=1 qd=a2 qg=xx p=0c
+15 clk=0 cnt=xx q_ar=ad q_as=x q_neg=2f q_bits=XXXX w=xxxx sw=xx/xx t=4a two=a2 div=1 qd=a2 qg=xx p=0c
+17 q_ar=22
+17 clk=1 cnt=xx q_ar=22 q_as=x q_neg=2f q_bits=XXXX w=xxxx sw=xx/xx t=f0 two=75 div=0 qd=a2 qg=xx p=a3
+19 clk=0 cnt=xx q_ar=22 q_as=x q_neg=ae q_bits=XXXX w=xxxx sw=xx/xx t=f0 two=75 div=0 qd=a2 qg=xx p=a3
+21 q_ar=16
+21 div rises q_div=a2
+21 clk=1 cnt=xx q_ar=16 q_as=x q_neg=ae q_bits=XXaX w=xxxx sw=xx/xx t=ee two=f4 div=1 qd=f4 qg=xx p=76
+23 clk=0 cnt=xx q_ar=16 q_as=x q_neg=15 q_bits=XXaX w=xxxx sw=xx/xx t=ee two=f4 div=1 qd=f4 qg=xx p=76
+25 q_ar=65
+25 clk=1 cnt=xx q_ar=65 q_as=x q_neg=15 q_bits=XXaX w=xxxx sw=xx/xx t=a4 two=4f div=0 qd=f4 qg=xx p=f5
+27 clk=0 cnt=xx q_ar=65 q_as=x q_neg=XX q_bits=XXaX w=xxxx sw=xx/xx t=a4 two=4f div=0 qd=f4 qg=xx p=f5
+29 q_ar=xx
+29 div rises q_div=f4
+29 clk=1 cnt=xx q_ar=xx q_as=x q_neg=XX q_bits=XXaX w=xxxx sw=xx/xx t=xX two=19 div=1 qd=XX qg=xx p=50
+31 clk=0 cnt=xx q_ar=xx q_as=x q_neg=66 q_bits=XXaX w=xxxx sw=xx/xx t=xX two=19 div=1 qd=XX qg=xx p=50
+33 clk=1 cnt=xx q_ar=xx q_as=x q_neg=66 q_bits=XXb0 w=xxxx sw=xx/xx t=7e two=3c div=0 qd=XX qg=xx p=xx
+35 clk=0 cnt=xx q_ar=xx q_as=x q_neg=ed q_bits=XXb0 w=xxxx sw=xx/xx t=7e two=3c div=0 qd=XX qg=xx p=xx
+37 div rises q_div=XX
+37 clk=1 cnt=xx q_ar=xx q_as=x q_neg=ed q_bits=XXb0 w=xxxx sw=xx/xx t=74 two=b7 div=1 qd=b7 qg=xx p=3d
+39 clk=0 cnt=xx q_ar=xx q_as=x q_neg=24 q_bits=XXb0 w=xxxx sw=xx/xx t=74 two=b7 div=1 qd=b7 qg=xx p=3d
+41 clk=1 cnt=xx q_ar=xx q_as=x q_neg=24 q_bits=XXb0 w=xxxx sw=xx/xx t=02 two=7e div=0 qd=b7 qg=xx p=b8
+43 clk=0 cnt=xx q_ar=xx q_as=f q_neg=1b q_bits=XXb0 w=xxxx sw=xx/xx t=02 two=7e div=0 qd=b7 qg=xx p=b8
+45 div rises q_div=b7
+45 clk=1 cnt=xx q_ar=xx q_as=f q_neg=1b q_bits=XXb0 w=xxxx sw=xx/xx t=88 two=41 div=1 qd=41 qg=xx p=7f
+47 clk=0 cnt=xx q_ar=xx q_as=f q_neg=2a q_bits=XXb0 w=xxxx sw=xx/xx t=88 two=41 div=1 qd=41 qg=xx p=7f
+49 clk=1 cnt=xx q_ar=xx q_as=e q_neg=2a q_bits=XX80 w=xxxx sw=xx/xx t=e6 two=70 div=0 qd=41 qg=xx p=42
+51 clk=0 cnt=xx q_ar=xx q_as=e q_neg=61 q_bits=XX80 w=xxxx sw=xx/xx t=e6 two=70 div=0 qd=41 qg=xx p=42
+53 div rises q_div=41
+53 clk=1 cnt=xx q_ar=xx q_as=d q_neg=61 q_bits=Xd80 w=xxxx sw=xx/xx t=7c two=3b div=1 qd=3b qg=xx p=71
+55 q_ar=00
+55 clk=0 cnt=xx q_ar=00 q_as=d q_neg=c8 q_bits=Xd80 w=xxxx sw=xx/xx t=7c two=3b div=0 qd=3b qg=xx p=71
+57 clk=1 cnt=xx q_ar=00 q_as=c q_neg=c8 q_bits=2d80 w=0000 sw=12/34 t=2a two=92 div=0 qd=3b qg=xx p=3c
+59 clk=0 cnt=xx q_ar=00 q_as=c q_neg=7f q_bits=2d80 w=0000 sw=12/34 t=2a two=92 div=0 qd=3b qg=xx p=3c
+61 q_ar=25
+61 div rises q_div=3b
+61 clk=1 cnt=xx q_ar=25 q_as=b q_neg=7f q_bits=2d88 w=0000 sw=34/12 t=50 two=25 div=1 qd=25 qg=xx p=93
+63 clk=0 cnt=xx q_ar=25 q_as=b q_neg=3e q_bits=2d88 w=0000 sw=34/12 t=50 two=25 div=1 qd=25 qg=xx p=93
+65 q_ar=89
+65 clk=1 cnt=xx q_ar=89 q_as=a q_neg=3e q_bits=2d08 w=0000 sw=12/34 t=ce two=64 div=0 qd=25 qg=xx p=26
+67 clk=x cnt=xx q_ar=89 q_as=a q_neg=25 q_bits=2d08 w=0000 sw=12/34 t=ce two=64 div=0 qd=25 qg=xx p=26
+69 q_ar=08
+69 div rises q_div=25
+69 clk=1 cnt=xx q_ar=08 q_as=9 q_neg=25 q_bits=7d08 w=0000 sw=34/12 t=04 two=7f div=1 qd=7f qg=xx p=65
+71 clk=0 cnt=xx q_ar=08 q_as=9 q_neg=3c q_bits=7d08 w=0000 sw=34/12 t=04 two=7f div=1 qd=7f qg=xx p=65
+73 q_ar=6e
+73 clk=1 cnt=xx q_ar=6e q_as=8 q_neg=3c q_bits=7d06 w=0000 sw=12/34 t=d2 two=66 div=0 qd=7f qg=xx p=80
+75 clk=0 cnt=xx q_ar=6e q_as=8 q_neg=93 q_bits=7d06 w=0000 sw=12/34 t=d2 two=66 div=0 qd=7f qg=xx p=80
+77 q_ar=37
+77 div rises q_div=7f
+77 clk=1 cnt=xx q_ar=37 q_as=7 q_neg=93 q_bits=7d06 w=0000 sw=34/12 t=98 two=c9 div=1 qd=c9 qg=xx p=67
+79 clk=0 cnt=xx q_ar=37 q_as=7 q_neg=42 q_bits=7d06 w=0000 sw=34/12 t=98 two=c9 div=1 qd=c9 qg=xx p=67
+81 q_ar=4f
+81 clk=1 cnt=xx q_ar=4f q_as=6 q_neg=42 q_bits=6506 w=0000 sw=12/34 t=36 two=18 div=0 qd=c9 qg=xx p=ca
+83 clk=0 cnt=xx q_ar=4f q_as=6 q_neg=d9 q_bits=6506 w=0000 sw=12/34 t=36 two=18 div=0 qd=c9 qg=xx p=ca
+85 q_ar=d2
+85 div rises q_div=c9
+85 clk=1 cnt=xx q_ar=d2 q_as=5 q_neg=d9 q_bits=6501 w=0000 sw=34/12 t=0c two=83 div=1 qd=83 qg=xx p=19
+87 clk=0 cnt=xx q_ar=d2 q_as=5 q_neg=a0 q_bits=6501 w=0000 sw=34/12 t=0c two=83 div=1 qd=83 qg=xx p=19
+89 q_ar=cc
+89 clk=1 cnt=xx q_ar=cc q_as=4 q_neg=a0 q_bits=65a1 w=0000 sw=12/34 t=fa two=fa div=0 qd=83 qg=xx p=84
+91 clk=0 cnt=xx q_ar=cc q_as=4 q_neg=77 q_bits=65a1 w=0000 sw=12/34 t=fa two=fa div=0 qd=83 qg=xx p=84
+93 q_ar=f9
+93 div rises q_div=83
+93 clk=1 cnt=xx q_ar=f9 q_as=3 q_neg=77 q_bits=79a1 w=0000 sw=34/12 t=60 two=2d div=1 qd=2d qg=xx p=fb
+95 clk=0 cnt=xx q_ar=f9 q_as=3 q_neg=d6 q_bits=79a1 w=0000 sw=34/12 t=60 two=2d div=1 qd=2d qg=xx p=fb
+97 q_ar=85
+97 clk=1 cnt=xx q_ar=85 q_as=2 q_neg=d6 q_bits=79a1 w=0000 sw=12/34 t=1e two=8c div=0 qd=2d qg=xx p=2e
+99 clk=0 cnt=xx q_ar=85 q_as=2 q_neg=1d q_bits=79a1 w=0000 sw=12/34 t=1e two=8c div=0 qd=2d qg=xx p=2e
+end cnt=xx q_ar=85 q_as=2 q_neg=1d q_bits=79a1
+end wide=00000000000000000000002aa sw=12/34 tmp=1e two=8c div=0 q_div=2d
+end q_gate=xx pipe2=2e

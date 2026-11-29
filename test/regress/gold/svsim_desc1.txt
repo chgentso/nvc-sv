@@ -45,7 +45,7 @@ SVSIM-DESC: WF.D_FF#0 procs=3/3 cones=3 (assign=0 comb=0 ff=3 merged=0) nets=7 (
   cone 0 ff chunk=0.0 level=0 edge=0 async=1 r=0,1 w=2,3 lines=27
   cone 1 ff chunk=0.1 level=0 edge=0 r=3,2 w=6 lines=37
   cone 2 ff chunk=0.2 level=0 no_skip edge=2 r=1 w=5 lines=33
-SVSIM: WF.D_FF#0 islands (flip-flops)
+SVSIM: WF.D_FF#0 svsim (3 cones)
 SVSIM-DESC: WF.D_BITS#0 procs=4/4 cones=4 (assign=4 comb=0 ff=0 merged=0) nets=2 (pub=0 port=2 clock=0 mem=0 bitorder=1) edges=0 levels=4 regions=1 max_region=4 chunks=1 shadow=0 block=0 conn(alias=0 expr=0)
   net 0 a w=1 slot=0 port,in
   net 1 v w=4 slot=1 port,out,bitorder
