@@ -178,6 +178,7 @@ const char *vlog_svsim_fallback_str(svsim_fallback_t why)
       "none", "engine off", "islands mode", "debug statements", "coverage",
       "threads", "run option", "mixed language", "generate body",
       "not implemented", "interface", "no cones", "comb cycle",
+      "excluded",
    };
    assert(why <= SVSIM_FB_LAST);
    return map[why];
@@ -214,6 +215,25 @@ svsim_fallback_t vlog_svsim_design_fallback(bool cover_counts)
       return SVSIM_FB_RUN_OPTION;
    else
       return SVSIM_FB_NONE;
+}
+
+// NVC_SVSIM_EXCLUDE=GLOB[,GLOB...]: module bodies whose qualified name
+// (e.g. WORK.CT_IU_TOP#0) matches stay in islands (experiments on the
+// split between the engines)
+static bool svsim_excluded(ident_t qual)
+{
+   const char *env = getenv("NVC_SVSIM_EXCLUDE");
+   if (env == NULL || *env == '\0')
+      return false;
+
+   char *copy LOCAL = xstrdup(env);
+   for (char *p = copy; *p; p++)
+      *p = toupper_iso88591(*p);
+   for (char *tok = strtok(copy, ","); tok; tok = strtok(NULL, ",")) {
+      if (ident_glob(qual, tok, strlen(tok)))
+         return true;
+   }
+   return false;
 }
 
 static void list_add_unique(u32_list_t *l, uint32_t x)
@@ -2185,6 +2205,8 @@ vlog_svsim_ctx_t *vlog_svsim_prepare(vlog_node_t body, ident_t qual,
          why = SVSIM_FB_GEN_BODY;
       else if (vlog_flags(body) & VLOG_F_INTERFACE)
          why = SVSIM_FB_INTERFACE;
+      else if (svsim_excluded(qual))
+         why = SVSIM_FB_EXCLUDED;
       else
          m = svsim_model_build(body, qual, is_mixed, inst_mu, &why);
    }
