@@ -1948,16 +1948,19 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
    const char *stats = getenv("NVC_SVSIM_RTSTATS");
    if (stats != NULL && *stats != '\0' && *stats != '0' && mgr->finished) {
       const uint64_t total = mgr->n_ff_runs + mgr->n_ff_skips;
+      unsigned npub = 0;
+      for (uint32_t g = 0; g < mgr->nnets; g++)
+         npub += !!(mgr->hot[g].flags & SVSIM_NET_PUB);
       fprintf(stderr, "SVSIM-RT: ff=%u groups=%u samples=%"PRIu64
               " skipped=%"PRIu64" (%.1f%%) group-skips=%"PRIu64
               " visits=%"PRIu64" runs=%"PRIu64" copies=%"PRIu64
-              " quiet=%u%s memrel=%u arm=%s\n", mgr->nff,
+              " quiet=%u%s memrel=%u arm=%s pub=%u\n", mgr->nff,
               mgr->ngroups, mgr->n_ff_runs, mgr->n_ff_skips,
               total ? 100.0 * mgr->n_ff_skips / total : 0.0,
               mgr->n_group_skips, mgr->n_visits, mgr->n_runs, mgr->n_fwd,
               mgr->n_quiet, mgr->own_groups != NULL && !mgr->edge_fwd
               ? " (off)" : "", mgr->memrel.count,
-              mgr->arm_on ? "on" : "off");
+              mgr->arm_on ? "on" : "off", npub);
    }
    const char *senv = getenv("NVC_SVSIM_STATS");
    if (senv != NULL && atoi(senv) > 0 && mgr->finished) {
@@ -2748,6 +2751,14 @@ static void svsim_name_nets(rt_svsim_mgr_t *mgr, const svsim_inst_t *inst,
    }
 }
 
+// Whether net g is the only global net on its kernel signal
+static bool svsim_sole_net(rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   const rt_signal_t *sig = mgr->nets[g].sig;
+   return sig != NULL && mgr->sig_next[g] == 0
+      && (uintptr_t)hash_get(mgr->sig_map, sig) == g + 1;
+}
+
 // Whether written net g must be kept current in its kernel signal: a
 // kernel process of a body run by svsim reads it (SVSIM_NET_PUB), or one
 // of its ports leads to an instance that svsim does not run or that does
@@ -2836,7 +2847,14 @@ static void svsim_boundary_pub(rt_svsim_mgr_t *mgr)
             bool shared = false;
             for (uint32_t y = lo[g]; y < lo[g + 1] && !shared; y++)
                shared = p != SVSIM_NONE && names[y].inst == p;
-            pub = !shared;
+            // A port of an instance svsim runs below a parent svsim runs
+            // that has a kernel signal of its own: the port is not
+            // connected, or the parent connects it through an expression,
+            // whose kernel process waits on the signal and so makes it
+            // observed (svsim_attach_kernel).  A port on a slice of a
+            // wider net shares the signal with another net and is kept
+            // current for it.
+            pub = !shared && (p == SVSIM_NONE || !svsim_sole_net(mgr, g));
          }
 
          if (!pub && nd->nchild > 0) {
