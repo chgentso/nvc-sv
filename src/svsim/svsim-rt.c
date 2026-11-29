@@ -26,6 +26,7 @@
 #include "jit/jit.h"
 #include "jit/jit-ffi.h"
 #include "rt/island.h"
+#include "svsim/svsim-census.h"
 #include "svsim/svsim-rt.h"
 
 #include <assert.h>
@@ -222,6 +223,8 @@ typedef struct {
    uint32_t elem;
 } svsim_touch_t;
 
+typedef struct _svsim_census svsim_census_t;   // svsim-census-rt.h
+
 typedef A(rt_svsim_module_t *) module_list_t;
 typedef A(svsim_inst_t) inst_list_t;
 typedef A(uint32_t) u32_list_t;
@@ -313,7 +316,12 @@ struct _rt_svsim_mgr {
    uint64_t        n_fast;       // Calls of a 2-state variant
    uint64_t        n_runs;       // Calls in SVSIM_MODE_RUN
    uint64_t        n_deopt[SVSIM_DEOPT_COUNT];
+
+   svsim_census_t *cen;          // NVC_SVSIM_CENSUS, else NULL
 };
+
+static svsim_census_t *census_new(void);
+static void census_report(rt_svsim_mgr_t *mgr);
 
 static void svsim_kernel_publish(void *arg, rt_svsim_mgr_t *mgr,
                                  uint32_t net);
@@ -743,8 +751,15 @@ static inline void svsim_mark_words(rt_svsim_mgr_t *mgr, const svsim_hot_t *h)
    }
 }
 
+static void census_mark(rt_svsim_mgr_t *mgr, uint32_t g);
+static void census_ingress(rt_svsim_mgr_t *mgr, uint32_t g);
+static void census_after_reset(rt_svsim_mgr_t *mgr);
+
 static inline void svsim_mark(rt_svsim_mgr_t *mgr, uint32_t g)
 {
+   if (unlikely(mgr->cen != NULL) && !mgr->in_reset)
+      census_mark(mgr, g);
+
    if (unlikely(mgr->in_reset)) {
       svsim_mark_reset(mgr, g);
       return;
@@ -802,7 +817,9 @@ static void svsim_mtab_update(rt_svsim_mgr_t *mgr, uint32_t g)
       .ff_lo = h->fan_hi,
       .ff_hi = h->ff_hi,
    };
-   if ((h->flags & SVSIM_NET_SLOW) == SVSIM_NET_EDGES) {
+   if (mgr->cen != NULL)
+      ;   // The census counts the marks that reach svsim_mark
+   else if ((h->flags & SVSIM_NET_SLOW) == SVSIM_NET_EDGES) {
       e.kind = MARK_EDGE;
       e.w    = g;
    }
@@ -974,7 +991,10 @@ static void svsim_flush_publish(rt_svsim_mgr_t *mgr)
 ////////////////////////////////////////////////////////////////////////////////
 // Cone dispatch
 
-static inline bool svsim_call(rt_svsim_mgr_t *mgr, uint32_t id, uint32_t mode)
+static bool census_call(rt_svsim_mgr_t *mgr, uint32_t id, uint32_t mode);
+
+static inline bool svsim_call_impl(rt_svsim_mgr_t *mgr, uint32_t id,
+                                   uint32_t mode)
 {
    const svsim_disp_t *e = &(mgr->disp[id]);
    mgr->n_visits++;
@@ -1005,6 +1025,13 @@ static inline bool svsim_call(rt_svsim_mgr_t *mgr, uint32_t id, uint32_t mode)
    }
    mgr->error = true;
    return false;
+}
+
+static inline bool svsim_call(rt_svsim_mgr_t *mgr, uint32_t id, uint32_t mode)
+{
+   if (unlikely(mgr->cen != NULL))
+      return census_call(mgr, id, mode);
+   return svsim_call_impl(mgr, id, mode);
 }
 
 // A run of combinational cones of one chunk function in one call
@@ -1368,6 +1395,9 @@ void rt_svsim_ingress(rt_svsim_mgr_t *mgr, uint32_t g, const uint64_t *a,
                                       n->nwords, n->width, two_state);
       }
    }
+
+   if (unlikely(mgr->cen != NULL) && changed)
+      census_ingress(mgr, g);
 
    // An event of the kernel signal of a net no cone writes wakes its
    // readers even when the value is the one svsim has: the time-zero
@@ -1733,6 +1763,13 @@ rt_svsim_mgr_t *rt_svsim_mgr_new(rt_model_t *m, const svsim_kernel_ops_t *ops,
    mgr->unmarked = uenv == NULL || *uenv == '\0' || *uenv != '0';
    const char *renv = getenv("NVC_SVSIM_RUN");
    mgr->runs = renv == NULL || *renv == '\0' || *renv != '0';
+   if (svsim_census_level() > 0) {
+      mgr->cen = census_new();
+      if (svsim_census_level() > 1) {
+         mgr->runs = false;       // Count every cone call
+         mgr->unmarked = false;   // and every change of a net
+      }
+   }
    return mgr;
 }
 
@@ -1740,6 +1777,9 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
 {
    if (mgr == NULL)
       return;
+
+   if (mgr->cen != NULL && mgr->finished)
+      census_report(mgr);
 
    const char *stats = getenv("NVC_SVSIM_RTSTATS");
    if (stats != NULL && *stats != '\0' && *stats != '0' && mgr->finished) {
@@ -2293,6 +2333,9 @@ typedef struct {
    uint32_t inst;
    uint32_t local;
 } svsim_cref_t;
+
+static void census_after_finish(rt_svsim_mgr_t *mgr, const svsim_cref_t *cref,
+                                const uint32_t *rank, uint32_t ncomb);
 
 // Levelizes the combinational cones (latency 0 and processes) over the
 // global net graph: the strongly connected components with Tarjan's
@@ -3139,6 +3182,9 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
    mgr->trig_cur  = &(mgr->trig_a);
    mgr->trig_next = &(mgr->trig_b);
 
+   if (mgr->cen != NULL)
+      census_after_finish(mgr, cref, rank, ncomb);
+
    free(rank);
    free(order);
    free(wr_lo);
@@ -3267,6 +3313,9 @@ void rt_svsim_reset(rt_model_t *m, rt_svsim_mgr_t *mgr)
       }
       mgr->nets[g].last_clk = svsim_edge_bit0(mgr, g);
    }
+
+   if (mgr->cen != NULL)
+      census_after_reset(mgr);
 
    svsim_sync_all_next(mgr);
 
@@ -3550,6 +3599,8 @@ static void svsim_ext_write(rt_model_t *m, rt_signal_t *sig, uint32_t offset,
           || offset + count <= n->sig_off)
          continue;   // Another net on the signal
       svsim_arm_writers(mgr, g);
+      if (unlikely(mgr->cen != NULL))
+         census_ingress(mgr, g);   // A write from outside
       if (!svsim_ingest_bits(mgr, g, offset, offset + count, blocking))
          svsim_ingest_signal(mgr, g, blocking);
    }
@@ -3724,3 +3775,5 @@ bool rt_svsim_finish_now(rt_svsim_mgr_t *mgr)
    }
    return true;
 }
+
+#include "svsim/svsim-census-rt.h"
