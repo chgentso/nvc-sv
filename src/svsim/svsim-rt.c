@@ -2744,6 +2744,18 @@ void rt_svsim_mark_reset_edges(rt_svsim_mgr_t *mgr)
    svsim_sync_all_next(mgr);
 
    mgr->trig_cur->count = 0;
+
+   // A net a continuous assignment drives changes from x when the
+   // simulation starts (IEEE 1800-2017 10.3.2): a flip-flop clocked or
+   // reset by it sees that edge at time zero
+   for (uint32_t g = 0; g < mgr->nnets; g++) {
+      const uint32_t f = mgr->hot[g].flags;
+      if ((f & SVSIM_NET_EDGES) && (f & SVSIM_NET_INITEV)
+          && mgr->nets[g].written && mgr->nets[g].nelems == 1) {
+         mgr->nets[g].last_clk = 3;
+         svsim_edge_test(mgr, g);
+      }
+   }
 }
 
 ////////////////////////////////////////////////////////////////////////////////

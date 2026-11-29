@@ -22,6 +22,6 @@ diff -u $TESTDIR/regress/gold/svsim_ff2.txt off.txt
 # leaves the order of processes open: compared as sets
 diff -u <(LC_ALL=C sort off.txt) <(LC_ALL=C sort f.txt)
 
-for m in F2_GLITCH; do
+for m in F2_GLITCH F2_RST; do
   grep -q "^SVSIM: WF.$m#0 svsim (" f.raw
 done
