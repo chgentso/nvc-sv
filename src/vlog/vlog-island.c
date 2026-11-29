@@ -3681,23 +3681,27 @@ static void resolve_multi_drivers(analyze_ctx_t *ctx)
             conflict = true;
 
          // Generate-local signals must remain purely island-internal
-         for (uint32_t j = 0; j < p->reads.count && !conflict; j++) {
+         // (--sv-engine=fast binds their kernel signals, so they may be
+         // boundary signals like any other)
+         const bool gl_internal = !ctx->flat;
+         for (uint32_t j = 0; j < p->reads.count && !conflict
+                 && gl_internal; j++) {
             const sig_meta_t *sm = &(ctx->sigs[p->reads.items[j]]);
             if (sm->is_gen_local
                 && (sm->ext_read || sm->ext_written || sm->is_external))
                conflict = true;
          }
-         if (!conflict && p->clk_sig_idx >= 0
+         if (!conflict && gl_internal && p->clk_sig_idx >= 0
              && ctx->sigs[p->clk_sig_idx].is_gen_local)
             conflict = true;
-         if (!conflict && p->rst_sig_idx >= 0
+         if (!conflict && gl_internal && p->rst_sig_idx >= 0
              && ctx->sigs[p->rst_sig_idx].is_gen_local)
             conflict = true;
 
          for (uint32_t j = 0; j < p->writes.count && !conflict; j++) {
             const uint32_t si = p->writes.items[j];
             sig_meta_t *sm = &(ctx->sigs[si]);
-            if (sm->is_gen_local
+            if (sm->is_gen_local && gl_internal
                 && (sm->ext_read || sm->ext_written || sm->is_external)) {
                conflict = true;
                break;

@@ -3581,3 +3581,4 @@ svsim_chunk1    shell
 svsim_wake1     shell
 svsim_gen1      shell
 svsim_pubw1     shell
+svsim_gen2      shell
