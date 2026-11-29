@@ -20,6 +20,7 @@
 #include "hash.h"
 #include "ident.h"
 #include "option.h"
+#include "svsim/svsim-census.h"
 #include "svsim/svsim-lower.h"
 #include "svsim/svsim.h"
 #include "mir/mir-node.h"
@@ -1900,6 +1901,19 @@ static void *build_desc(svsim_model_t *m, size_t *size)
    ACLEAR(reads);
    ACLEAR(writes);
    hash_free(stmt_idx);
+
+   if (svsim_census_level() > 0) {
+      // Cone sizes and kernel processes for the run-time census
+      uint32_t *nodes LOCAL = xmalloc_array(MAX(1u, m->n_live),
+                                            sizeof(uint32_t));
+      for (uint32_t i = 0; i < m->n_live; i++)
+         nodes[i] = m->cones.items[m->order[i]].nodes;
+      uint32_t nej = 0;
+      for (uint32_t p = 0; p < isl->nprocs; p++)
+         nej += (m->proc_ej[p] != SVSIM_EJ_NONE);
+      svsim_census_add_body(istr(isl->mod_name), m->n_live, nodes,
+                            m->plan->n_total_procs, nej);
+   }
 
    svsim_desc_set_shadow_words(b, m->shadow_words);
 
