@@ -780,10 +780,11 @@ START_TEST(test_rt_assign_chain)
    tk_stim(&k, 20, 1, ST_UPDATE, gq, 0, 1);   // z
    tk_run(&k, 100);
 
-   // Time zero: the first values are events at 0+1; then the same delta
+   // Time zero: the first values are set in the reset passes (the kernel
+   // gives them an event when the simulation starts); then the same delta
    // as the input change, through the port, in one settle
-   ck_assert_str_eq(tk_events(&k, ga), "0+1=1 10+1=6 20+1=x");
-   ck_assert_str_eq(tk_events(&k, gb), "0+1=2 10+1=7 20+1=x");
+   ck_assert_str_eq(tk_events(&k, ga), "init=1 10+1=6 20+1=x");
+   ck_assert_str_eq(tk_events(&k, gb), "init=2 10+1=7 20+1=x");
    ck_assert(!k.limit_hit);
 
    tk_free(&k);
@@ -860,14 +861,14 @@ START_TEST(test_rt_comb_latency)
    tk_run(&k, 100);
 
    // always @* does not run at time zero; always_comb runs in the reset
-   // passes (s1 still x: no change); the assignment behind a process is
-   // visible with the process output
+   // passes (s1 still x: no change); processes and assignments settle in
+   // level order in the slot of the change (per-time-step equivalence)
    ck_assert_str_eq(tk_events(&k, rt_svsim_net_id(&(ti->ctx), S2_S1)),
-                    "10+2=5 30+4=10");
+                    "10+1=5 30+3=10");
    ck_assert_str_eq(tk_events(&k, rt_svsim_net_id(&(ti->ctx), S2_S2)),
-                    "10+3=6 30+5=11");
+                    "10+1=6 30+3=11");
    ck_assert_str_eq(tk_events(&k, rt_svsim_net_id(&(ti->ctx), S2_E)),
-                    "10+3=7 30+5=12");
+                    "10+1=7 30+3=12");
 
    tk_free(&k);
    free(ti);
@@ -977,9 +978,10 @@ START_TEST(test_rt_ff_delta)
    // old q1 (same-step sampling)
    s3_run(false, "10+2=3 20+2=7", "10+2=4 20+2=8", "10+2=0 20+2=3");
 
-   // Gate by a combinational process (unpublished): the gated FFs sample
-   // one delta later and the NBA region waits for them, so q1 moves too
-   s3_run(true, "10+3=3 20+3=7", "10+3=4 20+3=8", "10+3=0 20+3=3");
+   // Gate by a combinational process: it settles in level order with the
+   // assignment in the same slot (per-time-step equivalence), so the
+   // gated FFs sample in the same delta cycle
+   s3_run(true, "10+2=3 20+2=7", "10+2=4 20+2=8", "10+2=0 20+2=3");
 }
 END_TEST
 
@@ -1249,10 +1251,11 @@ START_TEST(test_rt_oscillation)
    ck_assert_int_eq(when, 10);
    ck_assert_int_eq(delta, 100);
 
+   // A loop through a process settles like one of assignments
    s6_run(SVSIM_CONE_COMB, 50, &hit, &when, &delta);
    ck_assert(hit);
    ck_assert_int_eq(when, 10);
-   ck_assert_int_eq(delta, 49);
+   ck_assert_int_eq(delta, 50);
 
    // v[1] = v[0] reads the net it writes: a cycle at net granularity
    // that settles after one more pass
@@ -1336,7 +1339,7 @@ START_TEST(test_rt_ingress)
    ck_assert_str_eq(tk_events(&k, rt_svsim_net_id(&(ti->ctx), S8_XB)),
                     "10+1=1 20+1=2");
    ck_assert_str_eq(tk_events(&k, rt_svsim_net_id(&(ti->ctx), S8_CB)),
-                    "10+2=2 20+2=3");
+                    "10+1=2 20+1=3");
    ck_assert_int_eq(k.requests, 1);
 
    tk_free(&k);
@@ -1391,13 +1394,13 @@ START_TEST(test_rt_time_zero)
    tk_run(&k, 100);
 
    ck_assert_str_eq(tk_events(&k, rt_svsim_net_id(&(ti->ctx), S9_XA)),
-                    "0+1=1 10+1=6");
+                    "init=1 10+1=6");
    ck_assert_str_eq(tk_events(&k, rt_svsim_net_id(&(ti->ctx), S9_CA)),
-                    "init=1 10+2=6");
+                    "init=1 10+1=6");
    ck_assert_str_eq(tk_events(&k, rt_svsim_net_id(&(ti->ctx), S9_WA)),
-                    "10+2=7");
+                    "10+1=7");
    ck_assert_str_eq(tk_events(&k, rt_svsim_net_id(&(ti->ctx), S9_CR)),
-                    "0+2=2 10+2=7");
+                    "init=2 10+1=7");
 
    tk_free(&k);
    free(ti);
@@ -1446,9 +1449,9 @@ START_TEST(test_rt_pulse)
    tk_stim(&k, 20, 1, ST_UPDATE, ggo, 0, 0);
    tk_run(&k, 100);
 
-   // The process runs at T+1, the FF samples at T+2, commits after it
+   // The process settles at T+1, the FF samples there, commits after it
    ck_assert_str_eq(tk_events(&k, rt_svsim_net_id(&(ti->ctx), S10_CNT)),
-                    "10+3=1 20+3=2");
+                    "10+2=1 20+2=2");
 
    tk_free(&k);
    free(ti);

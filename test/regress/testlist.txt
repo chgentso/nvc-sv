@@ -3524,3 +3524,6 @@ vlog_island_pack3 shell
 svsim_engine1   shell
 svsim_desc1     shell
 vlog_island_dynpsel1 verilog
+svsim_comb1     shell
+svsim_comb2     shell
+svsim_comb3     shell

@@ -69,6 +69,26 @@ void vlog_lower_island_ff_fn(mir_context_t *mc, vlog_node_t body,
                              const struct _vlog_island *isl,
                              uint32_t domain_idx, const bool *fused_proc,
                              bool is_shared, vlog_island_spec_t spec);
+
+// A chunk function of --sv-engine=fast (svsim/svsim.h): one case per cone,
+// each cone the island processes it covers, over the svsim flat state
+typedef struct {
+   const struct _vlog_island *isl;
+   const uint32_t *sig_net;     // [isl->nsigs] local net or UINT32_MAX
+   const int32_t  *sig_slot;    // [isl->nsigs] port slot or -1
+   const uint32_t *sig_word;    // [isl->nsigs] word offset in the block
+   uint32_t        plane_off;   // Context: byte offset of plane_delta
+   uint32_t        slot_off;    // Context: byte offset of slot offsets
+   uint32_t        ncones;
+   const uint32_t *cone_local;  // [ncones] case label
+   const uint32_t *cone_first;  // [ncones + 1] into procs
+   const uint32_t *procs;       // Island processes, evaluation order
+} vlog_svsim_chunk_t;
+
+void vlog_lower_svsim_chunk(mir_context_t *mc, vlog_node_t body, ident_t qual,
+                            ident_t sym, const vlog_svsim_chunk_t *chunk);
+bool vlog_svsim_stmt_ok(vlog_node_t stmt);
+
 void vlog_cover_block(vlog_node_t body, cover_data_t *db, cover_obj_t cs);
 void vlog_cover_bind(vlog_node_t body, cover_data_t *db, cover_obj_t cs);
 bool vlog_cover_tag(ident_t body, vlog_node_t v, cover_item_kind_t kind,

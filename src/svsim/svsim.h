@@ -42,46 +42,45 @@
 //   the same offset in B.  Narrow nets use one 64-bit word, wide nets
 //   nwords consecutive words.  2-state code only touches A.
 //
-// Delta model (verified against --rtl-islands=off, see the K0 note)
-//   - SVSIM_CONE_ASSIGN / SVSIM_CONE_CONNECT (continuous assignments,
-//     port connections): latency 0.  The kernel evaluates them in the
-//     update phase of the delta cycle in which an input changes, so their
-//     outputs are visible to processes of that same delta.  svsim
-//     evaluates them in SVSIM_SLOT_UPDATE (before processes) and, after a
-//     process cone or a commit, in the same slot call.
-//   - SVSIM_CONE_COMB (always_comb, always @*, always @(complete list),
-//     always_latch): latency 1.  The kernel runs the process in the delta
-//     in which an input change is visible; readers see its outputs in the
-//     next delta.  svsim evaluates them in SVSIM_SLOT_PROCESS and must not
-//     run a COMB cone woken by another COMB cone's output in the same
-//     slot call: it runs in the next delta.  This holds for unpublished
-//     outputs too, because the number of active delta cycles decides when
-//     the NBA region runs and so the delta of every register output.
+// Scheduling model
+//   For SystemVerilog the results must be equivalent to --rtl-islands=off
+//   per time step (owner's decision, 2026-11-29): the same value of every
+//   signal at the end of each time step, the same report and $display
+//   lines with the same text and time, the same visible process
+//   activations except that zero-width glitches may disappear, $finish at
+//   the same time.  Delta numbers and the order of lines inside a time
+//   step where IEEE 1800 leaves it open may differ.
+//   - Combinational cones of every kind (ASSIGN, CONNECT, COMB) settle in
+//     level order in the slot call that sees a change of one of their
+//     inputs: SVSIM_SLOT_UPDATE for changes in the kernel update phase,
+//     SVSIM_SLOT_PROCESS for changes made by kernel processes, the NBA
+//     slot for commits.  Published outputs are deposited at the end of
+//     the slot call, so kernel processes see them in the same time step,
+//     before the NBA region (IEEE 1800 4.4.2: it follows an empty active
+//     region).
 //   - SVSIM_CONE_FF: samples in SVSIM_SLOT_PROCESS of the delta in which
 //     its clock edge is visible (shadow only), commits in SVSIM_SLOT_NBA,
-//     which runs only once no delta cycle is pending (IEEE 1800 4.4.2:
-//     the NBA region follows an empty active region).
-//   - A cone that only ever produces unchanged values never requests a
-//     delta cycle.  svsim asks the kernel for another delta cycle while a
-//     latency-1 change is pending (rt_svsim_has_dirty) or commits are
+//     which runs only once no delta cycle is pending.
+//   - A cone is woken by every store that changes a net it reads, its own
+//     stores included (a kernel process with a static sensitivity is
+//     woken by its own writes too); a cycle that does not settle stops
+//     with the kernel's "limit of N delta cycles reached", one pass of a
+//     cycle counting as one delta cycle.  Bodies with a local
+//     combinational cycle are not eligible in M1.
+//   - svsim asks the kernel for another delta cycle when an input changes
+//     in the NBA region or later (rt_svsim_has_dirty) or commits are
 //     pending (rt_svsim_has_commits).
-//   - A COMB cone is not woken by its own stores (a kernel process is
-//     not waiting while it runs); ASSIGN/CONNECT cones are.
-//   - Combinational cycles: one pass of an ASSIGN cycle counts as one
-//     delta cycle in the reference ("limit of N delta cycles reached");
-//     bodies with a local combinational cycle are not eligible in M1.
 //   - Time zero: every ASSIGN/CONNECT cone evaluates at 0+0 after the
-//     kernel processes started waiting, so its first value is an event
-//     at 0+1; COMB cones with SVSIM_CF_RESET_RUN (always_comb) run in the
-//     reset passes and produce no event; other COMB cones (always @*)
-//     first run when an input changes.  Edges count from the values at
-//     the end of the reset passes.
-//
+//     kernel processes started waiting, so its first value is an event;
+//     COMB cones with SVSIM_CF_RESET_RUN (always_comb) run in the reset
+//     passes and produce no event; other COMB cones (always @*) first run
+//     when an input changes.  Edges count from the values at the end of
+//     the reset passes.
+
 // Cones and their order (what the lowering guarantees)
 //   - A cone may cover several statements: a chain whose intermediate
 //     nets have a single writer, a single reader cone and no observer is
-//     merged into one cone (never two COMB statements, so the latency of
-//     the chain is unchanged).  Its reads are the reads of the chain from
+//     merged into one cone (never two COMB statements in chunk L1).  Its reads are the reads of the chain from
 //     outside, its writes all nets the chain writes; stmt is the first
 //     statement.  A COMB cone requests a delta cycle when any of its
 //     writes changes.
@@ -111,7 +110,7 @@
 #include <stdbool.h>
 
 #define SVSIM_DESC_MAGIC   0x4d535653u   // "SVSM"
-#define SVSIM_ABI_VERSION  2
+#define SVSIM_ABI_VERSION  4
 
 #define SVSIM_NONE         UINT32_MAX     // Absent index
 
@@ -131,6 +130,10 @@ typedef enum {
    SVSIM_NET_BITORDER  = (1 << 9),   // Net-level back edges between its
                                      // latency-0 writers and readers are
                                      // false (ordered per bit)
+   SVSIM_NET_OBSERVER  = (1 << 10),  // No storage: names a kernel net
+                                     // (whole actual of child ports) so
+                                     // the runtime sees its readers
+   SVSIM_NET_OBS_PORT  = (1 << 11),  // Observer of a port of the body
    SVSIM_NET_STATIC_MASK = 0xffff,
 
    // Run-time only
@@ -172,6 +175,8 @@ typedef struct {
    uint32_t flags;      // svsim_net_flags_t (static part)
    uint32_t decl;       // Index of the declaration in the body, or
                         // SVSIM_NONE for a temporary
+   uint32_t nchild;     // Ports of child instances it is the whole actual
+                        // of (the runtime looks for their port nets)
 } svsim_net_desc_t;
 
 typedef struct {
@@ -188,6 +193,9 @@ typedef struct {
                         // SVSIM_NONE
    uint32_t stmt;       // Index of the process in the body (diagnostics,
                         // report location), SVSIM_NONE for connects
+   uint32_t name;       // Name of that process in the string table (the
+                        // name of its kernel process), or SVSIM_NONE
+   uint32_t pad;
 } svsim_cone_desc_t;
 
 typedef struct {
@@ -242,7 +250,14 @@ typedef struct _svsim_inst_ctx {
    void      *mgr;          // rt_svsim_mgr_t, for the mark exit
    const uint32_t *net_ids; // Global net of each local net (port nets
                             // share the global net of their actual)
+   void      *inst;         // Instance context of the generated code
 } svsim_inst_ctx_t;
+
+// A context the runtime allocates for generated code (x_svsim_inst_new)
+// is followed by nports intptr_t: the distance in bytes from a_base to
+// the A word of each port slot, as the island loads and stores of the
+// generated code take a base pointer and offsets
+#define SVSIM_CTX_SLOT_OFF  sizeof(svsim_inst_ctx_t)
 
 // Mark exit of the generated code: called after a store changed the A or
 // B words of local net `local` (for a memory: any element).  The runtime
@@ -252,9 +267,11 @@ typedef struct _svsim_inst_ctx {
 void x_svsim_mark(svsim_inst_ctx_t *ctx, uint32_t local);
 
 // Generated chunk functions: "<unit>.$svsim_chunk<N>", MIR parameters
-// (context pointer, int32 local, int32 mode), int32 result.  One switch
-// over the local cone index; several cones of one instance may be
-// evaluated in one call when the mode says so (batching, chunk Q1).
+// (instance context, a_base, svsim_inst_ctx_t pointer, local, mode),
+// integer result.  One switch over the local cone index; several cones
+// of one instance may be evaluated in one call when the mode says so
+// (batching, chunk Q1).  The instance init code registers them with
+// x_svsim_chunk (a closure over the instance context).
 typedef enum {
    SVSIM_MODE_EXACT  = 0,   // 4-state evaluation of a comb cone
    SVSIM_MODE_FAST   = 1,   // 2-state variant (SVSIM_CF_FAST)
@@ -298,6 +315,10 @@ uint32_t svsim_desc_add_cone(svsim_desc_builder_t *b, svsim_cone_kind_t kind,
                              uint32_t edge, uint32_t stmt);
 void svsim_desc_set_async_edge(svsim_desc_builder_t *b, uint32_t cone,
                                uint32_t edge);
+void svsim_desc_set_cone_name(svsim_desc_builder_t *b, uint32_t cone,
+                              const char *name);
+void svsim_desc_set_nchild(svsim_desc_builder_t *b, uint32_t net,
+                           uint32_t nchild);
 void svsim_desc_set_shadow_words(svsim_desc_builder_t *b, uint32_t words);
 void *svsim_desc_finish(svsim_desc_builder_t *b, size_t *size);
 

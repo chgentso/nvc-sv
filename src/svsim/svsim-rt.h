@@ -80,6 +80,11 @@ static inline bool rt_svsim_owns(const rt_signal_t *s)
 // Model (model.c)
 rt_svsim_mgr_t **rt_svsim_model_ref(rt_model_t *m);
 bool model_svsim_iteration_limit(rt_model_t *m, unsigned passes);
+tlab_t *rt_svsim_model_tlab(rt_model_t *m);
+void model_svsim_release(rt_model_t *m, rt_signal_t *s, uint32_t offset,
+                         uint32_t count);
+void model_svsim_init_event(rt_model_t *m, rt_signal_t *s, uint32_t offset,
+                            int32_t count);
 void watch_set_inline_svsim(rt_watch_t *w, bool enable);
 
 // Manager and registration (svsim-rt.c)
@@ -158,5 +163,14 @@ void x_svsim_instance(void *module, svsim_inst_ctx_t *ctx,
                       sig_shared_t **sigs, const int32_t *sig_offsets,
                       uint64_t **port_slots);
 void x_svsim_finish(void);
+
+// Registration from generated code: x_svsim_inst_new allocates the
+// context of an instance (with the port slot offsets after it), x_svsim_bind
+// gives the kernel signal of a local net and x_svsim_chunk a chunk function
+// as a closure over the instance context
+void *x_svsim_inst_new(void *module);
+void x_svsim_bind(void *ctx, uint32_t local, sig_shared_t *ss,
+                  int32_t offset);
+void x_svsim_chunk(void *ctx, uint32_t chunk, ffi_closure_t *closure);
 
 #endif  // _SVSIM_RT_H

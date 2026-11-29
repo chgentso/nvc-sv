@@ -1,9 +1,9 @@
 set -xe
 
 # --sv-engine=fast is stored in the library meta data of the elaborated
-# design and, while the engine has no cone lowering yet, every body falls
-# back to RTL islands: output must be identical to the default engine,
-# and NVC_SVSIM_STATS=1 names the reason per body
+# design.  The body here has flip-flops, which the engine does not run
+# yet, so it falls back to RTL islands: output must be identical to the
+# default engine, and NVC_SVSIM_STATS=1 names the reason per body
 
 unset NVC_SV_ENGINE NVC_ISLAND_FAST
 export NVC_RTL_ISLANDS=hier
@@ -61,7 +61,7 @@ grep -q '^end q=' d.txt
 
 # The engine comes from the library, not from the run's environment
 run fs NVC_SVSIM_STATS=1 nvc --work=wf -r eng1
-grep -q '^SVSIM: WF.ENG1_UNIT#0 islands (not implemented)$' fs.txt
+grep -q '^SVSIM: WF.ENG1_UNIT#0 islands (flip-flops)$' fs.txt
 run ds NVC_SVSIM_STATS=1 NVC_SV_ENGINE=fast nvc --work=wd -r eng1
 ! grep -q '^SVSIM:' ds.txt
 grep -v '^SVSIM' fs.txt > fs.cmp
@@ -73,7 +73,7 @@ grep -q '^SVSIM: WF.ENG1_UNIT#0 islands (run option)$' fw.txt
 
 # Elaboration and run in one command
 run g NVC_SVSIM_STATS=1 nvc --work=wg -a eng1.sv -e --sv-engine=fast eng1 -r
-grep -q '^SVSIM: WG.ENG1_UNIT#0 islands (not implemented)$' g.txt
+grep -q '^SVSIM: WG.ENG1_UNIT#0 islands (flip-flops)$' g.txt
 grep -v '^SVSIM' g.txt > g.cmp
 diff -u d.txt g.cmp
 
@@ -82,7 +82,7 @@ diff -u d.txt g.cmp
 run gw NVC_SVSIM_STATS=1 nvc --work=wgw -a eng1.sv -e --sv-engine=fast eng1 \
     -r --wave=gw.vcd --format=vcd
 grep -q '^SVSIM: WGW.ENG1_UNIT#0 islands (run option)$' gw.txt
-! grep -q '(not implemented)' gw.txt
+! grep -q '(flip-flops)' gw.txt
 grep -v '^SVSIM:' gw.txt > gw.cmp
 diff -u d.txt gw.cmp
 test -s gw.vcd

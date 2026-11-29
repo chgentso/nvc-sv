@@ -152,6 +152,7 @@ uint32_t svsim_desc_add_cone(svsim_desc_builder_t *b, svsim_cone_kind_t kind,
       .edge    = edge,
       .async_edge = SVSIM_NONE,
       .stmt    = stmt,
+      .name    = SVSIM_NONE,
    };
 
    for (uint32_t i = 0; i < nreads; i++) {
@@ -166,6 +167,20 @@ uint32_t svsim_desc_add_cone(svsim_desc_builder_t *b, svsim_cone_kind_t kind,
    APUSH(b->cones, c);
    b->nchunks = MAX(b->nchunks, chunk + 1);
    return b->cones.count - 1;
+}
+
+void svsim_desc_set_nchild(svsim_desc_builder_t *b, uint32_t net,
+                           uint32_t nchild)
+{
+   assert(net < b->nets.count);
+   b->nets.items[net].nchild = nchild;
+}
+
+void svsim_desc_set_cone_name(svsim_desc_builder_t *b, uint32_t cone,
+                              const char *name)
+{
+   assert(cone < b->cones.count);
+   b->cones.items[cone].name = svsim_desc_add_string(b, name);
 }
 
 void svsim_desc_set_async_edge(svsim_desc_builder_t *b, uint32_t cone,

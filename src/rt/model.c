@@ -5822,10 +5822,41 @@ static void model_cycle_body(rt_model_t *m)
       }
    }
 
-   if (unlikely(m->svsim != NULL)
-       && !rt_svsim_eval(m, m->svsim, SVSIM_SLOT_UPDATE)) {
-      m->force_stop = true;
-      return;
+   if (unlikely(m->svsim != NULL)) {
+      // Continuous assignments of the kernel woken by svsim outputs run
+      // before the processes too, and may change svsim inputs
+      // (and RTL islands woken by them)
+      for (unsigned pass = 0; pass < 16; pass++) {
+         if (!rt_svsim_eval(m, m->svsim, SVSIM_SLOT_UPDATE)) {
+            m->force_stop = true;
+            return;
+         }
+         if (m->reschedq.count > 0) {
+            deferq_swap(&m->next_procq, &m->reschedq);
+            deferq_run_procs(m, &m->next_procq);
+            if (unlikely(m->sva_batch.count > 0))
+               model_flush_sva_batch(m);
+         }
+         if (m->islands != NULL) {
+            rt_island_promote_deferred(m->islands);
+            if (rt_island_has_sv_dirty(m->islands)) {
+               if (!rt_island_eval_sv_dirty(m->jit, m, m->islands,
+                                            model_thread(m)->tlab)) {
+                  m->force_stop = true;
+                  return;
+               }
+               if (m->reschedq.count > 0) {
+                  deferq_swap(&m->next_procq, &m->reschedq);
+                  deferq_run_procs(m, &m->next_procq);
+                  if (unlikely(m->sva_batch.count > 0))
+                     model_flush_sva_batch(m);
+               }
+               rt_island_promote_deferred(m->islands);
+            }
+         }
+         if (!rt_svsim_has_dirty(m->svsim))
+            break;
+      }
    }
 
    if (m->shuffle)
@@ -5860,8 +5891,12 @@ static void model_cycle_body(rt_model_t *m)
    if (unlikely(m->svsim != NULL)) {
       if (!m->force_stop && !rt_svsim_eval(m, m->svsim, SVSIM_SLOT_PROCESS))
          m->force_stop = true;
+      // What svsim outputs woke (kernel processes, assignments, islands)
+      // runs in the next delta cycle
       if (rt_svsim_has_dirty(m->svsim) || heap_size(m->driving_heap) > 0
-          || heap_size(m->effective_heap) > 0)
+          || heap_size(m->effective_heap) > 0 || m->procq.count > 0
+          || m->reschedq.count > 0
+          || (m->islands != NULL && rt_island_has_dirty(m->islands)))
          m->quiet.next_is_delta = true;
    }
 
@@ -11110,6 +11145,36 @@ void watch_set_inline_svsim(rt_watch_t *w, bool enable)
 {
    if (w != NULL)
       w->inline_svsim_input = enable;
+}
+
+void model_svsim_init_event(rt_model_t *m, rt_signal_t *s, uint32_t offset,
+                            int32_t count)
+{
+   // An svsim net that takes its first value in the reset passes has an
+   // event when the simulation starts, as one driven by a continuous
+   // assignment (x_put_driver)
+   if ((s->shared.flags & SIG_F_INIT_EVENT) && m->now == 0
+       && m->iteration <= 0) {
+      const init_event_t ev = { s, offset, count };
+      APUSH(m->init_events, ev);
+   }
+}
+
+void model_svsim_release(rt_model_t *m, rt_signal_t *s, uint32_t offset,
+                         uint32_t count)
+{
+   // Releases a signal svsim owns without the island hooks: the forced
+   // bits take the value of the drivers at once, then svsim deposits its
+   // own value
+   const uint32_t island = s->shared.flags & SIG_F_ISLAND;
+   s->shared.flags &= ~SIG_F_ISLAND;
+   release_signal_now(m, s, offset, count);
+   s->shared.flags |= island;
+}
+
+tlab_t *rt_svsim_model_tlab(rt_model_t *m)
+{
+   return model_thread(m)->tlab;
 }
 
 bool model_svsim_iteration_limit(rt_model_t *m, unsigned passes)

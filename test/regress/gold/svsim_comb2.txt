@@ -1,0 +1,17 @@
+t0 n4=1 w=11 q=11 p=x hi=1 lo=0
+0 pair mid=0
+1 edge 0 n4=1 w=11 q=11 p=x hi=1 lo=0 py=0 pn=f
+2 pair mid=a
+3 edge 1 n4=0 w=2b q=2b p=0 hi=2 lo=a py=a pn=5
+4 pair mid=b
+5 edge 2 n4=1 w=3c q=3c p=0 hi=3 lo=b py=b pn=4
+7 edge 3 n4=1 w=77 q=77 p=0 hi=3 lo=b py=b pn=4
+8 pair mid=4
+9 edge 4 n4=1 w=77 q=77 p=0 hi=4 lo=4 py=4 pn=b
+11 edge 5 n4=1 w=77 q=5a p=0 hi=4 lo=4 py=4 pn=b
+12 pair mid=5
+13 edge 6 n4=1 w=77 q=5a p=0 hi=4 lo=5 py=5 pn=a
+15 edge 7 n4=1 w=77 q=5a p=0 hi=4 lo=5 py=5 pn=a
+17 edge 8 n4=1 w=46 q=00 p=0 hi=4 lo=5 py=5 pn=a
+19 edge 9 n4=1 w=46 q=46 p=1 hi=4 lo=5 py=5 pn=a
+end n4=1 w=46 q=46 p=1 hi=4 lo=5

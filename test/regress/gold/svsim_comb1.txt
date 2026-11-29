@@ -1,0 +1,25 @@
+1 alu y=xx z=x t2=xx acc=xx nx=xx dec oh=xxxx cz=xx lst=xxxx
+1 wide r=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx ps=xx dyn=x dps=xxxx sm=xxxxxxxxxxxxxxxxxx chain y=xx m=xx
+1 dec report cz=00
+1 cy changed to 05
+2 alu y=38 z=0 t2=a2 acc=05 nx=38 dec oh=0001 cz=00 lst=0001
+2 wide r=3f4a35e0ca1f60b5ef674767076747673 ps=3c dyn=0 dps=0000 sm=300369d0369d0369d0 chain y=05 m=04
+2 dec report cz=10
+2 cy changed to 1a
+3 alu y=32 z=0 t2=a2 acc=05 nx=38 dec oh=0020 cz=10 lst=0101
+3 wide r=3f4a35e0ca1f60b5ef674767076747673 ps=3c dyn=0 dps=x100 sm=300369d0369d0369d0 chain y=1a m=19
+3 dec report cz=01
+4 alu y=e5 z=0 t2=c4 acc=06 nx=98 dec oh=0008 cz=01 lst=1011
+4 wide r=3f4a35e0ca1f60b5ef674767076747673 ps=3c dyn=0 dps=xx10 sm=300369d0369d0369d0 chain y=1a m=19
+4 dec report cz=11
+4 cy changed to xx
+5 alu y=xx z=x t2=c4 acc=06 nx=98 dec oh=xxxx cz=11 lst=xxxx
+5 wide r=3f4a35e0ca1f60b5ef674767076747673 ps=3c dyn=x dps=xxxx sm=300369d0369d0369d0 chain y=xx m=xx
+6 alu y=xx z=x t2=xx acc=xx nx=xx dec oh=xxxx cz=11 lst=xxxx
+6 wide r=3f4a35e0ca1f60bXXf6747670767476X3 ps=3c dyn=x dps=xxxx sm=xxxxxxxxxxxxxxxxxx chain y=xx m=xx
+6 cy changed to 04
+7 alu y=00 z=1 t2=fe acc=0c nx=00 dec oh=8000 cz=11 lst=1111
+7 wide r=000000000000000000000000000000000 ps=ff dyn=1 dps=1111 sm=000000000000000003 chain y=04 m=03
+7 cy changed to 07
+8 alu y=80 z=0 t2=04 acc=0c nx=06 dec oh=0200 cz=11 lst=1001
+8 wide r=000000000000000000000000000000000 ps=00 dyn=0 dps=xxx0 sm=000000000000000000 chain y=07 m=06

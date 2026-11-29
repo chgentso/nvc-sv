@@ -5121,6 +5121,28 @@ static void svsim_mark(jit_func_t *func, jit_anchor_t *caller,
    args[0].integer = 0;
 }
 
+static void svsim_inst_new(jit_func_t *func, jit_anchor_t *caller,
+                           jit_scalar_t *args, tlab_t *tlab)
+{
+   args[0].pointer = x_svsim_inst_new(args[0].pointer);
+}
+
+static void svsim_bind(jit_func_t *func, jit_anchor_t *caller,
+                       jit_scalar_t *args, tlab_t *tlab)
+{
+   x_svsim_bind(args[0].pointer, (uint32_t)args[1].integer, args[2].pointer,
+                (int32_t)args[3].integer);
+   args[0].integer = 0;
+}
+
+static void svsim_chunk(jit_func_t *func, jit_anchor_t *caller,
+                        jit_scalar_t *args, tlab_t *tlab)
+{
+   x_svsim_chunk(args[0].pointer, (uint32_t)args[1].integer,
+                 args[2].pointer);
+   args[0].integer = 0;
+}
+
 static void svsim_finish(jit_func_t *func, jit_anchor_t *caller,
                          jit_scalar_t *args, tlab_t *tlab)
 {
@@ -7091,7 +7113,8 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       island_add_dom_a_i = NULL, unique_flush_i = NULL, unique_warn_i = NULL,
       unique_pending_i = NULL, island_set_reset_i = NULL,
       svsim_module_i = NULL, svsim_instance_i = NULL, svsim_finish_i = NULL,
-      svsim_mark_i = NULL;
+      svsim_mark_i = NULL, svsim_inst_new_i = NULL, svsim_bind_i = NULL,
+      svsim_chunk_i = NULL;
 
    INIT_ONCE({
          dispatch_func_i    = ident_new("__nvc_protected_dispatch_func");
@@ -7120,6 +7143,9 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
          svsim_instance_i   = ident_new("__svsim_instance");
          svsim_finish_i     = ident_new("__svsim_finish");
          svsim_mark_i       = ident_new("__svsim_mark");
+         svsim_inst_new_i   = ident_new("__svsim_inst_new");
+         svsim_bind_i       = ident_new("__svsim_bind");
+         svsim_chunk_i      = ident_new("__svsim_chunk");
 
          const bool want_intrinsics = !!opt_get_int(OPT_JIT_INTRINSICS);
 
@@ -7174,6 +7200,12 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       return svsim_finish;
    else if (name == svsim_mark_i)
       return svsim_mark;
+   else if (name == svsim_inst_new_i)
+      return svsim_inst_new;
+   else if (name == svsim_bind_i)
+      return svsim_bind;
+   else if (name == svsim_chunk_i)
+      return svsim_chunk;
    else if (name == island_set_reset_i)
       return sv_island_set_reset_comb;
    else if (name == island_bind_i)

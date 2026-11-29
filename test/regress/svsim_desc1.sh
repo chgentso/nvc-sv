@@ -2,7 +2,7 @@ set -xe
 
 # Cone extraction and module descriptors of --sv-engine=fast: the dump of
 # NVC_SVSIM_STATS=2 is compared with a golden file, and the simulation
-# output is the same as with the default engine (the cones do not run yet)
+# output is the same as with the default engine
 
 unset NVC_SV_ENGINE NVC_ISLAND_FAST NVC_SVSIM_MERGE
 export NVC_RTL_ISLANDS=hier

@@ -44,7 +44,9 @@ typedef enum {
    SVSIM_FB_INTERFACE,      // Interface body
    SVSIM_FB_NO_CONES,       // No process can be a cone
    SVSIM_FB_COMB_CYCLE,     // Combinational cycle inside the body
-   SVSIM_FB_LAST = SVSIM_FB_COMB_CYCLE
+   SVSIM_FB_FLIPFLOP,       // Flip-flop cones (chunk L3)
+   SVSIM_FB_MEMORY,         // Unpacked array nets (chunk L3)
+   SVSIM_FB_LAST = SVSIM_FB_MEMORY
 } svsim_fallback_t;
 
 // Why one process of an svsim body is not a cone (it runs in the kernel)
@@ -54,7 +56,8 @@ typedef enum {
    SVSIM_EJ_GENERATE,       // From a generate scope (chunk L5)
    SVSIM_EJ_LOWERING,       // Not supported by the island storage lowering
    SVSIM_EJ_SHARED_WRITE,   // Writes a net another process drives
-   SVSIM_EJ_LAST = SVSIM_EJ_SHARED_WRITE
+   SVSIM_EJ_FORCED,         // Writes a net that is forced or released
+   SVSIM_EJ_LAST = SVSIM_EJ_FORCED
 } svsim_eject_t;
 
 typedef struct _svsim_model svsim_model_t;
