@@ -55,7 +55,8 @@ typedef enum {
    SVSIM_EJ_LOWERING,       // Not supported by the island storage lowering
    SVSIM_EJ_SHARED_WRITE,   // Writes a net another process drives
    SVSIM_EJ_FORCED,         // Writes a net that is forced or released
-   SVSIM_EJ_LAST = SVSIM_EJ_FORCED
+   SVSIM_EJ_GLITCH,         // Overwritten NBA with a kernel reader
+   SVSIM_EJ_LAST = SVSIM_EJ_GLITCH
 } svsim_eject_t;
 
 typedef struct _svsim_model svsim_model_t;

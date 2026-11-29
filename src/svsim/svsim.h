@@ -279,6 +279,13 @@ void x_svsim_mark(svsim_inst_ctx_t *ctx, uint32_t local);
 // commit).  Elements out of range are ignored.
 void x_svsim_touch(svsim_inst_ctx_t *ctx, uint32_t local, int64_t elem);
 
+// Called by a sample when a non-blocking assignment to register `local`,
+// which the sample may assign more than once, left a next value that
+// differs from the state: the commit marks the register even if its final
+// next value equals the state (each update that changes a variable is an
+// event)
+void x_svsim_glitch(svsim_inst_ctx_t *ctx, uint32_t local);
+
 // Generated chunk functions: "<unit>.$svsim_chunk<N>", MIR parameters
 // (instance context, a_base, svsim_inst_ctx_t pointer, local, mode),
 // integer result.  One switch over the local cone index; several cones

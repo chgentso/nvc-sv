@@ -132,6 +132,8 @@ struct _svsim_model {
    uint32_t           *sig_word;   // [isl->nsigs] word in the block
    A(sobs_t)           obs;        // Observer nets (SVSIM_NET_OBSERVER)
    hash_t             *obs_map;    // Declaration -> obs index + 1
+   bool               *sig_multi;  // [isl->nsigs] NBA-assigned more than
+                                   // once in a sample (see nba_multi)
 };
 
 static bool svsim_run_fallback = false;
@@ -173,6 +175,7 @@ static const char *svsim_eject_str(svsim_eject_t why)
 {
    static const char *map[] = {
       "none", "island", "generate", "lowering", "shared_write", "forced",
+      "glitch",
    };
    assert(why <= SVSIM_EJ_LAST);
    return map[why];
@@ -258,6 +261,7 @@ static void svsim_model_free(svsim_model_t *m)
    free(m->sig_word);
    free(m->proc_cone);
    free(m->proc_ej);
+   free(m->sig_multi);
    free(m->order);
    vlog_island_plan_free(m->plan);
    free(m);
@@ -265,6 +269,78 @@ static void svsim_model_free(svsim_model_t *m)
 
 ////////////////////////////////////////////////////////////////////////////
 // Process eligibility
+
+typedef struct {
+   hash_t *count;   // Target declaration -> non-blocking assignments
+   bool    loop;    // The body has a loop
+} nba_count_t;
+
+static vlog_node_t nba_base_decl(vlog_node_t t)
+{
+   while (vlog_kind(t) == V_BIT_SELECT || vlog_kind(t) == V_PART_SELECT
+          || vlog_kind(t) == V_MEMBER_REF)
+      t = vlog_value(t);
+   return vlog_kind(t) == V_REF && vlog_has_ref(t) ? vlog_ref(t) : NULL;
+}
+
+static void nba_count_cb(vlog_node_t v, void *arg)
+{
+   nba_count_t *nc = arg;
+   switch (vlog_kind(v)) {
+   case V_FOREVER:
+   case V_REPEAT:
+   case V_WHILE:
+   case V_DO_WHILE:
+   case V_FOR_LOOP:
+   case V_FOREACH:
+      nc->loop = true;
+      return;
+   case V_NBASSIGN:
+      break;
+   default:
+      return;
+   }
+
+   vlog_node_t t = vlog_target(v);
+   const int n = vlog_kind(t) == V_CONCAT ? vlog_params(t) : 1;
+   for (int i = 0; i < n; i++) {
+      vlog_node_t d =
+         nba_base_decl(vlog_kind(t) == V_CONCAT ? vlog_param(t, i) : t);
+      if (d == NULL)
+         continue;
+      if (vlog_kind(d) == V_PORT_DECL && vlog_has_ref(d))
+         d = vlog_ref(d);
+      uintptr_t c = (uintptr_t)hash_get(nc->count, d);
+      hash_put(nc->count, d, (void *)(c + 1));
+   }
+}
+
+// The registers a flip-flop process may assign more than once in one
+// sample (two non-blocking assignments, or one in a loop): each update
+// that changes the value is an event even when a later one restores it,
+// so the sample tells the runtime (vlog_svsim_glitch); with a kernel
+// always @(...) reader of such a register (SVSIM_NET_GLITCH) the process
+// stays in the kernel, which publishes each update
+static bool nba_multi(svsim_model_t *m, const island_proc_t *ip)
+{
+   const vlog_island_t *isl = m->isl;
+   nba_count_t nc = { .count = hash_new(16) };
+   vlog_visit(ip->stmt, nba_count_cb, &nc);
+
+   bool kernel_reader = false;
+   for (uint32_t j = 0; j < ip->nwrites; j++) {
+      const island_sig_t *s = &(isl->sigs[ip->writes[j]]);
+      vlog_node_t d = s->decl;
+      const uintptr_t c = (uintptr_t)hash_get(nc.count, d);
+      if (c > 1 || (c > 0 && nc.loop)) {
+         m->sig_multi[ip->writes[j]] = true;
+         kernel_reader |= s->glitch_off != 0;
+      }
+   }
+
+   hash_free(nc.count);
+   return kernel_reader;
+}
 
 static void eject_proc(svsim_model_t *m, uint32_t p, svsim_eject_t why)
 {
@@ -294,6 +370,8 @@ static void classify_procs(svsim_model_t *m, mir_unit_t *inst_mu)
       else if (!vlog_island_proc_lowerable(isl, ip, sig_map, inst_mu)
                || !vlog_svsim_stmt_ok(ip->stmt))
          eject_proc(m, p, SVSIM_EJ_LOWERING);
+      else if (ip->kind == IPROC_FF && nba_multi(m, ip))
+         eject_proc(m, p, SVSIM_EJ_GLITCH);
    }
 
    hash_free(sig_map);
@@ -1440,6 +1518,7 @@ static svsim_model_t *svsim_model_build(vlog_node_t body, ident_t qual,
    m->plan = plan;
    m->isl = plan->islands[0];
    m->proc_ej = xcalloc_array(MAX(1u, m->isl->nprocs), sizeof(svsim_eject_t));
+   m->sig_multi = xcalloc_array(MAX(1u, m->isl->nsigs), sizeof(bool));
 
    classify_procs(m, inst_mu);
    build_nets(m);
@@ -1657,6 +1736,7 @@ void vlog_svsim_emit_funcs(vlog_svsim_ctx_t *ctx, mir_context_t *mc,
          .sig_net    = m->sig_net,
          .sig_slot   = m->sig_slot,
          .sig_word   = m->sig_word,
+         .sig_multi  = m->sig_multi,
          .plane_off  = offsetof(svsim_inst_ctx_t, plane_delta),
          .next_off   = offsetof(svsim_inst_ctx_t, next_delta),
          .slot_off   = SVSIM_CTX_SLOT_OFF,

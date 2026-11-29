@@ -71,6 +71,7 @@
                                         // values (A', B')
 #define SVSIM_NET_TOUCHALL (1u << 28)   // Memory in touch_all
 #define SVSIM_NET_KOBS     (1u << 29)   // Kernel processes wait on it
+#define SVSIM_NET_GLITCHQ  (1u << 30)   // In the glitch list
 #define SVSIM_NET_SLOW     (SVSIM_NET_PUB | SVSIM_NET_GLITCH | SVSIM_NET_EDGES \
                             | SVSIM_NET_FORCED)
 
@@ -233,6 +234,7 @@ struct _rt_svsim_mgr {
    u32_list_t      commits;
    A(svsim_touch_t) touch;       // Memory elements to commit
    u32_list_t      touch_all;    // Memories to commit as a whole
+   u32_list_t      glitches;     // Registers updated and restored
    u32_list_t      pubq;
    uint32_t        pass_limit;
 
@@ -641,6 +643,17 @@ static void svsim_mark_elem(rt_svsim_mgr_t *mgr, uint32_t g, uint32_t elem)
    (*mgr->ops->publish_elem)(mgr->ops_arg, mgr, g, elem);
 }
 
+void x_svsim_glitch(svsim_inst_ctx_t *ctx, uint32_t local)
+{
+   rt_svsim_mgr_t *mgr = ctx->mgr;
+   const uint32_t g = ctx->net_ids[local];
+   svsim_hot_t *h = &(mgr->hot[g]);
+   if (!(h->flags & SVSIM_NET_GLITCHQ)) {
+      h->flags |= SVSIM_NET_GLITCHQ;
+      APUSH(mgr->glitches, g);
+   }
+}
+
 // Copies words [off, off + count) of memory g from its next values; true
 // if any changed
 static bool svsim_commit_words(rt_svsim_mgr_t *mgr, uint32_t g, size_t off,
@@ -948,6 +961,15 @@ static bool svsim_commit_inner(rt_model_t *m, rt_svsim_mgr_t *mgr,
    mgr->commits.count = 0;
 
    svsim_commit_touched(mgr);
+
+   // A register an earlier update of this step changed: its readers wake
+   // even if the last update restored the value
+   for (unsigned i = 0; i < mgr->glitches.count; i++) {
+      const uint32_t g = mgr->glitches.items[i];
+      mgr->hot[g].flags &= ~SVSIM_NET_GLITCHQ;
+      svsim_mark(mgr, g);
+   }
+   mgr->glitches.count = 0;
 
    if (!svsim_settle_l0(mgr))
       return false;
@@ -1416,6 +1438,7 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
    free(mgr->shadow);
    ACLEAR(mgr->touch);
    ACLEAR(mgr->touch_all);
+   ACLEAR(mgr->glitches);
    free(mgr->hot);
    free(mgr->nets);
    free(mgr->fan);

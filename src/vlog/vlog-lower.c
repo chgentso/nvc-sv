@@ -5082,6 +5082,72 @@ static void vlog_island_glitch_store(vlog_gen_t *g, const vlog_select_t *lval,
 static void vlog_island_arm_after_store(vlog_gen_t *g, uint32_t a_off,
                                         uint32_t stride);
 
+// Plane offsets of non-memory net SIG of an svsim chunk: A, B (or -1 for a
+// 2-state net) and their next values
+static mir_type_t vlog_svsim_net_offs(vlog_gen_t *g, uint32_t sig,
+                                      mir_value_t offs[4])
+{
+   const vlog_svsim_chunk_t *ch = g->svsim;
+   const island_sig_t *s = &(ch->isl->sigs[sig]);
+   mir_unit_t *mu = g->mu;
+   mir_type_t t_offset = mir_offset_type(mu);
+
+   mir_value_t a_off = mir_const(mu, t_offset, vlog_svsim_const_off(g, s));
+   if (ch->sig_slot[sig] >= 0) {
+      assert(!mir_is_null(g->svsim_base[sig]));
+      a_off = mir_build_add(mu, t_offset, g->svsim_base[sig], a_off);
+   }
+   mir_value_t b_off = s->two_state ? mir_const(mu, t_offset, -1)
+      : mir_build_add(mu, t_offset, a_off, g->svsim_plane);
+   offs[0] = a_off;
+   offs[1] = b_off;
+   offs[2] = mir_build_add(mu, t_offset, a_off, g->svsim_next);
+   offs[3] = s->two_state ? b_off
+      : mir_build_add(mu, t_offset, b_off, g->svsim_next);
+
+   return s->two_state ? mir_vec2_type(mu, s->width, false)
+      : mir_vec4_type(mu, s->width, false);
+}
+
+// After a non-blocking assignment to a register assigned more than once
+// in a sample: if its next value now differs from the state, the update
+// is an event even if a later one restores the value (vlog_svsim_chunk_t
+// sig_multi)
+static void vlog_svsim_glitch(vlog_gen_t *g, uint32_t sig)
+{
+   mir_unit_t *mu = g->mu;
+   mir_type_t t_offset = mir_offset_type(mu);
+   mir_value_t offs[4];
+   mir_type_t type = vlog_svsim_net_offs(g, sig, offs);
+   const bool is4 = mir_get_class(mu, type) == MIR_TYPE_VEC4;
+   mir_value_t zero = mir_const(mu, t_offset, 0);
+
+   mir_value_t next = mir_build_island_load(mu, type, g->island_state,
+                                            offs[2], offs[3], zero);
+   mir_value_t cur = mir_build_island_load(mu, type, g->island_state,
+                                           offs[0], offs[1], zero);
+   mir_value_t neq = mir_build_test(
+      mu, mir_build_binary(mu, is4 ? MIR_VEC_CASE_NEQ : MIR_VEC_LOG_NEQ,
+                           type, cur, next));
+
+   mir_block_t call_bb = mir_add_block(mu);
+   mir_block_t cont_bb = mir_add_block(mu);
+   mir_build_cond(mu, neq, call_bb, cont_bb);
+
+   mir_set_cursor(mu, call_bb, MIR_APPEND);
+   mir_value_t args[] = {
+      g->svsim_ctx,
+      mir_const(mu, t_offset, g->svsim->sig_net[sig]),
+   };
+   mir_value_t res = mir_build_fcall(mu, ident_new("__svsim_glitch"),
+                                     t_offset, MIR_NULL_STAMP, args,
+                                     ARRAY_LEN(args));
+   mir_build_consume(mu, res);
+   mir_build_jump(mu, cont_bb);
+
+   mir_set_cursor(mu, cont_bb, MIR_APPEND);
+}
+
 static void vlog_svsim_touch(vlog_gen_t *g, const vlog_select_t *lval)
 {
    mir_unit_t *mu = g->mu;
@@ -5110,8 +5176,11 @@ static void vlog_island_store_part(vlog_gen_t *g, const vlog_select_t *lval,
       g->svsim_to_next = stride != 0;
       vlog_island_store_part_raw(g, lval, part, 0);
       g->svsim_to_next = false;
+      const uint32_t sig = lval->island_sig_plus1 - 1;
       if (stride != 0 && lval->island_nelems > 1)
          vlog_svsim_touch(g, lval);
+      else if (stride != 0 && g->svsim->sig_multi[sig])
+         vlog_svsim_glitch(g, sig);
       g->svsim_store_net = UINT32_MAX;
       return;
    }
@@ -42640,19 +42709,10 @@ static void vlog_svsim_commit_net(vlog_gen_t *g, uint32_t sig)
 
    mir_unit_t *mu = g->mu;
    mir_type_t t_offset = mir_offset_type(mu);
-   mir_type_t type = s->two_state ? mir_vec2_type(mu, s->width, false)
-      : mir_vec4_type(mu, s->width, false);
-
-   mir_value_t a_off = mir_const(mu, t_offset, vlog_svsim_const_off(g, s));
-   if (ch->sig_slot[sig] >= 0) {
-      assert(!mir_is_null(g->svsim_base[sig]));
-      a_off = mir_build_add(mu, t_offset, g->svsim_base[sig], a_off);
-   }
-   mir_value_t b_off = s->two_state ? mir_const(mu, t_offset, -1)
-      : mir_build_add(mu, t_offset, a_off, g->svsim_plane);
-   mir_value_t na_off = mir_build_add(mu, t_offset, a_off, g->svsim_next);
-   mir_value_t nb_off = s->two_state ? b_off
-      : mir_build_add(mu, t_offset, b_off, g->svsim_next);
+   mir_value_t offs[4];
+   mir_type_t type = vlog_svsim_net_offs(g, sig, offs);
+   mir_value_t a_off = offs[0], b_off = offs[1];
+   mir_value_t na_off = offs[2], nb_off = offs[3];
    mir_value_t zero = mir_const(mu, t_offset, 0);
 
    mir_value_t next = mir_build_island_load(mu, type, g->island_state,
