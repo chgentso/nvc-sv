@@ -3572,3 +3572,4 @@ vlog_wide_inline2 verilog,gold
 vlog_wide_inline3 verilog,gold
 vlog_wide_inline4 verilog,gold
 vlog_wide_inline5 verilog,gold
+vlog_island_wide2     shell

@@ -84,6 +84,7 @@ typedef struct {
    frame_layout_t *frame;
    uint8_t        *uses;        // Uses of each node as an argument (max 2)
    uint32_t       *def_block;   // Block of each node
+   unsigned        cur_op;      // Index in its block of the node being made
 } jit_irgen_t;
 
 static bool irgen_temp_in_state(jit_irgen_t *g, mir_value_t var);
@@ -5132,6 +5133,61 @@ static void irgen_island_addrs(jit_irgen_t *g, jit_value_t state,
    }
 }
 
+// The only use of the vector loaded by N is a part-select or a comparison
+// later in its block with nothing that could write the state between them,
+// so the vector need not be a copy of the state it was loaded from
+static bool irgen_load_by_ref(jit_irgen_t *g, mir_value_t n)
+{
+   const int nops = mir_count_nodes(g->mu, g->curblock);
+   for (int j = g->cur_op + 1; j < nops; j++) {
+      mir_value_t m = mir_get_node(g->mu, g->curblock, j);
+      const mir_op_t op = mir_get_op(g->mu, m);
+
+      bool uses = false;
+      const int nargs = mir_count_args(g->mu, m);
+      for (int k = 0; k < nargs; k++) {
+         mir_value_t a = mir_get_arg(g->mu, m, k);
+         uses |= a.tag == MIR_TAG_NODE && a.id == n.id;
+      }
+
+      if (uses) {
+         switch (op) {
+         case MIR_OP_EXTRACT:
+            return mir_get_arg(g->mu, m, 0).id == n.id;
+         case MIR_OP_BINARY:
+            switch ((mir_vec_op_t)irgen_get_enum(g, m, 0)) {
+            case MIR_VEC_CASE_EQ:
+            case MIR_VEC_CASE_NEQ:
+            case MIR_VEC_LOG_EQ:
+            case MIR_VEC_LOG_NEQ:
+            case MIR_VEC_LT:
+            case MIR_VEC_LEQ:
+            case MIR_VEC_GT:
+            case MIR_VEC_GEQ:
+               return true;
+            default:
+               return false;
+            }
+         default:
+            return false;
+         }
+      }
+
+      switch (op) {
+      case MIR_OP_ISLAND_LOAD:
+      case MIR_OP_CONST:
+      case MIR_OP_CONST_VEC:
+      case MIR_OP_ADD:
+      case MIR_OP_COMMENT:
+         break;
+      default:
+         return false;
+      }
+   }
+
+   return false;
+}
+
 static void irgen_op_island_load(jit_irgen_t *g, mir_value_t n)
 {
    jit_value_t state = irgen_get_arg(g, n, 0);
@@ -5162,6 +5218,16 @@ static void irgen_op_island_load(jit_irgen_t *g, mir_value_t n)
          else
             j_mov(g, bbits, jit_value_from_int64(0));
       }
+      return;
+   }
+
+   if (g->uses[n.id] == 1 && (b_off >= 0 || !res_is4)
+       && irgen_load_by_ref(g, n)) {
+      // Only a part-select or comparison that follows reads the vector: no
+      // copy
+      irgen_lea(g, abits, a_addr);
+      if (res_is4)
+         irgen_lea(g, bbits, b_addr);
       return;
    }
 
@@ -6798,6 +6864,7 @@ static void irgen_block(jit_irgen_t *g, mir_block_t block)
    const int nops = mir_count_nodes(g->mu, block);
    for (int i = 0; i < nops; i++, g->next_temp = 0) {
       mir_value_t n = mir_get_node(g->mu, block, i);
+      g->cur_op = i;
 
       const mir_op_t op = mir_get_op(g->mu, n);
       if (op == MIR_OP_COMMENT || op == MIR_OP_CONSUME)
