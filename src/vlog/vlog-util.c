@@ -3149,3 +3149,49 @@ bool vlog_nettype_is_flat(vlog_node_t type)
 
    return ndecls > 0 && (nreal == 0 || nint == 0);
 }
+
+typedef struct {
+   unsigned  found;
+   unsigned  in_call;
+   hset_t   *seen_funcs;
+} vlog_unique_scan_t;
+
+static void vlog_unique_scan_cb(vlog_node_t v, void *ctx)
+{
+   vlog_unique_scan_t *sc = ctx;
+   if (sc->found & VLOG_UNIQ_CALLED)
+      return;
+
+   switch (vlog_kind(v)) {
+   case V_IF:
+   case V_CASE:
+      if (vlog_flags(v) & (VLOG_F_UNIQUE | VLOG_F_UNIQUE0 | VLOG_F_PRIORITY))
+         sc->found |= sc->in_call ? VLOG_UNIQ_CALLED : VLOG_UNIQ_DIRECT;
+      break;
+   case V_USER_FCALL:
+   case V_USER_TCALL:
+      if (vlog_has_ref(v)) {
+         vlog_node_t decl = vlog_ref(v);
+         if (sc->seen_funcs == NULL)
+            sc->seen_funcs = hset_new(8);
+         if (!hset_contains(sc->seen_funcs, decl)) {
+            hset_insert(sc->seen_funcs, decl);
+            sc->in_call++;
+            vlog_visit(decl, vlog_unique_scan_cb, sc);
+            sc->in_call--;
+         }
+      }
+      break;
+   default:
+      break;
+   }
+}
+
+unsigned vlog_stmt_unique_kind(vlog_node_t v)
+{
+   vlog_unique_scan_t sc = {};
+   vlog_visit(v, vlog_unique_scan_cb, &sc);
+   if (sc.seen_funcs != NULL)
+      hset_free(sc.seen_funcs);
+   return sc.found;
+}
