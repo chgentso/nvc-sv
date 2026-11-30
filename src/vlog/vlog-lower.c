@@ -1831,11 +1831,19 @@ static vlog_select_t vlog_lower_param_value(vlog_gen_t *g, vlog_node_t decl)
       return result;
    }
 
-   mir_value_t cast = vlog_lower_cast(g, ti->type, value);
+   mir_type_t target = ti->type;
+   if (g->two_state && mir_is_vector(g->mu, value)
+       && mir_get_class(g->mu, mir_get_type(g->mu, value)) == MIR_TYPE_VEC4
+       && mir_is_vector_type(g->mu, target)
+       && mir_get_class(g->mu, target) == MIR_TYPE_VEC2
+       && !vlog_is_two_state(dt))
+      target = mir_vec4_type(g->mu, ti->size, mir_get_signed(g->mu, target));
+
+   mir_value_t cast = vlog_lower_cast(g, target, value);
 
    vlog_select_t result = {
       .obj        = cast,
-      .type       = ti->type,
+      .type       = target,
       .dst_offset = zero,
       .count      = mir_const(g->mu, t_offset, ti->size),
       .src_offset = zero,
@@ -43528,7 +43536,7 @@ mir_unit_t *vlog_lower_thunk(mir_context_t *mc, ident_t parent, vlog_node_t v)
 
    vlog_gen_t g = {
       .mu        = mu,
-      .two_state = opt_get_int(OPT_TWO_STATE) == TWO_STATE_ALL,
+      .two_state = parent != NULL && opt_get_int(OPT_TWO_STATE) == TWO_STATE_ALL,
    };
 
    gen_stack_t gs = {};
