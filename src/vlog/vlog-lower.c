@@ -191,9 +191,11 @@ typedef struct {
    const vlog_svsim_chunk_t *svsim;      // Lowering an svsim chunk
    mir_value_t    svsim_ctx;             // svsim_inst_ctx_t
    mir_value_t    svsim_plane;           // Bytes from plane A to plane B
-   mir_value_t    svsim_next;            // Bytes from plane A to plane A'
+   mir_value_t    svsim_next;            // Bytes from local A to A'
+   mir_value_t    svsim_ff_plane;        // Bytes from A' to B' (FFW scalars)
    mir_value_t    svsim_mems;            // svsim_mem_slot_t * array
    mir_value_t   *svsim_base;            // [isl->nsigs] port slot offset
+   mir_value_t   *svsim_next_base;       // [isl->nsigs] port A' slot offset
    mir_value_t   *svsim_mem_base;        // [isl->nsigs] PackedMem base ptr
    mir_value_t   *svsim_mem_b;           // [isl->nsigs] PackedMem A -> B
    mir_value_t   *svsim_mem_next;        // [isl->nsigs] PackedMem A -> A'
@@ -4746,6 +4748,20 @@ static mir_value_t vlog_island_plane_off(vlog_gen_t *g,
 
    mir_value_t off = mir_const(g->mu, t_offset,
                                (int64_t)sel->island_a_off + extra);
+   if (g->svsim_to_next) {
+      if (g->svsim->sig_slot[sig] >= 0) {
+         if (mir_is_null(g->svsim_next_base[sig]))
+            fatal_trace("svsim port net %s next slot is not loaded",
+                        istr(g->svsim->isl->sigs[sig].name));
+         off = mir_build_add(g->mu, t_offset, g->svsim_next_base[sig], off);
+      }
+      else
+         off = mir_build_add(g->mu, t_offset, off, g->svsim_next);
+      if (b)
+         off = mir_build_add(g->mu, t_offset, off, g->svsim_ff_plane);
+      return off;
+   }
+
    if (g->svsim->sig_slot[sig] >= 0) {
       if (mir_is_null(g->svsim_base[sig]))
          fatal_trace("svsim port net %s is not in the read or write set of "
@@ -4754,8 +4770,6 @@ static mir_value_t vlog_island_plane_off(vlog_gen_t *g,
    }
    if (b)
       off = mir_build_add(g->mu, t_offset, off, g->svsim_plane);
-   if (g->svsim_to_next)
-      off = mir_build_add(g->mu, t_offset, off, g->svsim_next);
    return off;
 }
 
@@ -5363,9 +5377,9 @@ static void vlog_island_arm_after_store(vlog_gen_t *g, uint32_t a_off,
                                         uint32_t stride);
 
 // Plane offsets of non-memory net SIG of an svsim chunk: A, B (or -1 for a
-// 2-state net) and their next values
+// 2-state net), and when need_next is true their next values A', B'
 static mir_type_t vlog_svsim_net_offs(vlog_gen_t *g, uint32_t sig,
-                                      mir_value_t offs[4])
+                                      bool need_next, mir_value_t offs[4])
 {
    const vlog_svsim_chunk_t *ch = g->svsim;
    const island_sig_t *s = &(ch->isl->sigs[sig]);
@@ -5381,9 +5395,20 @@ static mir_type_t vlog_svsim_net_offs(vlog_gen_t *g, uint32_t sig,
       : mir_build_add(mu, t_offset, a_off, g->svsim_plane);
    offs[0] = a_off;
    offs[1] = b_off;
-   offs[2] = mir_build_add(mu, t_offset, a_off, g->svsim_next);
-   offs[3] = s->two_state ? b_off
-      : mir_build_add(mu, t_offset, b_off, g->svsim_next);
+   if (need_next) {
+      mir_value_t na_off;
+      if (ch->sig_slot[sig] >= 0) {
+         assert(!mir_is_null(g->svsim_next_base[sig]));
+         na_off = g->svsim_next_base[sig];
+      }
+      else
+         na_off = mir_build_add(mu, t_offset, a_off, g->svsim_next);
+      offs[2] = na_off;
+      offs[3] = s->two_state ? b_off
+         : mir_build_add(mu, t_offset, na_off, g->svsim_ff_plane);
+   }
+   else
+      offs[2] = offs[3] = MIR_NULL_VALUE;
 
    return s->two_state ? mir_vec2_type(mu, s->width, false)
       : mir_vec4_type(mu, s->width, false);
@@ -5398,7 +5423,7 @@ static void vlog_svsim_glitch(vlog_gen_t *g, uint32_t sig)
    mir_unit_t *mu = g->mu;
    mir_type_t t_offset = mir_offset_type(mu);
    mir_value_t offs[4];
-   mir_type_t type = vlog_svsim_net_offs(g, sig, offs);
+   mir_type_t type = vlog_svsim_net_offs(g, sig, true, offs);
    const bool is4 = mir_get_class(mu, type) == MIR_TYPE_VEC4;
    mir_value_t zero = mir_const(mu, t_offset, 0);
 
@@ -43507,7 +43532,7 @@ static void vlog_svsim_commit_net(vlog_gen_t *g, uint32_t sig)
    mir_unit_t *mu = g->mu;
    mir_type_t t_offset = mir_offset_type(mu);
    mir_value_t offs[4];
-   mir_type_t type = vlog_svsim_net_offs(g, sig, offs);
+   mir_type_t type = vlog_svsim_net_offs(g, sig, true, offs);
    mir_value_t a_off = offs[0], b_off = offs[1];
    mir_value_t na_off = offs[2], nb_off = offs[3];
    mir_value_t zero = mir_const(mu, t_offset, 0);
@@ -43538,21 +43563,24 @@ static void vlog_svsim_commit_net(vlog_gen_t *g, uint32_t sig)
    mir_set_cursor(mu, cont_bb, MIR_APPEND);
 }
 
-static void vlog_svsim_load_slot(vlog_gen_t *g, uint32_t sig)
+static void vlog_svsim_load_slot(vlog_gen_t *g, uint32_t sig, bool next)
 {
    const vlog_svsim_chunk_t *ch = g->svsim;
-   if (ch->sig_slot[sig] < 0 || !mir_is_null(g->svsim_base[sig]))
+   mir_value_t *cache = next ? &(g->svsim_next_base[sig])
+                             : &(g->svsim_base[sig]);
+   if (ch->sig_slot[sig] < 0 || !mir_is_null(*cache))
       return;
 
    mir_unit_t *mu = g->mu;
    mir_type_t t_offset = mir_offset_type(mu);
    mir_type_t t_vec64 = mir_vec2_type(mu, 64, false);
+   const uint32_t table_off = next ? ch->next_slot_off : ch->slot_off;
    mir_value_t off = mir_const(mu, t_offset,
-                               ch->slot_off + 8u * ch->sig_slot[sig]);
+                               table_off + 8u * ch->sig_slot[sig]);
    mir_value_t word = mir_build_island_load(mu, t_vec64, g->svsim_ctx, off,
                                             mir_const(mu, t_offset, -1),
                                             mir_const(mu, t_offset, 0));
-   g->svsim_base[sig] = mir_build_cast(mu, t_offset, word);
+   *cache = mir_build_cast(mu, t_offset, word);
 }
 
 static void vlog_svsim_load_mem(vlog_gen_t *g, uint32_t sig)
@@ -43608,7 +43636,7 @@ static void vlog_svsim_fast_entry(vlog_gen_t *g, uint32_t cone)
          if (s->two_state)
             continue;
          mir_value_t offs[4];
-         vlog_svsim_net_offs(g, sig, offs);
+         vlog_svsim_net_offs(g, sig, false, offs);
          mir_value_t bits = mir_build_island_load(
             mu, mir_vec2_type(mu, s->width, false), g->island_state, offs[1],
             no_b, zero);
@@ -43626,7 +43654,7 @@ static void vlog_svsim_fast_entry(vlog_gen_t *g, uint32_t cone)
       const uint32_t sig = ch->restore[k];
       assert(isl->sigs[sig].nelems == 1);
       mir_value_t offs[4];
-      mir_type_t type = vlog_svsim_net_offs(g, sig, offs);
+      mir_type_t type = vlog_svsim_net_offs(g, sig, false, offs);
       g->svsim_restore = xrealloc_array(g->svsim_restore,
                                         g->svsim_nrestore + 1,
                                         sizeof(*g->svsim_restore));
@@ -43709,6 +43737,8 @@ void vlog_lower_svsim_chunk(mir_context_t *mc, vlog_node_t body, ident_t qual,
 
    mir_value_t *base LOCAL =
       xmalloc_array(MAX(1u, isl->nsigs), sizeof(mir_value_t));
+   mir_value_t *next_base LOCAL =
+      xmalloc_array(MAX(1u, isl->nsigs), sizeof(mir_value_t));
    mir_value_t *mem_base LOCAL =
       xmalloc_array(MAX(1u, isl->nsigs), sizeof(mir_value_t));
    mir_value_t *mem_b LOCAL =
@@ -43728,6 +43758,7 @@ void vlog_lower_svsim_chunk(mir_context_t *mc, vlog_node_t body, ident_t qual,
       .svsim           = ch,
       .svsim_ctx       = svctx,
       .svsim_base      = base,
+      .svsim_next_base = next_base,
       .svsim_mem_base  = mem_base,
       .svsim_mem_b     = mem_b,
       .svsim_mem_next  = mem_next,
@@ -43747,6 +43778,12 @@ void vlog_lower_svsim_chunk(mir_context_t *mc, vlog_node_t body, ident_t qual,
       mu, t_offset,
       mir_build_island_load(mu, t_vec64, svctx,
                             mir_const(mu, t_offset, ch->next_off),
+                            mir_const(mu, t_offset, -1),
+                            mir_const(mu, t_offset, 0)));
+   g.svsim_ff_plane = mir_build_cast(
+      mu, t_offset,
+      mir_build_island_load(mu, t_vec64, svctx,
+                            mir_const(mu, t_offset, ch->ff_plane_off),
                             mir_const(mu, t_offset, -1),
                             mir_const(mu, t_offset, 0)));
    if (has_mem)
@@ -43784,6 +43821,7 @@ void vlog_lower_svsim_chunk(mir_context_t *mc, vlog_node_t body, ident_t qual,
       // every use is dominated
       for (uint32_t s = 0; s < isl->nsigs; s++) {
          base[s] = MIR_NULL_VALUE;
+         next_base[s] = MIR_NULL_VALUE;
          mem_base[s] = MIR_NULL_VALUE;
          mem_b[s] = MIR_NULL_VALUE;
          mem_next[s] = MIR_NULL_VALUE;
@@ -43791,11 +43829,13 @@ void vlog_lower_svsim_chunk(mir_context_t *mc, vlog_node_t body, ident_t qual,
       for (uint32_t k = ch->cone_first[i]; k < ch->cone_first[i + 1]; k++) {
          const island_proc_t *ip = &(isl->procs[ch->procs[k]]);
          for (uint32_t j = 0; j < ip->nreads; j++) {
-            vlog_svsim_load_slot(&g, ip->reads[j]);
+            vlog_svsim_load_slot(&g, ip->reads[j], false);
             vlog_svsim_load_mem(&g, ip->reads[j]);
          }
          for (uint32_t j = 0; j < ip->nwrites; j++) {
-            vlog_svsim_load_slot(&g, ip->writes[j]);
+            vlog_svsim_load_slot(&g, ip->writes[j], false);
+            if (ip->kind == IPROC_FF)
+               vlog_svsim_load_slot(&g, ip->writes[j], true);
             vlog_svsim_load_mem(&g, ip->writes[j]);
          }
       }

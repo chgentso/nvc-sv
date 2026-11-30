@@ -197,6 +197,16 @@ START_TEST(test_desc_reject)
    ck_assert_str_eq(why, "memory net without SVSIM_NET_MEM");
    n[3].nelems = 1;
 
+   h->ff_words = h->block_words + 1;
+   ck_assert(!svsim_desc_parse(blob, size, &d, &why));
+   ck_assert_str_eq(why, "ff_words exceeds block_words");
+   h->ff_words = 0;
+
+   n[5].flags |= SVSIM_NET_FFW;
+   ck_assert(!svsim_desc_parse(blob, size, &d, &why));
+   ck_assert_str_eq(why, "FF-written net outside ff_words");
+   n[5].flags &= ~SVSIM_NET_FFW;
+
    ck_assert(svsim_desc_parse(blob, size, &d, &why));
    free(blob);
 }
@@ -1982,6 +1992,303 @@ START_TEST(test_rt_packed_mem)
 }
 END_TEST
 
+static int32_t tcnn_parent_chunk(void *aux, svsim_inst_ctx_t *ctx,
+                                 uint32_t local, uint32_t mode)
+{
+   (void)aux;
+   if (local == 0) {
+      // FF cone on local net q_loc (offset 0 in a_base) using next_delta
+      // and ff_plane_delta directly
+      if (mode == SVSIM_MODE_COMMIT) {
+         uint64_t *a = ctx->a_base;
+         uint64_t *b = (uint64_t *)((char *)a + ctx->plane_delta);
+         uint64_t *na = (uint64_t *)((char *)a + ctx->next_delta);
+         uint64_t *nb = (uint64_t *)((char *)na + ctx->ff_plane_delta);
+         if (*a != *na || *b != *nb) {
+            *a = *na;
+            *b = *nb;
+            rt_svsim_mark(ctx, 2);   // local net 2 = q_loc
+         }
+      }
+      else {
+         const uint64_t *da = ctx->slots[1], *db = (uint64_t *)((char *)da + ctx->plane_delta);
+         uint64_t *na = (uint64_t *)((char *)ctx->a_base + ctx->next_delta);
+         uint64_t *nb = (uint64_t *)((char *)na + ctx->ff_plane_delta);
+         *na = (*da + 1) & 0xff;
+         *nb = *db & 0xff;
+      }
+   }
+   else if (local == 1) {
+      // Comb cone: w_comb2 (offset 2, width 72) = q_loc ^ 0x55
+      uint64_t *q_a = ctx->a_base, *q_b = (uint64_t *)((char *)q_a + ctx->plane_delta);
+      uint64_t *c_a = ctx->a_base + 2, *c_b = (uint64_t *)((char *)c_a + ctx->plane_delta);
+      const uint64_t va = (*q_a ^ 0x55) & 0xff, vb = *q_b & 0xff;
+      if (c_a[0] != va || c_a[1] != 0 || c_b[0] != vb || c_b[1] != 0) {
+         c_a[0] = va;
+         c_a[1] = 0;
+         c_b[0] = vb;
+         c_b[1] = 0;
+         rt_svsim_mark(ctx, 4);   // local net 4 = w_comb2
+      }
+   }
+   return SVSIM_OK;
+}
+
+static int32_t tcnn_2s_chunk(void *aux, svsim_inst_ctx_t *ctx,
+                             uint32_t local, uint32_t mode)
+{
+   (void)aux;
+   if (local == 0) {
+      if (mode == SVSIM_MODE_COMMIT) {
+         uint64_t *a = ctx->a_base;
+         uint64_t *na = (uint64_t *)((char *)a + ctx->next_delta);
+         if (*a != *na) {
+            *a = *na;
+            rt_svsim_mark(ctx, 2);   // q
+         }
+      }
+      else {
+         const uint64_t *da = ctx->slots[1];
+         uint64_t *na = (uint64_t *)((char *)ctx->a_base + ctx->next_delta);
+         *na = (*da ^ 0x3c) & 0xff;
+      }
+   }
+   else if (local == 1) {
+      uint64_t *qa = ctx->a_base, *ca = ctx->a_base + 1;
+      const uint64_t v = (*qa + 3) & 0xff;
+      if (*ca != v) {
+         *ca = v;
+         rt_svsim_mark(ctx, 3);   // c
+      }
+   }
+   return SVSIM_OK;
+}
+
+static int32_t tcnn_noop(void *aux, svsim_inst_ctx_t *ctx,
+                         uint32_t local, uint32_t mode)
+{
+   (void)aux; (void)ctx; (void)local; (void)mode;
+   return SVSIM_OK;
+}
+
+START_TEST(test_rt_comb_no_next)
+{
+   // 1. Descriptor builder places FFW scalar nets first regardless of add order
+   {
+      svsim_desc_builder_t *b = svsim_desc_builder_new("layout");
+      const uint32_t p0 = svsim_desc_add_port_net(b, "p0", 8, 1,
+                                                  SVSIM_NET_FFW, 0);
+      const uint32_t c0 = svsim_desc_add_net(b, "c0", 8, 1, 0, 1);
+      const uint32_t f0 = svsim_desc_add_net(b, "f0", 72, 1,
+                                             SVSIM_NET_FFW, 2);
+      const uint32_t c1 = svsim_desc_add_net(b, "c1", 72, 1, 0, 3);
+      const uint32_t f1 = svsim_desc_add_net(b, "f1", 16, 1,
+                                             SVSIM_NET_FFW, 4);
+      size_t size;
+      void *blob = svsim_desc_finish(b, &size);
+      svsim_desc_builder_free(b);
+
+      svsim_desc_t d;
+      const char *why = NULL;
+      ck_assert(svsim_desc_parse(blob, size, &d, &why));
+      ck_assert_int_eq(d.hdr->ff_words, 3);
+      ck_assert_int_eq(d.hdr->block_words, 6);
+      ck_assert_int_lt(d.hdr->ff_words, d.hdr->block_words);
+      ck_assert_int_eq(d.nets[p0].offset, 0);
+      ck_assert_int_eq(d.nets[f0].offset, 0);
+      ck_assert_int_eq(d.nets[f1].offset, 2);
+      ck_assert_int_eq(d.nets[c0].offset, 3);
+      ck_assert_int_eq(d.nets[c1].offset, 4);
+      free(blob);
+   }
+
+   // 2. Runtime layout: ff_words < arena_words, comb-only scalar nets get no
+   // A'/B', and a parent-owned comb wire driven by a child FF cone port
+   // still gets runtime A'/B' storage.
+   {
+      tkernel_t k;
+      tk_init(&k);
+
+      const int sclk = fake_sig(1, 0, 0);
+      const int sd   = fake_sig(8, 0x10, 0);
+      const int sw   = SIG_X(8);
+
+      // Parent: comb-only w_comb (no FFW in parent!) + comb-only w_comb2 (72b)
+      // + local FFW q_loc (8b)
+      svsim_desc_builder_t *pb = svsim_desc_builder_new("parent");
+      const uint32_t p_clk = svsim_desc_add_port_net(pb, "clk", 1, 1,
+                                                     SVSIM_NET_INPUT, 0);
+      const uint32_t p_d   = svsim_desc_add_port_net(pb, "d", 8, 1,
+                                                     SVSIM_NET_INPUT, 1);
+      const uint32_t p_ql  = svsim_desc_add_net(pb, "q_loc", 8, 1,
+                                                SVSIM_NET_FFW | SVSIM_NET_PUB,
+                                                2);
+      const uint32_t p_wc  = svsim_desc_add_net(pb, "w_comb", 8, 1,
+                                                SVSIM_NET_PUB, 3);
+      const uint32_t p_wc2 = svsim_desc_add_net(pb, "w_comb2", 72, 1,
+                                                SVSIM_NET_PUB, 4);
+      const uint32_t p_e   = svsim_desc_add_edge(pb, p_clk, SVSIM_EDGE_POS,
+                                                 false);
+      svsim_desc_add_cone(pb, SVSIM_CONE_FF, 0, 0, 0, &p_d, 1, &p_ql, 1, p_e,
+                          0);
+      svsim_desc_add_cone(pb, SVSIM_CONE_ASSIGN, 0, 0, 1, &p_ql, 1, &p_wc2, 1,
+                          SVSIM_NONE, 1);
+      size_t psize;
+      void *pblob = svsim_desc_finish(pb, &psize);
+      svsim_desc_builder_free(pb);
+
+      // Child: only ports (ff_words == 0), FF cone drives q_port -> parent w_comb
+      svsim_desc_builder_t *cb = svsim_desc_builder_new("child");
+      const uint32_t c_clk = svsim_desc_add_port_net(cb, "clk", 1, 1,
+                                                     SVSIM_NET_INPUT, 0);
+      const uint32_t c_d   = svsim_desc_add_port_net(cb, "d", 8, 1,
+                                                     SVSIM_NET_INPUT, 1);
+      const uint32_t c_qp  = svsim_desc_add_port_net(cb, "q_port", 8, 1,
+                                                     SVSIM_NET_FFW
+                                                     | SVSIM_NET_OUTPUT, 2);
+      const uint32_t c_e   = svsim_desc_add_edge(cb, c_clk, SVSIM_EDGE_POS,
+                                                 false);
+      svsim_desc_add_cone(cb, SVSIM_CONE_FF, 0, 0, 0, &c_d, 1, &c_qp, 1, c_e,
+                          0);
+      size_t csize;
+      void *cblob = svsim_desc_finish(cb, &csize);
+      svsim_desc_builder_free(cb);
+
+      rt_svsim_module_t *pmod = rt_svsim_add_module(k.mgr, pblob, psize);
+      rt_svsim_module_t *cmod = rt_svsim_add_module(k.mgr, cblob, csize);
+      rt_svsim_module_set_chunk(pmod, 0, tcnn_parent_chunk, NULL);
+      rt_svsim_module_set_chunk(cmod, 0, tcnn_noop, NULL);
+
+      svsim_inst_ctx_t pctx = {}, cctx = {};
+      uint64_t *pslots[2] = {}, *cslots[3] = {};
+      sig_shared_t *psigs[5] = {
+         &(fake_sigs[sclk]->shared), &(fake_sigs[sd]->shared), NULL,
+         &(fake_sigs[sw]->shared), NULL,
+      };
+      sig_shared_t *csigs[3] = {
+         &(fake_sigs[sclk]->shared), &(fake_sigs[sd]->shared),
+         &(fake_sigs[sw]->shared),
+      };
+      rt_svsim_add_instance(k.mgr, pmod, &pctx, psigs, NULL, pslots);
+      rt_svsim_add_instance(k.mgr, cmod, &cctx, csigs, NULL, cslots);
+
+      ck_assert(rt_svsim_finish_now(k.mgr));
+
+      rt_svsim_stats_t st;
+      rt_svsim_get_stats(k.mgr, &st);
+      // parent block: q_loc(1) + w_comb(1) + w_comb2(2) = 4, plus clk(1) + d(1) = 6
+      ck_assert_int_eq(st.arena_words, 6);
+      // FFW words: q_loc(1) + w_comb(1 via child FF port) = 2 (< arena_words!)
+      ck_assert_int_eq(st.ff_words, 2);
+      ck_assert_int_lt(st.ff_words, st.arena_words);
+
+      const intptr_t no_plane = (intptr_t)1 << 62;
+      ck_assert(pctx.next_delta != no_plane);
+      ck_assert(cctx.next_delta == no_plane);
+      ck_assert_int_eq(pctx.ff_plane_delta, (intptr_t)st.ff_words * 8);
+      ck_assert_int_eq(cctx.ff_plane_delta, (intptr_t)st.ff_words * 8);
+
+      tk_reset(&k);
+      ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_UPDATE));
+      ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_PROCESS));
+
+      // Trigger posedge clk: q_loc samples d + 1 = 0x11, commits, then w_comb2 = 0x11 ^ 0x55 = 0x44
+      const uint64_t one = 1, zero = 0;
+      rt_svsim_ingress(k.mgr, rt_svsim_net_id(&pctx, p_clk), &one, &zero, false);
+      ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_UPDATE));
+      ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_PROCESS));
+      ck_assert(rt_svsim_has_commits(k.mgr));
+      ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_NBA));
+
+      bool known = false;
+      ck_assert_uint_eq(tk_value(&k, rt_svsim_net_id(&pctx, p_ql), &known), 0x11);
+      ck_assert(known);
+      ck_assert_uint_eq(tk_value(&k, rt_svsim_net_id(&pctx, p_wc2), &known), 0x44);
+      ck_assert(known);
+
+      // Sync via ingress on parent-owned FFW wire (w_comb) & comb-only wire (w_comb2)
+      const uint64_t ext_v[2] = { 0xab, 0 };
+      const uint64_t ext_z[2] = { 0, 0 };
+      rt_svsim_ingress(k.mgr, rt_svsim_net_id(&pctx, p_wc), ext_v, ext_z, false);
+      rt_svsim_ingress(k.mgr, rt_svsim_net_id(&pctx, p_wc2), ext_v, ext_z, false);
+
+      tk_free(&k);
+      free(pblob);
+      free(cblob);
+   }
+
+   // 3. 2-state nets: b_planes == false and ff_plane_delta == SVSIM_NO_PLANE
+   {
+      tkernel_t k;
+      tk_init(&k);
+
+      svsim_desc_builder_t *b = svsim_desc_builder_new("two_s");
+      const uint32_t clk = svsim_desc_add_port_net(b, "clk", 1, 1,
+                                                   SVSIM_NET_INPUT
+                                                   | SVSIM_NET_TWO_STATE, 0);
+      const uint32_t d   = svsim_desc_add_port_net(b, "d", 8, 1,
+                                                   SVSIM_NET_INPUT
+                                                   | SVSIM_NET_TWO_STATE, 1);
+      const uint32_t q   = svsim_desc_add_net(b, "q", 8, 1,
+                                              SVSIM_NET_FFW
+                                              | SVSIM_NET_TWO_STATE, 2);
+      const uint32_t c   = svsim_desc_add_net(b, "c", 8, 1,
+                                              SVSIM_NET_TWO_STATE, 3);
+      const uint32_t e   = svsim_desc_add_edge(b, clk, SVSIM_EDGE_POS, false);
+      svsim_desc_add_cone(b, SVSIM_CONE_FF, 0, 0, 0, &d, 1, &q, 1, e, 0);
+      svsim_desc_add_cone(b, SVSIM_CONE_ASSIGN, 0, 0, 1, &q, 1, &c, 1,
+                          SVSIM_NONE, 1);
+      size_t size;
+      void *blob = svsim_desc_finish(b, &size);
+      svsim_desc_builder_free(b);
+
+      rt_svsim_module_t *mod = rt_svsim_add_module(k.mgr, blob, size);
+      rt_svsim_module_set_chunk(mod, 0, tcnn_2s_chunk, NULL);
+
+      svsim_inst_ctx_t ctx = {};
+      uint64_t *slots[2] = {};
+      const int sclk = fake_sig(1, 0, 0), sd = fake_sig(8, 0x21, 0);
+      sig_shared_t *sigs[4] = {
+         &(fake_sigs[sclk]->shared), &(fake_sigs[sd]->shared), NULL, NULL,
+      };
+      rt_svsim_add_instance(k.mgr, mod, &ctx, sigs, NULL, slots);
+      ck_assert(rt_svsim_finish_now(k.mgr));
+
+      rt_svsim_stats_t st;
+      rt_svsim_get_stats(k.mgr, &st);
+      ck_assert_int_eq(st.arena_words, 4);
+      ck_assert_int_eq(st.ff_words, 1);
+      const intptr_t no_plane = (intptr_t)1 << 62;
+      ck_assert(ctx.plane_delta == no_plane);
+      ck_assert(ctx.ff_plane_delta == no_plane);
+      ck_assert(ctx.next_delta != no_plane);
+
+      tk_reset(&k);
+      ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_UPDATE));
+      ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_PROCESS));
+
+      const uint64_t one = 1, zero = 0;
+      ((uint64_t *)fake_sigs[sclk]->shared.data)[0] = 1;
+      rt_svsim_ingress(k.mgr, rt_svsim_net_id(&ctx, clk), &one, &zero, false);
+      ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_UPDATE));
+      ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_PROCESS));
+      ck_assert(rt_svsim_has_commits(k.mgr));
+      ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_NBA));
+
+      bool known = false;
+      ck_assert_uint_eq(tk_value(&k, rt_svsim_net_id(&ctx, q), &known),
+                        0x21 ^ 0x3c);
+      ck_assert(known);
+      ck_assert_uint_eq(tk_value(&k, rt_svsim_net_id(&ctx, c), &known),
+                        (0x21 ^ 0x3c) + 3);
+      ck_assert(known);
+
+      tk_free(&k);
+      free(blob);
+   }
+}
+END_TEST
+
 Suite *get_svsim_tests(void)
 {
    Suite *s = suite_create("svsim");
@@ -2006,6 +2313,7 @@ Suite *get_svsim_tests(void)
    tcase_add_test(tc, test_rt_wide);
    tcase_add_test(tc, test_rt_scale);
    tcase_add_test(tc, test_rt_packed_mem);
+   tcase_add_test(tc, test_rt_comb_no_next);
    suite_add_tcase(s, tc);
 
    return s;

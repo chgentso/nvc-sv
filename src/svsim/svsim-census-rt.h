@@ -655,7 +655,8 @@ static void census_report(rt_svsim_mgr_t *mgr)
          ? (uint64_t)net_mem(mgr, g)->plane_bytes
            * (net_two_state(mgr, g) ? 1u : 2u)
            * ((mgr->hot[g].flags & SVSIM_NET_FFW) ? 2u : 1u)
-         : (uint64_t)n->nwords * (mgr->b_planes ? 4u : 2u) * 8u;
+         : (uint64_t)n->nwords * (mgr->b_planes ? 2u : 1u)
+           * ((mgr->hot[g].flags & SVSIM_NET_FFW) ? 2u : 1u) * 8u;
       const bool visible = vis[g] != 0;
       const bool dead = !lnet[g];
       const bool constant = cnet[g];
@@ -1108,8 +1109,9 @@ static void census_report(rt_svsim_mgr_t *mgr)
    }
 
    // Memory
-   const uint64_t arena_bytes = 2 * (uint64_t)mgr->next_words * 8
-      + mgr->mem_bytes;
+   const uint64_t arena_bytes =
+      (mgr->next_words + (mgr->b_planes ? 2 : 1) * (size_t)mgr->ff_words)
+      * sizeof(uint64_t) + mgr->mem_bytes;
    uint64_t desc_bytes = 0;
    for (unsigned m = 0; m < nmod; m++)
       desc_bytes += mgr->modules.items[m]->desc.hdr->total_bytes;

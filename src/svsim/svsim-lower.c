@@ -131,6 +131,7 @@ struct _svsim_model {
    svsim_eject_t      *proc_ej;    // [isl->nprocs]
    uint32_t            ej_counts[SVSIM_EJ_LAST + 1];
    uint32_t            n_live;
+   uint32_t            nports;
    uint32_t            n_merged;
    uint32_t            n_levels;
    uint32_t            n_regions;
@@ -2070,6 +2071,14 @@ static void *build_desc(svsim_model_t *m, size_t *size)
 {
    const vlog_island_t *isl = m->isl;
 
+   for (uint32_t i = 0; i < m->n_live; i++) {
+      const scone_t *c = &(m->cones.items[m->order[i]]);
+      if (c->kind == SVSIM_CONE_FF) {
+         for (uint32_t j = 0; j < c->writes.count; j++)
+            m->nets[c->writes.items[j]].flags |= SVSIM_NET_FFW;
+      }
+   }
+
    svsim_desc_builder_t *b = svsim_desc_builder_new(istr(isl->mod_name));
 
    for (uint32_t n = 0; n < m->nnets; n++) {
@@ -2273,7 +2282,7 @@ static void dump_desc(const svsim_model_t *m, const svsim_desc_t *d)
 {
    static const char *const net_flags[] = {
       "pub", "clock", "mem", "port", "in", "out", "2s", "signed", "glitch",
-      "bitorder", "observer", "obs_port", "unmarked", "hidden", "zinit",
+      "bitorder", "observer", "obs_port", "unmarked", "hidden", "zinit", "ffw",
    };
    static const char *const cone_flags[] = {
       "fast", "arm_wait", "self_read", "no_skip", "reset_run", "region",
@@ -2363,6 +2372,7 @@ static void svsim_takeover(vlog_svsim_ctx_t *ctx, const svsim_desc_t *d)
    svsim_model_t *m = ctx->model;
    const vlog_island_t *isl = m->isl;
 
+   m->nports = d->hdr->nports;
    m->sig_net = xmalloc_array(MAX(1u, isl->nsigs), sizeof(uint32_t));
    m->sig_slot = xmalloc_array(MAX(1u, isl->nsigs), sizeof(int32_t));
    m->sig_mem = xmalloc_array(MAX(1u, isl->nsigs), sizeof(int32_t));
@@ -2741,6 +2751,7 @@ void vlog_svsim_emit_funcs(vlog_svsim_ctx_t *ctx, mir_context_t *mc,
       APUSH(rfirst, restore.count);
 
       _Static_assert(sizeof(svsim_mem_slot_t) == 24, "svsim_mem_slot_t size");
+      _Static_assert(sizeof(intptr_t) == 8, "intptr_t size");
       _Static_assert((offsetof(svsim_inst_ctx_t, mems) & 7) == 0,
                      "svsim_inst_ctx_t.mems alignment");
 
@@ -2754,8 +2765,11 @@ void vlog_svsim_emit_funcs(vlog_svsim_ctx_t *ctx, mir_context_t *mc,
          .sig_unmarked = unmarked,
          .plane_off  = offsetof(svsim_inst_ctx_t, plane_delta),
          .next_off   = offsetof(svsim_inst_ctx_t, next_delta),
+         .ff_plane_off = offsetof(svsim_inst_ctx_t, ff_plane_delta),
          .mark_all_off = offsetof(svsim_inst_ctx_t, mark_all),
          .slot_off   = SVSIM_CTX_SLOT_OFF,
+         .next_slot_off =
+            SVSIM_CTX_SLOT_OFF + (uint32_t)MAX(m->nports, 1u) * 8u,
          .mems_off   = offsetof(svsim_inst_ctx_t, mems),
          .dirty_off  = offsetof(svsim_inst_ctx_t, dirty_rel),
          .run_base_off = offsetof(svsim_inst_ctx_t, run_base),

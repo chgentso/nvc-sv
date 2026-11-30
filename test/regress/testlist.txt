@@ -3673,6 +3673,7 @@ vlog_island_outmd2 shell
 svsim_auto2     shell
 svsim_blockdep1 shell
 svsim_packed_mem1 shell
+svsim_comb_no_next1 shell
 vlog_inout_hier_sel2 shell
 vlog_class_late1 verilog,gold
 vlog_pkg_init_run1 verilog,gold,+pkg_init_flag,+pkg_init_value=42

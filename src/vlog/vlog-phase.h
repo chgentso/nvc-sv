@@ -82,8 +82,10 @@ typedef struct {
    const bool     *sig_unmarked;  // [isl->nsigs] SVSIM_NET_UNMARKED
    uint32_t        plane_off;   // Context: byte offset of plane_delta
    uint32_t        next_off;    // Context: byte offset of next_delta
+   uint32_t        ff_plane_off; // Context: byte offset of ff_plane_delta
    uint32_t        mark_all_off;  // Context: byte offset of mark_all
    uint32_t        slot_off;    // Context: byte offset of slot offsets
+   uint32_t        next_slot_off; // Context: byte offset of A' slot offsets
    uint32_t        mems_off;    // Context: byte offset of mems
    uint32_t        dirty_off;   // Context: byte offsets of dirty_rel,
    uint32_t        run_base_off;  // run_base and run_end

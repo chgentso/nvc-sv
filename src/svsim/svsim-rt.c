@@ -82,8 +82,6 @@
 #define SVSIM_NET_EDGES    (1u << 25)   // Has edge groups
 #define SVSIM_NET_INITEV   (1u << 26)   // Kernel signal has a time-zero
                                         // event (SIG_F_INIT_EVENT)
-#define SVSIM_NET_FFW      (1u << 27)   // Written by an FF cone: has next
-                                        // values (A', B')
 #define SVSIM_NET_TOUCHALL (1u << 28)   // Memory in touch_all
 #define SVSIM_NET_KOBS     (1u << 29)   // Kernel processes wait on it
 #define SVSIM_NET_GLITCHQ  (1u << 30)   // In the glitch list
@@ -161,6 +159,7 @@ typedef struct {
 
 typedef struct {
    uint32_t      a_off;     // Word offset in plane A (or mem id if nelems > 1)
+   uint32_t      next_off;  // Word offset in FFW plane A', or UINT32_MAX
    uint32_t      width;
    uint32_t      nelems;
    uint32_t      nwords;
@@ -242,6 +241,7 @@ typedef struct {
    int32_t           *sig_offsets;
    uint32_t          *net_ids;
    uint32_t           block_off;   // First word of the instance block
+   uint32_t           next_off;    // First word in FFW plane A'
    bool               own_ctx;     // Allocated by x_svsim_inst_new
    rt_scope_t        *scope;       // Instance scope, or NULL
 } svsim_inst_t;
@@ -328,10 +328,10 @@ struct _rt_svsim_mgr {
    svsim_phase_t   phase;
 
    // State
-   uint64_t       *arena;        // Planes A, B, A' and B' (next values),
-                                 // or A and A' when every scalar net is 2-state
-   uint32_t        arena_words;  // Words per plane
-   size_t          next_words;   // Words from plane A to plane A'
+   uint64_t       *arena;        // Scalar planes A, [B], [FFW A'], [FFW B']
+   uint32_t        arena_words;  // Words per A/B plane
+   uint32_t        ff_words;     // Words per FFW A'/B' plane
+   size_t          next_words;   // Words from plane A to FFW plane A'
    bool            b_planes;     // The arena has planes B and B'
    uint64_t       *zero_b;       // Read-only zero words: the unknown plane
                                  // of every 2-state net (svsim_zero_b)
@@ -614,7 +614,8 @@ static inline uint64_t *net_b(rt_svsim_mgr_t *mgr, uint32_t g)
 static inline uint64_t *net_next_a(rt_svsim_mgr_t *mgr, uint32_t g)
 {
    assert(mgr->nets[g].nelems == 1);
-   return mgr->arena + mgr->next_words + mgr->nets[g].a_off;
+   assert(mgr->nets[g].next_off != UINT32_MAX);
+   return mgr->arena + mgr->next_words + mgr->nets[g].next_off;
 }
 
 static inline uint64_t *net_next_b(rt_svsim_mgr_t *mgr, uint32_t g)
@@ -622,8 +623,9 @@ static inline uint64_t *net_next_b(rt_svsim_mgr_t *mgr, uint32_t g)
    assert(mgr->nets[g].nelems == 1);
    if (net_two_state(mgr, g))
       return mgr->zero_b;
-   return mgr->arena + mgr->next_words + mgr->arena_words
-      + mgr->nets[g].a_off;
+   assert(mgr->nets[g].next_off != UINT32_MAX);
+   return mgr->arena + mgr->next_words + mgr->ff_words
+      + mgr->nets[g].next_off;
 }
 
 static inline uint32_t svsim_packed_esz(uint32_t width, uint32_t nwords)
@@ -2754,16 +2756,16 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
       fprintf(stderr, "SVSIM-RT: ff=%u groups=%u samples=%"PRIu64
               " skipped=%"PRIu64" (%.1f%%) group-skips=%"PRIu64
               " visits=%"PRIu64" runs=%"PRIu64" copies=%"PRIu64
-              " quiet=%u%s memrel=%u arm=%s planes=%u pub=%u dead=%u"
-              " hidden=%u\n",
+              " quiet=%u%s memrel=%u arm=%s planes=%u ff_words=%u pub=%u"
+              " dead=%u hidden=%u\n",
               mgr->nff,
               mgr->ngroups, mgr->n_ff_runs, mgr->n_ff_skips,
               total ? 100.0 * mgr->n_ff_skips / total : 0.0,
               mgr->n_group_skips, mgr->n_visits, mgr->n_runs, mgr->n_fwd,
               mgr->n_quiet, mgr->own_groups != NULL && !mgr->edge_fwd
               ? " (off)" : "", mgr->memrel.count,
-              mgr->arm_on ? "on" : "off", mgr->b_planes ? 4 : 2, npub,
-              mgr->n_dead, nhidden);
+              mgr->arm_on ? "on" : "off", mgr->b_planes ? 4 : 2,
+              mgr->ff_words, npub, mgr->n_dead, nhidden);
    }
    const char *senv = getenv("NVC_SVSIM_STATS");
    if (senv != NULL && atoi(senv) > 0 && mgr->finished) {
@@ -3015,7 +3017,7 @@ void *x_svsim_inst_new(void *module)
    const uint32_t nnets = mod->desc.hdr->nnets;
 
    svsim_inst_ctx_t *ctx =
-      xcalloc(SVSIM_CTX_SLOT_OFF + MAX(nports, 1) * sizeof(intptr_t));
+      xcalloc(SVSIM_CTX_SLOT_OFF + 2 * MAX(nports, 1) * sizeof(intptr_t));
    uint64_t **slots = xcalloc_array(MAX(nports, 1), sizeof(uint64_t *));
    sig_shared_t **sigs LOCAL =
       xcalloc_array(MAX(nnets, 1), sizeof(sig_shared_t *));
@@ -3268,9 +3270,10 @@ static uint32_t svsim_unify_nets(rt_svsim_mgr_t *mgr)
 
    for (uint32_t g = 0; g < nglobal; g++) {
       svsim_net_t *n = &(mgr->nets[g]);
-      n->sig     = gsig.items[g];
-      n->sig_off = gsig_off.items[g];
-      n->inst    = UINT32_MAX;
+      n->sig      = gsig.items[g];
+      n->sig_off  = gsig_off.items[g];
+      n->inst     = UINT32_MAX;
+      n->next_off = UINT32_MAX;
    }
 
    for (unsigned i = 0; i < mgr->insts.count; i++) {
@@ -3297,7 +3300,7 @@ static uint32_t svsim_unify_nets(rt_svsim_mgr_t *mgr)
             // The union of the observer flags of all its names
             mgr->hot[g].flags |= nd->flags
                & (SVSIM_NET_PUB | SVSIM_NET_CLOCK | SVSIM_NET_INPUT
-                  | SVSIM_NET_OUTPUT | SVSIM_NET_GLITCH);
+                  | SVSIM_NET_OUTPUT | SVSIM_NET_GLITCH | SVSIM_NET_FFW);
 
             // A two-state name shares a signal with a four-state one only
             // where no unknown bit can reach it (a two-state output port
@@ -3977,8 +3980,9 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
       }
    }
 
-   // Scalar state arena: planes A, B, A' and B'; 4-state nets start as x,
-   // 2-state nets as 0 (rt_svsim_reset copies kernel values over them).
+   // Scalar state arena: A, [B], [FFW A'], [FFW B']; 4-state nets start
+   // as x, 2-state nets as 0 (rt_svsim_reset copies kernel values over them).
+   // Combinational-only scalar nets allocate no A'/B' storage.
    // Unpacked memories (nelems > 1) live in mgr->mem_arena as PackedMem
    // buffers, keeping B/B' absent when 2-state and A'/B' absent unless FFW.
    size_t zero_words = 0;
@@ -3993,9 +3997,39 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
          mgr->b_planes = true;
    }
    svsim_zero_b(mgr, zero_words);
+
+   uint32_t ff_w = 0;
+   for (unsigned i = 0; i < mgr->insts.count; i++) {
+      svsim_inst_t *inst = &(mgr->insts.items[i]);
+      const svsim_desc_t *d = &(inst->mod->desc);
+      inst->next_off = ff_w;
+      ff_w += d->hdr->ff_words;
+      for (uint32_t k = 0; k < d->hdr->nnets; k++) {
+         const svsim_net_desc_t *nd = &(d->nets[k]);
+         if ((nd->flags & (SVSIM_NET_PORT | SVSIM_NET_MEM))
+             || !(nd->flags & SVSIM_NET_FFW))
+            continue;
+         const uint32_t g = inst->net_ids[k];
+         assert(g != SVSIM_NONE && mgr->nets[g].nelems == 1);
+         assert(mgr->nets[g].next_off == UINT32_MAX);
+         mgr->nets[g].next_off = inst->next_off + nd->offset;
+      }
+   }
+   for (uint32_t g = 0; g < nnets; g++) {
+      svsim_net_t *n = &(mgr->nets[g]);
+      if (n->nelems == 1 && (mgr->hot[g].flags & SVSIM_NET_FFW)
+          && n->next_off == UINT32_MAX) {
+         n->next_off = ff_w;
+         ff_w += n->nwords;
+      }
+   }
+
    mgr->arena_words = block_words;
-   mgr->next_words = (mgr->b_planes ? 2 : 1) * (size_t)block_words;
-   mgr->arena = xcalloc_array(MAX(2 * mgr->next_words, 1), sizeof(uint64_t));
+   mgr->ff_words    = ff_w;
+   mgr->next_words  = (mgr->b_planes ? 2 : 1) * (size_t)block_words;
+   const size_t total_scalar_words =
+      mgr->next_words + (mgr->b_planes ? 2 : 1) * (size_t)ff_w;
+   mgr->arena = xcalloc_array(MAX(total_scalar_words, 1), sizeof(uint64_t));
 
    mgr->mems = xcalloc_array(MAX(mgr->nmems, 1), sizeof(svsim_mem_t));
    size_t mem_bytes = 0;
@@ -4091,20 +4125,26 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
    for (unsigned i = 0; i < mgr->insts.count; i++) {
       svsim_inst_t *inst = &(mgr->insts.items[i]);
       svsim_inst_ctx_t *ctx = inst->ctx;
+      const svsim_desc_t *d = &(inst->mod->desc);
       ctx->a_base      = mgr->arena + inst->block_off;
       // Generated code forms no B address for a 2-state net; without B
       // planes the distance gives an address that faults if one were
       ctx->plane_delta = mgr->b_planes
          ? (intptr_t)block_words * sizeof(uint64_t) : SVSIM_NO_PLANE;
-      ctx->next_delta  = (intptr_t)mgr->next_words * sizeof(uint64_t);
+      ctx->next_delta  = d->hdr->ff_words > 0
+         ? ((intptr_t)mgr->next_words + (intptr_t)inst->next_off
+            - (intptr_t)inst->block_off) * (intptr_t)sizeof(uint64_t)
+         : SVSIM_NO_PLANE;
+      ctx->ff_plane_delta = mgr->b_planes
+         ? (intptr_t)mgr->ff_words * (intptr_t)sizeof(uint64_t)
+         : SVSIM_NO_PLANE;
       ctx->shadow      = mgr->shadow + shadow_off;
       ctx->net_base    = i;
       ctx->mark_all    = !mgr->unmarked;
       ctx->mgr         = mgr;
       ctx->net_ids     = inst->net_ids;
-      shadow_off += 2 * inst->mod->desc.hdr->shadow_words;
+      shadow_off += 2 * d->hdr->shadow_words;
 
-      const svsim_desc_t *d = &(inst->mod->desc);
       ctx->mems = d->hdr->nmems > 0
          ? xcalloc_array(d->hdr->nmems, sizeof(svsim_mem_slot_t)) : NULL;
       intptr_t *slot_off = inst->own_ctx
@@ -4126,11 +4166,17 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
          }
          else if (nd->flags & SVSIM_NET_PORT) {
             assert(ctx->slots != NULL);
-            uint64_t *a = mgr->arena + mgr->nets[inst->net_ids[k]].a_off;
+            const uint32_t g = inst->net_ids[k];
+            uint64_t *a = mgr->arena + mgr->nets[g].a_off;
             ctx->slots[nd->offset] = a;
-            if (slot_off != NULL)
+            if (slot_off != NULL) {
                slot_off[nd->offset] =
                   (char *)a - (char *)ctx->a_base;
+               slot_off[d->hdr->nports + nd->offset] =
+                  (mgr->hot[g].flags & SVSIM_NET_FFW)
+                  ? (char *)net_next_a(mgr, g) - (char *)ctx->a_base
+                  : SVSIM_NO_PLANE;
+            }
          }
       }
    }
@@ -4827,12 +4873,8 @@ static void svsim_find_dead(rt_svsim_mgr_t *mgr)
 
 static void svsim_sync_all_next(rt_svsim_mgr_t *mgr)
 {
-   memcpy(mgr->arena + mgr->next_words, mgr->arena,
-          mgr->next_words * sizeof(uint64_t));
-   for (uint32_t g = 0; g < mgr->nnets; g++) {
-      if (mgr->nets[g].nelems > 1)
-         svsim_sync_next(mgr, g);
-   }
+   for (uint32_t g = 0; g < mgr->nnets; g++)
+      svsim_sync_next(mgr, g);
 }
 
 // A copy the runtime makes (svsim_forward) is quiet when nothing but its
@@ -5838,6 +5880,7 @@ void rt_svsim_get_stats(rt_svsim_mgr_t *mgr, rt_svsim_stats_t *st)
    st->ff_runs  = mgr->n_ff_runs;
    st->ff_skips = mgr->n_ff_skips;
    st->arena_words = mgr->arena_words;
+   st->ff_words = mgr->ff_words;
 }
 
 bool rt_svsim_finish_now(rt_svsim_mgr_t *mgr)

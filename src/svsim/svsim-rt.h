@@ -61,6 +61,7 @@ typedef struct {
    uint32_t ncomb;
    uint32_t ngroups;
    uint32_t arena_words;
+   uint32_t ff_words;
    uint64_t visits;
    uint64_t ff_runs;    // FF cone samples
    uint64_t ff_skips;   // FF cones skipped on their edge (not armed)

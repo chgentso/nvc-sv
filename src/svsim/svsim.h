@@ -113,13 +113,17 @@
 //     set or reset is a member of its clock group (edge) and of its
 //     async group (async_edge).
 //   - Non-blocking assignments of generated FF cones write the next-value
-//     planes: the state arena holds A, B, then A' and B' (next values), so
-//     the next value of a word is next_delta bytes after it.  Outside the
-//     window between a sample and its commit A' and B' equal A and B for
-//     every net an FF cone writes.  In SVSIM_MODE_COMMIT the cone copies
-//     each net it writes from A'/B' when they differ and marks it, except
-//     memories: a sample logs each element it writes (x_svsim_touch) and the
-//     runtime commits the logged elements after the FF cones.
+//     planes: the scalar state arena holds A, [B], then FF-written A' and
+//     [B'] (ff_words per plane; combinational-only scalar nets have no
+//     next-value storage).  For a local FF-written scalar net, A' is
+//     next_delta bytes after A; for a port net, the context's trailing
+//     slot table holds its A' offset; B' is ff_plane_delta bytes after A'.
+//     Outside the window between a sample and its commit A' and B' equal
+//     A and B for every net an FF cone writes.  In SVSIM_MODE_COMMIT the
+//     cone copies each net it writes from A'/B' when they differ and marks
+//     it, except memories: a sample logs each element it writes
+//     (x_svsim_touch) and the runtime commits the logged elements after
+//     the FF cones.
 //   - shadow_words: reserved for hand-built descriptors (unit tests), whose
 //     FF functions keep their own next values in svsim_inst_ctx_t.shadow.
 
@@ -163,6 +167,8 @@ typedef enum {
                                      // used by cones
    SVSIM_NET_ZINIT     = (1 << 14),  // Without a kernel signal starts as
                                      // z (a net), not x
+   SVSIM_NET_FFW       = (1 << 15),  // Written by an FF cone: has next
+                                     // values (A', B')
    SVSIM_NET_STATIC_MASK = 0xffff,
 
    // Run-time only
@@ -279,7 +285,7 @@ typedef struct {
    uint32_t shadow_words;   // Next-value words per plane (FF shadow)
    uint32_t strtab_bytes;
    uint32_t name;           // Module name in the string table
-   uint32_t pad;            // Align total_bytes to 8 bytes
+   uint32_t ff_words;       // FF-written scalar words at 0..ff_words-1
    uint64_t total_bytes;    // Size of the whole descriptor
 } svsim_desc_header_t;
 
@@ -319,7 +325,8 @@ typedef struct _svsim_inst_ctx {
    const uint32_t *net_ids; // Global net of each local net (port nets
                             // share the global net of their actual)
    void      *inst;         // Instance context of the generated code
-   intptr_t   next_delta;   // Bytes from an A word to its next value (A')
+   intptr_t   next_delta;   // Bytes from a local A word to its A' word
+   intptr_t   ff_plane_delta; // Bytes from an A' word to its B' word
    intptr_t   dirty_rel;    // Bytes from this context to the first word of
                             // the runtime's dirty bit set of
                             // combinational cones (SVSIM_MODE_RUN)
@@ -331,9 +338,10 @@ typedef struct _svsim_inst_ctx {
 } svsim_inst_ctx_t;
 
 // A context the runtime allocates for generated code (x_svsim_inst_new)
-// is followed by nports intptr_t: the distance in bytes from a_base to
-// the A word of each port slot, as the island loads and stores of the
-// generated code take a base pointer and offsets
+// is followed by 2 * MAX(nports, 1) intptr_t: [0..nports-1] is the
+// distance in bytes from a_base to the A word of each port slot, and
+// [nports..2*nports-1] is the distance in bytes from a_base to the A'
+// word of each FF-written port slot (SVSIM_NO_PLANE if not FF-written).
 #define SVSIM_CTX_SLOT_OFF  sizeof(svsim_inst_ctx_t)
 
 // Mark exit of the generated code: called after a store changed the A or
