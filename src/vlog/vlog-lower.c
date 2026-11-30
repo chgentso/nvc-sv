@@ -6463,9 +6463,10 @@ static mir_value_t vlog_lower_vector_binary(vlog_gen_t *g, vlog_binary_t binop,
          size = MAX(mir_get_size(g->mu, context), size);
    }
 
-   // Division by zero is unknown even if both operands are two-state
+   // Division by zero is unknown even if both operands are two-state,
+   // except with --2state where it is 0 in every process
    const bool may_be_unknown =
-      !(g->two_state && (g->in_island_comb || g->in_island_ff))
+      !g->two_state
       && (binop == V_BINARY_DIVIDE || binop == V_BINARY_MOD
           || (is_exp && rsigned));   // Zero to a negative power
 
