@@ -850,15 +850,15 @@ Set LLVM optimisation level.  Default is
 .\" --sv-engine
 .It Fl \-sv-engine= Ns Bo Cm islands Ns | Ns Cm fast Ns | Ns Cm auto Bc
 The engine that runs the synthesisable part of the SystemVerilog code.
-.Cm islands ,
-the default, fuses clocked and combinational processes into compiled RTL
+.Cm islands
+fuses clocked and combinational processes into compiled RTL
 islands.
 .Cm fast
-is an experimental engine that runs the logic as small compiled functions
+is an engine that runs the logic as small compiled functions
 over flat state and skips flip-flops whose inputs did not change; it pays
 for its longer start-up on large, mostly synthesisable designs.
-.Cm auto
-chooses between them for each top-level Verilog subtree of the design (an
+.Cm auto ,
+the default, chooses between them for each top-level Verilog subtree of the design (an
 instance of the top-level module, or a Verilog instance below VHDL):
 .Cm fast
 when the subtree has many processes, many flip-flops, many flip-flops

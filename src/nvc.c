@@ -3243,10 +3243,10 @@ static void usage(void)
            { "--rtl-islands[={off,module,hier}]",
              "Enable compiled RTL island partitioning (default hier)" },
            { "--sv-engine={islands,fast,auto}",
-             "Run SystemVerilog RTL in compiled islands (default), in "
-             "the experimental fine-grained engine (also with --wave and "
-             "plug-ins), or choose one of them for each top-level Verilog "
-             "subtree (override with NVC_SV_ENGINE)" },
+             "Run SystemVerilog RTL in compiled islands, in the "
+             "fine-grained engine (also with --wave and plug-ins), or "
+             "choose one of them for each top-level Verilog subtree "
+             "(default auto; override with NVC_SV_ENGINE)" },
            { "--2state[={off,islands,all}]",
              "Enable 2-state SystemVerilog simulation (default off)" },
            { "--island-spec, --no-island-spec",

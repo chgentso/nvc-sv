@@ -167,12 +167,12 @@ static int get_rtl_islands_env(void)
 static int get_sv_engine_env(void)
 {
    const char *env = getenv("NVC_SV_ENGINE");
-   if (env == NULL || *env == '\0' || strcasecmp(env, "islands") == 0)
+   if (env == NULL || *env == '\0' || strcasecmp(env, "auto") == 0)
+      return SV_ENGINE_AUTO;
+   else if (strcasecmp(env, "islands") == 0)
       return SV_ENGINE_ISLANDS;
    else if (strcasecmp(env, "fast") == 0)
       return SV_ENGINE_FAST;
-   else if (strcasecmp(env, "auto") == 0)
-      return SV_ENGINE_AUTO;
    else
       fatal("invalid value '%s' for NVC_SV_ENGINE "
             "(expected islands, fast, or auto)", env);
