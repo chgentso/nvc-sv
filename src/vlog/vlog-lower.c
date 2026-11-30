@@ -41898,10 +41898,12 @@ static void vlog_island_arm_after_store(vlog_gen_t *g, uint32_t a_off,
          else if (whole)
             mask = 0;
 
-         // A block which reports unique or priority violations also runs
+         // A block which reports unique or priority violations, or reads
+         // bits outside its event expressions (arm_recheck), also runs
          // again after an update which changes those bits and a later one
-         // of the time step which restores them
-         if (stride != 0 && ip->reports && mask != 0)
+         // of the time step which restores them: either compares values
+         // once it ran, which misses that event
+         if (stride != 0 && (ip->reports || ip->arm_recheck) && mask != 0)
             waiting = mir_build_or(
                mu, waiting,
                mir_build_cmp(mu, MIR_CMP_EQ, word,
