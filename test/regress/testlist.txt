@@ -3598,3 +3598,6 @@ vlog_readmem_2state1 shell
 vlog_inside_wild1 shell
 vlog_2state_paramxz1 shell
 vlog_2state_genvar1 shell
+vlog_wave_tap1 shell
+vlog_wave_island1 shell
+vlog_wave_par1 shell
