@@ -1754,9 +1754,13 @@ void rt_svsim_ingress(rt_svsim_mgr_t *mgr, uint32_t g, const uint64_t *a,
    const uint32_t words = n->nwords * n->nelems;
    const bool two_state = !!(mgr->hot[g].flags & SVSIM_NET_TWO_STATE);
    bool changed = false;
-   if (unlikely(svsim_has_sens(mgr, g)) && !blocking && n->nelems == 1
+   // Each update is an event of an always @(...) block waiting on the bits
+   // it changes, whatever a later update of the time step does: also the
+   // non-blocking assignments of a process in the kernel, which reach us
+   // as blocking updates of its signal (the NBA region stores directly)
+   if (unlikely(svsim_has_sens(mgr, g)) && n->nelems == 1
        && !mgr->in_reset)
-      svsim_sens_note(mgr, g, a, b);   // Each NBA update is an event
+      svsim_sens_note(mgr, g, a, b);   // Each update is an event
    if (n->nelems == 1)
       changed = svsim_store_words(net_a(mgr, g), net_b(mgr, g), a, b, words,
                                   n->width, two_state);
