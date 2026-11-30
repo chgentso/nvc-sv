@@ -17148,6 +17148,14 @@ static vlog_node_t p_param_assignment(vlog_node_t datatype, vlog_kind_t kind)
          vlog_set_value(v, p_assignment_pattern_expression(vlog_get_type(dt)));
          pattern_array_elems = false;
       }
+      else if (dt != NULL && vlog_get_type(dt) != NULL
+               && !is_implicit_data_type(dt)) {
+         // The arms of a conditional expression may be assignment patterns
+         vlog_node_t saved = arm_type;
+         arm_type = vlog_get_type(dt);
+         vlog_set_value(v, p_constant_param_expression());
+         arm_type = saved;
+      }
       else
          vlog_set_value(v, p_constant_param_expression());
 

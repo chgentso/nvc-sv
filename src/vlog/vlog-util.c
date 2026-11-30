@@ -653,7 +653,7 @@ unsigned vlog_size(vlog_node_t v)
    case V_PARAM_DECL:
    case V_LOCALPARAM:
       {
-         unsigned size = 1;
+         uint64_t size = 1;
 
          const int nranges = vlog_ranges(v);
          for (int i = 0; i < nranges; i++)
@@ -664,7 +664,9 @@ unsigned vlog_size(vlog_node_t v)
              && !vlog_is_dynamic_type(v))
             size *= vlog_size(vlog_type(v));
 
-         return size;
+         // Saturate so that a huge declaration is rejected by the caller
+         // rather than wrapping around
+         return MIN(size, UINT32_MAX);
       }
    case V_FUNC_DECL:
    case V_ENUM_NAME:
@@ -2874,6 +2876,41 @@ static bool vlog_block_has_modport(tree_t b, ident_t id)
    return false;
 }
 
+static bool vlog_get_const_index(vlog_node_t v, int64_t *value)
+{
+   // The index of an instance array or generate block is folded here as
+   // the expression may not have been simplified yet
+
+   if (vlog_kind(v) == V_BINARY) {
+      int64_t l, r;
+      if (!vlog_get_const_index(vlog_left(v), &l)
+          || !vlog_get_const_index(vlog_right(v), &r))
+         return false;
+
+      switch (vlog_subkind(v)) {
+      case V_BINARY_PLUS:
+         *value = l + r;
+         return true;
+      case V_BINARY_MINUS:
+         *value = l - r;
+         return true;
+      case V_BINARY_TIMES:
+         *value = l * r;
+         return true;
+      case V_BINARY_DIVIDE:
+         *value = r != 0 ? l / r : 0;
+         return r != 0;
+      case V_BINARY_MOD:
+         *value = r != 0 ? l % r : 0;
+         return r != 0;
+      default:
+         return false;
+      }
+   }
+
+   return vlog_get_const(v, value);
+}
+
 ident_t vlog_mod_ref_name(vlog_node_t v)
 {
    // The name of an element of an instance array includes the index
@@ -2889,7 +2926,7 @@ ident_t vlog_mod_ref_name(vlog_node_t v)
    const int nparams = vlog_params(v);
    for (int i = 0; i < nparams; i++) {
       int64_t index;
-      if (!vlog_get_const(vlog_param(v, i), &index)) {
+      if (!vlog_get_const_index(vlog_param(v, i), &index)) {
          error_at(vlog_loc(v), "nonconstant index into instance array %pQ",
                   vlog_ident(v));
          return vlog_ident(v);
@@ -3148,4 +3185,50 @@ bool vlog_nettype_is_flat(vlog_node_t type)
    }
 
    return ndecls > 0 && (nreal == 0 || nint == 0);
+}
+
+typedef struct {
+   unsigned  found;
+   unsigned  in_call;
+   hset_t   *seen_funcs;
+} vlog_unique_scan_t;
+
+static void vlog_unique_scan_cb(vlog_node_t v, void *ctx)
+{
+   vlog_unique_scan_t *sc = ctx;
+   if (sc->found & VLOG_UNIQ_CALLED)
+      return;
+
+   switch (vlog_kind(v)) {
+   case V_IF:
+   case V_CASE:
+      if (vlog_flags(v) & (VLOG_F_UNIQUE | VLOG_F_UNIQUE0 | VLOG_F_PRIORITY))
+         sc->found |= sc->in_call ? VLOG_UNIQ_CALLED : VLOG_UNIQ_DIRECT;
+      break;
+   case V_USER_FCALL:
+   case V_USER_TCALL:
+      if (vlog_has_ref(v)) {
+         vlog_node_t decl = vlog_ref(v);
+         if (sc->seen_funcs == NULL)
+            sc->seen_funcs = hset_new(8);
+         if (!hset_contains(sc->seen_funcs, decl)) {
+            hset_insert(sc->seen_funcs, decl);
+            sc->in_call++;
+            vlog_visit(decl, vlog_unique_scan_cb, sc);
+            sc->in_call--;
+         }
+      }
+      break;
+   default:
+      break;
+   }
+}
+
+unsigned vlog_stmt_unique_kind(vlog_node_t v)
+{
+   vlog_unique_scan_t sc = {};
+   vlog_visit(v, vlog_unique_scan_cb, &sc);
+   if (sc.seen_funcs != NULL)
+      hset_free(sc.seen_funcs);
+   return sc.found;
 }

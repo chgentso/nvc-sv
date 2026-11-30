@@ -762,7 +762,7 @@ static void deferq_run(rt_model_t *m, deferq_t *dq)
 
 static void *static_alloc(rt_model_t *m, size_t size)
 {
-   const int total_bytes = ALIGN_UP(size + MEMBLOCK_REDZONE, MEMBLOCK_ALIGN);
+   const size_t total_bytes = ALIGN_UP(size + MEMBLOCK_REDZONE, MEMBLOCK_ALIGN);
 
    RT_LOCK(m->memlock);
 
@@ -2546,6 +2546,8 @@ static rt_source_t *add_source(rt_model_t *m, rt_nexus_t *n, source_kind_t kind)
       break;
 
    case SOURCE_DEPOSIT:
+      src->disconnected = 1;
+      // Fall-through
    case SOURCE_FORCING:
       src->u.pseudo.nexus = n;
       src->u.pseudo.waveforms.when  = TIME_HIGH;
@@ -3446,12 +3448,19 @@ static void calculate_driving_value(rt_model_t *m, rt_nexus_t *n)
    res_memo_t *r = n->signal->resolution;
 
    if (n->flags & NET_F_FORCED) {
-      // A forced value has priority over an assignment scheduled earlier
+      // A forced value has priority over an assignment scheduled earlier;
+      // any deposit that matured while forced is overridden and must not
+      // take effect when the signal is later released.
+      rt_source_t *forcing = NULL;
       for (rt_source_t *s = &(n->sources); s; s = s->chain_input) {
-         if (s->tag == SOURCE_FORCING) {
-            put_driving(m, n, value_ptr(n, &(s->u.pseudo.waveforms.value)));
-            return;
-         }
+         if (s->tag == SOURCE_FORCING)
+            forcing = s;
+         else if (s->tag == SOURCE_DEPOSIT)
+            s->disconnected = 1;
+      }
+      if (forcing != NULL) {
+         put_driving(m, n, value_ptr(n, &(forcing->u.pseudo.waveforms.value)));
+         return;
       }
    }
 
@@ -7078,6 +7087,13 @@ static void sched_deposit_packed(rt_model_t *m, rt_signal_t *s,
    }
 }
 
+static inline void maybe_request_vpi_delta(rt_model_t *m)
+{
+   if (get_active_proc() == NULL && m->can_create_delta
+       && (m->reschedq.count > 0 || m->triggerq.count > 0 || m->procq.count > 0))
+      m->quiet.next_is_delta = true;
+}
+
 static void force_packed_raw(rt_model_t *m, rt_signal_t *s, uint32_t msb_off,
                              uint32_t count, uint64_t a_val, uint64_t b_val,
                              uint32_t src_flags)
@@ -7131,6 +7147,7 @@ static void force_packed_raw(rt_model_t *m, rt_signal_t *s, uint32_t msb_off,
 
    deposit_packed_apply(m, s, msb_off, count, a_val, b_val, src_flags,
                         false, false);
+   maybe_request_vpi_delta(m);
 }
 
 static void force_packed(rt_model_t *m, rt_signal_t *s, uint32_t msb_off,
@@ -7155,7 +7172,7 @@ static void release_packed(rt_model_t *m, rt_signal_t *s, uint32_t msb_off,
       return;
 
    if (unlikely(s->shared.flags & SIG_F_ISLAND)
-       && rt_island_vpi_release_slice(m, s, msb_off, count))
+       && rt_island_release_slice(m, s, msb_off, count, immediate))
       return;
 
    if (!(s->nexus.flags & NET_F_FORCED))
@@ -7197,7 +7214,7 @@ static void release_packed(rt_model_t *m, rt_signal_t *s, uint32_t msb_off,
       }
    }
 
-   if (!immediate && !(s->shared.flags & SIG_F_PACKED_DRIVEN)
+   if (!(s->shared.flags & SIG_F_PACKED_DRIVEN)
        && (s->shared.flags & SIG_F_REGISTER)) {
       if (!any_forced)
          s->shared.flags &= ~SIG_F_REGISTER;
@@ -7250,10 +7267,79 @@ static void release_packed(rt_model_t *m, rt_signal_t *s, uint32_t msb_off,
       }
       m->trigger_epoch++;
       deposit_notify(m, &(s->nexus));
+      maybe_request_vpi_delta(m);
    }
 
    if (!any_forced)
       s->shared.flags &= ~SIG_F_REGISTER;
+}
+
+static bool heap_delete_ptr_cb(uint64_t key, void *value, void *ctx)
+{
+   return value == ctx;
+}
+
+static inline bool is_sv_immediate(const rt_signal_t *s)
+{
+   // SystemVerilog force and release take effect immediately (IEEE 1800-2017
+   // 10.6.2); VHDL signals and VHDL processes keep IEEE 1076 delta semantics.
+   if (tree_kind(s->where) != T_VERILOG)
+      return false;
+   rt_proc_t *proc = get_active_proc();
+   return proc == NULL || proc->verilog;
+}
+
+static void clear_pseudo_waveforms(rt_model_t *m, rt_nexus_t *n,
+                                   rt_source_t *src)
+{
+   for (waveform_t *it = src->u.pseudo.waveforms.next, *tmp;
+        it != NULL; it = tmp) {
+      tmp = it->next;
+      free_value(n, it->value);
+      free_waveform(m, it);
+   }
+   src->u.pseudo.waveforms.next = NULL;
+}
+
+static void update_nexus_now(rt_model_t *m, rt_nexus_t *n)
+{
+   if (n->flags & NET_F_PENDING) {
+      heap_delete(m->driving_heap, heap_delete_ptr_cb, n);
+      heap_delete(m->effective_heap, heap_delete_ptr_cb, n);
+      n->flags &= ~NET_F_PENDING;
+   }
+
+   update_driving(m, n, true);
+
+   // Propagate immediately to connected Verilog output ports that
+   // update_driving deferred because they have multiple sources
+   for (rt_source_t *o = n->outputs; o; o = o->chain_output) {
+      if (o->tag == SOURCE_PORT
+          && (o->u.port.output->flags & NET_F_PENDING)
+          && tree_kind(o->u.port.output->signal->where) == T_VERILOG)
+         update_nexus_now(m, o->u.port.output);
+   }
+
+   if (n->flags & NET_F_PENDING) {
+      // The effective value must be calculated separately
+      heap_delete(m->effective_heap, heap_delete_ptr_cb, n);
+      update_effective(m, n);
+   }
+
+   if (n->n_sources > 0) {
+      for (rt_source_t *s = &(n->sources); s; s = s->chain_input) {
+         if (s->tag == SOURCE_PORT
+             && (s->u.port.input->flags & NET_F_INOUT)
+             && tree_kind(s->u.port.input->signal->where) == T_VERILOG) {
+            if (s->u.port.input->flags & NET_F_PENDING)
+               heap_delete(m->effective_heap, heap_delete_ptr_cb,
+                           s->u.port.input);
+            update_effective(m, s->u.port.input);
+         }
+      }
+   }
+
+   maybe_request_vpi_delta(m);
 }
 
 static void force_signal_raw(rt_model_t *m, rt_signal_t *s, const void *values,
@@ -7282,6 +7368,8 @@ static void force_signal_raw(rt_model_t *m, rt_signal_t *s, const void *values,
 
    assert(m->can_create_delta);
 
+   const bool immediate = is_sv_immediate(s);
+
    rt_nexus_t *n = split_nexus(m, s, offset, count);
    const char *vptr = values;
    for (; count > 0; n = n->chain) {
@@ -7294,16 +7382,23 @@ static void force_signal_raw(rt_model_t *m, rt_signal_t *s, const void *values,
       copy_value_ptr(n, &(src->u.pseudo.waveforms.value), vptr);
       src->disconnected = 0;
 
-      waveform_t *w = alloc_waveform(m);
-      w->when  = m->now;
-      w->next  = NULL;
-      w->value = alloc_value(m, n);
+      if (immediate) {
+         clear_pseudo_waveforms(m, n, src);
+         src->u.pseudo.waveforms.when = m->now;
+         update_nexus_now(m, n);
+      }
+      else {
+         waveform_t *w = alloc_waveform(m);
+         w->when  = m->now;
+         w->next  = NULL;
+         w->value = alloc_value(m, n);
 
-      copy_value_ptr(n, &w->value, vptr);
+         copy_value_ptr(n, &w->value, vptr);
 
-      queue_waveform(m, &src->u.pseudo.waveforms, w);
+         queue_waveform(m, &src->u.pseudo.waveforms, w);
 
-      deltaq_insert_pseudo_source(m, 0, src, false);
+         deltaq_insert_pseudo_source(m, 0, src, false);
+      }
 
       vptr += n->width * n->size;
    }
@@ -7349,15 +7444,17 @@ void release_signal(rt_model_t *m, rt_signal_t *s, int offset, size_t count)
 
    RT_LOCK(s->lock);
 
+   const bool immediate = is_sv_immediate(s);
+
    if (unlikely(s->shared.flags & SIG_F_ISLAND)) {
       assert(m->can_create_delta);
-      if (rt_island_vpi_release_slice(m, s, offset, count))
+      if (rt_island_release_slice(m, s, offset, count, immediate))
          return;
    }
 
    if (unlikely(s->shared.flags & SIG_F_PACKED)) {
       assert(m->can_create_delta);
-      release_packed(m, s, offset, count, false);
+      release_packed(m, s, offset, count, immediate);
       return;
    }
 
@@ -7378,13 +7475,14 @@ void release_signal(rt_model_t *m, rt_signal_t *s, int offset, size_t count)
       n->flags &= ~NET_F_FORCED;
 
       rt_source_t *src = get_pseudo_source(m, n, SOURCE_FORCING);
-      deltaq_insert_pseudo_source(m, 0, src, false);
+      if (immediate) {
+         clear_pseudo_waveforms(m, n, src);
+         src->disconnected = 1;
+         update_nexus_now(m, n);
+      }
+      else
+         deltaq_insert_pseudo_source(m, 0, src, false);
    }
-}
-
-static bool heap_delete_ptr_cb(uint64_t key, void *value, void *ctx)
-{
-   return value == ctx;
 }
 
 void release_signal_now(rt_model_t *m, rt_signal_t *s, int offset,
@@ -7422,15 +7520,10 @@ void release_signal_now(rt_model_t *m, rt_signal_t *s, int offset,
       n->flags &= ~NET_F_FORCED;
 
       rt_source_t *src = get_pseudo_source(m, n, SOURCE_FORCING);
+      clear_pseudo_waveforms(m, n, src);
       src->disconnected = 1;
 
-      update_driving(m, n, true);
-
-      if (n->flags & NET_F_PENDING) {
-         // The effective value must be calculated separately
-         heap_delete(m->effective_heap, heap_delete_ptr_cb, n);
-         update_effective(m, n);
-      }
+      update_nexus_now(m, n);
    }
 }
 

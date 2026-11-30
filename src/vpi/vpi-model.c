@@ -4908,11 +4908,6 @@ static void vpi_write_signal(c_abstractDecl *d, rt_signal_t *s,
 
    switch (flags & 0xff) {
    case vpiForceFlag:
-      if (is_var) {
-         // The forced value of a variable is seen immediately
-         release_signal(m, s, d->offset, count);
-         deposit_signal(m, s, values, d->offset, count);
-      }
       force_signal(m, s, values, d->offset, count);
       break;
    case vpiReleaseFlag:
@@ -9167,15 +9162,8 @@ static int hdl_write(hdl_target_t *t, const svLogicVecVal *value, bool force)
       if (rt_island_put_bytes(model, t->signal, vals, t->offset, t->count, force))
          return 1;
    }
-   if (force) {
-      // The forced value of a variable is seen immediately
-      if (t->is_var) {
-         release_signal(model, t->signal, t->offset, t->count);
-         deposit_signal(model, t->signal, vals, t->offset, t->count);
-      }
-
+   if (force)
       force_signal(model, t->signal, vals, t->offset, t->count);
-   }
    else
       deposit_signal(model, t->signal, vals, t->offset, t->count);
 

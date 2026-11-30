@@ -1,9 +1,8 @@
 set -xe
 
-# KNOWN DIFFERENCE (an island bug): force and release of a net that a
-# continuous assignment drives, here a gated clock that feeds a leaf island.
-# After the release --rtl-islands=off keeps the forced value until the
-# driver changes, an island computes the driver's value at once.
+# Force and release of a variable driven by a continuous assignment, here a
+# gated clock that feeds a leaf island.  Every island mode must log what
+# --rtl-islands=off logs (IEEE 1800-2017 10.6.2).
 
 . "$TESTDIR/regress/probe_common.sh"
 
@@ -29,4 +28,4 @@ endmodule
 EOF
 
 export NVC_PROBE_SCRIPT='58:force:top.gclk:1;66:get:top.u2.cnt;66:get:top.u2.q;76:release:top.gclk;77:get:top.u2.cnt;90:scan'
-probe_modes_xfail "release of a forced continuous-assignment net" vpi_probe top t.sv
+probe_modes vpi_probe top t.sv

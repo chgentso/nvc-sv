@@ -1934,9 +1934,10 @@ static bool sv_select_const(const analyze_ctx_t *ctx, vlog_node_t v,
       || (ctx->flat && gen_eval_const(v, NULL, out));
 }
 
-static bool sv_expr_exact_bit_range(const analyze_ctx_t *ctx, vlog_node_t expr,
-                                    uint32_t *sig_idx_out, uint64_t *bit_lo_out,
-                                    uint64_t *bit_hi_out, hset_t *locals)
+static bool sv_expr_bit_range(const analyze_ctx_t *ctx, vlog_node_t expr,
+                              uint32_t *sig_idx_out, uint64_t *bit_lo_out,
+                              uint64_t *bit_hi_out, hset_t *locals,
+                              bool *exact_out)
 {
    vlog_node_t steps[16];
    int nsteps = 0;
@@ -2158,7 +2159,18 @@ static bool sv_expr_exact_bit_range(const analyze_ctx_t *ctx, vlog_node_t expr,
       *bit_lo_out = 0;
       *bit_hi_out = total_bits > 0 ? total_bits - 1 : 0;
    }
+   if (exact_out != NULL)
+      *exact_out = exact;
    return true;
+}
+
+static bool sv_expr_exact_bit_range(const analyze_ctx_t *ctx, vlog_node_t expr,
+                                    uint32_t *sig_idx_out, uint64_t *bit_lo_out,
+                                    uint64_t *bit_hi_out, hset_t *locals)
+{
+   // The whole signal when the range is not known
+   return sv_expr_bit_range(ctx, expr, sig_idx_out, bit_lo_out, bit_hi_out,
+                            locals, NULL);
 }
 
 static void record_lvalue_write_ranges(check_ctx_t *cc, vlog_node_t lhs)
@@ -3041,6 +3053,113 @@ static bool island_proc_writes(const island_proc_t *ip, uint32_t sig)
    return false;
 }
 
+// A term of an implicit sensitivity list selecting bits of an island signal
+typedef struct {
+   uint32_t gs;
+   uint64_t lo, hi;
+} island_term_key_t;
+
+static vlog_node_t island_comb_ctrl(vlog_node_t s)
+{
+   // The implicit sensitivity list of an always_comb block (simp_always)
+   if (vlog_stmts(s) != 1)
+      return NULL;
+
+   vlog_node_t b = vlog_stmt(s, 0);
+   if (vlog_kind(b) != V_SEQ_BLOCK || vlog_stmts(b) != 2)
+      return NULL;
+
+   vlog_node_t timing = vlog_stmt(b, 1);
+   if (vlog_kind(timing) != V_TIMING)
+      return NULL;
+
+   vlog_node_t ctrl = vlog_value(timing);
+   return vlog_kind(ctrl) == V_EVENT_CONTROL ? ctrl : NULL;
+}
+
+static bool island_expr_in_elem(analyze_ctx_t *ctx, const vlog_island_t *isl,
+                                uint32_t lidx, vlog_node_t expr)
+{
+   // True if the value of an expression selecting from island signal LIDX
+   // is a vector: not a whole unpacked array or a part of one with more
+   // than one element
+   const island_sig_t *sig = &(isl->sigs[lidx]);
+   if (sig->nelems == 1)
+      return true;
+
+   uint32_t gs;
+   uint64_t lo, hi;
+   if (!sv_expr_exact_bit_range(ctx, expr, &gs, &lo, &hi, NULL))
+      return false;
+
+   return hi - lo < sig->width && lo / sig->width == hi / sig->width;
+}
+
+static bool sv_expr_const_bit_range(const analyze_ctx_t *ctx,
+                                    vlog_node_t expr, uint32_t *sig_idx_out,
+                                    uint64_t *bit_lo_out,
+                                    uint64_t *bit_hi_out)
+{
+   // The bits a select with constant indices picks out of a signal (the
+   // numbering of island_bit_range_t), false when not known exactly: also
+   // when the range is not as wide as the expression
+   bool exact;
+   if (!sv_expr_bit_range(ctx, expr, sig_idx_out, bit_lo_out, bit_hi_out,
+                          NULL, &exact) || !exact)
+      return false;
+
+   return *bit_hi_out >= *bit_lo_out
+      && *bit_hi_out - *bit_lo_out + 1 == vlog_width(expr);
+}
+
+static uint64_t island_range_mask(const island_sig_t *sig, uint64_t lo,
+                                  uint64_t hi)
+{
+   // Bits [lo, hi] of an island signal of at most 64 bits, counting from
+   // the least significant, or zero for a wider signal
+   if (sig->nelems != 1 || sig->width > 64 || hi >= sig->width)
+      return 0;
+
+   // The offsets count from the most significant bit
+   const uint64_t width = hi - lo + 1;
+   const uint64_t lsb = sig->width - 1 - hi;
+   return (width == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << width) - 1)) << lsb;
+}
+
+static uint64_t island_select_mask(analyze_ctx_t *ctx, const island_sig_t *sig,
+                                   vlog_node_t expr)
+{
+   // The bits of an island signal of at most 64 bits a constant select
+   // selects, counting from the least significant, or zero
+   if (vlog_kind(expr) == V_REF)
+      return 0;
+
+   uint32_t gs;
+   uint64_t lo, hi;
+   bool exact;
+   if (!sv_expr_bit_range(ctx, expr, &gs, &lo, &hi, NULL, &exact) || !exact)
+      return 0;
+
+   return island_range_mask(sig, lo, hi);
+}
+
+static bool island_event_in_elem(analyze_ctx_t *ctx, vlog_node_t ev)
+{
+   // False if the expression of an event selects more than one element of
+   // an unpacked array signal
+   uint32_t gs;
+   uint64_t lo, hi;
+   if (vlog_kind(ev) != V_EVENT
+       || !sv_expr_exact_bit_range(ctx, vlog_value(ev), &gs, &lo, &hi, NULL))
+      return true;
+
+   const sig_meta_t *s = &(ctx->sigs[gs]);
+   if (s->nelems <= 1)
+      return true;
+
+   return hi - lo < s->width && lo / s->width == hi / s->width;
+}
+
 static bool range_covered(const island_bit_range_t *r, uint32_t n,
                           uint32_t sig, uint64_t lo, uint64_t hi)
 {
@@ -3066,17 +3185,22 @@ static void island_scan_ranges(const analyze_ctx_t *ctx, vlog_node_t stmt,
                                const int *g_to_l, island_bit_range_t **ranges,
                                uint32_t *nranges, bool *whole);
 
-static void island_arm_ranges(analyze_ctx_t *ctx, const int *g_to_l,
-                              island_proc_t *ip, vlog_node_t ctrl,
-                              const int *gidx)
+static void island_arm_ranges(analyze_ctx_t *ctx, const vlog_island_t *isl,
+                              const int *g_to_l, island_proc_t *ip,
+                              vlog_node_t ctrl, const int *gidx)
 {
    // The bits each event expression selects, and whether the block reads
    // only those bits (then running it again without an event changes
    // nothing, IEEE 1800-2017 9.4.2: an event is a change of the value of
-   // the expression, so a block waiting on a[1] does not see a[0] change)
+   // the expression, so a block waiting on a[1] does not see a[0] change).
+   // The same ranges give arm_mask: an update that changes a bit of the
+   // range of an expression which is a part of its signal is an event of
+   // the block even when a later update of the time step restores it
+   // (vlog_island_arm_after_store)
    const unsigned np = ip->n_arm;
    ip->arm_lo = xmalloc_array(np, sizeof(uint64_t));
    ip->arm_hi = xmalloc_array(np, sizeof(uint64_t));
+   ip->arm_mask = xcalloc_array(np, sizeof(uint64_t));
 
    island_bit_range_t *ev LOCAL =
       xmalloc_array(MAX(np, 1u), sizeof(island_bit_range_t));
@@ -3088,16 +3212,16 @@ static void island_arm_ranges(analyze_ctx_t *ctx, const int *g_to_l,
 
       vlog_node_t val = vlog_value(vlog_param(ctrl, k));
       if (vlog_kind(val) != V_REF) {
-         // sv_expr_exact_bit_range gives the whole signal for a select it
-         // cannot place (a non-constant index, for example): a range that
-         // is not as wide as the expression is not known
+         // A select whose bits are not known exactly (a non-constant
+         // index, for example) may select any bit of the signal
          uint32_t sig;
          uint64_t lo, hi;
-         if (sv_expr_exact_bit_range(ctx, val, &sig, &lo, &hi, NULL)
-             && sig == (uint32_t)gidx[k] && hi >= lo
-             && hi - lo + 1 == vlog_width(val)) {
+         if (sv_expr_const_bit_range(ctx, val, &sig, &lo, &hi)
+             && sig == (uint32_t)gidx[k]) {
             ip->arm_lo[k] = lo;
             ip->arm_hi[k] = hi;
+            ip->arm_mask[k] =
+               island_range_mask(&(isl->sigs[ip->arm_sig[k]]), lo, hi);
          }
          else
             ip->arm_dyn = true;
@@ -3184,12 +3308,15 @@ static void island_layout_arm(analyze_ctx_t *ctx, vlog_island_t *isl,
          tmp_bytes = MAX(tmp_bytes, 2u * plane);
       }
 
-      island_arm_ranges(ctx, g_to_l, ip, ctrl, gidx);
+      island_arm_ranges(ctx, isl, g_to_l, ip, ctrl, gidx);
    }
 
    // Run guards (island_proc_t guard_off): the block is fused, so its
    // sensitivity is the signals it reads, all of them island signals,
-   // except those it writes itself
+   // except those it writes itself.  An always_comb block compares the
+   // values of the expressions of its implicit sensitivity list instead,
+   // which is when it runs without islands: a block which reports unique
+   // or priority violations runs again only when one of them changed.
    int *l_to_g LOCAL = xmalloc_array(MAX(1u, isl->nsigs), sizeof(int));
    for (uint32_t gs = 0; gs < ctx->nsigs; gs++) {
       if (g_to_l[gs] >= 0)
@@ -3197,33 +3324,107 @@ static void island_layout_arm(analyze_ctx_t *ctx, vlog_island_t *isl,
    }
    for (uint32_t i = 0; i < isl->nprocs; i++) {
       island_proc_t *ip = &(isl->procs[i]);
-      if (ip->kind != IPROC_COMB || ip->arm_off != 0)
+      if (ip->kind != IPROC_COMB)
          continue;
+
+      const bool reports = vlog_stmt_unique_kind(ip->stmt) != 0;
+      ip->reports = reports;
+
+      if (ip->arm_off != 0) {
+         // The event expressions are compared by value, but a whole
+         // unpacked array does not fit the copy (vlog_island_arm_fits)
+         vlog_node_t ctrl = vlog_island_event_ctrl(ip->stmt);
+         for (unsigned k = 0; reports && k < ip->n_arm; k++) {
+            if (!island_expr_in_elem(ctx, isl, ip->arm_sig[k],
+                                     vlog_value(vlog_param(ctrl, k))))
+               ip->no_fuse = true;
+         }
+         continue;
+      }
 
       const vlog_always_kind_t ak = vlog_subkind(ip->stmt);
       bool star = false;
+      vlog_node_t comb_ctrl = NULL;
       if (ak == V_ALWAYS_PLAIN) {
          vlog_node_t ctrl = vlog_island_event_ctrl(ip->stmt);
-         if (ctrl == NULL || vlog_params(ctrl) > 0)
+         if (ctrl == NULL || vlog_params(ctrl) > 0) {
+            ip->no_fuse = reports;
             continue;   // An event list not on island signals
+         }
          star = true;
       }
-      else if (ak != V_ALWAYS_COMB && ak != V_ALWAYS_COMB_DONE)
+      else if (ak == V_ALWAYS_COMB_DONE) {
+         if ((comb_ctrl = island_comb_ctrl(ip->stmt)) == NULL) {
+            ip->no_fuse = reports;
+            continue;
+         }
+      }
+      else {
+         ip->no_fuse = reports;
          continue;
+      }
 
+      const uint32_t nterms =
+         comb_ctrl != NULL ? vlog_params(comb_ctrl) : ip->nreads;
+      int *term_sig LOCAL = xmalloc_array(MAX(nterms, 1u), sizeof(int));
+      island_term_key_t *keys LOCAL =
+         xmalloc_array(MAX(nterms, 1u), sizeof(island_term_key_t));
+      uint32_t nkeys = 0;
       uint32_t n = 0, bytes = 0;
       bool ok = true;
-      for (uint32_t r = 0; r < ip->nreads && ok; r++) {
-         if (island_proc_writes(ip, ip->reads[r]))
+      for (uint32_t r = 0; r < nterms && ok; r++) {
+         int lidx;
+         if (comb_ctrl != NULL) {
+            vlog_node_t ev = vlog_param(comb_ctrl, r);
+            const int gs = island_event_base(ctx, ev);
+            if (gs < 0 || (lidx = g_to_l[gs]) < 0) {
+               ok = false;
+               break;
+            }
+            else if (!island_expr_in_elem(ctx, isl, lidx, vlog_value(ev))) {
+               ok = false;
+               break;
+            }
+         }
+         else
+            lidx = ip->reads[r];
+
+         term_sig[r] = -1;
+         if (island_proc_writes(ip, lidx))
             continue;
-         const island_sig_t *sig = &(isl->sigs[ip->reads[r]]);
-         const uint32_t plane = sig->nwords * sig->nelems * 8u;
-         ok = sig->nelems == 1 && sig->nwords <= ISLAND_GUARD_MAX_WORDS;
-         bytes += sig->two_state ? plane : 2u * plane;
+         if (comb_ctrl != NULL) {
+            // The implicit sensitivity list has a term for every read of
+            // a signal: terms selecting the same bits have the same value
+            vlog_node_t expr = vlog_value(vlog_param(comb_ctrl, r));
+            uint32_t tgs;
+            uint64_t tlo, thi;
+            if (sv_expr_exact_bit_range(ctx, expr, &tgs, &tlo, &thi, NULL)) {
+               bool dup = false;
+               for (uint32_t q = 0; q < nkeys && !dup; q++)
+                  dup = keys[q].gs == tgs && keys[q].lo == tlo
+                     && keys[q].hi == thi;
+               if (dup)
+                  continue;
+               keys[nkeys++] = (island_term_key_t){ tgs, tlo, thi };
+            }
+         }
+         const island_sig_t *sig = &(isl->sigs[lidx]);
+         if (comb_ctrl != NULL) {
+            ok = sig->nwords <= ISLAND_GUARD_MAX_WORDS;
+            bytes += 2u * sig->nwords * 8u;
+         }
+         else {
+            const uint32_t plane = sig->nwords * sig->nelems * 8u;
+            ok = sig->nelems == 1 && sig->nwords <= ISLAND_GUARD_MAX_WORDS;
+            bytes += sig->two_state ? plane : 2u * plane;
+         }
+         term_sig[r] = lidx;
          n++;
       }
-      if (!ok || bytes > ISLAND_GUARD_MAX_BYTES)
+      if (!ok || bytes > ISLAND_GUARD_MAX_BYTES) {
+         ip->no_fuse = reports;
          continue;
+      }
 
       ip->guard_off = offset;
       offset += 8u;
@@ -3231,19 +3432,39 @@ static void island_layout_arm(analyze_ctx_t *ctx, vlog_island_t *isl,
       ip->n_guard = n;
       ip->guard_sig = xmalloc_array(MAX(n, 1u), sizeof(uint32_t));
       ip->guard_snap = xmalloc_array(MAX(n, 1u), sizeof(uint32_t));
+      ip->guard_plane = xmalloc_array(MAX(n, 1u), sizeof(uint32_t));
       ip->guard_init = xmalloc_array(MAX(n, 1u), sizeof(bool));
+      if (comb_ctrl != NULL) {
+         ip->guard_expr = xmalloc_array(MAX(n, 1u), sizeof(vlog_node_t));
+         ip->guard_mask = xcalloc_array(MAX(n, 1u), sizeof(uint64_t));
+      }
       uint32_t k = 0;
-      for (uint32_t r = 0; r < ip->nreads; r++) {
-         if (island_proc_writes(ip, ip->reads[r]))
+      for (uint32_t r = 0; r < nterms; r++) {
+         if (term_sig[r] < 0)
             continue;
-         const uint32_t lidx = ip->reads[r];
+         const uint32_t lidx = term_sig[r];
          const island_sig_t *sig = &(isl->sigs[lidx]);
-         const uint32_t plane = sig->nwords * sig->nelems * 8u;
          ip->guard_sig[k] = lidx;
          ip->guard_snap[k] = offset;
          ip->guard_init[k] = island_sig_init_event(ctx, isl, l_to_g[lidx],
                                                    lidx);
-         offset += sig->two_state ? plane : 2u * plane;
+         if (comb_ctrl != NULL) {
+            ip->guard_expr[k] = vlog_value(vlog_param(comb_ctrl, r));
+            if (!reports || !sig->arm_evt)
+               ;
+            else if (vlog_kind(ip->guard_expr[k]) != V_REF)
+               ip->guard_mask[k] =
+                  island_select_mask(ctx, sig, ip->guard_expr[k]);
+            else if (sig->nelems == 1 && sig->width <= 64)
+               ip->guard_mask[k] = ~UINT64_C(0) >> (64 - sig->width);
+            ip->guard_plane[k] = sig->nwords * 8u;
+            offset += 2u * ip->guard_plane[k];
+         }
+         else {
+            ip->guard_plane[k] = sig->nwords * sig->nelems * 8u;
+            offset += sig->two_state ? ip->guard_plane[k]
+               : 2u * ip->guard_plane[k];
+         }
          k++;
       }
    }
@@ -3322,6 +3543,21 @@ static void check_always_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
       else {
          for (unsigned i = 0; i < vlog_stmts(s) && ok; i++)
             ok = check_stmt(&cc, vlog_stmt(s, i));
+      }
+
+      // A block which reports unique or priority violations must run
+      // again only after an event on its sensitivity list, which a run
+      // guard cannot tell for more than one element of an unpacked array
+      // (island_layout_arm)
+      vlog_node_t comb_ctrl;
+      if (ok && vlog_stmt_unique_kind(s) != 0
+          && (comb_ctrl = island_comb_ctrl(s)) != NULL) {
+         for (unsigned i = 0; i < vlog_params(comb_ctrl) && ok; i++) {
+            if (!island_event_in_elem(ctx, vlog_param(comb_ctrl, i))) {
+               fail_proc(&cc, IPROC_EJ_NON_RTL_SENSITIVITY);
+               ok = false;
+            }
+         }
       }
 
       if (ok) {
@@ -4776,8 +5012,14 @@ static vlog_island_t *build_island(analyze_ctx_t *ctx, uint32_t island_id)
    for (uint32_t i = 0; i < p_indices.count; i++) {
       const proc_meta_t *pm = &(ctx->procs[p_indices.items[i]]);
       vlog_node_t ctrl = NULL;
-      if (pm->kind == IPROC_COMB && vlog_kind(pm->stmt) == V_ALWAYS)
+      if (pm->kind == IPROC_COMB && vlog_kind(pm->stmt) == V_ALWAYS) {
          ctrl = vlog_island_event_ctrl(pm->stmt);
+         // Also an always_comb block which reports unique or priority
+         // violations (island_proc_t guard_mask)
+         if (ctrl == NULL && vlog_subkind(pm->stmt) == V_ALWAYS_COMB_DONE
+             && vlog_stmt_unique_kind(pm->stmt) != 0)
+            ctrl = island_comb_ctrl(pm->stmt);
+      }
       for (unsigned k = 0; ctrl != NULL && k < vlog_params(ctrl); k++) {
          const int gs = island_event_base(ctx, vlog_param(ctrl, k));
          if (gs >= 0 && g_to_l[gs] >= 0)
@@ -5058,8 +5300,12 @@ void vlog_island_plan_free(vlog_island_plan_t *plan)
          free(isl->procs[j].arm_hi);
          free(isl->procs[j].wranges);
          free(isl->procs[j].rranges);
+         free(isl->procs[j].arm_mask);
          free(isl->procs[j].guard_sig);
          free(isl->procs[j].guard_snap);
+         free(isl->procs[j].guard_plane);
+         free(isl->procs[j].guard_expr);
+         free(isl->procs[j].guard_mask);
          free(isl->procs[j].guard_init);
       }
       for (uint32_t j = 0; j < isl->ndomains; j++)

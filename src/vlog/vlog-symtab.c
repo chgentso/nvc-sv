@@ -294,15 +294,8 @@ static bool is_subroutine(vlog_node_t container)
    }
 }
 
-static void check_forward_ref(vlog_node_t v, vlog_node_t d)
+static bool is_forward_data_decl(vlog_node_t d)
 {
-   // As an extension, an argument of a system task or function may refer
-   // to a variable, net or parameter declared later, which the LRM only
-   // allows for hierarchical names (23.6)
-
-   if (vlog_kind(v) != V_REF)
-      return;
-
    switch (vlog_kind(d)) {
    case V_VAR_DECL:
    case V_NET_DECL:
@@ -312,10 +305,20 @@ static void check_forward_ref(vlog_node_t v, vlog_node_t d)
    case V_PARAM_DECL:
    case V_LOCALPARAM:
    case V_GENVAR_DECL:
-      break;
+      return true;
    default:
-      return;
+      return false;
    }
+}
+
+static void check_forward_ref(vlog_node_t v, vlog_node_t d)
+{
+   // As an extension, an argument of a system task or function may refer
+   // to a variable, net or parameter declared later, which the LRM only
+   // allows for hierarchical names (23.6)
+
+   if (vlog_kind(v) != V_REF || !is_forward_data_decl(d))
+      return;
 
    diag_t *dg = diag_new(DIAG_WARN, vlog_loc(v));
    diag_printf(dg, "%pQ is used before its declaration", vlog_ident(v));
@@ -383,6 +386,11 @@ void vlog_symtab_pop(vlog_symtab_t *st)
       vlog_node_t d = vlog_symtab_query(st, vlog_ident(v));
       if (d != NULL && is_implicit_net(d))
          vlog_set_ref(v, d);
+      else if (d != NULL && relaxed_rules() && is_forward_data_decl(d)) {
+         // Declared after its use in an expression: see vlog_symtab_lookup
+         check_forward_ref(v, d);
+         vlog_set_ref(v, d);
+      }
       else if (st->top->parent != NULL
                && (st->top->parent->container != NULL
                    || is_subroutine(st->top->container)))
@@ -1253,6 +1261,13 @@ void vlog_symtab_lookup(vlog_symtab_t *st, vlog_node_t v)
          }
          else if (st->forward_net) {
             APUSH(st->top->net_deferred, v);
+            break;
+         }
+         else if (relaxed_rules() && home != NULL) {
+            // The LRM requires a declaration before use (6.5) but other
+            // tools accept a net or variable declared later: warn when
+            // it is found by vlog_symtab_pop
+            APUSH(st->top->deferred, v);
             break;
          }
          // Fall-through

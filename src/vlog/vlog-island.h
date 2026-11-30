@@ -144,6 +144,10 @@ typedef struct {
    uint32_t          *arm_plane;
    uint32_t          *arm_sig;
    bool              *arm_init;
+   // Bits of signal arm_sig[k] event expression k selects, when it is a
+   // constant select of a signal of at most 64 bits which is not the
+   // whole signal, else zero
+   uint64_t          *arm_mask;
    uint32_t           arm_tmp;   // Scratch planes shared by the island
    // Bits [arm_lo[k], arm_hi[k]] of island signal arm_sig[k] that event
    // expression k selects, numbered as island_bit_range_t (the whole
@@ -173,13 +177,30 @@ typedef struct {
    // runs, see ISLAND_GUARD_*), guard_snap[k] the a-plane offset of the
    // copy of island signal guard_sig[k] (b plane after it), guard_init[k]
    // as arm_init; guard_star for always @*, which waits for an event at
-   // time zero
+   // time zero.  The guard of an always_comb block compares the values of
+   // the expressions of its implicit sensitivity list (guard_expr[k], with
+   // its b plane guard_plane[k] bytes after guard_snap[k]) instead of
+   // whole signals; guard_expr is NULL for an always @* block.
    uint32_t           guard_off;
    uint32_t           n_guard;
    uint32_t          *guard_sig;
    uint32_t          *guard_snap;
+   uint32_t          *guard_plane;
+   vlog_node_t       *guard_expr;
+   // Of a block which reports unique or priority violations: the bits of
+   // signal guard_sig[k] its expression selects (see arm_mask, and all
+   // bits for a whole signal), zero if not known.  An update of a
+   // flip-flop process which changes one of them makes the block run
+   // after the commit, even when a later update of the time step restores
+   // the old value.
+   uint64_t          *guard_mask;
    bool              *guard_init;
    bool               guard_star;
+   // Reports unique or priority violations and so must not run again
+   // without an event, but neither guard_off nor arm_off can tell exactly
+   // when it has one: the block is not fused
+   bool               no_fuse;
+   bool               reports;   // Has unique or priority statements
 } island_proc_t;
 
 // State word of an island_proc_t run guard

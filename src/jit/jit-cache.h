@@ -64,6 +64,9 @@ void jit_cache_prepare_slots(jit_cache_t *cache, jit_func_t *f, bool huge,
                              uint32_t **slot_map_out, unsigned *nslots_out,
                              bool *uses_cpool_out);
 
+void jit_cache_derive_key(const jit_cache_key_t *base, const char *tag,
+                          jit_cache_key_t *key_out);
+
 bool jit_cache_lookup(jit_cache_t *cache, const jit_cache_key_t *key,
                       void **data_out, size_t *size_out);
 
