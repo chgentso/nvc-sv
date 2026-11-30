@@ -41898,10 +41898,12 @@ static void vlog_island_arm_after_store(vlog_gen_t *g, uint32_t a_off,
          else if (whole)
             mask = 0;
 
-         // A block which reports unique or priority violations also runs
+         // A block which reports unique or priority violations, or reads
+         // bits outside its event expressions (arm_recheck), also runs
          // again after an update which changes those bits and a later one
-         // of the time step which restores them
-         if (stride != 0 && ip->reports && mask != 0)
+         // of the time step which restores them: either compares values
+         // once it ran, which misses that event
+         if (stride != 0 && (ip->reports || ip->arm_recheck) && mask != 0)
             waiting = mir_build_or(
                mu, waiting,
                mir_build_cmp(mu, MIR_CMP_EQ, word,
@@ -42290,11 +42292,12 @@ static void vlog_lower_island_comb_proc(vlog_gen_t *g, const island_proc_t *ip,
    g->island_cur_proc = pidx;
 
    // A block that reports unique or priority case violations must not
-   // run again without an event: it would report them again
+   // run again without an event: it would report them again; nor one
+   // that reads bits its event expressions do not select
    const bool recheck = ip->kind == IPROC_COMB && ukind[pidx] != 0;
    mir_block_t after_bb = MIR_NULL_BLOCK;
    if (ip->arm_off != 0)
-      after_bb = vlog_island_arm_check(g, ip, recheck);
+      after_bb = vlog_island_arm_check(g, ip, recheck || ip->arm_recheck);
    else if (ip->guard_off != 0 && g->island != NULL
             && (recheck || ip->guard_star))
       after_bb = vlog_island_guard_check(g, ip, recheck);
