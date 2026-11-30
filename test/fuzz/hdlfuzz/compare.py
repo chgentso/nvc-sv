@@ -28,6 +28,7 @@
 Every normalisation is a named rule recorded on the Difference.
 """
 
+import os
 import re
 from collections import Counter
 from dataclasses import dataclass, field
@@ -449,12 +450,16 @@ class Verdict:
         return ds[0].signature(group) if ds else ""
 
 
-def compare_case(results, ref="ref", levels=("L0", "L1", "L3"),
+def compare_case(results, ref=None, levels=("L0", "L1", "L3"),
                  report_stable=False, meta=None):
     """Compare the config results of one case against the reference config
     (nvc configs: L0, L1; GHDL and Icarus: L0, L2, L3; Verilator: L0 and
     the 2-state projection of the sampler and final lines).  meta is the
-    case's run block (clean_from for the 2-state projection)."""
+    case's run block (clean_from for the 2-state projection).  The
+    reference is "ref" unless HDLFUZZ_REF names another config (the
+    --2state configs)."""
+    if ref is None:
+        ref = os.environ.get("HDLFUZZ_REF") or "ref"
     meta = meta or {}
     v = Verdict()
     r = results.get(ref)
