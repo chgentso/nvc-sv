@@ -1,9 +1,10 @@
 // Release of forced nets svsim drives: a combinational output and a
 // clock copy (SVSIM_CF_COPY) that a kernel process and a flip-flop look
-// at.  The net keeps its forced value until svsim runs its writer again,
-// which gives it the value of the writer with one event when that
-// differs, as --rtl-islands=off does (the kernel drivers of the net are
-// not those of svsim: a release must not go through their value)
+// at.  A released net takes the value of its writer at once (IEEE
+// 1800-2017 10.6.2: a read right after the release sees it), with one
+// event when that differs, as --rtl-islands=off does (the kernel drivers
+// of the net are not those of svsim: a release must not go through their
+// value)
 
 module svsim_release1_and(input a, input b, output y);
    assign y = a & b;
@@ -37,11 +38,11 @@ module svsim_release1;
    initial begin
       #12 a = 1;
       #10 force u.y = 1'b0;
-      #10 release u.y;            // Writer gives 1: one posedge
+      #10 release u.y;            // Writer gives 1: one posedge, y=1
       $display("%0t released y=%b", $time, y);
       #10 force u.y = 1'b1;
       #5 a = 0;
-      #5 release u.y;             // Writer gives 0: one negedge
+      #5 release u.y;             // Writer gives 0: one negedge, y=0
       $display("%0t released y=%b", $time, y);
       #10 force u.y = 1'b0;
       #10 release u.y;            // Writer gives 0: no event

@@ -14192,8 +14192,13 @@ bool rt_island_put_packed(rt_model_t *m, rt_signal_t *sig,
 bool rt_island_release_slice(rt_model_t *m, rt_signal_t *sig,
                              uint32_t offset, uint32_t count, bool immediate)
 {
-   if (unlikely(rt_svsim_owns(sig)))
-      return rt_svsim_vpi_release_slice(m, sig, offset, count);
+   if (unlikely(rt_svsim_owns(sig))) {
+      if (!rt_svsim_vpi_release_slice(m, sig, offset, count))
+         return false;
+      else if (immediate)
+         rt_svsim_release_now(m, sig);   // Its writer runs at once
+      return true;
+   }
    rt_island_mgr_t *mgr = rt_island_model_mgr(m);
    if (mgr == NULL || mgr->sig_map == NULL || sig == NULL || count == 0)
       return false;
@@ -14411,14 +14416,6 @@ bool rt_island_release_slice(rt_model_t *m, rt_signal_t *sig,
                                                   &cov, &cov_heap);
    free(cov_heap);
    return all_covered;
-}
-
-void rt_island_vpi_release_now(rt_model_t *m, rt_signal_t *sig)
-{
-   // After rt_island_vpi_release_slice of a net: the islands evaluated
-   // its writer already (island_eval_comb_now), svsim does it now
-   if (unlikely(rt_svsim_owns(sig)))
-      rt_svsim_release_now(m, sig);
 }
 
 bool rt_island_vpi_release_slice(rt_model_t *m, rt_signal_t *sig,

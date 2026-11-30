@@ -8,13 +8,13 @@
 22 negedge y
 25 posedge c2 q=04
 30 negedge c2 q=0d
-32 released y=0
+32 released y=1
 32 posedge y
 35 posedge c2 q=0d
 40 negedge c2 q=28
 45 posedge c2 q=28
 50 negedge c2 q=79
-52 released y=1
+52 released y=0
 52 negedge y
 55 posedge c2 q=79
 60 negedge c2 q=6c

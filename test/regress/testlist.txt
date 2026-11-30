@@ -3648,3 +3648,4 @@ svforce_imm2    verilog
 svforce_imm3    verilog,gold
 vlog_island_force_imm1 verilog
 vlog_island_recheck2 shell
+svsim_force_imm1 shell
