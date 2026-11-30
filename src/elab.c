@@ -10776,7 +10776,9 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
       .pool      = pool_new(),
    };
 
+   vlog_lower_set_elaborating(true);
    call_with_model(m, elab_root_cb, &ctx);
+   vlog_lower_set_elaborating(false);
 
    tree_set_ival(e, vlog_design_precision());
 

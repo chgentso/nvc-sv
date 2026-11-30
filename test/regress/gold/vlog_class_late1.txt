@@ -1,0 +1,5 @@
+class vlog_class_late1_pk::item class vlog_class_late1_sub.local_item
+1
+class vlog_class_late1_late.late_item
+3 7 3
+class vlog_class_late1_pk::item 1
