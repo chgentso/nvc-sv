@@ -3667,8 +3667,9 @@ static void island_spec_whole_read(rt_island_t *isl, rt_island_sig_t *s);
 static void island_clk_fanout(rt_model_t *m, rt_island_t *isl,
                               const rt_island_sig_t *s);
 
-static void island_sync_out_sig(rt_model_t *m, rt_island_t *isl,
-                                rt_island_sig_t *s)
+__attribute__((noinline))
+static void island_sync_out_sig_slow(rt_model_t *m, rt_island_t *isl,
+                                     rt_island_sig_t *s)
 {
    if (unlikely(s->flags & RT_ISIG_CLK_FANOUT))
       island_clk_fanout(m, isl, s);
@@ -3896,6 +3897,32 @@ static void island_sync_out_sig(rt_model_t *m, rt_island_t *isl,
       deposit_signal(m, sig, out_bytes, s->sig_offset, total);
 
    free(heap_buf);
+}
+
+// Most calls find the value of a one word output unchanged: that case is
+// decided here without the frame of the full function (the same memo test
+// as the start of island_sync_out_sig_slow)
+static inline void island_sync_out_sig(rt_model_t *m, rt_island_t *isl,
+                                       rt_island_sig_t *s)
+{
+   const uint32_t memo_mask = RT_ISIG_CLK_FANOUT | RT_ISIG_SPEC_ROWS
+      | RT_ISIG_STD_LOGIC9 | RT_ISIG_LAST_OUT_VALID | RT_ISIG_SOLE_OWNER;
+   if (likely((s->flags & memo_mask)
+              == (RT_ISIG_LAST_OUT_VALID | RT_ISIG_SOLE_OWNER))
+       && s->nelems == 1 && s->nwords == 1 && isl->mgr->fast
+       && !isl->has_forces && s->ext_write_watch == NULL) {
+      const uint64_t top_mask = island_top_mask(s->width);
+      const uint64_t *src_a = (const uint64_t *)(isl->state + s->a_off);
+      const uint64_t a0 = src_a[0] & top_mask;
+      const uint64_t b0 = (s->flags & RT_ISIG_TWO_STATE)
+         ? 0u : (((const uint64_t *)(isl->state + s->b_off))[0] & top_mask);
+      if (s->last_out_a == a0 && s->last_out_b == b0) {
+         WSTAT_COUNT(s, 2);
+         return;
+      }
+   }
+
+   island_sync_out_sig_slow(m, isl, s);
 }
 
 static void island_sync_out_slice(rt_model_t *m, rt_island_t *isl,
