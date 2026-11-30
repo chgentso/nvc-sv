@@ -92,6 +92,9 @@
 #define SVSIM_NET_FWDQ     (1u << 22)   // Quiet copy (svsim_build_edge_fwd)
 #define SVSIM_NET_MEMREL   (1u << 21)   // Kernel copy given back
                                         // (svsim_mem_release)
+#define SVSIM_NET_KNOWN    (1u << 20)   // Four-state net with a two-state
+                                        // name: its unknown bits start
+                                        // zero (svsim_unify_nets)
 #define SVSIM_NET_SLOW     (SVSIM_NET_PUB | SVSIM_NET_GLITCH | SVSIM_NET_EDGES \
                             | SVSIM_NET_FORCED | SVSIM_NET_FWD)
 
@@ -2809,20 +2812,22 @@ static uint32_t svsim_unify_nets(rt_svsim_mgr_t *mgr)
          else if (n->width != nd->width || n->nelems != nd->nelems)
             fatal_trace("svsim net %s is connected to a net of another shape",
                         svsim_desc_str(d, nd->name));
-         else if ((mgr->hot[g].flags ^ nd->flags) & SVSIM_NET_TWO_STATE)
-            fatal_trace("svsim net %s is connected to a net of another "
-                        "value set", svsim_desc_str(d, nd->name));
          else {
-            // The union of the observer flags of all its names.  A
-            // two-state name shares a signal with a four-state one only
-            // where no unknown bit can reach it (a two-state output port
-            // collapsed into a four-state net by vlog_lower_block): its
-            // cones store only plane A, so the unknown bits of the net
-            // must stay zero for the four-state readers too
+            // The union of the observer flags of all its names
             mgr->hot[g].flags |= nd->flags
                & (SVSIM_NET_PUB | SVSIM_NET_CLOCK | SVSIM_NET_INPUT
-                  | SVSIM_NET_OUTPUT | SVSIM_NET_GLITCH
-                  | SVSIM_NET_TWO_STATE);
+                  | SVSIM_NET_OUTPUT | SVSIM_NET_GLITCH);
+
+            // A two-state name shares a signal with a four-state one only
+            // where no unknown bit can reach it (a two-state output port
+            // collapsed into a four-state net by vlog_lower_block).  The
+            // global net is four-state, so that the four-state cones have
+            // their unknown words, and those words start zero and stay
+            // so: the two-state cones store only plane A
+            if ((mgr->hot[g].flags ^ nd->flags) & SVSIM_NET_TWO_STATE) {
+               mgr->hot[g].flags &= ~SVSIM_NET_TWO_STATE;
+               mgr->hot[g].flags |= SVSIM_NET_KNOWN;
+            }
          }
          if (owner.items[g] == i + 1 && owner_local.items[g] == k)
             n->a_off = inst->block_off + nd->offset;
@@ -4521,6 +4526,12 @@ void rt_svsim_reset(rt_model_t *m, rt_svsim_mgr_t *mgr)
                a[e * n->nwords + w] = msk;
                b[e * n->nwords + w] = msk;
             }
+         }
+      }
+      if (mgr->hot[g].flags & SVSIM_NET_KNOWN) {
+         for (uint32_t w = 0; w < words; w++) {
+            a[w] &= ~b[w];
+            b[w] = 0;
          }
       }
       mgr->nets[g].last_clk = svsim_edge_bit0(mgr, g);
