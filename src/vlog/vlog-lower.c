@@ -39094,10 +39094,16 @@ static void vlog_lower_deferred(mir_unit_t *mu, object_t *obj)
    vlog_gen_t g = {
       .mu        = mu,
       .mir       = mir_get_context(mu),
-      .two_state = opt_get_int(OPT_TWO_STATE) == TWO_STATE_ALL
-         || (opt_get_int(OPT_TWO_STATE) == TWO_STATE_ISLANDS
-             && vlog_island_kernel_two_state(v)),
    };
+
+   if (opt_get_int(OPT_TWO_STATE) == TWO_STATE_ALL)
+      g.two_state = true;
+   else if (opt_get_int(OPT_TWO_STATE) == TWO_STATE_ISLANDS) {
+      ident_t parent = mir_get_parent(mu);
+      ident_t root = parent == NULL ? NULL
+         : vlog_island_gen_root(g.mir, parent, NULL);
+      g.two_state = vlog_island_kernel_two_state(v, root);
+   }
 
    g.ingress_2s = g.two_state && opt_get_int(OPT_TWO_STATE) != TWO_STATE_ALL;
 

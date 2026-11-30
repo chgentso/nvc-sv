@@ -5368,24 +5368,44 @@ vlog_island_plan_t *vlog_island_analyze_flat(vlog_node_t body, bool is_mixed)
    return island_analyze(body, is_mixed, true);
 }
 
+// --2state=islands: the processes the shared (flat) analysis finds eligible.
+// A statement of an ordinary body is found by its node; the processes of a
+// generate block are lowered from copies of the statement the analysis
+// expanded, so they are found by name within the module that owns the block
 static hset_t *kernel_stmts;
+static hash_t *kernel_gen;
 
-void vlog_island_note_kernel_stmt(const island_proc_t *ip)
+static void note_two_state_proc(ident_t root, const island_proc_t *ip)
 {
-   if (opt_get_int(OPT_TWO_STATE) != TWO_STATE_ISLANDS)
-      return;
-
    if (kernel_stmts == NULL)
       kernel_stmts = hset_new(64);
 
    hset_insert(kernel_stmts, ip->stmt);
    if (ip->orig_stmt != NULL)
       hset_insert(kernel_stmts, ip->orig_stmt);
+
+   if (ip->from_gen && ip->orig_stmt != NULL && vlog_has_ident(ip->orig_stmt)) {
+      if (kernel_gen == NULL)
+         kernel_gen = hash_new(16);
+      hset_t *set = hash_get(kernel_gen, root);
+      if (set == NULL) {
+         set = hset_new(16);
+         hash_put(kernel_gen, root, set);
+      }
+      hset_insert(set, vlog_ident(ip->orig_stmt));
+   }
 }
 
-bool vlog_island_kernel_two_state(vlog_node_t stmt)
+bool vlog_island_kernel_two_state(vlog_node_t stmt, ident_t root)
 {
-   return kernel_stmts != NULL && hset_contains(kernel_stmts, stmt);
+   if (kernel_stmts != NULL && hset_contains(kernel_stmts, stmt))
+      return true;
+
+   if (kernel_gen == NULL || root == NULL || !vlog_has_ident(stmt))
+      return false;
+
+   hset_t *set = hash_get(kernel_gen, root);
+   return set != NULL && hset_contains(set, vlog_ident(stmt));
 }
 
 hset_t *vlog_island_rtl_only_decls(vlog_node_t body, bool is_mixed)
@@ -5399,7 +5419,7 @@ hset_t *vlog_island_rtl_only_decls(vlog_node_t body, bool is_mixed)
       // Every process the shared analysis finds eligible, whichever engine
       // ends up running it (an engine leaves some to the kernel)
       for (uint32_t j = 0; j < isl->nprocs; j++)
-         vlog_island_note_kernel_stmt(&(isl->procs[j]));
+         note_two_state_proc(vlog_ident(body), &(isl->procs[j]));
 
       for (uint32_t j = 0; j < isl->nsigs; j++) {
          const island_sig_t *s = &(isl->sigs[j]);

@@ -318,12 +318,11 @@ vlog_island_plan_t *vlog_island_analyze_flat(vlog_node_t body, bool is_mixed);
 vlog_node_t vlog_island_event_ctrl(vlog_node_t s);
 void vlog_island_plan_free(vlog_island_plan_t *plan);
 
-// --2state=islands: an eligible process an engine leaves to the kernel (a
-// generate block that is not fused, a glitch or wake cycle in svsim) is
-// lowered with two-state values like the island or cone it would have been
-// in, so that the nets it writes do not depend on the engine
-void vlog_island_note_kernel_stmt(const island_proc_t *ip);
-bool vlog_island_kernel_two_state(vlog_node_t stmt);
+// --2state=islands: a process the shared analysis finds eligible is
+// lowered with two-state values whichever engine runs it (or none), like the
+// island or cone it would have been in; ROOT is the module that owns the
+// generate block STMT is in (NULL outside one)
+bool vlog_island_kernel_two_state(vlog_node_t stmt, ident_t root);
 
 // --2state=islands: the variables of BODY which only eligible processes
 // write, whichever engine runs them; they start at zero rather than x

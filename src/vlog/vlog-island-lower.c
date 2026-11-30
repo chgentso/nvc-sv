@@ -1470,11 +1470,6 @@ vlog_island_lower_ctx_t *vlog_island_lower_prepare(vlog_node_t body,
       } while (changed);
       hset_free(ej_gen_orig);
 
-      for (uint32_t p = 0; p < isl->nprocs; p++) {
-         if (!m2->fused_proc[p])
-            vlog_island_note_kernel_stmt(&(isl->procs[p]));
-      }
-
       m2->n_fused_comb = 0;
       for (uint32_t c = 0; c < isl->ntopo; c++) {
          const uint32_t pidx = isl->topo_order[c];
