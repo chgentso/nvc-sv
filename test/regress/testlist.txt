@@ -3680,3 +3680,4 @@ vis_sysfn1      verilog,gold,$NVC_ACCESS=auto
 vlog_2state_div2 shell
 vis_init1       shell
 vlog_2state_isl1 shell
+vlog_2state_isl2 shell

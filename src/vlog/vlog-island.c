@@ -5395,6 +5395,12 @@ hset_t *vlog_island_rtl_only_decls(vlog_node_t body, bool is_mixed)
 
    for (uint32_t i = 0; i < plan->nislands; i++) {
       const vlog_island_t *isl = plan->islands[i];
+
+      // Every process the shared analysis finds eligible, whichever engine
+      // ends up running it (an engine leaves some to the kernel)
+      for (uint32_t j = 0; j < isl->nprocs; j++)
+         vlog_island_note_kernel_stmt(&(isl->procs[j]));
+
       for (uint32_t j = 0; j < isl->nsigs; j++) {
          const island_sig_t *s = &(isl->sigs[j]);
          if (s->rtl_only && s->gen_path == NULL && s->decl != NULL
