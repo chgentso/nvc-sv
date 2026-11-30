@@ -2289,6 +2289,181 @@ START_TEST(test_rt_comb_no_next)
 }
 END_TEST
 
+#define THUGE_SCALAR_WORDS 20000u
+#define THUGE_MEM_ELEMS    200000u
+
+static int32_t thuge_chunk(void *aux, svsim_inst_ctx_t *ctx,
+                           uint32_t local, uint32_t mode)
+{
+   (void)aux;
+   if (local == 0) {
+      // FF cone: q (offset 0) = d ^ 0x5a5a..., mem[0] = 0x12345678,
+      // mem[THUGE_MEM_ELEMS - 1] = 0x87654321
+      if (mode == SVSIM_MODE_COMMIT) {
+         uint64_t *a = ctx->a_base;
+         uint64_t *b = (uint64_t *)((char *)a + ctx->plane_delta);
+         uint64_t *na = (uint64_t *)((char *)a + ctx->next_delta);
+         uint64_t *nb = (uint64_t *)((char *)na + ctx->ff_plane_delta);
+         if (*a != *na || *b != *nb) {
+            *a = *na;
+            *b = *nb;
+            rt_svsim_mark(ctx, 2);   // q
+         }
+      }
+      else {
+         const uint64_t *da = ctx->slots[1];
+         const uint64_t *db = (uint64_t *)((char *)da + ctx->plane_delta);
+         uint64_t *na = (uint64_t *)((char *)ctx->a_base + ctx->next_delta);
+         uint64_t *nb = (uint64_t *)((char *)na + ctx->ff_plane_delta);
+         *na = *da ^ UINT64_C(0x5a5a5a5a5a5a5a5a);
+         *nb = *db;
+
+         svsim_mem_slot_t *ms = &(ctx->mems[0]);
+         const uint32_t v0 = 0x12345678u;
+         const uint32_t v1 = 0x87654321u;
+         memcpy(ms->base + ms->next_off, &v0, 4);
+         x_svsim_touch(ctx, 4, 0);
+         memcpy(ms->base + ms->next_off + (size_t)(THUGE_MEM_ELEMS - 1) * 4,
+                &v1, 4);
+         x_svsim_touch(ctx, 4, THUGE_MEM_ELEMS - 1);
+      }
+   }
+   else if (local == 1) {
+      // Comb cone: big (offset 1, THUGE_SCALAR_WORDS words) gets q+1 / q+2
+      // at its first and last words
+      const uint64_t *qa = ctx->a_base;
+      const uint64_t *qb = (uint64_t *)((char *)qa + ctx->plane_delta);
+      uint64_t *ba = ctx->a_base + 1;
+      uint64_t *bb = (uint64_t *)((char *)ba + ctx->plane_delta);
+      const uint64_t v0 = *qa + 1;
+      const uint64_t v1 = *qa + 2;
+      if (ba[0] != v0 || bb[0] != *qb
+          || ba[THUGE_SCALAR_WORDS - 1] != v1
+          || bb[THUGE_SCALAR_WORDS - 1] != *qb) {
+         ba[0] = v0;
+         bb[0] = *qb;
+         ba[THUGE_SCALAR_WORDS - 1] = v1;
+         bb[THUGE_SCALAR_WORDS - 1] = *qb;
+         rt_svsim_mark(ctx, 3);   // big
+      }
+   }
+   return SVSIM_OK;
+}
+
+START_TEST(test_rt_huge_arena)
+{
+   // Scalar arena: 20003 words * 2 planes (A, B) + 1 word * 2 (FFW A', B')
+   // = 320,064 bytes (>= 256 KB threshold -> 2 MB huge page on Linux).
+   // PackedMem arena: 200,000 * 4 B * 2 planes (2-state FFW) = 1.6 MB
+   // (>= 1 MB threshold -> 2 MB huge page on Linux).
+   const char *saved_hp = getenv("NVC_SVSIM_HUGEPAGE");
+   char *saved_copy = saved_hp != NULL ? xstrdup(saved_hp) : NULL;
+
+   uint64_t *va = xmalloc_array(THUGE_MEM_ELEMS, sizeof(uint64_t));
+   uint64_t *vb = xmalloc_array(THUGE_MEM_ELEMS, sizeof(uint64_t));
+
+   for (int pass = 0; pass < 2; pass++) {
+      setenv("NVC_SVSIM_HUGEPAGE", pass == 0 ? "1" : "0", 1);
+
+      svsim_desc_builder_t *b = svsim_desc_builder_new("huge");
+      const uint32_t clk = svsim_desc_add_port_net(b, "clk", 1, 1,
+                                                   SVSIM_NET_INPUT, 0);
+      const uint32_t d   = svsim_desc_add_port_net(b, "d", 64, 1,
+                                                   SVSIM_NET_INPUT, 1);
+      const uint32_t q   = svsim_desc_add_net(b, "q", 64, 1,
+                                              SVSIM_NET_FFW, 2);
+      const uint32_t big = svsim_desc_add_net(b, "big",
+                                              THUGE_SCALAR_WORDS * 64, 1, 0, 3);
+      const uint32_t mem = svsim_desc_add_net(b, "mem", 32, THUGE_MEM_ELEMS,
+                                              SVSIM_NET_TWO_STATE
+                                              | SVSIM_NET_FFW, 4);
+
+      const uint32_t e = svsim_desc_add_edge(b, clk, SVSIM_EDGE_POS, false);
+      const uint32_t ff_w[] = { q, mem };
+      svsim_desc_add_cone(b, SVSIM_CONE_FF, 0, 0, 0, &d, 1, ff_w, 2, e, 0);
+      svsim_desc_add_cone(b, SVSIM_CONE_ASSIGN, 0, 0, 1, &q, 1, &big, 1,
+                          SVSIM_NONE, 1);
+
+      size_t size;
+      void *blob = svsim_desc_finish(b, &size);
+      svsim_desc_builder_free(b);
+
+      tkernel_t k;
+      tk_init(&k);
+      rt_svsim_module_t *mod = rt_svsim_add_module(k.mgr, blob, size);
+      rt_svsim_module_set_chunk(mod, 0, thuge_chunk, NULL);
+
+      svsim_inst_ctx_t ctx = {};
+      uint64_t *slots[2] = {};
+      const int sclk = fake_sig(1, 0, 0);
+      const int sd   = fake_sig(64, UINT64_C(0x1122334455667788), 0);
+      sig_shared_t *sigs[5] = {
+         &(fake_sigs[sclk]->shared), &(fake_sigs[sd]->shared), NULL, NULL, NULL,
+      };
+      rt_svsim_add_instance(k.mgr, mod, &ctx, sigs, NULL, slots);
+      ck_assert(rt_svsim_finish_now(k.mgr));
+
+      rt_svsim_stats_t st;
+      rt_svsim_get_stats(k.mgr, &st);
+      ck_assert_int_eq(st.arena_words, THUGE_SCALAR_WORDS + 3);
+      ck_assert_int_eq(st.ff_words, 1);
+
+#if defined __linux__ && !ASAN_ENABLED
+      if (pass == 0) {
+         const uintptr_t hp_mask = ((uintptr_t)2 << 20) - 1;
+         ck_assert_uint_eq((uintptr_t)ctx.a_base & hp_mask, 0);
+         ck_assert_uint_eq((uintptr_t)ctx.mems[0].base & hp_mask, 0);
+      }
+#endif
+
+      tk_reset(&k);
+      ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_UPDATE));
+      ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_PROCESS));
+
+      // Trigger posedge clk -> sample -> NBA commit
+      const uint64_t one = 1, zero = 0;
+      ((uint64_t *)fake_sigs[sclk]->shared.data)[0] = 1;
+      rt_svsim_ingress(k.mgr, rt_svsim_net_id(&ctx, clk), &one, &zero, false);
+      ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_UPDATE));
+      ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_PROCESS));
+      ck_assert(rt_svsim_has_commits(k.mgr));
+      ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_NBA));
+
+      const uint64_t exp_q = UINT64_C(0x1122334455667788)
+         ^ UINT64_C(0x5a5a5a5a5a5a5a5a);
+      bool known = false;
+      ck_assert_uint_eq(tk_value(&k, rt_svsim_net_id(&ctx, q), &known), exp_q);
+      ck_assert(known);
+
+      rt_svsim_net_value(k.mgr, rt_svsim_net_id(&ctx, big), va, vb);
+      ck_assert_uint_eq(va[0], exp_q + 1);
+      ck_assert_uint_eq(vb[0], 0);
+      ck_assert_uint_eq(va[THUGE_SCALAR_WORDS - 1], exp_q + 2);
+      ck_assert_uint_eq(vb[THUGE_SCALAR_WORDS - 1], 0);
+
+      rt_svsim_net_value(k.mgr, rt_svsim_net_id(&ctx, mem), va, vb);
+      ck_assert_uint_eq(va[0], 0x12345678u);
+      ck_assert_uint_eq(vb[0], 0);
+      ck_assert_uint_eq(va[THUGE_MEM_ELEMS / 2], 0);
+      ck_assert_uint_eq(vb[THUGE_MEM_ELEMS / 2], 0);
+      ck_assert_uint_eq(va[THUGE_MEM_ELEMS - 1], 0x87654321u);
+      ck_assert_uint_eq(vb[THUGE_MEM_ELEMS - 1], 0);
+
+      tk_free(&k);
+      free(blob);
+   }
+
+   free(va);
+   free(vb);
+   if (saved_copy != NULL) {
+      setenv("NVC_SVSIM_HUGEPAGE", saved_copy, 1);
+      free(saved_copy);
+   }
+   else
+      setenv("NVC_SVSIM_HUGEPAGE", "", 1);
+}
+END_TEST
+
 Suite *get_svsim_tests(void)
 {
    Suite *s = suite_create("svsim");
@@ -2314,6 +2489,7 @@ Suite *get_svsim_tests(void)
    tcase_add_test(tc, test_rt_scale);
    tcase_add_test(tc, test_rt_packed_mem);
    tcase_add_test(tc, test_rt_comb_no_next);
+   tcase_add_test(tc, test_rt_huge_arena);
    suite_add_tcase(s, tc);
 
    return s;

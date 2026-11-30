@@ -72,6 +72,13 @@
 // a multiple of the page size of every host
 #define SVSIM_ZERO_ALIGN 65536
 
+// Huge-page allocation for large state arenas (matches HUGE_PAGE_SIZE in
+// util.c and island.c): 2 MB aligned mmap + MADV_HUGEPAGE on Linux when
+// !ASAN_ENABLED and NVC_SVSIM_HUGEPAGE != "0"
+#define SVSIM_HUGEPAGE_SIZE ((size_t)2 << 20)
+#define SVSIM_ARENA_HP_MIN  ((size_t)256 << 10)   // Scalar arena: 256 KB
+#define SVSIM_MEM_HP_MIN    ((size_t)1 << 20)     // PackedMem pool: 1 MB
+
 // svsim_inst_ctx_t.plane_delta of an arena without B planes: not a valid
 // distance, an address formed with it is not canonical and faults
 #define SVSIM_NO_PLANE ((intptr_t)1 << 62)
@@ -329,6 +336,7 @@ struct _rt_svsim_mgr {
 
    // State
    uint64_t       *arena;        // Scalar planes A, [B], [FFW A'], [FFW B']
+   size_t          arena_mmap_bytes;   // >0 if huge-page mapped
    uint32_t        arena_words;  // Words per A/B plane
    uint32_t        ff_words;     // Words per FFW A'/B' plane
    size_t          next_words;   // Words from plane A to FFW plane A'
@@ -340,6 +348,7 @@ struct _rt_svsim_mgr {
    uint32_t        shadow_words;
    uint8_t        *mem_arena;    // Contiguous PackedMem pool (nelems > 1)
    size_t          mem_bytes;    // Total bytes of mem_arena
+   size_t          mem_mmap_bytes;     // >0 if huge-page mapped
    svsim_mem_t    *mems;         // [nmems] indexed by nets[g].a_off
    uint32_t        nmems;
 
@@ -2698,6 +2707,45 @@ void rt_svsim_limit_hints(rt_svsim_mgr_t *mgr, diag_t *d)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// Arena allocation
+
+// Allocate zeroed arena storage, backed by 2 MB transparent huge pages on
+// Linux when bytes >= hp_min (off under ASan and with NVC_SVSIM_HUGEPAGE=0).
+static void *svsim_alloc_arena(size_t bytes, size_t hp_min, size_t *mmap_bytes)
+{
+   *mmap_bytes = 0;
+   if (bytes == 0)
+      return NULL;
+
+#if defined __linux__ && !ASAN_ENABLED
+   const char *env = getenv("NVC_SVSIM_HUGEPAGE");
+   const bool hp_on = env == NULL || *env == '\0' || *env != '0';
+   if (hp_on && bytes >= hp_min) {
+      const size_t mapsz = ALIGN_UP(bytes, SVSIM_HUGEPAGE_SIZE);
+      void *ptr = map_huge_pages(SVSIM_HUGEPAGE_SIZE, mapsz);
+      if (ptr != NULL) {
+         *mmap_bytes = mapsz;
+         return ptr;
+      }
+   }
+#else
+   (void)hp_min;
+#endif
+
+   return xcalloc(bytes);
+}
+
+static void svsim_free_arena(void *ptr, size_t mmap_bytes)
+{
+   if (ptr == NULL)
+      return;
+   if (mmap_bytes > 0)
+      nvc_munmap(ptr, mmap_bytes);
+   else
+      free(ptr);
+}
+
+////////////////////////////////////////////////////////////////////////////////
 // Registration
 
 rt_svsim_mgr_t *rt_svsim_mgr_new(rt_model_t *m, const svsim_kernel_ops_t *ops,
@@ -2822,8 +2870,8 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
    hash_free(mgr->mod_map);
    if (mgr->sig_map != NULL)
       hash_free(mgr->sig_map);
-   free(mgr->arena);
-   free(mgr->mem_arena);
+   svsim_free_arena(mgr->arena, mgr->arena_mmap_bytes);
+   svsim_free_arena(mgr->mem_arena, mgr->mem_mmap_bytes);
    free(mgr->mems);
    if (mgr->zero_b != NULL) {
       nvc_memprotect(mgr->zero_b, mgr->zero_bytes, MEM_RW);
@@ -4029,7 +4077,8 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
    mgr->next_words  = (mgr->b_planes ? 2 : 1) * (size_t)block_words;
    const size_t total_scalar_words =
       mgr->next_words + (mgr->b_planes ? 2 : 1) * (size_t)ff_w;
-   mgr->arena = xcalloc_array(MAX(total_scalar_words, 1), sizeof(uint64_t));
+   mgr->arena = svsim_alloc_arena(MAX(total_scalar_words, 1) * sizeof(uint64_t),
+                                  SVSIM_ARENA_HP_MIN, &mgr->arena_mmap_bytes);
 
    mgr->mems = xcalloc_array(MAX(mgr->nmems, 1), sizeof(svsim_mem_t));
    size_t mem_bytes = 0;
@@ -4051,7 +4100,8 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
       mem_bytes += nplanes * plane;
    }
    mgr->mem_bytes = mem_bytes;
-   mgr->mem_arena = mem_bytes > 0 ? xcalloc(mem_bytes) : NULL;
+   mgr->mem_arena = svsim_alloc_arena(mem_bytes, SVSIM_MEM_HP_MIN,
+                                      &mgr->mem_mmap_bytes);
 
    // Writes of combinational cones (CSR) and readers of each net
    uint32_t *wr_lo = xcalloc_array(ncomb + 1, sizeof(uint32_t));
