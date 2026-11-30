@@ -1184,9 +1184,12 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
 
    vhpi_run_callbacks(vhpiCbStartOfElaboration);
 
-   // --sv-engine=auto decides once the whole design is elaborated:
-   // until then everything is lowered for the RTL islands
+   // --sv-engine=auto decides once the whole design is elaborated, which
+   // lowers it before: the elaboration lowers for the engine guessed from
+   // the size of the design and a run in the same command lowers the
+   // design again if the guess was wrong
    svsim_auto_reset();
+   reheat_sv_auto_guess(tops, ntops);
 
    // With -e and -r in one command the run uses this lowering, so the
    // run options that need the RTL islands take effect here
@@ -1211,6 +1214,12 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
    // version without it runs in the RTL islands
    meta.sv_auto = meta.rtl_islands == RTL_ISLANDS_HIER
       && opt_get_int(OPT_SV_ENGINE) == SV_ENGINE_AUTO;
+   if (meta.sv_auto) {
+      // Chosen at the end of elab() from the analyses the elaboration
+      // made, and kept in the design so that a run does not choose again
+      meta.sv_auto_kept = true;
+      svsim_auto_report();
+   }
    meta.two_state = opt_get_int(OPT_TWO_STATE);
    meta.island_spec = opt_get_int(OPT_ISLAND_SPEC);
 
@@ -1250,9 +1259,11 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       progress("dumping coverage data");
    }
 
-   if (next_cmd < argc && argv[next_cmd][1] == 'r' && reheat_sv_auto(e)) {
-      // --sv-engine=auto runs part of the design in svsim: the run lowers
-      // it again from the elaborated design as a separate -r does
+   if (next_cmd < argc && argv[next_cmd][1] == 'r'
+       && !svsim_auto_lowered_as_chosen()) {
+      // --sv-engine=auto runs in the RTL islands a body that was lowered
+      // for svsim: the run lowers the design again from the elaborated
+      // design as a separate -r does
       model_free(state->model);
       jit_free(state->jit);
       unit_registry_free(state->registry);
@@ -1262,6 +1273,12 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       state->registry = NULL;
       state->mir = NULL;
       vlog_lower_forget_context();
+
+      // VPI system task calls and exported DPI subroutines are bound to
+      // the old code and model
+      if (state->vpi != NULL)
+         vpi_context_forget_design(state->vpi);
+      dpi_forget_design();
    }
 
    argc -= next_cmd - 1;
@@ -1711,6 +1728,9 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
       opt_set_int(OPT_SV_ENGINE, meta->sv_auto ? SV_ENGINE_AUTO
                   : SV_ENGINE_ISLANDS);
    }
+   // --sv-engine=auto: the engines chosen when the design was elaborated
+   if (meta->sv_auto && meta->sv_auto_kept)
+      svsim_auto_restore(top);
    if (meta->two_state && opt_get_int(OPT_TWO_STATE) == TWO_STATE_OFF)
       opt_set_int(OPT_TWO_STATE, meta->two_state);
    // Speculative two-state islands: as elaborated, unless turned off for

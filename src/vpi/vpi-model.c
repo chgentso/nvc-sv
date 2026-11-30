@@ -8406,6 +8406,26 @@ static void vpi_check_leaks(vpi_context_t *c)
 #endif
 }
 
+void vpi_context_forget_design(vpi_context_t *c)
+{
+   // The design is lowered again for a new model before it runs: the
+   // scopes and system task calls the first lowering bound refer to the
+   // old model and are not used any more
+   assert(c->model == NULL);
+
+   for (int i = 0; i < c->syscalls.count; i++) {
+      c_sysTfCall *call = is_sysTfCall(c->syscalls.items[i]);
+      assert(call != NULL);
+
+      if (call->handle != NULL)
+         drop_handle(c, call->handle);
+   }
+   ACLEAR(c->syscalls);
+
+   hash_free(c->objcache);
+   c->objcache = hash_new(128);
+}
+
 void vpi_context_free(vpi_context_t *c)
 {
    if (opt_get_int(OPT_PLI_DEBUG)) {

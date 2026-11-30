@@ -30,6 +30,7 @@ vpi_context_t *vpi_context_new(void);
 void vpi_context_initialise(vpi_context_t *c, tree_t top, rt_model_t *model,
                             jit_t *jit, int argc, char **argv);
 void vpi_context_free(vpi_context_t *c);
+void vpi_context_forget_design(vpi_context_t *c);
 
 vpiHandle vpi_bind_foreign(ident_t name, vlog_node_t where);
 void vpi_abort_call(void);

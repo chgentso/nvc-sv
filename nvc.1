@@ -865,13 +865,16 @@ when the subtree has many processes, many flip-flops spread over many
 clock groups, or wide datapaths, almost all of its processes that write
 nets can be compiled, and its ports
 are few compared to its nets; the RTL islands otherwise.  VHDL always runs
-in RTL islands.  The engine is stored with the elaborated design; the
+in RTL islands.  The engine, and with
+.Cm auto
+the choices, are stored with the elaborated design; the
 .Ev NVC_SV_ENGINE
 environment variable gives the default.  With
 .Ev NVC_SVSIM_STATS=1
-or
-.Fl \-stats
-at run time each choice is printed with its reason.
+during elaboration each choice is printed with its reason.  The
+elaboration lowers the design for the engine guessed from its size; when
+the guess was wrong and the design runs in the same command, the run
+lowers the design again.
 .\"
 .It Fl V , Fl \-verbose
 Prints resource usage information after each elaboration step.

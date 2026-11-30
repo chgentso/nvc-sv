@@ -3663,3 +3663,4 @@ vlog_wave_par1 shell
 vlog_wide_inline6 verilog,gold
 svsim_2state1   shell
 vlog_2state_div1 shell
+svsim_auto2     shell

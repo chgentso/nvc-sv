@@ -261,9 +261,9 @@ static void reheat_block(tree_t b, const reheat_ctx_t *parent)
 }
 
 // --sv-engine=auto: the engine of each Verilog subtree, decided once for
-// the elaborated design TOP before any of it is lowered.  Returns whether
-// svsim runs any of it.
-bool reheat_sv_auto(tree_t top)
+// the elaborated design TOP before any of it is lowered (KEEP: and marked
+// in the design for a later run).  Returns whether svsim runs any of it.
+bool reheat_sv_auto(tree_t top, bool keep)
 {
    if (opt_get_int(OPT_SV_ENGINE) != SV_ENGINE_AUTO
        || opt_get_int(OPT_RTL_ISLANDS) != RTL_ISLANDS_HIER)
@@ -276,9 +276,9 @@ bool reheat_sv_auto(tree_t top)
 
    bool any;
    if (reheat_is_config(top))
-      any = svsim_auto_decide(top, NULL, NULL);
+      any = svsim_auto_decide(top, NULL, NULL, keep);
    else
-      any = svsim_auto_decide(top, reheat_find_mod, lib_work());
+      any = svsim_auto_decide(top, reheat_find_mod, lib_work(), keep);
 
    if (!discard_global_arena_if_last())
       detach_global_arena();
@@ -288,12 +288,22 @@ bool reheat_sv_auto(tree_t top)
    return any;
 }
 
+// --sv-engine=auto: guesses the engines for the elaboration of TOPS
+void reheat_sv_auto_guess(object_t **tops, int ntops)
+{
+   if (opt_get_int(OPT_SV_ENGINE) != SV_ENGINE_AUTO
+       || opt_get_int(OPT_RTL_ISLANDS) != RTL_ISLANDS_HIER)
+      return;
+
+   svsim_auto_speculate(tops, ntops, reheat_find_mod, lib_work());
+}
+
 void reheat(tree_t top, unit_registry_t *ur, mir_context_t *mc,
             cover_data_t *cover, rt_model_t *m)
 {
    assert(tree_kind(top) == T_ELAB);
 
-   reheat_sv_auto(top);
+   reheat_sv_auto(top, false);
 
    vlog_set_design_precision(tree_ival(top));
 
