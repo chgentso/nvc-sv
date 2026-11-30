@@ -574,6 +574,7 @@ static vlog_node_t vlog_struct_nettype_of(vlog_node_t decl);
 static bool vlog_lower_struct_net_driver(vlog_gen_t *g, vlog_node_t v);
 static void vlog_lower_struct_net_process(vlog_gen_t *g, vlog_node_t v);
 static hset_t *sv_multi_driver_nets = NULL;
+static hset_t *sv_assigned_nets = NULL;   // Continuous assignment targets
 static hset_t *sv_forced_decls = NULL;
 static hash_t *sv_fork_caps = NULL;     // Forked statement to captured decls
 static hash_t *sv_fork_up = NULL;       // Forked statement to enclosing fork
@@ -39159,6 +39160,32 @@ static void vlog_find_force_cb(vlog_node_t v, void *ctx)
       vlog_visit(vlog_target(v), vlog_force_ref_cb, NULL);
 }
 
+static void vlog_assigned_ref_cb(vlog_node_t v, void *ctx)
+{
+   if (vlog_kind(v) == V_REF && vlog_has_ref(v)
+       && vlog_kind(vlog_ref(v)) == V_NET_DECL)
+      hset_insert(sv_assigned_nets, vlog_ref(v));
+}
+
+static void vlog_find_assigned_cb(vlog_node_t v, void *ctx)
+{
+   switch (vlog_kind(v)) {
+   case V_ASSIGN:
+      vlog_visit(vlog_target(v), vlog_assigned_ref_cb, NULL);
+      break;
+   case V_GATE_INST:
+      if (vlog_has_target(v))
+         vlog_visit(vlog_target(v), vlog_assigned_ref_cb, NULL);
+      break;
+   case V_NET_DECL:
+      if (vlog_has_value(v))
+         hset_insert(sv_assigned_nets, v);
+      break;
+   default:
+      break;
+   }
+}
+
 static void vlog_find_multi_driver_nets(vlog_node_t body)
 {
    // Nets of the body with more than one driver
@@ -39167,6 +39194,8 @@ static void vlog_find_multi_driver_nets(vlog_node_t body)
       sv_multi_driver_nets = hset_new(64);
    if (sv_forced_decls == NULL)
       sv_forced_decls = hset_new(64);
+   if (sv_assigned_nets == NULL)
+      sv_assigned_nets = hset_new(64);
 
    // Objects forced or released by a statement of the body
    vlog_visit(body, vlog_find_force_cb, NULL);
@@ -39174,6 +39203,9 @@ static void vlog_find_multi_driver_nets(vlog_node_t body)
    driver_count_t c = { .once = hset_new(64) };
    vlog_visit(body, vlog_count_driver_cb, &c);
    hset_free(c.once);
+
+   // Nets driven by a continuous assignment or a gate of the body
+   vlog_visit(body, vlog_find_assigned_cb, NULL);
 }
 
 static bool vlog_has_net_driver(vlog_node_t body, vlog_node_t decl,
@@ -43888,6 +43920,10 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
 
    vlog_find_multi_driver_nets(body);
 
+   const bool islands_enabled =
+      opt_get_int(OPT_RTL_ISLANDS) != RTL_ISLANDS_OFF
+      && !opt_get_int(OPT_DEBUG_STMTS);
+
    hash_t *map = hash_new(16);
 
    const int vhdl_ndecls = tree_decls(b);
@@ -44030,6 +44066,19 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
                 && vlog_kind(vlog_ref(root)) == V_NET_DECL
                 && hset_contains(sv_multi_driver_nets, vlog_ref(root))
                 && !vlog_has_net_driver(body, vlog_ref(port), port))
+               break;
+
+            // Islands and svsim turn the continuous assignments of a body
+            // to its output port into deposits of the port's net, which a
+            // continuous assignment or gate of the parent driving the net
+            // it is collapsed into would override or ignore instead of
+            // being resolved with: the port needs a net and a driver of
+            // the actual of its own
+            if (islands_enabled
+                && vlog_subkind(port) == V_PORT_OUTPUT
+                && vlog_kind(root) == V_REF && vlog_has_ref(root)
+                && vlog_kind(vlog_ref(root)) == V_NET_DECL
+                && hset_contains(sv_assigned_nets, vlog_ref(root)))
                break;
 
             // A variable output port is a continuous assignment to the
