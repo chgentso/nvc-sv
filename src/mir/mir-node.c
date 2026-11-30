@@ -3592,6 +3592,7 @@ mir_value_t mir_build_cast(mir_unit_t *mu, mir_type_t type, mir_value_t value)
       { MIR_TYPE_OFFSET, MIR_TYPE_CONTEXT  },
       { MIR_TYPE_OFFSET, MIR_TYPE_VEC2    },
       { MIR_TYPE_OFFSET, MIR_TYPE_VEC4    },
+      { MIR_TYPE_SIGNAL, MIR_TYPE_SIGNAL  },
       { MIR_TYPE_VEC4,   MIR_TYPE_VEC2    },
       { MIR_TYPE_VEC2,   MIR_TYPE_VEC4    },
       { MIR_TYPE_VEC2,   MIR_TYPE_VEC2    },

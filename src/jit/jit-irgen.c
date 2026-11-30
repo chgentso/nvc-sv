@@ -2592,6 +2592,11 @@ static void irgen_op_cast(jit_irgen_t *g, mir_value_t n)
             && mir_is(g->mu, arg, MIR_TYPE_POINTER)) {
       j_mov(g, g->map[n.id], irgen_get_value(g, arg));
    }
+   else if (result_kind == MIR_TYPE_SIGNAL
+            && mir_is(g->mu, arg, MIR_TYPE_SIGNAL)) {
+      j_mov(g, irgen_get_slot(g, n, 0), irgen_get_arg_slot(g, n, 0, 0));
+      j_mov(g, irgen_get_slot(g, n, 1), irgen_get_arg_slot(g, n, 0, 1));
+   }
    else if (result_kind == MIR_TYPE_CONTEXT) {
       // Casting between protected types
       assert(mir_is(g->mu, arg, MIR_TYPE_CONTEXT));

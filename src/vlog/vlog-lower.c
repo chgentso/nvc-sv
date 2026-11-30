@@ -595,6 +595,11 @@ static void vlog_lower_struct_net_process(vlog_gen_t *g, vlog_node_t v);
 static hset_t *sv_multi_driver_nets = NULL;
 static hset_t *sv_assigned_nets = NULL;   // Continuous assignment targets
 static hset_t *sv_forced_decls = NULL;
+static hset_t *sv_scanned_driver_bodies = NULL;
+static hset_t *sv_checked_input_mods = NULL;
+static hset_t *sv_driven_input_ports = NULL;
+static mir_context_t *sv_driver_mc = NULL;
+static void vlog_reset_driver_sets(void);
 static hash_t *sv_fork_caps = NULL;     // Forked statement to captured decls
 static hash_t *sv_fork_up = NULL;       // Forked statement to enclosing fork
 
@@ -2466,6 +2471,8 @@ static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
          mir_value_t count = mir_build_select(g->mu, t_offset, in_range,
                                               mir_const(g->mu, t_offset, size),
                                               zero);
+         bit_off = mir_build_select(g->mu, t_offset, in_range, bit_off,
+                                    prefix.dst_offset);
 
          mir_value_t obj = prefix.obj;
          mir_value_t ielem = prefix.island_elem;
@@ -35975,6 +35982,7 @@ void vlog_lower_forget_context(void)
    sv_context = NULL;
    sv_scopes = NULL;
    sv_classes = NULL;
+   vlog_reset_driver_sets();
    vlog_island_lower_forget();
 }
 
@@ -39371,51 +39379,1336 @@ static void vlog_find_driver_cb(vlog_node_t v, void *ctx)
    }
 }
 
+#define MAX_DRIVER_GEN_LOOPS 32
+
 typedef struct {
-   hset_t *once;
+   vlog_node_t gv;
+   int64_t     step;
+   bool        step_known;
+   bool        bounds_const;
+} gen_driver_loop_t;
+
+typedef struct {
+   vlog_node_t gv;
+   int64_t     val;
+} gen_const_bind_t;
+
+typedef struct {
+   vlog_node_t       body;
+   hset_t           *once;
+   gen_driver_loop_t loops[MAX_DRIVER_GEN_LOOPS];
+   int               nloops;
+   gen_const_bind_t  const_gvs[MAX_DRIVER_GEN_LOOPS];
+   int               nconst_gvs;
+   bool              loop_overflow;
 } driver_count_t;
 
-static void vlog_count_ref_cb(vlog_node_t v, void *ctx)
+static void vlog_reset_driver_sets(void)
 {
-   driver_count_t *c = ctx;
-   if (vlog_kind(v) != V_REF || !vlog_has_ref(v))
+   if (sv_multi_driver_nets != NULL) {
+      hset_free(sv_multi_driver_nets);
+      sv_multi_driver_nets = NULL;
+   }
+   if (sv_assigned_nets != NULL) {
+      hset_free(sv_assigned_nets);
+      sv_assigned_nets = NULL;
+   }
+   if (sv_forced_decls != NULL) {
+      hset_free(sv_forced_decls);
+      sv_forced_decls = NULL;
+   }
+   if (sv_scanned_driver_bodies != NULL) {
+      hset_free(sv_scanned_driver_bodies);
+      sv_scanned_driver_bodies = NULL;
+   }
+   if (sv_checked_input_mods != NULL) {
+      hset_free(sv_checked_input_mods);
+      sv_checked_input_mods = NULL;
+   }
+   if (sv_driven_input_ports != NULL) {
+      hset_free(sv_driven_input_ports);
+      sv_driven_input_ports = NULL;
+   }
+   sv_driver_mc = NULL;
+}
+
+static vlog_node_t vlog_unwrap_port_decl(vlog_node_t d)
+{
+   if (d != NULL && vlog_kind(d) == V_PORT_DECL && vlog_has_ref(d))
+      return vlog_ref(d);
+   return d;
+}
+
+static void vlog_add_net_driver(driver_count_t *c, vlog_node_t d,
+                                bool force_multi)
+{
+   d = vlog_unwrap_port_decl(d);
+   if (d == NULL || vlog_kind(d) != V_NET_DECL)
       return;
 
-   vlog_node_t d = vlog_ref(v);
-   if (vlog_kind(d) != V_NET_DECL)
-      return;
-
-   if (hset_contains(c->once, d))
+   if (force_multi || hset_contains(c->once, d))
       hset_insert(sv_multi_driver_nets, d);
    else
       hset_insert(c->once, d);
 }
 
-static void vlog_count_driver_cb(vlog_node_t v, void *ctx)
+static bool vlog_eval_gen_affine(const driver_count_t *c, vlog_node_t e,
+                                 vlog_node_t *out_gv, __int128 *out_coeff,
+                                 __int128 *out_off, int depth)
 {
-   // A continuous assignment or a connection to an instance, which might
-   // be an output or inout, is a possible driver of a net
+   if (e == NULL || depth > 32)
+      return false;
 
-   switch (vlog_kind(v)) {
-   case V_ASSIGN:
-      vlog_visit(vlog_target(v), vlog_count_ref_cb, ctx);
+   int64_t cval;
+   if (vlog_get_const(e, &cval)) {
+      *out_gv = NULL;
+      *out_coeff = 0;
+      *out_off = cval;
+      return true;
+   }
+
+   switch (vlog_kind(e)) {
+   case V_REF:
+      {
+         if (!vlog_has_ref(e))
+            return false;
+
+         vlog_node_t d = vlog_ref(e);
+         if (vlog_kind(d) == V_GENVAR_DECL) {
+            for (int i = c->nconst_gvs - 1; i >= 0; i--) {
+               if (c->const_gvs[i].gv == d) {
+                  *out_gv = NULL;
+                  *out_coeff = 0;
+                  *out_off = c->const_gvs[i].val;
+                  return true;
+               }
+            }
+            *out_gv = d;
+            *out_coeff = 1;
+            *out_off = 0;
+            return true;
+         }
+
+         if (vlog_kind(d) == V_LOCALPARAM && vlog_has_value(d)
+             && vlog_ranges(d) == 0 && vlog_has_type(d)) {
+            vlog_node_t dt = vlog_type(d);
+            if (vlog_kind(dt) == V_DATA_TYPE
+                && ((vlog_subkind(dt) == DT_IMPLICIT && vlog_ranges(dt) == 0)
+                    || vlog_size(dt) >= 32))
+               return vlog_eval_gen_affine(c, vlog_value(d), out_gv,
+                                           out_coeff, out_off, depth + 1);
+         }
+
+         return false;
+      }
+
+   case V_UNARY:
+      {
+         const vlog_unary_t op = vlog_subkind(e);
+         if (op != V_UNARY_IDENTITY && op != V_UNARY_NEG)
+            return false;
+         if (!vlog_eval_gen_affine(c, vlog_value(e), out_gv,
+                                   out_coeff, out_off, depth + 1))
+            return false;
+         if (op == V_UNARY_NEG) {
+            *out_coeff = -(*out_coeff);
+            *out_off = -(*out_off);
+         }
+         return true;
+      }
+
+   case V_BINARY:
+      {
+         vlog_node_t lgv = NULL, rgv = NULL;
+         __int128 la = 0, lb = 0, ra = 0, rb = 0;
+         if (!vlog_eval_gen_affine(c, vlog_left(e), &lgv, &la, &lb, depth + 1)
+             || !vlog_eval_gen_affine(c, vlog_right(e), &rgv, &ra, &rb,
+                                      depth + 1))
+            return false;
+
+         switch (vlog_subkind(e)) {
+         case V_BINARY_PLUS:
+         case V_BINARY_MINUS:
+            {
+               if (lgv != NULL && rgv != NULL && lgv != rgv)
+                  return false;
+               const bool sub = vlog_subkind(e) == V_BINARY_MINUS;
+               *out_coeff = sub ? (la - ra) : (la + ra);
+               *out_off = sub ? (lb - rb) : (lb + rb);
+               *out_gv = (*out_coeff != 0) ? (lgv ?: rgv) : NULL;
+               return true;
+            }
+
+         case V_BINARY_TIMES:
+            if (lgv == NULL) {
+               *out_coeff = lb * ra;
+               *out_off = lb * rb;
+               *out_gv = (*out_coeff != 0) ? rgv : NULL;
+               return true;
+            }
+            if (rgv == NULL) {
+               *out_coeff = la * rb;
+               *out_off = lb * rb;
+               *out_gv = (*out_coeff != 0) ? lgv : NULL;
+               return true;
+            }
+            return false;
+
+         case V_BINARY_SHIFT_LL:
+            if (rgv != NULL || rb < 0 || rb > 30)
+               return false;
+            if (la != 0 && (la < -INT32_MAX || la > INT32_MAX))
+               return false;
+            if (lb < -INT32_MAX || lb > INT32_MAX)
+               return false;
+            {
+               const __int128 scale = (__int128)1 << (int)rb;
+               *out_coeff = la * scale;
+               *out_off = lb * scale;
+            }
+            *out_gv = (*out_coeff != 0) ? lgv : NULL;
+            return true;
+
+         default:
+            return false;
+         }
+      }
+
+   default:
+      return false;
+   }
+}
+
+static bool vlog_eval_gen_cond_val(const driver_count_t *c, vlog_node_t e,
+                                   int64_t *res, int depth)
+{
+   if (e == NULL || depth > 32)
+      return false;
+
+   vlog_node_t gv = NULL;
+   __int128 coeff = 0, off = 0;
+   if (vlog_eval_gen_affine(c, e, &gv, &coeff, &off, depth + 1)) {
+      if (gv != NULL || off < INT64_MIN || off > INT64_MAX)
+         return false;
+      *res = (int64_t)off;
+      return true;
+   }
+
+   switch (vlog_kind(e)) {
+   case V_UNARY:
+      if (vlog_subkind(e) == V_UNARY_NOT) {
+         int64_t v = 0;
+         if (!vlog_eval_gen_cond_val(c, vlog_value(e), &v, depth + 1))
+            return false;
+         *res = (v == 0) ? 1 : 0;
+         return true;
+      }
+      return false;
+
+   case V_BINARY:
+      {
+         vlog_node_t le = vlog_left(e), re = vlog_right(e);
+         int64_t l = 0, r = 0;
+         if (!vlog_eval_gen_cond_val(c, le, &l, depth + 1)
+             || !vlog_eval_gen_cond_val(c, re, &r, depth + 1))
+            return false;
+
+         const vlog_binary_t op = vlog_subkind(e);
+         if ((op == V_BINARY_LT || op == V_BINARY_GT
+              || op == V_BINARY_LEQ || op == V_BINARY_GEQ)
+             && (l < 0 || r < 0)
+             && (!vlog_is_signed(le) || !vlog_is_signed(re)))
+            return false;
+
+         switch (op) {
+         case V_BINARY_LT:      *res = l < r; return true;
+         case V_BINARY_GT:      *res = l > r; return true;
+         case V_BINARY_LEQ:     *res = l <= r; return true;
+         case V_BINARY_GEQ:     *res = l >= r; return true;
+         case V_BINARY_LOG_EQ:
+         case V_BINARY_CASE_EQ: *res = l == r; return true;
+         case V_BINARY_LOG_NEQ:
+         case V_BINARY_CASE_NEQ:*res = l != r; return true;
+         case V_BINARY_LOG_AND: *res = (l != 0) && (r != 0); return true;
+         case V_BINARY_LOG_OR:  *res = (l != 0) || (r != 0); return true;
+         default:               return false;
+         }
+      }
+
+   default:
+      return false;
+   }
+}
+
+static bool vlog_eval_gen_cond_at(driver_count_t *c, vlog_node_t cond,
+                                  vlog_node_t gv, int64_t val, int64_t *res)
+{
+   if (c->nconst_gvs >= MAX_DRIVER_GEN_LOOPS)
+      return false;
+
+   c->const_gvs[c->nconst_gvs++] = (gen_const_bind_t){ .gv = gv, .val = val };
+   const bool ok = vlog_eval_gen_cond_val(c, cond, res, 0);
+   c->nconst_gvs--;
+   return ok;
+}
+
+static void vlog_analyze_for_gen(driver_count_t *c, vlog_node_t s,
+                                 gen_driver_loop_t *loop, int *trip_out,
+                                 int64_t *init_out)
+{
+   *loop = (gen_driver_loop_t){};
+   *trip_out = 2;
+   *init_out = 0;
+
+   if (!vlog_has_left(s) || !vlog_has_value(s) || !vlog_has_right(s))
+      return;
+
+   vlog_node_t init = vlog_left(s);
+   if (vlog_kind(init) != V_FOR_INIT || vlog_stmts(init) != 1)
+      return;
+
+   vlog_node_t is0 = vlog_stmt(init, 0);
+   if (vlog_kind(is0) != V_BASSIGN || vlog_kind(vlog_target(is0)) != V_REF
+       || !vlog_has_ref(vlog_target(is0)))
+      return;
+
+   vlog_node_t gv = vlog_ref(vlog_target(is0));
+   if (vlog_kind(gv) != V_GENVAR_DECL)
+      return;
+
+   loop->gv = gv;
+
+   vlog_node_t step_node = vlog_right(s);
+   if (vlog_kind(step_node) == V_FOR_STEP && vlog_stmts(step_node) == 1) {
+      vlog_node_t st = vlog_stmt(step_node, 0);
+      vlog_node_t tgt = vlog_has_target(st) ? vlog_target(st) : NULL;
+      if (tgt != NULL && vlog_kind(tgt) == V_REF && vlog_has_ref(tgt)
+          && vlog_ref(tgt) == gv) {
+         switch (vlog_kind(st)) {
+         case V_PREFIX:
+         case V_POSTFIX:
+            if (vlog_subkind(st) == V_INCDEC_PLUS) {
+               loop->step = 1;
+               loop->step_known = true;
+            }
+            else if (vlog_subkind(st) == V_INCDEC_MINUS) {
+               loop->step = -1;
+               loop->step_known = true;
+            }
+            break;
+
+         case V_OP_ASSIGN:
+            {
+               vlog_node_t rgv = NULL;
+               __int128 rc = 0, ro = 0;
+               if (vlog_eval_gen_affine(c, vlog_value(st), &rgv, &rc, &ro, 0)
+                   && rgv == NULL && ro >= -INT32_MAX && ro <= INT32_MAX) {
+                  if (vlog_subkind(st) == V_ASSIGN_PLUS) {
+                     loop->step = (int64_t)ro;
+                     loop->step_known = true;
+                  }
+                  else if (vlog_subkind(st) == V_ASSIGN_MINUS) {
+                     loop->step = -(int64_t)ro;
+                     loop->step_known = true;
+                  }
+               }
+            }
+            break;
+
+         case V_BASSIGN:
+            {
+               vlog_node_t rgv = NULL;
+               __int128 rc = 0, ro = 0;
+               if (vlog_eval_gen_affine(c, vlog_value(st), &rgv, &rc, &ro, 0)
+                   && rgv == gv && rc == 1
+                   && ro >= -INT32_MAX && ro <= INT32_MAX) {
+                  loop->step = (int64_t)ro;
+                  loop->step_known = true;
+               }
+            }
+            break;
+
+         default:
+            break;
+         }
+      }
+   }
+
+   vlog_node_t igv = NULL;
+   __int128 ic = 0, io = 0;
+   if (!vlog_eval_gen_affine(c, vlog_value(is0), &igv, &ic, &io, 0)
+       || igv != NULL || io < INT64_MIN || io > INT64_MAX)
+      return;
+
+   const int64_t init_val = (int64_t)io;
+   int64_t r0 = 0;
+   if (!vlog_eval_gen_cond_at(c, vlog_value(s), gv, init_val, &r0))
+      return;
+
+   if (r0 == 0) {
+      *trip_out = 0;
+      return;
+   }
+
+   if (!loop->step_known || loop->step == 0) {
+      loop->step_known = false;
+      return;
+   }
+
+   const __int128 next_val = (__int128)init_val + loop->step;
+   if (next_val < INT64_MIN || next_val > INT64_MAX)
+      return;
+
+   int64_t r1 = 0;
+   if (!vlog_eval_gen_cond_at(c, vlog_value(s), gv, (int64_t)next_val, &r1))
+      return;
+
+   if (r1 == 0) {
+      *trip_out = 1;
+      *init_out = init_val;
+      return;
+   }
+
+   loop->bounds_const = true;
+}
+
+static int vlog_find_active_gen_loop(const driver_count_t *c, vlog_node_t gv)
+{
+   for (int i = 0; i < c->nloops; i++) {
+      if (c->loops[i].gv == gv)
+         return i;
+   }
+   return -1;
+}
+
+static bool vlog_selects_disjoint_across_loops(const driver_count_t *c,
+                                               vlog_node_t lhs)
+{
+   if (c->loop_overflow || c->nloops <= 0 || c->nloops > 32)
+      return false;
+
+   uint64_t covered_mask = 0;
+
+   for (vlog_node_t cur = lhs; cur != NULL; ) {
+      switch (vlog_kind(cur)) {
+      case V_REF:
+         return covered_mask == ((UINT64_C(1) << c->nloops) - 1);
+
+      case V_MEMBER_REF:
+         cur = vlog_value(cur);
+         break;
+
+      case V_BIT_SELECT:
+         {
+            const int np = vlog_params(cur);
+            for (int i = 0; i < np; i++) {
+               vlog_node_t gv = NULL;
+               __int128 coeff = 0, off = 0;
+               if (!vlog_eval_gen_affine(c, vlog_param(cur, i), &gv, &coeff,
+                                         &off, 0))
+                  return false;
+               if (gv != NULL) {
+                  const int m = vlog_find_active_gen_loop(c, gv);
+                  if (m < 0 || !c->loops[m].bounds_const
+                      || !c->loops[m].step_known || c->loops[m].step == 0)
+                     return false;
+                  covered_mask |= UINT64_C(1) << m;
+               }
+            }
+            cur = vlog_value(cur);
+         }
+         break;
+
+      case V_PART_SELECT:
+         if (vlog_subkind(cur) == V_RANGE_CONST) {
+            vlog_node_t lgv = NULL, rgv = NULL;
+            __int128 la = 0, lb = 0, ra = 0, rb = 0;
+            if (!vlog_eval_gen_affine(c, vlog_left(cur), &lgv, &la, &lb, 0)
+                || !vlog_eval_gen_affine(c, vlog_right(cur), &rgv, &ra, &rb,
+                                         0))
+               return false;
+
+            if (lgv != NULL || rgv != NULL) {
+               if (lgv != rgv || lgv == NULL || la != ra || la == 0)
+                  return false;
+               const int m = vlog_find_active_gen_loop(c, lgv);
+               if (m < 0 || !c->loops[m].bounds_const
+                   || !c->loops[m].step_known || c->loops[m].step == 0)
+                  return false;
+               const __int128 w = (lb >= rb) ? (lb - rb + 1) : (rb - lb + 1);
+               __int128 stride = la * c->loops[m].step;
+               if (stride < 0)
+                  stride = -stride;
+               if (w <= 0 || stride < w)
+                  return false;
+               covered_mask |= UINT64_C(1) << m;
+            }
+         }
+         else {
+            const int64_t w = vlog_size(cur);
+            if (w <= 0)
+               return false;
+            vlog_node_t gv = NULL;
+            __int128 coeff = 0, off = 0;
+            if (!vlog_eval_gen_affine(c, vlog_left(cur), &gv, &coeff, &off, 0))
+               return false;
+            if (gv != NULL) {
+               const int m = vlog_find_active_gen_loop(c, gv);
+               if (m < 0 || !c->loops[m].bounds_const
+                   || !c->loops[m].step_known || c->loops[m].step == 0)
+                  return false;
+               __int128 stride = coeff * c->loops[m].step;
+               if (stride < 0)
+                  stride = -stride;
+               if (stride < (__int128)w)
+                  return false;
+               covered_mask |= UINT64_C(1) << m;
+            }
+         }
+         cur = vlog_value(cur);
+         break;
+
+      default:
+         return false;
+      }
+   }
+
+   return false;
+}
+
+static void vlog_record_driver_lvalue(driver_count_t *c, vlog_node_t lhs,
+                                      bool force_multi)
+{
+   if (lhs == NULL)
+      return;
+
+   switch (vlog_kind(lhs)) {
+   case V_REF:
+      if (vlog_has_ref(lhs)) {
+         const bool multi = force_multi || c->loop_overflow || c->nloops > 0;
+         vlog_add_net_driver(c, vlog_ref(lhs), multi);
+      }
       break;
-   case V_GATE_INST:
-      vlog_visit(v, vlog_count_ref_cb, ctx);
+
+   case V_CONCAT:
+      {
+         bool rep_multi = force_multi;
+         if (vlog_has_value(lhs))
+            rep_multi = true;
+         const int np = vlog_params(lhs);
+         for (int i = 0; i < np; i++)
+            vlog_record_driver_lvalue(c, vlog_param(lhs, i), rep_multi);
+      }
       break;
-   case V_PORT_CONN:
-      if (vlog_has_value(v))
-         vlog_visit(vlog_value(v), vlog_count_ref_cb, ctx);
+
+   case V_BIT_SELECT:
+   case V_PART_SELECT:
+   case V_MEMBER_REF:
+      {
+         vlog_node_t root = lhs;
+         while (root != NULL && (vlog_kind(root) == V_BIT_SELECT
+                                 || vlog_kind(root) == V_PART_SELECT
+                                 || vlog_kind(root) == V_MEMBER_REF))
+            root = vlog_value(root);
+
+         if (root == NULL || vlog_kind(root) != V_REF || !vlog_has_ref(root))
+            return;
+
+         vlog_node_t d = vlog_unwrap_port_decl(vlog_ref(root));
+         if (d == NULL || vlog_kind(d) != V_NET_DECL)
+            return;
+
+         const bool multi = force_multi
+            || ((c->loop_overflow || c->nloops > 0)
+                && !vlog_selects_disjoint_across_loops(c, lhs));
+         vlog_add_net_driver(c, d, multi);
+      }
       break;
+
    default:
       break;
    }
 }
 
+static bool vlog_has_unbound_hier(vlog_node_t v, int depth)
+{
+   if (v == NULL || depth > 32)
+      return true;
+
+   switch (vlog_kind(v)) {
+   case V_HIER_REF:
+      return !vlog_has_ref(v) || vlog_has_unbound_hier(vlog_ref(v), depth + 1);
+   case V_REF:
+      return !vlog_has_ref(v);
+   case V_BIT_SELECT:
+   case V_PART_SELECT:
+   case V_MEMBER_REF:
+      return vlog_has_unbound_hier(vlog_value(v), depth + 1);
+   case V_CONCAT:
+      {
+         const int np = vlog_params(v);
+         for (int i = 0; i < np; i++) {
+            if (vlog_has_unbound_hier(vlog_param(v, i), depth + 1))
+               return true;
+         }
+         return false;
+      }
+   case V_NUMBER:
+      return false;
+   default:
+      return false;
+   }
+}
+
+static uint64_t vlog_driver_expr_width(vlog_node_t v)
+{
+   if (v == NULL || vlog_has_unbound_hier(v, 0))
+      return 0;
+
+   switch (vlog_kind(v)) {
+   case V_REF:
+      {
+         vlog_node_t d = vlog_ref(v);
+         switch (vlog_kind(d)) {
+         case V_NET_DECL:
+         case V_VAR_DECL:
+         case V_PORT_DECL:
+         case V_LOCAL_DECL:
+         case V_PARAM_DECL:
+         case V_LOCALPARAM:
+            {
+               uint64_t w = vlog_width(d);
+               if (vlog_ranges(d) > 0) {
+                  const unsigned u = vlog_size(d);
+                  if (u == 0)
+                     return 0;
+                  w *= u;
+               }
+               return w;
+            }
+         default:
+            return 0;
+         }
+      }
+
+   case V_CONCAT:
+      {
+         int64_t rep = 1;
+         if (vlog_has_value(v)
+             && (!vlog_get_const(vlog_value(v), &rep) || rep <= 0))
+            return 0;
+         uint64_t sum = 0;
+         const int np = vlog_params(v);
+         for (int i = 0; i < np; i++) {
+            uint64_t pw = vlog_driver_expr_width(vlog_param(v, i));
+            if (pw == 0)
+               return 0;
+            sum += pw;
+         }
+         return sum * (uint64_t)rep;
+      }
+
+   case V_BIT_SELECT:
+   case V_PART_SELECT:
+   case V_NUMBER:
+      return vlog_width(v);
+
+   default:
+      return 0;
+   }
+}
+
+static int64_t vlog_inst_array_count(vlog_node_t inst)
+{
+   const int nr = vlog_ranges(inst);
+   if (nr == 0)
+      return 1;
+
+   int64_t total = 1;
+   for (int r = 0; r < nr; r++) {
+      int64_t left = 0, right = 0;
+      if (!vlog_bounds(vlog_range(inst, r), &left, &right))
+         return 0;
+      const int64_t span = (left >= right)
+         ? (left - right + 1) : (right - left + 1);
+      if (span <= 0)
+         return 0;
+      total *= span;
+   }
+   return total;
+}
+
+static bool vlog_inst_array_shares_bits(vlog_node_t inst_list, vlog_node_t inst,
+                                        vlog_node_t mod, vlog_node_t port,
+                                        vlog_node_t val)
+{
+   const int64_t count = vlog_inst_array_count(inst);
+   if (count == 1)
+      return false;
+   if (count <= 0 || mod == NULL || port == NULL || vlog_params(inst_list) > 0)
+      return true;
+
+   const uint64_t aw = vlog_driver_expr_width(val);
+   const uint64_t pw = vlog_width(port);
+   if (aw == 0 || pw == 0)
+      return true;
+
+   return aw != pw * (uint64_t)count;
+}
+
+static vlog_node_t vlog_lookup_decl_by_ident(vlog_node_t scope, ident_t name)
+{
+   if (scope == NULL)
+      return NULL;
+
+   const int ndecls = vlog_decls(scope);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(scope, i);
+      if (vlog_has_ident(d) && vlog_ident(d) == name)
+         return d;
+   }
+   return NULL;
+}
+
+static bool vlog_is_driver_switch_gate(vlog_gate_kind_t k)
+{
+   switch (k) {
+   case V_GATE_ALIAS:
+   case V_GATE_TRAN:
+   case V_GATE_TRANIF0:
+   case V_GATE_TRANIF1:
+   case V_GATE_RTRAN:
+   case V_GATE_RTRANIF0:
+   case V_GATE_RTRANIF1:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool vlog_has_iface_port(vlog_node_t mod)
+{
+   if (mod == NULL)
+      return false;
+
+   const int ndecls = vlog_decls(mod);
+   for (int d = 0; d < ndecls; d++) {
+      if (vlog_kind(vlog_decl(mod, d)) == V_IFACE_PORT)
+         return true;
+   }
+   return false;
+}
+
+static vlog_node_t vlog_resolve_inst_conn_port(vlog_node_t mod, int nports,
+                                               int ndecls, bool has_iface,
+                                               vlog_node_t conn, int *pos,
+                                               bool *seen_named,
+                                               int *matched_idx)
+{
+   *matched_idx = -1;
+
+   if (vlog_has_ident(conn)) {
+      *seen_named = true;
+      ident_t cname = vlog_ident(conn);
+      for (int k = 0; k < nports; k++) {
+         vlog_node_t pr = vlog_port(mod, k);
+         vlog_node_t p = (vlog_kind(pr) == V_REF && vlog_has_ref(pr))
+            ? vlog_ref(pr) : pr;
+         if (p != NULL && vlog_kind(p) == V_PORT_DECL
+             && vlog_ident(p) == cname) {
+            *matched_idx = k;
+            return p;
+         }
+      }
+      return NULL;
+   }
+
+   if (*seen_named)
+      return NULL;
+
+   bool is_iface = false;
+   int niface_before = 0;
+   for (int d = 0; has_iface && d < ndecls; d++) {
+      vlog_node_t fd = vlog_decl(mod, d);
+      if (vlog_kind(fd) != V_IFACE_PORT)
+         continue;
+      const int slot = vlog_subkind(fd);
+      if (slot == *pos)
+         is_iface = true;
+      else if (slot < *pos)
+         niface_before++;
+   }
+
+   const int pidx = *pos - niface_before;
+   (*pos)++;
+   if (!is_iface && pidx >= 0 && pidx < nports) {
+      vlog_node_t pr = vlog_port(mod, pidx);
+      vlog_node_t p = (vlog_kind(pr) == V_REF && vlog_has_ref(pr))
+         ? vlog_ref(pr) : pr;
+      if (p != NULL && vlog_kind(p) == V_PORT_DECL) {
+         *matched_idx = pidx;
+         return p;
+      }
+   }
+
+   return NULL;
+}
+
+static bool vlog_port_drives_actual(vlog_node_t mod, vlog_node_t port,
+                                    hset_t *visiting, int depth);
+
+static void vlog_mark_input_port_lvalue(vlog_node_t lhs, hash_t *net_to_port)
+{
+   if (lhs == NULL)
+      return;
+
+   switch (vlog_kind(lhs)) {
+   case V_REF:
+      if (vlog_has_ref(lhs)) {
+         vlog_node_t d = vlog_unwrap_port_decl(vlog_ref(lhs));
+         if (d != NULL && vlog_kind(d) == V_NET_DECL) {
+            vlog_node_t p = hash_get(net_to_port, d);
+            if (p != NULL)
+               hset_insert(sv_driven_input_ports, p);
+         }
+      }
+      break;
+
+   case V_CONCAT:
+      {
+         const int np = vlog_params(lhs);
+         for (int i = 0; i < np; i++)
+            vlog_mark_input_port_lvalue(vlog_param(lhs, i), net_to_port);
+      }
+      break;
+
+   case V_BIT_SELECT:
+   case V_PART_SELECT:
+   case V_MEMBER_REF:
+      {
+         vlog_node_t root = lhs;
+         while (root != NULL && (vlog_kind(root) == V_BIT_SELECT
+                                 || vlog_kind(root) == V_PART_SELECT
+                                 || vlog_kind(root) == V_MEMBER_REF))
+            root = vlog_value(root);
+         if (root != NULL && vlog_kind(root) == V_REF && vlog_has_ref(root))
+            vlog_mark_input_port_lvalue(root, net_to_port);
+      }
+      break;
+
+   default:
+      break;
+   }
+}
+
+static void vlog_scan_scope_driven_inputs(vlog_node_t mod, vlog_node_t scope,
+                                          hash_t *net_to_port,
+                                          hset_t *visiting, int depth);
+
+static void vlog_scan_stmt_driven_inputs(vlog_node_t mod, vlog_node_t scope,
+                                         vlog_node_t s, hash_t *net_to_port,
+                                         hset_t *visiting, int depth)
+{
+   if (s == NULL)
+      return;
+
+   switch (vlog_kind(s)) {
+   case V_ASSIGN:
+      vlog_mark_input_port_lvalue(vlog_target(s), net_to_port);
+      break;
+
+   case V_GATE_INST:
+      if (vlog_has_target(s))
+         vlog_mark_input_port_lvalue(vlog_target(s), net_to_port);
+      if (vlog_is_driver_switch_gate(vlog_subkind(s)) && vlog_params(s) > 0) {
+         vlog_node_t p0 = vlog_param(s, 0);
+         if (vlog_kind(p0) != V_STRENGTH)
+            vlog_mark_input_port_lvalue(p0, net_to_port);
+      }
+      break;
+
+   case V_GEN_BLOCK:
+      vlog_scan_scope_driven_inputs(mod, s, net_to_port, visiting, depth);
+      break;
+
+   case V_IF_GENERATE:
+      {
+         const int nconds = vlog_conds(s);
+         for (int i = 0; i < nconds; i++) {
+            vlog_node_t cond = vlog_cond(s, i);
+            const int nstmts = vlog_stmts(cond);
+            for (int j = 0; j < nstmts; j++)
+               vlog_scan_stmt_driven_inputs(mod, scope, vlog_stmt(cond, j),
+                                            net_to_port, visiting, depth);
+         }
+      }
+      break;
+
+   case V_FOR_GENERATE:
+      {
+         const int nstmts = vlog_stmts(s);
+         for (int j = 0; j < nstmts; j++)
+            vlog_scan_stmt_driven_inputs(mod, scope, vlog_stmt(s, j),
+                                         net_to_port, visiting, depth);
+      }
+      break;
+
+   case V_INST_LIST:
+      {
+         vlog_node_t sub_mod = vlog_island_inst_mod(s);
+         if (sub_mod != NULL && vlog_kind(sub_mod) != V_MODULE)
+            sub_mod = NULL;
+
+         const int nports = sub_mod != NULL ? vlog_ports(sub_mod) : 0;
+         const int ndecls = sub_mod != NULL ? vlog_decls(sub_mod) : 0;
+         const bool has_iface = vlog_has_iface_port(sub_mod);
+         bool *covered LOCAL =
+            nports > 0 ? xcalloc_array(nports, sizeof(bool)) : NULL;
+
+         const int ninst = vlog_stmts(s);
+         for (int i = 0; i < ninst; i++) {
+            vlog_node_t inst = vlog_stmt(s, i);
+            if (vlog_kind(inst) != V_MOD_INST)
+               continue;
+
+            if (sub_mod == NULL) {
+               const int nconns = vlog_params(inst);
+               for (int j = 0; j < nconns; j++) {
+                  vlog_node_t conn = vlog_param(inst, j);
+                  if (vlog_kind(conn) == V_PORT_CONN && vlog_has_value(conn))
+                     vlog_mark_input_port_lvalue(vlog_value(conn), net_to_port);
+               }
+               continue;
+            }
+
+            if (covered != NULL)
+               memset(covered, 0, nports * sizeof(bool));
+
+            vlog_node_t wildcard = NULL;
+            bool seen_named = false;
+            int pos = 0;
+            const int nconns = vlog_params(inst);
+            for (int j = 0; j < nconns; j++) {
+               vlog_node_t conn = vlog_param(inst, j);
+               if (vlog_kind(conn) != V_PORT_CONN)
+                  continue;
+
+               if (vlog_flags(conn) & VLOG_F_WILDCARD) {
+                  wildcard = conn;
+                  continue;
+               }
+
+               int matched_idx = -1;
+               vlog_node_t port = vlog_resolve_inst_conn_port(
+                  sub_mod, nports, ndecls, has_iface, conn, &pos,
+                  &seen_named, &matched_idx);
+               if (matched_idx >= 0 && covered != NULL)
+                  covered[matched_idx] = true;
+
+               if (vlog_has_value(conn) && port != NULL
+                   && vlog_kind(port) == V_PORT_DECL
+                   && vlog_port_drives_actual(sub_mod, port, visiting,
+                                              depth + 1))
+                  vlog_mark_input_port_lvalue(vlog_value(conn), net_to_port);
+            }
+
+            if (wildcard != NULL) {
+               vlog_node_t wscope = vlog_has_ref(wildcard)
+                  ? vlog_ref(wildcard) : scope;
+               for (int k = 0; k < nports; k++) {
+                  if (covered != NULL && covered[k])
+                     continue;
+                  vlog_node_t pr = vlog_port(sub_mod, k);
+                  vlog_node_t port = (vlog_kind(pr) == V_REF && vlog_has_ref(pr))
+                     ? vlog_ref(pr) : pr;
+                  if (port == NULL || vlog_kind(port) != V_PORT_DECL
+                      || !vlog_port_drives_actual(sub_mod, port, visiting,
+                                                  depth + 1))
+                     continue;
+
+                  ident_t pname = vlog_ident(port);
+                  vlog_node_t net = vlog_unwrap_port_decl(
+                     vlog_lookup_decl_by_ident(wscope, pname));
+                  if (net == NULL && wscope != mod)
+                     net = vlog_unwrap_port_decl(
+                        vlog_lookup_decl_by_ident(mod, pname));
+                  if (net != NULL && vlog_kind(net) == V_NET_DECL) {
+                     vlog_node_t p = hash_get(net_to_port, net);
+                     if (p != NULL)
+                        hset_insert(sv_driven_input_ports, p);
+                  }
+               }
+            }
+         }
+      }
+      break;
+
+   default:
+      break;
+   }
+}
+
+static void vlog_scan_scope_driven_inputs(vlog_node_t mod, vlog_node_t scope,
+                                          hash_t *net_to_port,
+                                          hset_t *visiting, int depth)
+{
+   const int ndecls = vlog_decls(scope);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(scope, i);
+      if (vlog_kind(d) == V_NET_DECL && vlog_has_value(d)) {
+         vlog_node_t p = hash_get(net_to_port, d);
+         if (p != NULL)
+            hset_insert(sv_driven_input_ports, p);
+      }
+   }
+
+   const int nstmts = vlog_stmts(scope);
+   for (int i = 0; i < nstmts; i++)
+      vlog_scan_stmt_driven_inputs(mod, scope, vlog_stmt(scope, i),
+                                   net_to_port, visiting, depth);
+}
+
+static bool vlog_port_drives_actual(vlog_node_t mod, vlog_node_t port,
+                                    hset_t *visiting, int depth)
+{
+   if (port == NULL || vlog_kind(port) != V_PORT_DECL)
+      return true;
+
+   if (vlog_subkind(port) != V_PORT_INPUT)
+      return true;
+
+   if (mod == NULL || vlog_kind(mod) != V_MODULE)
+      return true;
+
+   if (sv_checked_input_mods == NULL)
+      sv_checked_input_mods = hset_new(64);
+   if (sv_driven_input_ports == NULL)
+      sv_driven_input_ports = hset_new(64);
+
+   if (!hset_contains(sv_checked_input_mods, mod)) {
+      if (depth >= 16 || (visiting != NULL && hset_contains(visiting, mod)))
+         return true;
+
+      const int nports = vlog_ports(mod);
+      hash_t *net_to_port = NULL;
+      for (int i = 0; i < nports; i++) {
+         vlog_node_t pr = vlog_port(mod, i);
+         vlog_node_t p = (vlog_kind(pr) == V_REF && vlog_has_ref(pr))
+            ? vlog_ref(pr) : pr;
+         if (p != NULL && vlog_kind(p) == V_PORT_DECL
+             && vlog_subkind(p) == V_PORT_INPUT && vlog_has_ref(p)) {
+            vlog_node_t d = vlog_ref(p);
+            if (vlog_kind(d) == V_NET_DECL) {
+               if (net_to_port == NULL)
+                  net_to_port = hash_new(16);
+               hash_put(net_to_port, d, p);
+            }
+         }
+      }
+
+      if (net_to_port != NULL) {
+         hset_t *local_visiting = visiting ?: hset_new(16);
+         hset_insert(local_visiting, mod);
+         vlog_scan_scope_driven_inputs(mod, mod, net_to_port, local_visiting,
+                                       depth);
+         if (visiting == NULL)
+            hset_free(local_visiting);
+         hash_free(net_to_port);
+      }
+
+      hset_insert(sv_checked_input_mods, mod);
+   }
+
+   return hset_contains(sv_driven_input_ports, port);
+}
+
+static void vlog_count_inst_list_drivers(driver_count_t *c, vlog_node_t scope,
+                                         vlog_node_t v)
+{
+   vlog_node_t mod = vlog_island_inst_mod(v);
+   if (mod != NULL && vlog_kind(mod) != V_MODULE)
+      mod = NULL;
+
+   const int nports = mod != NULL ? vlog_ports(mod) : 0;
+   const int ndecls = mod != NULL ? vlog_decls(mod) : 0;
+   const bool has_iface = vlog_has_iface_port(mod);
+
+   bool *covered LOCAL = nports > 0 ? xcalloc_array(nports, sizeof(bool)) : NULL;
+
+   const int ninst = vlog_stmts(v);
+   for (int i = 0; i < ninst; i++) {
+      vlog_node_t inst = vlog_stmt(v, i);
+      if (vlog_kind(inst) != V_MOD_INST)
+         continue;
+
+      const int64_t inst_count = vlog_inst_array_count(inst);
+
+      if (mod == NULL) {
+         // Fallback when module direction is unknown (interfaces, VHDL, etc.)
+         const bool arr_multi = (inst_count != 1);
+         const int nconns = vlog_params(inst);
+         for (int j = 0; j < nconns; j++) {
+            vlog_node_t conn = vlog_param(inst, j);
+            if (vlog_kind(conn) == V_PORT_CONN && vlog_has_value(conn))
+               vlog_record_driver_lvalue(c, vlog_value(conn), arr_multi);
+         }
+         continue;
+      }
+
+      if (covered != NULL)
+         memset(covered, 0, nports * sizeof(bool));
+
+      vlog_node_t wildcard = NULL;
+      bool seen_named = false;
+      int pos = 0;
+      const int nconns = vlog_params(inst);
+      for (int j = 0; j < nconns; j++) {
+         vlog_node_t conn = vlog_param(inst, j);
+         if (vlog_kind(conn) != V_PORT_CONN)
+            continue;
+
+         if (vlog_flags(conn) & VLOG_F_WILDCARD) {
+            wildcard = conn;
+            continue;
+         }
+
+         int matched_idx = -1;
+         vlog_node_t port = vlog_resolve_inst_conn_port(
+            mod, nports, ndecls, has_iface, conn, &pos, &seen_named,
+            &matched_idx);
+
+         if (matched_idx >= 0 && covered != NULL)
+            covered[matched_idx] = true;
+
+         if (!vlog_has_value(conn) || port == NULL
+             || vlog_kind(port) != V_PORT_DECL
+             || !vlog_port_drives_actual(mod, port, NULL, 0))
+            continue;
+
+         vlog_node_t val = vlog_value(conn);
+         const bool arr_multi =
+            vlog_inst_array_shares_bits(v, inst, mod, port, val);
+         vlog_record_driver_lvalue(c, val, arr_multi);
+      }
+
+      if (wildcard != NULL) {
+         vlog_node_t wscope = vlog_has_ref(wildcard)
+            ? vlog_ref(wildcard) : scope;
+         for (int k = 0; k < nports; k++) {
+            if (covered != NULL && covered[k])
+               continue;
+            vlog_node_t pr = vlog_port(mod, k);
+            vlog_node_t port = (vlog_kind(pr) == V_REF && vlog_has_ref(pr))
+               ? vlog_ref(pr) : pr;
+            if (port == NULL || vlog_kind(port) != V_PORT_DECL
+                || !vlog_port_drives_actual(mod, port, NULL, 0))
+               continue;
+
+            ident_t pname = vlog_ident(port);
+            vlog_node_t net = vlog_unwrap_port_decl(
+               vlog_lookup_decl_by_ident(wscope, pname));
+            if (net == NULL && wscope != c->body)
+               net = vlog_unwrap_port_decl(
+                  vlog_lookup_decl_by_ident(c->body, pname));
+            if (net == NULL || vlog_kind(net) != V_NET_DECL)
+               continue;
+
+            bool arr_multi = false;
+            if (inst_count != 1) {
+               if (inst_count <= 0 || vlog_params(v) > 0)
+                  arr_multi = true;
+               else {
+                  const uint64_t nw = vlog_width(net)
+                     * (vlog_ranges(net) > 0 ? vlog_size(net) : 1);
+                  const uint64_t pw = vlog_width(port);
+                  arr_multi = (nw == 0 || pw == 0
+                               || nw != pw * (uint64_t)inst_count);
+               }
+            }
+
+            const bool multi = arr_multi || c->loop_overflow || c->nloops > 0;
+            vlog_add_net_driver(c, net, multi);
+         }
+      }
+   }
+}
+
+static bool vlog_expr_uses_active_genvar(const driver_count_t *c, vlog_node_t e,
+                                         int depth)
+{
+   if (e == NULL || depth > 32)
+      return true;
+
+   switch (vlog_kind(e)) {
+   case V_REF:
+      if (!vlog_has_ref(e))
+         return true;
+      {
+         vlog_node_t d = vlog_ref(e);
+         if (vlog_kind(d) == V_GENVAR_DECL)
+            return vlog_find_active_gen_loop(c, d) >= 0;
+         if (vlog_kind(d) == V_LOCALPARAM && vlog_has_value(d))
+            return vlog_expr_uses_active_genvar(c, vlog_value(d), depth + 1);
+         return false;
+      }
+   case V_UNARY:
+      return vlog_expr_uses_active_genvar(c, vlog_value(e), depth + 1);
+   case V_BINARY:
+      return vlog_expr_uses_active_genvar(c, vlog_left(e), depth + 1)
+         || vlog_expr_uses_active_genvar(c, vlog_right(e), depth + 1);
+   case V_NUMBER:
+      return false;
+   default:
+      return true;
+   }
+}
+
+static void vlog_scan_drivers_scope(driver_count_t *c, vlog_node_t scope);
+
+static void vlog_scan_drivers_stmt(driver_count_t *c, vlog_node_t scope,
+                                   vlog_node_t s)
+{
+   if (s == NULL)
+      return;
+
+   switch (vlog_kind(s)) {
+   case V_ASSIGN:
+      vlog_record_driver_lvalue(c, vlog_target(s), false);
+      break;
+
+   case V_GATE_INST:
+      {
+         // Top-level gate arrays were already expanded by vlog_trans with
+         // the array template kept in place
+         if (c->nloops == 0 && !c->loop_overflow
+             && vlog_gate_dimension(s) != NULL)
+            break;
+
+         bool gate_multi = false;
+         vlog_node_t gdim = vlog_gate_dimension(s);
+         if (gdim != NULL) {
+            int64_t l = 0, r = 0;
+            if (!vlog_bounds(gdim, &l, &r))
+               gate_multi = true;
+            else {
+               const int64_t gcnt = (l >= r) ? (l - r + 1) : (r - l + 1);
+               if (gcnt != 1 && vlog_has_target(s)
+                   && vlog_driver_expr_width(vlog_target(s)) != (uint64_t)gcnt)
+                  gate_multi = true;
+            }
+         }
+
+         if (vlog_has_target(s))
+            vlog_record_driver_lvalue(c, vlog_target(s), gate_multi);
+
+         if (vlog_is_driver_switch_gate(vlog_subkind(s))
+             && vlog_params(s) > 0) {
+            vlog_node_t p0 = vlog_param(s, 0);
+            if (vlog_kind(p0) != V_STRENGTH)
+               vlog_record_driver_lvalue(c, p0, gate_multi);
+         }
+      }
+      break;
+
+   case V_INST_LIST:
+      vlog_count_inst_list_drivers(c, scope, s);
+      break;
+
+   case V_GEN_BLOCK:
+      vlog_scan_drivers_scope(c, s);
+      break;
+
+   case V_IF_GENERATE:
+      {
+         const int nconds = vlog_conds(s);
+         for (int i = 0; i < nconds; i++) {
+            vlog_node_t cond = vlog_cond(s, i);
+            if (vlog_has_value(cond)) {
+               int64_t cval = 0;
+               if (!vlog_expr_uses_active_genvar(c, vlog_value(cond), 0)
+                   && vlog_eval_gen_cond_val(c, vlog_value(cond), &cval, 0)) {
+                  if (cval == 0)
+                     continue;
+                  const int nstmts = vlog_stmts(cond);
+                  for (int j = 0; j < nstmts; j++)
+                     vlog_scan_drivers_stmt(c, scope, vlog_stmt(cond, j));
+                  break;
+               }
+            }
+
+            const int nstmts = vlog_stmts(cond);
+            for (int j = 0; j < nstmts; j++)
+               vlog_scan_drivers_stmt(c, scope, vlog_stmt(cond, j));
+
+            if (!vlog_has_value(cond))
+               break;
+         }
+      }
+      break;
+
+   case V_FOR_GENERATE:
+      {
+         gen_driver_loop_t loop;
+         int trip = 2;
+         int64_t init_val = 0;
+         vlog_analyze_for_gen(c, s, &loop, &trip, &init_val);
+         if (trip == 0)
+            break;
+
+         const bool push_const = (trip == 1 && loop.gv != NULL
+                                  && c->nconst_gvs < MAX_DRIVER_GEN_LOOPS);
+         const bool push_active = (trip > 1)
+            && (c->nloops < MAX_DRIVER_GEN_LOOPS);
+         const bool prev_overflow = c->loop_overflow;
+
+         if (push_const)
+            c->const_gvs[c->nconst_gvs++] =
+               (gen_const_bind_t){ .gv = loop.gv, .val = init_val };
+         else if (trip == 1)
+            c->loop_overflow = true;
+         else if (push_active)
+            c->loops[c->nloops++] = loop;
+         else
+            c->loop_overflow = true;
+
+         const int nstmts = vlog_stmts(s);
+         for (int j = 0; j < nstmts; j++)
+            vlog_scan_drivers_stmt(c, scope, vlog_stmt(s, j));
+
+         if (push_const)
+            c->nconst_gvs--;
+         else if (push_active)
+            c->nloops--;
+         c->loop_overflow = prev_overflow;
+      }
+      break;
+
+   default:
+      break;
+   }
+}
+
+static void vlog_scan_drivers_scope(driver_count_t *c, vlog_node_t scope)
+{
+   const int ndecls = vlog_decls(scope);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(scope, i);
+      if (vlog_kind(d) == V_NET_DECL && vlog_has_value(d))
+         vlog_add_net_driver(c, d, false);
+   }
+
+   const int nstmts = vlog_stmts(scope);
+   for (int i = 0; i < nstmts; i++)
+      vlog_scan_drivers_stmt(c, scope, vlog_stmt(scope, i));
+}
+
 static void vlog_force_ref_cb(vlog_node_t v, void *ctx)
 {
-   if (vlog_kind(v) == V_REF && vlog_has_ref(v))
-      hset_insert(sv_forced_decls, vlog_ref(v));
+   if (vlog_kind(v) == V_REF && vlog_has_ref(v)) {
+      vlog_node_t d = vlog_unwrap_port_decl(vlog_ref(v));
+      if (d != NULL)
+         hset_insert(sv_forced_decls, d);
+   }
 }
 
 static void vlog_find_force_cb(vlog_node_t v, void *ctx)
@@ -39426,9 +40719,11 @@ static void vlog_find_force_cb(vlog_node_t v, void *ctx)
 
 static void vlog_assigned_ref_cb(vlog_node_t v, void *ctx)
 {
-   if (vlog_kind(v) == V_REF && vlog_has_ref(v)
-       && vlog_kind(vlog_ref(v)) == V_NET_DECL)
-      hset_insert(sv_assigned_nets, vlog_ref(v));
+   if (vlog_kind(v) == V_REF && vlog_has_ref(v)) {
+      vlog_node_t d = vlog_unwrap_port_decl(vlog_ref(v));
+      if (d != NULL && vlog_kind(d) == V_NET_DECL)
+         hset_insert(sv_assigned_nets, d);
+   }
 }
 
 static void vlog_find_assigned_cb(vlog_node_t v, void *ctx)
@@ -39447,12 +40742,14 @@ static void vlog_find_assigned_cb(vlog_node_t v, void *ctx)
       break;
    case V_INST_LIST:
       {
-         // A net connected to an inout port of an instance may be driven
-         // there too (a bus functional model's tri-state driver)
+         // A net connected to an inout port (or an internally driven input
+         // port) of an instance may be driven there too
          vlog_node_t mod = vlog_island_inst_mod(v);
          if (mod == NULL || vlog_kind(mod) != V_MODULE)
             break;   // Interfaces are modules with VLOG_F_INTERFACE
          const int nports = vlog_ports(mod);
+         const int ndecls = vlog_decls(mod);
+         const bool has_iface = vlog_has_iface_port(mod);
          const int ninst = vlog_stmts(v);
          for (int i = 0; i < ninst; i++) {
             vlog_node_t inst = vlog_stmt(v, i);
@@ -39460,25 +40757,21 @@ static void vlog_find_assigned_cb(vlog_node_t v, void *ctx)
                continue;
             const int nconns = vlog_params(inst);
             bool named = false;
+            int pos = 0;
             for (int j = 0; j < nconns; j++) {
                vlog_node_t conn = vlog_param(inst, j);
-               if (vlog_kind(conn) != V_PORT_CONN || !vlog_has_value(conn))
+               if (vlog_kind(conn) != V_PORT_CONN
+                   || (vlog_flags(conn) & VLOG_F_WILDCARD)
+                   || !vlog_has_value(conn))
                   continue;
-               vlog_node_t port = NULL;
-               if (vlog_has_ident(conn)) {
-                  named = true;
-                  for (int k = 0; k < nports && port == NULL; k++) {
-                     vlog_node_t pr = vlog_port(mod, k);
-                     if (vlog_has_ref(pr)
-                         && vlog_ident(vlog_ref(pr)) == vlog_ident(conn))
-                        port = vlog_ref(pr);
-                  }
-               }
-               else if (!named && j < nports
-                        && vlog_has_ref(vlog_port(mod, j)))
-                  port = vlog_ref(vlog_port(mod, j));
+               int matched_idx = -1;
+               vlog_node_t port = vlog_resolve_inst_conn_port(
+                  mod, nports, ndecls, has_iface, conn, &pos, &named,
+                  &matched_idx);
                if (port != NULL && vlog_kind(port) == V_PORT_DECL
-                   && vlog_subkind(port) == V_PORT_INOUT)
+                   && (vlog_subkind(port) == V_PORT_INOUT
+                       || (vlog_subkind(port) == V_PORT_INPUT
+                           && vlog_port_drives_actual(mod, port, NULL, 0))))
                   vlog_visit(vlog_value(conn), vlog_assigned_ref_cb, NULL);
             }
          }
@@ -39489,9 +40782,14 @@ static void vlog_find_assigned_cb(vlog_node_t v, void *ctx)
    }
 }
 
-static void vlog_find_multi_driver_nets(vlog_node_t body)
+static void vlog_find_multi_driver_nets(mir_context_t *mc, vlog_node_t body)
 {
    // Nets of the body with more than one driver
+
+   if (sv_driver_mc != mc) {
+      vlog_reset_driver_sets();
+      sv_driver_mc = mc;
+   }
 
    if (sv_multi_driver_nets == NULL)
       sv_multi_driver_nets = hset_new(64);
@@ -39499,12 +40797,39 @@ static void vlog_find_multi_driver_nets(vlog_node_t body)
       sv_forced_decls = hset_new(64);
    if (sv_assigned_nets == NULL)
       sv_assigned_nets = hset_new(64);
+   if (sv_scanned_driver_bodies == NULL)
+      sv_scanned_driver_bodies = hset_new(64);
+   if (sv_checked_input_mods == NULL)
+      sv_checked_input_mods = hset_new(64);
+   if (sv_driven_input_ports == NULL)
+      sv_driven_input_ports = hset_new(64);
+
+   // vlog_lower_block runs with find_mod == NULL: skip re-scanning a body
+   // already analysed in vlog_lower_instance with module directions bound
+   if (hset_contains(sv_scanned_driver_bodies, body))
+      return;
+   hset_insert(sv_scanned_driver_bodies, body);
 
    // Objects forced or released by a statement of the body
    vlog_visit(body, vlog_find_force_cb, NULL);
 
-   driver_count_t c = { .once = hset_new(64) };
-   vlog_visit(body, vlog_count_driver_cb, &c);
+   driver_count_t c = {
+      .body = body,
+      .once = hset_new(64),
+   };
+   if (vlog_kind(body) == V_INST_BODY) {
+      const int nports = vlog_ports(body);
+      for (int i = 0; i < nports; i++) {
+         vlog_node_t pr = vlog_port(body, i);
+         vlog_node_t p = (vlog_kind(pr) == V_REF && vlog_has_ref(pr))
+            ? vlog_ref(pr) : pr;
+         if (p != NULL && vlog_kind(p) == V_PORT_DECL
+             && vlog_subkind(p) != V_PORT_OUTPUT
+             && vlog_has_ref(p))
+            vlog_add_net_driver(&c, vlog_ref(p), false);
+      }
+   }
+   vlog_scan_drivers_scope(&c, body);
    hset_free(c.once);
 
    // Nets driven by a continuous assignment or a gate of the body
@@ -41799,7 +43124,7 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
    mir_unit_t *mu = mir_unit_new(mc, qual, vlog_to_object(body),
                                  MIR_UNIT_INSTANCE, shape);
 
-   vlog_find_multi_driver_nets(body);
+   vlog_find_multi_driver_nets(mc, body);
 
    // The tags of the items are needed to lower the declarations
    if (cover_enabled(cover, COVER_MASK_STMT | COVER_MASK_BRANCH
@@ -44342,6 +45667,50 @@ static void vlog_lower_memory_port_conn(vlog_gen_t *g, vlog_node_t v,
    mir_build_process_init(g->mu, closure, locus);
 }
 
+static mir_value_t vlog_lower_port_fallback(vlog_gen_t *g, tree_t t,
+                                            vlog_node_t v, vlog_node_t port,
+                                            tree_t wrap, mir_value_t resfn,
+                                            bool inout_deferred, ident_t qual,
+                                            ident_t parent, mir_value_t context,
+                                            bool emit_process)
+{
+   vlog_node_t d = vlog_ref(port);
+   switch (vlog_kind(d)) {
+   case V_NET_DECL:
+      vlog_lower_net_signal(g, d, wrap, resfn,
+                            inout_deferred
+                            ? NET_F_EFFECTIVE | NET_F_INOUT : 0);
+      break;
+   case V_VAR_DECL:
+      vlog_lower_var_decl(g, d, wrap, SIG_F_INIT_EVENT);
+      break;
+   default:
+      should_not_reach_here();
+   }
+
+   int hops;
+   mir_value_t var = mir_search_object(g->mu, d, &hops);
+   assert(!mir_is_null(var));
+   assert(hops == 0);
+
+   mir_value_t nets = mir_build_load(g->mu, var);
+
+   if (emit_process) {
+      ident_t sym = ident_prefix(qual, vlog_ident(port), '@');
+      mir_defer(g->mir, sym, parent, MIR_UNIT_PROCESS,
+                vlog_lower_deferred, vlog_to_object(v));
+
+      mir_value_t args[] = { context, nets };
+      mir_value_t closure = mir_build_closure(g->mu, sym, MIR_NULL_TYPE,
+                                              args, ARRAY_LEN(args));
+      mir_value_t locus = mir_build_debug_locus(g->mu, tree_to_object(t));
+
+      mir_build_process_init(g->mu, closure, locus);
+   }
+
+   return nets;
+}
+
 void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
 {
    tree_t hier = tree_decl(b, 0);
@@ -44375,7 +45744,7 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
       .two_state = opt_get_int(OPT_TWO_STATE) == TWO_STATE_ALL,
    };
 
-   vlog_find_multi_driver_nets(body);
+   vlog_find_multi_driver_nets(mc, body);
 
    const bool islands_enabled =
       opt_get_int(OPT_RTL_ISLANDS) != RTL_ISLANDS_OFF
@@ -44515,15 +45884,19 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
                 || vlog_is_packed_signal(mu, lvalue.obj))
                break;    // Port tied to constant or packed variable
 
+            vlog_node_t root_decl =
+               (vlog_kind(root) == V_REF && vlog_has_ref(root))
+               ? vlog_unwrap_port_decl(vlog_ref(root)) : NULL;
+
             // A procedural assignment to a variable output port is a
             // deposit, which another driver of the net connected to it
             // would override the next time the net is resolved, so the
             // variable needs its own driver of that net
             if (vlog_subkind(port) == V_PORT_OUTPUT
                 && vlog_kind(vlog_ref(port)) == V_VAR_DECL
-                && vlog_kind(root) == V_REF && vlog_has_ref(root)
-                && vlog_kind(vlog_ref(root)) == V_NET_DECL
-                && hset_contains(sv_multi_driver_nets, vlog_ref(root))
+                && root_decl != NULL
+                && vlog_kind(root_decl) == V_NET_DECL
+                && hset_contains(sv_multi_driver_nets, root_decl)
                 && !vlog_has_net_driver(body, vlog_ref(port), port))
                break;
 
@@ -44538,9 +45911,9 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
             // own
             if (islands_enabled
                 && vlog_subkind(port) == V_PORT_OUTPUT
-                && vlog_kind(root) == V_REF && vlog_has_ref(root)
-                && vlog_kind(vlog_ref(root)) == V_NET_DECL
-                && hset_contains(sv_assigned_nets, vlog_ref(root))
+                && root_decl != NULL
+                && vlog_kind(root_decl) == V_NET_DECL
+                && hset_contains(sv_assigned_nets, root_decl)
                 && (vlog_kind(vlog_ref(port)) == V_NET_DECL
                     || vlog_has_whole_driver(body, vlog_ref(port), port)))
                break;
@@ -44550,20 +45923,19 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
             // change the variable inside the instance
             if (vlog_subkind(port) == V_PORT_OUTPUT
                 && vlog_kind(vlog_ref(port)) == V_VAR_DECL
-                && vlog_kind(root) == V_REF && vlog_has_ref(root)
-                && hset_contains(sv_forced_decls, vlog_ref(root)))
+                && root_decl != NULL
+                && hset_contains(sv_forced_decls, root_decl))
                break;
 
             // A variable which starts with a known value gives the net of
             // an input port an event in the first time step
             if (vlog_subkind(port) == V_PORT_INPUT
-                && vlog_kind(root) == V_REF && vlog_has_ref(root)
-                && vlog_kind(vlog_ref(root)) == V_VAR_DECL) {
-               vlog_node_t rdecl = vlog_ref(root);
+                && root_decl != NULL
+                && vlog_kind(root_decl) == V_VAR_DECL) {
                const bool two_state = mir_get_class(mu, vlog_type_info(
-                  &g, vlog_type(rdecl))->type) == MIR_TYPE_VEC2;
-               if ((vlog_has_value(rdecl) || two_state)
-                   && vlog_port_sees_init(body, port, rdecl))
+                  &g, vlog_type(root_decl))->type) == MIR_TYPE_VEC2;
+               if ((vlog_has_value(root_decl) || two_state)
+                   && vlog_port_sees_init(body, port, root_decl))
                   break;
             }
 
@@ -44575,8 +45947,8 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
                && mir_get_class(mu, ti->type) == MIR_TYPE_VEC2;
             const bool actual_four_state =
                atype != NULL
-               && ((vlog_kind(root) == V_REF && vlog_has_ref(root)
-                    && vlog_kind(vlog_ref(root)) == V_NET_DECL
+               && ((root_decl != NULL
+                    && vlog_kind(root_decl) == V_NET_DECL
                     && g.two_state)
                    || mir_get_class(
                       mu, vlog_type_info(&g, atype)->type) == MIR_TYPE_VEC4);
@@ -44592,55 +45964,65 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
                continue;
             }
 
-            // Cannot collapse port if select not in range
+            // Collapse in-bounds slices; for runtime-offset shared-generate
+            // slices check bounds dynamically and fall back cleanly on OOB
             int64_t count_const;
-            if (!mir_get_const(mu, lvalue.count, &count_const))
-               break;
-            else if (count_const != lvalue.size)
-               break;
+            if (mir_get_const(mu, lvalue.count, &count_const)) {
+               if (count_const != lvalue.size)
+                  break;
 
-            mir_value_t nets =
-               mir_build_array_ref(mu, lvalue.obj, lvalue.dst_offset);
+               mir_value_t nets =
+                  mir_build_array_ref(mu, lvalue.obj, lvalue.dst_offset);
 
-            mir_put_object(mu, port, nets);
+               mir_put_object(mu, port, nets);
+            }
+            else {
+               if ((vlog_kind(value) != V_BIT_SELECT
+                    && vlog_kind(value) != V_PART_SELECT)
+                   || vlog_longest_static_prefix(value) != value)
+                  break;
+
+               mir_type_t port_var_type = mir_get_type(mu, lvalue.obj);
+               mir_value_t port_var = mir_add_var(
+                  mu, port_var_type, MIR_NULL_STAMP, ident_uniq("port"),
+                  MIR_VAR_SIGNAL | MIR_VAR_TEMP);
+
+               mir_value_t in_bounds = mir_build_cmp(
+                  mu, MIR_CMP_EQ, lvalue.count,
+                  mir_const(mu, t_offset, lvalue.size));
+
+               mir_block_t in_bounds_bb = mir_add_block(mu);
+               mir_block_t oob_bb = mir_add_block(mu);
+               mir_block_t done_bb = mir_add_block(mu);
+               mir_build_cond(mu, in_bounds, in_bounds_bb, oob_bb);
+
+               mir_set_cursor(mu, in_bounds_bb, MIR_APPEND);
+               mir_value_t nets =
+                  mir_build_array_ref(mu, lvalue.obj, lvalue.dst_offset);
+               mir_build_store(mu, port_var, nets);
+               mir_build_jump(mu, done_bb);
+
+               mir_set_cursor(mu, oob_bb, MIR_APPEND);
+               mir_value_t fb_nets = vlog_lower_port_fallback(
+                  &g, t, v, port, hash_get(map, vlog_ref(port)), resfn, false,
+                  qual, parent, context, vlog_subkind(port) != V_PORT_INOUT);
+               fb_nets = mir_build_cast(mu, port_var_type, fb_nets);
+               mir_build_store(mu, port_var, fb_nets);
+               mir_build_jump(mu, done_bb);
+
+               mir_set_cursor(mu, done_bb, MIR_APPEND);
+               mir_put_object(mu, port, mir_build_load(mu, port_var));
+            }
          }
          continue;
       default:
          break;
       }
 
-      vlog_node_t d = vlog_ref(port);
-      switch (vlog_kind(d)) {
-      case V_NET_DECL:
-         vlog_lower_net_signal(&g, d, hash_get(map, d), resfn,
-                               inout_deferred
-                               ? NET_F_EFFECTIVE | NET_F_INOUT : 0);
-         break;
-      case V_VAR_DECL:
-         vlog_lower_var_decl(&g, d, hash_get(map, d), SIG_F_INIT_EVENT);
-         break;
-      default:
-         should_not_reach_here();
-      }
-
-      int hops;
-      mir_value_t var = mir_search_object(mu, d, &hops);
-      assert(!mir_is_null(var));
-      assert(hops == 0);
-
-      mir_value_t nets = mir_build_load(mu, var);
+      mir_value_t nets = vlog_lower_port_fallback(
+         &g, t, v, port, hash_get(map, vlog_ref(port)), resfn, inout_deferred,
+         qual, parent, context, true);
       mir_put_object(mu, port, nets);
-
-      ident_t sym = ident_prefix(qual, vlog_ident(port), '@');
-      mir_defer(mc, sym, parent, MIR_UNIT_PROCESS,
-                vlog_lower_deferred, vlog_to_object(v));
-
-      mir_value_t args[] = { context, nets };
-      mir_value_t closure = mir_build_closure(mu, sym, MIR_NULL_TYPE,
-                                              args, ARRAY_LEN(args));
-      mir_value_t locus = mir_build_debug_locus(mu, tree_to_object(t));
-
-      mir_build_process_init(mu, closure, locus);
    }
 
    for (int i = 0; i < vlog_nports; i++) {
