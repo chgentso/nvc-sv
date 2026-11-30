@@ -23,6 +23,10 @@
 #include "option.h"
 #include "test_mir.h"
 
+#include <fcntl.h>
+#include <stdio.h>
+#include <unistd.h>
+
 static const char *mir_tag_name(int tag)
 {
    static const char *map[] = {
@@ -1313,6 +1317,44 @@ START_TEST(test_gvn2)
 }
 END_TEST
 
+START_TEST(test_dump1)
+{
+   // Dumping a constant array whose elements are outside the range of an
+   // unsigned char must not pass them to isprint
+   mir_context_t *mc = mir_context_new();
+
+   mir_unit_t *mu = mir_unit_new(mc, ident_new("dump1"), NULL,
+                                 MIR_UNIT_FUNCTION, NULL);
+
+   mir_type_t t_int64 = mir_int_type(mu, INT64_MIN, INT64_MAX);
+   mir_type_t t_array = mir_carray_type(mu, 3, t_int64);
+
+   const mir_value_t elems[] = {
+      mir_const(mu, t_int64, INT64_C(-4294967256)),
+      mir_const(mu, t_int64, 65),
+      mir_const(mu, t_int64, INT64_C(0x180000000)),   // INT_MIN as an int
+   };
+   mir_value_t array = mir_const_array(mu, t_array, elems, ARRAY_LEN(elems));
+   mir_build_consume(mu, array);
+   mir_build_return(mu, MIR_NULL_VALUE);
+
+   fflush(stdout);
+   const int saved = dup(STDOUT_FILENO);
+   const int null = open("/dev/null", O_WRONLY);
+   ck_assert_int_ge(saved, 0);
+   ck_assert_int_ge(null, 0);
+   dup2(null, STDOUT_FILENO);
+   mir_dump(mu);
+   fflush(stdout);
+   dup2(saved, STDOUT_FILENO);
+   close(null);
+   close(saved);
+
+   mir_unit_free(mu);
+   mir_context_free(mc);
+}
+END_TEST
+
 Suite *get_mir_tests(void)
 {
    Suite *s = suite_create("mir");
@@ -1343,6 +1385,7 @@ Suite *get_mir_tests(void)
    tcase_add_test(tc, test_cfg1);
    tcase_add_test(tc, test_dce2);
    tcase_add_test(tc, test_gvn2);
+   tcase_add_test(tc, test_dump1);
    suite_add_tcase(s, tc);
 
    return s;

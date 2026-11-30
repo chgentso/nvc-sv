@@ -442,10 +442,12 @@ static int mir_dump_const_array(mir_unit_t *mu, mir_value_t value,
    if (td->class != MIR_TYPE_INT || td->u.intg.low < 0 || td->u.intg.high > 255)
       is_string = false;
 
+   // isprint is only defined for the values of an unsigned char
    mir_stamp_t elem = mir_stamp_elem(mu, n->stamp);
-   if (!mir_is_null(elem)) {
+   if (is_string && !mir_is_null(elem)) {
       const stamp_data_t *sd = mir_stamp_data(mu, elem);
-      if (sd->kind != MIR_STAMP_INT || !isprint(sd->u.intg.low)
+      if (sd->kind != MIR_STAMP_INT || sd->u.intg.low < 0
+          || sd->u.intg.high > 255 || !isprint(sd->u.intg.low)
           || !isprint(sd->u.intg.high))
          is_string = false;
    }
