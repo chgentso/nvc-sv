@@ -3549,9 +3549,9 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
             }
          }
       }
+      mgr->self_lo[ncomb] = self.count;
       for (uint32_t id = 0; id < ncomb; id++)
          mgr->disp[id].snap |= mgr->self_lo[id + 1] > mgr->self_lo[id];
-      mgr->self_lo[ncomb] = self.count;
       mgr->self_nets = self.items;   // Ownership moves
       free(by_id);
    }

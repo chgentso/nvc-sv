@@ -3652,3 +3652,4 @@ svsim_force_imm1 shell
 svsim_nba1      shell
 svsim_guard1    shell
 vlog_island_fout1 shell
+svsim_self1     shell
