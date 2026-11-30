@@ -37,6 +37,7 @@ struct _svsim_desc_builder {
    uint32_t    name;
    uint32_t    block_words;
    uint32_t    nports;
+   uint32_t    nmems;
    uint32_t    shadow_words;
    uint32_t    nchunks;
 };
@@ -105,9 +106,14 @@ uint32_t svsim_desc_add_net(svsim_desc_builder_t *b, const char *name,
                             uint32_t decl)
 {
    assert(!(flags & SVSIM_NET_PORT));
-   const uint32_t nwords = (width + 63) / 64;
-   const uint32_t offset = b->block_words;
-   b->block_words += nwords * nelems;
+   uint32_t offset;
+   if (nelems > 1)
+      offset = b->nmems++;
+   else {
+      const uint32_t nwords = (width + 63) / 64;
+      offset = b->block_words;
+      b->block_words += nwords;
+   }
    return svsim_desc_push_net(b, name, width, nelems, flags, decl, offset);
 }
 
@@ -115,8 +121,9 @@ uint32_t svsim_desc_add_port_net(svsim_desc_builder_t *b, const char *name,
                                  uint32_t width, uint32_t nelems,
                                  uint32_t flags, uint32_t decl)
 {
+   const uint32_t offset = nelems > 1 ? b->nmems++ : b->nports++;
    return svsim_desc_push_net(b, name, width, nelems, flags | SVSIM_NET_PORT,
-                              decl, b->nports++);
+                              decl, offset);
 }
 
 uint32_t svsim_desc_add_edge(svsim_desc_builder_t *b, uint32_t net,
@@ -216,6 +223,8 @@ void svsim_desc_set_shadow_words(svsim_desc_builder_t *b, uint32_t words)
    b->shadow_words = words;
 }
 
+_Static_assert(sizeof(svsim_desc_header_t) == 64, "svsim_desc_header_t size");
+
 void *svsim_desc_finish(svsim_desc_builder_t *b, size_t *size)
 {
    const size_t s_hdr   = svsim_align8(sizeof(svsim_desc_header_t));
@@ -239,6 +248,7 @@ void *svsim_desc_finish(svsim_desc_builder_t *b, size_t *size)
    h->nlist        = b->list.count;
    h->nchunks      = b->nchunks;
    h->nports       = b->nports;
+   h->nmems        = b->nmems;
    h->block_words  = b->block_words;
    h->shadow_words = b->shadow_words;
    h->strtab_bytes = b->strtab.count;
@@ -319,12 +329,17 @@ bool svsim_desc_parse(const void *blob, size_t size, svsim_desc_t *out,
          DESC_FAIL("bad net shape");
       else if (n->name >= h->strtab_bytes)
          DESC_FAIL("bad net name");
+      else if (n->flags & SVSIM_NET_MEM) {
+         if (n->nelems <= 1 || n->offset >= h->nmems)
+            DESC_FAIL("bad memory slot");
+      }
+      else if (n->nelems > 1)
+         DESC_FAIL("memory net without SVSIM_NET_MEM");
       else if (n->flags & SVSIM_NET_PORT) {
          if (n->offset >= h->nports)
             DESC_FAIL("bad port slot");
       }
-      else if ((uint64_t)n->offset + (uint64_t)n->nwords * n->nelems
-               > h->block_words)
+      else if ((uint64_t)n->offset + n->nwords > h->block_words)
          DESC_FAIL("net outside the instance block");
    }
 

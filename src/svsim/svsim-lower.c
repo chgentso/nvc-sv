@@ -144,6 +144,7 @@ struct _svsim_model {
    uint32_t           *order;      // Live cones in descriptor order
    uint32_t           *sig_net;    // [isl->nsigs] descriptor net or NONE
    int32_t            *sig_slot;   // [isl->nsigs] port slot or -1
+   int32_t            *sig_mem;    // [isl->nsigs] memory slot or -1
    uint32_t           *sig_word;   // [isl->nsigs] word in the block
    A(sobs_t)           obs;        // Observer nets (SVSIM_NET_OBSERVER)
    hash_t             *obs_map;    // Declaration -> obs index + 1
@@ -315,6 +316,7 @@ static void svsim_model_free(svsim_model_t *m)
    free(m->nets);
    free(m->sig_net);
    free(m->sig_slot);
+   free(m->sig_mem);
    free(m->sig_word);
    free(m->proc_cone);
    free(m->proc_ej);
@@ -2283,7 +2285,9 @@ static void dump_desc(const svsim_model_t *m, const svsim_desc_t *d)
       printf("  net %u %s w=%u", i, svsim_desc_str(d, n->name), n->width);
       if (n->nelems > 1)
          printf(" x%u", n->nelems);
-      if (n->flags & SVSIM_NET_PORT)
+      if (n->flags & SVSIM_NET_MEM)
+         printf(" mem=%u", n->offset);
+      else if (n->flags & SVSIM_NET_PORT)
          printf(" slot=%u", n->offset);
       else
          printf(" off=%u", n->offset);
@@ -2361,16 +2365,20 @@ static void svsim_takeover(vlog_svsim_ctx_t *ctx, const svsim_desc_t *d)
 
    m->sig_net = xmalloc_array(MAX(1u, isl->nsigs), sizeof(uint32_t));
    m->sig_slot = xmalloc_array(MAX(1u, isl->nsigs), sizeof(int32_t));
+   m->sig_mem = xmalloc_array(MAX(1u, isl->nsigs), sizeof(int32_t));
    m->sig_word = xmalloc_array(MAX(1u, isl->nsigs), sizeof(uint32_t));
    for (uint32_t i = 0; i < isl->nsigs; i++) {
       const snet_t *net = &(m->nets[i]);
       m->sig_net[i] = net->sig != NULL ? net->desc : SVSIM_NONE;
       m->sig_slot[i] = -1;
+      m->sig_mem[i] = -1;
       m->sig_word[i] = 0;
       if (m->sig_net[i] == SVSIM_NONE)
          continue;
       const svsim_net_desc_t *nd = &(d->nets[net->desc]);
-      if (nd->flags & SVSIM_NET_PORT)
+      if (nd->flags & SVSIM_NET_MEM)
+         m->sig_mem[i] = nd->offset;
+      else if (nd->flags & SVSIM_NET_PORT)
          m->sig_slot[i] = nd->offset;
       else
          m->sig_word[i] = nd->offset;
@@ -2732,10 +2740,15 @@ void vlog_svsim_emit_funcs(vlog_svsim_ctx_t *ctx, mir_context_t *mc,
       APUSH(first, procs.count);
       APUSH(rfirst, restore.count);
 
+      _Static_assert(sizeof(svsim_mem_slot_t) == 24, "svsim_mem_slot_t size");
+      _Static_assert((offsetof(svsim_inst_ctx_t, mems) & 7) == 0,
+                     "svsim_inst_ctx_t.mems alignment");
+
       const vlog_svsim_chunk_t chunk = {
          .isl        = m->isl,
          .sig_net    = m->sig_net,
          .sig_slot   = m->sig_slot,
+         .sig_mem    = m->sig_mem,
          .sig_word   = m->sig_word,
          .sig_multi  = m->sig_multi,
          .sig_unmarked = unmarked,
@@ -2743,6 +2756,7 @@ void vlog_svsim_emit_funcs(vlog_svsim_ctx_t *ctx, mir_context_t *mc,
          .next_off   = offsetof(svsim_inst_ctx_t, next_delta),
          .mark_all_off = offsetof(svsim_inst_ctx_t, mark_all),
          .slot_off   = SVSIM_CTX_SLOT_OFF,
+         .mems_off   = offsetof(svsim_inst_ctx_t, mems),
          .dirty_off  = offsetof(svsim_inst_ctx_t, dirty_rel),
          .run_base_off = offsetof(svsim_inst_ctx_t, run_base),
          .run_end_off  = offsetof(svsim_inst_ctx_t, run_end),

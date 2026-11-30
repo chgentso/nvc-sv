@@ -160,7 +160,7 @@ typedef struct {
 #define SVSIM_FAN_PROC  (UINT32_C(1) << 31)
 
 typedef struct {
-   uint32_t      a_off;     // Word offset in plane A
+   uint32_t      a_off;     // Word offset in plane A (or mem id if nelems > 1)
    uint32_t      width;
    uint32_t      nelems;
    uint32_t      nwords;
@@ -175,6 +175,12 @@ typedef struct {
    int32_t       sig_off;   // Offset of the net in the signal
    rt_watch_t   *watch;     // Ingress watch
 } svsim_net_t;
+
+typedef struct {
+   size_t        off;          // Byte offset in mgr->mem_arena (plane A)
+   size_t        plane_bytes;  // ALIGN_UP((size_t)nelems * esz, 8)
+   uint32_t      esz;          // Packed element stride (1, 2, 4, 8, nwords*8)
+} svsim_mem_t;
 
 typedef struct {
    svsim_chunk_fn_t  fn;
@@ -323,7 +329,7 @@ struct _rt_svsim_mgr {
 
    // State
    uint64_t       *arena;        // Planes A, B, A' and B' (next values),
-                                 // or A and A' when every net is 2-state
+                                 // or A and A' when every scalar net is 2-state
    uint32_t        arena_words;  // Words per plane
    size_t          next_words;   // Words from plane A to plane A'
    bool            b_planes;     // The arena has planes B and B'
@@ -332,6 +338,10 @@ struct _rt_svsim_mgr {
    size_t          zero_bytes;
    uint64_t       *shadow;
    uint32_t        shadow_words;
+   uint8_t        *mem_arena;    // Contiguous PackedMem pool (nelems > 1)
+   size_t          mem_bytes;    // Total bytes of mem_arena
+   svsim_mem_t    *mems;         // [nmems] indexed by nets[g].a_off
+   uint32_t        nmems;
 
    // Nets
    uint32_t        nnets;
@@ -581,6 +591,7 @@ static void svsim_trace_net(rt_svsim_mgr_t *mgr, const char *what, uint32_t g);
 
 static inline uint64_t *net_a(rt_svsim_mgr_t *mgr, uint32_t g)
 {
+   assert(mgr->nets[g].nelems == 1);
    return mgr->arena + mgr->nets[g].a_off;
 }
 
@@ -594,6 +605,7 @@ static inline bool net_two_state(rt_svsim_mgr_t *mgr, uint32_t g)
 
 static inline uint64_t *net_b(rt_svsim_mgr_t *mgr, uint32_t g)
 {
+   assert(mgr->nets[g].nelems == 1);
    if (net_two_state(mgr, g))
       return mgr->zero_b;
    return mgr->arena + mgr->arena_words + mgr->nets[g].a_off;
@@ -601,15 +613,96 @@ static inline uint64_t *net_b(rt_svsim_mgr_t *mgr, uint32_t g)
 
 static inline uint64_t *net_next_a(rt_svsim_mgr_t *mgr, uint32_t g)
 {
+   assert(mgr->nets[g].nelems == 1);
    return mgr->arena + mgr->next_words + mgr->nets[g].a_off;
 }
 
 static inline uint64_t *net_next_b(rt_svsim_mgr_t *mgr, uint32_t g)
 {
+   assert(mgr->nets[g].nelems == 1);
    if (net_two_state(mgr, g))
       return mgr->zero_b;
    return mgr->arena + mgr->next_words + mgr->arena_words
       + mgr->nets[g].a_off;
+}
+
+static inline uint32_t svsim_packed_esz(uint32_t width, uint32_t nwords)
+{
+   if (width <= 8)
+      return 1;
+   else if (width <= 16)
+      return 2;
+   else if (width <= 32)
+      return 4;
+   else if (width <= 64)
+      return 8;
+   else
+      return nwords * 8;
+}
+
+static inline const svsim_mem_t *net_mem(const rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   assert(mgr->nets[g].nelems > 1);
+   return &(mgr->mems[mgr->nets[g].a_off]);
+}
+
+static inline uint8_t *mem_a(const rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   return mgr->mem_arena + net_mem(mgr, g)->off;
+}
+
+static inline uint8_t *mem_b(rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   assert(!net_two_state(mgr, g));
+   const svsim_mem_t *m = net_mem(mgr, g);
+   return mgr->mem_arena + m->off + m->plane_bytes;
+}
+
+static inline uint8_t *mem_next_a(rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   assert(mgr->hot[g].flags & SVSIM_NET_FFW);
+   const svsim_mem_t *m = net_mem(mgr, g);
+   const size_t nplanes = net_two_state(mgr, g) ? 1u : 2u;
+   return mgr->mem_arena + m->off + nplanes * m->plane_bytes;
+}
+
+static inline uint8_t *mem_next_b(rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   assert((mgr->hot[g].flags & SVSIM_NET_FFW) && !net_two_state(mgr, g));
+   const svsim_mem_t *m = net_mem(mgr, g);
+   return mgr->mem_arena + m->off + 3 * m->plane_bytes;
+}
+
+static inline uint64_t mem_plane_read_elem(const uint8_t *plane, uint32_t esz,
+                                           uint32_t e, uint32_t w)
+{
+   uint64_t v = 0;
+   if (esz <= 8)
+      memcpy(&v, plane + (size_t)e * esz, esz);
+   else
+      memcpy(&v, plane + (size_t)e * esz + (size_t)w * 8, 8);
+   return v;
+}
+
+static inline void mem_plane_write_elem(uint8_t *plane, uint32_t esz,
+                                        uint32_t e, uint32_t w, uint64_t val)
+{
+   if (esz <= 8)
+      memcpy(plane + (size_t)e * esz, &val, esz);
+   else
+      memcpy(plane + (size_t)e * esz + (size_t)w * 8, &val, 8);
+}
+
+static inline uint64_t mem_plane_read64(const uint8_t *plane, size_t word)
+{
+   uint64_t v;
+   memcpy(&v, plane + word * 8, 8);
+   return v;
+}
+
+static inline void mem_plane_write64(uint8_t *plane, size_t word, uint64_t val)
+{
+   memcpy(plane + word * 8, &val, 8);
 }
 
 // A net an FF cone writes changed outside a commit (an external write, a
@@ -620,7 +713,14 @@ static inline void svsim_sync_next(rt_svsim_mgr_t *mgr, uint32_t g)
    if (!(mgr->hot[g].flags & SVSIM_NET_FFW))
       return;
    const svsim_net_t *n = &(mgr->nets[g]);
-   const size_t bytes = (size_t)n->nwords * n->nelems * sizeof(uint64_t);
+   if (n->nelems > 1) {
+      const size_t bytes = net_mem(mgr, g)->plane_bytes;
+      memcpy(mem_next_a(mgr, g), mem_a(mgr, g), bytes);
+      if (!net_two_state(mgr, g))
+         memcpy(mem_next_b(mgr, g), mem_b(mgr, g), bytes);
+      return;
+   }
+   const size_t bytes = (size_t)n->nwords * sizeof(uint64_t);
    memcpy(net_next_a(mgr, g), net_a(mgr, g), bytes);
    if (!net_two_state(mgr, g))
       memcpy(net_next_b(mgr, g), net_b(mgr, g), bytes);
@@ -635,6 +735,13 @@ static inline uint64_t top_mask(uint32_t width)
 
 static inline uint8_t net_bit0(rt_svsim_mgr_t *mgr, uint32_t g)
 {
+   if (mgr->nets[g].nelems > 1) {
+      const uint32_t esz = net_mem(mgr, g)->esz;
+      const uint64_t a = mem_plane_read_elem(mem_a(mgr, g), esz, 0, 0) & 1;
+      const uint64_t b = net_two_state(mgr, g)
+         ? 0 : (mem_plane_read_elem(mem_b(mgr, g), esz, 0, 0) & 1);
+      return (uint8_t)((b << 1) | a);
+   }
    const uint64_t a = net_a(mgr, g)[0] & 1;
    const uint64_t b = net_b(mgr, g)[0] & 1;
    return (uint8_t)((b << 1) | a);
@@ -827,6 +934,43 @@ static void svsim_publish_now(rt_svsim_mgr_t *mgr, uint32_t g)
 static void svsim_read_signal(rt_svsim_mgr_t *mgr, uint32_t g,
                               uint64_t *a, uint64_t *b);
 
+static bool svsim_mem_store_unpacked(rt_svsim_mgr_t *mgr, uint32_t g,
+                                     uint32_t e_lo, uint32_t e_hi,
+                                     const uint64_t *src_a,
+                                     const uint64_t *src_b)
+{
+   const svsim_net_t *n = &(mgr->nets[g]);
+   const svsim_mem_t *m = net_mem(mgr, g);
+   const uint32_t nw = n->nwords, esz = m->esz;
+   const bool two_state = net_two_state(mgr, g);
+   const uint64_t tm = top_mask(n->width);
+   uint8_t *ma = mem_a(mgr, g);
+   uint8_t *mb = two_state ? NULL : mem_b(mgr, g);
+   bool changed = false;
+
+   for (uint32_t e = 0; e < e_hi - e_lo; e++) {
+      const uint32_t ge = e_lo + e;
+      for (uint32_t w = 0; w < nw; w++) {
+         const uint64_t msk = (w == nw - 1) ? tm : ~UINT64_C(0);
+         uint64_t a = src_a[(size_t)e * nw + w] & msk;
+         uint64_t b = src_b != NULL ? (src_b[(size_t)e * nw + w] & msk) : 0;
+         if (two_state) {
+            a &= ~b;
+            b = 0;
+         }
+         const uint64_t oa = mem_plane_read_elem(ma, esz, ge, w);
+         const uint64_t ob = two_state ? 0 : mem_plane_read_elem(mb, esz, ge, w);
+         if (oa != a || ob != b) {
+            mem_plane_write_elem(ma, esz, ge, w, a);
+            if (!two_state)
+               mem_plane_write_elem(mb, esz, ge, w, b);
+            changed = true;
+         }
+      }
+   }
+   return changed;
+}
+
 __attribute__((noinline))
 static void svsim_forced_store(rt_svsim_mgr_t *mgr, uint32_t g)
 {
@@ -844,11 +988,15 @@ static void svsim_forced_store(rt_svsim_mgr_t *mgr, uint32_t g)
       b = heap + words;
    }
    svsim_read_signal(mgr, g, a, b);
-   const bool two_state = net_two_state(mgr, g);
-   for (uint32_t w = 0; w < words; w++) {
-      net_a(mgr, g)[w] = two_state ? a[w] & ~b[w] : a[w];
-      if (!two_state)
-         net_b(mgr, g)[w] = b[w];
+   if (n->nelems > 1)
+      svsim_mem_store_unpacked(mgr, g, 0, n->nelems, a, b);
+   else {
+      const bool two_state = net_two_state(mgr, g);
+      for (uint32_t w = 0; w < words; w++) {
+         net_a(mgr, g)[w] = two_state ? a[w] & ~b[w] : a[w];
+         if (!two_state)
+            net_b(mgr, g)[w] = b[w];
+      }
    }
    svsim_sync_next(mgr, g);
    free(heap);
@@ -1248,29 +1396,70 @@ void x_svsim_glitch(svsim_inst_ctx_t *ctx, uint32_t local)
       svsim_arm(mgr, mgr->cur_ff);
 }
 
-// Copies words [off, off + count) of memory g from its next values; true
-// if any changed
-static bool svsim_commit_words(rt_svsim_mgr_t *mgr, uint32_t g, size_t off,
-                               size_t count)
+static bool svsim_commit_mem_elem(rt_svsim_mgr_t *mgr, uint32_t g, uint32_t elem)
 {
-   uint64_t *a = net_a(mgr, g) + off;
-   const uint64_t *na = net_next_a(mgr, g) + off;
-   bool changed = false;
+   const svsim_mem_t *m = net_mem(mgr, g);
+   const size_t esz = m->esz;
+   const size_t off = (size_t)elem * esz;
+   uint8_t *ma = mem_a(mgr, g) + off;
+   const uint8_t *mna = mem_next_a(mgr, g) + off;
    if (net_two_state(mgr, g)) {
-      for (size_t i = 0; i < count; i++) {
-         if (a[i] != na[i]) {
-            a[i] = na[i];
-            changed = true;
-         }
+      if (esz <= 8) {
+         uint64_t a = 0, na = 0;
+         memcpy(&a, ma, esz);
+         memcpy(&na, mna, esz);
+         if (a == na)
+            return false;
+         memcpy(ma, mna, esz);
+         return true;
       }
-      return changed;
+      if (memcmp(ma, mna, esz) == 0)
+         return false;
+      memcpy(ma, mna, esz);
+      return true;
    }
-   uint64_t *b = net_b(mgr, g) + off;
-   const uint64_t *nb = net_next_b(mgr, g) + off;
-   for (size_t i = 0; i < count; i++) {
-      if (a[i] != na[i] || b[i] != nb[i]) {
-         a[i] = na[i];
-         b[i] = nb[i];
+   uint8_t *mb = mem_b(mgr, g) + off;
+   const uint8_t *mnb = mem_next_b(mgr, g) + off;
+   if (esz <= 8) {
+      uint64_t a = 0, na = 0, b = 0, nb = 0;
+      memcpy(&a, ma, esz);
+      memcpy(&na, mna, esz);
+      memcpy(&b, mb, esz);
+      memcpy(&nb, mnb, esz);
+      if (a == na && b == nb)
+         return false;
+      memcpy(ma, mna, esz);
+      memcpy(mb, mnb, esz);
+      return true;
+   }
+   bool changed = false;
+   if (memcmp(ma, mna, esz) != 0) {
+      memcpy(ma, mna, esz);
+      changed = true;
+   }
+   if (memcmp(mb, mnb, esz) != 0) {
+      memcpy(mb, mnb, esz);
+      changed = true;
+   }
+   return changed;
+}
+
+static bool svsim_commit_mem_all(rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   const svsim_mem_t *m = net_mem(mgr, g);
+   const size_t bytes = m->plane_bytes;
+   uint8_t *ma = mem_a(mgr, g);
+   const uint8_t *mna = mem_next_a(mgr, g);
+   bool changed = false;
+   if (memcmp(ma, mna, bytes) != 0) {
+      memcpy(ma, mna, bytes);
+      changed = true;
+   }
+   if (!net_two_state(mgr, g)) {
+      uint8_t *mb = mem_b(mgr, g);
+      const uint8_t *mnb = mem_next_b(mgr, g);
+      if (memcmp(mb, mnb, bytes) != 0) {
+         memcpy(mb, mnb, bytes);
          changed = true;
       }
    }
@@ -1282,20 +1471,17 @@ static void svsim_commit_touched(rt_svsim_mgr_t *mgr)
 {
    for (unsigned i = 0; i < mgr->touch.count; i++) {
       const svsim_touch_t *t = &(mgr->touch.items[i]);
-      const svsim_net_t *n = &(mgr->nets[t->net]);
       if (mgr->hot[t->net].flags & SVSIM_NET_TOUCHALL)
          continue;   // Compared as a whole below
-      if (svsim_commit_words(mgr, t->net, (size_t)t->elem * n->nwords,
-                             n->nwords))
+      if (svsim_commit_mem_elem(mgr, t->net, t->elem))
          svsim_mark_elem(mgr, t->net, t->elem);
    }
    mgr->touch.count = 0;
 
    for (unsigned i = 0; i < mgr->touch_all.count; i++) {
       const uint32_t g = mgr->touch_all.items[i];
-      const svsim_net_t *n = &(mgr->nets[g]);
       mgr->hot[g].flags &= ~SVSIM_NET_TOUCHALL;
-      if (svsim_commit_words(mgr, g, 0, (size_t)n->nwords * n->nelems))
+      if (svsim_commit_mem_all(mgr, g))
          svsim_mark(mgr, g);
    }
    mgr->touch_all.count = 0;
@@ -1393,7 +1579,22 @@ static void svsim_self_snap(rt_svsim_mgr_t *mgr, uint32_t id)
    for (uint32_t i = mgr->self_lo[id]; i < mgr->self_lo[id + 1]; i++) {
       const uint32_t g = mgr->self_nets[i];
       const svsim_net_t *n = &(mgr->nets[g]);
-      for (uint32_t k = 0; k < n->nwords * n->nelems; k++) {
+      if (n->nelems > 1) {
+         const size_t nchunks = net_mem(mgr, g)->plane_bytes / 8;
+         const uint8_t *ma = mem_a(mgr, g);
+         const bool two = net_two_state(mgr, g);
+         const uint8_t *mb = two ? NULL : mem_b(mgr, g);
+         for (size_t k = 0; k < nchunks; k++) {
+            const uint64_t a = mem_plane_read64(ma, k);
+            const uint64_t b = two ? 0 : mem_plane_read64(mb, k);
+            APUSH(mgr->self_snap, (uint32_t)a);
+            APUSH(mgr->self_snap, (uint32_t)(a >> 32));
+            APUSH(mgr->self_snap, (uint32_t)b);
+            APUSH(mgr->self_snap, (uint32_t)(b >> 32));
+         }
+         continue;
+      }
+      for (uint32_t k = 0; k < n->nwords; k++) {
          const uint64_t a = net_a(mgr, g)[k], b = net_b(mgr, g)[k];
          APUSH(mgr->self_snap, (uint32_t)a);
          APUSH(mgr->self_snap, (uint32_t)(a >> 32));
@@ -1409,7 +1610,22 @@ static bool svsim_self_same(rt_svsim_mgr_t *mgr, uint32_t id)
    for (uint32_t i = mgr->self_lo[id]; i < mgr->self_lo[id + 1]; i++) {
       const uint32_t g = mgr->self_nets[i];
       const svsim_net_t *n = &(mgr->nets[g]);
-      for (uint32_t k = 0; k < n->nwords * n->nelems; k++, j += 4) {
+      if (n->nelems > 1) {
+         const size_t nchunks = net_mem(mgr, g)->plane_bytes / 8;
+         const uint8_t *ma = mem_a(mgr, g);
+         const bool two = net_two_state(mgr, g);
+         const uint8_t *mb = two ? NULL : mem_b(mgr, g);
+         for (size_t k = 0; k < nchunks; k++, j += 4) {
+            const uint64_t a = mem_plane_read64(ma, k);
+            const uint64_t b = two ? 0 : mem_plane_read64(mb, k);
+            const uint32_t *s = mgr->self_snap.items + j;
+            if (a != (s[0] | ((uint64_t)s[1] << 32))
+                || b != (s[2] | ((uint64_t)s[3] << 32)))
+               return false;
+         }
+         continue;
+      }
+      for (uint32_t k = 0; k < n->nwords; k++, j += 4) {
          const uint64_t a = net_a(mgr, g)[k], b = net_b(mgr, g)[k];
          const uint32_t *s = mgr->self_snap.items + j;
          if (a != (s[0] | ((uint64_t)s[1] << 32))
@@ -1447,13 +1663,28 @@ static bool svsim_call_held(rt_svsim_mgr_t *mgr, uint32_t id, uint32_t mode)
    for (uint32_t i = mgr->self_lo[id]; i < mgr->self_lo[id + 1]; i++) {
       const uint32_t g = mgr->self_nets[i];
       const svsim_net_t *n = &(mgr->nets[g]);
-      const uint32_t nw = n->nwords * n->nelems;
       bool changed = false;
-      for (uint32_t k = 0; k < nw; k++, j += 4) {
-         const uint64_t a = net_a(mgr, g)[k], b = net_b(mgr, g)[k];
-         const uint32_t *v = mgr->self_snap.items + j;
-         changed |= a != (v[0] | ((uint64_t)v[1] << 32))
-            || b != (v[2] | ((uint64_t)v[3] << 32));
+      if (n->nelems > 1) {
+         const size_t nchunks = net_mem(mgr, g)->plane_bytes / 8;
+         const uint8_t *ma = mem_a(mgr, g);
+         const bool two = net_two_state(mgr, g);
+         const uint8_t *mb = two ? NULL : mem_b(mgr, g);
+         for (size_t k = 0; k < nchunks; k++, j += 4) {
+            const uint64_t a = mem_plane_read64(ma, k);
+            const uint64_t b = two ? 0 : mem_plane_read64(mb, k);
+            const uint32_t *v = mgr->self_snap.items + j;
+            changed |= a != (v[0] | ((uint64_t)v[1] << 32))
+               || b != (v[2] | ((uint64_t)v[3] << 32));
+         }
+      }
+      else {
+         const uint32_t nw = n->nwords;
+         for (uint32_t k = 0; k < nw; k++, j += 4) {
+            const uint64_t a = net_a(mgr, g)[k], b = net_b(mgr, g)[k];
+            const uint32_t *v = mgr->self_snap.items + j;
+            changed |= a != (v[0] | ((uint64_t)v[1] << 32))
+               || b != (v[2] | ((uint64_t)v[3] << 32));
+         }
       }
       if (changed && !(mgr->hot[g].flags & SVSIM_NET_FORCED))
          svsim_mark(mgr, g);   // A forced net was marked at the store
@@ -1484,10 +1715,18 @@ static void svsim_sens_take(rt_svsim_mgr_t *mgr, uint32_t id)
 {
    for (uint32_t i = mgr->sens_lo[id]; i < mgr->sens_lo[id + 1]; i++) {
       const svsim_sens_t *e = &(mgr->sens[i]);
-      mgr->sens_snap[2 * i] = net_a(mgr, e->net)[e->word] & e->mask;
-      mgr->sens_snap[2 * i + 1] =
-         (mgr->hot[e->net].flags & SVSIM_NET_TWO_STATE)
-         ? 0 : net_b(mgr, e->net)[e->word] & e->mask;
+      const bool two = !!(mgr->hot[e->net].flags & SVSIM_NET_TWO_STATE);
+      if (mgr->nets[e->net].nelems > 1) {
+         mgr->sens_snap[2 * i] =
+            mem_plane_read64(mem_a(mgr, e->net), e->word) & e->mask;
+         mgr->sens_snap[2 * i + 1] = two ? 0
+            : (mem_plane_read64(mem_b(mgr, e->net), e->word) & e->mask);
+      }
+      else {
+         mgr->sens_snap[2 * i] = net_a(mgr, e->net)[e->word] & e->mask;
+         mgr->sens_snap[2 * i + 1] =
+            two ? 0 : (net_b(mgr, e->net)[e->word] & e->mask);
+      }
    }
 }
 
@@ -1501,12 +1740,24 @@ static bool svsim_sens_event(rt_svsim_mgr_t *mgr, uint32_t id)
 {
    for (uint32_t i = mgr->sens_lo[id]; i < mgr->sens_lo[id + 1]; i++) {
       const svsim_sens_t *e = &(mgr->sens[i]);
-      if ((net_a(mgr, e->net)[e->word] & e->mask) != mgr->sens_snap[2 * i])
-         return true;
-      else if (!(mgr->hot[e->net].flags & SVSIM_NET_TWO_STATE)
-               && (net_b(mgr, e->net)[e->word] & e->mask)
-                  != mgr->sens_snap[2 * i + 1])
-         return true;
+      const bool two = !!(mgr->hot[e->net].flags & SVSIM_NET_TWO_STATE);
+      if (mgr->nets[e->net].nelems > 1) {
+         if ((mem_plane_read64(mem_a(mgr, e->net), e->word) & e->mask)
+             != mgr->sens_snap[2 * i])
+            return true;
+         else if (!two
+                  && (mem_plane_read64(mem_b(mgr, e->net), e->word) & e->mask)
+                     != mgr->sens_snap[2 * i + 1])
+            return true;
+      }
+      else {
+         if ((net_a(mgr, e->net)[e->word] & e->mask) != mgr->sens_snap[2 * i])
+            return true;
+         else if (!two
+                  && (net_b(mgr, e->net)[e->word] & e->mask)
+                     != mgr->sens_snap[2 * i + 1])
+            return true;
+      }
    }
    return false;
 }
@@ -1672,12 +1923,28 @@ static void svsim_t0_events(rt_model_t *m, rt_svsim_mgr_t *mgr)
    for (unsigned i = 0; i < mgr->t0ev.count; i++) {
       const uint32_t g = mgr->t0ev.items[i];
       const svsim_net_t *n = &(mgr->nets[g]);
-      const uint64_t *b = net_b(mgr, g);
       bool known = !!(mgr->hot[g].flags & SVSIM_NET_TWO_STATE);
-      for (uint32_t w = 0; w < n->nwords * n->nelems && !known; w++) {
-         const uint64_t msk = ((w % n->nwords) == n->nwords - 1)
-            ? top_mask(n->width) : ~UINT64_C(0);
-         known = (~b[w] & msk) != 0;
+      if (!known) {
+         if (n->nelems > 1) {
+            const svsim_mem_t *m_mem = net_mem(mgr, g);
+            const uint8_t *mb = mem_b(mgr, g);
+            for (uint32_t e = 0; e < n->nelems && !known; e++) {
+               for (uint32_t w = 0; w < n->nwords && !known; w++) {
+                  const uint64_t msk = (w == n->nwords - 1)
+                     ? top_mask(n->width) : ~UINT64_C(0);
+                  known = (~mem_plane_read_elem(mb, m_mem->esz, e, w)
+                           & msk) != 0;
+               }
+            }
+         }
+         else {
+            const uint64_t *b = net_b(mgr, g);
+            for (uint32_t w = 0; w < n->nwords && !known; w++) {
+               const uint64_t msk = (w == n->nwords - 1)
+                  ? top_mask(n->width) : ~UINT64_C(0);
+               known = (~b[w] & msk) != 0;
+            }
+         }
       }
       if (known && m != NULL && n->sig != NULL)
          model_svsim_t0_event(m, n->sig, n->sig_off, n->width * n->nelems);
@@ -1942,14 +2209,8 @@ void rt_svsim_ingress(rt_svsim_mgr_t *mgr, uint32_t g, const uint64_t *a,
    if (n->nelems == 1)
       changed = svsim_store_words(net_a(mgr, g), net_b(mgr, g), a, b, words,
                                   n->width, two_state);
-   else {
-      for (uint32_t e = 0; e < n->nelems; e++) {
-         const uint32_t o = e * n->nwords;
-         changed |= svsim_store_words(net_a(mgr, g) + o, net_b(mgr, g) + o,
-                                      a + o, b != NULL ? b + o : NULL,
-                                      n->nwords, n->width, two_state);
-      }
-   }
+   else
+      changed = svsim_mem_store_unpacked(mgr, g, 0, n->nelems, a, b);
 
    if (unlikely(mgr->cen != NULL) && changed)
       census_ingress(mgr, g);
@@ -2097,20 +2358,34 @@ static void svsim_ingest_elems_apply(rt_svsim_mgr_t *mgr, uint32_t g,
    const uint32_t words = n->nwords * (e_hi - e_lo);
    const bool two_state = !!(mgr->hot[g].flags & SVSIM_NET_TWO_STATE);
    bool changed = false;
-   for (uint32_t e = 0; e < e_hi - e_lo; e++) {
-      const size_t o = (size_t)(e_lo + e) * n->nwords;
-      changed |= svsim_store_words(net_a(mgr, g) + o, net_b(mgr, g) + o,
-                                   a + e * n->nwords,
-                                   b != NULL ? b + e * n->nwords : NULL,
-                                   n->nwords, n->width, two_state);
+   if (n->nelems > 1)
+      changed = svsim_mem_store_unpacked(mgr, g, e_lo, e_hi, a, b);
+   else {
+      for (uint32_t e = 0; e < e_hi - e_lo; e++) {
+         const size_t o = (size_t)(e_lo + e) * n->nwords;
+         changed |= svsim_store_words(net_a(mgr, g) + o, net_b(mgr, g) + o,
+                                      a + e * n->nwords,
+                                      b != NULL ? b + e * n->nwords : NULL,
+                                      n->nwords, n->width, two_state);
+      }
    }
 
    if (changed && (mgr->hot[g].flags & SVSIM_NET_FFW)) {
-      const size_t o = (size_t)e_lo * n->nwords;
-      const size_t bytes = (size_t)words * sizeof(uint64_t);
-      memcpy(net_next_a(mgr, g) + o, net_a(mgr, g) + o, bytes);
-      if (!two_state)
-         memcpy(net_next_b(mgr, g) + o, net_b(mgr, g) + o, bytes);
+      if (n->nelems > 1) {
+         const uint32_t esz = net_mem(mgr, g)->esz;
+         const size_t o = (size_t)e_lo * esz;
+         const size_t bytes = (size_t)(e_hi - e_lo) * esz;
+         memcpy(mem_next_a(mgr, g) + o, mem_a(mgr, g) + o, bytes);
+         if (!two_state)
+            memcpy(mem_next_b(mgr, g) + o, mem_b(mgr, g) + o, bytes);
+      }
+      else {
+         const size_t o = (size_t)e_lo * n->nwords;
+         const size_t bytes = (size_t)words * sizeof(uint64_t);
+         memcpy(net_next_a(mgr, g) + o, net_a(mgr, g) + o, bytes);
+         if (!two_state)
+            memcpy(net_next_b(mgr, g) + o, net_b(mgr, g) + o, bytes);
+      }
    }
    if (changed && unlikely(svsim_tracing()))
       svsim_trace_net(mgr, "ingress (element)", g);
@@ -2242,6 +2517,52 @@ static void svsim_kernel_publish_elem(void *arg, rt_svsim_mgr_t *mgr,
       svsim_kernel_publish_range(arg, mgr, g, elem, elem + 1);
 }
 
+static void svsim_encode_bytes(rt_svsim_mgr_t *mgr, uint32_t g,
+                               uint32_t e_lo, uint32_t e_hi,
+                               bool is_std, uint8_t *dst)
+{
+   static const uint8_t to_std[4] = { 2, 3, 4, 1 };
+   const svsim_net_t *n = &(mgr->nets[g]);
+   const bool two_state = net_two_state(mgr, g);
+   if (n->nelems > 1) {
+      const svsim_mem_t *mm = net_mem(mgr, g);
+      const uint8_t *ma = mem_a(mgr, g);
+      const uint8_t *mb = two_state ? NULL : mem_b(mgr, g);
+      uint64_t wbuf[16], *ea = wbuf, *eb = wbuf + 8, *wheap = NULL;
+      if (n->nwords > 8) {
+         wheap = xmalloc_array(n->nwords * 2, sizeof(uint64_t));
+         ea = wheap;
+         eb = wheap + n->nwords;
+      }
+      for (uint32_t e = e_lo; e < e_hi; e++) {
+         for (uint32_t w = 0; w < n->nwords; w++) {
+            ea[w] = mem_plane_read_elem(ma, mm->esz, e, w);
+            eb[w] = two_state ? 0 : mem_plane_read_elem(mb, mm->esz, e, w);
+         }
+         for (uint32_t i = 0; i < n->width; i++) {
+            const uint32_t bit = n->width - 1 - i;
+            const uint32_t w = bit / 64;
+            const uint8_t v = ((ea[w] >> (bit & 63)) & 1)
+               | (((eb[w] >> (bit & 63)) & 1) << 1);
+            *dst++ = is_std ? to_std[v] : v;
+         }
+      }
+      free(wheap);
+   }
+   else {
+      const uint64_t *a = net_a(mgr, g), *b = net_b(mgr, g);
+      for (uint32_t e = e_lo; e < e_hi; e++) {
+         for (uint32_t i = 0; i < n->width; i++) {
+            const uint32_t bit = n->width - 1 - i;
+            const uint32_t w = e * n->nwords + bit / 64;
+            const uint8_t v = ((a[w] >> (bit & 63)) & 1)
+               | (((b[w] >> (bit & 63)) & 1) << 1);
+            *dst++ = is_std ? to_std[v] : v;
+         }
+      }
+   }
+}
+
 static void svsim_kernel_publish_range(rt_model_t *m, rt_svsim_mgr_t *mgr,
                                        uint32_t g, uint32_t e_lo,
                                        uint32_t e_hi)
@@ -2249,11 +2570,34 @@ static void svsim_kernel_publish_range(rt_model_t *m, rt_svsim_mgr_t *mgr,
    const svsim_net_t *n = &(mgr->nets[g]);
    rt_signal_t *sig = n->sig;
 
-   const uint64_t *a = net_a(mgr, g), *b = net_b(mgr, g);
    const bool two_state = !!(mgr->hot[g].flags & SVSIM_NET_TWO_STATE);
 
    if (sig->shared.flags & SIG_F_PACKED) {
       const uint32_t flags = two_state ? PACK_SRC_VEC2 : 0;
+      if (n->nelems > 1) {
+         const svsim_mem_t *mm = net_mem(mgr, g);
+         const uint8_t *ma = mem_a(mgr, g);
+         const uint8_t *mb = two_state ? NULL : mem_b(mgr, g);
+         for (uint32_t e = e_lo; e < e_hi; e++) {
+            const uint32_t msb_off = n->sig_off + e * n->width;
+            if (n->nwords == 1)
+               rt_island_deposit_packed(
+                  m, sig, msb_off, n->width,
+                  mem_plane_read_elem(ma, mm->esz, e, 0),
+                  two_state ? 0 : mem_plane_read_elem(mb, mm->esz, e, 0),
+                  flags | PACK_SRC_SCALAR);
+            else {
+               const uint8_t *ea = ma + (size_t)e * mm->esz;
+               const uint8_t *eb = two_state ? NULL : mb + (size_t)e * mm->esz;
+               rt_island_deposit_packed(m, sig, msb_off, n->width,
+                                        (uint64_t)(uintptr_t)ea,
+                                        (uint64_t)(uintptr_t)eb, flags);
+            }
+         }
+         return;
+      }
+
+      const uint64_t *a = net_a(mgr, g), *b = net_b(mgr, g);
       for (uint32_t e = e_lo; e < e_hi; e++) {
          const uint64_t *ea = a + e * n->nwords, *eb = b + e * n->nwords;
          const uint32_t msb_off = n->sig_off + e * n->width;
@@ -2268,21 +2612,11 @@ static void svsim_kernel_publish_range(rt_model_t *m, rt_svsim_mgr_t *mgr,
       return;
    }
 
-   static const uint8_t to_std[4] = { 2, 3, 4, 1 };
    const bool is_std = !!(sig->shared.flags & SIG_F_STD_LOGIC);
    const uint32_t total = n->width * (e_hi - e_lo);
    const uint32_t first = n->sig_off + n->width * e_lo;
    uint8_t buf[256], *bytes = total <= sizeof(buf) ? buf : xmalloc(total);
-   uint8_t *p = bytes;
-   for (uint32_t e = e_lo; e < e_hi; e++) {
-      for (uint32_t i = 0; i < n->width; i++) {
-         const uint32_t bit = n->width - 1 - i;
-         const uint32_t w = e * n->nwords + bit / 64;
-         const uint8_t v = ((a[w] >> (bit & 63)) & 1)
-            | (((b[w] >> (bit & 63)) & 1) << 1);
-         *p++ = is_std ? to_std[v] : v;
-      }
-   }
+   svsim_encode_bytes(mgr, g, e_lo, e_hi, is_std, bytes);
    if (memcmp(sig->shared.data + first, bytes, total) == 0)
       ;
    else if (svsim_silent_mem(mgr, g) && !mgr->in_reset)
@@ -2468,10 +2802,13 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
       free(inst->sigs);
       free(inst->sig_offsets);
       free(inst->net_ids);
+      free(inst->ctx->mems);
       if (inst->own_ctx) {
          free(inst->ctx->slots);
          free(inst->ctx);
       }
+      else
+         inst->ctx->mems = NULL;
    }
    ACLEAR(mgr->insts);
 
@@ -2484,6 +2821,8 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
    if (mgr->sig_map != NULL)
       hash_free(mgr->sig_map);
    free(mgr->arena);
+   free(mgr->mem_arena);
+   free(mgr->mems);
    if (mgr->zero_b != NULL) {
       nvc_memprotect(mgr->zero_b, mgr->zero_bytes, MEM_RW);
       nvc_munmap(mgr->zero_b, mgr->zero_bytes);
@@ -2971,17 +3310,22 @@ static uint32_t svsim_unify_nets(rt_svsim_mgr_t *mgr)
                mgr->hot[g].flags |= SVSIM_NET_KNOWN;
             }
          }
-         if (owner.items[g] == i + 1 && owner_local.items[g] == k)
+         if (owner.items[g] == i + 1 && owner_local.items[g] == k
+             && nd->nelems == 1)
             n->a_off = inst->block_off + nd->offset;
       }
    }
 
+   uint32_t nmems = 0;
    for (uint32_t g = 0; g < nglobal; g++) {
-      if (owner.items[g] == 0) {
+      if (mgr->nets[g].nelems > 1)
+         mgr->nets[g].a_off = nmems++;
+      else if (owner.items[g] == 0) {
          mgr->nets[g].a_off = words;
-         words += mgr->nets[g].nwords * mgr->nets[g].nelems;
+         words += mgr->nets[g].nwords;
       }
    }
+   mgr->nmems = nmems;
 
    // From here on sig_map holds the first global net of each signal and
    // sig_next chains the others
@@ -3595,25 +3939,8 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
    const uint32_t block_words = svsim_unify_nets(mgr);
    const uint32_t nnets = mgr->nnets;
 
-   // State arena: planes A, B, A' and B'; 4-state nets start as x, 2-state
-   // nets as 0 (rt_svsim_reset copies kernel values over them).  The B
-   // words of a 2-state net are never used, and without a 4-state net
-   // (--2state) the arena has no B planes
-   size_t zero_words = 0;
-   mgr->b_planes = false;
-   for (uint32_t g = 0; g < nnets; g++) {
-      const svsim_net_t *n = &(mgr->nets[g]);
-      if (net_two_state(mgr, g))
-         zero_words = MAX(zero_words, (size_t)n->nwords * n->nelems);
-      else
-         mgr->b_planes = true;
-   }
-   svsim_zero_b(mgr, zero_words);
-   mgr->arena_words = block_words;
-   mgr->next_words = (mgr->b_planes ? 2 : 1) * (size_t)block_words;
-   mgr->arena = xcalloc_array(MAX(2 * mgr->next_words, 1), sizeof(uint64_t));
-
-   // Cones: count and collect
+   // Cones: count and collect before state allocation so SVSIM_NET_FFW is
+   // known when laying out PackedMem buffers
    uint32_t ncones = 0, nshadow = 0;
    for (unsigned i = 0; i < mgr->insts.count; i++) {
       ncones += mgr->insts.items[i].mod->desc.hdr->ncones;
@@ -3637,6 +3964,60 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
       }
    }
    assert(ncomb + nff == ncones);
+
+   // FF writes count as written nets and reserve A'/B' storage
+   for (uint32_t c = ncomb; c < ncones; c++) {
+      const svsim_inst_t *inst = &(mgr->insts.items[cref[c].inst]);
+      const svsim_desc_t *d = &(inst->mod->desc);
+      const svsim_cone_desc_t *cd = &(d->cones[cref[c].local]);
+      for (uint32_t w = 0; w < cd->nwrites; w++) {
+         const uint32_t g = inst->net_ids[d->list[cd->writes + w]];
+         mgr->nets[g].written = 1;
+         mgr->hot[g].flags |= SVSIM_NET_FFW;
+      }
+   }
+
+   // Scalar state arena: planes A, B, A' and B'; 4-state nets start as x,
+   // 2-state nets as 0 (rt_svsim_reset copies kernel values over them).
+   // Unpacked memories (nelems > 1) live in mgr->mem_arena as PackedMem
+   // buffers, keeping B/B' absent when 2-state and A'/B' absent unless FFW.
+   size_t zero_words = 0;
+   mgr->b_planes = false;
+   for (uint32_t g = 0; g < nnets; g++) {
+      const svsim_net_t *n = &(mgr->nets[g]);
+      if (n->nelems > 1)
+         continue;
+      if (net_two_state(mgr, g))
+         zero_words = MAX(zero_words, (size_t)n->nwords);
+      else
+         mgr->b_planes = true;
+   }
+   svsim_zero_b(mgr, zero_words);
+   mgr->arena_words = block_words;
+   mgr->next_words = (mgr->b_planes ? 2 : 1) * (size_t)block_words;
+   mgr->arena = xcalloc_array(MAX(2 * mgr->next_words, 1), sizeof(uint64_t));
+
+   mgr->mems = xcalloc_array(MAX(mgr->nmems, 1), sizeof(svsim_mem_t));
+   size_t mem_bytes = 0;
+   for (uint32_t g = 0; g < nnets; g++) {
+      const svsim_net_t *n = &(mgr->nets[g]);
+      if (n->nelems <= 1)
+         continue;
+      const uint32_t id = n->a_off;
+      assert(id < mgr->nmems);
+      const uint32_t esz = svsim_packed_esz(n->width, n->nwords);
+      const size_t plane = ALIGN_UP((size_t)n->nelems * esz, 8);
+      const size_t nplanes = (net_two_state(mgr, g) ? 1u : 2u)
+         * ((mgr->hot[g].flags & SVSIM_NET_FFW) ? 2u : 1u);
+      mgr->mems[id] = (svsim_mem_t){
+         .off         = mem_bytes,
+         .plane_bytes = plane,
+         .esz         = esz,
+      };
+      mem_bytes += nplanes * plane;
+   }
+   mgr->mem_bytes = mem_bytes;
+   mgr->mem_arena = mem_bytes > 0 ? xcalloc(mem_bytes) : NULL;
 
    // Writes of combinational cones (CSR) and readers of each net
    uint32_t *wr_lo = xcalloc_array(ncomb + 1, sizeof(uint32_t));
@@ -3724,15 +4105,31 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
       shadow_off += 2 * inst->mod->desc.hdr->shadow_words;
 
       const svsim_desc_t *d = &(inst->mod->desc);
+      ctx->mems = d->hdr->nmems > 0
+         ? xcalloc_array(d->hdr->nmems, sizeof(svsim_mem_slot_t)) : NULL;
       intptr_t *slot_off = inst->own_ctx
          ? (intptr_t *)((char *)ctx + SVSIM_CTX_SLOT_OFF) : NULL;
       for (uint32_t k = 0; k < d->hdr->nnets; k++) {
-         if (d->nets[k].flags & SVSIM_NET_PORT) {
+         const svsim_net_desc_t *nd = &(d->nets[k]);
+         if (nd->flags & SVSIM_NET_MEM) {
+            const uint32_t g = inst->net_ids[k];
+            const svsim_mem_t *mm = net_mem(mgr, g);
+            const bool two = net_two_state(mgr, g);
+            const bool ffw = !!(mgr->hot[g].flags & SVSIM_NET_FFW);
+            assert(ctx->mems != NULL && nd->offset < d->hdr->nmems);
+            ctx->mems[nd->offset] = (svsim_mem_slot_t){
+               .base     = mgr->mem_arena + mm->off,
+               .b_off    = two ? -1 : (intptr_t)mm->plane_bytes,
+               .next_off = ffw
+                  ? (intptr_t)((two ? 1u : 2u) * mm->plane_bytes) : 0,
+            };
+         }
+         else if (nd->flags & SVSIM_NET_PORT) {
             assert(ctx->slots != NULL);
             uint64_t *a = mgr->arena + mgr->nets[inst->net_ids[k]].a_off;
-            ctx->slots[d->nets[k].offset] = a;
+            ctx->slots[nd->offset] = a;
             if (slot_off != NULL)
-               slot_off[d->nets[k].offset] =
+               slot_off[nd->offset] =
                   (char *)a - (char *)ctx->a_base;
          }
       }
@@ -3908,9 +4305,18 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
                    || lo / net->width != hi / net->width) {
                   // Not the shape the lowering saw, or more than one
                   // element of a memory: the whole net
-                  const uint32_t whole = net->nwords * net->nelems;
-                  for (uint32_t w = 0; w < whole; w++)
-                     APUSH(sens, ((svsim_sens_t){ g, w, id, 0, ~UINT64_C(0) }));
+                  if (net->nelems > 1) {
+                     const size_t nchunks = net_mem(mgr, g)->plane_bytes / 8;
+                     for (size_t cw = 0; cw < nchunks; cw++)
+                        APUSH(sens, ((svsim_sens_t){ g, (uint32_t)cw, id,
+                                                     0, ~UINT64_C(0) }));
+                  }
+                  else {
+                     const uint32_t whole = net->nwords;
+                     for (uint32_t w = 0; w < whole; w++)
+                        APUSH(sens, ((svsim_sens_t){ g, w, id,
+                                                     0, ~UINT64_C(0) }));
+                  }
                   continue;
                }
                // A part of one element of a memory, or of a vector
@@ -3926,8 +4332,14 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
                   const uint64_t mask = (b1 == 63 ? ~UINT64_C(0)
                                          : (UINT64_C(1) << (b1 + 1)) - 1)
                      & ~((UINT64_C(1) << b0) - 1);
-                  APUSH(sens, ((svsim_sens_t){ g, elem * net->nwords + w, id,
-                                               0, mask }));
+                  if (net->nelems > 1) {
+                     const size_t boff = (size_t)elem * net_mem(mgr, g)->esz
+                        + (size_t)w * 8;
+                     APUSH(sens, ((svsim_sens_t){ g, (uint32_t)(boff / 8), id,
+                                                  0, mask << ((boff & 7u) * 8u) }));
+                  }
+                  else
+                     APUSH(sens, ((svsim_sens_t){ g, w, id, 0, mask }));
                }
             }
             mgr->sens_mode[id] = (hdr & SVSIM_SENS_RECHECK)
@@ -4094,18 +4506,6 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
       mgr->hot[mgr->groups[i].net].flags |= SVSIM_NET_EDGES;
    }
    ACLEAR(ents);
-
-   // FF writes count as written nets too
-   for (uint32_t c = ncomb; c < ncones; c++) {
-      const svsim_inst_t *inst = &(mgr->insts.items[cref[c].inst]);
-      const svsim_desc_t *d = &(inst->mod->desc);
-      const svsim_cone_desc_t *cd = &(d->cones[cref[c].local]);
-      for (uint32_t w = 0; w < cd->nwrites; w++) {
-         const uint32_t g = inst->net_ids[d->list[cd->writes + w]];
-         mgr->nets[g].written = 1;
-         mgr->hot[g].flags |= SVSIM_NET_FFW;
-      }
-   }
 
    svsim_build_arming(mgr, cref);
    svsim_mark_ff_inputs(mgr);
@@ -4429,6 +4829,10 @@ static void svsim_sync_all_next(rt_svsim_mgr_t *mgr)
 {
    memcpy(mgr->arena + mgr->next_words, mgr->arena,
           mgr->next_words * sizeof(uint64_t));
+   for (uint32_t g = 0; g < mgr->nnets; g++) {
+      if (mgr->nets[g].nelems > 1)
+         svsim_sync_next(mgr, g);
+   }
 }
 
 // A copy the runtime makes (svsim_forward) is quiet when nothing but its
@@ -4634,17 +5038,20 @@ void rt_svsim_mem_unrelease(rt_model_t *m, rt_signal_t *sig)
 static void svsim_mem_fill(rt_svsim_mgr_t *mgr, uint32_t g, uint8_t fill)
 {
    const svsim_net_t *n = &(mgr->nets[g]);
+   const svsim_mem_t *mm = net_mem(mgr, g);
    const bool two_state = net_two_state(mgr, g);
-   uint64_t *a = net_a(mgr, g), *b = net_b(mgr, g);
+   uint8_t *ma = mem_a(mgr, g);
+   uint8_t *mb = two_state ? NULL : mem_b(mgr, g);
    const uint64_t tm = top_mask(n->width);
    for (uint32_t e = 0; e < n->nelems; e++) {
       for (uint32_t w = 0; w < n->nwords; w++) {
          const uint64_t msk = (w == n->nwords - 1) ? tm : ~UINT64_C(0);
          if (two_state)   // Unknown bits read as 0
-            a[e * n->nwords + w] = (fill & 3) == 1 ? msk : 0;
+            mem_plane_write_elem(ma, mm->esz, e, w,
+                                 (fill & 3) == 1 ? msk : 0);
          else {
-            a[e * n->nwords + w] = (fill & 1) ? msk : 0;
-            b[e * n->nwords + w] = (fill & 2) ? msk : 0;
+            mem_plane_write_elem(ma, mm->esz, e, w, (fill & 1) ? msk : 0);
+            mem_plane_write_elem(mb, mm->esz, e, w, (fill & 2) ? msk : 0);
          }
       }
    }
@@ -4671,12 +5078,75 @@ void rt_svsim_reset(rt_model_t *m, rt_svsim_mgr_t *mgr)
       if ((mgr->hot[g].flags & SVSIM_NET_FWDQ) && mgr->edge_fwd)
          continue;   // Shares the storage of its source
       svsim_mem_unrelease(mgr, g);   // A second reset
-      const uint32_t words = n->nwords * n->nelems;
       const bool two_state = net_two_state(mgr, g);
+      if (n->nelems > 1) {
+         const svsim_mem_t *mm = net_mem(mgr, g);
+         uint8_t *ma = mem_a(mgr, g);
+         uint8_t *mb = two_state ? NULL : mem_b(mgr, g);
+         if (n->sig != NULL && svsim_mem_release(mgr, g))
+            svsim_mem_fill(mgr, g,
+                           mgr->memrel.items[mgr->memrel.count - 1].fill);
+         else if (n->sig != NULL) {
+            const uint32_t batch = MAX(1u, MIN(n->nelems, 64u / n->nwords));
+            const size_t bufw = (size_t)batch * n->nwords;
+            uint64_t buf[128], *ta = buf, *tb = buf + 64, *heap = NULL;
+            if (bufw > 64) {
+               heap = xmalloc_array(bufw * 2, sizeof(uint64_t));
+               ta = heap;
+               tb = heap + bufw;
+            }
+            for (uint32_t e0 = 0; e0 < n->nelems; e0 += batch) {
+               const uint32_t e1 = MIN(e0 + batch, n->nelems);
+               svsim_read_signal_range(mgr, g, e0, e1, ta, tb);
+               if (mgr->hot[g].flags & SVSIM_NET_KNOWN) {
+                  const size_t wcnt = (size_t)(e1 - e0) * n->nwords;
+                  for (size_t w = 0; w < wcnt; w++) {
+                     ta[w] &= ~tb[w];
+                     tb[w] = 0;
+                  }
+               }
+               svsim_mem_store_unpacked(mgr, g, e0, e1, ta, tb);
+            }
+            free(heap);
+         }
+         else if (two_state)
+            memset(ma, 0, mm->plane_bytes);
+         else if ((mgr->hot[g].flags & (SVSIM_NET_HIDDEN | SVSIM_NET_ZINIT))
+                  == (SVSIM_NET_HIDDEN | SVSIM_NET_ZINIT)) {
+            const uint64_t tm = top_mask(n->width);
+            for (uint32_t e = 0; e < n->nelems; e++) {
+               for (uint32_t w = 0; w < n->nwords; w++) {
+                  const uint64_t msk = (w == n->nwords - 1) ? tm : ~UINT64_C(0);
+                  mem_plane_write_elem(ma, mm->esz, e, w, 0);
+                  mem_plane_write_elem(mb, mm->esz, e, w, msk);
+               }
+            }
+         }
+         else {
+            const uint64_t tm = top_mask(n->width);
+            for (uint32_t e = 0; e < n->nelems; e++) {
+               for (uint32_t w = 0; w < n->nwords; w++) {
+                  const uint64_t msk = (w == n->nwords - 1) ? tm : ~UINT64_C(0);
+                  mem_plane_write_elem(ma, mm->esz, e, w, msk);
+                  mem_plane_write_elem(mb, mm->esz, e, w, msk);
+               }
+            }
+         }
+         if (mgr->hot[g].flags & SVSIM_NET_KNOWN) {
+            for (size_t cw = 0; cw < mm->plane_bytes / 8; cw++) {
+               const uint64_t av = mem_plane_read64(ma, cw);
+               const uint64_t bv = mem_plane_read64(mb, cw);
+               mem_plane_write64(ma, cw, av & ~bv);
+               mem_plane_write64(mb, cw, 0);
+            }
+         }
+         mgr->nets[g].last_clk = svsim_edge_bit0(mgr, g);
+         continue;
+      }
+
+      const uint32_t words = n->nwords;
       uint64_t *a = net_a(mgr, g), *b = net_b(mgr, g);
-      if (n->sig != NULL && svsim_mem_release(mgr, g))
-         svsim_mem_fill(mgr, g, mgr->memrel.items[mgr->memrel.count - 1].fill);
-      else if (n->sig != NULL && two_state) {
+      if (n->sig != NULL && two_state) {
          // The unknown bits of the kernel value read as 0
          uint64_t buf[4], *tmp = words > 4
             ? xmalloc_array(words, sizeof(uint64_t)) : buf;
@@ -4694,22 +5164,18 @@ void rt_svsim_reset(rt_model_t *m, rt_svsim_mgr_t *mgr)
                == (SVSIM_NET_HIDDEN | SVSIM_NET_ZINIT)) {
          // A hidden net starts as z, as its kernel signal would have
          const uint64_t tm = top_mask(n->width);
-         for (uint32_t e = 0; e < n->nelems; e++) {
-            for (uint32_t w = 0; w < n->nwords; w++) {
-               const uint64_t msk = (w == n->nwords - 1) ? tm : ~UINT64_C(0);
-               a[e * n->nwords + w] = 0;
-               b[e * n->nwords + w] = msk;
-            }
+         for (uint32_t w = 0; w < n->nwords; w++) {
+            const uint64_t msk = (w == n->nwords - 1) ? tm : ~UINT64_C(0);
+            a[w] = 0;
+            b[w] = msk;
          }
       }
       else {
          const uint64_t tm = top_mask(n->width);
-         for (uint32_t e = 0; e < n->nelems; e++) {
-            for (uint32_t w = 0; w < n->nwords; w++) {
-               const uint64_t msk = (w == n->nwords - 1) ? tm : ~UINT64_C(0);
-               a[e * n->nwords + w] = msk;
-               b[e * n->nwords + w] = msk;
-            }
+         for (uint32_t w = 0; w < n->nwords; w++) {
+            const uint64_t msk = (w == n->nwords - 1) ? tm : ~UINT64_C(0);
+            a[w] = msk;
+            b[w] = msk;
          }
       }
       if (mgr->hot[g].flags & SVSIM_NET_KNOWN) {
@@ -4912,46 +5378,61 @@ static void svsim_sync_silent(rt_svsim_mgr_t *mgr, uint32_t g)
       return;
    svsim_mem_unrelease(mgr, g);
 
-   const uint64_t *a = net_a(mgr, g), *b = net_b(mgr, g);
-
    if (sig->shared.flags & SIG_F_PACKED) {
       const uint32_t sig_w = sig->bit_width;
       const uint32_t sig_nw = (sig_w + 63) / 64;
       const bool is4 = !!(sig->shared.flags & SIG_F_PACKED4);
+      const bool two = net_two_state(mgr, g);
       uint64_t *dst_a = (uint64_t *)sig->shared.data;
       uint64_t *dst_b = is4 ? dst_a + sig_nw : NULL;
-      for (uint32_t e = 0; e < n->nelems; e++) {
-         for (uint32_t i = 0; i < n->width; i++) {
-            const uint32_t msb_bit = n->sig_off + e * n->width + i;
-            const uint32_t sbit = sig_w - 1 - msb_bit;
-            const uint32_t dbit = n->width - 1 - i;
-            const uint32_t w = e * n->nwords + dbit / 64;
-            const uint64_t va = (a[w] >> (dbit & 63)) & 1;
-            const uint64_t vb = (b[w] >> (dbit & 63)) & 1;
-            const uint64_t m = UINT64_C(1) << (sbit & 63);
-            if (dst_b == NULL)
-               dst_a[sbit / 64] = (dst_a[sbit / 64] & ~m) | (va & ~vb ? m : 0);
-            else {
-               dst_a[sbit / 64] = (dst_a[sbit / 64] & ~m) | (va ? m : 0);
-               dst_b[sbit / 64] = (dst_b[sbit / 64] & ~m) | (vb ? m : 0);
+      if (n->nelems > 1) {
+         const svsim_mem_t *mm = net_mem(mgr, g);
+         const uint8_t *ma = mem_a(mgr, g);
+         const uint8_t *mb = two ? NULL : mem_b(mgr, g);
+         for (uint32_t e = 0; e < n->nelems; e++) {
+            for (uint32_t i = 0; i < n->width; i++) {
+               const uint32_t msb_bit = n->sig_off + e * n->width + i;
+               const uint32_t sbit = sig_w - 1 - msb_bit;
+               const uint32_t dbit = n->width - 1 - i;
+               const uint32_t w = dbit / 64;
+               const uint64_t va =
+                  (mem_plane_read_elem(ma, mm->esz, e, w) >> (dbit & 63)) & 1;
+               const uint64_t vb = two ? 0
+                  : ((mem_plane_read_elem(mb, mm->esz, e, w) >> (dbit & 63)) & 1);
+               const uint64_t m = UINT64_C(1) << (sbit & 63);
+               if (dst_b == NULL)
+                  dst_a[sbit / 64] = (dst_a[sbit / 64] & ~m) | (va & ~vb ? m : 0);
+               else {
+                  dst_a[sbit / 64] = (dst_a[sbit / 64] & ~m) | (va ? m : 0);
+                  dst_b[sbit / 64] = (dst_b[sbit / 64] & ~m) | (vb ? m : 0);
+               }
             }
+         }
+         return;
+      }
+
+      const uint64_t *a = net_a(mgr, g), *b = net_b(mgr, g);
+      for (uint32_t i = 0; i < n->width; i++) {
+         const uint32_t msb_bit = n->sig_off + i;
+         const uint32_t sbit = sig_w - 1 - msb_bit;
+         const uint32_t dbit = n->width - 1 - i;
+         const uint32_t w = dbit / 64;
+         const uint64_t va = (a[w] >> (dbit & 63)) & 1;
+         const uint64_t vb = (b[w] >> (dbit & 63)) & 1;
+         const uint64_t m = UINT64_C(1) << (sbit & 63);
+         if (dst_b == NULL)
+            dst_a[sbit / 64] = (dst_a[sbit / 64] & ~m) | (va & ~vb ? m : 0);
+         else {
+            dst_a[sbit / 64] = (dst_a[sbit / 64] & ~m) | (va ? m : 0);
+            dst_b[sbit / 64] = (dst_b[sbit / 64] & ~m) | (vb ? m : 0);
          }
       }
       return;
    }
 
-   static const uint8_t to_std[4] = { 2, 3, 4, 1 };
    const bool is_std = !!(sig->shared.flags & SIG_F_STD_LOGIC);
-   uint8_t *p = sig->shared.data + n->sig_off;
-   for (uint32_t e = 0; e < n->nelems; e++) {
-      for (uint32_t i = 0; i < n->width; i++) {
-         const uint32_t bit = n->width - 1 - i;
-         const uint32_t w = e * n->nwords + bit / 64;
-         const uint8_t v = ((a[w] >> (bit & 63)) & 1)
-            | (((b[w] >> (bit & 63)) & 1) << 1);
-         *p++ = is_std ? to_std[v] : v;
-      }
-   }
+   svsim_encode_bytes(mgr, g, 0, n->nelems, is_std,
+                      sig->shared.data + n->sig_off);
 }
 
 static void svsim_sync_all_on(rt_model_t *m, rt_signal_t *sig)
@@ -5276,9 +5757,23 @@ static void svsim_trace_net(rt_svsim_mgr_t *mgr, const char *what, uint32_t g)
    const int64_t now = mgr->model != NULL ? model_now(mgr->model, &deltas) : 0;
 
    LOCAL_TEXT_BUF tb = tb_new();
-   for (uint32_t w = n->nwords; w-- > 0; )
-      tb_printf(tb, "%s%016"PRIx64"/%016"PRIx64, w + 1 < n->nwords ? " " : "",
-                net_a(mgr, g)[w], net_b(mgr, g)[w]);
+   if (n->nelems > 1) {
+      const svsim_mem_t *mm = net_mem(mgr, g);
+      const uint8_t *ma = mem_a(mgr, g);
+      const bool two = net_two_state(mgr, g);
+      const uint8_t *mb = two ? NULL : mem_b(mgr, g);
+      for (uint32_t w = n->nwords; w-- > 0; )
+         tb_printf(tb, "%s%016"PRIx64"/%016"PRIx64,
+                   w + 1 < n->nwords ? " " : "",
+                   mem_plane_read_elem(ma, mm->esz, 0, w),
+                   two ? 0 : mem_plane_read_elem(mb, mm->esz, 0, w));
+   }
+   else {
+      for (uint32_t w = n->nwords; w-- > 0; )
+         tb_printf(tb, "%s%016"PRIx64"/%016"PRIx64,
+                   w + 1 < n->nwords ? " " : "",
+                   net_a(mgr, g)[w], net_b(mgr, g)[w]);
+   }
 
    fprintf(stderr, "svsim: %"PRIi64"+%u %s %s.%s#%u = %s\n", now, deltas, what,
            svsim_desc_str(d, d->hdr->name), svsim_desc_str(d, d->nets[n->local].name), g,
@@ -5294,7 +5789,23 @@ void rt_svsim_net_value(rt_svsim_mgr_t *mgr, uint32_t g, uint64_t *a,
                         uint64_t *b)
 {
    const svsim_net_t *n = &(mgr->nets[g]);
-   const uint32_t words = n->nwords * n->nelems;
+   if (n->nelems > 1) {
+      const svsim_mem_t *mm = net_mem(mgr, g);
+      const uint8_t *ma = mem_a(mgr, g);
+      const bool two = net_two_state(mgr, g);
+      const uint8_t *mb = two ? NULL : mem_b(mgr, g);
+      for (uint32_t e = 0; e < n->nelems; e++) {
+         for (uint32_t w = 0; w < n->nwords; w++) {
+            a[(size_t)e * n->nwords + w] =
+               mem_plane_read_elem(ma, mm->esz, e, w);
+            if (b != NULL)
+               b[(size_t)e * n->nwords + w] =
+                  two ? 0 : mem_plane_read_elem(mb, mm->esz, e, w);
+         }
+      }
+      return;
+   }
+   const uint32_t words = n->nwords;
    memcpy(a, net_a(mgr, g), words * sizeof(uint64_t));
    if (b != NULL)
       memcpy(b, net_b(mgr, g), words * sizeof(uint64_t));
