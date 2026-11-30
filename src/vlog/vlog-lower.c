@@ -205,6 +205,8 @@ typedef struct {
    unsigned       svsim_nrestore;        // back before it returns a deopt
    bool           two_state;
    bool           preserve_xz;
+   bool           ingress_2s;   // Signals read as two-state (--2state=islands)
+   hset_t        *rtl_only;     // Variables that start at 0 (--2state=islands)
 } vlog_gen_t;
 
 static uint32_t vlog_svsim_const_off(vlog_gen_t *g, const island_sig_t *s)
@@ -1085,7 +1087,8 @@ static const type_info_t *vlog_type_info(vlog_gen_t *g, vlog_node_t v)
          const bool issigned = !!(vlog_flags(v) & VLOG_F_SIGNED);
 
          ti->size     = vlog_size(v);
-         ti->type     = (g->two_state || vlog_is_two_state(v))
+         ti->type     = ((g->two_state && !g->ingress_2s)
+                         || vlog_is_two_state(v))
             ? mir_vec2_type(g->mu, ti->size, issigned)
             : mir_vec4_type(g->mu, ti->size, issigned);
          ti->unpacked = t_unpacked_logic;
@@ -1134,7 +1137,9 @@ static const type_info_t *vlog_type_info(vlog_gen_t *g, vlog_node_t v)
    case DT_INTEGER:
    case DT_TIME:
       ti->size = vlog_size(v);
-      ti->type = vlog_vec_type(g, ti->size, issigned);
+      ti->type = g->ingress_2s
+         ? mir_vec4_type(g->mu, ti->size, issigned)   // Cast when read
+         : vlog_vec_type(g, ti->size, issigned);
       break;
    case DT_BIT:
    case DT_INT:
@@ -6463,9 +6468,10 @@ static mir_value_t vlog_lower_vector_binary(vlog_gen_t *g, vlog_binary_t binop,
          size = MAX(mir_get_size(g->mu, context), size);
    }
 
-   // Division by zero is unknown even if both operands are two-state
+   // Division by zero is unknown even if both operands are two-state,
+   // except with --2state where it is 0 in every process
    const bool may_be_unknown =
-      !(g->two_state && (g->in_island_comb || g->in_island_ff))
+      !g->two_state
       && (binop == V_BINARY_DIVIDE || binop == V_BINARY_MOD
           || (is_exp && rsigned));   // Zero to a negative power
 
@@ -12048,8 +12054,43 @@ static inline bool mir_is_vector_type(mir_unit_t *mu, mir_type_t type)
    return class == MIR_TYPE_VEC2 || class == MIR_TYPE_VEC4;
 }
 
+static mir_value_t vlog_lower_with_context_1(vlog_gen_t *g, vlog_node_t v,
+                                             mir_type_t context);
+
 static mir_value_t vlog_lower_with_context(vlog_gen_t *g, vlog_node_t v,
                                            mir_type_t context)
+{
+   mir_value_t value = vlog_lower_with_context_1(g, v, context);
+   if (!g->ingress_2s)
+      return value;
+
+   switch (vlog_kind(v)) {
+   case V_REF:
+   case V_BIT_SELECT:
+   case V_PART_SELECT:
+   case V_HIER_REF:
+      break;
+   default:
+      return value;
+   }
+
+   if (!mir_is_vector(g->mu, value))
+      return value;
+
+   // The value of a signal read by a kernel process that an engine would
+   // have run is two-state: unknown bits are 0, as at the ingress of an
+   // island
+   mir_type_t t = mir_get_type(g->mu, value);
+   if (mir_get_class(g->mu, t) != MIR_TYPE_VEC4)
+      return value;
+
+   return mir_build_cast(g->mu, mir_vec2_type(g->mu, mir_get_size(g->mu, t),
+                                              mir_get_signed(g->mu, t)),
+                         value);
+}
+
+static mir_value_t vlog_lower_with_context_1(vlog_gen_t *g, vlog_node_t v,
+                                             mir_type_t context)
 {
    PUSH_DEBUG_INFO(g->mu, v);
 
@@ -39040,6 +39081,9 @@ static void vlog_lower_cleanup(vlog_gen_t *g)
 
    if (g->fork_escape != NULL)
       hash_free(g->fork_escape);
+
+   if (g->rtl_only != NULL)
+      hset_free(g->rtl_only);
 }
 
 static void vlog_lower_deferred(mir_unit_t *mu, object_t *obj)
@@ -39050,8 +39094,12 @@ static void vlog_lower_deferred(mir_unit_t *mu, object_t *obj)
    vlog_gen_t g = {
       .mu        = mu,
       .mir       = mir_get_context(mu),
-      .two_state = opt_get_int(OPT_TWO_STATE) == TWO_STATE_ALL,
+      .two_state = opt_get_int(OPT_TWO_STATE) == TWO_STATE_ALL
+         || (opt_get_int(OPT_TWO_STATE) == TWO_STATE_ISLANDS
+             && vlog_island_kernel_two_state(v)),
    };
+
+   g.ingress_2s = g.two_state && opt_get_int(OPT_TWO_STATE) != TWO_STATE_ALL;
 
    switch (vlog_kind(v)) {
    case V_ALWAYS:
@@ -40106,6 +40154,13 @@ static void vlog_lower_var_decl_ex(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
    vlog_node_t nt = vlog_nettype_of(v);
    const type_info_t *ti = vlog_type_info(g, nt ? vlog_type(nt) : vlog_type(v));
 
+   // --2state=islands: a variable only RTL processes write is two-state
+   // whichever engine runs them, so it starts at zero without an event
+   const bool rtl2 = nt == NULL && g->rtl_only != NULL
+      && !vlog_has_value(v) && hset_contains(g->rtl_only, v);
+   if (rtl2)
+      extra_flags &= ~SIG_F_INIT_EVENT;
+
    if (nt != NULL) {
       mir_value_t signal =
          vlog_lower_nettype_signal(g, v, nt, wrap, vlog_size(v));
@@ -40169,7 +40224,7 @@ static void vlog_lower_var_decl_ex(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
             g, vlog_value(v), vlog_assign_context(g, ti->type, vlog_value(v)));
          value = vlog_lower_cast(g, ti->type, packed);
       }
-      else if (mir_get_class(g->mu, ti->type) == MIR_TYPE_VEC2)
+      else if (mir_get_class(g->mu, ti->type) == MIR_TYPE_VEC2 || rtl2)
          value = vlog_lower_zero(g, ti->type);
       else
          value = vlog_lower_x(g, ti->type);
@@ -40228,7 +40283,7 @@ static void vlog_lower_var_decl_ex(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
    }
    else if (mir_get_class(g->mu, ti->unpacked) == MIR_TYPE_REAL)
       value = mir_const_real(g->mu, ti->unpacked, 0.0);
-   else if (mir_get_class(g->mu, ti->type) == MIR_TYPE_VEC2)
+   else if (mir_get_class(g->mu, ti->type) == MIR_TYPE_VEC2 || rtl2)
       value = mir_const(g->mu, ti->unpacked, LOGIC_0);   // Two-state type
    else
       value = mir_const(g->mu, ti->unpacked, LOGIC_X);
@@ -41524,6 +41579,12 @@ static void vlog_svsim_kernel_cb(vlog_node_t decl, bool kernel, void *arg)
       APUSH(lists[1], decl);
 }
 
+static void vlog_hide_init_ref_cb(vlog_node_t v, void *context)
+{
+   if (vlog_kind(v) == V_REF && vlog_has_ref(v))
+      hset_insert(context, vlog_ref(v));
+}
+
 static hset_t *vlog_svsim_hide_set(vlog_node_t body, tree_t trans,
                                    mir_unit_t *mu, cover_data_t *cover,
                                    hash_t *alias_rep)
@@ -41544,6 +41605,17 @@ static hset_t *vlog_svsim_hide_set(vlog_node_t body, tree_t trans,
 
    hset_t *hide = NULL;
    const int ndecls = vlog_decls(body);
+
+   // The initial value of a declaration is lowered with the declaration,
+   // before the hidden signals are made, so what it reads is not left out
+   hset_t *init_refs = hset_new(16);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(body, i);
+      const vlog_kind_t dk = vlog_kind(d);
+      if ((dk == V_NET_DECL || dk == V_VAR_DECL) && vlog_has_value(d))
+         vlog_visit(vlog_value(d), vlog_hide_init_ref_cb, init_refs);
+   }
+
    for (int i = 0, hops; i < ndecls; i++) {
       vlog_node_t d = vlog_decl(body, i);
       switch (vlog_kind(d)) {
@@ -41553,6 +41625,9 @@ static hset_t *vlog_svsim_hide_set(vlog_node_t body, tree_t trans,
       default:
          continue;
       }
+
+      if (hset_contains(init_refs, d))
+         continue;
 
       const bool is_var = vlog_kind(d) == V_VAR_DECL;
       if (vlog_has_value(d)
@@ -41570,6 +41645,7 @@ static hset_t *vlog_svsim_hide_set(vlog_node_t body, tree_t trans,
       hset_insert(hide, d);
    }
 
+   hset_free(init_refs);
    return hide;
 }
 
@@ -41764,6 +41840,13 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
    }
 
    hset_t *hide = vlog_svsim_hide_set(body, trans, mu, cover, alias_rep);
+
+   if (opt_get_int(OPT_TWO_STATE) == TWO_STATE_ISLANDS
+       && opt_get_int(OPT_RTL_ISLANDS) != RTL_ISLANDS_OFF
+       && !opt_get_int(OPT_DEBUG_STMTS)
+       && !(vlog_flags(body) & VLOG_F_GEN_BODY))
+      g.rtl_only = vlog_island_rtl_only_decls(
+         body, vlog_instance_is_mixed(body, trans));
 
    for (int i = 0, hops; i < vlog_ndecls; i++) {
       vlog_node_t d = vlog_decl(body, i);

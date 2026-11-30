@@ -1,7 +1,7 @@
 set -xe
 
 # Signal visibility plan (vis_access1.sv): --access-report with the default
-# (every signal visible), --access=auto, access globs and files, NVC_ACCESS,
+# (auto), --access=full, access globs and files, NVC_ACCESS,
 # and the run options which imply visibility; the simulation output does
 # not change with any of them
 
@@ -22,19 +22,25 @@ nvc -a $TESTDIR/regress/vis_access1.sv -e vis_access1 -r 2>&1 | out > plain.txt
 nvc -a $TESTDIR/regress/vis_access1.sv -e vis_access1_dv
 nvc --work=wdbg -a $TESTDIR/regress/vis_access1.sv -e --debug-stmts vis_access1
 
-# Default: every signal visible, the report gives the levels of auto
-nvc -r --access-report=full.txt vis_access1 2>&1 | out > run1.txt
+# --access=full: every signal visible, the report gives the levels of auto
+nvc -r --access=full --access-report=full.txt vis_access1 2>&1 | out > run1.txt
 diff -u plain.txt run1.txt
-grep -q '^# In effect: every signal can be read and written (default)' full.txt
+grep -q '^# In effect: every signal can be read and written (--access=full)' \
+     full.txt
 body full.txt > full.body
 diff -u $TESTDIR/regress/gold/vis_access1.txt full.body
 
-# --access=auto gives the same levels
+# Default and --access=auto give the same levels
+nvc -r --access-report=def.txt vis_access1 2>&1 | out > run0.txt
+diff -u plain.txt run0.txt
+grep -q '^# In effect: the levels below' def.txt
 nvc -r --access=auto --access-report=auto.txt vis_access1 2>&1 | out > run2.txt
 diff -u plain.txt run2.txt
 grep -q '^# In effect: the levels below' auto.txt
 body auto.txt > auto.body
 diff -u full.body auto.body
+body def.txt > def.body
+diff -u full.body def.body
 
 # Report to standard output
 nvc -r --access=auto --access-report vis_access1 > stdout.txt 2>&1

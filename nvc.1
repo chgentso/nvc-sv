@@ -847,6 +847,25 @@ $ nvc -e --no-save tb -r
 .It Fl O0 , Fl O1 , Fl O2 , Fl O3
 Set LLVM optimisation level.  Default is
 .Fl O2 .
+.\" --2state
+.It Fl \-2state Ns Op = Ns Cm off Ns | Ns Cm islands Ns | Ns Cm all
+Simulates SystemVerilog with two-state values: unknown bits are 0 and
+division by zero gives 0.  With
+.Cm islands
+(the default for the bare option) the variables which only RTL
+processes write start at 0, and every signal read by a process that is
+compiled into an RTL island or run by the SV engine is two-state, whichever
+engine runs the design and also for the processes the engine leaves to the
+kernel.  Signals driven from testbench code stay four-state in the kernel.
+With
+.Cm all
+the whole design is two-state.  This is a speed mode that gives up the
+four-state semantics of the language: an operation on an unknown value
+gives a two-state result, so an intermediate value (for example the
+complement of a division by zero, which is all ones) differs from the unknown
+value of four-state simulation that is converted when it is stored.  The
+default is
+.Cm off .
 .\" --sv-engine
 .It Fl \-sv-engine= Ns Bo Cm islands Ns | Ns Cm fast Ns | Ns Cm auto Bc
 The engine that runs the synthesisable part of the SystemVerilog code.
@@ -885,6 +904,74 @@ Prints resource usage information after each elaboration step.
 .\" ------------------------------------------------------------
 .Ss Runtime options
 .Bl -tag -width Ds
+.\" --access
+.It Fl \-access= Ns Ar spec Ns Op Cm \&, Ns Ar spec ...
+Which SystemVerilog signals run-time tools such as VPI, the Tcl shell and
+waveform dumps may read or write.  Each
+.Ar spec
+is
+.Cm auto ,
+.Cm full ,
+.Ar glob ,
+.Cm r: Ns Ar glob ,
+.Cm rw: Ns Ar glob
+or
+.Cm - Ns Ar glob ;
+a glob names signals by their hierarchical path, with
+.Ql \&.
+or
+.Ql \&:
+between the levels, without regard to case,
+.Ql *
+matching within one level and
+.Ql **
+any number of levels.  A glob without a prefix gives read and write
+access,
+.Cm r:
+read access only, and
+.Cm -
+removes what the earlier globs matched.
+.Pp
+The default is
+.Cm auto :
+a signal is visible if something known before the simulation starts needs
+it, such as a port of a top-level unit, a hierarchical reference, a signal
+read or written by testbench code, one named by
+.Cm $dumpvars ,
+a signal written to the waveform dump (all of them unless
+.Fl \-include
+or
+.Fl \-exclude
+select some), and the signals named by the globs.  The other signals may
+be left out of the design, which makes it smaller and faster; reading
+one from VPI, VHPI or the Tcl shell is an error that names the option
+which makes it visible.
+.Fl \-load ,
+.Fl \-debug-stmts ,
+the Tcl shell
+.Fl ( \-do
+and
+.Fl i )
+make every signal visible unless this option is given.
+.Cm full
+makes every signal visible and is the way to restore the behaviour of
+earlier releases.  The environment variable
+.Ev NVC_ACCESS
+gives a default for this option.
+.\" --access-file
+.It Fl \-access-file= Ns Ar file
+Reads access globs from
+.Ar file ,
+one per line, in the format of
+.Fl \-access .
+Text after
+.Ql #
+is a comment.
+.\" --access-report
+.It Fl \-access-report Ns Op = Ns Ar file
+Writes the visibility of every signal and the reason for it to
+.Ar file ,
+or to standard output.
 .\" --dump-arrays
 .It Fl \-dump-arrays Ns Op =N
 Include memories and nested arrays in the waveform data.  This is

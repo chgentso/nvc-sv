@@ -72,6 +72,7 @@ typedef struct {
    uint32_t                  nwords;
    uint32_t                  touch_off;   // Element write log or zero
    uint32_t                  glitch_off;  // Overwritten NBA log or zero
+   bool                      rtl_only;    // Written only by island processes
    bool                      multi_nba;   // May get several NBAs in a step
    bool                      arm_evt;     // Event word before a_off
 } island_sig_t;
@@ -316,6 +317,17 @@ vlog_island_plan_t *vlog_island_analyze(vlog_node_t body, bool is_mixed);
 vlog_island_plan_t *vlog_island_analyze_flat(vlog_node_t body, bool is_mixed);
 vlog_node_t vlog_island_event_ctrl(vlog_node_t s);
 void vlog_island_plan_free(vlog_island_plan_t *plan);
+
+// --2state=islands: an eligible process an engine leaves to the kernel (a
+// generate block that is not fused, a glitch or wake cycle in svsim) is
+// lowered with two-state values like the island or cone it would have been
+// in, so that the nets it writes do not depend on the engine
+void vlog_island_note_kernel_stmt(const island_proc_t *ip);
+bool vlog_island_kernel_two_state(vlog_node_t stmt);
+
+// --2state=islands: the variables of BODY which only eligible processes
+// write, whichever engine runs them; they start at zero rather than x
+hset_t *vlog_island_rtl_only_decls(vlog_node_t body, bool is_mixed);
 void vlog_island_dump(const vlog_island_plan_t *plan);
 
 const char *vlog_island_sig_eject_str(island_sig_eject_reason_t r);
