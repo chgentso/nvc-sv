@@ -307,6 +307,10 @@ typedef struct {
 } vlog_island_plan_t;
 
 void vlog_island_set_find_mod(vlog_find_mod_fn_t fn, void *ctx);
+
+// The module or interface an instance list instantiates, while the
+// elaborator lowers the body that contains it (NULL if not known)
+vlog_node_t vlog_island_inst_mod(vlog_node_t list);
 bool vlog_island_body_is_mixed(vlog_node_t body);
 vlog_island_plan_t *vlog_island_analyze(vlog_node_t body, bool is_mixed);
 vlog_island_plan_t *vlog_island_analyze_flat(vlog_node_t body, bool is_mixed);
