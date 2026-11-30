@@ -209,6 +209,33 @@ static bool run_args_need_islands(int start, int argc, char **argv)
    return false;
 }
 
+static void preset_run_plusargs(int start, int argc, char **argv)
+{
+   // The elaboration runs the initialisation of instances and packages,
+   // which a run in the same command keeps: the variable initialisers of
+   // a Verilog design must see the plusargs of that run ($test$plusargs,
+   // $value$plusargs) as with a separate -r
+   static char **plusargs = NULL;
+
+   const int end = scan_cmd(start, argc, argv);
+   int nplusargs = 0;
+   for (int i = start; i < end; i++) {
+      if (argv[i][0] == '+')
+         nplusargs++;
+   }
+
+   if (nplusargs == 0)
+      return;
+
+   plusargs = xrealloc_array(plusargs, nplusargs, sizeof(char *));
+   for (int i = start, n = 0; i < end; i++) {
+      if (argv[i][0] == '+')
+         plusargs[n++] = argv[i];
+   }
+
+   vpi_set_plusargs(nplusargs, plusargs);
+}
+
 static void bad_option(const char *what, char **argv)
 {
    if (optopt == 0)
@@ -1193,10 +1220,12 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
 
    // With -e and -r in one command the run uses this lowering, so the
    // run options that need the RTL islands take effect here
-   if (next_cmd < argc && argv[next_cmd][1] == 'r')
+   if (next_cmd < argc && argv[next_cmd][1] == 'r') {
       vlog_svsim_set_run_fallback(
          !opt_get_int(OPT_ISLAND_FAST)
          || run_args_need_islands(next_cmd + 1, argc, argv));
+      preset_run_plusargs(next_cmd + 1, argc, argv);
+   }
 
    tree_t e = elab(tops, ntops, state->jit, state->registry, state->mir,
                    state->cover, NULL, state->model);

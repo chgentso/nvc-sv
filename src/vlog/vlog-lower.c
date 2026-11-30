@@ -542,6 +542,7 @@ static bool vlog_is_string(vlog_node_t v);
 static mir_value_t vlog_integral_string(vlog_gen_t *g, vlog_node_t p);
 
 static hash_t *sv_classes = NULL;
+static bool    sv_elaborating = false;
 static uint32_t vlog_class_id(vlog_node_t c);
 static void vlog_lower_event_wait(vlog_gen_t *g, mir_value_t event);
 static void vlog_lower_event_trigger(vlog_gen_t *g, mir_value_t event);
@@ -25068,6 +25069,38 @@ static const sv_class_node_t *sv_class_subclasses(mir_context_t *mc,
       return hash_get(cache->by_subr, vlog_subr_name(base));
 }
 
+static ident_t vlog_class_retry_unit(mir_unit_t *mu, mir_unit_kind_t kind,
+                                     mir_lower_fn_t fn, object_t *obj)
+{
+   // A unit which tests the class of an object may be lowered while the
+   // elaboration still finds classes, for example when folding a constant
+   // runs the initialisation of a package whose static variables register
+   // objects with a factory.  With -e and -r in one command the run keeps
+   // that unit, so an object of a class found later falls through to a
+   // unit of the same kind lowered on its first use with the classes known
+   // then.  Returns NULL when every class is known or no class has been
+   // found since this unit was lowered.
+
+   if (!sv_elaborating)
+      return NULL;
+
+   const unsigned nclasses = sv_classes ? hash_members(sv_classes) : 0;
+
+   const char *name = istr(mir_get_unit_name(mu));
+   size_t baselen = strlen(name);
+   const char *suffix = strrchr(name, '$');
+   if (suffix != NULL && suffix[1] == 'k'
+       && suffix[2] >= '0' && suffix[2] <= '9') {
+      if (strtoul(suffix + 2, NULL, 10) == nclasses)
+         return NULL;
+      baselen = suffix - name;
+   }
+
+   ident_t next = ident_sprintf("%.*s$k%u", (int)baselen, name, nclasses);
+   mir_defer(mir_get_context(mu), next, NULL, kind, fn, obj);
+   return next;
+}
+
 static void vlog_lower_cast_unit(mir_unit_t *mu, object_t *obj)
 {
    // Whether an object is an instance of a class or one derived from it
@@ -25108,7 +25141,13 @@ static void vlog_lower_cast_unit(mir_unit_t *mu, object_t *obj)
       mir_set_cursor(mu, next_bb, MIR_APPEND);
    }
 
-   mir_build_return(mu, mir_const(mu, t_offset, 0));
+   ident_t retry = vlog_class_retry_unit(mu, MIR_UNIT_FUNCTION,
+                                         vlog_lower_cast_unit, obj);
+   if (retry != NULL)
+      mir_build_return(mu, mir_build_fcall(mu, retry, t_offset,
+                                           MIR_NULL_STAMP, &this, 1));
+   else
+      mir_build_return(mu, mir_const(mu, t_offset, 0));
 
    mir_optimise(mu, MIR_PASS_O0);
    vlog_lower_cleanup(&g);
@@ -25191,8 +25230,24 @@ static void vlog_lower_dispatch(mir_unit_t *mu, object_t *obj)
       mir_set_cursor(mu, next_bb, MIR_APPEND);
    }
 
-   mir_value_t locus = mir_build_debug_locus(mu, vlog_to_object(decl));
-   mir_build_unreachable(mu, locus);
+   ident_t retry = vlog_class_retry_unit(
+      mu, is_task ? MIR_UNIT_PROCEDURE : MIR_UNIT_FUNCTION,
+      vlog_lower_dispatch, obj);
+   if (retry == NULL) {
+      mir_value_t locus = mir_build_debug_locus(mu, vlog_to_object(decl));
+      mir_build_unreachable(mu, locus);
+   }
+   else if (is_task) {
+      mir_block_t resume_bb = mir_add_block(mu);
+      mir_build_pcall(mu, retry, resume_bb, args, nports + 1);
+
+      mir_set_cursor(mu, resume_bb, MIR_APPEND);
+      mir_build_resume(mu, retry);
+      mir_build_return(mu, MIR_NULL_VALUE);
+   }
+   else
+      mir_build_return(mu, mir_build_fcall(mu, retry, rtype, MIR_NULL_STAMP,
+                                           args, nports + 1));
 
    mir_optimise(mu, MIR_PASS_O0);
    vlog_lower_cleanup(&g);
@@ -33889,7 +33944,13 @@ static void vlog_lower_crv_dispatch(mir_unit_t *mu, object_t *obj)
       mir_set_cursor(mu, next_bb, MIR_APPEND);
    }
 
-   mir_build_return(mu, mir_const(mu, t_offset, 0));
+   ident_t retry = vlog_class_retry_unit(mu, MIR_UNIT_FUNCTION,
+                                         vlog_lower_crv_dispatch, obj);
+   if (retry != NULL)
+      mir_build_return(mu, mir_build_fcall(mu, retry, t_offset,
+                                           MIR_NULL_STAMP, args, 3));
+   else
+      mir_build_return(mu, mir_const(mu, t_offset, 0));
 
    mir_optimise(mu, MIR_PASS_O0);
    vlog_lower_cleanup(&g);
@@ -35741,6 +35802,12 @@ static void vlog_check_context(mir_context_t *mc)
       sv_scopes = NULL;
       sv_classes = NULL;
    }
+}
+
+void vlog_lower_set_elaborating(bool on)
+{
+   // Classes are still being found while the design is elaborated
+   sv_elaborating = on;
 }
 
 void vlog_lower_forget_context(void)
@@ -44108,11 +44175,13 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
             const type_info_t *ti = vlog_type_info(&g, vlog_type(port));
             if (vlog_kind(root) == V_HIER_REF) {
                if (vlog_subkind(port) == V_PORT_INOUT && root != value
-                   && vhdl_nports == 0 && !vlog_has_ref(root)
-                   && vlog_size(port) == 1
+                   && vhdl_nports == 0 && vlog_size(port) == 1
                    && vlog_kind(vlog_ref(port)) == V_NET_DECL) {
                   // The nets of the select do not exist until the instance
-                  // is created so the port is connected by a process
+                  // is created so the port is connected by a process.  The
+                  // name is bound when a separate run lowers the block
+                  // again from the saved design: the port must still be
+                  // an effective inout net then
                   inout_deferred = true;
                   break;
                }

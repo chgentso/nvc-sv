@@ -129,6 +129,7 @@ void vlog_lint_design(vlog_node_t mod);
 void vlog_lint_port(vlog_node_t port, vlog_node_t value, const loc_t *loc);
 void vlog_set_fold_context(mir_context_t *mc, jit_t *j);
 void vlog_lower_forget_context(void);
+void vlog_lower_set_elaborating(bool on);
 vlog_node_t vlog_virtual_spec(vlog_node_t type);
 bool vlog_virtual_unresolved(vlog_node_t type);
 typedef vlog_node_t (*vlog_port_body_fn_t)(vlog_node_t port, void *ctx);

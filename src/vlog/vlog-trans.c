@@ -468,6 +468,16 @@ static void trans_gate_array(vlog_node_t mod, vlog_node_t s)
    }
 }
 
+static bool trans_is_scope_init(vlog_node_t s)
+{
+   if (vlog_kind(s) != V_INITIAL || vlog_stmts(s) != 1)
+      return false;
+
+   vlog_node_t call = vlog_stmt(s, 0);
+   return vlog_kind(call) == V_SYS_TCALL
+      && ident_starts_with(vlog_ident(call), ident_new("$__init:"));
+}
+
 void vlog_trans(vlog_node_t mod, tree_t out)
 {
    trans_gen_t gen = {
@@ -527,8 +537,27 @@ void vlog_trans(vlog_node_t mod, tree_t out)
    }
 
    const int nstmts = vlog_stmts(mod);
+
+   // The processes the parser added to initialise packages and specialised
+   // classes start before any other, as in the elaborated design that a
+   // separate run lowers (see elab_verilog_processes)
    for (int i = 0; i < nstmts; i++) {
       vlog_node_t s = vlog_stmt(mod, i);
+      if (trans_is_scope_init(s)) {
+         tree_t wrap = tree_new(T_VERILOG);
+         tree_set_ident(wrap, vlog_ident(s));
+         tree_set_vlog(wrap, s);
+         tree_set_loc(wrap, vlog_loc(s));
+
+         tree_add_stmt(out, wrap);
+      }
+   }
+
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(mod, i);
+      if (trans_is_scope_init(s))
+         continue;
+
       switch (vlog_kind(s)) {
       case V_INITIAL:
       case V_ALWAYS:
