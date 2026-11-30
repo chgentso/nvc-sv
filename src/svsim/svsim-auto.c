@@ -35,9 +35,9 @@
 // --sv-engine=auto
 //
 // svsim pays for its larger lowering and start-up cost where much of the
-// design is clocked logic it can skip as a whole: many processes, or many
-// flip-flops spread over many clock groups (gated clocks are the sign of
-// low activity).  It does not pay where many processes of the design stay
+// design is clocked logic it can skip as a whole: many processes, many
+// flip-flops for a medium number of processes, or many flip-flops spread
+// over many clock groups (gated clocks are the sign of low activity).  It does not pay where many processes of the design stay
 // in the kernel and write its nets (each crossing between the engines goes
 // through a kernel signal; concurrent assertions, initial blocks and
 // processes that only report do not count) or where the subtree is mostly
@@ -46,11 +46,22 @@
 // VHDL), never for single modules, so that the engines meet only at a
 // few ports.  The top-level module itself
 // runs in svsim when any subtree below it does or when it qualifies by
-// itself.  A module body shared by subtrees with different engines (the
-// compiled code is shared) runs in the engine most of its instances got.
+// itself, and a small subtree runs in the engine of the top-level module
+// (a small unit on its own, such as another top-level module or Verilog
+// below VHDL, in svsim when any other unit is).  A module body shared by
+// subtrees with different engines (the compiled code is shared) runs in
+// the engine most of its instances got.
+//
+// The engines are chosen at the end of the elaboration, from the analyses
+// the elaboration made of each module body, and kept in the elaborated
+// design (svsim_auto_restore): a later run does not choose again.  The
+// elaboration lowers the design before that, for the engine guessed from
+// the size of the design as written (svsim_auto_speculate); with -e and -r
+// in one command the run lowers the design again when the guess was
+// wrong.
 //
 // The analysis is the island analysis svsim runs when it lowers a body
-// (vlog_island_analyze_flat), done only for subtrees with enough
+// (vlog_island_analyze_flat), used only for subtrees with enough
 // statements to reach the thresholds.  Clock groups are counted as the
 // svsim runtime merges them: one per clock net and edge (and per
 // asynchronous reset net and edge) after following port connections to
@@ -108,6 +119,7 @@ typedef struct {
    uint32_t         ngroups;
    bool             child_svsim;
    A(vlog_node_t)   bodies;
+   A(vlog_node_t)   small;      // Bodies of small subtrees below
 } auto_unit_t;
 
 typedef A(auto_level_t) level_list_t;
@@ -118,6 +130,14 @@ static bool          auto_selected = false;
 static text_buf_t   *auto_log = NULL;
 static bool          auto_reported = false;
 static hash_t       *auto_infos = NULL;
+static bool          auto_spec = false;
+static bool          auto_spec_ok = true;
+static uint64_t      auto_spec_estimate = 0;
+static bool          auto_guess = false;
+static bool          auto_any_unit = false;   // A unit runs in svsim
+static A(vlog_node_t) auto_small = AINIT;     // Small units on their own
+static hset_t       *auto_spec_set = NULL;
+static A(vlog_node_t) auto_spec_bodies = AINIT;
 
 static double auto_env_num(const char *name, double def)
 {
@@ -135,6 +155,8 @@ static double auto_env_num(const char *name, double def)
 
 typedef struct {
    double min_procs;    // Eligible processes for svsim on size alone
+   double mid_procs;    // Eligible processes for svsim with MANY_FF
+   double many_ff;      // Flip-flops for svsim with MID_PROCS
    double min_ff;       // Flip-flops for svsim on clock groups
    double min_groups;   // Clock groups per flip-flop with MIN_FF
    double max_kernel;   // Percent of processes left in the kernel
@@ -146,7 +168,9 @@ typedef struct {
 static auto_limits_t auto_limits(void)
 {
    auto_limits_t l = {
-      .min_procs  = auto_env_num("NVC_SV_AUTO_MIN_PROCS", 5000),
+      .min_procs  = auto_env_num("NVC_SV_AUTO_MIN_PROCS", 8000),
+      .mid_procs  = auto_env_num("NVC_SV_AUTO_MID_PROCS", 5000),
+      .many_ff    = auto_env_num("NVC_SV_AUTO_MANY_FF", 2000),
       .min_ff     = auto_env_num("NVC_SV_AUTO_MIN_FF", 1000),
       .min_groups = auto_env_num("NVC_SV_AUTO_MIN_GROUPS", 0.1),
       .max_kernel = auto_env_num("NVC_SV_AUTO_MAX_KERNEL", 2.5),
@@ -243,11 +267,8 @@ static bool proc_writes_nets(vlog_node_t stmt, hset_t *decls)
    return ws.writes;
 }
 
-static void body_analyse(vlog_node_t body, auto_body_t *info)
+static void body_ports(vlog_node_t body, auto_body_t *info)
 {
-   if (info->analysed)
-      return;
-
    info->analysed = true;
    info->port_of = hash_new(16);
 
@@ -261,12 +282,11 @@ static void body_analyse(vlog_node_t body, auto_body_t *info)
       if (vlog_kind(p) == V_PORT_DECL && vlog_has_ref(p))
          hash_put(info->port_of, vlog_ref(p), p);
    }
+}
 
-   if (vlog_flags(body) & VLOG_F_INTERFACE)
-      return;   // Runs in islands whatever the engine
-
-   vlog_island_plan_t *plan = vlog_island_analyze_flat(body, false);
-
+static void body_take_plan(vlog_node_t body, auto_body_t *info,
+                           const vlog_island_plan_t *plan)
+{
    info->procs = plan->n_total_procs;
    info->eligible = plan->n_fused_procs;
    info->initial = plan->proc_eject_counts[IPROC_EJ_INITIAL]
@@ -328,7 +348,20 @@ static void body_analyse(vlog_node_t body, auto_body_t *info)
          }
       }
    }
+}
 
+static void body_analyse(vlog_node_t body, auto_body_t *info)
+{
+   if (info->analysed)
+      return;
+
+   body_ports(body, info);
+
+   if (vlog_flags(body) & VLOG_F_INTERFACE)
+      return;   // Runs in islands whatever the engine
+
+   vlog_island_plan_t *plan = vlog_island_analyze_flat(body, false);
+   body_take_plan(body, info, plan);
    vlog_island_plan_free(plan);
 }
 
@@ -451,7 +484,8 @@ static void unit_add_body(auto_unit_t *u, level_list_t *stack,
    }
 }
 
-static bool decide_unit(level_list_t *stack, tree_t root, bool top_group);
+static bool decide_unit(level_list_t *stack, tree_t root, bool top_group,
+                        auto_unit_t *parent);
 
 static uint32_t count_stmts(tree_t b, bool top_group, bool is_root)
 {
@@ -482,7 +516,7 @@ static void find_roots(level_list_t *stack, tree_t b)
 {
    // Verilog subtrees below a VHDL block
    if (block_body(b) != NULL) {
-      decide_unit(stack, b, false);
+      decide_unit(stack, b, false, NULL);
       return;
    }
 
@@ -513,7 +547,7 @@ static void walk_unit(auto_unit_t *u, level_list_t *stack, tree_t b,
    const bool gen = !!(vlog_flags(body) & VLOG_F_GEN_BODY);
    if (u->top_group && !is_root && !gen
        && !(vlog_flags(body) & VLOG_F_INTERFACE)) {
-      u->child_svsim |= decide_unit(stack, b, false);
+      u->child_svsim |= decide_unit(stack, b, false, u);
       return;
    }
 
@@ -558,7 +592,8 @@ static void walk_unit(auto_unit_t *u, level_list_t *stack, tree_t b,
    }
 }
 
-static bool decide_unit(level_list_t *stack, tree_t root, bool top_group)
+static bool decide_unit(level_list_t *stack, tree_t root, bool top_group,
+                        auto_unit_t *parent)
 {
    const auto_limits_t lim = auto_limits();
 
@@ -569,7 +604,8 @@ static bool decide_unit(level_list_t *stack, tree_t root, bool top_group)
    };
 
    u.stmts = count_stmts(root, top_group, true);
-   u.analyse = u.stmts >= MIN(lim.min_procs, lim.min_ff) / 2;
+   u.analyse = u.stmts >= MIN(MIN(lim.min_procs, lim.min_ff),
+                              MIN(lim.mid_procs, lim.many_ff)) / 2;
 
    walk_unit(&u, stack, root, true);
 
@@ -589,13 +625,17 @@ static bool decide_unit(level_list_t *stack, tree_t root, bool top_group)
       && u.wide_bits >= lim.wide_per_proc * MAX(u.eligible, 1);
    const double max_kernel = wide ? 2 * lim.max_kernel : lim.max_kernel;
 
+   // Many flip-flops: svsim skips the state that does not change
+   const bool many_ff = u.eligible >= lim.mid_procs && u.ff >= lim.many_ff;
+   const bool groups = u.ff >= lim.min_ff && group_ratio >= lim.min_groups;
+
    bool svsim = false;
    if (!u.analyse)
       tb_printf(reason, "small: %u statements", u.stmts);
-   else if (u.eligible < lim.min_procs && !wide
-            && (u.ff < lim.min_ff || group_ratio < lim.min_groups))
-      tb_printf(reason, "below %.0f processes and %.0f flip-flops with "
-                "%.2f clock groups each", lim.min_procs, lim.min_ff,
+   else if (u.eligible < lim.min_procs && !wide && !many_ff && !groups)
+      tb_printf(reason, "below %.0f processes, %.0f flip-flops with %.0f "
+                "processes and %.0f flip-flops with %.2f clock groups each",
+                lim.min_procs, lim.many_ff, lim.mid_procs, lim.min_ff,
                 lim.min_groups);
    else if (kernel_pct > max_kernel)
       tb_printf(reason, "%.2f%% of the processes stay in the kernel "
@@ -606,7 +646,8 @@ static bool decide_unit(level_list_t *stack, tree_t root, bool top_group)
    else {
       svsim = true;
       tb_cat(reason, u.eligible >= lim.min_procs ? "size"
-             : wide ? "wide datapath" : "clock groups");
+             : wide ? "wide datapath" : many_ff ? "flip-flops"
+             : "clock groups");
    }
 
    if (!svsim && u.child_svsim) {
@@ -615,19 +656,53 @@ static bool decide_unit(level_list_t *stack, tree_t root, bool top_group)
       tb_cat(reason, "a subtree below runs in svsim");
    }
 
+   // A small subtree of the top-level module runs in the engine of the
+   // top-level module, and other small units (other top-level modules
+   // such as bind targets, Verilog below VHDL) in svsim if any other unit
+   // does: the engines then meet only where the large subtrees do, and a
+   // design that runs in svsim does so as a whole as with
+   // --sv-engine=fast
+   const bool follows = !u.analyse && !svsim;
+   if (follows) {
+      tb_rewind(reason);
+      tb_printf(reason, "small: %u statements, as the %s", u.stmts,
+                parent != NULL ? "top-level module" : "rest of the design");
+   }
+   else if (svsim)
+      auto_any_unit = true;
+
    tb_printf(auto_log, "SVSIM-AUTO: %s (%s) -> %s: %s; instances=%u "
              "procs=%"PRIu64" eligible=%"PRIu64" ff=%"PRIu64
              " groups=%u (%.3f per ff) kernel=%"PRIu64" (%.2f%%) quiet=%"PRIu64
              " (sva=%"PRIu64") whole_islands=%"PRIu64" cut=%"PRIu64"/%"PRIu64
              " bits nodes=%"PRIu64" wide=%"PRIu64"\n",
              istr(block_path(root)), istr(vlog_ident(block_body(root))),
-             svsim ? "svsim" : "islands", tb_get(reason), u.insts,
+             follows ? "follow" : svsim ? "svsim" : "islands", tb_get(reason),
+             u.insts,
              u.procs, u.eligible, u.ff, u.ngroups, group_ratio, u.kernel,
              kernel_pct, u.quiet, u.sva, u.whole, u.port_bits, u.net_bits,
              u.nodes, u.wide_bits);
 
-   for (unsigned i = 0; i < u.bodies.count; i++) {
-      auto_body_t *info = body_info(u.bodies.items[i]);
+   if (follows) {
+      for (unsigned i = 0; i < u.bodies.count; i++) {
+         if (parent != NULL)
+            APUSH(parent->small, u.bodies.items[i]);
+         else
+            APUSH(auto_small, u.bodies.items[i]);
+      }
+   }
+   else {
+      for (unsigned i = 0; i < u.bodies.count; i++) {
+         auto_body_t *info = body_info(u.bodies.items[i]);
+         if (svsim)
+            info->svsim_insts++;
+         else
+            info->islands_insts++;
+      }
+   }
+
+   for (unsigned i = 0; i < u.small.count; i++) {
+      auto_body_t *info = body_info(u.small.items[i]);
       if (svsim)
          info->svsim_insts++;
       else
@@ -635,74 +710,13 @@ static bool decide_unit(level_list_t *stack, tree_t root, bool top_group)
    }
 
    ACLEAR(u.bodies);
+   ACLEAR(u.small);
    ihash_free(u.groups);
 
    return svsim;
 }
 
-bool svsim_auto_decide(tree_t top, vlog_find_mod_fn_t find_mod, void *ctx)
-{
-   assert(tree_kind(top) == T_ELAB);
-
-   if (top == auto_top)
-      return svsim_auto_any();
-
-   svsim_auto_reset();
-
-   auto_top = top;
-   auto_bodies = hset_new(64);
-   auto_log = tb_new();
-   auto_reported = false;
-   auto_infos = hash_new(256);
-
-   vlog_island_set_find_mod(find_mod, ctx);
-
-   level_list_t stack = AINIT;
-   const int ntops = tree_stmts(top);
-   for (int i = 0; i < ntops; i++) {
-      tree_t b = tree_stmt(top, i);
-      if (tree_kind(b) != T_BLOCK)
-         continue;
-      else if (block_body(b) == NULL || block_is_shim(b))
-         find_roots(&stack, b);
-      else
-         decide_unit(&stack, b, true);
-      assert(stack.count == 0);
-   }
-   ACLEAR(stack);
-
-   vlog_island_set_find_mod(NULL, NULL);
-
-   unsigned nsvsim = 0, nsplit = 0;
-   hash_iter_t it = HASH_BEGIN;
-   const void *key;
-   void *value;
-   while (hash_iter(auto_infos, &it, &key, &value)) {
-      auto_body_t *info = value;
-      if (info->svsim_insts > 0 && info->svsim_insts >= info->islands_insts) {
-         hset_insert(auto_bodies, key);
-         nsvsim++;
-      }
-      if (info->svsim_insts > 0 && info->islands_insts > 0)
-         nsplit++;
-      if (info->port_of != NULL)
-         hash_free(info->port_of);
-      ACLEAR(info->edges);
-      free(info);
-   }
-   hash_free(auto_infos);
-   auto_infos = NULL;
-
-   if (nsplit > 0)
-      tb_printf(auto_log, "SVSIM-AUTO: %u module bodies have instances in "
-                "subtrees of both engines (each runs where most of its "
-                "instances are)\n", nsplit);
-
-   auto_selected = nsvsim > 0;
-   return auto_selected;
-}
-
-void svsim_auto_reset(void)
+static void forget_choice(void)
 {
    if (auto_bodies != NULL)
       hset_free(auto_bodies);
@@ -716,14 +730,326 @@ void svsim_auto_reset(void)
    auto_reported = false;
 }
 
+static void forget_spec(void)
+{
+   if (auto_spec_set != NULL)
+      hset_free(auto_spec_set);
+   auto_spec_set = NULL;
+   ACLEAR(auto_spec_bodies);
+   auto_spec = false;
+   auto_spec_ok = true;
+   auto_spec_estimate = 0;
+   auto_guess = false;
+}
+
+static void free_infos(void)
+{
+   if (auto_infos == NULL)
+      return;
+
+   hash_iter_t it = HASH_BEGIN;
+   const void *key;
+   void *value;
+   while (hash_iter(auto_infos, &it, &key, &value)) {
+      auto_body_t *info = value;
+      if (info->port_of != NULL)
+         hash_free(info->port_of);
+      ACLEAR(info->edges);
+      free(info);
+   }
+   hash_free(auto_infos);
+   auto_infos = NULL;
+}
+
+void svsim_auto_note(vlog_node_t body, const vlog_island_plan_t *plan)
+{
+   if (auto_infos == NULL)
+      auto_infos = hash_new(256);
+
+   auto_body_t *info = body_info(body);
+   if (info->analysed)
+      return;
+
+   body_ports(body, info);
+
+   if (!(vlog_flags(body) & VLOG_F_INTERFACE))
+      body_take_plan(body, info, plan);
+}
+
+bool svsim_auto_decide(tree_t top, vlog_find_mod_fn_t find_mod, void *ctx,
+                       bool keep)
+{
+   assert(tree_kind(top) == T_ELAB);
+
+   if (top == auto_top)
+      return svsim_auto_any();
+
+   forget_choice();
+
+   auto_top = top;
+   auto_bodies = hset_new(64);
+   auto_log = tb_new();
+   auto_any_unit = false;
+   ACLEAR(auto_small);
+   if (auto_infos == NULL)
+      auto_infos = hash_new(256);
+
+   vlog_island_set_find_mod(find_mod, ctx);
+
+   level_list_t stack = AINIT;
+   const int ntops = tree_stmts(top);
+   for (int i = 0; i < ntops; i++) {
+      tree_t b = tree_stmt(top, i);
+      if (tree_kind(b) != T_BLOCK)
+         continue;
+      else if (block_body(b) == NULL || block_is_shim(b))
+         find_roots(&stack, b);
+      else
+         decide_unit(&stack, b, true, NULL);
+      assert(stack.count == 0);
+   }
+   ACLEAR(stack);
+
+   vlog_island_set_find_mod(NULL, NULL);
+
+   for (unsigned i = 0; i < auto_small.count; i++) {
+      auto_body_t *info = body_info(auto_small.items[i]);
+      if (auto_any_unit)
+         info->svsim_insts++;
+      else
+         info->islands_insts++;
+   }
+   ACLEAR(auto_small);
+   auto_any_unit = false;
+
+   unsigned nsvsim = 0, nsplit = 0;
+   hash_iter_t it = HASH_BEGIN;
+   const void *key;
+   void *value;
+   while (hash_iter(auto_infos, &it, &key, &value)) {
+      auto_body_t *info = value;
+      if (info->svsim_insts > 0 && info->svsim_insts >= info->islands_insts) {
+         hset_insert(auto_bodies, key);
+         nsvsim++;
+
+         // Kept in the elaborated design for a later run
+         if (keep)
+            vlog_set_flags((vlog_node_t)key, VLOG_F_SVSIM_AUTO);
+      }
+      if (info->svsim_insts > 0 && info->islands_insts > 0)
+         nsplit++;
+   }
+   free_infos();
+
+   if (nsplit > 0)
+      tb_printf(auto_log, "SVSIM-AUTO: %u module bodies have instances in "
+                "subtrees of both engines (each runs where most of its "
+                "instances are)\n", nsplit);
+
+   if (auto_guess) {
+      tb_printf(auto_log, "SVSIM-AUTO: about %"PRIu64" statements as "
+                "written: the elaboration lowered for %s\n",
+                auto_spec_estimate, auto_spec ? "svsim" : "the RTL islands");
+
+      if (!auto_spec && nsvsim > 0) {
+         auto_spec_ok = false;
+         tb_printf(auto_log, "SVSIM-AUTO: %u module bodies that run in "
+                   "svsim were lowered for the RTL islands while the design "
+                   "was elaborated (a run in the same command lowers the "
+                   "design again)\n", nsvsim);
+      }
+      auto_guess = false;
+   }
+
+   // The elaboration lowered every body svsim accepts for svsim
+   if (auto_spec) {
+      unsigned nwrong = 0;
+      for (unsigned i = 0; i < auto_spec_bodies.count; i++) {
+         if (!hset_contains(auto_bodies, auto_spec_bodies.items[i]))
+            nwrong++;
+      }
+      auto_spec_ok = nwrong == 0;
+      if (nwrong > 0)
+         tb_printf(auto_log, "SVSIM-AUTO: %u module bodies that run in "
+                   "the RTL islands were lowered for svsim while the design "
+                   "was elaborated (a run in the same command lowers the "
+                   "design again)\n", nwrong);
+      if (auto_spec_set != NULL)
+         hset_free(auto_spec_set);
+      auto_spec_set = NULL;
+      ACLEAR(auto_spec_bodies);
+      auto_spec = false;
+   }
+
+   auto_selected = nsvsim > 0;
+   return auto_selected;
+}
+
+static void restore_walk(tree_t b, unsigned *count)
+{
+   vlog_node_t body = block_body(b);
+   if (body != NULL && (vlog_flags(body) & VLOG_F_SVSIM_AUTO)
+       && !hset_contains(auto_bodies, body)) {
+      hset_insert(auto_bodies, body);
+      (*count)++;
+   }
+
+   const int nstmts = tree_stmts(b);
+   for (int i = 0; i < nstmts; i++) {
+      tree_t s = tree_stmt(b, i);
+      if (tree_kind(s) == T_BLOCK)
+         restore_walk(s, count);
+   }
+}
+
+void svsim_auto_restore(tree_t top)
+{
+   assert(tree_kind(top) == T_ELAB);
+
+   if (top == auto_top)
+      return;
+
+   forget_choice();
+
+   auto_top = top;
+   auto_bodies = hset_new(64);
+   auto_log = tb_new();
+
+   unsigned count = 0;
+   const int ntops = tree_stmts(top);
+   for (int i = 0; i < ntops; i++) {
+      tree_t b = tree_stmt(top, i);
+      if (tree_kind(b) == T_BLOCK)
+         restore_walk(b, &count);
+   }
+
+   tb_printf(auto_log, "SVSIM-AUTO: %u module bodies run in svsim, the "
+             "others in the RTL islands (chosen when the design was "
+             "elaborated)\n", count);
+
+   auto_selected = count > 0;
+}
+
+void svsim_auto_reset(void)
+{
+   forget_choice();
+   free_infos();
+   forget_spec();
+}
+
+typedef struct {
+   vlog_find_mod_fn_t  find_mod;
+   void               *ctx;
+   hash_t             *memo;
+} estimate_t;
+
+static uint64_t estimate_module(estimate_t *est, vlog_node_t mod, int depth);
+
+static uint64_t estimate_stmts(estimate_t *est, vlog_node_t v, int depth)
+{
+   uint64_t n = 0;
+   const int nstmts = vlog_stmts(v);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(v, i);
+      switch (vlog_kind(s)) {
+      case V_INST_LIST:
+         {
+            vlog_node_t mod = (*est->find_mod)(s, est->ctx);
+            if (mod != NULL)
+               n += vlog_stmts(s) * estimate_module(est, mod, depth + 1);
+         }
+         break;
+      case V_IF_GENERATE:
+         {
+            uint64_t max = 0;
+            const int nconds = vlog_conds(s);
+            for (int j = 0; j < nconds; j++)
+               max = MAX(max, estimate_stmts(est, vlog_cond(s, j), depth));
+            n += max;
+         }
+         break;
+      case V_FOR_GENERATE:
+         // The number of iterations is not known before elaboration
+         n += 4 * estimate_stmts(est, s, depth);
+         break;
+      case V_GEN_BLOCK:
+         n += estimate_stmts(est, s, depth);
+         break;
+      default:
+         n++;
+         break;
+      }
+   }
+
+   return n;
+}
+
+static uint64_t estimate_module(estimate_t *est, vlog_node_t mod, int depth)
+{
+   void *memo = hash_get(est->memo, mod);
+   if (memo != NULL)
+      return (uintptr_t)memo - 1;
+   else if (depth > 64)
+      return 0;   // Recursive instantiation
+
+   hash_put(est->memo, mod, (void *)1);   // Zero while it is visited
+   const uint64_t n = MIN(estimate_stmts(est, mod, depth), UINT32_MAX);
+   hash_put(est->memo, mod, (void *)(uintptr_t)(n + 1));
+   return n;
+}
+
+void svsim_auto_speculate(object_t **tops, int ntops,
+                          vlog_find_mod_fn_t find_mod, void *ctx)
+{
+   forget_spec();
+
+   // The statements of the Verilog design as written, counting the
+   // instances of modules but not the iterations of generate loops: a
+   // rough size from which to guess the engine before elaborating
+   estimate_t est = {
+      .find_mod = find_mod,
+      .ctx      = ctx,
+      .memo     = hash_new(256),
+   };
+
+   uint64_t n = 0;
+   for (int i = 0; i < ntops; i++) {
+      vlog_node_t v = vlog_from_object(tops[i]);
+      if (v != NULL && vlog_kind(v) == V_MODULE)
+         n += estimate_module(&est, v, 0);
+   }
+
+   hash_free(est.memo);
+
+   const double min_spec = auto_env_num("NVC_SV_AUTO_MIN_GUESS", 6000);
+   auto_guess = true;
+   auto_spec = n >= min_spec;
+   auto_spec_estimate = n;
+   if (auto_spec)
+      auto_spec_set = hset_new(64);
+}
+
+bool svsim_auto_lowered_as_chosen(void)
+{
+   return auto_spec_ok;
+}
+
 bool svsim_auto_selects(vlog_node_t body)
 {
+   if (auto_spec) {
+      if (!hset_contains(auto_spec_set, body)) {
+         hset_insert(auto_spec_set, body);
+         APUSH(auto_spec_bodies, body);
+      }
+      return true;
+   }
+
    return auto_bodies != NULL && hset_contains(auto_bodies, body);
 }
 
 bool svsim_auto_any(void)
 {
-   return auto_top != NULL && auto_selected;
+   return auto_spec || (auto_top != NULL && auto_selected);
 }
 
 void svsim_auto_report(void)
@@ -731,12 +1057,11 @@ void svsim_auto_report(void)
    if (auto_log == NULL || auto_reported)
       return;
 
-   auto_reported = true;
-
    const char *env = getenv("NVC_SVSIM_STATS");
    if ((env != NULL && *env != '\0' && atoi(env) > 0)
        || opt_get_int(OPT_RT_STATS)) {
       fputs(tb_get(auto_log), stdout);
       fflush(stdout);
+      auto_reported = true;
    }
 }

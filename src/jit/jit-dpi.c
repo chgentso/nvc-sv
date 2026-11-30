@@ -1856,6 +1856,40 @@ void *vpi_nvc_get_export(const char *name)
    return e != NULL ? e->code : NULL;
 }
 
+void dpi_forget_design(void)
+{
+   // The design is lowered again for a new code generator and model
+   // before it runs: the instances that exported subroutines are gone
+   if (dpi_exports != NULL) {
+      hash_iter_t it = HASH_BEGIN;
+      const char *name;
+      void *value;
+      while (shash_iter(dpi_exports, &it, &name, &value)) {
+         dpi_export_t *e = value;
+         for (dpi_target_t *t = e->targets, *tnext; t != NULL; t = tnext) {
+            tnext = t->next;
+            free(t);
+         }
+         e->targets = NULL;
+         e->jit = NULL;
+      }
+   }
+
+   if (dpi_scopes != NULL) {
+      hash_free(dpi_scopes);
+      dpi_scopes = NULL;
+   }
+
+   for (dpi_scope_t *it = dpi_all_scopes, *next; it != NULL; it = next) {
+      next = it->next;
+      free(it->name);
+      free(it->fullname);
+      free(it);
+   }
+   dpi_all_scopes = NULL;
+   dpi_current = NULL;
+}
+
 void dpi_export(jit_t *j, void *context, const char *sig, int64_t siglen,
                 const char *unit, int64_t unitlen)
 {
@@ -1918,6 +1952,8 @@ void dpi_export(jit_t *j, void *context, const char *sig, int64_t siglen,
    else if (e->nargs != nargs || e->is_task != is_task)
       jit_msg(NULL, DIAG_FATAL, "exported DPI subroutines named '%s' have "
               "different prototypes", cname);
+   else if (e->jit == NULL)
+      e->jit = j;   // After dpi_forget_design
 
    dpi_target_t *t = xcalloc(sizeof(dpi_target_t));
    t->scope = dpi_scope_get(context, scope_name);

@@ -35,6 +35,7 @@
 #include "rt/model.h"
 #include "rt/structs.h"
 #include "scan.h"
+#include "svsim/svsim-auto.h"
 #include "thread.h"
 #include "type.h"
 #include "vhdl/vhdl-island.h"
@@ -3793,7 +3794,22 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
 
       vlog_island_set_find_mod(elab_gen_find_mod, (void *)ctx);
 
-      if (entity == NULL
+      // --sv-engine=auto decides from the analysis svsim makes, done here
+      // once for each body rather than again when the design is elaborated
+      const bool auto_note = entity == NULL
+         && opt_get_int(OPT_SV_ENGINE) == SV_ENGINE_AUTO
+         && opt_get_int(OPT_RTL_ISLANDS) == RTL_ISLANDS_HIER;
+
+      if (auto_note) {
+         vlog_island_plan_t *plan =
+            vlog_island_analyze_flat(ei->body, comp != NULL);
+         svsim_auto_note(ei->body, plan);
+         if (opt_get_int(OPT_DUMP_ISLANDS)
+             && (!is_iface || plan->n_total_procs > 0))
+            vlog_island_dump(plan);
+         vlog_island_plan_free(plan);
+      }
+      else if (entity == NULL
           && (opt_get_int(OPT_RTL_ISLANDS) != RTL_ISLANDS_OFF
               || opt_get_int(OPT_DUMP_ISLANDS))) {
          vlog_island_plan_t *plan =
@@ -10801,6 +10817,12 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
    ident_t b0_name = tree_ident(tree_stmt(e, 0));
    ident_t vu_name = ident_prefix(lib_name(ctx.library), b0_name, '.');
    unit_registry_flush(ur, vu_name);
+
+   // --sv-engine=auto: the engine of each Verilog subtree is chosen once
+   // the whole design is elaborated and kept in the design for a later run
+   if (opt_get_int(OPT_SV_ENGINE) == SV_ENGINE_AUTO
+       && opt_get_int(OPT_RTL_ISLANDS) == RTL_ISLANDS_HIER)
+      reheat_sv_auto(e, true);
 
    freeze_global_arena();
    return e;

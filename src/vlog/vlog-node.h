@@ -634,6 +634,8 @@ typedef enum {
    VLOG_F_SVA_LOCAL = VLOG_F_SOFT,   // On a local variable of a sequence
    VLOG_F_UNSIGNED = VLOG_F_FILL,    // On an implicit data type with unsigned
    VLOG_F_CONTEXT = VLOG_F_RANDC,    // On a DPI import declared context
+   VLOG_F_SVSIM_AUTO = VLOG_F_RANDC, // On an instance body that
+                                     // --sv-engine=auto runs in svsim
    VLOG_F_IMPLICIT = VLOG_F_FORWARD, // On a constraint prototype without extern
    VLOG_F_CALLER = VLOG_F_FORWARD,   // On the this of a name in local::
    VLOG_F_OPEN_PACKED = VLOG_F_WILDCARD,  // On an unsized packed dimension

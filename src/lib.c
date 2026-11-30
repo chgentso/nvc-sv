@@ -1113,6 +1113,7 @@ static void lib_read_meta(fbuf_t *f, unit_meta_t *meta)
    meta->two_state = (flags >> 5) & 3;
    meta->island_spec = (flags >> 7) & 1;
    meta->sv_auto = (flags >> 8) & 1;
+   meta->sv_auto_kept = (flags >> 9) & 1;
 }
 
 static lib_unit_t *lib_read_unit(lib_t lib, ident_t id)
@@ -1352,7 +1353,8 @@ static void lib_save_unit(lib_t lib, lib_unit_t *unit)
                    | ((uint64_t)(unit->meta.rtl_islands & 3) << 3)
                    | ((uint64_t)(unit->meta.two_state & 3) << 5)
                    | ((uint64_t)unit->meta.island_spec << 7)
-                   | ((uint64_t)unit->meta.sv_auto << 8));
+                   | ((uint64_t)unit->meta.sv_auto << 8)
+                   | ((uint64_t)unit->meta.sv_auto_kept << 9));
    }
 
    write_u8('\0', f);

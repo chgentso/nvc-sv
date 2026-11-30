@@ -29,6 +29,7 @@ int64_t dpi_resume(int64_t handle, void **argv);
 void dpi_proc_killed(rt_proc_t *proc);
 void dpi_export(jit_t *j, void *context, const char *sig, int64_t siglen,
                 const char *unit, int64_t unitlen);
+void dpi_forget_design(void);
 int64_t dpi_oa_make(const jit_scalar_t *args);
 int64_t dpi_string_length(int64_t index);
 void dpi_string_copy(int64_t index, char *dst);

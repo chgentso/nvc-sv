@@ -34,6 +34,7 @@ typedef struct {
    uint8_t  two_state;     // Elaborated with --2state=...
    bool     island_spec;   // Elaborated with NVC_ISLAND_SPEC=1
    bool     sv_auto;       // Elaborated with --sv-engine=auto
+   bool     sv_auto_kept;  // ... and its choice is kept in the design
 } unit_meta_t;
 
 lib_t lib_find(ident_t name);
