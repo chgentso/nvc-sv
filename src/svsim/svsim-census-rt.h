@@ -153,13 +153,24 @@ static void census_after_reset(rt_svsim_mgr_t *mgr)
       const svsim_net_t *n = &(mgr->nets[g]);
       if (n->nelems <= 1)
          continue;
-      const uint64_t *a = net_a(mgr, g), *b = net_b(mgr, g);
-      const uint32_t words = n->nwords * n->nelems;
+      const svsim_mem_t *m = net_mem(mgr, g);
+      const uint8_t *ma = mem_a(mgr, g);
       const bool two = !!(mgr->hot[g].flags & SVSIM_NET_TWO_STATE);
-      for (uint32_t w = 0; w < words; w++) {
-         if (two ? a[w] != 0 : (b[w] & top_mask(n->width)) != top_mask(n->width)) {
-            c->preload[g] = true;
-            break;
+      const uint8_t *mb = two ? NULL : mem_b(mgr, g);
+      const uint64_t tm = top_mask(n->width);
+      for (uint32_t e = 0; e < n->nelems && !c->preload[g]; e++) {
+         for (uint32_t w = 0; w < n->nwords; w++) {
+            const uint64_t msk = (w == n->nwords - 1) ? tm : ~UINT64_C(0);
+            if (two) {
+               if ((mem_plane_read_elem(ma, m->esz, e, w) & msk) != 0) {
+                  c->preload[g] = true;
+                  break;
+               }
+            }
+            else if ((mem_plane_read_elem(mb, m->esz, e, w) & msk) != msk) {
+               c->preload[g] = true;
+               break;
+            }
          }
       }
    }
@@ -632,6 +643,7 @@ static void census_report(rt_svsim_mgr_t *mgr)
    uint64_t n_mem = 0, n_const_in_dead = 0;
    uint64_t w_mem = 0, w_mem_hidden_live = 0;
    uint64_t w_total = 0, w_dead = 0, w_const = 0, w_hidden = 0, w_hid_live = 0;
+   uint64_t b_dead = 0, b_const = 0, b_hidden = 0;
    uint64_t m_vis = 0, m_dead = 0, m_hidlive = 0, m_const = 0, m_total = 0;
    uint64_t i_total = 0, i_vis = 0, i_dead = 0;
    uint64_t dyn_const_nets = 0, dyn_const_written = 0, dyn_const_sw = 0;
@@ -639,6 +651,12 @@ static void census_report(rt_svsim_mgr_t *mgr)
    for (uint32_t g = 0; g < nn; g++) {
       const svsim_net_t *n = &(mgr->nets[g]);
       const uint32_t words = n->nwords * n->nelems;
+      const uint64_t net_bytes = n->nelems > 1
+         ? (uint64_t)net_mem(mgr, g)->plane_bytes
+           * (net_two_state(mgr, g) ? 1u : 2u)
+           * ((mgr->hot[g].flags & SVSIM_NET_FFW) ? 2u : 1u)
+         : (uint64_t)n->nwords * (mgr->b_planes ? 2u : 1u)
+           * ((mgr->hot[g].flags & SVSIM_NET_FFW) ? 2u : 1u) * 8u;
       const bool visible = vis[g] != 0;
       const bool dead = !lnet[g];
       const bool constant = cnet[g];
@@ -677,10 +695,12 @@ static void census_report(rt_svsim_mgr_t *mgr)
          i_dead += ig;
          n_hid_dead++;
          w_dead += words;
+         b_dead += net_bytes;
       }
       else if (constant) {
          n_hid_const++;
          w_const += words;
+         b_const += net_bytes;
          m_const += mk;
       }
       else {
@@ -688,8 +708,10 @@ static void census_report(rt_svsim_mgr_t *mgr)
          w_hid_live += words;
          m_hidlive += mk;
       }
-      if (!visible)
+      if (!visible) {
          w_hidden += words;
+         b_hidden += net_bytes;
+      }
       if (dead && nwr[g] > 0)
          n_dead_written++;
       else if (dead)
@@ -698,8 +720,18 @@ static void census_report(rt_svsim_mgr_t *mgr)
          n_unread_written++;
       if (constant) {
          bool known = true;
-         for (uint32_t w = 0; w < words; w++)
-            known &= net_b(mgr, g)[w] == 0;
+         if (n->nelems > 1) {
+            if (!net_two_state(mgr, g)) {
+               const size_t nchunks = net_mem(mgr, g)->plane_bytes / 8;
+               const uint8_t *mb = mem_b(mgr, g);
+               for (size_t c = 0; c < nchunks && known; c++)
+                  known &= mem_plane_read64(mb, c) == 0;
+            }
+         }
+         else {
+            for (uint32_t w = 0; w < words; w++)
+               known &= net_b(mgr, g)[w] == 0;
+         }
          n_const_known += known;
          if (dyn && (mk > 0 || ig > 0)) {
             n_const_dyn_bad++;
@@ -980,10 +1012,23 @@ static void census_report(rt_svsim_mgr_t *mgr)
             if (cnet[g] && !vis[g]) {
                state = 1;
                h = cen_fnv(h, k);
-               const uint32_t words = mgr->nets[g].nwords * mgr->nets[g].nelems;
-               for (uint32_t w = 0; w < words; w++) {
-                  h = cen_fnv(h, net_a(mgr, g)[w]);
-                  h = cen_fnv(h, net_b(mgr, g)[w]);
+               if (mgr->nets[g].nelems > 1) {
+                  const svsim_mem_t *m = net_mem(mgr, g);
+                  const uint8_t *ma = mem_a(mgr, g);
+                  const bool two = net_two_state(mgr, g);
+                  const uint8_t *mb = two ? NULL : mem_b(mgr, g);
+                  const size_t nchunks = m->plane_bytes / 8;
+                  for (size_t w = 0; w < nchunks; w++) {
+                     h = cen_fnv(h, mem_plane_read64(ma, w));
+                     h = cen_fnv(h, two ? 0 : mem_plane_read64(mb, w));
+                  }
+               }
+               else {
+                  const uint32_t words = mgr->nets[g].nwords;
+                  for (uint32_t w = 0; w < words; w++) {
+                     h = cen_fnv(h, net_a(mgr, g)[w]);
+                     h = cen_fnv(h, net_b(mgr, g)[w]);
+                  }
                }
             }
             else if (!lnet[g]) {
@@ -1064,7 +1109,9 @@ static void census_report(rt_svsim_mgr_t *mgr)
    }
 
    // Memory
-   const uint64_t arena_bytes = 2 * (uint64_t)mgr->next_words * 8;
+   const uint64_t arena_bytes =
+      (mgr->next_words + (mgr->b_planes ? 2 : 1) * (size_t)mgr->ff_words)
+      * sizeof(uint64_t) + mgr->mem_bytes;
    uint64_t desc_bytes = 0;
    for (unsigned m = 0; m < nmod; m++)
       desc_bytes += mgr->modules.items[m]->desc.hdr->total_bytes;
@@ -1213,7 +1260,7 @@ static void census_report(rt_svsim_mgr_t *mgr)
            " sig_dead_bytes_est=%"PRIu64" sig_const_bytes_est=%"PRIu64
            " sig_mem_bytes_est=%"PRIu64" sig_hidden_mem_bytes_est=%"PRIu64
            " rss_new_kb=%ld rss_finish_kb=%ld rss_now_kb=%ld hwm_kb=%ld\n",
-           arena_bytes, w_hidden * 32, w_dead * 32, w_const * 32, desc_bytes,
+           arena_bytes, b_hidden, b_dead, b_const, desc_bytes,
            sig_n, sig_bytes, sig_hid_n, sig_hid_bytes, sig_dead_bytes,
            sig_const_bytes, sig_mem_bytes, sig_hid_mem_bytes, c->rss_new_kb, c->rss_fin_kb,
            census_rss_kb("VmRSS:"), census_rss_kb("VmHWM:"));

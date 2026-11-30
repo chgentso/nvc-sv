@@ -76,13 +76,17 @@ typedef struct {
    const struct _vlog_island *isl;
    const uint32_t *sig_net;     // [isl->nsigs] local net or UINT32_MAX
    const int32_t  *sig_slot;    // [isl->nsigs] port slot or -1
+   const int32_t  *sig_mem;     // [isl->nsigs] memory slot or -1
    const uint32_t *sig_word;    // [isl->nsigs] word offset in the block
    const bool     *sig_multi;   // [isl->nsigs] NBA-assigned more than once
    const bool     *sig_unmarked;  // [isl->nsigs] SVSIM_NET_UNMARKED
    uint32_t        plane_off;   // Context: byte offset of plane_delta
    uint32_t        next_off;    // Context: byte offset of next_delta
+   uint32_t        ff_plane_off; // Context: byte offset of ff_plane_delta
    uint32_t        mark_all_off;  // Context: byte offset of mark_all
    uint32_t        slot_off;    // Context: byte offset of slot offsets
+   uint32_t        next_slot_off; // Context: byte offset of A' slot offsets
+   uint32_t        mems_off;    // Context: byte offset of mems
    uint32_t        dirty_off;   // Context: byte offsets of dirty_rel,
    uint32_t        run_base_off;  // run_base and run_end
    uint32_t        run_end_off;   // (SVSIM_MODE_RUN)

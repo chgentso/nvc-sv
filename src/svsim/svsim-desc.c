@@ -37,6 +37,7 @@ struct _svsim_desc_builder {
    uint32_t    name;
    uint32_t    block_words;
    uint32_t    nports;
+   uint32_t    nmems;
    uint32_t    shadow_words;
    uint32_t    nchunks;
 };
@@ -105,9 +106,7 @@ uint32_t svsim_desc_add_net(svsim_desc_builder_t *b, const char *name,
                             uint32_t decl)
 {
    assert(!(flags & SVSIM_NET_PORT));
-   const uint32_t nwords = (width + 63) / 64;
-   const uint32_t offset = b->block_words;
-   b->block_words += nwords * nelems;
+   const uint32_t offset = nelems > 1 ? b->nmems++ : 0;
    return svsim_desc_push_net(b, name, width, nelems, flags, decl, offset);
 }
 
@@ -115,8 +114,9 @@ uint32_t svsim_desc_add_port_net(svsim_desc_builder_t *b, const char *name,
                                  uint32_t width, uint32_t nelems,
                                  uint32_t flags, uint32_t decl)
 {
+   const uint32_t offset = nelems > 1 ? b->nmems++ : b->nports++;
    return svsim_desc_push_net(b, name, width, nelems, flags | SVSIM_NET_PORT,
-                              decl, b->nports++);
+                              decl, offset);
 }
 
 uint32_t svsim_desc_add_edge(svsim_desc_builder_t *b, uint32_t net,
@@ -216,8 +216,33 @@ void svsim_desc_set_shadow_words(svsim_desc_builder_t *b, uint32_t words)
    b->shadow_words = words;
 }
 
+_Static_assert(sizeof(svsim_desc_header_t) == 64, "svsim_desc_header_t size");
+
 void *svsim_desc_finish(svsim_desc_builder_t *b, size_t *size)
 {
+   // Lay out non-port non-mem scalar nets with FF-written nets first at
+   // 0..ff_words-1 and combinational-only nets after at ff_words..block_words-1
+   // so the runtime allocates A'/B' storage only for ff_words.
+   uint32_t off = 0;
+   for (uint32_t i = 0; i < b->nets.count; i++) {
+      svsim_net_desc_t *n = &(b->nets.items[i]);
+      if (!(n->flags & (SVSIM_NET_PORT | SVSIM_NET_MEM))
+          && (n->flags & SVSIM_NET_FFW)) {
+         n->offset = off;
+         off += n->nwords;
+      }
+   }
+   const uint32_t ff_words = off;
+   for (uint32_t i = 0; i < b->nets.count; i++) {
+      svsim_net_desc_t *n = &(b->nets.items[i]);
+      if (!(n->flags & (SVSIM_NET_PORT | SVSIM_NET_MEM))
+          && !(n->flags & SVSIM_NET_FFW)) {
+         n->offset = off;
+         off += n->nwords;
+      }
+   }
+   b->block_words = off;
+
    const size_t s_hdr   = svsim_align8(sizeof(svsim_desc_header_t));
    const size_t s_nets  = svsim_align8(b->nets.count * sizeof(svsim_net_desc_t));
    const size_t s_cones =
@@ -239,10 +264,12 @@ void *svsim_desc_finish(svsim_desc_builder_t *b, size_t *size)
    h->nlist        = b->list.count;
    h->nchunks      = b->nchunks;
    h->nports       = b->nports;
+   h->nmems        = b->nmems;
    h->block_words  = b->block_words;
    h->shadow_words = b->shadow_words;
    h->strtab_bytes = b->strtab.count;
    h->name         = b->name;
+   h->ff_words     = ff_words;
    h->total_bytes  = total;
 
    char *p = blob + s_hdr;
@@ -312,6 +339,8 @@ bool svsim_desc_parse(const void *blob, size_t size, svsim_desc_t *out,
       DESC_FAIL("bad string table");
    else if (h->name >= h->strtab_bytes)
       DESC_FAIL("bad module name");
+   else if (h->ff_words > h->block_words)
+      DESC_FAIL("ff_words exceeds block_words");
 
    for (uint32_t i = 0; i < h->nnets; i++) {
       const svsim_net_desc_t *n = &(out->nets[i]);
@@ -319,13 +348,23 @@ bool svsim_desc_parse(const void *blob, size_t size, svsim_desc_t *out,
          DESC_FAIL("bad net shape");
       else if (n->name >= h->strtab_bytes)
          DESC_FAIL("bad net name");
+      else if (n->flags & SVSIM_NET_MEM) {
+         if (n->nelems <= 1 || n->offset >= h->nmems)
+            DESC_FAIL("bad memory slot");
+      }
+      else if (n->nelems > 1)
+         DESC_FAIL("memory net without SVSIM_NET_MEM");
       else if (n->flags & SVSIM_NET_PORT) {
          if (n->offset >= h->nports)
             DESC_FAIL("bad port slot");
       }
-      else if ((uint64_t)n->offset + (uint64_t)n->nwords * n->nelems
-               > h->block_words)
-         DESC_FAIL("net outside the instance block");
+      else {
+         if ((uint64_t)n->offset + n->nwords > h->block_words)
+            DESC_FAIL("net outside the instance block");
+         if ((n->flags & SVSIM_NET_FFW)
+             && (uint64_t)n->offset + n->nwords > h->ff_words)
+            DESC_FAIL("FF-written net outside ff_words");
+      }
    }
 
    for (uint32_t i = 0; i < h->nedges; i++) {
