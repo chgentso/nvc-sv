@@ -232,8 +232,11 @@ typedef struct {
    uint32_t name;       // Name of that process in the string table (the
                         // name of its kernel process), or SVSIM_NONE
    uint32_t sens;       // SVSIM_CONE_COMB of an always @(...) block with
-                        // an event expression that selects part of a net:
-                        // entry of its event table in the list table, or
+                        // an event expression that selects part of a net,
+                        // or of an always_comb block that reports unique
+                        // or priority violations (its implicit
+                        // sensitivity list; n may be 0): entry of its
+                        // event table in the list table, or
                         // SVSIM_NONE.  list[sens] is the number n of
                         // expressions, ORed with SVSIM_SENS_RECHECK, then
                         // n triples (local net, first bit, last bit): bit
