@@ -45,7 +45,8 @@ typedef enum {
    SVSIM_FB_NO_CONES,       // No process can be a cone
    SVSIM_FB_COMB_CYCLE,     // Combinational cycle inside the body
    SVSIM_FB_EXCLUDED,       // Body named in NVC_SVSIM_EXCLUDE
-   SVSIM_FB_LAST = SVSIM_FB_EXCLUDED
+   SVSIM_FB_AUTO,           // --sv-engine=auto chose the islands
+   SVSIM_FB_LAST = SVSIM_FB_AUTO
 } svsim_fallback_t;
 
 // Why one process of an svsim body is not a cone (it runs in the kernel)
@@ -77,6 +78,7 @@ typedef struct {
 svsim_fallback_t vlog_svsim_design_fallback(bool cover_counts);
 void vlog_svsim_set_run_fallback(bool fallback);
 const char *vlog_svsim_fallback_str(svsim_fallback_t why);
+bool vlog_svsim_body_selected(vlog_node_t body);
 
 // HIDE: declarations the access plan hides in every instance of the
 // body, whose kernel signals the lowering has not made yet; those that

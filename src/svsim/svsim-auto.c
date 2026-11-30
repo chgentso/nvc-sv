@@ -1,0 +1,742 @@
+//
+//  Copyright (C) 2026  Nick Gasson
+//
+//  This program is free software: you can redistribute it and/or modify
+//  it under the terms of the GNU General Public License as published by
+//  the Free Software Foundation, either version 3 of the License, or
+//  (at your option) any later version.
+//
+//  This program is distributed in the hope that it will be useful,
+//  but WITHOUT ANY WARRANTY; without even the implied warranty of
+//  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+//  GNU General Public License for more details.
+//
+//  You should have received a copy of the GNU General Public License
+//  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+//
+
+#include "util.h"
+#include "array.h"
+#include "hash.h"
+#include "ident.h"
+#include "option.h"
+#include "tree.h"
+#include "svsim/svsim-auto.h"
+#include "vlog/vlog-island.h"
+#include "vlog/vlog-node.h"
+
+#include <assert.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+////////////////////////////////////////////////////////////////////////////
+// --sv-engine=auto
+//
+// svsim pays for its larger lowering and start-up cost where much of the
+// design is clocked logic it can skip as a whole: many processes, or many
+// flip-flops spread over many clock groups (gated clocks are the sign of
+// low activity).  It does not pay where many processes of the design stay
+// in the kernel and write its nets (each crossing between the engines goes
+// through a kernel signal; concurrent assertions, initial blocks and
+// processes that only report do not count) or where the subtree is mostly
+// ports.  The decision is made for each top-level Verilog subtree (an
+// instance of the top-level module, or the first Verilog instance below
+// VHDL), never for single modules, so that the engines meet only at a
+// few ports.  The top-level module itself
+// runs in svsim when any subtree below it does or when it qualifies by
+// itself.  A module body shared by subtrees with different engines (the
+// compiled code is shared) runs in the engine most of its instances got.
+//
+// The analysis is the island analysis svsim runs when it lowers a body
+// (vlog_island_analyze_flat), done only for subtrees with enough
+// statements to reach the thresholds.  Clock groups are counted as the
+// svsim runtime merges them: one per clock net and edge (and per
+// asynchronous reset net and edge) after following port connections to
+// the net they are connected to.
+//
+// TODO: the start-up cost of svsim (lowering and compiling more, smaller
+// functions) is not weighed against the expected run time, which is not
+// known before the run; short runs of medium designs may be faster in the
+// RTL islands.
+
+typedef struct {
+   vlog_node_t decl;
+   vlog_node_t port;
+   bool        posedge;
+} auto_edge_t;
+
+typedef struct {
+   bool           analysed;
+   uint32_t       procs;      // All processes of the body
+   uint32_t       eligible;   // Processes the island analysis accepts
+   uint32_t       ff;         // Flip-flop processes among them
+   uint32_t       kernel;     // Kernel processes that write nets
+   uint32_t       quiet;      // Other kernel processes (no initial)
+   uint32_t       sva;        // Concurrent assertions among them
+   uint32_t       initial;    // Initial and final blocks
+   uint64_t       port_bits;
+   uint64_t       net_bits;
+   uint64_t       nodes;      // Size of the eligible processes
+   uint64_t       wide_bits;  // Bits of vectors of 256 bits or more
+   A(auto_edge_t) edges;
+   hash_t        *port_of;    // Net declaration to its port declaration
+   uint32_t       stmts;      // Statements (the cheap estimate)
+   uint32_t       svsim_insts;
+   uint32_t       islands_insts;
+} auto_body_t;
+
+typedef struct {
+   tree_t       block;
+   vlog_node_t  body;         // NULL for a VHDL block
+   bool         gen;          // Generate scope
+   auto_body_t *info;
+   hash_t      *maps;         // Port declaration to the connected decl
+   hset_t      *decls;        // Declarations of a generate scope body
+} auto_level_t;
+
+typedef struct {
+   tree_t           root;
+   bool             top_group;
+   bool             analyse;
+   uint32_t         insts;
+   uint32_t         stmts;
+   uint64_t         procs, eligible, ff, kernel, quiet, sva, initial, whole;
+   uint64_t         net_bits, port_bits, nodes, wide_bits;
+   ihash_t         *groups;
+   uint32_t         ngroups;
+   bool             child_svsim;
+   A(vlog_node_t)   bodies;
+} auto_unit_t;
+
+typedef A(auto_level_t) level_list_t;
+
+static tree_t        auto_top = NULL;
+static hset_t       *auto_bodies = NULL;
+static bool          auto_selected = false;
+static text_buf_t   *auto_log = NULL;
+static bool          auto_reported = false;
+static hash_t       *auto_infos = NULL;
+
+static double auto_env_num(const char *name, double def)
+{
+   const char *env = getenv(name);
+   if (env == NULL || *env == '\0')
+      return def;
+
+   char *end = NULL;
+   const double val = strtod(env, &end);
+   if (end == env || *end != '\0' || val < 0)
+      fatal("invalid value '%s' for %s", env, name);
+
+   return val;
+}
+
+typedef struct {
+   double min_procs;    // Eligible processes for svsim on size alone
+   double min_ff;       // Flip-flops for svsim on clock groups
+   double min_groups;   // Clock groups per flip-flop with MIN_FF
+   double max_kernel;   // Percent of processes left in the kernel
+   double max_cut;      // Percent of the net bits that are root ports
+   double min_wide;     // Bits in vectors of >= 256 bits for svsim
+   double wide_per_proc;   // ... and per eligible process
+} auto_limits_t;
+
+static auto_limits_t auto_limits(void)
+{
+   auto_limits_t l = {
+      .min_procs  = auto_env_num("NVC_SV_AUTO_MIN_PROCS", 5000),
+      .min_ff     = auto_env_num("NVC_SV_AUTO_MIN_FF", 1000),
+      .min_groups = auto_env_num("NVC_SV_AUTO_MIN_GROUPS", 0.1),
+      .max_kernel = auto_env_num("NVC_SV_AUTO_MAX_KERNEL", 2.5),
+      .max_cut    = auto_env_num("NVC_SV_AUTO_MAX_CUT", 10.0),
+      .min_wide   = auto_env_num("NVC_SV_AUTO_MIN_WIDE", 32768),
+      .wide_per_proc = auto_env_num("NVC_SV_AUTO_WIDE_PER_PROC", 16),
+   };
+   return l;
+}
+
+static vlog_node_t block_body(tree_t b)
+{
+   if (tree_decls(b) == 0)
+      return NULL;
+
+   tree_t hier = tree_decl(b, 0);
+   if (tree_kind(hier) != T_HIER || tree_subkind(hier) != T_VERILOG)
+      return NULL;
+
+   return tree_vlog(tree_ref(hier));
+}
+
+static ident_t block_path(tree_t b)
+{
+   tree_t hier = tree_decl(b, 0);
+   return tree_ident(hier);
+}
+
+static bool block_is_shim(tree_t b)
+{
+   // Ports on the block: the Verilog side of a mixed-language boundary
+   return tree_ports(b) > 0;
+}
+
+static auto_body_t *body_info(vlog_node_t body)
+{
+   auto_body_t *info = hash_get(auto_infos, body);
+   if (info == NULL) {
+      info = xcalloc(sizeof(auto_body_t));
+      info->stmts = vlog_stmts(body);
+      hash_put(auto_infos, body, info);
+   }
+   return info;
+}
+
+typedef struct {
+   hset_t *decls;
+   bool    writes;
+} write_scan_t;
+
+static void write_scan_cb(vlog_node_t v, void *arg)
+{
+   write_scan_t *ws = arg;
+   switch (vlog_kind(v)) {
+   case V_NBASSIGN:
+   case V_BASSIGN:
+   case V_ASSIGN:
+   case V_OP_ASSIGN:
+   case V_FORCE:
+   case V_PREFIX:
+   case V_POSTFIX:
+      break;
+   default:
+      return;
+   }
+
+   vlog_node_t t = vlog_target(v);
+   while (vlog_kind(t) == V_BIT_SELECT || vlog_kind(t) == V_PART_SELECT
+          || vlog_kind(t) == V_MEMBER_REF)
+      t = vlog_value(t);
+
+   if (vlog_kind(t) == V_CONCAT) {
+      ws->writes = true;   // Rare: assume it writes a net
+      return;
+   }
+   else if (vlog_kind(t) == V_HIER_REF) {
+      ws->writes = true;
+      return;
+   }
+   else if (vlog_kind(t) != V_REF || !vlog_has_ref(t))
+      return;
+
+   vlog_node_t d = vlog_ref(t);
+   if (vlog_kind(d) == V_PORT_DECL || hset_contains(ws->decls, d))
+      ws->writes = true;
+}
+
+static bool proc_writes_nets(vlog_node_t stmt, hset_t *decls)
+{
+   // Whether the process assigns a net or variable of the module, as
+   // opposed to only reading them (reports, assertions)
+   write_scan_t ws = { .decls = decls };
+   vlog_visit(stmt, write_scan_cb, &ws);
+   return ws.writes;
+}
+
+static void body_analyse(vlog_node_t body, auto_body_t *info)
+{
+   if (info->analysed)
+      return;
+
+   info->analysed = true;
+   info->port_of = hash_new(16);
+
+   const int nports = vlog_ports(body);
+   for (int i = 0; i < nports; i++) {
+      vlog_node_t ref = vlog_port(body, i);
+      if (!vlog_has_ref(ref))
+         continue;
+
+      vlog_node_t p = vlog_ref(ref);
+      if (vlog_kind(p) == V_PORT_DECL && vlog_has_ref(p))
+         hash_put(info->port_of, vlog_ref(p), p);
+   }
+
+   if (vlog_flags(body) & VLOG_F_INTERFACE)
+      return;   // Runs in islands whatever the engine
+
+   vlog_island_plan_t *plan = vlog_island_analyze_flat(body, false);
+
+   info->procs = plan->n_total_procs;
+   info->eligible = plan->n_fused_procs;
+   info->initial = plan->proc_eject_counts[IPROC_EJ_INITIAL]
+      + plan->proc_eject_counts[IPROC_EJ_FINAL];
+   info->sva = plan->proc_eject_counts[IPROC_EJ_SVA];
+
+   // Kernel processes cost boundary traffic when they write nets the
+   // engine reads; concurrent assertions and processes that only report
+   // read values the engine publishes anyway
+   hset_t *decls = hset_new(64);
+   const int ndecls = vlog_decls(body);
+   for (int i = 0; i < ndecls; i++)
+      hset_insert(decls, vlog_decl(body, i));
+   for (uint32_t i = 0; i < plan->nejected_procs; i++) {
+      const island_ejected_proc_t *ep = &(plan->ejected_procs[i]);
+      switch (ep->reason) {
+      case IPROC_EJ_INITIAL:
+      case IPROC_EJ_FINAL:
+         break;
+      case IPROC_EJ_SVA:
+         info->quiet++;
+         break;
+      default:
+         if (proc_writes_nets(ep->stmt, decls))
+            info->kernel++;
+         else
+            info->quiet++;
+         break;
+      }
+   }
+   hset_free(decls);
+
+   for (uint32_t i = 0; i < plan->nislands; i++) {
+      const vlog_island_t *isl = plan->islands[i];
+      info->ff += isl->n_ff;
+      info->nodes += isl->total_nodes;
+
+      for (uint32_t j = 0; j < isl->nsigs; j++) {
+         const island_sig_t *s = &(isl->sigs[j]);
+         const uint64_t bits = (uint64_t)s->width * MAX(s->nelems, 1);
+         info->net_bits += bits;
+         if (s->width >= 256 && s->nelems <= 1)
+            info->wide_bits += s->width;
+         if (s->port != NULL)
+            info->port_bits += bits;
+      }
+
+      for (uint32_t j = 0; j < isl->ndomains; j++) {
+         const island_domain_t *d = &(isl->domains[j]);
+         if (d->clk_sig >= 0) {
+            const island_sig_t *s = &(isl->sigs[d->clk_sig]);
+            auto_edge_t e = { s->decl, s->port, d->clk_posedge };
+            APUSH(info->edges, e);
+         }
+         if (d->rst_sig >= 0) {
+            const island_sig_t *s = &(isl->sigs[d->rst_sig]);
+            auto_edge_t e = { s->decl, s->port, d->rst_posedge };
+            APUSH(info->edges, e);
+         }
+      }
+   }
+
+   vlog_island_plan_free(plan);
+}
+
+static vlog_node_t level_conn(auto_level_t *l, vlog_node_t port)
+{
+   // The declaration of the parent the port of this instance is connected
+   // to with a plain reference, or NULL
+   if (l->maps == NULL) {
+      l->maps = hash_new(16);
+      const int ndecls = tree_decls(l->block);
+      for (int i = 0; i < ndecls; i++) {
+         tree_t d = tree_decl(l->block, i);
+         if (tree_kind(d) != T_VERILOG)
+            continue;
+
+         vlog_node_t map = tree_vlog(d);
+         if (vlog_kind(map) != V_PORT_MAP || !vlog_has_ref(map)
+             || !vlog_has_value(map))
+            continue;
+
+         vlog_node_t value = vlog_value(map);
+         if (vlog_kind(value) == V_REF && vlog_has_ref(value))
+            hash_put(l->maps, vlog_ref(map), vlog_ref(value));
+      }
+   }
+
+   return hash_get(l->maps, port);
+}
+
+static bool level_declares(auto_level_t *l, vlog_node_t decl)
+{
+   if (l->decls == NULL) {
+      l->decls = hset_new(16);
+      const int ndecls = vlog_decls(l->body);
+      for (int i = 0; i < ndecls; i++)
+         hset_insert(l->decls, vlog_decl(l->body, i));
+   }
+
+   return hset_contains(l->decls, decl);
+}
+
+static uint64_t edge_key(level_list_t *stack, int level, auto_edge_t e)
+{
+   vlog_node_t net = e.decl, port = e.port;
+   while (port != NULL) {
+      vlog_node_t conn = level_conn(&(stack->items[level]), port);
+      if (conn == NULL)
+         break;
+
+      // The scope that declares CONN: a generate scope that declares it
+      // or else the enclosing module instance
+      int owner = -1;
+      for (int j = level - 1; j >= 0; j--) {
+         auto_level_t *l = &(stack->items[j]);
+         if (l->body == NULL)
+            break;
+         else if (!l->gen || level_declares(l, conn)) {
+            owner = j;
+            break;
+         }
+      }
+
+      if (owner < 0)
+         break;
+
+      level = owner;
+      if (vlog_kind(conn) == V_PORT_DECL) {
+         port = conn;
+         net = vlog_has_ref(conn) ? vlog_ref(conn) : conn;
+      }
+      else {
+         net = conn;
+         auto_body_t *info = stack->items[level].info;
+         port = (info != NULL && info->port_of != NULL)
+            ? hash_get(info->port_of, conn) : NULL;
+      }
+   }
+
+   uint64_t key = (uintptr_t)stack->items[level].block;
+   key *= UINT64_C(0x9e3779b97f4a7c15);
+   key ^= (uintptr_t)net;
+   key = (key << 1) | e.posedge;
+   return key;
+}
+
+static void unit_add_body(auto_unit_t *u, level_list_t *stack,
+                          vlog_node_t body, auto_body_t *info)
+{
+   APUSH(u->bodies, body);
+   u->insts++;
+
+   if (!u->analyse)
+      return;
+
+   body_analyse(body, info);
+
+   if (vlog_flags(body) & VLOG_F_INTERFACE) {
+      u->whole += info->stmts;
+      return;
+   }
+
+   u->procs    += info->procs;
+   u->eligible += info->eligible;
+   u->ff       += info->ff;
+   u->kernel   += info->kernel;
+   u->quiet    += info->quiet;
+   u->sva      += info->sva;
+   u->initial  += info->initial;
+   u->net_bits += info->net_bits;
+   u->nodes    += info->nodes;
+   u->wide_bits += info->wide_bits;
+
+   const int level = stack->count - 1;
+   for (unsigned i = 0; i < info->edges.count; i++) {
+      const uint64_t key = edge_key(stack, level, info->edges.items[i]);
+      if (ihash_get(u->groups, key) == NULL) {
+         ihash_put(u->groups, key, (void *)1);
+         u->ngroups++;
+      }
+   }
+}
+
+static bool decide_unit(level_list_t *stack, tree_t root, bool top_group);
+
+static uint32_t count_stmts(tree_t b, bool top_group, bool is_root)
+{
+   // Statements of the Verilog bodies the unit will analyse: an upper
+   // bound of their processes when generate scopes are counted too
+   vlog_node_t body = block_body(b);
+   if (body == NULL)
+      return 0;
+
+   const vlog_flags_t flags = vlog_flags(body);
+   if (top_group && !is_root
+       && !(flags & (VLOG_F_GEN_BODY | VLOG_F_INTERFACE)))
+      return 0;   // Another unit
+
+   uint32_t n = vlog_stmts(body);
+
+   const int nstmts = tree_stmts(b);
+   for (int i = 0; i < nstmts; i++) {
+      tree_t s = tree_stmt(b, i);
+      if (tree_kind(s) == T_BLOCK)
+         n += count_stmts(s, top_group, false);
+   }
+
+   return n;
+}
+
+static void find_roots(level_list_t *stack, tree_t b)
+{
+   // Verilog subtrees below a VHDL block
+   if (block_body(b) != NULL) {
+      decide_unit(stack, b, false);
+      return;
+   }
+
+   auto_level_t l = { .block = b };
+   APUSH(*stack, l);
+
+   const int nstmts = tree_stmts(b);
+   for (int i = 0; i < nstmts; i++) {
+      tree_t s = tree_stmt(b, i);
+      if (tree_kind(s) == T_BLOCK)
+         find_roots(stack, s);
+   }
+
+   ATRIM(*stack, stack->count - 1);
+}
+
+static void walk_unit(auto_unit_t *u, level_list_t *stack, tree_t b,
+                      bool is_root)
+{
+   vlog_node_t body = block_body(b);
+   if (body == NULL) {
+      find_roots(stack, b);
+      return;
+   }
+
+   // Interface instances of the top-level module belong to it: they run
+   // in islands whatever the engine
+   const bool gen = !!(vlog_flags(body) & VLOG_F_GEN_BODY);
+   if (u->top_group && !is_root && !gen
+       && !(vlog_flags(body) & VLOG_F_INTERFACE)) {
+      u->child_svsim |= decide_unit(stack, b, false);
+      return;
+   }
+
+   auto_body_t *info = body_info(body);
+
+   auto_level_t l = {
+      .block = b,
+      .body  = body,
+      .gen   = gen,
+      .info  = info,
+   };
+   APUSH(*stack, l);
+
+   if (!gen) {
+      if (block_is_shim(b)) {
+         // Mixed-language shims run in islands whatever the engine
+         u->insts++;
+         u->whole += info->stmts;
+      }
+      else
+         unit_add_body(u, stack, body, info);
+   }
+
+   const int nstmts = tree_stmts(b);
+   for (int i = 0; i < nstmts; i++) {
+      tree_t s = tree_stmt(b, i);
+      if (tree_kind(s) == T_BLOCK)
+         walk_unit(u, stack, s, false);
+   }
+
+   auto_level_t *top = &(stack->items[stack->count - 1]);
+   if (top->maps != NULL)
+      hash_free(top->maps);
+   if (top->decls != NULL)
+      hset_free(top->decls);
+   ATRIM(*stack, stack->count - 1);
+
+   if (is_root && u->analyse) {
+      // Bits of the root's ports, as the island analysis of its body
+      // sees them
+      u->port_bits = info->port_bits;
+   }
+}
+
+static bool decide_unit(level_list_t *stack, tree_t root, bool top_group)
+{
+   const auto_limits_t lim = auto_limits();
+
+   auto_unit_t u = {
+      .root      = root,
+      .top_group = top_group,
+      .groups    = ihash_new(64),
+   };
+
+   u.stmts = count_stmts(root, top_group, true);
+   u.analyse = u.stmts >= MIN(lim.min_procs, lim.min_ff) / 2;
+
+   walk_unit(&u, stack, root, true);
+
+   const uint64_t counted = u.procs - u.initial;
+   const double kernel_pct =
+      counted > 0 ? 100.0 * u.kernel / counted : 0.0;
+   const double group_ratio = u.ff > 0 ? (double)u.ngroups / u.ff : 0.0;
+   const double cut_pct =
+      u.net_bits > 0 ? 100.0 * u.port_bits / u.net_bits : 100.0;
+
+   LOCAL_TEXT_BUF reason = tb_new();
+   // Wide datapaths (many bits in vectors of 256 bits or more for each
+   // process, such as the state of a hash function): svsim evaluates the
+   // cones a change reaches rather than whole islands, which pays even
+   // with fewer processes and more kernel processes
+   const bool wide = u.wide_bits >= lim.min_wide
+      && u.wide_bits >= lim.wide_per_proc * MAX(u.eligible, 1);
+   const double max_kernel = wide ? 2 * lim.max_kernel : lim.max_kernel;
+
+   bool svsim = false;
+   if (!u.analyse)
+      tb_printf(reason, "small: %u statements", u.stmts);
+   else if (u.eligible < lim.min_procs && !wide
+            && (u.ff < lim.min_ff || group_ratio < lim.min_groups))
+      tb_printf(reason, "below %.0f processes and %.0f flip-flops with "
+                "%.2f clock groups each", lim.min_procs, lim.min_ff,
+                lim.min_groups);
+   else if (kernel_pct > max_kernel)
+      tb_printf(reason, "%.2f%% of the processes stay in the kernel "
+                "(limit %.2f%%)", kernel_pct, max_kernel);
+   else if (cut_pct > lim.max_cut)
+      tb_printf(reason, "the ports are %.2f%% of the net bits (limit "
+                "%.2f%%)", cut_pct, lim.max_cut);
+   else {
+      svsim = true;
+      tb_cat(reason, u.eligible >= lim.min_procs ? "size"
+             : wide ? "wide datapath" : "clock groups");
+   }
+
+   if (!svsim && u.child_svsim) {
+      svsim = true;
+      tb_rewind(reason);
+      tb_cat(reason, "a subtree below runs in svsim");
+   }
+
+   tb_printf(auto_log, "SVSIM-AUTO: %s (%s) -> %s: %s; instances=%u "
+             "procs=%"PRIu64" eligible=%"PRIu64" ff=%"PRIu64
+             " groups=%u (%.3f per ff) kernel=%"PRIu64" (%.2f%%) quiet=%"PRIu64
+             " (sva=%"PRIu64") whole_islands=%"PRIu64" cut=%"PRIu64"/%"PRIu64
+             " bits nodes=%"PRIu64" wide=%"PRIu64"\n",
+             istr(block_path(root)), istr(vlog_ident(block_body(root))),
+             svsim ? "svsim" : "islands", tb_get(reason), u.insts,
+             u.procs, u.eligible, u.ff, u.ngroups, group_ratio, u.kernel,
+             kernel_pct, u.quiet, u.sva, u.whole, u.port_bits, u.net_bits,
+             u.nodes, u.wide_bits);
+
+   for (unsigned i = 0; i < u.bodies.count; i++) {
+      auto_body_t *info = body_info(u.bodies.items[i]);
+      if (svsim)
+         info->svsim_insts++;
+      else
+         info->islands_insts++;
+   }
+
+   ACLEAR(u.bodies);
+   ihash_free(u.groups);
+
+   return svsim;
+}
+
+bool svsim_auto_decide(tree_t top, vlog_find_mod_fn_t find_mod, void *ctx)
+{
+   assert(tree_kind(top) == T_ELAB);
+
+   if (top == auto_top)
+      return svsim_auto_any();
+
+   svsim_auto_reset();
+
+   auto_top = top;
+   auto_bodies = hset_new(64);
+   auto_log = tb_new();
+   auto_reported = false;
+   auto_infos = hash_new(256);
+
+   vlog_island_set_find_mod(find_mod, ctx);
+
+   level_list_t stack = AINIT;
+   const int ntops = tree_stmts(top);
+   for (int i = 0; i < ntops; i++) {
+      tree_t b = tree_stmt(top, i);
+      if (tree_kind(b) != T_BLOCK)
+         continue;
+      else if (block_body(b) == NULL || block_is_shim(b))
+         find_roots(&stack, b);
+      else
+         decide_unit(&stack, b, true);
+      assert(stack.count == 0);
+   }
+   ACLEAR(stack);
+
+   vlog_island_set_find_mod(NULL, NULL);
+
+   unsigned nsvsim = 0, nsplit = 0;
+   hash_iter_t it = HASH_BEGIN;
+   const void *key;
+   void *value;
+   while (hash_iter(auto_infos, &it, &key, &value)) {
+      auto_body_t *info = value;
+      if (info->svsim_insts > 0 && info->svsim_insts >= info->islands_insts) {
+         hset_insert(auto_bodies, key);
+         nsvsim++;
+      }
+      if (info->svsim_insts > 0 && info->islands_insts > 0)
+         nsplit++;
+      if (info->port_of != NULL)
+         hash_free(info->port_of);
+      ACLEAR(info->edges);
+      free(info);
+   }
+   hash_free(auto_infos);
+   auto_infos = NULL;
+
+   if (nsplit > 0)
+      tb_printf(auto_log, "SVSIM-AUTO: %u module bodies have instances in "
+                "subtrees of both engines (each runs where most of its "
+                "instances are)\n", nsplit);
+
+   auto_selected = nsvsim > 0;
+   return auto_selected;
+}
+
+void svsim_auto_reset(void)
+{
+   if (auto_bodies != NULL)
+      hset_free(auto_bodies);
+   if (auto_log != NULL)
+      tb_free(auto_log);
+
+   auto_top = NULL;
+   auto_bodies = NULL;
+   auto_log = NULL;
+   auto_selected = false;
+   auto_reported = false;
+}
+
+bool svsim_auto_selects(vlog_node_t body)
+{
+   return auto_bodies != NULL && hset_contains(auto_bodies, body);
+}
+
+bool svsim_auto_any(void)
+{
+   return auto_top != NULL && auto_selected;
+}
+
+void svsim_auto_report(void)
+{
+   if (auto_log == NULL || auto_reported)
+      return;
+
+   auto_reported = true;
+
+   const char *env = getenv("NVC_SVSIM_STATS");
+   if ((env != NULL && *env != '\0' && atoi(env) > 0)
+       || opt_get_int(OPT_RT_STATS)) {
+      fputs(tb_get(auto_log), stdout);
+      fflush(stdout);
+   }
+}

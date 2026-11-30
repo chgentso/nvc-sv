@@ -2142,6 +2142,32 @@ void vlog_island_lower_lazy_gen(bool allow)
    lazy_gen_ok = allow;
 }
 
+// The design is lowered again in a new MIR context (--sv-engine=auto with
+// -e and -r in one command): the variants deferred in the old one are never
+// built and must be deferred again
+void vlog_island_lower_forget(void)
+{
+   SCOPED_LOCK(lazy_lock);
+
+   if (lazy_map == NULL)
+      return;
+
+   const void *key;
+   void *value;
+   for (hash_iter_t it = HASH_BEGIN;
+        hash_iter(lazy_map, &it, &key, &value); ) {
+      vlog_island_lazy_t *lz = value;
+      if (lz != NULL) {
+         vlog_island_ctx_release(lz->ctx);
+         free(lz);
+      }
+   }
+
+   hash_free(lazy_map);
+   lazy_map = NULL;
+   lazy_gen = false;
+}
+
 // The arena that holds the copies of generate block processes and signals
 // must stay: a deferred variant lowered later reads them
 bool vlog_island_lower_keep_arena(void)

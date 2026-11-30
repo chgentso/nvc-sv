@@ -1,5 +1,7 @@
 lib_libnvc_a_SOURCES += \
 	src/svsim/svsim.h \
+	src/svsim/svsim-auto.c \
+	src/svsim/svsim-auto.h \
 	src/svsim/svsim-census.c \
 	src/svsim/svsim-census.h \
 	src/svsim/svsim-census-rt.h \
