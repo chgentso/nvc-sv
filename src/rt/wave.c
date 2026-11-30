@@ -1651,7 +1651,11 @@ wave_dumper_t *wave_dumper_new(const char *file, const char *gtkw_file,
    fstWriterSetVersion(wd->fst_ctx, PACKAGE_STRING);
    fstWriterSetPackType(wd->fst_ctx, 0);
    fstWriterSetRepackOnClose(wd->fst_ctx, 1);
-   fstWriterSetParallelMode(wd->fst_ctx, 0);
+#if defined HAVE_PTHREAD && !defined __MINGW32__ && !defined __CYGWIN__
+   // Blocks of value changes are compressed on a thread of their own unless
+   // the file is read while the simulation runs
+   fstWriterSetParallelMode(wd->fst_ctx, flush_interval < 0.0);
+#endif
 
    if (gtkw_file != NULL) {
       wd->gtkw = xcalloc(sizeof(gtkw_writer_t));
