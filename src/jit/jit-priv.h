@@ -255,6 +255,10 @@ typedef enum {
    JIT_VEC_XOR1,
 } jit_vec_op_t;
 
+// ORed into the operation of MACRO_VEC4OP when the operands and the result
+// are two-state values (no unknown planes)
+#define JIT_VEC_F_TWO_STATE 0x100
+
 typedef uint32_t jit_label_t;
 #define JIT_LABEL_INVALID UINT32_MAX
 

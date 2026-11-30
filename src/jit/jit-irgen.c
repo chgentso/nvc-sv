@@ -5525,6 +5525,61 @@ static void irgen_binary_body(jit_irgen_t *g, mir_value_t n)
       return;
    }
 
+   if (size > 64
+       && (op == MIR_VEC_CASE_EQ || op == MIR_VEC_CASE_NEQ
+           || (!is_vec4 && (op == MIR_VEC_LOG_EQ || op == MIR_VEC_LOG_NEQ)))) {
+      // Equality of values wider than WIDE_INLINE_WORDS words: a loop
+      // over the words of both planes.  Two-state values have no unknown
+      // bits, so logical and case equality are the same.  The commit of
+      // a wide register or packed memory compares it with its next value
+      // in every flip-flop sample, which a call of __nvc_vec4op made
+      // several times slower
+      const int nbytes = ((size + 63) / 64) * 8;
+      const bool eq = op == MIR_VEC_CASE_EQ || op == MIR_VEC_LOG_EQ;
+      const bool bplanes = is_vec4
+         && !(bleft.kind == JIT_VALUE_INT64 && bleft.int64 == 0
+              && bright.kind == JIT_VALUE_INT64 && bright.int64 == 0);
+
+      jit_value_t acc = irgen_alloc_temp(g);
+      jit_value_t off = irgen_alloc_temp(g);
+      j_mov(g, acc, jit_value_from_int64(0));
+      j_mov(g, off, jit_value_from_int64(0));
+
+      irgen_label_t *l_loop = irgen_alloc_label(g);
+      irgen_bind_label(g, l_loop);
+
+      const unsigned temps = g->next_temp;
+      const jit_value_t ptrs[2][2] = {
+         { aleft, aright }, { bleft, bright }
+      };
+      for (int pl = 0; pl < (bplanes ? 2 : 1); pl++) {
+         jit_value_t w[2];
+         for (int s = 0; s < 2; s++) {
+            w[s] = irgen_alloc_temp(g);
+            if (ptrs[pl][s].kind == JIT_VALUE_INT64 && ptrs[pl][s].int64 == 0)
+               j_mov(g, w[s], jit_value_from_int64(0));
+            else {
+               jit_value_t addr = irgen_alloc_temp(g);
+               j_add(g, addr, ptrs[pl][s], off);
+               j_load(g, JIT_SZ_64, w[s], jit_addr_from_value(addr, 0));
+            }
+         }
+         j_xor(g, w[0], w[0], w[1]);
+         j_or(g, acc, acc, w[0]);
+      }
+      g->next_temp = temps;
+
+      j_add(g, off, off, jit_value_from_int64(8));
+      j_cmp(g, JIT_CC_LT, off, jit_value_from_int64(nbytes));
+      j_jump(g, JIT_CC_T, l_loop);
+
+      j_cmp(g, eq ? JIT_CC_EQ : JIT_CC_NE, acc, jit_value_from_int64(0));
+      j_cset(g, irgen_get_slot(g, n, 0));
+      if (is_vec4)
+         j_mov(g, irgen_get_slot(g, n, 1), jit_value_from_int64(0));
+      return;
+   }
+
    if (size > 64 && (size + 63) / 64 <= WIDE_INLINE_WORDS
        && (op == MIR_VEC_LT || op == MIR_VEC_LEQ || op == MIR_VEC_GT
            || op == MIR_VEC_GEQ || op == MIR_VEC_LOG_EQ
@@ -5767,6 +5822,12 @@ static void irgen_binary_body(jit_irgen_t *g, mir_value_t n)
       j_send(g, 1, bleft);
       j_send(g, 2, aright);
       j_send(g, 3, bright);
+
+      // A two-state result takes the value plane only: the runtime turns
+      // its unknown bits (division by zero, zero to a negative power)
+      // into 0
+      if (!is_vec4)
+         jop |= JIT_VEC_F_TWO_STATE;
 
       macro_vec4op(g, jop, size);
 

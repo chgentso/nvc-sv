@@ -72,6 +72,8 @@ of the named class B rules below.
 | `icarus` | Icarus Verilog (`iverilog -g2012`), SV cases; `--icarus auto` searches `PATH`, then `$OSS_CAD_SUITE/bin` |
 | `verilator` | Verilator `--binary --timing`, clean SV cases only, 1 in `--verilator-every` (default 3) by seed |
 | `svsim`, `svsim_arm0`, `svsim_2s0`, `svsim_2s1` | the SV engine (`--sv-engine=fast`, with `NVC_SVSIM_ARM=0` / `NVC_SVSIM_2S=0` / `NVC_SVSIM_2S=1`, the 2-state cone variants that are off by default); skipped while the build lacks the option; see "svsim configurations" |
+| `ref2s`, `default2s`, `svsim2s` | `--2state=all` (the whole design 2-state) with `--rtl-islands=off`, the islands and the SV engine; compare against `ref2s` (`HDLFUZZ_REF=ref2s`) |
+| `isl2s`, `svsimisl2s` | `--2state` (the RTL nets 2-state) with the islands and the SV engine; compare against `isl2s` (`HDLFUZZ_REF=isl2s`) |
 
 Default list: VHDL `ref default nospec nofast spec specA ghdl`; SV `ref
 default nospec nofast specA stress icarus verilator`.  A configuration is a
