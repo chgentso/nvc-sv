@@ -5516,22 +5516,30 @@ static void vlog_island_store_dynamic(vlog_gen_t *g, const vlog_select_t *lval,
    mir_type_t t_offset = mir_offset_type(mu);
    mir_type_t t_value = mir_get_type(mu, value);
 
-   mir_block_t full_bb = mir_add_block(mu);
-   mir_block_t part_bb = mir_add_block(mu);
    mir_block_t done_bb = mir_add_block(mu);
 
-   mir_value_t is_full = mir_build_cmp(mu, MIR_CMP_EQ, lval->count,
-                                       mir_const(mu, t_offset, lval->size));
-   mir_build_cond(mu, is_full, full_bb, part_bb);
+   // The full-width fast path can only run when the select fits within the
+   // target element; when whole_w > island_width (e.g. a parameterized
+   // part-select wider than a narrow instance), lval->count can never reach
+   // lval->size and emitting full_bb would pass part_w > island_width to
+   // mir_build_insert
+   const unsigned whole_w = mir_get_size(mu, lval->type);
+   if (whole_w <= lval->island_width) {
+      mir_block_t full_bb = mir_add_block(mu);
+      mir_block_t part_bb = mir_add_block(mu);
 
-   mir_set_cursor(mu, full_bb, MIR_APPEND);
-   mir_value_t whole = mir_build_extract(
-      mu, mir_vector_slice(mu, t_value, mir_get_size(mu, lval->type)),
-      value, pos);
-   vlog_island_store_part(g, lval, whole, stride);
-   mir_build_jump(mu, done_bb);
+      mir_value_t is_full = mir_build_cmp(mu, MIR_CMP_EQ, lval->count,
+                                          mir_const(mu, t_offset, lval->size));
+      mir_build_cond(mu, is_full, full_bb, part_bb);
 
-   mir_set_cursor(mu, part_bb, MIR_APPEND);
+      mir_set_cursor(mu, full_bb, MIR_APPEND);
+      mir_value_t whole = mir_build_extract(
+         mu, mir_vector_slice(mu, t_value, whole_w), value, pos);
+      vlog_island_store_part(g, lval, whole, stride);
+      mir_build_jump(mu, done_bb);
+
+      mir_set_cursor(mu, part_bb, MIR_APPEND);
+   }
    mir_value_t zero = mir_const(mu, t_offset, 0);
    mir_value_t one = mir_const(mu, t_offset, 1);
    mir_value_t j_var = mir_add_var(mu, t_offset, MIR_NULL_STAMP,
@@ -5590,35 +5598,40 @@ static void vlog_store_var_slice(vlog_gen_t *g, const vlog_select_t *lv,
       return;
    }
 
-   // A dynamic part-select may partially overlap the target vector
-   mir_block_t full_bb = mir_add_block(g->mu);
-   mir_block_t part_bb = mir_add_block(g->mu);
+   // A dynamic part-select may partially overlap the target vector; only
+   // emit the full-width fast path when the select fits in the target vector
    mir_block_t done_bb = mir_add_block(g->mu);
 
-   mir_value_t is_full = mir_build_cmp(g->mu, MIR_CMP_EQ, lv->count,
-                                       mir_const(g->mu, t_offset, lv->size));
-   mir_build_cond(g->mu, is_full, full_bb, part_bb);
+   mir_type_t t_target = mir_get_pointer(g->mu, mir_get_type(g->mu, lv->obj));
+   if (mir_get_size(g->mu, part_type) <= mir_get_size(g->mu, t_target)) {
+      mir_block_t full_bb = mir_add_block(g->mu);
+      mir_block_t part_bb = mir_add_block(g->mu);
 
-   mir_set_cursor(g->mu, full_bb, MIR_APPEND);
-   {
-      mir_value_t part = mir_build_extract(
-         g->mu, mir_vector_slice(g->mu, t_cast,
-                                 mir_get_size(g->mu, part_type)),
-         cast, pos);
-      mir_value_t cur = mir_build_load(g->mu, lv->obj);
-      mir_type_t t_cur = mir_get_type(g->mu, cur);
-      mir_type_t t_part = mir_get_type(g->mu, part);
-      if (mir_get_class(g->mu, t_cur) != mir_get_class(g->mu, t_part))
-         part = mir_build_cast(
-            g->mu, mir_vector_slice(g->mu, t_cur,
-                                    mir_get_size(g->mu, t_part)),
-            part);
-      mir_value_t ins = mir_build_insert(g->mu, part, cur, lv->dst_offset);
-      mir_build_store(g->mu, lv->obj, ins);
-      mir_build_jump(g->mu, done_bb);
+      mir_value_t is_full = mir_build_cmp(g->mu, MIR_CMP_EQ, lv->count,
+                                          mir_const(g->mu, t_offset, lv->size));
+      mir_build_cond(g->mu, is_full, full_bb, part_bb);
+
+      mir_set_cursor(g->mu, full_bb, MIR_APPEND);
+      {
+         mir_value_t part = mir_build_extract(
+            g->mu, mir_vector_slice(g->mu, t_cast,
+                                    mir_get_size(g->mu, part_type)),
+            cast, pos);
+         mir_value_t cur = mir_build_load(g->mu, lv->obj);
+         mir_type_t t_cur = mir_get_type(g->mu, cur);
+         mir_type_t t_part = mir_get_type(g->mu, part);
+         if (mir_get_class(g->mu, t_cur) != mir_get_class(g->mu, t_part))
+            part = mir_build_cast(
+               g->mu, mir_vector_slice(g->mu, t_cur,
+                                       mir_get_size(g->mu, t_part)),
+               part);
+         mir_value_t ins = mir_build_insert(g->mu, part, cur, lv->dst_offset);
+         mir_build_store(g->mu, lv->obj, ins);
+         mir_build_jump(g->mu, done_bb);
+      }
+
+      mir_set_cursor(g->mu, part_bb, MIR_APPEND);
    }
-
-   mir_set_cursor(g->mu, part_bb, MIR_APPEND);
    {
       mir_value_t zero = mir_const(g->mu, t_offset, 0);
       mir_value_t one = mir_const(g->mu, t_offset, 1);
