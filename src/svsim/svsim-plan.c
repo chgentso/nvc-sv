@@ -25,9 +25,11 @@
 #include "svsim/svsim-plan.h"
 #include "tree.h"
 #include "vlog/vlog-node.h"
+#include "vlog/vlog-number.h"
 #include "vlog/vlog-util.h"
 
 #include <assert.h>
+#include <ctype.h>
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
@@ -52,6 +54,7 @@ typedef enum {
    OBS_DEPOSIT,
    OBS_PROCEDURAL,
    OBS_DUMPVARS,
+   OBS_HDL_PATH,
    OBS_KERNEL,
    OBS_CHILD_PORT,
    OBS_OPTION,
@@ -74,6 +77,7 @@ static const char *obs_str[] = {
    [OBS_DEPOSIT]      = "$readmem or $deposit target",
    [OBS_PROCEDURAL]   = "read or written by procedural code",
    [OBS_DUMPVARS]     = "$dumpvars",
+   [OBS_HDL_PATH]     = "uvm_hdl_* path",
    [OBS_KERNEL]       = "read or written by a kernel process",
    [OBS_CHILD_PORT]   = "connected to a visible port",
    [OBS_OPTION]       = "access option",
@@ -103,6 +107,12 @@ typedef struct {
    char *suffix;            // Normalised name of the scope
    int   levels;            // 0 for every level below
 } dumpscope_t;
+
+typedef struct {
+   char          *path;     // Normalised path from the root
+   access_level_t level;
+   loc_t          loc;
+} hdl_path_t;
 
 // What svsim found for the nets of a body it runs (svsim_plan_set_kernel):
 // the nets of its cones, and those that kernel processes read or write
@@ -135,6 +145,7 @@ struct _svsim_plan {
    bool              dumpvars_seen;
    loc_t             dumpvars_loc;
    A(dumpscope_t)    dumpscopes;
+   A(hdl_path_t)     hdl_paths;
    bool              finalised;
 };
 
@@ -344,6 +355,65 @@ static void mark_dumpvars(mark_ctx_t *mc, vlog_node_t v)
    p->dumpvars_seen = true;
 }
 
+static void mark_hdl_path(mark_ctx_t *mc, vlog_node_t v)
+{
+   // A call of a UVM register backdoor routine (uvm_hdl_read and the
+   // others of the UVM DPI library) with a constant path reads, or
+   // writes, the signal it names; a path built at run time is checked
+   // when the call is made (hdl_check_access in vpi-model.c)
+
+   if (!vlog_has_ref(v) || vlog_params(v) == 0)
+      return;
+
+   vlog_node_t subr = vlog_ref(v);
+   switch (vlog_kind(subr)) {
+   case V_FUNC_DECL:
+   case V_TASK_DECL:
+      break;
+   default:
+      return;
+   }
+
+   if (!(vlog_flags(subr) & VLOG_F_DPI))
+      return;
+
+   const char *cname = istr(vlog_has_ident3(subr) ? vlog_ident3(subr)
+                            : vlog_ident(subr));
+   if (strncmp(cname, "uvm_hdl_", 8) != 0)
+      return;
+
+   vlog_node_t arg = vlog_param(v, 0);
+   if (vlog_kind(arg) != V_STRING)
+      return;
+
+   LOCAL_TEXT_BUF raw = tb_new();
+   number_t n = vlog_number(arg);
+   for (int i = number_width(n) / 8 - 1; i >= 0; i--) {
+      const uint8_t byte = number_byte(n, i);
+      if (byte != 0 && !isspace(byte))
+         tb_append(raw, byte);
+   }
+
+   const char *path = tb_get(raw);
+   if (strncmp(path, "$root.", 6) == 0)
+      path += 6;
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   access_normalise(path, tb);
+   if (tb_len(tb) == 0)
+      return;
+
+   const bool read = strcmp(cname, "uvm_hdl_read") == 0
+      || strcmp(cname, "uvm_hdl_check_path") == 0;
+
+   hdl_path_t hp = {
+      .path  = tb_claim(tb),
+      .level = read ? ACCESS_READ : ACCESS_RW,
+      .loc   = *vlog_loc(v),
+   };
+   APUSH(mc->plan->hdl_paths, hp);
+}
+
 static void mark_cb(vlog_node_t v, void *arg)
 {
    mark_ctx_t *mc = arg;
@@ -372,6 +442,10 @@ static void mark_cb(vlog_node_t v, void *arg)
    case V_BASSIGN:
    case V_NBASSIGN:
       mark_target(mc, vlog_target(v), OBS_HIER_WRITE);
+      break;
+   case V_USER_FCALL:
+   case V_USER_TCALL:
+      mark_hdl_path(mc, v);
       break;
    case V_SYS_TCALL:
       {
@@ -893,6 +967,54 @@ static void resolve_hrefs(svsim_plan_t *p)
    hset_free(targets);
 }
 
+static void resolve_hdl_paths(svsim_plan_t *p)
+{
+   // A constant uvm_hdl_* path names the signal in the instance with the
+   // longest path that is a prefix of it
+
+   for (int i = 0; i < p->hdl_paths.count; i++) {
+      const hdl_path_t *hp = &(p->hdl_paths.items[i]);
+
+      plan_block_t *best = NULL;
+      size_t best_len = 0;
+      for (int j = 0; j < p->blocks.count; j++) {
+         plan_block_t *pb = p->blocks.items[j];
+         const size_t len = strlen(pb->path);
+         if (len > best_len && strncmp(hp->path, pb->path, len) == 0
+             && hp->path[len] == '.') {
+            best = pb;
+            best_len = len;
+         }
+      }
+
+      if (best == NULL)
+         continue;
+
+      const char *name = hp->path + best_len + 1;
+      const size_t nlen = strcspn(name, ".[");
+
+      const int ndecls = vlog_decls(best->body);
+      for (int j = 0; j < ndecls; j++) {
+         vlog_node_t d = vlog_decl(best->body, j);
+         switch (vlog_kind(d)) {
+         case V_NET_DECL:
+         case V_VAR_DECL:
+         case V_PORT_DECL:
+            if (strlen(istr(vlog_ident(d))) == nlen
+                && strncasecmp(istr(vlog_ident(d)), name, nlen) == 0) {
+               if (best->marks == NULL)
+                  best->marks = hash_new(16);
+               mark_in(p, best->marks, d, hp->level, OBS_HDL_PATH,
+                       &(hp->loc));
+            }
+            break;
+         default:
+            break;
+         }
+      }
+   }
+}
+
 svsim_plan_t *svsim_plan_build(tree_t top)
 {
    assert(tree_kind(top) == T_ELAB);
@@ -912,6 +1034,7 @@ svsim_plan_t *svsim_plan_build(tree_t top)
       walk_block(p, tree_stmt(top, i), NULL, NULL, false, true);
 
    resolve_hrefs(p);
+   resolve_hdl_paths(p);
 
    return p;
 }
@@ -943,6 +1066,10 @@ void svsim_plan_free(svsim_plan_t *p)
    for (int i = 0; i < p->dumpscopes.count; i++)
       free(p->dumpscopes.items[i].suffix);
    ACLEAR(p->dumpscopes);
+
+   for (int i = 0; i < p->hdl_paths.count; i++)
+      free(p->hdl_paths.items[i].path);
+   ACLEAR(p->hdl_paths);
 
    const void *key;
    void *value;
