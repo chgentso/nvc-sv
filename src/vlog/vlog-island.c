@@ -5050,6 +5050,8 @@ static vlog_island_t *build_island(analyze_ctx_t *ctx, uint32_t island_id)
       dst->is_external = sm->is_external;
       dst->eject_reason = sm->eject_reason;
       dst->nwords = (sm->width + 63u) / 64u;
+      dst->rtl_only = sig_write[gs] && !sm->ext_written && !sm->is_input_port
+         && !sm->is_inout && sm->driver_count <= 1;
 
       if (sm->is_inout)
          dst->kind = ISIG_BOUNDARY_INOUT;
@@ -5364,6 +5366,45 @@ vlog_island_plan_t *vlog_island_analyze(vlog_node_t body, bool is_mixed)
 vlog_island_plan_t *vlog_island_analyze_flat(vlog_node_t body, bool is_mixed)
 {
    return island_analyze(body, is_mixed, true);
+}
+
+static hset_t *kernel_stmts;
+
+void vlog_island_note_kernel_stmt(const island_proc_t *ip)
+{
+   if (opt_get_int(OPT_TWO_STATE) != TWO_STATE_ISLANDS)
+      return;
+
+   if (kernel_stmts == NULL)
+      kernel_stmts = hset_new(64);
+
+   hset_insert(kernel_stmts, ip->stmt);
+   if (ip->orig_stmt != NULL)
+      hset_insert(kernel_stmts, ip->orig_stmt);
+}
+
+bool vlog_island_kernel_two_state(vlog_node_t stmt)
+{
+   return kernel_stmts != NULL && hset_contains(kernel_stmts, stmt);
+}
+
+hset_t *vlog_island_rtl_only_decls(vlog_node_t body, bool is_mixed)
+{
+   vlog_island_plan_t *plan = vlog_island_analyze_flat(body, is_mixed);
+   hset_t *set = hset_new(64);
+
+   for (uint32_t i = 0; i < plan->nislands; i++) {
+      const vlog_island_t *isl = plan->islands[i];
+      for (uint32_t j = 0; j < isl->nsigs; j++) {
+         const island_sig_t *s = &(isl->sigs[j]);
+         if (s->rtl_only && s->gen_path == NULL && s->decl != NULL
+             && vlog_kind(s->decl) == V_VAR_DECL)
+            hset_insert(set, s->decl);
+      }
+   }
+
+   vlog_island_plan_free(plan);
+   return set;
 }
 
 void vlog_island_plan_free(vlog_island_plan_t *plan)

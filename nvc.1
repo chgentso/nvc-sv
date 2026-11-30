@@ -847,6 +847,25 @@ $ nvc -e --no-save tb -r
 .It Fl O0 , Fl O1 , Fl O2 , Fl O3
 Set LLVM optimisation level.  Default is
 .Fl O2 .
+.\" --2state
+.It Fl \-2state Ns Op = Ns Cm off Ns | Ns Cm islands Ns | Ns Cm all
+Simulates SystemVerilog with two-state values: unknown bits are 0 and
+division by zero gives 0.  With
+.Cm islands
+(the default for the bare option) the variables which only RTL
+processes write start at 0, and every signal read by a process that is
+compiled into an RTL island or run by the SV engine is two-state, whichever
+engine runs the design and also for the processes the engine leaves to the
+kernel.  Signals driven from testbench code stay four-state in the kernel.
+With
+.Cm all
+the whole design is two-state.  This is a speed mode that gives up the
+four-state semantics of the language: an operation on an unknown value
+gives a two-state result, so an intermediate value (for example the
+complement of a division by zero, which is all ones) differs from the unknown
+value of four-state simulation that is converted when it is stored.  The
+default is
+.Cm off .
 .\" --sv-engine
 .It Fl \-sv-engine= Ns Bo Cm islands Ns | Ns Cm fast Ns | Ns Cm auto Bc
 The engine that runs the synthesisable part of the SystemVerilog code.

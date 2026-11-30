@@ -2383,6 +2383,11 @@ static void svsim_takeover(vlog_svsim_ctx_t *ctx, const svsim_desc_t *d)
          hset_insert(ctx->owned_stmts, isl->procs[sc->members.items[j]].stmt);
    }
 
+   for (uint32_t i = 0; i < isl->nprocs; i++) {
+      if (m->proc_cone[i] == SVSIM_NONE)
+         vlog_island_note_kernel_stmt(&(isl->procs[i]));
+   }
+
    ctx->takeover = true;
 }
 

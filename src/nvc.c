@@ -3248,7 +3248,10 @@ static void usage(void)
              "choose one of them for each top-level Verilog subtree "
              "(default auto; override with NVC_SV_ENGINE)" },
            { "--2state[={off,islands,all}]",
-             "Enable 2-state SystemVerilog simulation (default off)" },
+             "2-state SystemVerilog simulation (default off): islands makes "
+             "the nets of the RTL islands and the SV engine 2-state, all "
+             "the whole design (a speed mode: operations on unknown values "
+             "may give other intermediate results than four-state)" },
            { "--island-spec, --no-island-spec",
              "Enable/disable speculative two-state variants of RTL islands "
              "(default on; override with NVC_ISLAND_SPEC=0)" },
