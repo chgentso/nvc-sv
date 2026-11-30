@@ -5358,6 +5358,8 @@ void vlog_island_plan_free(vlog_island_plan_t *plan)
          free(isl->procs[j].wranges);
          free(isl->procs[j].rranges);
          free(isl->procs[j].arm_mask);
+         free(isl->procs[j].arm_lo);
+         free(isl->procs[j].arm_hi);
          free(isl->procs[j].guard_sig);
          free(isl->procs[j].guard_snap);
          free(isl->procs[j].guard_plane);

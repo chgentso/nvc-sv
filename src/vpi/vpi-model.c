@@ -1075,6 +1075,12 @@ static bool vpi_is_packed_type(vlog_node_t dtype)
    }
 }
 
+static inline bool vpi_is_two_state(vlog_node_t type)
+{
+   return opt_get_int(OPT_TWO_STATE) == TWO_STATE_ALL
+      || vlog_is_two_state(type);
+}
+
 static storage_t vpi_storage(c_abstractScope *scope, PLI_INT32 type,
                              vlog_node_t dtype, bool is_net)
 {
@@ -1103,7 +1109,7 @@ static storage_t vpi_storage(c_abstractScope *scope, PLI_INT32 type,
          return STORE_NONE;
       else if (!in_package)
          return STORE_SIGNAL;
-      else if (vlog_is_two_state(dtype))
+      else if (vpi_is_two_state(dtype))
          return STORE_VEC2;
       else
          return STORE_VEC4;
@@ -2390,7 +2396,7 @@ static storage_t vpi_mem_layout(vlog_node_t type, unsigned *size)
          *size = 0;
          return STORE_NONE;
       }
-      else if (vlog_is_two_state(type)) {
+      else if (vpi_is_two_state(type)) {
          *size = sizeof(uint64_t);
          return STORE_FVEC2;
       }
@@ -5041,7 +5047,7 @@ static bool vpi_put_decl(c_abstractDecl *d, p_vpi_value value_p,
          if (!unpack_value(value_p, unpacked, d->size, &(d->object.loc)))
             return false;
 
-         if (!d->is_net && d->dtype != NULL && vlog_is_two_state(d->dtype)) {
+         if (!d->is_net && d->dtype != NULL && vpi_is_two_state(d->dtype)) {
             // An unknown bit becomes zero in a two-state variable (6.3.2.1)
             for (int i = 0; i < d->size; i++)
                unpacked[i] = unpacked[i] == 1;
@@ -9508,7 +9514,7 @@ vpi_mem_bulk_t *vpi_mem_bulk_open(vpiHandle mem, int64_t *low, int64_t *high,
 
       vpi_mem_bulk_t *b = xcalloc(sizeof(vpi_mem_bulk_t));
       b->is_signal   = true;
-      b->two_state   = !arr->decl.is_net && vlog_is_two_state(arr->decl.dtype);
+      b->two_state   = !arr->decl.is_net && vpi_is_two_state(arr->decl.dtype);
       b->left        = left;
       b->right       = right;
       b->count       = arr->count;

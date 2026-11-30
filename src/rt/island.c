@@ -361,9 +361,13 @@ struct _rt_island_mgr {
    A(struct _island_clk_group *) clk_groups;
    bool                    clk_elide_pending;
    uint64_t                clk_elide_tried;
+   uint32_t                n_taps;        // Clock copy outputs with a tap
+   uint32_t                n_taps_made;   // Taps ever set up
    A(rt_island_t *)        islands;
    A(rt_island_t *)        dirty_q;
    A(rt_island_t *)        defer_dirty_q;
+   A(rt_island_sig_t *)    defer_in_q;     // SV inputs deposited by blocking
+                                           // assignments, seen next delta
    A(rt_island_t *)        defer_direct_q;
    A(island_defer_put_t)   defer_put_q;
    A(rt_island_domain_t *) ff_sample_q;
@@ -1538,6 +1542,20 @@ static void island_add_comb_flush_sig(rt_island_t *isl,
       island_add_obs_sig(isl, s->sig_idx);
 }
 
+static void island_input_dirty(rt_island_t *isl, const rt_island_sig_t *s)
+{
+   island_mark_in_dirty(isl, s->in_idx);
+   isl->has_dirty_inputs = true;
+   if (isl->cluster != NULL) {
+      rt_super_island_t *cl = isl->cluster;
+      cl->has_dirty_inputs = true;
+      if (!isl->in_cl_dirty_in) {
+         isl->in_cl_dirty_in = true;
+         cl->dirty_in_list[cl->n_dirty_in++] = isl;
+      }
+   }
+}
+
 void rt_island_input_watch_inline(rt_model_t *m, void *user, bool defer_comb)
 {
    rt_island_sig_t *s = user;
@@ -1552,16 +1570,23 @@ void rt_island_input_watch_inline(rt_model_t *m, void *user, bool defer_comb)
       // islands the value was already x (island_layout_arm)
       *(uint64_t *)(isl->state + s->a_off - 8) = 1;
    }
-   island_mark_in_dirty(isl, s->in_idx);
-   isl->has_dirty_inputs = true;
-   if (isl->cluster != NULL) {
-      rt_super_island_t *cl = isl->cluster;
-      cl->has_dirty_inputs = true;
-      if (!isl->in_cl_dirty_in) {
-         isl->in_cl_dirty_in = true;
-         cl->dirty_in_list[cl->n_dirty_in++] = isl;
+   if (unlikely(defer_comb) && !isl->is_vhdl && isl->ndomains != 0) {
+      // A blocking assignment of a process outside the island, in the
+      // process phase of this delta cycle: the flip-flops sampled at the
+      // end of it see the old value, as the processes they replace do
+      // (the nets, continuous assignments and ports behind the input
+      // update in the next delta cycle).  An island without flip-flops
+      // only reads its inputs when its combinational code runs, which is
+      // deferred below
+      if (!s->in_defer_in) {
+         s->in_defer_in = true;
+         APUSH(isl->mgr->defer_in_q, s);
       }
+      if (s->flags & RT_ISIG_COMB_READ)
+         rt_island_request_delta(m);
+      return;
    }
+   island_input_dirty(isl, s);
    if (s->flags & RT_ISIG_COMB_READ) {
       if (unlikely(defer_comb)) {
          if (!isl->in_defer_dirty) {
@@ -1576,6 +1601,8 @@ void rt_island_input_watch_inline(rt_model_t *m, void *user, bool defer_comb)
 }
 
 static void island_apply_direct_outs(rt_island_t *isl);
+static inline void island_sync_in_desc(rt_island_t *isl,
+                                       const rt_island_in_desc_t *d, bool act);
 static void island_apply_deferred_puts(rt_island_mgr_t *mgr);
 static void island_spec_tick(rt_island_mgr_t *mgr);
 static void island_spec_reset(rt_island_mgr_t *mgr);
@@ -1611,6 +1638,25 @@ void rt_island_promote_deferred(rt_island_mgr_t *mgr)
          island_apply_direct_outs(isl);
       }
       mgr->defer_direct_q.count = 0;
+   }
+
+   if (unlikely(mgr->defer_in_q.count > 0)) {
+      // Inputs of SV islands deposited by blocking assignments in the
+      // previous delta cycle
+      const unsigned ni = mgr->defer_in_q.count;
+      for (unsigned i = 0; i < ni; i++) {
+         rt_island_sig_t *s = mgr->defer_in_q.items[i];
+         s->in_defer_in = false;
+         rt_island_t *isl = s->isl;
+         // The value now, before the processes of this delta cycle run
+         if (likely(isl->in_descs != NULL))
+            island_sync_in_desc(isl, &(isl->in_descs[s->in_idx]), isl->act_on);
+         else
+            island_input_dirty(isl, s);
+         if (s->flags & RT_ISIG_COMB_READ)
+            island_mark_dirty(s->isl);
+      }
+      mgr->defer_in_q.count = 0;
    }
 
    if (likely(mgr->defer_dirty_q.count == 0))
@@ -2119,6 +2165,7 @@ void rt_island_mgr_free(rt_island_mgr_t *mgr)
    ACLEAR(mgr->islands);
    ACLEAR(mgr->dirty_q);
    ACLEAR(mgr->defer_dirty_q);
+   ACLEAR(mgr->defer_in_q);
    ACLEAR(mgr->defer_direct_q);
    for (unsigned i = 0; i < mgr->defer_put_q.count; i++)
       free(mgr->defer_put_q.items[i].buf);
@@ -3666,8 +3713,9 @@ static void island_spec_whole_read(rt_island_t *isl, rt_island_sig_t *s);
 static void island_clk_fanout(rt_model_t *m, rt_island_t *isl,
                               const rt_island_sig_t *s);
 
-static void island_sync_out_sig(rt_model_t *m, rt_island_t *isl,
-                                rt_island_sig_t *s)
+__attribute__((noinline))
+static void island_sync_out_sig_slow(rt_model_t *m, rt_island_t *isl,
+                                     rt_island_sig_t *s)
 {
    if (unlikely(s->flags & RT_ISIG_CLK_FANOUT))
       island_clk_fanout(m, isl, s);
@@ -3895,6 +3943,32 @@ static void island_sync_out_sig(rt_model_t *m, rt_island_t *isl,
       deposit_signal(m, sig, out_bytes, s->sig_offset, total);
 
    free(heap_buf);
+}
+
+// Most calls find the value of a one word output unchanged: that case is
+// decided here without the frame of the full function (the same memo test
+// as the start of island_sync_out_sig_slow)
+static inline void island_sync_out_sig(rt_model_t *m, rt_island_t *isl,
+                                       rt_island_sig_t *s)
+{
+   const uint32_t memo_mask = RT_ISIG_CLK_FANOUT | RT_ISIG_SPEC_ROWS
+      | RT_ISIG_STD_LOGIC9 | RT_ISIG_LAST_OUT_VALID | RT_ISIG_SOLE_OWNER;
+   if (likely((s->flags & memo_mask)
+              == (RT_ISIG_LAST_OUT_VALID | RT_ISIG_SOLE_OWNER))
+       && s->nelems == 1 && s->nwords == 1 && isl->mgr->fast
+       && !isl->has_forces && s->ext_write_watch == NULL) {
+      const uint64_t top_mask = island_top_mask(s->width);
+      const uint64_t *src_a = (const uint64_t *)(isl->state + s->a_off);
+      const uint64_t a0 = src_a[0] & top_mask;
+      const uint64_t b0 = (s->flags & RT_ISIG_TWO_STATE)
+         ? 0u : (((const uint64_t *)(isl->state + s->b_off))[0] & top_mask);
+      if (s->last_out_a == a0 && s->last_out_b == b0) {
+         WSTAT_COUNT(s, 2);
+         return;
+      }
+   }
+
+   island_sync_out_sig_slow(m, isl, s);
 }
 
 static void island_sync_out_slice(rt_model_t *m, rt_island_t *isl,
@@ -7851,6 +7925,8 @@ typedef struct {
    rt_island_sig_t *so;
    uint64_t        *si_a, *si_b;   // b NULL for two-state
    uint64_t        *so_a, *so_b;
+   rt_tap_fn_t      tap_fn;         // Waveform tap of a pruned output
+   void            *tap_user;
 } island_clk_member_t;
 
 typedef struct _island_clk_group {
@@ -8393,6 +8469,69 @@ static bool island_clk_member_same(island_clk_group_t *g,
       && (*island_sig_word(mb->isl, so, true) & 1u) == b;
 }
 
+// A tap watch (watch_set_tap) of a single bit signal is the only observer
+// of the signal's nexuses: the output can stay pruned, with the island
+// delivering each change to the tap
+static void island_unprune_sig(rt_island_mgr_t *mgr, rt_island_sig_t *s);
+
+// Something else needs the kernel signal of a tapped output
+static void island_untap_sig(rt_island_mgr_t *mgr, const rt_island_sig_t *s)
+{
+   for (unsigned i = 0; i < mgr->clk_groups.count; i++) {
+      island_clk_group_t *g = mgr->clk_groups.items[i];
+      for (unsigned k = 0; k < g->kept.count; k++) {
+         island_clk_member_t *mb = &(g->kept.items[k]);
+         if (mb->tap_fn != NULL && mb->so == s) {
+            mb->tap_fn = NULL;
+            mgr->n_taps--;
+         }
+      }
+   }
+}
+
+static bool island_sole_tap(const rt_island_sig_t *so, rt_tap_fn_t *fn,
+                            void **user)
+{
+   rt_signal_t *sig = so->sig;
+   if (so->width != 1 || so->nelems != 1 || so->sig_offset != 0
+       || signal_width(sig) != 1 || opt_get_int(OPT_SIM_THREADS) > 1)
+      return false;
+
+   rt_watch_t *tap = NULL;
+   const rt_nexus_t *nx = &(sig->nexus);
+   for (uint32_t ni = 0; ni < sig->n_nexus; ni++, nx = nx->chain) {
+      if (nx->outputs != NULL || (nx->flags & NET_F_FORCED))
+         return false;
+      else if (nx->pending == NULL)
+         continue;
+      else if (pointer_tag(nx->pending) == 1) {
+         rt_wakeable_t *w = untag_pointer(nx->pending, rt_wakeable_t);
+         if (w->kind != W_WATCH || tap != NULL)
+            return false;
+         tap = container_of(w, rt_watch_t, wakeable);
+      }
+      else {
+         const rt_pending_t *p = untag_pointer(nx->pending, rt_pending_t);
+         for (unsigned i = 0; i < p->count; i++) {
+            rt_wakeable_t *w = p->wake[i];
+            if (w == NULL)
+               continue;
+            else if (w->kind != W_WATCH || tap != NULL)
+               return false;
+            tap = container_of(w, rt_watch_t, wakeable);
+         }
+      }
+   }
+
+   const rt_watch_t *tw;
+   if (tap == NULL || tap->next_slot != 1 || tap->signals[0] != sig
+       || tap->wakeable.zombie
+       || !model_get_tap(so->isl->model, sig, &tw, fn, user) || tw != tap)
+      return false;
+
+   return true;
+}
+
 static void island_activate_clk_elide(rt_island_mgr_t *mgr)
 {
    // Tried once per time step: a member waits for a quiet delta cycle
@@ -8449,6 +8588,12 @@ static void island_activate_clk_elide(rt_island_mgr_t *mgr)
                so->flags &= ~(RT_ISIG_OBSERVED | RT_ISIG_LAST_OUT_VALID);
                so->flags |= RT_ISIG_PRUNED;
             }
+            else if (island_sole_tap(so, &mb->tap_fn, &mb->tap_user)) {
+               so->flags &= ~(RT_ISIG_OBSERVED | RT_ISIG_LAST_OUT_VALID);
+               so->flags |= RT_ISIG_PRUNED;
+               mgr->n_taps++;
+               mgr->n_taps_made++;
+            }
          }
          const bool two = !!(so->flags & RT_ISIG_TWO_STATE);
          mb->so   = so;
@@ -8496,7 +8641,9 @@ static void island_clk_fanout(rt_model_t *m, rt_island_t *isl,
          if (b != 0 && (mb->isl->spec_sv & RT_ISLAND_SPEC_SV_A))
             island_spec_sv_unclean_in(mb->isl);
       }
-      if (!(mb->so->flags & RT_ISIG_PRUNED))
+      if (mb->tap_fn != NULL)
+         (*mb->tap_fn)(mb->tap_user, (unsigned)(a | (b << 1)));
+      else if (!(mb->so->flags & RT_ISIG_PRUNED))
          island_sync_out_sig(m, mb->isl, mb->so);
    }
 }
@@ -8519,6 +8666,12 @@ static void island_clk_unelide(rt_island_mgr_t *mgr, island_clk_group_t *g)
    rt_model_t *m = mgr->model;
    for (unsigned k = 0; k < g->kept.count; k++) {
       island_clk_member_t *mb = &(g->kept.items[k]);
+      if (mb->tap_fn != NULL) {
+         // The tap watch is woken by the kernel signal again
+         mb->tap_fn = NULL;
+         mgr->n_taps--;
+         island_unprune_sig(mgr, mb->so);
+      }
       rt_island_sig_t *si = &(mb->isl->sigs[mb->src]);
       assert(si->watch == NULL);
       si->watch = watch_new(m, island_input_watch_cb, si, WATCH_EVENT, 1);
@@ -8580,9 +8733,10 @@ static void island_clk_copy_free(rt_island_mgr_t *mgr)
             n_pruned += !!(mb->isl->sigs[mb->dst].flags & RT_ISIG_PRUNED);
          }
       }
-      fprintf(stderr, "ISLAND_CLK_COPY: kept=%u pruned=%u broken=%u\n",
-              n_kept, n_pruned, n_broken);
+      fprintf(stderr, "ISLAND_CLK_COPY: kept=%u pruned=%u broken=%u "
+              "taps=%u\n", n_kept, n_pruned, n_broken, mgr->n_taps_made);
    }
+   mgr->n_taps = 0;
    for (unsigned i = 0; i < mgr->clk_groups.count; i++) {
       ACLEAR(mgr->clk_groups.items[i]->sds);
       ACLEAR(mgr->clk_groups.items[i]->members);
@@ -9568,6 +9722,9 @@ void rt_island_reset_all(rt_island_mgr_t *mgr)
    mgr->late_pending = false;
    mgr->dirty_q.count = 0;
    mgr->defer_dirty_q.count = 0;
+   for (unsigned i = 0; i < mgr->defer_in_q.count; i++)
+      mgr->defer_in_q.items[i]->in_defer_in = false;
+   mgr->defer_in_q.count = 0;
    mgr->defer_direct_q.count = 0;
    for (unsigned i = 0; i < mgr->defer_put_q.count; i++)
       free(mgr->defer_put_q.items[i].buf);
@@ -11562,7 +11719,8 @@ static bool island_sample_domain(jit_t *jit, rt_island_domain_t *dom,
       // from rt_signal_t before sampling SV flip-flops.
       for (uint32_t j = 0; j < isl->n_in_sigs; j++) {
          const rt_island_sig_t *s = &(isl->sigs[isl->in_sigs[j]]);
-         if (!(s->flags & RT_ISIG_DIRECT_LINK) && s->sig != NULL)
+         if (!(s->flags & RT_ISIG_DIRECT_LINK) && s->sig != NULL
+             && !s->in_defer_in)
             island_sync_in_sig(isl, s);
       }
       island_clear_in_dirty(isl);
@@ -13497,6 +13655,8 @@ static void island_unprune_sig(rt_island_mgr_t *mgr, rt_island_sig_t *s)
 {
    if (!(s->flags & RT_ISIG_PRUNED))
       return;
+   if (unlikely(mgr->n_taps > 0))
+      island_untap_sig(mgr, s);
    island_mem_unrelease(mgr, s->sig);
    s->flags &= ~(RT_ISIG_PRUNED | RT_ISIG_LAST_OUT_VALID);
    s->flags |= RT_ISIG_OBSERVED;

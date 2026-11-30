@@ -48,6 +48,13 @@
 #include "lz4.h"
 #include <errno.h>
 
+/* Local: the writer can flush a block on a thread of its own, see
+   fstWriterSetParallelMode.  Not with the snapshots of fstWriterSnapshot */
+#if defined HAVE_PTHREAD && !defined __MINGW32__ && !defined __CYGWIN__
+#define HAVE_LIBPTHREAD 1
+#define FST_WRITER_PARALLEL 1
+#endif
+
 #ifndef HAVE_LIBPTHREAD
 #undef FST_WRITER_PARALLEL
 #endif

@@ -1857,11 +1857,19 @@ static vlog_select_t vlog_lower_param_value(vlog_gen_t *g, vlog_node_t decl)
       return result;
    }
 
-   mir_value_t cast = vlog_lower_cast(g, ti->type, value);
+   mir_type_t target = ti->type;
+   if (g->two_state && mir_is_vector(g->mu, value)
+       && mir_get_class(g->mu, mir_get_type(g->mu, value)) == MIR_TYPE_VEC4
+       && mir_is_vector_type(g->mu, target)
+       && mir_get_class(g->mu, target) == MIR_TYPE_VEC2
+       && !vlog_is_two_state(dt))
+      target = mir_vec4_type(g->mu, ti->size, mir_get_signed(g->mu, target));
+
+   mir_value_t cast = vlog_lower_cast(g, target, value);
 
    vlog_select_t result = {
       .obj        = cast,
-      .type       = ti->type,
+      .type       = target,
       .dst_offset = zero,
       .count      = mir_const(g->mu, t_offset, ti->size),
       .src_offset = zero,
@@ -7027,20 +7035,13 @@ static mir_value_t vlog_wildcard_bits(vlog_gen_t *g, mir_value_t value,
    return bits;
 }
 
-static mir_value_t vlog_lower_wildcard_eq(vlog_gen_t *g, vlog_node_t v)
+static mir_value_t vlog_lower_wildcard_eq_vals(vlog_gen_t *g, mir_value_t l,
+                                               mir_value_t r, unsigned width,
+                                               bool ne)
 {
    // The result is one if every bit which is not x or z in the right operand
    // matches the left, zero if one differs and x if the left has an x or z
    // in a bit which must match
-
-   vlog_node_t lexpr = vlog_left(v), rexpr = vlog_right(v);
-   const unsigned width = MAX(vlog_width(lexpr), vlog_width(rexpr));
-   mir_type_t type = mir_vec4_type(g->mu, width, false);
-
-   mir_value_t l = vlog_lower_cast(g, type, vlog_lower_with_context(
-                                      g, lexpr, type));
-   mir_value_t r = vlog_lower_cast(g, type, vlog_lower_with_context(
-                                      g, rexpr, type));
 
    mir_type_t t_offset = mir_offset_type(g->mu);
    mir_value_t args[] = {
@@ -7052,8 +7053,6 @@ static mir_value_t vlog_lower_wildcard_eq(vlog_gen_t *g, vlog_node_t v)
                                      t_offset, MIR_NULL_STAMP, args, 3);
    mir_build_consume(g->mu, res);
 
-   const bool ne = vlog_subkind(v) == V_BINARY_WILD_NEQ;
-
    mir_type_t t_bit = mir_vec4_type(g->mu, 1, false);
    mir_value_t zero = mir_const(g->mu, t_offset, 0);
    mir_value_t one = mir_const(g->mu, t_offset, 1);
@@ -7061,12 +7060,30 @@ static mir_value_t vlog_lower_wildcard_eq(vlog_gen_t *g, vlog_node_t v)
    mir_value_t no = mir_const_vec(g->mu, t_bit, ne, 0);
    mir_value_t unknown = mir_const_vec(g->mu, t_bit, 1, 1);
 
-   mir_value_t sel = mir_build_select(
+   return mir_build_select(
       g->mu, t_bit, mir_build_cmp(g->mu, MIR_CMP_EQ, res, one), yes,
       mir_build_select(g->mu, t_bit,
                        mir_build_cmp(g->mu, MIR_CMP_EQ, res, zero), no,
                        unknown));
-   return sel;
+}
+
+static mir_value_t vlog_lower_wildcard_eq(vlog_gen_t *g, vlog_node_t v)
+{
+   vlog_node_t lexpr = vlog_left(v), rexpr = vlog_right(v);
+   const unsigned width = MAX(vlog_width(lexpr), vlog_width(rexpr));
+   mir_type_t type = mir_vec4_type(g->mu, width, false);
+
+   const bool saved_pxz = g->preserve_xz;
+   if (g->two_state)
+      g->preserve_xz = true;
+   mir_value_t l = vlog_lower_cast(g, type, vlog_lower_with_context(
+                                      g, lexpr, type));
+   mir_value_t r = vlog_lower_cast(g, type, vlog_lower_with_context(
+                                      g, rexpr, type));
+   g->preserve_xz = saved_pxz;
+
+   const bool ne = vlog_subkind(v) == V_BINARY_WILD_NEQ;
+   return vlog_lower_wildcard_eq_vals(g, l, r, width, ne);
 }
 
 static bool vlog_is_iface_value(vlog_node_t v)
@@ -35031,8 +35048,9 @@ static mir_value_t vlog_inside_match(vlog_gen_t *g, vlog_node_t item,
       mir_set_cursor(g->mu, body_bb, MIR_APPEND);
       mir_value_t elem = mir_build_load(
          g->mu, mir_build_array_ref(g->mu, data, i));
-      mir_value_t cmp = mir_build_binary(
-         g->mu, MIR_VEC_LOG_EQ, t_vec, value, vlog_lower_cast(g, t_vec, elem));
+      mir_value_t cmp = vlog_lower_wildcard_eq_vals(
+         g, value, vlog_lower_cast(g, t_vec, elem),
+         mir_get_size(g->mu, t_vec), false);
       mir_build_store(g->mu, acc, mir_build_binary(
                          g->mu, MIR_VEC_BIT_OR, t_bit,
                          mir_build_load(g->mu, acc), cmp));
@@ -35061,19 +35079,16 @@ static mir_value_t vlog_inside_match(vlog_gen_t *g, vlog_node_t item,
       for (unsigned i = 0; i * fsize < total; i++) {
          mir_value_t part = mir_build_extract(
             g->mu, t_part, flat, mir_const(g->mu, t_offset, i * fsize));
-         mir_value_t cmp = mir_build_binary(
-            g->mu, MIR_VEC_LOG_EQ, t_vec, value, vlog_lower_cast(g, t_vec, part));
+         mir_value_t cmp = vlog_lower_wildcard_eq_vals(
+            g, value, vlog_lower_cast(g, t_vec, part),
+            mir_get_size(g->mu, t_vec), false);
          acc = mir_build_binary(g->mu, MIR_VEC_BIT_OR, t_bit, acc, cmp);
       }
 
       return acc;
    }
 
-   // Unknown bits in a constant item are wildcards
-   mir_vec_op_t op = MIR_VEC_LOG_EQ;
-   if (vlog_kind(item) == V_NUMBER && !number_is_defined(vlog_number(item)))
-      op = MIR_VEC_CASEX_EQ;
-
+   // Set membership uses asymmetric wildcard equality (IEEE 1800-2017 11.4.13)
    // An unbased unsized literal fills the width of the comparison (5.7.1)
    const bool saved_pxz = g->preserve_xz;
    if (g->two_state)
@@ -35082,7 +35097,8 @@ static mir_value_t vlog_inside_match(vlog_gen_t *g, vlog_node_t item,
    g->preserve_xz = saved_pxz;
 
    mir_value_t cmp = vlog_lower_cast(g, t_vec, rhs);
-   return mir_build_binary(g->mu, op, t_vec, value, cmp);
+   return vlog_lower_wildcard_eq_vals(g, value, cmp,
+                                      mir_get_size(g->mu, t_vec), false);
 }
 
 static mir_value_t vlog_lower_inside_scalar(vlog_gen_t *g, vlog_node_t v,
@@ -40147,7 +40163,7 @@ static void vlog_lower_genvar_decl(vlog_gen_t *g, vlog_node_t v)
 
    mir_value_t var = mir_add_var(g->mu, ti->type, MIR_NULL_STAMP,
                                  vlog_ident(v), 0);
-   mir_build_store(g->mu, var, mir_const_vec(g->mu, ti->type, ~0, ~0));
+   mir_build_store(g->mu, var, vlog_lower_x(g, ti->type));
 
    mir_put_object(g->mu, v, var);
 }
@@ -44400,7 +44416,7 @@ mir_unit_t *vlog_lower_thunk(mir_context_t *mc, ident_t parent, vlog_node_t v)
 
    vlog_gen_t g = {
       .mu        = mu,
-      .two_state = opt_get_int(OPT_TWO_STATE) == TWO_STATE_ALL,
+      .two_state = parent != NULL && opt_get_int(OPT_TWO_STATE) == TWO_STATE_ALL,
    };
 
    gen_stack_t gs = {};

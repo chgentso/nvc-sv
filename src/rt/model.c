@@ -268,6 +268,7 @@ typedef struct _rt_model {
       unsigned     count;
       unsigned     max;
    } nb_packed_q;
+   hash_t            *taps;         // Signal to rt_tap_t
 } rt_model_t;
 
 #define FMT_VALUES_SZ   128
@@ -1139,6 +1140,13 @@ void model_free(rt_model_t *m)
    ename_free_cache(m);
    hash_free(m->ctx_scopes);
    hash_free(m->scopes);
+   if (m->taps != NULL) {
+      const void *key;
+      void *value;
+      for (hash_iter_t it = HASH_BEGIN; hash_iter(m->taps, &it, &key, &value); )
+         free(value);
+      hash_free(m->taps);
+   }
    ihash_free(m->res_memo);
    ACLEAR(m->eventsigs);
    free(m);
@@ -1374,6 +1382,11 @@ size_t signal_expand(rt_signal_t *s, uint64_t *buf, size_t max)
       if (m != NULL)
          rt_island_sync_if_unobserved(m, s);
    }
+   return signal_expand_observed(s, buf, max);
+}
+
+size_t signal_expand_observed(rt_signal_t *s, uint64_t *buf, size_t max)
+{
    if (s->shared.flags & SIG_F_PACKED) {
       const uint32_t total = s->bit_width;
       const int nwords = (total + 63) / 64;
@@ -11413,6 +11426,47 @@ bool model_svsim_iteration_limit(rt_model_t *m, unsigned passes)
    sync_quiet(m);
    reached_iteration_limit(m);
    return true;
+}
+
+typedef struct {
+   const rt_watch_t *watch;
+   rt_tap_fn_t       fn;
+   void             *user;
+} rt_tap_t;
+
+void model_set_tap(rt_model_t *m, rt_signal_t *s, rt_watch_t *w,
+                   rt_tap_fn_t fn, void *user)
+{
+   if (m->taps == NULL)
+      m->taps = hash_new(256);
+
+   rt_tap_t *t = hash_get(m->taps, s);
+   if (t == NULL) {
+      t = xmalloc(sizeof(rt_tap_t));
+      hash_put(m->taps, s, t);
+   }
+
+   t->watch = w;
+   t->fn    = fn;
+   t->user  = user;
+}
+
+bool model_get_tap(rt_model_t *m, const rt_signal_t *s, const rt_watch_t **w,
+                   rt_tap_fn_t *fn, void **user)
+{
+   const rt_tap_t *t = m->taps != NULL ? hash_get(m->taps, s) : NULL;
+   if (t == NULL)
+      return false;
+
+   *w    = t->watch;
+   *fn   = t->fn;
+   *user = t->user;
+   return true;
+}
+
+void model_defer_postponed(rt_model_t *m, rt_event_fn_t fn, void *arg)
+{
+   deferq_do(&m->postponedq, fn, arg);
 }
 
 void watch_set_inline_edge(rt_watch_t *w, bool enable)

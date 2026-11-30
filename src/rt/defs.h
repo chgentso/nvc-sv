@@ -38,6 +38,7 @@
 typedef void (*sig_event_fn_t)(uint64_t now, rt_signal_t *signal,
                                rt_watch_t *watch, void *user);
 typedef void (*rt_event_fn_t)(rt_model_t *m, void *user);
+typedef void (*rt_tap_fn_t)(void *user, unsigned value);
 
 typedef enum {
    R_MEMO      = (1 << 0),

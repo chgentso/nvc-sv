@@ -258,6 +258,7 @@ typedef struct _rt_island_sig {
    uint32_t                nwords;
    uint8_t                 elem_size;
    uint8_t                 mem_released;   // Kernel copy released (MEM1)
+   bool                    in_defer_in;    // In defer_in_q (SV blocking deposit)
    uint64_t                last_out_a;
    uint64_t                last_out_b;
    rt_watch_t             *ext_write_watch;
