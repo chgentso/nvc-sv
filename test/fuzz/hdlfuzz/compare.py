@@ -1129,6 +1129,7 @@ def compare_reports_sv(res_a, res_b, ieee=False):
 
     fa, fb = fz_lines(res_a.text), fz_lines(res_b.text)
     ea, eb = sv_monitor_events(fa), sv_monitor_events(fb)
+    two = res_a.config.endswith("2s")
     for n in set(ea) | set(eb):
         # a monitor which printed nothing at time 0 in either run starts
         # from the initial value of a 4-state variable, so a change and
@@ -1136,8 +1137,20 @@ def compare_reports_sv(res_a, res_b, ieee=False):
         a, b = ea.get(n, []), eb.get(n, [])
         if any(t < 1 for t, _ in a + b):
             continue
-        init = [(0, "x" * len((a or b)[0][1]))]
-        ea[n], eb[n] = init + a, init + b
+        w = len((a or b)[0][1])
+        # a --2state net starts at 0, or at the value its processes computed
+        # before time 0 (the SV engine gives no event for it, an island
+        # shows the settled value after a glitch of its inputs): the first
+        # event of a run that equals what the other keeps is that value
+        inits = ["x" * w]
+        if two:
+            inits += ["0" * w] + [v for ev in (a, b) for _, v in ev[:1]]
+        for iv in inits:
+            sa1, sb1 = sv_monitor_series({n: [(0, iv)] + a},
+                                         {n: [(0, iv)] + b}, start=1)
+            if sa1 == sb1:
+                break
+        ea[n], eb[n] = [(0, iv)] + a, [(0, iv)] + b
     sa, sb = sv_monitor_series(ea, eb, start=1)
     if sa != sb:
         widths = {n: len(e[0][1]) for n, e in list(sa.items()) +

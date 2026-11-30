@@ -372,6 +372,21 @@ class TestPerTimeStep(unittest.TestCase):
         d = self.cmp(STEPS + "FZ M 3 m0.s9 000\n")
         self.assertEqual((d.what, d.kind), ("monitor", "extra-signal"))
 
+    def test_two_state_initial_value(self):
+        # a --2state net starts at 0 or at the value computed before time
+        # 0, so its first event after a glitch of an input, with a value the
+        # other run keeps from the start, is not a change (the configurations
+        # of --2state end in 2s); a 4-state pair does not get this
+        a = STEPS + "FZ M 3 m0.s9 001\n"
+        ra, rb = rr("svsimisl2s", STEPS), rr("isl2s", a)
+        self.assertIsNone(compare.compare_reports_sv(rb, ra))
+        d = compare.compare_reports_sv(rr("default", a), rr("ref", STEPS))
+        self.assertEqual((d.what, d.kind), ("monitor", "extra-signal"))
+        # a change that stays is a difference in 2-state as well
+        c = STEPS + "FZ M 3 m0.s9 001\nFZ M 25 m0.s9 010\n"
+        d = compare.compare_reports_sv(rr("isl2s", c), ra)
+        self.assertEqual((d.what, d.kind), ("monitor", "extra-signal"))
+
 
 VCD_NVC = """\
 $date x $end
