@@ -62,8 +62,9 @@ START_TEST(test_default)
 {
    setup();
 
+   // Reduced visibility (auto) is the default
    const char *why = NULL;
-   ck_assert(access_is_full(&why));
+   ck_assert(!access_is_full(&why));
    ck_assert_str_eq(why, "default");
    ck_assert(!access_is_explicit());
    ck_assert_int_eq(access_match_path("a.b", NULL), ACCESS_NONE);
@@ -166,7 +167,7 @@ START_TEST(test_wave)
    const char *why = NULL;
    ck_assert_int_eq(access_match_path("top.dut.u.x", &why), ACCESS_READ);
    ck_assert_str_eq(why, "--wave");
-   ck_assert(access_is_full(NULL));   // Default in this release
+   ck_assert(!access_is_full(NULL));   // Not full, the dump reads all
 
    setup();
    access_imply_wave_glob(NULL, true, "--wave");

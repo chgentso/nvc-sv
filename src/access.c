@@ -24,10 +24,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-// Until the release in which the fast SystemVerilog engine becomes the
-// default, every signal stays visible unless --access or NVC_ACCESS says
-// otherwise
-#define ACCESS_DEFAULT_FULL 1
+// Without --access, --access-file or NVC_ACCESS only the signals that
+// something known before the simulation starts needs stay visible (auto);
+// --access=full makes every signal visible
+#define ACCESS_DEFAULT_FULL 0
 
 typedef struct {
    char           *glob;     // Normalised
@@ -308,7 +308,10 @@ void access_finalise(void)
 
 void access_print_notes(void)
 {
-   if (access_is_full(NULL))
+   // The implied sets are only worth a note if the user gave the
+   // visibility: by default they are what --wave, --cover and the like
+   // are expected to do
+   if (!access_is_explicit() || access_is_full(NULL))
       return;
 
    if (implied_full_why != NULL)

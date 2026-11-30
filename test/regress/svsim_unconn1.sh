@@ -15,7 +15,8 @@ nvc --work=woff -a $TESTDIR/regress/svsim_unconn1.sv \
     -e --rtl-islands=off svsim_unconn1 -r 2>&1 | nodebug > off.txt
 nvc --work=wf -a $TESTDIR/regress/svsim_unconn1.sv -e --sv-engine=fast \
     svsim_unconn1
-NVC_SVSIM_RTSTATS=1 nvc --work=wf -r svsim_unconn1 2>&1 | nodebug > f.raw
+# --access=full: hidden nets (--access=auto) are not published either
+NVC_SVSIM_RTSTATS=1 nvc --work=wf -r --access=full svsim_unconn1 2>&1 | nodebug > f.raw
 
 grep -v '^SVSIM' f.raw > f.txt
 diff -u $TESTDIR/regress/gold/svsim_unconn1.txt off.txt

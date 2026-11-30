@@ -3261,7 +3261,7 @@ static void usage(void)
            { "--access={auto,full,[r:|rw:]GLOB,...}",
              "Signals that run-time tools such as VPI may read (r) or also "
              "write (rw); auto: those the design and run options need "
-             "(default full; override with NVC_ACCESS)" },
+             "(default auto; override with NVC_ACCESS)" },
            { "--access-file=FILE", "Read access globs from FILE, one per line" },
            { "--access-report[=FILE]",
              "List the visibility of every signal and why" },
