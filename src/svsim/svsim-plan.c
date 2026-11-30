@@ -416,11 +416,13 @@ typedef struct {
 
 static bool pure_sys_fcall(ident_t id)
 {
+   // Functions that lower to a call of a VPI system function ($clog2,
+   // $countones, $onehot, ...) read their arguments by name, so a
+   // statement that calls one is procedural
    static const char *pure[] = {
-      "$signed", "$unsigned", "$clog2", "$bits", "$countones", "$countbits",
-      "$onehot", "$onehot0", "$isunknown", "$size", "$left", "$right",
-      "$low", "$high", "$increment", "$dimensions", "$unpacked_dimensions",
-      "$itor", "$rtoi", "$bitstoreal", "$realtobits",
+      "$signed", "$unsigned", "$bits", "$isunknown", "$size", "$left",
+      "$right", "$low", "$high", "$increment", "$dimensions",
+      "$unpacked_dimensions", "$itor", "$rtoi", "$bitstoreal", "$realtobits",
    };
 
    const char *name = istr(id);
@@ -522,6 +524,17 @@ static bool always_is_procedural(vlog_node_t s)
       }
    }
 
+   return c.procedural;
+}
+
+static bool value_is_procedural(vlog_node_t v)
+{
+   // A continuous assignment or initial value which calls a system function
+   // that runs as a VPI call ($clog2 of a variable) reads its arguments by
+   // name
+
+   classify_t c = {};
+   vlog_visit(v, classify_cb, &c);
    return c.procedural;
 }
 
@@ -702,7 +715,8 @@ static void scan_body(svsim_plan_t *p, vlog_node_t body)
             mark(p, d, ACCESS_RW, OBS_KERNEL_TYPE, vlog_loc(d));
          if (vlog_has_value(d)) {
             add_driver(p, d, vlog_loc(d));
-            scan_tree(p, d, vlog_value(d), false);
+            scan_tree(p, d, vlog_value(d),
+                      value_is_procedural(vlog_value(d)));
          }
          break;
       case V_VAR_DECL:
@@ -711,7 +725,8 @@ static void scan_body(svsim_plan_t *p, vlog_node_t body)
          if (vlog_is_real(d) || vlog_is_dynamic_type(vlog_get_type(d)))
             mark(p, d, ACCESS_RW, OBS_KERNEL_TYPE, vlog_loc(d));
          if (vlog_has_value(d))
-            scan_tree(p, d, vlog_value(d), false);
+            scan_tree(p, d, vlog_value(d),
+                      value_is_procedural(vlog_value(d)));
          break;
       case V_TASK_DECL:
       case V_FUNC_DECL:
@@ -730,7 +745,8 @@ static void scan_body(svsim_plan_t *p, vlog_node_t body)
       switch (vlog_kind(s)) {
       case V_ASSIGN:
          count_driver(p, vlog_target(s));
-         scan_tree(p, s, s, vlog_has_delay(s));
+         scan_tree(p, s, s, vlog_has_delay(s)
+                   || value_is_procedural(vlog_value(s)));
          break;
       case V_ALWAYS:
          scan_tree(p, s, s, always_is_procedural(s));
