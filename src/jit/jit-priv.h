@@ -363,6 +363,7 @@ typedef struct _jit_func {
    unsigned        hotness;
    jit_tier_t     *next_tier;
    jit_entry_fn_t  reopt_entry;   // Unoptimised code until the recompile
+   jit_entry_fn_t  reopt_stub;    // Stub installed in entry while awaiting O2
    unsigned        reopt_left;    // Calls before recompiling optimised
    uint8_t         reopt;         // Recompiling or recompiled optimised
    ffi_spec_t      spec;

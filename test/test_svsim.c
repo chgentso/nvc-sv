@@ -2620,6 +2620,238 @@ START_TEST(test_rt_huge_arena)
 }
 END_TEST
 
+typedef struct {
+   uintptr_t         old_addr[2];
+   svsim_inst_ctx_t *packed_ctx[2];
+   bool              hp_pass;
+   bool              saw_dirty[2];
+   unsigned          calls[2];
+} town_ctx_state_t;
+
+static int32_t town_ctx_chunk(void *aux, svsim_inst_ctx_t *ctx,
+                              uint32_t local, uint32_t mode)
+{
+   town_ctx_state_t *st = aux;
+   const uint32_t ii = ctx->net_base;
+   ck_assert_uint_lt(ii, 2);
+   st->packed_ctx[ii] = ctx;
+   st->calls[ii]++;
+
+   // Context was moved into meta_slab, 64-byte aligned, heap slots freed
+   ck_assert((uintptr_t)ctx != st->old_addr[ii]);
+   ck_assert_uint_eq((uintptr_t)ctx & 63, 0);
+   ck_assert_ptr_null(ctx->slots);
+
+   const intptr_t *slot_off = (const intptr_t *)((const char *)ctx
+                                                 + SVSIM_CTX_SLOT_OFF);
+   // Port 3 (y) is combinational (not FFW): its next-value offset is NO_PLANE
+   ck_assert_int_eq(slot_off[4 + 3], (intptr_t)1 << 62);
+
+#if defined __linux__ && !ASAN_ENABLED
+   if (st->hp_pass) {
+      const uintptr_t hp_mask = ((uintptr_t)2 << 20) - 1;
+      const uintptr_t l0w = (uintptr_t)((const char *)ctx + ctx->dirty_rel);
+      ck_assert_uint_eq((uintptr_t)ctx & ~hp_mask,
+                        (uintptr_t)ctx->marks & ~hp_mask);
+      ck_assert_uint_eq((uintptr_t)ctx & ~hp_mask,
+                        (uintptr_t)ctx->mems & ~hp_mask);
+      ck_assert_uint_eq((uintptr_t)ctx & ~hp_mask,
+                        (uintptr_t)ctx->net_ids & ~hp_mask);
+      ck_assert_uint_eq((uintptr_t)ctx & ~hp_mask, l0w & ~hp_mask);
+   }
+#endif
+
+   // Ports: 0=clk, 1=d, 2=q (FFW), 3=y (comb).  Local net 5 = w0 (block word 0)
+   uint64_t *da  = (uint64_t *)((char *)ctx->a_base + slot_off[1]);
+   uint64_t *qa  = (uint64_t *)((char *)ctx->a_base + slot_off[2]);
+   uint64_t *qb  = (uint64_t *)((char *)qa + ctx->plane_delta);
+   uint64_t *qna = (uint64_t *)((char *)ctx->a_base + slot_off[4 + 2]);
+   uint64_t *qnb = (uint64_t *)((char *)qna + ctx->ff_plane_delta);
+   uint64_t *ya  = (uint64_t *)((char *)ctx->a_base + slot_off[3]);
+   uint64_t *yb  = (uint64_t *)((char *)ya + ctx->plane_delta);
+   uint64_t *w0a = ctx->a_base;
+   uint64_t *w0b = (uint64_t *)((char *)w0a + ctx->plane_delta);
+
+   if (local == 0) {
+      // Comb cone 0: y = q ^ 0x55aa55aa
+      const uint64_t na = *qa ^ 0x55aa55aau;
+      const uint64_t nb = *qb;
+      if (*ya != na || *yb != nb) {
+         *ya = na;
+         *yb = nb;
+         rt_svsim_mark(ctx, 3);
+         // Marking y (port 3) sets cone 1's bit in l0.w reached via dirty_rel
+         const uint64_t *l0w = (const uint64_t *)((const char *)ctx
+                                                  + ctx->dirty_rel);
+         if (l0w[0] != 0)
+            st->saw_dirty[ii] = true;
+      }
+   }
+   else if (local == 1) {
+      // Comb cone 1: w0 = y + 1
+      const uint64_t na = (*ya + 1) & 0xffffffffu;
+      const uint64_t nb = *yb;
+      if (*w0a != na || *w0b != nb) {
+         *w0a = na;
+         *w0b = nb;
+         rt_svsim_mark(ctx, 5);
+      }
+   }
+   else if (local == 2) {
+      // FF cone 2: q <= d
+      if (mode == SVSIM_MODE_SAMPLE) {
+         *qna = *da;
+         *qnb = *((uint64_t *)((char *)da + ctx->plane_delta));
+      }
+      else if (mode == SVSIM_MODE_COMMIT) {
+         if (*qa != *qna || *qb != *qnb) {
+            *qa = *qna;
+            *qb = *qnb;
+            rt_svsim_mark(ctx, 2);
+         }
+      }
+   }
+   return SVSIM_OK;
+}
+
+START_TEST(test_rt_own_ctx_pack)
+{
+   // Verify own_ctx instances (as created by x_svsim_inst_new) are packed
+   // into meta_slab (64-byte aligned, trailing port slot offsets preserved,
+   // dirty_rel recomputed, disp[id].ctx updated, clean teardown with both
+   // NVC_SVSIM_HUGEPAGE=1 and 0, and early free before finish).
+   const char *saved_hp = getenv("NVC_SVSIM_HUGEPAGE");
+   char *saved_copy = saved_hp != NULL ? xstrdup(saved_hp) : NULL;
+
+   for (int pass = 0; pass < 2; pass++) {
+      setenv("NVC_SVSIM_HUGEPAGE", pass == 0 ? "1" : "0", 1);
+
+      svsim_desc_builder_t *b = svsim_desc_builder_new("ownctx");
+      const uint32_t clk = svsim_desc_add_port_net(b, "clk", 1, 1,
+                                                   SVSIM_NET_INPUT, 0);
+      const uint32_t d   = svsim_desc_add_port_net(b, "d", 32, 1,
+                                                   SVSIM_NET_INPUT, 1);
+      const uint32_t q   = svsim_desc_add_port_net(b, "q", 32, 1,
+                                                   SVSIM_NET_OUTPUT
+                                                   | SVSIM_NET_FFW, 2);
+      const uint32_t y   = svsim_desc_add_port_net(b, "y", 32, 1,
+                                                   SVSIM_NET_OUTPUT, 3);
+      (void)svsim_desc_add_net(b, "m", 16, 4, SVSIM_NET_FFW, 4);
+      const uint32_t w0  = svsim_desc_add_net(b, "w0", 32, 1, 0, 5);
+
+      const uint32_t e = svsim_desc_add_edge(b, clk, SVSIM_EDGE_POS, false);
+      svsim_desc_add_cone(b, SVSIM_CONE_ASSIGN, 0, 0, 0, &q, 1, &y, 1,
+                          SVSIM_NONE, 0);
+      svsim_desc_add_cone(b, SVSIM_CONE_ASSIGN, 0, 0, 1, &y, 1, &w0, 1,
+                          SVSIM_NONE, 1);
+      svsim_desc_add_cone(b, SVSIM_CONE_FF, 0, 0, 2, &d, 1, &q, 1, e, 2);
+
+      size_t size;
+      void *blob = svsim_desc_finish(b, &size);
+      svsim_desc_builder_free(b);
+
+      // Second module with 3000 nets (nports == 0) to push meta_slab >= 256 KB
+      svsim_desc_builder_t *pb = svsim_desc_builder_new("ownpad");
+      for (uint32_t i = 0; i < 3000; i++) {
+         char name[32];
+         snprintf(name, sizeof(name), "p%u", i);
+         svsim_desc_add_net(pb, name, 8, 1, 0, i);
+      }
+      size_t psize;
+      void *pblob = svsim_desc_finish(pb, &psize);
+      svsim_desc_builder_free(pb);
+
+      // Early free before finish (own_ctx == true, meta_slab == NULL)
+      {
+         tkernel_t k0;
+         tk_init(&k0);
+         rt_svsim_module_t *mod0 = rt_svsim_add_module(k0.mgr, blob, size);
+         rt_svsim_module_set_chunk(mod0, 0, tcnn_noop, NULL);
+         (void)rt_svsim_add_own_instance(k0.mgr, mod0, NULL, NULL);
+         tk_free(&k0);
+      }
+
+      tkernel_t k;
+      tk_init(&k);
+      town_ctx_state_t st = { .hp_pass = (pass == 0) };
+      rt_svsim_module_t *mod = rt_svsim_add_module(k.mgr, blob, size);
+      rt_svsim_module_set_chunk(mod, 0, town_ctx_chunk, &st);
+      rt_svsim_module_t *pmod = rt_svsim_add_module(k.mgr, pblob, psize);
+      rt_svsim_module_set_chunk(pmod, 0, tcnn_noop, NULL);
+
+      const uint32_t nnets = rt_svsim_module_desc(mod)->hdr->nnets;
+      sig_shared_t **sigs0 = xcalloc_array(nnets, sizeof(sig_shared_t *));
+      sig_shared_t **sigs1 = xcalloc_array(nnets, sizeof(sig_shared_t *));
+      const int sclk = fake_sig(1, 0, 0);
+      const int sd0  = fake_sig(32, 0x12345678u, 0);
+      const int sd1  = fake_sig(32, 0xabcdef01u, 0);
+      sigs0[clk] = &(fake_sigs[sclk]->shared);
+      sigs0[d]   = &(fake_sigs[sd0]->shared);
+      sigs1[clk] = &(fake_sigs[sclk]->shared);
+      sigs1[d]   = &(fake_sigs[sd1]->shared);
+
+      st.old_addr[0] = (uintptr_t)rt_svsim_add_own_instance(k.mgr, mod, sigs0,
+                                                            NULL);
+      st.old_addr[1] = (uintptr_t)rt_svsim_add_own_instance(k.mgr, mod, sigs1,
+                                                            NULL);
+      (void)rt_svsim_add_own_instance(k.mgr, pmod, NULL, NULL);
+      free(sigs0);
+      free(sigs1);
+
+      ck_assert(rt_svsim_finish_now(k.mgr));
+      tk_reset(&k);
+      ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_UPDATE));
+      ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_PROCESS));
+
+      // Both instances ran during reset so their packed contexts are recorded
+      ck_assert_ptr_nonnull(st.packed_ctx[0]);
+      ck_assert_ptr_nonnull(st.packed_ctx[1]);
+      ck_assert_ptr_ne(st.packed_ctx[0], st.packed_ctx[1]);
+
+      // Trigger posedge clk -> sample -> commit -> comb chain y -> w0
+      const uint64_t one = 1, zero = 0;
+      ((uint64_t *)fake_sigs[sclk]->shared.data)[0] = 1;
+      rt_svsim_ingress(k.mgr, rt_svsim_net_id(st.packed_ctx[0], clk),
+                       &one, &zero, false);
+      ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_UPDATE));
+      ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_PROCESS));
+      ck_assert(rt_svsim_has_commits(k.mgr));
+      ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_NBA));
+
+      const uint64_t exp_d[2] = { 0x12345678u, 0xabcdef01u };
+      for (int i = 0; i < 2; i++) {
+         uint64_t va = 0, vb = 0;
+         const uint64_t exp_y = exp_d[i] ^ 0x55aa55aau;
+         const uint64_t exp_w = (exp_y + 1) & 0xffffffffu;
+         rt_svsim_net_value(k.mgr, rt_svsim_net_id(st.packed_ctx[i], q),
+                            &va, &vb);
+         ck_assert_uint_eq(va, exp_d[i]);
+         ck_assert_uint_eq(vb, 0);
+         rt_svsim_net_value(k.mgr, rt_svsim_net_id(st.packed_ctx[i], y),
+                            &va, &vb);
+         ck_assert_uint_eq(va, exp_y);
+         ck_assert_uint_eq(vb, 0);
+         rt_svsim_net_value(k.mgr, rt_svsim_net_id(st.packed_ctx[i], w0),
+                            &va, &vb);
+         ck_assert_uint_eq(va, exp_w);
+         ck_assert_uint_eq(vb, 0);
+         ck_assert(st.saw_dirty[i]);
+      }
+
+      tk_free(&k);
+      free(blob);
+      free(pblob);
+   }
+
+   if (saved_copy != NULL) {
+      setenv("NVC_SVSIM_HUGEPAGE", saved_copy, 1);
+      free(saved_copy);
+   }
+   else
+      setenv("NVC_SVSIM_HUGEPAGE", "", 1);
+}
+END_TEST
+
 Suite *get_svsim_tests(void)
 {
    Suite *s = suite_create("svsim");
@@ -2646,6 +2878,7 @@ Suite *get_svsim_tests(void)
    tcase_add_test(tc, test_rt_packed_mem);
    tcase_add_test(tc, test_rt_comb_no_next);
    tcase_add_test(tc, test_rt_huge_arena);
+   tcase_add_test(tc, test_rt_own_ctx_pack);
    suite_add_tcase(s, tc);
 
    return s;

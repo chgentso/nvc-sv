@@ -32,4 +32,10 @@ nodebug < warm.raw > warm.txt
 diff -u off.txt cold.txt
 diff -u off.txt warm.txt
 
+# Direct native dispatch resolves the compiled chunk entry point
+NVC_SVSIM_TRACE=1 nvc --work=wf -r svsim_jitcache1 > trace.raw 2>&1
+grep -q 'svsim: resolved native entry' trace.raw
+grep -v '^svsim:' trace.raw | nodebug > trace.txt
+diff -u off.txt trace.txt
+
 rm -rf "$NVC_JIT_CACHE_DIR"

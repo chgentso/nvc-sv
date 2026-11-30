@@ -4400,12 +4400,11 @@ static void jit_llvm_reopt_stub(jit_func_t *f, jit_anchor_t *caller,
 
 static void jit_llvm_arm_reopt(jit_func_t *f)
 {
-   jit_entry_fn_t entry = load_acquire(&f->entry);
-   if (entry == jit_interp || relaxed_load(&f->reopt))
+   if (load_acquire(&f->reopt_entry) == NULL || relaxed_load(&f->reopt))
       return;
 
-   f->reopt_entry = entry;
-   f->reopt_left  = opt_get_int(OPT_JIT_REOPT_THRESHOLD);
+   f->reopt_left = opt_get_int(OPT_JIT_REOPT_THRESHOLD);
+   store_release(&f->reopt_stub, jit_llvm_reopt_stub);
    store_release(&f->entry, jit_llvm_reopt_stub);
 }
 
@@ -4435,7 +4434,7 @@ static void jit_llvm_set_relocs(jit_func_t *f, void **relocs,
 static void jit_llvm_install_cached(llvm_jit_state_t *state, jit_func_t *f,
                                     void *obj, size_t size, void **relocs,
                                     unsigned nrelocs, uint64_t start_us,
-                                    const char *note)
+                                    const char *note, bool arm_reopt)
 {
    if (jit_is_shutdown(f->jit)) {
       free(obj);
@@ -4466,7 +4465,12 @@ static void jit_llvm_install_cached(llvm_jit_state_t *state, jit_func_t *f,
    }
 
    const size_t loaded = blob->wptr - base;
-   code_blob_finalise(blob, &(f->entry));
+   if (arm_reopt) {
+      code_blob_finalise(blob, &(f->reopt_entry));
+      jit_llvm_arm_reopt(f);
+   }
+   else
+      code_blob_finalise(blob, &(f->entry));
 
    free(obj);
 
@@ -4504,7 +4508,7 @@ static bool jit_llvm_cached_reopt(llvm_jit_state_t *state, jit_func_t *f,
 
    store_release(&f->reopt, 1);
    jit_llvm_install_cached(state, f, obj, size, relocs, nrelocs, start_us,
-                           note);
+                           note, false);
    return true;
 }
 
@@ -4542,9 +4546,8 @@ static bool jit_llvm_cached(jit_t *j, jit_handle_t handle, void *context)
    }
 
    jit_llvm_install_cached(state, f, obj, size, relocs, nrelocs, start_us,
-                           "[cache hit] [was hot]");
-   if (huge && jit_llvm_can_reopt(f))
-      jit_llvm_arm_reopt(f);
+                           "[cache hit] [was hot]",
+                           huge && jit_llvm_can_reopt(f));
    return load_acquire(&f->entry) != jit_interp;
 }
 
@@ -4623,9 +4626,8 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
                                     &cached_sz, &claimed)) {
          free(slot_map);
          jit_llvm_install_cached(state, f, cached_obj, cached_sz, relocs,
-                                 nrelocs, start_us, "[cache hit]");
-         if (reoptable && !reopt)
-            jit_llvm_arm_reopt(f);
+                                 nrelocs, start_us, "[cache hit]",
+                                 reoptable && !reopt);
          return;
       }
 
@@ -4763,10 +4765,12 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
    }
 
    const size_t size = blob->wptr - base;
-   code_blob_finalise(blob, &(f->entry));
-
-   if (reoptable && !reopt)
+   if (reoptable && !reopt) {
+      code_blob_finalise(blob, &(f->reopt_entry));
       jit_llvm_arm_reopt(f);
+   }
+   else
+      code_blob_finalise(blob, &(f->entry));
 
    if (opt_get_int(OPT_JIT_LOG)) {
       const uint64_t end_us = get_timestamp_us();

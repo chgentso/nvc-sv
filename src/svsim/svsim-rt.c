@@ -189,21 +189,26 @@ typedef struct {
 } svsim_mem_t;
 
 typedef struct {
-   svsim_chunk_fn_t  fn;
+   union {
+      svsim_chunk_fn_t    fn;
+      jit_fast_entry_fn_t native_fn;
+   };
    void             *aux;
    svsim_inst_ctx_t *ctx;
    uint32_t          local;
    uint8_t           kind;
    uint8_t           flags;
-   uint16_t          run_n : 14;   // Cones of the run starting here (labels
+   uint16_t          run_n  : 13;  // Cones of the run starting here (labels
                                    // local..local + run_n - 1),
                                    // SVSIM_MODE_RUN
-   uint16_t          snap : 1;     // Has nets in self_nets (svsim_self_snap)
-   uint16_t          hold : 1;     // Its marks wait for the end of its run
+   uint16_t          snap   : 1;   // Has nets in self_nets (svsim_self_snap)
+   uint16_t          hold   : 1;   // Its marks wait for the end of its run
                                    // (svsim_call_held)
+   uint16_t          native : 1;   // Direct compiled entry (native_fn(aux,...))
 } svsim_disp_t;
 
-#define SVSIM_RUN_MAX  ((1u << 14) - 1)
+_Static_assert(sizeof(svsim_disp_t) == 32, "svsim_disp_t must stay 32 bytes");
+#define SVSIM_RUN_MAX  ((1u << 13) - 1)
 
 typedef struct {
    uint32_t net;
@@ -257,6 +262,8 @@ typedef struct {
 typedef struct {
    jit_t               *jit;
    jit_handle_t         handle;
+   jit_fast_entry_fn_t  native_fn;
+   void                *native_func;
 } svsim_jit_fn_t;
 
 // An element of a memory a sample wrote into the next values
@@ -1741,12 +1748,61 @@ static void svsim_flush_publish(rt_svsim_mgr_t *mgr)
 ////////////////////////////////////////////////////////////////////////////////
 // Cone dispatch
 
+// The slot entry points run the chunk functions inside one guarded JIT
+// batch (svsim_run_guarded): direct native dispatch and the trampoline
+// both enter the function with the batch argument array
+static __thread jit_scalar_t *svsim_batch_args = NULL;
+static __thread tlab_t       *svsim_tlab = NULL;
+
+__attribute__((noinline))
+static void svsim_try_resolve_disp(svsim_disp_t *e)
+{
+   svsim_jit_fn_t *jf = e->aux;
+   if (jf->native_fn == NULL) {
+      jit_fast_entry_fn_t jfn = NULL;
+      void *func = jit_try_resolve_native(jf->jit, jf->handle, &jfn);
+      if (func == NULL)
+         return;
+      jf->native_func = func;
+      jf->native_fn   = jfn;
+   }
+   e->native_fn = jf->native_fn;
+   e->aux       = jf->native_func;
+   e->native    = 1;
+   if (unlikely(svsim_tracing()))
+      fprintf(stderr, "svsim: resolved native entry 0x%"PRIxPTR" (func %p) "
+              "for local %u\n", (uintptr_t)jf->native_fn, jf->native_func,
+              e->local);
+}
+
+static inline int32_t svsim_invoke_disp(svsim_disp_t *e, svsim_inst_ctx_t *ctx,
+                                        uint32_t mode)
+{
+   if (likely(e->native)) {
+      jit_scalar_t *args = svsim_batch_args;
+      assert(args != NULL);
+      args[0].pointer = ctx->inst;
+      args[1].pointer = ctx->a_base;
+      args[2].pointer = ctx;
+      args[3].integer = e->local;
+      args[4].integer = mode;
+      (*e->native_fn)(e->aux, NULL, args, svsim_tlab);
+      return (int32_t)args[0].integer;
+   }
+
+   const int32_t rc = (*e->fn)(e->aux, ctx, e->local, mode);
+   if (e->fn == svsim_jit_chunk)
+      svsim_try_resolve_disp(e);
+   return rc;
+}
+
 static bool census_call(rt_svsim_mgr_t *mgr, uint32_t id, uint32_t mode);
 
 static inline bool svsim_call_impl(rt_svsim_mgr_t *mgr, uint32_t id,
                                    uint32_t mode)
 {
-   const svsim_disp_t *e = &(mgr->disp[id]);
+   svsim_disp_t *e = &(mgr->disp[id]);
+   svsim_inst_ctx_t *ctx = e->ctx;
    mgr->n_visits++;
    if ((e->flags & SVSIM_CF_FAST) && mgr->fast2s
        && (mode == SVSIM_MODE_EXACT || mode == SVSIM_MODE_SAMPLE)) {
@@ -1755,7 +1811,7 @@ static inline bool svsim_call_impl(rt_svsim_mgr_t *mgr, uint32_t id,
          ? SVSIM_MODE_SAMPLE_FAST : SVSIM_MODE_FAST;
       mgr->n_fast++;
    }
-   int32_t rc = (*e->fn)(e->aux, e->ctx, e->local, mode);
+   int32_t rc = svsim_invoke_disp(e, ctx, mode);
    if (likely(rc == SVSIM_OK))
       return true;
    else if (rc > 0) {
@@ -1765,7 +1821,7 @@ static inline bool svsim_call_impl(rt_svsim_mgr_t *mgr, uint32_t id,
       const uint32_t exact = (mode == SVSIM_MODE_SAMPLE_FAST)
          ? SVSIM_MODE_SAMPLE : SVSIM_MODE_EXACT;
       if (mode != exact) {
-         rc = (*e->fn)(e->aux, e->ctx, e->local, exact);
+         rc = svsim_invoke_disp(e, ctx, exact);
          if (rc == SVSIM_OK)
             return true;
       }
@@ -1790,13 +1846,13 @@ static inline bool svsim_call(rt_svsim_mgr_t *mgr, uint32_t id, uint32_t mode)
 // (svsim_finish).
 static inline bool svsim_call_run(rt_svsim_mgr_t *mgr, uint32_t id)
 {
-   const svsim_disp_t *e = &(mgr->disp[id]);
+   svsim_disp_t *e = &(mgr->disp[id]);
    svsim_inst_ctx_t *ctx = e->ctx;
    mgr->n_visits++;
    mgr->n_runs++;
    ctx->run_base = (intptr_t)id - (intptr_t)e->local;
    ctx->run_end = e->local + e->run_n;
-   const int32_t rc = (*e->fn)(e->aux, ctx, e->local, SVSIM_MODE_RUN);
+   const int32_t rc = svsim_invoke_disp(e, ctx, SVSIM_MODE_RUN);
    if (likely(rc == SVSIM_OK))
       return true;
    else if (rc > 0)
@@ -3225,7 +3281,8 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
       }
       if (inst->own_ctx) {
          free(inst->ctx->slots);
-         free(inst->ctx);
+         if (mgr->meta_slab == NULL)
+            free(inst->ctx);
       }
       else {
          inst->ctx->mems = NULL;
@@ -3414,11 +3471,10 @@ void x_svsim_finish(void)
 ////////////////////////////////////////////////////////////////////////////////
 // Generated code
 
-// The slot entry points run the chunk functions inside one guarded JIT
-// batch (svsim_run_guarded): the trampoline then enters the function
-// directly with the batch argument array
-static __thread jit_scalar_t *svsim_batch_args = NULL;
-static __thread tlab_t       *svsim_tlab = NULL;
+static inline size_t svsim_ctx_bytes(uint32_t nports)
+{
+   return SVSIM_CTX_SLOT_OFF + 2 * (size_t)MAX(nports, 1u) * sizeof(intptr_t);
+}
 
 static int32_t svsim_jit_chunk(void *aux, svsim_inst_ctx_t *ctx,
                                uint32_t local, uint32_t mode)
@@ -3437,25 +3493,39 @@ static int32_t svsim_jit_chunk(void *aux, svsim_inst_ctx_t *ctx,
    return (int32_t)args[0].integer;
 }
 
-void *x_svsim_inst_new(void *module)
+svsim_inst_ctx_t *rt_svsim_add_own_instance(rt_svsim_mgr_t *mgr,
+                                            rt_svsim_module_t *mod,
+                                            sig_shared_t **sigs,
+                                            const int32_t *sig_offsets)
 {
-   rt_svsim_mgr_t *mgr = svsim_model_mgr();
-   rt_svsim_module_t *mod = module;
    const uint32_t nports = mod->desc.hdr->nports;
    const uint32_t nnets = mod->desc.hdr->nnets;
 
-   svsim_inst_ctx_t *ctx =
-      xcalloc(SVSIM_CTX_SLOT_OFF + 2 * MAX(nports, 1) * sizeof(intptr_t));
-   uint64_t **slots = xcalloc_array(MAX(nports, 1), sizeof(uint64_t *));
-   sig_shared_t **sigs LOCAL =
-      xcalloc_array(MAX(nnets, 1), sizeof(sig_shared_t *));
-   int32_t *offs LOCAL = xcalloc_array(MAX(nnets, 1), sizeof(int32_t));
+   svsim_inst_ctx_t *ctx = xcalloc(svsim_ctx_bytes(nports));
+   uint64_t **slots = xcalloc_array(MAX(nports, 1u), sizeof(uint64_t *));
+   sig_shared_t **tmp_sigs LOCAL = NULL;
+   int32_t *tmp_offs LOCAL = NULL;
+   if (sigs == NULL) {
+      tmp_sigs = xcalloc_array(MAX(nnets, 1u), sizeof(sig_shared_t *));
+      sigs = tmp_sigs;
+   }
+   if (sig_offsets == NULL) {
+      tmp_offs = xcalloc_array(MAX(nnets, 1u), sizeof(int32_t));
+      sig_offsets = tmp_offs;
+   }
 
-   rt_svsim_add_instance(mgr, mod, ctx, sigs, offs, slots);
+   rt_svsim_add_instance(mgr, mod, ctx, sigs, sig_offsets, slots);
    mgr->insts.items[mgr->insts.count - 1].own_ctx = true;
+   ctx->net_base = mgr->insts.count - 1;
+   return ctx;
+}
+
+void *x_svsim_inst_new(void *module)
+{
+   rt_svsim_mgr_t *mgr = svsim_model_mgr();
+   svsim_inst_ctx_t *ctx = rt_svsim_add_own_instance(mgr, module, NULL, NULL);
    mgr->insts.items[mgr->insts.count - 1].scope =
       rt_island_model_active_scope(mgr->model);
-   ctx->net_base = mgr->insts.count - 1;
    return ctx;
 }
 
@@ -5538,10 +5608,14 @@ static void svsim_pack_meta_slab(rt_svsim_mgr_t *mgr)
 
    size_t total_inst_mems = 0;
    size_t total_inst_nets = 0;
+   size_t sz_ictx = 0;
    for (unsigned i = 0; i < mgr->insts.count; i++) {
-      const svsim_desc_header_t *h = mgr->insts.items[i].mod->desc.hdr;
+      const svsim_inst_t *inst = &(mgr->insts.items[i]);
+      const svsim_desc_header_t *h = inst->mod->desc.hdr;
       total_inst_mems += h->nmems;
       total_inst_nets += MAX(h->nnets, 1u);
+      if (inst->own_ctx)
+         sz_ictx += ALIGN_UP(svsim_ctx_bytes(h->nports), 64);
    }
 
    const size_t sz_hot   = (size_t)MAX(nnets, 1u) * sizeof(svsim_hot_t);
@@ -5591,16 +5665,18 @@ static void svsim_pack_meta_slab(rt_svsim_mgr_t *mgr)
    ADD_SLICE(sz_mems);
    ADD_SLICE(sz_imems);
    ADD_SLICE(sz_inets);
+   ADD_SLICE(sz_ictx);
 #undef ADD_SLICE
 
-   uint8_t *slab = svsim_alloc_arena(total, SVSIM_ARENA_HP_MIN,
+   uint8_t *slab = svsim_alloc_arena(total + 63, SVSIM_ARENA_HP_MIN,
                                      &mgr->meta_mmap_bytes);
    mgr->meta_slab = slab;
+   uint8_t *base = (uint8_t *)ALIGN_UP((uintptr_t)slab, 64);
    size_t off = 0;
 
 #define MOVE_SLICE(ptr, sz) do {                                  \
       if ((sz) > 0) {                                             \
-         void *dst_ = slab + off;                                 \
+         void *dst_ = base + off;                                 \
          memcpy(dst_, (ptr), (sz));                               \
          free(ptr);                                               \
          (ptr) = dst_;                                            \
@@ -5628,21 +5704,36 @@ static void svsim_pack_meta_slab(rt_svsim_mgr_t *mgr)
 #undef MOVE_SLICE
 
    svsim_mem_slot_t *imems = sz_imems > 0
-      ? (svsim_mem_slot_t *)(slab + off) : NULL;
+      ? (svsim_mem_slot_t *)(base + off) : NULL;
    if (sz_imems > 0)
       off += ALIGN_UP(sz_imems, 64);
 
-   uint32_t *inets = sz_inets > 0 ? (uint32_t *)(slab + off) : NULL;
+   uint32_t *inets = sz_inets > 0 ? (uint32_t *)(base + off) : NULL;
    if (sz_inets > 0)
       off += ALIGN_UP(sz_inets, 64);
+
+   uint8_t *ictx = sz_ictx > 0 ? base + off : NULL;
+   if (sz_ictx > 0)
+      off += ALIGN_UP(sz_ictx, 64);
    assert(off == total);
 
    uint32_t mtab_base = 0;
-   size_t mem_pos = 0, net_pos = 0;
+   size_t mem_pos = 0, net_pos = 0, ctx_pos = 0;
    for (unsigned i = 0; i < mgr->insts.count; i++) {
       svsim_inst_t *inst = &(mgr->insts.items[i]);
       svsim_inst_ctx_t *ctx = inst->ctx;
       const svsim_desc_header_t *h = inst->mod->desc.hdr;
+
+      if (inst->own_ctx) {
+         const size_t csz = svsim_ctx_bytes(h->nports);
+         svsim_inst_ctx_t *dst = (svsim_inst_ctx_t *)(ictx + ctx_pos);
+         memcpy(dst, ctx, csz);
+         free(dst->slots);
+         dst->slots = NULL;
+         free(ctx);
+         inst->ctx = ctx = dst;
+         ctx_pos += ALIGN_UP(csz, 64);
+      }
 
       ctx->marks = mgr->mtab + mtab_base;
       mtab_base += h->nnets;
@@ -5667,6 +5758,14 @@ static void svsim_pack_meta_slab(rt_svsim_mgr_t *mgr)
    }
    assert(mem_pos == total_inst_mems);
    assert(net_pos == total_inst_nets);
+   assert(ctx_pos == sz_ictx);
+
+   for (uint32_t id = 0; id < ncones; id++) {
+      svsim_disp_t *e = &(mgr->disp[id]);
+      e->ctx = mgr->insts.items[mgr->cone_inst[id]].ctx;
+      if (e->fn == svsim_jit_chunk)
+         svsim_try_resolve_disp(e);
+   }
 }
 
 static void svsim_build_all(rt_svsim_mgr_t *mgr)
@@ -6633,10 +6732,7 @@ uint32_t rt_svsim_cone_rank(rt_svsim_mgr_t *mgr, svsim_inst_ctx_t *ctx,
       const svsim_disp_t *e = &(mgr->disp[id]);
       if (e->ctx != ctx)
          continue;
-      const svsim_inst_t *inst = &(mgr->insts.items[mgr->cone_inst[id]]);
-      const svsim_cone_desc_t *cd = &(inst->mod->desc.cones[local_cone]);
-      if (e->local == cd->local
-          && e->fn == inst->mod->chunk_fn[cd->chunk])
+      if (mgr->cone_local[id] == local_cone)
          return id;
    }
    return UINT32_MAX;

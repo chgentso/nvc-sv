@@ -107,6 +107,10 @@ const svsim_desc_t *rt_svsim_module_desc(rt_svsim_module_t *mod);
 void rt_svsim_add_instance(rt_svsim_mgr_t *mgr, rt_svsim_module_t *mod,
                            svsim_inst_ctx_t *ctx, sig_shared_t **sigs,
                            const int32_t *sig_offsets, uint64_t **port_slots);
+svsim_inst_ctx_t *rt_svsim_add_own_instance(rt_svsim_mgr_t *mgr,
+                                            rt_svsim_module_t *mod,
+                                            sig_shared_t **sigs,
+                                            const int32_t *sig_offsets);
 bool rt_svsim_finish_now(rt_svsim_mgr_t *mgr);
 
 // Mark exit (same as x_svsim_mark, for C cones)

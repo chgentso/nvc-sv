@@ -1269,6 +1269,10 @@ void *jit_try_resolve_native(jit_t *j, jit_handle_t handle,
    jit_entry_fn_t entry = load_acquire(&f->entry);
    if (entry == NULL || entry == jit_interp)
       return NULL;
+   // Do not cache the reopt stub of a huge function: wait until the O2
+   // recompile replaces f->entry with the optimised entry point
+   if (entry == relaxed_load(&f->reopt_stub))
+      return NULL;
    *entry_out = (jit_fast_entry_fn_t)entry;
    return f;
 }
