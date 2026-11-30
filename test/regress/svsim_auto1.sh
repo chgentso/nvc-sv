@@ -8,7 +8,8 @@ set -xe
 
 unset NVC_SV_ENGINE NVC_ISLAND_FAST NVC_RTL_ISLANDS NVC_SVSIM_STATS
 unset NVC_SV_AUTO_MIN_PROCS NVC_SV_AUTO_MIN_FF NVC_SV_AUTO_MIN_GROUPS
-unset NVC_SV_AUTO_MAX_KERNEL NVC_SV_AUTO_MAX_CUT
+unset NVC_SV_AUTO_MAX_KERNEL NVC_SV_AUTO_MAX_CUT NVC_SV_AUTO_MIN_WIDE
+unset NVC_SV_AUTO_WIDE_PER_PROC
 
 # Debug builds report code sizes; delta numbers may differ between engines
 run() {
@@ -54,6 +55,15 @@ grep -q '^SVSIM-AUTO: WA.svsim_auto1.u_big (WA.AUTO1_BIG#0) -> svsim: clock grou
 grep -q '^SVSIM-AUTO: WA.svsim_auto1.u_wide (WA.AUTO1_WIDE#0) -> islands: below' \
   g.raw
 diff -u o.txt g.txt
+
+# Wide datapath: u_big has a 256-bit history register
+run w NVC_SVSIM_STATS=1 NVC_SV_AUTO_MIN_PROCS=60 NVC_SV_AUTO_MIN_FF=1e6 \
+    NVC_SV_AUTO_MIN_WIDE=200 NVC_SV_AUTO_WIDE_PER_PROC=8 \
+    nvc --work=wa -r svsim_auto1
+grep -q '^SVSIM-AUTO: WA.svsim_auto1.u_big (WA.AUTO1_BIG#0) -> svsim: wide datapath;' w.raw
+grep -q '^SVSIM-AUTO: WA.svsim_auto1.u_wide (WA.AUTO1_WIDE#0) -> islands: small' \
+  w.raw
+diff -u o.txt w.txt
 
 # Elaboration and run in one command: the elaboration lowers for the
 # islands, then the design is lowered again for the chosen engines

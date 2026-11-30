@@ -78,6 +78,8 @@ typedef struct {
    uint32_t       initial;    // Initial and final blocks
    uint64_t       port_bits;
    uint64_t       net_bits;
+   uint64_t       nodes;      // Size of the eligible processes
+   uint64_t       wide_bits;  // Bits of vectors of 256 bits or more
    A(auto_edge_t) edges;
    hash_t        *port_of;    // Net declaration to its port declaration
    uint32_t       stmts;      // Statements (the cheap estimate)
@@ -101,7 +103,7 @@ typedef struct {
    uint32_t         insts;
    uint32_t         stmts;
    uint64_t         procs, eligible, ff, kernel, quiet, sva, initial, whole;
-   uint64_t         net_bits, port_bits;
+   uint64_t         net_bits, port_bits, nodes, wide_bits;
    ihash_t         *groups;
    uint32_t         ngroups;
    bool             child_svsim;
@@ -137,16 +139,20 @@ typedef struct {
    double min_groups;   // Clock groups per flip-flop with MIN_FF
    double max_kernel;   // Percent of processes left in the kernel
    double max_cut;      // Percent of the net bits that are root ports
+   double min_wide;     // Bits in vectors of >= 256 bits for svsim
+   double wide_per_proc;   // ... and per eligible process
 } auto_limits_t;
 
 static auto_limits_t auto_limits(void)
 {
    auto_limits_t l = {
-      .min_procs  = auto_env_num("NVC_SV_AUTO_MIN_PROCS", 10000),
+      .min_procs  = auto_env_num("NVC_SV_AUTO_MIN_PROCS", 5000),
       .min_ff     = auto_env_num("NVC_SV_AUTO_MIN_FF", 1000),
       .min_groups = auto_env_num("NVC_SV_AUTO_MIN_GROUPS", 0.1),
-      .max_kernel = auto_env_num("NVC_SV_AUTO_MAX_KERNEL", 1.0),
+      .max_kernel = auto_env_num("NVC_SV_AUTO_MAX_KERNEL", 2.5),
       .max_cut    = auto_env_num("NVC_SV_AUTO_MAX_CUT", 10.0),
+      .min_wide   = auto_env_num("NVC_SV_AUTO_MIN_WIDE", 32768),
+      .wide_per_proc = auto_env_num("NVC_SV_AUTO_WIDE_PER_PROC", 16),
    };
    return l;
 }
@@ -296,11 +302,14 @@ static void body_analyse(vlog_node_t body, auto_body_t *info)
    for (uint32_t i = 0; i < plan->nislands; i++) {
       const vlog_island_t *isl = plan->islands[i];
       info->ff += isl->n_ff;
+      info->nodes += isl->total_nodes;
 
       for (uint32_t j = 0; j < isl->nsigs; j++) {
          const island_sig_t *s = &(isl->sigs[j]);
          const uint64_t bits = (uint64_t)s->width * MAX(s->nelems, 1);
          info->net_bits += bits;
+         if (s->width >= 256 && s->nelems <= 1)
+            info->wide_bits += s->width;
          if (s->port != NULL)
             info->port_bits += bits;
       }
@@ -429,6 +438,8 @@ static void unit_add_body(auto_unit_t *u, level_list_t *stack,
    u->sva      += info->sva;
    u->initial  += info->initial;
    u->net_bits += info->net_bits;
+   u->nodes    += info->nodes;
+   u->wide_bits += info->wide_bits;
 
    const int level = stack->count - 1;
    for (unsigned i = 0; i < info->edges.count; i++) {
@@ -570,23 +581,32 @@ static bool decide_unit(level_list_t *stack, tree_t root, bool top_group)
       u.net_bits > 0 ? 100.0 * u.port_bits / u.net_bits : 100.0;
 
    LOCAL_TEXT_BUF reason = tb_new();
+   // Wide datapaths (many bits in vectors of 256 bits or more for each
+   // process, such as the state of a hash function): svsim evaluates the
+   // cones a change reaches rather than whole islands, which pays even
+   // with fewer processes and more kernel processes
+   const bool wide = u.wide_bits >= lim.min_wide
+      && u.wide_bits >= lim.wide_per_proc * MAX(u.eligible, 1);
+   const double max_kernel = wide ? 2 * lim.max_kernel : lim.max_kernel;
+
    bool svsim = false;
    if (!u.analyse)
       tb_printf(reason, "small: %u statements", u.stmts);
-   else if (u.eligible < lim.min_procs
+   else if (u.eligible < lim.min_procs && !wide
             && (u.ff < lim.min_ff || group_ratio < lim.min_groups))
       tb_printf(reason, "below %.0f processes and %.0f flip-flops with "
                 "%.2f clock groups each", lim.min_procs, lim.min_ff,
                 lim.min_groups);
-   else if (kernel_pct > lim.max_kernel)
+   else if (kernel_pct > max_kernel)
       tb_printf(reason, "%.2f%% of the processes stay in the kernel "
-                "(limit %.2f%%)", kernel_pct, lim.max_kernel);
+                "(limit %.2f%%)", kernel_pct, max_kernel);
    else if (cut_pct > lim.max_cut)
       tb_printf(reason, "the ports are %.2f%% of the net bits (limit "
                 "%.2f%%)", cut_pct, lim.max_cut);
    else {
       svsim = true;
-      tb_cat(reason, u.eligible >= lim.min_procs ? "size" : "clock groups");
+      tb_cat(reason, u.eligible >= lim.min_procs ? "size"
+             : wide ? "wide datapath" : "clock groups");
    }
 
    if (!svsim && u.child_svsim) {
@@ -599,11 +619,12 @@ static bool decide_unit(level_list_t *stack, tree_t root, bool top_group)
              "procs=%"PRIu64" eligible=%"PRIu64" ff=%"PRIu64
              " groups=%u (%.3f per ff) kernel=%"PRIu64" (%.2f%%) quiet=%"PRIu64
              " (sva=%"PRIu64") whole_islands=%"PRIu64" cut=%"PRIu64"/%"PRIu64
-             " bits\n",
+             " bits nodes=%"PRIu64" wide=%"PRIu64"\n",
              istr(block_path(root)), istr(vlog_ident(block_body(root))),
              svsim ? "svsim" : "islands", tb_get(reason), u.insts,
              u.procs, u.eligible, u.ff, u.ngroups, group_ratio, u.kernel,
-             kernel_pct, u.quiet, u.sva, u.whole, u.port_bits, u.net_bits);
+             kernel_pct, u.quiet, u.sva, u.whole, u.port_bits, u.net_bits,
+             u.nodes, u.wide_bits);
 
    for (unsigned i = 0; i < u.bodies.count; i++) {
       auto_body_t *info = body_info(u.bodies.items[i]);
