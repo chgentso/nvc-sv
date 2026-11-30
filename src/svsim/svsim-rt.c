@@ -113,11 +113,34 @@
 #define SVSIM_SLINK_SVSRC   (1u << 3)   // Sourced by svsim (written or slink chain)
 
 typedef struct {
-   uint32_t target;   // Global net index of destination
-   uint32_t lsb_off;  // LSB-first bit offset within wider enclosing net
-   uint32_t width;    // Width in bits of narrower net
+   uint32_t target;    // Global net index of destination
+   uint32_t lsb_off;   // LSB-first bit offset within wider enclosing net
+   uint32_t width;     // Width in bits of narrower net
    uint32_t pad;
+   uint64_t bit_mask;  // Single-word mask in word (lsb_off >> 6): top_mask(width) << sh
 } svsim_slink_t;
+
+#define SVSIM_U1_NONE    0
+#define SVSIM_U1_DIRECT  1   // 64-entry table: slink_dn_u1[u1_off + bit]
+#define SVSIM_U1_COMPACT 2   // popcount(unique1_mask)-entry table
+
+typedef struct {
+   uint64_t unique1_mask;  // Bits in word w owned by a unique 1-bit slink_dn child
+   uint32_t u1_off;        // Offset into slink_dn_u1[]
+   uint32_t sw_lo;         // Remaining single-word children in slink_dn[sw_lo..sw_hi)
+   uint32_t sw_hi;
+   uint8_t  u1_kind;       // SVSIM_U1_*
+   uint8_t  pad[3];
+} svsim_slink_word_t;
+
+typedef struct {
+   uint32_t prev_off;      // Word offset into slink_dn_prev (prev_a, then prev_b if !src_two)
+   uint32_t word_off;      // Index into slink_dn_words[word_off..word_off + src_nw)
+   uint32_t cross_lo;      // Cross-word / multi-word children in slink_dn[cross_lo..cross_hi)
+   uint32_t cross_hi;      // == slink_dn_lo[g + 1]
+   uint8_t  primed;        // 0 = cold (run full exact scan), 1 = prev snapshot valid
+   uint8_t  pad[3];
+} svsim_slink_par_t;
 
 typedef enum {
    PHASE_AFTER,   // NBA region and the update phase of the next cycle
@@ -386,12 +409,21 @@ struct _rt_svsim_mgr {
    A(svsim_memrel_t) memrel;     // Kernel copies given back
    hash_t         *sig_map;      // rt_signal_t * -> first net + 1
    uint32_t       *sig_next;     // Next net on the same signal + 1
-   uint32_t       *slink_dn_lo;  // [nnets + 1]: P -> C slice-links
-   svsim_slink_t  *slink_dn;
-   uint32_t       *slink_up_lo;  // [nnets + 1]: C -> P slice-links
-   svsim_slink_t  *slink_up;
-   uint32_t        nslink_dn;
-   uint32_t        nslink_up;
+   uint32_t           *slink_dn_lo;       // [nnets + 1]: P -> C slice-links
+   svsim_slink_t      *slink_dn;
+   uint32_t           *slink_dn_par_idx;  // [nnets]: parent index or SVSIM_NONE
+   svsim_slink_par_t  *slink_dn_par;      // [nslink_dn_par]
+   svsim_slink_word_t *slink_dn_words;    // [nslink_dn_words]
+   uint32_t           *slink_dn_u1;       // [nslink_dn_u1]
+   uint64_t           *slink_dn_prev;     // [nslink_dn_prev]
+   uint32_t           *slink_up_lo;       // [nnets + 1]: C -> P slice-links
+   svsim_slink_t      *slink_up;
+   uint32_t            nslink_dn;
+   uint32_t            nslink_dn_par;
+   uint32_t            nslink_dn_words;
+   uint32_t            nslink_dn_u1;
+   uint32_t            nslink_dn_prev;
+   uint32_t            nslink_up;
 
    // Cones in level order: combinational cones first, then FF cones
    uint32_t        ncones;
@@ -1218,6 +1250,21 @@ static void svsim_sens_note(rt_svsim_mgr_t *mgr, uint32_t g,
                             const uint64_t *a, const uint64_t *b);
 static inline bool svsim_has_sens(rt_svsim_mgr_t *mgr, uint32_t g);
 
+static inline void svsim_slink_unprime(rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   if (mgr->slink_dn_par_idx != NULL) {
+      const uint32_t p = mgr->slink_dn_par_idx[g];
+      if (p != SVSIM_NONE)
+         mgr->slink_dn_par[p].primed = 0;
+   }
+}
+
+static inline void svsim_slink_unprime_all(rt_svsim_mgr_t *mgr)
+{
+   for (uint32_t p = 0; p < mgr->nslink_dn_par; p++)
+      mgr->slink_dn_par[p].primed = 0;
+}
+
 __attribute__((noinline))
 static void svsim_forced_store(rt_svsim_mgr_t *mgr, uint32_t g)
 {
@@ -1225,6 +1272,7 @@ static void svsim_forced_store(rt_svsim_mgr_t *mgr, uint32_t g)
    // (a deposit does not change them) and the svsim net takes its value
    // back from it
    svsim_publish_now(mgr, g);
+   svsim_slink_unprime(mgr, g);
 
    const svsim_net_t *n = &(mgr->nets[g]);
    const uint32_t words = n->nwords * n->nelems;
@@ -1280,6 +1328,7 @@ static void svsim_forced_store(rt_svsim_mgr_t *mgr, uint32_t g)
             net_a(mgr, o), net_b(mgr, o), oa, ob, on->nwords, on->width, two_o);
          free(oheap);
          if (ochanged) {
+            svsim_slink_unprime(mgr, o);
             svsim_sync_next(mgr, o);
             if (unlikely(mgr->in_reset)) {
                for (uint32_t i = oh->fan_lo; i < oh->fan_hi; i++) {
@@ -1336,9 +1385,11 @@ static void svsim_mark_slow_ex(rt_svsim_mgr_t *mgr, uint32_t g,
    }
 
    if (h->flags & SVSIM_NET_SLINK) {
-      if (mgr->slink_dn != NULL)
+      if (mgr->slink_dn != NULL
+          && mgr->slink_dn_lo[g] < mgr->slink_dn_lo[g + 1u])
          svsim_slink_push_down(mgr, g, from_ingress, force_mark);
-      if (mgr->slink_up != NULL)
+      if (mgr->slink_up != NULL
+          && mgr->slink_up_lo[g] < mgr->slink_up_lo[g + 1u])
          svsim_slink_push_up(mgr, g);
    }
 
@@ -1712,94 +1763,270 @@ static inline bool svsim_has_sens(rt_svsim_mgr_t *mgr, uint32_t g)
       && mgr->sens_net_lo[g] != mgr->sens_net_lo[g + 1];
 }
 
-__attribute__((noinline))
-static void svsim_slink_push_down(rt_svsim_mgr_t *mgr, uint32_t g,
-                                  bool from_ingress, bool force_mark)
+static inline void svsim_slink_update_word(rt_svsim_mgr_t *mgr, uint32_t dst,
+                                           uint64_t va, uint64_t vb,
+                                           bool from_ingress)
 {
-   const svsim_net_t *pn = &(mgr->nets[g]);
-   const uint32_t src_nw = pn->nwords;
-   const bool src_two = net_two_state(mgr, g);
-   const uint64_t *sa = net_a(mgr, g);
-   const uint64_t *sb = src_two ? NULL : net_b(mgr, g);
+   if (unlikely(mgr->hot[dst].flags & SVSIM_NET_FORCED))
+      return;
+   const bool dst_two = !!(mgr->hot[dst].flags & SVSIM_NET_TWO_STATE);
+   uint64_t *da = net_a(mgr, dst);
+   if (dst_two) {
+      va &= ~vb;
+      if (da[0] != va) {
+         if (unlikely(svsim_has_sens(mgr, dst)) && !mgr->in_reset)
+            svsim_sens_note(mgr, dst, &va, NULL);
+         da[0] = va;
+         svsim_sync_next(mgr, dst);
+         svsim_mark_ex(mgr, dst, from_ingress, false);
+      }
+   }
+   else {
+      uint64_t *db = net_b(mgr, dst);
+      if (da[0] != va || db[0] != vb) {
+         if (unlikely(svsim_has_sens(mgr, dst)) && !mgr->in_reset)
+            svsim_sens_note(mgr, dst, &va, &vb);
+         da[0] = va;
+         db[0] = vb;
+         svsim_sync_next(mgr, dst);
+         svsim_mark_ex(mgr, dst, from_ingress, false);
+      }
+   }
+}
 
-   for (uint32_t i = mgr->slink_dn_lo[g]; i < mgr->slink_dn_lo[g + 1]; i++) {
-      const svsim_slink_t *e = &(mgr->slink_dn[i]);
-      const uint32_t dst = e->target;
-      if (mgr->hot[dst].flags & SVSIM_NET_FORCED)
-         continue;
+static inline void svsim_slink_push_entry(rt_svsim_mgr_t *mgr,
+                                          const svsim_slink_t *e,
+                                          const uint64_t *sa,
+                                          const uint64_t *sb,
+                                          uint32_t src_nw, bool src_two,
+                                          bool from_ingress, bool force_mark)
+{
+   const uint32_t dst = e->target;
+   if (unlikely(mgr->hot[dst].flags & SVSIM_NET_FORCED))
+      return;
 
-      const svsim_net_t *dn = &(mgr->nets[dst]);
-      const bool dst_two = !!(mgr->hot[dst].flags & SVSIM_NET_TWO_STATE);
-      const uint32_t width = e->width;
+   const svsim_net_t *dn = &(mgr->nets[dst]);
+   const bool dst_two = !!(mgr->hot[dst].flags & SVSIM_NET_TWO_STATE);
+   const uint32_t width = e->width;
 
-      if (dn->nwords == 1) {
-         const uint32_t w0 = e->lsb_off >> 6;
-         const uint32_t sh = e->lsb_off & 63u;
-         const uint64_t msk = top_mask(width);
-         uint64_t va = sa[w0] >> sh;
+   if (dn->nwords == 1) {
+      const uint32_t w0 = e->lsb_off >> 6;
+      const uint32_t sh = e->lsb_off & 63u;
+      const uint64_t msk = top_mask(width);
+      uint64_t va = sa[w0] >> sh;
+      if (sh != 0 && sh + width > 64u && w0 + 1 < src_nw)
+         va |= sa[w0 + 1] << (64u - sh);
+      va &= msk;
+      uint64_t vb = 0;
+      if (!src_two) {
+         vb = sb[w0] >> sh;
          if (sh != 0 && sh + width > 64u && w0 + 1 < src_nw)
-            va |= sa[w0 + 1] << (64u - sh);
-         va &= msk;
-         uint64_t vb = 0;
-         if (!src_two) {
-            vb = sb[w0] >> sh;
-            if (sh != 0 && sh + width > 64u && w0 + 1 < src_nw)
-               vb |= sb[w0 + 1] << (64u - sh);
-            vb &= msk;
-         }
-         if (dst_two) {
-            va &= ~vb;
-            vb = 0;
-         }
-         uint64_t *da = net_a(mgr, dst);
-         uint64_t *db = dst_two ? NULL : net_b(mgr, dst);
-         const bool changed = (da[0] != va) || (!dst_two && db[0] != vb);
-         if (changed) {
-            if (unlikely(svsim_has_sens(mgr, dst)) && !mgr->in_reset)
-               svsim_sens_note(mgr, dst, &va, dst_two ? NULL : &vb);
-            da[0] = va;
-            if (!dst_two)
-               db[0] = vb;
-            svsim_sync_next(mgr, dst);
-            svsim_mark_ex(mgr, dst, from_ingress, false);
-         }
-         else if (unlikely(force_mark))
-            svsim_mark_ex(mgr, dst, from_ingress, true);
-         continue;
+            vb |= sb[w0 + 1] << (64u - sh);
+         vb &= msk;
       }
-
-      const uint32_t dst_nw = dn->nwords;
-      uint64_t buf[16], *ta = buf, *tb = buf + 8, *heap = NULL;
-      if (dst_nw > 8) {
-         heap = xmalloc_array(dst_nw * 2, sizeof(uint64_t));
-         ta = heap;
-         tb = heap + dst_nw;
+      if (dst_two) {
+         va &= ~vb;
+         vb = 0;
       }
-      for (uint32_t k = 0; k < dst_nw; k++) {
-         const uint32_t cnt = MIN(64u, width - k * 64u);
-         uint64_t va = svsim_get_bits(sa, src_nw, e->lsb_off + k * 64u, cnt);
-         uint64_t vb = src_two ? 0
-            : svsim_get_bits(sb, src_nw, e->lsb_off + k * 64u, cnt);
-         if (dst_two) {
-            va &= ~vb;
-            vb = 0;
-         }
-         ta[k] = va;
-         tb[k] = vb;
-      }
-      if (unlikely(svsim_has_sens(mgr, dst)) && !mgr->in_reset)
-         svsim_sens_note(mgr, dst, ta, dst_two ? NULL : tb);
-      const bool changed = svsim_store_words(
-         net_a(mgr, dst), net_b(mgr, dst), ta, dst_two ? NULL : tb,
-         dst_nw, width, dst_two);
-      free(heap);
+      uint64_t *da = net_a(mgr, dst);
+      uint64_t *db = dst_two ? NULL : net_b(mgr, dst);
+      const bool changed = (da[0] != va) || (!dst_two && db[0] != vb);
       if (changed) {
+         if (unlikely(svsim_has_sens(mgr, dst)) && !mgr->in_reset)
+            svsim_sens_note(mgr, dst, &va, dst_two ? NULL : &vb);
+         da[0] = va;
+         if (!dst_two)
+            db[0] = vb;
          svsim_sync_next(mgr, dst);
          svsim_mark_ex(mgr, dst, from_ingress, false);
       }
       else if (unlikely(force_mark))
          svsim_mark_ex(mgr, dst, from_ingress, true);
+      return;
    }
+
+   const uint32_t dst_nw = dn->nwords;
+   uint64_t buf[16], *ta = buf, *tb = buf + 8, *heap = NULL;
+   if (dst_nw > 8) {
+      heap = xmalloc_array(dst_nw * 2, sizeof(uint64_t));
+      ta = heap;
+      tb = heap + dst_nw;
+   }
+   for (uint32_t k = 0; k < dst_nw; k++) {
+      const uint32_t cnt = MIN(64u, width - k * 64u);
+      uint64_t va = svsim_get_bits(sa, src_nw, e->lsb_off + k * 64u, cnt);
+      uint64_t vb = src_two ? 0
+         : svsim_get_bits(sb, src_nw, e->lsb_off + k * 64u, cnt);
+      if (dst_two) {
+         va &= ~vb;
+         vb = 0;
+      }
+      ta[k] = va;
+      tb[k] = vb;
+   }
+   if (unlikely(svsim_has_sens(mgr, dst)) && !mgr->in_reset)
+      svsim_sens_note(mgr, dst, ta, dst_two ? NULL : tb);
+   const bool changed = svsim_store_words(
+      net_a(mgr, dst), net_b(mgr, dst), ta, dst_two ? NULL : tb,
+      dst_nw, width, dst_two);
+   free(heap);
+   if (changed) {
+      svsim_sync_next(mgr, dst);
+      svsim_mark_ex(mgr, dst, from_ingress, false);
+   }
+   else if (unlikely(force_mark))
+      svsim_mark_ex(mgr, dst, from_ingress, true);
+}
+
+static inline void svsim_slink_dispatch_word(rt_svsim_mgr_t *mgr,
+                                             const svsim_slink_word_t *wd,
+                                             uint64_t dw,
+                                             const uint64_t *sa,
+                                             const uint64_t *sb,
+                                             uint32_t w, bool src_two,
+                                             bool from_ingress)
+{
+   uint64_t u1m = dw & wd->unique1_mask;
+   if (u1m != 0) {
+      const uint32_t *u1_base = mgr->slink_dn_u1 + wd->u1_off;
+      if (likely(wd->u1_kind == SVSIM_U1_DIRECT)) {
+         do {
+            const unsigned bit = (unsigned)__builtin_ctzll(u1m);
+            u1m &= u1m - 1u;
+            const uint32_t dst = u1_base[bit];
+            const uint64_t va = (sa[w] >> bit) & 1u;
+            const uint64_t vb = src_two ? 0 : ((sb[w] >> bit) & 1u);
+            svsim_slink_update_word(mgr, dst, va, vb, from_ingress);
+         } while (u1m != 0);
+      }
+      else {
+         const uint64_t mask = wd->unique1_mask;
+         do {
+            const unsigned bit = (unsigned)__builtin_ctzll(u1m);
+            u1m &= u1m - 1u;
+            const uint32_t idx = (uint32_t)__builtin_popcountll(
+               mask & ((UINT64_C(1) << bit) - 1u));
+            const uint32_t dst = u1_base[idx];
+            const uint64_t va = (sa[w] >> bit) & 1u;
+            const uint64_t vb = src_two ? 0 : ((sb[w] >> bit) & 1u);
+            svsim_slink_update_word(mgr, dst, va, vb, from_ingress);
+         } while (u1m != 0);
+      }
+   }
+
+   for (uint32_t i = wd->sw_lo; i < wd->sw_hi; i++) {
+      const svsim_slink_t *e = &(mgr->slink_dn[i]);
+      if (!(dw & e->bit_mask))
+         continue;
+      const uint32_t sh = e->lsb_off & 63u;
+      const uint64_t va = (sa[w] & e->bit_mask) >> sh;
+      const uint64_t vb = src_two ? 0 : ((sb[w] & e->bit_mask) >> sh);
+      svsim_slink_update_word(mgr, e->target, va, vb, from_ingress);
+   }
+}
+
+__attribute__((noinline))
+static void svsim_slink_push_down(rt_svsim_mgr_t *mgr, uint32_t g,
+                                  bool from_ingress, bool force_mark)
+{
+   const uint32_t p = mgr->slink_dn_par_idx[g];
+   if (unlikely(p == SVSIM_NONE))
+      return;
+
+   const svsim_net_t *pn = &(mgr->nets[g]);
+   const uint32_t src_nw = pn->nwords;
+   const bool src_two = net_two_state(mgr, g);
+   const uint64_t *sa = net_a(mgr, g);
+   const uint64_t *sb = src_two ? NULL : net_b(mgr, g);
+   svsim_slink_par_t *par = &(mgr->slink_dn_par[p]);
+   uint64_t *pa = mgr->slink_dn_prev + par->prev_off;
+   uint64_t *pb = src_two ? NULL : pa + src_nw;
+
+   if (unlikely(!par->primed || force_mark)) {
+      memcpy(pa, sa, src_nw * sizeof(uint64_t));
+      if (!src_two)
+         memcpy(pb, sb, src_nw * sizeof(uint64_t));
+      par->primed = 1;
+      for (uint32_t i = mgr->slink_dn_lo[g]; i < par->cross_hi; i++)
+         svsim_slink_push_entry(mgr, &(mgr->slink_dn[i]), sa, sb, src_nw,
+                                src_two, from_ingress, force_mark);
+      return;
+   }
+
+   if (src_nw == 1) {
+      uint64_t dw = sa[0] ^ pa[0];
+      if (!src_two)
+         dw |= sb[0] ^ pb[0];
+      if (dw == 0)
+         return;
+      pa[0] = sa[0];
+      if (!src_two)
+         pb[0] = sb[0];
+      assert(par->cross_lo == par->cross_hi);
+      svsim_slink_dispatch_word(mgr, &(mgr->slink_dn_words[par->word_off]),
+                                dw, sa, sb, 0, src_two, from_ingress);
+      return;
+   }
+
+   uint64_t diff_stack[16];
+   uint64_t *diff = diff_stack;
+   uint64_t *diff_heap = NULL;
+   if (unlikely(src_nw > 16))
+      diff = diff_heap = xmalloc_array(src_nw, sizeof(uint64_t));
+
+   uint64_t any_diff = 0;
+   for (uint32_t w = 0; w < src_nw; w++) {
+      uint64_t dw = sa[w] ^ pa[w];
+      if (!src_two)
+         dw |= sb[w] ^ pb[w];
+      diff[w] = dw;
+      if (dw != 0) {
+         pa[w] = sa[w];
+         if (!src_two)
+            pb[w] = sb[w];
+         any_diff |= dw;
+      }
+   }
+   if (any_diff == 0) {
+      if (unlikely(diff_heap != NULL))
+         free(diff_heap);
+      return;
+   }
+
+   const svsim_slink_word_t *words = mgr->slink_dn_words + par->word_off;
+   for (uint32_t w = 0; w < src_nw; w++) {
+      const uint64_t dw = diff[w];
+      if (dw != 0)
+         svsim_slink_dispatch_word(mgr, &(words[w]), dw, sa, sb, w, src_two,
+                                   from_ingress);
+   }
+
+   for (uint32_t i = par->cross_lo; i < par->cross_hi; i++) {
+      const svsim_slink_t *e = &(mgr->slink_dn[i]);
+      const uint32_t w0 = e->lsb_off >> 6;
+      const uint32_t w1 = (e->lsb_off + e->width - 1u) >> 6;
+      bool hit = false;
+      for (uint32_t w = w0; w <= w1; w++) {
+         uint64_t m = ~UINT64_C(0);
+         if (w == w0)
+            m &= ~UINT64_C(0) << (e->lsb_off & 63u);
+         if (w == w1) {
+            const uint32_t end_rem = (e->lsb_off + e->width) & 63u;
+            if (end_rem != 0)
+               m &= (UINT64_C(1) << end_rem) - 1u;
+         }
+         if (diff[w] & m) {
+            hit = true;
+            break;
+         }
+      }
+      if (hit)
+         svsim_slink_push_entry(mgr, e, sa, sb, src_nw, src_two,
+                                from_ingress, false);
+   }
+
+   if (unlikely(diff_heap != NULL))
+      free(diff_heap);
 }
 
 __attribute__((noinline))
@@ -3701,6 +3928,11 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
       free(mgr->nets);
       free(mgr->slink_dn_lo);
       free(mgr->slink_dn);
+      free(mgr->slink_dn_par_idx);
+      free(mgr->slink_dn_par);
+      free(mgr->slink_dn_words);
+      free(mgr->slink_dn_u1);
+      free(mgr->slink_dn_prev);
       free(mgr->slink_up_lo);
       free(mgr->slink_up);
       free(mgr->fan);
@@ -5371,11 +5603,170 @@ static void svsim_build_slinks(rt_svsim_mgr_t *mgr)
       for (unsigned i = 0; i < dn_pairs.count; i++) {
          const spair_t p = dn_pairs.items[i];
          mgr->slink_dn[fill[p.src]++] = (svsim_slink_t){
-            .target  = p.dst,
-            .lsb_off = p.lsb_off,
-            .width   = p.width,
+            .target   = p.dst,
+            .lsb_off  = p.lsb_off,
+            .width    = p.width,
+            .bit_mask = 0,
          };
       }
+
+      mgr->slink_dn_par_idx = xmalloc_array(nnets, sizeof(uint32_t));
+      uint32_t npar = 0, total_words = 0, total_prev = 0;
+      uint32_t max_nw = 0, max_cnt = 0;
+      for (uint32_t g = 0; g < nnets; g++) {
+         const uint32_t cnt = mgr->slink_dn_lo[g + 1u] - mgr->slink_dn_lo[g];
+         if (cnt > 0) {
+            mgr->slink_dn_par_idx[g] = npar++;
+            const uint32_t nw = mgr->nets[g].nwords;
+            total_words += nw;
+            total_prev += net_two_state(mgr, g) ? nw : 2u * nw;
+            max_nw = MAX(max_nw, nw);
+            max_cnt = MAX(max_cnt, cnt);
+         }
+         else
+            mgr->slink_dn_par_idx[g] = SVSIM_NONE;
+      }
+
+      mgr->nslink_dn_par   = npar;
+      mgr->nslink_dn_words = total_words;
+      mgr->nslink_dn_prev  = total_prev;
+      mgr->slink_dn_par    = xcalloc_array(npar, sizeof(svsim_slink_par_t));
+      mgr->slink_dn_words  = xcalloc_array(total_words,
+                                           sizeof(svsim_slink_word_t));
+      mgr->slink_dn_prev   = xcalloc_array(total_prev, sizeof(uint64_t));
+
+      u32_list_t u1_buf = AINIT;
+      uint64_t *seen1 LOCAL = xmalloc_array(MAX(max_nw, 1u), sizeof(uint64_t));
+      uint64_t *dup1 LOCAL = xmalloc_array(MAX(max_nw, 1u), sizeof(uint64_t));
+      uint32_t *sw_cnt LOCAL = xmalloc_array(MAX(max_nw, 1u), sizeof(uint32_t));
+      uint32_t *sw_pos LOCAL = xmalloc_array(MAX(max_nw, 1u), sizeof(uint32_t));
+      svsim_slink_t *tmp LOCAL = xmalloc_array(MAX(max_cnt, 1u),
+                                               sizeof(svsim_slink_t));
+
+      uint32_t prev_pos = 0, word_pos = 0;
+      for (uint32_t g = 0; g < nnets; g++) {
+         const uint32_t p = mgr->slink_dn_par_idx[g];
+         if (p == SVSIM_NONE)
+            continue;
+         const uint32_t lo = mgr->slink_dn_lo[g];
+         const uint32_t hi = mgr->slink_dn_lo[g + 1u];
+         const uint32_t cnt = hi - lo;
+         const uint32_t src_nw = mgr->nets[g].nwords;
+         const bool src_two = net_two_state(mgr, g);
+
+         svsim_slink_par_t *par = &(mgr->slink_dn_par[p]);
+         par->prev_off = prev_pos;
+         prev_pos += src_two ? src_nw : 2u * src_nw;
+         par->word_off = word_pos;
+         word_pos += src_nw;
+         par->primed = 0;
+
+         svsim_slink_word_t *words = mgr->slink_dn_words + par->word_off;
+         memset(seen1, 0, src_nw * sizeof(uint64_t));
+         memset(dup1, 0, src_nw * sizeof(uint64_t));
+         memset(sw_cnt, 0, src_nw * sizeof(uint32_t));
+
+         for (uint32_t i = lo; i < hi; i++) {
+            const svsim_slink_t *e = &(mgr->slink_dn[i]);
+            if (mgr->nets[e->target].nwords == 1 && e->width == 1) {
+               const uint32_t w = e->lsb_off >> 6;
+               const uint64_t bit = UINT64_C(1) << (e->lsb_off & 63u);
+               assert(w < src_nw);
+               if (seen1[w] & bit)
+                  dup1[w] |= bit;
+               else
+                  seen1[w] |= bit;
+            }
+         }
+
+         for (uint32_t w = 0; w < src_nw; w++)
+            words[w].unique1_mask = seen1[w] & ~dup1[w];
+
+         uint32_t u1_total = 0;
+         for (uint32_t i = lo; i < hi; i++) {
+            const svsim_slink_t *e = &(mgr->slink_dn[i]);
+            const uint32_t w0 = e->lsb_off >> 6;
+            const uint32_t sh = e->lsb_off & 63u;
+            if (mgr->nets[e->target].nwords == 1 && sh + e->width <= 64u) {
+               assert(w0 < src_nw);
+               if (e->width == 1
+                   && (words[w0].unique1_mask & (UINT64_C(1) << sh)))
+                  u1_total++;
+               else
+                  sw_cnt[w0]++;
+            }
+         }
+
+         uint32_t pos = lo + u1_total;
+         for (uint32_t w = 0; w < src_nw; w++) {
+            words[w].sw_lo = pos;
+            sw_pos[w] = pos;
+            pos += sw_cnt[w];
+            words[w].sw_hi = pos;
+            const uint64_t m = words[w].unique1_mask;
+            if (m == 0) {
+               words[w].u1_kind = SVSIM_U1_NONE;
+               words[w].u1_off = 0;
+            }
+            else {
+               const unsigned pc = (unsigned)__builtin_popcountll(m);
+               words[w].u1_off = u1_buf.count;
+               if (pc >= 4) {
+                  words[w].u1_kind = SVSIM_U1_DIRECT;
+                  ARESERVE(u1_buf, u1_buf.count + 64u);
+                  for (unsigned b = 0; b < 64u; b++)
+                     u1_buf.items[u1_buf.count + b] = SVSIM_NONE;
+                  u1_buf.count += 64u;
+               }
+               else {
+                  words[w].u1_kind = SVSIM_U1_COMPACT;
+                  ARESERVE(u1_buf, u1_buf.count + pc);
+                  for (unsigned b = 0; b < pc; b++)
+                     u1_buf.items[u1_buf.count + b] = SVSIM_NONE;
+                  u1_buf.count += pc;
+               }
+            }
+         }
+         par->cross_lo = pos;
+         par->cross_hi = hi;
+         assert(pos <= hi);
+
+         memcpy(tmp, mgr->slink_dn + lo, cnt * sizeof(svsim_slink_t));
+         uint32_t u1_pos = lo, cross_pos = pos;
+         for (uint32_t k = 0; k < cnt; k++) {
+            svsim_slink_t e = tmp[k];
+            const uint32_t w0 = e.lsb_off >> 6;
+            const uint32_t sh = e.lsb_off & 63u;
+            if (mgr->nets[e.target].nwords == 1 && sh + e.width <= 64u) {
+               e.bit_mask = top_mask(e.width) << sh;
+               if (e.width == 1 && (words[w0].unique1_mask & e.bit_mask)) {
+                  mgr->slink_dn[u1_pos++] = e;
+                  const uint32_t idx = words[w0].u1_kind == SVSIM_U1_DIRECT
+                     ? sh
+                     : (uint32_t)__builtin_popcountll(
+                          words[w0].unique1_mask & ((UINT64_C(1) << sh) - 1u));
+                  u1_buf.items[words[w0].u1_off + idx] = e.target;
+               }
+               else
+                  mgr->slink_dn[sw_pos[w0]++] = e;
+            }
+            else {
+               e.bit_mask = 0;
+               mgr->slink_dn[cross_pos++] = e;
+            }
+         }
+         assert(u1_pos == lo + u1_total);
+         assert(cross_pos == hi);
+      }
+
+      assert(prev_pos == total_prev);
+      assert(word_pos == total_words);
+      if (u1_buf.count > 0) {
+         mgr->nslink_dn_u1 = u1_buf.count;
+         mgr->slink_dn_u1 = u1_buf.items;   // Ownership moves
+      }
+      else
+         ACLEAR(u1_buf);
    }
 
    if (up_pairs.count > 0) {
@@ -6809,6 +7200,16 @@ static void svsim_pack_meta_slab(rt_svsim_mgr_t *mgr)
       ? (size_t)(nnets + 1u) * sizeof(uint32_t) : 0;
    const size_t sz_sd    = mgr->slink_dn != NULL
       ? (size_t)MAX(mgr->nslink_dn, 1u) * sizeof(svsim_slink_t) : 0;
+   const size_t sz_sdpi  = mgr->slink_dn_par_idx != NULL
+      ? (size_t)MAX(nnets, 1u) * sizeof(uint32_t) : 0;
+   const size_t sz_sdp   = mgr->slink_dn_par != NULL
+      ? (size_t)MAX(mgr->nslink_dn_par, 1u) * sizeof(svsim_slink_par_t) : 0;
+   const size_t sz_sdw   = mgr->slink_dn_words != NULL
+      ? (size_t)MAX(mgr->nslink_dn_words, 1u) * sizeof(svsim_slink_word_t) : 0;
+   const size_t sz_sdu1  = mgr->slink_dn_u1 != NULL
+      ? (size_t)mgr->nslink_dn_u1 * sizeof(uint32_t) : 0;
+   const size_t sz_sdprv = mgr->slink_dn_prev != NULL
+      ? (size_t)MAX(mgr->nslink_dn_prev, 1u) * sizeof(uint64_t) : 0;
    const size_t sz_sulo  = mgr->slink_up_lo != NULL
       ? (size_t)(nnets + 1u) * sizeof(uint32_t) : 0;
    const size_t sz_su    = mgr->slink_up != NULL
@@ -6843,6 +7244,11 @@ static void svsim_pack_meta_slab(rt_svsim_mgr_t *mgr)
    ADD_SLICE(sz_nets);
    ADD_SLICE(sz_sdlo);
    ADD_SLICE(sz_sd);
+   ADD_SLICE(sz_sdpi);
+   ADD_SLICE(sz_sdp);
+   ADD_SLICE(sz_sdw);
+   ADD_SLICE(sz_sdu1);
+   ADD_SLICE(sz_sdprv);
    ADD_SLICE(sz_sulo);
    ADD_SLICE(sz_su);
    ADD_SLICE(sz_disp);
@@ -6885,6 +7291,11 @@ static void svsim_pack_meta_slab(rt_svsim_mgr_t *mgr)
    MOVE_SLICE(mgr->nets, sz_nets);
    MOVE_SLICE(mgr->slink_dn_lo, sz_sdlo);
    MOVE_SLICE(mgr->slink_dn, sz_sd);
+   MOVE_SLICE(mgr->slink_dn_par_idx, sz_sdpi);
+   MOVE_SLICE(mgr->slink_dn_par, sz_sdp);
+   MOVE_SLICE(mgr->slink_dn_words, sz_sdw);
+   MOVE_SLICE(mgr->slink_dn_u1, sz_sdu1);
+   MOVE_SLICE(mgr->slink_dn_prev, sz_sdprv);
    MOVE_SLICE(mgr->slink_up_lo, sz_sulo);
    MOVE_SLICE(mgr->slink_up, sz_su);
    MOVE_SLICE(mgr->disp, sz_disp);
@@ -7210,6 +7621,7 @@ void rt_svsim_reset(rt_model_t *m, rt_svsim_mgr_t *mgr)
    if (mgr->cen != NULL)
       census_after_reset(mgr);
 
+   svsim_slink_unprime_all(mgr);
    svsim_sync_all_next(mgr);
 
    // Every FF cone runs on its first edge
@@ -7789,6 +8201,7 @@ static void svsim_set_forced(rt_model_t *m, rt_signal_t *sig)
    FOR_SIG_NETS(mgr, sig, g) {
       svsim_check_fwdq(mgr, g);
       svsim_mem_unrelease(mgr, g);
+      svsim_slink_unprime(mgr, g);
       mgr->hot[g].flags |= SVSIM_NET_FORCED;
       svsim_mtab_update(mgr, g);
       svsim_pin_net(mgr, g);
@@ -7955,6 +8368,7 @@ bool rt_svsim_vpi_release_slice(rt_model_t *m, rt_signal_t *sig,
    FOR_SIG_NETS(mgr, sig, g) {
       svsim_check_fwdq(mgr, g);
       svsim_mem_unrelease(mgr, g);
+      svsim_slink_unprime(mgr, g);
       svsim_wake_comb_writers(mgr, g, true);
       svsim_arm_writers(mgr, g);
       const svsim_net_t *n = &(mgr->nets[g]);
@@ -7967,6 +8381,10 @@ bool rt_svsim_vpi_release_slice(rt_model_t *m, rt_signal_t *sig,
             APUSH(mgr->pubq, g);
          }
       }
+      if (!(mgr->hot[g].flags & SVSIM_NET_FORCED)
+          && mgr->slink_dn != NULL
+          && mgr->slink_dn_lo[g] < mgr->slink_dn_lo[g + 1u])
+         svsim_slink_push_down(mgr, g, false, false);
    }
    svsim_after_ingress(mgr, model_blocking_update(m));
    return true;

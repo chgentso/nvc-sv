@@ -3636,6 +3636,412 @@ START_TEST(test_rt_slink_safety_and_edges)
 }
 END_TEST
 
+static uint32_t sdiff_runs[32];
+
+CONE_FN(sdiff_obs)
+{
+   (void)tm;
+   if (mode != SVSIM_MODE_RESET) {
+      ck_assert_uint_lt(ctx->net_base, ARRAY_LEN(sdiff_runs));
+      sdiff_runs[ctx->net_base]++;
+   }
+   return SVSIM_OK;
+}
+
+CONE_FN(sdiff_copy256)
+{
+   (void)mode;
+   tset_wide(tm, ctx, 1, tn_a(tm, ctx, 0), tn_b(tm, ctx, 0));
+   return SVSIM_OK;
+}
+
+static rt_signal_t *fake_packed_sig(uint32_t width)
+{
+   const uint32_t nwords = (width + 63) / 64;
+   const size_t sz = 2 * (size_t)nwords * 8;
+   rt_signal_t *s = xcalloc(sizeof(rt_signal_t) + 3 * sz);
+   s->bit_width = width;
+   s->nexus.signal = s;
+   s->nexus.width = width;
+   s->shared.flags = SIG_F_PACKED | SIG_F_PACKED4;
+   s->shared.size = (uint32_t)sz;
+   return s;
+}
+
+START_TEST(test_rt_slink_diff_dispatch)
+{
+   // Wide 256-bit parent with:
+   // - Word 0: 6 unique 1-bit children (U1_DIRECT), 1 with posedge FF, 1 2-state,
+   //           2 colliding 1-bit children at bit 20, 1 multi-bit 8b child [47:40]
+   // - Word 1: 2 unique 1-bit children (U1_COMPACT), 1 multi-bit 2-state 16b [95:80]
+   // - Cross-word: 16b child [71:56] (spans w0..w1) and 96b child [223:128] (w2..w3)
+   tkernel_t k;
+   tk_init(&k);
+   memset(sdiff_runs, 0, sizeof(sdiff_runs));
+
+   const int sp256 = fake_sig(256, 0, 0);
+   const tnet_t n_par[] = {{ "p", 256, SVSIM_NET_INPUT, false, sp256 }};
+   const tnet_t n_b1_4s[] = {
+      { "b", 1, 0, true, sp256 },
+      { "d", 1, 0, false, -1 },
+   };
+   const tnet_t n_b1_2s[] = {
+      { "b", 1, SVSIM_NET_TWO_STATE, true, sp256 },
+      { "d", 1, SVSIM_NET_TWO_STATE, false, -1 },
+   };
+   const tnet_t n_ff_pos[] = {
+      { "clk", 1, SVSIM_NET_INPUT, false, sp256 },
+      { "rst", 1, SVSIM_NET_INPUT | SVSIM_NET_TWO_STATE, false, -1 },
+      { "q",   8, SVSIM_NET_FFW, false, -1 },
+   };
+   const tnet_t n_sw8[] = {
+      { "s", 8, 0, false, sp256 },
+      { "d", 1, 0, false, -1 },
+   };
+   const tnet_t n_sw16_2s[] = {
+      { "s", 16, SVSIM_NET_TWO_STATE, false, sp256 },
+      { "d",  1, SVSIM_NET_TWO_STATE, false, -1 },
+   };
+   const tnet_t n_cw16[] = {
+      { "c", 16, 0, false, sp256 },
+      { "d",  1, 0, false, -1 },
+   };
+   const tnet_t n_mw96[] = {
+      { "m", 96, 0, false, sp256 },
+      { "d",  1, 0, false, -1 },
+   };
+
+   const tcone_t c_obs[] = {{ SVSIM_CONE_COMB, SVSIM_CF_ARM_WAIT, {0}, 1, {1}, 1, -1, sdiff_obs }};
+   const tedge_t e_pos[] = {{ 0, SVSIM_EDGE_POS, false }};
+   const tcone_t c_ff[]  = {{ SVSIM_CONE_FF, 0, {2}, 1, {2}, 1, 0, slk_ff_inc }};
+
+   tmod_t *m_par  = tmod_new(k.mgr, "par256", n_par, 1, NULL, 0, NULL, 0);
+   tmod_t *m_b1   = tmod_new(k.mgr, "b1_4s",  n_b1_4s, 2, NULL, 0, c_obs, 1);
+   tmod_t *m_b1_2 = tmod_new(k.mgr, "b1_2s",  n_b1_2s, 2, NULL, 0, c_obs, 1);
+   tmod_t *m_ff   = tmod_new(k.mgr, "ff_b7",  n_ff_pos, 3, e_pos, 1, c_ff, 1);
+   tmod_t *m_sw8  = tmod_new(k.mgr, "sw8",    n_sw8, 2, NULL, 0, c_obs, 1);
+   tmod_t *m_sw16 = tmod_new(k.mgr, "sw16_2", n_sw16_2s, 2, NULL, 0, c_obs, 1);
+   tmod_t *m_cw16 = tmod_new(k.mgr, "cw16",   n_cw16, 2, NULL, 0, c_obs, 1);
+   tmod_t *m_mw96 = tmod_new(k.mgr, "mw96",   n_mw96, 2, NULL, 0, c_obs, 1);
+
+   // Register instances (net_base = registration order 0..13)
+   const int32_t opar[] = { 0 };
+   const int32_t ob0[]  = { 255, 0 };   // bit 0
+   const int32_t ob1[]  = { 254, 0 };   // bit 1 (2-state)
+   const int32_t ob7[]  = { 248, 0, 0 };// bit 7 (posedge FF)
+   const int32_t ob15[] = { 240, 0 };   // bit 15
+   const int32_t ob31[] = { 224, 0 };   // bit 31
+   const int32_t ob63[] = { 192, 0 };   // bit 63
+   const int32_t ob20[] = { 235, 0 };   // bit 20 (colliding pair!)
+   const int32_t osw8[] = { 208, 0 };   // bits [47:40]
+   const int32_t ob66[] = { 189, 0 };   // bit 66 (w1, U1_COMPACT)
+   const int32_t ob100[]= { 155, 0 };   // bit 100 (w1, 2-state, U1_COMPACT)
+   const int32_t osw16[]= { 160, 0 };   // bits [95:80] (w1, 2-state)
+   const int32_t ocw16[]= { 184, 0 };   // bits [71:56] (cross w0..w1)
+   const int32_t omw96[]= { 32, 0 };    // bits [223:128] (w2..w3)
+
+   enum {
+      I_PAR, I_B0, I_B1, I_FF7, I_B15, I_B31, I_B63,
+      I_COL_A, I_COL_B, I_SW8, I_B66, I_B100, I_SW16, I_CW16, I_MW96,
+      N_INST
+   };
+   tinst_t *insts[N_INST];
+   insts[I_PAR]   = tinst_new_off(k.mgr, m_par,  n_par,     NULL, opar);
+   insts[I_B0]    = tinst_new_off(k.mgr, m_b1,   n_b1_4s,   NULL, ob0);
+   insts[I_B1]    = tinst_new_off(k.mgr, m_b1_2, n_b1_2s,   NULL, ob1);
+   insts[I_FF7]   = tinst_new_off(k.mgr, m_ff,   n_ff_pos,  NULL, ob7);
+   insts[I_B15]   = tinst_new_off(k.mgr, m_b1,   n_b1_4s,   NULL, ob15);
+   insts[I_B31]   = tinst_new_off(k.mgr, m_b1,   n_b1_4s,   NULL, ob31);
+   insts[I_B63]   = tinst_new_off(k.mgr, m_b1,   n_b1_4s,   NULL, ob63);
+   insts[I_COL_A] = tinst_new_off(k.mgr, m_b1,   n_b1_4s,   NULL, ob20);
+   insts[I_COL_B] = tinst_new_off(k.mgr, m_b1,   n_b1_4s,   NULL, ob20);
+   insts[I_SW8]   = tinst_new_off(k.mgr, m_sw8,  n_sw8,     NULL, osw8);
+   insts[I_B66]   = tinst_new_off(k.mgr, m_b1,   n_b1_4s,   NULL, ob66);
+   insts[I_B100]  = tinst_new_off(k.mgr, m_b1_2, n_b1_2s,   NULL, ob100);
+   insts[I_SW16]  = tinst_new_off(k.mgr, m_sw16, n_sw16_2s, NULL, osw16);
+   insts[I_CW16]  = tinst_new_off(k.mgr, m_cw16, n_cw16,    NULL, ocw16);
+   insts[I_MW96]  = tinst_new_off(k.mgr, m_mw96, n_mw96,    NULL, omw96);
+
+   ck_assert(rt_svsim_finish_now(k.mgr));
+   rt_svsim_stats_t rts;
+   rt_svsim_get_stats(k.mgr, &rts);
+   // Colliding pair at bit 20 unifies into 1 global net -> 13 slink_dn links
+   ck_assert_int_eq(rts.slink_dn, 13);
+
+   tk_reset(&k);
+   const uint32_t g_par  = rt_svsim_net_id(&(insts[I_PAR]->ctx), 0);
+   const uint32_t g_b0   = rt_svsim_net_id(&(insts[I_B0]->ctx), 0);
+   const uint32_t g_b1   = rt_svsim_net_id(&(insts[I_B1]->ctx), 0);
+   const uint32_t g_q7   = rt_svsim_net_id(&(insts[I_FF7]->ctx), 2);
+   const uint32_t g_b20  = rt_svsim_net_id(&(insts[I_COL_A]->ctx), 0);
+   const uint32_t g_sw8  = rt_svsim_net_id(&(insts[I_SW8]->ctx), 0);
+   const uint32_t g_b66  = rt_svsim_net_id(&(insts[I_B66]->ctx), 0);
+   const uint32_t g_b100 = rt_svsim_net_id(&(insts[I_B100]->ctx), 0);
+   const uint32_t g_sw16 = rt_svsim_net_id(&(insts[I_SW16]->ctx), 0);
+   const uint32_t g_cw16 = rt_svsim_net_id(&(insts[I_CW16]->ctx), 0);
+   const uint32_t g_mw96 = rt_svsim_net_id(&(insts[I_MW96]->ctx), 0);
+
+   uint64_t v0 = 0;
+   rt_svsim_ingress(k.mgr, g_q7, &v0, &v0, false);
+   uint64_t pa[4] = {}, pb[4] = {};
+
+   // 1. Toggle ONLY bit 0 -> ONLY I_B0 runs; all other siblings untouched
+   pa[0] = UINT64_C(1);
+   rt_svsim_ingress(k.mgr, g_par, pa, pb, false);
+   ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_UPDATE));
+   ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_PROCESS));
+   ck_assert_uint_eq(tk_value(&k, g_b0, NULL), 1);
+   ck_assert_uint_eq(sdiff_runs[I_B0], 1);
+   for (unsigned idx = I_B1; idx < N_INST; idx++)
+      ck_assert_uint_eq(sdiff_runs[idx], 0);
+   ck_assert_uint_eq(tk_value(&k, g_q7, NULL), 0);
+
+   // 2. 2-state zero_b safety on U1_DIRECT child bit 1: X -> stays 0, then 1 -> runs
+   pa[0] |= UINT64_C(1) << 1;
+   pb[0] |= UINT64_C(1) << 1;
+   rt_svsim_ingress(k.mgr, g_par, pa, pb, false);
+   ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_UPDATE));
+   ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_PROCESS));
+   uint64_t da = 99, db = 99;
+   rt_svsim_net_value(k.mgr, g_b1, &da, &db);
+   ck_assert_uint_eq(da, 0);
+   ck_assert_uint_eq(db, 0);
+   ck_assert_uint_eq(sdiff_runs[I_B1], 0);
+
+   pb[0] &= ~(UINT64_C(1) << 1);
+   rt_svsim_ingress(k.mgr, g_par, pa, pb, false);
+   ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_UPDATE));
+   ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_PROCESS));
+   rt_svsim_net_value(k.mgr, g_b1, &da, &db);
+   ck_assert_uint_eq(da, 1);
+   ck_assert_uint_eq(db, 0);
+   ck_assert_uint_eq(sdiff_runs[I_B1], 1);
+   ck_assert_uint_eq(sdiff_runs[I_B0], 1);   // Sibling untouched
+
+   // 3. Posedge on bit 7 -> FF increments; sibling bit 15 does not trigger FF
+   pa[0] |= UINT64_C(1) << 7;
+   rt_svsim_ingress(k.mgr, g_par, pa, pb, false);
+   ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_UPDATE));
+   ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_PROCESS));
+   rt_svsim_commit(NULL, k.mgr);
+   ck_assert_uint_eq(tk_value(&k, g_q7, NULL), 1);
+
+   pa[0] |= UINT64_C(1) << 15;
+   rt_svsim_ingress(k.mgr, g_par, pa, pb, false);
+   ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_UPDATE));
+   ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_PROCESS));
+   rt_svsim_commit(NULL, k.mgr);
+   ck_assert_uint_eq(tk_value(&k, g_q7, NULL), 1);
+   ck_assert_uint_eq(sdiff_runs[I_B15], 1);
+
+   // 4. Bit 20 observers (both I_COL_A and I_COL_B) run on bit 20 change
+   pa[0] |= UINT64_C(1) << 20;
+   rt_svsim_ingress(k.mgr, g_par, pa, pb, false);
+   ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_UPDATE));
+   ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_PROCESS));
+   ck_assert_uint_eq(tk_value(&k, g_b20, NULL), 1);
+   ck_assert_uint_eq(sdiff_runs[I_COL_A], 1);
+   ck_assert_uint_eq(sdiff_runs[I_COL_B], 1);
+
+   // 5. Multi-bit single-word sw8 [47:40] and 2-state sw16 [95:80] with X mask
+   pa[0] |= UINT64_C(0xa5) << 40;
+   pb[0] |= UINT64_C(0x0f) << 40;
+   rt_svsim_ingress(k.mgr, g_par, pa, pb, false);
+   ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_UPDATE));
+   ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_PROCESS));
+   rt_svsim_net_value(k.mgr, g_sw8, &da, &db);
+   ck_assert_uint_eq(da, 0xa5u);
+   ck_assert_uint_eq(db, 0x0fu);
+   ck_assert_uint_eq(sdiff_runs[I_SW8], 1);
+   ck_assert_uint_eq(sdiff_runs[I_SW16], 0);
+   ck_assert_uint_eq(sdiff_runs[I_CW16], 0);
+   ck_assert_uint_eq(sdiff_runs[I_MW96], 0);
+
+   pa[1] |= UINT64_C(0x1234) << 16;   // bits [95:80] = word 1 [31:16]
+   pb[1] |= UINT64_C(0x00ff) << 16;
+   rt_svsim_ingress(k.mgr, g_par, pa, pb, false);
+   ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_UPDATE));
+   ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_PROCESS));
+   rt_svsim_net_value(k.mgr, g_sw16, &da, &db);
+   ck_assert_uint_eq(da, 0x1200u);   // a & ~b, zero_b untouched
+   ck_assert_uint_eq(db, 0);
+   ck_assert_uint_eq(sdiff_runs[I_SW16], 1);
+   ck_assert_uint_eq(sdiff_runs[I_B66], 0);
+   ck_assert_uint_eq(sdiff_runs[I_B100], 0);
+
+   // 6. U1_COMPACT in word 1: bit 100 (word 1 bit 36) and bit 66 (word 1 bit 2, also in cw16)
+   pa[1] |= UINT64_C(1) << 36;
+   rt_svsim_ingress(k.mgr, g_par, pa, pb, false);
+   ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_UPDATE));
+   ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_PROCESS));
+   ck_assert_uint_eq(tk_value(&k, g_b100, NULL), 1);
+   ck_assert_uint_eq(sdiff_runs[I_B100], 1);
+   ck_assert_uint_eq(sdiff_runs[I_B66], 0);
+   ck_assert_uint_eq(sdiff_runs[I_CW16], 0);
+
+   pa[1] |= UINT64_C(1) << 2;   // bit 66 -> updates both b66 and cw16 [71:56]
+   rt_svsim_ingress(k.mgr, g_par, pa, pb, false);
+   ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_UPDATE));
+   ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_PROCESS));
+   ck_assert_uint_eq(tk_value(&k, g_b66, NULL), 1);
+   ck_assert_uint_eq(sdiff_runs[I_B66], 1);
+   ck_assert_uint_eq(sdiff_runs[I_CW16], 1);
+   ck_assert_uint_eq(tk_value(&k, g_cw16, NULL), UINT64_C(1) << (66 - 56));
+
+   // 7. Cross-word cw16 low half (bit 58 in word 0) and multi-word mw96 [223:128]
+   pa[0] |= UINT64_C(0xab) << 56;
+   rt_svsim_ingress(k.mgr, g_par, pa, pb, false);
+   ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_UPDATE));
+   ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_PROCESS));
+   ck_assert_uint_eq(sdiff_runs[I_CW16], 2);
+   ck_assert_uint_eq(tk_value(&k, g_cw16, NULL),
+                     (UINT64_C(1) << 10) | UINT64_C(0xab));
+   ck_assert_uint_eq(sdiff_runs[I_B63], 1);   // bit 63 is MSB of 0xab!
+   ck_assert_uint_eq(sdiff_runs[I_MW96], 0);
+
+   pa[2] = UINT64_C(0xdeadbeefcafebabe);
+   pa[3] = UINT64_C(0x13579bdf);
+   pb[3] = UINT64_C(0x0000000f);
+   rt_svsim_ingress(k.mgr, g_par, pa, pb, false);
+   ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_UPDATE));
+   ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_PROCESS));
+   uint64_t ma[2] = {}, mb[2] = {};
+   rt_svsim_net_value(k.mgr, g_mw96, ma, mb);
+   ck_assert_uint_eq(ma[0], UINT64_C(0xdeadbeefcafebabe));
+   ck_assert_uint_eq(ma[1], UINT64_C(0x13579bdf));
+   ck_assert_uint_eq(mb[0], 0);
+   ck_assert_uint_eq(mb[1], UINT64_C(0x0000000f));
+   ck_assert_uint_eq(sdiff_runs[I_MW96], 1);
+   ck_assert_uint_eq(sdiff_runs[I_CW16], 2);   // Untouched
+
+   tk_free(&k);
+   for (unsigned idx = 0; idx < N_INST; idx++)
+      free(insts[idx]);
+   TFREE_MOD(m_par); TFREE_MOD(m_b1); TFREE_MOD(m_b1_2); TFREE_MOD(m_ff);
+   TFREE_MOD(m_sw8); TFREE_MOD(m_sw16); TFREE_MOD(m_cw16); TFREE_MOD(m_mw96);
+
+   // 8. Force + parent change + release with real kernel ops:
+   //    released child must immediately pick up the updated parent value
+   rt_model_t *m = model_new(get_jit(), NULL);
+   rt_svsim_mgr_t *fmgr = rt_svsim_mgr_new(m, NULL, NULL);
+   *rt_svsim_model_ref(m) = fmgr;
+   rt_signal_t *fsig = fake_packed_sig(256);
+
+   const tnet_t fn_drv[] = {
+      { "src", 256, SVSIM_NET_INPUT, false, -1 },
+      { "p",   256, SVSIM_NET_PUB, false, -1 },
+   };
+   const tcone_t fc_drv[] = {
+      { SVSIM_CONE_ASSIGN, 0, {0}, 1, {1}, 1, -1, sdiff_copy256 },
+   };
+   const tnet_t fn_ch[] = {{ "c", 1, 0, false, -1 }};
+   tmod_t *fm_drv = tmod_new(fmgr, "fdrv", fn_drv, 2, NULL, 0, fc_drv, 1);
+   tmod_t *fm_ch  = tmod_new(fmgr, "fch",  fn_ch,  1, NULL, 0, NULL, 0);
+
+   tinst_t *fi_drv = xcalloc(sizeof(tinst_t));
+   tinst_t *fi_c5  = xcalloc(sizeof(tinst_t));
+   tinst_t *fi_c10 = xcalloc(sizeof(tinst_t));
+   sig_shared_t *s_drv[2] = { NULL, &(fsig->shared) };
+   sig_shared_t *s_ch[1]  = { &(fsig->shared) };
+   const int32_t o_drv[2] = { 0, 0 };
+   const int32_t o_c5[1]  = { 250 };   // bit 5
+   const int32_t o_c10[1] = { 245 };   // bit 10
+   rt_svsim_add_instance(fmgr, fm_drv->mod, &(fi_drv->ctx), s_drv, o_drv,
+                         fi_drv->slots);
+   rt_svsim_add_instance(fmgr, fm_ch->mod, &(fi_c5->ctx), s_ch, o_c5,
+                         fi_c5->slots);
+   rt_svsim_add_instance(fmgr, fm_ch->mod, &(fi_c10->ctx), s_ch, o_c10,
+                         fi_c10->slots);
+
+   rt_svsim_reset(m, fmgr);
+   bool prog = false;
+   ck_assert(rt_svsim_eval_reset(m, fmgr, true, &prog));
+   rt_svsim_mark_reset_edges(fmgr);
+   const uint32_t fg_src = rt_svsim_net_id(&(fi_drv->ctx), 0);
+   const uint32_t fg_c5  = rt_svsim_net_id(&(fi_c5->ctx), 0);
+   const uint32_t fg_c10 = rt_svsim_net_id(&(fi_c10->ctx), 0);
+
+   // Seed src = 0 -> primes P = 0, c5 = 0, c10 = 0
+   uint64_t fsa[4] = {}, fsb[4] = {};
+   rt_svsim_ingress(fmgr, fg_src, fsa, fsb, false);
+   ck_assert(rt_svsim_eval(m, fmgr, SVSIM_SLOT_UPDATE));
+   ck_assert(rt_svsim_eval(m, fmgr, SVSIM_SLOT_PROCESS));
+   rt_svsim_net_value(fmgr, fg_c5, &da, &db);
+   ck_assert_uint_eq(da, 0);
+   ck_assert_uint_eq(db, 0);
+
+   // Force c5 (bit 5, MSB off 250) to 1
+   rt_svsim_put_packed(m, fsig, 250, 1, 1, 0, PACK_SRC_SCALAR, true);
+   rt_svsim_net_value(fmgr, fg_c5, &da, &db);
+   ck_assert_uint_eq(da, 1);
+
+   // Parent changes: bit 10 -> 1, bit 5 remains 0 in src -> c10 updates, c5 stays forced 1
+   fsa[0] = UINT64_C(1) << 10;
+   rt_svsim_ingress(fmgr, fg_src, fsa, fsb, false);
+   ck_assert(rt_svsim_eval(m, fmgr, SVSIM_SLOT_UPDATE));
+   ck_assert(rt_svsim_eval(m, fmgr, SVSIM_SLOT_PROCESS));
+   rt_svsim_net_value(fmgr, fg_c10, &da, &db);
+   ck_assert_uint_eq(da, 1);
+   rt_svsim_net_value(fmgr, fg_c5, &da, &db);
+   ck_assert_uint_eq(da, 1);
+
+   // Release c5 -> immediately picks up parent's bit 5 value (0)!
+   ck_assert(rt_svsim_vpi_release_slice(m, fsig, 250, 1));
+   rt_svsim_release_now(m, fsig);
+   rt_svsim_net_value(fmgr, fg_c5, &da, &db);
+   ck_assert_uint_eq(da, 0);
+   ck_assert_uint_eq(db, 0);
+
+   // Subsequent parent change to bit 5 -> 1 propagates to c5
+   fsa[0] |= UINT64_C(1) << 5;
+   rt_svsim_ingress(fmgr, fg_src, fsa, fsb, false);
+   ck_assert(rt_svsim_eval(m, fmgr, SVSIM_SLOT_UPDATE));
+   ck_assert(rt_svsim_eval(m, fmgr, SVSIM_SLOT_PROCESS));
+   rt_svsim_net_value(fmgr, fg_c5, &da, &db);
+   ck_assert_uint_eq(da, 1);
+
+   *rt_svsim_model_ref(m) = NULL;
+   rt_svsim_mgr_free(fmgr);
+   model_free(m);
+   free(fsig);
+   free(fi_drv); free(fi_c5); free(fi_c10);
+   TFREE_MOD(fm_drv); TFREE_MOD(fm_ch);
+
+   // 9. Wide parent with src_nw > 16 (1152 bits = 18 words -> diff_heap path)
+   tkernel_t hk;
+   tk_init(&hk);
+   const int sh1152 = fake_sig(1152, 0, 0);
+   const tnet_t hn_par[] = {{ "p", 1152, SVSIM_NET_INPUT, false, sh1152 }};
+   const tnet_t hn_b1[]  = {{ "b", 1, 0, true, sh1152 }};
+   const tnet_t hn_cw[]  = {{ "c", 16, 0, true, sh1152 }};
+   tmod_t *hm_par = tmod_new(hk.mgr, "hpar", hn_par, 1, NULL, 0, NULL, 0);
+   tmod_t *hm_b1  = tmod_new(hk.mgr, "hb1",  hn_b1,  1, NULL, 0, NULL, 0);
+   tmod_t *hm_cw  = tmod_new(hk.mgr, "hcw",  hn_cw,  1, NULL, 0, NULL, 0);
+   const int32_t hop[] = { 0 };
+   const int32_t hob[] = { 0 };     // bit 1151 (word 17, bit 63)
+   const int32_t hoc[] = { 56 };    // bits [1095:1080] (spans word 16..17)
+   tinst_t *hi_p = tinst_new_off(hk.mgr, hm_par, hn_par, NULL, hop);
+   tinst_t *hi_b = tinst_new_off(hk.mgr, hm_b1,  hn_b1,  NULL, hob);
+   tinst_t *hi_c = tinst_new_off(hk.mgr, hm_cw,  hn_cw,  NULL, hoc);
+   tk_reset(&hk);
+   const uint32_t hg_p = rt_svsim_net_id(&(hi_p->ctx), 0);
+   const uint32_t hg_b = rt_svsim_net_id(&(hi_b->ctx), 0);
+   const uint32_t hg_c = rt_svsim_net_id(&(hi_c->ctx), 0);
+   uint64_t ha[18] = {}, hb[18] = {};
+   ha[17] = UINT64_C(1) << 63;
+   rt_svsim_ingress(hk.mgr, hg_p, ha, hb, false);
+   ck_assert_uint_eq(tk_value(&hk, hg_b, NULL), 1);
+   ck_assert_uint_eq(tk_value(&hk, hg_c, NULL), 0);
+   ha[16] = UINT64_C(0xef) << 56;
+   ha[17] |= UINT64_C(0xbe);
+   rt_svsim_ingress(hk.mgr, hg_p, ha, hb, false);
+   ck_assert_uint_eq(tk_value(&hk, hg_c, NULL), UINT64_C(0xbeef));
+   tk_free(&hk);
+   free(hi_p); free(hi_b); free(hi_c);
+   TFREE_MOD(hm_par); TFREE_MOD(hm_b1); TFREE_MOD(hm_cw);
+}
+END_TEST
+
 Suite *get_svsim_tests(void)
 {
    Suite *s = suite_create("svsim");
@@ -3666,6 +4072,7 @@ Suite *get_svsim_tests(void)
    tcase_add_test(tc, test_rt_l0_hdr_and_mtab);
    tcase_add_test(tc, test_rt_slink_map_and_wide);
    tcase_add_test(tc, test_rt_slink_safety_and_edges);
+   tcase_add_test(tc, test_rt_slink_diff_dispatch);
    suite_add_tcase(s, tc);
 
    return s;
