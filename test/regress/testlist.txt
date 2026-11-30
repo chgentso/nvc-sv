@@ -3650,3 +3650,4 @@ vlog_island_force_imm1 verilog
 vlog_island_recheck2 shell
 svsim_force_imm1 shell
 vlog_wide_inline6 verilog,gold
+svsim_2state1   shell

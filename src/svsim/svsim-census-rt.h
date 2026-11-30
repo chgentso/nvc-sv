@@ -1064,7 +1064,7 @@ static void census_report(rt_svsim_mgr_t *mgr)
    }
 
    // Memory
-   const uint64_t arena_bytes = 4 * (uint64_t)mgr->arena_words * 8;
+   const uint64_t arena_bytes = 2 * (uint64_t)mgr->next_words * 8;
    uint64_t desc_bytes = 0;
    for (unsigned m = 0; m < nmod; m++)
       desc_bytes += mgr->modules.items[m]->desc.hdr->total_bytes;
