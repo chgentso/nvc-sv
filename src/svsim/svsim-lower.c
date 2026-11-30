@@ -20,6 +20,7 @@
 #include "hash.h"
 #include "ident.h"
 #include "option.h"
+#include "svsim/svsim-auto.h"
 #include "svsim/svsim-census.h"
 #include "svsim/svsim-lower.h"
 #include "svsim/svsim.h"
@@ -190,7 +191,7 @@ const char *vlog_svsim_fallback_str(svsim_fallback_t why)
       "none", "engine off", "islands mode", "debug statements", "coverage",
       "threads", "run option", "mixed language", "generate body",
       "not implemented", "interface", "no cones", "comb cycle",
-      "excluded",
+      "excluded", "auto",
    };
    assert(why <= SVSIM_FB_LAST);
    return map[why];
@@ -213,8 +214,11 @@ void vlog_svsim_set_run_fallback(bool fallback)
 
 svsim_fallback_t vlog_svsim_design_fallback(bool cover_counts)
 {
-   if (opt_get_int(OPT_SV_ENGINE) != SV_ENGINE_FAST)
+   const int engine = opt_get_int(OPT_SV_ENGINE);
+   if (engine == SV_ENGINE_ISLANDS)
       return SVSIM_FB_ENGINE_OFF;
+   else if (engine == SV_ENGINE_AUTO && !svsim_auto_any())
+      return SVSIM_FB_ENGINE_OFF;   // Auto chose the islands everywhere
    else if (opt_get_int(OPT_RTL_ISLANDS) != RTL_ISLANDS_HIER)
       return SVSIM_FB_ISLANDS_MODE;
    else if (opt_get_int(OPT_DEBUG_STMTS))
@@ -227,6 +231,14 @@ svsim_fallback_t vlog_svsim_design_fallback(bool cover_counts)
       return SVSIM_FB_RUN_OPTION;
    else
       return SVSIM_FB_NONE;
+}
+
+// Whether svsim may run BODY: always with --sv-engine=fast, and with
+// --sv-engine=auto when it chose svsim for the subtrees of its instances
+bool vlog_svsim_body_selected(vlog_node_t body)
+{
+   return opt_get_int(OPT_SV_ENGINE) != SV_ENGINE_AUTO
+      || svsim_auto_selects(body);
 }
 
 // NVC_SVSIM_EXCLUDE=GLOB[,GLOB...]: module bodies whose qualified name
@@ -2428,7 +2440,8 @@ vlog_svsim_ctx_t *vlog_svsim_prepare(vlog_node_t body, ident_t qual,
    if (why == SVSIM_FB_ENGINE_OFF)
       return NULL;   // Silent: the normal case
 
-   if (why != SVSIM_FB_NONE && svsim_strict())
+   if (why != SVSIM_FB_NONE && svsim_strict()
+       && opt_get_int(OPT_SV_ENGINE) == SV_ENGINE_FAST)
       fatal("NVC_SVSIM_STRICT: --sv-engine=fast falls back to RTL islands "
             "for the whole design (%s)", vlog_svsim_fallback_str(why));
 
@@ -2443,6 +2456,8 @@ vlog_svsim_ctx_t *vlog_svsim_prepare(vlog_node_t body, ident_t qual,
          why = SVSIM_FB_INTERFACE;
       else if (svsim_excluded(qual))
          why = SVSIM_FB_EXCLUDED;
+      else if (!vlog_svsim_body_selected(body))
+         why = SVSIM_FB_AUTO;
       else
          m = svsim_model_build(body, qual, is_mixed, inst_mu, hide, &why);
    }
@@ -2613,7 +2628,7 @@ void vlog_svsim_emit_init(vlog_svsim_ctx_t *ctx, mir_unit_t *inst_mu,
 void vlog_svsim_emit_gen_binds(mir_context_t *mc, mir_unit_t *mu,
                                vlog_node_t body, ident_t qual)
 {
-   if (opt_get_int(OPT_SV_ENGINE) != SV_ENGINE_FAST)
+   if (opt_get_int(OPT_SV_ENGINE) == SV_ENGINE_ISLANDS)
       return;
 
    int hops = 0;

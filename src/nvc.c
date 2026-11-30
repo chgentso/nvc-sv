@@ -45,6 +45,7 @@
 #include "scandeps.h"
 #include "sdf/sdf-phase.h"
 #include "svsim/svsim-lower.h"
+#include "svsim/svsim-auto.h"
 #include "tcl/tcl-shell.h"
 #include "thread.h"
 #include "vhpi/vhpi-model.h"
@@ -270,9 +271,11 @@ static void parse_sv_engine_option(const char *arg)
       opt_set_int(OPT_SV_ENGINE, SV_ENGINE_FAST);
    else if (strcasecmp(arg, "islands") == 0)
       opt_set_int(OPT_SV_ENGINE, SV_ENGINE_ISLANDS);
+   else if (strcasecmp(arg, "auto") == 0)
+      opt_set_int(OPT_SV_ENGINE, SV_ENGINE_AUTO);
    else
       fatal("invalid $bold$--sv-engine$$ option '%s' "
-            "(expected islands or fast)", arg);
+            "(expected islands, fast, or auto)", arg);
 }
 
 static void parse_two_state_option(const char *arg)
@@ -1181,6 +1184,10 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
 
    vhpi_run_callbacks(vhpiCbStartOfElaboration);
 
+   // --sv-engine=auto decides once the whole design is elaborated:
+   // until then everything is lowered for the RTL islands
+   svsim_auto_reset();
+
    // With -e and -r in one command the run uses this lowering, so the
    // run options that need the RTL islands take effect here
    if (next_cmd < argc && argv[next_cmd][1] == 'r')
@@ -1200,6 +1207,10 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
    if (meta.rtl_islands == RTL_ISLANDS_HIER
        && opt_get_int(OPT_SV_ENGINE) == SV_ENGINE_FAST)
       meta.rtl_islands = RTL_ISLANDS_META_SVSIM;
+   // --sv-engine=auto: a flag of its own, so that a library read by a
+   // version without it runs in the RTL islands
+   meta.sv_auto = meta.rtl_islands == RTL_ISLANDS_HIER
+      && opt_get_int(OPT_SV_ENGINE) == SV_ENGINE_AUTO;
    meta.two_state = opt_get_int(OPT_TWO_STATE);
    meta.island_spec = opt_get_int(OPT_ISLAND_SPEC);
 
@@ -1237,6 +1248,20 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       fbuf_close(f, NULL);
 
       progress("dumping coverage data");
+   }
+
+   if (next_cmd < argc && argv[next_cmd][1] == 'r' && reheat_sv_auto(e)) {
+      // --sv-engine=auto runs part of the design in svsim: the run lowers
+      // it again from the elaborated design as a separate -r does
+      model_free(state->model);
+      jit_free(state->jit);
+      unit_registry_free(state->registry);
+      mir_context_free(state->mir);
+      state->model = NULL;
+      state->jit = NULL;
+      state->registry = NULL;
+      state->mir = NULL;
+      vlog_lower_forget_context();
    }
 
    argc -= next_cmd - 1;
@@ -1683,7 +1708,8 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
    }
    else {
       opt_set_int(OPT_RTL_ISLANDS, meta->rtl_islands);
-      opt_set_int(OPT_SV_ENGINE, SV_ENGINE_ISLANDS);
+      opt_set_int(OPT_SV_ENGINE, meta->sv_auto ? SV_ENGINE_AUTO
+                  : SV_ENGINE_ISLANDS);
    }
    if (meta->two_state && opt_get_int(OPT_TWO_STATE) == TWO_STATE_OFF)
       opt_set_int(OPT_TWO_STATE, meta->two_state);
@@ -1772,6 +1798,10 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
    }
 
    access_plan = access_plan_ready(access_plan);
+
+   // The engines --sv-engine=auto chose while the design was elaborated
+   // (-e and -r in one command) or lowered
+   svsim_auto_report();
 
    if (nplusargs > 0)
       vhpi_set_plusargs(state->vhpi, nplusargs, plusargs);
@@ -3163,10 +3193,11 @@ static void usage(void)
            { "--no-save", "Do not save the elaborated design to disk" },
            { "--rtl-islands[={off,module,hier}]",
              "Enable compiled RTL island partitioning (default hier)" },
-           { "--sv-engine={islands,fast}",
-             "Run SystemVerilog RTL in compiled islands (default) or in "
+           { "--sv-engine={islands,fast,auto}",
+             "Run SystemVerilog RTL in compiled islands (default), in "
              "the experimental fine-grained engine (also with --wave and "
-             "plug-ins)" },
+             "plug-ins), or choose one of them for each top-level Verilog "
+             "subtree (override with NVC_SV_ENGINE)" },
            { "--2state[={off,islands,all}]",
              "Enable 2-state SystemVerilog simulation (default off)" },
            { "--island-spec, --no-island-spec",

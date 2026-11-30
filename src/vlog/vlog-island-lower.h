@@ -78,6 +78,7 @@ void vlog_island_lower_emit_funcs(vlog_island_lower_ctx_t *ctx,
 void vlog_island_lower_free(vlog_island_lower_ctx_t *ctx);
 void vlog_island_lower_lazy_gen(bool allow);
 bool vlog_island_lower_keep_arena(void);
+void vlog_island_lower_forget(void);
 
 // While set, the declarations in DECLS count as signals of the instance
 // although their kernel signals are not made yet (svsim, --access)

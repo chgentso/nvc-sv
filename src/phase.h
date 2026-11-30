@@ -53,6 +53,7 @@ unsigned elab_black_boxes(void);
 void elab_set_generic(const char *name, const char *value);
 
 // Reinitialise elaborated design
+bool reheat_sv_auto(tree_t top);
 void reheat(tree_t top, unit_registry_t *ur, mir_context_t *mc,
             cover_data_t *cover, rt_model_t *m);
 

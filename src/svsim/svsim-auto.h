@@ -1,0 +1,45 @@
+//
+//  Copyright (C) 2026  Nick Gasson
+//
+//  This program is free software: you can redistribute it and/or modify
+//  it under the terms of the GNU General Public License as published by
+//  the Free Software Foundation, either version 3 of the License, or
+//  (at your option) any later version.
+//
+//  This program is distributed in the hope that it will be useful,
+//  but WITHOUT ANY WARRANTY; without even the implied warranty of
+//  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+//  GNU General Public License for more details.
+//
+//  You should have received a copy of the GNU General Public License
+//  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+//
+
+#ifndef _SVSIM_AUTO_H
+#define _SVSIM_AUTO_H
+
+// --sv-engine=auto: chooses svsim or the RTL islands for each top-level
+// Verilog subtree of the elaborated design before it is lowered
+
+#include "prim.h"
+#include "vlog/vlog-island.h"
+
+// Decides the engine of every Verilog subtree below TOP (a T_ELAB tree)
+// unless it was decided for TOP already.  FIND_MOD resolves the module of
+// an instance list for the island analysis.  Returns whether any body
+// runs in svsim.
+bool svsim_auto_decide(tree_t top, vlog_find_mod_fn_t find_mod, void *ctx);
+
+// Forgets the decision: the design is elaborated again
+void svsim_auto_reset(void);
+
+// Whether the current decision runs BODY in svsim
+bool svsim_auto_selects(vlog_node_t body);
+
+// Whether the current decision runs any body in svsim
+bool svsim_auto_any(void);
+
+// Prints the decision and the reasons once (NVC_SVSIM_STATS or --stats)
+void svsim_auto_report(void);
+
+#endif  // _SVSIM_AUTO_H

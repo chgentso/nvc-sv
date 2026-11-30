@@ -847,6 +847,30 @@ $ nvc -e --no-save tb -r
 .It Fl O0 , Fl O1 , Fl O2 , Fl O3
 Set LLVM optimisation level.  Default is
 .Fl O2 .
+.\" --sv-engine
+.It Fl \-sv-engine= Ns Bo Cm islands Ns | Ns Cm fast Ns | Ns Cm auto Bc
+The engine that runs the synthesisable part of the SystemVerilog code.
+.Cm islands ,
+the default, fuses clocked and combinational processes into compiled RTL
+islands.
+.Cm fast
+is an experimental engine that runs the logic as small compiled functions
+over flat state and skips flip-flops whose inputs did not change; it pays
+for its longer start-up on large, mostly synthesisable designs.
+.Cm auto
+chooses between them for each top-level Verilog subtree of the design (an
+instance of the top-level module, or a Verilog instance below VHDL):
+.Cm fast
+when the subtree has many processes or many flip-flops spread over many
+clock groups, almost all of its processes can be compiled, and its ports
+are few compared to its nets; the RTL islands otherwise.  VHDL always runs
+in RTL islands.  The engine is stored with the elaborated design; the
+.Ev NVC_SV_ENGINE
+environment variable gives the default.  With
+.Ev NVC_SVSIM_STATS=1
+or
+.Fl \-stats
+at run time each choice is printed with its reason.
 .\"
 .It Fl V , Fl \-verbose
 Prints resource usage information after each elaboration step.

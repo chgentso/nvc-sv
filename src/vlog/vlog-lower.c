@@ -35726,6 +35726,17 @@ static void vlog_check_context(mir_context_t *mc)
    }
 }
 
+void vlog_lower_forget_context(void)
+{
+   // The design is lowered again in a new MIR context which may have the
+   // address of the old one (--sv-engine=auto with -e and -r in one
+   // command)
+   sv_context = NULL;
+   sv_scopes = NULL;
+   sv_classes = NULL;
+   vlog_island_lower_forget();
+}
+
 static void vlog_defer_class(mir_context_t *mc, vlog_node_t c, ident_t parent)
 {
    if (vlog_flags(c) & VLOG_F_GENERIC)
@@ -41352,7 +41363,8 @@ static hset_t *vlog_svsim_hide_set(vlog_node_t body, tree_t trans,
        || vlog_svsim_design_fallback(cover_enabled(cover, COVER_MASK_ALL))
           != SVSIM_FB_NONE
        || (vlog_flags(body) & (VLOG_F_GEN_BODY | VLOG_F_INTERFACE))
-       || vlog_instance_is_mixed(body, trans))
+       || vlog_instance_is_mixed(body, trans)
+       || !vlog_svsim_body_selected(body))
       return NULL;
 
    hset_t *hide = NULL;
