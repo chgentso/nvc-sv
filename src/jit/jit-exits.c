@@ -1323,6 +1323,9 @@ void __nvc_vec4op(jit_vec_op_t op, jit_anchor_t *anchor, jit_scalar_t *args,
 {
    jit_thread_local_t *thread = jit_attach_thread(anchor);
 
+   const bool two_state = !!(op & JIT_VEC_F_TWO_STATE);
+   op &= ~JIT_VEC_F_TWO_STATE;
+
    const int nwords = (size + 63) / 64;
 
    if (size > 64 && op != JIT_VEC_EXTRACT) {
@@ -1881,6 +1884,15 @@ void __nvc_vec4op(jit_vec_op_t op, jit_anchor_t *anchor, jit_scalar_t *args,
             break;
          default:
             should_not_reach_here();
+         }
+
+         if (two_state) {
+            // A two-state result has no unknown bits: those of the
+            // four-state result (division by zero) read as 0
+            for (int i = 0; i < nwords; i++) {
+               aresult[i] &= ~bresult[i];
+               bresult[i] = 0;
+            }
          }
       }
       break;

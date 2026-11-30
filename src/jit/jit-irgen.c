@@ -5823,6 +5823,12 @@ static void irgen_binary_body(jit_irgen_t *g, mir_value_t n)
       j_send(g, 2, aright);
       j_send(g, 3, bright);
 
+      // A two-state result takes the value plane only: the runtime turns
+      // its unknown bits (division by zero, zero to a negative power)
+      // into 0
+      if (!is_vec4)
+         jop |= JIT_VEC_F_TWO_STATE;
+
       macro_vec4op(g, jop, size);
 
       j_recv(g, irgen_get_slot(g, n, 0), 0);
