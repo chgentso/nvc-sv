@@ -1,0 +1,2 @@
+q=ff r=ff e=ff kq=ff kr=ff ke=ff
+q=fc r=fb e=ef kq=fc kr=fb ke=ef

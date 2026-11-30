@@ -3678,3 +3678,7 @@ vlog_inout_hier_sel2 shell
 vlog_class_late1 verilog,gold
 vlog_pkg_init_run1 verilog,gold,+pkg_init_flag,+pkg_init_value=42
 vlog_spec_init1 verilog,gold
+vis_sysfn1      verilog,gold,$NVC_ACCESS=auto
+vlog_2state_div2 shell
+vis_init1       shell
+vlog_2state_isl1 shell
