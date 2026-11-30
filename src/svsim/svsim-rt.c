@@ -328,6 +328,10 @@ struct _rt_svsim_mgr {
    uint32_t       *cone_stmt;
    uint32_t       *cone_name;
    uint32_t       *net_writer;   // Combinational cone writing a net
+   uint32_t       *cw_lo;        // [nnets + 1] into cw
+   uint32_t       *cw;           // Every combinational cone writing a net
+                                 // (elements of a memory, bits of a
+                                 // vector: several)
    uint32_t       *self_lo;      // [ncomb + 1] into self_nets
    uint32_t       *self_nets;    // Nets an always_comb cone reads and
                                  // writes, or every net a cone with
@@ -643,6 +647,18 @@ static void svsim_arm_writers(rt_svsim_mgr_t *mgr, uint32_t g)
       return;
    for (uint32_t i = mgr->ffw_lo[g]; i < mgr->ffw_lo[g + 1]; i++)
       svsim_arm(mgr, mgr->ffw[i]);
+}
+
+// Net g is forced or released: every combinational cone that writes it
+// (LATENCY0: only continuous assignments) runs again
+static void svsim_wake_comb_writers(rt_svsim_mgr_t *mgr, uint32_t g,
+                                    bool latency0)
+{
+   for (uint32_t i = mgr->cw_lo[g]; i < mgr->cw_lo[g + 1]; i++) {
+      const uint32_t w = mgr->cw[i];
+      if (!latency0 || svsim_cone_latency(mgr->disp[w].kind) == 0)
+         bits_set(&(mgr->l0), w);
+   }
 }
 
 // Net g is forced: the FF cones that read or write it are never skipped
@@ -2292,6 +2308,8 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
    free(mgr->cone_stmt);
    free(mgr->cone_name);
    free(mgr->net_writer);
+   free(mgr->cw_lo);
+   free(mgr->cw);
    free(mgr->self_lo);
    free(mgr->self_nets);
    ACLEAR(mgr->self_snap);
@@ -3499,6 +3517,21 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
    for (uint32_t c = 0; c < ncomb; c++) {
       for (uint32_t w = wr_lo[c]; w < wr_lo[c + 1]; w++)
          mgr->net_writer[wr_list[w]] = rank[c];
+   }
+
+   mgr->cw_lo = xcalloc_array(nnets + 1, sizeof(uint32_t));
+   for (uint32_t w = 0; w < wr_lo[ncomb]; w++)
+      mgr->cw_lo[wr_list[w] + 1]++;
+   for (uint32_t g = 0; g < nnets; g++)
+      mgr->cw_lo[g + 1] += mgr->cw_lo[g];
+   mgr->cw = xmalloc_array(MAX(wr_lo[ncomb], 1), sizeof(uint32_t));
+   {
+      uint32_t *fill LOCAL = xmalloc_array(MAX(nnets, 1), sizeof(uint32_t));
+      memcpy(fill, mgr->cw_lo, nnets * sizeof(uint32_t));
+      for (uint32_t c = 0; c < ncomb; c++) {
+         for (uint32_t w = wr_lo[c]; w < wr_lo[c + 1]; w++)
+            mgr->cw[fill[wr_list[w]]++] = rank[c];
+      }
    }
 
    // Nets with an event when the simulation starts: those a continuous
@@ -4737,9 +4770,7 @@ static void svsim_set_forced(rt_model_t *m, rt_signal_t *sig)
       // it in its read set (early_stmt in svsim-lower.c), but runs again
       // when it is forced, as a block that reads it would: it computes
       // its other outputs from the forced value
-      const uint32_t w = mgr->net_writer[g];
-      if (w != SVSIM_NONE)
-         bits_set(&(mgr->l0), w);
+      svsim_wake_comb_writers(mgr, g, false);
    }
 
    // Every store marks from now on, so that a forced value is put back
@@ -4830,9 +4861,7 @@ bool rt_svsim_vpi_release_slice(rt_model_t *m, rt_signal_t *sig,
    FOR_SIG_NETS(mgr, sig, g) {
       svsim_check_fwdq(mgr, g);
       svsim_mem_unrelease(mgr, g);
-      const uint32_t w = mgr->net_writer[g];
-      if (w != SVSIM_NONE && svsim_cone_latency(mgr->disp[w].kind) == 0)
-         bits_set(&(mgr->l0), w);
+      svsim_wake_comb_writers(mgr, g, true);
       svsim_arm_writers(mgr, g);
       svsim_hot_t *h = &(mgr->hot[g]);
       if (!(h->flags & SVSIM_NET_QUEUED)) {
