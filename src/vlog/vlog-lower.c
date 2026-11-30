@@ -12076,6 +12076,7 @@ static mir_value_t vlog_lower_with_context(vlog_gen_t *g, vlog_node_t v,
    case V_REF:
    case V_BIT_SELECT:
    case V_PART_SELECT:
+   case V_MEMBER_REF:
    case V_HIER_REF:
       break;
    default:
