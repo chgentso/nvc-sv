@@ -38,11 +38,13 @@
 // design is clocked logic it can skip as a whole: many processes, or many
 // flip-flops spread over many clock groups (gated clocks are the sign of
 // low activity).  It does not pay where many processes of the design stay
-// in the kernel (each crossing between the engines goes through a kernel
-// signal) or where the subtree is mostly ports.  The decision is made for
-// each top-level Verilog subtree (an instance of the top-level module, or
-// the first Verilog instance below VHDL), never for single modules, so
-// that the engines meet only at a few ports.  The top-level module itself
+// in the kernel and write its nets (each crossing between the engines goes
+// through a kernel signal; concurrent assertions, initial blocks and
+// processes that only report do not count) or where the subtree is mostly
+// ports.  The decision is made for each top-level Verilog subtree (an
+// instance of the top-level module, or the first Verilog instance below
+// VHDL), never for single modules, so that the engines meet only at a
+// few ports.  The top-level module itself
 // runs in svsim when any subtree below it does or when it qualifies by
 // itself.  A module body shared by subtrees with different engines (the
 // compiled code is shared) runs in the engine most of its instances got.
@@ -70,7 +72,8 @@ typedef struct {
    uint32_t       procs;      // All processes of the body
    uint32_t       eligible;   // Processes the island analysis accepts
    uint32_t       ff;         // Flip-flop processes among them
-   uint32_t       kernel;     // Processes left in the kernel (no initial)
+   uint32_t       kernel;     // Kernel processes that write nets
+   uint32_t       quiet;      // Other kernel processes (no initial)
    uint32_t       sva;        // Concurrent assertions among them
    uint32_t       initial;    // Initial and final blocks
    uint64_t       port_bits;
@@ -97,7 +100,7 @@ typedef struct {
    bool             analyse;
    uint32_t         insts;
    uint32_t         stmts;
-   uint64_t         procs, eligible, ff, kernel, sva, initial, whole;
+   uint64_t         procs, eligible, ff, kernel, quiet, sva, initial, whole;
    uint64_t         net_bits, port_bits;
    ihash_t         *groups;
    uint32_t         ngroups;
@@ -183,6 +186,57 @@ static auto_body_t *body_info(vlog_node_t body)
    return info;
 }
 
+typedef struct {
+   hset_t *decls;
+   bool    writes;
+} write_scan_t;
+
+static void write_scan_cb(vlog_node_t v, void *arg)
+{
+   write_scan_t *ws = arg;
+   switch (vlog_kind(v)) {
+   case V_NBASSIGN:
+   case V_BASSIGN:
+   case V_ASSIGN:
+   case V_OP_ASSIGN:
+   case V_FORCE:
+   case V_PREFIX:
+   case V_POSTFIX:
+      break;
+   default:
+      return;
+   }
+
+   vlog_node_t t = vlog_target(v);
+   while (vlog_kind(t) == V_BIT_SELECT || vlog_kind(t) == V_PART_SELECT
+          || vlog_kind(t) == V_MEMBER_REF)
+      t = vlog_value(t);
+
+   if (vlog_kind(t) == V_CONCAT) {
+      ws->writes = true;   // Rare: assume it writes a net
+      return;
+   }
+   else if (vlog_kind(t) == V_HIER_REF) {
+      ws->writes = true;
+      return;
+   }
+   else if (vlog_kind(t) != V_REF || !vlog_has_ref(t))
+      return;
+
+   vlog_node_t d = vlog_ref(t);
+   if (vlog_kind(d) == V_PORT_DECL || hset_contains(ws->decls, d))
+      ws->writes = true;
+}
+
+static bool proc_writes_nets(vlog_node_t stmt, hset_t *decls)
+{
+   // Whether the process assigns a net or variable of the module, as
+   // opposed to only reading them (reports, assertions)
+   write_scan_t ws = { .decls = decls };
+   vlog_visit(stmt, write_scan_cb, &ws);
+   return ws.writes;
+}
+
 static void body_analyse(vlog_node_t body, auto_body_t *info)
 {
    if (info->analysed)
@@ -211,8 +265,33 @@ static void body_analyse(vlog_node_t body, auto_body_t *info)
    info->eligible = plan->n_fused_procs;
    info->initial = plan->proc_eject_counts[IPROC_EJ_INITIAL]
       + plan->proc_eject_counts[IPROC_EJ_FINAL];
-   info->kernel = plan->nejected_procs - info->initial;
    info->sva = plan->proc_eject_counts[IPROC_EJ_SVA];
+
+   // Kernel processes cost boundary traffic when they write nets the
+   // engine reads; concurrent assertions and processes that only report
+   // read values the engine publishes anyway
+   hset_t *decls = hset_new(64);
+   const int ndecls = vlog_decls(body);
+   for (int i = 0; i < ndecls; i++)
+      hset_insert(decls, vlog_decl(body, i));
+   for (uint32_t i = 0; i < plan->nejected_procs; i++) {
+      const island_ejected_proc_t *ep = &(plan->ejected_procs[i]);
+      switch (ep->reason) {
+      case IPROC_EJ_INITIAL:
+      case IPROC_EJ_FINAL:
+         break;
+      case IPROC_EJ_SVA:
+         info->quiet++;
+         break;
+      default:
+         if (proc_writes_nets(ep->stmt, decls))
+            info->kernel++;
+         else
+            info->quiet++;
+         break;
+      }
+   }
+   hset_free(decls);
 
    for (uint32_t i = 0; i < plan->nislands; i++) {
       const vlog_island_t *isl = plan->islands[i];
@@ -346,6 +425,7 @@ static void unit_add_body(auto_unit_t *u, level_list_t *stack,
    u->eligible += info->eligible;
    u->ff       += info->ff;
    u->kernel   += info->kernel;
+   u->quiet    += info->quiet;
    u->sva      += info->sva;
    u->initial  += info->initial;
    u->net_bits += info->net_bits;
@@ -517,12 +597,13 @@ static bool decide_unit(level_list_t *stack, tree_t root, bool top_group)
 
    tb_printf(auto_log, "SVSIM-AUTO: %s (%s) -> %s: %s; instances=%u "
              "procs=%"PRIu64" eligible=%"PRIu64" ff=%"PRIu64
-             " groups=%u (%.3f per ff) kernel=%"PRIu64" (%.2f%%, sva=%"PRIu64
-             ") whole_islands=%"PRIu64" cut=%"PRIu64"/%"PRIu64" bits\n",
+             " groups=%u (%.3f per ff) kernel=%"PRIu64" (%.2f%%) quiet=%"PRIu64
+             " (sva=%"PRIu64") whole_islands=%"PRIu64" cut=%"PRIu64"/%"PRIu64
+             " bits\n",
              istr(block_path(root)), istr(vlog_ident(block_body(root))),
              svsim ? "svsim" : "islands", tb_get(reason), u.insts,
              u.procs, u.eligible, u.ff, u.ngroups, group_ratio, u.kernel,
-             kernel_pct, u.sva, u.whole, u.port_bits, u.net_bits);
+             kernel_pct, u.quiet, u.sva, u.whole, u.port_bits, u.net_bits);
 
    for (unsigned i = 0; i < u.bodies.count; i++) {
       auto_body_t *info = body_info(u.bodies.items[i]);
