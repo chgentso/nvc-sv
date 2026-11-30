@@ -382,6 +382,7 @@ struct _rt_svsim_mgr {
    uint32_t       *cone_local;   // Index of the cone in its descriptor
    uint8_t        *cone_cyc;     // Combinational cone on a cycle
    uint8_t        *cone_dead;    // Never scheduled (svsim_find_dead)
+   uint8_t        *net_dead;     // [nnets] or NULL: written by dead cones
    uint32_t        n_dead;
    svsim_ffstate_t *ff;          // Indexed by cone id - ncomb
    uint32_t        nff;
@@ -2526,6 +2527,7 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
    free(mgr->cone_local);
    free(mgr->cone_cyc);
    free(mgr->cone_dead);
+   free(mgr->net_dead);
    free(mgr->ff);
    free(mgr->ffw_lo);
    free(mgr->ffw);
@@ -4373,10 +4375,19 @@ static void svsim_find_dead(rt_svsim_mgr_t *mgr)
 #undef MAKE_LIVE
 
    ACLEAR(work);
+
+   // A net a dead cone writes has no value from then on: reused as the
+   // flags of those nets (rt_svsim_hdl_net)
+   uint8_t *ndead_net = nlive;
+   for (uint32_t g = 0; g < nnets; g++) {
+      ndead_net[g] = 0;
+      for (uint32_t i = wlo[g]; i < wlo[g + 1] && !ndead_net[g]; i++)
+         ndead_net[g] = !clive[wcone[i]];
+   }
+
    free(wlo);
    free(wcone);
    free(named);
-   free(nlive);
 
    uint32_t ndead = 0;
    for (uint32_t id = 0; id < ncones; id++) {
@@ -4385,12 +4396,14 @@ static void svsim_find_dead(rt_svsim_mgr_t *mgr)
    }
 
    if (ndead == 0) {
+      free(ndead_net);
       free(clive);
       return;
    }
 
    mgr->n_dead = ndead;
    mgr->cone_dead = clive;
+   mgr->net_dead = ndead_net;
 
    // Out of the fan-out of every net: combinational readers, then the FF
    // cones a change arms
@@ -5044,6 +5057,111 @@ void rt_svsim_on_observer_attached(rt_model_t *m, rt_signal_t *sig)
    }
 }
 
+
+svsim_hdl_t rt_svsim_hdl_net(rt_model_t *m, rt_scope_t *scope,
+                             vlog_node_t decl, uint32_t *g)
+{
+   // A run-time tool names DECL of the instance SCOPE (a uvm_hdl_* path
+   // the access plan could not see): where its value is
+
+   rt_svsim_mgr_t *mgr = *rt_svsim_model_ref(m);
+   if (mgr == NULL || scope == NULL)
+      return SVSIM_HDL_KERNEL;
+
+   for (unsigned i = 0; i < mgr->insts.count; i++) {
+      const svsim_inst_t *inst = &(mgr->insts.items[i]);
+      if (inst->scope != scope)
+         continue;
+
+      tree_t block = scope->where;
+      if (block == NULL || tree_kind(block) != T_BLOCK
+          || tree_decls(block) == 0)
+         break;
+      tree_t hier = tree_decl(block, 0);
+      if (tree_kind(hier) != T_HIER || tree_kind(tree_ref(hier)) != T_VERILOG)
+         break;
+      vlog_node_t body = tree_vlog(tree_ref(hier));
+      const int ndecls = vlog_decls(body);
+
+      const svsim_desc_t *d = &(inst->mod->desc);
+      for (uint32_t k = 0; k < d->hdr->nnets; k++) {
+         const uint32_t di = d->nets[k].decl;
+         if (di == SVSIM_NONE || di >= (uint32_t)ndecls
+             || vlog_decl(body, di) != decl)
+            continue;
+
+         const uint32_t gk = inst->net_ids[k];
+         if (gk == SVSIM_NONE)
+            continue;
+         else if (mgr->net_dead != NULL && mgr->net_dead[gk])
+            return SVSIM_HDL_DEAD;
+         else if (mgr->nets[gk].sig != NULL)
+            return SVSIM_HDL_KERNEL;   // Synchronised on access
+         else if (mgr->nets[gk].nelems != 1)
+            return SVSIM_HDL_DEAD;     // Not supported yet
+
+         *g = gk;
+         return SVSIM_HDL_ARENA;
+      }
+      break;
+   }
+
+   return SVSIM_HDL_KERNEL;
+}
+
+void rt_svsim_hdl_read(rt_model_t *m, uint32_t g, uint32_t offset,
+                       uint32_t count, uint8_t *bytes)
+{
+   // Bits [offset, offset + count) from the MSB of a net only svsim holds,
+   // as kernel values (bit 0 the A plane, bit 1 the B plane)
+
+   rt_svsim_mgr_t *mgr = *rt_svsim_model_ref(m);
+   assert(mgr != NULL && g < mgr->nnets);
+   svsim_check_fwdq(mgr, g);
+
+   const svsim_net_t *n = &(mgr->nets[g]);
+   const uint64_t *a = net_a(mgr, g), *b = net_b(mgr, g);
+   for (uint32_t i = 0; i < count; i++) {
+      const uint32_t bit = n->width - 1 - (offset + i);
+      bytes[i] = ((a[bit / 64] >> (bit & 63)) & 1)
+         | (((b[bit / 64] >> (bit & 63)) & 1) << 1);
+   }
+}
+
+void rt_svsim_hdl_deposit(rt_model_t *m, uint32_t g, uint32_t offset,
+                          uint32_t count, const uint8_t *bytes)
+{
+   // A deposit into a net only svsim holds: an input of its readers until
+   // a cone writes it again, as a deposit on a kernel signal
+
+   rt_svsim_mgr_t *mgr = *rt_svsim_model_ref(m);
+   assert(mgr != NULL && g < mgr->nnets);
+   svsim_check_fwdq(mgr, g);
+   svsim_arm_writers(mgr, g);
+   if (unlikely(mgr->cen != NULL))
+      census_ingress(mgr, g);
+
+   const svsim_net_t *n = &(mgr->nets[g]);
+   const uint32_t words = n->nwords;
+   uint64_t buf[8], *a = buf, *b = buf + 4, *heap = NULL;
+   if (words > 4) {
+      heap = xmalloc_array(words * 2, sizeof(uint64_t));
+      a = heap;
+      b = heap + words;
+   }
+   memcpy(a, net_a(mgr, g), words * sizeof(uint64_t));
+   memcpy(b, net_b(mgr, g), words * sizeof(uint64_t));
+
+   for (uint32_t i = 0; i < count; i++) {
+      const uint32_t bit = n->width - 1 - (offset + i);
+      const uint64_t mask = UINT64_C(1) << (bit & 63);
+      a[bit / 64] = (a[bit / 64] & ~mask) | ((bytes[i] & 1) ? mask : 0);
+      b[bit / 64] = (b[bit / 64] & ~mask) | ((bytes[i] & 2) ? mask : 0);
+   }
+
+   rt_svsim_ingress(mgr, g, a, b, model_blocking_update(m));
+   free(heap);
+}
 
 // A process or VPI writes bits [offset, offset + count) (from the MSB) of
 // a net a cone drives: the kernel signal takes the value and so does the

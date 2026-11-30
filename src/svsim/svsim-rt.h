@@ -150,6 +150,22 @@ void rt_svsim_sync_slice_to_signal(rt_model_t *m, rt_signal_t *sig,
                                    uint32_t offset, uint32_t count);
 void rt_svsim_on_ext_deposit(rt_model_t *m, rt_signal_t *sig);
 void rt_svsim_on_observer_attached(rt_model_t *m, rt_signal_t *sig);
+// By-name access from a run-time tool to a net DECL of the instance
+// SCOPE that the access plan hides: KERNEL if its kernel signal holds the
+// value (as it does for every signal svsim does not own, after a sync),
+// ARENA with *G if only svsim holds it, DEAD if no cone computes it
+typedef enum {
+   SVSIM_HDL_KERNEL,
+   SVSIM_HDL_ARENA,
+   SVSIM_HDL_DEAD,
+} svsim_hdl_t;
+
+svsim_hdl_t rt_svsim_hdl_net(rt_model_t *m, rt_scope_t *scope,
+                             vlog_node_t decl, uint32_t *g);
+void rt_svsim_hdl_read(rt_model_t *m, uint32_t g, uint32_t offset,
+                       uint32_t count, uint8_t *bytes);
+void rt_svsim_hdl_deposit(rt_model_t *m, uint32_t g, uint32_t offset,
+                          uint32_t count, const uint8_t *bytes);
 bool rt_svsim_put_bytes(rt_model_t *m, rt_signal_t *sig,
                         const uint8_t *bytes, uint32_t offset, uint32_t count,
                         bool is_force);

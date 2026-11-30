@@ -44,6 +44,7 @@
 #include "rt/mspace.h"
 #include "rt/structs.h"
 #include "svsim/svsim-plan.h"
+#include "svsim/svsim-rt.h"
 #include "tree.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
@@ -8742,10 +8743,12 @@ PLI_INT32 vpi_func_type(ident_t name)
 // Access by hierarchical name for the UVM backdoor routines
 
 typedef struct {
-   rt_signal_t *signal;
+   rt_signal_t *signal;      // NULL: a net only svsim holds (arena_net)
    int          offset;
    int          count;
    bool         is_var;
+   uint32_t     arena_net;
+   char        *name;        // Path for a diagnostic
 } hdl_target_t;
 
 static bool hdl_scope_name_equal(rt_scope_t *s, const char *name, size_t len)
@@ -8955,7 +8958,56 @@ static bool hdl_select(hdl_target_t *t, vlog_node_t decl, int size,
    return true;
 }
 
-static bool hdl_lookup_ex(const char *path, hdl_target_t *t, bool whole_array)
+typedef enum {
+   HDL_SIGNAL,   // The kernel signal holds the value
+   HDL_ARENA,    // Only svsim holds it
+   HDL_HIDDEN,   // Not visible: reported
+} hdl_access_t;
+
+static hdl_access_t hdl_check_access(c_abstractScope *scope,
+                                     c_abstractDecl *decl, bool write,
+                                     uint32_t *g)
+{
+   // A path the access plan did not see (UVM builds the paths of its
+   // register backdoors at run time) may name a signal the plan hides.
+   // Its value is still there if svsim computes it: in the kernel signal
+   // after a sync, or in the svsim arena only.  A signal that no running
+   // code computes any more gives an error, never a stale value.
+
+   if (svsim_plan_current() == NULL || scope == NULL || scope->block == NULL)
+      return HDL_SIGNAL;
+
+   char *msg = NULL;
+   if (svsim_plan_check(scope->block, decl->where, NULL, write, &msg))
+      return HDL_SIGNAL;
+
+   rt_model_t *model = vpi_get_model(vpi_context());
+   switch (rt_svsim_hdl_net(model, scope->rtscope, decl->where, g)) {
+   case SVSIM_HDL_KERNEL:
+      free(msg);
+      return HDL_SIGNAL;
+   case SVSIM_HDL_ARENA:
+      free(msg);
+      return HDL_ARENA;
+   case SVSIM_HDL_DEAD:
+      break;
+   }
+
+   if (!decl->hidden_reported) {
+      decl->hidden_reported = true;
+      diag_t *d = diag_new(DIAG_ERROR, NULL);
+      diag_printf(d, "%s", msg);
+      diag_hint(d, NULL, "no code computes the value of this signal any more "
+                "under the default visibility");
+      diag_emit(d);
+   }
+
+   free(msg);
+   return HDL_HIDDEN;
+}
+
+static bool hdl_lookup_ex(const char *path, hdl_target_t *t, bool whole_array,
+                          bool write)
 {
    vpi_context_t *c = vpi_context();
    rt_model_t *model = vpi_get_model(c);
@@ -9050,6 +9102,9 @@ static bool hdl_lookup_ex(const char *path, hdl_target_t *t, bool whole_array)
             return false;
 
          const int size = vlog_size(vlog_type(decl->where));
+         uint32_t g;
+         if (hdl_check_access(scope, decl, write, &g) != HDL_SIGNAL)
+            return false;   // A memory only svsim holds is not supported
          if ((ss = vpi_get_ptr(decl)) == NULL)
             return false;
          t->offset = (aleft > aright ? (count - 1 - (hi - low)) : (hi - low))
@@ -9070,8 +9125,18 @@ static bool hdl_lookup_ex(const char *path, hdl_target_t *t, bool whole_array)
          int size = decl->size;
          t->offset = decl->offset;
 
-         if ((ss = vpi_get_ptr(decl)) == NULL)
+         switch (hdl_check_access(scope, decl, write, &(t->arena_net))) {
+         case HDL_HIDDEN:
             return false;
+         case HDL_ARENA:
+            ss = NULL;
+            t->offset = 0;   // From the MSB of the net
+            break;
+         case HDL_SIGNAL:
+            if ((ss = vpi_get_ptr(decl)) == NULL)
+               return false;
+            break;
+         }
          t->count = size;
 
          vlog_node_t mdecl = decl->where;
@@ -9118,20 +9183,49 @@ static bool hdl_lookup_ex(const char *path, hdl_target_t *t, bool whole_array)
       if (*end != '\0')
          return false;
 
-      t->signal = container_of(*ss, rt_signal_t, shared);
+      t->signal = ss != NULL ? container_of(*ss, rt_signal_t, shared) : NULL;
       t->is_var = vlog_kind(decl->where) == V_VAR_DECL
          && !(vlog_flags(decl->where) & VLOG_F_VHDL);
       return true;
    }
 }
 
-static bool hdl_lookup(const char *path, hdl_target_t *t)
+static bool hdl_lookup(const char *path, hdl_target_t *t, bool write)
 {
-   return hdl_lookup_ex(path, t, false);
+   t->name = (char *)path;
+   return hdl_lookup_ex(path, t, false, write);
+}
+
+static void hdl_arena_refused(hdl_target_t *t, const char *what)
+{
+   // Only reads and deposits of a net only svsim holds are supported
+
+   diag_t *d = diag_new(DIAG_ERROR, NULL);
+   diag_printf(d, "cannot %s %s: the signal is not visible; rerun with "
+               "--access=rw:%s (or --access=full)", what, t->name, t->name);
+   diag_emit(d);
 }
 
 static int hdl_read(hdl_target_t *t, svLogicVecVal *value)
 {
+   if (t->signal == NULL) {
+      uint8_t *vals LOCAL = xmalloc(t->count);
+      rt_svsim_hdl_read(vpi_get_model(vpi_context()), t->arena_net,
+                        t->offset, t->count, vals);
+
+      const int nwords = (t->count + 31) / 32;
+      for (int i = 0; i < nwords; i++)
+         value[i].aval = value[i].bval = 0;
+
+      for (int i = 0; i < t->count; i++) {
+         const int pos = t->count - 1 - i;
+         value[pos / 32].aval |= (uint32_t)(vals[i] & 1) << (pos % 32);
+         value[pos / 32].bval |= (uint32_t)((vals[i] >> 1) & 1) << (pos % 32);
+      }
+
+      return 1;
+   }
+
    if (unlikely(t->signal->shared.flags & SIG_F_ISLAND))
       rt_island_sync_slice_to_signal(vpi_get_model(vpi_context()), t->signal,
                                      t->offset, t->count);
@@ -9181,6 +9275,14 @@ static int hdl_write(hdl_target_t *t, const svLogicVecVal *value, bool force)
    }
 
    rt_model_t *model = vpi_get_model(vpi_context());
+   if (t->signal == NULL) {
+      if (force) {
+         hdl_arena_refused(t, "force");
+         return 0;
+      }
+      rt_svsim_hdl_deposit(model, t->arena_net, t->offset, t->count, vals);
+      return 1;
+   }
    if (unlikely(t->signal->shared.flags & SIG_F_ISLAND)) {
       if (rt_island_put_bytes(model, t->signal, vals, t->offset, t->count, force))
          return 1;
@@ -9214,33 +9316,37 @@ static void hdl_release(hdl_target_t *t)
 
 int uvm_hdl_check_path(const char *path)
 {
-   hdl_target_t t;
-   return hdl_lookup_ex(path, &t, true);
+   hdl_target_t t = { .name = (char *)path };
+   return hdl_lookup_ex(path, &t, true, false);
 }
 
 int uvm_hdl_read(const char *path, svLogicVecVal *value)
 {
    hdl_target_t t;
-   return hdl_lookup(path, &t) && hdl_read(&t, value);
+   return hdl_lookup(path, &t, false) && hdl_read(&t, value);
 }
 
 int uvm_hdl_deposit(const char *path, const svLogicVecVal *value)
 {
    hdl_target_t t;
-   return hdl_lookup(path, &t) && hdl_write(&t, value, false);
+   return hdl_lookup(path, &t, true) && hdl_write(&t, value, false);
 }
 
 int uvm_hdl_force(const char *path, const svLogicVecVal *value)
 {
    hdl_target_t t;
-   return hdl_lookup(path, &t) && hdl_write(&t, value, true);
+   return hdl_lookup(path, &t, true) && hdl_write(&t, value, true);
 }
 
 int uvm_hdl_release(const char *path)
 {
    hdl_target_t t;
-   if (!hdl_lookup(path, &t))
+   if (!hdl_lookup(path, &t, true))
       return 0;
+   else if (t.signal == NULL) {
+      hdl_arena_refused(&t, "release");
+      return 0;
+   }
 
    hdl_release(&t);
    return 1;
@@ -9249,8 +9355,12 @@ int uvm_hdl_release(const char *path)
 int uvm_hdl_release_and_read(const char *path, svLogicVecVal *value)
 {
    hdl_target_t t;
-   if (!hdl_lookup(path, &t))
+   if (!hdl_lookup(path, &t, true))
       return 0;
+   else if (t.signal == NULL) {
+      hdl_arena_refused(&t, "release");
+      return 0;
+   }
 
    hdl_release(&t);
    return hdl_read(&t, value);
