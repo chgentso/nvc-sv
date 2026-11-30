@@ -344,6 +344,58 @@ typedef struct _svsim_inst_ctx {
 // word of each FF-written port slot (SVSIM_NO_PLANE if not FF-written).
 #define SVSIM_CTX_SLOT_OFF  sizeof(svsim_inst_ctx_t)
 
+// Mark table entry of a local net of an instance (x_svsim_mark and the
+// JIT fast-mark helper): a net without a slow-path flag marks its
+// combinational readers (in one word of the dirty bit set, or the words
+// of its fanw range) and arms the FF cones fan[ff_lo..ff_hi) without
+// looking up its global net.  SVSIM_MARK_WORD_NOFF == 0 is the JIT fast
+// path (single word, no FF arming).
+typedef enum {
+   SVSIM_MARK_WORD_NOFF = 0,  // Readers in word w, mask; ff_lo == ff_hi
+   SVSIM_MARK_WORD      = 1,  // Readers in word w, mask; arms fan[ff_lo..ff_hi)
+   SVSIM_MARK_WORDS     = 2,  // Readers in fanw[w..mask)
+   SVSIM_MARK_EDGE      = 3,  // As svsim_mark for global net w: only clock
+                              // edges need the slow path
+   SVSIM_MARK_SLOW      = 4,  // svsim_mark on the global net
+   SVSIM_MARK_NONE      = 5,  // No combinational reader (may arm FFs)
+} svsim_mark_kind_t;
+
+typedef struct {
+   uint64_t mask;
+   uint32_t w;
+   uint32_t kind;
+   uint32_t ff_lo;
+   uint32_t ff_hi;
+} svsim_mtab_t;
+
+_Static_assert(SVSIM_MARK_WORD_NOFF == 0,
+               "SVSIM_MARK_WORD_NOFF must be 0 for JIT fast mark check");
+_Static_assert(sizeof(svsim_mtab_t) == 24,
+               "svsim_mtab_t size must match JIT fast mark helper");
+_Static_assert(offsetof(svsim_mtab_t, mask) == 0,
+               "svsim_mtab_t.mask offset mismatch");
+_Static_assert(offsetof(svsim_mtab_t, w) == 8,
+               "svsim_mtab_t.w offset mismatch");
+_Static_assert(offsetof(svsim_mtab_t, kind) == 12,
+               "svsim_mtab_t.kind offset mismatch");
+
+// Header stored SVSIM_L0_HDR_OFF bytes immediately before mgr->l0.w
+// (reached by JIT code as (char *)ctx + ctx->dirty_rel - SVSIM_L0_HDR_OFF)
+// so fast marks update l0.w, l0.s and l0.lo without touching the manager
+// struct on the heap.
+#define SVSIM_L0_HDR_OFF 64
+
+typedef struct {
+   uint64_t *s;          // Pointer to l0.s summary bitset
+   uint32_t  lo;         // Lowest possibly-dirty word index in l0.w
+   uint32_t  mark_slow;  // Non-zero during in_reset || mark_hold
+} svsim_l0_hdr_t;
+
+_Static_assert(sizeof(svsim_l0_hdr_t) <= SVSIM_L0_HDR_OFF,
+               "svsim_l0_hdr_t exceeds SVSIM_L0_HDR_OFF");
+_Static_assert(SVSIM_L0_HDR_OFF % 64 == 0,
+               "SVSIM_L0_HDR_OFF must preserve 64-byte alignment of l0.w");
+
 // Mark exit of the generated code: called after a store changed the A or
 // B words of local net `local` (for a memory: any element).  The runtime
 // wakes the readers, detects clock edges, publishes the net when the

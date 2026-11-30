@@ -110,14 +110,17 @@ typedef enum {
    PHASE_PROC,    // From the end of SLOT_UPDATE to the end of SLOT_PROCESS
 } svsim_phase_t;
 
-// Two-level bit set over cone ids.  `lo` is a lower bound of the first
-// word that may be non-zero: a drain restarts there when a mark lands
-// behind the scan position (a cycle in the cone graph).
+// Two-level bit set over cone ids.  `hdr->lo` is a lower bound of the
+// first word that may be non-zero: a drain restarts there when a mark
+// lands behind the scan position (a cycle in the cone graph).  `hdr` sits
+// SVSIM_L0_HDR_OFF bytes immediately before `w` so JIT fast-mark code
+// reaches `hdr` via `ctx + ctx->dirty_rel - SVSIM_L0_HDR_OFF`.
 typedef struct {
-   uint64_t *w;
-   uint64_t *s;
-   uint32_t  nw;
-   uint32_t  lo;
+   uint64_t       *w;
+   uint64_t       *s;
+   svsim_l0_hdr_t *hdr;
+   void           *raw;     // Original heap allocation before meta_slab pack
+   uint32_t        nw;
 } svsim_bits_t;
 
 // Hot part of a global net: the fan-out of combinational cones in
@@ -140,27 +143,6 @@ typedef struct {
    uint32_t w;
    uint32_t pad;
 } svsim_fanw_t;
-
-// Mark table entry of a local net of an instance (x_svsim_mark): a net
-// without a slow-path flag marks its combinational readers (in one word of
-// the dirty bit set, or the words of its fanw range) and arms the FF
-// cones fan[ff_lo..ff_hi) without looking up its global net
-typedef enum {
-   MARK_SLOW,     // svsim_mark on the global net
-   MARK_WORD,     // Readers in word w, mask
-   MARK_NONE,     // No combinational reader
-   MARK_WORDS,    // Readers in fanw[w..mask)
-   MARK_EDGE,     // As svsim_mark for global net w: only clock edges
-                  // need the slow path
-} svsim_mark_kind_t;
-
-typedef struct {
-   uint64_t mask;
-   uint32_t w;
-   uint32_t kind;
-   uint32_t ff_lo;
-   uint32_t ff_hi;
-} svsim_mtab_t;
 
 #define SVSIM_FAN_PROC  (UINT32_C(1) << 31)
 
@@ -512,16 +494,33 @@ static void bits_init(svsim_bits_t *b, uint32_t nbits)
 {
    b->nw = (nbits + 63) / 64;
    const uint32_t ns = (b->nw + 63) / 64;
-   b->w  = xcalloc_array(MAX(b->nw, 1), sizeof(uint64_t));
-   b->s  = xcalloc_array(MAX(ns, 1), sizeof(uint64_t));
-   b->lo = b->nw;
+   const size_t wbytes = (size_t)MAX(b->nw, 1) * sizeof(uint64_t);
+   b->raw = xcalloc(SVSIM_L0_HDR_OFF + wbytes + 63);
+   uint8_t *aligned = (uint8_t *)ALIGN_UP((uintptr_t)b->raw, 64);
+   b->hdr = (svsim_l0_hdr_t *)aligned;
+   b->w   = (uint64_t *)(aligned + SVSIM_L0_HDR_OFF);
+   b->s   = xcalloc_array(MAX(ns, 1), sizeof(uint64_t));
+   b->hdr->s         = b->s;
+   b->hdr->lo        = b->nw;
+   b->hdr->mark_slow = 0;
 }
 
 static void bits_free(svsim_bits_t *b)
 {
-   free(b->w);
+   free(b->raw);
    free(b->s);
-   b->w = b->s = NULL;
+   b->raw = NULL;
+   b->hdr = NULL;
+   b->w   = NULL;
+   b->s   = NULL;
+}
+
+static inline void svsim_update_mark_slow(rt_svsim_mgr_t *mgr)
+{
+   const uint8_t slow = mgr->in_reset || mgr->mark_hold;
+   mgr->mark_slow = slow;
+   if (mgr->l0.hdr != NULL)
+      mgr->l0.hdr->mark_slow = slow;
 }
 
 static inline void bits_set(svsim_bits_t *b, uint32_t i)
@@ -529,8 +528,8 @@ static inline void bits_set(svsim_bits_t *b, uint32_t i)
    const uint32_t w = i >> 6;
    b->w[w] |= UINT64_C(1) << (i & 63);
    b->s[w >> 6] |= UINT64_C(1) << (w & 63);
-   if (w < b->lo)
-      b->lo = w;
+   if (w < b->hdr->lo)
+      b->hdr->lo = w;
 }
 
 static inline bool bits_test(const svsim_bits_t *b, uint32_t i)
@@ -546,20 +545,21 @@ static inline void bits_clear(svsim_bits_t *b, uint32_t i)
       b->s[w >> 6] &= ~(UINT64_C(1) << (w & 63));
 }
 
-// First non-zero word at or after b->lo, or b->nw; moves lo up to it
+// First non-zero word at or after b->hdr->lo, or b->nw; moves lo up to it
 static inline uint32_t bits_first_word(svsim_bits_t *b)
 {
-   uint32_t sw = b->lo >> 6;
+   const uint32_t lo = b->hdr->lo;
+   uint32_t sw = lo >> 6;
    const uint32_t ns = (b->nw + 63) / 64;
    if (sw >= ns)
-      return (b->lo = b->nw);
-   uint64_t s = b->s[sw] & (~UINT64_C(0) << (b->lo & 63));
+      return (b->hdr->lo = b->nw);
+   uint64_t s = b->s[sw] & (~UINT64_C(0) << (lo & 63));
    while (s == 0) {
       if (++sw >= ns)
-         return (b->lo = b->nw);
+         return (b->hdr->lo = b->nw);
       s = b->s[sw];
    }
-   return (b->lo = sw * 64 + __builtin_ctzll(s));
+   return (b->hdr->lo = sw * 64 + __builtin_ctzll(s));
 }
 
 static inline bool bits_empty(svsim_bits_t *b)
@@ -593,8 +593,8 @@ static inline void bits_put_word(svsim_bits_t *b, uint32_t w, uint64_t bits)
       return;
    b->w[w] |= bits;
    b->s[w >> 6] |= UINT64_C(1) << (w & 63);
-   if (w < b->lo)
-      b->lo = w;
+   if (w < b->hdr->lo)
+      b->hdr->lo = w;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1242,8 +1242,8 @@ static inline void svsim_mark_words(rt_svsim_mgr_t *mgr, const svsim_hot_t *h)
    const svsim_fanw_t *end = mgr->fanw + h->fw_hi;
    if (fw == end)
       return;
-   if (fw->w < b->lo)
-      b->lo = fw->w;
+   if (fw->w < b->hdr->lo)
+      b->hdr->lo = fw->w;
    for (; fw < end; fw++) {
       b->w[fw->w] |= fw->mask;
       b->s[fw->w >> 6] |= UINT64_C(1) << (fw->w & 63);
@@ -1388,19 +1388,21 @@ void x_svsim_mark(svsim_inst_ctx_t *ctx, uint32_t local)
    rt_svsim_mgr_t *mgr = ctx->mgr;
    if (likely(!mgr->mark_slow)) {
       const svsim_mtab_t *e = (const svsim_mtab_t *)ctx->marks + local;
-      if (e->kind != MARK_SLOW) {
-         if (e->kind == MARK_WORD) {
+      if (e->kind != SVSIM_MARK_SLOW) {
+         if (e->kind <= SVSIM_MARK_WORD) {
             svsim_bits_t *b = &(mgr->l0);
             b->w[e->w] |= e->mask;
             b->s[e->w >> 6] |= UINT64_C(1) << (e->w & 63);
-            if (e->w < b->lo)
-               b->lo = e->w;
+            if (e->w < b->hdr->lo)
+               b->hdr->lo = e->w;
+            if (e->kind == SVSIM_MARK_WORD_NOFF)
+               return;
          }
-         else if (e->kind == MARK_WORDS) {
+         else if (e->kind == SVSIM_MARK_WORDS) {
             const svsim_hot_t h = { .fw_lo = e->w, .fw_hi = e->mask };
             svsim_mark_words(mgr, &h);
          }
-         else if (e->kind == MARK_EDGE) {
+         else if (e->kind == SVSIM_MARK_EDGE) {
             const uint32_t g = e->w;
             svsim_mark_words(mgr, &(mgr->hot[g]));
             for (uint32_t i = e->ff_lo; i < e->ff_hi; i++)
@@ -1425,27 +1427,27 @@ static void svsim_mtab_update(rt_svsim_mgr_t *mgr, uint32_t g)
       return;
    const svsim_hot_t *h = &(mgr->hot[g]);
    svsim_mtab_t e = {
-      .kind  = MARK_SLOW,
+      .kind  = SVSIM_MARK_SLOW,
       .ff_lo = h->fan_hi,
       .ff_hi = h->ff_hi,
    };
    if (mgr->cen != NULL)
       ;   // The census counts the marks that reach svsim_mark
    else if ((h->flags & SVSIM_NET_SLOW) == SVSIM_NET_EDGES) {
-      e.kind = MARK_EDGE;
+      e.kind = SVSIM_MARK_EDGE;
       e.w    = g;
    }
    else if (h->flags & SVSIM_NET_SLOW)
       ;
    else if (h->fw_hi == h->fw_lo)
-      e.kind = MARK_NONE;
+      e.kind = SVSIM_MARK_NONE;
    else if (h->fw_hi == h->fw_lo + 1) {
-      e.kind = MARK_WORD;
+      e.kind = (e.ff_lo == e.ff_hi) ? SVSIM_MARK_WORD_NOFF : SVSIM_MARK_WORD;
       e.w    = mgr->fanw[h->fw_lo].w;
       e.mask = mgr->fanw[h->fw_lo].mask;
    }
    else {
-      e.kind = MARK_WORDS;
+      e.kind = SVSIM_MARK_WORDS;
       e.w    = h->fw_lo;
       e.mask = h->fw_hi;
    }
@@ -1948,10 +1950,10 @@ static bool svsim_call_held(rt_svsim_mgr_t *mgr, uint32_t id, uint32_t mode)
 {
    assert(!mgr->mark_hold);
    mgr->mark_hold = true;
-   mgr->mark_slow = true;
+   svsim_update_mark_slow(mgr);
    const bool ok = svsim_call(mgr, id, mode);
    mgr->mark_hold = false;
-   mgr->mark_slow = mgr->in_reset;
+   svsim_update_mark_slow(mgr);
    if (!ok)
       return false;
 
@@ -2064,6 +2066,7 @@ static bool svsim_sens_event(rt_svsim_mgr_t *mgr, uint32_t id)
 static bool svsim_settle_l0(rt_svsim_mgr_t *mgr)
 {
    svsim_bits_t *b = &(mgr->l0);
+   svsim_l0_hdr_t *hdr = b->hdr;
    unsigned passes = 0;
 
    for (;;) {
@@ -2076,7 +2079,7 @@ static bool svsim_settle_l0(rt_svsim_mgr_t *mgr)
       uint64_t *wp = &(b->w[w]);
       uint64_t bits = *wp;
       unsigned bit = __builtin_ctzll(bits);
-      b->lo = w + 1;   // Lowered only by a mark at or behind word w
+      hdr->lo = w + 1;   // Lowered only by a mark at or behind word w
       for (;;) {
          *wp = bits & ~(UINT64_C(1) << bit);
 
@@ -2095,7 +2098,7 @@ static bool svsim_settle_l0(rt_svsim_mgr_t *mgr)
             if (!svsim_call_run(mgr, id))
                return false;
             bits_resummarise(b, w, (id + run_n - 1) >> 6);
-            b->lo = w;
+            hdr->lo = w;
             break;
          }
 
@@ -2133,8 +2136,8 @@ static bool svsim_settle_l0(rt_svsim_mgr_t *mgr)
             // a value it reads ends different from what it was
             bits &= ~(UINT64_C(1) << bit);
             *wp = bits;
-            if (b->lo == w && !(bits & ((UINT64_C(2) << bit) - 1)))
-               b->lo = w + 1;
+            if (hdr->lo == w && !(bits & ((UINT64_C(2) << bit) - 1)))
+               hdr->lo = w + 1;
          }
          if (unlikely(mgr->disp[id].flags & SVSIM_CF_ARM_WAIT)
              && (bits & (UINT64_C(1) << bit))) {
@@ -2142,17 +2145,17 @@ static bool svsim_settle_l0(rt_svsim_mgr_t *mgr)
             // only after it ran: its own stores do not wake it
             bits &= ~(UINT64_C(1) << bit);
             *wp = bits;
-            if (b->lo == w && !(bits & ((UINT64_C(2) << bit) - 1)))
-               b->lo = w + 1;
+            if (hdr->lo == w && !(bits & ((UINT64_C(2) << bit) - 1)))
+               hdr->lo = w + 1;
          }
-         if (unlikely(b->lo <= w)) {
-            if (b->lo < w) {
+         if (unlikely(hdr->lo <= w)) {
+            if (hdr->lo < w) {
                // Woke a cone in an earlier word: start again there
                if (svsim_count_pass(mgr, &passes))
                   return false;
                break;
             }
-            b->lo = w + 1;
+            hdr->lo = w + 1;
             if ((bits & ((UINT64_C(2) << bit) - 1))
                 && svsim_count_pass(mgr, &passes))
                return false;   // Woke a cone at or before this one
@@ -3313,6 +3316,8 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
    if (mgr->meta_slab != NULL) {
       svsim_free_arena(mgr->meta_slab, mgr->meta_mmap_bytes);
       mgr->l0.w = mgr->l0.s = NULL;
+      mgr->l0.hdr = NULL;
+      mgr->l0.raw = NULL;
    }
    else {
       free(mgr->mems);
@@ -5065,6 +5070,7 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
    svsim_boundary_pub(mgr);
 
    bits_init(&(mgr->l0), ncones);
+   svsim_update_mark_slow(mgr);
    bits_init(&(mgr->reset_todo), ncones);
    for (unsigned i = 0; i < mgr->insts.count; i++) {
       svsim_inst_ctx_t *ctx = mgr->insts.items[i].ctx;
@@ -5626,7 +5632,7 @@ static void svsim_pack_meta_slab(rt_svsim_mgr_t *mgr)
    const size_t sz_fan   = (size_t)MAX(mgr->nfan, 1u) * sizeof(uint32_t);
    const size_t sz_fanw  = mgr->fanw != NULL
       ? (size_t)mgr->nfanw * sizeof(svsim_fanw_t) : 0;
-   const size_t sz_l0w   = (size_t)l0_nw * sizeof(uint64_t);
+   const size_t sz_l0w   = SVSIM_L0_HDR_OFF + (size_t)l0_nw * sizeof(uint64_t);
    const size_t sz_l0s   = (size_t)l0_ns * sizeof(uint64_t);
    const size_t sz_grp   = (size_t)MAX(mgr->ngroups, 1u)
       * sizeof(svsim_egroup_t);
@@ -5691,8 +5697,19 @@ static void svsim_pack_meta_slab(rt_svsim_mgr_t *mgr)
    MOVE_SLICE(mgr->mtab, sz_mtab);
    MOVE_SLICE(mgr->fan, sz_fan);
    MOVE_SLICE(mgr->fanw, sz_fanw);
-   MOVE_SLICE(mgr->l0.w, sz_l0w);
+   {
+      // l0 header sits SVSIM_L0_HDR_OFF bytes immediately before l0.w
+      uint8_t *l0_dst = base + off;
+      memcpy(l0_dst, mgr->l0.hdr, sz_l0w);
+      free(mgr->l0.raw);
+      mgr->l0.raw = NULL;
+      mgr->l0.hdr = (svsim_l0_hdr_t *)l0_dst;
+      mgr->l0.w   = (uint64_t *)(l0_dst + SVSIM_L0_HDR_OFF);
+      off += ALIGN_UP(sz_l0w, 64);
+   }
    MOVE_SLICE(mgr->l0.s, sz_l0s);
+   mgr->l0.hdr->s = mgr->l0.s;
+   svsim_update_mark_slow(mgr);
    MOVE_SLICE(mgr->groups, sz_grp);
    MOVE_SLICE(mgr->ffmem, sz_ffmem);
    MOVE_SLICE(mgr->net_groups, sz_ngrp);
@@ -6036,7 +6053,7 @@ static bool svsim_eval_reset_inner(rt_model_t *m, rt_svsim_mgr_t *mgr,
    // again on each pass as the kernel's own drivers settle.  An always @*
    // block first runs on an event: one woken here runs at 0+0.
    mgr->in_reset = true;
-   mgr->mark_slow = true;
+   svsim_update_mark_slow(mgr);
 
    for (uint32_t g = 0; g < mgr->nnets; g++) {
       if ((mgr->hot[g].flags & SVSIM_NET_INPUT) && mgr->nets[g].sig != NULL
@@ -6047,7 +6064,7 @@ static bool svsim_eval_reset_inner(rt_model_t *m, rt_svsim_mgr_t *mgr,
    svsim_bits_t *todo = &(mgr->reset_todo), *l0 = &(mgr->l0);
    for (uint32_t w = 0; w < todo->nw; w++)
       bits_put_word(l0, w, bits_take_word(todo, w));
-   todo->lo = todo->nw;
+   todo->hdr->lo = todo->nw;
 
    const uint64_t before = mgr->n_visits;
    bool ok = true;
@@ -6060,18 +6077,18 @@ static bool svsim_eval_reset_inner(rt_model_t *m, rt_svsim_mgr_t *mgr,
          else if (mgr->disp[id].flags & SVSIM_CF_ARM_WAIT)
             continue;
          bits_clear(l0, id);
-         l0->lo = l0->nw;
+         l0->hdr->lo = l0->nw;
          const bool self = mgr->disp[id].snap;
          ok = self ? svsim_call_snap(mgr, id, SVSIM_MODE_RESET)
             : svsim_call(mgr, id, SVSIM_MODE_RESET);
          if (ok && self && bits_test(l0, id) && svsim_self_same(mgr, id))
             bits_clear(l0, id);   // See svsim_settle_l0
          // A cone woken at or behind this one needs another sweep
-         for (uint32_t k = l0->lo * 64; k <= id && ok && !again; k++)
+         for (uint32_t k = l0->hdr->lo * 64; k <= id && ok && !again; k++)
             again = bits_test(l0, k)
                && !(mgr->disp[k].flags & SVSIM_CF_ARM_WAIT);
       }
-      l0->lo = 0;
+      l0->hdr->lo = 0;
       if (again && svsim_count_pass(mgr, &passes))
          ok = false;
    }
@@ -6094,7 +6111,7 @@ static bool svsim_eval_reset_inner(rt_model_t *m, rt_svsim_mgr_t *mgr,
       svsim_flush_publish(mgr);
 
    mgr->in_reset = false;
-   mgr->mark_slow = mgr->mark_hold;
+   svsim_update_mark_slow(mgr);
 
    if (progress != NULL && mgr->n_visits != before)
       *progress = true;

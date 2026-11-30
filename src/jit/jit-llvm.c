@@ -26,6 +26,7 @@
 #include "option.h"
 #include "rt/defs.h"
 #include "rt/structs.h"
+#include "svsim/svsim.h"
 #include "thread.h"
 
 #include <assert.h>
@@ -163,6 +164,7 @@ typedef enum {
    LLVM_LENGTH_FAIL,
    LLVM_INDEX_FAIL,
    LLVM_SVSIM_MARK,
+   LLVM_SVSIM_MARK_FAST,
 
    LLVM_LAST_FN,
 } llvm_fn_t;
@@ -1217,6 +1219,23 @@ static LLVMValueRef llvm_get_fn(llvm_obj_t *obj, llvm_fn_t which)
 
          fn = llvm_add_fn(obj, "nvc.svsim_mark", obj->fntypes[which]);
          llvm_add_func_attr(obj, fn, FUNC_ATTR_NOUNWIND, -1);
+         llvm_add_func_attr(obj, fn, FUNC_ATTR_COLD, -1);
+      }
+      break;
+
+   case LLVM_SVSIM_MARK_FAST:
+      {
+         LLVMTypeRef args[] = {
+            obj->types[LLVM_PTR],
+            obj->types[LLVM_INT32]
+         };
+         obj->fntypes[which] = LLVMFunctionType(obj->types[LLVM_VOID], args,
+                                                ARRAY_LEN(args), false);
+
+         fn = llvm_add_fn(obj, "nvc.svsim_mark_fast", obj->fntypes[which]);
+         llvm_add_func_attr(obj, fn, FUNC_ATTR_NOUNWIND, -1);
+         llvm_add_func_attr(obj, fn, FUNC_ATTR_NOINLINE, -1);
+         llvm_add_func_attr(obj, fn, FUNC_ATTR_NONNULL, 1);
       }
       break;
 
@@ -2323,7 +2342,7 @@ static bool cgen_direct_call(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
       LLVMBuildIntToPtr(obj->builder, ctx, obj->types[LLVM_PTR], ""),
       LLVMBuildTrunc(obj->builder, local, obj->types[LLVM_INT32], ""),
    };
-   llvm_call_fn(obj, LLVM_SVSIM_MARK, args, ARRAY_LEN(args));
+   llvm_call_fn(obj, LLVM_SVSIM_MARK_FAST, args, ARRAY_LEN(args));
 
    // The intrinsic's result
    LLVMBuildStore(obj->builder, llvm_int64(obj, 0), cgb->func->argcache[0]);
@@ -4079,6 +4098,160 @@ static void cgen_tlab_alloc_body(llvm_obj_t *obj)
    LLVMBuildRet(obj->builder, slow_ptr);
 }
 
+#ifdef LLVM_HAS_OPAQUE_POINTERS
+static void cgen_svsim_mark_fast_body(llvm_obj_t *obj)
+{
+   _Static_assert(sizeof(((svsim_inst_ctx_t *)0)->marks) == sizeof(void *),
+                  "svsim_inst_ctx_t.marks must be pointer-sized");
+   _Static_assert(sizeof(((svsim_inst_ctx_t *)0)->dirty_rel) == sizeof(intptr_t),
+                  "svsim_inst_ctx_t.dirty_rel must be intptr_t");
+   _Static_assert(sizeof(((svsim_l0_hdr_t *)0)->s) == sizeof(void *),
+                  "svsim_l0_hdr_t.s must be pointer-sized");
+   _Static_assert(sizeof(((svsim_l0_hdr_t *)0)->lo) == sizeof(uint32_t),
+                  "svsim_l0_hdr_t.lo must be uint32_t");
+   _Static_assert(sizeof(((svsim_l0_hdr_t *)0)->mark_slow) == sizeof(uint32_t),
+                  "svsim_l0_hdr_t.mark_slow must be uint32_t");
+   _Static_assert(sizeof(((svsim_mtab_t *)0)->mask) == sizeof(uint64_t),
+                  "svsim_mtab_t.mask must be uint64_t");
+   _Static_assert(sizeof(((svsim_mtab_t *)0)->w) == sizeof(uint32_t),
+                  "svsim_mtab_t.w must be uint32_t");
+   _Static_assert(sizeof(((svsim_mtab_t *)0)->kind) == sizeof(uint32_t),
+                  "svsim_mtab_t.kind must be uint32_t");
+
+   LLVMTypeRef i8_ty   = obj->types[LLVM_INT8];
+   LLVMTypeRef i32_ty  = obj->types[LLVM_INT32];
+   LLVMTypeRef i64_ty  = obj->types[LLVM_INT64];
+   LLVMTypeRef iptr_ty = obj->types[LLVM_INTPTR];
+   LLVMTypeRef ptr_ty  = obj->types[LLVM_PTR];
+
+   LLVMValueRef fn = obj->fns[LLVM_SVSIM_MARK_FAST];
+   LLVMSetLinkage(fn, LLVMPrivateLinkage);
+
+#ifdef PRESERVE_FRAME_POINTER
+   llvm_add_func_attr(obj, fn, FUNC_ATTR_PRESERVE_FP, -1);
+#endif
+
+   LLVMBasicBlockRef entry   = llvm_append_block(obj, fn, "entry");
+   LLVMBasicBlockRef fast_bb = llvm_append_block(obj, fn, "fast");
+   LLVMBasicBlockRef slow_bb = llvm_append_block(obj, fn, "fallback");
+
+   LLVMPositionBuilderAtEnd(obj->builder, entry);
+
+   LLVMValueRef ctx = LLVMGetParam(fn, 0);
+   LLVMSetValueName(ctx, "ctx");
+
+   LLVMValueRef local = LLVMGetParam(fn, 1);
+   LLVMSetValueName(local, "local");
+
+   LLVMValueRef marks_off = LLVMConstInt(iptr_ty,
+                                         offsetof(svsim_inst_ctx_t, marks),
+                                         false);
+   LLVMValueRef marks_p = LLVMBuildInBoundsGEP2(obj->builder, i8_ty, ctx,
+                                                &marks_off, 1, "");
+   LLVMValueRef marks = LLVMBuildLoad2(obj->builder, ptr_ty, marks_p, "marks");
+
+   LLVMValueRef drel_off = LLVMConstInt(iptr_ty,
+                                        offsetof(svsim_inst_ctx_t, dirty_rel),
+                                        false);
+   LLVMValueRef drel_p = LLVMBuildInBoundsGEP2(obj->builder, i8_ty, ctx,
+                                               &drel_off, 1, "");
+   LLVMValueRef drel = LLVMBuildLoad2(obj->builder, iptr_ty, drel_p, "drel");
+
+   // Non-inbounds GEP: ctx and l0.w may live in separate allocations
+   LLVMValueRef dirty_w = LLVMBuildGEP2(obj->builder, i8_ty, ctx,
+                                        &drel, 1, "dirty_w");
+
+   LLVMValueRef hdr_off = LLVMConstInt(iptr_ty,
+                                       (uint64_t)(-(int64_t)SVSIM_L0_HDR_OFF),
+                                       true);
+   LLVMValueRef hdr = LLVMBuildInBoundsGEP2(obj->builder, i8_ty, dirty_w,
+                                            &hdr_off, 1, "hdr");
+
+   LLVMValueRef mslow_off = LLVMConstInt(iptr_ty,
+                                         offsetof(svsim_l0_hdr_t, mark_slow),
+                                         false);
+   LLVMValueRef mslow_p = LLVMBuildInBoundsGEP2(obj->builder, i8_ty, hdr,
+                                                &mslow_off, 1, "");
+   LLVMValueRef mslow = LLVMBuildLoad2(obj->builder, i32_ty, mslow_p, "mslow");
+
+   LLVMValueRef local_ext = LLVMBuildZExtOrBitCast(obj->builder, local,
+                                                   iptr_ty, "");
+   LLVMValueRef ent_off = LLVMBuildMul(
+      obj->builder, local_ext,
+      LLVMConstInt(iptr_ty, sizeof(svsim_mtab_t), false), "");
+   LLVMValueRef ent = LLVMBuildInBoundsGEP2(obj->builder, i8_ty, marks,
+                                            &ent_off, 1, "ent");
+
+   LLVMValueRef kind_off = LLVMConstInt(iptr_ty, offsetof(svsim_mtab_t, kind),
+                                        false);
+   LLVMValueRef kind_p = LLVMBuildInBoundsGEP2(obj->builder, i8_ty, ent,
+                                               &kind_off, 1, "");
+   LLVMValueRef kind = LLVMBuildLoad2(obj->builder, i32_ty, kind_p, "kind");
+
+   LLVMValueRef slow = LLVMBuildOr(obj->builder, mslow, kind, "slow");
+   LLVMValueRef is_fast = LLVMBuildICmp(obj->builder, LLVMIntEQ, slow,
+                                        llvm_int32(obj, 0), "is_fast");
+   LLVMBuildCondBr(obj->builder, is_fast, fast_bb, slow_bb);
+
+   LLVMPositionBuilderAtEnd(obj->builder, fast_bb);
+
+   LLVMValueRef w_off = LLVMConstInt(iptr_ty, offsetof(svsim_mtab_t, w), false);
+   LLVMValueRef w_p = LLVMBuildInBoundsGEP2(obj->builder, i8_ty, ent,
+                                            &w_off, 1, "");
+   LLVMValueRef w32 = LLVMBuildLoad2(obj->builder, i32_ty, w_p, "w");
+   LLVMValueRef w64 = LLVMBuildZExt(obj->builder, w32, i64_ty, "w64");
+   LLVMValueRef widx = LLVMBuildZExtOrBitCast(obj->builder, w32, iptr_ty, "");
+
+   LLVMValueRef mask_off = LLVMConstInt(iptr_ty, offsetof(svsim_mtab_t, mask),
+                                        false);
+   LLVMValueRef mask_p = LLVMBuildInBoundsGEP2(obj->builder, i8_ty, ent,
+                                               &mask_off, 1, "");
+   LLVMValueRef mask = LLVMBuildLoad2(obj->builder, i64_ty, mask_p, "mask");
+
+   LLVMValueRef wp = LLVMBuildInBoundsGEP2(obj->builder, i64_ty, dirty_w,
+                                           &widx, 1, "wp");
+   LLVMValueRef oldw = LLVMBuildLoad2(obj->builder, i64_ty, wp, "");
+   LLVMValueRef neww = LLVMBuildOr(obj->builder, oldw, mask, "");
+   LLVMBuildStore(obj->builder, neww, wp);
+
+   LLVMValueRef s_off = LLVMConstInt(iptr_ty, offsetof(svsim_l0_hdr_t, s),
+                                     false);
+   LLVMValueRef s_p = LLVMBuildInBoundsGEP2(obj->builder, i8_ty, hdr,
+                                            &s_off, 1, "");
+   LLVMValueRef sptr = LLVMBuildLoad2(obj->builder, ptr_ty, s_p, "sptr");
+
+   LLVMValueRef sw = LLVMBuildLShr(obj->builder, w64, llvm_int64(obj, 6), "sw");
+   LLVMValueRef swi = LLVMBuildTruncOrBitCast(obj->builder, sw, iptr_ty, "");
+   LLVMValueRef sb = LLVMBuildAnd(obj->builder, w64, llvm_int64(obj, 63), "sb");
+   LLVMValueRef sbit = LLVMBuildShl(obj->builder, llvm_int64(obj, 1),
+                                    sb, "sbit");
+   LLVMValueRef sp = LLVMBuildInBoundsGEP2(obj->builder, i64_ty, sptr,
+                                           &swi, 1, "sp");
+   LLVMValueRef olds = LLVMBuildLoad2(obj->builder, i64_ty, sp, "");
+   LLVMValueRef news = LLVMBuildOr(obj->builder, olds, sbit, "");
+   LLVMBuildStore(obj->builder, news, sp);
+
+   LLVMValueRef lo_off = LLVMConstInt(iptr_ty, offsetof(svsim_l0_hdr_t, lo),
+                                      false);
+   LLVMValueRef lo_p = LLVMBuildInBoundsGEP2(obj->builder, i8_ty, hdr,
+                                             &lo_off, 1, "lop");
+   LLVMValueRef curlo = LLVMBuildLoad2(obj->builder, i32_ty, lo_p, "curlo");
+   LLVMValueRef lt = LLVMBuildICmp(obj->builder, LLVMIntULT, w32, curlo, "");
+   LLVMValueRef minlo = LLVMBuildSelect(obj->builder, lt, w32, curlo, "minlo");
+   LLVMBuildStore(obj->builder, minlo, lo_p);
+
+   LLVMBuildRetVoid(obj->builder);
+
+   LLVMPositionBuilderAtEnd(obj->builder, slow_bb);
+
+   LLVMValueRef args[] = { ctx, local };
+   LLVMValueRef call = llvm_call_fn(obj, LLVM_SVSIM_MARK, args,
+                                    ARRAY_LEN(args));
+   LLVMSetTailCall(call, true);
+   LLVMBuildRetVoid(obj->builder);
+}
+#endif
+
 static void cgen_exp_overflow_body(llvm_obj_t *obj, llvm_fn_t which,
                                    jit_size_t sz, llvm_fn_t mulbase)
 {
@@ -4683,6 +4856,11 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
 
    if (obj.fns[LLVM_TLAB_ALLOC] != NULL)
       cgen_tlab_alloc_body(&obj);
+
+#ifdef LLVM_HAS_OPAQUE_POINTERS
+   if (obj.fns[LLVM_SVSIM_MARK_FAST] != NULL)
+      cgen_svsim_mark_fast_body(&obj);
+#endif
 
    for (jit_size_t sz = JIT_SZ_8; sz <= JIT_SZ_64; sz++) {
       if (obj.fns[LLVM_EXP_OVERFLOW_S8 + sz] != NULL)

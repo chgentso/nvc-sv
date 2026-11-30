@@ -2852,6 +2852,337 @@ START_TEST(test_rt_own_ctx_pack)
 }
 END_TEST
 
+typedef struct {
+   svsim_inst_ctx_t *ctx;
+   uint32_t          off[11];
+   bool              use_fast_mark;
+   bool              saw_reset_slow;
+   bool              saw_normal_fast;
+   bool              saw_hold_slow;
+   uint32_t          c1_runs;
+} tl0_hdr_state_t;
+
+// Nets of l0hdr test module:
+//   0: clk (input)
+//   1: d (input, 8b)
+//   2: mid (internal, 8b; 1 comb reader c1, no FF -> SVSIM_MARK_WORD_NOFF)
+//   3: mid_ff (internal, 8b; 1 comb reader c2 + FF ff0 -> SVSIM_MARK_WORD)
+//   4: only_ff (internal, 8b; no comb reader, FF ff0 -> SVSIM_MARK_NONE)
+//   5: out1 (PUB, 8b -> SVSIM_MARK_SLOW)
+//   6: out2 (PUB, 8b -> SVSIM_MARK_SLOW)
+//   7: q (PUB | FFW, 8b)
+//   8: cyc_a (internal, 8b; SCC with cyc_b -> held cone)
+//   9: cyc_b (internal, 8b; SCC with cyc_a -> held cone)
+//  10: out_cyc (PUB, 8b)
+static int32_t tl0_hdr_chunk(void *aux, svsim_inst_ctx_t *ctx, uint32_t local,
+                             uint32_t mode)
+{
+   tl0_hdr_state_t *st = aux;
+   st->ctx = ctx;
+
+   uint64_t *dirty_w = (uint64_t *)((char *)ctx + ctx->dirty_rel);
+   svsim_l0_hdr_t *hdr =
+      (svsim_l0_hdr_t *)((char *)dirty_w - SVSIM_L0_HDR_OFF);
+
+   ck_assert_uint_eq((uintptr_t)dirty_w & 63u, 0);
+   ck_assert_uint_eq((uintptr_t)hdr & 63u, 0);
+   ck_assert_ptr_nonnull(hdr->s);
+
+   if (mode == SVSIM_MODE_RESET && hdr->mark_slow != 0)
+      st->saw_reset_slow = true;
+
+   uint64_t *a = ctx->a_base;
+   uint64_t *b = (uint64_t *)((char *)ctx->a_base + ctx->plane_delta);
+   const uint32_t *o = st->off;
+
+   if (local == 0) {
+      // c0: d -> mid, mid_ff, only_ff
+      if (mode != SVSIM_MODE_RESET && hdr->mark_slow == 0)
+         st->saw_normal_fast = true;
+      const uint64_t dv = a[o[1]];
+      const uint64_t m_val = (dv + 1) & 0xffu;
+      if (a[o[2]] != m_val || b[o[2]] != 0) {
+         a[o[2]] = m_val;
+         b[o[2]] = 0;
+         if (st->use_fast_mark && mode != SVSIM_MODE_RESET) {
+            const svsim_mtab_t *e = (const svsim_mtab_t *)ctx->marks + 2;
+            ck_assert_uint_eq(e->kind, SVSIM_MARK_WORD_NOFF);
+            ck_assert_uint_eq(hdr->mark_slow, 0);
+            dirty_w[e->w] |= e->mask;
+            hdr->s[e->w >> 6] |= UINT64_C(1) << (e->w & 63);
+            if (e->w < hdr->lo)
+               hdr->lo = e->w;
+         }
+         else
+            x_svsim_mark(ctx, 2);
+      }
+      const uint64_t mf_val = (dv + 2) & 0xffu;
+      if (a[o[3]] != mf_val || b[o[3]] != 0) {
+         a[o[3]] = mf_val;
+         b[o[3]] = 0;
+         x_svsim_mark(ctx, 3);
+      }
+      const uint64_t of_val = (dv + 3) & 0xffu;
+      if (a[o[4]] != of_val || b[o[4]] != 0) {
+         a[o[4]] = of_val;
+         b[o[4]] = 0;
+         x_svsim_mark(ctx, 4);
+      }
+   }
+   else if (local == 1) {
+      // c1: mid -> out1
+      if (mode != SVSIM_MODE_RESET)
+         st->c1_runs++;
+      const uint64_t v = (a[o[2]] ^ 0x5au) & 0xffu;
+      if (a[o[5]] != v || b[o[5]] != 0) {
+         a[o[5]] = v;
+         b[o[5]] = 0;
+         x_svsim_mark(ctx, 5);
+      }
+   }
+   else if (local == 2) {
+      // c2: mid_ff -> out2
+      const uint64_t v = (a[o[3]] ^ 0xa5u) & 0xffu;
+      if (a[o[6]] != v || b[o[6]] != 0) {
+         a[o[6]] = v;
+         b[o[6]] = 0;
+         x_svsim_mark(ctx, 6);
+      }
+   }
+   else if (local == 3) {
+      // h0 (held SCC cone): d, cyc_a -> cyc_b
+      if (mode != SVSIM_MODE_RESET && hdr->mark_slow != 0)
+         st->saw_hold_slow = true;
+      const uint64_t v = (a[o[1]] ^ 0x33u) & 0xffu;
+      if (a[o[9]] != v || b[o[9]] != 0) {
+         a[o[9]] = v;
+         b[o[9]] = 0;
+         x_svsim_mark(ctx, 9);
+      }
+   }
+   else if (local == 4) {
+      // h1 (held SCC cone): cyc_b -> cyc_a, out_cyc
+      const uint64_t v = a[o[9]] & 0xffu;
+      if (a[o[8]] != v || b[o[8]] != 0) {
+         a[o[8]] = v;
+         b[o[8]] = 0;
+         x_svsim_mark(ctx, 8);
+      }
+      if (a[o[10]] != v || b[o[10]] != 0) {
+         a[o[10]] = v;
+         b[o[10]] = 0;
+         x_svsim_mark(ctx, 10);
+      }
+   }
+   else if (local == 5) {
+      // ff0: sample/commit q <= mid_ff + only_ff
+      uint64_t *na = (uint64_t *)((char *)ctx->a_base + ctx->next_delta);
+      uint64_t *nb = (uint64_t *)((char *)na + ctx->ff_plane_delta);
+      if (mode == SVSIM_MODE_SAMPLE || mode == SVSIM_MODE_SAMPLE_FAST) {
+         na[o[7]] = (a[o[3]] + a[o[4]]) & 0xffu;
+         nb[o[7]] = 0;
+      }
+      else if (mode == SVSIM_MODE_COMMIT) {
+         if (a[o[7]] != na[o[7]] || b[o[7]] != nb[o[7]]) {
+            a[o[7]] = na[o[7]];
+            b[o[7]] = nb[o[7]];
+            x_svsim_mark(ctx, 7);
+         }
+      }
+   }
+   return SVSIM_OK;
+}
+
+START_TEST(test_rt_l0_hdr_and_mtab)
+{
+   // Verify svsim_l0_hdr_t placement (64B aligned, immediately before l0.w),
+   // SVSIM_MARK_WORD_NOFF vs WORD vs NONE vs SLOW, mark_slow toggling during
+   // in_reset and mark_hold, fast-path marking via ctx->marks and hdr, and
+   // svsim_mtab_update switching SVSIM_MARK_WORD_NOFF -> SVSIM_MARK_SLOW
+   // when a net becomes watched.  Tested in both huge-page meta_slab (pass 0)
+   // and heap meta_slab + stack-owned ctx (pass 1).
+   const char *saved_hp = getenv("NVC_SVSIM_HUGEPAGE");
+   char *saved_copy = saved_hp != NULL ? xstrdup(saved_hp) : NULL;
+
+   for (int pass = 0; pass < 2; pass++) {
+      setenv("NVC_SVSIM_HUGEPAGE", pass == 0 ? "1" : "0", 1);
+
+      svsim_desc_builder_t *b = svsim_desc_builder_new("l0hdr");
+      const uint32_t clk     = svsim_desc_add_net(b, "clk", 1, 1,
+                                                  SVSIM_NET_INPUT, 0);
+      const uint32_t d       = svsim_desc_add_net(b, "d", 8, 1,
+                                                  SVSIM_NET_INPUT, 1);
+      const uint32_t mid     = svsim_desc_add_net(b, "mid", 8, 1, 0, 2);
+      const uint32_t mid_ff  = svsim_desc_add_net(b, "mid_ff", 8, 1, 0, 3);
+      const uint32_t only_ff = svsim_desc_add_net(b, "only_ff", 8, 1, 0, 4);
+      const uint32_t out1    = svsim_desc_add_net(b, "out1", 8, 1,
+                                                  SVSIM_NET_PUB
+                                                  | SVSIM_NET_OUTPUT, 5);
+      const uint32_t out2    = svsim_desc_add_net(b, "out2", 8, 1,
+                                                  SVSIM_NET_PUB
+                                                  | SVSIM_NET_OUTPUT, 6);
+      const uint32_t q       = svsim_desc_add_net(b, "q", 8, 1,
+                                                  SVSIM_NET_PUB
+                                                  | SVSIM_NET_OUTPUT
+                                                  | SVSIM_NET_FFW, 7);
+      const uint32_t cyc_a   = svsim_desc_add_net(b, "cyc_a", 8, 1, 0, 8);
+      const uint32_t cyc_b   = svsim_desc_add_net(b, "cyc_b", 8, 1, 0, 9);
+      const uint32_t out_cyc = svsim_desc_add_net(b, "out_cyc", 8, 1,
+                                                  SVSIM_NET_PUB
+                                                  | SVSIM_NET_OUTPUT, 10);
+
+      const uint32_t e_clk = svsim_desc_add_edge(b, clk, SVSIM_EDGE_POS, false);
+
+      const uint32_t c0_wr[] = { mid, mid_ff, only_ff };
+      svsim_desc_add_cone(b, SVSIM_CONE_ASSIGN, 0, 0, 0, &d, 1, c0_wr, 3,
+                          SVSIM_NONE, 0);
+      svsim_desc_add_cone(b, SVSIM_CONE_ASSIGN, 0, 0, 1, &mid, 1, &out1, 1,
+                          SVSIM_NONE, 1);
+      svsim_desc_add_cone(b, SVSIM_CONE_ASSIGN, 0, 0, 2, &mid_ff, 1, &out2, 1,
+                          SVSIM_NONE, 2);
+      const uint32_t h0_rd[] = { d, cyc_a };
+      svsim_desc_add_cone(b, SVSIM_CONE_COMB, SVSIM_CF_RESET_RUN, 0, 3,
+                          h0_rd, 2, &cyc_b, 1, SVSIM_NONE, 3);
+      const uint32_t h1_wr[] = { cyc_a, out_cyc };
+      svsim_desc_add_cone(b, SVSIM_CONE_COMB, SVSIM_CF_RESET_RUN, 0, 4,
+                          &cyc_b, 1, h1_wr, 2, SVSIM_NONE, 4);
+      const uint32_t ff_rd[] = { mid_ff, only_ff };
+      svsim_desc_add_cone(b, SVSIM_CONE_FF, 0, 0, 5, ff_rd, 2, &q, 1, e_clk, 5);
+
+      size_t size;
+      void *blob = svsim_desc_finish(b, &size);
+      svsim_desc_builder_free(b);
+
+      // Padding module in pass 0 to trigger huge-page meta_slab
+      void *pblob = NULL;
+      size_t psize = 0;
+      if (pass == 0) {
+         svsim_desc_builder_t *pb = svsim_desc_builder_new("l0pad");
+         for (uint32_t i = 0; i < 3000; i++) {
+            char name[32];
+            snprintf(name, sizeof(name), "p%u", i);
+            svsim_desc_add_net(pb, name, 8, 1, 0, i);
+         }
+         pblob = svsim_desc_finish(pb, &psize);
+         svsim_desc_builder_free(pb);
+      }
+
+      tkernel_t k;
+      tk_init(&k);
+      tl0_hdr_state_t st = { .use_fast_mark = true };
+      rt_svsim_module_t *mod = rt_svsim_add_module(k.mgr, blob, size);
+      rt_svsim_module_set_chunk(mod, 0, tl0_hdr_chunk, &st);
+
+      const svsim_desc_t *desc = rt_svsim_module_desc(mod);
+      const uint32_t nnets = desc->hdr->nnets;
+      for (uint32_t i = 0; i < nnets; i++)
+         st.off[i] = desc->nets[i].offset;
+      sig_shared_t **sigs = xcalloc_array(nnets, sizeof(sig_shared_t *));
+      const int sclk = fake_sig(1, 0, 0);
+      const int sd   = fake_sig(8, 0x10, 0);
+      const int smid = fake_sig(8, 0, 0);
+      sigs[clk] = &(fake_sigs[sclk]->shared);
+      sigs[d]   = &(fake_sigs[sd]->shared);
+      sigs[mid] = &(fake_sigs[smid]->shared);
+
+      svsim_inst_ctx_t stack_ctx = {};
+      if (pass == 0) {
+         (void)rt_svsim_add_own_instance(k.mgr, mod, sigs, NULL);
+         rt_svsim_module_t *pmod = rt_svsim_add_module(k.mgr, pblob, psize);
+         rt_svsim_module_set_chunk(pmod, 0, tcnn_noop, NULL);
+         (void)rt_svsim_add_own_instance(k.mgr, pmod, NULL, NULL);
+      }
+      else
+         rt_svsim_add_instance(k.mgr, mod, &stack_ctx, sigs, NULL, NULL);
+      free(sigs);
+
+      ck_assert(rt_svsim_finish_now(k.mgr));
+      tk_reset(&k);
+      ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_UPDATE));
+      ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_PROCESS));
+
+      ck_assert_ptr_nonnull(st.ctx);
+      ck_assert(st.saw_reset_slow);
+
+      // Verify mark table kinds before any observer is attached
+      const svsim_mtab_t *mtab = (const svsim_mtab_t *)st.ctx->marks;
+      ck_assert_uint_eq(mtab[mid].kind, SVSIM_MARK_WORD_NOFF);
+      ck_assert_uint_eq(mtab[mid].ff_lo, mtab[mid].ff_hi);
+      ck_assert_uint_eq(mtab[mid_ff].kind, SVSIM_MARK_WORD);
+      ck_assert_uint_lt(mtab[mid_ff].ff_lo, mtab[mid_ff].ff_hi);
+      ck_assert_uint_eq(mtab[only_ff].kind, SVSIM_MARK_NONE);
+      ck_assert_uint_eq(mtab[out1].kind, SVSIM_MARK_SLOW);
+
+      // Verify hdr->mark_slow is 0 after reset
+      uint64_t *dirty_w = (uint64_t *)((char *)st.ctx + st.ctx->dirty_rel);
+      svsim_l0_hdr_t *hdr =
+         (svsim_l0_hdr_t *)((char *)dirty_w - SVSIM_L0_HDR_OFF);
+      ck_assert_uint_eq(hdr->mark_slow, 0);
+
+      // Drive a change on d: exercises fast-path mark on mid, normal eval
+      // (mark_slow == 0), and held SCC cone (mark_slow == 1 -> 0)
+      const uint64_t d1 = 0x20, zero = 0;
+      ((uint64_t *)fake_sigs[sd]->shared.data)[0] = d1;
+      rt_svsim_ingress(k.mgr, rt_svsim_net_id(st.ctx, d), &d1, &zero, false);
+      ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_UPDATE));
+      ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_PROCESS));
+
+      ck_assert(st.saw_normal_fast);
+      ck_assert(st.saw_hold_slow);
+      ck_assert_uint_eq(hdr->mark_slow, 0);
+      ck_assert_uint_ge(st.c1_runs, 1);
+
+      uint64_t va = 0, vb = 0;
+      rt_svsim_net_value(k.mgr, rt_svsim_net_id(st.ctx, out1), &va, &vb);
+      ck_assert_uint_eq(va, ((d1 + 1) ^ 0x5au) & 0xffu);
+      ck_assert_uint_eq(vb, 0);
+      rt_svsim_net_value(k.mgr, rt_svsim_net_id(st.ctx, out_cyc), &va, &vb);
+      ck_assert_uint_eq(va, (d1 ^ 0x33u) & 0xffu);
+      ck_assert_uint_eq(vb, 0);
+
+      // Direct x_svsim_mark on SVSIM_MARK_WORD_NOFF sets dirty_w, hdr->s, hdr->lo
+      const uint32_t prev_runs = st.c1_runs;
+      x_svsim_mark(st.ctx, mid);
+      ck_assert_uint_ne(dirty_w[mtab[mid].w] & mtab[mid].mask, 0);
+      ck_assert_uint_ne(hdr->s[mtab[mid].w >> 6]
+                        & (UINT64_C(1) << (mtab[mid].w & 63)), 0);
+      ck_assert_uint_le(hdr->lo, mtab[mid].w);
+      ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_UPDATE));
+      ck_assert_uint_eq(st.c1_runs, prev_runs + 1);
+
+      // Attach a kernel observer to mid: svsim_mtab_update must switch
+      // SVSIM_MARK_WORD_NOFF -> SVSIM_MARK_SLOW
+      rt_model_t *m = model_new(get_jit(), NULL);
+      *rt_svsim_model_ref(m) = k.mgr;
+      rt_svsim_on_observer_attached(m, fake_sigs[smid]);
+      *rt_svsim_model_ref(m) = NULL;
+      model_free(m);
+
+      ck_assert_uint_eq(mtab[mid].kind, SVSIM_MARK_SLOW);
+
+      // Further changes still work cleanly via slow path
+      st.use_fast_mark = false;
+      const uint64_t d2 = 0x42;
+      ((uint64_t *)fake_sigs[sd]->shared.data)[0] = d2;
+      rt_svsim_ingress(k.mgr, rt_svsim_net_id(st.ctx, d), &d2, &zero, false);
+      ck_assert(rt_svsim_eval(NULL, k.mgr, SVSIM_SLOT_UPDATE));
+      rt_svsim_net_value(k.mgr, rt_svsim_net_id(st.ctx, out1), &va, &vb);
+      ck_assert_uint_eq(va, ((d2 + 1) ^ 0x5au) & 0xffu);
+
+      tk_free(&k);
+      free(blob);
+      free(pblob);
+   }
+
+   if (saved_copy != NULL) {
+      setenv("NVC_SVSIM_HUGEPAGE", saved_copy, 1);
+      free(saved_copy);
+   }
+   else
+      setenv("NVC_SVSIM_HUGEPAGE", "", 1);
+}
+END_TEST
+
 Suite *get_svsim_tests(void)
 {
    Suite *s = suite_create("svsim");
@@ -2879,6 +3210,7 @@ Suite *get_svsim_tests(void)
    tcase_add_test(tc, test_rt_comb_no_next);
    tcase_add_test(tc, test_rt_huge_arena);
    tcase_add_test(tc, test_rt_own_ctx_pack);
+   tcase_add_test(tc, test_rt_l0_hdr_and_mtab);
    suite_add_tcase(s, tc);
 
    return s;
