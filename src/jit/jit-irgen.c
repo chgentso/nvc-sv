@@ -5226,6 +5226,7 @@ static bool irgen_load_by_ref(jit_irgen_t *g, mir_value_t n)
 
       switch (op) {
       case MIR_OP_ISLAND_LOAD:
+      case MIR_OP_ISLAND_LOAD_PACKED:
       case MIR_OP_CONST:
       case MIR_OP_CONST_VEC:
       case MIR_OP_ADD:
@@ -5369,6 +5370,174 @@ static void irgen_op_island_store(jit_irgen_t *g, mir_value_t n)
       jit_value_t bptr = irgen_alloc_temp(g);
       irgen_lea(g, bptr, b_addr);
       j_mov(g, cnt, jit_value_from_int64(wbytes));
+      if (val_is4) {
+         macro_copy(g, bptr, irgen_get_arg_slot(g, n, 4, 1), cnt);
+         if (W & 63) {
+            jit_value_t lb = jit_addr_from_value(bptr, (nwords - 1) * 8);
+            jit_value_t lbw = irgen_alloc_temp(g);
+            j_load(g, JIT_SZ_64, lbw, lb);
+            j_and(g, lbw, lbw, jit_value_from_int64(top_mask));
+            j_store(g, JIT_SZ_64, lbw, lb);
+         }
+      }
+      else
+         macro_bzero(g, jit_addr_from_value(bptr, 0), cnt);
+   }
+}
+
+static size_t irgen_island_packed_size(int W, jit_size_t *jsz)
+{
+   if (W <= 8) {
+      *jsz = JIT_SZ_8;
+      return 1;
+   }
+   else if (W <= 16) {
+      *jsz = JIT_SZ_16;
+      return 2;
+   }
+   else if (W <= 32) {
+      *jsz = JIT_SZ_32;
+      return 4;
+   }
+   else if (W <= 64) {
+      *jsz = JIT_SZ_64;
+      return 8;
+   }
+   else {
+      *jsz = JIT_SZ_64;
+      return (size_t)((W + 63) / 64) * sizeof(uint64_t);
+   }
+}
+
+static void irgen_op_island_load_packed(jit_irgen_t *g, mir_value_t n)
+{
+   jit_value_t state = irgen_get_arg(g, n, 0);
+   irgen_island_off_t off;
+   irgen_island_offsets(g, n, &off);
+
+   mir_type_t res_t = mir_get_type(g->mu, n);
+   const int W = mir_get_size(g->mu, res_t);
+   jit_size_t jsz;
+   const size_t esz = irgen_island_packed_size(W, &jsz);
+   const bool res_is4 = mir_get_class(g->mu, res_t) == MIR_TYPE_VEC4;
+
+   jit_value_t a_addr, b_addr;
+   irgen_island_addrs(g, state, &off, mir_get_arg(g->mu, n, 3),
+                      esz, &a_addr, &b_addr);
+
+   jit_value_t abits = irgen_get_slot(g, n, 0);
+   jit_value_t bbits = res_is4
+      ? irgen_get_slot(g, n, 1) : (jit_value_t){ .kind = JIT_VALUE_INVALID };
+
+   if (W <= 64) {
+      j_uload(g, jsz, abits, a_addr);
+      if (res_is4) {
+         if (off.has_b)
+            j_uload(g, jsz, bbits, b_addr);
+         else
+            j_mov(g, bbits, jit_value_from_int64(0));
+      }
+      return;
+   }
+
+   if (g->uses[n.id] == 1 && (off.has_b || !res_is4)
+       && irgen_load_by_ref(g, n)) {
+      irgen_lea(g, abits, a_addr);
+      if (res_is4)
+         irgen_lea(g, bbits, b_addr);
+      return;
+   }
+
+   g->used_tlab = true;
+   jit_value_t aptr = irgen_alloc_temp(g);
+   irgen_lea(g, aptr, a_addr);
+   jit_value_t cnt = irgen_alloc_temp(g);
+
+   if (res_is4) {
+      macro_lalloc(g, abits, jit_value_from_int64(2 * esz));
+      j_mov(g, cnt, jit_value_from_int64(esz));
+      macro_copy(g, abits, aptr, cnt);
+      j_add(g, bbits, abits, jit_value_from_int64(esz));
+      if (off.has_b) {
+         jit_value_t bptr = irgen_alloc_temp(g);
+         irgen_lea(g, bptr, b_addr);
+         j_mov(g, cnt, jit_value_from_int64(esz));
+         macro_copy(g, bbits, bptr, cnt);
+      }
+      else {
+         j_mov(g, cnt, jit_value_from_int64(esz));
+         macro_bzero(g, jit_addr_from_value(bbits, 0), cnt);
+      }
+   }
+   else {
+      macro_lalloc(g, abits, jit_value_from_int64(esz));
+      j_mov(g, cnt, jit_value_from_int64(esz));
+      macro_copy(g, abits, aptr, cnt);
+   }
+}
+
+static void irgen_op_island_store_packed(jit_irgen_t *g, mir_value_t n)
+{
+   jit_value_t state = irgen_get_arg(g, n, 0);
+   irgen_island_off_t off;
+   irgen_island_offsets(g, n, &off);
+
+   mir_value_t val = mir_get_arg(g->mu, n, 4);
+   mir_type_t val_t = mir_get_type(g->mu, val);
+   const int W = mir_get_size(g->mu, val_t);
+   const int nwords = (W + 63) / 64;
+   jit_size_t jsz;
+   const size_t esz = irgen_island_packed_size(W, &jsz);
+   const bool val_is4 = mir_get_class(g->mu, val_t) == MIR_TYPE_VEC4;
+   const uint64_t top_mask = (W & 63)
+      ? ((UINT64_C(1) << (W & 63)) - 1) : ~UINT64_C(0);
+
+   jit_value_t a_addr, b_addr;
+   irgen_island_addrs(g, state, &off, mir_get_arg(g->mu, n, 3),
+                      esz, &a_addr, &b_addr);
+
+   if (W <= 64) {
+      jit_value_t va = irgen_get_arg_slot(g, n, 4, 0);
+      if (W < 64) {
+         jit_value_t ma = irgen_alloc_temp(g);
+         j_and(g, ma, va, jit_value_from_int64(top_mask));
+         va = ma;
+      }
+      j_store(g, jsz, va, a_addr);
+
+      if (off.has_b) {
+         if (val_is4) {
+            jit_value_t vb = irgen_get_arg_slot(g, n, 4, 1);
+            if (W < 64) {
+               jit_value_t mb = irgen_alloc_temp(g);
+               j_and(g, mb, vb, jit_value_from_int64(top_mask));
+               vb = mb;
+            }
+            j_store(g, jsz, vb, b_addr);
+         }
+         else
+            j_store(g, jsz, jit_value_from_int64(0), b_addr);
+      }
+      return;
+   }
+
+   jit_value_t aptr = irgen_alloc_temp(g);
+   irgen_lea(g, aptr, a_addr);
+   jit_value_t cnt = irgen_alloc_temp(g);
+   j_mov(g, cnt, jit_value_from_int64(esz));
+   macro_copy(g, aptr, irgen_get_arg_slot(g, n, 4, 0), cnt);
+   if (W & 63) {
+      jit_value_t la = jit_addr_from_value(aptr, (nwords - 1) * 8);
+      jit_value_t lw = irgen_alloc_temp(g);
+      j_load(g, JIT_SZ_64, lw, la);
+      j_and(g, lw, lw, jit_value_from_int64(top_mask));
+      j_store(g, JIT_SZ_64, lw, la);
+   }
+
+   if (off.has_b) {
+      jit_value_t bptr = irgen_alloc_temp(g);
+      irgen_lea(g, bptr, b_addr);
+      j_mov(g, cnt, jit_value_from_int64(esz));
       if (val_is4) {
          macro_copy(g, bptr, irgen_get_arg_slot(g, n, 4, 1), cnt);
          if (W & 63) {
@@ -6627,7 +6796,8 @@ static void irgen_op_insert(jit_irgen_t *g, mir_value_t n)
          && g->uses[arg1.id] == 1
          && g->def_block[arg1.id] == g->curblock.id
          && (mir_get_op(g->mu, arg1) == MIR_OP_INSERT
-             || mir_get_op(g->mu, arg1) == MIR_OP_ISLAND_LOAD)
+             || mir_get_op(g->mu, arg1) == MIR_OP_ISLAND_LOAD
+             || mir_get_op(g->mu, arg1) == MIR_OP_ISLAND_LOAD_PACKED)
          && (nplanes == 1 || mir_is(g->mu, arg1, MIR_TYPE_VEC4));
 
       if (in_place) {
@@ -7398,8 +7568,14 @@ static void irgen_block(jit_irgen_t *g, mir_block_t block)
       case MIR_OP_ISLAND_LOAD:
          irgen_op_island_load(g, n);
          break;
+      case MIR_OP_ISLAND_LOAD_PACKED:
+         irgen_op_island_load_packed(g, n);
+         break;
       case MIR_OP_ISLAND_STORE:
          irgen_op_island_store(g, n);
+         break;
+      case MIR_OP_ISLAND_STORE_PACKED:
+         irgen_op_island_store_packed(g, n);
          break;
       default:
          DEBUG_ONLY(mir_dump(g->mu));
@@ -8024,6 +8200,8 @@ static bool mir_op_is_signal_only(mir_unit_t *mu, mir_value_t n,
    case MIR_OP_LOAD_PACKED:
    case MIR_OP_ISLAND_LOAD:
    case MIR_OP_ISLAND_STORE:
+   case MIR_OP_ISLAND_LOAD_PACKED:
+   case MIR_OP_ISLAND_STORE_PACKED:
    case MIR_OP_PUT_DRIVER:
    case MIR_OP_FORCE:
    case MIR_OP_RELEASE:

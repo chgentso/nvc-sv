@@ -183,6 +183,8 @@ const char *mir_op_string(mir_op_t op)
       [MIR_OP_LOAD_PACKED] = "load packed",
       [MIR_OP_ISLAND_LOAD] = "island load",
       [MIR_OP_ISLAND_STORE] = "island store",
+      [MIR_OP_ISLAND_LOAD_PACKED] = "island load packed",
+      [MIR_OP_ISLAND_STORE_PACKED] = "island store packed",
    };
 
    return map[op];
@@ -1060,6 +1062,7 @@ void mir_annotate(mir_unit_t *mu, const mir_annotate_t *cb, void *ctx)
             break;
 
          case MIR_OP_ISLAND_LOAD:
+         case MIR_OP_ISLAND_LOAD_PACKED:
             {
                col += mir_dump_value(mu, result, cb, ctx);
                col += printf(" := %s ", mir_op_string(n->op));
@@ -1571,6 +1574,7 @@ void mir_annotate(mir_unit_t *mu, const mir_annotate_t *cb, void *ctx)
             break;
 
          case MIR_OP_ISLAND_STORE:
+         case MIR_OP_ISLAND_STORE_PACKED:
             {
                printf("%s ", mir_op_string(n->op));
                mir_dump_arg(mu, result, 0, cb, ctx);

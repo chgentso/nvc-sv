@@ -2401,6 +2401,331 @@ START_TEST(test_island_cpool)
 }
 END_TEST
 
+typedef struct {
+   int      width;
+   size_t   esz;
+   uint64_t a0, a1;
+   uint64_t b0, b1;
+   uint64_t a0_alt, a1_alt;
+   uint64_t b0_alt, b1_alt;
+} packed_island_case_t;
+
+static const packed_island_case_t packed_island_cases[] = {
+   {  1,  1, 0x1ULL, 0, 0x1ULL, 0,
+             0x0ULL, 0, 0x1ULL, 0 },
+   {  8,  1, 0xffULL, 0, 0x85ULL, 0,
+             0x9aULL, 0, 0xf0ULL, 0 },
+   { 13,  2, 0x1a5fULL, 0, 0x15a3ULL, 0,
+             0x1fffULL, 0, 0x0801ULL, 0 },
+   { 16,  2, 0x8000ULL, 0, 0xfaceULL, 0,
+             0xffffULL, 0, 0x8001ULL, 0 },
+   { 24,  4, 0x80a5c3ULL, 0, 0xf12345ULL, 0,
+             0xffffffULL, 0, 0x800002ULL, 0 },
+   { 32,  4, 0xdeadbeefULL, 0, 0x80000001ULL, 0,
+             0x87654321ULL, 0, 0xffffffffULL, 0 },
+   { 48,  8, 0x8000deadbeefULL, 0, 0xfedcba987654ULL, 0,
+             0xffffffffffffULL, 0, 0x800000000001ULL, 0 },
+   { 64,  8, 0x8000112233445566ULL, 0, 0xfedcba9876543210ULL, 0,
+             0xffffffffffffffffULL, 0, 0x8000000000000001ULL, 0 },
+   { 72, 16, 0xdeadbeefcafebabeULL, 0x85ULL, 0x8000000000000001ULL, 0xf3ULL,
+             0x1122334455667788ULL, 0xffULL, 0xfedcba9876543210ULL, 0x80ULL },
+};
+
+static const int64_t PACKED_A_OFF    = 64;
+static const int64_t PACKED_B_OFF    = 192;
+static const int64_t PACKED_IN_A     = 320;
+static const int64_t PACKED_IN_B     = 336;
+static const int64_t PACKED_OUT_A    = 352;
+static const int64_t PACKED_OUT_B    = 368;
+static const int64_t PACKED_OUT2_A   = 384;
+static const int64_t PACKED_OUT2_B   = 400;
+
+static void build_island_packed_unit(const char *name, int width,
+                                     bool is_vec4, bool has_b, int const_elem)
+{
+   mir_context_t *mc = get_mir();
+   mir_unit_t *mu = mir_unit_new(mc, ident_new(name), NULL,
+                                 MIR_UNIT_FUNCTION, NULL);
+
+   mir_type_t t_u8  = mir_int_type(mu, 0, 255);
+   mir_type_t t_ptr = mir_pointer_type(mu, t_u8);
+   mir_type_t t_off = mir_offset_type(mu);
+   mir_type_t t_i64 = mir_int_type(mu, INT64_MIN, INT64_MAX);
+   mir_type_t t_vec = is_vec4
+      ? mir_vec4_type(mu, width, false)
+      : mir_vec2_type(mu, width, false);
+   mir_type_t t_wide = width < 64
+      ? (is_vec4 ? mir_vec4_type(mu, 64, false) : mir_vec2_type(mu, 64, false))
+      : t_vec;
+
+   mir_set_result(mu, t_i64);
+
+   mir_add_param(mu, mir_context_type(mu, ident_new("WORK")), MIR_NULL_STAMP,
+                 ident_new("context"));
+   mir_value_t state = mir_add_param(mu, t_ptr, MIR_NULL_STAMP,
+                                     ident_new("state"));
+   mir_value_t elem_p = mir_add_param(mu, t_off, MIR_NULL_STAMP,
+                                      ident_new("elem"));
+   mir_value_t op = mir_add_param(mu, t_off, MIR_NULL_STAMP, ident_new("op"));
+
+   mir_value_t elem = const_elem >= 0 ? mir_const(mu, t_off, const_elem) : elem_p;
+   mir_value_t zero = mir_const(mu, t_off, 0);
+   mir_value_t a_off = mir_const(mu, t_off, PACKED_A_OFF);
+   mir_value_t b_off = mir_const(mu, t_off, has_b ? PACKED_B_OFF : -1);
+   mir_value_t in_a = mir_const(mu, t_off, PACKED_IN_A);
+   mir_value_t in_b = mir_const(mu, t_off, is_vec4 ? PACKED_IN_B : -1);
+   mir_value_t out_a = mir_const(mu, t_off, PACKED_OUT_A);
+   mir_value_t out_b = mir_const(mu, t_off, is_vec4 ? PACKED_OUT_B : -1);
+   mir_value_t out2_a = mir_const(mu, t_off, PACKED_OUT2_A);
+   mir_value_t out2_b = mir_const(mu, t_off, is_vec4 ? PACKED_OUT2_B : -1);
+
+   mir_block_t b_store = mir_add_block(mu);
+   mir_block_t b_rest  = mir_add_block(mu);
+   mir_block_t b_load  = mir_add_block(mu);
+   mir_block_t b_gvn   = mir_add_block(mu);
+
+   mir_value_t is_store = mir_build_cmp(mu, MIR_CMP_EQ, op, zero);
+   mir_build_cond(mu, is_store, b_store, b_rest);
+
+   // op == 0: store packed
+   mir_set_cursor(mu, b_store, MIR_APPEND);
+   mir_value_t sval = mir_build_island_load(mu, t_vec, state, in_a, in_b, zero);
+   mir_build_island_store_packed(mu, state, a_off, b_off, elem, sval);
+   mir_build_return(mu, mir_const(mu, t_i64, 0));
+
+   // op == 1: load packed (widen <64 to 64 without masking to test zext)
+   mir_set_cursor(mu, b_rest, MIR_APPEND);
+   mir_value_t is_load = mir_build_cmp(mu, MIR_CMP_EQ, op,
+                                       mir_const(mu, t_off, 1));
+   mir_build_cond(mu, is_load, b_load, b_gvn);
+
+   mir_set_cursor(mu, b_load, MIR_APPEND);
+   mir_value_t lval = mir_build_island_load_packed(mu, t_vec, state,
+                                                   a_off, b_off, elem);
+   if (width < 64)
+      lval = mir_build_cast(mu, t_wide, lval);
+   mir_build_island_store(mu, state, out_a, out_b, zero, lval);
+   mir_build_return(mu, mir_const(mu, t_i64, 1));
+
+   // op == 2: load -> store -> load to verify GVN does not CSE across store
+   mir_set_cursor(mu, b_gvn, MIR_APPEND);
+   mir_value_t g1 = mir_build_island_load_packed(mu, t_vec, state,
+                                                 a_off, b_off, elem);
+   mir_value_t gnew = mir_build_island_load(mu, t_vec, state, in_a, in_b, zero);
+   mir_build_island_store_packed(mu, state, a_off, b_off, elem, gnew);
+   mir_value_t g2 = mir_build_island_load_packed(mu, t_vec, state,
+                                                 a_off, b_off, elem);
+   if (width < 64) {
+      g1 = mir_build_cast(mu, t_wide, g1);
+      g2 = mir_build_cast(mu, t_wide, g2);
+   }
+   mir_build_island_store(mu, state, out_a, out_b, zero, g1);
+   mir_build_island_store(mu, state, out2_a, out2_b, zero, g2);
+   mir_build_return(mu, mir_const(mu, t_i64, 2));
+
+   mir_optimise(mu, MIR_PASS_O1);
+   mir_put_unit(mc, mu);
+}
+
+static void put_packed_bytes(uint8_t *dst, size_t esz, uint64_t lo, uint64_t hi)
+{
+   if (esz <= 8)
+      memcpy(dst, &lo, esz);
+   else {
+      memcpy(dst, &lo, 8);
+      memcpy(dst + 8, &hi, esz - 8);
+   }
+}
+
+static void check_island_packed_tier(jit_t *j, bool compiled)
+{
+   static const struct {
+      const char *tag;
+      bool        is_vec4;
+      bool        has_b;
+      int         const_elem;
+   } modes[] = {
+      { "V4_B_RT",  true,  true,  -1 },
+      { "V4_B_C2",  true,  true,   2 },
+      { "V4_NB_RT", true,  false, -1 },
+      { "V2_B_RT",  false, true,  -1 },
+      { "V2_NB_C1", false, false,  1 },
+   };
+
+   for (size_t ci = 0; ci < ARRAY_LEN(packed_island_cases); ci++) {
+      const packed_island_case_t *c = &packed_island_cases[ci];
+      const int nwords = (c->width + 63) / 64;
+      const uint64_t dirty_lo = c->width < 64
+         ? ~((UINT64_C(1) << c->width) - 1) : 0;
+      const uint64_t dirty_hi = c->width > 64 && (c->width & 63)
+         ? ~((UINT64_C(1) << (c->width & 63)) - 1) : 0;
+
+      for (size_t mi = 0; mi < ARRAY_LEN(modes); mi++) {
+         char name[64];
+         snprintf(name, sizeof(name), "ISLAND_PACKED_%d_%s",
+                  c->width, modes[mi].tag);
+         jit_handle_t h = jit_lazy_compile(j, ident_new(name));
+
+         const int e_lo = modes[mi].const_elem >= 0 ? modes[mi].const_elem : 0;
+         const int e_hi = modes[mi].const_elem >= 0 ? modes[mi].const_elem : 3;
+
+         for (int elem = e_lo; elem <= e_hi; elem++) {
+            uint64_t raw[64];
+            uint8_t *buf = (uint8_t *)raw;
+
+            // 1. Store packed: check exact stride, top_mask, and no clobber
+            uint8_t expect[320];
+            for (size_t i = 0; i < sizeof(expect); i++)
+               buf[i] = expect[i] = (uint8_t)(0xA5 ^ (i * 37 + 13));
+
+            uint64_t in_a[2] = { c->a0 | dirty_lo, c->a1 | dirty_hi };
+            uint64_t in_b[2] = { c->b0 | dirty_lo, c->b1 | dirty_hi };
+            memcpy(buf + PACKED_IN_A, in_a, 16);
+            memcpy(buf + PACKED_IN_B, in_b, 16);
+
+            ck_assert_int_eq(
+               jit_call(j, h, NULL, buf, (int64_t)elem, (int64_t)0).integer, 0);
+
+            put_packed_bytes(expect + PACKED_A_OFF + elem * c->esz,
+                             c->esz, c->a0, c->a1);
+            if (modes[mi].has_b) {
+               if (modes[mi].is_vec4)
+                  put_packed_bytes(expect + PACKED_B_OFF + elem * c->esz,
+                                   c->esz, c->b0, c->b1);
+               else
+                  memset(expect + PACKED_B_OFF + elem * c->esz, 0, c->esz);
+            }
+
+            ck_assert_msg(memcmp(buf, expect, sizeof(expect)) == 0,
+                          "%s elem=%d store mismatch (compiled=%d)",
+                          name, elem, compiled);
+
+            // 2. Load packed: surround with 0xff bytes to prove exact width
+            //    and zero-extension (j_uload, not sign-extending j_load)
+            memset(buf, 0xff, 320);
+            put_packed_bytes(buf + PACKED_A_OFF + elem * c->esz,
+                             c->esz, c->a0, c->a1);
+            if (modes[mi].has_b)
+               put_packed_bytes(buf + PACKED_B_OFF + elem * c->esz,
+                                c->esz, c->b0, c->b1);
+
+            uint64_t out_a[2] = { UINT64_C(0xcccccccccccccccc),
+                                  UINT64_C(0xcccccccccccccccc) };
+            uint64_t out_b[2] = { UINT64_C(0xcccccccccccccccc),
+                                  UINT64_C(0xcccccccccccccccc) };
+            memcpy(buf + PACKED_OUT_A, out_a, 16);
+            memcpy(buf + PACKED_OUT_B, out_b, 16);
+
+            ck_assert_int_eq(
+               jit_call(j, h, NULL, buf, (int64_t)elem, (int64_t)1).integer, 1);
+
+            memcpy(out_a, buf + PACKED_OUT_A, 16);
+            memcpy(out_b, buf + PACKED_OUT_B, 16);
+            ck_assert_msg(out_a[0] == c->a0,
+                          "%s elem=%d load a0: got %"PRIx64" want %"PRIx64,
+                          name, elem, out_a[0], c->a0);
+            if (nwords > 1)
+               ck_assert_msg(out_a[1] == c->a1,
+                             "%s elem=%d load a1: got %"PRIx64" want %"PRIx64,
+                             name, elem, out_a[1], c->a1);
+            if (modes[mi].is_vec4) {
+               const uint64_t wb0 = modes[mi].has_b ? c->b0 : 0;
+               const uint64_t wb1 = modes[mi].has_b ? c->b1 : 0;
+               ck_assert_msg(out_b[0] == wb0,
+                             "%s elem=%d load b0: got %"PRIx64" want %"PRIx64,
+                             name, elem, out_b[0], wb0);
+               if (nwords > 1)
+                  ck_assert_msg(out_b[1] == wb1,
+                                "%s elem=%d load b1: got %"PRIx64" want %"PRIx64,
+                                name, elem, out_b[1], wb1);
+            }
+
+            // 3. GVN check: load -> store(alt) -> load must see old then alt
+            uint64_t alt_a[2] = { c->a0_alt | dirty_lo, c->a1_alt | dirty_hi };
+            uint64_t alt_b[2] = { c->b0_alt | dirty_lo, c->b1_alt | dirty_hi };
+            memcpy(buf + PACKED_IN_A, alt_a, 16);
+            memcpy(buf + PACKED_IN_B, alt_b, 16);
+
+            ck_assert_int_eq(
+               jit_call(j, h, NULL, buf, (int64_t)elem, (int64_t)2).integer, 2);
+
+            uint64_t out2_a[2], out2_b[2];
+            memcpy(out_a, buf + PACKED_OUT_A, 16);
+            memcpy(out_b, buf + PACKED_OUT_B, 16);
+            memcpy(out2_a, buf + PACKED_OUT2_A, 16);
+            memcpy(out2_b, buf + PACKED_OUT2_B, 16);
+
+            ck_assert_uint_eq(out_a[0], c->a0);
+            ck_assert_uint_eq(out2_a[0], c->a0_alt);
+            if (nwords > 1) {
+               ck_assert_uint_eq(out_a[1], c->a1);
+               ck_assert_uint_eq(out2_a[1], c->a1_alt);
+            }
+            if (modes[mi].is_vec4) {
+               const uint64_t wb0 = modes[mi].has_b ? c->b0 : 0;
+               const uint64_t wb0_alt = modes[mi].has_b ? c->b0_alt : 0;
+               ck_assert_uint_eq(out_b[0], wb0);
+               ck_assert_uint_eq(out2_b[0], wb0_alt);
+               if (nwords > 1) {
+                  const uint64_t wb1 = modes[mi].has_b ? c->b1 : 0;
+                  const uint64_t wb1_alt = modes[mi].has_b ? c->b1_alt : 0;
+                  ck_assert_uint_eq(out_b[1], wb1);
+                  ck_assert_uint_eq(out2_b[1], wb1_alt);
+               }
+            }
+         }
+
+         if (compiled)
+            ck_assert_ptr_ne(jit_get_func(j, h)->entry, jit_interp);
+         else
+            ck_assert_ptr_eq(jit_get_func(j, h)->entry, jit_interp);
+      }
+   }
+}
+
+START_TEST(test_island_packed_ops)
+{
+   opt_set_int(OPT_JIT_CACHE, 0);
+   opt_set_int(OPT_JIT_THRESHOLD, 1);
+   opt_set_int(OPT_JIT_ASYNC, 0);
+
+   static const struct {
+      const char *tag;
+      bool        is_vec4;
+      bool        has_b;
+      int         const_elem;
+   } modes[] = {
+      { "V4_B_RT",  true,  true,  -1 },
+      { "V4_B_C2",  true,  true,   2 },
+      { "V4_NB_RT", true,  false, -1 },
+      { "V2_B_RT",  false, true,  -1 },
+      { "V2_NB_C1", false, false,  1 },
+   };
+
+   for (size_t ci = 0; ci < ARRAY_LEN(packed_island_cases); ci++) {
+      for (size_t mi = 0; mi < ARRAY_LEN(modes); mi++) {
+         char name[64];
+         snprintf(name, sizeof(name), "ISLAND_PACKED_%d_%s",
+                  packed_island_cases[ci].width, modes[mi].tag);
+         build_island_packed_unit(name, packed_island_cases[ci].width,
+                                  modes[mi].is_vec4, modes[mi].has_b,
+                                  modes[mi].const_elem);
+      }
+   }
+
+   jit_t *j = jit_new(get_registry(), get_mir());
+   check_island_packed_tier(j, false);   // Interpreted
+   jit_free(j);
+
+#ifdef ENABLE_LLVM
+   j = jit_new(get_registry(), get_mir());
+   jit_register_llvm_plugin(j);
+   check_island_packed_tier(j, true);    // LLVM compiled
+   jit_free(j);
+#endif
+}
+END_TEST
+
 static jit_handle_t build_shift_unit(jit_t *j, const char *name,
                                      mir_vec_op_t op)
 {
@@ -3242,6 +3567,7 @@ Suite *get_jit_tests(void)
    tcase_add_test(tc, test_cache_sha256);
    tcase_add_test(tc, test_cache_eviction);
    tcase_add_test(tc, test_island_cpool);
+   tcase_add_test(tc, test_island_packed_ops);
    tcase_add_test(tc, test_cache_multi_instance);
    tcase_add_test(tc, test_cache_binary_id);
    tcase_add_test(tc, test_shift_range);
