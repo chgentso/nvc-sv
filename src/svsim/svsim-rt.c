@@ -352,6 +352,16 @@ struct _rt_svsim_mgr {
    svsim_mem_t    *mems;         // [nmems] indexed by nets[g].a_off
    uint32_t        nmems;
 
+   // Hot metadata slab (huge-page backed when >= SVSIM_ARENA_HP_MIN)
+   uint8_t        *meta_slab;
+   size_t          meta_mmap_bytes;
+   uint32_t        nfan;
+   uint32_t        nfanw;
+   uint32_t        nmtab;
+   uint32_t        nffmem;
+   uint32_t        n_net_groups;
+   uint32_t        n_own_groups;
+
    // Nets
    uint32_t        nnets;
    svsim_hot_t    *hot;
@@ -953,33 +963,183 @@ static bool svsim_mem_store_unpacked(rt_svsim_mgr_t *mgr, uint32_t g,
    const svsim_net_t *n = &(mgr->nets[g]);
    const svsim_mem_t *m = net_mem(mgr, g);
    const uint32_t nw = n->nwords, esz = m->esz;
+   const uint32_t cnt = e_hi - e_lo;
    const bool two_state = net_two_state(mgr, g);
    const uint64_t tm = top_mask(n->width);
    uint8_t *ma = mem_a(mgr, g);
    uint8_t *mb = two_state ? NULL : mem_b(mgr, g);
    bool changed = false;
 
-   for (uint32_t e = 0; e < e_hi - e_lo; e++) {
-      const uint32_t ge = e_lo + e;
-      for (uint32_t w = 0; w < nw; w++) {
-         const uint64_t msk = (w == nw - 1) ? tm : ~UINT64_C(0);
-         uint64_t a = src_a[(size_t)e * nw + w] & msk;
-         uint64_t b = src_b != NULL ? (src_b[(size_t)e * nw + w] & msk) : 0;
+   switch (esz) {
+   case 1:
+      {
+         uint8_t *pa = ma + e_lo;
          if (two_state) {
-            a &= ~b;
-            b = 0;
+            for (uint32_t e = 0; e < cnt; e++) {
+               uint64_t a = src_a[e] & tm;
+               if (src_b != NULL)
+                  a &= ~(src_b[e] & tm);
+               const uint8_t av = (uint8_t)a;
+               if (pa[e] != av) {
+                  pa[e] = av;
+                  changed = true;
+               }
+            }
          }
-         const uint64_t oa = mem_plane_read_elem(ma, esz, ge, w);
-         const uint64_t ob = two_state ? 0 : mem_plane_read_elem(mb, esz, ge, w);
-         if (oa != a || ob != b) {
-            mem_plane_write_elem(ma, esz, ge, w, a);
-            if (!two_state)
-               mem_plane_write_elem(mb, esz, ge, w, b);
-            changed = true;
+         else {
+            uint8_t *pb = mb + e_lo;
+            for (uint32_t e = 0; e < cnt; e++) {
+               const uint8_t av = (uint8_t)(src_a[e] & tm);
+               const uint8_t bv = src_b != NULL ? (uint8_t)(src_b[e] & tm) : 0;
+               if (pa[e] != av || pb[e] != bv) {
+                  pa[e] = av;
+                  pb[e] = bv;
+                  changed = true;
+               }
+            }
          }
       }
+      return changed;
+
+   case 2:
+      {
+         uint8_t *pa = ma + (size_t)e_lo * 2;
+         if (two_state) {
+            for (uint32_t e = 0; e < cnt; e++) {
+               uint64_t a = src_a[e] & tm;
+               if (src_b != NULL)
+                  a &= ~(src_b[e] & tm);
+               const uint16_t av = (uint16_t)a;
+               uint16_t oa;
+               memcpy(&oa, pa + (size_t)e * 2, 2);
+               if (oa != av) {
+                  memcpy(pa + (size_t)e * 2, &av, 2);
+                  changed = true;
+               }
+            }
+         }
+         else {
+            uint8_t *pb = mb + (size_t)e_lo * 2;
+            for (uint32_t e = 0; e < cnt; e++) {
+               const uint16_t av = (uint16_t)(src_a[e] & tm);
+               const uint16_t bv = src_b != NULL ? (uint16_t)(src_b[e] & tm) : 0;
+               uint16_t oa, ob;
+               memcpy(&oa, pa + (size_t)e * 2, 2);
+               memcpy(&ob, pb + (size_t)e * 2, 2);
+               if (oa != av || ob != bv) {
+                  memcpy(pa + (size_t)e * 2, &av, 2);
+                  memcpy(pb + (size_t)e * 2, &bv, 2);
+                  changed = true;
+               }
+            }
+         }
+      }
+      return changed;
+
+   case 4:
+      {
+         uint8_t *pa = ma + (size_t)e_lo * 4;
+         if (two_state) {
+            for (uint32_t e = 0; e < cnt; e++) {
+               uint64_t a = src_a[e] & tm;
+               if (src_b != NULL)
+                  a &= ~(src_b[e] & tm);
+               const uint32_t av = (uint32_t)a;
+               uint32_t oa;
+               memcpy(&oa, pa + (size_t)e * 4, 4);
+               if (oa != av) {
+                  memcpy(pa + (size_t)e * 4, &av, 4);
+                  changed = true;
+               }
+            }
+         }
+         else {
+            uint8_t *pb = mb + (size_t)e_lo * 4;
+            for (uint32_t e = 0; e < cnt; e++) {
+               const uint32_t av = (uint32_t)(src_a[e] & tm);
+               const uint32_t bv = src_b != NULL ? (uint32_t)(src_b[e] & tm) : 0;
+               uint32_t oa, ob;
+               memcpy(&oa, pa + (size_t)e * 4, 4);
+               memcpy(&ob, pb + (size_t)e * 4, 4);
+               if (oa != av || ob != bv) {
+                  memcpy(pa + (size_t)e * 4, &av, 4);
+                  memcpy(pb + (size_t)e * 4, &bv, 4);
+                  changed = true;
+               }
+            }
+         }
+      }
+      return changed;
+
+   case 8:
+      {
+         uint8_t *pa = ma + (size_t)e_lo * 8;
+         if (two_state) {
+            for (uint32_t e = 0; e < cnt; e++) {
+               uint64_t av = src_a[e] & tm;
+               if (src_b != NULL)
+                  av &= ~(src_b[e] & tm);
+               uint64_t oa;
+               memcpy(&oa, pa + (size_t)e * 8, 8);
+               if (oa != av) {
+                  memcpy(pa + (size_t)e * 8, &av, 8);
+                  changed = true;
+               }
+            }
+         }
+         else {
+            uint8_t *pb = mb + (size_t)e_lo * 8;
+            for (uint32_t e = 0; e < cnt; e++) {
+               const uint64_t av = src_a[e] & tm;
+               const uint64_t bv = src_b != NULL ? (src_b[e] & tm) : 0;
+               uint64_t oa, ob;
+               memcpy(&oa, pa + (size_t)e * 8, 8);
+               memcpy(&ob, pb + (size_t)e * 8, 8);
+               if (oa != av || ob != bv) {
+                  memcpy(pa + (size_t)e * 8, &av, 8);
+                  memcpy(pb + (size_t)e * 8, &bv, 8);
+                  changed = true;
+               }
+            }
+         }
+      }
+      return changed;
+
+   default:
+      {
+         uint8_t *pa = ma + (size_t)e_lo * esz;
+         uint8_t *pb = two_state ? NULL : mb + (size_t)e_lo * esz;
+         for (uint32_t e = 0; e < cnt; e++) {
+            uint8_t *ea = pa + (size_t)e * esz;
+            uint8_t *eb = two_state ? NULL : pb + (size_t)e * esz;
+            for (uint32_t w = 0; w < nw; w++) {
+               const uint64_t msk = (w == nw - 1) ? tm : ~UINT64_C(0);
+               uint64_t a = src_a[(size_t)e * nw + w] & msk;
+               uint64_t b = src_b != NULL ? (src_b[(size_t)e * nw + w] & msk) : 0;
+               if (two_state) {
+                  a &= ~b;
+                  uint64_t oa;
+                  memcpy(&oa, ea + (size_t)w * 8, 8);
+                  if (oa != a) {
+                     memcpy(ea + (size_t)w * 8, &a, 8);
+                     changed = true;
+                  }
+               }
+               else {
+                  uint64_t oa, ob;
+                  memcpy(&oa, ea + (size_t)w * 8, 8);
+                  memcpy(&ob, eb + (size_t)w * 8, 8);
+                  if (oa != a || ob != b) {
+                     memcpy(ea + (size_t)w * 8, &a, 8);
+                     memcpy(eb + (size_t)w * 8, &b, 8);
+                     changed = true;
+                  }
+               }
+            }
+         }
+      }
+      return changed;
    }
-   return changed;
 }
 
 __attribute__((noinline))
@@ -1291,6 +1451,7 @@ static void svsim_build_mtab(rt_svsim_mgr_t *mgr)
    for (unsigned i = 0; i < mgr->insts.count; i++)
       total += mgr->insts.items[i].mod->desc.hdr->nnets;
 
+   mgr->nmtab = total;
    mgr->mtab = xcalloc_array(MAX(total, 1), sizeof(svsim_mtab_t));
    mgr->mtab_lo = xcalloc_array(mgr->nnets + 1, sizeof(uint32_t));
    mgr->mtab_ent = xmalloc_array(MAX(total, 1), sizeof(uint32_t));
@@ -1410,49 +1571,116 @@ void x_svsim_glitch(svsim_inst_ctx_t *ctx, uint32_t local)
 static bool svsim_commit_mem_elem(rt_svsim_mgr_t *mgr, uint32_t g, uint32_t elem)
 {
    const svsim_mem_t *m = net_mem(mgr, g);
-   const size_t esz = m->esz;
+   const uint32_t esz = m->esz;
    const size_t off = (size_t)elem * esz;
    uint8_t *ma = mem_a(mgr, g) + off;
    const uint8_t *mna = mem_next_a(mgr, g) + off;
    if (net_two_state(mgr, g)) {
-      if (esz <= 8) {
-         uint64_t a = 0, na = 0;
-         memcpy(&a, ma, esz);
-         memcpy(&na, mna, esz);
-         if (a == na)
+      switch (esz) {
+      case 1:
+         if (*ma == *mna)
+            return false;
+         *ma = *mna;
+         return true;
+      case 2:
+         {
+            uint16_t a, na;
+            memcpy(&a, ma, 2);
+            memcpy(&na, mna, 2);
+            if (a == na)
+               return false;
+            memcpy(ma, &na, 2);
+            return true;
+         }
+      case 4:
+         {
+            uint32_t a, na;
+            memcpy(&a, ma, 4);
+            memcpy(&na, mna, 4);
+            if (a == na)
+               return false;
+            memcpy(ma, &na, 4);
+            return true;
+         }
+      case 8:
+         {
+            uint64_t a, na;
+            memcpy(&a, ma, 8);
+            memcpy(&na, mna, 8);
+            if (a == na)
+               return false;
+            memcpy(ma, &na, 8);
+            return true;
+         }
+      default:
+         if (memcmp(ma, mna, esz) == 0)
             return false;
          memcpy(ma, mna, esz);
          return true;
       }
-      if (memcmp(ma, mna, esz) == 0)
-         return false;
-      memcpy(ma, mna, esz);
-      return true;
    }
    uint8_t *mb = mem_b(mgr, g) + off;
    const uint8_t *mnb = mem_next_b(mgr, g) + off;
-   if (esz <= 8) {
-      uint64_t a = 0, na = 0, b = 0, nb = 0;
-      memcpy(&a, ma, esz);
-      memcpy(&na, mna, esz);
-      memcpy(&b, mb, esz);
-      memcpy(&nb, mnb, esz);
-      if (a == na && b == nb)
+   switch (esz) {
+   case 1:
+      if (*ma == *mna && *mb == *mnb)
          return false;
-      memcpy(ma, mna, esz);
-      memcpy(mb, mnb, esz);
+      *ma = *mna;
+      *mb = *mnb;
       return true;
+   case 2:
+      {
+         uint16_t a, na, b, nb;
+         memcpy(&a, ma, 2);
+         memcpy(&na, mna, 2);
+         memcpy(&b, mb, 2);
+         memcpy(&nb, mnb, 2);
+         if (a == na && b == nb)
+            return false;
+         memcpy(ma, &na, 2);
+         memcpy(mb, &nb, 2);
+         return true;
+      }
+   case 4:
+      {
+         uint32_t a, na, b, nb;
+         memcpy(&a, ma, 4);
+         memcpy(&na, mna, 4);
+         memcpy(&b, mb, 4);
+         memcpy(&nb, mnb, 4);
+         if (a == na && b == nb)
+            return false;
+         memcpy(ma, &na, 4);
+         memcpy(mb, &nb, 4);
+         return true;
+      }
+   case 8:
+      {
+         uint64_t a, na, b, nb;
+         memcpy(&a, ma, 8);
+         memcpy(&na, mna, 8);
+         memcpy(&b, mb, 8);
+         memcpy(&nb, mnb, 8);
+         if (a == na && b == nb)
+            return false;
+         memcpy(ma, &na, 8);
+         memcpy(mb, &nb, 8);
+         return true;
+      }
+   default:
+      {
+         bool changed = false;
+         if (memcmp(ma, mna, esz) != 0) {
+            memcpy(ma, mna, esz);
+            changed = true;
+         }
+         if (memcmp(mb, mnb, esz) != 0) {
+            memcpy(mb, mnb, esz);
+            changed = true;
+         }
+         return changed;
+      }
    }
-   bool changed = false;
-   if (memcmp(ma, mna, esz) != 0) {
-      memcpy(ma, mna, esz);
-      changed = true;
-   }
-   if (memcmp(mb, mnb, esz) != 0) {
-      memcpy(mb, mnb, esz);
-      changed = true;
-   }
-   return changed;
 }
 
 static bool svsim_commit_mem_all(rt_svsim_mgr_t *mgr, uint32_t g)
@@ -2528,49 +2756,188 @@ static void svsim_kernel_publish_elem(void *arg, rt_svsim_mgr_t *mgr,
       svsim_kernel_publish_range(arg, mgr, g, elem, elem + 1);
 }
 
-static void svsim_encode_bytes(rt_svsim_mgr_t *mgr, uint32_t g,
-                               uint32_t e_lo, uint32_t e_hi,
-                               bool is_std, uint8_t *dst)
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+// Scatter 8 bits (MSB first) to 8 bytes with value 0 or 1 in each byte
+static inline uint64_t svsim_scatter_byte(uint8_t v)
+{
+   const uint64_t rep = (uint64_t)v * UINT64_C(0x0101010101010101);
+   const uint64_t m = rep & UINT64_C(0x0102040810204080);
+   return ((m + UINT64_C(0x7f7f7f7f7f7f7f7f)) >> 7)
+      & UINT64_C(0x0101010101010101);
+}
+#endif
+
+static inline void svsim_encode_u64_bits(uint64_t aw, uint64_t bw,
+                                         uint32_t width, bool is_std,
+                                         uint8_t *dst)
 {
    static const uint8_t to_std[4] = { 2, 3, 4, 1 };
-   const svsim_net_t *n = &(mgr->nets[g]);
-   const bool two_state = net_two_state(mgr, g);
-   if (n->nelems > 1) {
-      const svsim_mem_t *mm = net_mem(mgr, g);
-      const uint8_t *ma = mem_a(mgr, g);
-      const uint8_t *mb = two_state ? NULL : mem_b(mgr, g);
-      uint64_t wbuf[16], *ea = wbuf, *eb = wbuf + 8, *wheap = NULL;
-      if (n->nwords > 8) {
-         wheap = xmalloc_array(n->nwords * 2, sizeof(uint64_t));
-         ea = wheap;
-         eb = wheap + n->nwords;
-      }
-      for (uint32_t e = e_lo; e < e_hi; e++) {
-         for (uint32_t w = 0; w < n->nwords; w++) {
-            ea[w] = mem_plane_read_elem(ma, mm->esz, e, w);
-            eb[w] = two_state ? 0 : mem_plane_read_elem(mb, mm->esz, e, w);
+   if (likely(!is_std)) {
+      uint32_t rem = width;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+      if (bw == 0) {
+         while (rem >= 8) {
+            rem -= 8;
+            const uint64_t out = svsim_scatter_byte((uint8_t)(aw >> rem));
+            memcpy(dst, &out, 8);
+            dst += 8;
          }
-         for (uint32_t i = 0; i < n->width; i++) {
-            const uint32_t bit = n->width - 1 - i;
-            const uint32_t w = bit / 64;
-            const uint8_t v = ((ea[w] >> (bit & 63)) & 1)
-               | (((eb[w] >> (bit & 63)) & 1) << 1);
-            *dst++ = is_std ? to_std[v] : v;
-         }
+         while (rem-- > 0)
+            *dst++ = (uint8_t)((aw >> rem) & 1);
+         return;
       }
-      free(wheap);
+      while (rem >= 8) {
+         rem -= 8;
+         const uint64_t out = svsim_scatter_byte((uint8_t)(aw >> rem))
+            | (svsim_scatter_byte((uint8_t)(bw >> rem)) << 1);
+         memcpy(dst, &out, 8);
+         dst += 8;
+      }
+#endif
+      while (rem-- > 0)
+         *dst++ = (uint8_t)(((aw >> rem) & 1) | (((bw >> rem) & 1) << 1));
    }
    else {
-      const uint64_t *a = net_a(mgr, g), *b = net_b(mgr, g);
-      for (uint32_t e = e_lo; e < e_hi; e++) {
-         for (uint32_t i = 0; i < n->width; i++) {
-            const uint32_t bit = n->width - 1 - i;
-            const uint32_t w = e * n->nwords + bit / 64;
-            const uint8_t v = ((a[w] >> (bit & 63)) & 1)
-               | (((b[w] >> (bit & 63)) & 1) << 1);
-            *dst++ = is_std ? to_std[v] : v;
+      for (uint32_t bit = width; bit-- > 0; ) {
+         const uint8_t v = (uint8_t)(((aw >> bit) & 1)
+                                     | (((bw >> bit) & 1) << 1));
+         *dst++ = to_std[v];
+      }
+   }
+}
+
+__attribute__((noinline))
+static void svsim_encode_mem_bytes(rt_svsim_mgr_t *mgr, uint32_t g,
+                                   uint32_t e_lo, uint32_t e_hi,
+                                   bool is_std, uint8_t *dst)
+{
+   const svsim_net_t *n = &(mgr->nets[g]);
+   const svsim_mem_t *mm = net_mem(mgr, g);
+   const bool two_state = net_two_state(mgr, g);
+   const uint8_t *ma = mem_a(mgr, g);
+   const uint8_t *mb = two_state ? NULL : mem_b(mgr, g);
+   const uint32_t width = n->width;
+   const uint32_t nwords = n->nwords;
+   const uint32_t cnt = e_hi - e_lo;
+
+   switch (mm->esz) {
+   case 1:
+      {
+         const uint8_t *pa = ma + e_lo;
+         const uint8_t *pb = two_state ? NULL : mb + e_lo;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+         if (width == 8 && likely(!is_std)) {
+            if (pb == NULL) {
+               for (uint32_t e = 0; e < cnt; e++, dst += 8) {
+                  const uint64_t out = svsim_scatter_byte(pa[e]);
+                  memcpy(dst, &out, 8);
+               }
+            }
+            else {
+               for (uint32_t e = 0; e < cnt; e++, dst += 8) {
+                  const uint64_t out = svsim_scatter_byte(pa[e])
+                     | (svsim_scatter_byte(pb[e]) << 1);
+                  memcpy(dst, &out, 8);
+               }
+            }
+            return;
+         }
+#endif
+         for (uint32_t e = 0; e < cnt; e++, dst += width)
+            svsim_encode_u64_bits(pa[e], pb != NULL ? pb[e] : 0, width,
+                                  is_std, dst);
+      }
+      break;
+
+   case 2:
+      {
+         const uint8_t *pa = ma + (size_t)e_lo * 2;
+         const uint8_t *pb = two_state ? NULL : mb + (size_t)e_lo * 2;
+         for (uint32_t e = 0; e < cnt; e++, dst += width) {
+            uint16_t av, bv = 0;
+            memcpy(&av, pa + (size_t)e * 2, 2);
+            if (pb != NULL)
+               memcpy(&bv, pb + (size_t)e * 2, 2);
+            svsim_encode_u64_bits(av, bv, width, is_std, dst);
          }
       }
+      break;
+
+   case 4:
+      {
+         const uint8_t *pa = ma + (size_t)e_lo * 4;
+         const uint8_t *pb = two_state ? NULL : mb + (size_t)e_lo * 4;
+         for (uint32_t e = 0; e < cnt; e++, dst += width) {
+            uint32_t av, bv = 0;
+            memcpy(&av, pa + (size_t)e * 4, 4);
+            if (pb != NULL)
+               memcpy(&bv, pb + (size_t)e * 4, 4);
+            svsim_encode_u64_bits(av, bv, width, is_std, dst);
+         }
+      }
+      break;
+
+   case 8:
+      {
+         const uint8_t *pa = ma + (size_t)e_lo * 8;
+         const uint8_t *pb = two_state ? NULL : mb + (size_t)e_lo * 8;
+         for (uint32_t e = 0; e < cnt; e++, dst += width) {
+            uint64_t av, bv = 0;
+            memcpy(&av, pa + (size_t)e * 8, 8);
+            if (pb != NULL)
+               memcpy(&bv, pb + (size_t)e * 8, 8);
+            svsim_encode_u64_bits(av, bv, width, is_std, dst);
+         }
+      }
+      break;
+
+   default:
+      {
+         const uint8_t *pa = ma + (size_t)e_lo * mm->esz;
+         const uint8_t *pb = two_state ? NULL : mb + (size_t)e_lo * mm->esz;
+         const uint32_t top_bits = ((width - 1) & 63) + 1;
+         for (uint32_t e = 0; e < cnt; e++) {
+            const uint8_t *ea = pa + (size_t)e * mm->esz;
+            const uint8_t *eb = pb != NULL ? pb + (size_t)e * mm->esz : NULL;
+            for (uint32_t w = nwords; w-- > 0; ) {
+               uint64_t av, bv = 0;
+               memcpy(&av, ea + (size_t)w * 8, 8);
+               if (eb != NULL)
+                  memcpy(&bv, eb + (size_t)w * 8, 8);
+               const uint32_t bits = (w == nwords - 1) ? top_bits : 64;
+               svsim_encode_u64_bits(av, bv, bits, is_std, dst);
+               dst += bits;
+            }
+         }
+      }
+      break;
+   }
+}
+
+static inline void svsim_encode_bytes(rt_svsim_mgr_t *mgr, uint32_t g,
+                                      uint32_t e_lo, uint32_t e_hi,
+                                      bool is_std, uint8_t *dst)
+{
+   const svsim_net_t *n = &(mgr->nets[g]);
+   if (unlikely(n->nelems > 1)) {
+      svsim_encode_mem_bytes(mgr, g, e_lo, e_hi, is_std, dst);
+      return;
+   }
+   if (unlikely(e_lo >= e_hi))
+      return;
+   const uint64_t *a = net_a(mgr, g), *b = net_b(mgr, g);
+   const uint32_t width = n->width;
+   const bool two_state = net_two_state(mgr, g);
+   if (likely(width <= 64)) {
+      svsim_encode_u64_bits(a[0], two_state ? 0 : b[0], width, is_std, dst);
+      return;
+   }
+   const uint32_t nwords = n->nwords;
+   const uint32_t top_bits = ((width - 1) & 63) + 1;
+   for (uint32_t w = nwords; w-- > 0; ) {
+      const uint32_t bits = (w == nwords - 1) ? top_bits : 64;
+      svsim_encode_u64_bits(a[w], two_state ? 0 : b[w], bits, is_std, dst);
+      dst += bits;
    }
 }
 
@@ -2851,14 +3218,19 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
       svsim_inst_t *inst = &(mgr->insts.items[i]);
       free(inst->sigs);
       free(inst->sig_offsets);
-      free(inst->net_ids);
-      free(inst->ctx->mems);
+      if (mgr->meta_slab == NULL) {
+         free(inst->net_ids);
+         free(inst->ctx->mems);
+      }
       if (inst->own_ctx) {
          free(inst->ctx->slots);
          free(inst->ctx);
       }
-      else
+      else {
          inst->ctx->mems = NULL;
+         inst->ctx->net_ids = NULL;
+         inst->ctx->marks = NULL;
+      }
    }
    ACLEAR(mgr->insts);
 
@@ -2872,7 +3244,6 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
       hash_free(mgr->sig_map);
    svsim_free_arena(mgr->arena, mgr->arena_mmap_bytes);
    svsim_free_arena(mgr->mem_arena, mgr->mem_mmap_bytes);
-   free(mgr->mems);
    if (mgr->zero_b != NULL) {
       nvc_memprotect(mgr->zero_b, mgr->zero_bytes, MEM_RW);
       nvc_munmap(mgr->zero_b, mgr->zero_bytes);
@@ -2881,21 +3252,33 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
    ACLEAR(mgr->touch);
    ACLEAR(mgr->touch_all);
    ACLEAR(mgr->glitches);
-   free(mgr->hot);
-   free(mgr->nets);
-   free(mgr->fan);
-   free(mgr->fanw);
-   free(mgr->mtab);
+   if (mgr->meta_slab != NULL) {
+      svsim_free_arena(mgr->meta_slab, mgr->meta_mmap_bytes);
+      mgr->l0.w = mgr->l0.s = NULL;
+   }
+   else {
+      free(mgr->mems);
+      free(mgr->hot);
+      free(mgr->nets);
+      free(mgr->fan);
+      free(mgr->fanw);
+      free(mgr->mtab);
+      free(mgr->fwd_lo);
+      free(mgr->fwd);
+      free(mgr->own_groups);
+      free(mgr->fwd_qhi);
+      free(mgr->disp);
+      free(mgr->ff);
+      free(mgr->groups);
+      free(mgr->ffmem);
+      free(mgr->net_groups);
+      bits_free(&(mgr->l0));
+   }
    free(mgr->mtab_lo);
    free(mgr->mtab_ent);
-   free(mgr->fwd_lo);
-   free(mgr->fwd);
-   free(mgr->own_groups);
    ACLEAR(mgr->memrel);
-   free(mgr->fwd_qhi);
    free(mgr->own_eg);
    free(mgr->sig_next);
-   free(mgr->disp);
    free(mgr->cone_stmt);
    free(mgr->cone_name);
    free(mgr->net_writer);
@@ -2915,13 +3298,8 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
    free(mgr->cone_local);
    free(mgr->cone_cyc);
    free(mgr->cone_dead);
-   free(mgr->ff);
    free(mgr->ffw_lo);
    free(mgr->ffw);
-   free(mgr->groups);
-   free(mgr->ffmem);
-   free(mgr->net_groups);
-   bits_free(&(mgr->l0));
    bits_free(&(mgr->reset_todo));
    ACLEAR(mgr->trig_a);
    ACLEAR(mgr->trig_b);
@@ -3886,6 +4264,7 @@ static void svsim_build_arming(rt_svsim_mgr_t *mgr, const svsim_cref_t *cref)
       fan[fill[pairs.items[i]]++] = pairs.items[i + 1];
    free(mgr->fan);
    mgr->fan = fan;
+   mgr->nfan = ncombfan + ffr_lo[nnets];
 
    ACLEAR(pairs);
    free(ffr_lo);
@@ -3929,6 +4308,7 @@ static void svsim_build_fanw(rt_svsim_mgr_t *mgr)
       h->fw_hi = fw.count;
    }
    mgr->fanw = fw.items;   // Ownership moves
+   mgr->nfanw = fw.count;
 }
 
 // The unknown words of every 2-state net (net_b): zeros, mapped read-only
@@ -4539,6 +4919,7 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
       h->fan_hi = out;
    }
    mgr->fan = fan;
+   mgr->nfan = rd_lo[nnets];
    if (ncones >= SVSIM_FAN_PROC)
       fatal("sorry, more than %u svsim cones are not supported",
             SVSIM_FAN_PROC - 1);
@@ -4579,6 +4960,8 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
    mgr->groups = xcalloc_array(MAX(ents.count, 1), sizeof(svsim_egroup_t));
    mgr->ffmem  = xmalloc_array(MAX(ents.count, 1), sizeof(uint32_t));
    mgr->net_groups = xmalloc_array(MAX(ents.count, 1), sizeof(uint32_t));
+   mgr->nffmem = ents.count;
+   mgr->n_net_groups = ents.count;
    uint32_t ng = 0;
    for (uint32_t i = 0; i < ents.count; i++) {
       if (i == 0 || ents.items[i].net != ents.items[i - 1].net
@@ -5029,7 +5412,9 @@ static void svsim_build_edge_fwd(rt_svsim_mgr_t *mgr)
    ACLEAR(stack);
 
    mgr->own_groups = mgr->net_groups;
+   mgr->n_own_groups = mgr->n_net_groups;
    mgr->net_groups = merged.items;   // Ownership moves
+   mgr->n_net_groups = merged.count;
    mgr->edge_fwd = true;
 }
 
@@ -5125,6 +5510,220 @@ void rt_svsim_mem_unrelease(rt_model_t *m, rt_signal_t *sig)
       svsim_mem_unrelease_sig(mgr, sig);
 }
 
+// Pack the hot runtime metadata tables into a single contiguous slab
+// (2 MB huge-page backed when >= SVSIM_ARENA_HP_MIN) so per-cycle table
+// lookups do not scatter across 4 KB heap pages.
+static void svsim_pack_meta_slab(rt_svsim_mgr_t *mgr)
+{
+   assert(mgr->meta_slab == NULL);
+
+   const uint32_t nnets = mgr->nnets;
+   const uint32_t ncones = mgr->ncones;
+   const uint32_t nff = mgr->nff;
+   const uint32_t l0_nw = MAX(mgr->l0.nw, 1u);
+   const uint32_t l0_ns = MAX((mgr->l0.nw + 63u) / 64u, 1u);
+
+   size_t total_inst_mems = 0;
+   size_t total_inst_nets = 0;
+   for (unsigned i = 0; i < mgr->insts.count; i++) {
+      const svsim_desc_header_t *h = mgr->insts.items[i].mod->desc.hdr;
+      total_inst_mems += h->nmems;
+      total_inst_nets += MAX(h->nnets, 1u);
+   }
+
+   const size_t sz_hot   = (size_t)MAX(nnets, 1u) * sizeof(svsim_hot_t);
+   const size_t sz_nets  = (size_t)MAX(nnets, 1u) * sizeof(svsim_net_t);
+   const size_t sz_disp  = (size_t)MAX(ncones, 1u) * sizeof(svsim_disp_t);
+   const size_t sz_ff    = (size_t)MAX(nff, 1u) * sizeof(svsim_ffstate_t);
+   const size_t sz_mtab  = (size_t)MAX(mgr->nmtab, 1u) * sizeof(svsim_mtab_t);
+   const size_t sz_fan   = (size_t)MAX(mgr->nfan, 1u) * sizeof(uint32_t);
+   const size_t sz_fanw  = mgr->fanw != NULL
+      ? (size_t)mgr->nfanw * sizeof(svsim_fanw_t) : 0;
+   const size_t sz_l0w   = (size_t)l0_nw * sizeof(uint64_t);
+   const size_t sz_l0s   = (size_t)l0_ns * sizeof(uint64_t);
+   const size_t sz_grp   = (size_t)MAX(mgr->ngroups, 1u)
+      * sizeof(svsim_egroup_t);
+   const size_t sz_ffmem = (size_t)MAX(mgr->nffmem, 1u) * sizeof(uint32_t);
+   const size_t sz_ngrp  = mgr->net_groups != NULL
+      ? (size_t)MAX(mgr->n_net_groups, 1u) * sizeof(uint32_t) : 0;
+   const size_t sz_ogrp  = mgr->own_groups != NULL
+      ? (size_t)MAX(mgr->n_own_groups, 1u) * sizeof(uint32_t) : 0;
+   const size_t sz_flo   = (size_t)(nnets + 1u) * sizeof(uint32_t);
+   const size_t sz_fwd   = mgr->fwd != NULL
+      ? (size_t)MAX(mgr->fwd_lo[nnets], 1u) * sizeof(svsim_fwd_t) : 0;
+   const size_t sz_fqhi  = mgr->fwd_qhi != NULL
+      ? (size_t)MAX(nnets, 1u) * sizeof(uint32_t) : 0;
+   const size_t sz_mems  = (size_t)MAX(mgr->nmems, 1u) * sizeof(svsim_mem_t);
+   const size_t sz_imems = total_inst_mems * sizeof(svsim_mem_slot_t);
+   const size_t sz_inets = total_inst_nets * sizeof(uint32_t);
+
+   size_t total = 0;
+#define ADD_SLICE(sz) do { if ((sz) > 0) total += ALIGN_UP((sz), 64); } while (0)
+   ADD_SLICE(sz_hot);
+   ADD_SLICE(sz_nets);
+   ADD_SLICE(sz_disp);
+   ADD_SLICE(sz_ff);
+   ADD_SLICE(sz_mtab);
+   ADD_SLICE(sz_fan);
+   ADD_SLICE(sz_fanw);
+   ADD_SLICE(sz_l0w);
+   ADD_SLICE(sz_l0s);
+   ADD_SLICE(sz_grp);
+   ADD_SLICE(sz_ffmem);
+   ADD_SLICE(sz_ngrp);
+   ADD_SLICE(sz_ogrp);
+   ADD_SLICE(sz_flo);
+   ADD_SLICE(sz_fwd);
+   ADD_SLICE(sz_fqhi);
+   ADD_SLICE(sz_mems);
+   ADD_SLICE(sz_imems);
+   ADD_SLICE(sz_inets);
+#undef ADD_SLICE
+
+   uint8_t *slab = svsim_alloc_arena(total, SVSIM_ARENA_HP_MIN,
+                                     &mgr->meta_mmap_bytes);
+   mgr->meta_slab = slab;
+   size_t off = 0;
+
+#define MOVE_SLICE(ptr, sz) do {                                  \
+      if ((sz) > 0) {                                             \
+         void *dst_ = slab + off;                                 \
+         memcpy(dst_, (ptr), (sz));                               \
+         free(ptr);                                               \
+         (ptr) = dst_;                                            \
+         off += ALIGN_UP((sz), 64);                               \
+      }                                                           \
+   } while (0)
+
+   MOVE_SLICE(mgr->hot, sz_hot);
+   MOVE_SLICE(mgr->nets, sz_nets);
+   MOVE_SLICE(mgr->disp, sz_disp);
+   MOVE_SLICE(mgr->ff, sz_ff);
+   MOVE_SLICE(mgr->mtab, sz_mtab);
+   MOVE_SLICE(mgr->fan, sz_fan);
+   MOVE_SLICE(mgr->fanw, sz_fanw);
+   MOVE_SLICE(mgr->l0.w, sz_l0w);
+   MOVE_SLICE(mgr->l0.s, sz_l0s);
+   MOVE_SLICE(mgr->groups, sz_grp);
+   MOVE_SLICE(mgr->ffmem, sz_ffmem);
+   MOVE_SLICE(mgr->net_groups, sz_ngrp);
+   MOVE_SLICE(mgr->own_groups, sz_ogrp);
+   MOVE_SLICE(mgr->fwd_lo, sz_flo);
+   MOVE_SLICE(mgr->fwd, sz_fwd);
+   MOVE_SLICE(mgr->fwd_qhi, sz_fqhi);
+   MOVE_SLICE(mgr->mems, sz_mems);
+#undef MOVE_SLICE
+
+   svsim_mem_slot_t *imems = sz_imems > 0
+      ? (svsim_mem_slot_t *)(slab + off) : NULL;
+   if (sz_imems > 0)
+      off += ALIGN_UP(sz_imems, 64);
+
+   uint32_t *inets = sz_inets > 0 ? (uint32_t *)(slab + off) : NULL;
+   if (sz_inets > 0)
+      off += ALIGN_UP(sz_inets, 64);
+   assert(off == total);
+
+   uint32_t mtab_base = 0;
+   size_t mem_pos = 0, net_pos = 0;
+   for (unsigned i = 0; i < mgr->insts.count; i++) {
+      svsim_inst_t *inst = &(mgr->insts.items[i]);
+      svsim_inst_ctx_t *ctx = inst->ctx;
+      const svsim_desc_header_t *h = inst->mod->desc.hdr;
+
+      ctx->marks = mgr->mtab + mtab_base;
+      mtab_base += h->nnets;
+
+      ctx->dirty_rel = (char *)mgr->l0.w - (char *)ctx;
+
+      if (h->nmems > 0) {
+         svsim_mem_slot_t *dst = imems + mem_pos;
+         memcpy(dst, ctx->mems, (size_t)h->nmems * sizeof(svsim_mem_slot_t));
+         free(ctx->mems);
+         ctx->mems = dst;
+         mem_pos += h->nmems;
+      }
+
+      const uint32_t ncnt = MAX(h->nnets, 1u);
+      uint32_t *ndst = inets + net_pos;
+      memcpy(ndst, inst->net_ids, (size_t)ncnt * sizeof(uint32_t));
+      free(inst->net_ids);
+      inst->net_ids = ndst;
+      ctx->net_ids = ndst;
+      net_pos += ncnt;
+   }
+   assert(mem_pos == total_inst_mems);
+   assert(net_pos == total_inst_nets);
+}
+
+static void svsim_build_all(rt_svsim_mgr_t *mgr)
+{
+   svsim_finish(mgr);
+   svsim_attach_kernel(mgr);
+   svsim_find_dead(mgr);
+   svsim_build_edge_fwd(mgr);
+   svsim_build_mtab(mgr);
+   svsim_pack_meta_slab(mgr);
+}
+
+static void svsim_mem_fill_plane(uint8_t *plane, uint32_t nelems, uint32_t esz,
+                                 uint32_t nwords, size_t plane_bytes,
+                                 uint64_t tm, bool ones)
+{
+   if (!ones) {
+      memset(plane, 0, plane_bytes);
+      return;
+   }
+   const size_t data_bytes = (size_t)nelems * esz;
+   switch (esz) {
+   case 1:
+      memset(plane, (uint8_t)tm, nelems);
+      break;
+   case 2:
+      {
+         const uint16_t v = (uint16_t)tm;
+         if (v == 0xffffu)
+            memset(plane, 0xff, data_bytes);
+         else {
+            for (uint32_t e = 0; e < nelems; e++)
+               memcpy(plane + (size_t)e * 2, &v, 2);
+         }
+      }
+      break;
+   case 4:
+      {
+         const uint32_t v = (uint32_t)tm;
+         if (v == 0xffffffffu)
+            memset(plane, 0xff, data_bytes);
+         else {
+            for (uint32_t e = 0; e < nelems; e++)
+               memcpy(plane + (size_t)e * 4, &v, 4);
+         }
+      }
+      break;
+   case 8:
+      if (tm == ~UINT64_C(0))
+         memset(plane, 0xff, data_bytes);
+      else {
+         for (uint32_t e = 0; e < nelems; e++)
+            memcpy(plane + (size_t)e * 8, &tm, 8);
+      }
+      break;
+   default:
+      if (tm == ~UINT64_C(0))
+         memset(plane, 0xff, data_bytes);
+      else if (nelems > 0) {
+         memset(plane, 0xff, (size_t)(nwords - 1) * 8);
+         memcpy(plane + (size_t)(nwords - 1) * 8, &tm, 8);
+         for (uint32_t e = 1; e < nelems; e++)
+            memcpy(plane + (size_t)e * esz, plane, esz);
+      }
+      break;
+   }
+   if (plane_bytes > data_bytes)
+      memset(plane + data_bytes, 0, plane_bytes - data_bytes);
+}
+
 // Initial value of memory g from the byte its kernel copy was filled with
 // (one byte per bit, b << 1 | a)
 static void svsim_mem_fill(rt_svsim_mgr_t *mgr, uint32_t g, uint8_t fill)
@@ -5132,20 +5731,17 @@ static void svsim_mem_fill(rt_svsim_mgr_t *mgr, uint32_t g, uint8_t fill)
    const svsim_net_t *n = &(mgr->nets[g]);
    const svsim_mem_t *mm = net_mem(mgr, g);
    const bool two_state = net_two_state(mgr, g);
-   uint8_t *ma = mem_a(mgr, g);
-   uint8_t *mb = two_state ? NULL : mem_b(mgr, g);
    const uint64_t tm = top_mask(n->width);
-   for (uint32_t e = 0; e < n->nelems; e++) {
-      for (uint32_t w = 0; w < n->nwords; w++) {
-         const uint64_t msk = (w == n->nwords - 1) ? tm : ~UINT64_C(0);
-         if (two_state)   // Unknown bits read as 0
-            mem_plane_write_elem(ma, mm->esz, e, w,
-                                 (fill & 3) == 1 ? msk : 0);
-         else {
-            mem_plane_write_elem(ma, mm->esz, e, w, (fill & 1) ? msk : 0);
-            mem_plane_write_elem(mb, mm->esz, e, w, (fill & 2) ? msk : 0);
-         }
-      }
+   uint8_t *ma = mem_a(mgr, g);
+   if (two_state)
+      svsim_mem_fill_plane(ma, n->nelems, mm->esz, n->nwords,
+                           mm->plane_bytes, tm, (fill & 3) == 1);
+   else {
+      uint8_t *mb = mem_b(mgr, g);
+      svsim_mem_fill_plane(ma, n->nelems, mm->esz, n->nwords,
+                           mm->plane_bytes, tm, !!(fill & 1));
+      svsim_mem_fill_plane(mb, n->nelems, mm->esz, n->nwords,
+                           mm->plane_bytes, tm, !!(fill & 2));
    }
 }
 
@@ -5155,13 +5751,8 @@ void rt_svsim_reset(rt_model_t *m, rt_svsim_mgr_t *mgr)
    if (mgr == NULL)
       return;
 
-   if (!mgr->finished) {
-      svsim_finish(mgr);
-      svsim_attach_kernel(mgr);
-      svsim_find_dead(mgr);
-      svsim_build_edge_fwd(mgr);
-      svsim_build_mtab(mgr);
-   }
+   if (!mgr->finished)
+      svsim_build_all(mgr);
 
    // Initial state: the kernel value where the net has a signal (declared
    // initial values, inputs), else x (4-state) or 0 (2-state)
@@ -5178,11 +5769,40 @@ void rt_svsim_reset(rt_model_t *m, rt_svsim_mgr_t *mgr)
          if (n->sig != NULL && svsim_mem_release(mgr, g))
             svsim_mem_fill(mgr, g,
                            mgr->memrel.items[mgr->memrel.count - 1].fill);
+         else if (n->sig != NULL
+                  && !(n->sig->shared.flags & (SIG_F_PACKED | SIG_F_STD_LOGIC))
+                  && n->width == 8) {
+            const uint64_t gather = UINT64_C(0x8040201008040201);
+            const uint64_t ones = UINT64_C(0x0101010101010101);
+            const uint8_t *src = n->sig->shared.data + n->sig_off;
+            if (two_state) {
+               for (uint32_t e = 0; e < n->nelems; e++, src += 8) {
+                  uint64_t x;
+                  memcpy(&x, src, sizeof(x));
+                  const uint8_t ra = (uint8_t)(((x & ones) * gather) >> 56);
+                  const uint8_t rb = (uint8_t)((((x >> 1) & ones) * gather) >> 56);
+                  ma[e] = ra & (uint8_t)~rb;
+               }
+            }
+            else {
+               for (uint32_t e = 0; e < n->nelems; e++, src += 8) {
+                  uint64_t x;
+                  memcpy(&x, src, sizeof(x));
+                  ma[e] = (uint8_t)(((x & ones) * gather) >> 56);
+                  mb[e] = (uint8_t)((((x >> 1) & ones) * gather) >> 56);
+               }
+            }
+            if (mm->plane_bytes > n->nelems) {
+               memset(ma + n->nelems, 0, mm->plane_bytes - n->nelems);
+               if (mb != NULL)
+                  memset(mb + n->nelems, 0, mm->plane_bytes - n->nelems);
+            }
+         }
          else if (n->sig != NULL) {
-            const uint32_t batch = MAX(1u, MIN(n->nelems, 64u / n->nwords));
+            const uint32_t batch = MAX(1u, MIN(n->nelems, 256u / n->nwords));
             const size_t bufw = (size_t)batch * n->nwords;
-            uint64_t buf[128], *ta = buf, *tb = buf + 64, *heap = NULL;
-            if (bufw > 64) {
+            uint64_t buf[512], *ta = buf, *tb = buf + 256, *heap = NULL;
+            if (bufw > 256) {
                heap = xmalloc_array(bufw * 2, sizeof(uint64_t));
                ta = heap;
                tb = heap + bufw;
@@ -5204,26 +5824,10 @@ void rt_svsim_reset(rt_model_t *m, rt_svsim_mgr_t *mgr)
          else if (two_state)
             memset(ma, 0, mm->plane_bytes);
          else if ((mgr->hot[g].flags & (SVSIM_NET_HIDDEN | SVSIM_NET_ZINIT))
-                  == (SVSIM_NET_HIDDEN | SVSIM_NET_ZINIT)) {
-            const uint64_t tm = top_mask(n->width);
-            for (uint32_t e = 0; e < n->nelems; e++) {
-               for (uint32_t w = 0; w < n->nwords; w++) {
-                  const uint64_t msk = (w == n->nwords - 1) ? tm : ~UINT64_C(0);
-                  mem_plane_write_elem(ma, mm->esz, e, w, 0);
-                  mem_plane_write_elem(mb, mm->esz, e, w, msk);
-               }
-            }
-         }
-         else {
-            const uint64_t tm = top_mask(n->width);
-            for (uint32_t e = 0; e < n->nelems; e++) {
-               for (uint32_t w = 0; w < n->nwords; w++) {
-                  const uint64_t msk = (w == n->nwords - 1) ? tm : ~UINT64_C(0);
-                  mem_plane_write_elem(ma, mm->esz, e, w, msk);
-                  mem_plane_write_elem(mb, mm->esz, e, w, msk);
-               }
-            }
-         }
+                  == (SVSIM_NET_HIDDEN | SVSIM_NET_ZINIT))
+            svsim_mem_fill(mgr, g, 2);
+         else
+            svsim_mem_fill(mgr, g, 3);
          if (mgr->hot[g].flags & SVSIM_NET_KNOWN) {
             for (size_t cw = 0; cw < mm->plane_bytes / 8; cw++) {
                const uint64_t av = mem_plane_read64(ma, cw);
@@ -5935,13 +6539,8 @@ void rt_svsim_get_stats(rt_svsim_mgr_t *mgr, rt_svsim_stats_t *st)
 
 bool rt_svsim_finish_now(rt_svsim_mgr_t *mgr)
 {
-   if (!mgr->finished) {
-      svsim_finish(mgr);
-      svsim_attach_kernel(mgr);
-      svsim_find_dead(mgr);
-      svsim_build_edge_fwd(mgr);
-      svsim_build_mtab(mgr);
-   }
+   if (!mgr->finished)
+      svsim_build_all(mgr);
    return true;
 }
 
