@@ -65,6 +65,10 @@ typedef struct {
    uint64_t visits;
    uint64_t ff_runs;    // FF cone samples
    uint64_t ff_skips;   // FF cones skipped on their edge (not armed)
+   uint32_t slink_dn;   // P -> C slice-links
+   uint32_t slink_up;   // C -> P slice-links
+   uint32_t npub;       // Nets with SVSIM_NET_PUB
+   uint32_t nwatched;   // Nets with kernel input watch attached
 } rt_svsim_stats_t;
 
 // Kernel slots of a delta cycle (model_cycle_body)

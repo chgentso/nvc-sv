@@ -690,6 +690,7 @@ static void classify_procs(svsim_model_t *m, mir_unit_t *inst_mu)
 typedef struct {
    svsim_model_t *model;
    hash_t        *decl_net;   // Declaration -> net index + 1
+   hset_t        *body_decls; // Body net/var decls eligible as observers
 } ref_scan_t;
 
 static int net_of_decl(hash_t *decl_net, vlog_node_t decl)
@@ -711,6 +712,81 @@ static sobs_t *obs_of_decl(svsim_model_t *m, vlog_node_t decl)
    return v == NULL ? NULL : &(m->obs.items[(uintptr_t)v - 1]);
 }
 
+static uint32_t mod_inst_count(vlog_node_t inst)
+{
+   const int nr = vlog_ranges(inst);
+   if (nr == 0)
+      return 1;
+
+   uint64_t total = 1;
+   for (int r = 0; r < nr; r++) {
+      int64_t left = 0, right = 0;
+      if (!vlog_bounds(vlog_range(inst, r), &left, &right))
+         return 0;
+      const int64_t span = (left >= right)
+         ? (left - right + 1) : (right - left + 1);
+      if (span <= 0)
+         return 0;
+      total *= (uint64_t)span;
+   }
+   return total > UINT32_MAX ? 0 : (uint32_t)total;
+}
+
+static vlog_node_t port_conn_scalar_root(vlog_node_t v, bool *is_slice)
+{
+   bool sliced = false;
+   while (v != NULL) {
+      const vlog_kind_t k = vlog_kind(v);
+      if (k == V_BIT_SELECT) {
+         const int np = vlog_params(v);
+         for (int i = 0; i < np; i++) {
+            if (!vlog_is_const_arith(vlog_param(v, i)))
+               return NULL;
+         }
+         sliced = true;
+         v = vlog_value(v);
+      }
+      else if (k == V_PART_SELECT) {
+         if (!vlog_has_left(v) || !vlog_is_const_arith(vlog_left(v)))
+            return NULL;
+         if (vlog_has_right(v) && !vlog_is_const_arith(vlog_right(v)))
+            return NULL;
+         sliced = true;
+         v = vlog_value(v);
+      }
+      else
+         break;
+   }
+   if (v != NULL && vlog_kind(v) == V_REF && vlog_has_ref(v)) {
+      *is_slice = sliced;
+      return v;
+   }
+   return NULL;
+}
+
+static bool is_scalar_decl(vlog_node_t decl)
+{
+   const vlog_kind_t dk = vlog_kind(decl);
+   if (dk != V_NET_DECL && dk != V_VAR_DECL)
+      return false;
+   if (dk == V_VAR_DECL && (vlog_flags(decl) & VLOG_F_USERNET))
+      return false;
+   if (!vlog_has_type(decl) || vlog_is_real(decl))
+      return false;
+   if (vlog_ranges(decl) > 0 || vlog_size(decl) != 1)
+      return false;
+   vlog_node_t t = vlog_type(decl);
+   if (vlog_is_dynamic_type(t))
+      return false;
+   vlog_node_t base = t;
+   while (base != NULL && vlog_kind(base) == V_TYPE_DECL) {
+      if (vlog_flags(base) & VLOG_F_NETTYPE)
+         return false;
+      base = vlog_has_type(base) ? vlog_type(base) : NULL;
+   }
+   return base != NULL && vlog_size(t) > 0;
+}
+
 static void kernel_ref_cb(vlog_node_t v, void *arg)
 {
    ref_scan_t *rs = arg;
@@ -729,11 +805,15 @@ static void kernel_ref_cb(vlog_node_t v, void *arg)
 
 static void obs_scan_cb(vlog_node_t v, void *arg)
 {
-   // Nets outside the island signals that are whole actuals of child
-   // ports become observer nets
+   // Nets outside the island signals that are whole actuals or static
+   // scalar slices of child ports become observer nets
    ref_scan_t *rs = arg;
    svsim_model_t *m = rs->model;
    if (vlog_kind(v) != V_MOD_INST)
+      return;
+
+   const uint32_t cnt = mod_inst_count(v);
+   if (cnt == 0)
       return;
 
    const int nconns = vlog_params(v);
@@ -741,16 +821,20 @@ static void obs_scan_cb(vlog_node_t v, void *arg)
       vlog_node_t conn = vlog_param(v, j);
       if (vlog_kind(conn) != V_PORT_CONN || !vlog_has_value(conn))
          continue;
-      vlog_node_t value = vlog_value(conn);
-      if (vlog_kind(value) != V_REF || !vlog_has_ref(value))
+      bool is_slice = false;
+      vlog_node_t root = port_conn_scalar_root(vlog_value(conn), &is_slice);
+      if (root == NULL)
          continue;
-      vlog_node_t decl = vlog_ref(value);
+      vlog_node_t decl = vlog_ref(root);
       if (net_of_decl(rs->decl_net, decl) >= 0)
          continue;
       const bool is_port = vlog_kind(decl) == V_PORT_DECL;
       if (is_port && vlog_has_ref(decl))
          decl = vlog_ref(decl);
-      if (vlog_kind(decl) != V_NET_DECL && vlog_kind(decl) != V_VAR_DECL)
+      if ((vlog_kind(decl) != V_NET_DECL && vlog_kind(decl) != V_VAR_DECL)
+          || !hset_contains(rs->body_decls, decl))
+         continue;
+      if (is_slice && !is_scalar_decl(decl))
          continue;
       sobs_t *o = obs_of_decl(m, decl);
       if (o == NULL) {
@@ -761,7 +845,7 @@ static void obs_scan_cb(vlog_node_t v, void *arg)
          hash_put(m->obs_map, decl, (void *)(uintptr_t)m->obs.count);
          o = &(m->obs.items[m->obs.count - 1]);
       }
-      o->nchild++;
+      o->nchild += cnt;
       o->is_port |= is_port;
    }
 }
@@ -776,6 +860,7 @@ static void scan_inst_list(svsim_model_t *m, ref_scan_t *rs, vlog_node_t s)
          continue;
       }
 
+      const uint32_t cnt = mod_inst_count(inst);
       const int nconns = vlog_params(inst);
       for (int j = 0; j < nconns; j++) {
          vlog_node_t conn = vlog_param(inst, j);
@@ -784,30 +869,50 @@ static void scan_inst_list(svsim_model_t *m, ref_scan_t *rs, vlog_node_t s)
             // Implicit .* connections: any net of the body may be the
             // whole actual of a child port, which makes the runtime
             // publish a written net unless it finds that port
+            const uint32_t add = cnt > 0 ? cnt : 1;
             for (uint32_t n = 0; n < m->nnets; n++) {
                if (m->nets[n].sig != NULL && m->nets[n].sig->nelems == 1)
-                  m->nets[n].nchild++;
+                  m->nets[n].nchild += add;
             }
             continue;
          }
-         else if (vlog_kind(conn) != V_PORT_CONN || !vlog_has_value(conn))
+         else if (vlog_kind(conn) != V_PORT_CONN) {
+            vlog_visit(conn, kernel_ref_cb, rs);
+            continue;
+         }
+         else if (!vlog_has_value(conn))
             continue;
 
          vlog_node_t value = vlog_value(conn);
-         const int n = (vlog_kind(value) == V_REF && vlog_has_ref(value))
-            ? net_of_decl(rs->decl_net, vlog_ref(value)) : -1;
-         if (n >= 0) {
-            // Whole net: the child port can share its storage slot when
-            // the shapes agree (decided when the instances register)
-            m->nets[n].nchild++;
+         bool is_slice = false;
+         vlog_node_t root = cnt > 0 ? port_conn_scalar_root(value, &is_slice)
+            : NULL;
+         const int n = root != NULL
+            ? net_of_decl(rs->decl_net, vlog_ref(root)) : -1;
+         if (n >= 0 && (!is_slice || (m->nets[n].sig != NULL
+                                      && m->nets[n].sig->nelems == 1))) {
+            // Whole net or static/genvar slice of a scalar net: the child
+            // port either shares its storage slot or bridges via slink
+            m->nets[n].nchild += cnt;
             m->n_conn_alias++;
          }
-         else if (vlog_kind(value) == V_REF)
-            m->n_conn_alias++;   // Net outside the cones
+         else if (root != NULL && n < 0 && !is_slice)
+            m->n_conn_alias++;   // Whole net outside the cones
+         else if (root != NULL && n < 0) {
+            vlog_node_t decl = vlog_ref(root);
+            if (vlog_kind(decl) == V_PORT_DECL && vlog_has_ref(decl))
+               decl = vlog_ref(decl);
+            if (hset_contains(rs->body_decls, decl) && is_scalar_decl(decl)
+                && obs_of_decl(m, vlog_ref(root)) != NULL)
+               m->n_conn_alias++;
+            else {
+               vlog_visit(value, kernel_ref_cb, rs);
+               m->n_conn_expr++;
+            }
+         }
          else {
-            // An expression stays a kernel port map in M1: the nets it
-            // reads are published (connect cones need the formal's width
-            // in this instance)
+            // Dynamic index, unpacked memory slice, or compound expression:
+            // stays a kernel port map (published when read)
             vlog_visit(value, kernel_ref_cb, rs);
             m->n_conn_expr++;
          }
@@ -887,7 +992,18 @@ static void build_nets(svsim_model_t *m)
          hset_insert(cone_stmts, isl->procs[p].stmt);
    }
 
-   ref_scan_t rs = { .model = m, .decl_net = decl_net };
+   hset_t *body_decls = hset_new(MAX(16, ndecls * 2));
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(m->body, i);
+      if (vlog_kind(d) == V_NET_DECL || vlog_kind(d) == V_VAR_DECL)
+         hset_insert(body_decls, d);
+   }
+
+   ref_scan_t rs = {
+      .model      = m,
+      .decl_net   = decl_net,
+      .body_decls = body_decls,
+   };
 
    const int nstmts0 = vlog_stmts(m->body);
    for (int i = 0; i < nstmts0; i++) {
@@ -896,6 +1012,16 @@ static void build_nets(svsim_model_t *m)
          const int ninst = vlog_stmts(s);
          for (int j = 0; j < ninst; j++)
             obs_scan_cb(vlog_stmt(s, j), &rs);
+      }
+   }
+   if (m->plan->nexpanded_gens > 0) {
+      for (uint32_t i = 0; i < m->plan->ngen_ext_stmts; i++) {
+         vlog_node_t gs = m->plan->gen_ext_stmts[i];
+         if (vlog_kind(gs) == V_INST_LIST) {
+            const int ninst = vlog_stmts(gs);
+            for (int j = 0; j < ninst; j++)
+               obs_scan_cb(vlog_stmt(gs, j), &rs);
+         }
       }
    }
 
@@ -929,12 +1055,18 @@ static void build_nets(svsim_model_t *m)
          if (isl->procs[p].from_gen && m->proc_ej[p] != SVSIM_EJ_NONE)
             vlog_visit(isl->procs[p].stmt, kernel_ref_cb, &rs);
       }
-      for (uint32_t i = 0; i < m->plan->ngen_ext_stmts; i++)
-         vlog_visit(m->plan->gen_ext_stmts[i], kernel_ref_cb, &rs);
+      for (uint32_t i = 0; i < m->plan->ngen_ext_stmts; i++) {
+         vlog_node_t gs = m->plan->gen_ext_stmts[i];
+         if (vlog_kind(gs) == V_INST_LIST)
+            scan_inst_list(m, &rs, gs);
+         else
+            vlog_visit(gs, kernel_ref_cb, &rs);
+      }
    }
    hset_free(expanded);
    hset_free(cone_stmts);
    hash_free(decl_net);
+   hset_free(body_decls);
 
    // Besides the nets of the cones, the descriptor lists the ports and the
    // actuals of child ports, so the runtime sees on which side of a port

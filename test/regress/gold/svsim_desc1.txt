@@ -1,12 +1,12 @@
 SVSIM: WF.SVSIM_DESC1#0 islands (no cones)
-SVSIM-DESC: WF.D_TOP#0 procs=1/1 cones=1 (assign=1 comb=0 ff=0 merged=0) nets=14 (pub=2 port=1 clock=0 mem=0 bitorder=0) edges=0 levels=1 regions=0 max_region=0 chunks=1 shadow=0 block=13 conn(alias=19 expr=5)
+SVSIM-DESC: WF.D_TOP#0 procs=1/1 cones=1 (assign=1 comb=0 ff=0 merged=0) nets=14 (pub=1 port=1 clock=0 mem=0 bitorder=0) edges=0 levels=1 regions=0 max_region=0 chunks=1 shadow=0 block=13 conn(alias=23 expr=1)
   net 0 rd w=8 off=0 child=1 in
   net 1 y2 w=4 off=1 child=1 in
   net 2 z2 w=4 off=2 child=1 in
   net 3 ty w=8 off=3 child=1 in
   net 4 tz w=8 off=4 child=1 in
   net 5 y1 w=8 slot=0 port,out
-  net 6 d w=1 off=5 child=2 pub,observer,obs_port
+  net 6 d w=1 off=5 child=6 observer,obs_port
   net 7 w w=1 off=6 child=3 pub,observer
   net 8 clk w=1 off=7 child=2 observer,obs_port
   net 9 rst_n w=1 off=8 child=2 observer,obs_port

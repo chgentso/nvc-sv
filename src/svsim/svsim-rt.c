@@ -89,6 +89,7 @@
 #define SVSIM_NET_EDGES    (1u << 25)   // Has edge groups
 #define SVSIM_NET_INITEV   (1u << 26)   // Kernel signal has a time-zero
                                         // event (SIG_F_INIT_EVENT)
+#define SVSIM_NET_SLINK    (1u << 27)   // Bridged by slice-links (slink_dn/up)
 #define SVSIM_NET_TOUCHALL (1u << 28)   // Memory in touch_all
 #define SVSIM_NET_KOBS     (1u << 29)   // Kernel processes wait on it
 #define SVSIM_NET_GLITCHQ  (1u << 30)   // In the glitch list
@@ -103,7 +104,20 @@
 #define SVSIM_NET_FF_IN    (1u << 19)   // Feeds a flip-flop's sampled inputs
                                         // directly or through comb cones
 #define SVSIM_NET_SLOW     (SVSIM_NET_PUB | SVSIM_NET_GLITCH | SVSIM_NET_EDGES \
-                            | SVSIM_NET_FORCED | SVSIM_NET_FWD)
+                            | SVSIM_NET_FORCED | SVSIM_NET_FWD | SVSIM_NET_SLINK)
+
+// Net slice-link direction bits stored in svsim_net_t.slink_in
+#define SVSIM_SLINK_IN_DN   (1u << 0)   // Driven from enclosing parent via slink_dn
+#define SVSIM_SLINK_IN_UP   (1u << 1)   // Driven from enclosed children via slink_up
+#define SVSIM_SLINK_COVERED (1u << 2)   // 100% covered by slink_up, 0 kernel drivers
+#define SVSIM_SLINK_SVSRC   (1u << 3)   // Sourced by svsim (written or slink chain)
+
+typedef struct {
+   uint32_t target;   // Global net index of destination
+   uint32_t lsb_off;  // LSB-first bit offset within wider enclosing net
+   uint32_t width;    // Width in bits of narrower net
+   uint32_t pad;
+} svsim_slink_t;
 
 typedef enum {
    PHASE_AFTER,   // NBA region and the update phase of the next cycle
@@ -156,7 +170,8 @@ typedef struct {
    uint32_t      eg_hi;
    uint8_t       last_clk;  // Bit 0 at the last edge test (b << 1 | a)
    uint8_t       written;   // Some cone writes it
-   uint16_t      pad;
+   uint8_t       slink_in;  // SVSIM_SLINK_* bits
+   uint8_t       pad;
    uint32_t      inst;      // An instance that declares the net
    uint32_t      local;     // Its local index there
    rt_signal_t  *sig;       // Kernel signal, or NULL
@@ -371,6 +386,12 @@ struct _rt_svsim_mgr {
    A(svsim_memrel_t) memrel;     // Kernel copies given back
    hash_t         *sig_map;      // rt_signal_t * -> first net + 1
    uint32_t       *sig_next;     // Next net on the same signal + 1
+   uint32_t       *slink_dn_lo;  // [nnets + 1]: P -> C slice-links
+   svsim_slink_t  *slink_dn;
+   uint32_t       *slink_up_lo;  // [nnets + 1]: C -> P slice-links
+   svsim_slink_t  *slink_up;
+   uint32_t        nslink_dn;
+   uint32_t        nslink_up;
 
    // Cones in level order: combinational cones first, then FF cones
    uint32_t        ncones;
@@ -761,6 +782,41 @@ static inline uint64_t top_mask(uint32_t width)
    return r == 0 ? ~UINT64_C(0) : (UINT64_C(1) << r) - 1;
 }
 
+// Bits [lo, lo + count) of a packed plane of nw words, count <= 64
+static inline uint64_t svsim_get_bits(const uint64_t *src, uint32_t nw,
+                                      uint32_t lo, uint32_t count)
+{
+   const uint32_t w = lo / 64, sh = lo & 63;
+   uint64_t v = src[w] >> sh;
+   if (sh != 0 && sh + count > 64 && w + 1 < nw)
+      v |= src[w + 1] << (64 - sh);
+   return count == 64 ? v : v & ((UINT64_C(1) << count) - 1);
+}
+
+static bool svsim_store_words(uint64_t *dst_a, uint64_t *dst_b,
+                              const uint64_t *src_a, const uint64_t *src_b,
+                              uint32_t nwords, uint32_t width, bool two_state)
+{
+   const uint64_t tm = top_mask(width);
+   bool changed = false;
+   for (uint32_t i = 0; i < nwords; i++) {
+      const uint64_t msk = (i == nwords - 1) ? tm : ~UINT64_C(0);
+      uint64_t a = src_a[i] & msk;
+      uint64_t b = src_b != NULL ? (src_b[i] & msk) : 0;
+      if (two_state) {
+         a &= ~b;   // Unknown bits read as 0
+         b = 0;
+      }
+      if (dst_a[i] != a || dst_b[i] != b) {
+         dst_a[i] = a;
+         if (!two_state)
+            dst_b[i] = b;   // dst_b is the shared zero words otherwise
+         changed = true;
+      }
+   }
+   return changed;
+}
+
 
 static inline uint8_t net_bit0(rt_svsim_mgr_t *mgr, uint32_t g)
 {
@@ -909,7 +965,8 @@ static inline uint8_t svsim_edge_bit0(rt_svsim_mgr_t *mgr, uint32_t g)
 {
    const svsim_net_t *n = &(mgr->nets[g]);
    if ((mgr->hot[g].flags & SVSIM_NET_TWO_STATE) && n->sig != NULL
-       && !n->written && n->nelems == 1)
+       && !n->written && !(n->slink_in & (SVSIM_SLINK_IN_DN | SVSIM_SLINK_IN_UP))
+       && n->nelems == 1)
       return svsim_sig_bit0(n, false);
    return net_bit0(mgr, g);
 }
@@ -924,7 +981,9 @@ static void svsim_edge_test(rt_svsim_mgr_t *mgr, uint32_t g)
    if (mgr->in_reset)
       return;   // Edges are armed after the reset passes
    else if (unlikely(mgr->t0_pending) && mgr->phase == PHASE_AFTER
-            && !n->written && n->sig != NULL && mgr->model != NULL
+            && !n->written
+            && !(n->slink_in & (SVSIM_SLINK_IN_UP | SVSIM_SLINK_SVSRC))
+            && n->sig != NULL && mgr->model != NULL
             && !rt_model_has_init_event(mgr->model, n->sig))
       return;   // A change in the update phase of 0+0 (a deposit from a
                 // start-of-simulation callback) is before the kernel's
@@ -1150,6 +1209,15 @@ static bool svsim_mem_store_unpacked(rt_svsim_mgr_t *mgr, uint32_t g,
    }
 }
 
+static void svsim_forward(rt_svsim_mgr_t *mgr, uint32_t g);
+static void svsim_slink_push_down(rt_svsim_mgr_t *mgr, uint32_t g,
+                                  bool from_ingress, bool force_mark);
+static void svsim_slink_push_up(rt_svsim_mgr_t *mgr, uint32_t g);
+static inline void svsim_mark_words(rt_svsim_mgr_t *mgr, const svsim_hot_t *h);
+static void svsim_sens_note(rt_svsim_mgr_t *mgr, uint32_t g,
+                            const uint64_t *a, const uint64_t *b);
+static inline bool svsim_has_sens(rt_svsim_mgr_t *mgr, uint32_t g);
+
 __attribute__((noinline))
 static void svsim_forced_store(rt_svsim_mgr_t *mgr, uint32_t g)
 {
@@ -1179,12 +1247,65 @@ static void svsim_forced_store(rt_svsim_mgr_t *mgr, uint32_t g)
    }
    svsim_sync_next(mgr, g);
    free(heap);
+
+   // Keep overlapping slice-linked forced nets on the same signal coherent
+   if (n->sig != NULL && n->nelems == 1
+       && (mgr->slink_dn != NULL || mgr->slink_up != NULL)) {
+      const int32_t g_lo = n->sig_off;
+      const int32_t g_hi = n->sig_off + (int32_t)n->width;
+      FOR_SIG_NETS(mgr, n->sig, o) {
+         if (o == g)
+            continue;
+         const svsim_net_t *on = &(mgr->nets[o]);
+         svsim_hot_t *oh = &(mgr->hot[o]);
+         if (on->nelems != 1 || !(oh->flags & SVSIM_NET_SLINK)
+             || !(oh->flags & SVSIM_NET_FORCED))
+            continue;
+         const int32_t o_lo = on->sig_off;
+         const int32_t o_hi = on->sig_off + (int32_t)on->width;
+         if (o_hi <= g_lo || g_hi <= o_lo)
+            continue;
+
+         uint64_t obuf[8], *oa = obuf, *ob = obuf + 4, *oheap = NULL;
+         if (on->nwords > 4) {
+            oheap = xmalloc_array(on->nwords * 2, sizeof(uint64_t));
+            oa = oheap;
+            ob = oheap + on->nwords;
+         }
+         svsim_read_signal(mgr, o, oa, ob);
+         const bool two_o = !!(oh->flags & SVSIM_NET_TWO_STATE);
+         if (unlikely(svsim_has_sens(mgr, o)) && !mgr->in_reset)
+            svsim_sens_note(mgr, o, oa, two_o ? NULL : ob);
+         const bool ochanged = svsim_store_words(
+            net_a(mgr, o), net_b(mgr, o), oa, ob, on->nwords, on->width, two_o);
+         free(oheap);
+         if (ochanged) {
+            svsim_sync_next(mgr, o);
+            if (unlikely(mgr->in_reset)) {
+               for (uint32_t i = oh->fan_lo; i < oh->fan_hi; i++) {
+                  const uint32_t id = mgr->fan[i] & ~SVSIM_FAN_PROC;
+                  if ((oh->flags & SVSIM_NET_INITEV)
+                      || !(mgr->disp[id].flags & SVSIM_CF_ARM_WAIT))
+                     bits_set(&(mgr->l0), id);
+               }
+            }
+            else {
+               svsim_mark_words(mgr, oh);
+               for (uint32_t i = oh->fan_hi; i < oh->ff_hi; i++)
+                  svsim_arm(mgr, mgr->fan[i]);
+            }
+            if (oh->flags & SVSIM_NET_EDGES)
+               svsim_edge_test(mgr, o);
+            if (oh->flags & SVSIM_NET_FWD)
+               svsim_forward(mgr, o);
+         }
+      }
+   }
 }
 
-static void svsim_forward(rt_svsim_mgr_t *mgr, uint32_t g);
-
 __attribute__((noinline))
-static void svsim_mark_slow(rt_svsim_mgr_t *mgr, uint32_t g)
+static void svsim_mark_slow_ex(rt_svsim_mgr_t *mgr, uint32_t g,
+                               bool from_ingress, bool force_mark)
 {
    svsim_hot_t *h = &(mgr->hot[g]);
 
@@ -1201,14 +1322,24 @@ static void svsim_mark_slow(rt_svsim_mgr_t *mgr, uint32_t g)
    if (h->flags & SVSIM_NET_EDGES)
       svsim_edge_test(mgr, g);
 
-   if (!mgr->nets[g].written)
-      ;   // Its kernel signal is the source of the value (ingress)
+   const svsim_net_t *n = &(mgr->nets[g]);
+   if (from_ingress
+       || (!n->written && !(n->slink_in & SVSIM_SLINK_IN_UP)
+           && !((n->slink_in & SVSIM_SLINK_IN_DN)
+                && (h->flags & (SVSIM_NET_PUB | SVSIM_NET_GLITCH)))))
+      ;   // Kernel ingress or non-published slink child
    else if (h->flags & SVSIM_NET_GLITCH)
       svsim_publish_now(mgr, g);   // Every store is an event
-   else if ((h->flags & SVSIM_NET_QUEUED) == 0
-            && (h->flags & (SVSIM_NET_PUB | SVSIM_NET_GLITCH))) {
+   else if ((h->flags & SVSIM_NET_QUEUED) == 0 && (h->flags & SVSIM_NET_PUB)) {
       h->flags |= SVSIM_NET_QUEUED;
       APUSH(mgr->pubq, g);
+   }
+
+   if (h->flags & SVSIM_NET_SLINK) {
+      if (mgr->slink_dn != NULL)
+         svsim_slink_push_down(mgr, g, from_ingress, force_mark);
+      if (mgr->slink_up != NULL)
+         svsim_slink_push_up(mgr, g);
    }
 
    if (h->flags & SVSIM_NET_FWD)
@@ -1216,7 +1347,8 @@ static void svsim_mark_slow(rt_svsim_mgr_t *mgr, uint32_t g)
 }
 
 __attribute__((noinline))
-static void svsim_mark_reset(rt_svsim_mgr_t *mgr, uint32_t g)
+static void svsim_mark_reset_ex(rt_svsim_mgr_t *mgr, uint32_t g,
+                                bool from_ingress)
 {
    // A change in the reset passes is an event when the simulation starts
    // only for a net with a time-zero event (one driven by a continuous
@@ -1230,7 +1362,7 @@ static void svsim_mark_reset(rt_svsim_mgr_t *mgr, uint32_t g)
          bits_set(&(mgr->l0), id);
    }
    if (unlikely(h->flags & SVSIM_NET_SLOW))
-      svsim_mark_slow(mgr, g);
+      svsim_mark_slow_ex(mgr, g, from_ingress, false);
 }
 
 // The combinational readers of a net become dirty: one update per word
@@ -1254,13 +1386,14 @@ static void census_mark(rt_svsim_mgr_t *mgr, uint32_t g);
 static void census_ingress(rt_svsim_mgr_t *mgr, uint32_t g);
 static void census_after_reset(rt_svsim_mgr_t *mgr);
 
-static inline void svsim_mark(rt_svsim_mgr_t *mgr, uint32_t g)
+static inline void svsim_mark_ex(rt_svsim_mgr_t *mgr, uint32_t g,
+                                 bool from_ingress, bool force_mark)
 {
    if (unlikely(mgr->cen != NULL) && !mgr->in_reset)
       census_mark(mgr, g);
 
    if (unlikely(mgr->in_reset)) {
-      svsim_mark_reset(mgr, g);
+      svsim_mark_reset_ex(mgr, g, from_ingress);
       return;
    }
 
@@ -1269,7 +1402,12 @@ static inline void svsim_mark(rt_svsim_mgr_t *mgr, uint32_t g)
    for (uint32_t i = h->fan_hi; i < h->ff_hi; i++)
       svsim_arm(mgr, mgr->fan[i]);
    if (unlikely(h->flags & SVSIM_NET_SLOW))
-      svsim_mark_slow(mgr, g);
+      svsim_mark_slow_ex(mgr, g, from_ingress, force_mark);
+}
+
+static inline void svsim_mark(rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   svsim_mark_ex(mgr, g, false, false);
 }
 
 // Copies (SVSIM_CF_COPY) of net g that the runtime makes when g changes,
@@ -1554,10 +1692,194 @@ static void svsim_sens_note(rt_svsim_mgr_t *mgr, uint32_t g,
    }
 }
 
+__attribute__((noinline))
+static void svsim_sens_note_word(rt_svsim_mgr_t *mgr, uint32_t g, uint32_t word,
+                                 uint64_t new_a, uint64_t new_b)
+{
+   const bool two = !!(mgr->hot[g].flags & SVSIM_NET_TWO_STATE);
+   const uint64_t da = new_a ^ net_a(mgr, g)[word];
+   const uint64_t db = two ? 0 : (new_b ^ net_b(mgr, g)[word]);
+   for (uint32_t k = mgr->sens_net_lo[g]; k < mgr->sens_net_lo[g + 1]; k++) {
+      const svsim_sens_t *e = &(mgr->sens[mgr->sens_net_ent[k]]);
+      if (e->word == word && ((da & e->mask) || (db & e->mask)))
+         mgr->sens_pend[e->cone] = 1;
+   }
+}
+
 static inline bool svsim_has_sens(rt_svsim_mgr_t *mgr, uint32_t g)
 {
    return mgr->sens_net_lo != NULL
       && mgr->sens_net_lo[g] != mgr->sens_net_lo[g + 1];
+}
+
+__attribute__((noinline))
+static void svsim_slink_push_down(rt_svsim_mgr_t *mgr, uint32_t g,
+                                  bool from_ingress, bool force_mark)
+{
+   const svsim_net_t *pn = &(mgr->nets[g]);
+   const uint32_t src_nw = pn->nwords;
+   const bool src_two = net_two_state(mgr, g);
+   const uint64_t *sa = net_a(mgr, g);
+   const uint64_t *sb = src_two ? NULL : net_b(mgr, g);
+
+   for (uint32_t i = mgr->slink_dn_lo[g]; i < mgr->slink_dn_lo[g + 1]; i++) {
+      const svsim_slink_t *e = &(mgr->slink_dn[i]);
+      const uint32_t dst = e->target;
+      if (mgr->hot[dst].flags & SVSIM_NET_FORCED)
+         continue;
+
+      const svsim_net_t *dn = &(mgr->nets[dst]);
+      const bool dst_two = !!(mgr->hot[dst].flags & SVSIM_NET_TWO_STATE);
+      const uint32_t width = e->width;
+
+      if (dn->nwords == 1) {
+         const uint32_t w0 = e->lsb_off >> 6;
+         const uint32_t sh = e->lsb_off & 63u;
+         const uint64_t msk = top_mask(width);
+         uint64_t va = sa[w0] >> sh;
+         if (sh != 0 && sh + width > 64u && w0 + 1 < src_nw)
+            va |= sa[w0 + 1] << (64u - sh);
+         va &= msk;
+         uint64_t vb = 0;
+         if (!src_two) {
+            vb = sb[w0] >> sh;
+            if (sh != 0 && sh + width > 64u && w0 + 1 < src_nw)
+               vb |= sb[w0 + 1] << (64u - sh);
+            vb &= msk;
+         }
+         if (dst_two) {
+            va &= ~vb;
+            vb = 0;
+         }
+         uint64_t *da = net_a(mgr, dst);
+         uint64_t *db = dst_two ? NULL : net_b(mgr, dst);
+         const bool changed = (da[0] != va) || (!dst_two && db[0] != vb);
+         if (changed) {
+            if (unlikely(svsim_has_sens(mgr, dst)) && !mgr->in_reset)
+               svsim_sens_note(mgr, dst, &va, dst_two ? NULL : &vb);
+            da[0] = va;
+            if (!dst_two)
+               db[0] = vb;
+            svsim_sync_next(mgr, dst);
+            svsim_mark_ex(mgr, dst, from_ingress, false);
+         }
+         else if (unlikely(force_mark))
+            svsim_mark_ex(mgr, dst, from_ingress, true);
+         continue;
+      }
+
+      const uint32_t dst_nw = dn->nwords;
+      uint64_t buf[16], *ta = buf, *tb = buf + 8, *heap = NULL;
+      if (dst_nw > 8) {
+         heap = xmalloc_array(dst_nw * 2, sizeof(uint64_t));
+         ta = heap;
+         tb = heap + dst_nw;
+      }
+      for (uint32_t k = 0; k < dst_nw; k++) {
+         const uint32_t cnt = MIN(64u, width - k * 64u);
+         uint64_t va = svsim_get_bits(sa, src_nw, e->lsb_off + k * 64u, cnt);
+         uint64_t vb = src_two ? 0
+            : svsim_get_bits(sb, src_nw, e->lsb_off + k * 64u, cnt);
+         if (dst_two) {
+            va &= ~vb;
+            vb = 0;
+         }
+         ta[k] = va;
+         tb[k] = vb;
+      }
+      if (unlikely(svsim_has_sens(mgr, dst)) && !mgr->in_reset)
+         svsim_sens_note(mgr, dst, ta, dst_two ? NULL : tb);
+      const bool changed = svsim_store_words(
+         net_a(mgr, dst), net_b(mgr, dst), ta, dst_two ? NULL : tb,
+         dst_nw, width, dst_two);
+      free(heap);
+      if (changed) {
+         svsim_sync_next(mgr, dst);
+         svsim_mark_ex(mgr, dst, from_ingress, false);
+      }
+      else if (unlikely(force_mark))
+         svsim_mark_ex(mgr, dst, from_ingress, true);
+   }
+}
+
+__attribute__((noinline))
+static void svsim_slink_push_up(rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   const svsim_net_t *sn = &(mgr->nets[g]);
+   const uint32_t src_nw = sn->nwords;
+   const bool src_two = net_two_state(mgr, g);
+   const uint64_t *sa = net_a(mgr, g);
+   const uint64_t *sb = src_two ? NULL : net_b(mgr, g);
+
+   for (uint32_t i = mgr->slink_up_lo[g]; i < mgr->slink_up_lo[g + 1]; i++) {
+      const svsim_slink_t *e = &(mgr->slink_up[i]);
+      const uint32_t dst = e->target;
+      if (mgr->hot[dst].flags & SVSIM_NET_FORCED)
+         continue;
+
+      const bool dst_two = !!(mgr->hot[dst].flags & SVSIM_NET_TWO_STATE);
+      const bool check_sens = unlikely(svsim_has_sens(mgr, dst))
+         && !mgr->in_reset;
+      uint64_t *da = net_a(mgr, dst);
+      uint64_t *db = dst_two ? NULL : net_b(mgr, dst);
+
+      bool changed = false;
+      uint32_t rem = e->width;
+      uint32_t src_bit = 0;
+      uint32_t dst_bit = e->lsb_off;
+      while (rem > 0) {
+         const uint32_t w = dst_bit >> 6;
+         const uint32_t sh = dst_bit & 63u;
+         const uint32_t take = MIN(rem, 64u - sh);
+         const uint64_t mask = (take == 64u ? ~UINT64_C(0)
+                                : ((UINT64_C(1) << take) - 1)) << sh;
+
+         const uint32_t sw = src_bit >> 6;
+         const uint32_t ssh = src_bit & 63u;
+         uint64_t va = sa[sw] >> ssh;
+         if (ssh != 0 && ssh + take > 64u && sw + 1 < src_nw)
+            va |= sa[sw + 1] << (64u - ssh);
+         uint64_t vb = 0;
+         if (!src_two) {
+            vb = sb[sw] >> ssh;
+            if (ssh != 0 && ssh + take > 64u && sw + 1 < src_nw)
+               vb |= sb[sw + 1] << (64u - ssh);
+         }
+         if (dst_two) {
+            va &= ~vb;
+            vb = 0;
+         }
+
+         const uint64_t new_a = (da[w] & ~mask) | ((va << sh) & mask);
+         if (dst_two) {
+            if (new_a != da[w]) {
+               if (check_sens)
+                  svsim_sens_note_word(mgr, dst, w, new_a, 0);
+               da[w] = new_a;
+               changed = true;
+            }
+         }
+         else {
+            const uint64_t new_b = (db[w] & ~mask) | ((vb << sh) & mask);
+            if (new_a != da[w] || new_b != db[w]) {
+               if (check_sens)
+                  svsim_sens_note_word(mgr, dst, w, new_a, new_b);
+               da[w] = new_a;
+               db[w] = new_b;
+               changed = true;
+            }
+         }
+
+         rem -= take;
+         src_bit += take;
+         dst_bit += take;
+      }
+
+      if (changed) {
+         svsim_sync_next(mgr, dst);
+         svsim_mark_ex(mgr, dst, false, false);
+      }
+   }
 }
 
 void x_svsim_glitch(svsim_inst_ctx_t *ctx, uint32_t local)
@@ -2382,30 +2704,6 @@ void rt_svsim_commit(rt_model_t *m, rt_svsim_mgr_t *mgr)
 ////////////////////////////////////////////////////////////////////////////////
 // Ingress
 
-static bool svsim_store_words(uint64_t *dst_a, uint64_t *dst_b,
-                              const uint64_t *src_a, const uint64_t *src_b,
-                              uint32_t nwords, uint32_t width, bool two_state)
-{
-   const uint64_t tm = top_mask(width);
-   bool changed = false;
-   for (uint32_t i = 0; i < nwords; i++) {
-      const uint64_t msk = (i == nwords - 1) ? tm : ~UINT64_C(0);
-      uint64_t a = src_a[i] & msk;
-      uint64_t b = src_b != NULL ? (src_b[i] & msk) : 0;
-      if (two_state) {
-         a &= ~b;   // Unknown bits read as 0
-         b = 0;
-      }
-      if (dst_a[i] != a || dst_b[i] != b) {
-         dst_a[i] = a;
-         if (!two_state)
-            dst_b[i] = b;   // dst_b is the shared zero words otherwise
-         changed = true;
-      }
-   }
-   return changed;
-}
-
 static void svsim_after_ingress(rt_svsim_mgr_t *mgr, bool blocking)
 {
    // A change in the update phase is handled by the slots of this delta
@@ -2432,6 +2730,84 @@ static inline bool svsim_should_defer(const rt_svsim_mgr_t *mgr, uint32_t g,
       && !mgr->in_reset && !mgr->t0_pending && !mgr->nets[g].written;
 }
 
+static bool svsim_slice_differs(rt_svsim_mgr_t *mgr, uint32_t dst,
+                                uint32_t base_bit, const uint64_t *a,
+                                const uint64_t *b, uint32_t width)
+{
+   const bool dst_two = !!(mgr->hot[dst].flags & SVSIM_NET_TWO_STATE);
+   const uint64_t *da = net_a(mgr, dst);
+   const uint64_t *db = dst_two ? NULL : net_b(mgr, dst);
+   for (uint32_t bit = 0; bit < width; bit++) {
+      const uint32_t sb = base_bit + bit;
+      const uint32_t sw = sb >> 6, ssh = sb & 63u;
+      uint64_t av = (a[sw] >> ssh) & 1u;
+      uint64_t bv = b != NULL ? ((b[sw] >> ssh) & 1u) : 0;
+      if (dst_two) {
+         av &= ~bv;
+         bv = 0;
+      }
+      const uint32_t dw = bit >> 6, dsh = bit & 63u;
+      if (((da[dw] >> dsh) & 1u) != av
+          || (!dst_two && ((db[dw] >> dsh) & 1u) != bv))
+         return true;
+   }
+   return false;
+}
+
+static void svsim_defer_slink_edges(rt_svsim_mgr_t *mgr, uint32_t g,
+                                    uint32_t base_bit, const uint64_t *a,
+                                    const uint64_t *b)
+{
+   for (uint32_t i = mgr->slink_dn_lo[g]; i < mgr->slink_dn_lo[g + 1]; i++) {
+      const svsim_slink_t *e = &(mgr->slink_dn[i]);
+      const uint32_t dst = e->target;
+      if (mgr->hot[dst].flags & SVSIM_NET_FORCED)
+         continue;
+      const uint32_t bit = base_bit + e->lsb_off;
+      if (unlikely(mgr->hot[dst].flags & SVSIM_NET_EDGES)) {
+         svsim_net_t *dn = &(mgr->nets[dst]);
+         const bool dst_two = !!(mgr->hot[dst].flags & SVSIM_NET_TWO_STATE);
+         const uint8_t old_v = dn->last_clk;
+         const uint32_t w = bit >> 6, sh = bit & 63u;
+         uint8_t av = (uint8_t)((a[w] >> sh) & 1u);
+         uint8_t bv = b != NULL ? (uint8_t)((b[w] >> sh) & 1u) : 0;
+         if (dst_two) {
+            av &= (uint8_t)~bv;
+            bv = 0;
+         }
+         const uint8_t new_v = (uint8_t)((bv << 1) | av);
+         dn->last_clk = new_v;
+         const bool pos = svsim_is_posedge(old_v, new_v);
+         const bool neg = svsim_is_negedge(old_v, new_v);
+         bool any_checked = false, any_changed = false;
+         for (uint32_t j = dn->eg_lo; j < dn->eg_hi; j++) {
+            const uint32_t group = mgr->net_groups[j];
+            switch (mgr->groups[group].edge) {
+            case SVSIM_EDGE_POS:
+               if (pos)
+                  svsim_trigger(mgr, group);
+               break;
+            case SVSIM_EDGE_NEG:
+               if (neg)
+                  svsim_trigger(mgr, group);
+               break;
+            default:
+               if (!any_checked) {
+                  any_checked = true;
+                  any_changed = svsim_slice_differs(mgr, dst, bit, a, b,
+                                                    e->width);
+               }
+               if (any_changed)
+                  svsim_trigger(mgr, group);
+               break;
+            }
+         }
+      }
+      if (mgr->slink_dn_lo[dst] < mgr->slink_dn_lo[dst + 1])
+         svsim_defer_slink_edges(mgr, dst, bit, a, b);
+   }
+}
+
 __attribute__((noinline))
 static void svsim_defer_ingress(rt_svsim_mgr_t *mgr, uint32_t g,
                                 uint32_t e_lo, uint32_t e_hi,
@@ -2453,8 +2829,14 @@ static void svsim_defer_ingress(rt_svsim_mgr_t *mgr, uint32_t g,
    // (trig_next) even if a second blocking write in this delta restores it.
    if (unlikely(mgr->hot[g].flags & SVSIM_NET_EDGES) && e_lo == 0) {
       const uint8_t old_v = n->last_clk;
-      const uint8_t new_v = (uint8_t)(((b != NULL ? (b[0] & 1) : 0) << 1)
-                                      | (a[0] & 1));
+      const bool two = !!(mgr->hot[g].flags & SVSIM_NET_TWO_STATE);
+      uint8_t av = (uint8_t)(a[0] & 1u);
+      uint8_t bv = b != NULL ? (uint8_t)(b[0] & 1u) : 0;
+      if (two) {
+         av &= (uint8_t)~bv;
+         bv = 0;
+      }
+      const uint8_t new_v = (uint8_t)((bv << 1) | av);
       n->last_clk = new_v;
       const bool pos = svsim_is_posedge(old_v, new_v);
       const bool neg = svsim_is_negedge(old_v, new_v);
@@ -2475,6 +2857,9 @@ static void svsim_defer_ingress(rt_svsim_mgr_t *mgr, uint32_t g,
          }
       }
    }
+   if (unlikely(mgr->hot[g].flags & SVSIM_NET_SLINK) && e_lo == 0
+       && n->nelems == 1 && mgr->slink_dn != NULL)
+      svsim_defer_slink_edges(mgr, g, 0, a, b);
 
    const svsim_defer_in_t d = {
       .net   = g,
@@ -2527,24 +2912,13 @@ void rt_svsim_ingress(rt_svsim_mgr_t *mgr, uint32_t g, const uint64_t *a,
    if (unlikely(svsim_tracing()))
       svsim_trace_net(mgr, blocking ? "ingress (blocking)" : "ingress", g);
 
-   svsim_mark(mgr, g);
+   svsim_mark_ex(mgr, g, true, !changed);
    svsim_after_ingress(mgr, blocking);
 }
 
 static void svsim_read_signal_range(rt_svsim_mgr_t *mgr, uint32_t g,
                                     uint32_t e_lo, uint32_t e_hi,
                                     uint64_t *a, uint64_t *b);
-
-// Bits [lo, lo + count) of a packed plane of nw words, count <= 64
-static inline uint64_t svsim_get_bits(const uint64_t *src, uint32_t nw,
-                                      uint32_t lo, uint32_t count)
-{
-   const uint32_t w = lo / 64, sh = lo & 63;
-   uint64_t v = src[w] >> sh;
-   if (sh != 0 && sh + count > 64 && w + 1 < nw)
-      v |= src[w + 1] << (64 - sh);
-   return count == 64 ? v : v & ((UINT64_C(1) << count) - 1);
-}
 
 // Reads the kernel signal of a net into a/b (nwords * nelems each)
 static void svsim_read_signal(rt_svsim_mgr_t *mgr, uint32_t g,
@@ -2689,7 +3063,7 @@ static void svsim_ingest_elems_apply(rt_svsim_mgr_t *mgr, uint32_t g,
    if (changed && unlikely(svsim_tracing()))
       svsim_trace_net(mgr, "ingress (element)", g);
    if (changed || !n->written) {
-      svsim_mark(mgr, g);
+      svsim_mark_ex(mgr, g, true, !changed);
       svsim_after_ingress(mgr, blocking);
    }
 }
@@ -3222,17 +3596,18 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
    const char *stats = getenv("NVC_SVSIM_RTSTATS");
    if (stats != NULL && *stats != '\0' && *stats != '0' && mgr->finished) {
       const uint64_t total = mgr->n_ff_runs + mgr->n_ff_skips;
-      unsigned npub = 0, nhidden = 0;
+      unsigned npub = 0, nhidden = 0, nwatched = 0;
       for (uint32_t g = 0; g < mgr->nnets; g++) {
          npub += !!(mgr->hot[g].flags & SVSIM_NET_PUB);
          nhidden += mgr->nets[g].sig == NULL
             && (mgr->hot[g].flags & SVSIM_NET_HIDDEN);
+         nwatched += mgr->nets[g].watch != NULL;
       }
       fprintf(stderr, "SVSIM-RT: ff=%u groups=%u samples=%"PRIu64
               " skipped=%"PRIu64" (%.1f%%) group-skips=%"PRIu64
               " visits=%"PRIu64" runs=%"PRIu64" copies=%"PRIu64
-              " quiet=%u%s memrel=%u arm=%s planes=%u ff_words=%u pub=%u"
-              " dead=%u hidden=%u\n",
+              " quiet=%u%s memrel=%u arm=%s planes=%u ff_words=%u"
+              " slink_dn=%u slink_up=%u watched=%u pub=%u dead=%u hidden=%u\n",
               mgr->nff,
               mgr->ngroups, mgr->n_ff_runs, mgr->n_ff_skips,
               total ? 100.0 * mgr->n_ff_skips / total : 0.0,
@@ -3240,7 +3615,8 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
               mgr->n_quiet, mgr->own_groups != NULL && !mgr->edge_fwd
               ? " (off)" : "", mgr->memrel.count,
               mgr->arm_on ? "on" : "off", mgr->b_planes ? 4 : 2,
-              mgr->ff_words, npub, mgr->n_dead, nhidden);
+              mgr->ff_words, mgr->nslink_dn, mgr->nslink_up, nwatched,
+              npub, mgr->n_dead, nhidden);
    }
    const char *senv = getenv("NVC_SVSIM_STATS");
    if (senv != NULL && atoi(senv) > 0 && mgr->finished) {
@@ -3323,6 +3699,10 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
       free(mgr->mems);
       free(mgr->hot);
       free(mgr->nets);
+      free(mgr->slink_dn_lo);
+      free(mgr->slink_dn);
+      free(mgr->slink_up_lo);
+      free(mgr->slink_up);
       free(mgr->fan);
       free(mgr->fanw);
       free(mgr->mtab);
@@ -4083,6 +4463,12 @@ static uint32_t *svsim_levelize(rt_svsim_mgr_t *mgr, const svsim_cref_t *cref,
    return order;
 }
 
+static inline bool svsim_has_slink_up(const rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   return mgr->slink_up != NULL
+      && mgr->slink_up_lo[g] < mgr->slink_up_lo[g + 1u];
+}
+
 // The global nets local net k of an instance names: its own, or for an
 // observer every global net on its kernel signal at its offset
 static void svsim_name_nets(rt_svsim_mgr_t *mgr, const svsim_inst_t *inst,
@@ -4103,6 +4489,59 @@ static void svsim_name_nets(rt_svsim_mgr_t *mgr, const svsim_inst_t *inst,
       if (mgr->nets[e - 1].sig_off == off)
          APUSH(*out, e - 1);
    }
+
+   const svsim_net_desc_t *nd = &(inst->mod->desc.nets[k]);
+   if (out->count > 1 && !(nd->flags & SVSIM_NET_OBS_PORT)) {
+      uint32_t sig_w = 0;
+      if (sig->shared.flags & (SIG_F_PACKED | SIG_F_PACKED4))
+         sig_w = sig->bit_width;
+      else if (sig->nexus.size > 0)
+         sig_w = sig->shared.size / sig->nexus.size;
+      if (sig_w > 0) {
+         bool any = false;
+         for (unsigned i = 0; i < out->count && !any; i++) {
+            const svsim_net_t *n = &(mgr->nets[out->items[i]]);
+            any = (uint64_t)n->width * n->nelems == sig_w;
+         }
+         if (any) {
+            unsigned keep = 0;
+            for (unsigned i = 0; i < out->count; i++) {
+               const svsim_net_t *n = &(mgr->nets[out->items[i]]);
+               if ((uint64_t)n->width * n->nelems == sig_w)
+                  out->items[keep++] = out->items[i];
+            }
+            ATRIM(*out, keep);
+         }
+      }
+   }
+}
+
+static bool svsim_obs_port_bridge(const svsim_inst_t *inst,
+                                  const rt_signal_t *sig, int32_t off)
+{
+   if (inst->sigs == NULL)
+      return false;
+   const svsim_desc_t *d = &(inst->mod->desc);
+   int32_t best_off = -1;
+   bool found = false, pub = false;
+   for (uint32_t k = 0; k < d->hdr->nnets; k++) {
+      const svsim_net_desc_t *nd = &(d->nets[k]);
+      if (!(nd->flags & SVSIM_NET_OBS_PORT)
+          || inst->sigs[k] != &sig->shared)
+         continue;
+      const int32_t k_off = inst->sig_offsets != NULL
+         ? inst->sig_offsets[k] : 0;
+      if (k_off > off)
+         continue;
+      if (!found || k_off > best_off) {
+         found = true;
+         best_off = k_off;
+         pub = !!(nd->flags & SVSIM_NET_PUB);
+      }
+      else if (k_off == best_off)
+         pub |= !!(nd->flags & SVSIM_NET_PUB);
+   }
+   return found && !pub;
 }
 
 // Whether net g is the only global net on its kernel signal
@@ -4113,12 +4552,68 @@ static bool svsim_sole_net(rt_svsim_mgr_t *mgr, uint32_t g)
       && (uintptr_t)hash_get(mgr->sig_map, sig) == g + 1;
 }
 
-// Whether written net g must be kept current in its kernel signal: a
-// kernel process of a body run by svsim reads it (SVSIM_NET_PUB), or one
-// of its ports leads to an instance that svsim does not run or that does
-// not share the net (the port is not collapsed onto the actual, or the
-// instance is not registered).  The descriptors list every port and every
-// whole actual of a child port for this (svsim-lower.c).
+// Reverse slice-link maps built on demand: dn_parent[C] is the unique
+// parent feeding C via slink_dn (or SVSIM_NONE), and rev_up[rev_up_lo[P]..+1]
+// lists every child C feeding P via slink_up.
+static void svsim_build_slink_rev(const rt_svsim_mgr_t *mgr,
+                                  uint32_t **dn_parent_out,
+                                  uint32_t **rev_up_lo_out,
+                                  uint32_t **rev_up_out)
+{
+   const uint32_t nnets = mgr->nnets;
+   uint32_t *dn_parent = NULL;
+   if (mgr->slink_dn != NULL) {
+      dn_parent = xmalloc_array(MAX(nnets, 1u), sizeof(uint32_t));
+      for (uint32_t g = 0; g < nnets; g++)
+         dn_parent[g] = SVSIM_NONE;
+      for (uint32_t p = 0; p < nnets; p++) {
+         for (uint32_t k = mgr->slink_dn_lo[p]; k < mgr->slink_dn_lo[p + 1]; k++)
+            dn_parent[mgr->slink_dn[k].target] = p;
+      }
+   }
+
+   uint32_t *rev_up_lo = NULL, *rev_up = NULL;
+   if (mgr->slink_up != NULL) {
+      rev_up_lo = xcalloc_array(nnets + 1u, sizeof(uint32_t));
+      for (uint32_t c = 0; c < nnets; c++) {
+         for (uint32_t k = mgr->slink_up_lo[c]; k < mgr->slink_up_lo[c + 1]; k++)
+            rev_up_lo[mgr->slink_up[k].target + 1]++;
+      }
+      for (uint32_t g = 0; g < nnets; g++)
+         rev_up_lo[g + 1] += rev_up_lo[g];
+      rev_up = xmalloc_array(MAX(rev_up_lo[nnets], 1u), sizeof(uint32_t));
+      uint32_t *fill LOCAL = xmalloc_array(MAX(nnets, 1u), sizeof(uint32_t));
+      memcpy(fill, rev_up_lo, nnets * sizeof(uint32_t));
+      for (uint32_t c = 0; c < nnets; c++) {
+         for (uint32_t k = mgr->slink_up_lo[c]; k < mgr->slink_up_lo[c + 1]; k++)
+            rev_up[fill[mgr->slink_up[k].target]++] = c;
+      }
+   }
+
+   *dn_parent_out = dn_parent;
+   *rev_up_lo_out = rev_up_lo;
+   *rev_up_out    = rev_up;
+}
+
+static bool svsim_is_gen_scope(const rt_scope_t *s)
+{
+   if (s == NULL || s->kind != SCOPE_INSTANCE || s->where == NULL
+       || tree_kind(s->where) != T_BLOCK || tree_decls(s->where) == 0)
+      return false;
+   tree_t hier = tree_decl(s->where, 0);
+   if (tree_kind(hier) != T_HIER || tree_kind(tree_ref(hier)) != T_VERILOG)
+      return false;
+   vlog_node_t body = tree_vlog(tree_ref(hier));
+   return body != NULL && (vlog_flags(body) & VLOG_F_GEN_BODY);
+}
+
+// Whether written or slice-assembled net g must be kept current in its
+// kernel signal: a kernel process of a body run by svsim reads it
+// (SVSIM_NET_PUB), or one of its ports leads to an instance that svsim
+// does not run or that does not share the net (the port is not collapsed
+// onto the actual, or the instance is not registered).  The descriptors
+// list every port and every whole or slice actual of a child port for this
+// (svsim-lower.c).
 static void svsim_boundary_pub(rt_svsim_mgr_t *mgr)
 {
    const unsigned ninst = mgr->insts.count;
@@ -4141,8 +4636,14 @@ static void svsim_boundary_pub(rt_svsim_mgr_t *mgr)
       if (s == NULL)
          continue;
       rt_scope_t *p = s->parent;
-      while (p != NULL && p->kind != SCOPE_INSTANCE)
-         p = p->parent;
+      while (p != NULL) {
+         if (hash_get(scope_inst, p) != NULL)
+            break;
+         if (p->kind != SCOPE_INSTANCE || svsim_is_gen_scope(p))
+            p = p->parent;
+         else
+            break;
+      }
       void *v = p != NULL ? hash_get(scope_inst, p) : NULL;
       if (v != NULL)
          parent[i] = (uintptr_t)v - 1;
@@ -4176,10 +4677,22 @@ static void svsim_boundary_pub(rt_svsim_mgr_t *mgr)
       }
    }
    free(fill);
-   ACLEAR(tmp);
+
+   uint32_t *dn_parent = NULL, *rev_up_lo = NULL, *rev_up = NULL;
+   if (mgr->slink_dn != NULL || mgr->slink_up != NULL)
+      svsim_build_slink_rev(mgr, &dn_parent, &rev_up_lo, &rev_up);
+   free(dn_parent);
+
+   uint32_t *vstamp = (mgr->slink_dn != NULL || rev_up_lo != NULL)
+      ? xcalloc_array(MAX(nnets, 1u), sizeof(uint32_t)) : NULL;
+   uint32_t stamp = 0;
+   u32_list_t bfs = AINIT;
+   A(name_t) seen_children = AINIT;
 
    for (uint32_t g = 0; g < nnets; g++) {
-      if (!mgr->nets[g].written || (mgr->hot[g].flags & SVSIM_NET_PUB))
+      const bool driven = mgr->nets[g].written
+         || (mgr->nets[g].slink_in & SVSIM_SLINK_IN_UP);
+      if (!driven || (mgr->hot[g].flags & SVSIM_NET_PUB))
          continue;
 
       bool pub = false;
@@ -4201,25 +4714,109 @@ static void svsim_boundary_pub(rt_svsim_mgr_t *mgr)
             bool shared = false;
             for (uint32_t y = lo[g]; y < lo[g + 1] && !shared; y++)
                shared = p != SVSIM_NONE && names[y].inst == p;
+            if (!shared && p != SVSIM_NONE && mgr->slink_up != NULL
+                && mgr->nets[g].sig != NULL) {
+               const rt_signal_t *gsig = mgr->nets[g].sig;
+               const int32_t goff = mgr->nets[g].sig_off;
+               uint32_t cur = g;
+               while (!shared && mgr->slink_up_lo[cur] < mgr->slink_up_lo[cur + 1]) {
+                  cur = mgr->slink_up[mgr->slink_up_lo[cur]].target;
+                  for (uint32_t y = lo[cur]; y < lo[cur + 1] && !shared; y++)
+                     shared = names[y].inst == p;
+                  uint32_t anc = p;
+                  while (!shared && anc != SVSIM_NONE
+                         && svsim_obs_port_bridge(&(mgr->insts.items[anc]),
+                                                  gsig, goff)) {
+                     anc = parent[anc];
+                     for (uint32_t y = lo[cur]; y < lo[cur + 1] && !shared; y++)
+                        shared = anc != SVSIM_NONE && names[y].inst == anc;
+                  }
+               }
+            }
             // A port of an instance svsim runs below a parent svsim runs
             // that has a kernel signal of its own: the port is not
             // connected, or the parent connects it through an expression,
             // whose kernel process waits on the signal and so makes it
             // observed (svsim_attach_kernel).  A port on a slice of a
-            // wider net shares the signal with another net and is kept
-            // current for it.
+            // wider net without an enclosing slink_up parent shares the
+            // signal with another net and is kept current for it.
             pub = !shared && (p == SVSIM_NONE || !svsim_sole_net(mgr, g));
          }
 
          if (!pub && nd->nchild > 0) {
+            uint32_t start_g = g;
+            if ((nd->flags & SVSIM_NET_OBS_PORT) && mgr->slink_up != NULL
+                && mgr->nets[g].sig != NULL && svsim_has_slink_up(mgr, g)) {
+               uint32_t top = g;
+               while (mgr->slink_up_lo[top] < mgr->slink_up_lo[top + 1])
+                  top = mgr->slink_up[mgr->slink_up_lo[top]].target;
+               const rt_signal_t *gsig = mgr->nets[g].sig;
+               const int32_t goff = mgr->nets[g].sig_off;
+               uint32_t anc = names[x].inst;
+               bool linked_to_anc = false;
+               while (anc != SVSIM_NONE
+                      && svsim_obs_port_bridge(&(mgr->insts.items[anc]),
+                                               gsig, goff)) {
+                  anc = parent[anc];
+                  for (uint32_t y = lo[top];
+                       y < lo[top + 1] && !linked_to_anc; y++)
+                     linked_to_anc = anc != SVSIM_NONE && names[y].inst == anc;
+                  if (linked_to_anc)
+                     break;
+               }
+               if (linked_to_anc)
+                  start_g = top;
+            }
+
             uint32_t nchild = 0;
-            for (uint32_t y = lo[g]; y < lo[g + 1]; y++) {
-               const svsim_inst_t *ci = &(mgr->insts.items[names[y].inst]);
-               const svsim_net_desc_t *cd =
-                  &(ci->mod->desc.nets[names[y].local]);
-               if ((cd->flags & (SVSIM_NET_PORT | SVSIM_NET_OBS_PORT))
-                   && parent[names[y].inst] == names[x].inst)
-                  nchild++;
+            ATRIM(bfs, 0);
+            ATRIM(seen_children, 0);
+            if (vstamp != NULL) {
+               if (++stamp == 0) {
+                  memset(vstamp, 0, MAX(nnets, 1u) * sizeof(uint32_t));
+                  stamp = 1;
+               }
+               vstamp[start_g] = stamp;
+            }
+            APUSH(bfs, start_g);
+
+            for (unsigned bi = 0; bi < bfs.count; bi++) {
+               const uint32_t cg = bfs.items[bi];
+               for (uint32_t y = lo[cg]; y < lo[cg + 1]; y++) {
+                  const svsim_inst_t *ci = &(mgr->insts.items[names[y].inst]);
+                  const svsim_net_desc_t *cd =
+                     &(ci->mod->desc.nets[names[y].local]);
+                  if ((cd->flags & (SVSIM_NET_PORT | SVSIM_NET_OBS_PORT))
+                      && parent[names[y].inst] == names[x].inst) {
+                     bool dup = false;
+                     for (unsigned si = 0; si < seen_children.count && !dup; si++)
+                        dup = seen_children.items[si].inst == names[y].inst
+                           && seen_children.items[si].local == names[y].local;
+                     if (!dup) {
+                        APUSH(seen_children, names[y]);
+                        nchild++;
+                     }
+                  }
+               }
+               if (mgr->slink_dn != NULL) {
+                  for (uint32_t k = mgr->slink_dn_lo[cg];
+                       k < mgr->slink_dn_lo[cg + 1]; k++) {
+                     const uint32_t tgt = mgr->slink_dn[k].target;
+                     if (vstamp[tgt] != stamp) {
+                        vstamp[tgt] = stamp;
+                        APUSH(bfs, tgt);
+                     }
+                  }
+               }
+               if (rev_up_lo != NULL) {
+                  for (uint32_t k = rev_up_lo[cg]; k < rev_up_lo[cg + 1]; k++) {
+                     const uint32_t src = rev_up[k];
+                     if (vstamp[src] != stamp) {
+                        vstamp[src] = stamp;
+                        APUSH(bfs, src);
+                     }
+                  }
+               }
             }
             pub = nchild < nd->nchild;
          }
@@ -4229,6 +4826,12 @@ static void svsim_boundary_pub(rt_svsim_mgr_t *mgr)
          mgr->hot[g].flags |= SVSIM_NET_PUB;
    }
 
+   ACLEAR(seen_children);
+   ACLEAR(bfs);
+   free(vstamp);
+   free(rev_up_lo);
+   free(rev_up);
+   ACLEAR(tmp);
    free(lo);
    free(names);
    free(parent);
@@ -4399,12 +5002,17 @@ static void svsim_zero_b(rt_svsim_mgr_t *mgr, size_t words)
 }
 
 // Marks every net that feeds a flip-flop's sampled inputs, directly or
-// through combinational cones (including copies): pure clock inputs and
-// combinational-only inputs do not carry SVSIM_NET_FF_IN and need no deferral.
+// through combinational cones (including copies and slice-links): pure
+// clock inputs and combinational-only inputs do not carry SVSIM_NET_FF_IN
+// and need no deferral.
 static void svsim_mark_ff_inputs(rt_svsim_mgr_t *mgr)
 {
    if (mgr->nff == 0)
       return;
+
+   uint32_t *dn_parent = NULL, *rev_up_lo = NULL, *rev_up = NULL;
+   if (mgr->slink_dn != NULL || mgr->slink_up != NULL)
+      svsim_build_slink_rev(mgr, &dn_parent, &rev_up_lo, &rev_up);
 
    u32_list_t work = AINIT;
    for (uint32_t id = mgr->ncomb; id < mgr->ncones; id++) {
@@ -4435,8 +5043,438 @@ static void svsim_mark_ff_inputs(rt_svsim_mgr_t *mgr)
             }
          }
       }
+      if (dn_parent != NULL && (mgr->nets[g].slink_in & SVSIM_SLINK_IN_DN)) {
+         const uint32_t pg = dn_parent[g];
+         if (pg != SVSIM_NONE && !(mgr->hot[pg].flags & SVSIM_NET_FF_IN)) {
+            mgr->hot[pg].flags |= SVSIM_NET_FF_IN;
+            APUSH(work, pg);
+         }
+      }
+      if (rev_up_lo != NULL && (mgr->nets[g].slink_in & SVSIM_SLINK_IN_UP)) {
+         for (uint32_t k = rev_up_lo[g]; k < rev_up_lo[g + 1]; k++) {
+            const uint32_t cg = rev_up[k];
+            if (!(mgr->hot[cg].flags & SVSIM_NET_FF_IN)) {
+               mgr->hot[cg].flags |= SVSIM_NET_FF_IN;
+               APUSH(work, cg);
+            }
+         }
+      }
    }
    ACLEAR(work);
+   free(dn_parent);
+   free(rev_up_lo);
+   free(rev_up);
+}
+
+typedef struct {
+   uint32_t g;
+   uint32_t off;
+   uint32_t width;
+   uint32_t end;
+   int      parent;
+   int      up_parent;
+   bool     written;
+   bool     kdrv;
+   bool     blocked;
+   bool     can_up;
+} slink_cand_t;
+
+typedef struct {
+   uint32_t width;
+   uint32_t off;
+   uint32_t idx;
+} slink_ord_t;
+
+static int slink_cand_cmp_pos(const void *pa, const void *pb)
+{
+   const slink_cand_t *a = pa, *b = pb;
+   if (a->off != b->off)
+      return a->off < b->off ? -1 : 1;
+   if (a->width != b->width)
+      return a->width > b->width ? -1 : 1;
+   return a->g < b->g ? -1 : (a->g > b->g ? 1 : 0);
+}
+
+static int slink_ord_cmp_w(const void *pa, const void *pb)
+{
+   const slink_ord_t *a = pa, *b = pb;
+   if (a->width != b->width)
+      return a->width < b->width ? -1 : 1;
+   if (a->off != b->off)
+      return a->off < b->off ? -1 : 1;
+   return a->idx < b->idx ? -1 : (a->idx > b->idx ? 1 : 0);
+}
+
+// Bridges scalar sub-slice global nets sharing the same kernel rt_signal_t*
+// directly inside svsim (slink_dn: P -> C, slink_up: C -> P), keeping exact
+// kernel net resolution wherever two writers or a writer and kernel driver
+// overlap.
+static void svsim_build_slinks(rt_svsim_mgr_t *mgr)
+{
+   const uint32_t nnets = mgr->nnets;
+   if (nnets < 2 || mgr->sig_map == NULL)
+      return;
+
+   typedef struct { uint32_t src, dst, lsb_off, width; } spair_t;
+   typedef struct { uint32_t lo, hi; } range_t;
+
+   A(spair_t) dn_pairs = AINIT, up_pairs = AINIT;
+   A(slink_cand_t) cands = AINIT;
+   A(slink_ord_t) ord = AINIT;
+   A(range_t) mems = AINIT, cfl = AINIT;
+
+   for (uint32_t head = 0; head < nnets; head++) {
+      rt_signal_t *sig = mgr->nets[head].sig;
+      if (sig == NULL
+          || (uintptr_t)hash_get(mgr->sig_map, sig) != head + 1u)
+         continue;
+      if (sig->shared.flags & SIG_F_ISLAND)
+         continue;
+
+      const bool packed = !!(sig->shared.flags & SIG_F_PACKED);
+      if (sig->n_nexus > 0 && packed) {
+         if ((sig->nexus.flags & (NET_F_FORCED | NET_F_INOUT))
+             || (sig->resolution != NULL
+                 && !(sig->nexus.flags & NET_F_R_IDENT)))
+            continue;
+      }
+
+      ATRIM(cands, 0);
+      ATRIM(mems, 0);
+      FOR_SIG_NETS(mgr, sig, g) {
+         const svsim_net_t *n = &(mgr->nets[g]);
+         if (n->nelems > 1) {
+            if (n->sig_off >= 0 && n->width > 0) {
+               const range_t mr = {
+                  (uint32_t)n->sig_off,
+                  (uint32_t)n->sig_off + n->width * n->nelems,
+               };
+               APUSH(mems, mr);
+            }
+            continue;
+         }
+         if (n->width == 0 || n->sig_off < 0)
+            continue;
+         const slink_cand_t item = {
+            .g         = g,
+            .off       = (uint32_t)n->sig_off,
+            .width     = n->width,
+            .end       = (uint32_t)n->sig_off + n->width,
+            .parent    = -1,
+            .up_parent = -1,
+            .written   = n->written != 0,
+            .blocked   = !!(mgr->hot[g].flags & SVSIM_NET_FORCED),
+         };
+         APUSH(cands, item);
+      }
+
+      const uint32_t cnt = cands.count;
+      if (cnt < 2)
+         continue;
+
+      qsort(cands.items, cnt, sizeof(slink_cand_t), slink_cand_cmp_pos);
+
+      ATRIM(cfl, 0);
+      for (uint32_t i = 0; i < cnt; i++) {
+         slink_cand_t *ci = &(cands.items[i]);
+         for (unsigned mi = 0; mi < mems.count; mi++) {
+            if (mems.items[mi].lo < ci->end && ci->off < mems.items[mi].hi) {
+               ci->blocked = true;
+               ci->kdrv = true;
+            }
+         }
+         if (packed && (sig->shared.flags & SIG_F_PACKED_DRIVEN))
+            ci->kdrv = true;
+         if (sig->n_nexus > 0) {
+            if (packed) {
+               if (sig->nexus.n_sources > 0)
+                  ci->kdrv = true;
+            }
+            else {
+               const rt_nexus_t *nx = &(sig->nexus);
+               for (uint32_t ni = 0; ni < sig->n_nexus && nx != NULL;
+                    ni++, nx = nx->chain) {
+                  const uint32_t nsz = nx->size > 0 ? nx->size : 1u;
+                  const uint32_t nlo = (uint32_t)(nx->offset / nsz);
+                  const uint32_t nhi = nlo + nx->width;
+                  if (nlo < ci->end && ci->off < nhi) {
+                     if ((nx->flags & (NET_F_FORCED | NET_F_INOUT))
+                         || (sig->resolution != NULL
+                             && !(nx->flags & NET_F_R_IDENT)))
+                        ci->blocked = true;
+                     if (nx->n_sources > 0)
+                        ci->kdrv = true;
+                  }
+               }
+            }
+         }
+         if (ci->blocked || (ci->written && ci->kdrv))
+            APUSH(cfl, ((range_t){ ci->off, ci->end }));
+      }
+
+      // Two overlapping svsim writers require kernel net resolution
+      for (uint32_t i = 0; i < cnt; i++) {
+         if (!cands.items[i].written)
+            continue;
+         for (uint32_t j = i + 1; j < cnt
+              && cands.items[j].off < cands.items[i].end; j++) {
+            if (!cands.items[j].written)
+               continue;
+            const uint32_t lo = MAX(cands.items[i].off, cands.items[j].off);
+            const uint32_t hi = MIN(cands.items[i].end, cands.items[j].end);
+            if (lo < hi)
+               APUSH(cfl, ((range_t){ lo, hi }));
+         }
+      }
+
+      for (unsigned ci = 0; ci < cfl.count; ci++) {
+         const range_t r = cfl.items[ci];
+         for (uint32_t k = 0; k < cnt && cands.items[k].off < r.hi; k++) {
+            if (cands.items[k].end > r.lo)
+               cands.items[k].blocked = true;
+         }
+      }
+
+      // Narrowest enclosing unblocked parent per candidate (always at p < i
+      // because cands is sorted by off ASC, width DESC)
+      for (uint32_t i = 0; i < cnt; i++) {
+         slink_cand_t *ci = &(cands.items[i]);
+         ci->can_up = !ci->blocked && ci->written;
+         if (ci->blocked)
+            continue;
+         uint32_t best_w = UINT32_MAX;
+         bool best_wr = false;
+         for (uint32_t p = i; p-- > 0; ) {
+            const slink_cand_t *cp = &(cands.items[p]);
+            if (cp->blocked || cp->end < ci->end || cp->width <= ci->width)
+               continue;
+            if (cp->width < best_w
+                || (cp->width == best_w && cp->written && !best_wr)) {
+               best_w = cp->width;
+               best_wr = cp->written;
+               ci->parent = (int)p;
+            }
+         }
+         ci->up_parent = ci->parent;
+      }
+
+      ATRIM(ord, 0);
+      for (uint32_t i = 0; i < cnt; i++) {
+         const slink_ord_t o = { cands.items[i].width, cands.items[i].off, i };
+         APUSH(ord, o);
+      }
+      qsort(ord.items, cnt, sizeof(slink_ord_t), slink_ord_cmp_w);
+
+      // Bottom-up (width ASC): build slink_up for parents 100% covered by
+      // disjoint svsim writers with zero kernel drivers; uncovered parents
+      // pass their can_up children upward to their enclosing ancestor.
+      for (uint32_t oi = 0; oi < cnt; oi++) {
+         const uint32_t p = ord.items[oi].idx;
+         slink_cand_t *cp = &(cands.items[p]);
+         if (cp->written)
+            continue;
+         if (!cp->blocked && !cp->kdrv) {
+            uint32_t cur = cp->off;
+            bool ok = true;
+            for (uint32_t c = p + 1; c < cnt && cands.items[c].off < cp->end; c++) {
+               const slink_cand_t *cc = &(cands.items[c]);
+               if (cc->up_parent != (int)p || !cc->can_up)
+                  continue;
+               if (cc->off != cur) {
+                  ok = false;
+                  break;
+               }
+               cur = cc->end;
+            }
+            if (ok && cur == cp->end) {
+               cp->can_up = true;
+               mgr->nets[cp->g].slink_in |=
+                  SVSIM_SLINK_IN_UP | SVSIM_SLINK_COVERED | SVSIM_SLINK_SVSRC;
+               mgr->hot[cp->g].flags |= SVSIM_NET_SLINK;
+               for (uint32_t c = p + 1; c < cnt && cands.items[c].off < cp->end; c++) {
+                  const slink_cand_t *cc = &(cands.items[c]);
+                  if (cc->up_parent != (int)p || !cc->can_up)
+                     continue;
+                  const uint32_t msb_rel = cc->off - cp->off;
+                  const uint32_t lsb_rel = cp->width - (msb_rel + cc->width);
+                  const spair_t e = { cc->g, cp->g, lsb_rel, cc->width };
+                  APUSH(up_pairs, e);
+                  mgr->hot[cc->g].flags |= SVSIM_NET_SLINK;
+               }
+               continue;
+            }
+         }
+         for (uint32_t c = p + 1; c < cnt && cands.items[c].off < cp->end; c++) {
+            if (cands.items[c].up_parent == (int)p)
+               cands.items[c].up_parent = cp->up_parent;
+         }
+      }
+
+      // slink_dn: narrowest parent -> non-driven enclosed child
+      for (uint32_t c = 0; c < cnt; c++) {
+         const slink_cand_t *cc = &(cands.items[c]);
+         if (cc->blocked || cc->written
+             || (mgr->nets[cc->g].slink_in & SVSIM_SLINK_IN_UP)
+             || cc->parent < 0)
+            continue;
+         const slink_cand_t *cp = &(cands.items[cc->parent]);
+         const uint32_t msb_rel = cc->off - cp->off;
+         const uint32_t lsb_rel = cp->width - (msb_rel + cc->width);
+         const spair_t e = { cp->g, cc->g, lsb_rel, cc->width };
+         APUSH(dn_pairs, e);
+         mgr->nets[cc->g].slink_in |= SVSIM_SLINK_IN_DN;
+         mgr->hot[cp->g].flags |= SVSIM_NET_SLINK;
+         mgr->hot[cc->g].flags |= SVSIM_NET_SLINK;
+      }
+
+      // Propagate svsim-source ownership top-down along slink_dn (width DESC)
+      for (uint32_t i = 0; i < cnt; i++) {
+         if (cands.items[i].written)
+            mgr->nets[cands.items[i].g].slink_in |= SVSIM_SLINK_SVSRC;
+      }
+      for (uint32_t oi = cnt; oi-- > 0; ) {
+         const slink_cand_t *cc = &(cands.items[ord.items[oi].idx]);
+         if ((mgr->nets[cc->g].slink_in & SVSIM_SLINK_IN_DN) && cc->parent >= 0
+             && (mgr->nets[cands.items[cc->parent].g].slink_in
+                 & SVSIM_SLINK_SVSRC))
+            mgr->nets[cc->g].slink_in |= SVSIM_SLINK_SVSRC;
+      }
+
+      // Propagate SVSIM_NET_INPUT bottom-up to non-svsim-driven roots (width ASC)
+      for (uint32_t oi = 0; oi < cnt; oi++) {
+         const slink_cand_t *cc = &(cands.items[ord.items[oi].idx]);
+         if (!(mgr->nets[cc->g].slink_in & SVSIM_SLINK_IN_DN) || cc->parent < 0)
+            continue;
+         const uint32_t gp = cands.items[cc->parent].g;
+         if ((mgr->hot[cc->g].flags & SVSIM_NET_INPUT)
+             && !mgr->nets[gp].written
+             && !(mgr->nets[gp].slink_in & SVSIM_SLINK_IN_UP))
+            mgr->hot[gp].flags |= SVSIM_NET_INPUT;
+      }
+   }
+
+   ACLEAR(cfl);
+   ACLEAR(mems);
+   ACLEAR(ord);
+   ACLEAR(cands);
+
+   if (dn_pairs.count > 0) {
+      mgr->nslink_dn = dn_pairs.count;
+      mgr->slink_dn_lo = xcalloc_array(nnets + 1u, sizeof(uint32_t));
+      for (unsigned i = 0; i < dn_pairs.count; i++)
+         mgr->slink_dn_lo[dn_pairs.items[i].src + 1u]++;
+      for (uint32_t g = 0; g < nnets; g++)
+         mgr->slink_dn_lo[g + 1u] += mgr->slink_dn_lo[g];
+      mgr->slink_dn = xmalloc_array(dn_pairs.count, sizeof(svsim_slink_t));
+      uint32_t *fill LOCAL = xmalloc_array(nnets, sizeof(uint32_t));
+      memcpy(fill, mgr->slink_dn_lo, nnets * sizeof(uint32_t));
+      for (unsigned i = 0; i < dn_pairs.count; i++) {
+         const spair_t p = dn_pairs.items[i];
+         mgr->slink_dn[fill[p.src]++] = (svsim_slink_t){
+            .target  = p.dst,
+            .lsb_off = p.lsb_off,
+            .width   = p.width,
+         };
+      }
+   }
+
+   if (up_pairs.count > 0) {
+      mgr->nslink_up = up_pairs.count;
+      mgr->slink_up_lo = xcalloc_array(nnets + 1u, sizeof(uint32_t));
+      for (unsigned i = 0; i < up_pairs.count; i++)
+         mgr->slink_up_lo[up_pairs.items[i].src + 1u]++;
+      for (uint32_t g = 0; g < nnets; g++)
+         mgr->slink_up_lo[g + 1u] += mgr->slink_up_lo[g];
+      mgr->slink_up = xmalloc_array(up_pairs.count, sizeof(svsim_slink_t));
+      uint32_t *fill LOCAL = xmalloc_array(nnets, sizeof(uint32_t));
+      memcpy(fill, mgr->slink_up_lo, nnets * sizeof(uint32_t));
+      for (unsigned i = 0; i < up_pairs.count; i++) {
+         const spair_t p = up_pairs.items[i];
+         mgr->slink_up[fill[p.src]++] = (svsim_slink_t){
+            .target  = p.dst,
+            .lsb_off = p.lsb_off,
+            .width   = p.width,
+         };
+      }
+   }
+
+   ACLEAR(dn_pairs);
+   ACLEAR(up_pairs);
+}
+
+// Augmented per-net reader cones for levelization, adding transitive slink
+// paths whose [sig_off, sig_off + width) intervals actually overlap the source
+// net so disjoint sub-slices sharing a parent bus do not create false cycles.
+static void svsim_build_aug_readers(const rt_svsim_mgr_t *mgr, uint32_t ncomb,
+                                    const uint32_t *rd_lo,
+                                    const uint32_t *rd_cones,
+                                    uint32_t **aug_lo_out,
+                                    uint32_t **aug_cones_out)
+{
+   const uint32_t nnets = mgr->nnets;
+   uint32_t *aug_lo = xcalloc_array(nnets + 1u, sizeof(uint32_t));
+   u32_list_t out = AINIT, q = AINIT;
+   uint32_t *nstamp LOCAL = xmalloc_array(MAX(nnets, 1u), sizeof(uint32_t));
+   uint32_t *cstamp LOCAL = xmalloc_array(MAX(ncomb, 1u), sizeof(uint32_t));
+   for (uint32_t g = 0; g < nnets; g++)
+      nstamp[g] = UINT32_MAX;
+   for (uint32_t c = 0; c < ncomb; c++)
+      cstamp[c] = UINT32_MAX;
+
+   for (uint32_t g = 0; g < nnets; g++) {
+      aug_lo[g] = out.count;
+      if (!(mgr->hot[g].flags & SVSIM_NET_SLINK)) {
+         for (uint32_t k = rd_lo[g]; k < rd_lo[g + 1u]; k++)
+            APUSH(out, rd_cones[k]);
+         continue;
+      }
+
+      const int32_t g_lo = mgr->nets[g].sig_off;
+      const int32_t g_hi = g_lo + (int32_t)mgr->nets[g].width;
+      ATRIM(q, 0);
+      nstamp[g] = g;
+      APUSH(q, g);
+
+      for (unsigned qi = 0; qi < q.count; qi++) {
+         const uint32_t u = q.items[qi];
+         for (uint32_t k = rd_lo[u]; k < rd_lo[u + 1u]; k++) {
+            const uint32_t c = rd_cones[k];
+            if (cstamp[c] != g) {
+               cstamp[c] = g;
+               APUSH(out, c);
+            }
+         }
+         if (mgr->slink_up != NULL) {
+            for (uint32_t k = mgr->slink_up_lo[u];
+                 k < mgr->slink_up_lo[u + 1u]; k++) {
+               const uint32_t t = mgr->slink_up[k].target;
+               const int32_t t_lo = mgr->nets[t].sig_off;
+               const int32_t t_hi = t_lo + (int32_t)mgr->nets[t].width;
+               if (nstamp[t] != g && t_lo < g_hi && g_lo < t_hi) {
+                  nstamp[t] = g;
+                  APUSH(q, t);
+               }
+            }
+         }
+         if (mgr->slink_dn != NULL) {
+            for (uint32_t k = mgr->slink_dn_lo[u];
+                 k < mgr->slink_dn_lo[u + 1u]; k++) {
+               const uint32_t t = mgr->slink_dn[k].target;
+               const int32_t t_lo = mgr->nets[t].sig_off;
+               const int32_t t_hi = t_lo + (int32_t)mgr->nets[t].width;
+               if (nstamp[t] != g && t_lo < g_hi && g_lo < t_hi) {
+                  nstamp[t] = g;
+                  APUSH(q, t);
+               }
+            }
+         }
+      }
+   }
+   aug_lo[nnets] = out.count;
+
+   ACLEAR(q);
+   *aug_lo_out = aug_lo;
+   *aug_cones_out = out.items;   // Ownership moves
 }
 
 static void svsim_finish(rt_svsim_mgr_t *mgr)
@@ -4610,9 +5648,20 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
       rd_lo[nnets] = out;
    }
 
+   svsim_build_slinks(mgr);
+
+   uint32_t *aug_rd_lo = NULL, *aug_rd_cones = NULL;
+   if (mgr->slink_dn != NULL || mgr->slink_up != NULL)
+      svsim_build_aug_readers(mgr, ncomb, rd_lo, rd_cones,
+                              &aug_rd_lo, &aug_rd_cones);
+
    uint8_t *cyc LOCAL = xcalloc_array(MAX(ncomb, 1), sizeof(uint8_t));
-   uint32_t *order = svsim_levelize(mgr, cref, ncomb, wr_lo, wr_list,
-                                    rd_lo, rd_cones, cyc);
+   uint32_t *order = svsim_levelize(
+      mgr, cref, ncomb, wr_lo, wr_list,
+      aug_rd_lo != NULL ? aug_rd_lo : rd_lo,
+      aug_rd_cones != NULL ? aug_rd_cones : rd_cones, cyc);
+   free(aug_rd_lo);
+   free(aug_rd_cones);
    uint32_t *rank = xmalloc_array(MAX(ncomb, 1), sizeof(uint32_t));
    for (uint32_t i = 0; i < ncomb; i++)
       rank[order[i]] = i;
@@ -4763,11 +5812,87 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
    // assignment drives (as x_put_driver records it) and kernel nets that
    // have one; not a variable a process writes at time zero
    for (uint32_t g = 0; g < nnets; g++) {
+      if (mgr->nets[g].slink_in & (SVSIM_SLINK_IN_DN | SVSIM_SLINK_IN_UP))
+         continue;
       const uint32_t w = mgr->net_writer[g];
       const rt_signal_t *sig = mgr->nets[g].sig;
       if (w != SVSIM_NONE ? svsim_cone_latency(mgr->disp[w].kind) == 0
           : (sig != NULL && (sig->shared.flags & SIG_F_INIT_EVENT)))
          mgr->hot[g].flags |= SVSIM_NET_INITEV;
+   }
+   if (mgr->slink_up != NULL) {
+      bool again = true;
+      while (again) {
+         again = false;
+         for (uint32_t g = 0; g < nnets; g++) {
+            const bool g_init = (mgr->hot[g].flags & SVSIM_NET_INITEV)
+               && (mgr->net_writer[g] != SVSIM_NONE
+                   || !(mgr->hot[g].flags & SVSIM_NET_FFW));
+            const bool g_glitch = !!(mgr->hot[g].flags & SVSIM_NET_GLITCH);
+            if (!g_init && !g_glitch)
+               continue;
+            for (uint32_t k = mgr->slink_up_lo[g];
+                 k < mgr->slink_up_lo[g + 1u]; k++) {
+               const uint32_t dst = mgr->slink_up[k].target;
+               if (g_init && !(mgr->hot[dst].flags & SVSIM_NET_INITEV)) {
+                  mgr->hot[dst].flags |= SVSIM_NET_INITEV;
+                  again = true;
+               }
+               if (g_glitch && !(mgr->hot[dst].flags & SVSIM_NET_GLITCH)) {
+                  mgr->hot[dst].flags |= SVSIM_NET_GLITCH;
+                  again = true;
+               }
+            }
+         }
+      }
+   }
+   if (mgr->slink_dn != NULL) {
+      bool again = true;
+      while (again) {
+         again = false;
+         for (uint32_t g = 0; g < nnets; g++) {
+            if (!(mgr->hot[g].flags & SVSIM_NET_INITEV))
+               continue;
+            if (mgr->net_writer[g] == SVSIM_NONE
+                && !(mgr->nets[g].slink_in & SVSIM_SLINK_IN_UP)
+                && (mgr->hot[g].flags & SVSIM_NET_FFW))
+               continue;
+            const bool parent_up =
+               !!(mgr->nets[g].slink_in & SVSIM_SLINK_IN_UP);
+            for (uint32_t k = mgr->slink_dn_lo[g];
+                 k < mgr->slink_dn_lo[g + 1u]; k++) {
+               const uint32_t dst = mgr->slink_dn[k].target;
+               if (mgr->hot[dst].flags & SVSIM_NET_INITEV)
+                  continue;
+               bool take = true;
+               if (parent_up && mgr->nets[dst].sig != NULL) {
+                  take = false;
+                  const int32_t d_lo = mgr->nets[dst].sig_off;
+                  const int32_t d_hi = d_lo + (int32_t)mgr->nets[dst].width;
+                  FOR_SIG_NETS(mgr, mgr->nets[dst].sig, o) {
+                     const svsim_net_t *on = &(mgr->nets[o]);
+                     if (!on->written || on->nelems != 1
+                         || !(mgr->hot[o].flags & SVSIM_NET_SLINK)
+                         || !(mgr->hot[o].flags & SVSIM_NET_INITEV))
+                        continue;
+                     if (mgr->net_writer[o] == SVSIM_NONE
+                         && (mgr->hot[o].flags & SVSIM_NET_FFW))
+                        continue;
+                     const int32_t o_lo = on->sig_off;
+                     const int32_t o_hi = o_lo + (int32_t)on->width;
+                     if (o_lo < d_hi && d_lo < o_hi) {
+                        take = true;
+                        break;
+                     }
+                  }
+               }
+               if (take) {
+                  mgr->hot[dst].flags |= SVSIM_NET_INITEV;
+                  again = true;
+               }
+            }
+         }
+      }
    }
 
    // Nets an always_comb cone reads and writes (svsim_self_same), or
@@ -5150,22 +6275,49 @@ static void svsim_attach_kernel(rt_svsim_mgr_t *mgr)
    rt_model_t *m = mgr->model;
    for (uint32_t g = 0; g < mgr->nnets; g++) {
       svsim_net_t *n = &(mgr->nets[g]);
+      if (mgr->hot[g].flags & SVSIM_NET_SLINK)
+         svsim_need_marks(mgr, g);
       if (n->sig == NULL)
          continue;
-      if (n->written) {
+      const bool driven = n->written || (n->slink_in & SVSIM_SLINK_IN_UP);
+      if (driven) {
          // Storage owned by svsim: external accesses go through island.c
          n->sig->shared.flags |= SIG_F_ISLAND | SIG_F_SVSIM;
-         if (svsim_kernel_observed(n->sig)) {
+         if (!svsim_has_slink_up(mgr, g) && svsim_kernel_observed(n->sig)) {
             mgr->hot[g].flags |= SVSIM_NET_PUB | SVSIM_NET_KOBS;
             svsim_need_marks(mgr, g);
          }
       }
 
-      // A net a cone writes changes only through svsim and the external
-      // write hooks: its publications need not come back as ingress
+      // A net a cone or slink drives changes only through svsim and the
+      // external write hooks: its publications need not come back as ingress.
+      // When a non-linked net watches sig, any unlinked svsim writer/hub
+      // overlapping it must keep sig current so the watch sees its updates.
       if ((mgr->hot[g].flags & SVSIM_NET_INPUT) && !n->written
-          && m != NULL)
+          && !(n->slink_in & (SVSIM_SLINK_IN_DN | SVSIM_SLINK_IN_UP))
+          && m != NULL) {
          svsim_watch_input(m, mgr, g);
+         if (n->nelems == 1 && (mgr->slink_dn != NULL || mgr->slink_up != NULL)) {
+            const int32_t g_lo = n->sig_off;
+            const int32_t g_hi = n->sig_off + (int32_t)n->width;
+            FOR_SIG_NETS(mgr, n->sig, o) {
+               if (o == g)
+                  continue;
+               const svsim_net_t *on = &(mgr->nets[o]);
+               const bool o_drv = on->written
+                  || (on->slink_in & SVSIM_SLINK_IN_UP);
+               if (!o_drv || svsim_has_slink_up(mgr, o)
+                   || (mgr->hot[o].flags & SVSIM_NET_PUB))
+                  continue;
+               const int32_t o_lo = on->sig_off;
+               const int32_t o_hi = on->sig_off + (int32_t)(on->width * on->nelems);
+               if (o_lo < g_hi && g_lo < o_hi) {
+                  mgr->hot[o].flags |= SVSIM_NET_PUB;
+                  svsim_need_marks(mgr, o);
+               }
+            }
+         }
+      }
    }
 }
 
@@ -5274,18 +6426,20 @@ static void svsim_find_dead(rt_svsim_mgr_t *mgr)
    }
    free(wfill);
 
+   uint32_t *dn_parent = NULL, *rev_up_lo = NULL, *rev_up = NULL;
+   if (mgr->slink_dn != NULL || mgr->slink_up != NULL)
+      svsim_build_slink_rev(mgr, &dn_parent, &rev_up_lo, &rev_up);
+
    uint8_t *nlive = xcalloc_array(MAX(nnets, 1), sizeof(uint8_t));
    uint8_t *clive = xcalloc_array(MAX(ncones, 1), sizeof(uint8_t));
    u32_list_t work = AINIT;   // Live cones whose reads are not visited
+   u32_list_t nwork = AINIT;  // Live nets whose writers / slink producers are not visited
 
-#define MAKE_LIVE(g) do {                                       \
-      nlive[(g)] = 1;                                           \
-      for (uint32_t _i = wlo[(g)]; _i < wlo[(g) + 1]; _i++) {   \
-         if (!clive[wcone[_i]]) {                               \
-            clive[wcone[_i]] = 1;                               \
-            APUSH(work, wcone[_i]);                             \
-         }                                                      \
-      }                                                         \
+#define MAKE_LIVE(g_) do {            \
+      if (!nlive[(g_)]) {             \
+         nlive[(g_)] = 1;             \
+         APUSH(nwork, (g_));          \
+      }                               \
    } while (0)
 
    const uint32_t seen = SVSIM_NET_PUB | SVSIM_NET_KOBS | SVSIM_NET_GLITCH
@@ -5307,38 +6461,63 @@ static void svsim_find_dead(rt_svsim_mgr_t *mgr)
       }
    }
 
-   while (work.count > 0) {
-      const uint32_t id = work.items[--work.count];
-      const svsim_inst_t *inst = &(mgr->insts.items[mgr->cone_inst[id]]);
-      const svsim_desc_t *d = &(inst->mod->desc);
-      const svsim_cone_desc_t *cd = &(d->cones[mgr->cone_local[id]]);
+   while (nwork.count > 0 || work.count > 0) {
+      while (nwork.count > 0) {
+         const uint32_t g = APOP(nwork);
+         for (uint32_t i = wlo[g]; i < wlo[g + 1]; i++) {
+            if (!clive[wcone[i]]) {
+               clive[wcone[i]] = 1;
+               APUSH(work, wcone[i]);
+            }
+         }
+         if (dn_parent != NULL && (mgr->nets[g].slink_in & SVSIM_SLINK_IN_DN)) {
+            const uint32_t pg = dn_parent[g];
+            if (pg != SVSIM_NONE)
+               MAKE_LIVE(pg);
+         }
+         if (rev_up_lo != NULL && (mgr->nets[g].slink_in & SVSIM_SLINK_IN_UP)) {
+            for (uint32_t k = rev_up_lo[g]; k < rev_up_lo[g + 1]; k++)
+               MAKE_LIVE(rev_up[k]);
+         }
+      }
+      while (work.count > 0) {
+         const uint32_t id = APOP(work);
+         const svsim_inst_t *inst = &(mgr->insts.items[mgr->cone_inst[id]]);
+         const svsim_desc_t *d = &(inst->mod->desc);
+         const svsim_cone_desc_t *cd = &(d->cones[mgr->cone_local[id]]);
 
-      uint32_t enets[2] = { SVSIM_NONE, SVSIM_NONE };
-      if (cd->kind == SVSIM_CONE_FF && cd->edge != SVSIM_NONE)
-         enets[0] = inst->net_ids[d->edges[cd->edge].net];
-      if (cd->kind == SVSIM_CONE_FF && cd->async_edge != SVSIM_NONE)
-         enets[1] = inst->net_ids[d->edges[cd->async_edge].net];
+         uint32_t enets[2] = { SVSIM_NONE, SVSIM_NONE };
+         if (cd->kind == SVSIM_CONE_FF && cd->edge != SVSIM_NONE)
+            enets[0] = inst->net_ids[d->edges[cd->edge].net];
+         if (cd->kind == SVSIM_CONE_FF && cd->async_edge != SVSIM_NONE)
+            enets[1] = inst->net_ids[d->edges[cd->async_edge].net];
 
-      for (uint32_t r = 0; r < cd->nreads + 2; r++) {
-         const uint32_t g = r < cd->nreads
-            ? inst->net_ids[d->list[cd->reads + r]] : enets[r - cd->nreads];
-         if (g != SVSIM_NONE && !nlive[g])
-            MAKE_LIVE(g);
+         for (uint32_t r = 0; r < cd->nreads + 2; r++) {
+            const uint32_t g = r < cd->nreads
+               ? inst->net_ids[d->list[cd->reads + r]] : enets[r - cd->nreads];
+            if (g != SVSIM_NONE)
+               MAKE_LIVE(g);
+         }
       }
    }
 
 #undef MAKE_LIVE
 
+   ACLEAR(nwork);
    ACLEAR(work);
 
-   // A net a dead cone writes has no value from then on: reused as the
-   // flags of those nets (rt_svsim_hdl_net)
-   uint8_t *ndead_net = nlive;
+   // A net a dead cone writes (or a dead slink_up hub) has no value from then on
+   uint8_t *ndead_net = xcalloc_array(MAX(nnets, 1), sizeof(uint8_t));
    for (uint32_t g = 0; g < nnets; g++) {
-      ndead_net[g] = 0;
       for (uint32_t i = wlo[g]; i < wlo[g + 1] && !ndead_net[g]; i++)
          ndead_net[g] = !clive[wcone[i]];
+      if (!nlive[g] && (mgr->nets[g].slink_in & SVSIM_SLINK_IN_UP))
+         ndead_net[g] = 1;
    }
+   free(nlive);
+   free(dn_parent);
+   free(rev_up_lo);
+   free(rev_up);
 
    free(wlo);
    free(wcone);
@@ -5626,6 +6805,14 @@ static void svsim_pack_meta_slab(rt_svsim_mgr_t *mgr)
 
    const size_t sz_hot   = (size_t)MAX(nnets, 1u) * sizeof(svsim_hot_t);
    const size_t sz_nets  = (size_t)MAX(nnets, 1u) * sizeof(svsim_net_t);
+   const size_t sz_sdlo  = mgr->slink_dn_lo != NULL
+      ? (size_t)(nnets + 1u) * sizeof(uint32_t) : 0;
+   const size_t sz_sd    = mgr->slink_dn != NULL
+      ? (size_t)MAX(mgr->nslink_dn, 1u) * sizeof(svsim_slink_t) : 0;
+   const size_t sz_sulo  = mgr->slink_up_lo != NULL
+      ? (size_t)(nnets + 1u) * sizeof(uint32_t) : 0;
+   const size_t sz_su    = mgr->slink_up != NULL
+      ? (size_t)MAX(mgr->nslink_up, 1u) * sizeof(svsim_slink_t) : 0;
    const size_t sz_disp  = (size_t)MAX(ncones, 1u) * sizeof(svsim_disp_t);
    const size_t sz_ff    = (size_t)MAX(nff, 1u) * sizeof(svsim_ffstate_t);
    const size_t sz_mtab  = (size_t)MAX(mgr->nmtab, 1u) * sizeof(svsim_mtab_t);
@@ -5654,6 +6841,10 @@ static void svsim_pack_meta_slab(rt_svsim_mgr_t *mgr)
 #define ADD_SLICE(sz) do { if ((sz) > 0) total += ALIGN_UP((sz), 64); } while (0)
    ADD_SLICE(sz_hot);
    ADD_SLICE(sz_nets);
+   ADD_SLICE(sz_sdlo);
+   ADD_SLICE(sz_sd);
+   ADD_SLICE(sz_sulo);
+   ADD_SLICE(sz_su);
    ADD_SLICE(sz_disp);
    ADD_SLICE(sz_ff);
    ADD_SLICE(sz_mtab);
@@ -5692,6 +6883,10 @@ static void svsim_pack_meta_slab(rt_svsim_mgr_t *mgr)
 
    MOVE_SLICE(mgr->hot, sz_hot);
    MOVE_SLICE(mgr->nets, sz_nets);
+   MOVE_SLICE(mgr->slink_dn_lo, sz_sdlo);
+   MOVE_SLICE(mgr->slink_dn, sz_sd);
+   MOVE_SLICE(mgr->slink_up_lo, sz_sulo);
+   MOVE_SLICE(mgr->slink_up, sz_su);
    MOVE_SLICE(mgr->disp, sz_disp);
    MOVE_SLICE(mgr->ff, sz_ff);
    MOVE_SLICE(mgr->mtab, sz_mtab);
@@ -6040,11 +7235,17 @@ void rt_svsim_reset(rt_model_t *m, rt_svsim_mgr_t *mgr)
    mgr->phase = PHASE_AFTER;
 }
 
+typedef struct {
+   bool  first;
+   bool *progress;
+} svsim_reset_ctx_t;
+
 static bool svsim_eval_reset_inner(rt_model_t *m, rt_svsim_mgr_t *mgr,
                                    void *arg)
 {
    (void)m;
-   bool *progress = arg;
+   svsim_reset_ctx_t *rc = arg;
+   bool *progress = rc->progress;
 
    // Continuous assignments and always_comb blocks settle in the reset
    // passes, as the kernel computes the first values of continuous
@@ -6057,8 +7258,27 @@ static bool svsim_eval_reset_inner(rt_model_t *m, rt_svsim_mgr_t *mgr,
 
    for (uint32_t g = 0; g < mgr->nnets; g++) {
       if ((mgr->hot[g].flags & SVSIM_NET_INPUT) && mgr->nets[g].sig != NULL
-          && !mgr->nets[g].written)
+          && !mgr->nets[g].written
+          && !(mgr->nets[g].slink_in & (SVSIM_SLINK_IN_DN | SVSIM_SLINK_IN_UP)))
          svsim_ingest_signal(mgr, g, false);
+   }
+
+   if (rc->first && (mgr->slink_up != NULL || mgr->slink_dn != NULL)) {
+      if (mgr->slink_up != NULL) {
+         for (uint32_t g = 0; g < mgr->nnets; g++) {
+            if ((mgr->hot[g].flags & SVSIM_NET_SLINK)
+                && mgr->slink_up_lo[g] < mgr->slink_up_lo[g + 1u])
+               svsim_slink_push_up(mgr, g);
+         }
+      }
+      if (mgr->slink_dn != NULL) {
+         for (uint32_t g = 0; g < mgr->nnets; g++) {
+            if ((mgr->hot[g].flags & SVSIM_NET_SLINK)
+                && !(mgr->nets[g].slink_in & SVSIM_SLINK_IN_DN)
+                && mgr->slink_dn_lo[g] < mgr->slink_dn_lo[g + 1u])
+               svsim_slink_push_down(mgr, g, false, false);
+         }
+      }
    }
 
    svsim_bits_t *todo = &(mgr->reset_todo), *l0 = &(mgr->l0);
@@ -6099,7 +7319,10 @@ static bool svsim_eval_reset_inner(rt_model_t *m, rt_svsim_mgr_t *mgr,
       mgr->t0_published = true;
       for (uint32_t g = 0; g < mgr->nnets; g++) {
          svsim_hot_t *h = &(mgr->hot[g]);
-         if (mgr->nets[g].written && (h->flags & SVSIM_NET_TWO_STATE)
+         const bool svsrc = mgr->nets[g].written
+            || (mgr->nets[g].slink_in
+                & (SVSIM_SLINK_IN_UP | SVSIM_SLINK_SVSRC));
+         if (svsrc && (h->flags & SVSIM_NET_TWO_STATE)
              && (h->flags & SVSIM_NET_PUB) && !(h->flags & SVSIM_NET_QUEUED)) {
             h->flags |= SVSIM_NET_QUEUED;
             APUSH(mgr->pubq, g);
@@ -6121,18 +7344,54 @@ static bool svsim_eval_reset_inner(rt_model_t *m, rt_svsim_mgr_t *mgr,
 bool rt_svsim_eval_reset(rt_model_t *m, rt_svsim_mgr_t *mgr, bool first,
                          bool *progress)
 {
-   (void)first;
-
    if (mgr == NULL || !mgr->finished)
       return true;
 
-   return svsim_run_guarded(m, mgr, svsim_eval_reset_inner, progress);
+   svsim_reset_ctx_t rc = { .first = first, .progress = progress };
+   return svsim_run_guarded(m, mgr, svsim_eval_reset_inner, &rc);
 }
+
+static bool svsim_slink_bit0_initev(const rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   const svsim_net_t *n = &(mgr->nets[g]);
+   if (n->sig == NULL || n->sig_off < 0 || n->width == 0)
+      return false;
+   const int32_t b0 = n->sig_off + (int32_t)n->width - 1;
+   FOR_SIG_NETS(mgr, n->sig, o) {
+      const svsim_net_t *on = &(mgr->nets[o]);
+      if (!on->written || on->nelems != 1 || on->sig_off < 0)
+         continue;
+      if (!(mgr->hot[o].flags & SVSIM_NET_SLINK))
+         continue;
+      if (on->sig_off <= b0 && b0 < on->sig_off + (int32_t)on->width) {
+         return (mgr->hot[o].flags & SVSIM_NET_INITEV)
+            && (mgr->net_writer[o] != SVSIM_NONE
+                || !(mgr->hot[o].flags & SVSIM_NET_FFW));
+      }
+   }
+   return true;
+}
+
+static bool svsim_has_reset_run(const rt_svsim_mgr_t *mgr, uint32_t g);
+static void svsim_sync_silent(rt_svsim_mgr_t *mgr, uint32_t g);
 
 void rt_svsim_mark_reset_edges(rt_svsim_mgr_t *mgr)
 {
    if (mgr == NULL || !mgr->finished)
       return;
+
+   // Synchronise non-published reset-evaluated nets silently into their
+   // kernel signals before 0+0 processes (e.g. output-port #xinit) inspect
+   // resolved kernel storage directly
+   for (uint32_t g = 0; g < mgr->nnets; g++) {
+      const svsim_net_t *n = &(mgr->nets[g]);
+      const bool driven = n->written || (n->slink_in & SVSIM_SLINK_IN_UP);
+      if (driven && n->nelems == 1 && !svsim_has_slink_up(mgr, g)
+          && !(mgr->hot[g].flags & (SVSIM_NET_PUB | SVSIM_NET_FORCED))
+          && (mgr->net_dead == NULL || !mgr->net_dead[g])
+          && svsim_has_reset_run(mgr, g))
+         svsim_sync_silent(mgr, g);
+   }
 
    // Edges are counted from the values at the end of the reset passes,
    // as the kernel's edge-triggered processes start waiting at 0+0, except
@@ -6143,6 +7402,7 @@ void rt_svsim_mark_reset_edges(rt_svsim_mgr_t *mgr)
       svsim_net_t *n = &(mgr->nets[g]);
       n->last_clk = svsim_edge_bit0(mgr, g);
       if ((mgr->hot[g].flags & SVSIM_NET_EDGES) && !n->written
+          && !(n->slink_in & (SVSIM_SLINK_IN_UP | SVSIM_SLINK_SVSRC))
           && n->sig != NULL && n->nelems == 1 && mgr->model != NULL
           && rt_model_has_init_event(mgr->model, n->sig))
          n->last_clk = svsim_sig_bit0(n, true);
@@ -6180,10 +7440,16 @@ void rt_svsim_mark_reset_edges(rt_svsim_mgr_t *mgr)
    // reset by it sees that edge at time zero
    for (uint32_t g = 0; g < mgr->nnets; g++) {
       const uint32_t f = mgr->hot[g].flags;
+      const svsim_net_t *n = &(mgr->nets[g]);
+      const bool svsrc = n->written
+         || (n->slink_in & (SVSIM_SLINK_IN_UP | SVSIM_SLINK_SVSRC));
       if ((f & SVSIM_NET_EDGES) && (f & SVSIM_NET_INITEV)
-          && mgr->nets[g].written && mgr->nets[g].nelems == 1) {
-         mgr->nets[g].last_clk = 3;
-         svsim_edge_test(mgr, g);
+          && svsrc && n->nelems == 1) {
+         if (!(n->slink_in & SVSIM_SLINK_IN_DN)
+             || svsim_slink_bit0_initev(mgr, g)) {
+            mgr->nets[g].last_clk = 3;
+            svsim_edge_test(mgr, g);
+         }
       }
    }
 }
@@ -6260,13 +7526,40 @@ static void svsim_sync_silent(rt_svsim_mgr_t *mgr, uint32_t g)
                       sig->shared.data + n->sig_off);
 }
 
+static bool svsim_has_reset_run(const rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   for (uint32_t i = mgr->cw_lo[g]; i < mgr->cw_lo[g + 1]; i++) {
+      if (mgr->disp[mgr->cw[i]].flags & SVSIM_CF_RESET_RUN)
+         return true;
+   }
+   const svsim_net_t *n = &(mgr->nets[g]);
+   if (!(n->slink_in & SVSIM_SLINK_IN_UP) || n->sig == NULL || n->sig_off < 0)
+      return false;
+   const int32_t g_lo = n->sig_off;
+   const int32_t g_hi = n->sig_off + (int32_t)n->width;
+   FOR_SIG_NETS(mgr, n->sig, cg) {
+      const svsim_net_t *cn = &(mgr->nets[cg]);
+      if (!cn->written || cn->nelems != 1 || cn->sig_off < g_lo
+          || cn->sig_off + (int32_t)cn->width > g_hi)
+         continue;
+      for (uint32_t i = mgr->cw_lo[cg]; i < mgr->cw_lo[cg + 1]; i++) {
+         if (mgr->disp[mgr->cw[i]].flags & SVSIM_CF_RESET_RUN)
+            return true;
+      }
+   }
+   return false;
+}
+
 static void svsim_sync_all_on(rt_model_t *m, rt_signal_t *sig)
 {
    rt_svsim_mgr_t *mgr = *rt_svsim_model_ref(m);
    if (mgr == NULL || mgr->sig_map == NULL)
       return;
    FOR_SIG_NETS(mgr, sig, g) {
-      if (mgr->nets[g].written && !(mgr->hot[g].flags & SVSIM_NET_PUB))
+      const svsim_net_t *n = &(mgr->nets[g]);
+      const bool driven = n->written || (n->slink_in & SVSIM_SLINK_IN_UP);
+      if (driven && !svsim_has_slink_up(mgr, g)
+          && !(mgr->hot[g].flags & SVSIM_NET_PUB))
          svsim_sync_silent(mgr, g);
    }
 }
@@ -6305,11 +7598,16 @@ void rt_svsim_on_ext_deposit(rt_model_t *m, rt_signal_t *sig)
       svsim_check_fwdq(mgr, g);
       svsim_mem_unrelease(mgr, g);
       svsim_arm_writers(mgr, g);
+      const svsim_net_t *n = &(mgr->nets[g]);
+      const bool driven = n->written || (n->slink_in & SVSIM_SLINK_IN_UP);
+      if (driven && !svsim_has_slink_up(mgr, g)
+          && !(mgr->hot[g].flags & SVSIM_NET_PUB))
+         svsim_sync_silent(mgr, g);
+   }
+   FOR_SIG_NETS(mgr, sig, g) {
       svsim_net_t *n = &(mgr->nets[g]);
       if (n->written && n->watch == NULL && n->sig != NULL) {
          svsim_hot_t *h = &(mgr->hot[g]);
-         if (!(h->flags & SVSIM_NET_PUB))
-            svsim_sync_silent(mgr, g);
          h->flags |= SVSIM_NET_PUB | SVSIM_NET_WATCHED;
          svsim_need_marks(mgr, g);
          svsim_mtab_update(mgr, g);
@@ -6328,8 +7626,11 @@ void rt_svsim_on_observer_attached(rt_model_t *m, rt_signal_t *sig)
    FOR_SIG_NETS(mgr, sig, g) {
       svsim_check_fwdq(mgr, g);
       svsim_mem_unrelease(mgr, g);
+      const svsim_net_t *n = &(mgr->nets[g]);
+      const bool driven = n->written || (n->slink_in & SVSIM_SLINK_IN_UP);
       svsim_hot_t *h = &(mgr->hot[g]);
-      if (mgr->nets[g].written && !(h->flags & SVSIM_NET_WATCHED)) {
+      if (driven && !svsim_has_slink_up(mgr, g)
+          && !(h->flags & SVSIM_NET_WATCHED)) {
          if (!(h->flags & SVSIM_NET_PUB))
             svsim_sync_silent(mgr, g);
          if (mgr->t0_pending && !mgr->in_reset
@@ -6339,8 +7640,7 @@ void rt_svsim_on_observer_attached(rt_model_t *m, rt_signal_t *sig)
             // always_comb block computed in the reset passes is one the
             // kernel gives the net at 0+0, an event for this observer
             // then (svsim_t0_events)
-            const uint32_t w = mgr->net_writer[g];
-            if (w != SVSIM_NONE && (mgr->disp[w].flags & SVSIM_CF_RESET_RUN))
+            if (svsim_has_reset_run(mgr, g))
                APUSH(mgr->t0ev, g);
          }
          h->flags |= SVSIM_NET_PUB | SVSIM_NET_WATCHED;
@@ -6537,6 +7837,20 @@ static bool svsim_sig_two_state(rt_svsim_mgr_t *mgr, rt_signal_t *sig)
    return any;
 }
 
+static void svsim_sync_before_partial_write(rt_model_t *m, rt_signal_t *sig)
+{
+   rt_svsim_mgr_t *mgr = *rt_svsim_model_ref(m);
+   if (mgr == NULL || mgr->sig_map == NULL)
+      return;
+   FOR_SIG_NETS(mgr, sig, g) {
+      const svsim_net_t *n = &(mgr->nets[g]);
+      const bool driven = n->written || (n->slink_in & SVSIM_SLINK_IN_UP);
+      if (n->nelems == 1 && driven && !svsim_has_slink_up(mgr, g)
+          && !(mgr->hot[g].flags & (SVSIM_NET_PUB | SVSIM_NET_FORCED)))
+         svsim_sync_silent(mgr, g);
+   }
+}
+
 bool rt_svsim_put_bytes(rt_model_t *m, rt_signal_t *sig,
                         const uint8_t *bytes, uint32_t offset, uint32_t count,
                         bool is_force)
@@ -6559,6 +7873,8 @@ bool rt_svsim_put_bytes(rt_model_t *m, rt_signal_t *sig,
       FOR_SIG_NETS(mgr, sig, g)
          silent &= svsim_silent_mem(mgr, g);
    }
+   if (!silent)
+      svsim_sync_before_partial_write(m, sig);
 
    if (is_force) {
       svsim_force_prepare(m, sig, offset, count);
@@ -6581,6 +7897,7 @@ bool rt_svsim_put_packed(rt_model_t *m, rt_signal_t *sig, uint32_t msb_off,
                          uint32_t src_flags, bool is_force)
 {
    rt_svsim_mem_unrelease(m, sig);   // Before the kernel copy changes
+   svsim_sync_before_partial_write(m, sig);
 
    uint64_t buf[4], *two = NULL;
    if (is_force && !(src_flags & PACK_SRC_VEC2)
@@ -6640,10 +7957,15 @@ bool rt_svsim_vpi_release_slice(rt_model_t *m, rt_signal_t *sig,
       svsim_mem_unrelease(mgr, g);
       svsim_wake_comb_writers(mgr, g, true);
       svsim_arm_writers(mgr, g);
-      svsim_hot_t *h = &(mgr->hot[g]);
-      if (!(h->flags & SVSIM_NET_QUEUED)) {
-         h->flags |= SVSIM_NET_QUEUED;
-         APUSH(mgr->pubq, g);
+      const svsim_net_t *n = &(mgr->nets[g]);
+      const bool driven = n->written || (n->slink_in & SVSIM_SLINK_IN_UP);
+      if ((driven && !svsim_has_slink_up(mgr, g))
+          || !(n->slink_in & (SVSIM_SLINK_IN_DN | SVSIM_SLINK_IN_UP))) {
+         svsim_hot_t *h = &(mgr->hot[g]);
+         if (!(h->flags & SVSIM_NET_QUEUED)) {
+            h->flags |= SVSIM_NET_QUEUED;
+            APUSH(mgr->pubq, g);
+         }
       }
    }
    svsim_after_ingress(mgr, model_blocking_update(m));
@@ -6766,6 +8088,15 @@ void rt_svsim_get_stats(rt_svsim_mgr_t *mgr, rt_svsim_stats_t *st)
    st->ff_skips = mgr->n_ff_skips;
    st->arena_words = mgr->arena_words;
    st->ff_words = mgr->ff_words;
+   st->slink_dn = mgr->nslink_dn;
+   st->slink_up = mgr->nslink_up;
+   uint32_t npub = 0, nwatched = 0;
+   for (uint32_t g = 0; g < mgr->nnets; g++) {
+      npub += !!(mgr->hot[g].flags & SVSIM_NET_PUB);
+      nwatched += mgr->nets[g].watch != NULL;
+   }
+   st->npub = npub;
+   st->nwatched = nwatched;
 }
 
 bool rt_svsim_finish_now(rt_svsim_mgr_t *mgr)
