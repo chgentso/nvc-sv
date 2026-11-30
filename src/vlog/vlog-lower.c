@@ -41525,6 +41525,12 @@ static void vlog_svsim_kernel_cb(vlog_node_t decl, bool kernel, void *arg)
       APUSH(lists[1], decl);
 }
 
+static void vlog_hide_init_ref_cb(vlog_node_t v, void *context)
+{
+   if (vlog_kind(v) == V_REF && vlog_has_ref(v))
+      hset_insert(context, vlog_ref(v));
+}
+
 static hset_t *vlog_svsim_hide_set(vlog_node_t body, tree_t trans,
                                    mir_unit_t *mu, cover_data_t *cover,
                                    hash_t *alias_rep)
@@ -41545,6 +41551,17 @@ static hset_t *vlog_svsim_hide_set(vlog_node_t body, tree_t trans,
 
    hset_t *hide = NULL;
    const int ndecls = vlog_decls(body);
+
+   // The initial value of a declaration is lowered with the declaration,
+   // before the hidden signals are made, so what it reads is not left out
+   hset_t *init_refs = hset_new(16);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(body, i);
+      const vlog_kind_t dk = vlog_kind(d);
+      if ((dk == V_NET_DECL || dk == V_VAR_DECL) && vlog_has_value(d))
+         vlog_visit(vlog_value(d), vlog_hide_init_ref_cb, init_refs);
+   }
+
    for (int i = 0, hops; i < ndecls; i++) {
       vlog_node_t d = vlog_decl(body, i);
       switch (vlog_kind(d)) {
@@ -41554,6 +41571,9 @@ static hset_t *vlog_svsim_hide_set(vlog_node_t body, tree_t trans,
       default:
          continue;
       }
+
+      if (hset_contains(init_refs, d))
+         continue;
 
       const bool is_var = vlog_kind(d) == V_VAR_DECL;
       if (vlog_has_value(d)
@@ -41571,6 +41591,7 @@ static hset_t *vlog_svsim_hide_set(vlog_node_t body, tree_t trans,
       hset_insert(hide, d);
    }
 
+   hset_free(init_refs);
    return hide;
 }
 

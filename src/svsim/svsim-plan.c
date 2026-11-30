@@ -724,9 +724,10 @@ static void scan_body(svsim_plan_t *p, vlog_node_t body)
             mark(p, d, ACCESS_RW, OBS_RESOLVED, vlog_loc(d));
          if (vlog_is_real(d) || vlog_is_dynamic_type(vlog_get_type(d)))
             mark(p, d, ACCESS_RW, OBS_KERNEL_TYPE, vlog_loc(d));
+         // The initial value is evaluated by the kernel when the instance
+         // is created, so the signals it reads must exist
          if (vlog_has_value(d))
-            scan_tree(p, d, vlog_value(d),
-                      value_is_procedural(vlog_value(d)));
+            scan_tree(p, d, vlog_value(d), true);
          break;
       case V_TASK_DECL:
       case V_FUNC_DECL:
