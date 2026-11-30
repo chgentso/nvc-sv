@@ -41621,13 +41621,28 @@ static hset_t *vlog_svsim_hide_set(vlog_node_t body, tree_t trans,
    const int ndecls = vlog_decls(body);
 
    // The initial value of a declaration is lowered with the declaration,
-   // before the hidden signals are made, so what it reads is not left out
+   // before the hidden signals are made, so what it reads is not left out.
+   // The same goes for what a class (a covergroup), function or task of
+   // the body reads or writes: such a unit may be lowered with the
+   // declarations (a class constructor called by an initial value), and
+   // it then sees the variables of the instance as they are at that time
    hset_t *init_refs = hset_new(16);
    for (int i = 0; i < ndecls; i++) {
       vlog_node_t d = vlog_decl(body, i);
-      const vlog_kind_t dk = vlog_kind(d);
-      if ((dk == V_NET_DECL || dk == V_VAR_DECL) && vlog_has_value(d))
-         vlog_visit(vlog_value(d), vlog_hide_init_ref_cb, init_refs);
+      switch (vlog_kind(d)) {
+      case V_NET_DECL:
+      case V_VAR_DECL:
+         if (vlog_has_value(d))
+            vlog_visit(vlog_value(d), vlog_hide_init_ref_cb, init_refs);
+         break;
+      case V_CLASS_DECL:
+      case V_FUNC_DECL:
+      case V_TASK_DECL:
+         vlog_visit(d, vlog_hide_init_ref_cb, init_refs);
+         break;
+      default:
+         break;
+      }
    }
 
    for (int i = 0, hops; i < ndecls; i++) {
