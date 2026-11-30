@@ -87,7 +87,15 @@ test $(grep -c 'priority case violation' off.txt) = 3
 test $(grep -c 'unique case violation' off.txt) = 2
 for t in def nofast spec0; do
   sed -i '/^\*\* Debug: /d' off.txt $t.txt   # debug builds only: JIT code footprint
-  diff -u off.txt $t.txt
+  if test "${NVC_SV_ENGINE:-}" = fast; then
+    # The order of the reports of one time step is free (the engine runs
+    # the blocks in its own order)
+    sort off.txt >off.srt
+    sort $t.txt >$t.srt
+    diff -u off.srt $t.srt
+  else
+    diff -u off.txt $t.txt
+  fi
   sed -i '/^\*\* Debug: /d' off.norm $t.norm   # debug builds only: JIT code footprint
   diff -u off.norm $t.norm
 done

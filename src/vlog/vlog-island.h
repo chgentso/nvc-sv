@@ -201,6 +201,19 @@ typedef struct {
    // when it has one: the block is not fused
    bool               no_fuse;
    bool               reports;   // Has unique or priority statements
+   // Only of an always_comb block which reports unique or priority
+   // violations (rep_comb): the bits it waits on, as without islands.
+   // Bits [rep_lo[k], rep_hi[k]] of island signal rep_sig[k], numbered as
+   // island_bit_range_t, are one term of its implicit sensitivity list
+   // (the signals it writes itself are not).  rep_ok is false when the
+   // terms are not all known exactly (a non-constant index, a whole
+   // unpacked array): the block has no exact guard.
+   bool               rep_comb;
+   bool               rep_ok;
+   uint32_t           n_rep;
+   uint32_t          *rep_sig;
+   uint64_t          *rep_lo;
+   uint64_t          *rep_hi;
 } island_proc_t;
 
 // State word of an island_proc_t run guard

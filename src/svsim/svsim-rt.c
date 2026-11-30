@@ -1467,9 +1467,11 @@ static bool svsim_settle_l0(rt_svsim_mgr_t *mgr)
          // A cone with an event table runs only on an event; one with
          // self-read or held nets snapshots them before it runs
          const bool self = mgr->disp[id].snap;
-         if (unlikely(mgr->disp[id].flags & SVSIM_CF_ARM_WAIT)
+         if (unlikely(mgr->disp[id].flags
+                      & (SVSIM_CF_ARM_WAIT | SVSIM_CF_REPORT))
              && mgr->sens_mode != NULL && mgr->sens_mode[id] != 0) {
-            // An always @(...) block waiting on part of a net
+            // An always @(...) block waiting on part of a net, or an
+            // always_comb block that reports violations
             const bool ev = mgr->sens_pend[id] || svsim_sens_event(mgr, id);
             mgr->sens_pend[id] = 0;
             if (unlikely(svsim_tracing()))
@@ -1754,9 +1756,13 @@ void rt_svsim_ingress(rt_svsim_mgr_t *mgr, uint32_t g, const uint64_t *a,
    const uint32_t words = n->nwords * n->nelems;
    const bool two_state = !!(mgr->hot[g].flags & SVSIM_NET_TWO_STATE);
    bool changed = false;
-   if (unlikely(svsim_has_sens(mgr, g)) && !blocking && n->nelems == 1
+   // Each update is an event of an always @(...) block waiting on the bits
+   // it changes, whatever a later update of the time step does: also the
+   // non-blocking assignments of a process in the kernel, which reach us
+   // as blocking updates of its signal (the NBA region stores directly)
+   if (unlikely(svsim_has_sens(mgr, g)) && n->nelems == 1
        && !mgr->in_reset)
-      svsim_sens_note(mgr, g, a, b);   // Each NBA update is an event
+      svsim_sens_note(mgr, g, a, b);   // Each update is an event
    if (n->nelems == 1)
       changed = svsim_store_words(net_a(mgr, g), net_b(mgr, g), a, b, words,
                                   n->width, two_state);
@@ -3463,9 +3469,12 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
    uint8_t *in_run LOCAL = xcalloc_array(MAX(ncomb, 1), sizeof(uint8_t));
    for (uint32_t c = 0; c < ncomb; c++) {
       const svsim_disp_t *e = &(mgr->disp[rank[c]]);
+      const svsim_inst_t *inst = &(mgr->insts.items[cref[c].inst]);
+      const svsim_cone_desc_t *cd = &(inst->mod->desc.cones[cref[c].local]);
       in_run[rank[c]] = mgr->runs && !cyc[c] && e->fn == svsim_jit_chunk
          && !(e->flags & (SVSIM_CF_SELF_READ | SVSIM_CF_ARM_WAIT))
-         && !((e->flags & SVSIM_CF_FAST) && mgr->fast2s);
+         && !((e->flags & SVSIM_CF_FAST) && mgr->fast2s)
+         && cd->sens == SVSIM_NONE;   // Runs only on an event
    }
    for (uint32_t id = ncomb; id-- > 0; ) {
       svsim_disp_t *e = &(mgr->disp[id]);
@@ -3570,7 +3579,7 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
             const svsim_cone_desc_t *cd = &(d->cones[cref[c].local]);
             if (cd->sens == SVSIM_NONE)
                continue;
-            assert(cd->flags & SVSIM_CF_ARM_WAIT);
+            assert(cd->flags & (SVSIM_CF_ARM_WAIT | SVSIM_CF_REPORT));
             const uint32_t hdr = d->list[cd->sens];
             const uint32_t n = hdr & ~SVSIM_SENS_RECHECK;
             for (uint32_t k = 0; k < n; k++) {
@@ -3578,28 +3587,33 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
                const uint32_t g = inst->net_ids[t[0]];
                const svsim_net_t *net = &(mgr->nets[g]);
                uint32_t lo = t[1], hi = t[2];
-               if (net->width != d->nets[t[0]].width || net->nelems != 1
-                   || hi >= net->width) {
-                  // Not the shape the lowering saw: the whole net
-                  lo = 0;
-                  hi = net->width * net->nelems - 1;
-               }
-               // Bit 0 of the range numbering is the most significant
-               const uint32_t slo = net->width - 1 - MIN(hi, net->width - 1);
-               const uint32_t shi = net->width - 1 - MIN(lo, net->width - 1);
-               const uint32_t whole = net->nwords * net->nelems;
-               if (net->nelems != 1) {
+               uint32_t elem = 0;
+               if (net->width != d->nets[t[0]].width
+                   || net->nelems != d->nets[t[0]].nelems
+                   || (uint64_t)hi >= (uint64_t)net->width * net->nelems
+                   || lo / net->width != hi / net->width) {
+                  // Not the shape the lowering saw, or more than one
+                  // element of a memory: the whole net
+                  const uint32_t whole = net->nwords * net->nelems;
                   for (uint32_t w = 0; w < whole; w++)
                      APUSH(sens, ((svsim_sens_t){ g, w, id, 0, ~UINT64_C(0) }));
                   continue;
                }
+               // A part of one element of a memory, or of a vector
+               elem = lo / net->width;
+               lo %= net->width;
+               hi %= net->width;
+               // Bit 0 of the range numbering is the most significant
+               const uint32_t slo = net->width - 1 - hi;
+               const uint32_t shi = net->width - 1 - lo;
                for (uint32_t w = slo / 64; w <= shi / 64; w++) {
                   const uint32_t b0 = MAX(slo, w * 64) - w * 64;
                   const uint32_t b1 = MIN(shi, w * 64 + 63) - w * 64;
                   const uint64_t mask = (b1 == 63 ? ~UINT64_C(0)
                                          : (UINT64_C(1) << (b1 + 1)) - 1)
                      & ~((UINT64_C(1) << b0) - 1);
-                  APUSH(sens, ((svsim_sens_t){ g, w, id, 0, mask }));
+                  APUSH(sens, ((svsim_sens_t){ g, elem * net->nwords + w, id,
+                                               0, mask }));
                }
             }
             mgr->sens_mode[id] = (hdr & SVSIM_SENS_RECHECK)
@@ -4517,7 +4531,8 @@ void rt_svsim_mark_reset_edges(rt_svsim_mgr_t *mgr)
          // A variable a flip-flop assigns has no such event, whatever
          // its kernel signal records for its initial value
          const uint32_t f = mgr->hot[e->net].flags;
-         if ((f & SVSIM_NET_INITEV) && !(f & SVSIM_NET_FFW)) {
+         if ((f & SVSIM_NET_INITEV) && !(f & SVSIM_NET_FFW)
+             && (mgr->disp[id].flags & SVSIM_CF_ARM_WAIT)) {
             const bool two = f & SVSIM_NET_TWO_STATE;
             mgr->sens_snap[2 * i] = two ? 0 : e->mask;
             mgr->sens_snap[2 * i + 1] = two ? 0 : e->mask;

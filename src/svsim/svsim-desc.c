@@ -190,7 +190,7 @@ void svsim_desc_set_cone_sens(svsim_desc_builder_t *b, uint32_t cone,
 {
    assert(cone < b->cones.count);
    assert(b->cones.items[cone].kind == SVSIM_CONE_COMB);
-   assert(n > 0 && n < SVSIM_SENS_RECHECK);
+   assert(n < SVSIM_SENS_RECHECK);
    b->cones.items[cone].sens = b->list.count;
    APUSH(b->list, n | (recheck ? SVSIM_SENS_RECHECK : 0));
    for (uint32_t i = 0; i < n; i++) {
@@ -367,7 +367,7 @@ bool svsim_desc_parse(const void *blob, size_t size, svsim_desc_t *out,
          if (c->kind != SVSIM_CONE_COMB || c->sens >= h->nlist)
             DESC_FAIL("bad cone event table");
          const uint32_t n = out->list[c->sens] & ~SVSIM_SENS_RECHECK;
-         if (n == 0 || (uint64_t)c->sens + 1 + 3 * (uint64_t)n > h->nlist)
+         if ((uint64_t)c->sens + 1 + 3 * (uint64_t)n > h->nlist)
             DESC_FAIL("cone event table outside the list table");
          for (uint32_t j = 0; j < n; j++) {
             const uint32_t *t = out->list + c->sens + 1 + 3 * j;

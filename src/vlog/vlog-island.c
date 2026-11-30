@@ -3112,6 +3112,60 @@ static bool sv_expr_const_bit_range(const analyze_ctx_t *ctx,
       && *bit_hi_out - *bit_lo_out + 1 == vlog_width(expr);
 }
 
+static void island_rep_terms(analyze_ctx_t *ctx, const vlog_island_t *isl,
+                              const int *g_to_l, island_proc_t *ip,
+                              vlog_node_t comb_ctrl)
+{
+   // The terms of the implicit sensitivity list of a reporting always_comb
+   // block as bit ranges (island_proc_t rep_*), for an engine that wakes
+   // the block on an event of one of them
+   ip->rep_comb = true;
+   ip->rep_ok = false;
+
+   const uint32_t nterms = vlog_params(comb_ctrl);
+   ip->rep_sig = xmalloc_array(MAX(nterms, 1u), sizeof(uint32_t));
+   ip->rep_lo = xmalloc_array(MAX(nterms, 1u), sizeof(uint64_t));
+   ip->rep_hi = xmalloc_array(MAX(nterms, 1u), sizeof(uint64_t));
+   ip->n_rep = 0;
+
+   for (uint32_t r = 0; r < nterms; r++) {
+      vlog_node_t ev = vlog_param(comb_ctrl, r);
+      const int gs = island_event_base(ctx, ev);
+      if (gs < 0 || g_to_l[gs] < 0)
+         return;
+
+      const uint32_t lidx = g_to_l[gs];
+      vlog_node_t expr = vlog_value(ev);
+      if (!island_expr_in_elem(ctx, isl, lidx, expr))
+         return;
+      else if (island_proc_writes(ip, lidx))
+         continue;   // Not waited on: the block writes it
+
+      const island_sig_t *sig = &(isl->sigs[lidx]);
+      const uint64_t bits = (uint64_t)sig->width * sig->nelems;
+      uint64_t lo = 0, hi = bits > 0 ? bits - 1 : 0;
+      if (vlog_kind(expr) != V_REF) {
+         uint32_t tgs;
+         if (!sv_expr_const_bit_range(ctx, expr, &tgs, &lo, &hi)
+             || tgs != (uint32_t)gs)
+            return;   // The bits are not known (a non-constant index)
+      }
+
+      bool dup = false;
+      for (uint32_t q = 0; q < ip->n_rep && !dup; q++)
+         dup = ip->rep_sig[q] == lidx && ip->rep_lo[q] == lo
+            && ip->rep_hi[q] == hi;
+      if (!dup) {
+         ip->rep_sig[ip->n_rep] = lidx;
+         ip->rep_lo[ip->n_rep] = lo;
+         ip->rep_hi[ip->n_rep] = hi;
+         ip->n_rep++;
+      }
+   }
+
+   ip->rep_ok = true;
+}
+
 static uint64_t island_range_mask(const island_sig_t *sig, uint64_t lo,
                                   uint64_t hi)
 {
@@ -3356,8 +3410,11 @@ static void island_layout_arm(analyze_ctx_t *ctx, vlog_island_t *isl,
       else if (ak == V_ALWAYS_COMB_DONE) {
          if ((comb_ctrl = island_comb_ctrl(ip->stmt)) == NULL) {
             ip->no_fuse = reports;
+            ip->rep_comb = reports;
             continue;
          }
+         else if (reports)
+            island_rep_terms(ctx, isl, g_to_l, ip, comb_ctrl);
       }
       else {
          ip->no_fuse = reports;
@@ -5307,6 +5364,9 @@ void vlog_island_plan_free(vlog_island_plan_t *plan)
          free(isl->procs[j].guard_expr);
          free(isl->procs[j].guard_mask);
          free(isl->procs[j].guard_init);
+         free(isl->procs[j].rep_sig);
+         free(isl->procs[j].rep_lo);
+         free(isl->procs[j].rep_hi);
       }
       for (uint32_t j = 0; j < isl->ndomains; j++)
          free(isl->domains[j].ff_procs);

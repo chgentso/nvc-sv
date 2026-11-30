@@ -559,6 +559,8 @@ static void classify_procs(svsim_model_t *m, mir_unit_t *inst_mu)
       else if (ip->kind == IPROC_COMB && ip->arm_off != 0
                && !arm_ranges_ok(isl, ip))
          eject_proc(m, p, SVSIM_EJ_EVENT_SELECT);
+      else if (ip->kind == IPROC_COMB && ip->rep_comb && !ip->rep_ok)
+         eject_proc(m, p, SVSIM_EJ_EVENT_SELECT);   // No exact event table
    }
 
    hash_free(sig_map);
@@ -2137,6 +2139,23 @@ static void *build_desc(svsim_model_t *m, size_t *size)
          }
          svsim_desc_set_cone_sens(b, id, t, ip0->n_arm,
                                   ip0->arm_recheck || c->unique);
+      }
+      else if (c->kind == SVSIM_CONE_COMB && ip0->rep_comb && ip0->rep_ok
+               && ip0->arm_off == 0) {
+         // An always_comb block that reports unique or priority violations
+         // runs again only on an event of a term of its implicit
+         // sensitivity list (IEEE 1800-2017 9.2.2.2), where it would
+         // report again.  The table has one entry per term; a block that
+         // waits on nothing runs once, at time zero
+         assert(c->members.count == 1);
+         uint32_t *t LOCAL = xmalloc_array(MAX(3 * ip0->n_rep, 1u),
+                                           sizeof(uint32_t));
+         for (uint32_t k = 0; k < ip0->n_rep; k++) {
+            t[3 * k] = m->nets[ip0->rep_sig[k]].desc;
+            t[3 * k + 1] = ip0->rep_lo[k];
+            t[3 * k + 2] = ip0->rep_hi[k];
+         }
+         svsim_desc_set_cone_sens(b, id, t, ip0->n_rep, true);
       }
 
       if (c->kind == SVSIM_CONE_FF)
