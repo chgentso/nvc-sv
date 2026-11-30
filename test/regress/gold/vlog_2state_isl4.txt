@@ -1,0 +1,4 @@
+q0=ff q1=cb q2=02 q3=ff t=0
+q0=ff q1=cb q2=01 q3=ff t=2
+q0=cb q1=ff q2=01 q3=ff t=4
+q0=ff q1=cb q2=02 q3=ff t=6

@@ -3682,3 +3682,4 @@ vis_init1       shell
 vlog_2state_isl1 shell
 vlog_2state_isl2 shell
 vlog_2state_isl3 shell
+vlog_2state_isl4 shell

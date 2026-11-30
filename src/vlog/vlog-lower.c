@@ -217,6 +217,14 @@ static uint32_t vlog_svsim_const_off(vlog_gen_t *g, const island_sig_t *s)
    return g->svsim->sig_slot[sig] >= 0 ? 0 : g->svsim->sig_word[sig] * 8;
 }
 
+// Code that computes with two-state values whatever the type of the signal
+// it stores to: an island or cone, or a kernel process that --2state=islands
+// lowers like one (its signals are four-state and cast when read)
+static inline bool vlog_compiled_two_state(const vlog_gen_t *g)
+{
+   return g->in_island_comb || g->in_island_ff || g->ingress_2s;
+}
+
 static inline mir_type_t vlog_vec_type(vlog_gen_t *g, unsigned size,
                                        bool issigned)
 {
@@ -7309,7 +7317,7 @@ static mir_value_t vlog_lower_binary(vlog_gen_t *g, vlog_node_t v,
 
       const bool ctx_vec4 = !mir_is_null(context)
          && mir_get_class(g->mu, context) == MIR_TYPE_VEC4
-         && !g->in_island_comb && !g->in_island_ff;
+         && !vlog_compiled_two_state(g);
       type = ctx_vec4
          ? mir_vec4_type(g->mu, size, issigned)
          : vlog_vec_type(g, size, issigned);
@@ -7364,7 +7372,7 @@ static mir_value_t vlog_lower_binary(vlog_gen_t *g, vlog_node_t v,
       skip_bb = mir_add_block(g->mu);
 
       // TODO: use a phi
-      t_logic = (g->two_state && (g->in_island_comb || g->in_island_ff))
+      t_logic = (g->two_state && vlog_compiled_two_state(g))
          ? mir_vec2_type(g->mu, 1, false) : mir_vec4_type(g->mu, 1, false);
       var = mir_add_var(g->mu, t_logic, MIR_NULL_STAMP,
                         ident_uniq("shortcircuit"), MIR_VAR_TEMP);
@@ -12272,8 +12280,7 @@ static mir_value_t vlog_lower_with_context_1(vlog_gen_t *g, vlog_node_t v,
 
          const bool want_vec2 = g->two_state
             && (number_is_defined(num)
-                || ((g->in_island_comb || g->in_island_ff)
-                    && !g->preserve_xz));
+                || (vlog_compiled_two_state(g) && !g->preserve_xz));
 
          if (vlog_kind(v) == V_NUMBER && issigned && width <= 64
              && !(vlog_flags(v) & VLOG_F_FILL) && !mir_is_null(context)
@@ -12569,7 +12576,7 @@ static mir_value_t vlog_lower_with_context_1(vlog_gen_t *g, vlog_node_t v,
          mir_type_t type;
          const bool ctx_vec4 = !mir_is_null(context)
             && mir_get_class(g->mu, context) == MIR_TYPE_VEC4
-            && !g->in_island_comb && !g->in_island_ff;
+            && !vlog_compiled_two_state(g);
          if (optype == NULL
              && (vlog_is_real(left_expr) || vlog_is_real(right_expr))
              && (mir_is_null(context) || mir_is_vector_type(g->mu, context))) {
