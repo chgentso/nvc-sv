@@ -363,6 +363,8 @@ struct _rt_island_mgr {
    A(rt_island_t *)        islands;
    A(rt_island_t *)        dirty_q;
    A(rt_island_t *)        defer_dirty_q;
+   A(rt_island_sig_t *)    defer_in_q;     // SV inputs deposited by blocking
+                                           // assignments, seen next delta
    A(rt_island_t *)        defer_direct_q;
    A(island_defer_put_t)   defer_put_q;
    A(rt_island_domain_t *) ff_sample_q;
@@ -1537,6 +1539,20 @@ static void island_add_comb_flush_sig(rt_island_t *isl,
       island_add_obs_sig(isl, s->sig_idx);
 }
 
+static void island_input_dirty(rt_island_t *isl, const rt_island_sig_t *s)
+{
+   island_mark_in_dirty(isl, s->in_idx);
+   isl->has_dirty_inputs = true;
+   if (isl->cluster != NULL) {
+      rt_super_island_t *cl = isl->cluster;
+      cl->has_dirty_inputs = true;
+      if (!isl->in_cl_dirty_in) {
+         isl->in_cl_dirty_in = true;
+         cl->dirty_in_list[cl->n_dirty_in++] = isl;
+      }
+   }
+}
+
 void rt_island_input_watch_inline(rt_model_t *m, void *user, bool defer_comb)
 {
    rt_island_sig_t *s = user;
@@ -1551,16 +1567,23 @@ void rt_island_input_watch_inline(rt_model_t *m, void *user, bool defer_comb)
       // islands the value was already x (island_layout_arm)
       *(uint64_t *)(isl->state + s->a_off - 8) = 1;
    }
-   island_mark_in_dirty(isl, s->in_idx);
-   isl->has_dirty_inputs = true;
-   if (isl->cluster != NULL) {
-      rt_super_island_t *cl = isl->cluster;
-      cl->has_dirty_inputs = true;
-      if (!isl->in_cl_dirty_in) {
-         isl->in_cl_dirty_in = true;
-         cl->dirty_in_list[cl->n_dirty_in++] = isl;
+   if (unlikely(defer_comb) && !isl->is_vhdl && isl->ndomains != 0) {
+      // A blocking assignment of a process outside the island, in the
+      // process phase of this delta cycle: the flip-flops sampled at the
+      // end of it see the old value, as the processes they replace do
+      // (the nets, continuous assignments and ports behind the input
+      // update in the next delta cycle).  An island without flip-flops
+      // only reads its inputs when its combinational code runs, which is
+      // deferred below
+      if (!s->in_defer_in) {
+         s->in_defer_in = true;
+         APUSH(isl->mgr->defer_in_q, s);
       }
+      if (s->flags & RT_ISIG_COMB_READ)
+         rt_island_request_delta(m);
+      return;
    }
+   island_input_dirty(isl, s);
    if (s->flags & RT_ISIG_COMB_READ) {
       if (unlikely(defer_comb)) {
          if (!isl->in_defer_dirty) {
@@ -1575,6 +1598,8 @@ void rt_island_input_watch_inline(rt_model_t *m, void *user, bool defer_comb)
 }
 
 static void island_apply_direct_outs(rt_island_t *isl);
+static inline void island_sync_in_desc(rt_island_t *isl,
+                                       const rt_island_in_desc_t *d, bool act);
 static void island_apply_deferred_puts(rt_island_mgr_t *mgr);
 static void island_spec_tick(rt_island_mgr_t *mgr);
 static void island_spec_reset(rt_island_mgr_t *mgr);
@@ -1610,6 +1635,25 @@ void rt_island_promote_deferred(rt_island_mgr_t *mgr)
          island_apply_direct_outs(isl);
       }
       mgr->defer_direct_q.count = 0;
+   }
+
+   if (unlikely(mgr->defer_in_q.count > 0)) {
+      // Inputs of SV islands deposited by blocking assignments in the
+      // previous delta cycle
+      const unsigned ni = mgr->defer_in_q.count;
+      for (unsigned i = 0; i < ni; i++) {
+         rt_island_sig_t *s = mgr->defer_in_q.items[i];
+         s->in_defer_in = false;
+         rt_island_t *isl = s->isl;
+         // The value now, before the processes of this delta cycle run
+         if (likely(isl->in_descs != NULL))
+            island_sync_in_desc(isl, &(isl->in_descs[s->in_idx]), isl->act_on);
+         else
+            island_input_dirty(isl, s);
+         if (s->flags & RT_ISIG_COMB_READ)
+            island_mark_dirty(s->isl);
+      }
+      mgr->defer_in_q.count = 0;
    }
 
    if (likely(mgr->defer_dirty_q.count == 0))
@@ -2118,6 +2162,7 @@ void rt_island_mgr_free(rt_island_mgr_t *mgr)
    ACLEAR(mgr->islands);
    ACLEAR(mgr->dirty_q);
    ACLEAR(mgr->defer_dirty_q);
+   ACLEAR(mgr->defer_in_q);
    ACLEAR(mgr->defer_direct_q);
    for (unsigned i = 0; i < mgr->defer_put_q.count; i++)
       free(mgr->defer_put_q.items[i].buf);
@@ -9563,6 +9608,9 @@ void rt_island_reset_all(rt_island_mgr_t *mgr)
    mgr->late_pending = false;
    mgr->dirty_q.count = 0;
    mgr->defer_dirty_q.count = 0;
+   for (unsigned i = 0; i < mgr->defer_in_q.count; i++)
+      mgr->defer_in_q.items[i]->in_defer_in = false;
+   mgr->defer_in_q.count = 0;
    mgr->defer_direct_q.count = 0;
    for (unsigned i = 0; i < mgr->defer_put_q.count; i++)
       free(mgr->defer_put_q.items[i].buf);
@@ -11557,7 +11605,8 @@ static bool island_sample_domain(jit_t *jit, rt_island_domain_t *dom,
       // from rt_signal_t before sampling SV flip-flops.
       for (uint32_t j = 0; j < isl->n_in_sigs; j++) {
          const rt_island_sig_t *s = &(isl->sigs[isl->in_sigs[j]]);
-         if (!(s->flags & RT_ISIG_DIRECT_LINK) && s->sig != NULL)
+         if (!(s->flags & RT_ISIG_DIRECT_LINK) && s->sig != NULL
+             && !s->in_defer_in)
             island_sync_in_sig(isl, s);
       }
       island_clear_in_dirty(isl);
