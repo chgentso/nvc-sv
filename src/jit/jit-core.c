@@ -90,7 +90,6 @@ static inline void jit_cond_wait(jit_cond_t *c, jit_mutex_t *m) {
 #define FUNC_HASH_SZ         1024
 #define FUNC_LIST_SZ         512
 #define COMPILE_TIMEOUT      10000
-#define JIT_POOL_MAX_WORKERS 4
 
 typedef struct _linked_tlab linked_tlab_t;
 typedef struct _jit_pool    jit_pool_t;
@@ -112,7 +111,6 @@ struct _jit_pool {
    unsigned       cap;
    unsigned       in_flight;
    unsigned       next_worker;
-   unsigned       main_workers;
    jit_func_t   **spec;
    unsigned       spec_head;
    unsigned       spec_count;
@@ -1473,17 +1471,16 @@ static void *jit_pool_worker(void *arg)
 
    // With more than one worker the second one prefers the functions that
    // were hot in an earlier run, so those start compiling at their first
-   // call and the others still get what is hot now first
+   // call while all workers still drain the current-hot queue whenever
+   // there is no speculative work pending
    jit_mutex_lock(&pool->mtx);
    const unsigned id = pool->next_worker++;
-   const bool prefer_spec = (id == 1);
-   const bool spec_only = (id >= pool->main_workers);
+   const bool prefer_spec = (pool->nworkers > 1 && id == 1);
    jit_mutex_unlock(&pool->mtx);
 
    for (;;) {
       jit_mutex_lock(&pool->mtx);
-      while (!pool->stop && pool->spec_count == 0
-             && (spec_only || pool->count == 0))
+      while (!pool->stop && pool->count == 0 && pool->spec_count == 0)
          jit_cond_wait(&pool->cv, &pool->mtx);
 
       if (pool->stop) {
@@ -1492,8 +1489,7 @@ static void *jit_pool_worker(void *arg)
       }
 
       jit_job_t job;
-      if (pool->count > 0 && !spec_only
-          && (!prefer_spec || pool->spec_count == 0)) {
+      if (pool->count > 0 && (!prefer_spec || pool->spec_count == 0)) {
          job = pool->queue[pool->head];
          pool->head = (pool->head + 1u) & (pool->cap - 1u);
          pool->count--;
@@ -1539,18 +1535,17 @@ static jit_pool_t *jit_pool_ensure(jit_t *j)
    if (jit_is_shutdown(j))
       return NULL;
 
-   const int sim_threads = opt_get_int(OPT_SIM_THREADS);
-   const unsigned req = sim_threads > 1
-      ? (unsigned)MIN(JIT_POOL_MAX_WORKERS, sim_threads)
-      : 1u;
-   // A second worker for functions that were hot in an earlier run while
-   // the code cache is filled
-   const unsigned nworkers = MIN(MAX(req, 2u), thread_max_workers());
+   const int req = opt_get_int(OPT_JIT_WORKERS);
+   if (req <= 0)
+      return NULL;
+
+   const int sim_threads = MAX(1, opt_get_int(OPT_SIM_THREADS));
+   const int budget = MAX(1, MAX_THREADS - sim_threads - 4);
+   const unsigned nworkers = (unsigned)MIN(req, budget);
 
    pool = xcalloc(sizeof(jit_pool_t));
    pool->jit      = j;
    pool->nworkers = nworkers;
-   pool->main_workers = MIN(req, nworkers);
    pool->cap      = 64;
    pool->queue    = xcalloc_array(pool->cap, sizeof(jit_job_t));
    pool->workers  = xcalloc_array(nworkers, sizeof(nvc_thread_t *));
@@ -1599,7 +1594,7 @@ static void jit_pool_enqueue(jit_pool_t *pool, jit_func_t *f, jit_tier_t *tier)
    pool->queue[pool->tail] = (jit_job_t){ .func = f, .tier = tier };
    pool->tail = (pool->tail + 1u) & (pool->cap - 1u);
    pool->count++;
-   jit_cond_broadcast(&pool->cv);
+   jit_cond_signal(&pool->cv);
    jit_mutex_unlock(&pool->mtx);
 }
 
@@ -1626,7 +1621,7 @@ static void jit_pool_enqueue_spec(jit_pool_t *pool, jit_func_t *f)
       (pool->spec_head + pool->spec_count) & (pool->spec_cap - 1u);
    pool->spec[tail] = f;
    pool->spec_count++;
-   jit_cond_broadcast(&pool->cv);
+   jit_cond_signal(&pool->cv);
    jit_mutex_unlock(&pool->mtx);
 }
 
@@ -1690,7 +1685,8 @@ void jit_tier_up(jit_func_t *f)
    if (load_acquire(&f->state) != JIT_FUNC_READY || f->irbuf == NULL)
       jit_fill_irbuf(f);
 
-   const bool async = opt_get_int(OPT_JIT_ASYNC) && thread_max_workers() > 1;
+   const bool async = opt_get_int(OPT_JIT_ASYNC)
+      && opt_get_int(OPT_JIT_WORKERS) > 0;
 
    if (f->was_hot) {
       f->was_hot = 0;
@@ -1740,7 +1736,7 @@ void jit_tier_recompile(jit_func_t *f,
    if (load_acquire(&f->state) != JIT_FUNC_READY || f->irbuf == NULL)
       jit_fill_irbuf(f);
 
-   if (opt_get_int(OPT_JIT_ASYNC) && thread_max_workers() > 1) {
+   if (opt_get_int(OPT_JIT_ASYNC) && opt_get_int(OPT_JIT_WORKERS) > 0) {
       jit_pool_t *pool = jit_pool_ensure(f->jit);
       if (pool != NULL) {
          jit_pool_enqueue(pool, f, tier);

@@ -3447,7 +3447,8 @@ START_TEST(test_fatal_exit_async_llvm)
    opt_set_int(OPT_JIT_CACHE, 0);
    opt_set_int(OPT_JIT_THRESHOLD, 1);
    opt_set_int(OPT_JIT_ASYNC, 1);
-   opt_set_int(OPT_SIM_THREADS, 2);
+   opt_set_int(OPT_SIM_THREADS, 1);
+   opt_set_int(OPT_JIT_WORKERS, 2);
 
    for (int iter = 0; iter < 8; iter++) {
       int pfd[2];
@@ -3503,6 +3504,262 @@ START_TEST(test_fatal_exit_async_llvm)
 }
 END_TEST
 #endif
+#endif
+
+START_TEST(test_jit_workers_option)
+{
+   unsetenv("NVC_JIT_WORKERS");
+   unsetenv("NVC_THREADS");
+   set_default_options();
+
+   ck_assert_int_eq(opt_get_int(OPT_SIM_THREADS), 1);
+   const int def = opt_get_int(OPT_JIT_WORKERS);
+   if (thread_max_workers() > 1) {
+      ck_assert_int_ge(def, 1);
+      ck_assert_int_le(def, 4);
+      ck_assert_int_eq(def, MIN(4, MAX(1, (int)thread_max_workers() / 2)));
+   }
+   else
+      ck_assert_int_eq(def, 0);
+
+   setenv("NVC_JIT_WORKERS", "0", 1);
+   set_default_options();
+   ck_assert_int_eq(opt_get_int(OPT_JIT_WORKERS), 0);
+   ck_assert_int_eq(opt_get_int(OPT_SIM_THREADS), 1);
+
+   setenv("NVC_JIT_WORKERS", "1", 1);
+   set_default_options();
+   ck_assert_int_eq(opt_get_int(OPT_JIT_WORKERS), 1);
+   ck_assert_int_eq(opt_get_int(OPT_SIM_THREADS), 1);
+
+   setenv("NVC_JIT_WORKERS", "4", 1);
+   set_default_options();
+   ck_assert_int_eq(opt_get_int(OPT_JIT_WORKERS), 4);
+   ck_assert_int_eq(opt_get_int(OPT_SIM_THREADS), 1);
+
+   setenv("NVC_JIT_WORKERS", "8", 1);
+   set_default_options();
+   ck_assert_int_eq(opt_get_int(OPT_JIT_WORKERS), 8);
+   ck_assert_int_eq(opt_get_int(OPT_SIM_THREADS), 1);
+
+   setenv("NVC_JIT_WORKERS", "9999", 1);
+   set_default_options();
+   ck_assert_int_eq(opt_get_int(OPT_JIT_WORKERS),
+                    MAX(1, MAX_THREADS - 1 - 4));
+   ck_assert_int_eq(opt_get_int(OPT_SIM_THREADS), 1);
+
+   unsetenv("NVC_JIT_WORKERS");
+   set_default_options();
+}
+END_TEST
+
+typedef struct {
+   int      done;
+   int      main_calls;
+   int      delay_us;
+   uint64_t tid_mask;
+} pool_test_ctx_t;
+
+static pool_test_ctx_t pool_test_ctx;
+
+static void *pool_test_init(jit_t *j)
+{
+   (void)j;
+   return &pool_test_ctx;
+}
+
+static void pool_test_cgen(jit_t *j, jit_handle_t handle, void *context)
+{
+   (void)j;
+   (void)handle;
+   pool_test_ctx_t *ctx = context;
+   const int tid = thread_id();
+   if (tid == 0)
+      atomic_add(&ctx->main_calls, 1);
+   else if (tid > 0 && tid < 64)
+      __atomic_fetch_or(&ctx->tid_mask, UINT64_C(1) << tid, __ATOMIC_SEQ_CST);
+
+   if (ctx->delay_us > 0)
+      thread_sleep(ctx->delay_us);
+
+   atomic_add(&ctx->done, 1);
+}
+
+static void pool_test_cleanup(void *context)
+{
+   (void)context;
+}
+
+START_TEST(test_jit_pool_workers)
+{
+   const jit_plugin_t plugin = {
+      .init    = pool_test_init,
+      .cgen    = pool_test_cgen,
+      .cleanup = pool_test_cleanup,
+   };
+
+   const char *body =
+      "RECV  R0, #0       \n"
+      "ADD   R0, R0, #1   \n"
+      "SEND  #0, R0       \n"
+      "RET                \n";
+
+   // NVC_JIT_WORKERS=0 compiles synchronously on the main thread
+   opt_set_int(OPT_SIM_THREADS, 1);
+   opt_set_int(OPT_JIT_ASYNC, 1);
+   opt_set_int(OPT_JIT_WORKERS, 0);
+   pool_test_ctx = (pool_test_ctx_t){};
+
+   {
+      jit_t *j = jit_new(NULL, NULL);
+      jit_add_tier(j, 1, &plugin);
+      tlab_t tlab = jit_null_tlab(j);
+
+      for (int i = 0; i < 8; i++) {
+         char name[32];
+         snprintf(name, sizeof(name), "POOL_SYNC_%d", i);
+         jit_handle_t h = jit_assemble(j, ident_new(name), body);
+         jit_scalar_t result, p0 = { .integer = i };
+         fail_unless(jit_fastcall(j, h, &result, p0, p0, &tlab));
+         ck_assert_int_eq(result.integer, i + 1);
+      }
+
+      ck_assert_int_eq(atomic_load(&pool_test_ctx.done), 8);
+      ck_assert_int_eq(atomic_load(&pool_test_ctx.main_calls), 8);
+      ck_assert_uint_eq(atomic_load(&pool_test_ctx.tid_mask), 0);
+
+      jit_free(j);
+   }
+
+   // NVC_JIT_WORKERS=4 with OPT_SIM_THREADS=1 drains the hot queue across
+   // multiple worker threads concurrently
+   opt_set_int(OPT_SIM_THREADS, 1);
+   opt_set_int(OPT_JIT_ASYNC, 1);
+   opt_set_int(OPT_JIT_WORKERS, 4);
+   pool_test_ctx = (pool_test_ctx_t){ .delay_us = 5000 };
+
+   {
+      jit_t *j = jit_new(NULL, NULL);
+      jit_add_tier(j, 1, &plugin);
+      tlab_t tlab = jit_null_tlab(j);
+
+      for (int i = 0; i < 16; i++) {
+         char name[32];
+         snprintf(name, sizeof(name), "POOL_PAR_%d", i);
+         jit_handle_t h = jit_assemble(j, ident_new(name), body);
+         jit_scalar_t result, p0 = { .integer = i };
+         fail_unless(jit_fastcall(j, h, &result, p0, p0, &tlab));
+         ck_assert_int_eq(result.integer, i + 1);
+      }
+
+      for (int wait = 0; wait < 5000 && atomic_load(&pool_test_ctx.done) < 16;
+           wait++)
+         thread_sleep(1000);
+
+      ck_assert_int_eq(atomic_load(&pool_test_ctx.done), 16);
+      ck_assert_int_eq(atomic_load(&pool_test_ctx.main_calls), 0);
+
+      const uint64_t mask = atomic_load(&pool_test_ctx.tid_mask);
+      const int distinct = __builtin_popcountll(mask);
+      ck_assert_int_ge(distinct, 2);
+      ck_assert_int_le(distinct, 4);
+
+      jit_free(j);
+   }
+}
+END_TEST
+
+#ifdef ENABLE_LLVM
+static void build_pool_add_unit(const char *name, int64_t delta)
+{
+   mir_context_t *mc = get_mir();
+
+   mir_unit_t *mu = mir_unit_new(mc, ident_new(name), NULL,
+                                 MIR_UNIT_FUNCTION, NULL);
+
+   mir_type_t t_i64 = mir_int_type(mu, INT64_MIN, INT64_MAX);
+   mir_set_result(mu, t_i64);
+
+   mir_add_param(mu, mir_context_type(mu, ident_new("WORK")), MIR_NULL_STAMP,
+                 ident_new("context"));
+   mir_value_t x = mir_add_param(mu, t_i64, MIR_NULL_STAMP, ident_new("x"));
+
+   mir_value_t r = mir_build_add(mu, t_i64, x, mir_const(mu, t_i64, delta));
+   mir_build_return(mu, r);
+
+   mir_optimise(mu, MIR_PASS_O1);
+   mir_put_unit(mc, mu);
+}
+
+START_TEST(test_jit_pool_llvm_concurrent)
+{
+   enum { NFUNCS = 12 };
+   char names[NFUNCS][32];
+   for (int i = 0; i < NFUNCS; i++) {
+      snprintf(names[i], sizeof(names[i]), "WORK.JITPOOL.FN_%d", i);
+      build_pool_add_unit(names[i], i + 1);
+   }
+
+   // Concurrent LLVM tier-up across 4 JIT workers with OPT_SIM_THREADS=1
+   opt_set_int(OPT_JIT_CACHE, 0);
+   opt_set_int(OPT_JIT_THRESHOLD, 1);
+   opt_set_int(OPT_JIT_ASYNC, 1);
+   opt_set_int(OPT_SIM_THREADS, 1);
+   opt_set_int(OPT_JIT_WORKERS, 4);
+
+   {
+      jit_t *j = jit_new(get_registry(), get_mir());
+      jit_register_llvm_plugin(j);
+
+      jit_handle_t handles[NFUNCS];
+      for (int i = 0; i < NFUNCS; i++)
+         handles[i] = jit_lazy_compile(j, ident_new(names[i]));
+
+      // Trigger tier-up for all functions
+      for (int i = 0; i < NFUNCS; i++)
+         ck_assert_int_eq(jit_call(j, handles[i], NULL, (int64_t)10).integer,
+                          10 + i + 1);
+
+      int compiled = 0;
+      for (int round = 0; round < 30000 && compiled < NFUNCS; round++) {
+         compiled = 0;
+         for (int i = 0; i < NFUNCS; i++) {
+            const int64_t x = 100 + round + i;
+            ck_assert_int_eq(jit_call(j, handles[i], NULL, x).integer,
+                             x + i + 1);
+            if (load_acquire(&jit_get_func(j, handles[i])->entry) != jit_interp)
+               compiled++;
+         }
+         if (compiled < NFUNCS)
+            thread_sleep(1000);
+      }
+
+      ck_assert_int_eq(compiled, NFUNCS);
+
+      for (int i = 0; i < NFUNCS; i++)
+         ck_assert_int_eq(jit_call(j, handles[i], NULL, (int64_t)42).integer,
+                          42 + i + 1);
+
+      jit_free(j);
+   }
+
+   // NVC_JIT_WORKERS=0 compiles synchronously on first tier-up call
+   opt_set_int(OPT_JIT_WORKERS, 0);
+   {
+      jit_t *j = jit_new(get_registry(), get_mir());
+      jit_register_llvm_plugin(j);
+
+      for (int i = 0; i < NFUNCS; i++) {
+         jit_handle_t h = jit_lazy_compile(j, ident_new(names[i]));
+         ck_assert_int_eq(jit_call(j, h, NULL, (int64_t)7).integer, 7 + i + 1);
+         ck_assert_ptr_ne(load_acquire(&jit_get_func(j, h)->entry), jit_interp);
+         ck_assert_int_eq(jit_call(j, h, NULL, (int64_t)9).integer, 9 + i + 1);
+      }
+
+      jit_free(j);
+   }
+}
+END_TEST
 #endif
 
 Suite *get_jit_tests(void)
@@ -3571,6 +3828,8 @@ Suite *get_jit_tests(void)
    tcase_add_test(tc, test_cache_multi_instance);
    tcase_add_test(tc, test_cache_binary_id);
    tcase_add_test(tc, test_shift_range);
+   tcase_add_test(tc, test_jit_workers_option);
+   tcase_add_test(tc, test_jit_pool_workers);
 #ifdef ENABLE_LLVM
    tcase_add_test(tc, test_llvm_no_slp);
    tcase_add_test(tc, test_llvm_huge_reopt);
@@ -3578,6 +3837,7 @@ Suite *get_jit_tests(void)
    tcase_add_test(tc, test_cache_cold_warm_and_corrupt);
    tcase_add_test(tc, test_cache_hot_hints);
    tcase_add_test(tc, test_loop_tier_up);
+   tcase_add_test(tc, test_jit_pool_llvm_concurrent);
 #ifndef __MINGW32__
    tcase_add_test(tc, test_fatal_exit_async_llvm);
 #endif

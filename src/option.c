@@ -222,6 +222,30 @@ static int get_sim_threads_env(void)
    return (int)val;
 }
 
+static int get_jit_workers_env(void)
+{
+   const char *env = getenv("NVC_JIT_WORKERS");
+   if (env == NULL || *env == '\0') {
+      const int maxw = (int)thread_max_workers();
+      if (maxw <= 1)
+         return 0;
+      return MIN(4, MAX(1, maxw / 2));
+   }
+
+   char *eptr = NULL;
+   const long val = strtol(env, &eptr, 10);
+   if (eptr == env || *eptr != '\0' || val < 0)
+      fatal("invalid value '%s' for NVC_JIT_WORKERS "
+            "(expected non-negative integer)", env);
+
+   if (val == 0)
+      return 0;
+
+   const int sim_threads = MAX(1, opt_get_int(OPT_SIM_THREADS));
+   const int budget = MAX(1, MAX_THREADS - sim_threads - 4);
+   return (int)MIN(val, (long)budget);
+}
+
 void set_default_options(void)
 {
    opt_set_int(OPT_RT_STATS, 0);
@@ -303,6 +327,7 @@ void set_default_options(void)
    opt_set_int(OPT_TWO_STATE, get_two_state_env());
    opt_set_int(OPT_ISLAND_SPEC, get_bool_env("NVC_ISLAND_SPEC", 1));
    opt_set_int(OPT_SIM_THREADS, get_sim_threads_env());
+   opt_set_int(OPT_JIT_WORKERS, get_jit_workers_env());
    opt_set_int(OPT_REPORT_ORDER, get_report_order_env());
    opt_set_int(OPT_SV_ENGINE, get_sv_engine_env());
 }
