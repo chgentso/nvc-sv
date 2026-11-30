@@ -39830,7 +39830,7 @@ static void vlog_lower_genvar_decl(vlog_gen_t *g, vlog_node_t v)
 
    mir_value_t var = mir_add_var(g->mu, ti->type, MIR_NULL_STAMP,
                                  vlog_ident(v), 0);
-   mir_build_store(g->mu, var, mir_const_vec(g->mu, ti->type, ~0, ~0));
+   mir_build_store(g->mu, var, vlog_lower_x(g, ti->type));
 
    mir_put_object(g->mu, v, var);
 }

@@ -3595,3 +3595,4 @@ vlog_island_blockdep1 shell
 vlog_readmem_2state1 shell
 vlog_inside_wild1 shell
 vlog_2state_paramxz1 shell
+vlog_2state_genvar1 shell
