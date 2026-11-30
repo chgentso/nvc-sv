@@ -2569,11 +2569,32 @@ static bool check_expr(check_ctx_t *cc, vlog_node_t v)
          fail_proc(cc, IPROC_EJ_UNSUPPORTED_EXPR);
          return false;
       }
-      for (unsigned i = 0; i < vlog_params(v); i++) {
-         if (!check_expr(cc, vlog_param(v, i)))
-            return false;
+      {
+         vlog_node_t fn = vlog_ref(v);
+         const unsigned nports = vlog_ports(fn);
+         for (unsigned i = 0; i < vlog_params(v); i++) {
+            vlog_node_t a = vlog_param(v, i);
+            vlog_node_t port = i < nports ? vlog_port(fn, i) : NULL;
+            const bool writes = port != NULL
+               && vlog_kind(port) == V_TF_PORT_DECL
+               && vlog_kind(a) != V_EMPTY
+               && vlog_subkind(port) != V_PORT_INPUT
+               && !(vlog_subkind(port) == V_PORT_REF
+                    && (vlog_flags(port) & VLOG_F_CONST));
+            if (writes) {
+               // An output, inout or ref argument is a write of the
+               // actual by the calling process (inout and ref also read
+               // it)
+               const bool rmw = vlog_subkind(port) != V_PORT_OUTPUT;
+               if (!check_lvalue(cc, a, false, rmw))
+                  return false;
+               record_lvalue_write_ranges(cc, a);
+            }
+            else if (!check_expr(cc, a))
+               return false;
+         }
+         return check_func_body(cc, fn);
       }
-      return check_func_body(cc, vlog_ref(v));
 
    case V_SYS_FCALL:
       if (!is_pure_systf(v)) {
