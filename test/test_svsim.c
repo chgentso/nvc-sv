@@ -1421,6 +1421,79 @@ START_TEST(test_rt_ingress)
 END_TEST
 
 ////////////////////////////////////////////////////////////////////////////////
+// Blocking ingress at a clock edge: flip-flops sampling in that delta see the
+// old value while combinational cones settle in the same slot, and the next
+// clock edge sees the new value (armed after sample)
+
+enum { S8B_CLK, S8B_D, S8B_W, S8B_Q, S8B_NNETS };
+
+CONE_FN(s8b_w)
+{
+   (void)mode;
+   uint64_t v;
+   bool k = tget(tm, ctx, S8B_D, &v);
+   tset_val(tm, ctx, S8B_W, (v ^ 0xf) & 0xff, k);
+   return SVSIM_OK;
+}
+
+CONE_FN(s8b_q)
+{
+   if (mode == SVSIM_MODE_SAMPLE) {
+      uint64_t v;
+      bool k = tget(tm, ctx, S8B_W, &v);
+      ctx->shadow[0] = v;
+      ctx->shadow[1] = k ? 0 : 1;
+   }
+   else
+      tset_val(tm, ctx, S8B_Q, ctx->shadow[0], ctx->shadow[1] == 0);
+   return SVSIM_OK;
+}
+
+START_TEST(test_rt_blocking_edge)
+{
+   tkernel_t k;
+   tk_init(&k);
+
+   const uint32_t pub = SVSIM_NET_PUB | SVSIM_NET_OUTPUT;
+   const tnet_t n[] = {
+      { "clk", 1, SVSIM_NET_INPUT, false, fake_sig(1, 0, 0) },
+      { "d", 8, SVSIM_NET_INPUT, false, fake_sig(8, 1, 0) },
+      { "w", 8, pub, false, SIG_X(8) },
+      { "q", 8, pub, false, fake_sig(8, 0, 0) },
+   };
+   const tedge_t e[] = { { S8B_CLK, SVSIM_EDGE_POS, false } };
+   const tcone_t c[] = {
+      { SVSIM_CONE_ASSIGN, 0, { S8B_D }, 1, { S8B_W }, 1, -1, s8b_w },
+      { SVSIM_CONE_FF, 0, { S8B_W }, 1, { S8B_Q }, 1, 0, s8b_q },
+   };
+   tmod_t *tm = tmod_new(k.mgr, "m", n, S8B_NNETS, e, 1, c, 2);
+   tinst_t *ti = tinst_new(k.mgr, tm, n, NULL);
+   ck_assert(rt_svsim_finish_now(k.mgr));
+
+   const uint32_t gclk = rt_svsim_net_id(&(ti->ctx), S8B_CLK);
+   const uint32_t gd = rt_svsim_net_id(&(ti->ctx), S8B_D);
+   // At t=10 delta 0: clk rises in update phase, blocking write updates d=2
+   // in the same delta.  The FF must sample old w (1^0xf = 0xe = 14) while
+   // comb w updates to 2^0xf = 0xd = 13 in the same time step.  At t=20 the
+   // FF samples 13 (proving the deferred write armed it after the t=10 sample).
+   tk_stim(&k, 10, 0, ST_UPDATE, gclk, 1, 0);
+   tk_stim(&k, 10, 0, ST_BLOCKING, gd, 2, 0);
+   tk_stim(&k, 15, 0, ST_UPDATE, gclk, 0, 0);
+   tk_stim(&k, 20, 0, ST_UPDATE, gclk, 1, 0);
+   tk_run(&k, 100);
+
+   ck_assert_str_eq(tk_events(&k, rt_svsim_net_id(&(ti->ctx), S8B_W)),
+                    "init=14 10+1=13");
+   ck_assert_str_eq(tk_events(&k, rt_svsim_net_id(&(ti->ctx), S8B_Q)),
+                    "10+2=14 20+1=13");
+
+   tk_free(&k);
+   free(ti);
+   TFREE_MOD(tm);
+}
+END_TEST
+
+////////////////////////////////////////////////////////////////////////////////
 // Time zero (K0 rule 5): assignment outputs of initialised inputs are
 // events at 0+1, always_comb outputs computed at time zero are not, always
 // @* waits for a first event, a process behind an assignment output at 0+2
@@ -1751,6 +1824,7 @@ Suite *get_svsim_tests(void)
    tcase_add_test(tc, test_rt_x_edges);
    tcase_add_test(tc, test_rt_oscillation);
    tcase_add_test(tc, test_rt_ingress);
+   tcase_add_test(tc, test_rt_blocking_edge);
    tcase_add_test(tc, test_rt_time_zero);
    tcase_add_test(tc, test_rt_pulse);
    tcase_add_test(tc, test_rt_wide);

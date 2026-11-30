@@ -5889,8 +5889,10 @@ static void model_cycle_body(rt_model_t *m)
       // Continuous assignments of the kernel woken by svsim outputs run
       // before the processes too, and may change svsim inputs
       // (and RTL islands woken by them)
+      rt_svsim_set_update_loop(m->svsim, true);
       for (unsigned pass = 0; pass < 16; pass++) {
          if (!rt_svsim_eval(m, m->svsim, SVSIM_SLOT_UPDATE)) {
+            rt_svsim_set_update_loop(m->svsim, false);
             m->force_stop = true;
             return;
          }
@@ -5905,6 +5907,7 @@ static void model_cycle_body(rt_model_t *m)
             if (rt_island_has_sv_dirty(m->islands)) {
                if (!rt_island_eval_sv_dirty(m->jit, m, m->islands,
                                             model_thread(m)->tlab)) {
+                  rt_svsim_set_update_loop(m->svsim, false);
                   m->force_stop = true;
                   return;
                }
@@ -5920,6 +5923,7 @@ static void model_cycle_body(rt_model_t *m)
          if (!rt_svsim_has_dirty(m->svsim))
             break;
       }
+      rt_svsim_set_update_loop(m->svsim, false);
    }
 
    if (m->shuffle)
