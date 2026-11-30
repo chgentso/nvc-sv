@@ -3593,3 +3593,4 @@ svforce_imm3    verilog,gold
 vlog_island_force_imm1 verilog
 vlog_island_blockdep1 shell
 vlog_readmem_2state1 shell
+vlog_inside_wild1 shell
