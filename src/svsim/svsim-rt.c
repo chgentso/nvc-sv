@@ -3898,6 +3898,20 @@ static void svsim_need_marks(rt_svsim_mgr_t *mgr, uint32_t g)
       inst->ctx->mark_all = 1;
 }
 
+// Changes of the kernel signal of net g enter svsim (ingress)
+static void svsim_watch_input(rt_model_t *m, rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   svsim_net_t *n = &(mgr->nets[g]);
+   assert(n->watch == NULL);
+   n->watch = watch_new(m, svsim_input_watch_cb, (void *)(uintptr_t)g,
+                        WATCH_EVENT, 1);
+   watch_set_inline_svsim(n->watch, true);
+   const bool packed = !!(n->sig->shared.flags & SIG_F_PACKED);
+   model_set_event_cb(m, n->sig, packed ? 0 : n->sig_off,
+                      packed ? n->sig->bit_width
+                      : (int)(n->width * n->nelems), n->watch);
+}
+
 static void svsim_attach_kernel(rt_svsim_mgr_t *mgr)
 {
    rt_model_t *m = mgr->model;
@@ -3917,15 +3931,8 @@ static void svsim_attach_kernel(rt_svsim_mgr_t *mgr)
       // A net a cone writes changes only through svsim and the external
       // write hooks: its publications need not come back as ingress
       if ((mgr->hot[g].flags & SVSIM_NET_INPUT) && !n->written
-          && m != NULL) {
-         n->watch = watch_new(m, svsim_input_watch_cb,
-                              (void *)(uintptr_t)g, WATCH_EVENT, 1);
-         watch_set_inline_svsim(n->watch, true);
-         const bool packed = !!(n->sig->shared.flags & SIG_F_PACKED);
-         model_set_event_cb(m, n->sig, packed ? 0 : n->sig_off,
-                            packed ? n->sig->bit_width
-                            : (int)(n->width * n->nelems), n->watch);
-      }
+          && m != NULL)
+         svsim_watch_input(m, mgr, g);
    }
 }
 
@@ -4685,7 +4692,12 @@ void rt_svsim_sync_slice_to_signal(rt_model_t *m, rt_signal_t *sig,
 void rt_svsim_on_ext_deposit(rt_model_t *m, rt_signal_t *sig)
 {
    // A value written into the kernel signal from outside (hierarchical
-   // write, $readmemh into a published net) enters like an input
+   // write, $readmemh into a published net) enters like an input.  A
+   // scheduled deposit (a hierarchical non-blocking assignment, a VPI
+   // put with a delay) changes the kernel signal only when it matures,
+   // after this call: a net a cone writes, which svsim does not watch,
+   // is watched from now on, with its kernel signal kept current so that
+   // the change of the deposited bits is all that comes back
    rt_svsim_mgr_t *mgr = *rt_svsim_model_ref(m);
    if (mgr == NULL || mgr->sig_map == NULL)
       return;
@@ -4693,6 +4705,16 @@ void rt_svsim_on_ext_deposit(rt_model_t *m, rt_signal_t *sig)
       svsim_check_fwdq(mgr, g);
       svsim_mem_unrelease(mgr, g);
       svsim_arm_writers(mgr, g);
+      svsim_net_t *n = &(mgr->nets[g]);
+      if (n->written && n->watch == NULL && n->sig != NULL) {
+         svsim_hot_t *h = &(mgr->hot[g]);
+         if (!(h->flags & SVSIM_NET_PUB))
+            svsim_sync_silent(mgr, g);
+         h->flags |= SVSIM_NET_PUB | SVSIM_NET_WATCHED;
+         svsim_need_marks(mgr, g);
+         svsim_mtab_update(mgr, g);
+         svsim_watch_input(m, mgr, g);
+      }
       svsim_ingest_signal(mgr, g, model_blocking_update(m));
    }
 }

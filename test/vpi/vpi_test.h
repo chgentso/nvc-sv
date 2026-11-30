@@ -157,6 +157,7 @@ void vpi_island5_startup(void);
 void vpi_genvar1_startup(void);
 void vpi_island_cb1_startup(void);
 void vpi_island_mem1_startup(void);
+void vpi_svsim_dep1_startup(void);
 void vpi_access1_startup(void);
 // The late-observer probe, for every test named vpi_probe*
 void vpi_probe_startup(void);
