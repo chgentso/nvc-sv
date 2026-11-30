@@ -861,10 +861,11 @@ for its longer start-up on large, mostly synthesisable designs.
 chooses between them for each top-level Verilog subtree of the design (an
 instance of the top-level module, or a Verilog instance below VHDL):
 .Cm fast
-when the subtree has many processes, many flip-flops spread over many
-clock groups, or wide datapaths, almost all of its processes that write
-nets can be compiled, and its ports
-are few compared to its nets; the RTL islands otherwise.  VHDL always runs
+when the subtree has many processes, many flip-flops, many flip-flops
+spread over many clock groups, or wide datapaths, almost all of its
+processes that write nets can be compiled, and its ports are few
+compared to its nets; the RTL islands otherwise.  A small subtree runs
+in the engine of the rest of the design.  VHDL always runs
 in RTL islands.  The engine, and with
 .Cm auto
 the choices, are stored with the elaborated design; the

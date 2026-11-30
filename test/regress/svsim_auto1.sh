@@ -2,7 +2,8 @@ set -xe
 
 # --sv-engine=auto chooses svsim or the RTL islands for each top-level
 # Verilog subtree (u_big, u_noisy, u_wide below svsim_auto1); the top-level
-# module follows a subtree that runs in svsim.  The choice is made when the design is elaborated
+# module follows a subtree that runs in svsim and small subtrees follow
+# the top-level module.  The choice is made when the design is elaborated
 # and kept in the library: the run does not choose again.  The thresholds
 # are lowered with NVC_SV_AUTO_* so that each reason is seen in a small
 # design.  The output never changes.
@@ -10,7 +11,7 @@ set -xe
 unset NVC_SV_ENGINE NVC_ISLAND_FAST NVC_RTL_ISLANDS NVC_SVSIM_STATS
 unset NVC_SV_AUTO_MIN_PROCS NVC_SV_AUTO_MIN_FF NVC_SV_AUTO_MIN_GROUPS
 unset NVC_SV_AUTO_MAX_KERNEL NVC_SV_AUTO_MAX_CUT NVC_SV_AUTO_MIN_WIDE
-unset NVC_SV_AUTO_WIDE_PER_PROC
+unset NVC_SV_AUTO_WIDE_PER_PROC NVC_SV_AUTO_MID_PROCS NVC_SV_AUTO_MANY_FF
 unset NVC_SV_AUTO_MIN_GUESS
 
 # Debug builds report code sizes; delta numbers may differ between engines
@@ -28,10 +29,11 @@ nvc --work=wa -a $src
 run o nvc --work=wo -r svsim_auto1
 grep -q '^end sum=1f cnt=17 x=522d8fe1cbb41679' o.txt
 
-# Default thresholds: the design is far too small for svsim
+# Default thresholds: the design is far too small for svsim; the small
+# subtrees follow the top-level module
 run de NVC_SVSIM_STATS=1 nvc --work=wa -e --sv-engine=auto svsim_auto1
-grep -q '^SVSIM-AUTO: WA.svsim_auto1.u_big (WA.AUTO1_BIG#0) -> islands: small: 34 statements' de.raw
-grep -q '^SVSIM-AUTO: WA.svsim_auto1 (WA.SVSIM_AUTO1#0) -> islands: small: 9 statements' de.raw
+grep -q '^SVSIM-AUTO: WA.svsim_auto1.u_big (WA.AUTO1_BIG#0) -> follow: small: 34 statements, as the top-level module' de.raw
+grep -q '^SVSIM-AUTO: WA.svsim_auto1 (WA.SVSIM_AUTO1#0) -> follow: small: 9 statements, as the rest of the design' de.raw
 grep -q '^SVSIM-AUTO: about 41 statements as written: the elaboration lowered for the RTL islands' de.raw
 run d NVC_SVSIM_STATS=1 nvc --work=wa -r svsim_auto1
 grep -q '^SVSIM-AUTO: 0 module bodies run in svsim, the others in the RTL islands (chosen when the design was elaborated)' d.raw
@@ -68,20 +70,29 @@ grep -q '^SVSIM-AUTO: WA.svsim_auto1.u_wide (WA.AUTO1_WIDE#0) -> islands: below'
 run g nvc --work=wa -r svsim_auto1
 diff -u o.txt g.txt
 
-# Wide datapath: u_big has a 256-bit history register
+# Many flip-flops for the number of processes
+run fe NVC_SVSIM_STATS=1 NVC_SV_AUTO_MIN_PROCS=1e6 NVC_SV_AUTO_MIN_FF=1e6 \
+    NVC_SV_AUTO_MID_PROCS=20 NVC_SV_AUTO_MANY_FF=16 \
+    nvc --work=wa -e --sv-engine=auto svsim_auto1
+grep -q '^SVSIM-AUTO: WA.svsim_auto1.u_big (WA.AUTO1_BIG#0) -> svsim: flip-flops;' fe.raw
+run f nvc --work=wa -r svsim_auto1
+diff -u o.txt f.txt
+
+# Wide datapath: u_big has a 256-bit history register; the small u_wide
+# follows the top-level module into svsim
 run we NVC_SVSIM_STATS=1 NVC_SV_AUTO_MIN_PROCS=60 NVC_SV_AUTO_MIN_FF=1e6 \
     NVC_SV_AUTO_MIN_WIDE=200 NVC_SV_AUTO_WIDE_PER_PROC=8 \
     nvc --work=wa -e --sv-engine=auto svsim_auto1
 grep -q '^SVSIM-AUTO: WA.svsim_auto1.u_big (WA.AUTO1_BIG#0) -> svsim: wide datapath;' we.raw
-grep -q '^SVSIM-AUTO: WA.svsim_auto1.u_wide (WA.AUTO1_WIDE#0) -> islands: small' \
+grep -q '^SVSIM-AUTO: WA.svsim_auto1.u_wide (WA.AUTO1_WIDE#0) -> follow: small' \
   we.raw
 run w NVC_SVSIM_STATS=1 nvc --work=wa -r svsim_auto1
-grep -q '^SVSIM: WA.AUTO1_WIDE#0 islands (auto)$' w.raw
+grep -q '^SVSIM: WA.AUTO1_WIDE#0 svsim (2 cones)$' w.raw
 diff -u o.txt w.txt
 
 # --stats prints the choice too
 run t nvc --work=wa -r --stats svsim_auto1
-grep -q '^SVSIM-AUTO: 4 module bodies run in svsim' t.raw
+grep -q '^SVSIM-AUTO: 6 module bodies run in svsim' t.raw
 
 # Elaboration and run in one command: the elaboration lowers the design
 # for the engine guessed from its size (the islands here) and, as some of
