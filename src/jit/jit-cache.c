@@ -17,14 +17,19 @@
 
 #include "util.h"
 #include "array.h"
+#include "hash.h"
 #include "ident.h"
 #include "jit/jit-cache.h"
+#include "jit/jit-exits.h"
 #include "jit/jit-priv.h"
 #include "option.h"
 #include "rt/structs.h"
+#include "sha256.h"
+#include "svsim/svsim.h"
 #include "thread.h"
 
 #include <assert.h>
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -35,11 +40,6 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
-
-#if defined __x86_64__ && (defined __GNUC__ || defined __clang__)
-#include <cpuid.h>
-#include <immintrin.h>
-#endif
 
 #if defined(__linux__) || defined(__FreeBSD__)
 #include <elf.h>
@@ -93,7 +93,7 @@ static inline void cache_cond_wait(cache_cond_t *c, cache_mutex_t *m) {
 #define JIT_CACHE_STALE_SEC 3600
 
 #define JIT_HINT_MAGIC      UINT32_C(0x4e564348)   // "NVCH"
-#define JIT_HINT_VERSION    1
+#define JIT_HINT_VERSION    2
 #define JIT_HINT_MAX        (1u << 18)
 #define JIT_HINT_FILE       "hints"
 
@@ -132,262 +132,9 @@ struct _jit_cache {
    A(uint64_t)        hint_new;
 };
 
-////////////////////////////////////////////////////////////////////////////////
-// Self-contained SHA-256
-
-typedef struct {
-   uint32_t state[8];
-   uint64_t bitlen;
-   uint8_t  buf[64];
-   size_t   buflen;
-} sha256_t;
-
-static inline uint32_t rotr32(uint32_t x, unsigned n)
-{
-   return (x >> n) | (x << (32 - n));
-}
-
-static const uint32_t sha256_k[64] = {
-   0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
-   0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
-   0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
-   0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
-   0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
-   0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
-   0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
-   0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
-   0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
-   0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
-   0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
-   0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
-   0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
-   0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
-   0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
-   0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
-};
-
-static void sha256_transform_c(sha256_t *ctx, const uint8_t block[64])
-{
-
-   uint32_t w[64];
-   for (int i = 0; i < 16; i++)
-      w[i] = ((uint32_t)block[i * 4 + 0] << 24)
-           | ((uint32_t)block[i * 4 + 1] << 16)
-           | ((uint32_t)block[i * 4 + 2] << 8)
-           | ((uint32_t)block[i * 4 + 3]);
-
-   for (int i = 16; i < 64; i++) {
-      const uint32_t s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18)
-         ^ (w[i - 15] >> 3);
-      const uint32_t s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19)
-         ^ (w[i - 2] >> 10);
-      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-   }
-
-   uint32_t a = ctx->state[0];
-   uint32_t b = ctx->state[1];
-   uint32_t c = ctx->state[2];
-   uint32_t d = ctx->state[3];
-   uint32_t e = ctx->state[4];
-   uint32_t f = ctx->state[5];
-   uint32_t g = ctx->state[6];
-   uint32_t h = ctx->state[7];
-
-   for (int i = 0; i < 64; i++) {
-      const uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
-      const uint32_t ch = (e & f) ^ ((~e) & g);
-      const uint32_t t1 = h + S1 + ch + sha256_k[i] + w[i];
-      const uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
-      const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-      const uint32_t t2 = S0 + maj;
-
-      h = g;
-      g = f;
-      f = e;
-      e = d + t1;
-      d = c;
-      c = b;
-      b = a;
-      a = t1 + t2;
-   }
-
-   ctx->state[0] += a;
-   ctx->state[1] += b;
-   ctx->state[2] += c;
-   ctx->state[3] += d;
-   ctx->state[4] += e;
-   ctx->state[5] += f;
-   ctx->state[6] += g;
-   ctx->state[7] += h;
-}
-
-#if defined __x86_64__ && (defined __GNUC__ || defined __clang__)
-#define HAVE_SHA_NI 1
-
-// The same compression function with the SHA extensions: computing cache
-// keys hashes megabytes of IR for big functions while the simulation waits
-__attribute__((target("sha,sse4.1,ssse3")))
-static void sha256_transform_ni(sha256_t *ctx, const uint8_t block[64])
-{
-   const __m128i bswap =
-      _mm_set_epi64x(0x0c0d0e0f08090a0bull, 0x0405060700010203ull);
-
-   __m128i tmp = _mm_loadu_si128((const __m128i *)&ctx->state[0]);
-   __m128i state1 = _mm_loadu_si128((const __m128i *)&ctx->state[4]);
-   tmp = _mm_shuffle_epi32(tmp, 0xb1);                // CDAB
-   state1 = _mm_shuffle_epi32(state1, 0x1b);          // EFGH
-   __m128i state0 = _mm_alignr_epi8(tmp, state1, 8);  // ABEF
-   state1 = _mm_blend_epi16(state1, tmp, 0xf0);       // CDGH
-
-   const __m128i abef_save = state0;
-   const __m128i cdgh_save = state1;
-
-   __m128i w[4];
-   for (int i = 0; i < 16; i++) {
-      if (i < 4) {
-         const __m128i m = _mm_loadu_si128((const __m128i *)(block + 16 * i));
-         w[i] = _mm_shuffle_epi8(m, bswap);
-      }
-      else {
-         // W[t] = s1(W[t-2]) + W[t-7] + s0(W[t-15]) + W[t-16]
-         __m128i x = _mm_sha256msg1_epu32(w[i & 3], w[(i + 1) & 3]);
-         x = _mm_add_epi32(x, _mm_alignr_epi8(w[(i + 3) & 3],
-                                              w[(i + 2) & 3], 4));
-         w[i & 3] = _mm_sha256msg2_epu32(x, w[(i + 3) & 3]);
-      }
-
-      __m128i msg = _mm_add_epi32(
-         w[i & 3], _mm_loadu_si128((const __m128i *)&sha256_k[4 * i]));
-      state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
-      msg = _mm_shuffle_epi32(msg, 0x0e);
-      state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
-   }
-
-   state0 = _mm_add_epi32(state0, abef_save);
-   state1 = _mm_add_epi32(state1, cdgh_save);
-
-   tmp = _mm_shuffle_epi32(state0, 0x1b);              // FEBA
-   state1 = _mm_shuffle_epi32(state1, 0xb1);           // DCHG
-   state0 = _mm_blend_epi16(tmp, state1, 0xf0);        // DCBA
-   state1 = _mm_alignr_epi8(state1, tmp, 8);           // ABEF
-
-   _mm_storeu_si128((__m128i *)&ctx->state[0], state0);
-   _mm_storeu_si128((__m128i *)&ctx->state[4], state1);
-}
-
-static bool sha256_have_ni(void)
-{
-   unsigned a, b, c, d;
-   if (!__get_cpuid(1, &a, &b, &c, &d))
-      return false;
-   else if (!(c & bit_SSE4_1) || !(c & bit_SSSE3))
-      return false;
-   else if (!__get_cpuid_count(7, 0, &a, &b, &c, &d))
-      return false;
-   else
-      return (b & bit_SHA) != 0;
-}
-#endif
-
-static void sha256_transform(sha256_t *ctx, const uint8_t block[64])
-{
-#ifdef HAVE_SHA_NI
-   static int have_ni = -1;
-   if (unlikely(relaxed_load(&have_ni) < 0))
-      relaxed_store(&have_ni, sha256_have_ni());
-   if (likely(have_ni)) {
-      sha256_transform_ni(ctx, block);
-      return;
-   }
-#endif
-   sha256_transform_c(ctx, block);
-}
-
-static void sha256_init(sha256_t *ctx)
-{
-   ctx->state[0] = 0x6a09e667u;
-   ctx->state[1] = 0xbb67ae85u;
-   ctx->state[2] = 0x3c6ef372u;
-   ctx->state[3] = 0xa54ff53au;
-   ctx->state[4] = 0x510e527fu;
-   ctx->state[5] = 0x9b05688cu;
-   ctx->state[6] = 0x1f83d9abu;
-   ctx->state[7] = 0x5be0cd19u;
-   ctx->bitlen   = 0;
-   ctx->buflen   = 0;
-}
-
-static void sha256_update_slow(sha256_t *ctx, const void *data, size_t len)
-{
-   const uint8_t *p = data;
-   ctx->bitlen += (uint64_t)len * 8;
-
-   if (ctx->buflen > 0) {
-      const size_t take = MIN(len, sizeof(ctx->buf) - ctx->buflen);
-      memcpy(ctx->buf + ctx->buflen, p, take);
-      ctx->buflen += take;
-      p += take;
-      len -= take;
-
-      if (ctx->buflen == sizeof(ctx->buf)) {
-         sha256_transform(ctx, ctx->buf);
-         ctx->buflen = 0;
-      }
-   }
-
-   while (len >= sizeof(ctx->buf)) {
-      sha256_transform(ctx, p);
-      p += sizeof(ctx->buf);
-      len -= sizeof(ctx->buf);
-   }
-
-   if (len > 0) {
-      memcpy(ctx->buf, p, len);
-      ctx->buflen = len;
-   }
-}
-
-static inline void sha256_update(sha256_t *ctx, const void *data, size_t len)
-{
-   // Keys are built from many small fields: append those to the buffer
-   if (likely(ctx->buflen + len < sizeof(ctx->buf))) {
-      memcpy(ctx->buf + ctx->buflen, data, len);
-      ctx->buflen += len;
-      ctx->bitlen += (uint64_t)len * 8;
-   }
-   else
-      sha256_update_slow(ctx, data, len);
-}
-
-static void sha256_final(sha256_t *ctx, uint8_t out[32])
-{
-   ctx->buf[ctx->buflen++] = 0x80;
-   if (ctx->buflen > 56) {
-      memset(ctx->buf + ctx->buflen, 0, sizeof(ctx->buf) - ctx->buflen);
-      sha256_transform(ctx, ctx->buf);
-      ctx->buflen = 0;
-   }
-
-   memset(ctx->buf + ctx->buflen, 0, 56 - ctx->buflen);
-   for (int i = 0; i < 8; i++)
-      ctx->buf[56 + i] = (uint8_t)(ctx->bitlen >> ((7 - i) * 8));
-
-   sha256_transform(ctx, ctx->buf);
-
-   for (int i = 0; i < 8; i++) {
-      out[i * 4 + 0] = (uint8_t)(ctx->state[i] >> 24);
-      out[i * 4 + 1] = (uint8_t)(ctx->state[i] >> 16);
-      out[i * 4 + 2] = (uint8_t)(ctx->state[i] >> 8);
-      out[i * 4 + 3] = (uint8_t)(ctx->state[i]);
-   }
-}
-
 void jit_cache_sha256(const void *data, size_t len, uint8_t out[32])
 {
-   sha256_t ctx;
-   sha256_init(&ctx);
-   sha256_update(&ctx, data, len);
-   sha256_final(&ctx, out);
+   sha256_hash(data, len, out);
 }
 
 void jit_cache_hex(const jit_cache_key_t *key, char out[65])
@@ -833,16 +580,11 @@ STATIC_ASSERT(sizeof(jit_hint_hdr_t) == 16);
 
 static uint64_t hint_hash(const jit_func_t *f)
 {
-   // FNV-1a over the name and the shape of the code, so a function with
-   // the same name in another design rarely matches; zero marks an empty
-   // slot in the table
+   // FNV-1a over the function name so warm cache hits can recognise hot
+   // functions before building JIT IR; zero marks an empty slot in the table
    uint64_t h = UINT64_C(0xcbf29ce484222325);
    for (const char *p = istr(f->name); *p; p++)
       h = (h ^ (uint8_t)*p) * UINT64_C(0x100000001b3);
-
-   const uint32_t shape[] = { f->nirs, f->nregs, f->framesz, f->cpoolsz };
-   for (int i = 0; i < ARRAY_LEN(shape); i++)
-      h = (h ^ shape[i]) * UINT64_C(0x100000001b3);
 
    return h ?: 1;
 }
@@ -1027,8 +769,10 @@ typedef enum {
 typedef struct {
    A(void *)   relocs;
    A(uint8_t)  kinds;
+   A(uint32_t) handles;
    A(uint32_t) slot_map;
    bool        want_slots;
+   bool        want_handles;
    uint32_t   *htab;
    size_t      mask;
 } reloc_table_t;
@@ -1043,7 +787,8 @@ static inline uint64_t reloc_hash(reloc_kind_t kind, const void *ptr)
    return x;
 }
 
-static uint32_t reloc_intern(reloc_table_t *rt, reloc_kind_t kind, void *ptr)
+static uint32_t reloc_intern(reloc_table_t *rt, reloc_kind_t kind, void *ptr,
+                             jit_handle_t handle)
 {
    // Linear scan for small tables; open-addressed hash table once larger
    uint32_t slot = UINT32_MAX;
@@ -1108,12 +853,75 @@ static uint32_t reloc_intern(reloc_table_t *rt, reloc_kind_t kind, void *ptr)
       slot = rt->relocs.count;
       APUSH(rt->relocs, ptr);
       APUSH(rt->kinds, (uint8_t)kind);
+      if (rt->want_handles)
+         APUSH(rt->handles, handle);
    }
 
    if (rt->want_slots)
       APUSH(rt->slot_map, slot);
 
    return slot;
+}
+
+static void hash_common_env(sha256_t *ctx, const jit_cache_t *cache)
+{
+   static const char magic[] = "NVC_JIT_CACHE_V1";
+   sha256_update(ctx, magic, sizeof(magic) - 1);
+   hash_u32(ctx, NVC_JIT_CACHE_ABI);
+   hash_str(ctx, cache->build_fp);
+
+   // ABI struct layout constants used by emitted IR
+   hash_u64(ctx, sizeof(jit_func_t));
+   hash_u64(ctx, offsetof(jit_func_t, entry));
+   hash_u64(ctx, offsetof(jit_func_t, relocs));
+   hash_u64(ctx, offsetof(jit_func_t, cpool));
+   hash_u64(ctx, sizeof(jit_anchor_t));
+   hash_u64(ctx, offsetof(jit_anchor_t, caller));
+   hash_u64(ctx, offsetof(jit_anchor_t, func));
+   hash_u64(ctx, offsetof(jit_anchor_t, irpos));
+   hash_u64(ctx, offsetof(jit_anchor_t, watermark));
+   hash_u64(ctx, sizeof(tlab_t));
+   hash_u64(ctx, offsetof(tlab_t, alloc));
+   hash_u64(ctx, offsetof(tlab_t, limit));
+   hash_u64(ctx, offsetof(tlab_t, mem_dirty));
+   hash_u64(ctx, offsetof(tlab_t, data));
+   hash_u64(ctx, sizeof(sig_shared_t));
+   hash_u64(ctx, sizeof(jit_ir_t));
+   hash_u64(ctx, sizeof(jit_value_t));
+   hash_u64(ctx, RT_ALIGN_MASK);
+
+   // Inline test for zero-delay transactions (cgen_quiet_waveform)
+   hash_u64(ctx, offsetof(tlab_t, quiet));
+   hash_u64(ctx, sizeof(rt_quiet_t));
+   hash_u64(ctx, offsetof(rt_quiet_t, budget));
+   hash_u64(ctx, offsetof(rt_quiet_t, next_is_delta));
+   hash_u64(ctx, (uint64_t)QUIET_WIDTH_OFFSET);
+   hash_u64(ctx, (uint64_t)QUIET_SFLAGS_OFFSET);
+   hash_u64(ctx, (uint64_t)QUIET_VALUE_OFFSET);
+   hash_u32(ctx, quiet_source_mask(QUIET_FLAG_BUSY));
+   hash_u32(ctx, quiet_source_mask(QUIET_FLAG_WAS_ACTIVE));
+
+   // svsim ABI contract used by emitted fast-mark helpers and chunks
+   hash_u32(ctx, SVSIM_ABI_VERSION);
+   hash_u64(ctx, SVSIM_L0_HDR_OFF);
+   hash_u64(ctx, sizeof(svsim_mtab_t));
+   hash_u64(ctx, sizeof(svsim_l0_hdr_t));
+
+   // Target & codegen configuration
+   hash_str(ctx, cache->triple);
+   hash_str(ctx, cache->cpu);
+   hash_str(ctx, cache->features);
+   hash_u32(ctx, cache->cfg.code_model);
+   hash_u32(ctx, cache->cfg.reloc_mode);
+   hash_u8(ctx, cache->cfg.preserve_fp);
+   hash_u8(ctx, cache->cfg.debug_build);
+   hash_u8(ctx, cache->cfg.enable_dwarf);
+   hash_u8(ctx, cache->cfg.opaque_ptrs);
+   hash_u8(ctx, cache->cfg.elf_relocs);
+   hash_u32(ctx, cache->cfg.inline_limit);
+   hash_u8(ctx, (uint8_t)opt_get_int(OPT_TWO_STATE));
+   if (opt_get_int(OPT_ISLAND_SPEC))
+      hash_u8(ctx, 0x5a);
 }
 
 static inline void hash_value(sha256_t *ctx, jit_value_t val,
@@ -1187,71 +995,170 @@ static inline void hash_value(sha256_t *ctx, jit_value_t val,
    }
 }
 
-void jit_cache_prepare_slots(jit_cache_t *cache, jit_func_t *f, bool huge,
-                             uint8_t opt_level, jit_cache_key_t *key_out,
-                             void ***relocs_out, unsigned *nrelocs_out,
-                             uint32_t **slot_map_out, unsigned *nslots_out,
-                             bool *uses_cpool_out)
+typedef struct {
+   uint8_t *data;
+   size_t   len;
+   size_t   cap;
+} sym_buf_t;
+
+static void sym_buf_put(sym_buf_t *sb, const void *src, size_t n)
+{
+   if (sb->len + n > sb->cap) {
+      size_t ncap = MAX(64, sb->cap * 2);
+      while (ncap < sb->len + n)
+         ncap *= 2;
+      sb->data = xrealloc(sb->data, ncap);
+      sb->cap = ncap;
+   }
+   memcpy(sb->data + sb->len, src, n);
+   sb->len += n;
+}
+
+static inline void sym_buf_u8(sym_buf_t *sb, uint8_t v)
+{
+   sym_buf_put(sb, &v, sizeof(v));
+}
+
+static inline void sym_buf_u32(sym_buf_t *sb, uint32_t v)
+{
+   sym_buf_put(sb, &v, sizeof(v));
+}
+
+static bool sym_buf_ident(sym_buf_t *sb, sym_reloc_kind_t kind, ident_t name)
+{
+   if (name == NULL)
+      return false;
+
+   const char *s = istr(name);
+   const uint32_t len = (uint32_t)strlen(s);
+   if (len == 0)
+      return false;
+
+   sym_buf_u8(sb, (uint8_t)kind);
+   sym_buf_u32(sb, len);
+   sym_buf_put(sb, s, len);
+   return true;
+}
+
+static bool sym_find_locus_node(const jit_func_t *f, const object_t *locus,
+                                uint32_t *node_out)
+{
+   for (unsigned i = 0; i < f->nloci; i++) {
+      if (f->loci_map[i].locus == locus) {
+         *node_out = f->loci_map[i].node_id;
+         return true;
+      }
+   }
+   return false;
+}
+
+static bool encode_sym_relocs(const jit_func_t *f, const reloc_table_t *rt,
+                              void **bytes_out, size_t *len_out)
+{
+   *bytes_out = NULL;
+   *len_out = 0;
+
+   if (rt->relocs.count == 0)
+      return true;
+
+   sym_buf_t sb = {};
+   const uintptr_t armed_base = (uintptr_t)&jit_stmt_armed[0];
+   const uintptr_t armed_end  = (uintptr_t)&jit_stmt_armed[JIT_STMT_SITES];
+
+   for (unsigned i = 0; i < rt->relocs.count; i++) {
+      const reloc_kind_t kind = (reloc_kind_t)rt->kinds.items[i];
+      const jit_handle_t h = rt->handles.items[i];
+      void *ptr = rt->relocs.items[i];
+
+      switch (kind) {
+      case RELOC_CALL:
+         {
+            if (h == JIT_HANDLE_INVALID)
+               goto fail;
+            jit_func_t *callee = jit_get_func(f->jit, h);
+            if (!sym_buf_ident(&sb, SYM_RELOC_CALL_NAME, callee->name))
+               goto fail;
+         }
+         break;
+
+      case RELOC_PRIV:
+         {
+            if (h == JIT_HANDLE_INVALID)
+               goto fail;
+            jit_func_t *target = jit_get_func(f->jit, h);
+            if (target == f)
+               sym_buf_u8(&sb, SYM_RELOC_SELF_PRIV);
+            else if (!sym_buf_ident(&sb, SYM_RELOC_PRIV_NAME, target->name))
+               goto fail;
+         }
+         break;
+
+      case RELOC_HANDLE:
+         {
+            if (h == JIT_HANDLE_INVALID)
+               goto fail;
+            jit_func_t *target = jit_get_func(f->jit, h);
+            if (target == f)
+               sym_buf_u8(&sb, SYM_RELOC_SELF_HANDLE);
+            else if (!sym_buf_ident(&sb, SYM_RELOC_HANDLE_NAME, target->name))
+               goto fail;
+         }
+         break;
+
+      case RELOC_ABS:
+         {
+            const uintptr_t addr = (uintptr_t)ptr;
+            if (addr < armed_base || addr >= armed_end
+                || ((addr - armed_base) % sizeof(jit_stmt_armed[0])) != 0)
+               goto fail;
+
+            const uint32_t site =
+               (uint32_t)((addr - armed_base) / sizeof(jit_stmt_armed[0]));
+            sym_buf_u8(&sb, SYM_RELOC_STMT_SITE);
+            sym_buf_u32(&sb, site);
+         }
+         break;
+
+      case RELOC_LOCUS:
+         {
+            uint32_t node_id = 0;
+            if (!sym_find_locus_node(f, ptr, &node_id))
+               goto fail;
+            sym_buf_u8(&sb, SYM_RELOC_MIR_LOCUS);
+            sym_buf_u32(&sb, node_id);
+         }
+         break;
+
+      default:
+         goto fail;
+      }
+   }
+
+   *bytes_out = sb.data;
+   *len_out = sb.len;
+   return true;
+
+ fail:
+   free(sb.data);
+   return false;
+}
+
+void jit_cache_prepare_slots_sym(jit_cache_t *cache, jit_func_t *f, bool huge,
+                                 uint8_t opt_level, jit_cache_key_t *key_out,
+                                 void ***relocs_out, unsigned *nrelocs_out,
+                                 uint32_t **slot_map_out, unsigned *nslots_out,
+                                 bool *uses_cpool_out, void **sym_relocs_out,
+                                 size_t *sym_bytes_out, bool *sym_ok_out)
 {
    const bool compute_key = (key_out != NULL) && jit_cache_enabled(cache);
+   const bool want_sym = (sym_ok_out != NULL);
 
    sha256_t ctx;
    if (compute_key) {
       sha256_init(&ctx);
-
-      static const char magic[] = "NVC_JIT_CACHE_V1";
-      sha256_update(&ctx, magic, sizeof(magic) - 1);
-      hash_u32(&ctx, NVC_JIT_CACHE_ABI);
-      hash_str(&ctx, cache->build_fp);
-
-      // ABI struct layout constants used by emitted IR
-      hash_u64(&ctx, sizeof(jit_func_t));
-      hash_u64(&ctx, offsetof(jit_func_t, entry));
-      hash_u64(&ctx, offsetof(jit_func_t, relocs));
-      hash_u64(&ctx, offsetof(jit_func_t, cpool));
-      hash_u64(&ctx, sizeof(jit_anchor_t));
-      hash_u64(&ctx, offsetof(jit_anchor_t, caller));
-      hash_u64(&ctx, offsetof(jit_anchor_t, func));
-      hash_u64(&ctx, offsetof(jit_anchor_t, irpos));
-      hash_u64(&ctx, offsetof(jit_anchor_t, watermark));
-      hash_u64(&ctx, sizeof(tlab_t));
-      hash_u64(&ctx, offsetof(tlab_t, alloc));
-      hash_u64(&ctx, offsetof(tlab_t, limit));
-      hash_u64(&ctx, offsetof(tlab_t, mem_dirty));
-      hash_u64(&ctx, offsetof(tlab_t, data));
-      hash_u64(&ctx, sizeof(sig_shared_t));
-      hash_u64(&ctx, sizeof(jit_ir_t));
-      hash_u64(&ctx, sizeof(jit_value_t));
-      hash_u64(&ctx, RT_ALIGN_MASK);
-
-      // Inline test for zero-delay transactions (cgen_quiet_waveform)
-      hash_u64(&ctx, offsetof(tlab_t, quiet));
-      hash_u64(&ctx, sizeof(rt_quiet_t));
-      hash_u64(&ctx, offsetof(rt_quiet_t, budget));
-      hash_u64(&ctx, offsetof(rt_quiet_t, next_is_delta));
-      hash_u64(&ctx, (uint64_t)QUIET_WIDTH_OFFSET);
-      hash_u64(&ctx, (uint64_t)QUIET_SFLAGS_OFFSET);
-      hash_u64(&ctx, (uint64_t)QUIET_VALUE_OFFSET);
-      hash_u32(&ctx, quiet_source_mask(QUIET_FLAG_BUSY));
-      hash_u32(&ctx, quiet_source_mask(QUIET_FLAG_WAS_ACTIVE));
-
-      // Target & codegen configuration
-      hash_str(&ctx, cache->triple);
-      hash_str(&ctx, cache->cpu);
-      hash_str(&ctx, cache->features);
-      hash_u32(&ctx, cache->cfg.code_model);
-      hash_u32(&ctx, cache->cfg.reloc_mode);
-      hash_u8(&ctx, cache->cfg.preserve_fp);
-      hash_u8(&ctx, cache->cfg.debug_build);
-      hash_u8(&ctx, cache->cfg.enable_dwarf);
-      hash_u8(&ctx, cache->cfg.opaque_ptrs);
-      hash_u8(&ctx, cache->cfg.elf_relocs);
-      hash_u32(&ctx, cache->cfg.inline_limit);
+      hash_common_env(&ctx, cache);
       hash_u8(&ctx, huge ? 1 : 0);
       hash_u8(&ctx, opt_level);
-      hash_u8(&ctx, (uint8_t)opt_get_int(OPT_TWO_STATE));
-      if (opt_get_int(OPT_ISLAND_SPEC))
-         hash_u8(&ctx, 0x5a);   // Keys without NVC_ISLAND_SPEC unchanged
 
       // Canonical function metadata & constant pool
       hash_u32(&ctx, f->nirs);
@@ -1263,10 +1170,12 @@ void jit_cache_prepare_slots(jit_cache_t *cache, jit_func_t *f, bool huge,
    }
 
    reloc_table_t rt = {
-      .relocs     = AINIT,
-      .kinds      = AINIT,
-      .slot_map   = AINIT,
-      .want_slots = (slot_map_out != NULL),
+      .relocs       = AINIT,
+      .kinds        = AINIT,
+      .handles      = AINIT,
+      .slot_map     = AINIT,
+      .want_slots   = (slot_map_out != NULL),
+      .want_handles = want_sym,
    };
 
    bool uses_cpool = false;
@@ -1280,13 +1189,14 @@ void jit_cache_prepare_slots(jit_cache_t *cache, jit_func_t *f, bool huge,
       if (ir->op == J_CALL) {
          assert(ir->arg1.kind == JIT_VALUE_HANDLE);
          jit_func_t *callee = jit_get_func(f->jit, ir->arg1.handle);
-         arg_slots[0] = reloc_intern(&rt, RELOC_CALL, callee);
+         arg_slots[0] = reloc_intern(&rt, RELOC_CALL, callee, ir->arg1.handle);
       }
       else if (ir->op == MACRO_GETPRIV) {
          assert(ir->arg1.kind == JIT_VALUE_HANDLE);
          jit_func_t *target = jit_get_func(f->jit, ir->arg1.handle);
          arg_slots[0] = reloc_intern(
-            &rt, RELOC_PRIV, jit_get_privdata_ptr(target->jit, target));
+            &rt, RELOC_PRIV, jit_get_privdata_ptr(target->jit, target),
+            ir->arg1.handle);
       }
       else {
          const jit_value_t args[2] = { ir->arg1, ir->arg2 };
@@ -1298,14 +1208,17 @@ void jit_cache_prepare_slots(jit_cache_t *cache, jit_func_t *f, bool huge,
             case JIT_ADDR_ABS:
                if (args[a].int64 != 0)
                   arg_slots[a] = reloc_intern(&rt, RELOC_ABS,
-                                              (void *)(intptr_t)args[a].int64);
+                                              (void *)(intptr_t)args[a].int64,
+                                              JIT_HANDLE_INVALID);
                break;
             case JIT_VALUE_LOCUS:
-               arg_slots[a] = reloc_intern(&rt, RELOC_LOCUS, args[a].locus);
+               arg_slots[a] = reloc_intern(&rt, RELOC_LOCUS, args[a].locus,
+                                           JIT_HANDLE_INVALID);
                break;
             case JIT_VALUE_HANDLE:
                arg_slots[a] = reloc_intern(&rt, RELOC_HANDLE,
-                                           (void *)(uintptr_t)args[a].handle);
+                                           (void *)(uintptr_t)args[a].handle,
+                                           args[a].handle);
                break;
             default:
                break;
@@ -1327,8 +1240,19 @@ void jit_cache_prepare_slots(jit_cache_t *cache, jit_func_t *f, bool huge,
       }
    }
 
+   if (want_sym) {
+      *sym_ok_out = encode_sym_relocs(f, &rt, sym_relocs_out, sym_bytes_out);
+   }
+   else {
+      if (sym_relocs_out != NULL)
+         *sym_relocs_out = NULL;
+      if (sym_bytes_out != NULL)
+         *sym_bytes_out = 0;
+   }
+
    free(rt.htab);
    ACLEAR(rt.kinds);
+   ACLEAR(rt.handles);
 
    if (compute_key)
       sha256_final(&ctx, key_out->bytes);
@@ -1342,6 +1266,149 @@ void jit_cache_prepare_slots(jit_cache_t *cache, jit_func_t *f, bool huge,
    }
    if (uses_cpool_out != NULL)
       *uses_cpool_out = uses_cpool;
+}
+
+void jit_cache_prepare_slots(jit_cache_t *cache, jit_func_t *f, bool huge,
+                             uint8_t opt_level, jit_cache_key_t *key_out,
+                             void ***relocs_out, unsigned *nrelocs_out,
+                             uint32_t **slot_map_out, unsigned *nslots_out,
+                             bool *uses_cpool_out)
+{
+   jit_cache_prepare_slots_sym(cache, f, huge, opt_level, key_out, relocs_out,
+                               nrelocs_out, slot_map_out, nslots_out,
+                               uses_cpool_out, NULL, NULL, NULL);
+}
+
+void jit_cache_mir_key(jit_cache_t *cache, bool is_island,
+                       const uint8_t mir_digest[32], jit_cache_key_t *key_out)
+{
+   sha256_t ctx;
+   sha256_init(&ctx);
+   hash_common_env(&ctx, cache);
+
+   static const char domain[] = "MIR_V5";
+   sha256_update(&ctx, domain, sizeof(domain) - 1);
+   hash_u8(&ctx, is_island ? 1 : 0);
+   hash_u8(&ctx, opt_get_int(OPT_JIT_INTRINSICS) ? 1 : 0);
+   hash_u8(&ctx, opt_get_int(OPT_VECTOR_INTRINSICS) ? 1 : 0);
+   hash_u8(&ctx, opt_get_int(OPT_DEBUG_STMTS) ? 1 : 0);
+   sha256_update(&ctx, mir_digest, 32);
+
+   sha256_final(&ctx, key_out->bytes);
+}
+
+void *jit_cache_pack_mir(const jit_func_t *f, bool arm_reopt,
+                         const void *sym_relocs, size_t sym_bytes,
+                         unsigned nrelocs, const void *elf, size_t elf_size,
+                         size_t *out_size)
+{
+   const void *spec_ptr = NULL;
+   uint32_t spec_len = 0;
+   if (ffi_spec_valid(f->spec)) {
+      if (f->spec.count > 0) {
+         assert(f->spec.count <= 7);
+         spec_ptr = f->spec.embed;
+         spec_len = f->spec.count;
+      }
+      else if (f->spec.ext != NULL) {
+         spec_ptr = f->spec.ext;
+         spec_len = (uint32_t)strlen(f->spec.ext);
+      }
+   }
+
+   uint32_t flags = JIT_MIR_F_HAS_MIR_RELOCS;
+   if (arm_reopt)
+      flags |= JIT_MIR_F_ARM_REOPT;
+   if (f->signal_only)
+      flags |= JIT_MIR_F_SIGNAL_ONLY;
+   if (f->mir_has_loci)
+      flags |= JIT_MIR_F_HAS_LOCI;
+
+   const jit_cache_mir_hdr_t hdr = {
+      .magic       = JIT_CACHE_MIR_MAGIC,
+      .flags       = flags,
+      .nirs        = f->nirs,
+      .cpool_size  = f->cpoolsz,
+      .nrelocs     = nrelocs,
+      .spec_len    = spec_len,
+      .reloc_bytes = (uint32_t)sym_bytes,
+      .elf_size    = (uint32_t)elf_size,
+   };
+
+   const size_t total = sizeof(hdr) + spec_len + f->cpoolsz + sym_bytes + elf_size;
+   uint8_t *buf = xmalloc(total);
+   size_t off = 0;
+
+   memcpy(buf + off, &hdr, sizeof(hdr));
+   off += sizeof(hdr);
+   if (spec_len > 0) {
+      memcpy(buf + off, spec_ptr, spec_len);
+      off += spec_len;
+   }
+   if (f->cpoolsz > 0) {
+      memcpy(buf + off, f->cpool, f->cpoolsz);
+      off += f->cpoolsz;
+   }
+   if (sym_bytes > 0) {
+      memcpy(buf + off, sym_relocs, sym_bytes);
+      off += sym_bytes;
+   }
+   if (elf_size > 0) {
+      memcpy(buf + off, elf, elf_size);
+      off += elf_size;
+   }
+   assert(off == total);
+
+   *out_size = total;
+   return buf;
+}
+
+bool jit_cache_unpack_mir(const void *buf, size_t len,
+                          jit_cache_mir_hdr_t *hdr_out,
+                          const uint8_t **spec_out, const uint8_t **cpool_out,
+                          const uint8_t **sym_relocs_out, const void **elf_out)
+{
+   if (buf == NULL || len < sizeof(jit_cache_mir_hdr_t))
+      return false;
+
+   jit_cache_mir_hdr_t hdr;
+   memcpy(&hdr, buf, sizeof(hdr));
+
+   if (hdr.magic != JIT_CACHE_MIR_MAGIC || hdr.elf_size == 0
+       || (hdr.flags & JIT_MIR_F_HAS_MIR_RELOCS) == 0)
+      return false;
+
+   if ((hdr.nrelocs == 0 && hdr.reloc_bytes != 0)
+       || (hdr.nrelocs > 0 && hdr.reloc_bytes < hdr.nrelocs))
+      return false;
+
+   const uint64_t total = (uint64_t)sizeof(hdr) + hdr.spec_len
+      + hdr.cpool_size + hdr.reloc_bytes + hdr.elf_size;
+   if (total != (uint64_t)len)
+      return false;
+
+   const uint8_t *base = (const uint8_t *)buf + sizeof(hdr);
+   const uint8_t *spec = hdr.spec_len > 0 ? base : NULL;
+   for (uint32_t i = 0; i < hdr.spec_len; i++) {
+      if (!isalnum(spec[i]))
+         return false;
+   }
+
+   const uint8_t *cpool = hdr.cpool_size > 0 ? (base + hdr.spec_len) : NULL;
+   const uint8_t *sym_relocs =
+      hdr.reloc_bytes > 0 ? (base + hdr.spec_len + hdr.cpool_size) : NULL;
+   const void *elf = base + hdr.spec_len + hdr.cpool_size + hdr.reloc_bytes;
+
+   *hdr_out = hdr;
+   if (spec_out != NULL)
+      *spec_out = spec;
+   if (cpool_out != NULL)
+      *cpool_out = cpool;
+   if (sym_relocs_out != NULL)
+      *sym_relocs_out = sym_relocs;
+   if (elf_out != NULL)
+      *elf_out = elf;
+   return true;
 }
 
 void jit_cache_derive_key(const jit_cache_key_t *base, const char *tag,

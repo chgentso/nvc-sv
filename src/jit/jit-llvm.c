@@ -20,6 +20,7 @@
 #include "hash.h"
 #include "ident.h"
 #include "jit/jit-cache.h"
+#include "jit/jit-exits.h"
 #include "jit/jit-priv.h"
 #include "lib.h"
 #include "object.h"
@@ -4603,14 +4604,13 @@ static void jit_llvm_set_relocs(jit_func_t *f, void **relocs,
 }
 
 // Load an object from the code cache and install it as the function's entry
-// point; takes ownership of the object and of the relocation array
-static void jit_llvm_install_cached(llvm_jit_state_t *state, jit_func_t *f,
-                                    void *obj, size_t size, void **relocs,
-                                    unsigned nrelocs, uint64_t start_us,
-                                    const char *note, bool arm_reopt)
+// point; borrows `obj` and takes ownership of `relocs`
+static void jit_llvm_install_obj(llvm_jit_state_t *state, jit_func_t *f,
+                                 const void *obj, size_t size, void **relocs,
+                                 unsigned nrelocs, uint64_t start_us,
+                                 const char *note, bool arm_reopt)
 {
    if (jit_is_shutdown(f->jit)) {
-      free(obj);
       free(relocs);
       return;
    }
@@ -4618,7 +4618,6 @@ static void jit_llvm_install_cached(llvm_jit_state_t *state, jit_func_t *f,
    const size_t hint = size + MAX(8192, size / 4);
    code_blob_t *blob = code_blob_new(state->code, f->name, hint);
    if (blob == NULL) {
-      free(obj);
       free(relocs);
       return;
    }
@@ -4645,8 +4644,6 @@ static void jit_llvm_install_cached(llvm_jit_state_t *state, jit_func_t *f,
    else
       code_blob_finalise(blob, &(f->entry));
 
-   free(obj);
-
    if (opt_get_int(OPT_JIT_LOG)) {
       const uint64_t end_us = get_timestamp_us();
       debugf("%s at %p [%zu bytes in %"PRIi64" us] [%u irs%s] %s",
@@ -4656,12 +4653,298 @@ static void jit_llvm_install_cached(llvm_jit_state_t *state, jit_func_t *f,
    }
 }
 
+// Legacy helper taking ownership of both `obj` and `relocs`
+static void jit_llvm_install_cached(llvm_jit_state_t *state, jit_func_t *f,
+                                    void *obj, size_t size, void **relocs,
+                                    unsigned nrelocs, uint64_t start_us,
+                                    const char *note, bool arm_reopt)
+{
+   jit_llvm_install_obj(state, f, obj, size, relocs, nrelocs, start_us,
+                        note, arm_reopt);
+   free(obj);
+}
+
+static bool read_sym_ident(const uint8_t *buf, size_t len, size_t *off,
+                           ident_t *out)
+{
+   if (*off + sizeof(uint32_t) > len)
+      return false;
+
+   uint32_t slen = 0;
+   memcpy(&slen, buf + *off, sizeof(slen));
+   *off += sizeof(slen);
+
+   if (slen == 0 || slen > len - *off)
+      return false;
+
+   char stack[256];
+   char *tmp = (slen < sizeof(stack)) ? stack : xmalloc(slen + 1);
+   memcpy(tmp, buf + *off, slen);
+   tmp[slen] = '\0';
+   *off += slen;
+
+   *out = ident_new(tmp);
+   if (tmp != stack)
+      free(tmp);
+   return *out != NULL;
+}
+
+static bool resolve_sym_relocs(jit_func_t *f, const uint8_t *sym_bytes,
+                               size_t reloc_bytes, unsigned nrelocs,
+                               bool has_loci, void ***relocs_out)
+{
+   *relocs_out = NULL;
+   if (nrelocs == 0)
+      return reloc_bytes == 0;
+
+   void **relocs = xcalloc_array(nrelocs, sizeof(void *));
+   size_t off = 0;
+
+   for (unsigned i = 0; i < nrelocs; i++) {
+      if (off >= reloc_bytes)
+         goto fail;
+
+      const sym_reloc_kind_t kind = (sym_reloc_kind_t)sym_bytes[off++];
+      switch (kind) {
+      case SYM_RELOC_CALL_NAME:
+         {
+            ident_t name = NULL;
+            if (!read_sym_ident(sym_bytes, reloc_bytes, &off, &name))
+               goto fail;
+            const jit_handle_t h = jit_lazy_compile(f->jit, name);
+            if (h == JIT_HANDLE_INVALID)
+               goto fail;
+            relocs[i] = jit_get_func(f->jit, h);
+         }
+         break;
+
+      case SYM_RELOC_PRIV_NAME:
+         {
+            ident_t name = NULL;
+            if (!read_sym_ident(sym_bytes, reloc_bytes, &off, &name))
+               goto fail;
+            const jit_handle_t h = jit_lazy_compile(f->jit, name);
+            if (h == JIT_HANDLE_INVALID)
+               goto fail;
+            jit_func_t *target = jit_get_func(f->jit, h);
+            relocs[i] = jit_get_privdata_ptr(target->jit, target);
+         }
+         break;
+
+      case SYM_RELOC_SELF_PRIV:
+         relocs[i] = jit_get_privdata_ptr(f->jit, f);
+         break;
+
+      case SYM_RELOC_HANDLE_NAME:
+         {
+            ident_t name = NULL;
+            if (!read_sym_ident(sym_bytes, reloc_bytes, &off, &name))
+               goto fail;
+            const jit_handle_t h = jit_lazy_compile(f->jit, name);
+            if (h == JIT_HANDLE_INVALID)
+               goto fail;
+            relocs[i] = (void *)(uintptr_t)h;
+         }
+         break;
+
+      case SYM_RELOC_SELF_HANDLE:
+         if (f->handle == JIT_HANDLE_INVALID)
+            goto fail;
+         relocs[i] = (void *)(uintptr_t)f->handle;
+         break;
+
+      case SYM_RELOC_STMT_SITE:
+         {
+            if (off + sizeof(uint32_t) > reloc_bytes)
+               goto fail;
+            uint32_t site = 0;
+            memcpy(&site, sym_bytes + off, sizeof(site));
+            off += sizeof(site);
+            if (site >= JIT_STMT_SITES)
+               goto fail;
+            relocs[i] = (void *)&(jit_stmt_armed[site]);
+         }
+         break;
+
+      case SYM_RELOC_MIR_LOCUS:
+         {
+            if (!has_loci || off + sizeof(uint32_t) > reloc_bytes)
+               goto fail;
+            uint32_t node_id = 0;
+            memcpy(&node_id, sym_bytes + off, sizeof(node_id));
+            off += sizeof(node_id);
+            object_t *locus = NULL;
+            if (!jit_func_lookup_locus(f, node_id, &locus))
+               goto fail;
+            relocs[i] = locus;
+         }
+         break;
+
+      default:
+         goto fail;
+      }
+   }
+
+   if (off != reloc_bytes)
+      goto fail;
+
+   *relocs_out = relocs;
+   return true;
+
+ fail:
+   free(relocs);
+   return false;
+}
+
+static bool unpack_and_install_mir(llvm_jit_state_t *state, jit_func_t *f,
+                                   void *buf, size_t sz, uint64_t start_us,
+                                   const char *note, bool is_reopt)
+{
+   jit_cache_mir_hdr_t hdr;
+   const uint8_t *spec_bytes = NULL, *cpool_bytes = NULL, *sym_bytes = NULL;
+   const void *elf = NULL;
+
+   if (!jit_cache_unpack_mir(buf, sz, &hdr, &spec_bytes, &cpool_bytes,
+                             &sym_bytes, &elf)) {
+      free(buf);
+      return false;
+   }
+
+   void **relocs = NULL;
+   if (!resolve_sym_relocs(f, sym_bytes, hdr.reloc_bytes, hdr.nrelocs,
+                           (hdr.flags & JIT_MIR_F_HAS_LOCI) != 0, &relocs)) {
+      free(buf);
+      return false;
+   }
+
+   uint8_t *cpool_copy = NULL;
+   if (hdr.cpool_size > 0) {
+      cpool_copy = xmalloc(hdr.cpool_size);
+      memcpy(cpool_copy, cpool_bytes, hdr.cpool_size);
+   }
+
+   ffi_spec_t new_spec = {};
+   uint8_t *new_spec_ext = NULL;
+   if (hdr.spec_len > 0) {
+      if (hdr.spec_len <= 7)
+         new_spec = ffi_spec_new((const ffi_type_t *)spec_bytes, hdr.spec_len);
+      else {
+         new_spec_ext = xmalloc(hdr.spec_len + 1);
+         memcpy(new_spec_ext, spec_bytes, hdr.spec_len);
+         new_spec_ext[hdr.spec_len] = '\0';
+         new_spec.ext = (const ffi_type_t *)new_spec_ext;
+      }
+   }
+
+   const bool arm_reopt = !is_reopt && (hdr.flags & JIT_MIR_F_ARM_REOPT)
+      && opt_get_int(OPT_JIT_REOPT_THRESHOLD) > 0
+      && jit_is_island_func(f) && hdr.nirs > JIT_HUGE_IRS;
+
+   bool ok = false;
+   if (jit_func_claim_for_cache(f)) {
+      if (jit_is_shutdown(f->jit)) {
+         free(cpool_copy);
+         free(new_spec_ext);
+         free(relocs);
+         jit_func_finish_cache(f, false);
+         free(buf);
+         return false;
+      }
+
+      if (!ffi_spec_valid(f->spec)) {
+         f->spec = new_spec;
+         f->spec_owned = (new_spec_ext != NULL);
+      }
+      else
+         free(new_spec_ext);
+
+      if (f->cpool == NULL && cpool_copy != NULL) {
+         f->cpool = cpool_copy;
+         f->cpoolsz = hdr.cpool_size;
+      }
+      else
+         free(cpool_copy);
+
+      f->nirs = hdr.nirs;
+      f->signal_only = (hdr.flags & JIT_MIR_F_SIGNAL_ONLY) ? 1 : 0;
+      if (is_reopt)
+         store_release(&f->reopt, 1);
+
+      jit_llvm_install_obj(state, f, elf, hdr.elf_size, relocs, hdr.nrelocs,
+                           start_us, note, arm_reopt);
+      ok = (load_acquire(&f->entry) != jit_interp);
+      jit_func_finish_cache(f, ok);
+   }
+   else if (load_acquire(&f->state) == JIT_FUNC_READY) {
+      free(cpool_copy);
+      free(new_spec_ext);
+      if (load_acquire(&f->entry) != jit_interp) {
+         free(relocs);
+         ok = true;
+      }
+      else {
+         if (is_reopt)
+            store_release(&f->reopt, 1);
+         jit_llvm_install_obj(state, f, elf, hdr.elf_size, relocs, hdr.nrelocs,
+                              start_us, note, arm_reopt);
+         ok = (load_acquire(&f->entry) != jit_interp);
+      }
+   }
+   else {
+      free(cpool_copy);
+      free(new_spec_ext);
+      free(relocs);
+   }
+
+   free(buf);
+   return ok;
+}
+
 // Key of the optimised code of a huge island function, derived from the key
 // of its unoptimised code
 static void jit_llvm_reopt_key(const jit_cache_key_t *key,
                                jit_cache_key_t *out)
 {
    jit_cache_derive_key(key, "reopt:O2", out);
+}
+
+static bool jit_llvm_cached_mir(llvm_jit_state_t *state, jit_func_t *f,
+                                uint64_t start_us)
+{
+   if (ENABLE_DWARF || f->mir_cache_missed)
+      return false;
+
+   if (!jit_func_mir_hash(f))
+      return false;
+
+   const bool is_island = jit_is_island_func(f);
+   const char *note = f->was_hot ? "[cache hit] [was hot] [mir]"
+                                 : "[cache hit] [mir]";
+
+   jit_cache_key_t mkey;
+   jit_cache_mir_key(state->cache, is_island, f->mir_digest, &mkey);
+
+   if (is_island && opt_get_int(OPT_JIT_REOPT_THRESHOLD) > 0) {
+      jit_cache_key_t rkey;
+      jit_llvm_reopt_key(&mkey, &rkey);
+
+      void *robj = NULL;
+      size_t rsz = 0;
+      if (jit_cache_lookup(state->cache, &rkey, &robj, &rsz)
+          && unpack_and_install_mir(state, f, robj, rsz, start_us,
+                                    note, true))
+         return true;
+   }
+
+   void *obj = NULL;
+   size_t sz = 0;
+   if (jit_cache_lookup(state->cache, &mkey, &obj, &sz)
+       && unpack_and_install_mir(state, f, obj, sz, start_us,
+                                 note, false))
+      return true;
+
+   f->mir_cache_missed = 1;
+   return false;
 }
 
 // Install the optimised code of a huge island function from the code
@@ -4697,6 +4980,12 @@ static bool jit_llvm_cached(jit_t *j, jit_handle_t handle, void *context)
 
    const uint64_t start_us = get_timestamp_us();
 
+   if (jit_llvm_cached_mir(state, f, start_us))
+      return true;
+
+   if (f->irbuf == NULL)
+      return false;
+
    bool huge;
    const llvm_opt_level_t base_olevel = jit_llvm_base_olevel(f, &huge);
 
@@ -4706,9 +4995,11 @@ static bool jit_llvm_cached(jit_t *j, jit_handle_t handle, void *context)
    jit_cache_prepare(state->cache, f, huge, (uint8_t)base_olevel, &key,
                      &relocs, &nrelocs, NULL);
 
+   const char *note = f->was_hot ? "[cache hit] [was hot]" : "[cache hit]";
+
    if (huge && jit_llvm_can_reopt(f)
        && jit_llvm_cached_reopt(state, f, &key, relocs, nrelocs, start_us,
-                                "[cache hit] [was hot]"))
+                                note))
       return load_acquire(&f->entry) != jit_interp;
 
    void *obj = NULL;
@@ -4719,8 +5010,7 @@ static bool jit_llvm_cached(jit_t *j, jit_handle_t handle, void *context)
    }
 
    jit_llvm_install_cached(state, f, obj, size, relocs, nrelocs, start_us,
-                           "[cache hit] [was hot]",
-                           huge && jit_llvm_can_reopt(f));
+                           note, huge && jit_llvm_can_reopt(f));
    return load_acquire(&f->entry) != jit_interp;
 }
 
@@ -4758,9 +5048,15 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
    const bool is_island = jit_is_island_func(f);
 
    const bool cache_on = jit_cache_enabled(state->cache);
+   if (cache_on && !ENABLE_DWARF && f->mir_hash_state == 0)
+      (void)jit_func_mir_hash(f);
 
    // Recompiling a hot huge island function with optimisation
-   const bool reoptable = huge && jit_llvm_can_reopt(f);
+   const unsigned longest_block = (cache_on || (huge && is_island))
+      ? jit_longest_block(f) : 0;
+   const bool can_reopt = huge && is_island
+      && longest_block <= JIT_REOPT_MAX_BLOCK;
+   const bool reoptable = can_reopt && opt_get_int(OPT_JIT_REOPT_THRESHOLD) > 0;
    const bool reopt = reoptable && relaxed_load(&f->reopt);
 
    jit_cache_key_t key;
@@ -4769,13 +5065,24 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
    uint32_t *slot_map = NULL;
    unsigned nslots = 0;
    bool uses_cpool = false;
+   void *sym_relocs = NULL;
+   size_t sym_bytes = 0;
+   bool sym_ok = false;
+   bool use_mir = false;
    bool claimed = false;
    if (cache_on) {
-      jit_cache_prepare_slots(state->cache, f, huge, (uint8_t)base_olevel,
-                              &key, &relocs, &nrelocs, &slot_map, &nslots,
-                              &uses_cpool);
+      const bool want_sym = !ENABLE_DWARF && (f->mir_hash_state == 1);
+      jit_cache_prepare_slots_sym(state->cache, f, huge, (uint8_t)base_olevel,
+                                  &key, &relocs, &nrelocs, &slot_map, &nslots,
+                                  &uses_cpool, &sym_relocs, &sym_bytes,
+                                  want_sym ? &sym_ok : NULL);
+
+      use_mir = want_sym && sym_ok;
+      if (use_mir)
+         jit_cache_mir_key(state->cache, is_island, f->mir_digest, &key);
 
       if (jit_is_shutdown(f->jit)) {
+         free(sym_relocs);
          free(relocs);
          free(slot_map);
          return;
@@ -4786,27 +5093,70 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
          jit_llvm_reopt_key(&key, &rkey);
          key = rkey;
       }
-      else if (reoptable
-               && jit_llvm_cached_reopt(state, f, &key, relocs, nrelocs,
+      else if (reoptable) {
+         if (use_mir) {
+            jit_cache_key_t rkey;
+            jit_llvm_reopt_key(&key, &rkey);
+            void *robj = NULL;
+            size_t rsz = 0;
+            jit_cache_mir_hdr_t rhdr;
+            const void *relf = NULL;
+            if (jit_cache_lookup(state->cache, &rkey, &robj, &rsz)) {
+               if (jit_cache_unpack_mir(robj, rsz, &rhdr, NULL, NULL, NULL,
+                                        &relf)) {
+                  store_release(&f->reopt, 1);
+                  jit_llvm_install_obj(state, f, relf, rhdr.elf_size, relocs,
+                                       nrelocs, start_us, "[cache hit] [mir]",
+                                       false);
+                  free(robj);
+                  free(sym_relocs);
+                  free(slot_map);
+                  return;
+               }
+               free(robj);
+            }
+         }
+         else if (jit_llvm_cached_reopt(state, f, &key, relocs, nrelocs,
                                         start_us, "[cache hit]")) {
-         free(slot_map);
-         return;
+            free(sym_relocs);
+            free(slot_map);
+            return;
+         }
       }
 
       void *cached_obj = NULL;
       size_t cached_sz = 0;
       if (jit_cache_lookup_or_claim(state->cache, &key, f->jit, &cached_obj,
                                     &cached_sz, &claimed)) {
-         free(slot_map);
-         jit_llvm_install_cached(state, f, cached_obj, cached_sz, relocs,
-                                 nrelocs, start_us, "[cache hit]",
-                                 reoptable && !reopt);
-         return;
+         if (use_mir) {
+            jit_cache_mir_hdr_t chdr;
+            const void *celf = NULL;
+            if (jit_cache_unpack_mir(cached_obj, cached_sz, &chdr, NULL, NULL,
+                                     NULL, &celf)) {
+               jit_llvm_install_obj(state, f, celf, chdr.elf_size, relocs,
+                                    nrelocs, start_us, "[cache hit] [mir]",
+                                    reoptable && !reopt);
+               free(cached_obj);
+               free(sym_relocs);
+               free(slot_map);
+               return;
+            }
+            free(cached_obj);
+         }
+         else {
+            free(sym_relocs);
+            free(slot_map);
+            jit_llvm_install_cached(state, f, cached_obj, cached_sz, relocs,
+                                    nrelocs, start_us, "[cache hit]",
+                                    reoptable && !reopt);
+            return;
+         }
       }
 
       if (jit_is_shutdown(f->jit)) {
          if (claimed)
             jit_cache_release_claim(state->cache, &key);
+         free(sym_relocs);
          free(relocs);
          free(slot_map);
          return;
@@ -4877,6 +5227,7 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
    DWARF_ONLY(LLVMDIBuilderFinalize(obj.debuginfo));
 
    if (jit_is_shutdown(f->jit)) {
+      free(sym_relocs);
       free(relocs);
       goto skip_emit;
    }
@@ -4889,6 +5240,7 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
    llvm_dump_module(obj.module, f->name, "final");
 
    if (jit_is_shutdown(f->jit)) {
+      free(sym_relocs);
       free(relocs);
       goto skip_emit;
    }
@@ -4900,6 +5252,7 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
      fatal("failed to generate native code: %s", error);
 
    if (jit_is_shutdown(f->jit)) {
+      free(sym_relocs);
       free(relocs);
       goto skip_load;
    }
@@ -4907,8 +5260,20 @@ static void jit_llvm_cgen(jit_t *j, jit_handle_t handle, void *context)
    const void *objdata = LLVMGetBufferStart(buf);
    const size_t objsz = LLVMGetBufferSize(buf);
 
-   if (cache_on)
-      jit_cache_store(state->cache, &key, objdata, objsz);
+   if (cache_on) {
+      if (use_mir) {
+         size_t packed_sz = 0;
+         void *packed = jit_cache_pack_mir(f, can_reopt && !reopt,
+                                           sym_relocs, sym_bytes, nrelocs,
+                                           objdata, objsz, &packed_sz);
+         jit_cache_store(state->cache, &key, packed, packed_sz);
+         free(packed);
+      }
+      else
+         jit_cache_store(state->cache, &key, objdata, objsz);
+   }
+   free(sym_relocs);
+   sym_relocs = NULL;
 
    if (claimed) {
       jit_cache_release_claim(state->cache, &key);

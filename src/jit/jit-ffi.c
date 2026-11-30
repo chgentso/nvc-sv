@@ -297,7 +297,7 @@ ffi_spec_t ffi_spec_new(const ffi_type_t *types, size_t count)
 #endif
 
    ffi_spec_t spec = {};
-   if (count < 7) {
+   if (count <= 7) {
       memcpy(spec.embed, types, count);
       spec.count = count;
    }

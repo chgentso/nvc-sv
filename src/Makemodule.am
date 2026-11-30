@@ -68,6 +68,8 @@ lib_libnvc_a_SOURCES = \
 	src/netlist.c \
 	src/printf.h \
 	src/printf.c \
+	src/sha256.h \
+	src/sha256.c \
 	src/reheat.c \
 	src/parse.h
 

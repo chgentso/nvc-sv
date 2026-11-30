@@ -3762,6 +3762,330 @@ START_TEST(test_jit_pool_llvm_concurrent)
 END_TEST
 #endif
 
+static void hash_mir_sample(mir_context_t *mc, const char *name,
+                            bool swap_intern_order, bool use_sub,
+                            int64_t mult_const, const char *callee,
+                            bool i32_mode, mir_var_flags_t var_flags,
+                            uint8_t digest_out[32], bool *has_loci_out)
+{
+   mir_unit_t *mu = mir_unit_new(mc, ident_new(name), NULL,
+                                 MIR_UNIT_FUNCTION, NULL);
+
+   if (swap_intern_order) {
+      (void)mir_bool_type(mu);
+      (void)mir_real_type(mu, -1.0, 1.0);
+      (void)mir_int_type(mu, 0, 255);
+      (void)mir_int_stamp(mu, -100, 100);
+   }
+
+   mir_type_t t_int = i32_mode
+      ? mir_int_type(mu, INT32_MIN, INT32_MAX)
+      : mir_int_type(mu, INT64_MIN, INT64_MAX);
+   mir_stamp_t s_int = i32_mode
+      ? mir_int_stamp(mu, -1000, 1000)
+      : mir_int_stamp(mu, INT64_MIN, INT64_MAX);
+   mir_type_t t_ctx = mir_context_type(mu, ident_new("WORK"));
+
+   mir_set_result(mu, t_int);
+   mir_add_param(mu, t_ctx, MIR_NULL_STAMP, ident_new("context"));
+   mir_value_t x = mir_add_param(mu, t_int, s_int, ident_new("x"));
+   mir_value_t v = mir_add_var(mu, t_int, s_int, ident_new("tmp"), var_flags);
+
+   mir_value_t c = mir_const(mu, t_int, mult_const);
+   mir_value_t prod = mir_build_mul(mu, t_int, x, c);
+   mir_value_t call = mir_build_fcall(mu, ident_new(callee), t_int, s_int,
+                                      &x, 1);
+   mir_value_t combined = use_sub
+      ? mir_build_sub(mu, t_int, prod, call)
+      : mir_build_add(mu, t_int, prod, call);
+   mir_build_store(mu, v, combined);
+   mir_build_return(mu, mir_build_load(mu, v));
+
+   ck_assert(mir_unit_cache_hash(mu, digest_out, has_loci_out));
+   mir_unit_free(mu);
+}
+
+START_TEST(test_mir_cache_hash)
+{
+   opt_set_int(OPT_DEBUG_STMTS, 0);
+
+   mir_context_t *mc = get_mir();
+
+   uint8_t d_base[32], d_swap[32], d_sub[32], d_const[32];
+   uint8_t d_callee[32], d_type[32], d_vflag[32];
+   bool loci = true;
+
+   hash_mir_sample(mc, "WORK.H.U0", false, false, 3, "WORK.H.FN1", false, 0,
+                   d_base, &loci);
+   ck_assert(!loci);
+
+   hash_mir_sample(mc, "WORK.H.U1", true, false, 3, "WORK.H.FN1", false, 0,
+                   d_swap, &loci);
+   ck_assert_mem_eq(d_base, d_swap, 32);
+
+   hash_mir_sample(mc, "WORK.H.U2", false, true, 3, "WORK.H.FN1", false, 0,
+                   d_sub, &loci);
+   ck_assert_mem_ne(d_base, d_sub, 32);
+
+   hash_mir_sample(mc, "WORK.H.U3", false, false, 5, "WORK.H.FN1", false, 0,
+                   d_const, &loci);
+   ck_assert_mem_ne(d_base, d_const, 32);
+
+   hash_mir_sample(mc, "WORK.H.U4", false, false, 3, "WORK.H.FN2", false, 0,
+                   d_callee, &loci);
+   ck_assert_mem_ne(d_base, d_callee, 32);
+
+   hash_mir_sample(mc, "WORK.H.U5", false, false, 3, "WORK.H.FN1", true, 0,
+                   d_type, &loci);
+   ck_assert_mem_ne(d_base, d_type, 32);
+
+   hash_mir_sample(mc, "WORK.H.U6", false, false, 3, "WORK.H.FN1", false,
+                   MIR_VAR_TEMP, d_vflag, &loci);
+   ck_assert_mem_ne(d_base, d_vflag, 32);
+
+   // Bail-out: MIR_UNIT_THUNK
+   {
+      mir_unit_t *mu = mir_unit_new(mc, ident_new("WORK.H.THUNK"), NULL,
+                                    MIR_UNIT_THUNK, NULL);
+      mir_type_t t_int = mir_int_type(mu, INT64_MIN, INT64_MAX);
+      mir_set_result(mu, t_int);
+      mir_build_return(mu, mir_const(mu, t_int, 1));
+      uint8_t d[32];
+      ck_assert(!mir_unit_cache_hash(mu, d, NULL));
+      mir_unit_free(mu);
+   }
+
+   // Bail-out: MIR_OP_CONTEXT_UPREF hops == 0 allowed, hops > 0 rejected
+   {
+      mir_unit_t *parent = mir_unit_new(mc, ident_new("WORK.H.PARENT"), NULL,
+                                        MIR_UNIT_PACKAGE, NULL);
+      mir_type_t pt_i = mir_int_type(parent, INT64_MIN, INT64_MAX);
+      mir_add_var(parent, pt_i, MIR_NULL_STAMP, ident_new("PV"), 0);
+      mir_build_return(parent, MIR_NULL_VALUE);
+      mir_put_unit(mc, parent);
+      mir_shape_t *pshape = mir_get_shape(mc, ident_new("WORK.H.PARENT"));
+      ck_assert_ptr_nonnull(pshape);
+
+      mir_unit_t *c0 = mir_unit_new(mc, ident_new("WORK.H.UP0"), NULL,
+                                    MIR_UNIT_FUNCTION, pshape);
+      mir_set_result(c0, mir_context_type(c0, ident_new("WORK.H.UP0")));
+      mir_build_return(c0, mir_build_context_upref(c0, 0));
+      uint8_t d[32];
+      ck_assert(mir_unit_cache_hash(c0, d, NULL));
+      mir_unit_free(c0);
+
+      mir_unit_t *c1 = mir_unit_new(mc, ident_new("WORK.H.UP1"), NULL,
+                                    MIR_UNIT_FUNCTION, pshape);
+      mir_set_result(c1, mir_context_type(c1, ident_new("WORK.H.PARENT")));
+      mir_build_return(c1, mir_build_context_upref(c1, 1));
+      ck_assert(!mir_unit_cache_hash(c1, d, NULL));
+      mir_unit_free(c1);
+
+      // Bail-out: MIR_OP_VAR_UPREF
+      mir_unit_t *vu = mir_unit_new(mc, ident_new("WORK.H.VUP"), NULL,
+                                    MIR_UNIT_FUNCTION, pshape);
+      mir_type_t t_i = mir_int_type(vu, INT64_MIN, INT64_MAX);
+      mir_set_result(vu, t_i);
+      mir_build_return(vu, mir_build_load(vu, mir_build_var_upref(vu, 1, 0)));
+      ck_assert(!mir_unit_cache_hash(vu, d, NULL));
+      mir_unit_free(vu);
+
+      // Bail-out: MIR_OP_LINK_VAR
+      mir_unit_t *lv = mir_unit_new(mc, ident_new("WORK.H.LV"), NULL,
+                                    MIR_UNIT_FUNCTION, NULL);
+      mir_type_t lt_i = mir_int_type(lv, INT64_MIN, INT64_MAX);
+      mir_set_result(lv, lt_i);
+      mir_value_t ctxp = mir_build_link_package(lv, ident_new("WORK.H.PARENT"));
+      mir_value_t varp = mir_build_link_var(lv, ctxp, ident_new("PV"), lt_i);
+      mir_build_return(lv, mir_build_load(lv, varp));
+      ck_assert(!mir_unit_cache_hash(lv, d, NULL));
+      mir_unit_free(lv);
+
+      // Bail-out: MIR_OP_STMT_PROBE
+      mir_unit_t *sp = mir_unit_new(mc, ident_new("WORK.H.SP"), NULL,
+                                    MIR_UNIT_FUNCTION, NULL);
+      mir_type_t sp_i = mir_int_type(sp, INT64_MIN, INT64_MAX);
+      mir_set_result(sp, sp_i);
+      mir_value_t loc = mir_build_debug_locus(sp, NULL);
+      mir_build_stmt_probe(sp, loc, 1);
+      mir_build_return(sp, mir_const(sp, sp_i, 0));
+      ck_assert(!mir_unit_cache_hash(sp, d, NULL));
+      mir_unit_free(sp);
+   }
+}
+END_TEST
+
+#ifdef ENABLE_LLVM
+static void v5_diag_consumer(diag_t *d, void *context)
+{
+   bool *saw = context;
+   if (strstr(diag_get_text(d), "division by zero") != NULL
+       && diag_traces(d) >= 1)
+      *saw = true;
+}
+
+static void build_v5_units(mir_context_t *mc, object_t *locus_obj)
+{
+   // Callee: return x * 2 + 5
+   {
+      mir_unit_t *mu = mir_unit_new(mc, ident_new("WORK.V5.CALLEE(I)I"),
+                                    NULL, MIR_UNIT_FUNCTION, NULL);
+      mir_type_t t_i64 = mir_int_type(mu, INT64_MIN, INT64_MAX);
+      mir_set_result(mu, t_i64);
+      mir_add_param(mu, mir_context_type(mu, ident_new("WORK.V5")),
+                    MIR_NULL_STAMP, ident_new("context"));
+      mir_value_t x = mir_add_param(mu, t_i64, MIR_NULL_STAMP, ident_new("x"));
+      mir_value_t two = mir_const(mu, t_i64, 2);
+      mir_value_t five = mir_const(mu, t_i64, 5);
+      mir_build_return(mu, mir_build_add(mu, t_i64,
+                                         mir_build_mul(mu, t_i64, x, two),
+                                         five));
+      mir_optimise(mu, MIR_PASS_O1);
+      mir_put_unit(mc, mu);
+   }
+
+   // Caller: uses cpool array, RELOC_CALL, and MIR_OP_DEBUG_LOCUS (zero_check)
+   {
+      mir_unit_t *mu = mir_unit_new(mc, ident_new("WORK.V5.MAIN(II)I"),
+                                    NULL, MIR_UNIT_FUNCTION, NULL);
+      mir_type_t t_i64 = mir_int_type(mu, INT64_MIN, INT64_MAX);
+      mir_type_t t_off = mir_offset_type(mu);
+      mir_set_result(mu, t_i64);
+      mir_add_param(mu, mir_context_type(mu, ident_new("WORK.V5")),
+                    MIR_NULL_STAMP, ident_new("context"));
+      mir_value_t x = mir_add_param(mu, t_i64, MIR_NULL_STAMP, ident_new("x"));
+      mir_value_t y = mir_add_param(mu, t_i64, MIR_NULL_STAMP, ident_new("y"));
+
+      mir_value_t vals[4] = {
+         mir_const(mu, t_i64, 100),
+         mir_const(mu, t_i64, 200),
+         mir_const(mu, t_i64, 300),
+         mir_const(mu, t_i64, 400),
+      };
+      mir_value_t ca = mir_const_array(mu, mir_carray_type(mu, 4, t_i64),
+                                       vals, 4);
+      mir_value_t tbl = mir_build_address_of(mu, ca);
+      mir_value_t idx = mir_build_cast(mu, t_off,
+                                       mir_build_and(mu, x,
+                                                     mir_const(mu, t_i64, 3)));
+      mir_value_t elt = mir_build_load(mu, mir_build_array_ref(mu, tbl, idx));
+
+      mir_value_t locus = mir_build_debug_locus(mu, locus_obj);
+      mir_build_zero_check(mu, y, locus);
+      mir_value_t quot = mir_build_div(mu, t_i64, elt, y);
+
+      mir_value_t cal = mir_build_fcall(mu, ident_new("WORK.V5.CALLEE(I)I"),
+                                        t_i64, MIR_NULL_STAMP, &x, 1);
+      mir_build_return(mu, mir_build_add(mu, t_i64, quot, cal));
+
+      mir_optimise(mu, MIR_PASS_O1);
+      mir_put_unit(mc, mu);
+   }
+}
+
+START_TEST(test_cache_v5_mir_roundtrip)
+{
+   char tmpl[] = "/tmp/nvc-jitcache-v5-XXXXXX";
+   char *dir = mkdtemp(tmpl);
+   ck_assert_ptr_nonnull(dir);
+
+   // Parse a real VHDL unit for signal_only and a real locus tree node
+   input_from_file(TESTDIR "/jit/loop1.vhd");
+   tree_t body = parse_check_and_simplify(T_PACKAGE, T_PACK_BODY);
+   object_t *locus_obj = tree_to_object(body);
+
+   mir_context_t *mc = get_mir();
+   build_v5_units(mc, locus_obj);
+
+   opt_set_int(OPT_JIT_CACHE, 1);
+   opt_set_str(OPT_JIT_CACHE_DIR, dir);
+   opt_set_int(OPT_JIT_ASYNC, 0);
+
+   // 1. Cold run at threshold=100 populates cache entries + hints
+   opt_set_int(OPT_JIT_THRESHOLD, 100);
+   {
+      jit_t *j = jit_new(get_registry(), mc);
+      jit_register_llvm_plugin(j);
+
+      jit_handle_t h_main = compile_for_test(j, "WORK.V5.MAIN(II)I");
+      jit_handle_t h_sig = compile_for_test(j, "WORK.PACK.COUNT(N)N");
+      for (int i = 0; i < 110; i++) {
+         const int64_t x = i % 4;
+         const int64_t expect = (100 * (x + 1)) / 2 + (x * 2 + 5);
+         ck_assert_int_eq(jit_call(j, h_main, NULL, x, (int64_t)2).integer,
+                          expect);
+         ck_assert_int_eq(jit_call(j, h_sig, NULL, (int64_t)100).integer, 50);
+      }
+      ck_assert_ptr_ne(jit_get_func(j, h_main)->entry, jit_interp);
+      ck_assert_ptr_ne(jit_get_func(j, h_sig)->entry, jit_interp);
+      ck_assert(jit_func_signal_only(j, h_sig));
+
+      jit_free(j);
+   }
+
+   // 2. Warm run with fresh jit_t at threshold=100 (hinted): zero jit_irgen!
+   {
+      jit_t *j = jit_new(get_registry(), mc);
+      jit_register_llvm_plugin(j);
+
+      jit_handle_t h_main = compile_for_test(j, "WORK.V5.MAIN(II)I");
+      jit_handle_t h_sig = compile_for_test(j, "WORK.PACK.COUNT(N)N");
+      jit_func_t *f_main = jit_get_func(j, h_main);
+      jit_func_t *f_sig = jit_get_func(j, h_sig);
+
+      ck_assert_int_eq(jit_call(j, h_main, NULL, (int64_t)2, (int64_t)3).integer,
+                       (300 / 3) + (2 * 2 + 5));
+      ck_assert_ptr_null(f_main->irbuf);
+      ck_assert_ptr_ne(f_main->entry, jit_interp);
+      ck_assert(ffi_spec_valid(f_main->spec));
+
+      ck_assert_int_eq(jit_call(j, h_sig, NULL, (int64_t)100).integer, 50);
+      ck_assert_ptr_null(f_sig->irbuf);
+      ck_assert_ptr_ne(f_sig->entry, jit_interp);
+      ck_assert(jit_func_signal_only(j, h_sig));
+
+      // Trigger RELOC_LOCUS + jit_stack_trace lazy IRgen fallback via y=0
+      bool saw_trace = false;
+      diag_set_consumer(v5_diag_consumer, &saw_trace);
+      jit_scalar_t res = {};
+      fail_if(jit_try_call(j, h_main, &res, NULL, (int64_t)1, (int64_t)0));
+      ck_assert(saw_trace);
+      ck_assert_int_eq(error_count(), 1);
+      ck_assert_ptr_nonnull(f_main->irbuf);
+      ck_assert_int_eq(jit_call(j, h_main, NULL, (int64_t)3, (int64_t)4).integer,
+                       (400 / 4) + (3 * 2 + 5));
+      diag_set_consumer(NULL, NULL);
+
+      jit_free(j);
+   }
+
+   // 3. Warm run with fresh jit_t at threshold=1 WITHOUT hints: zero jit_irgen!
+   char *hints LOCAL = xasprintf("%s/hints", dir);
+   (void)unlink(hints);
+   opt_set_int(OPT_JIT_THRESHOLD, 1);
+   {
+      jit_t *j = jit_new(get_registry(), mc);
+      jit_register_llvm_plugin(j);
+
+      jit_handle_t h_main = compile_for_test(j, "WORK.V5.MAIN(II)I");
+      jit_func_t *f_main = jit_get_func(j, h_main);
+
+      ck_assert_int_eq(jit_call(j, h_main, NULL, (int64_t)1, (int64_t)2).integer,
+                       (200 / 2) + (1 * 2 + 5));
+      ck_assert_ptr_null(f_main->irbuf);
+      ck_assert_ptr_ne(f_main->entry, jit_interp);
+      ck_assert_ptr_nonnull(f_main->cpool);
+
+      jit_free(j);
+   }
+
+   opt_set_int(OPT_JIT_THRESHOLD, 100);
+   opt_set_int(OPT_JIT_CACHE, 0);
+   rm_cache_dir(dir);
+}
+END_TEST
+#endif
+
 Suite *get_jit_tests(void)
 {
    Suite *s = suite_create("jit");
@@ -3830,6 +4154,7 @@ Suite *get_jit_tests(void)
    tcase_add_test(tc, test_shift_range);
    tcase_add_test(tc, test_jit_workers_option);
    tcase_add_test(tc, test_jit_pool_workers);
+   tcase_add_test(tc, test_mir_cache_hash);
 #ifdef ENABLE_LLVM
    tcase_add_test(tc, test_llvm_no_slp);
    tcase_add_test(tc, test_llvm_huge_reopt);
@@ -3838,6 +4163,7 @@ Suite *get_jit_tests(void)
    tcase_add_test(tc, test_cache_hot_hints);
    tcase_add_test(tc, test_loop_tier_up);
    tcase_add_test(tc, test_jit_pool_llvm_concurrent);
+   tcase_add_test(tc, test_cache_v5_mir_roundtrip);
 #ifndef __MINGW32__
    tcase_add_test(tc, test_fatal_exit_async_llvm);
 #endif

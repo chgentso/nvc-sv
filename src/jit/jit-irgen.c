@@ -69,8 +69,11 @@ typedef struct {
    irgen_label_t  *labels;
    irgen_label_t **blocks;
    mir_unit_t     *mu;
+   unsigned char  *cpool;
+   size_t          cpoolcap;
    size_t          cpoolptr;
    size_t          oldptr;
+   ffi_spec_t      spec;
    jit_value_t     statereg;
    jit_value_t     contextarg;
    mir_value_t     flags;
@@ -1078,17 +1081,17 @@ static jit_value_t irgen_get_context(jit_irgen_t *g)
 
 static size_t irgen_append_cpool(jit_irgen_t *g, size_t sz, int align)
 {
-   if (g->cpoolptr + sz + align - 1 > g->func->cpoolsz) {
-      const size_t oldsz = g->func->cpoolsz;
-      g->func->cpoolsz = MAX(128, MAX((oldsz * 3) / 2,
-                                      g->cpoolptr + sz + align - 1));
-      g->func->cpool = xrealloc(g->func->cpool, g->func->cpoolsz);
-      memset(g->func->cpool + oldsz, 0, g->func->cpoolsz - oldsz);
+   if (g->cpoolptr + sz + align - 1 > g->cpoolcap) {
+      const size_t oldsz = g->cpoolcap;
+      g->cpoolcap = MAX(128, MAX((oldsz * 3) / 2,
+                                 g->cpoolptr + sz + align - 1));
+      g->cpool = xrealloc(g->cpool, g->cpoolcap);
+      memset(g->cpool + oldsz, 0, g->cpoolcap - oldsz);
    }
 
    const size_t result = ALIGN_UP(g->cpoolptr, align);
    if (result > g->cpoolptr)
-      memset(g->func->cpool + g->cpoolptr, 0, result - g->cpoolptr);
+      memset(g->cpool + g->cpoolptr, 0, result - g->cpoolptr);
    g->oldptr = result;
    g->cpoolptr = result + sz;
    return result;
@@ -1096,12 +1099,12 @@ static size_t irgen_append_cpool(jit_irgen_t *g, size_t sz, int align)
 
 static jit_value_t irgen_dedup_cpool(jit_irgen_t *g)
 {
-   unsigned char *dup = memmem(g->func->cpool, MIN(g->oldptr, DEDUP_PREFIX),
-                               g->func->cpool + g->oldptr,
+   unsigned char *dup = memmem(g->cpool, MIN(g->oldptr, DEDUP_PREFIX),
+                               g->cpool + g->oldptr,
                                g->cpoolptr - g->oldptr);
    if (dup != NULL) {
       g->cpoolptr = g->oldptr;
-      return jit_value_from_cpool_addr(dup - g->func->cpool);
+      return jit_value_from_cpool_addr(dup - g->cpool);
    }
    else
       return jit_value_from_cpool_addr(g->oldptr);
@@ -1289,8 +1292,8 @@ static void irgen_copy_const(jit_irgen_t *g, unsigned char *p,
       break;
 
    case JIT_ADDR_CPOOL:
-      assert(value.int64 >= 0 && value.int64 + bytes <= g->func->cpoolsz);
-      memcpy(p, g->func->cpool + value.int64, bytes);
+      assert(value.int64 >= 0 && value.int64 + bytes <= g->cpoolptr);
+      memcpy(p, g->cpool + value.int64, bytes);
       break;
 
    case JIT_ADDR_ABS:
@@ -1321,7 +1324,7 @@ static void irgen_op_const_array(jit_irgen_t *g, mir_value_t n)
    if (count > 0) {
       const size_t offset = irgen_append_cpool(g, elemsz * count, align);
 
-      unsigned char *p = g->func->cpool + offset;
+      unsigned char *p = g->cpool + offset;
       for (int i = 0; i < count; i++, p += elemsz) {
          jit_value_t elem = irgen_get_arg(g, n, i);
          irgen_copy_const(g, p, elem, elemsz);
@@ -1345,7 +1348,7 @@ static void irgen_op_const_rep(jit_irgen_t *g, mir_value_t n)
 
    const size_t offset = irgen_append_cpool(g, elemsz * count, align);
 
-   unsigned char *p = g->func->cpool + offset;
+   unsigned char *p = g->cpool + offset;
    for (int i = 0; i < count; i++, p += elemsz)
       irgen_copy_const(g, p, value, elemsz);
 
@@ -1364,7 +1367,7 @@ static void irgen_op_const_record(jit_irgen_t *g, mir_value_t n)
    const int align = irgen_align_of(g, type);
    const size_t offset = irgen_append_cpool(g, sz, align);
 
-   unsigned char *p = g->func->cpool + offset;
+   unsigned char *p = g->cpool + offset;
    for (int i = 0; i < nfields; i++) {
       jit_value_t elem = irgen_get_arg(g, n, i);
 
@@ -1377,7 +1380,7 @@ static void irgen_op_const_record(jit_irgen_t *g, mir_value_t n)
       irgen_copy_const(g, p, elem, bytes);
       p += bytes;
    }
-   assert(g->func->cpool + offset + sz - p < sizeof(double));
+   assert(g->cpool + offset + sz - p < sizeof(double));
 
    assert(g->map[n.id].kind == JIT_VALUE_INVALID);
    g->map[n.id] = jit_value_from_cpool_addr(offset);
@@ -7765,7 +7768,7 @@ static void irgen_params(jit_irgen_t *g, int first)
    }
 
    const int ntypes = MIN(ARRAY_LEN(types), first + nparams + 1);
-   g->func->spec = ffi_spec_new(types, ntypes);
+   g->spec = ffi_spec_new(types, ntypes);
 }
 
 static int irgen_count_param_slots(jit_irgen_t *g)
@@ -7886,7 +7889,7 @@ static void irgen_analyse(jit_irgen_t *g)
 static void irgen_instance_entry(jit_irgen_t *g)
 {
    const ffi_type_t types[] = { FFI_POINTER, FFI_POINTER };
-   g->func->spec = ffi_spec_new(types, ARRAY_LEN(types));
+   g->spec = ffi_spec_new(types, ARRAY_LEN(types));
 
    irgen_params(g, 1);
    irgen_stack_vars(g);
@@ -7901,7 +7904,7 @@ static void irgen_instance_entry(jit_irgen_t *g)
 static void irgen_process_entry(jit_irgen_t *g)
 {
    const ffi_type_t types[] = { FFI_POINTER, FFI_POINTER, FFI_POINTER };
-   g->func->spec = ffi_spec_new(types, ARRAY_LEN(types));
+   g->spec = ffi_spec_new(types, ARRAY_LEN(types));
 
    irgen_params(g, 1);
    irgen_stack_vars(g);
@@ -8019,7 +8022,7 @@ static void irgen_package_entry(jit_irgen_t *g)
 static void irgen_protected_entry(jit_irgen_t *g)
 {
    const ffi_type_t types[] = { FFI_POINTER };
-   g->func->spec = ffi_spec_new(types, ARRAY_LEN(types));
+   g->spec = ffi_spec_new(types, ARRAY_LEN(types));
 
    irgen_params(g, 1);
    irgen_stack_vars(g);
@@ -8313,6 +8316,16 @@ void jit_irgen(jit_func_t *f, mir_unit_t *mu)
 {
    assert(load_acquire(&f->state) == JIT_FUNC_COMPILING);
    assert(f->irbuf == NULL);
+   assert(f->linktab == NULL);
+
+   const bool had_live_cpool = (f->cpool != NULL);
+   const size_t live_cpoolsz = f->cpoolsz;
+   const ffi_spec_t saved_spec = f->spec;
+   (void)live_cpoolsz;
+
+   f->nirs    = 0;
+   f->nregs   = 0;
+   f->framesz = 0;
 
    const bool debug_log = opt_get_int(OPT_JIT_LOG) && f->name != NULL;
    const uint64_t start_ticks = debug_log ? get_timestamp_us() : 0;
@@ -8401,9 +8414,27 @@ void jit_irgen(jit_func_t *f, mir_unit_t *mu)
       irgen_block(g, mir_get_block(mu, i));
 
    f->nregs       = g->next_reg;
-   f->cpoolsz     = g->cpoolptr;
    f->object      = mir_get_object(g->mu);
    f->signal_only = g->signal_only;
+
+   if (had_live_cpool) {
+      assert(g->cpoolptr == live_cpoolsz);
+      assert(live_cpoolsz == 0
+             || memcmp(f->cpool, g->cpool, live_cpoolsz) == 0);
+      free(g->cpool);
+      g->cpool = NULL;
+   }
+   else {
+      f->cpool   = g->cpool;
+      f->cpoolsz = g->cpoolptr;
+   }
+
+   if (!ffi_spec_valid(saved_spec))
+      f->spec = g->spec;
+   else {
+      assert(saved_spec.count > 0 && saved_spec.count == g->spec.count);
+      assert(memcmp(saved_spec.embed, g->spec.embed, saved_spec.count) == 0);
+   }
 
    for (irgen_label_t *it = g->labels, *tmp; it; it = tmp) {
       assert(it->label < g->func->nirs);

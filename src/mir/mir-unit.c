@@ -25,10 +25,13 @@
 #include "mir/mir-unit.h"
 #include "object.h"
 #include "option.h"
+#include "sha256.h"
 #include "thread.h"
+#include "tree.h"
 
 #include <assert.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define TYPE_TAB_SIZE 256
 
@@ -560,3 +563,499 @@ void mir_compare_layout(mir_unit_t *a, mir_unit_t *b)
    fatal_trace("%s and %s have differing layout", istr(a->name), istr(b->name));
 }
 #endif
+
+typedef struct {
+   uint32_t key;
+   uint8_t  digest[32];
+   bool     used;
+} mir_digest_slot_t;
+
+typedef struct {
+   mir_digest_slot_t *slots;
+   size_t             cap;
+   size_t             count;
+} mir_digest_memo_t;
+
+static const uint8_t *memo_find(const mir_digest_memo_t *memo, uint32_t key)
+{
+   if (memo->cap == 0)
+      return NULL;
+
+   const size_t mask = memo->cap - 1;
+   for (size_t i = knuth_hash(key) & mask; memo->slots[i].used;
+        i = (i + 1) & mask) {
+      if (memo->slots[i].key == key)
+         return memo->slots[i].digest;
+   }
+   return NULL;
+}
+
+static void memo_put(mir_digest_memo_t *memo, uint32_t key,
+                     const uint8_t digest[32])
+{
+   if ((memo->count + 1) * 2 > memo->cap) {
+      const size_t newcap = MAX(64, memo->cap * 2);
+      mir_digest_slot_t *newslots = xcalloc_array(newcap, sizeof(mir_digest_slot_t));
+      const size_t mask = newcap - 1;
+      for (size_t i = 0; i < memo->cap; i++) {
+         if (!memo->slots[i].used)
+            continue;
+         size_t idx = knuth_hash(memo->slots[i].key) & mask;
+         while (newslots[idx].used)
+            idx = (idx + 1) & mask;
+         newslots[idx] = memo->slots[i];
+      }
+      free(memo->slots);
+      memo->slots = newslots;
+      memo->cap = newcap;
+   }
+
+   const size_t mask = memo->cap - 1;
+   size_t idx = knuth_hash(key) & mask;
+   while (memo->slots[idx].used) {
+      if (memo->slots[idx].key == key)
+         return;
+      idx = (idx + 1) & mask;
+   }
+
+   memo->slots[idx].key = key;
+   memcpy(memo->slots[idx].digest, digest, 32);
+   memo->slots[idx].used = true;
+   memo->count++;
+}
+
+static void hash_canonical_type(sha256_t *ctx, mir_unit_t *mu, mir_type_t type,
+                                mir_digest_memo_t *memo)
+{
+   if (mir_is_null(type)) {
+      sha256_u8(ctx, 0);
+      return;
+   }
+
+   sha256_u8(ctx, 1);
+
+   const uint8_t *cached = memo_find(memo, type.bits);
+   if (cached != NULL) {
+      sha256_update(ctx, cached, 32);
+      return;
+   }
+
+   const type_data_t *td = mir_type_data(mu, type);
+
+   sha256_t tctx;
+   sha256_init(&tctx);
+   sha256_u32(&tctx, (uint32_t)td->class);
+   sha256_u32(&tctx, (uint32_t)td->repr);
+
+   switch (td->class) {
+   case _MIR_INVALID_TYPE:
+   case MIR_TYPE_OFFSET:
+   case MIR_TYPE_LOCUS:
+   case MIR_TYPE_OPAQUE:
+   case MIR_TYPE_TRIGGER:
+      break;
+   case MIR_TYPE_INT:
+      sha256_u64(&tctx, (uint64_t)td->u.intg.low);
+      sha256_u64(&tctx, (uint64_t)td->u.intg.high);
+      break;
+   case MIR_TYPE_REAL:
+      sha256_u64(&tctx, FLOAT_BITS(td->u.real.low));
+      sha256_u64(&tctx, FLOAT_BITS(td->u.real.high));
+      break;
+   case MIR_TYPE_POINTER:
+      hash_canonical_type(&tctx, mu, td->u.pointer, memo);
+      break;
+   case MIR_TYPE_CARRAY:
+      sha256_u32(&tctx, td->u.carray.size);
+      hash_canonical_type(&tctx, mu, td->u.carray.elem, memo);
+      break;
+   case MIR_TYPE_UARRAY:
+      sha256_u32(&tctx, td->u.uarray.dims);
+      hash_canonical_type(&tctx, mu, td->u.uarray.elem, memo);
+      break;
+   case MIR_TYPE_SIGNAL:
+      hash_canonical_type(&tctx, mu, td->u.signal.base, memo);
+      break;
+   case MIR_TYPE_CONTEXT:
+      sha256_str(&tctx, td->u.context != NULL ? istr(td->u.context) : "");
+      break;
+   case MIR_TYPE_ACCESS:
+      hash_canonical_type(&tctx, mu, td->u.access.to, memo);
+      break;
+   case MIR_TYPE_RECORD:
+      sha256_str(&tctx, td->u.record.name != NULL ? istr(td->u.record.name) : "");
+      sha256_u32(&tctx, td->u.record.count);
+      for (unsigned i = 0; i < td->u.record.count; i++)
+         hash_canonical_type(&tctx, mu, td->u.record.fields[i], memo);
+      break;
+   case MIR_TYPE_CLOSURE:
+      hash_canonical_type(&tctx, mu, td->u.closure.rtype, memo);
+      break;
+   case MIR_TYPE_RESOLUTION:
+   case MIR_TYPE_FILE:
+      hash_canonical_type(&tctx, mu, td->u.base, memo);
+      break;
+   case MIR_TYPE_VEC2:
+   case MIR_TYPE_VEC4:
+      sha256_u32(&tctx, td->u.vec.size);
+      sha256_u8(&tctx, td->u.vec.issigned ? 1 : 0);
+      break;
+   }
+
+   uint8_t digest[32];
+   sha256_final(&tctx, digest);
+   memo_put(memo, type.bits, digest);
+   sha256_update(ctx, digest, sizeof(digest));
+}
+
+static void hash_canonical_stamp(sha256_t *ctx, mir_unit_t *mu,
+                                 mir_stamp_t stamp, mir_digest_memo_t *memo)
+{
+   if (mir_is_null(stamp)) {
+      sha256_u8(ctx, 0);
+      return;
+   }
+
+   sha256_u8(ctx, 1);
+
+   const uint8_t *cached = memo_find(memo, stamp.bits);
+   if (cached != NULL) {
+      sha256_update(ctx, cached, 32);
+      return;
+   }
+
+   const stamp_data_t *sd = mir_stamp_data(mu, stamp);
+
+   sha256_t sctx;
+   sha256_init(&sctx);
+   sha256_u32(&sctx, (uint32_t)sd->kind);
+
+   switch (sd->kind) {
+   case _MIR_INVALID_STAMP:
+      break;
+   case MIR_STAMP_INT:
+      sha256_u64(&sctx, (uint64_t)sd->u.intg.low);
+      sha256_u64(&sctx, (uint64_t)sd->u.intg.high);
+      break;
+   case MIR_STAMP_REAL:
+      sha256_u64(&sctx, FLOAT_BITS(sd->u.real.low));
+      sha256_u64(&sctx, FLOAT_BITS(sd->u.real.high));
+      break;
+   case MIR_STAMP_POINTER:
+      sha256_u32(&sctx, (uint32_t)sd->u.pointer.memory);
+      hash_canonical_stamp(&sctx, mu, sd->u.pointer.elem, memo);
+      break;
+   }
+
+   uint8_t digest[32];
+   sha256_final(&sctx, digest);
+   memo_put(memo, stamp.bits, digest);
+   sha256_update(ctx, digest, sizeof(digest));
+}
+
+typedef struct {
+   A(mir_locus_map_t) map;
+   uint32_t          *htab;
+   size_t             mask;
+} locus_dedup_t;
+
+static uint32_t locus_intern(locus_dedup_t *ld, object_t *locus, uint32_t node_id)
+{
+   if (ld->htab == NULL && ld->map.count < 16) {
+      for (unsigned i = 0; i < ld->map.count; i++) {
+         if (ld->map.items[i].locus == locus)
+            return i;
+      }
+      const uint32_t idx = ld->map.count;
+      APUSH(ld->map, ((mir_locus_map_t){ .locus = locus, .node_id = node_id }));
+      return idx;
+   }
+
+   if (ld->htab == NULL) {
+      const size_t cap = 64;
+      ld->htab = xmalloc_array(cap, sizeof(uint32_t));
+      memset(ld->htab, 0xff, cap * sizeof(uint32_t));
+      ld->mask = cap - 1;
+      for (unsigned i = 0; i < ld->map.count; i++) {
+         size_t pos = mix_bits_64((uintptr_t)ld->map.items[i].locus) & ld->mask;
+         while (ld->htab[pos] != UINT32_MAX)
+            pos = (pos + 1) & ld->mask;
+         ld->htab[pos] = i;
+      }
+   }
+   else if ((ld->map.count + 1) * 2 > ld->mask + 1) {
+      const size_t cap = (ld->mask + 1) * 2;
+      uint32_t *nslots = xmalloc_array(cap, sizeof(uint32_t));
+      memset(nslots, 0xff, cap * sizeof(uint32_t));
+      const size_t nmask = cap - 1;
+      for (unsigned i = 0; i < ld->map.count; i++) {
+         size_t pos = mix_bits_64((uintptr_t)ld->map.items[i].locus) & nmask;
+         while (nslots[pos] != UINT32_MAX)
+            pos = (pos + 1) & nmask;
+         nslots[pos] = i;
+      }
+      free(ld->htab);
+      ld->htab = nslots;
+      ld->mask = nmask;
+   }
+
+   size_t pos = mix_bits_64((uintptr_t)locus) & ld->mask;
+   while (ld->htab[pos] != UINT32_MAX) {
+      const uint32_t cand = ld->htab[pos];
+      if (ld->map.items[cand].locus == locus)
+         return cand;
+      pos = (pos + 1) & ld->mask;
+   }
+
+   const uint32_t idx = ld->map.count;
+   ld->htab[pos] = idx;
+   APUSH(ld->map, ((mir_locus_map_t){ .locus = locus, .node_id = node_id }));
+   return idx;
+}
+
+bool mir_unit_cache_hash_loci(mir_unit_t *mu, uint8_t digest[32],
+                              mir_locus_map_t **loci_out,
+                              unsigned *nloci_out, bool *has_loci)
+{
+   if (loci_out != NULL)
+      *loci_out = NULL;
+   if (nloci_out != NULL)
+      *nloci_out = 0;
+   if (has_loci != NULL)
+      *has_loci = false;
+
+   if (mu == NULL || mu->kind == MIR_UNIT_THUNK) {
+      memset(digest, 0, 32);
+      return false;
+   }
+
+   const bool dbg_stmts = opt_get_int(OPT_DEBUG_STMTS) != 0;
+
+   uint32_t *node_dense = mu->num_nodes > 0
+      ? xmalloc_array(mu->num_nodes, sizeof(uint32_t)) : NULL;
+   if (node_dense != NULL)
+      memset(node_dense, 0xff, mu->num_nodes * sizeof(uint32_t));
+
+   uint32_t next_dense = 0;
+   for (unsigned b = 0; b < mu->blocks.count; b++) {
+      const block_data_t *bd = &(mu->blocks.items[b]);
+      for (unsigned i = 0; i < bd->num_nodes; i++) {
+         const node_id_t nid = bd->nodes[i];
+         const node_data_t *nd = &(mu->nodes[nid]);
+         if (nd->op == _MIR_DELETED_OP)
+            continue;
+
+         switch (nd->op) {
+         case MIR_OP_VAR_UPREF:
+         case MIR_OP_LINK_VAR:
+         case MIR_OP_STMT_PROBE:
+            free(node_dense);
+            memset(digest, 0, 32);
+            return false;
+
+         case MIR_OP_CONTEXT_UPREF:
+            {
+               int64_t hops = 0;
+               const mir_value_t *args = mir_get_args(mu, nd);
+               if (nd->nargs < 1 || !mir_get_const(mu, args[0], &hops)
+                   || hops > 0) {
+                  free(node_dense);
+                  memset(digest, 0, 32);
+                  return false;
+               }
+            }
+            break;
+
+         default:
+            break;
+         }
+
+         node_dense[nid] = next_dense++;
+      }
+   }
+
+   mir_digest_memo_t type_memo = {};
+   mir_digest_memo_t stamp_memo = {};
+   locus_dedup_t loci = { .map = AINIT };
+
+   sha256_t ctx;
+   sha256_init(&ctx);
+
+   static const char domain[] = "NVC_MIR_HASH_V1";
+   sha256_update(&ctx, domain, sizeof(domain) - 1);
+
+   sha256_u8(&ctx, (uint8_t)mu->kind);
+   sha256_u8(&ctx, mu->parent != NULL ? 1 : 0);
+
+   object_t *obj = mu->object;
+   tree_t tree = obj != NULL ? tree_from_object(obj) : NULL;
+   const uint8_t vhdl_only = (tree != NULL
+      && (mu->kind == MIR_UNIT_PROCESS
+          || tree_kind(tree) == T_FUNC_BODY
+          || tree_kind(tree) == T_PROC_BODY
+          || tree_kind(tree) == T_PACKAGE
+          || tree_kind(tree) == T_PACK_BODY
+          || tree_kind(tree) == T_PACK_INST
+          || tree_kind(tree) == T_PROT_BODY)) ? 1 : 0;
+   sha256_u8(&ctx, vhdl_only);
+   sha256_u8(&ctx, dbg_stmts ? 1 : 0);
+
+   hash_canonical_type(&ctx, mu, mu->result, &type_memo);
+
+   sha256_u32(&ctx, mu->params.count);
+   for (unsigned i = 0; i < mu->params.count; i++) {
+      const param_data_t *pd = &(mu->params.items[i]);
+      hash_canonical_type(&ctx, mu, pd->type, &type_memo);
+      hash_canonical_stamp(&ctx, mu, pd->stamp, &stamp_memo);
+      if (dbg_stmts)
+         sha256_str(&ctx, pd->name != NULL ? istr(pd->name) : "");
+   }
+
+   sha256_u32(&ctx, mu->vars.count);
+   for (unsigned i = 0; i < mu->vars.count; i++) {
+      const var_data_t *vd = &(mu->vars.items[i]);
+      hash_canonical_type(&ctx, mu, vd->type, &type_memo);
+      hash_canonical_stamp(&ctx, mu, vd->stamp, &stamp_memo);
+      sha256_u32(&ctx, (uint32_t)vd->flags);
+      if (dbg_stmts)
+         sha256_str(&ctx, vd->name != NULL ? istr(vd->name) : "");
+   }
+
+   const uint8_t have_vregs = (mu->vregs != NULL) ? 1 : 0;
+   sha256_u8(&ctx, have_vregs);
+   sha256_u32(&ctx, mu->blocks.count);
+
+   for (unsigned b = 0; b < mu->blocks.count; b++) {
+      const block_data_t *bd = &(mu->blocks.items[b]);
+      sha256_u32(&ctx, bd->num_nodes);
+
+      for (unsigned i = 0; i < bd->num_nodes; i++) {
+         const node_id_t nid = bd->nodes[i];
+         const node_data_t *nd = &(mu->nodes[nid]);
+         if (nd->op == _MIR_DELETED_OP)
+            continue;
+
+         sha256_u32(&ctx, (uint32_t)nd->op);
+         hash_canonical_type(&ctx, mu, nd->type, &type_memo);
+         hash_canonical_stamp(&ctx, mu, nd->stamp, &stamp_memo);
+         sha256_u32(&ctx, nd->nargs);
+
+         if (have_vregs) {
+            sha256_u16(&ctx, mu->vregs[nid].first);
+            sha256_u16(&ctx, mu->vregs[nid].width);
+         }
+
+         const mir_value_t *args = mir_get_args(mu, nd);
+         for (unsigned a = 0; a < nd->nargs; a++) {
+            const mir_value_t arg = args[a];
+            sha256_u8(&ctx, (uint8_t)arg.tag);
+
+            switch (arg.tag) {
+            case MIR_TAG_NULL:
+            case MIR_TAG_COMMENT:
+               break;
+            case MIR_TAG_BLOCK:
+            case MIR_TAG_PARAM:
+            case MIR_TAG_VAR:
+            case MIR_TAG_ENUM:
+               sha256_u32(&ctx, arg.id);
+               break;
+            case MIR_TAG_CONST:
+               {
+                  int64_t cval = 0;
+                  mir_get_const(mu, arg, &cval);
+                  sha256_u64(&ctx, (uint64_t)cval);
+               }
+               break;
+            case MIR_TAG_NODE:
+               assert(arg.id < mu->num_nodes);
+               assert(node_dense[arg.id] != UINT32_MAX);
+               sha256_u32(&ctx, node_dense[arg.id]);
+               break;
+            case MIR_TAG_LINKAGE:
+            case MIR_TAG_EXTVAR:
+               {
+                  ident_t sym = mir_get_name(mu, arg);
+                  sha256_str(&ctx, sym != NULL ? istr(sym) : "");
+               }
+               break;
+            case MIR_TAG_TYPE:
+               hash_canonical_type(&ctx, mu, (mir_type_t){ .bits = arg.bits },
+                                   &type_memo);
+               break;
+            case MIR_TAG_STAMP:
+               hash_canonical_stamp(&ctx, mu, (mir_stamp_t){ .bits = arg.bits },
+                                    &stamp_memo);
+               break;
+            }
+         }
+
+         switch (nd->op) {
+         case MIR_OP_CONST:
+            sha256_u64(&ctx, (uint64_t)nd->iconst);
+            break;
+         case MIR_OP_CONST_REAL:
+            sha256_u64(&ctx, FLOAT_BITS(nd->dconst));
+            break;
+         case MIR_OP_CONST_VEC:
+            sha256_u64(&ctx, nd->bits[0]);
+            sha256_u64(&ctx, nd->bits[1]);
+            break;
+         case MIR_OP_DEBUG_LOCUS:
+            {
+               const uint32_t lidx = locus_intern(&loci, nd->locus, nid);
+               sha256_u32(&ctx, lidx);
+
+               tree_t where = nd->locus != NULL
+                  ? tree_from_object(nd->locus) : NULL;
+               const uint8_t wraps = (where != NULL && tree_kind(where) == T_FCALL
+                  && (tree_flags(where) & TREE_F_WRAP_OVERFLOW)) ? 1 : 0;
+               sha256_u8(&ctx, wraps);
+            }
+            break;
+         default:
+            break;
+         }
+      }
+   }
+
+   sha256_final(&ctx, digest);
+
+   if (has_loci != NULL)
+      *has_loci = loci.map.count > 0;
+
+   free(loci.htab);
+   if (loci_out != NULL && loci.map.count > 0) {
+      *loci_out = loci.map.items;
+      if (nloci_out != NULL)
+         *nloci_out = loci.map.count;
+   }
+   else {
+      ACLEAR(loci.map);
+      if (nloci_out != NULL)
+         *nloci_out = 0;
+   }
+
+   free(node_dense);
+   free(type_memo.slots);
+   free(stamp_memo.slots);
+   return true;
+}
+
+bool mir_unit_cache_hash(mir_unit_t *mu, uint8_t digest[32], bool *has_loci)
+{
+   return mir_unit_cache_hash_loci(mu, digest, NULL, NULL, has_loci);
+}
+
+bool mir_get_locus_by_id(mir_unit_t *mu, uint32_t node_id, object_t **out)
+{
+   if (mu == NULL || node_id >= mu->num_nodes)
+      return false;
+
+   const node_data_t *nd = &(mu->nodes[node_id]);
+   if (nd->op != MIR_OP_DEBUG_LOCUS)
+      return false;
+
+   *out = nd->locus;
+   return true;
+}

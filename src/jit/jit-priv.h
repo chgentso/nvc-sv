@@ -23,6 +23,7 @@
 #include "jit/jit-ffi.h"
 #include "jit/jit-frame.h"
 #include "mask.h"
+#include "mir/mir-unit.h"
 #include "rt/mspace.h"
 #include "thread.h"
 
@@ -374,6 +375,13 @@ typedef struct _jit_func {
    unsigned        mt_unsafe : 1;
    unsigned        hint_pending : 1;
    unsigned        was_hot : 1;
+   unsigned        spec_owned : 1;
+   unsigned        mir_has_loci : 1;
+   unsigned        mir_cache_missed : 1;
+   uint8_t         mir_hash_state;   // 0 = uncomputed, 1 = eligible, 2 = ineligible
+   uint8_t         mir_digest[32];
+   mir_locus_map_t *loci_map;
+   unsigned        nloci;
 } jit_func_t;
 
 // The code generator knows the layout of this struct
@@ -434,6 +442,10 @@ void jit_tier_up(jit_func_t *f);
 void jit_tier_recompile(jit_func_t *f,
                         void (*cgen)(jit_t *, jit_handle_t, void *));
 void jit_check_hint(jit_func_t *f);
+bool jit_func_mir_hash(jit_func_t *f);
+bool jit_func_lookup_locus(jit_func_t *f, uint32_t node_id, object_t **out);
+bool jit_func_claim_for_cache(jit_func_t *f);
+void jit_func_finish_cache(jit_func_t *f, bool ok);
 jit_thread_local_t *jit_thread_local(void);
 void jit_fill_irbuf(jit_func_t *f);
 jit_entry_fn_t jit_bind_intrinsic(ident_t name);

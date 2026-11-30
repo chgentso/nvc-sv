@@ -100,4 +100,15 @@ typedef enum {
 
 void mir_optimise(mir_unit_t *mu, mir_pass_t passes);
 
+typedef struct {
+   object_t *locus;
+   uint32_t  node_id;
+} mir_locus_map_t;
+
+bool mir_unit_cache_hash(mir_unit_t *mu, uint8_t digest[32], bool *has_loci);
+bool mir_unit_cache_hash_loci(mir_unit_t *mu, uint8_t digest[32],
+                              mir_locus_map_t **loci_out,
+                              unsigned *nloci_out, bool *has_loci);
+bool mir_get_locus_by_id(mir_unit_t *mu, uint32_t node_id, object_t **out);
+
 #endif  // _MIR_UNIT_H

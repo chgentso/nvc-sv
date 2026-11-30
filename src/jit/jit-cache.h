@@ -24,7 +24,39 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define NVC_JIT_CACHE_ABI 4
+#define NVC_JIT_CACHE_ABI 5
+
+#define JIT_CACHE_MIR_MAGIC UINT32_C(0x4e564335)   // "NVC5"
+
+typedef enum {
+   SYM_RELOC_CALL_NAME   = 1,
+   SYM_RELOC_PRIV_NAME   = 2,
+   SYM_RELOC_SELF_PRIV   = 3,
+   SYM_RELOC_HANDLE_NAME = 4,
+   SYM_RELOC_SELF_HANDLE = 5,
+   SYM_RELOC_STMT_SITE   = 6,
+   SYM_RELOC_MIR_LOCUS   = 7,
+} sym_reloc_kind_t;
+
+enum {
+   JIT_MIR_F_ARM_REOPT      = (1u << 0),
+   JIT_MIR_F_SIGNAL_ONLY    = (1u << 1),
+   JIT_MIR_F_HAS_MIR_RELOCS = (1u << 2),
+   JIT_MIR_F_HAS_LOCI       = (1u << 3),
+};
+
+typedef struct {
+   uint32_t magic;
+   uint32_t flags;
+   uint32_t nirs;
+   uint32_t cpool_size;
+   uint32_t nrelocs;
+   uint32_t spec_len;
+   uint32_t reloc_bytes;
+   uint32_t elf_size;
+} jit_cache_mir_hdr_t;
+
+STATIC_ASSERT(sizeof(jit_cache_mir_hdr_t) == 32);
 
 typedef struct _jit jit_t;
 typedef struct _jit_cache jit_cache_t;
@@ -63,6 +95,26 @@ void jit_cache_prepare_slots(jit_cache_t *cache, jit_func_t *f, bool huge,
                              void ***relocs_out, unsigned *nrelocs_out,
                              uint32_t **slot_map_out, unsigned *nslots_out,
                              bool *uses_cpool_out);
+
+void jit_cache_prepare_slots_sym(jit_cache_t *cache, jit_func_t *f, bool huge,
+                                 uint8_t opt_level, jit_cache_key_t *key_out,
+                                 void ***relocs_out, unsigned *nrelocs_out,
+                                 uint32_t **slot_map_out, unsigned *nslots_out,
+                                 bool *uses_cpool_out, void **sym_relocs_out,
+                                 size_t *sym_bytes_out, bool *sym_ok_out);
+
+void jit_cache_mir_key(jit_cache_t *cache, bool is_island,
+                       const uint8_t mir_digest[32], jit_cache_key_t *key_out);
+
+void *jit_cache_pack_mir(const jit_func_t *f, bool arm_reopt,
+                         const void *sym_relocs, size_t sym_bytes,
+                         unsigned nrelocs, const void *elf, size_t elf_size,
+                         size_t *out_size);
+
+bool jit_cache_unpack_mir(const void *buf, size_t len,
+                          jit_cache_mir_hdr_t *hdr_out,
+                          const uint8_t **spec_out, const uint8_t **cpool_out,
+                          const uint8_t **sym_relocs_out, const void **elf_out);
 
 void jit_cache_derive_key(const jit_cache_key_t *base, const char *tag,
                           jit_cache_key_t *key_out);

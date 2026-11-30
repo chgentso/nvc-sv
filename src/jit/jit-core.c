@@ -253,6 +253,9 @@ static void jit_free_func(jit_func_t *f)
    free(f->linktab);
    free(f->cpool);
    free(f->relocs);
+   free(f->loci_map);
+   if (f->spec_owned)
+      free((void *)f->spec.ext);
    free(f);
 }
 
@@ -413,31 +416,145 @@ static void jit_missing_unit(jit_func_t *f)
    __builtin_unreachable();
 }
 
+bool jit_func_mir_hash(jit_func_t *f)
+{
+   if (f->mir_hash_state == 1)
+      return true;
+   if (f->mir_hash_state == 2)
+      return false;
+   if (f->name == NULL || f->jit->mir == NULL) {
+      f->mir_hash_state = 2;
+      return false;
+   }
+
+   jit_mutex_lock(&f->jit->mir_lock);
+
+   if (f->mir_hash_state != 0) {
+      const bool ok = (f->mir_hash_state == 1);
+      jit_mutex_unlock(&f->jit->mir_lock);
+      return ok;
+   }
+
+   mir_unit_t *mu = mir_get_unit(f->jit->mir, f->name);
+   if (mu == NULL && f->jit->registry != NULL) {
+      (void)unit_registry_get(f->jit->registry, f->name);
+      mu = mir_get_unit(f->jit->mir, f->name);
+   }
+
+   if (mu == NULL) {
+      f->mir_hash_state = 2;
+      jit_mutex_unlock(&f->jit->mir_lock);
+      return false;
+   }
+
+   if (f->object == NULL)
+      f->object = mir_get_object(mu);
+
+   bool has_loci = false;
+   const bool ok = mir_unit_cache_hash_loci(mu, f->mir_digest, NULL, NULL,
+                                            &has_loci);
+   f->mir_has_loci = has_loci ? 1 : 0;
+   f->mir_hash_state = ok ? 1 : 2;
+
+   jit_mutex_unlock(&f->jit->mir_lock);
+   return ok;
+}
+
+bool jit_func_lookup_locus(jit_func_t *f, uint32_t node_id, object_t **out)
+{
+   *out = NULL;
+   if (f->name == NULL || f->jit->mir == NULL)
+      return false;
+
+   jit_mutex_lock(&f->jit->mir_lock);
+
+   mir_unit_t *mu = mir_get_unit(f->jit->mir, f->name);
+   if (mu == NULL && f->jit->registry != NULL) {
+      (void)unit_registry_get(f->jit->registry, f->name);
+      mu = mir_get_unit(f->jit->mir, f->name);
+   }
+
+   bool ok = false;
+   if (mu != NULL)
+      ok = mir_get_locus_by_id(mu, node_id, out);
+   else if (f->loci_map != NULL) {
+      for (unsigned i = 0; i < f->nloci; i++) {
+         if (f->loci_map[i].node_id == node_id) {
+            *out = f->loci_map[i].locus;
+            ok = true;
+            break;
+         }
+      }
+   }
+
+   jit_mutex_unlock(&f->jit->mir_lock);
+   return ok;
+}
+
+bool jit_func_claim_for_cache(jit_func_t *f)
+{
+   for (;;) {
+      const func_state_t state = load_acquire(&f->state);
+      if (state == JIT_FUNC_PLACEHOLDER) {
+         if (atomic_cas(&f->state, JIT_FUNC_PLACEHOLDER, JIT_FUNC_COMPILING))
+            return true;
+      }
+      else if (state == JIT_FUNC_COMPILING)
+         thread_sleep(100);
+      else
+         return false;
+   }
+}
+
+void jit_func_finish_cache(jit_func_t *f, bool ok)
+{
+   if (ok) {
+      store_release(&f->state, JIT_FUNC_READY);
+      return;
+   }
+
+   free(f->cpool);
+   f->cpool = NULL;
+   f->cpoolsz = 0;
+   if (f->spec_owned) {
+      free((void *)f->spec.ext);
+      f->spec_owned = 0;
+   }
+   f->spec.bits = 0;
+   f->nirs = 0;
+   f->signal_only = 0;
+   store_release(&f->reopt, 0);
+   store_release(&f->state, JIT_FUNC_PLACEHOLDER);
+}
+
 void jit_fill_irbuf(jit_func_t *f)
 {
-   const func_state_t state = load_acquire(&(f->state));
-   switch (state) {
-   case JIT_FUNC_READY:
-      if (f->irbuf != NULL)
-         return;
-      // Fall-through
-   case JIT_FUNC_PLACEHOLDER:
-      if (atomic_cas(&(f->state), state, JIT_FUNC_COMPILING))
+ again:
+   {
+      const func_state_t state = load_acquire(&(f->state));
+      switch (state) {
+      case JIT_FUNC_READY:
+         if (f->irbuf != NULL)
+            return;
+         // Fall-through
+      case JIT_FUNC_PLACEHOLDER:
+         if (atomic_cas(&(f->state), state, JIT_FUNC_COMPILING))
+            break;
+         // Fall-through
+      case JIT_FUNC_COMPILING:
+         // Another thread is compiling or loading this function
+         for (int timeout = 0; load_acquire(&(f->state)) == JIT_FUNC_COMPILING; ) {
+            if (++timeout % COMPILE_TIMEOUT == 0)
+               warnf("waiting for %s to finish compiling", istr(f->name));
+            thread_sleep(100);
+         }
+         goto again;
+      case JIT_FUNC_ERROR:
+         jit_missing_unit(f);
          break;
-      // Fall-through
-   case JIT_FUNC_COMPILING:
-      // Another thread is compiling this function
-      for (int timeout = 0; load_acquire(&(f->state)) != JIT_FUNC_READY; ) {
-         if (++timeout % COMPILE_TIMEOUT == 0)
-            warnf("waiting for %s to finish compiling", istr(f->name));
-         thread_sleep(100);
+      default:
+         fatal_trace("illegal function state for %s", istr(f->name));
       }
-      return;
-   case JIT_FUNC_ERROR:
-      jit_missing_unit(f);
-      break;
-   default:
-      fatal_trace("illegal function state for %s", istr(f->name));
    }
 
    assert(f->irbuf == NULL);
@@ -456,6 +573,21 @@ void jit_fill_irbuf(jit_func_t *f)
       if (mu == NULL && f->jit->registry != NULL) {
          (void)unit_registry_get(f->jit->registry, f->name);
          mu = mir_get_unit(f->jit->mir, f->name);
+      }
+      if (mu != NULL && opt_get_int(OPT_JIT_CACHE)
+          && (f->mir_hash_state == 0
+              || (f->mir_hash_state == 1 && f->mir_has_loci
+                  && f->loci_map == NULL))) {
+         bool has_loci = false;
+         mir_locus_map_t *loci = NULL;
+         unsigned nloci = 0;
+         const bool ok = mir_unit_cache_hash_loci(mu, f->mir_digest, &loci,
+                                                  &nloci, &has_loci);
+         free(f->loci_map);
+         f->loci_map = loci;
+         f->nloci = nloci;
+         f->mir_has_loci = has_loci ? 1 : 0;
+         f->mir_hash_state = ok ? 1 : 2;
       }
       jit_mutex_unlock(&f->jit->mir_lock);
    }
@@ -999,9 +1131,47 @@ static bool jit_try_vcall(jit_t *j, jit_func_t *f, jit_scalar_t *args,
    return ok;
 }
 
+static bool jit_try_warm_cached(jit_func_t *f, bool allow_threshold1)
+{
+   if (f->irbuf != NULL || thread_id() != 0 || jit_is_silent(f->jit))
+      return false;
+
+   jit_tier_t *tier = relaxed_load(&f->next_tier);
+   if (tier == NULL || tier->plugin.cached == NULL)
+      return false;
+
+   if (unlikely(f->hint_pending))
+      jit_check_hint(f);
+
+   if (!f->was_hot && (!allow_threshold1 || f->hotness > 1))
+      return false;
+
+   tier = atomic_xchg(&f->next_tier, NULL);
+   if (tier == NULL)
+      return false;
+
+   const bool was_hot = f->was_hot;
+   const bool hit = (*tier->plugin.cached)(f->jit, f->handle, tier->context);
+   if (hit) {
+      f->hotness = 0;
+      f->was_hot = 0;
+      if (!was_hot && tier->plugin.mark_hot != NULL)
+         (*tier->plugin.mark_hot)(f->jit, f->handle, tier->context);
+      return true;
+   }
+
+   store_release(&f->next_tier, tier);
+   return false;
+}
+
 static void jit_unpack_args(jit_func_t *f, jit_scalar_t *args, va_list ap)
 {
-   jit_fill_irbuf(f);  // Ensure FFI spec is set
+   if (!ffi_spec_valid(f->spec)) {
+      (void)jit_try_warm_cached(f, true);
+      if (!ffi_spec_valid(f->spec)
+          && load_acquire(&f->state) != JIT_FUNC_READY)
+         jit_fill_irbuf(f);  // Ensure FFI spec is set
+   }
 
    int wptr = 0;
    for (int i = 1; ffi_spec_has(f->spec, i); i++) {
@@ -1260,7 +1430,12 @@ void *jit_try_resolve_native(jit_t *j, jit_handle_t handle,
                              jit_fast_entry_fn_t *entry_out)
 {
    jit_func_t *f = jit_get_func(j, handle);
-   if (load_acquire(&f->state) != JIT_FUNC_READY)
+   func_state_t state = load_acquire(&f->state);
+   if (state == JIT_FUNC_PLACEHOLDER && load_acquire(&f->entry) == jit_interp) {
+      if (jit_try_warm_cached(f, false))
+         state = load_acquire(&f->state);
+   }
+   if (state != JIT_FUNC_READY)
       return NULL;
    if (relaxed_load(&f->next_tier) != NULL)
       return NULL;
@@ -1656,10 +1831,8 @@ static void jit_pool_destroy(jit_t *j)
 void jit_check_hint(jit_func_t *f)
 {
    // Called by the main thread at the first call of a function that has
-   // not reached the next tier yet
-   if (f->irbuf == NULL)
-      return;   // Needs the shape of the code
-   else if (jit_is_silent(f->jit))
+   // not reached the next tier yet (hint hashes only f->name)
+   if (jit_is_silent(f->jit))
       return;   // Constant folding relies on the interpreter's depth guard
 
    f->hint_pending = 0;
@@ -1682,6 +1855,16 @@ void jit_tier_up(jit_func_t *f)
 
    f->hotness = 0;
 
+   // Try MIR-keyed cache lookup before paying for IR generation
+   if (f->irbuf == NULL && tier->plugin.cached != NULL
+       && (*tier->plugin.cached)(f->jit, f->handle, tier->context)) {
+      const bool was_hot = f->was_hot;
+      f->was_hot = 0;
+      if (!was_hot && tier->plugin.mark_hot != NULL)
+         (*tier->plugin.mark_hot)(f->jit, f->handle, tier->context);
+      return;
+   }
+
    if (load_acquire(&f->state) != JIT_FUNC_READY || f->irbuf == NULL)
       jit_fill_irbuf(f);
 
@@ -1689,9 +1872,10 @@ void jit_tier_up(jit_func_t *f)
       && opt_get_int(OPT_JIT_WORKERS) > 0;
 
    if (f->was_hot) {
+      const bool hit = tier->plugin.cached != NULL
+         && (*tier->plugin.cached)(f->jit, f->handle, tier->context);
       f->was_hot = 0;
-      if (tier->plugin.cached != NULL
-          && (*tier->plugin.cached)(f->jit, f->handle, tier->context))
+      if (hit)
          return;
 
       // Not in the cache: this call counts towards the threshold, so the
@@ -1768,7 +1952,8 @@ ident_t jit_get_name(jit_t *j, jit_handle_t handle)
 object_t *jit_get_object(jit_t *j, jit_handle_t handle)
 {
    jit_func_t *f = jit_get_func(j, handle);
-   jit_fill_irbuf(f);
+   if (f->object == NULL)
+      jit_fill_irbuf(f);
    return f->object;
 }
 

@@ -1164,8 +1164,6 @@ void jit_interp(jit_func_t *f, jit_anchor_t *caller, jit_scalar_t *args,
       return (*entry)(f, caller, args, tlab);
    }
 
-   jit_fill_irbuf(f);
-
    if (unlikely(jit_is_silent(f->jit))) {
       unsigned depth = 0;
       for (jit_anchor_t *a = caller; a != NULL; a = a->caller) {
@@ -1175,7 +1173,8 @@ void jit_interp(jit_func_t *f, jit_anchor_t *caller, jit_scalar_t *args,
       }
    }
 
-   // Only the main thread counts calls and loop iterations
+   // Only the main thread counts calls and loop iterations; check hints and
+   // MIR-keyed code cache before building the JIT IR buffer
    unsigned backedges = UINT_MAX;
    if (relaxed_load(&f->next_tier) != NULL && thread_id() == 0) {
       if (unlikely(f->hint_pending))
@@ -1183,8 +1182,8 @@ void jit_interp(jit_func_t *f, jit_anchor_t *caller, jit_scalar_t *args,
       if (--(f->hotness) <= 0) {
          jit_tier_up(f);
 
-         // Code for a function that was hot in an earlier run can be
-         // installed straight from the cache
+         // Code for a function that was hot in an earlier run or reached
+         // threshold 1 can be installed straight from the cache
          if ((entry = load_acquire(&f->entry)) != jit_interp)
             return (*entry)(f, caller, args, tlab);
       }
@@ -1192,6 +1191,8 @@ void jit_interp(jit_func_t *f, jit_anchor_t *caller, jit_scalar_t *args,
       if (relaxed_load(&f->next_tier) != NULL)
          backedges = INTERP_LOOP_WEIGHT;
    }
+
+   jit_fill_irbuf(f);
 
    jit_anchor_t anchor = {
       .caller    = caller,
