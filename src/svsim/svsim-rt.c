@@ -95,6 +95,8 @@
 #define SVSIM_NET_KNOWN    (1u << 20)   // Four-state net with a two-state
                                         // name: its unknown bits start
                                         // zero (svsim_unify_nets)
+#define SVSIM_NET_FF_IN    (1u << 19)   // Feeds a flip-flop's sampled inputs
+                                        // directly or through comb cones
 #define SVSIM_NET_SLOW     (SVSIM_NET_PUB | SVSIM_NET_GLITCH | SVSIM_NET_EDGES \
                             | SVSIM_NET_FORCED | SVSIM_NET_FWD)
 
@@ -283,6 +285,18 @@ typedef struct {
    uint8_t   fill;      // Initial value of every byte of the signal
 } svsim_memrel_t;
 
+// A blocking ingress during PHASE_PROC while flip-flops are queued in
+// trig_cur: applied after svsim_sample_ffs (before svsim_settle_l0) so
+// flip-flops sampled at this edge see the old value while combinational
+// cones still settle in the same slot.
+typedef struct {
+   uint32_t net;
+   uint32_t e_lo;
+   uint32_t e_hi;
+   uint32_t off;
+   bool     has_b;
+} svsim_defer_in_t;
+
 typedef A(rt_svsim_module_t *) module_list_t;
 typedef A(svsim_inst_t) inst_list_t;
 typedef A(uint32_t) u32_list_t;
@@ -303,6 +317,8 @@ struct _rt_svsim_mgr {
                                  // leaves its fast path
    bool            t0_pending;   // Latency-0 start-up at 0+0 not done
    bool            t0_published; // 2-state nets published at reset
+   bool            in_defer_flush;
+   bool            in_update_loop;
    svsim_phase_t   phase;
 
    // State
@@ -396,6 +412,8 @@ struct _rt_svsim_mgr {
    u32_list_t      glitches;     // Registers updated and restored
    u32_list_t      pubq;
    u32_list_t      t0ev;         // Observed from before 0+0 (svsim_t0_events)
+   A(svsim_defer_in_t) defer_in; // Blocking ingresses waiting for FF samples
+   A(uint64_t)     defer_words;  // Saved A/B words for defer_in
    uint32_t        pass_limit;
 
    bool            fast2s;       // Run 2-state variants (NVC_SVSIM_2S=1)
@@ -1667,6 +1685,9 @@ static void svsim_t0_events(rt_model_t *m, rt_svsim_mgr_t *mgr)
    ACLEAR(mgr->t0ev);
 }
 
+__attribute__((noinline))
+static void svsim_flush_defer_in(rt_svsim_mgr_t *mgr);
+
 static bool svsim_eval_inner(rt_model_t *m, rt_svsim_mgr_t *mgr, void *arg)
 {
    const svsim_slot_t slot = *(svsim_slot_t *)arg;
@@ -1692,6 +1713,9 @@ static bool svsim_eval_inner(rt_model_t *m, rt_svsim_mgr_t *mgr, void *arg)
 
          if (mgr->trig_cur->count > 0 && !svsim_sample_ffs(mgr))
             return false;
+
+         if (unlikely(mgr->defer_in.count > 0))
+            svsim_flush_defer_in(mgr);
 
          if (!svsim_settle_l0(mgr))
             return false;
@@ -1724,6 +1748,12 @@ bool rt_svsim_eval(rt_model_t *m, rt_svsim_mgr_t *mgr, svsim_slot_t slot)
       return false;
 
    return svsim_run_guarded(m, mgr, svsim_eval_inner, &slot);
+}
+
+void rt_svsim_set_update_loop(rt_svsim_mgr_t *mgr, bool active)
+{
+   if (mgr != NULL)
+      mgr->in_update_loop = active;
 }
 
 bool rt_svsim_has_dirty(rt_svsim_mgr_t *mgr)
@@ -1819,10 +1849,85 @@ static void svsim_after_ingress(rt_svsim_mgr_t *mgr, bool blocking)
       (*mgr->ops->request_delta)(mgr->ops_arg);
 }
 
+static inline bool svsim_should_defer(const rt_svsim_mgr_t *mgr, uint32_t g,
+                                      bool blocking)
+{
+   // A blocking write of a kernel process in PHASE_PROC while flip-flops
+   // are queued to sample in this delta cycle: hold inputs that feed
+   // flip-flop data/control until after svsim_sample_ffs so the flip-flops
+   // see the old value (as in --rtl-islands=off, where nets, ports and
+   // continuous assignments update after the processes), while pure clock
+   // inputs, combinational-only inputs, and update-slot settles run at once.
+   return unlikely(blocking)
+      && (mgr->hot[g].flags & (SVSIM_NET_FF_IN | SVSIM_NET_FORCED))
+         == SVSIM_NET_FF_IN
+      && mgr->phase == PHASE_PROC && mgr->trig_cur->count > 0
+      && !mgr->in_update_loop && !mgr->in_defer_flush
+      && !mgr->in_reset && !mgr->t0_pending && !mgr->nets[g].written;
+}
+
+__attribute__((noinline))
+static void svsim_defer_ingress(rt_svsim_mgr_t *mgr, uint32_t g,
+                                uint32_t e_lo, uint32_t e_hi,
+                                const uint64_t *a, const uint64_t *b)
+{
+   svsim_net_t *n = &(mgr->nets[g]);
+   const uint32_t words = n->nwords * (e_hi - e_lo);
+   const uint32_t off = mgr->defer_words.count;
+   const uint32_t need = words * (b != NULL ? 2u : 1u);
+   ARESERVE(mgr->defer_words, off + need);
+   memcpy(mgr->defer_words.items + off, a, words * sizeof(uint64_t));
+   if (b != NULL)
+      memcpy(mgr->defer_words.items + off + words, b,
+             words * sizeof(uint64_t));
+   mgr->defer_words.count = off + need;
+
+   // A net that is both a clock/async-edge control and an FF data input
+   // (e.g. an async reset) triggers its edge groups for the next delta cycle
+   // (trig_next) even if a second blocking write in this delta restores it.
+   if (unlikely(mgr->hot[g].flags & SVSIM_NET_EDGES) && e_lo == 0) {
+      const uint8_t old_v = n->last_clk;
+      const uint8_t new_v = (uint8_t)(((b != NULL ? (b[0] & 1) : 0) << 1)
+                                      | (a[0] & 1));
+      n->last_clk = new_v;
+      const bool pos = svsim_is_posedge(old_v, new_v);
+      const bool neg = svsim_is_negedge(old_v, new_v);
+      for (uint32_t i = n->eg_lo; i < n->eg_hi; i++) {
+         const uint32_t group = mgr->net_groups[i];
+         switch (mgr->groups[group].edge) {
+         case SVSIM_EDGE_POS:
+            if (pos)
+               svsim_trigger(mgr, group);
+            break;
+         case SVSIM_EDGE_NEG:
+            if (neg)
+               svsim_trigger(mgr, group);
+            break;
+         default:
+            svsim_trigger(mgr, group);
+            break;
+         }
+      }
+   }
+
+   const svsim_defer_in_t d = {
+      .net   = g,
+      .e_lo  = e_lo,
+      .e_hi  = e_hi,
+      .off   = off,
+      .has_b = b != NULL,
+   };
+   APUSH(mgr->defer_in, d);
+}
+
 void rt_svsim_ingress(rt_svsim_mgr_t *mgr, uint32_t g, const uint64_t *a,
                       const uint64_t *b, bool blocking)
 {
    assert(g < mgr->nnets);
+   if (unlikely(svsim_should_defer(mgr, g, blocking))) {
+      svsim_defer_ingress(mgr, g, 0, mgr->nets[g].nelems, a, b);
+      return;
+   }
    const svsim_net_t *n = &(mgr->nets[g]);
    const uint32_t words = n->nwords * n->nelems;
    const bool two_state = !!(mgr->hot[g].flags & SVSIM_NET_TWO_STATE);
@@ -1983,6 +2088,59 @@ static void svsim_ingest_signal(rt_svsim_mgr_t *mgr, uint32_t g,
    free(heap);
 }
 
+static void svsim_ingest_elems_apply(rt_svsim_mgr_t *mgr, uint32_t g,
+                                     uint32_t e_lo, uint32_t e_hi,
+                                     const uint64_t *a, const uint64_t *b,
+                                     bool blocking)
+{
+   const svsim_net_t *n = &(mgr->nets[g]);
+   const uint32_t words = n->nwords * (e_hi - e_lo);
+   const bool two_state = !!(mgr->hot[g].flags & SVSIM_NET_TWO_STATE);
+   bool changed = false;
+   for (uint32_t e = 0; e < e_hi - e_lo; e++) {
+      const size_t o = (size_t)(e_lo + e) * n->nwords;
+      changed |= svsim_store_words(net_a(mgr, g) + o, net_b(mgr, g) + o,
+                                   a + e * n->nwords,
+                                   b != NULL ? b + e * n->nwords : NULL,
+                                   n->nwords, n->width, two_state);
+   }
+
+   if (changed && (mgr->hot[g].flags & SVSIM_NET_FFW)) {
+      const size_t o = (size_t)e_lo * n->nwords;
+      const size_t bytes = (size_t)words * sizeof(uint64_t);
+      memcpy(net_next_a(mgr, g) + o, net_a(mgr, g) + o, bytes);
+      if (!two_state)
+         memcpy(net_next_b(mgr, g) + o, net_b(mgr, g) + o, bytes);
+   }
+   if (changed && unlikely(svsim_tracing()))
+      svsim_trace_net(mgr, "ingress (element)", g);
+   if (changed || !n->written) {
+      svsim_mark(mgr, g);
+      svsim_after_ingress(mgr, blocking);
+   }
+}
+
+__attribute__((noinline))
+static void svsim_flush_defer_in(rt_svsim_mgr_t *mgr)
+{
+   const bool prev = mgr->in_defer_flush;
+   mgr->in_defer_flush = true;
+   for (unsigned i = 0; i < mgr->defer_in.count; i++) {
+      const svsim_defer_in_t d = mgr->defer_in.items[i];
+      const svsim_net_t *n = &(mgr->nets[d.net]);
+      const uint32_t words = n->nwords * (d.e_hi - d.e_lo);
+      const uint64_t *a = mgr->defer_words.items + d.off;
+      const uint64_t *b = d.has_b ? a + words : NULL;
+      if (d.e_lo == 0 && d.e_hi == n->nelems)
+         rt_svsim_ingress(mgr, d.net, a, b, true);
+      else
+         svsim_ingest_elems_apply(mgr, d.net, d.e_lo, d.e_hi, a, b, true);
+   }
+   mgr->defer_in.count = 0;
+   mgr->defer_words.count = 0;
+   mgr->in_defer_flush = prev;
+}
+
 // An event of the nexus nx of a memory input: only the elements it
 // covers are read (a process writing one element at a time would copy
 // the whole memory on each write otherwise)
@@ -2007,29 +2165,11 @@ static bool svsim_ingest_bits(rt_svsim_mgr_t *mgr, uint32_t g, uint32_t lo,
    }
    svsim_read_signal_range(mgr, g, e_lo, e_hi, a, b);
 
-   const bool two_state = !!(mgr->hot[g].flags & SVSIM_NET_TWO_STATE);
-   bool changed = false;
-   for (uint32_t e = 0; e < e_hi - e_lo; e++) {
-      const size_t o = (size_t)(e_lo + e) * n->nwords;
-      changed |= svsim_store_words(net_a(mgr, g) + o, net_b(mgr, g) + o,
-                                   a + e * n->nwords, b + e * n->nwords,
-                                   n->nwords, n->width, two_state);
-   }
+   if (svsim_should_defer(mgr, g, blocking))
+      svsim_defer_ingress(mgr, g, e_lo, e_hi, a, b);
+   else
+      svsim_ingest_elems_apply(mgr, g, e_lo, e_hi, a, b, blocking);
    free(heap);
-
-   if (changed && (mgr->hot[g].flags & SVSIM_NET_FFW)) {
-      const size_t o = (size_t)e_lo * n->nwords;
-      const size_t bytes = (size_t)words * sizeof(uint64_t);
-      memcpy(net_next_a(mgr, g) + o, net_a(mgr, g) + o, bytes);
-      if (!two_state)
-         memcpy(net_next_b(mgr, g) + o, net_b(mgr, g) + o, bytes);
-   }
-   if (changed && unlikely(svsim_tracing()))
-      svsim_trace_net(mgr, "ingress (element)", g);
-   if (changed || !n->written) {
-      svsim_mark(mgr, g);
-      svsim_after_ingress(mgr, blocking);
-   }
    return true;
 }
 
@@ -2399,6 +2539,8 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
    ACLEAR(mgr->commits);
    ACLEAR(mgr->pubq);
    ACLEAR(mgr->t0ev);
+   ACLEAR(mgr->defer_in);
+   ACLEAR(mgr->defer_words);
    free(mgr);
 }
 
@@ -3404,6 +3546,47 @@ static void svsim_zero_b(rt_svsim_mgr_t *mgr, size_t words)
    nvc_memprotect(mgr->zero_b, mgr->zero_bytes, MEM_RO);
 }
 
+// Marks every net that feeds a flip-flop's sampled inputs, directly or
+// through combinational cones (including copies): pure clock inputs and
+// combinational-only inputs do not carry SVSIM_NET_FF_IN and need no deferral.
+static void svsim_mark_ff_inputs(rt_svsim_mgr_t *mgr)
+{
+   if (mgr->nff == 0)
+      return;
+
+   u32_list_t work = AINIT;
+   for (uint32_t id = mgr->ncomb; id < mgr->ncones; id++) {
+      const svsim_inst_t *inst = &(mgr->insts.items[mgr->cone_inst[id]]);
+      const svsim_desc_t *d = &(inst->mod->desc);
+      const svsim_cone_desc_t *cd = &(d->cones[mgr->cone_local[id]]);
+      for (uint32_t r = 0; r < cd->nreads; r++) {
+         const uint32_t g = inst->net_ids[d->list[cd->reads + r]];
+         if (!(mgr->hot[g].flags & SVSIM_NET_FF_IN)) {
+            mgr->hot[g].flags |= SVSIM_NET_FF_IN;
+            APUSH(work, g);
+         }
+      }
+   }
+
+   while (work.count > 0) {
+      const uint32_t g = APOP(work);
+      for (uint32_t i = mgr->cw_lo[g]; i < mgr->cw_lo[g + 1]; i++) {
+         const uint32_t id = mgr->cw[i];
+         const svsim_inst_t *inst = &(mgr->insts.items[mgr->cone_inst[id]]);
+         const svsim_desc_t *d = &(inst->mod->desc);
+         const svsim_cone_desc_t *cd = &(d->cones[mgr->cone_local[id]]);
+         for (uint32_t r = 0; r < cd->nreads; r++) {
+            const uint32_t rg = inst->net_ids[d->list[cd->reads + r]];
+            if (!(mgr->hot[rg].flags & SVSIM_NET_FF_IN)) {
+               mgr->hot[rg].flags |= SVSIM_NET_FF_IN;
+               APUSH(work, rg);
+            }
+         }
+      }
+   }
+   ACLEAR(work);
+}
+
 static void svsim_finish(rt_svsim_mgr_t *mgr)
 {
    assert(!mgr->finished);
@@ -3925,6 +4108,7 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
    }
 
    svsim_build_arming(mgr, cref);
+   svsim_mark_ff_inputs(mgr);
    svsim_build_fanw(mgr);
 
    svsim_boundary_pub(mgr);
@@ -4558,6 +4742,10 @@ void rt_svsim_reset(rt_model_t *m, rt_svsim_mgr_t *mgr)
 
    mgr->t0_pending = true;
    mgr->t0_published = false;
+   mgr->defer_in.count = 0;
+   mgr->defer_words.count = 0;
+   mgr->in_defer_flush = false;
+   mgr->in_update_loop = false;
    mgr->phase = PHASE_AFTER;
 }
 

@@ -137,6 +137,7 @@ void rt_svsim_mark_reset_edges(rt_svsim_mgr_t *mgr);
 
 // Delta cycle slots (model_cycle_body)
 bool rt_svsim_eval(rt_model_t *m, rt_svsim_mgr_t *mgr, svsim_slot_t slot);
+void rt_svsim_set_update_loop(rt_svsim_mgr_t *mgr, bool active);
 bool rt_svsim_has_dirty(rt_svsim_mgr_t *mgr);
 bool rt_svsim_has_commits(rt_svsim_mgr_t *mgr);
 void rt_svsim_commit(rt_model_t *m, rt_svsim_mgr_t *mgr);

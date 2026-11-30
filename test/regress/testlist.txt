@@ -3671,3 +3671,4 @@ svsim_release2  shell
 vpi_svsim_dep1  verilog,vpi,gold,$NVC_SV_ENGINE=fast
 vlog_island_outmd2 shell
 svsim_auto2     shell
+svsim_blockdep1 shell

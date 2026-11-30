@@ -101,8 +101,10 @@ nvc --work=won -a blockdep1.sv -e blockdep1
 nvc --work=won -r blockdep1 >def.txt 2>&1
 nvc --work=won -r --no-island-fast blockdep1 >nofast.txt 2>&1
 NVC_ISLAND_SPEC=0 nvc --work=w0 -a blockdep1.sv -e blockdep1 -r >spec0.txt 2>&1
+nvc --work=wsv -a blockdep1.sv -e --sv-engine=fast blockdep1 -r >svsim.txt 2>&1
 grep -q 'dv=1' off.txt
-sed -i '/^\*\* Debug: /d' off.txt def.txt nofast.txt spec0.txt   # debug builds only: JIT code footprint
+sed -i '/^\*\* Debug: /d' off.txt def.txt nofast.txt spec0.txt svsim.txt   # debug builds only: JIT code footprint
 diff -u off.txt def.txt
 diff -u off.txt nofast.txt
 diff -u off.txt spec0.txt
+diff -u off.txt svsim.txt
