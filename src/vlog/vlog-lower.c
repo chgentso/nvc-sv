@@ -39247,6 +39247,27 @@ static void vlog_find_multi_driver_nets(vlog_node_t body)
    vlog_visit(body, vlog_find_assigned_cb, NULL);
 }
 
+static void vlog_find_whole_driver_cb(vlog_node_t v, void *ctx)
+{
+   driver_search_t *s = ctx;
+   if (vlog_kind(v) != V_ASSIGN)
+      return;
+   vlog_node_t t = vlog_target(v);
+   if (vlog_kind(t) == V_REF && vlog_has_ref(t)
+       && (vlog_ref(t) == s->decl || vlog_ref(t) == s->port))
+      s->found = true;
+}
+
+static bool vlog_has_whole_driver(vlog_node_t body, vlog_node_t decl,
+                                  vlog_node_t port)
+{
+   // A continuous assignment of the body drives every bit of the object
+
+   driver_search_t s = { .decl = decl, .port = port };
+   vlog_visit(body, vlog_find_whole_driver_cb, &s);
+   return s.found;
+}
+
 static bool vlog_has_net_driver(vlog_node_t body, vlog_node_t decl,
                                 vlog_node_t port)
 {
@@ -44112,12 +44133,17 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
             // continuous assignment or gate of the parent driving the net
             // it is collapsed into would override or ignore instead of
             // being resolved with: the port needs a net and a driver of
-            // the actual of its own
+            // the actual of its own.  The bits of a variable port that the
+            // body does not drive would drive x on the actual instead of
+            // nothing: only a variable it drives whole gets a net of its
+            // own
             if (islands_enabled
                 && vlog_subkind(port) == V_PORT_OUTPUT
                 && vlog_kind(root) == V_REF && vlog_has_ref(root)
                 && vlog_kind(vlog_ref(root)) == V_NET_DECL
-                && hset_contains(sv_assigned_nets, vlog_ref(root)))
+                && hset_contains(sv_assigned_nets, vlog_ref(root))
+                && (vlog_kind(vlog_ref(port)) == V_NET_DECL
+                    || vlog_has_whole_driver(body, vlog_ref(port), port)))
                break;
 
             // A variable output port is a continuous assignment to the
