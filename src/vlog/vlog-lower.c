@@ -39181,6 +39181,45 @@ static void vlog_find_assigned_cb(vlog_node_t v, void *ctx)
       if (vlog_has_value(v))
          hset_insert(sv_assigned_nets, v);
       break;
+   case V_INST_LIST:
+      {
+         // A net connected to an inout port of an instance may be driven
+         // there too (a bus functional model's tri-state driver)
+         vlog_node_t mod = vlog_island_inst_mod(v);
+         if (mod == NULL || vlog_kind(mod) != V_MODULE)
+            break;   // Interfaces are modules with VLOG_F_INTERFACE
+         const int nports = vlog_ports(mod);
+         const int ninst = vlog_stmts(v);
+         for (int i = 0; i < ninst; i++) {
+            vlog_node_t inst = vlog_stmt(v, i);
+            if (vlog_kind(inst) != V_MOD_INST)
+               continue;
+            const int nconns = vlog_params(inst);
+            bool named = false;
+            for (int j = 0; j < nconns; j++) {
+               vlog_node_t conn = vlog_param(inst, j);
+               if (vlog_kind(conn) != V_PORT_CONN || !vlog_has_value(conn))
+                  continue;
+               vlog_node_t port = NULL;
+               if (vlog_has_ident(conn)) {
+                  named = true;
+                  for (int k = 0; k < nports && port == NULL; k++) {
+                     vlog_node_t pr = vlog_port(mod, k);
+                     if (vlog_has_ref(pr)
+                         && vlog_ident(vlog_ref(pr)) == vlog_ident(conn))
+                        port = vlog_ref(pr);
+                  }
+               }
+               else if (!named && j < nports
+                        && vlog_has_ref(vlog_port(mod, j)))
+                  port = vlog_ref(vlog_port(mod, j));
+               if (port != NULL && vlog_kind(port) == V_PORT_DECL
+                   && vlog_subkind(port) == V_PORT_INOUT)
+                  vlog_visit(vlog_value(conn), vlog_assigned_ref_cb, NULL);
+            }
+         }
+      }
+      break;
    default:
       break;
    }

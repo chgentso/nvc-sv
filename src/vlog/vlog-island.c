@@ -38,6 +38,12 @@ static void *island_find_mod_ctx = NULL;
 static vlog_node_t last_analyzed_body = NULL;
 static bool last_analyzed_is_mixed = false;
 
+vlog_node_t vlog_island_inst_mod(vlog_node_t list)
+{
+   return island_find_mod != NULL
+      ? (*island_find_mod)(list, island_find_mod_ctx) : NULL;
+}
+
 void vlog_island_set_find_mod(vlog_find_mod_fn_t fn, void *ctx)
 {
    island_find_mod = fn;
