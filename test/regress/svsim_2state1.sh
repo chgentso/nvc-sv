@@ -2,11 +2,11 @@ set -xe
 
 # --2state with --sv-engine=fast (svsim_2state1.sv): the nets svsim runs
 # are 2-state, as in the RTL islands with the same option (x literals,
-# undriven nets, x inputs and uninitialised memory rows read as 0), and
-# svsim keeps no unknown planes for them.  The output and the VCD equal
-# those of the islands with --2state, and with --2state=all those of
-# --rtl-islands=off too; VPI reads, puts, forces and releases agree with
-# the islands.
+# undriven nets, x inputs and uninitialised memory rows read as 0; a value
+# forced with unknown bits is forced as 2-state), and svsim keeps no
+# unknown planes for them.  The output and the VCD equal those of the
+# islands with --2state, and with --2state=all those of --rtl-islands=off
+# too; VPI reads, puts, forces and releases agree with the islands.
 
 unset NVC_SV_ENGINE NVC_ISLAND_FAST NVC_RTL_ISLANDS NVC_ACCESS NVC_SVSIM_STATS
 export NVC_SVSIM_STRICT=1

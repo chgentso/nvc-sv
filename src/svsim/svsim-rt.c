@@ -4839,12 +4839,37 @@ static void svsim_force_prepare(rt_model_t *m, rt_signal_t *sig,
       model_svsim_release(m, sig, offset, count);
 }
 
+// Whether every svsim net on kernel signal sig is 2-state (--2state)
+static bool svsim_sig_two_state(rt_svsim_mgr_t *mgr, rt_signal_t *sig)
+{
+   if (mgr == NULL || mgr->sig_map == NULL)
+      return false;
+   bool any = false;
+   FOR_SIG_NETS(mgr, sig, g) {
+      if (!net_two_state(mgr, g))
+         return false;
+      any = true;
+   }
+   return any;
+}
+
 bool rt_svsim_put_bytes(rt_model_t *m, rt_signal_t *sig,
                         const uint8_t *bytes, uint32_t offset, uint32_t count,
                         bool is_force)
 {
    rt_svsim_mgr_t *mgr = *rt_svsim_model_ref(m);
    rt_svsim_mem_unrelease(m, sig);   // Before the kernel copy changes
+
+   uint8_t buf[64], *two = NULL;
+   if (is_force && !(sig->shared.flags & SIG_F_STD_LOGIC)
+       && svsim_sig_two_state(mgr, sig)) {
+      // A value forced on a 2-state net is 2-state, unknown bits 0 (one
+      // byte per bit, b << 1 | a), as the RTL islands keep it
+      two = count > sizeof(buf) ? xmalloc(count) : buf;
+      for (uint32_t i = 0; i < count; i++)
+         two[i] = (bytes[i] & 3) == 1;
+      bytes = two;
+   }
    bool silent = !is_force && mgr != NULL && mgr->sig_map != NULL;
    if (silent) {
       FOR_SIG_NETS(mgr, sig, g)
@@ -4862,6 +4887,8 @@ bool rt_svsim_put_bytes(rt_model_t *m, rt_signal_t *sig,
    else
       deposit_signal(m, sig, bytes, offset, count);
    svsim_ext_write(m, sig, offset, count);
+   if (two != buf)
+      free(two);
    return true;
 }
 
@@ -4870,6 +4897,27 @@ bool rt_svsim_put_packed(rt_model_t *m, rt_signal_t *sig, uint32_t msb_off,
                          uint32_t src_flags, bool is_force)
 {
    rt_svsim_mem_unrelease(m, sig);   // Before the kernel copy changes
+
+   uint64_t buf[4], *two = NULL;
+   if (is_force && !(src_flags & PACK_SRC_VEC2)
+       && svsim_sig_two_state(*rt_svsim_model_ref(m), sig)) {
+      // A value forced on a 2-state net is 2-state, unknown bits 0, as
+      // the RTL islands keep it
+      if (src_flags & PACK_SRC_SCALAR)
+         a_val &= ~b_val;
+      else {
+         const uint32_t nw = (count + 63) / 64;
+         const uint64_t *sa = (const uint64_t *)(uintptr_t)a_val;
+         const uint64_t *sb = (const uint64_t *)(uintptr_t)b_val;
+         two = nw > ARRAY_LEN(buf) ? xmalloc_array(nw, sizeof(uint64_t)) : buf;
+         for (uint32_t w = 0; w < nw; w++)
+            two[w] = sa[w] & ~sb[w];
+         a_val = (uintptr_t)two;
+      }
+      b_val = 0;
+      src_flags |= PACK_SRC_VEC2;
+   }
+
    if (is_force) {
       svsim_force_prepare(m, sig, msb_off, count);
       rt_island_deposit_unowned_packed(m, sig, msb_off, count, a_val, b_val,
@@ -4882,6 +4930,8 @@ bool rt_svsim_put_packed(rt_model_t *m, rt_signal_t *sig, uint32_t msb_off,
       rt_island_deposit_unowned_packed(m, sig, msb_off, count, a_val, b_val,
                                        src_flags);
    svsim_ext_write(m, sig, msb_off, count);
+   if (two != buf)
+      free(two);
    return true;
 }
 

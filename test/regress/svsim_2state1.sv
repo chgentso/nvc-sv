@@ -61,7 +61,7 @@ module svsim_2state1;
          sel = ~sel;
          $display("%0t: q=%h acc=%h rd=%h", $time, q, acc, rd);
       end
-      force u.r = 8'h35;
+      force u.r = 8'hx5;
       #1 $display("%0t: forced q=%h r=%b", $time, q, u.r);
       @(negedge clk);
       release u.r;
