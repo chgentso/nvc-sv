@@ -3041,6 +3041,97 @@ static bool island_proc_writes(const island_proc_t *ip, uint32_t sig)
    return false;
 }
 
+static bool range_covered(const island_bit_range_t *r, uint32_t n,
+                          uint32_t sig, uint64_t lo, uint64_t hi)
+{
+   // Whether the union of the ranges of sig in r[0..n) covers [lo, hi]
+   for (uint64_t pos = lo; pos <= hi; ) {
+      bool found = false;
+      for (uint32_t i = 0; i < n; i++) {
+         if (r[i].sig == sig && r[i].lo <= pos && pos <= r[i].hi) {
+            if (r[i].hi == UINT64_MAX)
+               return true;
+            pos = r[i].hi + 1;
+            found = true;
+            break;
+         }
+      }
+      if (!found)
+         return false;
+   }
+   return true;
+}
+
+static void island_scan_ranges(const analyze_ctx_t *ctx, vlog_node_t stmt,
+                               const int *g_to_l, island_bit_range_t **ranges,
+                               uint32_t *nranges, bool *whole);
+
+static void island_arm_ranges(analyze_ctx_t *ctx, const int *g_to_l,
+                              island_proc_t *ip, vlog_node_t ctrl,
+                              const int *gidx)
+{
+   // The bits each event expression selects, and whether the block reads
+   // only those bits (then running it again without an event changes
+   // nothing, IEEE 1800-2017 9.4.2: an event is a change of the value of
+   // the expression, so a block waiting on a[1] does not see a[0] change)
+   const unsigned np = ip->n_arm;
+   ip->arm_lo = xmalloc_array(np, sizeof(uint64_t));
+   ip->arm_hi = xmalloc_array(np, sizeof(uint64_t));
+
+   island_bit_range_t *ev LOCAL =
+      xmalloc_array(MAX(np, 1u), sizeof(island_bit_range_t));
+   for (unsigned k = 0; k < np; k++) {
+      const sig_meta_t *s = &(ctx->sigs[gidx[k]]);
+      const uint64_t bits = (uint64_t)s->width * s->nelems;
+      ip->arm_lo[k] = 0;
+      ip->arm_hi[k] = bits > 0 ? bits - 1 : 0;
+
+      vlog_node_t val = vlog_value(vlog_param(ctrl, k));
+      if (vlog_kind(val) != V_REF) {
+         // sv_expr_exact_bit_range gives the whole signal for a select it
+         // cannot place (a non-constant index, for example): a range that
+         // is not as wide as the expression is not known
+         uint32_t sig;
+         uint64_t lo, hi;
+         if (sv_expr_exact_bit_range(ctx, val, &sig, &lo, &hi, NULL)
+             && sig == (uint32_t)gidx[k] && hi >= lo
+             && hi - lo + 1 == vlog_width(val)) {
+            ip->arm_lo[k] = lo;
+            ip->arm_hi[k] = hi;
+         }
+         else
+            ip->arm_dyn = true;
+      }
+
+      ev[k] = (island_bit_range_t){
+         .sig = ip->arm_sig[k], .lo = ip->arm_lo[k], .hi = ip->arm_hi[k]
+      };
+   }
+
+   if (ip->arm_dyn) {
+      ip->arm_recheck = true;
+      return;
+   }
+
+   island_bit_range_t *reads = NULL;
+   uint32_t nreads = 0;
+   bool whole = false;
+   island_scan_ranges(ctx, ip->stmt, g_to_l, &reads, &nreads, &whole);
+   if (whole)
+      ip->arm_recheck = true;
+   for (uint32_t i = 0; i < nreads && !ip->arm_recheck; i++) {
+      bool is_read = false;
+      for (uint32_t r = 0; r < ip->nreads && !is_read; r++)
+         is_read = ip->reads[r] == reads[i].sig;
+      // A signal the block only writes (the left-hand sides are scanned
+      // too) is not an input
+      if (is_read && !range_covered(ev, np, reads[i].sig, reads[i].lo,
+                                    reads[i].hi))
+         ip->arm_recheck = true;
+   }
+   free(reads);
+}
+
 static void island_layout_arm(analyze_ctx_t *ctx, vlog_island_t *isl,
                               const int *g_to_l)
 {
@@ -3092,6 +3183,8 @@ static void island_layout_arm(analyze_ctx_t *ctx, vlog_island_t *isl,
          offset += 2u * plane;
          tmp_bytes = MAX(tmp_bytes, 2u * plane);
       }
+
+      island_arm_ranges(ctx, g_to_l, ip, ctrl, gidx);
    }
 
    // Run guards (island_proc_t guard_off): the block is fused, so its
@@ -4536,11 +4629,19 @@ static void collect_proc_ranges(const analyze_ctx_t *ctx,
    ip->wranges = w.items;
    ip->nwranges = w.count;
 
+   island_scan_ranges(ctx, pm->stmt, g_to_l, &(ip->rranges),
+                      &(ip->nrranges), &(ip->ranges_whole));
+}
+
+static void island_scan_ranges(const analyze_ctx_t *ctx, vlog_node_t stmt,
+                               const int *g_to_l, island_bit_range_t **ranges,
+                               uint32_t *nranges, bool *whole)
+{
    range_scan_t rs = { .ctx = ctx, .g_to_l = g_to_l };
-   vlog_visit_prepost(pm->stmt, range_scan_pre, range_scan_post, &rs);
-   ip->rranges = rs.ranges.items;
-   ip->nrranges = rs.ranges.count;
-   ip->ranges_whole = rs.whole;
+   vlog_visit_prepost(stmt, range_scan_pre, range_scan_post, &rs);
+   *ranges = rs.ranges.items;
+   *nranges = rs.ranges.count;
+   *whole = rs.whole;
 }
 
 static vlog_island_t *build_island(analyze_ctx_t *ctx, uint32_t island_id)
@@ -4717,8 +4818,10 @@ static vlog_island_t *build_island(analyze_ctx_t *ctx, uint32_t island_id)
       // the island or a domain clocked by it can wait for its changes
       // (the island logic only reads its final value)
       dst->glitch_off = 0;
+      dst->multi_nba = nba_sites[l_sigs.items[i]] > 1
+         && sig_write[l_sigs.items[i]];
       if (dst->nelems == 1 && dst->nwords <= RT_ISLAND_GLITCH_MAX_WORDS
-          && nba_sites[l_sigs.items[i]] > 1 && sig_write[l_sigs.items[i]]
+          && dst->multi_nba
           && (dst->kind == ISIG_BOUNDARY_OUT || dst->kind == ISIG_CLOCK
               || dst->kind == ISIG_RESET)) {
          dst->glitch_off = offset;
@@ -4951,6 +5054,8 @@ void vlog_island_plan_free(vlog_island_plan_t *plan)
          free(isl->procs[j].arm_plane);
          free(isl->procs[j].arm_sig);
          free(isl->procs[j].arm_init);
+         free(isl->procs[j].arm_lo);
+         free(isl->procs[j].arm_hi);
          free(isl->procs[j].wranges);
          free(isl->procs[j].rranges);
          free(isl->procs[j].guard_sig);

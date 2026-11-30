@@ -59,7 +59,8 @@ typedef enum {
    SVSIM_EJ_FORCED,         // Writes a net that is forced or released
    SVSIM_EJ_GLITCH,         // Overwritten NBA with a kernel reader
    SVSIM_EJ_WAKE_CYCLE,     // Combinational processes waking each other
-   SVSIM_EJ_LAST = SVSIM_EJ_WAKE_CYCLE
+   SVSIM_EJ_EVENT_SELECT,   // Event expression with a non-constant select
+   SVSIM_EJ_LAST = SVSIM_EJ_EVENT_SELECT
 } svsim_eject_t;
 
 typedef struct _svsim_model svsim_model_t;

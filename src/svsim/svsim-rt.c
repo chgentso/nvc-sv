@@ -240,6 +240,22 @@ typedef struct {
 } svsim_touch_t;
 
 typedef struct _svsim_census svsim_census_t;   // svsim-census-rt.h
+// One word of a bit range an always @(...) cone waits on (the event table
+// of its descriptor): the cone runs only when the masked bits differ from
+// their copy in sens_snap[2 * i] (A) and [2 * i + 1] (B)
+typedef struct {
+   uint32_t net;
+   uint32_t word;       // Word of the net's A plane
+   uint32_t cone;       // Combinational cone id
+   uint32_t pad;
+   uint64_t mask;
+} svsim_sens_t;
+
+// sens_mode of a combinational cone
+#define SVSIM_SENS_OFF    0   // Woken by every change of a net it reads
+#define SVSIM_SENS_FIRST  1   // Tests its event table until it first ran
+#define SVSIM_SENS_ALWAYS 2   // Always tests its event table
+
 // A copy the runtime makes (svsim_forward): the net and the word offset
 // of its A plane
 typedef struct {
@@ -317,6 +333,14 @@ struct _rt_svsim_mgr {
                                  // writes, or every net a cone with
                                  // disp.hold writes
    u32_list_t      self_snap;    // Their values before the cone runs
+   uint8_t        *sens_mode;    // [ncomb] or NULL: SVSIM_SENS_*
+   uint32_t       *sens_lo;      // [ncomb + 1] into sens
+   svsim_sens_t   *sens;         // Event bits of always @(...) cones
+   uint64_t       *sens_snap;    // Their values when the cone last waited
+   uint8_t        *sens_pend;    // [ncomb]: an update changed an event bit
+                                 // and a later one restored it
+   uint32_t       *sens_net_lo;  // [nnets + 1] into sens_net_ent: the
+   uint32_t       *sens_net_ent; // entries of sens on each net
    uint32_t       *cone_inst;
    uint32_t       *cone_local;   // Index of the cone in its descriptor
    uint8_t        *cone_cyc;     // Combinational cone on a cycle
@@ -784,7 +808,9 @@ static void svsim_mark_slow(rt_svsim_mgr_t *mgr, uint32_t g)
    if (h->flags & SVSIM_NET_EDGES)
       svsim_edge_test(mgr, g);
 
-   if (h->flags & SVSIM_NET_GLITCH)
+   if (!mgr->nets[g].written)
+      ;   // Its kernel signal is the source of the value (ingress)
+   else if (h->flags & SVSIM_NET_GLITCH)
       svsim_publish_now(mgr, g);   // Every store is an event
    else if ((h->flags & SVSIM_NET_QUEUED) == 0
             && (h->flags & (SVSIM_NET_PUB | SVSIM_NET_GLITCH))) {
@@ -1102,11 +1128,37 @@ static void svsim_mark_elem(rt_svsim_mgr_t *mgr, uint32_t g, uint32_t elem)
    (*mgr->ops->publish_elem)(mgr->ops_arg, mgr, g, elem);
 }
 
+// An update of net g to the values a/b (B NULL for a 2-state net) that a
+// later update of the time step may restore: an always @(...) cone waiting
+// on a bit it changes has an event, which its event table, comparing the
+// values when it runs, would not see
+__attribute__((noinline))
+static void svsim_sens_note(rt_svsim_mgr_t *mgr, uint32_t g,
+                            const uint64_t *a, const uint64_t *b)
+{
+   const bool two = !!(mgr->hot[g].flags & SVSIM_NET_TWO_STATE);
+   for (uint32_t k = mgr->sens_net_lo[g]; k < mgr->sens_net_lo[g + 1]; k++) {
+      const svsim_sens_t *e = &(mgr->sens[mgr->sens_net_ent[k]]);
+      if (((a[e->word] ^ net_a(mgr, g)[e->word]) & e->mask)
+          || (!two && b != NULL
+              && ((b[e->word] ^ net_b(mgr, g)[e->word]) & e->mask)))
+         mgr->sens_pend[e->cone] = 1;
+   }
+}
+
+static inline bool svsim_has_sens(rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   return mgr->sens_net_lo != NULL
+      && mgr->sens_net_lo[g] != mgr->sens_net_lo[g + 1];
+}
+
 void x_svsim_glitch(svsim_inst_ctx_t *ctx, uint32_t local)
 {
    rt_svsim_mgr_t *mgr = ctx->mgr;
    const uint32_t g = ctx->net_ids[local];
    svsim_hot_t *h = &(mgr->hot[g]);
+   if (unlikely(svsim_has_sens(mgr, g)) && mgr->nets[g].nelems == 1)
+      svsim_sens_note(mgr, g, net_next_a(mgr, g), net_next_b(mgr, g));
    if (!(h->flags & SVSIM_NET_GLITCHQ)) {
       h->flags |= SVSIM_NET_GLITCHQ;
       APUSH(mgr->glitches, g);
@@ -1330,6 +1382,47 @@ static inline bool svsim_call_snap(rt_svsim_mgr_t *mgr, uint32_t id,
    return svsim_call(mgr, id, mode);
 }
 
+// A latency-0 cone run: through svsim_call_snap when it has nets in
+// self_nets (always_comb self reads, held marks)
+static inline bool svsim_call_l0(rt_svsim_mgr_t *mgr, uint32_t id,
+                                 uint32_t mode)
+{
+   if (unlikely(mgr->disp[id].snap))
+      return svsim_call_snap(mgr, id, mode);
+   return svsim_call(mgr, id, mode);
+}
+
+static void svsim_sens_take(rt_svsim_mgr_t *mgr, uint32_t id)
+{
+   for (uint32_t i = mgr->sens_lo[id]; i < mgr->sens_lo[id + 1]; i++) {
+      const svsim_sens_t *e = &(mgr->sens[i]);
+      mgr->sens_snap[2 * i] = net_a(mgr, e->net)[e->word] & e->mask;
+      mgr->sens_snap[2 * i + 1] =
+         (mgr->hot[e->net].flags & SVSIM_NET_TWO_STATE)
+         ? 0 : net_b(mgr, e->net)[e->word] & e->mask;
+   }
+}
+
+// Whether an always @(...) cone with an event table has an event: some
+// bit of an event expression differs from its value when the cone last
+// started waiting (IEEE 1800-2017 9.4.2).  A change of another bit of the
+// same net is not one: the block reads only bits of its event expressions
+// after its first run, unless SVSIM_SENS_ALWAYS
+__attribute__((noinline))
+static bool svsim_sens_event(rt_svsim_mgr_t *mgr, uint32_t id)
+{
+   for (uint32_t i = mgr->sens_lo[id]; i < mgr->sens_lo[id + 1]; i++) {
+      const svsim_sens_t *e = &(mgr->sens[i]);
+      if ((net_a(mgr, e->net)[e->word] & e->mask) != mgr->sens_snap[2 * i])
+         return true;
+      else if (!(mgr->hot[e->net].flags & SVSIM_NET_TWO_STATE)
+               && (net_b(mgr, e->net)[e->word] & e->mask)
+                  != mgr->sens_snap[2 * i + 1])
+         return true;
+   }
+   return false;
+}
+
 // Drains the latency-0 cones in level order until none is dirty.  Every
 // mark at or behind the scan position (a cycle in the global graph) is one
 // more pass, which the kernel counts like an update-phase iteration
@@ -1371,12 +1464,29 @@ static bool svsim_settle_l0(rt_svsim_mgr_t *mgr)
             break;
          }
 
+         // A cone with an event table runs only on an event; one with
+         // self-read or held nets snapshots them before it runs
          const bool self = mgr->disp[id].snap;
-         if (unlikely(self)) {
-            if (!svsim_call_snap(mgr, id, SVSIM_MODE_EXACT))
-               return false;
+         if (unlikely(mgr->disp[id].flags & SVSIM_CF_ARM_WAIT)
+             && mgr->sens_mode != NULL && mgr->sens_mode[id] != 0) {
+            // An always @(...) block waiting on part of a net
+            const bool ev = mgr->sens_pend[id] || svsim_sens_event(mgr, id);
+            mgr->sens_pend[id] = 0;
+            if (unlikely(svsim_tracing()))
+               fprintf(stderr, "svsim: cone %u event table: %s\n", id,
+                       ev ? "event" : "no event");
+            if (ev) {
+               if (!svsim_call_l0(mgr, id, SVSIM_MODE_EXACT))
+                  return false;
+               if (mgr->sens_mode[id] == SVSIM_SENS_FIRST)
+                  mgr->sens_mode[id] = SVSIM_SENS_OFF;
+               else
+                  svsim_sens_take(mgr, id);
+            }
+            else if (unlikely(self))
+               svsim_self_snap(mgr, id);   // Not run: nothing changed
          }
-         else if (!svsim_call(mgr, id, SVSIM_MODE_EXACT))
+         else if (!svsim_call_l0(mgr, id, SVSIM_MODE_EXACT))
             return false;
 
          bits = *wp;
@@ -1644,6 +1754,9 @@ void rt_svsim_ingress(rt_svsim_mgr_t *mgr, uint32_t g, const uint64_t *a,
    const uint32_t words = n->nwords * n->nelems;
    const bool two_state = !!(mgr->hot[g].flags & SVSIM_NET_TWO_STATE);
    bool changed = false;
+   if (unlikely(svsim_has_sens(mgr, g)) && !blocking && n->nelems == 1
+       && !mgr->in_reset)
+      svsim_sens_note(mgr, g, a, b);   // Each NBA update is an event
    if (n->nelems == 1)
       changed = svsim_store_words(net_a(mgr, g), net_b(mgr, g), a, b, words,
                                   n->width, two_state);
@@ -2176,6 +2289,13 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
    free(mgr->self_lo);
    free(mgr->self_nets);
    ACLEAR(mgr->self_snap);
+   free(mgr->sens_mode);
+   free(mgr->sens_lo);
+   free(mgr->sens);
+   free(mgr->sens_snap);
+   free(mgr->sens_pend);
+   free(mgr->sens_net_lo);
+   free(mgr->sens_net_ent);
    free(mgr->cone_inst);
    free(mgr->cone_local);
    free(mgr->cone_cyc);
@@ -3427,6 +3547,85 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
       free(by_id);
    }
 
+   // Event tables of always @(...) cones (svsim_sens_event): each bit
+   // range as masked words of its net
+   {
+      bool any = false;
+      for (uint32_t c = 0; c < ncomb && !any; c++) {
+         const svsim_inst_t *inst = &(mgr->insts.items[cref[c].inst]);
+         any = inst->mod->desc.cones[cref[c].local].sens != SVSIM_NONE;
+      }
+      if (any) {
+         uint32_t *by_id = xmalloc_array(ncomb, sizeof(uint32_t));
+         for (uint32_t c = 0; c < ncomb; c++)
+            by_id[rank[c]] = c;
+         A(svsim_sens_t) sens = AINIT;
+         mgr->sens_mode = xcalloc_array(ncomb, sizeof(uint8_t));
+         mgr->sens_lo = xcalloc_array(ncomb + 1, sizeof(uint32_t));
+         for (uint32_t id = 0; id < ncomb; id++) {
+            mgr->sens_lo[id] = sens.count;
+            const uint32_t c = by_id[id];
+            const svsim_inst_t *inst = &(mgr->insts.items[cref[c].inst]);
+            const svsim_desc_t *d = &(inst->mod->desc);
+            const svsim_cone_desc_t *cd = &(d->cones[cref[c].local]);
+            if (cd->sens == SVSIM_NONE)
+               continue;
+            assert(cd->flags & SVSIM_CF_ARM_WAIT);
+            const uint32_t hdr = d->list[cd->sens];
+            const uint32_t n = hdr & ~SVSIM_SENS_RECHECK;
+            for (uint32_t k = 0; k < n; k++) {
+               const uint32_t *t = d->list + cd->sens + 1 + 3 * k;
+               const uint32_t g = inst->net_ids[t[0]];
+               const svsim_net_t *net = &(mgr->nets[g]);
+               uint32_t lo = t[1], hi = t[2];
+               if (net->width != d->nets[t[0]].width || net->nelems != 1
+                   || hi >= net->width) {
+                  // Not the shape the lowering saw: the whole net
+                  lo = 0;
+                  hi = net->width * net->nelems - 1;
+               }
+               // Bit 0 of the range numbering is the most significant
+               const uint32_t slo = net->width - 1 - MIN(hi, net->width - 1);
+               const uint32_t shi = net->width - 1 - MIN(lo, net->width - 1);
+               const uint32_t whole = net->nwords * net->nelems;
+               if (net->nelems != 1) {
+                  for (uint32_t w = 0; w < whole; w++)
+                     APUSH(sens, ((svsim_sens_t){ g, w, id, 0, ~UINT64_C(0) }));
+                  continue;
+               }
+               for (uint32_t w = slo / 64; w <= shi / 64; w++) {
+                  const uint32_t b0 = MAX(slo, w * 64) - w * 64;
+                  const uint32_t b1 = MIN(shi, w * 64 + 63) - w * 64;
+                  const uint64_t mask = (b1 == 63 ? ~UINT64_C(0)
+                                         : (UINT64_C(1) << (b1 + 1)) - 1)
+                     & ~((UINT64_C(1) << b0) - 1);
+                  APUSH(sens, ((svsim_sens_t){ g, w, id, 0, mask }));
+               }
+            }
+            mgr->sens_mode[id] = (hdr & SVSIM_SENS_RECHECK)
+               ? SVSIM_SENS_ALWAYS : SVSIM_SENS_FIRST;
+         }
+         mgr->sens_lo[ncomb] = sens.count;
+         mgr->sens = sens.items;   // Ownership moves
+         mgr->sens_snap = xcalloc_array(MAX(2 * sens.count, 1u),
+                                        sizeof(uint64_t));
+         mgr->sens_pend = xcalloc_array(ncomb, sizeof(uint8_t));
+         mgr->sens_net_lo = xcalloc_array(nnets + 1, sizeof(uint32_t));
+         for (uint32_t i = 0; i < sens.count; i++)
+            mgr->sens_net_lo[sens.items[i].net + 1]++;
+         for (uint32_t g = 0; g < nnets; g++)
+            mgr->sens_net_lo[g + 1] += mgr->sens_net_lo[g];
+         mgr->sens_net_ent = xmalloc_array(MAX(sens.count, 1u),
+                                           sizeof(uint32_t));
+         uint32_t *fill = xmalloc_array(nnets + 1, sizeof(uint32_t));
+         memcpy(fill, mgr->sens_net_lo, (nnets + 1) * sizeof(uint32_t));
+         for (uint32_t i = 0; i < sens.count; i++)
+            mgr->sens_net_ent[fill[sens.items[i].net]++] = i;
+         free(fill);
+         free(by_id);
+      }
+   }
+
    // Copies the runtime makes itself (svsim_forward): a copy cone that
    // is the only writer of its net, not on a cycle, leaves the fan-out of
    // its source (NVC_SVSIM_FWD=0 keeps every copy a cone)
@@ -4302,6 +4501,28 @@ void rt_svsim_mark_reset_edges(rt_svsim_mgr_t *mgr)
           && n->sig != NULL && n->nelems == 1 && mgr->model != NULL
           && rt_model_has_init_event(mgr->model, n->sig))
          n->last_clk = svsim_sig_bit0(n, true);
+   }
+
+   // An always @(...) block starts waiting at time zero: its event bits
+   // are compared with their values at the end of the reset passes, or,
+   // on a net with an event when the simulation starts, with the value
+   // before it was first driven (x, a 2-state net 0): see
+   // svsim_mark_reset and the island arm snapshot (arm_init)
+   for (uint32_t id = 0; mgr->sens_mode != NULL && id < mgr->ncomb; id++) {
+      if (mgr->sens_mode[id] == SVSIM_SENS_OFF)
+         continue;
+      svsim_sens_take(mgr, id);
+      for (uint32_t i = mgr->sens_lo[id]; i < mgr->sens_lo[id + 1]; i++) {
+         const svsim_sens_t *e = &(mgr->sens[i]);
+         // A variable a flip-flop assigns has no such event, whatever
+         // its kernel signal records for its initial value
+         const uint32_t f = mgr->hot[e->net].flags;
+         if ((f & SVSIM_NET_INITEV) && !(f & SVSIM_NET_FFW)) {
+            const bool two = f & SVSIM_NET_TWO_STATE;
+            mgr->sens_snap[2 * i] = two ? 0 : e->mask;
+            mgr->sens_snap[2 * i + 1] = two ? 0 : e->mask;
+         }
+      }
    }
 
    svsim_sync_all_next(mgr);

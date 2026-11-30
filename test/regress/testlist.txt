@@ -3619,3 +3619,7 @@ svsim_wave1     shell
 svsim_vpi1      shell
 svsim_wake2     shell
 vlog_island_clkcopy2 shell
+vlog_island_recheck1 shell
+svsim_sens1     shell
+svsim_nbaglitch1 shell
+svsim_kpub1     shell

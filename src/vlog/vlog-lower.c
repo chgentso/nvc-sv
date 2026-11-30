@@ -42417,11 +42417,12 @@ static void vlog_lower_island_comb_proc(vlog_gen_t *g, const island_proc_t *ip,
    g->island_cur_proc = pidx;
 
    // A block that reports unique or priority case violations must not
-   // run again without an event: it would report them again
+   // run again without an event: it would report them again; nor one
+   // that reads bits its event expressions do not select
    const bool recheck = ip->kind == IPROC_COMB && ukind[pidx] != 0;
    mir_block_t after_bb = MIR_NULL_BLOCK;
    if (ip->arm_off != 0)
-      after_bb = vlog_island_arm_check(g, ip, recheck);
+      after_bb = vlog_island_arm_check(g, ip, recheck || ip->arm_recheck);
    else if (ip->guard_off != 0 && g->island != NULL
             && (recheck || ip->guard_star))
       after_bb = vlog_island_guard_check(g, ip, recheck);

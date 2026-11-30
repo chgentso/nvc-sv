@@ -200,7 +200,7 @@ static const char *svsim_eject_str(svsim_eject_t why)
 {
    static const char *map[] = {
       "none", "island", "generate", "lowering", "shared_write", "forced",
-      "glitch", "wake_cycle",
+      "glitch", "wake_cycle", "event_select",
    };
    assert(why <= SVSIM_EJ_LAST);
    return map[why];
@@ -504,6 +504,37 @@ static void eject_wake_cycles(svsim_model_t *m)
    }
 }
 
+static bool arm_ranges_ok(const vlog_island_t *isl, const island_proc_t *ip)
+{
+   // The runtime tests the event expressions of an always @(...) block as
+   // constant bit ranges of vectors (the cone event table): not a select
+   // with a non-constant index nor an element of a memory
+   if (ip->arm_dyn)
+      return false;
+   for (uint32_t k = 0; k < ip->n_arm; k++) {
+      const island_sig_t *s = &(isl->sigs[ip->arm_sig[k]]);
+      const uint64_t bits = (uint64_t)s->width * s->nelems;
+      if (ip->arm_lo[k] == 0 && ip->arm_hi[k] + 1 == bits)
+         continue;
+      else if (s->nelems != 1 || ip->arm_hi[k] >= UINT32_MAX)
+         return false;
+   }
+   return true;
+}
+
+static bool arm_partial(const svsim_model_t *m, const island_proc_t *ip)
+{
+   // Whether an event expression selects part of its net: a change of the
+   // net is then not always an event
+   for (uint32_t k = 0; k < ip->n_arm; k++) {
+      const island_sig_t *s = &(m->isl->sigs[ip->arm_sig[k]]);
+      if (ip->arm_lo[k] != 0
+          || ip->arm_hi[k] + 1 != (uint64_t)s->width * s->nelems)
+         return true;
+   }
+   return false;
+}
+
 static void classify_procs(svsim_model_t *m, mir_unit_t *inst_mu)
 {
    const vlog_island_t *isl = m->isl;
@@ -525,6 +556,9 @@ static void classify_procs(svsim_model_t *m, mir_unit_t *inst_mu)
          eject_proc(m, p, SVSIM_EJ_LOWERING);
       else if (ip->kind == IPROC_FF && nba_multi(m, ip))
          eject_proc(m, p, SVSIM_EJ_GLITCH);
+      else if (ip->kind == IPROC_COMB && ip->arm_off != 0
+               && !arm_ranges_ok(isl, ip))
+         eject_proc(m, p, SVSIM_EJ_EVENT_SELECT);
    }
 
    hash_free(sig_map);
@@ -571,6 +605,38 @@ static void classify_procs(svsim_model_t *m, mir_unit_t *inst_mu)
                   || hset_contains(gen_ej, vlog_ident(ip->orig_stmt))) {
             eject_proc(m, p, SVSIM_EJ_GENERATE);
             changed = true;
+         }
+      }
+      // Each non-blocking assignment is an update event (IEEE 1800-2017
+      // 10.4.2): r <= 0; r <= 'x changes r and changes it back, which
+      // wakes a combinational process reading r.  A flip-flop cone commits
+      // only the final value of a register without an overwritten value
+      // log (glitch_off), so a combinational process in the kernel that
+      // reads such a register (one an execution of its flip-flop process
+      // may assign twice, island_sig_t multi_nba) would never see the
+      // change: its flip-flop writers stay in the kernel too (cone readers
+      // see the glitch through x_svsim_glitch)
+      for (uint32_t p = 0; p < isl->nprocs; p++) {
+         const island_proc_t *rp = &(isl->procs[p]);
+         if (m->proc_ej[p] == SVSIM_EJ_NONE || rp->kind == IPROC_FF)
+            continue;
+         for (uint32_t j = 0; j < rp->nreads; j++) {
+            const uint32_t sig = rp->reads[j];
+            const island_sig_t *s = &(isl->sigs[sig]);
+            if (!s->multi_nba || s->glitch_off != 0 || s->nelems != 1)
+               continue;
+            for (uint32_t q = 0; q < isl->nprocs; q++) {
+               const island_proc_t *wp = &(isl->procs[q]);
+               if (m->proc_ej[q] != SVSIM_EJ_NONE || wp->kind != IPROC_FF)
+                  continue;
+               for (uint32_t k = 0; k < wp->nwrites; k++) {
+                  if (wp->writes[k] == sig) {
+                     eject_proc(m, q, SVSIM_EJ_GLITCH);
+                     changed = true;
+                     break;
+                  }
+               }
+            }
          }
       }
       for (uint32_t p = 0; p < isl->nprocs; p++) {
@@ -753,6 +819,8 @@ static void build_nets(svsim_model_t *m)
          used[ip->reads[j]] = true;
       for (uint32_t j = 0; j < ip->nwrites; j++)
          used[ip->writes[j]] = true;
+      for (uint32_t k = 0; k < ip->n_arm; k++)
+         used[ip->arm_sig[k]] = true;
       if (ip->kind == IPROC_FF) {
          const island_domain_t *dom = &(isl->domains[ip->domain_id]);
          used[dom->clk_sig] = true;
@@ -1186,6 +1254,17 @@ static void build_cones(svsim_model_t *m)
          for (uint32_t j = 0; j < c.reads.count; j++) {
             if (list_contains(&(c.writes), c.reads.items[j]))
                c.flags |= SVSIM_CF_SELF_READ;
+         }
+      }
+
+      // An always @(...) block is woken by an event on its event control
+      // (IEEE 1800-2017 9.4.2), which may name a net it does not read: the
+      // runtime wakes it on a change of any net of an event expression
+      // and tests the bits the expression selects (the cone event table)
+      for (uint32_t k = 0; k < ip->n_arm; k++) {
+         if (!list_contains(&(c.reads), ip->arm_sig[k])) {
+            APUSH(c.reads, ip->arm_sig[k]);
+            list_add_unique(&(m->nets[ip->arm_sig[k]].readers), id);
          }
       }
 
@@ -2045,6 +2124,20 @@ static void *build_desc(svsim_model_t *m, size_t *size)
       vlog_node_t first = isl->procs[c->members.items[0]].stmt;
       if (vlog_has_ident(first))
          svsim_desc_set_cone_name(b, id, istr(vlog_ident(first)));
+
+      const island_proc_t *ip0 = &(isl->procs[c->members.items[0]]);
+      if (c->kind == SVSIM_CONE_COMB && ip0->arm_off != 0
+          && arm_partial(m, ip0)) {
+         assert(c->members.count == 1);
+         uint32_t *t LOCAL = xmalloc_array(3 * ip0->n_arm, sizeof(uint32_t));
+         for (uint32_t k = 0; k < ip0->n_arm; k++) {
+            t[3 * k] = m->nets[ip0->arm_sig[k]].desc;
+            t[3 * k + 1] = ip0->arm_lo[k];
+            t[3 * k + 2] = ip0->arm_hi[k];
+         }
+         svsim_desc_set_cone_sens(b, id, t, ip0->n_arm,
+                                  ip0->arm_recheck || c->unique);
+      }
 
       if (c->kind == SVSIM_CONE_FF)
          m->shadow_words += ff_shadow_words(m, c);
