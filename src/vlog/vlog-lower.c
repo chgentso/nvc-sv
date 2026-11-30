@@ -44108,11 +44108,13 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
             const type_info_t *ti = vlog_type_info(&g, vlog_type(port));
             if (vlog_kind(root) == V_HIER_REF) {
                if (vlog_subkind(port) == V_PORT_INOUT && root != value
-                   && vhdl_nports == 0 && !vlog_has_ref(root)
-                   && vlog_size(port) == 1
+                   && vhdl_nports == 0 && vlog_size(port) == 1
                    && vlog_kind(vlog_ref(port)) == V_NET_DECL) {
                   // The nets of the select do not exist until the instance
-                  // is created so the port is connected by a process
+                  // is created so the port is connected by a process.  The
+                  // name is bound when a separate run lowers the block
+                  // again from the saved design: the port must still be
+                  // an effective inout net then
                   inout_deferred = true;
                   break;
                }
