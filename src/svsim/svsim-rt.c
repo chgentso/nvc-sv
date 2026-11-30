@@ -2733,10 +2733,16 @@ static uint32_t svsim_unify_nets(rt_svsim_mgr_t *mgr)
             fatal_trace("svsim net %s is connected to a net of another shape",
                         svsim_desc_str(d, nd->name));
          else {
-            // The union of the observer flags of all its names
+            // The union of the observer flags of all its names.  A
+            // two-state name shares a signal with a four-state one only
+            // where no unknown bit can reach it (a two-state output port
+            // collapsed into a four-state net by vlog_lower_block): its
+            // cones store only plane A, so the unknown bits of the net
+            // must stay zero for the four-state readers too
             mgr->hot[g].flags |= nd->flags
                & (SVSIM_NET_PUB | SVSIM_NET_CLOCK | SVSIM_NET_INPUT
-                  | SVSIM_NET_OUTPUT | SVSIM_NET_GLITCH);
+                  | SVSIM_NET_OUTPUT | SVSIM_NET_GLITCH
+                  | SVSIM_NET_TWO_STATE);
          }
          if (owner.items[g] == i + 1 && owner_local.items[g] == k)
             n->a_off = inst->block_off + nd->offset;
