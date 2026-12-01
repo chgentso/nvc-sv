@@ -2340,6 +2340,20 @@ static void scan_inst_list_cb(vlog_node_t v, void *context)
    scan_json_string(ctx->inst, istr(name));
 }
 
+static bool scan_vlog_has_ports(vlog_node_t unit)
+{
+   if (vlog_ports(unit) > 0)
+      return true;
+
+   const unsigned ndecls = vlog_decls(unit);
+   for (unsigned i = 0; i < ndecls; i++) {
+      if (vlog_kind(vlog_decl(unit, i)) == V_IFACE_PORT)
+         return true;
+   }
+
+   return false;
+}
+
 static void scan_vlog_unit(vlog_node_t unit, text_buf_t *units,
                            unsigned *nunits, ident_t **provided,
                            unsigned *nprovided, sym_ctx_t *sc)
@@ -2355,11 +2369,11 @@ static void scan_vlog_unit(vlog_node_t unit, text_buf_t *units,
          kind = "checker";
       else
          kind = "module";
-      has_ports = vlog_ports(unit) > 0;
+      has_ports = scan_vlog_has_ports(unit);
       break;
    case V_PROGRAM:
       kind = "program";
-      has_ports = vlog_ports(unit) > 0;
+      has_ports = scan_vlog_has_ports(unit);
       break;
    case V_PACKAGE:
       kind = "package";

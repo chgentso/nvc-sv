@@ -1023,6 +1023,31 @@ START_TEST(test_sv_pending_binds)
 }
 END_TEST
 
+START_TEST(test_sv_iface_ports)
+{
+   // Units whose only ports are interface ports still report "ports":true
+
+   set_standard(STD_19);
+
+   const char *expect =
+      "{\"file\":\"" SCAN_FILE("sv13.sv") "\",\"language\":\"verilog\","
+      "\"units\":["
+      "{\"name\":\"WORK.IFACE_PORTS_ONLY\",\"kind\":\"interface\","
+      "\"ports\":true,\"instantiates\":[]},"
+      "{\"name\":\"WORK.MOD_IFACE_ONLY\",\"kind\":\"module\","
+      "\"ports\":true,\"instantiates\":[]},"
+      "{\"name\":\"WORK.PROG_IFACE_ONLY\",\"kind\":\"program\","
+      "\"ports\":true,\"instantiates\":[]},"
+      "{\"name\":\"WORK.IFACE_NO_PORTS\",\"kind\":\"interface\","
+      "\"ports\":false,\"instantiates\":[]},"
+      "{\"name\":\"WORK.MOD_NO_PORTS\",\"kind\":\"module\","
+      "\"ports\":false,\"instantiates\":[]}],"
+      "\"requires\":[\"?ext_if_a\",\"?ext_if_b\"],\"includes\":[]}\n";
+
+   ck_assert_uint_eq(scan(SCAN_FILE("sv13.sv"), expect), 0);
+}
+END_TEST
+
 static void scan_symbols_contain(const char *file, const char *const *parts,
                                  unsigned nparts, bool expect)
 {
@@ -1365,6 +1390,7 @@ Suite *get_scan_tests(void)
    tcase_add_test(tc, test_sv_macro_isolation);
    tcase_add_test(tc, test_sv_clocking_unknown);
    tcase_add_test(tc, test_sv_pending_binds);
+   tcase_add_test(tc, test_sv_iface_ports);
    tcase_add_test(tc, test_symbols_vhdl);
    tcase_add_test(tc, test_symbols_vlog);
    tcase_add_test(tc, test_symbols_ports);
