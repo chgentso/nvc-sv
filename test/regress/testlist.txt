@@ -3696,3 +3696,4 @@ svsim_elab_mir2 shell
 svsim_alias1    shell
 svsim_elab_mir_mixed1 shell
 svsim_elab_mir_vhdl_isl1 shell
+blackbox4       shell

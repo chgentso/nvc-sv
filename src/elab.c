@@ -4071,6 +4071,69 @@ static bool elab_black_box_vlog_allowed(const elab_ctx_t *ctx)
    return elab_black_box_allowed(lib_name(ctx->library));
 }
 
+static bool elab_port_value_is_const(vlog_node_t value)
+{
+   if (vlog_kind(value) == V_CONCAT) {
+      const int nparams = vlog_params(value);
+      for (int i = 0; i < nparams; i++) {
+         if (elab_port_value_is_const(vlog_param(value, i)))
+            return true;
+      }
+      return false;
+   }
+
+   vlog_node_t base = value;
+   while (vlog_kind(base) == V_BIT_SELECT
+          || vlog_kind(base) == V_PART_SELECT
+          || vlog_kind(base) == V_MEMBER_REF) {
+      if (vlog_kind(base) == V_MEMBER_REF) {
+         vlog_node_t pt = vlog_get_type(vlog_value(base));
+         if (pt != NULL
+             && (vlog_kind(pt) == V_CLASS_DECL
+                 || (vlog_kind(pt) == V_DATA_TYPE
+                     && vlog_subkind(pt) == DT_VIRTUAL)))
+            break;
+      }
+      base = vlog_value(base);
+   }
+
+   if (vlog_kind(base) == V_REF && vlog_has_ref(base)) {
+      vlog_node_t decl = vlog_ref(base);
+      switch (vlog_kind(decl)) {
+      case V_VAR_DECL:
+      case V_LOCAL_DECL:
+         return !!(vlog_flags(decl) & VLOG_F_CONST);
+      case V_PARAM_DECL:
+      case V_LOCALPARAM:
+      case V_GENVAR_DECL:
+      case V_ENUM_NAME:
+         return true;
+      default:
+         return false;
+      }
+   }
+
+   return false;
+}
+
+static bool elab_port_can_be_driven(vlog_node_t conn, vlog_node_t value)
+{
+   const bool sv_conn = conn != NULL
+      && (vlog_flags(conn) & VLOG_F_SYSTEMVERILOG)
+      && elab_port_value_is_variable(value);
+
+   if (!vlog_is_net(value) && !sv_conn && !elab_port_drives_variable(value))
+      return false;
+
+   if (vlog_kind(value) == V_CONCAT && vlog_has_value(value))
+      return false;   // Replication cannot be driven
+
+   if (elab_port_value_is_const(value))
+      return false;
+
+   return true;
+}
+
 static vlog_node_t elab_black_box_module(vlog_node_t list, ident_t modname,
                                          const elab_ctx_t *ctx)
 {
@@ -4105,25 +4168,15 @@ static vlog_node_t elab_black_box_module(vlog_node_t list, ident_t modname,
             if (size > 0 && size < (1 << 20))
                width = size;
 
-            switch (vlog_kind(value)) {
-            case V_REF:
-            case V_BIT_SELECT:
-            case V_PART_SELECT:
-            case V_CONCAT:
-            case V_MEMBER_REF:
-            case V_HIER_REF:
-               break;
-            default:
-               input = true;   // A constant or an expression
-               break;
-            }
+            if (!elab_port_can_be_driven(conn, value))
+               input = true;
          }
 
          bool have = false;
          for (int k = 0; k < ports.count && !have; k++) {
             if (ports.items[k].name == name) {
                ports.items[k].width = MAX(ports.items[k].width, width);
-               ports.items[k].input &= input;
+               ports.items[k].input |= input;
                have = true;
             }
          }
