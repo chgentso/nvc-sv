@@ -577,7 +577,8 @@ static bool is_mode_query(vlog_node_t prefix)
 static bool is_rand_method(ident_t id)
 {
    return id == ident_new("randomize") || id == ident_new("rand_mode")
-      || id == ident_new("constraint_mode");
+      || id == ident_new("constraint_mode") || id == ident_new("srandom")
+      || id == ident_new("get_randstate") || id == ident_new("set_randstate");
 }
 
 static bool is_implicit_this_call(void)
