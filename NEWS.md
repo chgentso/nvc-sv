@@ -1,5 +1,7 @@
-## Unreleased
+## nvc-sv 0.22.1
 - Run option `--status-file=PATH` writes periodic JSON snapshots of simulation time and wall time from a background thread while running, without adding work on the simulation thread.
+- Fixed infinite recursion in `wave_value` when inspecting signals before steady state (e.g. pausing at time 0 with a live waveform viewer attached).
+- SystemVerilog: allow implicit `this` for `srandom`, `get_randstate` and `set_randstate`; infer input direction for non-drivable actuals on Verilog black-box ports; count SystemVerilog interface ports in `--scan` output.
 
 ## nvc-sv 0.22.0
 - `--sv-engine=auto` is the default: for each part of a SystemVerilog design the elaboration chooses the fast engine (large synthesizable subtrees) or the RTL islands and keeps the choice for the run. `--sv-engine=fast` and `--sv-engine=islands` (or `NVC_SV_ENGINE`) force one of them. Waveforms, VPI/VHPI plug-ins, DPI, `force`/`release` and the debugger work with both.
