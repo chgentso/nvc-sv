@@ -2290,6 +2290,14 @@ static bool lower_side_effect_free(tree_t expr)
    }
 }
 
+static ident_t lower_uniq_var(ident_t base)
+{
+   ident_t name = base;
+   for (int n = 2; vcode_find_var(name) != VCODE_INVALID_VAR; n++)
+      name = ident_sprintf("%s%d", istr(base), n);
+   return name;
+}
+
 static vcode_var_t lower_temp_var(lower_unit_t *lu, const char *prefix,
                                   vcode_type_t vtype)
 {
@@ -2303,7 +2311,7 @@ static vcode_var_t lower_temp_var(lower_unit_t *lu, const char *prefix,
 
    if (pos == lu->free_temps.count)
       return emit_var(vtype, VCODE_INVALID_STAMP,
-                      ident_uniq("%s", prefix), VAR_TEMP);
+                      lower_uniq_var(ident_new(prefix)), VAR_TEMP);
 
    emit_comment("Reusing temp var %s", istr(vcode_var_name(tmp)));
 
@@ -4028,7 +4036,12 @@ static vcode_reg_t lower_external_name(lower_unit_t *lu, tree_t ref)
 static void lower_external_name_cache(tree_t t, void *ctx)
 {
    ident_t suffix = tree_ident(tree_part(t, tree_parts(t) - 1));
-   ident_t name = ident_prefix(suffix, ident_uniq("ename"), '.');
+   ident_t name = NULL;
+   for (int n = 1; ; n++) {
+      name = ident_sprintf("%s.ename%d", istr(suffix), n);
+      if (vcode_find_var(name) == VCODE_INVALID_VAR)
+         break;
+   }
 
    type_t type = tree_type(t), base = type_base_recur(type);
    vcode_type_t vtype, vbounds = lower_bounds(type);
@@ -8008,10 +8021,12 @@ static void lower_for(lower_unit_t *lu, tree_t stmt, gen_stack_t *gs)
    const bool is_wait_free = lower_is_wait_free(lu, stmt);
    vcode_var_t right_var = VCODE_INVALID_VAR, step_var = VCODE_INVALID_VAR;
    if (!is_wait_free) {
-      right_var = emit_var(vtype, VCODE_INVALID_STAMP, ident_uniq("right"), 0);
+      right_var = emit_var(vtype, VCODE_INVALID_STAMP,
+                           lower_uniq_var(ident_new("right")), 0);
       emit_store(right_reg, right_var);
 
-      step_var = emit_var(vtype, VCODE_INVALID_STAMP, ident_uniq("step"), 0);
+      step_var = emit_var(vtype, VCODE_INVALID_STAMP,
+                          lower_uniq_var(ident_new("step")), 0);
       emit_store(step_reg, step_var);
    }
 
@@ -12841,10 +12856,14 @@ static void lower_converter(lower_unit_t *parent, tree_t map,
          if (tree_kind(dst) == T_REF)
             name = ident_sprintf("%s.%s.%s", istr(parent->name),
                                  istr(tree_ident(dst)), suffix);
-         else
-            name = ident_uniq("%s.%s.%s.part", istr(parent->name),
-                              istr(tree_ident(tree_ref(name_to_ref(dst)))),
-                              suffix);
+         else {
+            ident_t base = ident_sprintf(
+               "%s.%s.%s.part", istr(parent->name),
+               istr(tree_ident(tree_ref(name_to_ref(dst)))), suffix);
+            name = base;
+            for (int n = 2; unit_registry_query(parent->registry, name); n++)
+               name = ident_sprintf("%s%d", istr(base), n);
+         }
       }
       break;
    default:
@@ -15213,7 +15232,7 @@ lower_unit_t *lower_verilog_parent(unit_registry_t *ur, ident_t name,
       }
       else {
          vcode_type_t vbool = vtype_bool();
-         emit_var(vbool, VCODE_INVALID_STAMP, ident_uniq("pad"), 0);
+         emit_var(vbool, VCODE_INVALID_STAMP, ident_sprintf("pad%d", k), 0);
       }
    }
 
@@ -15656,8 +15675,12 @@ void unit_registry_defer2(unit_registry_t *ur, ident_t name,
 
 void unit_registry_import(unit_registry_t *ur, vcode_unit_t vu)
 {
-   if (mir_contains_unit(ur->mir, vcode_unit_name(vu)))
+   ident_t name = vcode_unit_name(vu);
+   if (mir_contains_unit(ur->mir, name)) {
+      if (vcode_unit_kind(vu) == VCODE_UNIT_INSTANCE)
+         mir_replace_unit(ur->mir, mir_import(ur->mir, vu));
       return;
+   }
 
    mir_unit_t *mu = mir_import(ur->mir, vu);
    mir_put_unit(ur->mir, mu);

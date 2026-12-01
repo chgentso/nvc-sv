@@ -350,6 +350,16 @@ void mir_unit_move(mir_unit_t *dst, mir_unit_t *src)
    mir_unit_free_memory(src);
 }
 
+static void mir_register_unit(mir_context_t *mc, mir_unit_t *mu)
+{
+   if (opt_get_verbose(OPT_LOWER_VERBOSE, istr(mu->name))) {
+      mir_set_cursor(mu, MIR_NULL_BLOCK, MIR_APPEND);
+      mir_dump(mu);
+   }
+
+   chash_put(mc->map, mu->name, tag_pointer(mu, UNIT_GENERATED));
+}
+
 void mir_put_unit(mir_context_t *mc, mir_unit_t *mu)
 {
    assert(mu->context == mc);
@@ -360,12 +370,58 @@ void mir_put_unit(mir_context_t *mc, mir_unit_t *mu)
       fatal_trace("%s already registered", istr(mu->name));
 #endif
 
-   if (opt_get_verbose(OPT_LOWER_VERBOSE, istr(mu->name))) {
-      mir_set_cursor(mu, MIR_NULL_BLOCK, MIR_APPEND);
-      mir_dump(mu);
+   mir_register_unit(mc, mu);
+}
+
+void mir_replace_unit(mir_context_t *mc, mir_unit_t *mu)
+{
+   assert(mu->context == mc);
+
+   void *ptr = chash_get(mc->map, mu->name);
+   if (ptr == NULL) {
+      mir_put_unit(mc, mu);
+      return;
    }
 
-   chash_put(mc->map, mu->name, tag_pointer(mu, UNIT_GENERATED));
+   mir_shape_t *old_shape = NULL;
+   switch (pointer_tag(ptr)) {
+   case UNIT_GENERATED:
+      {
+         mir_unit_t *old = untag_pointer(ptr, mir_unit_t);
+         old_shape = old->shape;
+         old->shape = NULL;
+         mir_unit_free_memory(old);
+      }
+      break;
+   case UNIT_FREED:
+      old_shape = untag_pointer(ptr, mir_shape_t);
+      break;
+   case UNIT_DEFERRED:
+   case UNIT_LAZY_PERSIST:
+      break;
+   default:
+      should_not_reach_here();
+   }
+
+   if (old_shape != NULL) {
+      assert(old_shape->kind == mu->kind);
+      if (mu->vars.count != old_shape->num_slots)
+         fatal_trace("shape slot count mismatch replacing %s (%u != %u)",
+                     istr(mu->name), mu->vars.count, old_shape->num_slots);
+      for (unsigned i = 0; i < old_shape->num_slots; i++) {
+         assert(old_shape->slots[i].name == mu->vars.items[i].name);
+         assert(mir_equals(old_shape->slots[i].type, mu->vars.items[i].type));
+      }
+      if (old_shape->objmap == NULL && mu->objmap != NULL) {
+         old_shape->objmap = mu->objmap;
+         mu->objmap = NULL;
+      }
+      if (mu->parent != NULL)
+         old_shape->parent = mu->parent;
+      mu->shape = old_shape;
+   }
+
+   mir_register_unit(mc, mu);
 }
 
 static mir_unit_t *mir_lazy_build(mir_context_t *mc, deferred_unit_t *du)
