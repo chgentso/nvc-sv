@@ -58,14 +58,15 @@ Everything above is upstream nvc's own guidance and still applies. This section 
 - The program is `bin/nvc-sv` (a link `bin/nvc` is also made in the build directory, for tools that look for
   `nvc`). Libraries install to `lib/nvc-sv`; `NVC_SV_<NAME>` is read before `NVC_<NAME>`.
 - Configure from a Git clone with `./autogen.sh`, then in a separate build directory:
-  `../configure --enable-verilog --enable-tcl` (SystemVerilog needs `--enable-verilog`; LLVM is found
+  `../configure --enable-tcl` (SystemVerilog is always built in; LLVM is found
   automatically), `make -j4`. Debug and sanitizer build: add `--enable-debug --enable-asan` and run with
   `ASAN_OPTIONS=detect_leaks=0`.
 - Test commands from the build directory: `bin/unit_test` (C unit tests, `test/test_*.c`) and `bin/run_regr`
   (all regression tests) or `bin/run_regr NAME...` (selected). `make check` runs both. The regression list is
-  `test/regress/testlist.txt` (about 2900 entries); a full `run_regr` takes a while, so run the tests for your
+  `test/regress/testlist.txt` (about 3700 entries); a full `run_regr` takes a while, so run the tests for your
   area while iterating and the whole list before handing over a change. Run it in a release build and in the
-  debug and ASan build: assertions that only exist in debug builds find real bugs.
+  debug and ASan build: assertions that only exist in debug builds find real bugs. `test/fuzz` (`hdlfuzz`)
+  is a differential fuzzer comparing island and fast engines against `--rtl-islands=off`.
 - Verilog and SystemVerilog regression tests are `test/regress/*.sv` with the `verilog` flag (add `gold` when
   the output is compared with `test/regress/gold/NAME.txt`); mixed-language tests use `mixed`. Unit tests for
   the Verilog front end are in `test/test_vlog.c` with inputs under `test/vlog/`.

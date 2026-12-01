@@ -93,13 +93,23 @@ Write a block schematic of the elaborated design
 as Yosys JSON, which can be drawn by netlistsvg and so by the TerosHDL
 schematic viewer.  See
 .Sx NETLIST OUTPUT .
+.\" --preprocess
+.It Fl \-preprocess Op Ar option ... Ar file ...
+Expand
+.Ar file ...
+with the Verilog preprocessor and write the result to standard output.
+Accepts
+.Fl D ,
+.Fl I
+and
+.Fl \-single-unit .
 .\" --print-deps
 .It Fl \-print-deps Ar unit ...
 Print dependencies of
 .Ar unit
 in Makefile format.
 .\" --scan
-.It Fl \-scan Op Fl \-symbols Op Fl \-fsm Op Ar option ... Ar file ...
+.It Fl \-scan Op Fl \-symbols Op Fl \-fsm Op Fl \-recover Op Ar option ... Ar file ...
 Print the design units which each source file provides and the units it
 requires, without analysing it, so that the order in which files must be
 analysed can be worked out before anything is analysed.  The command
@@ -289,6 +299,10 @@ literals of the type.  Each element gives the state object, the clock, the
 states, and the transitions with their source states, target and the text and
 position of the conditions guarding them.  Names and positions follow those of
 .Ql symbols .
+With the
+.Fl \-recover
+option, parser error recovery and partial-unit tracking are enabled so that
+symbols and references can still be reported for files with syntax errors.
 If the file has syntax errors they are reported on standard error as usual
 and the object has an additional
 .Ql errors
@@ -344,6 +358,19 @@ warnings enabled.
 .It Fl \-ignore-time
 Do not check the timestamps of source files when the corresponding
 design unit is loaded from a library.
+.\" --jit-cache
+.It Fl \-jit-cache= Ns Bo Cm on Ns | Ns Cm off Ns | Ns Cm clear Bc , Fl \-no-jit-cache
+Enable, disable or clear the persistent AOT LLVM JIT object cache.
+Enabled by default; override with
+.Ev NVC_JIT_CACHE .
+Also accepted as an elaboration or run option.
+.\" --jit-cache-dir
+.It Fl \-jit-cache-dir= Ns Ar dir
+Store cached JIT object files in
+.Ar dir
+(overrides
+.Ev NVC_JIT_CACHE_DIR ) .
+Also accepted as an elaboration or run option.
 .\" --lint
 .It Fl \-lint Ns Bo = Ns Ar rules Bc
 Report legal but suspicious code as warnings.  The warnings come from
@@ -447,6 +474,9 @@ by writing it as
 A whole Verilog variable that is assigned by more than one
 .Ql always
 block.  Selects of a variable are not checked.
+.It Cm partial
+Emit a note when syntax or semantic errors prevented checking the whole
+design unit, so only part of the unit was linted.
 .El
 .Pp
 A warning is suppressed by a comment
@@ -594,7 +624,8 @@ appended, and in the directories listed in
 .Ev NVC_PLUGIN_PATH .
 The functions are found by their C name when first called; arguments and
 results of type int, byte, shortint, longint, real, shortreal, bit, logic,
-string, chandle and packed vectors up to 64 bits wide are passed as defined
+string, chandle, packed vectors of arbitrary width, fixed unpacked arrays
+and open arrays are passed as defined
 by the DPI-C standard, with the types from
 .Pa svdpi.h .
 Functions and tasks declared with
@@ -602,6 +633,16 @@ Functions and tasks declared with
 can be called from the C code with the scope selected by
 .Fn svSetScope
 or that of the calling context import; an exported task cannot consume time.
+.\" --threads
+.It Fl \-threads= Ns Bo Ar N Ns | Ns Cm auto Bc
+Number of simulation threads for parallel RTL island and read-only SVA
+evaluation (1..64 or
+.Cm auto ,
+default 1; override with
+.Ev NVC_THREADS ) .
+Also accepted as a run option.
+With more than one thread the fast SystemVerilog engine is not used and
+those parts of the design run as RTL islands.
 .\" --version
 .It Fl v , -version
 Display version and copyright information.
@@ -642,6 +683,12 @@ macro (Verilog).  This option can be used multiple times to define
 multiple identifiers or macros.  When
 .Ar value
 is ommited, the macro value is the empty string ("").
+.\" --dpi-stubs
+.It Fl \-dpi-stubs= Ns Ar file
+Write a C source file
+.Ar file
+containing stubs for DPI-exported subroutines so foreign shared libraries
+can be linked against them on Windows.
 .\" --error-limit
 .It Fl \-error-limit Ns = Ns Ar num
 Stop after reporting
@@ -824,6 +871,36 @@ libraries are made black boxes (a Verilog module belongs to the library
 .Sy work ) ,
 which keeps a mistake in the name of a library of the project an error.
 Each missing unit is reported once with a note.
+.\" --check-crv
+.It Fl \-check-crv
+Lower all Verilog code during elaboration so that unsupported constrained
+random constructs are reported before the simulation starts.
+.\" --dump-islands
+.It Fl \-dump-islands
+Print a summary of the compiled RTL island partitioning during elaboration
+(override with
+.Ev NVC_DUMP_ISLANDS ) .
+Also accepted as a global option.
+.\" --island-spec
+.It Fl \-island-spec , Fl \-no-island-spec
+Enable or disable speculative two-state variants of RTL islands.
+Enabled by default; override with
+.Ev NVC_ISLAND_SPEC=0 .
+.Fl \-no-island-spec
+is also accepted as a run option.
+.\" --rtl-islands
+.It Fl \-rtl-islands Ns Op = Ns Bo Cm off Ns | Ns Cm module Ns | Ns Cm hier Bc
+Control compiled RTL island partitioning (default
+.Cm hier ;
+override with
+.Ev NVC_RTL_ISLANDS ) .
+.Cm off
+disables islands and runs per-process scheduling as the reference mode.
+.Cm module
+fuses processes within each module or architecture;
+.Cm hier
+also merges across hierarchy boundaries.
+Also accepted as a global option.
 .\" --no-collapse
 .It Fl \-no-collapse
 Do not collapse ports into a single signal.  Normally if a signal at one
@@ -892,6 +969,9 @@ the choices, are stored with the elaborated design; the
 environment variable gives the default.  With
 .Ev NVC_SVSIM_STATS=1
 during elaboration each choice is printed with its reason.
+.\" --stats
+.It Fl \-stats
+Print statistics about instantiated design units and engine choices.
 .\"
 .It Fl V , Fl \-verbose
 Prints resource usage information after each elaboration step.
@@ -1063,6 +1143,16 @@ are included in or excluded from the waveform dump.  See section
 .Sx SELECTING SIGNALS
 for details on how to select particular signals.  These options can be
 given multiple times.
+.\" --island-fast
+.It Fl \-island-fast , Fl \-no-island-fast
+Enable or disable fast compiled island dispatch and synchronisation
+(default on; override with
+.Ev NVC_ISLAND_FAST=0 ) .
+.\" --no-island-spec
+.It Fl \-no-island-spec
+Disable speculative two-state variants of RTL islands for this run
+(same as
+.Ev NVC_ISLAND_SPEC=0 ) .
 .\" --debug-stmts
 .It Fl \-debug\-stmts
 Generate code that calls the statement hook of the VPI extension
@@ -1117,7 +1207,8 @@ during debug as it incurs a significant performance overhead as well as
 introducing potentially non-deterministic behaviour.
 .\" --stats
 .It Fl \-stats
-Print a summary of the time taken and memory used at the end of the run.
+Print a summary of the time taken, memory used and SystemVerilog engine
+statistics (including runtime-recovered MIR units) at the end of the run.
 .\" --stop-delta
 .It Fl \-stop-delta Ns = Ns Ar N
 Stop after
@@ -1133,6 +1224,12 @@ is an integer followed by a time unit in lower case.  For example
 .Cm 5ns
 or
 .Cm 20ms .
+.\" --threads
+.It Fl \-threads= Ns Bo Ar N Ns | Ns Cm auto Bc
+Number of simulation threads (1..64 or
+.Cm auto ,
+default 1; override with
+.Ev NVC_THREADS ) .
 .\" --trace
 .It Fl \-trace
 Trace simulation events.  This is usually only useful for debugging the
@@ -2681,6 +2778,102 @@ on Windows and
 on all other platforms.  This list is only searched when the argument to
 .Fl \-load
 is not a valid path and does not contain a directory separator.
+.It Ev NVC_LIBPATH
+Additional directories to search for compiled libraries, separated by
+.Ql ":"
+(or
+.Ql ";"
+on Windows).
+.It Ev NVC_SV_ENGINE
+Default value for
+.Fl \-sv-engine
+.Pq Cm auto , Cm fast , No or Cm islands .
+.It Ev NVC_ACCESS
+Default value for
+.Fl \-access
+.Pq Cm auto , Cm full , No or comma-separated globs .
+.It Ev NVC_2STATE
+Default value for
+.Fl \-2state
+.Pq Cm off , Cm islands , No or Cm all .
+.It Ev NVC_RTL_ISLANDS
+Default value for
+.Fl \-rtl-islands
+.Pq Cm hier , Cm module , No or Cm off .
+.It Ev NVC_ISLAND_SPEC
+Set to
+.Cm 0
+to disable speculative two-state RTL islands (same as
+.Fl \-no-island-spec ) .
+.It Ev NVC_ISLAND_FAST
+Set to
+.Cm 0
+to disable fast compiled island dispatch (same as
+.Fl \-no-island-fast ) .
+.It Ev NVC_ISLAND_MEM_RELEASE
+Set to
+.Cm 0
+to keep kernel copies of island-only memories after reset on Linux instead
+of releasing them.
+.It Ev NVC_DUMP_ISLANDS
+Set to
+.Cm 1
+to print the RTL island partition summary during elaboration.
+.It Ev NVC_REPORT_ORDER
+Default value for
+.Fl \-report-order
+.Pq Cm stable No or Cm immediate .
+.It Ev NVC_THREADS
+Default value for
+.Fl \-threads
+.Pq 1..64 or Cm auto .
+.It Ev NVC_JIT_CACHE , NVC_JIT_CACHE_DIR , NVC_JIT_CACHE_LIMIT_MB
+Control the persistent AOT LLVM JIT object cache: enable/disable
+.Pq default Cm 1 ,
+override cache directory, and set the size limit in MiB
+.Pq default 512 .
+.It Ev NVC_JIT_WORKERS
+Number of background JIT compilation threads (independent of
+.Ev NVC_THREADS ;
+set to
+.Cm 0
+to disable asynchronous JIT compilation).
+.It Ev NVC_LOWER_THREADS
+Number of worker threads used for parallel lowering during elaboration
+(default up to 8).
+.It Ev NVC_ELAB_MIR
+Set to
+.Cm 0
+to disable persisting and loading lowered MIR with the elaborated design.
+.It Ev NVC_DEBUG_STMTS
+Set to
+.Cm 1
+to enable statement breakpoint instrumentation (same as
+.Fl \-debug-stmts ) .
+.It Ev NVC_SURFER_PLUGIN , NVC_SURFER_SURFER
+Default plugin path and Surfer executable for
+.Fl \-surfer .
+.It Ev NVC_SVSIM_STATS
+Set to
+.Cm 1
+to print SystemVerilog engine selection and runtime statistics.
+.It Ev NVC_CRV_STATS , NVC_CRV_ENGINE , NVC_CRV_SKIP
+Constrained-random solver diagnostics:
+.Ev NVC_CRV_STATS=1
+(or a file path) prints per-call-site solver statistics;
+.Ev NVC_CRV_ENGINE
+forces a solver stage
+.Pq Cm auto , Cm dfs , Cm reject , Cm bdd , Cm sat ;
+.Ev NVC_CRV_SKIP
+ignores constraints by index for debugging.
+.It Ev NVC_GEN_SHARE , NVC_GEN_SHARE_VERBOSE
+Control shared lowering of Verilog
+.Ql for
+generate loops
+.Pq Cm off , Cm on , Cm force , Cm iter ;
+setting
+.Ev NVC_GEN_SHARE_VERBOSE=1
+reports loops that are not shared and why.
 .El
 .\" .Sh FILES
 .\" .Sh EXIT STATUS
@@ -2696,9 +2889,7 @@ Written by
 .An Nick Gasson Aq nick@nickg.me.uk
 .\" .Sh CAVEATS
 .Sh BUGS
-Report bugs to
-.Mt nick@nickg.me.uk
-or using the GitHub issue tracker at
-.Lk https://github.com/nickg/nvc/issues .
+Report nvc-sv bugs using the GitHub issue tracker at
+.Lk https://github.com/chgentso/nvc-sv/issues .
 Please include enough information to reproduce the problem, ideally with
-a small VHDL test case.
+a small test case.

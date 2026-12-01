@@ -15,9 +15,9 @@ details of each option.  Known limits are in [TODO.md](TODO.md).
   iterations when the genvar is only used where its value can be computed
   as each iteration is created, and the generate blocks of a module are
   compiled once for all instances of the module with the same parameters.
-  Each iteration keeps its own scope.  `NVC_GEN_SHARE=off` compiles every
-  iteration separately and `NVC_GEN_SHARE_VERBOSE=1` reports the loops
-  which are not shared and why.
+  Each iteration keeps its own scope.  `NVC_GEN_SHARE` (`off`, `on`,
+  `force`, `iter`) controls sharing and `NVC_GEN_SHARE_VERBOSE=1` reports
+  the loops which are not shared and why.
 - Classes with inheritance, virtual methods, parameterised classes,
   `rand` properties, `super`, `this` and `$cast`.
 - Interfaces with modports, virtual interfaces, arrays of interface
@@ -36,7 +36,12 @@ details of each option.  Known limits are in [TODO.md](TODO.md).
   and `uvm_re_*` DPI routines are built in.
 - Packages, interfaces and virtual interface types from other libraries
   are found on the `-L` path.
-- `covergroup`, `coverpoint` and `cross` are parsed and checked.
+- Functional coverage: `covergroup`, `coverpoint` and `cross` with bins,
+  `iff`, `with`, clocking events, options, `sample()`, `get_coverage()`
+  and `get_inst_coverage()`.
+- `force` and `release` of SystemVerilog nets and variables (including
+  concatenations) take effect immediately per IEEE 1800 10.6.2 across the
+  kernel, RTL islands and the fast engine.
 - `--relaxed` accepts some constructs that other tools accept.  An error
   that it would downgrade says so, and the JSON messages carry
   `"relaxable":true`.
@@ -47,38 +52,57 @@ details of each option.  Known limits are in [TODO.md](TODO.md).
 ## Mixed VHDL and Verilog
 
 - VHDL entities can be instantiated from Verilog modules, with the usual
-  port modes and types and generics set by parameter overrides.
-- Verilog modules can be instantiated from VHDL as `entity work.name` or
-  bound to components.
+  port modes and types (`real` ports included) and generics set by
+  parameter overrides.
+- Verilog modules can be instantiated from VHDL as `entity work.name`,
+  bound to components, or bound through VHDL configurations.  SystemVerilog
+  `bind` can target VHDL entities.
 - Types of a VHDL package can be imported into SystemVerilog.  VHDL
   record ports can be connected from Verilog.  Hierarchical references
-  from Verilog can read VHDL signals.
+  from Verilog can read VHDL signals, and VHDL external names can traverse
+  Verilog scopes and generate blocks to read SystemVerilog signals (with
+  `'event`) and Verilog parameters.
 - Hierarchical names at the boundary have one level per instance:
   `'path_name`, `%m`, waveform scopes, coverage scopes and `--netlist`
   modules agree.
 
 ## Constrained random
 
-- `randomize()` and `randomize() with`, `rand` and `randc`, `rand_mode`,
-  `constraint_mode`, `soft` constraints, `solve ... before`,
-  `std::randomize`, `inside`, `dist`, implications and `foreach`.
-- Variables wider than 64 bits, arrays of packed structures with random
-  indexes and function calls in constraints.
-- `NVC_CRV_SKIP` ignores constraints by index, to debug a failing
-  randomisation.
+- `randomize()` and `randomize() with`, `rand` and `randc` (including
+  struct members and static `rand` properties), `rand_mode`,
+  `constraint_mode` (including static modes), `soft` constraints and
+  conditional `disable soft`, `solve ... before`, `std::randomize`
+  (including arrays, associative arrays and members), `inside`, per-value
+  `dist` weights (including under `if`/`foreach` and over solver-sized
+  arrays), implications, `<->`, `foreach`, `unique`, and array reductions
+  (`sum`, `product`, `and`, `or`, `xor`) over solver-sized arrays.
+- Exact uniform sampling via a staged solver (rejection sampler, BDD and
+  SAT bit-blasting stages in front of finite-domain search) with
+  per-component decomposition, incremental sums, soft-constraint
+  relaxation, and per-process random streams (IEEE 1800 18.13-18.15).
+- Variables and dynamic-array/queue elements wider than 64 bits, arrays
+  of packed structures with random indexes, more than 64 constraint
+  blocks, and staged solving for function calls with random arguments.
+- `--check-crv` lowers all constraint code at elaboration;
+  `NVC_CRV_STATS=1` prints solver statistics; `NVC_CRV_ENGINE` selects a
+  stage (`auto`, `dfs`, `reject`, `bdd`, `sat`); `NVC_CRV_SKIP` ignores
+  constraints by index to debug a failing randomisation.
 
 ## DPI, VPI and VHPI
 
-- DPI-C: `import "DPI-C"` functions and tasks with the common scalar,
-  string, `chandle` and packed vector arguments.  Shared libraries are
-  given with the repeatable `--sv-lib` option.  `export "DPI-C"` calls
-  back into the design with the scope functions of `svdpi.h`.
+- DPI-C: `import "DPI-C"` functions and tasks with scalar, string,
+  `chandle`, packed vectors of arbitrary width, fixed unpacked arrays and
+  open arrays.  Shared libraries are given with the repeatable `--sv-lib`
+  option.  `export "DPI-C"` calls back into the design with the scope
+  functions of `svdpi.h`.  `--dpi-stubs=FILE` generates C stubs for
+  DPI-exported subroutines when linking foreign code on Windows.
 - VPI: `cbValueChange` on values held in memory, the class model
   (`vpiClassVar`, `vpiClassObj`, ...), dynamic arrays, queues, associative
   arrays and enumeration typespecs.  Extensions are declared in
   `vpi_ext_nvc.h`: `vpi_nvc_connections` (what drives a signal),
   `vpi_nvc_set_diag_cb` (every assertion or report message),
-  `vpi_nvc_object_members`, `vpi_nvc_dynamic_type`,
+  `vpi_nvc_set_stmt_cb` and `vpi_nvc_stmt_breakpoint_add` (statement
+  breakpoints), `vpi_nvc_object_members`, `vpi_nvc_dynamic_type`,
   `vpi_nvc_object_valid`, `vpi_nvc_object_at` and `vpi_nvc_pin`.
 - `--load` can be repeated to load several VHPI or VPI plugins.
 
@@ -99,11 +123,12 @@ details of each option.  Known limits are in [TODO.md](TODO.md).
 
 ## VHDL
 
-- Support for VHDL-2019 features such as composite types of protected and
-  file types, protected types with generics, and anonymous types in
-  interface declarations.
+- Support for VHDL-2019 features such as nested packages, generic-mapped
+  package headers, composite types of protected and file types, protected
+  types with generics, anonymous types in interface declarations, range
+  record expressions, and array-element mode views.
 - Many parser, semantic and library conformance fixes found with the
-  VHDL conformance suites.
+  VHDL conformance suites, plus `force`/`release` on integer signals.
 - `-e lib.unit` accepts a library qualified name.
 
 ## Lint
@@ -112,7 +137,7 @@ details of each option.  Known limits are in [TODO.md](TODO.md).
   warnings tagged with the rule, such as `[lint:width]`.  Nothing is
   checked without the option.
 - Rules: `unused`, `undriven`, `latch`, `width` (Verilog), `sensitivity`
-  (VHDL), and the Verilog rules `implicit-net`, `blocking`,
+  (VHDL), `partial`, and the Verilog rules `implicit-net`, `blocking`,
   `case-default`, `unconnected` and `multidriven`.  `--lint=list` prints
   them.  `--lint=all,-width` selects rules.
 - A comment `// nvc lint_off RULE` (Verilog) or `-- nvc lint_off RULE`
@@ -136,7 +161,8 @@ details of each option.  Known limits are in [TODO.md](TODO.md).
   and the HTML report work on Verilog names, which are compared without
   regard to case.  `// coverage off` and `// coverage on` turn coverage
   off and on for the lines between them.
-- Not covered yet: code in classes and packages.
+- Not covered yet: code coverage for statements and branches inside
+  classes and packages (`covergroup` functional coverage works everywhere).
 
 ## Netlist, scan and tool interfaces
 
@@ -149,8 +175,9 @@ details of each option.  Known limits are in [TODO.md](TODO.md).
   and signal attributes (`async_reg`, `keep`, `cdc_*`).
 - `--scan` prints, as one line of JSON per source file, the design units
   the file provides and requires, without needing any library.
-  `--symbols` adds declarations and references.  Both are meant for
-  editors and language servers.
+  `--symbols` adds declarations and references, `--fsm` extracts
+  enumeration state machines, and `--recover` enables error recovery for
+  partial results.  All are meant for editors and language servers.
 
 ## Debugging and waveforms
 
@@ -161,21 +188,50 @@ details of each option.  Known limits are in [TODO.md](TODO.md).
 - `--surfer` starts the Surfer waveform viewer connected to the
   simulation, using the nvc-surfer plugin.
 - `--wave-flush` keeps the FST file written by `--wave` readable while
-  the simulation runs.
+  the simulation runs.  FST value-change blocks are compressed on a writer
+  thread and island signals are read directly.
 
 ## Simulation speed
 
-- RTL islands: clocked and combinational processes of RTL code (VHDL and
-  SystemVerilog) are fused into compiled functions per instance that keep
-  the delta cycles of every value change.  `--rtl-islands=off` when
-  elaborating turns them off; the output is the same either way.
+- Fast SystemVerilog engine (`--sv-engine=auto`, default): for each
+  top-level SystemVerilog subtree, elaboration chooses either the fast
+  engine (compiled chunks over flat state, skipping unchanged flip-flops,
+  for large synthesisable designs) or RTL islands, and stores the choice
+  with the elaborated design.  `--sv-engine=fast` and
+  `--sv-engine=islands` (or `NVC_SV_ENGINE`) force one of them.
+  Waveforms, VPI/VHPI plugins, DPI, `force`/`release` and the debugger
+  work with both.  `--stats` and `NVC_SVSIM_STATS` print engine
+  statistics.
+- Reduced signal visibility (`--access=auto`, default): signals that no
+  process, VPI/DPI call, waveform or debugger request needs are not kept
+  as separate kernel signals.  `--access=full` (or `NVC_ACCESS=full`)
+  keeps every signal observable; `--load`, `--debug-stmts` and Tcl imply
+  it.  `--access-file` reads visibility globs and `--access-report` lists
+  each signal's visibility.
+- RTL islands (`--rtl-islands=hier`, default): clocked and combinational
+  processes of RTL code (VHDL and SystemVerilog) are fused into compiled
+  functions per instance, with shared clock-copy leaders, huge-page arenas
+  and post-reset kernel memory release (`NVC_ISLAND_MEM_RELEASE=0`
+  disables it).  VHDL keeps exact delta-cycle semantics; SystemVerilog
+  islands follow IEEE 1800 per time step.  `--rtl-islands=off` disables
+  islands as the reference mode, `--dump-islands` prints the partition
+  summary, and `--no-island-fast` (`NVC_ISLAND_FAST=0`) disables fast
+  island dispatch.
 - Speculative two-state islands, on by default: an island whose values
   are all `'0'`/`'1'` (0/1) switches to a packed two-state variant and
   goes back to the four-state code as soon as another value appears, with
   the same results.  `--no-island-spec` (elaboration or run) or
   `NVC_ISLAND_SPEC=0` turns them off.
+- Opt-in two-state mode (`--2state=off|islands|all`, `NVC_2STATE`) and
+  multi-threaded simulation (`--threads=N|auto`, `NVC_THREADS`).
+- Persistent relocatable AOT LLVM JIT cache (`--jit-cache={on,off,clear}`,
+  `--no-jit-cache`, `--jit-cache-dir`, `NVC_JIT_CACHE_DIR`,
+  `NVC_JIT_CACHE_LIMIT_MB`, `NVC_JIT_WORKERS`) with MIR-based cache keys
+  and hot-function persistence across runs, plus parallel lowering at
+  elaboration with persisted lowered MIR (`NVC_LOWER_THREADS`,
+  `NVC_ELAB_MIR`).
 - Output of the processes of a delta cycle is written in a stable order
-  (`--report-order`).
+  by default (`--report-order=stable|immediate`, `NVC_REPORT_ORDER`).
 
 ## Windows
 
@@ -213,8 +269,10 @@ nvc-sv builds and runs on Windows x64 with MSYS2.
 - Variable capture by `fork ... join_none` is a heuristic, not the
   lifetime model of IEEE 1800-2017.
 - `rand_mode()` works only on the first 64 `rand` properties of a class.
-- A `bind` directive does not see names that the target module gets
-  through a wildcard package import.
-- Some constraints on variables wider than 64 bits can fail.
+- With `--access=auto` (the default), a signal that nothing in the design
+  reads or writes may be optimised away and unavailable to VPI/VHPI or
+  Tcl; use `--access=full` when full run-time visibility is needed.
+- SystemVerilog RTL islands follow IEEE 1800 per time step rather than
+  per delta cycle; `--rtl-islands=off` is the exact reference mode.
 - SystemVerilog support is large but still evolving.  Report what you
   find with a small example.

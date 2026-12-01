@@ -12,7 +12,7 @@ expect conflicts only in these places.
   them.  The three `AX_DEFINE_DIR` lines for `LIBDIR`, `LIBEXECDIR` and
   `DATADIR` end in `nvc-sv`.
 - `configure.ac`, the `AC_DEFINE([NVC_SV_VERSION], ...)` line just after
-  `AC_PREREQ`: the toolchain version, 0.16.0 now.  This is the one literal
+  `AC_PREREQ`: the toolchain version, 0.22.0 now.  This is the one literal
   to change for a release; the IDE and the packaging read the same number
   and must agree (`nvc-sv --version` is what they check).
 - `src/Makemodule.am`: the program is `bin/nvc-sv`, so the variables are

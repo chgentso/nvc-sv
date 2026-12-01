@@ -16,7 +16,19 @@
 - Reports are printed in a stable order within a delta cycle by default (`--report-order=immediate` restores the old order).
 - SystemVerilog islands now follow the scheduling semantics of IEEE 1800 per time step: values at the end of each time step, report text and time, and the processes that run are the same as with `--rtl-islands=off`, but the delta-cycle numbers printed in SystemVerilog reports and the order of lines within one time step where the standard leaves it open may differ, and zero-width glitches may not be seen. VHDL keeps exact delta-cycle semantics. `--rtl-islands=off` remains the reference mode.
 - SystemVerilog fixes: signedness of `?:` from its context; `x && {...}` is `x`; unary minus of a value with unknown bits is all `x`; reduction and `!` results widen to the context of a shift; `?:` with a packed-struct operand; second memory index in an implicit sensitivity list; partly out-of-range indexed part-select writes; a 2-state variable gets a time-0 event only when its value is not 0 (IEEE 1800 4.3, 9.4.2); unsized literals inside a packed concatenation are an error (11.4.12); hierarchical reads of island memories from other processes; fused `always @*`/`always @(...)` blocks wait for their first event.
+- SystemVerilog additions: `extern module`, port expressions in non-ANSI headers, `cmos`/`rcmos` switches, UDP instance delays, remaining `specify` items, `$readmemh`/`$readmemb` into associative arrays, data types in `$bits` and array queries, selects of function call results, `let` in the compilation unit, user-defined nettypes on ports, virtual interfaces compared with interface instances, `process::status()` names, strings from values wider than 64 bits, and clean "not supported" diagnostics for real operands in constraints and `wreal` nets.
 - Testing: `test/fuzz` (hdlfuzz) is a differential fuzzer for VHDL and SystemVerilog designs that compares island modes with `--rtl-islands=off` and, optionally, GHDL, Icarus and Verilator; late-observer VPI/VHPI probes check that values read, forced or watched mid-run match the reference.
+
+## nvc-sv 0.20.1
+- Speed: per-thread lockless bump slabs (`mspace`) for small heap allocations (< 512 B), with safe multi-threaded GC pinning and a free-list hint cursor.
+- Speed: `wait until` statements keep their sensitivity triggers armed across non-matching wakeups instead of clearing and re-arming on every edge.
+
+## nvc-sv 0.20.0
+- Library format changed: reinstall libraries compiled with an earlier version (OSVVM, VUnit, UVVM, vendor libraries).
+- Compiled RTL islands are on by default (`--rtl-islands=hier`) for both VHDL and SystemVerilog, fusing combinational DAGs and clocked processes into compiled state functions with hierarchical super-islands, shared clock domains, direct island-to-island wires and full VPI/VHPI/waveform/`force`/`release` interoperability. `--rtl-islands=off` falls back to per-process scheduling.
+- Opt-in acceleration modes: `--2state=off|islands|all` (`NVC_2STATE`) for two-state SystemVerilog simulation, and `--threads=N|auto` (`NVC_THREADS`) for multi-threaded island and read-only SVA evaluation.
+- Speed: persistent relocatable AOT LLVM object cache (`--jit-cache`, `--jit-cache-dir`) with parallel cold LLVM compilation, SWAR/SSE4.1/AVX2 fast paths for IEEE `std_logic_1164`/`numeric_std` intrinsics, O(1) event-driven end-of-cycle polling, TLAB allocation for wide vector temporaries and adaptive soft-GC pacing.
+- SystemVerilog and VHDL fixes: deferred type-parameter resolution and `$bits` folding, `fork..join_none` heap capture across nested forks, implicit sensitivity list fixes, fatal diagnostic for external names traversing unbound components, and preserved `'last_value` across same-delta deposits.
 
 ## nvc-sv 0.19.0
 - Library format changed: reinstall libraries compiled with an earlier version (OSVVM, VUnit, UVVM, vendor libraries).
@@ -32,7 +44,7 @@
 - VHDL-2019 and VHDL-2008: range record expressions in ranges, variable ports of composite types with protected subelements, discrete object attributes, array element mode views in drivers and port mapping, predefined attribute generic function actuals, array/slice/record disconnection specifications, open array constraints on access subtypes, loop and sequential block labels in `'PATH_NAME` and `'INSTANCE_NAME`, block configurations for default-bound components, file `seek`/`size`/`position`/`truncate` scaled by element size, and `std.textio` real write/read round-trip precision.
 
 ## nvc-sv 0.17.1
-- `nvc --scan` records virtual interfaces used in parameterised classes, so the files defining them are part of the build.
+- `nvc-sv --scan` records virtual interfaces used in parameterised classes, so the files defining them are part of the build.
 
 ## nvc-sv 0.17.0
 - `std.textio` `read` of an integer or time value out of range (for example `2147483648`) returns `good = false` (or the usual read error when there is no `good`) instead of stopping the simulation with an overflow.

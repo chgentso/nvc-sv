@@ -4,19 +4,32 @@ nvc-sv is a fork of the [NVC](https://github.com/nickg/nvc) VHDL compiler
 and simulator that adds SystemVerilog support, including enough of the
 language and its libraries to run UVM test benches, next to the VHDL
 simulator.  It is based on nvc 1.24-devel; the version of the toolchain
-is 0.16.0 (the first line of `nvc-sv --version` starts with
-`nvc-sv 0.16.0 (based on nvc 1.24-devel)`).
+is 0.22.0 (the first line of `nvc-sv --version` starts with
+`nvc-sv 0.22.0 (based on nvc 1.24-devel)`).
 
 What nvc-sv adds over nvc:
 
-- SystemVerilog, including classes, interfaces, constrained random and
-  assertions, and UVM 1.2 (a precompiled library is bundled).
-- Mixed VHDL and Verilog designs, with one hierarchy.
-- DPI-C, an extended VPI and several VHPI/VPI plugins.
-- SVA and PSL, code coverage for Verilog and mixed designs, lint, a
-  schematic netlist writer (Yosys JSON), `--scan` and `--symbols` for
-  editors, and hooks for debuggers and the Surfer waveform viewer.
-- A Windows x64 port (MSYS2).
+- SystemVerilog, including classes, interfaces, functional coverage
+  (`covergroup`), constrained random (with an exact uniform BDD/SAT
+  solver) and assertions, and UVM 1.2 (a precompiled library is bundled,
+  with UVM's DPI routines built in).
+- Mixed VHDL and Verilog designs, with one hierarchy and VHDL external
+  names into SystemVerilog.
+- Simulation speed-ups: compiled RTL islands (with speculative two-state
+  islands on by default), a fast SystemVerilog engine (`--sv-engine=auto`),
+  reduced signal visibility (`--access=auto`), opt-in two-state mode
+  (`--2state`) and multi-threading (`--threads`), parallel elaboration
+  lowering with persisted MIR, and a persistent AOT LLVM JIT cache.
+- DPI-C (including packed vectors of arbitrary width and arrays), an
+  extended VPI and several VHPI/VPI plugins.
+- SVA and PSL, VHDL-2019 additions (nested packages, generic protected
+  types, composite protected/file types, anonymous interface types),
+  code coverage for Verilog and mixed designs, lint, a schematic netlist
+  writer (Yosys JSON with `--evidence` for clock-domain analysis),
+  `--scan` (`--symbols`, `--fsm`, `--recover`) for editors, and hooks
+  for debuggers and the Surfer waveform viewer.
+- A Windows x64 port (MSYS2) and a container image
+  (`ghcr.io/chgentso/nvc-sv`).
 
 The full list is in [FORK.md](FORK.md).  Known limits are in
 [TODO.md](TODO.md) and the changes of each version in [NEWS.md](NEWS.md).
@@ -33,7 +46,7 @@ Naming, environment and folders:
 - Every environment variable `NVC_<NAME>` may also be given as
   `NVC_SV_<NAME>`, which takes precedence.
 - When the program is started through a link called `nvc`, `--version`
-  prints the upstream format (`nvc 1.24-devel (nvc-sv 0.16.0)`) so that
+  prints the upstream format (`nvc 1.24-devel (nvc-sv 0.22.0)`) so that
   tools that parse it, such as VUnit and cocotb, keep working.  The build
   tree contains such a link, `bin/nvc`.
 
