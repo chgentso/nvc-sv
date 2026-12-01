@@ -25,6 +25,7 @@
 #include "lib.h"
 #include "object.h"
 #include "option.h"
+#include "thread.h"
 #include "tree.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-util.h"
@@ -96,6 +97,36 @@ static ident_t       *scan_refs = NULL;
 static unsigned       scan_nrefs = 0, scan_maxrefs = 0;
 static lib_list_t    *loaded = NULL;
 static search_path_t *search_paths = NULL;
+static nvc_lock_t     lib_mtx = 0;
+static int            lib_lock_owner = -1;
+static unsigned       lib_lock_depth = 0;
+
+static void lib_lock_enter(void)
+{
+   const int tid = thread_attached() ? thread_id() : -2;
+   if (atomic_load(&lib_lock_owner) == tid) {
+      lib_lock_depth++;
+      return;
+   }
+   nvc_lock(&lib_mtx);
+   atomic_store(&lib_lock_owner, tid);
+   lib_lock_depth = 1;
+}
+
+static void lib_lock_exit(int *dummy)
+{
+   (void)dummy;
+   assert(lib_lock_depth > 0);
+   if (--lib_lock_depth == 0) {
+      atomic_store(&lib_lock_owner, -1);
+      nvc_unlock(&lib_mtx);
+   }
+}
+
+#define SCOPED_LIB_LOCK()                                                   \
+   int UNIQUE(__lib_locked) __attribute__((cleanup(lib_lock_exit), unused)) \
+      = 0;                                                                  \
+   lib_lock_enter()
 
 static text_buf_t *lib_file_path(lib_t lib, const char *name);
 static void lib_encode_file_name(ident_t id, text_buf_t *tb);
@@ -718,9 +749,11 @@ static void lib_default_search_paths(void)
       if (libpath_env) {
          env_copy = strdup(libpath_env);
 
-         // strtok skips empty entries but returns NULL for an empty string
-         for (char *path_tok = strtok(env_copy, PATH_SEP); path_tok != NULL;
-              path_tok = strtok(NULL, PATH_SEP))
+         char *save = NULL;
+         // strtok_r skips empty entries but returns NULL for an empty string
+         for (char *path_tok = strtok_r(env_copy, PATH_SEP, &save);
+              path_tok != NULL;
+              path_tok = strtok_r(NULL, PATH_SEP, &save))
             push_path(path_tok);
       }
    }
@@ -779,6 +812,8 @@ static bool lib_scan_is_installed(ident_t name_i)
 
 lib_t lib_find(ident_t name_i)
 {
+   SCOPED_LIB_LOCK();
+
    lib_t lib = lib_loaded(name_i);
    if (lib != NULL)
       return lib;
@@ -861,6 +896,8 @@ object_t *lib_search_generic(ident_t unit, lib_accept_fn_t accept,
 {
    // Find a design unit accepted by the callback in any library which is
    // already loaded or can be found on the library search path
+
+   SCOPED_LIB_LOCK();
 
    object_t *obj = lib_search_loaded(unit, accept, where);
    if (obj != NULL)
@@ -1217,6 +1254,8 @@ static void lib_ensure_writable(lib_t lib)
 
 object_t *lib_get_generic(lib_t lib, ident_t ident, const unit_meta_t **meta)
 {
+   SCOPED_LIB_LOCK();
+
    lib_unit_t *lu = lib_get_aux(lib, ident);
    if (lu == NULL)
       return NULL;
@@ -1243,6 +1282,8 @@ tree_t lib_get(lib_t lib, ident_t ident)
 
 tree_t lib_get_allow_error(lib_t lib, ident_t ident, bool *error)
 {
+   SCOPED_LIB_LOCK();
+
    lib_unit_t *lu = lib_get_aux(lib, ident);
    if (lu != NULL) {
       *error = lu->error;
@@ -1288,6 +1329,8 @@ tree_t lib_get_qualified(ident_t qual)
 
 timestamp_t lib_get_mtime(lib_t lib, ident_t ident)
 {
+   SCOPED_LIB_LOCK();
+
    lib_unit_t *lu = ghash_get(lib->lookup, ident);
    if (lu != NULL)
       return lu->mtime;
@@ -1303,6 +1346,8 @@ timestamp_t lib_get_mtime(lib_t lib, ident_t ident)
 
 bool lib_had_errors(lib_t lib, ident_t ident)
 {
+   SCOPED_LIB_LOCK();
+
    lib_unit_t *lu = lib_get_aux(lib, ident);
    if (lu != NULL)
       return lu->error;

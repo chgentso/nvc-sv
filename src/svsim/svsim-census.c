@@ -18,6 +18,7 @@
 #include "util.h"
 #include "hash.h"
 #include "svsim/svsim-census.h"
+#include "thread.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -33,18 +34,21 @@ typedef struct {
    uint32_t *nodes;
 } census_body_t;
 
-static shash_t *census_bodies = NULL;
+static shash_t    *census_bodies = NULL;
+static nvc_lock_t  census_lock = 0;
 
 int svsim_census_level(void)
 {
    static int level = -1;
-   if (level < 0) {
+   int v = relaxed_load(&level);
+   if (unlikely(v < 0)) {
       const char *env = getenv("NVC_SVSIM_CENSUS");
-      level = (env == NULL || *env == '\0') ? 0 : atoi(env);
-      if (level < 0)
-         level = 0;
+      v = (env == NULL || *env == '\0') ? 0 : atoi(env);
+      if (v < 0)
+         v = 0;
+      atomic_store(&level, v);
    }
-   return level;
+   return v;
 }
 
 void svsim_census_add_body(const char *name, uint32_t ncones,
@@ -53,6 +57,8 @@ void svsim_census_add_body(const char *name, uint32_t ncones,
 {
    if (svsim_census_level() == 0)
       return;
+
+   SCOPED_LOCK(census_lock);
 
    if (census_bodies == NULL)
       census_bodies = shash_new(256);
@@ -76,6 +82,7 @@ void svsim_census_add_body(const char *name, uint32_t ncones,
 const uint32_t *svsim_census_body_nodes(const char *name, uint32_t ncones,
                                         uint32_t *nprocs, uint32_t *nejected)
 {
+   SCOPED_LOCK(census_lock);
    const census_body_t *b =
       census_bodies != NULL ? shash_get(census_bodies, name) : NULL;
    if (b == NULL || b->ncones != ncones)

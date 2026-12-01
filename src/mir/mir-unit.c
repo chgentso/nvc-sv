@@ -179,6 +179,24 @@ ident_t mir_get_shape_parent(mir_shape_t *shape)
    return shape->parent ? shape->parent->name : NULL;
 }
 
+void mir_unit_set_deferred_parent(mir_unit_t *mu, ident_t parent)
+{
+   mu->deferred_parent = parent;
+}
+
+ident_t mir_unit_deferred_parent(mir_unit_t *mu)
+{
+   return mu->deferred_parent;
+}
+
+void mir_unit_set_parent(mir_unit_t *mu, mir_shape_t *parent)
+{
+   mu->parent = parent;
+   mu->deferred_parent = NULL;
+   if (mu->shape != NULL)
+      mu->shape->parent = parent;
+}
+
 mir_value_t mir_search_object(mir_unit_t *mu, const void *obj, int *hops)
 {
    *hops = 0;
@@ -436,15 +454,28 @@ mir_shape_t *mir_get_shape(mir_context_t *mc, ident_t name)
       {
          deferred_unit_t *du = untag_pointer(ptr, deferred_unit_t);
          mir_unit_t *mu = mir_lazy_build(mc, du);
-         return (mu->shape = mir_build_shape(mu));
+         SCOPED_LOCK(mc->shape_mtx);
+         mir_shape_t *sh = load_acquire(&mu->shape);
+         if (sh == NULL) {
+            sh = mir_build_shape(mu);
+            store_release(&mu->shape, sh);
+         }
+         return sh;
       }
    case UNIT_GENERATED:
       {
          mir_unit_t *mu = untag_pointer(ptr, mir_unit_t);
-         if (mu->shape != NULL)
-            return mu->shape;
+         mir_shape_t *sh = load_acquire(&mu->shape);
+         if (sh != NULL)
+            return sh;
 
-         return (mu->shape = mir_build_shape(mu));
+         SCOPED_LOCK(mc->shape_mtx);
+         sh = load_acquire(&mu->shape);
+         if (sh == NULL) {
+            sh = mir_build_shape(mu);
+            store_release(&mu->shape, sh);
+         }
+         return sh;
       }
    case UNIT_FREED:
       return untag_pointer(ptr, mir_shape_t);
@@ -456,7 +487,8 @@ mir_shape_t *mir_get_shape(mir_context_t *mc, ident_t name)
 void mir_defer(mir_context_t *mc, ident_t name, ident_t parent,
                mir_unit_kind_t kind, mir_lower_fn_t fn, object_t *object)
 {
-#ifdef DEBUG
+   SCOPED_LOCK(mc->defer_mtx);
+
    void *ptr = chash_get(mc->map, name);
    if (ptr != NULL) {
       switch (pointer_tag(ptr)) {
@@ -480,6 +512,7 @@ void mir_defer(mir_context_t *mc, ident_t name, ident_t parent,
       case UNIT_FREED:
          {
             mir_shape_t *s = untag_pointer(ptr, mir_shape_t);
+            (void)s;
             assert(s->kind == kind);
          }
          return;
@@ -487,7 +520,6 @@ void mir_defer(mir_context_t *mc, ident_t name, ident_t parent,
          should_not_reach_here();
       }
    }
-#endif
 
    deferred_unit_t *du = mir_global_malloc(mc, sizeof(deferred_unit_t), 0, 0);
    du->name   = name;

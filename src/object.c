@@ -56,7 +56,6 @@ typedef struct _object_arena {
    obj_src_t       source;
    vhdl_standard_t std;
    uint32_t        checksum;
-   generation_t    copygen;
    bool            frozen;
    bool            obsolete;
 } object_arena_t;
@@ -104,11 +103,32 @@ static const char *item_text_map[] = {
    "???",        "I_LEFT",       "I_RIGHT",    "I_NUMBER",     "I_MESSAGE",
 };
 
+#define ARENA_PAGE_BITS 8
+#define ARENA_PAGE_SIZE (1u << ARENA_PAGE_BITS)
+#define ARENA_PAGE_MASK (ARENA_PAGE_SIZE - 1u)
+#define ARENA_NUM_PAGES (1u << (16 - ARENA_PAGE_BITS))
+
+typedef struct {
+   mark_mask_t *bits;
+   size_t       sz;
+   size_t       low;
+   size_t       high;
+   generation_t generation;
+} tls_mark_entry_t;
+
+typedef struct {
+   tls_mark_entry_t **pages;
+} tls_mark_state_t;
+
 static object_class_t *classes[4];
 static uint32_t        format_digest;
 static generation_t    next_generation = 1;
-static arena_array_t   all_arenas;
-static object_arena_t *global_arena = NULL;
+static object_arena_t **arena_pages[ARENA_NUM_PAGES];
+static unsigned        arena_high = 0;
+static nvc_lock_t      arena_lock = 0;
+static A(arena_key_t)  arena_free_keys = AINIT;
+static __thread object_arena_t *global_arena = NULL;
+static __thread tls_mark_state_t *tls_marks = NULL;
 static chash_t        *arena_lookup;
 
 static inline bool object_in_arena_p(object_arena_t *arena, object_t *object)
@@ -116,11 +136,19 @@ static inline bool object_in_arena_p(object_arena_t *arena, object_t *object)
    return (void *)object >= arena->base && (void *)object < arena->limit;
 }
 
+static inline object_arena_t *arena_slot_get(unsigned key)
+{
+   assert(key < ARENA_NUM_PAGES * ARENA_PAGE_SIZE);
+   object_arena_t **page = load_acquire(&arena_pages[key >> ARENA_PAGE_BITS]);
+   return page != NULL ? load_acquire(&page[key & ARENA_PAGE_MASK]) : NULL;
+}
+
 static inline object_arena_t *__object_arena(object_t *object)
 {
-   assert(object->arena < all_arenas.count);
    assert(object->arena != 0);
-   return all_arenas.items[object->arena];
+   object_arena_t *arena = arena_slot_get(object->arena);
+   assert(arena != NULL);
+   return arena;
 }
 
 static ident_t object_arena_name(object_arena_t *arena)
@@ -134,16 +162,53 @@ static ident_t object_arena_name(object_arena_t *arena)
    return ident_new("???");
 }
 
-static inline void zero_mark_bits(object_arena_t *arena, unsigned first,
-                                  size_t count)
+static inline void zero_mark_words(mark_mask_t *bits, size_t sz,
+                                   size_t low, size_t high,
+                                   unsigned first, size_t count)
 {
-   assert(first + count <= arena->mark_sz);
-   assert(first > arena->mark_high || first + count <= arena->mark_low);
+   assert(first + count <= sz);
+   assert(first > high || first + count <= low);
 
    if (count == 1)
-      arena->mark_bits[first] = 0;
+      bits[first] = 0;
    else
-      memset(arena->mark_bits + first, '\0', count * sizeof(uint64_t));
+      memset(bits + first, '\0', count * sizeof(uint64_t));
+}
+
+static tls_mark_entry_t *tls_mark_for_arena(object_arena_t *arena)
+{
+   if (unlikely(tls_marks == NULL)) {
+      tls_marks = xcalloc(sizeof(tls_mark_state_t));
+      tls_marks->pages = xcalloc_array(ARENA_NUM_PAGES,
+                                       sizeof(tls_mark_entry_t *));
+   }
+
+   const unsigned pg = arena->key >> ARENA_PAGE_BITS;
+   const unsigned idx = arena->key & ARENA_PAGE_MASK;
+   if (unlikely(tls_marks->pages[pg] == NULL))
+      tls_marks->pages[pg] = xcalloc_array(ARENA_PAGE_SIZE,
+                                           sizeof(tls_mark_entry_t));
+
+   return &(tls_marks->pages[pg][idx]);
+}
+
+void object_thread_cleanup(void)
+{
+   if (tls_marks == NULL)
+      return;
+
+   for (unsigned pg = 0; pg < ARENA_NUM_PAGES; pg++) {
+      tls_mark_entry_t *entries = tls_marks->pages[pg];
+      if (entries == NULL)
+         continue;
+      for (unsigned idx = 0; idx < ARENA_PAGE_SIZE; idx++)
+         free(entries[idx].bits);
+      free(entries);
+   }
+
+   free(tls_marks->pages);
+   free(tls_marks);
+   tls_marks = NULL;
 }
 
 static bool object_marked_p(object_t *object, generation_t generation)
@@ -153,34 +218,57 @@ static bool object_marked_p(object_t *object, generation_t generation)
    const uintptr_t bit = ((void *)object - arena->base) >> OBJECT_ALIGN_BITS;
    const uintptr_t word = bit / 64;
 
-   if (unlikely(arena->mark_bits == NULL)) {
-      const size_t nbits = (arena->limit - arena->base) / OBJECT_ALIGN;
-      arena->mark_sz = ALIGN_UP(nbits, 64) / 8;
-      arena->mark_bits = xmalloc(arena->mark_sz);
-      arena->mark_bits[word] = 0;
-      arena->mark_low = arena->mark_high = word;
-      arena->generation = generation;
+   mark_mask_t **pbits;
+   size_t *psz, *plow, *phigh;
+   generation_t *pgen;
+
+   if (likely(!arena->frozen && arena == global_arena)) {
+      pbits = &arena->mark_bits;
+      psz   = &arena->mark_sz;
+      plow  = &arena->mark_low;
+      phigh = &arena->mark_high;
+      pgen  = &arena->generation;
    }
-   else if (arena->generation != generation) {
-      arena->mark_bits[word] = 0;
-      arena->mark_low = arena->mark_high = word;
-      arena->generation = generation;
+   else {
+      // Frozen shared arenas may be visited concurrently so mark in TLS
+      tls_mark_entry_t *e = tls_mark_for_arena(arena);
+      pbits = &e->bits;
+      psz   = &e->sz;
+      plow  = &e->low;
+      phigh = &e->high;
+      pgen  = &e->generation;
+   }
+
+   const size_t nbits = (arena->limit - arena->base) / OBJECT_ALIGN;
+   const size_t want_sz = ALIGN_UP(nbits, 64) / 8;
+
+   if (unlikely(*pbits == NULL || *psz < want_sz)) {
+      *pbits = xrealloc(*pbits, want_sz);
+      *psz = want_sz;
+      (*pbits)[word] = 0;
+      *plow = *phigh = word;
+      *pgen = generation;
+   }
+   else if (*pgen != generation) {
+      (*pbits)[word] = 0;
+      *plow = *phigh = word;
+      *pgen = generation;
    }
 
    // Lazy zeroing of mark bits helps performance with large arenas
-   if (word < arena->mark_low) {
-      zero_mark_bits(arena, word, arena->mark_low - word);
-      arena->mark_low = word;
+   if (word < *plow) {
+      zero_mark_words(*pbits, *psz, *plow, *phigh, word, *plow - word);
+      *plow = word;
    }
-   else if (word > arena->mark_high) {
-      zero_mark_bits(arena, arena->mark_high + 1, word - arena->mark_high);
-      arena->mark_high = word;
+   else if (word > *phigh) {
+      zero_mark_words(*pbits, *psz, *plow, *phigh, *phigh + 1, word - *phigh);
+      *phigh = word;
    }
 
    const uint64_t mask = UINT64_C(1) << (bit & 63);
 
-   const bool marked = !!(arena->mark_bits[word] & mask);
-   arena->mark_bits[word] |= mask;
+   const bool marked = !!((*pbits)[word] & mask);
+   (*pbits)[word] |= mask;
 
    return marked;
 }
@@ -444,9 +532,10 @@ static void check_frozen_object_fault(int sig, void *addr,
       return;
 #endif
 
-   for (unsigned i = 1; i < all_arenas.count; i++) {
-      object_arena_t *arena = AGET(all_arenas, i);
-      if (!arena->frozen)
+   const unsigned limit = load_acquire(&arena_high);
+   for (unsigned i = 1; i < limit; i++) {
+      object_arena_t *arena = arena_slot_get(i);
+      if (arena == NULL || !arena->frozen)
          continue;
       else if (addr < arena->base)
          continue;
@@ -948,10 +1037,11 @@ static object_t *object_read_ref(fbuf_t *f, const arena_key_t *key_map)
    if (unlikely(mapped == 0))
       fatal_trace("%s missing dependency with key %d", fbuf_file_name(f), key);
 
-   assert(mapped < all_arenas.count);
+   assert(mapped < load_acquire(&arena_high));
    assert(mapped > 0);
 
-   object_arena_t *arena = all_arenas.items[mapped];
+   object_arena_t *arena = arena_slot_get(mapped);
+   assert(arena != NULL);
    assert(!arena->frozen || offset < arena->alloc - arena->base);
 
    return (object_t *)((char *)arena->base + offset);
@@ -973,7 +1063,7 @@ object_t *object_read(fbuf_t *f, object_load_fn_t loader_fn,
 
    // If this is the first design unit we've loaded then allow it to set
    // the default standard
-   if (all_arenas.count == 0)
+   if (load_acquire(&arena_high) == 0)
       set_default_standard(std);
 
    if (std > standard())
@@ -1005,9 +1095,13 @@ object_t *object_read(fbuf_t *f, object_load_fn_t loader_fn,
       ident_t dep = ident_read(ident_ctx);
 
       object_arena_t *a = NULL;
-      for (unsigned j = 1; a == NULL && j < all_arenas.count; j++) {
-         if (dep == object_arena_name(all_arenas.items[j]))
-            a = all_arenas.items[j];
+      {
+         SCOPED_LOCK(arena_lock);
+         for (unsigned j = 1; a == NULL && j < arena_high; j++) {
+            object_arena_t *cand = arena_slot_get(j);
+            if (cand != NULL && dep == object_arena_name(cand))
+               a = cand;
+         }
       }
 
       if (a == NULL) {
@@ -1099,7 +1193,34 @@ object_t *object_read(fbuf_t *f, object_load_fn_t loader_fn,
 
 unsigned object_next_generation(void)
 {
-   return next_generation++;
+   generation_t gen = atomic_fetch_add(&next_generation, 1);
+   if (unlikely(gen == 0))
+      gen = atomic_fetch_add(&next_generation, 1);
+   return gen;
+}
+
+static inline void copy_ctx_add_arena(object_copy_ctx_t *ctx, arena_key_t key)
+{
+   if (ctx->copy_arena0 == 0 || ctx->copy_arena0 == key) {
+      ctx->copy_arena0 = key;
+      return;
+   }
+
+   if (ctx->copy_arenas == NULL) {
+      ctx->copy_arenas = hset_new(8);
+      hset_insert(ctx->copy_arenas, (void *)(uintptr_t)ctx->copy_arena0);
+   }
+
+   hset_insert(ctx->copy_arenas, (void *)(uintptr_t)key);
+}
+
+static inline bool copy_ctx_has_arena(const object_copy_ctx_t *ctx,
+                                      arena_key_t key)
+{
+   if (likely(ctx->copy_arenas == NULL))
+      return ctx->copy_arena0 == key;
+
+   return hset_contains(ctx->copy_arenas, (void *)(uintptr_t)key);
 }
 
 static bool object_copy_mark(object_t *object, object_copy_ctx_t *ctx)
@@ -1107,8 +1228,7 @@ static bool object_copy_mark(object_t *object, object_copy_ctx_t *ctx)
    if (object == NULL)
       return false;
 
-   object_arena_t *arena = __object_arena(object);
-   if (arena->copygen != ctx->generation)
+   if (!copy_ctx_has_arena(ctx, object->arena))
       return false;
 
    bool marked = false;
@@ -1157,9 +1277,7 @@ static bool object_copy_mark(object_t *object, object_copy_ctx_t *ctx)
 
 void object_copy_mark_root(object_t *object, object_copy_ctx_t *ctx)
 {
-   object_arena_t *arena = __object_arena(object);
-
-   arena->copygen = ctx->generation;
+   copy_ctx_add_arena(ctx, object->arena);
 
    if (!object_marked_p(object, ctx->generation))
       hash_put(ctx->copy_map, object, object);
@@ -1177,9 +1295,11 @@ static object_t *object_copy_map(object_t *object, object_copy_ctx_t *ctx)
 void object_copy_begin(object_copy_ctx_t *ctx)
 {
    ctx->copy_map = hash_new(1024);
+   ctx->copy_arena0 = 0;
+   ctx->copy_arenas = NULL;
 
    for (int i = 0; i < ctx->nroots; i++)
-      __object_arena(ctx->roots[i])->copygen = ctx->generation;
+      copy_ctx_add_arena(ctx, ctx->roots[i]->arena);
 }
 
 void object_copy_finish(object_copy_ctx_t *ctx)
@@ -1257,6 +1377,10 @@ void object_copy_finish(object_copy_ctx_t *ctx)
          ctx->roots[i] = copy;
    }
 
+   if (ctx->copy_arenas != NULL) {
+      hset_free(ctx->copy_arenas);
+      ctx->copy_arenas = NULL;
+   }
    hash_free(ctx->copy_map);
 }
 
@@ -1269,9 +1393,6 @@ static object_arena_t *object_arena_alloc(size_t size, size_t reserve,
                                           unsigned std)
 {
    object_one_time_init();
-
-   if (all_arenas.count == 0)
-      APUSH(all_arenas, NULL);   // Dummy null arena
 
    object_arena_t *arena = xcalloc(sizeof(object_arena_t));
 
@@ -1292,14 +1413,36 @@ static object_arena_t *object_arena_alloc(size_t size, size_t reserve,
    arena->alloc   = arena->base;
    arena->limit   = (char *)arena->base + size;
    arena->reserve = (char *)arena->base + reserve;
-   arena->key    = all_arenas.count;
-   arena->source = OBJ_FRESH;
-   arena->std    = std;
+   arena->source  = OBJ_FRESH;
+   arena->std     = std;
 
-   APUSH(all_arenas, arena);
+   {
+      SCOPED_LOCK(arena_lock);
 
-   if (all_arenas.count == UINT16_MAX - 1)
-      fatal_trace("too many object arenas");
+      if (arena_high == 0) {
+         store_release(&arena_pages[0],
+                       xcalloc_array(ARENA_PAGE_SIZE, sizeof(object_arena_t *)));
+         store_release(&arena_high, 1);   // Dummy null arena at key 0
+      }
+
+      arena_key_t key;
+      if (arena_free_keys.count > 0)
+         key = APOP(arena_free_keys);
+      else {
+         if (arena_high >= UINT16_MAX - 1)
+            fatal_trace("too many object arenas");
+         key = arena_high;
+         store_release(&arena_high, arena_high + 1);
+      }
+
+      const unsigned pg = key >> ARENA_PAGE_BITS;
+      if (arena_pages[pg] == NULL)
+         store_release(&arena_pages[pg],
+                       xcalloc_array(ARENA_PAGE_SIZE, sizeof(object_arena_t *)));
+
+      arena->key = key;
+      store_release(&arena_pages[pg][key & ARENA_PAGE_MASK], arena);
+   }
 
    return arena;
 }
@@ -1318,6 +1461,10 @@ void object_arena_freeze(object_arena_t *arena)
 
    if (arena->source == OBJ_FRESH)
       object_arena_gc(arena);
+
+   free(arena->mark_bits);
+   arena->mark_bits = NULL;
+   arena->mark_sz = arena->mark_low = arena->mark_high = 0;
 
    if (opt_get_verbose(OPT_OBJECT_VERBOSE, NULL))
       debugf("arena %s frozen (%d bytes)", istr(name),
@@ -1383,8 +1530,13 @@ static object_arena_t *arena_by_name(ident_t module)
       return a;
 
 #if defined DEBUG && !defined __SANITIZE_THREAD__
-   for (int i = 1; i < all_arenas.count; i++)
-      assert(module != object_arena_name(all_arenas.items[i]));
+   {
+      SCOPED_LOCK(arena_lock);
+      for (unsigned i = 1; i < arena_high; i++) {
+         object_arena_t *cand = arena_slot_get(i);
+         assert(cand == NULL || module != object_arena_name(cand));
+      }
+   }
 #endif
 
    return NULL;
@@ -1437,9 +1589,7 @@ object_t *object_from_locus(ident_t module, ptrdiff_t offset,
 
 bool discard_global_arena_if_last(void)
 {
-   // Libraries loaded since the arena was made may have arenas after it
-   if (global_arena == NULL || all_arenas.count == 0
-       || all_arenas.items[all_arenas.count - 1] != global_arena)
+   if (global_arena == NULL || global_arena->frozen)
       return false;
 
    discard_global_arena();
@@ -1493,15 +1643,16 @@ void attach_global_arena(object_arena_t *arena)
    global_arena = arena;
 }
 
-void discard_global_arena(void)
+void object_arena_discard(object_arena_t *arena)
 {
-   if (global_arena == NULL)
+   if (arena == NULL)
       return;
 
+   assert(!arena->frozen);
    object_one_time_init();
 
-   for (void *p = global_arena->base; p != global_arena->alloc; ) {
-      assert(p < global_arena->alloc);
+   for (void *p = arena->base; p != arena->alloc; ) {
+      assert(p < arena->alloc);
       object_t *object = p;
 
       gc_free_external(object);
@@ -1512,11 +1663,30 @@ void discard_global_arena(void)
       p = (char *)p + size;
    }
 
-   nvc_munmap(global_arena->base, global_arena->reserve - global_arena->base);
+   free(arena->mark_bits);
+   free(arena->forward);
+   ACLEAR(arena->deps);
 
-   assert(all_arenas.items[all_arenas.count - 1] == global_arena);
-   APOP(all_arenas);
+   nvc_munmap(arena->base, arena->reserve - arena->base);
 
-   free(global_arena);
+   {
+      SCOPED_LOCK(arena_lock);
+      const arena_key_t key = arena->key;
+      assert(arena_slot_get(key) == arena);
+      store_release(&arena_pages[key >> ARENA_PAGE_BITS][key & ARENA_PAGE_MASK],
+                    NULL);
+      APUSH(arena_free_keys, key);
+   }
+
+   free(arena);
+}
+
+void discard_global_arena(void)
+{
+   if (global_arena == NULL)
+      return;
+
+   object_arena_t *arena = global_arena;
    global_arena = NULL;
+   object_arena_discard(arena);
 }

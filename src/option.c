@@ -246,6 +246,23 @@ static int get_jit_workers_env(void)
    return (int)MIN(val, (long)budget);
 }
 
+static int get_lower_threads_env(void)
+{
+   const char *env = getenv("NVC_LOWER_THREADS");
+   if (env == NULL || *env == '\0')
+      return MIN(8, MAX(1, (int)thread_max_workers()));
+
+   char *eptr = NULL;
+   const long val = strtol(env, &eptr, 10);
+   if (eptr == env || *eptr != '\0' || val < 1)
+      fatal("invalid value '%s' for NVC_LOWER_THREADS "
+            "(expected positive integer)", env);
+
+   const int sim_threads = MAX(1, opt_get_int(OPT_SIM_THREADS));
+   const int budget = MAX(1, MAX_THREADS - sim_threads - 4);
+   return (int)MIN(val, (long)budget);
+}
+
 void set_default_options(void)
 {
    opt_set_int(OPT_RT_STATS, 0);
@@ -330,6 +347,7 @@ void set_default_options(void)
    opt_set_int(OPT_JIT_WORKERS, get_jit_workers_env());
    opt_set_int(OPT_REPORT_ORDER, get_report_order_env());
    opt_set_int(OPT_SV_ENGINE, get_sv_engine_env());
+   opt_set_int(OPT_LOWER_THREADS, get_lower_threads_env());
 }
 
 bool opt_black_box_allowed(const char *lib)

@@ -33,6 +33,24 @@ void vlog_trans(vlog_node_t mod, tree_t out);
 void vlog_lower_udp(mir_unit_t *mu, object_t *obj);
 void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b);
 void vlog_set_interconnect_nettype(vlog_node_t decl, vlog_node_t nettype);
+void vlog_note_iface_body(vlog_node_t body);
+void vlog_find_multi_driver_nets_body(mir_context_t *mc, vlog_node_t body);
+
+typedef struct _vlog_inst_lower vlog_inst_lower_t;
+
+vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
+                                               vlog_node_t body,
+                                               ident_t parent,
+                                               ident_t defer_parent,
+                                               tree_t trans,
+                                               cover_data_t *cover,
+                                               cover_obj_t cscope,
+                                               bool find_drivers,
+                                               bool defer_shared);
+bool vlog_lower_instance_needs_shared_resolve(const vlog_inst_lower_t *st);
+void vlog_lower_instance_resolve_shared(vlog_inst_lower_t *st);
+void vlog_lower_instance_emit(vlog_inst_lower_t *st);
+void vlog_lower_instance_finish(vlog_inst_lower_t *st, ident_t parent_cloned);
 void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
                          tree_t trans, cover_data_t *cover, cover_obj_t cscope);
 struct _vlog_island;

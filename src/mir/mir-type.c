@@ -383,6 +383,7 @@ static void mir_grow_table(mir_context_t *mc, type_tab_t *cur)
       async_free(cur);
    }
    else {
+      free(newtab->hashtab);
       free(newtab);
       mir_wait_for_resize(mc);
    }
@@ -396,7 +397,7 @@ static mir_type_t mir_try_build_type(mir_unit_t *mu, const type_data_t *td,
 
    assert(is_power_of_2(tab->max_types));
 
-   if (tab->next_id > tab->max_types / 2) {
+   if (relaxed_load(&tab->next_id) > tab->max_types / 2) {
       mir_grow_table(mc, tab);
       return MIR_NULL_TYPE;
    }

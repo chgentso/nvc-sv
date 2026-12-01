@@ -95,7 +95,7 @@ static bool m2_func_is_pure(m2_check_t *mc, vlog_node_t fn)
 
 // Declarations whose kernel signals the instance lowering has put off
 // until svsim decided which of them it needs (vlog_island_set_pending)
-static hset_t *m2_pending_decls = NULL;
+static __thread hset_t *m2_pending_decls = NULL;
 
 void vlog_island_set_pending(hset_t *decls)
 {
@@ -538,9 +538,12 @@ typedef struct _island_shared_cache {
 } island_shared_cache_t;
 
 static island_shared_cache_t *shared_caches = NULL;
+static nvc_lock_t shared_lock = 0;
 
 static void island_shared_cache_free(void *arg)
 {
+   SCOPED_LOCK(shared_lock);
+
    island_shared_cache_t *c = arg;
    for (island_shared_cache_t **pp = &shared_caches; *pp != NULL;
         pp = &((*pp)->next)) {
@@ -567,6 +570,8 @@ static void island_shared_cache_free(void *arg)
 
 static island_shared_cache_t *island_get_shared_cache(mir_context_t *mc)
 {
+   assert_lock_held(&shared_lock);
+
    for (island_shared_cache_t *c = shared_caches; c != NULL; c = c->next) {
       if (c->mc == mc)
          return c;
@@ -587,6 +592,8 @@ static island_shared_cache_t *island_get_shared_cache(mir_context_t *mc)
 static ident_t island_find_gen_root(island_shared_cache_t *cache, ident_t qual,
                                     int *hops_out)
 {
+   assert_lock_held(&shared_lock);
+
    ident_t cur = qual;
    int hops = 0;
    while (cur != NULL) {
@@ -608,6 +615,7 @@ void vlog_island_register_gen_scope(mir_context_t *mc, ident_t qual,
 {
    if (mc == NULL || qual == NULL || parent == NULL)
       return;
+   SCOPED_LOCK(shared_lock);
    island_shared_cache_t *cache = island_get_shared_cache(mc);
    hash_put(cache->gen_parent_map, qual, parent);
 }
@@ -617,6 +625,7 @@ bool vlog_island_gen_stmt_fused(mir_context_t *mc, ident_t qual,
 {
    if (mc == NULL || qual == NULL || stmt == NULL || !vlog_has_ident(stmt))
       return false;
+   SCOPED_LOCK(shared_lock);
    island_shared_cache_t *cache = island_get_shared_cache(mc);
    ident_t root = island_find_gen_root(cache, qual, NULL);
    if (root == NULL)
@@ -630,6 +639,7 @@ void vlog_island_add_gen_fused(mir_context_t *mc, ident_t qual,
 {
    if (orig == NULL || !vlog_has_ident(orig))
       return;
+   SCOPED_LOCK(shared_lock);
    island_shared_cache_t *cache = island_get_shared_cache(mc);
    hset_t *fgen = hash_get(cache->mod_fused_gen, qual);
    if (fgen == NULL) {
@@ -642,6 +652,7 @@ void vlog_island_add_gen_fused(mir_context_t *mc, ident_t qual,
 
 ident_t vlog_island_gen_root(mir_context_t *mc, ident_t qual, int *hops)
 {
+   SCOPED_LOCK(shared_lock);
    island_shared_cache_t *cache = island_get_shared_cache(mc);
    return island_find_gen_root(cache, qual, hops);
 }
@@ -673,6 +684,8 @@ void vlog_island_emit_gen_local_attaches(mir_context_t *mc, mir_unit_t *mu,
    if (mc == NULL || mu == NULL || body == NULL || qual == NULL
        || parent == NULL)
       return;
+
+   SCOPED_LOCK(shared_lock);
 
    island_shared_cache_t *cache = island_get_shared_cache(mc);
    int hops_to_root = 0;
@@ -981,6 +994,7 @@ static ident_t m2_register_shared_sym(mir_context_t *mc, ident_t unit_base,
                                       const char *kind_tag, const char *key,
                                       bool *should_emit)
 {
+   SCOPED_LOCK(shared_lock);
    island_shared_cache_t *cache = island_get_shared_cache(mc);
    ident_t sym = shash_get(cache->canon_map, key);
    if (sym != NULL) {
@@ -1320,10 +1334,10 @@ static void m2_spec_feedback(vlog_island_m2_t *m2, hash_t *sig_map)
    }
 }
 
-vlog_island_lower_ctx_t *vlog_island_lower_prepare(vlog_node_t body,
-                                                   bool is_mixed,
-                                                   mir_unit_t *inst_mu,
-                                                   bool cover_counts)
+static vlog_island_lower_ctx_t *
+vlog_island_lower_prepare_internal(vlog_node_t body, bool is_mixed,
+                                   mir_unit_t *inst_mu, bool cover_counts,
+                                   bool defer_shared)
 {
    if (cover_counts)
       return NULL;
@@ -1510,9 +1524,14 @@ vlog_island_lower_ctx_t *vlog_island_lower_prepare(vlog_node_t body,
                   tb_printf(key_tb, "%u,", isl->topo_order[c]);
             }
             m2->comb_shared = true;
-            m2->eval_sym = m2_register_shared_sym(mc, unit_base, "comb",
-                                                  tb_get(key_tb),
-                                                  &m2->emit_comb);
+            if (defer_shared) {
+               m2->comb_key = xstrdup(tb_get(key_tb));
+               ctx->needs_shared_resolve = true;
+            }
+            else
+               m2->eval_sym = m2_register_shared_sym(mc, unit_base, "comb",
+                                                     tb_get(key_tb),
+                                                     &m2->emit_comb);
          }
          else {
             m2->comb_shared = false;
@@ -1535,9 +1554,14 @@ vlog_island_lower_ctx_t *vlog_island_lower_prepare(vlog_node_t body,
                      tb_printf(rkey_tb, "%u,", isl->topo_order[c]);
                }
                m2->reset_comb_shared = true;
-               m2->reset_eval_sym = m2_register_shared_sym(
-                  mc, unit_base, "reset_comb", tb_get(rkey_tb),
-                  &m2->emit_reset_comb);
+               if (defer_shared) {
+                  m2->reset_comb_key = xstrdup(tb_get(rkey_tb));
+                  ctx->needs_shared_resolve = true;
+               }
+               else
+                  m2->reset_eval_sym = m2_register_shared_sym(
+                     mc, unit_base, "reset_comb", tb_get(rkey_tb),
+                     &m2->emit_reset_comb);
             }
             else {
                m2->reset_comb_shared = false;
@@ -1594,9 +1618,14 @@ vlog_island_lower_ctx_t *vlog_island_lower_prepare(vlog_node_t body,
                         tb_printf(key_tb, "%u,", dom->ff_procs[f]);
                   }
                   dm->shared = true;
-                  dm->ff_sym = m2_register_shared_sym(mc, unit_base, "ff",
-                                                      tb_get(key_tb),
-                                                      &dm->emit_fn);
+                  if (defer_shared) {
+                     dm->ff_key = xstrdup(tb_get(key_tb));
+                     ctx->needs_shared_resolve = true;
+                  }
+                  else
+                     dm->ff_sym = m2_register_shared_sym(mc, unit_base, "ff",
+                                                         tb_get(key_tb),
+                                                         &dm->emit_fn);
                }
                else {
                   dm->shared = false;
@@ -1614,13 +1643,17 @@ vlog_island_lower_ctx_t *vlog_island_lower_prepare(vlog_node_t body,
           && m2_spec_eligible(m2, sig_map)) {
          m2->spec = true;
          if (m2->n_fused_comb > 0) {
-            m2->eval_sym_a = ident_prefix(m2->eval_sym, ident_new("a"), '$');
-            m2->eval_sym_ah = ident_prefix(m2->eval_sym, ident_new("ah"), '$');
+            if (m2->eval_sym != NULL) {
+               m2->eval_sym_a = ident_prefix(m2->eval_sym, ident_new("a"),
+                                             '$');
+               m2->eval_sym_ah = ident_prefix(m2->eval_sym, ident_new("ah"),
+                                              '$');
+            }
             m2_spec_feedback(m2, sig_map);
          }
          for (uint32_t d = 0; d < isl->ndomains; d++) {
             vlog_island_dom_m3_t *dm = &(m2->doms[d]);
-            if (dm->n_fused_ff == 0)
+            if (dm->n_fused_ff == 0 || dm->ff_sym == NULL)
                continue;
             dm->ff_sym_a = ident_prefix(dm->ff_sym, ident_new("a"), '$');
             dm->ff_sym_ah = ident_prefix(dm->ff_sym, ident_new("ah"), '$');
@@ -1628,6 +1661,7 @@ vlog_island_lower_ctx_t *vlog_island_lower_prepare(vlog_node_t body,
       }
 
       if (m2->n_fused_comb > 0 || m2->n_fused_ff > 0) {
+         SCOPED_LOCK(shared_lock);
          island_shared_cache_t *cache = island_get_shared_cache(mc);
          hset_t *fgen = hash_get(cache->mod_fused_gen, qual);
          for (uint32_t p = 0; p < isl->nprocs; p++) {
@@ -1687,6 +1721,76 @@ vlog_island_lower_ctx_t *vlog_island_lower_prepare(vlog_node_t body,
    }
 
    return ctx;
+}
+
+vlog_island_lower_ctx_t *vlog_island_lower_prepare(vlog_node_t body,
+                                                   bool is_mixed,
+                                                   mir_unit_t *inst_mu,
+                                                   bool cover_counts)
+{
+   return vlog_island_lower_prepare_internal(body, is_mixed, inst_mu,
+                                             cover_counts, false);
+}
+
+vlog_island_lower_ctx_t *vlog_island_lower_prepare_deferred(vlog_node_t body,
+                                                            bool is_mixed,
+                                                            mir_unit_t *inst_mu,
+                                                            bool cover_counts)
+{
+   return vlog_island_lower_prepare_internal(body, is_mixed, inst_mu,
+                                             cover_counts, true);
+}
+
+void vlog_island_lower_resolve_shared(vlog_island_lower_ctx_t *ctx,
+                                      mir_context_t *mc, vlog_node_t body)
+{
+   if (ctx == NULL || !ctx->needs_shared_resolve)
+      return;
+
+   ident_t unit_base = ident_runtil(vlog_ident(body), '#');
+
+   for (uint32_t ii = 0; ii < ctx->plan->nislands; ii++) {
+      vlog_island_m2_t *m2 = &(ctx->islands[ii]);
+      if (m2->comb_key != NULL) {
+         m2->eval_sym = m2_register_shared_sym(mc, unit_base, "comb",
+                                               m2->comb_key, &m2->emit_comb);
+         free(m2->comb_key);
+         m2->comb_key = NULL;
+      }
+      if (m2->reset_comb_key != NULL) {
+         m2->reset_eval_sym = m2_register_shared_sym(
+            mc, unit_base, "reset_comb", m2->reset_comb_key,
+            &m2->emit_reset_comb);
+         free(m2->reset_comb_key);
+         m2->reset_comb_key = NULL;
+      }
+      for (uint32_t d = 0; d < m2->isl->ndomains; d++) {
+         vlog_island_dom_m3_t *dm = &(m2->doms[d]);
+         if (dm->ff_key != NULL) {
+            dm->ff_sym = m2_register_shared_sym(mc, unit_base, "ff",
+                                                dm->ff_key, &dm->emit_fn);
+            free(dm->ff_key);
+            dm->ff_key = NULL;
+         }
+      }
+      if (m2->spec) {
+         if (m2->n_fused_comb > 0 && m2->eval_sym != NULL
+             && m2->eval_sym_a == NULL) {
+            m2->eval_sym_a = ident_prefix(m2->eval_sym, ident_new("a"), '$');
+            m2->eval_sym_ah = ident_prefix(m2->eval_sym, ident_new("ah"), '$');
+         }
+         for (uint32_t d = 0; d < m2->isl->ndomains; d++) {
+            vlog_island_dom_m3_t *dm = &(m2->doms[d]);
+            if (dm->n_fused_ff > 0 && dm->ff_sym != NULL
+                && dm->ff_sym_a == NULL) {
+               dm->ff_sym_a = ident_prefix(dm->ff_sym, ident_new("a"), '$');
+               dm->ff_sym_ah = ident_prefix(dm->ff_sym, ident_new("ah"), '$');
+            }
+         }
+      }
+   }
+
+   ctx->needs_shared_resolve = false;
 }
 
 // Registers the speculative variants of an island (rt_island_set_variant_a
@@ -2001,6 +2105,7 @@ static hash_t     *lazy_map;    // Function name to vlog_island_lazy_t
 static nvc_lock_t  lazy_lock;
 static bool        lazy_gen;    // A deferred variant reads generate copies
 static bool        lazy_gen_ok; // vlog_island_lower_lazy_gen
+static __thread bool tls_lazy_gen = false;
 
 static void vlog_island_ctx_release(vlog_island_lower_ctx_t *ctx);
 
@@ -2057,7 +2162,7 @@ static void vlog_island_lower_variant(mir_context_t *mc,
    for (uint32_t i = 0; i < m2->isl->nsigs && !gen; i++)
       gen = m2->isl->sigs[i].gen_path != NULL;
 
-   if (opt_get_int(OPT_DUMP_ISLANDS) || (gen && !lazy_gen_ok)) {
+   if (opt_get_int(OPT_DUMP_ISLANDS) || (gen && !atomic_load(&lazy_gen_ok))) {
       mir_put_unit(mc, vlog_island_build_variant(mc, ctx, body, qual, ii,
                                                  dom, spec, name));
       return;
@@ -2080,6 +2185,8 @@ static void vlog_island_lower_variant(mir_context_t *mc,
    hash_put(lazy_map, name, lz);
 
    lazy_gen |= gen;
+   if (gen)
+      tls_lazy_gen = true;
 
    atomic_add(&(ctx->refs), 1);
    mir_defer(mc, name, NULL, MIR_UNIT_FUNCTION, vlog_island_lazy_build,
@@ -2139,7 +2246,7 @@ void vlog_island_lower_emit_funcs(vlog_island_lower_ctx_t *ctx,
 void vlog_island_lower_lazy_gen(bool allow)
 {
    SCOPED_LOCK(lazy_lock);
-   lazy_gen_ok = allow;
+   atomic_store(&lazy_gen_ok, allow);
 }
 
 // The design is lowered again in a new MIR context (--sv-engine=auto with
@@ -2176,6 +2283,16 @@ bool vlog_island_lower_keep_arena(void)
    return lazy_gen;
 }
 
+bool vlog_island_lower_thread_kept_arena(void)
+{
+   return tls_lazy_gen;
+}
+
+void vlog_island_lower_reset_thread_kept_arena(void)
+{
+   tls_lazy_gen = false;
+}
+
 void vlog_island_lower_free(vlog_island_lower_ctx_t *ctx)
 {
    if (ctx == NULL)
@@ -2193,10 +2310,14 @@ static void vlog_island_ctx_release(vlog_island_lower_ctx_t *ctx)
    for (uint32_t ii = 0; ii < ctx->plan->nislands; ii++) {
       const vlog_island_m2_t *m2 = &(ctx->islands[ii]);
       if (m2->doms != NULL) {
-         for (uint32_t d = 0; d < m2->isl->ndomains; d++)
+         for (uint32_t d = 0; d < m2->isl->ndomains; d++) {
             free(m2->doms[d].write_sigs);
+            free(m2->doms[d].ff_key);
+         }
          free(m2->doms);
       }
+      free(m2->comb_key);
+      free(m2->reset_comb_key);
       free(m2->fused_proc);
       free(m2->sig_in);
       free(m2->sig_out);

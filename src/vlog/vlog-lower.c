@@ -36,6 +36,7 @@
 #include "svsim/svsim-lower.h"
 #include "svsim/svsim-plan.h"
 #include "svsim/svsim.h"
+#include "thread.h"
 #include "type.h"
 #include "vlog/vlog-defs.h"
 #include "vlog/vlog-island.h"
@@ -602,8 +603,53 @@ static mir_context_t *sv_driver_mc = NULL;
 static void vlog_reset_driver_sets(void);
 static hash_t *sv_fork_caps = NULL;     // Forked statement to captured decls
 static hash_t *sv_fork_up = NULL;       // Forked statement to enclosing fork
+static nvc_lock_t sv_fork_lock = 0;
 
 static hash_t *sv_iface_bodies = NULL;   // Interface to its first instance
+
+static nvc_lock_t sv_meta_lock = 0;
+static int        sv_meta_owner = -1;
+static int        sv_meta_depth = 0;
+static nvc_lock_t sv_driver_lock = 0;
+
+static void sv_meta_acquire(void)
+{
+   const int me = thread_id();
+   if (relaxed_load(&sv_meta_owner) == me) {
+      sv_meta_depth++;
+      return;
+   }
+   nvc_lock(&sv_meta_lock);
+   sv_meta_owner = me;
+   sv_meta_depth = 1;
+}
+
+static void sv_meta_release(int *unused)
+{
+   if (--sv_meta_depth == 0) {
+      relaxed_store(&sv_meta_owner, -1);
+      nvc_unlock(&sv_meta_lock);
+   }
+}
+
+#define SCOPED_SV_META_LOCK() \
+   sv_meta_acquire(); \
+   int _sv_meta_guard __attribute__((unused, cleanup(sv_meta_release))) = 0;
+
+void vlog_note_iface_body(vlog_node_t body)
+{
+   SCOPED_SV_META_LOCK();
+   if (sv_iface_bodies == NULL)
+      sv_iface_bodies = hash_new(16);
+   if (hash_get(sv_iface_bodies, vlog_ident2(body)) == NULL)
+      hash_put(sv_iface_bodies, vlog_ident2(body), body);
+}
+
+static vlog_node_t vlog_lookup_iface_body(ident_t name)
+{
+   SCOPED_SV_META_LOCK();
+   return sv_iface_bodies != NULL ? hash_get(sv_iface_bodies, name) : NULL;
+}
 
 static ident_t vlog_iface_unit(vlog_node_t type)
 {
@@ -643,6 +689,8 @@ static mir_value_t vlog_offset_to_int(vlog_gen_t *g, mir_value_t value)
 
 static int vlog_instance_hops(vlog_gen_t *g)
 {
+   SCOPED_SV_META_LOCK();
+
    int hops = 0;
    ident_t unit = mir_get_name(g->mu, MIR_NULL_VALUE);
    ident_t it = unit;
@@ -671,17 +719,21 @@ static mir_value_t vlog_bind_hier_flags(vlog_gen_t *g, vlog_node_t v,
    mir_value_t locus = mir_build_debug_locus(g->mu, vlog_to_object(v));
 
    int hops = 0;
-   ident_t unit = mir_get_name(g->mu, MIR_NULL_VALUE);
-   ident_t it = unit;
-   while (it != NULL && ((sv_classes != NULL && hash_get(sv_classes, it) != NULL)
-                         || mir_get_kind(g->mu) != MIR_UNIT_INSTANCE)) {
-      if (it != unit && (sv_classes == NULL || hash_get(sv_classes, it) == NULL)
-          && ident_runtil(it, '$') == it)
-         break;   // Not a class or a fork frame so must be the instance
+   {
+      SCOPED_SV_META_LOCK();
 
-      it = hops == 0 ? mir_get_parent(g->mu)
-         : mir_get_shape_parent(mir_get_shape(g->mir, it));
-      hops++;
+      ident_t unit = mir_get_name(g->mu, MIR_NULL_VALUE);
+      ident_t it = unit;
+      while (it != NULL && ((sv_classes != NULL && hash_get(sv_classes, it) != NULL)
+                            || mir_get_kind(g->mu) != MIR_UNIT_INSTANCE)) {
+         if (it != unit && (sv_classes == NULL || hash_get(sv_classes, it) == NULL)
+             && ident_runtil(it, '$') == it)
+            break;   // Not a class or a fork frame so must be the instance
+
+         it = hops == 0 ? mir_get_parent(g->mu)
+            : mir_get_shape_parent(mir_get_shape(g->mir, it));
+         hops++;
+      }
    }
 
    mir_type_t t_offset = mir_offset_type(g->mu);
@@ -690,8 +742,8 @@ static mir_value_t vlog_bind_hier_flags(vlog_gen_t *g, vlog_node_t v,
       mir_const(g->mu, t_offset, g->bind_size),
       mir_const(g->mu, t_offset, flags)
    };
-   return mir_build_bind_external(g->mu, locus, mir_get_parent(g->mu), type,
-                                  stamp, args, 3);
+   ident_t scope = mir_get_parent(g->mu) ?: mir_unit_deferred_parent(g->mu);
+   return mir_build_bind_external(g->mu, locus, scope, type, stamp, args, 3);
 }
 
 static mir_value_t vlog_bind_hier(vlog_gen_t *g, vlog_node_t v, mir_type_t type,
@@ -1924,8 +1976,8 @@ static vlog_node_t vlog_virtual_param(vlog_node_t v)
       return NULL;
 
    vlog_node_t body = vlog_virtual_spec(ptype);
-   if (body == NULL && sv_iface_bodies != NULL)
-      body = hash_get(sv_iface_bodies, vlog_ident2(vlog_virtual_iface(ptype)));
+   if (body == NULL)
+      body = vlog_lookup_iface_body(vlog_ident2(vlog_virtual_iface(ptype)));
 
    if (body == NULL)
       fatal_at(vlog_loc(v), "virtual interface %pQ has no instance in the "
@@ -2763,9 +2815,8 @@ static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
 
                      vlog_node_t iface = vlog_virtual_iface(ptype);
                      vlog_node_t ibody = vlog_virtual_spec(ptype);
-                     if (ibody == NULL && sv_iface_bodies != NULL
-                         && iface != NULL)
-                        ibody = hash_get(sv_iface_bodies, vlog_ident2(iface));
+                     if (ibody == NULL && iface != NULL)
+                        ibody = vlog_lookup_iface_body(vlog_ident2(iface));
                      const bool uninst = ibody == NULL
                         && mir_get_kind(g->mu) != MIR_UNIT_INSTANCE;
 
@@ -15797,6 +15848,7 @@ typedef struct {
 } nba_event_info_t;
 
 static hash_t *sv_nba_events = NULL;
+static nvc_lock_t sv_nba_lock = 0;
 
 static mir_type_t nba_reconstruct_type(mir_unit_t *mu, mir_class_t cls,
                                        unsigned size, bool is_signed,
@@ -15830,7 +15882,11 @@ static mir_type_t nba_reconstruct_obj_type(mir_unit_t *mu,
 static void vlog_lower_nba_frame(mir_unit_t *mu, object_t *obj)
 {
    ident_t key = mir_get_name(mu, MIR_NULL_VALUE);
-   nba_event_info_t *info = hash_get(sv_nba_events, key);
+   nba_event_info_t *info;
+   {
+      SCOPED_LOCK(sv_nba_lock);
+      info = hash_get(sv_nba_events, key);
+   }
    assert(info != NULL);
 
    mir_type_t t_offset = mir_offset_type(mu);
@@ -15858,7 +15914,11 @@ static void vlog_lower_nba_frame(mir_unit_t *mu, object_t *obj)
 static void vlog_lower_nba_proc(mir_unit_t *mu, object_t *obj)
 {
    ident_t frame_name = mir_get_parent(mu);
-   nba_event_info_t *info = hash_get(sv_nba_events, frame_name);
+   nba_event_info_t *info;
+   {
+      SCOPED_LOCK(sv_nba_lock);
+      info = hash_get(sv_nba_events, frame_name);
+   }
    assert(info != NULL);
 
    vlog_gen_t g = {
@@ -16061,19 +16121,23 @@ static void vlog_lower_nba_event(vlog_gen_t *g, vlog_node_t v,
    ident_t base = ident_sprintf("%s.nba$%u_%u", istr(unit),
                                 loc->first_line, loc->first_column);
 
-   static hset_t *nba_names = NULL;
-   if (nba_names == NULL)
-      nba_names = hset_new(16);
-   for (int n = 1; hset_contains(nba_names, base); n++)
-      base = ident_sprintf("%s.nba$%u_%u_%d", istr(unit),
-                           loc->first_line, loc->first_column, n);
-   hset_insert(nba_names, base);
+   ident_t frame_name;
+   {
+      SCOPED_LOCK(sv_nba_lock);
+      static hset_t *nba_names = NULL;
+      if (nba_names == NULL)
+         nba_names = hset_new(16);
+      for (int n = 1; hset_contains(nba_names, base); n++)
+         base = ident_sprintf("%s.nba$%u_%u_%d", istr(unit),
+                              loc->first_line, loc->first_column, n);
+      hset_insert(nba_names, base);
 
-   ident_t frame_name = ident_prefix(base, ident_new("frame"), '$');
+      frame_name = ident_prefix(base, ident_new("frame"), '$');
 
-   if (sv_nba_events == NULL)
-      sv_nba_events = hash_new(16);
-   hash_put(sv_nba_events, frame_name, info);
+      if (sv_nba_events == NULL)
+         sv_nba_events = hash_new(16);
+      hash_put(sv_nba_events, frame_name, info);
+   }
 
    ident_t parent = mir_get_parent(g->mu);
    mir_defer(g->mir, frame_name, parent, MIR_UNIT_PROTECTED,
@@ -16933,6 +16997,7 @@ static bool vlog_lower_disable(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 
    int depth = 1;
    vlog_node_t root = g->fork_root;
+   SCOPED_LOCK(sv_fork_lock);
    while (root != NULL && sv_fork_up != NULL) {
       const fork_up_t *up = hash_get(sv_fork_up, root);
       if (up == NULL)
@@ -23197,8 +23262,8 @@ static mir_value_t vlog_lower_method_call(vlog_gen_t *g, vlog_node_t v)
       // the instance selected by the handle
       vlog_node_t iface = vlog_virtual_iface(ptype);
       vlog_node_t body = vlog_virtual_spec(ptype);
-      if (body == NULL && sv_iface_bodies != NULL)
-         body = hash_get(sv_iface_bodies, vlog_ident2(iface));
+      if (body == NULL)
+         body = vlog_lookup_iface_body(vlog_ident2(iface));
 
       if (body == NULL) {
          if (mir_get_kind(g->mu) != MIR_UNIT_INSTANCE) {
@@ -24795,13 +24860,16 @@ static void vlog_lower_fork(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
                                    loc->first_line, loc->first_column);
 
       // Statements from a macro expansion all have the same location
-      static hset_t *fork_names = NULL;
-      if (fork_names == NULL)
-         fork_names = hset_new(16);
-      for (int n = 1; hset_contains(fork_names, base); n++)
-         base = ident_sprintf("%s.fork$%u_%u_%d", istr(unit),
-                              loc->first_line, loc->first_column, n);
-      hset_insert(fork_names, base);
+      {
+         SCOPED_LOCK(sv_fork_lock);
+         static hset_t *fork_names = NULL;
+         if (fork_names == NULL)
+            fork_names = hset_new(16);
+         for (int n = 1; hset_contains(fork_names, base); n++)
+            base = ident_sprintf("%s.fork$%u_%u_%d", istr(unit),
+                                 loc->first_line, loc->first_column, n);
+         hset_insert(fork_names, base);
+      }
       ident_t cap_name = ident_prefix(base, ident_new("frame"), '$');
 
       // With join_none the parent may have returned or changed its
@@ -24814,9 +24882,6 @@ static void vlog_lower_fork(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 
       hash_t *written = hash_new(16);
       vlog_visit(s, vlog_fork_written_cb, written);
-
-      if (sv_fork_caps == NULL)
-         sv_fork_caps = hash_new(16);
 
       fork_caps_t *caps = xcalloc(sizeof(fork_caps_t));
       caps->shared = kind != V_FORK_JOIN_NONE;
@@ -24849,10 +24914,6 @@ static void vlog_lower_fork(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 
       hash_free(set);
       hash_free(written);
-      hash_put(sv_fork_caps, s, caps);
-
-      if (sv_fork_up == NULL)
-         sv_fork_up = hash_new(16);
 
       fork_up_t *up = xmalloc(sizeof(fork_up_t));
       up->fork = v;
@@ -24866,7 +24927,17 @@ static void vlog_lower_fork(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
             up->blocks[up->nblocks++] = it->block->name;
          }
       }
-      hash_put(sv_fork_up, s, up);
+
+      {
+         SCOPED_LOCK(sv_fork_lock);
+         if (sv_fork_caps == NULL)
+            sv_fork_caps = hash_new(16);
+         hash_put(sv_fork_caps, s, caps);
+
+         if (sv_fork_up == NULL)
+            sv_fork_up = hash_new(16);
+         hash_put(sv_fork_up, s, up);
+      }
 
       ident_t parent = mir_get_parent(g->mu);
       mir_defer(g->mir, cap_name, parent, MIR_UNIT_PROTECTED,
@@ -24962,7 +25033,11 @@ static void vlog_lower_capture(mir_unit_t *mu, object_t *obj)
    mir_add_param(mu, mir_context_type(mu, mir_get_parent(mu)), MIR_NULL_STAMP,
                  ident_new("context"));
 
-   fork_caps_t *caps = hash_get(sv_fork_caps, s);
+   fork_caps_t *caps;
+   {
+      SCOPED_LOCK(sv_fork_lock);
+      caps = hash_get(sv_fork_caps, s);
+   }
    for (int j = 0; j < caps->count; j++) {
       vlog_node_t d = caps->decls[j];
       const type_info_t *ti = vlog_type_info(&g, vlog_type(d));
@@ -25060,6 +25135,7 @@ static void sv_class_cache_clear_index(sv_class_cache_t *cache)
 
 static void sv_class_cache_free_cb(void *arg)
 {
+   SCOPED_SV_META_LOCK();
    sv_class_cache_t *cache = arg;
    sv_class_cache_clear_index(cache);
    if (sv_class_cache == cache)
@@ -25069,6 +25145,7 @@ static void sv_class_cache_free_cb(void *arg)
 
 static sv_class_cache_t *sv_class_cache_get(mir_context_t *mc)
 {
+   SCOPED_SV_META_LOCK();
    if (sv_class_cache == NULL || sv_class_cache->context != mc) {
       sv_class_cache_t *cache = xcalloc(sizeof(sv_class_cache_t));
       cache->context = mc;
@@ -25150,6 +25227,7 @@ static void vlog_scan_namespace(mir_context_t *mc)
    // dispatches on the class of an object is generated.  A specialisation
    // declared in an instance is only initialised when its scope runs.
 
+   SCOPED_SV_META_LOCK();
    vlog_check_context(mc);
    sv_class_cache_t *cache = sv_class_cache_get(mc);
 
@@ -25187,6 +25265,7 @@ static const sv_class_node_t *sv_class_subclasses(mir_context_t *mc,
    // Reverse index of all known classes deriving from base (including base
    // itself), built once per elaboration context and freed with it.
 
+   SCOPED_SV_META_LOCK();
    vlog_scan_namespace(mc);
 
    if (sv_classes == NULL)
@@ -25248,6 +25327,7 @@ static ident_t vlog_class_retry_unit(mir_unit_t *mu, mir_unit_kind_t kind,
    if (!sv_elaborating)
       return NULL;
 
+   SCOPED_SV_META_LOCK();
    const unsigned nclasses = sv_classes ? hash_members(sv_classes) : 0;
 
    const char *name = istr(mir_get_unit_name(mu));
@@ -25432,7 +25512,7 @@ static mir_value_t vlog_crv_expr(vlog_gen_t *g, vlog_node_t v, unsigned width,
                                  bool is_signed);
 static void vlog_crv_items(vlog_gen_t *g, vlog_node_t v, mir_value_t guard,
                            mir_value_t *sink);
-static int crv_cur_line = 0;   // Source line of the constraint item lowered
+static __thread int crv_cur_line = 0;   // Source line of the constraint item lowered
 
 static bool vlog_crv_in_objects(vlog_gen_t *g)
 {
@@ -29553,7 +29633,8 @@ static void vlog_crv_wide_dist_parts(vlog_gen_t *g, vlog_node_t v,
    const int nparams = vlog_params(v);
 
    static int dist_serial = 0;
-   mir_value_t key = vlog_crv_int(g, 0x7d157000 + dist_serial++);
+   mir_value_t key =
+      vlog_crv_int(g, 0x7d157000 + atomic_fetch_add(&dist_serial, 1));
    mir_value_t zero = vlog_crv_int(g, 0);
    mir_value_t flags = vlog_crv_flags(g, 32, false);
    CRV6(g, CRV_OP_VAR, g->crv_ctx, zero, key, zero, flags, vlog_crv_int(g, 1));
@@ -29790,6 +29871,8 @@ static bool vlog_crv_dist_weights_dynamic(vlog_gen_t *g, vlog_node_t v)
 
    if (found) {
       // Said once for each dist, however many times it is lowered
+      static nvc_lock_t warn_lock = 0;
+      SCOPED_LOCK(warn_lock);
       static hset_t *warned = NULL;
       if (warned == NULL)
          warned = hset_new(16);
@@ -29883,7 +29966,8 @@ static void vlog_crv_dyn_dist_parts(vlog_gen_t *g, vlog_node_t v,
    width = MIN(width, 64);
 
    static int dyn_dist_serial = 0;
-   mir_value_t key = vlog_crv_int(g, 0x7d158000 + dyn_dist_serial++);
+   mir_value_t key =
+      vlog_crv_int(g, 0x7d158000 + atomic_fetch_add(&dyn_dist_serial, 1));
    mir_value_t zero = vlog_crv_int(g, 0);
    mir_value_t flags = vlog_crv_flags(g, 32, false);
    CRV6(g, CRV_OP_VAR, g->crv_ctx, zero, key, zero, flags, vlog_crv_int(g, 1));
@@ -34939,6 +35023,7 @@ static mir_value_t vlog_lower_std_randomize(vlog_gen_t *g, vlog_node_t v)
 
 static vlog_node_t vlog_crv_current_class(vlog_gen_t *g)
 {
+   SCOPED_SV_META_LOCK();
    ident_t it = mir_get_name(g->mu, MIR_NULL_VALUE);
    while (it != NULL) {
       vlog_node_t c = hash_get(sv_classes, it);
@@ -35672,6 +35757,7 @@ static void vlog_note_spec(vlog_node_t class)
    if (vlog_kind(class) != V_CLASS_DECL || !(vlog_flags(class) & VLOG_F_SPEC))
       return;
 
+   SCOPED_SV_META_LOCK();
    if (sv_spec_scopes == NULL)
       sv_spec_scopes = hash_new(16);
 
@@ -35961,6 +36047,7 @@ static void vlog_lower_class_statics(vlog_gen_t *g, vlog_node_t c)
 
 static void vlog_check_context(mir_context_t *mc)
 {
+   SCOPED_SV_META_LOCK();
    if (sv_context != mc) {
       sv_context = mc;
       sv_scopes = NULL;
@@ -35979,10 +36066,16 @@ void vlog_lower_forget_context(void)
    // The design is lowered again in a new MIR context which may have the
    // address of the old one (--sv-engine=auto with -e and -r in one
    // command)
-   sv_context = NULL;
-   sv_scopes = NULL;
-   sv_classes = NULL;
-   vlog_reset_driver_sets();
+   {
+      SCOPED_SV_META_LOCK();
+      sv_context = NULL;
+      sv_scopes = NULL;
+      sv_classes = NULL;
+   }
+   {
+      SCOPED_LOCK(sv_driver_lock);
+      vlog_reset_driver_sets();
+   }
    vlog_island_lower_forget();
 }
 
@@ -35990,6 +36083,8 @@ static void vlog_defer_class(mir_context_t *mc, vlog_node_t c, ident_t parent)
 {
    if (vlog_flags(c) & VLOG_F_GENERIC)
       return;   // Only specialisations are ever lowered
+
+   SCOPED_SV_META_LOCK();
 
    ident_t name = vlog_subr_name(c);
 
@@ -36046,6 +36141,8 @@ vlog_node_t vlog_class_by_id(uint64_t vid)
 {
    // The class with this run-time identifier, if an object of it can exist
 
+   SCOPED_SV_META_LOCK();
+
    static hash_t *by_id = NULL;
    static unsigned known = 0;
 
@@ -36079,6 +36176,7 @@ vlog_node_t vlog_class_by_id(uint64_t vid)
 bool vlog_class_known(vlog_node_t c)
 {
    // Whether the unit of an object of this class exists
+   SCOPED_SV_META_LOCK();
    return sv_classes != NULL && hash_get(sv_classes, vlog_subr_name(c)) != NULL;
 }
 
@@ -36086,6 +36184,7 @@ vlog_node_t vlog_class_any(void)
 {
    // Some class of the design, for finding what all objects have in common
 
+   SCOPED_SV_META_LOCK();
    if (sv_classes == NULL)
       return NULL;
 
@@ -36186,6 +36285,8 @@ static vlog_node_t vlog_find_scope(ident_t name)
 {
    // Find a namespace or package by name
 
+   SCOPED_SV_META_LOCK();
+
    if (sv_spec_scopes != NULL) {
       vlog_node_t spec = hash_get(sv_spec_scopes, name);
       if (spec != NULL)
@@ -36215,6 +36316,8 @@ static vlog_node_t vlog_find_scope(ident_t name)
 
 static void vlog_defer_scope(mir_context_t *mc, ident_t name)
 {
+   SCOPED_SV_META_LOCK();
+
    vlog_check_context(mc);
 
    if (sv_scopes == NULL)
@@ -36263,6 +36366,8 @@ static bool vlog_in_class_scope(vlog_gen_t *g)
 {
    // The unit is a class method or a process forked from one
 
+   SCOPED_SV_META_LOCK();
+
    ident_t name = mir_get_name(g->mu, MIR_NULL_VALUE);
    if (sv_classes != NULL && hash_get(sv_classes, name) != NULL)
       return true;
@@ -36282,6 +36387,8 @@ static mir_value_t vlog_lower_this(vlog_gen_t *g)
       return g->this_val;
 
    // The object is the nearest enclosing class instance
+
+   SCOPED_SV_META_LOCK();
 
    ident_t name = mir_get_name(g->mu, MIR_NULL_VALUE);
    if (sv_classes != NULL && hash_get(sv_classes, name) != NULL)
@@ -36318,7 +36425,9 @@ static mir_value_t vlog_scope_context(vlog_gen_t *g, ident_t scope)
 
    // A static method called from code with no enclosing scope: there is no
    // object and it finds what it needs by name
-   if (mir_get_parent(g->mu) == NULL && scope != NULL)
+   if (mir_get_parent(g->mu) == NULL
+       && mir_unit_deferred_parent(g->mu) == NULL
+       && scope != NULL)
       return mir_build_null(g->mu, mir_context_type(g->mu, scope));
 
    if (scope != NULL) {
@@ -40786,6 +40895,8 @@ static void vlog_find_multi_driver_nets(mir_context_t *mc, vlog_node_t body)
 {
    // Nets of the body with more than one driver
 
+   SCOPED_LOCK(sv_driver_lock);
+
    if (sv_driver_mc != mc) {
       vlog_reset_driver_sets();
       sv_driver_mc = mc;
@@ -40834,6 +40945,11 @@ static void vlog_find_multi_driver_nets(mir_context_t *mc, vlog_node_t body)
 
    // Nets driven by a continuous assignment or a gate of the body
    vlog_visit(body, vlog_find_assigned_cb, NULL);
+}
+
+void vlog_find_multi_driver_nets_body(mir_context_t *mc, vlog_node_t body)
+{
+   vlog_find_multi_driver_nets(mc, body);
 }
 
 static void vlog_find_whole_driver_cb(vlog_node_t v, void *ctx)
@@ -40995,11 +41111,14 @@ static bool vlog_has_hier_ref(vlog_node_t v)
 static void vlog_lower_one_local(vlog_gen_t *g, vlog_node_t d, ident_t name);
 
 static hash_t *sv_ic_nettypes = NULL;   // Interconnect to its net type
+static nvc_lock_t sv_ic_lock = 0;
 
 void vlog_set_interconnect_nettype(vlog_node_t decl, vlog_node_t nettype)
 {
    // An interconnect net takes the net type of the ports it connects
    // (6.6.8, 23.3.3.4)
+
+   SCOPED_LOCK(sv_ic_lock);
 
    if (sv_ic_nettypes == NULL)
       sv_ic_nettypes = hash_new(16);
@@ -41012,12 +41131,15 @@ static vlog_node_t vlog_nettype_of(vlog_node_t decl)
    // The user-defined net type of a net declaration with a resolution
    // function, following other names for the net type to the original
 
-   if (sv_ic_nettypes != NULL) {
-      vlog_node_t nt = hash_get(sv_ic_nettypes, decl);
-      if (nt == NULL && vlog_kind(decl) == V_PORT_DECL && vlog_has_ref(decl))
-         nt = hash_get(sv_ic_nettypes, vlog_ref(decl));
-      if (nt != NULL)
-         return vlog_has_ident2(nt) ? nt : NULL;
+   {
+      SCOPED_LOCK(sv_ic_lock);
+      if (sv_ic_nettypes != NULL) {
+         vlog_node_t nt = hash_get(sv_ic_nettypes, decl);
+         if (nt == NULL && vlog_kind(decl) == V_PORT_DECL && vlog_has_ref(decl))
+            nt = hash_get(sv_ic_nettypes, vlog_ref(decl));
+         if (nt != NULL)
+            return vlog_has_ident2(nt) ? nt : NULL;
+      }
    }
 
    if (!vlog_has_type(decl))
@@ -43111,8 +43233,34 @@ static hset_t *vlog_svsim_hide_set(vlog_node_t body, tree_t trans,
    return hide;
 }
 
-void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
-                         tree_t trans, cover_data_t *cover, cover_obj_t cscope)
+struct _vlog_inst_lower {
+   mir_context_t           *mc;
+   vlog_node_t              body;
+   ident_t                  qual;
+   ident_t                  parent;
+   tree_t                   trans;
+   mir_unit_t              *mu;
+   mir_value_t              self;
+   vlog_gen_t               g;
+   hash_t                  *map;
+   hset_t                  *hide;
+   vlog_island_lower_ctx_t *island_ctx;
+   vlog_svsim_ctx_t        *svsim_ctx;
+   A(vlog_node_t)           kernel_lists[2];
+   bool                     has_svsim_ctx;
+   bool                     is_gen_body;
+   bool                     islands_enabled;
+};
+
+vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
+                                               vlog_node_t body,
+                                               ident_t parent,
+                                               ident_t defer_parent,
+                                               tree_t trans,
+                                               cover_data_t *cover,
+                                               cover_obj_t cscope,
+                                               bool find_drivers,
+                                               bool defer_shared)
 {
    assert(vlog_kind(body) == V_INST_BODY);
 
@@ -43123,8 +43271,11 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
    ident_t qual = vlog_ident(body);
    mir_unit_t *mu = mir_unit_new(mc, qual, vlog_to_object(body),
                                  MIR_UNIT_INSTANCE, shape);
+   if (parent == NULL && defer_parent != NULL)
+      mir_unit_set_deferred_parent(mu, defer_parent);
 
-   vlog_find_multi_driver_nets(mc, body);
+   if (find_drivers)
+      vlog_find_multi_driver_nets(mc, body);
 
    // The tags of the items are needed to lower the declarations
    if (cover_enabled(cover, COVER_MASK_STMT | COVER_MASK_BRANCH
@@ -43151,7 +43302,15 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
    ident_t var_name = ident_new("NVC.VERILOG.T_WIRE$resolution");
    mir_value_t resfn = mir_build_link_var(mu, pkg, var_name, t_resolution);
 
-   vlog_gen_t g = {
+   vlog_inst_lower_t *st = xcalloc(sizeof(vlog_inst_lower_t));
+   st->mc    = mc;
+   st->body  = body;
+   st->qual  = qual;
+   st->parent = parent;
+   st->trans = trans;
+   st->mu    = mu;
+   st->map   = map;
+   st->g     = (vlog_gen_t){
       .mu        = mu,
       .mir       = mc,
       .two_state = opt_get_int(OPT_TWO_STATE) == TWO_STATE_ALL,
@@ -43166,7 +43325,7 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
       if (snt != NULL) {
          // The port is the signal of the net and the structure follows it
          nettype_flat_t f;
-         if (!vlog_nettype_flat(&g, snt, &f))
+         if (!vlog_nettype_flat(&st->g, snt, &f))
             fatal_at(vlog_loc(d), "sorry, a port of a user-defined net type "
                      "of this data type is not supported");
 
@@ -43179,15 +43338,15 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
          mir_build_store(mu, var, p);
 
          vlog_node_t sv = vlog_ref(d);
-         vlog_lower_struct_net(&g, sv, hash_get(map, sv));
+         vlog_lower_struct_net(&st->g, sv, hash_get(map, sv));
       }
       else if (!vlog_is_memory_port(d))
-         vlog_lower_port_decl(&g, d);
+         vlog_lower_port_decl(&st->g, d);
       else {
          // Created before any temporary which could have the same name
          // as the variable is found by name when it is connected
          vlog_node_t var = vlog_ref(d);
-         vlog_lower_var_decl(&g, var, hash_get(map, var), 0);
+         vlog_lower_var_decl(&st->g, var, hash_get(map, var), 0);
       }
    }
 
@@ -43197,7 +43356,7 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
       vlog_node_t d = vlog_decl(body, vlog_ndecls - 1);
       assert(vlog_kind(d) == V_GENVAR_DECL);
 
-      const type_info_t *ti = vlog_type_info(&g, vlog_type(d));
+      const type_info_t *ti = vlog_type_info(&st->g, vlog_type(d));
       mir_value_t p = mir_add_param(mu, ti->type, MIR_NULL_STAMP,
                                     vlog_ident(d));
       mir_value_t var = mir_add_var(mu, ti->type, MIR_NULL_STAMP,
@@ -43222,12 +43381,8 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
       mir_put_object(mu, well_known(W_COUNTERS), var);
    }
 
-   if (vlog_flags(body) & VLOG_F_INTERFACE) {
-      if (sv_iface_bodies == NULL)
-         sv_iface_bodies = hash_new(16);
-      if (hash_get(sv_iface_bodies, vlog_ident2(body)) == NULL)
-         hash_put(sv_iface_bodies, vlog_ident2(body), body);
-   }
+   if (vlog_flags(body) & VLOG_F_INTERFACE)
+      vlog_note_iface_body(body);
 
    // Virtual interfaces and hierarchical calls need the instance context
    bool need_self = !!(vlog_flags(body) & VLOG_F_INTERFACE);
@@ -43261,8 +43416,8 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
          fatal_at(vlog_loc(s), "sorry, partial or complex net alias is not "
                   "supported");
 
-      const int wa = vlog_type_info(&g, vlog_type(da))->size * vlog_size(da);
-      const int wb = vlog_type_info(&g, vlog_type(db))->size * vlog_size(db);
+      const int wa = vlog_type_info(&st->g, vlog_type(da))->size * vlog_size(da);
+      const int wb = vlog_type_info(&st->g, vlog_type(db))->size * vlog_size(db);
       if (wa != wb)
          fatal_at(vlog_loc(s), "sorry, net alias operands of different widths "
                   "(%d and %d) are not supported", wa, wb);
@@ -43293,21 +43448,22 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
    for (int i = 0, hops; i < vlog_ndecls; i++) {
       vlog_node_t d = vlog_decl(body, i);
       if (vlog_kind(d) == V_FUNC_DECL)
-         vlog_lower_func_ret_storage(&g, d, hash_get(map, d) ?: trans);
+         vlog_lower_func_ret_storage(&st->g, d, hash_get(map, d) ?: trans);
       else if (vlog_kind(d) == V_VAR_DECL && !vlog_has_value(d)
                && (vlog_flags(d) & VLOG_F_SIGNAL_STATIC)
                && mir_is_null(mir_search_object(mu, d, &hops)))
-         vlog_lower_var_decl_ex(&g, d, hash_get(map, d), SIG_F_INIT_EVENT,
+         vlog_lower_var_decl_ex(&st->g, d, hash_get(map, d), SIG_F_INIT_EVENT,
                                 !(vlog_flags(body) & VLOG_F_INTERFACE));
    }
 
    hset_t *hide = vlog_svsim_hide_set(body, trans, mu, cover, alias_rep);
+   st->hide = hide;
 
    if (opt_get_int(OPT_TWO_STATE) == TWO_STATE_ISLANDS
        && opt_get_int(OPT_RTL_ISLANDS) != RTL_ISLANDS_OFF
        && !opt_get_int(OPT_DEBUG_STMTS)
        && !(vlog_flags(body) & VLOG_F_GEN_BODY))
-      g.rtl_only = vlog_island_rtl_only_decls(
+      st->g.rtl_only = vlog_island_rtl_only_decls(
          body, vlog_instance_is_mixed(body, trans));
 
    for (int i = 0, hops; i < vlog_ndecls; i++) {
@@ -43324,9 +43480,9 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
             break;   // Aliased to representative below
          if (mir_is_null(mir_search_object(mu, d, &hops))) {
             if (vlog_nettype_of(d) != NULL)
-               vlog_lower_var_decl(&g, d, hash_get(map, d), 0);
+               vlog_lower_var_decl(&st->g, d, hash_get(map, d), 0);
             else
-               vlog_lower_net_decl(&g, d, hash_get(map, d), resfn, 0);
+               vlog_lower_net_decl(&st->g, d, hash_get(map, d), resfn, 0);
          }
          else {
             assert(hops == 0); // Port
@@ -43338,12 +43494,13 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
             }
             if (vlog_has_value(d)
                 && (port == NULL || vlog_subkind(port) != V_PORT_INPUT))
-               vlog_lower_net_assign(&g, d, hash_get(map, d));
+               vlog_lower_net_assign(&st->g, d, hash_get(map, d));
          }
          break;
       case V_VAR_DECL:
          if (mir_is_null(mir_search_object(mu, d, &hops)))
-            vlog_lower_var_decl_ex(&g, d, hash_get(map, d), SIG_F_INIT_EVENT,
+            vlog_lower_var_decl_ex(&st->g, d, hash_get(map, d),
+                                   SIG_F_INIT_EVENT,
                                    !(vlog_flags(body) & VLOG_F_INTERFACE));
          else {
             assert(hops == 0); // Port
@@ -43360,13 +43517,13 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
                 && !vlog_has_value(d) && !vlog_has_net_driver(body, d, port)
                 && !vlog_is_dynamic_type(vlog_type(d))
                 && mir_get_class(mu, vlog_type_info(
-                      &g, vlog_type(d))->type) == MIR_TYPE_VEC4)
-               vlog_lower_port_xinit_spawn(&g, port, hash_get(map, d));
+                      &st->g, vlog_type(d))->type) == MIR_TYPE_VEC4)
+               vlog_lower_port_xinit_spawn(&st->g, port, hash_get(map, d));
          }
          break;
       case V_GENVAR_DECL:
          if (mir_is_null(mir_search_object(mu, d, &hops)))
-            vlog_lower_genvar_decl(&g, d);
+            vlog_lower_genvar_decl(&st->g, d);
          break;
       case V_LOCALPARAM:
          break;  // Always inlined for now
@@ -43382,7 +43539,7 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
       case V_SVA_DECL:
          break;
       case V_DPI_EXPORT:
-         vlog_lower_dpi_export(&g, d, body, qual,
+         vlog_lower_dpi_export(&st->g, d, body, qual,
                                mir_build_context_upref(mu, 0));
          break;
       case V_TASK_DECL:
@@ -43396,7 +43553,7 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
             vlog_note_spec(d);
          else {
             vlog_defer_class(mc, d, qual);
-            vlog_lower_class_statics(&g, d);
+            vlog_lower_class_statics(&st->g, d);
          }
          break;
       default:
@@ -43422,30 +43579,30 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
          mir_put_object(mu, d, var);
 
          if (vlog_has_value(d))
-            vlog_lower_net_assign(&g, d, hash_get(map, d));
+            vlog_lower_net_assign(&st->g, d, hash_get(map, d));
       }
       hash_free(alias_rep);
    }
 
-   mir_value_t self = mir_build_context_upref(mu, 0);
+   st->self = mir_build_context_upref(mu, 0);
 
    const bool is_gen_body = !!(vlog_flags(body) & VLOG_F_GEN_BODY);
    const bool islands_enabled =
       opt_get_int(OPT_RTL_ISLANDS) != RTL_ISLANDS_OFF
       && !opt_get_int(OPT_DEBUG_STMTS);
+   st->is_gen_body = is_gen_body;
+   st->islands_enabled = islands_enabled;
 
    if (is_gen_body && islands_enabled && parent != NULL)
       vlog_island_register_gen_scope(mc, qual, parent);
 
-   vlog_island_lower_ctx_t *island_ctx = NULL;
-   vlog_svsim_ctx_t *svsim_ctx = NULL;
    if (islands_enabled && !is_gen_body) {
       const bool is_mixed = vlog_instance_is_mixed(body, trans);
       // Any coverage observes the kernel signals: the design falls back
       vlog_island_set_pending(hide);
-      svsim_ctx = vlog_svsim_prepare(body, qual, is_mixed, mu,
-                                     cover_enabled(cover, COVER_MASK_ALL),
-                                     hide);
+      st->svsim_ctx = vlog_svsim_prepare(body, qual, is_mixed, mu,
+                                         cover_enabled(cover, COVER_MASK_ALL),
+                                         hide);
       vlog_island_set_pending(NULL);
 
       if (hide != NULL) {
@@ -43453,31 +43610,59 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
          // the order of their declarations
          for (int i = 0; i < vlog_ndecls; i++) {
             vlog_node_t d = vlog_decl(body, i);
-            if (!hset_contains(hide, d) || vlog_svsim_hidden(svsim_ctx, d))
+            if (!hset_contains(hide, d) || vlog_svsim_hidden(st->svsim_ctx, d))
                continue;
             else if (vlog_kind(d) == V_NET_DECL)
-               vlog_lower_net_decl(&g, d, hash_get(map, d), resfn, 0);
+               vlog_lower_net_decl(&st->g, d, hash_get(map, d), resfn, 0);
             else
-               vlog_lower_var_decl_ex(&g, d, hash_get(map, d),
+               vlog_lower_var_decl_ex(&st->g, d, hash_get(map, d),
                                       SIG_F_INIT_EVENT, true);
          }
       }
 
-      svsim_plan_t *plan = svsim_plan_current();
-      if (plan != NULL && svsim_ctx != NULL) {
-         A(vlog_node_t) lists[2] = { AINIT, AINIT };
-         vlog_svsim_kernel_refs(svsim_ctx, vlog_svsim_kernel_cb, lists);
-         svsim_plan_set_kernel(plan, body, lists[0].items, lists[0].count,
-                               lists[1].items, lists[1].count);
-         ACLEAR(lists[0]);
-         ACLEAR(lists[1]);
+      if (st->svsim_ctx != NULL && svsim_plan_current() != NULL) {
+         st->has_svsim_ctx = true;
+         vlog_svsim_kernel_refs(st->svsim_ctx, vlog_svsim_kernel_cb,
+                                st->kernel_lists);
       }
 
-      if (vlog_svsim_islands_needed(svsim_ctx))
-         island_ctx = vlog_island_lower_prepare(body, is_mixed,
-                                                mu, cover_counts);
+      if (vlog_svsim_islands_needed(st->svsim_ctx))
+         st->island_ctx = defer_shared
+            ? vlog_island_lower_prepare_deferred(body, is_mixed, mu,
+                                                 cover_counts)
+            : vlog_island_lower_prepare(body, is_mixed, mu, cover_counts);
    }
 
+   return st;
+}
+
+bool vlog_lower_instance_needs_shared_resolve(const vlog_inst_lower_t *st)
+{
+   return st->island_ctx != NULL && st->island_ctx->needs_shared_resolve;
+}
+
+void vlog_lower_instance_resolve_shared(vlog_inst_lower_t *st)
+{
+   if (st->island_ctx != NULL)
+      vlog_island_lower_resolve_shared(st->island_ctx, st->mc, st->body);
+}
+
+void vlog_lower_instance_emit(vlog_inst_lower_t *st)
+{
+   mir_context_t *mc = st->mc;
+   vlog_node_t body = st->body;
+   ident_t qual = st->qual;
+   ident_t parent = st->parent;
+   tree_t trans = st->trans;
+   mir_unit_t *mu = st->mu;
+   mir_value_t self = st->self;
+   vlog_island_lower_ctx_t *island_ctx = st->island_ctx;
+   vlog_svsim_ctx_t *svsim_ctx = st->svsim_ctx;
+   const bool is_gen_body = st->is_gen_body;
+   const bool islands_enabled = st->islands_enabled;
+   const int vlog_ndecls = vlog_decls(body);
+
+   int tcheck_idx = 0;
    const int nstmts = tree_stmts(trans);
    for (int i = 0; i < nstmts; i++) {
       tree_t wrap = tree_stmt(trans, i);
@@ -43536,32 +43721,30 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
          {
             mir_type_t t_offset = mir_offset_type(mu);
 
-            // TODO: Put name of the t-check to vlog AST ?
-            //       Name is retrieved at multiple places!
-            ident_t name;
+            const char *prefix;
             switch (vlog_subkind(s)) {
             case V_TCHECK_SETUP:
-               name = ident_uniq("$setup");
+               prefix = "$setup";
                break;
             case V_TCHECK_HOLD:
-               name = ident_uniq("$hold");
+               prefix = "$hold";
                break;
             case V_TCHECK_RECOVERY:
-               name = ident_uniq("$recovery");
+               prefix = "$recovery";
                break;
             case V_TCHECK_REMOVAL:
-               name = ident_uniq("$removal");
+               prefix = "$removal";
                break;
             default:
                should_not_reach_here();
                break;
             }
 
+            ident_t name = ident_sprintf("%s#%d", prefix, tcheck_idx++);
             ident_t sym = ident_prefix(qual, name, '.');
             mir_defer(mc, sym, qual, MIR_UNIT_PROCESS,
-                     vlog_lower_deferred, vlog_to_object(s));
+                      vlog_lower_deferred, vlog_to_object(s));
 
-            mir_value_t self = mir_build_context_upref(mu, 0);
             mir_value_t args[] = { self };
             mir_value_t closure = mir_build_closure(mu, sym, t_offset, args, 1);
             mir_value_t locus = mir_build_debug_locus(mu, tree_to_object(wrap));
@@ -43647,11 +43830,11 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
 
    mir_build_return(mu, MIR_NULL_VALUE);
 
-   vlog_lower_cleanup(&g);
+   vlog_lower_cleanup(&st->g);
 
-   hash_free(map);
-   if (hide != NULL)
-      hset_free(hide);
+   hash_free(st->map);
+   if (st->hide != NULL)
+      hset_free(st->hide);
 
    mir_optimise(mu, MIR_PASS_O1);
    mir_put_unit(mc, mu);
@@ -43660,6 +43843,38 @@ void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
    vlog_island_lower_free(island_ctx);
    vlog_svsim_emit_funcs(svsim_ctx, mc, body, qual);
    vlog_svsim_free(svsim_ctx);
+
+   st->island_ctx = NULL;
+   st->svsim_ctx = NULL;
+   st->map = NULL;
+   st->hide = NULL;
+}
+
+void vlog_lower_instance_finish(vlog_inst_lower_t *st, ident_t parent_cloned)
+{
+   if (parent_cloned != NULL && mir_unit_deferred_parent(st->mu) != NULL)
+      mir_unit_set_parent(st->mu, mir_get_shape(st->mc, parent_cloned));
+
+   svsim_plan_t *plan = svsim_plan_current();
+   if (plan != NULL && st->has_svsim_ctx)
+      svsim_plan_set_kernel(plan, st->body,
+                            st->kernel_lists[0].items,
+                            st->kernel_lists[0].count,
+                            st->kernel_lists[1].items,
+                            st->kernel_lists[1].count);
+
+   ACLEAR(st->kernel_lists[0]);
+   ACLEAR(st->kernel_lists[1]);
+   free(st);
+}
+
+void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
+                         tree_t trans, cover_data_t *cover, cover_obj_t cscope)
+{
+   vlog_inst_lower_t *st = vlog_lower_instance_prepare(
+      mc, body, parent, NULL, trans, cover, cscope, true, false);
+   vlog_lower_instance_emit(st);
+   vlog_lower_instance_finish(st, parent);
 }
 
 static void vlog_lower_island_always(vlog_gen_t *g, vlog_node_t s)

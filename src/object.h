@@ -121,7 +121,7 @@ STATIC_ASSERT(OBJECT_ALIGN >= sizeof(double));
          &((t)->object.items[__n]);                                     \
       })
 
-typedef uint16_t generation_t;
+typedef uint32_t generation_t;
 typedef uint16_t arena_key_t;
 
 typedef struct {
@@ -177,6 +177,8 @@ typedef struct _object_copy_ctx {
    void              *pred_context;
    void              *callback_context;
    hash_t            *copy_map;
+   arena_key_t        copy_arena0;
+   hset_t            *copy_arenas;
    unsigned           nroots;
    object_t          *roots[0];
 } object_copy_ctx_t;
@@ -282,5 +284,7 @@ object_t *object_from_locus(ident_t module, ptrdiff_t offset,
 void make_new_arena(void);
 void freeze_global_arena(void);
 void discard_global_arena(void);
+void object_arena_discard(object_arena_t *arena);
+void object_thread_cleanup(void);
 
 #endif   // _OBJECT_H

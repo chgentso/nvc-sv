@@ -233,6 +233,7 @@ typedef struct _mir_unit {
    unsigned         max_argspill;
    unsigned         num_vregs;
    mir_vreg_t      *vregs;
+   ident_t          deferred_parent;
 #ifdef DEBUG
    text_buf_t      *comments;
 #endif
@@ -274,6 +275,8 @@ typedef struct _mir_context {
    chash_t       *map;
    mem_pool_t    *pool;
    nvc_lock_t     pool_mtx;
+   nvc_lock_t     shape_mtx;
+   nvc_lock_t     defer_mtx;
    mir_cleanup_t *cleanups;
 } mir_context_t;
 

@@ -29,6 +29,7 @@ typedef struct {
    ident_t   ff_sym;
    ident_t   ff_sym_a;     // Speculative variants (NVC_ISLAND_SPEC)
    ident_t   ff_sym_ah;
+   char     *ff_key;
    bool      shared;
    bool      emit_fn;
 } vlog_island_dom_m3_t;
@@ -47,9 +48,11 @@ typedef struct {
    bool                 *sig_late;     // [isl->nsigs]
    vlog_island_dom_m3_t *doms;         // [isl->ndomains]
    ident_t               eval_sym;
+   char                 *comb_key;
    bool                  comb_shared;
    bool                  emit_comb;
    ident_t               reset_eval_sym;
+   char                 *reset_comb_key;
    bool                  reset_comb_shared;
    bool                  emit_reset_comb;
    bool                  skip_sv_reset;
@@ -64,12 +67,19 @@ typedef struct {
    vlog_island_m2_t   *islands;       // [plan->nislands]
    hset_t             *fused_stmts;
    unsigned            refs;          // Deferred speculative variants + 1
+   bool                needs_shared_resolve;
 } vlog_island_lower_ctx_t;
 
 vlog_island_lower_ctx_t *vlog_island_lower_prepare(vlog_node_t body,
                                                    bool is_mixed,
                                                    mir_unit_t *inst_mu,
                                                    bool cover_counts);
+vlog_island_lower_ctx_t *vlog_island_lower_prepare_deferred(vlog_node_t body,
+                                                            bool is_mixed,
+                                                            mir_unit_t *inst_mu,
+                                                            bool cover_counts);
+void vlog_island_lower_resolve_shared(vlog_island_lower_ctx_t *ctx,
+                                      mir_context_t *mc, vlog_node_t body);
 void vlog_island_lower_emit_init(vlog_island_lower_ctx_t *ctx,
                                  mir_unit_t *inst_mu, mir_value_t self);
 void vlog_island_lower_emit_funcs(vlog_island_lower_ctx_t *ctx,
@@ -78,6 +88,8 @@ void vlog_island_lower_emit_funcs(vlog_island_lower_ctx_t *ctx,
 void vlog_island_lower_free(vlog_island_lower_ctx_t *ctx);
 void vlog_island_lower_lazy_gen(bool allow);
 bool vlog_island_lower_keep_arena(void);
+bool vlog_island_lower_thread_kept_arena(void);
+void vlog_island_lower_reset_thread_kept_arena(void);
 void vlog_island_lower_forget(void);
 
 // While set, the declarations in DECLS count as signals of the instance

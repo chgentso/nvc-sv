@@ -24,6 +24,7 @@
 #include "svsim/svsim-census.h"
 #include "svsim/svsim-lower.h"
 #include "svsim/svsim.h"
+#include "thread.h"
 #include "mir/mir-node.h"
 #include "mir/mir-unit.h"
 #include "vlog/vlog-island-lower.h"
@@ -158,13 +159,15 @@ static bool svsim_run_fallback = false;
 static int svsim_stats_level(void)
 {
    static int level = -1;
-   if (level < 0) {
+   int v = relaxed_load(&level);
+   if (unlikely(v < 0)) {
       const char *env = getenv("NVC_SVSIM_STATS");
-      level = (env == NULL || *env == '\0') ? 0 : atoi(env);
-      if (level < 0)
-         level = 0;
+      v = (env == NULL || *env == '\0') ? 0 : atoi(env);
+      if (v < 0)
+         v = 0;
+      atomic_store(&level, v);
    }
-   return level;
+   return v;
 }
 
 // NVC_SVSIM_STRICT=1: a design-wide fallback of --sv-engine=fast to the RTL
@@ -180,11 +183,13 @@ static bool svsim_strict(void)
 static bool svsim_merge_enabled(void)
 {
    static int on = -1;
-   if (on < 0) {
+   int v = relaxed_load(&on);
+   if (unlikely(v < 0)) {
       const char *env = getenv("NVC_SVSIM_MERGE");
-      on = env == NULL || *env == '\0' || *env != '0';
+      v = env == NULL || *env == '\0' || *env != '0';
+      atomic_store(&on, v);
    }
-   return on;
+   return v;
 }
 
 const char *vlog_svsim_fallback_str(svsim_fallback_t why)
@@ -255,7 +260,9 @@ static bool svsim_excluded(ident_t qual)
    char *copy LOCAL = xstrdup(env);
    for (char *p = copy; *p; p++)
       *p = toupper_iso88591(*p);
-   for (char *tok = strtok(copy, ","); tok; tok = strtok(NULL, ",")) {
+   char *save = NULL;
+   for (char *tok = strtok_r(copy, ",", &save); tok;
+        tok = strtok_r(NULL, ",", &save)) {
       if (ident_glob(qual, tok, strlen(tok)))
          return true;
    }
@@ -1706,7 +1713,7 @@ static void compute_levels(svsim_model_t *m, const u32_list_t *topo)
    }
 }
 
-static const svsim_model_t *sort_model;
+static __thread const svsim_model_t *sort_model;
 
 static int cone_cmp(const void *pa, const void *pb)
 {
@@ -1877,11 +1884,13 @@ static uint32_t ff_shadow_words(svsim_model_t *m, const scone_t *c)
 static bool svsim_fast_enabled(void)
 {
    static int on = -1;
-   if (on < 0) {
+   int v = relaxed_load(&on);
+   if (unlikely(v < 0)) {
       const char *env = getenv("NVC_SVSIM_2S");
-      on = env != NULL && *env != '\0' && *env != '0';
+      v = env != NULL && *env != '\0' && *env != '0';
+      atomic_store(&on, v);
    }
-   return on;
+   return v;
 }
 
 // A continuous assignment that only moves bits (a reference, a constant
@@ -2601,6 +2610,8 @@ static svsim_model_t *svsim_model_build(vlog_node_t body, ident_t qual,
    return m;
 }
 
+static nvc_lock_t svsim_stats_lock = 0;
+
 vlog_svsim_ctx_t *vlog_svsim_prepare(vlog_node_t body, ident_t qual,
                                      bool is_mixed, mir_unit_t *inst_mu,
                                      bool cover_counts, hset_t *hide)
@@ -2616,6 +2627,7 @@ vlog_svsim_ctx_t *vlog_svsim_prepare(vlog_node_t body, ident_t qual,
 
    svsim_model_t *m = NULL;
    vlog_svsim_ctx_t *ctx = NULL;
+   svsim_desc_t d = {};
    if (why == SVSIM_FB_NONE) {
       if (is_mixed)
          why = SVSIM_FB_MIXED;
@@ -2636,27 +2648,30 @@ vlog_svsim_ctx_t *vlog_svsim_prepare(vlog_node_t body, ident_t qual,
       ctx->model = m;
       ctx->desc = build_desc(m, &(ctx->desc_size));
 
-      svsim_desc_t d;
       const char *err;
       if (!svsim_desc_parse(ctx->desc, ctx->desc_size, &d, &err))
          fatal_trace("svsim descriptor of %s: %s", istr(qual), err);
 
-      if (svsim_stats_level() > 0)
-         print_summary(m, &d);
-      if (svsim_stats_level() > 1)
-         dump_desc(m, &d);
-
       svsim_takeover(ctx, &d);
    }
-   else if (m != NULL && svsim_stats_level() > 0 && why == SVSIM_FB_COMB_CYCLE)
-      printf("SVSIM-DESC: %s cycle_cones=%u false_edges=%u\n", istr(qual),
-             m->n_cycle_cones, m->n_false_edges);
 
-   if (svsim_stats_level() > 0 && why == SVSIM_FB_NONE)
-      printf("SVSIM: %s svsim (%u cones)\n", istr(qual), m->n_live);
-   else if (svsim_stats_level() > 0)
-      printf("SVSIM: %s islands (%s)\n", istr(qual),
-             vlog_svsim_fallback_str(why));
+   if (svsim_stats_level() > 0) {
+      SCOPED_LOCK(svsim_stats_lock);
+      if (why == SVSIM_FB_NONE) {
+         print_summary(m, &d);
+         if (svsim_stats_level() > 1)
+            dump_desc(m, &d);
+         printf("SVSIM: %s svsim (%u cones)\n", istr(qual), m->n_live);
+      }
+      else {
+         if (m != NULL && why == SVSIM_FB_COMB_CYCLE)
+            printf("SVSIM-DESC: %s cycle_cones=%u false_edges=%u\n", istr(qual),
+                   m->n_cycle_cones, m->n_false_edges);
+         printf("SVSIM: %s islands (%s)\n", istr(qual),
+                vlog_svsim_fallback_str(why));
+      }
+      fflush(stdout);
+   }
 
    if (ctx != NULL && !ctx->takeover) {
       // The island lowering runs the whole body

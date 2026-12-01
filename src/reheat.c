@@ -28,16 +28,19 @@
 #include "phase.h"
 #include "rt/model.h"
 #include "svsim/svsim-auto.h"
+#include "thread.h"
 #include "tree.h"
 #include "vlog/vlog-island.h"
 #include "vlog/vlog-island-lower.h"
 #include "vlog/vlog-node.h"
+#include "vlog/vlog-number.h"
 #include "vlog/vlog-phase.h"
 #include "vlog/vlog-util.h"
 #include "vhdl/vhdl-island.h"
 #include "vhdl/vhdl-phase.h"
 
 #include <assert.h>
+#include <stdlib.h>
 
 typedef struct _reheat_ctx reheat_ctx_t;
 
@@ -137,23 +140,29 @@ static cover_obj_t reheat_cover_scope(cover_data_t *cover, ident_t dotted)
    return cover_get_obj(cover, inst, COV_ATTR_ROOT);
 }
 
+static lib_t reheat_body_lib(vlog_node_t body)
+{
+   ident_t libname = ident_until(vlog_ident(body), '.');
+   lib_t lib = libname != NULL ? lib_find(libname) : NULL;
+   return lib != NULL ? lib : lib_work();
+}
+
+static void reheat_set_find_mod(bool has_config, lib_t lib)
+{
+   if (!has_config)
+      vlog_island_set_find_mod(lib != NULL ? reheat_find_mod : NULL, lib);
+}
+
 static void reheat_lower_vlog_instance(const reheat_ctx_t *ctx,
                                        vlog_node_t body, ident_t parent_cloned,
                                        tree_t b, ident_t dotted)
 {
-   if (!ctx->has_config) {
-      ident_t libname = ident_until(vlog_ident(body), '.');
-      lib_t lib = libname != NULL ? lib_find(libname) : NULL;
-      if (lib == NULL)
-         lib = lib_work();
-      vlog_island_set_find_mod(reheat_find_mod, lib);
-   }
+   reheat_set_find_mod(ctx->has_config, reheat_body_lib(body));
 
    vlog_lower_instance(ctx->mir, body, parent_cloned, b, ctx->cover,
                        reheat_cover_scope(ctx->cover, dotted));
 
-   if (!ctx->has_config)
-      vlog_island_set_find_mod(NULL, NULL);
+   reheat_set_find_mod(ctx->has_config, NULL);
 }
 
 static void reheat_lower_verilog(tree_t b, const reheat_ctx_t *parent,
@@ -186,6 +195,320 @@ static void reheat_lower_verilog(tree_t b, const reheat_ctx_t *parent,
       if (tree_kind(s) == T_BLOCK)
          reheat_lower_verilog(s, parent, tree_ident2(hier));
    }
+}
+
+typedef struct {
+   vlog_node_t        body;
+   ident_t            parent_cloned;
+   ident_t            dotted;
+   tree_t             trans;
+   lib_t              lib;
+   cover_obj_t        cscope;
+   vlog_inst_lower_t *lower;
+   uint32_t           weight;
+   unsigned           prep_worker;
+   bool               is_gen;
+   bool               needs_b;
+} reheat_inst_t;
+
+typedef struct {
+   tree_t  b;
+   ident_t parent_cloned;
+   int     inst_idx;
+} reheat_blk_t;
+
+typedef struct {
+   A(reheat_inst_t) insts;
+   A(reheat_blk_t)  blocks;
+   hset_t          *seen_bodies;
+   cover_data_t    *cover;
+} reheat_collect_t;
+
+static void reheat_collect_verilog(tree_t b, ident_t parent_cloned,
+                                   reheat_collect_t *col)
+{
+   tree_t hier = tree_decl(b, 0);
+   assert(tree_kind(hier) == T_HIER);
+
+   if (tree_subkind(hier) != T_VERILOG || reheat_is_vhdl_shim(b))
+      return;
+
+   vlog_node_t body = tree_vlog(tree_ref(hier));
+
+   int inst_idx = -1;
+   if (!hset_contains(col->seen_bodies, body)) {
+      hset_insert(col->seen_bodies, body);
+      inst_idx = (int)col->insts.count;
+      const ident_t dotted = tree_ident(hier);
+      reheat_inst_t item = {
+         .body          = body,
+         .parent_cloned = parent_cloned,
+         .dotted        = dotted,
+         .trans         = b,
+         .lib           = reheat_body_lib(body),
+         .cscope        = reheat_cover_scope(col->cover, dotted),
+         .weight        = (uint32_t)(vlog_stmts(body) + vlog_decls(body)),
+         .is_gen        = !!(vlog_flags(body) & VLOG_F_GEN_BODY),
+      };
+      APUSH(col->insts, item);
+   }
+
+   reheat_blk_t blk = {
+      .b             = b,
+      .parent_cloned = parent_cloned,
+      .inst_idx      = inst_idx,
+   };
+   APUSH(col->blocks, blk);
+
+   const int nstmts = tree_stmts(b);
+   for (int i = 0; i < nstmts; i++) {
+      tree_t s = tree_stmt(b, i);
+      if (tree_kind(s) == T_BLOCK)
+         reheat_collect_verilog(s, tree_ident2(hier), col);
+   }
+}
+
+typedef struct {
+   mir_context_t *mc;
+   cover_data_t  *cover;
+   bool           has_config;
+   reheat_inst_t *insts;
+   unsigned       ninsts;
+   unsigned      *work;
+   unsigned       nwork;
+   unsigned       next_a;
+   unsigned       next_b;
+   bool           need_b;
+   bool          *worker_keep_arena;
+   barrier_t     *bar1;
+   barrier_t     *bar2;
+   barrier_t     *bar3;
+} reheat_par_state_t;
+
+typedef struct {
+   reheat_par_state_t *st;
+   unsigned            id;
+} reheat_worker_arg_t;
+
+static reheat_inst_t *sort_insts_ctx = NULL;
+
+static int reheat_lpt_cmp(const void *pa, const void *pb)
+{
+   const unsigned ia = *(const unsigned *)pa;
+   const unsigned ib = *(const unsigned *)pb;
+   const uint32_t wa = sort_insts_ctx[ia].weight;
+   const uint32_t wb = sort_insts_ctx[ib].weight;
+   if (wa != wb)
+      return wa > wb ? -1 : 1;
+   return ia < ib ? -1 : (ia > ib ? 1 : 0);
+}
+
+static void reheat_retained_arena_free(void *arg)
+{
+   object_arena_t *arena = arg;
+   object_arena_discard(arena);
+}
+
+static void reheat_par_run(reheat_par_state_t *st, unsigned id)
+{
+   if (id > 0)
+      make_new_arena();
+
+   for (;;) {
+      const unsigned wi = atomic_fetch_add(&st->next_a, 1);
+      if (wi >= st->nwork)
+         break;
+
+      reheat_inst_t *item = &st->insts[st->work[wi]];
+      item->prep_worker = id;
+      reheat_set_find_mod(st->has_config, item->lib);
+
+      item->lower = vlog_lower_instance_prepare(
+         st->mc, item->body, NULL, item->parent_cloned,
+         item->trans, st->cover, item->cscope, false, true);
+
+      if (vlog_lower_instance_needs_shared_resolve(item->lower)) {
+         item->needs_b = true;
+         atomic_store(&st->need_b, true);
+      }
+      else {
+         vlog_island_lower_reset_thread_kept_arena();
+         vlog_lower_instance_emit(item->lower);
+         if (vlog_island_lower_thread_kept_arena())
+            atomic_store(&st->worker_keep_arena[id], true);
+      }
+
+      reheat_set_find_mod(st->has_config, NULL);
+   }
+
+   barrier_wait(st->bar1);
+
+   if (id == 0 && atomic_load(&st->need_b)) {
+      for (unsigned i = 0; i < st->ninsts; i++) {
+         if (st->insts[i].needs_b)
+            vlog_lower_instance_resolve_shared(st->insts[i].lower);
+      }
+   }
+
+   barrier_wait(st->bar2);
+
+   if (atomic_load(&st->need_b)) {
+      for (;;) {
+         const unsigned wi = atomic_fetch_add(&st->next_b, 1);
+         if (wi >= st->nwork)
+            break;
+
+         reheat_inst_t *item = &st->insts[st->work[wi]];
+         if (!item->needs_b)
+            continue;
+
+         reheat_set_find_mod(st->has_config, item->lib);
+         vlog_island_lower_reset_thread_kept_arena();
+         vlog_lower_instance_emit(item->lower);
+         if (vlog_island_lower_thread_kept_arena())
+            atomic_store(&st->worker_keep_arena[item->prep_worker], true);
+         reheat_set_find_mod(st->has_config, NULL);
+      }
+   }
+
+   // Sub-pass B workers may still be reading AST copies allocated during
+   // Sub-pass A in another worker's arena until all workers reach bar3.
+   barrier_wait(st->bar3);
+
+   if (id > 0) {
+      reheat_set_find_mod(st->has_config, NULL);
+
+      object_arena_t *arena = detach_global_arena();
+      if (arena != NULL) {
+         if (atomic_load(&st->worker_keep_arena[id]))
+            mir_context_on_free(st->mc, reheat_retained_arena_free, arena);
+         else
+            object_arena_discard(arena);
+      }
+
+      vlog_number_thread_cleanup();
+      object_thread_cleanup();
+   }
+}
+
+static void *reheat_worker_entry(void *arg)
+{
+   reheat_worker_arg_t *wa = arg;
+   reheat_par_run(wa->st, wa->id);
+   return NULL;
+}
+
+static void reheat_lower_verilog_all(tree_t top, int ntops,
+                                     const reheat_ctx_t *ctx, int threads)
+{
+   if (threads <= 1) {
+      for (int i = 0; i < ntops; i++)
+         reheat_lower_verilog(tree_stmt(top, i), ctx, NULL);
+      return;
+   }
+
+   reheat_collect_t col = {
+      .insts       = AINIT,
+      .blocks      = AINIT,
+      .seen_bodies = hset_new(64),
+      .cover       = ctx->cover,
+   };
+
+   for (int i = 0; i < ntops; i++)
+      reheat_collect_verilog(tree_stmt(top, i), NULL, &col);
+
+   hset_free(col.seen_bodies);
+
+   unsigned *work LOCAL = xmalloc_array(MAX(col.insts.count, 1u),
+                                        sizeof(unsigned));
+   unsigned nwork = 0;
+   for (unsigned i = 0; i < col.insts.count; i++) {
+      if (!col.insts.items[i].is_gen)
+         work[nwork++] = i;
+   }
+
+   if (nwork < 2) {
+      ACLEAR(col.insts);
+      ACLEAR(col.blocks);
+      for (int i = 0; i < ntops; i++)
+         reheat_lower_verilog(tree_stmt(top, i), ctx, NULL);
+      return;
+   }
+
+   // Phase 1 (serial): deterministic driver discovery, coverage bind, ifaces
+   const bool cover_tags =
+      cover_enabled(ctx->cover, COVER_MASK_STMT | COVER_MASK_BRANCH
+                    | COVER_MASK_TOGGLE);
+   for (unsigned i = 0; i < col.insts.count; i++) {
+      reheat_inst_t *item = &col.insts.items[i];
+      reheat_set_find_mod(ctx->has_config, item->lib);
+      vlog_find_multi_driver_nets_body(ctx->mir, item->body);
+      if (cover_tags && !cover_is_null(item->cscope))
+         vlog_cover_bind(item->body, ctx->cover, item->cscope);
+      if (vlog_flags(item->body) & VLOG_F_INTERFACE)
+         vlog_note_iface_body(item->body);
+      reheat_set_find_mod(ctx->has_config, NULL);
+   }
+
+   sort_insts_ctx = col.insts.items;
+   qsort(work, nwork, sizeof(unsigned), reheat_lpt_cmp);
+   sort_insts_ctx = NULL;
+
+   // Phase 2 (parallel): prepare + emit non-generate instance bodies
+   const unsigned nw = MIN((unsigned)threads, nwork);
+   bool *worker_keep_arena LOCAL = xcalloc_array(nw, sizeof(bool));
+   reheat_par_state_t st = {
+      .mc                = ctx->mir,
+      .cover             = ctx->cover,
+      .has_config        = ctx->has_config,
+      .insts             = col.insts.items,
+      .ninsts            = col.insts.count,
+      .work              = work,
+      .nwork             = nwork,
+      .worker_keep_arena = worker_keep_arena,
+      .bar1              = barrier_new(nw),
+      .bar2              = barrier_new(nw),
+      .bar3              = barrier_new(nw),
+   };
+
+   nvc_thread_t **workers LOCAL = xcalloc_array(nw, sizeof(nvc_thread_t *));
+   reheat_worker_arg_t *wargs LOCAL =
+      xcalloc_array(nw, sizeof(reheat_worker_arg_t));
+
+   for (unsigned id = 1; id < nw; id++) {
+      wargs[id].st = &st;
+      wargs[id].id = id;
+      workers[id] = thread_create(reheat_worker_entry, &wargs[id],
+                                  "vlog-lower-%u", id);
+   }
+
+   reheat_par_run(&st, 0);
+
+   for (unsigned id = 1; id < nw; id++)
+      thread_join(workers[id]);
+
+   barrier_free(st.bar1);
+   barrier_free(st.bar2);
+   barrier_free(st.bar3);
+
+   // Phase 3 (serial DFS): finish non-gen parents, lower gen bodies, lower blocks
+   for (unsigned i = 0; i < col.blocks.count; i++) {
+      const reheat_blk_t *blk = &col.blocks.items[i];
+      if (blk->inst_idx >= 0) {
+         reheat_inst_t *item = &col.insts.items[blk->inst_idx];
+         if (item->is_gen)
+            reheat_lower_vlog_instance(ctx, item->body, item->parent_cloned,
+                                       item->trans, item->dotted);
+         else
+            vlog_lower_instance_finish(item->lower, item->parent_cloned);
+         hset_insert(ctx->instances, item->body);
+      }
+      vlog_lower_block(ctx->mir, blk->parent_cloned, blk->b);
+      hset_insert(ctx->lowered_blocks, blk->b);
+   }
+
+   ACLEAR(col.insts);
+   ACLEAR(col.blocks);
 }
 
 static void reheat_block(tree_t b, const reheat_ctx_t *parent)
@@ -325,9 +648,9 @@ void reheat(tree_t top, unit_registry_t *ur, mir_context_t *mc,
    make_new_arena();
 
    vlog_island_lower_lazy_gen(true);
+   vlog_island_lower_reset_thread_kept_arena();
 
-   for (int i = 0; i < ntops; i++)
-      reheat_lower_verilog(tree_stmt(top, i), &ctx, NULL);
+   reheat_lower_verilog_all(top, ntops, &ctx, opt_get_int(OPT_LOWER_THREADS));
 
    for (int i = 0; i < ntops; i++)
       reheat_block(tree_stmt(top, i), &ctx);
@@ -335,8 +658,14 @@ void reheat(tree_t top, unit_registry_t *ur, mir_context_t *mc,
    vlog_island_lower_lazy_gen(false);
 
    // Deferred island variants may read objects made while lowering
-   if (vlog_island_lower_keep_arena() || !discard_global_arena_if_last())
-      detach_global_arena();
+   object_arena_t *lower_arena = detach_global_arena();
+   if (lower_arena != NULL) {
+      if (vlog_island_lower_keep_arena()
+          || vlog_island_lower_thread_kept_arena())
+         mir_context_on_free(mc, reheat_retained_arena_free, lower_arena);
+      else
+         object_arena_discard(lower_arena);
+   }
    if (saved_arena != NULL)
       attach_global_arena(saved_arena);
 

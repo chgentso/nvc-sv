@@ -22,6 +22,7 @@
 #include "object.h"
 #include "option.h"
 #include "rt/island.h"
+#include "thread.h"
 #include "vlog/vlog-island.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
@@ -33,10 +34,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-static vlog_find_mod_fn_t island_find_mod = NULL;
-static void *island_find_mod_ctx = NULL;
-static vlog_node_t last_analyzed_body = NULL;
-static bool last_analyzed_is_mixed = false;
+static __thread vlog_find_mod_fn_t island_find_mod = NULL;
+static __thread void *island_find_mod_ctx = NULL;
+static __thread vlog_node_t last_analyzed_body = NULL;
+static __thread bool last_analyzed_is_mixed = false;
 
 vlog_node_t vlog_island_inst_mod(vlog_node_t list)
 {
@@ -5372,11 +5373,14 @@ vlog_island_plan_t *vlog_island_analyze_flat(vlog_node_t body, bool is_mixed)
 // A statement of an ordinary body is found by its node; the processes of a
 // generate block are lowered from copies of the statement the analysis
 // expanded, so they are found by name within the module that owns the block
-static hset_t *kernel_stmts;
-static hash_t *kernel_gen;
+static hset_t    *kernel_stmts;
+static hash_t    *kernel_gen;
+static nvc_lock_t kernel_lock = 0;
 
 static void note_two_state_proc(ident_t root, const island_proc_t *ip)
 {
+   SCOPED_LOCK(kernel_lock);
+
    if (kernel_stmts == NULL)
       kernel_stmts = hset_new(64);
 
@@ -5398,6 +5402,8 @@ static void note_two_state_proc(ident_t root, const island_proc_t *ip)
 
 bool vlog_island_kernel_two_state(vlog_node_t stmt, ident_t root)
 {
+   SCOPED_LOCK(kernel_lock);
+
    if (kernel_stmts != NULL && hset_contains(kernel_stmts, stmt))
       return true;
 

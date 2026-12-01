@@ -22,6 +22,7 @@
 #include "svsim/svsim.h"
 #include "svsim/svsim-lower.h"
 #include "svsim/svsim-rt.h"
+#include "thread.h"
 
 #include <string.h>
 #include <inttypes.h>
@@ -4042,6 +4043,37 @@ START_TEST(test_rt_slink_diff_dispatch)
 }
 END_TEST
 
+START_TEST(test_lower_threads_option)
+{
+   unsetenv("NVC_LOWER_THREADS");
+   unsetenv("NVC_MAX_THREADS");
+   set_default_options();
+
+   const int def = opt_get_int(OPT_LOWER_THREADS);
+   ck_assert_int_eq(def, MIN(8, MAX(1, (int)thread_max_workers())));
+
+   setenv("NVC_LOWER_THREADS", "1", 1);
+   set_default_options();
+   ck_assert_int_eq(opt_get_int(OPT_LOWER_THREADS), 1);
+
+   setenv("NVC_LOWER_THREADS", "4", 1);
+   set_default_options();
+   ck_assert_int_eq(opt_get_int(OPT_LOWER_THREADS), 4);
+
+   setenv("NVC_LOWER_THREADS", "8", 1);
+   set_default_options();
+   ck_assert_int_eq(opt_get_int(OPT_LOWER_THREADS), 8);
+
+   setenv("NVC_LOWER_THREADS", "9999", 1);
+   set_default_options();
+   ck_assert_int_eq(opt_get_int(OPT_LOWER_THREADS),
+                    MAX(1, MAX_THREADS - 1 - 4));
+
+   unsetenv("NVC_LOWER_THREADS");
+   set_default_options();
+}
+END_TEST
+
 Suite *get_svsim_tests(void)
 {
    Suite *s = suite_create("svsim");
@@ -4073,6 +4105,7 @@ Suite *get_svsim_tests(void)
    tcase_add_test(tc, test_rt_slink_map_and_wide);
    tcase_add_test(tc, test_rt_slink_safety_and_edges);
    tcase_add_test(tc, test_rt_slink_diff_dispatch);
+   tcase_add_test(tc, test_lower_threads_option);
    suite_add_tcase(s, tc);
 
    return s;

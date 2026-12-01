@@ -21,6 +21,7 @@
 #include "diag.h"
 #include "hash.h"
 #include "ident.h"
+#include "thread.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-phase.h"
 #include "vlog/vlog-util.h"
@@ -77,10 +78,13 @@ typedef struct {
    uint32_t count;
 } toggle_info_t;
 
-static hash_t *body_maps = NULL;   // Name of body to body_tags_t
+static hash_t     *body_maps = NULL;   // Name of body to body_tags_t
+static nvc_lock_t  cover_lock = 0;
 
 static body_tags_t *vlog_cover_body_tags(ident_t body, bool create)
 {
+   assert_lock_held(&cover_lock);
+
    if (body_maps == NULL) {
       if (!create)
          return NULL;
@@ -313,6 +317,10 @@ bool vlog_cover_wants_stmt(vlog_node_t s)
 
 bool vlog_cover_is_body(ident_t name)
 {
+   if (load_acquire(&body_maps) == NULL)
+      return false;
+
+   SCOPED_LOCK(cover_lock);
    return vlog_cover_body_tags(name, false) != NULL;
 }
 
@@ -529,6 +537,10 @@ static bool vlog_cover_bit_names(vlog_node_t type, const char *prefix,
 bool vlog_cover_toggle(ident_t body, vlog_node_t decl, uint32_t *tag,
                        unsigned *count)
 {
+   if (load_acquire(&body_maps) == NULL)
+      return false;
+
+   SCOPED_LOCK(cover_lock);
    body_tags_t *bt = vlog_cover_body_tags(body, false);
    if (bt == NULL || bt->toggle == NULL)
       return false;
@@ -944,11 +956,17 @@ static void vlog_cover_walk(vlog_node_t body, cover_data_t *db,
                       | COVER_MASK_TOGGLE))
       return;
 
+   body_tags_t *tags = NULL;
+   if (bind) {
+      SCOPED_LOCK(cover_lock);
+      tags = vlog_cover_body_tags(vlog_ident(body), true);
+   }
+
    vlog_cover_t g = {
       .db   = db,
       .inst = cover_get_obj(db, cs, COV_ATTR_INST),
       .bind = bind,
-      .tags = bind ? vlog_cover_body_tags(vlog_ident(body), true) : NULL,
+      .tags = tags,
    };
 
    vlog_cover_find_ignored(&g, body);
@@ -1047,6 +1065,10 @@ static bool vlog_cover_lookup(hash_t *map, vlog_node_t v, uint32_t *tag)
 bool vlog_cover_tag(ident_t body, vlog_node_t v, cover_item_kind_t kind,
                     uint32_t *tag)
 {
+   if (load_acquire(&body_maps) == NULL)
+      return false;
+
+   SCOPED_LOCK(cover_lock);
    body_tags_t *bt = vlog_cover_body_tags(body, false);
    if (bt == NULL)
       return false;

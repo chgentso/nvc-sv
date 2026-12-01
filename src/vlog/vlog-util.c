@@ -19,6 +19,7 @@
 #include "ident.h"
 #include "hash.h"
 #include "lib.h"
+#include "thread.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
 #include "vlog/vlog-phase.h"
@@ -1001,12 +1002,17 @@ static vlog_node_t virtual_find_decl(vlog_node_t v)
    assert(vlog_kind(v) == V_MEMBER_REF || vlog_kind(v) == V_METHOD_CALL);
 
    static hash_t *cache = NULL;
-   if (cache == NULL)
-      cache = hash_new(16);
+   static nvc_lock_t cache_lock = 0;
 
-   vlog_node_t decl = hash_get(cache, v);
-   if (decl != NULL)
-      return decl;
+   {
+      SCOPED_LOCK(cache_lock);
+      if (cache == NULL)
+         cache = hash_new(16);
+
+      vlog_node_t decl = hash_get(cache, v);
+      if (decl != NULL)
+         return decl;
+   }
 
    vlog_node_t iface = vlog_virtual_iface(vlog_get_type(vlog_value(v)));
    if (iface == NULL)
@@ -1049,6 +1055,7 @@ static vlog_node_t virtual_find_decl(vlog_node_t v)
       }
 
       if (vlog_ident(d) == id || (alt != NULL && vlog_ident(d) == alt)) {
+         SCOPED_LOCK(cache_lock);
          hash_put(cache, v, d);
          return d;
       }
@@ -1060,6 +1067,7 @@ static vlog_node_t virtual_find_decl(vlog_node_t v)
    // the field of that member
    vlog_node_t field;
    if (!method && virtual_joined(iface, id, &field) != NULL) {
+      SCOPED_LOCK(cache_lock);
       hash_put(cache, v, field);
       return field;
    }
@@ -1211,11 +1219,11 @@ bool vlog_is_scan_target(vlog_node_t call, int n)
    // integral value to
 
    static ident_t fscanf_i, sscanf_i, plusargs_i;
-   if (fscanf_i == NULL) {
-      fscanf_i = ident_new("$fscanf");
-      sscanf_i = ident_new("$sscanf");
-      plusargs_i = ident_new("$value$plusargs");
-   }
+   INIT_ONCE({
+         fscanf_i = ident_new("$fscanf");
+         sscanf_i = ident_new("$sscanf");
+         plusargs_i = ident_new("$value$plusargs");
+      });
 
    if (vlog_kind(call) != V_SYS_FCALL && vlog_kind(call) != V_SYS_TCALL)
       return false;
@@ -2393,8 +2401,8 @@ typedef struct {
    vlog_node_t type;
 } type_override_t;
 
-static type_override_t type_overrides[32];
-static int ntype_overrides = 0;
+static __thread type_override_t type_overrides[32];
+static __thread int ntype_overrides = 0;
 
 void vlog_push_type_override(vlog_node_t decl, vlog_node_t type)
 {
@@ -2960,8 +2968,8 @@ bool vlog_block_is_named(tree_t b, ident_t name)
    return ident_casecmp(ident_new(dot ? dot + 1 : mod), name);
 }
 
-static tree_t mod_ref_alias = NULL;
-static ident_t mod_ref_alias_id = NULL;
+static __thread tree_t mod_ref_alias = NULL;
+static __thread ident_t mod_ref_alias_id = NULL;
 
 void vlog_set_mod_ref_alias(ident_t id, tree_t block)
 {

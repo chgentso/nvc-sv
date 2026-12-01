@@ -124,6 +124,7 @@ static bool        scan_filter = false;
 static unsigned    scan_visible = 0;
 static file_list_t loc_files;
 static nvc_lock_t  diag_lock   = 0;
+static nvc_lock_t  loc_lock    = 0;
 
 static __thread diag_consumer_t  consumer_fn = NULL;
 static __thread void            *consumer_ctx = NULL;
@@ -148,6 +149,8 @@ file_ref_t loc_file_ref(const char *name, const char *linebuf)
 {
    if (name == NULL)
       return FILE_INVALID;
+
+   SCOPED_LOCK(loc_lock);
 
    for (unsigned i = 0; i < loc_files.count; i++) {
       if (strcmp(loc_files.items[i].name_str, name) == 0)
@@ -186,16 +189,19 @@ file_ref_t loc_file_ref(const char *name, const char *linebuf)
 
 const char *loc_file_str(const loc_t *loc)
 {
-   if (loc->file_ref != FILE_INVALID)
-      return loc_file_data(loc)->name_str;
-   else
+   if (loc->file_ref == FILE_INVALID)
       return NULL;
+
+   SCOPED_LOCK(loc_lock);
+   return loc_file_data(loc)->name_str;
 }
 
 static const char *loc_abs_path(const loc_t *loc)
 {
    if (loc->file_ref == FILE_INVALID)
       return NULL;
+
+   SCOPED_LOCK(loc_lock);
 
    loc_file_t *data = loc_file_data(loc);
    if (data->abs_str != NULL)
@@ -243,6 +249,8 @@ const char *loc_get_source(const loc_t *loc)
        || loc->first_line == LINE_INVALID
        || loc->first_column == COLUMN_INVALID)
       return NULL;
+
+   SCOPED_LOCK(loc_lock);
 
    loc_file_t *file = loc_file_data(loc);
 

@@ -20,6 +20,7 @@
 #include "hash.h"
 #include "ident.h"
 #include "option.h"
+#include "thread.h"
 #include "tree.h"
 #include "svsim/svsim-auto.h"
 #include "vlog/vlog-island.h"
@@ -1037,6 +1038,8 @@ bool svsim_auto_lowered_as_chosen(void)
 bool svsim_auto_selects(vlog_node_t body)
 {
    if (auto_spec) {
+      static nvc_lock_t auto_lock = 0;
+      SCOPED_LOCK(auto_lock);
       if (!hset_contains(auto_spec_set, body)) {
          hset_insert(auto_spec_set, body);
          APUSH(auto_spec_bodies, body);

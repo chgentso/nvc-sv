@@ -16,14 +16,21 @@
 //
 
 #include "test_util.h"
+#include "array.h"
 #include "common.h"
+#include "hash.h"
 #include "ident.h"
 #include "lib.h"
+#include "lower.h"
+#include "mir/mir-priv.h"
+#include "mir/mir-structs.h"
+#include "mir/mir-unit.h"
 #include "object.h"
 #include "option.h"
 #include "phase.h"
 #include "prim.h"
 #include "rt/model.h"
+#include "rt/structs.h"
 #include "scan.h"
 #include "test_mir.h"
 #include "vlog/vlog-node.h"
@@ -33,6 +40,8 @@
 #include "vpi/vpi-model.h"
 
 #include <inttypes.h>
+#include <stdlib.h>
+#include <string.h>
 
 static vlog_node_t do_parse_only(vlog_kind_t kind)
 {
@@ -5206,6 +5215,279 @@ START_TEST(test_unsizedcat1)
 }
 END_TEST
 
+typedef struct {
+   ident_t name;
+   uint8_t digest[32];
+   bool    hashable;
+   int     kind;
+} par_hash_entry_t;
+
+static A(par_hash_entry_t) par_collect_buf = AINIT;
+
+static void par_collect_cb(const void *key, void *value)
+{
+   const int tag = pointer_tag(value);
+   if (tag != UNIT_GENERATED)
+      return;
+
+   mir_unit_t *mu = untag_pointer(value, mir_unit_t);
+   par_hash_entry_t e = {
+      .name = (ident_t)key,
+      .kind = mu->kind,
+   };
+   e.hashable = mir_unit_cache_hash(mu, e.digest, NULL);
+   APUSH(par_collect_buf, e);
+}
+
+static int par_hash_cmp(const void *pa, const void *pb)
+{
+   const par_hash_entry_t *a = pa;
+   const par_hash_entry_t *b = pb;
+   return strcmp(istr(a->name), istr(b->name));
+}
+
+static void run_reheat_parity_pass(tree_t e, int engine, int threads,
+                                   par_hash_entry_t **entries_out,
+                                   unsigned *nentries_out,
+                                   uint8_t *sig_out, size_t *sig_len)
+{
+   vlog_lower_forget_context();
+   opt_set_int(OPT_SV_ENGINE, engine);
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+   opt_set_int(OPT_LOWER_THREADS, threads);
+
+   mir_context_t *mc = mir_context_new();
+   unit_registry_t *ur = unit_registry_new(mc);
+   jit_t *j = jit_new(ur, mc);
+   vpi_context_t *vpi = vpi_context_new();
+   rt_model_t *m = model_new(j, NULL);
+
+   vlog_set_fold_context(mc, j);
+   reheat(e, ur, mc, NULL, m);
+   ck_assert_int_eq(error_count(), 0);
+   vpi_context_initialise(vpi, e, m, j, 0, NULL);
+
+   ATRIM(par_collect_buf, 0);
+   chash_iter(mc->map, par_collect_cb);
+   qsort(par_collect_buf.items, par_collect_buf.count,
+         sizeof(par_hash_entry_t), par_hash_cmp);
+
+   *nentries_out = par_collect_buf.count;
+   *entries_out = xmalloc_array(MAX(par_collect_buf.count, 1u),
+                                sizeof(par_hash_entry_t));
+   if (par_collect_buf.count > 0)
+      memcpy(*entries_out, par_collect_buf.items,
+             par_collect_buf.count * sizeof(par_hash_entry_t));
+   ACLEAR(par_collect_buf);
+
+   model_reset(m);
+   model_run(m, UINT64_MAX);
+   ck_assert_int_eq(error_count(), 0);
+
+   tree_t top_blk = tree_stmt(e, 0);
+   rt_scope_t *top_scope = find_scope(m, top_blk);
+   ck_assert_ptr_nonnull(top_scope);
+
+   rt_signal_t *out_sig = find_signal(top_scope, get_decl(top_blk, "out"), NULL);
+   ck_assert_ptr_nonnull(out_sig);
+   ck_assert_int_gt(out_sig->shared.size, 0);
+   ck_assert_int_le(out_sig->shared.size, 64);
+   *sig_len = out_sig->shared.size;
+   memcpy(sig_out, signal_value(out_sig), out_sig->shared.size);
+
+   model_free(m);
+   vpi_context_free(vpi);
+   jit_free(j);
+   unit_registry_free(ur);
+   mir_context_free(mc);
+   vlog_set_fold_context(NULL, NULL);
+   vlog_lower_forget_context();
+}
+
+START_TEST(test_parallel_lower_parity)
+{
+   static const char *src =
+      "module leaf_a #(parameter W = 8, K = 1) (\n"
+      "   input  logic         clk,\n"
+      "   input  logic         rst_n,\n"
+      "   input  logic [W-1:0] d,\n"
+      "   output logic [W-1:0] q,\n"
+      "   output logic [W-1:0] c\n"
+      ");\n"
+      "   always_ff @(posedge clk or negedge rst_n) begin\n"
+      "      if (!rst_n) q <= '0;\n"
+      "      else        q <= d + K;\n"
+      "   end\n"
+      "   assign c = q ^ (d + K);\n"
+      "endmodule\n"
+      "\n"
+      "module leaf_b #(parameter K = 3) (\n"
+      "   input  logic       clk,\n"
+      "   input  logic       rst_n,\n"
+      "   input  logic [7:0] a,\n"
+      "   input  logic [7:0] b,\n"
+      "   output logic [7:0] y\n"
+      ");\n"
+      "   logic [7:0] r;\n"
+      "   always_ff @(posedge clk or negedge rst_n) begin\n"
+      "      if (!rst_n) r <= 8'd0;\n"
+      "      else        r <= (a ^ b) + K;\n"
+      "   end\n"
+      "   always_comb y = r + (a & 8'h0f);\n"
+      "endmodule\n"
+      "\n"
+      "module leaf_c #(parameter S = 1) (\n"
+      "   input  logic       clk,\n"
+      "   input  logic       rst_n,\n"
+      "   input  logic [7:0] in0,\n"
+      "   output logic [7:0] out0\n"
+      ");\n"
+      "   logic [7:0] stage;\n"
+      "   always_ff @(posedge clk or negedge rst_n) begin\n"
+      "      if (!rst_n) stage <= 8'h5a;\n"
+      "      else        stage <= stage + in0 + S;\n"
+      "   end\n"
+      "   assign out0 = stage ^ 8'h3c;\n"
+      "endmodule\n"
+      "\n"
+      "module leaf_d (\n"
+      "   input  logic       clk,\n"
+      "   input  logic       rst_n,\n"
+      "   input  logic [7:0] x,\n"
+      "   output logic [7:0] z\n"
+      ");\n"
+      "   always_ff @(posedge clk or negedge rst_n) begin\n"
+      "      if (!rst_n) z <= 8'h11;\n"
+      "      else        z <= z + (x << 1) + 8'h01;\n"
+      "   end\n"
+      "endmodule\n"
+      "\n"
+      "module mid_gen (\n"
+      "   input  logic       clk,\n"
+      "   input  logic       rst_n,\n"
+      "   input  logic [7:0] x,\n"
+      "   output logic [7:0] y\n"
+      ");\n"
+      "   logic [7:0] g0, g1;\n"
+      "   leaf_a #(8, 2) u0 (.clk, .rst_n, .d(x), .q(g0), .c());\n"
+      "   leaf_b #(5)    u1 (.clk, .rst_n, .a(g0), .b(x), .y(g1));\n"
+      "   genvar i;\n"
+      "   logic [7:0] bank [2];\n"
+      "   generate\n"
+      "      for (i = 0; i < 2; i = i + 1) begin : lane\n"
+      "         always_ff @(posedge clk or negedge rst_n) begin\n"
+      "            if (!rst_n) bank[i] <= 8'h00;\n"
+      "            else        bank[i] <= x + i;\n"
+      "         end\n"
+      "      end\n"
+      "   endgenerate\n"
+      "   assign y = g1 + bank[0] + bank[1];\n"
+      "endmodule\n"
+      "\n"
+      "module mid_chain (\n"
+      "   input  logic       clk,\n"
+      "   input  logic       rst_n,\n"
+      "   input  logic [7:0] x,\n"
+      "   output logic [7:0] y\n"
+      ");\n"
+      "   logic [7:0] t0, t1, t2;\n"
+      "   leaf_a #(8, 4) u_a (.clk, .rst_n, .d(x),  .q(t0), .c(t1));\n"
+      "   leaf_c #(7)    u_c (.clk, .rst_n, .in0(t1), .out0(t2));\n"
+      "   leaf_d         u_d (.clk, .rst_n, .x(t2), .z(y));\n"
+      "endmodule\n"
+      "\n"
+      "module top;\n"
+      "   logic       clk;\n"
+      "   logic       rst_n;\n"
+      "   logic [7:0] seed;\n"
+      "   logic [7:0] y0, y1, y2, y3;\n"
+      "   logic [7:0] out;\n"
+      "\n"
+      "   leaf_a #(8, 1)  u_la (.clk, .rst_n, .d(seed), .q(y0), .c());\n"
+      "   leaf_b #(9)     u_lb (.clk, .rst_n, .a(seed), .b(y0), .y(y1));\n"
+      "   mid_gen         u_mg (.clk, .rst_n, .x(seed), .y(y2));\n"
+      "   mid_chain       u_mc (.clk, .rst_n, .x(seed), .y(y3));\n"
+      "   assign out = y0 ^ y1 ^ y2 ^ y3;\n"
+      "\n"
+      "   initial begin\n"
+      "      clk = 0;\n"
+      "      forever #5 clk = ~clk;\n"
+      "   end\n"
+      "\n"
+      "   initial begin\n"
+      "      rst_n = 0;\n"
+      "      seed = 8'd3;\n"
+      "      #12 rst_n = 1;\n"
+      "      repeat (12) begin\n"
+      "         @(posedge clk);\n"
+      "         seed <= seed + 8'd7;\n"
+      "      end\n"
+      "      #10 $finish;\n"
+      "   end\n"
+      "endmodule\n";
+
+   jit_t *j0 = get_jit();
+   mir_context_t *mc0 = get_mir();
+   unit_registry_t *ur0 = get_registry();
+   vpi_context_t *vpi0 = vpi_context_new();
+   vlog_set_fold_context(mc0, j0);
+
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, strlen(src), loc_file_ref("parity.sv", NULL),
+                     SOURCE_VERILOG);
+
+   vlog_node_t top = NULL;
+   for (;;) {
+      vlog_node_t m = vlog_parse();
+      if (m == NULL)
+         break;
+      lib_put_vlog(lib_work(), m);
+      vlog_check(m);
+      vlog_simp(m);
+      vlog_fold(m, mc0, j0);
+      top = m;
+   }
+   ck_assert_ptr_nonnull(top);
+   fail_if_errors();
+
+   rt_model_t *m0 = model_new(j0, NULL);
+   object_t *tops[1] = { vlog_to_object(top) };
+   tree_t e = elab(tops, 1, j0, ur0, mc0, NULL, NULL, m0);
+   ck_assert_ptr_nonnull(e);
+   model_free(m0);
+   vpi_context_free(vpi0);
+   vlog_set_fold_context(NULL, NULL);
+   fail_if_errors();
+
+   const int engines[2] = { SV_ENGINE_FAST, SV_ENGINE_ISLANDS };
+   for (int ei = 0; ei < 2; ei++) {
+      par_hash_entry_t *h1 = NULL, *h8 = NULL;
+      unsigned n1 = 0, n8 = 0;
+      uint8_t s1[64] = {}, s8[64] = {};
+      size_t len1 = 0, len8 = 0;
+
+      run_reheat_parity_pass(e, engines[ei], 1, &h1, &n1, s1, &len1);
+      run_reheat_parity_pass(e, engines[ei], 8, &h8, &n8, s8, &len8);
+
+      ck_assert_int_gt(n1, 8);
+      ck_assert_int_eq(n1, n8);
+      for (unsigned i = 0; i < n1; i++) {
+         ck_assert_ident_eq(h1[i].name, istr(h8[i].name));
+         ck_assert_int_eq(h1[i].kind, h8[i].kind);
+         ck_assert_int_eq(h1[i].hashable, h8[i].hashable);
+         if (h1[i].hashable)
+            ck_assert_mem_eq(h1[i].digest, h8[i].digest, 32);
+      }
+
+      ck_assert_int_eq(len1, len8);
+      ck_assert_mem_eq(s1, s8, len1);
+
+      free(h1);
+      free(h8);
+   }
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -5412,6 +5694,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_wreal1);
    tcase_add_test(tc, test_unsizedcat1);
    tcase_add_test(tc, test_fwdref1);
+   tcase_add_test(tc, test_parallel_lower_parity);
    suite_add_tcase(s, tc);
 
    return s;

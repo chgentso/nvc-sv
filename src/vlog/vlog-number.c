@@ -121,26 +121,36 @@ static bool bignum_cmp(const void *pa, const void *pb)
    return true;
 }
 
+static __thread void *bignum_cache = NULL;
+static __thread size_t bignum_cachesz = 0;
+
+void vlog_number_thread_cleanup(void)
+{
+   if (bignum_cache != NULL) {
+      ASAN_UNPOISON(bignum_cache, bignum_cachesz);
+      free(bignum_cache);
+      bignum_cache = NULL;
+      bignum_cachesz = 0;
+   }
+}
+
 static void bignum_scratch(int width, bool issigned, int count,
                            bignum_t *out[count])
 {
-   static __thread void *cache = NULL;
-   static __thread size_t cachesz = 0;
-
    const int nwords = MAX(1, BIGNUM_WORDS(width));
    const size_t size = sizeof(bignum_t) + nwords * 2 * sizeof(uint64_t);
    const size_t total_size = count * size;
 
-   if (total_size > cachesz) {
-      cache = xrealloc(cache, total_size);
-      cachesz = total_size;
+   if (total_size > bignum_cachesz) {
+      bignum_cache = xrealloc(bignum_cache, total_size);
+      bignum_cachesz = total_size;
    }
 
-   ASAN_POISON(cache + total_size, cachesz - total_size);
-   ASAN_UNPOISON(cache, total_size);
+   ASAN_POISON(bignum_cache + total_size, bignum_cachesz - total_size);
+   ASAN_UNPOISON(bignum_cache, total_size);
 
    for (int i = 0; i < count; i++) {
-      bignum_t *big = out[i] = cache + i * size;
+      bignum_t *big = out[i] = bignum_cache + i * size;
       big->width     = width;
       big->issigned  = issigned;
       big->isscratch = true;
@@ -224,6 +234,7 @@ static number_t number_intern(const bignum_t *in)
 {
    static mem_pool_t *pool = NULL;
    static ghash_t *hash = NULL;
+   static nvc_lock_t lock = 0;
 
    INIT_ONCE(
       pool = pool_new();
@@ -231,6 +242,8 @@ static number_t number_intern(const bignum_t *in)
    );
 
    assert(in->isscratch);
+
+   SCOPED_LOCK(lock);
 
    bignum_t *bn = ghash_get(hash, in);
    if (bn == NULL) {

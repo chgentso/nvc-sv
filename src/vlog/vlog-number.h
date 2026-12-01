@@ -72,6 +72,7 @@ uint32_t number_hash(number_t n);
 
 void number_write(number_t val, fbuf_t *f);
 number_t number_read(fbuf_t *f);
+void vlog_number_thread_cleanup(void);
 
 number_t number_add(number_t a, number_t b);
 
