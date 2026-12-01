@@ -3699,3 +3699,4 @@ svsim_elab_mir_vhdl_isl1 shell
 blackbox4       shell
 scan_iface1     shell
 svsrandom2      verilog
+statusfile1     shell

@@ -7811,6 +7811,31 @@ int64_t model_now(rt_model_t *m, unsigned *deltas)
    return m->now;
 }
 
+void model_status_snapshot(const rt_model_t *m, uint64_t *now_fs,
+                           unsigned *delta)
+{
+   *now_fs = relaxed_load(&m->now);
+   const int iter = relaxed_load(&m->iteration);
+   *delta = iter > 0 ? (unsigned)iter : 0;
+}
+
+const char *model_status_reason(const rt_model_t *m, uint64_t stop_time,
+                                int exit_status, bool interrupted)
+{
+   if (interrupted)
+      return "interrupted";
+   else if (exit_status != 0)
+      return "fatal";
+   else if (m->finished)
+      return "finish";
+   else if (stop_time != TIME_HIGH && !m->force_stop
+            && heap_size(m->eventq_heap) > 0
+            && heap_min_key(m->eventq_heap) > stop_time)
+      return "stop_time";
+   else
+      return "normal";
+}
+
 int64_t model_next_time(rt_model_t *m)
 {
    if (heap_size(m->eventq_heap) == 0)

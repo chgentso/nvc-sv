@@ -40,6 +40,7 @@
 #include "rt/model.h"
 #include "rt/mspace.h"
 #include "rt/rorder.h"
+#include "rt/status.h"
 #include "rt/wave.h"
 #include "svsim/svsim-plan.h"
 #include "scan.h"
@@ -348,6 +349,7 @@ enum {
    OPT_CLI_ACCESS,
    OPT_CLI_ACCESS_FILE,
    OPT_CLI_ACCESS_REPORT,
+   OPT_CLI_STATUS_FILE,
 };
 
 static void parse_rtl_islands_option(const char *arg)
@@ -1494,6 +1496,7 @@ static int parse_stop_delta(const char *str)
 static void ctrl_c_handler(void *arg)
 {
    rt_model_t *model = arg;
+   rt_status_note_interrupt();
    model_interrupt(model);
 }
 
@@ -1592,6 +1595,7 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
       { "trace",         no_argument,       0, 't' },
       { "profile",       no_argument,       0, 'p' },   // DEPRECATED 1.14
       { "stop-time",     required_argument, 0, 's' },
+      { "status-file",   required_argument, 0, OPT_CLI_STATUS_FILE },
       { "stats",         no_argument,       0, 'S' },
       { "wave",          optional_argument, 0, 'w' },
       { "stop-delta",    required_argument, 0, 'd' },
@@ -1629,6 +1633,7 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
    const char   *wave_fname = NULL;
    const char   *gtkw_fname = NULL;
    const char   *pli_plugins = NULL;
+   const char   *status_fname = NULL;
    bool          clear_jit_cache = false;
 
    static bool have_run = false;
@@ -1791,6 +1796,11 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
          break;
       case OPT_CLI_ACCESS_REPORT:
          access_set_report(optarg);
+         break;
+      case OPT_CLI_STATUS_FILE:
+         if (*optarg == '\0')
+            fatal("invalid $bold$--status-file$$: path cannot be empty");
+         status_fname = optarg;
          break;
       default:
          should_not_reach_here();
@@ -1959,11 +1969,15 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
       model_set_phase_cb(state->model, END_TIME_STEP,
                          enable_ieee_warnings_cb, state);
 
+   rt_status_t *status = rt_status_start(status_fname, state->model, stop_time);
+
    model_run(state->model, stop_time);
 
    set_ctrl_c_handler(NULL, NULL);
 
    const int rc = model_exit_status(state->model);
+
+   rt_status_stop(status, rc);
 
    if (dumper != NULL)
       wave_dumper_free(dumper);
@@ -3365,6 +3379,8 @@ static void usage(void)
            { "--stats", "Print time and memory usage at end of run" },
            { "--stop-delta=N", "Stop after N delta cycles (default 10000)" },
            { "--stop-time=T", "Stop after simulation time T (e.g. 5ns)" },
+           { "--status-file=PATH",
+             "Write periodic JSON simulation status to PATH while running" },
            { "--threads=<N|auto>",
              "Number of simulation threads (1..64 or auto, default 1)" },
            { "--trace", "Trace simulation events" },
