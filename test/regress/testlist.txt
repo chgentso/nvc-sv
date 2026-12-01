@@ -3693,3 +3693,4 @@ vlog_port_collapse_gen1 shell
 svsim_slink1    shell
 svsim_elab_mir1 shell
 svsim_elab_mir2 shell
+svsim_alias1    shell

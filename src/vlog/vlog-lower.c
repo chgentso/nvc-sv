@@ -43212,7 +43212,7 @@ static void vlog_hide_init_ref_cb(vlog_node_t v, void *context)
 
 static hset_t *vlog_svsim_hide_set(vlog_node_t body, tree_t trans,
                                    mir_unit_t *mu, cover_data_t *cover,
-                                   hash_t *alias_rep)
+                                   hset_t *alias_nets)
 {
    // With an access plan (--access not full) the nets the plan hides in
    // every instance of a body svsim may run get no kernel signal yet:
@@ -43275,7 +43275,7 @@ static hset_t *vlog_svsim_hide_set(vlog_node_t body, tree_t trans,
                          & (VLOG_F_SIGNAL_STATIC | VLOG_F_USERNET)))
           || vlog_nettype_of(d) != NULL || vlog_is_real(d)
           || vlog_is_dynamic_type(vlog_get_type(d))
-          || (alias_rep != NULL && hash_get(alias_rep, d) != NULL)
+          || (alias_nets != NULL && hset_contains(alias_nets, d))
           || !mir_is_null(mir_search_object(mu, d, &hops))   // Port
           || !svsim_plan_body_hidden(plan, body, d))
          continue;
@@ -43456,6 +43456,7 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
 
    // Collect whole-net aliases so aliased nets share a single runtime signal
    hash_t *alias_rep = NULL;
+   hset_t *alias_nets = NULL;
    const int nstmts_init = tree_stmts(trans);
    for (int i = 0; i < nstmts_init; i++) {
       tree_t wrap = tree_stmt(trans, i);
@@ -43478,8 +43479,13 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
          fatal_at(vlog_loc(s), "sorry, net alias operands of different widths "
                   "(%d and %d) are not supported", wa, wb);
 
-      if (alias_rep == NULL)
+      if (alias_rep == NULL) {
          alias_rep = hash_new(16);
+         alias_nets = hset_new(16);
+      }
+
+      hset_insert(alias_nets, da);
+      hset_insert(alias_nets, db);
 
       vlog_node_t ra = alias_find(alias_rep, da);
       vlog_node_t rb = alias_find(alias_rep, db);
@@ -43513,7 +43519,8 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
    }
 
    hset_t *hide = sv_elab_only ? NULL
-      : vlog_svsim_hide_set(body, trans, mu, cover, alias_rep);
+      : vlog_svsim_hide_set(body, trans, mu, cover, alias_nets);
+   hset_free(alias_nets);
    st->hide = hide;
 
    if (!sv_elab_only && opt_get_int(OPT_TWO_STATE) == TWO_STATE_ISLANDS
