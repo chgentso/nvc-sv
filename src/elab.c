@@ -40,6 +40,7 @@
 #include "thread.h"
 #include "type.h"
 #include "vhdl/vhdl-island.h"
+#include "vhdl/vhdl-island-lower.h"
 #include "vhdl/vhdl-phase.h"
 #include "vlog/vlog-defs.h"
 #include "vlog/vlog-island.h"
@@ -10844,6 +10845,7 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
          unit_registry_free(elab_ur);
          mir_context_free(elab_mc);
          vlog_lower_forget_context();
+         vhdl_island_lower_forget();
          dpi_forget_design();
          vlog_set_fold_context(mc, jit);
       }
@@ -10874,6 +10876,7 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
       unit_registry_free(elab_ur);
       mir_context_free(elab_mc);
       vlog_lower_forget_context();
+      vhdl_island_lower_forget();
       dpi_forget_design();
       vlog_set_fold_context(mc, jit);
 

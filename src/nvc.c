@@ -50,6 +50,7 @@
 #include "tcl/tcl-shell.h"
 #include "thread.h"
 #include "vhpi/vhpi-model.h"
+#include "vhdl/vhdl-island-lower.h"
 #include "vhdl/vhdl-phase.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-phase.h"
@@ -215,6 +216,7 @@ static void ensure_model_for_run(cmd_state_t *state, tree_t top,
       mir_context_free(state->mir);
 
       vlog_lower_forget_context();
+      vhdl_island_lower_forget();
       if (state->vpi != NULL)
          vpi_context_forget_design(state->vpi);
       dpi_forget_design();
@@ -1305,6 +1307,7 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       unit_registry_free(state->registry);
       mir_context_free(state->mir);
       vlog_lower_forget_context();
+      vhdl_island_lower_forget();
       dpi_forget_design();
 
       state->mir      = mir_context_new();

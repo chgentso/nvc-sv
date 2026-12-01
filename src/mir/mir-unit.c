@@ -387,7 +387,7 @@ bool mir_put_unit(mir_context_t *mc, mir_unit_t *mu)
    assert(mu->context == mc);
 
    if (mc->recovering && chash_get(mc->map, mu->name) != NULL) {
-      mir_unit_discard_unregistered(mu);
+      mir_unit_discard(mu);
       return false;
    }
 
@@ -592,7 +592,7 @@ mir_shape_t *mir_unit_ensure_shape(mir_unit_t *mu)
    return sh;
 }
 
-void mir_unit_discard_unregistered(mir_unit_t *mu)
+void mir_unit_discard(mir_unit_t *mu)
 {
    mir_unit_free_memory(mu);
 }

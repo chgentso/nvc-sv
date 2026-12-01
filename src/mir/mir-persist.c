@@ -2922,7 +2922,7 @@ bool mir_persist_load_file(const char *path, mir_context_t *mc, tree_t top,
    if (er.err) {
       for (unsigned i = 0; i < eager_items.count; i++) {
          if (eager_items.items[i].state == PERSIST_UNIT_GENERATED)
-            mir_unit_discard_unregistered(eager_items.items[i].ptr);
+            mir_unit_discard(eager_items.items[i].ptr);
          else {
             mir_shape_t *sh = eager_items.items[i].ptr;
             hash_free(sh->objmap);

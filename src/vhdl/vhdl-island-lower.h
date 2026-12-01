@@ -41,4 +41,7 @@ void vhdl_island_lower_emit_vcode_init(const vhdl_island_ctx_t *ctx,
                                        vhdl_island_sig_lookup_fn_t get_sig_fn,
                                        int ctx_upref);
 
+void vhdl_island_lower_eager_variants(bool eager);
+void vhdl_island_lower_forget(void);
+
 #endif   // _VHDL_ISLAND_LOWER_H

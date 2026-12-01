@@ -42,6 +42,7 @@
 #include "vlog/vlog-phase.h"
 #include "vlog/vlog-util.h"
 #include "vhdl/vhdl-island.h"
+#include "vhdl/vhdl-island-lower.h"
 #include "vhdl/vhdl-phase.h"
 
 #include <assert.h>
@@ -715,12 +716,14 @@ void reheat_lower_at_elab(tree_t top, unit_registry_t *ur, mir_context_t *mc,
    vlog_island_lower_eager_variants(true);
    vlog_island_lower_lazy_gen(false);
    vlog_island_lower_reset_thread_kept_arena();
+   vhdl_island_lower_eager_variants(true);
 
    reheat_lower_verilog_all(top, ntops, &ctx, opt_get_int(OPT_LOWER_THREADS));
 
    for (int i = 0; i < ntops; i++)
       reheat_block(tree_stmt(top, i), &ctx);
 
+   vhdl_island_lower_eager_variants(false);
    vlog_island_lower_lazy_gen(false);
    vlog_island_lower_eager_variants(false);
 

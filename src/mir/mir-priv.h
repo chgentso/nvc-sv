@@ -67,7 +67,6 @@ void mir_elab_meta_free(struct _mir_elab_meta *m);
 mir_unit_t *mir_persist_materialize_stub(mir_context_t *mc,
                                          mir_lazy_stub_t *stub);
 mir_shape_t *mir_unit_ensure_shape(mir_unit_t *mu);
-void mir_unit_discard_unregistered(mir_unit_t *mu);
 
 const type_data_t *mir_type_data(mir_unit_t *mu, mir_type_t type);
 const stamp_data_t *mir_stamp_data(mir_unit_t *mu, mir_stamp_t stamp);

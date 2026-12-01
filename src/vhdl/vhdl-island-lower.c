@@ -9551,7 +9551,7 @@ static mir_unit_t *vi_build_comb_unit(mir_context_t *mc,
       vi_proc_done(&l, ctx, (uint32_t)*failed_proc_out, false);
       free(l.entry_sig);
       free(l.entry_ptr);
-      mir_unit_free(mu);
+      mir_unit_discard(mu);
       return NULL;
    }
 
@@ -9624,7 +9624,7 @@ static mir_unit_t *vi_build_comb_unit(mir_context_t *mc,
          free(l.restore_sig);
          free(l.restore_ptr);
          free(l.restore_bytes);
-         mir_unit_free(mu);
+         mir_unit_discard(mu);
          return NULL;
       }
 
@@ -9672,7 +9672,7 @@ static mir_unit_t *vi_build_ff_unit(mir_context_t *mc,
 
    mir_type_t t_dm = mir_vec2_type(mu, 64, false);
    mir_value_t ff_dirty_var = mir_add_var(mu, t_dm, MIR_NULL_STAMP,
-                                          ident_uniq("ffdm"), MIR_VAR_TEMP);
+                                          ident_new("ffdm"), MIR_VAR_TEMP);
    mir_build_store(mu, ff_dirty_var,
                    mir_const_vec(mu, t_dm, UINT64_C(1) << 63, 0));
 
@@ -9705,7 +9705,7 @@ static mir_unit_t *vi_build_ff_unit(mir_context_t *mc,
       l.scope = &sc0;
       vi_val_t rv;
       if (!vi_lower_sig_load(&l, rs, ris, vi_off(mu, 0), &rv)) {
-         mir_unit_free(mu);
+         mir_unit_discard(mu);
          return NULL;
       }
       mir_value_t rst_active;
@@ -9744,7 +9744,7 @@ static mir_unit_t *vi_build_ff_unit(mir_context_t *mc,
                                     ctx->ancestors, ctx->n_ancestors);
          if (!ok || l.failed) {
             *failed_proc_out = (int)pi;
-            mir_unit_free(mu);
+            mir_unit_discard(mu);
             return NULL;
          }
       }
@@ -9770,7 +9770,7 @@ static mir_unit_t *vi_build_ff_unit(mir_context_t *mc,
                                     ctx->ancestors, ctx->n_ancestors);
          if (!ok || l.failed) {
             *failed_proc_out = (int)pi;
-            mir_unit_free(mu);
+            mir_unit_discard(mu);
             return NULL;
          }
       }
@@ -9796,7 +9796,7 @@ static mir_unit_t *vi_build_ff_unit(mir_context_t *mc,
                                     ctx->ancestors, ctx->n_ancestors);
          if (!ok || l.failed) {
             *failed_proc_out = (int)pi;
-            mir_unit_free(mu);
+            mir_unit_discard(mu);
             return NULL;
          }
       }
@@ -9839,8 +9839,7 @@ static void vi_lower_ctx(mir_context_t *mc, vhdl_island_ctx_t *ctx, bool put)
             continue;
 
          int failed_proc = -1;
-         if (isl->n_comb_procs > 0
-             && (!put || mir_get_shape(mc, isl->eval_name) == NULL)) {
+         if (isl->n_comb_procs > 0) {
             mir_unit_t *cmu = vi_build_comb_unit(mc, ctx, isl, 0,
                                                  &failed_proc, NULL);
             if (cmu == NULL) {
@@ -9852,8 +9851,6 @@ static void vi_lower_ctx(mir_context_t *mc, vhdl_island_ctx_t *ctx, bool put)
          }
 
          for (uint32_t d = 0; d < isl->n_doms; d++) {
-            if (put && mir_get_shape(mc, isl->doms[d].fn_name) != NULL)
-               continue;
             mir_unit_t *fmu = vi_build_ff_unit(mc, ctx, isl, &(isl->doms[d]),
                                                0, &failed_proc, NULL);
             if (fmu == NULL) {
@@ -9872,7 +9869,7 @@ static void vi_lower_ctx(mir_context_t *mc, vhdl_island_ctx_t *ctx, bool put)
          break;
 
       for (unsigned u = 0; u < built.count; u++)
-         mir_unit_free(built.items[u]);
+         mir_unit_discard(built.items[u]);
       built.count = 0;
 
       vhdl_island_rebuild(ctx);
@@ -9886,7 +9883,7 @@ static void vi_lower_ctx(mir_context_t *mc, vhdl_island_ctx_t *ctx, bool put)
          mir_put_unit(mc, built.items[u]);
       }
       else
-         mir_unit_free(built.items[u]);
+         mir_unit_discard(built.items[u]);
    }
    ACLEAR(built);
 }
@@ -9902,6 +9899,36 @@ typedef struct {
 
 static hash_t     *vi_lazy_map;    // Function name to vi_lazy_t
 static nvc_lock_t  vi_lazy_lock;
+static bool        vi_eager_variants;
+
+void vhdl_island_lower_eager_variants(bool eager)
+{
+   SCOPED_LOCK(vi_lazy_lock);
+   atomic_store(&vi_eager_variants, eager);
+}
+
+void vhdl_island_lower_forget(void)
+{
+   SCOPED_LOCK(vi_lazy_lock);
+   atomic_store(&vi_eager_variants, false);
+
+   if (vi_lazy_map == NULL)
+      return;
+
+   const void *key;
+   void *value;
+   for (hash_iter_t it = HASH_BEGIN;
+        hash_iter(vi_lazy_map, &it, &key, &value); ) {
+      vi_lazy_t *lz = value;
+      if (lz != NULL) {
+         vhdl_island_ctx_free(lz->ctx);
+         free(lz);
+      }
+   }
+
+   hash_free(vi_lazy_map);
+   vi_lazy_map = NULL;
+}
 
 // Body of a Mode A function whose lowering failed: give up Mode A for the
 // island before it computes anything
@@ -9949,6 +9976,9 @@ static void vi_lazy_defer(mir_context_t *mc, vhdl_island_ctx_t *ctx,
                           const vhdl_island_t *a, int dom, int spec,
                           ident_t name)
 {
+   if (mir_contains_unit(mc, name))
+      return;
+
    SCOPED_LOCK(vi_lazy_lock);
 
    if (vi_lazy_map == NULL)
@@ -9981,7 +10011,8 @@ static void vi_lazy_defer(mir_context_t *mc, vhdl_island_ctx_t *ctx,
 // which islands have no variant and why.
 static void vi_lower_spec(mir_context_t *mc, vhdl_island_ctx_t *ctx)
 {
-   const bool lazy = !opt_get_int(OPT_DUMP_ISLANDS);
+   const bool lazy = !opt_get_int(OPT_DUMP_ISLANDS)
+      && !atomic_load(&vi_eager_variants);
 
    for (uint32_t ii = 0; ii < ctx->n_islands; ii++) {
       vhdl_island_t *isl = &(ctx->islands[ii]);
@@ -10009,8 +10040,7 @@ static void vi_lower_spec(mir_context_t *mc, vhdl_island_ctx_t *ctx)
       int failed_proc = -1;
       bool ok = true;
       for (int spec = 1; spec <= 2 && ok; spec++) {
-         if (a->n_comb_procs > 0
-             && mir_get_shape(mc, vi_spec_name(a->eval_name, spec)) == NULL) {
+         if (a->n_comb_procs > 0) {
             mir_unit_t *cmu = vi_build_comb_unit(mc, ctx, a, spec,
                                                  &failed_proc, NULL);
             if (cmu != NULL)
@@ -10019,9 +10049,6 @@ static void vi_lower_spec(mir_context_t *mc, vhdl_island_ctx_t *ctx)
                ok = false;
          }
          for (uint32_t d = 0; ok && d < a->n_doms; d++) {
-            ident_t name = vi_spec_name(a->doms[d].fn_name, spec);
-            if (mir_get_shape(mc, name) != NULL)
-               continue;
             mir_unit_t *fmu = vi_build_ff_unit(mc, ctx, a, &(a->doms[d]),
                                                spec, &failed_proc, NULL);
             if (fmu != NULL)
@@ -10037,7 +10064,7 @@ static void vi_lower_spec(mir_context_t *mc, vhdl_island_ctx_t *ctx)
             mir_put_unit(mc, built.items[u]);
          }
          else
-            mir_unit_free(built.items[u]);
+            mir_unit_discard(built.items[u]);
       }
       ACLEAR(built);
 
