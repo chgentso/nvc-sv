@@ -91,9 +91,35 @@ START_TEST(test_hash_delete)
    hash_put(h, VOIDP(2), VOIDP(1));
 
    fail_unless(hash_get(h, VOIDP(10)) == VOIDP(6));
+   ck_assert_uint_eq(hash_members(h), 3);
    hash_delete(h, VOIDP(10));
    fail_unless(hash_get(h, VOIDP(10)) == NULL);
    fail_unless(hash_get(h, VOIDP(11)) == VOIDP(4));
+   ck_assert_uint_eq(hash_members(h), 2);
+
+   // Putting NULL acts as delete and re-inserting restores count cleanly
+   fail_if(hash_put(h, VOIDP(99), NULL));
+   ck_assert_uint_eq(hash_members(h), 2);
+   fail_unless(hash_put(h, VOIDP(11), NULL));
+   ck_assert_uint_eq(hash_members(h), 1);
+   fail_if(hash_put(h, VOIDP(10), VOIDP(60)));
+   ck_assert_uint_eq(hash_members(h), 2);
+
+   unsigned seen = 0;
+   const void *key;
+   void *val;
+   for (hash_iter_t it = HASH_BEGIN; hash_iter(h, &it, &key, &val); )
+      seen++;
+   ck_assert_uint_eq(seen, hash_members(h));
+
+   // Many put/delete cycles purge tombstones without dropping live keys
+   for (uintptr_t i = 100; i < 300; i++) {
+      hash_put(h, VOIDP(i), VOIDP(i * 3));
+      hash_delete(h, VOIDP(i));
+   }
+   ck_assert_uint_eq(hash_members(h), 2);
+   fail_unless(hash_get(h, VOIDP(10)) == VOIDP(60));
+   fail_unless(hash_get(h, VOIDP(2)) == VOIDP(1));
 
    hash_free(h);
 }

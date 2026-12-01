@@ -30,6 +30,7 @@
 struct _hash {
    unsigned     size;
    unsigned     members;
+   unsigned     occupied;
    void       **values;
    const void **keys;
 };
@@ -45,8 +46,9 @@ hash_t *hash_new(int size)
    assert(size > 0);
 
    hash_t *h = xmalloc(sizeof(hash_t));
-   h->size    = MAX(HASH_MIN_SIZE, next_power_of_2(size));
-   h->members = 0;
+   h->size     = MAX(HASH_MIN_SIZE, next_power_of_2(size));
+   h->members  = 0;
+   h->occupied = 0;
 
    char *mem = xcalloc(h->size * 2 * sizeof(void *));
    h->values = (void **)mem;
@@ -65,12 +67,12 @@ void hash_free(hash_t *h)
 
 bool hash_put(hash_t *h, const void *key, void *value)
 {
-   if (unlikely(h->members > h->size / 2)) {
-      // Rebuild the hash table with a larger size
-      // This is expensive so a conservative initial size should be chosen
-
+   if (unlikely(h->occupied > h->size / 2)) {
+      // Rebuild the hash table, purging deleted tombstones and growing if
+      // live occupancy warrants it
       const int old_size = h->size;
-      h->size *= 2;
+      if (h->members > h->size / 4)
+         h->size *= 2;
 
       const void **old_keys = h->keys;
       void **old_values = h->values;
@@ -79,7 +81,8 @@ bool hash_put(hash_t *h, const void *key, void *value)
       h->values = (void **)mem;
       h->keys   = (const void **)(mem + (h->size * sizeof(void *)));
 
-      h->members = 0;
+      h->members  = 0;
+      h->occupied = 0;
 
       for (int i = 0; i < old_size; i++) {
          if (old_keys[i] != NULL && old_values[i] != NULL) {
@@ -90,6 +93,7 @@ bool hash_put(hash_t *h, const void *key, void *value)
                   h->values[slot] = old_values[i];
                   h->keys[slot] = old_keys[i];
                   h->members++;
+                  h->occupied++;
                   break;
                }
                else
@@ -105,13 +109,21 @@ bool hash_put(hash_t *h, const void *key, void *value)
 
    for (; ; slot = (slot + 1) & (h->size - 1)) {
       if (h->keys[slot] == key) {
+         const bool was_present = (h->values[slot] != NULL);
          h->values[slot] = value;
-         return true;
+         if (was_present && value == NULL)
+            h->members--;
+         else if (!was_present && value != NULL)
+            h->members++;
+         return was_present;
       }
       else if (h->keys[slot] == NULL) {
-         h->values[slot] = value;
-         h->keys[slot] = key;
-         h->members++;
+         if (value != NULL) {
+            h->values[slot] = value;
+            h->keys[slot] = key;
+            h->members++;
+            h->occupied++;
+         }
          break;
       }
    }
@@ -125,7 +137,10 @@ void hash_delete(hash_t *h, const void *key)
 
    for (; ; slot = (slot + 1) & (h->size - 1)) {
       if (h->keys[slot] == key) {
-         h->values[slot] = NULL;
+         if (h->values[slot] != NULL) {
+            h->values[slot] = NULL;
+            h->members--;
+         }
          return;
       }
       else if (h->keys[slot] == NULL)

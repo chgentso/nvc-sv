@@ -230,6 +230,12 @@ mir_value_t mir_search_object(mir_unit_t *mu, const void *obj, int *hops)
 
 void mir_put_object(mir_unit_t *mu, const void *obj, mir_value_t value)
 {
+   if (mir_is_null(value)) {
+      if (mu->objmap != NULL)
+         hash_delete(mu->objmap, obj);
+      return;
+   }
+
    if (mu->objmap == NULL)
       mu->objmap = hash_new(16);
 
@@ -487,6 +493,26 @@ bool mir_get_precomputed_hash(mir_context_t *mc, ident_t name,
    return true;
 }
 
+mir_shape_t *mir_unit_ensure_shape(mir_unit_t *mu)
+{
+   mir_shape_t *sh = load_acquire(&mu->shape);
+   if (sh != NULL)
+      return sh;
+
+   SCOPED_LOCK(mu->context->shape_mtx);
+   sh = load_acquire(&mu->shape);
+   if (sh == NULL) {
+      sh = mir_build_shape(mu);
+      store_release(&mu->shape, sh);
+   }
+   return sh;
+}
+
+void mir_unit_discard_unregistered(mir_unit_t *mu)
+{
+   mir_unit_free_memory(mu);
+}
+
 mir_shape_t *mir_get_shape(mir_context_t *mc, ident_t name)
 {
    void *ptr = chash_get(mc->map, name);
@@ -497,42 +523,16 @@ mir_shape_t *mir_get_shape(mir_context_t *mc, ident_t name)
    case UNIT_DEFERRED:
       {
          deferred_unit_t *du = untag_pointer(ptr, deferred_unit_t);
-         mir_unit_t *mu = mir_lazy_build(mc, du);
-         SCOPED_LOCK(mc->shape_mtx);
-         mir_shape_t *sh = load_acquire(&mu->shape);
-         if (sh == NULL) {
-            sh = mir_build_shape(mu);
-            store_release(&mu->shape, sh);
-         }
-         return sh;
+         return mir_unit_ensure_shape(mir_lazy_build(mc, du));
       }
    case UNIT_LAZY_PERSIST:
       {
          mir_unit_t *mu = mir_persist_materialize_stub(
             mc, untag_pointer(ptr, mir_lazy_stub_t));
-         SCOPED_LOCK(mc->shape_mtx);
-         mir_shape_t *sh = load_acquire(&mu->shape);
-         if (sh == NULL) {
-            sh = mir_build_shape(mu);
-            store_release(&mu->shape, sh);
-         }
-         return sh;
+         return mir_unit_ensure_shape(mu);
       }
    case UNIT_GENERATED:
-      {
-         mir_unit_t *mu = untag_pointer(ptr, mir_unit_t);
-         mir_shape_t *sh = load_acquire(&mu->shape);
-         if (sh != NULL)
-            return sh;
-
-         SCOPED_LOCK(mc->shape_mtx);
-         sh = load_acquire(&mu->shape);
-         if (sh == NULL) {
-            sh = mir_build_shape(mu);
-            store_release(&mu->shape, sh);
-         }
-         return sh;
-      }
+      return mir_unit_ensure_shape(untag_pointer(ptr, mir_unit_t));
    case UNIT_FREED:
       return untag_pointer(ptr, mir_shape_t);
    default:

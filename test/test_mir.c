@@ -1671,6 +1671,59 @@ START_TEST(test_persist_scratch_locus)
 }
 END_TEST
 
+START_TEST(test_persist_null_objmap)
+{
+   make_new_arena();
+   tree_t top = tree_new(T_ELAB);
+   tree_set_ident(top, ident_new("WORK.NULL_OBJMAP_TOP.ELAB"));
+   tree_t sig1 = tree_new(T_SIGNAL_DECL);
+   tree_set_ident(sig1, ident_new("SIG1"));
+   tree_add_decl(top, sig1);
+   tree_t sig2 = tree_new(T_SIGNAL_DECL);
+   tree_set_ident(sig2, ident_new("SIG2"));
+   tree_add_decl(top, sig2);
+   freeze_global_arena();
+   arena_set_checksum(object_arena(tree_to_object(top)), 0x22334455);
+
+   mir_context_t *mc = mir_context_new();
+   mir_unit_t *mu = mir_unit_new(mc, ident_new("WORK.NULL_OBJMAP_INST"),
+                                 tree_to_object(top), MIR_UNIT_INSTANCE, NULL);
+   mir_type_t t_i32 = mir_int_type(mu, INT32_MIN, INT32_MAX);
+   mir_value_t v1 = mir_add_var(mu, t_i32, MIR_NULL_STAMP, ident_new("v1"), 0);
+   mir_value_t v2 = mir_add_var(mu, t_i32, MIR_NULL_STAMP, ident_new("v2"), 0);
+   mir_put_object(mu, tree_to_object(sig1), v1);
+   mir_put_object(mu, tree_to_object(sig2), v2);
+   // Restoring absence with MIR_NULL_VALUE must remove from objmap cleanly
+   mir_put_object(mu, tree_to_object(sig2), MIR_NULL_VALUE);
+   mir_build_return(mu, MIR_NULL_VALUE);
+   mir_put_unit(mc, mu);
+
+   mir_persist_fp_t fp;
+   uint8_t fp_digest[32];
+   mir_persist_fp_collect(&fp, fp_digest, top, NULL, true);
+
+   char tmp_path[128];
+   checked_sprintf(tmp_path, sizeof(tmp_path), "mir_null_objmap_%d.elab.mir",
+                   (int)getpid());
+   ck_assert(mir_persist_write_file(tmp_path, top, mc, &fp, fp_digest));
+
+   mir_context_t *dst = mir_context_new();
+   ck_assert(mir_persist_load_file(tmp_path, dst, top, &fp, fp_digest,
+                                   true, true));
+   mir_unit_t *dst_mu = mir_get_unit(dst, ident_new("WORK.NULL_OBJMAP_INST"));
+   ck_assert_ptr_nonnull(dst_mu);
+   int hops = -1;
+   ck_assert(!mir_is_null(mir_search_object(dst_mu, tree_to_object(sig1),
+                                             &hops)));
+   ck_assert(mir_is_null(mir_search_object(dst_mu, tree_to_object(sig2),
+                                            &hops)));
+
+   remove(tmp_path);
+   mir_context_free(dst);
+   mir_context_free(mc);
+}
+END_TEST
+
 Suite *get_mir_tests(void)
 {
    Suite *s = suite_create("mir");
@@ -1704,6 +1757,7 @@ Suite *get_mir_tests(void)
    tcase_add_test(tc, test_dump1);
    tcase_add_test(tc, test_persist1);
    tcase_add_test(tc, test_persist_scratch_locus);
+   tcase_add_test(tc, test_persist_null_objmap);
    suite_add_tcase(s, tc);
 
    return s;

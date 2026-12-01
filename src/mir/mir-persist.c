@@ -1999,7 +1999,9 @@ static hash_t *rd_objmap(const mir_persist_t *p, pb_rd_t *r)
          r->err = true;
 
       const mir_value_t mv = rd_value(p, r);
-      if (!r->err && key != NULL)
+      if (!r->err && key == NULL)
+         r->err = true;
+      else if (!r->err && !mir_is_null(mv))
          hash_put(h, key, (void *)(uintptr_t)mv.bits);
    }
 
@@ -2010,8 +2012,27 @@ static hash_t *rd_objmap(const mir_persist_t *p, pb_rd_t *r)
    return h;
 }
 
+static mir_shape_t *rd_find_shape(mir_context_t *mc, hash_t *pending,
+                                  ident_t name)
+{
+   if (name == NULL)
+      return NULL;
+
+   if (pending != NULL) {
+      void *ptr = hash_get(pending, name);
+      if (ptr != NULL) {
+         if (pointer_tag(ptr) == UNIT_GENERATED)
+            return mir_unit_ensure_shape(untag_pointer(ptr, mir_unit_t));
+         if (pointer_tag(ptr) == UNIT_FREED)
+            return untag_pointer(ptr, mir_shape_t);
+      }
+   }
+
+   return mir_get_shape(mc, name);
+}
+
 static mir_shape_t *rd_shape(mir_context_t *mc, const mir_persist_t *p,
-                             pb_rd_t *r)
+                             pb_rd_t *r, hash_t *pending)
 {
    ident_t name = rd_str(p, r);
    ident_t parent_name = rd_str(p, r);
@@ -2021,8 +2042,7 @@ static mir_shape_t *rd_shape(mir_context_t *mc, const mir_persist_t *p,
    if (r->err)
       return NULL;
 
-   mir_shape_t *parent = parent_name != NULL ? mir_get_shape(mc, parent_name)
-                                             : NULL;
+   mir_shape_t *parent = rd_find_shape(mc, pending, parent_name);
 
    mir_shape_t *sh = mir_global_malloc(mc, sizeof(mir_shape_t), num_slots,
                                        sizeof(shape_slot_t));
@@ -2048,7 +2068,7 @@ static mir_shape_t *rd_shape(mir_context_t *mc, const mir_persist_t *p,
 
 static mir_unit_t *rd_unit_payload(mir_context_t *mc, const mir_persist_t *p,
                                    pb_rd_t *r, mir_shape_t *pre_parent,
-                                   bool have_pre_parent)
+                                   bool have_pre_parent, hash_t *pending)
 {
    const mir_unit_kind_t kind = (mir_unit_kind_t)pb_rd_u8(r);
    const uint8_t uflags = pb_rd_u8(r);
@@ -2061,7 +2081,7 @@ static mir_unit_t *rd_unit_payload(mir_context_t *mc, const mir_persist_t *p,
       return NULL;
 
    mir_shape_t *parent = have_pre_parent ? pre_parent
-      : (parent_name != NULL ? mir_get_shape(mc, parent_name) : NULL);
+      : rd_find_shape(mc, pending, parent_name);
 
    mir_unit_t *mu = xcalloc(sizeof(mir_unit_t));
    mu->context         = mc;
@@ -2261,7 +2281,7 @@ static mir_unit_t *rd_unit_payload(mir_context_t *mc, const mir_persist_t *p,
       mu->objmap = rd_objmap(p, r);
 
    if (!r->err && (uflags & MIR_PERSIST_HAS_SHAPE)) {
-      mir_shape_t *sh = rd_shape(mc, p, r);
+      mir_shape_t *sh = rd_shape(mc, p, r, pending);
       if (sh != NULL)
          mu->shape = sh;
    }
@@ -2329,7 +2349,7 @@ mir_unit_t *mir_persist_materialize_stub(mir_context_t *mc,
       fatal("checksum mismatch in lazy MIR payload for %s", istr(stub->name));
 
    pb_rd_t r = { .data = raw, .len = stub->raw_len };
-   mir_unit_t *mu = rd_unit_payload(mc, p, &r, NULL, false);
+   mir_unit_t *mu = rd_unit_payload(mc, p, &r, NULL, false, NULL);
    free(raw);
 
    if (mu == NULL)
@@ -2844,36 +2864,70 @@ bool mir_persist_load_file(const char *path, mir_context_t *mc, tree_t top,
       goto fail;
    }
 
-   // Eagerly materialize non-lazy units in topological order
+   typedef struct {
+      persist_unit_state_t state;
+      void                *ptr;
+   } rd_eager_item_t;
+   A(rd_eager_item_t) eager_items = AINIT;
+   hash_t *pending_eager = hash_new(MAX(64u, hdr.nunits - hdr.nlazy));
+
+   // Eagerly materialize non-lazy units in topological order before mutating
+   // mc->map so a corrupt payload never leaves partial state on fallback.
    pb_rd_t er = { .data = eager_raw, .len = hdr.eager_raw_len };
    while (er.pos < er.len && !er.err) {
       const uint8_t kind = pb_rd_u8(&er);
       if (kind == PERSIST_UNIT_GENERATED) {
-         mir_unit_t *mu = rd_unit_payload(mc, p, &er, NULL, false);
+         mir_unit_t *mu = rd_unit_payload(mc, p, &er, NULL, false,
+                                          pending_eager);
          if (mu == NULL) {
             er.err = true;
             break;
          }
-         mir_put_unit(mc, mu);
-         p->eager_units++;
+         APUSH(eager_items, ((rd_eager_item_t){
+            .state = PERSIST_UNIT_GENERATED, .ptr = mu }));
+         hash_put(pending_eager, mu->name, tag_pointer(mu, UNIT_GENERATED));
       }
       else if (kind == PERSIST_UNIT_FREED) {
-         mir_shape_t *sh = rd_shape(mc, p, &er);
+         mir_shape_t *sh = rd_shape(mc, p, &er, pending_eager);
          if (sh == NULL) {
             er.err = true;
             break;
          }
-         chash_put(mc->map, sh->name, tag_pointer(sh, UNIT_FREED));
-         p->eager_units++;
+         APUSH(eager_items, ((rd_eager_item_t){
+            .state = PERSIST_UNIT_FREED, .ptr = sh }));
+         hash_put(pending_eager, sh->name, tag_pointer(sh, UNIT_FREED));
       }
       else
          er.err = true;
    }
 
+   hash_free(pending_eager);
+
    if (er.err) {
+      for (unsigned i = 0; i < eager_items.count; i++) {
+         if (eager_items.items[i].state == PERSIST_UNIT_GENERATED)
+            mir_unit_discard_unregistered(eager_items.items[i].ptr);
+         else {
+            mir_shape_t *sh = eager_items.items[i].ptr;
+            hash_free(sh->objmap);
+            sh->objmap = NULL;
+         }
+      }
+      ACLEAR(eager_items);
       vlog_lower_free_persist_state(&vs);
       goto fail;
    }
+
+   for (unsigned i = 0; i < eager_items.count; i++) {
+      if (eager_items.items[i].state == PERSIST_UNIT_GENERATED)
+         mir_put_unit(mc, eager_items.items[i].ptr);
+      else {
+         mir_shape_t *sh = eager_items.items[i].ptr;
+         chash_put(mc->map, sh->name, tag_pointer(sh, UNIT_FREED));
+      }
+      p->eager_units++;
+   }
+   ACLEAR(eager_items);
 
    for (unsigned i = 0; i < ndefers; i++)
       mir_defer(mc, defers[i].name, defers[i].parent, defers[i].kind,
