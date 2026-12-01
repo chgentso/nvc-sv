@@ -25,6 +25,7 @@
 #include "vlog/vlog-node.h"
 #include "jit/jit.h"
 #include "jit/jit-ffi.h"
+#include "mir/mir-persist.h"
 #include "rt/island.h"
 #include "svsim/svsim-census.h"
 #include "svsim/svsim-plan.h"
@@ -3850,9 +3851,12 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
       uint64_t ndeopt = 0;
       for (int i = 1; i < SVSIM_DEOPT_COUNT; i++)
          ndeopt += mgr->n_deopt[i];
+      mir_persist_stats_t pstats;
+      jit_t *jit = mgr->model != NULL ? rt_island_model_jit(mgr->model) : NULL;
+      mir_persist_get_stats(jit != NULL ? jit_get_mir(jit) : NULL, &pstats);
       printf("SVSIM-RUN: visits=%"PRIu64" fast=%"PRIu64" deopt=%"PRIu64
              " (%.2f%% of fast) unknown=%"PRIu64" memrow=%"PRIu64
-             " xstore=%"PRIu64" other=%"PRIu64"\n",
+             " xstore=%"PRIu64" other=%"PRIu64" recovered=%u\n",
              mgr->n_visits, mgr->n_fast, ndeopt,
              mgr->n_fast ? 100.0 * ndeopt / mgr->n_fast : 0.0,
              mgr->n_deopt[SVSIM_DEOPT_UNKNOWN],
@@ -3860,7 +3864,8 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
              mgr->n_deopt[SVSIM_DEOPT_XSTORE],
              ndeopt - mgr->n_deopt[SVSIM_DEOPT_UNKNOWN]
              - mgr->n_deopt[SVSIM_DEOPT_MEMROW]
-             - mgr->n_deopt[SVSIM_DEOPT_XSTORE]);
+             - mgr->n_deopt[SVSIM_DEOPT_XSTORE],
+             pstats.recovered_units);
    }
 
    for (unsigned i = 0; i < mgr->modules.count; i++) {

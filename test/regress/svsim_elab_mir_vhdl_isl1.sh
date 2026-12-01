@@ -15,6 +15,7 @@ strip_debug() {
     /^\*\* Debug:/ { skip=1; next }
     skip && /^   / { next }
     { skip=0 }
+    /^\*\* Note: setup:/ { next }
     /^\*\* Note:.*\$finish called/ { skip_note=1; next }
     skip_note && /^   (Initial|Always) procedure / { skip_note=0; next }
     { skip_note=0 }
@@ -210,11 +211,12 @@ grep -q '^VHDL_ISLAND_REJECT:.*u_dut.*reason=lower expr T_RECORD_REF' dump_e.txt
 grep -q '^VHDL_ISLAND_INFO:.*u_dut.*a_variant=yes' dump_e.txt
 grep -q '^VHDL_ISLAND_INFO:.*u_nv.*a_variant=no' dump_e.txt
 
-# 1. Split -e then -r with .elab.mir (default NVC_ISLAND_SPEC=1)
+# 1. Split -e then -r with .elab.mir (default NVC_ISLAND_SPEC=1) + --stats check
 nvc --std=2008 --work=w_mir -a dut.vhd top.sv
 nvc --std=2008 --work=w_mir -e svsim_elab_mir_vhdl_isl1
 test -f w_mir/W_MIR.SVSIM_ELAB_MIR_VHDL_ISL1.elab.mir
-nvc --std=2008 --work=w_mir -r svsim_elab_mir_vhdl_isl1 > mir_split.raw 2>&1
+nvc --std=2008 --work=w_mir -r --stats svsim_elab_mir_vhdl_isl1 > mir_split.raw 2>&1
+grep -q 'elab_mir:yes recovered:0' mir_split.raw
 strip_debug < mir_split.raw > mir_split.txt
 diff -u ref.txt mir_split.txt
 

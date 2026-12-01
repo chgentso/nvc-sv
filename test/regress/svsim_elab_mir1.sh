@@ -67,6 +67,7 @@ diff -u off.txt kill.txt
 
 NVC_SVSIM_STATS=1 nvc --work=wm -r svsim_elab_mir1 > stats.raw 2>&1
 grep -q '^SVSIM: WM\.SUB_LEAF#0 svsim' stats.raw
+grep -E -q '^SVSIM-RUN: .* recovered=0$' stats.raw
 strip_debug < stats.raw > stats.txt
 diff -u off.txt stats.txt
 

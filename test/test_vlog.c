@@ -5738,6 +5738,11 @@ START_TEST(test_reheat_missing_recovery)
 
       ck_assert(mir_contains_unit(mc2, lazy_name));
 
+      mir_persist_stats_t pstats;
+      mir_persist_get_stats(mc2, &pstats);
+      ck_assert(pstats.loaded);
+      ck_assert_uint_ge(pstats.recovered_units, 1);
+
       rt_scope_t *top_scope2 = find_scope(m2, tree_stmt(e, 0));
       rt_signal_t *out2 = find_signal(top_scope2, get_decl(top_blk0, "out"),
                                       NULL);

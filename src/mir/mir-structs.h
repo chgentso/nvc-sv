@@ -285,6 +285,7 @@ typedef struct _mir_context {
    mir_elab_meta_t *elab_meta;
    mir_missing_fn_t missing_fn;
    void            *missing_ctx;
+   unsigned         missing_recovered;
    bool             recovering;
 } mir_context_t;
 

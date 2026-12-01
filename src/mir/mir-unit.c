@@ -131,6 +131,8 @@ mir_unit_t *mir_try_recover_missing(mir_context_t *mc, ident_t name)
    mc->recovering = true;
    mir_unit_t *mu = (*mc->missing_fn)(mc, name, mc->missing_ctx);
    mc->recovering = false;
+   if (mu != NULL)
+      atomic_add(&mc->missing_recovered, 1);
    return mu;
 }
 

@@ -113,6 +113,7 @@ typedef struct {
    unsigned eager_units;
    unsigned lazy_stubs;
    unsigned lazy_materialized;
+   unsigned recovered_units;
 } mir_persist_stats_t;
 
 void mir_persist_get_stats(mir_context_t *mc, mir_persist_stats_t *out);

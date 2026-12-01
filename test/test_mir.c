@@ -1928,6 +1928,11 @@ START_TEST(test_persist_missing_recovery)
    fail_if(jit_func_mir_hash(jit_get_func(j, h_abs)));
    ck_assert_int_eq(rctx.calls, 5);
 
+   mir_persist_stats_t pstats;
+   mir_persist_get_stats(dst, &pstats);
+   ck_assert(pstats.loaded);
+   ck_assert_uint_eq(pstats.recovered_units, 3);
+
    jit_free(j);
    remove(tmp_path);
    mir_context_free(dst);

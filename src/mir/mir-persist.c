@@ -2997,7 +2997,11 @@ bool mir_persist_try_load(lib_t work, tree_t top, mir_context_t *mc,
 void mir_persist_get_stats(mir_context_t *mc, mir_persist_stats_t *out)
 {
    memset(out, '\0', sizeof(*out));
-   if (mc == NULL || mc->persist == NULL)
+   if (mc == NULL)
+      return;
+
+   out->recovered_units = atomic_load(&mc->missing_recovered);
+   if (mc->persist == NULL)
       return;
 
    out->loaded            = true;
