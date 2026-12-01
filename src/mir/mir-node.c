@@ -20,6 +20,7 @@
 #include "mir/mir-node.h"
 #include "mir/mir-structs.h"
 #include "mir/mir-priv.h"
+#include "object.h"
 
 #include <assert.h>
 #include <limits.h>
@@ -3509,6 +3510,10 @@ mir_value_t mir_build_resolution_wrapper(mir_unit_t *mu, mir_type_t type,
 
 mir_value_t mir_build_debug_locus(mir_unit_t *mu, object_t *obj)
 {
+   if (obj != NULL && object_is_scratch(obj))
+      obj = (mu->object != NULL && !object_is_scratch(mu->object))
+         ? mu->object : NULL;
+
    node_data_t *n = mir_add_node(mu, MIR_OP_DEBUG_LOCUS, mir_locus_type(mu),
                                  MIR_NULL_STAMP, 0);
    n->locus = obj;

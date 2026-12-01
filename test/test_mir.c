@@ -1618,6 +1618,59 @@ START_TEST(test_persist1)
 }
 END_TEST
 
+START_TEST(test_persist_scratch_locus)
+{
+   make_new_arena();
+   tree_t top = tree_new(T_ELAB);
+   tree_set_ident(top, ident_new("WORK.SCRATCH_LOCUS_TOP.ELAB"));
+   tree_t persistent_decl = tree_new(T_SIGNAL_DECL);
+   tree_set_ident(persistent_decl, ident_new("PERSISTENT_SIG"));
+   tree_add_decl(top, persistent_decl);
+   freeze_global_arena();
+   arena_set_checksum(object_arena(tree_to_object(top)), 0x11223344);
+
+   mir_context_t *mc = mir_context_new();
+   mir_unit_t *mu = mir_unit_new(mc, ident_new("WORK.SCRATCH_LOCUS_FN"),
+                                 tree_to_object(persistent_decl),
+                                 MIR_UNIT_FUNCTION, NULL);
+   mir_type_t t_i32 = mir_int_type(mu, INT32_MIN, INT32_MAX);
+   mir_set_result(mu, t_i32);
+
+   make_scratch_arena();
+   tree_t scratch_node = tree_new(T_SIGNAL_DECL);
+   tree_set_ident(scratch_node, ident_new("SCRATCH_NODE"));
+   mir_value_t locus = mir_build_debug_locus(mu, tree_to_object(scratch_node));
+   mir_build_consume(mu, locus);
+   mir_build_return(mu, mir_const(mu, t_i32, 9));
+   discard_global_arena();
+
+   mir_put_unit(mc, mu);
+
+   object_t *got_locus = mir_get_locus(mu, locus);
+   ck_assert_ptr_eq(got_locus, tree_to_object(persistent_decl));
+   fail_if(object_is_scratch(got_locus));
+
+   mir_persist_fp_t fp;
+   uint8_t fp_digest[32];
+   mir_persist_fp_collect(&fp, fp_digest, top, NULL, true);
+
+   char tmp_path[128];
+   checked_sprintf(tmp_path, sizeof(tmp_path), "mir_scratch_locus_%d.elab.mir",
+                   (int)getpid());
+   ck_assert(mir_persist_write_file(tmp_path, top, mc, &fp, fp_digest));
+
+   mir_context_t *dst = mir_context_new();
+   ck_assert(mir_persist_load_file(tmp_path, dst, top, &fp, fp_digest,
+                                   true, true));
+   mir_unit_t *dst_mu = mir_get_unit(dst, ident_new("WORK.SCRATCH_LOCUS_FN"));
+   ck_assert_ptr_nonnull(dst_mu);
+
+   remove(tmp_path);
+   mir_context_free(dst);
+   mir_context_free(mc);
+}
+END_TEST
+
 Suite *get_mir_tests(void)
 {
    Suite *s = suite_create("mir");
@@ -1650,6 +1703,7 @@ Suite *get_mir_tests(void)
    tcase_add_test(tc, test_gvn2);
    tcase_add_test(tc, test_dump1);
    tcase_add_test(tc, test_persist1);
+   tcase_add_test(tc, test_persist_scratch_locus);
    suite_add_tcase(s, tc);
 
    return s;

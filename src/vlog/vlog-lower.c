@@ -24,6 +24,7 @@
 #include "ident.h"
 #include "mir/mir-node.h"
 #include "mir/mir-unit.h"
+#include "object.h"
 #include "option.h"
 #include "printf.h"
 #include "rt/assert.h"
@@ -183,6 +184,7 @@ typedef struct {
    const vlog_island_t *island;          // Island of a comb function
    const vlog_island_t *island_plan;     // Also in the reset function
    const bool    *island_fused;
+   vlog_node_t    island_proc_orig;      // Persistent orig_stmt of island proc
    int            island_cur_proc;       // Process lowered, -1 if none
    mir_value_t   *island_run_vals;       // Guard values to keep after run
    mir_value_t    unique_pend;   // Unique reports may be queued
@@ -712,6 +714,28 @@ static int vlog_instance_hops(vlog_gen_t *g)
    return it == NULL ? -1 : hops;
 }
 
+static mir_value_t vlog_debug_locus(vlog_gen_t *g, vlog_node_t v)
+{
+   object_t *obj = v != NULL ? vlog_to_object(v) : NULL;
+   if (obj != NULL && object_is_scratch(obj)) {
+      const vlog_island_t *isl = g->svsim != NULL ? g->svsim->isl
+         : (g->island_plan ?: g->island);
+      vlog_node_t orig = vlog_island_orig_node(isl, v);
+      if (orig != NULL && !object_is_scratch(vlog_to_object(orig)))
+         obj = vlog_to_object(orig);
+      else if (g->island_proc_orig != NULL
+               && !object_is_scratch(vlog_to_object(g->island_proc_orig)))
+         obj = vlog_to_object(g->island_proc_orig);
+      else if (g->subr != NULL && !object_is_scratch(vlog_to_object(g->subr)))
+         obj = vlog_to_object(g->subr);
+      else {
+         object_t *uobj = mir_get_object(g->mu);
+         obj = (uobj != NULL && !object_is_scratch(uobj)) ? uobj : NULL;
+      }
+   }
+   return mir_build_debug_locus(g->mu, obj);
+}
+
 static mir_value_t vlog_bind_hier_flags(vlog_gen_t *g, vlog_node_t v,
                                         mir_type_t type, mir_stamp_t stamp,
                                         int flags)
@@ -719,7 +743,7 @@ static mir_value_t vlog_bind_hier_flags(vlog_gen_t *g, vlog_node_t v,
    // Names are relative to the instance containing the reference which
    // may not be the instance of the running process
 
-   mir_value_t locus = mir_build_debug_locus(g->mu, vlog_to_object(v));
+   mir_value_t locus = vlog_debug_locus(g, v);
 
    int hops = 0;
    {
@@ -1798,8 +1822,7 @@ static mir_value_t vlog_lower_vhdl_path(vlog_gen_t *g, vlog_node_t v,
          mir_build_assert(g->mu, pass, mir_build_address_of(g->mu, buf),
                           mir_const(g->mu, t_offset, sizeof(msg) - 1),
                           mir_const(g->mu, t_severity, SEVERITY_FAILURE),
-                          mir_build_debug_locus(
-                             g->mu, vlog_to_object(vlog_param(step, 0))),
+                          vlog_debug_locus(g, vlog_param(step, 0)),
                           MIR_NULL_VALUE, MIR_NULL_VALUE);
 
          *in_range = mir_is_null(*in_range) ? known
@@ -2785,8 +2808,8 @@ static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
                   if (!mir_is_null(g->crv_ctx))
                      base = vlog_crv_guard_null(g, base, v);
                   else
-                     mir_build_null_check(g->mu, base, mir_build_debug_locus(
-                                             g->mu, vlog_to_object(v)));
+                     mir_build_null_check(g->mu, base,
+                                          vlog_debug_locus(g, v));
                   ptr = vlog_link_property(g, base, decl,
                                            vlog_prop_name(ptype, decl), ti);
                   break;
@@ -2805,8 +2828,8 @@ static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
                   break;
                default:   // Virtual interface
                   {
-                     mir_build_null_check(g->mu, base, mir_build_debug_locus(
-                                             g->mu, vlog_to_object(v)));
+                     mir_build_null_check(g->mu, base,
+                                          vlog_debug_locus(g, v));
 
                      vlog_node_t tdecl = vlog_type(decl);
                      if (vlog_kind(tdecl) == V_DATA_TYPE
@@ -8111,7 +8134,7 @@ static void vlog_report_error(vlog_gen_t *g, vlog_node_t v, const char *msg)
    mir_value_t buf = mir_const_string(g->mu, msg);
    mir_value_t ptr = mir_build_address_of(g->mu, buf);
    mir_value_t len = mir_const(g->mu, t_offset, strlen(msg));
-   mir_value_t locus = mir_build_debug_locus(g->mu, vlog_to_object(v));
+   mir_value_t locus = vlog_debug_locus(g, v);
 
    mir_build_report(g->mu, ptr, len, severity, locus);
 }
@@ -8722,7 +8745,7 @@ static mir_value_t vlog_lower_sys_tfcall(vlog_gen_t *g, vlog_node_t v)
       }
    }
 
-   mir_value_t locus = mir_build_debug_locus(g->mu, vlog_to_object(v));
+   mir_value_t locus = vlog_debug_locus(g, v);
 
    mir_type_t type = MIR_NULL_TYPE;
    if (vlog_is_sformatf(vlog_ident(v)))
@@ -16575,7 +16598,7 @@ static void vlog_report_warning(vlog_gen_t *g, vlog_node_t v, const char *msg)
    mir_value_t buf = mir_const_string(g->mu, msg);
    mir_value_t ptr = mir_build_address_of(g->mu, buf);
    mir_value_t len = mir_const(g->mu, t_offset, strlen(msg));
-   mir_value_t locus = mir_build_debug_locus(g->mu, vlog_to_object(v));
+   mir_value_t locus = vlog_debug_locus(g, v);
 
    mir_build_report(g->mu, ptr, len, severity, locus);
 }
@@ -16605,7 +16628,7 @@ static void vlog_report_unique_warning(vlog_gen_t *g, vlog_node_t v,
    mir_value_t buf = mir_const_string(g->mu, msg);
    mir_value_t ptr = mir_build_address_of(g->mu, buf);
    mir_value_t len = mir_const(g->mu, t_offset, strlen(msg));
-   mir_value_t locus = mir_build_debug_locus(g->mu, vlog_to_object(v));
+   mir_value_t locus = vlog_debug_locus(g, v);
 
    mir_value_t args[] = { ctx, pid, ptr, len, locus };
    mir_value_t res = mir_build_fcall(g->mu, ident_new("__sv_unique_warn"),
@@ -18168,7 +18191,7 @@ static void vlog_lower_action(vlog_gen_t *g, vlog_node_t v, int cond,
    if (cond < vlog_conds(v))
       vlog_lower_stmts(g, vlog_cond(v, cond), gs);
    else {
-      mir_value_t locus = mir_build_debug_locus(g->mu, vlog_to_object(v));
+      mir_value_t locus = vlog_debug_locus(g, v);
       mir_type_t t_severity = mir_int_type(g->mu, 0, 3);
       mir_value_t severity = mir_const(g->mu, t_severity, SEVERITY_ERROR);
       mir_value_t no = mir_const(g->mu, mir_bool_type(g->mu), 0);
@@ -18934,7 +18957,7 @@ static void vlog_lower_assert(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 
    mir_value_t expr = vlog_lower_rvalue(g, vlog_value(v));
    mir_value_t test = vlog_lower_test(g, expr);
-   mir_value_t locus = mir_build_debug_locus(g->mu, vlog_to_object(v));
+   mir_value_t locus = vlog_debug_locus(g, v);
 
    mir_type_t t_severity = mir_int_type(g->mu, 0, 3);
    mir_value_t severity = mir_const(g->mu, t_severity, SEVERITY_ERROR);
@@ -23271,8 +23294,7 @@ static mir_value_t vlog_lower_method_call(vlog_gen_t *g, vlog_node_t v)
       if (body == NULL) {
          if (mir_get_kind(g->mu) != MIR_UNIT_INSTANCE) {
             mir_value_t context = vlog_lower_rvalue(g, prefix);
-            mir_build_null_check(g->mu, context, mir_build_debug_locus(
-                                    g->mu, vlog_to_object(v)));
+            mir_build_null_check(g->mu, context, vlog_debug_locus(g, v));
             if (vlog_kind(decl) == V_FUNC_DECL && vlog_has_type(decl)) {
                const type_info_t *rti = vlog_type_info(g, vlog_type(decl));
                return vlog_lower_default_value(g, rti);
@@ -23485,8 +23507,7 @@ static mir_value_t vlog_lower_array_arg(vlog_gen_t *g, vlog_node_t port,
                   ok_bb, bad_bb);
 
    mir_set_cursor(g->mu, bad_bb, MIR_APPEND);
-   mir_build_unreachable(g->mu, mir_build_debug_locus(g->mu,
-                                                      vlog_to_object(actual)));
+   mir_build_unreachable(g->mu, vlog_debug_locus(g, actual));
 
    mir_set_cursor(g->mu, ok_bb, MIR_APPEND);
    vlog_copy_array_elements(g, base, mir_build_unwrap(g->mu, value), eti->type,
@@ -24045,8 +24066,7 @@ static mir_value_t vlog_lower_subr_call(vlog_gen_t *g, vlog_node_t decl,
 
    if (!thunk && !is_ctor && call != NULL && !mir_is_null(this_val)
        && !(vlog_has_ref(decl) && (vlog_flags(decl) & VLOG_F_STATIC)))
-      mir_build_null_check(g->mu, this_val, mir_build_debug_locus(
-                              g->mu, vlog_to_object(call)));
+      mir_build_null_check(g->mu, this_val, vlog_debug_locus(g, call));
 
    if (!thunk && !nonvirtual && !is_ctor && vlog_has_ref(decl)
        && vlog_method_is_virtual(decl)) {
@@ -24436,8 +24456,7 @@ static mir_value_t vlog_lower_class_new(vlog_gen_t *g, vlog_node_t v)
    if (vlog_has_value(v)) {
       // Shallow copy of the properties of another object
       mir_value_t src = vlog_lower_rvalue(g, vlog_value(v));
-      mir_build_null_check(g->mu, src, mir_build_debug_locus(
-                              g->mu, vlog_to_object(v)));
+      mir_build_null_check(g->mu, src, vlog_debug_locus(g, v));
 
       // The copy has the dynamic type of the original
       vlog_node_t clone = vlog_class_member(type, ident_new("__cl"));
@@ -36867,9 +36886,7 @@ static bool vlog_lower_one_stmt(vlog_gen_t *g, vlog_node_t s, gen_stack_t *gs)
       if (!loc_invalid_p(loc)) {
          const uint32_t site =
             stmt_site_new(loc_file_str(loc), loc->first_line);
-         mir_build_stmt_probe(g->mu, mir_build_debug_locus(g->mu,
-                                                           vlog_to_object(s)),
-                              site);
+         mir_build_stmt_probe(g->mu, vlog_debug_locus(g, s), site);
       }
    }
 
@@ -39306,7 +39323,7 @@ static void vlog_lower_tcheck(vlog_gen_t *g, vlog_node_t tcheck)
          mir_build_cond(g->mu, ok, stamp_bb, fire_bb);
 
          mir_set_cursor(g->mu, fire_bb, MIR_APPEND);
-         mir_value_t locus = mir_build_debug_locus(g->mu, vlog_to_object(tcheck));
+         mir_value_t locus = vlog_debug_locus(g, tcheck);
          mir_build_tcheck(g->mu, stamp_display, limit_time, locus);
          if (vlog_params(tcheck) > 3)
             vlog_lower_blocking_assignment(g, vlog_param(tcheck, 3));
@@ -44715,6 +44732,7 @@ static void vlog_lower_island_comb_proc(vlog_gen_t *g, const island_proc_t *ip,
 {
    vlog_node_t s = ip->stmt;
    g->island_cur_proc = pidx;
+   g->island_proc_orig = ip->orig_stmt;
 
    // A block that reports unique or priority case violations must not
    // run again without an event: it would report them again; nor one
@@ -44760,6 +44778,7 @@ static void vlog_lower_island_comb_proc(vlog_gen_t *g, const island_proc_t *ip,
       mir_set_cursor(g->mu, cont, MIR_APPEND);
    }
 
+   g->island_proc_orig = NULL;
    g->island_cur_proc = -1;
 }
 
@@ -45046,6 +45065,7 @@ static mir_unit_t *vlog_lower_island_comb_fn_impl(mir_context_t *mc,
                                need_mid_force, force_hdr, skip_comb);
 
    vlog_lower_cleanup(&g);
+   mir_clear_objects(mu);
    hash_free(sig_map);
 
    mir_optimise(mu, MIR_PASS_O1);
@@ -45133,6 +45153,7 @@ mir_unit_t *vlog_lower_island_ff_unit(mir_context_t *mc, vlog_node_t body,
       .two_state           = opt_get_int(OPT_TWO_STATE) >= TWO_STATE_ISLANDS,
       .island_spec         = spec,
       .island              = isl,
+      .island_plan         = isl,
       .island_fused        = fused_proc,
       .island_cur_proc     = -1,
    };
@@ -45161,7 +45182,9 @@ mir_unit_t *vlog_lower_island_ff_unit(mir_context_t *mc, vlog_node_t body,
          vlog_island_emit_unique_flush(&g, pidx, ukind[f]);
          g.island_proc_id = pidx + 1;
       }
+      g.island_proc_orig = ip->orig_stmt;
       vlog_lower_island_always(&g, ip->stmt);
+      g.island_proc_orig = NULL;
       g.island_proc_id = 0;
 
       if (mir_block_finished(mu, MIR_NULL_BLOCK)) {
@@ -45173,6 +45196,7 @@ mir_unit_t *vlog_lower_island_ff_unit(mir_context_t *mc, vlog_node_t body,
    mir_build_return(mu, mir_const(mu, t_offset, 0));
 
    vlog_lower_cleanup(&g);
+   mir_clear_objects(mu);
    hash_free(sig_map);
 
    mir_optimise(mu, MIR_PASS_O1);
@@ -45187,6 +45211,7 @@ bool vlog_svsim_stmt_unique(vlog_node_t stmt)
 static void vlog_lower_svsim_proc(vlog_gen_t *g, const island_proc_t *ip)
 {
    vlog_node_t s = ip->stmt;
+   g->island_proc_orig = ip->orig_stmt;
 
    // Unique and priority violation reports are queued per instance and
    // process, and a new run drops those of the previous one in the same
@@ -45222,6 +45247,7 @@ static void vlog_lower_svsim_proc(vlog_gen_t *g, const island_proc_t *ip)
          vlog_lower_island_always(g, s);
    }
 
+   g->island_proc_orig = NULL;
    g->island_proc_id = 0;
    g->unique_pend = MIR_NULL_VALUE;
 
@@ -45687,6 +45713,7 @@ void vlog_lower_svsim_chunk(mir_context_t *mc, vlog_node_t body, ident_t qual,
    mir_build_return(mu, mir_const(mu, t_offset, -1));
 
    vlog_lower_cleanup(&g);
+   mir_clear_objects(mu);
    hash_free(sig_map);
    free(g.svsim_restore);
 

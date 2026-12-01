@@ -177,6 +177,7 @@ typedef struct _object_copy_ctx {
    void              *pred_context;
    void              *callback_context;
    hash_t            *copy_map;
+   hash_t            *orig_map;
    arena_key_t        copy_arena0;
    hset_t            *copy_arenas;
    unsigned           nroots;
@@ -250,6 +251,7 @@ object_t *arena_root(object_arena_t *arena);
 void arena_set_checksum(object_arena_t *arena, uint32_t checksum);
 uint32_t arena_checksum(object_arena_t *arena);
 bool arena_frozen(object_arena_t *arena);
+bool object_is_scratch(object_t *object);
 bool object_has_persistent_locus(object_t *object);
 object_t *object_from_raw_ptr(const void *ptr);
 uint32_t arena_flags(object_arena_t *arena);

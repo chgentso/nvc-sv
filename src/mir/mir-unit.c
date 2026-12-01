@@ -16,6 +16,7 @@
 //
 
 #include "util.h"
+#include "diag.h"
 #include "hash.h"
 #include "ident.h"
 #include "lib.h"
@@ -133,8 +134,9 @@ mir_unit_t *mir_unit_new(mir_context_t *mc, ident_t name, object_t *object,
    mu->name    = name;
    mu->object  = object;
    mu->kind    = kind;
-   mu->parent  = parent;
-   mu->result  = MIR_NULL_TYPE;
+   mu->parent     = parent;
+   mu->result     = MIR_NULL_TYPE;
+   mu->cursor.loc = LOC_INVALID;
 
    mir_block_t entry = mir_add_block(mu);
    mir_set_cursor(mu, entry, MIR_APPEND);
@@ -232,6 +234,14 @@ void mir_put_object(mir_unit_t *mu, const void *obj, mir_value_t value)
       mu->objmap = hash_new(16);
 
    hash_put(mu->objmap, obj, (void *)(uintptr_t)value.bits);
+}
+
+void mir_clear_objects(mir_unit_t *mu)
+{
+   if (mu->objmap != NULL) {
+      hash_free(mu->objmap);
+      mu->objmap = NULL;
+   }
 }
 
 void *mir_get_priv(mir_unit_t *mu, const void *obj)

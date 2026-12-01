@@ -125,6 +125,7 @@ typedef struct {
    A(gen_proc_item_t) gen_procs;
    A(vlog_node_t)     gen_ext_stmts;
    hset_t            *expanded_gens;
+   hash_t            *gen_orig_map;
    bool               flat;          // One island, no size budget
 } analyze_ctx_t;
 
@@ -1302,6 +1303,7 @@ typedef struct {
    hash_t          *subst;
    const gen_env_t *env;
    hset_t          *in_stmt;
+   hash_t          *orig_map;
 } gen_copy_ctx_t;
 
 typedef struct {
@@ -1343,6 +1345,14 @@ static bool gen_stmt_copy_pred(vlog_node_t v, void *arg)
    }
 }
 
+static inline void note_gen_orig(hash_t *map, vlog_node_t copy, vlog_node_t orig)
+{
+   if (map == NULL || copy == NULL || orig == NULL)
+      return;
+   vlog_node_t prev = hash_get(map, orig);
+   hash_put(map, copy, prev ?: orig);
+}
+
 static vlog_node_t make_gen_number(int64_t val, const loc_t *loc)
 {
    vlog_node_t num = vlog_new(V_NUMBER);
@@ -1367,11 +1377,19 @@ static vlog_node_t gen_stmt_rewrite_cb(vlog_node_t v, void *arg)
       {
          int64_t cval;
          if (vlog_kind(vlog_left(v)) != V_NUMBER
-             && gen_eval_const(vlog_left(v), gc->env, &cval))
-            vlog_set_left(v, make_gen_number(cval, vlog_loc(vlog_left(v))));
+             && gen_eval_const(vlog_left(v), gc->env, &cval)) {
+            vlog_node_t old = vlog_left(v);
+            vlog_node_t num = make_gen_number(cval, vlog_loc(old));
+            note_gen_orig(gc->orig_map, num, old);
+            vlog_set_left(v, num);
+         }
          if (vlog_has_right(v) && vlog_kind(vlog_right(v)) != V_NUMBER
-             && gen_eval_const(vlog_right(v), gc->env, &cval))
-            vlog_set_right(v, make_gen_number(cval, vlog_loc(vlog_right(v))));
+             && gen_eval_const(vlog_right(v), gc->env, &cval)) {
+            vlog_node_t old = vlog_right(v);
+            vlog_node_t num = make_gen_number(cval, vlog_loc(old));
+            note_gen_orig(gc->orig_map, num, old);
+            vlog_set_right(v, num);
+         }
       }
       return v;
 
@@ -1381,8 +1399,11 @@ static vlog_node_t gen_stmt_rewrite_cb(vlog_node_t v, void *arg)
          for (unsigned i = 0; i < np; i++) {
             vlog_node_t p = vlog_param(v, i);
             int64_t cval;
-            if (vlog_kind(p) != V_NUMBER && gen_eval_const(p, gc->env, &cval))
-               vlog_set_param(v, i, make_gen_number(cval, vlog_loc(p)));
+            if (vlog_kind(p) != V_NUMBER && gen_eval_const(p, gc->env, &cval)) {
+               vlog_node_t num = make_gen_number(cval, vlog_loc(p));
+               note_gen_orig(gc->orig_map, num, p);
+               vlog_set_param(v, i, num);
+            }
          }
       }
       return v;
@@ -1390,8 +1411,12 @@ static vlog_node_t gen_stmt_rewrite_cb(vlog_node_t v, void *arg)
    case V_CONCAT:
       if (vlog_has_value(v) && vlog_kind(vlog_value(v)) != V_NUMBER) {
          int64_t cval;
-         if (gen_eval_const(vlog_value(v), gc->env, &cval))
-            vlog_set_value(v, make_gen_number(cval, vlog_loc(vlog_value(v))));
+         if (gen_eval_const(vlog_value(v), gc->env, &cval)) {
+            vlog_node_t old = vlog_value(v);
+            vlog_node_t num = make_gen_number(cval, vlog_loc(old));
+            note_gen_orig(gc->orig_map, num, old);
+            vlog_set_value(v, num);
+         }
       }
       return v;
 
@@ -1399,8 +1424,12 @@ static vlog_node_t gen_stmt_rewrite_cb(vlog_node_t v, void *arg)
       if (vlog_subkind(v) == V_CAST_WIDTH && vlog_has_left(v)
           && vlog_kind(vlog_left(v)) != V_NUMBER) {
          int64_t cval;
-         if (gen_eval_const(vlog_left(v), gc->env, &cval))
-            vlog_set_left(v, make_gen_number(cval, vlog_loc(vlog_left(v))));
+         if (gen_eval_const(vlog_left(v), gc->env, &cval)) {
+            vlog_node_t old = vlog_left(v);
+            vlog_node_t num = make_gen_number(cval, vlog_loc(old));
+            note_gen_orig(gc->orig_map, num, old);
+            vlog_set_left(v, num);
+         }
       }
       return v;
 
@@ -1409,11 +1438,15 @@ static vlog_node_t gen_stmt_rewrite_cb(vlog_node_t v, void *arg)
    }
 }
 
-static vlog_node_t specialize_gen_stmt(vlog_node_t s, const gen_env_t *env,
+static vlog_node_t specialize_gen_stmt(analyze_ctx_t *ctx, vlog_node_t s,
+                                       const gen_env_t *env,
                                        hash_t *subst, bool has_subst)
 {
    if (!has_subst)
       return s;
+
+   if (ctx->gen_orig_map == NULL)
+      ctx->gen_orig_map = hash_new(64);
 
    gen_stmt_scan_t gs = {
       .in_stmt     = hset_new(32),
@@ -1426,16 +1459,18 @@ static vlog_node_t specialize_gen_stmt(vlog_node_t s, const gen_env_t *env,
    vlog_visit(s, gen_stmt_scan_cb, &gs);
 
    gen_copy_ctx_t gc = {
-      .root    = s,
-      .subst   = subst,
-      .env     = env,
-      .in_stmt = gs.in_stmt,
+      .root     = s,
+      .subst    = subst,
+      .env      = env,
+      .in_stmt  = gs.in_stmt,
+      .orig_map = ctx->gen_orig_map,
    };
 
    object_copy_ctx_t *copy = xcalloc_flex(sizeof(object_copy_ctx_t),
                                           gs.roots.count, sizeof(object_t *));
    copy->generation   = object_next_generation();
    copy->pred_context = &gc;
+   copy->orig_map     = ctx->gen_orig_map;
    copy->nroots       = gs.roots.count;
    for (unsigned i = 0; i < gs.roots.count; i++)
       copy->roots[i] = gs.roots.items[i];
@@ -1453,18 +1488,23 @@ static vlog_node_t specialize_gen_stmt(vlog_node_t s, const gen_env_t *env,
    return vlog_rewrite(copied, NULL, gen_stmt_rewrite_cb, &gc);
 }
 
-static vlog_node_t make_gen_localparam(vlog_node_t orig, int64_t val)
+static vlog_node_t make_gen_localparam(hash_t *orig_map, vlog_node_t orig,
+                                       int64_t val)
 {
    vlog_node_t lp = vlog_new(V_LOCALPARAM);
    vlog_set_ident(lp, vlog_ident(orig));
    vlog_set_loc(lp, vlog_loc(orig));
    if (vlog_has_type(orig))
       vlog_set_type(lp, vlog_type(orig));
-   vlog_set_value(lp, make_gen_number(val, vlog_loc(orig)));
+   vlog_node_t num = make_gen_number(val, vlog_loc(orig));
+   note_gen_orig(orig_map, lp, orig);
+   note_gen_orig(orig_map, num, orig);
+   vlog_set_value(lp, num);
    return lp;
 }
 
-static vlog_node_t clone_gen_local_sig(vlog_node_t d, ident_t gen_path)
+static vlog_node_t clone_gen_local_sig(hash_t *orig_map, vlog_node_t d,
+                                       ident_t gen_path)
 {
    const vlog_kind_t k = vlog_kind(d);
    vlog_node_t c = vlog_new(k);
@@ -1480,6 +1520,7 @@ static vlog_node_t clone_gen_local_sig(vlog_node_t d, ident_t gen_path)
    const int nr = vlog_ranges(d);
    for (int i = 0; i < nr; i++)
       vlog_add_range(c, vlog_range(d, i));
+   note_gen_orig(orig_map, c, d);
    return c;
 }
 
@@ -1501,7 +1542,7 @@ static bool add_gen_local_sig(analyze_ctx_t *ctx, vlog_node_t orig,
    if (!check_sig_type_eligible(orig, &w, &n, &two_state, &r))
       return false;
 
-   vlog_node_t d_copy = clone_gen_local_sig(orig, gen_path);
+   vlog_node_t d_copy = clone_gen_local_sig(ctx->gen_orig_map, orig, gen_path);
 
    uint32_t idx = ctx->nsigs++;
    if (idx >= ctx->cap_sigs) {
@@ -1550,7 +1591,7 @@ static bool expand_gen_block(analyze_ctx_t *ctx, vlog_node_t blk,
          int64_t val;
          if (!gen_eval_const(vlog_value(d), env, &val))
             goto fail;
-         vlog_node_t lp = make_gen_localparam(d, val);
+         vlog_node_t lp = make_gen_localparam(ctx->gen_orig_map, d, val);
          gen_env_entry_t e = { .decl = d, .val = val, .lp = lp };
          APUSH(*env, e);
          APUSH(added_keys, d);
@@ -1666,7 +1707,8 @@ static bool expand_gen_node(analyze_ctx_t *ctx, vlog_node_t node,
       if (ctx->gen_procs.count >= NVC_ISLAND_MAX_GEN_PROCS)
          return false;
       {
-         vlog_node_t spec = specialize_gen_stmt(node, env, subst, has_subst);
+         vlog_node_t spec = specialize_gen_stmt(ctx, node, env, subst,
+                                                has_subst);
          gen_proc_item_t item = { .stmt = spec, .orig_stmt = node };
          APUSH(ctx->gen_procs, item);
       }
@@ -1752,7 +1794,7 @@ static bool expand_gen_node(analyze_ctx_t *ctx, vlog_node_t node,
                break;
             }
 
-            vlog_node_t lp = make_gen_localparam(gv, cur_val);
+            vlog_node_t lp = make_gen_localparam(ctx->gen_orig_map, gv, cur_val);
             env->items[saved_env].lp = lp;
             hash_put(subst, gv, lp);
 
@@ -1788,7 +1830,7 @@ static bool expand_gen_node(analyze_ctx_t *ctx, vlog_node_t node,
    case V_UDP_TABLE:
    case V_SPECIFY:
       APUSH(ctx->gen_ext_stmts,
-            specialize_gen_stmt(node, env, subst, has_subst));
+            specialize_gen_stmt(ctx, node, env, subst, has_subst));
       return true;
 
    case V_DEFPARAM:
@@ -1817,6 +1859,7 @@ static void expand_module_generates(analyze_ctx_t *ctx)
       return;
 
    ctx->expanded_gens = hset_new(16);
+   ctx->gen_orig_map = hash_new(64);
    gen_env_t env = AINIT;
    hash_t *subst = hash_new(32);
 
@@ -4973,6 +5016,7 @@ static vlog_island_t *build_island(analyze_ctx_t *ctx, uint32_t island_id)
       ? vlog_ident2(ctx->body) : vlog_ident(ctx->body);
    isl->body_name = vlog_ident(ctx->body);
    isl->island_id = island_id;
+   isl->gen_orig_map = ctx->gen_orig_map;
 
    // Map global sig idx -> island sig idx (-1 if not in this island)
    int *g_to_l = xmalloc_array(MAX(1u, ctx->nsigs), sizeof(int));
@@ -5295,6 +5339,7 @@ static vlog_island_plan_t *island_analyze(vlog_node_t body, bool is_mixed,
    plan->has_mixed_ports = is_mixed;
    plan->nislands = nislands;
    plan->n_total_procs = ctx.nprocs;
+   plan->gen_orig_map = ctx.gen_orig_map;
 
    if (nislands > 0) {
       plan->islands = xcalloc_array(nislands, sizeof(vlog_island_t *));
@@ -5483,7 +5528,15 @@ void vlog_island_plan_free(vlog_island_plan_t *plan)
    free(plan->ejected_procs);
    free(plan->expanded_gens);
    free(plan->gen_ext_stmts);
+   hash_free(plan->gen_orig_map);
    free(plan);
+}
+
+vlog_node_t vlog_island_orig_node(const vlog_island_t *isl, vlog_node_t v)
+{
+   if (isl == NULL || isl->gen_orig_map == NULL || v == NULL)
+      return NULL;
+   return hash_get((hash_t *)isl->gen_orig_map, v);
 }
 
 void vlog_island_dump(const vlog_island_plan_t *plan)

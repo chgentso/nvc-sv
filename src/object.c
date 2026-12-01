@@ -59,6 +59,7 @@ typedef struct _object_arena {
    bool            frozen;
    bool            obsolete;
    bool            saved;
+   bool            scratch;
 } object_arena_t;
 
 #if !ASAN_ENABLED
@@ -293,6 +294,15 @@ object_t *arena_root(object_arena_t *arena)
 bool arena_frozen(object_arena_t *arena)
 {
    return arena->frozen;
+}
+
+bool object_is_scratch(object_t *object)
+{
+   if (object == NULL || object->arena == 0)
+      return false;
+
+   object_arena_t *arena = arena_slot_get(object->arena);
+   return arena != NULL && arena->scratch;
 }
 
 bool object_has_persistent_locus(object_t *object)
@@ -1436,6 +1446,15 @@ void object_copy_finish(object_copy_ctx_t *ctx)
          ctx->roots[i] = copy;
    }
 
+   if (ctx->orig_map != NULL) {
+      for (hash_iter_t it = HASH_BEGIN;
+           hash_iter(ctx->copy_map, &it, &key, &value); ) {
+         object_t *orig = (object_t *)key;
+         object_t *prev = hash_get(ctx->orig_map, orig);
+         hash_put(ctx->orig_map, value, prev ?: orig);
+      }
+   }
+
    if (ctx->copy_arenas != NULL) {
       hset_free(ctx->copy_arenas);
       ctx->copy_arenas = NULL;
@@ -1703,6 +1722,7 @@ void make_scratch_arena(void)
    const size_t reserve = size;
 #endif
    global_arena = object_arena_alloc(size, reserve, standard());
+   global_arena->scratch = true;
 }
 
 object_arena_t *detach_global_arena(void)

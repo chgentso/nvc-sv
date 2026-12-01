@@ -282,6 +282,7 @@ typedef struct _vlog_island {
    uint32_t         total_nodes;
    island_copy_t   *copies;
    uint32_t         ncopies;
+   const hash_t    *gen_orig_map;
 } vlog_island_t;
 
 typedef struct {
@@ -305,6 +306,7 @@ typedef struct {
    uint32_t               nexpanded_gens;
    vlog_node_t           *gen_ext_stmts;
    uint32_t               ngen_ext_stmts;
+   hash_t                *gen_orig_map;
 } vlog_island_plan_t;
 
 void vlog_island_set_find_mod(vlog_find_mod_fn_t fn, void *ctx);
@@ -316,6 +318,7 @@ bool vlog_island_body_is_mixed(vlog_node_t body);
 vlog_island_plan_t *vlog_island_analyze(vlog_node_t body, bool is_mixed);
 vlog_island_plan_t *vlog_island_analyze_flat(vlog_node_t body, bool is_mixed);
 vlog_node_t vlog_island_event_ctrl(vlog_node_t s);
+vlog_node_t vlog_island_orig_node(const vlog_island_t *isl, vlog_node_t v);
 void vlog_island_plan_free(vlog_island_plan_t *plan);
 
 // --2state=islands: a process the shared analysis finds eligible is
