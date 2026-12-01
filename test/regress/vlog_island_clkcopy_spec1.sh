@@ -1,4 +1,6 @@
 set -xe
+# Checks the RTL-islands engine itself: pin it when NVC_SV_ENGINE forces svsim.
+export NVC_SV_ENGINE=islands
 
 # Clock copies (vlog_island_clkcopy1) whose islands have speculative
 # two-state variants (NVC_ISLAND_SPEC=1): the leader runs its variant and

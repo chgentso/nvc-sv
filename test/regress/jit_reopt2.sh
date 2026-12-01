@@ -1,4 +1,6 @@
 set -xe
+# Checks the RTL-islands engine itself: pin it when NVC_SV_ENGINE forces svsim.
+export NVC_SV_ENGINE=islands
 
 # A huge island function with a very long basic block keeps its
 # unoptimised code: optimised code generation time grows faster than

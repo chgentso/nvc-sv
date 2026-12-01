@@ -1,5 +1,7 @@
 #!/bin/bash -ex
 set -xe
+# Checks the RTL-islands engine itself: pin it when NVC_SV_ENGINE forces svsim.
+export NVC_SV_ENGINE=islands
 #
 # Direct wires that close a cycle between SV islands (the islands feed each
 # other through independent paths) stay direct, also when the clusters are

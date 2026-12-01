@@ -1,4 +1,6 @@
 set -xe
+# Checks the RTL-islands engine itself: pin it when NVC_SV_ENGINE forces svsim.
+export NVC_SV_ENGINE=islands
 
 # Domains clocked by copies of one clock (assign clk_out = clk_in, as in
 # clock gating cell models, and copies of copies) share super-domains

@@ -1,4 +1,6 @@
 set -xe
+# Checks the RTL-islands engine itself: pin it when NVC_SV_ENGINE forces svsim.
+export NVC_SV_ENGINE=islands
 
 # Packed SystemVerilog island clusters (NVC_ISLAND_PACK): member states in
 # one block in topological order and the cluster dirty bitmap, with clock

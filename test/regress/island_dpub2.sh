@@ -1,4 +1,6 @@
 set -xe
+# Checks the RTL-islands engine itself: pin it when NVC_SV_ENGINE forces svsim.
+export NVC_SV_ENGINE=islands
 
 # Published direct SV island wires (RT_ISIG_DIRECT_PUB): the island readers
 # of a source that also has kernel readers must run in the same delta cycle

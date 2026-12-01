@@ -1,4 +1,6 @@
 set -xe
+# Checks the RTL-islands engine itself: pin it when NVC_SV_ENGINE forces svsim.
+export NVC_SV_ENGINE=islands
 
 # NVC_ISLAND_SPEC=1 also lowers each SV island as two two-state variants on
 # its four-state layout: "$a" loads only the value bits of a four-state

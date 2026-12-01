@@ -1,4 +1,6 @@
 set -xe
+# Checks the RTL-islands engine itself: pin it when NVC_SV_ENGINE forces svsim.
+export NVC_SV_ENGINE=islands
 
 # One island copies two different clocks (assign a_clk = clk and
 # assign b_clk = sclk), so it leads two clock copy groups whose members

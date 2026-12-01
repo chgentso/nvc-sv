@@ -1,4 +1,6 @@
 set -xe
+# Checks the RTL-islands engine itself: pin it when NVC_SV_ENGINE forces svsim.
+export NVC_SV_ENGINE=islands
 
 # NVC_ISLAND_LAZY_POISON=1 overwrites the kernel copy of an island signal
 # that is not published (pruned outputs and direct wires) with an invalid

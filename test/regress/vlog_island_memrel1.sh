@@ -1,4 +1,6 @@
 set -xe
+# Checks the RTL-islands engine itself: pin it when NVC_SV_ENGINE forces svsim.
+export NVC_SV_ENGINE=islands
 
 # The kernel copy of a large island-owned memory that nothing observes is
 # given back after the reset (NVC_ISLAND_MEM_RELEASE, here for memories of

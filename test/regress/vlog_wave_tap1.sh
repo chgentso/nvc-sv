@@ -1,4 +1,6 @@
 set -xe
+# Checks the RTL-islands engine itself: pin it when NVC_SV_ENGINE forces svsim.
+export NVC_SV_ENGINE=islands
 
 # The copies of a clock that are only copied by the island of the copy
 # leading their group are observed only by the waveform dump: the leader

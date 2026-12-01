@@ -1,4 +1,6 @@
 set -xe
+# Checks the RTL-islands engine itself: pin it when NVC_SV_ENGINE forces svsim.
+export NVC_SV_ENGINE=islands
 
 # A speculative SV island variant (NVC_ISLAND_SPEC=1) whose input bus is x
 # every other cycle: "$a" switches to "$ah" when the x arrives and back at

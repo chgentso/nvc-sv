@@ -2460,7 +2460,7 @@ svprinttimescale3 verilog,fail,gold
 svrandnull3     verilog,gold
 svchandlefmt1   verilog,svlib=dpi_test
 svuniqmsg1      verilog,gold
-sv_unique_defer1 verilog,gold
+sv_unique_defer1 verilog,gold,$NVC_SV_ENGINE=islands
 svhandlefmt2    verilog
 svpfmtref1      verilog
 svpfmtpacked1   verilog
@@ -3426,7 +3426,7 @@ vhdl_island_memo_a1 shell
 vhdl_island_force_a1 normal,2008,$NVC_2STATE=islands
 vhdl_island_force_delta1 gold,normal,2008
 vlog_island_time0 verilog,gold
-vlog_island_reset_comb1 verilog,gold
+vlog_island_reset_comb1 verilog,gold,$NVC_SV_ENGINE=islands
 vpi_island_cb1  verilog,vpi,gold
 vhdl_island_spec1 shell
 vhdl_island_spec_deopt1 shell
@@ -3452,7 +3452,7 @@ vhdl_island_recfunc1 shell
 vhdl_island_unroll1 shell
 vhdl_island_genopen1 shell
 vhdl_island_prune1 shell
-sv_unique_defer2 verilog,gold
+sv_unique_defer2 verilog,gold,$NVC_SV_ENGINE=islands
 vhdl_report_order1 shell
 vhpi_rorder1    vhpi,gold,2008
 signal41        gold,2008,$NVC_JIT_THRESHOLD=1,$NVC_JIT_ASYNC=0
@@ -3558,7 +3558,7 @@ vlog_negx1 verilog,gold
 vlog_redshift1 verilog,gold
 vlog_condstruct1 verilog,gold
 vlog_memsens1 verilog,gold
-vlog_initev2 verilog,gold
+vlog_initev2 verilog,gold,$NVC_SV_ENGINE=islands
 jitcache_hot1   shell
 vlog_island_delta1 shell
 vlog_island_guard1 shell

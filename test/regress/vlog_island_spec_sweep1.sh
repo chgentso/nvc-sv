@@ -1,4 +1,6 @@
 set -xe
+# Checks the RTL-islands engine itself: pin it when NVC_SV_ENGINE forces svsim.
+export NVC_SV_ENGINE=islands
 
 # Promotion checks of speculative SV island variants (NVC_ISLAND_SPEC=1)
 # are scheduled per island: a sweep looks at the islands whose check is

@@ -1,4 +1,6 @@
 set -xe
+# Checks the RTL-islands engine itself: pin it when NVC_SV_ENGINE forces svsim.
+export NVC_SV_ENGINE=islands
 
 # Packed SystemVerilog super-domain sampling and commits
 # (NVC_ISLAND_PACK_DOM): many island domains on one clock with plain

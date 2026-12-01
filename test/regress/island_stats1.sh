@@ -1,4 +1,6 @@
 set -xe
+# Checks the RTL-islands engine itself: pin it when NVC_SV_ENGINE forces svsim.
+export NVC_SV_ENGINE=islands
 
 # NVC_ISLAND_STATS=1: evaluation census of the islands at the end of the run
 # (evaluations, repeats in one delta / time step, direct wires, flip-flop

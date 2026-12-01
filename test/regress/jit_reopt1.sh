@@ -1,4 +1,6 @@
 set -xe
+# Checks the RTL-islands engine itself: pin it when NVC_SV_ENGINE forces svsim.
+export NVC_SV_ENGINE=islands
 
 # A huge island function (more than 32768 JIT IR instructions) is first
 # compiled without optimisation and compiled again with optimisation once

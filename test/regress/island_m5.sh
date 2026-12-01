@@ -1,4 +1,6 @@
 set -xe
+# Checks the RTL-islands engine itself: pin it when NVC_SV_ENGINE forces svsim.
+export NVC_SV_ENGINE=islands
 
 # 1. Multi-level hierarchy (3+ nested SV modules sharing clock + async reset)
 cat >hier_m5.sv <<'EOF'
