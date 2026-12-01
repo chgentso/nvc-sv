@@ -280,9 +280,12 @@ typedef struct _mir_context {
    nvc_lock_t     pool_mtx;
    nvc_lock_t     shape_mtx;
    nvc_lock_t     defer_mtx;
-   mir_cleanup_t *cleanups;
-   mir_persist_t *persist;
+   mir_cleanup_t   *cleanups;
+   mir_persist_t   *persist;
    mir_elab_meta_t *elab_meta;
+   mir_missing_fn_t missing_fn;
+   void            *missing_ctx;
+   bool             recovering;
 } mir_context_t;
 
 typedef struct {

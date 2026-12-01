@@ -112,6 +112,28 @@ void mir_context_on_free(mir_context_t *mc, mir_cleanup_fn_t fn, void *arg)
    mc->cleanups = c;
 }
 
+void mir_set_missing_handler(mir_context_t *mc, mir_missing_fn_t fn, void *ctx)
+{
+   mc->missing_fn  = fn;
+   mc->missing_ctx = ctx;
+}
+
+bool mir_is_recovering(const mir_context_t *mc)
+{
+   return mc != NULL && mc->recovering;
+}
+
+mir_unit_t *mir_try_recover_missing(mir_context_t *mc, ident_t name)
+{
+   if (mc == NULL || mc->missing_fn == NULL || mc->recovering || name == NULL)
+      return NULL;
+
+   mc->recovering = true;
+   mir_unit_t *mu = (*mc->missing_fn)(mc, name, mc->missing_ctx);
+   mc->recovering = false;
+   return mu;
+}
+
 void mir_context_free(mir_context_t *mc)
 {
    for (mir_cleanup_t *c = mc->cleanups; c != NULL; c = c->next)
@@ -360,9 +382,14 @@ static void mir_register_unit(mir_context_t *mc, mir_unit_t *mu)
    chash_put(mc->map, mu->name, tag_pointer(mu, UNIT_GENERATED));
 }
 
-void mir_put_unit(mir_context_t *mc, mir_unit_t *mu)
+bool mir_put_unit(mir_context_t *mc, mir_unit_t *mu)
 {
    assert(mu->context == mc);
+
+   if (mc->recovering && chash_get(mc->map, mu->name) != NULL) {
+      mir_unit_discard_unregistered(mu);
+      return false;
+   }
 
 #ifdef DEBUG
    void *ptr = chash_get(mc->map, mu->name);
@@ -371,6 +398,7 @@ void mir_put_unit(mir_context_t *mc, mir_unit_t *mu)
 #endif
 
    mir_register_unit(mc, mu);
+   return true;
 }
 
 void mir_replace_unit(mir_context_t *mc, mir_unit_t *mu)
@@ -585,7 +613,9 @@ mir_shape_t *mir_get_shape(mir_context_t *mc, ident_t name)
       {
          mir_unit_t *mu = mir_persist_materialize_stub(
             mc, untag_pointer(ptr, mir_lazy_stub_t));
-         return mir_unit_ensure_shape(mu);
+         if (mu == NULL)
+            mu = mir_try_recover_missing(mc, name);
+         return mu != NULL ? mir_unit_ensure_shape(mu) : NULL;
       }
    case UNIT_GENERATED:
       return mir_unit_ensure_shape(untag_pointer(ptr, mir_unit_t));
@@ -603,6 +633,9 @@ void mir_defer(mir_context_t *mc, ident_t name, ident_t parent,
 
    void *ptr = chash_get(mc->map, name);
    if (ptr != NULL) {
+      if (mc->recovering)
+         return;
+
       switch (pointer_tag(ptr)) {
       case UNIT_DEFERRED:
          {

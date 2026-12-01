@@ -416,6 +416,19 @@ static void jit_missing_unit(jit_func_t *f)
    __builtin_unreachable();
 }
 
+static mir_unit_t *jit_resolve_mir_unit_locked(jit_t *j, ident_t name)
+{
+   mir_unit_t *mu = mir_get_unit(j->mir, name);
+   if (mu == NULL && j->registry != NULL) {
+      (void)unit_registry_get(j->registry, name);
+      mu = mir_get_unit(j->mir, name);
+   }
+   if (mu == NULL)
+      mu = mir_try_recover_missing(j->mir, name);
+
+   return mu;
+}
+
 bool jit_func_mir_hash(jit_func_t *f)
 {
    if (f->mir_hash_state == 1)
@@ -449,11 +462,7 @@ bool jit_func_mir_hash(jit_func_t *f)
       return true;
    }
 
-   mir_unit_t *mu = mir_get_unit(f->jit->mir, f->name);
-   if (mu == NULL && f->jit->registry != NULL) {
-      (void)unit_registry_get(f->jit->registry, f->name);
-      mu = mir_get_unit(f->jit->mir, f->name);
-   }
+   mir_unit_t *mu = jit_resolve_mir_unit_locked(f->jit, f->name);
 
    if (mu == NULL) {
       f->mir_hash_state = 2;
@@ -482,11 +491,7 @@ bool jit_func_lookup_locus(jit_func_t *f, uint32_t node_id, object_t **out)
 
    jit_mutex_lock(&f->jit->mir_lock);
 
-   mir_unit_t *mu = mir_get_unit(f->jit->mir, f->name);
-   if (mu == NULL && f->jit->registry != NULL) {
-      (void)unit_registry_get(f->jit->registry, f->name);
-      mu = mir_get_unit(f->jit->mir, f->name);
-   }
+   mir_unit_t *mu = jit_resolve_mir_unit_locked(f->jit, f->name);
 
    bool ok = false;
    if (mu != NULL)
@@ -583,11 +588,7 @@ void jit_fill_irbuf(jit_func_t *f)
       // recursive mutex because lazy MIR lowering may fold constants via
       // jit_call_thunk2 -> jit_lazy_compile (j->lock) or nested mir_get_unit.
       jit_mutex_lock(&f->jit->mir_lock);
-      mu = mir_get_unit(f->jit->mir, f->name);
-      if (mu == NULL && f->jit->registry != NULL) {
-         (void)unit_registry_get(f->jit->registry, f->name);
-         mu = mir_get_unit(f->jit->mir, f->name);
-      }
+      mu = jit_resolve_mir_unit_locked(f->jit, f->name);
       if (mu != NULL && opt_get_int(OPT_JIT_CACHE)
           && (f->mir_hash_state == 0
               || (f->mir_hash_state == 1 && f->mir_has_loci

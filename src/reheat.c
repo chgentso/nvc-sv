@@ -34,6 +34,7 @@
 #include "svsim/svsim-plan.h"
 #include "thread.h"
 #include "tree.h"
+#include "vcode.h"
 #include "vlog/vlog-island.h"
 #include "vlog/vlog-island-lower.h"
 #include "vlog/vlog-node.h"
@@ -45,6 +46,7 @@
 
 #include <assert.h>
 #include <stdlib.h>
+#include <string.h>
 
 typedef struct _reheat_ctx reheat_ctx_t;
 
@@ -552,6 +554,24 @@ static void reheat_lower_verilog_all(tree_t top, int ntops,
    ACLEAR(col.blocks);
 }
 
+static lower_unit_t *reheat_make_vhdl_shim_lu(unit_registry_t *ur,
+                                              mir_context_t *mc, tree_t b,
+                                              ident_t cloned, ident_t dotted)
+{
+   mir_shape_t *shape = mir_get_shape(mc, cloned);
+   if (shape == NULL)
+      return NULL;
+
+   const int nports = tree_ports(b);
+   int *slots LOCAL = xmalloc_array(nports, sizeof(int));
+   for (int i = 0; i < nports; i++) {
+      slots[i] = mir_find_slot(shape, tree_ident(tree_port(b, i)));
+      assert(slots[i] >= 0);
+   }
+
+   return lower_verilog_parent(ur, cloned, dotted, b, slots);
+}
+
 static void reheat_block(tree_t b, const reheat_ctx_t *parent)
 {
    reheat_ctx_t ctx = {};
@@ -592,18 +612,9 @@ static void reheat_block(tree_t b, const reheat_ctx_t *parent)
       if (reheat_is_vhdl_shim(b)) {
          // Recreate the placeholder unit which exposes the ports of the
          // shim to the VHDL entity
-         const int nports = tree_ports(b);
-         mir_shape_t *shape = mir_get_shape(ctx.mir, ctx.cloned);
-         assert(shape != NULL);
-
-         int *slots LOCAL = xmalloc_array(nports, sizeof(int));
-         for (int i = 0; i < nports; i++) {
-            slots[i] = mir_find_slot(shape, tree_ident(tree_port(b, i)));
-            assert(slots[i] >= 0);
-         }
-
-         ctx.lowered = lower_verilog_parent(ctx.registry, ctx.cloned,
-                                            ctx.dotted, b, slots);
+         ctx.lowered = reheat_make_vhdl_shim_lu(
+            ctx.registry, ctx.mir, b, ctx.cloned, ctx.dotted);
+         assert(ctx.lowered != NULL);
       }
    }
    else {
@@ -741,6 +752,404 @@ void reheat_lower_at_elab(tree_t top, unit_registry_t *ur, mir_context_t *mc,
    hset_free(ctx.lowered_blocks);
 }
 
+typedef struct {
+   tree_t           top;
+   unit_registry_t *ur;
+   cover_data_t    *cover;
+   hset_t          *tried;
+   bool             has_config;
+   bool             active;
+} reheat_missing_ctx_t;
+
+typedef struct {
+   tree_t *blocks;
+   int     len;
+} reheat_chain_t;
+
+typedef struct {
+   ident_t            target;
+   int                best_score;
+   A(tree_t)          cur;
+   A(reheat_chain_t)  matches;
+} reheat_match_ctx_t;
+
+static void reheat_missing_ctx_free(void *arg)
+{
+   reheat_missing_ctx_t *mctx = arg;
+   if (mctx->tried != NULL)
+      hset_free(mctx->tried);
+   free(mctx);
+}
+
+static int reheat_match_prefix(ident_t cand, ident_t name)
+{
+   if (cand == NULL)
+      return -1;
+   if (cand == name)
+      return (int)ident_len(cand);
+
+   const size_t clen = ident_len(cand);
+   const size_t nlen = ident_len(name);
+   if (nlen <= clen)
+      return -1;
+
+   const char *cs = istr(cand);
+   const char *ns = istr(name);
+   if (strncmp(ns, cs, clen) != 0)
+      return -1;
+
+   const char sep = ns[clen];
+   return (sep == '.' || sep == '$' || sep == '@') ? (int)clen : -1;
+}
+
+static int reheat_block_match_score(tree_t b, ident_t target)
+{
+   tree_t hier = tree_decl(b, 0);
+   assert(tree_kind(hier) == T_HIER);
+
+   int score = reheat_match_prefix(tree_ident(hier), target);
+   const int cscore = reheat_match_prefix(tree_ident2(hier), target);
+   if (cscore > score)
+      score = cscore;
+
+   if (tree_subkind(hier) == T_VERILOG) {
+      vlog_node_t body = tree_vlog(tree_ref(hier));
+      ident_t vident = vlog_ident(body);
+      const int vscore = reheat_match_prefix(vident, target);
+      if (vscore > score)
+         score = vscore;
+
+      ident_t ubase = ident_runtil(vident, '#');
+      const int bscore = reheat_match_prefix(ubase, target);
+      if (bscore > score)
+         score = bscore;
+   }
+
+   return score;
+}
+
+static void reheat_find_matching_chains(tree_t b, reheat_match_ctx_t *m)
+{
+   APUSH(m->cur, b);
+
+   const int score = reheat_block_match_score(b, m->target);
+   if (score >= 0 && score >= m->best_score) {
+      if (score > m->best_score) {
+         for (unsigned i = 0; i < m->matches.count; i++)
+            free(m->matches.items[i].blocks);
+         m->matches.count = 0;
+         m->best_score = score;
+      }
+
+      reheat_chain_t item = {
+         .len    = (int)m->cur.count,
+         .blocks = xmalloc_array(m->cur.count, sizeof(tree_t)),
+      };
+      memcpy(item.blocks, m->cur.items, m->cur.count * sizeof(tree_t));
+      APUSH(m->matches, item);
+   }
+
+   const int nstmts = tree_stmts(b);
+   for (int i = 0; i < nstmts; i++) {
+      tree_t s = tree_stmt(b, i);
+      if (tree_kind(s) == T_BLOCK)
+         reheat_find_matching_chains(s, m);
+   }
+
+   APOP(m->cur);
+}
+
+static object_arena_t *reheat_begin_verilog_scratch(void)
+{
+   object_arena_t *saved_arena = detach_global_arena();
+   make_scratch_arena();
+
+   vlog_island_lower_eager_variants(true);
+   vlog_island_lower_lazy_gen(false);
+   vlog_island_lower_reset_thread_kept_arena();
+
+   return saved_arena;
+}
+
+static void reheat_end_verilog_scratch(mir_context_t *mc,
+                                       object_arena_t *saved_arena)
+{
+   vlog_island_lower_lazy_gen(false);
+   vlog_island_lower_eager_variants(false);
+
+   object_arena_t *lower_arena = detach_global_arena();
+   if (lower_arena != NULL) {
+      if (vlog_island_lower_keep_arena()
+          || vlog_island_lower_thread_kept_arena())
+         mir_context_on_free(mc, reheat_retained_arena_free, lower_arena);
+      else
+         object_arena_discard(lower_arena);
+   }
+   if (saved_arena != NULL)
+      attach_global_arena(saved_arena);
+}
+
+static void reheat_recover_verilog_chain(const reheat_missing_ctx_t *mctx,
+                                         mir_context_t *mc,
+                                         const tree_t *chain, int len)
+{
+   int start_idx = len - 1;
+   while (start_idx > 0) {
+      tree_t cur_b = chain[start_idx];
+      tree_t cur_h = tree_decl(cur_b, 0);
+      vlog_node_t cur_body = tree_vlog(tree_ref(cur_h));
+
+      tree_t prev_b = chain[start_idx - 1];
+      tree_t prev_h = tree_decl(prev_b, 0);
+      if (tree_subkind(prev_h) != T_VERILOG)
+         break;
+
+      const bool is_gen = !!(vlog_flags(cur_body) & VLOG_F_GEN_BODY);
+      const bool missing_parent = !mir_contains_unit(mc, tree_ident2(prev_h));
+      if (!is_gen && !missing_parent)
+         break;
+
+      start_idx--;
+   }
+
+   object_arena_t *saved_arena = reheat_begin_verilog_scratch();
+
+   for (int i = start_idx; i < len; i++) {
+      tree_t bi = chain[i];
+      tree_t hi = tree_decl(bi, 0);
+      if (tree_subkind(hi) != T_VERILOG)
+         continue;
+
+      vlog_node_t body = tree_vlog(tree_ref(hi));
+      ident_t parent_cloned = (i > 0)
+         ? tree_ident2(tree_decl(chain[i - 1], 0)) : NULL;
+
+      reheat_set_find_mod(mctx->has_config, reheat_body_lib(body));
+      vlog_lower_instance(mc, body, parent_cloned, bi, mctx->cover,
+                          reheat_cover_scope(mctx->cover, tree_ident(hi)));
+      reheat_set_find_mod(mctx->has_config, NULL);
+
+      vlog_lower_block(mc, parent_cloned, bi);
+   }
+
+   reheat_end_verilog_scratch(mc, saved_arena);
+}
+
+static bool reheat_recover_verilog_dfs_walk(const reheat_missing_ctx_t *mctx,
+                                            mir_context_t *mc, ident_t target,
+                                            tree_t b, ident_t parent_cloned,
+                                            hset_t *seen_bodies,
+                                            bool include_mixed)
+{
+   if (mir_contains_unit(mc, target))
+      return true;
+
+   tree_t hier = tree_decl(b, 0);
+   assert(tree_kind(hier) == T_HIER);
+
+   const bool is_vlog = (tree_subkind(hier) == T_VERILOG);
+   const bool is_shim = is_vlog && reheat_is_vhdl_shim(b);
+
+   if (is_vlog && (!is_shim || include_mixed)) {
+      vlog_node_t body = tree_vlog(tree_ref(hier));
+      if (!hset_contains(seen_bodies, body)) {
+         hset_insert(seen_bodies, body);
+         reheat_set_find_mod(mctx->has_config, reheat_body_lib(body));
+         vlog_lower_instance(mc, body, parent_cloned, b, mctx->cover,
+                             reheat_cover_scope(mctx->cover, tree_ident(hier)));
+         reheat_set_find_mod(mctx->has_config, NULL);
+         if (mir_contains_unit(mc, target))
+            return true;
+      }
+   }
+   else if (!include_mixed && (!is_vlog || is_shim))
+      return false;
+
+   ident_t next_cloned = tree_ident2(hier);
+   const int nstmts = tree_stmts(b);
+   for (int i = 0; i < nstmts; i++) {
+      tree_t s = tree_stmt(b, i);
+      if (tree_kind(s) == T_BLOCK
+          && reheat_recover_verilog_dfs_walk(mctx, mc, target, s, next_cloned,
+                                             seen_bodies, include_mixed))
+         return true;
+   }
+   return false;
+}
+
+static void reheat_recover_shared_island(const reheat_missing_ctx_t *mctx,
+                                         mir_context_t *mc, ident_t name)
+{
+   // Shared island names carry a design-wide sequential ID allocated in DFS
+   // elaboration order; if targeted recovery used a different local ID, walk
+   // the elaborated Verilog hierarchy in DFS order until NAME materialises.
+   object_arena_t *saved_arena = reheat_begin_verilog_scratch();
+   hset_t *seen_bodies = hset_new(64);
+   const int ntops = tree_stmts(mctx->top);
+
+   for (int pass = 0; pass < 2 && !mir_contains_unit(mc, name); pass++) {
+      const bool include_mixed = (pass > 0);
+      for (int i = 0; i < ntops; i++) {
+         tree_t s = tree_stmt(mctx->top, i);
+         if (tree_kind(s) == T_BLOCK
+             && reheat_recover_verilog_dfs_walk(mctx, mc, name, s, NULL,
+                                                seen_bodies, include_mixed))
+            break;
+      }
+   }
+
+   hset_free(seen_bodies);
+   reheat_end_verilog_scratch(mc, saved_arena);
+}
+
+static void reheat_recover_vhdl_chain(const reheat_missing_ctx_t *mctx,
+                                      mir_context_t *mc, ident_t name,
+                                      const tree_t *chain, int len)
+{
+   unit_registry_t *tmp_ur = unit_registry_new(mc);
+   lower_unit_t *cur_lu = NULL;
+   A(lower_unit_t *) shim_lus = AINIT;
+
+   for (int i = 0; i < len; i++) {
+      tree_t bi = chain[i];
+      tree_t hi = tree_decl(bi, 0);
+      if (tree_subkind(hi) == T_VERILOG) {
+         if (reheat_is_vhdl_shim(bi)) {
+            if (!mir_contains_unit(mc, tree_ident2(hi)))
+               reheat_recover_verilog_chain(mctx, mc, chain, i + 1);
+            cur_lu = reheat_make_vhdl_shim_lu(
+               tmp_ur, mc, bi, tree_ident2(hi), tree_ident(hi));
+            if (cur_lu != NULL)
+               APUSH(shim_lus, cur_lu);
+         }
+         else
+            cur_lu = NULL;
+      }
+      else {
+         cur_lu = lower_instance(tmp_ur, cur_lu, mctx->cover,
+                                 reheat_cover_scope(mctx->cover, tree_ident(hi)),
+                                 bi);
+      }
+   }
+
+   vcode_unit_t vu = unit_registry_get(tmp_ur, name);
+   if (vu == NULL) {
+      for (ident_t sub = ident_runtil(name, '.');
+           sub != NULL && sub != name; ) {
+         if (unit_registry_query(tmp_ur, sub))
+            (void)unit_registry_get(tmp_ur, sub);
+         ident_t next = ident_runtil(sub, '.');
+         if (next == sub)
+            break;
+         sub = next;
+      }
+      vu = unit_registry_get(tmp_ur, name);
+   }
+
+   if (vu != NULL && !mir_contains_unit(mc, name))
+      unit_registry_import(tmp_ur, vu);
+
+   if (!mir_contains_unit(mc, name) && cur_lu != NULL) {
+      tree_t target_b = chain[len - 1];
+      tree_t target_h = tree_decl(target_b, 0);
+      tree_t unit = tree_ref(target_h);
+      if (unit != NULL && (is_design_unit(unit)
+                           || vhdl_island_gen_block_eligible(target_b))) {
+         vcode_unit_t thunk = lower_vhdl_islands(tmp_ur, cur_lu, mctx->cover,
+                                                 target_b);
+         if (thunk != NULL)
+            vcode_unit_unref(thunk);
+      }
+      else if (!vhdl_island_can_inline_gen_block(target_b)) {
+         vcode_unit_t thunk = lower_vhdl_ext_reads(tmp_ur, cur_lu, target_b);
+         if (thunk != NULL)
+            vcode_unit_unref(thunk);
+      }
+   }
+
+   unit_registry_free(tmp_ur);
+   for (unsigned i = 0; i < shim_lus.count; i++) {
+      vcode_unit_unref(shim_lus.items[i]->vunit);
+      lower_unit_free(shim_lus.items[i]);
+   }
+   ACLEAR(shim_lus);
+}
+
+static mir_unit_t *reheat_recover_missing_unit(mir_context_t *mc, ident_t name,
+                                               void *ctx)
+{
+   reheat_missing_ctx_t *mctx = ctx;
+   if (mctx == NULL || mctx->active || name == NULL)
+      return NULL;
+
+   if (mctx->tried == NULL)
+      mctx->tried = hset_new(32);
+   else if (hset_contains(mctx->tried, name))
+      return NULL;
+   hset_insert(mctx->tried, name);
+
+   mctx->active = true;
+
+   if (mctx->ur != NULL) {
+      vcode_unit_t vu = unit_registry_get(mctx->ur, name);
+      if (vu != NULL) {
+         if (!mir_contains_unit(mc, name))
+            unit_registry_import(mctx->ur, vu);
+         mir_unit_t *mu = mir_get_unit(mc, name);
+         if (mu != NULL) {
+            debugf("recovered missing persisted unit %s", istr(name));
+            mctx->active = false;
+            return mu;
+         }
+      }
+   }
+
+   reheat_match_ctx_t match = {
+      .target     = name,
+      .best_score = -1,
+      .cur        = AINIT,
+      .matches    = AINIT,
+   };
+   const int ntops = tree_stmts(mctx->top);
+   for (int i = 0; i < ntops; i++) {
+      tree_t s = tree_stmt(mctx->top, i);
+      if (tree_kind(s) == T_BLOCK)
+         reheat_find_matching_chains(s, &match);
+   }
+   ACLEAR(match.cur);
+
+   for (unsigned i = 0; i < match.matches.count; i++) {
+      reheat_chain_t *ch = &match.matches.items[i];
+      tree_t target_b = ch->blocks[ch->len - 1];
+      tree_t target_h = tree_decl(target_b, 0);
+      if (tree_subkind(target_h) == T_VERILOG)
+         reheat_recover_verilog_chain(mctx, mc, ch->blocks, ch->len);
+      else
+         reheat_recover_vhdl_chain(mctx, mc, name, ch->blocks, ch->len);
+
+      if (mir_contains_unit(mc, name))
+         break;
+   }
+
+   for (unsigned i = 0; i < match.matches.count; i++)
+      free(match.matches.items[i].blocks);
+   ACLEAR(match.matches);
+
+   if (!mir_contains_unit(mc, name)
+       && strstr(istr(name), ".$island_shared_") != NULL)
+      reheat_recover_shared_island(mctx, mc, name);
+
+   if (!mir_contains_unit(mc, name))
+      vlog_recover_scope(mc, name);
+
+   mir_unit_t *mu = mir_get_unit(mc, name);
+   if (mu != NULL)
+      debugf("recovered missing persisted unit %s", istr(name));
+
+   mctx->active = false;
+   return mu;
+}
+
 void reheat(tree_t top, unit_registry_t *ur, mir_context_t *mc,
             cover_data_t *cover, rt_model_t *m)
 {
@@ -766,6 +1175,14 @@ void reheat(tree_t top, unit_registry_t *ur, mir_context_t *mc,
    const int ntops = tree_stmts(top);
 
    if (mir_persist_try_load(lib_work(), top, mc, cover)) {
+      reheat_missing_ctx_t *mctx = xcalloc(sizeof(reheat_missing_ctx_t));
+      mctx->top        = top;
+      mctx->ur         = ur;
+      mctx->cover      = cover;
+      mctx->has_config = ctx.has_config;
+      mir_set_missing_handler(mc, reheat_recover_missing_unit, mctx);
+      mir_context_on_free(mc, reheat_missing_ctx_free, mctx);
+
       mir_replay_svsim_plan(mc, svsim_plan_current());
 
       for (int i = 0; i < ntops; i++)

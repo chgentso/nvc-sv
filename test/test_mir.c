@@ -16,15 +16,23 @@
 //
 
 #include "test_util.h"
+#include "hash.h"
 #include "ident.h"
+#include "jit/jit.h"
 #include "mir/mir-node.h"
 #include "mir/mir-persist.h"
+#include "mir/mir-priv.h"
+#include "mir/mir-structs.h"
 #include "mir/mir-unit.h"
 #include "object.h"
 #include "option.h"
 #include "thread.h"
 #include "vlog/vlog-phase.h"
 #include "test_mir.h"
+
+typedef struct _jit_func jit_func_t;
+jit_func_t *jit_get_func(jit_t *j, jit_handle_t handle);
+bool jit_func_mir_hash(jit_func_t *f);
 
 #include <fcntl.h>
 #include <stdio.h>
@@ -1780,6 +1788,173 @@ START_TEST(test_persist_fp_rtl_islands)
 }
 END_TEST
 
+typedef struct {
+   ident_t name_omitted;
+   ident_t name_hash;
+   ident_t name_bad_lazy;
+   ident_t last_name;
+   int     calls;
+} test_missing_ctx_t;
+
+static mir_unit_t *make_const_add_fn(mir_context_t *mc, ident_t name,
+                                     int64_t bias)
+{
+   mir_unit_t *mu = mir_unit_new(mc, name, NULL, MIR_UNIT_FUNCTION, NULL);
+   mir_type_t t_i64 = mir_int_type(mu, INT64_MIN, INT64_MAX);
+   mir_set_result(mu, t_i64);
+   mir_value_t p0 = mir_add_param(mu, t_i64, MIR_NULL_STAMP, ident_new("x"));
+   mir_value_t p1 = mir_add_param(mu, t_i64, MIR_NULL_STAMP, ident_new("y"));
+   mir_value_t sum = mir_build_add(mu, t_i64, p0, p1);
+   mir_value_t res = mir_build_add(mu, t_i64, sum, mir_const(mu, t_i64, bias));
+   mir_build_return(mu, res);
+   mir_optimise(mu, MIR_PASS_O1);
+   return mu;
+}
+
+static mir_unit_t *test_missing_recover_cb(mir_context_t *mc, ident_t name,
+                                           void *arg)
+{
+   test_missing_ctx_t *ctx = arg;
+   ctx->calls++;
+   ctx->last_name = name;
+
+   int64_t bias = -1;
+   if (name == ctx->name_omitted)
+      bias = 42;
+   else if (name == ctx->name_hash)
+      bias = 55;
+   else if (name == ctx->name_bad_lazy)
+      bias = 99;
+   else
+      return NULL;
+
+   mir_unit_t *mu = make_const_add_fn(mc, name, bias);
+   mir_put_unit(mc, mu);
+   return mir_get_unit(mc, name);
+}
+
+START_TEST(test_persist_missing_recovery)
+{
+   make_new_arena();
+   tree_t top = tree_new(T_ELAB);
+   tree_set_ident(top, ident_new("WORK.MISSING_TOP.ELAB"));
+   freeze_global_arena();
+   arena_set_checksum(object_arena(tree_to_object(top)), 0x33445566);
+
+   ident_t name_keep     = ident_new("WORK.MR_KEEP");
+   ident_t name_omitted  = ident_new("WORK.MR_OMITTED");
+   ident_t name_hash     = ident_new("WORK.MR_HASH");
+   ident_t name_bad_lazy = ident_new("WORK.MR_BAD_LAZY");
+   ident_t name_absent   = ident_new("WORK.MR_ABSENT");
+
+   mir_context_t *src = mir_context_new();
+   mir_put_unit(src, make_const_add_fn(src, name_keep, 11));
+   mir_put_unit(src, make_const_add_fn(src, name_bad_lazy, 77));
+
+   mir_persist_fp_t fp;
+   uint8_t fp_digest[32];
+   mir_persist_fp_collect(&fp, fp_digest, top, NULL, true);
+
+   char tmp_path[128];
+   checked_sprintf(tmp_path, sizeof(tmp_path), "mir_missing_%d.elab.mir",
+                   (int)getpid());
+   ck_assert(mir_persist_write_file(tmp_path, top, src, &fp, fp_digest));
+
+   mir_context_t *dst = mir_context_new();
+   ck_assert(mir_persist_load_file(tmp_path, dst, top, &fp, fp_digest,
+                                   true, true));
+
+   // Corrupt the lazy compressed payload of name_bad_lazy on disk
+   void *stub_ptr = chash_get(dst->map, name_bad_lazy);
+   ck_assert_ptr_nonnull(stub_ptr);
+   ck_assert_int_eq(pointer_tag(stub_ptr), UNIT_LAZY_PERSIST);
+   const mir_lazy_stub_t *stub = untag_pointer(stub_ptr, mir_lazy_stub_t);
+   ck_assert_int_gt(stub->comp_len, 0);
+
+   int fd = open(tmp_path, O_RDWR);
+   ck_assert_int_ge(fd, 0);
+   uint8_t byte = 0;
+   ck_assert_int_eq(pread(fd, &byte, 1, (off_t)stub->off), 1);
+   byte ^= 0xff;
+   ck_assert_int_eq(pwrite(fd, &byte, 1, (off_t)stub->off), 1);
+   close(fd);
+
+   test_missing_ctx_t rctx = {
+      .name_omitted  = name_omitted,
+      .name_hash     = name_hash,
+      .name_bad_lazy = name_bad_lazy,
+   };
+   mir_set_missing_handler(dst, test_missing_recover_cb, &rctx);
+
+   jit_t *j = jit_new(NULL, dst);
+   tlab_t tlab = jit_null_tlab(j);
+   jit_scalar_t p0 = { .integer = 100 };
+   jit_scalar_t p1 = { .integer = 200 };
+   jit_scalar_t res = {};
+
+   // 1. Valid persisted unit runs without hitting missing handler
+   jit_handle_t h_keep = jit_compile(j, name_keep);
+   fail_unless(jit_fastcall(j, h_keep, &res, p0, p1, &tlab));
+   ck_assert_int_eq(res.integer, 311);
+   ck_assert_int_eq(rctx.calls, 0);
+
+   // 2. Unit completely omitted from .elab.mir recovers at compile/run time
+   jit_handle_t h_omit = jit_compile(j, name_omitted);
+   fail_unless(jit_fastcall(j, h_omit, &res, p0, p1, &tlab));
+   ck_assert_int_eq(res.integer, 342);
+   ck_assert_int_eq(rctx.calls, 1);
+   ck_assert_ident_eq(rctx.last_name, "WORK.MR_OMITTED");
+
+   // 3. JIT MIR hash lookup also triggers missing recovery cleanly
+   jit_handle_t h_hash = jit_lazy_compile(j, name_hash);
+   ck_assert(jit_func_mir_hash(jit_get_func(j, h_hash)));
+   ck_assert_int_eq(rctx.calls, 2);
+   jit_compile(j, name_hash);
+   fail_unless(jit_fastcall(j, h_hash, &res, p0, p1, &tlab));
+   ck_assert_int_eq(res.integer, 355);
+   ck_assert_int_eq(rctx.calls, 2);
+
+   // 4. Corrupt lazy persisted stub drops stub and falls back to recovery
+   jit_handle_t h_bad = jit_compile(j, name_bad_lazy);
+   fail_unless(jit_fastcall(j, h_bad, &res, p0, p1, &tlab));
+   ck_assert_int_eq(res.integer, 399);
+   ck_assert_int_eq(rctx.calls, 3);
+   ck_assert(mir_contains_unit(dst, name_bad_lazy));
+
+   // 5. Genuinely nonexistent unit returns NULL cleanly without looping
+   ck_assert_ptr_null(mir_try_recover_missing(dst, name_absent));
+   ck_assert_int_eq(rctx.calls, 4);
+   jit_handle_t h_abs = jit_lazy_compile(j, name_absent);
+   fail_if(jit_func_mir_hash(jit_get_func(j, h_abs)));
+   ck_assert_int_eq(rctx.calls, 5);
+
+   jit_free(j);
+   remove(tmp_path);
+   mir_context_free(dst);
+   mir_context_free(src);
+}
+END_TEST
+
+START_TEST(test_persist_missing_fatal)
+{
+   test_missing_ctx_t rctx = {};
+   mir_context_t *mc = mir_context_new();
+   mir_set_missing_handler(mc, test_missing_recover_cb, &rctx);
+
+   const error_t expect[] = {
+      { LINE_INVALID, "missing body for WORK.GENUINELY_MISSING" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   jit_t *j = jit_new(NULL, mc);
+   (void)jit_compile(j, ident_new("WORK.GENUINELY_MISSING"));
+
+   jit_free(j);
+   mir_context_free(mc);
+}
+END_TEST
+
 Suite *get_mir_tests(void)
 {
    Suite *s = suite_create("mir");
@@ -1815,6 +1990,8 @@ Suite *get_mir_tests(void)
    tcase_add_test(tc, test_persist_scratch_locus);
    tcase_add_test(tc, test_persist_null_objmap);
    tcase_add_test(tc, test_persist_fp_rtl_islands);
+   tcase_add_test(tc, test_persist_missing_recovery);
+   tcase_add_exit_test(tc, test_persist_missing_fatal, 1);
    suite_add_tcase(s, tc);
 
    return s;

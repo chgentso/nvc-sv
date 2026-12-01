@@ -22,6 +22,7 @@
 #include "ident.h"
 #include "lib.h"
 #include "lower.h"
+#include "mir/mir-persist.h"
 #include "mir/mir-priv.h"
 #include "mir/mir-structs.h"
 #include "mir/mir-unit.h"
@@ -39,9 +40,11 @@
 #include "vlog/vlog-util.h"
 #include "vpi/vpi-model.h"
 
+#include <fcntl.h>
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static vlog_node_t do_parse_only(vlog_kind_t kind)
 {
@@ -5488,6 +5491,283 @@ START_TEST(test_parallel_lower_parity)
 }
 END_TEST
 
+typedef struct {
+   ident_t  isl_unit;
+   ident_t  proc_unit;
+   ident_t  lazy_name;
+   uint64_t lazy_off;
+} rec_probe_t;
+
+static rec_probe_t rec_probe;
+
+static bool is_spec_variant_name(const char *s)
+{
+   const size_t len = strlen(s);
+   return (len >= 2 && strcmp(s + len - 2, "$a") == 0)
+      || (len >= 3 && strcmp(s + len - 3, "$ah") == 0);
+}
+
+static void rec_probe_cb(const void *key, void *value)
+{
+   ident_t name = (ident_t)key;
+   const char *s = istr(name);
+   if (rec_probe.isl_unit == NULL && strstr(s, ".$island_") != NULL
+       && !is_spec_variant_name(s))
+      rec_probe.isl_unit = name;
+
+   if (rec_probe.proc_unit == NULL && strstr(s, ".initial#") != NULL)
+      rec_probe.proc_unit = name;
+
+   if (rec_probe.lazy_name == NULL && !is_spec_variant_name(s)
+       && pointer_tag(value) == UNIT_LAZY_PERSIST) {
+      const mir_lazy_stub_t *stub = untag_pointer(value, mir_lazy_stub_t);
+      if (stub->comp_len > 0) {
+         rec_probe.lazy_name = name;
+         rec_probe.lazy_off = stub->off;
+      }
+   }
+}
+
+START_TEST(test_reheat_missing_recovery)
+{
+   static const char *src =
+      "module rec_sub (\n"
+      "   input  logic       clk,\n"
+      "   input  logic       rst_n,\n"
+      "   input  logic [7:0] d,\n"
+      "   output logic [7:0] q\n"
+      ");\n"
+      "   logic [7:0] s;\n"
+      "   assign s = d ^ 8'h33;\n"
+      "   always_ff @(posedge clk or negedge rst_n) begin\n"
+      "      if (!rst_n) q <= 8'h00;\n"
+      "      else        q <= q + s + 8'd1;\n"
+      "   end\n"
+      "endmodule\n"
+      "\n"
+      "module rec_top;\n"
+      "   logic       clk = 0;\n"
+      "   logic       rst_n = 0;\n"
+      "   logic [7:0] d = 8'h12;\n"
+      "   logic [7:0] q;\n"
+      "   logic [7:0] out;\n"
+      "\n"
+      "   function automatic logic [7:0] rec_mix(input logic [7:0] x);\n"
+      "      return (x ^ 8'h5a) + 8'd7;\n"
+      "   endfunction\n"
+      "\n"
+      "   rec_sub u_sub (.clk, .rst_n, .d, .q);\n"
+      "   assign out = rec_mix(q);\n"
+      "\n"
+      "   always #5 clk = ~clk;\n"
+      "\n"
+      "   initial begin\n"
+      "      #12 rst_n = 1;\n"
+      "      repeat (6) begin\n"
+      "         @(posedge clk);\n"
+      "         d <= d + 8'h03;\n"
+      "      end\n"
+      "      #2 $finish;\n"
+      "   end\n"
+      "endmodule\n";
+
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_threads = opt_get_int(OPT_LOWER_THREADS);
+   const char *saved_elab_mir = getenv("NVC_ELAB_MIR");
+   char *saved_mir_copy LOCAL =
+      saved_elab_mir != NULL ? xstrdup(saved_elab_mir) : NULL;
+   unsetenv("NVC_ELAB_MIR");
+
+   char workdir[128], libspec[160];
+   checked_sprintf(workdir, sizeof(workdir), "vlog_recover_%d", (int)getpid());
+   checked_sprintf(libspec, sizeof(libspec), "RECWORK:%s", workdir);
+
+   lib_t saved_work = lib_work();
+   lib_t wlib = lib_new(libspec);
+   lib_set_work(wlib);
+
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_ISLANDS);
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+   opt_set_int(OPT_LOWER_THREADS, 1);
+
+   mir_context_t *mc0 = mir_context_new();
+   unit_registry_t *ur0 = unit_registry_new(mc0);
+   jit_t *j0 = jit_new(ur0, mc0);
+   vpi_context_t *vpi0 = vpi_context_new();
+   vlog_set_fold_context(mc0, j0);
+
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, strlen(src), loc_file_ref("recover.sv", NULL),
+                     SOURCE_VERILOG);
+
+   vlog_node_t top = NULL;
+   for (;;) {
+      vlog_node_t m = vlog_parse();
+      if (m == NULL)
+         break;
+      lib_put_vlog(wlib, m);
+      vlog_check(m);
+      vlog_simp(m);
+      vlog_fold(m, mc0, j0);
+      top = m;
+   }
+   ck_assert_ptr_nonnull(top);
+   fail_if_errors();
+   lib_save(wlib);
+
+   rt_model_t *m0 = model_new(j0, NULL);
+   object_t *tops[1] = { vlog_to_object(top) };
+   tree_t e = elab(tops, 1, j0, ur0, mc0, NULL, NULL, m0);
+   ck_assert_ptr_nonnull(e);
+   fail_if_errors();
+   lib_put(wlib, e);
+   lib_save(wlib);
+   ck_assert(mir_persist_write(wlib, e, mc0));
+
+   vpi_context_initialise(vpi0, e, m0, j0, 0, NULL);
+   model_reset(m0);
+   model_run(m0, UINT64_MAX);
+   fail_if_errors();
+
+   tree_t top_blk0 = tree_stmt(e, 0);
+   rt_scope_t *top_scope0 = find_scope(m0, top_blk0);
+   ck_assert_ptr_nonnull(top_scope0);
+   rt_signal_t *out0 = find_signal(top_scope0, get_decl(top_blk0, "out"), NULL);
+   ck_assert_ptr_nonnull(out0);
+   ck_assert_int_le(out0->shared.size, 64);
+   uint8_t ref_val[64] = {};
+   const size_t ref_len = out0->shared.size;
+   memcpy(ref_val, signal_value(out0), ref_len);
+
+   model_free(m0);
+   vpi_context_free(vpi0);
+   jit_free(j0);
+   unit_registry_free(ur0);
+   mir_context_free(mc0);
+   vlog_set_fold_context(NULL, NULL);
+   vlog_lower_forget_context();
+
+   // Pass 1: load persisted .elab.mir via reheat(), remove lowered units from
+   // mc->map to simulate missing persisted bodies, then run to verify recovery.
+   mir_context_t *mc1 = mir_context_new();
+   unit_registry_t *ur1 = unit_registry_new(mc1);
+   jit_t *j1 = jit_new(ur1, mc1);
+   vpi_context_t *vpi1 = vpi_context_new();
+   rt_model_t *m1 = model_new(j1, NULL);
+
+   vlog_set_fold_context(mc1, j1);
+   reheat(e, ur1, mc1, NULL, m1);
+   fail_if_errors();
+
+   mir_persist_stats_t stats1 = {};
+   mir_persist_get_stats(mc1, &stats1);
+   ck_assert(stats1.loaded);
+
+   rec_probe = (rec_probe_t){};
+   chash_iter(mc1->map, rec_probe_cb);
+   ck_assert_ptr_nonnull(rec_probe.isl_unit);
+   ck_assert_ptr_nonnull(rec_probe.proc_unit);
+   ident_t missing_isl = rec_probe.isl_unit;
+   ident_t missing_proc = rec_probe.proc_unit;
+   ident_t missing_fn = ident_new("RECWORK.REC_TOP#0.rec_mix");
+   const bool had_fn = mir_contains_unit(mc1, missing_fn);
+   ident_t lazy_name = rec_probe.lazy_name;
+   const uint64_t lazy_off = rec_probe.lazy_off;
+
+   chash_put(mc1->map, missing_isl, NULL);
+   fail_if(mir_contains_unit(mc1, missing_isl));
+   chash_put(mc1->map, missing_proc, NULL);
+   fail_if(mir_contains_unit(mc1, missing_proc));
+   if (had_fn) {
+      chash_put(mc1->map, missing_fn, NULL);
+      fail_if(mir_contains_unit(mc1, missing_fn));
+   }
+
+   vpi_context_initialise(vpi1, e, m1, j1, 0, NULL);
+   model_reset(m1);
+   model_run(m1, UINT64_MAX);
+   fail_if_errors();
+
+   ck_assert(mir_contains_unit(mc1, missing_isl));
+   ck_assert(mir_contains_unit(mc1, missing_proc));
+   if (had_fn)
+      ck_assert(mir_contains_unit(mc1, missing_fn));
+
+   rt_scope_t *top_scope1 = find_scope(m1, tree_stmt(e, 0));
+   rt_signal_t *out1 = find_signal(top_scope1, get_decl(top_blk0, "out"), NULL);
+   ck_assert_ptr_nonnull(out1);
+   ck_assert_int_eq(out1->shared.size, ref_len);
+   ck_assert_mem_eq(signal_value(out1), ref_val, ref_len);
+
+   model_free(m1);
+   vpi_context_free(vpi1);
+   jit_free(j1);
+   unit_registry_free(ur1);
+   mir_context_free(mc1);
+   vlog_set_fold_context(NULL, NULL);
+   vlog_lower_forget_context();
+
+   // Pass 2: corrupt a lazy persisted payload on disk and verify runtime
+   // fallback recovers cleanly through reheat + model_run.
+   if (lazy_name != NULL && lazy_off > 0) {
+      LOCAL_TEXT_BUF path = tb_new();
+      ck_assert(lib_mir_path(wlib, tree_ident(e), path));
+
+      int fd = open(tb_get(path), O_RDWR);
+      ck_assert_int_ge(fd, 0);
+      uint8_t byte = 0;
+      ck_assert_int_eq(pread(fd, &byte, 1, (off_t)lazy_off), 1);
+      byte ^= 0xff;
+      ck_assert_int_eq(pwrite(fd, &byte, 1, (off_t)lazy_off), 1);
+      close(fd);
+
+      mir_context_t *mc2 = mir_context_new();
+      unit_registry_t *ur2 = unit_registry_new(mc2);
+      jit_t *j2 = jit_new(ur2, mc2);
+      vpi_context_t *vpi2 = vpi_context_new();
+      rt_model_t *m2 = model_new(j2, NULL);
+
+      vlog_set_fold_context(mc2, j2);
+      reheat(e, ur2, mc2, NULL, m2);
+      fail_if_errors();
+      vpi_context_initialise(vpi2, e, m2, j2, 0, NULL);
+      model_reset(m2);
+      model_run(m2, UINT64_MAX);
+      fail_if_errors();
+
+      ck_assert(mir_contains_unit(mc2, lazy_name));
+
+      rt_scope_t *top_scope2 = find_scope(m2, tree_stmt(e, 0));
+      rt_signal_t *out2 = find_signal(top_scope2, get_decl(top_blk0, "out"),
+                                      NULL);
+      ck_assert_ptr_nonnull(out2);
+      ck_assert_mem_eq(signal_value(out2), ref_val, ref_len);
+
+      model_free(m2);
+      vpi_context_free(vpi2);
+      jit_free(j2);
+      unit_registry_free(ur2);
+      mir_context_free(mc2);
+      vlog_set_fold_context(NULL, NULL);
+      vlog_lower_forget_context();
+   }
+
+   lib_set_work(saved_work);
+   lib_destroy(wlib);
+   lib_free(wlib);
+
+   if (saved_mir_copy != NULL)
+      setenv("NVC_ELAB_MIR", saved_mir_copy, 1);
+   else
+      unsetenv("NVC_ELAB_MIR");
+
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_LOWER_THREADS, saved_threads);
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -5695,6 +5975,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_unsizedcat1);
    tcase_add_test(tc, test_fwdref1);
    tcase_add_test(tc, test_parallel_lower_parity);
+   tcase_add_test(tc, test_reheat_missing_recovery);
    suite_add_tcase(s, tc);
 
    return s;

@@ -15677,7 +15677,8 @@ void unit_registry_import(unit_registry_t *ur, vcode_unit_t vu)
 {
    ident_t name = vcode_unit_name(vu);
    if (mir_contains_unit(ur->mir, name)) {
-      if (vcode_unit_kind(vu) == VCODE_UNIT_INSTANCE)
+      if (vcode_unit_kind(vu) == VCODE_UNIT_INSTANCE
+          && !mir_is_recovering(ur->mir))
          mir_replace_unit(ur->mir, mir_import(ur->mir, vu));
       return;
    }

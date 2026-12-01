@@ -2340,24 +2340,36 @@ mir_unit_t *mir_persist_materialize_stub(mir_context_t *mc,
       }
    }
 
+   const char *fail_msg = NULL;
    void *comp = xmalloc(MAX(stub->comp_len, 1u));
-   if (!persist_pread_all(p->fd, comp, stub->comp_len, stub->off))
-      fatal("failed to read lazy MIR payload for %s", istr(stub->name));
-
    void *raw = NULL;
-   if (!zstd_decompress_buf(comp, stub->comp_len, stub->raw_len, &raw))
-      fatal("failed to decompress lazy MIR payload for %s", istr(stub->name));
+   mir_unit_t *mu = NULL;
+
+   if (!persist_pread_all(p->fd, comp, stub->comp_len, stub->off))
+      fail_msg = "failed to read lazy MIR payload";
+   else if (!zstd_decompress_buf(comp, stub->comp_len, stub->raw_len, &raw))
+      fail_msg = "failed to decompress lazy MIR payload";
+   else if (fbuf_adler32(raw, stub->raw_len) != stub->adler32)
+      fail_msg = "checksum mismatch in lazy MIR payload";
+   else {
+      pb_rd_t r = { .data = raw, .len = stub->raw_len };
+      mu = rd_unit_payload(mc, p, &r, NULL, false, NULL);
+      if (mu == NULL)
+         fail_msg = "corrupt lazy MIR payload";
+   }
+
    free(comp);
-
-   if (fbuf_adler32(raw, stub->raw_len) != stub->adler32)
-      fatal("checksum mismatch in lazy MIR payload for %s", istr(stub->name));
-
-   pb_rd_t r = { .data = raw, .len = stub->raw_len };
-   mir_unit_t *mu = rd_unit_payload(mc, p, &r, NULL, false, NULL);
    free(raw);
 
-   if (mu == NULL)
-      fatal("corrupt lazy MIR payload for %s", istr(stub->name));
+   if (fail_msg != NULL) {
+      if (mc->missing_fn != NULL) {
+         debugf("%s for %s; falling back to runtime lowering",
+                fail_msg, istr(stub->name));
+         chash_put(mc->map, stub->name, NULL);
+         return NULL;
+      }
+      fatal("%s for %s", fail_msg, istr(stub->name));
+   }
 
    if (opt_get_verbose(OPT_LOWER_VERBOSE, istr(mu->name))) {
       mir_set_cursor(mu, MIR_NULL_BLOCK, MIR_APPEND);

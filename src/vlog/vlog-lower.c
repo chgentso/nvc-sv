@@ -36132,7 +36132,8 @@ void vlog_lower_forget_context(void)
    vlog_island_lower_forget();
 }
 
-static void vlog_defer_class(mir_context_t *mc, vlog_node_t c, ident_t parent)
+static void vlog_defer_class_ex(mir_context_t *mc, vlog_node_t c, ident_t parent,
+                                bool recover)
 {
    if (vlog_flags(c) & VLOG_F_GENERIC)
       return;   // Only specialisations are ever lowered
@@ -36150,10 +36151,11 @@ static void vlog_defer_class(mir_context_t *mc, vlog_node_t c, ident_t parent)
 
    if (sv_classes == NULL)
       sv_classes = hash_new(32);
-   else if (hash_get(sv_classes, name) != NULL)
+   else if (!recover && hash_get(sv_classes, name) != NULL)
       return;
 
-   hash_put(sv_classes, name, c);
+   if (hash_get(sv_classes, name) == NULL)
+      hash_put(sv_classes, name, c);
 
    mir_defer(mc, name, parent, MIR_UNIT_PROTECTED, vlog_lower_class_decl,
              vlog_to_object(c));
@@ -36177,7 +36179,7 @@ static void vlog_defer_class(mir_context_t *mc, vlog_node_t c, ident_t parent)
                    vlog_lower_func_decl, vlog_to_object(d));
          break;
       case V_CLASS_DECL:
-         vlog_defer_class(mc, d, name);
+         vlog_defer_class_ex(mc, d, name, recover);
          break;
       default:
          break;
@@ -36188,6 +36190,11 @@ static void vlog_defer_class(mir_context_t *mc, vlog_node_t c, ident_t parent)
       vlog_note_spec(vlog_ref(c));
       vlog_defer_scope(mc, vlog_ident2(vlog_ref(c)));
    }
+}
+
+static void vlog_defer_class(mir_context_t *mc, vlog_node_t c, ident_t parent)
+{
+   vlog_defer_class_ex(mc, c, parent, false);
 }
 
 vlog_node_t vlog_class_by_id(uint64_t vid)
@@ -36365,27 +36372,13 @@ static vlog_node_t vlog_find_scope(ident_t name)
    }
 }
 
-static void vlog_defer_scope(mir_context_t *mc, ident_t name)
+static void vlog_defer_scope_body(mir_context_t *mc, ident_t name,
+                                  vlog_node_t v, bool recover)
 {
-   SCOPED_SV_META_LOCK();
-
-   vlog_check_context(mc);
-
-   if (sv_scopes == NULL)
-      sv_scopes = hset_new(16);
-   else if (hset_contains(sv_scopes, name))
-      return;
-
-   hset_insert(sv_scopes, name);
-
-   vlog_node_t v = vlog_find_scope(name);
-   if (v == NULL)
-      return;   // Scope is an instance which was already deferred
-
    if (vlog_kind(v) == V_CLASS_DECL) {
       mir_defer(mc, name, NULL, MIR_UNIT_PACKAGE, vlog_lower_spec_scope,
                 vlog_to_object(v));
-      vlog_defer_class(mc, v, NULL);
+      vlog_defer_class_ex(mc, v, NULL, recover);
       return;
    }
 
@@ -36405,11 +36398,65 @@ static void vlog_defer_scope(mir_context_t *mc, ident_t name)
                    vlog_lower_task_decl, vlog_to_object(d));
          break;
       case V_CLASS_DECL:
-         vlog_defer_class(mc, d, NULL);
+         vlog_defer_class_ex(mc, d, NULL, recover);
          break;
       default:
          break;
       }
+   }
+}
+
+static void vlog_defer_scope(mir_context_t *mc, ident_t name)
+{
+   SCOPED_SV_META_LOCK();
+
+   vlog_check_context(mc);
+
+   if (sv_scopes == NULL)
+      sv_scopes = hset_new(16);
+   else if (hset_contains(sv_scopes, name))
+      return;
+
+   hset_insert(sv_scopes, name);
+
+   vlog_node_t v = vlog_find_scope(name);
+   if (v == NULL)
+      return;   // Scope is an instance which was already deferred
+
+   vlog_defer_scope_body(mc, name, v, false);
+}
+
+void vlog_recover_scope(mir_context_t *mc, ident_t name)
+{
+   SCOPED_SV_META_LOCK();
+
+   vlog_check_context(mc);
+
+   for (ident_t prefix = name; prefix != NULL; ) {
+      vlog_node_t v = vlog_find_scope(prefix);
+      if (v != NULL) {
+         if (sv_scopes == NULL)
+            sv_scopes = hset_new(16);
+         hset_insert(sv_scopes, prefix);
+         vlog_defer_scope_body(mc, prefix, v, true);
+         return;
+      }
+
+      if (sv_classes != NULL) {
+         vlog_node_t cls = hash_get(sv_classes, prefix);
+         if (cls != NULL) {
+            ident_t encl = ident_runtil(prefix, '.');
+            ident_t parent = (encl != prefix && hash_get(sv_classes, encl) != NULL)
+               ? encl : NULL;
+            vlog_defer_class_ex(mc, cls, parent, true);
+            return;
+         }
+      }
+
+      ident_t next = ident_runtil(prefix, '.');
+      if (next == prefix)
+         break;
+      prefix = next;
    }
 }
 
@@ -43907,7 +43954,8 @@ void vlog_lower_instance_emit(vlog_inst_lower_t *st)
       hset_free(st->hide);
 
    mir_optimise(mu, sv_elab_only ? MIR_PASS_O0 : MIR_PASS_O1);
-   mir_put_unit(mc, mu);
+   if (!mir_put_unit(mc, mu))
+      st->mu = NULL;
 
    vlog_island_lower_emit_funcs(island_ctx, mc, body, qual);
    vlog_island_lower_free(island_ctx);
@@ -43922,7 +43970,8 @@ void vlog_lower_instance_emit(vlog_inst_lower_t *st)
 
 void vlog_lower_instance_finish(vlog_inst_lower_t *st, ident_t parent_cloned)
 {
-   if (parent_cloned != NULL && mir_unit_deferred_parent(st->mu) != NULL)
+   if (st->mu != NULL && parent_cloned != NULL
+       && mir_unit_deferred_parent(st->mu) != NULL)
       mir_unit_set_parent(st->mu, mir_get_shape(st->mc, parent_cloned));
 
    svsim_plan_t *plan = svsim_plan_current();

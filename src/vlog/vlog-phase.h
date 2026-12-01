@@ -152,6 +152,7 @@ void vlog_lint_design(vlog_node_t mod);
 void vlog_lint_port(vlog_node_t port, vlog_node_t value, const loc_t *loc);
 void vlog_set_fold_context(mir_context_t *mc, jit_t *j);
 void vlog_lower_forget_context(void);
+void vlog_recover_scope(mir_context_t *mc, ident_t name);
 void vlog_lower_set_elaborating(bool on);
 void vlog_lower_set_elab_only(bool on);
 
