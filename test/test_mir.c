@@ -1724,6 +1724,62 @@ START_TEST(test_persist_null_objmap)
 }
 END_TEST
 
+START_TEST(test_persist_fp_rtl_islands)
+{
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+
+   make_new_arena();
+   tree_t top = tree_new(T_ELAB);
+   tree_set_ident(top, ident_new("WORK.FP_ISLANDS_TOP.ELAB"));
+   freeze_global_arena();
+
+   mir_persist_fp_t fp_off_auto, fp_off_isl, fp_mod_auto, fp_mod_isl;
+   uint8_t d_off_auto[32], d_off_isl[32], d_mod_auto[32], d_mod_isl[32];
+
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_OFF);
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_AUTO);
+   mir_persist_fp_collect(&fp_off_auto, d_off_auto, top, NULL, true);
+
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_ISLANDS);
+   mir_persist_fp_collect(&fp_off_isl, d_off_isl, top, NULL, false);
+
+   ck_assert_int_eq(fp_off_auto.sv_engine, SV_ENGINE_ISLANDS);
+   ck_assert_mem_eq(&fp_off_auto, &fp_off_isl, sizeof(fp_off_auto));
+   ck_assert_mem_eq(d_off_auto, d_off_isl, 32);
+
+   mir_context_t *mc = mir_context_new();
+   mir_persist_attach_elab_meta(mc, NULL, 0, &fp_off_auto, d_off_auto);
+   ck_assert(mir_persist_fp_matches_context(mc, top, NULL));
+
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_MODULE);
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_AUTO);
+   mir_persist_fp_collect(&fp_mod_auto, d_mod_auto, top, NULL, true);
+
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_ISLANDS);
+   mir_persist_fp_collect(&fp_mod_isl, d_mod_isl, top, NULL, false);
+
+   ck_assert_int_eq(fp_mod_auto.sv_engine, SV_ENGINE_ISLANDS);
+   ck_assert_mem_eq(&fp_mod_auto, &fp_mod_isl, sizeof(fp_mod_auto));
+   ck_assert_mem_eq(d_mod_auto, d_mod_isl, 32);
+
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_AUTO);
+   mir_persist_fp_t fp_hier;
+   uint8_t d_hier[32];
+   mir_persist_fp_collect(&fp_hier, d_hier, top, NULL, true);
+   ck_assert_int_eq(fp_hier.sv_engine, SV_ENGINE_AUTO);
+
+   mir_persist_attach_elab_meta(mc, NULL, 0, &fp_hier, d_hier);
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_ISLANDS);
+   fail_if(mir_persist_fp_matches_context(mc, top, NULL));
+
+   mir_context_free(mc);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+}
+END_TEST
+
 Suite *get_mir_tests(void)
 {
    Suite *s = suite_create("mir");
@@ -1758,6 +1814,7 @@ Suite *get_mir_tests(void)
    tcase_add_test(tc, test_persist1);
    tcase_add_test(tc, test_persist_scratch_locus);
    tcase_add_test(tc, test_persist_null_objmap);
+   tcase_add_test(tc, test_persist_fp_rtl_islands);
    suite_add_tcase(s, tc);
 
    return s;

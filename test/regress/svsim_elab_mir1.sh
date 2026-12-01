@@ -14,8 +14,10 @@ strip_debug() {
 
 src=$TESTDIR/regress/svsim_elab_mir1.sv
 
-# Reference output without islands
-nvc --work=woff -a $src -e --rtl-islands=off svsim_elab_mir1 -r > off.raw 2>&1
+# Reference output without islands (must reuse in-memory elab MIR cleanly)
+NVC_JIT_THRESHOLD=1 NVC_JIT_ASYNC=0 \
+  nvc --work=woff -a $src -e --rtl-islands=off svsim_elab_mir1 -r > off.raw 2>&1
+awk '/JIT code footprint:/ { n++ } END { exit (n > 1) }' off.raw
 strip_debug < off.raw > off.txt
 grep -q '^FINAL a=' off.txt
 
@@ -77,6 +79,21 @@ diff -u off.txt c1.txt
 nvc --work=w2 -a $src -e --sv-engine=fast svsim_elab_mir1 -r --access=full > c2.raw 2>&1
 strip_debug < c2.raw > c2.txt
 diff -u off.txt c2.txt
+
+# Separate -e with --rtl-islands=off also persists and reuses .elab.mir
+rm -rf "$NVC_JIT_CACHE_DIR"
+NVC_JIT_THRESHOLD=1 NVC_JIT_ASYNC=0 \
+  nvc --work=woff2 -a $src -e --rtl-islands=off svsim_elab_mir1
+test -f woff2/WOFF2.SVSIM_ELAB_MIR1.elab.mir
+NVC_JIT_THRESHOLD=1 NVC_JIT_ASYNC=0 NVC_JIT_LOG=1 \
+  nvc --work=woff2 -r svsim_elab_mir1 > off_cold.raw 2>&1
+strip_debug < off_cold.raw > off_cold.txt
+diff -u off.txt off_cold.txt
+NVC_JIT_THRESHOLD=1 NVC_JIT_ASYNC=0 NVC_JIT_LOG=1 \
+  nvc --work=woff2 -r svsim_elab_mir1 > off_warm.raw 2>&1
+grep -q '\[cache hit\].*\[mir\]' off_warm.raw
+strip_debug < off_warm.raw > off_warm.txt
+diff -u off.txt off_warm.txt
 
 # Stale .elab.mir is unlinked when re-elaborating with NVC_ELAB_MIR=0
 NVC_ELAB_MIR=0 nvc --work=wm -e --sv-engine=fast svsim_elab_mir1

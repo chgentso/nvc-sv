@@ -160,7 +160,11 @@ void mir_persist_fp_collect(mir_persist_fp_t *fp, uint8_t digest[32],
 
    fp->svsim_abi       = SVSIM_ABI_VERSION;
    fp->rtl_islands     = (uint32_t)opt_get_int(OPT_RTL_ISLANDS);
-   fp->sv_engine       = (uint32_t)opt_get_int(OPT_SV_ENGINE);
+   // SV engine selection only applies under --rtl-islands=hier; canonicalise
+   // otherwise so elab matches run_cmd(), which sets OPT_SV_ENGINE to ISLANDS.
+   fp->sv_engine       = fp->rtl_islands == RTL_ISLANDS_HIER
+      ? (uint32_t)opt_get_int(OPT_SV_ENGINE)
+      : (uint32_t)SV_ENGINE_ISLANDS;
    fp->two_state       = (uint32_t)opt_get_int(OPT_TWO_STATE);
    fp->sim_threads_gt1 = (opt_get_int(OPT_SIM_THREADS) > 1) ? 1u : 0u;
    fp->design_precision = top != NULL ? tree_ival(top) : vlog_design_precision();
