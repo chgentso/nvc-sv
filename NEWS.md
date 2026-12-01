@@ -1,3 +1,12 @@
+## nvc-sv 0.22.0
+- `--sv-engine=auto` is the default: for each part of a SystemVerilog design the elaboration chooses the fast engine (large synthesizable subtrees) or the RTL islands and keeps the choice for the run. `--sv-engine=fast` and `--sv-engine=islands` (or `NVC_SV_ENGINE`) force one of them. Waveforms, VPI/VHPI plug-ins, DPI, `force`/`release` and the debugger work with both.
+- `--access=auto` is the default: signals that no process, VPI/DPI call, waveform or debugger request needs are not kept as separate signals. `--access=full` (or `NVC_ACCESS=full`) keeps every signal observable; `--load`, `--debug-stmts` and Tcl imply it. Run-time hierarchical paths (`uvm_hdl_*`) work; an optimised-away signal gives an error that names `--access=full`.
+- SystemVerilog `force` and `release` take effect immediately (IEEE 1800 10.6.2) in the kernel, in islands and in the fast engine.
+- Speed: parallel lowering at elaboration stored with the elaborated design, JIT cache keys computed without generating code, JIT compile threads independent of `NVC_THREADS` (`NVC_JIT_WORKERS`), compact packed memories with huge pages, direct calls of compiled chunks in the fast engine, faster FST dumping (compression on a writer thread, direct reads of island signals).
+- `--2state` is honoured by the fast engine; `--2state=all` division, modulo and power by zero give 0 in the kernel too.
+- SystemVerilog fixes: `inside` wildcard equality for all integral items, wide vector equality, shifts by 64 or more, whole-array hierarchical references and initialisers, inout ports of hierarchical selects, output arguments of function calls, flip-flops and same-delta blocking writes, forward references with `--relaxed`, very large signals; BlackParrot and VeeR-EH2 run and NVDLA no longer crashes.
+- `--stats` and `NVC_SVSIM_STATS` report engine statistics, including the number of units rebuilt at run time.
+
 ## nvc-sv 0.21.0
 - Library format changed: reinstall libraries compiled with an earlier version (OSVVM, VUnit, UVVM, vendor libraries).  Libraries analysed by 0.20.x now give the usual "should be reanalysed" error instead of crashing during elaboration.
 - Speed: speculative two-state RTL islands are on by default.  An island whose values are all `'0'`/`'1'` runs a packed two-state variant and returns to the four-state code as soon as another value appears; results are unchanged.  `--no-island-spec` (when elaborating or running) or `NVC_ISLAND_SPEC=0` turns them off.
