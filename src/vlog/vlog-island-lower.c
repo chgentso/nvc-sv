@@ -2105,6 +2105,7 @@ static hash_t     *lazy_map;    // Function name to vlog_island_lazy_t
 static nvc_lock_t  lazy_lock;
 static bool        lazy_gen;    // A deferred variant reads generate copies
 static bool        lazy_gen_ok; // vlog_island_lower_lazy_gen
+static bool        eager_variants;   // Materialise $a/$ah up front for persist
 static __thread bool tls_lazy_gen = false;
 
 static void vlog_island_ctx_release(vlog_island_lower_ctx_t *ctx);
@@ -2162,7 +2163,8 @@ static void vlog_island_lower_variant(mir_context_t *mc,
    for (uint32_t i = 0; i < m2->isl->nsigs && !gen; i++)
       gen = m2->isl->sigs[i].gen_path != NULL;
 
-   if (opt_get_int(OPT_DUMP_ISLANDS) || (gen && !atomic_load(&lazy_gen_ok))) {
+   if (atomic_load(&eager_variants) || opt_get_int(OPT_DUMP_ISLANDS)
+       || (gen && !atomic_load(&lazy_gen_ok))) {
       mir_put_unit(mc, vlog_island_build_variant(mc, ctx, body, qual, ii,
                                                  dom, spec, name));
       return;
@@ -2249,12 +2251,19 @@ void vlog_island_lower_lazy_gen(bool allow)
    atomic_store(&lazy_gen_ok, allow);
 }
 
+void vlog_island_lower_eager_variants(bool eager)
+{
+   SCOPED_LOCK(lazy_lock);
+   atomic_store(&eager_variants, eager);
+}
+
 // The design is lowered again in a new MIR context (--sv-engine=auto with
 // -e and -r in one command): the variants deferred in the old one are never
 // built and must be deferred again
 void vlog_island_lower_forget(void)
 {
    SCOPED_LOCK(lazy_lock);
+   atomic_store(&eager_variants, false);
 
    if (lazy_map == NULL)
       return;

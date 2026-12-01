@@ -15656,6 +15656,9 @@ void unit_registry_defer2(unit_registry_t *ur, ident_t name,
 
 void unit_registry_import(unit_registry_t *ur, vcode_unit_t vu)
 {
+   if (mir_contains_unit(ur->mir, vcode_unit_name(vu)))
+      return;
+
    mir_unit_t *mu = mir_import(ur->mir, vu);
    mir_put_unit(ur->mir, mu);
 }

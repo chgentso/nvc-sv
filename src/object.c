@@ -58,6 +58,7 @@ typedef struct _object_arena {
    uint32_t        checksum;
    bool            frozen;
    bool            obsolete;
+   bool            saved;
 } object_arena_t;
 
 #if !ASAN_ENABLED
@@ -276,6 +277,12 @@ static bool object_marked_p(object_t *object, generation_t generation)
 void arena_set_checksum(object_arena_t *arena, uint32_t checksum)
 {
    arena->checksum = checksum;
+   arena->saved    = true;
+}
+
+uint32_t arena_checksum(object_arena_t *arena)
+{
+   return arena != NULL ? arena->checksum : 0;
 }
 
 object_t *arena_root(object_arena_t *arena)
@@ -286,6 +293,58 @@ object_t *arena_root(object_arena_t *arena)
 bool arena_frozen(object_arena_t *arena)
 {
    return arena->frozen;
+}
+
+bool object_has_persistent_locus(object_t *object)
+{
+   if (object == NULL || object->arena == 0)
+      return false;
+
+   object_arena_t *arena = arena_slot_get(object->arena);
+   if (arena == NULL || !arena->frozen)
+      return false;
+
+   return arena->source == OBJ_DISK || arena->saved;
+}
+
+static bool ptr_in_arena(object_arena_t *arena, const void *ptr)
+{
+   if (arena == NULL || ptr < arena->base
+       || (const char *)ptr + sizeof(object_t) > (const char *)arena->alloc)
+      return false;
+
+   const uintptr_t off = (uintptr_t)ptr - (uintptr_t)arena->base;
+   if (off & (OBJECT_ALIGN - 1))
+      return false;
+
+   const object_t *obj = ptr;
+   return obj->arena == arena->key && obj->tag < OBJECT_TAG_COUNT;
+}
+
+object_t *object_from_raw_ptr(const void *ptr)
+{
+   static __thread arena_key_t last_key = 0;
+
+   if (ptr == NULL || ((uintptr_t)ptr & (OBJECT_ALIGN - 1)) != 0)
+      return NULL;
+
+   SCOPED_LOCK(arena_lock);
+
+   if (last_key > 0 && last_key < arena_high) {
+      object_arena_t *arena = arena_slot_get(last_key);
+      if (ptr_in_arena(arena, ptr))
+         return (object_t *)ptr;
+   }
+
+   for (unsigned i = 1; i < arena_high; i++) {
+      object_arena_t *arena = arena_slot_get(i);
+      if (ptr_in_arena(arena, ptr)) {
+         last_key = i;
+         return (object_t *)ptr;
+      }
+   }
+
+   return NULL;
 }
 
 uint32_t arena_flags(object_arena_t *arena)
@@ -1625,6 +1684,22 @@ void make_new_arena(void)
 #ifdef OBJECT_ARENA_RESERVE
    const size_t reserve = MAX(size, OBJECT_ARENA_RESERVE);
 #else
+   const size_t reserve = size;
+#endif
+   global_arena = object_arena_alloc(size, reserve, standard());
+}
+
+void make_scratch_arena(void)
+{
+   freeze_global_arena();
+   const size_t def = object_arena_default_size();
+#ifdef OBJECT_ARENA_RESERVE
+   const size_t size = ALIGN_UP(MIN(def, 16 * 1024 * 1024), OBJECT_PAGE_SZ);
+   const size_t reserve = MAX(def, OBJECT_ARENA_RESERVE);
+#else
+   // Under ASan (no virtual reserve) nvc_memalign zeroes the whole block
+   const size_t cap = 32 * 1024 * 1024;
+   const size_t size = ALIGN_UP(MIN(def, cap), OBJECT_PAGE_SZ);
    const size_t reserve = size;
 #endif
    global_arena = object_arena_alloc(size, reserve, standard());

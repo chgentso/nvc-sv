@@ -18,13 +18,18 @@
 #include "test_util.h"
 #include "ident.h"
 #include "mir/mir-node.h"
+#include "mir/mir-persist.h"
 #include "mir/mir-unit.h"
 #include "object.h"
 #include "option.h"
+#include "thread.h"
+#include "vlog/vlog-phase.h"
 #include "test_mir.h"
 
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 static const char *mir_tag_name(int tag)
@@ -1355,6 +1360,264 @@ START_TEST(test_dump1)
 }
 END_TEST
 
+typedef struct {
+   mir_context_t *mc;
+   ident_t        name1;
+   ident_t        name2;
+   mir_unit_t    *u1;
+   mir_unit_t    *u2;
+} persist_mt_arg_t;
+
+static void *persist_mt_worker(void *arg)
+{
+   persist_mt_arg_t *a = arg;
+   a->u1 = mir_get_unit(a->mc, a->name1);
+   a->u2 = mir_get_unit(a->mc, a->name2);
+   return NULL;
+}
+
+START_TEST(test_persist1)
+{
+   // Create a persistent elaborated tree arena with known checksum
+   make_new_arena();
+   tree_t top = tree_new(T_ELAB);
+   ident_t top_ident = ident_new("WORK.PERSIST1.elab");
+   tree_set_ident(top, top_ident);
+
+   tree_t sig_decl = tree_new(T_SIGNAL_DECL);
+   tree_set_ident(sig_decl, ident_new("SIG0"));
+   tree_set_loc(sig_decl, &(const loc_t){ .first_line = 12, .first_column = 3,
+                                          .line_delta = 0, .column_delta = 4,
+                                          .file_ref = loc_file_ref("persist1.sv", NULL) });
+   tree_add_decl(top, sig_decl);
+   freeze_global_arena();
+   arena_set_checksum(object_arena(tree_to_object(top)), 0x1234abcd);
+
+   mir_context_t *src = mir_context_new();
+
+   // Instance unit with shape, objmap (AST object + W_COUNTERS), var flags
+   ident_t inst_name = ident_new("WORK.PERSIST1_INST");
+   mir_unit_t *mu_inst = mir_unit_new(src, inst_name, tree_to_object(top),
+                                      MIR_UNIT_INSTANCE, NULL);
+   mir_type_t t_vec2 = mir_vec2_type(mu_inst, 8, true);
+   mir_type_t t_vec4 = mir_vec4_type(mu_inst, 128, false);
+   mir_type_t t_i32  = mir_int_type(mu_inst, INT32_MIN, INT32_MAX);
+   mir_type_t t_rec_fields[] = { t_i32, t_vec2 };
+   mir_type_t t_rec = mir_record_type(mu_inst, ident_new("R_PAIR"),
+                                      t_rec_fields, ARRAY_LEN(t_rec_fields));
+   mir_value_t v_sig = mir_add_var(mu_inst, t_vec4, MIR_NULL_STAMP,
+                                   ident_new("v_sig"), MIR_VAR_SIGNAL | MIR_VAR_CONST);
+   mir_value_t v_cnt = mir_add_var(mu_inst, t_rec, MIR_NULL_STAMP,
+                                   ident_new("v_cnt"), MIR_VAR_TEMP);
+   mir_put_object(mu_inst, tree_to_object(sig_decl), v_sig);
+   mir_put_object(mu_inst, well_known(W_COUNTERS), v_cnt);
+   mir_build_return(mu_inst, MIR_NULL_VALUE);
+   mir_optimise(mu_inst, MIR_PASS_O1);
+   mir_put_unit(src, mu_inst);
+   mir_shape_t *inst_shape = mir_get_shape(src, inst_name);
+   ck_assert_ptr_nonnull(inst_shape);
+
+   // Function 1: eligible for lazy persistence (!has_loci), exercises
+   // CONST_VEC (wide), CONST_REAL, >4-arg argspill, and vregs
+   ident_t fn1_name = ident_new("WORK.PERSIST1_FN1");
+   mir_unit_t *mu_fn1 = mir_unit_new(src, fn1_name, NULL,
+                                     MIR_UNIT_FUNCTION, inst_shape);
+   mir_type_t f1_i32 = mir_int_type(mu_fn1, INT32_MIN, INT32_MAX);
+   mir_type_t f1_dbl = mir_double_type(mu_fn1);
+   mir_type_t f1_v4  = mir_vec4_type(mu_fn1, 64, false);
+   mir_type_t f1_ca  = mir_carray_type(mu_fn1, 3, f1_i32);
+   (void)f1_ca;
+   mir_set_result(mu_fn1, f1_i32);
+   mir_value_t p0 = mir_add_param(mu_fn1, f1_i32, MIR_NULL_STAMP, ident_new("p0"));
+   mir_value_t p1 = mir_add_param(mu_fn1, f1_i32, MIR_NULL_STAMP, ident_new("p1"));
+   mir_value_t p2 = mir_add_param(mu_fn1, f1_i32, MIR_NULL_STAMP, ident_new("p2"));
+   mir_value_t p3 = mir_add_param(mu_fn1, f1_i32, MIR_NULL_STAMP, ident_new("p3"));
+   mir_value_t p4 = mir_add_param(mu_fn1, f1_i32, MIR_NULL_STAMP, ident_new("p4"));
+   mir_value_t p5 = mir_add_param(mu_fn1, f1_i32, MIR_NULL_STAMP, ident_new("p5"));
+   mir_value_t v_real = mir_const_real(mu_fn1, f1_dbl, 2.718281828);
+   mir_value_t v_vec  = mir_const_vec(mu_fn1, f1_v4, UINT64_C(0xdeadbeefcafebabe),
+                                      UINT64_C(0x12345678));
+   mir_build_consume(mu_fn1, v_real);
+   mir_build_consume(mu_fn1, v_vec);
+   mir_value_t call_args[6] = { p0, p1, p2, p3, p4, p5 };
+   mir_value_t fcall = mir_build_fcall(mu_fn1, ident_new("EXT_FN6"), f1_i32,
+                                       MIR_NULL_STAMP, call_args, 6);
+   mir_build_return(mu_fn1, fcall);
+   mir_optimise(mu_fn1, MIR_PASS_O1);
+   mir_put_unit(src, mu_fn1);
+
+   uint8_t expect_h1[32];
+   bool has_loci1 = true;
+   ck_assert(mir_unit_cache_hash(mu_fn1, expect_h1, &has_loci1));
+   ck_assert(!has_loci1);
+
+   // Function 2: second lazy unit for multi-threaded materialization test
+   ident_t fn2_name = ident_new("WORK.PERSIST1_FN2");
+   mir_unit_t *mu_fn2 = mir_unit_new(src, fn2_name, NULL,
+                                     MIR_UNIT_FUNCTION, NULL);
+   mir_type_t f2_v2 = mir_vec2_type(mu_fn2, 32, true);
+   mir_set_result(mu_fn2, f2_v2);
+   mir_value_t fp0 = mir_add_param(mu_fn2, f2_v2, MIR_NULL_STAMP, ident_new("x"));
+   mir_build_return(mu_fn2, fp0);
+   mir_optimise(mu_fn2, MIR_PASS_O1);
+   mir_put_unit(src, mu_fn2);
+
+   uint8_t expect_h2[32];
+   bool has_loci2 = true;
+   ck_assert(mir_unit_cache_hash(mu_fn2, expect_h2, &has_loci2));
+   ck_assert(!has_loci2);
+
+   // Function 3: carries MIR_OP_DEBUG_LOCUS (eagerly loaded, not a lazy stub)
+   ident_t fn_loci_name = ident_new("WORK.PERSIST1_LOCI");
+   mir_unit_t *mu_loci = mir_unit_new(src, fn_loci_name, tree_to_object(sig_decl),
+                                      MIR_UNIT_FUNCTION, inst_shape);
+   mir_type_t f3_i32 = mir_int_type(mu_loci, INT32_MIN, INT32_MAX);
+   mir_set_result(mu_loci, f3_i32);
+   mir_value_t loc_val = mir_build_debug_locus(mu_loci, tree_to_object(sig_decl));
+   mir_build_consume(mu_loci, loc_val);
+   mir_build_return(mu_loci, mir_const(mu_loci, f3_i32, 77));
+   mir_optimise(mu_loci, MIR_PASS_O1);
+   mir_put_unit(src, mu_loci);
+
+   uint8_t expect_hloci[32];
+   bool has_loci3 = false;
+   ck_assert(mir_unit_cache_hash(mu_loci, expect_hloci, &has_loci3));
+   ck_assert(has_loci3);
+
+   // Deferred callback round-trip entry
+   ident_t def_name = ident_new("WORK.PERSIST1_PROC");
+   mir_defer(src, def_name, inst_name, MIR_UNIT_PROCESS,
+             vlog_lower_persist_cb_fn(1), tree_to_object(sig_decl));
+
+   mir_persist_fp_t fp;
+   uint8_t fp_digest[32];
+   mir_persist_fp_collect(&fp, fp_digest, top, NULL, true);
+
+   char tmp_path[128];
+   checked_sprintf(tmp_path, sizeof(tmp_path), "mir_persist1_%d.elab.mir",
+                   (int)getpid());
+   ck_assert(mir_persist_write_file(tmp_path, top, src, &fp, fp_digest));
+
+   // Non-persistent scratch arena object must cause write rejection
+   make_scratch_arena();
+   tree_t tmp_obj = tree_new(T_SIGNAL_DECL);
+   tree_set_ident(tmp_obj, ident_new("SCRATCH"));
+   mir_context_t *bad_src = mir_context_new();
+   mir_unit_t *mu_bad = mir_unit_new(bad_src, ident_new("WORK.PERSIST1_BAD"),
+                                     tree_to_object(tmp_obj), MIR_UNIT_FUNCTION,
+                                     NULL);
+   mir_build_return(mu_bad, MIR_NULL_VALUE);
+   mir_put_unit(bad_src, mu_bad);
+   char bad_path[128];
+   checked_sprintf(bad_path, sizeof(bad_path), "mir_persist_bad_%d.elab.mir",
+                   (int)getpid());
+   fail_if(mir_persist_write_file(bad_path, top, bad_src, &fp, fp_digest));
+   remove(bad_path);
+   mir_context_free(bad_src);
+   discard_global_arena();
+
+   // Load into fresh context and check precomputed hash fast path & eager load
+   mir_context_t *dst = mir_context_new();
+   ck_assert(mir_persist_load_file(tmp_path, dst, top, &fp, fp_digest,
+                                   true, true));
+
+   mir_persist_stats_t stats = {};
+   mir_persist_get_stats(dst, &stats);
+   ck_assert(stats.loaded);
+   ck_assert_int_eq(stats.lazy_stubs, 2);
+   ck_assert_int_eq(stats.lazy_materialized, 0);
+
+   uint8_t got_h1[32] = {};
+   object_t *pre_obj = (object_t *)0x1;
+   bool got_loci = true;
+   ck_assert(mir_get_precomputed_hash(dst, fn1_name, got_h1, &pre_obj, &got_loci));
+   ck_assert_mem_eq(got_h1, expect_h1, 32);
+   ck_assert_ptr_null(pre_obj);
+   ck_assert(!got_loci);
+
+   // Querying precomputed hash must NOT materialize the stub
+   mir_persist_get_stats(dst, &stats);
+   ck_assert_int_eq(stats.lazy_materialized, 0);
+
+   // Eagerly loaded loci unit & instance shape must work immediately
+   mir_shape_t *dst_shape = mir_get_shape(dst, inst_name);
+   ck_assert_ptr_nonnull(dst_shape);
+   mir_unit_t *dst_loci = mir_get_unit(dst, fn_loci_name);
+   ck_assert_ptr_nonnull(dst_loci);
+   uint8_t got_hloci[32] = {};
+   bool got_loci3 = false;
+   ck_assert(mir_unit_cache_hash(dst_loci, got_hloci, &got_loci3));
+   ck_assert(got_loci3);
+   ck_assert_mem_eq(got_hloci, expect_hloci, 32);
+   ck_assert(mir_contains_unit(dst, def_name));
+
+   // Concurrent multi-threaded materialization of lazy stubs
+   persist_mt_arg_t mt[4];
+   nvc_thread_t *threads[4];
+   for (int i = 0; i < 4; i++) {
+      mt[i] = (persist_mt_arg_t){ .mc = dst, .name1 = fn1_name, .name2 = fn2_name };
+      threads[i] = thread_create(persist_mt_worker, &mt[i], "persist-mt-%d", i);
+   }
+   for (int i = 0; i < 4; i++)
+      thread_join(threads[i]);
+
+   for (int i = 0; i < 4; i++) {
+      ck_assert_ptr_eq(mt[i].u1, mt[0].u1);
+      ck_assert_ptr_eq(mt[i].u2, mt[0].u2);
+   }
+
+   mir_persist_get_stats(dst, &stats);
+   ck_assert_int_eq(stats.lazy_materialized, 2);
+
+   mir_unit_t *dst_fn1 = mt[0].u1;
+   ck_assert_int_eq(mir_count_params(dst_fn1), 6);
+   ck_assert_int_eq(mir_count_vregs(dst_fn1), mir_count_vregs(mu_fn1));
+   uint8_t mat_h1[32] = {};
+   bool mat_loci1 = true;
+   ck_assert(mir_unit_cache_hash(dst_fn1, mat_h1, &mat_loci1));
+   ck_assert(!mat_loci1);
+   ck_assert_mem_eq(mat_h1, expect_h1, 32);
+
+   // Reject mismatched options fingerprint, wrong checksum, corrupt payload
+   mir_persist_fp_t bad_fp = fp;
+   bad_fp.opt_flags ^= MIR_FP_ACCESS_FULL;
+   mir_context_t *rej1 = mir_context_new();
+   fail_if(mir_persist_load_file(tmp_path, rej1, top, &bad_fp, fp_digest,
+                                 true, true));
+   mir_context_free(rej1);
+
+   arena_set_checksum(object_arena(tree_to_object(top)), 0xdead0001);
+   mir_context_t *rej2 = mir_context_new();
+   fail_if(mir_persist_load_file(tmp_path, rej2, top, &fp, fp_digest,
+                                 true, true));
+   mir_context_free(rej2);
+
+   int cfd = open(tmp_path, O_RDWR);
+   ck_assert_int_ge(cfd, 0);
+   uint8_t zero_byte = 0;
+   ck_assert_int_eq(pwrite(cfd, &zero_byte, 1, 2), 1);
+   close(cfd);
+
+   mir_context_t *rej3 = mir_context_new();
+   fail_if(mir_persist_load_file(tmp_path, rej3, top, &fp, fp_digest,
+                                 false, false));
+   mir_context_free(rej3);
+
+   const char *saved_env = getenv("NVC_ELAB_MIR");
+   char *saved_copy LOCAL = saved_env != NULL ? xstrdup(saved_env) : NULL;
+   setenv("NVC_ELAB_MIR", "0", 1);
+   fail_if(mir_persist_enabled());
+   if (saved_copy != NULL)
+      setenv("NVC_ELAB_MIR", saved_copy, 1);
+   else
+      unsetenv("NVC_ELAB_MIR");
+
+   remove(tmp_path);
+   mir_context_free(dst);
+   mir_context_free(src);
+}
+END_TEST
+
 Suite *get_mir_tests(void)
 {
    Suite *s = suite_create("mir");
@@ -1386,6 +1649,7 @@ Suite *get_mir_tests(void)
    tcase_add_test(tc, test_dce2);
    tcase_add_test(tc, test_gvn2);
    tcase_add_test(tc, test_dump1);
+   tcase_add_test(tc, test_persist1);
    suite_add_tcase(s, tc);
 
    return s;

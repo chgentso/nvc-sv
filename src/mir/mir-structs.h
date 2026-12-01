@@ -269,6 +269,9 @@ typedef struct _mir_cleanup {
    struct _mir_cleanup *next;
 } mir_cleanup_t;
 
+typedef struct _mir_persist mir_persist_t;
+typedef struct _mir_elab_meta mir_elab_meta_t;
+
 typedef struct _mir_context {
    type_tab_t    *typetab;
    type_tab_t    *resizing;
@@ -278,6 +281,8 @@ typedef struct _mir_context {
    nvc_lock_t     shape_mtx;
    nvc_lock_t     defer_mtx;
    mir_cleanup_t *cleanups;
+   mir_persist_t *persist;
+   mir_elab_meta_t *elab_meta;
 } mir_context_t;
 
 typedef struct {

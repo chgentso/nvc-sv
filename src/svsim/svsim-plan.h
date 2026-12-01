@@ -70,6 +70,20 @@ void svsim_plan_set_kernel(svsim_plan_t *p, vlog_node_t body,
                            vlog_node_t *modelled, unsigned nmodelled,
                            vlog_node_t *kernel, unsigned nkernel);
 
+typedef struct {
+   vlog_node_t  body;
+   vlog_node_t *modelled;
+   unsigned     nmodelled;
+   vlog_node_t *kernel;
+   unsigned     nkernel;
+} svsim_plan_kernel_rec_t;
+
+unsigned svsim_plan_export_kernels(svsim_plan_t *p,
+                                   const svsim_plan_kernel_rec_t **recs);
+void svsim_plan_replay_kernels(svsim_plan_t *p,
+                               const svsim_plan_kernel_rec_t *recs,
+                               unsigned nrecs);
+
 // After the lowering: observers which depend on the levels of other
 // signals (ports of child instances)
 void svsim_plan_finalise(svsim_plan_t *p);

@@ -96,6 +96,8 @@ static void mir_free_unit_cb(const void *key, void *value)
          hash_free(s->objmap);
       }
       break;
+   case UNIT_LAZY_PERSIST:
+      break;
    }
 }
 
@@ -115,6 +117,8 @@ void mir_context_free(mir_context_t *mc)
       (*c->fn)(c->arg);
 
    chash_iter(mc->map, mir_free_unit_cb);
+   mir_persist_free(mc->persist);
+   mir_elab_meta_free(mc->elab_meta);
    mir_free_types(mc->typetab);
    pool_free(mc->pool);
    chash_free(mc->map);
@@ -301,6 +305,7 @@ void mir_unit_free(mir_unit_t *mu)
          break;
       case UNIT_FREED:
       case UNIT_DEFERRED:
+      case UNIT_LAZY_PERSIST:
          should_not_reach_here();
       default:
          break;
@@ -436,11 +441,40 @@ mir_unit_t *mir_get_unit(mir_context_t *mc, ident_t name)
       }
    case UNIT_GENERATED:
       return untag_pointer(ptr, mir_unit_t);
+   case UNIT_LAZY_PERSIST:
+      return mir_persist_materialize_stub(
+         mc, untag_pointer(ptr, mir_lazy_stub_t));
    case UNIT_FREED:
       fatal_trace("unit %s has already been freed", istr(name));
    default:
       should_not_reach_here();
    }
+}
+
+bool mir_contains_unit(mir_context_t *mc, ident_t name)
+{
+   return chash_get(mc->map, name) != NULL;
+}
+
+bool mir_get_precomputed_hash(mir_context_t *mc, ident_t name,
+                              uint8_t digest[32], object_t **obj_out,
+                              bool *has_loci)
+{
+   void *ptr = chash_get(mc->map, name);
+   if (ptr == NULL || pointer_tag(ptr) != UNIT_LAZY_PERSIST)
+      return false;
+
+   const mir_lazy_stub_t *stub = untag_pointer(ptr, mir_lazy_stub_t);
+   if (!(stub->flags & MIR_PERSIST_HASH_VALID)
+       || (stub->flags & MIR_PERSIST_HAS_LOCI))
+      return false;
+
+   memcpy(digest, stub->digest, 32);
+   if (obj_out != NULL)
+      *obj_out = stub->object;
+   if (has_loci != NULL)
+      *has_loci = false;
+   return true;
 }
 
 mir_shape_t *mir_get_shape(mir_context_t *mc, ident_t name)
@@ -454,6 +488,18 @@ mir_shape_t *mir_get_shape(mir_context_t *mc, ident_t name)
       {
          deferred_unit_t *du = untag_pointer(ptr, deferred_unit_t);
          mir_unit_t *mu = mir_lazy_build(mc, du);
+         SCOPED_LOCK(mc->shape_mtx);
+         mir_shape_t *sh = load_acquire(&mu->shape);
+         if (sh == NULL) {
+            sh = mir_build_shape(mu);
+            store_release(&mu->shape, sh);
+         }
+         return sh;
+      }
+   case UNIT_LAZY_PERSIST:
+      {
+         mir_unit_t *mu = mir_persist_materialize_stub(
+            mc, untag_pointer(ptr, mir_lazy_stub_t));
          SCOPED_LOCK(mc->shape_mtx);
          mir_shape_t *sh = load_acquire(&mu->shape);
          if (sh == NULL) {
@@ -509,6 +555,13 @@ void mir_defer(mir_context_t *mc, ident_t name, ident_t parent,
                return;
          }
          break;   // Redefined by a later design unit
+      case UNIT_LAZY_PERSIST:
+         {
+            const mir_lazy_stub_t *stub = untag_pointer(ptr, mir_lazy_stub_t);
+            if (stub->object == object)
+               return;
+         }
+         break;
       case UNIT_FREED:
          {
             mir_shape_t *s = untag_pointer(ptr, mir_shape_t);

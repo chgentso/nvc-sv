@@ -52,6 +52,8 @@ hset_t *hset_new(int size);
 void hset_free(hset_t *h);
 void hset_insert(hset_t *h, const void *key);
 bool hset_contains(hset_t *h, const void *key);
+bool hset_iter(hset_t *h, hash_iter_t *now, const void **key);
+unsigned hset_members(hset_t *h);
 
 typedef uint32_t (*ghash_hash_fn_t)(const void *key);
 typedef bool (*ghash_cmp_fn_t)(const void *a, const void *b);

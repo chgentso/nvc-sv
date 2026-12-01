@@ -53,7 +53,10 @@ static bool             explicit_full;
 static char            *explicit_full_why;
 static const char      *implied_full_why;
 static const char      *implied_read_why;
-static bool             finalised;
+static bool             env_applied;
+static bool             wave_applied;
+static bool             read_all_applied;
+static bool             defer_env;
 static char            *report_file;
 
 void access_normalise(const char *name, text_buf_t *tb)
@@ -238,20 +241,23 @@ void access_imply_wave_glob(const char *glob, bool include, const char *why)
    APUSH(wave_globs, wg);
 }
 
+void access_defer_env(bool defer)
+{
+   defer_env = defer;
+}
+
 void access_finalise(void)
 {
-   if (finalised)
-      return;
-
-   finalised = true;
-
-   if (!explicit_given) {
+   if (!defer_env && !env_applied && !explicit_given) {
+      env_applied = true;
       const char *env = getenv("NVC_ACCESS");
       if (env != NULL && *env != '\0')
          access_add_option(env, "NVC_ACCESS");
    }
 
-   if (wave_why != NULL) {
+   if (wave_why != NULL && !wave_applied) {
+      wave_applied = true;
+
       // What the waveform dump writes: the included signals or all of
       // them, less the excluded ones
       bool have_incl = false;
@@ -295,7 +301,9 @@ void access_finalise(void)
       }
    }
 
-   if (implied_read_why != NULL) {
+   if (implied_read_why != NULL && !read_all_applied) {
+      read_all_applied = true;
+
       access_spec_t s = {
          .glob  = xstrdup("**"),
          .why   = xstrdup(implied_read_why),
@@ -361,6 +369,16 @@ bool access_has_specs(void)
 {
    access_finalise();
    return specs.count > 0;
+}
+
+bool access_has_non_cover_specs(void)
+{
+   access_finalise();
+   for (int i = 0; i < specs.count; i++) {
+      if (specs.items[i].group != GROUP_READ_ALL)
+         return true;
+   }
+   return false;
 }
 
 access_level_t access_match_path(const char *path, const char **why)
@@ -435,7 +453,10 @@ void access_reset(void)
    explicit_full_why = NULL;
    implied_full_why = NULL;
    implied_read_why = NULL;
-   finalised = false;
+   env_applied = false;
+   wave_applied = false;
+   read_all_applied = false;
+   defer_env = false;
 
    free(report_file);
    report_file = NULL;

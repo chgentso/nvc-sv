@@ -30,6 +30,7 @@
 #include "lower.h"
 #include "conn.h"
 #include "netlist.h"
+#include "mir/mir-persist.h"
 #include "mir/mir-unit.h"
 #include "option.h"
 #include "phase.h"
@@ -195,16 +196,84 @@ static int scan_cmd(int start, int argc, char **argv)
 
 static svsim_plan_t *access_plan_new(tree_t top);
 static svsim_plan_t *access_plan_ready(svsim_plan_t *p);
+static jit_t *get_jit(cmd_state_t *state);
 
-static bool run_args_need_islands(int start, int argc, char **argv)
+static void ensure_model_for_run(cmd_state_t *state, tree_t top,
+                                 cover_data_t *cover,
+                                 svsim_plan_t *access_plan)
 {
-   // Run options with which --sv-engine=fast falls back to RTL islands:
-   // the slow island dispatch (waveforms and VPI/VHPI libraries observe
-   // svsim nets through their kernel signals)
+   if (state->model != NULL) {
+      if (!mir_persist_has_elab_meta(state->mir)
+          || mir_persist_fp_matches_context(state->mir, top, cover)) {
+         mir_replay_svsim_plan(state->mir, access_plan);
+         return;
+      }
+
+      model_free(state->model);
+      jit_free(state->jit);
+      unit_registry_free(state->registry);
+      mir_context_free(state->mir);
+
+      vlog_lower_forget_context();
+      if (state->vpi != NULL)
+         vpi_context_forget_design(state->vpi);
+      dpi_forget_design();
+
+      state->mir      = mir_context_new();
+      state->registry = unit_registry_new(state->mir);
+      state->jit      = get_jit(state);
+      state->model    = NULL;
+   }
+
+   state->model = model_new(state->jit, cover);
+   vlog_set_fold_context(state->mir, state->jit);
+   reheat(top, state->registry, state->mir, cover, state->model);
+}
+
+static bool run_args_override_elab(int start, int argc, char **argv,
+                                   cmd_state_t *state)
+{
+   if (state->plugins != NULL)
+      return true;
+
+   const char *env_acc = getenv("NVC_ACCESS");
+   if (env_acc != NULL && *env_acc != '\0' && strcmp(env_acc, "auto") != 0)
+      return true;
+
    const int end = scan_cmd(start, argc, argv);
    for (int i = start; i < end; i++) {
-      if (strcmp(argv[i], "--no-island-fast") == 0)
+      const char *a = argv[i];
+      if (strcmp(a, "--") == 0)
+         break;
+
+      if (strcmp(a, "--no-island-fast") == 0
+          || strcmp(a, "--no-island-spec") == 0
+          || strcmp(a, "--debug-stmts") == 0
+          || strcmp(a, "-B") == 0
+          || strcmp(a, "--wave") == 0 || strncmp(a, "--wave=", 7) == 0
+          || strncmp(a, "-w", 2) == 0
+          || strcmp(a, "--load") == 0 || strncmp(a, "--load=", 7) == 0
+          || strncmp(a, "-l", 2) == 0
+          || strcmp(a, "--access-file") == 0
+          || strncmp(a, "--access-file=", 14) == 0)
          return true;
+
+      if (strncmp(a, "--access=", 9) == 0) {
+         if (strcmp(a + 9, "auto") != 0)
+            return true;
+      }
+      else if (strcmp(a, "--access") == 0 && i + 1 < end) {
+         if (strcmp(argv[++i], "auto") != 0)
+            return true;
+      }
+      else if (strncmp(a, "--threads=", 10) == 0) {
+         if (atoi(a + 10) > 1)
+            return true;
+      }
+      else if (strcmp(a, "--threads") == 0 && i + 1 < end) {
+         if (atoi(argv[++i]) > 1)
+            return true;
+      }
    }
    return false;
 }
@@ -1211,27 +1280,45 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
 
    vhpi_run_callbacks(vhpiCbStartOfElaboration);
 
-   // --sv-engine=auto decides once the whole design is elaborated, which
-   // lowers it before: the elaboration lowers for the engine guessed from
-   // the size of the design and a run in the same command lowers the
-   // design again if the guess was wrong
    svsim_auto_reset();
-   reheat_sv_auto_guess(tops, ntops);
 
-   // With -e and -r in one command the run uses this lowering, so the
-   // run options that need the RTL islands take effect here
-   if (next_cmd < argc && argv[next_cmd][1] == 'r') {
-      vlog_svsim_set_run_fallback(
-         !opt_get_int(OPT_ISLAND_FAST)
-         || run_args_need_islands(next_cmd + 1, argc, argv));
+   const bool chain_run = next_cmd < argc && argv[next_cmd][1] == 'r';
+   const bool defer_lower = !check_crv && chain_run
+      && run_args_override_elab(next_cmd + 1, argc, argv, state);
+
+   if (chain_run)
       preset_run_plusargs(next_cmd + 1, argc, argv);
-   }
 
+   reheat_set_skip_elab_lower(defer_lower);
    tree_t e = elab(tops, ntops, state->jit, state->registry, state->mir,
                    state->cover, NULL, state->model);
+   reheat_set_skip_elab_lower(false);
 
-   if (e == NULL)
+   if (e == NULL) {
+      reheat_take_elab_deferred();
       return EXIT_FAILURE;
+   }
+
+   if (elab_vhdl_top_has_vlog()) {
+      model_free(state->model);
+      jit_free(state->jit);
+      unit_registry_free(state->registry);
+      mir_context_free(state->mir);
+      vlog_lower_forget_context();
+      dpi_forget_design();
+
+      state->mir      = mir_context_new();
+      state->registry = unit_registry_new(state->mir);
+      state->jit      = get_jit(state);
+      state->model    = model_new(state->jit, state->cover);
+      vlog_set_fold_context(state->mir, state->jit);
+
+      if (defer_lower)
+         reheat_mark_elab_deferred(true);
+      else
+         reheat_lower_at_elab(e, state->registry, state->mir, state->cover,
+                              state->model);
+   }
 
    meta.debug_stmts = opt_get_int(OPT_DEBUG_STMTS);
    meta.black_boxes = elab_black_boxes() > 0;
@@ -1258,8 +1345,10 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
 
    vhpi_run_callbacks(vhpiCbEndOfElaboration);
 
-   if (error_count() > 0)
+   if (error_count() > 0) {
+      reheat_take_elab_deferred();
       return EXIT_FAILURE;
+   }
 
    if (check_crv) {
       // Subprograms and processes are normally lowered when they first run
@@ -1268,13 +1357,30 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       jit_lower_file(state->jit, check_all_files, NULL);
       progress("lowering all code");
 
-      if (error_count() > 0)
+      if (error_count() > 0) {
+         reheat_take_elab_deferred();
          return EXIT_FAILURE;
+      }
    }
 
    if (!no_save) {
       lib_save(state->work);
       progress("saving library");
+
+      bool persisted = false;
+      if (!check_crv && error_count() == 0
+          && mir_persist_has_elab_meta(state->mir)) {
+         persisted = mir_persist_write(state->work, e, state->mir);
+         if (persisted)
+            progress("persisting lowered MIR");
+      }
+      if (!persisted)
+         mir_persist_unlink(state->work, e);
+   }
+
+   if (reheat_take_elab_deferred()) {
+      model_free(state->model);
+      state->model = NULL;
    }
 
    if (state->cover != NULL) {
@@ -1286,28 +1392,6 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       fbuf_close(f, NULL);
 
       progress("dumping coverage data");
-   }
-
-   if (next_cmd < argc && argv[next_cmd][1] == 'r'
-       && !svsim_auto_lowered_as_chosen()) {
-      // --sv-engine=auto runs in the RTL islands a body that was lowered
-      // for svsim: the run lowers the design again from the elaborated
-      // design as a separate -r does
-      model_free(state->model);
-      jit_free(state->jit);
-      unit_registry_free(state->registry);
-      mir_context_free(state->mir);
-      state->model = NULL;
-      state->jit = NULL;
-      state->registry = NULL;
-      state->mir = NULL;
-      vlog_lower_forget_context();
-
-      // VPI system task calls and exported DPI subroutines are bound to
-      // the old code and model
-      if (state->vpi != NULL)
-         vpi_context_forget_design(state->vpi);
-      dpi_forget_design();
    }
 
    argc -= next_cmd - 1;
@@ -1837,14 +1921,7 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
 
    svsim_plan_t *access_plan = access_plan_new(top);
 
-   // With -e and -r in one command the design was lowered while it was
-   // elaborated, before the plan existed: the nets it hides keep their
-   // kernel signals then (lowering again in the same process is not safe)
-   if (state->model == NULL) {
-      state->model = model_new(state->jit, state->cover);
-      vlog_set_fold_context(state->mir, state->jit);
-      reheat(top, state->registry, state->mir, state->cover, state->model);
-   }
+   ensure_model_for_run(state, top, state->cover, access_plan);
 
    access_plan = access_plan_ready(access_plan);
 
@@ -2470,11 +2547,8 @@ static int do_cmd(int argc, char **argv, cmd_state_t *state)
 
    svsim_plan_t *access_plan = top != NULL ? access_plan_new(top) : NULL;
 
-   if (top != NULL && state->model == NULL) {
-      state->model = model_new(state->jit, NULL);
-      vlog_set_fold_context(state->mir, state->jit);
-      reheat(top, state->registry, state->mir, NULL, state->model);
-   }
+   if (top != NULL)
+      ensure_model_for_run(state, top, NULL, access_plan);
 
    access_plan = access_plan_ready(access_plan);
 
@@ -2571,11 +2645,8 @@ static int interact_cmd(int argc, char **argv, cmd_state_t *state)
 
    svsim_plan_t *access_plan = top != NULL ? access_plan_new(top) : NULL;
 
-   if (top != NULL && state->model == NULL) {
-      state->model = model_new(state->jit, NULL);
-      vlog_set_fold_context(state->mir, state->jit);
-      reheat(top, state->registry, state->mir, NULL, state->model);
-   }
+   if (top != NULL)
+      ensure_model_for_run(state, top, NULL, access_plan);
 
    access_plan = access_plan_ready(access_plan);
 

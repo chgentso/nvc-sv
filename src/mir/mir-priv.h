@@ -36,7 +36,36 @@ typedef enum {
    UNIT_DEFERRED = 1,
    UNIT_GENERATED = 2,
    UNIT_FREED = 3,
+   UNIT_LAZY_PERSIST = 4,
 } unit_state_t;
+
+enum {
+   MIR_PERSIST_HASH_VALID = (1u << 0),
+   MIR_PERSIST_HAS_LOCI   = (1u << 1),
+   MIR_PERSIST_HAS_SHAPE  = (1u << 2),
+   MIR_PERSIST_HAS_VREGS  = (1u << 3),
+   MIR_PERSIST_HAS_COMMENTS = (1u << 4),
+};
+
+typedef struct __attribute__((aligned(8))) {
+   ident_t   name;
+   object_t *object;
+   uint64_t  off;
+   uint32_t  comp_len;
+   uint32_t  raw_len;
+   uint32_t  adler32;
+   uint32_t  dir_idx;
+   uint8_t   digest[32];
+   uint8_t   flags;
+   uint8_t   __pad[7];
+} mir_lazy_stub_t;
+
+STATIC_ASSERT((sizeof(mir_lazy_stub_t) & 7) == 0);
+
+void mir_persist_free(struct _mir_persist *p);
+void mir_elab_meta_free(struct _mir_elab_meta *m);
+mir_unit_t *mir_persist_materialize_stub(mir_context_t *mc,
+                                         mir_lazy_stub_t *stub);
 
 const type_data_t *mir_type_data(mir_unit_t *mu, mir_type_t type);
 const stamp_data_t *mir_stamp_data(mir_unit_t *mu, mir_stamp_t stamp);

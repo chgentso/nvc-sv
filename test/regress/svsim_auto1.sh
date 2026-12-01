@@ -12,7 +12,6 @@ unset NVC_SV_ENGINE NVC_ISLAND_FAST NVC_RTL_ISLANDS NVC_SVSIM_STATS
 unset NVC_SV_AUTO_MIN_PROCS NVC_SV_AUTO_MIN_FF NVC_SV_AUTO_MIN_GROUPS
 unset NVC_SV_AUTO_MAX_KERNEL NVC_SV_AUTO_MAX_CUT NVC_SV_AUTO_MIN_WIDE
 unset NVC_SV_AUTO_WIDE_PER_PROC NVC_SV_AUTO_MID_PROCS NVC_SV_AUTO_MANY_FF
-unset NVC_SV_AUTO_MIN_GUESS
 
 # Debug builds report code sizes; delta numbers may differ between engines
 run() {
@@ -34,7 +33,6 @@ grep -q '^end sum=1f cnt=17 x=522d8fe1cbb41679' o.txt
 run de NVC_SVSIM_STATS=1 nvc --work=wa -e --sv-engine=auto svsim_auto1
 grep -q '^SVSIM-AUTO: WA.svsim_auto1.u_big (WA.AUTO1_BIG#0) -> follow: small: 34 statements, as the top-level module' de.raw
 grep -q '^SVSIM-AUTO: WA.svsim_auto1 (WA.SVSIM_AUTO1#0) -> follow: small: 9 statements, as the rest of the design' de.raw
-grep -q '^SVSIM-AUTO: about 41 statements as written: the elaboration lowered for the RTL islands' de.raw
 run d NVC_SVSIM_STATS=1 nvc --work=wa -r svsim_auto1
 grep -q '^SVSIM-AUTO: 0 module bodies run in svsim, the others in the RTL islands (chosen when the design was elaborated)' d.raw
 ! grep -q ' svsim (' d.raw
@@ -94,37 +92,27 @@ diff -u o.txt w.txt
 run t nvc --work=wa -r --stats svsim_auto1
 grep -q '^SVSIM-AUTO: 6 module bodies run in svsim' t.raw
 
-# Elaboration and run in one command: the elaboration lowers the design
-# for the engine guessed from its size (the islands here) and, as some of
-# it runs in svsim, the design is lowered again
+# Elaboration and run in one command: the elaboration chooses the engines
+# first and lowers the design once after the choice
 run c NVC_SVSIM_STATS=1 NVC_SV_AUTO_MIN_PROCS=4 NVC_SV_ENGINE=auto \
     nvc --work=wc -a $src -e svsim_auto1 -r
 grep -q '^SVSIM-AUTO: WC.svsim_auto1.u_big (WC.AUTO1_BIG#0) -> svsim: size;' \
   c.raw
-grep -q '^SVSIM-AUTO: 4 module bodies that run in svsim were lowered for the RTL islands' c.raw
 grep -q '^SVSIM: WC.AUTO1_BANK#0 svsim (4 cones)$' c.raw
+grep -q '^SVSIM: WC.AUTO1_NOISY#0 islands (auto)$' c.raw
 diff -u o.txt c.txt
 
-# ... the guess was right: the run uses what the elaboration lowered
+# ... all subtrees run in RTL islands when thresholds are not met
 run c2 NVC_SVSIM_STATS=1 nvc --work=wc2 -a $src -e --sv-engine=auto \
     svsim_auto1 -r
 ! grep -q ' svsim (' c2.raw
-! grep -q 'lowered for' c2.raw
 diff -u o.txt c2.txt
 
-# ... guessed svsim (lowered threshold): wrong for u_noisy and u_wide
-run c3 NVC_SVSIM_STATS=1 NVC_SV_AUTO_MIN_PROCS=4 NVC_SV_AUTO_MIN_GUESS=10 \
-    nvc --work=wc3 -a $src -e --sv-engine=auto svsim_auto1 -r
-grep -q '^SVSIM-AUTO: 2 module bodies that run in the RTL islands were lowered for svsim' c3.raw
-grep -q '^SVSIM: WC3.AUTO1_NOISY#0 islands (auto)$' c3.raw
-diff -u o.txt c3.txt
-
-# ... guessed svsim and right: every module body runs in svsim
-run c4 NVC_SVSIM_STATS=1 NVC_SV_AUTO_MIN_PROCS=4 NVC_SV_AUTO_MIN_GUESS=10 \
+# ... and all run in svsim when permissive thresholds select every subtree
+run c4 NVC_SVSIM_STATS=1 NVC_SV_AUTO_MIN_PROCS=4 \
     NVC_SV_AUTO_MAX_KERNEL=100 NVC_SV_AUTO_MAX_CUT=100 \
     nvc --work=wc4 -a $src -e --sv-engine=auto svsim_auto1 -r
-grep -q '^SVSIM-AUTO: about 41 statements as written: the elaboration lowered for svsim' c4.raw
-! grep -q 'lowered for the RTL islands\|were lowered for svsim' c4.raw
+grep -q '^SVSIM: WC4.AUTO1_BANK#0 svsim (4 cones)$' c4.raw
 ! grep -q ' islands (auto)' c4.raw
 diff -u o.txt c4.txt
 

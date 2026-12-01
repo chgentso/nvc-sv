@@ -44,17 +44,6 @@ void svsim_auto_restore(tree_t top);
 // again
 void svsim_auto_reset(void);
 
-// The elaboration lowers the design before the engines are chosen: from
-// the size of the design TOPS as written, guesses whether it runs in
-// svsim, and if so until the next decision every body svsim accepts is
-// lowered for svsim and recorded
-void svsim_auto_speculate(object_t **tops, int ntops,
-                          vlog_find_mod_fn_t find_mod, void *ctx);
-
-// Whether the decision runs every body in the engine the elaboration
-// lowered it for: the code lowered then can run as it is
-bool svsim_auto_lowered_as_chosen(void);
-
 // Whether the current decision runs BODY in svsim
 bool svsim_auto_selects(vlog_node_t body);
 

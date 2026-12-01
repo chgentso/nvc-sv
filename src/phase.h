@@ -54,9 +54,17 @@ void elab_set_generic(const char *name, const char *value);
 
 // Reinitialise elaborated design
 bool reheat_sv_auto(tree_t top, bool keep);
-void reheat_sv_auto_guess(object_t **tops, int ntops);
+void reheat_lower_at_elab(tree_t top, unit_registry_t *ur, mir_context_t *mc,
+                          cover_data_t *cover, rt_model_t *m);
+void reheat_set_skip_elab_lower(bool skip);
+bool reheat_skip_elab_lower(void);
+void reheat_mark_elab_deferred(bool deferred);
+bool reheat_take_elab_deferred(void);
 void reheat(tree_t top, unit_registry_t *ur, mir_context_t *mc,
             cover_data_t *cover, rt_model_t *m);
+
+// Whether the last VHDL-top elaboration contains Verilog/genvar scopes
+bool elab_vhdl_top_has_vlog(void);
 
 // Dump out a VHDL representation of the given unit
 void dump(tree_t top);

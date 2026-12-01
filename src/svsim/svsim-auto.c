@@ -131,14 +131,8 @@ static bool          auto_selected = false;
 static text_buf_t   *auto_log = NULL;
 static bool          auto_reported = false;
 static hash_t       *auto_infos = NULL;
-static bool          auto_spec = false;
-static bool          auto_spec_ok = true;
-static uint64_t      auto_spec_estimate = 0;
-static bool          auto_guess = false;
 static bool          auto_any_unit = false;   // A unit runs in svsim
 static A(vlog_node_t) auto_small = AINIT;     // Small units on their own
-static hset_t       *auto_spec_set = NULL;
-static A(vlog_node_t) auto_spec_bodies = AINIT;
 
 static double auto_env_num(const char *name, double def)
 {
@@ -731,18 +725,6 @@ static void forget_choice(void)
    auto_reported = false;
 }
 
-static void forget_spec(void)
-{
-   if (auto_spec_set != NULL)
-      hset_free(auto_spec_set);
-   auto_spec_set = NULL;
-   ACLEAR(auto_spec_bodies);
-   auto_spec = false;
-   auto_spec_ok = true;
-   auto_spec_estimate = 0;
-   auto_guess = false;
-}
-
 static void free_infos(void)
 {
    if (auto_infos == NULL)
@@ -847,41 +829,6 @@ bool svsim_auto_decide(tree_t top, vlog_find_mod_fn_t find_mod, void *ctx,
                 "subtrees of both engines (each runs where most of its "
                 "instances are)\n", nsplit);
 
-   if (auto_guess) {
-      tb_printf(auto_log, "SVSIM-AUTO: about %"PRIu64" statements as "
-                "written: the elaboration lowered for %s\n",
-                auto_spec_estimate, auto_spec ? "svsim" : "the RTL islands");
-
-      if (!auto_spec && nsvsim > 0) {
-         auto_spec_ok = false;
-         tb_printf(auto_log, "SVSIM-AUTO: %u module bodies that run in "
-                   "svsim were lowered for the RTL islands while the design "
-                   "was elaborated (a run in the same command lowers the "
-                   "design again)\n", nsvsim);
-      }
-      auto_guess = false;
-   }
-
-   // The elaboration lowered every body svsim accepts for svsim
-   if (auto_spec) {
-      unsigned nwrong = 0;
-      for (unsigned i = 0; i < auto_spec_bodies.count; i++) {
-         if (!hset_contains(auto_bodies, auto_spec_bodies.items[i]))
-            nwrong++;
-      }
-      auto_spec_ok = nwrong == 0;
-      if (nwrong > 0)
-         tb_printf(auto_log, "SVSIM-AUTO: %u module bodies that run in "
-                   "the RTL islands were lowered for svsim while the design "
-                   "was elaborated (a run in the same command lowers the "
-                   "design again)\n", nwrong);
-      if (auto_spec_set != NULL)
-         hset_free(auto_spec_set);
-      auto_spec_set = NULL;
-      ACLEAR(auto_spec_bodies);
-      auto_spec = false;
-   }
-
    auto_selected = nsvsim > 0;
    return auto_selected;
 }
@@ -935,124 +882,16 @@ void svsim_auto_reset(void)
 {
    forget_choice();
    free_infos();
-   forget_spec();
-}
-
-typedef struct {
-   vlog_find_mod_fn_t  find_mod;
-   void               *ctx;
-   hash_t             *memo;
-} estimate_t;
-
-static uint64_t estimate_module(estimate_t *est, vlog_node_t mod, int depth);
-
-static uint64_t estimate_stmts(estimate_t *est, vlog_node_t v, int depth)
-{
-   uint64_t n = 0;
-   const int nstmts = vlog_stmts(v);
-   for (int i = 0; i < nstmts; i++) {
-      vlog_node_t s = vlog_stmt(v, i);
-      switch (vlog_kind(s)) {
-      case V_INST_LIST:
-         {
-            vlog_node_t mod = (*est->find_mod)(s, est->ctx);
-            if (mod != NULL)
-               n += vlog_stmts(s) * estimate_module(est, mod, depth + 1);
-         }
-         break;
-      case V_IF_GENERATE:
-         {
-            uint64_t max = 0;
-            const int nconds = vlog_conds(s);
-            for (int j = 0; j < nconds; j++)
-               max = MAX(max, estimate_stmts(est, vlog_cond(s, j), depth));
-            n += max;
-         }
-         break;
-      case V_FOR_GENERATE:
-         // The number of iterations is not known before elaboration
-         n += 4 * estimate_stmts(est, s, depth);
-         break;
-      case V_GEN_BLOCK:
-         n += estimate_stmts(est, s, depth);
-         break;
-      default:
-         n++;
-         break;
-      }
-   }
-
-   return n;
-}
-
-static uint64_t estimate_module(estimate_t *est, vlog_node_t mod, int depth)
-{
-   void *memo = hash_get(est->memo, mod);
-   if (memo != NULL)
-      return (uintptr_t)memo - 1;
-   else if (depth > 64)
-      return 0;   // Recursive instantiation
-
-   hash_put(est->memo, mod, (void *)1);   // Zero while it is visited
-   const uint64_t n = MIN(estimate_stmts(est, mod, depth), UINT32_MAX);
-   hash_put(est->memo, mod, (void *)(uintptr_t)(n + 1));
-   return n;
-}
-
-void svsim_auto_speculate(object_t **tops, int ntops,
-                          vlog_find_mod_fn_t find_mod, void *ctx)
-{
-   forget_spec();
-
-   // The statements of the Verilog design as written, counting the
-   // instances of modules but not the iterations of generate loops: a
-   // rough size from which to guess the engine before elaborating
-   estimate_t est = {
-      .find_mod = find_mod,
-      .ctx      = ctx,
-      .memo     = hash_new(256),
-   };
-
-   uint64_t n = 0;
-   for (int i = 0; i < ntops; i++) {
-      vlog_node_t v = vlog_from_object(tops[i]);
-      if (v != NULL && vlog_kind(v) == V_MODULE)
-         n += estimate_module(&est, v, 0);
-   }
-
-   hash_free(est.memo);
-
-   const double min_spec = auto_env_num("NVC_SV_AUTO_MIN_GUESS", 6000);
-   auto_guess = true;
-   auto_spec = n >= min_spec;
-   auto_spec_estimate = n;
-   if (auto_spec)
-      auto_spec_set = hset_new(64);
-}
-
-bool svsim_auto_lowered_as_chosen(void)
-{
-   return auto_spec_ok;
 }
 
 bool svsim_auto_selects(vlog_node_t body)
 {
-   if (auto_spec) {
-      static nvc_lock_t auto_lock = 0;
-      SCOPED_LOCK(auto_lock);
-      if (!hset_contains(auto_spec_set, body)) {
-         hset_insert(auto_spec_set, body);
-         APUSH(auto_spec_bodies, body);
-      }
-      return true;
-   }
-
    return auto_bodies != NULL && hset_contains(auto_bodies, body);
 }
 
 bool svsim_auto_any(void)
 {
-   return auto_spec || (auto_top != NULL && auto_selected);
+   return auto_top != NULL && auto_selected;
 }
 
 void svsim_auto_report(void)

@@ -1366,6 +1366,12 @@ static void lib_save_unit(lib_t lib, lib_unit_t *unit)
    LOCAL_TEXT_BUF tb = tb_new();
    lib_encode_file_name(unit->name, tb);
 
+   if (unit->kind == T_ELAB) {
+      LOCAL_TEXT_BUF mir = tb_new();
+      if (lib_mir_path(lib, unit->name, mir))
+         remove(tb_get(mir));
+   }
+
    fbuf_t *f = lib_fbuf_open(lib, tb_get(tb), FBUF_OUT, FBUF_CS_ADLER32);
    if (f == NULL)
       fatal("failed to create %s in library %s", tb_get(tb), istr(lib->name));
@@ -1515,4 +1521,17 @@ void lib_realpath(lib_t lib, const char *name, char *buf, size_t buflen)
       checked_sprintf(buf, buflen, "%s" DIR_SEP "%s", lib->path, name);
    else
       checked_sprintf(buf, buflen, "%s", lib->path);
+}
+
+bool lib_mir_path(lib_t lib, ident_t elab_ident, text_buf_t *tb)
+{
+   assert(lib != NULL);
+
+   if (lib->path == NULL)
+      return false;
+
+   tb_printf(tb, "%s" DIR_SEP, lib->path);
+   lib_encode_file_name(elab_ident, tb);
+   tb_cat(tb, ".mir");
+   return true;
 }

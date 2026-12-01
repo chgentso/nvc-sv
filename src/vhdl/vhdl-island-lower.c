@@ -9881,7 +9881,7 @@ static void vi_lower_ctx(mir_context_t *mc, vhdl_island_ctx_t *ctx, bool put)
    }
 
    for (unsigned u = 0; u < built.count; u++) {
-      if (put) {
+      if (put && !mir_contains_unit(mc, mir_get_unit_name(built.items[u]))) {
          mir_optimise(built.items[u], MIR_PASS_O1);
          mir_put_unit(mc, built.items[u]);
       }
@@ -10032,7 +10032,7 @@ static void vi_lower_spec(mir_context_t *mc, vhdl_island_ctx_t *ctx)
       }
 
       for (unsigned u = 0; u < built.count; u++) {
-         if (ok) {
+         if (ok && !mir_contains_unit(mc, mir_get_unit_name(built.items[u]))) {
             mir_optimise(built.items[u], MIR_PASS_O1);
             mir_put_unit(mc, built.items[u]);
          }

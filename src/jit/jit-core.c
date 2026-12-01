@@ -435,6 +435,20 @@ bool jit_func_mir_hash(jit_func_t *f)
       return ok;
    }
 
+   uint8_t digest[32];
+   object_t *pre_obj = NULL;
+   bool has_loci = false;
+   if (mir_get_precomputed_hash(f->jit->mir, f->name, digest, &pre_obj,
+                                &has_loci)) {
+      memcpy(f->mir_digest, digest, sizeof(f->mir_digest));
+      if (f->object == NULL)
+         f->object = pre_obj;
+      f->mir_has_loci = has_loci ? 1 : 0;
+      f->mir_hash_state = 1;
+      jit_mutex_unlock(&f->jit->mir_lock);
+      return true;
+   }
+
    mir_unit_t *mu = mir_get_unit(f->jit->mir, f->name);
    if (mu == NULL && f->jit->registry != NULL) {
       (void)unit_registry_get(f->jit->registry, f->name);
@@ -450,7 +464,7 @@ bool jit_func_mir_hash(jit_func_t *f)
    if (f->object == NULL)
       f->object = mir_get_object(mu);
 
-   bool has_loci = false;
+   has_loci = false;
    const bool ok = mir_unit_cache_hash_loci(mu, f->mir_digest, NULL, NULL,
                                             &has_loci);
    f->mir_has_loci = has_loci ? 1 : 0;

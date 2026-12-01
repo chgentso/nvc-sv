@@ -135,6 +135,7 @@ struct _svsim_plan {
    hash_t           *obs;      // Declaration -> obs_t
    hash_t           *proc;     // Declaration -> obs_t (procedural code)
    hash_t           *kernel;   // Body -> kernel_refs_t
+   A(svsim_plan_kernel_rec_t) kernel_recs;
    A(obs_t *)        obs_pool;
    hset_t           *bodies;   // Bodies scanned
    hset_t           *port_nets;
@@ -1083,6 +1084,12 @@ void svsim_plan_free(svsim_plan_t *p)
    hash_free(p->kernel);
    hash_free(p->proc);
 
+   for (int i = 0; i < p->kernel_recs.count; i++) {
+      free(p->kernel_recs.items[i].modelled);
+      free(p->kernel_recs.items[i].kernel);
+   }
+   ACLEAR(p->kernel_recs);
+
    hash_free(p->block_map);
    hash_free(p->obs);
    hash_free(p->drivers);
@@ -1397,6 +1404,40 @@ void svsim_plan_set_kernel(svsim_plan_t *p, vlog_node_t body,
       if (d != NULL)
          hset_insert(kr->kernel, d);
    }
+
+   svsim_plan_kernel_rec_t rec = {
+      .body      = body,
+      .nmodelled = nmodelled,
+      .nkernel   = nkernel,
+   };
+   if (nmodelled > 0) {
+      rec.modelled = xmalloc_array(nmodelled, sizeof(vlog_node_t));
+      memcpy(rec.modelled, modelled, nmodelled * sizeof(vlog_node_t));
+   }
+   if (nkernel > 0) {
+      rec.kernel = xmalloc_array(nkernel, sizeof(vlog_node_t));
+      memcpy(rec.kernel, kernel, nkernel * sizeof(vlog_node_t));
+   }
+   APUSH(p->kernel_recs, rec);
+}
+
+unsigned svsim_plan_export_kernels(svsim_plan_t *p,
+                                   const svsim_plan_kernel_rec_t **recs)
+{
+   *recs = p != NULL ? p->kernel_recs.items : NULL;
+   return p != NULL ? p->kernel_recs.count : 0;
+}
+
+void svsim_plan_replay_kernels(svsim_plan_t *p,
+                               const svsim_plan_kernel_rec_t *recs,
+                               unsigned nrecs)
+{
+   if (p == NULL)
+      return;
+
+   for (unsigned i = 0; i < nrecs; i++)
+      svsim_plan_set_kernel(p, recs[i].body, recs[i].modelled,
+                            recs[i].nmodelled, recs[i].kernel, recs[i].nkernel);
 }
 
 static bool name_eq(ident_t id, const char *name, size_t len)

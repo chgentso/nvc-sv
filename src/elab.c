@@ -22,6 +22,7 @@
 #include "diag.h"
 #include "eval.h"
 #include "hash.h"
+#include "jit/jit-dpi.h"
 #include "lib.h"
 #include "lint.h"
 #include "lower.h"
@@ -243,6 +244,13 @@ static tree_t elab_eval_expr(tree_t t, const elab_ctx_t *ctx);
 static void elab_pop_scope(elab_ctx_t *ctx);
 
 static generic_list_t *generic_override = NULL;
+static bool elab_sv_only_mode = false;
+static bool elab_vhdl_vlog = false;
+
+bool elab_vhdl_top_has_vlog(void)
+{
+   return elab_vhdl_vlog;
+}
 
 static lib_t elab_find_lib(ident_t name, const elab_ctx_t *ctx)
 {
@@ -3810,7 +3818,7 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
          vlog_island_plan_free(plan);
       }
       else if (entity == NULL
-          && (opt_get_int(OPT_RTL_ISLANDS) != RTL_ISLANDS_OFF
+          && ((!elab_sv_only_mode && opt_get_int(OPT_RTL_ISLANDS) != RTL_ISLANDS_OFF)
               || opt_get_int(OPT_DUMP_ISLANDS))) {
          vlog_island_plan_t *plan =
             vlog_island_analyze(ei->body, comp != NULL);
@@ -10668,6 +10676,7 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
    make_new_arena();
 
    elab_nblack = 0;
+   elab_vhdl_vlog = false;
    if (elab_black_seen != NULL) {
       hset_free(elab_black_seen);
       elab_black_seen = NULL;
@@ -10731,7 +10740,24 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
    if (vhdl == NULL && vlog == NULL)
       fatal("top level is not a VHDL design unit or Verilog module");
 
-   vlog_set_fold_context(mc, jit);
+   bool has_vlog_root = false;
+   for (int i = 0; i < ntop && !has_vlog_root; i++) {
+      if (vlog_from_object(top[i]) != NULL)
+         has_vlog_root = true;
+   }
+
+   mir_context_t *elab_mc = mc;
+   unit_registry_t *elab_ur = ur;
+   jit_t *elab_jit = jit;
+   rt_model_t *elab_m = m;
+   if (has_vlog_root) {
+      elab_mc  = mir_context_new();
+      elab_ur  = unit_registry_new(elab_mc);
+      elab_jit = jit_new(elab_ur, elab_mc);
+      elab_m   = model_new(elab_jit, cover);
+   }
+
+   vlog_set_fold_context(elab_mc, elab_jit);
 
    tree_t e = tree_new(T_ELAB);
    tree_set_ident(e, name);
@@ -10751,10 +10777,10 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
       .nroots    = ntop,
       .cover     = cover,
       .library   = work,
-      .jit       = jit,
+      .jit       = elab_jit,
       .sdf       = sdf,
-      .registry  = ur,
-      .mir       = mc,
+      .registry  = elab_ur,
+      .mir       = elab_mc,
       .modcache  = hash_new(16),
       .gencache  = ghash_new(16, elab_hash_gen_key, elab_cmp_gen_key),
       .gencheck  = hash_new(16),
@@ -10771,14 +10797,18 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
       .stats     = &stats,
       .dotted    = lib_name(work),
       .config    = config,
-      .model     = m,
-      .scope     = create_scope(m, e, NULL),
+      .model     = elab_m,
+      .scope     = create_scope(elab_m, e, NULL),
       .pool      = pool_new(),
    };
 
+   elab_sv_only_mode = has_vlog_root;
+   vlog_lower_set_elab_only(has_vlog_root);
    vlog_lower_set_elaborating(true);
-   call_with_model(m, elab_root_cb, &ctx);
+   call_with_model(elab_m, elab_root_cb, &ctx);
    vlog_lower_set_elaborating(false);
+   vlog_lower_set_elab_only(false);
+   elab_sv_only_mode = false;
 
    tree_set_ival(e, vlog_design_precision());
 
@@ -10807,8 +10837,18 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
    hset_free(ctx.iface_values);
    pool_free(ctx.pool);
 
-   if (error_count() > 0)
+   if (error_count() > 0) {
+      if (has_vlog_root) {
+         model_free(elab_m);
+         jit_free(elab_jit);
+         unit_registry_free(elab_ur);
+         mir_context_free(elab_mc);
+         vlog_lower_forget_context();
+         dpi_forget_design();
+         vlog_set_fold_context(mc, jit);
+      }
       return NULL;
+   }
 
    if (opt_get_verbose(OPT_ELAB_VERBOSE, NULL))
       dump(e);
@@ -10816,9 +10856,11 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
    for (generic_list_t *it = generic_override; it != NULL; it = it->next)
       warnf("generic value for %pI not used", it->name);
 
-   ident_t b0_name = tree_ident(tree_stmt(e, 0));
-   ident_t vu_name = ident_prefix(lib_name(ctx.library), b0_name, '.');
-   unit_registry_flush(ur, vu_name);
+   if (!has_vlog_root) {
+      ident_t b0_name = tree_ident(tree_stmt(e, 0));
+      ident_t vu_name = ident_prefix(lib_name(ctx.library), b0_name, '.');
+      unit_registry_flush(ur, vu_name);
+   }
 
    // --sv-engine=auto: the engine of each Verilog subtree is chosen once
    // the whole design is elaborated and kept in the design for a later run
@@ -10826,6 +10868,25 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
        && opt_get_int(OPT_RTL_ISLANDS) == RTL_ISLANDS_HIER)
       reheat_sv_auto(e, true);
 
+   if (has_vlog_root) {
+      model_free(elab_m);
+      jit_free(elab_jit);
+      unit_registry_free(elab_ur);
+      mir_context_free(elab_mc);
+      vlog_lower_forget_context();
+      dpi_forget_design();
+      vlog_set_fold_context(mc, jit);
+
+      freeze_global_arena();
+
+      if (reheat_skip_elab_lower())
+         reheat_mark_elab_deferred(true);
+      else
+         reheat_lower_at_elab(e, ur, mc, cover, m);
+      return e;
+   }
+
+   elab_vhdl_vlog = (stats.vlog_scopes > 0 || stats.gen_bodies > 0);
    freeze_global_arena();
    return e;
 }

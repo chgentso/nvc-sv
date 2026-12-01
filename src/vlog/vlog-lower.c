@@ -561,7 +561,10 @@ static bool vlog_is_string(vlog_node_t v);
 static mir_value_t vlog_integral_string(vlog_gen_t *g, vlog_node_t p);
 
 static hash_t *sv_classes = NULL;
+static hash_t *sv_classes_by_id = NULL;
+static unsigned sv_classes_by_id_known = 0;
 static bool    sv_elaborating = false;
+static bool    sv_elab_only = false;
 static uint32_t vlog_class_id(vlog_node_t c);
 static void vlog_lower_event_wait(vlog_gen_t *g, mir_value_t event);
 static void vlog_lower_event_trigger(vlog_gen_t *g, mir_value_t event);
@@ -36045,13 +36048,40 @@ static void vlog_lower_class_statics(vlog_gen_t *g, vlog_node_t c)
    }
 }
 
+static void vlog_reset_meta_sets(bool reset_all)
+{
+   if (sv_scopes != NULL) {
+      hset_free(sv_scopes);
+      sv_scopes = NULL;
+   }
+   if (sv_classes != NULL) {
+      hash_free(sv_classes);
+      sv_classes = NULL;
+   }
+   if (reset_all && sv_spec_scopes != NULL) {
+      hash_free(sv_spec_scopes);
+      sv_spec_scopes = NULL;
+   }
+   if (reset_all && sv_iface_bodies != NULL) {
+      hash_free(sv_iface_bodies);
+      sv_iface_bodies = NULL;
+   }
+   if (sv_classes_by_id != NULL) {
+      hash_free(sv_classes_by_id);
+      sv_classes_by_id = NULL;
+   }
+   sv_classes_by_id_known = 0;
+}
+
 static void vlog_check_context(mir_context_t *mc)
 {
    SCOPED_SV_META_LOCK();
    if (sv_context != mc) {
+      // Phase 1 interface discovery may call vlog_note_iface_body before
+      // any class or scope initialises sv_context for this MIR context.
+      const bool had_context = (sv_context != NULL);
       sv_context = mc;
-      sv_scopes = NULL;
-      sv_classes = NULL;
+      vlog_reset_meta_sets(had_context);
    }
 }
 
@@ -36059,6 +36089,11 @@ void vlog_lower_set_elaborating(bool on)
 {
    // Classes are still being found while the design is elaborated
    sv_elaborating = on;
+}
+
+void vlog_lower_set_elab_only(bool on)
+{
+   sv_elab_only = on;
 }
 
 void vlog_lower_forget_context(void)
@@ -36069,8 +36104,7 @@ void vlog_lower_forget_context(void)
    {
       SCOPED_SV_META_LOCK();
       sv_context = NULL;
-      sv_scopes = NULL;
-      sv_classes = NULL;
+      vlog_reset_meta_sets(true);
    }
    {
       SCOPED_LOCK(sv_driver_lock);
@@ -36143,16 +36177,14 @@ vlog_node_t vlog_class_by_id(uint64_t vid)
 
    SCOPED_SV_META_LOCK();
 
-   static hash_t *by_id = NULL;
-   static unsigned known = 0;
-
    if (sv_classes == NULL)
       return NULL;
 
-   if (by_id == NULL || known != hash_members(sv_classes)) {
-      if (by_id != NULL)
-         hash_free(by_id);
-      by_id = hash_new(hash_members(sv_classes) * 2 + 16);
+   if (sv_classes_by_id == NULL
+       || sv_classes_by_id_known != hash_members(sv_classes)) {
+      if (sv_classes_by_id != NULL)
+         hash_free(sv_classes_by_id);
+      sv_classes_by_id = hash_new(hash_members(sv_classes) * 2 + 16);
 
       const void *key;
       void *value;
@@ -36160,17 +36192,17 @@ vlog_node_t vlog_class_by_id(uint64_t vid)
            hash_iter(sv_classes, &it, &key, &value); ) {
          vlog_node_t c = value;
          const uint32_t id = vlog_class_id(c);
-         if (hash_get(by_id, (void *)(uintptr_t)id) == NULL)
-            hash_put(by_id, (void *)(uintptr_t)id, c);
+         if (hash_get(sv_classes_by_id, (void *)(uintptr_t)id) == NULL)
+            hash_put(sv_classes_by_id, (void *)(uintptr_t)id, c);
       }
 
-      known = hash_members(sv_classes);
+      sv_classes_by_id_known = hash_members(sv_classes);
    }
 
    if (vid > UINT32_MAX)
       return NULL;
 
-   return hash_get(by_id, (void *)(uintptr_t)vid);
+   return hash_get(sv_classes_by_id, (void *)(uintptr_t)vid);
 }
 
 bool vlog_class_known(vlog_node_t c)
@@ -41091,7 +41123,7 @@ static void vlog_lower_net_decl(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
 {
    vlog_lower_net_signal(g, v, wrap, resfn, extra_flags);
 
-   if (vlog_has_value(v))
+   if (!sv_elab_only && vlog_has_value(v))
       vlog_lower_net_assign(g, v, wrap);
 }
 
@@ -41556,6 +41588,9 @@ static void vlog_lower_struct_net(vlog_gen_t *g, vlog_node_t v, tree_t wrap)
 
    vlog_lower_one_local(g, v, vlog_ident(v));
 
+   if (sv_elab_only)
+      return;
+
    mir_type_t t_offset = mir_offset_type(g->mu);
    ident_t qual = mir_get_name(g->mu, MIR_NULL_VALUE);
    ident_t sym = ident_prefix(qual, vlog_struct_net_name(v), '.');
@@ -41752,11 +41787,14 @@ static void vlog_lower_var_decl_ex(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
    }
 
    if (vlog_is_dynamic_type(vlog_type(v))) {
-      if (vlog_has_value(v) && vlog_has_hier_ref(vlog_value(v))) {
+      if (sv_elab_only || (vlog_has_value(v) && vlog_has_hier_ref(vlog_value(v)))) {
          // The instance is not known until it has been elaborated so
          // initialise the variable when the processes are reset
          mir_value_t var = vlog_add_local_var(g, v, vlog_ident(v));
          vlog_store_local_default(g, v, var);
+
+         if (sv_elab_only)
+            return;
 
          ident_t parent = mir_get_name(g->mu, MIR_NULL_VALUE);
          ident_t sym = ident_sprintf("%s.%s#init", istr(parent),
@@ -41784,7 +41822,8 @@ static void vlog_lower_var_decl_ex(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
 
    assert(wrap != NULL);
 
-   const bool defer_init = vlog_has_value(v) && vlog_has_hier_ref(vlog_value(v));
+   const bool defer_init =
+      sv_elab_only || (vlog_has_value(v) && vlog_has_hier_ref(vlog_value(v)));
 
    if (allow_pack && vlog_var_can_pack(g, v)) {
       mir_value_t value;
@@ -41819,7 +41858,7 @@ static void vlog_lower_var_decl_ex(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
 
       vlog_cover_toggle_signal(g, v, signal);
 
-      if (defer_init) {
+      if (defer_init && !sv_elab_only) {
          ident_t parent = mir_get_name(g->mu, MIR_NULL_VALUE);
          ident_t sym = ident_sprintf("%s.%s#init", istr(parent),
                                      istr(vlog_ident(v)));
@@ -41879,7 +41918,7 @@ static void vlog_lower_var_decl_ex(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
 
    vlog_cover_toggle_signal(g, v, signal);
 
-   if (defer_init) {
+   if (defer_init && !sv_elab_only) {
       ident_t parent = mir_get_name(g->mu, MIR_NULL_VALUE);
       ident_t sym = ident_sprintf("%s.%s#init", istr(parent),
                                   istr(vlog_ident(v)));
@@ -43274,12 +43313,12 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
    if (parent == NULL && defer_parent != NULL)
       mir_unit_set_deferred_parent(mu, defer_parent);
 
-   if (find_drivers)
+   if (find_drivers && !sv_elab_only)
       vlog_find_multi_driver_nets(mc, body);
 
    // The tags of the items are needed to lower the declarations
-   if (cover_enabled(cover, COVER_MASK_STMT | COVER_MASK_BRANCH
-                     | COVER_MASK_TOGGLE) && !cover_is_null(cscope))
+   if (!sv_elab_only && cover_enabled(cover, COVER_MASK_STMT | COVER_MASK_BRANCH
+                      | COVER_MASK_TOGGLE) && !cover_is_null(cscope))
       vlog_cover_bind(body, cover, cscope);
 
    hash_t *map = hash_new(16);
@@ -43456,10 +43495,11 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
                                 !(vlog_flags(body) & VLOG_F_INTERFACE));
    }
 
-   hset_t *hide = vlog_svsim_hide_set(body, trans, mu, cover, alias_rep);
+   hset_t *hide = sv_elab_only ? NULL
+      : vlog_svsim_hide_set(body, trans, mu, cover, alias_rep);
    st->hide = hide;
 
-   if (opt_get_int(OPT_TWO_STATE) == TWO_STATE_ISLANDS
+   if (!sv_elab_only && opt_get_int(OPT_TWO_STATE) == TWO_STATE_ISLANDS
        && opt_get_int(OPT_RTL_ISLANDS) != RTL_ISLANDS_OFF
        && !opt_get_int(OPT_DEBUG_STMTS)
        && !(vlog_flags(body) & VLOG_F_GEN_BODY))
@@ -43512,7 +43552,7 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
                   port = p;
             }
 
-            if (port != NULL && vlog_subkind(port) == V_PORT_OUTPUT
+            if (!sv_elab_only && port != NULL && vlog_subkind(port) == V_PORT_OUTPUT
                 && hash_get(map, d) != NULL && vlog_ranges(d) == 0
                 && !vlog_has_value(d) && !vlog_has_net_driver(body, d, port)
                 && !vlog_is_dynamic_type(vlog_type(d))
@@ -43539,17 +43579,22 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
       case V_SVA_DECL:
          break;
       case V_DPI_EXPORT:
-         vlog_lower_dpi_export(&st->g, d, body, qual,
-                               mir_build_context_upref(mu, 0));
+         if (!sv_elab_only)
+            vlog_lower_dpi_export(&st->g, d, body, qual,
+                                  mir_build_context_upref(mu, 0));
          break;
       case V_TASK_DECL:
-         mir_defer(mc, ident_prefix(vlog_ident2(d), vlog_ident(d), '.'), qual,
-                   MIR_UNIT_PROCEDURE, vlog_lower_task_decl, vlog_to_object(d));
+         if (!sv_elab_only)
+            mir_defer(mc, ident_prefix(vlog_ident2(d), vlog_ident(d), '.'),
+                      qual, MIR_UNIT_PROCEDURE, vlog_lower_task_decl,
+                      vlog_to_object(d));
          break;
       case V_CLASS_DECL:
          // A process initialises a specialisation as this may refer to
          // an interface which has not been elaborated yet
-         if (vlog_flags(d) & VLOG_F_SPEC)
+         if (sv_elab_only)
+            break;
+         else if (vlog_flags(d) & VLOG_F_SPEC)
             vlog_note_spec(d);
          else {
             vlog_defer_class(mc, d, qual);
@@ -43578,7 +43623,7 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
          mir_build_store(mu, var, mir_build_load(mu, var_root));
          mir_put_object(mu, d, var);
 
-         if (vlog_has_value(d))
+         if (!sv_elab_only && vlog_has_value(d))
             vlog_lower_net_assign(&st->g, d, hash_get(map, d));
       }
       hash_free(alias_rep);
@@ -43588,7 +43633,8 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
 
    const bool is_gen_body = !!(vlog_flags(body) & VLOG_F_GEN_BODY);
    const bool islands_enabled =
-      opt_get_int(OPT_RTL_ISLANDS) != RTL_ISLANDS_OFF
+      !sv_elab_only
+      && opt_get_int(OPT_RTL_ISLANDS) != RTL_ISLANDS_OFF
       && !opt_get_int(OPT_DEBUG_STMTS);
    st->is_gen_body = is_gen_body;
    st->islands_enabled = islands_enabled;
@@ -43663,7 +43709,7 @@ void vlog_lower_instance_emit(vlog_inst_lower_t *st)
    const int vlog_ndecls = vlog_decls(body);
 
    int tcheck_idx = 0;
-   const int nstmts = tree_stmts(trans);
+   const int nstmts = sv_elab_only ? 0 : tree_stmts(trans);
    for (int i = 0; i < nstmts; i++) {
       tree_t wrap = tree_stmt(trans, i);
       if (tree_kind(wrap) != T_VERILOG)
@@ -43765,7 +43811,7 @@ void vlog_lower_instance_emit(vlog_inst_lower_t *st)
       vlog_svsim_emit_gen_binds(mc, mu, body, qual);
    }
 
-   if (opt_get_int(OPT_RTL_ISLANDS) == RTL_ISLANDS_HIER) {
+   if (!sv_elab_only && opt_get_int(OPT_RTL_ISLANDS) == RTL_ISLANDS_HIER) {
       unfused_read_ctx_t rc = {
          .seen_decls = hset_new(32),
          .seen_funcs = hset_new(8),
@@ -43836,7 +43882,7 @@ void vlog_lower_instance_emit(vlog_inst_lower_t *st)
    if (st->hide != NULL)
       hset_free(st->hide);
 
-   mir_optimise(mu, MIR_PASS_O1);
+   mir_optimise(mu, sv_elab_only ? MIR_PASS_O0 : MIR_PASS_O1);
    mir_put_unit(mc, mu);
 
    vlog_island_lower_emit_funcs(island_ctx, mc, body, qual);
@@ -45644,7 +45690,7 @@ void vlog_lower_svsim_chunk(mir_context_t *mc, vlog_node_t body, ident_t qual,
    hash_free(sig_map);
    free(g.svsim_restore);
 
-   mir_optimise(mu, MIR_PASS_O1);
+   mir_optimise(mu, sv_elab_only ? MIR_PASS_O0 : MIR_PASS_O1);
    mir_put_unit(mc, mu);
 }
 
@@ -45959,10 +46005,12 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
       .two_state = opt_get_int(OPT_TWO_STATE) == TWO_STATE_ALL,
    };
 
-   vlog_find_multi_driver_nets(mc, body);
+   if (!sv_elab_only)
+      vlog_find_multi_driver_nets(mc, body);
 
    const bool islands_enabled =
-      opt_get_int(OPT_RTL_ISLANDS) != RTL_ISLANDS_OFF
+      !sv_elab_only
+      && opt_get_int(OPT_RTL_ISLANDS) != RTL_ISLANDS_OFF
       && !opt_get_int(OPT_DEBUG_STMTS);
 
    hash_t *map = hash_new(16);
@@ -46030,6 +46078,9 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
                      "connected to VHDL");
          continue;   // Connected once the instance exists
       }
+
+      if (sv_elab_only && vhdl_nports == 0)
+         continue;
 
       vlog_node_t value = vlog_value(v);
       bool inout_deferred = false;
@@ -46346,13 +46397,15 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
 
    mir_set_result(mu, mir_get_type(mu, inst));
 
-   for (int i = 1; i < vhdl_ndecls; i++) {
-      tree_t t = tree_decl(b, i);
-      vlog_node_t v = tree_vlog(t);
-      if (vlog_kind(v) != V_PORT_MAP || !vlog_is_memory_port(vlog_ref(v)))
-         continue;
+   if (!sv_elab_only || vhdl_nports > 0) {
+      for (int i = 1; i < vhdl_ndecls; i++) {
+         tree_t t = tree_decl(b, i);
+         vlog_node_t v = tree_vlog(t);
+         if (vlog_kind(v) != V_PORT_MAP || !vlog_is_memory_port(vlog_ref(v)))
+            continue;
 
-      vlog_lower_memory_port_conn(&g, v, t, inst, context, parent);
+         vlog_lower_memory_port_conn(&g, v, t, inst, context, parent);
+      }
    }
 
    mir_type_t t_bool = mir_bool_type(mu);
@@ -46486,7 +46539,7 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
 
    hash_free(map);
 
-   mir_optimise(mu, MIR_PASS_O1);
+   mir_optimise(mu, sv_elab_only ? MIR_PASS_O0 : MIR_PASS_O1);
    mir_put_unit(mc, mu);
 }
 
@@ -46640,5 +46693,229 @@ void vlog_lower_const_funcs(mir_context_t *mc, vlog_node_t inst)
          mir_defer(mc, qual, NULL, MIR_UNIT_FUNCTION, vlog_lower_func_decl,
                    vlog_to_object(d));
       }
+   }
+}
+
+static const mir_lower_fn_t persist_cb_table[] = {
+   [1]  = vlog_lower_deferred,
+   [2]  = vlog_lower_udp,
+   [3]  = vlog_lower_convert_in,
+   [4]  = vlog_lower_convert_out,
+   [5]  = vlog_lower_func_decl,
+   [6]  = vlog_lower_task_decl,
+   [7]  = vlog_lower_class_decl,
+   [8]  = vlog_lower_spec_scope,
+   [9]  = vlog_lower_namespace,
+   [10] = vlog_lower_cast_unit,
+   [11] = vlog_lower_dispatch,
+   [12] = vlog_lower_crv_dispatch,
+   [13] = vlog_lower_crv_unit,
+   [14] = vlog_lower_nettype_res,
+   [15] = vlog_lower_sva_fcall,
+   [16] = vlog_lower_capture,
+   [17] = vlog_lower_fork_process,
+   [18] = vlog_lower_nba_frame,
+   [19] = vlog_lower_nba_proc,
+   [20] = vlog_lower_posedge_fn,
+   [21] = vlog_lower_negedge_fn,
+   [22] = vlog_lower_packed_posedge_fn,
+   [23] = vlog_lower_packed_negedge_fn,
+   [24] = vlog_lower_vhdl_posedge_fn,
+   [25] = vlog_lower_vhdl_negedge_fn,
+   [26] = vlog_lower_step_posedge_fn,
+   [27] = vlog_lower_step_negedge_fn,
+   [28] = vlog_lower_packed_step_posedge_fn,
+   [29] = vlog_lower_packed_step_negedge_fn,
+   [30] = vlog_lower_vhdl_step_posedge_fn,
+   [31] = vlog_lower_vhdl_step_negedge_fn,
+};
+
+int vlog_lower_persist_cb_id(mir_lower_fn_t fn)
+{
+   for (int i = 1; i < (int)ARRAY_LEN(persist_cb_table); i++) {
+      if (persist_cb_table[i] == fn)
+         return i;
+   }
+   return 0;
+}
+
+mir_lower_fn_t vlog_lower_persist_cb_fn(int id)
+{
+   if (id > 0 && id < (int)ARRAY_LEN(persist_cb_table))
+      return persist_cb_table[id];
+   return NULL;
+}
+
+static void export_named_hash(hash_t *h, vlog_persist_named_t **out,
+                              unsigned *count)
+{
+   if (h == NULL) {
+      *out = NULL;
+      *count = 0;
+      return;
+   }
+
+   const unsigned n = hash_members(h);
+   *count = n;
+   *out = n > 0 ? xmalloc_array(n, sizeof(vlog_persist_named_t)) : NULL;
+
+   unsigned pos = 0;
+   const void *key;
+   void *value;
+   for (hash_iter_t it = HASH_BEGIN; hash_iter(h, &it, &key, &value); ) {
+      (*out)[pos].name = (ident_t)key;
+      (*out)[pos].node = (vlog_node_t)value;
+      pos++;
+   }
+   assert(pos == n);
+}
+
+static void export_node_hset(hset_t *s, vlog_node_t **out, unsigned *count)
+{
+   if (s == NULL) {
+      *out = NULL;
+      *count = 0;
+      return;
+   }
+
+   const unsigned n = hset_members(s);
+   *count = n;
+   *out = n > 0 ? xmalloc_array(n, sizeof(vlog_node_t)) : NULL;
+
+   unsigned pos = 0;
+   const void *key;
+   for (hash_iter_t it = HASH_BEGIN; hset_iter(s, &it, &key); )
+      (*out)[pos++] = (vlog_node_t)key;
+   assert(pos == n);
+}
+
+void vlog_lower_export_persist_state(mir_context_t *mc,
+                                     vlog_persist_state_t *out)
+{
+   memset(out, '\0', sizeof(*out));
+
+   {
+      SCOPED_SV_META_LOCK();
+      if (sv_context == mc) {
+         export_named_hash(sv_classes, &out->classes, &out->nclasses);
+
+         if (sv_scopes != NULL) {
+            const unsigned n = hset_members(sv_scopes);
+            out->nscopes = n;
+            out->scopes = n > 0 ? xmalloc_array(n, sizeof(ident_t)) : NULL;
+            unsigned pos = 0;
+            const void *key;
+            for (hash_iter_t it = HASH_BEGIN; hset_iter(sv_scopes, &it, &key); )
+               out->scopes[pos++] = (ident_t)key;
+            assert(pos == n);
+         }
+      }
+      if (sv_context == mc || sv_context == NULL) {
+         export_named_hash(sv_spec_scopes, &out->spec_scopes,
+                           &out->nspec_scopes);
+         export_named_hash(sv_iface_bodies, &out->iface_bodies,
+                           &out->niface_bodies);
+      }
+   }
+
+   {
+      SCOPED_LOCK(sv_driver_lock);
+      if (sv_driver_mc == mc) {
+         export_node_hset(sv_multi_driver_nets, &out->multi_driver_nets,
+                          &out->nmulti_driver_nets);
+         export_node_hset(sv_assigned_nets, &out->assigned_nets,
+                          &out->nassigned_nets);
+         export_node_hset(sv_forced_decls, &out->forced_decls,
+                          &out->nforced_decls);
+         export_node_hset(sv_scanned_driver_bodies,
+                          &out->scanned_driver_bodies,
+                          &out->nscanned_driver_bodies);
+         export_node_hset(sv_checked_input_mods, &out->checked_input_mods,
+                          &out->nchecked_input_mods);
+         export_node_hset(sv_driven_input_ports, &out->driven_input_ports,
+                          &out->ndriven_input_ports);
+      }
+   }
+}
+
+void vlog_lower_free_persist_state(vlog_persist_state_t *st)
+{
+   free(st->classes);
+   free(st->scopes);
+   free(st->spec_scopes);
+   free(st->iface_bodies);
+   free(st->multi_driver_nets);
+   free(st->assigned_nets);
+   free(st->forced_decls);
+   free(st->scanned_driver_bodies);
+   free(st->checked_input_mods);
+   free(st->driven_input_ports);
+   memset(st, '\0', sizeof(*st));
+}
+
+static void import_node_hset(hset_t **dst, const vlog_node_t *items,
+                             unsigned count)
+{
+   if (*dst == NULL)
+      *dst = hset_new(MAX(64u, count * 2u));
+   for (unsigned i = 0; i < count; i++)
+      hset_insert(*dst, items[i]);
+}
+
+void vlog_lower_import_persist_state(mir_context_t *mc,
+                                     const vlog_persist_state_t *st)
+{
+   {
+      SCOPED_SV_META_LOCK();
+      vlog_check_context(mc);
+
+      if (st->nclasses > 0) {
+         if (sv_classes == NULL)
+            sv_classes = hash_new(MAX(32u, st->nclasses * 2u));
+         for (unsigned i = 0; i < st->nclasses; i++)
+            hash_put(sv_classes, st->classes[i].name, st->classes[i].node);
+      }
+
+      if (st->nscopes > 0) {
+         if (sv_scopes == NULL)
+            sv_scopes = hset_new(MAX(16u, st->nscopes * 2u));
+         for (unsigned i = 0; i < st->nscopes; i++)
+            hset_insert(sv_scopes, st->scopes[i]);
+      }
+
+      if (st->nspec_scopes > 0) {
+         if (sv_spec_scopes == NULL)
+            sv_spec_scopes = hash_new(MAX(16u, st->nspec_scopes * 2u));
+         for (unsigned i = 0; i < st->nspec_scopes; i++)
+            hash_put(sv_spec_scopes, st->spec_scopes[i].name,
+                     st->spec_scopes[i].node);
+      }
+
+      if (st->niface_bodies > 0) {
+         if (sv_iface_bodies == NULL)
+            sv_iface_bodies = hash_new(MAX(16u, st->niface_bodies * 2u));
+         for (unsigned i = 0; i < st->niface_bodies; i++)
+            hash_put(sv_iface_bodies, st->iface_bodies[i].name,
+                     st->iface_bodies[i].node);
+      }
+   }
+
+   {
+      SCOPED_LOCK(sv_driver_lock);
+      if (sv_driver_mc != mc) {
+         vlog_reset_driver_sets();
+         sv_driver_mc = mc;
+      }
+      import_node_hset(&sv_multi_driver_nets, st->multi_driver_nets,
+                       st->nmulti_driver_nets);
+      import_node_hset(&sv_assigned_nets, st->assigned_nets,
+                       st->nassigned_nets);
+      import_node_hset(&sv_forced_decls, st->forced_decls, st->nforced_decls);
+      import_node_hset(&sv_scanned_driver_bodies, st->scanned_driver_bodies,
+                       st->nscanned_driver_bodies);
+      import_node_hset(&sv_checked_input_mods, st->checked_input_mods,
+                       st->nchecked_input_mods);
+      import_node_hset(&sv_driven_input_ports, st->driven_input_ports,
+                       st->ndriven_input_ports);
    }
 }

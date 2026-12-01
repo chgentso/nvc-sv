@@ -501,6 +501,27 @@ bool hset_contains(hset_t *h, const void *key)
    }
 }
 
+bool hset_iter(hset_t *h, hash_iter_t *now, const void **key)
+{
+   assert(*now != HASH_END);
+
+   while (*now < h->size) {
+      const unsigned old = (*now)++;
+      if (h->keys[old] != NULL) {
+         *key = h->keys[old];
+         return true;
+      }
+   }
+
+   *now = HASH_END;
+   return false;
+}
+
+unsigned hset_members(hset_t *h)
+{
+   return h->members;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 // Hash table that supports concurrent updates
 

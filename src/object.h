@@ -248,7 +248,10 @@ bool discard_global_arena_if_last(void);
 
 object_t *arena_root(object_arena_t *arena);
 void arena_set_checksum(object_arena_t *arena, uint32_t checksum);
+uint32_t arena_checksum(object_arena_t *arena);
 bool arena_frozen(object_arena_t *arena);
+bool object_has_persistent_locus(object_t *object);
+object_t *object_from_raw_ptr(const void *ptr);
 uint32_t arena_flags(object_arena_t *arena);
 void arena_set_flags(object_arena_t *arena, uint32_t flags);
 void arena_set_obsolete(object_arena_t *arena, bool obsolete);
@@ -282,6 +285,7 @@ object_t *object_from_locus(ident_t module, ptrdiff_t offset,
                             object_load_fn_t loader);
 
 void make_new_arena(void);
+void make_scratch_arena(void);
 void freeze_global_arena(void);
 void discard_global_arena(void);
 void object_arena_discard(object_arena_t *arena);

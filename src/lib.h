@@ -56,6 +56,7 @@ fbuf_t *lib_fbuf_open(lib_t lib, const char *name,
                       fbuf_mode_t mode, fbuf_cs_t csum);
 const char *lib_path(lib_t lib);
 void lib_realpath(lib_t lib, const char *name, char *buf, size_t buflen);
+bool lib_mir_path(lib_t lib, ident_t elab_ident, text_buf_t *tb);
 void lib_destroy(lib_t lib);
 ident_t lib_name(lib_t lib);
 void lib_save(lib_t lib);

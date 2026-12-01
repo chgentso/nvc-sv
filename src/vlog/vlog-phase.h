@@ -20,6 +20,7 @@
 
 #include "prim.h"
 #include "cov/cov-api.h"
+#include "mir/mir-unit.h"
 
 void vlog_preprocess(text_buf_t *tb, bool precise);
 void vlog_preprocess_reset(void);
@@ -152,6 +153,43 @@ void vlog_lint_port(vlog_node_t port, vlog_node_t value, const loc_t *loc);
 void vlog_set_fold_context(mir_context_t *mc, jit_t *j);
 void vlog_lower_forget_context(void);
 void vlog_lower_set_elaborating(bool on);
+void vlog_lower_set_elab_only(bool on);
+
+typedef struct {
+   ident_t     name;
+   vlog_node_t node;
+} vlog_persist_named_t;
+
+typedef struct {
+   vlog_persist_named_t *classes;
+   unsigned              nclasses;
+   ident_t              *scopes;
+   unsigned              nscopes;
+   vlog_persist_named_t *spec_scopes;
+   unsigned              nspec_scopes;
+   vlog_persist_named_t *iface_bodies;
+   unsigned              niface_bodies;
+   vlog_node_t          *multi_driver_nets;
+   unsigned              nmulti_driver_nets;
+   vlog_node_t          *assigned_nets;
+   unsigned              nassigned_nets;
+   vlog_node_t          *forced_decls;
+   unsigned              nforced_decls;
+   vlog_node_t          *scanned_driver_bodies;
+   unsigned              nscanned_driver_bodies;
+   vlog_node_t          *checked_input_mods;
+   unsigned              nchecked_input_mods;
+   vlog_node_t          *driven_input_ports;
+   unsigned              ndriven_input_ports;
+} vlog_persist_state_t;
+
+int vlog_lower_persist_cb_id(mir_lower_fn_t fn);
+mir_lower_fn_t vlog_lower_persist_cb_fn(int id);
+void vlog_lower_export_persist_state(mir_context_t *mc,
+                                     vlog_persist_state_t *out);
+void vlog_lower_free_persist_state(vlog_persist_state_t *st);
+void vlog_lower_import_persist_state(mir_context_t *mc,
+                                     const vlog_persist_state_t *st);
 vlog_node_t vlog_virtual_spec(vlog_node_t type);
 bool vlog_virtual_unresolved(vlog_node_t type);
 typedef vlog_node_t (*vlog_port_body_fn_t)(vlog_node_t port, void *ctx);

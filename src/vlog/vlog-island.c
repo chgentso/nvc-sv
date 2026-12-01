@@ -543,29 +543,56 @@ typedef struct {
    hset_t        *seen_once;
 } ref_scan_t;
 
+static void scan_apply_ref(sig_meta_t *s, island_sig_eject_reason_t reason,
+                           bool mark_read, bool mark_written, bool add_driver,
+                           hset_t *seen_once)
+{
+   if (reason != ISIG_EJ_NONE)
+      mark_sig_external(s, reason);
+   if (mark_read)
+      s->ext_read = true;
+   if (mark_written)
+      s->ext_written = true;
+   if (add_driver && (seen_once == NULL || !hset_contains(seen_once, s->decl))) {
+      if (seen_once != NULL)
+         hset_insert(seen_once, s->decl);
+      s->driver_count++;
+   }
+}
+
+static void scan_apply_href(analyze_ctx_t *ctx, vlog_node_t v,
+                            island_sig_eject_reason_t reason,
+                            bool mark_read, bool mark_written, bool add_driver,
+                            hset_t *seen_once)
+{
+   if (!vlog_has_ref(v))
+      return;
+
+   vlog_node_t refd = unwrap_decl(vlog_ref(v));
+   const int idx = find_sig_idx(ctx, refd);
+   if (idx >= 0)
+      scan_apply_ref(&ctx->sigs[idx], reason, mark_read, mark_written,
+                     add_driver, seen_once);
+   else {
+      for (uint32_t i = 0; i < ctx->nsigs; i++) {
+         if (ctx->sigs[i].is_gen_local && ctx->sigs[i].orig_decl == refd)
+            scan_apply_ref(&ctx->sigs[i], reason, mark_read, mark_written,
+                           add_driver, seen_once);
+      }
+   }
+}
+
 static void scan_refs_cb(vlog_node_t v, void *arg)
 {
    ref_scan_t *rs = arg;
    const vlog_kind_t k = vlog_kind(v);
 
-   if (k == V_HIER_REF && vlog_has_ref(v)) {
-      vlog_node_t refd = unwrap_decl(vlog_ref(v));
-      const int idx = find_sig_idx(rs->ctx, refd);
-      if (idx >= 0) {
-         mark_sig_external(&rs->ctx->sigs[idx], ISIG_EJ_HIER_REF);
-         rs->ctx->sigs[idx].ext_read = true;
-         rs->ctx->sigs[idx].ext_written = true;
-      }
-      else {
-         for (uint32_t i = 0; i < rs->ctx->nsigs; i++) {
-            if (rs->ctx->sigs[i].is_gen_local
-                && rs->ctx->sigs[i].orig_decl == refd) {
-               mark_sig_external(&rs->ctx->sigs[i], ISIG_EJ_HIER_REF);
-               rs->ctx->sigs[i].ext_read = true;
-               rs->ctx->sigs[i].ext_written = true;
-            }
-         }
-      }
+   if (k == V_HIER_REF) {
+      const bool mark_read = rs->mark_ext_read || !rs->mark_ext_written;
+      const island_sig_eject_reason_t reason =
+         rs->force_reason != ISIG_EJ_NONE ? rs->force_reason : ISIG_EJ_HIER_REF;
+      scan_apply_href(rs->ctx, v, reason, mark_read, rs->mark_ext_written,
+                      rs->add_driver, rs->seen_once);
       return;
    }
 
@@ -573,23 +600,10 @@ static void scan_refs_cb(vlog_node_t v, void *arg)
       return;
 
    const int idx = find_sig_idx(rs->ctx, vlog_ref(v));
-   if (idx < 0)
-      return;
-
-   sig_meta_t *s = &(rs->ctx->sigs[idx]);
-   if (rs->force_reason != ISIG_EJ_NONE)
-      mark_sig_external(s, rs->force_reason);
-   if (rs->mark_ext_read)
-      s->ext_read = true;
-   if (rs->mark_ext_written)
-      s->ext_written = true;
-   if (rs->add_driver) {
-      if (rs->seen_once == NULL || !hset_contains(rs->seen_once, s->decl)) {
-         if (rs->seen_once != NULL)
-            hset_insert(rs->seen_once, s->decl);
-         s->driver_count++;
-      }
-   }
+   if (idx >= 0)
+      scan_apply_ref(&rs->ctx->sigs[idx], rs->force_reason,
+                     rs->mark_ext_read, rs->mark_ext_written,
+                     rs->add_driver, rs->seen_once);
 }
 
 static void scan_lvalue_refs(analyze_ctx_t *ctx, vlog_node_t lhs,
@@ -603,27 +617,14 @@ static void scan_lvalue_refs(analyze_ctx_t *ctx, vlog_node_t lhs,
    case V_REF:
       if (vlog_has_ref(lhs)) {
          const int idx = find_sig_idx(ctx, vlog_ref(lhs));
-         if (idx >= 0) {
-            sig_meta_t *s = &(ctx->sigs[idx]);
-            if (mark_ext_written)
-               s->ext_written = true;
-            if (mark_ext_read)
-               s->ext_read = true;
-            if (add_driver && (driver_once == NULL
-                               || !hset_contains(driver_once, s->decl))) {
-               if (driver_once != NULL)
-                  hset_insert(driver_once, s->decl);
-               s->driver_count++;
-            }
-         }
+         if (idx >= 0)
+            scan_apply_ref(&ctx->sigs[idx], ISIG_EJ_NONE, mark_ext_read,
+                           mark_ext_written, add_driver, driver_once);
       }
       break;
    case V_HIER_REF:
-      if (vlog_has_ref(lhs)) {
-         const int idx = find_sig_idx(ctx, vlog_ref(lhs));
-         if (idx >= 0)
-            mark_sig_external(&ctx->sigs[idx], ISIG_EJ_HIER_REF);
-      }
+      scan_apply_href(ctx, lhs, ISIG_EJ_HIER_REF, mark_ext_read,
+                      mark_ext_written, add_driver, driver_once);
       break;
    case V_BIT_SELECT:
       scan_lvalue_refs(ctx, vlog_value(lhs), mark_ext_read, mark_ext_written,

@@ -16,18 +16,22 @@
 //
 
 #include "util.h"
+#include "access.h"
 #include "common.h"
 #include "cov/cov-api.h"
 #include "hash.h"
 #include "ident.h"
 #include "lib.h"
 #include "lower.h"
+#include "mir/mir-persist.h"
 #include "mir/mir-unit.h"
 #include "object.h"
 #include "option.h"
 #include "phase.h"
 #include "rt/model.h"
 #include "svsim/svsim-auto.h"
+#include "svsim/svsim-lower.h"
+#include "svsim/svsim-plan.h"
 #include "thread.h"
 #include "tree.h"
 #include "vlog/vlog-island.h"
@@ -312,7 +316,7 @@ static void reheat_retained_arena_free(void *arg)
 static void reheat_par_run(reheat_par_state_t *st, unsigned id)
 {
    if (id > 0)
-      make_new_arena();
+      make_scratch_arena();
 
    for (;;) {
       const unsigned wi = atomic_fetch_add(&st->next_a, 1);
@@ -398,10 +402,47 @@ static void *reheat_worker_entry(void *arg)
    return NULL;
 }
 
+static bool elab_skip_lower = false;
+static bool elab_lower_deferred = false;
+
+void reheat_set_skip_elab_lower(bool skip)
+{
+   elab_skip_lower = skip;
+   if (!skip)
+      return;
+   elab_lower_deferred = false;
+}
+
+bool reheat_skip_elab_lower(void)
+{
+   return elab_skip_lower;
+}
+
+void reheat_mark_elab_deferred(bool deferred)
+{
+   elab_lower_deferred = deferred;
+}
+
+bool reheat_take_elab_deferred(void)
+{
+   const bool was = elab_lower_deferred;
+   elab_lower_deferred = false;
+   return was;
+}
+
+static bool reheat_force_serial_dumps(void)
+{
+   if (opt_get_int(OPT_DUMP_ISLANDS) || opt_get_str(OPT_LOWER_VERBOSE) != NULL)
+      return true;
+
+   const char *sv_stats = getenv("NVC_SVSIM_STATS");
+   return sv_stats != NULL && *sv_stats != '\0' && *sv_stats != '0';
+}
+
 static void reheat_lower_verilog_all(tree_t top, int ntops,
                                      const reheat_ctx_t *ctx, int threads)
 {
-   if (threads <= 1) {
+   if (threads <= 1 || reheat_force_serial_dumps()) {
       for (int i = 0; i < ntops; i++)
          reheat_lower_verilog(tree_stmt(top, i), ctx, NULL);
       return;
@@ -525,14 +566,27 @@ static void reheat_block(tree_t b, const reheat_ctx_t *parent)
    if (tree_subkind(hier) == T_VERILOG) {
       if (!hset_contains(ctx.lowered_blocks, b)) {
          vlog_node_t body = tree_vlog(tree_ref(hier));
+         const bool have_inst = mir_contains_unit(ctx.mir, vlog_ident(body));
+         const bool have_blk = mir_contains_unit(ctx.mir, ctx.dotted);
 
-         if (!hset_contains(ctx.instances, body)) {
+         if (!have_inst && !hset_contains(ctx.instances, body)) {
             reheat_lower_vlog_instance(&ctx, body, parent->cloned, b,
                                        ctx.dotted);
             hset_insert(ctx.instances, body);
          }
+         else if (have_inst && ctx.cover != NULL
+                  && cover_enabled(ctx.cover, COVER_MASK_STMT
+                                   | COVER_MASK_BRANCH
+                                   | COVER_MASK_TOGGLE)
+                  && !hset_contains(ctx.instances, body)) {
+            vlog_cover_bind(body, ctx.cover,
+                            reheat_cover_scope(ctx.cover, ctx.dotted));
+            hset_insert(ctx.instances, body);
+         }
 
-         vlog_lower_block(ctx.mir, parent->cloned, b);
+         if (!have_blk)
+            vlog_lower_block(ctx.mir, parent->cloned, b);
+         hset_insert(ctx.lowered_blocks, b);
       }
 
       if (reheat_is_vhdl_shim(b)) {
@@ -595,7 +649,7 @@ bool reheat_sv_auto(tree_t top, bool keep)
    // The island analysis makes copies of generate statements: they are
    // not needed once the engines are chosen
    object_arena_t *saved_arena = detach_global_arena();
-   make_new_arena();
+   make_scratch_arena();
 
    bool any;
    if (reheat_is_config(top))
@@ -611,14 +665,80 @@ bool reheat_sv_auto(tree_t top, bool keep)
    return any;
 }
 
-// --sv-engine=auto: guesses the engines for the elaboration of TOPS
-void reheat_sv_auto_guess(object_t **tops, int ntops)
+void reheat_lower_at_elab(tree_t top, unit_registry_t *ur, mir_context_t *mc,
+                          cover_data_t *cover, rt_model_t *m)
 {
-   if (opt_get_int(OPT_SV_ENGINE) != SV_ENGINE_AUTO
-       || opt_get_int(OPT_RTL_ISLANDS) != RTL_ISLANDS_HIER)
-      return;
+   assert(tree_kind(top) == T_ELAB);
 
-   svsim_auto_speculate(tops, ntops, reheat_find_mod, lib_work());
+   vlog_set_design_precision(tree_ival(top));
+
+   // Always lower canonical MIR at elaboration using default --access=auto
+   // visibility, ignoring NVC_ACCESS environment overrides.
+   access_defer_env(true);
+   svsim_plan_t *saved_plan = svsim_plan_current();
+   svsim_plan_t *elab_plan = NULL;
+   if (!access_is_full(NULL)) {
+      elab_plan = svsim_plan_build(top);
+      svsim_plan_set_current(elab_plan);
+   }
+   else
+      svsim_plan_set_current(NULL);
+
+   rt_scope_t *root = create_scope(m, top, NULL);
+
+   reheat_ctx_t ctx = {
+      .model          = m,
+      .scope          = root,
+      .cover          = cover,
+      .registry       = ur,
+      .mir            = mc,
+      .instances      = hset_new(16),
+      .lowered_blocks = hset_new(16),
+      .has_config     = reheat_is_config(top),
+   };
+
+   const int ntops = tree_stmts(top);
+   object_arena_t *saved_arena = detach_global_arena();
+   make_scratch_arena();
+
+   vlog_island_lower_eager_variants(true);
+   vlog_island_lower_lazy_gen(false);
+   vlog_island_lower_reset_thread_kept_arena();
+
+   reheat_lower_verilog_all(top, ntops, &ctx, opt_get_int(OPT_LOWER_THREADS));
+
+   for (int i = 0; i < ntops; i++)
+      reheat_block(tree_stmt(top, i), &ctx);
+
+   vlog_island_lower_lazy_gen(false);
+   vlog_island_lower_eager_variants(false);
+
+   object_arena_t *lower_arena = detach_global_arena();
+   if (lower_arena != NULL) {
+      if (vlog_island_lower_keep_arena()
+          || vlog_island_lower_thread_kept_arena())
+         mir_context_on_free(mc, reheat_retained_arena_free, lower_arena);
+      else
+         object_arena_discard(lower_arena);
+   }
+   if (saved_arena != NULL)
+      attach_global_arena(saved_arena);
+
+   const svsim_plan_kernel_rec_t *recs = NULL;
+   const unsigned nrecs = elab_plan != NULL
+      ? svsim_plan_export_kernels(elab_plan, &recs) : 0;
+
+   mir_persist_fp_t fp;
+   uint8_t fp_digest[32];
+   mir_persist_fp_collect(&fp, fp_digest, top, cover, true);
+   mir_persist_attach_elab_meta(mc, recs, nrecs, &fp, fp_digest);
+
+   svsim_plan_set_current(saved_plan);
+   svsim_plan_free(elab_plan);
+   access_defer_env(false);
+
+   hset_free(ctx.instances);
+   hset_free(ctx.lowered_blocks);
 }
 
 void reheat(tree_t top, unit_registry_t *ur, mir_context_t *mc,
@@ -633,19 +753,31 @@ void reheat(tree_t top, unit_registry_t *ur, mir_context_t *mc,
    rt_scope_t *root = create_scope(m, top, NULL);
 
    reheat_ctx_t ctx = {
-      .model     = m,
-      .scope     = root,
-      .cover     = cover,
-      .registry  = ur,
-      .mir       = mc,
-      .instances = hset_new(16),
+      .model          = m,
+      .scope          = root,
+      .cover          = cover,
+      .registry       = ur,
+      .mir            = mc,
+      .instances      = hset_new(16),
       .lowered_blocks = hset_new(16),
-      .has_config = reheat_is_config(top),
+      .has_config     = reheat_is_config(top),
    };
 
    const int ntops = tree_stmts(top);
+
+   if (mir_persist_try_load(lib_work(), top, mc, cover)) {
+      mir_replay_svsim_plan(mc, svsim_plan_current());
+
+      for (int i = 0; i < ntops; i++)
+         reheat_block(tree_stmt(top, i), &ctx);
+
+      hset_free(ctx.instances);
+      hset_free(ctx.lowered_blocks);
+      return;
+   }
+
    object_arena_t *saved_arena = detach_global_arena();
-   make_new_arena();
+   make_scratch_arena();
 
    vlog_island_lower_lazy_gen(true);
    vlog_island_lower_reset_thread_kept_arena();

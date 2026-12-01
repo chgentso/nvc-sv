@@ -87,6 +87,7 @@ void vlog_island_lower_emit_funcs(vlog_island_lower_ctx_t *ctx,
                                   ident_t qual);
 void vlog_island_lower_free(vlog_island_lower_ctx_t *ctx);
 void vlog_island_lower_lazy_gen(bool allow);
+void vlog_island_lower_eager_variants(bool eager);
 bool vlog_island_lower_keep_arena(void);
 bool vlog_island_lower_thread_kept_arena(void);
 void vlog_island_lower_reset_thread_kept_arena(void);

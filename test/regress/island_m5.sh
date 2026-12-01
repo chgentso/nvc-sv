@@ -169,8 +169,8 @@ endmodule
 EOF
 
 NVC_LOWER_VERBOSE=island_shared nvc-sv -a shared_m5.sv -e --rtl-islands=hier tb_shared_m5 > shared_mir.log 2>&1
-n_comb=$(grep -c "Name       WORK\.SHARED_UNIT\.\$island_shared_comb_" shared_mir.log || true)
-n_ff=$(grep -c "Name       WORK\.SHARED_UNIT\.\$island_shared_ff_" shared_mir.log || true)
+n_comb=$(grep -cE 'Name       WORK\.SHARED_UNIT\.\$island_shared_comb_[0-9]+$' shared_mir.log || true)
+n_ff=$(grep -cE 'Name       WORK\.SHARED_UNIT\.\$island_shared_ff_[0-9]+$' shared_mir.log || true)
 test "$n_comb" -eq 1
 test "$n_ff" -eq 1
 

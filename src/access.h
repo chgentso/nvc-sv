@@ -63,6 +63,9 @@ void access_print_notes(void);
 // Reads NVC_ACCESS if no --access or --access-file was given
 void access_finalise(void);
 
+// Defer NVC_ACCESS evaluation during elaboration so -e always uses --access=auto
+void access_defer_env(bool defer);
+
 // Whether every signal is visible, and why
 bool access_is_full(const char **why);
 
@@ -75,6 +78,9 @@ access_level_t access_match_path(const char *path, const char **why);
 
 // Whether any access specification or implied set names signals by glob
 bool access_has_specs(void);
+
+// Whether any access specification other than --cover read-all is active
+bool access_has_non_cover_specs(void);
 
 // Lower case dotted form of a hierarchical name or glob (':' and '.'
 // separate levels, a leading separator is dropped)
