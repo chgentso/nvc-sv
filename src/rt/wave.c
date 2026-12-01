@@ -246,7 +246,7 @@ static inline void fst_write_binary(uint64_t val, size_t size, char *buf)
 static inline const void *wave_value(const fst_data_t *data)
 {
    if (unlikely(!data->dumper->steady))
-      return wave_value(data);
+      return signal_value(data->signal);
    return data->signal->shared.data;
 }
 
