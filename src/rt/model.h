@@ -62,6 +62,10 @@ bool model_blocking_update(rt_model_t *m);
 rt_nexus_t *model_wake_nexus(rt_model_t *m);
 bool model_in_reset(rt_model_t *m);
 int64_t model_now(rt_model_t *m, unsigned *deltas);
+void model_status_snapshot(const rt_model_t *m, uint64_t *now_fs,
+                           unsigned *delta);
+const char *model_status_reason(const rt_model_t *m, uint64_t stop_time,
+                                int exit_status, bool interrupted);
 bool model_rng_draw(uint64_t *r);
 int64_t model_next_time(rt_model_t *m);
 void model_stop(rt_model_t *m);

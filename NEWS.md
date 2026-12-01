@@ -1,3 +1,6 @@
+## Unreleased
+- Run option `--status-file=PATH` writes periodic JSON snapshots of simulation time and wall time from a background thread while running, without adding work on the simulation thread.
+
 ## nvc-sv 0.22.0
 - `--sv-engine=auto` is the default: for each part of a SystemVerilog design the elaboration chooses the fast engine (large synthesizable subtrees) or the RTL islands and keeps the choice for the run. `--sv-engine=fast` and `--sv-engine=islands` (or `NVC_SV_ENGINE`) force one of them. Waveforms, VPI/VHPI plug-ins, DPI, `force`/`release` and the debugger work with both.
 - `--access=auto` is the default: signals that no process, VPI/DPI call, waveform or debugger request needs are not kept as separate signals. `--access=full` (or `NVC_ACCESS=full`) keeps every signal observable; `--load`, `--debug-stmts` and Tcl imply it. Run-time hierarchical paths (`uvm_hdl_*`) work; an optimised-away signal gives an error that names `--access=full`.
