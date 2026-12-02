@@ -3721,4 +3721,7 @@ svsim_sva_fast1 shell
 svsim_sva_fast2 shell
 svsim_sva_fast3 shell
 vhdl_island_psl_block1 normal,psl,2008,$NVC_RTL_ISLANDS=hier
+vhdl_island_psl_fast1 shell
+vhdl_island_psl_fast2 shell
+vhdl_island_psl_fast3 shell
 psl_sere_single1 normal,psl,2008
