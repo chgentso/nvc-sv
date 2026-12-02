@@ -5307,6 +5307,34 @@ static void sv_island_add_domain_report_read(jit_func_t *func,
    args[0].integer = 0;
 }
 
+static void sv_island_set_comb_reports(jit_func_t *func, jit_anchor_t *caller,
+                                       jit_scalar_t *args, tlab_t *tlab)
+{
+   x_sv_island_set_comb_reports(args[0].pointer, (uint32_t)args[1].integer,
+                                (uint32_t)args[2].integer,
+                                (uint32_t)args[3].integer,
+                                (uint32_t)args[4].integer);
+   args[0].integer = 0;
+}
+
+static void sv_island_add_comb_report(jit_func_t *func, jit_anchor_t *caller,
+                                      jit_scalar_t *args, tlab_t *tlab)
+{
+   x_sv_island_add_comb_report(args[0].pointer, (uint32_t)args[1].integer,
+                               (uint32_t)args[2].integer,
+                               (uint32_t)args[3].integer);
+   args[0].integer = 0;
+}
+
+static void sv_island_add_comb_report_read(jit_func_t *func,
+                                           jit_anchor_t *caller,
+                                           jit_scalar_t *args, tlab_t *tlab)
+{
+   x_sv_island_add_comb_report_read(args[0].pointer, (uint32_t)args[1].integer,
+                                    (uint32_t)args[2].integer);
+   args[0].integer = 0;
+}
+
 static void sv_island_set_ccones(jit_func_t *func, jit_anchor_t *caller,
                                  jit_scalar_t *args, tlab_t *tlab)
 {
@@ -7247,6 +7275,8 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       island_add_dom_i = NULL, island_add_dom_w_i = NULL,
       island_set_dom_rep_i = NULL, island_add_dom_rep_i = NULL,
       island_add_dom_rep_r_i = NULL,
+      island_set_comb_rep_i = NULL, island_add_comb_rep_i = NULL,
+      island_add_comb_rep_r_i = NULL,
       island_set_ccones_i = NULL, island_add_shcopy_i = NULL,
       island_add_ccone_i = NULL, island_ccone_dflag_i = NULL,
       island_ccone_deval_i = NULL, island_ccone_dsig_i = NULL,
@@ -7279,6 +7309,9 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
          island_set_dom_rep_i = ident_new("__sv_island_set_domain_reports");
          island_add_dom_rep_i = ident_new("__sv_island_add_domain_report");
          island_add_dom_rep_r_i = ident_new("__sv_island_add_domain_report_read");
+         island_set_comb_rep_i = ident_new("__sv_island_set_comb_reports");
+         island_add_comb_rep_i = ident_new("__sv_island_add_comb_report");
+         island_add_comb_rep_r_i = ident_new("__sv_island_add_comb_report_read");
          island_set_ccones_i  = ident_new("__sv_island_set_ccones");
          island_add_shcopy_i  = ident_new("__sv_island_add_shadow_copy");
          island_add_ccone_i   = ident_new("__sv_island_add_ccone");
@@ -7397,6 +7430,12 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       return sv_island_add_domain_report;
    else if (name == island_add_dom_rep_r_i)
       return sv_island_add_domain_report_read;
+   else if (name == island_set_comb_rep_i)
+      return sv_island_set_comb_reports;
+   else if (name == island_add_comb_rep_i)
+      return sv_island_add_comb_report;
+   else if (name == island_add_comb_rep_r_i)
+      return sv_island_add_comb_report_read;
    else if (name == island_set_ccones_i)
       return sv_island_set_ccones;
    else if (name == island_add_shcopy_i)

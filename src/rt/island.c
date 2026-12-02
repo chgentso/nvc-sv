@@ -393,6 +393,7 @@ struct _rt_island_mgr {
    A(rt_island_domain_t *) ff_sample_q;
    A(rt_island_domain_t *) ff_commit_q;
    A(rt_island_domain_t *) report_hit_q;
+   A(rt_island_t *)        comb_report_q;
    A(rt_ccone_clk_group_t *) ccone_clk_groups;
    A(rt_ccone_clk_group_t *) ccone_pending_q;
    A(rt_island_t *)          dirty_shadow_in_q;
@@ -2329,6 +2330,9 @@ void rt_island_mgr_free(rt_island_mgr_t *mgr)
             free(isl->domains[d].reports[r].read_sigs);
          free(isl->domains[d].reports);
       }
+      for (uint32_t r = 0; r < isl->n_comb_reports; r++)
+         free(isl->comb_reports[r].read_sigs);
+      free(isl->comb_reports);
       island_afree(mgr, isl->domains);
       for (uint32_t f = 0; f < isl->n_forces; f++)
          free(isl->forces[f].mask);
@@ -2402,6 +2406,7 @@ void rt_island_mgr_free(rt_island_mgr_t *mgr)
    ACLEAR(mgr->ff_sample_q);
    ACLEAR(mgr->ff_commit_q);
    ACLEAR(mgr->report_hit_q);
+   ACLEAR(mgr->comb_report_q);
    ACLEAR(mgr->clusters);
    ACLEAR(mgr->dirty_clusters);
    ACLEAR(mgr->super_domains);
@@ -2769,6 +2774,52 @@ void rt_island_add_domain_report_read(void *handle, uint32_t dom_idx,
    assert(rep_idx < dom->n_reports);
 
    rt_island_report_t *rep = &(dom->reports[rep_idx]);
+   assert(rep->n_read_sigs < rep->cap_read_sigs);
+   rep->read_sigs[rep->n_read_sigs++] = sig_idx;
+}
+
+void rt_island_set_comb_reports(void *handle, uint32_t hit_off,
+                                uint32_t ran_off, uint32_t n_words,
+                                uint32_t n_reports)
+{
+   rt_island_t *isl = handle;
+   assert(hit_off + n_words * 8u <= isl->state_bytes);
+   assert(ran_off + n_words * 8u <= isl->state_bytes);
+
+   isl->comb_report_hit_off = hit_off;
+   isl->comb_report_ran_off = ran_off;
+   isl->n_comb_report_hit_words = n_words;
+   isl->n_comb_reports = n_reports;
+   if (n_reports > 0)
+      isl->comb_reports = xcalloc_array(n_reports, sizeof(rt_island_report_t));
+}
+
+void rt_island_add_comb_report(void *handle, uint32_t rep_idx,
+                               uint32_t proc_id, uint32_t n_reads)
+{
+   rt_island_t *isl = handle;
+   assert(isl->inst_ctx != NULL);
+   assert(rep_idx < isl->n_comb_reports);
+
+   rt_island_report_t *rep = &(isl->comb_reports[rep_idx]);
+   rep->proc_id = proc_id;
+   rep->cap_read_sigs = n_reads;
+   rep->n_read_sigs = 0;
+   if (n_reads > 0)
+      rep->read_sigs = xmalloc_array(n_reads, sizeof(uint32_t));
+
+   rt_engine_claim_proc(isl->model, isl->inst_ctx, proc_id);
+   rt_engine_mark_comb_report(isl->model, isl->inst_ctx, proc_id);
+}
+
+void rt_island_add_comb_report_read(void *handle, uint32_t rep_idx,
+                                    uint32_t sig_idx)
+{
+   rt_island_t *isl = handle;
+   assert(sig_idx < isl->nsigs);
+   assert(rep_idx < isl->n_comb_reports);
+
+   rt_island_report_t *rep = &(isl->comb_reports[rep_idx]);
    assert(rep->n_read_sigs < rep->cap_read_sigs);
    rep->read_sigs[rep->n_read_sigs++] = sig_idx;
 }
@@ -10540,6 +10591,7 @@ void rt_island_reset_all(rt_island_mgr_t *mgr)
    mgr->ff_sample_q.count = 0;
    mgr->ff_commit_q.count = 0;
    mgr->report_hit_q.count = 0;
+   mgr->comb_report_q.count = 0;
    mgr->dirty_clusters.count = 0;
    mgr->super_sample_q.count = 0;
    mgr->super_commit_q.count = 0;
@@ -10636,6 +10688,14 @@ void rt_island_reset_all(rt_island_mgr_t *mgr)
          if (dom->n_report_hit_words > 0 && isl->next_state != NULL)
             memset(isl->next_state + dom->report_hit_off, 0,
                    dom->n_report_hit_words * 8u);
+      }
+
+      isl->in_comb_report_q = false;
+      if (isl->n_comb_report_hit_words > 0 && isl->state != NULL) {
+         memset(isl->state + isl->comb_report_hit_off, 0,
+                isl->n_comb_report_hit_words * 8u);
+         memset(isl->state + isl->comb_report_ran_off, 0,
+                isl->n_comb_report_hit_words * 8u);
       }
 
       isl->dirty = false;
@@ -11443,6 +11503,48 @@ static bool island_call_comb_act(jit_t *jit, rt_model_t *m, rt_island_t *isl,
    return ok;
 }
 
+static void island_check_comb_reports(rt_island_t *isl)
+{
+   if (isl->n_comb_reports == 0 || isl->n_comb_report_hit_words == 0)
+      return;
+
+   rt_island_mgr_t *mgr = isl->mgr;
+   uint64_t *hwords = (uint64_t *)(isl->state + isl->comb_report_hit_off);
+   uint64_t *rwords = (uint64_t *)(isl->state + isl->comb_report_ran_off);
+
+   if (unlikely(mgr->checker_verify)) {
+      for (uint32_t w = 0; w < isl->n_comb_report_hit_words; w++) {
+         uint64_t rmask = rwords[w];
+         if (rmask == 0)
+            continue;
+         const uint64_t hmask = hwords[w];
+         rwords[w] = 0;
+         while (rmask != 0) {
+            const unsigned bit = __builtin_ctzll(rmask);
+            rmask &= rmask - 1u;
+            const uint32_t r = w * 64u + bit;
+            if (r < isl->n_comb_reports)
+               rt_checker_verify_engine_hit(mgr->model, isl->inst_ctx,
+                                            isl->comb_reports[r].proc_id,
+                                            !!(hmask & (UINT64_C(1) << bit)));
+         }
+      }
+      memset(hwords, 0, isl->n_comb_report_hit_words * 8u);
+      return;
+   }
+
+   bool any_hit = false;
+   for (uint32_t w = 0; w < isl->n_comb_report_hit_words; w++) {
+      rwords[w] = 0;
+      if (hwords[w] != 0)
+         any_hit = true;
+   }
+   if (any_hit && !isl->in_comb_report_q) {
+      isl->in_comb_report_q = true;
+      APUSH(mgr->comb_report_q, isl);
+   }
+}
+
 static inline bool island_call_comb(jit_t *jit, rt_model_t *m, rt_island_t *isl,
                                     tlab_t *tlab)
 {
@@ -11455,6 +11557,8 @@ static inline bool island_call_comb(jit_t *jit, rt_model_t *m, rt_island_t *isl,
       ok = island_call_comb_raw(jit, m, isl, tlab);
    if (ok && unlikely(isl->has_ccone_dis_internal))
       island_ccone_check_dis_sigs(isl);
+   if (ok && unlikely(isl->n_comb_reports > 0))
+      island_check_comb_reports(isl);
    return ok;
 }
 
@@ -12190,7 +12294,7 @@ static bool island_eval_dirty_clusters(jit_t *jit, rt_model_t *m,
             bool cl_safe = true;
             for (uint32_t k = cl->min_dirty_pos; k < cl->n_islands; k++) {
                rt_island_t *isl = cl->islands[k];
-               if (isl->has_ccone_dis_expr
+               if (isl->has_ccone_dis_expr || isl->n_comb_reports > 0
                    || (isl->eval_handle != JIT_HANDLE_INVALID
                        && !jit_prepare_call(jit, isl->eval_handle,
                                             isl->dirty ? 1u : 0u)))
@@ -12538,6 +12642,7 @@ static bool rt_island_eval_dirty_inner(jit_t *jit, rt_model_t *m,
                   rt_island_t *isl = mgr->mt_isl_wave_q.items[i];
                   assert(isl->cluster == NULL && isl->n_direct_comb_outs == 0);
                   const bool safe = !isl->has_ccone_dis_expr
+                     && isl->n_comb_reports == 0
                      && ((isl->eval_handle == JIT_HANDLE_INVALID)
                          || jit_prepare_call(jit, isl->eval_handle, 1u));
                   isl->mt_eval_on_main = !safe;
@@ -13788,7 +13893,8 @@ static bool rt_island_eval_ff_inner(jit_t *jit, rt_model_t *m,
 
 bool rt_island_has_report_hits(const rt_island_mgr_t *mgr)
 {
-   return mgr != NULL && mgr->report_hit_q.count > 0;
+   return mgr != NULL
+      && (mgr->report_hit_q.count > 0 || mgr->comb_report_q.count > 0);
 }
 
 static int island_wake_cmp(const void *a, const void *b)
@@ -13810,7 +13916,8 @@ typedef struct {
 
 void rt_island_flush_reports(rt_model_t *m, rt_island_mgr_t *mgr)
 {
-   if (mgr == NULL || mgr->report_hit_q.count == 0)
+   if (mgr == NULL
+       || (mgr->report_hit_q.count == 0 && mgr->comb_report_q.count == 0))
       return;
 
    const bool can_claim = rt_engine_can_claim(m);
@@ -13896,6 +14003,59 @@ void rt_island_flush_reports(rt_model_t *m, rt_island_mgr_t *mgr)
       }
    }
    mgr->report_hit_q.count = 0;
+
+   for (unsigned i = 0; i < mgr->comb_report_q.count; i++) {
+      rt_island_t *isl = mgr->comb_report_q.items[i];
+      isl->in_comb_report_q = false;
+
+      if (isl->n_comb_report_hit_words == 0 || isl->state == NULL)
+         continue;
+
+      uint64_t *words = (uint64_t *)(isl->state + isl->comb_report_hit_off);
+      if (!can_claim) {
+         memset(words, 0, isl->n_comb_report_hit_words * 8u);
+         continue;
+      }
+
+      for (uint32_t w = 0; w < isl->n_comb_report_hit_words; w++) {
+         uint64_t mask = words[w];
+         words[w] = 0;
+         while (mask != 0) {
+            const unsigned bit = __builtin_ctzll(mask);
+            mask &= mask - 1u;
+            const uint32_t r = w * 64u + bit;
+            if (r >= isl->n_comb_reports)
+               continue;
+
+            const rt_island_report_t *rep = &(isl->comb_reports[r]);
+            for (uint32_t j = 0; j < rep->n_read_sigs; j++) {
+               const uint32_t sidx = rep->read_sigs[j];
+               if (sidx >= isl->nsigs)
+                  continue;
+               rt_island_sig_t *s = &(isl->sigs[sidx]);
+               if (s->sig != NULL)
+                  rt_island_sync_to_signal(m, s->sig);
+            }
+
+            rt_proc_t *buf[8];
+            const uint32_t n = rt_engine_get_procs(m, isl->inst_ctx,
+                                                   rep->proc_id, buf,
+                                                   ARRAY_LEN(buf));
+            if (likely(n <= ARRAY_LEN(buf))) {
+               for (uint32_t k = 0; k < n; k++)
+                  APUSH(wakes, buf[k]);
+            }
+            else {
+               rt_proc_t **dyn LOCAL = xmalloc_array(n, sizeof(rt_proc_t *));
+               const uint32_t n2 = rt_engine_get_procs(m, isl->inst_ctx,
+                                                       rep->proc_id, dyn, n);
+               for (uint32_t k = 0; k < n2; k++)
+                  APUSH(wakes, dyn[k]);
+            }
+         }
+      }
+   }
+   mgr->comb_report_q.count = 0;
 
    if (wakes.count > 0) {
       if (wakes.count > 1)

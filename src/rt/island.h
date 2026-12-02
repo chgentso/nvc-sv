@@ -499,6 +499,12 @@ typedef struct _rt_island {
    bool                   has_ccone_dis_expr;     // Any multi-sig/bit dis_eval
    bool                   has_ccone_dis_internal; // Written by comb/FF inside isl
    bool                   has_ext_sampled;        // Any parent-scope $sampled.*
+   uint32_t               comb_report_hit_off;
+   uint32_t               comb_report_ran_off;
+   uint32_t               n_comb_report_hit_words;
+   uint32_t               n_comb_reports;
+   rt_island_report_t    *comb_reports;
+   bool                   in_comb_report_q;
 } rt_island_t;
 
 // Flags of rt_island_set_reset_comb
@@ -712,6 +718,13 @@ void rt_island_add_domain_report(void *handle, uint32_t dom_idx,
                                  uint32_t n_reads);
 void rt_island_add_domain_report_read(void *handle, uint32_t dom_idx,
                                       uint32_t rep_idx, uint32_t sig_idx);
+void rt_island_set_comb_reports(void *handle, uint32_t hit_off,
+                                uint32_t ran_off, uint32_t n_words,
+                                uint32_t n_reports);
+void rt_island_add_comb_report(void *handle, uint32_t rep_idx,
+                               uint32_t proc_id, uint32_t n_reads);
+void rt_island_add_comb_report_read(void *handle, uint32_t rep_idx,
+                                    uint32_t sig_idx);
 void rt_island_set_ccones(void *handle, uint32_t shadow_bytes,
                           uint32_t n_shadow_copies, uint32_t n_ccones);
 void rt_island_add_shadow_copy(void *handle, uint32_t copy_idx,
@@ -771,6 +784,8 @@ void rt_island_mem_unrelease(rt_model_t *m, rt_signal_t *sig);
 bool rt_checker_verify_enabled(rt_model_t *m);
 bool rt_engine_can_claim(rt_model_t *m);
 void rt_engine_claim_proc(rt_model_t *m, void *scope_ctx, uint32_t proc_id);
+void rt_engine_mark_comb_report(rt_model_t *m, void *scope_ctx,
+                                uint32_t proc_id);
 void rt_engine_claim_dead_proc(rt_model_t *m, void *scope_ctx, uint32_t proc_id);
 rt_proc_t *rt_engine_get_proc(rt_model_t *m, void *scope_ctx, uint32_t proc_id);
 uint32_t rt_engine_get_procs(rt_model_t *m, void *scope_ctx, uint32_t proc_id,

@@ -191,6 +191,13 @@ void x_sv_island_add_domain_report(void *handle, uint32_t dom_idx,
                                    uint32_t n_reads);
 void x_sv_island_add_domain_report_read(void *handle, uint32_t dom_idx,
                                         uint32_t rep_idx, uint32_t sig_idx);
+void x_sv_island_set_comb_reports(void *handle, uint32_t hit_off,
+                                  uint32_t ran_off, uint32_t n_words,
+                                  uint32_t n_reports);
+void x_sv_island_add_comb_report(void *handle, uint32_t rep_idx,
+                                 uint32_t proc_id, uint32_t n_reads);
+void x_sv_island_add_comb_report_read(void *handle, uint32_t rep_idx,
+                                      uint32_t sig_idx);
 void x_sv_island_set_ccones(void *handle, uint32_t shadow_bytes,
                             uint32_t n_shadow_copies, uint32_t n_ccones);
 void x_sv_island_add_shadow_copy(void *handle, uint32_t copy_idx,

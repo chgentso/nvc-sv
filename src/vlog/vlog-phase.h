@@ -66,12 +66,14 @@ typedef enum {
 void vlog_lower_island_comb_fn(mir_context_t *mc, vlog_node_t body,
                                ident_t qual, ident_t sym,
                                const struct _vlog_island *isl,
-                               const bool *fused_proc, bool is_shared,
-                               vlog_island_spec_t spec);
+                               const bool *fused_proc, const bool *report_proc,
+                               bool is_shared, vlog_island_spec_t spec);
 mir_unit_t *vlog_lower_island_comb_unit(mir_context_t *mc, vlog_node_t body,
                                         ident_t qual, ident_t sym,
                                         const struct _vlog_island *isl,
-                                        const bool *fused_proc, bool is_shared,
+                                        const bool *fused_proc,
+                                        const bool *report_proc,
+                                        bool is_shared,
                                         vlog_island_spec_t spec);
 mir_unit_t *vlog_lower_island_ff_unit(mir_context_t *mc, vlog_node_t body,
                                       ident_t qual, ident_t sym,
@@ -83,7 +85,8 @@ mir_unit_t *vlog_lower_island_ff_unit(mir_context_t *mc, vlog_node_t body,
 void vlog_lower_island_reset_comb_fn(mir_context_t *mc, vlog_node_t body,
                                      ident_t qual, ident_t sym,
                                      const struct _vlog_island *isl,
-                                     const bool *fused_proc, bool is_shared);
+                                     const bool *fused_proc,
+                                     const bool *report_proc, bool is_shared);
 void vlog_lower_island_ff_fn(mir_context_t *mc, vlog_node_t body,
                              ident_t qual, ident_t sym,
                              const struct _vlog_island *isl,

@@ -111,6 +111,7 @@ typedef struct {
    int                        rst_sig_idx;   // Index into sig_metas[] or -1
    bool                       rst_posedge;
    bool                       report_dead;
+   bool                       report_comb;
    int                        island_idx;
 } proc_meta_t;
 
@@ -3747,7 +3748,9 @@ static void island_layout_arm(analyze_ctx_t *ctx, vlog_island_t *isl,
    uint32_t offset = ALIGN_UP(isl->state_bytes, 8u), tmp_bytes = 0;
    for (uint32_t i = 0; i < isl->nprocs; i++) {
       island_proc_t *ip = &(isl->procs[i]);
-      if (ip->kind != IPROC_COMB)
+      const bool is_comb_rep = ip->kind == IPROC_REPORT && ip->report_comb
+         && !ip->report_dead;
+      if (ip->kind != IPROC_COMB && !is_comb_rep)
          continue;
 
       vlog_node_t ctrl = vlog_island_event_ctrl(ip->stmt);
@@ -3802,10 +3805,12 @@ static void island_layout_arm(analyze_ctx_t *ctx, vlog_island_t *isl,
    }
    for (uint32_t i = 0; i < isl->nprocs; i++) {
       island_proc_t *ip = &(isl->procs[i]);
-      if (ip->kind != IPROC_COMB)
+      const bool is_comb_rep = ip->kind == IPROC_REPORT && ip->report_comb
+         && !ip->report_dead;
+      if (ip->kind != IPROC_COMB && !is_comb_rep)
          continue;
 
-      const bool reports = vlog_stmt_unique_kind(ip->stmt) != 0;
+      const bool reports = is_comb_rep || vlog_stmt_unique_kind(ip->stmt) != 0;
       ip->reports = reports;
 
       if (ip->arm_off != 0) {
@@ -4049,8 +4054,102 @@ static void check_always_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
          pm->eligible = true;
          pm->kind = IPROC_COMB;
       }
-      else
-         pm->eject_reason = cc.reject ?: IPROC_EJ_UNSUPPORTED_STMT;
+      else {
+         const island_proc_eject_reason_t orig_reject =
+            cc.reject ?: IPROC_EJ_UNSUPPORTED_STMT;
+
+         // Combinational report / immediate-assert process (comb R-cone)
+         if (orig_reject == IPROC_EJ_SYSCALL
+             || orig_reject == IPROC_EJ_SVA_KERNEL) {
+            ACLEAR(pm->reads);
+            ACLEAR(pm->writes);
+            ACLEAR(pm->write_ranges);
+            pm->node_count = 0;
+
+            check_ctx_t rc = {
+               .ctx               = ctx,
+               .proc              = pm,
+               .locals            = hset_new(16),
+               .read_set          = hset_new(16),
+               .write_set         = hset_new(16),
+               .allow_nbassign    = false,
+               .allow_mod_bassign = false,
+               .allow_report      = true,
+            };
+
+            bool rok = true;
+            if (vlog_kind(top) == V_SEQ_BLOCK && vlog_stmts(top) > 0) {
+               const unsigned nd = vlog_decls(top);
+               for (unsigned i = 0; i < nd && rok; i++) {
+                  vlog_node_t d = vlog_decl(top, i);
+                  if (vlog_kind(d) == V_LOCAL_DECL
+                      || vlog_kind(d) == V_VAR_DECL) {
+                     if (vlog_has_type(d)
+                         && (vlog_is_dynamic_type(vlog_type(d))
+                             || vlog_is_real(d))) {
+                        rok = false;
+                        break;
+                     }
+                     hset_insert(rc.locals, d);
+                     if (vlog_has_value(d))
+                        rok = check_expr(&rc, vlog_value(d));
+                  }
+               }
+               const unsigned ns = vlog_stmts(top);
+               for (unsigned i = 0; i < ns && rok; i++) {
+                  vlog_node_t st = vlog_stmt(top, i);
+                  if (i == ns - 1 && vlog_kind(st) == V_TIMING
+                      && vlog_stmts(st) == 0)
+                     break;
+                  rok = check_stmt(&rc, st);
+               }
+            }
+            else {
+               for (unsigned i = 0; i < vlog_stmts(s) && rok; i++)
+                  rok = check_stmt(&rc, vlog_stmt(s, i));
+            }
+
+            if (rok && rc.saw_report && pm->writes.count == 0) {
+               vlog_node_t cctrl = island_comb_ctrl(s);
+               bool sens_ok = true;
+               for (unsigned i = 0; cctrl != NULL && i < vlog_params(cctrl)
+                                    && sens_ok; i++)
+                  sens_ok = island_event_in_elem(ctx, vlog_param(cctrl, i));
+               if (sens_ok) {
+                  pm->eligible = true;
+                  pm->kind = IPROC_REPORT;
+                  pm->report_comb = true;
+                  bool dead = true;
+                  if (vlog_kind(top) == V_SEQ_BLOCK && vlog_stmts(top) > 0) {
+                     const unsigned ns = vlog_stmts(top);
+                     for (unsigned i = 0; i < ns && dead; i++) {
+                        vlog_node_t st = vlog_stmt(top, i);
+                        if (i == ns - 1 && vlog_kind(st) == V_TIMING
+                            && vlog_stmts(st) == 0)
+                           break;
+                        dead = report_stmt_is_dead(st);
+                     }
+                  }
+                  else {
+                     for (unsigned i = 0; i < vlog_stmts(s) && dead; i++)
+                        dead = report_stmt_is_dead(vlog_stmt(s, i));
+                  }
+                  pm->report_dead = dead;
+               }
+               else
+                  pm->eject_reason = orig_reject;
+            }
+            else
+               pm->eject_reason = orig_reject;
+
+            hset_free(rc.locals);
+            hset_free(rc.read_set);
+            hset_free(rc.write_set);
+            ACLEAR(rc.active_funcs);
+         }
+         else
+            pm->eject_reason = orig_reject;
+      }
 
       hset_free(cc.locals);
       hset_free(cc.read_set);
@@ -4135,8 +4234,54 @@ static void check_always_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
          pm->eligible = true;
          pm->kind = IPROC_COMB;
       }
-      else
-         pm->eject_reason = cc.reject ?: IPROC_EJ_UNSUPPORTED_STMT;
+      else {
+         const island_proc_eject_reason_t orig_reject =
+            cc.reject ?: IPROC_EJ_UNSUPPORTED_STMT;
+
+         // Level-sensitive combinational report / immediate-assert process
+         if (orig_reject == IPROC_EJ_SYSCALL
+             || orig_reject == IPROC_EJ_SVA_KERNEL) {
+            ACLEAR(pm->reads);
+            ACLEAR(pm->writes);
+            ACLEAR(pm->write_ranges);
+            pm->node_count = 0;
+
+            check_ctx_t rc = {
+               .ctx               = ctx,
+               .proc              = pm,
+               .locals            = hset_new(16),
+               .read_set          = hset_new(16),
+               .write_set         = hset_new(16),
+               .allow_nbassign    = false,
+               .allow_mod_bassign = false,
+               .allow_report      = true,
+            };
+
+            bool rok = true;
+            for (unsigned i = 0; i < body_stmts.count && rok; i++)
+               rok = check_stmt(&rc, body_stmts.items[i]);
+
+            if (rok && rc.saw_report && pm->writes.count == 0
+                && sensitivity_covers_reads(ctx, ctrl, pm)) {
+               pm->eligible = true;
+               pm->kind = IPROC_REPORT;
+               pm->report_comb = true;
+               bool dead = true;
+               for (unsigned i = 0; i < body_stmts.count && dead; i++)
+                  dead = report_stmt_is_dead(body_stmts.items[i]);
+               pm->report_dead = dead;
+            }
+            else
+               pm->eject_reason = orig_reject;
+
+            hset_free(rc.locals);
+            hset_free(rc.read_set);
+            hset_free(rc.write_set);
+            ACLEAR(rc.active_funcs);
+         }
+         else
+            pm->eject_reason = orig_reject;
+      }
 
       hset_free(cc.locals);
       hset_free(cc.read_set);
@@ -5547,12 +5692,15 @@ static vlog_island_t *build_island(analyze_ctx_t *ctx, uint32_t island_id)
    for (uint32_t i = 0; i < p_indices.count; i++) {
       const proc_meta_t *pm = &(ctx->procs[p_indices.items[i]]);
       vlog_node_t ctrl = NULL;
-      if (pm->kind == IPROC_COMB && vlog_kind(pm->stmt) == V_ALWAYS) {
+      const bool is_comb_rep = pm->kind == IPROC_REPORT && pm->report_comb
+         && !pm->report_dead;
+      if ((pm->kind == IPROC_COMB || is_comb_rep)
+          && vlog_kind(pm->stmt) == V_ALWAYS) {
          ctrl = vlog_island_event_ctrl(pm->stmt);
-         // Also an always_comb block which reports unique or priority
-         // violations (island_proc_t guard_mask)
+         // Also an always_comb block which reports unique/priority violations
+         // or combinational assertions (island_proc_t guard_mask)
          if (ctrl == NULL && vlog_subkind(pm->stmt) == V_ALWAYS_COMB_DONE
-             && vlog_stmt_unique_kind(pm->stmt) != 0)
+             && (is_comb_rep || vlog_stmt_unique_kind(pm->stmt) != 0))
             ctrl = island_comb_ctrl(pm->stmt);
       }
       for (unsigned k = 0; ctrl != NULL && k < vlog_params(ctrl); k++) {
@@ -5622,6 +5770,7 @@ static vlog_island_t *build_island(analyze_ctx_t *ctx, uint32_t island_id)
       ip->from_gen = pm->from_gen;
       ip->node_count = pm->node_count;
       ip->report_dead = pm->report_dead;
+      ip->report_comb = pm->report_comb;
       ip->topo_order = -1;
       ip->topo_level = -1;
       ip->scc_id = -1;
@@ -5652,6 +5801,11 @@ static vlog_island_t *build_island(analyze_ctx_t *ctx, uint32_t island_id)
             isl->n_report++;
             if (ip->report_dead)
                isl->n_report_dead++;
+            if (ip->report_comb) {
+               isl->n_comb_report++;
+               ip->domain_id = -1;
+               break;
+            }
          }
          {
             const int lclk = g_to_l[pm->clk_sig_idx];
@@ -5713,6 +5867,20 @@ static vlog_island_t *build_island(analyze_ctx_t *ctx, uint32_t island_id)
          dom->n_report_hit_words = (n_live + 63u) / 64u;
          hit_off += dom->n_report_hit_words * 8u;
       }
+   }
+   uint32_t n_live_comb_rep = 0;
+   for (uint32_t p = 0; p < isl->nprocs; p++) {
+      if (isl->procs[p].kind == IPROC_REPORT && isl->procs[p].report_comb
+          && !isl->procs[p].report_dead)
+         n_live_comb_rep++;
+   }
+   if (n_live_comb_rep > 0) {
+      hit_off = ALIGN_UP(hit_off, 8u);
+      isl->comb_report_hit_off = hit_off;
+      isl->n_comb_report_hit_words = (n_live_comb_rep + 63u) / 64u;
+      hit_off += isl->n_comb_report_hit_words * 8u;
+      isl->comb_report_ran_off = hit_off;
+      hit_off += isl->n_comb_report_hit_words * 8u;
    }
    isl->state_bytes = hit_off;
 

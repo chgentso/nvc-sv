@@ -33,8 +33,9 @@
 // Non-overlapping 1-based engine proc_id ranges (registered via
 // vlog_island_register_engine_proc and claimed via rt_engine_claim_proc).
 // IPROC_REPORT processes use [1, isl->nprocs].
-#define ENGINE_PROC_CCONE_BASE  0x100000u
-#define ENGINE_PROC_HELPER_BASE 0x200000u
+#define ENGINE_PROC_CCONE_BASE   0x100000u
+#define ENGINE_PROC_HELPER_BASE  0x200000u
+#define ENGINE_VERIFY_BEGIN_FLAG 0x80000000u
 
 typedef enum {
    ISIG_INTERNAL = 0,
@@ -226,8 +227,10 @@ typedef struct {
    uint64_t          *rep_lo;
    uint64_t          *rep_hi;
    // Only of IPROC_REPORT: true when a constant-false guard makes every
-   // report/assertion action unreachable (predicate is constant 0)
+   // report/assertion action unreachable (predicate is constant 0), and
+   // true when the report is combinational (always_comb / always @(*)/@(sig))
    bool               report_dead;
+   bool               report_comb;
 } island_proc_t;
 
 // State word of an island_proc_t run guard
@@ -357,6 +360,10 @@ typedef struct _vlog_island {
    uint32_t         n_ff;
    uint32_t         n_report;
    uint32_t         n_report_dead;
+   uint32_t         n_comb_report;
+   uint32_t         comb_report_hit_off;
+   uint32_t         comb_report_ran_off;
+   uint32_t         n_comb_report_hit_words;
    uint32_t         n_internal_sigs;
    uint32_t         n_boundary_in;
    uint32_t         n_boundary_out;

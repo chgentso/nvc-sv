@@ -188,6 +188,7 @@ typedef struct {
    A(rt_proc_t *) extra_procs;
    bool           owned;
    bool           is_dead;
+   bool           per_step;
    uint64_t       last_time;
    int            last_iter;
    bool           engine_seen;
@@ -6080,11 +6081,15 @@ static void model_cycle_body(rt_model_t *m)
    if (unlikely(m->islands != NULL)) {
       if (!rt_island_eval_dirty(m->jit, m, m->islands, model_thread(m)->tlab))
          m->force_stop = true;
-      else if (m->reschedq.count > 0) {
-         deferq_swap(&m->next_procq, &m->reschedq);
-         deferq_run_procs(m, &m->next_procq);
-         if (unlikely(m->sva_batch.count > 0))
-            model_flush_sva_batch(m);
+      else {
+         if (unlikely(rt_island_has_report_hits(m->islands)))
+            rt_island_flush_reports(m, m->islands);
+         if (!m->force_stop && m->reschedq.count > 0) {
+            deferq_swap(&m->next_procq, &m->reschedq);
+            deferq_run_procs(m, &m->next_procq);
+            if (unlikely(m->sva_batch.count > 0))
+               model_flush_sva_batch(m);
+         }
       }
       if ((!m->force_stop || unlikely(m->checker_verify))
           && rt_island_has_ff_sample(m->islands)) {
@@ -11605,6 +11610,14 @@ void rt_engine_claim_proc(rt_model_t *m, void *scope_ctx, uint32_t proc_id)
    }
 }
 
+void rt_engine_mark_comb_report(rt_model_t *m, void *scope_ctx,
+                                uint32_t proc_id)
+{
+   rt_engine_proc_t *ep = engine_proc_find(m, scope_ctx, proc_id, true);
+   if (ep != NULL)
+      ep->per_step = true;
+}
+
 void rt_engine_claim_dead_proc(rt_model_t *m, void *scope_ctx, uint32_t proc_id)
 {
    TRACE("engine claim dead proc scope=%p id=%u", scope_ctx, proc_id);
@@ -11664,7 +11677,10 @@ static rt_engine_proc_t *checker_verify_touch(rt_model_t *m, void *scope_ctx,
    if (ep == NULL)
       return NULL;
 
-   if (ep->last_time != m->now || ep->last_iter != m->iteration) {
+   const bool boundary = ep->per_step
+      ? (ep->last_time != m->now)
+      : (ep->last_time != m->now || ep->last_iter != m->iteration);
+   if (boundary) {
       checker_verify_check_entry(ep);
       ep->last_time = m->now;
       ep->last_iter = m->iteration;
@@ -11692,7 +11708,8 @@ void rt_checker_verify_engine_hit(rt_model_t *m, void *scope_ctx,
 
    ep->engine_seen = true;
    ep->engine_hit = ep->engine_hit || hit;
-   checker_verify_check_entry(ep);
+   if (!ep->per_step)
+      checker_verify_check_entry(ep);
 }
 
 void rt_checker_verify_kernel_hit(rt_model_t *m, void *scope_ctx,
@@ -11706,7 +11723,19 @@ void rt_checker_verify_kernel_hit(rt_model_t *m, void *scope_ctx,
       return;
 
    ep->kernel_hit = true;
-   checker_verify_check_entry(ep);
+   if (!ep->per_step)
+      checker_verify_check_entry(ep);
+}
+
+static void rt_checker_verify_kernel_begin(rt_model_t *m, void *scope_ctx,
+                                           uint32_t proc_id)
+{
+   if (m == NULL || !m->checker_verify)
+      return;
+
+   rt_engine_proc_t *ep = checker_verify_touch(m, scope_ctx, proc_id);
+   if (ep != NULL && ep->per_step)
+      ep->kernel_hit = false;
 }
 
 void rt_checker_verify_step_end(rt_model_t *m)
@@ -11896,8 +11925,13 @@ void x_sv_checker_kernel_hit(void *scope_ctx, int64_t proc_id)
 {
    rt_model_t *m = get_model_or_null();
    if (unlikely(m != NULL && m->checker_verify) && scope_ctx != NULL
-       && proc_id > 0)
-      rt_checker_verify_kernel_hit(m, scope_ctx, (uint32_t)proc_id);
+       && proc_id > 0) {
+      const uint32_t u = (uint32_t)proc_id;
+      if (u & 0x80000000u)
+         rt_checker_verify_kernel_begin(m, scope_ctx, u & ~0x80000000u);
+      else
+         rt_checker_verify_kernel_hit(m, scope_ctx, u);
+   }
 }
 
 void x_sv_program_end(void)
@@ -12419,6 +12453,25 @@ void x_sv_island_add_domain_report_read(void *handle, uint32_t dom_idx,
                                         uint32_t rep_idx, uint32_t sig_idx)
 {
    rt_island_add_domain_report_read(handle, dom_idx, rep_idx, sig_idx);
+}
+
+void x_sv_island_set_comb_reports(void *handle, uint32_t hit_off,
+                                  uint32_t ran_off, uint32_t n_words,
+                                  uint32_t n_reports)
+{
+   rt_island_set_comb_reports(handle, hit_off, ran_off, n_words, n_reports);
+}
+
+void x_sv_island_add_comb_report(void *handle, uint32_t rep_idx,
+                                 uint32_t proc_id, uint32_t n_reads)
+{
+   rt_island_add_comb_report(handle, rep_idx, proc_id, n_reads);
+}
+
+void x_sv_island_add_comb_report_read(void *handle, uint32_t rep_idx,
+                                      uint32_t sig_idx)
+{
+   rt_island_add_comb_report_read(handle, rep_idx, sig_idx);
 }
 
 void x_sv_island_set_ccones(void *handle, uint32_t shadow_bytes,

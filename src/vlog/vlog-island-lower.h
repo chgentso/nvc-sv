@@ -67,6 +67,8 @@ typedef struct {
    uint32_t                n_fused_ff;
    uint32_t                n_report_live;
    uint32_t                n_report_dead;
+   uint32_t               *comb_report_procs; // [n_comb_report_live] proc indices
+   uint32_t                n_comb_report_live;
    vlog_island_ccone_m5_t *ccones;         // [isl->nccones]
    uint32_t                n_ccone_live;
    uint32_t               *shadow_a_off;   // [isl->nsigs]
