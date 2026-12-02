@@ -29386,7 +29386,6 @@ static vlog_node_t p_module_declaration(void)
    p_port_conn_flags(mod);
 
    vlog_node_t saved_module = current_module;
-   vlog_node_t saved_root = module_root;
    current_module = mod;
    module_root = mod;
 
@@ -29539,7 +29538,6 @@ static vlog_node_t p_module_declaration(void)
    shared_ticks.count = first_tick;
    shared_edges.count = first_edge;
    current_module = saved_module;
-   module_root = saved_root;
    gen_constructs = saved_constructs;
    gen_construct = saved_construct;
    default_clock = saved_clock;

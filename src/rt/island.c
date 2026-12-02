@@ -1709,6 +1709,28 @@ static void island_input_dirty(rt_island_t *isl, const rt_island_sig_t *s)
    }
 }
 
+__attribute__((noinline))
+static void island_comb_report_note_input_evt(rt_island_t *isl,
+                                              uint32_t sig_idx)
+{
+   if (isl->state == NULL)
+      return;
+   for (uint32_t r = 0; r < isl->n_comb_reports; r++) {
+      const rt_island_report_t *rep = &(isl->comb_reports[r]);
+      if (rep->guard_off == 0)
+         continue;
+      uint64_t *gw = (uint64_t *)(isl->state + rep->guard_off);
+      if (*gw != 1u)
+         continue;
+      for (uint32_t j = 0; j < rep->n_read_sigs; j++) {
+         if (rep->read_sigs[j] == sig_idx) {
+            *gw = 0u;
+            break;
+         }
+      }
+   }
+}
+
 void rt_island_input_watch_inline(rt_model_t *m, void *user, bool defer_comb)
 {
    rt_island_sig_t *s = user;
@@ -1753,6 +1775,8 @@ void rt_island_input_watch_inline(rt_model_t *m, void *user, bool defer_comb)
          island_mark_dis_check(isl);
    }
    if (s->flags & RT_ISIG_COMB_READ) {
+      if (unlikely(s->is_comb_rep_read && isl->n_comb_reports > 0))
+         island_comb_report_note_input_evt(isl, s->sig_idx);
       if (unlikely(defer_comb)) {
          if (!isl->in_defer_dirty) {
             isl->in_defer_dirty = true;
@@ -1818,8 +1842,11 @@ void rt_island_promote_deferred(rt_island_mgr_t *mgr)
             island_sync_in_desc(isl, &(isl->in_descs[s->in_idx]), isl->act_on);
          else
             island_input_dirty(isl, s);
-         if (s->flags & RT_ISIG_COMB_READ)
+         if (s->flags & RT_ISIG_COMB_READ) {
+            if (unlikely(s->is_comb_rep_read && isl->n_comb_reports > 0))
+               island_comb_report_note_input_evt(isl, s->sig_idx);
             island_mark_dirty(s->isl);
+         }
          if (unlikely(s->is_ccone_dis && isl->has_ccone_dis_expr))
             island_mark_dis_check(isl);
       }
@@ -2795,7 +2822,8 @@ void rt_island_set_comb_reports(void *handle, uint32_t hit_off,
 }
 
 void rt_island_add_comb_report(void *handle, uint32_t rep_idx,
-                               uint32_t proc_id, uint32_t n_reads)
+                               uint32_t proc_id, uint32_t n_reads,
+                               uint32_t guard_off)
 {
    rt_island_t *isl = handle;
    assert(isl->inst_ctx != NULL);
@@ -2803,6 +2831,7 @@ void rt_island_add_comb_report(void *handle, uint32_t rep_idx,
 
    rt_island_report_t *rep = &(isl->comb_reports[rep_idx]);
    rep->proc_id = proc_id;
+   rep->guard_off = guard_off;
    rep->cap_read_sigs = n_reads;
    rep->n_read_sigs = 0;
    if (n_reads > 0)
@@ -2822,6 +2851,8 @@ void rt_island_add_comb_report_read(void *handle, uint32_t rep_idx,
    rt_island_report_t *rep = &(isl->comb_reports[rep_idx]);
    assert(rep->n_read_sigs < rep->cap_read_sigs);
    rep->read_sigs[rep->n_read_sigs++] = sig_idx;
+   if (rep->guard_off != 0)
+      isl->sigs[sig_idx].is_comb_rep_read = true;
 }
 
 void rt_island_set_ccones(void *handle, uint32_t shadow_bytes,
@@ -10751,6 +10782,14 @@ void rt_island_reset_all(rt_island_mgr_t *mgr)
                   if (sig != NULL)
                      rt_island_on_observer_attached(mgr->model, sig);
                }
+            }
+         }
+         for (uint32_t r = 0; r < isl->n_comb_reports; r++) {
+            const rt_island_report_t *rep = &(isl->comb_reports[r]);
+            for (uint32_t k = 0; k < rep->n_read_sigs; k++) {
+               rt_signal_t *sig = isl->sigs[rep->read_sigs[k]].sig;
+               if (sig != NULL)
+                  rt_island_on_observer_attached(mgr->model, sig);
             }
          }
          for (uint32_t k = 0; k < isl->n_shadow_copies; k++) {

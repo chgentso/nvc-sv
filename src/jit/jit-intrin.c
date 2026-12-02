@@ -5322,7 +5322,8 @@ static void sv_island_add_comb_report(jit_func_t *func, jit_anchor_t *caller,
 {
    x_sv_island_add_comb_report(args[0].pointer, (uint32_t)args[1].integer,
                                (uint32_t)args[2].integer,
-                               (uint32_t)args[3].integer);
+                               (uint32_t)args[3].integer,
+                               (uint32_t)args[4].integer);
    args[0].integer = 0;
 }
 

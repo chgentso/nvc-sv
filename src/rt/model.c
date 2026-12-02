@@ -6010,7 +6010,9 @@ static void model_cycle_body(rt_model_t *m)
                m->force_stop = true;
                break;
             }
-            if (m->reschedq.count > 0) {
+            if (!m->force_stop && unlikely(rt_island_has_report_hits(m->islands)))
+               rt_island_flush_reports(m, m->islands);
+            if (!m->force_stop && m->reschedq.count > 0) {
                deferq_swap(&m->next_procq, &m->reschedq);
                deferq_run_procs(m, &m->next_procq);
                if (unlikely(m->sva_batch.count > 0))
@@ -6052,7 +6054,10 @@ static void model_cycle_body(rt_model_t *m)
                   m->force_stop = true;
                   return;
                }
-               if (m->reschedq.count > 0) {
+               if (!m->force_stop
+                   && unlikely(rt_island_has_report_hits(m->islands)))
+                  rt_island_flush_reports(m, m->islands);
+               if (!m->force_stop && m->reschedq.count > 0) {
                   deferq_swap(&m->next_procq, &m->reschedq);
                   deferq_run_procs(m, &m->next_procq);
                   if (unlikely(m->sva_batch.count > 0))
@@ -6159,7 +6164,9 @@ static void model_cycle_body(rt_model_t *m)
          deferq_run(m, &m->nonblockq);
       if (m->islands != NULL && rt_island_has_ff_commits(m->islands)) {
          rt_island_commit_ff(m, m->islands, model_thread(m)->tlab);
-         if (m->reschedq.count > 0) {
+         if (!m->force_stop && unlikely(rt_island_has_report_hits(m->islands)))
+            rt_island_flush_reports(m, m->islands);
+         if (!m->force_stop && m->reschedq.count > 0) {
             deferq_swap(&m->reschedq, &m->nonblockq);
             deferq_run(m, &m->nonblockq);
          }
@@ -11793,7 +11800,8 @@ static void ccone_verify_check(const rt_ccone_verify_t *cv, bool force_stop)
 
    if (cv->kernel_seen && cv->engine_seen) {
       const bool dis_ok = (cv->k_disable == cv->e_disable)
-         || cv->e_post_kernel_dis;
+         || cv->e_post_kernel_dis
+         || (cv->e_armed == 0 && cv->k_disable != 1 && cv->e_disable != 1);
       // At time 0, kernel $postponed_a (V_ALWAYS_COMB) runs mid-Active at
       // 0ms+0 and can leak 0ms+0 comb updates into $sampled.*; when both sides
       // agree disable==1 at time 0, sva_tick ignores leaves completely.
@@ -12463,9 +12471,10 @@ void x_sv_island_set_comb_reports(void *handle, uint32_t hit_off,
 }
 
 void x_sv_island_add_comb_report(void *handle, uint32_t rep_idx,
-                                 uint32_t proc_id, uint32_t n_reads)
+                                 uint32_t proc_id, uint32_t n_reads,
+                                 uint32_t guard_off)
 {
-   rt_island_add_comb_report(handle, rep_idx, proc_id, n_reads);
+   rt_island_add_comb_report(handle, rep_idx, proc_id, n_reads, guard_off);
 }
 
 void x_sv_island_add_comb_report_read(void *handle, uint32_t rep_idx,

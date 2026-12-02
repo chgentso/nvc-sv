@@ -111,6 +111,7 @@ typedef enum {
 
 typedef struct {
    uint32_t  proc_id;
+   uint32_t  guard_off;
    uint32_t *read_sigs;
    uint32_t  n_read_sigs;
    uint32_t  cap_read_sigs;
@@ -326,6 +327,7 @@ typedef struct _rt_island_sig {
    uint8_t                 mem_released;   // Kernel copy released (MEM1)
    bool                    in_defer_in;    // In defer_in_q (SV blocking deposit)
    bool                    is_ccone_dis;   // Read by a disable_in_engine C-cone
+   bool                    is_comb_rep_read; // Read by a comb R-cone
    uint64_t                last_out_a;
    uint64_t                last_out_b;
    rt_watch_t             *ext_write_watch;
@@ -722,7 +724,8 @@ void rt_island_set_comb_reports(void *handle, uint32_t hit_off,
                                 uint32_t ran_off, uint32_t n_words,
                                 uint32_t n_reports);
 void rt_island_add_comb_report(void *handle, uint32_t rep_idx,
-                               uint32_t proc_id, uint32_t n_reads);
+                               uint32_t proc_id, uint32_t n_reads,
+                               uint32_t guard_off);
 void rt_island_add_comb_report_read(void *handle, uint32_t rep_idx,
                                     uint32_t sig_idx);
 void rt_island_set_ccones(void *handle, uint32_t shadow_bytes,

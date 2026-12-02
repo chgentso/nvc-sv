@@ -189,6 +189,7 @@ typedef struct {
    const vlog_island_t *island;          // Island of a comb function
    const vlog_island_t *island_plan;     // Also in the reset function
    const bool    *island_fused;
+   const bool    *island_report;
    vlog_node_t    island_proc_orig;      // Persistent orig_stmt of island proc
    int            island_cur_proc;       // Process lowered, -1 if none
    mir_value_t   *island_run_vals;       // Guard values to keep after run
@@ -44911,11 +44912,12 @@ static void vlog_island_arm_after_store(vlog_gen_t *g, uint32_t a_off,
    mir_type_t t_vec64 = mir_vec2_type(mu, 64, false);
    const vlog_island_t *isl = g->island;
 
-   for (uint32_t c = 0; c < isl->ntopo; c++) {
-      const uint32_t pidx = isl->topo_order[c];
+   for (uint32_t pidx = 0; pidx < isl->nprocs; pidx++) {
       const island_proc_t *ip = &(isl->procs[pidx]);
-      if (ip->arm_off == 0 || !g->island_fused[pidx]
-          || (int)pidx == g->island_cur_proc)
+      const bool active = g->island_fused[pidx]
+         || (g->island_report != NULL && g->island_report[pidx]
+             && ip->report_comb && !ip->report_dead);
+      if (ip->arm_off == 0 || !active || (int)pidx == g->island_cur_proc)
          continue;
 
       vlog_node_t ctrl = vlog_island_event_ctrl(ip->stmt);
@@ -45048,20 +45050,57 @@ static void vlog_island_arm_after_store(vlog_gen_t *g, uint32_t a_off,
    // bits an always_comb block reporting unique or priority violations
    // reads is an event for it, even when a later update of the time step
    // restores the old value (island_proc_t guard_mask)
-   for (uint32_t c = 0; c < isl->ntopo; c++) {
-      const uint32_t pidx = isl->topo_order[c];
+   for (uint32_t pidx = 0; pidx < isl->nprocs; pidx++) {
       const island_proc_t *ip = &(isl->procs[pidx]);
-      if (ip->guard_off == 0 || ip->guard_mask == NULL
-          || !g->island_fused[pidx] || (int)pidx == g->island_cur_proc)
+      const bool active = g->island_fused[pidx]
+         || (g->island_report != NULL && g->island_report[pidx]
+             && ip->report_comb && !ip->report_dead);
+      if (ip->guard_off == 0 || ip->guard_mask == NULL || !ip->reports
+          || !active || (int)pidx == g->island_cur_proc)
          continue;
 
       for (uint32_t k = 0; k < ip->n_guard; k++) {
-         const island_sig_t *s = &(isl->sigs[ip->guard_sig[k]]);
-         const uint64_t mask = ip->guard_mask[k];
-         if (mask == 0 || s->a_off != a_off)
+         const uint32_t sidx = ip->guard_sig[k];
+         const island_sig_t *s = &(isl->sigs[sidx]);
+         if (!s->arm_evt || s->nelems != 1 || s->a_off != a_off)
             continue;
 
-         assert(s->arm_evt && s->nelems == 1 && s->width <= 64);
+         uint64_t mask = 0;
+         const bool is_narrow = (s->width <= 64);
+         if (is_narrow) {
+            for (uint32_t j = k; j < ip->n_guard; j++) {
+               if (ip->guard_sig[j] == sidx)
+                  mask |= ip->guard_mask[j];
+            }
+            if (mask == 0)
+               continue;
+         }
+
+         uint64_t *wmask LOCAL = NULL;
+         if (!is_narrow) {
+            if (!ip->rep_ok)
+               continue;
+            wmask = xcalloc_array(s->nwords, sizeof(uint64_t));
+            bool any_w = false;
+            for (uint32_t q = 0; q < ip->n_rep; q++) {
+               if (ip->rep_sig[q] != sidx || ip->rep_hi[q] >= s->width)
+                  continue;
+               const uint64_t lsb_lo = s->width - 1u - ip->rep_hi[q];
+               const uint64_t lsb_hi = s->width - 1u - ip->rep_lo[q];
+               for (uint32_t w = (uint32_t)(lsb_lo / 64u);
+                    w <= (uint32_t)(lsb_hi / 64u) && w < s->nwords; w++) {
+                  const uint64_t wlo = w == lsb_lo / 64u ? (lsb_lo & 63u) : 0u;
+                  const uint64_t whi = w == lsb_hi / 64u ? (lsb_hi & 63u) : 63u;
+                  const uint64_t cnt = whi - wlo + 1u;
+                  const uint64_t bits = cnt == 64u
+                     ? ~UINT64_C(0) : (((UINT64_C(1) << cnt) - 1u) << wlo);
+                  wmask[w] |= bits;
+                  any_w = true;
+               }
+            }
+            if (!any_w)
+               continue;
+         }
 
          mir_value_t word = mir_build_cast(
             mu, t_offset,
@@ -45079,19 +45118,43 @@ static void vlog_island_arm_after_store(vlog_gen_t *g, uint32_t a_off,
          mir_build_cond(mu, check, check_bb, cont_bb);
 
          mir_set_cursor(mu, check_bb, MIR_APPEND);
-         mir_type_t t_bits = mir_vec2_type(mu, s->width, false);
          mir_value_t neq = mir_const(mu, mir_bool_type(mu), 0);
          const unsigned nplanes = s->two_state ? 1 : 2;
          const uint32_t plane_off[2] = { s->a_off, s->b_off };
-         for (unsigned pl = 0; pl < nplanes; pl++) {
-            mir_value_t cur = vlog_island_arm_plane(g, t_bits, plane_off[pl]);
-            mir_value_t next =
-               vlog_island_arm_plane(g, t_bits, plane_off[pl] + stride);
-            mir_value_t diff = mir_build_binary(
-               mu, MIR_VEC_BIT_AND, t_bits,
-               mir_build_binary(mu, MIR_VEC_BIT_XOR, t_bits, cur, next),
-               mir_const_vec(mu, t_bits, mask, 0));
-            neq = mir_build_or(mu, neq, mir_build_test(mu, diff));
+         if (!is_narrow) {
+            for (unsigned pl = 0; pl < nplanes; pl++) {
+               for (uint32_t w = 0; w < s->nwords; w++) {
+                  if (wmask[w] == 0)
+                     continue;
+                  const uint32_t off = plane_off[pl] + w * 8u;
+                  mir_value_t cur = mir_build_island_load(
+                     mu, t_vec64, g->island_state, mir_const(mu, t_offset, off),
+                     mir_const(mu, t_offset, -1), mir_const(mu, t_offset, 0));
+                  mir_value_t next = mir_build_island_load(
+                     mu, t_vec64, g->island_state,
+                     mir_const(mu, t_offset, off + stride),
+                     mir_const(mu, t_offset, -1), mir_const(mu, t_offset, 0));
+                  mir_value_t diff = mir_build_binary(
+                     mu, MIR_VEC_BIT_AND, t_vec64,
+                     mir_build_binary(mu, MIR_VEC_BIT_XOR, t_vec64, cur, next),
+                     mir_const_vec(mu, t_vec64, wmask[w], 0));
+                  neq = mir_build_or(mu, neq, mir_build_test(mu, diff));
+               }
+            }
+         }
+         else {
+            mir_type_t t_bits = mir_vec2_type(mu, s->width, false);
+            for (unsigned pl = 0; pl < nplanes; pl++) {
+               mir_value_t cur = vlog_island_arm_plane(g, t_bits,
+                                                       plane_off[pl]);
+               mir_value_t next =
+                  vlog_island_arm_plane(g, t_bits, plane_off[pl] + stride);
+               mir_value_t diff = mir_build_binary(
+                  mu, MIR_VEC_BIT_AND, t_bits,
+                  mir_build_binary(mu, MIR_VEC_BIT_XOR, t_bits, cur, next),
+                  mir_const_vec(mu, t_bits, mask, 0));
+               neq = mir_build_or(mu, neq, mir_build_test(mu, diff));
+            }
          }
          mir_build_cond(mu, neq, evt_bb, cont_bb);
 
@@ -45774,6 +45837,7 @@ static mir_unit_t *vlog_lower_island_comb_fn_impl(mir_context_t *mc,
       .island         = skip_comb ? NULL : isl,
       .island_plan    = isl,
       .island_fused   = fused_proc,
+      .island_report  = report_proc,
       .island_cur_proc = -1,
    };
 
@@ -45885,6 +45949,7 @@ mir_unit_t *vlog_lower_island_ff_unit(mir_context_t *mc, vlog_node_t body,
       .island              = isl,
       .island_plan         = isl,
       .island_fused        = fused_proc,
+      .island_report       = report_proc,
       .island_cur_proc     = -1,
    };
 

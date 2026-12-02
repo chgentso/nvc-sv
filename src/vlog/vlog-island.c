@@ -3961,6 +3961,24 @@ static void island_layout_arm(analyze_ctx_t *ctx, vlog_island_t *isl,
    isl->state_bytes = offset + tmp_bytes;
 }
 
+static bool report_stmt_is_uncond(vlog_node_t v)
+{
+   switch (vlog_kind(v)) {
+   case V_SYS_TCALL:
+      return true;
+   case V_ALWAYS:
+   case V_TIMING:
+   case V_SEQ_BLOCK:
+      for (unsigned i = 0; i < vlog_stmts(v); i++) {
+         if (report_stmt_is_uncond(vlog_stmt(v, i)))
+            return true;
+      }
+      return false;
+   default:
+      return false;
+   }
+}
+
 static void check_always_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
                               vlog_node_t s)
 {
@@ -4059,8 +4077,9 @@ static void check_always_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
             cc.reject ?: IPROC_EJ_UNSUPPORTED_STMT;
 
          // Combinational report / immediate-assert process (comb R-cone)
-         if (orig_reject == IPROC_EJ_SYSCALL
-             || orig_reject == IPROC_EJ_SVA_KERNEL) {
+         if (!ctx->flat
+             && (orig_reject == IPROC_EJ_SYSCALL
+                 || orig_reject == IPROC_EJ_SVA_KERNEL)) {
             ACLEAR(pm->reads);
             ACLEAR(pm->writes);
             ACLEAR(pm->write_ranges);
@@ -4109,7 +4128,8 @@ static void check_always_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
                   rok = check_stmt(&rc, vlog_stmt(s, i));
             }
 
-            if (rok && rc.saw_report && pm->writes.count == 0) {
+            if (rok && rc.saw_report && pm->writes.count == 0
+                && !report_stmt_is_uncond(s)) {
                vlog_node_t cctrl = island_comb_ctrl(s);
                bool sens_ok = true;
                for (unsigned i = 0; cctrl != NULL && i < vlog_params(cctrl)
@@ -4239,8 +4259,12 @@ static void check_always_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
             cc.reject ?: IPROC_EJ_UNSUPPORTED_STMT;
 
          // Level-sensitive combinational report / immediate-assert process
-         if (orig_reject == IPROC_EJ_SYSCALL
-             || orig_reject == IPROC_EJ_SVA_KERNEL) {
+         // (unconditional monitors like always @(sig) $display(...) are
+         // rejected below via report_stmt_is_uncond so they keep kernel
+         // sensitivity and boundary visibility)
+         if (!ctx->flat
+             && (orig_reject == IPROC_EJ_SYSCALL
+                 || orig_reject == IPROC_EJ_SVA_KERNEL)) {
             ACLEAR(pm->reads);
             ACLEAR(pm->writes);
             ACLEAR(pm->write_ranges);
@@ -4262,6 +4286,7 @@ static void check_always_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
                rok = check_stmt(&rc, body_stmts.items[i]);
 
             if (rok && rc.saw_report && pm->writes.count == 0
+                && !report_stmt_is_uncond(s)
                 && sensitivity_covers_reads(ctx, ctrl, pm)) {
                pm->eligible = true;
                pm->kind = IPROC_REPORT;
@@ -5748,7 +5773,7 @@ static vlog_island_t *build_island(analyze_ctx_t *ctx, uint32_t island_id)
       if (dst->nelems == 1 && dst->nwords <= RT_ISLAND_GLITCH_MAX_WORDS
           && dst->multi_nba
           && (dst->kind == ISIG_BOUNDARY_OUT || dst->kind == ISIG_CLOCK
-              || dst->kind == ISIG_RESET)) {
+              || dst->kind == ISIG_RESET || (!ctx->flat && dst->arm_evt))) {
          dst->glitch_off = offset;
          offset += RT_ISLAND_GLITCH_BYTES(dst->nwords, dst->two_state);
       }
@@ -6377,6 +6402,9 @@ static void ccone_scan_kernel_use_cb(vlog_node_t v, void *ctx)
       return;
 
    vlog_node_t d = unwrap_decl(vlog_ref(v));
+   if (d == NULL || (vlog_kind(d) != V_VAR_DECL && vlog_kind(d) != V_NET_DECL)
+       || !vlog_has_ident(d))
+      return;
    const char *nm = istr(vlog_ident(d));
    if (strncmp(nm, "$sampled.", 9) == 0)
       hset_insert(ku->used_sampled, d);
@@ -6384,6 +6412,50 @@ static void ccone_scan_kernel_use_cb(vlog_node_t v, void *ctx)
       hset_insert(ku->used_ticks, d);
    else if (strncmp(nm, "$disable", 8) == 0)
       hset_insert(ku->used_disables, d);
+}
+
+typedef struct {
+   vlog_node_t target_decl;
+   bool        found;
+} ccone_ej_wcheck_t;
+
+static void ccone_ej_ref_cb(vlog_node_t v, void *ctx)
+{
+   ccone_ej_wcheck_t *wc = ctx;
+   if (wc->found || vlog_kind(v) != V_REF || !vlog_has_ref(v))
+      return;
+   if (unwrap_decl(vlog_ref(v)) == wc->target_decl)
+      wc->found = true;
+}
+
+static void ccone_ej_assign_cb(vlog_node_t v, void *ctx)
+{
+   ccone_ej_wcheck_t *wc = ctx;
+   if (wc->found)
+      return;
+   const vlog_kind_t k = vlog_kind(v);
+   if (k == V_ASSIGN || k == V_BASSIGN || k == V_NBASSIGN)
+      vlog_visit(vlog_target(v), ccone_ej_ref_cb, wc);
+}
+
+static bool ccone_sig_has_ejected_comb_writer(const analyze_ctx_t *ctx,
+                                              uint32_t gsig)
+{
+   ccone_ej_wcheck_t wc = { .target_decl = ctx->sigs[gsig].decl, .found = false };
+   for (uint32_t p = 0; p < ctx->nprocs && !wc.found; p++) {
+      const proc_meta_t *pm = &(ctx->procs[p]);
+      if (pm->eligible)
+         continue;
+      const vlog_kind_t k = vlog_kind(pm->stmt);
+      if (k != V_ASSIGN && k != V_ALWAYS)
+         continue;
+      if (k == V_ALWAYS && (vlog_subkind(pm->stmt) == V_ALWAYS_FF
+                            || pm->eject_reason == IPROC_EJ_SVA_KERNEL
+                            || pm->eject_reason == IPROC_EJ_SVA_HELPER))
+         continue;
+      vlog_visit(pm->stmt, ccone_ej_assign_cb, &wc);
+   }
+   return wc.found;
 }
 
 static bool ccone_sig_has_reconvergent_comb(const analyze_ctx_t *ctx,
@@ -6420,7 +6492,7 @@ static bool ccone_sig_has_reconvergent_comb(const analyze_ctx_t *ctx,
    }
 
    if (sm->ext_written)
-      return nwriters != 0;
+      return nwriters != 0 || ccone_sig_has_ejected_comb_writer(ctx, gsig);
 
    if (nwriters == 0)
       return false;
@@ -6481,7 +6553,8 @@ static int ccone_sig_comb_depth(const analyze_ctx_t *ctx, uint32_t gsig)
    }
 
    if (sm->ext_written)
-      return nwriters == 0 ? 0 : -1;
+      return (nwriters == 0 && !ccone_sig_has_ejected_comb_writer(ctx, gsig))
+         ? 0 : -1;
 
    if (nwriters == 0 || ncomb == 0)
       return 0;   // Unwritten or driven only by FF(s)
@@ -6726,7 +6799,7 @@ static void analyze_ccones(const analyze_ctx_t *ctx, vlog_island_plan_t *plan)
          hash_put(orig_counts, orig, (void *)(cnt + 1));
       }
       vlog_node_t reg = orig != NULL ? orig : ctx->procs[p].stmt;
-      if (reg != NULL && vlog_has_ident(reg)) {
+      if (reg != NULL && vlog_kind(reg) == V_ALWAYS && vlog_has_ident(reg)) {
          ident_t id = vlog_ident(reg);
          uintptr_t icnt = (uintptr_t)hash_get(ident_counts, id);
          hash_put(ident_counts, id, (void *)(icnt + 1));
@@ -6861,21 +6934,21 @@ static void analyze_ccones(const analyze_ctx_t *ctx, vlog_island_plan_t *plan)
       if (pm->eligible || pm->eject_reason != IPROC_EJ_SVA_KERNEL)
          continue;
 
+      vlog_node_t s = pm->stmt;
+      if (vlog_kind(s) != V_ALWAYS || vlog_subkind(s) != V_ALWAYS_PLAIN
+          || vlog_stmts(s) != 1)
+         continue;
+
       // Skip for-generate duplicates or colliding sibling-generate labels
       if (pm->orig_stmt != NULL
           && (uintptr_t)hash_get(orig_counts, pm->orig_stmt) > 1)
          continue;
       {
          vlog_node_t reg = pm->orig_stmt != NULL ? pm->orig_stmt : pm->stmt;
-         if (reg != NULL && vlog_has_ident(reg)
+         if (reg != NULL && vlog_kind(reg) == V_ALWAYS && vlog_has_ident(reg)
              && (uintptr_t)hash_get(ident_counts, vlog_ident(reg)) > 1)
             continue;
       }
-
-      vlog_node_t s = pm->stmt;
-      if (vlog_kind(s) != V_ALWAYS || vlog_subkind(s) != V_ALWAYS_PLAIN
-          || vlog_stmts(s) != 1)
-         continue;
 
       vlog_node_t timing = vlog_stmt(s, 0);
       if (vlog_kind(timing) != V_TIMING || vlog_stmts(timing) < 1)

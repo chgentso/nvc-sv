@@ -3157,6 +3157,8 @@ void vlog_island_lower_emit_init(vlog_island_lower_ctx_t *ctx,
                mir_const(inst_mu, t_offset, r),
                mir_const(inst_mu, t_offset, m2->report_proc_id[pidx]),
                mir_const(inst_mu, t_offset, rp->nreads),
+               mir_const(inst_mu, t_offset,
+                         rp->guard_star ? 0u : rp->guard_off),
             };
             mir_value_t r_res = mir_build_fcall(
                inst_mu, add_rep_fn, t_offset, MIR_NULL_STAMP,

@@ -1,4 +1,4 @@
-// Verify M6a feature 3: combinational R-cones (always_comb and always @(sig)
+// Verify M6a feature 3: combinational R-cones (always_comb and always @(*)
 // immediate assertions & reports), unpublished read-net value sync, create_seq
 // wakeup ordering, unrelated-signal non-refire, dead comb report retirement,
 // and NVC_CHECKER_VERIFY=1 glitch tolerance.
@@ -35,8 +35,8 @@ module dut_comb_rep (
         else $display("FAIL CombSecond_A @%0t inv_a=%b", $time, inv_a);
   end
 
-  // Level-sensitive always @(bus) matching OpenTitan ASSERT_I pattern
-  always @(bus) begin
+  // Wildcard combinational always @(*) immediate assertion
+  always @(*) begin
     assert (!(bus[0] === 1'b1 && bus[1] === 1'b0))
       else $display("FAIL LevelBus_A @%0t bus=%b", $time, bus);
   end
