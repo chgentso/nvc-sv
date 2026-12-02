@@ -27,6 +27,7 @@
 #include "jit/jit-ffi.h"
 #include "mir/mir-persist.h"
 #include "rt/island.h"
+#include "rt/sva.h"
 #include "svsim/svsim-census.h"
 #include "svsim/svsim-plan.h"
 #include "svsim/svsim-rt.h"
@@ -104,8 +105,10 @@
                                         // zero (svsim_unify_nets)
 #define SVSIM_NET_FF_IN    (1u << 19)   // Feeds a flip-flop's sampled inputs
                                         // directly or through comb cones
+#define SVSIM_NET_CC_IN    (1u << 31)   // C-cone sampled or disable input
 #define SVSIM_NET_SLOW     (SVSIM_NET_PUB | SVSIM_NET_GLITCH | SVSIM_NET_EDGES \
-                            | SVSIM_NET_FORCED | SVSIM_NET_FWD | SVSIM_NET_SLINK)
+                            | SVSIM_NET_FORCED | SVSIM_NET_FWD | SVSIM_NET_SLINK \
+                            | SVSIM_NET_CC_IN)
 
 // Net slice-link direction bits stored in svsim_net_t.slink_in
 #define SVSIM_SLINK_IN_DN   (1u << 0)   // Driven from enclosing parent via slink_dn
@@ -236,6 +239,8 @@ typedef struct {
    uint32_t edge;
    uint32_t mem_lo;     // FF cone ids in ffmem[mem_lo..mem_hi)
    uint32_t mem_hi;
+   uint32_t cc_lo;      // C-cone ids in ccmem[cc_lo..cc_hi)
+   uint32_t cc_hi;
    uint32_t serial;     // Delta serial it is queued for, or 0
    uint32_t narmed;     // Armed members (svsim_arm)
 } svsim_egroup_t;
@@ -263,12 +268,23 @@ typedef struct {
 _Static_assert(sizeof(svsim_ffstate_t) == 16,
                "svsim_ffstate_t must stay 16 bytes");
 
+// A chunk function of generated code (svsim_jit_chunk)
+typedef struct {
+   jit_t               *jit;
+   jit_handle_t         handle;
+   jit_fast_entry_fn_t  native_fn;
+   void                *native_func;
+} svsim_jit_fn_t;
+
 struct _rt_svsim_module {
    svsim_desc_t      desc;
    const void       *blob;
    svsim_chunk_fn_t *chunk_fn;
    void            **chunk_aux;
    shash_t          *gen_names;   // Generate-local net path -> local + 1
+   svsim_jit_fn_t   *ccone_eval_fn; // [desc.hdr->nccones]
+   svsim_jit_fn_t   *ccone_hist_fn; // [desc.hdr->nccones]
+   svsim_jit_fn_t   *ccone_dis_fn;  // [desc.hdr->nccones]
 };
 
 typedef struct {
@@ -280,17 +296,45 @@ typedef struct {
    uint32_t           block_off;   // First word of the instance block
    uint32_t           next_off;    // First word in FFW plane A'
    bool               own_ctx;     // Allocated by x_svsim_inst_new
-   bool               claimed;     // Report processes claimed for this instance
+   bool               claimed;     // Report/C-cone procs claimed for this instance
    rt_scope_t        *scope;       // Instance scope, or NULL
+   uint8_t           *ccone_shadow;   // [mod->desc.hdr->shadow_bytes]
+   rt_signal_t      **ccone_dis_sigs; // [mod->desc.hdr->nccones]
 } svsim_inst_t;
 
-// A chunk function of generated code (svsim_jit_chunk)
 typedef struct {
-   jit_t               *jit;
-   jit_handle_t         handle;
-   jit_fast_entry_fn_t  native_fn;
-   void                *native_func;
-} svsim_jit_fn_t;
+   uint32_t     inst;
+   uint32_t     local;          // Index in mod->desc.ccones[]
+   uint32_t     proc_id;
+   uint32_t     flags;          // svsim_ccone_flags_t
+   uint32_t     last_serial;    // Delta serial of last queue on ccone_pend
+   uint8_t      armed;          // Target of sva_set_notify
+   uint8_t      pre_armed;      // Snapshot of armed before kernel tick (verify)
+   uint8_t      has_quiet;      // quiet_bits valid
+   uint8_t      sticky_disable; // Async disable_in_engine triggered since last tick
+   uint8_t      bound;          // proc/sva/quiet/notify bound
+   uint8_t      last_quiet;     // Previous eval was quiet & inputs clean
+   uint8_t      inputs_dirty;   // Any sampled/disable input changed
+   int64_t      dirty_step;     // Last time step (fs) an input changed
+   rt_proc_t   *proc;
+   sva_t       *sva;
+   uint8_t     *hist_buf;       // [ccd->hist_bytes] or NULL
+   rt_signal_t *dis_sig;        // Kernel $disableN signal or NULL
+   uint64_t     quiet_bits[SVA_QUIET_WORDS];
+} svsim_ccone_rt_t;
+
+typedef struct {
+   uint32_t  net;       // Global net id
+   uint32_t  nwords;
+   uint32_t  width;
+   uint8_t   is_port;   // Port net (T=0 shadow starts at x/0)
+   uint8_t   two_state;
+   uint16_t  pad;
+   uint64_t *src_a;
+   uint64_t *src_b;
+   uint64_t *dst_a;
+   uint64_t *dst_b;
+} svsim_sampled_copy_t;
 
 // An element of a memory a sample wrote into the next values
 typedef struct {
@@ -480,6 +524,27 @@ struct _rt_svsim_mgr {
    u32_list_t      report_hits;     // Cone ids of hit R-cones in current delta
    uint64_t        n_report_hits;   // Total R-cone hits
 
+   // Concurrent SVA C-cones
+   bool                  ccone_own;
+   uint32_t              nccones;
+   svsim_ccone_rt_t     *ccones;
+   uint32_t             *ccmem;          // C-cone indices per edge group
+   uint32_t              nccmem;
+   uint32_t             *cc_dis_lo;      // [nnets + 1] into cc_dis
+   uint32_t             *cc_dis;         // C-cones with disable_in_engine on net g
+   uint32_t             *cc_in_lo;       // [nnets + 1] into cc_in
+   uint32_t             *cc_in;          // History-free C-cones reading net g
+   svsim_sampled_copy_t *sampled_copies; // Flat copy list for snapshot_shadows
+   uint32_t              n_sampled_copies;
+   int64_t               shadow_step;    // Time step (fs) of current shadow
+   u32_list_t            ccone_pend;     // Pending C-cones for Observed phase
+   u32_list_t            cc_dis_dirty;   // Deferred disable nets touched inside JIT
+   A(rt_proc_t *)        ccone_wakes;    // Kernel action-tail procs to wake
+   uint64_t              n_ccone_evals;
+   uint64_t              n_ccone_skips;
+   uint64_t              n_ccone_ticks;
+   uint64_t              n_ccone_wakes;
+
    // Edge groups
    uint32_t        ngroups;
    svsim_egroup_t *groups;
@@ -549,6 +614,39 @@ static bool svsim_run_guarded(rt_model_t *m, rt_svsim_mgr_t *mgr,
                                          void *),
                               void *arg);
 static void svsim_sync_silent(rt_svsim_mgr_t *mgr, uint32_t g);
+static void svsim_refresh_sampled_ptrs(rt_svsim_mgr_t *mgr);
+static void svsim_mark_ccone_in(rt_svsim_mgr_t *mgr, uint32_t g);
+static void svsim_flush_ccone_dis(rt_svsim_mgr_t *mgr);
+static void svsim_bind_ccone(rt_svsim_mgr_t *mgr, svsim_ccone_rt_t *cc);
+
+__attribute__((noinline))
+static void svsim_snapshot_shadows_slow(rt_svsim_mgr_t *mgr, int64_t now)
+{
+   mgr->shadow_step = now;
+   const uint32_t n = mgr->n_sampled_copies;
+   svsim_sampled_copy_t *sc = mgr->sampled_copies;
+   for (uint32_t i = 0; i < n; i++) {
+      const uint32_t nw = sc[i].nwords;
+      if (likely(nw == 1)) {
+         sc[i].dst_a[0] = sc[i].src_a[0];
+         sc[i].dst_b[0] = sc[i].src_b[0];
+      }
+      else {
+         memcpy(sc[i].dst_a, sc[i].src_a, (size_t)nw * sizeof(uint64_t));
+         memcpy(sc[i].dst_b, sc[i].src_b, (size_t)nw * sizeof(uint64_t));
+      }
+   }
+}
+
+static inline void svsim_snapshot_shadows(rt_svsim_mgr_t *mgr)
+{
+   if (likely(mgr->n_sampled_copies == 0) || unlikely(mgr->in_reset))
+      return;
+   const int64_t now = mgr->model != NULL ? model_now(mgr->model, NULL) : 0;
+   if (likely(mgr->shadow_step == now))
+      return;
+   svsim_snapshot_shadows_slow(mgr, now);
+}
 
 static const svsim_kernel_ops_t svsim_kernel_ops = {
    .publish         = svsim_kernel_publish,
@@ -1417,6 +1515,9 @@ static void svsim_mark_slow_ex(rt_svsim_mgr_t *mgr, uint32_t g,
 
    if (h->flags & SVSIM_NET_FWD)
       svsim_forward(mgr, g);
+
+   if (unlikely(h->flags & SVSIM_NET_CC_IN))
+      svsim_mark_ccone_in(mgr, g);
 }
 
 __attribute__((noinline))
@@ -1557,6 +1658,7 @@ static void svsim_edge_fwd_off(rt_svsim_mgr_t *mgr)
       if (mgr->fwd[i].quiet)
          mgr->nets[mgr->fwd[i].net].a_off = mgr->fwd[i].a_off;
    }
+   svsim_refresh_sampled_ptrs(mgr);
 
    // Each net has its own edge groups again: a source with none of its
    // own no longer tests edges for its copies, and the copies are no
@@ -2897,8 +2999,33 @@ static bool svsim_sample_ffs(rt_svsim_mgr_t *mgr)
    const uint32_t ncomb = mgr->ncomb;
    const bool verify = mgr->checker_verify;
    const bool own = mgr->report_own;
+   const bool cc_active = mgr->ccone_own || verify;
    for (unsigned i = 0; i < trig->count; i++) {
       const svsim_egroup_t *eg = &(mgr->groups[trig->items[i]]);
+      if (unlikely(eg->cc_hi > eg->cc_lo) && cc_active) {
+         for (uint32_t j = eg->cc_lo; j < eg->cc_hi; j++) {
+            const uint32_t cci = mgr->ccmem[j];
+            svsim_ccone_rt_t *cc = &(mgr->ccones[cci]);
+            if (cc->last_serial != mgr->serial) {
+               cc->last_serial = mgr->serial;
+               if (likely(mgr->ccone_own && !verify && cc->last_quiet
+                          && !cc->inputs_dirty && !cc->armed
+                          && !cc->sticky_disable
+                          && (cc->dis_sig == NULL
+                              || !model_svsim_read_int_sig(cc->dis_sig)))) {
+                  mgr->n_ccone_evals++;
+                  mgr->n_ccone_skips++;
+                  continue;
+               }
+               if (unlikely(verify)) {
+                  if (!cc->bound)
+                     svsim_bind_ccone(mgr, cc);
+                  cc->pre_armed = cc->armed;
+               }
+               APUSH(mgr->ccone_pend, cci);
+            }
+         }
+      }
       if (eg->narmed == 0) {
          // No member is armed: the whole group is skipped
          if (unlikely(verify)) {
@@ -3039,6 +3166,8 @@ static bool svsim_eval_inner(rt_model_t *m, rt_svsim_mgr_t *mgr, void *arg)
       if (!mgr->t0_pending && !svsim_settle_l0(mgr))
          return false;
       svsim_flush_publish(mgr);
+      if (!mgr->t0_pending && unlikely(mgr->cc_dis_dirty.count > 0))
+         svsim_flush_ccone_dis(mgr);
       mgr->phase = PHASE_PROC;
       return true;
 
@@ -3071,6 +3200,8 @@ static bool svsim_eval_inner(rt_model_t *m, rt_svsim_mgr_t *mgr, void *arg)
             return false;
 
          svsim_flush_publish(mgr);
+         if (unlikely(mgr->cc_dis_dirty.count > 0))
+            svsim_flush_ccone_dis(mgr);
 
          // The next delta cycle begins
          u32_list_t *tl = mgr->trig_cur;
@@ -3096,6 +3227,8 @@ bool rt_svsim_eval(rt_model_t *m, rt_svsim_mgr_t *mgr, svsim_slot_t slot)
       return true;
    else if (mgr->error)
       return false;
+
+   svsim_snapshot_shadows(mgr);
 
    bool ok = svsim_run_guarded(m, mgr, svsim_eval_inner, &slot);
    if (unlikely(mgr->slot_proc_tail)) {
@@ -3123,7 +3256,7 @@ bool rt_svsim_has_dirty(rt_svsim_mgr_t *mgr)
    if (mgr == NULL || !mgr->finished)
       return false;
    return mgr->trig_cur->count > 0 || !bits_empty(&(mgr->l0))
-      || mgr->pubq.count > 0;
+      || mgr->pubq.count > 0 || mgr->cc_dis_dirty.count > 0;
 }
 
 bool rt_svsim_has_commits(rt_svsim_mgr_t *mgr)
@@ -3164,6 +3297,8 @@ static bool svsim_commit_inner(rt_model_t *m, rt_svsim_mgr_t *mgr,
       return false;
 
    svsim_flush_publish(mgr);
+   if (unlikely(mgr->cc_dis_dirty.count > 0))
+      svsim_flush_ccone_dis(mgr);
    return true;
 }
 
@@ -3172,7 +3307,278 @@ void rt_svsim_commit(rt_model_t *m, rt_svsim_mgr_t *mgr)
    if (mgr == NULL || mgr->error)
       return;
 
+   svsim_snapshot_shadows(mgr);
+
    (void)svsim_run_guarded(m, mgr, svsim_commit_inner, NULL);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Concurrent SVA C-cones
+
+static inline int64_t svsim_call_jit_fn(svsim_jit_fn_t *jf, jit_scalar_t *args)
+{
+   assert(jf != NULL && jf->jit != NULL);
+   if (likely(jf->native_fn != NULL)) {
+      (*jf->native_fn)(jf->native_func, NULL, args, svsim_tlab);
+      return args[0].integer;
+   }
+   jit_call_args_guarded(jf->jit, jf->handle, args, svsim_tlab);
+   const int64_t ret = args[0].integer;
+   jit_fast_entry_fn_t jfn = NULL;
+   void *func = jit_try_resolve_native(jf->jit, jf->handle, &jfn);
+   if (func != NULL) {
+      jf->native_func = func;
+      jf->native_fn   = jfn;
+   }
+   return ret;
+}
+
+static void svsim_fill_ccone_live(rt_svsim_mgr_t *mgr,
+                                  const svsim_inst_t *inst,
+                                  const svsim_ccone_desc_t *ccd,
+                                  uint8_t *live_buf)
+{
+   const svsim_desc_t *d = &(inst->mod->desc);
+   uint32_t off = 0;
+   for (uint32_t r = 0; r < ccd->ndis_nets; r++) {
+      const uint32_t g = inst->net_ids[d->list[ccd->dis_nets + r]];
+      const uint32_t nw = mgr->nets[g].nwords;
+      const size_t bytes = (size_t)nw * sizeof(uint64_t);
+      memcpy(live_buf + off, net_a(mgr, g), bytes);
+      off += (uint32_t)bytes;
+      memcpy(live_buf + off, net_b(mgr, g), bytes);
+      off += (uint32_t)bytes;
+   }
+}
+
+static void svsim_bind_ccone(rt_svsim_mgr_t *mgr, svsim_ccone_rt_t *cc)
+{
+   if (cc->bound || mgr->model == NULL)
+      return;
+   const svsim_inst_t *inst = &(mgr->insts.items[cc->inst]);
+   cc->proc = rt_engine_get_proc(mgr->model, inst->ctx->inst, cc->proc_id);
+   cc->sva = cc->proc != NULL ? sva_for_proc(cc->proc) : NULL;
+   if (cc->sva != NULL) {
+      cc->bound = 1;
+      cc->has_quiet = sva_probe_quiet(cc->sva, cc->quiet_bits,
+                                      SVA_QUIET_MAX_LEAVES) ? 1 : 0;
+      if (mgr->ccone_own || mgr->checker_verify)
+         sva_set_notify(cc->sva, &(cc->armed));
+      if (mgr->checker_verify)
+         rt_checker_verify_register_sva(
+            mgr->model, cc->sva, !!(cc->flags & SVSIM_CCF_DISABLE_ENGINE));
+   }
+}
+
+static bool svsim_check_ccone_dis_inner(rt_model_t *m, rt_svsim_mgr_t *mgr,
+                                        void *arg)
+{
+   (void)m;
+   const uint32_t g = *(const uint32_t *)arg;
+   const uint32_t lo = mgr->cc_dis_lo[g];
+   const uint32_t hi = mgr->cc_dis_lo[g + 1u];
+   uint64_t stack_buf[32];
+
+   for (uint32_t i = lo; i < hi; i++) {
+      svsim_ccone_rt_t *cc = &(mgr->ccones[mgr->cc_dis[i]]);
+      if (cc->sticky_disable)
+         continue;
+      if (!cc->armed && !mgr->checker_verify)
+         continue;
+      const svsim_inst_t *inst = &(mgr->insts.items[cc->inst]);
+      const svsim_ccone_desc_t *ccd = &(inst->mod->desc.ccones[cc->local]);
+      svsim_jit_fn_t *jf = &(inst->mod->ccone_dis_fn[cc->local]);
+      if (jf->jit == NULL)
+         continue;
+
+      uint8_t *live_buf = (uint8_t *)stack_buf;
+      uint8_t *heap_buf = NULL;
+      if (ccd->dis_bytes > sizeof(stack_buf)) {
+         heap_buf = xmalloc(ccd->dis_bytes);
+         live_buf = heap_buf;
+      }
+      svsim_fill_ccone_live(mgr, inst, ccd, live_buf);
+
+      jit_scalar_t args[4];
+      args[0].pointer = inst->ctx->inst;
+      args[1].pointer = live_buf;
+      if (svsim_call_jit_fn(jf, args) != 0)
+         cc->sticky_disable = 1;
+      free(heap_buf);
+   }
+   return true;
+}
+
+static void svsim_flush_ccone_dis(rt_svsim_mgr_t *mgr)
+{
+   for (unsigned i = 0; i < mgr->cc_dis_dirty.count; i++) {
+      uint32_t gg = mgr->cc_dis_dirty.items[i];
+      (void)svsim_check_ccone_dis_inner(mgr->model, mgr, &gg);
+   }
+   mgr->cc_dis_dirty.count = 0;
+}
+
+static void svsim_mark_ccone_in(rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   if (mgr->cc_in_lo != NULL) {
+      const int64_t now = mgr->model != NULL
+         ? (int64_t)model_now(mgr->model, NULL) : 0;
+      const uint32_t lo = mgr->cc_in_lo[g];
+      const uint32_t hi = mgr->cc_in_lo[g + 1u];
+      for (uint32_t i = lo; i < hi; i++) {
+         svsim_ccone_rt_t *cc = &(mgr->ccones[mgr->cc_in[i]]);
+         cc->inputs_dirty = 1;
+         cc->last_quiet = 0;
+         cc->dirty_step = now;
+      }
+   }
+
+   if (mgr->in_reset || mgr->cc_dis_lo == NULL || mgr->model == NULL
+       || (!mgr->ccone_own && !mgr->checker_verify))
+      return;
+   const uint32_t lo = mgr->cc_dis_lo[g];
+   const uint32_t hi = mgr->cc_dis_lo[g + 1u];
+   bool any = false;
+   for (uint32_t i = lo; i < hi && !any; i++) {
+      const svsim_ccone_rt_t *cc = &(mgr->ccones[mgr->cc_dis[i]]);
+      if (!cc->sticky_disable && (cc->armed || mgr->checker_verify))
+         any = true;
+   }
+   if (!any)
+      return;
+
+   // Defer evaluation until the end of the settled delta so mid-delta
+   // transients (e.g. multi-NBA overwrites or comb glitches before settle)
+   // do not falsely latch sticky_disable.
+   APUSH(mgr->cc_dis_dirty, g);
+}
+
+bool rt_svsim_has_ccone_pend(rt_svsim_mgr_t *mgr)
+{
+   return mgr != NULL && mgr->ccone_pend.count > 0;
+}
+
+static bool svsim_eval_ccones_inner(rt_model_t *m, rt_svsim_mgr_t *mgr,
+                                    void *arg)
+{
+   (void)arg;
+   const bool own = mgr->ccone_own;
+   const bool verify = mgr->checker_verify;
+   uint64_t stack_live[32];
+
+   if (unlikely(mgr->cc_dis_dirty.count > 0))
+      svsim_flush_ccone_dis(mgr);
+
+   mgr->ccone_wakes.count = 0;
+
+   for (uint32_t i = 0; i < mgr->ccone_pend.count; i++) {
+      svsim_ccone_rt_t *cc = &(mgr->ccones[mgr->ccone_pend.items[i]]);
+      if (!cc->bound)
+         svsim_bind_ccone(mgr, cc);
+      if (cc->sva == NULL)
+         continue;
+
+      const svsim_inst_t *inst = &(mgr->insts.items[cc->inst]);
+      const svsim_ccone_desc_t *ccd = &(inst->mod->desc.ccones[cc->local]);
+      svsim_jit_fn_t *jf = &(inst->mod->ccone_eval_fn[cc->local]);
+      if (jf->jit == NULL)
+         continue;
+
+      uint8_t *live_buf = (uint8_t *)stack_live;
+      uint8_t *heap_buf = NULL;
+      if (ccd->dis_bytes > sizeof(stack_live)) {
+         heap_buf = xmalloc(ccd->dis_bytes);
+         live_buf = heap_buf;
+      }
+      if (ccd->ndis_nets > 0)
+         svsim_fill_ccone_live(mgr, inst, ccd, live_buf);
+
+      uint64_t out[3] = { 0, 0, 0 };
+      jit_scalar_t *args = svsim_batch_args;
+      args[0].pointer = inst->ctx->inst;
+      args[1].pointer = live_buf;
+      args[2].pointer = inst->ccone_shadow;
+      args[3].pointer = cc->hist_buf;
+      args[4].pointer = out;
+      (void)svsim_call_jit_fn(jf, args);
+      free(heap_buf);
+
+      const uint64_t leaf_mask = out[0];
+      int disable_now = out[2] != 0 ? 1 : 0;
+
+      if (cc->flags & SVSIM_CCF_DISABLE_ENGINE) {
+         if (disable_now == 0 && cc->sticky_disable)
+            disable_now = 2;
+         cc->sticky_disable = 0;
+      }
+      else if (cc->dis_sig != NULL) {
+         if (disable_now == 0 && model_svsim_read_int_sig(cc->dis_sig))
+            disable_now = 2;
+         if (own)
+            model_svsim_clear_int_sig(cc->dis_sig);
+      }
+
+      mgr->n_ccone_evals++;
+
+      const uint8_t armed = unlikely(verify) ? cc->pre_armed : cc->armed;
+      const bool quiet_leaf = (cc->has_quiet
+         && leaf_mask < (UINT64_C(1) << SVA_QUIET_MAX_LEAVES)
+         && ((cc->quiet_bits[leaf_mask >> 6] >> (leaf_mask & 63)) & 1));
+      const bool fast_skip = (armed == 0)
+         && (disable_now == 1 || quiet_leaf);
+
+      const bool need_pass =
+         !!(cc->flags & (SVSIM_CCF_HAS_PASS | SVSIM_CCF_IS_COVER));
+
+      if (unlikely(verify)) {
+         rt_checker_verify_engine_sva(m, cc->sva, leaf_mask, disable_now,
+                                      fast_skip, fast_skip, armed != 0,
+                                      cc->armed != 0, need_pass);
+         continue;
+      }
+
+      if (!own)
+         continue;
+
+      if (fast_skip) {
+         mgr->n_ccone_skips++;
+         if (mgr->arm_on && !(cc->flags & SVSIM_CCF_HAS_HIST)
+             && cc->dirty_step < (int64_t)model_now(m, NULL)) {
+            cc->inputs_dirty = 0;
+            cc->last_quiet = 1;
+         }
+         continue;
+      }
+      cc->last_quiet = 0;
+
+      mgr->n_ccone_ticks++;
+      (void)sva_tick(cc->sva, leaf_mask, disable_now);
+
+      const unsigned fails = sva_result(cc->sva, SVA_RESULT_FAIL_ACTIONS);
+      const unsigned passes = need_pass
+         ? sva_result(cc->sva, SVA_RESULT_PASS_ACTIONS) : 0;
+      const unsigned events = sva_nevents(cc->sva);
+      if (fails + passes + events > 0 && cc->proc != NULL) {
+         mgr->n_ccone_wakes++;
+         APUSH(mgr->ccone_wakes, cc->proc);
+      }
+   }
+
+   mgr->ccone_pend.count = 0;
+   return true;
+}
+
+void rt_svsim_eval_ccones(rt_model_t *m, rt_svsim_mgr_t *mgr)
+{
+   if (mgr == NULL || mgr->error || mgr->ccone_pend.count == 0)
+      return;
+
+   (void)svsim_run_guarded(m, mgr, svsim_eval_ccones_inner, NULL);
+   if (mgr->ccone_wakes.count > 0) {
+      model_svsim_wake_sva_procs(m, mgr->ccone_wakes.items,
+                                 mgr->ccone_wakes.count);
+      mgr->ccone_wakes.count = 0;
+   }
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -3349,6 +3755,7 @@ void rt_svsim_ingress(rt_svsim_mgr_t *mgr, uint32_t g, const uint64_t *a,
                       const uint64_t *b, bool blocking)
 {
    assert(g < mgr->nnets);
+   svsim_snapshot_shadows(mgr);
    if (unlikely(svsim_should_defer(mgr, g, blocking))) {
       svsim_defer_ingress(mgr, g, 0, mgr->nets[g].nelems, a, b);
       return;
@@ -4094,6 +4501,11 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
       if (mgr->n_reports > 0)
          fprintf(stderr, " reports=%u report_hits=%"PRIu64,
                  mgr->n_reports, mgr->n_report_hits);
+      if (mgr->nccones > 0)
+         fprintf(stderr, " ccones=%u cc_evals=%"PRIu64" cc_skips=%"PRIu64
+                 " cc_ticks=%"PRIu64" cc_wakes=%"PRIu64,
+                 mgr->nccones, mgr->n_ccone_evals, mgr->n_ccone_skips,
+                 mgr->n_ccone_ticks, mgr->n_ccone_wakes);
       fputc('\n', stderr);
    }
    const char *senv = getenv("NVC_SVSIM_STATS");
@@ -4126,16 +4538,38 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
       }
       free(mod->chunk_fn);
       free(mod->chunk_aux);
+      free(mod->ccone_eval_fn);
+      free(mod->ccone_hist_fn);
+      free(mod->ccone_dis_fn);
       if (mod->gen_names != NULL)
          shash_free(mod->gen_names);
       free(mod);
    }
    ACLEAR(mgr->modules);
 
+   for (uint32_t i = 0; i < mgr->nccones; i++) {
+      if (mgr->ccones[i].sva != NULL
+          && (mgr->ccone_own || mgr->checker_verify))
+         sva_set_notify(mgr->ccones[i].sva, NULL);
+      free(mgr->ccones[i].hist_buf);
+   }
+   free(mgr->ccones);
+   free(mgr->ccmem);
+   free(mgr->cc_dis_lo);
+   free(mgr->cc_dis);
+   free(mgr->cc_in_lo);
+   free(mgr->cc_in);
+   free(mgr->sampled_copies);
+   ACLEAR(mgr->ccone_pend);
+   ACLEAR(mgr->cc_dis_dirty);
+   ACLEAR(mgr->ccone_wakes);
+
    for (unsigned i = 0; i < mgr->insts.count; i++) {
       svsim_inst_t *inst = &(mgr->insts.items[i]);
       free(inst->sigs);
       free(inst->sig_offsets);
+      free(inst->ccone_shadow);
+      free(inst->ccone_dis_sigs);
       if (mgr->meta_slab == NULL) {
          free(inst->net_ids);
          free(inst->ctx->mems);
@@ -4264,6 +4698,14 @@ rt_svsim_module_t *rt_svsim_add_module(rt_svsim_mgr_t *mgr, const void *blob,
    const uint32_t nchunks = MAX(mod->desc.hdr->nchunks, 1);
    mod->chunk_fn  = xcalloc_array(nchunks, sizeof(svsim_chunk_fn_t));
    mod->chunk_aux = xcalloc_array(nchunks, sizeof(void *));
+   if (mod->desc.hdr->nccones > 0) {
+      mod->ccone_eval_fn = xcalloc_array(mod->desc.hdr->nccones,
+                                         sizeof(svsim_jit_fn_t));
+      mod->ccone_hist_fn = xcalloc_array(mod->desc.hdr->nccones,
+                                         sizeof(svsim_jit_fn_t));
+      mod->ccone_dis_fn  = xcalloc_array(mod->desc.hdr->nccones,
+                                         sizeof(svsim_jit_fn_t));
+   }
 
    hash_put(mgr->mod_map, blob, mod);
    APUSH(mgr->modules, mod);
@@ -4297,6 +4739,11 @@ void rt_svsim_add_instance(rt_svsim_mgr_t *mgr, rt_svsim_module_t *mod,
       .ctx     = ctx,
       .net_ids = xmalloc_array(MAX(nnets, 1), sizeof(uint32_t)),
    };
+   if (mod->desc.hdr->shadow_bytes > 0)
+      inst.ccone_shadow = xcalloc(mod->desc.hdr->shadow_bytes);
+   if (mod->desc.hdr->nccones > 0)
+      inst.ccone_dis_sigs = xcalloc_array(mod->desc.hdr->nccones,
+                                          sizeof(rt_signal_t *));
 
    if (sigs != NULL) {
       inst.sigs = xmalloc_array(MAX(nnets, 1), sizeof(sig_shared_t *));
@@ -4452,6 +4899,12 @@ void x_svsim_bind(void *ctx, uint32_t local, sig_shared_t *ss,
    rt_svsim_mgr_t *mgr = c->mgr;
    assert(!mgr->finished && c->net_base < mgr->insts.count);
    svsim_inst_t *inst = &(mgr->insts.items[c->net_base]);
+   if (local != SVSIM_NONE && local >= SVSIM_BIND_CCONE_DIS_BASE) {
+      const uint32_t idx = local - SVSIM_BIND_CCONE_DIS_BASE;
+      assert(idx < inst->mod->desc.hdr->nccones && ss != NULL);
+      inst->ccone_dis_sigs[idx] = container_of(ss, rt_signal_t, shared);
+      return;
+   }
    if (local == SVSIM_NONE && (local = svsim_gen_local(inst, ss)) == SVSIM_NONE)
       return;   // Not a net of the cones
    assert(inst->ctx == c && local < inst->mod->desc.hdr->nnets);
@@ -4478,7 +4931,12 @@ static void svsim_claim_reports(rt_svsim_mgr_t *mgr, svsim_inst_t *inst)
             rt_engine_claim_proc(mgr->model, inst->ctx->inst,
                                  d->cones[i].report_proc_id);
       }
+      for (uint32_t i = 0; i < h->nccone_helpers; i++)
+         rt_engine_claim_proc(mgr->model, inst->ctx->inst,
+                              d->list[h->ccone_helpers + i]);
    }
+   for (uint32_t i = 0; i < h->nccones; i++)
+      rt_engine_claim_proc(mgr->model, inst->ctx->inst, d->ccones[i].proc_id);
    for (uint32_t i = 0; i < h->ndead_reports; i++)
       rt_engine_claim_dead_proc(mgr->model, inst->ctx->inst,
                                 d->list[h->dead_reports + i]);
@@ -4493,6 +4951,32 @@ void x_svsim_chunk(void *ctx, uint32_t chunk, ffi_closure_t *closure)
 
    c->inst = closure->args[0].pointer;
    svsim_claim_reports(mgr, inst);
+
+   if (chunk >= SVSIM_CHUNK_CCONE_EVAL_BASE) {
+      svsim_jit_fn_t *dst = NULL;
+      if (chunk >= SVSIM_CHUNK_CCONE_DIS_BASE) {
+         const uint32_t idx = chunk - SVSIM_CHUNK_CCONE_DIS_BASE;
+         assert(idx < mod->desc.hdr->nccones);
+         dst = &(mod->ccone_dis_fn[idx]);
+      }
+      else if (chunk >= SVSIM_CHUNK_CCONE_HIST_BASE) {
+         const uint32_t idx = chunk - SVSIM_CHUNK_CCONE_HIST_BASE;
+         assert(idx < mod->desc.hdr->nccones);
+         dst = &(mod->ccone_hist_fn[idx]);
+      }
+      else {
+         const uint32_t idx = chunk - SVSIM_CHUNK_CCONE_EVAL_BASE;
+         assert(idx < mod->desc.hdr->nccones);
+         dst = &(mod->ccone_eval_fn[idx]);
+      }
+      if (dst->jit == NULL) {
+         dst->jit = rt_island_model_jit(mgr->model);
+         dst->handle = closure->handle;
+      }
+      else
+         assert(dst->handle == closure->handle);
+      return;
+   }
 
    // The function is shared by all instances of the module
    if (mod->chunk_fn[chunk] == NULL) {
@@ -6818,55 +7302,220 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
       fatal("sorry, more than %u svsim cones are not supported",
             SVSIM_FAN_PROC - 1);
 
-   // Edge groups merged per (clock net, edge) over all instances
-   typedef struct { uint32_t net, edge, ff; } eg_ent_t;
+   // Instantiate concurrent SVA C-cones and sampled shadow copy descriptors
+   {
+      uint32_t total_cc = 0, total_samp = 0;
+      for (unsigned i = 0; i < mgr->insts.count; i++) {
+         const svsim_desc_header_t *h = mgr->insts.items[i].mod->desc.hdr;
+         total_cc += h->nccones;
+         total_samp += h->nsampled;
+      }
+      mgr->nccones = total_cc;
+      if (total_cc > 0) {
+         mgr->ccones = xcalloc_array(total_cc, sizeof(svsim_ccone_rt_t));
+         uint32_t cci = 0;
+         for (unsigned i = 0; i < mgr->insts.count; i++) {
+            const svsim_inst_t *inst = &(mgr->insts.items[i]);
+            const svsim_desc_t *d = &(inst->mod->desc);
+            for (uint32_t j = 0; j < d->hdr->nccones; j++) {
+               const svsim_ccone_desc_t *ccd = &(d->ccones[j]);
+               svsim_ccone_rt_t *cc = &(mgr->ccones[cci++]);
+               cc->inst = i;
+               cc->local = j;
+               cc->proc_id = ccd->proc_id;
+               cc->flags = ccd->flags;
+               if (ccd->hist_bytes > 0)
+                  cc->hist_buf = xcalloc(ccd->hist_bytes);
+               if (inst->ccone_dis_sigs != NULL)
+                  cc->dis_sig = inst->ccone_dis_sigs[j];
+            }
+         }
+
+         // Build CSR of disable_in_engine C-cones per disable net
+         mgr->cc_dis_lo = xcalloc_array(nnets + 1, sizeof(uint32_t));
+         for (uint32_t i = 0; i < total_cc; i++) {
+            const svsim_ccone_rt_t *cc = &(mgr->ccones[i]);
+            if (!(cc->flags & SVSIM_CCF_HAS_DIS_FN))
+               continue;
+            const svsim_inst_t *inst = &(mgr->insts.items[cc->inst]);
+            const svsim_desc_t *d = &(inst->mod->desc);
+            const svsim_ccone_desc_t *ccd = &(d->ccones[cc->local]);
+            for (uint32_t r = 0; r < ccd->ndis_nets; r++) {
+               const uint32_t g = inst->net_ids[d->list[ccd->dis_nets + r]];
+               mgr->cc_dis_lo[g + 1]++;
+            }
+         }
+         for (uint32_t g = 0; g < nnets; g++)
+            mgr->cc_dis_lo[g + 1] += mgr->cc_dis_lo[g];
+         if (mgr->cc_dis_lo[nnets] > 0) {
+            mgr->cc_dis = xmalloc_array(mgr->cc_dis_lo[nnets],
+                                        sizeof(uint32_t));
+            uint32_t *dfill LOCAL = xmalloc_array(MAX(nnets, 1u),
+                                                  sizeof(uint32_t));
+            memcpy(dfill, mgr->cc_dis_lo, nnets * sizeof(uint32_t));
+            for (uint32_t i = 0; i < total_cc; i++) {
+               const svsim_ccone_rt_t *cc = &(mgr->ccones[i]);
+               if (!(cc->flags & SVSIM_CCF_HAS_DIS_FN))
+                  continue;
+               const svsim_inst_t *inst = &(mgr->insts.items[cc->inst]);
+               const svsim_desc_t *d = &(inst->mod->desc);
+               const svsim_ccone_desc_t *ccd = &(d->ccones[cc->local]);
+               for (uint32_t r = 0; r < ccd->ndis_nets; r++) {
+                  const uint32_t g = inst->net_ids[d->list[ccd->dis_nets + r]];
+                  mgr->cc_dis[dfill[g]++] = i;
+                  mgr->hot[g].flags |= SVSIM_NET_CC_IN;
+               }
+            }
+         }
+
+         // Build CSR of history-free C-cones per sampled/disable input net
+         // for armed quiet skipping across unchanged cycles
+         mgr->cc_in_lo = xcalloc_array(nnets + 1, sizeof(uint32_t));
+         for (uint32_t i = 0; i < total_cc; i++) {
+            const svsim_ccone_rt_t *cc = &(mgr->ccones[i]);
+            if (cc->flags & SVSIM_CCF_HAS_HIST)
+               continue;
+            const svsim_inst_t *inst = &(mgr->insts.items[cc->inst]);
+            const svsim_desc_t *d = &(inst->mod->desc);
+            const svsim_ccone_desc_t *ccd = &(d->ccones[cc->local]);
+            for (uint32_t r = 0; r < ccd->nreads; r++) {
+               const uint32_t g = inst->net_ids[d->list[ccd->reads + r]];
+               mgr->cc_in_lo[g + 1]++;
+            }
+            for (uint32_t r = 0; r < ccd->ndis_nets; r++) {
+               const uint32_t g = inst->net_ids[d->list[ccd->dis_nets + r]];
+               mgr->cc_in_lo[g + 1]++;
+            }
+         }
+         for (uint32_t g = 0; g < nnets; g++)
+            mgr->cc_in_lo[g + 1] += mgr->cc_in_lo[g];
+         if (mgr->cc_in_lo[nnets] > 0) {
+            mgr->cc_in = xmalloc_array(mgr->cc_in_lo[nnets], sizeof(uint32_t));
+            uint32_t *ifill LOCAL = xmalloc_array(MAX(nnets, 1u),
+                                                  sizeof(uint32_t));
+            memcpy(ifill, mgr->cc_in_lo, nnets * sizeof(uint32_t));
+            for (uint32_t i = 0; i < total_cc; i++) {
+               const svsim_ccone_rt_t *cc = &(mgr->ccones[i]);
+               if (cc->flags & SVSIM_CCF_HAS_HIST)
+                  continue;
+               const svsim_inst_t *inst = &(mgr->insts.items[cc->inst]);
+               const svsim_desc_t *d = &(inst->mod->desc);
+               const svsim_ccone_desc_t *ccd = &(d->ccones[cc->local]);
+               for (uint32_t r = 0; r < ccd->nreads; r++) {
+                  const uint32_t g = inst->net_ids[d->list[ccd->reads + r]];
+                  mgr->cc_in[ifill[g]++] = i;
+                  mgr->hot[g].flags |= SVSIM_NET_CC_IN;
+               }
+               for (uint32_t r = 0; r < ccd->ndis_nets; r++) {
+                  const uint32_t g = inst->net_ids[d->list[ccd->dis_nets + r]];
+                  mgr->cc_in[ifill[g]++] = i;
+                  mgr->hot[g].flags |= SVSIM_NET_CC_IN;
+               }
+            }
+         }
+      }
+      mgr->n_sampled_copies = total_samp;
+      if (total_samp > 0) {
+         mgr->sampled_copies = xcalloc_array(total_samp,
+                                             sizeof(svsim_sampled_copy_t));
+         uint32_t si = 0;
+         for (unsigned i = 0; i < mgr->insts.count; i++) {
+            const svsim_inst_t *inst = &(mgr->insts.items[i]);
+            const svsim_desc_t *d = &(inst->mod->desc);
+            for (uint32_t j = 0; j < d->hdr->nsampled; j++) {
+               const svsim_sampled_desc_t *sd = &(d->sampled[j]);
+               const uint32_t g = inst->net_ids[sd->net];
+               svsim_sampled_copy_t *sc = &(mgr->sampled_copies[si++]);
+               sc->net       = g;
+               sc->nwords    = sd->nwords;
+               sc->width     = d->nets[sd->net].width;
+               sc->is_port   = !!(d->nets[sd->net].flags & SVSIM_NET_PORT);
+               sc->two_state = net_two_state(mgr, g);
+               sc->dst_a     = (uint64_t *)(inst->ccone_shadow + sd->a_off);
+               sc->dst_b     = (uint64_t *)(inst->ccone_shadow + sd->b_off);
+            }
+         }
+      }
+   }
+
+   // Edge groups merged per (clock net, edge) over all instances (FF + C-cones)
+   typedef struct { uint32_t net, edge, id; uint8_t is_cc; } eg_ent_t;
    A(eg_ent_t) ents = AINIT;
    for (uint32_t c = ncomb; c < ncones; c++) {
       const svsim_inst_t *inst = &(mgr->insts.items[cref[c].inst]);
       const svsim_desc_t *d = &(inst->mod->desc);
       const svsim_cone_desc_t *cd = &(d->cones[cref[c].local]);
       const svsim_edge_desc_t *ed = &(d->edges[cd->edge]);
-      eg_ent_t ent = { inst->net_ids[ed->net], ed->edge, c };
+      eg_ent_t ent = { inst->net_ids[ed->net], ed->edge, c, 0 };
       APUSH(ents, ent);
       // An FF cone with an async set/reset is also a member of its async
       // group (svsim_cone_desc_t async_edge)
       if (cd->async_edge != SVSIM_NONE) {
          const svsim_edge_desc_t *ae = &(d->edges[cd->async_edge]);
-         eg_ent_t a = { inst->net_ids[ae->net], ae->edge, c };
+         eg_ent_t a = { inst->net_ids[ae->net], ae->edge, c, 0 };
          APUSH(ents, a);
       }
    }
+   for (uint32_t i = 0; i < mgr->nccones; i++) {
+      const svsim_ccone_rt_t *cc = &(mgr->ccones[i]);
+      const svsim_inst_t *inst = &(mgr->insts.items[cc->inst]);
+      const svsim_desc_t *d = &(inst->mod->desc);
+      const svsim_edge_desc_t *ed = &(d->edges[d->ccones[cc->local].edge]);
+      eg_ent_t ent = { inst->net_ids[ed->net], ed->edge, i, 1 };
+      APUSH(ents, ent);
+   }
 
-   // Sort by (net, edge, ff)
+   // Sort by (net, edge, is_cc, id)
    for (uint32_t i = 1; i < ents.count; i++) {
       const eg_ent_t v = ents.items[i];
       uint32_t j = i;
       for (; j > 0; j--) {
          const eg_ent_t *p = &(ents.items[j - 1]);
          if (p->net < v.net || (p->net == v.net && p->edge < v.edge)
-             || (p->net == v.net && p->edge == v.edge && p->ff <= v.ff))
+             || (p->net == v.net && p->edge == v.edge && p->is_cc < v.is_cc)
+             || (p->net == v.net && p->edge == v.edge && p->is_cc == v.is_cc
+                 && p->id <= v.id))
             break;
          ents.items[j] = *p;
       }
       ents.items[j] = v;
    }
 
+   uint32_t nff_ents = 0, ncc_ents = 0;
+   for (uint32_t i = 0; i < ents.count; i++) {
+      if (ents.items[i].is_cc)
+         ncc_ents++;
+      else
+         nff_ents++;
+   }
+
    mgr->groups = xcalloc_array(MAX(ents.count, 1), sizeof(svsim_egroup_t));
-   mgr->ffmem  = xmalloc_array(MAX(ents.count, 1), sizeof(uint32_t));
+   mgr->ffmem  = xmalloc_array(MAX(nff_ents, 1), sizeof(uint32_t));
+   mgr->ccmem  = ncc_ents > 0 ? xmalloc_array(ncc_ents, sizeof(uint32_t)) : NULL;
    mgr->net_groups = xmalloc_array(MAX(ents.count, 1), sizeof(uint32_t));
-   mgr->nffmem = ents.count;
+   mgr->nffmem = nff_ents;
+   mgr->nccmem = ncc_ents;
    mgr->n_net_groups = ents.count;
-   uint32_t ng = 0;
+   uint32_t ng = 0, ff_pos = 0, cc_pos = 0;
    for (uint32_t i = 0; i < ents.count; i++) {
       if (i == 0 || ents.items[i].net != ents.items[i - 1].net
           || ents.items[i].edge != ents.items[i - 1].edge) {
          svsim_egroup_t *eg = &(mgr->groups[ng++]);
          eg->net    = ents.items[i].net;
          eg->edge   = ents.items[i].edge;
-         eg->mem_lo = i;
+         eg->mem_lo = ff_pos;
+         eg->mem_hi = ff_pos;
+         eg->cc_lo  = cc_pos;
+         eg->cc_hi  = cc_pos;
       }
-      mgr->groups[ng - 1].mem_hi = i + 1;
-      mgr->ffmem[i] = ents.items[i].ff;
+      if (ents.items[i].is_cc) {
+         mgr->ccmem[cc_pos++] = ents.items[i].id;
+         mgr->groups[ng - 1].cc_hi = cc_pos;
+      }
+      else {
+         mgr->ffmem[ff_pos++] = ents.items[i].id;
+         mgr->groups[ng - 1].mem_hi = ff_pos;
+      }
    }
    mgr->ngroups = ng;
 
@@ -6967,6 +7616,38 @@ static void svsim_attach_kernel(rt_svsim_mgr_t *mgr)
    rt_model_t *m = mgr->model;
    mgr->checker_verify = (m != NULL && rt_checker_verify_enabled(m));
    mgr->report_own = rt_engine_can_claim(m);
+   mgr->ccone_own = mgr->report_own;
+
+   if (mgr->nccones > 0) {
+      if (!mgr->ccone_own) {
+         // C-cone kernel assertions and helpers stayed active (verify / VPI /
+         // debugger): ensure every net they read, disable, or clock on is
+         // published to kernel signals.
+         for (uint32_t i = 0; i < mgr->nccones; i++) {
+            const svsim_ccone_rt_t *cc = &(mgr->ccones[i]);
+            const svsim_inst_t *inst = &(mgr->insts.items[cc->inst]);
+            const svsim_desc_t *d = &(inst->mod->desc);
+            const svsim_ccone_desc_t *ccd = &(d->ccones[cc->local]);
+            const uint32_t cg = inst->net_ids[d->edges[ccd->edge].net];
+            if (mgr->nets[cg].sig != NULL)
+               mgr->nets[cg].sig->shared.flags |= SIG_F_EXT_READ;
+            for (uint32_t r = 0; r < ccd->nreads; r++) {
+               const uint32_t g = inst->net_ids[d->list[ccd->reads + r]];
+               if (mgr->nets[g].sig != NULL)
+                  mgr->nets[g].sig->shared.flags |= SIG_F_EXT_READ;
+            }
+            for (uint32_t r = 0; r < ccd->ndis_nets; r++) {
+               const uint32_t g = inst->net_ids[d->list[ccd->dis_nets + r]];
+               if (mgr->nets[g].sig != NULL)
+                  mgr->nets[g].sig->shared.flags |= SIG_F_EXT_READ;
+            }
+         }
+      }
+      if (m != NULL && (mgr->ccone_own || mgr->checker_verify)) {
+         for (uint32_t i = 0; i < mgr->nccones; i++)
+            svsim_bind_ccone(mgr, &(mgr->ccones[i]));
+      }
+   }
 
    if (mgr->n_reports > 0) {
       if (!mgr->report_own) {
@@ -7172,6 +7853,18 @@ static void svsim_find_dead(rt_svsim_mgr_t *mgr)
    for (uint32_t g = 0; g < nnets; g++) {
       if ((mgr->hot[g].flags & seen) || named[g])
          MAKE_LIVE(g);
+   }
+
+   for (uint32_t i = 0; i < mgr->nccones; i++) {
+      const svsim_ccone_rt_t *cc = &(mgr->ccones[i]);
+      const svsim_inst_t *inst = &(mgr->insts.items[cc->inst]);
+      const svsim_desc_t *d = &(inst->mod->desc);
+      const svsim_ccone_desc_t *ccd = &(d->ccones[cc->local]);
+      MAKE_LIVE(inst->net_ids[d->edges[ccd->edge].net]);
+      for (uint32_t r = 0; r < ccd->nreads; r++)
+         MAKE_LIVE(inst->net_ids[d->list[ccd->reads + r]]);
+      for (uint32_t r = 0; r < ccd->ndis_nets; r++)
+         MAKE_LIVE(inst->net_ids[d->list[ccd->dis_nets + r]]);
    }
 
    for (uint32_t id = 0; id < ncones; id++) {
@@ -7724,6 +8417,82 @@ static void svsim_pack_meta_slab(rt_svsim_mgr_t *mgr)
    }
 }
 
+static void svsim_refresh_sampled_ptrs(rt_svsim_mgr_t *mgr)
+{
+   for (uint32_t i = 0; i < mgr->n_sampled_copies; i++) {
+      svsim_sampled_copy_t *sc = &(mgr->sampled_copies[i]);
+      sc->src_a = net_a(mgr, sc->net);
+      sc->src_b = net_b(mgr, sc->net);
+   }
+}
+
+static bool svsim_init_ccone_hists_inner(rt_model_t *m, rt_svsim_mgr_t *mgr,
+                                         void *arg)
+{
+   (void)m;
+   (void)arg;
+   for (uint32_t i = 0; i < mgr->nccones; i++) {
+      svsim_ccone_rt_t *cc = &(mgr->ccones[i]);
+      if (!(cc->flags & SVSIM_CCF_HAS_HIST) || cc->hist_buf == NULL)
+         continue;
+      const svsim_inst_t *inst = &(mgr->insts.items[cc->inst]);
+      svsim_jit_fn_t *jf = &(inst->mod->ccone_hist_fn[cc->local]);
+      if (jf->jit == NULL)
+         continue;
+      jit_scalar_t *args = svsim_batch_args;
+      args[0].pointer = inst->ctx->inst;
+      args[1].pointer = inst->ccone_shadow;
+      args[2].pointer = cc->hist_buf;
+      (void)svsim_call_jit_fn(jf, args);
+   }
+   return true;
+}
+
+static void svsim_reset_ccones(rt_model_t *m, rt_svsim_mgr_t *mgr)
+{
+   mgr->shadow_step = 0;
+   mgr->ccone_pend.count = 0;
+   mgr->cc_dis_dirty.count = 0;
+   mgr->ccone_wakes.count = 0;
+
+   for (uint32_t i = 0; i < mgr->n_sampled_copies; i++) {
+      svsim_sampled_copy_t *sc = &(mgr->sampled_copies[i]);
+      if (sc->is_port) {
+         if (sc->two_state) {
+            memset(sc->dst_a, 0, (size_t)sc->nwords * sizeof(uint64_t));
+            memset(sc->dst_b, 0, (size_t)sc->nwords * sizeof(uint64_t));
+         }
+         else {
+            const uint64_t tm = top_mask(sc->width);
+            for (uint32_t w = 0; w < sc->nwords; w++) {
+               const uint64_t msk = (w == sc->nwords - 1) ? tm : ~UINT64_C(0);
+               sc->dst_a[w] = msk;
+               sc->dst_b[w] = msk;
+            }
+         }
+      }
+      else {
+         memcpy(sc->dst_a, sc->src_a, (size_t)sc->nwords * sizeof(uint64_t));
+         memcpy(sc->dst_b, sc->src_b, (size_t)sc->nwords * sizeof(uint64_t));
+      }
+   }
+
+   bool any_hist = false;
+   for (uint32_t i = 0; i < mgr->nccones; i++) {
+      svsim_ccone_rt_t *cc = &(mgr->ccones[i]);
+      cc->last_serial = 0;
+      cc->sticky_disable = 0;
+      cc->last_quiet = 0;
+      cc->inputs_dirty = 1;
+      cc->dirty_step = -1;
+      if ((cc->flags & SVSIM_CCF_HAS_HIST) && cc->hist_buf != NULL)
+         any_hist = true;
+   }
+
+   if (any_hist && m != NULL)
+      (void)svsim_run_guarded(m, mgr, svsim_init_ccone_hists_inner, NULL);
+}
+
 static void svsim_build_all(rt_svsim_mgr_t *mgr)
 {
    svsim_finish(mgr);
@@ -7732,6 +8501,7 @@ static void svsim_build_all(rt_svsim_mgr_t *mgr)
    svsim_build_edge_fwd(mgr);
    svsim_build_mtab(mgr);
    svsim_pack_meta_slab(mgr);
+   svsim_refresh_sampled_ptrs(mgr);
 }
 
 static void svsim_mem_fill_plane(uint8_t *plane, uint32_t nelems, uint32_t esz,
@@ -7980,6 +8750,9 @@ void rt_svsim_reset(rt_model_t *m, rt_svsim_mgr_t *mgr)
    mgr->in_defer_flush = false;
    mgr->in_update_loop = false;
    mgr->phase = PHASE_AFTER;
+
+   if (mgr->nccones > 0 || mgr->n_sampled_copies > 0)
+      svsim_reset_ccones(m, mgr);
 }
 
 typedef struct {
@@ -8341,6 +9114,7 @@ void rt_svsim_on_ext_deposit(rt_model_t *m, rt_signal_t *sig)
    rt_svsim_mgr_t *mgr = *rt_svsim_model_ref(m);
    if (mgr == NULL || mgr->sig_map == NULL)
       return;
+   svsim_snapshot_shadows(mgr);
    FOR_SIG_NETS(mgr, sig, g) {
       svsim_check_fwdq(mgr, g);
       svsim_mem_unrelease(mgr, g);
@@ -8476,6 +9250,7 @@ void rt_svsim_hdl_deposit(rt_model_t *m, uint32_t g, uint32_t offset,
 
    rt_svsim_mgr_t *mgr = *rt_svsim_model_ref(m);
    assert(mgr != NULL && g < mgr->nnets);
+   svsim_snapshot_shadows(mgr);
    svsim_check_fwdq(mgr, g);
    svsim_arm_writers(mgr, g);
    if (unlikely(mgr->cen != NULL))
@@ -8604,6 +9379,8 @@ bool rt_svsim_put_bytes(rt_model_t *m, rt_signal_t *sig,
                         bool is_force)
 {
    rt_svsim_mgr_t *mgr = *rt_svsim_model_ref(m);
+   if (mgr != NULL)
+      svsim_snapshot_shadows(mgr);
    rt_svsim_mem_unrelease(m, sig);   // Before the kernel copy changes
 
    uint8_t buf[64], *two = NULL;
@@ -8644,6 +9421,9 @@ bool rt_svsim_put_packed(rt_model_t *m, rt_signal_t *sig, uint32_t msb_off,
                          uint32_t count, uint64_t a_val, uint64_t b_val,
                          uint32_t src_flags, bool is_force)
 {
+   rt_svsim_mgr_t *mgr = *rt_svsim_model_ref(m);
+   if (mgr != NULL)
+      svsim_snapshot_shadows(mgr);
    rt_svsim_mem_unrelease(m, sig);   // Before the kernel copy changes
    svsim_sync_before_partial_write(m, sig);
 
@@ -8697,6 +9477,7 @@ bool rt_svsim_vpi_release_slice(rt_model_t *m, rt_signal_t *sig,
    if (mgr == NULL || mgr->sig_map == NULL)
       return false;
 
+   svsim_snapshot_shadows(mgr);
    rt_svsim_mem_unrelease(m, sig);
    model_svsim_release(m, sig, offset, count);
 
@@ -8746,6 +9527,7 @@ void rt_svsim_release_now(rt_model_t *m, rt_signal_t *sig)
        || svsim_batch_args != NULL || bits_empty(&(mgr->l0)))
       return;
 
+   svsim_snapshot_shadows(mgr);
    (void)svsim_run_guarded(m, mgr, svsim_settle_now, NULL);
 }
 

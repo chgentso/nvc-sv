@@ -98,6 +98,17 @@ void model_svsim_init_event(rt_model_t *m, rt_signal_t *s, uint32_t offset,
 void model_svsim_t0_event(rt_model_t *m, rt_signal_t *s, uint32_t offset,
                           uint32_t count);
 void watch_set_inline_svsim(rt_watch_t *w, bool enable);
+void model_svsim_wake_sva_procs(rt_model_t *m, rt_proc_t **procs,
+                                uint32_t count);
+bool model_svsim_read_int_sig(rt_signal_t *sig);
+void model_svsim_clear_int_sig(rt_signal_t *sig);
+void rt_checker_verify_register_sva(rt_model_t *m, void *sva,
+                                    bool disable_in_engine);
+void rt_checker_verify_engine_sva(rt_model_t *m, void *sva, uint64_t leaves,
+                                  int disable, bool quiet_skipped,
+                                  bool quiet_state, bool pre_armed,
+                                  bool post_armed, bool has_pass);
+void rt_checker_verify_sva_step_end(rt_model_t *m);
 
 // Manager and registration (svsim-rt.c)
 rt_svsim_mgr_t *rt_svsim_mgr_new(rt_model_t *m, const svsim_kernel_ops_t *ops,
@@ -150,6 +161,8 @@ void rt_svsim_set_update_loop(rt_svsim_mgr_t *mgr, bool active);
 bool rt_svsim_has_dirty(rt_svsim_mgr_t *mgr);
 bool rt_svsim_has_commits(rt_svsim_mgr_t *mgr);
 void rt_svsim_commit(rt_model_t *m, rt_svsim_mgr_t *mgr);
+bool rt_svsim_has_ccone_pend(rt_svsim_mgr_t *mgr);
+void rt_svsim_eval_ccones(rt_model_t *m, rt_svsim_mgr_t *mgr);
 
 // External access to svsim-owned signals (forwarded from island.c)
 void rt_svsim_sync_to_signal(rt_model_t *m, rt_signal_t *sig);

@@ -25,6 +25,7 @@
 #include "svsim/svsim-auto.h"
 #include "vlog/vlog-island.h"
 #include "vlog/vlog-node.h"
+#include "vlog/vlog-util.h"
 
 #include <assert.h>
 #include <inttypes.h>
@@ -82,7 +83,8 @@ typedef struct {
 typedef struct {
    bool           analysed;
    uint32_t       procs;      // All processes of the body
-   uint32_t       eligible;   // Processes the island analysis accepts
+   uint32_t       rtl_eligible; // RTL processes the island analysis accepts
+   uint32_t       eligible;   // RTL + absorbed SVA processes
    uint32_t       ff;         // Flip-flop processes among them
    uint32_t       kernel;     // Kernel processes that write nets
    uint32_t       quiet;      // Other kernel processes (no initial)
@@ -114,7 +116,7 @@ typedef struct {
    bool             analyse;
    uint32_t         insts;
    uint32_t         stmts;
-   uint64_t         procs, eligible, ff, kernel, quiet, sva, initial, whole;
+   uint64_t         procs, rtl_eligible, eligible, ff, kernel, quiet, sva, initial, whole;
    uint64_t         net_bits, port_bits, nodes, wide_bits;
    ihash_t         *groups;
    uint32_t         ngroups;
@@ -279,10 +281,96 @@ static void body_ports(vlog_node_t body, auto_body_t *info)
    }
 }
 
+static bool auto_cc_sig_ok(const vlog_island_t *isl, int32_t sig_idx,
+                           vlog_node_t decl)
+{
+   if (isl != NULL && sig_idx >= 0 && sig_idx < (int32_t)isl->nsigs)
+      return isl->sigs[sig_idx].nelems == 1;
+   if (decl == NULL)
+      return false;
+   if (vlog_kind(decl) == V_PORT_DECL && vlog_has_ref(decl))
+      decl = vlog_ref(decl);
+   const vlog_kind_t dk = vlog_kind(decl);
+   if (dk != V_VAR_DECL && dk != V_NET_DECL)
+      return false;
+   if (!vlog_has_type(decl) || vlog_is_real(decl) || vlog_ranges(decl) != 0)
+      return false;
+   vlog_node_t t = vlog_type(decl);
+   return t != NULL && !vlog_is_dynamic_type(t)
+      && vlog_size(t) > 0 && vlog_size(decl) == 1;
+}
+
+static void body_count_svsim_ccones(const vlog_island_plan_t *plan,
+                                    uint32_t *n_cc_out, uint32_t *n_hlp_out)
+{
+   *n_cc_out = 0;
+   *n_hlp_out = 0;
+   if (plan->nislands > 1)
+      return;
+
+   const vlog_island_t *isl = plan->nislands == 1 ? plan->islands[0] : NULL;
+   const island_ccone_t *ccones = isl != NULL ? isl->ccones : plan->ccones;
+   const uint32_t nccones = isl != NULL ? isl->nccones : plan->nccones;
+   const island_ccone_helper_t *helpers =
+      isl != NULL ? isl->ccone_helpers : plan->ccone_helpers;
+   const uint32_t nhelpers =
+      isl != NULL ? isl->nccone_helpers : plan->nccone_helpers;
+   if (nccones == 0)
+      return;
+
+   bool *cc_ok LOCAL = xcalloc_array(nccones, sizeof(bool));
+   uint32_t n_cc = 0;
+   for (uint32_t i = 0; i < nccones; i++) {
+      const island_ccone_t *cc = &(ccones[i]);
+      vlog_node_t reg = cc->orig_stmt != NULL ? cc->orig_stmt : cc->stmt;
+      bool ok = cc->proc_id != 0 && reg != NULL && vlog_has_ident(reg)
+         && auto_cc_sig_ok(isl, cc->clk_sig, cc->clock_decl);
+      for (uint32_t r = 0; ok && r < cc->nread_decls; r++)
+         ok = auto_cc_sig_ok(isl, cc->read_sigs[r], cc->read_decls[r]);
+      for (uint32_t r = 0; ok && r < cc->ndisable_decls; r++)
+         ok = auto_cc_sig_ok(isl, cc->disable_sigs[r], cc->disable_decls[r]);
+      for (uint32_t h = 0; ok && h < cc->nhists; h++)
+         ok = cc->hists[h].width > 0;
+      cc_ok[i] = ok;
+      n_cc += ok;
+   }
+
+   uint32_t n_hlp = 0;
+   if (n_cc > 0) {
+      for (uint32_t i = 0; i < nhelpers; i++) {
+         const island_ccone_helper_t *h = &(helpers[i]);
+         if (!h->replaceable || h->proc_id == 0)
+            continue;
+         bool blocked = false;
+         if (n_cc < nccones) {
+            for (uint32_t j = 0; j < nccones && !blocked; j++) {
+               if (cc_ok[j])
+                  continue;
+               const island_ccone_t *rc = &(ccones[j]);
+               if (h->kind == CCONE_HELPER_TICK_SYNC)
+                  blocked = (rc->tick_sync_stmt == h->stmt);
+               else if (h->kind == CCONE_HELPER_DISABLE_WATCH)
+                  blocked = (rc->disable_watch_stmt == h->stmt);
+               else if (h->kind == CCONE_HELPER_POSTPONED_SAMPLE) {
+                  for (uint32_t r = 0; r < rc->nread_decls && !blocked; r++)
+                     blocked = (rc->sampled_var_decls[r] == h->target_decl);
+               }
+            }
+         }
+         if (!blocked)
+            n_hlp++;
+      }
+   }
+
+   *n_cc_out = n_cc;
+   *n_hlp_out = n_hlp;
+}
+
 static void body_take_plan(vlog_node_t body, auto_body_t *info,
                            const vlog_island_plan_t *plan)
 {
    info->procs = plan->n_total_procs;
+   info->rtl_eligible = plan->n_fused_procs;
    info->eligible = plan->n_fused_procs;
    info->initial = plan->proc_eject_counts[IPROC_EJ_INITIAL]
       + plan->proc_eject_counts[IPROC_EJ_FINAL];
@@ -316,6 +404,18 @@ static void body_take_plan(vlog_node_t body, auto_body_t *info,
       }
    }
    hset_free(decls);
+
+   // Count svsim-absorbed concurrent SVA C-cones and replaceable helpers as
+   // eligible (moving them out of quiet/sva without shrinking procs, so
+   // absorbing SVA raises takeover and never demotes wide datapaths).
+   uint32_t n_cc = 0, n_hlp = 0;
+   body_count_svsim_ccones(plan, &n_cc, &n_hlp);
+   const uint32_t n_abs = n_cc + n_hlp;
+   if (n_abs > 0) {
+      info->eligible += n_abs;
+      info->quiet = info->quiet > n_abs ? info->quiet - n_abs : 0;
+      info->sva = info->sva > n_abs ? info->sva - n_abs : 0;
+   }
 
    for (uint32_t i = 0; i < plan->nislands; i++) {
       const vlog_island_t *isl = plan->islands[i];
@@ -461,8 +561,9 @@ static void unit_add_body(auto_unit_t *u, level_list_t *stack,
       return;
    }
 
-   u->procs    += info->procs;
-   u->eligible += info->eligible;
+   u->procs        += info->procs;
+   u->rtl_eligible += info->rtl_eligible;
+   u->eligible     += info->eligible;
    u->ff       += info->ff;
    u->kernel   += info->kernel;
    u->quiet    += info->quiet;
@@ -620,7 +721,7 @@ static bool decide_unit(level_list_t *stack, tree_t root, bool top_group,
    // cones a change reaches rather than whole islands, which pays even
    // with fewer processes and more kernel processes
    const bool wide = u.wide_bits >= lim.min_wide
-      && u.wide_bits >= lim.wide_per_proc * MAX(u.eligible, 1);
+      && u.wide_bits >= lim.wide_per_proc * MAX(u.rtl_eligible, 1);
    const double max_kernel = wide ? 2 * lim.max_kernel : lim.max_kernel;
 
    // Many flip-flops: svsim skips the state that does not change

@@ -32,11 +32,12 @@ strip_noise ver.raw ver.txt
 diff -u off.txt ver.txt
 
 NVC_SVSIM_STATS=1 nvc --work=wfast -a "$SV" -e --sv-engine=fast vlog_island_report1 > fast_elab.txt 2>&1
-grep -q "SVSIM-DESC: WFAST.REP1_DUT#0 .*ejected:.*sva_helper=" fast_elab.txt
-grep -q "SVSIM-DESC: WFAST.REP1_DUT#0 .*sva_kernel=1" fast_elab.txt
+grep -q "SVSIM-DESC: WFAST.REP1_DUT#0 .*ccone=1 ccone_helper=4" fast_elab.txt
 grep -q "SVSIM-DESC: WFAST.REP1_DUT#0 .*syscall=1" fast_elab.txt
 grep -q "SVSIM-DESC: WFAST.REP1_DUT#0 .*report=1 dead_report=1" fast_elab.txt
 ! grep -q "SVSIM-DESC: WFAST.REP1_DUT#0 .*ejected:.*report=" fast_elab.txt
+! grep -q "SVSIM-DESC: WFAST.REP1_DUT#0 .*ejected:.*sva_helper=" fast_elab.txt
+! grep -q "SVSIM-DESC: WFAST.REP1_DUT#0 .*ejected:.*sva_kernel=" fast_elab.txt
 
 nvc --work=wfast -r vlog_island_report1 > fast.raw 2>&1
 strip_noise fast.raw fast.txt

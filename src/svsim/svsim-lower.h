@@ -68,12 +68,14 @@ typedef enum {
 typedef struct _svsim_model svsim_model_t;
 
 typedef struct {
-   hset_t        *owned_stmts;   // Processes and assigns lowered as cones
-   hset_t        *report_stmts;  // Owned R-cone report processes (kernel stays)
-   svsim_model_t *model;         // Cones, nets and the descriptor
-   void          *desc;          // Module descriptor blob
+   hset_t        *owned_stmts;       // Processes and assigns lowered as cones
+   hset_t        *report_stmts;      // Owned R-cone report processes (kernel stays)
+   hset_t        *ccone_stmts;       // Owned C-cone SVA processes (kernel action tail stays)
+   hset_t        *ccone_helper_stmts;// Owned replaceable SVA helper processes
+   svsim_model_t *model;             // Cones, nets and the descriptor
+   void          *desc;              // Module descriptor blob
    size_t         desc_size;
-   bool           takeover;      // Cones replace the island lowering
+   bool           takeover;          // Cones replace the island lowering
 } vlog_svsim_ctx_t;
 
 // Design-level decision for the current lowering run
@@ -121,6 +123,20 @@ static inline bool vlog_svsim_owns_report(const vlog_svsim_ctx_t *ctx,
 {
    return ctx != NULL && ctx->report_stmts != NULL
       && hset_contains(ctx->report_stmts, stmt);
+}
+
+static inline bool vlog_svsim_owns_ccone(const vlog_svsim_ctx_t *ctx,
+                                         void *stmt)
+{
+   return ctx != NULL && ctx->ccone_stmts != NULL
+      && hset_contains(ctx->ccone_stmts, stmt);
+}
+
+static inline bool vlog_svsim_owns_ccone_helper(const vlog_svsim_ctx_t *ctx,
+                                                void *stmt)
+{
+   return ctx != NULL && ctx->ccone_helper_stmts != NULL
+      && hset_contains(ctx->ccone_helper_stmts, stmt);
 }
 
 #endif  // _SVSIM_LOWER_H

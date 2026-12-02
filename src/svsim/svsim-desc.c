@@ -25,23 +25,30 @@
 typedef A(svsim_net_desc_t) net_list_t;
 typedef A(svsim_cone_desc_t) cone_list_t;
 typedef A(svsim_edge_desc_t) edge_list_t;
+typedef A(svsim_ccone_desc_t) ccone_list_t;
+typedef A(svsim_sampled_desc_t) sampled_list_t;
 typedef A(uint32_t) u32_list_t;
 typedef A(char) char_list_t;
 
 struct _svsim_desc_builder {
-   net_list_t  nets;
-   cone_list_t cones;
-   edge_list_t edges;
-   u32_list_t  list;
-   char_list_t strtab;
-   uint32_t    name;
-   uint32_t    block_words;
-   uint32_t    nports;
-   uint32_t    nmems;
-   uint32_t    shadow_words;
-   uint32_t    nchunks;
-   uint32_t    dead_reports;
-   uint32_t    ndead_reports;
+   net_list_t     nets;
+   cone_list_t    cones;
+   edge_list_t    edges;
+   ccone_list_t   ccones;
+   sampled_list_t sampled;
+   u32_list_t     list;
+   char_list_t    strtab;
+   uint32_t       name;
+   uint32_t       block_words;
+   uint32_t       nports;
+   uint32_t       nmems;
+   uint32_t       shadow_words;
+   uint32_t       shadow_bytes;
+   uint32_t       nchunks;
+   uint32_t       dead_reports;
+   uint32_t       ndead_reports;
+   uint32_t       ccone_helpers;
+   uint32_t       nccone_helpers;
 };
 
 static inline size_t svsim_align8(size_t n)
@@ -65,6 +72,8 @@ void svsim_desc_builder_free(svsim_desc_builder_t *b)
    ACLEAR(b->nets);
    ACLEAR(b->cones);
    ACLEAR(b->edges);
+   ACLEAR(b->ccones);
+   ACLEAR(b->sampled);
    ACLEAR(b->list);
    ACLEAR(b->strtab);
    free(b);
@@ -238,12 +247,83 @@ void svsim_desc_set_dead_reports(svsim_desc_builder_t *b,
    }
 }
 
+void svsim_desc_add_sampled(svsim_desc_builder_t *b, uint32_t net,
+                            uint32_t a_off, uint32_t b_off, uint32_t nwords)
+{
+   assert(net < b->nets.count && nwords > 0);
+   svsim_sampled_desc_t s = {
+      .net    = net,
+      .a_off  = a_off,
+      .b_off  = b_off,
+      .nwords = nwords,
+   };
+   APUSH(b->sampled, s);
+}
+
+void svsim_desc_set_shadow_bytes(svsim_desc_builder_t *b, uint32_t bytes)
+{
+   b->shadow_bytes = bytes;
+}
+
+uint32_t svsim_desc_add_ccone(svsim_desc_builder_t *b, uint32_t proc_id,
+                              uint32_t edge, uint32_t flags, uint32_t nleaves,
+                              uint32_t hist_bytes, const uint32_t *reads,
+                              uint32_t nreads, const uint32_t *dis_nets,
+                              uint32_t ndis_nets, uint32_t dis_bytes,
+                              const char *name)
+{
+   assert(proc_id != 0 && edge < b->edges.count);
+
+   const uint32_t r_off = b->list.count;
+   for (uint32_t i = 0; i < nreads; i++) {
+      assert(reads[i] < b->nets.count);
+      APUSH(b->list, reads[i]);
+   }
+   const uint32_t d_off = b->list.count;
+   for (uint32_t i = 0; i < ndis_nets; i++) {
+      assert(dis_nets[i] < b->nets.count);
+      APUSH(b->list, dis_nets[i]);
+   }
+
+   svsim_ccone_desc_t cc = {
+      .proc_id    = proc_id,
+      .edge       = edge,
+      .flags      = flags,
+      .nleaves    = nleaves,
+      .hist_bytes = hist_bytes,
+      .reads      = r_off,
+      .nreads     = nreads,
+      .dis_nets   = d_off,
+      .ndis_nets  = ndis_nets,
+      .dis_bytes  = dis_bytes,
+      .name       = svsim_desc_add_string(b, name),
+   };
+   APUSH(b->ccones, cc);
+   return b->ccones.count - 1;
+}
+
+void svsim_desc_set_ccone_helpers(svsim_desc_builder_t *b,
+                                  const uint32_t *proc_ids, uint32_t n)
+{
+   assert(b->nccone_helpers == 0);
+   if (n == 0)
+      return;
+   b->ccone_helpers = b->list.count;
+   b->nccone_helpers = n;
+   for (uint32_t i = 0; i < n; i++) {
+      assert(proc_ids[i] != 0);
+      APUSH(b->list, proc_ids[i]);
+   }
+}
+
 void svsim_desc_set_shadow_words(svsim_desc_builder_t *b, uint32_t words)
 {
    b->shadow_words = words;
 }
 
-_Static_assert(sizeof(svsim_desc_header_t) == 72, "svsim_desc_header_t size");
+_Static_assert(sizeof(svsim_desc_header_t) == 96, "svsim_desc_header_t size");
+_Static_assert(sizeof(svsim_ccone_desc_t) == 48, "svsim_ccone_desc_t size");
+_Static_assert(sizeof(svsim_sampled_desc_t) == 16, "svsim_sampled_desc_t size");
 
 void *svsim_desc_finish(svsim_desc_builder_t *b, size_t *size)
 {
@@ -270,36 +350,46 @@ void *svsim_desc_finish(svsim_desc_builder_t *b, size_t *size)
    }
    b->block_words = off;
 
-   const size_t s_hdr   = svsim_align8(sizeof(svsim_desc_header_t));
-   const size_t s_nets  = svsim_align8(b->nets.count * sizeof(svsim_net_desc_t));
-   const size_t s_cones =
+   const size_t s_hdr    = svsim_align8(sizeof(svsim_desc_header_t));
+   const size_t s_nets   = svsim_align8(b->nets.count * sizeof(svsim_net_desc_t));
+   const size_t s_cones  =
       svsim_align8(b->cones.count * sizeof(svsim_cone_desc_t));
-   const size_t s_edges =
+   const size_t s_edges  =
       svsim_align8(b->edges.count * sizeof(svsim_edge_desc_t));
-   const size_t s_list  = svsim_align8(b->list.count * sizeof(uint32_t));
-   const size_t s_str   = svsim_align8(b->strtab.count);
-   const size_t total = s_hdr + s_nets + s_cones + s_edges + s_list + s_str;
+   const size_t s_ccones =
+      svsim_align8(b->ccones.count * sizeof(svsim_ccone_desc_t));
+   const size_t s_samp   =
+      svsim_align8(b->sampled.count * sizeof(svsim_sampled_desc_t));
+   const size_t s_list   = svsim_align8(b->list.count * sizeof(uint32_t));
+   const size_t s_str    = svsim_align8(b->strtab.count);
+   const size_t total = s_hdr + s_nets + s_cones + s_edges + s_ccones
+      + s_samp + s_list + s_str;
 
    char *blob = xcalloc(total);
 
    svsim_desc_header_t *h = (svsim_desc_header_t *)blob;
-   h->magic        = SVSIM_DESC_MAGIC;
-   h->abi          = SVSIM_ABI_VERSION;
-   h->nnets        = b->nets.count;
-   h->ncones       = b->cones.count;
-   h->nedges       = b->edges.count;
-   h->nlist        = b->list.count;
-   h->nchunks      = b->nchunks;
-   h->nports       = b->nports;
-   h->nmems        = b->nmems;
-   h->block_words  = b->block_words;
-   h->shadow_words = b->shadow_words;
-   h->strtab_bytes = b->strtab.count;
-   h->name         = b->name;
-   h->ff_words     = ff_words;
-   h->dead_reports = b->dead_reports;
-   h->ndead_reports = b->ndead_reports;
-   h->total_bytes  = total;
+   h->magic          = SVSIM_DESC_MAGIC;
+   h->abi            = SVSIM_ABI_VERSION;
+   h->nnets          = b->nets.count;
+   h->ncones         = b->cones.count;
+   h->nedges         = b->edges.count;
+   h->nlist          = b->list.count;
+   h->nchunks        = b->nchunks;
+   h->nports         = b->nports;
+   h->nmems          = b->nmems;
+   h->block_words    = b->block_words;
+   h->shadow_words   = b->shadow_words;
+   h->strtab_bytes   = b->strtab.count;
+   h->name           = b->name;
+   h->ff_words       = ff_words;
+   h->dead_reports   = b->dead_reports;
+   h->ndead_reports  = b->ndead_reports;
+   h->nccones        = b->ccones.count;
+   h->nsampled       = b->sampled.count;
+   h->shadow_bytes   = b->shadow_bytes;
+   h->ccone_helpers  = b->ccone_helpers;
+   h->nccone_helpers = b->nccone_helpers;
+   h->total_bytes    = total;
 
    char *p = blob + s_hdr;
    if (b->nets.count > 0)
@@ -311,6 +401,13 @@ void *svsim_desc_finish(svsim_desc_builder_t *b, size_t *size)
    if (b->edges.count > 0)
       memcpy(p, b->edges.items, b->edges.count * sizeof(svsim_edge_desc_t));
    p += s_edges;
+   if (b->ccones.count > 0)
+      memcpy(p, b->ccones.items, b->ccones.count * sizeof(svsim_ccone_desc_t));
+   p += s_ccones;
+   if (b->sampled.count > 0)
+      memcpy(p, b->sampled.items,
+             b->sampled.count * sizeof(svsim_sampled_desc_t));
+   p += s_samp;
    if (b->list.count > 0)
       memcpy(p, b->list.items, b->list.count * sizeof(uint32_t));
    p += s_list;
@@ -342,26 +439,37 @@ bool svsim_desc_parse(const void *blob, size_t size, svsim_desc_t *out,
    else if (h->total_bytes != size)
       DESC_FAIL("descriptor size mismatch");
 
-   const size_t s_hdr   = svsim_align8(sizeof(svsim_desc_header_t));
-   const size_t s_nets  = svsim_align8((size_t)h->nnets
-                                       * sizeof(svsim_net_desc_t));
-   const size_t s_cones = svsim_align8((size_t)h->ncones
-                                       * sizeof(svsim_cone_desc_t));
-   const size_t s_edges = svsim_align8((size_t)h->nedges
-                                       * sizeof(svsim_edge_desc_t));
-   const size_t s_list  = svsim_align8((size_t)h->nlist * sizeof(uint32_t));
-   const size_t s_str   = svsim_align8(h->strtab_bytes);
+   const size_t s_hdr    = svsim_align8(sizeof(svsim_desc_header_t));
+   const size_t s_nets   = svsim_align8((size_t)h->nnets
+                                        * sizeof(svsim_net_desc_t));
+   const size_t s_cones  = svsim_align8((size_t)h->ncones
+                                        * sizeof(svsim_cone_desc_t));
+   const size_t s_edges  = svsim_align8((size_t)h->nedges
+                                        * sizeof(svsim_edge_desc_t));
+   const size_t s_ccones = svsim_align8((size_t)h->nccones
+                                        * sizeof(svsim_ccone_desc_t));
+   const size_t s_samp   = svsim_align8((size_t)h->nsampled
+                                        * sizeof(svsim_sampled_desc_t));
+   const size_t s_list   = svsim_align8((size_t)h->nlist * sizeof(uint32_t));
+   const size_t s_str    = svsim_align8(h->strtab_bytes);
 
-   if (s_hdr + s_nets + s_cones + s_edges + s_list + s_str != size)
+   if (s_hdr + s_nets + s_cones + s_edges + s_ccones + s_samp
+       + s_list + s_str != size)
       DESC_FAIL("descriptor section sizes do not add up");
 
    const char *base = blob;
-   out->hdr    = h;
-   out->nets   = (const svsim_net_desc_t *)(base + s_hdr);
-   out->cones  = (const svsim_cone_desc_t *)(base + s_hdr + s_nets);
-   out->edges  = (const svsim_edge_desc_t *)(base + s_hdr + s_nets + s_cones);
-   out->list   = (const uint32_t *)(base + s_hdr + s_nets + s_cones + s_edges);
-   out->strtab = base + s_hdr + s_nets + s_cones + s_edges + s_list;
+   out->hdr     = h;
+   out->nets    = (const svsim_net_desc_t *)(base + s_hdr);
+   out->cones   = (const svsim_cone_desc_t *)(base + s_hdr + s_nets);
+   out->edges   = (const svsim_edge_desc_t *)(base + s_hdr + s_nets + s_cones);
+   out->ccones  = (const svsim_ccone_desc_t *)(base + s_hdr + s_nets + s_cones
+                                               + s_edges);
+   out->sampled = (const svsim_sampled_desc_t *)(base + s_hdr + s_nets + s_cones
+                                                 + s_edges + s_ccones);
+   out->list    = (const uint32_t *)(base + s_hdr + s_nets + s_cones + s_edges
+                                     + s_ccones + s_samp);
+   out->strtab  = base + s_hdr + s_nets + s_cones + s_edges + s_ccones
+      + s_samp + s_list;
 
    if (h->strtab_bytes == 0 || out->strtab[0] != '\0'
        || out->strtab[h->strtab_bytes - 1] != '\0')
@@ -372,9 +480,15 @@ bool svsim_desc_parse(const void *blob, size_t size, svsim_desc_t *out,
       DESC_FAIL("ff_words exceeds block_words");
    else if ((uint64_t)h->dead_reports + h->ndead_reports > h->nlist)
       DESC_FAIL("dead_reports outside the list table");
+   else if ((uint64_t)h->ccone_helpers + h->nccone_helpers > h->nlist)
+      DESC_FAIL("ccone_helpers outside the list table");
    for (uint32_t i = 0; i < h->ndead_reports; i++) {
       if (out->list[h->dead_reports + i] == 0)
          DESC_FAIL("zero dead report proc_id");
+   }
+   for (uint32_t i = 0; i < h->nccone_helpers; i++) {
+      if (out->list[h->ccone_helpers + i] == 0)
+         DESC_FAIL("zero ccone helper proc_id");
    }
 
    for (uint32_t i = 0; i < h->nnets; i++) {
@@ -455,6 +569,34 @@ bool svsim_desc_parse(const void *blob, size_t size, svsim_desc_t *out,
                    * out->nets[t[0]].nelems)
                DESC_FAIL("bad cone event expression");
          }
+      }
+   }
+
+   for (uint32_t i = 0; i < h->nsampled; i++) {
+      const svsim_sampled_desc_t *s = &(out->sampled[i]);
+      if (s->net >= h->nnets || s->nwords == 0)
+         DESC_FAIL("bad sampled net");
+      if ((uint64_t)s->a_off + (uint64_t)s->nwords * 8u > h->shadow_bytes
+          || (uint64_t)s->b_off + (uint64_t)s->nwords * 8u > h->shadow_bytes)
+         DESC_FAIL("sampled net outside shadow buffer");
+   }
+
+   for (uint32_t i = 0; i < h->nccones; i++) {
+      const svsim_ccone_desc_t *cc = &(out->ccones[i]);
+      if (cc->proc_id == 0 || cc->edge >= h->nedges)
+         DESC_FAIL("bad ccone descriptor");
+      if (cc->name >= h->strtab_bytes)
+         DESC_FAIL("bad ccone name");
+      if ((uint64_t)cc->reads + cc->nreads > h->nlist
+          || (uint64_t)cc->dis_nets + cc->ndis_nets > h->nlist)
+         DESC_FAIL("ccone net list outside the list table");
+      for (uint32_t j = 0; j < cc->nreads; j++) {
+         if (out->list[cc->reads + j] >= h->nnets)
+            DESC_FAIL("bad ccone read");
+      }
+      for (uint32_t j = 0; j < cc->ndis_nets; j++) {
+         if (out->list[cc->dis_nets + j] >= h->nnets)
+            DESC_FAIL("bad ccone disable net");
       }
    }
 

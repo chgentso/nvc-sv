@@ -122,15 +122,39 @@ typedef struct {
    bool        is_port;    // A port of the body
 } sobs_t;
 
+typedef struct {
+   uint32_t  cc_idx;       // Index in isl->ccones[]
+   uint32_t  edge;         // Index in model edges[]
+   uint32_t  flags;        // svsim_ccone_flags_t
+   uint32_t  clk_sig;      // Resolved signal index [0 .. nnets)
+   uint32_t *read_sigs;    // [cc->nread_decls] resolved signal indices
+   uint32_t *dis_sigs;     // [cc->ndisable_decls] resolved signal indices
+   uint32_t *dis_a_off;    // [cc->ndisable_decls] byte off in live_buf
+   uint32_t *dis_b_off;    // [cc->ndisable_decls] byte off in live_buf
+   uint32_t  dis_bytes;    // Byte size of live_buf for disable_expr
+   uint32_t *hist_a_off;   // [cc->nhists] byte off in hist_state
+   uint32_t *hist_b_off;   // [cc->nhists] byte off in hist_state
+   uint32_t  hist_bytes;   // Byte size of hist_state
+   bool      has_dis_sig;  // Needs __svsim_bind for $disableN
+} scc_t;
+
 struct _svsim_model {
    vlog_node_t         body;
    ident_t             qual;
    vlog_island_plan_t *plan;
+   vlog_island_t      *empty_isl;  // Synthetic empty island for C-cone-only bodies
    const vlog_island_t *isl;
-   snet_t             *nets;       // [isl->nsigs], sig == NULL if unused
+   A(island_sig_t)     cc_extra_sigs; // C-cone-only signals outside isl->sigs[]
+   snet_t             *nets;       // [isl->nsigs + cc_extra_sigs.count]
    uint32_t            nnets;
    A(scone_t)          cones;
    A(sedge_t)          edges;
+   A(scc_t)            ccones;            // Accepted concurrent SVA C-cones
+   u32_list_t          ccone_helpers;     // Indices into isl->ccone_helpers[]
+   u32_list_t          cc_sampled;        // Unique isl->sigs[] indices needing shadow
+   uint32_t           *cc_shadow_a;       // [isl->nsigs] shadow a_off
+   uint32_t           *cc_shadow_b;       // [isl->nsigs] shadow b_off
+   uint32_t            cc_shadow_bytes;   // Per-instance shadow buffer size
    u32_list_t          dead_reports;      // 1-based proc_ids of dead R-cones
    u32_list_t          dead_report_procs; // isl->procs indices of dead R-cones
    uint32_t           *proc_cone;  // [isl->nprocs] or SVSIM_NONE
@@ -323,6 +347,21 @@ static void svsim_model_free(svsim_model_t *m)
    }
    ACLEAR(m->cones);
    ACLEAR(m->edges);
+   for (uint32_t i = 0; i < m->ccones.count; i++) {
+      free(m->ccones.items[i].read_sigs);
+      free(m->ccones.items[i].dis_sigs);
+      free(m->ccones.items[i].dis_a_off);
+      free(m->ccones.items[i].dis_b_off);
+      free(m->ccones.items[i].hist_a_off);
+      free(m->ccones.items[i].hist_b_off);
+   }
+   ACLEAR(m->ccones);
+   ACLEAR(m->ccone_helpers);
+   ACLEAR(m->cc_sampled);
+   ACLEAR(m->cc_extra_sigs);
+   free(m->cc_shadow_a);
+   free(m->cc_shadow_b);
+   free(m->empty_isl);
    ACLEAR(m->dead_reports);
    ACLEAR(m->dead_report_procs);
    ACLEAR(m->obs);
@@ -740,6 +779,312 @@ static void classify_procs(svsim_model_t *m, mir_unit_t *inst_mu)
    hset_free(gen_ej);
 }
 
+static inline const island_sig_t *svsim_model_sig(const svsim_model_t *m,
+                                                  uint32_t s)
+{
+   if (s < m->isl->nsigs)
+      return &(m->isl->sigs[s]);
+   assert(s - m->isl->nsigs < m->cc_extra_sigs.count);
+   return &(m->cc_extra_sigs.items[s - m->isl->nsigs]);
+}
+
+static bool svsim_type_two_state(vlog_node_t type)
+{
+   if (type == NULL)
+      return false;
+   if (vlog_kind(type) == V_ENUM_DECL) {
+      if (!vlog_has_type(type))
+         return true;
+      return svsim_type_two_state(vlog_get_type(vlog_type(type)));
+   }
+   if (vlog_kind(type) == V_TYPE_DECL)
+      return svsim_type_two_state(vlog_type(type));
+   return vlog_is_two_state(type);
+}
+
+static int32_t svsim_resolve_cc_sig(svsim_model_t *m, mir_unit_t *inst_mu,
+                                    hash_t *port_map, hash_t *extra_map,
+                                    int32_t isl_sig, vlog_node_t decl)
+{
+   const vlog_island_t *isl = m->isl;
+   if (isl_sig >= 0 && isl_sig < (int32_t)isl->nsigs)
+      return isl->sigs[isl_sig].nelems == 1 ? isl_sig : -1;
+
+   if (decl == NULL)
+      return -1;
+   if (vlog_kind(decl) == V_PORT_DECL && vlog_has_ref(decl))
+      decl = vlog_ref(decl);
+
+   void *prev = hash_get(extra_map, decl);
+   if (prev != NULL)
+      return (int32_t)(isl->nsigs + ((uintptr_t)prev - 1));
+
+   const vlog_kind_t dk = vlog_kind(decl);
+   if (dk != V_VAR_DECL && dk != V_NET_DECL)
+      return -1;
+   if ((dk == V_VAR_DECL && (vlog_flags(decl) & VLOG_F_USERNET))
+       || !vlog_has_type(decl) || vlog_is_real(decl))
+      return -1;
+
+   vlog_node_t t = vlog_type(decl);
+   if (t == NULL || vlog_is_dynamic_type(t) || vlog_ranges(decl) != 0)
+      return -1;
+   if (vlog_kind(t) == V_TYPE_DECL && (vlog_flags(t) & VLOG_F_NETTYPE))
+      return -1;
+
+   vlog_node_t base = t;
+   while (base != NULL && vlog_kind(base) == V_TYPE_DECL
+          && vlog_has_type(base))
+      base = vlog_type(base);
+   if (base == NULL)
+      return -1;
+   if (vlog_kind(base) == V_UNION_DECL && (vlog_flags(base) & VLOG_F_TAGGED))
+      return -1;
+   if (vlog_kind(base) == V_DATA_TYPE) {
+      switch (vlog_subkind(base)) {
+      case DT_IMPLICIT:
+      case DT_LOGIC:
+      case DT_INTEGER:
+      case DT_BYTE:
+      case DT_SHORTINT:
+      case DT_INT:
+      case DT_LONGINT:
+      case DT_TIME:
+      case DT_BIT:
+         break;
+      default:
+         return -1;
+      }
+   }
+
+   const uint32_t w = vlog_size(t);
+   const uint32_t n = vlog_size(decl);
+   if (w == 0 || n != 1)
+      return -1;
+
+   int hops = 0;
+   mir_value_t var = mir_search_object(inst_mu, decl, &hops);
+   if (mir_is_null(var) || hops != 0
+       || !mir_points_to(inst_mu, var, MIR_TYPE_SIGNAL))
+      return -1;
+
+   const uint32_t eidx = m->cc_extra_sigs.count;
+   island_sig_t sig = {
+      .decl      = decl,
+      .port      = hash_get(port_map, decl),
+      .name      = vlog_ident(decl),
+      .width     = w,
+      .nelems    = 1,
+      .two_state = svsim_type_two_state(t)
+         || (opt_get_int(OPT_TWO_STATE) >= TWO_STATE_ISLANDS),
+      .nwords    = (w + 63u) / 64u,
+      .sampled   = true,
+   };
+   APUSH(m->cc_extra_sigs, sig);
+   hash_put(extra_map, decl, (void *)(uintptr_t)(eidx + 1));
+   return (int32_t)(isl->nsigs + eidx);
+}
+
+static void classify_ccones(svsim_model_t *m, mir_unit_t *inst_mu, hset_t *hide)
+{
+   const vlog_island_t *isl = m->isl;
+   if (isl->nccones == 0)
+      return;
+
+   hash_t *port_map = hash_new(32);
+   const int ndecls = vlog_decls(m->body);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(m->body, i);
+      if (vlog_kind(d) == V_PORT_DECL && vlog_has_ref(d))
+         hash_put(port_map, vlog_ref(d), d);
+   }
+   hash_t *extra_map = hash_new(32);
+
+   bool *cc_ok LOCAL = xcalloc_array(isl->nccones, sizeof(bool));
+
+   for (uint32_t i = 0; i < isl->nccones; i++) {
+      const island_ccone_t *cc = &(isl->ccones[i]);
+      vlog_node_t reg = cc->orig_stmt != NULL ? cc->orig_stmt : cc->stmt;
+      bool ok = cc->proc_id != 0 && reg != NULL && vlog_has_ident(reg);
+
+      int32_t clk_s = -1;
+      if (ok) {
+         clk_s = svsim_resolve_cc_sig(m, inst_mu, port_map, extra_map,
+                                      cc->clk_sig, cc->clock_decl);
+         ok = clk_s >= 0;
+      }
+
+      uint32_t *rsigs = NULL;
+      if (ok && cc->nread_decls > 0) {
+         rsigs = xmalloc_array(cc->nread_decls, sizeof(uint32_t));
+         for (uint32_t r = 0; ok && r < cc->nread_decls; r++) {
+            const int32_t s = svsim_resolve_cc_sig(m, inst_mu, port_map,
+                                                   extra_map, cc->read_sigs[r],
+                                                   cc->read_decls[r]);
+            if (s < 0)
+               ok = false;
+            else
+               rsigs[r] = (uint32_t)s;
+         }
+      }
+
+      uint32_t *dsigs = NULL;
+      if (ok && cc->ndisable_decls > 0) {
+         dsigs = xmalloc_array(cc->ndisable_decls, sizeof(uint32_t));
+         for (uint32_t r = 0; ok && r < cc->ndisable_decls; r++) {
+            const int32_t s = svsim_resolve_cc_sig(
+               m, inst_mu, port_map, extra_map, cc->disable_sigs[r],
+               cc->disable_decls[r]);
+            if (s < 0)
+               ok = false;
+            else
+               dsigs[r] = (uint32_t)s;
+         }
+      }
+
+      for (uint32_t h = 0; ok && h < cc->nhists; h++)
+         ok = cc->hists[h].width > 0;
+
+      bool has_dis_sig = false;
+      if (ok && cc->has_disable && !cc->disable_in_engine
+          && cc->disable_flag_decl != NULL) {
+         int hops = 0;
+         mir_value_t v = mir_search_object(inst_mu, cc->disable_flag_decl,
+                                           &hops);
+         const bool in_mu = !mir_is_null(v) && hops == 0
+            && mir_points_to(inst_mu, v, MIR_TYPE_SIGNAL);
+         const bool in_hide = hide != NULL
+            && hset_contains(hide, cc->disable_flag_decl);
+         if (!in_mu && !in_hide)
+            ok = false;
+         else
+            has_dis_sig = true;
+      }
+
+      if (!ok) {
+         free(rsigs);
+         free(dsigs);
+         continue;
+      }
+
+      cc_ok[i] = true;
+
+      uint32_t flags = 0;
+      if (cc->has_disable)
+         flags |= SVSIM_CCF_HAS_DISABLE;
+      if (cc->disable_in_engine)
+         flags |= SVSIM_CCF_DISABLE_ENGINE;
+      if (cc->has_pass_action)
+         flags |= SVSIM_CCF_HAS_PASS;
+      if (cc->is_cover)
+         flags |= SVSIM_CCF_IS_COVER;
+      if (cc->nhists > 0)
+         flags |= SVSIM_CCF_HAS_HIST;
+      if (cc->has_disable && cc->disable_in_engine && cc->ndisable_decls > 0)
+         flags |= SVSIM_CCF_HAS_DIS_FN;
+
+      scc_t sc = {
+         .cc_idx      = i,
+         .edge        = SVSIM_NONE,
+         .flags       = flags,
+         .clk_sig     = (uint32_t)clk_s,
+         .read_sigs   = rsigs,
+         .dis_sigs    = dsigs,
+         .has_dis_sig = has_dis_sig,
+      };
+
+      if (cc->ndisable_decls > 0) {
+         sc.dis_a_off = xcalloc_array(cc->ndisable_decls, sizeof(uint32_t));
+         sc.dis_b_off = xcalloc_array(cc->ndisable_decls, sizeof(uint32_t));
+         uint32_t doff = 0;
+         for (uint32_t r = 0; r < cc->ndisable_decls; r++) {
+            const uint32_t nw = svsim_model_sig(m, dsigs[r])->nwords;
+            sc.dis_a_off[r] = doff;
+            doff += nw * 8u;
+            sc.dis_b_off[r] = doff;
+            doff += nw * 8u;
+         }
+         sc.dis_bytes = doff;
+      }
+
+      if (cc->nhists > 0) {
+         sc.hist_a_off = xcalloc_array(cc->nhists, sizeof(uint32_t));
+         sc.hist_b_off = xcalloc_array(cc->nhists, sizeof(uint32_t));
+         uint32_t hoff = 0;
+         for (uint32_t h = 0; h < cc->nhists; h++) {
+            const uint32_t nw = (cc->hists[h].width + 63u) / 64u;
+            const uint32_t pb = cc->hists[h].depth * nw * 8u;
+            sc.hist_a_off[h] = hoff;
+            hoff += pb;
+            sc.hist_b_off[h] = hoff;
+            hoff += pb;
+         }
+         sc.hist_bytes = hoff;
+      }
+
+      APUSH(m->ccones, sc);
+   }
+
+   hash_free(port_map);
+   hash_free(extra_map);
+
+   if (m->ccones.count == 0)
+      return;
+
+   const uint32_t tot_sigs = isl->nsigs + m->cc_extra_sigs.count;
+   bool *samp_seen LOCAL = xcalloc_array(MAX(1u, tot_sigs), sizeof(bool));
+   for (uint32_t i = 0; i < m->ccones.count; i++) {
+      const scc_t *sc = &(m->ccones.items[i]);
+      const island_ccone_t *cc = &(isl->ccones[sc->cc_idx]);
+      for (uint32_t r = 0; r < cc->nread_decls; r++) {
+         const uint32_t s = sc->read_sigs[r];
+         if (!samp_seen[s]) {
+            samp_seen[s] = true;
+            APUSH(m->cc_sampled, s);
+         }
+      }
+   }
+
+   if (m->cc_sampled.count > 0) {
+      m->cc_shadow_a = xcalloc_array(MAX(1u, tot_sigs), sizeof(uint32_t));
+      m->cc_shadow_b = xcalloc_array(MAX(1u, tot_sigs), sizeof(uint32_t));
+      uint32_t soff = 0;
+      for (uint32_t i = 0; i < m->cc_sampled.count; i++) {
+         const uint32_t s = m->cc_sampled.items[i];
+         const uint32_t nw = svsim_model_sig(m, s)->nwords;
+         m->cc_shadow_a[s] = soff;
+         soff += nw * 8u;
+         m->cc_shadow_b[s] = soff;
+         soff += nw * 8u;
+      }
+      m->cc_shadow_bytes = soff;
+   }
+
+   for (uint32_t i = 0; i < isl->nccone_helpers; i++) {
+      const island_ccone_helper_t *h = &(isl->ccone_helpers[i]);
+      if (!h->replaceable || h->proc_id == 0)
+         continue;
+      bool blocked = false;
+      if (m->ccones.count < isl->nccones) {
+         for (uint32_t j = 0; j < isl->nccones && !blocked; j++) {
+            if (cc_ok[j])
+               continue;
+            const island_ccone_t *rc = &(isl->ccones[j]);
+            if (h->kind == CCONE_HELPER_TICK_SYNC)
+               blocked = (rc->tick_sync_stmt == h->stmt);
+            else if (h->kind == CCONE_HELPER_DISABLE_WATCH)
+               blocked = (rc->disable_watch_stmt == h->stmt);
+            else if (h->kind == CCONE_HELPER_POSTPONED_SAMPLE) {
+               for (uint32_t r = 0; r < rc->nread_decls && !blocked; r++)
+                  blocked = (rc->sampled_var_decls[r] == h->target_decl);
+            }
+         }
+      }
+      if (!blocked)
+         APUSH(m->ccone_helpers, i);
+   }
+}
+
 ////////////////////////////////////////////////////////////////////////////
 // Nets
 
@@ -1004,7 +1349,7 @@ static void build_nets(svsim_model_t *m)
 {
    const vlog_island_t *isl = m->isl;
 
-   m->nnets = isl->nsigs;
+   m->nnets = isl->nsigs + m->cc_extra_sigs.count;
    m->nets = xcalloc_array(MAX(1u, m->nnets), sizeof(snet_t));
 
    hash_t *decl_idx = hash_new(64);
@@ -1012,7 +1357,7 @@ static void build_nets(svsim_model_t *m)
    for (int i = 0; i < ndecls; i++)
       hash_put(decl_idx, vlog_decl(m->body, i), (void *)(uintptr_t)(i + 1));
 
-   bool *used LOCAL = xcalloc_array(MAX(1u, isl->nsigs), sizeof(bool));
+   bool *used LOCAL = xcalloc_array(MAX(1u, m->nnets), sizeof(bool));
    for (uint32_t p = 0; p < isl->nprocs; p++) {
       if (m->proc_ej[p] != SVSIM_EJ_NONE)
          continue;
@@ -1032,10 +1377,19 @@ static void build_nets(svsim_model_t *m)
             used[dom->rst_sig] = true;
       }
    }
+   for (uint32_t i = 0; i < m->ccones.count; i++) {
+      const scc_t *sc = &(m->ccones.items[i]);
+      const island_ccone_t *cc = &(isl->ccones[sc->cc_idx]);
+      used[sc->clk_sig] = true;
+      for (uint32_t r = 0; r < cc->nread_decls; r++)
+         used[sc->read_sigs[r]] = true;
+      for (uint32_t r = 0; r < cc->ndisable_decls; r++)
+         used[sc->dis_sigs[r]] = true;
+   }
 
-   hash_t *decl_net = hash_new(MAX(16u, isl->nsigs * 2));
-   for (uint32_t i = 0; i < isl->nsigs; i++) {
-      const island_sig_t *s = &(isl->sigs[i]);
+   hash_t *decl_net = hash_new(MAX(16u, m->nnets * 2));
+   for (uint32_t i = 0; i < m->nnets; i++) {
+      const island_sig_t *s = svsim_model_sig(m, i);
       snet_t *n = &(m->nets[i]);
       n->sig = s;
       n->used = used[i];
@@ -1073,6 +1427,11 @@ static void build_nets(svsim_model_t *m)
       if (m->proc_ej[p] == SVSIM_EJ_NONE)
          hset_insert(cone_stmts, isl->procs[p].stmt);
    }
+   for (uint32_t i = 0; i < m->ccones.count; i++)
+      hset_insert(cone_stmts, isl->ccones[m->ccones.items[i].cc_idx].stmt);
+   for (uint32_t i = 0; i < m->ccone_helpers.count; i++)
+      hset_insert(cone_stmts,
+                  isl->ccone_helpers[m->ccone_helpers.items[i]].stmt);
 
    hset_t *body_decls = hset_new(MAX(16, ndecls * 2));
    for (int i = 0; i < ndecls; i++) {
@@ -1131,8 +1490,11 @@ static void build_nets(svsim_model_t *m)
    // statements that run in the kernel (which name the generate-local
    // nets of their own expansion), and the other statements of the scopes
    if (m->plan->nexpanded_gens > 0) {
-      for (uint32_t i = 0; i < m->plan->nejected_procs; i++)
-         vlog_visit(m->plan->ejected_procs[i].stmt, kernel_ref_cb, &rs);
+      for (uint32_t i = 0; i < m->plan->nejected_procs; i++) {
+         vlog_node_t es = m->plan->ejected_procs[i].stmt;
+         if (!hset_contains(cone_stmts, es))
+            vlog_visit(es, kernel_ref_cb, &rs);
+      }
       for (uint32_t p = 0; p < isl->nprocs; p++) {
          if (isl->procs[p].from_gen && m->proc_ej[p] != SVSIM_EJ_NONE)
             vlog_visit(isl->procs[p].stmt, kernel_ref_cb, &rs);
@@ -1155,6 +1517,22 @@ static void build_nets(svsim_model_t *m)
                     isl->procs[p].report_dead ? report_ref_cb : live_report_ref_cb,
                     &rs);
       }
+   }
+   // Owned C-cones keep their kernel action tail and fallback/verify body:
+   // nets referenced by action blocks stay published (kernel_ref), while
+   // sampled/disable/clock reads stay unpublished but retain kernel signals
+   // (report_ref prevents decide_hidden from omitting them).
+   for (uint32_t i = 0; i < m->ccones.count; i++) {
+      const scc_t *sc = &(m->ccones.items[i]);
+      const island_ccone_t *cc = &(isl->ccones[sc->cc_idx]);
+      m->nets[sc->clk_sig].report_ref = true;
+      for (uint32_t r = 0; r < cc->nread_decls; r++)
+         m->nets[sc->read_sigs[r]].report_ref = true;
+      for (uint32_t r = 0; r < cc->ndisable_decls; r++)
+         m->nets[sc->dis_sigs[r]].report_ref = true;
+      const int nconds = vlog_conds(cc->assert_stmt);
+      for (int c = 0; c < nconds; c++)
+         vlog_visit(vlog_cond(cc->assert_stmt, c), kernel_ref_cb, &rs);
    }
 
    hset_free(expanded);
@@ -1554,6 +1932,14 @@ static void build_cones(svsim_model_t *m)
 
    if (dead_gen != NULL)
       hset_free(dead_gen);
+
+   for (uint32_t i = 0; i < m->ccones.count; i++) {
+      scc_t *sc = &(m->ccones.items[i]);
+      const island_ccone_t *cc = &(isl->ccones[sc->cc_idx]);
+      sc->edge = find_edge(m, sc->clk_sig,
+                           cc->clk_posedge ? SVSIM_EDGE_POS : SVSIM_EDGE_NEG,
+                           false);
+   }
 }
 
 ////////////////////////////////////////////////////////////////////////////
@@ -2217,6 +2603,14 @@ static void decide_unmarked(svsim_model_t *m)
    }
    for (uint32_t i = 0; i < m->edges.count; i++)
       nread[m->edges.items[i].net]++;
+   for (uint32_t i = 0; i < m->ccones.count; i++) {
+      const scc_t *sc = &(m->ccones.items[i]);
+      const island_ccone_t *cc = &(m->isl->ccones[sc->cc_idx]);
+      for (uint32_t r = 0; r < cc->nread_decls; r++)
+         nread[sc->read_sigs[r]]++;
+      for (uint32_t r = 0; r < cc->ndisable_decls; r++)
+         nread[sc->dis_sigs[r]]++;
+   }
 
    const uint32_t seen = SVSIM_NET_PUB | SVSIM_NET_PORT | SVSIM_NET_CLOCK
       | SVSIM_NET_MEM | SVSIM_NET_INPUT | SVSIM_NET_OUTPUT | SVSIM_NET_GLITCH
@@ -2480,6 +2874,43 @@ static void *build_desc(svsim_model_t *m, size_t *size)
       svsim_desc_set_dead_reports(b, m->dead_reports.items,
                                   m->dead_reports.count);
 
+   if (m->ccones.count > 0) {
+      svsim_desc_set_shadow_bytes(b, m->cc_shadow_bytes);
+      for (uint32_t i = 0; i < m->cc_sampled.count; i++) {
+         const uint32_t s = m->cc_sampled.items[i];
+         svsim_desc_add_sampled(b, m->nets[s].desc, m->cc_shadow_a[s],
+                                m->cc_shadow_b[s], svsim_model_sig(m, s)->nwords);
+      }
+
+      u32_list_t cc_reads = AINIT, cc_dis = AINIT;
+      for (uint32_t i = 0; i < m->ccones.count; i++) {
+         const scc_t *sc = &(m->ccones.items[i]);
+         const island_ccone_t *cc = &(isl->ccones[sc->cc_idx]);
+         ATRIM(cc_reads, 0);
+         ATRIM(cc_dis, 0);
+         for (uint32_t r = 0; r < cc->nread_decls; r++)
+            APUSH(cc_reads, m->nets[sc->read_sigs[r]].desc);
+         for (uint32_t r = 0; r < cc->ndisable_decls; r++)
+            APUSH(cc_dis, m->nets[sc->dis_sigs[r]].desc);
+         const char *cname = vlog_has_ident(cc->stmt)
+            ? istr(vlog_ident(cc->stmt)) : "";
+         svsim_desc_add_ccone(b, cc->proc_id, edge_desc[sc->edge], sc->flags,
+                              cc->nleaves, sc->hist_bytes, cc_reads.items,
+                              cc_reads.count, cc_dis.items, cc_dis.count,
+                              sc->dis_bytes, cname);
+      }
+      ACLEAR(cc_reads);
+      ACLEAR(cc_dis);
+
+      if (m->ccone_helpers.count > 0) {
+         u32_list_t hids = AINIT;
+         for (uint32_t i = 0; i < m->ccone_helpers.count; i++)
+            APUSH(hids, isl->ccone_helpers[m->ccone_helpers.items[i]].proc_id);
+         svsim_desc_set_ccone_helpers(b, hids.items, hids.count);
+         ACLEAR(hids);
+      }
+   }
+
    svsim_desc_set_shadow_words(b, m->shadow_words);
 
    void *blob = svsim_desc_finish(b, size);
@@ -2512,6 +2943,7 @@ static void print_summary(const svsim_model_t *m, const svsim_desc_t *d)
    uint32_t ncone_procs = 0;
    for (uint32_t p = 0; p < m->isl->nprocs; p++)
       ncone_procs += (m->proc_ej[p] == SVSIM_EJ_NONE);
+   ncone_procs += d->hdr->nccones + d->hdr->nccone_helpers;
 
    printf("SVSIM-DESC: %s procs=%u/%u cones=%u (assign=%u comb=%u ff=%u",
           istr(m->qual), ncone_procs, m->plan->n_total_procs, d->hdr->ncones,
@@ -2519,6 +2951,9 @@ static void print_summary(const svsim_model_t *m, const svsim_desc_t *d)
           kinds[SVSIM_CONE_COMB], kinds[SVSIM_CONE_FF] - nrcones);
    if (nrcones > 0 || d->hdr->ndead_reports > 0)
       printf(" report=%u dead_report=%u", nrcones, d->hdr->ndead_reports);
+   if (d->hdr->nccones > 0 || d->hdr->nccone_helpers > 0)
+      printf(" ccone=%u ccone_helper=%u", d->hdr->nccones,
+             d->hdr->nccone_helpers);
    printf(" merged=%u) nets=%u (pub=%u port=%u clock=%u mem=%u bitorder=%u) "
           "edges=%u levels=%u regions=%u max_region=%u chunks=%u "
           "shadow=%u block=%u conn(alias=%u expr=%u)",
@@ -2530,9 +2965,14 @@ static void print_summary(const svsim_model_t *m, const svsim_desc_t *d)
 
    bool first = true;
    for (int r = 1; r < IPROC_EJ_MAX; r++) {
-      if (m->plan->proc_eject_counts[r] > 0) {
+      uint32_t cnt = m->plan->proc_eject_counts[r];
+      if (r == IPROC_EJ_SVA_KERNEL)
+         cnt = cnt > d->hdr->nccones ? cnt - d->hdr->nccones : 0;
+      else if (r == IPROC_EJ_SVA_HELPER)
+         cnt = cnt > d->hdr->nccone_helpers ? cnt - d->hdr->nccone_helpers : 0;
+      if (cnt > 0) {
          printf("%s%s=%u", first ? " ejected:" : " ",
-                vlog_island_proc_eject_str(r), m->plan->proc_eject_counts[r]);
+                vlog_island_proc_eject_str(r), cnt);
          first = false;
       }
    }
@@ -2654,17 +3094,32 @@ static ident_t svsim_chunk_sym(ident_t qual, uint32_t chunk)
    return ident_sprintf("%s.$svsim_chunk%u", istr(qual), chunk);
 }
 
+static ident_t svsim_ccone_eval_sym(ident_t qual, uint32_t idx)
+{
+   return ident_sprintf("%s.$svsim_ccone_eval%u", istr(qual), idx);
+}
+
+static ident_t svsim_ccone_hist_sym(ident_t qual, uint32_t idx)
+{
+   return ident_sprintf("%s.$svsim_ccone_hist%u", istr(qual), idx);
+}
+
+static ident_t svsim_ccone_dis_sym(ident_t qual, uint32_t idx)
+{
+   return ident_sprintf("%s.$svsim_ccone_dis%u", istr(qual), idx);
+}
+
 static void svsim_takeover(vlog_svsim_ctx_t *ctx, const svsim_desc_t *d)
 {
    svsim_model_t *m = ctx->model;
    const vlog_island_t *isl = m->isl;
 
    m->nports = d->hdr->nports;
-   m->sig_net = xmalloc_array(MAX(1u, isl->nsigs), sizeof(uint32_t));
-   m->sig_slot = xmalloc_array(MAX(1u, isl->nsigs), sizeof(int32_t));
-   m->sig_mem = xmalloc_array(MAX(1u, isl->nsigs), sizeof(int32_t));
-   m->sig_word = xmalloc_array(MAX(1u, isl->nsigs), sizeof(uint32_t));
-   for (uint32_t i = 0; i < isl->nsigs; i++) {
+   m->sig_net = xmalloc_array(MAX(1u, m->nnets), sizeof(uint32_t));
+   m->sig_slot = xmalloc_array(MAX(1u, m->nnets), sizeof(int32_t));
+   m->sig_mem = xmalloc_array(MAX(1u, m->nnets), sizeof(int32_t));
+   m->sig_word = xmalloc_array(MAX(1u, m->nnets), sizeof(uint32_t));
+   for (uint32_t i = 0; i < m->nnets; i++) {
       const snet_t *net = &(m->nets[i]);
       m->sig_net[i] = net->sig != NULL ? net->desc : SVSIM_NONE;
       m->sig_slot[i] = -1;
@@ -2694,6 +3149,19 @@ static void svsim_takeover(vlog_svsim_ctx_t *ctx, const svsim_desc_t *d)
       if (m->proc_ej[p] == SVSIM_EJ_NONE && isl->procs[p].kind == IPROC_REPORT)
          hset_insert(ctx->report_stmts, isl->procs[p].stmt);
    }
+   if (m->ccones.count > 0) {
+      ctx->ccone_stmts = hset_new(MAX(16u, m->ccones.count * 2u));
+      for (uint32_t i = 0; i < m->ccones.count; i++)
+         hset_insert(ctx->ccone_stmts,
+                     isl->ccones[m->ccones.items[i].cc_idx].stmt);
+   }
+   if (m->ccone_helpers.count > 0) {
+      ctx->ccone_helper_stmts =
+         hset_new(MAX(16u, m->ccone_helpers.count * 2u));
+      for (uint32_t i = 0; i < m->ccone_helpers.count; i++)
+         hset_insert(ctx->ccone_helper_stmts,
+                     isl->ccone_helpers[m->ccone_helpers.items[i]].stmt);
+   }
 
    ctx->takeover = true;
 }
@@ -2706,23 +3174,34 @@ static svsim_model_t *svsim_model_build(vlog_node_t body, ident_t qual,
                                         hset_t *hide, svsim_fallback_t *why)
 {
    vlog_island_plan_t *plan = vlog_island_analyze_flat(body, is_mixed);
-   if (plan->nislands == 0) {
+   if (plan->nislands == 0 && plan->nccones == 0) {
       vlog_island_plan_free(plan);
       *why = SVSIM_FB_NO_CONES;
       return NULL;
    }
 
-   assert(plan->nislands == 1);
+   assert(plan->nislands <= 1);
 
    svsim_model_t *m = xcalloc(sizeof(svsim_model_t));
    m->body = body;
    m->qual = qual;
    m->plan = plan;
-   m->isl = plan->islands[0];
+   if (plan->nislands == 1)
+      m->isl = plan->islands[0];
+   else {
+      m->empty_isl = xcalloc(sizeof(vlog_island_t));
+      m->empty_isl->mod_name = vlog_ident(body);
+      m->empty_isl->ccones = plan->ccones;
+      m->empty_isl->nccones = plan->nccones;
+      m->empty_isl->ccone_helpers = plan->ccone_helpers;
+      m->empty_isl->nccone_helpers = plan->nccone_helpers;
+      m->isl = m->empty_isl;
+   }
    m->proc_ej = xcalloc_array(MAX(1u, m->isl->nprocs), sizeof(svsim_eject_t));
    m->sig_multi = xcalloc_array(MAX(1u, m->isl->nsigs), sizeof(bool));
 
    classify_procs(m, inst_mu);
+   classify_ccones(m, inst_mu, hide);
    build_nets(m);
    build_cones(m);
 
@@ -2730,7 +3209,7 @@ static svsim_model_t *svsim_model_build(vlog_node_t body, ident_t qual,
    for (uint32_t p = 0; p < m->isl->nprocs; p++)
       m->ej_counts[m->proc_ej[p]]++;
 
-   if (m->cones.count == 0) {
+   if (m->cones.count == 0 && m->ccones.count == 0) {
       *why = SVSIM_FB_NO_CONES;
       return m;
    }
@@ -2877,10 +3356,11 @@ void vlog_svsim_emit_init(vlog_svsim_ctx_t *ctx, mir_unit_t *inst_mu,
                                       ARRAY_LEN(i_args));
 
    bool gen_nets = false;
-   for (uint32_t i = 0; i < isl->nsigs; i++) {
+   for (uint32_t i = 0; i < m->nnets; i++) {
       if (m->sig_net[i] == SVSIM_NONE)
          continue;
-      else if (isl->sigs[i].gen_path != NULL) {
+      const island_sig_t *s = m->nets[i].sig;
+      if (s->gen_path != NULL) {
          // Its kernel signal is created by the init code of the generate
          // scope, which binds it by name (vlog_svsim_emit_gen_binds)
          gen_nets = true;
@@ -2890,7 +3370,7 @@ void vlog_svsim_emit_init(vlog_svsim_ctx_t *ctx, mir_unit_t *inst_mu,
          continue;   // No kernel signal
 
       int hops = 0;
-      mir_value_t var = mir_search_object(inst_mu, isl->sigs[i].decl, &hops);
+      mir_value_t var = mir_search_object(inst_mu, s->decl, &hops);
       assert(!mir_is_null(var) && hops == 0);
 
       mir_value_t b_args[] = {
@@ -2955,6 +3435,18 @@ void vlog_svsim_emit_init(vlog_svsim_ctx_t *ctx, mir_unit_t *inst_mu,
       vlog_island_register_engine_proc(mc, m->qual, reg,
                                        m->dead_reports.items[i]);
    }
+   for (uint32_t i = 0; i < m->ccones.count; i++) {
+      const scc_t *sc = &(m->ccones.items[i]);
+      const island_ccone_t *cc = &(isl->ccones[sc->cc_idx]);
+      vlog_node_t reg = cc->orig_stmt != NULL ? cc->orig_stmt : cc->stmt;
+      vlog_island_register_engine_proc(mc, m->qual, reg, cc->proc_id);
+   }
+   for (uint32_t i = 0; i < m->ccone_helpers.count; i++) {
+      const island_ccone_helper_t *h =
+         &(isl->ccone_helpers[m->ccone_helpers.items[i]]);
+      vlog_node_t reg = h->orig_stmt != NULL ? h->orig_stmt : h->stmt;
+      vlog_island_register_engine_proc(mc, m->qual, reg, h->proc_id);
+   }
 
    for (uint32_t c = 0; c < m->n_chunks; c++) {
       mir_value_t cl_args[] = { self };
@@ -2968,6 +3460,67 @@ void vlog_svsim_emit_init(vlog_svsim_ctx_t *ctx, mir_unit_t *inst_mu,
                                         t_offset, MIR_NULL_STAMP, c_args,
                                         ARRAY_LEN(c_args));
       mir_build_consume(inst_mu, res);
+   }
+
+   for (uint32_t i = 0; i < m->ccones.count; i++) {
+      const scc_t *sc = &(m->ccones.items[i]);
+      const island_ccone_t *cc = &(isl->ccones[sc->cc_idx]);
+      mir_value_t cl_args[] = { self };
+
+      mir_value_t eval_cl = mir_build_closure(inst_mu,
+                                              svsim_ccone_eval_sym(m->qual, i),
+                                              t_offset, cl_args, 1);
+      mir_value_t e_args[] = {
+         inst, mir_const(inst_mu, t_offset, SVSIM_CHUNK_CCONE_EVAL_BASE + i),
+         eval_cl,
+      };
+      mir_value_t eres = mir_build_fcall(inst_mu, ident_new("__svsim_chunk"),
+                                         t_offset, MIR_NULL_STAMP, e_args,
+                                         ARRAY_LEN(e_args));
+      mir_build_consume(inst_mu, eres);
+
+      if (sc->flags & SVSIM_CCF_HAS_HIST) {
+         mir_value_t hist_cl = mir_build_closure(
+            inst_mu, svsim_ccone_hist_sym(m->qual, i), t_offset, cl_args, 1);
+         mir_value_t h_args[] = {
+            inst, mir_const(inst_mu, t_offset, SVSIM_CHUNK_CCONE_HIST_BASE + i),
+            hist_cl,
+         };
+         mir_value_t hres = mir_build_fcall(inst_mu, ident_new("__svsim_chunk"),
+                                            t_offset, MIR_NULL_STAMP, h_args,
+                                            ARRAY_LEN(h_args));
+         mir_build_consume(inst_mu, hres);
+      }
+
+      if (sc->flags & SVSIM_CCF_HAS_DIS_FN) {
+         mir_value_t dis_cl = mir_build_closure(
+            inst_mu, svsim_ccone_dis_sym(m->qual, i), t_offset, cl_args, 1);
+         mir_value_t d_args[] = {
+            inst, mir_const(inst_mu, t_offset, SVSIM_CHUNK_CCONE_DIS_BASE + i),
+            dis_cl,
+         };
+         mir_value_t dres = mir_build_fcall(inst_mu, ident_new("__svsim_chunk"),
+                                            t_offset, MIR_NULL_STAMP, d_args,
+                                            ARRAY_LEN(d_args));
+         mir_build_consume(inst_mu, dres);
+      }
+
+      if (sc->has_dis_sig) {
+         int hops = 0;
+         mir_value_t var = mir_search_object(inst_mu, cc->disable_flag_decl,
+                                             &hops);
+         assert(!mir_is_null(var) && hops == 0);
+         mir_value_t b_args[] = {
+            inst,
+            mir_const(inst_mu, t_offset, SVSIM_BIND_CCONE_DIS_BASE + i),
+            mir_build_load(inst_mu, var),
+            mir_const(inst_mu, t_offset, 0),
+         };
+         mir_value_t bres = mir_build_fcall(inst_mu, ident_new("__svsim_bind"),
+                                            t_offset, MIR_NULL_STAMP, b_args,
+                                            ARRAY_LEN(b_args));
+         mir_build_consume(inst_mu, bres);
+      }
    }
 }
 
@@ -3107,6 +3660,53 @@ void vlog_svsim_emit_funcs(vlog_svsim_ctx_t *ctx, mir_context_t *mc,
    ACLEAR(rfirst);
    ACLEAR(restore);
    ACLEAR(fast);
+
+   if (m->ccones.count > 0) {
+      const vlog_island_t *isl = m->isl;
+      uint32_t *live_a LOCAL = xcalloc_array(MAX(1u, m->nnets),
+                                             sizeof(uint32_t));
+      uint32_t *live_b LOCAL = xcalloc_array(MAX(1u, m->nnets),
+                                             sizeof(uint32_t));
+      for (uint32_t i = 0; i < m->ccones.count; i++) {
+         const scc_t *sc = &(m->ccones.items[i]);
+         const island_ccone_t *cc = &(isl->ccones[sc->cc_idx]);
+
+         for (uint32_t r = 0; r < cc->ndisable_decls; r++) {
+            const uint32_t s = sc->dis_sigs[r];
+            live_a[s] = sc->dis_a_off[r];
+            live_b[s] = sc->dis_b_off[r];
+         }
+
+         const vlog_ccone_eval_cfg_t cfg = {
+            .isl          = isl,
+            .ccone        = cc,
+            .extra_sigs   = m->cc_extra_sigs.items,
+            .nextra_sigs  = m->cc_extra_sigs.count,
+            .live_a_off   = live_a,
+            .live_b_off   = live_b,
+            .shadow_a_off = m->cc_shadow_a,
+            .shadow_b_off = m->cc_shadow_b,
+            .hist_a_off   = sc->hist_a_off,
+            .hist_b_off   = sc->hist_b_off,
+         };
+
+         mir_unit_t *emu = vlog_lower_island_ccone_eval_unit(
+            mc, body, qual, svsim_ccone_eval_sym(qual, i), &cfg, false);
+         mir_put_unit(mc, emu);
+
+         if (sc->flags & SVSIM_CCF_HAS_HIST) {
+            mir_unit_t *hmu = vlog_lower_island_ccone_hist_init_unit(
+               mc, body, qual, svsim_ccone_hist_sym(qual, i), &cfg, false);
+            mir_put_unit(mc, hmu);
+         }
+
+         if (sc->flags & SVSIM_CCF_HAS_DIS_FN) {
+            mir_unit_t *dmu = vlog_lower_island_ccone_disable_unit(
+               mc, body, qual, svsim_ccone_dis_sym(qual, i), &cfg, false);
+            mir_put_unit(mc, dmu);
+         }
+      }
+   }
 }
 
 bool vlog_svsim_hidden(const vlog_svsim_ctx_t *ctx, vlog_node_t decl)
@@ -3134,8 +3734,8 @@ void vlog_svsim_kernel_refs(const vlog_svsim_ctx_t *ctx,
 
    const svsim_model_t *m = ctx->model;
    for (uint32_t n = 0; n < m->nnets; n++) {
-      const island_sig_t *s = &(m->isl->sigs[n]);
-      if (s->gen_path == NULL)
+      const island_sig_t *s = m->nets[n].sig;
+      if (s != NULL && s->gen_path == NULL)
          (*fn)(s->decl, m->nets[n].kernel_ref || m->nets[n].live_report_ref,
                arg);
    }
@@ -3153,6 +3753,10 @@ void vlog_svsim_free(vlog_svsim_ctx_t *ctx)
       hset_free(ctx->owned_stmts);
    if (ctx->report_stmts != NULL)
       hset_free(ctx->report_stmts);
+   if (ctx->ccone_stmts != NULL)
+      hset_free(ctx->ccone_stmts);
+   if (ctx->ccone_helper_stmts != NULL)
+      hset_free(ctx->ccone_helper_stmts);
    svsim_model_free(ctx->model);
    free(ctx->desc);
    free(ctx);
