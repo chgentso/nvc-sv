@@ -65,6 +65,7 @@ struct _ident_list {
 static parse_state_t  state;
 static nametab_t     *nametab = NULL;
 static bool           bootstrapping = false;
+static bool           psl_seen_syntax = false;
 static tree_list_t    pragmas = AINIT;
 
 typedef A(ident_t) ident_array_t;
@@ -15154,6 +15155,7 @@ static psl_node_t p_psl_braced_sere(void)
    BEGIN("PSL Braced SERE");
 
    consume(tLBRACE);
+   psl_seen_syntax = true;
 
    if (peek() == t2LSQUARE) {
       psl_node_t decls = p_psl_proc_block(NULL);
@@ -15239,6 +15241,8 @@ static psl_node_t p_psl_instance(tree_t decl, bool allow_property)
    // Name [ ( Actual_Parameter_List ) ]
 
    EXTEND("PSL Instance");
+
+   psl_seen_syntax = true;
 
    psl_node_t d = tree_psl(decl);
    const psl_kind_t dkind = psl_kind(d);
@@ -15878,6 +15882,8 @@ static psl_node_t psl_as_boolean(psl_node_t p)
    tree_t expr = make_implication_tree(psl_tree(left), psl_tree(right),
                                        kind == PSL_LOGIC_IFF, psl_loc(p));
 
+   psl_seen_syntax = true;
+
    psl_node_t b = psl_new(P_HDL_EXPR);
    psl_set_type(b, PSL_TYPE_BOOLEAN);
    psl_set_tree(b, expr);
@@ -16474,12 +16480,18 @@ static tree_t p_psl_or_concurrent_assert(ident_t label)
 
    scan_as_psl();
 
+   const bool saved_psl_syntax = psl_seen_syntax;
+   psl_seen_syntax = false;
+
    psl_node_t p = p_psl_property();
+
+   const bool is_psl = psl_seen_syntax;
+   psl_seen_syntax = saved_psl_syntax;
 
    scan_as_vhdl();
 
    tree_t conc;
-   if (psl_kind(p) == P_HDL_EXPR) {
+   if (psl_kind(p) == P_HDL_EXPR && !is_psl) {
       tree_t value = psl_tree(p);
 
       tree_t s = tree_new(T_ASSERT);
