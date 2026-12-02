@@ -76,6 +76,8 @@ typedef struct {
    uint32_t            nchild;     // Whole actual of this many child ports
    bool                used;       // Read or written by a cone
    bool                kernel_ref; // Referenced outside the cones
+   bool                report_ref; // Referenced by an owned R-cone (needs sig)
+   bool                live_report_ref; // Read by a live R-cone (visible to $display)
    bool                hidden;     // No kernel signal (decide_hidden)
    u32_list_t          readers;    // Cones (all kinds)
    u32_list_t          writers;
@@ -97,6 +99,7 @@ typedef struct {
    uint32_t          order;        // Index in the descriptor
    uint32_t          chunk;
    uint32_t          local;
+   uint32_t          report_proc_id; // 1-based engine proc id for R-cone, else 0
    bool              dead;         // Merged into another cone
    bool              has_comb;     // Contains a combinational process
    bool              unique;       // Has unique/unique0/priority checks
@@ -128,6 +131,8 @@ struct _svsim_model {
    uint32_t            nnets;
    A(scone_t)          cones;
    A(sedge_t)          edges;
+   u32_list_t          dead_reports;      // 1-based proc_ids of dead R-cones
+   u32_list_t          dead_report_procs; // isl->procs indices of dead R-cones
    uint32_t           *proc_cone;  // [isl->nprocs] or SVSIM_NONE
    svsim_eject_t      *proc_ej;    // [isl->nprocs]
    uint32_t            ej_counts[SVSIM_EJ_LAST + 1];
@@ -318,6 +323,8 @@ static void svsim_model_free(svsim_model_t *m)
    }
    ACLEAR(m->cones);
    ACLEAR(m->edges);
+   ACLEAR(m->dead_reports);
+   ACLEAR(m->dead_report_procs);
    ACLEAR(m->obs);
    if (m->obs_map != NULL)
       hash_free(m->obs_map);
@@ -565,6 +572,28 @@ static void classify_procs(svsim_model_t *m, mir_unit_t *inst_mu)
    for (uint32_t i = 0; i < isl->nsigs; i++)
       hash_put(sig_map, isl->sigs[i].decl, (void *)&(isl->sigs[i]));
 
+   // Track generate-scope expansions of IPROC_REPORT processes: a shared
+   // generate body has one MIR process unit per orig_stmt, so multiple
+   // live expansions cannot share a single (scope_ctx, proc_id) slot.
+   // Single expansions (generate-if) and all-dead loops are safe.
+   hash_t *gen_rep_cnt = NULL;
+   hset_t *gen_rep_live = NULL;
+   for (uint32_t p = 0; p < isl->nprocs; p++) {
+      const island_proc_t *ip = &(isl->procs[p]);
+      if (ip->kind != IPROC_REPORT || !ip->from_gen || ip->orig_stmt == NULL
+          || !vlog_has_ident(ip->orig_stmt))
+         continue;
+      if (gen_rep_cnt == NULL) {
+         gen_rep_cnt = hash_new(16);
+         gen_rep_live = hset_new(16);
+      }
+      ident_t id = vlog_ident(ip->orig_stmt);
+      uintptr_t cnt = (uintptr_t)hash_get(gen_rep_cnt, id);
+      hash_put(gen_rep_cnt, id, (void *)(cnt + 1));
+      if (!ip->report_dead)
+         hset_insert(gen_rep_live, id);
+   }
+
    for (uint32_t p = 0; p < isl->nprocs; p++) {
       const island_proc_t *ip = &(isl->procs[p]);
       bool forced = false;
@@ -573,12 +602,19 @@ static void classify_procs(svsim_model_t *m, mir_unit_t *inst_mu)
             == ISIG_EJ_FORCE_TARGET;
 
       if (ip->kind == IPROC_REPORT) {
-         if (vlog_island_report_lowerable(isl, ip, sig_map, inst_mu)) {
-            vlog_node_t reg = ip->orig_stmt != NULL ? ip->orig_stmt : ip->stmt;
-            vlog_island_register_engine_proc(mir_get_context(inst_mu), m->qual,
-                                             reg, p + 1);
+         vlog_node_t reg = ip->from_gen ? ip->orig_stmt : ip->stmt;
+         bool ok = reg != NULL && vlog_has_ident(reg)
+            && ip->domain_id < isl->ndomains
+            && isl->domains[ip->domain_id].clk_sig >= 0
+            && vlog_island_report_lowerable(isl, ip, sig_map, inst_mu);
+         if (ok && ip->from_gen && gen_rep_cnt != NULL) {
+            ident_t id = vlog_ident(reg);
+            const uintptr_t cnt = (uintptr_t)hash_get(gen_rep_cnt, id);
+            if (cnt > 1 && hset_contains(gen_rep_live, id))
+               ok = false;
          }
-         eject_proc(m, p, SVSIM_EJ_REPORT);
+         if (!ok)
+            eject_proc(m, p, SVSIM_EJ_REPORT);
       }
       else if (forced)
          eject_proc(m, p, SVSIM_EJ_FORCED);
@@ -593,6 +629,10 @@ static void classify_procs(svsim_model_t *m, mir_unit_t *inst_mu)
          eject_proc(m, p, SVSIM_EJ_EVENT_SELECT);   // No exact event table
    }
 
+   if (gen_rep_cnt != NULL) {
+      hash_free(gen_rep_cnt);
+      hset_free(gen_rep_live);
+   }
    hash_free(sig_map);
 
    eject_wake_cycles(m);
@@ -803,6 +843,30 @@ static bool is_scalar_decl(vlog_node_t decl)
    return base != NULL && vlog_size(t) > 0;
 }
 
+static void live_report_ref_cb(vlog_node_t v, void *arg)
+{
+   ref_scan_t *rs = arg;
+   if (vlog_kind(v) != V_REF || !vlog_has_ref(v))
+      return;
+
+   const int n = net_of_decl(rs->decl_net, vlog_ref(v));
+   if (n >= 0) {
+      rs->model->nets[n].report_ref = true;
+      rs->model->nets[n].live_report_ref = true;
+   }
+}
+
+static void report_ref_cb(vlog_node_t v, void *arg)
+{
+   ref_scan_t *rs = arg;
+   if (vlog_kind(v) != V_REF || !vlog_has_ref(v))
+      return;
+
+   const int n = net_of_decl(rs->decl_net, vlog_ref(v));
+   if (n >= 0)
+      rs->model->nets[n].report_ref = true;
+}
+
 static void kernel_ref_cb(vlog_node_t v, void *arg)
 {
    ref_scan_t *rs = arg;
@@ -953,13 +1017,15 @@ static void build_nets(svsim_model_t *m)
       if (m->proc_ej[p] != SVSIM_EJ_NONE)
          continue;
       const island_proc_t *ip = &(isl->procs[p]);
+      if (ip->kind == IPROC_REPORT && ip->report_dead)
+         continue;
       for (uint32_t j = 0; j < ip->nreads; j++)
          used[ip->reads[j]] = true;
       for (uint32_t j = 0; j < ip->nwrites; j++)
          used[ip->writes[j]] = true;
       for (uint32_t k = 0; k < ip->n_arm; k++)
          used[ip->arm_sig[k]] = true;
-      if (ip->kind == IPROC_FF) {
+      if (ip->kind == IPROC_FF || ip->kind == IPROC_REPORT) {
          const island_domain_t *dom = &(isl->domains[ip->domain_id]);
          used[dom->clk_sig] = true;
          if (dom->rst_sig >= 0)
@@ -1079,6 +1145,18 @@ static void build_nets(svsim_model_t *m)
             vlog_visit(gs, kernel_ref_cb, &rs);
       }
    }
+   // Owned IPROC_REPORT processes keep their kernel process body so it can be
+   // woken on hit: their read nets stay unpublished (not kernel_ref), but must
+   // retain kernel signals (report_ref prevents decide_hidden from omitting
+   // the signal).
+   for (uint32_t p = 0; p < isl->nprocs; p++) {
+      if (m->proc_ej[p] == SVSIM_EJ_NONE && isl->procs[p].kind == IPROC_REPORT) {
+         vlog_visit(isl->procs[p].stmt,
+                    isl->procs[p].report_dead ? report_ref_cb : live_report_ref_cb,
+                    &rs);
+      }
+   }
+
    hset_free(expanded);
    hset_free(cone_stmts);
    hash_free(decl_net);
@@ -1327,6 +1405,7 @@ static void build_cones(svsim_model_t *m)
    const vlog_island_t *isl = m->isl;
 
    m->proc_cone = xmalloc_array(MAX(1u, isl->nprocs), sizeof(uint32_t));
+   hset_t *dead_gen = NULL;
 
    for (uint32_t p = 0; p < isl->nprocs; p++) {
       m->proc_cone[p] = SVSIM_NONE;
@@ -1334,6 +1413,26 @@ static void build_cones(svsim_model_t *m)
          continue;
 
       const island_proc_t *ip = &(isl->procs[p]);
+      if (ip->kind == IPROC_REPORT && ip->report_dead) {
+         // Constant-false guard: claim at runtime so kernel sensitivity is
+         // skipped, emitting no cone work.  Deduplicate shared generate loops.
+         bool dup = false;
+         if (ip->from_gen && ip->orig_stmt != NULL
+             && vlog_has_ident(ip->orig_stmt)) {
+            if (dead_gen == NULL)
+               dead_gen = hset_new(16);
+            ident_t id = vlog_ident(ip->orig_stmt);
+            dup = hset_contains(dead_gen, id);
+            if (!dup)
+               hset_insert(dead_gen, id);
+         }
+         if (!dup) {
+            APUSH(m->dead_reports, p + 1);
+            APUSH(m->dead_report_procs, p);
+         }
+         continue;
+      }
+
       const uint32_t id = m->cones.count;
 
       scone_t c = {
@@ -1392,7 +1491,21 @@ static void build_cones(svsim_model_t *m)
          }
          break;
       case IPROC_REPORT:
-         should_not_reach_here();
+         {
+            c.kind = SVSIM_CONE_FF;
+            c.flags |= SVSIM_CF_REPORT;
+            c.report_proc_id = p + 1;
+            const island_domain_t *dom = &(isl->domains[ip->domain_id]);
+            c.edge = find_edge(m, dom->clk_sig,
+                               dom->clk_posedge
+                               ? SVSIM_EDGE_POS : SVSIM_EDGE_NEG, false);
+            if (dom->rst_sig >= 0)
+               c.async_edge = find_edge(m, dom->rst_sig,
+                                        dom->rst_posedge
+                                        ? SVSIM_EDGE_POS : SVSIM_EDGE_NEG,
+                                        true);
+         }
+         break;
       }
 
       // A variable the process assigns before it reads it is not an
@@ -1438,6 +1551,9 @@ static void build_cones(svsim_model_t *m)
       APUSH(m->cones, c);
       m->proc_cone[p] = id;
    }
+
+   if (dead_gen != NULL)
+      hset_free(dead_gen);
 }
 
 ////////////////////////////////////////////////////////////////////////////
@@ -1942,6 +2058,8 @@ static void decide_fast(svsim_model_t *m)
    const vlog_island_t *isl = m->isl;
    for (uint32_t i = 0; i < m->n_live; i++) {
       scone_t *c = &(m->cones.items[m->order[i]]);
+      if (c->report_proc_id != 0)
+         continue;
 
       bool four_state = false;
       for (uint32_t j = 0; j < c->reads.count && !four_state; j++) {
@@ -2059,6 +2177,8 @@ static void decide_copies(svsim_model_t *m)
    const vlog_island_t *isl = m->isl;
    for (uint32_t i = 0; i < m->n_live; i++) {
       scone_t *c = &(m->cones.items[m->order[i]]);
+      if (c->report_proc_id != 0)
+         continue;
       if (c->kind != SVSIM_CONE_ASSIGN || c->members.count != 1
           || c->reads.count != 1 || c->writes.count != 1
           || c->reads.items[0] == c->writes.items[0])
@@ -2174,7 +2294,7 @@ static void decide_hidden(svsim_model_t *m, hset_t *hide)
           || !hset_contains(hide, s->decl) || hset_contains(obs, s->decl))
          continue;
       else if (!net->used || net->writers.count == 0 || net->kernel_ref
-               || net->nchild > 0 || (net->flags & seen)
+               || net->report_ref || net->nchild > 0 || (net->flags & seen)
                || s->eject_reason != ISIG_EJ_NONE)
          continue;
 
@@ -2298,6 +2418,9 @@ static void *build_desc(svsim_model_t *m, size_t *size)
       if (c->async_edge != SVSIM_NONE)
          svsim_desc_set_async_edge(b, id, edge_desc[c->async_edge]);
 
+      if (c->report_proc_id != 0)
+         svsim_desc_set_cone_report_proc(b, id, c->report_proc_id);
+
       vlog_node_t first = isl->procs[c->members.items[0]].stmt;
       if (vlog_has_ident(first))
          svsim_desc_set_cone_name(b, id, istr(vlog_ident(first)));
@@ -2353,6 +2476,10 @@ static void *build_desc(svsim_model_t *m, size_t *size)
                             m->plan->n_total_procs, nej);
    }
 
+   if (m->dead_reports.count > 0)
+      svsim_desc_set_dead_reports(b, m->dead_reports.items,
+                                  m->dead_reports.count);
+
    svsim_desc_set_shadow_words(b, m->shadow_words);
 
    void *blob = svsim_desc_finish(b, size);
@@ -2366,8 +2493,11 @@ static void *build_desc(svsim_model_t *m, size_t *size)
 static void print_summary(const svsim_model_t *m, const svsim_desc_t *d)
 {
    uint32_t kinds[SVSIM_CONE_LAST + 1] = {};
-   for (uint32_t i = 0; i < d->hdr->ncones; i++)
+   uint32_t nrcones = 0;
+   for (uint32_t i = 0; i < d->hdr->ncones; i++) {
       kinds[d->cones[i].kind]++;
+      nrcones += (d->cones[i].report_proc_id != 0);
+   }
 
    uint32_t npub = 0, nport = 0, nclock = 0, nmem = 0, nbit = 0;
    for (uint32_t i = 0; i < d->hdr->nnets; i++) {
@@ -2383,13 +2513,16 @@ static void print_summary(const svsim_model_t *m, const svsim_desc_t *d)
    for (uint32_t p = 0; p < m->isl->nprocs; p++)
       ncone_procs += (m->proc_ej[p] == SVSIM_EJ_NONE);
 
-   printf("SVSIM-DESC: %s procs=%u/%u cones=%u (assign=%u comb=%u ff=%u "
-          "merged=%u) nets=%u (pub=%u port=%u clock=%u mem=%u bitorder=%u) "
-          "edges=%u levels=%u regions=%u max_region=%u chunks=%u "
-          "shadow=%u block=%u conn(alias=%u expr=%u)",
+   printf("SVSIM-DESC: %s procs=%u/%u cones=%u (assign=%u comb=%u ff=%u",
           istr(m->qual), ncone_procs, m->plan->n_total_procs, d->hdr->ncones,
           kinds[SVSIM_CONE_ASSIGN] + kinds[SVSIM_CONE_CONNECT],
-          kinds[SVSIM_CONE_COMB], kinds[SVSIM_CONE_FF], m->n_merged,
+          kinds[SVSIM_CONE_COMB], kinds[SVSIM_CONE_FF] - nrcones);
+   if (nrcones > 0 || d->hdr->ndead_reports > 0)
+      printf(" report=%u dead_report=%u", nrcones, d->hdr->ndead_reports);
+   printf(" merged=%u) nets=%u (pub=%u port=%u clock=%u mem=%u bitorder=%u) "
+          "edges=%u levels=%u regions=%u max_region=%u chunks=%u "
+          "shadow=%u block=%u conn(alias=%u expr=%u)",
+          m->n_merged,
           d->hdr->nnets, npub, nport, nclock, nmem, nbit, d->hdr->nedges,
           m->n_levels, m->n_regions, m->max_region, d->hdr->nchunks,
           d->hdr->shadow_words, d->hdr->block_words, m->n_conn_alias,
@@ -2477,6 +2610,8 @@ static void dump_desc(const svsim_model_t *m, const svsim_desc_t *d)
          printf(" edge=%u", c->edge);
       if (c->async_edge != SVSIM_NONE)
          printf(" async=%u", c->async_edge);
+      if (c->report_proc_id != 0)
+         printf(" report_proc=%u", c->report_proc_id);
       printf(" r=");
       for (uint32_t j = 0; j < c->nreads; j++)
          printf("%s%u", j > 0 ? "," : "", d->list[c->reads + j]);
@@ -2547,10 +2682,17 @@ static void svsim_takeover(vlog_svsim_ctx_t *ctx, const svsim_desc_t *d)
    }
 
    ctx->owned_stmts = hset_new(64);
+   ctx->report_stmts = hset_new(16);
    for (uint32_t i = 0; i < m->n_live; i++) {
       const scone_t *sc = &(m->cones.items[m->order[i]]);
+      if (sc->report_proc_id != 0)
+         continue;   // Keep kernel process for R-cones (woken on hit)
       for (uint32_t j = 0; j < sc->members.count; j++)
          hset_insert(ctx->owned_stmts, isl->procs[sc->members.items[j]].stmt);
+   }
+   for (uint32_t p = 0; p < isl->nprocs; p++) {
+      if (m->proc_ej[p] == SVSIM_EJ_NONE && isl->procs[p].kind == IPROC_REPORT)
+         hset_insert(ctx->report_stmts, isl->procs[p].stmt);
    }
 
    ctx->takeover = true;
@@ -2788,15 +2930,30 @@ void vlog_svsim_emit_init(vlog_svsim_ctx_t *ctx, mir_unit_t *inst_mu,
       mir_build_store(inst_mu, var, inst);
    }
 
-   // The generate scope bodies skip the statements run as cones
+   // The generate scope bodies skip the statements run as cones, and owned
+   // report processes emit the __sv_engine_owned guard around their static
+   // sensitivity registration (keeping their kernel process body intact).
    mir_context_t *mc = mir_get_context(inst_mu);
    for (uint32_t i = 0; i < m->n_live; i++) {
       const scone_t *sc = &(m->cones.items[m->order[i]]);
+      if (sc->report_proc_id != 0) {
+         assert(sc->members.count == 1);
+         const island_proc_t *ip = &(isl->procs[sc->members.items[0]]);
+         vlog_node_t reg = ip->from_gen ? ip->orig_stmt : ip->stmt;
+         vlog_island_register_engine_proc(mc, m->qual, reg, sc->report_proc_id);
+         continue;
+      }
       for (uint32_t j = 0; j < sc->members.count; j++) {
          const island_proc_t *ip = &(isl->procs[sc->members.items[j]]);
          if (ip->from_gen)
             vlog_island_add_gen_fused(mc, m->qual, ip->orig_stmt);
       }
+   }
+   for (uint32_t i = 0; i < m->dead_report_procs.count; i++) {
+      const island_proc_t *ip = &(isl->procs[m->dead_report_procs.items[i]]);
+      vlog_node_t reg = ip->from_gen ? ip->orig_stmt : ip->stmt;
+      vlog_island_register_engine_proc(mc, m->qual, reg,
+                                       m->dead_reports.items[i]);
    }
 
    for (uint32_t c = 0; c < m->n_chunks; c++) {
@@ -2979,7 +3136,8 @@ void vlog_svsim_kernel_refs(const vlog_svsim_ctx_t *ctx,
    for (uint32_t n = 0; n < m->nnets; n++) {
       const island_sig_t *s = &(m->isl->sigs[n]);
       if (s->gen_path == NULL)
-         (*fn)(s->decl, m->nets[n].kernel_ref, arg);
+         (*fn)(s->decl, m->nets[n].kernel_ref || m->nets[n].live_report_ref,
+               arg);
    }
 
    for (uint32_t i = 0; i < m->obs.count; i++)
@@ -2993,6 +3151,8 @@ void vlog_svsim_free(vlog_svsim_ctx_t *ctx)
 
    if (ctx->owned_stmts != NULL)
       hset_free(ctx->owned_stmts);
+   if (ctx->report_stmts != NULL)
+      hset_free(ctx->report_stmts);
    svsim_model_free(ctx->model);
    free(ctx->desc);
    free(ctx);

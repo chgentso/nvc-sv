@@ -3710,3 +3710,5 @@ vlog_island_report3 shell
 vlog_island_report4 shell
 vlog_island_report5 shell
 vlog_island_report6 shell
+svsim_report1   shell
+svsim_report2   shell

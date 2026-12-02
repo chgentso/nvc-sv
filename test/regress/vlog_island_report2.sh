@@ -44,7 +44,8 @@ norm_records ver.txt ver.norm
 diff -u off.norm ver.norm
 
 NVC_SVSIM_STATS=1 nvc --work=wfast -a "$SV" -e --sv-engine=fast vlog_island_report2 > fast_elab.txt 2>&1
-grep -q "SVSIM-DESC: WFAST.REP2_DUT#0 .*ejected:report=4" fast_elab.txt
+grep -q "SVSIM-DESC: WFAST.REP2_DUT#0 .*report=4 dead_report=0" fast_elab.txt
+! grep -q "SVSIM-DESC: WFAST.REP2_DUT#0 .*ejected:" fast_elab.txt
 
 nvc --work=wfast -r --exit-severity=failure vlog_island_report2 > fast.raw 2>&1
 strip_noise fast.raw fast.txt

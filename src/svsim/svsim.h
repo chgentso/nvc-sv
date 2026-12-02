@@ -132,7 +132,7 @@
 #include <stdbool.h>
 
 #define SVSIM_DESC_MAGIC   0x4d535653u   // "SVSM"
-#define SVSIM_ABI_VERSION  12
+#define SVSIM_ABI_VERSION  13
 
 #define SVSIM_NONE         UINT32_MAX     // Absent index
 
@@ -252,6 +252,9 @@ typedef struct {
                         // n triples (local net, first bit, last bit): bit
                         // 0 is the most significant bit of element 0 (the
                         // numbering of island_bit_range_t)
+   uint32_t report_proc_id; // Clocked R-cone (SVSIM_CONE_FF | SVSIM_CF_REPORT
+                        // with nwrites == 0): 1-based engine process id for
+                        // rt_engine_claim_proc / rt_engine_get_proc, else 0
 } svsim_cone_desc_t;
 
 // The cone may read bits outside its event expressions (or calls a
@@ -286,6 +289,8 @@ typedef struct {
    uint32_t strtab_bytes;
    uint32_t name;           // Module name in the string table
    uint32_t ff_words;       // FF-written scalar words at 0..ff_words-1
+   uint32_t dead_reports;   // First dead report proc_id in list table
+   uint32_t ndead_reports;  // Number of dead report proc_ids to claim
    uint64_t total_bytes;    // Size of the whole descriptor
 } svsim_desc_header_t;
 
@@ -463,6 +468,7 @@ typedef enum {
                               // literal, division by zero, select out of
                               // range): computed again by the exact variant
    SVSIM_DEOPT_COUNT,
+   SVSIM_REPORT_HIT    = SVSIM_DEOPT_COUNT, // R-cone dry-run predicate hit
    SVSIM_ERROR         = -1,  // Run-time error, already reported
 } svsim_result_t;
 
@@ -492,6 +498,10 @@ void svsim_desc_set_cone_name(svsim_desc_builder_t *b, uint32_t cone,
 void svsim_desc_set_cone_sens(svsim_desc_builder_t *b, uint32_t cone,
                               const uint32_t *triples, uint32_t n,
                               bool recheck);
+void svsim_desc_set_cone_report_proc(svsim_desc_builder_t *b, uint32_t cone,
+                                     uint32_t proc_id);
+void svsim_desc_set_dead_reports(svsim_desc_builder_t *b,
+                                 const uint32_t *proc_ids, uint32_t n);
 void svsim_desc_set_nchild(svsim_desc_builder_t *b, uint32_t net,
                            uint32_t nchild);
 void svsim_desc_set_shadow_words(svsim_desc_builder_t *b, uint32_t words);
