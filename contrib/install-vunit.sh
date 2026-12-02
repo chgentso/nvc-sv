@@ -13,10 +13,13 @@ else
     tag="$1"
 fi
 
-git_wrapper https://github.com/VUnit/vunit $tag
+git_wrapper https://github.com/VUnit/vunit "$tag"
 
 for STD in ${NVC_STD:-2008 2019}; do
-  analyse_list vunit_lib$(std_suffix $STD) <<EOF
+  work="vunit_lib$(std_suffix "$STD")"
+  [ -n "$NVC_INSTALL_DEST" ] && [ -n "$work" ] && [ -d "$NVC_INSTALL_DEST/$work" ] && _safe rm -rf "$NVC_INSTALL_DEST/$work"
+  WORK="$work" _nvc --init
+  analyse_list "$work" <<EOF
 vunit/vhdl/data_types/src/types.vhd
 vunit/vhdl/data_types/src/api/external_string_pkg.vhd
 vunit/vhdl/data_types/src/api/external_integer_vector_pkg.vhd
