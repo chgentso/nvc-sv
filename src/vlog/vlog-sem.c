@@ -61,6 +61,8 @@ static type_mask_t vlog_check_expr(vlog_node_t v);
 static void vlog_check_ref_ports(vlog_node_t v);
 static type_mask_t vlog_check_cast_call(vlog_node_t v);
 static bool in_constructor = false;
+static unsigned check_depth = 0;
+static A(vlog_node_t) const_funcs = AINIT;
 
 static void name_for_diag(diag_t *d, vlog_node_t v, const char *alt)
 {
@@ -2312,8 +2314,9 @@ static void vlog_const_func_cb(vlog_node_t v, void *context)
       }
       break;
    case V_USER_FCALL:
-      if (!(vlog_flags(vlog_ref(v)) & VLOG_F_CONST))
-         vlog_clear_flags(ctx->func, VLOG_F_CONST);
+      // Callee const-ness is checked in vlog_resolve_const_funcs() after all
+      // functions in the unit have been checked, so forward calls and mutually
+      // recursive constant functions work regardless of declaration order.
       break;
    case V_HIER_REF:
       vlog_clear_flags(ctx->func, VLOG_F_CONST);
@@ -2321,6 +2324,42 @@ static void vlog_const_func_cb(vlog_node_t v, void *context)
    default:
       break;
    }
+}
+
+typedef struct {
+   vlog_node_t func;
+   bool        changed;
+} const_call_ctx_t;
+
+static void vlog_const_call_cb(vlog_node_t v, void *context)
+{
+   const_call_ctx_t *ctx = context;
+
+   if (!vlog_has_ref(v) || !(vlog_flags(vlog_ref(v)) & VLOG_F_CONST)) {
+      if (vlog_flags(ctx->func) & VLOG_F_CONST) {
+         vlog_clear_flags(ctx->func, VLOG_F_CONST);
+         ctx->changed = true;
+      }
+   }
+}
+
+static void vlog_resolve_const_funcs(void)
+{
+   bool changed;
+   do {
+      changed = false;
+      for (unsigned i = 0; i < const_funcs.count; i++) {
+         vlog_node_t fn = const_funcs.items[i];
+         if (!(vlog_flags(fn) & VLOG_F_CONST))
+            continue;
+
+         const_call_ctx_t ctx = { .func = fn, .changed = false };
+         vlog_visit_only(fn, vlog_const_call_cb, &ctx, V_USER_FCALL);
+         changed |= ctx.changed;
+      }
+   } while (changed);
+
+   ACLEAR(const_funcs);
 }
 
 static void vlog_check_func_decl(vlog_node_t v)
@@ -2355,6 +2394,9 @@ static void vlog_check_func_decl(vlog_node_t v)
    vlog_visit_only(v, collect_struct_keys_cb, cfctx.struct_keys, V_PATTERN_EXPR);
    vlog_visit(v, vlog_const_func_cb, &cfctx);
    hset_free(cfctx.struct_keys);
+
+   if (vlog_flags(v) & VLOG_F_CONST)
+      APUSH(const_funcs, v);
 }
 
 static void vlog_check_ref_ports(vlog_node_t v)
@@ -6251,6 +6293,8 @@ static void vlog_check_class(vlog_node_t v)
 
 void vlog_check(vlog_node_t v)
 {
+   check_depth++;
+
    switch (vlog_kind(v)) {
    case V_MODULE:
       {
@@ -6586,4 +6630,7 @@ void vlog_check(vlog_node_t v)
    default:
       CANNOT_HANDLE(v);
    }
+
+   if (--check_depth == 0 && const_funcs.count > 0)
+      vlog_resolve_const_funcs();
 }

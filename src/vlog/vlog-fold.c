@@ -36,6 +36,7 @@
 typedef struct {
    vlog_node_t func;
    unsigned    later;
+   unsigned    call_later;
 } fold_saved_t;
 
 typedef struct {
@@ -45,10 +46,12 @@ typedef struct {
    vlog_node_t     nonconst;
    hset_t         *funcdeps;
    unsigned        later;
+   unsigned        call_later;
    bool            retry;
    bool            defer_typeparams;
    unsigned        gen_depth;
    A(fold_saved_t) stack;
+   A(vlog_node_t)  pending_funcs;
 } fold_ctx_t;
 
 typedef enum {
@@ -1084,19 +1087,37 @@ static vlog_node_t fold_func_decl(vlog_node_t v, fold_ctx_t *ctx)
 {
    assert(ctx->func == v);
 
-   if (ctx->later == 0) {
+   if (ctx->later == 0 && ctx->call_later == 0) {
       vlog_set_flags(v, VLOG_F_FOLDED);
       ctx->retry |= hset_contains(ctx->funcdeps, v);
    }
+   else if (ctx->later == 0 && (vlog_flags(v) & VLOG_F_CONST)
+            && !(vlog_flags(v) & VLOG_F_FOLDED))
+      APUSH(ctx->pending_funcs, v);
 
    // Back to any function which this was first reached from
    if (ctx->stack.count > 0) {
       const fold_saved_t saved = APOP(ctx->stack);
       ctx->func = saved.func;
       ctx->later = saved.later;
+      ctx->call_later = saved.call_later;
    }
    else
       ctx->func = NULL;
+
+   return v;
+}
+
+static vlog_node_t fold_user_fcall(vlog_node_t v, fold_ctx_t *ctx)
+{
+   if (ctx->func != NULL && vlog_has_ref(v)) {
+      vlog_node_t d = vlog_ref(v);
+      if (d != ctx->func && (vlog_flags(d) & VLOG_F_CONST)
+          && !(vlog_flags(d) & VLOG_F_FOLDED)) {
+         hset_insert(ctx->funcdeps, d);
+         ctx->call_later++;
+      }
+   }
 
    return v;
 }
@@ -1199,12 +1220,13 @@ static void vlog_fold_pre_cb(vlog_node_t v, void *context)
 
    if (vlog_kind(v) == V_FUNC_DECL) {
       if (ctx->func != NULL) {
-         const fold_saved_t saved = { ctx->func, ctx->later };
+         const fold_saved_t saved = { ctx->func, ctx->later, ctx->call_later };
          APUSH(ctx->stack, saved);
       }
 
       ctx->func = v;
       ctx->later = 0;
+      ctx->call_later = 0;
    }
 }
 
@@ -1288,6 +1310,8 @@ static vlog_node_t vlog_fold_post_cb(vlog_node_t v, void *context)
       return fold_if_generate(v, context);
    case V_FUNC_DECL:
       return fold_func_decl(v, context);
+   case V_USER_FCALL:
+      return fold_user_fcall(v, context);
    case V_REF:
       return fold_ref(v, context);
    default:
@@ -1338,6 +1362,62 @@ static void fold_check_port_ranges(vlog_node_t mod)
    }
 }
 
+typedef struct {
+   vlog_node_t *funcs;
+   unsigned     count;
+   bool         blocked;
+} pending_check_t;
+
+static void check_pending_call_cb(vlog_node_t v, void *context)
+{
+   pending_check_t *pc = context;
+   if (pc->blocked || !vlog_has_ref(v))
+      return;
+
+   vlog_node_t d = vlog_ref(v);
+   if (vlog_flags(d) & VLOG_F_FOLDED)
+      return;
+
+   for (unsigned i = 0; i < pc->count; i++) {
+      if (pc->funcs[i] == d)
+         return;
+   }
+
+   pc->blocked = true;
+}
+
+static void fold_resolve_pending_funcs(fold_ctx_t *ctx)
+{
+   bool changed;
+   do {
+      changed = false;
+      for (unsigned i = 0; i < ctx->pending_funcs.count; i++) {
+         vlog_node_t fn = ctx->pending_funcs.items[i];
+         if (fn == NULL)
+            continue;
+
+         pending_check_t pc = {
+            .funcs   = ctx->pending_funcs.items,
+            .count   = ctx->pending_funcs.count,
+            .blocked = false,
+         };
+         vlog_visit_only(fn, check_pending_call_cb, &pc, V_USER_FCALL);
+         if (pc.blocked) {
+            ctx->pending_funcs.items[i] = NULL;
+            changed = true;
+         }
+      }
+   } while (changed);
+
+   for (unsigned i = 0; i < ctx->pending_funcs.count; i++) {
+      vlog_node_t fn = ctx->pending_funcs.items[i];
+      if (fn != NULL) {
+         vlog_set_flags(fn, VLOG_F_FOLDED);
+         ctx->retry |= hset_contains(ctx->funcdeps, fn);
+      }
+   }
+}
+
 void vlog_fold(vlog_node_t mod, mir_context_t *mc, jit_t *j)
 {
    fold_ctx_t ctx = {
@@ -1354,11 +1434,16 @@ void vlog_fold(vlog_node_t mod, mir_context_t *mc, jit_t *j)
       ctx.funcdeps = hset_new(4);
       ctx.retry = false;
       ctx.later = 0;
+      ctx.call_later = 0;
+      ctx.pending_funcs.count = 0;
       vlog_rewrite(mod, vlog_fold_pre_cb, vlog_fold_post_cb, &ctx);
+      if (!ctx.retry && ctx.pending_funcs.count > 0)
+         fold_resolve_pending_funcs(&ctx);
       hset_free(ctx.funcdeps);
    } while (ctx.retry && error_count() == base_errors);
 
    ACLEAR(ctx.stack);
+   ACLEAR(ctx.pending_funcs);
 
    if ((vlog_kind(mod) == V_MODULE || vlog_kind(mod) == V_INST_BODY)
        && error_count() == base_errors)

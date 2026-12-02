@@ -24,4 +24,14 @@ module constfunc1;
   localparam integer OK1 = my_log2($signed(DEPTH));  // OK
   localparam integer BAD3 = $signed(i);  // Error
 
+  function integer fwd_bad;
+    fwd_bad = fwd_nonconst();
+  endfunction // fwd_bad
+
+  function integer fwd_nonconst;
+    fwd_nonconst = i;
+  endfunction // fwd_nonconst
+
+  localparam integer BAD4 = fwd_bad();  // Error
+
 endmodule // constfunc1

@@ -2078,6 +2078,8 @@ START_TEST(test_constfunc1)
       { 22, "cannot call non-constant user function 'get_i' in constant "
         "expression" },
       { 25, "cannot reference variable 'i' in constant expression" },
+      { 35, "cannot call non-constant user function 'fwd_bad' in constant "
+        "expression" },
       { -1, NULL }
    };
    expect_errors(expect);
