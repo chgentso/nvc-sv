@@ -12509,6 +12509,18 @@ void x_sv_island_mark_ext_read(sig_shared_t *ss)
                                      container_of(ss, rt_signal_t, shared));
 }
 
+void x_sv_island_mark_gen_ext_read(void *owner_block, void *decl)
+{
+   rt_model_t *m = get_model();
+   rt_scope_t *scope = find_scope(m, (tree_t)owner_block);
+   if (scope == NULL)
+      return;
+   uint32_t sig_off = 0;
+   rt_signal_t *sig = find_signal(scope, (tree_t)decl, &sig_off);
+   if (sig != NULL)
+      x_sv_island_mark_ext_read(&(sig->shared));
+}
+
 typedef struct _sv_nba {
    struct _sv_nba  *next;
    struct _sv_nba **pprev;

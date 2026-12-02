@@ -219,6 +219,7 @@ void x_sv_island_add_domain_a(void *handle, uint32_t dom_idx,
                               struct _ffi_closure *ff_closure,
                               struct _ffi_closure *ff_closure_h);
 void x_sv_island_mark_ext_read(sig_shared_t *ss);
+void x_sv_island_mark_gen_ext_read(void *owner_block, void *decl);
 int64_t x_sv_event_triggered(void *event);
 void x_sv_nba_store(void *dest, const void *value, int64_t bytes,
                     int64_t offset, int64_t count, int64_t after,

@@ -5406,6 +5406,14 @@ static void sv_island_mark_ext_read(jit_func_t *func, jit_anchor_t *caller,
    args[0].integer = 0;
 }
 
+static void sv_island_mark_gen_ext_read(jit_func_t *func, jit_anchor_t *caller,
+                                        jit_scalar_t *args, tlab_t *tlab)
+{
+   x_sv_island_mark_gen_ext_read((void *)(uintptr_t)args[0].integer,
+                                 (void *)(uintptr_t)args[1].integer);
+   args[0].integer = 0;
+}
+
 static void sv_unique_flush(jit_func_t *func, jit_anchor_t *caller,
                             jit_scalar_t *args, tlab_t *tlab)
 {
@@ -7235,6 +7243,7 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       island_add_ccone_i = NULL, island_ccone_dflag_i = NULL,
       island_ccone_dsig_i = NULL,
       island_finish_i = NULL, island_ext_read_i = NULL,
+      island_gen_ext_read_i = NULL,
       island_set_sparse_i = NULL, island_sparse_write_i = NULL,
       island_variant_a_i = NULL, island_bind_a_i = NULL,
       island_add_dom_a_i = NULL, unique_flush_i = NULL, unique_warn_i = NULL,
@@ -7269,6 +7278,7 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
          island_ccone_dsig_i  = ident_new("__sv_island_add_ccone_dis_sig");
          island_finish_i    = ident_new("__sv_island_finish");
          island_ext_read_i  = ident_new("__sv_island_mark_ext_read");
+         island_gen_ext_read_i = ident_new("__sv_island_mark_gen_ext_read");
          island_set_sparse_i = ident_new("__sv_island_set_sparse");
          island_sparse_write_i = ident_new("__sv_island_sparse_write");
          island_variant_a_i = ident_new("__sv_island_set_variant_a");
@@ -7392,6 +7402,8 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       return sv_island_finish;
    else if (name == island_ext_read_i)
       return sv_island_mark_ext_read;
+   else if (name == island_gen_ext_read_i)
+      return sv_island_mark_gen_ext_read;
    else if (name == island_set_sparse_i)
       return sv_island_set_sparse;
    else if (name == island_sparse_write_i)
