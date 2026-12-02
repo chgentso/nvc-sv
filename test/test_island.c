@@ -17,7 +17,9 @@
 
 #include "test_util.h"
 #include "ident.h"
+#include "jit/jit.h"
 #include "lib.h"
+#include "mir/mir-unit.h"
 #include "phase.h"
 #include "rt/island.h"
 #include "scan.h"
@@ -25,6 +27,7 @@
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-phase.h"
 
+#include <assert.h>
 #include <string.h>
 
 static vlog_node_t build_inst_body(const char *src)
@@ -212,7 +215,8 @@ START_TEST(test_island_mixed_ejections)
    ck_assert_int_eq(plan->proc_eject_counts[IPROC_EJ_INITIAL], 2);
    ck_assert_int_eq(plan->proc_eject_counts[IPROC_EJ_DELAY], 1);
    ck_assert_int_eq(plan->proc_eject_counts[IPROC_EJ_MULTI_DRIVER_TARGET], 2);
-   ck_assert_int_ge(plan->proc_eject_counts[IPROC_EJ_SVA], 1);
+   ck_assert_int_ge(plan->proc_eject_counts[IPROC_EJ_SVA_HELPER], 1);
+   ck_assert_int_eq(plan->proc_eject_counts[IPROC_EJ_SVA_KERNEL], 1);
 
    const vlog_island_t *isl = plan->islands[0];
    const island_sig_t *s_init = find_sig(isl, "init_drv");
@@ -457,6 +461,172 @@ START_TEST(test_island_spec_pack_widths)
 }
 END_TEST
 
+static int64_t eval_dry_pred(jit_t *jit, mir_context_t *mc, vlog_node_t body,
+                             const vlog_island_t *isl, uint32_t pidx,
+                             const char *sym_name, uint8_t *state)
+{
+   ident_t sym = ident_new(sym_name);
+   mir_unit_t *mu = vlog_lower_island_report_pred_unit(
+      mc, body, vlog_ident(body), sym, isl, pidx, true);
+   ck_assert_ptr_nonnull(mu);
+   mir_put_unit(mc, mu);
+
+   jit_handle_t h = jit_compile(jit, sym);
+   ck_assert_uint_ne(h, JIT_HANDLE_INVALID);
+
+   jit_scalar_t res = jit_call(jit, h, NULL, state);
+   return res.integer;
+}
+
+static void set_sig_4s(uint8_t *state, const island_sig_t *s,
+                       uint64_t a, uint64_t b)
+{
+   ck_assert_ptr_nonnull(s);
+   *(uint64_t *)(state + s->a_off) = a;
+   if (s->b_off != UINT32_MAX)
+      *(uint64_t *)(state + s->b_off) = b;
+}
+
+START_TEST(test_island_report_and_dry_pred)
+{
+   const char *src =
+      "module rep_mod (\n"
+      "  input  logic       clk,\n"
+      "  input  logic       en,\n"
+      "  input  logic       err,\n"
+      "  input  logic [1:0] sel,\n"
+      "  output logic       q\n"
+      ");\n"
+      "  localparam bit VERBOSE_P = 1'b0;\n"
+      "  always_ff @(posedge clk) q <= en;\n"
+      "  // 0: clocked $display guarded by en && err\n"
+      "  always_ff @(posedge clk) begin\n"
+      "    if (en && err) $display(\"%m err @%0t sel=%0d\", $time, sel);\n"
+      "  end\n"
+      "  // 1: constant-false guard (dead)\n"
+      "  always_ff @(posedge clk) begin\n"
+      "    if (VERBOSE_P && en) $display(\"never\");\n"
+      "  end\n"
+      "  // 2: simple immediate assert\n"
+      "  always_ff @(posedge clk) begin\n"
+      "    if (en) assert (!err) else $error(\"bad\");\n"
+      "  end\n"
+      "  // 3: unique case report with automatic local temp\n"
+      "  always_ff @(posedge clk) begin\n"
+      "    automatic logic [1:0] k;\n"
+      "    k = sel;\n"
+      "    unique case (k)\n"
+      "      2'd0: ;\n"
+      "      2'd1: if (err) $warning(\"w1\");\n"
+      "      2'd2: ;\n"
+      "    endcase\n"
+      "  end\n"
+      "  // Non-report: static block-local variable holds state across edges\n"
+      "  always_ff @(posedge clk) begin\n"
+      "    int cnt;\n"
+      "    cnt = cnt + 1;\n"
+      "    if (cnt == 10) $display(\"10\");\n"
+      "  end\n"
+      "  // Non-report: $monitor must stay syscall\n"
+      "  always_ff @(posedge clk) $monitor(\"m=%b\", en);\n"
+      "  // Concurrent assertion: sva_helper + sva_kernel\n"
+      "  assert property (@(posedge clk) en |-> !err);\n"
+      "endmodule\n";
+
+   vlog_node_t body = build_inst_body(src);
+   vlog_island_plan_t *plan = vlog_island_analyze(body, false);
+
+   ck_assert_int_eq(plan->nislands, 1);
+   ck_assert_int_eq(plan->n_report_procs, 4);
+   // $monitor itself plus its synthesized $postponed_s* helper processes
+   ck_assert_int_ge(plan->proc_eject_counts[IPROC_EJ_SYSCALL], 1);
+   ck_assert_int_ge(plan->proc_eject_counts[IPROC_EJ_SVA_HELPER], 1);
+   ck_assert_int_eq(plan->proc_eject_counts[IPROC_EJ_SVA_KERNEL], 1);
+
+   const vlog_island_t *isl = plan->islands[0];
+   ck_assert_int_eq(isl->n_ff, 1);
+   ck_assert_int_eq(isl->n_report, 4);
+   ck_assert_int_eq(isl->n_report_dead, 1);
+   ck_assert_int_eq(isl->ndomains, 1);
+   ck_assert_int_eq(isl->domains[0].nff_procs, 1);
+   ck_assert_int_eq(isl->domains[0].nreport_procs, 4);
+
+   // Collect the 4 IPROC_REPORT process indices in order
+   uint32_t rprocs[4];
+   unsigned nr = 0;
+   for (uint32_t i = 0; i < isl->nprocs; i++) {
+      if (isl->procs[i].kind == IPROC_REPORT)
+         rprocs[nr++] = i;
+   }
+   ck_assert_uint_eq(nr, 4);
+   ck_assert(!isl->procs[rprocs[0]].report_dead);
+   ck_assert(isl->procs[rprocs[1]].report_dead);
+   ck_assert(!isl->procs[rprocs[2]].report_dead);
+   ck_assert(!isl->procs[rprocs[3]].report_dead);
+
+   const island_sig_t *s_en = find_sig(isl, "en");
+   const island_sig_t *s_err = find_sig(isl, "err");
+   const island_sig_t *s_sel = find_sig(isl, "sel");
+
+   uint8_t *state = xcalloc(RT_ISLAND_STRIDE(isl->state_bytes) * 2);
+   jit_t *jit = get_jit();
+   mir_context_t *mc = get_mir();
+
+   // Proc 0: if (en && err) $display(...)
+   set_sig_4s(state, s_en, 0, 0);
+   set_sig_4s(state, s_err, 0, 0);
+   ck_assert_int_eq(eval_dry_pred(jit, mc, body, isl, rprocs[0],
+                                  "WORK.REP_MOD.$dry0", state), 0);
+   set_sig_4s(state, s_en, 1, 0);
+   set_sig_4s(state, s_err, 1, 0);
+   ck_assert_int_eq(jit_call(jit, jit_compile(jit, ident_new("WORK.REP_MOD.$dry0")),
+                             NULL, state).integer, 1);
+   // en=1, err=X -> condition is X -> false -> hit=0
+   set_sig_4s(state, s_err, 1, 1);
+   ck_assert_int_eq(jit_call(jit, jit_compile(jit, ident_new("WORK.REP_MOD.$dry0")),
+                             NULL, state).integer, 0);
+
+   // Proc 1: constant-false guard -> always 0
+   set_sig_4s(state, s_en, 1, 0);
+   ck_assert_int_eq(eval_dry_pred(jit, mc, body, isl, rprocs[1],
+                                  "WORK.REP_MOD.$dry1", state), 0);
+
+   // Proc 2: if (en) assert (!err) else $error(...)
+   set_sig_4s(state, s_en, 1, 0);
+   set_sig_4s(state, s_err, 0, 0);   // !err == 1 -> pass -> hit=0
+   ck_assert_int_eq(eval_dry_pred(jit, mc, body, isl, rprocs[2],
+                                  "WORK.REP_MOD.$dry2", state), 0);
+   set_sig_4s(state, s_err, 1, 0);   // !err == 0 -> fail -> hit=1
+   ck_assert_int_eq(jit_call(jit, jit_compile(jit, ident_new("WORK.REP_MOD.$dry2")),
+                             NULL, state).integer, 1);
+   set_sig_4s(state, s_err, 1, 1);   // !err == X -> fail -> hit=1
+   ck_assert_int_eq(jit_call(jit, jit_compile(jit, ident_new("WORK.REP_MOD.$dry2")),
+                             NULL, state).integer, 1);
+   set_sig_4s(state, s_en, 0, 0);    // en == 0 -> skipped -> hit=0
+   ck_assert_int_eq(jit_call(jit, jit_compile(jit, ident_new("WORK.REP_MOD.$dry2")),
+                             NULL, state).integer, 0);
+
+   // Proc 3: unique case (k): 0->ok, 1->if(err) warn, 2->ok, 3->unique violation!
+   set_sig_4s(state, s_sel, 0, 0);
+   set_sig_4s(state, s_err, 0, 0);
+   ck_assert_int_eq(eval_dry_pred(jit, mc, body, isl, rprocs[3],
+                                  "WORK.REP_MOD.$dry3", state), 0);
+   set_sig_4s(state, s_sel, 1, 0);
+   ck_assert_int_eq(jit_call(jit, jit_compile(jit, ident_new("WORK.REP_MOD.$dry3")),
+                             NULL, state).integer, 0);
+   set_sig_4s(state, s_err, 1, 0);
+   ck_assert_int_eq(jit_call(jit, jit_compile(jit, ident_new("WORK.REP_MOD.$dry3")),
+                             NULL, state).integer, 1);
+   set_sig_4s(state, s_sel, 3, 0);   // No case item matches -> unique violation -> hit=1!
+   set_sig_4s(state, s_err, 0, 0);
+   ck_assert_int_eq(jit_call(jit, jit_compile(jit, ident_new("WORK.REP_MOD.$dry3")),
+                             NULL, state).integer, 1);
+
+   free(state);
+   vlog_island_plan_free(plan);
+}
+END_TEST
+
 Suite *get_island_tests(void)
 {
    Suite *s = suite_create("island");
@@ -468,6 +638,7 @@ Suite *get_island_tests(void)
    tcase_add_test(tc, test_island_mixed_vhdl_and_func);
    tcase_add_test(tc, test_island_spec_pack);
    tcase_add_test(tc, test_island_spec_pack_widths);
+   tcase_add_test(tc, test_island_report_and_dry_pred);
    suite_add_tcase(s, tc);
 
    return s;

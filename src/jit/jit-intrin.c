@@ -5332,6 +5332,12 @@ static void sv_unique_pending_i(jit_func_t *func, jit_anchor_t *caller,
    args[0].integer = relaxed_load(&sv_unique_pending);
 }
 
+static void sv_engine_owned(jit_func_t *func, jit_anchor_t *caller,
+                            jit_scalar_t *args, tlab_t *tlab)
+{
+   args[0].integer = x_sv_engine_owned(args[0].pointer, args[1].integer);
+}
+
 static void sv_unique_warn(jit_func_t *func, jit_anchor_t *caller,
                            jit_scalar_t *args, tlab_t *tlab)
 {
@@ -7126,7 +7132,7 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       island_set_sparse_i = NULL, island_sparse_write_i = NULL,
       island_variant_a_i = NULL, island_bind_a_i = NULL,
       island_add_dom_a_i = NULL, unique_flush_i = NULL, unique_warn_i = NULL,
-      unique_pending_i = NULL, island_set_reset_i = NULL,
+      unique_pending_i = NULL, engine_owned_i = NULL, island_set_reset_i = NULL,
       svsim_module_i = NULL, svsim_instance_i = NULL, svsim_finish_i = NULL,
       svsim_mark_i = NULL, svsim_inst_new_i = NULL, svsim_bind_i = NULL,
       svsim_chunk_i = NULL, svsim_touch_i = NULL, svsim_glitch_i = NULL;
@@ -7154,6 +7160,7 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
          unique_flush_i     = ident_new("__sv_unique_flush");
          unique_warn_i      = ident_new("__sv_unique_warn");
          unique_pending_i   = ident_new("__sv_unique_pending");
+         engine_owned_i     = ident_new("__sv_engine_owned");
          svsim_module_i     = ident_new("__svsim_module");
          svsim_instance_i   = ident_new("__svsim_instance");
          svsim_finish_i     = ident_new("__svsim_finish");
@@ -7265,6 +7272,8 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       return sv_unique_warn;
    else if (name == unique_pending_i)
       return sv_unique_pending_i;
+   else if (name == engine_owned_i)
+      return sv_engine_owned;
 
    for (const jit_intrinsic_t *it = intrinsic_list; it->name; it++) {
       if (it->ident == name)

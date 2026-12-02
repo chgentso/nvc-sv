@@ -81,6 +81,7 @@ typedef enum {
    IPROC_ASSIGN = 0,
    IPROC_COMB,
    IPROC_FF,
+   IPROC_REPORT,
 } island_proc_kind_t;
 
 typedef enum {
@@ -91,7 +92,9 @@ typedef enum {
    IPROC_EJ_EVENT_OR_WAIT,
    IPROC_EJ_FORK_JOIN,
    IPROC_EJ_FORCE_RELEASE,
-   IPROC_EJ_SVA,
+   IPROC_EJ_SVA_HELPER,
+   IPROC_EJ_SVA_KERNEL,
+   IPROC_EJ_REPORT,
    IPROC_EJ_SYSCALL,
    IPROC_EJ_UNSUPPORTED_STMT,
    IPROC_EJ_UNSUPPORTED_EXPR,
@@ -215,6 +218,9 @@ typedef struct {
    uint32_t          *rep_sig;
    uint64_t          *rep_lo;
    uint64_t          *rep_hi;
+   // Only of IPROC_REPORT: true when a constant-false guard makes every
+   // report/assertion action unreachable (predicate is constant 0)
+   bool               report_dead;
 } island_proc_t;
 
 // State word of an island_proc_t run guard
@@ -236,6 +242,8 @@ typedef struct {
    bool      rst_posedge;
    uint32_t *ff_procs;
    uint32_t  nff_procs;
+   uint32_t *report_procs;
+   uint32_t  nreport_procs;
 } island_domain_t;
 
 typedef struct {
@@ -271,6 +279,8 @@ typedef struct _vlog_island {
    uint32_t         n_assign;
    uint32_t         n_comb;
    uint32_t         n_ff;
+   uint32_t         n_report;
+   uint32_t         n_report_dead;
    uint32_t         n_internal_sigs;
    uint32_t         n_boundary_in;
    uint32_t         n_boundary_out;
@@ -296,6 +306,7 @@ typedef struct {
    uint32_t               sig_eject_counts[ISIG_EJ_MAX];
    uint32_t               n_total_procs;
    uint32_t               n_fused_procs;
+   uint32_t               n_report_procs;
    uint32_t               n_ejected_sigs;
    bool                   has_mixed_ports;
    // Only from vlog_island_analyze_flat: the generate constructs of the

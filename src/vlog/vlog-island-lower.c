@@ -46,6 +46,8 @@ typedef struct {
    hset_t              *checked_funcs;
    A(vlog_node_t)       active_funcs;
    bool                 allow_nbassign;
+   bool                 allow_report;
+   unsigned             skip_depth;
    bool                 in_func;
    bool                 ok;
 } m2_check_t;
@@ -66,6 +68,8 @@ static bool m2_func_is_pure(m2_check_t *mc, vlog_node_t fn)
    bool saved_ok = mc->ok;
    bool saved_in_func = mc->in_func;
    bool saved_nba = mc->allow_nbassign;
+   bool saved_rep = mc->allow_report;
+   unsigned saved_skip = mc->skip_depth;
    hset_t *saved_locals = mc->local_vars;
    mc->local_vars = hset_new(16);
    const int nd = vlog_decls(fn);
@@ -74,6 +78,8 @@ static bool m2_func_is_pure(m2_check_t *mc, vlog_node_t fn)
 
    mc->in_func = true;
    mc->allow_nbassign = false;
+   mc->allow_report = false;
+   mc->skip_depth = 0;
    mc->ok = true;
 
    const int nstmts = vlog_stmts(fn);
@@ -85,6 +91,8 @@ static bool m2_func_is_pure(m2_check_t *mc, vlog_node_t fn)
    mc->local_vars = saved_locals;
    mc->in_func = saved_in_func;
    mc->allow_nbassign = saved_nba;
+   mc->allow_report = saved_rep;
+   mc->skip_depth = saved_skip;
    mc->ok = saved_ok;
    APOP(mc->active_funcs);
 
@@ -177,6 +185,15 @@ static void m2_check_pre_cb(vlog_node_t v, void *arg)
       return;
 
    const vlog_kind_t k = vlog_kind(v);
+   if (mc->skip_depth > 0) {
+      mc->skip_depth++;
+      return;
+   }
+   if (mc->allow_report && k == V_SYS_TCALL) {
+      mc->skip_depth = 1;
+      return;
+   }
+
    switch (k) {
    case V_SEQ_BLOCK:
    case V_FOR_INIT:
@@ -256,6 +273,11 @@ static void m2_check_post_cb(vlog_node_t v, void *arg)
    if (!mc->ok)
       return;
 
+   if (mc->skip_depth > 0) {
+      mc->skip_depth--;
+      return;
+   }
+
    const vlog_kind_t k = vlog_kind(v);
    switch (k) {
    case V_HIER_REF:
@@ -266,11 +288,20 @@ static void m2_check_post_cb(vlog_node_t v, void *arg)
    case V_WAIT:
    case V_DELAY_CONTROL:
    case V_USER_TCALL:
-   case V_SYS_TCALL:
-   case V_ASSERT:
-   case V_ASSUME:
    case V_COVER:
       mc->ok = false;
+      return;
+
+   case V_SYS_TCALL:
+      if (!mc->allow_report)
+         mc->ok = false;
+      return;
+
+   case V_ASSERT:
+   case V_ASSUME:
+      if (!mc->allow_report || vlog_subkind(v) != V_ASSERT_SIMPLE
+          || vlog_kind(vlog_value(v)) == V_PROP_SPEC)
+         mc->ok = false;
       return;
 
    case V_NBASSIGN:
@@ -404,6 +435,71 @@ bool vlog_island_proc_lowerable(const vlog_island_t *isl,
    return m2_proc_eligible(isl, ip, sig_map, inst_mu);
 }
 
+bool vlog_island_report_lowerable(const vlog_island_t *isl,
+                                  const island_proc_t *ip, hash_t *sig_map,
+                                  mir_unit_t *inst_mu)
+{
+   if (ip->kind != IPROC_REPORT || ip->nwrites != 0)
+      return false;
+
+   if (ip->domain_id < 0 || (uint32_t)ip->domain_id >= isl->ndomains)
+      return false;
+   const island_domain_t *dom = &(isl->domains[ip->domain_id]);
+   if (dom->clk_sig < 0 || (uint32_t)dom->clk_sig >= isl->nsigs)
+      return false;
+   if (!m2_decl_in_island(inst_mu, sig_map, isl->sigs[dom->clk_sig].decl))
+      return false;
+   if (dom->rst_sig >= 0) {
+      if ((uint32_t)dom->rst_sig >= isl->nsigs)
+         return false;
+      if (!m2_decl_in_island(inst_mu, sig_map, isl->sigs[dom->rst_sig].decl))
+         return false;
+   }
+
+   for (uint32_t i = 0; i < ip->nreads; i++) {
+      const uint32_t sidx = ip->reads[i];
+      if (sidx >= isl->nsigs)
+         return false;
+      const island_sig_t *isig = &(isl->sigs[sidx]);
+      if (isig->width == 0 || isig->nelems == 0)
+         return false;
+   }
+
+   m2_check_t mc = {
+      .inst_mu         = inst_mu,
+      .isl             = isl,
+      .sig_map         = sig_map,
+      .local_vars      = hset_new(16),
+      .indexed_refs    = hset_new(32),
+      .pattern_keys    = hset_new(16),
+      .allowed_timings = hset_new(4),
+      .checked_funcs   = hset_new(8),
+      .allow_nbassign  = false,
+      .allow_report    = true,
+      .ok              = true,
+   };
+
+   if (vlog_kind(ip->stmt) == V_ALWAYS && vlog_stmts(ip->stmt) > 0) {
+      vlog_node_t top = vlog_stmt(ip->stmt, 0);
+      vlog_node_t timing = top;
+      if (vlog_stmts(ip->stmt) == 1 && vlog_kind(top) == V_SEQ_BLOCK
+          && vlog_stmts(top) > 0)
+         timing = vlog_stmt(top, 0);
+      if (vlog_kind(timing) == V_TIMING)
+         hset_insert(mc.allowed_timings, timing);
+   }
+
+   m2_check_subtree(ip->stmt, &mc);
+   const bool ok = mc.ok;
+   hset_free(mc.local_vars);
+   hset_free(mc.indexed_refs);
+   hset_free(mc.pattern_keys);
+   hset_free(mc.allowed_timings);
+   hset_free(mc.checked_funcs);
+   ACLEAR(mc.active_funcs);
+   return ok;
+}
+
 static void m2_compute_boundaries(vlog_island_m2_t *m2)
 {
    const vlog_island_t *isl = m2->isl;
@@ -530,7 +626,9 @@ typedef struct _island_shared_cache {
    hash_t                       *gen_parent_map;   // gen_qual -> parent_qual
    hash_t                       *mod_fused_gen;    // root_qual -> hset_t * (stmt idents)
    hash_t                       *mod_gen_locals;   // root_qual -> shash_t * ("path:name" -> gen_local_attach_t *)
+   hash_t                       *mod_engine_procs; // root_qual -> hash_t * (ident_t -> (void *)(uintptr_t)proc_id)
    A(hset_t *)                   owned_hsets;
+   A(hash_t *)                   owned_hashes;
    A(shash_t *)                  owned_shashes;
    A(gen_local_attach_t *)       owned_attaches;
    uint32_t                      next_id;
@@ -556,13 +654,17 @@ static void island_shared_cache_free(void *arg)
    hash_free(c->gen_parent_map);
    hash_free(c->mod_fused_gen);
    hash_free(c->mod_gen_locals);
+   hash_free(c->mod_engine_procs);
    for (unsigned i = 0; i < c->owned_hsets.count; i++)
       hset_free(c->owned_hsets.items[i]);
+   for (unsigned i = 0; i < c->owned_hashes.count; i++)
+      hash_free(c->owned_hashes.items[i]);
    for (unsigned i = 0; i < c->owned_shashes.count; i++)
       shash_free(c->owned_shashes.items[i]);
    for (unsigned i = 0; i < c->owned_attaches.count; i++)
       free(c->owned_attaches.items[i]);
    ACLEAR(c->owned_hsets);
+   ACLEAR(c->owned_hashes);
    ACLEAR(c->owned_shashes);
    ACLEAR(c->owned_attaches);
    free(c);
@@ -583,6 +685,7 @@ static island_shared_cache_t *island_get_shared_cache(mir_context_t *mc)
    c->gen_parent_map = hash_new(64);
    c->mod_fused_gen = hash_new(64);
    c->mod_gen_locals = hash_new(32);
+   c->mod_engine_procs = hash_new(32);
    c->next = shared_caches;
    shared_caches = c;
    mir_context_on_free(mc, island_shared_cache_free, c);
@@ -655,6 +758,47 @@ ident_t vlog_island_gen_root(mir_context_t *mc, ident_t qual, int *hops)
    SCOPED_LOCK(shared_lock);
    island_shared_cache_t *cache = island_get_shared_cache(mc);
    return island_find_gen_root(cache, qual, hops);
+}
+
+void vlog_island_register_engine_proc(mir_context_t *mc, ident_t qual,
+                                      vlog_node_t stmt, uint32_t proc_id)
+{
+   if (mc == NULL || qual == NULL || stmt == NULL || !vlog_has_ident(stmt)
+       || proc_id == 0)
+      return;
+
+   SCOPED_LOCK(shared_lock);
+   island_shared_cache_t *cache = island_get_shared_cache(mc);
+   hash_t *map = hash_get(cache->mod_engine_procs, qual);
+   if (map == NULL) {
+      map = hash_new(16);
+      APUSH(cache->owned_hashes, map);
+      hash_put(cache->mod_engine_procs, qual, map);
+   }
+   hash_put(map, vlog_ident(stmt), (void *)(uintptr_t)proc_id);
+}
+
+uint32_t vlog_island_engine_proc_id(mir_context_t *mc, ident_t qual,
+                                    vlog_node_t stmt, int *hops_out)
+{
+   if (mc == NULL || qual == NULL || stmt == NULL || !vlog_has_ident(stmt))
+      return 0;
+
+   SCOPED_LOCK(shared_lock);
+   island_shared_cache_t *cache = island_get_shared_cache(mc);
+   int hops = 0;
+   ident_t root = island_find_gen_root(cache, qual, &hops);
+   if (root == NULL)
+      return 0;
+
+   hash_t *map = hash_get(cache->mod_engine_procs, root);
+   if (map == NULL)
+      return 0;
+
+   uintptr_t val = (uintptr_t)hash_get(map, vlog_ident(stmt));
+   if (val != 0 && hops_out != NULL)
+      *hops_out = hops;
+   return (uint32_t)val;
 }
 
 static uint64_t island_gen_key_hash_from_path(ident_t gen_path,
@@ -1361,7 +1505,8 @@ vlog_island_lower_prepare_internal(vlog_node_t body, bool is_mixed,
       vlog_island_m2_t *m2 = &(ctx->islands[ii]);
       m2->isl = isl;
 
-      if ((isl->ntopo == 0 && isl->n_ff == 0) || isl->state_bytes == 0)
+      if ((isl->ntopo == 0 && isl->n_ff == 0 && isl->n_report == 0)
+          || isl->state_bytes == 0)
          continue;
 
       hash_t *sig_map = hash_new(MAX(16u, isl->nsigs * 2));
@@ -1378,8 +1523,15 @@ vlog_island_lower_prepare_internal(vlog_node_t body, bool is_mixed,
       m2->sig_late = xcalloc_array(MAX(1u, isl->nsigs), sizeof(bool));
 
       for (uint32_t pidx = 0; pidx < isl->nprocs; pidx++) {
-         if (m2_proc_eligible(isl, &(isl->procs[pidx]), sig_map, inst_mu))
+         const island_proc_t *ip = &(isl->procs[pidx]);
+         if (m2_proc_eligible(isl, ip, sig_map, inst_mu))
             m2->fused_proc[pidx] = true;
+         else if (ip->kind == IPROC_REPORT
+                  && vlog_island_report_lowerable(isl, ip, sig_map, inst_mu)) {
+            vlog_node_t reg = ip->orig_stmt != NULL ? ip->orig_stmt : ip->stmt;
+            vlog_island_register_engine_proc(mir_get_context(inst_mu), qual,
+                                             reg, pidx + 1);
+         }
       }
 
       // Eject any proc whose outputs collide with external/non-fused drivers,
@@ -1459,7 +1611,8 @@ vlog_island_lower_prepare_internal(vlog_node_t body, bool is_mixed,
          // flip-flop process only samples the register at its clock edge.
          for (uint32_t p = 0; p < isl->nprocs; p++) {
             const island_proc_t *rp = &(isl->procs[p]);
-            if (m2->fused_proc[p] || rp->kind == IPROC_FF)
+            if (m2->fused_proc[p] || rp->kind == IPROC_FF
+                || rp->kind == IPROC_REPORT)
                continue;
             for (uint32_t j = 0; j < rp->nreads; j++) {
                const island_sig_t *s = &(isl->sigs[rp->reads[j]]);
@@ -1764,7 +1917,7 @@ void vlog_island_lower_resolve_shared(vlog_island_lower_ctx_t *ctx,
          free(m2->reset_comb_key);
          m2->reset_comb_key = NULL;
       }
-      for (uint32_t d = 0; d < m2->isl->ndomains; d++) {
+      for (uint32_t d = 0; m2->doms != NULL && d < m2->isl->ndomains; d++) {
          vlog_island_dom_m3_t *dm = &(m2->doms[d]);
          if (dm->ff_key != NULL) {
             dm->ff_sym = m2_register_shared_sym(mc, unit_base, "ff",
@@ -1779,7 +1932,7 @@ void vlog_island_lower_resolve_shared(vlog_island_lower_ctx_t *ctx,
             m2->eval_sym_a = ident_prefix(m2->eval_sym, ident_new("a"), '$');
             m2->eval_sym_ah = ident_prefix(m2->eval_sym, ident_new("ah"), '$');
          }
-         for (uint32_t d = 0; d < m2->isl->ndomains; d++) {
+         for (uint32_t d = 0; m2->doms != NULL && d < m2->isl->ndomains; d++) {
             vlog_island_dom_m3_t *dm = &(m2->doms[d]);
             if (dm->n_fused_ff > 0 && dm->ff_sym != NULL
                 && dm->ff_sym_a == NULL) {
@@ -2223,7 +2376,7 @@ void vlog_island_lower_emit_funcs(vlog_island_lower_ctx_t *ctx,
                                          m2->isl, m2->fused_proc,
                                          m2->reset_comb_shared);
 
-      for (uint32_t d = 0; d < m2->isl->ndomains; d++) {
+      for (uint32_t d = 0; m2->doms != NULL && d < m2->isl->ndomains; d++) {
          const vlog_island_dom_m3_t *dm = &(m2->doms[d]);
          if (dm->n_fused_ff == 0 || !dm->emit_fn)
             continue;

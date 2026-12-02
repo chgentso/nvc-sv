@@ -16,6 +16,7 @@
 //
 
 #include "util.h"
+#include "access.h"
 #include "array.h"
 #include "common.h"
 #include "cov/cov-api.h"
@@ -180,6 +181,28 @@ typedef struct {
    uint64_t fill;   // The initial value of every element
 } sig_fill_t;
 
+typedef struct {
+   void      *scope_ctx;
+   uint32_t   proc_id;
+   rt_proc_t *proc;
+   bool       owned;
+   uint64_t   last_time;
+   int        last_iter;
+   bool       engine_seen;
+   bool       engine_hit;
+   bool       kernel_hit;
+   bool       in_active;
+} rt_engine_proc_t;
+
+typedef struct {
+   void    *scope_ctx;
+   uint32_t proc_id;
+} rt_checker_key_t;
+
+typedef struct {
+   A(rt_engine_proc_t) procs;
+} rt_engine_scope_t;
+
 typedef struct _rt_model {
    tree_t             top;
    hash_t            *scopes;
@@ -270,6 +293,9 @@ typedef struct _rt_model {
       unsigned     max;
    } nb_packed_q;
    hash_t            *taps;         // Signal to rt_tap_t
+   hash_t            *engine_procs; // scope_ctx -> rt_engine_scope_t *
+   A(rt_checker_key_t) checker_active;
+   bool               checker_verify;
 } rt_model_t;
 
 #define FMT_VALUES_SZ   128
@@ -865,6 +891,9 @@ rt_model_t *model_new(jit_t *jit, cover_data_t *cover)
    m->sv_poll_mem_dirty = true;
    m->sv_poll_susp_dirty = false;
 
+   const char *cv = getenv("NVC_CHECKER_VERIFY");
+   m->checker_verify = cv != NULL && *cv != '\0' && atoi(cv) != 0;
+
    m->threads[thread_id()] = static_alloc(m, sizeof(model_thread_t));
 
    __trace_on = opt_get_int(OPT_RT_TRACE);
@@ -1086,6 +1115,22 @@ void model_free(rt_model_t *m)
    m->islands = NULL;
    rt_svsim_mgr_free(m->svsim);
    m->svsim = NULL;
+
+   if (m->checker_verify)
+      rt_checker_verify_step_end(m);
+   ACLEAR(m->checker_active);
+   if (m->engine_procs != NULL) {
+      hash_iter_t it = HASH_BEGIN;
+      const void *key;
+      void *val;
+      while (hash_iter(m->engine_procs, &it, &key, &val)) {
+         rt_engine_scope_t *es = val;
+         ACLEAR(es->procs);
+         free(es);
+      }
+      hash_free(m->engine_procs);
+      m->engine_procs = NULL;
+   }
 
    if (m->sig_fills != NULL) {
       hash_free(m->sig_fills);
@@ -11130,6 +11175,170 @@ int64_t x_sv_sva_defer_tick(void *sva, uint64_t leaves, int disable)
    };
    APUSH(m->sva_batch, item);
    return 1;
+}
+
+static rt_engine_proc_t *engine_proc_find(rt_model_t *m, void *scope_ctx,
+                                          uint32_t proc_id, bool create)
+{
+   if (m == NULL || scope_ctx == NULL || proc_id == 0)
+      return NULL;
+
+   if (m->engine_procs == NULL) {
+      if (!create)
+         return NULL;
+      m->engine_procs = hash_new(64);
+   }
+
+   rt_engine_scope_t *es = hash_get(m->engine_procs, scope_ctx);
+   if (es == NULL) {
+      if (!create)
+         return NULL;
+      es = xcalloc(sizeof(rt_engine_scope_t));
+      hash_put(m->engine_procs, scope_ctx, es);
+   }
+
+   for (unsigned i = 0; i < es->procs.count; i++) {
+      if (es->procs.items[i].proc_id == proc_id)
+         return &(es->procs.items[i]);
+   }
+
+   if (!create)
+      return NULL;
+
+   rt_engine_proc_t ep = {
+      .scope_ctx = scope_ctx,
+      .proc_id   = proc_id,
+      .last_iter = -2,
+   };
+   APUSH(es->procs, ep);
+   return &(es->procs.items[es->procs.count - 1]);
+}
+
+bool rt_checker_verify_enabled(rt_model_t *m)
+{
+   if (m != NULL)
+      return m->checker_verify;
+   const char *cv = getenv("NVC_CHECKER_VERIFY");
+   return cv != NULL && *cv != '\0' && atoi(cv) != 0;
+}
+
+void rt_engine_claim_proc(rt_model_t *m, void *scope_ctx, uint32_t proc_id)
+{
+   rt_engine_proc_t *ep = engine_proc_find(m, scope_ctx, proc_id, true);
+   if (ep != NULL)
+      ep->owned = true;
+}
+
+rt_proc_t *rt_engine_get_proc(rt_model_t *m, void *scope_ctx, uint32_t proc_id)
+{
+   rt_engine_proc_t *ep = engine_proc_find(m, scope_ctx, proc_id, false);
+   return ep != NULL ? ep->proc : NULL;
+}
+
+static void checker_verify_check_entry(const rt_engine_proc_t *ep)
+{
+   if (ep->engine_seen && !ep->engine_hit && ep->kernel_hit)
+      fatal("NVC_CHECKER_VERIFY: false negative on report proc %u "
+            "(scope %p) at %" PRIu64 " fs+%d: engine hit=0, kernel hit=1",
+            ep->proc_id, ep->scope_ctx, ep->last_time, ep->last_iter);
+}
+
+static rt_engine_proc_t *checker_verify_touch(rt_model_t *m, void *scope_ctx,
+                                              uint32_t proc_id)
+{
+   rt_engine_proc_t *ep = engine_proc_find(m, scope_ctx, proc_id, true);
+   if (ep == NULL)
+      return NULL;
+
+   if (ep->last_time != m->now || ep->last_iter != m->iteration) {
+      checker_verify_check_entry(ep);
+      ep->last_time = m->now;
+      ep->last_iter = m->iteration;
+      ep->engine_seen = false;
+      ep->engine_hit = false;
+      ep->kernel_hit = false;
+      if (!ep->in_active) {
+         ep->in_active = true;
+         rt_checker_key_t key = { .scope_ctx = scope_ctx, .proc_id = proc_id };
+         APUSH(m->checker_active, key);
+      }
+   }
+   return ep;
+}
+
+void rt_checker_verify_engine_hit(rt_model_t *m, void *scope_ctx,
+                                  uint32_t proc_id, bool hit)
+{
+   if (m == NULL || !m->checker_verify)
+      return;
+
+   rt_engine_proc_t *ep = checker_verify_touch(m, scope_ctx, proc_id);
+   if (ep == NULL)
+      return;
+
+   ep->engine_seen = true;
+   ep->engine_hit = ep->engine_hit || hit;
+   checker_verify_check_entry(ep);
+}
+
+void rt_checker_verify_kernel_hit(rt_model_t *m, void *scope_ctx,
+                                  uint32_t proc_id)
+{
+   if (m == NULL || !m->checker_verify)
+      return;
+
+   rt_engine_proc_t *ep = checker_verify_touch(m, scope_ctx, proc_id);
+   if (ep == NULL)
+      return;
+
+   ep->kernel_hit = true;
+   checker_verify_check_entry(ep);
+}
+
+void rt_checker_verify_step_end(rt_model_t *m)
+{
+   if (m == NULL || m->checker_active.count == 0)
+      return;
+
+   for (unsigned i = 0; i < m->checker_active.count; i++) {
+      const rt_checker_key_t k = m->checker_active.items[i];
+      rt_engine_proc_t *ep = engine_proc_find(m, k.scope_ctx, k.proc_id, false);
+      if (ep == NULL)
+         continue;
+      checker_verify_check_entry(ep);
+      ep->engine_seen = false;
+      ep->engine_hit = false;
+      ep->kernel_hit = false;
+      ep->in_active = false;
+   }
+   ATRIM(m->checker_active, 0);
+}
+
+int64_t x_sv_engine_owned(void *scope_ctx, int64_t proc_id)
+{
+   rt_model_t *m = get_model_or_null();
+   if (m == NULL || scope_ctx == NULL || proc_id <= 0)
+      return 0;
+
+   rt_engine_proc_t *ep = engine_proc_find(m, scope_ctx, (uint32_t)proc_id,
+                                           false);
+   if (ep != NULL)
+      ep->proc = get_active_proc();
+
+   if (opt_get_int(OPT_RTL_ISLANDS) == RTL_ISLANDS_OFF
+       || !opt_get_int(OPT_ISLAND_FAST)
+       || m->checker_verify
+       || m->cover != NULL
+       || opt_get_int(OPT_DEBUG_STMTS))
+      return 0;
+
+   const char *why = NULL;
+   if (access_is_full(&why) && why != NULL
+       && (strcmp(why, "--load") == 0 || strcmp(why, "--debug-stmts") == 0
+           || strcmp(why, "--do") == 0 || strcmp(why, "-i") == 0))
+      return 0;
+
+   return (ep != NULL && ep->owned) ? 1 : 0;
 }
 
 void x_sv_program_end(void)

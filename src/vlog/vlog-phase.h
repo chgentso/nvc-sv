@@ -88,6 +88,12 @@ void vlog_lower_island_ff_fn(mir_context_t *mc, vlog_node_t body,
                              const struct _vlog_island *isl,
                              uint32_t domain_idx, const bool *fused_proc,
                              bool is_shared, vlog_island_spec_t spec);
+mir_unit_t *vlog_lower_island_report_pred_unit(mir_context_t *mc,
+                                               vlog_node_t body,
+                                               ident_t qual, ident_t sym,
+                                               const struct _vlog_island *isl,
+                                               uint32_t proc_idx,
+                                               bool is_shared);
 
 // A chunk function of --sv-engine=fast (svsim/svsim.h): one case per cone,
 // each cone the island processes it covers, over the svsim flat state

@@ -648,4 +648,14 @@ rt_scope_t *rt_island_model_active_scope(rt_model_t *m);
 size_t rt_island_mem_release_min(void);
 void rt_island_mem_unrelease(rt_model_t *m, rt_signal_t *sig);
 
+// Engine ownership of report / checker kernel processes and NVC_CHECKER_VERIFY=1
+bool rt_checker_verify_enabled(rt_model_t *m);
+void rt_engine_claim_proc(rt_model_t *m, void *scope_ctx, uint32_t proc_id);
+rt_proc_t *rt_engine_get_proc(rt_model_t *m, void *scope_ctx, uint32_t proc_id);
+void rt_checker_verify_engine_hit(rt_model_t *m, void *scope_ctx,
+                                  uint32_t proc_id, bool hit);
+void rt_checker_verify_kernel_hit(rt_model_t *m, void *scope_ctx,
+                                  uint32_t proc_id);
+void rt_checker_verify_step_end(rt_model_t *m);
+
 #endif  // _RT_ISLAND_H

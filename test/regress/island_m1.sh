@@ -140,7 +140,8 @@ grep -q "clk=clk2(negedge) rst=none ff=1" pure.out
 nvc-sv -a mixed_eject.sv -e --rtl-islands=module --dump-islands tb_mixed_eject -r > mixed.out
 grep -q "PASSED mixed_eject" mixed.out
 grep -q "ISLAND_MODULE mixed_eject (WORK.MIXED_EJECT#0): islands=1 procs=2/" mixed.out
-grep -q "EJECTED_PROCS: initial=1 delay=1 sva=" mixed.out
+grep -q "EJECTED_PROCS: initial=1 delay=1 sva_helper=" mixed.out
+grep -q "sva_kernel=1" mixed.out
 grep -q "multi_driver_target=2" mixed.out
 grep -q "EJECTED_SIGS: multi_driver=1" mixed.out
 

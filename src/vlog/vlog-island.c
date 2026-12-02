@@ -109,6 +109,7 @@ typedef struct {
    bool                       clk_posedge;
    int                        rst_sig_idx;   // Index into sig_metas[] or -1
    bool                       rst_posedge;
+   bool                       report_dead;
    int                        island_idx;
 } proc_meta_t;
 
@@ -158,7 +159,9 @@ const char *vlog_island_proc_eject_str(island_proc_eject_reason_t r)
    case IPROC_EJ_EVENT_OR_WAIT:       return "event_or_wait";
    case IPROC_EJ_FORK_JOIN:           return "fork_join";
    case IPROC_EJ_FORCE_RELEASE:       return "force_release";
-   case IPROC_EJ_SVA:                 return "sva";
+   case IPROC_EJ_SVA_HELPER:          return "sva_helper";
+   case IPROC_EJ_SVA_KERNEL:          return "sva_kernel";
+   case IPROC_EJ_REPORT:              return "report";
    case IPROC_EJ_SYSCALL:             return "syscall";
    case IPROC_EJ_UNSUPPORTED_STMT:    return "unsupported_stmt";
    case IPROC_EJ_UNSUPPORTED_EXPR:    return "unsupported_expr";
@@ -1918,6 +1921,8 @@ typedef struct {
    A(vlog_node_t)              active_funcs;
    bool                        allow_nbassign;
    bool                        allow_mod_bassign;
+   bool                        allow_report;
+   bool                        saw_report;
    bool                        in_func;
    island_proc_eject_reason_t  reject;
 } check_ctx_t;
@@ -1968,6 +1973,223 @@ static bool is_pure_systf(vlog_node_t v)
 
 static bool check_expr(check_ctx_t *cc, vlog_node_t v);
 static bool check_stmt(check_ctx_t *cc, vlog_node_t v);
+
+static bool is_report_systf(vlog_node_t v)
+{
+   static const char *const names[] = {
+      "$display",  "$displayb",  "$displayo",  "$displayh",
+      "$write",    "$writeb",    "$writeo",    "$writeh",
+      "$strobe",   "$strobeb",   "$strobeo",   "$strobeh",
+      "$fdisplay", "$fdisplayb", "$fdisplayo", "$fdisplayh",
+      "$fwrite",   "$fwriteb",   "$fwriteo",   "$fwriteh",
+      "$fstrobe",  "$fstrobeb",  "$fstrobeo",  "$fstrobeh",
+      "$info",     "$warning",   "$error",     "$fatal",
+      "$finish",   "$stop",
+   };
+   ident_t id = vlog_ident(v);
+   for (size_t i = 0; i < ARRAY_LEN(names); i++) {
+      if (id == ident_new(names[i]))
+         return true;
+   }
+   return false;
+}
+
+static bool is_report_arg_systf(vlog_node_t v)
+{
+   if (is_pure_systf(v))
+      return true;
+
+   static const char *const names[] = {
+      "$time", "$stime", "$realtime", "$simtime",
+      "$sformatf", "$psprintf", "$typename",
+      "$itor", "$rtoi", "$bitstoreal", "$realtobits",
+      "$shortrealtobits", "$bitstoshortreal",
+      "$countones", "$onehot", "$onehot0", "$countbits",
+      "$clog2", "$test$plusargs",
+   };
+   ident_t id = vlog_ident(v);
+   for (size_t i = 0; i < ARRAY_LEN(names); i++) {
+      if (id == ident_new(names[i]))
+         return true;
+   }
+   return false;
+}
+
+typedef struct {
+   check_ctx_t *cc;
+   bool         ok;
+} report_arg_scan_t;
+
+static void check_report_arg_cb(vlog_node_t n, void *arg)
+{
+   report_arg_scan_t *rs = arg;
+   if (!rs->ok)
+      return;
+
+   switch (vlog_kind(n)) {
+   case V_HIER_REF:
+      fail_proc(rs->cc, IPROC_EJ_HIER_REF);
+      rs->ok = false;
+      break;
+   case V_BASSIGN:
+   case V_NBASSIGN:
+   case V_OP_ASSIGN:
+   case V_PREFIX:
+   case V_POSTFIX:
+   case V_FORCE:
+   case V_RELEASE:
+   case V_DEASSIGN:
+   case V_USER_TCALL:
+   case V_METHOD_CALL:
+   case V_STD_RANDOMIZE:
+   case V_CLASS_NEW:
+   case V_DYNAMIC_NEW:
+      fail_proc(rs->cc, IPROC_EJ_SYSCALL);
+      rs->ok = false;
+      break;
+   case V_SYS_FCALL:
+      if (!is_report_arg_systf(n)) {
+         fail_proc(rs->cc, IPROC_EJ_SYSCALL);
+         rs->ok = false;
+      }
+      break;
+   case V_USER_FCALL:
+      {
+         const bool saved_rep = rs->cc->allow_report;
+         rs->cc->allow_report = false;
+         if (!check_expr(rs->cc, n))
+            rs->ok = false;
+         rs->cc->allow_report = saved_rep;
+      }
+      break;
+   case V_REF:
+      if (vlog_has_ref(n)) {
+         vlog_node_t d = vlog_ref(n);
+         if ((vlog_kind(d) == V_VAR_DECL || vlog_kind(d) == V_NET_DECL
+              || vlog_kind(d) == V_PORT_DECL)
+             && !hset_contains(rs->cc->locals, d)) {
+            const int idx = find_sig_idx(rs->cc->ctx, d);
+            if (idx >= 0 && rs->cc->ctx->sigs[idx].eligible) {
+               add_u32_unique(&rs->cc->proc->reads.items,
+                              &rs->cc->proc->reads.count,
+                              rs->cc->read_set, (uint32_t)idx);
+            }
+         }
+      }
+      break;
+   default:
+      break;
+   }
+}
+
+static bool check_report_call_args(check_ctx_t *cc, vlog_node_t call)
+{
+   report_arg_scan_t rs = { .cc = cc, .ok = true };
+   const unsigned np = vlog_params(call);
+   for (unsigned i = 0; i < np && rs.ok; i++)
+      vlog_visit(vlog_param(call, i), check_report_arg_cb, &rs);
+   return rs.ok;
+}
+
+static bool expr_const_truth(vlog_node_t expr, bool *is_true)
+{
+   if (expr == NULL)
+      return false;
+
+   int64_t val = 0;
+   if (gen_eval_const(expr, NULL, &val)) {
+      *is_true = (val != 0);
+      return true;
+   }
+
+   if (vlog_kind(expr) == V_BINARY) {
+      const vlog_binary_t op = vlog_subkind(expr);
+      if (op == V_BINARY_LOG_AND || op == V_BINARY_AND) {
+         bool lt = false, rt = false;
+         if ((expr_const_truth(vlog_left(expr), &lt) && !lt)
+             || (expr_const_truth(vlog_right(expr), &rt) && !rt)) {
+            *is_true = false;
+            return true;
+         }
+      }
+      else if (op == V_BINARY_LOG_OR) {
+         bool lt = false, rt = false;
+         if ((expr_const_truth(vlog_left(expr), &lt) && lt)
+             || (expr_const_truth(vlog_right(expr), &rt) && rt)) {
+            *is_true = true;
+            return true;
+         }
+      }
+   }
+   else if (vlog_kind(expr) == V_UNARY && vlog_subkind(expr) == V_UNARY_NOT) {
+      bool t = false;
+      if (expr_const_truth(vlog_value(expr), &t)) {
+         *is_true = !t;
+         return true;
+      }
+   }
+
+   return false;
+}
+
+static bool report_stmt_is_dead(vlog_node_t v);
+
+static bool report_block_is_dead(vlog_node_t parent)
+{
+   const unsigned ns = vlog_stmts(parent);
+   for (unsigned i = 0; i < ns; i++) {
+      if (!report_stmt_is_dead(vlog_stmt(parent, i)))
+         return false;
+   }
+   return true;
+}
+
+static bool report_stmt_is_dead(vlog_node_t v)
+{
+   if (v == NULL)
+      return true;
+
+   switch (vlog_kind(v)) {
+   case V_EMPTY:
+      return true;
+   case V_SEQ_BLOCK:
+      return report_block_is_dead(v);
+   case V_IF:
+      if (vlog_flags(v) & (VLOG_F_UNIQUE | VLOG_F_UNIQUE0 | VLOG_F_PRIORITY))
+         return false;
+      for (unsigned i = 0; i < vlog_conds(v); i++) {
+         vlog_node_t c = vlog_cond(v, i);
+         if (vlog_has_value(c)) {
+            bool ct = false;
+            if (expr_const_truth(vlog_value(c), &ct)) {
+               if (!ct)
+                  continue;
+               return report_block_is_dead(c);
+            }
+            if (!report_block_is_dead(c))
+               return false;
+         }
+         else
+            return report_block_is_dead(c);
+      }
+      return true;
+   case V_ASSERT:
+   case V_ASSUME:
+      {
+         bool ct = false;
+         if (expr_const_truth(vlog_value(v), &ct) && ct) {
+            if (vlog_conds(v) == 0)
+               return true;
+            return report_block_is_dead(vlog_cond(v, 0));
+         }
+         return false;
+      }
+   case V_SYS_TCALL:
+      return false;
+   default:
+      return false;
+   }
+}
 
 static vlog_node_t unwrap_typedef(vlog_node_t t)
 {
@@ -2417,9 +2639,11 @@ static bool check_func_body(check_ctx_t *cc, vlog_node_t fn)
    bool saved_in_func = cc->in_func;
    bool saved_nba = cc->allow_nbassign;
    bool saved_mod_b = cc->allow_mod_bassign;
+   bool saved_rep = cc->allow_report;
    cc->in_func = true;
    cc->allow_nbassign = false;
    cc->allow_mod_bassign = false;
+   cc->allow_report = false;
 
    bool ok = true;
    const unsigned ns = vlog_stmts(fn);
@@ -2429,6 +2653,7 @@ static bool check_func_body(check_ctx_t *cc, vlog_node_t fn)
    cc->in_func = saved_in_func;
    cc->allow_nbassign = saved_nba;
    cc->allow_mod_bassign = saved_mod_b;
+   cc->allow_report = saved_rep;
    APOP(cc->active_funcs);
    return ok;
 }
@@ -2707,6 +2932,11 @@ static bool check_stmt(check_ctx_t *cc, vlog_node_t v)
             vlog_node_t d = vlog_decl(v, i);
             const vlog_kind_t dk = vlog_kind(d);
             if (dk == V_LOCAL_DECL || dk == V_VAR_DECL) {
+               if (cc->allow_report && dk == V_VAR_DECL
+                   && (vlog_flags(d) & VLOG_F_STATIC)) {
+                  fail_proc(cc, IPROC_EJ_UNSUPPORTED_STMT);
+                  return false;
+               }
                if (vlog_has_type(d) && (vlog_is_dynamic_type(vlog_type(d))
                                         || vlog_is_real(d))) {
                   fail_proc(cc, IPROC_EJ_DYNAMIC_OP);
@@ -2895,14 +3125,38 @@ static bool check_stmt(check_ctx_t *cc, vlog_node_t v)
 
    case V_ASSERT:
    case V_ASSUME:
+      if (cc->allow_report && vlog_subkind(v) == V_ASSERT_SIMPLE
+          && vlog_kind(vlog_value(v)) != V_PROP_SPEC) {
+         if (!check_expr(cc, vlog_value(v)))
+            return false;
+         const unsigned nc = vlog_conds(v);
+         for (unsigned i = 0; i < nc; i++) {
+            vlog_node_t c = vlog_cond(v, i);
+            for (unsigned j = 0; j < vlog_stmts(c); j++) {
+               if (!check_stmt(cc, vlog_stmt(c, j)))
+                  return false;
+            }
+         }
+         cc->saw_report = true;
+         return true;
+      }
+      fail_proc(cc, IPROC_EJ_SVA_KERNEL);
+      return false;
+
    case V_COVER:
    case V_EXPECT:
    case V_SVA_OP:
    case V_PROP_SPEC:
-      fail_proc(cc, IPROC_EJ_SVA);
+      fail_proc(cc, IPROC_EJ_SVA_KERNEL);
       return false;
 
    case V_SYS_TCALL:
+      if (cc->allow_report && is_report_systf(v)) {
+         if (!check_report_call_args(cc, v))
+            return false;
+         cc->saw_report = true;
+         return true;
+      }
       fail_proc(cc, IPROC_EJ_SYSCALL);
       return false;
 
@@ -3612,8 +3866,12 @@ static void check_always_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
       if (pname[0] == '$') {
          if (strncmp(pname, "$postponed_s", 12) == 0)
             pm->eject_reason = IPROC_EJ_SYSCALL;
+         else if (strncmp(pname, "$postponed_a", 12) == 0
+                  || strncmp(pname, "$disable_watch", 14) == 0
+                  || strncmp(pname, "$tick_sync", 10) == 0)
+            pm->eject_reason = IPROC_EJ_SVA_HELPER;
          else
-            pm->eject_reason = IPROC_EJ_SVA;
+            pm->eject_reason = IPROC_EJ_SVA_KERNEL;
          return;
       }
    }
@@ -3874,8 +4132,54 @@ static void check_always_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
       pm->eligible = true;
       pm->kind = IPROC_FF;
    }
-   else
-      pm->eject_reason = cc.reject ?: IPROC_EJ_UNSUPPORTED_STMT;
+   else {
+      const island_proc_eject_reason_t orig_reject =
+         cc.reject ?: IPROC_EJ_UNSUPPORTED_STMT;
+
+      // Clocked report / immediate-assert process (R-cone): zero writes to
+      // module state, only report/severity tasks and simple immediate
+      // assertions behind RTL conditions.
+      if (orig_reject == IPROC_EJ_SYSCALL
+          || orig_reject == IPROC_EJ_SVA_KERNEL) {
+         ACLEAR(pm->reads);
+         ACLEAR(pm->writes);
+         ACLEAR(pm->write_ranges);
+         pm->node_count = 0;
+
+         check_ctx_t rc = {
+            .ctx               = ctx,
+            .proc              = pm,
+            .locals            = hset_new(16),
+            .read_set          = hset_new(16),
+            .write_set         = hset_new(16),
+            .allow_nbassign    = false,
+            .allow_mod_bassign = false,
+            .allow_report      = true,
+         };
+
+         bool rok = true;
+         for (unsigned i = 0; i < body_stmts.count && rok; i++)
+            rok = check_stmt(&rc, body_stmts.items[i]);
+
+         if (rok && rc.saw_report && pm->writes.count == 0) {
+            pm->eligible = true;
+            pm->kind = IPROC_REPORT;
+            bool dead = true;
+            for (unsigned i = 0; i < body_stmts.count && dead; i++)
+               dead = report_stmt_is_dead(body_stmts.items[i]);
+            pm->report_dead = dead;
+         }
+         else
+            pm->eject_reason = orig_reject;
+
+         hset_free(rc.locals);
+         hset_free(rc.read_set);
+         hset_free(rc.write_set);
+         ACLEAR(rc.active_funcs);
+      }
+      else
+         pm->eject_reason = orig_reject;
+   }
 
    hset_free(cc.locals);
    hset_free(cc.read_set);
@@ -3989,7 +4293,7 @@ static void check_all_procs(analyze_ctx_t *ctx)
          pm->eject_reason = IPROC_EJ_GATE_OR_UDP;
          break;
       case V_SPECIFY:
-         pm->eject_reason = IPROC_EJ_SVA;
+         pm->eject_reason = IPROC_EJ_SVA_KERNEL;
          break;
       default:
          pm->eject_reason = IPROC_EJ_UNSUPPORTED_STMT;
@@ -5218,6 +5522,7 @@ static vlog_island_t *build_island(analyze_ctx_t *ctx, uint32_t island_id)
       ip->kind = pm->kind;
       ip->from_gen = pm->from_gen;
       ip->node_count = pm->node_count;
+      ip->report_dead = pm->report_dead;
       ip->topo_order = -1;
       ip->topo_level = -1;
       ip->scc_id = -1;
@@ -5241,7 +5546,14 @@ static vlog_island_t *build_island(analyze_ctx_t *ctx, uint32_t island_id)
       case IPROC_ASSIGN: isl->n_assign++; break;
       case IPROC_COMB:   isl->n_comb++; break;
       case IPROC_FF:
-         isl->n_ff++;
+      case IPROC_REPORT:
+         if (ip->kind == IPROC_FF)
+            isl->n_ff++;
+         else {
+            isl->n_report++;
+            if (ip->report_dead)
+               isl->n_report_dead++;
+         }
          {
             const int lclk = g_to_l[pm->clk_sig_idx];
             const int lrst = pm->rst_sig_idx >= 0 ? g_to_l[pm->rst_sig_idx] : -1;
@@ -5267,9 +5579,17 @@ static vlog_island_t *build_island(analyze_ctx_t *ctx, uint32_t island_id)
             }
             ip->domain_id = found;
             island_domain_t *dom = &(doms.items[found]);
-            dom->ff_procs = xrealloc_array(dom->ff_procs, dom->nff_procs + 1,
-                                           sizeof(uint32_t));
-            dom->ff_procs[dom->nff_procs++] = i;
+            if (ip->kind == IPROC_FF) {
+               dom->ff_procs = xrealloc_array(dom->ff_procs, dom->nff_procs + 1,
+                                              sizeof(uint32_t));
+               dom->ff_procs[dom->nff_procs++] = i;
+            }
+            else {
+               dom->report_procs = xrealloc_array(dom->report_procs,
+                                                  dom->nreport_procs + 1,
+                                                  sizeof(uint32_t));
+               dom->report_procs[dom->nreport_procs++] = i;
+            }
          }
          break;
       }
@@ -5349,8 +5669,11 @@ static vlog_island_plan_t *island_analyze(vlog_node_t body, bool is_mixed,
 
    A(island_ejected_proc_t) ej = AINIT;
    for (uint32_t i = 0; i < ctx.nprocs; i++) {
-      if (ctx.procs[i].eligible)
+      if (ctx.procs[i].eligible) {
          plan->n_fused_procs++;
+         if (ctx.procs[i].kind == IPROC_REPORT)
+            plan->n_report_procs++;
+      }
       else {
          island_ejected_proc_t ep = {
             .stmt   = ctx.procs[i].stmt,
@@ -5470,8 +5793,10 @@ hset_t *vlog_island_rtl_only_decls(vlog_node_t body, bool is_mixed)
 
       // Every process the shared analysis finds eligible, whichever engine
       // ends up running it (an engine leaves some to the kernel)
-      for (uint32_t j = 0; j < isl->nprocs; j++)
-         note_two_state_proc(vlog_ident(body), &(isl->procs[j]));
+      for (uint32_t j = 0; j < isl->nprocs; j++) {
+         if (isl->procs[j].kind != IPROC_REPORT)
+            note_two_state_proc(vlog_ident(body), &(isl->procs[j]));
+      }
 
       for (uint32_t j = 0; j < isl->nsigs; j++) {
          const island_sig_t *s = &(isl->sigs[j]);
@@ -5514,8 +5839,10 @@ void vlog_island_plan_free(vlog_island_plan_t *plan)
          free(isl->procs[j].rep_lo);
          free(isl->procs[j].rep_hi);
       }
-      for (uint32_t j = 0; j < isl->ndomains; j++)
+      for (uint32_t j = 0; j < isl->ndomains; j++) {
          free(isl->domains[j].ff_procs);
+         free(isl->domains[j].report_procs);
+      }
       free(isl->sigs);
       free(isl->procs);
       free(isl->domains);
@@ -5558,12 +5885,17 @@ void vlog_island_dump(const vlog_island_plan_t *plan)
       }
       printf("  ISLAND %u: assign=%u comb=%u ff=%u domains=%u topo_levels=%u "
              "comb_sccs=%u sigs(int=%u in=%u out=%u inout=%u clk=%u rst=%u) "
-             "state_bytes=%u two_state=%u/%u nba_logs=%u\n",
+             "state_bytes=%u two_state=%u/%u nba_logs=%u",
              isl->island_id, isl->n_assign, isl->n_comb, isl->n_ff,
              isl->ndomains, isl->comb_levels, isl->comb_sccs,
              isl->n_internal_sigs, isl->n_boundary_in, isl->n_boundary_out,
              isl->n_boundary_inout, isl->n_clock_sigs, isl->n_reset_sigs,
              isl->state_bytes, n_two_state, isl->nsigs, n_nba_logs);
+      if (isl->n_report > 0)
+         printf(" report=%u", isl->n_report);
+      if (isl->n_report_dead > 0)
+         printf(" report_dead=%u", isl->n_report_dead);
+      printf("\n");
 
       for (uint32_t d = 0; d < isl->ndomains; d++) {
          const island_domain_t *dom = &(isl->domains[d]);
@@ -5572,13 +5904,16 @@ void vlog_island_dump(const vlog_island_plan_t *plan)
          if (dom->rst_sig >= 0) {
             const char *rst_name = istr(isl->sigs[dom->rst_sig].name);
             const char *rst_edge = dom->rst_posedge ? "posedge" : "negedge";
-            printf("    DOMAIN %u: clk=%s(%s) rst=%s(%s) ff=%u\n",
+            printf("    DOMAIN %u: clk=%s(%s) rst=%s(%s) ff=%u",
                    d, clk_name, clk_edge, rst_name, rst_edge, dom->nff_procs);
          }
          else {
-            printf("    DOMAIN %u: clk=%s(%s) rst=none ff=%u\n",
+            printf("    DOMAIN %u: clk=%s(%s) rst=none ff=%u",
                    d, clk_name, clk_edge, dom->nff_procs);
          }
+         if (dom->nreport_procs > 0)
+            printf(" report=%u", dom->nreport_procs);
+         printf("\n");
       }
    }
 

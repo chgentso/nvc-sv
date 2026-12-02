@@ -104,6 +104,19 @@ bool vlog_island_proc_lowerable(const vlog_island_t *isl,
                                 const island_proc_t *ip, hash_t *sig_map,
                                 mir_unit_t *inst_mu);
 
+// Whether the dry-run predicate lowering supports an IPROC_REPORT process ip
+bool vlog_island_report_lowerable(const vlog_island_t *isl,
+                                  const island_proc_t *ip, hash_t *sig_map,
+                                  mir_unit_t *inst_mu);
+
+// Register an engine-eligible report/checker process of module body QUAL so
+// its kernel process emits the __sv_engine_owned(scope, proc_id) check at
+// reset.  PROC_ID is 1-based; returns 0 when STMT is not registered.
+void vlog_island_register_engine_proc(mir_context_t *mc, ident_t qual,
+                                      vlog_node_t stmt, uint32_t proc_id);
+uint32_t vlog_island_engine_proc_id(mir_context_t *mc, ident_t qual,
+                                    vlog_node_t stmt, int *hops_out);
+
 void vlog_island_register_gen_scope(mir_context_t *mc, ident_t qual,
                                     ident_t parent);
 bool vlog_island_gen_stmt_fused(mir_context_t *mc, ident_t qual,

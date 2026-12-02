@@ -208,7 +208,7 @@ static const char *svsim_eject_str(svsim_eject_t why)
 {
    static const char *map[] = {
       "none", "island", "generate", "lowering", "shared_write", "forced",
-      "glitch", "wake_cycle", "event_select",
+      "glitch", "wake_cycle", "event_select", "report",
    };
    assert(why <= SVSIM_EJ_LAST);
    return map[why];
@@ -572,7 +572,15 @@ static void classify_procs(svsim_model_t *m, mir_unit_t *inst_mu)
          forced |= isl->sigs[ip->writes[j]].eject_reason
             == ISIG_EJ_FORCE_TARGET;
 
-      if (forced)
+      if (ip->kind == IPROC_REPORT) {
+         if (vlog_island_report_lowerable(isl, ip, sig_map, inst_mu)) {
+            vlog_node_t reg = ip->orig_stmt != NULL ? ip->orig_stmt : ip->stmt;
+            vlog_island_register_engine_proc(mir_get_context(inst_mu), m->qual,
+                                             reg, p + 1);
+         }
+         eject_proc(m, p, SVSIM_EJ_REPORT);
+      }
+      else if (forced)
          eject_proc(m, p, SVSIM_EJ_FORCED);
       else if (!vlog_island_proc_lowerable(isl, ip, sig_map, inst_mu))
          eject_proc(m, p, SVSIM_EJ_LOWERING);
@@ -642,7 +650,8 @@ static void classify_procs(svsim_model_t *m, mir_unit_t *inst_mu)
       // see the glitch through x_svsim_glitch)
       for (uint32_t p = 0; p < isl->nprocs; p++) {
          const island_proc_t *rp = &(isl->procs[p]);
-         if (m->proc_ej[p] == SVSIM_EJ_NONE || rp->kind == IPROC_FF)
+         if (m->proc_ej[p] == SVSIM_EJ_NONE || rp->kind == IPROC_FF
+             || rp->kind == IPROC_REPORT)
             continue;
          for (uint32_t j = 0; j < rp->nreads; j++) {
             const uint32_t sig = rp->reads[j];
@@ -1382,6 +1391,8 @@ static void build_cones(svsim_model_t *m)
                                         true);
          }
          break;
+      case IPROC_REPORT:
+         should_not_reach_here();
       }
 
       // A variable the process assigns before it reads it is not an
