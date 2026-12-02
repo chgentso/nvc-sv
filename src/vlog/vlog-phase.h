@@ -98,6 +98,36 @@ mir_unit_t *vlog_lower_island_report_pred_unit(mir_context_t *mc,
                                                uint32_t proc_idx,
                                                bool is_shared);
 
+struct _island_ccone;
+
+// Configuration for standalone C-cone leaf-mask / disable / history lowering
+// (shared front end for islands and svsim runtimes).
+typedef struct {
+   const struct _vlog_island  *isl;
+   const struct _island_ccone *ccone;
+   const uint32_t             *shadow_a_off;  // [isl->nsigs] optional shadow a_off
+   const uint32_t             *shadow_b_off;  // [isl->nsigs] optional shadow b_off
+   const uint32_t             *hist_a_off;    // [ccone->nhists] optional history a_off
+   const uint32_t             *hist_b_off;    // [ccone->nhists] optional history b_off
+} vlog_ccone_eval_cfg_t;
+
+// Lower a C-cone evaluation function:
+//   int64_t sym(void *ctx, uint8_t *live_state, uint8_t *shadow_state,
+//               uint8_t *hist_state, uint64_t *out_buf)
+// Returns the packed leaf mask; when out_buf != NULL writes
+// out_buf[0] = leaf_mask, out_buf[1] = unk_mask, out_buf[2] = disable_now.
+mir_unit_t *vlog_lower_island_ccone_eval_unit(mir_context_t *mc,
+                                              vlog_node_t body,
+                                              ident_t qual, ident_t sym,
+                                              const vlog_ccone_eval_cfg_t *cfg,
+                                              bool is_shared);
+
+// Lower a C-cone history initialiser for $past/$rose/$fell/$stable/$changed:
+//   int64_t sym(void *ctx, uint8_t *shadow_state, uint8_t *hist_state)
+mir_unit_t *vlog_lower_island_ccone_hist_init_unit(
+   mir_context_t *mc, vlog_node_t body, ident_t qual, ident_t sym,
+   const vlog_ccone_eval_cfg_t *cfg, bool is_shared);
+
 // A chunk function of --sv-engine=fast (svsim/svsim.h): one case per cone,
 // each cone the island processes it covers, over the svsim flat state
 typedef struct {

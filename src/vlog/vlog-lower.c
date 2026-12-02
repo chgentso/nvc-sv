@@ -170,6 +170,11 @@ typedef struct {
    vlog_node_t    sva_stmt;
    mir_block_t    sva_chk;
    mir_value_t    sva_steady;
+   mir_value_t    sva_eng_owned;         // Persistent bool: C-cone owned by engine
+   mir_block_t    sva_eng_wake;          // Engine wait resume -> prop chk_bb
+   mir_value_t    always_eng_owned;      // Persistent bool: helper owned by engine
+   hash_t        *ccone_sampled_map;     // $sampled.x decl -> orig decl x
+   mir_value_t    ccone_hist_state;      // Arena buffer for C-cone history slots
    bool           sens_clear;
    vlog_node_t    static_ctrl;
    struct {
@@ -2104,6 +2109,11 @@ static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
          mir_value_t zero = mir_const(g->mu, t_offset, 0);
 
          vlog_node_t decl = vlog_ref(v);
+         if (g->ccone_sampled_map != NULL) {
+            vlog_node_t orig = hash_get(g->ccone_sampled_map, decl);
+            if (orig != NULL)
+               decl = orig;
+         }
          vlog_node_t array_decl = decl;   // Port declaration has the ranges
          switch (vlog_kind(decl)) {
          case V_PORT_DECL:
@@ -9920,6 +9930,10 @@ typedef struct {
    vlog_node_t call;      // Call in an action block of the assertion
    vlog_node_t owner;     // The assertion with that action block
    mir_value_t result;    // Value at the tick where the attempt ends
+   bool        arena;     // Stored in g->ccone_hist_state instead of MIR vars
+   uint32_t    a_off;     // Slot 0 a-plane byte offset in ccone_hist_state
+   uint32_t    b_off;     // Slot 0 b-plane byte offset in ccone_hist_state
+   uint32_t    slot_bytes; // Bytes per history slot per plane (nwords * 8)
 } sva_past_t;
 
 typedef struct {
@@ -10124,6 +10138,39 @@ static void vlog_sva_action_results(vlog_gen_t *g, vlog_node_t owner)
    }
 }
 
+static mir_value_t vlog_sva_past_load(vlog_gen_t *g, const sva_past_t *st,
+                                      int slot)
+{
+   if (st->arena) {
+      mir_type_t t_offset = mir_offset_type(g->mu);
+      mir_value_t zero = mir_const(g->mu, t_offset, 0);
+      mir_value_t a_off = mir_const(g->mu, t_offset,
+                                    st->a_off + (uint32_t)slot * st->slot_bytes);
+      mir_value_t b_off = mir_const(g->mu, t_offset,
+                                    st->b_off + (uint32_t)slot * st->slot_bytes);
+      return mir_build_island_load(g->mu, st->type, g->ccone_hist_state,
+                                   a_off, b_off, zero);
+   }
+   return mir_build_load(g->mu, st->hist[slot]);
+}
+
+static void vlog_sva_past_store(vlog_gen_t *g, const sva_past_t *st,
+                                int slot, mir_value_t val)
+{
+   if (st->arena) {
+      mir_type_t t_offset = mir_offset_type(g->mu);
+      mir_value_t zero = mir_const(g->mu, t_offset, 0);
+      mir_value_t a_off = mir_const(g->mu, t_offset,
+                                    st->a_off + (uint32_t)slot * st->slot_bytes);
+      mir_value_t b_off = mir_const(g->mu, t_offset,
+                                    st->b_off + (uint32_t)slot * st->slot_bytes);
+      mir_build_island_store(g->mu, g->ccone_hist_state, a_off, b_off, zero,
+                             val);
+   }
+   else
+      mir_build_store(g->mu, st->hist[slot], val);
+}
+
 static void vlog_sva_update_past(vlog_gen_t *g)
 {
    if (g->past == NULL)
@@ -10147,10 +10194,9 @@ static void vlog_sva_update_past(vlog_gen_t *g)
       }
 
       for (int j = st->n - 1; j > 0; j--)
-         mir_build_store(g->mu, st->hist[j],
-                         mir_build_load(g->mu, st->hist[j - 1]));
+         vlog_sva_past_store(g, st, j, vlog_sva_past_load(g, st, j - 1));
 
-      mir_build_store(g->mu, st->hist[0], cur);
+      vlog_sva_past_store(g, st, 0, cur);
 
       if (st->gate != NULL) {
          mir_build_jump(g->mu, skip_bb);
@@ -10291,7 +10337,7 @@ static mir_value_t vlog_lower_sampled(vlog_gen_t *g, vlog_node_t v)
       return vlog_lower_zero(g, mir_vec4_type(g->mu, 1, false));
 
    mir_value_t cur = mir_build_cast(g->mu, st->type, arg);
-   mir_value_t past = mir_build_load(g->mu, st->hist[st->n - 1]);
+   mir_value_t past = vlog_sva_past_load(g, st, st->n - 1);
    return vlog_sampled_compare(g, kind, st->type, cur, past);
 }
 
@@ -18818,9 +18864,17 @@ static void vlog_lower_property(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
    mir_block_t chk_bb = mir_add_block(g->mu);
    mir_block_t flush_bb = mir_add_block(g->mu);
    mir_block_t tick_bb = mir_add_block(g->mu);
+   mir_block_t tail_bb = mir_add_block(g->mu);
    mir_block_t done_bb = mir_add_block(g->mu);
 
    mir_build_jump(g->mu, chk_bb);
+
+   if (!mir_is_null(g->sva_eng_wake)) {
+      mir_set_cursor(g->mu, g->sva_eng_wake, MIR_APPEND);
+      mir_build_jump(g->mu, chk_bb);
+      g->sva_eng_wake = MIR_NULL_BLOCK;
+   }
+
    mir_set_cursor(g->mu, chk_bb, MIR_APPEND);
 
    mir_value_t flushing = mir_build_fcall(
@@ -18828,8 +18882,23 @@ static void vlog_lower_property(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
    mir_build_consume(g->mu, flushing);
 
    mir_value_t zero_flag = mir_const(g->mu, t_offset, 0);
-   mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_EQ, flushing, zero_flag),
-                  tick_bb, flush_bb);
+   if (!mir_is_null(g->sva_eng_owned)) {
+      mir_block_t eng_chk_bb = mir_add_block(g->mu);
+      mir_build_cond(g->mu,
+                     mir_build_cmp(g->mu, MIR_CMP_EQ, flushing, zero_flag),
+                     eng_chk_bb, flush_bb);
+
+      // When woken by model_flush_sva_batch after an engine-pushed batch tick,
+      // skip leaf re-evaluation and __sv_sva_defer_tick and enter the action tail.
+      mir_set_cursor(g->mu, eng_chk_bb, MIR_APPEND);
+      mir_build_cond(g->mu, mir_build_load(g->mu, g->sva_eng_owned),
+                     tail_bb, tick_bb);
+   }
+   else {
+      mir_build_cond(g->mu,
+                     mir_build_cmp(g->mu, MIR_CMP_EQ, flushing, zero_flag),
+                     tick_bb, flush_bb);
+   }
 
    mir_set_cursor(g->mu, flush_bb, MIR_APPEND);
 
@@ -18845,14 +18914,18 @@ static void vlog_lower_property(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
    mir_set_cursor(g->mu, tick_bb, MIR_APPEND);
 
    sva_build_t b = { .g = g };
-   mir_value_t fails, passes;
-   vlog_lower_sva_sample(g, v, &b, &fails, &passes, NULL, true);
+   mir_value_t samp_fails, samp_passes;
+   vlog_lower_sva_sample(g, v, &b, &samp_fails, &samp_passes, NULL, true);
+   mir_build_consume(g->mu, samp_fails);
+   mir_build_consume(g->mu, samp_passes);
+   mir_build_jump(g->mu, tail_bb);
 
-   mir_value_t handle = vlog_sva_handle(g, v);
+   // Action tail: shared by normal deferred ticks and engine-pushed batch ticks
+   mir_set_cursor(g->mu, tail_bb, MIR_APPEND);
 
+   mir_value_t passes = vlog_sva_result(g, v, SVA_RESULT_PASS_ACTIONS);
    // Assertion control tasks may have switched the fail statement off
-   mir_build_consume(g->mu, fails);
-   fails = vlog_sva_result(g, v, SVA_RESULT_FAIL_ACTIONS);
+   mir_value_t fails = vlog_sva_result(g, v, SVA_RESULT_FAIL_ACTIONS);
 
    // The action blocks run in the Reactive region after the Observed
    // region where all the assertions have been evaluated
@@ -18862,7 +18935,7 @@ static void vlog_lower_property(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
       pending = mir_build_add(g->mu, t_offset, fails, passes);
 
    if (b.ncalls > 0) {
-      mir_value_t eargs[] = { handle };
+      mir_value_t eargs[] = { vlog_sva_handle(g, v) };
       mir_value_t events = mir_build_fcall(
          g->mu, ident_new("__sv_sva_nevents"), t_offset, MIR_NULL_STAMP,
          eargs, 1);
@@ -18901,6 +18974,16 @@ static void vlog_lower_property(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
    mir_build_jump(g->mu, done_bb);
 
    mir_set_cursor(g->mu, done_bb, MIR_APPEND);
+
+   if (!mir_is_null(g->sva_eng_owned)) {
+      // Engine-owned C-cone returns directly to its zero-sensitivity wait
+      // at start_bb (skipping trailing $disable clears and vlog_sva_sleep).
+      mir_block_t start_bb = { .tag = MIR_TAG_BLOCK, .id = 1 };
+      mir_block_t kern_done_bb = mir_add_block(g->mu);
+      mir_build_cond(g->mu, mir_build_load(g->mu, g->sva_eng_owned),
+                     start_bb, kern_done_bb);
+      mir_set_cursor(g->mu, kern_done_bb, MIR_APPEND);
+   }
 
    g->sva_stmt = v;
    g->sva_chk = chk_bb;
@@ -37724,6 +37807,23 @@ bool vlog_always_is_static_wait(vlog_node_t v)
                                       NULL, false);
 }
 
+static mir_value_t vlog_emit_engine_owned_check(vlog_gen_t *g,
+                                                uint32_t eng_proc_id,
+                                                int eng_hops)
+{
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t scope_ctx = mir_build_context_upref(g->mu, 1 + eng_hops);
+   mir_value_t args[] = {
+      scope_ctx,
+      mir_const(g->mu, t_offset, eng_proc_id),
+   };
+   mir_value_t owned = mir_build_fcall(g->mu, ident_new("__sv_engine_owned"),
+                                       t_offset, MIR_NULL_STAMP,
+                                       args, ARRAY_LEN(args));
+   return mir_build_cmp(g->mu, MIR_CMP_NEQ, owned,
+                        mir_const(g->mu, t_offset, 0));
+}
+
 static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
 {
    mir_block_t start_bb = mir_add_block(g->mu);
@@ -37736,10 +37836,33 @@ static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
    g->static_ctrl = NULL;
    uint32_t verify_proc_id = 0;
    int verify_hops = 0;
+   g->sva_eng_owned = MIR_NULL_VALUE;
+   g->sva_eng_wake = MIR_NULL_BLOCK;
+   g->always_eng_owned = MIR_NULL_VALUE;
+
+   int eng_hops = 0;
+   ident_t parent = mir_get_parent(g->mu);
+   const uint32_t eng_proc_id = parent != NULL
+      ? vlog_island_engine_proc_id(g->mir, parent, v, &eng_hops) : 0;
 
    if (is_comb && nstmts == 1) {
       // simp_always wraps always_comb/always_latch in an unnamed V_SEQ_BLOCK
       // containing the body followed by a trailing V_TIMING event control.
+      mir_block_t comb_done_bb = MIR_NULL_BLOCK;
+      if (eng_proc_id != 0) {
+         mir_value_t is_owned =
+            vlog_emit_engine_owned_check(g, eng_proc_id, eng_hops);
+         g->always_eng_owned = mir_add_var(g->mu, mir_bool_type(g->mu),
+                                           MIR_NULL_STAMP,
+                                           ident_uniq("eng_owned"), 0);
+         mir_build_store(g->mu, g->always_eng_owned, is_owned);
+
+         mir_block_t sched_bb = mir_add_block(g->mu);
+         comb_done_bb = mir_add_block(g->mu);
+         mir_build_cond(g->mu, is_owned, comb_done_bb, sched_bb);
+         mir_set_cursor(g->mu, sched_bb, MIR_APPEND);
+      }
+
       vlog_node_t blk = vlog_stmt(v, 0);
       if (vlog_kind(blk) == V_SEQ_BLOCK && !vlog_has_ident(blk)
           && vlog_decls(blk) == 0 && vlog_stmts(blk) == 2) {
@@ -37765,33 +37888,25 @@ static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
                vlog_lower_trigger_var(g, ctrl);
          }
       }
+
+      if (!mir_is_null(comb_done_bb)) {
+         mir_build_jump(g->mu, comb_done_bb);
+         mir_set_cursor(g->mu, comb_done_bb, MIR_APPEND);
+      }
    }
    else if (nstmts == 1 && vlog_kind(vlog_stmt(v, 0)) == V_TIMING
             && vlog_always_can_static_wait(v, vlog_value(vlog_stmt(v, 0)),
                                            NULL, false)) {
       vlog_node_t ctrl = vlog_value(vlog_stmt(v, 0));
 
-      int eng_hops = 0;
-      ident_t parent = mir_get_parent(g->mu);
-      const uint32_t eng_proc_id = parent != NULL
-         ? vlog_island_engine_proc_id(g->mir, parent, v, &eng_hops) : 0;
-
       mir_block_t done_bb = MIR_NULL_BLOCK;
       if (eng_proc_id != 0) {
-         verify_proc_id = eng_proc_id;
-         verify_hops = eng_hops;
-         mir_type_t t_offset = mir_offset_type(g->mu);
-         mir_value_t scope_ctx = mir_build_context_upref(g->mu, 1 + eng_hops);
-         mir_value_t args[] = {
-            scope_ctx,
-            mir_const(g->mu, t_offset, eng_proc_id),
-         };
-         mir_value_t owned = mir_build_fcall(g->mu,
-                                             ident_new("__sv_engine_owned"),
-                                             t_offset, MIR_NULL_STAMP,
-                                             args, ARRAY_LEN(args));
-         mir_value_t is_owned = mir_build_cmp(g->mu, MIR_CMP_NEQ, owned,
-                                              mir_const(g->mu, t_offset, 0));
+         if (eng_proc_id < ENGINE_PROC_CCONE_BASE) {
+            verify_proc_id = eng_proc_id;
+            verify_hops = eng_hops;
+         }
+         mir_value_t is_owned =
+            vlog_emit_engine_owned_check(g, eng_proc_id, eng_hops);
          mir_block_t sched_bb = mir_add_block(g->mu);
          done_bb = mir_add_block(g->mu);
          mir_build_cond(g->mu, is_owned, done_bb, sched_bb);
@@ -37814,17 +37929,42 @@ static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
       }
    }
    else {
+      const bool is_sva_proc = vlog_assertion_clock(v) != NULL;
+      mir_value_t owned_flag = MIR_NULL_VALUE;
+      if (eng_proc_id != 0) {
+         owned_flag = vlog_emit_engine_owned_check(g, eng_proc_id, eng_hops);
+         mir_value_t var = mir_add_var(g->mu, mir_bool_type(g->mu),
+                                       MIR_NULL_STAMP,
+                                       ident_uniq("eng_owned"), 0);
+         mir_build_store(g->mu, var, owned_flag);
+         if (is_sva_proc)
+            g->sva_eng_owned = var;
+         else
+            g->always_eng_owned = var;
+      }
+
       for (int i = 0; i < nstmts; i++) {
          vlog_node_t s0 = vlog_stmt(v, i);
          if (vlog_kind(s0) != V_TIMING)
             break;
 
          // Cache the event control trigger once on reset to avoid
-         // regenerating it on each invocation
+         // regenerating it on each invocation; skip when engine-owned.
          vlog_node_t ctrl = vlog_value(s0);
          if (vlog_kind(ctrl) == V_EVENT_CONTROL && !vlog_is_event_wait(ctrl)
-             && !vlog_is_polled_control(ctrl))
-            vlog_lower_trigger_var(g, ctrl);
+             && !vlog_is_polled_control(ctrl)) {
+            if (!mir_is_null(owned_flag)) {
+               mir_block_t trig_bb = mir_add_block(g->mu);
+               mir_block_t next_bb = mir_add_block(g->mu);
+               mir_build_cond(g->mu, owned_flag, next_bb, trig_bb);
+               mir_set_cursor(g->mu, trig_bb, MIR_APPEND);
+               vlog_lower_trigger_var(g, ctrl);
+               mir_build_jump(g->mu, next_bb);
+               mir_set_cursor(g->mu, next_bb, MIR_APPEND);
+            }
+            else
+               vlog_lower_trigger_var(g, ctrl);
+         }
 
          if (vlog_stmts(s0) > 0) {
             vlog_node_t s1 = vlog_stmt(s0, 0);
@@ -37858,6 +37998,31 @@ static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
    g->verify_proc_id = verify_proc_id;
    g->verify_hops = verify_hops;
 
+   if (!mir_is_null(g->always_eng_owned)) {
+      // Engine-owned helper ($postponed_a* / non-static helper): retire
+      // without executing body or registering any kernel wait.
+      mir_block_t exit_bb = mir_add_block(g->mu);
+      mir_block_t run_bb = mir_add_block(g->mu);
+      mir_build_cond(g->mu, mir_build_load(g->mu, g->always_eng_owned),
+                     exit_bb, run_bb);
+      mir_set_cursor(g->mu, exit_bb, MIR_APPEND);
+      mir_build_return(g->mu, MIR_NULL_VALUE);
+      mir_set_cursor(g->mu, run_bb, MIR_APPEND);
+   }
+   else if (g->sva_clk != NULL && !mir_is_null(g->sva_eng_owned)) {
+      // Engine-owned C-cone directive: wait with zero kernel sensitivities
+      // until woken by model_flush_sva_batch or end-of-sim sva_flush.
+      mir_block_t eng_wait_bb = mir_add_block(g->mu);
+      mir_block_t eng_wake_bb = mir_add_block(g->mu);
+      mir_block_t kern_bb = mir_add_block(g->mu);
+      mir_build_cond(g->mu, mir_build_load(g->mu, g->sva_eng_owned),
+                     eng_wait_bb, kern_bb);
+      mir_set_cursor(g->mu, eng_wait_bb, MIR_APPEND);
+      mir_build_wait(g->mu, eng_wake_bb);
+      mir_set_cursor(g->mu, kern_bb, MIR_APPEND);
+      g->sva_eng_wake = eng_wake_bb;
+   }
+
    vlog_lower_stmts(g, v, &gs);
 
    if (g->sva_clk != NULL && g->sva_stmt != NULL
@@ -37868,6 +38033,9 @@ static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
    g->verify_hops = 0;
    g->sva_clk = NULL;
    g->sva_stmt = NULL;
+   g->sva_eng_owned = MIR_NULL_VALUE;
+   g->sva_eng_wake = MIR_NULL_BLOCK;
+   g->always_eng_owned = MIR_NULL_VALUE;
    g->static_ctrl = NULL;
 
    if (!mir_block_finished(g->mu, MIR_NULL_BLOCK))
@@ -43459,6 +43627,42 @@ static void vlog_collect_unfused_reads_cb(vlog_node_t v, void *arg)
    }
 }
 
+static bool vlog_body_has_sva_procs(vlog_node_t body)
+{
+   const int nstmts = vlog_stmts(body);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(body, i);
+      if (vlog_kind(s) != V_ALWAYS)
+         continue;
+      if (vlog_has_ident(s) && istr(vlog_ident(s))[0] == '$')
+         return true;
+      if (vlog_assertion_clock(s) != NULL)
+         return true;
+   }
+   return false;
+}
+
+static void vlog_register_plan_ccones(mir_context_t *mc, ident_t qual,
+                                      const vlog_island_plan_t *plan)
+{
+   if (plan == NULL || plan->nccones == 0)
+      return;
+
+   for (uint32_t i = 0; i < plan->nccones; i++) {
+      const island_ccone_t *cc = &(plan->ccones[i]);
+      vlog_node_t reg = cc->orig_stmt != NULL ? cc->orig_stmt : cc->stmt;
+      vlog_island_register_engine_proc(mc, qual, reg, cc->proc_id);
+   }
+
+   for (uint32_t i = 0; i < plan->nccone_helpers; i++) {
+      const island_ccone_helper_t *h = &(plan->ccone_helpers[i]);
+      if (!h->replaceable || h->proc_id == 0)
+         continue;
+      vlog_node_t reg = h->orig_stmt != NULL ? h->orig_stmt : h->stmt;
+      vlog_island_register_engine_proc(mc, qual, reg, h->proc_id);
+   }
+}
+
 static bool vlog_instance_is_mixed(vlog_node_t body, tree_t trans)
 {
    return (tree_decls(trans) > 0 && tree_kind(tree_decl(trans, 0)) == T_HIER)
@@ -43971,6 +44175,14 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
             ? vlog_island_lower_prepare_deferred(body, is_mixed, mu,
                                                  cover_counts)
             : vlog_island_lower_prepare(body, is_mixed, mu, cover_counts);
+
+      if (st->island_ctx != NULL && st->island_ctx->plan != NULL)
+         vlog_register_plan_ccones(mc, qual, st->island_ctx->plan);
+      else if (st->svsim_ctx != NULL && vlog_body_has_sva_procs(body)) {
+         vlog_island_plan_t *cplan = vlog_island_analyze_flat(body, is_mixed);
+         vlog_register_plan_ccones(mc, qual, cplan);
+         vlog_island_plan_free(cplan);
+      }
    }
 
    return st;
@@ -44142,9 +44354,12 @@ void vlog_lower_instance_emit(vlog_inst_lower_t *st)
                 && (vlog_kind(s) == V_ASSIGN || vlog_kind(s) == V_ALWAYS)
                 && vlog_island_gen_stmt_fused(mc, qual, s))
                break;
-            if (islands_enabled && vlog_kind(s) == V_ALWAYS
-                && vlog_island_engine_proc_id(mc, qual, s, NULL) != 0)
-               break;
+            if (islands_enabled && vlog_kind(s) == V_ALWAYS) {
+               const uint32_t eid =
+                  vlog_island_engine_proc_id(mc, qual, s, NULL);
+               if (eid != 0 && eid < ENGINE_PROC_CCONE_BASE)
+                  break;
+            }
             vlog_visit(s, vlog_collect_unfused_reads_cb, &rc);
             break;
          default:
@@ -45643,6 +45858,292 @@ mir_unit_t *vlog_lower_island_report_pred_unit(mir_context_t *mc,
    vlog_lower_cleanup(&g);
    mir_clear_objects(mu);
    hash_free(sig_map);
+
+   mir_optimise(mu, MIR_PASS_O1);
+   return mu;
+}
+
+static void vlog_lower_ccone_prepare_hist(vlog_gen_t *g,
+                                          const island_ccone_t *ccone,
+                                          const uint32_t *hist_a_off,
+                                          const uint32_t *hist_b_off,
+                                          bool init_values)
+{
+   if (ccone->nhists == 0 || hist_a_off == NULL || hist_b_off == NULL)
+      return;
+
+   if (g->past == NULL)
+      g->past = hash_new(MAX(8u, ccone->nhists * 2u));
+
+   for (uint32_t i = 0; i < ccone->nhists; i++) {
+      const island_ccone_hist_t *h = &(ccone->hists[i]);
+      mir_value_t arg = vlog_lower_rvalue(g, h->arg);
+      if (!mir_is_vector(g->mu, arg))
+         continue;
+
+      const int size = mir_get_size(g->mu, mir_get_type(g->mu, arg));
+      const uint32_t nwords = ((uint32_t)size + 63u) / 64u;
+
+      sva_past_t *st = xcalloc(sizeof(sva_past_t));
+      st->result = MIR_NULL_VALUE;
+      st->n = h->depth;
+      st->arg = h->arg;
+      st->gate = h->gate;
+      st->type = mir_vec4_type(g->mu, size, false);
+      st->arena = true;
+      st->a_off = hist_a_off[i];
+      st->b_off = hist_b_off[i];
+      st->slot_bytes = nwords * 8u;
+
+      if (init_values) {
+         mir_value_t initial = mir_build_cast(g->mu, st->type, arg);
+         for (int slot = 0; slot < st->n; slot++)
+            vlog_sva_past_store(g, st, slot, initial);
+      }
+
+      hash_put(g->past, h->call, st);
+   }
+}
+
+static void vlog_lower_ccone_leaf_mask(vlog_gen_t *g,
+                                       const island_ccone_t *ccone,
+                                       mir_value_t *bits_out,
+                                       mir_value_t *unk_out)
+{
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t zero = mir_const(g->mu, t_offset, 0);
+
+   mir_value_t bits = zero;
+   mir_value_t unk = zero;
+
+   const bool saved_sva = g->in_sva;
+   g->in_sva = true;
+
+   for (uint32_t i = 0; i < ccone->nleaves; i++) {
+      mir_value_t expr = vlog_lower_rvalue(g, ccone->leaves[i]);
+      mir_value_t test = vlog_lower_test(g, expr);
+      mir_value_t bit = mir_const(g->mu, t_offset, INT64_C(1) << i);
+      mir_value_t sel = mir_build_select(g->mu, t_offset, test, bit, zero);
+      bits = mir_build_or(g->mu, bits, sel);
+
+      if (unk_out != NULL && mir_is_vector(g->mu, expr)
+          && mir_get_class(g->mu, mir_get_type(g->mu, expr)) == MIR_TYPE_VEC4) {
+         mir_value_t known = mir_build_defined(g->mu, expr);
+         mir_value_t usel = mir_build_select(g->mu, t_offset, known, zero, bit);
+         unk = mir_build_or(g->mu, unk, usel);
+      }
+   }
+
+   g->in_sva = saved_sva;
+
+   *bits_out = bits;
+   if (unk_out != NULL)
+      *unk_out = unk;
+}
+
+static mir_value_t vlog_lower_ccone_disable(vlog_gen_t *g,
+                                            const island_ccone_t *ccone)
+{
+   mir_type_t t_bool = mir_bool_type(g->mu);
+   if (!ccone->has_disable || ccone->disable_expr == NULL)
+      return mir_const(g->mu, t_bool, 0);
+
+   mir_value_t expr = vlog_lower_rvalue(g, ccone->disable_expr);
+   return vlog_lower_test(g, expr);
+}
+
+static hash_t *vlog_ccone_build_sampled_map(const island_ccone_t *ccone)
+{
+   hash_t *map = hash_new(MAX(8u, ccone->nread_decls * 2u));
+   for (uint32_t i = 0; i < ccone->nread_decls; i++) {
+      if (ccone->sampled_var_decls[i] != NULL)
+         hash_put(map, ccone->sampled_var_decls[i], ccone->read_decls[i]);
+   }
+   return map;
+}
+
+mir_unit_t *vlog_lower_island_ccone_eval_unit(mir_context_t *mc,
+                                              vlog_node_t body,
+                                              ident_t qual, ident_t sym,
+                                              const vlog_ccone_eval_cfg_t *cfg,
+                                              bool is_shared)
+{
+   assert(cfg != NULL && cfg->isl != NULL && cfg->ccone != NULL);
+   const vlog_island_t *isl = cfg->isl;
+   const island_ccone_t *ccone = cfg->ccone;
+
+   mir_shape_t *shape = is_shared ? NULL : mir_get_shape(mc, qual);
+   mir_unit_t *mu = mir_unit_new(mc, sym, vlog_to_object(body),
+                                 MIR_UNIT_FUNCTION, shape);
+
+   mir_type_t t_offset = mir_offset_type(mu);
+   mir_set_result(mu, t_offset);
+
+   mir_type_t t_ptr = mir_pointer_type(mu, mir_int_type(mu, 0, 255));
+   mir_type_t t_u64_ptr = mir_pointer_type(mu, t_offset);
+   mir_add_param(mu, is_shared ? t_ptr : mir_context_type(mu, qual),
+                 MIR_NULL_STAMP, ident_new("context"));
+   mir_value_t live_state = mir_add_param(mu, t_ptr, MIR_NULL_STAMP,
+                                          ident_new("live_state"));
+   mir_value_t shadow_state = mir_add_param(mu, t_ptr, MIR_NULL_STAMP,
+                                            ident_new("shadow_state"));
+   mir_value_t hist_state = mir_add_param(mu, t_ptr, MIR_NULL_STAMP,
+                                          ident_new("hist_state"));
+   mir_value_t out_buf = mir_add_param(mu, t_u64_ptr, MIR_NULL_STAMP,
+                                       ident_new("out_buf"));
+
+   hash_t *live_sig_map = hash_new(MAX(16u, isl->nsigs * 2u));
+   for (uint32_t i = 0; i < isl->nsigs; i++)
+      hash_put(live_sig_map, isl->sigs[i].decl, (void *)&(isl->sigs[i]));
+
+   island_sig_t *shadow_sigs = NULL;
+   hash_t *shadow_sig_map = live_sig_map;
+   if (cfg->shadow_a_off != NULL) {
+      shadow_sigs = xmalloc_array(MAX(1u, isl->nsigs), sizeof(island_sig_t));
+      memcpy(shadow_sigs, isl->sigs, isl->nsigs * sizeof(island_sig_t));
+      shadow_sig_map = hash_new(MAX(16u, isl->nsigs * 2u));
+      for (uint32_t i = 0; i < isl->nsigs; i++) {
+         shadow_sigs[i].a_off = cfg->shadow_a_off[i];
+         if (cfg->shadow_b_off != NULL)
+            shadow_sigs[i].b_off = cfg->shadow_b_off[i];
+         hash_put(shadow_sig_map, shadow_sigs[i].decl, (void *)&shadow_sigs[i]);
+      }
+   }
+
+   hash_t *sampled_map = vlog_ccone_build_sampled_map(ccone);
+
+   vlog_gen_t g = {
+      .mu                = mu,
+      .mir               = mc,
+      .island_state      = shadow_state,
+      .island_sigs       = shadow_sig_map,
+      .in_island_comb    = true,
+      .two_state         = opt_get_int(OPT_TWO_STATE) >= TWO_STATE_ISLANDS,
+      .island            = isl,
+      .island_plan       = isl,
+      .island_cur_proc   = -1,
+      .ccone_sampled_map = sampled_map,
+      .ccone_hist_state  = hist_state,
+   };
+
+   if (ccone->nhists > 0 && cfg->hist_a_off != NULL && cfg->hist_b_off != NULL)
+      vlog_lower_ccone_prepare_hist(&g, ccone, cfg->hist_a_off, cfg->hist_b_off,
+                                    false);
+
+   mir_value_t bits, unk;
+   vlog_lower_ccone_leaf_mask(&g, ccone, &bits, &unk);
+
+   if (ccone->nhists > 0 && g.past != NULL) {
+      g.in_sva = true;
+      vlog_sva_update_past(&g);
+      g.in_sva = false;
+   }
+
+   // Switch to live values for disable iff (16.12: not sampled)
+   g.island_state = live_state;
+   g.island_sigs = live_sig_map;
+   g.ccone_sampled_map = NULL;
+   mir_value_t dis_bool = vlog_lower_ccone_disable(&g, ccone);
+   mir_value_t dis_val = mir_build_select(mu, t_offset, dis_bool,
+                                          mir_const(mu, t_offset, 1),
+                                          mir_const(mu, t_offset, 0));
+
+   mir_block_t write_bb = mir_add_block(mu);
+   mir_block_t done_bb = mir_add_block(mu);
+   mir_value_t has_out = mir_build_cmp(mu, MIR_CMP_NEQ, out_buf,
+                                       mir_build_null(mu, t_u64_ptr));
+   mir_build_cond(mu, has_out, write_bb, done_bb);
+
+   mir_set_cursor(mu, write_bb, MIR_APPEND);
+   mir_build_store(mu, mir_build_array_ref(mu, out_buf,
+                                           mir_const(mu, t_offset, 0)), bits);
+   mir_build_store(mu, mir_build_array_ref(mu, out_buf,
+                                           mir_const(mu, t_offset, 1)), unk);
+   mir_build_store(mu, mir_build_array_ref(mu, out_buf,
+                                           mir_const(mu, t_offset, 2)), dis_val);
+   mir_build_jump(mu, done_bb);
+
+   mir_set_cursor(mu, done_bb, MIR_APPEND);
+   mir_build_return(mu, bits);
+
+   vlog_lower_cleanup(&g);
+   mir_clear_objects(mu);
+   hash_free(sampled_map);
+   if (shadow_sig_map != live_sig_map)
+      hash_free(shadow_sig_map);
+   free(shadow_sigs);
+   hash_free(live_sig_map);
+
+   mir_optimise(mu, MIR_PASS_O1);
+   return mu;
+}
+
+mir_unit_t *vlog_lower_island_ccone_hist_init_unit(
+   mir_context_t *mc, vlog_node_t body, ident_t qual, ident_t sym,
+   const vlog_ccone_eval_cfg_t *cfg, bool is_shared)
+{
+   assert(cfg != NULL && cfg->isl != NULL && cfg->ccone != NULL);
+   const vlog_island_t *isl = cfg->isl;
+   const island_ccone_t *ccone = cfg->ccone;
+
+   mir_shape_t *shape = is_shared ? NULL : mir_get_shape(mc, qual);
+   mir_unit_t *mu = mir_unit_new(mc, sym, vlog_to_object(body),
+                                 MIR_UNIT_FUNCTION, shape);
+
+   mir_type_t t_offset = mir_offset_type(mu);
+   mir_set_result(mu, t_offset);
+
+   mir_type_t t_ptr = mir_pointer_type(mu, mir_int_type(mu, 0, 255));
+   mir_add_param(mu, is_shared ? t_ptr : mir_context_type(mu, qual),
+                 MIR_NULL_STAMP, ident_new("context"));
+   mir_value_t shadow_state = mir_add_param(mu, t_ptr, MIR_NULL_STAMP,
+                                            ident_new("shadow_state"));
+   mir_value_t hist_state = mir_add_param(mu, t_ptr, MIR_NULL_STAMP,
+                                          ident_new("hist_state"));
+
+   island_sig_t *shadow_sigs = NULL;
+   hash_t *shadow_sig_map = hash_new(MAX(16u, isl->nsigs * 2u));
+   if (cfg->shadow_a_off != NULL) {
+      shadow_sigs = xmalloc_array(MAX(1u, isl->nsigs), sizeof(island_sig_t));
+      memcpy(shadow_sigs, isl->sigs, isl->nsigs * sizeof(island_sig_t));
+      for (uint32_t i = 0; i < isl->nsigs; i++) {
+         shadow_sigs[i].a_off = cfg->shadow_a_off[i];
+         if (cfg->shadow_b_off != NULL)
+            shadow_sigs[i].b_off = cfg->shadow_b_off[i];
+         hash_put(shadow_sig_map, shadow_sigs[i].decl, (void *)&shadow_sigs[i]);
+      }
+   }
+   else {
+      for (uint32_t i = 0; i < isl->nsigs; i++)
+         hash_put(shadow_sig_map, isl->sigs[i].decl, (void *)&(isl->sigs[i]));
+   }
+
+   hash_t *sampled_map = vlog_ccone_build_sampled_map(ccone);
+
+   vlog_gen_t g = {
+      .mu                = mu,
+      .mir               = mc,
+      .island_state      = shadow_state,
+      .island_sigs       = shadow_sig_map,
+      .in_island_comb    = true,
+      .two_state         = opt_get_int(OPT_TWO_STATE) >= TWO_STATE_ISLANDS,
+      .island            = isl,
+      .island_plan       = isl,
+      .island_cur_proc   = -1,
+      .ccone_sampled_map = sampled_map,
+      .ccone_hist_state  = hist_state,
+   };
+
+   vlog_lower_ccone_prepare_hist(&g, ccone, cfg->hist_a_off, cfg->hist_b_off,
+                                 true);
+
+   mir_build_return(mu, mir_const(mu, t_offset, 0));
+
+   vlog_lower_cleanup(&g);
+   mir_clear_objects(mu);
+   hash_free(sampled_map);
+   hash_free(shadow_sig_map);
+   free(shadow_sigs);
 
    mir_optimise(mu, MIR_PASS_O1);
    return mu;

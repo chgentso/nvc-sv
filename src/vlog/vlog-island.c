@@ -22,6 +22,7 @@
 #include "object.h"
 #include "option.h"
 #include "rt/island.h"
+#include "rt/sva.h"
 #include "thread.h"
 #include "vlog/vlog-island.h"
 #include "vlog/vlog-node.h"
@@ -5637,6 +5638,1199 @@ static vlog_island_t *build_island(analyze_ctx_t *ctx, uint32_t island_id)
    return isl;
 }
 
+// ---------------------------------------------------------------------------
+// C-cone (concurrent SVA assertion) classification & helper matching (M4)
+// ---------------------------------------------------------------------------
+
+typedef struct {
+   const analyze_ctx_t     *ctx;
+   hash_t                  *sampled_to_src;   // $sampled.x decl -> orig decl
+   vlog_node_t              clock_decl;
+   bool                     clk_posedge;
+   A(vlog_node_t)           read_decls;
+   A(vlog_node_t)           sampled_var_decls;
+   A(uint32_t)              read_gsigs;
+   hset_t                  *read_seen;
+   A(island_ccone_hist_t)   hists;
+   hset_t                  *hist_seen;
+   bool                     in_disable;       // Live reads (not sampled shadows)
+   bool                     ok;
+} ccone_expr_ctx_t;
+
+static bool ccone_sampled_func(vlog_node_t v, ccone_hist_kind_t *kind_out,
+                               bool *is_sampled_only)
+{
+   ident_t id = vlog_ident(v);
+   *is_sampled_only = false;
+   if (id == ident_new("$sampled")) {
+      *is_sampled_only = true;
+      return true;
+   }
+   else if (id == ident_new("$past")) {
+      *kind_out = CCONE_HIST_PAST;
+      return true;
+   }
+   else if (id == ident_new("$rose")) {
+      *kind_out = CCONE_HIST_ROSE;
+      return true;
+   }
+   else if (id == ident_new("$fell")) {
+      *kind_out = CCONE_HIST_FELL;
+      return true;
+   }
+   else if (id == ident_new("$stable")) {
+      *kind_out = CCONE_HIST_STABLE;
+      return true;
+   }
+   else if (id == ident_new("$changed")) {
+      *kind_out = CCONE_HIST_CHANGED;
+      return true;
+   }
+   return false;
+}
+
+static bool ccone_same_clock_event(const analyze_ctx_t *ctx, vlog_node_t ev_ctrl,
+                                   vlog_node_t clock_decl, bool clk_posedge)
+{
+   if (ev_ctrl == NULL || vlog_kind(ev_ctrl) != V_EVENT_CONTROL
+       || vlog_params(ev_ctrl) != 1)
+      return false;
+
+   vlog_node_t ev = vlog_param(ev_ctrl, 0);
+   if (vlog_kind(ev) != V_EVENT || vlog_has_left(ev))
+      return false;
+
+   const v_event_kind_t ek = vlog_subkind(ev);
+   if ((clk_posedge && ek != V_EVENT_POSEDGE)
+       || (!clk_posedge && ek != V_EVENT_NEGEDGE))
+      return false;
+
+   vlog_node_t val = vlog_value(ev);
+   if (vlog_kind(val) != V_REF || !vlog_has_ref(val))
+      return false;
+
+   vlog_node_t d = unwrap_decl(vlog_ref(val));
+   if (d == clock_decl)
+      return true;
+
+   // $sampled.clk_i vs clk_i
+   const char *nm = istr(vlog_ident(val));
+   if (strncmp(nm, "$sampled.", 9) == 0 && clock_decl != NULL
+       && strcmp(nm + 9, istr(vlog_ident(clock_decl))) == 0)
+      return true;
+
+   (void)ctx;
+   return false;
+}
+
+static bool ccone_check_expr(ccone_expr_ctx_t *ec, vlog_node_t v);
+
+static bool ccone_is_const_index(vlog_node_t idx)
+{
+   int64_t val = 0;
+   return idx != NULL && vlog_get_const(idx, &val);
+}
+
+static bool ccone_expr_base_is_mem(const ccone_expr_ctx_t *ec, vlog_node_t v)
+{
+   while (v != NULL && (vlog_kind(v) == V_BIT_SELECT
+                        || vlog_kind(v) == V_PART_SELECT
+                        || vlog_kind(v) == V_MEMBER_REF))
+      v = vlog_value(v);
+
+   if (v == NULL || vlog_kind(v) != V_REF || !vlog_has_ref(v))
+      return false;
+
+   vlog_node_t d = unwrap_decl(vlog_ref(v));
+   vlog_node_t orig = ec->sampled_to_src != NULL
+      ? hash_get(ec->sampled_to_src, d) : NULL;
+   if (orig != NULL)
+      d = orig;
+
+   const int idx = find_sig_idx(ec->ctx, d);
+   return idx >= 0 && ec->ctx->sigs[idx].nelems > 1;
+}
+
+static bool ccone_check_expr(ccone_expr_ctx_t *ec, vlog_node_t v)
+{
+   if (v == NULL || !ec->ok)
+      return ec->ok;
+
+   switch (vlog_kind(v)) {
+   case V_NUMBER:
+   case V_STRING:
+   case V_EMPTY:
+      return true;
+
+   case V_REF:
+      {
+         if (!vlog_has_ref(v)) {
+            ec->ok = false;
+            return false;
+         }
+         vlog_node_t raw = vlog_ref(v);
+         switch (vlog_kind(raw)) {
+         case V_PARAM_DECL:
+         case V_LOCALPARAM:
+         case V_ENUM_NAME:
+            return true;
+         case V_PORT_DECL:
+         case V_NET_DECL:
+         case V_VAR_DECL:
+            break;
+         default:
+            ec->ok = false;
+            return false;
+         }
+
+         if ((vlog_kind(raw) == V_VAR_DECL || vlog_kind(raw) == V_LOCAL_DECL)
+             && (vlog_flags(raw) & VLOG_F_SVA_LOCAL)) {
+            ec->ok = false;
+            return false;
+         }
+
+         vlog_node_t d = unwrap_decl(raw);
+         vlog_node_t sampled_var = NULL;
+         if (!ec->in_disable && ec->sampled_to_src != NULL) {
+            vlog_node_t orig = hash_get(ec->sampled_to_src, d);
+            if (orig != NULL) {
+               sampled_var = d;
+               d = orig;
+            }
+            else if (ident_starts_with(vlog_ident(d), ident_new("$sampled."))) {
+               // $sampled.* backed by a non-module / hier-ref source
+               ec->ok = false;
+               return false;
+            }
+         }
+
+         const int gsig = find_sig_idx(ec->ctx, d);
+         if (gsig < 0 || !ec->ctx->sigs[gsig].eligible) {
+            ec->ok = false;
+            return false;
+         }
+
+         if (!hset_contains(ec->read_seen, d)) {
+            hset_insert(ec->read_seen, d);
+            APUSH(ec->read_decls, d);
+            APUSH(ec->sampled_var_decls, sampled_var);
+            APUSH(ec->read_gsigs, (uint32_t)gsig);
+         }
+         return true;
+      }
+
+   case V_UNARY:
+   case V_CAST:
+   case V_MIN_TYP_MAX:
+      return ccone_check_expr(ec, vlog_value(v));
+
+   case V_BINARY:
+      return ccone_check_expr(ec, vlog_left(v))
+         && ccone_check_expr(ec, vlog_right(v));
+
+   case V_COND_EXPR:
+      return ccone_check_expr(ec, vlog_value(v))
+         && ccone_check_expr(ec, vlog_left(v))
+         && ccone_check_expr(ec, vlog_right(v));
+
+   case V_CONCAT:
+      {
+         const unsigned np = vlog_params(v);
+         for (unsigned i = 0; i < np; i++) {
+            if (!ccone_check_expr(ec, vlog_param(v, i)))
+               return false;
+         }
+         return true;
+      }
+
+   case V_BIT_SELECT:
+      {
+         const bool is_mem = ccone_expr_base_is_mem(ec, vlog_value(v));
+         if (!ccone_check_expr(ec, vlog_value(v)))
+            return false;
+         const unsigned np = vlog_params(v);
+         for (unsigned i = 0; i < np; i++) {
+            vlog_node_t idx = vlog_param(v, i);
+            if (is_mem && !ccone_is_const_index(idx)) {
+               ec->ok = false;
+               return false;
+            }
+            if (!ccone_check_expr(ec, idx))
+               return false;
+         }
+         return true;
+      }
+
+   case V_PART_SELECT:
+      {
+         if (ccone_expr_base_is_mem(ec, vlog_value(v))) {
+            ec->ok = false;
+            return false;
+         }
+         if (!ccone_check_expr(ec, vlog_value(v))
+             || !ccone_check_expr(ec, vlog_left(v)))
+            return false;
+         if (vlog_has_right(v) && !ccone_check_expr(ec, vlog_right(v)))
+            return false;
+         return true;
+      }
+
+   case V_MEMBER_REF:
+      return ccone_check_expr(ec, vlog_value(v));
+
+   case V_SYS_FCALL:
+      {
+         ccone_hist_kind_t hkind = CCONE_HIST_PAST;
+         bool is_sampled_only = false;
+         if (ccone_sampled_func(v, &hkind, &is_sampled_only)) {
+            if (ec->in_disable || vlog_params(v) < 1) {
+               ec->ok = false;
+               return false;
+            }
+
+            if (is_sampled_only)
+               return ccone_check_expr(ec, vlog_param(v, 0));
+
+            // Check optional trailing clocking event matches assertion clock
+            const int np = vlog_params(v);
+            vlog_node_t last = vlog_param(v, np - 1);
+            if (vlog_kind(last) == V_EVENT_CONTROL
+                && !ccone_same_clock_event(ec->ctx, last, ec->clock_decl,
+                                           ec->clk_posedge)) {
+               ec->ok = false;
+               return false;
+            }
+
+            int64_t depth = 1;
+            vlog_node_t gate = NULL;
+            if (hkind == CCONE_HIST_PAST) {
+               if (np > 1) {
+                  vlog_node_t p1 = vlog_param(v, 1);
+                  if (vlog_kind(p1) != V_EMPTY
+                      && vlog_kind(p1) != V_EVENT_CONTROL) {
+                     if (!vlog_get_const(p1, &depth) || depth < 1 || depth > 64) {
+                        ec->ok = false;
+                        return false;
+                     }
+                  }
+               }
+               if (np > 2) {
+                  vlog_node_t p2 = vlog_param(v, 2);
+                  if (vlog_kind(p2) != V_EMPTY
+                      && vlog_kind(p2) != V_EVENT_CONTROL) {
+                     gate = p2;
+                     if (!ccone_check_expr(ec, gate))
+                        return false;
+                  }
+               }
+            }
+
+            vlog_node_t arg = vlog_param(v, 0);
+            if (!ccone_check_expr(ec, arg))
+               return false;
+
+            if (!hset_contains(ec->hist_seen, v)) {
+               hset_insert(ec->hist_seen, v);
+               island_ccone_hist_t h = {
+                  .call  = v,
+                  .arg   = arg,
+                  .gate  = gate,
+                  .kind  = hkind,
+                  .depth = (uint8_t)depth,
+                  .width = vlog_width(arg),
+               };
+               APUSH(ec->hists, h);
+            }
+            return true;
+         }
+
+         if (!is_pure_systf(v)) {
+            ec->ok = false;
+            return false;
+         }
+
+         const unsigned np = vlog_params(v);
+         for (unsigned i = 0; i < np; i++) {
+            if (!ccone_check_expr(ec, vlog_param(v, i)))
+               return false;
+         }
+         return true;
+      }
+
+   case V_HIER_REF:
+   case V_USER_FCALL:
+   case V_METHOD_CALL:
+   case V_CLASS_NEW:
+   case V_DYNAMIC_NEW:
+   case V_THIS:
+   case V_NULL:
+   case V_STD_RANDOMIZE:
+   case V_STREAM:
+   case V_PREFIX:
+   case V_POSTFIX:
+   default:
+      ec->ok = false;
+      return false;
+   }
+}
+
+typedef A(vlog_node_t) ccone_node_list_t;
+
+static bool ccone_collect_leaves(vlog_node_t v, ccone_node_list_t *leaves)
+{
+   // Traverse in the exact order of vlog_sva_tree in vlog-lower.c so leaf
+   // bit positions match sva_t leaf indices 1-for-1.
+   if (vlog_kind(v) != V_SVA_OP) {
+      if (leaves->count >= SVA_MAX_LEAVES)
+         return false;
+      APUSH(*leaves, v);
+      return true;
+   }
+
+   const vlog_sva_op_t op = vlog_subkind(v);
+   const int nparams = vlog_params(v);
+
+   switch (op) {
+   case V_SVA_DELAY:
+      if (nparams == 2 && !ccone_collect_leaves(vlog_param(v, 0), leaves))
+         return false;
+      return ccone_collect_leaves(vlog_param(v, nparams - 1), leaves);
+
+   case V_SVA_REPEAT:
+   case V_SVA_GOTO:
+   case V_SVA_NONCONS:
+   case V_SVA_FIRST_MATCH:
+   case V_SVA_NOT:
+   case V_SVA_STRONG:
+   case V_SVA_WEAK:
+   case V_SVA_NEXTTIME:
+   case V_SVA_S_NEXTTIME:
+   case V_SVA_ALWAYS:
+   case V_SVA_S_ALWAYS:
+   case V_SVA_EVENTUALLY:
+   case V_SVA_S_EVENTUALLY:
+      return nparams >= 1 && ccone_collect_leaves(vlog_param(v, 0), leaves);
+
+   case V_SVA_THROUGHOUT:
+   case V_SVA_AND:
+   case V_SVA_OR:
+   case V_SVA_INTERSECT:
+   case V_SVA_WITHIN:
+   case V_SVA_IMPL_OVER:
+   case V_SVA_IMPL_NON:
+   case V_SVA_FOLLOW_OVER:
+   case V_SVA_FOLLOW_NON:
+   case V_SVA_UNTIL:
+   case V_SVA_S_UNTIL:
+   case V_SVA_UNTIL_WITH:
+   case V_SVA_S_UNTIL_WITH:
+   case V_SVA_IMPLIES:
+   case V_SVA_IFF:
+      return nparams >= 2
+         && ccone_collect_leaves(vlog_param(v, 0), leaves)
+         && ccone_collect_leaves(vlog_param(v, 1), leaves);
+
+   case V_SVA_IF:
+      if (leaves->count >= SVA_MAX_LEAVES)
+         return false;
+      APUSH(*leaves, vlog_value(v));
+      if (nparams < 1 || !ccone_collect_leaves(vlog_param(v, 0), leaves))
+         return false;
+      if (nparams > 1 && !ccone_collect_leaves(vlog_param(v, 1), leaves))
+         return false;
+      return true;
+
+   case V_SVA_ACCEPT_ON:
+   case V_SVA_REJECT_ON:
+   case V_SVA_SYNC_ACCEPT_ON:
+   case V_SVA_SYNC_REJECT_ON:
+      if (leaves->count >= SVA_MAX_LEAVES)
+         return false;
+      APUSH(*leaves, vlog_value(v));
+      return nparams >= 1 && ccone_collect_leaves(vlog_param(v, 0), leaves);
+
+   case V_SVA_MATCH:
+   case V_SVA_CLOCKED:
+   default:
+      return false;
+   }
+}
+
+static void ccone_scan_local_cb(vlog_node_t v, void *ctx)
+{
+   bool *has_local = ctx;
+   if (*has_local)
+      return;
+   if (vlog_kind(v) == V_SVA_OP && vlog_subkind(v) == V_SVA_MATCH) {
+      *has_local = true;
+      return;
+   }
+   if (vlog_kind(v) == V_REF && vlog_has_ref(v)) {
+      vlog_node_t ref = vlog_ref(v);
+      if ((vlog_kind(ref) == V_VAR_DECL || vlog_kind(ref) == V_LOCAL_DECL)
+          && (vlog_flags(ref) & VLOG_F_SVA_LOCAL))
+         *has_local = true;
+   }
+}
+
+static void ccone_scan_action_sampled_cb(vlog_node_t v, void *ctx)
+{
+   bool *has_sampled = ctx;
+   if (*has_sampled)
+      return;
+
+   if (vlog_kind(v) == V_REF && vlog_has_ref(v)) {
+      vlog_node_t d = unwrap_decl(vlog_ref(v));
+      if (ident_starts_with(vlog_ident(d), ident_new("$sampled.")))
+         *has_sampled = true;
+   }
+   else if (vlog_kind(v) == V_SYS_FCALL) {
+      ccone_hist_kind_t hk;
+      bool so = false;
+      if (ccone_sampled_func(v, &hk, &so))
+         *has_sampled = true;
+   }
+}
+
+typedef struct {
+   hset_t *used_sampled;
+   hset_t *used_ticks;
+} ccone_kernel_use_t;
+
+static void ccone_scan_kernel_use_cb(vlog_node_t v, void *ctx)
+{
+   ccone_kernel_use_t *ku = ctx;
+   if (vlog_kind(v) != V_REF || !vlog_has_ref(v))
+      return;
+
+   vlog_node_t d = unwrap_decl(vlog_ref(v));
+   const char *nm = istr(vlog_ident(d));
+   if (strncmp(nm, "$sampled.", 9) == 0)
+      hset_insert(ku->used_sampled, d);
+   else if (strncmp(nm, "$tick", 5) == 0)
+      hset_insert(ku->used_ticks, d);
+}
+
+static bool ccone_sig_has_reconvergent_comb(const analyze_ctx_t *ctx,
+                                            uint32_t gsig, int depth)
+{
+   if (depth > 4)
+      return true;
+
+   const sig_meta_t *sm = &(ctx->sigs[gsig]);
+   if (sm->is_input_port && sm->driver_count == 0)
+      return false;
+
+   if (sm->ext_written)
+      return true;
+
+   uint32_t nwriters = 0;
+   const proc_meta_t *comb_writer = NULL;
+   for (uint32_t p = 0; p < ctx->nprocs; p++) {
+      const proc_meta_t *pm = &(ctx->procs[p]);
+      if (!pm->eligible)
+         continue;
+      bool writes = false;
+      for (uint32_t j = 0; j < pm->writes.count; j++) {
+         if (pm->writes.items[j] == gsig) {
+            writes = true;
+            break;
+         }
+      }
+      if (!writes)
+         continue;
+      nwriters++;
+      if (pm->kind != IPROC_FF) {
+         if (comb_writer != NULL)
+            return true;   // Multiple comb writers
+         comb_writer = pm;
+      }
+   }
+
+   if (nwriters == 0)
+      return !sm->is_input_port;
+
+   if (comb_writer == NULL)
+      return false;   // Driven only by FF(s): no comb fan-in
+
+   if (nwriters > 1)
+      return true;
+
+   if (comb_writer->reads.count == 0)
+      return false;   // Constant tie-off
+   if (comb_writer->reads.count > 1)
+      return true;    // Multi-input comb cone
+
+   const uint32_t next_sig = comb_writer->reads.items[0];
+   if (next_sig == gsig)
+      return true;
+
+   return ccone_sig_has_reconvergent_comb(ctx, next_sig, depth + 1);
+}
+
+static bool ccone_disable_is_pure_engine(const analyze_ctx_t *ctx,
+                                         const uint32_t *gsigs, uint32_t n)
+{
+   if (n == 0)
+      return true;    // Constant disable (e.g. 1'b0)
+   if (n > 1)
+      return false;   // Multi-signal predicate may reconverge
+
+   return !ccone_sig_has_reconvergent_comb(ctx, gsigs[0], 0);
+}
+
+static int32_t ccone_find_island_sig(const vlog_island_t *isl, vlog_node_t decl)
+{
+   if (isl == NULL || decl == NULL)
+      return -1;
+   for (uint32_t i = 0; i < isl->nsigs; i++) {
+      if (isl->sigs[i].decl == decl)
+         return (int32_t)i;
+   }
+   return -1;
+}
+
+static void ccone_free_fields(island_ccone_t *c)
+{
+   free(c->leaves);
+   free(c->read_decls);
+   free(c->sampled_var_decls);
+   free(c->read_sigs);
+   free(c->disable_decls);
+   free(c->disable_sigs);
+   free(c->hists);
+}
+
+static island_ccone_t ccone_clone_for_island(const island_ccone_t *src,
+                                             const vlog_island_t *isl)
+{
+   island_ccone_t dst = *src;
+   dst.clk_sig = ccone_find_island_sig(isl, src->clock_decl);
+
+   if (src->nleaves > 0) {
+      dst.leaves = xmalloc_array(src->nleaves, sizeof(vlog_node_t));
+      memcpy(dst.leaves, src->leaves, src->nleaves * sizeof(vlog_node_t));
+   }
+   else
+      dst.leaves = NULL;
+
+   if (src->nread_decls > 0) {
+      dst.read_decls = xmalloc_array(src->nread_decls, sizeof(vlog_node_t));
+      dst.sampled_var_decls = xmalloc_array(src->nread_decls,
+                                            sizeof(vlog_node_t));
+      dst.read_sigs = xmalloc_array(src->nread_decls, sizeof(int32_t));
+      memcpy(dst.read_decls, src->read_decls,
+             src->nread_decls * sizeof(vlog_node_t));
+      memcpy(dst.sampled_var_decls, src->sampled_var_decls,
+             src->nread_decls * sizeof(vlog_node_t));
+      for (uint32_t i = 0; i < src->nread_decls; i++)
+         dst.read_sigs[i] = ccone_find_island_sig(isl, src->read_decls[i]);
+   }
+   else {
+      dst.read_decls = NULL;
+      dst.sampled_var_decls = NULL;
+      dst.read_sigs = NULL;
+   }
+
+   if (src->ndisable_decls > 0) {
+      dst.disable_decls = xmalloc_array(src->ndisable_decls,
+                                        sizeof(vlog_node_t));
+      dst.disable_sigs = xmalloc_array(src->ndisable_decls, sizeof(int32_t));
+      memcpy(dst.disable_decls, src->disable_decls,
+             src->ndisable_decls * sizeof(vlog_node_t));
+      for (uint32_t i = 0; i < src->ndisable_decls; i++)
+         dst.disable_sigs[i] = ccone_find_island_sig(isl, src->disable_decls[i]);
+   }
+   else {
+      dst.disable_decls = NULL;
+      dst.disable_sigs = NULL;
+   }
+
+   if (src->nhists > 0) {
+      dst.hists = xmalloc_array(src->nhists, sizeof(island_ccone_hist_t));
+      memcpy(dst.hists, src->hists, src->nhists * sizeof(island_ccone_hist_t));
+   }
+   else
+      dst.hists = NULL;
+
+   return dst;
+}
+
+static void analyze_ccones(const analyze_ctx_t *ctx, vlog_island_plan_t *plan)
+{
+   if (vlog_flags(ctx->body) & (VLOG_F_INTERFACE | VLOG_F_CHECKER))
+      return;
+
+   // Quick exit when there are no SVA kernel processes at all
+   bool any_sva = false;
+   for (uint32_t p = 0; p < ctx->nprocs; p++) {
+      if (!ctx->procs[p].eligible
+          && (ctx->procs[p].eject_reason == IPROC_EJ_SVA_KERNEL
+              || ctx->procs[p].eject_reason == IPROC_EJ_SVA_HELPER)) {
+         any_sva = true;
+         break;
+      }
+   }
+   if (!any_sva)
+      return;
+
+   // Count orig_stmt occurrences so for-generate duplicates are not aliased
+   hash_t *orig_counts = hash_new(32);
+   for (uint32_t p = 0; p < ctx->nprocs; p++) {
+      vlog_node_t orig = ctx->procs[p].orig_stmt;
+      if (orig == NULL)
+         continue;
+      uintptr_t cnt = (uintptr_t)hash_get(orig_counts, orig);
+      hash_put(orig_counts, orig, (void *)(cnt + 1));
+   }
+
+   // Step 1: Index SVA helper processes ($postponed_a*, $tick_sync*, $disable_watch*)
+   hash_t *sampled_to_src = hash_new(32);
+   hash_t *sampled_to_helper = hash_new(32);
+   hash_t *tick_to_helper = hash_new(16);
+   hash_t *disable_to_helper = hash_new(32);
+
+   A(island_ccone_helper_t) helpers = AINIT;
+   hset_t *helper_stmts = hset_new(32);
+
+   for (uint32_t p = 0; p < ctx->nprocs; p++) {
+      const proc_meta_t *pm = &(ctx->procs[p]);
+      if (pm->eligible || pm->eject_reason != IPROC_EJ_SVA_HELPER)
+         continue;
+
+      vlog_node_t s = pm->stmt;
+      if (vlog_kind(s) != V_ALWAYS || !vlog_has_ident(s) || vlog_stmts(s) < 1)
+         continue;
+
+      const char *pname = istr(vlog_ident(s));
+      if (strncmp(pname, "$postponed_a", 12) == 0) {
+         vlog_node_t st = vlog_stmt(s, 0);
+         if (vlog_kind(st) == V_SEQ_BLOCK && vlog_stmts(st) >= 1)
+            st = vlog_stmt(st, 0);
+         if (vlog_kind(st) != V_BASSIGN)
+            continue;
+         vlog_node_t tgt = vlog_target(st), val = vlog_value(st);
+         if (vlog_kind(tgt) != V_REF || !vlog_has_ref(tgt))
+            continue;
+
+         vlog_node_t dst_decl = unwrap_decl(vlog_ref(tgt));
+         vlog_node_t src_decl = NULL;
+         if (vlog_kind(val) == V_REF && vlog_has_ref(val))
+            src_decl = unwrap_decl(vlog_ref(val));
+
+         if (src_decl != NULL)
+            hash_put(sampled_to_src, dst_decl, src_decl);
+
+         const uint32_t hidx = helpers.count;
+         island_ccone_helper_t h = {
+            .stmt        = s,
+            .orig_stmt   = pm->orig_stmt,
+            .kind        = CCONE_HELPER_POSTPONED_SAMPLE,
+            .target_decl = dst_decl,
+            .source_decl = src_decl,
+         };
+         APUSH(helpers, h);
+         hash_put(sampled_to_helper, dst_decl, (void *)(uintptr_t)(hidx + 1));
+         hset_insert(helper_stmts, s);
+      }
+      else if (strncmp(pname, "$tick_sync", 10) == 0) {
+         vlog_node_t timing = vlog_stmt(s, 0);
+         if (vlog_kind(timing) != V_TIMING || vlog_stmts(timing) < 1)
+            continue;
+         vlog_node_t nba = vlog_stmt(timing, 0);
+         if (vlog_kind(nba) != V_NBASSIGN)
+            continue;
+         vlog_node_t tgt = vlog_target(nba);
+         if (vlog_kind(tgt) != V_REF || !vlog_has_ref(tgt))
+            continue;
+
+         vlog_node_t tick_decl = unwrap_decl(vlog_ref(tgt));
+         vlog_node_t clk_decl = NULL;
+         vlog_node_t ctrl = vlog_value(timing);
+         if (vlog_kind(ctrl) == V_EVENT_CONTROL && vlog_params(ctrl) == 1) {
+            vlog_node_t ev = vlog_param(ctrl, 0);
+            if (vlog_kind(ev) == V_EVENT && vlog_kind(vlog_value(ev)) == V_REF
+                && vlog_has_ref(vlog_value(ev)))
+               clk_decl = unwrap_decl(vlog_ref(vlog_value(ev)));
+         }
+
+         const uint32_t hidx = helpers.count;
+         island_ccone_helper_t h = {
+            .stmt        = s,
+            .orig_stmt   = pm->orig_stmt,
+            .kind        = CCONE_HELPER_TICK_SYNC,
+            .target_decl = tick_decl,
+            .source_decl = clk_decl,
+         };
+         APUSH(helpers, h);
+         hash_put(tick_to_helper, tick_decl, (void *)(uintptr_t)(hidx + 1));
+         hset_insert(helper_stmts, s);
+      }
+      else if (strncmp(pname, "$disable_watch", 14) == 0) {
+         vlog_node_t timing = vlog_stmt(s, 0);
+         if (vlog_kind(timing) != V_TIMING || vlog_stmts(timing) < 1)
+            continue;
+         vlog_node_t ifs = vlog_stmt(timing, 0);
+         if (vlog_kind(ifs) != V_IF || vlog_conds(ifs) < 1)
+            continue;
+         vlog_node_t c0 = vlog_cond(ifs, 0);
+         if (vlog_stmts(c0) < 1)
+            continue;
+         vlog_node_t set = vlog_stmt(c0, 0);
+         if (vlog_kind(set) != V_BASSIGN)
+            continue;
+         vlog_node_t tgt = vlog_target(set);
+         if (vlog_kind(tgt) != V_REF || !vlog_has_ref(tgt))
+            continue;
+
+         vlog_node_t dis_decl = unwrap_decl(vlog_ref(tgt));
+         const uint32_t hidx = helpers.count;
+         island_ccone_helper_t h = {
+            .stmt        = s,
+            .orig_stmt   = pm->orig_stmt,
+            .kind        = CCONE_HELPER_DISABLE_WATCH,
+            .target_decl = dis_decl,
+         };
+         APUSH(helpers, h);
+         hash_put(disable_to_helper, dis_decl, (void *)(uintptr_t)(hidx + 1));
+         hset_insert(helper_stmts, s);
+      }
+   }
+
+   // Step 2: Classify eligible module-level concurrent assertions
+   A(island_ccone_t) ccones = AINIT;
+   hset_t *ccone_stmts = hset_new(32);
+   hset_t *ccone_used_sampled = hset_new(32);
+   hset_t *ccone_used_ticks = hset_new(16);
+   hset_t *ccone_engine_disables = hset_new(32);
+   hset_t *sampled_decl_seen = hset_new(32);
+   A(vlog_node_t) sampled_decls = AINIT;
+
+   for (uint32_t p = 0; p < ctx->nprocs; p++) {
+      const proc_meta_t *pm = &(ctx->procs[p]);
+      if (pm->eligible || pm->eject_reason != IPROC_EJ_SVA_KERNEL)
+         continue;
+
+      // Skip for-generate duplicates (non-unique orig_stmt)
+      if (pm->orig_stmt != NULL
+          && (uintptr_t)hash_get(orig_counts, pm->orig_stmt) > 1)
+         continue;
+
+      vlog_node_t s = pm->stmt;
+      if (vlog_kind(s) != V_ALWAYS || vlog_subkind(s) != V_ALWAYS_PLAIN
+          || vlog_stmts(s) != 1)
+         continue;
+
+      vlog_node_t timing = vlog_stmt(s, 0);
+      if (vlog_kind(timing) != V_TIMING || vlog_stmts(timing) < 1)
+         continue;
+
+      // Any trailing statements in timing must only clear $disable* flags
+      bool trailing_ok = true;
+      for (int i = 1; i < vlog_stmts(timing); i++) {
+         vlog_node_t ts = vlog_stmt(timing, i);
+         if (vlog_kind(ts) != V_BASSIGN || vlog_kind(vlog_value(ts)) != V_NUMBER) {
+            trailing_ok = false;
+            break;
+         }
+      }
+      if (!trailing_ok)
+         continue;
+
+      vlog_node_t astmt = vlog_stmt(timing, 0);
+      const vlog_kind_t ak = vlog_kind(astmt);
+      if (ak != V_ASSERT && ak != V_ASSUME && ak != V_COVER)
+         continue;
+      if (vlog_subkind(astmt) == V_ASSERT_EXPECT
+          || vlog_subkind(astmt) == V_ASSERT_PROCEDURAL)
+         continue;
+
+      vlog_node_t spec = vlog_value(astmt);
+      if (vlog_kind(spec) != V_PROP_SPEC || !vlog_has_target(spec))
+         continue;
+
+      // Single clock edge on an eligible 1-bit module signal
+      vlog_node_t clk_ctrl = vlog_target(spec);
+      if (vlog_kind(clk_ctrl) != V_EVENT_CONTROL || vlog_params(clk_ctrl) != 1)
+         continue;
+
+      int clk_gsig = -1;
+      bool clk_posedge = false;
+      if (!event_to_sig((analyze_ctx_t *)ctx, vlog_param(clk_ctrl, 0),
+                        &clk_gsig, &clk_posedge))
+         continue;
+
+      vlog_node_t clock_decl = ctx->sigs[clk_gsig].decl;
+
+      // Identify $tickN waited on by timing (if any)
+      vlog_node_t tick_decl = NULL;
+      vlog_node_t tctrl = vlog_value(timing);
+      if (vlog_kind(tctrl) == V_EVENT_CONTROL && vlog_params(tctrl) == 1) {
+         vlog_node_t tev = vlog_param(tctrl, 0);
+         if (vlog_kind(tev) == V_EVENT && vlog_subkind(tev) == V_EVENT_LEVEL
+             && vlog_kind(vlog_value(tev)) == V_REF
+             && vlog_has_ref(vlog_value(tev))) {
+            vlog_node_t td = unwrap_decl(vlog_ref(vlog_value(tev)));
+            if (ident_starts_with(vlog_ident(td), ident_new("$tick")))
+               tick_decl = td;
+         }
+      }
+
+      // Action blocks must not use $sampled / sampled-value functions
+      bool action_has_sampled = false;
+      const int nconds = vlog_conds(astmt);
+      for (int c = 0; c < nconds && !action_has_sampled; c++)
+         vlog_visit(vlog_cond(astmt, c), ccone_scan_action_sampled_cb,
+                    &action_has_sampled);
+      if (action_has_sampled)
+         continue;
+
+      // Property body: unwrap V_SVA_DISABLE, forbid local vars / match items
+      vlog_node_t pbody = vlog_value(spec);
+      if (vlog_kind(pbody) == V_SVA_OP && vlog_subkind(pbody) == V_SVA_DISABLE)
+         pbody = vlog_param(pbody, 0);
+
+      bool has_local = false;
+      vlog_visit(pbody, ccone_scan_local_cb, &has_local);
+      if (has_local)
+         continue;
+
+      ccone_node_list_t leaves = AINIT;
+      if (!ccone_collect_leaves(pbody, &leaves)) {
+         ACLEAR(leaves);
+         continue;
+      }
+
+      ccone_expr_ctx_t ec = {
+         .ctx            = ctx,
+         .sampled_to_src = sampled_to_src,
+         .clock_decl     = clock_decl,
+         .clk_posedge    = clk_posedge,
+         .read_seen      = hset_new(16),
+         .hist_seen      = hset_new(8),
+         .in_disable     = false,
+         .ok             = true,
+      };
+      for (unsigned i = 0; i < leaves.count && ec.ok; i++)
+         ccone_check_expr(&ec, leaves.items[i]);
+
+      if (!ec.ok) {
+         ACLEAR(leaves);
+         ACLEAR(ec.read_decls);
+         ACLEAR(ec.sampled_var_decls);
+         ACLEAR(ec.read_gsigs);
+         ACLEAR(ec.hists);
+         hset_free(ec.read_seen);
+         hset_free(ec.hist_seen);
+         continue;
+      }
+
+      // Check disable iff (if present)
+      bool has_disable = vlog_has_left(spec);
+      bool disable_in_engine = true;
+      vlog_node_t disable_expr = NULL;
+      vlog_node_t disable_flag_decl = NULL;
+      ccone_expr_ctx_t dc = {
+         .ctx            = ctx,
+         .sampled_to_src = NULL,
+         .clock_decl     = clock_decl,
+         .clk_posedge    = clk_posedge,
+         .read_seen      = hset_new(8),
+         .hist_seen      = hset_new(4),
+         .in_disable     = true,
+         .ok             = true,
+      };
+
+      if (has_disable) {
+         vlog_node_t cond = vlog_left(spec);
+         if (vlog_kind(cond) == V_BINARY && vlog_subkind(cond) == V_BINARY_LOG_OR
+             && vlog_kind(vlog_right(cond)) == V_REF
+             && vlog_has_ref(vlog_right(cond))
+             && ident_starts_with(vlog_ident(vlog_ref(vlog_right(cond))),
+                                  ident_new("$disable"))) {
+            disable_flag_decl = unwrap_decl(vlog_ref(vlog_right(cond)));
+            cond = vlog_left(cond);
+         }
+         disable_expr = cond;
+         ccone_check_expr(&dc, disable_expr);
+         if (dc.ok)
+            disable_in_engine = ccone_disable_is_pure_engine(
+               ctx, dc.read_gsigs.items, dc.read_gsigs.count);
+      }
+
+      if (has_disable && !dc.ok) {
+         ACLEAR(leaves);
+         ACLEAR(ec.read_decls);
+         ACLEAR(ec.sampled_var_decls);
+         ACLEAR(ec.read_gsigs);
+         ACLEAR(ec.hists);
+         hset_free(ec.read_seen);
+         hset_free(ec.hist_seen);
+         ACLEAR(dc.read_decls);
+         ACLEAR(dc.sampled_var_decls);
+         ACLEAR(dc.read_gsigs);
+         ACLEAR(dc.hists);
+         hset_free(dc.read_seen);
+         hset_free(dc.hist_seen);
+         continue;
+      }
+
+      // Match owning island (for plan->islands[])
+      int32_t island_idx = -1;
+      if (plan->nislands == 1) {
+         island_idx = 0;
+      }
+      else if (plan->nislands > 1) {
+         int32_t candidate = -1;
+         bool conflict = false;
+         for (uint32_t k = 0; k < plan->nislands; k++) {
+            if (ccone_find_island_sig(plan->islands[k], clock_decl) >= 0) {
+               candidate = (int32_t)k;
+               break;
+            }
+         }
+         for (uint32_t r = 0; r < ec.read_decls.count && !conflict; r++) {
+            for (uint32_t k = 0; k < plan->nislands; k++) {
+               if (ccone_find_island_sig(plan->islands[k],
+                                         ec.read_decls.items[r]) >= 0) {
+                  if (candidate < 0)
+                     candidate = (int32_t)k;
+                  else if (candidate != (int32_t)k)
+                     conflict = true;
+               }
+            }
+         }
+         if (!conflict)
+            island_idx = candidate;
+      }
+
+      vlog_node_t tick_sync_stmt = NULL;
+      if (tick_decl != NULL) {
+         uintptr_t hidx = (uintptr_t)hash_get(tick_to_helper, tick_decl);
+         if (hidx > 0)
+            tick_sync_stmt = helpers.items[hidx - 1].stmt;
+         hset_insert(ccone_used_ticks, tick_decl);
+      }
+
+      vlog_node_t disable_watch_stmt = NULL;
+      if (disable_flag_decl != NULL) {
+         uintptr_t hidx = (uintptr_t)hash_get(disable_to_helper,
+                                              disable_flag_decl);
+         if (hidx > 0)
+            disable_watch_stmt = helpers.items[hidx - 1].stmt;
+         if (disable_in_engine)
+            hset_insert(ccone_engine_disables, disable_flag_decl);
+      }
+
+      for (uint32_t r = 0; r < ec.read_decls.count; r++) {
+         vlog_node_t rd = ec.read_decls.items[r];
+         vlog_node_t sv = ec.sampled_var_decls.items[r];
+         if (sv != NULL)
+            hset_insert(ccone_used_sampled, sv);
+         if (!hset_contains(sampled_decl_seen, rd)) {
+            hset_insert(sampled_decl_seen, rd);
+            APUSH(sampled_decls, rd);
+         }
+      }
+
+      const uint32_t cidx = ccones.count;
+      int32_t *read_sigs = ec.read_decls.count > 0
+         ? xmalloc_array(ec.read_decls.count, sizeof(int32_t)) : NULL;
+      for (uint32_t r = 0; r < ec.read_decls.count; r++)
+         read_sigs[r] = -1;
+      int32_t *disable_sigs = dc.read_decls.count > 0
+         ? xmalloc_array(dc.read_decls.count, sizeof(int32_t)) : NULL;
+      for (uint32_t r = 0; r < dc.read_decls.count; r++)
+         disable_sigs[r] = -1;
+
+      const bool has_pass =
+         (nconds > 0 && vlog_stmts(vlog_cond(astmt, 0)) > 0);
+
+      island_ccone_t cc = {
+         .stmt               = s,
+         .orig_stmt          = pm->orig_stmt,
+         .assert_stmt        = astmt,
+         .proc_idx           = p,
+         .proc_id            = ENGINE_PROC_CCONE_BASE + cidx + 1,
+         .clock_decl         = clock_decl,
+         .clk_sig            = -1,
+         .clk_posedge        = clk_posedge,
+         .leaves             = leaves.items,
+         .nleaves            = leaves.count,
+         .read_decls         = ec.read_decls.items,
+         .sampled_var_decls  = ec.sampled_var_decls.items,
+         .read_sigs          = read_sigs,
+         .nread_decls        = ec.read_decls.count,
+         .has_disable        = has_disable,
+         .disable_in_engine  = disable_in_engine,
+         .disable_expr       = disable_expr,
+         .disable_flag_decl  = disable_flag_decl,
+         .disable_decls      = dc.read_decls.items,
+         .disable_sigs       = disable_sigs,
+         .ndisable_decls     = dc.read_decls.count,
+         .hists              = ec.hists.items,
+         .nhists             = ec.hists.count,
+         .has_history        = ec.hists.count > 0,
+         .is_cover           = (ak == V_COVER),
+         .is_assume          = (ak == V_ASSUME),
+         .has_pass_action    = has_pass,
+         .tick_sync_stmt     = tick_sync_stmt,
+         .disable_watch_stmt = disable_watch_stmt,
+         .island_idx         = island_idx,
+      };
+      APUSH(ccones, cc);
+      hset_insert(ccone_stmts, s);
+
+      ACLEAR(ec.read_gsigs);
+      hset_free(ec.read_seen);
+      hset_free(ec.hist_seen);
+      ACLEAR(dc.sampled_var_decls);
+      ACLEAR(dc.read_gsigs);
+      ACLEAR(dc.hists);
+      hset_free(dc.read_seen);
+      hset_free(dc.hist_seen);
+   }
+
+   // Step 3: Check which helpers are ONLY needed by eligible C-cones
+   if (ccones.count > 0) {
+      ccone_kernel_use_t ku = {
+         .used_sampled = hset_new(32),
+         .used_ticks   = hset_new(16),
+      };
+
+      for (uint32_t p = 0; p < ctx->nprocs; p++) {
+         vlog_node_t s = ctx->procs[p].stmt;
+         if (hset_contains(helper_stmts, s))
+            continue;
+         if (hset_contains(ccone_stmts, s)) {
+            // Still scan action blocks of C-cones (defensive; already checked)
+            vlog_node_t timing = vlog_stmt(s, 0);
+            vlog_node_t astmt = vlog_stmt(timing, 0);
+            for (int c = 0; c < vlog_conds(astmt); c++)
+               vlog_visit(vlog_cond(astmt, c), ccone_scan_kernel_use_cb, &ku);
+            continue;
+         }
+         vlog_visit(s, ccone_scan_kernel_use_cb, &ku);
+      }
+
+      // Also scan any non-expanded generate blocks or external statements
+      for (uint32_t i = 0; i < ctx->gen_ext_stmts.count; i++)
+         vlog_visit(ctx->gen_ext_stmts.items[i], ccone_scan_kernel_use_cb, &ku);
+
+      const int nbody_stmts = vlog_stmts(ctx->body);
+      for (int i = 0; i < nbody_stmts; i++) {
+         vlog_node_t s = vlog_stmt(ctx->body, i);
+         const vlog_kind_t k = vlog_kind(s);
+         if ((k == V_GEN_BLOCK || k == V_IF_GENERATE || k == V_FOR_GENERATE)
+             && (ctx->expanded_gens == NULL
+                 || !hset_contains(ctx->expanded_gens, s)))
+            vlog_visit(s, ccone_scan_kernel_use_cb, &ku);
+      }
+
+      uint32_t rep_id = 0;
+      for (uint32_t i = 0; i < helpers.count; i++) {
+         island_ccone_helper_t *h = &(helpers.items[i]);
+         if (h->orig_stmt != NULL
+             && (uintptr_t)hash_get(orig_counts, h->orig_stmt) > 1)
+            continue;
+
+         bool repl = false;
+         switch (h->kind) {
+         case CCONE_HELPER_POSTPONED_SAMPLE:
+            repl = h->source_decl != NULL
+               && hset_contains(ccone_used_sampled, h->target_decl)
+               && !hset_contains(ku.used_sampled, h->target_decl);
+            break;
+         case CCONE_HELPER_TICK_SYNC:
+            repl = hset_contains(ccone_used_ticks, h->target_decl)
+               && !hset_contains(ku.used_ticks, h->target_decl);
+            break;
+         case CCONE_HELPER_DISABLE_WATCH:
+            repl = hset_contains(ccone_engine_disables, h->target_decl);
+            break;
+         }
+         h->replaceable = repl;
+         if (repl)
+            h->proc_id = ENGINE_PROC_HELPER_BASE + (++rep_id);
+      }
+
+      hset_free(ku.used_sampled);
+      hset_free(ku.used_ticks);
+   }
+
+   plan->ccones = ccones.items;
+   plan->nccones = ccones.count;
+   plan->ccone_helpers = helpers.items;
+   plan->nccone_helpers = helpers.count;
+   plan->sampled_decls = sampled_decls.items;
+   plan->nsampled_decls = sampled_decls.count;
+
+   // Step 4: Populate per-island C-cones, helpers, and sampled flags
+   for (uint32_t k = 0; k < plan->nislands; k++) {
+      vlog_island_t *isl = plan->islands[k];
+      A(island_ccone_t) ic = AINIT;
+      A(vlog_node_t) isamp = AINIT;
+      hset_t *isamp_seen = hset_new(16);
+      hset_t *ihelper_stmts = hset_new(16);
+
+      for (uint32_t i = 0; i < plan->nccones; i++) {
+         const island_ccone_t *c = &(plan->ccones[i]);
+         if (c->island_idx != (int32_t)k)
+            continue;
+
+         island_ccone_t cloned = ccone_clone_for_island(c, isl);
+         APUSH(ic, cloned);
+
+         for (uint32_t r = 0; r < cloned.nread_decls; r++) {
+            if (cloned.read_sigs[r] >= 0)
+               isl->sigs[cloned.read_sigs[r]].sampled = true;
+            if (!hset_contains(isamp_seen, cloned.read_decls[r])) {
+               hset_insert(isamp_seen, cloned.read_decls[r]);
+               APUSH(isamp, cloned.read_decls[r]);
+            }
+         }
+         if (c->tick_sync_stmt != NULL)
+            hset_insert(ihelper_stmts, c->tick_sync_stmt);
+         if (c->disable_watch_stmt != NULL && c->disable_in_engine)
+            hset_insert(ihelper_stmts, c->disable_watch_stmt);
+      }
+
+      A(island_ccone_helper_t) ih = AINIT;
+      for (uint32_t i = 0; i < plan->nccone_helpers; i++) {
+         const island_ccone_helper_t *h = &(plan->ccone_helpers[i]);
+         bool match = hset_contains(ihelper_stmts, h->stmt);
+         if (!match && h->kind == CCONE_HELPER_POSTPONED_SAMPLE
+             && h->source_decl != NULL
+             && hset_contains(isamp_seen, h->source_decl))
+            match = true;
+         if (match)
+            APUSH(ih, *h);
+      }
+
+      isl->ccones = ic.items;
+      isl->nccones = ic.count;
+      isl->ccone_helpers = ih.items;
+      isl->nccone_helpers = ih.count;
+      isl->sampled_decls = isamp.items;
+      isl->nsampled_decls = isamp.count;
+
+      hset_free(isamp_seen);
+      hset_free(ihelper_stmts);
+   }
+
+   hash_free(orig_counts);
+   hash_free(sampled_to_src);
+   hash_free(sampled_to_helper);
+   hash_free(tick_to_helper);
+   hash_free(disable_to_helper);
+   hset_free(helper_stmts);
+   hset_free(ccone_stmts);
+   hset_free(ccone_used_sampled);
+   hset_free(ccone_used_ticks);
+   hset_free(ccone_engine_disables);
+   hset_free(sampled_decl_seen);
+}
+
 static vlog_island_plan_t *island_analyze(vlog_node_t body, bool is_mixed,
                                           bool flat)
 {
@@ -5683,6 +6877,8 @@ static vlog_island_plan_t *island_analyze(vlog_node_t body, bool is_mixed,
       for (uint32_t i = 0; i < nislands; i++)
          plan->islands[i] = build_island(&ctx, i);
    }
+
+   analyze_ccones(&ctx, plan);
 
    A(island_ejected_proc_t) ej = AINIT;
    for (uint32_t i = 0; i < ctx.nprocs; i++) {
@@ -5860,6 +7056,11 @@ void vlog_island_plan_free(vlog_island_plan_t *plan)
          free(isl->domains[j].ff_procs);
          free(isl->domains[j].report_procs);
       }
+      for (uint32_t j = 0; j < isl->nccones; j++)
+         ccone_free_fields(&(isl->ccones[j]));
+      free(isl->ccones);
+      free(isl->ccone_helpers);
+      free(isl->sampled_decls);
       free(isl->sigs);
       free(isl->procs);
       free(isl->domains);
@@ -5868,6 +7069,11 @@ void vlog_island_plan_free(vlog_island_plan_t *plan)
       free(isl);
    }
 
+   for (uint32_t i = 0; i < plan->nccones; i++)
+      ccone_free_fields(&(plan->ccones[i]));
+   free(plan->ccones);
+   free(plan->ccone_helpers);
+   free(plan->sampled_decls);
    free(plan->islands);
    free(plan->ejected_procs);
    free(plan->expanded_gens);
@@ -5886,10 +7092,20 @@ vlog_node_t vlog_island_orig_node(const vlog_island_t *isl, vlog_node_t v)
 void vlog_island_dump(const vlog_island_plan_t *plan)
 {
    printf("ISLAND_MODULE %s (%s): islands=%u procs=%u/%u ejected_procs=%u "
-          "ejected_sigs=%u\n",
+          "ejected_sigs=%u",
           istr(plan->mod_name), istr(plan->body_name), plan->nislands,
           plan->n_fused_procs, plan->n_total_procs, plan->nejected_procs,
           plan->n_ejected_sigs);
+   if (plan->nccones > 0) {
+      uint32_t n_rep_helpers = 0;
+      for (uint32_t i = 0; i < plan->nccone_helpers; i++) {
+         if (plan->ccone_helpers[i].replaceable)
+            n_rep_helpers++;
+      }
+      printf(" ccone=%u ccone_helpers=%u sampled=%u",
+             plan->nccones, n_rep_helpers, plan->nsampled_decls);
+   }
+   printf("\n");
 
    for (uint32_t i = 0; i < plan->nislands; i++) {
       const vlog_island_t *isl = plan->islands[i];
@@ -5912,6 +7128,15 @@ void vlog_island_dump(const vlog_island_plan_t *plan)
          printf(" report=%u", isl->n_report);
       if (isl->n_report_dead > 0)
          printf(" report_dead=%u", isl->n_report_dead);
+      if (isl->nccones > 0) {
+         uint32_t n_rep_helpers = 0;
+         for (uint32_t h = 0; h < isl->nccone_helpers; h++) {
+            if (isl->ccone_helpers[h].replaceable)
+               n_rep_helpers++;
+         }
+         printf(" ccone=%u ccone_helpers=%u sampled=%u",
+                isl->nccones, n_rep_helpers, isl->nsampled_decls);
+      }
       printf("\n");
 
       for (uint32_t d = 0; d < isl->ndomains; d++) {

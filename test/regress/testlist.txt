@@ -3712,3 +3712,5 @@ vlog_island_report5 shell
 vlog_island_report6 shell
 svsim_report1   shell
 svsim_report2   shell
+vlog_sva_fast1 shell
+vlog_sva_fast2 shell
