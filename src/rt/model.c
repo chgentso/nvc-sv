@@ -105,6 +105,8 @@ typedef struct {
    tlab_t        *tlab;
    rt_wakeable_t *active_obj;
    rt_scope_t    *active_scope;
+   ident_t        psl_diag_label;
+   loc_t          psl_diag_loc;
    bool           jit_guarded;
 } __attribute__((aligned(64))) model_thread_t;
 
@@ -564,6 +566,13 @@ static void model_diag_cb(diag_t *d, void *arg)
       fmt_time_r(tmbuf, sizeof(tmbuf), m->now, "");
 
       diag_printf(d, "%s+%d: ", tmbuf, m->iteration);
+   }
+
+   model_thread_t *thread = m->threads[thread_id()];
+   if (thread != NULL && unlikely(thread->psl_diag_label != NULL)) {
+      diag_trace(d, &(thread->psl_diag_loc), "Label %s",
+                 istr(thread->psl_diag_label));
+      thread->psl_diag_label = NULL;
    }
 }
 
@@ -3969,6 +3978,11 @@ static void create_processes(rt_model_t *m, rt_scope_t *s)
                continue;
 
             ident_t name = tree_ident(t);
+            if (!m->checker_verify
+                && jit_is_fused_proc(m->jit, ident_prefix(s->name, name, '.'))) {
+               m->has_fused = true;
+               break;
+            }
             ident_t sym = ident_prefix(sym_prefix, name, '.');
 
             rt_prop_t *p = xcalloc(sizeof(rt_prop_t));
@@ -4161,13 +4175,24 @@ static void update_property(rt_model_t *m, rt_prop_t *prop)
    mask_clearall(&prop->newstate);
    prop->strong = false;
 
+   const bool verify_psl = unlikely(m->checker_verify && m->islands != NULL);
+   ident_t verify_key = verify_psl
+      ? ident_prefix(prop->scope->name, prop->label, '.') : NULL;
+   const int64_t a_before = verify_psl
+      ? get_vhdl_assert_count(SEVERITY_ERROR) : 0;
+   const uint32_t c_before = verify_psl
+      ? rt_island_verify_psl_cov_count(m->islands, verify_key) : 0;
+   bool k_aborted = false;
+
    size_t bit = -1;
    while (mask_iter(&prop->state, &bit)) {
       args[2].integer = bit;
 
       if (!jit_vfastcall(m->jit, prop->handle, args, ARRAY_LEN(args),
-                         NULL, 0, thread->tlab))
+                         NULL, 0, thread->tlab)) {
          m->force_stop = true;
+         k_aborted = true;
+      }
    }
 
    tlab_reset(thread->tlab);   // No allocations can be live past here
@@ -4179,6 +4204,22 @@ static void update_property(rt_model_t *m, rt_prop_t *prop)
          prop->strong ? " strong" : "");
 
    mask_copy(&prop->state, &prop->newstate);
+
+   if (verify_psl) {
+      uint64_t k_mask = 0;
+      for (size_t b = 0; b < 64 && b < prop->state.size; b++) {
+         if (mask_test(&prop->state, b))
+            k_mask |= UINT64_C(1) << b;
+      }
+      const int64_t a_after = get_vhdl_assert_count(SEVERITY_ERROR);
+      const uint32_t k_fails = (uint32_t)(a_after - a_before)
+         + (k_aborted ? 1u : 0u);
+      const uint32_t c_after =
+         rt_island_verify_psl_cov_count(m->islands, verify_key);
+      rt_island_verify_psl_kernel(m, m->islands, verify_key, k_mask,
+                                  prop->strong, k_fails,
+                                  c_after - c_before, k_aborted);
+   }
 
    m->liveness |= prop->strong;
 }
@@ -6096,11 +6137,11 @@ static void model_cycle_body(rt_model_t *m)
                model_flush_sva_batch(m);
          }
       }
-      if ((!m->force_stop || unlikely(m->checker_verify))
+      if ((!m->force_stop || m->finished || unlikely(m->checker_verify))
           && rt_island_has_ff_sample(m->islands)) {
          if (!rt_island_eval_ff(m->jit, m, m->islands, model_thread(m)->tlab))
             m->force_stop = true;
-         else if (!m->force_stop
+         else if ((!m->force_stop || m->finished)
                   && unlikely(rt_island_has_report_hits(m->islands)))
             rt_island_flush_reports(m, m->islands);
       }
@@ -6369,6 +6410,8 @@ void model_run(rt_model_t *m, uint64_t stop_time)
 
    if (m->liveness)
       check_liveness_properties(m, m->root);
+   if (rt_island_has_psl_strong(m->islands))
+      rt_island_check_psl_liveness(m, m->islands);
 
    mtp_stop();
 }
@@ -10218,6 +10261,10 @@ bool model_psl_status(rt_model_t *m, psl_query_t query)
       .any_failed = false,
    };
    psl_scan_scope(m, m->root, &status, false);
+   rt_island_psl_scan_status(m, m->islands, &status.has_cover,
+                             &status.has_assert, &status.all_covered,
+                             &status.all_asserts_covered,
+                             &status.any_failed, false);
 
    switch (query) {
    case PSL_QUERY_COVERED: return status.has_cover && status.all_covered;
@@ -10233,6 +10280,7 @@ bool model_psl_status(rt_model_t *m, psl_query_t query)
 void model_psl_clear(rt_model_t *m)
 {
    psl_scan_scope(m, m->root, NULL, true);
+   rt_island_psl_scan_status(m, m->islands, NULL, NULL, NULL, NULL, NULL, true);
 }
 
 void model_psl_set_cover_assert(rt_model_t *m, bool enable)
@@ -11747,7 +11795,13 @@ static void rt_checker_verify_kernel_begin(rt_model_t *m, void *scope_ctx,
 
 void rt_checker_verify_step_end(rt_model_t *m)
 {
-   if (m == NULL || m->checker_active.count == 0)
+   if (m == NULL)
+      return;
+
+   if (m->islands != NULL)
+      rt_island_verify_psl_step_end(m->islands, m->force_stop);
+
+   if (m->checker_active.count == 0)
       return;
 
    for (unsigned i = 0; i < m->checker_active.count; i++) {
@@ -12567,6 +12621,100 @@ void x_sv_island_add_domain_a(void *handle, uint32_t dom_idx,
    ffi_closure_t *ch = (ffi_closure_t *)ff_closure_h;
    assert(c != NULL && ch != NULL);
    rt_island_add_domain_a(handle, dom_idx, c->handle, ch->handle);
+}
+
+void x_sv_island_set_psl(void *handle, uint32_t n_psls, uint32_t hdr_off,
+                         uint32_t hdr_bytes, uint32_t ptr_off,
+                         uint32_t strong_off, uint32_t strong_nwords,
+                         struct _ffi_closure *init_cl)
+{
+   ffi_closure_t *c = (ffi_closure_t *)init_cl;
+   rt_island_set_psl(handle, n_psls, hdr_off, hdr_bytes, ptr_off,
+                     strong_off, strong_nwords,
+                     c != NULL ? c->handle : JIT_HANDLE_INVALID);
+}
+
+void x_sv_island_add_psl(void *handle, uint32_t psl_idx, uint32_t dom_idx,
+                         uint32_t mask_off, uint64_t init_mask,
+                         uint64_t strong_mask, uint32_t nstates,
+                         void *stmt_ptr, void *sym_ident)
+{
+   rt_island_add_psl(handle, psl_idx, dom_idx, mask_off, init_mask,
+                     strong_mask, nstates, (tree_t)stmt_ptr,
+                     (ident_t)sym_ident);
+}
+
+void x_sv_island_set_psl_cov(void *handle, uint32_t psl_idx, void *qual_ident,
+                             uint32_t tag)
+{
+   rt_island_set_psl_cov(handle, psl_idx, (ident_t)qual_ident, tag);
+}
+
+void x_psl_island_fail(void *isl_ptr, uint32_t psl_idx, void *where_obj,
+                       const uint8_t *msg, int32_t msg_len)
+{
+   rt_island_psl_fail(isl_ptr, psl_idx, (object_t *)where_obj, msg, msg_len);
+}
+
+void x_psl_island_cover(void *isl_ptr, uint32_t psl_idx,
+                        const uint8_t *msg, int32_t msg_len)
+{
+   rt_island_psl_cover(isl_ptr, psl_idx, msg, msg_len);
+}
+
+void x_psl_island_pass(void *isl_ptr, uint32_t psl_idx)
+{
+   rt_island_psl_pass(isl_ptr, psl_idx);
+}
+
+void rt_model_psl_set_signal(rt_model_t *m, rt_scope_t *scope, ident_t label,
+                             bool *searched, rt_signal_t **sig_out, bool value)
+{
+   if (!*searched) {
+      if (scope != NULL) {
+         ident_t id = ident_prefix(label, ident_new("SIGNAL"), '$');
+         for (int i = 0; i < scope->signals.count; i++) {
+            rt_signal_t *s = scope->signals.items[i];
+            if (tree_ident(s->where) == id) {
+               *sig_out = s;
+               break;
+            }
+         }
+      }
+      *searched = true;
+   }
+
+   if (*sig_out != NULL) {
+      const uint8_t byte = value;
+      sched_deposit(m, *sig_out, &byte, 0, 1, 0, false);
+   }
+}
+
+void rt_model_psl_diag_fail(rt_model_t *m, rt_scope_t *scope,
+                            const uint8_t *msg, int32_t msg_len,
+                            object_t *where, ident_t label)
+{
+   model_thread_t *thread = model_thread(m);
+   rt_scope_t *saved_scope = thread->active_scope;
+   if (scope != NULL)
+      thread->active_scope = scope;
+   thread->psl_diag_label = label;
+   thread->psl_diag_loc = where != NULL ? where->loc : LOC_INVALID;
+   x_assert_fail(msg, msg_len, SEVERITY_ERROR, 0, 0, 0, where);
+   thread->psl_diag_label = NULL;
+   thread->active_scope = saved_scope;
+}
+
+void rt_model_psl_diag_report(rt_model_t *m, rt_scope_t *scope,
+                              const uint8_t *msg, int32_t msg_len,
+                              object_t *where)
+{
+   model_thread_t *thread = model_thread(m);
+   rt_scope_t *saved_scope = thread->active_scope;
+   if (scope != NULL)
+      thread->active_scope = scope;
+   x_report(msg, msg_len, SEVERITY_NOTE, where);
+   thread->active_scope = saved_scope;
 }
 
 void x_sv_island_mark_ext_read(sig_shared_t *ss)

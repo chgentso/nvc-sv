@@ -5436,6 +5436,64 @@ static void sv_island_add_domain_a(jit_func_t *func, jit_anchor_t *caller,
    args[0].integer = 0;
 }
 
+static void sv_island_set_psl(jit_func_t *func, jit_anchor_t *caller,
+                              jit_scalar_t *args, tlab_t *tlab)
+{
+   x_sv_island_set_psl(args[0].pointer, (uint32_t)args[1].integer,
+                       (uint32_t)args[2].integer, (uint32_t)args[3].integer,
+                       (uint32_t)args[4].integer, (uint32_t)args[5].integer,
+                       (uint32_t)args[6].integer, args[7].pointer);
+   args[0].integer = 0;
+}
+
+static void sv_island_add_psl(jit_func_t *func, jit_anchor_t *caller,
+                              jit_scalar_t *args, tlab_t *tlab)
+{
+   x_sv_island_add_psl(args[0].pointer, (uint32_t)args[1].integer,
+                       (uint32_t)args[2].integer, (uint32_t)args[3].integer,
+                       (uint64_t)args[4].integer, (uint64_t)args[5].integer,
+                       (uint32_t)args[6].integer,
+                       (void *)(uintptr_t)args[7].integer,
+                       (void *)(uintptr_t)args[8].integer);
+   args[0].integer = 0;
+}
+
+static void sv_island_set_psl_cov(jit_func_t *func, jit_anchor_t *caller,
+                                  jit_scalar_t *args, tlab_t *tlab)
+{
+   x_sv_island_set_psl_cov(args[0].pointer, (uint32_t)args[1].integer,
+                           (void *)(uintptr_t)args[2].integer,
+                           (uint32_t)args[3].integer);
+   args[0].integer = 0;
+}
+
+static void psl_island_fail(jit_func_t *func, jit_anchor_t *caller,
+                            jit_scalar_t *args, tlab_t *tlab)
+{
+   x_psl_island_fail((void *)(uintptr_t)args[0].integer,
+                     (uint32_t)args[1].integer,
+                     (void *)(uintptr_t)args[2].integer,
+                     args[3].pointer, (int32_t)args[4].integer);
+   args[0].integer = 0;
+}
+
+static void psl_island_cover(jit_func_t *func, jit_anchor_t *caller,
+                             jit_scalar_t *args, tlab_t *tlab)
+{
+   x_psl_island_cover((void *)(uintptr_t)args[0].integer,
+                      (uint32_t)args[1].integer,
+                      args[2].pointer, (int32_t)args[3].integer);
+   args[0].integer = 0;
+}
+
+static void psl_island_pass(jit_func_t *func, jit_anchor_t *caller,
+                            jit_scalar_t *args, tlab_t *tlab)
+{
+   x_psl_island_pass((void *)(uintptr_t)args[0].integer,
+                     (uint32_t)args[1].integer);
+   args[0].integer = 0;
+}
+
 static void sv_island_mark_ext_read(jit_func_t *func, jit_anchor_t *caller,
                                     jit_scalar_t *args, tlab_t *tlab)
 {
@@ -7285,7 +7343,11 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       island_gen_ext_read_i = NULL,
       island_set_sparse_i = NULL, island_sparse_write_i = NULL,
       island_variant_a_i = NULL, island_bind_a_i = NULL,
-      island_add_dom_a_i = NULL, unique_flush_i = NULL, unique_warn_i = NULL,
+      island_add_dom_a_i = NULL,
+      island_set_psl_i = NULL, island_add_psl_i = NULL,
+      island_set_psl_cov_i = NULL, psl_island_fail_i = NULL,
+      psl_island_cover_i = NULL, psl_island_pass_i = NULL,
+      unique_flush_i = NULL, unique_warn_i = NULL,
       unique_pending_i = NULL, engine_owned_i = NULL,
       engine_claim_proc_i = NULL, engine_claim_dead_i = NULL,
       checker_khit_i = NULL,
@@ -7327,6 +7389,12 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
          island_variant_a_i = ident_new("__sv_island_set_variant_a");
          island_bind_a_i    = ident_new("__sv_island_bind_sig_a");
          island_add_dom_a_i = ident_new("__sv_island_add_domain_a");
+         island_set_psl_i   = ident_new("__sv_island_set_psl");
+         island_add_psl_i   = ident_new("__sv_island_add_psl");
+         island_set_psl_cov_i = ident_new("__sv_island_set_psl_cov");
+         psl_island_fail_i  = ident_new("__psl_island_fail");
+         psl_island_cover_i = ident_new("__psl_island_cover");
+         psl_island_pass_i  = ident_new("__psl_island_pass");
          unique_flush_i     = ident_new("__sv_unique_flush");
          unique_warn_i      = ident_new("__sv_unique_warn");
          unique_pending_i   = ident_new("__sv_unique_pending");
@@ -7465,6 +7533,18 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       return sv_island_bind_sig_a;
    else if (name == island_add_dom_a_i)
       return sv_island_add_domain_a;
+   else if (name == island_set_psl_i)
+      return sv_island_set_psl;
+   else if (name == island_add_psl_i)
+      return sv_island_add_psl;
+   else if (name == island_set_psl_cov_i)
+      return sv_island_set_psl_cov;
+   else if (name == psl_island_fail_i)
+      return psl_island_fail;
+   else if (name == psl_island_cover_i)
+      return psl_island_cover;
+   else if (name == psl_island_pass_i)
+      return psl_island_pass;
    else if (name == unique_flush_i)
       return sv_unique_flush;
    else if (name == unique_warn_i)

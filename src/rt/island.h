@@ -398,6 +398,44 @@ typedef struct {
    bool     exclusive;
 } rt_island_copy_t;
 
+typedef struct {
+   uint32_t     dom_idx;
+   uint32_t     mask_off;
+   uint64_t     init_mask;
+   uint64_t     strong_mask;
+   uint32_t     nstates;
+   psl_node_t   src;
+   ident_t      label;
+   ident_t      sym_name;
+   char        *msg;
+   uint32_t     msg_len;
+   bool         is_assume;
+   bool         is_cover;
+   bool         is_never;
+   ident_t      cov_qual_name;
+   uint32_t     cov_tag;
+   int32_t     *cov_counters;
+   bool         covered;
+   bool         failed;
+   bool         sig_searched;
+   rt_signal_t *sig;
+   // NVC_CHECKER_VERIFY=1 lockstep state
+   uint64_t     verify_time;
+   int          verify_iter;
+   bool         verify_e_seen;
+   bool         verify_k_seen;
+   bool         verify_in_active;
+   bool         verify_k_aborted;
+   uint64_t     verify_e_mask;
+   uint64_t     verify_k_mask;
+   bool         verify_e_strong;
+   bool         verify_k_strong;
+   uint32_t     verify_e_fails;
+   uint32_t     verify_k_fails;
+   uint32_t     verify_e_covers;
+   uint32_t     verify_k_covers;
+} rt_island_psl_t;
+
 typedef struct _rt_island {
    // Fields used by every evaluation first, in two cache lines
    struct _rt_island_mgr *mgr;
@@ -507,6 +545,16 @@ typedef struct _rt_island {
    uint32_t               n_comb_reports;
    rt_island_report_t    *comb_reports;
    bool                   in_comb_report_q;
+   // Fused VHDL PSL C-cone directives
+   rt_island_psl_t       *psls;
+   uint32_t               n_psls;
+   uint32_t               psl_hdr_off;
+   uint32_t               psl_hdr_bytes;
+   uint32_t               psl_ptr_off;
+   uint32_t               psl_strong_off;
+   uint32_t               psl_strong_nwords;
+   uint32_t               n_psl_strong;
+   jit_handle_t           psl_init_handle;
 } rt_island_t;
 
 // Flags of rt_island_set_reset_comb
@@ -805,5 +853,42 @@ void rt_checker_verify_ccone_engine(rt_model_t *m, const sva_t *sva,
                                     rt_proc_t *proc, uint64_t leaves,
                                     uint64_t unk, int disable, uint8_t armed,
                                     bool fast_quiet, bool post_kernel_dis);
+
+// VHDL PSL C-cone runtime hooks
+void rt_island_set_psl(void *handle, uint32_t n_psls, uint32_t hdr_off,
+                       uint32_t hdr_bytes, uint32_t ptr_off,
+                       uint32_t strong_off, uint32_t strong_nwords,
+                       jit_handle_t init_handle);
+void rt_island_add_psl(void *handle, uint32_t psl_idx, uint32_t dom_idx,
+                       uint32_t mask_off, uint64_t init_mask,
+                       uint64_t strong_mask, uint32_t nstates,
+                       tree_t stmt, ident_t sym_name);
+void rt_island_set_psl_cov(void *handle, uint32_t psl_idx,
+                           ident_t qual_name, uint32_t tag);
+void rt_island_psl_fail(void *isl_ptr, uint32_t psl_idx, object_t *where,
+                        const uint8_t *msg, int32_t msg_len);
+void rt_island_psl_cover(void *isl_ptr, uint32_t psl_idx,
+                         const uint8_t *msg, int32_t msg_len);
+void rt_island_psl_pass(void *isl_ptr, uint32_t psl_idx);
+bool rt_island_has_psl_strong(const rt_island_mgr_t *mgr);
+void rt_island_check_psl_liveness(rt_model_t *m, rt_island_mgr_t *mgr);
+void rt_island_psl_scan_status(rt_model_t *m, rt_island_mgr_t *mgr,
+                               bool *has_cover, bool *has_assert,
+                               bool *all_covered, bool *all_asserts_covered,
+                               bool *any_failed, bool clear);
+void rt_island_verify_psl_kernel(rt_model_t *m, rt_island_mgr_t *mgr,
+                                 ident_t sym_name, uint64_t k_mask,
+                                 bool k_strong, uint32_t k_fails,
+                                 uint32_t k_covers, bool k_aborted);
+uint32_t rt_island_verify_psl_cov_count(rt_island_mgr_t *mgr, ident_t sym_name);
+void rt_island_verify_psl_step_end(rt_island_mgr_t *mgr, bool force_stop);
+void rt_model_psl_set_signal(rt_model_t *m, rt_scope_t *scope, ident_t label,
+                             bool *searched, rt_signal_t **sig_out, bool value);
+void rt_model_psl_diag_fail(rt_model_t *m, rt_scope_t *scope,
+                            const uint8_t *msg, int32_t msg_len,
+                            object_t *where, ident_t label);
+void rt_model_psl_diag_report(rt_model_t *m, rt_scope_t *scope,
+                              const uint8_t *msg, int32_t msg_len,
+                              object_t *where);
 
 #endif  // _RT_ISLAND_H
