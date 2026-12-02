@@ -756,6 +756,9 @@ static void width_cb(vlog_node_t v, void *context)
       check_assign_width(vlog_target(v), vlog_value(v), "assignment");
       break;
    case V_ASSIGN:
+      // Continuous assignments the compiler synthesizes (e.g. hoisted edge*)
+      if (vlog_has_ident(v) && istr(vlog_ident(v))[0] == '$')
+         break;
       check_assign_width(vlog_target(v), vlog_value(v),
                          "continuous assignment");
       break;

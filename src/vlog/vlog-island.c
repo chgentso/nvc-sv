@@ -6836,6 +6836,9 @@ static void analyze_ccones(const analyze_ctx_t *ctx, vlog_island_plan_t *plan)
             continue;
 
          vlog_node_t dst_decl = unwrap_decl(vlog_ref(tgt));
+         if (dst_decl == NULL || !vlog_has_ident(dst_decl)
+             || strncmp(istr(vlog_ident(dst_decl)), "$sampled.", 9) != 0)
+            continue;
          vlog_node_t src_decl = NULL;
          if (vlog_kind(val) == V_REF && vlog_has_ref(val))
             src_decl = unwrap_decl(vlog_ref(val));
@@ -6867,6 +6870,9 @@ static void analyze_ccones(const analyze_ctx_t *ctx, vlog_island_plan_t *plan)
             continue;
 
          vlog_node_t tick_decl = unwrap_decl(vlog_ref(tgt));
+         if (tick_decl == NULL || !vlog_has_ident(tick_decl)
+             || strncmp(istr(vlog_ident(tick_decl)), "$tick", 5) != 0)
+            continue;
          vlog_node_t clk_decl = NULL;
          vlog_node_t ctrl = vlog_value(timing);
          if (vlog_kind(ctrl) == V_EVENT_CONTROL && vlog_params(ctrl) == 1) {
@@ -6906,6 +6912,9 @@ static void analyze_ccones(const analyze_ctx_t *ctx, vlog_island_plan_t *plan)
             continue;
 
          vlog_node_t dis_decl = unwrap_decl(vlog_ref(tgt));
+         if (dis_decl == NULL || !vlog_has_ident(dis_decl)
+             || strncmp(istr(vlog_ident(dis_decl)), "$disable", 8) != 0)
+            continue;
          const uint32_t hidx = helpers.count;
          island_ccone_helper_t h = {
             .stmt        = s,
