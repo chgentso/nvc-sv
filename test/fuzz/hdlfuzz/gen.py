@@ -616,23 +616,30 @@ def features(case, sw=None):
     return sorted(f)
 
 
-TIERS = ("V1", "S1", "S1R", "S1W")
+TIERS = ("V1", "S1", "S1R", "S1W", "S1A")
 
 
-def generate(seed, tier="V1", profile=None):
+def generate(seed, tier="V1", profile=None, sva=False):
     """Generate one case; the result passes ir.check() (svir.check() for
-    the SystemVerilog tiers S1, S1R and S1W)."""
+    the SystemVerilog tiers S1, S1R, S1W and S1A)."""
     if tier == "S1":
         from . import gen_sv
-        return gen_sv.generate(seed, profile)
+        return gen_sv.generate(seed, profile, sva=sva)
     if tier == "S1R":
         # reduced visibility: most of the design unobserved
         from . import gen_sv
-        return gen_sv.generate(seed, profile, "reduced")
+        return gen_sv.generate(seed, profile, "reduced", sva=sva)
     if tier == "S1W":
         # whole-design optimisation targets with reduced observers
         from . import gen_sv
         return gen_sv.generate(seed, profile or "wdo", None,
                                [("reduced", 60), ("sparse", 30),
-                                ("full", 10)])
+                                ("full", 10)], sva=sva)
+    if tier == "S1A":
+        # clocked report processes, immediate assertions and SVA concurrent
+        # assertions
+        from . import gen_sv
+        return gen_sv.generate(seed, profile, None,
+                               [("sparse", 45), ("full", 35),
+                                ("reduced", 20)], sva=True, tier="S1A")
     return Generator(seed, tier, profile).generate()

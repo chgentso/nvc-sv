@@ -197,6 +197,16 @@ class SCast:
     a: Any
 
 
+@node("sv_svafn")
+class SSvaFn:
+    """Sampled-value / SVA function: $rose, $fell, $stable, $changed,
+    $isunknown, or $past (optional ticks > 0)."""
+    t: Any
+    fn: str
+    a: Any
+    ticks: int = 0
+
+
 # ------------------------------------------------------------- statements
 
 
@@ -205,6 +215,23 @@ class SAsg:
     target: Any             # SRef SBsel SPsel SIpsel SFsel SMsel
     value: Any
     nba: bool = False
+
+
+@node("sv_display")
+class SDisplay:
+    """Display or severity task: kind in ("display", "error", "warning").
+    display emits `FZ R %0d %m <tag> ...`; error/warning emit `%m <tag> ...`."""
+    kind: str
+    tag: str
+    args: List[Any] = field(default_factory=list)
+
+
+@node("sv_imm_assert")
+class SImmAssert:
+    """Simple immediate assertion: assert (cond) [pass_body] [else fail_body]."""
+    cond: Any
+    pass_body: Optional[List[Any]] = None
+    fail_body: Optional[List[Any]] = None
 
 
 @node("sv_if")
@@ -339,6 +366,25 @@ class SGenIf:
 class SMonitor:
     label: str
     signal: str
+
+
+@node("sv_assert_prop")
+class SAssertProp:
+    """Module-level concurrent assertion directive:
+    label: kind property (@(edge clock) [disable iff (disable)] prop)
+      [pass_body] [else fail_body];
+    op: "" (boolean invariant), "|->", "|=>", "##1|->", "|->##1"."""
+    label: str
+    clock: str
+    edge: str
+    disable: Optional[Any]
+    op: str
+    ante: Optional[Any]
+    conseq: Any
+    mid: Optional[Any] = None
+    pass_body: Optional[List[Any]] = None
+    fail_body: Optional[List[Any]] = None
+    kind: str = "assert"
 
 
 @node("sv_module")
@@ -502,7 +548,7 @@ def expr_reads(e, out=None):
     elif isinstance(e, SCat):
         for p in e.parts:
             expr_reads(p, out)
-    elif isinstance(e, (SRep, SUn, SCast)):
+    elif isinstance(e, (SRep, SUn, SCast, SSvaFn)):
         expr_reads(e.a, out)
     elif isinstance(e, SBin):
         expr_reads(e.a, out)
@@ -542,6 +588,13 @@ def stmts_rw(stmts, reads, writes):
             writes.add(target_name(s.target))
             target_reads(s.target, reads)
             expr_reads(s.value, reads)
+        elif isinstance(s, SDisplay):
+            for a in s.args:
+                expr_reads(a, reads)
+        elif isinstance(s, SImmAssert):
+            expr_reads(s.cond, reads)
+            stmts_rw(s.pass_body or [], reads, writes)
+            stmts_rw(s.fail_body or [], reads, writes)
         elif isinstance(s, SIf):
             expr_reads(s.cond, reads)
             stmts_rw(s.then, reads, writes)
@@ -571,6 +624,17 @@ def item_rw(it):
         locs = {l.name for l in it.locals}
         reads -= locs
         writes -= locs
+    elif isinstance(it, SAssertProp):
+        reads.add(it.clock)
+        if it.disable is not None:
+            expr_reads(it.disable, reads)
+        if it.ante is not None:
+            expr_reads(it.ante, reads)
+        if it.mid is not None:
+            expr_reads(it.mid, reads)
+        expr_reads(it.conseq, reads)
+        stmts_rw(it.pass_body or [], reads, writes)
+        stmts_rw(it.fail_body or [], reads, writes)
     return reads, writes
 
 
@@ -605,21 +669,24 @@ class _Check:
         elif t.bit and any(c in "xz" for c in v):
             self.err(where, "x/z constant of a 2-state type")
 
-    def expr(self, where, e, env, gvars):
-        t = self._expr(where, e, env, gvars)
+    SVA_FNS = ("$rose", "$fell", "$stable", "$changed", "$isunknown", "$past")
+    SVA_OPS = ("", "|->", "|=>", "##1|->", "|->##1")
+
+    def expr(self, where, e, env, gvars, sva_ok=False):
+        t = self._expr(where, e, env, gvars, sva_ok)
         if t is not None and getattr(e, "t", None) != t:
             self.err(where, "type of %s is %r, recorded %r" %
                      (e.KIND, t, getattr(e, "t", None)))
         return t
 
-    def _idx(self, where, i, env, gvars):
+    def _idx(self, where, i, env, gvars, sva_ok=False):
         if isinstance(i, SGVar):
             if i.var not in gvars:
                 self.err(where, "generate variable %s out of scope" % i.var)
             return None
-        return self.expr(where, i, env, gvars)
+        return self.expr(where, i, env, gvars, sva_ok)
 
-    def _expr(self, where, e, env, gvars):
+    def _expr(self, where, e, env, gvars, sva_ok=False):
         if isinstance(e, SRef):
             if e.name not in env or isinstance(env[e.name], SvMem):
                 self.err(where, "unknown name %s" % e.name)
@@ -676,18 +743,18 @@ class _Check:
             self.expr(where, e.idx, env, gvars)
             return mt.elem
         if isinstance(e, SCat):
-            ts = [self.expr(where, p, env, gvars) for p in e.parts]
+            ts = [self.expr(where, p, env, gvars, sva_ok) for p in e.parts]
             if None in ts or not ts:
                 return None
             return SvT(sum(t.w for t in ts), False, all(t.bit for t in ts))
         if isinstance(e, SRep):
-            t = self.expr(where, e.a, env, gvars)
+            t = self.expr(where, e.a, env, gvars, sva_ok)
             if e.n < 1 or t is None:
                 self.err(where, "bad replication")
                 return None
             return SvT(e.n * t.w, False, t.bit)
         if isinstance(e, SUn):
-            t = self.expr(where, e.a, env, gvars)
+            t = self.expr(where, e.a, env, gvars, sva_ok)
             if t is None:
                 return None
             if e.op in ("~", "-"):
@@ -697,23 +764,23 @@ class _Check:
             self.err(where, "unknown unary %s" % e.op)
             return None
         if isinstance(e, SBin):
-            ta = self.expr(where, e.a, env, gvars)
-            tb = self.expr(where, e.b, env, gvars)
+            ta = self.expr(where, e.a, env, gvars, sva_ok)
+            tb = self.expr(where, e.b, env, gvars, sva_ok)
             if ta is None or tb is None:
                 return None
             if e.op not in ARITH + BITW + CMP + LOGIC_OPS + SHIFTS:
                 self.err(where, "unknown binary %s" % e.op)
             return bin_type(e.op, ta, tb)
         if isinstance(e, SCond):
-            self.expr(where, e.c, env, gvars)
-            ta = self.expr(where, e.a, env, gvars)
-            tb = self.expr(where, e.b, env, gvars)
+            self.expr(where, e.c, env, gvars, sva_ok)
+            ta = self.expr(where, e.a, env, gvars, sva_ok)
+            tb = self.expr(where, e.b, env, gvars, sva_ok)
             if ta is None or tb is None:
                 return None
             return SvT(max(ta.w, tb.w), ta.signed and tb.signed,
                        ta.bit and tb.bit)
         if isinstance(e, SCast):
-            t = self.expr(where, e.a, env, gvars)
+            t = self.expr(where, e.a, env, gvars, sva_ok)
             if t is None:
                 return None
             if e.kind == "signed":
@@ -724,6 +791,22 @@ class _Check:
                 return SvT(e.t.w, t.signed, t.bit)
             self.err(where, "bad cast")
             return None
+        if isinstance(e, SSvaFn):
+            if e.fn not in self.SVA_FNS:
+                self.err(where, "unknown sva fn %s" % e.fn)
+                return None
+            if e.fn != "$isunknown" and not sva_ok:
+                self.err(where, "%s outside concurrent assertion" % e.fn)
+            t = self.expr(where, e.a, env, gvars, False)
+            if t is None:
+                return None
+            if e.fn == "$past":
+                if not isinstance(e.ticks, int) or e.ticks < 0:
+                    self.err(where, "bad $past ticks %r" % (e.ticks,))
+                return t
+            if e.ticks != 0:
+                self.err(where, "ticks only valid for $past")
+            return SvT(1, False, True)
         self.err(where, "unknown expression %r" % (e,))
         return None
 
@@ -750,6 +833,15 @@ class _Check:
                 self.expr(where, s.value, env, ())
                 if s.nba and not nba_ok:
                     self.err(where, "non-blocking assignment here")
+            elif isinstance(s, SDisplay):
+                if s.kind not in ("display", "error", "warning"):
+                    self.err(where, "bad display kind %r" % (s.kind,))
+                for a in s.args:
+                    self.expr(where, a, env, ())
+            elif isinstance(s, SImmAssert):
+                self.expr(where, s.cond, env, ())
+                self.stmts(where, s.pass_body or [], env, mem_ok, nba_ok)
+                self.stmts(where, s.fail_body or [], env, mem_ok, nba_ok)
             elif isinstance(s, SIf):
                 self.expr(where, s.cond, env, ())
                 self.stmts(where, s.then, env, mem_ok, nba_ok)
@@ -980,6 +1072,42 @@ class _Check:
         elif isinstance(it, SMonitor):
             if it.signal not in env or isinstance(env[it.signal], SvMem):
                 self.err(where, "monitor of unknown %s" % it.signal)
+        elif isinstance(it, SAssertProp):
+            if it.kind not in ("assert", "assume", "cover"):
+                self.err(where, "bad assertion kind %r" % (it.kind,))
+            if it.edge not in ("pos", "neg"):
+                self.err(where, "bad edge")
+            cs = sig.get(it.clock)
+            if cs is None or cs.kind not in ("clk", "gen"):
+                self.err(where, "%s: clock %s is not a clock" %
+                         (it.label, it.clock))
+            if it.op not in self.SVA_OPS:
+                self.err(where, "%s: bad property op %r" % (it.label, it.op))
+            if it.disable is not None:
+                self.expr(where, it.disable, env, (), False)
+            if it.op:
+                if it.ante is None:
+                    self.err(where, "%s: missing antecedent" % it.label)
+                else:
+                    self.expr(where, it.ante, env, (), True)
+            if it.op == "##1|->":
+                if it.mid is None:
+                    self.err(where, "%s: missing mid expression" % it.label)
+                else:
+                    self.expr(where, it.mid, env, (), True)
+            self.expr(where, it.conseq, env, (), True)
+            self.stmts(where, it.pass_body or [], env, False, False)
+            self.stmts(where, it.fail_body or [], env, False, False)
+            r, w = item_rw(it)
+            if w:
+                self.err(where, "%s: concurrent assertion writes state" %
+                         it.label)
+            if self.domain(it, sig) == "dv":
+                for n in r:
+                    s = sig.get(n)
+                    if s is not None and "c2p" in s.times:
+                        self.err(where, "%s (derived clock) reads %s, which "
+                                 "changes at the clk2 edge" % (it.label, n))
         else:
             self.err(where, "unknown item %r" % (it,))
 

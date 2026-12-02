@@ -322,7 +322,7 @@ def _walk(x, path):
             yield from _walk(v, path + (k,))
 
 
-STMT_FIELDS = ("body", "then", "els", "default")
+STMT_FIELDS = ("body", "then", "els", "default", "pass_body", "fail_body")
 
 
 def _stmt_list_paths(case):
@@ -350,7 +350,7 @@ def _expr_paths(case):
 
 _EXPR_KINDS = {"sv_bsel", "sv_psel", "sv_ipsel", "sv_fsel", "sv_msel",
                "sv_cat", "sv_rep", "sv_un", "sv_bin", "sv_cond",
-               "sv_cast"}
+               "sv_cast", "sv_svafn"}
 
 
 def _in_index(path):

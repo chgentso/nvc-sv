@@ -96,6 +96,7 @@ def time_fs(num, unit):
 
 
 PROC_LINE = re.compile(r'^\s+Process :')
+_DIAG_LINE = re.compile(r'^\s*\d+\s*\|')
 
 
 def parse_nvc(text, drop_process=False):
@@ -109,7 +110,8 @@ def parse_nvc(text, drop_process=False):
                 items.append(_mk(cur))
             cur = [m.group(1).lower(), m.group(2) + m.group(3),
                    int(m.group(4) or 0), [m.group(5)]]
-        elif cur is not None and line[:1] in (" ", "\t"):
+        elif cur is not None and (line[:1] in (" ", "\t") or
+                                  _DIAG_LINE.match(line)):
             # a fused process is named differently in the trace
             if not (drop_process and PROC_LINE.match(line)):
                 cur[3].append(line.rstrip())
@@ -525,7 +527,7 @@ def svsim_engine_difference(res):
     if m:
         return Difference("L0", "svsim-fallback", res.config, "", "",
                           mask(m.group(1)), res.text.strip()[:200])
-    if res.outcome == "ok" and res.engine != "svsim":
+    if res.outcome in ("ok", "failure") and res.engine != "svsim":
         why = ",".join(sorted(set(res.svsim_fallbacks))) or "no engine line"
         return Difference("L0", "svsim-not-used", res.config, "", "",
                           mask(why), "no body ran svsim: " + why)
@@ -1001,11 +1003,15 @@ def reports_glitch_explained(ra, rb, la, lb):
 def _report_steps(res, no_probe=False):
     """Multiset of (time, severity, message) of the reports of a run and
     of its other plain lines, without FZ lines (and with no_probe without
-    the probe's P lines), delta cycles and order."""
+    the probe's P lines), delta cycles and order.  Timed FZ R report lines
+    are keyed by (time_ns, 'display', msg)."""
     c = Counter()
     for it in parse_nvc(res.text, drop_process=True):
         if isinstance(it, Rec):
             c[(it.time, it.sev, it.msg)] += 1
+        elif FZ_REP.match(it):
+            m = FZ_REP.match(it)
+            c[(m.group(1) + "ns", "display", m.group(2))] += 1
         elif not it.startswith("FZ ") and \
                 not (no_probe and it.startswith("P ")):
             c[("", "", it)] += 1
@@ -1058,12 +1064,15 @@ def probe_glitch_only(ta, tb):
 
 
 FZ_MON = re.compile(r"^FZ M (\d+) ")
+FZ_REP = re.compile(r"^FZ R (\d+) (.*)$")
 
 
 def _sv_steps(text, ieee):
     """Items of an SV run split by time step: {time_fs: Counter of report
     records (severity, message)}, the monitor lines and the other lines in
-    order (sampler, final and end lines, which carry no time)."""
+    order (sampler, final and end lines, which carry no time).  Timed
+    $display report lines ('FZ R <ns> <msg>') join the per-step multiset
+    under severity 'display'."""
     recs, untimed = {}, []
     for it in parse_nvc(text, drop_process=True):
         if isinstance(it, Rec):
@@ -1071,8 +1080,13 @@ def _sv_steps(text, ieee):
                 continue
             t = time_fs(*re.match(r'([\d.]+)([a-z]+)', it.time).groups())
             recs.setdefault(t, Counter())[(it.sev, it.msg)] += 1
-        elif not ieee and not FZ_MON.match(it):
-            untimed.append(it)
+        elif not ieee:
+            m = FZ_REP.match(it)
+            if m:
+                t = int(m.group(1)) * UNIT_FS["ns"]
+                recs.setdefault(t, Counter())[("display", m.group(2))] += 1
+            elif not FZ_MON.match(it):
+                untimed.append(it)
     return recs, untimed
 
 

@@ -40,10 +40,11 @@ from . import svir
 from .svir import (SvT, SvField, SvStruct, SvMem, SRef, SConst, SGVar, SBsel,
                    SIdx,
                    SPsel, SIpsel, SFsel, SMsel, SCat, SRep, SUn, SBin, SCond,
-                   SCast, SAsg, SIf, SItem, SCase, SLocal, SSignal, SPort,
+                   SCast, SSvaFn, SAsg, SDisplay, SImmAssert, SIf, SItem,
+                   SCase, SLocal, SSignal, SPort,
                    SAssign, SComb, SReset, SFF, SPMap, SInst, SGenFor,
-                   SLParam, SGenIf, SMonitor, SModule, SDesign, SClock,
-                   STbReset, SInput, STb, SvCase, bin_type, as_vec)
+                   SLParam, SGenIf, SMonitor, SAssertProp, SModule, SDesign,
+                   SClock, STbReset, SInput, STb, SvCase, bin_type, as_vec)
 from .ir import Observe
 from .prng import Rng
 
@@ -130,8 +131,11 @@ class _Mod:
 
 
 class SvGen:
-    def __init__(self, seed, profile=None, observers=None, obs_weights=None):
+    def __init__(self, seed, profile=None, observers=None, obs_weights=None,
+                 sva=False, tier="S1"):
         self.seed = seed
+        self.tier = tier
+        self.sva = bool(sva)
         self.rng = Rng(seed)
         top = self.rng.fork("profile")
         self.profile = profile or top.weighted(PROFILE_WEIGHTS)
@@ -174,6 +178,8 @@ class SvGen:
                              ", ".join(OBSERVERS))
         # whole-design stress and reduced visibility have their own streams
         self.wrng = self.rng.fork("wdo") if self.p.get("wdo") else None
+        self.srng = self.rng.fork("sva") if self.sva else None
+        self.sva_quiet = bool(self.srng and self.srng.chance(15))
         self.deadmode = False
         # > 0 while a module that is instantiated several times (and what
         # it instantiates) is generated: a monitor prints "module.signal",
@@ -1065,11 +1071,407 @@ class SvGen:
                      if s.kind in ("reg", "comb", "star", "inst")]
             for n in rng.sample(cands, min(len(cands), rng.range(1, 6))):
                 m.items.append(SMonitor(m.fresh("mon"), n))
+        if self.srng is not None:
+            self.add_assertions(m)
         mod = SModule(name, m.ports, m.typedefs, m.lparams,
                       [m.signals[n] for n in [x.name for x in m.ports]] +
                       [m.signals[n] for n in m.order], m.items, m.params)
         self.modules.append(mod)
         return mod, m
+
+    # --------------------------------------- assertions and report procs
+
+    def _sva_pick_sig(self, pl):
+        """Pick a signal (name, type) from pl using self.srng, preferring
+        plain vectors."""
+        r = self.srng
+        vecs = [(n, t) for n, t in pl if isinstance(t, SvT)]
+        return r.choice(vecs if vecs and r.chance(85) else pl)
+
+    def _sva_slice(self, n, t, max_w=4):
+        """A 1..max_w bit expression from signal (n, t)."""
+        r = self.srng
+        vt = as_vec(t)
+        ref = self.ref(n, t)
+        if vt.w == 1:
+            return ref
+        if max_w == 1:
+            if r.chance(55):
+                return SBsel(SvT(1, False, vt.bit), ref,
+                             idxc(r.range(0, vt.w - 1)))
+            op = r.choice(["|", "&", "^"])
+            return SUn(SvT(1, False, vt.bit), op, ref)
+        if vt.w <= max_w and r.chance(60):
+            return ref
+        w = r.range(1, min(max_w, vt.w))
+        if w == 1:
+            return SBsel(SvT(1, False, vt.bit), ref,
+                         idxc(r.range(0, vt.w - 1)))
+        lo = r.range(0, vt.w - w)
+        return SPsel(SvT(w, False, vt.bit), ref, lo + w - 1, lo)
+
+    def _sva_const_bits(self, t):
+        r = self.srng
+        k = r.below(6)
+        if k == 0:
+            v = "0" * t.w
+        elif k == 1:
+            v = "1" * t.w
+        else:
+            v = r.bits(t.w)
+        return SConst(SvT(t.w, False, t.bit), v)
+
+    def _sva_atom(self, pl, allow_svafn=False):
+        """A single boolean-ish predicate over pl (no memories)."""
+        r = self.srng
+        opts = [("bit", 35), ("cmp_const", 25), ("cmp_sig", 20),
+                ("known", 15)]
+        if allow_svafn:
+            opts += [("edge", 25), ("past", 20)]
+        k = r.weighted(opts)
+        n, t = self._sva_pick_sig(pl)
+        if k == "known":
+            self.features.add("sva-isunknown")
+            e = SSvaFn(SvT(1, False, True), "$isunknown", self.ref(n, t))
+            return SUn(SvT(1, False, True), "!", e) if r.chance(80) else e
+        if k == "edge":
+            fn = r.choice(["$rose", "$fell", "$stable", "$changed"])
+            self.features.add("sva-prop-" + fn[1:])
+            arg = self._sva_slice(n, t, 1 if fn in ("$rose", "$fell") else 4)
+            e = SSvaFn(SvT(1, False, True), fn, arg)
+            return SUn(SvT(1, False, True), "!", e) if r.chance(25) else e
+        if k == "past":
+            ticks = 2 if r.chance(30) else 0
+            self.features.add("sva-prop-past")
+            arg = self._sva_slice(n, t, 4)
+            pe = SSvaFn(arg.t, "$past", arg, ticks)
+            if arg.t.w == 1 and r.chance(50):
+                return SUn(SvT(1, False, pe.t.bit), "!", pe) \
+                    if r.chance(30) else pe
+            if r.chance(55):
+                n2, t2 = self._sva_pick_sig(pl)
+                rhs = self._sva_slice(n2, t2, arg.t.w)
+                op = r.choice(["==", "!="])
+                return SBin(bin_type(op, pe.t, rhs.t), op, pe, rhs)
+            c = self._sva_const_bits(pe.t)
+            op = r.choice(["==", "!="])
+            return SBin(bin_type(op, pe.t, c.t), op, pe, c)
+        if k == "bit":
+            e = self._sva_slice(n, t, 1)
+            return SUn(SvT(1, False, e.t.bit), "!", e) if r.chance(40) else e
+        if k == "cmp_const":
+            a = self._sva_slice(n, t, 4)
+            c = self._sva_const_bits(a.t)
+            op = r.choice(["==", "!=", "===", "!=="])
+            return SBin(bin_type(op, a.t, c.t), op, a, c)
+        # cmp_sig
+        a = self._sva_slice(n, t, 4)
+        n2, t2 = self._sva_pick_sig(pl)
+        b = self._sva_slice(n2, t2, a.t.w)
+        op = r.choice(["==", "!=", "<", ">="])
+        return SBin(bin_type(op, a.t, b.t), op, a, b)
+
+    def _sva_cond(self, pl, mode="freq", allow_svafn=False):
+        """Condition tuned for frequency: 'freq' (often true), 'rare'
+        (seldom true), or 'mostly_true' (for assertions that fail
+        occasionally)."""
+        r = self.srng
+        if mode == "rare":
+            if r.chance(55):
+                a = self._sva_atom(pl, allow_svafn)
+                b = self._sva_atom(pl, allow_svafn)
+                c = SBin(bin_type("&&", a.t, b.t), "&&", a, b)
+                if r.chance(40):
+                    d = self._sva_atom(pl, allow_svafn)
+                    c = SBin(bin_type("&&", c.t, d.t), "&&", c, d)
+                return c
+            n, t = self._sva_pick_sig(pl)
+            a = self._sva_slice(n, t, 4)
+            if a.t.w < 2:
+                b = self._sva_atom(pl, allow_svafn)
+                return SBin(bin_type("&&", a.t, b.t), "&&", a, b)
+            c = self._sva_const_bits(a.t)
+            return SBin(bin_type("==", a.t, c.t), "==", a, c)
+        if mode == "mostly_true":
+            if self.sva_quiet and r.chance(80):
+                # tautology (always holds, exercises quiet/fast-exit path)
+                n, t = self._sva_pick_sig(pl)
+                a = self._sva_slice(n, t, 4)
+                return SBin(bin_type("===", a.t, a.t), "===", a, a)
+            if r.chance(50):
+                # fail only when conjunction holds -> occasional failure
+                bad = self._sva_cond(pl, "rare", allow_svafn)
+                return SUn(SvT(1, False, bad.t.bit), "!", bad)
+            a = self._sva_atom(pl, allow_svafn)
+            if r.chance(60):
+                b = self._sva_atom(pl, allow_svafn)
+                return SBin(bin_type("||", a.t, b.t), "||", a, b)
+            return a
+        # freq
+        a = self._sva_atom(pl, allow_svafn)
+        if r.chance(40):
+            b = self._sva_atom(pl, allow_svafn)
+            op = r.choice(["||", "&&"])
+            return SBin(bin_type(op, a.t, b.t), op, a, b)
+        return a
+
+    def _sva_rst_not_active(self, m):
+        if m.reset is None:
+            return None
+        rn, lvl = m.reset
+        ref = SRef(SvT(1, False, False, True), rn)
+        return SUn(SvT(1, False, False), "!", ref) if lvl == "1" else ref
+
+    def _sva_disable(self, m, pl):
+        r = self.srng
+        if m.reset is not None:
+            rn, lvl = m.reset
+            ref = SRef(SvT(1, False, False, True), rn)
+            if r.chance(50):
+                # OpenTitan style: rst !== 1'b0 (active-high) or !== 1'b1
+                c = SConst(SvT(1), "0" if lvl == "1" else "1")
+                return SBin(bin_type("!==", ref.t, c.t), "!==", ref, c)
+            return ref if lvl == "1" else SUn(SvT(1, False, False), "!", ref)
+        if pl and r.chance(35):
+            n, t = self._sva_pick_sig(pl)
+            return self._sva_slice(n, t, 1)
+        return None
+
+    def _sva_pick_clock(self, m):
+        r = self.srng
+        clock = "clk" if r.chance(75) else r.choice(m.clocks)
+        pl = self.pool(m, nodv=(clock == "cdiv"))
+        if not pl:
+            clock = "clk"
+            pl = self.pool(m)
+        edge = "neg" if clock in ("clk", "clk2") and r.chance(25) else "pos"
+        return clock, edge, pl
+
+    def _sva_disp(self, m, pl, tag, kind=None):
+        r = self.srng
+        if kind is None:
+            kind = r.weighted([("display", 55), ("error", 35),
+                               ("warning", 10)])
+        args = []
+        if pl and r.chance(60):
+            n, t = self._sva_pick_sig(pl)
+            args.append(self._sva_slice(n, t, 8))
+        return SDisplay(kind, tag, args)
+
+    def _add_report_proc(self, m):
+        """Clocked report process with no state assignments (R-cone target):
+        frequent hits, rare hits, constant-false guards, $display/$error."""
+        r = self.srng
+        clock, edge, pl = self._sva_pick_clock(m)
+        if not pl:
+            return
+        label = m.fresh("rp")
+        body = []
+        # optional constant-false guard (dead report elimination target)
+        if r.chance(60):
+            if r.chance(50):
+                lp = SLParam(m.fresh("lpv"), 0)
+                m.lparams.append(lp)
+                lref = SRef(SvT(32, True, True), lp.name)
+                z = SConst(SvT(32, True, True), "0" * 32)
+                cfalse = SBin(bin_type("!=", lref.t, z.t), "!=", lref, z)
+            else:
+                cfalse = SConst(SvT(1, False, True), "0")
+            body.append(SIf(cfalse, [self._sva_disp(m, pl, label + "_dead",
+                                                    "display")], None))
+            self.features.add("sva-const-false")
+        # 1-2 guarded report statements (mix of rare, frequent, case)
+        for j in range(r.range(1, 2)):
+            tag = "%s_%d" % (label, j)
+            shape = r.weighted([("rare", 40), ("freq", 40), ("case", 20)])
+            if shape == "case":
+                n, t = self._sva_pick_sig(pl)
+                sel = self._sva_slice(n, t, 2)
+                w = sel.t.w
+                labs_used = set()
+                items = []
+                for k in range(r.range(1, min(2, 1 << w))):
+                    lb = r.bits(w)
+                    if lb not in labs_used:
+                        labs_used.add(lb)
+                        items.append(SItem([lb], [self._sva_disp(
+                            m, pl, "%s_c%d" % (tag, k))]))
+                if items:
+                    body.append(SCase("case", "", sel, items, None))
+                    self.features.add("sva-report-case")
+            else:
+                cond = self._sva_cond(pl, "rare" if self.sva_quiet else shape,
+                                      False)
+                kind = "display" if self.sva_quiet else r.weighted(
+                    [("display", 55), ("error", 35), ("warning", 10)])
+                disp = self._sva_disp(m, pl, tag, kind)
+                body.append(SIf(cond, [disp], None))
+                self.features.add("sva-report-" + shape)
+                self.features.add("sva-report-" + kind)
+        rst_ok = self._sva_rst_not_active(m)
+        if rst_ok is not None and r.chance(65):
+            body = [SIf(rst_ok, body, None)]
+        plain = r.chance(30)
+        m.items.append(SFF(label, clock, edge, None, [], body, plain))
+        self.features.add("sva-report")
+
+    def _add_imm_assert_ff(self, m):
+        """Clocked simple immediate assertion (BlackParrot style R-cone)."""
+        r = self.srng
+        clock, edge, pl = self._sva_pick_clock(m)
+        if not pl:
+            return
+        label = m.fresh("ia")
+        cond = self._sva_cond(pl, "mostly_true", False)
+        if r.chance(15):
+            fail_body = None        # default assertion violation message
+        else:
+            kind = r.weighted([("error", 75), ("warning", 15),
+                               ("display", 10)])
+            fail_body = [self._sva_disp(m, pl, label + "_fail", kind)]
+        stmt = SImmAssert(cond, None, fail_body)
+        rst_ok = self._sva_rst_not_active(m)
+        body = [SIf(rst_ok, [stmt], None)] if (rst_ok is not None
+                                               and r.chance(75)) else [stmt]
+        plain = r.chance(25)
+        m.items.append(SFF(label, clock, edge, None, [], body, plain))
+        self.features.add("sva-imm-ff")
+
+    def _add_imm_assert_comb(self, m):
+        """Combinational simple immediate assertion (always_comb).
+        Reads a single register (or input) so updates are atomic and free of
+        reconvergent combinational glitches across engines."""
+        r = self.srng
+        cands = [(n, s) for n, s in m.signals.items()
+                 if s.kind == "reg" and isinstance(s.t, SvT)
+                 and n not in m.dead]
+        if not cands:
+            cands = [(n, s) for n, s in m.signals.items()
+                     if s.kind == "in" and isinstance(s.t, SvT)
+                     and n != "rst" and n not in m.dead]
+        if not cands:
+            return
+        n, s = r.choice(cands)
+        pl = [(n, s.t)]
+        label = m.fresh("ic")
+        cond = self._sva_cond(pl, "mostly_true", False)
+        if r.chance(15):
+            fail_body = None
+        else:
+            fail_body = [self._sva_disp(m, pl, label + "_fail",
+                                        "error" if r.chance(85)
+                                        else "warning")]
+        stmt = SImmAssert(cond, None, fail_body)
+        # Only guard with rst when the signal does not also change at 'off'
+        # (async reset), so rst and signal never race in the same time step
+        rst_ok = self._sva_rst_not_active(m)
+        if rst_ok is not None and "off" not in s.times and r.chance(60):
+            body = [SIf(rst_ok, [stmt], None)]
+        else:
+            body = [stmt]
+        m.items.append(SComb(label, False, [], body))
+        self.features.add("sva-imm-comb")
+
+    def _add_concurrent_assert(self, m):
+        """Module-level concurrent assertion (C-cone target): boolean
+        invariants, |->, |=>, $past, $rose/$fell/$stable/$changed,
+        disable iff, and occasional ##1 sequences."""
+        r = self.srng
+        clock, edge, pl = self._sva_pick_clock(m)
+        if not pl:
+            return
+        label = m.fresh("ap")
+        dis = self._sva_disable(m, pl) if r.chance(80) else None
+        if dis is not None:
+            self.features.add("sva-disable")
+        shape = r.weighted([
+            ("inv", 22),
+            ("ov", 26),
+            ("nov", 24),
+            ("svafn", 18),
+            ("seq", 10),
+        ])
+        ante = mid = None
+        if shape == "inv":
+            op = ""
+            conseq = self._sva_cond(pl, "mostly_true", allow_svafn=True)
+            self.features.add("sva-prop-inv")
+        elif shape == "ov":
+            op = "|->"
+            ante = self._sva_cond(pl, "rare" if r.chance(40) else "freq",
+                                  allow_svafn=True)
+            conseq = self._sva_cond(pl, "mostly_true", allow_svafn=True)
+            self.features.add("sva-prop-ov")
+        elif shape == "nov":
+            op = "|=>"
+            ante = self._sva_cond(pl, "rare" if r.chance(40) else "freq",
+                                  allow_svafn=True)
+            conseq = self._sva_cond(pl, "mostly_true", allow_svafn=True)
+            self.features.add("sva-prop-nov")
+        elif shape == "svafn":
+            op = r.choice(["|->", "|=>", ""])
+            fn = r.choice(["$past", "$rose", "$fell", "$stable", "$changed"])
+            n, t = self._sva_pick_sig(pl)
+            if fn == "$past":
+                ticks = 2 if r.chance(30) else 0
+                arg = self._sva_slice(n, t, 4)
+                pe = SSvaFn(arg.t, "$past", arg, ticks)
+                n2, t2 = self._sva_pick_sig(pl)
+                rhs = self._sva_slice(n2, t2, arg.t.w)
+                op_c = r.choice(["==", "!="])
+                fn_expr = SBin(bin_type(op_c, pe.t, rhs.t), op_c, pe, rhs)
+                self.features.add("sva-prop-past")
+            else:
+                arg = self._sva_slice(
+                    n, t, 1 if fn in ("$rose", "$fell") else 4)
+                fn_expr = SSvaFn(SvT(1, False, True), fn, arg)
+                self.features.add("sva-prop-" + fn[1:])
+            if op == "":
+                conseq = SUn(SvT(1, False, fn_expr.t.bit), "!", fn_expr) \
+                    if r.chance(50) else fn_expr
+                self.features.add("sva-prop-inv")
+            else:
+                if r.chance(50):
+                    ante = fn_expr
+                    conseq = self._sva_cond(pl, "mostly_true",
+                                            allow_svafn=True)
+                else:
+                    ante = self._sva_cond(pl, "freq", allow_svafn=False)
+                    conseq = fn_expr
+                self.features.add("sva-prop-ov" if op == "|->"
+                                  else "sva-prop-nov")
+        else:
+            op = r.choice(["##1|->", "|->##1"])
+            ante = self._sva_cond(pl, "freq", allow_svafn=False)
+            if op == "##1|->":
+                mid = self._sva_cond(pl, "freq", allow_svafn=False)
+            conseq = self._sva_cond(pl, "mostly_true", allow_svafn=False)
+            self.features.add("sva-prop-seq")
+        if r.chance(15):
+            fail_body = None
+        else:
+            args = []
+            if r.chance(25):
+                n, t = self._sva_pick_sig(pl)
+                args.append(self._sva_slice(n, t, 8))
+            fail_body = [SDisplay("error", label + "_fail", args)]
+        m.items.append(SAssertProp(label, clock, edge, dis, op, ante, conseq,
+                                   mid, None, fail_body, "assert"))
+        self.features.add("sva-prop")
+
+    def add_assertions(self, m):
+        """Append clocked report processes, immediate assertions (FF and comb)
+        and concurrent assertions to module m (driven by self.srng)."""
+        r = self.srng
+        for _ in range(r.range(1, 2)):
+            self._add_report_proc(m)
+        for _ in range(r.range(1, 2)):
+            self._add_imm_assert_ff(m)
+        if r.chance(80):
+            self._add_imm_assert_comb(m)
+        for _ in range(r.range(2, 4)):
+            self._add_concurrent_assert(m)
+        self.features.add("sva")
 
     def top_clocks(self, m):
         """Gated and divided clocks of the top module (from clk2)."""
@@ -1262,9 +1664,11 @@ class SvGen:
         feats = sorted(self.features | {"obs:" + self.observers} |
                        ({"clean"} if self.clean else set()))
         return SvCase(1,
-                      self.seed, "S1", self.profile, feats, self.clean,
+                      self.seed, self.tier, self.profile, feats, self.clean,
                       SDesign("m0", self.modules), tb)
 
 
-def generate(seed, profile=None, observers=None, obs_weights=None):
-    return SvGen(seed, profile, observers, obs_weights).generate()
+def generate(seed, profile=None, observers=None, obs_weights=None, sva=False,
+             tier="S1"):
+    return SvGen(seed, profile, observers, obs_weights, sva=sva,
+                 tier=tier).generate()

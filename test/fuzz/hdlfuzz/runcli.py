@@ -52,7 +52,7 @@ def find_cases(paths):
     return out
 
 
-def generate_case(seed, tier, dest):
+def generate_case(seed, tier, dest, sva=False):
     """Write the case of a seed with the generator lane's modules (gen,
     casefile) and return its directory."""
     try:
@@ -60,7 +60,7 @@ def generate_case(seed, tier, dest):
     except ImportError:
         raise SystemExit("seed mode needs the generator modules (gen, "
                          "casefile); use --cases")
-    casefile.write_case(gen.generate(seed, tier), dest)
+    casefile.write_case(gen.generate(seed, tier, sva=sva), dest)
     return dest
 
 
@@ -173,6 +173,8 @@ def cmd_campaign(args):
             a += ["--configs", args.configs]
         if args.report_stable:
             a.append("--report-stable")
+        if args.sva:
+            a.append("--sva")
         for x in args.nvc_run_arg or ():
             a.append("--nvc-run-arg=" + x)
         a += (["--cases"] + args.cases) if args.cases else \
@@ -209,7 +211,8 @@ def cmd_worker(args):
         def gen():
             for s in seeds:
                 d = generate_case(s, args.tier,
-                                  os.path.join(wdir, "gen", "s%d" % s))
+                                  os.path.join(wdir, "gen", "s%d" % s),
+                                  sva=args.sva)
                 try:
                     yield s, caseio.load_case(d)
                 finally:
@@ -290,6 +293,9 @@ def register(sub):
         add_common(p)
         p.add_argument("--out", required=True)
         p.add_argument("--tier", default="V1")
+        p.add_argument("--sva", "--assertions", dest="sva",
+                       action="store_true",
+                       help="add clocked report processes and SVA assertions")
         g = p.add_mutually_exclusive_group(required=True)
         g.add_argument("--cases", nargs="+")
         g.add_argument("--seeds")

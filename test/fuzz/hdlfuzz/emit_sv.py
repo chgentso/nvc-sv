@@ -21,8 +21,9 @@ operator is parenthesised, so the text has no precedence question."""
 from .svir import (SvT, SvStruct, SvMem, SRef, SConst, SGVar, SIdx, SBsel,
                    SPsel,
                    SIpsel, SFsel, SMsel, SCat, SRep, SUn, SBin, SCond, SCast,
-                   SAsg, SIf, SCase, SAssign, SComb, SFF, SInst, SGenFor,
-                   SGenIf, SMonitor, TB_NAME, FIRST_NS, width)
+                   SSvaFn, SAsg, SDisplay, SImmAssert, SIf, SCase, SAssign,
+                   SComb, SFF, SInst, SGenFor, SGenIf, SMonitor, SAssertProp,
+                   TB_NAME, FIRST_NS, width)
 
 TIMESCALE = "`timescale 1ns/1ns\n"
 
@@ -88,7 +89,29 @@ def expr(e):
         if e.kind == "size":
             return "%d'(%s)" % (e.t.w, expr(e.a))
         return "%s'(%s)" % (e.kind, expr(e.a))
+    if isinstance(e, SSvaFn):
+        if e.fn == "$past" and e.ticks > 0:
+            return "$past(%s, %d)" % (expr(e.a), e.ticks)
+        return "%s(%s)" % (e.fn, expr(e.a))
     raise NotImplementedError(repr(e))
+
+
+def _display_stmt(s, p):
+    if s.kind == "display":
+        if s.args:
+            fmt = "FZ R %%0d %%m %s %s" % (
+                s.tag, " ".join("%b" for _ in s.args))
+            args = ", ".join(["$time"] + [expr(a) for a in s.args])
+        else:
+            fmt = "FZ R %%0d %%m %s" % s.tag
+            args = "$time"
+        return '%s$display("%s", %s);' % (p, fmt, args)
+    task = "$" + s.kind
+    if s.args:
+        fmt = "%%m %s %s" % (s.tag, " ".join("%b" for _ in s.args))
+        args = ", ".join(expr(a) for a in s.args)
+        return '%s%s("%s", %s);' % (p, task, fmt, args)
+    return '%s%s("%%m %s");' % (p, task, s.tag)
 
 
 def stmts(ss, ind):
@@ -99,6 +122,26 @@ def stmts(ss, ind):
             out.append("%s%s %s %s;" % (p, expr(s.target),
                                         "<=" if s.nba else "=",
                                         expr(s.value)))
+        elif isinstance(s, SDisplay):
+            out.append(_display_stmt(s, p))
+        elif isinstance(s, SImmAssert):
+            hdr = "%sassert (%s)" % (p, expr(s.cond))
+            if not s.pass_body and not s.fail_body:
+                out.append(hdr + ";")
+            elif not s.pass_body:
+                out.append(hdr + " else begin")
+                out += stmts(s.fail_body, ind + 2)
+                out.append("%send" % p)
+            elif not s.fail_body:
+                out.append(hdr + " begin")
+                out += stmts(s.pass_body, ind + 2)
+                out.append("%send" % p)
+            else:
+                out.append(hdr + " begin")
+                out += stmts(s.pass_body, ind + 2)
+                out.append("%send else begin" % p)
+                out += stmts(s.fail_body, ind + 2)
+                out.append("%send" % p)
         elif isinstance(s, SIf):
             out.append("%sif (%s) begin" % (p, expr(s.cond)))
             out += stmts(s.then, ind + 2)
@@ -188,6 +231,33 @@ def item(m, it, ind=2):
     if isinstance(it, SMonitor):
         return ['%salways @(%s) $display("FZ M %%0d %s.%s %%b", $time, %s);'
                 % (p, it.signal, m.name, it.signal, it.signal)]
+    if isinstance(it, SAssertProp):
+        if it.op == "":
+            prop = expr(it.conseq)
+        elif it.op in ("|->", "|=>"):
+            prop = "(%s) %s (%s)" % (expr(it.ante), it.op, expr(it.conseq))
+        elif it.op == "##1|->":
+            prop = "((%s) ##1 (%s)) |-> (%s)" % (
+                expr(it.ante), expr(it.mid), expr(it.conseq))
+        elif it.op == "|->##1":
+            prop = "(%s) |-> ##1 (%s)" % (expr(it.ante), expr(it.conseq))
+        else:
+            raise NotImplementedError(it.op)
+        dis = (" disable iff (%s)" % expr(it.disable)
+               if it.disable is not None else "")
+        hdr = "%s%s: %s property (@(%s %s)%s %s)" % (
+            p, it.label, it.kind, edge(it.edge), it.clock, dis, prop)
+        if not it.pass_body and not it.fail_body:
+            return [hdr + ";"]
+        if not it.pass_body:
+            return [hdr + " else begin"] + stmts(it.fail_body, ind + 2) + [
+                "%send" % p]
+        if not it.fail_body:
+            return [hdr + " begin"] + stmts(it.pass_body, ind + 2) + [
+                "%send" % p]
+        return ([hdr + " begin"] + stmts(it.pass_body, ind + 2) +
+                ["%send else begin" % p] + stmts(it.fail_body, ind + 2) +
+                ["%send" % p])
     raise NotImplementedError(repr(it))
 
 

@@ -588,6 +588,98 @@ class TestRunSv(unittest.TestCase):
         self.assertEqual((st["islands"], st["fused_procs"],
                           st["total_procs"]), (3, 14, 24))
 
+    def test_islands_config(self):
+        self.assertIn("islands", run.CONFIGS)
+        self.assertIn("--sv-engine=islands", run.CONFIGS["islands"].elab_args)
+
+
+class TestSvaMultisetCompare(unittest.TestCase):
+    """Per-step multiset comparison of FZ R $display reports and SVA
+    assertion errors: ignores delta suffix and same-step order, requires
+    exact time, text and multiplicity."""
+
+    BASE = (
+        "FZ R 15 fz_tb.dut.rp0 rp0_0 1010\n"
+        "** Error: 15ns+1: fz_tb.dut.ia0 ia0_fail\n"
+        "   Always procedure 'always#10#2' at dut.sv:10\n"
+        "** Error: 15ns+3: Assertion violation.\n"
+        "    > dut.sv:105\n"
+        "    |\n"
+        "105 |   ap0: assert property (@(posedge clk) a);\n"
+        "    |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n"
+        "FZ R 15 fz_tb.dut.rp1 rp1_0\n"
+        "FZ S 0 o0=0001\n"
+        "FZ F o0 0001\n"
+        "FZ END\n"
+        "** Note: 29ns+0: $finish called\n"
+    )
+
+    def test_same_step_order_and_delta_match(self):
+        # Swap order of FZ R and Error lines at 15ns and shift delta +3 -> +1
+        reordered = (
+            "FZ R 15 fz_tb.dut.rp1 rp1_0\n"
+            "** Error: 15ns+1: Assertion violation.\n"
+            "    > dut.sv:105\n"
+            "    |\n"
+            "105 |   ap0: assert property (@(posedge clk) a);\n"
+            "    |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n"
+            "FZ R 15 fz_tb.dut.rp0 rp0_0 1010\n"
+            "** Error: 15ns+2: fz_tb.dut.ia0 ia0_fail\n"
+            "   Always procedure 'always#10#2' at dut.sv:10\n"
+            "FZ S 0 o0=0001\n"
+            "FZ F o0 0001\n"
+            "FZ END\n"
+            "** Note: 29ns+0: $finish called\n"
+        )
+        self.assertIsNone(compare.compare_reports_sv(
+            rr("islands", reordered, "failure"),
+            rr("ref", self.BASE, "failure")))
+        v = compare.compare_case({
+            "ref": rr("ref", self.BASE, "failure"),
+            "islands": rr("islands", reordered, "failure"),
+        }, meta={"lang": "sv"})
+        self.assertTrue(all("within-time" in s for s in v.signatures(True)),
+                        v.signatures(True))
+
+    def test_missing_display_report_is_class_a(self):
+        dropped = self.BASE.replace("FZ R 15 fz_tb.dut.rp1 rp1_0\n", "")
+        d = compare.compare_reports_sv(
+            rr("islands", dropped, "failure"),
+            rr("ref", self.BASE, "failure"))
+        self.assertIsNotNone(d)
+        self.assertEqual(d.kind, "missing-record")
+        self.assertIn("15000000fs", d.detail)
+
+    def test_time_shifted_display_report_is_class_a(self):
+        shifted = self.BASE.replace("FZ R 15 fz_tb.dut.rp1 rp1_0",
+                                    "FZ R 25 fz_tb.dut.rp1 rp1_0")
+        d = compare.compare_reports_sv(
+            rr("islands", shifted, "failure"),
+            rr("ref", self.BASE, "failure"))
+        self.assertIsNotNone(d)
+        self.assertEqual(d.kind, "time-shift")
+
+    def test_duplicate_error_in_same_step_is_class_a(self):
+        dup = self.BASE.replace(
+            "** Error: 15ns+1: fz_tb.dut.ia0 ia0_fail\n"
+            "   Always procedure 'always#10#2' at dut.sv:10\n",
+            ("** Error: 15ns+1: fz_tb.dut.ia0 ia0_fail\n"
+             "   Always procedure 'always#10#2' at dut.sv:10\n") * 2)
+        d = compare.compare_reports_sv(
+            rr("islands", dup, "failure"),
+            rr("ref", self.BASE, "failure"))
+        self.assertIsNotNone(d)
+        self.assertEqual(d.kind, "extra-record")
+
+    def test_svsim_not_used_checked_on_failure_outcome(self):
+        r = RunResult("svsim", outcome="failure", text="FZ END\n")
+        r.svsim_run = True
+        r.engine = "islands"
+        r.svsim_fallbacks = ("no cones",)
+        d = compare.svsim_engine_difference(r)
+        self.assertIsNotNone(d)
+        self.assertEqual(d.what, "svsim-not-used")
+
 
 if __name__ == "__main__":
     unittest.main()

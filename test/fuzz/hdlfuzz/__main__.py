@@ -19,7 +19,7 @@ def cmd_gen(args):
     hi = int(hi) if hi else lo
     for k in range(lo, hi + 1):
         seed = case_seed(args.campaign, k) if args.campaign is not None else k
-        case = gen.generate(seed, args.tier, args.profile)
+        case = gen.generate(seed, args.tier, args.profile, sva=args.sva)
         out = os.path.join(args.out, "c%06d" % k) if hi > lo or args.subdirs else args.out
         casefile.write_case(case, out)
         if args.verbose:
@@ -53,6 +53,9 @@ def main(argv=None):
     g.add_argument("--campaign", type=int, default=None,
                    help="campaign seed: seed of case k is case_seed(campaign, k)")
     g.add_argument("--tier", default="V1")
+    g.add_argument("--sva", "--assertions", dest="sva", action="store_true",
+                   help="add clocked report processes, immediate and SVA "
+                   "concurrent assertions to SV tiers")
     g.add_argument("--profile", default=None,
                    choices=sorted(set(gen.PROFILES) | set(gen_sv.PROFILES)))
     g.add_argument("--out", required=True)

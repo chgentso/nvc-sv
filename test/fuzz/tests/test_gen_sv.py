@@ -447,3 +447,60 @@ class TestWdo(unittest.TestCase):
     def test_old_tiers_unaffected_by_new_profile(self):
         self.assertIn("wdo", gen_sv.PROFILES)
         self.assertNotIn("wdo", [p for p, _ in gen_sv.PROFILE_WEIGHTS])
+
+
+class TestSva(unittest.TestCase):
+    """Tier S1A and --sva / --assertions mode: clocked report processes,
+    immediate assertions and concurrent SVA assertions."""
+
+    def test_legal_deterministic_and_round_trip(self):
+        for seed in range(60):
+            c = gen.generate(seed, "S1A")
+            self.assertEqual(c.tier, "S1A")
+            self.assertEqual(svir.errors(c), [], "seed %d" % seed)
+            files = casefile.render(c)
+            self.assertEqual(files, casefile.render(gen.generate(seed, "S1A")))
+            c2 = ir.from_json(json.loads(files["case.json"])["ir"])
+            self.assertEqual(c, c2)
+            self.assertEqual(casefile.render(c2), files)
+
+    def test_sva_flag_on_s1_and_s1_unchanged(self):
+        for seed in range(20):
+            base = gen.generate(seed, "S1")
+            with_sva = gen.generate(seed, "S1", sva=True)
+            self.assertNotIn("sva", base.features)
+            self.assertIn("sva", with_sva.features)
+            self.assertEqual(svir.errors(with_sva), [], "seed %d" % seed)
+            for m in base.design.modules:
+                self.assertFalse(any(isinstance(it, svir.SAssertProp)
+                                     for it in svir.walk_items(m.items)))
+            self.assertTrue(any(isinstance(it, svir.SAssertProp)
+                                for m in with_sva.design.modules
+                                for it in svir.walk_items(m.items)))
+
+    def test_feature_coverage(self):
+        seen = set()
+        for seed in range(80):
+            seen |= set(gen.generate(seed, "S1A").features)
+        for f in ("sva", "sva-report", "sva-const-false",
+                  "sva-report-display", "sva-report-error",
+                  "sva-report-rare", "sva-report-freq", "sva-report-case",
+                  "sva-imm-ff", "sva-imm-comb", "sva-isunknown",
+                  "sva-disable", "sva-prop", "sva-prop-inv", "sva-prop-ov",
+                  "sva-prop-nov", "sva-prop-past", "sva-prop-rose",
+                  "sva-prop-fell", "sva-prop-stable", "sva-prop-changed",
+                  "sva-prop-seq"):
+            self.assertIn(f, seen)
+
+    def test_svafn_rejected_outside_concurrent_assert(self):
+        c = gen.generate(0, "S1A")
+        m = c.design.modules[0]
+        sig = next(s for s in m.signals
+                   if s.kind == "in" and isinstance(s.t, SvT) and s.name != "rst")
+        bad_expr = svir.SSvaFn(SvT(1, False, True), "$rose",
+                               SRef(sig.t, sig.name))
+        m.items.append(SComb("bad_svafn", False, [],
+                             [svir.SImmAssert(bad_expr, None, None)]))
+        errs = svir.errors(c)
+        self.assertTrue(any("outside concurrent assertion" in e for e in errs),
+                        errs)

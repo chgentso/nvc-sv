@@ -97,6 +97,7 @@ _SPEC = (("NVC_ISLAND_SPEC", "1"),)
 CONFIGS: Dict[str, Config] = {c.name: c for c in (
     Config("ref", elab_args=("--rtl-islands=off",), needs=("rtl_islands",)),
     Config("default"),
+    Config("islands", elab_args=("--sv-engine=islands",), needs=("sv_engine",)),
     # Speculative 2-state islands are on by default: nospec turns them off
     Config("nospec", elab_env=(("NVC_ISLAND_SPEC", "0"),)),
     Config("nofast", run_args=("--no-island-fast",),
