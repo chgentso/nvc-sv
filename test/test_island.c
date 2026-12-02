@@ -22,6 +22,7 @@
 #include "mir/mir-unit.h"
 #include "phase.h"
 #include "rt/island.h"
+#include "rt/sva.h"
 #include "scan.h"
 #include "vlog/vlog-island.h"
 #include "vlog/vlog-node.h"
@@ -627,6 +628,505 @@ START_TEST(test_island_report_and_dry_pred)
 }
 END_TEST
 
+static void verify_quiet_masks_sound(sva_t *s, const uint64_t *qbits,
+                                     int nleaves, bool is_cover, bool has_pass)
+{
+   uint8_t armed = 99;
+   sva_set_notify(s, &armed);
+   ck_assert_uint_eq(armed, 0);
+
+   const unsigned nmasks = 1u << nleaves;
+   for (unsigned m = 0; m < nmasks; m++) {
+      if (!((qbits[m >> 6] >> (m & 63u)) & 1u))
+         continue;
+
+      const unsigned fails = sva_tick(s, (uint64_t)m, 0);
+      ck_assert_uint_eq(fails, 0);
+      ck_assert_uint_eq(sva_result(s, SVA_RESULT_FAIL_ACTIONS), 0);
+      if (is_cover)
+         ck_assert_uint_eq(sva_result(s, SVA_RESULT_SUCCESSES), 0);
+      else if (has_pass)
+         ck_assert_uint_eq(sva_result(s, SVA_RESULT_PASS_ACTIONS), 0);
+      ck_assert_uint_eq(armed, 0);
+   }
+}
+
+START_TEST(test_sva_probe_quiet)
+{
+   uint64_t q[SVA_QUIET_WORDS];
+
+   // 1. Boolean invariant (ASSERT_KNOWN shape), no pass action:
+   //    leaf0 == 1 is quiet, leaf0 == 0 fails (not quiet)
+   {
+      sva_t *s = sva_new(SVA_ASSERT, 0);
+      int l0 = sva_node(s, SVA_LEAF, -1, -1, 0, 0, 0);
+      sva_set_root(s, l0);
+      ck_assert_int_eq(sva_nleaves(s), 1);
+      ck_assert(sva_probe_quiet(s, q, SVA_QUIET_MAX_LEAVES));
+      ck_assert_uint_eq(q[0] & 3u, 0x2u);   // bit 1 quiet, bit 0 fail
+      verify_quiet_masks_sound(s, q, 1, false, false);
+      sva_free(s);
+   }
+
+   // 2. Same-cycle implication (a |-> b), no pass action:
+   //    quiet on {00, 10, 11}, fail only on 01 (a=1, b=0)
+   {
+      sva_t *s = sva_new(SVA_ASSERT, 0);
+      int la = sva_node(s, SVA_LEAF, -1, -1, 0, 0, 0);
+      int lb = sva_node(s, SVA_LEAF, -1, -1, 1, 0, 0);
+      int impl = sva_node(s, V_SVA_IMPL_OVER, la, lb, 0, 0, 0);
+      sva_set_root(s, impl);
+      ck_assert_int_eq(sva_nleaves(s), 2);
+      ck_assert(sva_probe_quiet(s, q, SVA_QUIET_MAX_LEAVES));
+      ck_assert_uint_eq(q[0] & 0xfu, 0xdu);   // 0b1101
+      verify_quiet_masks_sound(s, q, 2, false, false);
+      sva_free(s);
+   }
+
+   // 3. Same-cycle implication WITH pass action (SVA_F_PASS):
+   //    vacuous & non-vacuous passes run pass action -> NO mask is quiet
+   {
+      sva_t *s = sva_new(SVA_ASSERT, SVA_F_PASS);
+      int la = sva_node(s, SVA_LEAF, -1, -1, 0, 0, 0);
+      int lb = sva_node(s, SVA_LEAF, -1, -1, 1, 0, 0);
+      int impl = sva_node(s, V_SVA_IMPL_OVER, la, lb, 0, 0, 0);
+      sva_set_root(s, impl);
+      ck_assert(!sva_probe_quiet(s, q, SVA_QUIET_MAX_LEAVES));
+      sva_free(s);
+   }
+
+   // 4. Non-overlapping implication (a |=> b), no pass action:
+   //    a=0 (00, 10) quiet; a=1 (01, 11) leaves pending attempt -> not quiet
+   {
+      sva_t *s = sva_new(SVA_ASSERT, 0);
+      int la = sva_node(s, SVA_LEAF, -1, -1, 0, 0, 0);
+      int lb = sva_node(s, SVA_LEAF, -1, -1, 1, 0, 0);
+      int impl = sva_node(s, V_SVA_IMPL_NON, la, lb, 0, 0, 0);
+      sva_set_root(s, impl);
+      ck_assert(sva_probe_quiet(s, q, SVA_QUIET_MAX_LEAVES));
+      ck_assert_uint_eq(q[0] & 0xfu, 0x5u);   // bits 0 and 2 (a=0)
+      verify_quiet_masks_sound(s, q, 2, false, false);
+      sva_free(s);
+   }
+
+   // 5. Multi-cycle sequence (a |-> ##1 b ##1 c), no pass action:
+   //    a=0 (even masks 0,2,4,6) quiet; a=1 (odd masks 1,3,5,7) pending
+   {
+      sva_t *s = sva_new(SVA_ASSERT, 0);
+      int la = sva_node(s, SVA_LEAF, -1, -1, 0, 0, 0);
+      int lb = sva_node(s, SVA_LEAF, -1, -1, 1, 0, 0);
+      int lc = sva_node(s, SVA_LEAF, -1, -1, 2, 0, 0);
+      int d1 = sva_node(s, V_SVA_DELAY, -1, lb, 0, 1, 1);
+      int d2 = sva_node(s, V_SVA_DELAY, d1, lc, 0, 1, 1);
+      int impl = sva_node(s, V_SVA_IMPL_OVER, la, d2, 0, 0, 0);
+      sva_set_root(s, impl);
+      ck_assert_int_eq(sva_nleaves(s), 3);
+      ck_assert(sva_probe_quiet(s, q, SVA_QUIET_MAX_LEAVES));
+      ck_assert_uint_eq(q[0] & 0xffu, 0x55u);
+      verify_quiet_masks_sound(s, q, 3, false, false);
+      sva_free(s);
+   }
+
+   // 6. cover property (a |-> b): only (a=1, b=1) is a cover hit (not quiet)
+   {
+      sva_t *s = sva_new(SVA_COVER_PROPERTY, 0);
+      int la = sva_node(s, SVA_LEAF, -1, -1, 0, 0, 0);
+      int lb = sva_node(s, SVA_LEAF, -1, -1, 1, 0, 0);
+      int impl = sva_node(s, V_SVA_IMPL_OVER, la, lb, 0, 0, 0);
+      sva_set_root(s, impl);
+      ck_assert(sva_probe_quiet(s, q, SVA_QUIET_MAX_LEAVES));
+      ck_assert_uint_eq(q[0] & 0xfu, 0x7u);   // 00, 01, 10 quiet; 11 hit
+      verify_quiet_masks_sound(s, q, 2, true, false);
+      sva_free(s);
+   }
+
+   // 7. cover property (a ##1 b): a=0 quiet, a=1 pending
+   {
+      sva_t *s = sva_new(SVA_COVER_PROPERTY, 0);
+      int la = sva_node(s, SVA_LEAF, -1, -1, 0, 0, 0);
+      int lb = sva_node(s, SVA_LEAF, -1, -1, 1, 0, 0);
+      int seq = sva_node(s, V_SVA_DELAY, la, lb, 0, 1, 1);
+      sva_set_root(s, seq);
+      ck_assert(sva_probe_quiet(s, q, SVA_QUIET_MAX_LEAVES));
+      ck_assert_uint_eq(q[0] & 0xfu, 0x5u);
+      verify_quiet_masks_sound(s, q, 2, true, false);
+      sva_free(s);
+   }
+
+   // 8. assert property (a ##1 b): a=0 fails, a=1 pending -> no quiet masks
+   {
+      sva_t *s = sva_new(SVA_ASSERT, 0);
+      int la = sva_node(s, SVA_LEAF, -1, -1, 0, 0, 0);
+      int lb = sva_node(s, SVA_LEAF, -1, -1, 1, 0, 0);
+      int seq = sva_node(s, V_SVA_DELAY, la, lb, 0, 1, 1);
+      sva_set_root(s, seq);
+      ck_assert(!sva_probe_quiet(s, q, SVA_QUIET_MAX_LEAVES));
+      sva_free(s);
+   }
+
+   // 9. Reject SVA_EXPECT, local-variable mode, and max_leaves overflow
+   {
+      sva_t *e = sva_new(SVA_EXPECT, 0);
+      int l0 = sva_node(e, SVA_LEAF, -1, -1, 0, 0, 0);
+      sva_set_root(e, l0);
+      ck_assert(!sva_probe_quiet(e, q, SVA_QUIET_MAX_LEAVES));
+      sva_free(e);
+
+      sva_t *lm = sva_new(SVA_ASSERT, 0);
+      int l1 = sva_node(lm, SVA_LEAF, -1, -1, 0, 0, 0);
+      sva_config(lm, 1, 1, 0);
+      sva_set_root(lm, l1);
+      ck_assert(!sva_probe_quiet(lm, q, SVA_QUIET_MAX_LEAVES));
+      sva_free(lm);
+
+      sva_t *big = sva_new(SVA_ASSERT, 0);
+      int a = sva_node(big, SVA_LEAF, -1, -1, 0, 0, 0);
+      int b = sva_node(big, SVA_LEAF, -1, -1, 1, 0, 0);
+      int c = sva_node(big, V_SVA_IMPL_OVER, a, b, 0, 0, 0);
+      sva_set_root(big, c);
+      ck_assert(!sva_probe_quiet(big, q, 1));   // 2 leaves > max_leaves=1
+      sva_free(big);
+   }
+}
+END_TEST
+
+START_TEST(test_sva_set_notify)
+{
+   sva_t *s = sva_new(SVA_ASSERT, 0);
+   int la = sva_node(s, SVA_LEAF, -1, -1, 0, 0, 0);
+   int lb = sva_node(s, SVA_LEAF, -1, -1, 1, 0, 0);
+   int impl = sva_node(s, V_SVA_IMPL_NON, la, lb, 0, 0, 0);
+   sva_set_root(s, impl);
+
+   uint8_t armed = 99;
+   sva_set_notify(s, &armed);
+   ck_assert_uint_eq(armed, 0);
+
+   // Idle -> vacuous -> still idle
+   ck_assert_uint_eq(sva_tick(s, 0x0, 0), 0);
+   ck_assert_uint_eq(armed, 0);
+
+   // Idle -> pending attempt -> armed=1
+   ck_assert_uint_eq(sva_tick(s, 0x1, 0), 0);
+   ck_assert_uint_eq(armed, 1);
+
+   // Pending -> resolved (pass) -> armed=0
+   ck_assert_uint_eq(sva_tick(s, 0x2, 0), 0);
+   ck_assert_uint_eq(armed, 0);
+
+   // Pending -> aborted by disable=1 -> armed=0
+   ck_assert_uint_eq(sva_tick(s, 0x1, 0), 0);
+   ck_assert_uint_eq(armed, 1);
+   ck_assert_uint_eq(sva_tick(s, 0x0, 1), 0);
+   ck_assert_uint_eq(armed, 0);
+
+   // Control state transitions: non-default sets armed=1, restoring sets armed=0
+   sva_control(SVA_CTRL_OFF, SVA_ATYPE_CONCURRENT, SVA_DTYPE_ASSERT, 0, NULL);
+   ck_assert_uint_eq(armed, 1);
+   sva_control(SVA_CTRL_ON, SVA_ATYPE_CONCURRENT, SVA_DTYPE_ASSERT, 0, NULL);
+   ck_assert_uint_eq(armed, 0);
+
+   sva_control(SVA_CTRL_PASS_OFF, SVA_ATYPE_CONCURRENT, SVA_DTYPE_ASSERT, 0, NULL);
+   ck_assert_uint_eq(armed, 1);
+   sva_control(SVA_CTRL_PASS_ON, SVA_ATYPE_CONCURRENT, SVA_DTYPE_ASSERT, 0, NULL);
+   ck_assert_uint_eq(armed, 0);
+
+   sva_control(SVA_CTRL_FAIL_OFF, SVA_ATYPE_CONCURRENT, SVA_DTYPE_ASSERT, 0, NULL);
+   ck_assert_uint_eq(armed, 1);
+   sva_control(SVA_CTRL_FAIL_ON, SVA_ATYPE_CONCURRENT, SVA_DTYPE_ASSERT, 0, NULL);
+   ck_assert_uint_eq(armed, 0);
+
+   sva_control(SVA_CTRL_VACUOUS_OFF, SVA_ATYPE_CONCURRENT, SVA_DTYPE_ASSERT, 0, NULL);
+   ck_assert_uint_eq(armed, 1);
+   sva_control(SVA_CTRL_PASS_ON, SVA_ATYPE_CONCURRENT, SVA_DTYPE_ASSERT, 0, NULL);
+   ck_assert_uint_eq(armed, 0);
+
+   sva_control(SVA_CTRL_KILL, SVA_ATYPE_CONCURRENT, SVA_DTYPE_ASSERT, 0, NULL);
+   ck_assert_uint_eq(armed, 1);
+   sva_control(SVA_CTRL_ON, SVA_ATYPE_CONCURRENT, SVA_DTYPE_ASSERT, 0, NULL);
+   ck_assert_uint_eq(armed, 0);
+
+   sva_control(SVA_CTRL_LOCK, SVA_ATYPE_CONCURRENT, SVA_DTYPE_ASSERT, 0, NULL);
+   ck_assert_uint_eq(armed, 1);
+   sva_control(SVA_CTRL_UNLOCK, SVA_ATYPE_CONCURRENT, SVA_DTYPE_ASSERT, 0, NULL);
+   ck_assert_uint_eq(armed, 0);
+
+   sva_free(s);
+}
+END_TEST
+
+START_TEST(test_island_ccone_and_eval)
+{
+   // 1. Clean OpenTitan prim_assert-shaped module: all 4 assertions are C-cones
+   //    with pure engine disable iff ((!rst_ni) !== '0), and all helpers are
+   //    replaceable.
+   const char *src_clean =
+      "module ot_ccone_clean (\n"
+      "  input  logic       clk_i,\n"
+      "  input  logic       rst_ni,\n"
+      "  input  logic       req_i,\n"
+      "  input  logic       en_i,\n"
+      "  input  logic [7:0] data_i,\n"
+      "  output logic       gnt_o,\n"
+      "  output logic       ack_o,\n"
+      "  output logic [7:0] q_o\n"
+      ");\n"
+      "  always_ff @(posedge clk_i or negedge rst_ni) begin\n"
+      "    if (!rst_ni) begin\n"
+      "      gnt_o <= 1'b0;\n"
+      "      ack_o <= 1'b0;\n"
+      "      q_o   <= 8'h00;\n"
+      "    end else begin\n"
+      "      gnt_o <= req_i & en_i;\n"
+      "      ack_o <= gnt_o;\n"
+      "      q_o   <= data_i;\n"
+      "    end\n"
+      "  end\n"
+      "  KnownQ_A: assert property (@(posedge clk_i) disable iff ((!rst_ni) !== '0)\n"
+      "                             !$isunknown(q_o)) else $error(\"KnownQ\");\n"
+      "  ImplOver_A: assert property (@(posedge clk_i) disable iff ((!rst_ni) !== '0)\n"
+      "                               req_i |-> gnt_o) else $error(\"ImplOver\");\n"
+      "  ImplNon_A: assert property (@(posedge clk_i) disable iff ((!rst_ni) !== '0)\n"
+      "                              req_i |=> ack_o) else $error(\"ImplNon\");\n"
+      "  RosePast_A: assert property (@(posedge clk_i) disable iff ((!rst_ni) !== '0)\n"
+      "                               $rose(req_i) |-> ($past(data_i) == 8'h00 || en_i))\n"
+      "              else $error(\"RosePast\");\n"
+      "endmodule\n";
+
+   vlog_node_t body = build_inst_body(src_clean);
+   vlog_island_plan_t *plan = vlog_island_analyze(body, false);
+
+   ck_assert_int_eq(plan->nislands, 1);
+   ck_assert_int_eq(plan->nccones, 4);
+   ck_assert_int_ge(plan->nsampled_decls, 5);
+
+   const vlog_island_t *isl = plan->islands[0];
+   ck_assert_int_eq(isl->nccones, 4);
+   ck_assert_int_ge(isl->nsampled_decls, 5);
+
+   // Every helper ($tick_sync, $disable_watch x4, $postponed_a x6) is replaceable
+   uint32_t n_tick = 0, n_dis = 0, n_post = 0;
+   for (uint32_t i = 0; i < plan->nccone_helpers; i++) {
+      const island_ccone_helper_t *h = &(plan->ccone_helpers[i]);
+      ck_assert(h->replaceable);
+      ck_assert_uint_gt(h->proc_id, ENGINE_PROC_HELPER_BASE);
+      if (h->kind == CCONE_HELPER_TICK_SYNC) n_tick++;
+      else if (h->kind == CCONE_HELPER_DISABLE_WATCH) n_dis++;
+      else if (h->kind == CCONE_HELPER_POSTPONED_SAMPLE) n_post++;
+   }
+   ck_assert_uint_eq(n_tick, 1);
+   ck_assert_uint_eq(n_dis, 4);
+   ck_assert_uint_ge(n_post, 5);
+
+   // Check per-C-cone properties
+   const island_ccone_t *c_known = NULL, *c_over = NULL, *c_past = NULL;
+   for (uint32_t i = 0; i < isl->nccones; i++) {
+      const island_ccone_t *c = &(isl->ccones[i]);
+      ck_assert_uint_gt(c->proc_id, ENGINE_PROC_CCONE_BASE);
+      ck_assert(c->clk_posedge);
+      ck_assert_int_ge(c->clk_sig, 0);
+      ck_assert(c->has_disable);
+      ck_assert(c->disable_in_engine);
+      ck_assert(!c->has_pass_action);
+      const char *nm = istr(vlog_ident(c->stmt));
+      if (strcmp(nm, "KnownQ_A") == 0) c_known = c;
+      else if (strcmp(nm, "ImplOver_A") == 0) c_over = c;
+      else if (strcmp(nm, "RosePast_A") == 0) c_past = c;
+   }
+   ck_assert_ptr_nonnull(c_known);
+   ck_assert_ptr_nonnull(c_over);
+   ck_assert_ptr_nonnull(c_past);
+   ck_assert_uint_eq(c_known->nleaves, 1);
+   ck_assert_uint_eq(c_over->nleaves, 2);
+   ck_assert_uint_eq(c_past->nleaves, 2);
+   ck_assert(c_past->has_history);
+   ck_assert_uint_eq(c_past->nhists, 2);
+
+   const island_sig_t *s_rst = find_sig(isl, "rst_ni");
+   const island_sig_t *s_req = find_sig(isl, "req_i");
+   const island_sig_t *s_en  = find_sig(isl, "en_i");
+   const island_sig_t *s_dat = find_sig(isl, "data_i");
+   const island_sig_t *s_gnt = find_sig(isl, "gnt_o");
+   const island_sig_t *s_q   = find_sig(isl, "q_o");
+   ck_assert(s_q->sampled);
+   ck_assert(s_req->sampled);
+   ck_assert(s_gnt->sampled);
+   ck_assert(s_dat->sampled);
+   ck_assert(s_en->sampled);
+
+   // JIT-compile and run C-cone eval units (live_state != shadow_state!)
+   jit_t *jit = get_jit();
+   mir_context_t *mc = get_mir();
+   const size_t stride = RT_ISLAND_STRIDE(isl->state_bytes);
+   uint8_t *live = xcalloc(stride);
+   uint8_t *shadow = xcalloc(stride);
+   uint64_t out[3] = { 0, 0, 0 };
+
+   // Test KnownQ_A: !$isunknown(q_o), disable iff ((!rst_ni) !== '0)
+   {
+      vlog_ccone_eval_cfg_t cfg = { .isl = isl, .ccone = c_known };
+      ident_t sym = ident_new("WORK.OT_CCONE_CLEAN.$cc_known");
+      mir_unit_t *mu = vlog_lower_island_ccone_eval_unit(
+         mc, body, vlog_ident(body), sym, &cfg, true);
+      mir_put_unit(mc, mu);
+      jit_handle_t h = jit_compile(jit, sym);
+      ck_assert_uint_ne(h, JIT_HANDLE_INVALID);
+
+      // shadow q_o=8'h5a (known), live q_o=X, live rst_ni=1 (not disabled)
+      set_sig_4s(shadow, s_q, 0x5a, 0x00);
+      set_sig_4s(live, s_q, 0xff, 0xff);
+      set_sig_4s(live, s_rst, 1, 0);
+      set_sig_4s(shadow, s_rst, 0, 0);
+      jit_scalar_t r = jit_call(jit, h, NULL, live, shadow, NULL, out);
+      ck_assert_int_eq(r.integer, 1);
+      ck_assert_uint_eq(out[0], 1);   // leaf0 = 1 (known in shadow!)
+      ck_assert_uint_eq(out[2], 0);   // disable = 0 (rst_ni=1 in live!)
+
+      // shadow q_o has X bit -> !$isunknown(q_o) == 0; live rst_ni=0 -> disable=1
+      set_sig_4s(shadow, s_q, 0x01, 0x01);
+      set_sig_4s(live, s_rst, 0, 0);
+      r = jit_call(jit, h, NULL, live, shadow, NULL, out);
+      ck_assert_int_eq(r.integer, 0);
+      ck_assert_uint_eq(out[0], 0);
+      ck_assert_uint_eq(out[2], 1);
+
+      // live rst_ni = X -> (!X) !== '0 is 1 -> disabled!
+      set_sig_4s(live, s_rst, 1, 1);
+      (void)jit_call(jit, h, NULL, live, shadow, NULL, out);
+      ck_assert_uint_eq(out[2], 1);
+   }
+
+   // Test ImplOver_A: req_i |-> gnt_o (2 leaves, including unk_mask check)
+   {
+      vlog_ccone_eval_cfg_t cfg = { .isl = isl, .ccone = c_over };
+      ident_t sym = ident_new("WORK.OT_CCONE_CLEAN.$cc_over");
+      mir_unit_t *mu = vlog_lower_island_ccone_eval_unit(
+         mc, body, vlog_ident(body), sym, &cfg, true);
+      mir_put_unit(mc, mu);
+      jit_handle_t h = jit_compile(jit, sym);
+      ck_assert_uint_ne(h, JIT_HANDLE_INVALID);
+
+      set_sig_4s(live, s_rst, 1, 0);
+      set_sig_4s(shadow, s_req, 1, 0);
+      set_sig_4s(shadow, s_gnt, 0, 0);
+      (void)jit_call(jit, h, NULL, live, shadow, NULL, out);
+      ck_assert_uint_eq(out[0], 0x1);   // req=1, gnt=0
+      ck_assert_uint_eq(out[1], 0x0);   // both known
+      ck_assert_uint_eq(out[2], 0x0);
+
+      set_sig_4s(shadow, s_req, 1, 1);   // req=X -> leaf0=0, unk bit0=1
+      set_sig_4s(shadow, s_gnt, 1, 0);
+      (void)jit_call(jit, h, NULL, live, shadow, NULL, out);
+      ck_assert_uint_eq(out[0], 0x2);   // req=0(X), gnt=1
+      ck_assert_uint_eq(out[1], 0x1);   // leaf0 was unknown!
+   }
+
+   // Test RosePast_A: $rose(req_i) |-> ($past(data_i) == 8'h00 || en_i)
+   {
+      uint32_t ha[2] = { 0, 16 };
+      uint32_t hb[2] = { 8, 24 };
+      uint8_t hist[64];
+      memset(hist, 0, sizeof(hist));
+
+      vlog_ccone_eval_cfg_t cfg = {
+         .isl        = isl,
+         .ccone      = c_past,
+         .hist_a_off = ha,
+         .hist_b_off = hb,
+      };
+      ident_t init_sym = ident_new("WORK.OT_CCONE_CLEAN.$cc_past_init");
+      ident_t eval_sym = ident_new("WORK.OT_CCONE_CLEAN.$cc_past_eval");
+      mir_put_unit(mc, vlog_lower_island_ccone_hist_init_unit(
+                      mc, body, vlog_ident(body), init_sym, &cfg, true));
+      mir_put_unit(mc, vlog_lower_island_ccone_eval_unit(
+                      mc, body, vlog_ident(body), eval_sym, &cfg, true));
+      jit_handle_t h_init = jit_compile(jit, init_sym);
+      jit_handle_t h_eval = jit_compile(jit, eval_sym);
+
+      // Initial state: req=0, data=8'h00, en=0
+      set_sig_4s(live, s_rst, 1, 0);
+      set_sig_4s(shadow, s_req, 0, 0);
+      set_sig_4s(shadow, s_dat, 0x00, 0x00);
+      set_sig_4s(shadow, s_en, 0, 0);
+      (void)jit_call(jit, h_init, NULL, shadow, hist);
+
+      // Tick 1: req rises 0->1, data becomes 0x42 (past(data)==0x00) -> both leaves 1!
+      set_sig_4s(shadow, s_req, 1, 0);
+      set_sig_4s(shadow, s_dat, 0x42, 0x00);
+      (void)jit_call(jit, h_eval, NULL, live, shadow, hist, out);
+      ck_assert_uint_eq(out[0], 0x3);   // $rose(req)=1, $past(data)==0 -> 1
+
+      // Tick 2: req stays 1 ($rose=0), past(data)==0x42 (!=0), en=0 -> both leaves 0!
+      (void)jit_call(jit, h_eval, NULL, live, shadow, hist, out);
+      ck_assert_uint_eq(out[0], 0x0);
+
+      // Tick 3: req=0 -> hist becomes 0; Tick 4: req=1 ($rose=1), past(data)==0x42, en=0 -> leaf0=1, leaf1=0!
+      set_sig_4s(shadow, s_req, 0, 0);
+      (void)jit_call(jit, h_eval, NULL, live, shadow, hist, out);
+      set_sig_4s(shadow, s_req, 1, 0);
+      (void)jit_call(jit, h_eval, NULL, live, shadow, hist, out);
+      ck_assert_uint_eq(out[0], 0x1);
+   }
+
+   free(live);
+   free(shadow);
+   vlog_island_plan_free(plan);
+
+   // 2. Mixed module: reconvergent comb disable iff + kernel $sampled in action
+   const char *src_mixed =
+      "module ot_ccone_mixed (\n"
+      "  input  logic clk_i,\n"
+      "  input  logic rst_ni,\n"
+      "  input  logic a_i,\n"
+      "  input  logic b_i,\n"
+      "  output logic q_o\n"
+      ");\n"
+      "  logic dis_comb;\n"
+      "  assign dis_comb = a_i ^ b_i;\n"
+      "  always_ff @(posedge clk_i) q_o <= a_i & b_i;\n"
+      "  // Eligible C-cone, but disable_in_engine must be false (reconvergent comb)\n"
+      "  CombDis_A: assert property (@(posedge clk_i) disable iff (dis_comb)\n"
+      "                              a_i |-> q_o);\n"
+      "  // Not eligible C-cone ($sampled in action block): keeps $tick_sync and\n"
+      "  // $postponed_a for a_i non-replaceable!\n"
+      "  KernAct_A: assert property (@(posedge clk_i) a_i |-> b_i)\n"
+      "             else $error(\"a=%b\", $sampled(a_i));\n"
+      "endmodule\n";
+
+   vlog_node_t body2 = build_inst_body(src_mixed);
+   vlog_island_plan_t *plan2 = vlog_island_analyze(body2, false);
+   ck_assert_int_eq(plan2->nccones, 1);
+   ck_assert(plan2->ccones[0].has_disable);
+   ck_assert(!plan2->ccones[0].disable_in_engine);
+
+   bool saw_tick = false, saw_dis = false, saw_post_a = false, saw_post_q = false;
+   for (uint32_t i = 0; i < plan2->nccone_helpers; i++) {
+      const island_ccone_helper_t *h = &(plan2->ccone_helpers[i]);
+      if (h->kind == CCONE_HELPER_TICK_SYNC) {
+         saw_tick = true;
+         ck_assert(!h->replaceable);   // Shared with KernAct_A
+      }
+      else if (h->kind == CCONE_HELPER_DISABLE_WATCH) {
+         saw_dis = true;
+         ck_assert(!h->replaceable);   // disable_in_engine == false
+      }
+      else if (h->kind == CCONE_HELPER_POSTPONED_SAMPLE && h->source_decl != NULL) {
+         const char *sn = istr(vlog_ident(h->source_decl));
+         if (strcmp(sn, "a_i") == 0) {
+            saw_post_a = true;
+            ck_assert(!h->replaceable);   // Used by KernAct_A
+         }
+         else if (strcmp(sn, "q_o") == 0) {
+            saw_post_q = true;
+            ck_assert(h->replaceable);    // Only used by CombDis_A!
+         }
+      }
+   }
+   ck_assert(saw_tick && saw_dis && saw_post_a && saw_post_q);
+   vlog_island_plan_free(plan2);
+}
+END_TEST
+
 Suite *get_island_tests(void)
 {
    Suite *s = suite_create("island");
@@ -639,6 +1139,9 @@ Suite *get_island_tests(void)
    tcase_add_test(tc, test_island_spec_pack);
    tcase_add_test(tc, test_island_spec_pack_widths);
    tcase_add_test(tc, test_island_report_and_dry_pred);
+   tcase_add_test(tc, test_sva_probe_quiet);
+   tcase_add_test(tc, test_sva_set_notify);
+   tcase_add_test(tc, test_island_ccone_and_eval);
    suite_add_tcase(s, tc);
 
    return s;

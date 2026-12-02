@@ -30,6 +30,12 @@
 #define ISLAND_GUARD_MAX_WORDS 8      // Per signal of a run guard
 #define ISLAND_GUARD_MAX_BYTES 1024   // Copies of one run guard
 
+// Non-overlapping 1-based engine proc_id ranges (registered via
+// vlog_island_register_engine_proc and claimed via rt_engine_claim_proc).
+// IPROC_REPORT processes use [1, isl->nprocs].
+#define ENGINE_PROC_CCONE_BASE  0x100000u
+#define ENGINE_PROC_HELPER_BASE 0x200000u
+
 typedef enum {
    ISIG_INTERNAL = 0,
    ISIG_BOUNDARY_IN,
@@ -75,6 +81,7 @@ typedef struct {
    bool                      rtl_only;    // Written only by island processes
    bool                      multi_nba;   // May get several NBAs in a step
    bool                      arm_evt;     // Event word before a_off
+   bool                      sampled;     // Read by C-cone leaves (needs shadow)
 } island_sig_t;
 
 typedef enum {
@@ -262,6 +269,72 @@ typedef struct {
    bool     exclusive;
 } island_copy_t;
 
+typedef enum {
+   CCONE_HELPER_POSTPONED_SAMPLE = 0,
+   CCONE_HELPER_TICK_SYNC,
+   CCONE_HELPER_DISABLE_WATCH,
+} ccone_helper_kind_t;
+
+typedef enum {
+   CCONE_HIST_PAST = 0,
+   CCONE_HIST_ROSE,
+   CCONE_HIST_FELL,
+   CCONE_HIST_STABLE,
+   CCONE_HIST_CHANGED,
+} ccone_hist_kind_t;
+
+typedef struct {
+   vlog_node_t       call;   // V_SYS_FCALL ($past/$rose/$fell/$stable/$changed)
+   vlog_node_t       arg;    // vlog_param(call, 0)
+   vlog_node_t       gate;   // Optional gating expr for $past(..., gate), or NULL
+   ccone_hist_kind_t kind;
+   uint8_t           depth;  // History ticks (1..64)
+   uint32_t          width;  // Bit width of arg (0 if determined at lowering)
+} island_ccone_hist_t;
+
+typedef struct _island_ccone {
+   vlog_node_t          stmt;               // V_ALWAYS assertion process
+   vlog_node_t          orig_stmt;          // Pre-generate stmt (or same as stmt)
+   vlog_node_t          assert_stmt;        // V_ASSERT / V_ASSUME / V_COVER
+   uint32_t             proc_idx;           // Index in module's proc list
+   uint32_t             proc_id;            // Engine proc_id (ENGINE_PROC_CCONE_BASE + ...)
+   vlog_node_t          clock_decl;         // Clock net/var declaration
+   int32_t              clk_sig;            // Local index in isl->sigs[], or -1
+   bool                 clk_posedge;        // true=posedge, false=negedge
+   vlog_node_t         *leaves;             // [nleaves] leaf exprs in vlog_sva_tree order
+   uint32_t             nleaves;
+   vlog_node_t         *read_decls;         // [nread_decls] module decls needing shadows
+   vlog_node_t         *sampled_var_decls;  // [nread_decls] matching $sampled.* decls
+   int32_t             *read_sigs;          // [nread_decls] local index in isl->sigs[], or -1
+   uint32_t             nread_decls;
+   bool                 has_disable;
+   bool                 disable_in_engine;  // Pure non-reconvergent comb predicate
+   vlog_node_t          disable_expr;       // Stripped of trailing || $disableN
+   vlog_node_t          disable_flag_decl;  // $disableN decl, or NULL
+   vlog_node_t         *disable_decls;      // [ndisable_decls] module decls read by disable_expr
+   int32_t             *disable_sigs;       // [ndisable_decls] local index in isl->sigs[], or -1
+   uint32_t             ndisable_decls;
+   island_ccone_hist_t *hists;              // [nhists] sampled-value history slots
+   uint32_t             nhists;
+   bool                 has_history;        // nhists > 0
+   bool                 is_cover;           // V_COVER
+   bool                 is_assume;          // V_ASSUME
+   bool                 has_pass_action;    // Has non-empty pass action block
+   vlog_node_t          tick_sync_stmt;     // Associated $tick_sync* V_ALWAYS, or NULL
+   vlog_node_t          disable_watch_stmt; // Associated $disable_watch* V_ALWAYS, or NULL
+   int32_t              island_idx;         // Owning island index in plan->islands[], or -1
+} island_ccone_t;
+
+typedef struct {
+   vlog_node_t         stmt;         // V_ALWAYS ($postponed_a* / $tick_sync* / $disable_watch*)
+   vlog_node_t         orig_stmt;
+   ccone_helper_kind_t kind;
+   uint32_t            proc_id;      // ENGINE_PROC_HELPER_BASE + ... (0 if not replaceable)
+   vlog_node_t         target_decl;  // $sampled.x / $tickN / $disableN
+   vlog_node_t         source_decl;  // x / clk / NULL
+   bool                replaceable;  // True iff safe to claim & disable in engine
+} island_ccone_helper_t;
+
 typedef struct _vlog_island {
    ident_t          mod_name;
    ident_t          body_name;
@@ -290,9 +363,15 @@ typedef struct _vlog_island {
    uint32_t         header_bytes;
    uint32_t         state_bytes;
    uint32_t         total_nodes;
-   island_copy_t   *copies;
-   uint32_t         ncopies;
-   const hash_t    *gen_orig_map;
+   island_copy_t         *copies;
+   uint32_t               ncopies;
+   const hash_t          *gen_orig_map;
+   island_ccone_t        *ccones;
+   uint32_t               nccones;
+   island_ccone_helper_t *ccone_helpers;
+   uint32_t               nccone_helpers;
+   vlog_node_t           *sampled_decls;
+   uint32_t               nsampled_decls;
 } vlog_island_t;
 
 typedef struct {
@@ -318,6 +397,12 @@ typedef struct {
    vlog_node_t           *gen_ext_stmts;
    uint32_t               ngen_ext_stmts;
    hash_t                *gen_orig_map;
+   island_ccone_t        *ccones;
+   uint32_t               nccones;
+   island_ccone_helper_t *ccone_helpers;
+   uint32_t               nccone_helpers;
+   vlog_node_t           *sampled_decls;
+   uint32_t               nsampled_decls;
 } vlog_island_plan_t;
 
 void vlog_island_set_find_mod(vlog_find_mod_fn_t fn, void *ctx);

@@ -16,6 +16,7 @@
 //
 
 #include "util.h"
+#include "hash.h"
 #include "rt/model.h"
 #include "rt/sva.h"
 #include "vlog/vlog-node.h"
@@ -125,6 +126,8 @@ struct _sva {
    int64_t     last_true[SVA_MAX_LEAVES];   // Latest tick where a leaf held
    bool        wide;       // Some local variable or slot is wider than 64 bits
    bool        has_callfn; // Uses SVA_X_CALL JIT callback (main-thread only)
+   uint8_t    *armed_ptr;  // Optional engine notify byte (1=active/non-default)
+   void       *owner_proc; // rt_proc_t that created this checker, or NULL
    int         lw[SVA_MAX_LOCALS];   // Width of a wide local variable or zero
    int         sw[SVA_MAX_SLOTS];    // Width of a wide slot or zero
    wpool_t     tpool;      // Wide values of local variables
@@ -150,13 +153,30 @@ typedef struct {
 
 static sva_t **all_svas = NULL;
 static unsigned nsvas = 0, maxsvas = 0;
+static hash_t *proc_sva_map = NULL;
 static control_t *controls = NULL;
 static unsigned ncontrols = 0, maxcontrols = 0;
+
+static inline bool sva_is_default_control(const sva_t *s)
+{
+   return !s->off && !s->locked && s->pass_nv && s->pass_vac && s->fail_on;
+}
+
+static inline void sva_update_notify(const sva_t *s)
+{
+   if (s->armed_ptr != NULL) {
+      const uint8_t armed =
+         (s->nlive > 0 || !sva_is_default_control(s)) ? 1 : 0;
+      if (*s->armed_ptr != armed)
+         *s->armed_ptr = armed;
+   }
+}
 
 static void sva_reset_control(sva_t *s)
 {
    s->off = s->locked = false;
    s->pass_nv = s->pass_vac = s->fail_on = true;
+   sva_update_notify(s);
 }
 
 static unsigned control_fields(int ctype)
@@ -317,6 +337,8 @@ static void sva_apply_control(sva_t *s, const control_t *c)
       s->pass_vac = false;
       break;
    }
+
+   sva_update_notify(s);
 }
 
 static bool control_covers(const control_t *later, const control_t *c)
@@ -421,6 +443,12 @@ sva_t *sva_new(sva_kind_t kind, unsigned flags)
    all_svas[nsvas++] = s;
    s->kind = kind;
    s->path = sva_scope_path();
+   s->owner_proc = get_model_or_null() != NULL ? get_active_proc() : NULL;
+   if (s->owner_proc != NULL) {
+      if (proc_sva_map == NULL)
+         proc_sva_map = hash_new(64);
+      hash_put(proc_sva_map, s->owner_proc, s);
+   }
    s->root = -1;
    s->vac_leaf = -1;
    s->root_leaf = -1;
@@ -474,6 +502,10 @@ void sva_free(sva_t *s)
          break;
       }
    }
+
+   if (s->owner_proc != NULL && proc_sva_map != NULL
+       && hash_get(proc_sva_map, s->owner_proc) == s)
+      hash_delete(proc_sva_map, s->owner_proc);
 
    free(s->label);
    free(s->path);
@@ -3121,6 +3153,7 @@ unsigned sva_finish(sva_t *s)
    }
 
    s->nlive = 0;
+   sva_update_notify(s);
    return s->fail_on ? fails : 0;
 }
 
@@ -3286,6 +3319,7 @@ unsigned sva_tick(sva_t *s, uint64_t leaves, int disable)
          s->hbase = s->nticks;
          s->passes = s->vpasses = s->fails = s->nevents = 0;
          s->idle = !s->off;
+         sva_update_notify(s);
          return 0;
       }
 
@@ -3297,6 +3331,7 @@ unsigned sva_tick(sva_t *s, uint64_t leaves, int disable)
                s->passes = s->fails = s->nevents = 0;
                s->vpasses = s->kind == SVA_COVER_PROPERTY ? 0 : 1;
                s->idle = !(s->vpasses > 0 && s->has_pass);
+               sva_update_notify(s);
                return 0;
             }
             else if (s->over_leaf >= 0) {
@@ -3307,6 +3342,7 @@ unsigned sva_tick(sva_t *s, uint64_t leaves, int disable)
                s->passes = ok ? 1 : 0;
                s->fails = (!ok && s->kind == SVA_ASSERT) ? 1 : 0;
                s->idle = (s->passes == 0 && s->fails == 0);
+               sva_update_notify(s);
                return s->fails;
             }
          }
@@ -3318,6 +3354,7 @@ unsigned sva_tick(sva_t *s, uint64_t leaves, int disable)
             s->passes = ok ? 1 : 0;
             s->fails = (!ok && s->kind == SVA_ASSERT) ? 1 : 0;
             s->idle = (s->passes == 0 && s->fails == 0);
+            sva_update_notify(s);
             return s->fails;
          }
       }
@@ -3345,6 +3382,7 @@ unsigned sva_tick(sva_t *s, uint64_t leaves, int disable)
       s->nlive = 0;
       s->idle = !s->off;
       sva_compact(s);
+      sva_update_notify(s);
       return 0;
    }
    else if (disable == 2) {
@@ -3439,10 +3477,140 @@ unsigned sva_tick(sva_t *s, uint64_t leaves, int disable)
       vpasses > 0 && (s->has_pass || s->kind == SVA_EXPECT);
    s->idle = keep == 0 && passes == 0 && fails == 0 && !vacuous_seen
       && !s->off;
+   sva_update_notify(s);
    return fails;
 }
 
 bool sva_idle(const sva_t *s)
 {
    return s->idle;
+}
+
+int sva_nleaves(const sva_t *s)
+{
+   if (s == NULL || s->root < 0)
+      return -1;
+
+   int max_leaf = -1;
+   for (int i = 0; i < s->nnodes; i++) {
+      const sva_node_t *n = &(s->nodes[i]);
+      if (n->op == SVA_DLEAF)
+         return -1;
+      bool uses_leaf = (n->op == SVA_LEAF);
+      if (!uses_leaf && n->lo == 0) {
+         switch (n->op) {
+         case V_SVA_IF:
+         case V_SVA_ACCEPT_ON:
+         case V_SVA_SYNC_ACCEPT_ON:
+         case V_SVA_REJECT_ON:
+         case V_SVA_SYNC_REJECT_ON:
+            uses_leaf = true;
+            break;
+         default:
+            break;
+         }
+      }
+      if (uses_leaf) {
+         if (n->leaf < 0 || n->leaf >= SVA_MAX_LEAVES)
+            return -1;
+         if (n->leaf > max_leaf)
+            max_leaf = n->leaf;
+      }
+   }
+
+   return max_leaf + 1;
+}
+
+bool sva_probe_quiet(const sva_t *s, uint64_t *quiet_bits, int max_leaves)
+{
+   if (s == NULL || quiet_bits == NULL || s->root < 0)
+      return false;
+
+   if (s->kind == SVA_EXPECT || s->lmode || s->nlocals > 0 || s->nslots > 0
+       || s->nitems > 0 || s->has_callfn || s->wide)
+      return false;
+
+   if (max_leaves <= 0)
+      return false;
+   if (max_leaves > SVA_QUIET_MAX_LEAVES)
+      max_leaves = SVA_QUIET_MAX_LEAVES;
+
+   const int nleaves = sva_nleaves(s);
+   if (nleaves < 0 || nleaves > max_leaves)
+      return false;
+
+   const unsigned nmasks = 1u << nleaves;
+   const unsigned nwords = (nmasks + 63u) / 64u;
+   memset(quiet_bits, 0, nwords * sizeof(uint64_t));
+
+   // Scratch clone of the checker AST in clean idle / default control state.
+   // Not registered in all_svas and armed_ptr is NULL so probing is pure.
+   sva_t scratch = {
+      .kind      = s->kind,
+      .nodes     = s->nodes,
+      .nnodes    = s->nnodes,
+      .root      = s->root,
+      .vac_leaf  = s->vac_leaf,
+      .root_leaf = s->root_leaf,
+      .over_leaf = s->over_leaf,
+      .has_pass  = s->has_pass,
+      .atype     = s->atype,
+      .dtype     = s->dtype,
+      .probe_t   = -1,
+      .needed_t  = -1,
+      .slots_t   = -1,
+   };
+   sva_reset_control(&scratch);
+
+   const bool is_cover =
+      (s->kind == SVA_COVER_PROPERTY || s->kind == SVA_COVER_SEQUENCE);
+   bool any_quiet = false;
+
+   for (unsigned mask = 0; mask < nmasks; mask++) {
+      scratch.nticks = 0;
+      scratch.hbase = 0;
+      scratch.nlive = 0;
+      scratch.passes = 0;
+      scratch.vpasses = 0;
+      scratch.fails = 0;
+      scratch.nevents = 0;
+      scratch.idle = false;
+      for (int k = 0; k < nleaves; k++)
+         scratch.last_true[k] = -1;
+
+      (void)sva_tick(&scratch, (uint64_t)mask, 0);
+
+      bool quiet = (scratch.nlive == 0 && scratch.fails == 0
+                    && scratch.nevents == 0);
+      if (quiet && is_cover && scratch.passes > 0)
+         quiet = false;
+      if (quiet && !is_cover && scratch.has_pass
+          && ((scratch.pass_nv && scratch.passes > 0)
+              || (scratch.pass_vac && scratch.vpasses > 0)))
+         quiet = false;
+
+      if (quiet) {
+         quiet_bits[mask >> 6] |= UINT64_C(1) << (mask & 63u);
+         any_quiet = true;
+      }
+   }
+
+   free(scratch.hist);
+   free(scratch.live);
+   return any_quiet;
+}
+
+void sva_set_notify(sva_t *s, uint8_t *armed_ptr)
+{
+   if (s == NULL)
+      return;
+   s->armed_ptr = armed_ptr;
+   sva_update_notify(s);
+}
+
+sva_t *sva_for_proc(const void *proc)
+{
+   if (proc == NULL || proc_sva_map == NULL)
+      return NULL;
+   return hash_get(proc_sva_map, proc);
 }

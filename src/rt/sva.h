@@ -75,6 +75,8 @@ typedef enum {
 #define SVA_MAX_FCALLS 32      // Function calls in expressions with locals
 #define SVA_MAX_FARGS  6
 #define SVA_WORDS      16      // Largest width of a local variable is 1024
+#define SVA_QUIET_MAX_LEAVES 12
+#define SVA_QUIET_WORDS (((1u << SVA_QUIET_MAX_LEAVES) + 63u) / 64u)
 
 // Operators of the expressions which read local variables
 typedef enum {
@@ -128,5 +130,10 @@ void sva_free(sva_t *s);
 void sva_set_label(sva_t *s, const char *label);
 void sva_control(int ctype, unsigned atype, unsigned dtype, int levels,
                  const char *label);
+
+int sva_nleaves(const sva_t *s);
+bool sva_probe_quiet(const sva_t *s, uint64_t *quiet_bits, int max_leaves);
+void sva_set_notify(sva_t *s, uint8_t *armed_ptr);
+sva_t *sva_for_proc(const void *proc);
 
 #endif  // _RT_SVA_H
