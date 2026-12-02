@@ -44184,6 +44184,25 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
          vlog_island_plan_free(cplan);
       }
    }
+   else if (islands_enabled && is_gen_body
+            && vlog_svsim_design_fallback(cover_enabled(cover, COVER_MASK_ALL))
+               != SVSIM_FB_NONE
+            && vlog_body_has_sva_procs(body)) {
+      bool parent_owns = false;
+      const int nbody_stmts = vlog_stmts(body);
+      for (int i = 0; i < nbody_stmts && !parent_owns; i++) {
+         vlog_node_t s = vlog_stmt(body, i);
+         if (vlog_kind(s) == V_ALWAYS
+             && vlog_island_engine_proc_id(mc, qual, s, NULL) != 0)
+            parent_owns = true;
+      }
+      if (!parent_owns) {
+         st->island_ctx = vlog_island_lower_prepare_gen_ccones(
+            body, mu, cover_counts, defer_shared);
+         if (st->island_ctx != NULL && st->island_ctx->plan != NULL)
+            vlog_register_plan_ccones(mc, qual, st->island_ctx->plan);
+      }
+   }
 
    return st;
 }
@@ -44347,6 +44366,24 @@ void vlog_lower_instance_emit(vlog_inst_lower_t *st)
                break;
             if (island_ctx != NULL && hset_contains(island_ctx->fused_stmts, s))
                break;
+            if (island_ctx != NULL && island_ctx->owned_helper_stmts != NULL
+                && hset_contains(island_ctx->owned_helper_stmts, s))
+               break;
+            if (island_ctx != NULL && island_ctx->owned_ccone_stmts != NULL
+                && hset_contains(island_ctx->owned_ccone_stmts, s)) {
+               // Owned C-cone: only action blocks run in the kernel; keep
+               // signals read by action blocks published.
+               if (vlog_kind(s) == V_ALWAYS && vlog_stmts(s) >= 1
+                   && vlog_kind(vlog_stmt(s, 0)) == V_TIMING
+                   && vlog_stmts(vlog_stmt(s, 0)) >= 1) {
+                  vlog_node_t astmt = vlog_stmt(vlog_stmt(s, 0), 0);
+                  const int nconds = vlog_conds(astmt);
+                  for (int c = 0; c < nconds; c++)
+                     vlog_visit(vlog_cond(astmt, c),
+                                vlog_collect_unfused_reads_cb, &rc);
+               }
+               break;
+            }
             if (vlog_svsim_owns(svsim_ctx, s)
                 || vlog_svsim_owns_report(svsim_ctx, s))
                break;
@@ -45875,6 +45912,8 @@ static void vlog_lower_ccone_prepare_hist(vlog_gen_t *g,
    if (g->past == NULL)
       g->past = hash_new(MAX(8u, ccone->nhists * 2u));
 
+   const bool saved_sva = g->in_sva;
+   g->in_sva = true;
    for (uint32_t i = 0; i < ccone->nhists; i++) {
       const island_ccone_hist_t *h = &(ccone->hists[i]);
       mir_value_t arg = vlog_lower_rvalue(g, h->arg);
@@ -45903,6 +45942,7 @@ static void vlog_lower_ccone_prepare_hist(vlog_gen_t *g,
 
       hash_put(g->past, h->call, st);
    }
+   g->in_sva = saved_sva;
 }
 
 static void vlog_lower_ccone_leaf_mask(vlog_gen_t *g,

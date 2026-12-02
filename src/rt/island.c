@@ -298,6 +298,10 @@ typedef struct {
    rt_sdom_item_t *items;      // In domain order
    uint32_t        n_items;
    rt_island_t   **isls;       // Island of each plain domain
+   rt_island_t   **shadow_isls; // Plain islands with C-cone shadows
+   uint32_t        n_shadow_isls;
+   rt_island_t   **dis_isls;    // Plain islands with internal C-cone disables
+   uint32_t        n_dis_isls;
    uint64_t       *bits;       // n_doms + 1 bits
    uint32_t        n_words;
 } rt_sdom_prog_t;
@@ -354,6 +358,21 @@ typedef struct {
    rt_island_t *isl;
 } island_spec_ev_t;
 
+// C-cone clock group: one edge watch per unique (clk_sig, offset, posedge)
+// shared across all islands with concurrent SVA C-cones.
+typedef struct _rt_ccone_clk_group {
+   rt_island_mgr_t     *mgr;
+   rt_signal_t         *clk_sig;
+   int32_t              clk_sig_offset;
+   bool                 clk_posedge;
+   uint8_t              prev_clk;
+   bool                 reset_clk_edge;
+   bool                 in_pending_q;
+   rt_watch_t          *clk_watch;
+   rt_island_ccone_t  **ccones;
+   uint32_t             n_ccones;
+} rt_ccone_clk_group_t;
+
 struct _rt_island_mgr {
    rt_model_t             *model;
    hash_t                 *sig_map;
@@ -374,6 +393,12 @@ struct _rt_island_mgr {
    A(rt_island_domain_t *) ff_sample_q;
    A(rt_island_domain_t *) ff_commit_q;
    A(rt_island_domain_t *) report_hit_q;
+   A(rt_ccone_clk_group_t *) ccone_clk_groups;
+   A(rt_ccone_clk_group_t *) ccone_pending_q;
+   A(rt_island_t *)          dirty_shadow_in_q;
+   hash_t                   *verify_ccone_by_sva;
+   bool                      has_ccones;
+   bool                      ccone_groups_built;
    A(rt_super_island_t *)  clusters;
    A(rt_super_island_t *)  dirty_clusters;
    A(rt_super_domain_t *)  super_domains;
@@ -1547,10 +1572,84 @@ static void island_add_comb_flush_sig(rt_island_t *isl,
       island_add_obs_sig(isl, s->sig_idx);
 }
 
+static void island_snapshot_shadows_slow(rt_island_t *isl, uint64_t now)
+{
+   isl->shadow_step = now;
+   if (isl->shadow_state == NULL)
+      return;
+   const uint8_t *src = isl->state;
+   uint8_t *dst = isl->shadow_state;
+   const uint32_t n = isl->n_shadow_copies;
+   const rt_island_shadow_copy_t *sc = isl->shadow_copies;
+   for (uint32_t i = 0; i < n; i++, sc++) {
+      memcpy(dst + sc->dst_a, src + sc->src_a, sc->bytes);
+      if (sc->src_b != UINT32_MAX)
+         memcpy(dst + sc->dst_b, src + sc->src_b, sc->bytes);
+   }
+}
+
+static inline void island_snapshot_shadows(rt_island_t *isl)
+{
+   if (unlikely(isl->shadow_state != NULL)) {
+      const uint64_t now = model_now(isl->model, NULL);
+      if (unlikely(isl->shadow_step != now))
+         island_snapshot_shadows_slow(isl, now);
+   }
+}
+
+static inline uint8_t island_ccone_read_state_bit(const rt_island_t *isl,
+                                                  uint32_t sig_idx)
+{
+   const rt_island_sig_t *s = &(isl->sigs[sig_idx]);
+   const uint64_t a = *(const uint64_t *)(isl->state + s->a_off) & 1u;
+   const uint64_t b = (s->flags & RT_ISIG_TWO_STATE)
+      ? 0u : (*(const uint64_t *)(isl->state + s->b_off) & 1u);
+   return (uint8_t)(a | (b << 1));
+}
+
+__attribute__((noinline))
+static void island_ccone_note_dis_val(rt_island_t *isl, uint32_t sig_idx,
+                                      uint8_t sv_bit)
+{
+   for (uint32_t c = 0; c < isl->n_ccones; c++) {
+      rt_island_ccone_t *cc = &(isl->ccones[c]);
+      if (cc->dis_sig_idx != (int32_t)sig_idx || !cc->dis_probed)
+         continue;
+      const uint8_t cur_dis = (cc->dis_truth >> (sv_bit & 3u)) & 1u;
+      if (cur_dis != cc->prev_dis) {
+         cc->prev_dis = cur_dis;
+         if (cur_dis)
+            cc->sticky_disable = 1;
+      }
+   }
+}
+
+__attribute__((noinline))
+static void island_ccone_check_dis_sigs(rt_island_t *isl)
+{
+   for (uint32_t c = 0; c < isl->n_ccones; c++) {
+      rt_island_ccone_t *cc = &(isl->ccones[c]);
+      if (cc->dis_sig_idx < 0 || !cc->dis_probed)
+         continue;
+      const uint8_t sv_bit =
+         island_ccone_read_state_bit(isl, (uint32_t)cc->dis_sig_idx);
+      const uint8_t cur_dis = (cc->dis_truth >> sv_bit) & 1u;
+      if (cur_dis != cc->prev_dis) {
+         cc->prev_dis = cur_dis;
+         if (cur_dis)
+            cc->sticky_disable = 1;
+      }
+   }
+}
+
 static void island_input_dirty(rt_island_t *isl, const rt_island_sig_t *s)
 {
    island_mark_in_dirty(isl, s->in_idx);
    isl->has_dirty_inputs = true;
+   if (unlikely(isl->shadow_state != NULL && !isl->in_dirty_shadow_in_q)) {
+      isl->in_dirty_shadow_in_q = true;
+      APUSH(isl->mgr->dirty_shadow_in_q, isl);
+   }
    if (isl->cluster != NULL) {
       rt_super_island_t *cl = isl->cluster;
       cl->has_dirty_inputs = true;
@@ -1566,6 +1665,9 @@ void rt_island_input_watch_inline(rt_model_t *m, void *user, bool defer_comb)
    rt_island_sig_t *s = user;
    rt_island_t *isl = s->isl;
    WSTAT_COUNT(s, 0);
+   if (unlikely(isl->has_ccone_dis) && s->sig != NULL)
+      island_ccone_note_dis_val(isl, s->sig_idx,
+                                island_read_sv_bit(s->sig, s->sig_offset));
    if (unlikely(s->flags & RT_ISIG_ARM_EVT) && model_now(m, NULL) > 0) {
       // An always @(...) block waiting for this input runs even when the
       // value changes back before the island is evaluated (a variable
@@ -1898,6 +2000,27 @@ static void island_rst_watch_cb(uint64_t now, rt_signal_t *signal,
       island_dom_enqueue_sample(dom->isl->mgr, dom);
 }
 
+static inline void island_ccone_grp_enqueue(rt_ccone_clk_group_t *grp)
+{
+   if (!grp->in_pending_q) {
+      grp->in_pending_q = true;
+      APUSH(grp->mgr->ccone_pending_q, grp);
+   }
+}
+
+static void island_ccone_clk_watch_cb(uint64_t now, rt_signal_t *signal,
+                                      rt_watch_t *watch, void *user)
+{
+   rt_ccone_clk_group_t *grp = user;
+   const uint8_t cur = island_read_sv_bit(grp->clk_sig, grp->clk_sig_offset);
+   const bool hit = island_sv_edge_armed(grp->mgr, grp->clk_sig, now,
+                                         &grp->reset_clk_edge)
+      && island_edge_match(grp->prev_clk, cur, grp->clk_posedge);
+   grp->prev_clk = cur;
+   if (hit)
+      island_ccone_grp_enqueue(grp);
+}
+
 // The clock and reset watches of SV domains detect the edge when the
 // signal changes, as the trigger of an always process does, instead of when
 // their callback runs: a change and a change back in one region (two
@@ -1935,6 +2058,13 @@ bool rt_island_edge_watch_hit(rt_model_t *m, rt_watch_t *w)
                                              sdom->clk_sig_offset);
       edge = island_edge_match(sdom->prev_clk, cur, sdom->clk_posedge);
       sdom->prev_clk = cur;
+   }
+   else if (w->fn == island_ccone_clk_watch_cb) {
+      rt_ccone_clk_group_t *grp = user;
+      const uint8_t cur = island_read_sv_bit(grp->clk_sig,
+                                             grp->clk_sig_offset);
+      edge = island_edge_match(grp->prev_clk, cur, grp->clk_posedge);
+      grp->prev_clk = cur;
    }
    else {
       assert(w->fn == island_super_rst_watch_cb);
@@ -1976,6 +2106,13 @@ void rt_island_edge_watch_fire(rt_model_t *m, rt_watch_t *w, bool edge)
       if (island_sv_edge_armed(sdom->mgr, sdom->clk_sig, now,
                                &sdom->reset_clk_edge) && edge)
          island_sdom_hit(sdom->mgr, sdom);
+   }
+   else if (w->fn == island_ccone_clk_watch_cb) {
+      rt_ccone_clk_group_t *grp = w->user_data;
+      grp->prev_clk = island_read_sv_bit(grp->clk_sig, grp->clk_sig_offset);
+      if (island_sv_edge_armed(grp->mgr, grp->clk_sig, now,
+                               &grp->reset_clk_edge) && edge)
+         island_ccone_grp_enqueue(grp);
    }
    else {
       rt_super_domain_t *sdom = w->user_data;
@@ -2154,6 +2291,13 @@ void rt_island_mgr_free(rt_island_mgr_t *mgr)
       free(isl->fb_shadow);
       free(isl->sparse_ovf_entries);
       free(isl->sparse_ovf_data);
+      free(isl->shadow_state);
+      free(isl->shadow_copies);
+      for (uint32_t c = 0; c < isl->n_ccones; c++) {
+         free(isl->ccones[c].hist_state);
+         free(isl->ccones[c].dis_sigs);
+      }
+      free(isl->ccones);
       if (isl->spec != NULL) {
          free(isl->spec->b_off);
          free(isl->spec->ff_handles_b);
@@ -2161,6 +2305,15 @@ void rt_island_mgr_free(rt_island_mgr_t *mgr)
       island_spec_free(isl);
       island_afree(mgr, isl);
    }
+   for (unsigned i = 0; i < mgr->ccone_clk_groups.count; i++) {
+      free(mgr->ccone_clk_groups.items[i]->ccones);
+      free(mgr->ccone_clk_groups.items[i]);
+   }
+   ACLEAR(mgr->ccone_clk_groups);
+   ACLEAR(mgr->ccone_pending_q);
+   ACLEAR(mgr->dirty_shadow_in_q);
+   if (mgr->verify_ccone_by_sva != NULL)
+      hash_free(mgr->verify_ccone_by_sva);
    hash_free(mgr->sig_map);
    hash_free(mgr->alias_map);
    island_mem_free(mgr);
@@ -2550,6 +2703,109 @@ void rt_island_add_domain_report_read(void *handle, uint32_t dom_idx,
    rt_island_report_t *rep = &(dom->reports[rep_idx]);
    assert(rep->n_read_sigs < rep->cap_read_sigs);
    rep->read_sigs[rep->n_read_sigs++] = sig_idx;
+}
+
+void rt_island_set_ccones(void *handle, uint32_t shadow_bytes,
+                          uint32_t n_shadow_copies, uint32_t n_ccones)
+{
+   rt_island_t *isl = handle;
+   isl->shadow_bytes = shadow_bytes;
+   isl->shadow_step = 0;
+   if (shadow_bytes > 0)
+      isl->shadow_state = xcalloc(shadow_bytes);
+   isl->n_shadow_copies = n_shadow_copies;
+   if (n_shadow_copies > 0)
+      isl->shadow_copies = xcalloc_array(n_shadow_copies,
+                                         sizeof(rt_island_shadow_copy_t));
+   isl->n_ccones = n_ccones;
+   if (n_ccones > 0) {
+      isl->ccones = xcalloc_array(n_ccones, sizeof(rt_island_ccone_t));
+      isl->mgr->has_ccones = true;
+   }
+}
+
+void rt_island_add_shadow_copy(void *handle, uint32_t copy_idx,
+                               uint32_t sig_idx, uint32_t dst_a,
+                               uint32_t dst_b, sig_shared_t *sampled_ss,
+                               int32_t sampled_off)
+{
+   rt_island_t *isl = handle;
+   assert(copy_idx < isl->n_shadow_copies);
+   assert(sig_idx < isl->nsigs);
+
+   const rt_island_sig_t *s = &(isl->sigs[sig_idx]);
+   rt_island_shadow_copy_t *sc = &(isl->shadow_copies[copy_idx]);
+   sc->sig_idx = sig_idx;
+   sc->src_a = s->a_off;
+   sc->src_b = (s->flags & RT_ISIG_TWO_STATE) ? UINT32_MAX : s->b_off;
+   sc->dst_a = dst_a;
+   sc->dst_b = (s->flags & RT_ISIG_TWO_STATE) ? UINT32_MAX : dst_b;
+   sc->bytes = s->nwords * s->nelems * 8u;
+   sc->sampled_sig = sampled_ss != NULL
+      ? container_of(sampled_ss, rt_signal_t, shared) : NULL;
+   sc->sampled_off = sampled_off;
+   sc->is_ext_sampled = (sc->sampled_sig != NULL && sc->sampled_sig == s->sig
+                         && sampled_off == s->sig_offset);
+   if (sc->is_ext_sampled)
+      isl->has_ext_sampled = true;
+}
+
+void rt_island_add_ccone(void *handle, uint32_t cc_idx, uint32_t proc_id,
+                         uint32_t clk_sig_idx, uint32_t flags,
+                         jit_handle_t eval_handle, void *inst_ctx,
+                         jit_handle_t hist_init_handle, uint32_t hist_bytes,
+                         int32_t dis_sig_idx)
+{
+   rt_island_t *isl = handle;
+   assert(cc_idx < isl->n_ccones);
+   assert(clk_sig_idx < isl->nsigs);
+   if (isl->inst_ctx == NULL && inst_ctx != NULL)
+      isl->inst_ctx = inst_ctx;
+   assert(isl->inst_ctx != NULL);
+
+   rt_island_ccone_t *cc = &(isl->ccones[cc_idx]);
+   cc->isl = isl;
+   cc->proc_id = proc_id;
+   cc->clk_sig_idx = clk_sig_idx;
+   cc->flags = flags;
+   cc->eval_handle = eval_handle;
+   cc->hist_init_handle = hist_init_handle;
+   cc->hist_bytes = hist_bytes;
+   if (hist_bytes > 0)
+      cc->hist_state = xcalloc(hist_bytes);
+   cc->dis_sig_idx = dis_sig_idx;
+   if ((flags & RT_ICCONE_DISABLE_IN_ENGINE) && dis_sig_idx >= 0) {
+      assert((uint32_t)dis_sig_idx < isl->nsigs);
+      isl->has_ccone_dis = true;
+      const uint32_t df = isl->sigs[dis_sig_idx].flags;
+      if (df & (RT_ISIG_COMB_WRITTEN | RT_ISIG_FF_WRITTEN))
+         isl->has_ccone_dis_internal = true;
+   }
+
+   rt_engine_claim_proc(isl->model, isl->inst_ctx, proc_id);
+}
+
+void rt_island_set_ccone_disable_flag(void *handle, uint32_t cc_idx,
+                                      sig_shared_t *flag_ss, int32_t flag_off)
+{
+   rt_island_t *isl = handle;
+   assert(cc_idx < isl->n_ccones);
+   rt_island_ccone_t *cc = &(isl->ccones[cc_idx]);
+   cc->disable_flag_sig = flag_ss != NULL
+      ? container_of(flag_ss, rt_signal_t, shared) : NULL;
+   cc->disable_flag_off = flag_off;
+}
+
+void rt_island_add_ccone_dis_sig(void *handle, uint32_t cc_idx,
+                                 uint32_t sig_idx)
+{
+   rt_island_t *isl = handle;
+   assert(cc_idx < isl->n_ccones);
+   assert(sig_idx < isl->nsigs);
+   rt_island_ccone_t *cc = &(isl->ccones[cc_idx]);
+   cc->dis_sigs = xrealloc_array(cc->dis_sigs, cc->n_dis_sigs + 1u,
+                                 sizeof(uint32_t));
+   cc->dis_sigs[cc->n_dis_sigs++] = sig_idx;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -3517,6 +3773,7 @@ static inline void island_spec_sv_check_in(rt_island_t *isl,
 
 static void island_sync_in_sig(rt_island_t *isl, const rt_island_sig_t *s)
 {
+   island_snapshot_shadows(isl);
    island_sync_in_sig_raw(isl, s);
    island_spec_sv_check_in(isl, s);
 }
@@ -3719,6 +3976,7 @@ static void island_sync_in_sig_raw(rt_island_t *isl, const rt_island_sig_t *s)
 static inline void island_sync_in_desc(rt_island_t *isl,
                                        const rt_island_in_desc_t *d, bool act)
 {
+   island_snapshot_shadows(isl);
    WSTAT_COUNT(&(isl->sigs[d->sig_idx]), 1);
    if (likely(d->src != NULL)) {
       if (act)
@@ -3731,6 +3989,7 @@ static inline void island_sync_in_desc(rt_island_t *isl,
 
 static void island_sync_dirty_inputs(rt_island_t *isl)
 {
+   island_snapshot_shadows(isl);
    if (likely(isl->n_in_sigs <= 64)) {
       uint64_t msk = isl->dirty_in_mask;
       if (msk == 0)
@@ -4531,11 +4790,14 @@ static void island_restore_saved_force(uint8_t *base, const rt_island_sig_t *s,
 
 static void island_apply_forces_comb(rt_island_t *isl)
 {
+   island_snapshot_shadows(isl);
    for (uint32_t i = 0; i < isl->n_forces; i++) {
       rt_island_force_t *f = &(isl->forces[i]);
       const rt_island_sig_t *s = &(isl->sigs[f->sig_idx]);
       island_apply_force_entry(isl->state, s, f, false);
    }
+   if (unlikely(isl->has_ccone_dis))
+      island_ccone_check_dis_sigs(isl);
 }
 
 void rt_island_apply_forces(void *handle)
@@ -4810,6 +5072,7 @@ static inline bool island_copy_direct_sig_same(const rt_island_sig_t *src_s,
 {
    const rt_island_t *src_isl = src_s->isl;
    rt_island_t *dst_isl = dst_s->isl;
+   island_snapshot_shadows(dst_isl);
    if (src_s->flags & RT_ISIG_STD_LOGIC9) {
       const size_t total = (size_t)src_s->width * src_s->nelems * src_s->elem_size;
       if (!island_commit_bytes(dst_isl->state + dst_s->a_off,
@@ -4831,8 +5094,11 @@ static inline bool island_copy_direct_sig_same(const rt_island_sig_t *src_s,
             changed = true;
          }
       }
-      if (changed)
+      if (changed) {
          island_act_mark_sig(dst_isl, dst_s);
+         if (unlikely(dst_isl->has_ccone_dis))
+            island_ccone_check_dis_sigs(dst_isl);
+      }
       return changed;
    }
 
@@ -4845,8 +5111,11 @@ static inline bool island_copy_direct_sig_same(const rt_island_sig_t *src_s,
          changed = true;
       }
    }
-   if (changed)
+   if (changed) {
       island_spec_sv_check_in(dst_isl, dst_s);
+      if (unlikely(dst_isl->has_ccone_dis))
+         island_ccone_check_dis_sigs(dst_isl);
+   }
    return changed;   // Four-state: never a VHDL island signal
 }
 
@@ -4867,6 +5136,7 @@ static inline bool island_copy_direct_sig(const rt_island_sig_t *src_s,
 // island; RT_IDIR_NOWAKE when its comb function does not read the signal.
 static inline bool island_copy_direct_desc_sv(const rt_island_direct_desc_t *dd)
 {
+   island_snapshot_shadows(dd->dst_isl);
    const uint64_t *sa = (const uint64_t *)dd->src_a;
    const uint64_t *sb = (const uint64_t *)dd->src_b;
    uint64_t *da = (uint64_t *)dd->dst_a;
@@ -4896,6 +5166,8 @@ static inline bool island_copy_direct_desc_sv(const rt_island_direct_desc_t *dd)
    }
    if (unlikely(unk != 0) && (dd->dst_isl->spec_sv & RT_ISLAND_SPEC_SV_A))
       island_spec_sv_unclean_in(dd->dst_isl);
+   if (changed && unlikely(dd->dst_isl->has_ccone_dis))
+      island_ccone_check_dis_sigs(dd->dst_isl);
    return changed && !(dd->flags & RT_IDIR_NOWAKE);
 }
 
@@ -4935,47 +5207,56 @@ static inline bool island_copy_direct_desc(const rt_island_direct_desc_t *dd)
       return island_commit_bytes(dd->dst_a, dd->src_a, dd->count);
    }
 
+   if (unlikely(dd->dst_isl != NULL && dd->dst_isl->shadow_state != NULL))
+      island_snapshot_shadows(dd->dst_isl);
+
    const uint32_t total_words = dd->count;
    const uint64_t *sa = (const uint64_t *)dd->src_a;
    uint64_t *da = (uint64_t *)dd->dst_a;
 
    if (dd->flags & RT_IDIR_TWO_STATE) {
+      bool changed = false;
       if (likely(total_words == 1)) {
          if (da[0] != sa[0]) {
             da[0] = sa[0];
-            return true;
-         }
-         return false;
-      }
-      bool changed = false;
-      for (uint32_t i = 0; i < total_words; i++) {
-         if (da[i] != sa[i]) {
-            da[i] = sa[i];
             changed = true;
          }
       }
-      return changed;
+      else {
+         for (uint32_t i = 0; i < total_words; i++) {
+            if (da[i] != sa[i]) {
+               da[i] = sa[i];
+               changed = true;
+            }
+         }
+      }
+      if (changed && unlikely(dd->dst_isl != NULL && dd->dst_isl->has_ccone_dis))
+         island_ccone_check_dis_sigs(dd->dst_isl);
+      return changed && !(dd->flags & RT_IDIR_NOWAKE);
    }
 
    const uint64_t *sb = (const uint64_t *)dd->src_b;
    uint64_t *db = (uint64_t *)dd->dst_b;
+   bool changed = false;
    if (likely(total_words == 1)) {
       if (da[0] != sa[0] || db[0] != sb[0]) {
          da[0] = sa[0];
          db[0] = sb[0];
-         return true;
-      }
-      return false;
-   }
-   bool changed = false;
-   for (uint32_t i = 0; i < total_words; i++) {
-      if (da[i] != sa[i] || db[i] != sb[i]) {
-         da[i] = sa[i];
-         db[i] = sb[i];
          changed = true;
       }
    }
-   return changed;
+   else {
+      for (uint32_t i = 0; i < total_words; i++) {
+         if (da[i] != sa[i] || db[i] != sb[i]) {
+            da[i] = sa[i];
+            db[i] = sb[i];
+            changed = true;
+         }
+      }
+   }
+   if (changed && unlikely(dd->dst_isl != NULL && dd->dst_isl->has_ccone_dis))
+      island_ccone_check_dis_sigs(dd->dst_isl);
+   return changed && !(dd->flags & RT_IDIR_NOWAKE);
 }
 
 static inline void island_defer_dirty(rt_island_t *isl);
@@ -5414,6 +5695,11 @@ static void island_refresh_direct_comb_descs(rt_island_t *isl)
             if (dd->dst_isl == NULL)
                dd->flags |= RT_IDIR_NOWAKE;
             dd->dst_isl = disl;
+         }
+         if ((disl->shadow_state != NULL || disl->has_ccone_dis)
+             && dd->dst_isl == NULL) {
+            dd->dst_isl = disl;
+            dd->flags |= RT_IDIR_NOWAKE;
          }
          if (dst_s->flags & RT_ISIG_ACT) {
             assert(dst_s->sig_idx < (UINT32_C(1) << (32 - RT_IDIR_IDX_SHIFT)));
@@ -6520,6 +6806,7 @@ static bool island_spec_copy_mixed(const rt_island_sig_t *src_s,
    const uint32_t repr = RT_ISIG_TWO_STATE | RT_ISIG_STD_LOGIC9;
    const rt_island_t *src_isl = src_s->isl;
    rt_island_t *dst_isl = dst_s->isl;
+   island_snapshot_shadows(dst_isl);
    const uint32_t width = src_s->width, nelems = src_s->nelems;
    const uint32_t nwords = src_s->nwords;
    const size_t total = (size_t)width * nelems;
@@ -9756,6 +10043,363 @@ void rt_island_mem_unrelease(rt_model_t *m, rt_signal_t *sig)
       island_mem_unrelease(mgr, sig);
 }
 
+static void island_sync_sig_to_buf(uint8_t *dst_a_buf, uint8_t *dst_b_buf,
+                                   const rt_signal_t *sig, int32_t sig_offset,
+                                   uint32_t width, uint32_t nelems,
+                                   uint32_t nwords, bool two_state)
+{
+   uint64_t *dst_a = (uint64_t *)dst_a_buf;
+   uint64_t *dst_b = two_state ? NULL : (uint64_t *)dst_b_buf;
+
+   if (sig->shared.flags & SIG_F_PACKED) {
+      const uint32_t sig_w = sig->bit_width;
+      const uint32_t sig_nw = (sig_w + 63u) / 64u;
+      const bool sig_is4 = !!(sig->shared.flags & SIG_F_PACKED4);
+      const uint64_t *src_a = (const uint64_t *)sig->shared.data;
+      const uint64_t *src_b = sig_is4 ? src_a + sig_nw : NULL;
+
+      if (nelems == 1 && sig_offset == 0 && width == sig_w) {
+         const uint64_t top_mask = island_top_mask(width);
+         for (uint32_t w = 0; w < nwords; w++) {
+            const uint64_t msk = (w == nwords - 1) ? top_mask : ~UINT64_C(0);
+            uint64_t a = src_a[w] & msk;
+            uint64_t b = (src_b != NULL) ? (src_b[w] & msk) : 0;
+            if (two_state)
+               dst_a[w] = a & ~b;
+            else {
+               dst_a[w] = a;
+               dst_b[w] = b;
+            }
+         }
+         return;
+      }
+
+      for (uint32_t e = 0; e < nelems; e++) {
+         uint64_t *ea = dst_a + e * nwords;
+         uint64_t *eb = dst_b != NULL ? dst_b + e * nwords : NULL;
+         memset(ea, 0, nwords * sizeof(uint64_t));
+         if (eb != NULL)
+            memset(eb, 0, nwords * sizeof(uint64_t));
+         for (uint32_t i = 0; i < width; i++) {
+            const uint32_t msb_bit = (uint32_t)sig_offset + e * width + i;
+            const uint32_t sig_bit = sig_w - 1u - msb_bit;
+            const uint32_t dst_bit = width - 1u - i;
+            const uint64_t a = (src_a[sig_bit / 64u] >> (sig_bit & 63u)) & 1u;
+            const uint64_t b = src_b != NULL
+               ? ((src_b[sig_bit / 64u] >> (sig_bit & 63u)) & 1u) : 0;
+            const uint64_t aval = two_state ? (a & ~b) : a;
+            if (aval)
+               ea[dst_bit / 64u] |= UINT64_C(1) << (dst_bit & 63u);
+            if (eb != NULL && b)
+               eb[dst_bit / 64u] |= UINT64_C(1) << (dst_bit & 63u);
+         }
+      }
+      return;
+   }
+
+   const uint8_t *bytes = sig->shared.data + sig_offset;
+   for (uint32_t e = 0; e < nelems; e++) {
+      uint64_t *ea = dst_a + e * nwords;
+      uint64_t *eb = dst_b != NULL ? dst_b + e * nwords : NULL;
+      memset(ea, 0, nwords * sizeof(uint64_t));
+      if (eb != NULL)
+         memset(eb, 0, nwords * sizeof(uint64_t));
+      const uint8_t *ebytes = bytes + (size_t)e * width;
+      for (uint32_t i = 0; i < width; i++) {
+         const uint8_t raw = ebytes[i];
+         const uint32_t bit = width - 1u - i;
+         const uint64_t a = raw & 1u;
+         const uint64_t b = (raw >> 1) & 1u;
+         const uint64_t aval = two_state ? (a & ~b) : a;
+         if (aval)
+            ea[bit / 64u] |= UINT64_C(1) << (bit & 63u);
+         if (eb != NULL && b)
+            eb[bit / 64u] |= UINT64_C(1) << (bit & 63u);
+      }
+   }
+}
+
+static bool island_read_disable_flag(rt_signal_t *sig, int32_t offset)
+{
+   if (sig == NULL)
+      return false;
+   if (sig->shared.flags & SIG_F_PACKED) {
+      const uint32_t sig_w = sig->bit_width;
+      const uint32_t sig_nw = (sig_w + 63u) / 64u;
+      const uint64_t *src_a = (const uint64_t *)sig->shared.data;
+      const uint64_t *src_b = (sig->shared.flags & SIG_F_PACKED4)
+         ? src_a + sig_nw : NULL;
+      if (offset == 0 && sig_w <= 64u) {
+         const uint64_t msk = island_top_mask(sig_w);
+         const uint64_t a = src_a[0] & msk;
+         const uint64_t b = src_b != NULL ? (src_b[0] & msk) : 0;
+         return (a & ~b) != 0;
+      }
+      for (uint32_t i = 0; i < 32u && (uint32_t)offset + i < sig_w; i++) {
+         const uint32_t sig_bit = sig_w - 1u - ((uint32_t)offset + i);
+         const uint64_t a = (src_a[sig_bit / 64u] >> (sig_bit & 63u)) & 1u;
+         const uint64_t b = src_b != NULL
+            ? ((src_b[sig_bit / 64u] >> (sig_bit & 63u)) & 1u) : 0;
+         if (a & ~b)
+            return true;
+      }
+      return false;
+   }
+
+   const uint8_t *bytes = sig->shared.data + offset;
+   const uint32_t n = MIN(32u, signal_width(sig) - (uint32_t)offset);
+   for (uint32_t i = 0; i < n; i++) {
+      if ((bytes[i] & 3u) == 1u)
+         return true;
+   }
+   return false;
+}
+
+static void island_clear_disable_flag(rt_model_t *m, rt_signal_t *sig,
+                                      int32_t offset)
+{
+   if (sig == NULL)
+      return;
+   if (sig->shared.flags & SIG_F_PACKED) {
+      const uint32_t w = MIN(32u, sig->bit_width - (uint32_t)offset);
+      rt_island_deposit_unowned_packed(m, sig, (uint32_t)offset, w, 0, 0,
+                                       PACK_SRC_SCALAR | PACK_SRC_VEC2);
+   }
+   else {
+      const uint32_t n = MIN(32u, signal_width(sig) - (uint32_t)offset);
+      uint8_t zeros[32] = { 0 };
+      deposit_signal(m, sig, zeros, offset, n);
+   }
+}
+
+static void island_probe_ccone_disable(jit_t *jit, rt_island_t *isl,
+                                       rt_island_ccone_t *cc)
+{
+   if (cc->dis_probed || cc->dis_sig_idx < 0)
+      return;
+
+   const rt_island_sig_t *s = &(isl->sigs[cc->dis_sig_idx]);
+   const bool two_state = !!(s->flags & RT_ISIG_TWO_STATE);
+   uint64_t *ap = (uint64_t *)(isl->state + s->a_off);
+   uint64_t *bp = two_state ? NULL : (uint64_t *)(isl->state + s->b_off);
+   const uint64_t saved_a = *ap;
+   const uint64_t saved_b = bp != NULL ? *bp : 0;
+
+   uint8_t stack_hist[256];
+   uint8_t *heap_hist = NULL;
+   uint8_t *tmp_hist = NULL;
+   if (cc->hist_bytes > 0) {
+      if (cc->hist_bytes <= sizeof(stack_hist))
+         tmp_hist = stack_hist;
+      else
+         tmp_hist = heap_hist = xmalloc(cc->hist_bytes);
+      memset(tmp_hist, 0, cc->hist_bytes);
+   }
+
+   tlab_t null_tlab = jit_null_tlab(jit);
+   uint8_t truth = 0;
+   const uint32_t nvals = two_state ? 2u : 4u;
+   for (uint32_t v = 0; v < nvals; v++) {
+      *ap = (v & 1u);
+      if (bp != NULL)
+         *bp = ((v >> 1) & 1u);
+      uint64_t out_buf[3] = { 0, 0, 0 };
+      jit_scalar_t args[5] = {
+         { .pointer = isl->inst_ctx },
+         { .pointer = isl->state },
+         { .pointer = isl->shadow_state != NULL ? isl->shadow_state : isl->state },
+         { .pointer = tmp_hist },
+         { .pointer = out_buf },
+      };
+      jit_scalar_t res = { .integer = 0 };
+      if (jit_vfastcall(jit, cc->eval_handle, args, 5, &res, 1, &null_tlab)
+          && out_buf[2] != 0)
+         truth |= (uint8_t)(1u << v);
+   }
+   if (two_state) {
+      // Map X/Z to 0 (2-state coercion)
+      if (truth & 1u)
+         truth |= (1u << 2) | (1u << 3);
+   }
+
+   *ap = saved_a;
+   if (bp != NULL)
+      *bp = saved_b;
+   free(heap_hist);
+
+   cc->dis_truth = truth;
+   cc->dis_probed = true;
+}
+
+static void island_build_ccone_clk_groups(rt_island_mgr_t *mgr)
+{
+   if (!mgr->has_ccones)
+      return;
+
+   rt_model_t *m = mgr->model;
+   if (mgr->ccone_groups_built) {
+      for (unsigned i = 0; i < mgr->ccone_clk_groups.count; i++) {
+         rt_ccone_clk_group_t *grp = mgr->ccone_clk_groups.items[i];
+         grp->prev_clk = island_initial_prev_domain_bit(m, grp->clk_sig,
+                                                        grp->clk_sig_offset, 0);
+         grp->reset_clk_edge = false;
+         grp->in_pending_q = false;
+      }
+      return;
+   }
+
+   for (unsigned i = 0; i < mgr->islands.count; i++) {
+      rt_island_t *isl = mgr->islands.items[i];
+      for (uint32_t c = 0; c < isl->n_ccones; c++) {
+         rt_island_ccone_t *cc = &(isl->ccones[c]);
+         const rt_island_sig_t *cs = &(isl->sigs[cc->clk_sig_idx]);
+         if (cs->sig == NULL)
+            continue;
+         const bool posedge = !!(cc->flags & RT_ICCONE_CLK_POSEDGE);
+         rt_ccone_clk_group_t *grp = NULL;
+         for (unsigned g = 0; g < mgr->ccone_clk_groups.count; g++) {
+            rt_ccone_clk_group_t *cand = mgr->ccone_clk_groups.items[g];
+            if (cand->clk_sig == cs->sig
+                && cand->clk_sig_offset == cs->sig_offset
+                && cand->clk_posedge == posedge) {
+               grp = cand;
+               break;
+            }
+         }
+         if (grp == NULL) {
+            grp = xcalloc(sizeof(rt_ccone_clk_group_t));
+            grp->mgr = mgr;
+            grp->clk_sig = cs->sig;
+            grp->clk_sig_offset = cs->sig_offset;
+            grp->clk_posedge = posedge;
+            grp->prev_clk = island_initial_prev_domain_bit(m, cs->sig,
+                                                           cs->sig_offset, 0);
+            grp->clk_watch = watch_new(m, island_ccone_clk_watch_cb, grp,
+                                       WATCH_EVENT, 1);
+            watch_set_inline_edge(grp->clk_watch, true);
+            if (cs->sig->shared.flags & SIG_F_PACKED)
+               model_set_event_cb(m, cs->sig, 0, 1, grp->clk_watch);
+            else
+               model_set_event_cb(m, cs->sig, cs->sig_offset, 1,
+                                  grp->clk_watch);
+            APUSH(mgr->ccone_clk_groups, grp);
+         }
+         grp->ccones = xrealloc_array(grp->ccones, grp->n_ccones + 1u,
+                                      sizeof(rt_island_ccone_t *));
+         grp->ccones[grp->n_ccones++] = cc;
+      }
+   }
+   mgr->ccone_groups_built = true;
+}
+
+static void island_reset_ccones(rt_island_mgr_t *mgr)
+{
+   if (!mgr->has_ccones)
+      return;
+
+   mgr->ccone_pending_q.count = 0;
+   mgr->dirty_shadow_in_q.count = 0;
+   if (mgr->verify_ccone_by_sva != NULL) {
+      hash_free(mgr->verify_ccone_by_sva);
+      mgr->verify_ccone_by_sva = NULL;
+   }
+
+   rt_model_t *m = mgr->model;
+   jit_t *jit = rt_island_model_jit(m);
+   tlab_t null_tlab = jit_null_tlab(jit);
+
+   for (unsigned i = 0; i < mgr->islands.count; i++) {
+      rt_island_t *isl = mgr->islands.items[i];
+      isl->in_dirty_shadow_in_q = false;
+      if (isl->n_ccones == 0)
+         continue;
+
+      // Populate time-0 Preponed shadow_state from initial $sampled.* values
+      // (exact match with kernel reset_scope) before hist_init runs.
+      isl->shadow_step = 0;
+      if (isl->shadow_state != NULL) {
+         for (uint32_t k = 0; k < isl->n_shadow_copies; k++) {
+            const rt_island_shadow_copy_t *sc = &(isl->shadow_copies[k]);
+            const rt_island_sig_t *s = &(isl->sigs[sc->sig_idx]);
+            if (sc->sampled_sig != NULL) {
+               const bool two_state = !!(s->flags & RT_ISIG_TWO_STATE);
+               island_sync_sig_to_buf(
+                  isl->shadow_state + sc->dst_a,
+                  two_state ? NULL : (isl->shadow_state + sc->dst_b),
+                  sc->sampled_sig, sc->sampled_off, s->width, s->nelems,
+                  s->nwords, two_state);
+            }
+            else {
+               memcpy(isl->shadow_state + sc->dst_a, isl->state + sc->src_a,
+                      sc->bytes);
+               if (sc->src_b != UINT32_MAX)
+                  memcpy(isl->shadow_state + sc->dst_b, isl->state + sc->src_b,
+                         sc->bytes);
+            }
+         }
+      }
+
+      for (uint32_t c = 0; c < isl->n_ccones; c++) {
+         rt_island_ccone_t *cc = &(isl->ccones[c]);
+         cc->eval_func = NULL;
+         cc->eval_fn = NULL;
+         cc->sticky_disable = 0;
+         cc->verify_flag_seen = false;
+         cc->verify_armed_valid = false;
+         cc->proc = rt_engine_get_proc(m, isl->inst_ctx, cc->proc_id);
+         cc->sva = sva_for_proc(cc->proc);
+         if (cc->sva != NULL) {
+            if (!cc->quiet_probed) {
+               cc->has_quiet = sva_probe_quiet(cc->sva, cc->quiet_bits,
+                                               SVA_QUIET_MAX_LEAVES);
+               cc->quiet_probed = true;
+            }
+            sva_set_notify(cc->sva, &cc->armed);
+            if (mgr->checker_verify) {
+               if (mgr->verify_ccone_by_sva == NULL)
+                  mgr->verify_ccone_by_sva = hash_new(64);
+               hash_put(mgr->verify_ccone_by_sva, cc->sva, cc);
+            }
+         }
+
+         if (cc->hist_init_handle != JIT_HANDLE_INVALID && cc->hist_state != NULL) {
+            memset(cc->hist_state, 0, cc->hist_bytes);
+            jit_scalar_t hargs[3] = {
+               { .pointer = isl->inst_ctx },
+               { .pointer = isl->shadow_state != NULL ? isl->shadow_state : isl->state },
+               { .pointer = cc->hist_state },
+            };
+            jit_scalar_t hres = { .integer = 0 };
+            (void)jit_vfastcall(jit, cc->hist_init_handle, hargs, 3,
+                                &hres, 1, &null_tlab);
+         }
+
+         if ((cc->flags & RT_ICCONE_DISABLE_IN_ENGINE) && cc->dis_sig_idx >= 0) {
+            island_probe_ccone_disable(jit, isl, cc);
+            const uint8_t sv_bit =
+               island_ccone_read_state_bit(isl, (uint32_t)cc->dis_sig_idx);
+            cc->prev_dis = (cc->dis_truth >> sv_bit) & 1u;
+         }
+      }
+
+      // Now that hist_init has captured the reset-time $sampled.* initial
+      // history, mirror post-init isl->state into shadow_state for step 0
+      // (matching $postponed_a's initial 0ms+0 always_comb copy).
+      if (isl->shadow_state != NULL) {
+         for (uint32_t k = 0; k < isl->n_shadow_copies; k++) {
+            const rt_island_shadow_copy_t *sc = &(isl->shadow_copies[k]);
+            memcpy(isl->shadow_state + sc->dst_a, isl->state + sc->src_a,
+                   sc->bytes);
+            if (sc->src_b != UINT32_MAX)
+               memcpy(isl->shadow_state + sc->dst_b, isl->state + sc->src_b,
+                      sc->bytes);
+         }
+      }
+   }
+
+   island_build_ccone_clk_groups(mgr);
+}
+
 void rt_island_reset_all(rt_island_mgr_t *mgr)
 {
    if (mgr == NULL)
@@ -9907,6 +10551,8 @@ void rt_island_reset_all(rt_island_mgr_t *mgr)
       isl->in_cl_dirty_in = false;
    }
 
+   island_reset_ccones(mgr);
+
    // Re-scan observed status now that all child scopes have run map_signal
    // and sched_event (rt_island_finish ran per-scope before child init).
    mgr->has_vhdl = false;
@@ -9948,6 +10594,22 @@ void rt_island_reset_all(rt_island_mgr_t *mgr)
                   if (sig != NULL)
                      rt_island_on_observer_attached(mgr->model, sig);
                }
+            }
+         }
+         for (uint32_t k = 0; k < isl->n_shadow_copies; k++) {
+            rt_signal_t *sig = isl->sigs[isl->shadow_copies[k].sig_idx].sig;
+            if (sig != NULL)
+               rt_island_on_observer_attached(mgr->model, sig);
+         }
+         for (uint32_t c = 0; c < isl->n_ccones; c++) {
+            const rt_island_ccone_t *cc = &(isl->ccones[c]);
+            rt_signal_t *csig = isl->sigs[cc->clk_sig_idx].sig;
+            if (csig != NULL)
+               rt_island_on_observer_attached(mgr->model, csig);
+            for (uint32_t k = 0; k < cc->n_dis_sigs; k++) {
+               rt_signal_t *dsig = isl->sigs[cc->dis_sigs[k]].sig;
+               if (dsig != NULL)
+                  rt_island_on_observer_attached(mgr->model, dsig);
             }
          }
       }
@@ -10327,6 +10989,29 @@ void rt_island_mark_sv_reset_edges(rt_island_mgr_t *mgr)
             sd->reset_rst_edge = true;
       }
    }
+   for (unsigned i = 0; i < mgr->ccone_clk_groups.count; i++) {
+      rt_ccone_clk_group_t *grp = mgr->ccone_clk_groups.items[i];
+      grp->reset_clk_edge = false;
+      if (grp->clk_sig != NULL
+          && island_read_sv_bit(grp->clk_sig, grp->clk_sig_offset) != grp->prev_clk)
+         grp->reset_clk_edge = true;
+   }
+   if (mgr->has_ccones) {
+      for (unsigned i = 0; i < mgr->islands.count; i++) {
+         rt_island_t *isl = mgr->islands.items[i];
+         if (!isl->has_ccone_dis)
+            continue;
+         for (uint32_t c = 0; c < isl->n_ccones; c++) {
+            rt_island_ccone_t *cc = &(isl->ccones[c]);
+            if (cc->dis_sig_idx < 0 || !cc->dis_probed)
+               continue;
+            const uint8_t sv_bit =
+               island_ccone_read_state_bit(isl, (uint32_t)cc->dis_sig_idx);
+            cc->prev_dis = (cc->dis_truth >> sv_bit) & 1u;
+            cc->sticky_disable = 0;
+         }
+      }
+   }
 }
 
 bool rt_island_has_dirty(const rt_island_mgr_t *mgr)
@@ -10653,9 +11338,15 @@ static inline bool island_call_comb(jit_t *jit, rt_model_t *m, rt_island_t *isl,
                                     tlab_t *tlab)
 {
    ISTAT(island_stats_eval(isl));
+   island_snapshot_shadows(isl);
+   bool ok;
    if (isl->act_on)
-      return island_call_comb_act(jit, m, isl, tlab);
-   return island_call_comb_raw(jit, m, isl, tlab);
+      ok = island_call_comb_act(jit, m, isl, tlab);
+   else
+      ok = island_call_comb_raw(jit, m, isl, tlab);
+   if (ok && unlikely(isl->has_ccone_dis_internal))
+      island_ccone_check_dis_sigs(isl);
+   return ok;
 }
 
 static void island_sched_out_sig(rt_model_t *m, rt_island_t *isl,
@@ -13303,6 +13994,7 @@ static inline void island_commit_desc(rt_model_t *m, rt_island_t *isl,
 static void island_commit_domain(rt_model_t *m, rt_island_domain_t *dom)
 {
    rt_island_t *isl = dom->isl;
+   island_snapshot_shadows(isl);
    if (unlikely(dom->spec_held_w))
       island_spec_ff_unhold(dom);
    const bool has_forces = isl->has_forces;
@@ -13338,6 +14030,8 @@ static void island_commit_domain(rt_model_t *m, rt_island_domain_t *dom)
 
    if (comb_need_eval && isl->eval_handle != JIT_HANDLE_INVALID)
       island_mark_dirty(isl);
+   if (unlikely(isl->has_ccone_dis_internal))
+      island_ccone_check_dis_sigs(isl);
 }
 
 static void island_sdom_prog_clear(rt_sdom_prog_t *p)
@@ -13349,6 +14043,8 @@ static void island_sdom_prog_clear(rt_sdom_prog_t *p)
    free(p->arms);
    free(p->items);
    free(p->isls);
+   free(p->shadow_isls);
+   free(p->dis_isls);
    free(p->bits);
    memset(p, 0, sizeof(rt_sdom_prog_t));
 }
@@ -13406,6 +14102,8 @@ static void island_sdom_prog_build(rt_super_domain_t *sd)
    A(uint64_t *) resets = AINIT;
    A(rt_sdom_arm_t) arms = AINIT;
    A(rt_sdom_item_t) items = AINIT;
+   A(rt_island_t *) shadow_isls = AINIT;
+   A(rt_island_t *) dis_isls = AINIT;
 
    for (uint32_t k = 0; k < n; k++) {
       const rt_island_domain_t *dom = sd->doms[k];
@@ -13419,6 +14117,20 @@ static void island_sdom_prog_build(rt_super_domain_t *sd)
 
       p->isls[k] = isl;
       p->n_plain++;
+      if (isl->shadow_state != NULL) {
+         bool seen = false;
+         for (unsigned si = 0; si < shadow_isls.count && !seen; si++)
+            seen = (shadow_isls.items[si] == isl);
+         if (!seen)
+            APUSH(shadow_isls, isl);
+      }
+      if (isl->has_ccone_dis_internal) {
+         bool seen = false;
+         for (unsigned di = 0; di < dis_isls.count && !seen; di++)
+            seen = (dis_isls.items[di] == isl);
+         if (!seen)
+            APUSH(dis_isls, isl);
+      }
       const uint32_t delta = (uint32_t)(isl->next_state - isl->state);
       for (uint32_t j = 0; j < dom->n_glitch_resets; j++)
          APUSH(resets, (uint64_t *)(isl->next_state + dom->glitch_resets[j]));
@@ -13448,6 +14160,8 @@ static void island_sdom_prog_build(rt_super_domain_t *sd)
    p->resets = resets.items; p->n_resets = resets.count;
    p->arms = arms.items;     p->n_arms = arms.count;
    p->items = items.items;   p->n_items = items.count;
+   p->shadow_isls = shadow_isls.items; p->n_shadow_isls = shadow_isls.count;
+   p->dis_isls = dis_isls.items;       p->n_dis_isls = dis_isls.count;
 }
 
 static inline void island_sdom_prog_mark(rt_island_t *isl)
@@ -13477,6 +14191,10 @@ static inline uint32_t island_sdom_next_bit(rt_sdom_prog_t *p, uint32_t *w,
 static void island_commit_sdom_prog(rt_model_t *m, rt_super_domain_t *sd)
 {
    rt_sdom_prog_t *p = sd->prog;
+   if (unlikely(p->n_shadow_isls > 0)) {
+      for (uint32_t i = 0; i < p->n_shadow_isls; i++)
+         island_snapshot_shadows(p->shadow_isls[i]);
+   }
    uint64_t *restrict bits = p->bits;
 
    for (uint32_t i = 0; i < p->n_resets; i++) {
@@ -13537,6 +14255,10 @@ static void island_commit_sdom_prog(rt_model_t *m, rt_super_domain_t *sd)
             island_sdom_prog_mark(p->isls[k]);
          } while (msk != 0);
       }
+      if (unlikely(p->n_dis_isls > 0)) {
+         for (uint32_t i = 0; i < p->n_dis_isls; i++)
+            island_ccone_check_dis_sigs(p->dis_isls[i]);
+      }
       return;
    }
 
@@ -13569,6 +14291,10 @@ static void island_commit_sdom_prog(rt_model_t *m, rt_super_domain_t *sd)
       }
       if (comb_need_eval)
          island_sdom_prog_mark(isl);
+   }
+   if (unlikely(p->n_dis_isls > 0)) {
+      for (uint32_t i = 0; i < p->n_dis_isls; i++)
+         island_ccone_check_dis_sigs(p->dis_isls[i]);
    }
 }
 
@@ -13634,6 +14360,318 @@ void rt_island_commit_ff(rt_model_t *m, rt_island_mgr_t *mgr, tlab_t *tlab)
       }
       else
          island_eval_dirty_clusters(jit, m, mgr, tlab, false);
+   }
+}
+
+bool rt_island_has_pending_ccones(const rt_island_mgr_t *mgr)
+{
+   return mgr != NULL && mgr->ccone_pending_q.count > 0;
+}
+
+static uint64_t island_ccone_dis_sig_hash(rt_island_t *isl,
+                                          const rt_island_ccone_t *cc)
+{
+   if (cc->n_dis_sigs == 0)
+      return 0;
+   if (unlikely(isl->has_dirty_inputs)) {
+      island_sync_dirty_inputs(isl);
+      isl->has_dirty_inputs = false;
+   }
+   uint64_t h = UINT64_C(14695981039346656037);
+   for (uint32_t k = 0; k < cc->n_dis_sigs; k++) {
+      rt_island_sig_t *ds = &(isl->sigs[cc->dis_sigs[k]]);
+      if (unlikely(ds->in_defer_in) && ds->sig != NULL)
+         island_sync_in_sig(isl, ds);
+      const uint32_t nw = ds->nwords * ds->nelems;
+      const uint64_t *ap = (const uint64_t *)(isl->state + ds->a_off);
+      for (uint32_t w = 0; w < nw; w++) {
+         h ^= ap[w];
+         h *= UINT64_C(1099511628211);
+      }
+      if (!(ds->flags & RT_ISIG_TWO_STATE)) {
+         const uint64_t *bp = (const uint64_t *)(isl->state + ds->b_off);
+         for (uint32_t w = 0; w < nw; w++) {
+            h ^= bp[w];
+            h *= UINT64_C(1099511628211);
+         }
+      }
+   }
+   return h;
+}
+
+bool rt_island_verify_ccone_pre_clear(rt_island_mgr_t *mgr, const sva_t *sva)
+{
+   if (mgr == NULL || mgr->verify_ccone_by_sva == NULL || sva == NULL)
+      return false;
+   rt_island_ccone_t *cc = hash_get(mgr->verify_ccone_by_sva, sva);
+   if (cc == NULL)
+      return false;
+   if (cc->disable_flag_sig != NULL
+       && island_read_disable_flag(cc->disable_flag_sig, cc->disable_flag_off))
+      cc->verify_flag_seen = true;
+   cc->verify_armed_pre = cc->armed;
+   cc->verify_dis_hash = island_ccone_dis_sig_hash(cc->isl, cc);
+   cc->verify_armed_valid = true;
+   return true;
+}
+
+static bool island_eval_ccones_inner(jit_t *jit, rt_model_t *m,
+                                     rt_island_mgr_t *mgr, tlab_t *tlab)
+{
+   const unsigned n_grp = mgr->ccone_pending_q.count;
+   if (n_grp == 0)
+      return true;
+
+   const bool can_claim = rt_engine_can_claim(m);
+   const bool verify = mgr->checker_verify;
+
+   tlab_t null_tlab;
+   tlab_t *use_tlab = tlab;
+   if (unlikely(use_tlab == NULL)) {
+      null_tlab = jit_null_tlab(jit);
+      use_tlab = &null_tlab;
+   }
+
+   for (unsigned g = 0; g < n_grp; g++) {
+      rt_ccone_clk_group_t *grp = mgr->ccone_pending_q.items[g];
+      grp->in_pending_q = false;
+
+      if (!can_claim && !verify)
+         continue;
+
+      for (uint32_t c = 0; c < grp->n_ccones; c++) {
+         rt_island_ccone_t *cc = grp->ccones[c];
+         rt_island_t *isl = cc->isl;
+
+         // Ensure shadow_state holds the Preponed value of this step
+         island_snapshot_shadows(isl);
+
+         // Parent-scope $sampled.* signals are already Preponed shadows
+         // maintained by the parent's $postponed_a helper (including its
+         // 0ms+0 initial update); mirror their current value into shadow_state.
+         if (unlikely(isl->has_ext_sampled) && isl->shadow_state != NULL) {
+            if (unlikely(isl->has_dirty_inputs)) {
+               island_sync_dirty_inputs(isl);
+               isl->has_dirty_inputs = false;
+            }
+            for (uint32_t k = 0; k < isl->n_shadow_copies; k++) {
+               const rt_island_shadow_copy_t *sc = &(isl->shadow_copies[k]);
+               if (!sc->is_ext_sampled)
+                  continue;
+               rt_island_sig_t *s = &(isl->sigs[sc->sig_idx]);
+               if (unlikely(s->in_defer_in) && s->sig != NULL)
+                  island_sync_in_sig(isl, s);
+               memcpy(isl->shadow_state + sc->dst_a, isl->state + sc->src_a,
+                      sc->bytes);
+               if (sc->src_b != UINT32_MAX)
+                  memcpy(isl->shadow_state + sc->dst_b, isl->state + sc->src_b,
+                         sc->bytes);
+            }
+         }
+
+         // Ensure live state is current for disable iff evaluation
+         if (cc->flags & RT_ICCONE_HAS_DISABLE) {
+            if (unlikely(isl->has_dirty_inputs)) {
+               island_sync_dirty_inputs(isl);
+               isl->has_dirty_inputs = false;
+            }
+            for (uint32_t k = 0; k < cc->n_dis_sigs; k++) {
+               rt_island_sig_t *ds = &(isl->sigs[cc->dis_sigs[k]]);
+               if (unlikely(ds->in_defer_in) && ds->sig != NULL)
+                  island_sync_in_sig(isl, ds);
+            }
+         }
+
+         if (unlikely(cc->sva == NULL)) {
+            cc->proc = rt_engine_get_proc(m, isl->inst_ctx, cc->proc_id);
+            cc->sva = sva_for_proc(cc->proc);
+            if (cc->sva != NULL) {
+               if (!cc->quiet_probed) {
+                  cc->has_quiet = sva_probe_quiet(cc->sva, cc->quiet_bits,
+                                                  SVA_QUIET_MAX_LEAVES);
+                  cc->quiet_probed = true;
+               }
+               sva_set_notify(cc->sva, &cc->armed);
+            }
+         }
+
+         uint64_t out_buf[3] = { 0, 0, 0 };
+         uint8_t *sh = isl->shadow_state != NULL ? isl->shadow_state : isl->state;
+         if (likely(island_batch_args != NULL)) {
+            jit_scalar_t *args = island_batch_args;
+            args[0].pointer = isl->inst_ctx;
+            args[1].pointer = isl->state;
+            args[2].pointer = sh;
+            args[3].pointer = cc->hist_state;
+            args[4].pointer = out_buf;
+            if (likely(cc->eval_fn != NULL))
+               (*cc->eval_fn)(cc->eval_func, NULL, args, use_tlab);
+            else {
+               jit_call_args_guarded(jit, cc->eval_handle, args, use_tlab);
+               cc->eval_func = jit_try_resolve_native(jit, cc->eval_handle,
+                                                      &cc->eval_fn);
+            }
+            if (tlab != NULL
+                && unlikely(tlab->alloc != 0 || tlab->mem_dirty != 0))
+               tlab_reset(tlab);
+         }
+         else {
+            jit_scalar_t args[5] = {
+               { .pointer = isl->inst_ctx },
+               { .pointer = isl->state },
+               { .pointer = sh },
+               { .pointer = cc->hist_state },
+               { .pointer = out_buf },
+            };
+            jit_scalar_t res = { .integer = 0 };
+            if (!jit_vfastcall(jit, cc->eval_handle, args, 5, &res, 1,
+                               use_tlab))
+               return false;
+            if (tlab != NULL
+                && unlikely(tlab->alloc != 0 || tlab->mem_dirty != 0))
+               tlab_reset(tlab);
+         }
+
+         const uint64_t leaf_mask = out_buf[0];
+         const uint64_t unk_mask = out_buf[1];
+         const bool live_dis = (out_buf[2] != 0);
+
+         int disable_val = 0;
+         bool post_kernel_dis = false;
+         if (cc->flags & RT_ICCONE_HAS_DISABLE) {
+            if (unlikely(verify) && cc->verify_armed_valid
+                && island_ccone_dis_sig_hash(isl, cc) != cc->verify_dis_hash)
+               post_kernel_dis = true;
+            if (cc->flags & RT_ICCONE_DISABLE_IN_ENGINE) {
+               const bool sticky = (cc->sticky_disable != 0);
+               cc->sticky_disable = 0;
+               disable_val = live_dis ? 1 : (sticky ? 2 : 0);
+            }
+            else {
+               bool flag_set = false;
+               if (cc->disable_flag_sig != NULL) {
+                  if (unlikely(verify)) {
+                     flag_set = cc->verify_flag_seen
+                        || island_read_disable_flag(cc->disable_flag_sig,
+                                                    cc->disable_flag_off);
+                     cc->verify_flag_seen = false;
+                  }
+                  else {
+                     flag_set = island_read_disable_flag(cc->disable_flag_sig,
+                                                         cc->disable_flag_off);
+                     if (flag_set && can_claim)
+                        island_clear_disable_flag(m, cc->disable_flag_sig,
+                                                  cc->disable_flag_off);
+                  }
+               }
+               disable_val = live_dis ? 1 : (flag_set ? 2 : 0);
+            }
+         }
+
+         uint8_t armed = cc->armed;
+         if (unlikely(verify) && cc->verify_armed_valid) {
+            armed = cc->verify_armed_pre;
+            cc->verify_armed_valid = false;
+         }
+         const bool quiet_hit = (unk_mask == 0 && cc->has_quiet
+            && leaf_mask < (UINT64_C(1) << SVA_QUIET_MAX_LEAVES)
+            && ((cc->quiet_bits[leaf_mask >> 6] >> (leaf_mask & 63u)) & 1u));
+         const bool fast_quiet = (armed == 0)
+            && (disable_val == 1 || quiet_hit);
+
+         if (unlikely(verify)) {
+            rt_checker_verify_ccone_engine(m, cc->sva, cc->proc, leaf_mask,
+                                           unk_mask, disable_val, armed,
+                                           fast_quiet, post_kernel_dis);
+            continue;
+         }
+
+         if (fast_quiet)
+            continue;
+
+         if (likely(cc->sva != NULL && cc->proc != NULL))
+            rt_model_push_sva_batch(m, cc->sva, leaf_mask, disable_val,
+                                    cc->proc, true);
+      }
+   }
+
+   if (mgr->ccone_pending_q.count > n_grp) {
+      memmove(mgr->ccone_pending_q.items, mgr->ccone_pending_q.items + n_grp,
+              (mgr->ccone_pending_q.count - n_grp)
+              * sizeof(rt_ccone_clk_group_t *));
+      mgr->ccone_pending_q.count -= n_grp;
+   }
+   else
+      mgr->ccone_pending_q.count = 0;
+
+   return true;
+}
+
+static void island_eval_ccones_tramp(void *arg)
+{
+   island_eval_guard_ctx_t *g = arg;
+   island_jit_guarded = true;
+   jit_batch_ctx_t batch;
+   jit_batch_begin(g->jit, &batch);
+   island_batch_args = batch.args;
+   g->ok = island_eval_ccones_inner(g->jit, g->m, g->mgr, g->tlab);
+   island_batch_args = NULL;
+   jit_batch_end(&batch);
+}
+
+bool rt_island_eval_ccones(jit_t *jit, rt_model_t *m, rt_island_mgr_t *mgr,
+                           tlab_t *tlab)
+{
+   if (mgr == NULL || mgr->ccone_pending_q.count == 0)
+      return true;
+   if (mgr->fast && !island_jit_guarded) {
+      island_eval_guard_ctx_t g = {
+         .jit = jit, .m = m, .mgr = mgr, .tlab = tlab, .ok = false,
+      };
+      const bool ran = jit_run_guarded(jit, island_eval_ccones_tramp, &g);
+      island_jit_guarded = false;
+      island_batch_args = NULL;
+      return ran && g.ok;
+   }
+   return island_eval_ccones_inner(jit, m, mgr, tlab);
+}
+
+void rt_island_end_of_step(rt_model_t *m, rt_island_mgr_t *mgr)
+{
+   if (mgr == NULL || !mgr->has_ccones)
+      return;
+
+   // Flush any deferred or lazy input changes on C-cone islands so isl->state
+   // holds the exact end-of-step values before the next time step starts.
+   if (unlikely(mgr->defer_in_q.count > 0)) {
+      unsigned keep = 0;
+      for (unsigned i = 0; i < mgr->defer_in_q.count; i++) {
+         rt_island_sig_t *s = mgr->defer_in_q.items[i];
+         rt_island_t *isl = s->isl;
+         if (isl->shadow_state != NULL) {
+            s->in_defer_in = false;
+            if (likely(isl->in_descs != NULL))
+               island_sync_in_desc(isl, &(isl->in_descs[s->in_idx]),
+                                   isl->act_on);
+            else if (s->sig != NULL)
+               island_sync_in_sig(isl, s);
+         }
+         else
+            mgr->defer_in_q.items[keep++] = s;
+      }
+      mgr->defer_in_q.count = keep;
+   }
+
+   if (unlikely(mgr->dirty_shadow_in_q.count > 0)) {
+      for (unsigned i = 0; i < mgr->dirty_shadow_in_q.count; i++) {
+         rt_island_t *isl = mgr->dirty_shadow_in_q.items[i];
+         isl->in_dirty_shadow_in_q = false;
+         if (isl->has_dirty_inputs) {
+            island_sync_dirty_inputs(isl);
+            isl->has_dirty_inputs = false;
+         }
+      }
+      mgr->dirty_shadow_in_q.count = 0;
    }
 }
 
@@ -14111,6 +15149,7 @@ static void island_write_bits_slice(rt_island_t *isl, rt_island_sig_t *s,
                                     bool is_packed_src, uint32_t total_src_w,
                                     bool is_force)
 {
+   island_snapshot_shadows(isl);
    island_act_invalidate(isl);
    rt_island_force_t *f = NULL;
    if (is_force)
@@ -14229,6 +15268,8 @@ static void island_write_bits_slice(rt_island_t *isl, rt_island_sig_t *s,
    }
 
    island_spec_sv_check_in(isl, s);
+   if (unlikely(isl->has_ccone_dis))
+      island_ccone_check_dis_sigs(isl);
 }
 
 bool rt_island_vpi_put(rt_model_t *m, rt_signal_t *sig,
@@ -14387,6 +15428,7 @@ static void island_apply_deferred_puts(rt_island_mgr_t *mgr)
    for (unsigned i = 0; i < n; i++) {
       island_defer_put_t *d = &(mgr->defer_put_q.items[i]);
       rt_island_t *isl = d->isl;
+      island_snapshot_shadows(isl);
       for (int part = 0; part < (d->has_b ? 2 : 1); part++) {
          uint8_t *state = isl->state + (part ? d->b_off : d->a_off);
          const uint8_t *diff = d->buf + 2 * part * d->bytes;
@@ -14694,6 +15736,7 @@ bool rt_island_release_slice(rt_model_t *m, rt_signal_t *sig,
          continue;
 
       rt_island_force_t *f = &(isl->forces[fidx]);
+      island_snapshot_shadows(isl);
       island_act_invalidate(isl);
       // VHDL signals restore their underlying driving value upon release
       // (IEEE 1076), whereas SV variables retain the forced value until the

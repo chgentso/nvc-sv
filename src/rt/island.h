@@ -22,6 +22,7 @@
 #include "jit/jit.h"
 #include "rt/defs.h"
 #include "rt/model.h"
+#include "rt/sva.h"
 
 #include <stdint.h>
 
@@ -114,6 +115,57 @@ typedef struct {
    uint32_t  n_read_sigs;
    uint32_t  cap_read_sigs;
 } rt_island_report_t;
+
+// Flags of rt_island_ccone_t
+#define RT_ICCONE_CLK_POSEDGE       (1u << 0)
+#define RT_ICCONE_HAS_DISABLE       (1u << 1)
+#define RT_ICCONE_DISABLE_IN_ENGINE (1u << 2)
+#define RT_ICCONE_HAS_PASS_ACTION   (1u << 3)
+#define RT_ICCONE_IS_COVER          (1u << 4)
+
+typedef struct {
+   uint32_t     sig_idx;
+   uint32_t     src_a;
+   uint32_t     src_b;      // UINT32_MAX if two-state
+   uint32_t     dst_a;
+   uint32_t     dst_b;      // UINT32_MAX if two-state
+   uint32_t     bytes;
+   rt_signal_t *sampled_sig; // Initial $sampled.x signal for t=0 / hist_init
+   int32_t      sampled_off;
+   bool         is_ext_sampled; // sig itself is parent-scope $sampled.*
+} rt_island_shadow_copy_t;
+
+typedef struct _rt_island_ccone {
+   struct _rt_island  *isl;
+   uint32_t            proc_id;
+   uint32_t            clk_sig_idx;
+   uint32_t            flags;
+   jit_handle_t        eval_handle;
+   void               *eval_func;
+   jit_fast_entry_fn_t eval_fn;
+   jit_handle_t        hist_init_handle;
+   uint8_t            *hist_state;
+   uint32_t            hist_bytes;
+   int32_t             dis_sig_idx;       // 1-bit disable_in_engine sig or -1
+   rt_signal_t        *disable_flag_sig;  // Kernel $disableN sig or NULL
+   int32_t             disable_flag_off;
+   uint32_t           *dis_sigs;          // All disable_sigs (for unprune/sync)
+   uint32_t            n_dis_sigs;
+   rt_proc_t          *proc;
+   sva_t              *sva;
+   uint8_t             armed;             // Updated via sva_set_notify
+   uint8_t             dis_truth;         // 4-bit truth table over 1-bit SV val
+   uint8_t             prev_dis;          // Last disable truth of dis_sig_idx
+   uint8_t             sticky_disable;    // Async disable latched between ticks
+   bool                quiet_probed;
+   bool                has_quiet;
+   bool                dis_probed;
+   bool                verify_flag_seen;  // NVC_CHECKER_VERIFY=1 pre-clear snap
+   bool                verify_armed_valid;
+   uint8_t             verify_armed_pre;
+   uint64_t            verify_dis_hash;
+   uint64_t            quiet_bits[SVA_QUIET_WORDS];
+} rt_island_ccone_t;
 
 #define RT_IFF_STD_LOGIC9   (1u << 0)
 #define RT_IFF_TWO_STATE    (1u << 1)
@@ -429,6 +481,18 @@ typedef struct _rt_island {
    rt_island_copy_t      *copies;
    uint32_t               n_copies;
    struct _island_clk_group *clk_fanout;   // RT_ISIG_CLK_FANOUT groups
+   // Concurrent SVA C-cone state (copy-before-first-touch shadows & checkers)
+   uint8_t               *shadow_state;
+   uint64_t               shadow_step;
+   uint32_t               shadow_bytes;
+   rt_island_shadow_copy_t *shadow_copies;
+   uint32_t               n_shadow_copies;
+   rt_island_ccone_t     *ccones;
+   uint32_t               n_ccones;
+   bool                   in_dirty_shadow_in_q;
+   bool                   has_ccone_dis;          // Any disable_in_engine C-cone
+   bool                   has_ccone_dis_internal; // Written by comb/FF inside isl
+   bool                   has_ext_sampled;        // Any parent-scope $sampled.*
 } rt_island_t;
 
 // Flags of rt_island_set_reset_comb
@@ -534,13 +598,13 @@ struct _rt_island_spec {
 };
 
 typedef struct _rt_island_mgr rt_island_mgr_t;
-typedef struct _sva sva_t;
 
 typedef struct {
    sva_t     *sva;
    uint64_t   leaves;
    int        disable;
    rt_proc_t *proc;
+   bool       engine_owned;
 } rt_sva_batch_item_t;
 
 rt_island_mgr_t *rt_island_mgr_new(rt_model_t *m);
@@ -562,6 +626,11 @@ bool rt_island_has_report_hits(const rt_island_mgr_t *mgr);
 void rt_island_flush_reports(rt_model_t *m, rt_island_mgr_t *mgr);
 bool rt_island_has_ff_commits(const rt_island_mgr_t *mgr);
 void rt_island_commit_ff(rt_model_t *m, rt_island_mgr_t *mgr, tlab_t *tlab);
+bool rt_island_has_pending_ccones(const rt_island_mgr_t *mgr);
+bool rt_island_eval_ccones(jit_t *jit, rt_model_t *m, rt_island_mgr_t *mgr,
+                           tlab_t *tlab);
+void rt_island_end_of_step(rt_model_t *m, rt_island_mgr_t *mgr);
+bool rt_island_verify_ccone_pre_clear(rt_island_mgr_t *mgr, const sva_t *sva);
 uint32_t rt_island_eval_sva_batch(jit_t *jit, rt_model_t *m,
                                   rt_island_mgr_t **mgr_p,
                                   rt_sva_batch_item_t *items, uint32_t count,
@@ -637,6 +706,21 @@ void rt_island_add_domain_report(void *handle, uint32_t dom_idx,
                                  uint32_t n_reads);
 void rt_island_add_domain_report_read(void *handle, uint32_t dom_idx,
                                       uint32_t rep_idx, uint32_t sig_idx);
+void rt_island_set_ccones(void *handle, uint32_t shadow_bytes,
+                          uint32_t n_shadow_copies, uint32_t n_ccones);
+void rt_island_add_shadow_copy(void *handle, uint32_t copy_idx,
+                               uint32_t sig_idx, uint32_t dst_a,
+                               uint32_t dst_b, sig_shared_t *sampled_ss,
+                               int32_t sampled_off);
+void rt_island_add_ccone(void *handle, uint32_t cc_idx, uint32_t proc_id,
+                         uint32_t clk_sig_idx, uint32_t flags,
+                         jit_handle_t eval_handle, void *inst_ctx,
+                         jit_handle_t hist_init_handle, uint32_t hist_bytes,
+                         int32_t dis_sig_idx);
+void rt_island_set_ccone_disable_flag(void *handle, uint32_t cc_idx,
+                                      sig_shared_t *flag_ss, int32_t flag_off);
+void rt_island_add_ccone_dis_sig(void *handle, uint32_t cc_idx,
+                                 uint32_t sig_idx);
 void rt_island_finish(void *handle);
 void rt_island_set_variant_a(void *handle, jit_handle_t eval_handle,
                              jit_handle_t eval_handle_h,
@@ -689,5 +773,11 @@ void rt_checker_verify_engine_hit(rt_model_t *m, void *scope_ctx,
 void rt_checker_verify_kernel_hit(rt_model_t *m, void *scope_ctx,
                                   uint32_t proc_id);
 void rt_checker_verify_step_end(rt_model_t *m);
+void rt_model_push_sva_batch(rt_model_t *m, sva_t *sva, uint64_t leaves,
+                             int disable, rt_proc_t *proc, bool engine_owned);
+void rt_checker_verify_ccone_engine(rt_model_t *m, const sva_t *sva,
+                                    rt_proc_t *proc, uint64_t leaves,
+                                    uint64_t unk, int disable, uint8_t armed,
+                                    bool fast_quiet, bool post_kernel_dis);
 
 #endif  // _RT_ISLAND_H

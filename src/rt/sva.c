@@ -3614,3 +3614,30 @@ sva_t *sva_for_proc(const void *proc)
       return NULL;
    return hash_get(proc_sva_map, proc);
 }
+
+bool sva_has_action(const sva_t *s)
+{
+   if (s == NULL)
+      return false;
+   if (sva_result(s, SVA_RESULT_FAIL_ACTIONS) != 0 || s->nevents != 0)
+      return true;
+   if (s->has_pass && sva_result(s, SVA_RESULT_PASS_ACTIONS) != 0)
+      return true;
+   return false;
+}
+
+bool sva_was_quiet(const sva_t *s)
+{
+   if (s == NULL)
+      return true;
+   if (s->nlive != 0 || s->fails != 0 || s->nevents != 0)
+      return false;
+   const bool is_cover =
+      (s->kind == SVA_COVER_PROPERTY || s->kind == SVA_COVER_SEQUENCE);
+   if (is_cover && s->passes > 0)
+      return false;
+   if (!is_cover && s->has_pass
+       && ((s->pass_nv && s->passes > 0) || (s->pass_vac && s->vpasses > 0)))
+      return false;
+   return true;
+}

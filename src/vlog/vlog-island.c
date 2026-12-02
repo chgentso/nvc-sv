@@ -129,6 +129,7 @@ typedef struct {
    hset_t            *expanded_gens;
    hash_t            *gen_orig_map;
    bool               flat;          // One island, no size budget
+   bool               gen_ccone;     // C-cone-only generate-body analysis
 } analyze_ctx_t;
 
 const char *vlog_island_sig_eject_str(island_sig_eject_reason_t r)
@@ -5798,9 +5799,15 @@ static bool ccone_check_expr(ccone_expr_ctx_t *ec, vlog_node_t v)
                d = orig;
             }
             else if (ident_starts_with(vlog_ident(d), ident_new("$sampled."))) {
-               // $sampled.* backed by a non-module / hier-ref source
-               ec->ok = false;
-               return false;
+               if (ec->ctx->gen_ccone) {
+                  // Parent-scope $sampled.* is kept current by parent helper
+                  sampled_var = d;
+               }
+               else {
+                  // $sampled.* backed by a non-module / hier-ref source
+                  ec->ok = false;
+                  return false;
+               }
             }
          }
 
@@ -6199,6 +6206,85 @@ static void ccone_free_fields(island_ccone_t *c)
    free(c->disable_decls);
    free(c->disable_sigs);
    free(c->hists);
+}
+
+static int32_t ccone_ensure_island_sig(const analyze_ctx_t *ctx,
+                                       const vlog_island_plan_t *plan,
+                                       uint32_t isl_idx, vlog_node_t decl,
+                                       bool is_clk)
+{
+   vlog_island_t *isl = plan->islands[isl_idx];
+   const int32_t existing = ccone_find_island_sig(isl, decl);
+   if (existing >= 0)
+      return existing;
+
+   if (decl == NULL)
+      return -1;
+
+   // Never import a signal owned exclusively as an unpublished internal of
+   // another island in the same module.
+   for (uint32_t j = 0; j < plan->nislands; j++) {
+      if (j == isl_idx)
+         continue;
+      const int32_t oi = ccone_find_island_sig(plan->islands[j], decl);
+      if (oi >= 0 && plan->islands[j]->sigs[oi].kind == ISIG_INTERNAL)
+         return -1;
+   }
+
+   const int gs = find_sig_idx(ctx, decl);
+   if (gs < 0)
+      return -1;
+   const sig_meta_t *sm = &(ctx->sigs[gs]);
+   if (sm->width == 0 || sm->nelems == 0
+       || sm->eject_reason == ISIG_EJ_NETTYPE
+       || sm->eject_reason == ISIG_EJ_UNSUPPORTED_TYPE)
+      return -1;
+
+   const uint32_t idx = isl->nsigs++;
+   isl->sigs = xrealloc_array(isl->sigs, isl->nsigs, sizeof(island_sig_t));
+   island_sig_t *dst = &(isl->sigs[idx]);
+   memset(dst, 0, sizeof(*dst));
+
+   dst->decl = sm->decl;
+   dst->port = sm->port;
+   dst->name = sm->name;
+   dst->gen_path = sm->gen_path;
+   dst->orig_name = sm->orig_name;
+   dst->width = sm->width;
+   dst->nelems = sm->nelems;
+   dst->two_state = sm->two_state
+      || (opt_get_int(OPT_TWO_STATE) >= TWO_STATE_ISLANDS);
+   dst->is_external = sm->is_external;
+   dst->eject_reason = sm->eject_reason;
+   dst->nwords = (sm->width + 63u) / 64u;
+   dst->rtl_only = false;
+
+   if (sm->is_inout) {
+      dst->kind = ISIG_BOUNDARY_INOUT;
+      isl->n_boundary_inout++;
+   }
+   else if (is_clk) {
+      dst->kind = ISIG_CLOCK;
+      isl->n_clock_sigs++;
+   }
+   else {
+      dst->kind = ISIG_BOUNDARY_IN;
+      isl->n_boundary_in++;
+   }
+
+   uint32_t offset = ALIGN_UP(isl->state_bytes, 8u);
+   const uint32_t plane_bytes = dst->nwords * dst->nelems * 8u;
+   dst->a_off = offset;
+   offset += plane_bytes;
+   if (!dst->two_state) {
+      dst->b_off = offset;
+      offset += plane_bytes;
+   }
+   else
+      dst->b_off = UINT32_MAX;
+   isl->state_bytes = offset;
+
+   return (int32_t)idx;
 }
 
 static island_ccone_t ccone_clone_for_island(const island_ccone_t *src,
@@ -6601,7 +6687,7 @@ static void analyze_ccones(const analyze_ctx_t *ctx, vlog_island_plan_t *plan)
             }
          }
          if (!conflict)
-            island_idx = candidate;
+            island_idx = candidate >= 0 ? candidate : 0;
       }
 
       vlog_node_t tick_sync_stmt = NULL;
@@ -6758,6 +6844,27 @@ static void analyze_ccones(const analyze_ctx_t *ctx, vlog_island_plan_t *plan)
       hset_free(ku.used_ticks);
    }
 
+   // If a module has eligible C-cones but zero RTL islands (e.g. wrapper
+   // modules with ASSERT_KNOWN on ports/submodules), create a checker-only
+   // island so the island runtime can evaluate its C-cones and retire helpers.
+   if (plan->nislands == 0 && ccones.count > 0) {
+      vlog_island_t *isl = xcalloc(sizeof(vlog_island_t));
+      isl->mod_name = vlog_has_ident2(ctx->body)
+         ? vlog_ident2(ctx->body) : vlog_ident(ctx->body);
+      isl->body_name = vlog_ident(ctx->body);
+      isl->island_id = 0;
+      isl->gen_orig_map = ctx->gen_orig_map;
+      isl->header_bytes = 8u;
+      isl->state_bytes = 8u;
+
+      plan->islands = xcalloc_array(1, sizeof(vlog_island_t *));
+      plan->islands[0] = isl;
+      plan->nislands = 1;
+
+      for (uint32_t i = 0; i < ccones.count; i++)
+         ccones.items[i].island_idx = 0;
+   }
+
    plan->ccones = ccones.items;
    plan->nccones = ccones.count;
    plan->ccone_helpers = helpers.items;
@@ -6777,6 +6884,15 @@ static void analyze_ccones(const analyze_ctx_t *ctx, vlog_island_plan_t *plan)
          const island_ccone_t *c = &(plan->ccones[i]);
          if (c->island_idx != (int32_t)k)
             continue;
+
+         // Ensure C-cone clock, sampled reads, and disable signals exist in
+         // the owning island as read-only inputs if not already present.
+         (void)ccone_ensure_island_sig(ctx, plan, k, c->clock_decl, true);
+         for (uint32_t r = 0; r < c->nread_decls; r++)
+            (void)ccone_ensure_island_sig(ctx, plan, k, c->read_decls[r], false);
+         for (uint32_t r = 0; r < c->ndisable_decls; r++)
+            (void)ccone_ensure_island_sig(ctx, plan, k, c->disable_decls[r],
+                                          false);
 
          island_ccone_t cloned = ccone_clone_for_island(c, isl);
          APUSH(ic, cloned);
@@ -6949,6 +7065,134 @@ vlog_island_plan_t *vlog_island_analyze(vlog_node_t body, bool is_mixed)
 vlog_island_plan_t *vlog_island_analyze_flat(vlog_node_t body, bool is_mixed)
 {
    return island_analyze(body, is_mixed, true);
+}
+
+static void gen_ccone_collect_ext_sig_cb(vlog_node_t v, void *user)
+{
+   if (vlog_kind(v) != V_REF || !vlog_has_ref(v))
+      return;
+
+   analyze_ctx_t *ctx = user;
+   vlog_node_t d = unwrap_decl(vlog_ref(v));
+   if (d == NULL)
+      return;
+   const vlog_kind_t k = vlog_kind(d);
+   if (k != V_NET_DECL && k != V_VAR_DECL)
+      return;
+   if (find_sig_idx(ctx, d) >= 0)
+      return;
+
+   uint32_t idx = ctx->nsigs++;
+   if (idx >= ctx->cap_sigs) {
+      ctx->cap_sigs = MAX(16u, ctx->cap_sigs * 2u);
+      ctx->sigs = xrealloc_array(ctx->sigs, ctx->cap_sigs, sizeof(sig_meta_t));
+   }
+
+   sig_meta_t *s = &(ctx->sigs[idx]);
+   memset(s, 0, sizeof(*s));
+   s->decl = d;
+   s->name = vlog_ident(d);
+   s->is_external = true;
+   hash_put(ctx->decl_map, d, (void *)(uintptr_t)(idx + 1));
+
+   if (sig_type_is_nettype(d)) {
+      s->eligible = false;
+      mark_sig_external(s, ISIG_EJ_NETTYPE);
+   }
+   else {
+      island_sig_eject_reason_t r = ISIG_EJ_NONE;
+      if (check_sig_type_eligible(d, &s->width, &s->nelems, &s->two_state, &r))
+         s->eligible = true;
+      else {
+         s->eligible = false;
+         mark_sig_external(s, r);
+      }
+   }
+}
+
+// C-cone-only analysis for an unexpanded generate body (VLOG_F_GEN_BODY):
+// collects local and parent-scope signals referenced by SVA assertions and
+// their helpers, classifies C-cones, and builds a single checker-only island.
+vlog_island_plan_t *vlog_island_analyze_gen_ccones(vlog_node_t body)
+{
+   if (body == NULL || (vlog_flags(body) & (VLOG_F_INTERFACE | VLOG_F_CHECKER)))
+      return NULL;
+
+   analyze_ctx_t ctx = {
+      .body      = body,
+      .gen_ccone = true,
+   };
+
+   collect_module_sigs(&ctx);
+
+   const int nstmts = vlog_stmts(body);
+   A(proc_meta_t) procs = AINIT;
+   bool any_sva = false;
+
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(body, i);
+      const vlog_kind_t sk = vlog_kind(s);
+      if (sk != V_ALWAYS && sk != V_ASSIGN && sk != V_INITIAL && sk != V_FINAL)
+         continue;
+
+      island_proc_eject_reason_t reason = IPROC_EJ_UNSUPPORTED_STMT;
+      if (sk == V_ALWAYS) {
+         if (vlog_has_ident(s)) {
+            const char *pname = istr(vlog_ident(s));
+            if (strncmp(pname, "$postponed_a", 12) == 0
+                || strncmp(pname, "$tick_sync", 10) == 0
+                || strncmp(pname, "$disable_watch", 14) == 0)
+               reason = IPROC_EJ_SVA_HELPER;
+         }
+         if (reason == IPROC_EJ_UNSUPPORTED_STMT
+             && vlog_subkind(s) == V_ALWAYS_PLAIN && vlog_stmts(s) == 1) {
+            vlog_node_t t = vlog_stmt(s, 0);
+            if (vlog_kind(t) == V_TIMING && vlog_stmts(t) >= 1) {
+               const vlog_kind_t ak = vlog_kind(vlog_stmt(t, 0));
+               if (ak == V_ASSERT || ak == V_ASSUME || ak == V_COVER) {
+                  reason = IPROC_EJ_SVA_KERNEL;
+                  any_sva = true;
+               }
+            }
+         }
+         if (reason == IPROC_EJ_SVA_HELPER || reason == IPROC_EJ_SVA_KERNEL)
+            vlog_visit(s, gen_ccone_collect_ext_sig_cb, &ctx);
+      }
+
+      proc_meta_t pm = {
+         .stmt         = s,
+         .orig_stmt    = s,
+         .eligible     = false,
+         .eject_reason = reason,
+         .island_idx   = -1,
+         .clk_sig_idx  = -1,
+         .rst_sig_idx  = -1,
+      };
+      APUSH(procs, pm);
+   }
+
+   ctx.procs = procs.items;
+   ctx.nprocs = procs.count;
+
+   vlog_island_plan_t *plan = NULL;
+   if (any_sva) {
+      plan = xcalloc(sizeof(vlog_island_plan_t));
+      plan->mod_name = vlog_has_ident2(body) ? vlog_ident2(body)
+                                             : vlog_ident(body);
+      plan->body_name = vlog_ident(body);
+      plan->n_total_procs = ctx.nprocs;
+      analyze_ccones(&ctx, plan);
+      if (plan->nccones == 0 || plan->nislands == 0) {
+         vlog_island_plan_free(plan);
+         plan = NULL;
+      }
+   }
+
+   free(ctx.procs);
+   free(ctx.sigs);
+   hash_free(ctx.decl_map);
+
+   return plan;
 }
 
 // --2state=islands: the processes the shared (flat) analysis finds eligible.

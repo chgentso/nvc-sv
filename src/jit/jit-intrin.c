@@ -5307,6 +5307,62 @@ static void sv_island_add_domain_report_read(jit_func_t *func,
    args[0].integer = 0;
 }
 
+static void sv_island_set_ccones(jit_func_t *func, jit_anchor_t *caller,
+                                 jit_scalar_t *args, tlab_t *tlab)
+{
+   x_sv_island_set_ccones(args[0].pointer, (uint32_t)args[1].integer,
+                          (uint32_t)args[2].integer, (uint32_t)args[3].integer);
+   args[0].integer = 0;
+}
+
+static void sv_island_add_shadow_copy(jit_func_t *func, jit_anchor_t *caller,
+                                      jit_scalar_t *args, tlab_t *tlab)
+{
+   x_sv_island_add_shadow_copy(args[0].pointer, (uint32_t)args[1].integer,
+                               (uint32_t)args[2].integer,
+                               (uint32_t)args[3].integer,
+                               (uint32_t)args[4].integer,
+                               args[5].pointer, (int32_t)args[6].integer);
+   args[0].integer = 0;
+}
+
+static void sv_island_add_ccone(jit_func_t *func, jit_anchor_t *caller,
+                                jit_scalar_t *args, tlab_t *tlab)
+{
+   x_sv_island_add_ccone(args[0].pointer, (uint32_t)args[1].integer,
+                         (uint32_t)args[2].integer, (uint32_t)args[3].integer,
+                         (uint32_t)args[4].integer, args[5].pointer,
+                         args[6].pointer, (uint32_t)args[7].integer,
+                         (int32_t)args[8].integer);
+   args[0].integer = 0;
+}
+
+static void sv_island_set_ccone_disable_flag(jit_func_t *func,
+                                             jit_anchor_t *caller,
+                                             jit_scalar_t *args, tlab_t *tlab)
+{
+   x_sv_island_set_ccone_disable_flag(args[0].pointer,
+                                      (uint32_t)args[1].integer,
+                                      args[2].pointer,
+                                      (int32_t)args[3].integer);
+   args[0].integer = 0;
+}
+
+static void sv_island_add_ccone_dis_sig(jit_func_t *func, jit_anchor_t *caller,
+                                        jit_scalar_t *args, tlab_t *tlab)
+{
+   x_sv_island_add_ccone_dis_sig(args[0].pointer, (uint32_t)args[1].integer,
+                                 (uint32_t)args[2].integer);
+   args[0].integer = 0;
+}
+
+static void sv_engine_claim_proc(jit_func_t *func, jit_anchor_t *caller,
+                                 jit_scalar_t *args, tlab_t *tlab)
+{
+   x_sv_engine_claim_proc(args[0].pointer, args[1].integer);
+   args[0].integer = 0;
+}
+
 static void sv_island_finish(jit_func_t *func, jit_anchor_t *caller,
                              jit_scalar_t *args, tlab_t *tlab)
 {
@@ -7175,12 +7231,16 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       island_add_dom_i = NULL, island_add_dom_w_i = NULL,
       island_set_dom_rep_i = NULL, island_add_dom_rep_i = NULL,
       island_add_dom_rep_r_i = NULL,
+      island_set_ccones_i = NULL, island_add_shcopy_i = NULL,
+      island_add_ccone_i = NULL, island_ccone_dflag_i = NULL,
+      island_ccone_dsig_i = NULL,
       island_finish_i = NULL, island_ext_read_i = NULL,
       island_set_sparse_i = NULL, island_sparse_write_i = NULL,
       island_variant_a_i = NULL, island_bind_a_i = NULL,
       island_add_dom_a_i = NULL, unique_flush_i = NULL, unique_warn_i = NULL,
       unique_pending_i = NULL, engine_owned_i = NULL,
-      engine_claim_dead_i = NULL, checker_khit_i = NULL,
+      engine_claim_proc_i = NULL, engine_claim_dead_i = NULL,
+      checker_khit_i = NULL,
       island_set_reset_i = NULL,
       svsim_module_i = NULL, svsim_instance_i = NULL, svsim_finish_i = NULL,
       svsim_mark_i = NULL, svsim_inst_new_i = NULL, svsim_bind_i = NULL,
@@ -7202,6 +7262,11 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
          island_set_dom_rep_i = ident_new("__sv_island_set_domain_reports");
          island_add_dom_rep_i = ident_new("__sv_island_add_domain_report");
          island_add_dom_rep_r_i = ident_new("__sv_island_add_domain_report_read");
+         island_set_ccones_i  = ident_new("__sv_island_set_ccones");
+         island_add_shcopy_i  = ident_new("__sv_island_add_shadow_copy");
+         island_add_ccone_i   = ident_new("__sv_island_add_ccone");
+         island_ccone_dflag_i = ident_new("__sv_island_set_ccone_disable_flag");
+         island_ccone_dsig_i  = ident_new("__sv_island_add_ccone_dis_sig");
          island_finish_i    = ident_new("__sv_island_finish");
          island_ext_read_i  = ident_new("__sv_island_mark_ext_read");
          island_set_sparse_i = ident_new("__sv_island_set_sparse");
@@ -7213,6 +7278,7 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
          unique_warn_i      = ident_new("__sv_unique_warn");
          unique_pending_i   = ident_new("__sv_unique_pending");
          engine_owned_i     = ident_new("__sv_engine_owned");
+         engine_claim_proc_i = ident_new("__sv_engine_claim_proc");
          engine_claim_dead_i = ident_new("__sv_engine_claim_dead");
          checker_khit_i     = ident_new("__sv_checker_kernel_hit");
          svsim_module_i     = ident_new("__svsim_module");
@@ -7312,6 +7378,16 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       return sv_island_add_domain_report;
    else if (name == island_add_dom_rep_r_i)
       return sv_island_add_domain_report_read;
+   else if (name == island_set_ccones_i)
+      return sv_island_set_ccones;
+   else if (name == island_add_shcopy_i)
+      return sv_island_add_shadow_copy;
+   else if (name == island_add_ccone_i)
+      return sv_island_add_ccone;
+   else if (name == island_ccone_dflag_i)
+      return sv_island_set_ccone_disable_flag;
+   else if (name == island_ccone_dsig_i)
+      return sv_island_add_ccone_dis_sig;
    else if (name == island_finish_i)
       return sv_island_finish;
    else if (name == island_ext_read_i)
@@ -7334,6 +7410,8 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       return sv_unique_pending_i;
    else if (name == engine_owned_i)
       return sv_engine_owned;
+   else if (name == engine_claim_proc_i)
+      return sv_engine_claim_proc;
    else if (name == engine_claim_dead_i)
       return sv_engine_claim_dead;
    else if (name == checker_khit_i)

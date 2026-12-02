@@ -205,6 +205,23 @@ typedef struct {
    A(rt_engine_proc_t) procs;
 } rt_engine_scope_t;
 
+typedef struct {
+   const sva_t *sva;
+   rt_proc_t   *proc;
+   uint64_t     last_time;
+   bool         kernel_seen;
+   uint64_t     k_leaves;
+   int          k_disable;
+   bool         engine_seen;
+   uint64_t     e_leaves;
+   uint64_t     e_unk;
+   int          e_disable;
+   uint8_t      e_armed;
+   bool         e_fast_quiet;
+   bool         e_post_kernel_dis;
+   bool         in_active;
+} rt_ccone_verify_t;
+
 typedef struct _rt_model {
    tree_t             top;
    hash_t            *scopes;
@@ -243,6 +260,8 @@ typedef struct _rt_model {
    rt_proc_t        **sva_procs;
    sva_batch_list_t   sva_batch;
    sva_batch_list_t   sva_batch_tmp;
+   hash_t            *ccone_verify_map;
+   A(const void *)    ccone_verify_active;
    rt_deferred_t     *deferred;
    rt_island_mgr_t   *islands;
    rt_svsim_mgr_t    *svsim;
@@ -1121,6 +1140,16 @@ void model_free(rt_model_t *m)
    if (m->checker_verify)
       rt_checker_verify_step_end(m);
    ACLEAR(m->checker_active);
+   ACLEAR(m->ccone_verify_active);
+   if (m->ccone_verify_map != NULL) {
+      hash_iter_t it = HASH_BEGIN;
+      const void *key;
+      void *val;
+      while (hash_iter(m->ccone_verify_map, &it, &key, &val))
+         free(val);
+      hash_free(m->ccone_verify_map);
+      m->ccone_verify_map = NULL;
+   }
    if (m->engine_procs != NULL) {
       hash_iter_t it = HASH_BEGIN;
       const void *key;
@@ -3952,6 +3981,7 @@ void model_reset(rt_model_t *m)
    m->sva_mt_skip = 0;
    m->sva_batch.count = 0;
    m->sva_batch_tmp.count = 0;
+   m->ccone_verify_active.count = 0;
    reset_scope(m, m->root);
 
    if (m->force_stop) {
@@ -5741,7 +5771,10 @@ static void model_flush_sva_batch(rt_model_t *m)
       }
 
       for (unsigned i = 0; i < work.count; i++) {
-         rt_proc_t *proc = work.items[i].proc;
+         const rt_sva_batch_item_t *it = &(work.items[i]);
+         if (it->engine_owned && !sva_has_action(it->sva))
+            continue;
+         rt_proc_t *proc = it->proc;
          proc->wakeable.pending = true;
          deferq_do(&m->next_procq, async_run_process, proc);
       }
@@ -5750,6 +5783,21 @@ static void model_flush_sva_batch(rt_model_t *m)
       deferq_run_procs(m, &m->next_procq);
    }
 }
+
+void rt_model_push_sva_batch(rt_model_t *m, sva_t *sva, uint64_t leaves,
+                             int disable, rt_proc_t *proc, bool engine_owned)
+{
+   rt_sva_batch_item_t item = {
+      .sva          = sva,
+      .leaves       = leaves,
+      .disable      = disable,
+      .proc         = proc,
+      .engine_owned = engine_owned,
+   };
+   APUSH(m->sva_batch, item);
+}
+
+static void rt_checker_verify_ccone_step_end(rt_model_t *m);
 
 static void model_cycle_body(rt_model_t *m)
 {
@@ -6095,6 +6143,16 @@ static void model_cycle_body(rt_model_t *m)
       rorder_window_end();
    }
 
+   if (!m->force_stop && !m->quiet.next_is_delta
+       && unlikely(m->islands != NULL
+                   && rt_island_has_pending_ccones(m->islands))) {
+      TRACE("begin post-nba checker phase");
+      if (!rt_island_eval_ccones(m->jit, m, m->islands, model_thread(m)->tlab))
+         m->force_stop = true;
+      if (unlikely(m->sva_batch.count > 0))
+         model_flush_sva_batch(m);
+   }
+
    if (!m->quiet.next_is_delta && unlikely(m->reactiveq.count > 0)) {
       // Program processes run once nothing else is scheduled in the time
       // step, in the order they began waiting, and may then schedule more
@@ -6112,6 +6170,9 @@ static void model_cycle_body(rt_model_t *m)
       sv_poll_end_cycle(m);
 
    if (!m->quiet.next_is_delta) {
+      if (unlikely(m->checker_verify))
+         rt_checker_verify_ccone_step_end(m);
+
       if (m->samplers != NULL) {
          (void)mtp_enter(MTP_PHASECB);
          run_samplers(m);
@@ -6130,6 +6191,9 @@ static void model_cycle_body(rt_model_t *m)
       deferq_run_procs(m, &m->postponedq);
       deferq_run_procs(m, &m->latepostq);
       (void)mtp_enter(MTP_OTHER);
+
+      if (unlikely(m->islands != NULL))
+         rt_island_end_of_step(m, m->islands);
 
       rorder_window_end();
 
@@ -11162,9 +11226,18 @@ int64_t x_sv_sva_yield(void)
    return x_sv_reactive_yield();
 }
 
+static void rt_checker_verify_ccone_kernel(rt_model_t *m, const sva_t *sva,
+                                           rt_proc_t *proc, uint64_t leaves,
+                                           int disable);
+
 int64_t x_sv_sva_defer_tick(void *sva, uint64_t leaves, int disable)
 {
    rt_model_t *m = get_model();
+   if (unlikely(m->checker_verify) && !m->sva_flush
+       && rt_island_verify_ccone_pre_clear(m->islands, sva))
+      rt_checker_verify_ccone_kernel(m, sva, get_active_proc(), leaves,
+                                     disable);
+
    if (likely(!m->mt_sva_enabled || m->sva_mt_skip > 0))
       return 0;
 
@@ -11178,10 +11251,11 @@ int64_t x_sv_sva_defer_tick(void *sva, uint64_t leaves, int disable)
       return 0;
 
    rt_sva_batch_item_t item = {
-      .sva     = s,
-      .leaves  = leaves,
-      .disable = disable,
-      .proc    = proc,
+      .sva          = s,
+      .leaves       = leaves,
+      .disable      = disable,
+      .proc         = proc,
+      .engine_owned = false,
    };
    APUSH(m->sva_batch, item);
    return 1;
@@ -11386,6 +11460,121 @@ void rt_checker_verify_step_end(rt_model_t *m)
    ATRIM(m->checker_active, 0);
 }
 
+static rt_ccone_verify_t *ccone_verify_touch(rt_model_t *m, const sva_t *sva,
+                                             rt_proc_t *proc)
+{
+   if (m == NULL || sva == NULL)
+      return NULL;
+   if (m->ccone_verify_map == NULL)
+      m->ccone_verify_map = hash_new(64);
+   rt_ccone_verify_t *cv = hash_get(m->ccone_verify_map, sva);
+   if (cv == NULL) {
+      cv = xcalloc(sizeof(rt_ccone_verify_t));
+      cv->sva = sva;
+      cv->proc = proc;
+      cv->last_time = UINT64_MAX;
+      hash_put(m->ccone_verify_map, sva, cv);
+   }
+   if (proc != NULL && cv->proc == NULL)
+      cv->proc = proc;
+   if (cv->last_time != m->now) {
+      cv->last_time = m->now;
+      cv->kernel_seen = false;
+      cv->engine_seen = false;
+      if (!cv->in_active) {
+         cv->in_active = true;
+         APUSH(m->ccone_verify_active, sva);
+      }
+   }
+   return cv;
+}
+
+static void ccone_verify_check(const rt_ccone_verify_t *cv, bool force_stop)
+{
+   const char *pname = (cv->proc != NULL && cv->proc->name != NULL)
+      ? istr(cv->proc->name) : "<unknown>";
+
+   if (cv->kernel_seen && cv->engine_seen) {
+      const bool dis_ok = (cv->k_disable == cv->e_disable)
+         || cv->e_post_kernel_dis;
+      // At time 0, kernel $postponed_a (V_ALWAYS_COMB) runs mid-Active at
+      // 0ms+0 and can leak 0ms+0 comb updates into $sampled.*; when both sides
+      // agree disable==1 at time 0, sva_tick ignores leaves completely.
+      const bool leaves_ok = (cv->k_leaves == cv->e_leaves)
+         || (cv->last_time == 0 && cv->k_disable == 1 && cv->e_disable == 1);
+      if (!leaves_ok || !dis_ok)
+         fatal("NVC_CHECKER_VERIFY: C-cone mismatch on %s (sva %p) at "
+               "%" PRIu64 " fs: engine=(leaves=0x%" PRIx64 ", unk=0x%" PRIx64
+               ", disable=%d) kernel=(leaves=0x%" PRIx64 ", disable=%d)",
+               pname, (const void *)cv->sva, cv->last_time,
+               cv->e_leaves, cv->e_unk, cv->e_disable,
+               cv->k_leaves, cv->k_disable);
+      if (cv->e_fast_quiet && !cv->e_post_kernel_dis
+          && !sva_was_quiet(cv->sva))
+         fatal("NVC_CHECKER_VERIFY: C-cone quiet fast-exit false negative on "
+               "%s (sva %p) at %" PRIu64 " fs: leaves=0x%" PRIx64
+               " disable=%d armed=%u",
+               pname, (const void *)cv->sva, cv->last_time,
+               cv->e_leaves, cv->e_disable, cv->e_armed);
+   }
+   else if (cv->kernel_seen && !cv->engine_seen && !force_stop) {
+      fatal("NVC_CHECKER_VERIFY: engine missed C-cone tick on %s (sva %p) at "
+            "%" PRIu64 " fs: kernel=(leaves=0x%" PRIx64 ", disable=%d)",
+            pname, (const void *)cv->sva, cv->last_time,
+            cv->k_leaves, cv->k_disable);
+   }
+}
+
+static void rt_checker_verify_ccone_kernel(rt_model_t *m, const sva_t *sva,
+                                           rt_proc_t *proc, uint64_t leaves,
+                                           int disable)
+{
+   rt_ccone_verify_t *cv = ccone_verify_touch(m, sva, proc);
+   if (cv == NULL)
+      return;
+   cv->kernel_seen = true;
+   cv->k_leaves = leaves;
+   cv->k_disable = disable;
+}
+
+void rt_checker_verify_ccone_engine(rt_model_t *m, const sva_t *sva,
+                                    rt_proc_t *proc, uint64_t leaves,
+                                    uint64_t unk, int disable, uint8_t armed,
+                                    bool fast_quiet, bool post_kernel_dis)
+{
+   if (m == NULL || !m->checker_verify)
+      return;
+   rt_ccone_verify_t *cv = ccone_verify_touch(m, sva, proc);
+   if (cv == NULL)
+      return;
+   cv->engine_seen = true;
+   cv->e_leaves = leaves;
+   cv->e_unk = unk;
+   cv->e_disable = disable;
+   cv->e_armed = armed;
+   cv->e_fast_quiet = fast_quiet;
+   cv->e_post_kernel_dis = post_kernel_dis;
+   if (cv->kernel_seen)
+      ccone_verify_check(cv, m->force_stop);
+}
+
+static void rt_checker_verify_ccone_step_end(rt_model_t *m)
+{
+   if (m == NULL || m->ccone_verify_active.count == 0)
+      return;
+   for (unsigned i = 0; i < m->ccone_verify_active.count; i++) {
+      rt_ccone_verify_t *cv =
+         hash_get(m->ccone_verify_map, m->ccone_verify_active.items[i]);
+      if (cv == NULL)
+         continue;
+      ccone_verify_check(cv, m->force_stop);
+      cv->kernel_seen = false;
+      cv->engine_seen = false;
+      cv->in_active = false;
+   }
+   ATRIM(m->ccone_verify_active, 0);
+}
+
 int64_t x_sv_engine_owned(void *scope_ctx, int64_t proc_id)
 {
    rt_model_t *m = get_model_or_null();
@@ -11415,6 +11604,15 @@ int64_t x_sv_engine_owned(void *scope_ctx, int64_t proc_id)
          scope_ctx, proc_id, (void *)ep, ep ? (int)ep->owned : -1,
          (int)rt_engine_can_claim(m), ret);
    return ret;
+}
+
+void x_sv_engine_claim_proc(void *scope_ctx, int64_t proc_id)
+{
+   rt_model_t *m = get_model_or_null();
+   if (m == NULL || scope_ctx == NULL || proc_id <= 0)
+      return;
+
+   rt_engine_claim_proc(m, scope_ctx, (uint32_t)proc_id);
 }
 
 void x_sv_engine_claim_dead(void *scope_ctx, int64_t proc_id)
@@ -11953,6 +12151,50 @@ void x_sv_island_add_domain_report_read(void *handle, uint32_t dom_idx,
                                         uint32_t rep_idx, uint32_t sig_idx)
 {
    rt_island_add_domain_report_read(handle, dom_idx, rep_idx, sig_idx);
+}
+
+void x_sv_island_set_ccones(void *handle, uint32_t shadow_bytes,
+                            uint32_t n_shadow_copies, uint32_t n_ccones)
+{
+   rt_island_set_ccones(handle, shadow_bytes, n_shadow_copies, n_ccones);
+}
+
+void x_sv_island_add_shadow_copy(void *handle, uint32_t copy_idx,
+                                 uint32_t sig_idx, uint32_t dst_a,
+                                 uint32_t dst_b, sig_shared_t *sampled_ss,
+                                 int32_t sampled_off)
+{
+   rt_island_add_shadow_copy(handle, copy_idx, sig_idx, dst_a, dst_b,
+                             sampled_ss, sampled_off);
+}
+
+void x_sv_island_add_ccone(void *handle, uint32_t cc_idx, uint32_t proc_id,
+                           uint32_t clk_sig_idx, uint32_t flags,
+                           struct _ffi_closure *eval_cl,
+                           struct _ffi_closure *hist_init_cl,
+                           uint32_t hist_bytes, int32_t dis_sig_idx)
+{
+   ffi_closure_t *ec = (ffi_closure_t *)eval_cl;
+   ffi_closure_t *hc = (ffi_closure_t *)hist_init_cl;
+   assert(ec != NULL);
+   void *inst_ctx = ec->nargs > 0 ? ec->args[0].pointer : NULL;
+   rt_island_add_ccone(handle, cc_idx, proc_id, clk_sig_idx, flags,
+                       ec->handle, inst_ctx,
+                       hc != NULL ? hc->handle : JIT_HANDLE_INVALID,
+                       hist_bytes, dis_sig_idx);
+}
+
+void x_sv_island_set_ccone_disable_flag(void *handle, uint32_t cc_idx,
+                                        sig_shared_t *flag_ss,
+                                        int32_t flag_off)
+{
+   rt_island_set_ccone_disable_flag(handle, cc_idx, flag_ss, flag_off);
+}
+
+void x_sv_island_add_ccone_dis_sig(void *handle, uint32_t cc_idx,
+                                   uint32_t sig_idx)
+{
+   rt_island_add_ccone_dis_sig(handle, cc_idx, sig_idx);
 }
 
 void x_sv_island_finish(void *handle)

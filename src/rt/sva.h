@@ -135,5 +135,7 @@ int sva_nleaves(const sva_t *s);
 bool sva_probe_quiet(const sva_t *s, uint64_t *quiet_bits, int max_leaves);
 void sva_set_notify(sva_t *s, uint8_t *armed_ptr);
 sva_t *sva_for_proc(const void *proc);
+bool sva_has_action(const sva_t *s);
+bool sva_was_quiet(const sva_t *s);
 
 #endif  // _RT_SVA_H

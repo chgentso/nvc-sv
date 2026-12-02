@@ -38,42 +38,71 @@ typedef struct {
 } vlog_island_dom_m3_t;
 
 typedef struct {
-   const vlog_island_t  *isl;
-   bool                 *fused_proc;     // [isl->nprocs]
-   bool                 *report_proc;    // [isl->nprocs]
-   uint32_t             *report_proc_id; // [isl->nprocs] module-wide 1-based id
-   uint32_t              n_fused_comb;
-   uint32_t              n_fused_ff;
-   uint32_t              n_report_live;
-   uint32_t              n_report_dead;
-   bool                 *sig_in;         // [isl->nsigs]
-   bool                 *sig_out;      // [isl->nsigs]
-   bool                 *sig_comb_w;   // [isl->nsigs]
-   bool                 *sig_comb_r;   // [isl->nsigs]
-   bool                 *sig_ext_w;    // [isl->nsigs]
-   bool                 *sig_proc_w;   // [isl->nsigs]
-   bool                 *sig_late;     // [isl->nsigs]
-   vlog_island_dom_m3_t *doms;         // [isl->ndomains]
-   ident_t               eval_sym;
-   char                 *comb_key;
-   bool                  comb_shared;
-   bool                  emit_comb;
-   ident_t               reset_eval_sym;
-   char                 *reset_comb_key;
-   bool                  reset_comb_shared;
-   bool                  emit_reset_comb;
-   bool                  skip_sv_reset;
-   bool                  spec;         // Speculative two-state variants
-   ident_t               eval_sym_a;
-   ident_t               eval_sym_ah;
-   bool                 *sig_spec_fb;  // [isl->nsigs] RT_ISIG_SPEC_FB
+   bool      live;
+   bool      disable_in_engine;  // Effective engine-disable (1-bit scalar or const)
+   int32_t   dis_sig_idx;        // 1-bit disable sig index in isl->sigs[], or -1
+   uint32_t *hist_a_off;         // [cc->nhists]
+   uint32_t *hist_b_off;         // [cc->nhists]
+   uint32_t  hist_bytes;
+   ident_t   eval_sym;
+   char     *eval_key;
+   bool      eval_shared;
+   bool      emit_eval;
+   ident_t   hist_init_sym;
+   char     *hist_init_key;
+   bool      hist_init_shared;
+   bool      emit_hist_init;
+} vlog_island_ccone_m5_t;
+
+typedef struct {
+   const vlog_island_t    *isl;
+   bool                   *fused_proc;     // [isl->nprocs]
+   bool                   *report_proc;    // [isl->nprocs]
+   uint32_t               *report_proc_id; // [isl->nprocs] module-wide 1-based id
+   uint32_t                n_fused_comb;
+   uint32_t                n_fused_ff;
+   uint32_t                n_report_live;
+   uint32_t                n_report_dead;
+   vlog_island_ccone_m5_t *ccones;         // [isl->nccones]
+   uint32_t                n_ccone_live;
+   uint32_t               *shadow_a_off;   // [isl->nsigs]
+   uint32_t               *shadow_b_off;   // [isl->nsigs]
+   uint32_t               *shadow_sigs;    // [n_shadow_sigs]
+   vlog_node_t            *shadow_sampled_decls; // [n_shadow_sigs]
+   uint32_t                n_shadow_sigs;
+   uint32_t                shadow_bytes;
+   bool                   *sig_in;         // [isl->nsigs]
+   bool                   *sig_out;        // [isl->nsigs]
+   bool                   *sig_comb_w;     // [isl->nsigs]
+   bool                   *sig_comb_r;     // [isl->nsigs]
+   bool                   *sig_ext_w;      // [isl->nsigs]
+   bool                   *sig_proc_w;     // [isl->nsigs]
+   bool                   *sig_late;       // [isl->nsigs]
+   vlog_island_dom_m3_t   *doms;           // [isl->ndomains]
+   ident_t                 eval_sym;
+   char                   *comb_key;
+   bool                    comb_shared;
+   bool                    emit_comb;
+   ident_t                 reset_eval_sym;
+   char                   *reset_comb_key;
+   bool                    reset_comb_shared;
+   bool                    emit_reset_comb;
+   bool                    skip_sv_reset;
+   bool                    spec;           // Speculative two-state variants
+   ident_t                 eval_sym_a;
+   ident_t                 eval_sym_ah;
+   bool                   *sig_spec_fb;    // [isl->nsigs] RT_ISIG_SPEC_FB
 } vlog_island_m2_t;
 
 typedef struct {
    vlog_island_plan_t *plan;
-   vlog_island_m2_t   *islands;       // [plan->nislands]
+   vlog_island_m2_t   *islands;            // [plan->nislands]
    hset_t             *fused_stmts;
-   unsigned            refs;          // Deferred speculative variants + 1
+   hset_t             *owned_ccone_stmts;  // Claimed C-cone V_ALWAYS stmts
+   hset_t             *owned_helper_stmts; // Claimed replaceable helper stmts
+   uint32_t           *claimed_helper_ids; // Safe helper proc_ids to claim
+   uint32_t            n_claimed_helper_ids;
+   unsigned            refs;               // Deferred speculative variants + 1
    bool                needs_shared_resolve;
 } vlog_island_lower_ctx_t;
 
@@ -85,6 +114,10 @@ vlog_island_lower_ctx_t *vlog_island_lower_prepare_deferred(vlog_node_t body,
                                                             bool is_mixed,
                                                             mir_unit_t *inst_mu,
                                                             bool cover_counts);
+vlog_island_lower_ctx_t *vlog_island_lower_prepare_gen_ccones(vlog_node_t body,
+                                                              mir_unit_t *inst_mu,
+                                                              bool cover_counts,
+                                                              bool defer_shared);
 void vlog_island_lower_resolve_shared(vlog_island_lower_ctx_t *ctx,
                                       mir_context_t *mc, vlog_node_t body);
 void vlog_island_lower_emit_init(vlog_island_lower_ctx_t *ctx,

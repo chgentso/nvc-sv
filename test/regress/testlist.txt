@@ -3714,3 +3714,6 @@ svsim_report1   shell
 svsim_report2   shell
 vlog_sva_fast1 shell
 vlog_sva_fast2 shell
+vlog_sva_fast3 shell
+vlog_sva_fast4 shell
+vlog_sva_fast5 shell

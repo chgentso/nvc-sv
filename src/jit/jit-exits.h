@@ -144,6 +144,7 @@ int64_t x_sv_reactive_yield(void);
 int64_t x_sv_sva_yield(void);
 int64_t x_sv_sva_defer_tick(void *sva, uint64_t leaves, int disable);
 int64_t x_sv_engine_owned(void *scope_ctx, int64_t proc_id);
+void x_sv_engine_claim_proc(void *scope_ctx, int64_t proc_id);
 void x_sv_engine_claim_dead(void *scope_ctx, int64_t proc_id);
 void x_sv_checker_kernel_hit(void *scope_ctx, int64_t proc_id);
 void x_sv_program_end(void);
@@ -190,6 +191,22 @@ void x_sv_island_add_domain_report(void *handle, uint32_t dom_idx,
                                    uint32_t n_reads);
 void x_sv_island_add_domain_report_read(void *handle, uint32_t dom_idx,
                                         uint32_t rep_idx, uint32_t sig_idx);
+void x_sv_island_set_ccones(void *handle, uint32_t shadow_bytes,
+                            uint32_t n_shadow_copies, uint32_t n_ccones);
+void x_sv_island_add_shadow_copy(void *handle, uint32_t copy_idx,
+                                 uint32_t sig_idx, uint32_t dst_a,
+                                 uint32_t dst_b, sig_shared_t *sampled_ss,
+                                 int32_t sampled_off);
+void x_sv_island_add_ccone(void *handle, uint32_t cc_idx, uint32_t proc_id,
+                           uint32_t clk_sig_idx, uint32_t flags,
+                           struct _ffi_closure *eval_cl,
+                           struct _ffi_closure *hist_init_cl,
+                           uint32_t hist_bytes, int32_t dis_sig_idx);
+void x_sv_island_set_ccone_disable_flag(void *handle, uint32_t cc_idx,
+                                        sig_shared_t *flag_ss,
+                                        int32_t flag_off);
+void x_sv_island_add_ccone_dis_sig(void *handle, uint32_t cc_idx,
+                                   uint32_t sig_idx);
 void x_sv_island_finish(void *handle);
 void x_sv_island_set_variant_a(void *handle, struct _ffi_closure *closure,
                                struct _ffi_closure *closure_h,
