@@ -5508,7 +5508,8 @@ static vlog_island_t *build_island(analyze_ctx_t *ctx, uint32_t island_id)
       else if (sig_rst[gs] && !sig_write[gs])
          dst->kind = ISIG_RESET;
       else if (sig_write[gs] && (sm->is_output_port || sm->ext_read
-                                 || sm->is_external))
+                                 || sm->is_external || sig_clk[gs]
+                                 || sig_rst[gs]))
          dst->kind = ISIG_BOUNDARY_OUT;
       else if (sig_read[gs] && (sm->is_input_port || sm->ext_written
                                 || sm->is_external))

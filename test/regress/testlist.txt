@@ -3718,6 +3718,7 @@ vlog_sva_fast3 shell
 vlog_sva_fast4 shell
 vlog_sva_fast5 shell
 vlog_sva_m6_1 shell
+vlog_sva_m6_2 shell
 svsim_sva_fast1 shell
 svsim_sva_fast2 shell
 svsim_sva_fast3 shell

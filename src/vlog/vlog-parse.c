@@ -257,7 +257,15 @@ typedef struct {
    unsigned    kind;
 } shared_tick_t;
 
+typedef struct {
+   vlog_node_t scope;
+   vlog_node_t net;
+   vlog_node_t target;
+   unsigned    op;
+} shared_edge_t;
+
 static A(shared_tick_t) shared_ticks;
+static A(shared_edge_t) shared_edges;
 static vlog_node_t default_clock = NULL;
 static vlog_node_t last_clocking_ctrl = NULL;
 static vlog_node_t default_disable = NULL;
@@ -270,6 +278,7 @@ static unsigned    monitor_count = 0;
 static bool        in_subroutine = false;
 
 static A(vlog_node_t) pending_statics = AINIT;
+static A(vlog_node_t) pending_edge_assigns = AINIT;
 static A(vlog_node_t) pending_disables = AINIT;
 static A(cov_toks_t) pending_binds = AINIT;
 static A(ident_t) pending_bind_scopes = AINIT;
@@ -314,6 +323,13 @@ static void add_pending_statics(vlog_node_t unit)
       vlog_add_decl(unit, pending_statics.items[i]);
 
    ACLEAR(pending_statics);
+
+   if (vlog_kind(unit) == V_MODULE) {
+      for (int i = 0; i < pending_edge_assigns.count; i++)
+         vlog_add_stmt(unit, pending_edge_assigns.items[i]);
+   }
+
+   ACLEAR(pending_edge_assigns);
 }
 
 static vlog_node_t peek_reference(void)
@@ -9043,12 +9059,75 @@ static void hoist_edge_expression(vlog_node_t event)
       break;
    }
 
+   const bool in_mod = current_module != NULL && module_root != NULL
+      && vlog_kind(module_root) == V_MODULE && current_package == NULL;
+
+   vlog_node_t dedup_target = NULL;
+   unsigned dedup_op = 0;
+   if (in_mod && !in_subroutine && vlog_kind(expr) == V_UNARY) {
+      const unsigned op = vlog_subkind(expr);
+      if (op == V_UNARY_NOT || op == V_UNARY_BITNEG) {
+         vlog_node_t inner = vlog_value(expr);
+         if (vlog_kind(inner) == V_REF && vlog_has_ident(inner)) {
+            vlog_node_t tgt = vlog_has_ref(inner)
+               ? vlog_ref(inner)
+               : vlog_symtab_query(symtab, vlog_ident(inner));
+            if (tgt != NULL && vlog_kind(tgt) == V_PORT_DECL
+                && vlog_has_ref(tgt))
+               tgt = vlog_ref(tgt);
+            if (tgt != NULL
+                && (vlog_kind(tgt) == V_PORT_DECL
+                    || vlog_kind(tgt) == V_NET_DECL
+                    || vlog_kind(tgt) == V_VAR_DECL)) {
+               dedup_target = tgt;
+               dedup_op = op;
+               for (unsigned i = 0; i < shared_edges.count; i++) {
+                  const shared_edge_t *it = &(shared_edges.items[i]);
+                  if (it->scope == module_root && it->target == tgt
+                      && it->op == op) {
+                     vlog_node_t ref = vlog_new(V_REF);
+                     vlog_set_ident(ref, vlog_ident(it->net));
+                     vlog_set_ref(ref, it->net);
+                     vlog_set_loc(ref, vlog_loc(expr));
+                     vlog_set_value(event, ref);
+                     return;
+                  }
+               }
+            }
+         }
+      }
+   }
+
    vlog_node_t d = vlog_new(V_NET_DECL);
    vlog_set_subkind(d, V_NET_WIRE);
    vlog_set_type(d, implicit_type());
-   vlog_set_ident(d, ident_uniq("edge"));
-   vlog_set_value(d, expr);
+   vlog_set_ident(d, ident_uniq(in_mod ? "$edge" : "edge"));
    vlog_set_loc(d, vlog_loc(expr));
+   if (in_mod) {
+      vlog_node_t lhs = vlog_new(V_REF);
+      vlog_set_ident(lhs, vlog_ident(d));
+      vlog_set_ref(lhs, d);
+      vlog_set_loc(lhs, vlog_loc(expr));
+
+      vlog_node_t a = vlog_new(V_ASSIGN);
+      vlog_set_ident(a, ident_uniq("$edge_assign"));
+      vlog_set_target(a, lhs);
+      vlog_set_value(a, expr);
+      vlog_set_loc(a, vlog_loc(expr));
+      APUSH(pending_edge_assigns, a);
+
+      if (dedup_target != NULL) {
+         shared_edge_t key = {
+            .scope  = module_root,
+            .net    = d,
+            .target = dedup_target,
+            .op     = dedup_op,
+         };
+         APUSH(shared_edges, key);
+      }
+   }
+   else
+      vlog_set_value(d, expr);
    APUSH(pending_statics, d);   // Added at the end of the unit
 
    vlog_node_t ref = vlog_new(V_REF);
@@ -29307,6 +29386,7 @@ static vlog_node_t p_module_declaration(void)
    p_port_conn_flags(mod);
 
    vlog_node_t saved_module = current_module;
+   vlog_node_t saved_root = module_root;
    current_module = mod;
    module_root = mod;
 
@@ -29315,6 +29395,7 @@ static vlog_node_t p_module_declaration(void)
    gen_constructs = gen_construct = 0;
 
    const unsigned first_tick = shared_ticks.count;
+   const unsigned first_edge = shared_edges.count;
    const int first_assert = module_asserts.count;
 
    vlog_node_t saved_clock = default_clock;
@@ -29456,7 +29537,9 @@ static vlog_node_t p_module_declaration(void)
    time_unscaled = saved_time_unscaled;
 
    shared_ticks.count = first_tick;
+   shared_edges.count = first_edge;
    current_module = saved_module;
+   module_root = saved_root;
    gen_constructs = saved_constructs;
    gen_construct = saved_construct;
    default_clock = saved_clock;
@@ -31636,6 +31719,8 @@ void reset_verilog_parser(void)
    current_func = NULL;
    in_subroutine = false;
    ACLEAR(pending_statics);
+   ACLEAR(pending_edge_assigns);
+   ACLEAR(shared_edges);
    ACLEAR(pending_disables);
    spec_depth = 0;
    ACLEAR(deferred_bodies);

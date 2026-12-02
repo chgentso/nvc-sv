@@ -1441,6 +1441,8 @@ static bool is_synth_sva_var(ident_t id)
       p = s + 5;
    else if (strncmp(s, "$disable", 8) == 0)
       p = s + 8;
+   else if (strncmp(s, "$edge", 5) == 0)
+      p = s + 5;
    if (p != NULL && *p >= '0' && *p <= '9') {
       while (*p >= '0' && *p <= '9')
          p++;
