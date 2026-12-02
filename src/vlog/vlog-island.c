@@ -5600,6 +5600,23 @@ static vlog_island_t *build_island(analyze_ctx_t *ctx, uint32_t island_id)
 
    island_layout_arm(ctx, isl, g_to_l);
 
+   uint32_t hit_off = isl->state_bytes;
+   for (uint32_t d = 0; d < isl->ndomains; d++) {
+      island_domain_t *dom = &(isl->domains[d]);
+      uint32_t n_live = 0;
+      for (uint32_t r = 0; r < dom->nreport_procs; r++) {
+         if (!isl->procs[dom->report_procs[r]].report_dead)
+            n_live++;
+      }
+      if (n_live > 0) {
+         hit_off = ALIGN_UP(hit_off, 8u);
+         dom->report_hit_off = hit_off;
+         dom->n_report_hit_words = (n_live + 63u) / 64u;
+         hit_off += dom->n_report_hit_words * 8u;
+      }
+   }
+   isl->state_bytes = hit_off;
+
    if (ctx->flat) {
       for (uint32_t i = 0; i < isl->nprocs; i++)
          collect_proc_ranges(ctx, &(ctx->procs[p_indices.items[i]]),

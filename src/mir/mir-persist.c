@@ -1083,6 +1083,14 @@ static void wr_scan_vlog_state(write_tabs_t *t, const vlog_persist_state_t *vs)
       for (unsigned i = 0; i < counts[k]; i++)
          (void)wr_obj(t, vlog_to_object(lists[k][i]));
    }
+   for (unsigned i = 0; i < vs->nengine_procs; i++) {
+      (void)wr_str(t, vs->engine_procs[i].root);
+      (void)wr_str(t, vs->engine_procs[i].stmt);
+   }
+   for (unsigned i = 0; i < vs->ngen_parents; i++) {
+      (void)wr_str(t, vs->gen_parents[i].qual);
+      (void)wr_str(t, vs->gen_parents[i].parent);
+   }
 }
 
 static void wr_emit_loc(const write_tabs_t *t, pb_wr_t *w, const loc_t *loc)
@@ -1742,6 +1750,17 @@ bool mir_persist_write_file(const char *path, tree_t top, mir_context_t *mc,
       pb_wr_uint(&toc_buf, vcounts[k]);
       for (unsigned i = 0; i < vcounts[k]; i++)
          pb_wr_uint(&toc_buf, wr_obj_ro(&tabs, vlog_to_object(vlists[k][i])));
+   }
+   pb_wr_uint(&toc_buf, vstate.nengine_procs);
+   for (unsigned i = 0; i < vstate.nengine_procs; i++) {
+      pb_wr_uint(&toc_buf, wr_str_ro(&tabs, vstate.engine_procs[i].root));
+      pb_wr_uint(&toc_buf, wr_str_ro(&tabs, vstate.engine_procs[i].stmt));
+      pb_wr_uint(&toc_buf, vstate.engine_procs[i].proc_id);
+   }
+   pb_wr_uint(&toc_buf, vstate.ngen_parents);
+   for (unsigned i = 0; i < vstate.ngen_parents; i++) {
+      pb_wr_uint(&toc_buf, wr_str_ro(&tabs, vstate.gen_parents[i].qual));
+      pb_wr_uint(&toc_buf, wr_str_ro(&tabs, vstate.gen_parents[i].parent));
    }
 
    // Lazy stubs directory
@@ -2839,6 +2858,29 @@ bool mir_persist_load_file(const char *path, mir_context_t *mc, tree_t top,
             (*vdests[k])[i] = vlog_from_object(rd_obj(p, &tr));
             if ((*vdests[k])[i] == NULL)
                tr.err = true;
+         }
+      }
+   }
+   if (!tr.err) {
+      vs.nengine_procs = (unsigned)pb_rd_uint(&tr);
+      if (!tr.err && vs.nengine_procs > 0) {
+         vs.engine_procs = xmalloc_array(vs.nengine_procs,
+                                         sizeof(vlog_persist_engine_proc_t));
+         for (unsigned i = 0; i < vs.nengine_procs && !tr.err; i++) {
+            vs.engine_procs[i].root = rd_str(p, &tr);
+            vs.engine_procs[i].stmt = rd_str(p, &tr);
+            vs.engine_procs[i].proc_id = (uint32_t)pb_rd_uint(&tr);
+         }
+      }
+   }
+   if (!tr.err) {
+      vs.ngen_parents = (unsigned)pb_rd_uint(&tr);
+      if (!tr.err && vs.ngen_parents > 0) {
+         vs.gen_parents = xmalloc_array(vs.ngen_parents,
+                                        sizeof(vlog_persist_gen_parent_t));
+         for (unsigned i = 0; i < vs.ngen_parents && !tr.err; i++) {
+            vs.gen_parents[i].qual = rd_str(p, &tr);
+            vs.gen_parents[i].parent = rd_str(p, &tr);
          }
       }
    }

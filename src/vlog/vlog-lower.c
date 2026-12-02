@@ -193,6 +193,8 @@ typedef struct {
    bool           in_island_ff;
    bool           dry_report;            // Lowering R-cone hit predicate
    mir_value_t    dry_hit;               // MIR_TYPE_BOOL var set to 1 on hit
+   uint32_t       verify_proc_id;        // Engine report proc_id for verify mode
+   int            verify_hops;           // Context upref hops to root scope
    const vlog_svsim_chunk_t *svsim;      // Lowering an svsim chunk
    mir_value_t    svsim_ctx;             // svsim_inst_ctx_t
    mir_value_t    svsim_plane;           // Bytes from plane A to plane B
@@ -16613,6 +16615,26 @@ static mir_value_t vlog_unique_key(vlog_gen_t *g)
    return g->svsim != NULL ? g->svsim_ctx : g->island_state;
 }
 
+static void vlog_emit_checker_kernel_hit(vlog_gen_t *g)
+{
+   if (g->verify_proc_id == 0 || g->dry_report || !mir_is_null(g->island_state)
+       || g->svsim != NULL || g->constfunc
+       || mir_get_kind(g->mu) != MIR_UNIT_PROCESS)
+      return;
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t scope_ctx = mir_build_context_upref(g->mu, 1 + g->verify_hops);
+   mir_value_t args[] = {
+      scope_ctx,
+      mir_const(g->mu, t_offset, g->verify_proc_id),
+   };
+   mir_value_t res = mir_build_fcall(g->mu,
+                                     ident_new("__sv_checker_kernel_hit"),
+                                     t_offset, MIR_NULL_STAMP, args,
+                                     ARRAY_LEN(args));
+   mir_build_consume(g->mu, res);
+}
+
 static void vlog_dry_report_set_hit(vlog_gen_t *g)
 {
    assert(g->dry_report);
@@ -16628,6 +16650,8 @@ static void vlog_report_unique_warning(vlog_gen_t *g, vlog_node_t v,
       vlog_dry_report_set_hit(g);
       return;
    }
+
+   vlog_emit_checker_kernel_hit(g);
 
    if (g->constfunc || mir_get_kind(g->mu) == MIR_UNIT_THUNK) {
       vlog_report_warning(g, v, msg);
@@ -19045,9 +19069,22 @@ static void vlog_lower_assert(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
       return;
    }
 
-   if (nconds == 0)
-      mir_build_assert(g->mu, test, MIR_NULL_VALUE, MIR_NULL_VALUE, severity,
-                       locus, MIR_NULL_VALUE, MIR_NULL_VALUE);
+   if (nconds == 0) {
+      if (g->verify_proc_id != 0) {
+         mir_block_t fail_bb = mir_add_block(g->mu);
+         mir_block_t exit_bb = mir_add_block(g->mu);
+         mir_build_cond(g->mu, test, exit_bb, fail_bb);
+         mir_set_cursor(g->mu, fail_bb, MIR_APPEND);
+         vlog_emit_checker_kernel_hit(g);
+         mir_build_assert(g->mu, test, MIR_NULL_VALUE, MIR_NULL_VALUE, severity,
+                          locus, MIR_NULL_VALUE, MIR_NULL_VALUE);
+         mir_build_jump(g->mu, exit_bb);
+         mir_set_cursor(g->mu, exit_bb, MIR_APPEND);
+      }
+      else
+         mir_build_assert(g->mu, test, MIR_NULL_VALUE, MIR_NULL_VALUE, severity,
+                          locus, MIR_NULL_VALUE, MIR_NULL_VALUE);
+   }
    else {
       mir_block_t then_bb = mir_add_block(g->mu);
       mir_block_t else_bb = mir_add_block(g->mu);
@@ -19066,9 +19103,11 @@ static void vlog_lower_assert(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 
       if (nconds == 2)
          vlog_lower_stmts(g, vlog_cond(v, 1), gs);
-      else
+      else {
+         vlog_emit_checker_kernel_hit(g);
          mir_build_assert(g->mu, test, MIR_NULL_VALUE, MIR_NULL_VALUE,
                           severity, locus, MIR_NULL_VALUE, MIR_NULL_VALUE);
+      }
 
       if (!mir_block_finished(g->mu, MIR_NULL_BLOCK))
          mir_build_jump(g->mu, exit_bb);
@@ -37148,6 +37187,7 @@ static bool vlog_lower_one_stmt(vlog_gen_t *g, vlog_node_t s, gen_stack_t *gs)
       vlog_lower_seq_block(g, s, gs);
       break;
    case V_SYS_TCALL:
+      vlog_emit_checker_kernel_hit(g);
       vlog_lower_sys_tfcall(g, s);
       break;
    case V_IF:
@@ -37671,6 +37711,19 @@ static bool vlog_always_can_static_wait(vlog_node_t v, vlog_node_t ctrl,
    return ok;
 }
 
+bool vlog_always_is_static_wait(vlog_node_t v)
+{
+   if (v == NULL || vlog_kind(v) != V_ALWAYS)
+      return false;
+   const vlog_always_kind_t ak = vlog_subkind(v);
+   if (ak == V_ALWAYS_COMB_DONE || ak == V_ALWAYS_LATCH_DONE)
+      return false;
+   if (vlog_stmts(v) != 1 || vlog_kind(vlog_stmt(v, 0)) != V_TIMING)
+      return false;
+   return vlog_always_can_static_wait(v, vlog_value(vlog_stmt(v, 0)),
+                                      NULL, false);
+}
+
 static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
 {
    mir_block_t start_bb = mir_add_block(g->mu);
@@ -37681,6 +37734,8 @@ static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
    const int nstmts = vlog_stmts(v);
 
    g->static_ctrl = NULL;
+   uint32_t verify_proc_id = 0;
+   int verify_hops = 0;
 
    if (is_comb && nstmts == 1) {
       // simp_always wraps always_comb/always_latch in an unnamed V_SEQ_BLOCK
@@ -37723,6 +37778,8 @@ static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
 
       mir_block_t done_bb = MIR_NULL_BLOCK;
       if (eng_proc_id != 0) {
+         verify_proc_id = eng_proc_id;
+         verify_hops = eng_hops;
          mir_type_t t_offset = mir_offset_type(g->mu);
          mir_value_t scope_ctx = mir_build_context_upref(g->mu, 1 + eng_hops);
          mir_value_t args[] = {
@@ -37798,6 +37855,8 @@ static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
    g->sva_clk = vlog_assertion_clock(v);
    g->sva_stmt = NULL;
    g->sva_steady = MIR_NULL_VALUE;
+   g->verify_proc_id = verify_proc_id;
+   g->verify_hops = verify_hops;
 
    vlog_lower_stmts(g, v, &gs);
 
@@ -37805,6 +37864,8 @@ static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
        && !mir_block_finished(g->mu, MIR_NULL_BLOCK))
       vlog_sva_sleep(g, g->sva_stmt, g->sva_chk);
 
+   g->verify_proc_id = 0;
+   g->verify_hops = 0;
    g->sva_clk = NULL;
    g->sva_stmt = NULL;
    g->static_ctrl = NULL;
@@ -44080,6 +44141,9 @@ void vlog_lower_instance_emit(vlog_inst_lower_t *st)
                 && (vlog_kind(s) == V_ASSIGN || vlog_kind(s) == V_ALWAYS)
                 && vlog_island_gen_stmt_fused(mc, qual, s))
                break;
+            if (islands_enabled && vlog_kind(s) == V_ALWAYS
+                && vlog_island_engine_proc_id(mc, qual, s, NULL) != 0)
+               break;
             vlog_visit(s, vlog_collect_unfused_reads_cb, &rc);
             break;
          default:
@@ -45323,22 +45387,27 @@ void vlog_lower_island_reset_comb_fn(mir_context_t *mc, vlog_node_t body,
                                                    VLOG_ISLAND_SPEC_NONE));
 }
 
+static mir_value_t vlog_lower_dry_report_proc(vlog_gen_t *g,
+                                              const island_proc_t *ip);
+
 void vlog_lower_island_ff_fn(mir_context_t *mc, vlog_node_t body,
                              ident_t qual, ident_t sym,
                              const vlog_island_t *isl,
                              uint32_t domain_idx, const bool *fused_proc,
-                             bool is_shared, vlog_island_spec_t spec)
+                             const bool *report_proc, bool is_shared,
+                             vlog_island_spec_t spec)
 {
    mir_put_unit(mc, vlog_lower_island_ff_unit(mc, body, qual, sym, isl,
                                               domain_idx, fused_proc,
-                                              is_shared, spec));
+                                              report_proc, is_shared, spec));
 }
 
 mir_unit_t *vlog_lower_island_ff_unit(mir_context_t *mc, vlog_node_t body,
                                       ident_t qual, ident_t sym,
                                       const vlog_island_t *isl,
                                       uint32_t domain_idx,
-                                      const bool *fused_proc, bool is_shared,
+                                      const bool *fused_proc,
+                                      const bool *report_proc, bool is_shared,
                                       vlog_island_spec_t spec)
 {
    assert(domain_idx < isl->ndomains);
@@ -45376,6 +45445,51 @@ mir_unit_t *vlog_lower_island_ff_unit(mir_context_t *mc, vlog_node_t body,
       .island_cur_proc     = -1,
    };
 
+   uint32_t n_live_reports = 0;
+   if (report_proc != NULL) {
+      for (uint32_t r = 0; r < dom->nreport_procs; r++) {
+         const uint32_t pidx = dom->report_procs[r];
+         if (report_proc[pidx] && !isl->procs[pidx].report_dead)
+            n_live_reports++;
+      }
+   }
+
+   const uint32_t n_hit_words = (n_live_reports + 63u) / 64u;
+   assert(n_hit_words <= dom->n_report_hit_words);
+   mir_value_t *hit_words LOCAL = NULL;
+   mir_value_t any_hit = MIR_NULL_VALUE;
+   mir_type_t t_word = MIR_NULL_TYPE;
+   if (n_live_reports > 0) {
+      t_word = mir_vec2_type(mu, 64, false);
+      mir_value_t zero_w = mir_const_vec(mu, t_word, 0, 0);
+      hit_words = xmalloc_array(n_hit_words, sizeof(mir_value_t));
+      for (uint32_t w = 0; w < n_hit_words; w++)
+         hit_words[w] = zero_w;
+      any_hit = mir_const(mu, mir_bool_type(mu), 0);
+
+      uint32_t bit_idx = 0;
+      for (uint32_t r = 0; r < dom->nreport_procs; r++) {
+         const uint32_t pidx = dom->report_procs[r];
+         if (!report_proc[pidx] || isl->procs[pidx].report_dead)
+            continue;
+
+         const island_proc_t *rp = &(isl->procs[pidx]);
+         g.island_cur_proc = (int)pidx;
+         mir_value_t hit = vlog_lower_dry_report_proc(&g, rp);
+         g.island_cur_proc = -1;
+
+         any_hit = mir_build_or(mu, any_hit, hit);
+         const uint32_t w = bit_idx / 64u;
+         const uint32_t b = bit_idx & 63u;
+         mir_value_t mask = mir_const_vec(mu, t_word,
+                                          (int64_t)(UINT64_C(1) << b), 0);
+         mir_value_t bit = mir_build_select(mu, t_word, hit, mask, zero_w);
+         hit_words[w] = mir_build_binary(mu, MIR_VEC_BIT_OR, t_word,
+                                         hit_words[w], bit);
+         bit_idx++;
+      }
+   }
+
    uint8_t *ukind LOCAL = xcalloc_array(MAX(dom->nff_procs, 1),
                                         sizeof(uint8_t));
    bool has_unique = false;
@@ -45411,7 +45525,31 @@ mir_unit_t *vlog_lower_island_ff_unit(mir_context_t *mc, vlog_node_t body,
       }
    }
 
-   mir_build_return(mu, mir_const(mu, t_offset, 0));
+   if (n_live_reports > 0) {
+      mir_block_t hit_bb = mir_add_block(mu);
+      mir_block_t ok_bb = mir_add_block(mu);
+      mir_build_cond(mu, any_hit, hit_bb, ok_bb);
+
+      mir_set_cursor(mu, hit_bb, MIR_APPEND);
+      mir_value_t zero = mir_const(mu, t_offset, 0);
+      mir_value_t no_b = mir_const(mu, t_offset, -1);
+      for (uint32_t w = 0; w < n_hit_words; w++) {
+         mir_value_t off = mir_const(mu, t_offset,
+                                     g.island_state_stride
+                                     + dom->report_hit_off + w * 8u);
+         mir_value_t prev = mir_build_island_load(mu, t_word, state, off, no_b,
+                                                  zero);
+         mir_value_t merged = mir_build_binary(mu, MIR_VEC_BIT_OR, t_word,
+                                               prev, hit_words[w]);
+         mir_build_island_store(mu, state, off, no_b, zero, merged);
+      }
+      mir_build_return(mu, mir_const(mu, t_offset, RT_ISLAND_FF_REPORT_HIT));
+
+      mir_set_cursor(mu, ok_bb, MIR_APPEND);
+      mir_build_return(mu, zero);
+   }
+   else
+      mir_build_return(mu, mir_const(mu, t_offset, 0));
 
    vlog_lower_cleanup(&g);
    mir_clear_objects(mu);
@@ -47169,6 +47307,8 @@ void vlog_lower_export_persist_state(mir_context_t *mc,
                           &out->ndriven_input_ports);
       }
    }
+
+   vlog_island_export_persist_state(mc, out);
 }
 
 void vlog_lower_free_persist_state(vlog_persist_state_t *st)
@@ -47183,6 +47323,8 @@ void vlog_lower_free_persist_state(vlog_persist_state_t *st)
    free(st->scanned_driver_bodies);
    free(st->checked_input_mods);
    free(st->driven_input_ports);
+   free(st->engine_procs);
+   free(st->gen_parents);
    memset(st, '\0', sizeof(*st));
 }
 
@@ -47251,4 +47393,6 @@ void vlog_lower_import_persist_state(mir_context_t *mc,
       import_node_hset(&sv_driven_input_ports, st->driven_input_ports,
                        st->ndriven_input_ports);
    }
+
+   vlog_island_import_persist_state(mc, st);
 }

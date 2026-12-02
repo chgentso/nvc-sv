@@ -435,11 +435,41 @@ bool vlog_island_proc_lowerable(const vlog_island_t *isl,
    return m2_proc_eligible(isl, ip, sig_map, inst_mu);
 }
 
+static bool m2_stmt_uncond_report(vlog_node_t v)
+{
+   switch (vlog_kind(v)) {
+   case V_SYS_TCALL:
+      return true;
+   case V_ALWAYS:
+   case V_TIMING:
+   case V_SEQ_BLOCK:
+      {
+         const int ns = vlog_stmts(v);
+         for (int i = 0; i < ns; i++) {
+            if (m2_stmt_uncond_report(vlog_stmt(v, i)))
+               return true;
+         }
+      }
+      return false;
+   default:
+      return false;
+   }
+}
+
 bool vlog_island_report_lowerable(const vlog_island_t *isl,
                                   const island_proc_t *ip, hash_t *sig_map,
                                   mir_unit_t *inst_mu)
 {
    if (ip->kind != IPROC_REPORT || ip->nwrites != 0)
+      return false;
+
+   vlog_node_t reg = ip->orig_stmt != NULL ? ip->orig_stmt : ip->stmt;
+   if (reg == NULL || !vlog_has_ident(reg) || !vlog_always_is_static_wait(reg))
+      return false;
+
+   // An unconditional report (e.g. always @(posedge clk) $display(...))
+   // hits on every edge; owning it in an engine cannot skip any wakeup.
+   if (!ip->report_dead && m2_stmt_uncond_report(ip->stmt))
       return false;
 
    if (ip->domain_id < 0 || (uint32_t)ip->domain_id >= isl->ndomains)
@@ -535,6 +565,19 @@ static void m2_compute_boundaries(vlog_island_m2_t *m2)
                read_other[dom->clk_sig] = true;
             if (dom->rst_sig >= 0 && (uint32_t)dom->rst_sig < nsigs)
                read_other[dom->rst_sig] = true;
+         }
+      }
+      else if (m2->report_proc != NULL && m2->report_proc[p]) {
+         if (!ip->report_dead) {
+            for (uint32_t j = 0; j < ip->nreads; j++)
+               read_fused[ip->reads[j]] = true;
+            if (ip->domain_id >= 0 && (uint32_t)ip->domain_id < isl->ndomains) {
+               const island_domain_t *dom = &(isl->domains[ip->domain_id]);
+               if (dom->clk_sig >= 0 && (uint32_t)dom->clk_sig < nsigs)
+                  read_other[dom->clk_sig] = true;
+               if (dom->rst_sig >= 0 && (uint32_t)dom->rst_sig < nsigs)
+                  read_other[dom->rst_sig] = true;
+            }
          }
       }
       else {
@@ -799,6 +842,96 @@ uint32_t vlog_island_engine_proc_id(mir_context_t *mc, ident_t qual,
    if (val != 0 && hops_out != NULL)
       *hops_out = hops;
    return (uint32_t)val;
+}
+
+void vlog_island_export_persist_state(mir_context_t *mc,
+                                      vlog_persist_state_t *out)
+{
+   SCOPED_LOCK(shared_lock);
+   island_shared_cache_t *cache = NULL;
+   for (island_shared_cache_t *c = shared_caches; c != NULL; c = c->next) {
+      if (c->mc == mc) {
+         cache = c;
+         break;
+      }
+   }
+   if (cache == NULL)
+      return;
+
+   if (cache->mod_engine_procs != NULL) {
+      unsigned total = 0;
+      const void *rkey;
+      void *rmap;
+      for (hash_iter_t it = HASH_BEGIN;
+           hash_iter(cache->mod_engine_procs, &it, &rkey, &rmap); )
+         total += hash_members((hash_t *)rmap);
+
+      if (total > 0) {
+         out->engine_procs =
+            xmalloc_array(total, sizeof(vlog_persist_engine_proc_t));
+         unsigned pos = 0;
+         for (hash_iter_t it = HASH_BEGIN;
+              hash_iter(cache->mod_engine_procs, &it, &rkey, &rmap); ) {
+            const void *skey;
+            void *sval;
+            for (hash_iter_t sit = HASH_BEGIN;
+                 hash_iter((hash_t *)rmap, &sit, &skey, &sval); ) {
+               out->engine_procs[pos++] = (vlog_persist_engine_proc_t){
+                  .root    = (ident_t)rkey,
+                  .stmt    = (ident_t)skey,
+                  .proc_id = (uint32_t)(uintptr_t)sval,
+               };
+            }
+         }
+         assert(pos == total);
+         out->nengine_procs = total;
+      }
+   }
+
+   if (cache->gen_parent_map != NULL) {
+      const unsigned n = hash_members(cache->gen_parent_map);
+      if (n > 0) {
+         out->gen_parents = xmalloc_array(n, sizeof(vlog_persist_gen_parent_t));
+         unsigned pos = 0;
+         const void *key;
+         void *val;
+         for (hash_iter_t it = HASH_BEGIN;
+              hash_iter(cache->gen_parent_map, &it, &key, &val); ) {
+            out->gen_parents[pos++] = (vlog_persist_gen_parent_t){
+               .qual   = (ident_t)key,
+               .parent = (ident_t)val,
+            };
+         }
+         assert(pos == n);
+         out->ngen_parents = n;
+      }
+   }
+}
+
+void vlog_island_import_persist_state(mir_context_t *mc,
+                                      const vlog_persist_state_t *st)
+{
+   if (mc == NULL || st == NULL
+       || (st->nengine_procs == 0 && st->ngen_parents == 0))
+      return;
+
+   SCOPED_LOCK(shared_lock);
+   island_shared_cache_t *cache = island_get_shared_cache(mc);
+
+   for (unsigned i = 0; i < st->ngen_parents; i++)
+      hash_put(cache->gen_parent_map, st->gen_parents[i].qual,
+               st->gen_parents[i].parent);
+
+   for (unsigned i = 0; i < st->nengine_procs; i++) {
+      const vlog_persist_engine_proc_t *ep = &(st->engine_procs[i]);
+      hash_t *map = hash_get(cache->mod_engine_procs, ep->root);
+      if (map == NULL) {
+         map = hash_new(16);
+         APUSH(cache->owned_hashes, map);
+         hash_put(cache->mod_engine_procs, ep->root, map);
+      }
+      hash_put(map, ep->stmt, (void *)(uintptr_t)ep->proc_id);
+   }
 }
 
 static uint64_t island_gen_key_hash_from_path(ident_t gen_path,
@@ -1116,6 +1249,18 @@ static bool m2_append_module_spec(text_buf_t *tb, vlog_node_t body,
    for (uint32_t p = 0; p < isl->nprocs; p++)
       tb_append(tb, m2->fused_proc[p] ? '1' : '0');
 
+   if (m2->report_proc != NULL) {
+      bool any_rep = false;
+      for (uint32_t p = 0; p < isl->nprocs && !any_rep; p++)
+         any_rep = m2->report_proc[p];
+      if (any_rep) {
+         tb_cat(tb, "|R:");
+         for (uint32_t p = 0; p < isl->nprocs; p++)
+            tb_append(tb, m2->report_proc[p]
+                      ? (isl->procs[p].report_dead ? 'D' : '1') : '0');
+      }
+   }
+
    return true;
 }
 
@@ -1310,10 +1455,15 @@ static bool m2_spec_eligible(const vlog_island_m2_t *m2, hash_t *sig_map)
       .ok      = true,
    };
    for (uint32_t p = 0; p < isl->nprocs && sc.ok; p++) {
-      if (!m2->fused_proc[p])
-         continue;
-      sc.in_ff = isl->procs[p].kind == IPROC_FF;
-      vlog_visit(isl->procs[p].stmt, m2_spec_check_cb, &sc);
+      if (m2->fused_proc[p]) {
+         sc.in_ff = isl->procs[p].kind == IPROC_FF;
+         vlog_visit(isl->procs[p].stmt, m2_spec_check_cb, &sc);
+      }
+      else if (m2->report_proc != NULL && m2->report_proc[p]
+               && !isl->procs[p].report_dead) {
+         sc.in_ff = true;
+         vlog_visit(isl->procs[p].stmt, m2_spec_check_cb, &sc);
+      }
    }
    hset_free(sc.funcs);
    return sc.ok;
@@ -1499,6 +1649,8 @@ vlog_island_lower_prepare_internal(vlog_node_t body, bool is_mixed,
    ctx->fused_stmts = hset_new(64);
 
    ident_t qual = vlog_ident(body);
+   uint32_t next_eng_proc_id = 1;
+   hash_t *orig_proc_ids = hash_new(16);
 
    for (uint32_t ii = 0; ii < plan->nislands; ii++) {
       const vlog_island_t *isl = plan->islands[ii];
@@ -1514,6 +1666,8 @@ vlog_island_lower_prepare_internal(vlog_node_t body, bool is_mixed,
          hash_put(sig_map, isl->sigs[i].decl, (void *)&(isl->sigs[i]));
 
       m2->fused_proc = xcalloc_array(MAX(1u, isl->nprocs), sizeof(bool));
+      m2->report_proc = xcalloc_array(MAX(1u, isl->nprocs), sizeof(bool));
+      m2->report_proc_id = xcalloc_array(MAX(1u, isl->nprocs), sizeof(uint32_t));
       m2->sig_in = xcalloc_array(MAX(1u, isl->nsigs), sizeof(bool));
       m2->sig_out = xcalloc_array(MAX(1u, isl->nsigs), sizeof(bool));
       m2->sig_comb_w = xcalloc_array(MAX(1u, isl->nsigs), sizeof(bool));
@@ -1527,11 +1681,8 @@ vlog_island_lower_prepare_internal(vlog_node_t body, bool is_mixed,
          if (m2_proc_eligible(isl, ip, sig_map, inst_mu))
             m2->fused_proc[pidx] = true;
          else if (ip->kind == IPROC_REPORT
-                  && vlog_island_report_lowerable(isl, ip, sig_map, inst_mu)) {
-            vlog_node_t reg = ip->orig_stmt != NULL ? ip->orig_stmt : ip->stmt;
-            vlog_island_register_engine_proc(mir_get_context(inst_mu), qual,
-                                             reg, pidx + 1);
-         }
+                  && vlog_island_report_lowerable(isl, ip, sig_map, inst_mu))
+            m2->report_proc[pidx] = true;
       }
 
       // Eject any proc whose outputs collide with external/non-fused drivers,
@@ -1542,13 +1693,16 @@ vlog_island_lower_prepare_internal(vlog_node_t body, bool is_mixed,
       do {
          changed = false;
          for (uint32_t p = 0; p < isl->nprocs; p++) {
-            if (isl->procs[p].from_gen && !m2->fused_proc[p])
+            if (isl->procs[p].from_gen && !m2->fused_proc[p]
+                && !m2->report_proc[p])
                hset_insert(ej_gen_orig, isl->procs[p].orig_stmt);
          }
          for (uint32_t p = 0; p < isl->nprocs; p++) {
-            if (m2->fused_proc[p] && isl->procs[p].from_gen
+            if ((m2->fused_proc[p] || m2->report_proc[p])
+                && isl->procs[p].from_gen
                 && hset_contains(ej_gen_orig, isl->procs[p].orig_stmt)) {
                m2->fused_proc[p] = false;
+               m2->report_proc[p] = false;
                changed = true;
             }
          }
@@ -1577,7 +1731,7 @@ vlog_island_lower_prepare_internal(vlog_node_t body, bool is_mixed,
          }
          m2_compute_boundaries(m2);
          for (uint32_t p = 0; p < isl->nprocs; p++) {
-            if (!m2->fused_proc[p])
+            if (!m2->fused_proc[p] && !m2->report_proc[p])
                continue;
             const island_proc_t *ip = &(isl->procs[p]);
             bool ej = false;
@@ -1597,6 +1751,7 @@ vlog_island_lower_prepare_internal(vlog_node_t body, bool is_mixed,
             }
             if (ej) {
                m2->fused_proc[p] = false;
+               m2->report_proc[p] = false;
                if (ip->from_gen)
                   hset_insert(ej_gen_orig, ip->orig_stmt);
                changed = true;
@@ -1637,6 +1792,26 @@ vlog_island_lower_prepare_internal(vlog_node_t body, bool is_mixed,
       } while (changed);
       hset_free(ej_gen_orig);
 
+      mir_context_t *mc = mir_get_context(inst_mu);
+
+      for (uint32_t pidx = 0; pidx < isl->nprocs; pidx++) {
+         if (!m2->report_proc[pidx])
+            continue;
+         const island_proc_t *ip = &(isl->procs[pidx]);
+         vlog_node_t reg = ip->orig_stmt != NULL ? ip->orig_stmt : ip->stmt;
+         uint32_t id = (uint32_t)(uintptr_t)hash_get(orig_proc_ids, reg);
+         if (id == 0) {
+            id = next_eng_proc_id++;
+            hash_put(orig_proc_ids, reg, (void *)(uintptr_t)id);
+            vlog_island_register_engine_proc(mc, qual, reg, id);
+         }
+         m2->report_proc_id[pidx] = id;
+         if (ip->report_dead)
+            m2->n_report_dead++;
+         else
+            m2->n_report_live++;
+      }
+
       m2->n_fused_comb = 0;
       for (uint32_t c = 0; c < isl->ntopo; c++) {
          const uint32_t pidx = isl->topo_order[c];
@@ -1646,7 +1821,6 @@ vlog_island_lower_prepare_internal(vlog_node_t body, bool is_mixed,
          }
       }
 
-      mir_context_t *mc = mir_get_context(inst_mu);
       LOCAL_TEXT_BUF spec_tb = tb_new();
       const bool can_share = m2_append_module_spec(spec_tb, body, m2);
       ident_t unit_base = ident_runtil(vlog_ident(body), '#');
@@ -1756,10 +1930,23 @@ vlog_island_lower_prepare_internal(vlog_node_t body, bool is_mixed,
 
             dm->write_sigs = wsigs.items;
             dm->n_write_sigs = wsigs.count;
-            if (dm->n_fused_ff > 0) {
+
+            A(uint32_t) rprocs = AINIT;
+            for (uint32_t r = 0; r < dom->nreport_procs; r++) {
+               const uint32_t pidx = dom->report_procs[r];
+               if (m2->report_proc[pidx] && !isl->procs[pidx].report_dead)
+                  APUSH(rprocs, pidx);
+            }
+            dm->report_procs = rprocs.items;
+            dm->n_report_live = rprocs.count;
+
+            if (dm->n_fused_ff > 0 || dm->n_report_live > 0) {
                if (can_share
                    && m2_procs_are_pure_state(body, qual, isl, m2->fused_proc,
-                                              dom->ff_procs, dom->nff_procs)) {
+                                              dom->ff_procs, dom->nff_procs)
+                   && m2_procs_are_pure_state(body, qual, isl, m2->report_proc,
+                                              dom->report_procs,
+                                              dom->nreport_procs)) {
                   LOCAL_TEXT_BUF key_tb = tb_new();
                   tb_printf(key_tb, "ff:%u:%u:%d:%d:%u|%s|procs:", ii, d,
                             dom->clk_sig, dom->rst_sig,
@@ -1769,6 +1956,11 @@ vlog_island_lower_prepare_internal(vlog_node_t body, bool is_mixed,
                   for (uint32_t f = 0; f < dom->nff_procs; f++) {
                      if (m2->fused_proc[dom->ff_procs[f]])
                         tb_printf(key_tb, "%u,", dom->ff_procs[f]);
+                  }
+                  if (dm->n_report_live > 0) {
+                     tb_printf(key_tb, "|r:%u:", dom->report_hit_off);
+                     for (uint32_t r = 0; r < dm->n_report_live; r++)
+                        tb_printf(key_tb, "%u,", dm->report_procs[r]);
                   }
                   dm->shared = true;
                   if (defer_shared) {
@@ -1790,7 +1982,7 @@ vlog_island_lower_prepare_internal(vlog_node_t body, bool is_mixed,
          }
       }
 
-      if ((m2->n_fused_comb > 0 || m2->n_fused_ff > 0)
+      if ((m2->n_fused_comb > 0 || m2->n_fused_ff > 0 || m2->n_report_live > 0)
           && opt_get_int(OPT_ISLAND_SPEC)
           && opt_get_int(OPT_TWO_STATE) < TWO_STATE_ISLANDS
           && m2_spec_eligible(m2, sig_map)) {
@@ -1806,14 +1998,15 @@ vlog_island_lower_prepare_internal(vlog_node_t body, bool is_mixed,
          }
          for (uint32_t d = 0; d < isl->ndomains; d++) {
             vlog_island_dom_m3_t *dm = &(m2->doms[d]);
-            if (dm->n_fused_ff == 0 || dm->ff_sym == NULL)
+            if ((dm->n_fused_ff == 0 && dm->n_report_live == 0)
+                || dm->ff_sym == NULL)
                continue;
             dm->ff_sym_a = ident_prefix(dm->ff_sym, ident_new("a"), '$');
             dm->ff_sym_ah = ident_prefix(dm->ff_sym, ident_new("ah"), '$');
          }
       }
 
-      if (m2->n_fused_comb > 0 || m2->n_fused_ff > 0) {
+      if (m2->n_fused_comb > 0 || m2->n_fused_ff > 0 || m2->n_report_live > 0) {
          SCOPED_LOCK(shared_lock);
          island_shared_cache_t *cache = island_get_shared_cache(mc);
          hset_t *fgen = hash_get(cache->mod_fused_gen, qual);
@@ -1873,6 +2066,7 @@ vlog_island_lower_prepare_internal(vlog_node_t body, bool is_mixed,
       hash_free(sig_map);
    }
 
+   hash_free(orig_proc_ids);
    return ctx;
 }
 
@@ -1934,8 +2128,8 @@ void vlog_island_lower_resolve_shared(vlog_island_lower_ctx_t *ctx,
          }
          for (uint32_t d = 0; m2->doms != NULL && d < m2->isl->ndomains; d++) {
             vlog_island_dom_m3_t *dm = &(m2->doms[d]);
-            if (dm->n_fused_ff > 0 && dm->ff_sym != NULL
-                && dm->ff_sym_a == NULL) {
+            if ((dm->n_fused_ff > 0 || dm->n_report_live > 0)
+                && dm->ff_sym != NULL && dm->ff_sym_a == NULL) {
                dm->ff_sym_a = ident_prefix(dm->ff_sym, ident_new("a"), '$');
                dm->ff_sym_ah = ident_prefix(dm->ff_sym, ident_new("ah"), '$');
             }
@@ -1974,7 +2168,7 @@ static void vlog_island_emit_variant_init(const vlog_island_m2_t *m2,
    uint32_t rt_dom_idx = 0;
    for (uint32_t d = 0; d < isl->ndomains; d++) {
       const vlog_island_dom_m3_t *dm = &(m2->doms[d]);
-      if (dm->n_fused_ff == 0)
+      if (dm->n_fused_ff == 0 && dm->n_report_live == 0)
          continue;
 
       mir_value_t cl_args[] = { self };
@@ -1993,6 +2187,44 @@ static void vlog_island_emit_variant_init(const vlog_island_m2_t *m2,
    }
 }
 
+static void vlog_island_emit_dead_claims(const vlog_island_m2_t *m2,
+                                         mir_unit_t *inst_mu,
+                                         mir_value_t self)
+{
+   if (m2->n_report_dead == 0)
+      return;
+
+   const vlog_island_t *isl = m2->isl;
+   mir_type_t t_offset = mir_offset_type(inst_mu);
+   ident_t claim_fn = ident_new("__sv_engine_claim_dead");
+
+   for (uint32_t p = 0; p < isl->nprocs; p++) {
+      if (!m2->report_proc[p] || !isl->procs[p].report_dead)
+         continue;
+      const uint32_t id = m2->report_proc_id[p];
+      if (id == 0)
+         continue;
+      bool dup_or_live = false;
+      for (uint32_t q = 0; q < isl->nprocs && !dup_or_live; q++) {
+         if (!m2->report_proc[q] || m2->report_proc_id[q] != id)
+            continue;
+         if (!isl->procs[q].report_dead || q < p)
+            dup_or_live = true;
+      }
+      if (dup_or_live)
+         continue;
+
+      mir_value_t c_args[] = {
+         self,
+         mir_const(inst_mu, t_offset, id),
+      };
+      mir_value_t c_res = mir_build_fcall(inst_mu, claim_fn, t_offset,
+                                          MIR_NULL_STAMP, c_args,
+                                          ARRAY_LEN(c_args));
+      mir_build_consume(inst_mu, c_res);
+   }
+}
+
 void vlog_island_lower_emit_init(vlog_island_lower_ctx_t *ctx,
                                  mir_unit_t *inst_mu, mir_value_t self)
 {
@@ -2004,14 +2236,17 @@ void vlog_island_lower_emit_init(vlog_island_lower_ctx_t *ctx,
 
    for (uint32_t ii = 0; ii < ctx->plan->nislands; ii++) {
       const vlog_island_m2_t *m2 = &(ctx->islands[ii]);
-      if (m2->n_fused_comb == 0 && m2->n_fused_ff == 0)
+      if (m2->n_fused_comb == 0 && m2->n_fused_ff == 0
+          && m2->n_report_live == 0) {
+         vlog_island_emit_dead_claims(m2, inst_mu, self);
          continue;
+      }
 
       const vlog_island_t *isl = m2->isl;
 
       uint32_t n_active_doms = 0;
       for (uint32_t d = 0; d < isl->ndomains; d++) {
-         if (m2->doms[d].n_fused_ff > 0)
+         if (m2->doms[d].n_fused_ff > 0 || m2->doms[d].n_report_live > 0)
             n_active_doms++;
       }
 
@@ -2183,7 +2418,7 @@ void vlog_island_lower_emit_init(vlog_island_lower_ctx_t *ctx,
       uint32_t rt_dom_idx = 0;
       for (uint32_t d = 0; d < isl->ndomains; d++) {
          const vlog_island_dom_m3_t *dm = &(m2->doms[d]);
-         if (dm->n_fused_ff == 0)
+         if (dm->n_fused_ff == 0 && dm->n_report_live == 0)
             continue;
 
          const island_domain_t *dom = &(isl->domains[d]);
@@ -2222,8 +2457,56 @@ void vlog_island_lower_emit_init(vlog_island_lower_ctx_t *ctx,
             mir_build_consume(inst_mu, w_res);
          }
 
+         if (dm->n_report_live > 0) {
+            mir_value_t sr_args[] = {
+               handle,
+               mir_const(inst_mu, t_offset, rt_dom_idx),
+               mir_const(inst_mu, t_offset, dom->report_hit_off),
+               mir_const(inst_mu, t_offset, dom->n_report_hit_words),
+               mir_const(inst_mu, t_offset, dm->n_report_live),
+            };
+            mir_value_t sr_res = mir_build_fcall(
+               inst_mu, ident_new("__sv_island_set_domain_reports"),
+               t_offset, MIR_NULL_STAMP, sr_args, ARRAY_LEN(sr_args));
+            mir_build_consume(inst_mu, sr_res);
+
+            ident_t add_rep_fn = ident_new("__sv_island_add_domain_report");
+            ident_t add_read_fn =
+               ident_new("__sv_island_add_domain_report_read");
+            for (uint32_t r = 0; r < dm->n_report_live; r++) {
+               const uint32_t pidx = dm->report_procs[r];
+               const island_proc_t *rp = &(isl->procs[pidx]);
+               mir_value_t r_args[] = {
+                  handle,
+                  mir_const(inst_mu, t_offset, rt_dom_idx),
+                  mir_const(inst_mu, t_offset, r),
+                  mir_const(inst_mu, t_offset, m2->report_proc_id[pidx]),
+                  mir_const(inst_mu, t_offset, rp->nreads),
+               };
+               mir_value_t r_res = mir_build_fcall(
+                  inst_mu, add_rep_fn, t_offset, MIR_NULL_STAMP,
+                  r_args, ARRAY_LEN(r_args));
+               mir_build_consume(inst_mu, r_res);
+
+               for (uint32_t j = 0; j < rp->nreads; j++) {
+                  mir_value_t rd_args[] = {
+                     handle,
+                     mir_const(inst_mu, t_offset, rt_dom_idx),
+                     mir_const(inst_mu, t_offset, r),
+                     mir_const(inst_mu, t_offset, rp->reads[j]),
+                  };
+                  mir_value_t rd_res = mir_build_fcall(
+                     inst_mu, add_read_fn, t_offset, MIR_NULL_STAMP,
+                     rd_args, ARRAY_LEN(rd_args));
+                  mir_build_consume(inst_mu, rd_res);
+               }
+            }
+         }
+
          rt_dom_idx++;
       }
+
+      vlog_island_emit_dead_claims(m2, inst_mu, self);
 
       if (m2->spec)
          vlog_island_emit_variant_init(m2, inst_mu, self, handle);
@@ -2277,8 +2560,8 @@ static mir_unit_t *vlog_island_build_variant(mir_context_t *mc,
                                          spec);
    else
       return vlog_lower_island_ff_unit(mc, body, qual, name, m2->isl, dom,
-                                       m2->fused_proc, m2->doms[dom].shared,
-                                       spec);
+                                       m2->fused_proc, m2->report_proc,
+                                       m2->doms[dom].shared, spec);
 }
 
 static void vlog_island_lazy_build(mir_unit_t *mu, object_t *obj)
@@ -2312,7 +2595,9 @@ static void vlog_island_lower_variant(mir_context_t *mc,
    const vlog_island_m2_t *m2 = &(ctx->islands[ii]);
    bool gen = false;
    for (uint32_t p = 0; p < m2->isl->nprocs && !gen; p++)
-      gen = m2->fused_proc[p] && m2->isl->procs[p].from_gen;
+      gen = (m2->fused_proc[p]
+             || (m2->report_proc != NULL && m2->report_proc[p]))
+         && m2->isl->procs[p].from_gen;
    for (uint32_t i = 0; i < m2->isl->nsigs && !gen; i++)
       gen = m2->isl->sigs[i].gen_path != NULL;
 
@@ -2378,10 +2663,10 @@ void vlog_island_lower_emit_funcs(vlog_island_lower_ctx_t *ctx,
 
       for (uint32_t d = 0; m2->doms != NULL && d < m2->isl->ndomains; d++) {
          const vlog_island_dom_m3_t *dm = &(m2->doms[d]);
-         if (dm->n_fused_ff == 0 || !dm->emit_fn)
+         if ((dm->n_fused_ff == 0 && dm->n_report_live == 0) || !dm->emit_fn)
             continue;
          vlog_lower_island_ff_fn(mc, body, qual, dm->ff_sym, m2->isl, d,
-                                 m2->fused_proc, dm->shared,
+                                 m2->fused_proc, m2->report_proc, dm->shared,
                                  VLOG_ISLAND_SPEC_NONE);
          if (m2->spec) {
             vlog_island_lower_variant(mc, ctx, body, qual, ii, d,
@@ -2474,6 +2759,7 @@ static void vlog_island_ctx_release(vlog_island_lower_ctx_t *ctx)
       if (m2->doms != NULL) {
          for (uint32_t d = 0; d < m2->isl->ndomains; d++) {
             free(m2->doms[d].write_sigs);
+            free(m2->doms[d].report_procs);
             free(m2->doms[d].ff_key);
          }
          free(m2->doms);
@@ -2481,6 +2767,8 @@ static void vlog_island_ctx_release(vlog_island_lower_ctx_t *ctx)
       free(m2->comb_key);
       free(m2->reset_comb_key);
       free(m2->fused_proc);
+      free(m2->report_proc);
+      free(m2->report_proc_id);
       free(m2->sig_in);
       free(m2->sig_out);
       free(m2->sig_comb_w);

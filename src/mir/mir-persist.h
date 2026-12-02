@@ -24,7 +24,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define NVC_MIR_PERSIST_ABI 1
+#define NVC_MIR_PERSIST_ABI 2
 
 enum {
    MIR_FP_ISLAND_SPEC   = (1u << 0),

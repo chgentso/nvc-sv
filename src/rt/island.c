@@ -318,6 +318,7 @@ struct _rt_super_domain {
    bool                 reset_clk_edge;
    bool                 reset_rst_edge;
    bool                 used_fast_sample;
+   bool                 has_writes;
    rt_watch_t          *clk_watch;
    rt_watch_t          *rst_watch;
    rt_island_domain_t **doms;
@@ -372,11 +373,15 @@ struct _rt_island_mgr {
    A(island_defer_put_t)   defer_put_q;
    A(rt_island_domain_t *) ff_sample_q;
    A(rt_island_domain_t *) ff_commit_q;
+   A(rt_island_domain_t *) report_hit_q;
    A(rt_super_island_t *)  clusters;
    A(rt_super_island_t *)  dirty_clusters;
    A(rt_super_domain_t *)  super_domains;
    A(rt_super_domain_t *)  super_sample_q;
    A(rt_super_domain_t *)  super_commit_q;
+   bool                    checker_verify;
+   bool                    in_mt_ff;
+   uint32_t                mt_report_hit;
    rt_island_pool_t       *pool;
    A(rt_island_t *)        mt_ff_islands;
    A(rt_island_t *)        mt_ff_safe_q;
@@ -2117,6 +2122,9 @@ void rt_island_mgr_free(rt_island_mgr_t *mgr)
          island_afree(mgr, isl->domains[d].ff_runs);
          free(isl->domains[d].glitch_resets);
          free(isl->domains[d].arm_words);
+         for (uint32_t r = 0; r < isl->domains[d].n_reports; r++)
+            free(isl->domains[d].reports[r].read_sigs);
+         free(isl->domains[d].reports);
       }
       island_afree(mgr, isl->domains);
       for (uint32_t f = 0; f < isl->n_forces; f++)
@@ -2172,6 +2180,7 @@ void rt_island_mgr_free(rt_island_mgr_t *mgr)
    ACLEAR(mgr->defer_put_q);
    ACLEAR(mgr->ff_sample_q);
    ACLEAR(mgr->ff_commit_q);
+   ACLEAR(mgr->report_hit_q);
    ACLEAR(mgr->clusters);
    ACLEAR(mgr->dirty_clusters);
    ACLEAR(mgr->super_domains);
@@ -2489,6 +2498,58 @@ void rt_island_add_domain_write(void *handle, uint32_t dom_idx,
    assert(dom->n_write_sigs < dom->cap_write_sigs);
    dom->write_sigs[dom->n_write_sigs++] = sig_idx;
    isl->sigs[sig_idx].flags |= RT_ISIG_FF_WRITTEN;
+}
+
+void rt_island_set_domain_reports(void *handle, uint32_t dom_idx,
+                                  uint32_t hit_off, uint32_t n_words,
+                                  uint32_t n_reports)
+{
+   rt_island_t *isl = handle;
+   assert(dom_idx < isl->ndomains);
+   assert(hit_off + n_words * 8u <= isl->state_bytes);
+
+   rt_island_domain_t *dom = &(isl->domains[dom_idx]);
+   dom->report_hit_off = hit_off;
+   dom->n_report_hit_words = n_words;
+   dom->n_reports = n_reports;
+   if (n_reports > 0)
+      dom->reports = xcalloc_array(n_reports, sizeof(rt_island_report_t));
+}
+
+void rt_island_add_domain_report(void *handle, uint32_t dom_idx,
+                                 uint32_t rep_idx, uint32_t proc_id,
+                                 uint32_t n_reads)
+{
+   rt_island_t *isl = handle;
+   assert(dom_idx < isl->ndomains);
+   assert(isl->inst_ctx != NULL);
+
+   rt_island_domain_t *dom = &(isl->domains[dom_idx]);
+   assert(rep_idx < dom->n_reports);
+
+   rt_island_report_t *rep = &(dom->reports[rep_idx]);
+   rep->proc_id = proc_id;
+   rep->cap_read_sigs = n_reads;
+   rep->n_read_sigs = 0;
+   if (n_reads > 0)
+      rep->read_sigs = xmalloc_array(n_reads, sizeof(uint32_t));
+
+   rt_engine_claim_proc(isl->model, isl->inst_ctx, proc_id);
+}
+
+void rt_island_add_domain_report_read(void *handle, uint32_t dom_idx,
+                                      uint32_t rep_idx, uint32_t sig_idx)
+{
+   rt_island_t *isl = handle;
+   assert(dom_idx < isl->ndomains);
+   assert(sig_idx < isl->nsigs);
+
+   rt_island_domain_t *dom = &(isl->domains[dom_idx]);
+   assert(rep_idx < dom->n_reports);
+
+   rt_island_report_t *rep = &(dom->reports[rep_idx]);
+   assert(rep->n_read_sigs < rep->cap_read_sigs);
+   rep->read_sigs[rep->n_read_sigs++] = sig_idx;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -6819,6 +6880,9 @@ static void island_spec_sv_ff_undo(rt_island_domain_t *dom)
       if (s->flags & RT_ISIG_GLITCH_LOG)
          *island_glitch_log(isl, s) = 0;
    }
+   if (dom->n_report_hit_words > 0 && isl->next_state != NULL)
+      memset(isl->next_state + dom->report_hit_off, 0,
+             dom->n_report_hit_words * 8u);
 }
 
 static void island_spec_sv_rt_setup(rt_island_t *isl)
@@ -9112,6 +9176,8 @@ static void island_build_hier(rt_island_mgr_t *mgr)
             rt_island_domain_t *dom = g->doms.items[j];
             sd->doms[j] = dom;
             dom->super_dom = sd;
+            if (dom->n_write_sigs > 0 || dom->isl->sparse_log_off != 0)
+               sd->has_writes = true;
             sd->ff_entries[j].inst_ctx = dom->isl->inst_ctx;
             sd->ff_entries[j].state    = dom->isl->state;
             sd->ff_entries[j].dom      = dom;
@@ -9716,6 +9782,7 @@ void rt_island_reset_all(rt_island_mgr_t *mgr)
    }
 
    mgr->fast = !!opt_get_int(OPT_ISLAND_FAST);
+   mgr->checker_verify = rt_checker_verify_enabled(mgr->model);
    mgr->n_forced_islands = 0;
    island_dom_prog_stale(mgr);
    island_spec_reset(mgr);
@@ -9731,6 +9798,7 @@ void rt_island_reset_all(rt_island_mgr_t *mgr)
    mgr->defer_put_q.count = 0;
    mgr->ff_sample_q.count = 0;
    mgr->ff_commit_q.count = 0;
+   mgr->report_hit_q.count = 0;
    mgr->dirty_clusters.count = 0;
    mgr->super_sample_q.count = 0;
    mgr->super_commit_q.count = 0;
@@ -9821,7 +9889,12 @@ void rt_island_reset_all(rt_island_mgr_t *mgr)
             dom->prev_rst = (dom->edge_flags & RT_IEDGE_VHDL) ? 0u : 3u;
          dom->in_sample_q = false;
          dom->in_commit_q = false;
+         dom->in_report_hit_q = false;
+         dom->has_report_hit = false;
          dom->ff_dirty_mask = 0;
+         if (dom->n_report_hit_words > 0 && isl->next_state != NULL)
+            memset(isl->next_state + dom->report_hit_off, 0,
+                   dom->n_report_hit_words * 8u);
       }
 
       isl->dirty = false;
@@ -9857,6 +9930,25 @@ void rt_island_reset_all(rt_island_mgr_t *mgr)
             if ((s->flags & RT_ISIG_COMB_WRITTEN)
                 && !(s->flags & RT_ISIG_OUT))
                island_add_obs_sig(isl, j);
+         }
+      }
+   }
+
+   if (!rt_engine_can_claim(mgr->model)) {
+      // Kernel report processes kept their sensitivity (e.g. verify mode,
+      // debugger, --cover): keep all signals they read published.
+      for (unsigned i = 0; i < mgr->islands.count; i++) {
+         rt_island_t *isl = mgr->islands.items[i];
+         for (uint32_t d = 0; d < isl->ndomains; d++) {
+            const rt_island_domain_t *dom = &(isl->domains[d]);
+            for (uint32_t r = 0; r < dom->n_reports; r++) {
+               const rt_island_report_t *rep = &(dom->reports[r]);
+               for (uint32_t k = 0; k < rep->n_read_sigs; k++) {
+                  rt_signal_t *sig = isl->sigs[rep->read_sigs[k]].sig;
+                  if (sig != NULL)
+                     rt_island_on_observer_attached(mgr->model, sig);
+               }
+            }
          }
       }
    }
@@ -11706,6 +11798,36 @@ bool rt_island_has_ff_sample(const rt_island_mgr_t *mgr)
       && (mgr->ff_sample_q.count > 0 || mgr->super_sample_q.count > 0);
 }
 
+static void island_dom_note_report_hit(rt_island_domain_t *dom)
+{
+   rt_island_mgr_t *mgr = dom->isl->mgr;
+   if (unlikely(mgr->in_mt_ff)) {
+      dom->has_report_hit = true;
+      relaxed_store(&mgr->mt_report_hit, 1);
+      return;
+   }
+   if (!dom->in_report_hit_q) {
+      dom->in_report_hit_q = true;
+      APUSH(mgr->report_hit_q, dom);
+   }
+}
+
+static void island_dom_verify_reports(rt_model_t *m, rt_island_domain_t *dom)
+{
+   if (dom->n_reports == 0 || dom->n_report_hit_words == 0)
+      return;
+
+   rt_island_t *isl = dom->isl;
+   uint64_t *words = (uint64_t *)(isl->next_state + dom->report_hit_off);
+   for (uint32_t r = 0; r < dom->n_reports; r++) {
+      const bool hit = !!((words[r / 64u] >> (r & 63u)) & 1u);
+      rt_checker_verify_engine_hit(m, isl->inst_ctx, dom->reports[r].proc_id,
+                                   hit);
+   }
+   memset(words, 0, dom->n_report_hit_words * 8u);
+   dom->has_report_hit = false;
+}
+
 static bool island_sample_domain(jit_t *jit, rt_island_domain_t *dom,
                                  tlab_t *tlab)
 {
@@ -11779,6 +11901,11 @@ static bool island_sample_domain(jit_t *jit, rt_island_domain_t *dom,
        && (!isl->mgr->fast
            || unlikely(tlab->alloc != 0 || tlab->mem_dirty != 0)))
       tlab_reset(tlab);
+   if (!is_vhdl && ok && unlikely(result.integer & RT_ISLAND_FF_REPORT_HIT)) {
+      result.integer &= ~RT_ISLAND_FF_REPORT_HIT;
+      if (!isl->mgr->checker_verify)
+         island_dom_note_report_hit(dom);
+   }
    // SV variants return a deopt code, VHDL ones clear bit 63 (the island's
    // own byte rather than isl->spec, which would miss the cache here)
    if (unlikely(isl->spec_a) && ok
@@ -11786,8 +11913,12 @@ static bool island_sample_domain(jit_t *jit, rt_island_domain_t *dom,
                    ? result.integer != 0
                    : !(result.integer & (INT64_C(1) << 63))))
       return island_spec_ff_deopt(jit, dom, tlab, result.integer);
-   if (ok)
+   if (ok) {
       dom->ff_dirty_mask |= (uint64_t)result.integer;
+      if (unlikely(isl->mgr->checker_verify) && dom->n_reports > 0
+          && !isl->mgr->in_mt_ff)
+         island_dom_verify_reports(isl->model, dom);
+   }
    return ok;
 }
 
@@ -11797,6 +11928,13 @@ __attribute__((noinline))
 static bool island_sample_sdom_result(jit_t *jit, rt_island_domain_t *dom,
                                       tlab_t *tlab, int64_t r)
 {
+   if (r & RT_ISLAND_FF_REPORT_HIT) {
+      if (!dom->isl->mgr->checker_verify)
+         island_dom_note_report_hit(dom);
+      r &= ~RT_ISLAND_FF_REPORT_HIT;
+      if (r == 0)
+         return true;
+   }
    rt_island_t *isl = dom->isl;
    if (unlikely(isl->spec_a) && (isl->spec_sv & RT_ISLAND_SPEC_SV_ON))
       return island_spec_ff_deopt(jit, dom, tlab, r);
@@ -12491,6 +12629,7 @@ static bool rt_island_eval_ff_inner(jit_t *jit, rt_model_t *m,
 
    bool do_probe = false;
    const bool try_mt = (nthreads > 1 && total_doms >= RT_ISLAND_MT_FF_THRESHOLD)
+      && !mgr->checker_verify
       && island_mt_gate_should_run(&mgr->mt_gate_ff, &do_probe);
 
    if (!try_mt) {
@@ -12517,7 +12656,8 @@ static bool rt_island_eval_ff_inner(jit_t *jit, rt_model_t *m,
             }
             ISTAT(island_stats.dom_samples++);
 
-            if (!dom->in_commit_q) {
+            if (!dom->in_commit_q
+                && (dom->n_write_sigs > 0 || isl->sparse_log_off > 0)) {
                dom->in_commit_q = true;
                APUSH(mgr->ff_commit_q, dom);
             }
@@ -12650,6 +12790,7 @@ static bool rt_island_eval_ff_inner(jit_t *jit, rt_model_t *m,
             }
             else if (!island_edge_is_vhdl(sd->edge_flags)
                      && island_pack_dom_on && mgr->fast
+                     && likely(!mgr->checker_verify)
                      && likely(island_batch_args != NULL) && mgr->reset_done
                      && likely(mgr->n_forced_islands == 0)
                      && island_sdom_inputs_clean(sd)) {
@@ -12670,7 +12811,7 @@ static bool rt_island_eval_ff_inner(jit_t *jit, rt_model_t *m,
 
             ISTAT(island_stats.sd_samples++;
                   island_stats.dom_samples += sd->n_doms);
-            if (!sd->in_commit_q) {
+            if (sd->has_writes && !sd->in_commit_q) {
                sd->in_commit_q = true;
                APUSH(mgr->super_commit_q, sd);
             }
@@ -12731,7 +12872,7 @@ static bool rt_island_eval_ff_inner(jit_t *jit, rt_model_t *m,
          const bool safe = jit_prepare_call(jit, dom->ff_handle, 1u);
          island_ff_enqueue_dom(mgr, dom, safe);
       }
-      if (!sd->in_commit_q) {
+      if (sd->has_writes && !sd->in_commit_q) {
          sd->in_commit_q = true;
          APUSH(mgr->super_commit_q, sd);
       }
@@ -12760,9 +12901,24 @@ static bool rt_island_eval_ff_inner(jit_t *jit, rt_model_t *m,
    bool ok = true;
    if (mgr->mt_ff_safe_q.count >= RT_ISLAND_MT_FF_THRESHOLD) {
       rt_island_pool_t *pool = island_pool_ensure(mgr, jit);
+      mgr->in_mt_ff = true;
+      mgr->mt_report_hit = 0;
       ok = island_pool_run(pool, ISLAND_TASK_EVAL_FF,
                            (void *const *)mgr->mt_ff_safe_q.items,
                            mgr->mt_ff_safe_q.count, tlab);
+      mgr->in_mt_ff = false;
+      if (unlikely(mgr->mt_report_hit != 0)) {
+         for (unsigned i = 0; i < mgr->mt_ff_safe_q.count; i++) {
+            rt_island_t *isl = mgr->mt_ff_safe_q.items[i];
+            for (uint32_t d = 0; d < isl->ndomains; d++) {
+               rt_island_domain_t *dom = &(isl->domains[d]);
+               if (dom->has_report_hit) {
+                  dom->has_report_hit = false;
+                  island_dom_note_report_hit(dom);
+               }
+            }
+         }
+      }
       if (ok && mgr->mt_ff_safe_q.count < mgr->mt_ff_islands.count) {
          for (unsigned i = 0; i < mgr->mt_ff_islands.count; i++) {
             rt_island_t *isl = mgr->mt_ff_islands.items[i];
@@ -12802,6 +12958,140 @@ static bool rt_island_eval_ff_inner(jit_t *jit, rt_model_t *m,
    if (ok)
       island_commit_vhdl_ff_domains(m, mgr);
    return ok;
+}
+
+bool rt_island_has_report_hits(const rt_island_mgr_t *mgr)
+{
+   return mgr != NULL && mgr->report_hit_q.count > 0;
+}
+
+static int island_wake_cmp(const void *a, const void *b)
+{
+   const rt_proc_t *pa = *(const rt_proc_t *const *)a;
+   const rt_proc_t *pb = *(const rt_proc_t *const *)b;
+   if (pa->create_seq < pb->create_seq)
+      return -1;
+   if (pa->create_seq > pb->create_seq)
+      return 1;
+   return 0;
+}
+
+typedef struct {
+   rt_signal_t *sig;
+   uint8_t     *saved;
+   uint32_t     size;
+} island_rep_save_t;
+
+void rt_island_flush_reports(rt_model_t *m, rt_island_mgr_t *mgr)
+{
+   if (mgr == NULL || mgr->report_hit_q.count == 0)
+      return;
+
+   const bool can_claim = rt_engine_can_claim(m);
+   A(rt_proc_t *) wakes = AINIT;
+   A(island_rep_save_t) saves = AINIT;
+
+   for (unsigned i = 0; i < mgr->report_hit_q.count; i++) {
+      rt_island_domain_t *dom = mgr->report_hit_q.items[i];
+      dom->in_report_hit_q = false;
+      dom->has_report_hit = false;
+
+      if (dom->n_report_hit_words == 0 || dom->isl->next_state == NULL)
+         continue;
+
+      rt_island_t *isl = dom->isl;
+      uint64_t *words = (uint64_t *)(isl->next_state + dom->report_hit_off);
+
+      if (!can_claim) {
+         memset(words, 0, dom->n_report_hit_words * 8u);
+         continue;
+      }
+
+      for (uint32_t w = 0; w < dom->n_report_hit_words; w++) {
+         uint64_t mask = words[w];
+         words[w] = 0;
+         while (mask != 0) {
+            const unsigned bit = __builtin_ctzll(mask);
+            mask &= mask - 1u;
+            const uint32_t r = w * 64u + bit;
+            if (r >= dom->n_reports)
+               continue;
+
+            const rt_island_report_t *rep = &(dom->reports[r]);
+            for (uint32_t j = 0; j < rep->n_read_sigs; j++) {
+               const uint32_t sidx = rep->read_sigs[j];
+               if (sidx >= isl->nsigs)
+                  continue;
+               rt_island_sig_t *s = &(isl->sigs[sidx]);
+               if (s->sig == NULL)
+                  continue;
+               if (unlikely(s->in_defer_in)) {
+                  // An external blocking assignment in this delta already
+                  // overwrote s->sig, while isl->state still holds the
+                  // pre-edge value that FFs and the hit predicate sampled.
+                  // Temporarily present the pre-edge value to the report
+                  // process, then restore s->sig immediately afterwards.
+                  bool already = false;
+                  for (unsigned k = 0; k < saves.count && !already; k++)
+                     already = (saves.items[k].sig == s->sig);
+                  if (!already) {
+                     const uint32_t sz = s->sig->shared.size;
+                     uint8_t *buf = xmalloc(sz);
+                     memcpy(buf, s->sig->shared.data, sz);
+                     island_rep_save_t sv = {
+                        .sig   = s->sig,
+                        .saved = buf,
+                        .size  = sz,
+                     };
+                     APUSH(saves, sv);
+                  }
+                  island_sync_sig_raw(isl, s, false);
+               }
+               else
+                  rt_island_sync_to_signal(m, s->sig);
+            }
+
+            rt_proc_t *buf[8];
+            const uint32_t n = rt_engine_get_procs(m, isl->inst_ctx,
+                                                   rep->proc_id, buf,
+                                                   ARRAY_LEN(buf));
+            if (likely(n <= ARRAY_LEN(buf))) {
+               for (uint32_t k = 0; k < n; k++)
+                  APUSH(wakes, buf[k]);
+            }
+            else {
+               rt_proc_t **dyn LOCAL = xmalloc_array(n, sizeof(rt_proc_t *));
+               const uint32_t n2 = rt_engine_get_procs(m, isl->inst_ctx,
+                                                       rep->proc_id, dyn, n);
+               for (uint32_t k = 0; k < n2; k++)
+                  APUSH(wakes, dyn[k]);
+            }
+         }
+      }
+   }
+   mgr->report_hit_q.count = 0;
+
+   if (wakes.count > 0) {
+      if (wakes.count > 1)
+         qsort(wakes.items, wakes.count, sizeof(rt_proc_t *), island_wake_cmp);
+
+      rt_proc_t *prev = NULL;
+      for (unsigned i = 0; i < wakes.count; i++) {
+         rt_proc_t *p = wakes.items[i];
+         if (p == NULL || p == prev)
+            continue;
+         prev = p;
+         rt_engine_run_report_proc(m, p);
+      }
+   }
+
+   for (unsigned k = saves.count; k > 0; k--) {
+      island_rep_save_t *sv = &(saves.items[k - 1]);
+      memcpy(sv->sig->shared.data, sv->saved, sv->size);
+      free(sv->saved);
+   }
+   ACLEAR(saves);
+   ACLEAR(wakes);
 }
 
 bool rt_island_has_ff_commits(const rt_island_mgr_t *mgr)
@@ -13120,6 +13410,8 @@ static void island_sdom_prog_build(rt_super_domain_t *sd)
    for (uint32_t k = 0; k < n; k++) {
       const rt_island_domain_t *dom = sd->doms[k];
       rt_island_t *isl = dom->isl;
+      if (dom->n_write_sigs == 0 && isl->sparse_log_off == 0)
+         continue;
       if (!island_sdom_dom_plain(dom)) {
          APUSH(items, ((rt_sdom_item_t){ NULL, k }));
          continue;

@@ -60,7 +60,7 @@ export NVC_RTL_ISLANDS=hier
 nvc --work=w0 -a pack2.sv -e pack2
 NVC_ISLAND_SPEC=1 nvc --work=w1 -a pack2.sv -e pack2
 NVC_ISLAND_STATS=1 nvc --work=w0 -r pack2 >stats.txt 2>&1
-grep -E '^ISLAND_STATS: 9 islands \(3 in 1 clusters' stats.txt
+grep -E '^ISLAND_STATS: 10 islands \(3 in 1 clusters' stats.txt
 
 run() {
   local tag=$1; shift

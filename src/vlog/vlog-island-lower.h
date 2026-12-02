@@ -21,11 +21,14 @@
 #include "prim.h"
 #include "hash.h"
 #include "vlog/vlog-island.h"
+#include "vlog/vlog-phase.h"
 
 typedef struct {
    uint32_t *write_sigs;
    uint32_t  n_write_sigs;
    uint32_t  n_fused_ff;
+   uint32_t  n_report_live;
+   uint32_t *report_procs;
    ident_t   ff_sym;
    ident_t   ff_sym_a;     // Speculative variants (NVC_ISLAND_SPEC)
    ident_t   ff_sym_ah;
@@ -36,10 +39,14 @@ typedef struct {
 
 typedef struct {
    const vlog_island_t  *isl;
-   bool                 *fused_proc;   // [isl->nprocs]
+   bool                 *fused_proc;     // [isl->nprocs]
+   bool                 *report_proc;    // [isl->nprocs]
+   uint32_t             *report_proc_id; // [isl->nprocs] module-wide 1-based id
    uint32_t              n_fused_comb;
    uint32_t              n_fused_ff;
-   bool                 *sig_in;       // [isl->nsigs]
+   uint32_t              n_report_live;
+   uint32_t              n_report_dead;
+   bool                 *sig_in;         // [isl->nsigs]
    bool                 *sig_out;      // [isl->nsigs]
    bool                 *sig_comb_w;   // [isl->nsigs]
    bool                 *sig_comb_r;   // [isl->nsigs]
@@ -116,6 +123,10 @@ void vlog_island_register_engine_proc(mir_context_t *mc, ident_t qual,
                                       vlog_node_t stmt, uint32_t proc_id);
 uint32_t vlog_island_engine_proc_id(mir_context_t *mc, ident_t qual,
                                     vlog_node_t stmt, int *hops_out);
+void vlog_island_export_persist_state(mir_context_t *mc,
+                                      vlog_persist_state_t *out);
+void vlog_island_import_persist_state(mir_context_t *mc,
+                                      const vlog_persist_state_t *st);
 
 void vlog_island_register_gen_scope(mir_context_t *mc, ident_t qual,
                                     ident_t parent);

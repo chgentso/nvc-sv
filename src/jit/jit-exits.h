@@ -144,6 +144,8 @@ int64_t x_sv_reactive_yield(void);
 int64_t x_sv_sva_yield(void);
 int64_t x_sv_sva_defer_tick(void *sva, uint64_t leaves, int disable);
 int64_t x_sv_engine_owned(void *scope_ctx, int64_t proc_id);
+void x_sv_engine_claim_dead(void *scope_ctx, int64_t proc_id);
+void x_sv_checker_kernel_hit(void *scope_ctx, int64_t proc_id);
 void x_sv_program_end(void);
 void x_sv_event_trigger(void *event);
 void x_sv_event_trigger_nba(void *event, int64_t after);
@@ -180,6 +182,14 @@ void x_sv_island_add_domain(void *handle, uint32_t dom_idx,
                             uint32_t edge_flags, uint32_t n_write_sigs);
 void x_sv_island_add_domain_write(void *handle, uint32_t dom_idx,
                                   uint32_t sig_idx);
+void x_sv_island_set_domain_reports(void *handle, uint32_t dom_idx,
+                                    uint32_t hit_off, uint32_t n_words,
+                                    uint32_t n_reports);
+void x_sv_island_add_domain_report(void *handle, uint32_t dom_idx,
+                                   uint32_t rep_idx, uint32_t proc_id,
+                                   uint32_t n_reads);
+void x_sv_island_add_domain_report_read(void *handle, uint32_t dom_idx,
+                                        uint32_t rep_idx, uint32_t sig_idx);
 void x_sv_island_finish(void *handle);
 void x_sv_island_set_variant_a(void *handle, struct _ffi_closure *closure,
                                struct _ffi_closure *closure_h,

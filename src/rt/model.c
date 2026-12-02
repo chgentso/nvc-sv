@@ -182,16 +182,18 @@ typedef struct {
 } sig_fill_t;
 
 typedef struct {
-   void      *scope_ctx;
-   uint32_t   proc_id;
-   rt_proc_t *proc;
-   bool       owned;
-   uint64_t   last_time;
-   int        last_iter;
-   bool       engine_seen;
-   bool       engine_hit;
-   bool       kernel_hit;
-   bool       in_active;
+   void          *scope_ctx;
+   uint32_t       proc_id;
+   rt_proc_t     *proc;
+   A(rt_proc_t *) extra_procs;
+   bool           owned;
+   bool           is_dead;
+   uint64_t       last_time;
+   int            last_iter;
+   bool           engine_seen;
+   bool           engine_hit;
+   bool           kernel_hit;
+   bool           in_active;
 } rt_engine_proc_t;
 
 typedef struct {
@@ -1125,6 +1127,8 @@ void model_free(rt_model_t *m)
       void *val;
       while (hash_iter(m->engine_procs, &it, &key, &val)) {
          rt_engine_scope_t *es = val;
+         for (unsigned i = 0; i < es->procs.count; i++)
+            ACLEAR(es->procs.items[i].extra_procs);
          ACLEAR(es->procs);
          free(es);
       }
@@ -5996,9 +6000,13 @@ static void model_cycle_body(rt_model_t *m)
          if (unlikely(m->sva_batch.count > 0))
             model_flush_sva_batch(m);
       }
-      if (!m->force_stop && rt_island_has_ff_sample(m->islands)) {
+      if ((!m->force_stop || unlikely(m->checker_verify))
+          && rt_island_has_ff_sample(m->islands)) {
          if (!rt_island_eval_ff(m->jit, m, m->islands, model_thread(m)->tlab))
             m->force_stop = true;
+         else if (!m->force_stop
+                  && unlikely(rt_island_has_report_hits(m->islands)))
+            rt_island_flush_reports(m, m->islands);
       }
       if (rt_island_has_dirty(m->islands) || heap_size(m->driving_heap) > 0
           || heap_size(m->effective_heap) > 0)
@@ -6098,6 +6106,8 @@ static void model_cycle_body(rt_model_t *m)
    }
 
  next_delta:
+   if (unlikely(m->checker_verify))
+      rt_checker_verify_step_end(m);
    if (unlikely(m->has_verilog))
       sv_poll_end_cycle(m);
 
@@ -11222,11 +11232,46 @@ bool rt_checker_verify_enabled(rt_model_t *m)
    return cv != NULL && *cv != '\0' && atoi(cv) != 0;
 }
 
+bool rt_engine_can_claim(rt_model_t *m)
+{
+   if (m == NULL)
+      return false;
+
+   if (opt_get_int(OPT_RTL_ISLANDS) == RTL_ISLANDS_OFF
+       || !opt_get_int(OPT_ISLAND_FAST)
+       || m->checker_verify
+       || m->cover != NULL
+       || opt_get_int(OPT_DEBUG_STMTS))
+      return false;
+
+   const char *why = NULL;
+   if (access_is_full(&why) && why != NULL
+       && (strcmp(why, "--load") == 0 || strcmp(why, "--debug-stmts") == 0
+           || strcmp(why, "--do") == 0 || strcmp(why, "-i") == 0))
+      return false;
+
+   return true;
+}
+
 void rt_engine_claim_proc(rt_model_t *m, void *scope_ctx, uint32_t proc_id)
 {
+   TRACE("engine claim proc scope=%p id=%u", scope_ctx, proc_id);
    rt_engine_proc_t *ep = engine_proc_find(m, scope_ctx, proc_id, true);
-   if (ep != NULL)
+   if (ep != NULL) {
       ep->owned = true;
+      ep->is_dead = false;
+   }
+}
+
+void rt_engine_claim_dead_proc(rt_model_t *m, void *scope_ctx, uint32_t proc_id)
+{
+   TRACE("engine claim dead proc scope=%p id=%u", scope_ctx, proc_id);
+   rt_engine_proc_t *ep = engine_proc_find(m, scope_ctx, proc_id, true);
+   if (ep != NULL) {
+      if (!ep->owned)
+         ep->is_dead = true;
+      ep->owned = true;
+   }
 }
 
 rt_proc_t *rt_engine_get_proc(rt_model_t *m, void *scope_ctx, uint32_t proc_id)
@@ -11235,8 +11280,35 @@ rt_proc_t *rt_engine_get_proc(rt_model_t *m, void *scope_ctx, uint32_t proc_id)
    return ep != NULL ? ep->proc : NULL;
 }
 
+uint32_t rt_engine_get_procs(rt_model_t *m, void *scope_ctx, uint32_t proc_id,
+                             rt_proc_t **out, uint32_t cap)
+{
+   rt_engine_proc_t *ep = engine_proc_find(m, scope_ctx, proc_id, false);
+   if (ep == NULL || ep->proc == NULL)
+      return 0;
+
+   const uint32_t total = 1u + ep->extra_procs.count;
+   if (cap > 0)
+      out[0] = ep->proc;
+   for (uint32_t i = 0; i < ep->extra_procs.count && i + 1u < cap; i++)
+      out[i + 1u] = ep->extra_procs.items[i];
+   return total;
+}
+
+void rt_engine_run_report_proc(rt_model_t *m, rt_proc_t *proc)
+{
+   if (m == NULL || proc == NULL || m->force_stop)
+      return;
+
+   run_process(m, proc);
+}
+
 static void checker_verify_check_entry(const rt_engine_proc_t *ep)
 {
+   if (ep->is_dead && ep->kernel_hit)
+      fatal("NVC_CHECKER_VERIFY: false negative on dead report proc %u "
+            "(scope %p) at %" PRIu64 " fs+%d: report_dead=1, kernel hit=1",
+            ep->proc_id, ep->scope_ctx, ep->last_time, ep->last_iter);
    if (ep->engine_seen && !ep->engine_hit && ep->kernel_hit)
       fatal("NVC_CHECKER_VERIFY: false negative on report proc %u "
             "(scope %p) at %" PRIu64 " fs+%d: engine hit=0, kernel hit=1",
@@ -11322,23 +11394,44 @@ int64_t x_sv_engine_owned(void *scope_ctx, int64_t proc_id)
 
    rt_engine_proc_t *ep = engine_proc_find(m, scope_ctx, (uint32_t)proc_id,
                                            false);
-   if (ep != NULL)
-      ep->proc = get_active_proc();
+   if (ep != NULL) {
+      rt_proc_t *cur = get_active_proc();
+      if (cur != NULL) {
+         if (ep->proc == NULL || ep->proc == cur)
+            ep->proc = cur;
+         else {
+            bool found = false;
+            for (unsigned i = 0; i < ep->extra_procs.count && !found; i++)
+               found = (ep->extra_procs.items[i] == cur);
+            if (!found)
+               APUSH(ep->extra_procs, cur);
+         }
+      }
+   }
 
-   if (opt_get_int(OPT_RTL_ISLANDS) == RTL_ISLANDS_OFF
-       || !opt_get_int(OPT_ISLAND_FAST)
-       || m->checker_verify
-       || m->cover != NULL
-       || opt_get_int(OPT_DEBUG_STMTS))
-      return 0;
+   const int64_t ret = (rt_engine_can_claim(m) && ep != NULL && ep->owned)
+      ? 1 : 0;
+   TRACE("engine owned scope=%p id=%"PRIi64" ep=%p owned=%d can=%d -> %"PRIi64,
+         scope_ctx, proc_id, (void *)ep, ep ? (int)ep->owned : -1,
+         (int)rt_engine_can_claim(m), ret);
+   return ret;
+}
 
-   const char *why = NULL;
-   if (access_is_full(&why) && why != NULL
-       && (strcmp(why, "--load") == 0 || strcmp(why, "--debug-stmts") == 0
-           || strcmp(why, "--do") == 0 || strcmp(why, "-i") == 0))
-      return 0;
+void x_sv_engine_claim_dead(void *scope_ctx, int64_t proc_id)
+{
+   rt_model_t *m = get_model_or_null();
+   if (m == NULL || scope_ctx == NULL || proc_id <= 0)
+      return;
 
-   return (ep != NULL && ep->owned) ? 1 : 0;
+   rt_engine_claim_dead_proc(m, scope_ctx, (uint32_t)proc_id);
+}
+
+void x_sv_checker_kernel_hit(void *scope_ctx, int64_t proc_id)
+{
+   rt_model_t *m = get_model_or_null();
+   if (unlikely(m != NULL && m->checker_verify) && scope_ctx != NULL
+       && proc_id > 0)
+      rt_checker_verify_kernel_hit(m, scope_ctx, (uint32_t)proc_id);
 }
 
 void x_sv_program_end(void)
@@ -11840,6 +11933,26 @@ void x_sv_island_add_domain_write(void *handle, uint32_t dom_idx,
                                   uint32_t sig_idx)
 {
    rt_island_add_domain_write(handle, dom_idx, sig_idx);
+}
+
+void x_sv_island_set_domain_reports(void *handle, uint32_t dom_idx,
+                                    uint32_t hit_off, uint32_t n_words,
+                                    uint32_t n_reports)
+{
+   rt_island_set_domain_reports(handle, dom_idx, hit_off, n_words, n_reports);
+}
+
+void x_sv_island_add_domain_report(void *handle, uint32_t dom_idx,
+                                   uint32_t rep_idx, uint32_t proc_id,
+                                   uint32_t n_reads)
+{
+   rt_island_add_domain_report(handle, dom_idx, rep_idx, proc_id, n_reads);
+}
+
+void x_sv_island_add_domain_report_read(void *handle, uint32_t dom_idx,
+                                        uint32_t rep_idx, uint32_t sig_idx)
+{
+   rt_island_add_domain_report_read(handle, dom_idx, rep_idx, sig_idx);
 }
 
 void x_sv_island_finish(void *handle)

@@ -244,6 +244,8 @@ typedef struct {
    uint32_t  nff_procs;
    uint32_t *report_procs;
    uint32_t  nreport_procs;
+   uint32_t  report_hit_off;     // Byte offset in state/next_state for hit words
+   uint32_t  n_report_hit_words; // Number of uint64_t hit words reserved
 } island_domain_t;
 
 typedef struct {

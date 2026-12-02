@@ -104,6 +104,17 @@ typedef enum {
 #define RT_IEDGE_VHDL_EVENT   (1u << 3)
 #define RT_IEDGE_RST_LEVEL    (1u << 4)
 
+// Bit set in the return value of a SystemVerilog flip-flop domain function
+// when at least one R-cone report predicate of the domain evaluated to 1.
+#define RT_ISLAND_FF_REPORT_HIT (INT64_C(1) << 62)
+
+typedef struct {
+   uint32_t  proc_id;
+   uint32_t *read_sigs;
+   uint32_t  n_read_sigs;
+   uint32_t  cap_read_sigs;
+} rt_island_report_t;
+
 #define RT_IFF_STD_LOGIC9   (1u << 0)
 #define RT_IFF_TWO_STATE    (1u << 1)
 #define RT_IFF_COMB_READ    (1u << 2)
@@ -312,6 +323,12 @@ typedef struct _rt_island_domain {
    uint32_t                  cap_write_sigs;
    rt_watch_t               *clk_watch;
    rt_watch_t               *rst_watch;
+   uint32_t                  report_hit_off;
+   uint32_t                  n_report_hit_words;
+   rt_island_report_t       *reports;
+   uint32_t                  n_reports;
+   bool                      in_report_hit_q;
+   bool                      has_report_hit;
 } rt_island_domain_t;
 
 // assign dst = src copying one whole island signal into another
@@ -541,6 +558,8 @@ bool rt_island_eval_sv_dirty(jit_t *jit, rt_model_t *m, rt_island_mgr_t *mgr,
 bool rt_island_has_ff_sample(const rt_island_mgr_t *mgr);
 bool rt_island_eval_ff(jit_t *jit, rt_model_t *m, rt_island_mgr_t *mgr,
                        tlab_t *tlab);
+bool rt_island_has_report_hits(const rt_island_mgr_t *mgr);
+void rt_island_flush_reports(rt_model_t *m, rt_island_mgr_t *mgr);
 bool rt_island_has_ff_commits(const rt_island_mgr_t *mgr);
 void rt_island_commit_ff(rt_model_t *m, rt_island_mgr_t *mgr, tlab_t *tlab);
 uint32_t rt_island_eval_sva_batch(jit_t *jit, rt_model_t *m,
@@ -610,6 +629,14 @@ void rt_island_add_domain(void *handle, uint32_t dom_idx,
                           uint32_t edge_flags, uint32_t n_write_sigs);
 void rt_island_add_domain_write(void *handle, uint32_t dom_idx,
                                 uint32_t sig_idx);
+void rt_island_set_domain_reports(void *handle, uint32_t dom_idx,
+                                  uint32_t hit_off, uint32_t n_words,
+                                  uint32_t n_reports);
+void rt_island_add_domain_report(void *handle, uint32_t dom_idx,
+                                 uint32_t rep_idx, uint32_t proc_id,
+                                 uint32_t n_reads);
+void rt_island_add_domain_report_read(void *handle, uint32_t dom_idx,
+                                      uint32_t rep_idx, uint32_t sig_idx);
 void rt_island_finish(void *handle);
 void rt_island_set_variant_a(void *handle, jit_handle_t eval_handle,
                              jit_handle_t eval_handle_h,
@@ -650,8 +677,13 @@ void rt_island_mem_unrelease(rt_model_t *m, rt_signal_t *sig);
 
 // Engine ownership of report / checker kernel processes and NVC_CHECKER_VERIFY=1
 bool rt_checker_verify_enabled(rt_model_t *m);
+bool rt_engine_can_claim(rt_model_t *m);
 void rt_engine_claim_proc(rt_model_t *m, void *scope_ctx, uint32_t proc_id);
+void rt_engine_claim_dead_proc(rt_model_t *m, void *scope_ctx, uint32_t proc_id);
 rt_proc_t *rt_engine_get_proc(rt_model_t *m, void *scope_ctx, uint32_t proc_id);
+uint32_t rt_engine_get_procs(rt_model_t *m, void *scope_ctx, uint32_t proc_id,
+                             rt_proc_t **out, uint32_t cap);
+void rt_engine_run_report_proc(rt_model_t *m, rt_proc_t *proc);
 void rt_checker_verify_engine_hit(rt_model_t *m, void *scope_ctx,
                                   uint32_t proc_id, bool hit);
 void rt_checker_verify_kernel_hit(rt_model_t *m, void *scope_ctx,

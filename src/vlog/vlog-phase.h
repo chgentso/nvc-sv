@@ -77,7 +77,8 @@ mir_unit_t *vlog_lower_island_ff_unit(mir_context_t *mc, vlog_node_t body,
                                       ident_t qual, ident_t sym,
                                       const struct _vlog_island *isl,
                                       uint32_t domain_idx,
-                                      const bool *fused_proc, bool is_shared,
+                                      const bool *fused_proc,
+                                      const bool *report_proc, bool is_shared,
                                       vlog_island_spec_t spec);
 void vlog_lower_island_reset_comb_fn(mir_context_t *mc, vlog_node_t body,
                                      ident_t qual, ident_t sym,
@@ -87,7 +88,9 @@ void vlog_lower_island_ff_fn(mir_context_t *mc, vlog_node_t body,
                              ident_t qual, ident_t sym,
                              const struct _vlog_island *isl,
                              uint32_t domain_idx, const bool *fused_proc,
-                             bool is_shared, vlog_island_spec_t spec);
+                             const bool *report_proc, bool is_shared,
+                             vlog_island_spec_t spec);
+bool vlog_always_is_static_wait(vlog_node_t v);
 mir_unit_t *vlog_lower_island_report_pred_unit(mir_context_t *mc,
                                                vlog_node_t body,
                                                ident_t qual, ident_t sym,
@@ -168,26 +171,41 @@ typedef struct {
 } vlog_persist_named_t;
 
 typedef struct {
-   vlog_persist_named_t *classes;
-   unsigned              nclasses;
-   ident_t              *scopes;
-   unsigned              nscopes;
-   vlog_persist_named_t *spec_scopes;
-   unsigned              nspec_scopes;
-   vlog_persist_named_t *iface_bodies;
-   unsigned              niface_bodies;
-   vlog_node_t          *multi_driver_nets;
-   unsigned              nmulti_driver_nets;
-   vlog_node_t          *assigned_nets;
-   unsigned              nassigned_nets;
-   vlog_node_t          *forced_decls;
-   unsigned              nforced_decls;
-   vlog_node_t          *scanned_driver_bodies;
-   unsigned              nscanned_driver_bodies;
-   vlog_node_t          *checked_input_mods;
-   unsigned              nchecked_input_mods;
-   vlog_node_t          *driven_input_ports;
-   unsigned              ndriven_input_ports;
+   ident_t  root;
+   ident_t  stmt;
+   uint32_t proc_id;
+} vlog_persist_engine_proc_t;
+
+typedef struct {
+   ident_t qual;
+   ident_t parent;
+} vlog_persist_gen_parent_t;
+
+typedef struct {
+   vlog_persist_named_t       *classes;
+   unsigned                    nclasses;
+   ident_t                    *scopes;
+   unsigned                    nscopes;
+   vlog_persist_named_t       *spec_scopes;
+   unsigned                    nspec_scopes;
+   vlog_persist_named_t       *iface_bodies;
+   unsigned                    niface_bodies;
+   vlog_node_t                *multi_driver_nets;
+   unsigned                    nmulti_driver_nets;
+   vlog_node_t                *assigned_nets;
+   unsigned                    nassigned_nets;
+   vlog_node_t                *forced_decls;
+   unsigned                    nforced_decls;
+   vlog_node_t                *scanned_driver_bodies;
+   unsigned                    nscanned_driver_bodies;
+   vlog_node_t                *checked_input_mods;
+   unsigned                    nchecked_input_mods;
+   vlog_node_t                *driven_input_ports;
+   unsigned                    ndriven_input_ports;
+   vlog_persist_engine_proc_t *engine_procs;
+   unsigned                    nengine_procs;
+   vlog_persist_gen_parent_t  *gen_parents;
+   unsigned                    ngen_parents;
 } vlog_persist_state_t;
 
 int vlog_lower_persist_cb_id(mir_lower_fn_t fn);
