@@ -3704,3 +3704,4 @@ vlog_const_func_fwd1 verilog
 vlog_timescale_attr1 verilog
 psl_default_rose1 normal,psl,2008
 psl_default_fell1 fail,gold,psl,2008
+vhdl_island_psl_block1 normal,psl,2008,$NVC_RTL_ISLANDS=hier

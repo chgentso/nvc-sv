@@ -14748,6 +14748,7 @@ lower_unit_t *lower_instance(unit_registry_t *ur, lower_unit_t *parent,
 
 typedef struct {
    tree_t  decl;
+   tree_t  owner_block;
    int     field_path[VHDL_ISIG_MAX_DEPTH];
    uint8_t path_len;
 } lower_ext_read_t;
@@ -14756,14 +14757,33 @@ typedef struct {
    A(lower_ext_read_t) items;
    hset_t             *skip_nodes;
    hset_t             *seen_aliases;
+   A(tree_t)           inlined_blocks;
 } lower_ext_read_ctx_t;
+
+static tree_t lower_find_inlined_owner(const lower_ext_read_ctx_t *rc,
+                                       tree_t decl)
+{
+   if (tree_kind(decl) != T_SIGNAL_DECL || rc->inlined_blocks.count == 0)
+      return NULL;
+
+   for (int i = (int)rc->inlined_blocks.count - 1; i >= 0; i--) {
+      tree_t blk = rc->inlined_blocks.items[i];
+      const int ndecls = tree_decls(blk);
+      for (int j = 0; j < ndecls; j++) {
+         if (tree_decl(blk, j) == decl)
+            return blk;
+      }
+   }
+   return NULL;
+}
 
 static void lower_push_ext_read(lower_ext_read_ctx_t *rc, tree_t decl,
                                 const int *path, uint8_t plen)
 {
+   tree_t owner = lower_find_inlined_owner(rc, decl);
    for (unsigned i = 0; i < rc->items.count; i++) {
       const lower_ext_read_t *e = &(rc->items.items[i]);
-      if (e->decl != decl)
+      if (e->decl != decl || e->owner_block != owner)
          continue;
       if (e->path_len <= plen
           && (e->path_len == 0
@@ -14772,8 +14792,9 @@ static void lower_push_ext_read(lower_ext_read_ctx_t *rc, tree_t decl,
    }
 
    lower_ext_read_t item = {
-      .decl     = decl,
-      .path_len = plen,
+      .decl        = decl,
+      .owner_block = owner,
+      .path_len    = plen,
    };
    if (plen > 0)
       memcpy(item.field_path, path, plen * sizeof(int));
@@ -14899,8 +14920,14 @@ static void lower_scan_unfused_block(tree_t blk, hset_t *fused_procs,
          lower_ext_read_visit_tree(s, rc);
          break;
       case T_BLOCK:
-         if (!lower_block_is_instance(s) && !vhdl_island_gen_block_eligible(s))
+         if (!lower_block_is_instance(s) && !vhdl_island_gen_block_eligible(s)) {
+            const bool pushed = vhdl_island_can_inline_gen_block(s);
+            if (pushed)
+               APUSH(rc->inlined_blocks, s);
             lower_scan_unfused_block(s, fused_procs, rc);
+            if (pushed)
+               APOP(rc->inlined_blocks);
+         }
          break;
       default:
          break;
@@ -15076,7 +15103,7 @@ vcode_unit_t lower_vhdl_islands(unit_registry_t *ur, lower_unit_t *lu,
       }
    }
 
-   lower_ext_read_ctx_t rc = { .items = AINIT };
+   lower_ext_read_ctx_t rc = { .items = AINIT, .inlined_blocks = AINIT };
    unsigned n_usable_ext = 0;
    if (opt_get_int(OPT_RTL_ISLANDS) == RTL_ISLANDS_HIER) {
       rc.skip_nodes = hset_new(32);
@@ -15084,9 +15111,11 @@ vcode_unit_t lower_vhdl_islands(unit_registry_t *ur, lower_unit_t *lu,
       lower_scan_unfused_block(block, fused_procs, &rc);
       hset_free(rc.skip_nodes);
       hset_free(rc.seen_aliases);
+      ACLEAR(rc.inlined_blocks);
 
       for (unsigned i = 0; i < rc.items.count; i++) {
-         if (lower_ext_read_accessible(lu, rc.items.items[i].decl, false))
+         if (rc.items.items[i].owner_block != NULL
+             || lower_ext_read_accessible(lu, rc.items.items[i].decl, false))
             rc.items.items[n_usable_ext++] = rc.items.items[i];
       }
       rc.items.count = n_usable_ext;
@@ -15111,8 +15140,20 @@ vcode_unit_t lower_vhdl_islands(unit_registry_t *ur, lower_unit_t *lu,
 
    if (n_usable_ext > 0) {
       ident_t ext_read_fn = ident_new("__sv_island_mark_ext_read");
-      for (unsigned i = 0; i < n_usable_ext; i++)
-         lower_emit_ext_read_item(init_lu, &(rc.items.items[i]), ext_read_fn);
+      ident_t gen_ext_read_fn = ident_new("__sv_island_mark_gen_ext_read");
+      vcode_type_t voffset = vtype_offset();
+      for (unsigned i = 0; i < n_usable_ext; i++) {
+         const lower_ext_read_t *item = &(rc.items.items[i]);
+         if (item->owner_block != NULL) {
+            vcode_reg_t args[2] = {
+               emit_const(voffset, (int64_t)(intptr_t)item->owner_block),
+               emit_const(voffset, (int64_t)(intptr_t)item->decl),
+            };
+            emit_fcall(gen_ext_read_fn, voffset, VCODE_INVALID_STAMP, args, 2);
+         }
+         else
+            lower_emit_ext_read_item(init_lu, item, ext_read_fn);
+      }
    }
    ACLEAR(rc.items);
 
@@ -15151,17 +15192,20 @@ vcode_unit_t lower_vhdl_ext_reads(unit_registry_t *ur, lower_unit_t *lu,
       return NULL;
 
    lower_ext_read_ctx_t rc = {
-      .items        = AINIT,
-      .skip_nodes   = hset_new(16),
-      .seen_aliases = hset_new(8),
+      .items          = AINIT,
+      .skip_nodes     = hset_new(16),
+      .seen_aliases   = hset_new(8),
+      .inlined_blocks = AINIT,
    };
    lower_scan_unfused_block(block, NULL, &rc);
    hset_free(rc.skip_nodes);
    hset_free(rc.seen_aliases);
+   ACLEAR(rc.inlined_blocks);
 
    unsigned n_usable = 0;
    for (unsigned i = 0; i < rc.items.count; i++) {
-      if (lower_ext_read_accessible(lu, rc.items.items[i].decl, true))
+      if (rc.items.items[i].owner_block == NULL
+          && lower_ext_read_accessible(lu, rc.items.items[i].decl, true))
          rc.items.items[n_usable++] = rc.items.items[i];
    }
    rc.items.count = n_usable;
