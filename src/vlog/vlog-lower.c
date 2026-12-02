@@ -44385,8 +44385,23 @@ void vlog_lower_instance_emit(vlog_inst_lower_t *st)
                break;
             }
             if (vlog_svsim_owns(svsim_ctx, s)
-                || vlog_svsim_owns_report(svsim_ctx, s))
+                || vlog_svsim_owns_report(svsim_ctx, s)
+                || vlog_svsim_owns_ccone_helper(svsim_ctx, s))
                break;
+            if (vlog_svsim_owns_ccone(svsim_ctx, s)) {
+               // C-cone sampled/disable/clock reads stay unpublished in svsim;
+               // only signals referenced by action blocks need kernel visibility
+               if (vlog_kind(s) == V_ALWAYS && vlog_stmts(s) == 1
+                   && vlog_kind(vlog_stmt(s, 0)) == V_TIMING
+                   && vlog_stmts(vlog_stmt(s, 0)) >= 1) {
+                  vlog_node_t astmt = vlog_stmt(vlog_stmt(s, 0), 0);
+                  const int nconds = vlog_conds(astmt);
+                  for (int c = 0; c < nconds; c++)
+                     vlog_visit(vlog_cond(astmt, c),
+                                vlog_collect_unfused_reads_cb, &rc);
+               }
+               break;
+            }
             if (is_gen_body && islands_enabled
                 && (vlog_kind(s) == V_ASSIGN || vlog_kind(s) == V_ALWAYS)
                 && vlog_island_gen_stmt_fused(mc, qual, s))
@@ -46002,6 +46017,42 @@ static hash_t *vlog_ccone_build_sampled_map(const island_ccone_t *ccone)
    return map;
 }
 
+static hash_t *vlog_ccone_build_sig_map(const vlog_island_t *isl,
+                                        const island_sig_t *extra_sigs,
+                                        uint32_t nextra_sigs,
+                                        const uint32_t *a_off,
+                                        const uint32_t *b_off,
+                                        island_sig_t **copy_out)
+{
+   const uint32_t base_n = isl != NULL ? isl->nsigs : 0;
+   const uint32_t total = base_n + nextra_sigs;
+   hash_t *map = hash_new(MAX(16u, total * 2u));
+
+   if (a_off != NULL) {
+      island_sig_t *sigs = xmalloc_array(MAX(1u, total), sizeof(island_sig_t));
+      if (base_n > 0)
+         memcpy(sigs, isl->sigs, base_n * sizeof(island_sig_t));
+      if (nextra_sigs > 0)
+         memcpy(sigs + base_n, extra_sigs, nextra_sigs * sizeof(island_sig_t));
+      for (uint32_t i = 0; i < total; i++) {
+         sigs[i].a_off = a_off[i];
+         if (b_off != NULL)
+            sigs[i].b_off = b_off[i];
+         hash_put(map, sigs[i].decl, (void *)&sigs[i]);
+      }
+      *copy_out = sigs;
+   }
+   else {
+      for (uint32_t i = 0; i < base_n; i++)
+         hash_put(map, isl->sigs[i].decl, (void *)&(isl->sigs[i]));
+      for (uint32_t i = 0; i < nextra_sigs; i++)
+         hash_put(map, extra_sigs[i].decl, (void *)&(extra_sigs[i]));
+      *copy_out = NULL;
+   }
+
+   return map;
+}
+
 mir_unit_t *vlog_lower_island_ccone_eval_unit(mir_context_t *mc,
                                               vlog_node_t body,
                                               ident_t qual, ident_t sym,
@@ -46011,6 +46062,7 @@ mir_unit_t *vlog_lower_island_ccone_eval_unit(mir_context_t *mc,
    assert(cfg != NULL && cfg->isl != NULL && cfg->ccone != NULL);
    const vlog_island_t *isl = cfg->isl;
    const island_ccone_t *ccone = cfg->ccone;
+   const island_sig_t *extra = (const island_sig_t *)cfg->extra_sigs;
 
    mir_shape_t *shape = is_shared ? NULL : mir_get_shape(mc, qual);
    mir_unit_t *mu = mir_unit_new(mc, sym, vlog_to_object(body),
@@ -46032,22 +46084,17 @@ mir_unit_t *vlog_lower_island_ccone_eval_unit(mir_context_t *mc,
    mir_value_t out_buf = mir_add_param(mu, t_u64_ptr, MIR_NULL_STAMP,
                                        ident_new("out_buf"));
 
-   hash_t *live_sig_map = hash_new(MAX(16u, isl->nsigs * 2u));
-   for (uint32_t i = 0; i < isl->nsigs; i++)
-      hash_put(live_sig_map, isl->sigs[i].decl, (void *)&(isl->sigs[i]));
+   island_sig_t *live_sigs = NULL;
+   hash_t *live_sig_map = vlog_ccone_build_sig_map(
+      isl, extra, cfg->nextra_sigs, cfg->live_a_off, cfg->live_b_off,
+      &live_sigs);
 
    island_sig_t *shadow_sigs = NULL;
    hash_t *shadow_sig_map = live_sig_map;
    if (cfg->shadow_a_off != NULL) {
-      shadow_sigs = xmalloc_array(MAX(1u, isl->nsigs), sizeof(island_sig_t));
-      memcpy(shadow_sigs, isl->sigs, isl->nsigs * sizeof(island_sig_t));
-      shadow_sig_map = hash_new(MAX(16u, isl->nsigs * 2u));
-      for (uint32_t i = 0; i < isl->nsigs; i++) {
-         shadow_sigs[i].a_off = cfg->shadow_a_off[i];
-         if (cfg->shadow_b_off != NULL)
-            shadow_sigs[i].b_off = cfg->shadow_b_off[i];
-         hash_put(shadow_sig_map, shadow_sigs[i].decl, (void *)&shadow_sigs[i]);
-      }
+      shadow_sig_map = vlog_ccone_build_sig_map(
+         isl, extra, cfg->nextra_sigs, cfg->shadow_a_off, cfg->shadow_b_off,
+         &shadow_sigs);
    }
 
    hash_t *sampled_map = vlog_ccone_build_sampled_map(ccone);
@@ -46113,6 +46160,62 @@ mir_unit_t *vlog_lower_island_ccone_eval_unit(mir_context_t *mc,
       hash_free(shadow_sig_map);
    free(shadow_sigs);
    hash_free(live_sig_map);
+   free(live_sigs);
+
+   mir_optimise(mu, MIR_PASS_O1);
+   return mu;
+}
+
+mir_unit_t *vlog_lower_island_ccone_disable_unit(
+   mir_context_t *mc, vlog_node_t body, ident_t qual, ident_t sym,
+   const vlog_ccone_eval_cfg_t *cfg, bool is_shared)
+{
+   assert(cfg != NULL && cfg->isl != NULL && cfg->ccone != NULL);
+   const vlog_island_t *isl = cfg->isl;
+   const island_ccone_t *ccone = cfg->ccone;
+
+   const island_sig_t *extra = (const island_sig_t *)cfg->extra_sigs;
+
+   mir_shape_t *shape = is_shared ? NULL : mir_get_shape(mc, qual);
+   mir_unit_t *mu = mir_unit_new(mc, sym, vlog_to_object(body),
+                                 MIR_UNIT_FUNCTION, shape);
+
+   mir_type_t t_offset = mir_offset_type(mu);
+   mir_set_result(mu, t_offset);
+
+   mir_type_t t_ptr = mir_pointer_type(mu, mir_int_type(mu, 0, 255));
+   mir_add_param(mu, is_shared ? t_ptr : mir_context_type(mu, qual),
+                 MIR_NULL_STAMP, ident_new("context"));
+   mir_value_t live_state = mir_add_param(mu, t_ptr, MIR_NULL_STAMP,
+                                          ident_new("live_state"));
+
+   island_sig_t *live_sigs = NULL;
+   hash_t *live_sig_map = vlog_ccone_build_sig_map(
+      isl, extra, cfg->nextra_sigs, cfg->live_a_off, cfg->live_b_off,
+      &live_sigs);
+
+   vlog_gen_t g = {
+      .mu                = mu,
+      .mir               = mc,
+      .island_state      = live_state,
+      .island_sigs       = live_sig_map,
+      .in_island_comb    = true,
+      .two_state         = opt_get_int(OPT_TWO_STATE) >= TWO_STATE_ISLANDS,
+      .island            = isl,
+      .island_plan       = isl,
+      .island_cur_proc   = -1,
+   };
+
+   mir_value_t dis_bool = vlog_lower_ccone_disable(&g, ccone);
+   mir_value_t dis_val = mir_build_select(mu, t_offset, dis_bool,
+                                          mir_const(mu, t_offset, 1),
+                                          mir_const(mu, t_offset, 0));
+   mir_build_return(mu, dis_val);
+
+   vlog_lower_cleanup(&g);
+   mir_clear_objects(mu);
+   hash_free(live_sig_map);
+   free(live_sigs);
 
    mir_optimise(mu, MIR_PASS_O1);
    return mu;
@@ -46125,6 +46228,8 @@ mir_unit_t *vlog_lower_island_ccone_hist_init_unit(
    assert(cfg != NULL && cfg->isl != NULL && cfg->ccone != NULL);
    const vlog_island_t *isl = cfg->isl;
    const island_ccone_t *ccone = cfg->ccone;
+
+   const island_sig_t *extra = (const island_sig_t *)cfg->extra_sigs;
 
    mir_shape_t *shape = is_shared ? NULL : mir_get_shape(mc, qual);
    mir_unit_t *mu = mir_unit_new(mc, sym, vlog_to_object(body),
@@ -46142,21 +46247,9 @@ mir_unit_t *vlog_lower_island_ccone_hist_init_unit(
                                           ident_new("hist_state"));
 
    island_sig_t *shadow_sigs = NULL;
-   hash_t *shadow_sig_map = hash_new(MAX(16u, isl->nsigs * 2u));
-   if (cfg->shadow_a_off != NULL) {
-      shadow_sigs = xmalloc_array(MAX(1u, isl->nsigs), sizeof(island_sig_t));
-      memcpy(shadow_sigs, isl->sigs, isl->nsigs * sizeof(island_sig_t));
-      for (uint32_t i = 0; i < isl->nsigs; i++) {
-         shadow_sigs[i].a_off = cfg->shadow_a_off[i];
-         if (cfg->shadow_b_off != NULL)
-            shadow_sigs[i].b_off = cfg->shadow_b_off[i];
-         hash_put(shadow_sig_map, shadow_sigs[i].decl, (void *)&shadow_sigs[i]);
-      }
-   }
-   else {
-      for (uint32_t i = 0; i < isl->nsigs; i++)
-         hash_put(shadow_sig_map, isl->sigs[i].decl, (void *)&(isl->sigs[i]));
-   }
+   hash_t *shadow_sig_map = vlog_ccone_build_sig_map(
+      isl, extra, cfg->nextra_sigs, cfg->shadow_a_off, cfg->shadow_b_off,
+      &shadow_sigs);
 
    hash_t *sampled_map = vlog_ccone_build_sampled_map(ccone);
 

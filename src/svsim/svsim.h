@@ -132,9 +132,17 @@
 #include <stdbool.h>
 
 #define SVSIM_DESC_MAGIC   0x4d535653u   // "SVSM"
-#define SVSIM_ABI_VERSION  13
+#define SVSIM_ABI_VERSION  14
 
 #define SVSIM_NONE         UINT32_MAX     // Absent index
+
+// High-bit tag ranges for x_svsim_chunk / x_svsim_bind to register C-cone
+// evaluator/history/disable closures and kernel $disableN signals without
+// adding separate JIT intrinsics.
+#define SVSIM_CHUNK_CCONE_EVAL_BASE 0x40000000u
+#define SVSIM_CHUNK_CCONE_HIST_BASE 0x50000000u
+#define SVSIM_CHUNK_CCONE_DIS_BASE  0x60000000u
+#define SVSIM_BIND_CCONE_DIS_BASE   0x40000000u
 
 // Per net flags (svsim_net_desc_t.flags; the runtime keeps a copy per
 // global net and adds the run-time bits)
@@ -270,9 +278,41 @@ typedef struct {
    uint16_t pad;
 } svsim_edge_desc_t;
 
+typedef enum {
+   SVSIM_CCF_DISABLE_ENGINE = (1 << 0),  // disable iff pure in engine
+   SVSIM_CCF_HAS_DISABLE    = (1 << 1),  // has disable iff predicate
+   SVSIM_CCF_HAS_PASS       = (1 << 2),  // has non-empty pass/cover action
+   SVSIM_CCF_IS_COVER       = (1 << 3),  // cover property
+   SVSIM_CCF_HAS_HIST       = (1 << 4),  // has $past/$rose/$fell/$stable/$changed
+   SVSIM_CCF_HAS_DIS_FN     = (1 << 5),  // has async disable eval fn
+} svsim_ccone_flags_t;
+
+typedef struct {
+   uint32_t net;        // Local net index in desc->nets[]
+   uint32_t a_off;      // Byte offset of A plane in inst->ccone_shadow
+   uint32_t b_off;      // Byte offset of B plane in inst->ccone_shadow
+   uint32_t nwords;     // 64-bit words per plane
+} svsim_sampled_desc_t;
+
+typedef struct {
+   uint32_t proc_id;    // 1-based engine proc_id (ENGINE_PROC_CCONE_BASE + ...)
+   uint32_t edge;       // Edge group index in desc->edges[]
+   uint32_t flags;      // svsim_ccone_flags_t
+   uint32_t nleaves;    // Number of boolean leaves
+   uint32_t hist_bytes; // Per-instance history buffer byte size (0 if none)
+   uint32_t reads;      // First sampled local net index in list[]
+   uint32_t nreads;
+   uint32_t dis_nets;   // First disable_expr local net index in list[]
+   uint32_t ndis_nets;
+   uint32_t dis_bytes;  // Byte size of live_buf for disable_expr
+   uint32_t name;       // String table offset (diagnostics)
+   uint32_t pad;
+} svsim_ccone_desc_t;
+
 // Header of a module descriptor.  The lowering emits it as constant data
-// in the instance init unit: header, then the net, cone, edge and list
-// (uint32_t) arrays and the string table, each aligned to 8 bytes.
+// in the instance init unit: header, then the net, cone, edge, ccone,
+// sampled, list (uint32_t) arrays and the string table, each aligned to
+// 8 bytes.
 typedef struct {
    uint32_t magic;          // SVSIM_DESC_MAGIC
    uint16_t abi;            // SVSIM_ABI_VERSION
@@ -291,17 +331,25 @@ typedef struct {
    uint32_t ff_words;       // FF-written scalar words at 0..ff_words-1
    uint32_t dead_reports;   // First dead report proc_id in list table
    uint32_t ndead_reports;  // Number of dead report proc_ids to claim
+   uint32_t nccones;        // Concurrent SVA C-cones
+   uint32_t nsampled;       // Sampled nets in inst->ccone_shadow
+   uint32_t shadow_bytes;   // Byte size of inst->ccone_shadow
+   uint32_t ccone_helpers;  // First replaceable helper proc_id in list table
+   uint32_t nccone_helpers; // Number of replaceable helper proc_ids to claim
+   uint32_t pad0;
    uint64_t total_bytes;    // Size of the whole descriptor
 } svsim_desc_header_t;
 
 // Parsed (validated) view of a descriptor; points into the blob
 typedef struct {
-   const svsim_desc_header_t *hdr;
-   const svsim_net_desc_t    *nets;
-   const svsim_cone_desc_t   *cones;
-   const svsim_edge_desc_t   *edges;
-   const uint32_t            *list;
-   const char                *strtab;
+   const svsim_desc_header_t  *hdr;
+   const svsim_net_desc_t     *nets;
+   const svsim_cone_desc_t    *cones;
+   const svsim_edge_desc_t    *edges;
+   const svsim_ccone_desc_t   *ccones;
+   const svsim_sampled_desc_t *sampled;
+   const uint32_t             *list;
+   const char                 *strtab;
 } svsim_desc_t;
 
 // Per-instance handle for one unpacked memory (nelems > 1)
@@ -502,6 +550,17 @@ void svsim_desc_set_cone_report_proc(svsim_desc_builder_t *b, uint32_t cone,
                                      uint32_t proc_id);
 void svsim_desc_set_dead_reports(svsim_desc_builder_t *b,
                                  const uint32_t *proc_ids, uint32_t n);
+void svsim_desc_add_sampled(svsim_desc_builder_t *b, uint32_t net,
+                            uint32_t a_off, uint32_t b_off, uint32_t nwords);
+void svsim_desc_set_shadow_bytes(svsim_desc_builder_t *b, uint32_t bytes);
+uint32_t svsim_desc_add_ccone(svsim_desc_builder_t *b, uint32_t proc_id,
+                              uint32_t edge, uint32_t flags, uint32_t nleaves,
+                              uint32_t hist_bytes, const uint32_t *reads,
+                              uint32_t nreads, const uint32_t *dis_nets,
+                              uint32_t ndis_nets, uint32_t dis_bytes,
+                              const char *name);
+void svsim_desc_set_ccone_helpers(svsim_desc_builder_t *b,
+                                  const uint32_t *proc_ids, uint32_t n);
 void svsim_desc_set_nchild(svsim_desc_builder_t *b, uint32_t net,
                            uint32_t nchild);
 void svsim_desc_set_shadow_words(svsim_desc_builder_t *b, uint32_t words);

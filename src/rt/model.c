@@ -222,6 +222,26 @@ typedef struct {
    bool         in_active;
 } rt_ccone_verify_t;
 
+typedef struct {
+   uint64_t leaves;
+   int      disable;
+   bool     quiet_skipped;
+   bool     quiet_state;
+   bool     pre_armed;
+   bool     post_armed;
+   bool     has_pass;
+} rt_sva_tick_rec_t;
+
+typedef struct {
+   sva_t               *sva;
+   A(rt_sva_tick_rec_t) kernel;
+   A(rt_sva_tick_rec_t) engine;
+   rt_sva_tick_rec_t    last_kernel;
+   bool                 has_last_kernel;
+   bool                 disable_in_engine;
+   bool                 in_active;
+} rt_sva_verify_t;
+
 typedef struct _rt_model {
    tree_t             top;
    hash_t            *scopes;
@@ -316,6 +336,8 @@ typedef struct _rt_model {
    hash_t            *taps;         // Signal to rt_tap_t
    hash_t            *engine_procs; // scope_ctx -> rt_engine_scope_t *
    A(rt_checker_key_t) checker_active;
+   hash_t            *sva_verify;   // sva_t * -> rt_sva_verify_t *
+   A(sva_t *)         sva_verify_active;
    bool               checker_verify;
 } rt_model_t;
 
@@ -1137,8 +1159,10 @@ void model_free(rt_model_t *m)
    rt_svsim_mgr_free(m->svsim);
    m->svsim = NULL;
 
-   if (m->checker_verify)
+   if (m->checker_verify) {
       rt_checker_verify_step_end(m);
+      rt_checker_verify_sva_step_end(m);
+   }
    ACLEAR(m->checker_active);
    ACLEAR(m->ccone_verify_active);
    if (m->ccone_verify_map != NULL) {
@@ -1149,6 +1173,20 @@ void model_free(rt_model_t *m)
          free(val);
       hash_free(m->ccone_verify_map);
       m->ccone_verify_map = NULL;
+   }
+   ACLEAR(m->sva_verify_active);
+   if (m->sva_verify != NULL) {
+      hash_iter_t it = HASH_BEGIN;
+      const void *key;
+      void *val;
+      while (hash_iter(m->sva_verify, &it, &key, &val)) {
+         rt_sva_verify_t *v = val;
+         ACLEAR(v->kernel);
+         ACLEAR(v->engine);
+         free(v);
+      }
+      hash_free(m->sva_verify);
+      m->sva_verify = NULL;
    }
    if (m->engine_procs != NULL) {
       hash_iter_t it = HASH_BEGIN;
@@ -6153,6 +6191,10 @@ static void model_cycle_body(rt_model_t *m)
          model_flush_sva_batch(m);
    }
 
+   if (!m->force_stop && !m->quiet.next_is_delta && m->svsim != NULL
+       && rt_svsim_has_ccone_pend(m->svsim))
+      rt_svsim_eval_ccones(m, m->svsim);
+
    if (!m->quiet.next_is_delta && unlikely(m->reactiveq.count > 0)) {
       // Program processes run once nothing else is scheduled in the time
       // step, in the order they began waiting, and may then schedule more
@@ -6170,9 +6212,10 @@ static void model_cycle_body(rt_model_t *m)
       sv_poll_end_cycle(m);
 
    if (!m->quiet.next_is_delta) {
-      if (unlikely(m->checker_verify))
+      if (unlikely(m->checker_verify)) {
          rt_checker_verify_ccone_step_end(m);
-
+         rt_checker_verify_sva_step_end(m);
+      }
       if (m->samplers != NULL) {
          (void)mtp_enter(MTP_PHASECB);
          run_samplers(m);
@@ -11230,13 +11273,238 @@ static void rt_checker_verify_ccone_kernel(rt_model_t *m, const sva_t *sva,
                                            rt_proc_t *proc, uint64_t leaves,
                                            int disable);
 
+static void rt_checker_verify_kernel_sva(rt_model_t *m, sva_t *sva,
+                                         uint64_t leaves, int disable)
+{
+   if (m == NULL || !m->checker_verify || m->sva_verify == NULL || sva == NULL)
+      return;
+
+   rt_sva_verify_t *v = hash_get(m->sva_verify, sva);
+   if (v == NULL)
+      return;
+
+   rt_sva_tick_rec_t rec = { .leaves = leaves, .disable = disable };
+   APUSH(v->kernel, rec);
+   if (!v->in_active) {
+      v->in_active = true;
+      APUSH(m->sva_verify_active, sva);
+   }
+}
+
+void rt_checker_verify_register_sva(rt_model_t *m, void *sva_ptr,
+                                    bool disable_in_engine)
+{
+   if (m == NULL || !m->checker_verify || sva_ptr == NULL)
+      return;
+
+   sva_t *sva = sva_ptr;
+   if (m->sva_verify == NULL)
+      m->sva_verify = hash_new(64);
+
+   rt_sva_verify_t *v = hash_get(m->sva_verify, sva);
+   if (v == NULL) {
+      v = xcalloc(sizeof(rt_sva_verify_t));
+      v->sva = sva;
+      v->disable_in_engine = disable_in_engine;
+      hash_put(m->sva_verify, sva, v);
+   }
+}
+
+void rt_checker_verify_engine_sva(rt_model_t *m, void *sva_ptr, uint64_t leaves,
+                                  int disable, bool quiet_skipped,
+                                  bool quiet_state, bool pre_armed,
+                                  bool post_armed, bool has_pass)
+{
+   if (m == NULL || !m->checker_verify || m->sva_verify == NULL
+       || sva_ptr == NULL)
+      return;
+
+   sva_t *sva = sva_ptr;
+   rt_sva_verify_t *v = hash_get(m->sva_verify, sva);
+   if (v == NULL)
+      return;
+
+   rt_sva_tick_rec_t rec = {
+      .leaves        = leaves,
+      .disable       = disable,
+      .quiet_skipped = quiet_skipped,
+      .quiet_state   = quiet_state,
+      .pre_armed     = pre_armed,
+      .post_armed    = post_armed,
+      .has_pass      = has_pass,
+   };
+   APUSH(v->engine, rec);
+   if (!v->in_active) {
+      v->in_active = true;
+      APUSH(m->sva_verify_active, sva);
+   }
+}
+
+void rt_checker_verify_sva_step_end(rt_model_t *m)
+{
+   if (m == NULL || m->sva_verify_active.count == 0)
+      return;
+
+   for (unsigned i = 0; i < m->sva_verify_active.count; i++) {
+      sva_t *sva = m->sva_verify_active.items[i];
+      rt_sva_verify_t *v = hash_get(m->sva_verify, sva);
+      if (v == NULL)
+         continue;
+
+      if (v->kernel.count > 0) {
+         if (v->engine.count != v->kernel.count)
+            fatal("NVC_CHECKER_VERIFY: SVA C-cone tick count mismatch for %p "
+                  "at %" PRIu64 " fs: kernel=%u engine=%u",
+                  (void *)sva, m->now, v->kernel.count, v->engine.count);
+
+         for (unsigned k = 0; k < v->kernel.count; k++) {
+            const rt_sva_tick_rec_t *kr = &(v->kernel.items[k]);
+            const rt_sva_tick_rec_t *er = &(v->engine.items[k]);
+            const bool dis_match = v->disable_in_engine
+               ? (kr->disable == er->disable
+                  || (!er->pre_armed && kr->disable != 1 && er->disable != 1))
+               : ((kr->disable == 1) == (er->disable == 1));
+            if (kr->leaves != er->leaves || !dis_match)
+               fatal("NVC_CHECKER_VERIFY: SVA C-cone value mismatch for %p "
+                     "at %" PRIu64 " fs (tick %u): kernel=(0x%" PRIx64
+                     ", dis=%d) engine=(0x%" PRIx64 ", dis=%d)",
+                     (void *)sva, m->now, k, kr->leaves, kr->disable,
+                     er->leaves, er->disable);
+         }
+
+         const rt_sva_tick_rec_t *last_e = &(v->engine.items[v->engine.count - 1]);
+         if (last_e->quiet_skipped
+             && (last_e->post_armed
+                 || sva_result(sva, SVA_RESULT_FAIL_ACTIONS) > 0
+                 || (last_e->has_pass
+                     && sva_result(sva, SVA_RESULT_PASS_ACTIONS) > 0)
+                 || sva_nevents(sva) > 0))
+            fatal("NVC_CHECKER_VERIFY: SVA C-cone false quiet skip for %p "
+                  "at %" PRIu64 " fs: leaves=0x%" PRIx64 " dis=%d",
+                  (void *)sva, m->now, last_e->leaves, last_e->disable);
+
+         v->last_kernel = v->kernel.items[v->kernel.count - 1];
+         v->has_last_kernel = true;
+      }
+      else if (v->engine.count > 0) {
+         // Kernel assertion may be sleeping via vlog_sva_sleep while idle
+         // and unchanged since last_kernel.
+         if (!v->has_last_kernel)
+            fatal("NVC_CHECKER_VERIFY: SVA C-cone spurious tick for %p "
+                  "at %" PRIu64 " fs: kernel=0 engine=%u",
+                  (void *)sva, m->now, v->engine.count);
+         for (unsigned k = 0; k < v->engine.count; k++) {
+            const rt_sva_tick_rec_t *er = &(v->engine.items[k]);
+            if ((er->quiet_skipped || er->quiet_state) && sva_idle(sva))
+               continue;
+            const bool dis_match = v->disable_in_engine
+               ? (v->last_kernel.disable == er->disable)
+               : ((v->last_kernel.disable == 1) == (er->disable == 1));
+            if (er->leaves != v->last_kernel.leaves || !dis_match
+                || !sva_idle(sva))
+               fatal("NVC_CHECKER_VERIFY: SVA C-cone mismatch while kernel "
+                     "sleeping for %p at %" PRIu64 " fs: last_kernel=(0x%" PRIx64
+                     ", dis=%d) engine=(0x%" PRIx64 ", dis=%d) idle=%d",
+                     (void *)sva, m->now, v->last_kernel.leaves,
+                     v->last_kernel.disable, er->leaves, er->disable,
+                     (int)sva_idle(sva));
+         }
+      }
+
+      ATRIM(v->kernel, 0);
+      ATRIM(v->engine, 0);
+      v->in_active = false;
+   }
+   ATRIM(m->sva_verify_active, 0);
+}
+
+static int proc_seq_cmp(const void *pa, const void *pb)
+{
+   const rt_proc_t *a = *(const rt_proc_t *const *)pa;
+   const rt_proc_t *b = *(const rt_proc_t *const *)pb;
+   if (a->create_seq < b->create_seq)
+      return -1;
+   if (a->create_seq > b->create_seq)
+      return 1;
+   return 0;
+}
+
+void model_svsim_wake_sva_procs(rt_model_t *m, rt_proc_t **procs,
+                                uint32_t count)
+{
+   if (m == NULL || procs == NULL || count == 0)
+      return;
+
+   if (count > 1) {
+      bool sorted = true;
+      for (uint32_t i = 1; i < count; i++) {
+         if (procs[i - 1]->create_seq > procs[i]->create_seq) {
+            sorted = false;
+            break;
+         }
+      }
+      if (!sorted) {
+         if (count <= 32) {
+            for (uint32_t i = 1; i < count; i++) {
+               rt_proc_t *key = procs[i];
+               const uint32_t kseq = key->create_seq;
+               int j = (int)i - 1;
+               while (j >= 0 && procs[j]->create_seq > kseq) {
+                  procs[j + 1] = procs[j];
+                  j--;
+               }
+               procs[j + 1] = key;
+            }
+         }
+         else
+            qsort(procs, count, sizeof(rt_proc_t *), proc_seq_cmp);
+      }
+   }
+
+   for (uint32_t i = 0; i < count; i++) {
+      rt_proc_t *proc = procs[i];
+      if (proc == NULL || proc->wakeable.pending || proc->wakeable.reactive)
+         continue;
+      proc->wakeable.pending = true;
+      deferq_do(&m->next_procq, async_run_process, proc);
+   }
+   deferq_run_procs(m, &m->next_procq);
+}
+
+bool model_svsim_read_int_sig(rt_signal_t *sig)
+{
+   if (sig == NULL)
+      return false;
+   if (sig->shared.flags & SIG_F_PACKED) {
+      const uint64_t v = *(const uint64_t *)sig->shared.data;
+      const uint64_t mask = sig->bit_width >= 64
+         ? ~UINT64_C(0) : ((UINT64_C(1) << sig->bit_width) - 1);
+      return (v & mask) != 0;
+   }
+   const uint8_t *p = sig->shared.data;
+   for (uint32_t i = 0; i < sig->shared.size; i++) {
+      if (p[i] != 0)
+         return true;
+   }
+   return false;
+}
+
+void model_svsim_clear_int_sig(rt_signal_t *sig)
+{
+   if (sig == NULL)
+      return;
+   memset(sig->shared.data, 0, sig->shared.size);
+}
+
 int64_t x_sv_sva_defer_tick(void *sva, uint64_t leaves, int disable)
 {
    rt_model_t *m = get_model();
-   if (unlikely(m->checker_verify) && !m->sva_flush
-       && rt_island_verify_ccone_pre_clear(m->islands, sva))
-      rt_checker_verify_ccone_kernel(m, sva, get_active_proc(), leaves,
-                                     disable);
+   if (unlikely(m->checker_verify) && !m->sva_flush) {
+      if (rt_island_verify_ccone_pre_clear(m->islands, sva))
+         rt_checker_verify_ccone_kernel(m, sva, get_active_proc(), leaves,
+                                        disable);
+      rt_checker_verify_kernel_sva(m, sva, leaves, disable);
+   }
 
    if (likely(!m->mt_sva_enabled || m->sva_mt_skip > 0))
       return 0;
