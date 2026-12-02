@@ -30515,7 +30515,7 @@ static vlog_node_t p_program_declaration(void)
    return v;
 }
 
-static void p_directive_list(void);
+static bool p_directive_list(void);
 
 static bool at_namespace_item(void)
 {
@@ -31145,7 +31145,9 @@ static vlog_node_t p_description(void)
    BEGIN("description");
 
    pending_attrs.count = 0;
-   skip_over_attributes();
+   do {
+      skip_over_attributes();
+   } while (p_directive_list());
 
    if (at_checker())
       return p_module_declaration();
@@ -31391,10 +31393,11 @@ static void p_resetall_directive(void)
    time_unscaled = default_unscaled;
 }
 
-static void p_directive_list(void)
+static bool p_directive_list(void)
 {
    BEGIN("directive list");
 
+   bool any = false;
    for (;;) {
       switch (peek()) {
       case tDEFNETTYPE:
@@ -31419,8 +31422,9 @@ static void p_directive_list(void)
          p_resetall_directive();
          break;
       default:
-         return;
+         return any;
       }
+      any = true;
    }
 }
 

@@ -3701,3 +3701,4 @@ scan_iface1     shell
 svsrandom2      verilog
 statusfile1     shell
 vlog_const_func_fwd1 verilog
+vlog_timescale_attr1 verilog
