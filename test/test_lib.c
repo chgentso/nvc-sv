@@ -17,7 +17,9 @@
 
 #include "test_util.h"
 #include "common.h"
+#include "diag.h"
 #include "fbuf.h"
+#include "ident.h"
 #include "lib.h"
 #include "object.h"
 #include "option.h"
@@ -26,6 +28,7 @@
 #include "util.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 static lib_t work;
 static const char *tmp;
@@ -390,6 +393,131 @@ START_TEST(test_arena_grow)
 END_TEST
 #endif
 
+static tree_t make_dep_pkg(const char *pkg_name, const char *type_name,
+                           uint32_t checksum)
+{
+   make_new_arena();
+
+   tree_t pkg = tree_new(T_PACKAGE);
+   tree_set_ident(pkg, ident_new(pkg_name));
+
+   type_t t = type_new(T_ENUM);
+   type_set_ident(t, ident_new(type_name));
+
+   tree_t lit = tree_new(T_ENUM_LIT);
+   tree_set_ident(lit, ident_new("L0"));
+   tree_set_type(lit, t);
+   type_enum_add_literal(t, lit);
+
+   tree_t td = tree_new(T_TYPE_DECL);
+   tree_set_ident(td, ident_new(type_name));
+   tree_set_type(td, t);
+   tree_add_decl(pkg, td);
+
+   freeze_global_arena();
+   arena_set_checksum(object_arena(tree_to_object(pkg)), checksum);
+   return pkg;
+}
+
+static uint32_t write_unit_to_lib(tree_t unit, const char *fname)
+{
+   fbuf_t *f = lib_fbuf_open(work, fname, FBUF_OUT, FBUF_CS_ADLER32);
+   fail_if(f == NULL);
+
+   ident_wr_ctx_t ident_ctx = ident_write_begin(f);
+   loc_wr_ctx_t *loc_ctx = loc_write_begin(f);
+   object_write(tree_to_object(unit), f, ident_ctx, loc_ctx);
+   loc_write_end(loc_ctx);
+   ident_write_end(ident_ctx);
+
+   uint32_t checksum = 0;
+   fbuf_close(f, &checksum);
+   return checksum;
+}
+
+START_TEST(test_deterministic_write)
+{
+   // Build 1: PA then PB, dependencies discovered in order [PA, PB]
+   tree_t pa1 = make_dep_pkg("TEST_LIB.PA", "ta", 0x11111111);
+   tree_t pb1 = make_dep_pkg("TEST_LIB.PB", "tb", 0x22222222);
+
+   make_new_arena();
+   tree_t u1 = tree_new(T_PACKAGE);
+   tree_set_ident(u1, ident_new("TEST_LIB.U"));
+
+   tree_t v1a = tree_new(T_VAR_DECL);
+   tree_set_ident(v1a, ident_new("va"));
+   tree_set_type(v1a, tree_type(tree_decl(pa1, 0)));
+
+   tree_t v1b = tree_new(T_VAR_DECL);
+   tree_set_ident(v1b, ident_new("vb"));
+   tree_set_type(v1b, tree_type(tree_decl(pb1, 0)));
+
+   tree_add_decl(u1, v1a);
+   tree_add_decl(u1, v1b);
+   freeze_global_arena();
+
+   const uint32_t cs1 = write_unit_to_lib(u1, "U1");
+
+   // Build 2: shift runtime arena keys with dummy arenas, create PB before
+   // PA, and trigger dependency barrier in reverse order [PB, PA]
+   (void)make_dep_pkg("TEST_LIB.DUMMY1", "td1", 0x33333333);
+   (void)make_dep_pkg("TEST_LIB.DUMMY2", "td2", 0x44444444);
+   tree_t pb2 = make_dep_pkg("TEST_LIB.PB", "tb", 0x22222222);
+   tree_t pa2 = make_dep_pkg("TEST_LIB.PA", "ta", 0x11111111);
+
+   make_new_arena();
+   tree_t u2 = tree_new(T_PACKAGE);
+   tree_set_ident(u2, ident_new("TEST_LIB.U"));
+
+   tree_t v2a = tree_new(T_VAR_DECL);
+   tree_set_ident(v2a, ident_new("va"));
+
+   tree_t v2b = tree_new(T_VAR_DECL);
+   tree_set_ident(v2b, ident_new("vb"));
+
+   tree_set_type(v2b, tree_type(tree_decl(pb2, 0)));
+   tree_set_type(v2a, tree_type(tree_decl(pa2, 0)));
+
+   tree_add_decl(u2, v2a);
+   tree_add_decl(u2, v2b);
+   freeze_global_arena();
+
+   const uint32_t cs2 = write_unit_to_lib(u2, "U2");
+
+   ck_assert_uint_eq(cs1, cs2);
+
+   FILE *f1 = lib_fopen(work, "U1", "rb");
+   FILE *f2 = lib_fopen(work, "U2", "rb");
+   fail_if(f1 == NULL || f2 == NULL);
+
+   uint8_t buf1[4096], buf2[4096];
+   const size_t n1 = fread(buf1, 1, sizeof(buf1), f1);
+   const size_t n2 = fread(buf2, 1, sizeof(buf2), f2);
+   ck_assert(feof(f1) && feof(f2));
+   ck_assert_uint_eq(n1, n2);
+   ck_assert_int_eq(memcmp(buf1, buf2, n1), 0);
+
+   fclose(f1);
+   fclose(f2);
+
+   // Round-trip read back the canonicalized file
+   fbuf_t *rf = lib_fbuf_open(work, "U2", FBUF_IN, FBUF_CS_ADLER32);
+   fail_if(rf == NULL);
+   ident_rd_ctx_t ident_ctx = ident_read_begin(rf);
+   loc_rd_ctx_t *loc_ctx = loc_read_begin(rf);
+   object_t *robj = object_read(rf, NULL, ident_ctx, loc_ctx);
+   loc_read_end(loc_ctx);
+   ident_read_end(ident_ctx);
+   fbuf_close(rf, NULL);
+
+   tree_t ru = tree_from_object(robj);
+   fail_if(ru == NULL);
+   ck_assert_ptr_eq(tree_ident(ru), ident_new("TEST_LIB.U"));
+   ck_assert_uint_eq(tree_decls(ru), 2);
+}
+END_TEST
+
 Suite *get_lib_tests(void)
 {
    Suite *s = suite_create("lib");
@@ -403,6 +531,7 @@ Suite *get_lib_tests(void)
 #if !ASAN_ENABLED
    tcase_add_test(tc_core, test_arena_grow);
 #endif
+   tcase_add_test(tc_core, test_deterministic_write);
    suite_add_tcase(s, tc_core);
 
    return s;

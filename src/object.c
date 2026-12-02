@@ -990,14 +990,31 @@ object_t *object_rewrite(object_t *object, object_rewrite_ctx_t *ctx)
       return (ctx->cache[index] = object);
 }
 
-static void object_write_ref(object_t *object, fbuf_t *f)
+static int cmp_arena_dep(const void *pa, const void *pb)
+{
+   object_arena_t *a = *(object_arena_t *const *)pa;
+   object_arena_t *b = *(object_arena_t *const *)pb;
+
+   const int name_cmp = strcmp(istr(object_arena_name(a)),
+                               istr(object_arena_name(b)));
+   if (name_cmp != 0)
+      return name_cmp;
+
+   return (a->std > b->std) - (a->std < b->std);
+}
+
+static void object_write_ref(object_t *object, fbuf_t *f,
+                             const arena_key_t *key_map,
+                             arena_key_t raw_max_key)
 {
    if (object == NULL)
       fbuf_put_uint(f, 0);
    else {
       object_arena_t *arena = __object_arena(object);
       assert(arena->key != 0);
-      fbuf_put_uint(f, arena->key);
+      assert(arena->key <= raw_max_key);
+      assert(key_map[arena->key] != 0);
+      fbuf_put_uint(f, key_map[arena->key]);
 
       ptrdiff_t index = ((void *)object - arena->base) >> OBJECT_ALIGN_BITS;
       if (arena->forward != NULL)
@@ -1022,24 +1039,43 @@ void object_write(object_t *root, fbuf_t *f, ident_wr_ctx_t ident_ctx,
    else if (arena->obsolete)
       fatal_trace("writing obsolete arena %s", istr(object_arena_name(arena)));
 
+   const unsigned ndeps = arena->deps.count;
+   arena_key_t raw_max_key = arena->key;
+   for (unsigned i = 0; i < ndeps; i++)
+      raw_max_key = MAX(raw_max_key, arena->deps.items[i]->key);
+
+   object_arena_t **sorted = NULL;
+   if (ndeps > 0) {
+      sorted = xmalloc_array(ndeps, sizeof(object_arena_t *));
+      memcpy(sorted, arena->deps.items, ndeps * sizeof(object_arena_t *));
+      qsort(sorted, ndeps, sizeof(object_arena_t *), cmp_arena_dep);
+   }
+
+   // Remap runtime arena keys and sort dependencies so serialized bytes and
+   // checksums are independent of load/allocation order
+   arena_key_t *key_map = xcalloc_array(raw_max_key + 1, sizeof(arena_key_t));
+   key_map[arena->key] = 1;
+   for (unsigned i = 0; i < ndeps; i++) {
+      assert(sorted[i]->key <= raw_max_key);
+      assert(key_map[sorted[i]->key] == 0);
+      key_map[sorted[i]->key] = i + 2;
+   }
+
    write_u32(format_digest, f);
    fbuf_put_uint(f, standard());
    fbuf_put_uint(f, ALIGN_UP(arena->live_bytes, OBJECT_PAGE_SZ));
    fbuf_put_uint(f, arena->flags);
-   fbuf_put_uint(f, arena->key);
+   fbuf_put_uint(f, 1);
    ident_write(object_arena_name(arena), ident_ctx);
 
-   arena_key_t max_key = arena->key;
-   for (unsigned i = 0; i < arena->deps.count; i++)
-      max_key = MAX(max_key, arena->deps.items[i]->key);
-   fbuf_put_uint(f, max_key);
+   fbuf_put_uint(f, ndeps + 1);
 
-   fbuf_put_uint(f, arena->deps.count);
-   for (unsigned i = 0; i < arena->deps.count; i++) {
-      fbuf_put_uint(f, arena->deps.items[i]->key);
-      fbuf_put_uint(f, arena->deps.items[i]->std);
-      fbuf_put_uint(f, arena->deps.items[i]->checksum);
-      ident_write(object_arena_name(arena->deps.items[i]), ident_ctx);
+   fbuf_put_uint(f, ndeps);
+   for (unsigned i = 0; i < ndeps; i++) {
+      fbuf_put_uint(f, i + 2);
+      fbuf_put_uint(f, sorted[i]->std);
+      fbuf_put_uint(f, sorted[i]->checksum);
+      ident_write(object_arena_name(sorted[i]), ident_ctx);
    }
 
    for (void *p = arena->base, *next; p != arena->alloc; p = next) {
@@ -1067,13 +1103,14 @@ void object_write(object_t *root, fbuf_t *f, ident_wr_ctx_t ident_ctx,
          if (ITEM_IDENT & mask)
             ident_write(item->ident, ident_ctx);
          else if (ITEM_OBJECT & mask)
-            object_write_ref(item->object, f);
+            object_write_ref(item->object, f, key_map, raw_max_key);
          else if (ITEM_OBJ_ARRAY & mask) {
             if (item->obj_array != NULL) {
                const unsigned count = item->obj_array->count;
                fbuf_put_uint(f, count);
                for (unsigned i = 0; i < count; i++)
-                  object_write_ref(item->obj_array->items[i], f);
+                  object_write_ref(item->obj_array->items[i], f,
+                                   key_map, raw_max_key);
             }
             else
                fbuf_put_uint(f, 0);
@@ -1092,6 +1129,9 @@ void object_write(object_t *root, fbuf_t *f, ident_wr_ctx_t ident_ctx,
    }
 
    fbuf_put_uint(f, UINT16_MAX);   // End of objects marker
+
+   free(key_map);
+   free(sorted);
 }
 
 static object_t *object_read_ref(fbuf_t *f, const arena_key_t *key_map)
