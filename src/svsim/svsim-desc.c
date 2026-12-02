@@ -267,10 +267,10 @@ void svsim_desc_set_shadow_bytes(svsim_desc_builder_t *b, uint32_t bytes)
 
 uint32_t svsim_desc_add_ccone(svsim_desc_builder_t *b, uint32_t proc_id,
                               uint32_t edge, uint32_t flags, uint32_t nleaves,
-                              uint32_t hist_bytes, const uint32_t *reads,
-                              uint32_t nreads, const uint32_t *dis_nets,
-                              uint32_t ndis_nets, uint32_t dis_bytes,
-                              const char *name)
+                              uint32_t hist_bytes, uint32_t hist_depth,
+                              const uint32_t *reads, uint32_t nreads,
+                              const uint32_t *dis_nets, uint32_t ndis_nets,
+                              uint32_t dis_bytes, const char *name)
 {
    assert(proc_id != 0 && edge < b->edges.count);
 
@@ -297,6 +297,7 @@ uint32_t svsim_desc_add_ccone(svsim_desc_builder_t *b, uint32_t proc_id,
       .ndis_nets  = ndis_nets,
       .dis_bytes  = dis_bytes,
       .name       = svsim_desc_add_string(b, name),
+      .hist_depth = hist_depth,
    };
    APUSH(b->ccones, cc);
    return b->ccones.count - 1;

@@ -3720,5 +3720,7 @@ vlog_sva_fast5 shell
 svsim_sva_fast1 shell
 svsim_sva_fast2 shell
 svsim_sva_fast3 shell
+svsim_sva_m6_1 shell
+svsim_sva_m6_2 shell
 vhdl_island_psl_block1 normal,psl,2008,$NVC_RTL_ISLANDS=hier
 psl_sere_single1 normal,psl,2008

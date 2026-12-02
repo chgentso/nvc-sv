@@ -143,6 +143,7 @@
 #define SVSIM_CHUNK_CCONE_HIST_BASE 0x50000000u
 #define SVSIM_CHUNK_CCONE_DIS_BASE  0x60000000u
 #define SVSIM_BIND_CCONE_DIS_BASE   0x40000000u
+#define SVSIM_BIND_CCONE_SAMP_BASE  0x50000000u
 
 // Per net flags (svsim_net_desc_t.flags; the runtime keeps a copy per
 // global net and adds the run-time bits)
@@ -306,7 +307,7 @@ typedef struct {
    uint32_t ndis_nets;
    uint32_t dis_bytes;  // Byte size of live_buf for disable_expr
    uint32_t name;       // String table offset (diagnostics)
-   uint32_t pad;
+   uint32_t hist_depth; // Max history depth (0 if history-free)
 } svsim_ccone_desc_t;
 
 // Header of a module descriptor.  The lowering emits it as constant data
@@ -555,10 +556,10 @@ void svsim_desc_add_sampled(svsim_desc_builder_t *b, uint32_t net,
 void svsim_desc_set_shadow_bytes(svsim_desc_builder_t *b, uint32_t bytes);
 uint32_t svsim_desc_add_ccone(svsim_desc_builder_t *b, uint32_t proc_id,
                               uint32_t edge, uint32_t flags, uint32_t nleaves,
-                              uint32_t hist_bytes, const uint32_t *reads,
-                              uint32_t nreads, const uint32_t *dis_nets,
-                              uint32_t ndis_nets, uint32_t dis_bytes,
-                              const char *name);
+                              uint32_t hist_bytes, uint32_t hist_depth,
+                              const uint32_t *reads, uint32_t nreads,
+                              const uint32_t *dis_nets, uint32_t ndis_nets,
+                              uint32_t dis_bytes, const char *name);
 void svsim_desc_set_ccone_helpers(svsim_desc_builder_t *b,
                                   const uint32_t *proc_ids, uint32_t n);
 void svsim_desc_set_nchild(svsim_desc_builder_t *b, uint32_t net,
