@@ -35,6 +35,15 @@ NVC_CHECKER_VERIFY=1 nvc --work=wisl -r vlog_sva_m6_2 > ver.raw 2>&1
 strip_noise ver.raw ver.txt
 diff -u off.txt ver.txt
 
+nvc --work=wfast -a "$SV" -e --sv-engine=fast vlog_sva_m6_2
+nvc --work=wfast -r vlog_sva_m6_2 > fast.raw 2>&1
+strip_noise fast.raw fast.txt
+diff -u off.txt fast.txt
+
+NVC_CHECKER_VERIFY=1 nvc --work=wfast -r vlog_sva_m6_2 > fver.raw 2>&1
+strip_noise fver.raw fver.txt
+diff -u off.txt fver.txt
+
 grep -q "FAIL NegClk1_A" off.txt
 grep -q "FAIL NegClk2_A" off.txt
 grep -q "COV NegClk3_C" off.txt

@@ -60,6 +60,28 @@ module svsim_sva_m6_1_dut #(
                       else $display("FAIL NestedStable_A @%0t", $time);
     end
   end
+
+  // Unexpanded if-generate (contains a local function decl) + nested
+  // if-generate exercising svsim-gen absorption with hops=1 and hops=2 refs.
+  if (MODE == 1) begin : gen_sub
+    function automatic logic id_fn(logic x);
+      return x;
+    endfunction
+
+    SubMultiDis_A: assert property (@(posedge clk_i) disable iff (!rst_ni || clr_i)
+                                    req_i |=> ack_i)
+                   else $display("FAIL SubMultiDis_A @%0t", $time);
+
+    SubHit_C: cover property (@(posedge clk_i) disable iff (!rst_ni)
+                              req_i && ack_i)
+              $display("PASS SubHit_C @%0t", $time);
+
+    if (1) begin : gen_sub_inner
+      SubNestedKnown_A: assert property (@(posedge clk_i) disable iff (!rst_ni)
+                                         req_i |-> !$isunknown(data_i))
+                        else $display("FAIL SubNestedKnown_A @%0t", $time);
+    end
+  end
 endmodule
 
 module svsim_sva_m6_1;

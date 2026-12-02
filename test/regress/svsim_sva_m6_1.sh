@@ -11,16 +11,18 @@ nvc --work=woff -a "$SV" -e --rtl-islands=off svsim_sva_m6_1
 nvc --work=woff -r --exit-severity=failure svsim_sva_m6_1 > off.raw 2>&1
 strip_noise off.raw off.txt
 
-# Elaborate with --sv-engine=fast: verify both outer if-generate and nested
-# if-generate C-cones are absorbed via svsim-gen.
+# Elaborate with --sv-engine=fast: verify both parent-expanded if-generate
+# C-cones (gen_dev + gen_inner) and unexpanded svsim-gen C-cones (gen_sub +
+# gen_sub_inner) are absorbed.
 NVC_SVSIM_STATS=1 nvc --work=wfast -a "$SV" -e --sv-engine=fast svsim_sva_m6_1 > elab.txt 2>&1
-grep -q "SVSIM: .*gen_dev svsim-gen (4 ccones," elab.txt
-grep -q "SVSIM: .*gen_dev%gen_inner svsim-gen (2 ccones," elab.txt
+grep -q "SVSIM-DESC: .*SVSIM_SVA_M6_1_DUT#0 .*ccone=6 " elab.txt
+grep -q "SVSIM: .*gen_sub svsim-gen (2 ccones," elab.txt
+grep -q "SVSIM: .*gen_sub%gen_sub_inner svsim-gen (1 ccones," elab.txt
 
 # Separate -r exercising persisted elab MIR + parked quiet skipping
 NVC_SVSIM_RTSTATS=1 nvc --work=wfast -r --stats --exit-severity=failure svsim_sva_m6_1 > fast.raw 2>&1
 grep -q "elab_mir:yes" fast.raw
-grep -q "SVSIM-RT: .*ccones=6 cc_evals=" fast.raw
+grep -q "SVSIM-RT: .*ccones=9 cc_evals=" fast.raw
 ! grep -q "cc_parked=0 " fast.raw
 sed -e '/^SVSIM-RT: /d' -e '/^\*\* Note: setup:/d' fast.raw > fast.clean
 strip_noise fast.clean fast.txt

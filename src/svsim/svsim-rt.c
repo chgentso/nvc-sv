@@ -8704,6 +8704,12 @@ static void svsim_reset_ccones(rt_model_t *m, rt_svsim_mgr_t *mgr)
 
    if (any_hist && m != NULL)
       (void)svsim_run_guarded(m, mgr, svsim_init_ccone_hists_inner, NULL);
+
+   // Now that hist_init has captured the reset-time $sampled.* initial
+   // history, mirror post-init live values into ccone_shadow for step 0
+   // (matching $postponed_a's initial 0ms+0 always_comb copy).
+   for (uint32_t i = 0; i < mgr->n_sampled_copies; i++)
+      svsim_copy_sampled(&(mgr->sampled_copies[i]));
 }
 
 static void svsim_build_all(rt_svsim_mgr_t *mgr)
