@@ -16,11 +16,13 @@
 //
 
 #include "util.h"
+#include "access.h"
 #include "array.h"
 #include "common.h"
 #include "hash.h"
 #include "ident.h"
 #include "option.h"
+#include "psl/psl-fsm.h"
 #include "psl/psl-node.h"
 #include "rt/island.h"
 #include "thread.h"
@@ -36,6 +38,8 @@
 typedef A(uint32_t) u32_list_t;
 typedef A(vhdl_isig_t) sig_list_t;
 typedef A(vhdl_iproc_t) proc_list_t;
+typedef A(vhdl_ipsl_t) psl_list_t;
+typedef A(vhdl_ipsl_prev_t) psl_prev_list_t;
 typedef A(vhdl_island_t) island_list_t;
 
 static void push_unique_u32(u32_list_t *list, uint32_t val)
@@ -860,12 +864,33 @@ bool vhdl_island_extract_path_ctx(const vhdl_island_ctx_t *ctx, tree_t expr,
    return extract_path_blocks(blk, ancs, n_ancs, expr, decl_out, path_out, len_out);
 }
 
+bool vhdl_island_sig_in_eval_scope(const vhdl_island_ctx_t *ctx,
+                                   const vhdl_isig_t *s)
+{
+   if (s->owner_block == NULL)
+      return true;
+   tree_t cur = ctx->eval_block != NULL ? ctx->eval_block : ctx->block;
+   if (s->owner_block == cur)
+      return true;
+   const tree_t *ancs = ctx->eval_block != NULL
+      ? ctx->eval_ancestors : ctx->ancestors;
+   const int n_ancs = ctx->eval_block != NULL
+      ? ctx->n_eval_ancestors : ctx->n_ancestors;
+   for (int i = 0; i < n_ancs; i++) {
+      if (ancs[i] == s->owner_block)
+         return true;
+   }
+   return false;
+}
+
 int vhdl_island_lookup_leaf(const vhdl_island_ctx_t *ctx, tree_t decl,
                             const int *path, uint8_t path_len)
 {
    for (uint32_t i = 0; i < ctx->n_sigs; i++) {
       const vhdl_isig_t *s = &(ctx->sigs[i]);
       if (s->ineligible || s->decl != decl || s->path_len != path_len)
+         continue;
+      if (!vhdl_island_sig_in_eval_scope(ctx, s))
          continue;
       if (path_len == 0 || memcmp(s->field_path, path, path_len * sizeof(int)) == 0)
          return (int)i;
@@ -882,6 +907,8 @@ static bool collect_matching_prefix_leaves(const vhdl_island_ctx_t *ctx,
    for (uint32_t i = 0; i < ctx->n_sigs; i++) {
       const vhdl_isig_t *s = &(ctx->sigs[i]);
       if (s->decl != decl || s->path_len < path_len)
+         continue;
+      if (!vhdl_island_sig_in_eval_scope(ctx, s))
          continue;
       if (path_len > 0 && memcmp(s->field_path, path, path_len * sizeof(int)) != 0)
          continue;
@@ -1085,6 +1112,8 @@ typedef struct {
    int                      loop_depth;
    ident_t                  cur_loop_label;
    tree_t                   clk_sig_ref;
+   psl_prev_list_t         *psl_prevs;
+   bool                     in_psl_prev;
    bool                     rejected;
    const char              *reason;     // first reason the check failed
 } check_ctx_t;
@@ -2161,6 +2190,99 @@ static bool check_expr_inner(check_ctx_t *c, tree_t expr, bool is_target)
          return check_pure_func_body(c, decl);
       }
 
+   case T_PSL_FCALL:
+      {
+         if (c->psl_prevs == NULL || is_target || c->in_psl_prev)
+            return false;
+
+         psl_node_t call = tree_psl(expr);
+         if (call == NULL || psl_kind(call) != P_BUILTIN_FCALL)
+            return false;
+
+         const psl_builtin_kind_t bk = psl_subkind(call);
+         if (bk != PSL_BUILTIN_PREV && bk != PSL_BUILTIN_ROSE
+             && bk != PSL_BUILTIN_FELL)
+            return false;
+
+         const int nops = psl_operands(call);
+         if (nops < 1)
+            return false;
+         if (psl_kind(psl_operand(call, nops - 1)) == P_CLOCK_DECL)
+            return false;   // Explicit clock on prev/rose/fell
+
+         int64_t cycles = 1;
+         if (bk == PSL_BUILTIN_PREV && nops > 1) {
+            if (nops > 2 || psl_kind(psl_operand(call, 1)) != P_HDL_EXPR)
+               return false;
+            if (!vhdl_island_eval_const_int_ctx(
+                   c->ctx, psl_tree(psl_operand(call, 1)), &cycles)
+                || cycles < 1 || cycles > 512)
+               return false;
+         }
+         else if (bk != PSL_BUILTIN_PREV && nops > 1)
+            return false;
+
+         psl_node_t op0 = psl_operand(call, 0);
+         if (psl_kind(op0) != P_HDL_EXPR)
+            return false;
+         tree_t op0_expr = psl_tree(op0);
+         type_t ot = tree_type(op0_expr);
+
+         vhdl_ipsl_prev_t pv = {
+            .call      = call,
+            .expr      = op0_expr,
+            .type      = ot,
+            .byte_size = 1,
+            .width     = 1,
+            .cycles    = (uint32_t)cycles,
+         };
+
+         if (!type_is_array(ot)) {
+            if (!classify_scalar_elem_ex(ot, &pv.elem_kind, &pv.byte_size,
+                                         &pv.is_signed))
+               return false;
+            if ((bk == PSL_BUILTIN_ROSE || bk == PSL_BUILTIN_FELL)
+                && pv.elem_kind != VISIG_STD_LOGIC
+                && pv.elem_kind != VISIG_BIT)
+               return false;
+         }
+         else {
+            if (bk != PSL_BUILTIN_PREV || dimension_of(ot) != 1)
+               return false;
+            type_t et = type_elem(ot);
+            if (type_is_array(et) || type_is_record(et))
+               return false;
+            if (!classify_vector_type_blocks(c->ctx->eval_block,
+                                             c->ctx->eval_ancestors,
+                                             c->ctx->n_eval_ancestors, ot,
+                                             &pv.elem_kind, &pv.is_signed,
+                                             &pv.dir, &pv.left, &pv.right,
+                                             &pv.width))
+               return false;
+            if (pv.width == 0 || pv.width > VHDL_ISLAND_MAX_WIDTH)
+               return false;
+            pv.is_vector = true;
+            pv.byte_size = 1;
+         }
+
+         c->in_psl_prev = true;
+         const bool ok = check_expr(c, op0_expr, false);
+         c->in_psl_prev = false;
+         if (!ok)
+            return false;
+
+         bool dup = false;
+         for (unsigned i = 0; i < c->psl_prevs->count; i++) {
+            if (c->psl_prevs->items[i].call == call) {
+               dup = true;
+               break;
+            }
+         }
+         if (!dup)
+            APUSH(*c->psl_prevs, pv);
+         return true;
+      }
+
    default:
       return false;
    }
@@ -2445,6 +2567,7 @@ static bool check_stmt_inner(check_ctx_t *c, tree_t stmt, bool is_func)
                for (uint32_t k = 0; k < c->ctx->n_sigs; k++) {
                   vhdl_isig_t *ws = &(c->ctx->sigs[k]);
                   if (ws->is_array2d && ws->decl == wdecl
+                      && vhdl_island_sig_in_eval_scope(c->ctx, ws)
                       && ws->path_len >= wplen
                       && (wplen == 0
                           || memcmp(ws->field_path, wpath,
@@ -3173,7 +3296,8 @@ static const char *comb_report_events(vhdl_iproc_t *p,
       bool found = false;
       for (uint32_t k = 0; k < ctx->n_sigs; k++) {
          const vhdl_isig_t *s = &(ctx->sigs[k]);
-         if (s->decl == decl && s->path_len >= len
+         if (s->decl == decl && vhdl_island_sig_in_eval_scope(ctx, s)
+             && s->path_len >= len
              && (len == 0
                  || memcmp(s->field_path, path, len * sizeof(int)) == 0)) {
             APUSH(ids, k);
@@ -3695,7 +3819,8 @@ static void scan_unfused_refs(const vhdl_island_ctx_t *ctx, tree_t t,
                if (vhdl_island_extract_path_ctx(ctx, t, &decl, path, &plen)) {
                   for (uint32_t i = 0; i < ctx->n_sigs; i++) {
                      const vhdl_isig_t *s = &(ctx->sigs[i]);
-                     if (s->decl == decl && s->path_len >= plen
+                     if (s->decl == decl && vhdl_island_sig_in_eval_scope(ctx, s)
+                         && s->path_len >= plen
                          && (plen == 0
                              || memcmp(s->field_path, path,
                                        plen * sizeof(int)) == 0)) {
@@ -4074,7 +4199,8 @@ static void mark_9state_drivers(const vhdl_island_ctx_t *ctx, sig_list_t *sigs,
             if (vhdl_island_extract_path_ctx(ctx, tree_target(t), &decl, path, &plen)) {
                for (uint32_t i = 0; i < ctx->n_sigs; i++) {
                   const vhdl_isig_t *s = &(ctx->sigs[i]);
-                  if (s->decl == decl && s->path_len >= plen
+                  if (s->decl == decl && vhdl_island_sig_in_eval_scope(ctx, s)
+                      && s->path_len >= plen
                       && (plen == 0
                           || memcmp(s->field_path, path,
                                     plen * sizeof(int)) == 0))
@@ -4619,19 +4745,376 @@ static void scan_ancestor_outside(vhdl_island_ctx_t *ctx, tree_t cur_blk,
    }
 }
 
+bool vhdl_island_psl_allowed(void)
+{
+   if (opt_get_int(OPT_RTL_ISLANDS) == RTL_ISLANDS_OFF
+       || !opt_get_int(OPT_ISLAND_FAST)
+       || opt_get_int(OPT_DEBUG_STMTS))
+      return false;
+
+   const char *env = getenv("NVC_PSL_ISLAND");
+   if (env != NULL && *env != '\0' && atoi(env) == 0)
+      return false;
+
+   const char *why = NULL;
+   if (access_is_full(&why) && why != NULL
+       && (strcmp(why, "--load") == 0 || strcmp(why, "--debug-stmts") == 0
+           || strcmp(why, "--do") == 0 || strcmp(why, "-i") == 0))
+      return false;
+
+   return true;
+}
+
+static psl_node_t vhdl_psl_outer_async_abort(psl_node_t p)
+{
+   switch (psl_kind(p)) {
+   case P_ABORT:
+      if (psl_subkind(p) == PSL_ABORT_ASYNC)
+         return psl_operand(p, 1);
+      else
+         return NULL;
+
+   case P_ALWAYS:
+   case P_NEVER:
+   case P_ASSUME:
+   case P_COVER:
+   case P_CLOCKED:
+      return vhdl_psl_outer_async_abort(psl_value(p));
+
+   default:
+      return NULL;
+   }
+}
+
+typedef struct {
+   psl_node_t top;
+   bool       found;
+} psl_extra_clk_t;
+
+static void psl_extra_clk_fcall_cb(psl_node_t p, void *ctx)
+{
+   psl_extra_clk_t *ec = ctx;
+   const int nops = psl_operands(p);
+   for (int i = 0; i < nops; i++) {
+      if (psl_kind(psl_operand(p, i)) == P_CLOCK_DECL)
+         ec->found = true;
+   }
+}
+
+static void psl_extra_clk_clocked_cb(psl_node_t p, void *ctx)
+{
+   psl_extra_clk_t *ec = ctx;
+   if (p != ec->top)
+      ec->found = true;
+}
+
+static bool vhdl_psl_has_extra_clocks(psl_node_t p, psl_node_t top)
+{
+   psl_extra_clk_t ec = { .top = top, .found = false };
+   psl_visit_only(p, psl_extra_clk_fcall_cb, &ec, P_BUILTIN_FCALL);
+   if (!ec.found)
+      psl_visit_only(p, psl_extra_clk_clocked_cb, &ec, P_CLOCKED);
+   return ec.found;
+}
+
+static bool extract_psl_clk_edge(const vhdl_island_ctx_t *ctx,
+                                 psl_node_t clk_node,
+                                 uint32_t *clk_sig_out, bool *posedge_out,
+                                 uint8_t *edge_flags_out)
+{
+   if (clk_node == NULL || !psl_has_tree(clk_node))
+      return false;
+
+   tree_t expr = psl_tree(clk_node);
+   if (tree_kind(expr) == T_PSL_FCALL) {
+      psl_node_t call = tree_psl(expr);
+      if (call == NULL || psl_kind(call) != P_BUILTIN_FCALL
+          || psl_operands(call) != 1)
+         return false;
+      const psl_builtin_kind_t bk = psl_subkind(call);
+      if (bk != PSL_BUILTIN_ROSE && bk != PSL_BUILTIN_FELL)
+         return false;
+      psl_node_t op0 = psl_operand(call, 0);
+      if (psl_kind(op0) != P_HDL_EXPR)
+         return false;
+      tree_t rdecl = NULL;
+      int path[VHDL_ISIG_MAX_DEPTH];
+      uint8_t len = 0;
+      if (!vhdl_island_extract_path_ctx(ctx, psl_tree(op0), &rdecl, path, &len))
+         return false;
+      int id = vhdl_island_lookup_leaf(ctx, rdecl, path, len);
+      if (id < 0 || ctx->sigs[id].ineligible || ctx->sigs[id].is_vector
+          || ctx->sigs[id].width != 1
+          || (ctx->sigs[id].elem_kind != VISIG_STD_LOGIC
+              && ctx->sigs[id].elem_kind != VISIG_BIT))
+         return false;
+      const bool pos = (bk == PSL_BUILTIN_ROSE);
+      *clk_sig_out = (uint32_t)id;
+      *posedge_out = pos;
+      *edge_flags_out = RT_IEDGE_VHDL_EVENT | (pos ? RT_IEDGE_CLK_POSEDGE : 0u);
+      return true;
+   }
+
+   if (!extract_clk_edge(ctx, expr, clk_sig_out, posedge_out, edge_flags_out))
+      return false;
+   if (ctx->sigs[*clk_sig_out].ineligible)
+      return false;
+   return true;
+}
+
+static bool check_psl_guard(check_ctx_t *c, psl_guard_t g, int depth)
+{
+   if (g == NULL)
+      return true;
+   if (depth > 64) {
+      if (c->reason == NULL)
+         c->reason = "psl: guard too deep";
+      return false;
+   }
+
+   switch (psl_guard_kind(g)) {
+   case GUARD_FALSE:
+      return true;
+
+   case GUARD_EXPR:
+   case GUARD_NOT:
+      {
+         psl_node_t expr = psl_guard_expr(g);
+         if (psl_kind(expr) != P_HDL_EXPR) {
+            if (c->reason == NULL)
+               c->reason = "psl: non-HDL guard expression";
+            return false;
+         }
+         return check_expr(c, psl_tree(expr), false);
+      }
+
+   case GUARD_BINOP:
+      {
+         const guard_binop_t *bop = psl_guard_binop(g);
+         return check_psl_guard(c, bop->left, depth + 1)
+            && check_psl_guard(c, bop->right, depth + 1);
+      }
+
+   case GUARD_BOUND:
+   case GUARD_NOT_BOUND:
+      if (c->reason == NULL)
+         c->reason = "psl: parameterized SERE guard";
+      return false;
+
+   case GUARD_ACTION:
+      if (c->reason == NULL)
+         c->reason = "psl: procedural action block";
+      return false;
+
+   default:
+      if (c->reason == NULL)
+         c->reason = "psl: unsupported guard kind";
+      return false;
+   }
+}
+
+static void analyze_psl(vhdl_island_ctx_t *ctx, tree_t stmt, int stmt_idx,
+                        tree_t owner_blk, const tree_t *ancs, int n_ancs,
+                        ident_t scope_prefix, bool two_state, psl_list_t *psls)
+{
+   psl_node_t p = tree_psl(stmt);
+   const psl_kind_t pk = psl_kind(p);
+   if (pk != P_ASSERT && pk != P_ASSUME && pk != P_COVER)
+      return;   // P_FAIRNESS / P_RESTRICT are simulation no-ops
+
+   ident_t label = tree_ident(stmt);
+   vhdl_ipsl_t ip = {
+      .stmt              = stmt,
+      .block_stmt_idx    = stmt_idx,
+      .owner_block       = owner_blk,
+      .n_owner_ancestors = MIN(n_ancs, VHDL_ISLAND_MAX_ANCESTORS),
+      .fused_key         = ident_prefix(scope_prefix, label, '.'),
+      .label             = label,
+      .psl               = p,
+      .island_idx        = -1,
+      .dom_idx           = -1,
+   };
+   if (ip.n_owner_ancestors > 0)
+      memcpy(ip.owner_ancestors, ancs, ip.n_owner_ancestors * sizeof(tree_t));
+
+   if (!vhdl_island_psl_allowed()) {
+      ip.rejected = true;
+      ip.reason = "psl: fusion disabled";
+      APUSH(*psls, ip);
+      return;
+   }
+
+   // In VHDL-2019, reject 'SIGNAL attribute in an inlined child block
+   if (owner_blk != ctx->block && standard() >= STD_19) {
+      ident_t sig_id = ident_prefix(label, ident_new("SIGNAL"), '$');
+      const int nd = tree_decls(owner_blk);
+      for (int i = 0; i < nd; i++) {
+         tree_t d = tree_decl(owner_blk, i);
+         if (tree_kind(d) == T_SIGNAL_DECL && tree_ident(d) == sig_id) {
+            ip.rejected = true;
+            ip.reason = "psl: 'SIGNAL in inlined block";
+            APUSH(*psls, ip);
+            return;
+         }
+      }
+   }
+
+   psl_node_t top = psl_value(p);
+   if (top == NULL || psl_kind(top) != P_CLOCKED) {
+      ip.rejected = true;
+      ip.reason = "psl: unclocked directive";
+      APUSH(*psls, ip);
+      return;
+   }
+
+   if (vhdl_psl_outer_async_abort(top) != NULL) {
+      ip.rejected = true;
+      ip.reason = "psl: async_abort";
+      APUSH(*psls, ip);
+      return;
+   }
+
+   if (vhdl_psl_has_extra_clocks(p, top)) {
+      ip.rejected = true;
+      ip.reason = "psl: multiclock";
+      APUSH(*psls, ip);
+      return;
+   }
+
+   psl_node_t clk_node = psl_has_ref(top) ? psl_ref(top) : top;
+   if (!extract_psl_clk_edge(ctx, clk_node, &ip.clk_sig, &ip.clk_posedge,
+                             &ip.edge_flags)) {
+      ip.rejected = true;
+      ip.reason = "psl: unsupported clock";
+      APUSH(*psls, ip);
+      return;
+   }
+
+   psl_fsm_t *fsm = psl_fsm_new(p, label);
+   if (fsm->locals.count > 0) {
+      psl_fsm_free(fsm);
+      ip.rejected = true;
+      ip.reason = "psl: local variables";
+      APUSH(*psls, ip);
+      return;
+   }
+   if (fsm->next_id == 0 || fsm->next_id > 64) {
+      psl_fsm_free(fsm);
+      ip.rejected = true;
+      ip.reason = "psl: >64 FSM states";
+      APUSH(*psls, ip);
+      return;
+   }
+
+   bool found_init = false;
+   uint32_t init_id = 0;
+   uint64_t strong_mask = 0;
+   psl_prev_list_t prevs = AINIT;
+   check_ctx_t c = {
+      .ctx           = ctx,
+      .two_state     = two_state,
+      .allow_signals = true,
+      .psl_prevs     = &prevs,
+   };
+
+   bool ok = true;
+   for (fsm_state_t *s = fsm->states; s && ok; s = s->next) {
+      if (s->id >= 64) {
+         ok = false;
+         c.reason = "psl: state id >= 64";
+         break;
+      }
+      if (s->initial) {
+         if (found_init) {
+            ok = false;
+            c.reason = "psl: multiple initial states";
+            break;
+         }
+         found_init = true;
+         init_id = s->id;
+      }
+      if (s->strong)
+         strong_mask |= (UINT64_C(1) << s->id);
+      if (s->guard != NULL && !check_psl_guard(&c, s->guard, 0))
+         ok = false;
+      for (fsm_edge_t *e = s->edges; e && ok; e = e->next) {
+         if (e->kind != EDGE_NEXT) {
+            ok = false;
+            c.reason = "psl: epsilon edge";
+            break;
+         }
+         if (e->guard != NULL && !check_psl_guard(&c, e->guard, 0))
+            ok = false;
+      }
+   }
+
+   if (ok && !found_init) {
+      ok = false;
+      c.reason = "psl: no initial state";
+   }
+
+   if (ok && psl_has_message(p)) {
+      tree_t msg = psl_message(p);
+      if (tree_kind(msg) != T_STRING && !check_str_expr(&c, msg, 0)) {
+         ok = false;
+         if (c.reason == NULL)
+            c.reason = "psl: unsupported message expression";
+      }
+   }
+
+   if (!ok) {
+      psl_fsm_free(fsm);
+      ACLEAR(prevs);
+      ACLEAR(c.reads);
+      ACLEAR(c.writes);
+      ACLEAR(c.read_ranges);
+      ACLEAR(c.write_ranges);
+      ACLEAR(c.var_decls);
+      ACLEAR(c.var_assigned);
+      ACLEAR(c.var_base);
+      ACLEAR(c.var_npos);
+      ACLEAR(c.loop_vars);
+      ACLEAR(c.active_funcs);
+      ip.rejected = true;
+      ip.reason = c.reason ?: "psl: ineligible expression";
+      APUSH(*psls, ip);
+      return;
+   }
+
+   ip.fsm = fsm;
+   ip.init_id = init_id;
+   ip.strong_mask = strong_mask;
+   ip.reads = c.reads.items;
+   ip.n_reads = c.reads.count;
+   ip.prevs = prevs.items;
+   ip.n_prevs = prevs.count;
+
+   ACLEAR(c.writes);
+   ACLEAR(c.read_ranges);
+   ACLEAR(c.write_ranges);
+   ACLEAR(c.var_decls);
+   ACLEAR(c.var_assigned);
+   ACLEAR(c.var_base);
+   ACLEAR(c.var_npos);
+   ACLEAR(c.loop_vars);
+   ACLEAR(c.active_funcs);
+
+   APUSH(*psls, ip);
+}
+
 static void collect_block_contents(vhdl_island_ctx_t *ctx, tree_t cur_blk,
                                    const tree_t *ancs, int n_ancs,
                                    ident_t cur_prefix, bool is_root,
                                    bool two_state, sig_list_t *sigs,
-                                   proc_list_t *procs, u32_list_t *ext_reads,
-                                   uint32_t *total_procs)
+                                   proc_list_t *procs, psl_list_t *psls,
+                                   u32_list_t *ext_reads,
+                                   uint32_t *total_procs,
+                                   uint32_t *total_psls)
 {
    const int ndecls = tree_decls(cur_blk);
    for (int i = 0; i < ndecls; i++) {
       tree_t d = tree_decl(cur_blk, i);
-      if (tree_kind(d) == T_PSL_DECL)
-         scan_psl_refs(ctx, tree_psl(d), ext_reads, sigs, 0);
-      else if (tree_kind(d) == T_PROC_BODY)
+      if (tree_kind(d) == T_PROC_BODY)
          scan_unfused_refs(ctx, d, false, ext_reads, true, sigs, 0);
       else if (tree_kind(d) == T_FUNC_BODY)
          scan_unfused_refs(ctx, d, false, ext_reads, false, sigs, 0);
@@ -4664,8 +5147,8 @@ static void collect_block_contents(vhdl_island_ctx_t *ctx, tree_t cur_blk,
             ctx->n_sigs = sigs->count;
             ident_t child_prefix = ident_prefix(cur_prefix, tree_ident(s), '.');
             collect_block_contents(ctx, s, next_ancs, n_ancs + 1, child_prefix,
-                                   false, two_state, sigs, procs, ext_reads,
-                                   total_procs);
+                                   false, two_state, sigs, procs, psls,
+                                   ext_reads, total_procs, total_psls);
          }
          else {
             vhdl_island_set_eval_scope(ctx, cur_blk, ancs, n_ancs);
@@ -4674,9 +5157,8 @@ static void collect_block_contents(vhdl_island_ctx_t *ctx, tree_t cur_blk,
          break;
 
       case T_PSL_DIRECT:
-         vhdl_island_set_eval_scope(ctx, cur_blk, ancs, n_ancs);
-         mark_ineligible_attr_expr(ctx, sigs, s, 0);
-         scan_unfused_refs(ctx, s, false, ext_reads, false, sigs, 0);
+         // Handled in a second pass after child blocks so directive order
+         // matches create_processes (children before parent).
          break;
 
       case T_PROCESS:
@@ -4698,6 +5180,19 @@ static void collect_block_contents(vhdl_island_ctx_t *ctx, tree_t cur_blk,
       default:
          break;
       }
+   }
+
+   for (int i = 0; i < nstmts; i++) {
+      tree_t s = tree_stmt(cur_blk, i);
+      if (tree_kind(s) != T_PSL_DIRECT)
+         continue;
+      psl_kind_t pk = psl_kind(tree_psl(s));
+      if (pk == P_ASSERT || pk == P_ASSUME || pk == P_COVER)
+         (*total_psls)++;
+      vhdl_island_set_eval_scope(ctx, cur_blk, ancs, n_ancs);
+      mark_ineligible_attr_expr(ctx, sigs, s, 0);
+      analyze_psl(ctx, s, is_root ? i : -1, cur_blk, ancs, n_ancs,
+                  cur_prefix, two_state, psls);
    }
    vhdl_island_set_eval_scope(ctx, ctx->block, ctx->ancestors, ctx->n_ancestors);
 }
@@ -4832,9 +5327,11 @@ static void free_ctx_islands(vhdl_island_ctx_t *ctx)
       vhdl_island_free_a_variant(isl->a_variant);
       free(isl->sigs);
       free(isl->comb_procs);
+      free(isl->psl_idxs);
       for (uint32_t d = 0; d < isl->n_doms; d++) {
          free(isl->doms[d].proc_idxs);
          free(isl->doms[d].write_isl_sigs);
+         free(isl->doms[d].psl_idxs);
       }
       free(isl->doms);
    }
@@ -4890,13 +5387,20 @@ void vhdl_island_mark_a_blocks(vhdl_island_ctx_t *ctx,
 
 void vhdl_island_dump_summary(const vhdl_island_ctx_t *ctx)
 {
-   if (ctx == NULL || !opt_get_int(OPT_DUMP_ISLANDS) || ctx->total_procs == 0)
+   if (ctx == NULL || !opt_get_int(OPT_DUMP_ISLANDS)
+       || (ctx->total_procs == 0 && ctx->total_psls == 0))
       return;
 
    uint32_t n_live = 0;
    for (uint32_t i = 0; i < ctx->n_procs; i++) {
       if (!ctx->procs[i].rejected && ctx->procs[i].island_idx >= 0)
          n_live++;
+   }
+
+   uint32_t n_live_psl = 0;
+   for (uint32_t i = 0; i < ctx->n_psls; i++) {
+      if (!ctx->psls[i].rejected && ctx->psls[i].island_idx >= 0)
+         n_live_psl++;
    }
 
    uint32_t total_state = 0, two_cnt = 0;
@@ -4908,9 +5412,9 @@ void vhdl_island_dump_summary(const vhdl_island_ctx_t *ctx)
       }
    }
    printf("VHDL_ISLAND_ELAB: %s islands=%u fused_procs=%u/%u "
-          "sigs=%u state_bytes=%u two_state=%u\n",
+          "sigs=%u state_bytes=%u two_state=%u psl=%u/%u\n",
           istr(ctx->scope_prefix), ctx->n_islands, n_live, ctx->total_procs,
-          ctx->n_sigs, total_state, two_cnt);
+          ctx->n_sigs, total_state, two_cnt, n_live_psl, ctx->total_psls);
    // Per-process and per-island reasons.  REJECT lines give the first thing
    // that kept a process out of an island.  In Mode B the block is also
    // analysed and lowered as Mode A (vhdl_island_mark_a_blocks), and an
@@ -4929,6 +5433,12 @@ void vhdl_island_dump_summary(const vhdl_island_ctx_t *ctx)
       else if (p->a_block != NULL)
          printf("VHDL_ISLAND_ABLOCK: %s block=%s\n", istr(p->fused_key),
                 p->a_block);
+   }
+   for (uint32_t i = 0; i < ctx->n_psls; i++) {
+      const vhdl_ipsl_t *p = &(ctx->psls[i]);
+      if (p->rejected || p->island_idx < 0)
+         printf("VHDL_ISLAND_PSL_REJECT: %s reason=%s\n", istr(p->fused_key),
+                p->reason ? p->reason : "unknown");
    }
    for (uint32_t i = 0; i < ctx->n_islands; i++) {
       const vhdl_island_t *isl = &(ctx->islands[i]);
@@ -4952,8 +5462,10 @@ void vhdl_island_dump_summary(const vhdl_island_ctx_t *ctx)
             why[nwhy++] = isl->a_reason ? isl->a_reason : "unknown";
       }
       printf("VHDL_ISLAND_INFO: %s island=%u procs=%u mode=%c a_variant=%s",
-             istr(ctx->scope_prefix), isl->id, np, isl->two_state ? 'A' : 'B',
-             nwhy == 0 ? "yes" : "no");
+             istr(ctx->scope_prefix), isl->id, np,
+             isl->two_state ? 'A' : 'B', nwhy == 0 ? "yes" : "no");
+      if (isl->n_psl > 0)
+         printf(" psl=%u", isl->n_psl);
       for (unsigned k = 0; k < nwhy; k++)
          printf("%s%s", k == 0 ? " reason=" : "; ", why[k]);
       printf("\n");
@@ -4990,6 +5502,12 @@ void vhdl_island_rebuild(vhdl_island_ctx_t *ctx)
    for (uint32_t i = 0; i < ctx->n_procs; i++) {
       ctx->procs[i].island_idx = -1;
       ctx->procs[i].dom_idx = -1;
+   }
+   for (uint32_t i = 0; i < ctx->n_psls; i++) {
+      ctx->psls[i].island_idx = -1;
+      ctx->psls[i].dom_idx = -1;
+      ctx->psls[i].psl_idx = 0;
+      ctx->psls[i].mask_off = 0;
    }
    if (ctx->n_block_stmts > 0)
       memset(ctx->stmt_fused, 0, (size_t)ctx->n_block_stmts * sizeof(bool));
@@ -5264,6 +5782,46 @@ void vhdl_island_rebuild(vhdl_island_ctx_t *ctx)
       }
    }
 
+   // Validate surviving PSL directives against final signal flags
+   uint32_t n_live_psl = 0;
+   for (uint32_t i = 0; i < ctx->n_psls; i++) {
+      vhdl_ipsl_t *psl = &(ctx->psls[i]);
+      if (!psl->rejected) {
+         if (sigs.items[psl->clk_sig].ineligible) {
+            psl->rejected = true;
+            psl->reason = "psl: clock signal ineligible";
+         }
+         else {
+            for (uint32_t j = 0; j < psl->n_reads; j++) {
+               const uint32_t rsid = psl->reads[j];
+               if (sigs.items[rsid].ineligible) {
+                  psl->rejected = true;
+                  psl->reason = "psl: read signal ineligible";
+                  break;
+               }
+               if (sigs.items[rsid].is_sparse_ram) {
+                  psl->rejected = true;
+                  psl->reason = "psl: reads sparse RAM";
+                  break;
+               }
+               if (two_state && sigs.items[rsid].has_9state_driver) {
+                  psl->rejected = true;
+                  psl->reason = "psl: reads 9-state signal in Mode A";
+                  break;
+               }
+            }
+         }
+      }
+      if (psl->rejected) {
+         vhdl_island_set_eval_scope(ctx, psl->owner_block, psl->owner_ancestors,
+                                    psl->n_owner_ancestors);
+         scan_psl_refs(ctx, psl->psl, &ext_reads, &sigs, 0);
+      }
+      else
+         n_live_psl++;
+   }
+   vhdl_island_set_eval_scope(ctx, ctx->block, ctx->ancestors, ctx->n_ancestors);
+
    // Count surviving accepted processes
    uint32_t n_live = 0;
    for (unsigned i = 0; i < procs.count; i++) {
@@ -5271,16 +5829,18 @@ void vhdl_island_rebuild(vhdl_island_ctx_t *ctx)
          n_live++;
    }
 
-   if (n_live == 0) {
+   if (n_live == 0 && n_live_psl == 0) {
       ACLEAR(topo_comb_procs);
       ctx->ext_read_sigs = ext_reads.items;
       ctx->n_ext_read_sigs = ext_reads.count;
       return;
    }
 
-   // Union-Find over live processes connected by shared internal signals
-   uint32_t *uf_parent LOCAL = xmalloc_array(procs.count, sizeof(uint32_t));
-   for (unsigned i = 0; i < procs.count; i++)
+   // Union-Find over live processes and live PSL directives connected by
+   // shared internal signals and clock domains
+   const uint32_t uf_n = procs.count + ctx->n_psls;
+   uint32_t *uf_parent LOCAL = xmalloc_array(MAX(1u, uf_n), sizeof(uint32_t));
+   for (uint32_t i = 0; i < uf_n; i++)
       uf_parent[i] = i;
 
    int *sig_first_user LOCAL = xmalloc_array(ctx->n_sigs, sizeof(int));
@@ -5328,16 +5888,53 @@ void vhdl_island_rebuild(vhdl_island_ctx_t *ctx)
       }
    }
 
+   // Attach live PSL directives to islands driving signals they read, and
+   // coalesce same-clock PSL directives with matching FF domains / each other
+   for (uint32_t pi = 0; pi < ctx->n_psls; pi++) {
+      const vhdl_ipsl_t *psl = &(ctx->psls[pi]);
+      if (psl->rejected)
+         continue;
+      const uint32_t u = procs.count + pi;
+      for (uint32_t j = 0; j < psl->n_reads; j++) {
+         const uint32_t sid = psl->reads[j];
+         if (ctx->sigs[sid].driver_proc >= 0)
+            union_nodes(uf_parent, (uint32_t)ctx->sigs[sid].driver_proc, u);
+      }
+      for (unsigned i = 0; i < procs.count; i++) {
+         const vhdl_iproc_t *p = &(procs.items[i]);
+         if (p->rejected || p->kind != VIPROC_FF)
+            continue;
+         if (p->clk_sig == psl->clk_sig && p->rst_sig < 0
+             && p->clk_posedge == psl->clk_posedge
+             && p->edge_flags == psl->edge_flags) {
+            union_nodes(uf_parent, i, u);
+            break;
+         }
+      }
+      for (uint32_t pj = pi + 1; pj < ctx->n_psls; pj++) {
+         const vhdl_ipsl_t *psl2 = &(ctx->psls[pj]);
+         if (psl2->rejected)
+            continue;
+         if (psl->clk_sig == psl2->clk_sig
+             && psl->clk_posedge == psl2->clk_posedge
+             && psl->edge_flags == psl2->edge_flags) {
+            union_nodes(uf_parent, u, procs.count + pj);
+            break;
+         }
+      }
+   }
+
    // Prune unprofitable combinational-only islands with zero internal
    // producer->consumer dataflow edges: running such an island costs input
    // syncing and output commits on top of what the process did.  Keep one
    // that writes many signals (a process assigning every field of record
    // outputs on each run): the island commits only the outputs that
    // change, where the process schedules a transaction for each of them.
-   uint32_t *root_comb_cnt LOCAL = xcalloc_array(procs.count, sizeof(uint32_t));
-   uint32_t *root_ff_cnt LOCAL = xcalloc_array(procs.count, sizeof(uint32_t));
-   uint32_t *root_writes LOCAL = xcalloc_array(procs.count, sizeof(uint32_t));
-   bool *root_has_comb_edge LOCAL = xcalloc_array(procs.count, sizeof(bool));
+   uint32_t *root_comb_cnt LOCAL = xcalloc_array(MAX(1u, uf_n), sizeof(uint32_t));
+   uint32_t *root_ff_cnt LOCAL = xcalloc_array(MAX(1u, uf_n), sizeof(uint32_t));
+   uint32_t *root_psl_cnt LOCAL = xcalloc_array(MAX(1u, uf_n), sizeof(uint32_t));
+   uint32_t *root_writes LOCAL = xcalloc_array(MAX(1u, uf_n), sizeof(uint32_t));
+   bool *root_has_comb_edge LOCAL = xcalloc_array(MAX(1u, uf_n), sizeof(bool));
    for (unsigned i = 0; i < procs.count; i++) {
       if (procs.items[i].rejected)
          continue;
@@ -5348,12 +5945,18 @@ void vhdl_island_rebuild(vhdl_island_ctx_t *ctx)
          root_comb_cnt[r]++;
       root_writes[r] += procs.items[i].n_writes;
    }
+   for (uint32_t pi = 0; pi < ctx->n_psls; pi++) {
+      if (ctx->psls[pi].rejected)
+         continue;
+      uint32_t r = find_root(uf_parent, procs.count + pi);
+      root_psl_cnt[r]++;
+   }
    for (unsigned i = 0; i < procs.count; i++) {
       const vhdl_iproc_t *p = &(procs.items[i]);
       if (p->rejected || p->kind != VIPROC_COMB)
          continue;
       uint32_t r = find_root(uf_parent, i);
-      if (root_ff_cnt[r] > 0 || root_has_comb_edge[r])
+      if (root_ff_cnt[r] > 0 || root_psl_cnt[r] > 0 || root_has_comb_edge[r])
          continue;
       for (uint32_t j = 0; j < p->n_reads; j++) {
          int dp = ctx->sigs[p->reads[j]].driver_proc;
@@ -5369,7 +5972,7 @@ void vhdl_island_rebuild(vhdl_island_ctx_t *ctx)
       if (p->rejected)
          continue;
       uint32_t r = find_root(uf_parent, i);
-      if (root_ff_cnt[r] == 0
+      if (root_ff_cnt[r] == 0 && root_psl_cnt[r] == 0
           && (root_comb_cnt[r] == 1 || !root_has_comb_edge[r])
           && root_writes[r] < VHDL_ISLAND_PRUNE_KEEP_WRITES) {
          p->rejected = true;
@@ -5413,7 +6016,7 @@ void vhdl_island_rebuild(vhdl_island_ctx_t *ctx)
    }
    vhdl_island_set_eval_scope(ctx, ctx->block, ctx->ancestors, ctx->n_ancestors);
 
-   if (n_live == 0) {
+   if (n_live == 0 && n_live_psl == 0) {
       ACLEAR(topo_comb_procs);
       ctx->ext_read_sigs = ext_reads.items;
       ctx->n_ext_read_sigs = ext_reads.count;
@@ -5421,8 +6024,8 @@ void vhdl_island_rebuild(vhdl_island_ctx_t *ctx)
    }
 
    // Map UF roots to island indices
-   int *root_to_isl LOCAL = xmalloc_array(procs.count, sizeof(int));
-   for (unsigned i = 0; i < procs.count; i++)
+   int *root_to_isl LOCAL = xmalloc_array(MAX(1u, uf_n), sizeof(int));
+   for (uint32_t i = 0; i < uf_n; i++)
       root_to_isl[i] = -1;
 
    island_list_t islands = AINIT;
@@ -5442,6 +6045,23 @@ void vhdl_island_rebuild(vhdl_island_ctx_t *ctx)
       p->island_idx = root_to_isl[r];
       if (p->block_stmt_idx >= 0)
          ctx->stmt_fused[p->block_stmt_idx] = true;
+   }
+   for (uint32_t pi = 0; pi < ctx->n_psls; pi++) {
+      vhdl_ipsl_t *psl = &(ctx->psls[pi]);
+      if (psl->rejected)
+         continue;
+      uint32_t r = find_root(uf_parent, procs.count + pi);
+      if (root_to_isl[r] < 0) {
+         vhdl_island_t isl = {
+            .id        = islands.count,
+            .two_state = two_state,
+         };
+         root_to_isl[r] = (int)islands.count;
+         APUSH(islands, isl);
+      }
+      psl->island_idx = root_to_isl[r];
+      if (psl->block_stmt_idx >= 0)
+         ctx->stmt_fused[psl->block_stmt_idx] = true;
    }
 
    // Populate per-island signals, topo-sorted comb procs, and FF domains
@@ -5464,12 +6084,23 @@ void vhdl_island_rebuild(vhdl_island_ctx_t *ctx)
       vhdl_island_t *isl = &(islands.items[ii]);
       u32_list_t isl_sig_ids = AINIT;
       u32_list_t isl_comb = AINIT;
+      u32_list_t isl_psls = AINIT;
       A(vhdl_idom_t) doms = AINIT;
 
       for (unsigned k = 0; k < topo_comb_procs.count; k++) {
          uint32_t pi = topo_comb_procs.items[k];
          if (procs.items[pi].island_idx == (int)ii)
             APUSH(isl_comb, pi);
+      }
+
+      for (uint32_t pi = 0; pi < ctx->n_psls; pi++) {
+         const vhdl_ipsl_t *psl = &(ctx->psls[pi]);
+         if (psl->island_idx != (int)ii)
+            continue;
+         APUSH(isl_psls, pi);
+         push_unique_u32(&isl_sig_ids, psl->clk_sig);
+         for (uint32_t j = 0; j < psl->n_reads; j++)
+            push_unique_u32(&isl_sig_ids, psl->reads[j]);
       }
 
       for (unsigned i = 0; i < procs.count; i++) {
@@ -5590,6 +6221,50 @@ void vhdl_island_rebuild(vhdl_island_ctx_t *ctx)
          }
       }
 
+      for (unsigned k = 0; k < isl_psls.count; k++) {
+         const uint32_t pi = isl_psls.items[k];
+         vhdl_ipsl_t *psl = &(ctx->psls[pi]);
+         const int32_t clk_l = gid_to_loc[psl->clk_sig];
+         assert(clk_l >= 0);
+         loc_flags[clk_l] |= LOC_USED_EDGE | LOC_USED_CLK;
+         for (uint32_t j = 0; j < psl->n_reads; j++) {
+            const int32_t loc = gid_to_loc[psl->reads[j]];
+            assert(loc >= 0);
+            loc_flags[loc] |= LOC_FF_READ | LOC_BODY_READ;
+         }
+
+         int found = -1;
+         for (unsigned d = 0; d < doms.count; d++) {
+            const vhdl_idom_t *dm = &(doms.items[d]);
+            if (dm->clk_isl_sig == (uint32_t)clk_l
+                && dm->rst_isl_sig < 0
+                && dm->clk_posedge == psl->clk_posedge
+                && dm->edge_flags == psl->edge_flags) {
+               found = (int)d;
+               break;
+            }
+         }
+         if (found < 0) {
+            vhdl_idom_t dm = {
+               .clk_isl_sig = (uint32_t)clk_l,
+               .rst_isl_sig = -1,
+               .clk_posedge = psl->clk_posedge,
+               .rst_posedge = false,
+               .edge_flags  = psl->edge_flags,
+               .fn_name     = ident_sprintf("%s.$vhdl_island_ff_%u_%u",
+                                            istr(ctx->scope_prefix), ii,
+                                            (unsigned)doms.count),
+            };
+            found = (int)doms.count;
+            APUSH(doms, dm);
+         }
+         psl->dom_idx = found;
+         vhdl_idom_t *dm = &(doms.items[found]);
+         dm->psl_idxs = xrealloc_array(dm->psl_idxs, dm->n_psl + 1,
+                                       sizeof(uint32_t));
+         dm->psl_idxs[dm->n_psl++] = pi;
+      }
+
       // Combinational processes of a VHDL island only run when a signal
       // they read changed (see RT_ISLAND_ACT_BYTES in rt/island.h)
       isl->has_act = isl_comb.count > 0;
@@ -5625,6 +6300,46 @@ void vhdl_island_rebuild(vhdl_island_ctx_t *ctx)
             p->evt_copy_bytes[i] = nbytes;
             off += ALIGN_UP(nbytes, 8u);
          }
+      }
+
+      // Fused PSL C-cone header: island ptr, strong-liveness bitwords, and
+      // per-directive uint64_t active FSM state masks + fixed-width prev slots.
+      // Placed before signals so Mode A/B share identical offsets in hdr_bytes.
+      if (isl_psls.count > 0) {
+         off = ALIGN_UP(off, 8u);
+         isl->psl_hdr_off = off;
+         isl->psl_ptr_off = off;
+         off += 8u;
+         bool any_strong = false, any_prev = false;
+         for (unsigned k = 0; k < isl_psls.count; k++) {
+            const vhdl_ipsl_t *psl = &(ctx->psls[isl_psls.items[k]]);
+            if (psl->strong_mask != 0)
+               any_strong = true;
+            if (psl->n_prevs > 0)
+               any_prev = true;
+         }
+         if (any_strong) {
+            isl->psl_strong_off = off;
+            isl->psl_strong_nwords = (isl_psls.count + 63u) / 64u;
+            off += isl->psl_strong_nwords * 8u;
+         }
+         for (unsigned k = 0; k < isl_psls.count; k++) {
+            vhdl_ipsl_t *psl = &(ctx->psls[isl_psls.items[k]]);
+            psl->psl_idx = k;
+            psl->mask_off = off;
+            off += 8u;
+            for (uint32_t pvi = 0; pvi < psl->n_prevs; pvi++) {
+               vhdl_ipsl_prev_t *pv = &(psl->prevs[pvi]);
+               pv->slot_off = off;
+               pv->slot_stride = ALIGN_UP(pv->width * pv->byte_size, 8u);
+               pv->slot_bytes = pv->cycles * pv->slot_stride;
+               off += pv->slot_bytes;
+            }
+         }
+         isl->psl_hdr_bytes = off - isl->psl_hdr_off;
+         if (any_prev)
+            isl->psl_init_name = ident_sprintf("%s.$vhdl_island_psl_init_%u",
+                                               istr(ctx->scope_prefix), ii);
       }
 
       bool has_sparse = false;
@@ -5721,6 +6436,8 @@ void vhdl_island_rebuild(vhdl_island_ctx_t *ctx)
                                         istr(ctx->scope_prefix), ii);
       isl->doms = doms.items;
       isl->n_doms = doms.count;
+      isl->psl_idxs = isl_psls.items;
+      isl->n_psl = isl_psls.count;
    }
 
    ACLEAR(topo_comb_procs);
@@ -5858,11 +6575,13 @@ vhdl_island_ctx_t *vhdl_island_analyze_mode(tree_t block,
 
    u32_list_t ext_reads = AINIT;
    proc_list_t procs = AINIT;
+   psl_list_t psls = AINIT;
    total_procs = 0;
+   uint32_t total_psls = 0;
 
    collect_block_contents(ctx, block, ancestors, n_ancestors, scope_prefix,
-                          true, two_state, &sigs, &procs, &ext_reads,
-                          &total_procs);
+                          true, two_state, &sigs, &procs, &psls, &ext_reads,
+                          &total_procs, &total_psls);
    ctx->sigs = sigs.items;
    ctx->n_sigs = sigs.count;
 
@@ -5877,8 +6596,11 @@ vhdl_island_ctx_t *vhdl_island_analyze_mode(tree_t block,
    }
 
    ctx->total_procs = total_procs;
+   ctx->total_psls = total_psls;
    ctx->procs = procs.items;
    ctx->n_procs = procs.count;
+   ctx->psls = psls.items;
+   ctx->n_psls = psls.count;
    ctx->ext_read_sigs = ext_reads.items;
    ctx->n_ext_read_sigs = ext_reads.count;
    ctx->base_n_ext_read_sigs = ext_reads.count;
@@ -5914,6 +6636,14 @@ void vhdl_island_ctx_free(vhdl_island_ctx_t *ctx)
       free(ctx->procs[i].evt_copy_bytes);
    }
    free(ctx->procs);
+
+   for (uint32_t i = 0; i < ctx->n_psls; i++) {
+      if (ctx->psls[i].fsm != NULL)
+         psl_fsm_free(ctx->psls[i].fsm);
+      free(ctx->psls[i].reads);
+      free(ctx->psls[i].prevs);
+   }
+   free(ctx->psls);
 
    free_ctx_islands(ctx);
    free(ctx->sigs);

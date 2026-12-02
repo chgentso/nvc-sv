@@ -18,11 +18,15 @@
 #include "util.h"
 #include "array.h"
 #include "common.h"
+#include "cov/cov-api.h"
 #include "hash.h"
 #include "ident.h"
+#include "lower.h"
 #include "mir/mir-node.h"
 #include "mir/mir-unit.h"
 #include "option.h"
+#include "psl/psl-fsm.h"
+#include "psl/psl-node.h"
 #include "rt/assert.h"
 #include "rt/island.h"
 #include "thread.h"
@@ -30,6 +34,7 @@
 #include "type.h"
 #include "vcode.h"
 #include "vhdl/vhdl-island-lower.h"
+#include "vhdl/vhdl-phase.h"
 
 #include <limits.h>
 #include <stdlib.h>
@@ -180,6 +185,8 @@ typedef struct {
    // Loop passes lowered one by one so far (see vi_loop_wants_unroll)
    uint32_t                 unrolled;
    struct vi_const_snap    *case_snap;
+   // Active PSL directive when lowering PSL guards / prev expressions
+   const vhdl_ipsl_t       *cur_psl;
 } vi_lower_t;
 
 static void vi_generic_reason(vi_lower_t *l, const char *what, tree_t t)
@@ -1727,6 +1734,7 @@ static mir_value_t vi_read_ptr(vi_lower_t *l, const vhdl_isl_sig_t *isig)
 }
 
 static bool vi_lower_expr(vi_lower_t *l, tree_t expr, vi_val_t *out);
+static bool vi_lower_psl_fcall(vi_lower_t *l, tree_t expr, vi_val_t *out);
 static bool vi_lower_stmt(vi_lower_t *l, tree_t stmt);
 static bool vi_lower_inline_func_inner(vi_lower_t *l, tree_t fcall,
                                        tree_t func, vi_val_t *out,
@@ -5745,6 +5753,9 @@ static bool vi_lower_expr_inner(vi_lower_t *l, tree_t expr, vi_val_t *out)
          return vi_lower_inline_func(l, expr, decl, out, NULL);
       }
 
+   case T_PSL_FCALL:
+      return vi_lower_psl_fcall(l, expr, out);
+
    default:
       return false;
    }
@@ -6953,7 +6964,9 @@ static bool vi_assign_record_expr(vi_lower_t *l, tree_t target_decl,
          A(uint32_t) d_ids = AINIT;
          for (uint32_t i = 0; i < l->ctx->n_sigs; i++) {
             const vhdl_isig_t *s = &(l->ctx->sigs[i]);
-            if (s->decl == target_decl && s->path_len >= depth
+            if (s->decl == target_decl
+                && vhdl_island_sig_in_eval_scope(l->ctx, s)
+                && s->path_len >= depth
                 && (depth == 0 || memcmp(s->field_path, path,
                                          depth * sizeof(int)) == 0))
                APUSH(d_ids, i);
@@ -6970,7 +6983,9 @@ static bool vi_assign_record_expr(vi_lower_t *l, tree_t target_decl,
          A(uint32_t) d_ids = AINIT;
          for (uint32_t i = 0; i < l->ctx->n_sigs; i++) {
             const vhdl_isig_t *s = &(l->ctx->sigs[i]);
-            if (s->decl == target_decl && s->path_len >= depth
+            if (s->decl == target_decl
+                && vhdl_island_sig_in_eval_scope(l->ctx, s)
+                && s->path_len >= depth
                 && (depth == 0 || memcmp(s->field_path, path,
                                          depth * sizeof(int)) == 0))
                APUSH(d_ids, i);
@@ -6985,7 +7000,9 @@ static bool vi_assign_record_expr(vi_lower_t *l, tree_t target_decl,
          A(uint32_t) d_ids = AINIT;
          for (uint32_t i = 0; i < l->ctx->n_sigs; i++) {
             const vhdl_isig_t *s = &(l->ctx->sigs[i]);
-            if (s->decl == target_decl && s->path_len >= depth
+            if (s->decl == target_decl
+                && vhdl_island_sig_in_eval_scope(l->ctx, s)
+                && s->path_len >= depth
                 && (depth == 0 || memcmp(s->field_path, path,
                                          depth * sizeof(int)) == 0))
                APUSH(d_ids, i);
@@ -9655,11 +9672,880 @@ static mir_unit_t *vi_build_comb_unit(mir_context_t *mc,
    return mu;
 }
 
+static mir_value_t vi_psl_load_u64(vi_lower_t *l, uint32_t byte_off)
+{
+   mir_unit_t *mu = l->mu;
+   mir_type_t t64 = mir_vec2_type(mu, 64, false);
+   return mir_build_island_load(mu, t64, l->state_ptr, vi_off(mu, byte_off),
+                                vi_off(mu, -1), vi_off(mu, 0));
+}
+
+static void vi_psl_store_u64(vi_lower_t *l, uint32_t byte_off, mir_value_t val)
+{
+   mir_unit_t *mu = l->mu;
+   mir_build_island_store(mu, l->state_ptr, vi_off(mu, byte_off),
+                          vi_off(mu, -1), vi_off(mu, 0), val);
+}
+
+static bool vi_psl_load_prev(vi_lower_t *l, const vhdl_ipsl_prev_t *pv,
+                             vi_val_t *out)
+{
+   mir_unit_t *mu = l->mu;
+   if (pv->elem_kind == VISIG_INT || pv->elem_kind == VISIG_ENUM) {
+      mir_value_t iv;
+      if (pv->byte_size == 1 && !pv->is_signed) {
+         mir_value_t raw = mir_build_load(mu, vi_state_ptr_at(l, pv->slot_off));
+         iv = mir_build_cast(mu, vi_i64_type(mu), raw);
+      }
+      else {
+         mir_type_t vt = mir_vec2_type(mu, (int)pv->byte_size * 8, pv->is_signed);
+         mir_value_t raw = mir_build_island_load(mu, vt, l->state_ptr,
+                                                 vi_off(mu, pv->slot_off),
+                                                 vi_off(mu, -1), vi_off(mu, 0));
+         iv = mir_build_cast(mu, vi_i64_type(mu), raw);
+      }
+      *out = (vi_val_t){
+         .kind      = VIVAL_INT,
+         .val       = iv,
+         .width     = 1,
+         .is_signed = pv->is_signed,
+      };
+      return true;
+   }
+
+   if (!pv->is_vector) {
+      mir_value_t b = mir_build_load(mu, vi_state_ptr_at(l, pv->slot_off));
+      if (!l->two_state) {
+         *out = (vi_val_t){
+            .kind    = VIVAL_BIT,
+            .val     = b,
+            .width   = 1,
+            .is_std  = (pv->elem_kind == VISIG_STD_LOGIC),
+            .is_bool = (pv->elem_kind == VISIG_BOOL),
+         };
+         return true;
+      }
+      mir_value_t bit;
+      if (pv->elem_kind == VISIG_STD_LOGIC) {
+         mir_value_t is0 = mir_build_cmp(mu, MIR_CMP_EQ, b, vi_u8(mu, 2));
+         mir_value_t is1 = mir_build_cmp(mu, MIR_CMP_EQ, b, vi_u8(mu, 3));
+         vi_emit_deopt_unless(l, mir_build_or(mu, is0, is1),
+                              RT_ISLAND_DEOPT_UNCLEAN);
+         bit = is1;
+      }
+      else
+         bit = mir_build_cmp(mu, MIR_CMP_NEQ, b, vi_u8(mu, 0));
+      *out = vi_from_bool_bit(l, bit, pv->elem_kind == VISIG_BOOL,
+                              pv->elem_kind == VISIG_STD_LOGIC);
+      return true;
+   }
+
+   if (!l->two_state) {
+      *out = (vi_val_t){
+         .kind      = VIVAL_VEC,
+         .val       = vi_state_ptr_at(l, pv->slot_off),
+         .width     = pv->width,
+         .is_signed = pv->is_signed,
+         .is_std    = (pv->elem_kind == VISIG_STD_LOGIC),
+         .dir       = pv->dir,
+         .left      = pv->left,
+         .right     = pv->right,
+      };
+      return true;
+   }
+
+   // Mode A: pack 9-state prev slot bytes into VEC2(width), deopting on X/U
+   const bool is_std = (pv->elem_kind == VISIG_STD_LOGIC);
+   mir_type_t t1 = mir_vec2_type(mu, 1, false);
+   mir_value_t acc = vi_const_vec2(mu, (int)pv->width, pv->is_signed, NULL);
+   for (uint32_t k = 0; k < pv->width; k++) {
+      mir_value_t b = mir_build_load(mu, vi_state_ptr_at(l, pv->slot_off + k));
+      mir_value_t bit;
+      if (is_std) {
+         mir_value_t is0 = mir_build_cmp(mu, MIR_CMP_EQ, b, vi_u8(mu, 2));
+         mir_value_t is1 = mir_build_cmp(mu, MIR_CMP_EQ, b, vi_u8(mu, 3));
+         vi_emit_deopt_unless(l, mir_build_or(mu, is0, is1),
+                              RT_ISLAND_DEOPT_UNCLEAN);
+         bit = is1;
+      }
+      else
+         bit = mir_build_cmp(mu, MIR_CMP_NEQ, b, vi_u8(mu, 0));
+      mir_value_t v1 = vi_cast_vec2(mu, t1, bit);
+      acc = mir_build_insert(mu, v1, acc, vi_off(mu, k));
+   }
+   *out = (vi_val_t){
+      .kind      = VIVAL_VEC,
+      .val       = acc,
+      .width     = pv->width,
+      .is_signed = pv->is_signed,
+      .is_std    = is_std,
+      .dir       = pv->dir,
+      .left      = pv->left,
+      .right     = pv->right,
+   };
+   return true;
+}
+
+static void vi_psl_store_prev_slot(vi_lower_t *l, const vhdl_ipsl_prev_t *pv,
+                                   vi_val_t val)
+{
+   mir_unit_t *mu = l->mu;
+   const uint32_t elem_bytes = pv->width * pv->byte_size;
+   for (uint32_t c = 0; c + 1 < pv->cycles; c++) {
+      mir_build_copy(mu,
+                     vi_state_ptr_at(l, pv->slot_off + c * pv->slot_stride),
+                     vi_state_ptr_at(l, pv->slot_off + (c + 1) * pv->slot_stride),
+                     vi_off(mu, elem_bytes));
+   }
+
+   const uint32_t dst_off = pv->slot_off + (pv->cycles - 1) * pv->slot_stride;
+   if (pv->elem_kind == VISIG_INT || pv->elem_kind == VISIG_ENUM) {
+      if (pv->byte_size == 1 && !pv->is_signed) {
+         mir_build_store(mu, vi_state_ptr_at(l, dst_off),
+                         mir_build_cast(mu, vi_u8_type(mu), val.val));
+      }
+      else {
+         mir_type_t vt = mir_vec2_type(mu, (int)pv->byte_size * 8, pv->is_signed);
+         mir_value_t v = vi_cast_vec2(mu, vt, val.val);
+         mir_build_island_store(mu, l->state_ptr, vi_off(mu, dst_off),
+                                vi_off(mu, -1), vi_off(mu, 0), v);
+      }
+      return;
+   }
+
+   if (!pv->is_vector) {
+      mir_value_t u8;
+      if (!l->two_state)
+         u8 = mir_build_cast(mu, vi_u8_type(mu), val.val);
+      else {
+         mir_value_t b = vi_to_bool(l, val);
+         const bool is_std = (pv->elem_kind == VISIG_STD_LOGIC);
+         u8 = mir_build_select(mu, vi_u8_type(mu), b,
+                               vi_u8(mu, is_std ? 3 : 1),
+                               vi_u8(mu, is_std ? 2 : 0));
+      }
+      mir_build_store(mu, vi_state_ptr_at(l, dst_off), u8);
+      return;
+   }
+
+   if (!l->two_state) {
+      mir_build_copy(mu, vi_state_ptr_at(l, dst_off), val.val,
+                     vi_off(mu, pv->width));
+      return;
+   }
+
+   const bool is_std = (pv->elem_kind == VISIG_STD_LOGIC);
+   mir_type_t t1 = mir_vec2_type(mu, 1, false);
+   for (uint32_t k = 0; k < pv->width; k++) {
+      mir_value_t bit = mir_build_extract(mu, t1, val.val, vi_off(mu, k));
+      mir_value_t u8 = mir_build_select(mu, vi_u8_type(mu),
+                                        mir_build_test(mu, bit),
+                                        vi_u8(mu, is_std ? 3 : 1),
+                                        vi_u8(mu, is_std ? 2 : 0));
+      mir_build_store(mu, vi_state_ptr_at(l, dst_off + k), u8);
+   }
+}
+
+static bool vi_lower_psl_fcall(vi_lower_t *l, tree_t expr, vi_val_t *out)
+{
+   if (l->cur_psl == NULL)
+      return false;
+
+   psl_node_t call = tree_psl(expr);
+   if (call == NULL || psl_kind(call) != P_BUILTIN_FCALL)
+      return false;
+
+   const vhdl_ipsl_prev_t *pv = NULL;
+   for (uint32_t i = 0; i < l->cur_psl->n_prevs; i++) {
+      if (l->cur_psl->prevs[i].call == call) {
+         pv = &(l->cur_psl->prevs[i]);
+         break;
+      }
+   }
+   if (pv == NULL)
+      return false;
+
+   const psl_builtin_kind_t bk = psl_subkind(call);
+   if (bk == PSL_BUILTIN_PREV)
+      return vi_psl_load_prev(l, pv, out);
+
+   if (bk == PSL_BUILTIN_ROSE || bk == PSL_BUILTIN_FELL) {
+      vi_val_t prev_v, cur_v;
+      if (!vi_psl_load_prev(l, pv, &prev_v))
+         return false;
+      if (!vi_lower_expr(l, pv->expr, &cur_v) || cur_v.kind != VIVAL_BIT)
+         return false;
+
+      mir_unit_t *mu = l->mu;
+      const bool rising = (bk == PSL_BUILTIN_ROSE);
+      mir_value_t was, now;
+      if (l->two_state) {
+         mir_value_t pb = vi_to_bool(l, prev_v);
+         mir_value_t cb = vi_to_bool(l, cur_v);
+         was = rising ? mir_build_not(mu, pb) : pb;
+         now = rising ? cb : mir_build_not(mu, cb);
+      }
+      else {
+         const uint8_t zero = (pv->elem_kind == VISIG_STD_LOGIC) ? 2 : 0;
+         const uint8_t one  = (pv->elem_kind == VISIG_STD_LOGIC) ? 3 : 1;
+         was = mir_build_cmp(mu, MIR_CMP_EQ, prev_v.val,
+                             vi_u8(mu, rising ? zero : one));
+         now = mir_build_cmp(mu, MIR_CMP_EQ, cur_v.val,
+                             vi_u8(mu, rising ? one : zero));
+      }
+      *out = vi_from_bool_bit(l, mir_build_and(mu, was, now), true, false);
+      return true;
+   }
+
+   return false;
+}
+
+static bool vi_lower_psl_boolean(vi_lower_t *l, psl_node_t p, mir_value_t *out)
+{
+   if (psl_kind(p) != P_HDL_EXPR)
+      return false;
+   vi_val_t v;
+   if (!vi_lower_expr(l, psl_tree(p), &v) || l->failed)
+      return false;
+   *out = vi_to_bool(l, v);
+   return !l->failed;
+}
+
+static bool vi_lower_psl_guard(vi_lower_t *l, psl_guard_t g, mir_value_t *out)
+{
+   mir_unit_t *mu = l->mu;
+   switch (psl_guard_kind(g)) {
+   case GUARD_FALSE:
+      *out = mir_const(mu, mir_bool_type(mu), 0);
+      return true;
+
+   case GUARD_EXPR:
+      return vi_lower_psl_boolean(l, psl_guard_expr(g), out);
+
+   case GUARD_NOT:
+      {
+         mir_value_t v;
+         if (!vi_lower_psl_boolean(l, psl_guard_expr(g), &v))
+            return false;
+         *out = mir_build_not(mu, v);
+         return true;
+      }
+
+   case GUARD_BINOP:
+      {
+         const guard_binop_t *bop = psl_guard_binop(g);
+         mir_value_t lv;
+         if (!vi_lower_psl_guard(l, bop->left, &lv))
+            return false;
+
+         mir_type_t t_bool = mir_bool_type(mu);
+         mir_value_t tmp = mir_add_var(mu, t_bool, MIR_NULL_STAMP,
+                                       ident_uniq("pslg"), MIR_VAR_TEMP);
+         mir_build_store(mu, tmp, lv);
+
+         mir_block_t rhs_bb = mir_add_block(mu);
+         mir_block_t done_bb = mir_add_block(mu);
+         if (bop->kind == BINOP_AND)
+            mir_build_cond(mu, lv, rhs_bb, done_bb);
+         else
+            mir_build_cond(mu, lv, done_bb, rhs_bb);
+
+         mir_set_cursor(mu, rhs_bb, MIR_APPEND);
+         mir_value_t rv;
+         if (!vi_lower_psl_guard(l, bop->right, &rv))
+            return false;
+         mir_build_store(mu, tmp, rv);
+         mir_build_jump(mu, done_bb);
+
+         mir_set_cursor(mu, done_bb, MIR_APPEND);
+         *out = mir_build_load(mu, tmp);
+         return true;
+      }
+
+   default:
+      return false;
+   }
+}
+
+static bool vi_emit_psl_msg_args(vi_lower_t *l, const vhdl_ipsl_t *psl,
+                                 mir_value_t *ptr_out, mir_value_t *len_out)
+{
+   mir_unit_t *mu = l->mu;
+   mir_type_t t_ptr = mir_pointer_type(mu, vi_u8_type(mu));
+   if (psl_has_message(psl->psl) && tree_kind(psl_message(psl->psl)) != T_STRING) {
+      vi_str_t ms;
+      if (!vi_lower_str_expr(l, psl_message(psl->psl), &ms))
+         return false;
+      *ptr_out = ms.ptr;
+      *len_out = ms.len;
+      return true;
+   }
+   *ptr_out = mir_build_null(mu, t_ptr);
+   *len_out = vi_off(mu, 0);
+   return true;
+}
+
+static void vi_psl_keep_call_live(vi_lower_t *l, mir_value_t fret)
+{
+   if (mir_is_null(l->ff_dirty_var))
+      return;
+   mir_unit_t *mu = l->mu;
+   mir_type_t t64 = mir_vec2_type(mu, 64, false);
+   mir_value_t cur = mir_build_load(mu, l->ff_dirty_var);
+   mir_value_t upd = mir_build_binary(mu, MIR_VEC_BIT_OR, t64, cur,
+                                      mir_build_cast(mu, t64, fret));
+   mir_build_store(mu, l->ff_dirty_var, upd);
+}
+
+static bool vi_emit_psl_fail(vi_lower_t *l, const vhdl_ipsl_t *psl,
+                             psl_node_t where_psl)
+{
+   mir_unit_t *mu = l->mu;
+   mir_type_t t_off = mir_offset_type(mu);
+   mir_value_t msg_ptr, msg_len;
+   if (!vi_emit_psl_msg_args(l, psl, &msg_ptr, &msg_len))
+      return false;
+
+   mir_value_t isl_ptr = mir_build_cast(mu, t_off,
+                                        vi_psl_load_u64(l, l->isl->psl_ptr_off));
+   mir_value_t args[5] = {
+      isl_ptr,
+      vi_off(mu, psl->psl_idx),
+      vi_off(mu, (int64_t)(intptr_t)psl_to_object(where_psl)),
+      msg_ptr,
+      msg_len,
+   };
+   mir_value_t fret = mir_build_fcall(mu, ident_new("__psl_island_fail"), t_off,
+                                      MIR_NULL_STAMP, args, 5);
+   vi_psl_keep_call_live(l, fret);
+   return true;
+}
+
+static bool vi_emit_psl_cover(vi_lower_t *l, const vhdl_ipsl_t *psl)
+{
+   mir_unit_t *mu = l->mu;
+   mir_type_t t_off = mir_offset_type(mu);
+   mir_value_t msg_ptr, msg_len;
+   if (!vi_emit_psl_msg_args(l, psl, &msg_ptr, &msg_len))
+      return false;
+
+   mir_value_t isl_ptr = mir_build_cast(mu, t_off,
+                                        vi_psl_load_u64(l, l->isl->psl_ptr_off));
+   mir_value_t args[4] = {
+      isl_ptr,
+      vi_off(mu, psl->psl_idx),
+      msg_ptr,
+      msg_len,
+   };
+   mir_value_t fret = mir_build_fcall(mu, ident_new("__psl_island_cover"), t_off,
+                                      MIR_NULL_STAMP, args, 4);
+   vi_psl_keep_call_live(l, fret);
+   return true;
+}
+
+static void vi_emit_psl_pass(vi_lower_t *l, const vhdl_ipsl_t *psl)
+{
+   mir_unit_t *mu = l->mu;
+   mir_type_t t_off = mir_offset_type(mu);
+   mir_value_t isl_ptr = mir_build_cast(mu, t_off,
+                                        vi_psl_load_u64(l, l->isl->psl_ptr_off));
+   mir_value_t args[2] = {
+      isl_ptr,
+      vi_off(mu, psl->psl_idx),
+   };
+   mir_value_t fret = mir_build_fcall(mu, ident_new("__psl_island_pass"), t_off,
+                                      MIR_NULL_STAMP, args, 2);
+   vi_psl_keep_call_live(l, fret);
+}
+
+static void vi_psl_or_mask_bit(vi_lower_t *l, mir_value_t next_mask_var,
+                               unsigned bit_id)
+{
+   mir_unit_t *mu = l->mu;
+   mir_type_t t64 = mir_vec2_type(mu, 64, false);
+   mir_value_t cur = mir_build_load(mu, next_mask_var);
+   mir_value_t bit = mir_const_vec(mu, t64, UINT64_C(1) << bit_id, 0);
+   mir_build_store(mu, next_mask_var,
+                   mir_build_binary(mu, MIR_VEC_BIT_OR, t64, cur, bit));
+}
+
+static bool vi_lower_psl_state_body(vi_lower_t *l, const vhdl_ipsl_t *psl,
+                                    const fsm_state_t *s,
+                                    mir_value_t next_mask_var,
+                                    mir_value_t pass_hit_var)
+{
+   mir_unit_t *mu = l->mu;
+   const psl_fsm_t *fsm = psl->fsm;
+   mir_type_t t64 = mir_vec2_type(mu, 64, false);
+   mir_type_t t_bool = mir_bool_type(mu);
+
+   if (s->initial && psl_fsm_repeating((psl_fsm_t *)fsm))
+      vi_psl_or_mask_bit(l, next_mask_var, s->id);
+
+   mir_block_t after_bb = mir_add_block(mu);
+
+   if (s->accept) {
+      mir_block_t cont_bb = MIR_NULL_BLOCK;
+      if (s->guard != NULL) {
+         mir_value_t acc_cond;
+         if (!vi_lower_psl_guard(l, s->guard, &acc_cond))
+            return false;
+         mir_block_t acc_bb = mir_add_block(mu);
+         cont_bb = mir_add_block(mu);
+         mir_build_cond(mu, acc_cond, acc_bb, cont_bb);
+         mir_set_cursor(mu, acc_bb, MIR_APPEND);
+      }
+
+      if (fsm->kind == FSM_COVER) {
+         if (l->spec)
+            vi_emit_deopt(l, RT_ISLAND_DEOPT_REPORT);
+         else if (!vi_emit_psl_cover(l, psl))
+            return false;
+      }
+      else if (fsm->kind == FSM_NEVER) {
+         if (l->spec)
+            vi_emit_deopt(l, RT_ISLAND_DEOPT_REPORT);
+         else if (!vi_emit_psl_fail(l, psl, fsm->src))
+            return false;
+      }
+      else if (standard() >= STD_19) {
+         if (l->spec)
+            mir_build_store(mu, pass_hit_var, mir_const(mu, t_bool, 1));
+         else
+            vi_emit_psl_pass(l, psl);
+      }
+
+      const bool more = psl_fsm_matches((psl_fsm_t *)fsm) && s->edges != NULL;
+      if (s->guard != NULL) {
+         mir_build_jump(mu, more ? cont_bb : after_bb);
+         mir_set_cursor(mu, cont_bb, MIR_APPEND);
+      }
+      else if (!more) {
+         mir_build_jump(mu, after_bb);
+         mir_set_cursor(mu, after_bb, MIR_APPEND);
+         return true;
+      }
+   }
+
+   mir_value_t taken = mir_const(mu, t_bool, 0);
+   bool always_taken = false;
+
+   for (const fsm_edge_t *e = s->edges; e; e = e->next) {
+      assert(e->kind == EDGE_NEXT);
+      if (e->guard != NULL) {
+         mir_value_t gv;
+         if (!vi_lower_psl_guard(l, e->guard, &gv))
+            return false;
+         mir_value_t bit = mir_build_select(
+            mu, t64, gv,
+            mir_const_vec(mu, t64, UINT64_C(1) << e->dest->id, 0),
+            mir_const_vec(mu, t64, 0, 0));
+         mir_value_t cur = mir_build_load(mu, next_mask_var);
+         mir_build_store(mu, next_mask_var,
+                         mir_build_binary(mu, MIR_VEC_BIT_OR, t64, cur, bit));
+         taken = mir_build_or(mu, taken, gv);
+      }
+      else {
+         vi_psl_or_mask_bit(l, next_mask_var, e->dest->id);
+         always_taken = true;
+      }
+   }
+
+   if (fsm->kind != FSM_COVER && fsm->kind != FSM_NEVER && !always_taken) {
+      mir_block_t fail_bb = mir_add_block(mu);
+      mir_build_cond(mu, taken, after_bb, fail_bb);
+      mir_set_cursor(mu, fail_bb, MIR_APPEND);
+      if (l->spec)
+         vi_emit_deopt(l, RT_ISLAND_DEOPT_REPORT);
+      else if (!vi_emit_psl_fail(l, psl, s->where))
+         return false;
+      mir_build_jump(mu, after_bb);
+   }
+   else
+      mir_build_jump(mu, after_bb);
+
+   mir_set_cursor(mu, after_bb, MIR_APPEND);
+   return true;
+}
+
+static bool vi_lower_psl_state_range(vi_lower_t *l, const vhdl_ipsl_t *psl,
+                                     const fsm_state_t *const *by_id,
+                                     unsigned lo, unsigned hi,
+                                     mir_value_t mask,
+                                     mir_value_t next_mask_var,
+                                     mir_value_t pass_hit_var)
+{
+   mir_unit_t *mu = l->mu;
+   mir_type_t t64 = mir_vec2_type(mu, 64, false);
+
+   for (unsigned id = lo; id < hi; id++) {
+      if (by_id[id] == NULL)
+         continue;
+      mir_value_t bit_on = mir_build_test(
+         mu, mir_build_binary(mu, MIR_VEC_BIT_AND, t64, mask,
+                              mir_const_vec(mu, t64, UINT64_C(1) << id, 0)));
+      mir_block_t run_bb = mir_add_block(mu);
+      mir_block_t skip_bb = mir_add_block(mu);
+      mir_build_cond(mu, bit_on, run_bb, skip_bb);
+      mir_set_cursor(mu, run_bb, MIR_APPEND);
+      if (!vi_lower_psl_state_body(l, psl, by_id[id], next_mask_var,
+                                   pass_hit_var))
+         return false;
+      mir_build_jump(mu, skip_bb);
+      mir_set_cursor(mu, skip_bb, MIR_APPEND);
+   }
+   return true;
+}
+
+static bool vi_lower_psl_directive(vi_lower_t *l, const vhdl_ipsl_t *psl,
+                                   mir_value_t next_mask_var,
+                                   mir_value_t pass_hit_var)
+{
+   mir_unit_t *mu = l->mu;
+   const psl_fsm_t *fsm = psl->fsm;
+   mir_type_t t64 = mir_vec2_type(mu, 64, false);
+
+   const fsm_state_t *by_id[64] = { NULL };
+   const unsigned nstates = fsm->next_id;
+   for (const fsm_state_t *s = fsm->states; s; s = s->next)
+      by_id[s->id] = s;
+
+   mir_value_t mask = vi_psl_load_u64(l, psl->mask_off);
+   mir_build_store(mu, next_mask_var, mir_const_vec(mu, t64, 0, 0));
+
+   if (psl_fsm_repeating((psl_fsm_t *)fsm) && psl->init_id == 0
+       && by_id[0] != NULL) {
+      // Repeating FSMs (always/never/cover) keep init state 0 active on every
+      // clock edge: evaluate state 0 unconditionally and skip all non-initial
+      // states in one branch when mask == 1ULL (idle fast path).
+      if (!vi_lower_psl_state_body(l, psl, by_id[0], next_mask_var,
+                                   pass_hit_var))
+         return false;
+
+      if (nstates > 1) {
+         mir_value_t has_extra = mir_build_cmp(
+            mu, MIR_CMP_NEQ, mask, mir_const_vec(mu, t64, UINT64_C(1), 0));
+         mir_block_t extra_bb = mir_add_block(mu);
+         mir_block_t done_bb = mir_add_block(mu);
+         mir_build_cond(mu, has_extra, extra_bb, done_bb);
+         mir_set_cursor(mu, extra_bb, MIR_APPEND);
+
+         if (nstates <= 16) {
+            if (!vi_lower_psl_state_range(l, psl, by_id, 1, nstates, mask,
+                                          next_mask_var, pass_hit_var))
+               return false;
+         }
+         else {
+            for (unsigned base = 0; base < nstates; base += 8) {
+               unsigned lo = MAX(1u, base);
+               unsigned hi = MIN(nstates, base + 8u);
+               if (lo >= hi)
+                  continue;
+               uint64_t chunk_mask = 0;
+               for (unsigned id = lo; id < hi; id++) {
+                  if (by_id[id] != NULL)
+                     chunk_mask |= UINT64_C(1) << id;
+               }
+               if (chunk_mask == 0)
+                  continue;
+               mir_value_t any = mir_build_test(
+                  mu, mir_build_binary(mu, MIR_VEC_BIT_AND, t64, mask,
+                                       mir_const_vec(mu, t64, chunk_mask, 0)));
+               mir_block_t c_bb = mir_add_block(mu);
+               mir_block_t n_bb = mir_add_block(mu);
+               mir_build_cond(mu, any, c_bb, n_bb);
+               mir_set_cursor(mu, c_bb, MIR_APPEND);
+               if (!vi_lower_psl_state_range(l, psl, by_id, lo, hi, mask,
+                                             next_mask_var, pass_hit_var))
+                  return false;
+               mir_build_jump(mu, n_bb);
+               mir_set_cursor(mu, n_bb, MIR_APPEND);
+            }
+         }
+         mir_build_jump(mu, done_bb);
+         mir_set_cursor(mu, done_bb, MIR_APPEND);
+      }
+      return true;
+   }
+
+   // Non-repeating (FSM_BARE) or init_id != 0: skip completely once mask == 0
+   mir_value_t any_active = mir_build_test(mu, mask);
+   mir_block_t act_bb = mir_add_block(mu);
+   mir_block_t done_bb = mir_add_block(mu);
+   mir_build_cond(mu, any_active, act_bb, done_bb);
+   mir_set_cursor(mu, act_bb, MIR_APPEND);
+
+   if (nstates <= 16) {
+      if (!vi_lower_psl_state_range(l, psl, by_id, 0, nstates, mask,
+                                    next_mask_var, pass_hit_var))
+         return false;
+   }
+   else {
+      for (unsigned base = 0; base < nstates; base += 8) {
+         unsigned hi = MIN(nstates, base + 8u);
+         uint64_t chunk_mask = 0;
+         for (unsigned id = base; id < hi; id++) {
+            if (by_id[id] != NULL)
+               chunk_mask |= UINT64_C(1) << id;
+         }
+         if (chunk_mask == 0)
+            continue;
+         mir_value_t any = mir_build_test(
+            mu, mir_build_binary(mu, MIR_VEC_BIT_AND, t64, mask,
+                                 mir_const_vec(mu, t64, chunk_mask, 0)));
+         mir_block_t c_bb = mir_add_block(mu);
+         mir_block_t n_bb = mir_add_block(mu);
+         mir_build_cond(mu, any, c_bb, n_bb);
+         mir_set_cursor(mu, c_bb, MIR_APPEND);
+         if (!vi_lower_psl_state_range(l, psl, by_id, base, hi, mask,
+                                       next_mask_var, pass_hit_var))
+            return false;
+         mir_build_jump(mu, n_bb);
+         mir_set_cursor(mu, n_bb, MIR_APPEND);
+      }
+   }
+
+   mir_build_jump(mu, done_bb);
+   mir_set_cursor(mu, done_bb, MIR_APPEND);
+   return true;
+}
+
+static void vi_psl_commit_strong(vi_lower_t *l, const vhdl_ipsl_t *psl,
+                                 mir_value_t next_mask)
+{
+   if (psl->strong_mask == 0)
+      return;
+   mir_unit_t *mu = l->mu;
+   mir_type_t t64 = mir_vec2_type(mu, 64, false);
+   const uint32_t word_idx = psl->psl_idx >> 6;
+   const uint64_t bit_mask = UINT64_C(1) << (psl->psl_idx & 63u);
+   const uint32_t word_off = l->isl->psl_strong_off + word_idx * 8u;
+
+   mir_value_t strong_now = mir_build_test(
+      mu, mir_build_binary(mu, MIR_VEC_BIT_AND, t64, next_mask,
+                           mir_const_vec(mu, t64, psl->strong_mask, 0)));
+   mir_value_t w = vi_psl_load_u64(l, word_off);
+   mir_value_t w_set = mir_build_binary(mu, MIR_VEC_BIT_OR, t64, w,
+                                        mir_const_vec(mu, t64, bit_mask, 0));
+   mir_value_t w_clr = mir_build_binary(mu, MIR_VEC_BIT_AND, t64, w,
+                                        mir_const_vec(mu, t64, ~bit_mask, 0));
+   vi_psl_store_u64(l, word_off,
+                    mir_build_select(mu, t64, strong_now, w_set, w_clr));
+}
+
+static bool vi_lower_psl_domain(vi_lower_t *l, const vhdl_idom_t *dm,
+                                int *failed_psl_out)
+{
+   if (dm->n_psl == 0)
+      return true;
+
+   mir_unit_t *mu = l->mu;
+   const vhdl_island_ctx_t *ctx = l->ctx;
+   mir_type_t t64 = mir_vec2_type(mu, 64, false);
+   mir_type_t t_bool = mir_bool_type(mu);
+   const bool std19 = (standard() >= STD_19);
+
+   if (!l->spec) {
+      // Mode B: evaluate and commit each directive directly in place
+      for (uint32_t k = 0; k < dm->n_psl; k++) {
+         const uint32_t pi = dm->psl_idxs[k];
+         const vhdl_ipsl_t *psl = &(ctx->psls[pi]);
+         vhdl_island_var_defs_clear((vhdl_island_ctx_t *)ctx);
+         vhdl_island_set_eval_scope((vhdl_island_ctx_t *)ctx, psl->owner_block,
+                                    psl->owner_ancestors,
+                                    psl->n_owner_ancestors);
+         vi_scope_t sc = { .ret_bb = MIR_NULL_BLOCK };
+         l->scope = &sc;
+         l->cur_psl = psl;
+
+         mir_value_t nm_var = mir_add_var(mu, t64, MIR_NULL_STAMP,
+                                          ident_uniq("pslm"), MIR_VAR_TEMP);
+         bool ok = vi_lower_psl_directive(l, psl, nm_var, MIR_NULL_VALUE);
+
+         if (ok && !l->failed) {
+            mir_value_t nm = mir_build_load(mu, nm_var);
+            vi_psl_store_u64(l, psl->mask_off, nm);
+            vi_psl_commit_strong(l, psl, nm);
+
+            for (uint32_t pvi = 0; pvi < psl->n_prevs && ok; pvi++) {
+               const vhdl_ipsl_prev_t *pv = &(psl->prevs[pvi]);
+               vi_val_t cur_v;
+               if (!vi_lower_expr(l, pv->expr, &cur_v) || l->failed)
+                  ok = false;
+               else
+                  vi_psl_store_prev_slot(l, pv, cur_v);
+            }
+         }
+
+         vi_scope_clear(&sc);
+         l->scope = NULL;
+         l->cur_psl = NULL;
+         vhdl_island_set_eval_scope((vhdl_island_ctx_t *)ctx, ctx->block,
+                                    ctx->ancestors, ctx->n_ancestors);
+         if (!ok || l->failed) {
+            if (failed_psl_out != NULL)
+               *failed_psl_out = (int)pi;
+            return false;
+         }
+      }
+      return true;
+   }
+
+   // Speculative Mode A: two-phase execution so any deopt during Phase 1
+   // returns BEFORE any PSL mask, strong bit, or prev slot is mutated.
+   uint32_t total_prevs = 0;
+   for (uint32_t k = 0; k < dm->n_psl; k++)
+      total_prevs += ctx->psls[dm->psl_idxs[k]].n_prevs;
+
+   mir_value_t *nm_vars LOCAL = xmalloc_array(dm->n_psl, sizeof(mir_value_t));
+   mir_value_t *pass_vars LOCAL = std19
+      ? xmalloc_array(dm->n_psl, sizeof(mir_value_t)) : NULL;
+   vi_val_t *prev_vals LOCAL = total_prevs > 0
+      ? xcalloc_array(total_prevs, sizeof(vi_val_t)) : NULL;
+
+   // Phase 1: evaluate all directives and prev expressions into local temps
+   uint32_t p_off = 0;
+   for (uint32_t k = 0; k < dm->n_psl; k++) {
+      const uint32_t pi = dm->psl_idxs[k];
+      const vhdl_ipsl_t *psl = &(ctx->psls[pi]);
+      vhdl_island_var_defs_clear((vhdl_island_ctx_t *)ctx);
+      vhdl_island_set_eval_scope((vhdl_island_ctx_t *)ctx, psl->owner_block,
+                                 psl->owner_ancestors, psl->n_owner_ancestors);
+      vi_scope_t sc = { .ret_bb = MIR_NULL_BLOCK };
+      l->scope = &sc;
+      l->cur_psl = psl;
+
+      nm_vars[k] = mir_add_var(mu, t64, MIR_NULL_STAMP,
+                               ident_uniq("pslm"), MIR_VAR_TEMP);
+      if (std19) {
+         pass_vars[k] = mir_add_var(mu, t_bool, MIR_NULL_STAMP,
+                                    ident_uniq("pslp"), MIR_VAR_TEMP);
+         mir_build_store(mu, pass_vars[k], mir_const(mu, t_bool, 0));
+      }
+
+      bool ok = vi_lower_psl_directive(l, psl, nm_vars[k],
+                                       std19 ? pass_vars[k] : MIR_NULL_VALUE);
+      for (uint32_t pvi = 0; pvi < psl->n_prevs && ok; pvi++) {
+         const vhdl_ipsl_prev_t *pv = &(psl->prevs[pvi]);
+         if (!vi_lower_expr(l, pv->expr, &prev_vals[p_off + pvi]) || l->failed)
+            ok = false;
+      }
+      p_off += psl->n_prevs;
+
+      vi_scope_clear(&sc);
+      l->scope = NULL;
+      l->cur_psl = NULL;
+      vhdl_island_set_eval_scope((vhdl_island_ctx_t *)ctx, ctx->block,
+                                 ctx->ancestors, ctx->n_ancestors);
+      if (!ok || l->failed) {
+         if (failed_psl_out != NULL)
+            *failed_psl_out = (int)pi;
+         return false;
+      }
+   }
+
+   // Phase 2: commit all masks, strong bits, STD_19 pass hits, and prev slots
+   p_off = 0;
+   for (uint32_t k = 0; k < dm->n_psl; k++) {
+      const vhdl_ipsl_t *psl = &(ctx->psls[dm->psl_idxs[k]]);
+      mir_value_t nm = mir_build_load(mu, nm_vars[k]);
+      vi_psl_store_u64(l, psl->mask_off, nm);
+      vi_psl_commit_strong(l, psl, nm);
+
+      if (std19) {
+         mir_value_t ph = mir_build_load(mu, pass_vars[k]);
+         mir_block_t p_bb = mir_add_block(mu);
+         mir_block_t n_bb = mir_add_block(mu);
+         mir_build_cond(mu, ph, p_bb, n_bb);
+         mir_set_cursor(mu, p_bb, MIR_APPEND);
+         vi_emit_psl_pass(l, psl);
+         mir_build_jump(mu, n_bb);
+         mir_set_cursor(mu, n_bb, MIR_APPEND);
+      }
+
+      for (uint32_t pvi = 0; pvi < psl->n_prevs; pvi++)
+         vi_psl_store_prev_slot(l, &(psl->prevs[pvi]), prev_vals[p_off + pvi]);
+      p_off += psl->n_prevs;
+   }
+
+   return true;
+}
+
+static mir_unit_t *vi_build_psl_init_unit(mir_context_t *mc,
+                                          const vhdl_island_ctx_t *ctx,
+                                          const vhdl_island_t *isl,
+                                          int *failed_psl_out)
+{
+   mir_unit_t *mu = mir_unit_new(mc, isl->psl_init_name,
+                                 tree_to_object(ctx->block),
+                                 MIR_UNIT_FUNCTION, NULL);
+   mir_type_t t_off = mir_offset_type(mu);
+   mir_type_t t_ptr = mir_pointer_type(mu, vi_u8_type(mu));
+   mir_set_result(mu, t_off);
+   mir_add_param(mu, t_ptr, MIR_NULL_STAMP, ident_new("context"));
+   mir_value_t state = mir_add_param(mu, t_ptr, MIR_NULL_STAMP, ident_new("state"));
+
+   vi_lower_t l = {
+      .mu        = mu,
+      .ctx       = ctx,
+      .isl       = isl,
+      .state_ptr = state,
+      .two_state = isl->two_state,
+      .lut_not   = MIR_NULL_VALUE,
+      .lut_and   = MIR_NULL_VALUE,
+      .lut_or    = MIR_NULL_VALUE,
+      .lut_xor   = MIR_NULL_VALUE,
+   };
+
+   vi_unit_open(&l);
+
+   for (uint32_t k = 0; k < isl->n_psl; k++) {
+      const uint32_t pi = isl->psl_idxs[k];
+      const vhdl_ipsl_t *psl = &(ctx->psls[pi]);
+      if (psl->n_prevs == 0)
+         continue;
+
+      vhdl_island_var_defs_clear((vhdl_island_ctx_t *)ctx);
+      vhdl_island_set_eval_scope((vhdl_island_ctx_t *)ctx, psl->owner_block,
+                                 psl->owner_ancestors, psl->n_owner_ancestors);
+      vi_scope_t sc = { .ret_bb = MIR_NULL_BLOCK };
+      l.scope = &sc;
+      l.cur_psl = psl;
+
+      bool ok = true;
+      for (uint32_t pvi = 0; pvi < psl->n_prevs && ok; pvi++) {
+         const vhdl_ipsl_prev_t *pv = &(psl->prevs[pvi]);
+         vi_val_t cur_v;
+         if (!vi_lower_expr(&l, pv->expr, &cur_v) || l.failed)
+            ok = false;
+         else
+            vi_psl_store_prev_slot(&l, pv, cur_v);
+      }
+
+      vi_scope_clear(&sc);
+      l.scope = NULL;
+      l.cur_psl = NULL;
+      vhdl_island_set_eval_scope((vhdl_island_ctx_t *)ctx, ctx->block,
+                                 ctx->ancestors, ctx->n_ancestors);
+      if (!ok || l.failed) {
+         if (failed_psl_out != NULL)
+            *failed_psl_out = (int)pi;
+         mir_unit_discard(mu);
+         return NULL;
+      }
+   }
+
+   mir_build_return(mu, vi_off(mu, 0));
+   vi_unit_close(&l);
+   return mu;
+}
+
 static mir_unit_t *vi_build_ff_unit(mir_context_t *mc,
                                     const vhdl_island_ctx_t *ctx,
                                     const vhdl_island_t *isl,
                                     const vhdl_idom_t *dm, int spec,
-                                    int *failed_proc_out, ident_t name)
+                                    int *failed_proc_out,
+                                    int *failed_psl_out, ident_t name)
 {
    mir_unit_t *mu = mir_unit_new(mc, name ?: vi_spec_name(dm->fn_name, spec),
                                  tree_to_object(ctx->block),
@@ -9802,6 +10688,13 @@ static mir_unit_t *vi_build_ff_unit(mir_context_t *mc,
       }
    }
 
+   if (dm->n_psl > 0) {
+      if (!vi_lower_psl_domain(&l, dm, failed_psl_out)) {
+         mir_unit_discard(mu);
+         return NULL;
+      }
+   }
+
    mir_build_return(mu, mir_build_cast(mu, t_off,
                                        mir_build_load(mu, ff_dirty_var)));
    vi_unit_close(&l);
@@ -9829,7 +10722,7 @@ static void vi_reject_failed(vhdl_island_ctx_t *ctx, uint32_t isl_idx,
 // trial, which must not register units under the Mode B names).
 static void vi_lower_ctx(mir_context_t *mc, vhdl_island_ctx_t *ctx, bool put)
 {
-   const uint32_t max_retries = ctx->n_procs + 1;
+   const uint32_t max_retries = ctx->n_procs + ctx->n_psls + 1;
    A(mir_unit_t *) built = AINIT;
    for (uint32_t attempt = 0; attempt <= max_retries; attempt++) {
       bool need_rebuild = false;
@@ -9839,6 +10732,7 @@ static void vi_lower_ctx(mir_context_t *mc, vhdl_island_ctx_t *ctx, bool put)
             continue;
 
          int failed_proc = -1;
+         int failed_psl = -1;
          if (isl->n_comb_procs > 0) {
             mir_unit_t *cmu = vi_build_comb_unit(mc, ctx, isl, 0,
                                                  &failed_proc, NULL);
@@ -9850,11 +10744,36 @@ static void vi_lower_ctx(mir_context_t *mc, vhdl_island_ctx_t *ctx, bool put)
             APUSH(built, cmu);
          }
 
+         if (isl->psl_init_name != NULL) {
+            mir_unit_t *pmu = vi_build_psl_init_unit(mc, ctx, isl, &failed_psl);
+            if (pmu == NULL) {
+               if (failed_psl >= 0 && (uint32_t)failed_psl < ctx->n_psls) {
+                  ctx->psls[failed_psl].rejected = true;
+                  if (ctx->psls[failed_psl].reason == NULL)
+                     ctx->psls[failed_psl].reason = "lower: PSL prev init failed";
+               }
+               else {
+                  for (uint32_t k = 0; k < isl->n_psl; k++)
+                     ctx->psls[isl->psl_idxs[k]].rejected = true;
+               }
+               need_rebuild = true;
+               break;
+            }
+            APUSH(built, pmu);
+         }
+
          for (uint32_t d = 0; d < isl->n_doms; d++) {
             mir_unit_t *fmu = vi_build_ff_unit(mc, ctx, isl, &(isl->doms[d]),
-                                               0, &failed_proc, NULL);
+                                               0, &failed_proc, &failed_psl,
+                                               NULL);
             if (fmu == NULL) {
-               vi_reject_failed(ctx, ii, failed_proc);
+               if (failed_psl >= 0 && (uint32_t)failed_psl < ctx->n_psls) {
+                  ctx->psls[failed_psl].rejected = true;
+                  if (ctx->psls[failed_psl].reason == NULL)
+                     ctx->psls[failed_psl].reason = "lower: PSL expression failed";
+               }
+               else
+                  vi_reject_failed(ctx, ii, failed_proc);
                need_rebuild = true;
                break;
             }
@@ -9952,13 +10871,14 @@ static void vi_lazy_build(mir_unit_t *mu, object_t *obj)
 
    mir_context_t *mc = mir_get_context(mu);
    int failed_proc = -1;
+   int failed_psl = -1;
    // Built under another name: the deferred one is still registered
    ident_t tmp_name = ident_prefix(name, ident_new("lazy"), '$');
    mir_unit_t *real = lz->dom < 0
       ? vi_build_comb_unit(mc, lz->ctx, lz->a, lz->spec, &failed_proc,
                            tmp_name)
       : vi_build_ff_unit(mc, lz->ctx, lz->a, &(lz->a->doms[lz->dom]),
-                         lz->spec, &failed_proc, tmp_name);
+                         lz->spec, &failed_proc, &failed_psl, tmp_name);
    if (real != NULL) {
       mir_optimise(real, MIR_PASS_O1);
       mir_unit_move(mu, real);
@@ -10038,6 +10958,7 @@ static void vi_lower_spec(mir_context_t *mc, vhdl_island_ctx_t *ctx)
 
       A(mir_unit_t *) built = AINIT;
       int failed_proc = -1;
+      int failed_psl = -1;
       bool ok = true;
       for (int spec = 1; spec <= 2 && ok; spec++) {
          if (a->n_comb_procs > 0) {
@@ -10050,7 +10971,8 @@ static void vi_lower_spec(mir_context_t *mc, vhdl_island_ctx_t *ctx)
          }
          for (uint32_t d = 0; ok && d < a->n_doms; d++) {
             mir_unit_t *fmu = vi_build_ff_unit(mc, ctx, a, &(a->doms[d]),
-                                               spec, &failed_proc, NULL);
+                                               spec, &failed_proc, &failed_psl,
+                                               NULL);
             if (fmu != NULL)
                APUSH(built, fmu);
             else
@@ -10190,6 +11112,38 @@ static void vi_emit_variant_a_init(const vhdl_island_ctx_t *ctx,
    }
 }
 
+static cover_obj_t vi_find_psl_cscope(cover_data_t *cover, cover_obj_t root,
+                                      const vhdl_island_ctx_t *ctx,
+                                      const vhdl_ipsl_t *psl)
+{
+   if (cover == NULL || cover_is_null(root))
+      return COVER_NULL_OBJ;
+
+   cover_obj_t cur = root;
+   if (psl->owner_block != ctx->block) {
+      // owner_ancestors[0] is parent of owner_block, ..., up to ctx->block
+      int top_idx = -1;
+      for (int i = 0; i < psl->n_owner_ancestors; i++) {
+         if (psl->owner_ancestors[i] == ctx->block) {
+            top_idx = i;
+            break;
+         }
+      }
+      for (int i = top_idx - 1; i >= 0 && !cover_is_null(cur); i--) {
+         cur = cover_get_child(cover, cur,
+                               vhdl_scope_name(psl->owner_ancestors[i], 0));
+      }
+      if (!cover_is_null(cur))
+         cur = cover_get_child(cover, cur,
+                               vhdl_scope_name(psl->owner_block, 0));
+   }
+
+   if (cover_is_null(cur))
+      return COVER_NULL_OBJ;
+
+   return cover_get_child(cover, cur, vhdl_scope_name(psl->stmt, 0));
+}
+
 void vhdl_island_lower_emit_vcode_init(const vhdl_island_ctx_t *ctx,
                                        lower_unit_t *lu,
                                        vhdl_island_sig_lookup_fn_t get_sig_fn,
@@ -10296,6 +11250,78 @@ void vhdl_island_lower_emit_vcode_init(const vhdl_island_ctx_t *ctx,
                emit_const(voffset, dm->write_isl_sigs[w]),
             };
             emit_fcall(add_dom_w_fn, voffset, VCODE_INVALID_STAMP, w_args, 3);
+         }
+      }
+
+      if (isl->n_psl > 0) {
+         ident_t set_psl_fn = ident_new("__sv_island_set_psl");
+         ident_t add_psl_fn = ident_new("__sv_island_add_psl");
+         ident_t set_psl_cov_fn = ident_new("__sv_island_set_psl_cov");
+
+         vcode_reg_t init_clos;
+         if (isl->psl_init_name != NULL) {
+            vcode_reg_t ctx_reg = emit_context_upref(ctx_upref);
+            init_clos = emit_closure(isl->psl_init_name, voffset, &ctx_reg, 1);
+         }
+         else
+            init_clos = emit_null(vptr);
+
+         vcode_reg_t sp_args[8] = {
+            handle,
+            emit_const(voffset, isl->n_psl),
+            emit_const(voffset, isl->psl_hdr_off),
+            emit_const(voffset, isl->psl_hdr_bytes),
+            emit_const(voffset, isl->psl_ptr_off),
+            emit_const(voffset, isl->psl_strong_off),
+            emit_const(voffset, isl->psl_strong_nwords),
+            init_clos,
+         };
+         emit_fcall(set_psl_fn, voffset, VCODE_INVALID_STAMP, sp_args, 8);
+
+         const bool func_cov = lu->cover != NULL
+            && cover_enabled(lu->cover, COVER_MASK_FUNCTIONAL);
+         cover_obj_t parent_cscope = (lu->parent != NULL)
+            ? lu->parent->cscope : COVER_NULL_OBJ;
+
+         for (uint32_t k = 0; k < isl->n_psl; k++) {
+            const vhdl_ipsl_t *psl = &(ctx->psls[isl->psl_idxs[k]]);
+            vcode_reg_t ap_args[9] = {
+               handle,
+               emit_const(voffset, k),
+               emit_const(voffset, psl->dom_idx),
+               emit_const(voffset, psl->mask_off),
+               emit_const(voffset, (int64_t)(UINT64_C(1) << psl->init_id)),
+               emit_const(voffset, (int64_t)psl->strong_mask),
+               emit_const(voffset, psl->fsm->next_id),
+               emit_const(voffset, (int64_t)(intptr_t)psl->stmt),
+               emit_const(voffset, (int64_t)(intptr_t)psl->fused_key),
+            };
+            emit_fcall(add_psl_fn, voffset, VCODE_INVALID_STAMP, ap_args, 9);
+
+            if (func_cov && psl_kind(psl->psl) == P_COVER) {
+               cover_obj_t cscope = vi_find_psl_cscope(lu->cover, parent_cscope,
+                                                       ctx, psl);
+               if (!cover_is_null(cscope)) {
+                  cover_obj_t item = cover_get_item(lu->cover, cscope,
+                                                    COV_ITEM_FUNCTIONAL, 0);
+                  if (!cover_is_null(item)) {
+                     cover_obj_t bin = cover_at(lu->cover, item, COV_REL_BINS, 0);
+                     uint32_t tag = cover_get_u32(lu->cover, bin, COV_ATTR_TAG, -1);
+                     cover_obj_t inst = cover_get_obj(lu->cover, cscope,
+                                                      COV_ATTR_INST);
+                     ident_t qname = cover_get_ident(lu->cover, inst,
+                                                     COV_ATTR_QUAL_NAME);
+                     vcode_reg_t cov_args[4] = {
+                        handle,
+                        emit_const(voffset, k),
+                        emit_const(voffset, (int64_t)(intptr_t)qname),
+                        emit_const(voffset, tag),
+                     };
+                     emit_fcall(set_psl_cov_fn, voffset, VCODE_INVALID_STAMP,
+                                cov_args, 4);
+                  }
+               }
+            }
          }
       }
 

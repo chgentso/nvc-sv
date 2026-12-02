@@ -17,11 +17,15 @@
 
 #include "util.h"
 #include "array.h"
+#include "common.h"
+#include "cov/cov-api.h"
 #include "hash.h"
 #include "ident.h"
 #include "jit/jit.h"
 #include "object.h"
 #include "option.h"
+#include "psl/psl-node.h"
+#include "rt/assert.h"
 #include "rt/island.h"
 #include "rt/model.h"
 #include "rt/mspace.h"
@@ -461,6 +465,9 @@ struct _rt_island_mgr {
    uint8_t                *arena_next;
    uint8_t                *arena_end;
    bool                    arena_on;
+   // VHDL PSL C-cone NVC_CHECKER_VERIFY=1 lockstep tracking
+   hash_t                 *psl_verify_map;
+   A(rt_island_psl_t *)    psl_verify_active;
 };
 
 // Direct-wire diagnostics: NVC_ISLAND_WIRE_STATS=1 prints, at the end of the
@@ -2298,6 +2305,9 @@ void rt_island_mgr_free(rt_island_mgr_t *mgr)
          free(isl->ccones[c].dis_sigs);
       }
       free(isl->ccones);
+      for (uint32_t p = 0; p < isl->n_psls; p++)
+         free(isl->psls[p].msg);
+      free(isl->psls);
       if (isl->spec != NULL) {
          free(isl->spec->b_off);
          free(isl->spec->ff_handles_b);
@@ -2314,6 +2324,9 @@ void rt_island_mgr_free(rt_island_mgr_t *mgr)
    ACLEAR(mgr->dirty_shadow_in_q);
    if (mgr->verify_ccone_by_sva != NULL)
       hash_free(mgr->verify_ccone_by_sva);
+   if (mgr->psl_verify_map != NULL)
+      hash_free(mgr->psl_verify_map);
+   ACLEAR(mgr->psl_verify_active);
    hash_free(mgr->sig_map);
    hash_free(mgr->alias_map);
    island_mem_free(mgr);
@@ -2399,6 +2412,7 @@ void *rt_island_begin(rt_model_t *m, rt_island_mgr_t **mgr_p,
    isl->eval_handle = eval_handle;
    isl->inst_ctx = inst_ctx;
    isl->reset_eval_handle = JIT_HANDLE_INVALID;
+   isl->psl_init_handle = JIT_HANDLE_INVALID;
    isl->state_bytes = RT_ISLAND_STRIDE(state_bytes);
    isl->nsigs = nsigs;
    isl->ndomains = ndomains;
@@ -3318,6 +3332,9 @@ void rt_island_finish(void *handle)
 
    isl->scratch_words = max_words;
    isl->scratch = xcalloc_array(max_words * 2u, sizeof(uint64_t));
+
+   if (isl->n_psls > 0)
+      isl->mt_ff_unsafe = true;
 
    isl->is_vhdl = false;
    for (uint32_t i = 0; i < isl->nsigs; i++) {
@@ -10427,6 +10444,7 @@ void rt_island_reset_all(rt_island_mgr_t *mgr)
 
    mgr->fast = !!opt_get_int(OPT_ISLAND_FAST);
    mgr->checker_verify = rt_checker_verify_enabled(mgr->model);
+   mgr->psl_verify_active.count = 0;
    mgr->n_forced_islands = 0;
    island_dom_prog_stale(mgr);
    island_spec_reset(mgr);
@@ -10488,7 +10506,10 @@ void rt_island_reset_all(rt_island_mgr_t *mgr)
          isl->n_sparse_ovf = 0;
          isl->sparse_ovf_data_used = 0;
       }
-      isl->is_vhdl = false;
+      if (isl->n_psls > 0)
+      isl->mt_ff_unsafe = true;
+
+   isl->is_vhdl = false;
       for (uint32_t j = 0; j < isl->nsigs; j++) {
          if (isl->sigs[j].flags & (RT_ISIG_VHDL | RT_ISIG_STD_LOGIC9
                                    | RT_ISIG_VHDL_SCHED)) {
@@ -10506,6 +10527,39 @@ void rt_island_reset_all(rt_island_mgr_t *mgr)
          if (s->sig != NULL) {
             island_sync_in_sig(isl, s);
             island_mem_release_early(mgr, s);
+         }
+      }
+      if (isl->n_psls > 0) {
+         uint64_t self_ptr = (uint64_t)(uintptr_t)isl;
+         memcpy(isl->state + isl->psl_ptr_off, &self_ptr, sizeof(uint64_t));
+         if (isl->psl_strong_nwords > 0)
+            memset(isl->state + isl->psl_strong_off, 0,
+                   isl->psl_strong_nwords * sizeof(uint64_t));
+         for (uint32_t k = 0; k < isl->n_psls; k++) {
+            rt_island_psl_t *psl = &(isl->psls[k]);
+            memcpy(isl->state + psl->mask_off, &psl->init_mask,
+                   sizeof(uint64_t));
+            psl->covered = false;
+            psl->failed = false;
+            psl->verify_time = UINT64_MAX;
+            psl->verify_iter = -2;
+            psl->verify_e_seen = false;
+            psl->verify_k_seen = false;
+            psl->verify_in_active = false;
+            psl->verify_k_aborted = false;
+            psl->verify_e_fails = 0;
+            psl->verify_k_fails = 0;
+            psl->verify_e_covers = 0;
+            psl->verify_k_covers = 0;
+         }
+         if (isl->psl_init_handle != JIT_HANDLE_INVALID) {
+            jit_t *jit = rt_island_model_jit(mgr->model);
+            jit_scalar_t p1 = { .pointer = isl->inst_ctx };
+            jit_scalar_t p2 = { .pointer = isl->state };
+            jit_scalar_t res = { .integer = 0 };
+            tlab_t null_tlab = jit_null_tlab(jit);
+            jit_fastcall(jit, isl->psl_init_handle, &res, p1, p2,
+                         &null_tlab);
          }
       }
       if (isl->next_state != NULL)
@@ -10558,7 +10612,10 @@ void rt_island_reset_all(rt_island_mgr_t *mgr)
    mgr->has_vhdl = false;
    for (unsigned i = 0; i < mgr->islands.count; i++) {
       rt_island_t *isl = mgr->islands.items[i];
-      isl->is_vhdl = false;
+      if (isl->n_psls > 0)
+      isl->mt_ff_unsafe = true;
+
+   isl->is_vhdl = false;
       for (uint32_t j = 0; j < isl->nsigs; j++) {
          rt_island_sig_t *s = &(isl->sigs[j]);
          if (s->flags & (RT_ISIG_VHDL | RT_ISIG_STD_LOGIC9 | RT_ISIG_VHDL_SCHED)) {
@@ -11196,9 +11253,15 @@ static bool island_spec_call_ff(jit_t *jit, rt_island_domain_t *dom,
 
    for (uint32_t j = 0; j < dom->n_write_sigs; j++)
       island_spec_unpack_sig(isl, dom->write_sigs[j], next_a, isl->next_state);
+   if (isl->psl_hdr_bytes > 0)
+      memcpy(isl->state + isl->psl_hdr_off, sp->buf + isl->psl_hdr_off,
+             isl->psl_hdr_bytes);
    *done = true;
    return true;
 }
+
+static void island_dom_verify_psl_engine(rt_island_t *isl,
+                                         rt_island_domain_t *dom);
 
 // NVC_ISLAND_SPEC_FORCE=A: the flip-flop call of island_sample_domain, in
 // Mode A when it completes there, else in Mode B
@@ -11214,6 +11277,9 @@ static bool island_spec_sample_domain(jit_t *jit, rt_island_domain_t *dom,
                                       tlab, &result))
       return false;
    dom->ff_dirty_mask |= (uint64_t)result.integer;
+   if (unlikely(isl->mgr->checker_verify) && isl->n_psls > 0
+       && !isl->mgr->in_mt_ff)
+      island_dom_verify_psl_engine(isl, dom);
    return true;
 }
 
@@ -12609,6 +12675,9 @@ static bool island_sample_domain(jit_t *jit, rt_island_domain_t *dom,
       if (unlikely(isl->mgr->checker_verify) && dom->n_reports > 0
           && !isl->mgr->in_mt_ff)
          island_dom_verify_reports(isl->model, dom);
+      if (unlikely(isl->mgr->checker_verify) && isl->n_psls > 0
+          && !isl->mgr->in_mt_ff)
+         island_dom_verify_psl_engine(isl, dom);
    }
    return ok;
 }
@@ -13435,7 +13504,8 @@ static bool rt_island_eval_ff_inner(jit_t *jit, rt_model_t *m,
             if (!ok)
                break;
 
-            if (is_vhdl && mgr->fast && likely(island_batch_args != NULL)
+            if (is_vhdl && mgr->fast && likely(!mgr->checker_verify)
+                && likely(island_batch_args != NULL)
                 && likely(mgr->n_forced_islands == 0)) {
                sd->used_fast_sample = true;
                jit_scalar_t *args = island_batch_args;
@@ -15994,4 +16064,419 @@ bool rt_island_is_forced(rt_island_mgr_t *mgr, rt_signal_t *sig,
    rt_island_report_forces(mgr, sig, offset, count, island_is_forced_cb,
                            &forced);
    return forced;
+}
+
+static void psl_verify_touch(rt_island_mgr_t *mgr, rt_island_psl_t *psl)
+{
+   unsigned deltas = 0;
+   const uint64_t now = (uint64_t)model_now(mgr->model, &deltas);
+   const int iter = (int)deltas;
+   if (psl->verify_time != now || psl->verify_iter != iter) {
+      psl->verify_time = now;
+      psl->verify_iter = iter;
+      psl->verify_e_seen = false;
+      psl->verify_k_seen = false;
+      psl->verify_k_aborted = false;
+      psl->verify_e_fails = 0;
+      psl->verify_k_fails = 0;
+      psl->verify_e_covers = 0;
+      psl->verify_k_covers = 0;
+      if (!psl->verify_in_active) {
+         psl->verify_in_active = true;
+         APUSH(mgr->psl_verify_active, psl);
+      }
+   }
+}
+
+static bool psl_is_never_node(psl_node_t p)
+{
+   while (p != NULL) {
+      switch (psl_kind(p)) {
+      case P_NEVER:
+         return true;
+      case P_ASSERT:
+      case P_ASSUME:
+      case P_COVER:
+      case P_CLOCKED:
+         p = psl_value(p);
+         break;
+      default:
+         return false;
+      }
+   }
+   return false;
+}
+
+void rt_island_set_psl(void *handle, uint32_t n_psls, uint32_t hdr_off,
+                       uint32_t hdr_bytes, uint32_t ptr_off,
+                       uint32_t strong_off, uint32_t strong_nwords,
+                       jit_handle_t init_handle)
+{
+   rt_island_t *isl = handle;
+   isl->n_psls = n_psls;
+   isl->psl_hdr_off = hdr_off;
+   isl->psl_hdr_bytes = hdr_bytes;
+   isl->psl_ptr_off = ptr_off;
+   isl->psl_strong_off = strong_off;
+   isl->psl_strong_nwords = strong_nwords;
+   isl->psl_init_handle = init_handle;
+   isl->n_psl_strong = 0;
+   if (n_psls > 0)
+      isl->psls = xcalloc_array(n_psls, sizeof(rt_island_psl_t));
+}
+
+void rt_island_add_psl(void *handle, uint32_t psl_idx, uint32_t dom_idx,
+                       uint32_t mask_off, uint64_t init_mask,
+                       uint64_t strong_mask, uint32_t nstates,
+                       tree_t stmt, ident_t sym_name)
+{
+   rt_island_t *isl = handle;
+   assert(psl_idx < isl->n_psls);
+
+   psl_node_t src = tree_psl(stmt);
+   const psl_kind_t pk = psl_kind(src);
+
+   rt_island_psl_t *psl = &(isl->psls[psl_idx]);
+   psl->dom_idx     = dom_idx;
+   psl->mask_off    = mask_off;
+   psl->init_mask   = init_mask;
+   psl->strong_mask = strong_mask;
+   psl->nstates     = nstates;
+   psl->src         = src;
+   psl->label       = tree_ident(stmt);
+   psl->sym_name    = sym_name;
+   psl->is_assume   = (pk == P_ASSUME);
+   psl->is_cover    = (pk == P_COVER);
+   psl->is_never    = psl_is_never_node(src);
+   psl->verify_time = UINT64_MAX;
+   psl->verify_iter = -2;
+
+   if (strong_mask != 0)
+      isl->n_psl_strong++;
+
+   if (psl_has_message(src)) {
+      tree_t m = psl_message(src);
+      if (tree_kind(m) == T_STRING) {
+         const int len = tree_chars(m);
+         char *buf = xmalloc(len + 1);
+         for (int i = 0; i < len; i++)
+            buf[i] = (char)tree_pos(tree_ref(tree_char(m, i)));
+         buf[len] = '\0';
+         psl->msg = buf;
+         psl->msg_len = (uint32_t)len;
+      }
+   }
+   else if (pk == P_ASSUME) {
+      static const char text[] = "PSL assumption failed";
+      psl->msg = xstrdup(text);
+      psl->msg_len = sizeof(text) - 1;
+   }
+
+   if (sym_name != NULL) {
+      if (isl->mgr->psl_verify_map == NULL)
+         isl->mgr->psl_verify_map = hash_new(64);
+      hash_put(isl->mgr->psl_verify_map, sym_name, psl);
+   }
+}
+
+void rt_island_set_psl_cov(void *handle, uint32_t psl_idx,
+                           ident_t qual_name, uint32_t tag)
+{
+   rt_island_t *isl = handle;
+   assert(psl_idx < isl->n_psls);
+   isl->psls[psl_idx].cov_qual_name = qual_name;
+   isl->psls[psl_idx].cov_tag = tag;
+}
+
+void rt_island_psl_fail(void *isl_ptr, uint32_t psl_idx, object_t *where,
+                        const uint8_t *msg, int32_t msg_len)
+{
+   rt_island_t *isl = isl_ptr;
+   assert(isl != NULL && psl_idx < isl->n_psls);
+   rt_island_psl_t *psl = &(isl->psls[psl_idx]);
+
+   if (unlikely(isl->mgr->checker_verify)) {
+      psl_verify_touch(isl->mgr, psl);
+      psl->verify_e_fails++;
+      return;
+   }
+
+   const uint8_t *use_msg = msg != NULL ? msg : (const uint8_t *)psl->msg;
+   const int32_t use_len = msg != NULL ? msg_len : (int32_t)psl->msg_len;
+   rt_model_psl_diag_fail(isl->model, isl->root_scope, use_msg, use_len,
+                          where ?: psl_to_object(psl->src), psl->label);
+
+   if (standard() >= STD_19) {
+      psl->failed = true;
+      rt_model_psl_set_signal(isl->model, isl->root_scope, psl->label,
+                              &psl->sig_searched, &psl->sig, true);
+   }
+}
+
+void rt_island_psl_cover(void *isl_ptr, uint32_t psl_idx,
+                         const uint8_t *msg, int32_t msg_len)
+{
+   rt_island_t *isl = isl_ptr;
+   assert(isl != NULL && psl_idx < isl->n_psls);
+   rt_island_psl_t *psl = &(isl->psls[psl_idx]);
+
+   if (unlikely(isl->mgr->checker_verify)) {
+      psl_verify_touch(isl->mgr, psl);
+      psl->verify_e_covers++;
+      return;
+   }
+
+   if (standard() >= STD_19) {
+      psl->covered = true;
+      rt_model_psl_set_signal(isl->model, isl->root_scope, psl->label,
+                              &psl->sig_searched, &psl->sig, true);
+   }
+
+   const uint8_t *use_msg = msg != NULL ? msg : (const uint8_t *)psl->msg;
+   const int32_t use_len = msg != NULL ? msg_len : (int32_t)psl->msg_len;
+   if (use_msg != NULL)
+      rt_model_psl_diag_report(isl->model, isl->root_scope, use_msg, use_len,
+                               psl_to_object(psl->src));
+
+   cover_data_t *cover = get_coverage(isl->model);
+   if (cover != NULL && psl->cov_qual_name != NULL) {
+      if (psl->cov_counters == NULL)
+         psl->cov_counters = cover_get_counters(cover, psl->cov_qual_name);
+      if (psl->cov_counters != NULL && psl->cov_counters[psl->cov_tag] < INT32_MAX)
+         psl->cov_counters[psl->cov_tag]++;
+   }
+}
+
+void rt_island_psl_pass(void *isl_ptr, uint32_t psl_idx)
+{
+   rt_island_t *isl = isl_ptr;
+   assert(isl != NULL && psl_idx < isl->n_psls);
+   if (unlikely(isl->mgr->checker_verify))
+      return;
+   isl->psls[psl_idx].covered = true;
+}
+
+bool rt_island_has_psl_strong(const rt_island_mgr_t *mgr)
+{
+   if (mgr == NULL)
+      return false;
+   for (unsigned i = 0; i < mgr->islands.count; i++) {
+      if (mgr->islands.items[i]->n_psl_strong > 0)
+         return true;
+   }
+   return false;
+}
+
+typedef struct {
+   rt_model_t *m;
+   rt_island_t *isl;
+   rt_island_psl_t *psl;
+} psl_liveness_ctx_t;
+
+static void psl_liveness_tramp(void *arg)
+{
+   psl_liveness_ctx_t *c = arg;
+   rt_model_psl_diag_fail(c->m, c->isl->root_scope,
+                          (const uint8_t *)c->psl->msg,
+                          (int32_t)c->psl->msg_len,
+                          psl_to_object(c->psl->src), NULL);
+   if (standard() >= STD_19) {
+      c->psl->failed = true;
+      rt_model_psl_set_signal(c->m, c->isl->root_scope, c->psl->label,
+                              &c->psl->sig_searched, &c->psl->sig, true);
+   }
+}
+
+void rt_island_check_psl_liveness(rt_model_t *m, rt_island_mgr_t *mgr)
+{
+   if (mgr == NULL || mgr->checker_verify)
+      return;
+
+   for (unsigned i = 0; i < mgr->islands.count; i++) {
+      rt_island_t *isl = mgr->islands.items[i];
+      if (isl->n_psl_strong == 0 || isl->psl_strong_nwords == 0)
+         continue;
+      for (uint32_t k = 0; k < isl->n_psls; k++) {
+         rt_island_psl_t *psl = &(isl->psls[k]);
+         if (psl->strong_mask == 0)
+            continue;
+         uint64_t w = 0;
+         memcpy(&w, isl->state + isl->psl_strong_off + (k >> 6) * 8u,
+                sizeof(uint64_t));
+         if (w & (UINT64_C(1) << (k & 63u))) {
+            psl_liveness_ctx_t ctx = { .m = m, .isl = isl, .psl = psl };
+            jit_run_guarded(rt_island_model_jit(m), psl_liveness_tramp, &ctx);
+         }
+      }
+   }
+}
+
+void rt_island_psl_scan_status(rt_model_t *m, rt_island_mgr_t *mgr,
+                               bool *has_cover, bool *has_assert,
+                               bool *all_covered, bool *all_asserts_covered,
+                               bool *any_failed, bool clear)
+{
+   if (mgr == NULL || mgr->checker_verify)
+      return;
+
+   const bool cover_assert = model_psl_get_cover_assert(m);
+   for (unsigned i = 0; i < mgr->islands.count; i++) {
+      rt_island_t *isl = mgr->islands.items[i];
+      for (uint32_t k = 0; k < isl->n_psls; k++) {
+         rt_island_psl_t *psl = &(isl->psls[k]);
+         if (clear) {
+            psl->covered = psl->failed = false;
+            rt_model_psl_set_signal(m, isl->root_scope, psl->label,
+                                    &psl->sig_searched, &psl->sig, false);
+            continue;
+         }
+         switch (psl_kind(psl->src)) {
+         case P_COVER:
+            *has_cover = true;
+            *all_covered &= psl->covered;
+            break;
+         case P_ASSERT:
+            *has_assert = true;
+            *all_asserts_covered &= psl->covered;
+            *any_failed |= psl->failed;
+            if (cover_assert) {
+               *has_cover = true;
+               *all_covered &= psl->covered;
+            }
+            break;
+         default:
+            *any_failed |= psl->failed;
+            break;
+         }
+      }
+   }
+}
+
+static void island_dom_verify_psl_engine(rt_island_t *isl,
+                                         rt_island_domain_t *dom)
+{
+   rt_island_mgr_t *mgr = isl->mgr;
+   const uint32_t did = dom->dom_idx;
+   for (uint32_t k = 0; k < isl->n_psls; k++) {
+      rt_island_psl_t *psl = &(isl->psls[k]);
+      if (psl->dom_idx != did)
+         continue;
+      psl_verify_touch(mgr, psl);
+      uint64_t e_mask = 0;
+      memcpy(&e_mask, isl->state + psl->mask_off, sizeof(uint64_t));
+      bool e_strong = false;
+      if (psl->strong_mask != 0) {
+         uint64_t w = 0;
+         memcpy(&w, isl->state + isl->psl_strong_off + (k >> 6) * 8u,
+                sizeof(uint64_t));
+         e_strong = !!(w & (UINT64_C(1) << (k & 63u)));
+      }
+      psl->verify_e_seen = true;
+      psl->verify_e_mask = e_mask;
+      psl->verify_e_strong = e_strong;
+   }
+}
+
+uint32_t rt_island_verify_psl_cov_count(rt_island_mgr_t *mgr, ident_t sym_name)
+{
+   if (mgr == NULL || mgr->psl_verify_map == NULL || sym_name == NULL)
+      return 0;
+   rt_island_psl_t *psl = hash_get(mgr->psl_verify_map, sym_name);
+   if (psl == NULL || !psl->is_cover || psl->cov_qual_name == NULL)
+      return 0;
+   cover_data_t *cover = get_coverage(mgr->model);
+   if (cover == NULL)
+      return 0;
+   if (psl->cov_counters == NULL)
+      psl->cov_counters = cover_get_counters(cover, psl->cov_qual_name);
+   return psl->cov_counters != NULL ? (uint32_t)psl->cov_counters[psl->cov_tag] : 0;
+}
+
+void rt_island_verify_psl_kernel(rt_model_t *m, rt_island_mgr_t *mgr,
+                                 ident_t sym_name, uint64_t k_mask,
+                                 bool k_strong, uint32_t k_fails,
+                                 uint32_t k_covers, bool k_aborted)
+{
+   (void)m;
+   if (mgr == NULL || mgr->psl_verify_map == NULL || sym_name == NULL)
+      return;
+   rt_island_psl_t *psl = hash_get(mgr->psl_verify_map, sym_name);
+   if (psl == NULL)
+      return;
+   psl_verify_touch(mgr, psl);
+   const uint64_t state_bits = (psl->nstates >= 64)
+      ? ~UINT64_C(0) : ((UINT64_C(1) << psl->nstates) - 1u);
+   psl->verify_k_seen = true;
+   psl->verify_k_mask = k_mask & state_bits;
+   psl->verify_k_strong = k_strong;
+   psl->verify_k_fails = k_fails;
+   psl->verify_k_covers = k_covers;
+   psl->verify_k_aborted = k_aborted;
+}
+
+void rt_island_verify_psl_step_end(rt_island_mgr_t *mgr, bool force_stop)
+{
+   if (mgr == NULL || mgr->psl_verify_active.count == 0)
+      return;
+
+   const bool assert_en = get_vhdl_assert_enable(SEVERITY_ERROR);
+   const bool check_cov = (get_coverage(mgr->model) != NULL);
+
+   for (unsigned i = 0; i < mgr->psl_verify_active.count; i++) {
+      rt_island_psl_t *psl = mgr->psl_verify_active.items[i];
+      const char *name = psl->sym_name ? istr(psl->sym_name) : "<psl>";
+      if (psl->verify_e_seen && psl->verify_k_seen) {
+         if (assert_en) {
+            const bool fail_ok = psl->verify_k_aborted
+               ? (psl->verify_e_fails >= 1)
+               : (psl->verify_e_fails == psl->verify_k_fails);
+            if (!fail_ok)
+               fatal("NVC_CHECKER_VERIFY: VHDL PSL fail count mismatch on %s "
+                     "at %" PRIu64 " fs+%d: engine=%u kernel=%u (aborted=%d)",
+                     name, psl->verify_time, psl->verify_iter,
+                     psl->verify_e_fails, psl->verify_k_fails,
+                     (int)psl->verify_k_aborted);
+         }
+         if (psl->is_cover && check_cov && psl->cov_qual_name != NULL
+             && psl->verify_e_covers != psl->verify_k_covers) {
+            fatal("NVC_CHECKER_VERIFY: VHDL PSL cover hit mismatch on %s "
+                  "at %" PRIu64 " fs+%d: engine=%u kernel=%u",
+                  name, psl->verify_time, psl->verify_iter,
+                  psl->verify_e_covers, psl->verify_k_covers);
+         }
+         if (!(psl->verify_k_aborted && psl->is_never)) {
+            if (psl->verify_e_mask != psl->verify_k_mask
+                || psl->verify_e_strong != psl->verify_k_strong) {
+               fatal("NVC_CHECKER_VERIFY: VHDL PSL state mismatch on %s "
+                     "at %" PRIu64 " fs+%d: engine=(mask=0x%" PRIx64
+                     ", strong=%d) kernel=(mask=0x%" PRIx64 ", strong=%d)",
+                     name, psl->verify_time, psl->verify_iter,
+                     psl->verify_e_mask, (int)psl->verify_e_strong,
+                     psl->verify_k_mask, (int)psl->verify_k_strong);
+            }
+         }
+      }
+      else if (psl->verify_k_seen && !psl->verify_e_seen && !force_stop) {
+         fatal("NVC_CHECKER_VERIFY: VHDL PSL island missed tick on %s "
+               "at %" PRIu64 " fs+%d: kernel=(mask=0x%" PRIx64 ", strong=%d)",
+               name, psl->verify_time, psl->verify_iter,
+               psl->verify_k_mask, (int)psl->verify_k_strong);
+      }
+      else if (psl->verify_e_seen && !psl->verify_k_seen && !force_stop) {
+         fatal("NVC_CHECKER_VERIFY: VHDL PSL island spurious tick on %s "
+               "at %" PRIu64 " fs+%d: engine=(mask=0x%" PRIx64 ", strong=%d)",
+               name, psl->verify_time, psl->verify_iter,
+               psl->verify_e_mask, (int)psl->verify_e_strong);
+      }
+
+      psl->verify_e_seen = false;
+      psl->verify_k_seen = false;
+      psl->verify_in_active = false;
+      psl->verify_k_aborted = false;
+      psl->verify_e_fails = 0;
+      psl->verify_k_fails = 0;
+      psl->verify_e_covers = 0;
+      psl->verify_k_covers = 0;
+   }
+   ATRIM(mgr->psl_verify_active, 0);
 }

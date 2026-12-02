@@ -14897,14 +14897,43 @@ static bool lower_block_is_instance(tree_t blk)
       && (is_design_unit(unit) || tree_kind(unit) == T_COMPONENT);
 }
 
+static bool lower_block_has_unfused_psl_user(tree_t blk, hset_t *fused_procs)
+{
+   const int nstmts = tree_stmts(blk);
+   for (int i = 0; i < nstmts; i++) {
+      tree_t s = tree_stmt(blk, i);
+      switch (tree_kind(s)) {
+      case T_PSL_DIRECT:
+         if (fused_procs == NULL || !hset_contains(fused_procs, s))
+            return true;
+         break;
+      case T_BLOCK:
+         if (!lower_block_is_instance(s)) {
+            if (vhdl_island_can_inline_gen_block(s)) {
+               if (lower_block_has_unfused_psl_user(s, fused_procs))
+                  return true;
+            }
+            else
+               return true;   // Non-inlined child block may reference parent PSL decls
+         }
+         break;
+      default:
+         break;
+      }
+   }
+   return false;
+}
+
 static void lower_scan_unfused_block(tree_t blk, hset_t *fused_procs,
                                      lower_ext_read_ctx_t *rc)
 {
+   const bool scan_psl_decls = lower_block_has_unfused_psl_user(blk, fused_procs);
    const int ndecls = tree_decls(blk);
    for (int i = 0; i < ndecls; i++) {
       tree_t d = tree_decl(blk, i);
       const tree_kind_t dk = tree_kind(d);
-      if (dk == T_PSL_DECL || dk == T_PROC_BODY || dk == T_FUNC_BODY)
+      if ((dk == T_PSL_DECL && scan_psl_decls)
+          || dk == T_PROC_BODY || dk == T_FUNC_BODY)
          lower_ext_read_visit_tree(d, rc);
    }
 
@@ -14917,7 +14946,8 @@ static void lower_scan_unfused_block(tree_t blk, hset_t *fused_procs,
             lower_ext_read_visit_tree(s, rc);
          break;
       case T_PSL_DIRECT:
-         lower_ext_read_visit_tree(s, rc);
+         if (fused_procs == NULL || !hset_contains(fused_procs, s))
+            lower_ext_read_visit_tree(s, rc);
          break;
       case T_BLOCK:
          if (!lower_block_is_instance(s) && !vhdl_island_gen_block_eligible(s)) {
@@ -15098,6 +15128,22 @@ vcode_unit_t lower_vhdl_islands(unit_registry_t *ur, lower_unit_t *lu,
                if (fused_procs == NULL)
                   fused_procs = hset_new(16);
                hset_insert(fused_procs, p->stmt);
+            }
+         }
+      }
+      const char *cv = getenv("NVC_CHECKER_VERIFY");
+      const bool verify_psl = (cv != NULL && *cv != '\0' && atoi(cv) != 0);
+      if (!verify_psl) {
+         for (uint32_t i = 0; i < ictx->n_psls; i++) {
+            const vhdl_ipsl_t *psl = &(ictx->psls[i]);
+            if (!psl->rejected && psl->island_idx >= 0) {
+               if (psl->fused_key != NULL)
+                  unit_registry_mark_fused(ur, psl->fused_key);
+               if (psl->stmt != NULL) {
+                  if (fused_procs == NULL)
+                     fused_procs = hset_new(16);
+                  hset_insert(fused_procs, psl->stmt);
+               }
             }
          }
       }

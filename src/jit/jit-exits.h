@@ -218,6 +218,21 @@ void x_sv_island_bind_sig_a(void *handle, uint32_t idx, uint32_t a_off,
 void x_sv_island_add_domain_a(void *handle, uint32_t dom_idx,
                               struct _ffi_closure *ff_closure,
                               struct _ffi_closure *ff_closure_h);
+void x_sv_island_set_psl(void *handle, uint32_t n_psls, uint32_t hdr_off,
+                         uint32_t hdr_bytes, uint32_t ptr_off,
+                         uint32_t strong_off, uint32_t strong_nwords,
+                         struct _ffi_closure *init_cl);
+void x_sv_island_add_psl(void *handle, uint32_t psl_idx, uint32_t dom_idx,
+                         uint32_t mask_off, uint64_t init_mask,
+                         uint64_t strong_mask, uint32_t nstates,
+                         void *stmt_ptr, void *sym_ident);
+void x_sv_island_set_psl_cov(void *handle, uint32_t psl_idx, void *qual_ident,
+                             uint32_t tag);
+void x_psl_island_fail(void *isl_ptr, uint32_t psl_idx, void *where_obj,
+                       const uint8_t *msg, int32_t msg_len);
+void x_psl_island_cover(void *isl_ptr, uint32_t psl_idx,
+                        const uint8_t *msg, int32_t msg_len);
+void x_psl_island_pass(void *isl_ptr, uint32_t psl_idx);
 void x_sv_island_mark_ext_read(sig_shared_t *ss);
 void x_sv_island_mark_gen_ext_read(void *owner_block, void *decl);
 int64_t x_sv_event_triggered(void *event);
