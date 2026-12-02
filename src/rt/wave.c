@@ -1429,6 +1429,26 @@ static void fst_leave_scope(wave_dumper_t *wd)
    }
 }
 
+static bool is_synth_sva_var(ident_t id)
+{
+   const char *s = istr(id);
+   if (s[0] != '$')
+      return false;
+   if (strncmp(s, "$sampled.", 9) == 0)
+      return true;
+   const char *p = NULL;
+   if (strncmp(s, "$tick", 5) == 0)
+      p = s + 5;
+   else if (strncmp(s, "$disable", 8) == 0)
+      p = s + 8;
+   if (p != NULL && *p >= '0' && *p <= '9') {
+      while (*p >= '0' && *p <= '9')
+         p++;
+      return *p == '\0';
+   }
+   return false;
+}
+
 static void fst_walk_design(wave_dumper_t *wd, tree_t block)
 {
    tree_t h = tree_decl(block, 0);
@@ -1480,6 +1500,8 @@ static void fst_walk_design(wave_dumper_t *wd, tree_t block)
             vlog_node_t v = tree_vlog(d);
             const vlog_kind_t kind = vlog_kind(v);
             if (kind != V_NET_DECL && kind != V_VAR_DECL)
+               continue;
+            else if (is_synth_sva_var(vlog_ident(v)))
                continue;
             else if (wave_should_dump(scope, vlog_ident(v)))
                fst_process_verilog(wd, scope, block, d, v, tb);

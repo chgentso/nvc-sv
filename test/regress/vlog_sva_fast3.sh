@@ -32,3 +32,11 @@ grep -q "FAIL Delay2_A" off.txt
 grep -q "FAIL GenKnown_A" off.txt
 grep -q "FAIL WrapKnown_A" off.txt
 grep -q "DONE" off.txt
+
+# Synthetic SVA helper vars ($sampled.*, $tick*, $disable*) must not leak into
+# wave dumps or cause VCD diffs between ref and islands/svsim.
+nvc --work=woff -r --wave=off.vcd --format=vcd vlog_sva_fast3 >/dev/null 2>&1
+nvc --work=wisl -r --wave=isl.vcd --format=vcd vlog_sva_fast3 >/dev/null 2>&1
+! grep -qE '\$(sampled\.|tick[0-9]|disable[0-9])' off.vcd
+! grep -qE '\$(sampled\.|tick[0-9]|disable[0-9])' isl.vcd
+diff -u off.vcd isl.vcd
