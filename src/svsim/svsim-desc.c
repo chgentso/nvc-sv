@@ -40,6 +40,8 @@ struct _svsim_desc_builder {
    uint32_t    nmems;
    uint32_t    shadow_words;
    uint32_t    nchunks;
+   uint32_t    dead_reports;
+   uint32_t    ndead_reports;
 };
 
 static inline size_t svsim_align8(size_t n)
@@ -211,12 +213,37 @@ void svsim_desc_set_async_edge(svsim_desc_builder_t *b, uint32_t cone,
    b->cones.items[cone].async_edge = edge;
 }
 
+void svsim_desc_set_cone_report_proc(svsim_desc_builder_t *b, uint32_t cone,
+                                     uint32_t proc_id)
+{
+   assert(cone < b->cones.count);
+   assert(b->cones.items[cone].kind == SVSIM_CONE_FF);
+   assert(b->cones.items[cone].nwrites == 0);
+   assert(b->cones.items[cone].flags & SVSIM_CF_REPORT);
+   assert(proc_id != 0);
+   b->cones.items[cone].report_proc_id = proc_id;
+}
+
+void svsim_desc_set_dead_reports(svsim_desc_builder_t *b,
+                                 const uint32_t *proc_ids, uint32_t n)
+{
+   assert(b->ndead_reports == 0);
+   if (n == 0)
+      return;
+   b->dead_reports = b->list.count;
+   b->ndead_reports = n;
+   for (uint32_t i = 0; i < n; i++) {
+      assert(proc_ids[i] != 0);
+      APUSH(b->list, proc_ids[i]);
+   }
+}
+
 void svsim_desc_set_shadow_words(svsim_desc_builder_t *b, uint32_t words)
 {
    b->shadow_words = words;
 }
 
-_Static_assert(sizeof(svsim_desc_header_t) == 64, "svsim_desc_header_t size");
+_Static_assert(sizeof(svsim_desc_header_t) == 72, "svsim_desc_header_t size");
 
 void *svsim_desc_finish(svsim_desc_builder_t *b, size_t *size)
 {
@@ -270,6 +297,8 @@ void *svsim_desc_finish(svsim_desc_builder_t *b, size_t *size)
    h->strtab_bytes = b->strtab.count;
    h->name         = b->name;
    h->ff_words     = ff_words;
+   h->dead_reports = b->dead_reports;
+   h->ndead_reports = b->ndead_reports;
    h->total_bytes  = total;
 
    char *p = blob + s_hdr;
@@ -341,6 +370,12 @@ bool svsim_desc_parse(const void *blob, size_t size, svsim_desc_t *out,
       DESC_FAIL("bad module name");
    else if (h->ff_words > h->block_words)
       DESC_FAIL("ff_words exceeds block_words");
+   else if ((uint64_t)h->dead_reports + h->ndead_reports > h->nlist)
+      DESC_FAIL("dead_reports outside the list table");
+   for (uint32_t i = 0; i < h->ndead_reports; i++) {
+      if (out->list[h->dead_reports + i] == 0)
+         DESC_FAIL("zero dead report proc_id");
+   }
 
    for (uint32_t i = 0; i < h->nnets; i++) {
       const svsim_net_desc_t *n = &(out->nets[i]);
@@ -401,6 +436,11 @@ bool svsim_desc_parse(const void *blob, size_t size, svsim_desc_t *out,
          if (out->list[c->writes + j] >= h->nnets)
             DESC_FAIL("bad cone write");
       }
+
+      if (c->report_proc_id != 0
+          && (c->kind != SVSIM_CONE_FF || c->nwrites != 0
+              || !(c->flags & SVSIM_CF_REPORT)))
+         DESC_FAIL("bad report cone");
 
       if (c->sens != SVSIM_NONE) {
          if (c->kind != SVSIM_CONE_COMB || c->sens >= h->nlist)

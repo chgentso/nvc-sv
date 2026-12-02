@@ -283,12 +283,11 @@ static void body_take_plan(vlog_node_t body, auto_body_t *info,
                            const vlog_island_plan_t *plan)
 {
    info->procs = plan->n_total_procs;
-   info->eligible = plan->n_fused_procs - plan->n_report_procs;
+   info->eligible = plan->n_fused_procs;
    info->initial = plan->proc_eject_counts[IPROC_EJ_INITIAL]
       + plan->proc_eject_counts[IPROC_EJ_FINAL];
    info->sva = plan->proc_eject_counts[IPROC_EJ_SVA_HELPER]
       + plan->proc_eject_counts[IPROC_EJ_SVA_KERNEL];
-   info->quiet += plan->n_report_procs;
 
    // Kernel processes cost boundary traffic when they write nets the
    // engine reads; concurrent assertions and processes that only report

@@ -69,6 +69,7 @@ typedef struct _svsim_model svsim_model_t;
 
 typedef struct {
    hset_t        *owned_stmts;   // Processes and assigns lowered as cones
+   hset_t        *report_stmts;  // Owned R-cone report processes (kernel stays)
    svsim_model_t *model;         // Cones, nets and the descriptor
    void          *desc;          // Module descriptor blob
    size_t         desc_size;
@@ -113,6 +114,13 @@ static inline bool vlog_svsim_owns(const vlog_svsim_ctx_t *ctx, void *stmt)
 {
    return ctx != NULL && ctx->owned_stmts != NULL
       && hset_contains(ctx->owned_stmts, stmt);
+}
+
+static inline bool vlog_svsim_owns_report(const vlog_svsim_ctx_t *ctx,
+                                          void *stmt)
+{
+   return ctx != NULL && ctx->report_stmts != NULL
+      && hset_contains(ctx->report_stmts, stmt);
 }
 
 #endif  // _SVSIM_LOWER_H

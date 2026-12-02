@@ -28,7 +28,7 @@ strip_noise ver.raw ver.txt
 diff -u off.txt ver.txt
 
 NVC_SVSIM_STATS=1 nvc --work=wfast -a "$SV" -e --sv-engine=fast vlog_island_report3 > fast_elab.txt 2>&1
-grep -qE "SVSIM-DESC: WFAST.REP3_DUT#0 .*ejected:syscall=[1-9][0-9]* report=2" fast_elab.txt
+grep -qE "SVSIM-DESC: WFAST.REP3_DUT#0 .*report=2 dead_report=0 .*ejected:syscall=[1-9][0-9]*$" fast_elab.txt
 
 nvc --work=wfast -r vlog_island_report3 > fast.raw 2>&1
 strip_noise fast.raw fast.txt

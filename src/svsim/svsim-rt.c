@@ -256,8 +256,12 @@ typedef struct {
    uint8_t  in_commit;
    uint8_t  armed;      // Inputs changed since the last sample
    uint8_t  pinned;     // Never skipped
+   uint8_t  is_report;  // Clocked R-cone (SVSIM_CF_REPORT with report_proc_id)
    uint32_t group[2];   // Edge groups (clock, async) or SVSIM_NONE
 } svsim_ffstate_t;
+
+_Static_assert(sizeof(svsim_ffstate_t) == 16,
+               "svsim_ffstate_t must stay 16 bytes");
 
 struct _rt_svsim_module {
    svsim_desc_t      desc;
@@ -276,6 +280,7 @@ typedef struct {
    uint32_t           block_off;   // First word of the instance block
    uint32_t           next_off;    // First word in FFW plane A'
    bool               own_ctx;     // Allocated by x_svsim_inst_new
+   bool               claimed;     // Report processes claimed for this instance
    rt_scope_t        *scope;       // Instance scope, or NULL
 } svsim_inst_t;
 
@@ -465,6 +470,16 @@ struct _rt_svsim_mgr {
                                  // several cones (NVC_SVSIM_HOLD)
    uint32_t        cur_ff;       // FF being sampled, or SVSIM_NONE
 
+   // Clocked R-cone report processes
+   bool            report_own;      // Claim and wake R-cone kernel procs
+   bool            checker_verify;  // NVC_CHECKER_VERIFY=1
+   bool            slot_proc_tail;  // Phase 2 of SLOT_PROCESS after report wake
+   uint32_t        n_reports;       // Number of live R-cones
+   uint32_t       *report_proc_id;  // [nff] 1-based engine proc_id (if n_reports > 0)
+   rt_proc_t     **report_proc;     // [nff] claimed rt_proc_t * (if n_reports > 0)
+   u32_list_t      report_hits;     // Cone ids of hit R-cones in current delta
+   uint64_t        n_report_hits;   // Total R-cone hits
+
    // Edge groups
    uint32_t        ngroups;
    svsim_egroup_t *groups;
@@ -533,6 +548,7 @@ static bool svsim_run_guarded(rt_model_t *m, rt_svsim_mgr_t *mgr,
                               bool (*fn)(rt_model_t *, rt_svsim_mgr_t *,
                                          void *),
                               void *arg);
+static void svsim_sync_silent(rt_svsim_mgr_t *mgr, uint32_t g);
 
 static const svsim_kernel_ops_t svsim_kernel_ops = {
    .publish         = svsim_kernel_publish,
@@ -923,6 +939,8 @@ static void svsim_arm_writers(rt_svsim_mgr_t *mgr, uint32_t g)
       svsim_arm(mgr, mgr->ffw[i]);
 }
 
+static void svsim_edge_fwd_off(rt_svsim_mgr_t *mgr);
+
 // Net g is forced or released: every combinational cone that writes it
 // (LATENCY0: only continuous assignments) runs again
 static void svsim_wake_comb_writers(rt_svsim_mgr_t *mgr, uint32_t g,
@@ -930,8 +948,11 @@ static void svsim_wake_comb_writers(rt_svsim_mgr_t *mgr, uint32_t g,
 {
    for (uint32_t i = mgr->cw_lo[g]; i < mgr->cw_lo[g + 1]; i++) {
       const uint32_t w = mgr->cw[i];
-      if (!latency0 || svsim_cone_latency(mgr->disp[w].kind) == 0)
+      if (!latency0 || svsim_cone_latency(mgr->disp[w].kind) == 0) {
+         if (unlikely(mgr->edge_fwd && (mgr->disp[w].flags & SVSIM_CF_COPY)))
+            svsim_edge_fwd_off(mgr);
          bits_set(&(mgr->l0), w);
+      }
    }
 }
 
@@ -2719,14 +2740,180 @@ static bool svsim_settle_l0(rt_svsim_mgr_t *mgr)
    }
 }
 
+static inline bool svsim_call_report(rt_svsim_mgr_t *mgr, uint32_t id,
+                                     bool *hit_out)
+{
+   svsim_disp_t *e = &(mgr->disp[id]);
+   mgr->n_visits++;
+   const int32_t rc = svsim_invoke_disp(e, e->ctx, SVSIM_MODE_SAMPLE);
+   if (likely(rc == SVSIM_OK)) {
+      *hit_out = false;
+      return true;
+   }
+   else if (rc == SVSIM_REPORT_HIT) {
+      *hit_out = true;
+      return true;
+   }
+   else if (rc > 0)
+      fatal_trace("svsim report cone %u returned unexpected code %d", id, rc);
+   mgr->error = true;
+   return false;
+}
+
+static void svsim_sync_report_reads(rt_svsim_mgr_t *mgr, uint32_t id)
+{
+   const svsim_inst_t *inst = &(mgr->insts.items[mgr->cone_inst[id]]);
+   const svsim_desc_t *d = &(inst->mod->desc);
+   const svsim_cone_desc_t *cd = &(d->cones[mgr->cone_local[id]]);
+
+   for (uint32_t r = 0; r < cd->nreads; r++) {
+      const uint32_t g = inst->net_ids[d->list[cd->reads + r]];
+      const svsim_net_t *n = &(mgr->nets[g]);
+      if (n->sig == NULL)
+         continue;
+      const bool driven = n->written
+         || (n->slink_in & (SVSIM_SLINK_IN_UP | SVSIM_SLINK_IN_DN));
+      if (driven && (!(mgr->hot[g].flags & SVSIM_NET_PUB)
+                     || (mgr->hot[g].flags & SVSIM_NET_QUEUED)))
+         svsim_sync_silent(mgr, g);
+   }
+
+   if (cd->edge != SVSIM_NONE) {
+      const uint32_t cg = inst->net_ids[d->edges[cd->edge].net];
+      const svsim_net_t *cn = &(mgr->nets[cg]);
+      const bool driven = cn->written
+         || (cn->slink_in & (SVSIM_SLINK_IN_UP | SVSIM_SLINK_IN_DN));
+      if (driven && cn->sig != NULL
+          && (!(mgr->hot[cg].flags & SVSIM_NET_PUB)
+              || (mgr->hot[cg].flags & SVSIM_NET_QUEUED)))
+         svsim_sync_silent(mgr, cg);
+   }
+}
+
+static void svsim_run_report_hits(rt_model_t *m, rt_svsim_mgr_t *mgr)
+{
+   const uint32_t nhits = mgr->report_hits.count;
+   if (nhits == 0)
+      return;
+
+   rt_proc_t *buf[16];
+   rt_proc_t **procs = nhits <= ARRAY_LEN(buf)
+      ? buf : xmalloc_array(nhits, sizeof(rt_proc_t *));
+   uint32_t nprocs = 0;
+
+   for (uint32_t i = 0; i < nhits; i++) {
+      const uint32_t id = mgr->report_hits.items[i];
+      const uint32_t k = id - mgr->ncomb;
+      rt_proc_t *p = mgr->report_proc[k];
+      if (p == NULL && m != NULL) {
+         p = rt_engine_get_proc(m, mgr->disp[id].ctx->inst,
+                                mgr->report_proc_id[k]);
+         mgr->report_proc[k] = p;
+      }
+      if (p != NULL)
+         procs[nprocs++] = p;
+   }
+   mgr->report_hits.count = 0;
+
+   // Run woken kernel report processes in create_seq order before NBA commit
+   for (uint32_t i = 1; i < nprocs; i++) {
+      rt_proc_t *v = procs[i];
+      uint32_t j = i;
+      for (; j > 0 && procs[j - 1]->create_seq > v->create_seq; j--)
+         procs[j] = procs[j - 1];
+      procs[j] = v;
+   }
+
+   // If kernel processes executed blocking writes to FF/R-cone inputs earlier
+   // in this delta cycle, svsim deferred those ingresses in mgr->defer_in so
+   // svsim's arena still holds the pre-edge values while the kernel signals
+   // already hold the post-write values.  Temporarily mirror the pre-edge
+   // arena values into those kernel signals while the woken report processes
+   // run, then restore them before svsim_flush_defer_in runs.
+   typedef struct {
+      rt_signal_t *sig;
+      size_t       off;
+      size_t       size;
+   } svsim_defer_save_t;
+   svsim_defer_save_t *saved_sigs = NULL;
+   uint32_t nsaved = 0;
+   uint8_t *saved_bytes = NULL;
+   if (unlikely(mgr->defer_in.count > 0)) {
+      saved_sigs = xmalloc_array(mgr->defer_in.count, sizeof(svsim_defer_save_t));
+      size_t total_bytes = 0;
+      for (uint32_t i = 0; i < mgr->defer_in.count; i++) {
+         const uint32_t g = mgr->defer_in.items[i].net;
+         rt_signal_t *sig = mgr->nets[g].sig;
+         if (sig == NULL || (mgr->hot[g].flags & SVSIM_NET_FORCED))
+            continue;
+         bool seen = false;
+         for (uint32_t j = 0; j < nsaved; j++) {
+            if (saved_sigs[j].sig == sig) {
+               seen = true;
+               break;
+            }
+         }
+         if (!seen) {
+            saved_sigs[nsaved++] = (svsim_defer_save_t){
+               .sig  = sig,
+               .off  = total_bytes,
+               .size = sig->shared.size,
+            };
+            total_bytes += sig->shared.size;
+         }
+      }
+      if (total_bytes > 0) {
+         saved_bytes = xmalloc(total_bytes);
+         for (uint32_t j = 0; j < nsaved; j++)
+            memcpy(saved_bytes + saved_sigs[j].off,
+                   saved_sigs[j].sig->shared.data, saved_sigs[j].size);
+      }
+      for (uint32_t i = 0; i < mgr->defer_in.count; i++) {
+         const uint32_t g = mgr->defer_in.items[i].net;
+         if (mgr->nets[g].sig != NULL
+             && !(mgr->hot[g].flags & SVSIM_NET_FORCED))
+            svsim_sync_silent(mgr, g);
+      }
+   }
+
+   for (uint32_t i = 0; i < nprocs; i++)
+      model_svsim_run_proc(m, procs[i]);
+
+   if (unlikely(nsaved > 0)) {
+      for (uint32_t j = 0; j < nsaved; j++)
+         memcpy(saved_sigs[j].sig->shared.data,
+                saved_bytes + saved_sigs[j].off, saved_sigs[j].size);
+      free(saved_bytes);
+   }
+   free(saved_sigs);
+
+   if (procs != buf)
+      free(procs);
+}
+
 static bool svsim_sample_ffs(rt_svsim_mgr_t *mgr)
 {
    u32_list_t *trig = mgr->trig_cur;
    const uint32_t ncomb = mgr->ncomb;
+   const bool verify = mgr->checker_verify;
+   const bool own = mgr->report_own;
    for (unsigned i = 0; i < trig->count; i++) {
       const svsim_egroup_t *eg = &(mgr->groups[trig->items[i]]);
       if (eg->narmed == 0) {
          // No member is armed: the whole group is skipped
+         if (unlikely(verify)) {
+            for (uint32_t j = eg->mem_lo; j < eg->mem_hi; j++) {
+               const uint32_t id = mgr->ffmem[j];
+               const uint32_t k = id - ncomb;
+               svsim_ffstate_t *fs = &(mgr->ff[k]);
+               if (fs->is_report && fs->serial != mgr->serial) {
+                  fs->serial = mgr->serial;
+                  rt_checker_verify_engine_hit(mgr->model,
+                                               mgr->disp[id].ctx->inst,
+                                               mgr->report_proc_id[k], false);
+               }
+            }
+         }
          mgr->n_ff_skips += eg->mem_hi - eg->mem_lo;
          mgr->n_group_skips++;
          continue;
@@ -2737,6 +2924,39 @@ static bool svsim_sample_ffs(rt_svsim_mgr_t *mgr)
          svsim_ffstate_t *fs = &(mgr->ff[k]);
          if (fs->serial == mgr->serial)
             continue;   // Already sampled in this delta (other edge)
+         if (unlikely(fs->is_report)) {
+            if (!own && !verify)
+               continue;   // Kernel process runs on its own sensitivity
+            if (!fs->armed) {
+               mgr->n_ff_skips++;
+               if (unlikely(verify)) {
+                  fs->serial = mgr->serial;
+                  rt_checker_verify_engine_hit(mgr->model,
+                                               mgr->disp[id].ctx->inst,
+                                               mgr->report_proc_id[k], false);
+               }
+               continue;
+            }
+            fs->serial = mgr->serial;
+            svsim_disarm(mgr, k);
+            mgr->n_ff_runs++;
+            bool hit = false;
+            if (!svsim_call_report(mgr, id, &hit))
+               return false;
+            if (hit) {
+               // Keep armed so consecutive clock edges with unchanged inputs
+               // still re-evaluate and fire the report
+               svsim_arm(mgr, k);
+               mgr->n_report_hits++;
+               if (own)
+                  APUSH(mgr->report_hits, id);
+            }
+            if (unlikely(verify))
+               rt_checker_verify_engine_hit(mgr->model,
+                                            mgr->disp[id].ctx->inst,
+                                            mgr->report_proc_id[k], hit);
+            continue;
+         }
          else if (!fs->armed) {
             mgr->n_ff_skips++;
             continue;
@@ -2825,10 +3045,24 @@ static bool svsim_eval_inner(rt_model_t *m, rt_svsim_mgr_t *mgr, void *arg)
    case SVSIM_SLOT_PROCESS:
       {
          assert(mgr->phase == PHASE_PROC);
-         mgr->t0_pending = false;
+         if (!mgr->slot_proc_tail) {
+            mgr->t0_pending = false;
 
-         if (mgr->trig_cur->count > 0 && !svsim_sample_ffs(mgr))
-            return false;
+            if (mgr->trig_cur->count > 0 && !svsim_sample_ffs(mgr))
+               return false;
+
+            if (unlikely(mgr->report_hits.count > 0)) {
+               // Sync unpublished pre-edge read nets now, before defer_in or
+               // combinational settling mutates the arena; rt_svsim_eval runs
+               // the woken kernel processes outside jit_batch_begin, then
+               // re-enters to finish the slot.
+               for (uint32_t i = 0; i < mgr->report_hits.count; i++)
+                  svsim_sync_report_reads(mgr, mgr->report_hits.items[i]);
+               mgr->slot_proc_tail = true;
+               return true;
+            }
+         }
+         mgr->slot_proc_tail = false;
 
          if (unlikely(mgr->defer_in.count > 0))
             svsim_flush_defer_in(mgr);
@@ -2863,7 +3097,19 @@ bool rt_svsim_eval(rt_model_t *m, rt_svsim_mgr_t *mgr, svsim_slot_t slot)
    else if (mgr->error)
       return false;
 
-   return svsim_run_guarded(m, mgr, svsim_eval_inner, &slot);
+   bool ok = svsim_run_guarded(m, mgr, svsim_eval_inner, &slot);
+   if (unlikely(mgr->slot_proc_tail)) {
+      if (ok && mgr->report_hits.count > 0)
+         svsim_run_report_hits(m, mgr);
+      else
+         mgr->report_hits.count = 0;
+      if (!ok) {
+         mgr->slot_proc_tail = false;
+         return false;
+      }
+      ok = svsim_run_guarded(m, mgr, svsim_eval_inner, &slot);
+   }
+   return ok;
 }
 
 void rt_svsim_set_update_loop(rt_svsim_mgr_t *mgr, bool active)
@@ -3835,7 +4081,7 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
               " skipped=%"PRIu64" (%.1f%%) group-skips=%"PRIu64
               " visits=%"PRIu64" runs=%"PRIu64" copies=%"PRIu64
               " quiet=%u%s memrel=%u arm=%s planes=%u ff_words=%u"
-              " slink_dn=%u slink_up=%u watched=%u pub=%u dead=%u hidden=%u\n",
+              " slink_dn=%u slink_up=%u watched=%u pub=%u dead=%u hidden=%u",
               mgr->nff,
               mgr->ngroups, mgr->n_ff_runs, mgr->n_ff_skips,
               total ? 100.0 * mgr->n_ff_skips / total : 0.0,
@@ -3845,6 +4091,10 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
               mgr->arm_on ? "on" : "off", mgr->b_planes ? 4 : 2,
               mgr->ff_words, mgr->nslink_dn, mgr->nslink_up, nwatched,
               npub, mgr->n_dead, nhidden);
+      if (mgr->n_reports > 0)
+         fprintf(stderr, " reports=%u report_hits=%"PRIu64,
+                 mgr->n_reports, mgr->n_report_hits);
+      fputc('\n', stderr);
    }
    const char *senv = getenv("NVC_SVSIM_STATS");
    if (senv != NULL && atoi(senv) > 0 && mgr->finished) {
@@ -3989,6 +4239,9 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
    ACLEAR(mgr->t0ev);
    ACLEAR(mgr->defer_in);
    ACLEAR(mgr->defer_words);
+   ACLEAR(mgr->report_hits);
+   free(mgr->report_proc_id);
+   free(mgr->report_proc);
    free(mgr);
 }
 
@@ -4206,6 +4459,27 @@ void x_svsim_bind(void *ctx, uint32_t local, sig_shared_t *ss,
    inst->sig_offsets[local] = offset;
 }
 
+static void svsim_claim_reports(rt_svsim_mgr_t *mgr, svsim_inst_t *inst)
+{
+   if (inst->claimed || mgr->model == NULL || inst->ctx->inst == NULL)
+      return;
+   inst->claimed = true;
+
+   if (!model_svsim_can_own_reports(mgr->model))
+      return;
+
+   const svsim_desc_t *d = &(inst->mod->desc);
+   const svsim_desc_header_t *h = d->hdr;
+   for (uint32_t i = 0; i < h->ncones; i++) {
+      if (d->cones[i].report_proc_id != 0)
+         rt_engine_claim_proc(mgr->model, inst->ctx->inst,
+                              d->cones[i].report_proc_id);
+   }
+   for (uint32_t i = 0; i < h->ndead_reports; i++)
+      rt_engine_claim_proc(mgr->model, inst->ctx->inst,
+                           d->list[h->dead_reports + i]);
+}
+
 void x_svsim_chunk(void *ctx, uint32_t chunk, ffi_closure_t *closure)
 {
    svsim_inst_ctx_t *c = ctx;
@@ -4214,6 +4488,7 @@ void x_svsim_chunk(void *ctx, uint32_t chunk, ffi_closure_t *closure)
    rt_svsim_module_t *mod = inst->mod;
 
    c->inst = closure->args[0].pointer;
+   svsim_claim_reports(mgr, inst);
 
    // The function is shared by all instances of the module
    if (mod->chunk_fn[chunk] == NULL) {
@@ -5122,6 +5397,19 @@ static void svsim_build_arming(rt_svsim_mgr_t *mgr, const svsim_cref_t *cref)
       stamp[g] = SVSIM_NONE;
    uint32_t *ffr_lo = xcalloc_array(nnets + 1, sizeof(uint32_t));
    u32_list_t pairs = AINIT;   // (net, ff) pairs
+   uint32_t nrep = 0;
+   for (uint32_t c = ncomb; c < mgr->ncones; c++) {
+      const svsim_inst_t *inst = &(mgr->insts.items[cref[c].inst]);
+      const svsim_cone_desc_t *cd = &(inst->mod->desc.cones[cref[c].local]);
+      if (cd->report_proc_id != 0)
+         nrep++;
+   }
+   mgr->n_reports = nrep;
+   if (nrep > 0) {
+      mgr->report_proc_id = xcalloc_array(MAX(nff, 1u), sizeof(uint32_t));
+      mgr->report_proc = xcalloc_array(MAX(nff, 1u), sizeof(rt_proc_t *));
+   }
+
    for (uint32_t c = ncomb; c < mgr->ncones; c++) {
       const uint32_t k = c - ncomb;
       const svsim_inst_t *inst = &(mgr->insts.items[cref[c].inst]);
@@ -5130,6 +5418,10 @@ static void svsim_build_arming(rt_svsim_mgr_t *mgr, const svsim_cref_t *cref)
       svsim_ffstate_t *fs = &(mgr->ff[k]);
 
       fs->pinned = !mgr->arm_on || !!(cd->flags & SVSIM_CF_NO_SKIP);
+      if (cd->report_proc_id != 0) {
+         fs->is_report = 1;
+         mgr->report_proc_id[k] = cd->report_proc_id;
+      }
       for (uint32_t w = 0; w < cd->nwrites; w++) {
          const uint32_t g = inst->net_ids[d->list[cd->writes + w]];
          mgr->ffw[fill[g]++] = k;
@@ -6669,6 +6961,38 @@ static void svsim_watch_input(rt_model_t *m, rt_svsim_mgr_t *mgr, uint32_t g)
 static void svsim_attach_kernel(rt_svsim_mgr_t *mgr)
 {
    rt_model_t *m = mgr->model;
+   mgr->checker_verify = (m != NULL && rt_checker_verify_enabled(m));
+   mgr->report_own = model_svsim_can_own_reports(m);
+
+   if (mgr->n_reports > 0) {
+      if (!mgr->report_own) {
+         // Report kernel processes stayed active (e.g. NVC_CHECKER_VERIFY=1,
+         // VPI --load, debugger): ensure every net they read is published.
+         for (uint32_t id = mgr->ncomb; id < mgr->ncones; id++) {
+            if (!mgr->ff[id - mgr->ncomb].is_report)
+               continue;
+            const svsim_inst_t *inst = &(mgr->insts.items[mgr->cone_inst[id]]);
+            const svsim_desc_t *d = &(inst->mod->desc);
+            const svsim_cone_desc_t *cd = &(d->cones[mgr->cone_local[id]]);
+            for (uint32_t r = 0; r < cd->nreads; r++) {
+               const uint32_t g = inst->net_ids[d->list[cd->reads + r]];
+               if (mgr->nets[g].sig != NULL)
+                  mgr->nets[g].sig->shared.flags |= SIG_F_EXT_READ;
+            }
+         }
+      }
+      else if (m != NULL) {
+         for (uint32_t id = mgr->ncomb; id < mgr->ncones; id++) {
+            const uint32_t k = id - mgr->ncomb;
+            if (!mgr->ff[k].is_report)
+               continue;
+            const svsim_inst_t *inst = &(mgr->insts.items[mgr->cone_inst[id]]);
+            mgr->report_proc[k] = rt_engine_get_proc(m, inst->ctx->inst,
+                                                     mgr->report_proc_id[k]);
+         }
+      }
+   }
+
    for (uint32_t g = 0; g < mgr->nnets; g++) {
       svsim_net_t *n = &(mgr->nets[g]);
       if (mgr->hot[g].flags & SVSIM_NET_SLINK)
@@ -7647,6 +7971,8 @@ void rt_svsim_reset(rt_model_t *m, rt_svsim_mgr_t *mgr)
    mgr->t0_published = false;
    mgr->defer_in.count = 0;
    mgr->defer_words.count = 0;
+   mgr->report_hits.count = 0;
+   mgr->slot_proc_tail = false;
    mgr->in_defer_flush = false;
    mgr->in_update_loop = false;
    mgr->phase = PHASE_AFTER;

@@ -6125,6 +6125,9 @@ static void model_cycle_body(rt_model_t *m)
 
       run_callbacks(m, END_TIME_STEP);
 
+      if (unlikely(m->checker_verify))
+         rt_checker_verify_step_end(m);
+
       m->can_create_delta = true;
       sync_quiet(m);
    }
@@ -11583,6 +11586,32 @@ void model_svsim_init_event(rt_model_t *m, rt_signal_t *s, uint32_t offset,
       const init_event_t ev = { s, offset, count };
       APUSH(m->init_events, ev);
    }
+}
+
+bool model_svsim_can_own_reports(rt_model_t *m)
+{
+   if (m == NULL
+       || opt_get_int(OPT_RTL_ISLANDS) == RTL_ISLANDS_OFF
+       || !opt_get_int(OPT_ISLAND_FAST)
+       || m->checker_verify
+       || m->cover != NULL
+       || opt_get_int(OPT_DEBUG_STMTS))
+      return false;
+
+   const char *why = NULL;
+   if (access_is_full(&why) && why != NULL
+       && (strcmp(why, "--load") == 0 || strcmp(why, "--debug-stmts") == 0
+           || strcmp(why, "--do") == 0 || strcmp(why, "-i") == 0))
+      return false;
+
+   return true;
+}
+
+void model_svsim_run_proc(rt_model_t *m, rt_proc_t *proc)
+{
+   if (m == NULL || proc == NULL)
+      return;
+   run_process(m, proc);
 }
 
 void model_svsim_t0_event(rt_model_t *m, rt_signal_t *s, uint32_t offset,

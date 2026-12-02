@@ -97,6 +97,8 @@ void model_svsim_init_event(rt_model_t *m, rt_signal_t *s, uint32_t offset,
                             int32_t count);
 void model_svsim_t0_event(rt_model_t *m, rt_signal_t *s, uint32_t offset,
                           uint32_t count);
+bool model_svsim_can_own_reports(rt_model_t *m);
+void model_svsim_run_proc(rt_model_t *m, rt_proc_t *proc);
 void watch_set_inline_svsim(rt_watch_t *w, bool enable);
 
 // Manager and registration (svsim-rt.c)

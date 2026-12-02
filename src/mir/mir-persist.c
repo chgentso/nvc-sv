@@ -40,6 +40,7 @@
 #include "thread.h"
 #include "tree.h"
 #include "vhdl/vhdl-lower.h"
+#include "vlog/vlog-island-lower.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-phase.h"
 #include "vlog/vlog-util.h"
@@ -1404,12 +1405,51 @@ static void topo_visit(topo_state_t *ts, unsigned idx)
    ts->order[ts->nout++] = idx;
 }
 
+static struct {
+   mir_context_t *mc;
+   A(ident_t)     names;
+} active_eng_collect;
+
+static void collect_engine_proc_cb(const void *key, void *value)
+{
+   (void)key;
+   if (pointer_tag(value) != UNIT_DEFERRED)
+      return;
+
+   deferred_unit_t *du = untag_pointer(value, deferred_unit_t);
+   if (du->kind != MIR_UNIT_PROCESS || du->parent == NULL || du->object == NULL)
+      return;
+
+   vlog_node_t v = vlog_from_object(du->object);
+   if (v == NULL || vlog_kind(v) != V_ALWAYS)
+      return;
+
+   if (vlog_island_engine_proc_id(active_eng_collect.mc, du->parent, v,
+                                  NULL) != 0)
+      APUSH(active_eng_collect.names, du->name);
+}
+
 bool mir_persist_write_file(const char *path, tree_t top, mir_context_t *mc,
                             const mir_persist_fp_t *fp,
                             const uint8_t fp_digest[32])
 {
    if (path == NULL || mc == NULL || fp == NULL || fp_digest == NULL)
       return false;
+
+   if (error_count() > 0)
+      return false;
+
+   // Engine-owned report/checker processes consult the transient in-memory
+   // mod_engine_procs table during lowering to emit their __sv_engine_owned
+   // check.  Materialise them before serialising so persisted MIR keeps the
+   // check when loaded in a later -r process.
+   active_eng_collect.mc = mc;
+   memset(&active_eng_collect.names, '\0', sizeof(active_eng_collect.names));
+   chash_iter(mc->map, collect_engine_proc_cb);
+   active_eng_collect.mc = NULL;
+   for (unsigned i = 0; i < active_eng_collect.names.count; i++)
+      (void)mir_get_unit(mc, active_eng_collect.names.items[i]);
+   ACLEAR(active_eng_collect.names);
 
    if (error_count() > 0)
       return false;

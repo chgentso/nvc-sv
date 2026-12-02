@@ -44074,7 +44074,8 @@ void vlog_lower_instance_emit(vlog_inst_lower_t *st)
                break;
             if (island_ctx != NULL && hset_contains(island_ctx->fused_stmts, s))
                break;
-            if (vlog_svsim_owns(svsim_ctx, s))
+            if (vlog_svsim_owns(svsim_ctx, s)
+                || vlog_svsim_owns_report(svsim_ctx, s))
                break;
             if (is_gen_body && islands_enabled
                 && (vlog_kind(s) == V_ASSIGN || vlog_kind(s) == V_ALWAYS)
@@ -45884,6 +45885,21 @@ void vlog_lower_svsim_chunk(mir_context_t *mc, vlog_node_t body, ident_t qual,
       }
 
       const island_proc_t *ip0 = &(isl->procs[ch->procs[ch->cone_first[i]]]);
+      if (ip0->kind == IPROC_REPORT) {
+         assert(ch->cone_first[i + 1] == ch->cone_first[i] + 1);
+         g.in_island_comb = false;
+         g.in_island_ff = true;
+         g.island_state_stride = 0;
+         mir_value_t hit = vlog_lower_dry_report_proc(&g, ip0);
+         g.in_island_ff = false;
+         g.in_island_comb = true;
+         mir_value_t res = mir_build_select(
+            mu, t_offset, hit,
+            mir_const(mu, t_offset, SVSIM_REPORT_HIT),
+            mir_const(mu, t_offset, SVSIM_OK));
+         mir_build_return(mu, res);
+         continue;
+      }
       if (ip0->kind == IPROC_FF) {
          assert(ch->cone_first[i + 1] == ch->cone_first[i] + 1);
          mir_block_t commit_bb = mir_add_block(mu);
