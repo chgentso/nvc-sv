@@ -1,0 +1,2 @@
+20ns+1: not_rd_when_wr
+20ns+1: not_wr_when_rd

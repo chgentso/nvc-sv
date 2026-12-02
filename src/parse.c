@@ -14514,8 +14514,6 @@ static tree_t p_psl_clock_declaration(void)
 
    consume(tIS);
 
-   scan_as_vhdl();
-
    psl_node_t p = p_psl_clock_expression();
 
    tree_t t = tree_new(T_PSL_DECL);
@@ -14523,6 +14521,8 @@ static tree_t p_psl_clock_declaration(void)
    tree_set_ident(t, well_known(W_DEFAULT_CLOCK));
 
    consume(tSEMI);
+
+   scan_as_vhdl();
 
    psl_set_loc(p, CURRENT_LOC);
    tree_set_loc(t, CURRENT_LOC);
