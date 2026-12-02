@@ -1845,26 +1845,6 @@ static void vpi_named_block_decls(c_abstractScope *s)
    }
 }
 
-static bool vpi_is_synth_sva_var(ident_t id)
-{
-   const char *s = istr(id);
-   if (s[0] != '$')
-      return false;
-   if (strncmp(s, "$sampled.", 9) == 0)
-      return true;
-   const char *p = NULL;
-   if (strncmp(s, "$tick", 5) == 0)
-      p = s + 5;
-   else if (strncmp(s, "$disable", 8) == 0)
-      p = s + 8;
-   if (p != NULL && isdigit((unsigned char)*p)) {
-      while (isdigit((unsigned char)*p))
-         p++;
-      return *p == '\0';
-   }
-   return false;
-}
-
 static void vpi_lazy_decls(c_vpiObject *obj)
 {
    c_abstractScope *s = is_abstractScope(obj);
@@ -1890,8 +1870,6 @@ static void vpi_lazy_decls(c_vpiObject *obj)
          else if ((vlog_flags(v) & VLOG_F_STATIC)
                   && strstr(istr(vlog_ident(v)), "$static") != NULL)
             break;    // Static variable of a block or subroutine
-         else if (vpi_is_synth_sva_var(vlog_ident(v)))
-            break;    // Compiler-synthesized SVA helper variable
          build_decl(v, s);
          break;
       case V_LOCALPARAM:
