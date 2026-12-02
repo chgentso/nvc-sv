@@ -144,6 +144,9 @@ typedef struct _rt_island_ccone {
    void               *eval_func;
    jit_fast_entry_fn_t eval_fn;
    jit_handle_t        hist_init_handle;
+   jit_handle_t        dis_eval_handle;
+   void               *dis_eval_func;
+   jit_fast_entry_fn_t dis_eval_fn;
    uint8_t            *hist_state;
    uint32_t            hist_bytes;
    int32_t             dis_sig_idx;       // 1-bit disable_in_engine sig or -1
@@ -322,6 +325,7 @@ typedef struct _rt_island_sig {
    uint8_t                 elem_size;
    uint8_t                 mem_released;   // Kernel copy released (MEM1)
    bool                    in_defer_in;    // In defer_in_q (SV blocking deposit)
+   bool                    is_ccone_dis;   // Read by a disable_in_engine C-cone
    uint64_t                last_out_a;
    uint64_t                last_out_b;
    rt_watch_t             *ext_write_watch;
@@ -490,7 +494,9 @@ typedef struct _rt_island {
    rt_island_ccone_t     *ccones;
    uint32_t               n_ccones;
    bool                   in_dirty_shadow_in_q;
+   bool                   in_dis_check_q;
    bool                   has_ccone_dis;          // Any disable_in_engine C-cone
+   bool                   has_ccone_dis_expr;     // Any multi-sig/bit dis_eval
    bool                   has_ccone_dis_internal; // Written by comb/FF inside isl
    bool                   has_ext_sampled;        // Any parent-scope $sampled.*
 } rt_island_t;
@@ -719,6 +725,8 @@ void rt_island_add_ccone(void *handle, uint32_t cc_idx, uint32_t proc_id,
                          int32_t dis_sig_idx);
 void rt_island_set_ccone_disable_flag(void *handle, uint32_t cc_idx,
                                       sig_shared_t *flag_ss, int32_t flag_off);
+void rt_island_set_ccone_dis_eval(void *handle, uint32_t cc_idx,
+                                  jit_handle_t dis_eval_handle);
 void rt_island_add_ccone_dis_sig(void *handle, uint32_t cc_idx,
                                  uint32_t sig_idx);
 void rt_island_finish(void *handle);

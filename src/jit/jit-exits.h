@@ -205,6 +205,8 @@ void x_sv_island_add_ccone(void *handle, uint32_t cc_idx, uint32_t proc_id,
 void x_sv_island_set_ccone_disable_flag(void *handle, uint32_t cc_idx,
                                         sig_shared_t *flag_ss,
                                         int32_t flag_off);
+void x_sv_island_set_ccone_dis_eval(void *handle, uint32_t cc_idx,
+                                    struct _ffi_closure *dis_eval_cl);
 void x_sv_island_add_ccone_dis_sig(void *handle, uint32_t cc_idx,
                                    uint32_t sig_idx);
 void x_sv_island_finish(void *handle);

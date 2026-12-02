@@ -335,6 +335,7 @@ typedef struct {
    vlog_node_t         target_decl;  // $sampled.x / $tickN / $disableN
    vlog_node_t         source_decl;  // x / clk / NULL
    bool                replaceable;  // True iff safe to claim & disable in engine
+   bool                dead_orphan;  // True iff zero live consumers in module
 } island_ccone_helper_t;
 
 typedef struct _vlog_island {

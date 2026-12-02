@@ -1389,14 +1389,11 @@ static bool m2_ccone_eligible(const vlog_island_t *isl,
       bool dis_eng = false;
       int32_t dis_sig = -1;
       if (cc->disable_in_engine) {
-         if (cc->ndisable_decls == 0)
-            dis_eng = true;
-         else if (cc->ndisable_decls == 1) {
+         dis_eng = true;
+         if (cc->ndisable_decls == 1) {
             const int32_t ds = cc->disable_sigs[0];
-            if (isl->sigs[ds].width == 1 && isl->sigs[ds].nelems == 1) {
-               dis_eng = true;
+            if (isl->sigs[ds].width == 1 && isl->sigs[ds].nelems == 1)
                dis_sig = ds;
-            }
          }
       }
 
@@ -1794,7 +1791,12 @@ vlog_island_lower_prepare_internal(vlog_node_t body, bool is_mixed,
    const bool allow_upref = (custom_plan != NULL);
    vlog_island_plan_t *plan = custom_plan != NULL
       ? custom_plan : vlog_island_analyze(body, is_mixed);
-   if (plan == NULL || plan->nislands == 0) {
+   bool has_orphan_helper = false;
+   if (plan != NULL) {
+      for (uint32_t i = 0; i < plan->nccone_helpers && !has_orphan_helper; i++)
+         has_orphan_helper = plan->ccone_helpers[i].dead_orphan;
+   }
+   if (plan == NULL || (plan->nislands == 0 && !has_orphan_helper)) {
       vlog_island_plan_free(plan);
       return NULL;
    }
@@ -1802,7 +1804,8 @@ vlog_island_lower_prepare_internal(vlog_node_t body, bool is_mixed,
    vlog_island_lower_ctx_t *ctx = xcalloc(sizeof(vlog_island_lower_ctx_t));
    ctx->refs = 1;
    ctx->plan = plan;
-   ctx->islands = xcalloc_array(plan->nislands, sizeof(vlog_island_m2_t));
+   ctx->islands = plan->nislands > 0
+      ? xcalloc_array(plan->nislands, sizeof(vlog_island_m2_t)) : NULL;
    ctx->fused_stmts = hset_new(64);
    ctx->owned_ccone_stmts = hset_new(16);
    ctx->owned_helper_stmts = hset_new(16);
@@ -2294,6 +2297,20 @@ vlog_island_lower_prepare_internal(vlog_node_t body, bool is_mixed,
                         mc, unit_base, "cchist", tb_get(hkey),
                         &mc5->emit_hist_init);
                }
+               if (mc5->disable_in_engine && cc->has_disable
+                   && cc->ndisable_decls > 0 && mc5->dis_sig_idx < 0) {
+                  LOCAL_TEXT_BUF dkey = tb_new();
+                  tb_printf(dkey, "ccdis:%u:%u|%s", ii, c, tb_get(spec_tb));
+                  mc5->dis_eval_shared = true;
+                  if (defer_shared) {
+                     mc5->dis_eval_key = xstrdup(tb_get(dkey));
+                     ctx->needs_shared_resolve = true;
+                  }
+                  else
+                     mc5->dis_eval_sym = m2_register_shared_sym(
+                        mc, unit_base, "ccdis", tb_get(dkey),
+                        &mc5->emit_dis_eval);
+               }
             }
             else {
                mc5->eval_shared = false;
@@ -2305,6 +2322,13 @@ vlog_island_lower_prepare_internal(vlog_node_t body, bool is_mixed,
                   mc5->emit_hist_init = true;
                   mc5->hist_init_sym = ident_sprintf("%s.$island_cchist%u_%u",
                                                      istr(qual), ii, c);
+               }
+               if (mc5->disable_in_engine && cc->has_disable
+                   && cc->ndisable_decls > 0 && mc5->dis_sig_idx < 0) {
+                  mc5->dis_eval_shared = false;
+                  mc5->emit_dis_eval = true;
+                  mc5->dis_eval_sym = ident_sprintf("%s.$island_ccdis%u_%u",
+                                                    istr(qual), ii, c);
                }
             }
          }
@@ -2405,7 +2429,7 @@ vlog_island_lower_prepare_internal(vlog_node_t body, bool is_mixed,
       }
    }
 
-   if (plan->nccone_helpers > 0 && any_claimed_ccone) {
+   if (plan->nccone_helpers > 0 && (any_claimed_ccone || has_orphan_helper)) {
       hset_t *claimed_sampled = hset_new(32);
       hset_t *claimed_ticks = hset_new(16);
       hset_t *claimed_dis = hset_new(16);
@@ -2451,20 +2475,24 @@ vlog_island_lower_prepare_internal(vlog_node_t body, bool is_mixed,
          if (!h->replaceable || h->proc_id == 0)
             continue;
          bool safe = false;
-         switch (h->kind) {
-         case CCONE_HELPER_POSTPONED_SAMPLE:
-            safe = h->target_decl != NULL
-               && hset_contains(claimed_sampled, h->target_decl)
-               && !hset_contains(unclaimed_sampled, h->target_decl);
-            break;
-         case CCONE_HELPER_TICK_SYNC:
-            safe = hset_contains(claimed_ticks, h->stmt)
-               && !hset_contains(unclaimed_ticks, h->stmt);
-            break;
-         case CCONE_HELPER_DISABLE_WATCH:
-            safe = hset_contains(claimed_dis, h->stmt)
-               && !hset_contains(unclaimed_dis, h->stmt);
-            break;
+         if (h->dead_orphan)
+            safe = true;
+         else {
+            switch (h->kind) {
+            case CCONE_HELPER_POSTPONED_SAMPLE:
+               safe = h->target_decl != NULL
+                  && hset_contains(claimed_sampled, h->target_decl)
+                  && !hset_contains(unclaimed_sampled, h->target_decl);
+               break;
+            case CCONE_HELPER_TICK_SYNC:
+               safe = hset_contains(claimed_ticks, h->stmt)
+                  && !hset_contains(unclaimed_ticks, h->stmt);
+               break;
+            case CCONE_HELPER_DISABLE_WATCH:
+               safe = hset_contains(claimed_dis, h->stmt)
+                  && !hset_contains(unclaimed_dis, h->stmt);
+               break;
+            }
          }
          if (safe) {
             APUSH(hids, h->proc_id);
@@ -2569,6 +2597,13 @@ void vlog_island_lower_resolve_shared(vlog_island_lower_ctx_t *ctx,
                                                         &mc5->emit_hist_init);
             free(mc5->hist_init_key);
             mc5->hist_init_key = NULL;
+         }
+         if (mc5->dis_eval_key != NULL) {
+            mc5->dis_eval_sym = m2_register_shared_sym(mc, unit_base, "ccdis",
+                                                       mc5->dis_eval_key,
+                                                       &mc5->emit_dis_eval);
+            free(mc5->dis_eval_key);
+            mc5->dis_eval_key = NULL;
          }
       }
       if (m2->spec) {
@@ -3021,6 +3056,7 @@ void vlog_island_lower_emit_init(vlog_island_lower_ctx_t *ctx,
 
          ident_t add_cc_fn = ident_new("__sv_island_add_ccone");
          ident_t set_df_fn = ident_new("__sv_island_set_ccone_disable_flag");
+         ident_t set_de_fn = ident_new("__sv_island_set_ccone_dis_eval");
          ident_t add_ds_fn = ident_new("__sv_island_add_ccone_dis_sig");
          uint32_t rt_cc_idx = 0;
          for (uint32_t c = 0; c < isl->nccones; c++) {
@@ -3083,6 +3119,20 @@ void vlog_island_lower_emit_init(vlog_island_lower_ctx_t *ctx,
                   inst_mu, set_df_fn, t_offset, MIR_NULL_STAMP,
                   df_args, ARRAY_LEN(df_args));
                mir_build_consume(inst_mu, df_res);
+            }
+
+            if (mc5->disable_in_engine && mc5->dis_eval_sym != NULL) {
+               mir_value_t de_cl = mir_build_closure(inst_mu, mc5->dis_eval_sym,
+                                                     t_offset, cl_args, 1);
+               mir_value_t de_args[] = {
+                  handle,
+                  mir_const(inst_mu, t_offset, rt_cc_idx),
+                  de_cl,
+               };
+               mir_value_t de_res = mir_build_fcall(
+                  inst_mu, set_de_fn, t_offset, MIR_NULL_STAMP,
+                  de_args, ARRAY_LEN(de_args));
+               mir_build_consume(inst_mu, de_res);
             }
 
             for (uint32_t k = 0; k < cc->ndisable_decls; k++) {
@@ -3305,6 +3355,10 @@ void vlog_island_lower_emit_funcs(vlog_island_lower_ctx_t *ctx,
             mir_put_unit(mc, vlog_lower_island_ccone_hist_init_unit(
                             mc, body, qual, mc5->hist_init_sym, &cfg,
                             mc5->hist_init_shared));
+         if (mc5->emit_dis_eval && mc5->dis_eval_sym != NULL)
+            mir_put_unit(mc, vlog_lower_island_ccone_disable_unit(
+                            mc, body, qual, mc5->dis_eval_sym, &cfg,
+                            mc5->dis_eval_shared));
       }
    }
 }
@@ -3399,6 +3453,7 @@ static void vlog_island_ctx_release(vlog_island_lower_ctx_t *ctx)
             free(m2->ccones[c].hist_b_off);
             free(m2->ccones[c].eval_key);
             free(m2->ccones[c].hist_init_key);
+            free(m2->ccones[c].dis_eval_key);
          }
          free(m2->ccones);
       }

@@ -43643,13 +43643,16 @@ static bool vlog_body_has_sva_procs(vlog_node_t body)
 }
 
 static void vlog_register_plan_ccones(mir_context_t *mc, ident_t qual,
-                                      const vlog_island_plan_t *plan)
+                                      const vlog_island_plan_t *plan,
+                                      const vlog_island_lower_ctx_t *ictx)
 {
-   if (plan == NULL || plan->nccones == 0)
+   if (plan == NULL || (plan->nccones == 0 && plan->nccone_helpers == 0))
       return;
 
    for (uint32_t i = 0; i < plan->nccones; i++) {
       const island_ccone_t *cc = &(plan->ccones[i]);
+      if (ictx != NULL && !hset_contains(ictx->owned_ccone_stmts, cc->stmt))
+         continue;
       vlog_node_t reg = cc->orig_stmt != NULL ? cc->orig_stmt : cc->stmt;
       vlog_island_register_engine_proc(mc, qual, reg, cc->proc_id);
    }
@@ -43657,6 +43660,8 @@ static void vlog_register_plan_ccones(mir_context_t *mc, ident_t qual,
    for (uint32_t i = 0; i < plan->nccone_helpers; i++) {
       const island_ccone_helper_t *h = &(plan->ccone_helpers[i]);
       if (!h->replaceable || h->proc_id == 0)
+         continue;
+      if (ictx != NULL && !hset_contains(ictx->owned_helper_stmts, h->stmt))
          continue;
       vlog_node_t reg = h->orig_stmt != NULL ? h->orig_stmt : h->stmt;
       vlog_island_register_engine_proc(mc, qual, reg, h->proc_id);
@@ -44177,10 +44182,11 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
             : vlog_island_lower_prepare(body, is_mixed, mu, cover_counts);
 
       if (st->island_ctx != NULL && st->island_ctx->plan != NULL)
-         vlog_register_plan_ccones(mc, qual, st->island_ctx->plan);
+         vlog_register_plan_ccones(mc, qual, st->island_ctx->plan,
+                                   st->island_ctx);
       else if (st->svsim_ctx != NULL && vlog_body_has_sva_procs(body)) {
          vlog_island_plan_t *cplan = vlog_island_analyze_flat(body, is_mixed);
-         vlog_register_plan_ccones(mc, qual, cplan);
+         vlog_register_plan_ccones(mc, qual, cplan, NULL);
          vlog_island_plan_free(cplan);
       }
    }
@@ -44192,7 +44198,7 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
       const int nbody_stmts = vlog_stmts(body);
       for (int i = 0; i < nbody_stmts && !parent_owns; i++) {
          vlog_node_t s = vlog_stmt(body, i);
-         if (vlog_kind(s) == V_ALWAYS
+         if (vlog_kind(s) == V_ALWAYS && vlog_assertion_clock(s) != NULL
              && vlog_island_engine_proc_id(mc, qual, s, NULL) != 0)
             parent_owns = true;
       }
@@ -44200,7 +44206,8 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
          st->island_ctx = vlog_island_lower_prepare_gen_ccones(
             body, mu, cover_counts, defer_shared);
          if (st->island_ctx != NULL && st->island_ctx->plan != NULL)
-            vlog_register_plan_ccones(mc, qual, st->island_ctx->plan);
+            vlog_register_plan_ccones(mc, qual, st->island_ctx->plan,
+                                      st->island_ctx);
       }
    }
 

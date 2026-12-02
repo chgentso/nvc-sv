@@ -5348,6 +5348,14 @@ static void sv_island_set_ccone_disable_flag(jit_func_t *func,
    args[0].integer = 0;
 }
 
+static void sv_island_set_ccone_dis_eval(jit_func_t *func, jit_anchor_t *caller,
+                                         jit_scalar_t *args, tlab_t *tlab)
+{
+   x_sv_island_set_ccone_dis_eval(args[0].pointer, (uint32_t)args[1].integer,
+                                  args[2].pointer);
+   args[0].integer = 0;
+}
+
 static void sv_island_add_ccone_dis_sig(jit_func_t *func, jit_anchor_t *caller,
                                         jit_scalar_t *args, tlab_t *tlab)
 {
@@ -7241,7 +7249,7 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       island_add_dom_rep_r_i = NULL,
       island_set_ccones_i = NULL, island_add_shcopy_i = NULL,
       island_add_ccone_i = NULL, island_ccone_dflag_i = NULL,
-      island_ccone_dsig_i = NULL,
+      island_ccone_deval_i = NULL, island_ccone_dsig_i = NULL,
       island_finish_i = NULL, island_ext_read_i = NULL,
       island_gen_ext_read_i = NULL,
       island_set_sparse_i = NULL, island_sparse_write_i = NULL,
@@ -7275,6 +7283,7 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
          island_add_shcopy_i  = ident_new("__sv_island_add_shadow_copy");
          island_add_ccone_i   = ident_new("__sv_island_add_ccone");
          island_ccone_dflag_i = ident_new("__sv_island_set_ccone_disable_flag");
+         island_ccone_deval_i = ident_new("__sv_island_set_ccone_dis_eval");
          island_ccone_dsig_i  = ident_new("__sv_island_add_ccone_dis_sig");
          island_finish_i    = ident_new("__sv_island_finish");
          island_ext_read_i  = ident_new("__sv_island_mark_ext_read");
@@ -7396,6 +7405,8 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       return sv_island_add_ccone;
    else if (name == island_ccone_dflag_i)
       return sv_island_set_ccone_disable_flag;
+   else if (name == island_ccone_deval_i)
+      return sv_island_set_ccone_dis_eval;
    else if (name == island_ccone_dsig_i)
       return sv_island_add_ccone_dis_sig;
    else if (name == island_finish_i)

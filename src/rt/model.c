@@ -12459,6 +12459,14 @@ void x_sv_island_set_ccone_disable_flag(void *handle, uint32_t cc_idx,
    rt_island_set_ccone_disable_flag(handle, cc_idx, flag_ss, flag_off);
 }
 
+void x_sv_island_set_ccone_dis_eval(void *handle, uint32_t cc_idx,
+                                    struct _ffi_closure *dis_eval_cl)
+{
+   ffi_closure_t *dc = (ffi_closure_t *)dis_eval_cl;
+   rt_island_set_ccone_dis_eval(handle, cc_idx,
+                                dc != NULL ? dc->handle : JIT_HANDLE_INVALID);
+}
+
 void x_sv_island_add_ccone_dis_sig(void *handle, uint32_t cc_idx,
                                    uint32_t sig_idx)
 {

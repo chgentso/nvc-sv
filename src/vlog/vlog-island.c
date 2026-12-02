@@ -1134,6 +1134,39 @@ typedef struct {
 
 typedef A(gen_env_entry_t) gen_env_t;
 
+static bool gen_eval_number(vlog_node_t v, const gen_env_t *env, number_t *out)
+{
+   if (v == NULL)
+      return false;
+
+   switch (vlog_kind(v)) {
+   case V_NUMBER:
+   case V_STRING:
+      *out = vlog_number(v);
+      return number_is_defined(*out);
+   case V_REF:
+      if (!vlog_has_ref(v))
+         return false;
+      {
+         vlog_node_t d = vlog_ref(v);
+         if (env != NULL) {
+            for (int i = (int)env->count - 1; i >= 0; i--) {
+               if (env->items[i].decl == d) {
+                  *out = number_from_int(env->items[i].val);
+                  return true;
+               }
+            }
+         }
+         if ((vlog_kind(d) == V_PARAM_DECL || vlog_kind(d) == V_LOCALPARAM)
+             && vlog_has_value(d))
+            return gen_eval_number(vlog_value(d), env, out);
+         return false;
+      }
+   default:
+      return false;
+   }
+}
+
 static bool gen_eval_const(vlog_node_t v, const gen_env_t *env, int64_t *out)
 {
    if (v == NULL)
@@ -1193,8 +1226,22 @@ static bool gen_eval_const(vlog_node_t v, const gen_env_t *env, int64_t *out)
       {
          int64_t a, b;
          if (!gen_eval_const(vlog_left(v), env, &a)
-             || !gen_eval_const(vlog_right(v), env, &b))
+             || !gen_eval_const(vlog_right(v), env, &b)) {
+            const vlog_binary_t op = vlog_subkind(v);
+            if (op == V_BINARY_LOG_EQ || op == V_BINARY_CASE_EQ
+                || op == V_BINARY_WILD_EQ || op == V_BINARY_LOG_NEQ
+                || op == V_BINARY_CASE_NEQ || op == V_BINARY_WILD_NEQ) {
+               number_t na, nb;
+               if (gen_eval_number(vlog_left(v), env, &na)
+                   && gen_eval_number(vlog_right(v), env, &nb)) {
+                  const bool eq = number_equal(na, nb);
+                  *out = (op == V_BINARY_LOG_EQ || op == V_BINARY_CASE_EQ
+                          || op == V_BINARY_WILD_EQ) ? eq : !eq;
+                  return true;
+               }
+            }
             return false;
+         }
          switch (vlog_subkind(v)) {
          case V_BINARY_PLUS:     *out = a + b; return true;
          case V_BINARY_MINUS:    *out = a - b; return true;
@@ -1259,6 +1306,43 @@ static bool gen_eval_const(vlog_node_t v, const gen_env_t *env, int64_t *out)
    case V_CONCAT:
       if (!vlog_has_value(v) && vlog_params(v) == 1)
          return gen_eval_const(vlog_param(v, 0), env, out);
+      if (vlog_has_value(v) && vlog_params(v) == 1) {
+         int64_t rep, elem;
+         if (gen_eval_const(vlog_value(v), env, &rep)
+             && gen_eval_const(vlog_param(v, 0), env, &elem)
+             && rep >= 1 && rep <= 63) {
+            const uint32_t ew = vlog_width(vlog_param(v, 0));
+            if (ew == 1) {
+               const uint64_t mask = (rep == 64) ? ~UINT64_C(0)
+                                                 : ((UINT64_C(1) << rep) - 1u);
+               *out = (elem & 1) ? (int64_t)mask : 0;
+               return true;
+            }
+         }
+      }
+      return false;
+
+   case V_BIT_SELECT:
+      if (vlog_params(v) == 1) {
+         int64_t idx;
+         if (!gen_eval_const(vlog_param(v, 0), env, &idx) || idx < 0)
+            return false;
+         number_t num;
+         if (gen_eval_number(vlog_value(v), env, &num)) {
+            if ((uint64_t)idx >= number_width(num))
+               return false;
+            const vlog_logic_t b = number_bit(num, (unsigned)idx);
+            if (b != LOGIC_0 && b != LOGIC_1)
+               return false;
+            *out = (b == LOGIC_1) ? 1 : 0;
+            return true;
+         }
+         int64_t base;
+         if (idx < 63 && gen_eval_const(vlog_value(v), env, &base)) {
+            *out = ((uint64_t)base >> idx) & 1u;
+            return true;
+         }
+      }
       return false;
 
    case V_CAST:
@@ -1580,7 +1664,8 @@ static bool expand_gen_node(analyze_ctx_t *ctx, vlog_node_t node,
 
 static bool expand_gen_block(analyze_ctx_t *ctx, vlog_node_t blk,
                              gen_env_t *env, hash_t *subst,
-                             ident_t blk_path, bool has_subst)
+                             ident_t blk_path, bool in_for_iter,
+                             bool has_subst)
 {
    const unsigned saved_env = env->count;
    A(vlog_node_t) added_keys = AINIT;
@@ -1605,6 +1690,16 @@ static bool expand_gen_block(analyze_ctx_t *ctx, vlog_node_t blk,
          has_subst = true;
       }
       else if (dk == V_VAR_DECL || dk == V_NET_DECL) {
+         // Compiler-synthetic SVA helper variables ($tickN, $disableN,
+         // $sampled.*) inside a non-loop if-generate block are only touched
+         // by SVA helpers/assertions and never by RTL island processes.
+         if (!in_for_iter && dk == V_VAR_DECL && vlog_has_ident(d)) {
+            const char *dn = istr(vlog_ident(d));
+            if (strncmp(dn, "$tick", 5) == 0
+                || strncmp(dn, "$disable", 8) == 0
+                || strncmp(dn, "$sampled.", 9) == 0)
+               continue;
+         }
          vlog_node_t d_copy = NULL;
          if (!add_gen_local_sig(ctx, d, blk_path, &d_copy))
             goto fail;
@@ -1614,7 +1709,7 @@ static bool expand_gen_block(analyze_ctx_t *ctx, vlog_node_t blk,
          has_subst = true;
       }
       else if (dk == V_GENVAR_DECL || dk == V_TYPE_DECL || dk == V_ENUM_DECL
-               || dk == V_IMPORT_DECL) {
+               || dk == V_IMPORT_DECL || dk == V_SVA_DECL) {
          continue;
       }
       else
@@ -1624,7 +1719,7 @@ static bool expand_gen_block(analyze_ctx_t *ctx, vlog_node_t blk,
    const int nstmts = vlog_stmts(blk);
    for (int i = 0; i < nstmts; i++) {
       vlog_node_t s = vlog_stmt(blk, i);
-      if (!expand_gen_node(ctx, s, env, subst, blk_path, false, has_subst))
+      if (!expand_gen_node(ctx, s, env, subst, blk_path, in_for_iter, has_subst))
          goto fail;
    }
 
@@ -1725,7 +1820,8 @@ static bool expand_gen_node(analyze_ctx_t *ctx, vlog_node_t node,
          ident_t bpath = path_prefix != NULL
             ? ident_sprintf("%s%%%s", istr(path_prefix), istr(bname))
             : ident_sprintf("%%%s", istr(bname));
-         return expand_gen_block(ctx, node, env, subst, bpath, has_subst);
+         return expand_gen_block(ctx, node, env, subst, bpath, in_for_iter,
+                                 has_subst);
       }
 
    case V_IF_GENERATE:
@@ -1743,7 +1839,7 @@ static bool expand_gen_node(analyze_ctx_t *ctx, vlog_node_t node,
             const int ns = vlog_stmts(cond);
             for (int j = 0; j < ns; j++) {
                if (!expand_gen_node(ctx, vlog_stmt(cond, j), env, subst,
-                                    path_prefix, false, has_subst))
+                                    path_prefix, in_for_iter, has_subst))
                   return false;
             }
             return true;
@@ -1809,7 +1905,7 @@ static bool expand_gen_node(analyze_ctx_t *ctx, vlog_node_t node,
                                istr(bname), cur_val)
                : ident_sprintf("%%%s[%" PRIi64 "]", istr(bname), cur_val);
 
-            if (!expand_gen_block(ctx, blk, env, subst, ipath, true)) {
+            if (!expand_gen_block(ctx, blk, env, subst, ipath, true, true)) {
                ok = false;
                break;
             }
@@ -6102,6 +6198,7 @@ static void ccone_scan_action_sampled_cb(vlog_node_t v, void *ctx)
 typedef struct {
    hset_t *used_sampled;
    hset_t *used_ticks;
+   hset_t *used_disables;
 } ccone_kernel_use_t;
 
 static void ccone_scan_kernel_use_cb(vlog_node_t v, void *ctx)
@@ -6116,6 +6213,8 @@ static void ccone_scan_kernel_use_cb(vlog_node_t v, void *ctx)
       hset_insert(ku->used_sampled, d);
    else if (strncmp(nm, "$tick", 5) == 0)
       hset_insert(ku->used_ticks, d);
+   else if (strncmp(nm, "$disable", 8) == 0)
+      hset_insert(ku->used_disables, d);
 }
 
 static bool ccone_sig_has_reconvergent_comb(const analyze_ctx_t *ctx,
@@ -6127,9 +6226,6 @@ static bool ccone_sig_has_reconvergent_comb(const analyze_ctx_t *ctx,
    const sig_meta_t *sm = &(ctx->sigs[gsig]);
    if (sm->is_input_port && sm->driver_count == 0)
       return false;
-
-   if (sm->ext_written)
-      return true;
 
    uint32_t nwriters = 0;
    const proc_meta_t *comb_writer = NULL;
@@ -6154,8 +6250,11 @@ static bool ccone_sig_has_reconvergent_comb(const analyze_ctx_t *ctx,
       }
    }
 
+   if (sm->ext_written)
+      return nwriters != 0;
+
    if (nwriters == 0)
-      return !sm->is_input_port;
+      return false;
 
    if (comb_writer == NULL)
       return false;   // Driven only by FF(s): no comb fan-in
@@ -6175,15 +6274,102 @@ static bool ccone_sig_has_reconvergent_comb(const analyze_ctx_t *ctx,
    return ccone_sig_has_reconvergent_comb(ctx, next_sig, depth + 1);
 }
 
+// Compute combinational fan-in depth of gsig within this module/island:
+//   0: input port, purely external driver (submodule/initial/ejected), FF-only,
+//      constant tie-off, or any signal in a gen_ccone checker-only island.
+//   1: one or more eligible comb-only writers (e.g. disjoint struct-field
+//      continuous assigns), all checked below to have depth-0 inputs only.
+//  -1: unsafe (mixed FF+comb, or mixed ext+internal).
+static int ccone_sig_comb_depth(const analyze_ctx_t *ctx, uint32_t gsig)
+{
+   if (ctx->gen_ccone)
+      return 0;
+
+   const sig_meta_t *sm = &(ctx->sigs[gsig]);
+   if (sm->is_input_port && sm->driver_count == 0)
+      return 0;
+
+   uint32_t nwriters = 0, ncomb = 0, ncomb_with_reads = 0;
+   for (uint32_t p = 0; p < ctx->nprocs; p++) {
+      const proc_meta_t *pm = &(ctx->procs[p]);
+      if (!pm->eligible)
+         continue;
+      bool writes = false;
+      for (uint32_t j = 0; j < pm->writes.count; j++) {
+         if (pm->writes.items[j] == gsig) {
+            writes = true;
+            break;
+         }
+      }
+      if (!writes)
+         continue;
+      nwriters++;
+      if (pm->kind != IPROC_FF) {
+         ncomb++;
+         if (pm->reads.count > 0)
+            ncomb_with_reads++;
+      }
+   }
+
+   if (sm->ext_written)
+      return nwriters == 0 ? 0 : -1;
+
+   if (nwriters == 0 || ncomb == 0)
+      return 0;   // Unwritten or driven only by FF(s)
+
+   if (ncomb != nwriters)
+      return -1;  // Mixed FF + comb writers
+
+   if (ncomb_with_reads == 0)
+      return 0;   // Constant tie-off(s) (e.g. assign en = 1'b1)
+
+   return 1;
+}
+
 static bool ccone_disable_is_pure_engine(const analyze_ctx_t *ctx,
                                          const uint32_t *gsigs, uint32_t n)
 {
    if (n == 0)
       return true;    // Constant disable (e.g. 1'b0)
-   if (n > 1)
-      return false;   // Multi-signal predicate may reconverge
 
-   return !ccone_sig_has_reconvergent_comb(ctx, gsigs[0], 0);
+   if (n == 1 && !ccone_sig_has_reconvergent_comb(ctx, gsigs[0], 0))
+      return true;
+
+   for (uint32_t i = 0; i < n; i++) {
+      const int d = ccone_sig_comb_depth(ctx, gsigs[i]);
+      if (d < 0)
+         return false;
+      if (d == 1) {
+         // Every input of every comb writer of gsigs[i] must itself be depth 0
+         // and must not also appear directly in gsigs (avoid 0-vs-1 skew).
+         for (uint32_t p = 0; p < ctx->nprocs; p++) {
+            const proc_meta_t *pm = &(ctx->procs[p]);
+            if (!pm->eligible || pm->kind == IPROC_FF)
+               continue;
+            bool writes = false;
+            for (uint32_t j = 0; j < pm->writes.count; j++) {
+               if (pm->writes.items[j] == gsigs[i]) {
+                  writes = true;
+                  break;
+               }
+            }
+            if (!writes)
+               continue;
+            for (uint32_t r = 0; r < pm->reads.count; r++) {
+               const uint32_t rsig = pm->reads.items[r];
+               if (rsig == gsigs[i])
+                  return false;
+               if (ccone_sig_comb_depth(ctx, rsig) != 0)
+                  return false;
+               for (uint32_t j = 0; j < n; j++) {
+                  if (gsigs[j] == rsig)
+                     return false;
+               }
+            }
+         }
+      }
+   }
+   return true;
 }
 
 static int32_t ccone_find_island_sig(const vlog_island_t *isl, vlog_node_t decl)
@@ -6360,14 +6546,22 @@ static void analyze_ccones(const analyze_ctx_t *ctx, vlog_island_plan_t *plan)
    if (!any_sva)
       return;
 
-   // Count orig_stmt occurrences so for-generate duplicates are not aliased
+   // Count orig_stmt and ident occurrences so for-generate duplicates or
+   // sibling generate blocks sharing a label are not aliased
    hash_t *orig_counts = hash_new(32);
+   hash_t *ident_counts = hash_new(32);
    for (uint32_t p = 0; p < ctx->nprocs; p++) {
       vlog_node_t orig = ctx->procs[p].orig_stmt;
-      if (orig == NULL)
-         continue;
-      uintptr_t cnt = (uintptr_t)hash_get(orig_counts, orig);
-      hash_put(orig_counts, orig, (void *)(cnt + 1));
+      if (orig != NULL) {
+         uintptr_t cnt = (uintptr_t)hash_get(orig_counts, orig);
+         hash_put(orig_counts, orig, (void *)(cnt + 1));
+      }
+      vlog_node_t reg = orig != NULL ? orig : ctx->procs[p].stmt;
+      if (reg != NULL && vlog_has_ident(reg)) {
+         ident_t id = vlog_ident(reg);
+         uintptr_t icnt = (uintptr_t)hash_get(ident_counts, id);
+         hash_put(ident_counts, id, (void *)(icnt + 1));
+      }
    }
 
    // Step 1: Index SVA helper processes ($postponed_a*, $tick_sync*, $disable_watch*)
@@ -6488,6 +6682,7 @@ static void analyze_ccones(const analyze_ctx_t *ctx, vlog_island_plan_t *plan)
    hset_t *ccone_stmts = hset_new(32);
    hset_t *ccone_used_sampled = hset_new(32);
    hset_t *ccone_used_ticks = hset_new(16);
+   hset_t *ccone_used_disables = hset_new(32);
    hset_t *ccone_engine_disables = hset_new(32);
    hset_t *sampled_decl_seen = hset_new(32);
    A(vlog_node_t) sampled_decls = AINIT;
@@ -6497,10 +6692,16 @@ static void analyze_ccones(const analyze_ctx_t *ctx, vlog_island_plan_t *plan)
       if (pm->eligible || pm->eject_reason != IPROC_EJ_SVA_KERNEL)
          continue;
 
-      // Skip for-generate duplicates (non-unique orig_stmt)
+      // Skip for-generate duplicates or colliding sibling-generate labels
       if (pm->orig_stmt != NULL
           && (uintptr_t)hash_get(orig_counts, pm->orig_stmt) > 1)
          continue;
+      {
+         vlog_node_t reg = pm->orig_stmt != NULL ? pm->orig_stmt : pm->stmt;
+         if (reg != NULL && vlog_has_ident(reg)
+             && (uintptr_t)hash_get(ident_counts, vlog_ident(reg)) > 1)
+            continue;
+      }
 
       vlog_node_t s = pm->stmt;
       if (vlog_kind(s) != V_ALWAYS || vlog_subkind(s) != V_ALWAYS_PLAIN
@@ -6704,6 +6905,7 @@ static void analyze_ccones(const analyze_ctx_t *ctx, vlog_island_plan_t *plan)
                                               disable_flag_decl);
          if (hidx > 0)
             disable_watch_stmt = helpers.items[hidx - 1].stmt;
+         hset_insert(ccone_used_disables, disable_flag_decl);
          if (disable_in_engine)
             hset_insert(ccone_engine_disables, disable_flag_decl);
       }
@@ -6778,10 +6980,12 @@ static void analyze_ccones(const analyze_ctx_t *ctx, vlog_island_plan_t *plan)
    }
 
    // Step 3: Check which helpers are ONLY needed by eligible C-cones
-   if (ccones.count > 0) {
+   // (or are dead orphans from untaken if-generate branches).
+   if (ccones.count > 0 || helpers.count > 0) {
       ccone_kernel_use_t ku = {
-         .used_sampled = hset_new(32),
-         .used_ticks   = hset_new(16),
+         .used_sampled  = hset_new(32),
+         .used_ticks    = hset_new(16),
+         .used_disables = hset_new(32),
       };
 
       for (uint32_t p = 0; p < ctx->nprocs; p++) {
@@ -6799,7 +7003,8 @@ static void analyze_ccones(const analyze_ctx_t *ctx, vlog_island_plan_t *plan)
          vlog_visit(s, ccone_scan_kernel_use_cb, &ku);
       }
 
-      // Also scan any non-expanded generate blocks or external statements
+      // Also scan any non-expanded generate blocks, external statements,
+      // submodule connections, and decl initializers/functions.
       for (uint32_t i = 0; i < ctx->gen_ext_stmts.count; i++)
          vlog_visit(ctx->gen_ext_stmts.items[i], ccone_scan_kernel_use_cb, &ku);
 
@@ -6807,10 +7012,22 @@ static void analyze_ccones(const analyze_ctx_t *ctx, vlog_island_plan_t *plan)
       for (int i = 0; i < nbody_stmts; i++) {
          vlog_node_t s = vlog_stmt(ctx->body, i);
          const vlog_kind_t k = vlog_kind(s);
-         if ((k == V_GEN_BLOCK || k == V_IF_GENERATE || k == V_FOR_GENERATE)
-             && (ctx->expanded_gens == NULL
-                 || !hset_contains(ctx->expanded_gens, s)))
+         if (k == V_INST_LIST)
             vlog_visit(s, ccone_scan_kernel_use_cb, &ku);
+         else if ((k == V_GEN_BLOCK || k == V_IF_GENERATE || k == V_FOR_GENERATE)
+                  && (ctx->expanded_gens == NULL
+                      || !hset_contains(ctx->expanded_gens, s)))
+            vlog_visit(s, ccone_scan_kernel_use_cb, &ku);
+      }
+
+      const int nbody_decls = vlog_decls(ctx->body);
+      for (int i = 0; i < nbody_decls; i++) {
+         vlog_node_t d = vlog_decl(ctx->body, i);
+         const vlog_kind_t dk = vlog_kind(d);
+         if ((dk == V_NET_DECL || dk == V_VAR_DECL) && vlog_has_value(d))
+            vlog_visit(vlog_value(d), ccone_scan_kernel_use_cb, &ku);
+         else if (dk == V_FUNC_DECL || dk == V_TASK_DECL)
+            vlog_visit(d, ccone_scan_kernel_use_cb, &ku);
       }
 
       uint32_t rep_id = 0;
@@ -6819,29 +7036,55 @@ static void analyze_ccones(const analyze_ctx_t *ctx, vlog_island_plan_t *plan)
          if (h->orig_stmt != NULL
              && (uintptr_t)hash_get(orig_counts, h->orig_stmt) > 1)
             continue;
+         vlog_node_t hreg = h->orig_stmt != NULL ? h->orig_stmt : h->stmt;
+         if (hreg != NULL && vlog_has_ident(hreg)
+             && (uintptr_t)hash_get(ident_counts, vlog_ident(hreg)) > 1)
+            continue;
 
          bool repl = false;
+         bool orphan = false;
          switch (h->kind) {
          case CCONE_HELPER_POSTPONED_SAMPLE:
-            repl = h->source_decl != NULL
-               && hset_contains(ccone_used_sampled, h->target_decl)
-               && !hset_contains(ku.used_sampled, h->target_decl);
+            if (!hset_contains(ku.used_sampled, h->target_decl)) {
+               if (h->source_decl != NULL
+                   && hset_contains(ccone_used_sampled, h->target_decl))
+                  repl = true;
+               else if (!hset_contains(ccone_used_sampled, h->target_decl)) {
+                  repl = true;
+                  orphan = true;
+               }
+            }
             break;
          case CCONE_HELPER_TICK_SYNC:
-            repl = hset_contains(ccone_used_ticks, h->target_decl)
-               && !hset_contains(ku.used_ticks, h->target_decl);
+            if (!hset_contains(ku.used_ticks, h->target_decl)) {
+               if (hset_contains(ccone_used_ticks, h->target_decl))
+                  repl = true;
+               else {
+                  repl = true;
+                  orphan = true;
+               }
+            }
             break;
          case CCONE_HELPER_DISABLE_WATCH:
-            repl = hset_contains(ccone_engine_disables, h->target_decl);
+            if (!hset_contains(ku.used_disables, h->target_decl)) {
+               if (hset_contains(ccone_engine_disables, h->target_decl))
+                  repl = true;
+               else if (!hset_contains(ccone_used_disables, h->target_decl)) {
+                  repl = true;
+                  orphan = true;
+               }
+            }
             break;
          }
          h->replaceable = repl;
+         h->dead_orphan = orphan;
          if (repl)
             h->proc_id = ENGINE_PROC_HELPER_BASE + (++rep_id);
       }
 
       hset_free(ku.used_sampled);
       hset_free(ku.used_ticks);
+      hset_free(ku.used_disables);
    }
 
    // If a module has eligible C-cones but zero RTL islands (e.g. wrapper
@@ -6935,6 +7178,7 @@ static void analyze_ccones(const analyze_ctx_t *ctx, vlog_island_plan_t *plan)
    }
 
    hash_free(orig_counts);
+   hash_free(ident_counts);
    hash_free(sampled_to_src);
    hash_free(sampled_to_helper);
    hash_free(tick_to_helper);
@@ -6943,6 +7187,7 @@ static void analyze_ccones(const analyze_ctx_t *ctx, vlog_island_plan_t *plan)
    hset_free(ccone_stmts);
    hset_free(ccone_used_sampled);
    hset_free(ccone_used_ticks);
+   hset_free(ccone_used_disables);
    hset_free(ccone_engine_disables);
    hset_free(sampled_decl_seen);
 }
@@ -7340,7 +7585,7 @@ void vlog_island_dump(const vlog_island_plan_t *plan)
           istr(plan->mod_name), istr(plan->body_name), plan->nislands,
           plan->n_fused_procs, plan->n_total_procs, plan->nejected_procs,
           plan->n_ejected_sigs);
-   if (plan->nccones > 0) {
+   if (plan->nccones > 0 || plan->nccone_helpers > 0) {
       uint32_t n_rep_helpers = 0;
       for (uint32_t i = 0; i < plan->nccone_helpers; i++) {
          if (plan->ccone_helpers[i].replaceable)

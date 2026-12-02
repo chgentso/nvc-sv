@@ -396,6 +396,8 @@ struct _rt_island_mgr {
    A(rt_ccone_clk_group_t *) ccone_clk_groups;
    A(rt_ccone_clk_group_t *) ccone_pending_q;
    A(rt_island_t *)          dirty_shadow_in_q;
+   A(rt_island_t *)          dis_check_q;
+   A(rt_island_t *)          defer_dis_q;
    hash_t                   *verify_ccone_by_sva;
    bool                      has_ccones;
    bool                      ccone_groups_built;
@@ -1607,6 +1609,39 @@ static inline uint8_t island_ccone_read_state_bit(const rt_island_t *isl,
    return (uint8_t)(a | (b << 1));
 }
 
+static __thread jit_scalar_t *island_batch_args = NULL;
+
+static inline uint8_t island_ccone_eval_dis(jit_t *jit, rt_island_t *isl,
+                                            rt_island_ccone_t *cc)
+{
+   tlab_t null_tlab = jit_null_tlab(jit);
+   jit_scalar_t result = { .integer = 0 };
+   if (likely(cc->dis_eval_fn != NULL && island_batch_args != NULL)) {
+      jit_scalar_t *args = island_batch_args;
+      args[0].pointer = isl->inst_ctx;
+      args[1].pointer = isl->state;
+      (*cc->dis_eval_fn)(cc->dis_eval_func, NULL, args, &null_tlab);
+      result = args[0];
+   }
+   else {
+      jit_scalar_t p1 = { .pointer = isl->inst_ctx };
+      jit_scalar_t p2 = { .pointer = isl->state };
+      if (!jit_fastcall(jit, cc->dis_eval_handle, &result, p1, p2, &null_tlab))
+         return 0;
+      cc->dis_eval_func = jit_try_resolve_native(jit, cc->dis_eval_handle,
+                                                 &cc->dis_eval_fn);
+   }
+   return result.integer != 0 ? 1u : 0u;
+}
+
+static inline void island_mark_dis_check(rt_island_t *isl)
+{
+   if (!isl->in_dis_check_q) {
+      isl->in_dis_check_q = true;
+      APUSH(isl->mgr->dis_check_q, isl);
+   }
+}
+
 __attribute__((noinline))
 static void island_ccone_note_dis_val(rt_island_t *isl, uint32_t sig_idx,
                                       uint8_t sv_bit)
@@ -1627,17 +1662,30 @@ static void island_ccone_note_dis_val(rt_island_t *isl, uint32_t sig_idx,
 __attribute__((noinline))
 static void island_ccone_check_dis_sigs(rt_island_t *isl)
 {
+   jit_t *jit = NULL;
    for (uint32_t c = 0; c < isl->n_ccones; c++) {
       rt_island_ccone_t *cc = &(isl->ccones[c]);
-      if (cc->dis_sig_idx < 0 || !cc->dis_probed)
-         continue;
-      const uint8_t sv_bit =
-         island_ccone_read_state_bit(isl, (uint32_t)cc->dis_sig_idx);
-      const uint8_t cur_dis = (cc->dis_truth >> sv_bit) & 1u;
-      if (cur_dis != cc->prev_dis) {
-         cc->prev_dis = cur_dis;
-         if (cur_dis)
-            cc->sticky_disable = 1;
+      if (cc->dis_sig_idx >= 0) {
+         if (!cc->dis_probed)
+            continue;
+         const uint8_t sv_bit =
+            island_ccone_read_state_bit(isl, (uint32_t)cc->dis_sig_idx);
+         const uint8_t cur_dis = (cc->dis_truth >> sv_bit) & 1u;
+         if (cur_dis != cc->prev_dis) {
+            cc->prev_dis = cur_dis;
+            if (cur_dis)
+               cc->sticky_disable = 1;
+         }
+      }
+      else if (cc->dis_eval_handle != JIT_HANDLE_INVALID) {
+         if (jit == NULL)
+            jit = rt_island_model_jit(isl->model);
+         const uint8_t cur_dis = island_ccone_eval_dis(jit, isl, cc);
+         if (cur_dis != cc->prev_dis) {
+            cc->prev_dis = cur_dis;
+            if (cur_dis)
+               cc->sticky_disable = 1;
+         }
       }
    }
 }
@@ -1677,6 +1725,7 @@ void rt_island_input_watch_inline(rt_model_t *m, void *user, bool defer_comb)
       // islands the value was already x (island_layout_arm)
       *(uint64_t *)(isl->state + s->a_off - 8) = 1;
    }
+   const bool dis_expr_hit = unlikely(s->is_ccone_dis && isl->has_ccone_dis_expr);
    if (unlikely(defer_comb) && !isl->is_vhdl && isl->ndomains != 0) {
       // A blocking assignment of a process outside the island, in the
       // process phase of this delta cycle: the flip-flops sampled at the
@@ -1689,11 +1738,19 @@ void rt_island_input_watch_inline(rt_model_t *m, void *user, bool defer_comb)
          s->in_defer_in = true;
          APUSH(isl->mgr->defer_in_q, s);
       }
-      if (s->flags & RT_ISIG_COMB_READ)
+      if ((s->flags & RT_ISIG_COMB_READ) || dis_expr_hit)
          rt_island_request_delta(m);
       return;
    }
    island_input_dirty(isl, s);
+   if (dis_expr_hit) {
+      if (unlikely(defer_comb)) {
+         APUSH(isl->mgr->defer_dis_q, isl);
+         rt_island_request_delta(m);
+      }
+      else
+         island_mark_dis_check(isl);
+   }
    if (s->flags & RT_ISIG_COMB_READ) {
       if (unlikely(defer_comb)) {
          if (!isl->in_defer_dirty) {
@@ -1762,8 +1819,17 @@ void rt_island_promote_deferred(rt_island_mgr_t *mgr)
             island_input_dirty(isl, s);
          if (s->flags & RT_ISIG_COMB_READ)
             island_mark_dirty(s->isl);
+         if (unlikely(s->is_ccone_dis && isl->has_ccone_dis_expr))
+            island_mark_dis_check(isl);
       }
       mgr->defer_in_q.count = 0;
+   }
+
+   if (unlikely(mgr->defer_dis_q.count > 0)) {
+      const unsigned nd = mgr->defer_dis_q.count;
+      for (unsigned i = 0; i < nd; i++)
+         island_mark_dis_check(mgr->defer_dis_q.items[i]);
+      mgr->defer_dis_q.count = 0;
    }
 
    if (likely(mgr->defer_dirty_q.count == 0))
@@ -2312,6 +2378,8 @@ void rt_island_mgr_free(rt_island_mgr_t *mgr)
    ACLEAR(mgr->ccone_clk_groups);
    ACLEAR(mgr->ccone_pending_q);
    ACLEAR(mgr->dirty_shadow_in_q);
+   ACLEAR(mgr->dis_check_q);
+   ACLEAR(mgr->defer_dis_q);
    if (mgr->verify_ccone_by_sva != NULL)
       hash_free(mgr->verify_ccone_by_sva);
    hash_free(mgr->sig_map);
@@ -2770,6 +2838,7 @@ void rt_island_add_ccone(void *handle, uint32_t cc_idx, uint32_t proc_id,
    cc->flags = flags;
    cc->eval_handle = eval_handle;
    cc->hist_init_handle = hist_init_handle;
+   cc->dis_eval_handle = JIT_HANDLE_INVALID;
    cc->hist_bytes = hist_bytes;
    if (hist_bytes > 0)
       cc->hist_state = xcalloc(hist_bytes);
@@ -2796,6 +2865,19 @@ void rt_island_set_ccone_disable_flag(void *handle, uint32_t cc_idx,
    cc->disable_flag_off = flag_off;
 }
 
+void rt_island_set_ccone_dis_eval(void *handle, uint32_t cc_idx,
+                                  jit_handle_t dis_eval_handle)
+{
+   rt_island_t *isl = handle;
+   assert(cc_idx < isl->n_ccones);
+   rt_island_ccone_t *cc = &(isl->ccones[cc_idx]);
+   cc->dis_eval_handle = dis_eval_handle;
+   if (dis_eval_handle != JIT_HANDLE_INVALID) {
+      isl->has_ccone_dis = true;
+      isl->has_ccone_dis_expr = true;
+   }
+}
+
 void rt_island_add_ccone_dis_sig(void *handle, uint32_t cc_idx,
                                  uint32_t sig_idx)
 {
@@ -2806,6 +2888,12 @@ void rt_island_add_ccone_dis_sig(void *handle, uint32_t cc_idx,
    cc->dis_sigs = xrealloc_array(cc->dis_sigs, cc->n_dis_sigs + 1u,
                                  sizeof(uint32_t));
    cc->dis_sigs[cc->n_dis_sigs++] = sig_idx;
+   if (cc->flags & RT_ICCONE_DISABLE_IN_ENGINE) {
+      isl->sigs[sig_idx].is_ccone_dis = true;
+      const uint32_t df = isl->sigs[sig_idx].flags;
+      if (df & (RT_ISIG_COMB_WRITTEN | RT_ISIG_FF_WRITTEN))
+         isl->has_ccone_dis_internal = true;
+   }
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -10299,6 +10387,8 @@ static void island_reset_ccones(rt_island_mgr_t *mgr)
 
    mgr->ccone_pending_q.count = 0;
    mgr->dirty_shadow_in_q.count = 0;
+   mgr->dis_check_q.count = 0;
+   mgr->defer_dis_q.count = 0;
    if (mgr->verify_ccone_by_sva != NULL) {
       hash_free(mgr->verify_ccone_by_sva);
       mgr->verify_ccone_by_sva = NULL;
@@ -10311,6 +10401,7 @@ static void island_reset_ccones(rt_island_mgr_t *mgr)
    for (unsigned i = 0; i < mgr->islands.count; i++) {
       rt_island_t *isl = mgr->islands.items[i];
       isl->in_dirty_shadow_in_q = false;
+      isl->in_dis_check_q = false;
       if (isl->n_ccones == 0)
          continue;
 
@@ -10343,6 +10434,8 @@ static void island_reset_ccones(rt_island_mgr_t *mgr)
          rt_island_ccone_t *cc = &(isl->ccones[c]);
          cc->eval_func = NULL;
          cc->eval_fn = NULL;
+         cc->dis_eval_func = NULL;
+         cc->dis_eval_fn = NULL;
          cc->sticky_disable = 0;
          cc->verify_flag_seen = false;
          cc->verify_armed_valid = false;
@@ -10379,6 +10472,10 @@ static void island_reset_ccones(rt_island_mgr_t *mgr)
             const uint8_t sv_bit =
                island_ccone_read_state_bit(isl, (uint32_t)cc->dis_sig_idx);
             cc->prev_dis = (cc->dis_truth >> sv_bit) & 1u;
+         }
+         else if ((cc->flags & RT_ICCONE_DISABLE_IN_ENGINE)
+                  && cc->dis_eval_handle != JIT_HANDLE_INVALID) {
+            cc->prev_dis = island_ccone_eval_dis(jit, isl, cc);
          }
       }
 
@@ -10997,18 +11094,27 @@ void rt_island_mark_sv_reset_edges(rt_island_mgr_t *mgr)
          grp->reset_clk_edge = true;
    }
    if (mgr->has_ccones) {
+      jit_t *jit = NULL;
       for (unsigned i = 0; i < mgr->islands.count; i++) {
          rt_island_t *isl = mgr->islands.items[i];
          if (!isl->has_ccone_dis)
             continue;
          for (uint32_t c = 0; c < isl->n_ccones; c++) {
             rt_island_ccone_t *cc = &(isl->ccones[c]);
-            if (cc->dis_sig_idx < 0 || !cc->dis_probed)
-               continue;
-            const uint8_t sv_bit =
-               island_ccone_read_state_bit(isl, (uint32_t)cc->dis_sig_idx);
-            cc->prev_dis = (cc->dis_truth >> sv_bit) & 1u;
-            cc->sticky_disable = 0;
+            if (cc->dis_sig_idx >= 0) {
+               if (!cc->dis_probed)
+                  continue;
+               const uint8_t sv_bit =
+                  island_ccone_read_state_bit(isl, (uint32_t)cc->dis_sig_idx);
+               cc->prev_dis = (cc->dis_truth >> sv_bit) & 1u;
+               cc->sticky_disable = 0;
+            }
+            else if (cc->dis_eval_handle != JIT_HANDLE_INVALID) {
+               if (jit == NULL)
+                  jit = rt_island_model_jit(isl->model);
+               cc->prev_dis = island_ccone_eval_dis(jit, isl, cc);
+               cc->sticky_disable = 0;
+            }
          }
       }
    }
@@ -11019,13 +11125,17 @@ bool rt_island_has_dirty(const rt_island_mgr_t *mgr)
    return mgr != NULL
       && (mgr->dirty_q.count > 0 || mgr->dirty_clusters.count > 0
           || mgr->defer_dirty_q.count > 0 || mgr->defer_direct_q.count > 0
-          || mgr->defer_put_q.count > 0);
+          || mgr->defer_put_q.count > 0 || mgr->dis_check_q.count > 0
+          || mgr->defer_dis_q.count > 0);
 }
 
 bool rt_island_has_sv_dirty(const rt_island_mgr_t *mgr)
 {
-   if (mgr == NULL
-       || (mgr->dirty_q.count == 0 && mgr->dirty_clusters.count == 0))
+   if (mgr == NULL)
+      return false;
+   if (unlikely(mgr->dis_check_q.count > 0))
+      return true;
+   if (mgr->dirty_q.count == 0 && mgr->dirty_clusters.count == 0)
       return false;
    if (likely(!mgr->has_vhdl))
       return true;
@@ -11106,7 +11216,6 @@ static void island_build_mt_deps(rt_island_mgr_t *mgr)
 }
 
 static __thread bool island_jit_guarded = false;
-static __thread jit_scalar_t *island_batch_args = NULL;
 
 // Call the Mode A function HANDLE of the island on the Mode A state BUF
 static bool island_spec_jit_call(jit_t *jit, rt_island_t *isl,
@@ -12081,9 +12190,10 @@ static bool island_eval_dirty_clusters(jit_t *jit, rt_model_t *m,
             bool cl_safe = true;
             for (uint32_t k = cl->min_dirty_pos; k < cl->n_islands; k++) {
                rt_island_t *isl = cl->islands[k];
-               if (isl->eval_handle != JIT_HANDLE_INVALID
-                   && !jit_prepare_call(jit, isl->eval_handle,
-                                        isl->dirty ? 1u : 0u))
+               if (isl->has_ccone_dis_expr
+                   || (isl->eval_handle != JIT_HANDLE_INVALID
+                       && !jit_prepare_call(jit, isl->eval_handle,
+                                            isl->dirty ? 1u : 0u)))
                   cl_safe = false;
             }
             cl->mt_eval_on_main = !cl_safe;
@@ -12203,11 +12313,30 @@ static void island_eval_dirty_tramp(void *arg)
                                          g->sv_only);
 }
 
+static void island_flush_dis_checks(rt_island_mgr_t *mgr)
+{
+   const unsigned n = mgr->dis_check_q.count;
+   if (n == 0)
+      return;
+   for (unsigned i = 0; i < n; i++) {
+      rt_island_t *isl = mgr->dis_check_q.items[i];
+      isl->in_dis_check_q = false;
+      if (isl->has_dirty_inputs) {
+         isl->has_dirty_inputs = false;
+         island_sync_dirty_inputs(isl);
+      }
+      island_ccone_check_dis_sigs(isl);
+   }
+   mgr->dis_check_q.count = 0;
+}
+
 static bool rt_island_eval_dirty_mode(jit_t *jit, rt_model_t *m,
                                       rt_island_mgr_t *mgr, tlab_t *tlab,
                                       bool sv_only)
 {
-   if (mgr == NULL || (mgr->dirty_q.count == 0 && mgr->dirty_clusters.count == 0))
+   if (mgr == NULL
+       || (mgr->dirty_q.count == 0 && mgr->dirty_clusters.count == 0
+           && mgr->dis_check_q.count == 0))
       return true;
    if (island_jit_guarded)
       return rt_island_eval_dirty_inner(jit, m, mgr, tlab, sv_only);
@@ -12255,7 +12384,9 @@ static bool rt_island_eval_dirty_inner(jit_t *jit, rt_model_t *m,
                                        rt_island_mgr_t *mgr, tlab_t *tlab,
                                        bool sv_only)
 {
-   if (mgr == NULL || (mgr->dirty_q.count == 0 && mgr->dirty_clusters.count == 0))
+   if (mgr == NULL
+       || (mgr->dirty_q.count == 0 && mgr->dirty_clusters.count == 0
+           && mgr->dis_check_q.count == 0))
       return true;
 
    const bool skip_vhdl = sv_only && mgr->has_vhdl;
@@ -12406,8 +12537,9 @@ static bool rt_island_eval_dirty_inner(jit_t *jit, rt_model_t *m,
                for (unsigned i = 0; i < mgr->mt_isl_wave_q.count; i++) {
                   rt_island_t *isl = mgr->mt_isl_wave_q.items[i];
                   assert(isl->cluster == NULL && isl->n_direct_comb_outs == 0);
-                  const bool safe = (isl->eval_handle == JIT_HANDLE_INVALID)
-                     || jit_prepare_call(jit, isl->eval_handle, 1u);
+                  const bool safe = !isl->has_ccone_dis_expr
+                     && ((isl->eval_handle == JIT_HANDLE_INVALID)
+                         || jit_prepare_call(jit, isl->eval_handle, 1u));
                   isl->mt_eval_on_main = !safe;
                   if (safe)
                      APUSH(mgr->mt_isl_safe_q, isl);
@@ -12479,6 +12611,9 @@ static bool rt_island_eval_dirty_inner(jit_t *jit, rt_model_t *m,
 
    if (ok && mgr->dirty_clusters.count > 0)
       ok = island_eval_dirty_clusters(jit, m, mgr, tlab, sv_only);
+
+   if (ok && unlikely(mgr->dis_check_q.count > 0))
+      island_flush_dis_checks(mgr);
 
    return ok;
 }
@@ -14422,6 +14557,9 @@ static bool island_eval_ccones_inner(jit_t *jit, rt_model_t *m,
    if (n_grp == 0)
       return true;
 
+   if (unlikely(mgr->dis_check_q.count > 0))
+      island_flush_dis_checks(mgr);
+
    const bool can_claim = rt_engine_can_claim(m);
    const bool verify = mgr->checker_verify;
 
@@ -14673,6 +14811,9 @@ void rt_island_end_of_step(rt_model_t *m, rt_island_mgr_t *mgr)
       }
       mgr->dirty_shadow_in_q.count = 0;
    }
+
+   if (unlikely(mgr->dis_check_q.count > 0))
+      island_flush_dis_checks(mgr);
 }
 
 bool rt_island_read_sig(rt_island_mgr_t *mgr, rt_signal_t *sig,

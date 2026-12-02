@@ -39,7 +39,7 @@ typedef struct {
 
 typedef struct {
    bool      live;
-   bool      disable_in_engine;  // Effective engine-disable (1-bit scalar or const)
+   bool      disable_in_engine;  // Effective engine-disable (scalar, const, or expr)
    int32_t   dis_sig_idx;        // 1-bit disable sig index in isl->sigs[], or -1
    uint32_t *hist_a_off;         // [cc->nhists]
    uint32_t *hist_b_off;         // [cc->nhists]
@@ -52,6 +52,10 @@ typedef struct {
    char     *hist_init_key;
    bool      hist_init_shared;
    bool      emit_hist_init;
+   ident_t   dis_eval_sym;
+   char     *dis_eval_key;
+   bool      dis_eval_shared;
+   bool      emit_dis_eval;
 } vlog_island_ccone_m5_t;
 
 typedef struct {
