@@ -3808,10 +3808,13 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
       const bool auto_note = entity == NULL
          && opt_get_int(OPT_SV_ENGINE) == SV_ENGINE_AUTO
          && opt_get_int(OPT_RTL_ISLANDS) == RTL_ISLANDS_HIER;
+      const bool assert_cover =
+         cover_enabled(ctx->cover, COVER_MASK_ASSERTION
+                       | COVER_MASK_FUNCTIONAL);
 
       if (auto_note) {
          vlog_island_plan_t *plan =
-            vlog_island_analyze_flat(ei->body, comp != NULL);
+            vlog_island_analyze_ex(ei->body, comp != NULL, true, assert_cover);
          svsim_auto_note(ei->body, plan);
          if (opt_get_int(OPT_DUMP_ISLANDS)
              && (!is_iface || plan->n_total_procs > 0))
@@ -3822,7 +3825,7 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
           && ((!elab_sv_only_mode && opt_get_int(OPT_RTL_ISLANDS) != RTL_ISLANDS_OFF)
               || opt_get_int(OPT_DUMP_ISLANDS))) {
          vlog_island_plan_t *plan =
-            vlog_island_analyze(ei->body, comp != NULL);
+            vlog_island_analyze_ex(ei->body, comp != NULL, false, assert_cover);
          if (opt_get_int(OPT_DUMP_ISLANDS)
              && (!is_iface || plan->n_total_procs > 0))
             vlog_island_dump(plan);

@@ -141,6 +141,15 @@ struct _sva {
       int64_t result;
    }           memo[16];
    unsigned    nmemo;
+   uint64_t    cov_attempts;
+   uint64_t    cov_passes;
+   uint64_t    cov_vacuous;
+   uint64_t    cov_failures;
+   uint64_t    cov_disabled;
+   int32_t    *cov_counters;
+   int32_t     cov_tag;
+   uint8_t     cov_kind;
+   uint64_t    quiet_vac_bits[SVA_QUIET_WORDS];
 };
 
 typedef struct {
@@ -3144,9 +3153,21 @@ unsigned sva_finish(sva_t *s)
       s->eot = true;
 
       for (unsigned i = 0; i < s->nlive; i++) {
-         bool nv;
-         if (eval_root(s, s->live[i], &nv) == TRI_FALSE)
+         bool nv = true;
+         switch (eval_root(s, s->live[i], &nv)) {
+         case TRI_TRUE:
+            if (nv)
+               s->cov_passes++;
+            else
+               s->cov_vacuous++;
+            break;
+         case TRI_FALSE:
+            s->cov_failures++;
             fails++;
+            break;
+         case TRI_PENDING:
+            break;
+         }
       }
 
       s->eot = false;
@@ -3319,6 +3340,10 @@ unsigned sva_tick(sva_t *s, uint64_t leaves, int disable)
          s->hbase = s->nticks;
          s->passes = s->vpasses = s->fails = s->nevents = 0;
          s->idle = !s->off;
+         if (!s->off && (s->kind != SVA_EXPECT || s->nticks == 1)) {
+            s->cov_attempts++;
+            s->cov_disabled++;
+         }
          sva_update_notify(s);
          return 0;
       }
@@ -3331,6 +3356,8 @@ unsigned sva_tick(sva_t *s, uint64_t leaves, int disable)
                s->passes = s->fails = s->nevents = 0;
                s->vpasses = s->kind == SVA_COVER_PROPERTY ? 0 : 1;
                s->idle = !(s->vpasses > 0 && s->has_pass);
+               s->cov_attempts++;
+               s->cov_vacuous += s->vpasses;
                sva_update_notify(s);
                return 0;
             }
@@ -3342,6 +3369,9 @@ unsigned sva_tick(sva_t *s, uint64_t leaves, int disable)
                s->passes = ok ? 1 : 0;
                s->fails = (!ok && s->kind == SVA_ASSERT) ? 1 : 0;
                s->idle = (s->passes == 0 && s->fails == 0);
+               s->cov_attempts++;
+               s->cov_passes += s->passes;
+               s->cov_failures += s->fails;
                sva_update_notify(s);
                return s->fails;
             }
@@ -3354,6 +3384,9 @@ unsigned sva_tick(sva_t *s, uint64_t leaves, int disable)
             s->passes = ok ? 1 : 0;
             s->fails = (!ok && s->kind == SVA_ASSERT) ? 1 : 0;
             s->idle = (s->passes == 0 && s->fails == 0);
+            s->cov_attempts++;
+            s->cov_passes += s->passes;
+            s->cov_failures += s->fails;
             sva_update_notify(s);
             return s->fails;
          }
@@ -3377,8 +3410,15 @@ unsigned sva_tick(sva_t *s, uint64_t leaves, int disable)
    s->passes = s->vpasses = s->fails = 0;
    s->nevents = 0;
 
+   const bool can_start = !s->off && (s->kind != SVA_EXPECT || s->nticks == 1);
+
    if (disable == 1) {
       // The attempts in progress are aborted and run no action (16.12)
+      s->cov_disabled += s->nlive;
+      if (can_start) {
+         s->cov_attempts++;
+         s->cov_disabled++;
+      }
       s->nlive = 0;
       s->idle = !s->off;
       sva_compact(s);
@@ -3388,6 +3428,7 @@ unsigned sva_tick(sva_t *s, uint64_t leaves, int disable)
    else if (disable == 2) {
       // The attempts which were in progress when the condition was true
       // are aborted but a new attempt starts at this tick
+      s->cov_disabled += s->nlive;
       s->nlive = 0;
    }
 
@@ -3398,8 +3439,10 @@ unsigned sva_tick(sva_t *s, uint64_t leaves, int disable)
 
    // An assertion switched off with $assertoff starts no new attempts but
    // those already in progress go on (20.12)
-   if (!s->off && (s->kind != SVA_EXPECT || s->nticks == 1))
+   if (can_start) {
+      s->cov_attempts++;
       s->live[s->nlive++] = s->nticks - 1;
+   }
 
    unsigned fails = 0, passes = 0, vpasses = 0, keep = 0;
    for (unsigned i = 0; i < s->nlive; i++) {
@@ -3470,6 +3513,10 @@ unsigned sva_tick(sva_t *s, uint64_t leaves, int disable)
    s->vpasses = vpasses;
    s->fails = fails;
 
+   s->cov_passes += passes;
+   s->cov_vacuous += vpasses;
+   s->cov_failures += fails;
+
    // A vacuous success only matters where it runs a statement.  The
    // process must not sleep while new attempts are switched off as it
    // would not see them switched back on.
@@ -3521,7 +3568,7 @@ int sva_nleaves(const sva_t *s)
    return max_leaf + 1;
 }
 
-bool sva_probe_quiet(const sva_t *s, uint64_t *quiet_bits, int max_leaves)
+bool sva_probe_quiet(sva_t *s, uint64_t *quiet_bits, int max_leaves)
 {
    if (s == NULL || quiet_bits == NULL || s->root < 0)
       return false;
@@ -3542,6 +3589,7 @@ bool sva_probe_quiet(const sva_t *s, uint64_t *quiet_bits, int max_leaves)
    const unsigned nmasks = 1u << nleaves;
    const unsigned nwords = (nmasks + 63u) / 64u;
    memset(quiet_bits, 0, nwords * sizeof(uint64_t));
+   memset(s->quiet_vac_bits, 0, sizeof(s->quiet_vac_bits));
 
    // Scratch clone of the checker AST in clean idle / default control state.
    // Not registered in all_svas and armed_ptr is NULL so probing is pure.
@@ -3591,6 +3639,8 @@ bool sva_probe_quiet(const sva_t *s, uint64_t *quiet_bits, int max_leaves)
 
       if (quiet) {
          quiet_bits[mask >> 6] |= UINT64_C(1) << (mask & 63u);
+         if (scratch.vpasses > 0)
+            s->quiet_vac_bits[mask >> 6] |= UINT64_C(1) << (mask & 63u);
          any_quiet = true;
       }
    }
@@ -3640,4 +3690,87 @@ bool sva_was_quiet(const sva_t *s)
        && ((s->pass_nv && s->passes > 0) || (s->pass_vac && s->vpasses > 0)))
       return false;
    return true;
+}
+
+void sva_set_cover(sva_t *s, int32_t *counters, int32_t tag, uint8_t kind)
+{
+   if (s == NULL)
+      return;
+   s->cov_counters = counters;
+   s->cov_tag = tag;
+   s->cov_kind = kind;
+}
+
+sva_quiet_outcome_t sva_quiet_outcome(const sva_t *s, uint64_t leaves,
+                                      int disable)
+{
+   if (s == NULL || s->off || s->kind == SVA_EXPECT)
+      return SVA_Q_NONE;
+   if (disable == 1)
+      return SVA_Q_DISABLED;
+   if (s->kind == SVA_COVER_PROPERTY || s->kind == SVA_COVER_SEQUENCE)
+      return SVA_Q_COVER_NOHIT;
+   if (leaves < (UINT64_C(1) << SVA_QUIET_MAX_LEAVES)
+       && ((s->quiet_vac_bits[leaves >> 6] >> (leaves & 63u)) & 1u))
+      return SVA_Q_VACUOUS;
+   return SVA_Q_PASS_NV;
+}
+
+void sva_account_outcome(sva_t *s, sva_quiet_outcome_t outcome, uint64_t count)
+{
+   if (s == NULL || count == 0)
+      return;
+
+   switch (outcome) {
+   case SVA_Q_PASS_NV:
+      s->cov_attempts += count;
+      s->cov_passes += count;
+      break;
+   case SVA_Q_VACUOUS:
+      s->cov_attempts += count;
+      s->cov_vacuous += count;
+      break;
+   case SVA_Q_DISABLED:
+      s->cov_attempts += count;
+      s->cov_disabled += count;
+      break;
+   case SVA_Q_COVER_NOHIT:
+      s->cov_attempts += count;
+      break;
+   case SVA_Q_NONE:
+   default:
+      break;
+   }
+}
+
+static inline void sva_add_sat(int32_t *dst, uint64_t delta)
+{
+   if (delta == 0)
+      return;
+   const int32_t add = delta > INT32_MAX ? INT32_MAX : (int32_t)delta;
+   *dst = saturate_add(*dst, add);
+}
+
+void sva_flush_cover(void)
+{
+   for (unsigned i = 0; i < nsvas; i++) {
+      sva_t *s = all_svas[i];
+      if (s->cov_counters != NULL && s->cov_kind != SVA_COV_NONE) {
+         if (s->cov_kind == SVA_COV_ASSERTION) {
+            sva_add_sat(&(s->cov_counters[s->cov_tag + 0]), s->cov_attempts);
+            sva_add_sat(&(s->cov_counters[s->cov_tag + 1]), s->cov_passes);
+            sva_add_sat(&(s->cov_counters[s->cov_tag + 2]), s->cov_vacuous);
+            sva_add_sat(&(s->cov_counters[s->cov_tag + 3]), s->cov_failures);
+            sva_add_sat(&(s->cov_counters[s->cov_tag + 4]), s->cov_disabled);
+         }
+         else if (s->cov_kind == SVA_COV_FUNCTIONAL) {
+            sva_add_sat(&(s->cov_counters[s->cov_tag]), s->cov_passes);
+         }
+      }
+      s->cov_attempts = 0;
+      s->cov_passes   = 0;
+      s->cov_vacuous  = 0;
+      s->cov_failures = 0;
+      s->cov_disabled = 0;
+   }
 }

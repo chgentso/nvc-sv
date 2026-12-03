@@ -1906,7 +1906,9 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
       access_imply_full("--load");
    if (opt_get_int(OPT_DEBUG_STMTS))
       access_imply_full("--debug-stmts");
-   if (state->cover != NULL)
+   if (cover_enabled(state->cover, COVER_MASK_STMT | COVER_MASK_BRANCH
+                     | COVER_MASK_EXPRESSION | COVER_MASK_TOGGLE
+                     | COVER_MASK_STATE))
       access_imply_read_all("--cover");
    access_finalise();
 

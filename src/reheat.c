@@ -482,7 +482,8 @@ static void reheat_lower_verilog_all(tree_t top, int ntops,
    // Phase 1 (serial): deterministic driver discovery, coverage bind, ifaces
    const bool cover_tags =
       cover_enabled(ctx->cover, COVER_MASK_STMT | COVER_MASK_BRANCH
-                    | COVER_MASK_TOGGLE);
+                    | COVER_MASK_TOGGLE | COVER_MASK_ASSERTION
+                    | COVER_MASK_FUNCTIONAL);
    for (unsigned i = 0; i < col.insts.count; i++) {
       reheat_inst_t *item = &col.insts.items[i];
       reheat_set_find_mod(ctx->has_config, item->lib);
@@ -598,7 +599,9 @@ static void reheat_block(tree_t b, const reheat_ctx_t *parent)
          else if (have_inst && ctx.cover != NULL
                   && cover_enabled(ctx.cover, COVER_MASK_STMT
                                    | COVER_MASK_BRANCH
-                                   | COVER_MASK_TOGGLE)
+                                   | COVER_MASK_TOGGLE
+                                   | COVER_MASK_ASSERTION
+                                   | COVER_MASK_FUNCTIONAL)
                   && !hset_contains(ctx.instances, body)) {
             vlog_cover_bind(body, ctx.cover,
                             reheat_cover_scope(ctx.cover, ctx.dotted));

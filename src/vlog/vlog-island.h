@@ -423,7 +423,10 @@ vlog_node_t vlog_island_inst_mod(vlog_node_t list);
 bool vlog_island_body_is_mixed(vlog_node_t body);
 vlog_island_plan_t *vlog_island_analyze(vlog_node_t body, bool is_mixed);
 vlog_island_plan_t *vlog_island_analyze_flat(vlog_node_t body, bool is_mixed);
+vlog_island_plan_t *vlog_island_analyze_ex(vlog_node_t body, bool is_mixed,
+                                           bool flat, bool no_assert_report);
 vlog_island_plan_t *vlog_island_analyze_gen_ccones(vlog_node_t body);
+bool vlog_island_stmt_has_imm_assert(vlog_node_t s);
 vlog_node_t vlog_island_event_ctrl(vlog_node_t s);
 vlog_node_t vlog_island_orig_node(const vlog_island_t *isl, vlog_node_t v);
 void vlog_island_plan_free(vlog_island_plan_t *plan);

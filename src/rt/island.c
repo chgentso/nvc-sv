@@ -14993,8 +14993,14 @@ static bool island_eval_ccones_inner(jit_t *jit, rt_model_t *m,
             continue;
          }
 
-         if (fast_quiet)
+         if (fast_quiet) {
+            if (cc->sva != NULL)
+               sva_account_outcome(cc->sva,
+                                   sva_quiet_outcome(cc->sva, leaf_mask,
+                                                     disable_val),
+                                   1);
             continue;
+         }
 
          if (likely(cc->sva != NULL && cc->proc != NULL))
             rt_model_push_sva_batch(m, cc->sva, leaf_mask, disable_val,

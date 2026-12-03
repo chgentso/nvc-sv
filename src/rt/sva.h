@@ -131,11 +131,28 @@ void sva_set_label(sva_t *s, const char *label);
 void sva_control(int ctype, unsigned atype, unsigned dtype, int levels,
                  const char *label);
 
+typedef enum {
+   SVA_Q_NONE = 0,
+   SVA_Q_PASS_NV,
+   SVA_Q_VACUOUS,
+   SVA_Q_DISABLED,
+   SVA_Q_COVER_NOHIT,
+} sva_quiet_outcome_t;
+
+#define SVA_COV_NONE       0
+#define SVA_COV_ASSERTION  1
+#define SVA_COV_FUNCTIONAL 2
+
 int sva_nleaves(const sva_t *s);
-bool sva_probe_quiet(const sva_t *s, uint64_t *quiet_bits, int max_leaves);
+bool sva_probe_quiet(sva_t *s, uint64_t *quiet_bits, int max_leaves);
 void sva_set_notify(sva_t *s, uint8_t *armed_ptr);
 sva_t *sva_for_proc(const void *proc);
 bool sva_has_action(const sva_t *s);
 bool sva_was_quiet(const sva_t *s);
+void sva_set_cover(sva_t *s, int32_t *counters, int32_t tag, uint8_t kind);
+sva_quiet_outcome_t sva_quiet_outcome(const sva_t *s, uint64_t leaves,
+                                      int disable);
+void sva_account_outcome(sva_t *s, sva_quiet_outcome_t outcome, uint64_t count);
+void sva_flush_cover(void);
 
 #endif  // _RT_SVA_H

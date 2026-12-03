@@ -158,6 +158,7 @@ struct _svsim_model {
    uint32_t           *cc_shadow_b;       // [isl->nsigs] shadow b_off
    uint32_t            cc_shadow_bytes;   // Per-instance shadow buffer size
    bool                is_gen_body;       // C-cone-only model for VLOG_F_GEN_BODY
+   bool                assert_cover;      // Keep immediate assert/assume in kernel
    u32_list_t          dead_reports;      // 1-based proc_ids of dead R-cones
    u32_list_t          dead_report_procs; // isl->procs indices of dead R-cones
    uint32_t           *proc_cone;  // [isl->nprocs] or SVSIM_NONE
@@ -649,7 +650,8 @@ static void classify_procs(svsim_model_t *m, mir_unit_t *inst_mu)
 
       if (ip->kind == IPROC_REPORT) {
          vlog_node_t reg = ip->from_gen ? ip->orig_stmt : ip->stmt;
-         bool ok = reg != NULL && vlog_has_ident(reg)
+         bool ok = !(m->assert_cover && vlog_island_stmt_has_imm_assert(ip->stmt))
+            && reg != NULL && vlog_has_ident(reg)
             && ip->domain_id < isl->ndomains
             && isl->domains[ip->domain_id].clk_sig >= 0
             && vlog_island_report_lowerable(isl, ip, sig_map, inst_mu);
@@ -3223,9 +3225,11 @@ static void svsim_takeover(vlog_svsim_ctx_t *ctx, const svsim_desc_t *d)
 
 static svsim_model_t *svsim_model_build(vlog_node_t body, ident_t qual,
                                         bool is_mixed, mir_unit_t *inst_mu,
-                                        hset_t *hide, svsim_fallback_t *why)
+                                        bool assert_cover, hset_t *hide,
+                                        svsim_fallback_t *why)
 {
-   vlog_island_plan_t *plan = vlog_island_analyze_flat(body, is_mixed);
+   vlog_island_plan_t *plan =
+      vlog_island_analyze_ex(body, is_mixed, true, assert_cover);
    if (plan->nislands == 0 && plan->nccones == 0) {
       vlog_island_plan_free(plan);
       *why = SVSIM_FB_NO_CONES;
@@ -3237,6 +3241,7 @@ static svsim_model_t *svsim_model_build(vlog_node_t body, ident_t qual,
    svsim_model_t *m = xcalloc(sizeof(svsim_model_t));
    m->body = body;
    m->qual = qual;
+   m->assert_cover = assert_cover;
    m->plan = plan;
    if (plan->nislands == 1)
       m->isl = plan->islands[0];
@@ -3298,7 +3303,8 @@ static nvc_lock_t svsim_stats_lock = 0;
 
 vlog_svsim_ctx_t *vlog_svsim_prepare(vlog_node_t body, ident_t qual,
                                      bool is_mixed, mir_unit_t *inst_mu,
-                                     bool cover_counts, hset_t *hide)
+                                     bool cover_counts, bool assert_cover,
+                                     hset_t *hide)
 {
    svsim_fallback_t why = vlog_svsim_design_fallback(cover_counts);
    if (why == SVSIM_FB_ENGINE_OFF)
@@ -3324,7 +3330,8 @@ vlog_svsim_ctx_t *vlog_svsim_prepare(vlog_node_t body, ident_t qual,
       else if (!vlog_svsim_body_selected(body))
          why = SVSIM_FB_AUTO;
       else
-         m = svsim_model_build(body, qual, is_mixed, inst_mu, hide, &why);
+         m = svsim_model_build(body, qual, is_mixed, inst_mu,
+                               assert_cover, hide, &why);
    }
 
    if (why == SVSIM_FB_NONE) {

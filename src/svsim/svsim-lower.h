@@ -89,7 +89,8 @@ bool vlog_svsim_body_selected(vlog_node_t body);
 // only cones need stay without (vlog_svsim_hidden)
 vlog_svsim_ctx_t *vlog_svsim_prepare(vlog_node_t body, ident_t qual,
                                      bool is_mixed, mir_unit_t *inst_mu,
-                                     bool cover_counts, hset_t *hide);
+                                     bool cover_counts, bool assert_cover,
+                                     hset_t *hide);
 void vlog_svsim_emit_init(vlog_svsim_ctx_t *ctx, mir_unit_t *inst_mu,
                           mir_value_t self);
 void vlog_svsim_emit_gen_binds(mir_context_t *mc, mir_unit_t *mu,

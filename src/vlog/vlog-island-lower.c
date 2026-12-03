@@ -1884,7 +1884,7 @@ static void m2_spec_feedback(vlog_island_m2_t *m2, hash_t *sig_map)
 static vlog_island_lower_ctx_t *
 vlog_island_lower_prepare_internal(vlog_node_t body, bool is_mixed,
                                    mir_unit_t *inst_mu, bool cover_counts,
-                                   bool defer_shared,
+                                   bool assert_cover, bool defer_shared,
                                    vlog_island_plan_t *custom_plan)
 {
    if (cover_counts) {
@@ -1894,7 +1894,7 @@ vlog_island_lower_prepare_internal(vlog_node_t body, bool is_mixed,
 
    const bool allow_upref = (custom_plan != NULL);
    vlog_island_plan_t *plan = custom_plan != NULL
-      ? custom_plan : vlog_island_analyze(body, is_mixed);
+      ? custom_plan : vlog_island_analyze_ex(body, is_mixed, false, assert_cover);
    bool has_orphan_helper = false;
    if (plan != NULL) {
       for (uint32_t i = 0; i < plan->nccone_helpers && !has_orphan_helper; i++)
@@ -1962,6 +1962,7 @@ vlog_island_lower_prepare_internal(vlog_node_t body, bool is_mixed,
          if (m2_proc_eligible(isl, ip, sig_map, inst_mu))
             m2->fused_proc[pidx] = true;
          else if (ip->kind == IPROC_REPORT
+                  && !(assert_cover && vlog_island_stmt_has_imm_assert(ip->stmt))
                   && (ip->report_comb
                       ? vlog_island_comb_report_lowerable(isl, ip, sig_map,
                                                           inst_mu)
@@ -2659,19 +2660,23 @@ vlog_island_lower_prepare_internal(vlog_node_t body, bool is_mixed,
 vlog_island_lower_ctx_t *vlog_island_lower_prepare(vlog_node_t body,
                                                    bool is_mixed,
                                                    mir_unit_t *inst_mu,
-                                                   bool cover_counts)
+                                                   bool cover_counts,
+                                                   bool assert_cover)
 {
    return vlog_island_lower_prepare_internal(body, is_mixed, inst_mu,
-                                             cover_counts, false, NULL);
+                                             cover_counts, assert_cover,
+                                             false, NULL);
 }
 
 vlog_island_lower_ctx_t *vlog_island_lower_prepare_deferred(vlog_node_t body,
                                                             bool is_mixed,
                                                             mir_unit_t *inst_mu,
-                                                            bool cover_counts)
+                                                            bool cover_counts,
+                                                            bool assert_cover)
 {
    return vlog_island_lower_prepare_internal(body, is_mixed, inst_mu,
-                                             cover_counts, true, NULL);
+                                             cover_counts, assert_cover,
+                                             true, NULL);
 }
 
 vlog_island_lower_ctx_t *vlog_island_lower_prepare_gen_ccones(vlog_node_t body,
@@ -2685,7 +2690,8 @@ vlog_island_lower_ctx_t *vlog_island_lower_prepare_gen_ccones(vlog_node_t body,
    if (plan == NULL)
       return NULL;
    return vlog_island_lower_prepare_internal(body, false, inst_mu,
-                                             cover_counts, defer_shared, plan);
+                                             cover_counts, false,
+                                             defer_shared, plan);
 }
 
 void vlog_island_lower_resolve_shared(vlog_island_lower_ctx_t *ctx,

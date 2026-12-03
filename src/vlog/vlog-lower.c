@@ -346,7 +346,8 @@ static void vlog_cover_count(vlog_gen_t *g, vlog_node_t v,
    if (mir_is_null(counters))
       return;
 
-   if (kind == COV_ITEM_STMT)
+   if (kind == COV_ITEM_STMT || kind == COV_ITEM_ASSERTION
+       || kind == COV_ITEM_FUNCTIONAL)
       mir_build_cover_stmt(g->mu, counters, tag + add);
    else
       mir_build_cover_branch(g->mu, counters, tag + add);
@@ -18201,6 +18202,30 @@ static void vlog_lower_property_init(vlog_gen_t *g, vlog_node_t v)
       vlog_str_call(g, "__sv_sva_label", t_offset, largs, 2);
    }
 
+   uint32_t cov_tag = 0;
+   uint8_t cov_kind = SVA_COV_NONE;
+   if (vlog_kind(v) == V_COVER) {
+      if (vlog_cover_get_tag(g, v, COV_ITEM_FUNCTIONAL, &cov_tag))
+         cov_kind = SVA_COV_FUNCTIONAL;
+   }
+   else if (vlog_cover_get_tag(g, v, COV_ITEM_ASSERTION, &cov_tag)) {
+      cov_kind = SVA_COV_ASSERTION;
+   }
+   if (cov_kind != SVA_COV_NONE) {
+      mir_value_t counters = vlog_cover_counters(g);
+      if (!mir_is_null(counters)) {
+         mir_value_t cargs[] = {
+            handle,
+            counters,
+            mir_const(g->mu, t_offset, cov_tag),
+            mir_const(g->mu, t_offset, cov_kind),
+         };
+         mir_value_t cres = mir_build_fcall(g->mu, ident_new("__sv_sva_cover"),
+                                            t_offset, MIR_NULL_STAMP, cargs, 4);
+         mir_build_consume(g->mu, cres);
+      }
+   }
+
    mir_value_t var = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
                                  ident_uniq("sva"), 0);
    mir_build_store(g->mu, var, handle);
@@ -18476,7 +18501,14 @@ static mir_value_t vlog_lower_edge_test(vlog_gen_t *g, vlog_node_t event)
 static void vlog_sva_sleep(vlog_gen_t *g, vlog_node_t v, mir_block_t chk_bb)
 {
    // An assertion with nothing pending cannot report anything until a
-   // value it samples changes, so wait for that instead of each clock edge
+   // value it samples changes, so wait for that instead of each clock edge.
+   // When assertion or functional coverage is bound to this directive, keep
+   // waking every clock edge so quiet vacuous/disabled ticks are counted
+   // identically to the island and svsim fast engines.
+
+   if (vlog_cover_have(g, v, COV_ITEM_ASSERTION)
+       || vlog_cover_have(g, v, COV_ITEM_FUNCTIONAL))
+      return;
 
    vlog_node_t spec = vlog_value(v);
    if (vlog_has_left(spec) && !vlog_sva_can_sleep_on(vlog_left(spec)))
@@ -19157,7 +19189,9 @@ static void vlog_lower_assert(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
    assert(nconds <= 2);
 
    if (vlog_kind(v) == V_COVER) {
-      if (nconds == 0)
+      const bool have_cov = !g->dry_report
+         && vlog_cover_have(g, v, COV_ITEM_FUNCTIONAL);
+      if (nconds == 0 && !have_cov)
          return;
 
       mir_block_t then_bb = mir_add_block(g->mu);
@@ -19167,7 +19201,11 @@ static void vlog_lower_assert(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 
       mir_set_cursor(g->mu, then_bb, MIR_APPEND);
 
-      vlog_lower_stmts(g, vlog_cond(v, 0), gs);
+      if (have_cov)
+         vlog_cover_count(g, v, COV_ITEM_FUNCTIONAL, 0);
+
+      if (nconds > 0)
+         vlog_lower_stmts(g, vlog_cond(v, 0), gs);
 
       if (!mir_block_finished(g->mu, MIR_NULL_BLOCK))
          mir_build_jump(g->mu, exit_bb);
@@ -19176,7 +19214,13 @@ static void vlog_lower_assert(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
       return;
    }
 
-   if (nconds == 0) {
+   const bool have_cov = !g->dry_report
+      && vlog_cover_have(g, v, COV_ITEM_ASSERTION);
+
+   if (have_cov)
+      vlog_cover_count(g, v, COV_ITEM_ASSERTION, 0);
+
+   if (nconds == 0 && !have_cov) {
       if (g->verify_proc_id != 0) {
          mir_block_t fail_bb = mir_add_block(g->mu);
          mir_block_t exit_bb = mir_add_block(g->mu);
@@ -19201,12 +19245,19 @@ static void vlog_lower_assert(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 
       mir_set_cursor(g->mu, then_bb, MIR_APPEND);
 
-      vlog_lower_stmts(g, vlog_cond(v, 0), gs);
+      if (have_cov)
+         vlog_cover_count(g, v, COV_ITEM_ASSERTION, 1);
+
+      if (nconds > 0)
+         vlog_lower_stmts(g, vlog_cond(v, 0), gs);
 
       if (!mir_block_finished(g->mu, MIR_NULL_BLOCK))
          mir_build_jump(g->mu, exit_bb);
 
       mir_set_cursor(g->mu, else_bb, MIR_APPEND);
+
+      if (have_cov)
+         vlog_cover_count(g, v, COV_ITEM_ASSERTION, 3);
 
       if (nconds == 2)
          vlog_lower_stmts(g, vlog_cond(v, 1), gs);
@@ -43748,6 +43799,10 @@ static void vlog_hide_init_ref_cb(vlog_node_t v, void *context)
       hset_insert(context, vlog_ref(v));
 }
 
+#define VLOG_COVER_ISLAND_FB_MASK                                       \
+   (COVER_MASK_STMT | COVER_MASK_BRANCH | COVER_MASK_EXPRESSION         \
+    | COVER_MASK_TOGGLE | COVER_MASK_STATE)
+
 static hset_t *vlog_svsim_hide_set(vlog_node_t body, tree_t trans,
                                    mir_unit_t *mu, cover_data_t *cover,
                                    hset_t *alias_nets)
@@ -43759,7 +43814,8 @@ static hset_t *vlog_svsim_hide_set(vlog_node_t body, tree_t trans,
 
    svsim_plan_t *plan = svsim_plan_current();
    if (plan == NULL
-       || vlog_svsim_design_fallback(cover_enabled(cover, COVER_MASK_ALL))
+       || vlog_svsim_design_fallback(
+             cover_enabled(cover, VLOG_COVER_ISLAND_FB_MASK))
           != SVSIM_FB_NONE
        || (vlog_flags(body) & (VLOG_F_GEN_BODY | VLOG_F_INTERFACE))
        || vlog_instance_is_mixed(body, trans)
@@ -43873,7 +43929,8 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
 
    // The tags of the items are needed to lower the declarations
    if (!sv_elab_only && cover_enabled(cover, COVER_MASK_STMT | COVER_MASK_BRANCH
-                      | COVER_MASK_TOGGLE) && !cover_is_null(cscope))
+                      | COVER_MASK_TOGGLE | COVER_MASK_ASSERTION
+                      | COVER_MASK_FUNCTIONAL) && !cover_is_null(cscope))
       vlog_cover_bind(body, cover, cscope);
 
    hash_t *map = hash_new(16);
@@ -43960,7 +44017,8 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
    }
 
    const bool cover_counts =
-      cover_enabled(cover, COVER_MASK_STMT | COVER_MASK_BRANCH);
+      cover_enabled(cover, COVER_MASK_STMT | COVER_MASK_BRANCH
+                    | COVER_MASK_ASSERTION | COVER_MASK_FUNCTIONAL);
 
    if (cover_counts && !cover_is_null(cscope)) {
       // The counters of the instance are passed by the block which
@@ -44204,13 +44262,18 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
    if (is_gen_body && islands_enabled && parent != NULL)
       vlog_island_register_gen_scope(mc, qual, parent);
 
+   const bool island_cover_fb =
+      cover_enabled(cover, VLOG_COVER_ISLAND_FB_MASK);
+   const bool assert_cover =
+      cover_enabled(cover, COVER_MASK_ASSERTION | COVER_MASK_FUNCTIONAL);
+
    if (islands_enabled && !is_gen_body) {
       const bool is_mixed = vlog_instance_is_mixed(body, trans);
-      // Any coverage observes the kernel signals: the design falls back
+      // Code coverage observes kernel signals: the design falls back.
+      // Assertion/functional coverage keeps fast engines active.
       vlog_island_set_pending(hide);
       st->svsim_ctx = vlog_svsim_prepare(body, qual, is_mixed, mu,
-                                         cover_enabled(cover, COVER_MASK_ALL),
-                                         hide);
+                                         island_cover_fb, assert_cover, hide);
       vlog_island_set_pending(NULL);
 
       if (hide != NULL) {
@@ -44237,20 +44300,22 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
       if (vlog_svsim_islands_needed(st->svsim_ctx))
          st->island_ctx = defer_shared
             ? vlog_island_lower_prepare_deferred(body, is_mixed, mu,
-                                                 cover_counts)
-            : vlog_island_lower_prepare(body, is_mixed, mu, cover_counts);
+                                                 island_cover_fb, assert_cover)
+            : vlog_island_lower_prepare(body, is_mixed, mu,
+                                        island_cover_fb, assert_cover);
 
       if (st->island_ctx != NULL && st->island_ctx->plan != NULL)
          vlog_register_plan_ccones(mc, qual, st->island_ctx->plan,
                                    st->island_ctx);
       else if (st->svsim_ctx != NULL && vlog_body_has_sva_procs(body)) {
-         vlog_island_plan_t *cplan = vlog_island_analyze_flat(body, is_mixed);
+         vlog_island_plan_t *cplan =
+            vlog_island_analyze_ex(body, is_mixed, true, assert_cover);
          vlog_register_plan_ccones(mc, qual, cplan, NULL);
          vlog_island_plan_free(cplan);
       }
    }
    else if (islands_enabled && is_gen_body
-            && vlog_svsim_design_fallback(cover_enabled(cover, COVER_MASK_ALL))
+            && vlog_svsim_design_fallback(island_cover_fb)
                != SVSIM_FB_NONE
             && vlog_body_has_sva_procs(body)) {
       bool parent_owns = false;
@@ -44263,7 +44328,7 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
       }
       if (!parent_owns) {
          st->island_ctx = vlog_island_lower_prepare_gen_ccones(
-            body, mu, cover_counts, defer_shared);
+            body, mu, island_cover_fb, defer_shared);
          if (st->island_ctx != NULL && st->island_ctx->plan != NULL)
             vlog_register_plan_ccones(mc, qual, st->island_ctx->plan,
                                       st->island_ctx);

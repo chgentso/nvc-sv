@@ -129,8 +129,9 @@ typedef struct {
    A(vlog_node_t)     gen_ext_stmts;
    hset_t            *expanded_gens;
    hash_t            *gen_orig_map;
-   bool               flat;          // One island, no size budget
-   bool               gen_ccone;     // C-cone-only generate-body analysis
+   bool               flat;             // One island, no size budget
+   bool               gen_ccone;        // C-cone-only generate-body analysis
+   bool               no_assert_report; // Keep immediate assert/assume in kernel
 } analyze_ctx_t;
 
 const char *vlog_island_sig_eject_str(island_sig_eject_reason_t r)
@@ -3224,7 +3225,8 @@ static bool check_stmt(check_ctx_t *cc, vlog_node_t v)
 
    case V_ASSERT:
    case V_ASSUME:
-      if (cc->allow_report && vlog_subkind(v) == V_ASSERT_SIMPLE
+      if (cc->allow_report && !cc->ctx->no_assert_report
+          && vlog_subkind(v) == V_ASSERT_SIMPLE
           && vlog_kind(vlog_value(v)) != V_PROP_SPEC) {
          if (!check_expr(cc, vlog_value(v)))
             return false;
@@ -7444,7 +7446,7 @@ static void analyze_ccones(const analyze_ctx_t *ctx, vlog_island_plan_t *plan)
 }
 
 static vlog_island_plan_t *island_analyze(vlog_node_t body, bool is_mixed,
-                                          bool flat)
+                                          bool flat, bool no_assert_report)
 {
    assert(vlog_kind(body) == V_INST_BODY);
 
@@ -7462,9 +7464,10 @@ static vlog_island_plan_t *island_analyze(vlog_node_t body, bool is_mixed,
    }
 
    analyze_ctx_t ctx = {
-      .body     = body,
-      .is_mixed = is_mixed,
-      .flat     = flat,
+      .body             = body,
+      .is_mixed         = is_mixed,
+      .flat             = flat,
+      .no_assert_report = no_assert_report,
    };
 
    collect_module_sigs(&ctx);
@@ -7551,16 +7554,42 @@ static vlog_island_plan_t *island_analyze(vlog_node_t body, bool is_mixed,
    return plan;
 }
 
+vlog_island_plan_t *vlog_island_analyze_ex(vlog_node_t body, bool is_mixed,
+                                           bool flat, bool no_assert_report)
+{
+   return island_analyze(body, is_mixed, flat, no_assert_report);
+}
+
 vlog_island_plan_t *vlog_island_analyze(vlog_node_t body, bool is_mixed)
 {
-   return island_analyze(body, is_mixed, false);
+   return island_analyze(body, is_mixed, false, false);
 }
 
 // Analysis for --sv-engine=fast: all eligible processes in one island
 // whatever its size, with the bit ranges each process writes and reads
 vlog_island_plan_t *vlog_island_analyze_flat(vlog_node_t body, bool is_mixed)
 {
-   return island_analyze(body, is_mixed, true);
+   return island_analyze(body, is_mixed, true, false);
+}
+
+static void imm_assert_scan_cb(vlog_node_t v, void *ctx)
+{
+   bool *found = ctx;
+   if (*found)
+      return;
+   const vlog_kind_t k = vlog_kind(v);
+   if ((k == V_ASSERT || k == V_ASSUME || k == V_COVER)
+       && vlog_subkind(v) == V_ASSERT_SIMPLE
+       && (!vlog_has_value(v) || vlog_kind(vlog_value(v)) != V_PROP_SPEC))
+      *found = true;
+}
+
+bool vlog_island_stmt_has_imm_assert(vlog_node_t s)
+{
+   bool found = false;
+   if (s != NULL)
+      vlog_visit(s, imm_assert_scan_cb, &found);
+   return found;
 }
 
 static void gen_ccone_collect_ext_sig_cb(vlog_node_t v, void *user)

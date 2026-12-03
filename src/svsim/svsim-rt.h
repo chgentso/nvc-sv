@@ -163,6 +163,7 @@ bool rt_svsim_has_commits(rt_svsim_mgr_t *mgr);
 void rt_svsim_commit(rt_model_t *m, rt_svsim_mgr_t *mgr);
 bool rt_svsim_has_ccone_pend(rt_svsim_mgr_t *mgr);
 void rt_svsim_eval_ccones(rt_model_t *m, rt_svsim_mgr_t *mgr);
+void rt_svsim_flush_cover(rt_svsim_mgr_t *mgr);
 
 // External access to svsim-owned signals (forwarded from island.c)
 void rt_svsim_sync_to_signal(rt_model_t *m, rt_signal_t *sig);

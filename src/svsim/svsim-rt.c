@@ -244,6 +244,8 @@ typedef struct {
    uint32_t cc_active_hi; // Active C-cones in ccmem[cc_lo..cc_active_hi)
    uint32_t serial;     // Delta serial it is queued for, or 0
    uint32_t narmed;     // Armed members (svsim_arm)
+   uint32_t pend_ticks; // Clock ticks queued for Observed phase
+   uint64_t ticks;      // Committed Observed clock ticks
 } svsim_egroup_t;
 
 // Armed flip-flop skipping: an FF cone whose read set did not change
@@ -322,7 +324,12 @@ typedef struct {
    uint8_t      last_quiet;     // Previous eval was quiet & inputs clean
    uint8_t      inputs_dirty;   // Any sampled/disable input changed
    uint8_t      cc_parked;      // Parked in ccmem[eg->cc_active_hi..eg->cc_hi)
+   uint8_t      park_outcome;   // Last quiet outcome (sva_quiet_outcome_t)
+   uint8_t      pend_inline_outcome; // Outcome for pend_inline_ticks
+   uint8_t      in_ccone_pend;  // Already queued in mgr->ccone_pend
    int64_t      dirty_step;     // Last time step (fs) an input changed
+   uint32_t     pend_inline_ticks; // Inline fast-skip ticks pending Observed
+   uint64_t     parked_at_tick; // eg->ticks when parked
    rt_proc_t   *proc;
    sva_t       *sva;
    uint8_t     *hist_buf;       // [ccd->hist_bytes] or NULL
@@ -551,6 +558,8 @@ struct _rt_svsim_mgr {
    bool                  shadow_full_sync; // Sync all sampled copies on next step
    int64_t               shadow_step;    // Time step (fs) of current shadow
    u32_list_t            ccone_pend;     // Pending C-cones for Observed phase
+   u32_list_t            ccone_eg_pend;  // Edge groups with pending ticks
+   u32_list_t            ccone_inline_pend; // C-cones with pending inline skips
    u32_list_t            cc_dis_dirty;   // Deferred disable nets touched inside JIT
    A(rt_proc_t *)        ccone_wakes;    // Kernel action-tail procs to wake
    uint64_t              n_ccone_evals;
@@ -3047,8 +3056,13 @@ static bool svsim_sample_ffs(rt_svsim_mgr_t *mgr)
    const bool own = mgr->report_own;
    const bool cc_active = mgr->ccone_own || verify;
    for (unsigned i = 0; i < trig->count; i++) {
-      const svsim_egroup_t *eg = &(mgr->groups[trig->items[i]]);
+      svsim_egroup_t *eg = &(mgr->groups[trig->items[i]]);
       if (unlikely(eg->cc_hi > eg->cc_lo) && cc_active) {
+         if (likely(!verify)) {
+            if (eg->pend_ticks == 0)
+               APUSH(mgr->ccone_eg_pend, trig->items[i]);
+            eg->pend_ticks++;
+         }
          const uint32_t end = unlikely(verify) ? eg->cc_hi : eg->cc_active_hi;
          if (likely(!verify)) {
             const uint32_t parked = eg->cc_hi - end;
@@ -3068,6 +3082,13 @@ static bool svsim_sample_ffs(rt_svsim_mgr_t *mgr)
                               || !model_svsim_read_int_sig(cc->dis_sig)))) {
                   mgr->n_ccone_evals++;
                   mgr->n_ccone_skips++;
+                  if (cc->sva != NULL && cc->park_outcome != SVA_Q_NONE) {
+                     if (cc->pend_inline_ticks == 0) {
+                        cc->pend_inline_outcome = cc->park_outcome;
+                        APUSH(mgr->ccone_inline_pend, cci);
+                     }
+                     cc->pend_inline_ticks++;
+                  }
                   continue;
                }
                if (unlikely(verify)) {
@@ -3075,7 +3096,10 @@ static bool svsim_sample_ffs(rt_svsim_mgr_t *mgr)
                      svsim_bind_ccone(mgr, cc);
                   cc->pre_armed = cc->armed;
                }
-               APUSH(mgr->ccone_pend, cci);
+               if (!cc->in_ccone_pend) {
+                  cc->in_ccone_pend = 1;
+                  APUSH(mgr->ccone_pend, cci);
+               }
             }
          }
       }
@@ -3402,6 +3426,7 @@ static inline void svsim_ccone_park(rt_svsim_mgr_t *mgr, uint32_t cci)
       mgr->ccones[other].eg_pos = pos;
       cc->eg_pos = last;
    }
+   cc->parked_at_tick = eg->ticks;
    cc->cc_parked = 1;
 }
 
@@ -3412,6 +3437,9 @@ static inline void svsim_ccone_unpark(rt_svsim_mgr_t *mgr, uint32_t cci)
       return;
    svsim_egroup_t *eg = &(mgr->groups[cc->eg_idx]);
    assert(eg->cc_active_hi < eg->cc_hi && cc->eg_pos >= eg->cc_active_hi);
+   const uint64_t delta = eg->ticks - cc->parked_at_tick;
+   if (delta > 0 && cc->sva != NULL && cc->park_outcome != SVA_Q_NONE)
+      sva_account_outcome(cc->sva, cc->park_outcome, delta);
    const uint32_t dst = eg->cc_active_hi++;
    const uint32_t pos = cc->eg_pos;
    if (pos != dst) {
@@ -3541,6 +3569,20 @@ static void svsim_mark_ccone_in(rt_svsim_mgr_t *mgr, uint32_t g)
                cc->hist_rem = cc->hist_depth + 1u;
             if (cc->cc_parked)
                svsim_ccone_unpark(mgr, cci);
+            const svsim_egroup_t *eg = &(mgr->groups[cc->eg_idx]);
+            if (eg->pend_ticks > 0 && (mgr->ccone_own || mgr->checker_verify)) {
+               cc->pend_inline_ticks = 0;
+               cc->pend_inline_outcome = SVA_Q_NONE;
+               if (!cc->in_ccone_pend) {
+                  if (unlikely(mgr->checker_verify)) {
+                     if (!cc->bound)
+                        svsim_bind_ccone(mgr, cc);
+                     cc->pre_armed = cc->armed;
+                  }
+                  cc->in_ccone_pend = 1;
+                  APUSH(mgr->ccone_pend, cci);
+               }
+            }
          }
       }
    }
@@ -3567,7 +3609,10 @@ static void svsim_mark_ccone_in(rt_svsim_mgr_t *mgr, uint32_t g)
 
 bool rt_svsim_has_ccone_pend(rt_svsim_mgr_t *mgr)
 {
-   return mgr != NULL && mgr->ccone_pend.count > 0;
+   return mgr != NULL
+      && (mgr->ccone_pend.count > 0
+          || mgr->ccone_eg_pend.count > 0
+          || mgr->ccone_inline_pend.count > 0);
 }
 
 static bool svsim_eval_ccones_inner(rt_model_t *m, rt_svsim_mgr_t *mgr,
@@ -3587,6 +3632,7 @@ static bool svsim_eval_ccones_inner(rt_model_t *m, rt_svsim_mgr_t *mgr,
    for (uint32_t i = 0; i < mgr->ccone_pend.count; i++) {
       const uint32_t cci = mgr->ccone_pend.items[i];
       svsim_ccone_rt_t *cc = &(mgr->ccones[cci]);
+      cc->in_ccone_pend = 0;
       if (!cc->bound)
          svsim_bind_ccone(mgr, cc);
       if (cc->sva == NULL)
@@ -3659,6 +3705,10 @@ static bool svsim_eval_ccones_inner(rt_model_t *m, rt_svsim_mgr_t *mgr,
 
       if (fast_skip) {
          mgr->n_ccone_skips++;
+         const sva_quiet_outcome_t outcome =
+            sva_quiet_outcome(cc->sva, leaf_mask, disable_now);
+         sva_account_outcome(cc->sva, outcome, 1);
+         cc->park_outcome = outcome;
          if (mgr->arm_on && cc->hist_rem == 0 && cc->dirty_step < now) {
             cc->inputs_dirty = 0;
             cc->last_quiet = 1;
@@ -3667,6 +3717,7 @@ static bool svsim_eval_ccones_inner(rt_model_t *m, rt_svsim_mgr_t *mgr,
          continue;
       }
       cc->last_quiet = 0;
+      cc->park_outcome = SVA_Q_NONE;
 
       mgr->n_ccone_ticks++;
       (void)sva_tick(cc->sva, leaf_mask, disable_now);
@@ -3687,7 +3738,28 @@ static bool svsim_eval_ccones_inner(rt_model_t *m, rt_svsim_mgr_t *mgr,
 
 void rt_svsim_eval_ccones(rt_model_t *m, rt_svsim_mgr_t *mgr)
 {
-   if (mgr == NULL || mgr->error || mgr->ccone_pend.count == 0)
+   if (mgr == NULL || mgr->error)
+      return;
+
+   for (uint32_t i = 0; i < mgr->ccone_eg_pend.count; i++) {
+      svsim_egroup_t *eg = &(mgr->groups[mgr->ccone_eg_pend.items[i]]);
+      eg->ticks += eg->pend_ticks;
+      eg->pend_ticks = 0;
+   }
+   mgr->ccone_eg_pend.count = 0;
+
+   for (uint32_t i = 0; i < mgr->ccone_inline_pend.count; i++) {
+      svsim_ccone_rt_t *cc = &(mgr->ccones[mgr->ccone_inline_pend.items[i]]);
+      if (cc->sva != NULL && cc->pend_inline_outcome != SVA_Q_NONE
+          && cc->pend_inline_ticks > 0)
+         sva_account_outcome(cc->sva, cc->pend_inline_outcome,
+                             cc->pend_inline_ticks);
+      cc->pend_inline_ticks = 0;
+      cc->pend_inline_outcome = SVA_Q_NONE;
+   }
+   mgr->ccone_inline_pend.count = 0;
+
+   if (mgr->ccone_pend.count == 0)
       return;
 
    (void)svsim_run_guarded(m, mgr, svsim_eval_ccones_inner, NULL);
@@ -3695,6 +3767,23 @@ void rt_svsim_eval_ccones(rt_model_t *m, rt_svsim_mgr_t *mgr)
       model_svsim_wake_sva_procs(m, mgr->ccone_wakes.items,
                                  mgr->ccone_wakes.count);
       mgr->ccone_wakes.count = 0;
+   }
+}
+
+void rt_svsim_flush_cover(rt_svsim_mgr_t *mgr)
+{
+   if (mgr == NULL)
+      return;
+
+   for (uint32_t i = 0; i < mgr->nccones; i++) {
+      svsim_ccone_rt_t *cc = &(mgr->ccones[i]);
+      if (cc->cc_parked && cc->sva != NULL) {
+         const svsim_egroup_t *eg = &(mgr->groups[cc->eg_idx]);
+         const uint64_t delta = eg->ticks - cc->parked_at_tick;
+         if (delta > 0 && cc->park_outcome != SVA_Q_NONE)
+            sva_account_outcome(cc->sva, cc->park_outcome, delta);
+         cc->parked_at_tick = eg->ticks;
+      }
    }
 }
 
@@ -4684,6 +4773,8 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
    free(mgr->samp_dirty);
    ACLEAR(mgr->shadow_dirty);
    ACLEAR(mgr->ccone_pend);
+   ACLEAR(mgr->ccone_eg_pend);
+   ACLEAR(mgr->ccone_inline_pend);
    ACLEAR(mgr->cc_dis_dirty);
    ACLEAR(mgr->ccone_wakes);
 
@@ -8656,6 +8747,8 @@ static void svsim_reset_ccones(rt_model_t *m, rt_svsim_mgr_t *mgr)
       mgr->samp_dirty[mgr->shadow_dirty.items[i]] = 0;
    mgr->shadow_dirty.count = 0;
    mgr->ccone_pend.count = 0;
+   mgr->ccone_eg_pend.count = 0;
+   mgr->ccone_inline_pend.count = 0;
    mgr->cc_dis_dirty.count = 0;
    mgr->ccone_wakes.count = 0;
 
@@ -8685,8 +8778,11 @@ static void svsim_reset_ccones(rt_model_t *m, rt_svsim_mgr_t *mgr)
       }
    }
 
-   for (uint32_t g = 0; g < mgr->ngroups; g++)
+   for (uint32_t g = 0; g < mgr->ngroups; g++) {
       mgr->groups[g].cc_active_hi = mgr->groups[g].cc_hi;
+      mgr->groups[g].pend_ticks = 0;
+      mgr->groups[g].ticks = 0;
+   }
 
    bool any_hist = false;
    for (uint32_t i = 0; i < mgr->nccones; i++) {
@@ -8696,6 +8792,11 @@ static void svsim_reset_ccones(rt_model_t *m, rt_svsim_mgr_t *mgr)
       cc->last_quiet = 0;
       cc->inputs_dirty = 1;
       cc->cc_parked = 0;
+      cc->park_outcome = SVA_Q_NONE;
+      cc->pend_inline_outcome = SVA_Q_NONE;
+      cc->pend_inline_ticks = 0;
+      cc->in_ccone_pend = 0;
+      cc->parked_at_tick = 0;
       cc->hist_rem = cc->hist_depth > 0 ? cc->hist_depth + 1u : 0u;
       cc->dirty_step = -1;
       if ((cc->flags & SVSIM_CCF_HAS_HIST) && cc->hist_buf != NULL)

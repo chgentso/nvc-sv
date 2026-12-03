@@ -1127,6 +1127,96 @@ START_TEST(test_island_ccone_and_eval)
 }
 END_TEST
 
+START_TEST(test_sva_cov_quiet_and_flush)
+{
+   uint64_t q[SVA_QUIET_WORDS];
+
+   // 1. Overlapping implication a |-> b: quiet vacuity & non-vacuous outcome
+   {
+      sva_t *s = sva_new(SVA_ASSERT, 0);
+      int la = sva_node(s, SVA_LEAF, -1, -1, 0, 0, 0);
+      int lb = sva_node(s, SVA_LEAF, -1, -1, 1, 0, 0);
+      int impl = sva_node(s, V_SVA_IMPL_OVER, la, lb, 0, 0, 0);
+      sva_set_root(s, impl);
+      ck_assert(sva_probe_quiet(s, q, SVA_QUIET_MAX_LEAVES));
+
+      // disable == 1 always classifies SVA_Q_DISABLED unless off
+      ck_assert_int_eq(sva_quiet_outcome(s, 0x0, 1), SVA_Q_DISABLED);
+      ck_assert_int_eq(sva_quiet_outcome(s, 0x0, 0), SVA_Q_VACUOUS);
+      ck_assert_int_eq(sva_quiet_outcome(s, 0x2, 0), SVA_Q_VACUOUS);
+      ck_assert_int_eq(sva_quiet_outcome(s, 0x3, 0), SVA_Q_PASS_NV);
+
+      int32_t counters[5] = { 0, 0, 0, 0, 0 };
+      sva_set_cover(s, counters, 0, SVA_COV_ASSERTION);
+
+      // Account 3 vacuous, 2 non-vacuous, 4 disabled via O(1) outcome
+      sva_account_outcome(s, SVA_Q_VACUOUS, 3);
+      sva_account_outcome(s, SVA_Q_PASS_NV, 2);
+      sva_account_outcome(s, SVA_Q_DISABLED, 4);
+      // Plus regular sva_tick: 1 fail (0x1) and 1 disable (dis=2 with no live)
+      ck_assert_uint_eq(sva_tick(s, 0x1, 0), 1);
+      ck_assert_uint_eq(sva_tick(s, 0x0, 2), 0);
+
+      sva_flush_cover();
+      // attempts = 3 + 2 + 4 + 1 + 1 = 11
+      ck_assert_int_eq(counters[0], 11);
+      ck_assert_int_eq(counters[1], 2);
+      ck_assert_int_eq(counters[2], 4);   // 3 parked + 1 from dis=2 vacuous
+      ck_assert_int_eq(counters[3], 1);
+      ck_assert_int_eq(counters[4], 4);
+
+      // Repeated flush must not double-count
+      sva_flush_cover();
+      ck_assert_int_eq(counters[0], 11);
+      ck_assert_int_eq(counters[1], 2);
+      ck_assert_int_eq(counters[2], 4);
+      ck_assert_int_eq(counters[3], 1);
+      ck_assert_int_eq(counters[4], 4);
+
+      // Pending strong sequence at sva_finish increments cov_failures on flush
+      sva_t *st = sva_new(SVA_ASSERT, 0);
+      int sb = sva_node(st, SVA_LEAF, -1, -1, 0, 0, 0);
+      int d1 = sva_node(st, V_SVA_DELAY, sb, -1, 0, 1, 1);
+      int strong_d1 = sva_node(st, V_SVA_STRONG, d1, -1, 0, 0, 0);
+      int impl2 = sva_node(st, V_SVA_IMPL_OVER, sb, strong_d1, 0, 0, 0);
+      sva_set_root(st, impl2);
+      int32_t st_cnt[5] = { 0, 0, 0, 0, 0 };
+      sva_set_cover(st, st_cnt, 0, SVA_COV_ASSERTION);
+      ck_assert_uint_eq(sva_tick(st, 0x1, 0), 0);
+      ck_assert_uint_eq(sva_finish(st), 1);
+      sva_flush_cover();
+      ck_assert_int_eq(st_cnt[0], 1);
+      ck_assert_int_eq(st_cnt[1], 0);
+      ck_assert_int_eq(st_cnt[3], 1);
+
+      sva_free(st);
+      sva_free(s);
+   }
+
+   // 2. Cover property quiet miss and hit flushing into 1 functional counter
+   {
+      sva_t *c = sva_new(SVA_COVER_PROPERTY, 0);
+      int l0 = sva_node(c, SVA_LEAF, -1, -1, 0, 0, 0);
+      sva_set_root(c, l0);
+      ck_assert(sva_probe_quiet(c, q, SVA_QUIET_MAX_LEAVES));
+      ck_assert_int_eq(sva_quiet_outcome(c, 0x0, 0), SVA_Q_COVER_NOHIT);
+      ck_assert_int_eq(sva_quiet_outcome(c, 0x0, 1), SVA_Q_DISABLED);
+
+      int32_t fcnt = 0;
+      sva_set_cover(c, &fcnt, 0, SVA_COV_FUNCTIONAL);
+      sva_account_outcome(c, SVA_Q_COVER_NOHIT, 5);
+      ck_assert_uint_eq(sva_tick(c, 0x1, 0), 0);
+      ck_assert_uint_eq(sva_tick(c, 0x1, 0), 0);
+      sva_flush_cover();
+      ck_assert_int_eq(fcnt, 2);
+      sva_flush_cover();
+      ck_assert_int_eq(fcnt, 2);
+
+      sva_free(c);
+   }
+}
+END_TEST
+
 Suite *get_island_tests(void)
 {
    Suite *s = suite_create("island");
@@ -1142,6 +1232,7 @@ Suite *get_island_tests(void)
    tcase_add_test(tc, test_sva_probe_quiet);
    tcase_add_test(tc, test_sva_set_notify);
    tcase_add_test(tc, test_island_ccone_and_eval);
+   tcase_add_test(tc, test_sva_cov_quiet_and_flush);
    suite_add_tcase(s, tc);
 
    return s;

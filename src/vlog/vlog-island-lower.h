@@ -115,11 +115,13 @@ typedef struct {
 vlog_island_lower_ctx_t *vlog_island_lower_prepare(vlog_node_t body,
                                                    bool is_mixed,
                                                    mir_unit_t *inst_mu,
-                                                   bool cover_counts);
+                                                   bool cover_counts,
+                                                   bool assert_cover);
 vlog_island_lower_ctx_t *vlog_island_lower_prepare_deferred(vlog_node_t body,
                                                             bool is_mixed,
                                                             mir_unit_t *inst_mu,
-                                                            bool cover_counts);
+                                                            bool cover_counts,
+                                                            bool assert_cover);
 vlog_island_lower_ctx_t *vlog_island_lower_prepare_gen_ccones(vlog_node_t body,
                                                               mir_unit_t *inst_mu,
                                                               bool cover_counts,

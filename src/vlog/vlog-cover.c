@@ -30,6 +30,7 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <stdlib.h>
+#include <string.h>
 
 // Code coverage for the statements and branches of a Verilog instance.  The
 // walk below runs in two modes over the same code: create makes the scopes
@@ -57,6 +58,8 @@ typedef struct {
    hash_t *stmt;
    hash_t *branch;
    hash_t *toggle;
+   hash_t *assert;
+   hash_t *func;
 } body_tags_t;
 
 typedef struct {
@@ -236,25 +239,151 @@ static void vlog_cover_flag_bins(vlog_cover_t *g, cover_obj_t item,
    }
 }
 
-static bool vlog_cover_is_property(vlog_node_t p)
+static vlog_node_t vlog_cover_property_stmt(vlog_node_t p)
 {
-   // An always process made for a concurrent assertion
+   // An always process made for a concurrent assertion (possibly preceded
+   // by a $__sample capture timing block for hierarchical references)
 
-   if (vlog_kind(p) != V_ALWAYS || vlog_stmts(p) != 1)
-      return false;
+   if (vlog_kind(p) != V_ALWAYS)
+      return NULL;
 
-   vlog_node_t s0 = vlog_stmt(p, 0);
-   if (vlog_kind(s0) != V_TIMING || vlog_stmts(s0) < 1)
-      return false;
+   const int n = vlog_stmts(p);
+   vlog_node_t timing = NULL;
+   if (n == 1)
+      timing = vlog_stmt(p, 0);
+   else if (n == 2) {
+      vlog_node_t s0 = vlog_stmt(p, 0);
+      if (vlog_kind(s0) == V_TIMING && vlog_stmts(s0) == 1) {
+         vlog_node_t call = vlog_stmt(s0, 0);
+         if (vlog_kind(call) == V_SYS_TCALL
+             && vlog_ident(call) == ident_new("$__sample"))
+            timing = vlog_stmt(p, 1);
+      }
+   }
 
-   vlog_node_t s1 = vlog_stmt(s0, 0);
+   if (timing == NULL || vlog_kind(timing) != V_TIMING || vlog_stmts(timing) < 1)
+      return NULL;
+
+   vlog_node_t s1 = vlog_stmt(timing, 0);
    switch (vlog_kind(s1)) {
    case V_ASSERT:
    case V_ASSUME:
    case V_COVER:
-      return vlog_has_value(s1) && vlog_kind(vlog_value(s1)) == V_PROP_SPEC;
+      return vlog_has_value(s1) && vlog_kind(vlog_value(s1)) == V_PROP_SPEC
+         ? s1 : NULL;
    default:
-      return false;
+      return NULL;
+   }
+}
+
+static void vlog_cover_assert_item(vlog_cover_t *g, vlog_node_t v,
+                                   lazy_cscope_t *lcs)
+{
+   if (vlog_subkind(v) == V_ASSERT_PROCEDURAL)
+      return;
+
+   const loc_t *loc = vlog_loc(v);
+   if (loc_invalid_p(loc) || vlog_cover_is_off(g, loc))
+      return;
+
+   const vlog_kind_t vk = vlog_kind(v);
+   const bool is_prop =
+      vlog_has_value(v) && vlog_kind(vlog_value(v)) == V_PROP_SPEC;
+
+   ident_t label = vlog_has_ident(v) ? vlog_ident(v) : NULL;
+   if (label == NULL && lcs->parent != NULL && lcs->parent->node != NULL
+       && vlog_kind(lcs->parent->node) == V_SEQ_BLOCK
+       && vlog_has_ident(lcs->parent->node)
+       && vlog_stmts(lcs->parent->node) == 1)
+      label = vlog_ident(lcs->parent->node);
+
+   if (vk == V_COVER) {
+      if (!cover_enabled(g->db, COVER_MASK_FUNCTIONAL))
+         return;
+
+      cover_obj_t item =
+         vlog_cover_item(g, lcs, COV_ITEM_FUNCTIONAL, loc, 1);
+      if (cover_is_null(item))
+         return;
+
+      if (g->bind) {
+         cover_obj_t bin = cover_at(g->db, item, COV_REL_BINS, 0);
+         vlog_cover_remember(&g->tags->func, v, cover_get_tag(g->db, bin));
+         return;
+      }
+
+      cover_put_u32(g->db, item, COV_ATTR_SOURCE,
+                    is_prop ? COV_SRC_SVA_COVER : COV_SRC_IMMEDIATE_COVER);
+      if (label != NULL)
+         cover_put_ident(g->db, item, COV_ATTR_FUNC_NAME, label);
+   }
+   else {
+      if (!cover_enabled(g->db, COVER_MASK_ASSERTION))
+         return;
+
+      cover_obj_t item =
+         vlog_cover_item(g, lcs, COV_ITEM_ASSERTION, loc, 5);
+      if (cover_is_null(item))
+         return;
+
+      if (g->bind) {
+         cover_obj_t bin = cover_at(g->db, item, COV_REL_BINS, 0);
+         vlog_cover_remember(&g->tags->assert, v, cover_get_tag(g->db, bin));
+         return;
+      }
+
+      cover_init_assert_bins(g->db, item, NULL);
+
+      cover_src_t src;
+      if (vlog_subkind(v) == V_ASSERT_EXPECT)
+         src = COV_SRC_SVA_EXPECT;
+      else if (is_prop)
+         src = vk == V_ASSUME ? COV_SRC_SVA_ASSUME : COV_SRC_SVA_ASSERT;
+      else
+         src = vk == V_ASSUME ? COV_SRC_IMMEDIATE_ASSUME
+                              : COV_SRC_IMMEDIATE_ASSERT;
+
+      cover_put_u32(g->db, item, COV_ATTR_SOURCE, src);
+      if (label != NULL)
+         cover_put_ident(g->db, item, COV_ATTR_FUNC_NAME, label);
+   }
+}
+
+static void vlog_cover_deferred_walk(vlog_cover_t *g, vlog_node_t v,
+                                     lazy_cscope_t *parent)
+{
+   const vlog_kind_t k = vlog_kind(v);
+   if (k == V_ASSERT || k == V_ASSUME || k == V_COVER) {
+      lazy_cscope_t lcs = lazy_cover_scope(
+         v, parent,
+         vlog_has_ident(v) && vlog_ident(v) != NULL
+            ? vlog_ident(v) : vlog_cover_scope_name(v, parent->nstmt++));
+      vlog_cover_assert_item(g, v, &lcs);
+      return;
+   }
+
+   switch (k) {
+   case V_ALWAYS:
+   case V_TIMING:
+   case V_SEQ_BLOCK:
+   case V_WHILE:
+   case V_FORK:
+   case V_COND:
+      {
+         const int nstmts = vlog_stmts(v);
+         for (int i = 0; i < nstmts; i++)
+            vlog_cover_deferred_walk(g, vlog_stmt(v, i), parent);
+      }
+      break;
+   case V_IF:
+      {
+         const int nconds = vlog_conds(v);
+         for (int i = 0; i < nconds; i++)
+            vlog_cover_deferred_walk(g, vlog_cond(v, i), parent);
+      }
+      break;
+   default:
+      break;
    }
 }
 
@@ -896,6 +1025,11 @@ static void vlog_cover_stmt_one(vlog_cover_t *g, vlog_node_t s,
             vlog_cover_stmt_list(g, vlog_stmt(s, i), &lcs);
       }
       break;
+   case V_ASSERT:
+   case V_ASSUME:
+   case V_COVER:
+      vlog_cover_assert_item(g, s, &lcs);
+      break;
    default:
       break;
    }
@@ -912,13 +1046,32 @@ static void vlog_cover_stmt_list(vlog_cover_t *g, vlog_node_t v,
 static void vlog_cover_process(vlog_cover_t *g, vlog_node_t p, int nth,
                                lazy_cscope_t *root)
 {
-   if (vlog_kind(p) == V_ALWAYS && vlog_cover_is_property(p))
+   vlog_node_t prop = vlog_cover_property_stmt(p);
+   if (prop != NULL) {
+      ident_t sname = vlog_has_ident(prop) && vlog_ident(prop) != NULL
+         ? vlog_ident(prop) : vlog_cover_scope_name(p, nth);
+      lazy_cscope_t pl = lazy_cover_scope(p, root, sname);
+      vlog_cover_assert_item(g, prop, &pl);
       return;
+   }
 
    // Processes made to sample values for assertions have a name that
-   // cannot be written in the source
-   if (vlog_has_ident(p) && istr(vlog_ident(p))[0] == '$')
+   // cannot be written in the source, except deferred assertion processes
+   // ($deferred_d* / $postponed_s*d) whose inner directive carries coverage.
+   if (vlog_has_ident(p) && istr(vlog_ident(p))[0] == '$') {
+      const char *pname = istr(vlog_ident(p));
+      const size_t plen = strlen(pname);
+      if (strncmp(pname, "$deferred_d", 11) == 0
+          || (strncmp(pname, "$postponed_s", 12) == 0 && plen > 12
+              && pname[plen - 1] == 'd')) {
+         if (cover_enabled(g->db, COVER_MASK_ASSERTION | COVER_MASK_FUNCTIONAL)) {
+            lazy_cscope_t pl =
+               lazy_cover_scope(p, root, vlog_cover_scope_name(p, nth));
+            vlog_cover_deferred_walk(g, p, &pl);
+         }
+      }
       return;
+   }
 
    lazy_cscope_t pl = lazy_cover_scope(p, root, vlog_cover_scope_name(p, nth));
 
@@ -953,7 +1106,8 @@ static void vlog_cover_walk(vlog_node_t body, cover_data_t *db,
       return;
 
    if (!cover_enabled(db, COVER_MASK_STMT | COVER_MASK_BRANCH
-                      | COVER_MASK_TOGGLE))
+                      | COVER_MASK_TOGGLE | COVER_MASK_ASSERTION
+                      | COVER_MASK_FUNCTIONAL))
       return;
 
    body_tags_t *tags = NULL;
@@ -1020,7 +1174,9 @@ static void vlog_cover_walk(vlog_node_t body, cover_data_t *db,
 
    hset_free(port_decls);
 
-   const int nstmts = cover_enabled(db, COVER_MASK_STMT | COVER_MASK_BRANCH)
+   const int nstmts = cover_enabled(db, COVER_MASK_STMT | COVER_MASK_BRANCH
+                                    | COVER_MASK_ASSERTION
+                                    | COVER_MASK_FUNCTIONAL)
       ? vlog_stmts(body) : 0;
    for (int i = 0; i < nstmts; i++) {
       vlog_node_t s = vlog_stmt(body, i);
@@ -1078,6 +1234,10 @@ bool vlog_cover_tag(ident_t body, vlog_node_t v, cover_item_kind_t kind,
       return vlog_cover_lookup(bt->stmt, v, tag);
    case COV_ITEM_BRANCH:
       return vlog_cover_lookup(bt->branch, v, tag);
+   case COV_ITEM_ASSERTION:
+      return vlog_cover_lookup(bt->assert, v, tag);
+   case COV_ITEM_FUNCTIONAL:
+      return vlog_cover_lookup(bt->func, v, tag);
    default:
       return false;
    }

@@ -922,6 +922,14 @@ static void run_samplers(rt_model_t *m)
    }
 }
 
+static void model_flush_cover_cb(void *ctx)
+{
+   rt_model_t *m = ctx;
+   if (m != NULL && m->svsim != NULL)
+      rt_svsim_flush_cover(m->svsim);
+   sva_flush_cover();
+}
+
 rt_model_t *model_new(jit_t *jit, cover_data_t *cover)
 {
    rt_model_t *m = xcalloc(sizeof(rt_model_t));
@@ -953,6 +961,8 @@ rt_model_t *model_new(jit_t *jit, cover_data_t *cover)
    sync_quiet(m);
 
    mtp_init();
+
+   cover_add_flush_cb(m->cover, model_flush_cover_cb, m);
 
    return m;
 }
@@ -1088,6 +1098,7 @@ static void sv_poll_free(void);
 
 void model_free(rt_model_t *m)
 {
+   cover_remove_flush_cb(m->cover, model_flush_cover_cb, m);
    rorder_disable();
    if (fused_keys != NULL) {
       hash_free(fused_keys);
@@ -11642,7 +11653,9 @@ bool rt_engine_can_claim(rt_model_t *m)
    if (opt_get_int(OPT_RTL_ISLANDS) == RTL_ISLANDS_OFF
        || !opt_get_int(OPT_ISLAND_FAST)
        || m->checker_verify
-       || m->cover != NULL
+       || cover_enabled(m->cover, COVER_MASK_STMT | COVER_MASK_BRANCH
+                        | COVER_MASK_EXPRESSION | COVER_MASK_TOGGLE
+                        | COVER_MASK_STATE)
        || opt_get_int(OPT_DEBUG_STMTS))
       return false;
 

@@ -5896,6 +5896,14 @@ static void sv_sva_label(jit_func_t *func, jit_anchor_t *caller,
    args[0].integer = 0;
 }
 
+static void sv_sva_cover(jit_func_t *func, jit_anchor_t *caller,
+                         jit_scalar_t *args, tlab_t *tlab)
+{
+   sva_set_cover(args[0].pointer, args[1].pointer,
+                 (int32_t)args[2].integer, (uint8_t)args[3].integer);
+   args[0].integer = 0;
+}
+
 static void sv_sva_control(jit_func_t *func, jit_anchor_t *caller,
                            jit_scalar_t *args, tlab_t *tlab)
 {
@@ -6809,6 +6817,7 @@ static jit_intrinsic_t intrinsic_list[] = {
    { "__sv_sva_new", sv_sva_new },
    { "__sv_sva_node", sv_sva_node },
    { "__sv_sva_label", sv_sva_label },
+   { "__sv_sva_cover", sv_sva_cover },
    { "__sv_sva_control", sv_sva_control },
    { "__sv_sva_control_all", sv_sva_control_all },
    { "__sv_sva_config", sv_sva_config },
