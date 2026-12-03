@@ -3735,3 +3735,4 @@ sva_cov_fast1   shell
 psl_assert_cov1 shell
 vhdl_assert_cov1 shell
 mixed_assert_cov1 cover,shell
+vlog_shell_examine1 shell

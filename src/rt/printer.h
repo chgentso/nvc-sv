@@ -32,6 +32,7 @@ typedef uint32_t print_flags_t;
 printer_t *printer_new(void);
 void printer_free(printer_t *p);
 print_func_t *printer_for(printer_t *p, type_t type);
+print_func_t *printer_for_verilog(printer_t *p, vlog_node_t decl);
 
 const char *print_signal(print_func_t *fn, rt_signal_t *s, print_flags_t flags);
 const char *print_raw(print_func_t *fn, const void *data, size_t size,

@@ -17,9 +17,12 @@
 
 #include "util.h"
 #include "hash.h"
+#include "rt/model.h"
 #include "rt/printer.h"
 #include "rt/structs.h"
 #include "type.h"
+#include "vlog/vlog-node.h"
+#include "vlog/vlog-util.h"
 
 #include <assert.h>
 #include <stdlib.h>
@@ -34,6 +37,7 @@ typedef struct _print_func {
    char         *map;
    size_t        stride;
    print_func_t *elem;
+   bool          vlog;
 } print_func_t;
 
 typedef struct _printer {
@@ -225,6 +229,45 @@ static void string_printer(print_func_t *f, const void *data,
       enum_vector_printer(f, data, size, flags);
 }
 
+static void verilog_printer(print_func_t *f, const void *data, size_t size,
+                            print_flags_t flags)
+{
+   // Four-state value, one byte per bit with the most significant first:
+   // 0, 1, z or x as in the waveform dumper
+   static const char map[] = "01ZX";
+   const uint8_t *bits = data;
+   text_buf_t *tb = f->printer->buf;
+
+   const int radix = flags & PRINT_F_RADIX;
+   if (radix == PRINT_F_HEX) {
+      tb_cat(tb, "0x");
+      const size_t lead = size % 4;
+      for (size_t i = 0; i < size; ) {
+         const size_t n = (i == 0 && lead != 0) ? lead : 4;
+         unsigned val = 0, nx = 0, nz = 0;
+         for (size_t j = 0; j < n; j++) {
+            const unsigned b = bits[i + j] & 3;
+            val = (val << 1) | (b & 1);
+            nz += (b == 2);
+            nx += (b == 3);
+         }
+         if (nx > 0 || (nz > 0 && nz < n))
+            tb_append(tb, 'X');
+         else if (nz > 0)
+            tb_append(tb, 'Z');
+         else
+            tb_append(tb, "0123456789ABCDEF"[val]);
+         i += n;
+      }
+   }
+   else {
+      begin_quote(f, flags, 'L');
+      for (size_t i = 0; i < size; i++)
+         tb_append(tb, map[bits[i] & 3]);
+      end_quote(f, flags);
+   }
+}
+
 printer_t *printer_new(void)
 {
    printer_t *p = xcalloc(sizeof(printer_t));
@@ -328,8 +371,58 @@ print_func_t *printer_for(printer_t *p, type_t type)
    return NULL;
 }
 
+print_func_t *printer_for_verilog(printer_t *p, vlog_node_t decl)
+{
+   print_func_t *f = hash_get(p->typemap, decl);
+   if (f != NULL)
+      return f;
+
+   if (vlog_kind(decl) != V_VAR_DECL && vlog_kind(decl) != V_NET_DECL
+       && vlog_kind(decl) != V_PORT_DECL)
+      return NULL;
+
+   vlog_node_t type = vlog_type(decl);
+   if (vlog_kind(type) != V_DATA_TYPE)
+      return NULL;
+
+   switch (vlog_subkind(type)) {
+   case DT_IMPLICIT:
+   case DT_LOGIC:
+   case DT_BIT:
+   case DT_INTEGER:
+      break;
+   default:
+      return NULL;
+   }
+
+   // Unpacked arrays have their dimensions on the declaration
+   if (vlog_ranges(decl) > 0 || vlog_ranges(type) > 1)
+      return NULL;
+
+   f = xcalloc(sizeof(print_func_t));
+   f->printer = p;
+   f->typefn  = verilog_printer;
+   f->vlog    = true;
+
+   hash_put(p->typemap, decl, f);
+   return f;
+}
+
 const char *print_signal(print_func_t *fn, rt_signal_t *s, print_flags_t flags)
 {
+   if (fn->vlog) {
+      const size_t total = signal_expand_observed(s, NULL, 0);
+      uint64_t *wide LOCAL = xmalloc_array(MAX(total, 1), sizeof(uint64_t));
+      uint8_t *bits LOCAL = xmalloc(MAX(total, 1));
+      signal_expand_observed(s, wide, total);
+      for (size_t i = 0; i < total; i++)
+         bits[i] = wide[i] & 3;
+
+      tb_rewind(fn->printer->buf);
+      verilog_printer(fn, bits, total, flags);
+      return tb_get(fn->printer->buf);
+   }
+
    tb_rewind(fn->printer->buf);
    (*fn->typefn)(fn, s->shared.data, s->shared.size, flags);
    return tb_get(fn->printer->buf);

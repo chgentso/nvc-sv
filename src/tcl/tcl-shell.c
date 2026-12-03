@@ -29,6 +29,7 @@
 #include "tcl/tcl-shell.h"
 #include "tcl/tcl-structs.h"
 #include "tree.h"
+#include "vlog/vlog-node.h"
 #include "type.h"
 
 #include <assert.h>
@@ -124,12 +125,21 @@ static void shell_update_now(tcl_shell_t *sh)
 
 static bool shell_get_printer(tcl_shell_t *sh, shell_signal_t *ss)
 {
-   if (ss->printer == NULL)
-      ss->printer = printer_for(sh->printer, tree_type(ss->signal->where));
+   tree_t where = ss->signal->where;
 
    if (ss->printer == NULL) {
-      tcl_error(sh, "cannot display type %s",
-                type_pp(tree_type(ss->signal->where)));
+      if (tree_kind(where) == T_VERILOG)
+         ss->printer = printer_for_verilog(sh->printer, tree_vlog(where));
+      else
+         ss->printer = printer_for(sh->printer, tree_type(where));
+   }
+
+   if (ss->printer == NULL) {
+      if (tree_kind(where) == T_VERILOG)
+         tcl_error(sh, "sorry, displaying the type of Verilog object %s is "
+                   "not supported", istr(tree_ident(where)));
+      else
+         tcl_error(sh, "cannot display type %s", type_pp(tree_type(where)));
       return false;
    }
 
@@ -532,8 +542,24 @@ static int shell_cmd_describe(ClientData cd, Tcl_Interp *interp,
             tcl_dict_put(sh, d, "kind", Tcl_NewStringObj("signal", -1));
 
             shell_signal_t *ss = container_of(obj, shell_signal_t, obj);
-            type_t type = tree_type(ss->signal->where);
-            tcl_dict_put(sh, d, "type", Tcl_NewStringObj(type_pp(type), -1));
+            tree_t where = ss->signal->where;
+            if (tree_kind(where) == T_VERILOG) {
+               vlog_node_t type = vlog_type(tree_vlog(where));
+               const char *name = "logic";
+               if (vlog_kind(type) == V_DATA_TYPE) {
+                  switch (vlog_subkind(type)) {
+                  case DT_BIT: name = "bit"; break;
+                  case DT_INTEGER: name = "integer"; break;
+                  default: break;
+                  }
+               }
+               tcl_dict_put(sh, d, "type", Tcl_NewStringObj(name, -1));
+            }
+            else {
+               type_t type = tree_type(where);
+               tcl_dict_put(sh, d, "type",
+                            Tcl_NewStringObj(type_pp(type), -1));
+            }
          }
          break;
       case SHELL_REGION:
@@ -592,6 +618,8 @@ static int shell_cmd_force(ClientData cd, Tcl_Interp *interp,
                                    signal_width(ss->signal));
          if (!nexus_forced && !island_forced)
             continue;
+         else if (tree_kind(ss->signal->where) == T_VERILOG)
+            continue;   // Cannot be forced from the shell
 
          if (!shell_get_printer(sh, ss))
             return TCL_ERROR;
@@ -621,6 +649,10 @@ static int shell_cmd_force(ClientData cd, Tcl_Interp *interp,
    shell_signal_t *ss = get_signal_access(sh, signame, true);
    if (ss == NULL)
       return TCL_ERROR;
+
+   if (tree_kind(ss->signal->where) == T_VERILOG)
+      return tcl_error(sh, "sorry, forcing Verilog object %s is not supported",
+                       signame);
 
    type_t type = tree_type(ss->signal->where);
 
