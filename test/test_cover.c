@@ -1462,6 +1462,88 @@ START_TEST(test_assert_export_xml_json)
 }
 END_TEST
 
+START_TEST(test_cobertura_export_kinds)
+{
+   cover_data_t *db = cover_data_init(COVER_MASK_ALL, 0, 1);
+   file_ref_t fref = loc_file_ref(TESTDIR "/cover/vlog1.sv", NULL);
+
+   cover_obj_t root_scope = cover_get_obj(db, COVER_NULL_OBJ, COV_ATTR_ROOT);
+   cover_obj_t top_inst = cover_inst_new(db, ident_new("top"), COVER_NULL_OBJ,
+                                         ident_new("top"), ident_new("WORK"),
+                                         ident_new("WORK.top"));
+   cover_obj_t top_s = cover_scope_new(db, top_inst, root_scope, CSCOPE_MODULE,
+                                       ident_new("top"),
+                                       get_loc(1, 0, 1, 10, fref));
+
+   // Line 10: COV_ITEM_STMT (covered)
+   cover_obj_t s_item = cover_item_new(db, top_s, COV_ITEM_STMT,
+                                       get_loc(10, 3, 10, 12, fref), 1);
+   cover_merge_bin(db, cover_at(db, s_item, COV_REL_BINS, 0), 3);
+
+   // Line 11: COV_ITEM_BRANCH (both true and false taken)
+   cover_obj_t b_item = cover_item_new(db, top_s, COV_ITEM_BRANCH,
+                                       get_loc(11, 3, 11, 12, fref), 2);
+   cover_obj_t b0 = cover_at(db, b_item, COV_REL_BINS, 0);
+   cover_obj_t b1 = cover_at(db, b_item, COV_REL_BINS, 1);
+   cover_put_flags(db, b0, COV_FLAG_TRUE);
+   cover_put_flags(db, b1, COV_FLAG_FALSE);
+   cover_merge_bin(db, b0, 2);
+   cover_merge_bin(db, b1, 1);
+
+   // Lines 12-16: non-statement/non-branch kinds on distinct lines
+   cover_obj_t t_item = cover_item_new(db, top_s, COV_ITEM_TOGGLE,
+                                       get_loc(12, 3, 12, 12, fref), 2);
+   cover_put_flags(db, cover_at(db, t_item, COV_REL_BINS, 0),
+                   COV_FLAG_TOGGLE_TO_1 | COV_FLAG_TOGGLE_SIGNAL);
+   cover_merge_bin(db, cover_at(db, t_item, COV_REL_BINS, 0), 1);
+
+   cover_obj_t e_item = cover_item_new(db, top_s, COV_ITEM_EXPRESSION,
+                                       get_loc(13, 3, 13, 12, fref), 2);
+   cover_put_flags(db, cover_at(db, e_item, COV_REL_BINS, 0), COV_FLAG_TRUE);
+   cover_merge_bin(db, cover_at(db, e_item, COV_REL_BINS, 0), 1);
+
+   cover_obj_t st_item = cover_item_new(db, top_s, COV_ITEM_STATE,
+                                        get_loc(14, 3, 14, 12, fref), 1);
+   cover_put_flags(db, cover_at(db, st_item, COV_REL_BINS, 0), COV_FLAG_STATE);
+   cover_merge_bin(db, cover_at(db, st_item, COV_REL_BINS, 0), 1);
+
+   cover_obj_t f_item = cover_item_new(db, top_s, COV_ITEM_FUNCTIONAL,
+                                       get_loc(15, 3, 15, 12, fref), 1);
+   cover_put_u32(db, f_item, COV_ATTR_SOURCE, COV_SRC_PSL_COVER);
+   cover_put_ident(db, f_item, COV_ATTR_FUNC_NAME, ident_new("cov_fn"));
+   cover_merge_bin(db, cover_at(db, f_item, COV_REL_BINS, 0), 4);
+
+   const int32_t cov_c[5] = { 2, 2, 0, 0, 0 };
+   add_assert_item(db, top_s, "WORK.top.ap_test", "ap_test",
+                   COV_SRC_SVA_ASSERT, get_loc(16, 3, 16, 12, fref), 1, cov_c);
+
+   FILE *cf = tmpfile();
+   ck_assert_ptr_nonnull(cf);
+   cover_export_cobertura(db, cf, TESTDIR "/cover");
+   char *cob LOCAL = read_stream_str(cf);
+   fclose(cf);
+
+   // Only STMT (line 10) and BRANCH (line 11) appear
+   ck_assert_ptr_nonnull(strstr(cob, "<line number=\"10\" hits=\"3\" branch=\"false\"/>"));
+   ck_assert_ptr_nonnull(strstr(cob, "<line number=\"11\" hits=\"0\" branch=\"true\""));
+   ck_assert_ptr_null(strstr(cob, "number=\"12\""));
+   ck_assert_ptr_null(strstr(cob, "number=\"13\""));
+   ck_assert_ptr_null(strstr(cob, "number=\"14\""));
+   ck_assert_ptr_null(strstr(cob, "number=\"15\""));
+   ck_assert_ptr_null(strstr(cob, "number=\"16\""));
+
+   // line-rate reflects only the 2 emitted lines (1 hit out of 2 = 0.5)
+   ck_assert_ptr_nonnull(strstr(cob,
+      "line-rate=\"0.500000\" branch-rate=\"1.000000\" complexity=\"0.0\" "
+      "lines-valid=\"2\" lines-covered=\"1\" "
+      "branches-valid=\"1\" branches-covered=\"1\""));
+
+   cover_data_free(db);
+
+   fail_if_errors();
+}
+END_TEST
+
 Suite *get_cover_tests(void)
 {
    Suite *s = suite_create("cover");
@@ -1487,6 +1569,7 @@ Suite *get_cover_tests(void)
    tcase_add_test(tc, test_assert_exclude_fold);
    tcase_add_test(tc, test_assert_report_html);
    tcase_add_test(tc, test_assert_export_xml_json);
+   tcase_add_test(tc, test_cobertura_export_kinds);
    suite_add_tcase(s, tc);
 
    return s;

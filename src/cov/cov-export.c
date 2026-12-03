@@ -144,7 +144,7 @@ static void cobertura_export_scope(cobertura_report_t *report,
    cover_obj_t item;
    while (cover_next(&item_it, &item)) {
       const cover_item_kind_t kind = cover_get_kind(report->data, item);
-      if (kind == COV_ITEM_ASSERTION)
+      if (kind != COV_ITEM_STMT && kind != COV_ITEM_BRANCH)
          continue;
 
       loc_t loc = cover_get_loc(report->data, item, COV_ATTR_LOC);
