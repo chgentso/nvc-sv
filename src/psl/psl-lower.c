@@ -49,6 +49,12 @@ typedef struct {
    vcode_var_t  *locals;
    vcode_var_t  *busy;
    vcode_var_t  *busy_next;
+   bool          assert_cov;
+   uint32_t      assert_tag;
+   vcode_var_t   cov_counters;
+   vcode_var_t   never_init_ran;
+   vcode_var_t   never_failed;
+   vcode_var_t   never_noninit_next;
 } psl_ctx_t;
 
 static char psl_ctx_key;
@@ -246,6 +252,20 @@ static void psl_lower_notify(const char *func_name)
               ARRAY_LEN(args));
 }
 
+static vcode_reg_t psl_load_cov_counters(lower_unit_t *lu)
+{
+   int hops;
+   vcode_var_t var = lower_search_vcode_obj(well_known(W_COUNTERS), lu, &hops);
+   if (var != VCODE_INVALID_VAR) {
+      return hops == 0 ? emit_load(var)
+                       : emit_load_indirect(emit_var_upref(hops, var));
+   }
+
+   cover_obj_t inst = cover_get_obj(lu->cover, lu->cscope, COV_ATTR_INST);
+   ident_t qual_name = cover_get_ident(lu->cover, inst, COV_ATTR_QUAL_NAME);
+   return emit_get_counters(qual_name);
+}
+
 static void psl_lower_cover(lower_unit_t *lu, psl_node_t p)
 {
    if (standard() >= STD_19)
@@ -275,13 +295,12 @@ static void psl_lower_cover(lower_unit_t *lu, psl_node_t p)
    cover_obj_t bin = cover_at(lu->cover, item, COV_REL_BINS, 0);
    uint32_t tag = cover_get_u32(lu->cover, bin, COV_ATTR_TAG, -1);
 
-   cover_obj_t inst = cover_get_obj(lu->cover, lu->cscope, COV_ATTR_INST);
-   ident_t qual_name = cover_get_ident(lu->cover, inst, COV_ATTR_QUAL_NAME);
-
-   // TODO: move this to initialisation
-   vcode_reg_t counters = emit_get_counters(qual_name);
+   vcode_reg_t counters = psl_load_cov_counters(lu);
    emit_cover_stmt(counters, tag);
 }
+
+static psl_ctx_t *psl_get_ctx(lower_unit_t *lu);
+static vcode_reg_t psl_lower_clock_now(lower_unit_t *lu, psl_node_t clk);
 
 static void psl_lower_assert(lower_unit_t *lu, vcode_reg_t taken_reg,
                              vcode_reg_t locus, psl_node_t p)
@@ -317,6 +336,26 @@ static void psl_lower_assert(lower_unit_t *lu, vcode_reg_t taken_reg,
       len_reg = emit_const(vtype_offset(), len);
    }
 
+   psl_ctx_t *ctx = psl_get_ctx(lu);
+   if (ctx->assert_cov) {
+      int64_t taken_const;
+      if (vcode_reg_const(taken_reg, &taken_const)) {
+         if (!taken_const)
+            emit_cover_stmt(emit_load(ctx->cov_counters), ctx->assert_tag + 3);
+      }
+      else {
+         vcode_block_t fail_bb = emit_block();
+         vcode_block_t cont_bb = emit_block();
+         emit_cond(taken_reg, cont_bb, fail_bb);
+
+         vcode_select_block(fail_bb);
+         emit_cover_stmt(emit_load(ctx->cov_counters), ctx->assert_tag + 3);
+         emit_jump(cont_bb);
+
+         vcode_select_block(cont_bb);
+      }
+   }
+
    emit_assert(taken_reg, msg_reg, len_reg,
                severity_reg, locus, VCODE_INVALID_REG,
                VCODE_INVALID_REG);
@@ -334,9 +373,6 @@ static void psl_lower_assert(lower_unit_t *lu, vcode_reg_t taken_reg,
    }
 }
 
-static psl_ctx_t *psl_get_ctx(lower_unit_t *lu);
-static vcode_reg_t psl_lower_clock_now(lower_unit_t *lu, psl_node_t clk);
-
 static void psl_enter_state(lower_unit_t *lu, fsm_state_t *state,
                             unsigned copy)
 {
@@ -352,6 +388,9 @@ static void psl_enter_state(lower_unit_t *lu, fsm_state_t *state,
       id += copy * ctx->fsm->next_id;
       emit_store(emit_const(vtype_bool(), 1), ctx->busy_next[copy]);
    }
+
+   if (ctx->assert_cov && ctx->fsm->kind == FSM_NEVER && !state->initial)
+      emit_store(emit_const(vtype_bool(), 1), ctx->never_noninit_next);
 
    vcode_type_t vint32 = vtype_int(INT32_MIN, INT32_MAX);
    emit_enter_state(emit_const(vint32, id), strong_reg);
@@ -459,6 +498,12 @@ static void psl_lower_state(lower_unit_t *lu, psl_fsm_t *fsm,
       vcode_select_block(run_bb);
    }
 
+   if (state->initial && ctx->assert_cov) {
+      emit_cover_stmt(emit_load(ctx->cov_counters), ctx->assert_tag + 0);
+      if (fsm->kind == FSM_NEVER)
+         emit_store(emit_const(vtype_bool(), 1), ctx->never_init_ran);
+   }
+
    if (state->initial && psl_fsm_repeating(fsm))
       psl_enter_state(lu, state, copy);
 
@@ -471,6 +516,7 @@ static void psl_lower_state(lower_unit_t *lu, psl_fsm_t *fsm,
 static void psl_lower_state_body(lower_unit_t *lu, psl_fsm_t *fsm,
                                  fsm_state_t *state, unsigned copy)
 {
+   psl_ctx_t *ctx = psl_get_ctx(lu);
    vcode_type_t vbool = vtype_bool();
    vcode_reg_t vfalse = emit_const(vbool, 0);
    vcode_reg_t vtrue = emit_const(vbool, 1);
@@ -490,11 +536,40 @@ static void psl_lower_state_body(lower_unit_t *lu, psl_fsm_t *fsm,
       if (fsm->kind == FSM_COVER)
          psl_lower_cover(lu, fsm->src);
       else if (fsm->kind == FSM_NEVER) {
+         if (ctx->assert_cov)
+            emit_store(vtrue, ctx->never_failed);
          vcode_reg_t locus = psl_debug_locus(fsm->src);
          psl_lower_assert(lu, vfalse, locus, fsm->src);
       }
-      else if (standard() >= STD_19)
-         psl_lower_notify("NVC.SIM_PKG.PSL_ASSERT_PASS()B");
+      else {
+         if (standard() >= STD_19)
+            psl_lower_notify("NVC.SIM_PKG.PSL_ASSERT_PASS()B");
+         if (ctx->assert_cov) {
+            vcode_reg_t counters = emit_load(ctx->cov_counters);
+            if (state->vacuous)
+               emit_cover_stmt(counters, ctx->assert_tag + 2);
+            else if (state->nonvac && state->has_vac
+                     && state->nonvac_guard != NULL) {
+               vcode_reg_t nv_reg = psl_lower_guard(lu, state->nonvac_guard);
+               vcode_block_t nv_bb = emit_block();
+               vcode_block_t vac_bb = emit_block();
+               vcode_block_t done_bb = emit_block();
+               emit_cond(nv_reg, nv_bb, vac_bb);
+
+               vcode_select_block(nv_bb);
+               emit_cover_stmt(counters, ctx->assert_tag + 1);
+               emit_jump(done_bb);
+
+               vcode_select_block(vac_bb);
+               emit_cover_stmt(counters, ctx->assert_tag + 2);
+               emit_jump(done_bb);
+
+               vcode_select_block(done_bb);
+            }
+            else
+               emit_cover_stmt(counters, ctx->assert_tag + 1);
+         }
+      }
 
       // Later matches of a sequence are also reported
       const bool more = psl_fsm_matches(fsm) && state->edges != NULL;
@@ -1100,12 +1175,49 @@ static void psl_lower_property(lower_unit_t *lu, object_t *obj)
    psl_collect_clocks(p, &clocks);
 
    psl_ctx_t ctx = {
-      .main_clock = clk,
-      .multiclock = clocks.count > 0,
-      .prev_tail  = prev_bb,
-      .fsm        = fsm,
+      .main_clock   = clk,
+      .multiclock   = clocks.count > 0,
+      .prev_tail    = prev_bb,
+      .fsm          = fsm,
+      .cov_counters = VCODE_INVALID_VAR,
+      .never_init_ran = VCODE_INVALID_VAR,
+      .never_failed = VCODE_INVALID_VAR,
+      .never_noninit_next = VCODE_INVALID_VAR,
    };
    hash_put(lu->objects, &psl_ctx_key, &ctx);
+
+   if ((psl_kind(p) == P_ASSERT || psl_kind(p) == P_ASSUME)
+       && cover_enabled(lu->cover, COVER_MASK_ASSERTION)
+       && !cover_is_null(lu->cscope)) {
+      cover_obj_t item = cover_get_item(lu->cover, lu->cscope,
+                                        COV_ITEM_ASSERTION, 0);
+      if (!cover_is_null(item)) {
+         cover_obj_t bin = cover_at(lu->cover, item, COV_REL_BINS, 0);
+         ctx.assert_tag = cover_get_u32(lu->cover, bin, COV_ATTR_TAG, -1);
+
+         vcode_reg_t init_counters = psl_load_cov_counters(lu);
+         ctx.cov_counters = emit_var(vcode_reg_type(init_counters),
+                                     VCODE_INVALID_STAMP,
+                                     ident_new("cov_counters"), 0);
+         emit_store(init_counters, ctx.cov_counters);
+         ctx.assert_cov = true;
+
+         if (fsm->kind == FSM_NEVER) {
+            vcode_type_t vbool = vtype_bool();
+            vcode_reg_t vfalse = emit_const(vbool, 0);
+            ctx.never_init_ran = emit_var(vbool, VCODE_INVALID_STAMP,
+                                          ident_new("never_init_ran"), 0);
+            ctx.never_failed = emit_var(vbool, VCODE_INVALID_STAMP,
+                                        ident_new("never_failed"), 0);
+            ctx.never_noninit_next = emit_var(vbool, VCODE_INVALID_STAMP,
+                                              ident_new("never_noninit_next"),
+                                              0);
+            emit_store(vfalse, ctx.never_init_ran);
+            emit_store(vfalse, ctx.never_failed);
+            emit_store(vfalse, ctx.never_noninit_next);
+         }
+      }
+   }
 
    if (fsm->locals.count > 0) {
       // Each evaluation in progress needs its own copy of the local
@@ -1223,6 +1335,29 @@ static void psl_lower_property(lower_unit_t *lu, object_t *obj)
       // during the last cycle
       emit_store(emit_load(ctx.busy_next[c]), ctx.busy[c]);
       emit_store(emit_const(vtype_bool(), 0), ctx.busy_next[c]);
+   }
+
+   if (ctx.assert_cov && fsm->kind == FSM_NEVER) {
+      vcode_type_t vbool = vtype_bool();
+      vcode_reg_t vfalse = emit_const(vbool, 0);
+      vcode_reg_t ran = emit_load(ctx.never_init_ran);
+      vcode_reg_t failed = emit_load(ctx.never_failed);
+      vcode_reg_t pending = emit_load(ctx.never_noninit_next);
+      vcode_reg_t pass = emit_and(ran, emit_not(emit_or(failed, pending)));
+
+      vcode_block_t pass_bb = emit_block();
+      vcode_block_t done_bb = emit_block();
+      emit_cond(pass, pass_bb, done_bb);
+
+      vcode_select_block(pass_bb);
+      emit_cover_stmt(emit_load(ctx.cov_counters), ctx.assert_tag + 1);
+      emit_jump(done_bb);
+
+      vcode_select_block(done_bb);
+      emit_store(vfalse, ctx.never_init_ran);
+      emit_store(vfalse, ctx.never_failed);
+      emit_store(vfalse, ctx.never_noninit_next);
+      ctx.prev_tail = done_bb;
    }
 
    vcode_select_block(prev_bb);

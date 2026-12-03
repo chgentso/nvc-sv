@@ -7,6 +7,7 @@
       </scope>
       <scope name="_S1" line="42">
         <statement hier="WORK.ISSUE1386.CHECK._S1" data="1"/>
+        <assertion hier="WORK.ISSUE1386.CHECK._S1" kind="assert" language="vhdl" file="issue1386.vhd" line="42" attempts="1" passes="1" vacuous="0" failures="0" disabled="0" covered="1"/>
       </scope>
       <scope name="_S2" line="43">
         <statement hier="WORK.ISSUE1386.CHECK._S2" data="1"/>

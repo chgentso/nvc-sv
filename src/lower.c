@@ -6679,9 +6679,29 @@ static void lower_assert(lower_unit_t *lu, tree_t stmt, gen_stack_t *gs)
    else
       value_reg = lower_rvalue(lu, value);
 
+   bool has_assert_cov = false;
+   uint32_t assert_tag = 0;
+   vcode_reg_t cov_counters = VCODE_INVALID_REG;
+   if (tree_has_value(stmt) && cover_enabled(lu->cover, COVER_MASK_ASSERTION)
+       && !cover_is_null(gs->cscope)) {
+      cover_obj_t item = cover_get_item(lu->cover, gs->cscope,
+                                        COV_ITEM_ASSERTION, 0);
+      if (!cover_is_null(item)) {
+         cover_obj_t bin = cover_at(lu->cover, item, COV_REL_BINS, 0);
+         assert_tag = cover_get_u32(lu->cover, bin, COV_ATTR_TAG, -1);
+         cov_counters = lower_cover_counters(lu);
+         emit_cover_stmt(cov_counters, assert_tag + 0);
+         has_assert_cov = true;
+      }
+   }
+
    int64_t value_const;
-   if (vcode_reg_const(value_reg, &value_const) && value_const)
+   const bool is_const = vcode_reg_const(value_reg, &value_const);
+   if (is_const && value_const) {
+      if (has_assert_cov)
+         emit_cover_stmt(cov_counters, assert_tag + 1);
       return;
+   }
 
    vcode_block_t fail_bb = VCODE_INVALID_BLOCK;
    vcode_block_t exit_bb = VCODE_INVALID_BLOCK;
@@ -6695,7 +6715,22 @@ static void lower_assert(lower_unit_t *lu, tree_t stmt, gen_stack_t *gs)
       (message != NULL && !lower_side_effect_free(message))
       || (severity != NULL && !lower_side_effect_free(severity));
 
-   if (has_side_effects) {
+   if (has_assert_cov && !is_const) {
+      vcode_block_t pass_bb = emit_block();
+      fail_bb = emit_block();
+      exit_bb = emit_block();
+      emit_cond(value_reg, pass_bb, fail_bb);
+
+      vcode_select_block(pass_bb);
+      emit_cover_stmt(cov_counters, assert_tag + 1);
+      emit_jump(exit_bb);
+
+      vcode_select_block(fail_bb);
+      emit_cover_stmt(cov_counters, assert_tag + 3);
+   }
+   else if (has_assert_cov)
+      emit_cover_stmt(cov_counters, assert_tag + 3);
+   else if (has_side_effects) {
       fail_bb = emit_block();
       exit_bb = emit_block();
       emit_cond(value_reg, exit_bb, fail_bb);
@@ -12160,7 +12195,10 @@ static void lower_driver_field_cb(lower_unit_t *lu, tree_t field,
 static bool can_use_transfer_signal(lower_unit_t *lu, tree_t proc,
                                     driver_set_t *ds)
 {
-   if (lu->cover != NULL)
+   if (cover_enabled(lu->cover,
+                     COVER_MASK_STMT | COVER_MASK_BRANCH
+                     | COVER_MASK_EXPRESSION | COVER_MASK_TOGGLE
+                     | COVER_MASK_STATE))
       return false;
 
    driver_info_t *di = get_drivers(ds, proc);
@@ -12446,16 +12484,20 @@ static void lower_process(lower_unit_t *lu, object_t *obj)
    else if (trigger_reg != VCODE_INVALID_REG) {
       tree_t s0 = tree_stmt(proc, 0);
       assert(tree_kind(s0) == T_IF);
-      lower_stmt_coverage(lu, s0, &gs);
+      gen_stack_t s0_gs = lower_push_cscope(lu, &gs, s0, 0);
+      lower_stmt_coverage(lu, s0, &s0_gs);
 
       const int nconds = tree_conds(s0);
       if (nconds == 1) {
          tree_t c = tree_cond(s0, 0);
-         lower_sequence(lu, c, &gs);
+         gen_stack_t c_gs = lower_push_cscope(lu, &s0_gs, c, 0);
+         lower_sequence(lu, c, &c_gs);
       }
       else {
          assert(nconds == 2);
          tree_t c0 = tree_cond(s0, 0), c1 = tree_cond(s0, 1);
+         gen_stack_t c0_gs = lower_push_cscope(lu, &s0_gs, c0, 0);
+         gen_stack_t c1_gs = lower_push_cscope(lu, &s0_gs, c1, 1);
 
          vcode_reg_t test = lower_rvalue(lu, tree_value(c0));
          vcode_block_t btrue = emit_block();
@@ -12466,7 +12508,7 @@ static void lower_process(lower_unit_t *lu, object_t *obj)
          {
             vcode_select_block(btrue);
 
-            lower_sequence(lu, c0, &gs);
+            lower_sequence(lu, c0, &c0_gs);
 
             if (!vcode_block_finished())
                emit_jump(bjoin);
@@ -12475,7 +12517,7 @@ static void lower_process(lower_unit_t *lu, object_t *obj)
          {
             vcode_select_block(bfalse);
 
-            lower_sequence(lu, c1, &gs);
+            lower_sequence(lu, c1, &c1_gs);
 
             if (!vcode_block_finished())
                emit_jump(bjoin);
@@ -12486,8 +12528,8 @@ static void lower_process(lower_unit_t *lu, object_t *obj)
 
       tree_t s1 = tree_stmt(proc, 1);
       assert(tree_kind(s1) == T_WAIT);
-
-      lower_wait(lu, s1, &gs);
+      gen_stack_t s1_gs = lower_push_cscope(lu, &gs, s1, 1);
+      lower_wait(lu, s1, &s1_gs);
    }
    else
       lower_sequence(lu, proc, &gs);
@@ -15115,7 +15157,8 @@ vcode_unit_t lower_vhdl_islands(unit_registry_t *ur, lower_unit_t *lu,
    }
 
    vhdl_island_ctx_t *ictx = vhdl_island_lower_prepare(
-      unit_registry_mir(ur), block, ancestors, n_ancestors, lu->name, cover);
+      unit_registry_mir(ur), block, ancestors, n_ancestors, lu->name,
+      cover, lu->cscope);
 
    hset_t *fused_procs = NULL;
    if (ictx != NULL) {

@@ -342,7 +342,36 @@ static void intersect_run(psl_fsm_t *fsm, fsm_state_t *initial,
 
       if (wi.left->accept && wi.right->accept) {
          psl_guard_t guard = and_guard(fsm, wi.left->guard, wi.right->guard);
-         add_edge(fsm, wi.into, final, EDGE_EPSILON, guard);
+         const bool l_vac = wi.left->vacuous || wi.left->has_vac;
+         const bool r_vac = wi.right->vacuous || wi.right->has_vac;
+         if (!l_vac && !r_vac)
+            add_edge(fsm, wi.into, final, EDGE_EPSILON, guard);
+         else if (wi.left->vacuous && wi.right->vacuous) {
+            fsm_state_t *vac = add_state(fsm, wi.left->where);
+            vac->vacuous = true;
+            add_edge(fsm, wi.into, vac, EDGE_EPSILON, guard);
+            add_edge(fsm, vac, final, EDGE_EPSILON, NULL);
+         }
+         else {
+            if (!wi.left->vacuous) {
+               psl_guard_t l_nv = wi.left->has_vac
+                  ? wi.left->nonvac_guard : wi.left->guard;
+               add_edge(fsm, wi.into, final, EDGE_EPSILON,
+                        and_guard(fsm, l_nv, wi.right->guard));
+            }
+            if (!wi.right->vacuous) {
+               psl_guard_t r_nv = wi.right->has_vac
+                  ? wi.right->nonvac_guard : wi.right->guard;
+               add_edge(fsm, wi.into, final, EDGE_EPSILON,
+                        and_guard(fsm, wi.left->guard, r_nv));
+            }
+            if (l_vac && r_vac) {
+               fsm_state_t *vac = add_state(fsm, wi.left->where);
+               vac->vacuous = true;
+               add_edge(fsm, wi.into, vac, EDGE_EPSILON, guard);
+               add_edge(fsm, vac, final, EDGE_EPSILON, NULL);
+            }
+         }
       }
    }
 
@@ -603,6 +632,10 @@ static fsm_state_t *determinize(psl_fsm_t *fsm, fsm_state_t *root,
    root->edges = NULL;
    root->accept = false;
    root->guard = NULL;
+   root->nonvac_guard = NULL;
+   root->vacuous = false;
+   root->nonvac = false;
+   root->has_vac = false;
 
    for (unsigned i = 0; i < pending.count; i++) {
       const dfa_edge_t *e = &(pending.items[i]);
@@ -776,7 +809,45 @@ static fsm_state_t *build_or(psl_fsm_t *fsm, fsm_state_t *state, psl_node_t p)
       const bool r_holds = wi.right->accept && wi.right->guard == NULL;
 
       if (l_holds || r_holds) {
-         add_edge(fsm, wi.into, final, EDGE_EPSILON, NULL);
+         const bool l_pure_nv = l_holds && !wi.left->vacuous && !wi.left->has_vac;
+         const bool r_pure_nv = r_holds && !wi.right->vacuous && !wi.right->has_vac;
+         if (l_pure_nv || r_pure_nv) {
+            add_edge(fsm, wi.into, final, EDGE_EPSILON, NULL);
+            continue;
+         }
+
+         psl_guard_t nv_g = NULL;
+         bool have_nv = false;
+         if (wi.left->accept && !wi.left->vacuous) {
+            psl_guard_t l_nv = wi.left->has_vac
+               ? wi.left->nonvac_guard : wi.left->guard;
+            if (l_nv == NULL) {
+               add_edge(fsm, wi.into, final, EDGE_EPSILON, NULL);
+               continue;
+            }
+            nv_g = l_nv;
+            have_nv = true;
+         }
+         if (wi.right->accept && !wi.right->vacuous) {
+            psl_guard_t r_nv = wi.right->has_vac
+               ? wi.right->nonvac_guard : wi.right->guard;
+            if (r_nv == NULL) {
+               add_edge(fsm, wi.into, final, EDGE_EPSILON, NULL);
+               continue;
+            }
+            nv_g = have_nv ? or_guard(fsm, nv_g, r_nv) : r_nv;
+            have_nv = true;
+         }
+
+         fsm_state_t *vac = add_state(fsm, p);
+         vac->vacuous = true;
+         add_edge(fsm, vac, final, EDGE_EPSILON, NULL);
+         if (have_nv) {
+            add_edge(fsm, wi.into, final, EDGE_EPSILON, nv_g);
+            add_edge(fsm, wi.into, vac, EDGE_EPSILON, not_guard(fsm, nv_g));
+         }
+         else
+            add_edge(fsm, wi.into, vac, EDGE_EPSILON, NULL);
          continue;
       }
       else if (wi.left->accept || wi.right->accept) {
@@ -788,7 +859,34 @@ static fsm_state_t *build_or(psl_fsm_t *fsm, fsm_state_t *state, psl_node_t p)
          else
             guard = wi.right->guard;
 
-         add_edge(fsm, wi.into, final, EDGE_EPSILON, guard);
+         const bool l_vac = wi.left->accept
+            && (wi.left->vacuous || wi.left->has_vac);
+         const bool r_vac = wi.right->accept
+            && (wi.right->vacuous || wi.right->has_vac);
+         if (!l_vac && !r_vac)
+            add_edge(fsm, wi.into, final, EDGE_EPSILON, guard);
+         else {
+            psl_guard_t nv_g = NULL;
+            bool have_nv = false;
+            if (wi.left->accept && !wi.left->vacuous) {
+               nv_g = wi.left->has_vac ? wi.left->nonvac_guard : wi.left->guard;
+               have_nv = true;
+            }
+            if (wi.right->accept && !wi.right->vacuous) {
+               psl_guard_t r_nv = wi.right->has_vac
+                  ? wi.right->nonvac_guard : wi.right->guard;
+               nv_g = have_nv ? or_guard(fsm, nv_g, r_nv) : r_nv;
+               have_nv = true;
+            }
+
+            if (have_nv)
+               add_edge(fsm, wi.into, final, EDGE_EPSILON, nv_g);
+
+            fsm_state_t *vac = add_state(fsm, p);
+            vac->vacuous = true;
+            add_edge(fsm, wi.into, vac, EDGE_EPSILON, guard);
+            add_edge(fsm, vac, final, EDGE_EPSILON, NULL);
+         }
       }
 
       for (fsm_edge_t *e1 = wi.left->edges; e1; e1 = e1->next) {
@@ -855,7 +953,10 @@ static fsm_state_t *build_logical(psl_fsm_t *fsm, fsm_state_t *state,
          add_edge(fsm, state, left, EDGE_EPSILON, leaf_guard(fsm, lhs));
 
          psl_guard_t def = build_else_guard(fsm, state);
-         add_edge(fsm, state, right, EDGE_EPSILON, def);
+         fsm_state_t *vacuous = add_state(fsm, p);
+         vacuous->vacuous = true;
+         add_edge(fsm, state, vacuous, EDGE_EPSILON, def);
+         add_edge(fsm, vacuous, right, EDGE_EPSILON, NULL);
 
          return right;
       }
@@ -1935,6 +2036,7 @@ static fsm_state_t *build_suffix_impl(psl_fsm_t *fsm, fsm_state_t *state,
    fsm_state_t *left = build_node(fsm, state, psl_operand(p, 0));
    fsm_state_t *right = add_state(fsm, p);
    fsm_state_t *vacuous = add_state(fsm, p);
+   vacuous->vacuous = true;
 
    if (psl_subkind(p) == PSL_SUFFIX_OVERLAP)
       add_edge(fsm, left, right, EDGE_EPSILON, NULL);
@@ -2157,6 +2259,15 @@ static void psl_simplify_dfs(psl_fsm_t *fsm, fsm_state_t *state,
 {
    mask_set(visited, state->id);
 
+   if (state->accept) {
+      if (state->vacuous)
+         state->has_vac = true;
+      else if (!state->nonvac && !state->has_vac) {
+         state->nonvac = true;
+         state->nonvac_guard = state->guard;
+      }
+   }
+
    for (fsm_edge_t **p = &(state->edges), *e = *p; e; e = *p) {
       if (e->kind == EDGE_EPSILON) {
          if (!mask_test(visited, e->dest->id))
@@ -2172,6 +2283,24 @@ static void psl_simplify_dfs(psl_fsm_t *fsm, fsm_state_t *state,
                   : or_guard(fsm, state->guard, guard);
 
             state->accept = true;
+
+            if (state->vacuous)
+               state->has_vac = true;
+            else {
+               if (e->dest->nonvac) {
+                  psl_guard_t dest_nv = e->dest->has_vac
+                     ? e->dest->nonvac_guard : e->dest->guard;
+                  psl_guard_t nv = and_guard(fsm, e->guard, dest_nv);
+                  if (!state->nonvac)
+                     state->nonvac_guard = nv;
+                  else if (state->nonvac_guard != NULL)
+                     state->nonvac_guard = (nv == NULL) ? NULL
+                        : or_guard(fsm, state->nonvac_guard, nv);
+                  state->nonvac = true;
+               }
+               if (e->dest->vacuous || e->dest->has_vac)
+                  state->has_vac = true;
+            }
          }
 
          fsm_edge_t *first = e->dest->edges;
@@ -2195,6 +2324,9 @@ static void psl_simplify_dfs(psl_fsm_t *fsm, fsm_state_t *state,
       else
          p = &(e->next);
    }
+
+   if (state->accept && !state->nonvac && state->has_vac)
+      state->vacuous = true;
 }
 
 static void psl_simplify_from(psl_fsm_t *fsm, fsm_state_t *state,
@@ -2276,9 +2408,14 @@ static void psl_merge(psl_fsm_t *fsm)
             continue;
 
          LOCAL_TEXT_BUF tb = tb_new();
-         tb_printf(tb, "%d%d%d%d%p ", s->initial, s->accept, s->strong,
+         tb_printf(tb, "%d%d%d%d%d%d%d%p ", s->initial, s->accept, s->strong,
+                   s->vacuous, s->nonvac, s->has_vac,
                    s->clock != NULL, s->clock);
          guard_signature(s->guard, tb);
+         if (s->nonvac && s->has_vac) {
+            tb_append(tb, ':');
+            guard_signature(s->nonvac_guard, tb);
+         }
 
          unsigned nedges = 0;
          for (fsm_edge_t *e = s->edges; e; e = e->next)
