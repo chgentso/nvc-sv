@@ -40,6 +40,7 @@ static vlog_node_t build_inst_body(const char *src)
    vlog_node_t m = vlog_parse();
    ck_assert_ptr_nonnull(m);
    ck_assert_vlog_kind(m, V_MODULE);
+   ck_assert_ptr_null(vlog_parse());
    lib_put_vlog(lib_work(), m);
    vlog_check(m);
    fail_if_errors();
