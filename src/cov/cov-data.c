@@ -48,10 +48,15 @@ static const struct {
    { "BIN_1_1",        COV_FLAG_11},
    { "BIN_0_TO_1",     COV_FLAG_TOGGLE_TO_1},
    { "BIN_1_TO_0",     COV_FLAG_TOGGLE_TO_0},
+   { "BIN_ATTEMPTS",   COV_FLAG_ASSERT_ATTEMPT},
+   { "BIN_PASSES",     COV_FLAG_ASSERT_PASS},
+   { "BIN_VACUOUS",    COV_FLAG_ASSERT_VACUOUS},
+   { "BIN_FAILURES",   COV_FLAG_ASSERT_FAIL},
+   { "BIN_DISABLED",   COV_FLAG_ASSERT_DISABLED},
 };
 
 #define COVER_FILE_MAGIC   0x6e636462   // ASCII "ncdb"
-#define COVER_FILE_VERSION 13
+#define COVER_FILE_VERSION 14
 
 static inline cover_obj_t cover_make_obj(unsigned tag, unsigned id)
 {
@@ -210,6 +215,37 @@ cover_obj_t cover_item_new(cover_data_t *db, cover_obj_t scope,
 
    APUSH(sd->items, obj);
    return obj;
+}
+
+void cover_init_assert_bins(cover_data_t *db, cover_obj_t item,
+                            ident_t base_hier)
+{
+   if (cover_is_null(item))
+      return;
+
+   assert(cover_get_kind(db, item) == COV_ITEM_ASSERTION);
+   assert(cover_count(db, item, COV_REL_BINS) == 5);
+
+   static const cover_flags_t flags[5] = {
+      COV_FLAG_ASSERT_ATTEMPT,
+      COV_FLAG_ASSERT_PASS,
+      COV_FLAG_ASSERT_VACUOUS,
+      COV_FLAG_ASSERT_FAIL,
+      COV_FLAG_ASSERT_DISABLED,
+   };
+
+   cover_obj_t bins[5];
+   cover_rel(db, item, COV_REL_BINS, 0, bins, 5);
+
+   if (base_hier == NULL)
+      base_hier = cover_get_ident(db, bins[0], COV_ATTR_HIER);
+
+   for (int i = 0; i < 5; i++) {
+      cover_put_flags(db, bins[i], flags[i]);
+      ident_t suffix = ident_new(cover_bmask_to_bin_str(flags[i]));
+      cover_put_ident(db, bins[i], COV_ATTR_HIER,
+                      ident_prefix(base_hier, suffix, '.'));
+   }
 }
 
 cover_obj_t cover_inst_new(cover_data_t *db, ident_t name, cover_obj_t parent,
@@ -394,6 +430,15 @@ static void cover_write_obj(fbuf_t *f, cover_obj_t obj)
 void cover_write(cover_data_t *db, fbuf_t *f, cover_dump_t dt)
 {
    if (dt == COV_DUMP_RUNTIME) {
+      if (db->flush_cbs.count > 0) {
+         const unsigned n = db->flush_cbs.count;
+         cover_flush_cb_t *cbs LOCAL =
+            xmalloc_array(n, sizeof(cover_flush_cb_t));
+         memcpy(cbs, db->flush_cbs.items, n * sizeof(cover_flush_cb_t));
+         for (unsigned i = 0; i < n; i++)
+            cbs[i].fn(cbs[i].ctx);
+      }
+
       for (int i = 0; i < db->scopes.count; i++)
          cover_update_counts(db, &(db->scopes.items[i]));
    }
@@ -424,7 +469,8 @@ void cover_write(cover_data_t *db, fbuf_t *f, cover_dump_t dt)
 
       if (item->kind == COV_ITEM_EXPRESSION
           || item->kind == COV_ITEM_STATE
-          || item->kind == COV_ITEM_FUNCTIONAL)
+          || item->kind == COV_ITEM_FUNCTIONAL
+          || item->kind == COV_ITEM_ASSERTION)
          ident_write(item->func_name, ident_ctx);
 
       if (item->kind == COV_ITEM_EXPRESSION) {
@@ -557,6 +603,7 @@ void cover_data_free(cover_data_t *db)
       ACLEAR(db->insts.items[i].children);
 
    ACLEAR(db->roots);
+   ACLEAR(db->flush_cbs);
 
    free(db->items.items);
    free(db->bins.items);
@@ -571,6 +618,35 @@ void cover_data_free(cover_data_t *db)
 bool cover_enabled(cover_data_t *data, cover_mask_t mask)
 {
    return data != NULL && (data->mask & mask);
+}
+
+void cover_add_flush_cb(cover_data_t *db, cover_flush_fn_t fn, void *ctx)
+{
+   if (db == NULL || fn == NULL)
+      return;
+
+   for (unsigned i = 0; i < db->flush_cbs.count; i++) {
+      if (db->flush_cbs.items[i].fn == fn && db->flush_cbs.items[i].ctx == ctx)
+         return;
+   }
+
+   cover_flush_cb_t cb = { .fn = fn, .ctx = ctx };
+   APUSH(db->flush_cbs, cb);
+}
+
+void cover_remove_flush_cb(cover_data_t *db, cover_flush_fn_t fn, void *ctx)
+{
+   if (db == NULL || fn == NULL)
+      return;
+
+   for (unsigned i = 0; i < db->flush_cbs.count; i++) {
+      if (db->flush_cbs.items[i].fn == fn && db->flush_cbs.items[i].ctx == ctx) {
+         for (unsigned j = i + 1; j < db->flush_cbs.count; j++)
+            db->flush_cbs.items[j - 1] = db->flush_cbs.items[j];
+         db->flush_cbs.count--;
+         return;
+      }
+   }
 }
 
 static void cover_read_header(fbuf_t *f, cover_data_t *data)
@@ -625,7 +701,8 @@ cover_data_t *cover_read(fbuf_t *f, uint32_t pre_mask)
       loc_read(&item->loc, loc_rd);
 
       if (item->kind == COV_ITEM_EXPRESSION || item->kind == COV_ITEM_STATE
-          || item->kind == COV_ITEM_FUNCTIONAL)
+          || item->kind == COV_ITEM_FUNCTIONAL
+          || item->kind == COV_ITEM_ASSERTION)
          item->func_name = ident_read(ident_ctx);
 
       if (item->kind == COV_ITEM_EXPRESSION) {
@@ -1124,9 +1201,153 @@ const char *cover_item_kind_str(cover_item_kind_t kind)
       "expression",
       "FSM state",
       "cover point",
+      "assertion",
    };
    assert(kind < ARRAY_LEN(item_kind_str));
    return item_kind_str[kind];
+}
+
+ident_t cover_assert_base_hier(const cover_data_t *db, cover_obj_t item)
+{
+   cover_obj_t bin0 = cover_at(db, item, COV_REL_BINS, 0);
+   if (cover_is_null(bin0))
+      return NULL;
+
+   ident_t hier = cover_get_ident(db, bin0, COV_ATTR_HIER);
+   if (hier == NULL)
+      return NULL;
+
+   ident_t suffix = ident_rfrom(hier, '.');
+   if (suffix != NULL && suffix != hier && strncmp(istr(suffix), "BIN_", 4) == 0)
+      return ident_runtil(hier, '.');
+
+   return hier;
+}
+
+void cover_get_assert_info(const cover_data_t *db, cover_obj_t item,
+                           const int32_t *override_data,
+                           cover_assert_info_t *info)
+{
+   assert(cover_get_kind(db, item) == COV_ITEM_ASSERTION);
+
+   memset(info, '\0', sizeof(*info));
+   info->base_hier = cover_assert_base_hier(db, item);
+   info->label     = cover_get_ident(db, item, COV_ATTR_FUNC_NAME);
+   info->atleast   = cover_get_threshold(db, item);
+
+   switch (cover_get_u32(db, item, COV_ATTR_SOURCE, COV_SRC_UNKNOWN)) {
+   case COV_SRC_SVA_ASSERT:
+      info->kind_str = "assert";
+      info->lang_str = "sva";
+      info->desc_str = "SVA assert property";
+      break;
+   case COV_SRC_SVA_ASSUME:
+      info->kind_str = "assume";
+      info->lang_str = "sva";
+      info->desc_str = "SVA assume property";
+      break;
+   case COV_SRC_SVA_COVER:
+      info->kind_str = "cover";
+      info->lang_str = "sva";
+      info->desc_str = "SVA cover property";
+      break;
+   case COV_SRC_SVA_EXPECT:
+      info->kind_str = "expect";
+      info->lang_str = "sva";
+      info->desc_str = "SVA expect property";
+      break;
+   case COV_SRC_PSL_ASSERT:
+      info->kind_str = "assert";
+      info->lang_str = "psl";
+      info->desc_str = "PSL assert";
+      break;
+   case COV_SRC_PSL_ASSUME:
+      info->kind_str = "assume";
+      info->lang_str = "psl";
+      info->desc_str = "PSL assume";
+      break;
+   case COV_SRC_PSL_COVER:
+      info->kind_str = "cover";
+      info->lang_str = "psl";
+      info->desc_str = "PSL cover";
+      break;
+   case COV_SRC_IMMEDIATE_ASSERT:
+      info->kind_str = "assert";
+      info->lang_str = "sv-immediate";
+      info->desc_str = "Immediate assert";
+      break;
+   case COV_SRC_IMMEDIATE_ASSUME:
+      info->kind_str = "assume";
+      info->lang_str = "sv-immediate";
+      info->desc_str = "Immediate assume";
+      break;
+   case COV_SRC_IMMEDIATE_COVER:
+      info->kind_str = "cover";
+      info->lang_str = "sv-immediate";
+      info->desc_str = "Immediate cover";
+      break;
+   case COV_SRC_ASSERT:
+      info->kind_str = "assert";
+      info->lang_str = "vhdl";
+      info->desc_str = "Assertion statement";
+      break;
+   default:
+      info->kind_str = "assert";
+      info->lang_str = "unknown";
+      info->desc_str = "Assertion";
+      break;
+   }
+
+   cover_obj_t bins[5];
+   const int nbins = cover_rel(db, item, COV_REL_BINS, 0, bins,
+                               ARRAY_LEN(bins));
+
+   if (override_data != NULL) {
+      for (int i = 0; i < nbins; i++) {
+         if (cover_get_flags(db, bins[i]) & COV_FLAG_EXCLUDED)
+            info->excluded = true;
+         info->counts[i] = override_data[i];
+      }
+   }
+   else {
+      for (int i = 0; i < nbins; i++) {
+         const cover_flags_t flags = cover_get_flags(db, bins[i]);
+         if (flags & COV_FLAG_EXCLUDED)
+            info->excluded = true;
+
+         const int32_t val =
+            (int32_t)cover_get_u32(db, bins[i], COV_ATTR_DATA, 0);
+
+         if (flags & COV_FLAG_ASSERT_ATTEMPT)
+            info->counts[0] = val;
+         else if (flags & COV_FLAG_ASSERT_PASS)
+            info->counts[1] = val;
+         else if (flags & COV_FLAG_ASSERT_VACUOUS)
+            info->counts[2] = val;
+         else if (flags & COV_FLAG_ASSERT_FAIL)
+            info->counts[3] = val;
+         else if (flags & COV_FLAG_ASSERT_DISABLED)
+            info->counts[4] = val;
+         else
+            info->counts[i] = val;
+      }
+   }
+
+   info->covered = !info->excluded && info->counts[3] == 0
+      && info->counts[1] >= info->atleast && info->atleast > 0;
+
+   if (info->excluded)
+      info->status = ASSERT_STATUS_EXCLUDED;
+   else if (info->counts[3] > 0)
+      info->status = ASSERT_STATUS_FAILED;
+   else if (info->counts[0] == 0)
+      info->status = ASSERT_STATUS_ZERO_ATTEMPT;
+   else if (info->counts[1] == 0 && info->counts[2] > 0)
+      info->status = ASSERT_STATUS_VACUOUS_ONLY;
+   else if (info->covered)
+      info->status = ASSERT_STATUS_COVERED;
+   else
+      info->status = ASSERT_STATUS_UNPASSED;
 }
 
 size_t cover_count(const cover_data_t *db, cover_obj_t obj, cover_rel_t rel)

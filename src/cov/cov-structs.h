@@ -80,6 +80,7 @@ typedef struct {
    //    COV_ITEM_EXPRESSION     Name of expression (e.g. OR, AND, XOR)
    //    COV_ITEM_STATE          Name of FSM state
    //    COV_ITEM_FUNCTIONAL     Name of user-defined functional over point
+   //    COV_ITEM_ASSERTION      Optional assertion label
    ident_t           func_name;
 
    // Type of source statement or expression
@@ -152,21 +153,27 @@ typedef struct {
    int                   alloc_fold_cmds;
 } cover_ef_t;
 
+typedef struct {
+   cover_flush_fn_t fn;
+   void            *ctx;
+} cover_flush_cb_t;
+
 struct _cover_data {
-   cover_mask_t     mask;
-   int              array_limit;
-   int              threshold;
-   cover_spec_t    *spec;
-   cover_ef_t      *ef;
-   cover_obj_t      root_scope;
-   cover_array_t    roots;
-   hash_t          *inst_map;
-   mem_pool_t      *pool;
-   item_tab_t       items;
-   bin_tab_t        bins;
-   range_tab_t      ranges;
-   scope_tab_t      scopes;
-   inst_tab_t       insts;
+   cover_mask_t        mask;
+   int                 array_limit;
+   int                 threshold;
+   cover_spec_t       *spec;
+   cover_ef_t         *ef;
+   cover_obj_t         root_scope;
+   cover_array_t       roots;
+   hash_t             *inst_map;
+   mem_pool_t         *pool;
+   item_tab_t          items;
+   bin_tab_t           bins;
+   range_tab_t         ranges;
+   scope_tab_t         scopes;
+   inst_tab_t          insts;
+   A(cover_flush_cb_t) flush_cbs;
 };
 
 typedef struct {
@@ -183,6 +190,7 @@ typedef struct {
    cover_obj_t item;
    cover_obj_t bin;
    int32_t     data;
+   int32_t     assert_data[5];
 } rpt_item_t;
 
 typedef A(rpt_item_t) rpt_item_array_t;

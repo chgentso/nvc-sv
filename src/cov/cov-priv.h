@@ -29,6 +29,33 @@ bool cover_should_emit_scope(const cover_data_t *db, cover_obj_t scope);
 const char *cover_item_kind_str(cover_item_kind_t kind);
 void cover_merge_bin(cover_data_t *db, cover_obj_t obj, int32_t data);
 
+typedef enum {
+   ASSERT_STATUS_EXCLUDED,
+   ASSERT_STATUS_FAILED,
+   ASSERT_STATUS_ZERO_ATTEMPT,
+   ASSERT_STATUS_VACUOUS_ONLY,
+   ASSERT_STATUS_UNPASSED,
+   ASSERT_STATUS_COVERED,
+} cover_assert_status_t;
+
+typedef struct {
+   ident_t               base_hier;
+   ident_t               label;
+   const char           *kind_str;
+   const char           *lang_str;
+   const char           *desc_str;
+   int32_t               counts[5];
+   int                   atleast;
+   bool                  excluded;
+   bool                  covered;
+   cover_assert_status_t status;
+} cover_assert_info_t;
+
+ident_t cover_assert_base_hier(const cover_data_t *db, cover_obj_t item);
+void cover_get_assert_info(const cover_data_t *db, cover_obj_t item,
+                           const int32_t *override_data,
+                           cover_assert_info_t *info);
+
 const rpt_file_t *rpt_get_file(cover_rpt_t *rpt, cover_obj_t obj);
 const rpt_hier_t *rpt_get_hier(cover_rpt_t *rpt, cover_obj_t inst);
 unsigned rpt_get_skipped(cover_rpt_t *rpt);

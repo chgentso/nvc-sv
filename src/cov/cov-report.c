@@ -104,6 +104,53 @@ static void rpt_get_detail(cover_rpt_t *rpt, rpt_detail_t *detail,
 
    cover_item_kind_t kind = cover_get_kind(rpt->data, item);
 
+   if (kind == COV_ITEM_ASSERTION) {
+      cover_assert_info_t info;
+      cover_get_assert_info(rpt->data, item, data, &info);
+
+      stats->total[COV_ITEM_ASSERTION]++;
+
+      rpt_item_t ri = {
+         .item = item,
+         .bin  = count > 0 ? bins[0] : COVER_NULL_OBJ,
+         .data = info.counts[0],
+      };
+      memcpy(ri.assert_data, info.counts, sizeof(ri.assert_data));
+
+      if (info.excluded) {
+         stats->hit[COV_ITEM_ASSERTION]++;
+         if (rpt->item_limit > 0) {
+            rpt_table_t *excl = rpt_table_new(rpt, line, 1);
+            excl->items[0] = ri;
+            APUSH(detail->excl[COV_ITEM_ASSERTION], excl);
+         }
+         else
+            rpt->skipped++;
+      }
+      else if (info.covered) {
+         stats->hit[COV_ITEM_ASSERTION]++;
+         if (rpt->item_limit > 0) {
+            rpt_table_t *hit = rpt_table_new(rpt, line, 1);
+            hit->items[0] = ri;
+            APUSH(detail->hits[COV_ITEM_ASSERTION], hit);
+         }
+         else
+            rpt->skipped++;
+      }
+      else {
+         if (rpt->item_limit > 0) {
+            rpt_table_t *miss = rpt_table_new(rpt, line, 1);
+            miss->items[0] = ri;
+            APUSH(detail->miss[COV_ITEM_ASSERTION], miss);
+         }
+         else
+            rpt->skipped++;
+      }
+
+      detail->total += 1;
+      return;
+   }
+
    for (int i = 0; i < count; i++) {
       rpt_item_t ri = {
          .item = item,
@@ -206,12 +253,62 @@ static void rpt_merge_file_items(cover_rpt_t *rpt, rpt_file_t *f,
    for (int i = 0; i < nitems; i++) {
       cover_obj_t scope_item = cover_at(rpt->data, scope, COV_REL_ITEMS, i);
 
+      loc_t scope_loc = cover_get_loc(rpt->data, scope_item, COV_ATTR_LOC);
+      cover_item_kind_t scope_kind = cover_get_kind(rpt->data, scope_item);
+
+      if (scope_kind == COV_ITEM_ASSERTION) {
+         cover_assert_info_t sinfo;
+         cover_get_assert_info(rpt->data, scope_item, NULL, &sinfo);
+         cover_src_t scope_src =
+            cover_get_u32(rpt->data, scope_item, COV_ATTR_SOURCE,
+                          COV_SRC_UNKNOWN);
+
+         bool found = false;
+         for (int j = 0; j < f->items.count; j++) {
+            rpt_item_t *file_item = AREF(f->items, j);
+            if (cover_get_kind(rpt->data, file_item->item) != COV_ITEM_ASSERTION)
+               continue;
+
+            loc_t file_loc =
+               cover_get_loc(rpt->data, file_item->item, COV_ATTR_LOC);
+            cover_src_t file_src =
+               cover_get_u32(rpt->data, file_item->item, COV_ATTR_SOURCE,
+                             COV_SRC_UNKNOWN);
+            ident_t file_label =
+               cover_get_ident(rpt->data, file_item->item, COV_ATTR_FUNC_NAME);
+
+            cover_assert_info_t finfo;
+            cover_get_assert_info(rpt->data, file_item->item, NULL, &finfo);
+
+            if (file_loc.first_line == scope_loc.first_line
+                && file_loc.first_column == scope_loc.first_column
+                && file_src == scope_src
+                && file_label == sinfo.label
+                && finfo.excluded == sinfo.excluded) {
+               for (int k = 0; k < 5; k++)
+                  file_item->assert_data[k] =
+                     saturate_add(file_item->assert_data[k], sinfo.counts[k]);
+               file_item->data = file_item->assert_data[0];
+               found = true;
+               break;
+            }
+         }
+
+         if (!found) {
+            rpt_item_t new = {
+               .item = scope_item,
+               .bin  = cover_at(rpt->data, scope_item, COV_REL_BINS, 0),
+               .data = sinfo.counts[0],
+            };
+            memcpy(new.assert_data, sinfo.counts, sizeof(new.assert_data));
+            APUSH(f->items, new);
+         }
+         continue;
+      }
+
       cover_obj_t scope_bin0 = cover_at(rpt->data, scope_item, COV_REL_BINS, 0);
       cover_flags_t scope_flags = cover_get_flags(rpt->data, scope_bin0);
       uint32_t data = cover_get_u32(rpt->data, scope_bin0, COV_ATTR_DATA, 0);
-
-      loc_t scope_loc = cover_get_loc(rpt->data, scope_item, COV_ATTR_LOC);
-      cover_item_kind_t scope_kind = cover_get_kind(rpt->data, scope_item);
 
       bool found = false;
       for (int j = 0; j < f->items.count; j++) {
@@ -372,7 +469,6 @@ static rpt_hier_t *rpt_visit_inst(cover_rpt_t *rpt, cover_obj_t inst)
    get_hex_hash(istr(hier), h->name_hash);
 
    cover_obj_t root = cover_get_obj(rpt->data, inst, COV_ATTR_ROOT);
-   rpt_visit_file(rpt, root);
 
    assert(ihash_get(rpt->hier, inst.bits) == NULL);
    ihash_put(rpt->hier, inst.bits, h);
@@ -402,9 +498,18 @@ static void rpt_gen_file_details(cover_rpt_t *rpt, rpt_file_t *f)
       if (line == NULL)
          continue;
 
-      cover_obj_t bins[1] = { ri->bin };
-      rpt_get_detail(rpt, &f->detail, &f->stats, ri->item,
-                     bins, &ri->data, 1, line);
+      if (cover_get_kind(rpt->data, ri->item) == COV_ITEM_ASSERTION) {
+         cover_obj_t bins[5];
+         const int nbins = cover_rel(rpt->data, ri->item, COV_REL_BINS,
+                                     0, bins, ARRAY_LEN(bins));
+         rpt_get_detail(rpt, &f->detail, &f->stats, ri->item,
+                        bins, ri->assert_data, nbins, line);
+      }
+      else {
+         cover_obj_t bins[1] = { ri->bin };
+         rpt_get_detail(rpt, &f->detail, &f->stats, ri->item,
+                        bins, &ri->data, 1, line);
+      }
    }
 }
 

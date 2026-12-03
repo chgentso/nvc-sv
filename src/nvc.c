@@ -1005,6 +1005,7 @@ static void parse_cover_options(const char *str, cover_mask_t *mask,
       { "expression",            COVER_MASK_EXPRESSION                  },
       { "fsm-state",             COVER_MASK_STATE                       },
       { "functional",            COVER_MASK_FUNCTIONAL                  },
+      { "assertion",             COVER_MASK_ASSERTION                   },
       { "all",                   COVER_MASK_ALL                         },
       { "count-from-undefined",  COVER_MASK_TOGGLE_COUNT_FROM_UNDEFINED },
       { "count-from-to-z",       COVER_MASK_TOGGLE_COUNT_FROM_TO_Z      },
@@ -1022,7 +1023,8 @@ static void parse_cover_options(const char *str, cover_mask_t *mask,
          else {
             int pos = 0;
             for (; pos < ARRAY_LEN(options); pos++) {
-               if (!strncmp(options[pos].name, start, str - start))
+               if ((size_t)(str - start) == strlen(options[pos].name)
+                   && !strncmp(options[pos].name, start, str - start))
                   break;
             }
 
@@ -1031,7 +1033,8 @@ static void parse_cover_options(const char *str, cover_mask_t *mask,
                diag_printf(d, "unknown coverage type '%.*s'",
                            (int)(str - start), start);
                diag_hint(d, NULL, "valid coverage types are: statement, "
-                         "toggle, branch, and expression");
+                         "toggle, branch, expression, fsm-state, functional, "
+                         "and assertion");
                diag_hint(d, NULL, "selected coverage types should be "
                          "comma separated e.g $bold$--cover=toggle,branch$$");
                diag_emit(d);
@@ -2912,7 +2915,7 @@ static int cover_export_cmd(int argc, char **argv, cmd_state_t *state)
 
    const int next_cmd = scan_cmd(2, argc, argv);
 
-   enum { UNSET, COBERTURA, XML } format = UNSET;
+   enum { UNSET, COBERTURA, XML, JSON } format = UNSET;
    const char *output = NULL, *relative = NULL;
    int c, index;
    const char *spec = ":o:";
@@ -2923,8 +2926,10 @@ static int cover_export_cmd(int argc, char **argv, cmd_state_t *state)
             format = COBERTURA;
          else if (strcasecmp(optarg, "xml") == 0)
             format = XML;
+         else if (strcasecmp(optarg, "json") == 0)
+            format = JSON;
          else
-            fatal("unknown format '%s', valid formats are: cobertura, xml",
+            fatal("unknown format '%s', valid formats are: cobertura, xml, json",
                   optarg);
          break;
       case 'o':
@@ -2945,7 +2950,8 @@ static int cover_export_cmd(int argc, char **argv, cmd_state_t *state)
    if (format == UNSET) {
       diag_t *d = diag_new(DIAG_FATAL, NULL);
       diag_printf(d, "the $bold$--format$$ option is required");
-      diag_hint(d, NULL, "pass $bold$--format=cobertura$$ for Cobertura XML");
+      diag_hint(d, NULL, "pass $bold$--format=cobertura$$, "
+                "$bold$--format=xml$$, or $bold$--format=json$$");
       diag_emit(d);
       return EXIT_FAILURE;
    }
@@ -2990,6 +2996,9 @@ static int cover_export_cmd(int argc, char **argv, cmd_state_t *state)
       break;
    case XML:
       cover_export_xml(cover, file, relative);
+      break;
+   case JSON:
+      cover_export_json(cover, file, relative);
       break;
    case UNSET:
       should_not_reach_here();
@@ -3418,7 +3427,7 @@ static void usage(void)
       },
       { "Coverage export options",
         {
-           { "--format=FMT", "File format (must be 'cobertura')" },
+           { "--format=FMT", "File format (cobertura, xml, or json)" },
            { "-o, --output=FILE", "Output file name" },
            { "--relative=PATH", "Report file names relative to PATH" },
         }

@@ -7,4 +7,5 @@
 ** Note:      expression:    N.A.
 ** Note:      FSM state:     N.A.
 ** Note:      functional:    N.A.
+** Note:      assertion:     N.A.
 ** Note:      average:       50.0 % (12/24)

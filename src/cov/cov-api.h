@@ -96,9 +96,15 @@ typedef enum {
    //
    // Count of how many times the assertion passed.
    COV_ITEM_FUNCTIONAL,
+
+   // Assertion coverage
+   //
+   // Tracks five bins per assertion directive: attempts, passes, vacuous
+   // passes, failures, and disabled evaluations.
+   COV_ITEM_ASSERTION,
 } cover_item_kind_t;
 
-#define NUM_COVER_KINDS (COV_ITEM_FUNCTIONAL + 1)
+#define NUM_COVER_KINDS (COV_ITEM_ASSERTION + 1)
 
 typedef enum {
    CSCOPE_NONE,
@@ -160,29 +166,43 @@ typedef enum {
    COV_SRC_PSL_COVER,
    COV_SRC_USER_COVER,
    COV_SRC_UNKNOWN,
+   COV_SRC_SVA_ASSERT,
+   COV_SRC_SVA_ASSUME,
+   COV_SRC_SVA_COVER,
+   COV_SRC_SVA_EXPECT,
+   COV_SRC_PSL_ASSERT,
+   COV_SRC_PSL_ASSUME,
+   COV_SRC_IMMEDIATE_ASSERT,
+   COV_SRC_IMMEDIATE_ASSUME,
+   COV_SRC_IMMEDIATE_COVER,
 } cover_src_t;
 
 typedef enum {
-   COV_FLAG_TRUE           = (1 << 0),
-   COV_FLAG_FALSE          = (1 << 1),
-   COV_FLAG_CHOICE         = (1 << 2),
-   COV_FLAG_00             = (1 << 3),
-   COV_FLAG_01             = (1 << 4),
-   COV_FLAG_10             = (1 << 5),
-   COV_FLAG_11             = (1 << 6),
-   COV_FLAG_STATE          = (1 << 7),
-   COV_FLAG_USER_DEFINED   = (1 << 8),
-   COV_FLAG_TOGGLE_TO_0    = (1 << 15),
-   COV_FLAG_TOGGLE_TO_1    = (1 << 16),
-   COV_FLAG_TOGGLE_SIGNAL  = (1 << 17),
-   COV_FLAG_TOGGLE_PORT    = (1 << 18),
-   COV_FLAG_EXPR_STD_LOGIC = (1 << 24),
-   COV_FLAG_EXCLUDED       = (1 << 25),
-   COV_FLAG_EXCLUDED_USER  = (1 << 26),
+   COV_FLAG_TRUE            = (1 << 0),
+   COV_FLAG_FALSE           = (1 << 1),
+   COV_FLAG_CHOICE          = (1 << 2),
+   COV_FLAG_00              = (1 << 3),
+   COV_FLAG_01              = (1 << 4),
+   COV_FLAG_10              = (1 << 5),
+   COV_FLAG_11              = (1 << 6),
+   COV_FLAG_STATE           = (1 << 7),
+   COV_FLAG_USER_DEFINED    = (1 << 8),
+   COV_FLAG_ASSERT_ATTEMPT  = (1 << 9),
+   COV_FLAG_ASSERT_PASS     = (1 << 10),
+   COV_FLAG_ASSERT_VACUOUS  = (1 << 11),
+   COV_FLAG_ASSERT_FAIL     = (1 << 12),
+   COV_FLAG_ASSERT_DISABLED = (1 << 13),
+   COV_FLAG_TOGGLE_TO_0     = (1 << 15),
+   COV_FLAG_TOGGLE_TO_1     = (1 << 16),
+   COV_FLAG_TOGGLE_SIGNAL   = (1 << 17),
+   COV_FLAG_TOGGLE_PORT     = (1 << 18),
+   COV_FLAG_EXPR_STD_LOGIC  = (1 << 24),
+   COV_FLAG_EXCLUDED        = (1 << 25),
+   COV_FLAG_EXCLUDED_USER   = (1 << 26),
 
    // This needs to stay at highest bit of int32_t.
    // Used in run-time data of COV_ITEM_TOGGLE to mark unreachability.
-   COV_FLAG_UNREACHABLE    = (1 << 31),
+   COV_FLAG_UNREACHABLE     = (1 << 31),
 } cover_flags_t;
 
 #define COVER_FLAGS_AND_EXPR (COV_FLAG_11 | COV_FLAG_10 | COV_FLAG_01)
@@ -191,8 +211,13 @@ typedef enum {
 
 #define COVER_FLAGS_LHS_RHS_BINS (COV_FLAG_11 | COV_FLAG_00 | COV_FLAG_10 | COV_FLAG_01)
 
+#define COVER_FLAGS_ASSERT_BINS (COV_FLAG_ASSERT_ATTEMPT | COV_FLAG_ASSERT_PASS \
+                                 | COV_FLAG_ASSERT_VACUOUS | COV_FLAG_ASSERT_FAIL \
+                                 | COV_FLAG_ASSERT_DISABLED)
+
 #define COVER_FLAGS_ALL_BINS (COV_FLAG_TRUE | COV_FLAG_FALSE | COV_FLAG_CHOICE | \
                               COV_FLAG_00 | COV_FLAG_01 | COV_FLAG_10 | COV_FLAG_11 | \
+                              COVER_FLAGS_ASSERT_BINS | \
                               COV_FLAG_TOGGLE_TO_0 | COV_FLAG_TOGGLE_TO_1)
 
 typedef enum {
@@ -208,6 +233,7 @@ typedef enum {
    COVER_MASK_EXPRESSION                  = (1 << 3),
    COVER_MASK_STATE                       = (1 << 4),
    COVER_MASK_FUNCTIONAL                  = (1 << 5),
+   COVER_MASK_ASSERTION                   = (1 << 6),
    COVER_MASK_TOGGLE_COUNT_FROM_UNDEFINED = (1 << 8),
    COVER_MASK_TOGGLE_COUNT_FROM_TO_Z      = (1 << 9),
    COVER_MASK_TOGGLE_INCLUDE_MEMS         = (1 << 10),
@@ -221,7 +247,8 @@ typedef enum {
 
 #define COVER_MASK_ALL (COVER_MASK_STMT | COVER_MASK_BRANCH             \
                         | COVER_MASK_TOGGLE | COVER_MASK_EXPRESSION     \
-                        | COVER_MASK_STATE | COVER_MASK_FUNCTIONAL)
+                        | COVER_MASK_STATE | COVER_MASK_FUNCTIONAL      \
+                        | COVER_MASK_ASSERTION)
 
 typedef enum {
    MERGE_INTERSECT,
@@ -238,9 +265,14 @@ typedef struct {
    cover_obj_t         batch[8];
 } cover_iter_t;
 
+typedef void (*cover_flush_fn_t)(void *ctx);
+
 cover_data_t *cover_data_init(cover_mask_t mask, int array_limit, int threshold);
 void cover_data_free(cover_data_t *db);
 bool cover_enabled(cover_data_t *data, cover_mask_t mask);
+
+void cover_add_flush_cb(cover_data_t *db, cover_flush_fn_t fn, void *ctx);
+void cover_remove_flush_cb(cover_data_t *db, cover_flush_fn_t fn, void *ctx);
 
 void cover_write(cover_data_t *db, fbuf_t *f, cover_dump_t dt);
 cover_data_t *cover_read(fbuf_t *f, uint32_t pre_mask);
@@ -256,6 +288,8 @@ cover_obj_t cover_get_item(const cover_data_t *db, cover_obj_t scope,
 
 cover_obj_t cover_item_new(cover_data_t *db, cover_obj_t scope,
                            cover_item_kind_t kind, loc_t loc, int nbins);
+void cover_init_assert_bins(cover_data_t *db, cover_obj_t item,
+                            ident_t base_hier);
 cover_obj_t cover_scope_new(cover_data_t *db, cover_obj_t inst,
                             cover_obj_t parent, cover_scope_kind_t kind,
                             ident_t name, loc_t loc);
@@ -330,6 +364,7 @@ void cover_report(const char *path, cover_data_t *data, int item_limit);
 void cover_export_cobertura(const cover_data_t *db, FILE *f,
                             const char *relative);
 void cover_export_xml(const cover_data_t *db, FILE *f, const char *relative);
+void cover_export_json(cover_data_t *data, FILE *f, const char *relative);
 
 //
 // Interface to code generator

@@ -16,12 +16,17 @@
 //
 
 #include "util.h"
+#include "array.h"
 #include "cov/cov-api.h"
+#include "cov/cov-priv.h"
+#include "cov/cov-structs.h"
 #include "hash.h"
 #include "ident.h"
 #include "option.h"
 
 #include <assert.h>
+#include <inttypes.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -138,6 +143,10 @@ static void cobertura_export_scope(cobertura_report_t *report,
    cover_iter_t item_it = cover_begin(report->data, scope, COV_REL_ITEMS);
    cover_obj_t item;
    while (cover_next(&item_it, &item)) {
+      const cover_item_kind_t kind = cover_get_kind(report->data, item);
+      if (kind == COV_ITEM_ASSERTION)
+         continue;
+
       loc_t loc = cover_get_loc(report->data, item, COV_ATTR_LOC);
 
       // Code from an included file belongs in a class for that file
@@ -147,7 +156,7 @@ static void cobertura_export_scope(cobertura_report_t *report,
 
       cobertura_line_t *l = cobertura_get_line(iclass, &loc);
 
-      switch (cover_get_kind(report->data, item)) {
+      switch (kind) {
       case COV_ITEM_STMT:
          {
             cover_obj_t bin = cover_at(report->data, item, COV_REL_BINS, 0);
@@ -342,10 +351,62 @@ void cover_export_cobertura(const cover_data_t *db, FILE *f,
 ////////////////////////////////////////////////////////////////////////////////
 // XML dump format for debugging and testing
 
+static void xml_print_attr(FILE *f, const char *s)
+{
+   for (; *s != '\0'; s++) {
+      switch (*s) {
+      case '&': fputs("&amp;", f); break;
+      case '<': fputs("&lt;", f); break;
+      case '>': fputs("&gt;", f); break;
+      case '"': fputs("&quot;", f); break;
+      default:  fputc(*s, f); break;
+      }
+   }
+}
+
 static void dump_item_xml(const cover_data_t *db, cover_obj_t item, int indent,
-                          FILE *f)
+                          const char *relative, FILE *f)
 {
    const cover_item_kind_t kind = cover_get_kind(db, item);
+
+   if (kind == COV_ITEM_ASSERTION) {
+      cover_assert_info_t info;
+      cover_get_assert_info(db, item, NULL, &info);
+
+      fprintf(f, "%*s<assertion hier=\"", indent + 2, "");
+      xml_print_attr(f, info.base_hier ? istr(info.base_hier) : "");
+      fprintf(f, "\" kind=\"%s\" language=\"%s\"",
+              info.kind_str, info.lang_str);
+
+      if (info.label != NULL && istr(info.label)[0] != '\0') {
+         fprintf(f, " label=\"");
+         xml_print_attr(f, istr(info.label));
+         fprintf(f, "\"");
+      }
+
+      loc_t loc = cover_get_loc(db, item, COV_ATTR_LOC);
+      if (loc.file_ref != FILE_INVALID && loc_file_str(&loc) != NULL) {
+         LOCAL_TEXT_BUF tb = tb_new();
+         get_relative_path(tb, relative, loc_file_str(&loc));
+         fprintf(f, " file=\"");
+         xml_print_attr(f, tb_get(tb));
+         fprintf(f, "\"");
+      }
+
+      if (loc.first_line != LINE_INVALID && loc.first_line > 0)
+         fprintf(f, " line=\"%d\"", loc.first_line);
+
+      fprintf(f, " attempts=\"%d\" passes=\"%d\" vacuous=\"%d\" "
+              "failures=\"%d\" disabled=\"%d\" covered=\"%d\"",
+              info.counts[0], info.counts[1], info.counts[2],
+              info.counts[3], info.counts[4], info.covered ? 1 : 0);
+
+      if (info.excluded)
+         fprintf(f, " excluded=\"1\"");
+
+      fprintf(f, "/>\n");
+      return;
+   }
 
    cover_iter_t it = cover_begin(db, item, COV_REL_BINS);
    cover_obj_t bin;
@@ -378,6 +439,8 @@ static void dump_item_xml(const cover_data_t *db, cover_obj_t item, int indent,
          fprintf(f, "%*s<state hier=\"%s\" data=\"%d\"/>\n", indent + 2,
                  "", istr(hier), data);
          break;
+      case COV_ITEM_ASSERTION:
+         should_not_reach_here();
       }
    }
 }
@@ -412,7 +475,7 @@ static void dump_scope_xml(const cover_data_t *db, cover_obj_t scope,
    cover_iter_t item_it = cover_begin(db, scope, COV_REL_ITEMS);
    cover_obj_t item;
    while (cover_next(&item_it, &item))
-      dump_item_xml(db, item, indent, f);
+      dump_item_xml(db, item, indent, relative, f);
 
    cover_iter_t child_it = cover_begin(db, scope, COV_REL_CHILDREN);
    cover_obj_t child;
@@ -454,6 +517,13 @@ static void dump_inst_xml(const cover_data_t *db, cover_obj_t inst, int indent,
 
    fprintf(f, ">\n");
 
+   if (cover_count(db, root, COV_REL_ITEMS) > 0) {
+      cover_iter_t item_it = cover_begin(db, root, COV_REL_ITEMS);
+      cover_obj_t item;
+      while (cover_next(&item_it, &item))
+         dump_item_xml(db, item, indent, relative, f);
+   }
+
    cover_iter_t scope_it = cover_begin(db, root, COV_REL_CHILDREN);
    cover_obj_t scope;
    while (cover_next(&scope_it, &scope))
@@ -481,4 +551,452 @@ void cover_export_xml(const cover_data_t *db, FILE *f, const char *relative)
       dump_inst_xml(db, root, 2, &LOC_INVALID, relative, f);
 
    fprintf(f, "</scope>\n");
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// JSON export
+
+static bool json_valid_utf8(const char *s)
+{
+   for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+      if (*p < 0x80)
+         continue;
+
+      int extra;
+      if ((*p & 0xe0) == 0xc0 && *p >= 0xc2)
+         extra = 1;
+      else if ((*p & 0xf0) == 0xe0)
+         extra = 2;
+      else if ((*p & 0xf8) == 0xf0 && *p <= 0xf4)
+         extra = 3;
+      else
+         return false;
+
+      p++;
+      for (; extra > 0; extra--, p++) {
+         if ((*p & 0xc0) != 0x80)
+            return false;
+      }
+      p--;
+   }
+
+   return true;
+}
+
+static void json_print_string(FILE *f, const char *s)
+{
+   const bool latin1 = !json_valid_utf8(s);
+
+   fputc('"', f);
+   for (; *s; s++) {
+      const unsigned char c = *s;
+      switch (c) {
+      case '"':  fputs("\\\"", f); break;
+      case '\\': fputs("\\\\", f); break;
+      case '\n': fputs("\\n", f); break;
+      case '\t': fputs("\\t", f); break;
+      case '\r': fputs("\\r", f); break;
+      default:
+         if (c < 0x20)
+            fprintf(f, "\\u%04x", c);
+         else if (c >= 0x80 && latin1) {
+            fputc(0xc0 | (c >> 6), f);
+            fputc(0x80 | (c & 0x3f), f);
+         }
+         else
+            fputc(c, f);
+      }
+   }
+   fputc('"', f);
+}
+
+static void json_emit_counts(FILE *f, unsigned covered, unsigned total)
+{
+   if (total == 0)
+      fputs("null", f);
+   else {
+      const double pct =
+         round(((double)covered * 1000.0) / (double)total) / 10.0;
+      fprintf(f, "{\"covered\":%u,\"total\":%u,\"percent\":%.1f}",
+              covered, total, pct);
+   }
+}
+
+static void json_emit_stats(FILE *f, const rpt_stats_t *stats)
+{
+   static const struct {
+      const char        *key;
+      cover_item_kind_t  kind;
+   } kinds[] = {
+      { "statement",  COV_ITEM_STMT       },
+      { "branch",     COV_ITEM_BRANCH     },
+      { "toggle",     COV_ITEM_TOGGLE     },
+      { "expression", COV_ITEM_EXPRESSION },
+      { "fsm",        COV_ITEM_STATE      },
+      { "functional", COV_ITEM_FUNCTIONAL },
+      { "assertion",  COV_ITEM_ASSERTION  },
+   };
+
+   fputc('{', f);
+   unsigned avg_hit = 0, avg_total = 0;
+   for (int i = 0; i < ARRAY_LEN(kinds); i++) {
+      if (i > 0)
+         fputc(',', f);
+      fprintf(f, "\"%s\":", kinds[i].key);
+      const unsigned h = stats->hit[kinds[i].kind];
+      const unsigned t = stats->total[kinds[i].kind];
+      json_emit_counts(f, h, t);
+      avg_hit += h;
+      avg_total += t;
+   }
+   fputs(",\"average\":", f);
+   json_emit_counts(f, avg_hit, avg_total);
+   fputc('}', f);
+}
+
+static void json_emit_loc(FILE *f, const loc_t *loc, const char *relative)
+{
+   fputs(",\"file\":", f);
+   if (loc->file_ref != FILE_INVALID && loc_file_str(loc) != NULL) {
+      LOCAL_TEXT_BUF tb = tb_new();
+      get_relative_path(tb, relative, loc_file_str(loc));
+      json_print_string(f, tb_get(tb));
+   }
+   else
+      fputs("null", f);
+
+   fputs(",\"line\":", f);
+   if (loc->first_line != LINE_INVALID && loc->first_line > 0)
+      fprintf(f, "%d", loc->first_line);
+   else
+      fputs("null", f);
+}
+
+static void json_scope_stats(const cover_data_t *db, cover_obj_t inst,
+                             cover_obj_t scope, rpt_stats_t *stats)
+{
+   const cover_mask_t mask = cover_get_u32(db, COVER_NULL_OBJ,
+                                           COV_ATTR_MASK, 0);
+
+   cover_iter_t item_it = cover_begin(db, scope, COV_REL_ITEMS);
+   cover_obj_t item;
+   while (cover_next(&item_it, &item)) {
+      const cover_item_kind_t kind = cover_get_kind(db, item);
+      if (kind == COV_ITEM_ASSERTION) {
+         cover_assert_info_t info;
+         cover_get_assert_info(db, item, NULL, &info);
+         stats->total[COV_ITEM_ASSERTION]++;
+         if (info.excluded || info.covered)
+            stats->hit[COV_ITEM_ASSERTION]++;
+         continue;
+      }
+
+      const int32_t threshold = cover_get_threshold(db, item);
+      cover_iter_t bin_it = cover_begin(db, item, COV_REL_BINS);
+      cover_obj_t bin;
+      while (cover_next(&bin_it, &bin)) {
+         stats->total[kind]++;
+
+         const int32_t data =
+            (int32_t)cover_get_u32(db, bin, COV_ATTR_DATA, 0);
+         const cover_flags_t flags = cover_get_flags(db, bin);
+
+         bool is_hit = (data >= threshold && threshold > 0);
+         bool is_excl = !!(flags & COV_FLAG_EXCLUDED);
+         if (!is_excl && (mask & COVER_MASK_EXCLUDE_UNREACHABLE)) {
+            if (kind == COV_ITEM_TOGGLE && (data & COV_FLAG_UNREACHABLE))
+               is_excl = true;
+            else if (kind == COV_ITEM_EXPRESSION
+                     && (flags & COV_FLAG_UNREACHABLE))
+               is_excl = true;
+         }
+
+         if (is_hit || is_excl)
+            stats->hit[kind]++;
+      }
+   }
+
+   cover_iter_t child_it = cover_begin(db, scope, COV_REL_CHILDREN);
+   cover_obj_t child;
+   while (cover_next(&child_it, &child)) {
+      if (cover_equals(cover_get_obj(db, child, COV_ATTR_INST), inst))
+         json_scope_stats(db, inst, child, stats);
+   }
+}
+
+typedef struct {
+   cover_obj_t inst;
+   rpt_stats_t own;
+   rpt_stats_t total;
+} json_inst_t;
+
+typedef A(json_inst_t) json_inst_array_t;
+
+static void json_merge_stats(rpt_stats_t *dst, const rpt_stats_t *src)
+{
+   for (int i = 0; i < NUM_COVER_KINDS; i++) {
+      dst->total[i] += src->total[i];
+      dst->hit[i] += src->hit[i];
+   }
+}
+
+static rpt_stats_t json_collect_inst(const cover_data_t *db, cover_obj_t inst,
+                                     json_inst_array_t *insts)
+{
+   const unsigned idx = insts->count;
+   APUSH(*insts, ((json_inst_t){ .inst = inst }));
+
+   rpt_stats_t own = {};
+   cover_obj_t root = cover_get_obj(db, inst, COV_ATTR_ROOT);
+   json_scope_stats(db, inst, root, &own);
+
+   rpt_stats_t total = own;
+
+   cover_iter_t it = cover_begin(db, inst, COV_REL_CHILDREN);
+   cover_obj_t child;
+   while (cover_next(&it, &child)) {
+      rpt_stats_t sub = json_collect_inst(db, child, insts);
+      json_merge_stats(&total, &sub);
+   }
+
+   insts->items[idx].own = own;
+   insts->items[idx].total = total;
+   return total;
+}
+
+static void json_emit_assertions_scope(const cover_data_t *db, cover_obj_t inst,
+                                       ident_t inst_hier, cover_obj_t scope,
+                                       const char *relative, FILE *f,
+                                       bool *first)
+{
+   static const char *const status_str[] = {
+      [ASSERT_STATUS_EXCLUDED]     = "excluded",
+      [ASSERT_STATUS_FAILED]       = "failed",
+      [ASSERT_STATUS_ZERO_ATTEMPT] = "zero_attempt",
+      [ASSERT_STATUS_VACUOUS_ONLY] = "vacuous_only",
+      [ASSERT_STATUS_UNPASSED]     = "unpassed",
+      [ASSERT_STATUS_COVERED]      = "covered",
+   };
+
+   cover_iter_t item_it = cover_begin(db, scope, COV_REL_ITEMS);
+   cover_obj_t item;
+   while (cover_next(&item_it, &item)) {
+      if (cover_get_kind(db, item) != COV_ITEM_ASSERTION)
+         continue;
+
+      cover_assert_info_t info;
+      cover_get_assert_info(db, item, NULL, &info);
+
+      if (!*first)
+         fputs(",\n", f);
+      *first = false;
+
+      fputs("    {\"hier\":", f);
+      json_print_string(f, info.base_hier ? istr(info.base_hier) : "");
+      fputs(",\"instance\":", f);
+      json_print_string(f, inst_hier ? istr(inst_hier) : "");
+      fputs(",\"label\":", f);
+      if (info.label != NULL && istr(info.label)[0] != '\0')
+         json_print_string(f, istr(info.label));
+      else
+         fputs("null", f);
+
+      fputs(",\"kind\":", f);
+      json_print_string(f, info.kind_str);
+      fputs(",\"language\":", f);
+      json_print_string(f, info.lang_str);
+
+      loc_t loc = cover_get_loc(db, item, COV_ATTR_LOC);
+      json_emit_loc(f, &loc, relative);
+
+      fprintf(f, ",\"attempts\":%d,\"passes\":%d,\"vacuous\":%d"
+              ",\"failures\":%d,\"disabled\":%d"
+              ",\"covered\":%s,\"excluded\":%s,\"status\":",
+              info.counts[0], info.counts[1], info.counts[2],
+              info.counts[3], info.counts[4],
+              info.covered ? "true" : "false",
+              info.excluded ? "true" : "false");
+      json_print_string(f, status_str[info.status]);
+      fputc('}', f);
+   }
+
+   cover_iter_t child_it = cover_begin(db, scope, COV_REL_CHILDREN);
+   cover_obj_t child;
+   while (cover_next(&child_it, &child)) {
+      if (cover_equals(cover_get_obj(db, child, COV_ATTR_INST), inst))
+         json_emit_assertions_scope(db, inst, inst_hier, child, relative, f,
+                                    first);
+   }
+}
+
+static void json_emit_functional_scope(const cover_data_t *db, cover_obj_t inst,
+                                       ident_t inst_hier, cover_obj_t scope,
+                                       const char *relative, FILE *f,
+                                       bool *first)
+{
+   cover_iter_t item_it = cover_begin(db, scope, COV_REL_ITEMS);
+   cover_obj_t item;
+   while (cover_next(&item_it, &item)) {
+      if (cover_get_kind(db, item) != COV_ITEM_FUNCTIONAL)
+         continue;
+
+      ident_t label = cover_get_ident(db, item, COV_ATTR_FUNC_NAME);
+      const int32_t atleast = cover_get_threshold(db, item);
+      loc_t loc = cover_get_loc(db, item, COV_ATTR_LOC);
+
+      cover_iter_t bin_it = cover_begin(db, item, COV_REL_BINS);
+      cover_obj_t bin;
+      while (cover_next(&bin_it, &bin)) {
+         ident_t hier = cover_get_ident(db, bin, COV_ATTR_HIER);
+         const int32_t hits =
+            (int32_t)cover_get_u32(db, bin, COV_ATTR_DATA, 0);
+         const bool excluded =
+            !!(cover_get_flags(db, bin) & COV_FLAG_EXCLUDED);
+         const bool covered = !excluded && hits >= atleast && atleast > 0;
+
+         if (!*first)
+            fputs(",\n", f);
+         *first = false;
+
+         fputs("    {\"hier\":", f);
+         json_print_string(f, hier ? istr(hier) : "");
+         fputs(",\"instance\":", f);
+         json_print_string(f, inst_hier ? istr(inst_hier) : "");
+         fputs(",\"label\":", f);
+         if (label != NULL && istr(label)[0] != '\0')
+            json_print_string(f, istr(label));
+         else
+            fputs("null", f);
+
+         json_emit_loc(f, &loc, relative);
+
+         fprintf(f, ",\"hits\":%d,\"atleast\":%d,\"covered\":%s"
+                 ",\"excluded\":%s}",
+                 hits, atleast, covered ? "true" : "false",
+                 excluded ? "true" : "false");
+      }
+   }
+
+   cover_iter_t child_it = cover_begin(db, scope, COV_REL_CHILDREN);
+   cover_obj_t child;
+   while (cover_next(&child_it, &child)) {
+      if (cover_equals(cover_get_obj(db, child, COV_ATTR_INST), inst))
+         json_emit_functional_scope(db, inst, inst_hier, child, relative, f,
+                                    first);
+   }
+}
+
+void cover_export_json(cover_data_t *data, FILE *f, const char *relative)
+{
+   assert(data != NULL);
+   assert(f != NULL);
+
+   json_inst_array_t insts = AINIT;
+   rpt_stats_t totals = {};
+
+   cover_iter_t it = cover_begin(data, COVER_NULL_OBJ, COV_REL_CHILDREN);
+   cover_obj_t root_inst;
+   while (cover_next(&it, &root_inst)) {
+      rpt_stats_t sub = json_collect_inst(data, root_inst, &insts);
+      json_merge_stats(&totals, &sub);
+   }
+
+   cover_obj_t root0 = cover_at(data, COVER_NULL_OBJ, COV_REL_CHILDREN, 0);
+   ident_t work_name = NULL;
+   if (!cover_is_null(root0))
+      work_name = cover_get_ident(data, root0, COV_ATTR_LIB_NAME);
+   if (work_name == NULL) {
+      cover_obj_t root_scope =
+         cover_get_obj(data, COVER_NULL_OBJ, COV_ATTR_ROOT);
+      if (!cover_is_null(root_scope))
+         work_name = cover_get_ident(data, root_scope, COV_ATTR_NAME);
+   }
+
+   fputs("{\n  \"schema\":1,\n  \"library\":", f);
+   json_print_string(f, work_name ? istr(work_name) : "");
+
+   static const struct {
+      cover_mask_t bit;
+      const char  *name;
+   } mask_names[] = {
+      { COVER_MASK_STMT,       "statement"  },
+      { COVER_MASK_BRANCH,     "branch"     },
+      { COVER_MASK_TOGGLE,     "toggle"     },
+      { COVER_MASK_EXPRESSION, "expression" },
+      { COVER_MASK_STATE,      "fsm-state"  },
+      { COVER_MASK_FUNCTIONAL, "functional" },
+      { COVER_MASK_ASSERTION,  "assertion"  },
+   };
+
+   const cover_mask_t mask = cover_get_u32(data, COVER_NULL_OBJ,
+                                           COV_ATTR_MASK, 0);
+   fputs(",\n  \"mask\":[", f);
+   bool first_mask = true;
+   for (int i = 0; i < ARRAY_LEN(mask_names); i++) {
+      if (mask & mask_names[i].bit) {
+         if (!first_mask)
+            fputc(',', f);
+         first_mask = false;
+         json_print_string(f, mask_names[i].name);
+      }
+   }
+
+   fputs("],\n  \"totals\":", f);
+   json_emit_stats(f, &totals);
+
+   fputs(",\n  \"instances\":[", f);
+   for (unsigned i = 0; i < insts.count; i++) {
+      const json_inst_t *ji = &insts.items[i];
+      ident_t path = cover_get_ident(data, ji->inst, COV_ATTR_HIER);
+      ident_t unit = cover_get_ident(data, ji->inst, COV_ATTR_BLOCK_NAME);
+      cover_obj_t parent = cover_get_obj(data, ji->inst, COV_ATTR_PARENT);
+      cover_obj_t root = cover_get_obj(data, ji->inst, COV_ATTR_ROOT);
+      loc_t loc = cover_get_loc(data, root, COV_ATTR_LOC);
+
+      const bool is_generate =
+         !cover_is_null(parent)
+         && cover_get_kind(data, root) != CSCOPE_MODULE
+         && (unit == NULL || ident_from(unit, '-') == NULL);
+
+      fputs(i == 0 ? "\n" : ",\n", f);
+      fputs("    {\"path\":", f);
+      json_print_string(f, path ? istr(path) : "");
+      fputs(",\"unit\":", f);
+      if (unit != NULL)
+         json_print_string(f, istr(unit));
+      else
+         fputs("null", f);
+
+      json_emit_loc(f, &loc, relative);
+      fprintf(f, ",\"generate\":%s,\"own\":", is_generate ? "true" : "false");
+      json_emit_stats(f, &ji->own);
+      fputs(",\"total\":", f);
+      json_emit_stats(f, &ji->total);
+      fputc('}', f);
+   }
+   fputs(insts.count > 0 ? "\n  ]" : "]", f);
+
+   fputs(",\n  \"assertions\":[", f);
+   bool first_assert = true;
+   for (unsigned i = 0; i < insts.count; i++) {
+      cover_obj_t inst = insts.items[i].inst;
+      ident_t inst_hier = cover_get_ident(data, inst, COV_ATTR_HIER);
+      cover_obj_t root = cover_get_obj(data, inst, COV_ATTR_ROOT);
+      json_emit_assertions_scope(data, inst, inst_hier, root, relative, f,
+                                 &first_assert);
+   }
+   fputs(first_assert ? "]" : "\n  ]", f);
+
+   fputs(",\n  \"functional\":[", f);
+   bool first_func = true;
+   for (unsigned i = 0; i < insts.count; i++) {
+      cover_obj_t inst = insts.items[i].inst;
+      ident_t inst_hier = cover_get_ident(data, inst, COV_ATTR_HIER);
+      cover_obj_t root = cover_get_obj(data, inst, COV_ATTR_ROOT);
+      json_emit_functional_scope(data, inst, inst_hier, root, relative, f,
+                                 &first_func);
+   }
+   fputs(first_func ? "]\n}\n" : "\n  ]\n}\n", f);
+
+   ACLEAR(insts);
 }

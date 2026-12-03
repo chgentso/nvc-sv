@@ -138,16 +138,17 @@ static void cover_print_summary_table_header(FILE *f, const char *table_id,
 {
    fprintf(f, "<table id=\"%s\" style=\"width: " TABLE_WIDTH ";margin-left:var(--margin-left);margin-right:auto;\"> \n"
               "  <tr style=\"height:" TABLE_HEADER_HEIGHT "\">\n"
-              "    <th class=\"cbg\" onclick=\"sortTable(0, &quot;%s&quot;)\"  style=\"width:30%%\">%s</th>\n"
-              "    <th class=\"cbg\" onclick=\"sortTable(1, &quot;%s&quot;)\"  style=\"width:8%%\">Statement</th>\n"
-              "    <th class=\"cbg\" onclick=\"sortTable(2, &quot;%s&quot;)\"  style=\"width:8%%\">Branch</th>\n"
-              "    <th class=\"cbg\" onclick=\"sortTable(3, &quot;%s&quot;)\"  style=\"width:8%%\">Toggle</th>\n"
-              "    <th class=\"cbg\" onclick=\"sortTable(4, &quot;%s&quot;)\"  style=\"width:8%%\">Expression</th>\n"
-              "    <th class=\"cbg\" onclick=\"sortTable(5, &quot;%s&quot;)\"  style=\"width:8%%\">FSM state</th>\n"
-              "    <th class=\"cbg\" onclick=\"sortTable(6, &quot;%s&quot;)\"  style=\"width:8%%\">Functional</th>\n"
-              "    <th class=\"cbg\" onclick=\"sortTable(7, &quot;%s&quot;)\"  style=\"width:8%%\">Average</th>\n"
+              "    <th class=\"cbg\" onclick=\"sortTable(0, &quot;%s&quot;)\"  style=\"width:28%%\">%s</th>\n"
+              "    <th class=\"cbg\" onclick=\"sortTable(1, &quot;%s&quot;)\"  style=\"width:9%%\">Statement</th>\n"
+              "    <th class=\"cbg\" onclick=\"sortTable(2, &quot;%s&quot;)\"  style=\"width:9%%\">Branch</th>\n"
+              "    <th class=\"cbg\" onclick=\"sortTable(3, &quot;%s&quot;)\"  style=\"width:9%%\">Toggle</th>\n"
+              "    <th class=\"cbg\" onclick=\"sortTable(4, &quot;%s&quot;)\"  style=\"width:9%%\">Expression</th>\n"
+              "    <th class=\"cbg\" onclick=\"sortTable(5, &quot;%s&quot;)\"  style=\"width:9%%\">FSM state</th>\n"
+              "    <th class=\"cbg\" onclick=\"sortTable(6, &quot;%s&quot;)\"  style=\"width:9%%\">Functional</th>\n"
+              "    <th class=\"cbg\" onclick=\"sortTable(7, &quot;%s&quot;)\"  style=\"width:9%%\">Assertion</th>\n"
+              "    <th class=\"cbg\" onclick=\"sortTable(8, &quot;%s&quot;)\"  style=\"width:9%%\">Average</th>\n"
               "  </tr>\n", table_id, table_id, first_col_str, table_id, table_id, table_id, table_id,
-                           table_id, table_id, table_id);
+                           table_id, table_id, table_id, table_id);
 }
 
 static void cover_print_table_footer(FILE *f)
@@ -192,6 +193,19 @@ static void cover_print_string(FILE *f, const char *s)
       cover_print_char(f, *s++);
 }
 
+static void html_print_escaped(FILE *f, const char *s)
+{
+   for (; *s != '\0'; s++) {
+      switch (*s) {
+      case '<': fputs("&lt;", f); break;
+      case '>': fputs("&gt;", f); break;
+      case '&': fputs("&amp;", f); break;
+      case '"': fputs("&quot;", f); break;
+      default: fputc(*s, f); break;
+      }
+   }
+}
+
 static void cover_print_single_code_line(FILE *f, loc_t loc,
                                          const rpt_line_t *line)
 {
@@ -233,6 +247,15 @@ static void cover_print_item_title(html_gen_t *g, FILE *f, cover_obj_t item)
       [COV_SRC_PSL_COVER] = "PSL cover point",
       [COV_SRC_USER_COVER] = "User cover point",
       [COV_SRC_UNKNOWN] = "",
+      [COV_SRC_SVA_ASSERT] = "SVA assert property",
+      [COV_SRC_SVA_ASSUME] = "SVA assume property",
+      [COV_SRC_SVA_COVER] = "SVA cover property",
+      [COV_SRC_SVA_EXPECT] = "SVA expect property",
+      [COV_SRC_PSL_ASSERT] = "PSL assert",
+      [COV_SRC_PSL_ASSUME] = "PSL assume",
+      [COV_SRC_IMMEDIATE_ASSERT] = "Immediate assert",
+      [COV_SRC_IMMEDIATE_ASSUME] = "Immediate assume",
+      [COV_SRC_IMMEDIATE_COVER] = "Immediate cover",
    };
 
    fprintf(f, "<h3>");
@@ -244,7 +267,9 @@ static void cover_print_item_title(html_gen_t *g, FILE *f, cover_obj_t item)
       {
          cover_src_t src = cover_get_u32(g->data, item, COV_ATTR_SOURCE,
                                          COV_SRC_UNKNOWN);
-         fprintf(f, "%s", text[src]);
+         const char *desc = (src < ARRAY_LEN(text) && text[src] != NULL)
+            ? text[src] : "";
+         fprintf(f, "%s", desc);
       }
       break;
    case COV_ITEM_EXPRESSION:
@@ -260,15 +285,29 @@ static void cover_print_item_title(html_gen_t *g, FILE *f, cover_obj_t item)
          fprintf(f, "\"%s\" FSM", istr(func_name));
       }
       break;
+   case COV_ITEM_ASSERTION:
+      {
+         cover_assert_info_t info;
+         cover_get_assert_info(g->data, item, NULL, &info);
+         fprintf(f, "%s", info.desc_str);
+         if (info.label != NULL && istr(info.label)[0] != '\0') {
+            fprintf(f, " \"");
+            html_print_escaped(f, istr(info.label));
+            fprintf(f, "\"");
+         }
+      }
+      break;
    default:
       break;
    }
 
    const loc_t loc = cover_get_loc(g->data, item, COV_ATTR_LOC);
-   if (loc.line_delta == 0)
-      fprintf(f, " on line %d:", loc.first_line);
-   else
-      fprintf(f, " on lines %d to %d:", loc.first_line, loc.first_line + loc.line_delta);
+   if (!loc_invalid_p(&loc)) {
+      if (loc.line_delta == 0)
+         fprintf(f, " on line %d:", loc.first_line);
+      else
+         fprintf(f, " on lines %d to %d:", loc.first_line, loc.first_line + loc.line_delta);
+   }
 
    fprintf(f, "</h3>");
 }
@@ -829,6 +868,66 @@ static void html_print_table(html_gen_t *g, const rpt_table_t *table,
          fprintf(f, "</table>");
       }
       break;
+
+   case COV_ITEM_ASSERTION:
+      {
+         cover_assert_info_t info;
+         cover_get_assert_info(g->data, item0, table->items[0].assert_data,
+                               &info);
+
+         if (pkind == PAIR_UNCOVERED) {
+            const char *bhs = info.base_hier ? istr(info.base_hier) : "";
+            fprintf(f, "<button onclick=\"GetExclude('exclude %s')\" "
+                    "style=\"float: right;\">Copy Exclude Command to Clipboard</button>",
+                    bhs);
+         }
+         else if (pkind == PAIR_EXCLUDED) {
+            cover_flags_t flags0 = cover_get_flags(g->data, bin0);
+            const char *er = (flags0 & COV_FLAG_EXCLUDED_USER)
+               ? "User exclude" : "Exclude file";
+            fprintf(f, "<div style=\"float: right\"><b>Excluded due to:</b> %s</div>",
+                    er);
+         }
+
+         cover_print_item_title(g, f, item0);
+
+         if (info.base_hier != NULL) {
+            fprintf(f, "<div><b>Hierarchy:</b> <code>");
+            html_print_escaped(f, istr(info.base_hier));
+            fprintf(f, "</code></div>\n");
+         }
+
+         if (table->line != NULL)
+            cover_print_code_loc(g, f, item0, table->line);
+
+         static const char *const badge_class[] = {
+            [ASSERT_STATUS_EXCLUDED]     = "assert-excluded",
+            [ASSERT_STATUS_FAILED]       = "assert-failed",
+            [ASSERT_STATUS_ZERO_ATTEMPT] = "assert-zero-attempt",
+            [ASSERT_STATUS_VACUOUS_ONLY] = "assert-vacuous-only",
+            [ASSERT_STATUS_UNPASSED]     = "assert-unpassed",
+            [ASSERT_STATUS_COVERED]      = "assert-covered",
+         };
+         static const char *const badge_text[] = {
+            [ASSERT_STATUS_EXCLUDED]     = "Excluded",
+            [ASSERT_STATUS_FAILED]       = "Failed",
+            [ASSERT_STATUS_ZERO_ATTEMPT] = "Zero attempts",
+            [ASSERT_STATUS_VACUOUS_ONLY] = "Vacuous only",
+            [ASSERT_STATUS_UNPASSED]     = "Unpassed",
+            [ASSERT_STATUS_COVERED]      = "Covered",
+         };
+
+         fprintf(f, "<br><table class=\"cbt assert-table\">"
+                 "<tr><th>Attempts</th><th>Passes</th><th>Vacuous</th>"
+                 "<th>Failures</th><th>Disabled</th><th>Status</th></tr>"
+                 "<tr><td>%d</td><td>%d</td><td>%d</td><td>%d</td><td>%d</td>"
+                 "<td><span class=\"assert-badge %s\">%s</span></td></tr>"
+                 "</table>",
+                 info.counts[0], info.counts[1], info.counts[2],
+                 info.counts[3], info.counts[4],
+                 badge_class[info.status], badge_text[info.status]);
+      }
+      break;
    }
 }
 
@@ -842,6 +941,7 @@ static void html_print_detail(html_gen_t *g, const rpt_detail_t *d,
       [COV_ITEM_EXPRESSION] = "Expression",
       [COV_ITEM_STATE] = "FSM_state",
       [COV_ITEM_FUNCTIONAL] = "Functional",
+      [COV_ITEM_ASSERTION] = "Assertions",
    };
 
    static const char *title[] = {
@@ -851,6 +951,7 @@ static void html_print_detail(html_gen_t *g, const rpt_detail_t *d,
       [COV_ITEM_EXPRESSION] = "expressions",
       [COV_ITEM_STATE] = "FSM states",
       [COV_ITEM_FUNCTIONAL] = "functional coverage",
+      [COV_ITEM_ASSERTION] = "assertions",
    };
 
    fprintf(f, "<div id=\"%s\" class=\"tabcontent\" style=\"width:" TABLE_WIDTH ";"
@@ -926,6 +1027,7 @@ static void html_print_tabs(FILE *f)
            "      <th class=\"cbg\" onclick=\"selectCoverage(event, 'Expression')\">Expression</th>\n"
            "      <th class=\"cbg\" onclick=\"selectCoverage(event, 'FSM_state')\">FSM state</th>\n"
            "      <th class=\"cbg\" onclick=\"selectCoverage(event, 'Functional')\">Functional</th>\n"
+           "      <th class=\"cbg\" onclick=\"selectCoverage(event, 'Assertions')\">Assertions</th>\n"
            "   </tr>\n"
            "</table>\n\n");
 }
@@ -989,11 +1091,11 @@ static void cover_print_summary_table_row(html_gen_t *g, FILE *f, const rpt_stat
               "<a href=\"%s%s.html\">%s</a></td>\n",
               top ? "hier/" : "", istr(entry_link), istr(entry_name));
 
-   for (int i = 0; i <= COV_ITEM_FUNCTIONAL; i++)
+   for (int i = 0; i <= COV_ITEM_ASSERTION; i++)
       cover_print_percents_cell(f, stats->hit[i], stats->total[i]);
 
    int avg_total = 0, avg_hit = 0;
-   for (int i = 0; i <= COV_ITEM_FUNCTIONAL; i++) {
+   for (int i = 0; i <= COV_ITEM_ASSERTION; i++) {
       avg_total += stats->total[i];
       avg_hit += stats->hit[i];
    }
@@ -1008,6 +1110,7 @@ static void cover_print_summary_table_row(html_gen_t *g, FILE *f, const rpt_stat
    float perc_expr = 0.0f;
    float perc_state = 0.0f;
    float perc_functional = 0.0f;
+   float perc_assertion = 0.0f;
    float perc_average = 0.0f;
 
    if (stats->total[COV_ITEM_STMT] > 0)
@@ -1022,6 +1125,8 @@ static void cover_print_summary_table_row(html_gen_t *g, FILE *f, const rpt_stat
       perc_state = 100.0 * ((float)stats->hit[COV_ITEM_STATE]) / stats->total[COV_ITEM_STATE];
    if (stats->total[COV_ITEM_FUNCTIONAL] > 0)
       perc_functional = 100.0 * ((float)stats->hit[COV_ITEM_FUNCTIONAL]) / stats->total[COV_ITEM_FUNCTIONAL];
+   if (stats->total[COV_ITEM_ASSERTION] > 0)
+      perc_assertion = 100.0 * ((float)stats->hit[COV_ITEM_ASSERTION]) / stats->total[COV_ITEM_ASSERTION];
 
    if (avg_total > 0)
       perc_average = 100.0 * ((float)avg_hit) / avg_total;
@@ -1065,6 +1170,12 @@ static void cover_print_summary_table_row(html_gen_t *g, FILE *f, const rpt_stat
       else
          notef("     functional:    N.A.");
 
+      if (stats->total[COV_ITEM_ASSERTION] > 0)
+         notef("     assertion:     %.1f %% (%d/%d)", perc_assertion,
+               stats->hit[COV_ITEM_ASSERTION], stats->total[COV_ITEM_ASSERTION]);
+      else
+         notef("     assertion:     N.A.");
+
       notef("     average:       %.1f %% (%d/%d)", perc_average, avg_hit, avg_total);
    }
    else if (opt_get_int(OPT_VERBOSE) && print_out) {
@@ -1076,7 +1187,7 @@ static void cover_print_summary_table_row(html_gen_t *g, FILE *f, const rpt_stat
 
       tb_printf(new->tb,
          "%*s %-*s %10.1f %% (%6d / %6d)  %10.1f %% (%6d / %6d) %10.1f %% (%6d / %6d) "
-         "%10.1f %% (%6d / %6d) %10.1f %% (%6d / %6d) %10.1f %% (%6d / %6d) %10.1f %% (%6d / %6d)",
+         "%10.1f %% (%6d / %6d) %10.1f %% (%6d / %6d) %10.1f %% (%6d / %6d) %10.1f %% (%6d / %6d) %10.1f %% (%6d / %6d)",
          lvl, "", 50-lvl, istr(ident_rfrom(entry_name, '.')),
          perc_stmt, stats->hit[COV_ITEM_STMT], stats->total[COV_ITEM_STMT],
          perc_branch, stats->hit[COV_ITEM_BRANCH], stats->total[COV_ITEM_BRANCH],
@@ -1084,6 +1195,7 @@ static void cover_print_summary_table_row(html_gen_t *g, FILE *f, const rpt_stat
          perc_expr, stats->hit[COV_ITEM_EXPRESSION], stats->total[COV_ITEM_EXPRESSION],
          perc_state, stats->hit[COV_ITEM_STATE], stats->total[COV_ITEM_STATE],
          perc_functional, stats->hit[COV_ITEM_FUNCTIONAL], stats->total[COV_ITEM_FUNCTIONAL],
+         perc_assertion, stats->hit[COV_ITEM_ASSERTION], stats->total[COV_ITEM_ASSERTION],
          perc_average, avg_hit, avg_total);
    }
 }
@@ -1232,9 +1344,9 @@ static void cover_report_per_hier(html_gen_t *g, FILE *f, cover_rpt_t *rpt)
 
    if (opt_get_int(OPT_VERBOSE)) {
       notef("Coverage for sub-hierarchies:");
-      printf("%-65s %-30s %-30s %-30s %-30s %-30s %-30s %-30s\n",
+      printf("%-65s %-30s %-30s %-30s %-30s %-30s %-30s %-30s %-30s\n",
              "Hierarchy", "Statement", "Branch", "Toggle", "Expression",
-             "FSM state", "Functional", "Average");
+             "FSM state", "Functional", "Assertion", "Average");
       rpt_buf_t *buf = g->rpt_buf;
       while (buf) {
          printf("%s\n", tb_get(buf->tb));
@@ -1326,6 +1438,7 @@ static void cover_report_per_file(html_gen_t *g, FILE *top_f, cover_rpt_t *rpt)
       cover_print_jscript_funcs(f);
 
       cover_print_timestamp(f);
+      fclose(f);
 
       // Print top table summary
       cover_print_summary_table_row(g, top_f, &(files[i]->stats),

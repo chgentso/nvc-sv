@@ -212,6 +212,79 @@ static void excl_trie_print(excl_trie_t *et, int indent)
 
 static void cover_exclude_items(cover_data_t *db, cover_obj_t item)
 {
+   cover_item_kind_t kind = cover_get_kind(db, item);
+   const char *kind_str = cover_item_kind_str(kind);
+
+   if (kind == COV_ITEM_ASSERTION) {
+      cover_obj_t bins[5];
+      const int nbins = cover_rel(db, item, COV_REL_BINS, 0, bins,
+                                  ARRAY_LEN(bins));
+      assert(nbins <= ARRAY_LEN(bins));
+
+      cover_assert_info_t info;
+      cover_get_assert_info(db, item, NULL, &info);
+
+      ident_t base_hier = info.base_hier;
+      ident_t ubase_hier = base_hier ? to_upper_ident(base_hier) : NULL;
+
+      ident_t bin_hier[5] = { NULL };
+      ident_t ubin_hier[5] = { NULL };
+      for (int k = 0; k < nbins; k++) {
+         bin_hier[k] = cover_get_ident(db, bins[k], COV_ATTR_HIER);
+         ubin_hier[k] = bin_hier[k] ? to_upper_ident(bin_hier[k]) : NULL;
+      }
+
+      const bool already_covered =
+         (info.counts[3] == 0 && info.counts[1] >= info.atleast
+          && info.atleast > 0);
+
+      for (int j = 0; j < db->ef->n_excl_cmds; j++) {
+         cover_excl_cmd_t *excl = &(db->ef->excl[j]);
+         const char *excl_hier = istr(excl->hier);
+         const size_t excl_len = strlen(excl_hier);
+
+         const bool base_match =
+            ubase_hier != NULL && ident_glob(ubase_hier, excl_hier, excl_len);
+
+         bool bin_match[5] = { false };
+         int n_bin_matches = 0;
+         int first_bin_match = -1;
+         for (int k = 0; k < nbins; k++) {
+            if (ubin_hier[k] != NULL
+                && ident_glob(ubin_hier[k], excl_hier, excl_len)) {
+               bin_match[k] = true;
+               if (first_bin_match < 0)
+                  first_bin_match = k;
+               n_bin_matches++;
+            }
+         }
+
+         if (!base_match && n_bin_matches == 0)
+            continue;
+
+         excl->found = true;
+
+         const char *display_hier =
+            (!base_match && n_bin_matches == 1)
+               ? istr(bin_hier[first_bin_match])
+               : (base_hier ? istr(base_hier) : "");
+
+         if (already_covered) {
+            warn_at(&excl->loc, "%s: '%s' is already covered, "
+                                "it will be reported as covered.",
+                                kind_str, display_hier);
+         }
+         else {
+            note_at(&excl->loc, "excluding %s: '%s'", kind_str, display_hier);
+            for (int k = 0; k < nbins; k++) {
+               if (base_match || bin_match[k])
+                  cover_put_flags(db, bins[k], COV_FLAG_EXCLUDED);
+            }
+         }
+      }
+      return;
+   }
+
    cover_iter_t it = cover_begin(db, item, COV_REL_BINS);
    cover_obj_t bin;
    while (cover_next(&it, &bin)) {
@@ -227,8 +300,6 @@ static void cover_exclude_items(cover_data_t *db, cover_obj_t item)
 
             uint32_t data = cover_get_u32(db, bin, COV_ATTR_DATA, 0);
 
-            cover_item_kind_t kind = cover_get_kind(db, item);
-            const char *kind_str = cover_item_kind_str(kind);
             if (data >= cover_get_threshold(db, item)) {
                warn_at(&excl->loc, "%s: '%s' is already covered, "
                                    "it will be reported as covered.",
@@ -432,8 +503,10 @@ static void cover_fold_scopes(cover_data_t *db, cover_obj_t tgt_scope,
                   tgt_suffix_hier =
                      ident_new(istr(tgt_hier) + tgt_prefix_len);
 
+               const cover_flags_t excl_mask =
+                  COV_FLAG_EXCLUDED | COV_FLAG_EXCLUDED_USER;
                if (tgt_suffix_hier == src_suffix_hier
-                   && tgt_flags == src_flags) {
+                   && (tgt_flags & ~excl_mask) == (src_flags & ~excl_mask)) {
                   uint32_t src_data = cover_get_u32(db, sbin, COV_ATTR_DATA, 0);
                   cover_merge_bin(db, tbin, src_data);
                   break;
