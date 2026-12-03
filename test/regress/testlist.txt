@@ -3560,6 +3560,7 @@ vlog_condstruct1 verilog,gold
 vlog_memsens1 verilog,gold
 vlog_initev2 verilog,gold,$NVC_SV_ENGINE=islands
 jitcache_hot1   shell
+jitcache_drain1 shell
 vlog_island_delta1 shell
 vlog_island_guard1 shell
 vlog_island_ipsel1 shell

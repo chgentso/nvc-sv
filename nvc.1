@@ -2880,6 +2880,12 @@ Control the persistent AOT LLVM JIT object cache: enable/disable
 .Pq default Cm 1 ,
 override cache directory, and set the size limit in MiB
 .Pq default 512 .
+.It Ev NVC_JIT_CACHE_DRAIN
+Number of seconds the simulator may wait at exit for the background JIT
+threads to finish the functions still queued, so that they are stored in the
+cache and found by the next run
+.Pq default Cm 0 ,
+no waiting.
 .It Ev NVC_JIT_WORKERS
 Number of background JIT compilation threads (independent of
 .Ev NVC_THREADS ;

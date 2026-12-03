@@ -259,8 +259,11 @@ static void jit_free_func(jit_func_t *f)
    free(f);
 }
 
+static void jit_pool_drain(jit_pool_t *pool);
+
 void jit_free(jit_t *j)
 {
+   jit_pool_drain(load_acquire(&j->pool));
    store_release(&j->shutdown, true);
    jit_pool_destroy(j);
    async_barrier();
@@ -1611,6 +1614,38 @@ static nvc_lock_t  jit_pools_lock = 0;
 static jit_pool_t *jit_pools_head = NULL;
 static bool        jit_pools_atexit_registered = false;
 
+static void jit_pool_drain(jit_pool_t *pool)
+{
+   if (pool == NULL)
+      return;
+
+   // Opt-in (NVC_JIT_CACHE_DRAIN=<seconds>): when the simulation ends with
+   // the code cache enabled, let the workers finish the compile queue so
+   // that the next run finds those functions in the cache.  Without this,
+   // every job still queued at exit is dropped and a design with many hot
+   // functions needs a run per few seconds of compile work to warm up.
+   if (!opt_get_int(OPT_JIT_CACHE) || jit_is_shutdown(pool->jit))
+      return;
+
+   const char *env = getenv("NVC_JIT_CACHE_DRAIN");
+   const int secs = env != NULL ? atoi(env) : 0;
+   if (secs <= 0)
+      return;
+
+   const uint64_t deadline = get_timestamp_us() + (uint64_t)secs * 1000000;
+   for (;;) {
+      jit_mutex_lock(&pool->mtx);
+      const bool idle = pool->count == 0 && pool->spec_count == 0
+         && pool->in_flight == 0;
+      jit_mutex_unlock(&pool->mtx);
+
+      if (idle || get_timestamp_us() >= deadline)
+         break;
+
+      usleep(2000);
+   }
+}
+
 static void jit_pool_stop_and_join(jit_pool_t *pool)
 {
    if (pool == NULL)
@@ -1647,6 +1682,9 @@ static void jit_pools_shutdown_atexit(void)
       list = jit_pools_head;
       jit_pools_head = NULL;
    }
+
+   for (jit_pool_t *p = list; p != NULL; p = p->next)
+      jit_pool_drain(p);
 
    for (jit_pool_t *p = list; p != NULL; p = p->next)
       jit_pool_stop_and_join(p);
