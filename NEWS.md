@@ -1,3 +1,7 @@
+## Unreleased
+- Assertion coverage (`--cover=assertion`, included in `all`) across VHDL `assert`, PSL `assert`/`assume`, and SystemVerilog concurrent (`assert`/`assume`/`expect`) and immediate (`assert`/`assume`, including deferred `#0`/`final`) directives, tracking attempts, passes, vacuous passes, failures, and disabled counts across the kernel, RTL islands, and the fast SystemVerilog engine; SystemVerilog `cover property`/`cover sequence`/immediate `cover` directives are recorded under `--cover=functional` alongside PSL `cover`.
+- Coverage reporting and export: added an `Assertions` tab and summary column to HTML reports, support for assertion coverage in `--cover-merge` and exclude files, and JSON export via `--cover-export --format=json`.
+
 ## nvc-sv 0.22.1
 - Run option `--status-file=PATH` writes periodic JSON snapshots of simulation time and wall time from a background thread while running, without adding work on the simulation thread.
 - Fixed infinite recursion in `wave_value` when inspecting signals before steady state (e.g. pausing at time 0 with a live waveform viewer attached).

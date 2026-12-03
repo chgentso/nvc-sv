@@ -61,7 +61,7 @@ loaded.
 .\" --cover-export
 .It Fl \-cover-export Ar
 Export collected coverage information from the internal database format
-to an external format such as Cobertura XML.
+to an external format such as Cobertura XML, XML, or JSON.
 .\" --cover-merge
 .It Fl \-cover-merge Ar
 Merge multiple coverage databases into a single database.
@@ -1260,6 +1260,9 @@ Cobertura XML format widely supported by CI systems.
 .It Cm xml
 Simple XML dump of the coverage database contents.  The schema is liable
 to change between releases.
+.It Cm json
+Structured JSON summary of coverage totals, instances, assertions
+and functional cover items.
 .El
 .\" --output
 .It Fl o , Fl \-output= Ns Ar file
@@ -1716,18 +1719,59 @@ PSL
 .Ql cover
 directive. When a PSL sequence in the cover directive completes, coverage bin is incremented.
 .It
+SystemVerilog
+.Ql cover property ,
+.Ql cover sequence ,
+and immediate
+.Ql cover
+directive.
+.It
 Functional coverage bin from third party libraries (e.g. OSVVM)
 .El
+.It
+.Cm assertion
+- NVC creates five coverage bins for each VHDL
+.Ql assert
+statement, PSL
+.Ql assert
+or
+.Ql assume
+directive, and SystemVerilog concurrent
+.Po
+.Ql assert property ,
+.Ql assume property ,
+.Ql expect
+.Pc
+or immediate
+.Po
+.Ql assert ,
+.Ql assume ,
+including deferred
+.Ql #0
+and
+.Ql final
+.Pc
+directive, recording attempts, non-vacuous passes, vacuous passes,
+failures, and disabled evaluations.  An assertion is reported as covered
+when it has zero failures and at least
+.Cm threshold-<value>
+(default 1) non-vacuous passes.  Included in
+.Cm all .
 .El
 .Pp
 Collection of each coverage kind can be enabled separately at elaboration time:
 .Bd -literal -offset indent
-$ nvc -e --cover=statement,branch,toggle,expression <top>
+$ nvc -e --cover=statement,branch,toggle,expression,assertion <top>
 .Ed
 .Pp
-If no coverage type is specified as an argument of
-.Fl \-cover ,
-all coverage types are collected.  After the simulation has finished the
+Passing
+.Cm all
+or omitting coverage types on
+.Fl \-cover
+collects all coverage kinds (including
+.Cm assertion
+and
+.Cm functional ) .  After the simulation has finished the
 coverage data is written to a coverage database file.  By default this
 is the name of the top-level unit with an
 .Ql .ncdb
@@ -2104,6 +2148,10 @@ coverage.
 - Excludes
 .Ql ENUM_VALUE
 FSM state.
+.It
+.Cm BIN_ATTEMPTS , BIN_PASSES , BIN_VACUOUS , BIN_FAILURES , BIN_DISABLED
+- Excludes individual assertion coverage bins, or omit the bin suffix to
+exclude the entire assertion item.
 .El
 .Pp
 An example of exclude file:

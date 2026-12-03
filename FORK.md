@@ -153,6 +153,19 @@ details of each option.  Known limits are in [TODO.md](TODO.md).
 - `--cover` works for Verilog and SystemVerilog and for designs that mix
   them with VHDL.  Each module instance and generate block is a scope at
   its path, with statement and branch items.
+- `--cover=assertion` (included in `all`) collects assertion coverage
+  across VHDL `assert`, PSL `assert`/`assume`, and SystemVerilog
+  concurrent (`assert property`, `assume property`, `expect`) and
+  immediate (`assert`, `assume`, deferred `#0` and `final`) directives,
+  recording attempts, passes, vacuous passes, failures, and disabled
+  evaluations across the kernel, RTL islands, and the fast SystemVerilog
+  engine.  SystemVerilog `cover property`, `cover sequence`, and
+  immediate `cover` directives are recorded under `--cover=functional`
+  alongside PSL `cover`.
+- The HTML report adds an `Assertions` tab and summary column, and
+  `--cover-export --format=json` exports structured JSON coverage
+  totals, instances, assertions, and functional cover points (alongside
+  `xml` and `cobertura`).
 - The XML export marks module scopes with `kind="module"`.
 - `toggle` counts each bit of the nets, variables and ports of a module or
   generate block as `name[i]`, with `count-from-undefined`,
