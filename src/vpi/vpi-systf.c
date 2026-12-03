@@ -288,6 +288,41 @@ static void format_radix(ostream_t *out, vpiHandle arg, char radix, int fwidth,
    }
 
    switch (radix) {
+   case 'v':
+      {
+         // Net strength of a scalar: two letters for the strength and
+         // the value, or HiZ (21.2.1.5).  An object which does not keep
+         // a drive strength is reported with the default strong drive.
+         s_vpi_value argval = { .format = vpiStrengthVal };
+         vpi_get_value(arg, &argval);
+         if (vpi_chk_error(NULL))
+            break;
+
+         const s_vpi_strengthval *st = argval.value.strength;
+         if (st->logic == vpiZ) {
+            ostream_puts(out, "HiZ");
+            break;
+         }
+
+         const PLI_INT32 level = st->logic == vpi0 ? st->s0
+            : st->logic == vpi1 ? st->s1 : MAX(st->s0, st->s1);
+         const char *name;
+         switch (level) {
+         case vpiSupplyDrive: name = "Su"; break;
+         case vpiStrongDrive: name = "St"; break;
+         case vpiPullDrive: name = "Pu"; break;
+         case vpiLargeCharge: name = "La"; break;
+         case vpiWeakDrive: name = "We"; break;
+         case vpiMediumCharge: name = "Me"; break;
+         case vpiSmallCharge: name = "Sm"; break;
+         default: name = "Hi"; break;
+         }
+
+         ostream_puts(out, name);
+         ostream_putc(out, st->logic == vpi0 ? '0'
+                      : st->logic == vpi1 ? '1' : 'X');
+      }
+      break;
    case 'd':
    case 't':
    case 'p':
@@ -612,6 +647,7 @@ static void interpret_format(ostream_t *out, const char *fmt, vpiHandle it)
          case 'h':
          case 'o':
          case 't':
+         case 'v':
          case 'e':
          case 'f':
          case 'g':

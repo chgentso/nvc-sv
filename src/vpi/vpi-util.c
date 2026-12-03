@@ -152,6 +152,20 @@ void vpi_format_number(int size, bool is_signed, const uint64_t *abits,
       is_defined &= (bbits[i] == 0);
 
    switch (val->format) {
+   case vpiStrengthVal:
+      {
+         // Objects which do not keep a drive strength have the default
+         // strong drive for a known value
+         static s_vpi_strengthval st;
+         static const PLI_INT32 map[] = { vpi0, vpi1, vpiZ, vpiX };
+         const int bit = (abits[0] & 1) | ((bbits[0] & 1) << 1);
+         st.logic = map[bit];
+         st.s0 = bit == 2 ? vpiHiZ : vpiStrongDrive;
+         st.s1 = bit == 2 ? vpiHiZ : vpiStrongDrive;
+         val->value.strength = &st;
+      }
+      break;
+
    case vpiBinStrVal:
       {
          static const char map[] = "01zx";

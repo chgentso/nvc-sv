@@ -939,6 +939,7 @@ static void init_expr(c_expr *expr, vlog_node_t v)
 }
 
 static c_operation *build_operation(vlog_node_t v);
+static c_abstractDecl *build_select(c_abstractDecl *base, int64_t index);
 
 static bool is_declared_value(vlog_node_t d)
 {
@@ -977,6 +978,8 @@ static void init_tfCall(c_tfCall *call, vlog_node_t v, c_abstractScope *scope)
          op->argslot = argslot;
          argslot += 3;
       }
+      else if (op == NULL && vlog_kind(p) == V_BIT_SELECT)
+         argslot += 3;   // The select of a net is also passed by value
 
       call->nslots = argslot;
    }
@@ -1340,6 +1343,32 @@ static c_vpiObject *build_expr(vlog_node_t v, c_abstractScope *scope)
          // held in a signal
          return &(build_operation(v)->expr.object);
       }
+   case V_BIT_SELECT:
+      if (vlog_kind(vlog_value(v)) == V_REF && vlog_has_ref(vlog_value(v))
+          && vlog_params(v) == 1
+          && vlog_kind(vlog_ref(vlog_value(v))) == V_NET_DECL) {
+         // A constant select of a net is passed as a handle so that the
+         // drive strength can be shown by %v
+         int64_t index;
+         vlog_node_t d = vlog_ref(vlog_value(v));
+         if (vlog_get_const(vlog_param(v, 0), &index)) {
+            for (c_abstractScope *s = scope; s != NULL; s = parent_scope(s)) {
+               vpiObjectList *list =
+                  expand_lazy_list(&(s->object), &(s->decls));
+               for (int i = 0; i < list->count; i++) {
+                  c_abstractDecl *decl = is_abstractDecl(list->items[i]);
+                  assert(decl != NULL);
+
+                  if (decl->where == d && decl->storage == STORE_SIGNAL) {
+                     c_abstractDecl *e = build_select(decl, index);
+                     if (e != NULL)
+                        return &(e->object);
+                  }
+               }
+            }
+         }
+      }
+      return &(build_operation(v)->expr.object);
    case V_BINARY:
    case V_UNARY:
    case V_SYS_FCALL:
@@ -1349,7 +1378,6 @@ static c_vpiObject *build_expr(vlog_node_t v, c_abstractScope *scope)
    case V_CONCAT:
    case V_COND_EXPR:
    case V_PART_SELECT:
-   case V_BIT_SELECT:   // XXX: check this
    case V_MEMBER_REF:
    case V_USER_FCALL:
    case V_METHOD_CALL:
@@ -4497,6 +4525,37 @@ static bool vpi_value_decl(c_abstractDecl *d, p_vpi_value value_p)
    case STORE_FVEC2:
    case STORE_FVEC4:
       {
+         if (d->storage == STORE_SIGNAL && value_p->format == vpiStrengthVal
+             && d->size >= 1) {
+            rt_signal_t *s = vpi_signal(d);
+            if (s == NULL)
+               return false;
+
+            if (unlikely(s->shared.flags & SIG_F_ISLAND))
+               rt_island_sync_slice_to_signal(vpi_get_model(vpi_context()), s,
+                                              d->offset, d->size);
+
+            if (!(s->shared.flags & SIG_F_PACKED)) {
+               // The upper bits of each element hold the strength of
+               // the 0 and 1 drives (see MAKE_STRENGTH)
+               static const PLI_INT32 lmap[] = { vpi0, vpi1, vpiZ, vpiX };
+               static const PLI_INT32 smap[] = {
+                  vpiHiZ, vpiSmallCharge, vpiMediumCharge, vpiWeakDrive,
+                  vpiLargeCharge, vpiPullDrive, vpiStrongDrive, vpiSupplyDrive
+               };
+               static s_vpi_strengthval st;
+               const uint8_t v =
+                  ((const uint8_t *)signal_value(s) + d->offset)[d->size - 1];
+               st.logic = lmap[v & 3];
+               st.s0 = smap[STRENGTH0(v)];
+               st.s1 = smap[STRENGTH1(v)];
+               if (st.logic == vpiZ)
+                  st.s0 = st.s1 = vpiHiZ;
+               value_p->value.strength = &st;
+               return true;
+            }
+         }
+
          if (d->storage == STORE_SIGNAL && value_p->format == vpiBinStrVal) {
             // The elements of a signal are already the digits
             rt_signal_t *s = vpi_signal(d);

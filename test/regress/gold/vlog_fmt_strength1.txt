@@ -1,0 +1,4 @@
+a=St1 b=HiZ c=We1 d=We0 e=Pu1 f=SuX
+s1=Su1 s0=Su0
+array=We1 We0 bits=Pu1 Pu0
+reg=St1 St0
