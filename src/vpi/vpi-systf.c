@@ -170,9 +170,89 @@ static struct {
    char  suffix[16];
 } time_format;
 
+static void format_wide_time(ostream_t *out, vpiHandle arg, int fwidth,
+                             int precision, char pad, int scale,
+                             const char *suffix)
+{
+   // An integral value wider than 64 bits cannot go through a double so
+   // scale its decimal digits by 10^scale directly (21.2.1.3)
+   s_vpi_value argval = { .format = vpiDecStrVal };
+   vpi_get_value(arg, &argval);
+   if (vpi_chk_error(NULL))
+      return;
+
+   const char *str = argval.value.str;
+   while (*str == ' ')
+      str++;
+
+   const bool numeric = strpbrk(str, "xXzZ") == NULL;
+   const bool neg = numeric && *str == '-';
+   if (neg)
+      str++;
+
+   LOCAL_TEXT_BUF tb = tb_new();
+
+   if (!numeric)
+      tb_cat(tb, str);   // Unknown bits have no scaled value
+   else {
+      const int ndigits = strlen(str);
+      const int ninteger = ndigits + scale;
+
+      if (ninteger <= 0)
+         tb_append(tb, '0');
+      else {
+         for (int i = 0; i < ninteger; i++)
+            tb_append(tb, i < ndigits ? str[i] : '0');
+      }
+
+      if (precision > 0) {
+         tb_append(tb, '.');
+         for (int i = 0; i < precision; i++) {
+            const int pos = ninteger + i;
+            tb_append(tb, pos >= 0 && pos < ndigits ? str[pos] : '0');
+         }
+      }
+   }
+
+   if (suffix != NULL)
+      tb_cat(tb, suffix);
+
+   const bool zero = pad == '0' && numeric;
+   if (zero && neg)
+      ostream_putc(out, '-');
+
+   const int len = tb_len(tb) + (neg ? 1 : 0);
+   for (int i = len; i < fwidth; i++)
+      ostream_putc(out, zero ? '0' : ' ');
+
+   if (neg && !zero)
+      ostream_putc(out, '-');
+   ostream_puts(out, tb_get(tb));
+}
+
 static void format_radix(ostream_t *out, vpiHandle arg, char radix, int fwidth,
                          int precision, char pad)
 {
+   const bool wide_time = radix == 't' && vpi_get(vpiSize, arg) > 64
+      && vpi_get(vpiType, arg) != vpiRealVar;
+
+   if (wide_time && time_format.valid) {
+      const int scale = lround(log10(vpi_caller_timescale())) - 15
+         - time_format.units;
+      format_wide_time(out, arg, fwidth >= 0 ? fwidth : time_format.width,
+                       precision >= 0 ? precision : time_format.precision,
+                       pad, scale, time_format.suffix);
+      return;
+   }
+
+   if (wide_time && vpi_caller_timescale() > 1) {
+      const int scale = lround(log10(vpi_caller_timescale()
+                                     / vpi_caller_design_precision()));
+      format_wide_time(out, arg, fwidth >= 0 ? fwidth : 20, 0, pad, scale,
+                       NULL);
+      return;
+   }
+
    if (radix == 't' && time_format.valid) {
       s_vpi_value argval = { .format = vpiRealVal };
       vpi_get_value(arg, &argval);
