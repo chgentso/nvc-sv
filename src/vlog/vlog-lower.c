@@ -44849,7 +44849,7 @@ static void vlog_island_arm_snapshot(vlog_gen_t *g, const vlog_island_t *isl,
 
       mir_type_t type = mir_get_type(mu, values[k]);
       if (mir_get_class(mu, type) == MIR_TYPE_VEC2
-          && isl->sigs[ip->arm_sig[k]].two_state) {
+          && isl->sigs[ip->arm_sig[k]].decl_two_state) {
          // A two-state variable which is still zero has not changed
          mir_value_t any = mir_build_test(
             mu, mir_build_unary(mu, MIR_VEC_BIT_OR, type, values[k]));

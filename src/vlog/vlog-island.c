@@ -5667,6 +5667,7 @@ static vlog_island_t *build_island(analyze_ctx_t *ctx, uint32_t island_id)
       dst->nelems = sm->nelems;
       dst->two_state = sm->two_state
          || (opt_get_int(OPT_TWO_STATE) >= TWO_STATE_ISLANDS);
+      dst->decl_two_state = sm->two_state;
       dst->is_external = sm->is_external;
       dst->eject_reason = sm->eject_reason;
       dst->nwords = (sm->width + 63u) / 64u;
@@ -6684,6 +6685,7 @@ static int32_t ccone_ensure_island_sig(const analyze_ctx_t *ctx,
    dst->nelems = sm->nelems;
    dst->two_state = sm->two_state
       || (opt_get_int(OPT_TWO_STATE) >= TWO_STATE_ISLANDS);
+   dst->decl_two_state = sm->two_state;
    dst->is_external = sm->is_external;
    dst->eject_reason = sm->eject_reason;
    dst->nwords = (sm->width + 63u) / 64u;

@@ -71,6 +71,7 @@ typedef struct {
    uint32_t                  width;
    uint32_t                  nelems;
    bool                      two_state;
+   bool                      decl_two_state;   // Declared with a 2-state type
    bool                      is_external;
    island_sig_kind_t         kind;
    island_sig_eject_reason_t eject_reason;
