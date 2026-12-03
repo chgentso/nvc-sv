@@ -16,13 +16,20 @@ AM_SILENT_RULES([yes])
 
 AC_CONFIG_MACRO_DIR([m4])
 
-AS_IF([test -d ${srcdir}/.git],
+# .git is a file rather than a directory in a linked worktree or submodule
+GIT_DIR_PATH=
+AS_IF([test -e ${srcdir}/.git],
+      [GIT_DIR_PATH=`cd ${srcdir} && git rev-parse --absolute-git-dir 2>/dev/null`
+       AS_IF([test -z "$GIT_DIR_PATH" && test -d ${srcdir}/.git],
+             [GIT_DIR_PATH=`cd ${srcdir} && pwd`/.git])])
+AS_IF([test -n "$GIT_DIR_PATH"],
       [enable_maintainer_mode="yes"
        AC_DEFINE([HAVE_GIT_SHA], [1], [Have Git commit hash])],
       [enable_maintainer_mode="no"])
+AC_SUBST([GIT_DIR_PATH])
 AM_MAINTAINER_MODE
 
-AM_CONDITIONAL([ENABLE_GIT_SHA], [test -d ${srcdir}/.git])
+AM_CONDITIONAL([ENABLE_GIT_SHA], [test -n "$GIT_DIR_PATH"])
 
 FORCE_OUT_OF_TREE
 

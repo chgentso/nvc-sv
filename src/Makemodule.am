@@ -128,9 +128,9 @@ BUILT_SOURCES += src/gitsha.h
 
 GIT_SHA_CMD = git describe --always --long | sed 's/^r\(.*\)/\1/; s/\([^-]*-g\)/r\1/;s/-/./g'
 
-src/gitsha.h: .git/logs/HEAD
+src/gitsha.h: $(GIT_DIR_PATH)/logs/HEAD
 	$(AM_V_at)$(MKDIR_P) src
-	$(AM_V_GEN)echo "#define GIT_SHA \"$$(GIT_DIR=$(top_srcdir)/.git $(GIT_SHA_CMD))\"" > $@
+	$(AM_V_GEN)echo "#define GIT_SHA \"$$(GIT_DIR=$(GIT_DIR_PATH) $(GIT_SHA_CMD))\"" > $@
 endif
 
 EXTRA_DIST += src/symbols.txt
