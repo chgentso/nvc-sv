@@ -1,6 +1,8 @@
-## Unreleased
+## nvc-sv 0.23.0
 - Assertion coverage (`--cover=assertion`, included in `all`) across VHDL `assert`, PSL `assert`/`assume`, and SystemVerilog concurrent (`assert`/`assume`/`expect`) and immediate (`assert`/`assume`, including deferred `#0`/`final`) directives, tracking attempts, passes, vacuous passes, failures, and disabled counts across the kernel, RTL islands, and the fast SystemVerilog engine; SystemVerilog `cover property`/`cover sequence`/immediate `cover` directives are recorded under `--cover=functional` alongside PSL `cover`.
 - Coverage reporting and export: added an `Assertions` tab and summary column to HTML reports, support for assertion coverage in `--cover-merge` and exclude files, and JSON export via `--cover-export --format=json`.
+- Speed: SystemVerilog report/immediate-assert R-cones and concurrent SVA C-cones now run inside RTL islands and the fast SystemVerilog engine (including parked C-cones and generate-body assertions), and single-clock VHDL PSL directives fuse into RTL island flip-flop domains; `--cover=assertion,functional` keeps the fast engines active.
+- Coverage database format bumped to version 14 (regenerate `.ncdb` files created with earlier versions); compiled VHDL/SystemVerilog library format is unchanged from `0.22.x`.
 
 ## nvc-sv 0.22.1
 - Run option `--status-file=PATH` writes periodic JSON snapshots of simulation time and wall time from a background thread while running, without adding work on the simulation thread.
