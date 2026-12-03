@@ -171,48 +171,63 @@ static void vhdl_cover_branch(vhdl_cover_t *g, tree_t t, lazy_cscope_t *parent)
 
 static void vhdl_cover_stmt(vhdl_cover_t *g, tree_t t, lazy_cscope_t *parent)
 {
-   if (!cover_enabled(g->data, COVER_MASK_STMT))
-      return;
-
    loc_t loc = *tree_loc(t);
    if (is_coverage_off(g, loc))
       return;
 
-   cover_obj_t cs = get_cover_scope(g, parent);
+   if (cover_enabled(g->data, COVER_MASK_STMT)) {
+      cover_obj_t cs = get_cover_scope(g, parent);
 
-   cover_obj_t item = cover_item_new(g->data, cs, COV_ITEM_STMT, loc, 1);
-   if (cover_is_null(item))
-      return;
+      cover_obj_t item = cover_item_new(g->data, cs, COV_ITEM_STMT, loc, 1);
+      if (!cover_is_null(item)) {
+         cover_put_loc(g->data, item, COV_ATTR_LOC, loc);
 
-   cover_put_loc(g->data, item, COV_ATTR_LOC, loc);
+         cover_src_t src;
+         switch (tree_kind(t)) {
+         case T_ASSERT:
+            src = tree_has_value(t) ? COV_SRC_ASSERT : COV_SRC_REPORT;
+            break;
+         case T_WAIT:
+            src = COV_SRC_WAIT;
+            break;
+         case T_FOR:
+         case T_WHILE:
+            src = COV_SRC_LOOP_STMT;
+            break;
+         case T_SIGNAL_ASSIGN:
+            src = COV_SRC_SIGNAL_ASSIGN;
+            break;
+         case T_VAR_ASSIGN:
+            src = COV_SRC_VAR_ASSIGN;
+            break;
+         case T_IF:
+            src = COV_SRC_IF_STMT;
+            break;
+         default:
+            src = COV_SRC_STATEMENT;
+            break;
+         }
 
-   cover_src_t src;
-   switch (tree_kind(t)) {
-   case T_ASSERT:
-      src = tree_has_value(t) ? COV_SRC_ASSERT : COV_SRC_REPORT;
-      break;
-   case T_WAIT:
-      src = COV_SRC_WAIT;
-      break;
-   case T_FOR:
-   case T_WHILE:
-      src = COV_SRC_LOOP_STMT;
-      break;
-   case T_SIGNAL_ASSIGN:
-      src = COV_SRC_SIGNAL_ASSIGN;
-      break;
-   case T_VAR_ASSIGN:
-      src = COV_SRC_VAR_ASSIGN;
-      break;
-   case T_IF:
-      src = COV_SRC_IF_STMT;
-      break;
-   default:
-      src = COV_SRC_STATEMENT;
-      break;
+         cover_put_u32(g->data, item, COV_ATTR_SOURCE, src);
+      }
    }
 
-   cover_put_u32(g->data, item, COV_ATTR_SOURCE, src);
+   if (tree_kind(t) == T_ASSERT && tree_has_value(t)
+       && cover_enabled(g->data, COVER_MASK_ASSERTION)) {
+      cover_obj_t cs = get_cover_scope(g, parent);
+
+      cover_obj_t item = cover_item_new(g->data, cs, COV_ITEM_ASSERTION, loc, 5);
+      if (!cover_is_null(item)) {
+         cover_init_assert_bins(g->data, item,
+                                cover_get_ident(g->data, cs, COV_ATTR_HIER));
+         cover_put_u32(g->data, item, COV_ATTR_SOURCE, COV_SRC_ASSERT);
+         if (tree_has_ident(t)) {
+            ident_t label = tree_ident(t);
+            if (label != NULL && istr(label)[0] != '_')
+               cover_put_ident(g->data, item, COV_ATTR_FUNC_NAME, label);
+         }
+      }
+   }
 }
 
 static void vhdl_cover_expr(vhdl_cover_t *g, tree_t t, lazy_cscope_t *parent,
@@ -808,18 +823,42 @@ static void vhdl_cover_psl(vhdl_cover_t *g, tree_t t, lazy_cscope_t *parent)
 {
    psl_node_t p = tree_psl(t);
 
-   if (psl_kind(p) != P_COVER)
-      return;
+   if (psl_kind(p) == P_COVER) {
+      if (!cover_enabled(g->data, COVER_MASK_FUNCTIONAL))
+         return;
 
-   if (!cover_enabled(g->data, COVER_MASK_FUNCTIONAL))
-      return;
+      cover_obj_t parent_scope = get_cover_scope(g, parent);
+      cover_obj_t scope = cover_scope_new(g->data, g->inst, parent_scope,
+                                          CSCOPE_PROPERTY, tree_ident(t),
+                                          *tree_loc(t));
 
-   cover_obj_t parent_scope = get_cover_scope(g, parent);
-   cover_obj_t scope = cover_scope_new(g->data, g->inst, parent_scope,
-                                       CSCOPE_PROPERTY, tree_ident(t),
-                                       *tree_loc(t));
+      cover_item_new(g->data, scope,COV_ITEM_FUNCTIONAL, *psl_loc(p), 1);
+   }
+   else if (psl_kind(p) == P_ASSERT || psl_kind(p) == P_ASSUME) {
+      if (!cover_enabled(g->data, COVER_MASK_ASSERTION))
+         return;
 
-   cover_item_new(g->data, scope,COV_ITEM_FUNCTIONAL, *psl_loc(p), 1);
+      if (is_coverage_off(g, *psl_loc(p)))
+         return;
+
+      cover_obj_t parent_scope = get_cover_scope(g, parent);
+      cover_obj_t scope = cover_scope_new(g->data, g->inst, parent_scope,
+                                          CSCOPE_PROPERTY, tree_ident(t),
+                                          *tree_loc(t));
+
+      cover_obj_t item = cover_item_new(g->data, scope, COV_ITEM_ASSERTION,
+                                        *psl_loc(p), 5);
+      if (!cover_is_null(item)) {
+         cover_init_assert_bins(g->data, item,
+                                cover_get_ident(g->data, scope, COV_ATTR_HIER));
+         cover_put_u32(g->data, item, COV_ATTR_SOURCE,
+                       psl_kind(p) == P_ASSUME
+                       ? COV_SRC_PSL_ASSUME : COV_SRC_PSL_ASSERT);
+         ident_t label = tree_ident(t);
+         if (label != NULL && istr(label)[0] != '_')
+            cover_put_ident(g->data, item, COV_ATTR_FUNC_NAME, label);
+      }
+   }
 }
 
 static void vhdl_cover_inertial(vhdl_cover_t *g, tree_t t, ident_t qual,

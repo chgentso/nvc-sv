@@ -16524,8 +16524,14 @@ void rt_island_set_psl_cov(void *handle, uint32_t psl_idx,
 {
    rt_island_t *isl = handle;
    assert(psl_idx < isl->n_psls);
-   isl->psls[psl_idx].cov_qual_name = qual_name;
-   isl->psls[psl_idx].cov_tag = tag;
+   rt_island_psl_t *psl = &(isl->psls[psl_idx]);
+   psl->cov_qual_name = qual_name;
+   psl->cov_tag = tag;
+   if (qual_name != NULL && isl->model != NULL) {
+      cover_data_t *cover = get_coverage(isl->model);
+      if (cover != NULL)
+         psl->cov_counters = cover_get_counters(cover, qual_name);
+   }
 }
 
 void rt_island_psl_fail(void *isl_ptr, uint32_t psl_idx, object_t *where,
@@ -16539,6 +16545,17 @@ void rt_island_psl_fail(void *isl_ptr, uint32_t psl_idx, object_t *where,
       psl_verify_touch(isl->mgr, psl);
       psl->verify_e_fails++;
       return;
+   }
+
+   if (!psl->is_cover && psl->cov_qual_name != NULL) {
+      if (psl->cov_counters == NULL && isl->model != NULL) {
+         cover_data_t *cover = get_coverage(isl->model);
+         if (cover != NULL)
+            psl->cov_counters = cover_get_counters(cover, psl->cov_qual_name);
+      }
+      if (psl->cov_counters != NULL
+          && psl->cov_counters[psl->cov_tag + 3] < INT32_MAX)
+         psl->cov_counters[psl->cov_tag + 3]++;
    }
 
    const uint8_t *use_msg = msg != NULL ? msg : (const uint8_t *)psl->msg;
@@ -16616,14 +16633,25 @@ typedef struct {
 static void psl_liveness_tramp(void *arg)
 {
    psl_liveness_ctx_t *c = arg;
+   rt_island_psl_t *psl = c->psl;
+   if (!psl->is_cover && psl->cov_qual_name != NULL) {
+      if (psl->cov_counters == NULL && c->m != NULL) {
+         cover_data_t *cover = get_coverage(c->m);
+         if (cover != NULL)
+            psl->cov_counters = cover_get_counters(cover, psl->cov_qual_name);
+      }
+      if (psl->cov_counters != NULL
+          && psl->cov_counters[psl->cov_tag + 3] < INT32_MAX)
+         psl->cov_counters[psl->cov_tag + 3]++;
+   }
    rt_model_psl_diag_fail(c->m, c->isl->root_scope,
-                          (const uint8_t *)c->psl->msg,
-                          (int32_t)c->psl->msg_len,
-                          psl_to_object(c->psl->src), NULL);
+                          (const uint8_t *)psl->msg,
+                          (int32_t)psl->msg_len,
+                          psl_to_object(psl->src), NULL);
    if (standard() >= STD_19) {
-      c->psl->failed = true;
-      rt_model_psl_set_signal(c->m, c->isl->root_scope, c->psl->label,
-                              &c->psl->sig_searched, &c->psl->sig, true);
+      psl->failed = true;
+      rt_model_psl_set_signal(c->m, c->isl->root_scope, psl->label,
+                              &psl->sig_searched, &psl->sig, true);
    }
 }
 

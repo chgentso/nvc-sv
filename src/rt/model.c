@@ -11642,7 +11642,10 @@ bool rt_engine_can_claim(rt_model_t *m)
    if (opt_get_int(OPT_RTL_ISLANDS) == RTL_ISLANDS_OFF
        || !opt_get_int(OPT_ISLAND_FAST)
        || m->checker_verify
-       || m->cover != NULL
+       || cover_enabled(m->cover,
+                        COVER_MASK_STMT | COVER_MASK_BRANCH
+                        | COVER_MASK_EXPRESSION | COVER_MASK_TOGGLE
+                        | COVER_MASK_STATE)
        || opt_get_int(OPT_DEBUG_STMTS))
       return false;
 

@@ -3730,3 +3730,5 @@ vhdl_island_psl_fast1 shell
 vhdl_island_psl_fast2 shell
 vhdl_island_psl_fast3 shell
 psl_sere_single1 normal,psl,2008
+psl_assert_cov1 shell
+vhdl_assert_cov1 shell

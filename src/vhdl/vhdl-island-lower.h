@@ -34,7 +34,8 @@ vhdl_island_ctx_t *vhdl_island_lower_prepare(mir_context_t *mc, tree_t block,
                                              const tree_t *ancestors,
                                              int n_ancestors,
                                              ident_t scope_prefix,
-                                             cover_data_t *cover);
+                                             cover_data_t *cover,
+                                             cover_obj_t cscope);
 
 void vhdl_island_lower_emit_vcode_init(const vhdl_island_ctx_t *ctx,
                                        lower_unit_t *lu,

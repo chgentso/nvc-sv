@@ -94,9 +94,13 @@ typedef struct _fsm_state {
    psl_node_t   where;
    psl_node_t   clock;
    psl_guard_t  guard;
+   psl_guard_t  nonvac_guard;
    bool         initial;
    bool         accept;
    bool         strong;
+   bool         vacuous;
+   bool         nonvac;
+   bool         has_vac;
 #ifdef DEBUG
    uint64_t     mergekey;
 #endif

@@ -128,6 +128,49 @@ typedef struct vi_scope {
 } vi_scope_t;
 
 typedef struct {
+   tree_t   stmt;
+   ident_t  qual_name;
+   uint32_t tag;
+} vi_assert_cov_t;
+
+typedef struct {
+   ident_t  qual_name;
+   uint32_t tag;
+} vi_psl_cov_t;
+
+typedef struct {
+   unsigned         refs;
+   vi_assert_cov_t *asserts;
+   uint32_t         n_asserts;
+   uint32_t         cap_asserts;
+   vi_psl_cov_t    *psls;
+   uint32_t         n_psls;
+} vi_cov_map_t;
+
+typedef struct {
+   ident_t     qual_name;
+   uint32_t    tag;
+   mir_value_t attempts_var;
+   mir_value_t passes_var;
+} vi_assert_slot_t;
+
+typedef struct {
+   ident_t     qual_name;
+   mir_value_t ptr;
+} vi_cov_ptr_entry_t;
+
+typedef struct {
+   mir_value_t         pass_hit_var;
+   const vi_psl_cov_t *cov;
+   mir_value_t         counters;
+   mir_value_t         attempt_var;
+   mir_value_t         pass_var;
+   mir_value_t         vac_var;
+   mir_value_t         never_init_var;
+   mir_value_t         never_fail_var;
+} vi_psl_run_ctx_t;
+
+typedef struct {
    mir_unit_t              *mu;
    const vhdl_island_ctx_t *ctx;
    const vhdl_island_t     *isl;
@@ -187,6 +230,11 @@ typedef struct {
    struct vi_const_snap    *case_snap;
    // Active PSL directive when lowering PSL guards / prev expressions
    const vhdl_ipsl_t       *cur_psl;
+   // Assertion coverage map and Mode A statement accumulators
+   vi_cov_map_t            *cov;
+   vi_assert_slot_t        *assert_slots;
+   uint32_t                 n_assert_slots;
+   uint32_t                 cap_assert_slots;
 } vi_lower_t;
 
 static void vi_generic_reason(vi_lower_t *l, const char *what, tree_t t)
@@ -8137,6 +8185,185 @@ static bool vi_loop_wants_unroll(vi_lower_t *l, tree_t stmt, int64_t niters)
 
 static bool vi_lower_stmt_inner(vi_lower_t *l, tree_t stmt);
 
+static const vi_assert_cov_t *vi_find_assert_cov(const vi_lower_t *l,
+                                                  tree_t stmt)
+{
+   if (l->cov == NULL || stmt == NULL)
+      return NULL;
+   for (uint32_t i = 0; i < l->cov->n_asserts; i++) {
+      if (l->cov->asserts[i].stmt == stmt)
+         return &(l->cov->asserts[i]);
+   }
+   return NULL;
+}
+
+static const vi_psl_cov_t *vi_find_psl_cov(const vi_lower_t *l,
+                                            const vhdl_ipsl_t *psl)
+{
+   if (l->cov == NULL || psl == NULL)
+      return NULL;
+   const uint32_t pi = (uint32_t)(psl - l->ctx->psls);
+   if (pi >= l->cov->n_psls || l->cov->psls[pi].qual_name == NULL)
+      return NULL;
+   return &(l->cov->psls[pi]);
+}
+
+static mir_value_t vi_get_cov_counters_here(vi_lower_t *l, ident_t qual_name)
+{
+   if (qual_name == NULL)
+      return MIR_NULL_VALUE;
+   return mir_build_get_counters(l->mu, qual_name);
+}
+
+static mir_value_t vi_lookup_cov_ptr(vi_lower_t *l, vi_cov_ptr_entry_t *cache,
+                                     uint32_t *n_cache, uint32_t max_cache,
+                                     ident_t qual_name)
+{
+   if (qual_name == NULL)
+      return MIR_NULL_VALUE;
+   for (uint32_t i = 0; i < *n_cache; i++) {
+      if (cache[i].qual_name == qual_name)
+         return cache[i].ptr;
+   }
+   mir_value_t ptr = mir_build_get_counters(l->mu, qual_name);
+   if (*n_cache < max_cache)
+      cache[(*n_cache)++] = (vi_cov_ptr_entry_t){
+         .qual_name = qual_name,
+         .ptr = ptr,
+      };
+   return ptr;
+}
+
+static void vi_inc_i32_var(vi_lower_t *l, mir_value_t var)
+{
+   mir_unit_t *mu = l->mu;
+   mir_type_t t_i32 = mir_int_type(mu, INT32_MIN, INT32_MAX);
+   mir_value_t cur = mir_build_load(mu, var);
+   mir_build_store(mu, var, mir_build_add(mu, t_i32, cur,
+                                          mir_const(mu, t_i32, 1)));
+}
+
+static vi_assert_slot_t *vi_get_assert_slot(vi_lower_t *l,
+                                             const vi_assert_cov_t *acov)
+{
+   for (uint32_t i = 0; i < l->n_assert_slots; i++) {
+      if (l->assert_slots[i].qual_name == acov->qual_name
+          && l->assert_slots[i].tag == acov->tag)
+         return &(l->assert_slots[i]);
+   }
+   mir_unit_t *mu = l->mu;
+   mir_type_t t_i32 = mir_int_type(mu, INT32_MIN, INT32_MAX);
+   mir_value_t av = mir_add_var(mu, t_i32, MIR_NULL_STAMP,
+                                ident_uniq("as_att"), MIR_VAR_TEMP);
+   mir_value_t pv = mir_add_var(mu, t_i32, MIR_NULL_STAMP,
+                                ident_uniq("as_pas"), MIR_VAR_TEMP);
+   unsigned pos;
+   mir_block_t bb = vi_const_begin(l, &pos);
+   mir_build_store(mu, av, mir_const(mu, t_i32, 0));
+   mir_build_store(mu, pv, mir_const(mu, t_i32, 0));
+   vi_const_end(l, bb, pos);
+
+   if (l->n_assert_slots == l->cap_assert_slots) {
+      l->cap_assert_slots = MAX(8u, l->cap_assert_slots * 2u);
+      l->assert_slots = xrealloc_array(l->assert_slots, l->cap_assert_slots,
+                                       sizeof(vi_assert_slot_t));
+   }
+   vi_assert_slot_t *slot = &(l->assert_slots[l->n_assert_slots++]);
+   *slot = (vi_assert_slot_t){
+      .qual_name = acov->qual_name,
+      .tag = acov->tag,
+      .attempts_var = av,
+      .passes_var = pv,
+   };
+   return slot;
+}
+
+static void vi_emit_cov_inc1(vi_lower_t *l, mir_value_t counters, uint32_t tag)
+{
+   if (mir_is_null(counters))
+      return;
+   mir_unit_t *mu = l->mu;
+   mir_type_t ptr_t = mir_get_type(mu, counters);
+   mir_value_t non_null = mir_build_cmp(mu, MIR_CMP_NEQ, counters,
+                                        mir_build_null(mu, ptr_t));
+   mir_block_t hit_bb = mir_add_block(mu);
+   mir_block_t done_bb = mir_add_block(mu);
+   mir_build_cond(mu, non_null, hit_bb, done_bb);
+   mir_set_cursor(mu, hit_bb, MIR_APPEND);
+   mir_build_cover_stmt(mu, counters, tag);
+   mir_build_jump(mu, done_bb);
+   mir_set_cursor(mu, done_bb, MIR_APPEND);
+}
+
+static void vi_emit_cov_add_val(vi_lower_t *l, mir_value_t counters,
+                                uint32_t tag, mir_value_t delta)
+{
+   if (mir_is_null(counters))
+      return;
+   mir_unit_t *mu = l->mu;
+   mir_type_t t_i32 = mir_int_type(mu, INT32_MIN, INT32_MAX);
+   mir_value_t nonzero = mir_build_cmp(mu, MIR_CMP_NEQ, delta,
+                                       mir_const(mu, t_i32, 0));
+   mir_type_t ptr_t = mir_get_type(mu, counters);
+   mir_value_t non_null = mir_build_cmp(mu, MIR_CMP_NEQ, counters,
+                                        mir_build_null(mu, ptr_t));
+   mir_value_t do_it = mir_build_and(mu, nonzero, non_null);
+   mir_block_t add_bb = mir_add_block(mu);
+   mir_block_t done_bb = mir_add_block(mu);
+   mir_build_cond(mu, do_it, add_bb, done_bb);
+   mir_set_cursor(mu, add_bb, MIR_APPEND);
+
+   mir_value_t elem = mir_build_array_ref(mu, counters, vi_off(mu, tag));
+   mir_value_t cur = mir_build_load(mu, elem);
+   mir_value_t max_v = mir_const(mu, t_i32, INT32_MAX);
+   mir_value_t room = mir_build_sub(mu, t_i32, max_v, delta);
+   mir_value_t fit = mir_build_cmp(mu, MIR_CMP_LEQ, cur, room);
+   mir_value_t sum = mir_build_add(mu, t_i32, cur, delta);
+   mir_build_store(mu, elem, mir_build_select(mu, t_i32, fit, sum, max_v));
+   mir_build_jump(mu, done_bb);
+   mir_set_cursor(mu, done_bb, MIR_APPEND);
+}
+
+static void vi_emit_cov_add(vi_lower_t *l, mir_value_t counters,
+                            uint32_t tag, mir_value_t delta_var)
+{
+   if (mir_is_null(counters) || mir_is_null(delta_var))
+      return;
+   vi_emit_cov_add_val(l, counters, tag, mir_build_load(l->mu, delta_var));
+}
+
+static void vi_flush_assert_slots(vi_lower_t *l)
+{
+   if (!l->spec || l->n_assert_slots == 0)
+      return;
+   mir_unit_t *mu = l->mu;
+   mir_type_t t_i32 = mir_int_type(mu, INT32_MIN, INT32_MAX);
+   for (uint32_t i = 0; i < l->n_assert_slots; i++) {
+      const vi_assert_slot_t *s = &(l->assert_slots[i]);
+      mir_value_t att = mir_build_load(mu, s->attempts_var);
+      mir_value_t nonz = mir_build_cmp(mu, MIR_CMP_NEQ, att,
+                                       mir_const(mu, t_i32, 0));
+      mir_block_t do_bb = mir_add_block(mu);
+      mir_block_t next_bb = mir_add_block(mu);
+      mir_build_cond(mu, nonz, do_bb, next_bb);
+      mir_set_cursor(mu, do_bb, MIR_APPEND);
+
+      mir_value_t cnt = vi_get_cov_counters_here(l, s->qual_name);
+      vi_emit_cov_add_val(l, cnt, s->tag + 0, att);
+      vi_emit_cov_add(l, cnt, s->tag + 1, s->passes_var);
+
+      mir_build_jump(mu, next_bb);
+      mir_set_cursor(mu, next_bb, MIR_APPEND);
+   }
+}
+
+static void vi_unit_free_cov(vi_lower_t *l)
+{
+   free(l->assert_slots);
+   l->assert_slots = NULL;
+   l->n_assert_slots = l->cap_assert_slots = 0;
+}
+
 static bool vi_lower_stmt(vi_lower_t *l, tree_t stmt)
 {
    const loc_t *old_loc = vi_push_loc(l, stmt);
@@ -8452,13 +8679,47 @@ static bool vi_lower_stmt_inner(vi_lower_t *l, tree_t stmt)
          if (!vi_lower_expr(l, tree_value(stmt), &cv))
             return false;
          mir_value_t cond = vi_to_bool(l, cv);
+
+         const vi_assert_cov_t *acov = vi_find_assert_cov(l, stmt);
+         vi_assert_slot_t *aslot = (acov != NULL && l->spec)
+            ? vi_get_assert_slot(l, acov) : NULL;
+         mir_value_t acounters = (acov != NULL && !l->spec)
+            ? vi_get_cov_counters_here(l, acov->qual_name) : MIR_NULL_VALUE;
+
+         if (acov != NULL) {
+            if (l->spec)
+               vi_inc_i32_var(l, aslot->attempts_var);
+            else
+               vi_emit_cov_inc1(l, acounters, acov->tag + 0);
+         }
+
          int64_t cval = 0;
-         if (mir_get_const(mu, cond, &cval) && cval != 0)
+         const bool is_const = mir_get_const(mu, cond, &cval);
+         if (is_const && cval != 0) {
+            if (acov != NULL) {
+               if (l->spec)
+                  vi_inc_i32_var(l, aslot->passes_var);
+               else
+                  vi_emit_cov_inc1(l, acounters, acov->tag + 1);
+            }
             return true;
+         }
 
          mir_block_t fail_bb = mir_add_block(mu);
          mir_block_t cont_bb = mir_add_block(mu);
-         mir_build_cond(mu, cond, cont_bb, fail_bb);
+         if (acov != NULL && !is_const) {
+            mir_block_t pass_bb = mir_add_block(mu);
+            mir_build_cond(mu, cond, pass_bb, fail_bb);
+
+            mir_set_cursor(mu, pass_bb, MIR_APPEND);
+            if (l->spec)
+               vi_inc_i32_var(l, aslot->passes_var);
+            else
+               vi_emit_cov_inc1(l, acounters, acov->tag + 1);
+            mir_build_jump(mu, cont_bb);
+         }
+         else
+            mir_build_cond(mu, cond, cont_bb, fail_bb);
 
          mir_set_cursor(mu, fail_bb, MIR_APPEND);
          if (l->spec) {
@@ -8467,6 +8728,8 @@ static bool vi_lower_stmt_inner(vi_lower_t *l, tree_t stmt)
             mir_set_cursor(mu, cont_bb, MIR_APPEND);
             return true;
          }
+         if (acov != NULL)
+            vi_emit_cov_inc1(l, acounters, acov->tag + 3);
          mir_value_t msg_ptr = MIR_NULL_VALUE, msg_len = MIR_NULL_VALUE;
          if (tree_has_message(stmt)) {
             vi_str_t ms;
@@ -9525,6 +9788,7 @@ static bool vi_emit_report_guard(vi_lower_t *l, const vhdl_iproc_t *p,
 static mir_unit_t *vi_build_comb_unit(mir_context_t *mc,
                                       const vhdl_island_ctx_t *ctx,
                                       const vhdl_island_t *isl, int spec,
+                                      vi_cov_map_t *cov,
                                       int *failed_proc_out, ident_t name)
 {
    mir_unit_t *mu = mir_unit_new(mc,
@@ -9551,6 +9815,7 @@ static mir_unit_t *vi_build_comb_unit(mir_context_t *mc,
       .lut_and   = MIR_NULL_VALUE,
       .lut_or    = MIR_NULL_VALUE,
       .lut_xor   = MIR_NULL_VALUE,
+      .cov       = cov,
    };
 
    // With process activity (isl->has_act) each process is guarded by a
@@ -9641,6 +9906,7 @@ static mir_unit_t *vi_build_comb_unit(mir_context_t *mc,
          free(l.restore_sig);
          free(l.restore_ptr);
          free(l.restore_bytes);
+         vi_unit_free_cov(&l);
          mir_unit_discard(mu);
          return NULL;
       }
@@ -9658,6 +9924,10 @@ static mir_unit_t *vi_build_comb_unit(mir_context_t *mc,
          mir_set_cursor(mu, next_bb, MIR_APPEND);
       }
    }
+
+   if (l.spec)
+      vi_flush_assert_slots(&l);
+   vi_unit_free_cov(&l);
 
    free(l.act_rd);
    free(l.shadow_sig);
@@ -10069,15 +10339,34 @@ static void vi_psl_or_mask_bit(vi_lower_t *l, mir_value_t next_mask_var,
                    mir_build_binary(mu, MIR_VEC_BIT_OR, t64, cur, bit));
 }
 
+static void vi_psl_record_accept(vi_lower_t *l, const vi_psl_run_ctx_t *rctx,
+                                 bool vacuous)
+{
+   if (l->spec)
+      vi_inc_i32_var(l, vacuous ? rctx->vac_var : rctx->pass_var);
+   else
+      vi_emit_cov_inc1(l, rctx->counters,
+                       rctx->cov->tag + (vacuous ? 2u : 1u));
+}
+
 static bool vi_lower_psl_state_body(vi_lower_t *l, const vhdl_ipsl_t *psl,
                                     const fsm_state_t *s,
                                     mir_value_t next_mask_var,
-                                    mir_value_t pass_hit_var)
+                                    const vi_psl_run_ctx_t *rctx)
 {
    mir_unit_t *mu = l->mu;
    const psl_fsm_t *fsm = psl->fsm;
    mir_type_t t64 = mir_vec2_type(mu, 64, false);
    mir_type_t t_bool = mir_bool_type(mu);
+
+   if (s->initial && rctx->cov != NULL) {
+      if (l->spec)
+         vi_inc_i32_var(l, rctx->attempt_var);
+      else
+         vi_emit_cov_inc1(l, rctx->counters, rctx->cov->tag + 0);
+      if (fsm->kind == FSM_NEVER)
+         mir_build_store(mu, rctx->never_init_var, mir_const(mu, t_bool, 1));
+   }
 
    if (s->initial && psl_fsm_repeating((psl_fsm_t *)fsm))
       vi_psl_or_mask_bit(l, next_mask_var, s->id);
@@ -10103,16 +10392,47 @@ static bool vi_lower_psl_state_body(vi_lower_t *l, const vhdl_ipsl_t *psl,
             return false;
       }
       else if (fsm->kind == FSM_NEVER) {
+         if (rctx->cov != NULL && !l->spec)
+            mir_build_store(mu, rctx->never_fail_var,
+                            mir_const(mu, t_bool, 1));
          if (l->spec)
             vi_emit_deopt(l, RT_ISLAND_DEOPT_REPORT);
          else if (!vi_emit_psl_fail(l, psl, fsm->src))
             return false;
       }
-      else if (standard() >= STD_19) {
-         if (l->spec)
-            mir_build_store(mu, pass_hit_var, mir_const(mu, t_bool, 1));
-         else
-            vi_emit_psl_pass(l, psl);
+      else {
+         if (standard() >= STD_19) {
+            if (l->spec)
+               mir_build_store(mu, rctx->pass_hit_var,
+                               mir_const(mu, t_bool, 1));
+            else
+               vi_emit_psl_pass(l, psl);
+         }
+         if (rctx->cov != NULL) {
+            if (s->vacuous)
+               vi_psl_record_accept(l, rctx, true);
+            else if (s->nonvac && s->has_vac && s->nonvac_guard != NULL) {
+               mir_value_t nv_cond;
+               if (!vi_lower_psl_guard(l, s->nonvac_guard, &nv_cond))
+                  return false;
+               mir_block_t nv_bb = mir_add_block(mu);
+               mir_block_t vac_bb = mir_add_block(mu);
+               mir_block_t done_bb = mir_add_block(mu);
+               mir_build_cond(mu, nv_cond, nv_bb, vac_bb);
+
+               mir_set_cursor(mu, nv_bb, MIR_APPEND);
+               vi_psl_record_accept(l, rctx, false);
+               mir_build_jump(mu, done_bb);
+
+               mir_set_cursor(mu, vac_bb, MIR_APPEND);
+               vi_psl_record_accept(l, rctx, true);
+               mir_build_jump(mu, done_bb);
+
+               mir_set_cursor(mu, done_bb, MIR_APPEND);
+            }
+            else
+               vi_psl_record_accept(l, rctx, false);
+         }
       }
 
       const bool more = psl_fsm_matches((psl_fsm_t *)fsm) && s->edges != NULL;
@@ -10173,7 +10493,7 @@ static bool vi_lower_psl_state_range(vi_lower_t *l, const vhdl_ipsl_t *psl,
                                      unsigned lo, unsigned hi,
                                      mir_value_t mask,
                                      mir_value_t next_mask_var,
-                                     mir_value_t pass_hit_var)
+                                     const vi_psl_run_ctx_t *rctx)
 {
    mir_unit_t *mu = l->mu;
    mir_type_t t64 = mir_vec2_type(mu, 64, false);
@@ -10188,8 +10508,7 @@ static bool vi_lower_psl_state_range(vi_lower_t *l, const vhdl_ipsl_t *psl,
       mir_block_t skip_bb = mir_add_block(mu);
       mir_build_cond(mu, bit_on, run_bb, skip_bb);
       mir_set_cursor(mu, run_bb, MIR_APPEND);
-      if (!vi_lower_psl_state_body(l, psl, by_id[id], next_mask_var,
-                                   pass_hit_var))
+      if (!vi_lower_psl_state_body(l, psl, by_id[id], next_mask_var, rctx))
          return false;
       mir_build_jump(mu, skip_bb);
       mir_set_cursor(mu, skip_bb, MIR_APPEND);
@@ -10199,7 +10518,7 @@ static bool vi_lower_psl_state_range(vi_lower_t *l, const vhdl_ipsl_t *psl,
 
 static bool vi_lower_psl_directive(vi_lower_t *l, const vhdl_ipsl_t *psl,
                                    mir_value_t next_mask_var,
-                                   mir_value_t pass_hit_var)
+                                   const vi_psl_run_ctx_t *rctx)
 {
    mir_unit_t *mu = l->mu;
    const psl_fsm_t *fsm = psl->fsm;
@@ -10218,8 +10537,7 @@ static bool vi_lower_psl_directive(vi_lower_t *l, const vhdl_ipsl_t *psl,
       // Repeating FSMs (always/never/cover) keep init state 0 active on every
       // clock edge: evaluate state 0 unconditionally and skip all non-initial
       // states in one branch when mask == 1ULL (idle fast path).
-      if (!vi_lower_psl_state_body(l, psl, by_id[0], next_mask_var,
-                                   pass_hit_var))
+      if (!vi_lower_psl_state_body(l, psl, by_id[0], next_mask_var, rctx))
          return false;
 
       if (nstates > 1) {
@@ -10232,7 +10550,7 @@ static bool vi_lower_psl_directive(vi_lower_t *l, const vhdl_ipsl_t *psl,
 
          if (nstates <= 16) {
             if (!vi_lower_psl_state_range(l, psl, by_id, 1, nstates, mask,
-                                          next_mask_var, pass_hit_var))
+                                          next_mask_var, rctx))
                return false;
          }
          else {
@@ -10256,7 +10574,7 @@ static bool vi_lower_psl_directive(vi_lower_t *l, const vhdl_ipsl_t *psl,
                mir_build_cond(mu, any, c_bb, n_bb);
                mir_set_cursor(mu, c_bb, MIR_APPEND);
                if (!vi_lower_psl_state_range(l, psl, by_id, lo, hi, mask,
-                                             next_mask_var, pass_hit_var))
+                                             next_mask_var, rctx))
                   return false;
                mir_build_jump(mu, n_bb);
                mir_set_cursor(mu, n_bb, MIR_APPEND);
@@ -10277,7 +10595,7 @@ static bool vi_lower_psl_directive(vi_lower_t *l, const vhdl_ipsl_t *psl,
 
    if (nstates <= 16) {
       if (!vi_lower_psl_state_range(l, psl, by_id, 0, nstates, mask,
-                                    next_mask_var, pass_hit_var))
+                                    next_mask_var, rctx))
          return false;
    }
    else {
@@ -10298,7 +10616,7 @@ static bool vi_lower_psl_directive(vi_lower_t *l, const vhdl_ipsl_t *psl,
          mir_build_cond(mu, any, c_bb, n_bb);
          mir_set_cursor(mu, c_bb, MIR_APPEND);
          if (!vi_lower_psl_state_range(l, psl, by_id, base, hi, mask,
-                                       next_mask_var, pass_hit_var))
+                                       next_mask_var, rctx))
             return false;
          mir_build_jump(mu, n_bb);
          mir_set_cursor(mu, n_bb, MIR_APPEND);
@@ -10343,7 +10661,10 @@ static bool vi_lower_psl_domain(vi_lower_t *l, const vhdl_idom_t *dm,
    const vhdl_island_ctx_t *ctx = l->ctx;
    mir_type_t t64 = mir_vec2_type(mu, 64, false);
    mir_type_t t_bool = mir_bool_type(mu);
+   mir_type_t t_i32 = mir_int_type(mu, INT32_MIN, INT32_MAX);
    const bool std19 = (standard() >= STD_19);
+   vi_cov_ptr_entry_t cov_cache[16];
+   uint32_t n_cov_cache = 0;
 
    if (!l->spec) {
       // Mode B: evaluate and commit each directive directly in place
@@ -10358,14 +10679,54 @@ static bool vi_lower_psl_domain(vi_lower_t *l, const vhdl_idom_t *dm,
          l->scope = &sc;
          l->cur_psl = psl;
 
+         vi_psl_run_ctx_t rctx = {
+            .pass_hit_var = MIR_NULL_VALUE,
+            .cov = vi_find_psl_cov(l, psl),
+            .counters = MIR_NULL_VALUE,
+            .never_init_var = MIR_NULL_VALUE,
+            .never_fail_var = MIR_NULL_VALUE,
+         };
+         if (rctx.cov != NULL) {
+            rctx.counters = vi_lookup_cov_ptr(l, cov_cache, &n_cov_cache, 16,
+                                              rctx.cov->qual_name);
+            if (psl->fsm->kind == FSM_NEVER) {
+               rctx.never_init_var = mir_add_var(mu, t_bool, MIR_NULL_STAMP,
+                                                 ident_uniq("nv_init"),
+                                                 MIR_VAR_TEMP);
+               rctx.never_fail_var = mir_add_var(mu, t_bool, MIR_NULL_STAMP,
+                                                 ident_uniq("nv_fail"),
+                                                 MIR_VAR_TEMP);
+               mir_build_store(mu, rctx.never_init_var, mir_const(mu, t_bool, 0));
+               mir_build_store(mu, rctx.never_fail_var, mir_const(mu, t_bool, 0));
+            }
+         }
+
          mir_value_t nm_var = mir_add_var(mu, t64, MIR_NULL_STAMP,
                                           ident_uniq("pslm"), MIR_VAR_TEMP);
-         bool ok = vi_lower_psl_directive(l, psl, nm_var, MIR_NULL_VALUE);
+         bool ok = vi_lower_psl_directive(l, psl, nm_var, &rctx);
 
          if (ok && !l->failed) {
             mir_value_t nm = mir_build_load(mu, nm_var);
             vi_psl_store_u64(l, psl->mask_off, nm);
             vi_psl_commit_strong(l, psl, nm);
+
+            if (rctx.cov != NULL && psl->fsm->kind == FSM_NEVER) {
+               const uint64_t non_init = ~(UINT64_C(1) << psl->init_id);
+               mir_value_t pending = mir_build_test(
+                  mu, mir_build_binary(mu, MIR_VEC_BIT_AND, t64, nm,
+                                       mir_const_vec(mu, t64, non_init, 0)));
+               mir_value_t ran = mir_build_load(mu, rctx.never_init_var);
+               mir_value_t failed = mir_build_load(mu, rctx.never_fail_var);
+               mir_value_t pass = mir_build_and(
+                  mu, ran, mir_build_not(mu, mir_build_or(mu, failed, pending)));
+               mir_block_t p_bb = mir_add_block(mu);
+               mir_block_t n_bb = mir_add_block(mu);
+               mir_build_cond(mu, pass, p_bb, n_bb);
+               mir_set_cursor(mu, p_bb, MIR_APPEND);
+               vi_emit_cov_inc1(l, rctx.counters, rctx.cov->tag + 1);
+               mir_build_jump(mu, n_bb);
+               mir_set_cursor(mu, n_bb, MIR_APPEND);
+            }
 
             for (uint32_t pvi = 0; pvi < psl->n_prevs && ok; pvi++) {
                const vhdl_ipsl_prev_t *pv = &(psl->prevs[pvi]);
@@ -10398,8 +10759,8 @@ static bool vi_lower_psl_domain(vi_lower_t *l, const vhdl_idom_t *dm,
       total_prevs += ctx->psls[dm->psl_idxs[k]].n_prevs;
 
    mir_value_t *nm_vars LOCAL = xmalloc_array(dm->n_psl, sizeof(mir_value_t));
-   mir_value_t *pass_vars LOCAL = std19
-      ? xmalloc_array(dm->n_psl, sizeof(mir_value_t)) : NULL;
+   vi_psl_run_ctx_t *run_ctxs LOCAL =
+      xcalloc_array(dm->n_psl, sizeof(vi_psl_run_ctx_t));
    vi_val_t *prev_vals LOCAL = total_prevs > 0
       ? xcalloc_array(total_prevs, sizeof(vi_val_t)) : NULL;
 
@@ -10417,14 +10778,34 @@ static bool vi_lower_psl_domain(vi_lower_t *l, const vhdl_idom_t *dm,
 
       nm_vars[k] = mir_add_var(mu, t64, MIR_NULL_STAMP,
                                ident_uniq("pslm"), MIR_VAR_TEMP);
+      vi_psl_run_ctx_t *rc = &(run_ctxs[k]);
+      rc->cov = vi_find_psl_cov(l, psl);
+      rc->counters = MIR_NULL_VALUE;
+      rc->pass_hit_var = MIR_NULL_VALUE;
       if (std19) {
-         pass_vars[k] = mir_add_var(mu, t_bool, MIR_NULL_STAMP,
-                                    ident_uniq("pslp"), MIR_VAR_TEMP);
-         mir_build_store(mu, pass_vars[k], mir_const(mu, t_bool, 0));
+         rc->pass_hit_var = mir_add_var(mu, t_bool, MIR_NULL_STAMP,
+                                        ident_uniq("pslp"), MIR_VAR_TEMP);
+         mir_build_store(mu, rc->pass_hit_var, mir_const(mu, t_bool, 0));
+      }
+      if (rc->cov != NULL) {
+         rc->attempt_var = mir_add_var(mu, t_i32, MIR_NULL_STAMP,
+                                       ident_uniq("psl_att"), MIR_VAR_TEMP);
+         rc->pass_var = mir_add_var(mu, t_i32, MIR_NULL_STAMP,
+                                    ident_uniq("psl_pas"), MIR_VAR_TEMP);
+         rc->vac_var = mir_add_var(mu, t_i32, MIR_NULL_STAMP,
+                                   ident_uniq("psl_vac"), MIR_VAR_TEMP);
+         mir_build_store(mu, rc->attempt_var, mir_const(mu, t_i32, 0));
+         mir_build_store(mu, rc->pass_var, mir_const(mu, t_i32, 0));
+         mir_build_store(mu, rc->vac_var, mir_const(mu, t_i32, 0));
+         if (psl->fsm->kind == FSM_NEVER) {
+            rc->never_init_var = mir_add_var(mu, t_bool, MIR_NULL_STAMP,
+                                             ident_uniq("nv_init"),
+                                             MIR_VAR_TEMP);
+            mir_build_store(mu, rc->never_init_var, mir_const(mu, t_bool, 0));
+         }
       }
 
-      bool ok = vi_lower_psl_directive(l, psl, nm_vars[k],
-                                       std19 ? pass_vars[k] : MIR_NULL_VALUE);
+      bool ok = vi_lower_psl_directive(l, psl, nm_vars[k], rc);
       for (uint32_t pvi = 0; pvi < psl->n_prevs && ok; pvi++) {
          const vhdl_ipsl_prev_t *pv = &(psl->prevs[pvi]);
          if (!vi_lower_expr(l, pv->expr, &prev_vals[p_off + pvi]) || l->failed)
@@ -10444,16 +10825,17 @@ static bool vi_lower_psl_domain(vi_lower_t *l, const vhdl_idom_t *dm,
       }
    }
 
-   // Phase 2: commit all masks, strong bits, STD_19 pass hits, and prev slots
+   // Phase 2: commit all masks, strong bits, STD_19 pass hits, coverage, and prev slots
    p_off = 0;
    for (uint32_t k = 0; k < dm->n_psl; k++) {
       const vhdl_ipsl_t *psl = &(ctx->psls[dm->psl_idxs[k]]);
+      const vi_psl_run_ctx_t *rc = &(run_ctxs[k]);
       mir_value_t nm = mir_build_load(mu, nm_vars[k]);
       vi_psl_store_u64(l, psl->mask_off, nm);
       vi_psl_commit_strong(l, psl, nm);
 
       if (std19) {
-         mir_value_t ph = mir_build_load(mu, pass_vars[k]);
+         mir_value_t ph = mir_build_load(mu, rc->pass_hit_var);
          mir_block_t p_bb = mir_add_block(mu);
          mir_block_t n_bb = mir_add_block(mu);
          mir_build_cond(mu, ph, p_bb, n_bb);
@@ -10461,6 +10843,30 @@ static bool vi_lower_psl_domain(vi_lower_t *l, const vhdl_idom_t *dm,
          vi_emit_psl_pass(l, psl);
          mir_build_jump(mu, n_bb);
          mir_set_cursor(mu, n_bb, MIR_APPEND);
+      }
+
+      if (rc->cov != NULL) {
+         mir_value_t cnt = vi_lookup_cov_ptr(l, cov_cache, &n_cov_cache, 16,
+                                             rc->cov->qual_name);
+         if (psl->fsm->kind == FSM_NEVER) {
+            const uint64_t non_init = ~(UINT64_C(1) << psl->init_id);
+            mir_value_t pending = mir_build_test(
+               mu, mir_build_binary(mu, MIR_VEC_BIT_AND, t64, nm,
+                                    mir_const_vec(mu, t64, non_init, 0)));
+            mir_value_t ran = mir_build_load(mu, rc->never_init_var);
+            mir_value_t pass = mir_build_and(mu, ran,
+                                             mir_build_not(mu, pending));
+            mir_block_t p_bb = mir_add_block(mu);
+            mir_block_t n_bb = mir_add_block(mu);
+            mir_build_cond(mu, pass, p_bb, n_bb);
+            mir_set_cursor(mu, p_bb, MIR_APPEND);
+            vi_inc_i32_var(l, rc->pass_var);
+            mir_build_jump(mu, n_bb);
+            mir_set_cursor(mu, n_bb, MIR_APPEND);
+         }
+         vi_emit_cov_add(l, cnt, rc->cov->tag + 0, rc->attempt_var);
+         vi_emit_cov_add(l, cnt, rc->cov->tag + 1, rc->pass_var);
+         vi_emit_cov_add(l, cnt, rc->cov->tag + 2, rc->vac_var);
       }
 
       for (uint32_t pvi = 0; pvi < psl->n_prevs; pvi++)
@@ -10544,6 +10950,7 @@ static mir_unit_t *vi_build_ff_unit(mir_context_t *mc,
                                     const vhdl_island_ctx_t *ctx,
                                     const vhdl_island_t *isl,
                                     const vhdl_idom_t *dm, int spec,
+                                    vi_cov_map_t *cov,
                                     int *failed_proc_out,
                                     int *failed_psl_out, ident_t name)
 {
@@ -10579,6 +10986,7 @@ static mir_unit_t *vi_build_ff_unit(mir_context_t *mc,
       .lut_and      = MIR_NULL_VALUE,
       .lut_or       = MIR_NULL_VALUE,
       .lut_xor      = MIR_NULL_VALUE,
+      .cov          = cov,
    };
 
    vi_unit_open(&l);
@@ -10630,6 +11038,7 @@ static mir_unit_t *vi_build_ff_unit(mir_context_t *mc,
                                     ctx->ancestors, ctx->n_ancestors);
          if (!ok || l.failed) {
             *failed_proc_out = (int)pi;
+            vi_unit_free_cov(&l);
             mir_unit_discard(mu);
             return NULL;
          }
@@ -10656,6 +11065,7 @@ static mir_unit_t *vi_build_ff_unit(mir_context_t *mc,
                                     ctx->ancestors, ctx->n_ancestors);
          if (!ok || l.failed) {
             *failed_proc_out = (int)pi;
+            vi_unit_free_cov(&l);
             mir_unit_discard(mu);
             return NULL;
          }
@@ -10682,6 +11092,7 @@ static mir_unit_t *vi_build_ff_unit(mir_context_t *mc,
                                     ctx->ancestors, ctx->n_ancestors);
          if (!ok || l.failed) {
             *failed_proc_out = (int)pi;
+            vi_unit_free_cov(&l);
             mir_unit_discard(mu);
             return NULL;
          }
@@ -10690,10 +11101,15 @@ static mir_unit_t *vi_build_ff_unit(mir_context_t *mc,
 
    if (dm->n_psl > 0) {
       if (!vi_lower_psl_domain(&l, dm, failed_psl_out)) {
+         vi_unit_free_cov(&l);
          mir_unit_discard(mu);
          return NULL;
       }
    }
+
+   if (l.spec)
+      vi_flush_assert_slots(&l);
+   vi_unit_free_cov(&l);
 
    mir_build_return(mu, mir_build_cast(mu, t_off,
                                        mir_build_load(mu, ff_dirty_var)));
@@ -10720,7 +11136,8 @@ static void vi_reject_failed(vhdl_island_ctx_t *ctx, uint32_t isl_idx,
 // Lower every island of CTX, retrying with the failing processes ejected.
 // With PUT false the units are discarded (used for the dump-only Mode A
 // trial, which must not register units under the Mode B names).
-static void vi_lower_ctx(mir_context_t *mc, vhdl_island_ctx_t *ctx, bool put)
+static void vi_lower_ctx(mir_context_t *mc, vhdl_island_ctx_t *ctx,
+                         vi_cov_map_t *cov, bool put)
 {
    const uint32_t max_retries = ctx->n_procs + ctx->n_psls + 1;
    A(mir_unit_t *) built = AINIT;
@@ -10734,7 +11151,7 @@ static void vi_lower_ctx(mir_context_t *mc, vhdl_island_ctx_t *ctx, bool put)
          int failed_proc = -1;
          int failed_psl = -1;
          if (isl->n_comb_procs > 0) {
-            mir_unit_t *cmu = vi_build_comb_unit(mc, ctx, isl, 0,
+            mir_unit_t *cmu = vi_build_comb_unit(mc, ctx, isl, 0, cov,
                                                  &failed_proc, NULL);
             if (cmu == NULL) {
                vi_reject_failed(ctx, ii, failed_proc);
@@ -10764,8 +11181,8 @@ static void vi_lower_ctx(mir_context_t *mc, vhdl_island_ctx_t *ctx, bool put)
 
          for (uint32_t d = 0; d < isl->n_doms; d++) {
             mir_unit_t *fmu = vi_build_ff_unit(mc, ctx, isl, &(isl->doms[d]),
-                                               0, &failed_proc, &failed_psl,
-                                               NULL);
+                                               0, cov, &failed_proc,
+                                               &failed_psl, NULL);
             if (fmu == NULL) {
                if (failed_psl >= 0 && (uint32_t)failed_psl < ctx->n_psls) {
                   ctx->psls[failed_psl].rejected = true;
@@ -10812,6 +11229,7 @@ static void vi_lower_ctx(mir_context_t *mc, vhdl_island_ctx_t *ctx, bool put)
 typedef struct {
    vhdl_island_ctx_t   *ctx;
    const vhdl_island_t *a;
+   vi_cov_map_t        *cov;
    int                  dom;    // Flip-flop domain or -1 for the comb unit
    int                  spec;
 } vi_lazy_t;
@@ -10819,6 +11237,21 @@ typedef struct {
 static hash_t     *vi_lazy_map;    // Function name to vi_lazy_t
 static nvc_lock_t  vi_lazy_lock;
 static bool        vi_eager_variants;
+
+static void vi_cov_map_ref(vi_cov_map_t *map)
+{
+   if (map != NULL)
+      atomic_add(&(map->refs), 1);
+}
+
+static void vi_cov_map_unref(vi_cov_map_t *map)
+{
+   if (map != NULL && atomic_fetch_add(&(map->refs), -1) == 1) {
+      free(map->asserts);
+      free(map->psls);
+      free(map);
+   }
+}
 
 void vhdl_island_lower_eager_variants(bool eager)
 {
@@ -10840,6 +11273,7 @@ void vhdl_island_lower_forget(void)
         hash_iter(vi_lazy_map, &it, &key, &value); ) {
       vi_lazy_t *lz = value;
       if (lz != NULL) {
+         vi_cov_map_unref(lz->cov);
          vhdl_island_ctx_free(lz->ctx);
          free(lz);
       }
@@ -10875,10 +11309,11 @@ static void vi_lazy_build(mir_unit_t *mu, object_t *obj)
    // Built under another name: the deferred one is still registered
    ident_t tmp_name = ident_prefix(name, ident_new("lazy"), '$');
    mir_unit_t *real = lz->dom < 0
-      ? vi_build_comb_unit(mc, lz->ctx, lz->a, lz->spec, &failed_proc,
-                           tmp_name)
+      ? vi_build_comb_unit(mc, lz->ctx, lz->a, lz->spec, lz->cov,
+                           &failed_proc, tmp_name)
       : vi_build_ff_unit(mc, lz->ctx, lz->a, &(lz->a->doms[lz->dom]),
-                         lz->spec, &failed_proc, &failed_psl, tmp_name);
+                         lz->spec, lz->cov, &failed_proc, &failed_psl,
+                         tmp_name);
    if (real != NULL) {
       mir_optimise(real, MIR_PASS_O1);
       mir_unit_move(mu, real);
@@ -10887,14 +11322,15 @@ static void vi_lazy_build(mir_unit_t *mu, object_t *obj)
       vi_build_novar_stub(mu);
 
    hash_put(vi_lazy_map, name, NULL);
+   vi_cov_map_unref(lz->cov);
    vhdl_island_ctx_free(lz->ctx);
    free(lz);
 }
 
 // Defer the Mode A function NAME of variant A of an island of CTX
 static void vi_lazy_defer(mir_context_t *mc, vhdl_island_ctx_t *ctx,
-                          const vhdl_island_t *a, int dom, int spec,
-                          ident_t name)
+                          const vhdl_island_t *a, vi_cov_map_t *cov,
+                          int dom, int spec, ident_t name)
 {
    if (mir_contains_unit(mc, name))
       return;
@@ -10906,9 +11342,12 @@ static void vi_lazy_defer(mir_context_t *mc, vhdl_island_ctx_t *ctx,
    else if (hash_get(vi_lazy_map, name) != NULL)
       return;   // Same unit as an earlier island (still deferred)
 
+   vi_cov_map_ref(cov);
+
    vi_lazy_t *lz = xmalloc(sizeof(vi_lazy_t));
    lz->ctx  = ctx;
    lz->a    = a;
+   lz->cov  = cov;
    lz->dom  = dom;
    lz->spec = spec;
    hash_put(vi_lazy_map, name, lz);
@@ -10929,7 +11368,8 @@ static void vi_lazy_defer(mir_context_t *mc, vhdl_island_ctx_t *ctx,
 // A function whose lowering then fails returns RT_ISLAND_DEOPT_NOVAR, which
 // pins its island in Mode B.  NVC_DUMP_ISLANDS lowers them all now to report
 // which islands have no variant and why.
-static void vi_lower_spec(mir_context_t *mc, vhdl_island_ctx_t *ctx)
+static void vi_lower_spec(mir_context_t *mc, vhdl_island_ctx_t *ctx,
+                          vi_cov_map_t *cov)
 {
    const bool lazy = !opt_get_int(OPT_DUMP_ISLANDS)
       && !atomic_load(&vi_eager_variants);
@@ -10946,10 +11386,10 @@ static void vi_lower_spec(mir_context_t *mc, vhdl_island_ctx_t *ctx)
       if (lazy) {
          for (int spec = 1; spec <= 2; spec++) {
             if (a->n_comb_procs > 0)
-               vi_lazy_defer(mc, ctx, a, -1, spec,
+               vi_lazy_defer(mc, ctx, a, cov, -1, spec,
                              vi_spec_name(a->eval_name, spec));
             for (uint32_t d = 0; d < a->n_doms; d++)
-               vi_lazy_defer(mc, ctx, a, d, spec,
+               vi_lazy_defer(mc, ctx, a, cov, d, spec,
                              vi_spec_name(a->doms[d].fn_name, spec));
          }
          isl->a_variant = a;
@@ -10962,7 +11402,7 @@ static void vi_lower_spec(mir_context_t *mc, vhdl_island_ctx_t *ctx)
       bool ok = true;
       for (int spec = 1; spec <= 2 && ok; spec++) {
          if (a->n_comb_procs > 0) {
-            mir_unit_t *cmu = vi_build_comb_unit(mc, ctx, a, spec,
+            mir_unit_t *cmu = vi_build_comb_unit(mc, ctx, a, spec, cov,
                                                  &failed_proc, NULL);
             if (cmu != NULL)
                APUSH(built, cmu);
@@ -10971,8 +11411,8 @@ static void vi_lower_spec(mir_context_t *mc, vhdl_island_ctx_t *ctx)
          }
          for (uint32_t d = 0; ok && d < a->n_doms; d++) {
             mir_unit_t *fmu = vi_build_ff_unit(mc, ctx, a, &(a->doms[d]),
-                                               spec, &failed_proc, &failed_psl,
-                                               NULL);
+                                               spec, cov, &failed_proc,
+                                               &failed_psl, NULL);
             if (fmu != NULL)
                APUSH(built, fmu);
             else
@@ -11000,11 +11440,235 @@ static void vi_lower_spec(mir_context_t *mc, vhdl_island_ctx_t *ctx)
    }
 }
 
+static cover_obj_t vi_find_block_cscope(cover_data_t *cover, cover_obj_t root,
+                                        const vhdl_island_ctx_t *ctx,
+                                        tree_t owner_block,
+                                        const tree_t *owner_ancestors,
+                                        int n_owner_ancestors)
+{
+   if (cover == NULL || cover_is_null(root))
+      return COVER_NULL_OBJ;
+
+   cover_obj_t cur = root;
+   if (owner_block != ctx->block) {
+      int top_idx = -1;
+      for (int i = 0; i < n_owner_ancestors; i++) {
+         if (owner_ancestors[i] == ctx->block) {
+            top_idx = i;
+            break;
+         }
+      }
+      for (int i = top_idx - 1; i >= 0 && !cover_is_null(cur); i--) {
+         cur = cover_get_child(cover, cur,
+                               vhdl_scope_name(owner_ancestors[i], 0));
+      }
+      if (!cover_is_null(cur))
+         cur = cover_get_child(cover, cur, vhdl_scope_name(owner_block, 0));
+   }
+   return cur;
+}
+
+static cover_obj_t vi_find_psl_cscope(cover_data_t *cover, cover_obj_t root,
+                                      const vhdl_island_ctx_t *ctx,
+                                      const vhdl_ipsl_t *psl)
+{
+   cover_obj_t cur = vi_find_block_cscope(cover, root, ctx, psl->owner_block,
+                                          psl->owner_ancestors,
+                                          psl->n_owner_ancestors);
+   if (cover_is_null(cur))
+      return COVER_NULL_OBJ;
+
+   return cover_get_child(cover, cur, vhdl_scope_name(psl->stmt, 0));
+}
+
+static void vi_cov_map_add_assert(vi_cov_map_t *map, tree_t stmt,
+                                  ident_t qual_name, uint32_t tag)
+{
+   if (map->n_asserts == map->cap_asserts) {
+      map->cap_asserts = MAX(16u, map->cap_asserts * 2u);
+      map->asserts = xrealloc_array(map->asserts, map->cap_asserts,
+                                    sizeof(vi_assert_cov_t));
+   }
+   map->asserts[map->n_asserts++] = (vi_assert_cov_t){
+      .stmt = stmt,
+      .qual_name = qual_name,
+      .tag = tag,
+   };
+}
+
+static void vi_collect_stmts_asserts(vi_cov_map_t *map, cover_data_t *cover,
+                                     cover_obj_t parent_cs, tree_t t)
+{
+   const int nstmts = tree_stmts(t);
+   for (int i = 0; i < nstmts; i++) {
+      tree_t s = tree_stmt(t, i);
+      cover_obj_t cs = cover_get_child(cover, parent_cs,
+                                       vhdl_scope_name(s, i));
+      if (cover_is_null(cs))
+         continue;
+
+      switch (tree_kind(s)) {
+      case T_ASSERT:
+         if (tree_has_value(s)) {
+            cover_obj_t item = cover_get_item(cover, cs,
+                                              COV_ITEM_ASSERTION, 0);
+            if (!cover_is_null(item)) {
+               cover_obj_t bin = cover_at(cover, item, COV_REL_BINS, 0);
+               uint32_t tag = cover_get_u32(cover, bin, COV_ATTR_TAG, -1);
+               cover_obj_t inst = cover_get_obj(cover, cs, COV_ATTR_INST);
+               ident_t qname = cover_get_ident(cover, inst,
+                                               COV_ATTR_QUAL_NAME);
+               vi_cov_map_add_assert(map, s, qname, tag);
+            }
+         }
+         break;
+
+      case T_IF:
+         for (int j = 0; j < tree_conds(s); j++) {
+            tree_t c = tree_cond(s, j);
+            cover_obj_t c_cs = cover_get_child(cover, cs,
+                                               vhdl_scope_name(c, j));
+            if (!cover_is_null(c_cs))
+               vi_collect_stmts_asserts(map, cover, c_cs, c);
+         }
+         break;
+
+      case T_CASE:
+         for (int j = 0; j < tree_stmts(s); j++) {
+            tree_t alt = tree_stmt(s, j);
+            cover_obj_t alt_cs = cover_get_child(cover, cs,
+                                                 vhdl_scope_name(alt, j));
+            if (!cover_is_null(alt_cs))
+               vi_collect_stmts_asserts(map, cover, alt_cs, alt);
+         }
+         break;
+
+      case T_LOOP:
+      case T_FOR:
+      case T_WHILE:
+      case T_SEQUENCE:
+         vi_collect_stmts_asserts(map, cover, cs, s);
+         break;
+
+      default:
+         break;
+      }
+   }
+}
+
+static void vi_collect_decls_asserts(vi_cov_map_t *map, cover_data_t *cover,
+                                     cover_obj_t parent_cs, tree_t t)
+{
+   const int ndecls = tree_decls(t);
+   for (int i = 0; i < ndecls; i++) {
+      tree_t d = tree_decl(t, i);
+      const tree_kind_t k = tree_kind(d);
+      if (k == T_FUNC_BODY || k == T_PROC_BODY) {
+         cover_obj_t sub_cs = cover_get_child(cover, parent_cs,
+                                              vhdl_scope_name(d, 0));
+         if (!cover_is_null(sub_cs))
+            vi_collect_stmts_asserts(map, cover, sub_cs, d);
+      }
+   }
+}
+
+static vi_cov_map_t *vi_cov_map_create(cover_data_t *cover, cover_obj_t cscope,
+                                       const vhdl_island_ctx_t *ctx)
+{
+   if (cover == NULL || cover_is_null(cscope)
+       || !cover_enabled(cover, COVER_MASK_ASSERTION))
+      return NULL;
+
+   vi_cov_map_t *map = xcalloc(sizeof(vi_cov_map_t));
+   map->refs = 1;
+
+   hset_t *seen_blocks = hset_new(16);
+   hset_insert(seen_blocks, ctx->block);
+   vi_collect_decls_asserts(map, cover, cscope, ctx->block);
+
+   for (uint32_t i = 0; i < ctx->n_procs; i++) {
+      const vhdl_iproc_t *p = &(ctx->procs[i]);
+      cover_obj_t blk_cs = vi_find_block_cscope(cover, cscope, ctx,
+                                                p->owner_block,
+                                                p->owner_ancestors,
+                                                p->n_owner_ancestors);
+      if (cover_is_null(blk_cs))
+         continue;
+
+      if (!hset_contains(seen_blocks, p->owner_block)) {
+         hset_insert(seen_blocks, p->owner_block);
+         vi_collect_decls_asserts(map, cover, blk_cs, p->owner_block);
+      }
+
+      if (p->owner_block != ctx->block) {
+         int top_idx = -1;
+         for (int j = 0; j < p->n_owner_ancestors; j++) {
+            if (p->owner_ancestors[j] == ctx->block) {
+               top_idx = j;
+               break;
+            }
+         }
+         cover_obj_t cur = cscope;
+         for (int j = top_idx - 1; j >= 0 && !cover_is_null(cur); j--) {
+            tree_t anc = p->owner_ancestors[j];
+            cur = cover_get_child(cover, cur, vhdl_scope_name(anc, 0));
+            if (!cover_is_null(cur) && !hset_contains(seen_blocks, anc)) {
+               hset_insert(seen_blocks, anc);
+               vi_collect_decls_asserts(map, cover, cur, anc);
+            }
+         }
+      }
+
+      cover_obj_t proc_cs = cover_get_child(cover, blk_cs,
+                                            vhdl_scope_name(p->stmt, 0));
+      if (!cover_is_null(proc_cs)) {
+         vi_collect_stmts_asserts(map, cover, proc_cs, p->stmt);
+         vi_collect_decls_asserts(map, cover, proc_cs, p->stmt);
+      }
+   }
+   hset_free(seen_blocks);
+
+   bool any_psl = false;
+   if (ctx->n_psls > 0) {
+      map->n_psls = ctx->n_psls;
+      map->psls = xcalloc_array(ctx->n_psls, sizeof(vi_psl_cov_t));
+      for (uint32_t i = 0; i < ctx->n_psls; i++) {
+         const vhdl_ipsl_t *psl = &(ctx->psls[i]);
+         const psl_kind_t pk = psl_kind(psl->psl);
+         if (pk != P_ASSERT && pk != P_ASSUME)
+            continue;
+         cover_obj_t pcs = vi_find_psl_cscope(cover, cscope, ctx, psl);
+         if (cover_is_null(pcs))
+            continue;
+         cover_obj_t item = cover_get_item(cover, pcs, COV_ITEM_ASSERTION, 0);
+         if (cover_is_null(item))
+            continue;
+         cover_obj_t bin = cover_at(cover, item, COV_REL_BINS, 0);
+         cover_obj_t inst = cover_get_obj(cover, pcs, COV_ATTR_INST);
+         map->psls[i].tag = cover_get_u32(cover, bin, COV_ATTR_TAG, -1);
+         map->psls[i].qual_name = cover_get_ident(cover, inst,
+                                                  COV_ATTR_QUAL_NAME);
+         if (map->psls[i].qual_name != NULL)
+            any_psl = true;
+      }
+   }
+
+   if (map->n_asserts == 0 && !any_psl) {
+      free(map->asserts);
+      free(map->psls);
+      free(map);
+      return NULL;
+   }
+
+   return map;
+}
+
 vhdl_island_ctx_t *vhdl_island_lower_prepare(mir_context_t *mc, tree_t block,
                                              const tree_t *ancestors,
                                              int n_ancestors,
                                              ident_t scope_prefix,
-                                             cover_data_t *cover)
+                                             cover_data_t *cover,
+                                             cover_obj_t cscope)
 {
    if (opt_get_int(OPT_RTL_ISLANDS) == RTL_ISLANDS_OFF)
       return NULL;
@@ -11023,6 +11687,8 @@ vhdl_island_ctx_t *vhdl_island_lower_prepare(mir_context_t *mc, tree_t block,
       return ctx;
    }
 
+   vi_cov_map_t *cov = vi_cov_map_create(cover, cscope, ctx);
+
    // NVC_DUMP_ISLANDS in Mode B: also analyse and lower the block as Mode A
    // (discarding the result) so the dump can say which processes would not
    // be Mode A and why.
@@ -11033,14 +11699,19 @@ vhdl_island_ctx_t *vhdl_island_lower_prepare(mir_context_t *mc, tree_t block,
    if (want_trial) {
       trial = vhdl_island_analyze_mode(block, ancestors, n_ancestors,
                                        scope_prefix, true);
-      if (trial != NULL && trial->n_islands > 0)
-         vi_lower_ctx(mc, trial, false);
+      if (trial != NULL && trial->n_islands > 0) {
+         vi_cov_map_t *trial_cov = vi_cov_map_create(cover, cscope, trial);
+         vi_lower_ctx(mc, trial, trial_cov, false);
+         vi_cov_map_unref(trial_cov);
+      }
    }
 
-   vi_lower_ctx(mc, ctx, true);
+   vi_lower_ctx(mc, ctx, cov, true);
 
    if (spec)
-      vi_lower_spec(mc, ctx);
+      vi_lower_spec(mc, ctx, cov);
+
+   vi_cov_map_unref(cov);
 
    if (want_trial) {
       vhdl_island_mark_a_blocks(ctx, trial);
@@ -11110,38 +11781,6 @@ static void vi_emit_variant_a_init(const vhdl_island_ctx_t *ctx,
       };
       emit_fcall(add_dom_a_fn, voffset, VCODE_INVALID_STAMP, d_args, 4);
    }
-}
-
-static cover_obj_t vi_find_psl_cscope(cover_data_t *cover, cover_obj_t root,
-                                      const vhdl_island_ctx_t *ctx,
-                                      const vhdl_ipsl_t *psl)
-{
-   if (cover == NULL || cover_is_null(root))
-      return COVER_NULL_OBJ;
-
-   cover_obj_t cur = root;
-   if (psl->owner_block != ctx->block) {
-      // owner_ancestors[0] is parent of owner_block, ..., up to ctx->block
-      int top_idx = -1;
-      for (int i = 0; i < psl->n_owner_ancestors; i++) {
-         if (psl->owner_ancestors[i] == ctx->block) {
-            top_idx = i;
-            break;
-         }
-      }
-      for (int i = top_idx - 1; i >= 0 && !cover_is_null(cur); i--) {
-         cur = cover_get_child(cover, cur,
-                               vhdl_scope_name(psl->owner_ancestors[i], 0));
-      }
-      if (!cover_is_null(cur))
-         cur = cover_get_child(cover, cur,
-                               vhdl_scope_name(psl->owner_block, 0));
-   }
-
-   if (cover_is_null(cur))
-      return COVER_NULL_OBJ;
-
-   return cover_get_child(cover, cur, vhdl_scope_name(psl->stmt, 0));
 }
 
 void vhdl_island_lower_emit_vcode_init(const vhdl_island_ctx_t *ctx,
@@ -11280,6 +11919,8 @@ void vhdl_island_lower_emit_vcode_init(const vhdl_island_ctx_t *ctx,
 
          const bool func_cov = lu->cover != NULL
             && cover_enabled(lu->cover, COVER_MASK_FUNCTIONAL);
+         const bool assert_cov = lu->cover != NULL
+            && cover_enabled(lu->cover, COVER_MASK_ASSERTION);
          cover_obj_t parent_cscope = (lu->parent != NULL)
             ? lu->parent->cscope : COVER_NULL_OBJ;
 
@@ -11298,12 +11939,15 @@ void vhdl_island_lower_emit_vcode_init(const vhdl_island_ctx_t *ctx,
             };
             emit_fcall(add_psl_fn, voffset, VCODE_INVALID_STAMP, ap_args, 9);
 
-            if (func_cov && psl_kind(psl->psl) == P_COVER) {
+            const psl_kind_t pk = psl_kind(psl->psl);
+            if ((func_cov && pk == P_COVER)
+                || (assert_cov && (pk == P_ASSERT || pk == P_ASSUME))) {
                cover_obj_t cscope = vi_find_psl_cscope(lu->cover, parent_cscope,
                                                        ctx, psl);
                if (!cover_is_null(cscope)) {
-                  cover_obj_t item = cover_get_item(lu->cover, cscope,
-                                                    COV_ITEM_FUNCTIONAL, 0);
+                  cover_item_kind_t ik = (pk == P_COVER)
+                     ? COV_ITEM_FUNCTIONAL : COV_ITEM_ASSERTION;
+                  cover_obj_t item = cover_get_item(lu->cover, cscope, ik, 0);
                   if (!cover_is_null(item)) {
                      cover_obj_t bin = cover_at(lu->cover, item, COV_REL_BINS, 0);
                      uint32_t tag = cover_get_u32(lu->cover, bin, COV_ATTR_TAG, -1);
