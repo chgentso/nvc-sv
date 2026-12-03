@@ -239,10 +239,13 @@ details of each option.  Known limits are in [TODO.md](TODO.md).
   multi-threaded simulation (`--threads=N|auto`, `NVC_THREADS`).
 - Persistent relocatable AOT LLVM JIT cache (`--jit-cache={on,off,clear}`,
   `--no-jit-cache`, `--jit-cache-dir`, `NVC_JIT_CACHE_DIR`,
-  `NVC_JIT_CACHE_LIMIT_MB`, `NVC_JIT_WORKERS`) with MIR-based cache keys
+  `NVC_JIT_CACHE_LIMIT_MB`, `NVC_JIT_WORKERS`, `NVC_JIT_CACHE_DRAIN`) with MIR-based cache keys
   and hot-function persistence across runs, plus parallel lowering at
   elaboration with persisted lowered MIR (`NVC_LOWER_THREADS`,
   `NVC_ELAB_MIR`).
+  `NVC_JIT_CACHE_DRAIN=<seconds>` (default off) makes the exit wait for the
+  queued compiles, which are otherwise dropped, so one run warms the cache of
+  a large design; use it to prime a cache or to benchmark a warm one.
 - Output of the processes of a delta cycle is written in a stable order
   by default (`--report-order=stable|immediate`, `NVC_REPORT_ORDER`).
 

@@ -1,3 +1,6 @@
+## Unreleased
+- `NVC_JIT_CACHE_DRAIN=<seconds>` (default off): at exit, wait up to that long for the background JIT threads to finish the functions still queued, so they are stored in the JIT cache. Without it the queued compiles are dropped when the run ends and a design with many hot functions (for example a large SystemVerilog CPU) warms its cache over several runs. Use it to prime a persistent cache or for benchmarking; it makes the exit of a cold run take as long as the remaining compiles.
+
 ## nvc-sv 0.23.0
 - Assertion coverage (`--cover=assertion`, included in `all`) across VHDL `assert`, PSL `assert`/`assume`, and SystemVerilog concurrent (`assert`/`assume`/`expect`) and immediate (`assert`/`assume`, including deferred `#0`/`final`) directives, tracking attempts, passes, vacuous passes, failures, and disabled counts across the kernel, RTL islands, and the fast SystemVerilog engine; SystemVerilog `cover property`/`cover sequence`/immediate `cover` directives are recorded under `--cover=functional` alongside PSL `cover`.
 - Coverage reporting and export: added an `Assertions` tab and summary column to HTML reports, support for assertion coverage in `--cover-merge` and exclude files, and JSON export via `--cover-export --format=json`.
