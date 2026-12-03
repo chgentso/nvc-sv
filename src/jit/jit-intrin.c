@@ -5472,7 +5472,7 @@ static void psl_island_fail(jit_func_t *func, jit_anchor_t *caller,
 {
    x_psl_island_fail((void *)(uintptr_t)args[0].integer,
                      (uint32_t)args[1].integer,
-                     (void *)(uintptr_t)args[2].integer,
+                     args[2].pointer,
                      args[3].pointer, (int32_t)args[4].integer);
    args[0].integer = 0;
 }

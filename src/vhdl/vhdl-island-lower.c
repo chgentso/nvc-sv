@@ -24,6 +24,7 @@
 #include "lower.h"
 #include "mir/mir-node.h"
 #include "mir/mir-unit.h"
+#include "object.h"
 #include "option.h"
 #include "psl/psl-fsm.h"
 #include "psl/psl-node.h"
@@ -10276,12 +10277,23 @@ static bool vi_emit_psl_fail(vi_lower_t *l, const vhdl_ipsl_t *psl,
    if (!vi_emit_psl_msg_args(l, psl, &msg_ptr, &msg_len))
       return false;
 
+   object_t *where_obj = where_psl != NULL ? psl_to_object(where_psl) : NULL;
+   if (where_obj != NULL && !object_has_persistent_locus(where_obj)) {
+      object_t *src_obj = psl->psl != NULL ? psl_to_object(psl->psl) : NULL;
+      where_obj = (src_obj != NULL && object_has_persistent_locus(src_obj))
+         ? src_obj : NULL;
+   }
+
+   mir_value_t where_val = where_obj != NULL
+      ? mir_build_debug_locus(mu, where_obj)
+      : vi_off(mu, 0);
+
    mir_value_t isl_ptr = mir_build_cast(mu, t_off,
                                         vi_psl_load_u64(l, l->isl->psl_ptr_off));
    mir_value_t args[5] = {
       isl_ptr,
       vi_off(mu, psl->psl_idx),
-      vi_off(mu, (int64_t)(intptr_t)psl_to_object(where_psl)),
+      where_val,
       msg_ptr,
       msg_len,
    };
