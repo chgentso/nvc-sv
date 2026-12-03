@@ -46287,7 +46287,8 @@ static void vlog_lower_ccone_leaf_mask(vlog_gen_t *g,
                                        mir_value_t *unk_out)
 {
    mir_type_t t_offset = mir_offset_type(g->mu);
-   mir_value_t zero = mir_const(g->mu, t_offset, 0);
+   mir_type_t t_word = mir_vec2_type(g->mu, 64, false);
+   mir_value_t zero = mir_const_vec(g->mu, t_word, 0, 0);
 
    mir_value_t bits = zero;
    mir_value_t unk = zero;
@@ -46298,23 +46299,23 @@ static void vlog_lower_ccone_leaf_mask(vlog_gen_t *g,
    for (uint32_t i = 0; i < ccone->nleaves; i++) {
       mir_value_t expr = vlog_lower_rvalue(g, ccone->leaves[i]);
       mir_value_t test = vlog_lower_test(g, expr);
-      mir_value_t bit = mir_const(g->mu, t_offset, INT64_C(1) << i);
-      mir_value_t sel = mir_build_select(g->mu, t_offset, test, bit, zero);
-      bits = mir_build_or(g->mu, bits, sel);
+      mir_value_t bit = mir_const_vec(g->mu, t_word, UINT64_C(1) << i, 0);
+      mir_value_t sel = mir_build_select(g->mu, t_word, test, bit, zero);
+      bits = mir_build_binary(g->mu, MIR_VEC_BIT_OR, t_word, bits, sel);
 
       if (unk_out != NULL && mir_is_vector(g->mu, expr)
           && mir_get_class(g->mu, mir_get_type(g->mu, expr)) == MIR_TYPE_VEC4) {
          mir_value_t known = mir_build_defined(g->mu, expr);
-         mir_value_t usel = mir_build_select(g->mu, t_offset, known, zero, bit);
-         unk = mir_build_or(g->mu, unk, usel);
+         mir_value_t usel = mir_build_select(g->mu, t_word, known, zero, bit);
+         unk = mir_build_binary(g->mu, MIR_VEC_BIT_OR, t_word, unk, usel);
       }
    }
 
    g->in_sva = saved_sva;
 
-   *bits_out = bits;
+   *bits_out = mir_build_cast(g->mu, t_offset, bits);
    if (unk_out != NULL)
-      *unk_out = unk;
+      *unk_out = mir_build_cast(g->mu, t_offset, unk);
 }
 
 static mir_value_t vlog_lower_ccone_disable(vlog_gen_t *g,
