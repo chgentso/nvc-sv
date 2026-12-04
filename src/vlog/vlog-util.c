@@ -3325,13 +3325,15 @@ static ident_t vlog_config_cell(ident_t name)
 }
 
 vlog_node_t vlog_config_inst_mod(vlog_node_t config, vlog_node_t list,
+                                 bool path_known, ident_t prefix,
                                  vlog_find_cell_fn_t find, void *ctx)
 {
-   // The module configuration CONFIG binds every instance of LIST to,
-   // whichever instance of the enclosing module it is in (33.4), or NULL
-   // when an instance clause, which depends on the path, may bind one of
-   // them to another module.  A module body is analysed once for all its
-   // instances so this does not depend on the path either
+   // The module configuration CONFIG binds every instance of LIST to
+   // (33.4), or NULL when they are bound to different modules.  With
+   // PATH_KNOWN the instances of LIST are at PREFIX.<name> (just <name>
+   // when PREFIX is NULL) as in elab_config_bind, and an instance clause
+   // for that path wins over the cell clauses.  Otherwise any instance
+   // clause which may bind one of them to another module gives NULL
 
    ident_t cell = vlog_ident(list), target = cell;
 
@@ -3348,6 +3350,34 @@ vlog_node_t vlog_config_inst_mod(vlog_node_t config, vlog_node_t list,
       return NULL;
 
    const int ninsts = vlog_stmts(list);
+
+   if (path_known) {
+      vlog_node_t result = NULL;
+      for (int j = 0; j < ninsts; j++) {
+         vlog_node_t inst = vlog_stmt(list, j);
+         ident_t path = prefix != NULL
+            ? ident_prefix(prefix, vlog_ident(inst), '.') : vlog_ident(inst);
+
+         vlog_node_t irule = NULL;
+         for (int i = 0; i < nrules; i++) {
+            vlog_node_t r = vlog_stmt(config, i);
+            if (vlog_subkind(r) == V_CONFIG_INSTANCE && vlog_ident(r) == path)
+               irule = r;
+         }
+
+         vlog_node_t m = mod;
+         if (irule != NULL && vlog_has_ident2(irule)
+             && (m = (*find)(vlog_config_cell(vlog_ident2(irule)), ctx)) == NULL)
+            return NULL;
+         else if (result != NULL && m != result)
+            return NULL;
+
+         result = m;
+      }
+
+      return result ?: mod;
+   }
+
    for (int i = 0; i < nrules; i++) {
       vlog_node_t r = vlog_stmt(config, i);
       if (vlog_subkind(r) != V_CONFIG_INSTANCE || !vlog_has_ident2(r))
@@ -3364,4 +3394,27 @@ vlog_node_t vlog_config_inst_mod(vlog_node_t config, vlog_node_t list,
    }
 
    return mod;
+}
+
+bool vlog_config_has_inst_rules(vlog_node_t config, ident_t path)
+{
+   // True if an instance clause of CONFIG names a child of the instance
+   // at PATH, so the modules of its instances depend on the path
+
+   const char *pstr = istr(path);
+   const size_t plen = strlen(pstr);
+
+   const int nrules = vlog_stmts(config);
+   for (int i = 0; i < nrules; i++) {
+      vlog_node_t r = vlog_stmt(config, i);
+      if (vlog_subkind(r) != V_CONFIG_INSTANCE)
+         continue;
+
+      const char *rstr = istr(vlog_ident(r));
+      if (strncmp(rstr, pstr, plen) == 0 && rstr[plen] == '.'
+          && strchr(rstr + plen + 1, '.') == NULL)
+         return true;
+   }
+
+   return false;
 }

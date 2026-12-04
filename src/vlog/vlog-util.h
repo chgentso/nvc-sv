@@ -115,6 +115,8 @@ bool vlog_two_state_time0(void);
 
 typedef vlog_node_t (*vlog_find_cell_fn_t)(ident_t cell, void *ctx);
 vlog_node_t vlog_config_inst_mod(vlog_node_t config, vlog_node_t list,
+                                 bool path_known, ident_t prefix,
                                  vlog_find_cell_fn_t find, void *ctx);
+bool vlog_config_has_inst_rules(vlog_node_t config, ident_t path);
 
 #endif  // _VLOG_UTIL_H

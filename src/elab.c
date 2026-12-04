@@ -3652,6 +3652,11 @@ static vlog_node_t elab_early_port_body(vlog_node_t port, void *arg)
 static vlog_node_t elab_gen_find_mod(vlog_node_t list, void *arg);
 static vlog_node_t elab_island_find_mod(vlog_node_t list, void *arg);
 
+typedef struct {
+   const elab_ctx_t *ctx;    // Context of the instances of the body
+   vlog_node_t       body;   // Body the island analysis looks at
+} elab_island_find_t;
+
 // Time unit and precision of the Verilog module whose instances are
 // being elaborated: the unit of the delays of UDP instances
 static int64_t elab_vlog_time = 0;
@@ -3715,8 +3720,16 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
 
    bool cover_made = false;
    elab_instance_t *ei = ghash_get(mc->instances, list), *chain = NULL;
+   // An instance clause of a configuration may bind the instances of
+   // this one to other modules than those of another instance, which the
+   // island analysis of the body depends on
+   const bool own_body = ctx->config != NULL
+      && vlog_config_has_inst_rules(ctx->config, new_ctx.cfg_path);
+
    if (vlog_kind(mod) == V_MODULE && vlog_bind_is_selective(mod))
       ei = NULL;   // The instance may have its own bound instances
+   else if (own_body)
+      ei = NULL;
    else if (elab_has_event_actuals(mod, inst)) {
       // Each event expression gives a different body
       chain = ei;
@@ -3802,7 +3815,8 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
       vlog_trans(ei->body, ei->block);
       elab_infer_interconnects(ei->body, ctx);
 
-      vlog_island_set_find_mod(elab_island_find_mod, (void *)ctx);
+      const elab_island_find_t find = { &new_ctx, ei->body };
+      vlog_island_set_find_mod(elab_island_find_mod, (void *)&find);
 
       // --sv-engine=auto decides from the analysis svsim makes, done here
       // once for each body rather than again when the design is elaborated
@@ -3841,7 +3855,8 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
                           new_ctx.cscope);
       vlog_island_set_find_mod(NULL, NULL);
 
-      ghash_put(mc->instances, list, ei);
+      if (!own_body)
+         ghash_put(mc->instances, list, ei);
       mc->unique++;
    }
 
@@ -6159,7 +6174,8 @@ static void elab_verilog_gen_block(vlog_node_t tmpl, vlog_node_t genvar,
 
       vlog_cover_block(body, ctx->cover, new_ctx.cscope);
 
-      vlog_island_set_find_mod(elab_island_find_mod, (void *)&new_ctx);
+      const elab_island_find_t find = { &new_ctx, body };
+      vlog_island_set_find_mod(elab_island_find_mod, (void *)&find);
       vlog_lower_instance(ctx->mir, body, ctx->cloned, block, ctx->cover,
                           new_ctx.cscope);
       vlog_island_set_find_mod(NULL, NULL);
@@ -6247,12 +6263,22 @@ static vlog_node_t elab_island_find_mod(vlog_node_t list, void *arg)
 {
    // The island analysis of a body needs the ports of the modules it
    // instantiates, also those a configuration binds (as reheat_find_mod
-   // when the design is read from the library)
-   const elab_ctx_t *ctx = arg;
-   if (ctx->config == NULL)
-      return elab_gen_find_mod(list, arg);
+   // when the design is read from the library).  The instances of a list
+   // in the body itself are bound with the path of the instance as
+   // elab_config_bind does, those of a list in a generate construct of
+   // the body only when no instance clause can bind them elsewhere
+   const elab_island_find_t *f = arg;
+   if (f->ctx->config == NULL)
+      return elab_gen_find_mod(list, (void *)f->ctx);
 
-   return vlog_config_inst_mod(ctx->config, list, elab_find_cell, arg);
+   bool direct = false;
+   const int nstmts = vlog_stmts(f->body);
+   for (int i = 0; i < nstmts && !direct; i++)
+      direct = vlog_stmt(f->body, i) == list;
+
+   return vlog_config_inst_mod(f->ctx->config, list, direct,
+                               f->ctx->cfg_path, elab_find_cell,
+                               (void *)f->ctx);
 }
 
 static bool elab_gen_share_loop(vlog_node_t v, const elab_ctx_t *ctx)

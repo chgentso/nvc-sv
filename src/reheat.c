@@ -88,6 +88,61 @@ static bool reheat_is_instantiable(object_t *obj)
 }
 
 static vlog_node_t reheat_config = NULL;   // Configuration of the design
+static tree_t reheat_config_top = NULL;    // Design of reheat_config_paths
+static hash_t *reheat_config_paths = NULL; // Instance list to its path
+
+#define REHEAT_ROOT_PATH ((void *)-1)   // Instances named by their label
+
+static void reheat_config_walk(tree_t b, ident_t parent_path)
+{
+   // The path of the instances of each list as elab_config_bind forms it:
+   // the labels of the enclosing Verilog module instances, which restart
+   // in a generate block or below VHDL (whose context has no path)
+   tree_t hier = tree_decl(b, 0);
+   ident_t path = NULL;
+   if (tree_kind(hier) == T_HIER && tree_subkind(hier) == T_VERILOG
+       && tree_has_ref(hier) && tree_kind(tree_ref(hier)) == T_VERILOG) {
+      vlog_node_t body = tree_vlog(tree_ref(hier));
+      if (!(vlog_flags(body) & VLOG_F_GEN_BODY))
+         path = parent_path != NULL
+            ? ident_prefix(parent_path, tree_ident(b), '.') : tree_ident(b);
+
+      // A body is analysed for its first instance and shared only by
+      // instances whose children no instance clause names
+      const int nstmts = vlog_stmts(body);
+      for (int i = 0; i < nstmts; i++) {
+         vlog_node_t s = vlog_stmt(body, i);
+         if (vlog_kind(s) == V_INST_LIST
+             && hash_get(reheat_config_paths, s) == NULL)
+            hash_put(reheat_config_paths, s, path ?: REHEAT_ROOT_PATH);
+      }
+   }
+
+   const int nstmts = tree_stmts(b);
+   for (int i = 0; i < nstmts; i++) {
+      tree_t s = tree_stmt(b, i);
+      if (tree_kind(s) == T_BLOCK && tree_decls(s) > 0)
+         reheat_config_walk(s, path);
+   }
+}
+
+static void reheat_config_find_paths(tree_t top)
+{
+   if (reheat_config_top == top)
+      return;
+
+   if (reheat_config_paths != NULL)
+      hash_free(reheat_config_paths);
+   reheat_config_paths = hash_new(64);
+   reheat_config_top = top;
+
+   const int ntops = tree_stmts(top);
+   for (int i = 0; i < ntops; i++) {
+      tree_t s = tree_stmt(top, i);
+      if (tree_kind(s) == T_BLOCK && tree_decls(s) > 0)
+         reheat_config_walk(s, NULL);
+   }
+}
 
 static bool reheat_is_config(tree_t top)
 {
@@ -106,6 +161,7 @@ static bool reheat_is_config(tree_t top)
       return false;
 
    reheat_config = v;
+   reheat_config_find_paths(top);
    return true;
 }
 
@@ -142,7 +198,10 @@ static vlog_node_t reheat_config_find_mod(vlog_node_t list, void *arg)
    // As elab_island_find_mod for a design elaborated through a
    // configuration
    assert(reheat_config != NULL);
-   return vlog_config_inst_mod(reheat_config, list, reheat_find_cell, arg);
+   void *path = hash_get(reheat_config_paths, list);
+   return vlog_config_inst_mod(reheat_config, list, path != NULL,
+                               path == REHEAT_ROOT_PATH ? NULL : path,
+                               reheat_find_cell, arg);
 }
 
 static bool reheat_is_vhdl_shim(tree_t b)
