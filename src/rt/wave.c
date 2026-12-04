@@ -1147,6 +1147,24 @@ static fst_type_t *fst_get_data_type(wave_dumper_t *wd, data_type_t dt)
       ft->u.map   = "01zx";
       ft->size    = 1;
       break;
+   case DT_BIT:
+   case DT_INT:
+   case DT_SHORTINT:
+   case DT_LONGINT:
+   case DT_BYTE:
+      ft->sdt     = FST_SDT_NONE;
+      ft->vartype = FST_VT_SV_BIT;
+      ft->fn      = fst_fmt_verilog;
+      ft->u.map   = "01zx";
+      ft->size    = 1;
+      break;
+   case DT_TIME:
+      ft->sdt     = FST_SDT_NONE;
+      ft->vartype = FST_VT_SV_LOGIC;
+      ft->fn      = fst_fmt_verilog;
+      ft->u.map   = "01zx";
+      ft->size    = 1;
+      break;
    case DT_INTEGER:
       ft->sdt     = FST_SDT_NONE;
       ft->vartype = FST_VT_VCD_INTEGER;
@@ -1242,6 +1260,71 @@ static fst_data_t *fst_port_source(wave_dumper_t *wd, tree_t block,
    return NULL;
 }
 
+static bool fst_vlog_vector(vlog_node_t type, data_type_t *dt,
+                            vlog_node_t *range)
+{
+   // Classify a Verilog declaration type as a plain vector of bits which
+   // can be dumped.  The range is set only for a simple vector which is
+   // named with its bounds.
+
+   *range = NULL;
+
+   for (;;) {
+      const vlog_kind_t kind = vlog_kind(type);
+      if (kind == V_TYPE_DECL || kind == V_ENUM_DECL)
+         type = vlog_type(type);
+      else
+         break;
+   }
+
+   switch (vlog_kind(type)) {
+   case V_STRUCT_DECL:
+   case V_UNION_DECL:
+      if (!(vlog_flags(type) & VLOG_F_PACKED))
+         return false;   // Unpacked structure is not a vector
+      *dt = vlog_is_two_state(type) ? DT_BIT : DT_LOGIC;
+      return vlog_size(type) > 0;
+   case V_DATA_TYPE:
+      break;
+   default:
+      return false;
+   }
+
+   const int nranges = vlog_ranges(type);
+   if (vlog_has_type(type)) {
+      // Packed array of structures or enumerations
+      vlog_node_t elem;
+      data_type_t edt;
+      if (!fst_vlog_vector(vlog_type(type), &edt, &elem))
+         return false;
+      *dt = edt;
+      return true;
+   }
+
+   *dt = vlog_subkind(type);
+   switch (*dt) {
+   case DT_IMPLICIT:
+   case DT_LOGIC:
+   case DT_BIT:
+      if (nranges == 1) {
+         vlog_node_t d0 = vlog_range(type, 0);
+         if (vlog_subkind(d0) == V_DIM_UNPACKED)
+            return false;
+         *range = d0;
+      }
+      return true;
+   case DT_INTEGER:
+   case DT_TIME:
+   case DT_INT:
+   case DT_SHORTINT:
+   case DT_LONGINT:
+   case DT_BYTE:
+      return true;
+   default:
+      return false;   // Real, string, class, etc.
+   }
+}
+
 static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
                                 tree_t block, tree_t wrap, vlog_node_t v,
                                 text_buf_t *tb)
@@ -1255,21 +1338,15 @@ static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
        && (source = fst_port_source(wd, block, v, &soff, &swidth)) == NULL)
       return;
 
+   if (vlog_ranges(v) > 0)
+      return;   // Unpacked array: not supported
+
    vlog_node_t type = vlog_type(v);
-   if (vlog_kind(type) != V_DATA_TYPE)
-      return;  // Not supported
-
    vlog_node_t d0 = NULL;
-   const int nranges = vlog_ranges(type);
-   if (nranges > 1)
+   data_type_t dt;
+   if (!fst_vlog_vector(type, &dt, &d0))
       return;
-   else if (nranges == 1) {
-      d0 = vlog_range(type, 0);
-      if (vlog_subkind(d0) == V_DIM_UNPACKED)
-         return;
-   }
 
-   const data_type_t dt = vlog_subkind(type);
    fst_type_t *ft = fst_get_data_type(wd, dt);
    if (ft == NULL)
       return;
@@ -1277,23 +1354,16 @@ static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
    tb_rewind(tb);
    tb_istr(tb, vlog_ident(v));
 
-   switch (dt) {
-   case DT_IMPLICIT:
-   case DT_LOGIC:
-   case DT_BIT:
-      if (d0 != NULL) {
-         int64_t left, right;
-         vlog_bounds(d0, &left, &right);
+   if (d0 != NULL) {
+      int64_t left, right;
+      vlog_bounds(d0, &left, &right);
 
-         tb_printf(tb, "[%"PRIi64":%"PRIi64"]", left, right);
-      }
-      break;
-   default:
-      break;
+      tb_printf(tb, "[%"PRIi64":%"PRIi64"]", left, right);
    }
 
-
    const unsigned size = ft->size * vlog_size(type);
+   if (size == 0 || (s != NULL && signal_width(s) != size))
+      return;
 
    rt_watch_t *primary = s != NULL ? find_watch(&(s->nexus), fst_event_cb)
       : NULL;
@@ -1451,6 +1521,61 @@ static bool is_synth_sva_var(ident_t id)
    return false;
 }
 
+static bool fst_is_iface_block(tree_t block)
+{
+   if (tree_decls(block) == 0)
+      return false;
+
+   tree_t h = tree_decl(block, 0);
+   if (tree_kind(h) != T_HIER || !tree_has_ref(h)
+       || tree_kind(tree_ref(h)) != T_VERILOG)
+      return false;
+
+   vlog_node_t body = tree_vlog(tree_ref(h));
+   return vlog_kind(body) == V_MODULE && (vlog_flags(body) & VLOG_F_INTERFACE);
+}
+
+static void fst_process_iface_port(wave_dumper_t *wd, tree_t port,
+                                   text_buf_t *tb)
+{
+   // An interface port is shown as a scope with the members of the
+   // interface instance connected to it as aliases of the same data
+
+   if (wd->vlog_data == NULL || !tree_has_ref(port))
+      return;
+
+   tree_t target = tree_ref(port);
+   if (tree_kind(target) != T_BLOCK)
+      return;
+
+   tb_rewind(tb);
+   tb_istr(tb, tree_ident(port));
+
+   fstWriterSetScope(wd->fst_ctx, FST_ST_VCD_MODULE, tb_get(tb), "");
+
+   const int ndecls = tree_decls(target);
+   for (int i = 0; i < ndecls; i++) {
+      tree_t d = tree_decl(target, i);
+      if (tree_kind(d) != T_VERILOG)
+         continue;
+
+      vlog_node_t m = tree_vlog(d);
+      const vlog_kind_t kind = vlog_kind(m);
+      if (kind != V_NET_DECL && kind != V_VAR_DECL)
+         continue;
+
+      fst_data_t *pd = hash_get(wd->vlog_data, m);
+      if (pd == NULL || pd->count != 1)
+         continue;
+
+      fstWriterCreateVar2(wd->fst_ctx, pd->type->vartype, FST_VD_IMPLICIT,
+                          pd->size, istr(vlog_ident(m)), pd->handle[0], NULL,
+                          FST_SVT_NONE, pd->type->sdt);
+   }
+
+   fstWriterSetUpscope(wd->fst_ctx);
+}
+
 static void fst_walk_design(wave_dumper_t *wd, tree_t block)
 {
    tree_t h = tree_decl(block, 0);
@@ -1501,7 +1626,12 @@ static void fst_walk_design(wave_dumper_t *wd, tree_t block)
          {
             vlog_node_t v = tree_vlog(d);
             const vlog_kind_t kind = vlog_kind(v);
-            if (kind != V_NET_DECL && kind != V_VAR_DECL)
+            if (kind == V_IFACE_PORT) {
+               if (wave_should_dump(scope, tree_ident(d)))
+                  fst_process_iface_port(wd, d, tb);
+               continue;
+            }
+            else if (kind != V_NET_DECL && kind != V_VAR_DECL)
                continue;
             else if (is_synth_sva_var(vlog_ident(v)))
                continue;
@@ -1514,21 +1644,26 @@ static void fst_walk_design(wave_dumper_t *wd, tree_t block)
       }
    }
 
+   // Interface instances are shown first so the ports connected to them
+   // can refer to their data
    const int nstmts = tree_stmts(block);
-   for (int i = 0; i < nstmts; i++) {
-      tree_t s = tree_stmt(block, i);
-      switch (tree_kind(s)) {
-      case T_BLOCK:
-         fst_walk_design(wd, s);
-         break;
-      case T_PROCESS:
-      case T_VERILOG:
-         break;
-      case T_PSL_DIRECT:
-         break;   // TODO: consider emitting to FST
-      default:
-         fatal_trace("cannot handle tree kind %s in fst_walk_design",
-                     tree_kind_str(tree_kind(s)));
+   for (int pass = 0; pass < 2; pass++) {
+      for (int i = 0; i < nstmts; i++) {
+         tree_t s = tree_stmt(block, i);
+         switch (tree_kind(s)) {
+         case T_BLOCK:
+            if (fst_is_iface_block(s) == (pass == 0))
+               fst_walk_design(wd, s);
+            break;
+         case T_PROCESS:
+         case T_VERILOG:
+            break;
+         case T_PSL_DIRECT:
+            break;   // TODO: consider emitting to FST
+         default:
+            fatal_trace("cannot handle tree kind %s in fst_walk_design",
+                        tree_kind_str(tree_kind(s)));
+         }
       }
    }
 
