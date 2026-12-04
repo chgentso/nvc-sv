@@ -596,7 +596,10 @@ static void reheat_block(tree_t b, const reheat_ctx_t *parent)
                                        ctx.dotted);
             hset_insert(ctx.instances, body);
          }
-         else if (have_inst && ctx.cover != NULL
+         else if (have_inst && !hset_contains(ctx.instances, body))
+            vlog_lower_note_two_state(body, b);
+
+         if (have_inst && ctx.cover != NULL
                   && cover_enabled(ctx.cover, COVER_MASK_STMT
                                    | COVER_MASK_BRANCH
                                    | COVER_MASK_TOGGLE
@@ -1191,8 +1194,20 @@ void reheat(tree_t top, unit_registry_t *ur, mir_context_t *mc,
 
       mir_replay_svsim_plan(mc, svsim_plan_current());
 
+      // The --2state=islands analysis of the instances may expand their
+      // generate blocks (vlog_lower_note_two_state): the copies are kept
+      // for the processes lowered later
+      object_arena_t *saved_arena = detach_global_arena();
+      make_scratch_arena();
+
       for (int i = 0; i < ntops; i++)
          reheat_block(tree_stmt(top, i), &ctx);
+
+      object_arena_t *note_arena = detach_global_arena();
+      if (note_arena != NULL)
+         mir_context_on_free(mc, reheat_retained_arena_free, note_arena);
+      if (saved_arena != NULL)
+         attach_global_arena(saved_arena);
 
       hset_free(ctx.instances);
       hset_free(ctx.lowered_blocks);

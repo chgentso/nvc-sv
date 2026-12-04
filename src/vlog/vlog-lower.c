@@ -43993,6 +43993,36 @@ struct _vlog_inst_lower {
    bool                     islands_enabled;
 };
 
+static bool vlog_lower_wants_two_state(vlog_node_t body)
+{
+   return opt_get_int(OPT_TWO_STATE) == TWO_STATE_ISLANDS
+      && !opt_get_int(OPT_DEBUG_STMTS)
+      && !(vlog_flags(body) & VLOG_F_GEN_BODY);
+}
+
+void vlog_lower_note_two_state(vlog_node_t body, tree_t trans)
+{
+   // The processes and port variables are lowered when they first run,
+   // after the instance was read from the persisted MIR
+   static hset_t    *noted = NULL;
+   static nvc_lock_t lock = 0;
+
+   if (!vlog_lower_wants_two_state(body))
+      return;
+
+   {
+      SCOPED_LOCK(lock);
+      if (noted == NULL)
+         noted = hset_new(64);
+      else if (hset_contains(noted, body))
+         return;
+      hset_insert(noted, body);
+   }
+
+   hset_free(vlog_island_rtl_only_decls(
+      body, vlog_instance_is_mixed(body, trans)));
+}
+
 vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
                                                vlog_node_t body,
                                                ident_t parent,
@@ -44210,9 +44240,7 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
    hset_free(alias_nets);
    st->hide = hide;
 
-   if (!sv_elab_only && opt_get_int(OPT_TWO_STATE) == TWO_STATE_ISLANDS
-       && !opt_get_int(OPT_DEBUG_STMTS)
-       && !(vlog_flags(body) & VLOG_F_GEN_BODY))
+   if (!sv_elab_only && vlog_lower_wants_two_state(body))
       st->g.rtl_only = vlog_island_rtl_only_decls(
          body, vlog_instance_is_mixed(body, trans));
 

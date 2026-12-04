@@ -52,6 +52,10 @@ bool vlog_lower_instance_needs_shared_resolve(const vlog_inst_lower_t *st);
 void vlog_lower_instance_resolve_shared(vlog_inst_lower_t *st);
 void vlog_lower_instance_emit(vlog_inst_lower_t *st);
 void vlog_lower_instance_finish(vlog_inst_lower_t *st, ident_t parent_cloned);
+
+// --2state=islands: the analysis vlog_lower_instance_prepare makes for the
+// processes lowered later, for an instance loaded from persisted MIR
+void vlog_lower_note_two_state(vlog_node_t body, tree_t trans);
 void vlog_lower_instance(mir_context_t *mc, vlog_node_t body, ident_t parent,
                          tree_t trans, cover_data_t *cover, cover_obj_t cscope);
 struct _vlog_island;
