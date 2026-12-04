@@ -44179,7 +44179,6 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
    st->hide = hide;
 
    if (!sv_elab_only && opt_get_int(OPT_TWO_STATE) == TWO_STATE_ISLANDS
-       && opt_get_int(OPT_RTL_ISLANDS) != RTL_ISLANDS_OFF
        && !opt_get_int(OPT_DEBUG_STMTS)
        && !(vlog_flags(body) & VLOG_F_GEN_BODY))
       st->g.rtl_only = vlog_island_rtl_only_decls(
