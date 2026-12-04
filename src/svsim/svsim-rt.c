@@ -23,6 +23,7 @@
 #include "object.h"
 #include "tree.h"
 #include "vlog/vlog-node.h"
+#include "vlog/vlog-util.h"
 #include "jit/jit.h"
 #include "jit/jit-ffi.h"
 #include "mir/mir-persist.h"
@@ -9215,6 +9216,37 @@ static bool svsim_slink_bit0_initev(const rt_svsim_mgr_t *mgr, uint32_t g)
 static bool svsim_has_reset_run(const rt_svsim_mgr_t *mgr, uint32_t g);
 static void svsim_sync_silent(rt_svsim_mgr_t *mgr, uint32_t g);
 
+static vlog_node_t svsim_inst_body(const svsim_inst_t *inst)
+{
+   tree_t block = inst->scope != NULL ? inst->scope->where : NULL;
+   if (block == NULL || tree_kind(block) != T_BLOCK || tree_decls(block) == 0)
+      return NULL;
+   tree_t hier = tree_decl(block, 0);
+   if (tree_kind(hier) != T_HIER || tree_kind(tree_ref(hier)) != T_VERILOG)
+      return NULL;
+   return tree_vlog(tree_ref(hier));
+}
+
+// --2state-time0: an always @(...) block of vlog_always_time0_2state runs
+// once at time zero, as its kernel process (vlog_lower_always_time0) and
+// the island arm snapshot do, on the values at the end of the reset passes
+static void svsim_mark_time0(rt_svsim_mgr_t *mgr)
+{
+   for (uint32_t id = 0; id < mgr->ncomb; id++) {
+      if (!(mgr->disp[id].flags & SVSIM_CF_ARM_WAIT)
+          || mgr->cone_stmt[id] == SVSIM_NONE)
+         continue;
+      const svsim_inst_t *inst = &(mgr->insts.items[mgr->cone_inst[id]]);
+      vlog_node_t body = svsim_inst_body(inst);
+      if (body == NULL || mgr->cone_stmt[id] >= vlog_stmts(body)
+          || !vlog_always_time0_2state(vlog_stmt(body, mgr->cone_stmt[id])))
+         continue;
+      if (mgr->sens_mode != NULL && mgr->sens_mode[id] != SVSIM_SENS_OFF)
+         mgr->sens_pend[id] = 1;
+      bits_set(&(mgr->l0), id);
+   }
+}
+
 void rt_svsim_mark_reset_edges(rt_svsim_mgr_t *mgr)
 {
    if (mgr == NULL || !mgr->finished)
@@ -9270,6 +9302,9 @@ void rt_svsim_mark_reset_edges(rt_svsim_mgr_t *mgr)
          }
       }
    }
+
+   if (vlog_two_state_time0())
+      svsim_mark_time0(mgr);
 
    svsim_sync_all_next(mgr);
 

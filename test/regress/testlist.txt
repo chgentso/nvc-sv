@@ -3689,6 +3689,7 @@ vlog_2state_isl4 shell
 vlog_2state_isl5 shell
 vlog_2state_isl6 shell
 vlog_2state_t0  shell
+vlog_2state_t0c906 shell
 vis_cg1         shell
 vis_hdl1        shell
 vis_hdl2        shell

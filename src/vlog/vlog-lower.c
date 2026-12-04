@@ -44931,6 +44931,11 @@ static void vlog_island_arm_snapshot(vlog_gen_t *g, const vlog_island_t *isl,
       init = mir_build_or(mu, init, any);
    }
 
+   // --2state-time0: the block runs at time zero (vlog_lower_always_time0)
+   if (g->two_state && vlog_two_state_time0()
+       && vlog_always_time0_2state(ip->stmt))
+      init = mir_const(mu, mir_bool_type(mu), 1);
+
    mir_type_t t_vec64 = mir_vec2_type(mu, 64, false);
    mir_value_t word = mir_build_select(
       mu, t_vec64, init,
@@ -45425,6 +45430,11 @@ static void vlog_island_guard_snapshot(vlog_gen_t *g, const island_proc_t *ip)
                              mu, mir_build_unary(mu, MIR_VEC_BIT_OR, t_bits,
                                                  known)));
    }
+
+   // --2state-time0: the block runs at time zero (vlog_lower_always_time0)
+   if (g->two_state && vlog_two_state_time0()
+       && vlog_always_time0_2state(ip->stmt))
+      init = mir_const(mu, mir_bool_type(mu), 1);
 
    mir_type_t t_vec64 = mir_vec2_type(mu, 64, false);
    mir_value_t word = mir_build_select(
