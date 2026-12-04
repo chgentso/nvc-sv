@@ -621,6 +621,7 @@ static hset_t *sv_scanned_driver_bodies = NULL;
 static hset_t *sv_checked_input_mods = NULL;
 static hset_t *sv_driven_input_ports = NULL;
 static hset_t *sv_watched_nets = NULL;   // A time-zero event can be seen
+static tree_t sv_href_top = NULL;       // Design for vlog_net_is_watched
 static mir_context_t *sv_driver_mc = NULL;
 static void vlog_reset_driver_sets(void);
 static hash_t *sv_fork_caps = NULL;     // Forked statement to captured decls
@@ -40312,6 +40313,7 @@ static void vlog_reset_driver_sets(void)
       hset_free(sv_watched_nets);
       sv_watched_nets = NULL;
    }
+   sv_href_top = NULL;
    sv_driver_mc = NULL;
 }
 
@@ -41887,6 +41889,110 @@ static void vlog_find_watched_nets(vlog_node_t body)
    vlog_walk_watchers(body, &w);
 }
 
+static void vlog_href_watched_cb(vlog_node_t v, void *ctx)
+{
+   if (vlog_kind(v) == V_HIER_REF && vlog_has_ref(v)) {
+      vlog_node_t d = vlog_unwrap_port_decl(vlog_ref(v));
+      if (d != NULL && vlog_kind(d) == V_NET_DECL)
+         hset_insert(sv_watched_nets, d);
+   }
+}
+
+static void vlog_href_watch_event(vlog_node_t value, void *ctx)
+{
+   vlog_visit(value, vlog_href_watched_cb, NULL);
+}
+
+static void vlog_href_watch_conn(vlog_node_t value, vlog_node_t mod,
+                                 vlog_node_t port, void *ctx)
+{
+   if (port == NULL || vlog_kind(port) != V_PORT_DECL)
+      vlog_visit(value, vlog_href_watched_cb, NULL);   // Not known
+   else if (vlog_subkind(port) != V_PORT_OUTPUT
+            && vlog_mod_port_watched(mod, port, 0))
+      vlog_visit(value, vlog_href_watched_cb, NULL);
+}
+
+static void vlog_href_watchers_walk(tree_t b, hset_t *seen)
+{
+   tree_t hier = tree_decl(b, 0);
+   if (tree_kind(hier) == T_HIER && tree_subkind(hier) == T_VERILOG
+       && tree_has_ref(hier) && tree_kind(tree_ref(hier)) == T_VERILOG) {
+      vlog_node_t body = tree_vlog(tree_ref(hier));
+      if (!hset_contains(seen, body)) {
+         // The global flags of the arena of an instance body do not tell
+         // whether it has a hierarchical reference
+         hset_insert(seen, body);
+         const watch_walk_t w = {
+            .event = vlog_href_watch_event,
+            .conn  = vlog_href_watch_conn,
+         };
+         vlog_walk_watchers(body, &w);
+      }
+   }
+
+   const int nstmts = tree_stmts(b);
+   for (int i = 0; i < nstmts; i++) {
+      tree_t s = tree_stmt(b, i);
+      if (tree_kind(s) == T_BLOCK && tree_decls(s) > 0)
+         vlog_href_watchers_walk(s, seen);
+   }
+}
+
+static void vlog_find_href_watched_nets(void)
+{
+   // A net an event control of another instance reads through a
+   // hierarchical reference is watched (vlog_find_watched_nets) wherever
+   // that instance is lowered, so the event controls of the whole design
+   // are scanned the first time an instance needs to know.  Called with
+   // sv_driver_lock held
+
+   if (sv_href_top == NULL)
+      return;
+
+   tree_t top = sv_href_top;
+   sv_href_top = NULL;
+
+   if (sv_watched_nets == NULL)
+      sv_watched_nets = hset_new(64);
+
+   hset_t *seen = hset_new(64);
+   const int ntops = tree_stmts(top);
+   for (int i = 0; i < ntops; i++) {
+      tree_t s = tree_stmt(top, i);
+      if (tree_kind(s) == T_BLOCK && tree_decls(s) > 0)
+         vlog_href_watchers_walk(s, seen);
+   }
+   hset_free(seen);
+}
+
+void vlog_lower_set_design(mir_context_t *mc, tree_t top)
+{
+   // The design whose instances are lowered in MC from now on
+
+   SCOPED_LOCK(sv_driver_lock);
+
+   if (sv_driver_mc != mc) {
+      vlog_reset_driver_sets();
+      sv_driver_mc = mc;
+   }
+
+   sv_href_top = top;
+}
+
+static bool vlog_net_is_watched(vlog_node_t decl)
+{
+   // Called with sv_driver_lock held
+   vlog_find_href_watched_nets();
+   return sv_watched_nets != NULL && hset_contains(sv_watched_nets, decl);
+}
+
+static bool vlog_net_watched_lock(vlog_node_t decl)
+{
+   SCOPED_LOCK(sv_driver_lock);
+   return vlog_net_is_watched(decl);
+}
+
 static void vlog_note_watched_port(vlog_node_t port, vlog_node_t value,
                                    bool vhdl)
 {
@@ -41917,7 +42023,7 @@ static void vlog_note_watched_port(vlog_node_t port, vlog_node_t value,
       return;
    else if (actual != NULL && vlog_kind(actual) == V_VAR_DECL)
       return;   // The parent sees a change through the port
-   else if (actual == NULL || hset_contains(sv_watched_nets, actual))
+   else if (actual == NULL || vlog_net_is_watched(actual))
       hset_insert(sv_watched_nets, d);
 }
 
@@ -48174,7 +48280,7 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
                      && root_decl != NULL
                      && vlog_kind(root_decl) == V_NET_DECL
                      && vlog_var_starts_known(&g, vlog_ref(port))
-                     && hset_contains(sv_watched_nets, root_decl)
+                     && vlog_net_watched_lock(root_decl)
                      && !vlog_has_net_driver(body, vlog_ref(port), port))
                break;
 

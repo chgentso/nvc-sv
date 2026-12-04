@@ -744,6 +744,8 @@ void reheat_lower_at_elab(tree_t top, unit_registry_t *ur, mir_context_t *mc,
    };
 
    const int ntops = tree_stmts(top);
+   vlog_lower_set_design(mc, top);
+
    object_arena_t *saved_arena = detach_global_arena();
    make_scratch_arena();
 
@@ -1210,6 +1212,7 @@ void reheat(tree_t top, unit_registry_t *ur, mir_context_t *mc,
    };
 
    const int ntops = tree_stmts(top);
+   vlog_lower_set_design(mc, top);
 
    if (mir_persist_try_load(lib_work(), top, mc, cover)) {
       reheat_missing_ctx_t *mctx = xcalloc(sizeof(reheat_missing_ctx_t));
