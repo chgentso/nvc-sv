@@ -37899,6 +37899,44 @@ static mir_value_t vlog_emit_engine_owned_check(vlog_gen_t *g,
                         mir_const(g->mu, t_offset, 0));
 }
 
+static void vlog_lower_always_time0(vlog_gen_t *g, vlog_node_t v,
+                                    mir_value_t owned, gen_stack_t *gs)
+{
+   // An always @(...) block of vlog_always_time0_2state with the loop
+   // rotated: the body runs once when the process starts and then after
+   // each event, with the same wait as without --2state-time0.  A process
+   // whose block an engine owns (OWNED) only waits
+   vlog_node_t timing = vlog_stmt(v, 0);
+   mir_block_t body_bb = mir_add_block(g->mu);
+   mir_block_t wait_bb = mir_add_block(g->mu);
+
+   if (!mir_is_null(owned)) {
+      mir_block_t first_bb = mir_add_block(g->mu);
+      mir_build_cond(g->mu, mir_build_load(g->mu, owned), wait_bb, first_bb);
+      mir_set_cursor(g->mu, first_bb, MIR_APPEND);
+   }
+
+   // As after the wait of a static event control
+   if (g->static_ctrl == vlog_value(timing))
+      vlog_emit_checker_kernel_begin(g);
+   mir_build_jump(g->mu, body_bb);
+
+   mir_set_cursor(g->mu, body_bb, MIR_APPEND);
+   vlog_lower_stmts(g, timing, gs);
+   if (!mir_block_finished(g->mu, MIR_NULL_BLOCK))
+      mir_build_jump(g->mu, wait_bb);
+
+   // The wait resumes in a block of its own (an entry point of the
+   // process, which must not also be a branch target)
+   mir_set_cursor(g->mu, wait_bb, MIR_APPEND);
+   gen_stack_t *saved = g->wait_gs;
+   g->wait_gs = gs;
+   vlog_lower_timing_ctrl(g, vlog_value(timing));
+   g->wait_gs = saved;
+   if (!mir_block_finished(g->mu, MIR_NULL_BLOCK))
+      mir_build_jump(g->mu, body_bb);
+}
+
 static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
 {
    mir_block_t start_bb = mir_add_block(g->mu);
@@ -37920,6 +37958,11 @@ static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
    ident_t parent = mir_get_parent(g->mu);
    const uint32_t eng_proc_id = parent != NULL
       ? vlog_island_engine_proc_id(g->mir, parent, v, &eng_hops) : 0;
+
+   // --2state-time0: the block first runs at time zero and then waits
+   const bool time0 = g->two_state && vlog_two_state_time0()
+      && vlog_always_time0_2state(v);
+   mir_value_t time0_owned = MIR_NULL_VALUE;
 
    if (is_comb && nstmts == 1) {
       // simp_always wraps always_comb/always_latch in an unnamed V_SEQ_BLOCK
@@ -37990,6 +38033,12 @@ static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
          }
          mir_value_t is_owned =
             vlog_emit_engine_owned_check(g, eng_proc_id, eng_hops);
+         if (time0) {
+            time0_owned = mir_add_var(g->mu, mir_bool_type(g->mu),
+                                      MIR_NULL_STAMP,
+                                      ident_uniq("eng_owned"), 0);
+            mir_build_store(g->mu, time0_owned, is_owned);
+         }
          mir_block_t sched_bb = mir_add_block(g->mu);
          done_bb = mir_add_block(g->mu);
          mir_build_cond(g->mu, is_owned, done_bb, sched_bb);
@@ -38121,7 +38170,10 @@ static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
       mir_set_cursor(g->mu, exit_bb, MIR_APPEND);
       mir_build_return(g->mu, MIR_NULL_VALUE);
       mir_set_cursor(g->mu, run_bb, MIR_APPEND);
-      vlog_lower_stmts(g, v, &gs);
+      if (time0)
+         vlog_lower_always_time0(g, v, MIR_NULL_VALUE, &gs);
+      else
+         vlog_lower_stmts(g, v, &gs);
    }
    else if (g->sva_clk != NULL && !mir_is_null(g->sva_eng_owned)) {
       // Engine-owned C-cone directive: wait with zero kernel sensitivities
@@ -38137,6 +38189,8 @@ static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
       g->sva_eng_wake = eng_wake_bb;
       vlog_lower_stmts(g, v, &gs);
    }
+   else if (time0)
+      vlog_lower_always_time0(g, v, time0_owned, &gs);
    else
       vlog_lower_stmts(g, v, &gs);
 

@@ -1,7 +1,7 @@
 set -xe
 
-# --2state-time0 is accepted with --2state and is an error without it;
-# without the flag nothing changes
+# --2state-time0 in the kernel; without the flag nothing changes; the flag
+# without --2state is an error
 
 unset NVC_SV_ENGINE NVC_ISLAND_FAST NVC_RTL_ISLANDS NVC_2STATE NVC_2STATE_TIME0
 
@@ -11,6 +11,14 @@ run() {
          -e '^   Initial procedure' || true
 }
 
+run k --2state=all --2state-time0 -a $TESTDIR/regress/vlog_2state_t0.sv \
+    -e --rtl-islands=off vlog_2state_t0 -r > onk.txt
+printf '5 6 7 0 0\n5\n' | diff -u - onk.txt
+NVC_2STATE=all NVC_2STATE_TIME0=1 run ek -a \
+    $TESTDIR/regress/vlog_2state_t0.sv -e --rtl-islands=off vlog_2state_t0 \
+    -r > envk.txt
+diff -u onk.txt envk.txt
+
 for e in "k:--rtl-islands=off" "isl:--sv-engine=islands" "sv:--sv-engine=fast"
 do
   w=${e%%:*}
@@ -18,6 +26,12 @@ do
       -e ${e#*:} vlog_2state_t0 -r > off$w.txt
   printf '0 0 7 0 0\n5\n' | diff -u - off$w.txt
 done
+
+# Elaborated with the flag, run separately
+nvc --work=wsep --2state=all -a $TESTDIR/regress/vlog_2state_t0.sv \
+    -e --2state-time0 --rtl-islands=off vlog_2state_t0
+run sep -r vlog_2state_t0 > sep.txt
+diff -u onk.txt sep.txt
 
 # Four-state: an error
 nvc --work=w4 -a $TESTDIR/regress/vlog_2state_t0.sv
