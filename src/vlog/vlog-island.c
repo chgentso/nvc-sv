@@ -5671,8 +5671,10 @@ static vlog_island_t *build_island(analyze_ctx_t *ctx, uint32_t island_id)
       dst->is_external = sm->is_external;
       dst->eject_reason = sm->eject_reason;
       dst->nwords = (sm->width + 63u) / 64u;
+      // A variable several processes of the island write (different
+      // bits, or different clocks) is written only by them too
       dst->rtl_only = sig_write[gs] && !sm->ext_written && !sm->is_input_port
-         && !sm->is_inout && sm->driver_count <= 1;
+         && !sm->is_inout;
 
       if (sm->is_inout)
          dst->kind = ISIG_BOUNDARY_INOUT;
