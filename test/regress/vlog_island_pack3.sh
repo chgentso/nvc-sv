@@ -110,10 +110,12 @@ for spec in 0 1; do
     diff -u o$spec.$x p$spec.$x
   done
 done
-# Different works and runs: debug builds report different code sizes
+# Different works and runs: debug builds report different code sizes;
+# with --wave a note says the memories are not dumped
 grep -v '^\*\* Debug:' p0.txt > p0.cmp
 grep -v '^\*\* Debug:' p1.txt > p1.cmp
-grep -v '^\*\* Debug:' p0.w.txt > p0.w.cmp
+grep -v -e '^\*\* Debug:' -e 'Note: not dumped to the waveform' p0.w.txt \
+  > p0.w.cmp
 diff -u p0.cmp p1.cmp
 diff -u p0.cmp p0.w.cmp
 grep -q '^end q4=' p0.txt

@@ -165,7 +165,10 @@ unset NVC_RTL_ISLANDS
 export NVC_ISLAND_SPEC_START=0   # Short run: promote from the start
 
 nd() { sed '/^\$date/,/\$end/d' $1; }
-nodebug() { grep -v '^\*\* Debug' || true; }   # Debug builds: JIT footprint
+# Debug builds: JIT footprint; the memories are not in the waveform
+nodebug() {
+  grep -v -e '^\*\* Debug' -e 'Note: not dumped to the waveform' || true
+}
 
 nvc --work=w_off -a spec1.sv
 nvc --work=w_off --rtl-islands=off -e spec1 -r --wave=off.vcd --format=vcd \
