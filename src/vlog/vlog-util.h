@@ -113,4 +113,8 @@ unsigned vlog_stmt_unique_kind(vlog_node_t v);
 bool vlog_always_time0_2state(vlog_node_t v);
 bool vlog_two_state_time0(void);
 
+typedef vlog_node_t (*vlog_find_cell_fn_t)(ident_t cell, void *ctx);
+vlog_node_t vlog_config_inst_mod(vlog_node_t config, vlog_node_t list,
+                                 vlog_find_cell_fn_t find, void *ctx);
+
 #endif  // _VLOG_UTIL_H

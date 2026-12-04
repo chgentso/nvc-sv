@@ -87,6 +87,8 @@ static bool reheat_is_instantiable(object_t *obj)
    return t != NULL && tree_kind(t) == T_ENTITY;
 }
 
+static vlog_node_t reheat_config = NULL;   // Configuration of the design
+
 static bool reheat_is_config(tree_t top)
 {
    ident_t base = ident_runtil(tree_ident(top), '.');
@@ -100,15 +102,19 @@ static bool reheat_is_config(tree_t top)
 
    object_t *obj = lib_get_generic(lib, base, NULL);
    vlog_node_t v = obj != NULL ? vlog_from_object(obj) : NULL;
-   return v != NULL && vlog_kind(v) == V_CONFIG;
+   if (v == NULL || vlog_kind(v) != V_CONFIG)
+      return false;
+
+   reheat_config = v;
+   return true;
 }
 
-static vlog_node_t reheat_find_mod(vlog_node_t list, void *arg)
+static vlog_node_t reheat_find_cell(ident_t cell, void *arg)
 {
    lib_t lib = arg;
 
    LOCAL_TEXT_BUF tb = tb_new();
-   tb_istr(tb, vlog_ident(list));
+   tb_istr(tb, cell);
    tb_upcase(tb);
 
    ident_t unit = ident_new(tb_get(tb));
@@ -124,6 +130,19 @@ static vlog_node_t reheat_find_mod(vlog_node_t list, void *arg)
 
    vlog_node_t mod = obj != NULL ? vlog_from_object(obj) : NULL;
    return (mod != NULL && vlog_kind(mod) == V_MODULE) ? mod : NULL;
+}
+
+static vlog_node_t reheat_find_mod(vlog_node_t list, void *arg)
+{
+   return reheat_find_cell(vlog_ident(list), arg);
+}
+
+static vlog_node_t reheat_config_find_mod(vlog_node_t list, void *arg)
+{
+   // As elab_island_find_mod for a design elaborated through a
+   // configuration
+   assert(reheat_config != NULL);
+   return vlog_config_inst_mod(reheat_config, list, reheat_find_cell, arg);
 }
 
 static bool reheat_is_vhdl_shim(tree_t b)
@@ -156,8 +175,12 @@ static lib_t reheat_body_lib(vlog_node_t body)
 
 static void reheat_set_find_mod(bool has_config, lib_t lib)
 {
-   if (!has_config)
-      vlog_island_set_find_mod(lib != NULL ? reheat_find_mod : NULL, lib);
+   if (lib == NULL)
+      vlog_island_set_find_mod(NULL, NULL);
+   else if (has_config)
+      vlog_island_set_find_mod(reheat_config_find_mod, lib);
+   else
+      vlog_island_set_find_mod(reheat_find_mod, lib);
 }
 
 static void reheat_lower_vlog_instance(const reheat_ctx_t *ctx,
@@ -676,7 +699,7 @@ bool reheat_sv_auto(tree_t top, bool keep)
 
    bool any;
    if (reheat_is_config(top))
-      any = svsim_auto_decide(top, NULL, NULL, keep);
+      any = svsim_auto_decide(top, reheat_config_find_mod, lib_work(), keep);
    else
       any = svsim_auto_decide(top, reheat_find_mod, lib_work(), keep);
 

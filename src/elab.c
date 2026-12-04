@@ -3650,6 +3650,7 @@ static vlog_node_t elab_early_port_body(vlog_node_t port, void *arg)
 }
 
 static vlog_node_t elab_gen_find_mod(vlog_node_t list, void *arg);
+static vlog_node_t elab_island_find_mod(vlog_node_t list, void *arg);
 
 // Time unit and precision of the Verilog module whose instances are
 // being elaborated: the unit of the delays of UDP instances
@@ -3801,7 +3802,7 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
       vlog_trans(ei->body, ei->block);
       elab_infer_interconnects(ei->body, ctx);
 
-      vlog_island_set_find_mod(elab_gen_find_mod, (void *)ctx);
+      vlog_island_set_find_mod(elab_island_find_mod, (void *)ctx);
 
       // --sv-engine=auto decides from the analysis svsim makes, done here
       // once for each body rather than again when the design is elaborated
@@ -6158,7 +6159,7 @@ static void elab_verilog_gen_block(vlog_node_t tmpl, vlog_node_t genvar,
 
       vlog_cover_block(body, ctx->cover, new_ctx.cscope);
 
-      vlog_island_set_find_mod(elab_gen_find_mod, (void *)&new_ctx);
+      vlog_island_set_find_mod(elab_island_find_mod, (void *)&new_ctx);
       vlog_lower_instance(ctx->mir, body, ctx->cloned, block, ctx->cover,
                           new_ctx.cscope);
       vlog_island_set_find_mod(NULL, NULL);
@@ -6232,6 +6233,26 @@ static vlog_node_t elab_gen_find_mod(vlog_node_t list, void *arg)
    ident_t qual;
    object_t *obj = elab_find_instance_unit(list, ctx, &qual);
    return obj != NULL ? vlog_from_object(obj) : NULL;
+}
+
+static vlog_node_t elab_find_cell(ident_t cell, void *arg)
+{
+   ident_t qual;
+   object_t *obj = elab_find_unit_by_name(cell, arg, &qual);
+   vlog_node_t mod = obj != NULL ? vlog_from_object(obj) : NULL;
+   return mod != NULL && vlog_kind(mod) == V_MODULE ? mod : NULL;
+}
+
+static vlog_node_t elab_island_find_mod(vlog_node_t list, void *arg)
+{
+   // The island analysis of a body needs the ports of the modules it
+   // instantiates, also those a configuration binds (as reheat_find_mod
+   // when the design is read from the library)
+   const elab_ctx_t *ctx = arg;
+   if (ctx->config == NULL)
+      return elab_gen_find_mod(list, arg);
+
+   return vlog_config_inst_mod(ctx->config, list, elab_find_cell, arg);
 }
 
 static bool elab_gen_share_loop(vlog_node_t v, const elab_ctx_t *ctx)

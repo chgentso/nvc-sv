@@ -3316,3 +3316,52 @@ bool vlog_two_state_time0(void)
    return opt_get_int(OPT_TWO_STATE_TIME0)
       && opt_get_int(OPT_TWO_STATE) != TWO_STATE_OFF;
 }
+
+static ident_t vlog_config_cell(ident_t name)
+{
+   // A cell name without the library, which the elaboration ignores
+   const char *str = istr(name), *dot = strchr(str, '.');
+   return dot != NULL ? ident_new(dot + 1) : name;
+}
+
+vlog_node_t vlog_config_inst_mod(vlog_node_t config, vlog_node_t list,
+                                 vlog_find_cell_fn_t find, void *ctx)
+{
+   // The module configuration CONFIG binds every instance of LIST to,
+   // whichever instance of the enclosing module it is in (33.4), or NULL
+   // when an instance clause, which depends on the path, may bind one of
+   // them to another module.  A module body is analysed once for all its
+   // instances so this does not depend on the path either
+
+   ident_t cell = vlog_ident(list), target = cell;
+
+   const int nrules = vlog_stmts(config);
+   for (int i = 0; i < nrules; i++) {
+      vlog_node_t r = vlog_stmt(config, i);
+      if (vlog_subkind(r) == V_CONFIG_CELL && vlog_has_ident2(r)
+          && vlog_config_cell(vlog_ident(r)) == cell)
+         target = vlog_config_cell(vlog_ident2(r));
+   }
+
+   vlog_node_t mod = (*find)(target, ctx);
+   if (mod == NULL)
+      return NULL;
+
+   const int ninsts = vlog_stmts(list);
+   for (int i = 0; i < nrules; i++) {
+      vlog_node_t r = vlog_stmt(config, i);
+      if (vlog_subkind(r) != V_CONFIG_INSTANCE || !vlog_has_ident2(r))
+         continue;
+
+      const char *path = istr(vlog_ident(r)), *dot = strrchr(path, '.');
+      ident_t last = dot != NULL ? ident_new(dot + 1) : vlog_ident(r);
+
+      for (int j = 0; j < ninsts; j++) {
+         if (vlog_ident(vlog_stmt(list, j)) == last
+             && (*find)(vlog_config_cell(vlog_ident2(r)), ctx) != mod)
+            return NULL;
+      }
+   }
+
+   return mod;
+}
