@@ -1,6 +1,4 @@
-off: r1=xx r2=xx r3=xx r4=ff
-off: r1=xx r2=ff r3=xx r4=ff
-islands: r1=00 r2=00 r3=00 r4=ff
-islands: r1=ff r2=ff r3=ff r4=ff
-all: r1=00 r2=00 r3=ff r4=ff
-all: r1=ff r2=ff r3=ff r4=ff
+off: r1=xx r2=ff r3=xx r4=ff r5=xx r6=xx r7=xx
+off: r1=xx r2=ff r3=xx r4=ff r5=xx r6=ff r7=xx
+2s: r1=ff r2=ff r3=ff r4=ff r5=00 r6=00 r7=ff
+2s: r1=ff r2=ff r3=ff r4=ff r5=ff r6=ff r7=ff

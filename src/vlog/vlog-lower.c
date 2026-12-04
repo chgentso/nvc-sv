@@ -620,6 +620,7 @@ static hset_t *sv_forced_decls = NULL;
 static hset_t *sv_scanned_driver_bodies = NULL;
 static hset_t *sv_checked_input_mods = NULL;
 static hset_t *sv_driven_input_ports = NULL;
+static hset_t *sv_watched_nets = NULL;   // A time-zero event can be seen
 static mir_context_t *sv_driver_mc = NULL;
 static void vlog_reset_driver_sets(void);
 static hash_t *sv_fork_caps = NULL;     // Forked statement to captured decls
@@ -40248,6 +40249,10 @@ static void vlog_reset_driver_sets(void)
       hset_free(sv_driven_input_ports);
       sv_driven_input_ports = NULL;
    }
+   if (sv_watched_nets != NULL) {
+      hset_free(sv_watched_nets);
+      sv_watched_nets = NULL;
+   }
    sv_driver_mc = NULL;
 }
 
@@ -41601,6 +41606,262 @@ static void vlog_find_assigned_cb(vlog_node_t v, void *ctx)
    }
 }
 
+typedef struct {
+   void (*event)(vlog_node_t value, void *ctx);
+   void (*conn)(vlog_node_t value, vlog_node_t mod, vlog_node_t port,
+                void *ctx);
+   void *ctx;
+} watch_walk_t;
+
+static void vlog_watch_event_cb(vlog_node_t v, void *ctx)
+{
+   const watch_walk_t *w = ctx;
+   if (vlog_has_value(v))
+      (*w->event)(vlog_value(v), w->ctx);
+}
+
+static void vlog_walk_watchers_stmts(vlog_node_t scope,
+                                     const watch_walk_t *w);
+
+static void vlog_walk_watchers_stmt(vlog_node_t s, const watch_walk_t *w)
+{
+   switch (vlog_kind(s)) {
+   case V_ALWAYS:
+      switch (vlog_subkind(s)) {
+      case V_ALWAYS_COMB:
+      case V_ALWAYS_LATCH:
+      case V_ALWAYS_COMB_DONE:
+      case V_ALWAYS_LATCH_DONE:
+         return;   // Runs when the simulation starts anyway
+      default:
+         break;
+      }
+      break;
+   case V_INST_LIST:
+      {
+         vlog_node_t mod = vlog_island_inst_mod(s);
+         if (mod != NULL && vlog_kind(mod) != V_MODULE)
+            mod = NULL;
+
+         const int nports = mod != NULL ? vlog_ports(mod) : 0;
+         const int ndecls = mod != NULL ? vlog_decls(mod) : 0;
+         const bool has_iface = vlog_has_iface_port(mod);
+
+         const int ninsts = vlog_stmts(s);
+         for (int i = 0; i < ninsts; i++) {
+            vlog_node_t inst = vlog_stmt(s, i);
+            if (vlog_kind(inst) != V_MOD_INST)
+               continue;
+
+            bool named = false;
+            int pos = 0;
+            const int nconns = vlog_params(inst);
+            for (int j = 0; j < nconns; j++) {
+               vlog_node_t conn = vlog_param(inst, j);
+               if (vlog_kind(conn) != V_PORT_CONN)
+                  continue;
+
+               int matched_idx = -1;
+               vlog_node_t port = mod == NULL ? NULL
+                  : vlog_resolve_inst_conn_port(mod, nports, ndecls,
+                                                has_iface, conn, &pos,
+                                                &named, &matched_idx);
+               if (vlog_has_value(conn))
+                  (*w->conn)(vlog_value(conn), mod, port, w->ctx);
+            }
+         }
+      }
+      return;
+   case V_FOR_GENERATE:
+   case V_GEN_BLOCK:
+      vlog_walk_watchers_stmts(s, w);
+      return;
+   case V_IF_GENERATE:
+      {
+         const int nconds = vlog_conds(s);
+         for (int i = 0; i < nconds; i++)
+            vlog_walk_watchers_stmts(vlog_cond(s, i), w);
+      }
+      return;
+   default:
+      break;
+   }
+
+   vlog_visit_only(s, vlog_watch_event_cb, (void *)w, V_EVENT);
+}
+
+static void vlog_walk_watchers_stmts(vlog_node_t scope, const watch_walk_t *w)
+{
+   const int nstmts = vlog_stmts(scope);
+   for (int i = 0; i < nstmts; i++)
+      vlog_walk_watchers_stmt(vlog_stmt(scope, i), w);
+}
+
+static void vlog_walk_watchers(vlog_node_t scope, const watch_walk_t *w)
+{
+   // The event controls of SCOPE something may wait for an event when the
+   // simulation starts with, other than the implicit one of an always_comb
+   // block which runs then anyway, and the connections of its instances
+
+   const int ndecls = vlog_decls(scope);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(scope, i);
+      if (vlog_kind(d) == V_TASK_DECL || vlog_kind(d) == V_FUNC_DECL)
+         vlog_visit_only(d, vlog_watch_event_cb, (void *)w, V_EVENT);
+   }
+
+   vlog_walk_watchers_stmts(scope, w);
+}
+
+typedef struct {
+   vlog_node_t decl;
+   vlog_node_t port;
+   int         depth;
+   bool        found;
+} port_watch_t;
+
+static bool vlog_mod_port_watched(vlog_node_t mod, vlog_node_t port,
+                                  int depth);
+
+static void vlog_port_watch_ref_cb(vlog_node_t v, void *ctx)
+{
+   port_watch_t *pw = ctx;
+   if (vlog_kind(v) == V_REF && vlog_has_ref(v)
+       && (vlog_ref(v) == pw->decl || vlog_ref(v) == pw->port))
+      pw->found = true;
+}
+
+static void vlog_port_watch_event(vlog_node_t value, void *ctx)
+{
+   port_watch_t *pw = ctx;
+   if (!pw->found)
+      vlog_visit(value, vlog_port_watch_ref_cb, pw);
+}
+
+static void vlog_port_watch_conn(vlog_node_t value, vlog_node_t mod,
+                                 vlog_node_t port, void *ctx)
+{
+   port_watch_t *pw = ctx;
+   if (pw->found)
+      return;
+
+   port_watch_t sub = { .decl = pw->decl, .port = pw->port };
+   vlog_visit(value, vlog_port_watch_ref_cb, &sub);
+   if (!sub.found)
+      return;
+   else if (port == NULL || vlog_kind(port) != V_PORT_DECL)
+      pw->found = true;   // Not known
+   else if (vlog_subkind(port) != V_PORT_OUTPUT)
+      pw->found = vlog_mod_port_watched(mod, port, pw->depth + 1);
+}
+
+static bool vlog_mod_port_watched(vlog_node_t mod, vlog_node_t port,
+                                  int depth)
+{
+   // Something in module MOD or below may wait for an event of input
+   // PORT when the simulation starts
+
+   static hash_t *cache = NULL;   // Under sv_driver_lock
+
+   if (depth > 16)
+      return true;
+   else if (cache == NULL)
+      cache = hash_new(64);
+
+   void *cached = hash_get(cache, port);
+   if (cached != NULL)
+      return cached == (void *)2;
+
+   hash_put(cache, port, (void *)1);   // Recursive instances
+
+   port_watch_t pw = {
+      .decl  = vlog_has_ref(port) ? vlog_ref(port) : port,
+      .port  = port,
+      .depth = depth,
+   };
+   const watch_walk_t w = {
+      .event = vlog_port_watch_event,
+      .conn  = vlog_port_watch_conn,
+      .ctx   = &pw,
+   };
+   vlog_walk_watchers(mod, &w);
+
+   hash_put(cache, port, (void *)(uintptr_t)(pw.found ? 2 : 1));
+   return pw.found;
+}
+
+static void vlog_watched_ref_cb(vlog_node_t v, void *ctx)
+{
+   if (vlog_kind(v) == V_REF && vlog_has_ref(v)) {
+      vlog_node_t d = vlog_unwrap_port_decl(vlog_ref(v));
+      if (d != NULL && vlog_kind(d) == V_NET_DECL)
+         hset_insert(sv_watched_nets, d);
+   }
+}
+
+static void vlog_body_watch_event(vlog_node_t value, void *ctx)
+{
+   vlog_visit(value, vlog_watched_ref_cb, NULL);
+}
+
+static void vlog_body_watch_conn(vlog_node_t value, vlog_node_t mod,
+                                 vlog_node_t port, void *ctx)
+{
+   if (port == NULL || vlog_kind(port) != V_PORT_DECL)
+      vlog_visit(value, vlog_watched_ref_cb, NULL);   // Not known
+   else if (vlog_subkind(port) != V_PORT_OUTPUT
+            && vlog_mod_port_watched(mod, port, 0))
+      vlog_visit(value, vlog_watched_ref_cb, NULL);
+}
+
+static void vlog_find_watched_nets(vlog_node_t body)
+{
+   // Nets of the body whose event when the simulation starts something
+   // may wait for: one an event control of the body reads, or an input
+   // port of an instance whose module or one below it does.  The net of a
+   // port is added when the parent finds the actual (vlog_note_watched_port)
+
+   const watch_walk_t w = {
+      .event = vlog_body_watch_event,
+      .conn  = vlog_body_watch_conn,
+   };
+   vlog_walk_watchers(body, &w);
+}
+
+static void vlog_note_watched_port(vlog_node_t port, vlog_node_t value,
+                                   bool vhdl)
+{
+   // Something may wait for the net of the port when it may wait for the
+   // actual, which the parent found before its instances are lowered
+
+   vlog_node_t d = vlog_ref(port);
+   if (vlog_kind(d) != V_NET_DECL)
+      return;
+
+   vlog_node_t root = value;
+   while (vlog_kind(root) == V_BIT_SELECT || vlog_kind(root) == V_PART_SELECT
+          || vlog_kind(root) == V_MEMBER_REF)
+      root = vlog_value(root);
+
+   vlog_node_t actual = NULL;
+   if (vlog_kind(root) == V_REF && vlog_has_ref(root))
+      actual = vlog_unwrap_port_decl(vlog_ref(root));
+
+   SCOPED_LOCK(sv_driver_lock);
+
+   if (sv_watched_nets == NULL)
+      sv_watched_nets = hset_new(64);
+
+   if (vhdl)
+      hset_insert(sv_watched_nets, d);
+   else if (vlog_kind(root) == V_NUMBER)
+      return;
+   else if (actual != NULL && vlog_kind(actual) == V_VAR_DECL)
+      return;   // The parent sees a change through the port
+   else if (actual == NULL || hset_contains(sv_watched_nets, actual))
+      hset_insert(sv_watched_nets, d);
+}
+
 static void vlog_find_multi_driver_nets(mir_context_t *mc, vlog_node_t body)
 {
    // Nets of the body with more than one driver
@@ -41624,6 +41885,8 @@ static void vlog_find_multi_driver_nets(mir_context_t *mc, vlog_node_t body)
       sv_checked_input_mods = hset_new(64);
    if (sv_driven_input_ports == NULL)
       sv_driven_input_ports = hset_new(64);
+   if (sv_watched_nets == NULL)
+      sv_watched_nets = hset_new(64);
 
    // vlog_lower_block runs with find_mod == NULL: skip re-scanning a body
    // already analysed in vlog_lower_instance with module directions bound
@@ -41655,6 +41918,8 @@ static void vlog_find_multi_driver_nets(mir_context_t *mc, vlog_node_t body)
 
    // Nets driven by a continuous assignment or a gate of the body
    vlog_visit(body, vlog_find_assigned_cb, NULL);
+
+   vlog_find_watched_nets(body);
 }
 
 void vlog_find_multi_driver_nets_body(mir_context_t *mc, vlog_node_t body)
@@ -47414,6 +47679,17 @@ static bool vlog_port_sees_init(vlog_node_t body, vlog_node_t port,
    return init != 0 ? pe.pos : pe.neg;
 }
 
+static bool vlog_var_starts_known(vlog_gen_t *g, vlog_node_t var)
+{
+   // The variable has an initialiser, is two-state, or starts at zero
+   // with --2state=islands as only RTL processes write it
+   if (vlog_has_value(var) || vlog_island_rtl_only_var(var))
+      return true;
+
+   const type_info_t *ti = vlog_type_info(g, vlog_type(var));
+   return mir_get_class(g->mu, ti->type) == MIR_TYPE_VEC2;
+}
+
 static void vlog_lower_nettype_port(vlog_gen_t *g, vlog_node_t v, bool vhdl)
 {
    // A port of a user-defined net type merges the nets it connects into
@@ -47526,7 +47802,32 @@ static void vlog_lower_memory_port_conn(vlog_gen_t *g, vlog_node_t v,
    mir_build_process_init(g->mu, closure, locus);
 }
 
+static void vlog_lower_port_var(vlog_gen_t *g, vlog_node_t body,
+                                vlog_node_t port, tree_t wrap)
+{
+   // A variable port not collapsed into its actual, lowered with the
+   // block: with --2state=islands one only RTL processes write starts at
+   // zero without an event, as when lowered with the instance (rtl_only),
+   // but one a continuous assignment drives gets its value from the
+   // driver
+   vlog_node_t d = vlog_ref(port);
+   assert(g->rtl_only == NULL);
+
+   if (vlog_island_rtl_only_var(d) && !vlog_has_net_driver(body, d, port)) {
+      g->rtl_only = hset_new(1);
+      hset_insert(g->rtl_only, d);
+   }
+
+   vlog_lower_var_decl(g, d, wrap, SIG_F_INIT_EVENT);
+
+   if (g->rtl_only != NULL) {
+      hset_free(g->rtl_only);
+      g->rtl_only = NULL;
+   }
+}
+
 static mir_value_t vlog_lower_port_fallback(vlog_gen_t *g, tree_t t,
+                                            vlog_node_t body,
                                             vlog_node_t v, vlog_node_t port,
                                             tree_t wrap, mir_value_t resfn,
                                             bool inout_deferred, ident_t qual,
@@ -47541,7 +47842,7 @@ static mir_value_t vlog_lower_port_fallback(vlog_gen_t *g, tree_t t,
                             ? NET_F_EFFECTIVE | NET_F_INOUT : 0);
       break;
    case V_VAR_DECL:
-      vlog_lower_var_decl(g, d, wrap, SIG_F_INIT_EVENT);
+      vlog_lower_port_var(g, body, port, wrap);
       break;
    default:
       should_not_reach_here();
@@ -47682,6 +47983,8 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
 
       vlog_node_t value = vlog_value(v);
       bool inout_deferred = false;
+
+      vlog_note_watched_port(port, value, vhdl_nports > 0);
       switch (vlog_kind(value)) {
       case V_CONCAT:
          if (vlog_subkind(port) != V_PORT_INOUT || vhdl_nports > 0)
@@ -47791,17 +48094,30 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
                 && hset_contains(sv_forced_decls, root_decl))
                break;
 
-            // A variable which starts with a known value gives the net of
-            // an input port an event in the first time step
+            // A port connection is a continuous assignment (IEEE 1800-2017
+            // 23.3.3): a variable which starts with a known value gives the
+            // net on the other side an event in the first time step, which
+            // the variable itself does not have, so the two cannot be the
+            // same signal when something can wait for that event.  The
+            // net of an input port is seen by the event controls of the
+            // body, the net an output port drives by those of the parent
+            // and of the instances below it (sv_watched_nets).  A variable
+            // a continuous assignment drives gives the net its event
+            // through the driver
             if (vlog_subkind(port) == V_PORT_INPUT
                 && root_decl != NULL
-                && vlog_kind(root_decl) == V_VAR_DECL) {
-               const bool two_state = mir_get_class(mu, vlog_type_info(
-                  &g, vlog_type(root_decl))->type) == MIR_TYPE_VEC2;
-               if ((vlog_has_value(root_decl) || two_state)
-                   && vlog_port_sees_init(body, port, root_decl))
-                  break;
-            }
+                && vlog_kind(root_decl) == V_VAR_DECL
+                && vlog_var_starts_known(&g, root_decl)
+                && vlog_port_sees_init(body, port, root_decl))
+               break;
+            else if (vlog_subkind(port) == V_PORT_OUTPUT
+                     && vlog_kind(vlog_ref(port)) == V_VAR_DECL
+                     && root_decl != NULL
+                     && vlog_kind(root_decl) == V_NET_DECL
+                     && vlog_var_starts_known(&g, vlog_ref(port))
+                     && hset_contains(sv_watched_nets, root_decl)
+                     && !vlog_has_net_driver(body, vlog_ref(port), port))
+               break;
 
             // Unknown bits of a four-state actual become zero in a
             // two-state port so the nets cannot be shared
@@ -47868,7 +48184,8 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
 
                mir_set_cursor(mu, oob_bb, MIR_APPEND);
                mir_value_t fb_nets = vlog_lower_port_fallback(
-                  &g, t, v, port, hash_get(map, vlog_ref(port)), resfn, false,
+                  &g, t, body, v, port, hash_get(map, vlog_ref(port)), resfn,
+                  false,
                   qual, parent, context, vlog_subkind(port) != V_PORT_INOUT);
                fb_nets = mir_build_cast(mu, port_var_type, fb_nets);
                mir_build_store(mu, port_var, fb_nets);
@@ -47884,7 +48201,8 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
       }
 
       mir_value_t nets = vlog_lower_port_fallback(
-         &g, t, v, port, hash_get(map, vlog_ref(port)), resfn, inout_deferred,
+         &g, t, body, v, port, hash_get(map, vlog_ref(port)), resfn,
+         inout_deferred,
          qual, parent, context, true);
       mir_put_object(mu, port, nets);
    }
@@ -47909,7 +48227,7 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
             vlog_lower_net_signal(&g, d, hash_get(map, d), resfn, 0);
             break;
          case V_VAR_DECL:
-            vlog_lower_var_decl(&g, d, hash_get(map, d), SIG_F_INIT_EVENT);
+            vlog_lower_port_var(&g, body, port, hash_get(map, d));
             break;
          default:
             should_not_reach_here();
