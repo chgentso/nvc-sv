@@ -1,7 +1,7 @@
 // --2state=islands: a continuous assignment that the RTL islands leave to the
 // kernel (its output is read by a monitor) is two-state like the cone svsim
-// builds for it (vlog_2state_isl2.sh): x and z inputs read as 0 and the
-// variables it writes start at 0 without an event
+// builds for it (vlog_2state_isl2.sh): x and z inputs read as 0, and the
+// variables it writes have an event at time zero like nets
 
 module v2j_dut (input logic clk, input logic [7:0] i0, output logic [7:0] o0);
   typedef struct packed { logic [3:0] f0; logic [3:0] f1; } st_t;

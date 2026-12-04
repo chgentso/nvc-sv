@@ -7791,10 +7791,24 @@ hset_t *vlog_island_rtl_only_decls(vlog_node_t body, bool is_mixed)
             note_two_state_proc(vlog_ident(body), &(isl->procs[j]));
       }
 
+      // A variable a continuous assignment drives takes its value from
+      // the driver, which has an event when the simulation starts like
+      // that of a net: only the start value of a variable has none
+      bool *assigned LOCAL = xcalloc_array(isl->nsigs, sizeof(bool));
+      for (uint32_t j = 0; j < isl->nprocs; j++) {
+         const island_proc_t *ip = &(isl->procs[j]);
+         if (ip->kind == IPROC_ASSIGN) {
+            for (uint32_t k = 0; k < ip->nwrites; k++) {
+               if (ip->writes[k] < isl->nsigs)
+                  assigned[ip->writes[k]] = true;
+            }
+         }
+      }
+
       for (uint32_t j = 0; j < isl->nsigs; j++) {
          const island_sig_t *s = &(isl->sigs[j]);
-         if (s->rtl_only && s->gen_path == NULL && s->decl != NULL
-             && vlog_kind(s->decl) == V_VAR_DECL) {
+         if (s->rtl_only && !assigned[j] && s->gen_path == NULL
+             && s->decl != NULL && vlog_kind(s->decl) == V_VAR_DECL) {
             hset_insert(set, s->decl);
 
             SCOPED_LOCK(kernel_lock);
