@@ -87,6 +87,17 @@ def bit_monitors(files):
     return sorted(out)
 
 
+def port_glitch(doc_ir):
+    """The `always @*` processes that a glitch across a port may or may
+    not wake (svir.port_glitch_readers), from the IR of a case."""
+    from . import ir, svir
+    try:
+        case = ir.from_json(doc_ir)
+    except (ir.IRError, KeyError, TypeError, ValueError):
+        return []
+    return svir.port_glitch_readers(case)
+
+
 def load_case(path):
     path = os.path.abspath(path)
     doc = {}
@@ -112,6 +123,8 @@ def load_case(path):
     if lang == "sv" and "bit_monitors" not in run:
         run = dict(run, bit_monitors=bit_monitors(
             [os.path.join(path, n) for n in names]))
+    if lang == "sv" and "port_glitch" not in run and doc.get("ir"):
+        run = dict(run, port_glitch=port_glitch(doc["ir"]))
     return Case(dir=path, name=os.path.basename(path),
                 lang=lang, std=str(run.get("std", "2008")),
                 top=run.get("top", "tb"),

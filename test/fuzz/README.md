@@ -268,6 +268,19 @@ SV cases:
   run only after a glitch); the VCD form is
   `l1-vcd/.../glitch-within-time` (rule `B-sv-order-within-time`; process
   order in the active region is open, LRM 4.6/4.7).
+- L1, class B `port-glitch-within-time` (rule `B-sv-port-glitch`): a
+  variable written two or more times by blocking assignments in one
+  execution of a combinational process can change and change back without
+  the process suspending; a port is a continuous assignment (LRM 23.3.3,
+  4.9.1) that may see only the final value (no event on the sink) or, with
+  interleaving (LRM 4.7), the transient one.  An `always @*` that reads the
+  sink in another module (it does not run at time 0) is then woken in one
+  legal execution only, and its first run leaves state.  The case must have
+  such a reader (`port_glitch` in the run block, computed from the IR by
+  `svir.port_glitch_readers` when the case is loaded) and the run under
+  test may differ only by x where the reference has a value, in every
+  sampler, final, monitor and waveform value, with the same reports (fuzz
+  S1 seed 343; test/regress/vlog_port_glitch1).
 - L2 against Icarus: `FZ` lines only (`x-sv-fz-lines-only`); sampler and
   final values one by one; monitors as per-signal series of the last value
   per time with equal neighbours merged, starting from the value at the

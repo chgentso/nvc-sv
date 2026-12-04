@@ -23,7 +23,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from hdlfuzz import caseio, compare, run, vcd
+from hdlfuzz import caseio, compare, run, svir, vcd
 from hdlfuzz.run import RunResult
 
 REF = """\
@@ -723,6 +723,106 @@ class TestSvaMultisetCompare(unittest.TestCase):
         d = compare.svsim_engine_difference(r)
         self.assertIsNotNone(d)
         self.assertEqual(d.what, "svsim-not-used")
+
+
+def _glitch_design(writes=3, star=True, across=True):
+    """m2: `always @*` writing s3 `writes` times (blocking); m3: a reader
+    of its input i0 (`always @*` if star, else always_comb).  across=False
+    puts the reader in m2 itself, reading s3 directly."""
+    v4, v2 = svir.vec(4), svir.vec(2)
+    asg = [svir.SAsg(svir.SRef(v4, "s3"), svir.SConst(v4, "0000")),
+           svir.SAsg(svir.SRef(v4, "s3"), svir.SRef(v2, "i2")),
+           svir.SAsg(svir.SRef(v4, "s3"), svir.SRef(v4, "r3"))][-writes:]
+    rd = svir.SComb("p0", star, [], [svir.SAsg(
+        svir.SRef(v4, "s0"), svir.SConst(v4, "0000"), nba=True),
+        svir.SIf(svir.SRef(v4, "i0" if across else "s3"), [], None)])
+    m3 = svir.SModule("m3", [svir.SPort("i0", "in", v4),
+                             svir.SPort("o", "out", v4)], [], [], [], [rd])
+    items = [svir.SComb("p1", True, [], asg)]
+    if across:
+        items.append(svir.SInst("u0", "m3", [svir.SPMap("i0", "s3"),
+                                             svir.SPMap("o", "o")]))
+    else:
+        items.append(rd)
+    m2 = svir.SModule("m2", [svir.SPort("i2", "in", v2),
+                             svir.SPort("o", "out", v4)], [], [], [], items)
+    return svir.SvCase(1, 343, "S1", "", [], False,
+                       svir.SDesign("m2", [m3, m2]), None)
+
+
+class TestPortGlitch(unittest.TestCase):
+    """LRM 23.3.3 / 4.9.1: a port is a continuous assignment; a variable
+    that changes and changes back inside one execution of a process may or
+    may not pass the transient value to the other side (LRM 4.7).  An
+    `always @*` that reads the sink is woken in one legal execution only
+    and its first run leaves state (fuzz S1 seed 343)."""
+
+    def test_readers(self):
+        self.assertEqual(svir.port_glitch_readers(_glitch_design()),
+                         ["m3.p0"])
+        # one write: no transient value
+        self.assertEqual(svir.port_glitch_readers(_glitch_design(1)), [])
+        # always_comb ran at time 0: a wake recomputes the same values
+        self.assertEqual(svir.port_glitch_readers(
+            _glitch_design(star=False)), [])
+        # no port in between: the event on s3 must wake the reader
+        self.assertEqual(svir.port_glitch_readers(
+            _glitch_design(across=False)), [])
+
+    TXT = "FZ M 2 m3.s0 0000\nFZ S 0 o=0000\nFZ F o 0000\nFZ END\n"
+
+    def _cmp(self, ref, res, readers=("m3.p0",)):
+        return compare.compare_case(
+            {"ref": rr("ref", ref), "default": rr("default", res)},
+            meta={"lang": "sv", "port_glitch": list(readers)})
+
+    def test_reader_not_woken_is_class_b(self):
+        res = "FZ S 0 o=xxxx\nFZ F o xxxx\nFZ END\n"
+        v = self._cmp(self.TXT, res)
+        sigs = v.signatures(True)
+        self.assertTrue(sigs)
+        self.assertTrue(all(s.endswith("/port-glitch-within-time")
+                            for s in sigs), sigs)
+        self.assertIn(compare.RULE_PORT_GLITCH, v.diffs[0].rules)
+        # the same without the structural fact is class A
+        v = self._cmp(self.TXT, res, ())
+        self.assertTrue([s for s in v.signatures(True)
+                         if "within-time" not in s])
+
+    def test_other_value_is_class_a(self):
+        """A 0/1 value where the reference has another one, or a value
+        where the reference has x, is not explained by a reader that has
+        not run."""
+        for res in ("FZ M 2 m3.s0 0000\nFZ S 0 o=0001\nFZ F o 0000\n"
+                    "FZ END\n",
+                    "FZ M 2 m3.s0 0000\nFZ S 0 o=0000\nFZ F o 0000\n",
+                    "FZ M 2 m3.s0 0000\nFZ M 4 m3.s0 0001\n"
+                    "FZ S 0 o=0000\nFZ F o 0000\nFZ END\n"):
+            v = self._cmp(self.TXT, res)
+            self.assertTrue([s for s in v.signatures(True)
+                             if "within-time" not in s], res)
+        v = self._cmp(self.TXT.replace("o=0000", "o=xxxx"), self.TXT)
+        self.assertTrue([s for s in v.signatures(True)
+                         if "within-time" not in s])
+
+    def test_x_covered(self):
+        self.assertTrue(compare._x_covered("x1x0", "0100"))
+        self.assertTrue(compare._x_covered(None, None))
+        self.assertTrue(compare._x_covered("xx", None))
+        self.assertFalse(compare._x_covered("01", None))
+        self.assertFalse(compare._x_covered("0x", "1x"))
+        self.assertFalse(compare._x_covered("0", "00"))
+
+    def test_fact_from_case_json(self):
+        d = tempfile.mkdtemp()
+        from hdlfuzz import casefile, ir
+        doc = {"format": 1, "run": {"lang": "sv", "files": ["dut.sv"]},
+               "ir": ir.to_json(_glitch_design())}
+        with open(os.path.join(d, "dut.sv"), "w") as f:
+            f.write("module m2; endmodule\n")
+        with open(os.path.join(d, "case.json"), "w") as f:
+            f.write(casefile.dumps(doc))
+        self.assertEqual(caseio.load_case(d).meta["port_glitch"], ["m3.p0"])
 
 
 if __name__ == "__main__":

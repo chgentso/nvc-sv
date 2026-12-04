@@ -59,6 +59,7 @@ RULE_CLEAN_FROM = "x-sv-after-reset"
 RULE_ORDER_TIME = "B-sv-order-within-time"
 RULE_SV_STEP = "sv-per-time-step"
 RULE_SV_DELTA = "B-sv-delta"
+RULE_PORT_GLITCH = "B-sv-port-glitch"
 
 # Probe configurations (run.PROBE_CONFIGS): compared with their own
 # reference run, which has the same late-observer plug-in
@@ -556,6 +557,23 @@ def _bad(res):
 def _nvc_pair(v, ref, res, levels, stable, meta=None):
     if _bad(ref) or _bad(res):
         return
+    n0 = len(v.diffs)
+    _nvc_pair_diffs(v, ref, res, levels, stable, meta)
+    meta = meta or {}
+    new = [d for d in v.diffs[n0:] if d.level == "L1" and
+           "within-time" not in d.kind]
+    if new and meta.get("lang") == "sv" and meta.get("port_glitch") and \
+       port_glitch_explained(res, ref):
+        # an `always @*` woken by a glitch across a port in the reference
+        # only (class B): one kind for every difference it explains
+        for d in new:
+            d.detail = "%s (%s)" % (d.kind, d.detail)
+            d.kind = "port-glitch-within-time"
+            d.shape = ""
+            d.rules.append(RULE_PORT_GLITCH)
+
+
+def _nvc_pair_diffs(v, ref, res, levels, stable, meta=None):
     if "L0" in levels and res.outcome != ref.outcome:
         v.diffs.append(Difference(
             "L0", "outcome", res.config, ref.config, "",
@@ -622,6 +640,72 @@ def _nvc_pair(v, ref, res, levels, stable, meta=None):
                 v.diffs.append(d)
         elif res.config not in PROBE_NAMES:
             v.notes.append("%s: no waveform to compare" % res.config)
+
+
+def _x_covered(v, r):
+    """v equals r, or v is r with some bits replaced by x (None: the
+    initial all-x value of a variable that has had no event)."""
+    if r is None:
+        return v is None or set(v.lower()) <= {"x"}
+    if v is None:
+        return True
+    v, r = v.lower(), r.lower()
+    return len(v) == len(r) and all(a == b or a == "x" for a, b in zip(v, r))
+
+
+def _series_x_covered(sa, sb):
+    """Per-time series [(time, value)] of a run (sa) and its reference
+    (sb): at every change of either, the run's value is x-covered by the
+    reference's."""
+    times = sorted({t for t, _ in sa} | {t for t, _ in sb})
+    ia = ib = 0
+    va = vb = None
+    for t in times:
+        while ia < len(sa) and sa[ia][0] <= t:
+            va = sa[ia][1]
+            ia += 1
+        while ib < len(sb) and sb[ib][0] <= t:
+            vb = sb[ib][1]
+            ib += 1
+        if not _x_covered(va, vb):
+            return False
+    return True
+
+
+def port_glitch_explained(res, ref):
+    """Class B check of an nvc SV run against its reference in a case with
+    an `always @*` that a glitch across a port may or may not wake
+    (svir.port_glitch_readers, LRM 4.7, 4.9.1, 23.3.3): the run differs
+    only by x where the reference has a value (the reader had not run yet,
+    so its outputs and what they feed kept their initial x), in every
+    sampler, final, monitor and waveform value; the reports, the end marker
+    and the late-observer lines are the same."""
+    a, b = fz_lines(res.text), fz_lines(ref.text)
+    if [x for x in a if x[0] == "END"] != [x for x in b if x[0] == "END"]:
+        return False
+    if _report_steps(res) != _report_steps(ref):
+        return False
+    sa, sb = _samples(a), _samples(b)
+    if set(sa) != set(sb):
+        return False
+    for k in sa:
+        if set(sa[k]) != set(sb[k]) or \
+           not all(_x_covered(sa[k][f], sb[k][f]) for f in sa[k]):
+            return False
+    ea, eb = sv_monitor_events(a), sv_monitor_events(b)
+    for n in set(ea) | set(eb):
+        if not _series_x_covered(vcdmod.final_series(ea.get(n, [])),
+                                 vcdmod.final_series(eb.get(n, []))):
+            return False
+    if res.wave and ref.wave:
+        va, vb = vcdmod.parse(res.wave), vcdmod.parse(ref.wave)
+        if set(va.events) != set(vb.events):
+            return False
+        for n in va.events:
+            if not _series_x_covered(vcdmod.final_series(va.events[n]),
+                                     vcdmod.final_series(vb.events[n])):
+                return False
+    return True
 
 
 def _probe_access_pair(v, ref, res, meta):

@@ -1236,3 +1236,84 @@ def check(case):
     errs = errors(case)
     if errs:
         raise IRError("\n".join(errs))
+
+
+# ------------------------------------------------- port glitch (class B)
+
+
+def _path_writes(stmts, name):
+    """Largest number of blocking assignments to name on one path through
+    stmts (two or more: the variable may take a transient value inside
+    one execution of the process)."""
+    n = 0
+    for s in stmts:
+        if isinstance(s, SAsg):
+            n += int(not s.nba and target_name(s.target) == name)
+        elif isinstance(s, SIf):
+            n += max(_path_writes(s.then, name),
+                     _path_writes(s.els or [], name))
+        elif isinstance(s, SCase):
+            n += max([_path_writes(it.body, name) for it in s.items] +
+                     [_path_writes(s.default or [], name)])
+        elif isinstance(s, SImmAssert):
+            n += max(_path_writes(s.pass_body or [], name),
+                     _path_writes(s.fail_body or [], name))
+    return n
+
+
+def port_glitch_readers(case):
+    """Processes that a zero-width glitch may or may not wake (class B).
+
+    A variable written two or more times by blocking assignments in one
+    execution of a combinational process can change and change back
+    without the process suspending.  A port is a continuous assignment from
+    source to sink (LRM 23.3.3, 4.9.6), a process sensitive to its source
+    (LRM 4.9.1): when it evaluates after the writing process has suspended
+    it sees the final value only and the sink has no event, while an
+    implementation that interleaves (LRM 4.7) or merges the two sides
+    passes the transient value on.  An `always @*` in another module that
+    reads the sink is therefore woken in one legal execution and not in
+    another.  It does not run at time 0 (LRM 9.4.2.2), so its first wake
+    sets its outputs from their initial x and that state persists; once it
+    has run, a further wake recomputes the same values from the same final
+    inputs (always_comb runs at time 0, so it never differs this way).
+    Returns "module.label" of every such reader, sorted; empty when the
+    case has none."""
+    if not isinstance(case, SvCase):
+        return []
+    mods = {m.name: m for m in case.design.modules}
+    # (module, signal) that carry a possible glitch
+    src = set()
+    for m in case.design.modules:
+        for it in walk_items(m.items):
+            if isinstance(it, SComb):
+                locs = {l.name for l in it.locals}
+                for n in item_rw(it)[1] - locs:
+                    if _path_writes(it.body, n) >= 2:
+                        src.add((m.name, n))
+    # across ports (both directions, module level), at least one port
+    edges = {}
+    for m in case.design.modules:
+        for it in walk_items(m.items):
+            if not isinstance(it, SInst) or it.module not in mods:
+                continue
+            dirs = {p.name: p.dir for p in mods[it.module].ports}
+            for pm in it.ports:
+                outer, inner = (m.name, pm.actual), (it.module, pm.formal)
+                if dirs.get(pm.formal) == "in":
+                    edges.setdefault(outer, set()).add(inner)
+                elif dirs.get(pm.formal) == "out":
+                    edges.setdefault(inner, set()).add(outer)
+    seen, work = set(), [d for s in src for d in edges.get(s, ())]
+    while work:
+        x = work.pop()
+        if x not in seen:
+            seen.add(x)
+            work.extend(edges.get(x, ()))
+    out = set()
+    for m in case.design.modules:
+        for it in walk_items(m.items):
+            if isinstance(it, SComb) and it.star and \
+               any((m.name, n) in seen for n in item_rw(it)[0]):
+                out.add("%s.%s" % (m.name, it.label))
+    return sorted(out)
