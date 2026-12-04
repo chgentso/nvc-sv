@@ -3740,4 +3740,5 @@ mixed_assert_cov1 cover,shell
 vlog_shell_examine1 shell
 vlog_fmt_wideTime1 verilog,gold
 vlog_fmt_strength1 verilog,gold
+vlog_fmt_strength2 verilog,gold
 wavevlogtypes1 shell

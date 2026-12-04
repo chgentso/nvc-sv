@@ -943,13 +943,32 @@ static c_abstractDecl *build_select(c_abstractDecl *base, int64_t index);
 
 static bool uses_strength_format(vlog_node_t call)
 {
-   // True if a string literal argument contains a %v conversion: only
-   // then is a select of a net passed as a handle to show its strength
+   // Conservative: false only when no argument can supply a %v conversion.
+   // A net select is then passed by value, which is cheaper but loses the
+   // strength.  Arguments proven harmless are string literals without %v,
+   // numbers and single-bit selects; the leading output or file descriptor
+   // argument of $sformat, $swrite* and $f* tasks is never a format.  Any
+   // other argument (a variable, concatenation, conditional or function
+   // call) may hold the format string at run time, so handles are passed.
+
+   const char *name = istr(vlog_ident(call));
+   const bool skip0 = !strcmp(name, "$sformat") || !strncmp(name, "$swrite", 7)
+      || (name[1] == 'f' && strcmp(name, "$fscanf") && strcmp(name, "$finish"));
 
    for (int i = 0, n = vlog_params(call); i < n; i++) {
       vlog_node_t p = vlog_param(call, i);
-      if (vlog_kind(p) != V_STRING)
+      switch (vlog_kind(p)) {
+      case V_NUMBER:
+      case V_REAL:
+      case V_BIT_SELECT:
          continue;
+      case V_STRING:
+         break;
+      default:
+         if (i == 0 && skip0)
+            continue;
+         return true;
+      }
 
       number_t num = vlog_number(p);
       const uint64_t *abits, *bbits;
