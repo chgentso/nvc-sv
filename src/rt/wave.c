@@ -1325,11 +1325,39 @@ static bool fst_vlog_vector(vlog_node_t type, data_type_t *dt,
    }
 }
 
+static bool fst_vlog_unpacked_struct(vlog_node_t type)
+{
+   // The members of an unpacked structure or union are kept in memory
+   // rather than in a signal so there is nothing to watch
+
+   while (vlog_kind(type) == V_TYPE_DECL || vlog_kind(type) == V_ENUM_DECL
+          || (vlog_kind(type) == V_DATA_TYPE && vlog_has_type(type)))
+      type = vlog_type(type);
+
+   switch (vlog_kind(type)) {
+   case V_STRUCT_DECL:
+   case V_UNION_DECL:
+      return !(vlog_flags(type) & VLOG_F_PACKED);
+   default:
+      return false;
+   }
+}
+
 static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
                                 tree_t block, tree_t wrap, vlog_node_t v,
                                 text_buf_t *tb)
 {
    gtkw_start_of_signal(wd->gtkw);
+
+   if (vlog_has_type(v) && fst_vlog_unpacked_struct(vlog_type(v))) {
+      static bool warned = false;
+      if (!warned) {
+         notef("unpacked structures and unions are not dumped to the "
+               "waveform, such as %s", istr(vlog_ident(v)));
+         warned = true;
+      }
+      return;
+   }
 
    rt_signal_t *s = find_signal(scope, wrap, NULL);
    fst_data_t *source = NULL;
