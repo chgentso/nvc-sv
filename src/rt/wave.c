@@ -142,6 +142,8 @@ typedef struct _wave_dumper {
    tap_array_t    tap_blocks;   // Allocated blocks of taps
    fst_tap_t     *tap_next;
    unsigned       tap_free;
+   void          *scratch;     // Reused by the format callbacks
+   size_t         scratch_size;
 } wave_dumper_t;
 
 static glob_array_t incl;
@@ -258,13 +260,27 @@ static inline size_t wave_expand(const fst_data_t *data, uint64_t *buf,
    return signal_expand_observed(data->signal, buf, max);
 }
 
+// A buffer for the format callbacks.  These must not use the stack as the
+// size depends on the dumped signal and large arrays or vectors would
+// overflow it.  The buffer only ever grows so the hot path does not allocate
+static void *wave_scratch(wave_dumper_t *wd, size_t bytes)
+{
+   if (unlikely(bytes > wd->scratch_size)) {
+      wd->scratch = xrealloc(wd->scratch, bytes);
+      wd->scratch_size = bytes;
+   }
+   return wd->scratch;
+}
+
 static void fst_fmt_int(rt_watch_t *w, fst_data_t *data)
 {
-   uint64_t val[data->count];
+   const size_t bsize = data->type->size + 1;
+   uint64_t *val = wave_scratch(data->dumper,
+                                data->count * sizeof(uint64_t) + bsize);
+   char *buf = (char *)(val + data->count);
    wave_expand(data, val, data->count);
 
    for (int i = 0; i < data->count; i++) {
-      char buf[data->type->size + 1];
       fst_write_binary(val[i], data->type->size, buf);
 
       fstWriterEmitValueChange(data->dumper->fst_ctx, data->handle[i], buf);
@@ -299,7 +315,7 @@ static void fst_fmt_chars(rt_watch_t *w, fst_data_t *data)
    const uint8_t *p = wave_value(data);
    for (int i = 0; i < data->count; i++, p += data->size) {
       if (likely(data->type->u.map != NULL)) {
-         char buf[data->size];
+         char *buf = wave_scratch(data->dumper, data->size);
          for (int j = 0; j < data->size; j++)
             buf[j] = data->type->u.map[p[j]];
          fstWriterEmitValueChange(data->dumper->fst_ctx, data->handle[i], buf);
@@ -313,7 +329,8 @@ static void fst_fmt_chars(rt_watch_t *w, fst_data_t *data)
 #if !USE_FST_ENUMS
 static void fst_fmt_enum(rt_watch_t *w, fst_data_t *data)
 {
-   uint64_t val[data->count];
+   uint64_t *val = wave_scratch(data->dumper,
+                                data->count * sizeof(uint64_t));
    wave_expand(data, val, data->count);
 
    for (int i = 0; i < data->count; i++) {
@@ -333,7 +350,7 @@ static void fst_fmt_verilog(rt_watch_t *w, fst_data_t *data)
 {
    const uint8_t *p = wave_value(data) + data->offset;
    for (int i = 0; i < data->count; i++, p += data->size) {
-      char buf[data->size];
+      char *buf = wave_scratch(data->dumper, data->size);
       for (int j = 0; j < data->size; j++)
          buf[j] = data->type->u.map[p[j] & 3];
       fstWriterEmitValueChange(data->dumper->fst_ctx, data->handle[i], buf);
@@ -348,7 +365,7 @@ static void fst_fmt_verilog_packed4(rt_watch_t *w, fst_data_t *data)
    const uint64_t *abits = (const uint64_t *)wave_value(data);
    const uint64_t *bbits = abits + nwords;
 
-   char buf[data->size];
+   char *buf = wave_scratch(data->dumper, data->size);
    const uint32_t start = data->offset;
    for (uint32_t j = 0; j < data->size; j++) {
       const uint32_t bit = width - 1 - (start + j);
@@ -365,7 +382,7 @@ static void fst_fmt_verilog_packed2(rt_watch_t *w, fst_data_t *data)
    const uint32_t width = s->bit_width;
    const uint64_t *abits = (const uint64_t *)wave_value(data);
 
-   char buf[data->size];
+   char *buf = wave_scratch(data->dumper, data->size);
    const uint32_t start = data->offset;
    for (uint32_t j = 0; j < data->size; j++) {
       const uint32_t bit = width - 1 - (start + j);
