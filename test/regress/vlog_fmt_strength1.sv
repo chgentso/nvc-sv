@@ -22,5 +22,6 @@ module vlog_fmt_strength1;
     $display("s1=%v s0=%v", s1, s0);
     $display("array=%v %v bits=%v %v", vw[0], vw[1], bv[1], bv[0]);
     $display("reg=%v %v", vec[1], vec[0]);
+    $display("plain %b %0d", bv[1], bv[0]);
   end
 endmodule

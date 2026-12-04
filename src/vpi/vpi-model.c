@@ -941,6 +941,36 @@ static void init_expr(c_expr *expr, vlog_node_t v)
 static c_operation *build_operation(vlog_node_t v);
 static c_abstractDecl *build_select(c_abstractDecl *base, int64_t index);
 
+static bool uses_strength_format(vlog_node_t call)
+{
+   // True if a string literal argument contains a %v conversion: only
+   // then is a select of a net passed as a handle to show its strength
+
+   for (int i = 0, n = vlog_params(call); i < n; i++) {
+      vlog_node_t p = vlog_param(call, i);
+      if (vlog_kind(p) != V_STRING)
+         continue;
+
+      number_t num = vlog_number(p);
+      const uint64_t *abits, *bbits;
+      number_get(num, &abits, &bbits);
+
+      const int nbytes = number_width(num) / 8;
+      bool pct = false;
+      for (int j = nbytes - 1; j >= 0; j--) {
+         const char ch = (abits[j / 8] >> (8 * (j % 8))) & 0xff;
+         if (pct && (ch == 'v' || ch == 'V'))
+            return true;
+         else if (ch == '%')
+            pct = !pct;
+         else if (pct && !(ch >= '0' && ch <= '9') && ch != '-' && ch != '.')
+            pct = false;
+      }
+   }
+
+   return false;
+}
+
 static bool is_declared_value(vlog_node_t d)
 {
    switch (vlog_kind(d)) {
@@ -962,6 +992,8 @@ static void init_tfCall(c_tfCall *call, vlog_node_t v, c_abstractScope *scope)
    const int nparams = vlog_params(v);
    vpi_list_reserve(&(call->args), nparams);
 
+   const bool strength = uses_strength_format(v);
+
    for (int i = 0, argslot = 1; i < nparams; i++) {
       vlog_node_t p = vlog_param(v, i);
       c_vpiObject *obj;
@@ -969,6 +1001,8 @@ static void init_tfCall(c_tfCall *call, vlog_node_t v, c_abstractScope *scope)
           || ((vlog_flags(v) & VLOG_F_IN_SUBR) && vlog_kind(p) == V_REF
               && is_declared_value(vlog_ref(p))))
          obj = &(build_operation(p)->expr.object);   // Caller's scope
+      else if (vlog_kind(p) == V_BIT_SELECT && !strength)
+         obj = &(build_operation(p)->expr.object);
       else
          obj = build_expr(p, scope);
       vpi_list_add(&(call->args), obj);
