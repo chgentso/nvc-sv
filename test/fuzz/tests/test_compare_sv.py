@@ -160,6 +160,47 @@ class TestWithinTime(unittest.TestCase):
         self.assertIsNone(compare.sv_within_time(rr("default", c + u + u),
                                                  rr("ref", a)))
 
+    def test_glitch_cap_note_is_not_a_report(self):
+        """The islands' note about more than 8 non-blocking glitches of a
+        register in one time step is an engine limit, not a difference."""
+        note = ("** Warning: 50ns+1: r0 was assigned more than 8 different "
+                "values by non-blocking assignments in one time step: the "
+                "events of the later ones are not reproduced, run with "
+                "--rtl-islands=off for exact results\n")
+        v = compare.compare_case({"ref": rr("ref", REF),
+                                  "default": rr("default", REF + note)},
+                                 meta={"lang": "sv"})
+        self.assertEqual(v.signatures(True), [])
+
+    def test_bit_monitor_glitch_from_start_value(self):
+        """A monitored `bit` net starts at 0: a glitch of the reference at
+        the first time step it settles back to 0 is no missing event; the
+        same for a 4-state net is (it starts x)."""
+        g = "FZ M 3 m0.b 0001\nFZ M 3 m0.b 0000\n"
+        a, b = REF + g, REF
+        meta = {"lang": "sv", "bit_monitors": ["m0.b"]}
+        v = compare.compare_case({"ref": rr("ref", a),
+                                  "default": rr("default", b)}, meta=meta)
+        self.assertTrue(v.signatures(True) and all(
+            "within-time" in s for s in v.signatures(True)))
+        v = compare.compare_case({"ref": rr("ref", a),
+                                  "default": rr("default", b)},
+                                 meta={"lang": "sv"})
+        self.assertTrue([s for s in v.signatures(True)
+                         if "within-time" not in s])
+
+    def test_bit_monitors_from_source(self):
+        d = tempfile.mkdtemp()
+        with open(os.path.join(d, "dut.sv"), "w") as f:
+            f.write("module m0 (input logic clk, output bit [1:0] o1);\n"
+                    "  bit signed [7:0] s5;\n  logic [3:0] s6;\n"
+                    "  always @(o1) $display(\"FZ M %0d m0.o1 %b\", $time, o1);\n"
+                    "  always @(s5) $display(\"FZ M %0d m0.s5 %b\", $time, s5);\n"
+                    "  always @(s6) $display(\"FZ M %0d m0.s6 %b\", $time, s6);\n"
+                    "endmodule\n")
+        self.assertEqual(caseio.bit_monitors([os.path.join(d, "dut.sv")]),
+                         ["m0.o1", "m0.s5"])
+
     GL85 = "FZ M 85 m0.s1 0111\nFZ M 85 m0.s1 0011\n"
 
     def test_report_repeats_are_class_b(self):

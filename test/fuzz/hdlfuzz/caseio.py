@@ -35,6 +35,7 @@ on the layout lives in load_case().
 """
 
 import json
+import re
 import os
 from dataclasses import dataclass, field
 from typing import List
@@ -61,6 +62,31 @@ class Case:
         return sum(os.path.getsize(f) for f in self.files if os.path.exists(f))
 
 
+MON_RE = re.compile(r'always @\((\w+)\) \$display\("FZ M %0d ([\w.]+) ')
+BIT_RE = r'\bbit\s+(?:(?:un)?signed\s+)?(?:\[[^\]]*\]\s*)?%s\b'
+
+
+def bit_monitors(files):
+    """Names ("mod.net") of the monitored nets declared `bit` (2-state:
+    initial value 0, never x), from the SV sources of a case."""
+    text = ""
+    for f in files:
+        try:
+            with open(f) as fh:
+                text += fh.read() + "\n"
+        except OSError:
+            pass
+    mods = {m.group(1): m.group(0) for m in re.finditer(
+        r'^module (\w+)\b.*?^endmodule', text, re.S | re.M)}
+    out = []
+    for m in MON_RE.finditer(text):
+        net, name = m.group(1), m.group(2)
+        body = mods.get(name.split(".")[0], "")
+        if re.search(BIT_RE % re.escape(net), body):
+            out.append(name)
+    return sorted(out)
+
+
 def load_case(path):
     path = os.path.abspath(path)
     doc = {}
@@ -83,6 +109,9 @@ def load_case(path):
     if lang is None:
         lang = "vhdl" if names[0].endswith(VHDL_EXT) else "sv"
     stop = run.get("stop_time_ns")
+    if lang == "sv" and "bit_monitors" not in run:
+        run = dict(run, bit_monitors=bit_monitors(
+            [os.path.join(path, n) for n in names]))
     return Case(dir=path, name=os.path.basename(path),
                 lang=lang, std=str(run.get("std", "2008")),
                 top=run.get("top", "tb"),

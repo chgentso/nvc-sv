@@ -123,7 +123,20 @@ def parse_nvc(text, drop_process=False):
                 items.append(line.rstrip())
     if cur:
         items.append(_mk(cur))
-    return items
+    return [it for it in items if not _is_glitch_cap_note(it)]
+
+
+# The SV islands log the intermediate values of a register written by
+# non-blocking assignments (cap 8 per time step) and say so when more
+# arrive: a note about an engine limit on zero-width glitches, which SV
+# only needs equal per time step, not a report of the design.
+GLITCH_CAP_NOTE = re.compile(r'was assigned more than \d+ different values '
+                             r'by non-blocking assignments in one time step')
+
+
+def _is_glitch_cap_note(it):
+    return isinstance(it, Rec) and it.sev == "warning" and \
+        GLITCH_CAP_NOTE.search(it.msg.split("\n", 1)[0]) is not None
 
 
 def _mk(c):
@@ -558,7 +571,7 @@ def _nvc_pair(v, ref, res, levels, stable, meta=None):
                 # islands must equal the reference per time step: a
                 # difference which is not one is class B (below), else
                 # name the first time step that differs
-                d2 = compare_reports_sv(res, ref, ieee)
+                d2 = compare_reports_sv(res, ref, ieee, meta)
                 if d2 is not None and not ieee and \
                    d2.kind in ("extra-record", "missing-record"):
                     # a report repeated a different number of times in a
@@ -1098,7 +1111,7 @@ def _sv_steps(text, ieee):
     return recs, untimed
 
 
-def compare_reports_sv(res_a, res_b, ieee=False):
+def compare_reports_sv(res_a, res_b, ieee=False, meta=None):
     """L1 report text of SV config a against reference b, per time step
     (rule sv-per-time-step): islands must equal the reference in the
     report records of each time step, in any order and delta, in the value
@@ -1152,6 +1165,7 @@ def compare_reports_sv(res_a, res_b, ieee=False):
     fa, fb = fz_lines(res_a.text), fz_lines(res_b.text)
     ea, eb = sv_monitor_events(fa), sv_monitor_events(fb)
     two = res_a.config.endswith(("2s", "2sn"))
+    bits = set((meta or {}).get("bit_monitors", ()))
     for n in set(ea) | set(eb):
         # a monitor which printed nothing at time 0 in either run starts
         # from the initial value of a 4-state variable, so a change and
@@ -1165,6 +1179,11 @@ def compare_reports_sv(res_a, res_b, ieee=False):
         # shows the settled value after a glitch of its inputs): the first
         # event of a run that equals what the other keeps is that value
         inits = ["x" * w]
+        if n in bits:
+            # a bit variable starts at 0 and never holds x: the first
+            # event of a run that keeps 0 (a glitch, or an x that the
+            # conversion turned into the unchanged 0) is no change
+            inits.append("0" * w)
         if two:
             inits += ["0" * w] + [v for ev in (a, b) for _, v in ev[:1]]
         for iv in inits:
