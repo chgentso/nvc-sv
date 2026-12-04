@@ -596,8 +596,13 @@ static void reheat_block(tree_t b, const reheat_ctx_t *parent)
                                        ctx.dotted);
             hset_insert(ctx.instances, body);
          }
-         else if (have_inst && !hset_contains(ctx.instances, body))
+         else if (have_inst && !hset_contains(ctx.instances, body)) {
+            // The analysis needs the direction of the ports of each child
+            // instance, as when the instance was lowered
+            reheat_set_find_mod(ctx.has_config, reheat_body_lib(body));
             vlog_lower_note_two_state(body, b);
+            reheat_set_find_mod(ctx.has_config, NULL);
+         }
 
          if (have_inst && ctx.cover != NULL
                   && cover_enabled(ctx.cover, COVER_MASK_STMT
