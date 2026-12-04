@@ -3747,6 +3747,7 @@ vlog_fmt_strength2 verilog,gold
 wavevlogtypes1 shell
 vlog_comb_resume1 verilog,gold
 wavevlogport3 shell
+wavevlogport4 shell
 vlog_finish_step1 shell
 vlog_2state_isl7 shell
 vlog_2state_all1 shell

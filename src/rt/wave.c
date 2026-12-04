@@ -1184,15 +1184,134 @@ static fst_type_t *fst_get_data_type(wave_dumper_t *wd, data_type_t dt)
    return NULL;
 }
 
-static fst_data_t *fst_port_source(wave_dumper_t *wd, tree_t block,
-                                   vlog_node_t v, unsigned *offset,
-                                   unsigned *width)
+static bool fst_genvar_value(rt_scope_t *scope, vlog_node_t gv, int64_t *value)
+{
+   // The genvar of a generate block shared by the iterations of a loop is a
+   // variable of the block and its value is a generic of the iteration
+
+   for (rt_scope_t *it = scope; it != NULL; it = it->parent) {
+      tree_t b = it->where;
+      if (b == NULL || tree_kind(b) != T_BLOCK || tree_decls(b) == 0
+          || tree_genmaps(b) != 1)
+         continue;
+
+      tree_t h = tree_decl(b, 0);
+      if (tree_kind(h) != T_HIER || !tree_has_ref(h)
+          || tree_kind(tree_ref(h)) != T_VERILOG)
+         continue;
+
+      vlog_node_t body = tree_vlog(tree_ref(h));
+      if (vlog_kind(body) != V_INST_BODY
+          || !(vlog_flags(body) & VLOG_F_GEN_SHARED))
+         continue;
+
+      const int ndecls = vlog_decls(body);
+      if (vlog_decl(body, ndecls - 1) != gv)
+         continue;
+
+      tree_t g = tree_value(tree_genmap(b, 0));
+      if (tree_kind(g) != T_LITERAL)
+         return false;
+
+      *value = tree_ival(g);
+      return true;
+   }
+
+   return false;
+}
+
+static bool fst_const_expr(rt_scope_t *scope, vlog_node_t v, int64_t *value)
+{
+   // Fold an index expression of a select in an instance port map: the
+   // genvars and parameters are constants once elaborated
+
+   switch (vlog_kind(v)) {
+   case V_BINARY:
+      {
+         int64_t l, r;
+         if (!fst_const_expr(scope, vlog_left(v), &l)
+             || !fst_const_expr(scope, vlog_right(v), &r))
+            return false;
+
+         switch (vlog_subkind(v)) {
+         case V_BINARY_PLUS:  *value = l + r; return true;
+         case V_BINARY_MINUS: *value = l - r; return true;
+         case V_BINARY_TIMES: *value = l * r; return true;
+         case V_BINARY_DIVIDE:
+            return r != 0 && ((*value = l / r), true);
+         case V_BINARY_MOD:
+            return r != 0 && ((*value = l % r), true);
+         case V_BINARY_SHIFT_LL:
+         case V_BINARY_SHIFT_LA:
+            return r >= 0 && r < 62 && ((*value = l * (INT64_C(1) << r)), true);
+         case V_BINARY_SHIFT_RL:
+         case V_BINARY_SHIFT_RA:
+            return r >= 0 && r < 63 && ((*value = l >> r), true);
+         default:
+            return false;
+         }
+      }
+   case V_UNARY:
+      if (vlog_subkind(v) == V_UNARY_NEG
+          && fst_const_expr(scope, vlog_value(v), value)) {
+         *value = -*value;
+         return true;
+      }
+      return false;
+   case V_REF:
+      if (vlog_has_ref(v)) {
+         vlog_node_t d = vlog_ref(v);
+         switch (vlog_kind(d)) {
+         case V_GENVAR_DECL:
+            return fst_genvar_value(scope, d, value);
+         case V_PARAM_DECL:
+         case V_LOCALPARAM:
+            if (vlog_has_value(d))
+               return fst_const_expr(scope, vlog_value(d), value);
+            return false;
+         default:
+            break;
+         }
+      }
+      return vlog_get_const(v, value);
+   default:
+      return vlog_get_const(v, value);
+   }
+}
+
+static rt_signal_t *fst_find_decl_signal(rt_scope_t *scope, vlog_node_t decl)
+{
+   // The signal of a net declared in the scope or one enclosing it
+
+   for (rt_scope_t *it = scope; it != NULL; it = it->parent) {
+      tree_t b = it->where;
+      if (b == NULL || tree_kind(b) != T_BLOCK)
+         continue;
+
+      const int ndecls = tree_decls(b);
+      for (int i = 0; i < ndecls; i++) {
+         tree_t d = tree_decl(b, i);
+         if (tree_kind(d) == T_VERILOG && tree_vlog(d) == decl)
+            return find_signal(it, d, NULL);
+      }
+   }
+
+   return NULL;
+}
+
+static fst_data_t *fst_port_source(wave_dumper_t *wd, rt_scope_t *scope,
+                                   tree_t block, vlog_node_t v,
+                                   unsigned *offset, unsigned *width,
+                                   rt_signal_t **signal)
 {
    // The data of the net connected to a port of an instance in the parent
-   // where it is a whole net or a constant select of one
+   // where it is a whole net or a constant select of one.  The element of
+   // an unpacked array of nets has no data of its own so the signal and
+   // the bits of it are returned instead.
 
    *offset = 0;
    *width = 0;
+   *signal = NULL;
 
    if (wd->vlog_data == NULL)
       return NULL;
@@ -1221,6 +1340,31 @@ static fst_data_t *fst_port_source(wave_dumper_t *wd, tree_t block,
          decl = vlog_ref(decl);
 
       fst_data_t *pd = hash_get(wd->vlog_data, decl);
+      if (pd == NULL && sel != NULL && vlog_kind(sel) == V_BIT_SELECT
+          && vlog_params(sel) == 1 && vlog_ranges(decl) == 1
+          && vlog_kind(decl) != V_PORT_DECL) {
+         // Element of an unpacked array
+         int64_t dleft, dright, index;
+         const unsigned esize = vlog_size(vlog_type(decl));
+         if (esize == 0 || !vlog_bounds(vlog_range(decl, 0), &dleft, &dright)
+             || !fst_const_expr(scope, vlog_param(sel, 0), &index))
+            return NULL;
+
+         const int64_t pos = dleft >= dright ? dleft - index : index - dleft;
+         const int64_t count = llabs(dleft - dright) + 1;
+         if (pos < 0 || pos >= count)
+            return NULL;
+
+         rt_signal_t *as = fst_find_decl_signal(scope->parent, decl);
+         if (as == NULL || signal_width(as) != count * esize)
+            return NULL;
+
+         *signal = as;
+         *offset = pos * esize;
+         *width = esize;
+         return NULL;
+      }
+
       if (pd == NULL || sel == NULL)
          return pd;
 
@@ -1233,22 +1377,40 @@ static fst_data_t *fst_port_source(wave_dumper_t *wd, tree_t block,
       if (!vlog_bounds(vlog_range(type, 0), &dleft, &dright))
          return NULL;
 
+      // The range of the indices selected: lo to hi
+      int64_t lo, hi;
       if (vlog_kind(sel) == V_BIT_SELECT) {
-         if (vlog_params(sel) != 1 || !vlog_get_const(vlog_param(sel, 0), &sleft))
+         if (vlog_params(sel) != 1
+             || !fst_const_expr(scope, vlog_param(sel, 0), &sleft))
             return NULL;
-         sright = sleft;
+         lo = hi = sleft;
       }
       else if (vlog_subkind(sel) == V_RANGE_CONST) {
-         if (!vlog_get_const(vlog_left(sel), &sleft)
-             || !vlog_get_const(vlog_right(sel), &sright))
+         if (!fst_const_expr(scope, vlog_left(sel), &sleft)
+             || !fst_const_expr(scope, vlog_right(sel), &sright))
             return NULL;
+         lo = MIN(sleft, sright);
+         hi = MAX(sleft, sright);
       }
-      else
-         return NULL;
+      else {
+         // base +: width and base -: width
+         int64_t base, w;
+         if (!fst_const_expr(scope, vlog_left(sel), &base)
+             || !fst_const_expr(scope, vlog_right(sel), &w) || w <= 0)
+            return NULL;
+         if (vlog_subkind(sel) == V_RANGE_POS) {
+            lo = base;
+            hi = base + w - 1;
+         }
+         else {
+            lo = base - w + 1;
+            hi = base;
+         }
+      }
 
       const bool down = dleft >= dright;
-      const int64_t first = down ? dleft - sleft : sleft - dleft;
-      const int64_t count = llabs(sleft - sright) + 1;
+      const int64_t first = down ? dleft - hi : lo - dleft;
+      const int64_t count = hi - lo + 1;
       if (first < 0 || first + count > pd->size)
          return NULL;
 
@@ -1343,6 +1505,22 @@ static bool fst_vlog_unpacked_struct(vlog_node_t type)
    }
 }
 
+static bool fst_port_has_map(tree_t block, vlog_node_t v)
+{
+   const int ndecls = tree_decls(block);
+   for (int i = 0; i < ndecls; i++) {
+      tree_t d = tree_decl(block, i);
+      if (tree_kind(d) != T_VERILOG)
+         continue;
+
+      vlog_node_t m = tree_vlog(d);
+      if (vlog_kind(m) == V_PORT_MAP && vlog_ident(m) == vlog_ident(v))
+         return true;
+   }
+
+   return false;
+}
+
 static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
                                 tree_t block, tree_t wrap, vlog_node_t v,
                                 text_buf_t *tb)
@@ -1361,10 +1539,22 @@ static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
 
    rt_signal_t *s = find_signal(scope, wrap, NULL);
    fst_data_t *source = NULL;
+   rt_signal_t *ssig = NULL;
    unsigned soff = 0, swidth = 0;
    if (s == NULL
-       && (source = fst_port_source(wd, block, v, &soff, &swidth)) == NULL)
+       && (source = fst_port_source(wd, scope, block, v, &soff, &swidth,
+                                    &ssig)) == NULL
+       && ssig == NULL) {
+      static bool warned = false;
+      if (!warned
+          && fst_port_has_map(block, v)) {
+         notef("port %s is connected to an expression which is not a net "
+               "or a constant select of one and is not dumped to the "
+               "waveform", istr(vlog_ident(v)));
+         warned = true;
+      }
       return;
+   }
 
    if (vlog_ranges(v) > 0)
       return;   // Unpacked array: not supported
@@ -1395,12 +1585,12 @@ static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
 
    rt_watch_t *primary = s != NULL ? find_watch(&(s->nexus), fst_event_cb)
       : NULL;
-   if (source != NULL && swidth > 0) {
+   if ((source != NULL || ssig != NULL) && swidth > 0) {
       // A port connected to some of the bits of a net shows those bits
       if (swidth != size)
          return;
 
-      s = source->signal;
+      s = source != NULL ? source->signal : ssig;
       primary = NULL;
       source = NULL;
    }
