@@ -39,4 +39,6 @@ nvc --work=woff -r --wave=off.vcd --format=vcd vlog_sva_fast3 >/dev/null 2>&1
 nvc --work=wisl -r --wave=isl.vcd --format=vcd vlog_sva_fast3 >/dev/null 2>&1
 ! grep -qE '\$(sampled\.|tick[0-9]|disable[0-9])' off.vcd
 ! grep -qE '\$(sampled\.|tick[0-9]|disable[0-9])' isl.vcd
+# The $date header ticks over between the runs.
+sed -i '/^\$date/,/^\$end/d' off.vcd isl.vcd
 diff -u off.vcd isl.vcd
