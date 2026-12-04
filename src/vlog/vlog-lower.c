@@ -12258,8 +12258,12 @@ static mir_value_t vlog_lower_concat_select(vlog_gen_t *g, vlog_node_t v)
       }
    }
 
+   // The part has the class of the concatenation, which is two-state
+   // when all of its elements are
    const int nbits = msb - lsb + 1;
-   mir_type_t t_part = mir_vec4_type(g->mu, MAX(nbits, 1), false);
+   mir_type_t t_part = mir_is(g->mu, value, MIR_TYPE_VEC2)
+      ? mir_vec2_type(g->mu, MAX(nbits, 1), false)
+      : mir_vec4_type(g->mu, MAX(nbits, 1), false);
    if (nbits < 1 || msb >= width || lsb < 0) {
       // Out of range bits read as X
       return vlog_lower_x(g, mir_vec4_type(g->mu, MAX(nbits, 1), false));
