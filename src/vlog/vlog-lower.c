@@ -40073,7 +40073,8 @@ static void vlog_lower_deferred(mir_unit_t *mu, object_t *obj)
 static void vlog_lower_port_xinit(vlog_gen_t *g, vlog_node_t v)
 {
    // A variable connected to an output port is X until it is assigned
-   // but the net it is connected to is Z
+   // but the net it is connected to is Z.  A two-state variable, or one
+   // that only RTL processes write with --2state=islands, is 0
 
    mir_block_t start_bb = mir_add_block(g->mu);
    assert(start_bb.id == 1);
@@ -40116,7 +40117,8 @@ static void vlog_lower_port_xinit(vlog_gen_t *g, vlog_node_t v)
    mir_set_cursor(g->mu, cont_bb, MIR_APPEND);
    vlog_loop_end(g, &l);
 
-   mir_value_t x = vlog_lower_x(g, ti->type);
+   mir_value_t x = vlog_island_rtl_only_var(vlog_ref(v))
+      ? vlog_lower_zero(g, ti->type) : vlog_lower_x(g, ti->type);
    mir_value_t tmp = MIR_NULL_VALUE;
    if (ti->size > 1) {
       mir_type_t t_array = mir_carray_type(g->mu, ti->size,
@@ -44264,8 +44266,8 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
                 && hash_get(map, d) != NULL && vlog_ranges(d) == 0
                 && !vlog_has_value(d) && !vlog_has_net_driver(body, d, port)
                 && !vlog_is_dynamic_type(vlog_type(d))
-                && mir_get_class(mu, vlog_type_info(
-                      &st->g, vlog_type(d))->type) == MIR_TYPE_VEC4)
+                && mir_is_vector_type(mu, vlog_type_info(
+                      &st->g, vlog_type(d))->type))
                vlog_lower_port_xinit_spawn(&st->g, port, hash_get(map, d));
          }
          break;

@@ -441,6 +441,10 @@ bool vlog_island_kernel_two_state(vlog_node_t stmt, ident_t root);
 // --2state=islands: the variables of BODY which only eligible processes
 // write, whichever engine runs them; they start at zero rather than x
 hset_t *vlog_island_rtl_only_decls(vlog_node_t body, bool is_mixed);
+
+// One of the variables vlog_island_rtl_only_decls found, for the processes
+// lowered after it
+bool vlog_island_rtl_only_var(vlog_node_t decl);
 void vlog_island_dump(const vlog_island_plan_t *plan);
 
 const char *vlog_island_sig_eject_str(island_sig_eject_reason_t r);

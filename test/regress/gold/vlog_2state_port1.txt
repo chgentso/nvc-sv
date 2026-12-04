@@ -1,0 +1,6 @@
+off: q=xxxx b=0000
+off: q=0101 b=0101
+islands: q=0000 b=0000
+islands: q=0101 b=0101
+all: q=0000 b=0000
+all: q=0101 b=0101

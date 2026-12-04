@@ -7728,6 +7728,7 @@ vlog_island_plan_t *vlog_island_analyze_gen_ccones(vlog_node_t body)
 // expanded, so they are found by name within the module that owns the block
 static hset_t    *kernel_stmts;
 static hash_t    *kernel_gen;
+static hset_t    *kernel_rtl_only;
 static nvc_lock_t kernel_lock = 0;
 
 static void note_two_state_proc(ident_t root, const island_proc_t *ip)
@@ -7767,6 +7768,12 @@ bool vlog_island_kernel_two_state(vlog_node_t stmt, ident_t root)
    return set != NULL && hset_contains(set, vlog_ident(stmt));
 }
 
+bool vlog_island_rtl_only_var(vlog_node_t decl)
+{
+   SCOPED_LOCK(kernel_lock);
+   return kernel_rtl_only != NULL && hset_contains(kernel_rtl_only, decl);
+}
+
 hset_t *vlog_island_rtl_only_decls(vlog_node_t body, bool is_mixed)
 {
    vlog_island_plan_t *plan = vlog_island_analyze_flat(body, is_mixed);
@@ -7785,8 +7792,14 @@ hset_t *vlog_island_rtl_only_decls(vlog_node_t body, bool is_mixed)
       for (uint32_t j = 0; j < isl->nsigs; j++) {
          const island_sig_t *s = &(isl->sigs[j]);
          if (s->rtl_only && s->gen_path == NULL && s->decl != NULL
-             && vlog_kind(s->decl) == V_VAR_DECL)
+             && vlog_kind(s->decl) == V_VAR_DECL) {
             hset_insert(set, s->decl);
+
+            SCOPED_LOCK(kernel_lock);
+            if (kernel_rtl_only == NULL)
+               kernel_rtl_only = hset_new(64);
+            hset_insert(kernel_rtl_only, s->decl);
+         }
       }
    }
 
