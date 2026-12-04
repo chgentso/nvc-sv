@@ -559,6 +559,14 @@ def _nvc_pair(v, ref, res, levels, stable, meta=None):
                 # difference which is not one is class B (below), else
                 # name the first time step that differs
                 d2 = compare_reports_sv(res, ref, ieee)
+                if d2 is not None and not ieee and \
+                   d2.kind in ("extra-record", "missing-record"):
+                    # a report repeated a different number of times in a
+                    # time step, explained by a monitor glitch (class B)
+                    k = sv_within_time(res, ref)
+                    if k and "reports-within-time" in k:
+                        d2.kind = k
+                        d2.shape = ""
                 if d2 is not None:
                     v.diffs.append(d2)
                     found = True
