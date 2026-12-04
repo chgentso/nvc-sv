@@ -11308,6 +11308,64 @@ bool rt_island_has_sv_dirty(const rt_island_mgr_t *mgr)
    return false;
 }
 
+bool rt_island_has_vhdl_pending(const rt_island_mgr_t *mgr)
+{
+   // Work of VHDL islands for the next delta cycle
+
+   if (mgr == NULL || !mgr->has_vhdl)
+      return false;
+   else if (mgr->defer_direct_q.count > 0 || mgr->defer_put_q.count > 0)
+      return true;
+
+   for (unsigned i = 0; i < mgr->dirty_q.count; i++) {
+      const rt_island_t *isl = mgr->dirty_q.items[i];
+      if (isl->dirty && isl->is_vhdl)
+         return true;
+   }
+   for (unsigned i = 0; i < mgr->dirty_clusters.count; i++) {
+      const rt_super_island_t *cl = mgr->dirty_clusters.items[i];
+      if (cl->has_dirty && cl->is_vhdl)
+         return true;
+   }
+   return false;
+}
+
+static bool island_has_comb_proc(const rt_island_t *isl)
+{
+   for (uint32_t i = 0; i < isl->nsigs; i++) {
+      if (isl->sigs[i].flags & RT_ISIG_PROC_COMB)
+         return true;
+   }
+   return false;
+}
+
+bool rt_island_sv_dirty_has_procs(const rt_island_mgr_t *mgr)
+{
+   // A dirty SV island whose evaluation runs an always_comb or always @*
+   // block: without islands that block is a process woken in this delta
+   // cycle which runs in the next one
+
+   if (mgr == NULL)
+      return false;
+
+   for (unsigned i = 0; i < mgr->dirty_q.count; i++) {
+      const rt_island_t *isl = mgr->dirty_q.items[i];
+      if (isl->dirty && !isl->is_vhdl && island_has_comb_proc(isl))
+         return true;
+   }
+   for (unsigned i = 0; i < mgr->dirty_clusters.count; i++) {
+      const rt_super_island_t *cl = mgr->dirty_clusters.items[i];
+      if (!cl->has_dirty || cl->is_vhdl)
+         continue;
+      for (uint32_t k = 0; k < cl->n_islands; k++) {
+         const rt_island_t *isl = cl->islands[k];
+         if (isl->dirty && island_has_comb_proc(isl))
+            return true;
+      }
+   }
+   return false;
+}
+
 static void island_add_isl_dep(rt_island_t *isl, rt_island_t *dep)
 {
    for (uint32_t i = 0; i < isl->n_comb_deps; i++) {

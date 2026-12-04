@@ -5901,6 +5901,143 @@ void rt_model_push_sva_batch(rt_model_t *m, sva_t *sva, uint64_t leaves,
 
 static void rt_checker_verify_ccone_step_end(rt_model_t *m);
 
+static void run_resched_procs(rt_model_t *m)
+{
+   deferq_swap(&m->next_procq, &m->reschedq);
+   deferq_run_procs(m, &m->next_procq);
+   if (unlikely(m->sva_batch.count > 0))
+      model_flush_sva_batch(m);
+}
+
+static bool model_eval_comb(rt_model_t *m, bool finishing)
+{
+   // Evaluate the continuous assignments that RTL islands and svsim
+   // replace, with the kernel processes they wake on the reschedule queue,
+   // until they settle.  At the start of a delta cycle the processes they
+   // wake run in that cycle.  While finishing (the cycle that ran $finish)
+   // they complete the cycle as the kernel continuous assignments they
+   // replace do, and a process they wake needs a new delta cycle, which is
+   // not run: so does an always_comb or always @* block that an island runs
+   // as part of its evaluation.  Returns false when the simulation stops or,
+   // while finishing, when the time step needs another delta cycle.
+
+   if (unlikely(m->islands != NULL)) {
+      m->procq_is_current = !finishing;
+      rt_island_promote_deferred(m->islands);
+      if (unlikely(m->has_verilog) && rt_island_has_sv_dirty(m->islands)) {
+         for (unsigned pass = 0; pass < 16; pass++) {
+            if (finishing && rt_island_sv_dirty_has_procs(m->islands)) {
+               m->procq_is_current = false;
+               return false;
+            }
+            if (!rt_island_eval_sv_dirty(m->jit, m, m->islands,
+                                         model_thread(m)->tlab)) {
+               m->force_stop = true;
+               m->procq_is_current = false;
+               return false;
+            }
+            const bool go2 = !m->force_stop || finishing;
+            if (go2 && unlikely(rt_island_has_report_hits(m->islands)))
+               rt_island_flush_reports(m, m->islands);
+            if (go2 && m->reschedq.count > 0)
+               run_resched_procs(m);
+            rt_island_promote_deferred(m->islands);
+            if (!rt_island_has_sv_dirty(m->islands))
+               break;
+         }
+      }
+      m->procq_is_current = false;
+      if (unlikely(m->force_stop) && !finishing)
+         return false;
+   }
+
+   if (unlikely(m->svsim != NULL)) {
+      // Continuous assignments of the kernel woken by svsim outputs run
+      // before the processes too, and may change svsim inputs
+      // (and RTL islands woken by them)
+      rt_svsim_set_update_loop(m->svsim, true);
+      for (unsigned pass = 0; pass < 16; pass++) {
+         if (!rt_svsim_eval(m, m->svsim, SVSIM_SLOT_UPDATE)) {
+            rt_svsim_set_update_loop(m->svsim, false);
+            m->force_stop = true;
+            return false;
+         }
+         if (m->reschedq.count > 0)
+            run_resched_procs(m);
+         if (m->islands != NULL) {
+            rt_island_promote_deferred(m->islands);
+            if (rt_island_has_sv_dirty(m->islands)) {
+               if (finishing && rt_island_sv_dirty_has_procs(m->islands)) {
+                  rt_svsim_set_update_loop(m->svsim, false);
+                  return false;
+               }
+               if (!rt_island_eval_sv_dirty(m->jit, m, m->islands,
+                                            model_thread(m)->tlab)) {
+                  rt_svsim_set_update_loop(m->svsim, false);
+                  m->force_stop = true;
+                  return false;
+               }
+               const bool go2 = !m->force_stop || finishing;
+               if (go2 && unlikely(rt_island_has_report_hits(m->islands)))
+                  rt_island_flush_reports(m, m->islands);
+               if (go2 && m->reschedq.count > 0)
+                  run_resched_procs(m);
+               rt_island_promote_deferred(m->islands);
+            }
+         }
+         if (!rt_svsim_has_dirty(m->svsim))
+            break;
+      }
+      rt_svsim_set_update_loop(m->svsim, false);
+   }
+
+   return true;
+}
+
+static bool model_finishing(rt_model_t *m)
+{
+   return unlikely(m->force_stop) && m->finished
+      && (m->islands != NULL || m->svsim != NULL);
+}
+
+static void model_finish_settle(rt_model_t *m)
+{
+   // The time step that ran $finish ends with this delta cycle, as without
+   // islands or svsim, where the continuous assignments run in the cycle
+   // that changed their inputs: settle the islands and svsim before the
+   // later regions of the step (non-blocking assignments, postponed) run.
+   // Anything else that needs another delta cycle still ends the step
+
+   if (!m->quiet.next_is_delta)
+      return;
+   else if (m->procq.count > 0 || m->driverq.count > 0
+            || m->next_driverq.count > 0 || heap_size(m->driving_heap) > 0
+            || heap_size(m->effective_heap) > 0)
+      return;
+   else if (m->islands != NULL && rt_island_has_vhdl_pending(m->islands))
+      return;
+
+   m->quiet.next_is_delta = false;
+
+   if (m->reschedq.count > 0)
+      run_resched_procs(m);
+
+   if (!model_eval_comb(m, true)) {
+      m->quiet.next_is_delta = true;
+      return;
+   }
+
+   if (m->procq.count > 0 || m->reschedq.count > 0 || m->driverq.count > 0
+       || m->next_driverq.count > 0 || heap_size(m->driving_heap) > 0
+       || heap_size(m->effective_heap) > 0)
+      m->quiet.next_is_delta = true;
+   else if (m->islands != NULL && (rt_island_has_dirty(m->islands)
+                                   || rt_island_has_ff_sample(m->islands)))
+      m->quiet.next_is_delta = true;
+   else if (m->svsim != NULL && rt_svsim_has_dirty(m->svsim))
+      m->quiet.next_is_delta = true;
+}
+
 static void model_cycle_body(rt_model_t *m)
 {
    // Simulation cycle is described in LRM 93 section 12.6.4
@@ -6061,79 +6198,8 @@ static void model_cycle_body(rt_model_t *m)
 
    run_callbacks(m, START_OF_PROCESSES);
 
-   if (unlikely(m->islands != NULL)) {
-      // Processes woken here run in this delta cycle, as when the
-      // continuous assignments the islands replace update their nets
-      m->procq_is_current = true;
-      rt_island_promote_deferred(m->islands);
-      if (unlikely(m->has_verilog) && rt_island_has_sv_dirty(m->islands)) {
-         for (unsigned pass = 0; pass < 16; pass++) {
-            if (!rt_island_eval_sv_dirty(m->jit, m, m->islands,
-                                         model_thread(m)->tlab)) {
-               m->force_stop = true;
-               break;
-            }
-            if (!m->force_stop && unlikely(rt_island_has_report_hits(m->islands)))
-               rt_island_flush_reports(m, m->islands);
-            if (!m->force_stop && m->reschedq.count > 0) {
-               deferq_swap(&m->next_procq, &m->reschedq);
-               deferq_run_procs(m, &m->next_procq);
-               if (unlikely(m->sva_batch.count > 0))
-                  model_flush_sva_batch(m);
-            }
-            rt_island_promote_deferred(m->islands);
-            if (!rt_island_has_sv_dirty(m->islands))
-               break;
-         }
-      }
-      m->procq_is_current = false;
-      if (unlikely(m->force_stop))
-         return;
-   }
-
-   if (unlikely(m->svsim != NULL)) {
-      // Continuous assignments of the kernel woken by svsim outputs run
-      // before the processes too, and may change svsim inputs
-      // (and RTL islands woken by them)
-      rt_svsim_set_update_loop(m->svsim, true);
-      for (unsigned pass = 0; pass < 16; pass++) {
-         if (!rt_svsim_eval(m, m->svsim, SVSIM_SLOT_UPDATE)) {
-            rt_svsim_set_update_loop(m->svsim, false);
-            m->force_stop = true;
-            return;
-         }
-         if (m->reschedq.count > 0) {
-            deferq_swap(&m->next_procq, &m->reschedq);
-            deferq_run_procs(m, &m->next_procq);
-            if (unlikely(m->sva_batch.count > 0))
-               model_flush_sva_batch(m);
-         }
-         if (m->islands != NULL) {
-            rt_island_promote_deferred(m->islands);
-            if (rt_island_has_sv_dirty(m->islands)) {
-               if (!rt_island_eval_sv_dirty(m->jit, m, m->islands,
-                                            model_thread(m)->tlab)) {
-                  rt_svsim_set_update_loop(m->svsim, false);
-                  m->force_stop = true;
-                  return;
-               }
-               if (!m->force_stop
-                   && unlikely(rt_island_has_report_hits(m->islands)))
-                  rt_island_flush_reports(m, m->islands);
-               if (!m->force_stop && m->reschedq.count > 0) {
-                  deferq_swap(&m->next_procq, &m->reschedq);
-                  deferq_run_procs(m, &m->next_procq);
-                  if (unlikely(m->sva_batch.count > 0))
-                     model_flush_sva_batch(m);
-               }
-               rt_island_promote_deferred(m->islands);
-            }
-         }
-         if (!rt_svsim_has_dirty(m->svsim))
-            break;
-      }
-      rt_svsim_set_update_loop(m->svsim, false);
-   }
+   if (!model_eval_comb(m, false))
+      return;
 
    if (m->shuffle)
       deferq_shuffle(&m->procq);
@@ -6186,6 +6252,9 @@ static void model_cycle_body(rt_model_t *m)
           || (m->islands != NULL && rt_island_has_dirty(m->islands)))
          m->quiet.next_is_delta = true;
    }
+
+   if (unlikely(model_finishing(m)))
+      model_finish_settle(m);
 
    rorder_window_end();
 
@@ -6252,6 +6321,9 @@ static void model_cycle_body(rt_model_t *m)
       // next delta cycle
       if (heap_size(m->driving_heap) > 0)
          m->quiet.next_is_delta = true;
+
+      if (unlikely(model_finishing(m)))
+         model_finish_settle(m);
 
       rorder_window_end();
    }

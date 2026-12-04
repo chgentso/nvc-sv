@@ -29,7 +29,6 @@ module wavevlogport3;
     ps = 5'h1f; us.a = 3; us.b = 1; pl = 1; in0.clk = 0; in1.clk = 0;
     repeat (2) #5 in0.clk = ~in0.clk;
     #1 ps = 5'h02;
-    #1;
     $finish;
   end
 endmodule

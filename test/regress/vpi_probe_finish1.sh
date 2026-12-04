@@ -1,9 +1,9 @@
 set -xe
 
-# KNOWN DIFFERENCE (an island bug, not visible in reports or waves): values
-# read at the end of the simulation when $finish runs in the same time step
-# as a clock edge.  The continuous assignment of the gated clock has not run
-# in the reference, an island has already computed it.
+# Values read at the end of the simulation when $finish runs in the same
+# time step as a clock edge are the same in every mode: the continuous
+# assignment of the gated clock completes the delta cycle of $finish with
+# and without islands.
 
 . "$TESTDIR/regress/probe_common.sh"
 
@@ -29,4 +29,4 @@ endmodule
 EOF
 
 export NVC_PROBE_SCRIPT='30:get:top.gclk'
-probe_modes_xfail "end of simulation values after \$finish at a clock edge" vpi_probe top t.sv
+probe_modes vpi_probe top t.sv
