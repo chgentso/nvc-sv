@@ -11,7 +11,7 @@ nodebug() {
 }
 
 for m in off islands all; do
-  for e in "isl:--sv-engine=islands" \
+  for e in "isl:--sv-engine=islands" "sv:--sv-engine=fast" \
            "kern:--rtl-islands=off"; do
     w=${e%%:*}$m
     nvc --work=w$w -a $TESTDIR/regress/vlog_2state_start1.sv \
