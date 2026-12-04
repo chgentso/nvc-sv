@@ -10479,6 +10479,48 @@ static void island_build_ccone_clk_groups(rt_island_mgr_t *mgr)
    mgr->ccone_groups_built = true;
 }
 
+// The two-state value a flip-flop output holds when the simulation starts
+// is the initial value of the variable, which has no event at time zero:
+// the edge-triggered blocks that read it take it as their previous value
+static void island_start_prev_values(rt_island_mgr_t *mgr, hset_t *sigs)
+{
+   for (unsigned i = 0; i < mgr->islands.count; i++) {
+      rt_island_t *isl = mgr->islands.items[i];
+      for (uint32_t d = 0; d < isl->ndomains; d++) {
+         rt_island_domain_t *dom = &(isl->domains[d]);
+         if (dom->edge_flags & (RT_IEDGE_VHDL | RT_IEDGE_VHDL_EVENT))
+            continue;
+         const rt_island_sig_t *cs = &(isl->sigs[dom->clk_sig_idx]);
+         if (cs->sig != NULL && hset_contains(sigs, cs->sig))
+            dom->prev_clk = island_read_sv_bit(cs->sig, cs->sig_offset);
+         if (dom->rst_sig_idx >= 0
+             && !(dom->edge_flags & RT_IEDGE_RST_LEVEL)) {
+            const rt_island_sig_t *rs = &(isl->sigs[dom->rst_sig_idx]);
+            if (rs->sig != NULL && hset_contains(sigs, rs->sig))
+               dom->prev_rst = island_read_sv_bit(rs->sig, rs->sig_offset);
+         }
+      }
+   }
+
+   for (unsigned i = 0; i < mgr->super_domains.count; i++) {
+      rt_super_domain_t *sd = mgr->super_domains.items[i];
+      if (sd->edge_flags & (RT_IEDGE_VHDL | RT_IEDGE_VHDL_EVENT))
+         continue;
+      if (sd->clk_sig != NULL && hset_contains(sigs, sd->clk_sig))
+         sd->prev_clk = island_read_sv_bit(sd->clk_sig, sd->clk_sig_offset);
+      if (sd->rst_sig != NULL && !(sd->edge_flags & RT_IEDGE_RST_LEVEL)
+          && hset_contains(sigs, sd->rst_sig))
+         sd->prev_rst = island_read_sv_bit(sd->rst_sig, sd->rst_sig_offset);
+   }
+
+   for (unsigned i = 0; i < mgr->ccone_clk_groups.count; i++) {
+      rt_ccone_clk_group_t *grp = mgr->ccone_clk_groups.items[i];
+      if (hset_contains(sigs, grp->clk_sig))
+         grp->prev_clk = island_read_sv_bit(grp->clk_sig,
+                                            grp->clk_sig_offset);
+   }
+}
+
 static void island_reset_ccones(rt_island_mgr_t *mgr)
 {
    if (!mgr->has_ccones)
@@ -10932,6 +10974,7 @@ void rt_island_reset_all(rt_island_mgr_t *mgr)
       island_refresh_ext_out_descs(isl);
    }
 
+   hset_t *start_sigs = NULL;
    for (unsigned i = 0; i < mgr->islands.count; i++) {
       rt_island_t *isl = mgr->islands.items[i];
       const bool no_comb = isl->eval_handle == JIT_HANDLE_INVALID;
@@ -10950,6 +10993,9 @@ void rt_island_reset_all(rt_island_mgr_t *mgr)
                   && !(s->flags & RT_ISIG_PRUNED)
                   && (!(s->flags & RT_ISIG_COMB_WRITTEN) || no_comb)) {
             island_sync_out_sig(mgr->model, isl, s);
+            if (start_sigs == NULL)
+               start_sigs = hset_new(64);
+            hset_insert(start_sigs, s->sig);
          }
       }
       for (uint32_t d = 0; d < isl->ndomains; d++) {
@@ -10974,6 +11020,11 @@ void rt_island_reset_all(rt_island_mgr_t *mgr)
       }
       if (!no_comb)
          island_mark_dirty(isl);
+   }
+
+   if (start_sigs != NULL) {
+      island_start_prev_values(mgr, start_sigs);
+      hset_free(start_sigs);
    }
 
    mgr->reset_done = true;
