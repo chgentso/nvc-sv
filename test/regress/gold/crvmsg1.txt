@@ -1,0 +1,7 @@
+randomize() failed and the result is not checked
+randomized object: class Packet
+crvmsg1.sv:5: len > 10
+crvmsg1.sv:6: len < 5
+the variables keep their previous values
+crvmsg1.sv:13
+PASSED

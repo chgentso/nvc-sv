@@ -1,0 +1,11 @@
+randomize() failed and the result is not checked
+crvmsg4.sv:11
+randomize() failed and the result is checked
+crvmsg4.sv:12
+checked by if
+randomize() failed and the result is checked
+crvmsg4.sv:13
+randomize() failed and the result is checked
+crvmsg4.sv:14
+checked by assert
+ok=0

@@ -19,6 +19,7 @@
 #define _RT_CRV_H
 
 #include "prim.h"
+#include "diag.h"
 
 // Constraint solver for System Verilog randomize().  Generated code builds
 // a graph on each call: variables being randomized, constants for the
@@ -140,6 +141,7 @@ crv_node_t crv_dist(crv_t *c, crv_node_t arg, crv_dist_t d);
 // Constraints.  A soft constraint is dropped if it cannot be satisfied with
 // the hard constraints, trying to keep the later ones.
 void crv_require(crv_t *c, crv_node_t test, bool soft, int line);
+void crv_require_at(crv_t *c, crv_node_t test, bool soft, const loc_t *loc);
 void crv_disable_soft(crv_t *c, crv_node_t target);
 void crv_disable_soft_if(crv_t *c, crv_node_t cond, crv_node_t target);
 
@@ -154,6 +156,8 @@ void crv_unique(crv_t *c, const crv_node_t *nodes, unsigned count);
 crv_node_t crv_index(crv_t *c);
 void crv_foreach(crv_t *c, crv_array_t a, crv_node_t index, crv_node_t body,
                  bool soft);
+void crv_foreach_at(crv_t *c, crv_array_t a, crv_node_t index,
+                    crv_node_t body, bool soft, const loc_t *loc);
 
 // Solve a before b
 void crv_solve_before(crv_t *c, crv_var_t before, crv_var_t after);
@@ -164,6 +168,22 @@ void crv_array_solve_before(crv_t *c, crv_array_t before, crv_var_t after);
 typedef enum { CRV_SAT, CRV_UNSAT, CRV_GIVEUP } crv_result_t;
 
 crv_result_t crv_solve2(crv_t *c);
+
+// The constraints that make the problem of a failed crv_solve2 unsatisfiable,
+// found by dropping every constraint which is not needed.  Only called
+// after a failure, so a call that succeeds does not pay for it.
+#define CRV_CORE_MAX 5
+
+typedef struct {
+   loc_t    loc[CRV_CORE_MAX];   // First few distinct source locations
+   unsigned shown;               // Locations stored
+   unsigned total;               // Distinct locations in the core
+   unsigned unlocated;           // Constraints in the core without one
+   unsigned nsoft;               // Soft constraints given up
+   bool     minimal;
+} crv_core_t;
+
+bool crv_unsat_core(crv_t *c, crv_core_t *out);
 
 // Returns false if there is no solution in which case nothing changes
 bool crv_solve(crv_t *c);

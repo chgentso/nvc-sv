@@ -175,6 +175,37 @@ START_TEST(test_fixed)
 }
 END_TEST
 
+START_TEST(test_unsat_core)
+{
+   // Three constraints, two of which cannot hold together
+   crv_t *c = crv_new();
+   crv_var_t x = crv_var(c, 8, false, 42);
+   crv_var_t y = crv_var(c, 8, false, 1);
+   const loc_t l1 = get_loc(10, 4, 10, 12, 0);
+   const loc_t l2 = get_loc(11, 4, 11, 12, 0);
+   const loc_t l3 = get_loc(12, 4, 12, 12, 0);
+   crv_require_at(c, crv_binary(c, CRV_GT, crv_var_ref(c, x),
+                                crv_const(c, 200, 8, false), 1, false),
+                  false, &l1);
+   crv_require_at(c, crv_binary(c, CRV_GT, crv_var_ref(c, y),
+                                crv_const(c, 3, 8, false), 1, false),
+                  false, &l2);
+   crv_require_at(c, crv_binary(c, CRV_LT, crv_var_ref(c, x),
+                                crv_const(c, 100, 8, false), 1, false),
+                  false, &l3);
+   ck_assert_int_eq(crv_solve2(c), CRV_UNSAT);
+
+   crv_core_t core;
+   ck_assert(crv_unsat_core(c, &core));
+   ck_assert_int_eq(core.total, 2);
+   ck_assert_int_eq(core.shown, 2);
+   ck_assert_int_eq(core.unlocated, 0);
+   ck_assert_int_eq(core.loc[0].first_line, 10);
+   ck_assert_int_eq(core.loc[1].first_line, 12);
+   crv_free(c);
+}
+END_TEST
+
 START_TEST(test_unsat)
 {
    // Failure changes nothing
@@ -4520,6 +4551,7 @@ Suite *get_crv_tests(void)
    tcase_add_test(tc, test_domain);
    tcase_add_test(tc, test_fixed);
    tcase_add_test(tc, test_unsat);
+   tcase_add_test(tc, test_unsat_core);
    tcase_add_test(tc, test_no_constraint);
    tcase_add_loop_test(tc, test_binary, 0, ARRAY_LEN(binops) * 6);
    tcase_add_loop_test(tc, test_compare, 0, 12);

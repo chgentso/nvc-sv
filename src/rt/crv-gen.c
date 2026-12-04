@@ -27,6 +27,7 @@
 
 #include <assert.h>
 #include <stdlib.h>
+#include <string.h>
 
 // Connects generated code to the solver.  Variables are found by the object
 // that holds them and a key derived from their declaration.
@@ -131,8 +132,153 @@ static void crv_gen_warn_giveup(void)
             "the constraints may be satisfiable");
 }
 
+static const loc_t *crv_gen_unpack_loc(loc_t *loc, int64_t packed)
+{
+   // The lowering passes a location as its eight bytes, zero for none
+   if (packed == 0)
+      return NULL;
+
+   memcpy(loc, &packed, sizeof(*loc));
+   return loc;
+}
+
+static bool crv_gen_report_limit(const loc_t *loc, unsigned max)
+{
+   // A call in a loop may fail every time: only the first few failures of
+   // a call site are worth the work of finding the core
+   static __thread struct { uint64_t key; unsigned count; } seen[64];
+   static __thread unsigned nseen;
+
+   uint64_t key = 0;
+   if (loc != NULL)
+      memcpy(&key, loc, sizeof(*loc));
+
+   for (unsigned i = 0; i < nseen; i++) {
+      if (seen[i].key == key)
+         return seen[i].count++ < max;
+   }
+
+   if (nseen < ARRAY_LEN(seen)) {
+      seen[nseen].key = key;
+      seen[nseen++].count = 1;
+   }
+
+   return true;
+}
+
+static void crv_gen_source_text(const loc_t *loc, char *buf, size_t len,
+                                bool stop_at_semi)
+{
+   // The text of the item as written, on one line and cut short
+   buf[0] = '\0';
+
+   const char *line = loc_get_source(loc);
+   if (line == NULL)
+      return;
+
+   const char *start = line;
+   for (unsigned i = 0; i < loc->first_column && *start != '\0'
+           && *start != '\n'; i++)
+      start++;
+
+   const char *end = start;
+   while (*end != '\0' && *end != '\n' && *end != '\r'
+          && !(stop_at_semi && *end == ';'))
+      end++;
+
+   // A one line item ends where the location does
+   if (loc->line_delta == 0 && loc->column_delta > 0
+       && start + loc->column_delta + 1 < end)
+      end = start + loc->column_delta + 1;
+
+   while (end > start && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == ';'))
+      end--;
+   while (start < end && (*start == ' ' || *start == '\t'))
+      start++;
+
+   const size_t max = len - 4;
+   size_t n = 0;
+   for (const char *p = start; p < end && n < max; p++)
+      buf[n++] = *p == '\t' ? ' ' : *p;
+   if (n == max && end - start > (ptrdiff_t)max) {
+      memcpy(buf + n, "...", 3);
+      n += 3;
+   }
+   buf[n] = '\0';
+}
+
+static void crv_gen_report_unsat(crv_t *c, int64_t mode, int64_t class_loc)
+{
+   // The randomize() call failed: its variables keep their values (18.11).
+   // MODE is 1 for a call whose result is ignored, 2 when it is discarded
+   // with a void cast and 0 when the caller can see it.  The call site is
+   // the first line of the stack trace of the diagnostic.
+
+   loc_t caller;
+   const bool have = crv_gen_caller_loc(&caller, NULL, 0);
+
+   static const unsigned max_reports = 3;
+   const bool full = crv_gen_report_limit(have ? &caller : NULL, max_reports);
+   if (!full && mode == 0)
+      return;   // The caller deals with it
+
+   diag_t *d = diag_new(mode == 1 ? DIAG_WARN : DIAG_NOTE, NULL);
+
+   switch (mode) {
+   case 1:
+      diag_printf(d, "randomize() failed and the result is not checked");
+      break;
+   case 2:
+      diag_printf(d, "randomize() failed and the result is discarded "
+                  "by a void cast");
+      break;
+   default:
+      diag_printf(d, "randomize() failed and the result is checked");
+      break;
+   }
+
+   char text[80];
+   loc_t cls;
+   if (crv_gen_unpack_loc(&cls, class_loc) != NULL) {
+      crv_gen_source_text(&cls, text, sizeof(text), true);
+      if (text[0] != '\0')
+         diag_printf(d, "\n   randomized object: %s", text);
+   }
+
+   crv_core_t core;
+   if (!full)
+      diag_printf(d, "\n   the conflicting constraints are not listed again "
+                  "for this call");
+   else if (!crv_unsat_core(c, &core))
+      diag_printf(d, "\n   the constraints are unsatisfiable");
+   else {
+      for (unsigned i = 0; i < core.shown; i++) {
+         crv_gen_source_text(&(core.loc[i]), text, sizeof(text), false);
+         diag_printf(d, "\n   conflicting constraint at %s:%u: %s",
+                     loc_file_str(&(core.loc[i])), core.loc[i].first_line,
+                     text);
+      }
+
+      if (core.total > core.shown)
+         diag_printf(d, "\n   %u conflicting constraints in all, the first "
+                     "%u are shown", core.total, core.shown);
+      if (core.unlocated > 0)
+         diag_printf(d, "\n   %u conflicting constraints have no source "
+                     "location", core.unlocated);
+      if (core.nsoft > 0)
+         diag_printf(d, "\n   soft constraints given up: %u", core.nsoft);
+   }
+
+   // 18.11: the variables are left unchanged
+   diag_printf(d, "\n   the variables keep their previous values");
+   if (have)
+      diag_trace(d, &caller, "randomize() called");
+   diag_emit(d);
+}
+
 int64_t crv_generated(crv_op_t op, const int64_t *args)
 {
+   loc_t ploc;
    // The default stream is seeded by the first operation of any kind, not
    // by the first solver, which may be created while the stream of an
    // object is selected
@@ -213,6 +359,8 @@ int64_t crv_generated(crv_op_t op, const int64_t *args)
          const crv_result_t r = crv_solve2(c);
          if (r == CRV_GIVEUP)
             crv_gen_warn_giveup();
+         else if (r == CRV_UNSAT)
+            crv_gen_report_unsat(c, args[1], args[2]);
          return r == CRV_SAT;
       }
    case CRV_OP_FAIL:
@@ -404,7 +552,8 @@ int64_t crv_generated(crv_op_t op, const int64_t *args)
    case CRV_OP_DIST:
       return crv_dist(c, args[1], args[2]);
    case CRV_OP_REQUIRE:
-      crv_require(c, args[1], !!args[2], args[3]);
+      crv_require_at(c, args[1], !!args[2],
+                     crv_gen_unpack_loc(&ploc, args[3]));
       return 0;
    case CRV_OP_DISABLE_SOFT:
       crv_disable_soft(c, args[1]);
@@ -483,7 +632,8 @@ int64_t crv_generated(crv_op_t op, const int64_t *args)
    case CRV_OP_INDEX:
       return crv_index(c);
    case CRV_OP_FOREACH:
-      crv_foreach(c, args[1], args[2], args[3], !!args[4]);
+      crv_foreach_at(c, args[1], args[2], args[3], !!args[4],
+                     crv_gen_unpack_loc(&ploc, args[5]));
       return 0;
    case CRV_OP_SOLVE_BEFORE:
       {

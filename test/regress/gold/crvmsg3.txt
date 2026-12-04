@@ -1,0 +1,6 @@
+randomize() failed and the result is discarded by a void cast
+randomized object: class Derived extends Base
+crvmsg3.sv:4: n inside {[1:4]}
+crvmsg3.sv:8: n >= 20
+crvmsg3.sv:14
+PASSED

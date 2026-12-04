@@ -1,0 +1,7 @@
+randomize() failed and the result is checked
+crvmsg5.sv:6: a > 9
+crvmsg5.sv:6: a < 3
+failed, a=4
+randomize() failed and the result is not checked
+crvmsg5.sv:8: a > 9
+crvmsg5.sv:8: a < 3

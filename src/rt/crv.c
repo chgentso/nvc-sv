@@ -766,8 +766,17 @@ crv_node_t crv_dist(crv_t *c, crv_node_t arg, crv_dist_t d)
 
 void crv_require(crv_t *c, crv_node_t test, bool soft, int line)
 {
+   loc_t loc = LOC_INVALID;
+   loc.first_line = line;
+   crv_require_at(c, test, soft, line > 0 ? &loc : NULL);
+}
+
+void crv_require_at(crv_t *c, crv_node_t test, bool soft, const loc_t *loc)
+{
    ccons_t k = { .kind = C_REQ, .root = test, .disable_cond = -1,
-                 .soft = soft ? c->nsoft++ : -1, .line = line };
+                 .soft = soft ? c->nsoft++ : -1 };
+   if (loc != NULL)
+      k.loc = *loc;
    VEC_PUSH(c->cons, c->ncons, c->ccons, k);
 }
 
@@ -790,11 +799,19 @@ crv_node_t crv_index(crv_t *c)
 void crv_foreach(crv_t *c, crv_array_t a, crv_node_t index, crv_node_t body,
                  bool soft)
 {
+   crv_foreach_at(c, a, index, body, soft, NULL);
+}
+
+void crv_foreach_at(crv_t *c, crv_array_t a, crv_node_t index,
+                    crv_node_t body, bool soft, const loc_t *loc)
+{
    if (!array_valid(c, a))
       return;
 
    ccons_t k = { .kind = C_FOREACH, .root = body, .disable_cond = -1,
                  .arr = a, .idx = index, .soft = -1, .nsoft = 1 };
+   if (loc != NULL)
+      k.loc = *loc;
    if (soft) {
       // Each element is a separate soft constraint
       const carr_t *ar = &c->arrays[a];
@@ -1557,7 +1574,7 @@ typedef struct {
    int     root;
    int     soft;
    int     unstart, unn;
-   int     line;
+   loc_t   loc;
    bool    wide;       // Constraint touches a node or variable wider than 64 bits
 } pcons_t;
 
@@ -2085,14 +2102,14 @@ static void rsize_cb(void *ctx, const node_t *nd, int n)
       r->bad = true;
 }
 
-static void add_pcons(prob_t *P, ckind_t kind, int root, int soft, int line)
+static void add_pcons(prob_t *P, ckind_t kind, int root, int soft, loc_t loc)
 {
    if (kind == C_REQ && root >= 0) {
       const node_t *nd = &P->c->nodes[root];
       if (nd->kind == N_CONST && nd->width <= 64 && nd->val != 0)
          return;
    }
-   pcons_t pc = { .kind = kind, .root = root, .soft = soft, .line = line };
+   pcons_t pc = { .kind = kind, .root = root, .soft = soft, .loc = loc };
    VEC_PUSH(P->cons, P->ncons, P->ccons, pc);
 }
 
@@ -2151,7 +2168,7 @@ static void expand_foreach(prob_t *P, ictx_t *I, const ccons_t *f,
          if (f->disable_cond >= 0)
             root = crv_binary(c, CRV_LOG_OR, inst(I, f->disable_cond),
                               root, 1, false);
-         add_pcons(P, C_REQ, root, sid, f->line);
+         add_pcons(P, C_REQ, root, sid, f->loc);
       }
       if (I->toobig)
          return;
@@ -2364,7 +2381,7 @@ static bool is_const_tree(const crv_t *c, int n)
 typedef struct {
    int     var, xnode;       // Variable tested and the node of the consequent
    int     xvar;
-   int     line;
+   loc_t   loc;
    range_t ant[MAX_SPANS], cons[MAX_SPANS];
    int     nant, ncons;
    bool    done;
@@ -2542,7 +2559,7 @@ static void derive_domains(prob_t *P)
       if (nd->kind != N_BIN || nd->op != CRV_IMPLIES)
          continue;
 
-      impl_t im = { .line = pc->line };
+      impl_t im = { .loc = pc->loc };
       int dummy;
       if (!pred_spans(P, nd->a, &im.var, &dummy, im.ant, &im.nant)
           || !pred_spans(P, nd->b, &im.xvar, &im.xnode, im.cons, &im.ncons)
@@ -2638,7 +2655,7 @@ static void derive_domains(prob_t *P)
       }
 
       const int root = crv_inside(c, imps[i].xnode, set);
-      add_pcons(P, C_REQ, root, -1, imps[i].line);
+      add_pcons(P, C_REQ, root, -1, imps[i].loc);
    }
 
    free(imps);
@@ -2915,10 +2932,10 @@ static prob_t *prob_build(crv_t *c, int mode, const unsigned *sizes,
          if (cc->disable_cond >= 0)
             root = crv_binary(c, CRV_LOG_OR, inst(&I, cc->disable_cond),
                               root, 1, false);
-         add_pcons(P, C_REQ, root, cc->soft, cc->line);
+         add_pcons(P, C_REQ, root, cc->soft, cc->loc);
       }
       else {
-         add_pcons(P, C_UNIQUE, -1, cc->soft, cc->line);
+         add_pcons(P, C_UNIQUE, -1, cc->soft, cc->loc);
          P->cons[P->ncons - 1].unstart = P->nun;
          P->cons[P->ncons - 1].unn = cc->count;
          for (unsigned i = 0; i < cc->count; i++)
@@ -2929,7 +2946,7 @@ static prob_t *prob_build(crv_t *c, int mode, const unsigned *sizes,
    if (I.toobig) {
       // Too large: leave no constraints satisfiable
       P->ncons = 0;
-      add_pcons(P, C_REQ, mk_fail(c), -1, 0);
+      add_pcons(P, C_REQ, mk_fail(c), -1, (loc_t){ 0 });
       }
 
    if (c->has_wide) {
@@ -5116,7 +5133,7 @@ static bool propagate(prob_t *P)
       if (!ok) {
          if (debug_level())
             fprintf(stderr, "crv: constraint %d of %d (line %d) failed "
-                    "(oob=%d)\n", ci, P->ncons, P->cons[ci].line, P->oob);
+                    "(oob=%d)\n", ci, P->ncons, P->cons[ci].loc.first_line, P->oob);
          break;
       }
       else if (P->work > P->budget) {
@@ -9039,6 +9056,89 @@ static sres_t solve_soft(crv_t *c, const bool *all, sol_t *out)
 
 static crv_result_t solve_all(crv_t *c);
 
+// Mark in KEEP the constraints which are needed to make the problem
+// unsatisfiable: each is removed in turn and stays removed unless the
+// problem is then solvable.  Constraints already dead are not marked.
+static void unsat_core(crv_t *c, const bool *active, bool *keep)
+{
+   // The searches draw random numbers: leave the stream as it was
+   uint64_t rng_save[4];
+   memcpy(rng_save, rng_s, sizeof(rng_save));
+   const bool ready_save = rng_ready;
+
+   bool *was = NEW(bool, c->ncons);
+   for (unsigned i = 0; i < c->ncons; i++) {
+      was[i] = c->cons[i].dead;
+      if (was[i])
+         continue;
+
+      c->cons[i].dead = true;
+      sol_t t = { 0 };
+      if (solve_once(c, active, &t) == S_SAT) {
+         sol_free(&t);
+         c->cons[i].dead = false;   // Needed to be unsatisfiable
+      }
+   }
+
+   for (unsigned i = 0; i < c->ncons; i++) {
+      keep[i] = !was[i] && !c->cons[i].dead;
+      c->cons[i].dead = was[i];
+   }
+   free(was);
+
+   memcpy(rng_s, rng_save, sizeof(rng_save));
+   rng_ready = ready_save;
+}
+
+bool crv_unsat_core(crv_t *c, crv_core_t *out)
+{
+   memset(out, 0, sizeof(*out));
+
+   // Each search costs a solve: a problem with very many constraints is
+   // not worth taking apart
+   const unsigned max_cons = 256;
+   if (c->ncons > max_cons)
+      return false;
+
+   // The soft constraints were given up before the call failed
+   bool *active = NEW(bool, c->nsoft);
+   bool *keep = NEW(bool, c->ncons);
+
+   unsat_core(c, active, keep);
+
+   for (unsigned i = 0; i < c->ncons; i++) {
+      if (!keep[i])
+         continue;
+
+      const loc_t *loc = &(c->cons[i].loc);
+      if (loc->first_line == 0 || loc->file_ref == FILE_INVALID) {
+         out->unlocated++;
+         continue;
+      }
+
+      bool dup = false;
+      for (unsigned k = 0; k < out->shown && !dup; k++)
+         dup = loc_eq(loc, &(out->loc[k]));
+      if (dup)
+         continue;
+
+      if (out->shown < CRV_CORE_MAX)
+         out->loc[out->shown++] = *loc;
+      out->total++;
+   }
+
+   for (unsigned i = 0; i < c->ncons; i++) {
+      if (c->cons[i].soft >= 0 && !c->cons[i].dead)
+         out->nsoft++;
+   }
+
+   out->minimal = true;
+
+   free(keep);
+   free(active);
+   return out->total + out->unlocated > 0;
+}
+
 crv_result_t crv_solve2(crv_t *c)
 {
    if (c->bad)
@@ -9078,7 +9178,7 @@ static crv_result_t solve_all(crv_t *c)
 {
    if (debug_level() == 2) {
       for (unsigned i = 0; i < c->ncons; i++) {
-         fprintf(stderr, "crv: constraint %u line %d: ", i, c->cons[i].line);
+         fprintf(stderr, "crv: constraint %u line %d: ", i, c->cons[i].loc.first_line);
          debug_node(c, c->cons[i].root, 0);
          fprintf(stderr, "\n");
       }
@@ -9121,33 +9221,18 @@ static crv_result_t solve_all(crv_t *c)
    }
 
    if (!ok && debug_level()) {
-      // Report a minimal unsatisfiable set of the constraints by removing
-      // those which are not needed to make the problem unsatisfiable
-      bool *was = NEW(bool, c->ncons);
-      for (unsigned i = 0; i < c->ncons; i++) {
-         was[i] = c->cons[i].dead;
-         if (was[i])
-            continue;
-
-         c->cons[i].dead = true;
-         sol_t t = { 0 };
-         if (solve_once(c, active, &t) == S_SAT) {
-            sol_free(&t);
-            c->cons[i].dead = false;   // Needed to be unsatisfiable
-         }
-      }
+      bool *keep = NEW(bool, c->ncons);
+      unsat_core(c, active, keep);
 
       for (unsigned i = 0; i < c->ncons; i++) {
-         if (!was[i] && !c->cons[i].dead)
-         {
+         if (keep[i]) {
             fprintf(stderr, "crv: unsatisfiable core includes the constraint "
-                    "on line %d: ", c->cons[i].line);
+                    "on line %d: ", c->cons[i].loc.first_line);
             debug_node(c, c->cons[i].root, 0);
             fprintf(stderr, "\n");
          }
-         c->cons[i].dead = was[i];
       }
-      free(was);
+      free(keep);
 
       for (unsigned v = 0; v < c->nvars; v++) {
          const cvar_t *cv = &c->vars[v];

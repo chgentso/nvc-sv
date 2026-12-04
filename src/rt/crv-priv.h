@@ -19,6 +19,7 @@
 #define _RT_CRV_PRIV_H
 
 #include "prim.h"
+#include "diag.h"
 #include "rt/crv.h"
 
 // The graph of the constraint solver: shared by the solver and the
@@ -109,7 +110,7 @@ typedef struct {
    crv_node_t  idx;
    unsigned    first, count;
    bool        dead;       // Soft constraint discarded by disable soft
-   int         line;       // Source line for NVC_CRV_DEBUG
+   loc_t       loc;        // Where it was written, first_line 0 if unknown
 } ccons_t;
 
 typedef struct {

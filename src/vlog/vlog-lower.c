@@ -143,6 +143,7 @@ typedef struct {
    bool           crv_signed;
    int            crv_stage;    // 1 while solving the arguments of calls
    bool           crv_staged;   // Calls with random arguments are staged
+   int            crv_unchecked; // randomize() is a statement: 1, or 2 under void'
    int            crv_nindex;
    struct {
       vlog_node_t decl;
@@ -440,7 +441,8 @@ static void vlog_lower_dispatch(mir_unit_t *mu, object_t *obj);
 static void vlog_lower_crv_dispatch(mir_unit_t *mu, object_t *obj);
 static mir_value_t vlog_lower_randomize(vlog_gen_t *g, vlog_node_t v);
 static mir_value_t vlog_lower_std_randomize(vlog_gen_t *g, vlog_node_t v);
-static void vlog_lower_unchecked_randomize(vlog_gen_t *g, vlog_node_t v);
+static void vlog_lower_unchecked_randomize(vlog_gen_t *g, vlog_node_t v,
+                                           bool discarded);
 static mir_value_t vlog_lower_crv_mode(vlog_gen_t *g, vlog_node_t v);
 static mir_value_t vlog_crv_to_offset(vlog_gen_t *g, mir_value_t value);
 static mir_value_t vlog_crv_from_offset(vlog_gen_t *g, mir_value_t value,
@@ -25817,7 +25819,17 @@ static mir_value_t vlog_crv_expr(vlog_gen_t *g, vlog_node_t v, unsigned width,
                                  bool is_signed);
 static void vlog_crv_items(vlog_gen_t *g, vlog_node_t v, mir_value_t guard,
                            mir_value_t *sink);
-static __thread int crv_cur_line = 0;   // Source line of the constraint item lowered
+static __thread loc_t crv_cur_loc;   // Location of the constraint item lowered
+
+static mir_value_t vlog_crv_loc(vlog_gen_t *g, const loc_t *loc)
+{
+   // A location is eight bytes: it goes to the solver as one argument for the
+   // report of a randomize() that fails.  Zero is no location.
+   int64_t packed = 0;
+   if (loc != NULL && !loc_invalid_p(loc) && loc->first_line != 0)
+      memcpy(&packed, loc, sizeof(*loc));
+   return mir_const(g->mu, mir_offset_type(g->mu), packed);
+}
 
 static bool vlog_crv_in_objects(vlog_gen_t *g)
 {
@@ -31173,7 +31185,7 @@ static void vlog_crv_emit(vlog_gen_t *g, mir_value_t guard, mir_value_t node,
       sink[soft] = vlog_crv_and(g, sink[soft], full);
    else
       CRV4(g, CRV_OP_REQUIRE, g->crv_ctx, full, vlog_crv_int(g, soft),
-           vlog_crv_int(g, crv_cur_line));
+           vlog_crv_loc(g, &crv_cur_loc));
 }
 
 static void vlog_crv_unique(vlog_gen_t *g, vlog_node_t v)
@@ -31632,12 +31644,14 @@ static void vlog_crv_foreach_assoc(vlog_gen_t *g, vlog_node_t v,
 
    g->crv_nindex = saved_nindex;
 
-   CRV5(g, CRV_OP_FOREACH, g->crv_ctx, array, flat,
-        vlog_crv_guarded(g, guard, body[0]), vlog_crv_int(g, 0));
+   CRV6(g, CRV_OP_FOREACH, g->crv_ctx, array, flat,
+        vlog_crv_guarded(g, guard, body[0]), vlog_crv_int(g, 0),
+        vlog_crv_loc(g, vlog_loc(v)));
 
    if (!mir_is_null(body[1]))
-      CRV5(g, CRV_OP_FOREACH, g->crv_ctx, array, flat,
-           vlog_crv_guarded(g, guard, body[1]), vlog_crv_int(g, 1));
+      CRV6(g, CRV_OP_FOREACH, g->crv_ctx, array, flat,
+           vlog_crv_guarded(g, guard, body[1]), vlog_crv_int(g, 1),
+           vlog_crv_loc(g, vlog_loc(v)));
 }
 
 static void vlog_crv_objects_level(vlog_gen_t *g, vlog_node_t v,
@@ -31902,12 +31916,14 @@ static void vlog_crv_nest_foreach_leaf(vlog_gen_t *g, vlog_node_t v,
 
    g->crv_nindex = saved_nindex;
 
-   CRV5(g, CRV_OP_FOREACH, g->crv_ctx, array, flat,
-        vlog_crv_guarded(g, guard, body[0]), vlog_crv_int(g, 0));
+   CRV6(g, CRV_OP_FOREACH, g->crv_ctx, array, flat,
+        vlog_crv_guarded(g, guard, body[0]), vlog_crv_int(g, 0),
+        vlog_crv_loc(g, vlog_loc(v)));
 
    if (!mir_is_null(body[1]))
-      CRV5(g, CRV_OP_FOREACH, g->crv_ctx, array, flat,
-           vlog_crv_guarded(g, guard, body[1]), vlog_crv_int(g, 1));
+      CRV6(g, CRV_OP_FOREACH, g->crv_ctx, array, flat,
+           vlog_crv_guarded(g, guard, body[1]), vlog_crv_int(g, 1),
+           vlog_crv_loc(g, vlog_loc(v)));
 }
 
 static void vlog_crv_nest_foreach_level(vlog_gen_t *g, vlog_node_t v,
@@ -32231,12 +32247,14 @@ static void vlog_crv_foreach(vlog_gen_t *g, vlog_node_t v, mir_value_t guard)
 
    g->crv_nindex = saved_nindex;
 
-   CRV5(g, CRV_OP_FOREACH, g->crv_ctx, array, flat,
-        vlog_crv_guarded(g, guard, body[0]), vlog_crv_int(g, 0));
+   CRV6(g, CRV_OP_FOREACH, g->crv_ctx, array, flat,
+        vlog_crv_guarded(g, guard, body[0]), vlog_crv_int(g, 0),
+        vlog_crv_loc(g, vlog_loc(v)));
 
    if (!mir_is_null(body[1]))
-      CRV5(g, CRV_OP_FOREACH, g->crv_ctx, array, flat,
-           vlog_crv_guarded(g, guard, body[1]), vlog_crv_int(g, 1));
+      CRV6(g, CRV_OP_FOREACH, g->crv_ctx, array, flat,
+           vlog_crv_guarded(g, guard, body[1]), vlog_crv_int(g, 1),
+           vlog_crv_loc(g, vlog_loc(v)));
 }
 
 static void vlog_crv_null_cb(vlog_node_t v, void *ctx)
@@ -32464,7 +32482,7 @@ static mir_value_t vlog_crv_inrange_node(vlog_gen_t *g, vlog_node_t e)
 static void vlog_crv_items(vlog_gen_t *g, vlog_node_t v, mir_value_t guard,
                            mir_value_t *sink)
 {
-   crv_cur_line = vlog_loc(v)->first_line;
+   crv_cur_loc = *vlog_loc(v);
 
    switch (vlog_kind(v)) {
    case V_CONS_EXPR:
@@ -34690,6 +34708,9 @@ static mir_value_t vlog_lower_randomize(vlog_gen_t *g, vlog_node_t v)
    vlog_node_t prefix = vlog_value(v);
    vlog_node_t class = vlog_get_type(prefix);
 
+   const int unchecked = g->crv_unchecked;
+   g->crv_unchecked = 0;
+
    mir_value_t obj = vlog_kind(prefix) == V_THIS
       ? vlog_lower_this(g) : vlog_lower_rvalue(g, prefix);
 
@@ -34770,7 +34791,9 @@ static mir_value_t vlog_lower_randomize(vlog_gen_t *g, vlog_node_t v)
       vlog_crv_call_phase(g, class, obj, ctx1, CRV_PHASE_BUILD1);
       vlog_crv_inline_items(g, v, obj);
 
-      mir_value_t ok1 = CRV1(g, CRV_OP_SOLVE, ctx1);
+      mir_value_t ok1 = CRV3(g, CRV_OP_SOLVE, ctx1,
+                             vlog_crv_int(g, unchecked),
+                             vlog_crv_loc(g, vlog_loc(class)));
 
       mir_block_t keep_bb = mir_add_block(g->mu);
       fail_bb = mir_add_block(g->mu);
@@ -34810,7 +34833,8 @@ static mir_value_t vlog_lower_randomize(vlog_gen_t *g, vlog_node_t v)
 
    vlog_crv_inline_items(g, v, obj);
 
-   mir_value_t ok = CRV1(g, CRV_OP_SOLVE, ctx);
+   mir_value_t ok = CRV3(g, CRV_OP_SOLVE, ctx, vlog_crv_int(g, unchecked),
+                         vlog_crv_loc(g, vlog_loc(class)));
 
    if (!mir_is_null(seed_ptr))
       vlog_crv_seed_end(g, seed_ptr, seed_in);
@@ -34850,28 +34874,22 @@ static mir_value_t vlog_lower_randomize(vlog_gen_t *g, vlog_node_t v)
    return mir_build_load(g->mu, result);
 }
 
-static void vlog_lower_unchecked_randomize(vlog_gen_t *g, vlog_node_t v)
+static void vlog_lower_unchecked_randomize(vlog_gen_t *g, vlog_node_t v,
+                                           bool discarded)
 {
-   // A call whose result is not looked at: a failure is easy to miss, so
-   // say so (18.6.1)
+   // A call whose result is not looked at: the solver says so when it fails
+   // (18.6.1), as a warning unless the result is discarded with void'
 
-   mir_value_t ok = vlog_lower_rvalue(g, v);
-
-   mir_block_t fail_bb = mir_add_block(g->mu);
-   mir_block_t done_bb = mir_add_block(g->mu);
-
-   mir_build_cond(g->mu, vlog_lower_test(g, ok), done_bb, fail_bb);
-
-   mir_set_cursor(g->mu, fail_bb, MIR_APPEND);
-   vlog_report_warning(g, v, "randomize() failed and the result is not "
-                       "checked");
-   mir_build_jump(g->mu, done_bb);
-
-   mir_set_cursor(g->mu, done_bb, MIR_APPEND);
+   g->crv_unchecked = discarded ? 2 : 1;
+   (void)vlog_lower_rvalue(g, v);
+   g->crv_unchecked = 0;
 }
 
 static mir_value_t vlog_lower_std_randomize(vlog_gen_t *g, vlog_node_t v)
 {
+   const int unchecked = g->crv_unchecked;
+   g->crv_unchecked = 0;
+
    mir_value_t ctx = CRV0(g, CRV_OP_BEGIN);
 
    vlog_gen_t saved = *g;
@@ -35148,7 +35166,8 @@ static mir_value_t vlog_lower_std_randomize(vlog_gen_t *g, vlog_node_t v)
    for (int i = 0; i < nstmts; i++)
       vlog_crv_items(g, vlog_stmt(v, i), MIR_NULL_VALUE, NULL);
 
-   mir_value_t ok = CRV1(g, CRV_OP_SOLVE, ctx);
+   mir_value_t ok = CRV3(g, CRV_OP_SOLVE, ctx, vlog_crv_int(g, unchecked),
+                         vlog_crv_loc(g, NULL));
 
    mir_block_t store_bb = mir_add_block(g->mu);
    mir_block_t done_bb = mir_add_block(g->mu);
@@ -37296,7 +37315,7 @@ static bool vlog_lower_one_stmt(vlog_gen_t *g, vlog_node_t s, gen_stack_t *gs)
    switch (vlog_kind(s)) {
    case V_METHOD_CALL:
       if (vlog_subkind(s) == V_METHOD_RANDOMIZE)
-         vlog_lower_unchecked_randomize(g, s);
+         vlog_lower_unchecked_randomize(g, s, false);
       else
          vlog_lower_method_call(g, s);
       break;
@@ -37304,9 +37323,10 @@ static bool vlog_lower_one_stmt(vlog_gen_t *g, vlog_node_t s, gen_stack_t *gs)
       vlog_lower_rvalue(g, s);
       break;
    case V_VOID_CALL:
-      if (vlog_kind(vlog_value(s)) == V_METHOD_CALL
-          && vlog_subkind(vlog_value(s)) == V_METHOD_RANDOMIZE)
-         vlog_lower_unchecked_randomize(g, vlog_value(s));
+      if ((vlog_kind(vlog_value(s)) == V_METHOD_CALL
+           && vlog_subkind(vlog_value(s)) == V_METHOD_RANDOMIZE)
+          || vlog_kind(vlog_value(s)) == V_STD_RANDOMIZE)
+         vlog_lower_unchecked_randomize(g, vlog_value(s), true);
       else
          vlog_lower_rvalue(g, vlog_value(s));
       break;
@@ -37398,9 +37418,11 @@ static bool vlog_lower_one_stmt(vlog_gen_t *g, vlog_node_t s, gen_stack_t *gs)
    case V_CASE:
       vlog_lower_case(g, s, gs);
       break;
+   case V_STD_RANDOMIZE:
+      vlog_lower_unchecked_randomize(g, s, false);
+      break;
    case V_PREFIX:
    case V_POSTFIX:
-   case V_STD_RANDOMIZE:
       vlog_lower_rvalue(g, s);
       break;
    case V_RANDCASE:

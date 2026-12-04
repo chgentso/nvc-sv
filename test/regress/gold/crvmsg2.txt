@@ -1,0 +1,7 @@
+randomize() failed and the result is checked
+randomized object: class Item
+crvmsg2.sv:5: x > 100
+crvmsg2.sv:12: x < 50
+soft constraints given up: 1
+crvmsg2.sv:12
+PASSED
