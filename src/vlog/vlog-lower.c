@@ -44377,7 +44377,12 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
    st->is_gen_body = is_gen_body;
    st->islands_enabled = islands_enabled;
 
-   if (is_gen_body && islands_enabled && parent != NULL)
+   // --2state=islands finds the processes of a generate block by the
+   // module that owns it, whichever engine runs them
+   if (is_gen_body && parent != NULL
+       && (islands_enabled
+           || (!sv_elab_only && opt_get_int(OPT_TWO_STATE) == TWO_STATE_ISLANDS
+               && !opt_get_int(OPT_DEBUG_STMTS))))
       vlog_island_register_gen_scope(mc, qual, parent);
 
    const bool island_cover_fb =
