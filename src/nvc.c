@@ -205,8 +205,11 @@ static void ensure_model_for_run(cmd_state_t *state, tree_t top,
                                  svsim_plan_t *access_plan)
 {
    if (state->model != NULL) {
-      if (!mir_persist_has_elab_meta(state->mir)
-          || mir_persist_fp_matches_context(state->mir, top, cover)) {
+      // A model that has been reset already (an earlier -i or --do) holds
+      // the state of that run and cannot be reset a second time
+      if (!model_was_reset(state->model)
+          && (!mir_persist_has_elab_meta(state->mir)
+              || mir_persist_fp_matches_context(state->mir, top, cover))) {
          mir_replay_svsim_plan(state->mir, access_plan);
          return;
       }

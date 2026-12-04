@@ -274,6 +274,7 @@ typedef struct _rt_model {
    bool               liveness;
    bool               sv_poll_mem_dirty;
    bool               sv_poll_susp_dirty;
+   bool               was_reset;
    bool               mt_sva_enabled;
    uint32_t           sva_mt_skip;
    unsigned           ndeferred;
@@ -4018,9 +4019,19 @@ static void create_processes(rt_model_t *m, rt_scope_t *s)
    }
 }
 
+bool model_was_reset(rt_model_t *m)
+{
+   return m->was_reset;
+}
+
 void model_reset(rt_model_t *m)
 {
    MODEL_ENTRY(m);
+
+   // A model holds the state of one simulation run: its processes and
+   // thread TLAB are created here and not released until model_free
+   assert(!m->was_reset);
+   m->was_reset = true;
 
    // Re-read options as these may have changed
    m->stop_delta = opt_get_int(OPT_STOP_DELTA);
