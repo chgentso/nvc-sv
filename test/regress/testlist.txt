@@ -3765,3 +3765,4 @@ crvmsg4         verilog,gold
 crvmsg5         verilog,gold
 crvmsg6         shell
 wave_bigarr1    shell
+wave_vlog_mem1  shell

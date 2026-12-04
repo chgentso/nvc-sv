@@ -144,6 +144,8 @@ typedef struct _wave_dumper {
    unsigned       tap_free;
    void          *scratch;     // Reused by the format callbacks
    size_t         scratch_size;
+   unsigned       nskipped;     // Unpacked arrays which are not dumped
+   char          *skipped[4];   // Names of the first few
 } wave_dumper_t;
 
 static glob_array_t incl;
@@ -1573,8 +1575,18 @@ static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
       return;
    }
 
-   if (vlog_ranges(v) > 0)
-      return;   // Unpacked array: not supported
+   if (vlog_ranges(v) > 0) {
+      // Unpacked array: not supported
+      if (wd->nskipped < ARRAY_LEN(wd->skipped)) {
+         LOCAL_TEXT_BUF path = tb_new();
+         get_path_name(scope, path);
+         tb_append(path, ':');
+         tb_istr(path, vlog_ident(v));
+         wd->skipped[wd->nskipped] = tb_claim(path);
+      }
+      wd->nskipped++;
+      return;
+   }
 
    vlog_node_t type = vlog_type(v);
    vlog_node_t d0 = NULL;
@@ -1983,6 +1995,22 @@ void wave_dumper_restart(wave_dumper_t *wd, rt_model_t *m, jit_t *jit)
       tb_free(wd->gtkw->hier);
       free(wd->gtkw);
       wd->gtkw = NULL;
+   }
+
+   if (wd->nskipped > 0) {
+      LOCAL_TEXT_BUF tb = tb_new();
+      const unsigned nshown = MIN(wd->nskipped, ARRAY_LEN(wd->skipped));
+      for (unsigned i = 0; i < nshown; i++) {
+         tb_printf(tb, "%s%s", i > 0 ? ", " : "", wd->skipped[i]);
+         free(wd->skipped[i]);
+         wd->skipped[i] = NULL;
+      }
+      if (wd->nskipped > nshown)
+         tb_printf(tb, " and %u more", wd->nskipped - nshown);
+
+      notef("not dumped to the waveform: %u unpacked array%s (memories): %s",
+            wd->nskipped, wd->nskipped == 1 ? "" : "s", tb_get(tb));
+      wd->nskipped = 0;
    }
 
    if (wd->dumped.count == 0)

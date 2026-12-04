@@ -12,7 +12,7 @@ export NVC_SVSIM_STRICT=1
 
 nodebug() {
   grep -v -e '^\*\* Debug:' -e '\$finish called' -e '^   Initial procedure' \
-     -e '^SVSIM' -e 'Note: .*visible' -e 'writing .* waveform' || true
+     -e '^SVSIM' -e 'Note: .*visible' -e 'Note: not dumped to the waveform' -e 'writing .* waveform' || true
 }
 strip_date() { sed '/^\$date/,/^\$end/d' $1 > $2; }
 
