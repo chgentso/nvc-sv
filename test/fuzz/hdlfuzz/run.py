@@ -143,6 +143,16 @@ CONFIGS: Dict[str, Config] = {c.name: c for c in (
     Config("isl2s", elab_args=("--2state",)),
     Config("svsimisl2s", elab_args=("--sv-engine=fast", "--2state"),
            waves=False, needs=("sv_engine",), svsim=True),
+    # --2state=all with --2state-time0 (level-sensitive always blocks run
+    # once at time zero); compare against "ref2st0" (HDLFUZZ_REF)
+    Config("ref2st0", elab_args=("--rtl-islands=off", "--2state=all",
+                                 "--2state-time0"),
+           needs=("rtl_islands", "two_state_time0")),
+    Config("default2st0", elab_args=("--2state=all", "--2state-time0"),
+           needs=("two_state_time0",)),
+    Config("svsim2st0", elab_args=("--sv-engine=fast", "--2state=all",
+                                   "--2state-time0"),
+           waves=False, needs=("sv_engine", "two_state_time0"), svsim=True),
     Config("icarus", tool="icarus"),
     Config("verilator", tool="verilator", waves=False),
     # The late-observer probe (test/vpi/vpi_probe.c, test/vhpi/vhpi_probe.c):
@@ -406,6 +416,7 @@ def probe_build(build: Build, tools_env=None):
     build.caps = {"report_order": "--report-order" in text,
                   "rtl_islands": "--rtl-islands" in text,
                   "no_island_fast": "--no-island-fast" in text,
+                  "two_state_time0": "--2state-time0" in text,
                   "sv_engine": "--sv-engine" in text,
                   # svsim runs with waveforms and plug-ins (no fallback)
                   "svsim_wave": re.search(r"also\s+with\s+--wave", text)

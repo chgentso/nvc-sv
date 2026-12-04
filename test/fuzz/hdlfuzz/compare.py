@@ -1143,7 +1143,7 @@ def compare_reports_sv(res_a, res_b, ieee=False):
 
     fa, fb = fz_lines(res_a.text), fz_lines(res_b.text)
     ea, eb = sv_monitor_events(fa), sv_monitor_events(fb)
-    two = res_a.config.endswith("2s")
+    two = res_a.config.endswith(("2s", "2st0"))
     for n in set(ea) | set(eb):
         # a monitor which printed nothing at time 0 in either run starts
         # from the initial value of a 4-state variable, so a change and
