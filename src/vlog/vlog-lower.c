@@ -38089,12 +38089,17 @@ static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
       vlog_node_t blk = vlog_stmt(v, 0);
       vlog_node_t body = vlog_stmt(blk, 0);
       vlog_node_t timing = vlog_stmt(blk, 1);
+      // The wait resumes in its own block: a resume block is an entry
+      // point of the process and must not also be a branch target.
       mir_block_t eng_wait_bb = mir_add_block(g->mu);
+      mir_block_t eng_wake_bb = mir_add_block(g->mu);
       mir_block_t body_bb = mir_add_block(g->mu);
       mir_build_cond(g->mu, mir_build_load(g->mu, comb_rep_owned),
                      eng_wait_bb, body_bb);
       mir_set_cursor(g->mu, eng_wait_bb, MIR_APPEND);
-      mir_build_wait(g->mu, body_bb);
+      mir_build_wait(g->mu, eng_wake_bb);
+      mir_set_cursor(g->mu, eng_wake_bb, MIR_APPEND);
+      mir_build_jump(g->mu, body_bb);
       mir_set_cursor(g->mu, body_bb, MIR_APPEND);
       vlog_emit_checker_kernel_begin(g);
       (void)vlog_lower_one_stmt(g, body, &gs);

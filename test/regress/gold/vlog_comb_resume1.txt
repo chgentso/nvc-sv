@@ -1,0 +1,3 @@
+bad a=11 @2
+bad a=11 @4
+PASSED
