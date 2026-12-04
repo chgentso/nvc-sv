@@ -1,0 +1,2 @@
+negedge rst_b at 0
+t=1 r=ffffffff

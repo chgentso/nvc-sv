@@ -11025,6 +11025,37 @@ static void island_reset_out_sig(rt_model_t *m, rt_island_t *isl,
                               s->width * s->nelems);
 }
 
+// The continuous assignments of an island not settled before time zero
+// (island_eligible_sv_reset) first drive their outputs when the island is
+// evaluated in the first delta cycle.  Without islands they are evaluated
+// before time zero and give the nets an event when the simulation starts
+// (fire_init_events), so a flip-flop with an asynchronous reset that is
+// active from the start is reset at time zero: the outputs have the same
+// event, and their changes in the first delta cycle arm the edges of the
+// processes that wait for them (island_sv_edge_armed)
+static void island_unsettled_init_events(rt_island_mgr_t *mgr,
+                                         rt_island_t *isl)
+{
+   if (isl->eval_handle == JIT_HANDLE_INVALID)
+      return;
+
+   const uint32_t skip = RT_ISIG_PRUNED | RT_ISIG_RESET_LATE
+      | RT_ISIG_PROC_COMB | RT_ISIG_FF_WRITTEN;
+   const uint32_t nouts = mgr->hier_built ? isl->n_ext_out_sigs
+      : isl->n_out_sigs;
+   for (uint32_t j = 0; j < nouts; j++) {
+      const uint32_t idx = mgr->hier_built ? isl->ext_out_sigs[j]
+         : isl->out_sigs[j];
+      rt_island_sig_t *s = &(isl->sigs[idx]);
+      if (s->sig != NULL && (s->flags & RT_ISIG_COMB_WRITTEN)
+          && !(s->flags & skip))
+         rt_model_add_init_event(mgr->model, s->sig, s->sig_offset,
+                                 s->width * s->nelems);
+   }
+
+   island_mark_dirty(isl);
+}
+
 static bool island_sv_reset_snapshot(jit_t *jit, rt_island_t *isl,
                                      tlab_t *tlab)
 {
@@ -11062,6 +11093,8 @@ bool rt_island_eval_sv_reset(jit_t *jit, rt_model_t *m, rt_island_mgr_t *mgr,
              && isl->reset_eval_handle != JIT_HANDLE_INVALID
              && !island_sv_reset_snapshot(jit, isl, tlab))
             return false;
+         if (first_pass && !isl->is_vhdl)
+            island_unsettled_init_events(mgr, isl);
          continue;
       }
 

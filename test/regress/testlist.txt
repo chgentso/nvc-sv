@@ -3748,3 +3748,4 @@ wavevlogtypes1 shell
 vlog_comb_resume1 verilog,gold
 wavevlogport3 shell
 vlog_finish_step1 shell
+vlog_2state_isl7 shell
