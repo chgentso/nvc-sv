@@ -381,7 +381,8 @@ bool access_has_non_cover_specs(void)
    return false;
 }
 
-access_level_t access_match_path(const char *path, const char **why)
+static access_level_t match_path(const char *path, bool wave,
+                                 const char **why)
 {
    access_finalise();
 
@@ -393,6 +394,11 @@ access_level_t access_match_path(const char *path, const char **why)
       const int group = specs.items[i].group;
       access_level_t level = ACCESS_NONE;
       const char *level_why = NULL;
+      if (group == GROUP_WAVE && !wave) {
+         while (i < specs.count && specs.items[i].group == group)
+            i++;
+         continue;
+      }
       for (; i < specs.count && specs.items[i].group == group; i++) {
          const access_spec_t *s = &(specs.items[i]);
          if (!access_glob_match(s->glob, path))
@@ -411,6 +417,16 @@ access_level_t access_match_path(const char *path, const char **why)
       *why = best_why;
 
    return best;
+}
+
+access_level_t access_match_path(const char *path, const char **why)
+{
+   return match_path(path, true, why);
+}
+
+access_level_t access_match_path_nowave(const char *path, const char **why)
+{
+   return match_path(path, false, why);
 }
 
 void access_set_report(const char *fname)

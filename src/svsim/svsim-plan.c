@@ -1207,7 +1207,14 @@ static access_level_t block_level_ex(svsim_plan_t *p, const plan_block_t *pb,
       decl_path(pb, decl, tb);
 
       const char *spec = NULL;
-      const access_level_t ol = access_match_path(tb_get(tb), &spec);
+      // The waveform dump does not write memories, so --wave alone is no
+      // reason to keep one visible
+      const vlog_kind_t dk = vlog_kind(decl);
+      const bool memory = (dk == V_VAR_DECL || dk == V_NET_DECL)
+         && vlog_ranges(decl) > 0;
+      const access_level_t ol = memory
+         ? access_match_path_nowave(tb_get(tb), &spec)
+         : access_match_path(tb_get(tb), &spec);
       if (ol > level) {
          level = ol;
          *kind = OBS_OPTION;

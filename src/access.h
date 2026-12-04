@@ -76,6 +76,11 @@ bool access_is_explicit(void);
 // dotted path in lower case) and the specification which gave it
 access_level_t access_match_path(const char *path, const char **why);
 
+// As above but ignoring what --wave implies: for an object the waveform
+// dump skips, such as an unpacked array, which should not be kept visible
+// only for the dump
+access_level_t access_match_path_nowave(const char *path, const char **why);
+
 // Whether any access specification or implied set names signals by glob
 bool access_has_specs(void);
 
