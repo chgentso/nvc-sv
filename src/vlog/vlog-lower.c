@@ -37955,9 +37955,25 @@ static void vlog_lower_always_time0(vlog_gen_t *g, vlog_node_t v,
    // rotated: the body runs once when the process starts and then after
    // each event, with the same wait as without --2state-time0.  A process
    // whose block an engine owns (OWNED) only waits
+   //
+   // The run at time zero stands for the change of the inputs from x, so
+   // the event an input has when the simulation starts (fire_init_events),
+   // a change from the 0 it held before it was first driven, does not run
+   // the block again when no event expression has changed since that run:
+   // the block runs once at time zero as in four-state simulation and as
+   // the arm snapshot of an island or svsim skips it
    vlog_node_t timing = vlog_stmt(v, 0);
+   vlog_node_t ctrl = vlog_value(timing);
    mir_block_t body_bb = mir_add_block(g->mu);
    mir_block_t wait_bb = mir_add_block(g->mu);
+   mir_type_t t_bool = mir_bool_type(g->mu);
+
+   const int nevents = vlog_params(ctrl);
+   mir_value_t *snaps LOCAL = xcalloc_array(nevents, sizeof(mir_value_t));
+
+   mir_value_t first = mir_add_var(g->mu, t_bool, MIR_NULL_STAMP,
+                                   ident_uniq("time0_first"), 0);
+   mir_build_store(g->mu, first, mir_const(g->mu, t_bool, 0));
 
    if (!mir_is_null(owned)) {
       mir_block_t first_bb = mir_add_block(g->mu);
@@ -37965,8 +37981,26 @@ static void vlog_lower_always_time0(vlog_gen_t *g, vlog_node_t v,
       mir_set_cursor(g->mu, first_bb, MIR_APPEND);
    }
 
+   // Only integral values are compared
+   mir_value_t *cur LOCAL = xcalloc_array(nevents, sizeof(mir_value_t));
+   bool can_snap = true;
+   for (int i = 0; i < nevents && can_snap; i++) {
+      cur[i] = vlog_lower_rvalue(g, vlog_value(vlog_param(ctrl, i)));
+      can_snap = mir_is(g->mu, cur[i], MIR_TYPE_VEC2)
+         || mir_is(g->mu, cur[i], MIR_TYPE_VEC4);
+   }
+
+   if (can_snap) {
+      for (int i = 0; i < nevents; i++) {
+         snaps[i] = mir_add_var(g->mu, mir_get_type(g->mu, cur[i]),
+                                MIR_NULL_STAMP, ident_uniq("time0_snap"), 0);
+         mir_build_store(g->mu, snaps[i], cur[i]);
+      }
+      mir_build_store(g->mu, first, mir_const(g->mu, t_bool, 1));
+   }
+
    // As after the wait of a static event control
-   if (g->static_ctrl == vlog_value(timing))
+   if (g->static_ctrl == ctrl)
       vlog_emit_checker_kernel_begin(g);
    mir_build_jump(g->mu, body_bb);
 
@@ -37980,10 +38014,35 @@ static void vlog_lower_always_time0(vlog_gen_t *g, vlog_node_t v,
    mir_set_cursor(g->mu, wait_bb, MIR_APPEND);
    gen_stack_t *saved = g->wait_gs;
    g->wait_gs = gs;
-   vlog_lower_timing_ctrl(g, vlog_value(timing));
+   vlog_lower_timing_ctrl(g, ctrl);
    g->wait_gs = saved;
-   if (!mir_block_finished(g->mu, MIR_NULL_BLOCK))
+   if (mir_block_finished(g->mu, MIR_NULL_BLOCK))
+      return;
+   else if (!can_snap) {
       mir_build_jump(g->mu, body_bb);
+      return;
+   }
+
+   // The first wake-up after the run at time zero
+   mir_block_t check_bb = mir_add_block(g->mu);
+   mir_build_cond(g->mu, mir_build_load(g->mu, first), check_bb, body_bb);
+
+   mir_set_cursor(g->mu, check_bb, MIR_APPEND);
+   mir_build_store(g->mu, first, mir_const(g->mu, t_bool, 0));
+
+   for (int i = 0; i < nevents; i++) {
+      vlog_node_t value = vlog_value(vlog_param(ctrl, i));
+      mir_value_t cur = vlog_lower_rvalue(g, value);
+      mir_value_t old = mir_build_load(g->mu, snaps[i]);
+      mir_type_t type = mir_get_type(g->mu, old);
+      mir_value_t same = mir_build_test(
+         g->mu, mir_build_binary(g->mu, MIR_VEC_CASE_EQ, type, old,
+                                 mir_build_cast(g->mu, type, cur)));
+      mir_block_t next_bb = i + 1 == nevents ? wait_bb : mir_add_block(g->mu);
+      mir_build_cond(g->mu, same, next_bb, body_bb);
+      if (i + 1 < nevents)
+         mir_set_cursor(g->mu, next_bb, MIR_APPEND);
+   }
 }
 
 static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
