@@ -3229,10 +3229,65 @@ static void svsim_t0_events(rt_model_t *m, rt_svsim_mgr_t *mgr)
 __attribute__((noinline))
 static void svsim_flush_defer_in(rt_svsim_mgr_t *mgr);
 
-static bool svsim_eval_inner(rt_model_t *m, rt_svsim_mgr_t *mgr, void *arg)
+// The latency-0 cones woken in the delta cycle that ran $finish (its
+// process slot and the settling of model_finish_settle): the continuous assignments
+// and port connections complete the cycle as the kernel assignments they
+// replace do, but a combinational process (always, always_comb, always @*)
+// woken by them would run only in another delta cycle, which the kernel
+// does not start.  Such cones stay dirty, so the time step ends there.
+// Runs are not used: a run may hold processes.
+static bool svsim_settle_l0_finish(rt_svsim_mgr_t *mgr)
 {
-   const svsim_slot_t slot = *(svsim_slot_t *)arg;
+   svsim_bits_t *b = &(mgr->l0);
+   u32_list_t held = AINIT;
+   unsigned passes = 0;
+   uint32_t last = UINT32_MAX;
+   bool ok = true;
 
+   for (;;) {
+      const uint32_t w = bits_first_word(b);
+      if (w >= b->nw)
+         break;
+
+      const uint32_t id = w * 64 + __builtin_ctzll(b->w[w]);
+      bits_clear(b, id);
+
+      if (mgr->disp[id].kind == SVSIM_CONE_COMB) {
+         APUSH(held, id);
+         continue;
+      }
+
+      if (last != UINT32_MAX && id <= last
+          && svsim_count_pass(mgr, &passes)) {
+         ok = false;
+         break;
+      }
+      last = id;
+
+      if (!svsim_call_l0(mgr, id, SVSIM_MODE_EXACT)) {
+         ok = false;
+         break;
+      }
+   }
+
+   for (unsigned i = 0; i < held.count; i++)
+      bits_set(b, held.items[i]);
+   ACLEAR(held);
+   return ok;
+}
+
+static inline __attribute__((always_inline))
+bool svsim_settle_l0_any(rt_svsim_mgr_t *mgr, bool finishing)
+{
+   return finishing ? svsim_settle_l0_finish(mgr) : svsim_settle_l0(mgr);
+}
+
+// The body of rt_svsim_eval and rt_svsim_eval_finish: `finishing` is a
+// constant in each, so the normal slots do not test it
+static inline __attribute__((always_inline))
+bool svsim_eval_slot(rt_model_t *m, rt_svsim_mgr_t *mgr, svsim_slot_t slot,
+                     bool finishing)
+{
    switch (slot) {
    case SVSIM_SLOT_UPDATE:
       // The cones of inputs changed in the update phase settle before the
@@ -3241,7 +3296,7 @@ static bool svsim_eval_inner(rt_model_t *m, rt_svsim_mgr_t *mgr, void *arg)
       // value is an event as for kernel assignments.
       if (unlikely(mgr->t0ev.count > 0))
          svsim_t0_events(m, mgr);
-      if (!mgr->t0_pending && !svsim_settle_l0(mgr))
+      if (!mgr->t0_pending && !svsim_settle_l0_any(mgr, finishing))
          return false;
       svsim_flush_publish(mgr);
       if (!mgr->t0_pending && unlikely(mgr->cc_dis_dirty.count > 0))
@@ -3274,7 +3329,7 @@ static bool svsim_eval_inner(rt_model_t *m, rt_svsim_mgr_t *mgr, void *arg)
          if (unlikely(mgr->defer_in.count > 0))
             svsim_flush_defer_in(mgr);
 
-         if (!svsim_settle_l0(mgr))
+         if (!svsim_settle_l0_any(mgr, finishing))
             return false;
 
          svsim_flush_publish(mgr);
@@ -3299,7 +3354,20 @@ static bool svsim_eval_inner(rt_model_t *m, rt_svsim_mgr_t *mgr, void *arg)
    return true;
 }
 
-bool rt_svsim_eval(rt_model_t *m, rt_svsim_mgr_t *mgr, svsim_slot_t slot)
+static bool svsim_eval_inner(rt_model_t *m, rt_svsim_mgr_t *mgr, void *arg)
+{
+   return svsim_eval_slot(m, mgr, *(svsim_slot_t *)arg, false);
+}
+
+static bool svsim_eval_finish_inner(rt_model_t *m, rt_svsim_mgr_t *mgr,
+                                    void *arg)
+{
+   return svsim_eval_slot(m, mgr, *(svsim_slot_t *)arg, true);
+}
+
+static inline __attribute__((always_inline))
+bool svsim_eval_common(rt_model_t *m, rt_svsim_mgr_t *mgr, svsim_slot_t slot,
+                       bool finishing)
 {
    if (mgr == NULL || !mgr->finished)
       return true;
@@ -3308,7 +3376,9 @@ bool rt_svsim_eval(rt_model_t *m, rt_svsim_mgr_t *mgr, svsim_slot_t slot)
 
    svsim_snapshot_shadows(mgr);
 
-   bool ok = svsim_run_guarded(m, mgr, svsim_eval_inner, &slot);
+   bool (*fn)(rt_model_t *, rt_svsim_mgr_t *, void *) =
+      finishing ? svsim_eval_finish_inner : svsim_eval_inner;
+   bool ok = svsim_run_guarded(m, mgr, fn, &slot);
    if (unlikely(mgr->slot_proc_tail)) {
       if (ok && mgr->report_hits.count > 0)
          svsim_run_report_hits(m, mgr);
@@ -3318,9 +3388,23 @@ bool rt_svsim_eval(rt_model_t *m, rt_svsim_mgr_t *mgr, svsim_slot_t slot)
          mgr->slot_proc_tail = false;
          return false;
       }
-      ok = svsim_run_guarded(m, mgr, svsim_eval_inner, &slot);
+      ok = svsim_run_guarded(m, mgr, fn, &slot);
    }
    return ok;
+}
+
+bool rt_svsim_eval(rt_model_t *m, rt_svsim_mgr_t *mgr, svsim_slot_t slot)
+{
+   return svsim_eval_common(m, mgr, slot, false);
+}
+
+bool rt_svsim_eval_finish(rt_model_t *m, rt_svsim_mgr_t *mgr,
+                          svsim_slot_t slot)
+{
+   // The update and process slots of the delta cycle that ran $finish
+   // (model_finish_settle): see svsim_settle_l0_finish
+   assert(slot != SVSIM_SLOT_NBA);
+   return svsim_eval_common(m, mgr, slot, true);
 }
 
 void rt_svsim_set_update_loop(rt_svsim_mgr_t *mgr, bool active)
@@ -3342,11 +3426,9 @@ bool rt_svsim_has_commits(rt_svsim_mgr_t *mgr)
    return mgr != NULL && mgr->commits.count > 0;
 }
 
-static bool svsim_commit_inner(rt_model_t *m, rt_svsim_mgr_t *mgr,
-                               void *arg)
+static inline __attribute__((always_inline))
+bool svsim_commit_body(rt_svsim_mgr_t *mgr, bool finishing)
 {
-   (void)m;
-   (void)arg;
 
    assert(mgr->phase == PHASE_AFTER);
 
@@ -3371,13 +3453,25 @@ static bool svsim_commit_inner(rt_model_t *m, rt_svsim_mgr_t *mgr,
    }
    mgr->glitches.count = 0;
 
-   if (!svsim_settle_l0(mgr))
+   if (!svsim_settle_l0_any(mgr, finishing))
       return false;
 
    svsim_flush_publish(mgr);
    if (unlikely(mgr->cc_dis_dirty.count > 0))
       svsim_flush_ccone_dis(mgr);
    return true;
+}
+
+static bool svsim_commit_inner(rt_model_t *m, rt_svsim_mgr_t *mgr,
+                               void *arg)
+{
+   return svsim_commit_body(mgr, false);
+}
+
+static bool svsim_commit_finish_inner(rt_model_t *m, rt_svsim_mgr_t *mgr,
+                                      void *arg)
+{
+   return svsim_commit_body(mgr, true);
 }
 
 void rt_svsim_commit(rt_model_t *m, rt_svsim_mgr_t *mgr)
@@ -3388,6 +3482,19 @@ void rt_svsim_commit(rt_model_t *m, rt_svsim_mgr_t *mgr)
    svsim_snapshot_shadows(mgr);
 
    (void)svsim_run_guarded(m, mgr, svsim_commit_inner, NULL);
+}
+
+void rt_svsim_commit_finish(rt_model_t *m, rt_svsim_mgr_t *mgr)
+{
+   // The NBA region of the time step that ran $finish: the combinational
+   // processes woken by the commits need another delta cycle, which is not
+   // run (svsim_settle_l0_finish)
+   if (mgr == NULL || mgr->error)
+      return;
+
+   svsim_snapshot_shadows(mgr);
+
+   (void)svsim_run_guarded(m, mgr, svsim_commit_finish_inner, NULL);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

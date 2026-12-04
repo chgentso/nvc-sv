@@ -5957,7 +5957,10 @@ static bool model_eval_comb(rt_model_t *m, bool finishing)
       // (and RTL islands woken by them)
       rt_svsim_set_update_loop(m->svsim, true);
       for (unsigned pass = 0; pass < 16; pass++) {
-         if (!rt_svsim_eval(m, m->svsim, SVSIM_SLOT_UPDATE)) {
+         const bool ok = finishing
+            ? rt_svsim_eval_finish(m, m->svsim, SVSIM_SLOT_UPDATE)
+            : rt_svsim_eval(m, m->svsim, SVSIM_SLOT_UPDATE);
+         if (!ok) {
             rt_svsim_set_update_loop(m->svsim, false);
             m->force_stop = true;
             return false;
@@ -6035,6 +6038,26 @@ static void model_finish_settle(rt_model_t *m)
                                    || rt_island_has_ff_sample(m->islands)))
       m->quiet.next_is_delta = true;
    else if (m->svsim != NULL && rt_svsim_has_dirty(m->svsim))
+      m->quiet.next_is_delta = true;
+}
+
+static inline __attribute__((always_inline))
+void model_svsim_process_slot(rt_model_t *m, bool finishing)
+{
+   // Also when a process of this delta cycle stopped the simulation:
+   // the flip-flops its edge triggered sample in this delta cycle and
+   // the NBA region still commits (final blocks read the values)
+   const bool ok = finishing
+      ? rt_svsim_eval_finish(m, m->svsim, SVSIM_SLOT_PROCESS)
+      : rt_svsim_eval(m, m->svsim, SVSIM_SLOT_PROCESS);
+   if (!ok)
+      m->force_stop = true;
+   // What svsim outputs woke (kernel processes, assignments, islands)
+   // runs in the next delta cycle
+   if (rt_svsim_has_dirty(m->svsim) || heap_size(m->driving_heap) > 0
+       || heap_size(m->effective_heap) > 0 || m->procq.count > 0
+       || m->reschedq.count > 0
+       || (m->islands != NULL && rt_island_has_dirty(m->islands)))
       m->quiet.next_is_delta = true;
 }
 
@@ -6238,23 +6261,19 @@ static void model_cycle_body(rt_model_t *m)
          m->quiet.next_is_delta = true;
    }
 
-   if (unlikely(m->svsim != NULL)) {
-      // Also when a process of this delta cycle stopped the simulation:
-      // the flip-flops its edge triggered sample in this delta cycle and
-      // the NBA region still commits (final blocks read the values)
-      if (!rt_svsim_eval(m, m->svsim, SVSIM_SLOT_PROCESS))
-         m->force_stop = true;
-      // What svsim outputs woke (kernel processes, assignments, islands)
-      // runs in the next delta cycle
-      if (rt_svsim_has_dirty(m->svsim) || heap_size(m->driving_heap) > 0
-          || heap_size(m->effective_heap) > 0 || m->procq.count > 0
-          || m->reschedq.count > 0
-          || (m->islands != NULL && rt_island_has_dirty(m->islands)))
-         m->quiet.next_is_delta = true;
-   }
-
-   if (unlikely(model_finishing(m)))
+   if (unlikely(model_finishing(m))) {
+      // The delta cycle that ran $finish: svsim leaves the combinational
+      // processes it would run here, which need another delta cycle
+      // (svsim_settle_l0_finish), before the settling of the step
+      if (m->svsim != NULL)
+         model_svsim_process_slot(m, true);
       model_finish_settle(m);
+   }
+   else if (unlikely(m->svsim != NULL)) {
+      model_svsim_process_slot(m, false);
+      if (unlikely(model_finishing(m)))
+         model_finish_settle(m);   // $finish of a report cone svsim ran
+   }
 
    rorder_window_end();
 
@@ -6306,7 +6325,10 @@ static void model_cycle_body(rt_model_t *m)
             m->quiet.next_is_delta = true;
       }
       if (m->svsim != NULL && rt_svsim_has_commits(m->svsim)) {
-         rt_svsim_commit(m, m->svsim);
+         if (unlikely(model_finishing(m)))
+            rt_svsim_commit_finish(m, m->svsim);
+         else
+            rt_svsim_commit(m, m->svsim);
          if (m->reschedq.count > 0) {
             deferq_swap(&m->reschedq, &m->nonblockq);
             deferq_run(m, &m->nonblockq);

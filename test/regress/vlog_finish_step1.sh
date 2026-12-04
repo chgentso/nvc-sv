@@ -59,14 +59,19 @@ grep -q '^#5000000 vlog_finish_step1\.x\[4:0\] 00011' off.dump
 grep -q '^#5000000 vlog_finish_step1\.y\[4:0\] 00011' off.dump
 
 # A process woken in the time step of $finish does not run, also when an
-# island evaluates it.  (The SV engine still runs it: it settles the
-# combinational processes of a delta cycle with the continuous assignments)
+# island or the SV engine evaluates it, and the step ends before the
+# non-blocking assignments; a continuous assignment woken there still runs
 cat >vlog_finish_step1b.sv <<'EOS'
 module vlog_finish_step1b;
-  logic [4:0] v, n, q;
+  logic [4:0] v, n, q, c, d;
+  wire [4:0] w = v + 1;
+  wire [4:0] wq = q;
   always @(v) q = v + 10;
+  always_comb c = w + 20;
+  always @* d = v + 30;
   initial begin v = 1; n = 1; #5 v = 2; n <= 3; $finish; end
-  final $display("final v=%0d n=%0d q=%0d", v, n, q);
+  final $display("final v=%0d n=%0d q=%0d w=%0d wq=%0d c=%0d d=%0d",
+                 v, n, q, w, wq, c, d);
 endmodule
 EOS
 
@@ -80,8 +85,9 @@ runb() {
 runb boff NVC_RTL_ISLANDS=off
 runb bauto
 runb bisl NVC_RTL_ISLANDS=hier NVC_SV_ENGINE=islands
-for n in bauto bisl; do
+runb bfast NVC_SV_ENGINE=fast
+for n in bauto bisl bfast; do
    diff -u boff.dump $n.dump
    diff -u boff.out $n.out
 done
-grep -q 'final v=2 n=1 q=11' boff.out
+grep -q 'final v=2 n=1 q=11 w=3 wq=11 c=22 d=31' boff.out
