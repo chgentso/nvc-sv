@@ -922,6 +922,9 @@ static void hash_common_env(sha256_t *ctx, const jit_cache_t *cache)
    hash_u8(ctx, (uint8_t)opt_get_int(OPT_TWO_STATE));
    if (opt_get_int(OPT_ISLAND_SPEC))
       hash_u8(ctx, 0x5a);
+   if (opt_get_int(OPT_TWO_STATE_TIME0)
+       && opt_get_int(OPT_TWO_STATE) != TWO_STATE_OFF)
+      hash_u8(ctx, 0x7b);
 }
 
 static inline void hash_value(sha256_t *ctx, jit_value_t val,

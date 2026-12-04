@@ -101,6 +101,7 @@ typedef enum {
    OPT_REPORT_ORDER,
    OPT_SV_ENGINE,
    OPT_LOWER_THREADS,
+   OPT_TWO_STATE_TIME0,
 
    OPT_LAST_NAME
 } opt_name_t;

@@ -346,6 +346,7 @@ enum {
    OPT_CLI_NO_ISLAND_SPEC,
    OPT_CLI_DUMP_ISLANDS,
    OPT_CLI_TWO_STATE,
+   OPT_CLI_TWO_STATE_TIME0,
    OPT_CLI_THREADS,
    OPT_CLI_REPORT_ORDER,
    OPT_CLI_SV_ENGINE,
@@ -392,6 +393,14 @@ static void parse_two_state_option(const char *arg)
    else
       fatal("invalid $bold$--2state$$ option '%s' "
             "(expected off, islands, or all)", arg);
+}
+
+static void check_two_state_time0(void)
+{
+   if (opt_get_int(OPT_TWO_STATE_TIME0)
+       && opt_get_int(OPT_TWO_STATE) == TWO_STATE_OFF)
+      fatal("$bold$--2state-time0$$ requires $bold$--2state$$ (the design "
+            "is simulated four-state)");
 }
 
 static void parse_threads_option(const char *arg)
@@ -1099,6 +1108,7 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       { "sv-engine",       required_argument, 0, OPT_CLI_SV_ENGINE },
       { "dump-islands",    no_argument,       0, OPT_CLI_DUMP_ISLANDS },
       { "2state",          optional_argument, 0, OPT_CLI_TWO_STATE },
+      { "2state-time0",    no_argument,       0, OPT_CLI_TWO_STATE_TIME0 },
       { "island-spec",     no_argument,       0, OPT_CLI_ISLAND_SPEC },
       { "no-island-spec",  no_argument,       0, OPT_CLI_NO_ISLAND_SPEC },
       { 0, 0, 0, 0 }
@@ -1192,6 +1202,9 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       case OPT_CLI_TWO_STATE:
          parse_two_state_option(optarg);
          break;
+      case OPT_CLI_TWO_STATE_TIME0:
+         opt_set_int(OPT_TWO_STATE_TIME0, 1);
+         break;
       case OPT_CLI_ISLAND_SPEC:
          opt_set_int(OPT_ISLAND_SPEC, 1);
          break;
@@ -1212,6 +1225,8 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
          should_not_reach_here();
       }
    }
+
+   check_two_state_time0();
 
    if (clear_jit_cache)
       jit_cache_clear();
@@ -1349,6 +1364,7 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
    }
    meta.two_state = opt_get_int(OPT_TWO_STATE);
    meta.island_spec = opt_get_int(OPT_ISLAND_SPEC);
+   meta.two_state_time0 = opt_get_int(OPT_TWO_STATE_TIME0);
 
    lib_put_meta(state->work, e, &meta);
 
@@ -1865,6 +1881,9 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
       svsim_auto_restore(top);
    if (meta->two_state && opt_get_int(OPT_TWO_STATE) == TWO_STATE_OFF)
       opt_set_int(OPT_TWO_STATE, meta->two_state);
+   if (meta->two_state_time0)
+      opt_set_int(OPT_TWO_STATE_TIME0, 1);
+   check_two_state_time0();
    // Speculative two-state islands: as elaborated, unless turned off for
    // this run (--no-island-spec or NVC_ISLAND_SPEC=0)
    opt_set_int(OPT_ISLAND_SPEC,
@@ -3354,6 +3373,11 @@ static void usage(void)
              "the nets of the RTL islands and the SV engine 2-state, all "
              "the whole design (a speed mode: operations on unknown values "
              "may give other intermediate results than four-state)" },
+           { "--2state-time0",
+             "With --2state: run each always @(...) block that waits only "
+             "on level events once at time zero, as the change from x "
+             "does in four-state (default off; override with "
+             "NVC_2STATE_TIME0=1)" },
            { "--island-spec, --no-island-spec",
              "Enable/disable speculative two-state variants of RTL islands "
              "(default on; override with NVC_ISLAND_SPEC=0)" },
@@ -3695,6 +3719,7 @@ int main(int argc, char **argv)
       { "sv-engine",     required_argument, 0, OPT_CLI_SV_ENGINE },
       { "dump-islands",  no_argument,       0, OPT_CLI_DUMP_ISLANDS },
       { "2state",        optional_argument, 0, OPT_CLI_TWO_STATE },
+      { "2state-time0",  no_argument,       0, OPT_CLI_TWO_STATE_TIME0 },
       { "threads",       required_argument, 0, OPT_CLI_THREADS },
       { 0, 0, 0, 0 }
    };
@@ -3796,6 +3821,9 @@ int main(int argc, char **argv)
          break;
       case OPT_CLI_TWO_STATE:
          parse_two_state_option(optarg);
+         break;
+      case OPT_CLI_TWO_STATE_TIME0:
+         opt_set_int(OPT_TWO_STATE_TIME0, 1);
          break;
       case OPT_CLI_DUMP_ISLANDS:
          opt_set_int(OPT_DUMP_ISLANDS, 1);

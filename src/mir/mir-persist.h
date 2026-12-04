@@ -40,6 +40,7 @@ enum {
    MIR_FP_SVSIM_STATS   = (1u << 10),
    MIR_FP_SVSIM_STRICT  = (1u << 11),
    MIR_FP_LOWER_VERBOSE = (1u << 12),
+   MIR_FP_2STATE_TIME0  = (1u << 13),
 };
 
 typedef struct {

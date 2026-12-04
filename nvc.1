@@ -943,6 +943,28 @@ complement of a division by zero, which is all ones) differs from the unknown
 value of four-state simulation that is converted when it is stored.  The
 default is
 .Cm off .
+.\" --2state-time0
+.It Fl \-2state-time0
+With
+.Fl \-2state :
+runs every plain
+.Ql always @(...)
+or
+.Ql always @*
+block that waits only on level events (no
+.Ql posedge ,
+.Ql negedge ,
+.Ql edge
+or
+.Ql iff )
+and has no other timing control once at time zero, as the change of its
+inputs from x does in four-state simulation.  Without it such a block
+whose inputs keep their initial value 0 never runs.  The default is off;
+also set by
+.Ev NVC_2STATE_TIME0=1 .
+Using it without
+.Fl \-2state
+is an error.
 .\" --sv-engine
 .It Fl \-sv-engine= Ns Bo Cm islands Ns | Ns Cm fast Ns | Ns Cm auto Bc
 The engine that runs the synthesisable part of the SystemVerilog code.
@@ -2844,6 +2866,11 @@ Default value for
 Default value for
 .Fl \-2state
 .Pq Cm off , Cm islands , No or Cm all .
+.It Ev NVC_2STATE_TIME0
+Set to
+.Cm 1
+for
+.Fl \-2state-time0 .
 .It Ev NVC_RTL_ISLANDS
 Default value for
 .Fl \-rtl-islands

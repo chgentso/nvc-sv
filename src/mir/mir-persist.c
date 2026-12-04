@@ -191,6 +191,8 @@ void mir_persist_fp_collect(mir_persist_fp_t *fp, uint8_t digest[32],
       flags |= MIR_FP_SVSIM_2S;
    if (env_truthy("NVC_SVSIM_STRICT", false))
       flags |= MIR_FP_SVSIM_STRICT;
+   if (opt_get_int(OPT_TWO_STATE_TIME0) && fp->two_state != TWO_STATE_OFF)
+      flags |= MIR_FP_2STATE_TIME0;
 
    if (!elab_default) {
       if (access_is_full(NULL))

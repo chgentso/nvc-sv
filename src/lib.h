@@ -33,6 +33,7 @@ typedef struct {
    uint8_t  rtl_islands;   // Elaborated with --rtl-islands=...
    uint8_t  two_state;     // Elaborated with --2state=...
    bool     island_spec;   // Elaborated with NVC_ISLAND_SPEC=1
+   bool     two_state_time0;   // Elaborated with --2state-time0
    bool     sv_auto;       // Elaborated with --sv-engine=auto
    bool     sv_auto_kept;  // ... and its choice is kept in the design
 } unit_meta_t;

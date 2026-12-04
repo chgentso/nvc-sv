@@ -19,6 +19,7 @@
 #include "ident.h"
 #include "hash.h"
 #include "lib.h"
+#include "option.h"
 #include "thread.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
@@ -3239,4 +3240,79 @@ unsigned vlog_stmt_unique_kind(vlog_node_t v)
    if (sc.seen_funcs != NULL)
       hset_free(sc.seen_funcs);
    return sc.found;
+}
+
+static void vlog_time0_body_cb(vlog_node_t v, void *ctx)
+{
+   switch (vlog_kind(v)) {
+   case V_TIMING:
+   case V_DELAY_CONTROL:
+   case V_EVENT_CONTROL:
+   case V_WAIT:
+   case V_FORK:
+   case V_FORK_CTRL:
+   case V_USER_TCALL:
+   case V_METHOD_CALL:
+   case V_EVENT_TRIGGER:
+   case V_PROP_SPEC:
+      *(bool *)ctx = false;
+      break;
+   default:
+      break;
+   }
+}
+
+bool vlog_always_time0_2state(vlog_node_t v)
+{
+   // With --2state-time0: a plain always block waiting on a list of level
+   // events, with no other timing control, runs once at time zero when it
+   // is simulated two-state.  Its inputs start at 0 rather than x, so the
+   // change from x that wakes it in four-state never happens
+   if (vlog_kind(v) != V_ALWAYS || vlog_subkind(v) != V_ALWAYS_PLAIN
+       || vlog_stmts(v) != 1)
+      return false;
+
+   if (vlog_has_ident(v) && istr(vlog_ident(v))[0] == '$')
+      return false;   // $postponed helpers and the like
+
+   vlog_node_t timing = vlog_stmt(v, 0);
+   if (vlog_kind(timing) != V_TIMING)
+      return false;
+
+   vlog_node_t ctrl = vlog_value(timing);
+   if (vlog_kind(ctrl) != V_EVENT_CONTROL)
+      return false;
+
+   const int nparams = vlog_params(ctrl);
+   if (nparams == 0)
+      return false;
+
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t e = vlog_param(ctrl, i);
+      if (vlog_kind(e) != V_EVENT || vlog_subkind(e) != V_EVENT_LEVEL
+          || vlog_has_left(e))   // Edge or iff
+         return false;
+
+      vlog_node_t value = vlog_value(e);
+      if (vlog_needs_polling(value))
+         return false;
+
+      vlog_node_t type = vlog_get_type(value);
+      if (type != NULL && vlog_kind(type) == V_DATA_TYPE
+          && vlog_subkind(type) == DT_EVENT)
+         return false;   // Named event
+   }
+
+   bool ok = true;
+   const int nbody = vlog_stmts(timing);
+   for (int i = 0; i < nbody && ok; i++)
+      vlog_visit(vlog_stmt(timing, i), vlog_time0_body_cb, &ok);
+
+   return ok;
+}
+
+bool vlog_two_state_time0(void)
+{
+   return opt_get_int(OPT_TWO_STATE_TIME0)
+      && opt_get_int(OPT_TWO_STATE) != TWO_STATE_OFF;
 }

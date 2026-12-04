@@ -1885,6 +1885,31 @@ START_TEST(test_pp11)
 }
 END_TEST
 
+START_TEST(test_time0)
+{
+   input_from_file(TESTDIR "/vlog/time0.sv");
+
+   vlog_node_t m = do_parse_check_fold(V_MODULE);
+
+   const bool expect[] = {
+      true, true, false, false, false, false, false, false, true, false,
+      false, false
+   };
+   ck_assert_int_eq(vlog_stmts(m), ARRAY_LEN(expect));
+
+   for (int i = 0; i < ARRAY_LEN(expect); i++) {
+      vlog_node_t s = vlog_stmt(m, i);
+      ck_assert_vlog_kind(s, V_ALWAYS);
+      ck_assert_msg(vlog_always_time0_2state(s) == expect[i],
+                    "always block %d", i);
+   }
+
+   fail_unless(vlog_parse() == NULL);
+
+   fail_if_errors();
+}
+END_TEST
+
 START_TEST(test_simp2)
 {
    input_from_file(TESTDIR "/vlog/simp2.v");
@@ -5982,6 +6007,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_unsizedcat1);
    tcase_add_test(tc, test_fwdref1);
    tcase_add_test(tc, test_parallel_lower_parity);
+   tcase_add_test(tc, test_time0);
    tcase_add_test(tc, test_reheat_missing_recovery);
    suite_add_tcase(s, tc);
 
