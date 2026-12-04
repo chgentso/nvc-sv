@@ -143,6 +143,10 @@ CONFIGS: Dict[str, Config] = {c.name: c for c in (
     Config("isl2s", elab_args=("--2state",)),
     Config("svsimisl2s", elab_args=("--sv-engine=fast", "--2state"),
            waves=False, needs=("sv_engine",), svsim=True),
+    # --2state=islands in the kernel alone, the reference of "isl2s" and
+    # "svsimisl2s" (HDLFUZZ_REF)
+    Config("refisl2s", elab_args=("--rtl-islands=off", "--2state"),
+           needs=("rtl_islands",)),
     # --2state=all without the time-0 run of level-sensitive always blocks
     # (--no-2state-time0, the default of the "2s" configurations); compare
     # against "ref2sn" (HDLFUZZ_REF)
