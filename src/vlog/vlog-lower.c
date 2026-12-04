@@ -225,6 +225,7 @@ typedef struct {
    bool           two_state;
    bool           preserve_xz;
    bool           ingress_2s;   // Signals read as two-state (--2state=islands)
+   bool           read_2s;      // Unknown bits read from signals are 0
    hset_t        *rtl_only;     // Variables that start at 0 (--2state=islands)
 } vlog_gen_t;
 
@@ -239,11 +240,11 @@ static uint32_t vlog_svsim_const_off(vlog_gen_t *g, const island_sig_t *s)
 }
 
 // Code that computes with two-state values whatever the type of the signal
-// it stores to: an island or cone, or a kernel process that --2state=islands
-// lowers like one (its signals are four-state and cast when read)
+// it stores to: an island or cone, or a kernel process that --2state lowers
+// like one (the four-state signals it reads, such as nets, are cast)
 static inline bool vlog_compiled_two_state(const vlog_gen_t *g)
 {
-   return g->in_island_comb || g->in_island_ff || g->ingress_2s;
+   return g->in_island_comb || g->in_island_ff || g->read_2s;
 }
 
 static inline mir_type_t vlog_vec_type(vlog_gen_t *g, unsigned size,
@@ -12311,11 +12312,21 @@ static inline bool mir_is_vector_type(mir_unit_t *mu, mir_type_t type)
 static mir_value_t vlog_lower_with_context_1(vlog_gen_t *g, vlog_node_t v,
                                              mir_type_t context);
 
+static bool vlog_number_has_z(number_t num)
+{
+   const unsigned width = number_width(num);
+   for (unsigned i = 0; i < width; i++) {
+      if (number_bit(num, i) == LOGIC_Z)
+         return true;
+   }
+   return false;
+}
+
 static mir_value_t vlog_lower_with_context(vlog_gen_t *g, vlog_node_t v,
                                            mir_type_t context)
 {
    mir_value_t value = vlog_lower_with_context_1(g, v, context);
-   if (!g->ingress_2s)
+   if (!g->read_2s)
       return value;
 
    switch (vlog_kind(v)) {
@@ -12330,6 +12341,17 @@ static mir_value_t vlog_lower_with_context(vlog_gen_t *g, vlog_node_t v,
    }
 
    if (!mir_is_vector(g->mu, value))
+      return value;
+
+   // A parameter is not a signal: its x and z bits are kept for wildcard
+   // comparisons as in the islands
+   vlog_node_t root = v;
+   while (vlog_kind(root) == V_BIT_SELECT || vlog_kind(root) == V_PART_SELECT
+          || vlog_kind(root) == V_MEMBER_REF)
+      root = vlog_value(root);
+   if (vlog_kind(root) == V_REF && vlog_has_ref(root)
+       && (vlog_kind(vlog_ref(root)) == V_PARAM_DECL
+           || vlog_kind(vlog_ref(root)) == V_LOCALPARAM))
       return value;
 
    // The value of a signal read by a kernel process that an engine would
@@ -12525,9 +12547,13 @@ static mir_value_t vlog_lower_with_context_1(vlog_gen_t *g, vlog_node_t v,
          int width = number_width(num);
          const bool issigned = number_signed(num);
 
+         // With --2state=all a kernel process keeps a z which a
+         // continuous assignment drives on a net with other drivers
          const bool want_vec2 = g->two_state
             && (number_is_defined(num)
-                || (vlog_compiled_two_state(g) && !g->preserve_xz));
+                || (vlog_compiled_two_state(g) && !g->preserve_xz
+                    && (g->ingress_2s || g->in_island_comb
+                        || g->in_island_ff || !vlog_number_has_z(num))));
 
          if (vlog_kind(v) == V_NUMBER && issigned && width <= 64
              && !(vlog_flags(v) & VLOG_F_FILL) && !mir_is_null(context)
@@ -39994,7 +40020,11 @@ static void vlog_lower_deferred(mir_unit_t *mu, object_t *obj)
       g.two_state = vlog_island_kernel_two_state(v, root);
    }
 
+   // With --2state=all the variables are two-state but a net, which a
+   // kernel process reads as four-state, may still hold x or z: as at the
+   // ingress of an island its unknown bits are 0
    g.ingress_2s = g.two_state && opt_get_int(OPT_TWO_STATE) != TWO_STATE_ALL;
+   g.read_2s = g.two_state;
 
    switch (vlog_kind(v)) {
    case V_ALWAYS:
