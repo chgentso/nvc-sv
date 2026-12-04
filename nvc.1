@@ -940,14 +940,18 @@ the whole design is two-state.  This is a speed mode that gives up the
 four-state semantics of the language: an operation on an unknown value
 gives a two-state result, so an intermediate value (for example the
 complement of a division by zero, which is all ones) differs from the unknown
-value of four-state simulation that is converted when it is stored.  The
-default is
+value of four-state simulation that is converted when it is stored.  Plain
+level-sensitive
+.Ql always
+blocks also run once at time zero, see
+.Fl \-2state-time0 .
+The default is
 .Cm off .
 .\" --2state-time0
-.It Fl \-2state-time0
+.It Fl \-2state-time0 , Fl \-no-2state-time0
 With
-.Fl \-2state :
-runs every plain
+.Fl \-2state ,
+the default is to run every plain
 .Ql always @(...)
 or
 .Ql always @*
@@ -958,11 +962,18 @@ block that waits only on level events (no
 or
 .Ql iff )
 and has no other timing control once at time zero, as the change of its
-inputs from x does in four-state simulation.  Without it such a block
-whose inputs keep their initial value 0 never runs.  The default is off;
-also set by
-.Ev NVC_2STATE_TIME0=1 .
-Using it without
+inputs from x does in four-state simulation.
+.Fl \-no-2state-time0
+(or
+.Ev NVC_2STATE_TIME0=0 )
+turns this off, so such a block whose inputs keep their initial value 0
+never runs.  Four-state simulation is not affected and
+.Fl \-no-2state-time0
+is accepted without
+.Fl \-2state .
+Giving
+.Fl \-2state-time0
+explicitly without
 .Fl \-2state
 is an error.
 .\" --sv-engine
@@ -2868,9 +2879,9 @@ Default value for
 .Pq Cm off , Cm islands , No or Cm all .
 .It Ev NVC_2STATE_TIME0
 Set to
-.Cm 1
+.Cm 0
 for
-.Fl \-2state-time0 .
+.Fl \-no-2state-time0 .
 .It Ev NVC_RTL_ISLANDS
 Default value for
 .Fl \-rtl-islands

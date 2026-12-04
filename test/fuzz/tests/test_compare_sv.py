@@ -387,8 +387,8 @@ class TestPerTimeStep(unittest.TestCase):
         d = compare.compare_reports_sv(rr("isl2s", c), ra)
         self.assertEqual((d.what, d.kind), ("monitor", "extra-signal"))
         # also the --2state-time0 configurations
-        self.assertIsNone(compare.compare_reports_sv(rr("default2st0", a),
-                                                     rr("ref2st0", STEPS)))
+        self.assertIsNone(compare.compare_reports_sv(rr("default2sn", a),
+                                                     rr("ref2sn", STEPS)))
 
 
 VCD_NVC = """\

@@ -347,6 +347,7 @@ enum {
    OPT_CLI_DUMP_ISLANDS,
    OPT_CLI_TWO_STATE,
    OPT_CLI_TWO_STATE_TIME0,
+   OPT_CLI_NO_TWO_STATE_TIME0,
    OPT_CLI_THREADS,
    OPT_CLI_REPORT_ORDER,
    OPT_CLI_SV_ENGINE,
@@ -395,9 +396,20 @@ static void parse_two_state_option(const char *arg)
             "(expected off, islands, or all)", arg);
 }
 
+// The time-0 run of level-sensitive always blocks is on by default whenever
+// the design is two-state, so only an explicit --2state-time0 without
+// --2state is an error; --no-2state-time0 is always accepted
+static bool two_state_time0_given = false;
+
+static void set_two_state_time0(bool on)
+{
+   opt_set_int(OPT_TWO_STATE_TIME0, on);
+   two_state_time0_given = on;
+}
+
 static void check_two_state_time0(void)
 {
-   if (opt_get_int(OPT_TWO_STATE_TIME0)
+   if (two_state_time0_given
        && opt_get_int(OPT_TWO_STATE) == TWO_STATE_OFF)
       fatal("$bold$--2state-time0$$ requires $bold$--2state$$ (the design "
             "is simulated four-state)");
@@ -1109,6 +1121,7 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       { "dump-islands",    no_argument,       0, OPT_CLI_DUMP_ISLANDS },
       { "2state",          optional_argument, 0, OPT_CLI_TWO_STATE },
       { "2state-time0",    no_argument,       0, OPT_CLI_TWO_STATE_TIME0 },
+      { "no-2state-time0", no_argument,       0, OPT_CLI_NO_TWO_STATE_TIME0 },
       { "island-spec",     no_argument,       0, OPT_CLI_ISLAND_SPEC },
       { "no-island-spec",  no_argument,       0, OPT_CLI_NO_ISLAND_SPEC },
       { 0, 0, 0, 0 }
@@ -1203,7 +1216,10 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
          parse_two_state_option(optarg);
          break;
       case OPT_CLI_TWO_STATE_TIME0:
-         opt_set_int(OPT_TWO_STATE_TIME0, 1);
+         set_two_state_time0(true);
+         break;
+      case OPT_CLI_NO_TWO_STATE_TIME0:
+         set_two_state_time0(false);
          break;
       case OPT_CLI_ISLAND_SPEC:
          opt_set_int(OPT_ISLAND_SPEC, 1);
@@ -1364,7 +1380,8 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
    }
    meta.two_state = opt_get_int(OPT_TWO_STATE);
    meta.island_spec = opt_get_int(OPT_ISLAND_SPEC);
-   meta.two_state_time0 = opt_get_int(OPT_TWO_STATE_TIME0);
+   meta.two_state_time0 = opt_get_int(OPT_TWO_STATE_TIME0)
+      && meta.two_state != TWO_STATE_OFF;
 
    lib_put_meta(state->work, e, &meta);
 
@@ -1642,6 +1659,7 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
       { "island-fast",   no_argument,       0, OPT_CLI_ISLAND_FAST },
       { "no-island-fast",no_argument,       0, OPT_CLI_NO_ISLAND_FAST },
       { "no-island-spec",no_argument,       0, OPT_CLI_NO_ISLAND_SPEC },
+      { "no-2state-time0", no_argument,     0, OPT_CLI_NO_TWO_STATE_TIME0 },
       { "threads",       required_argument, 0, OPT_CLI_THREADS },
       { "report-order",  required_argument, 0, OPT_CLI_REPORT_ORDER },
       { "access",        required_argument, 0, OPT_CLI_ACCESS },
@@ -1798,6 +1816,9 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
       case OPT_CLI_NO_ISLAND_SPEC:
          opt_set_int(OPT_ISLAND_SPEC, 0);
          break;
+      case OPT_CLI_NO_TWO_STATE_TIME0:
+         set_two_state_time0(false);
+         break;
       case OPT_CLI_THREADS:
          parse_threads_option(optarg);
          break;
@@ -1881,8 +1902,10 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
       svsim_auto_restore(top);
    if (meta->two_state && opt_get_int(OPT_TWO_STATE) == TWO_STATE_OFF)
       opt_set_int(OPT_TWO_STATE, meta->two_state);
-   if (meta->two_state_time0)
-      opt_set_int(OPT_TWO_STATE_TIME0, 1);
+   // The time-0 run as elaborated, unless turned off for this run
+   if (meta->two_state)
+      opt_set_int(OPT_TWO_STATE_TIME0,
+                  meta->two_state_time0 && opt_get_int(OPT_TWO_STATE_TIME0));
    check_two_state_time0();
    // Speculative two-state islands: as elaborated, unless turned off for
    // this run (--no-island-spec or NVC_ISLAND_SPEC=0)
@@ -3373,11 +3396,11 @@ static void usage(void)
              "the nets of the RTL islands and the SV engine 2-state, all "
              "the whole design (a speed mode: operations on unknown values "
              "may give other intermediate results than four-state)" },
-           { "--2state-time0",
-             "With --2state: run each always @(...) block that waits only "
-             "on level events once at time zero, as the change from x "
-             "does in four-state (default off; override with "
-             "NVC_2STATE_TIME0=1)" },
+           { "--2state-time0, --no-2state-time0",
+             "With --2state: run (default) or do not run each always "
+             "@(...) block that waits only on level events once at time "
+             "zero, as the change from x does in four-state (override with "
+             "NVC_2STATE_TIME0=0)" },
            { "--island-spec, --no-island-spec",
              "Enable/disable speculative two-state variants of RTL islands "
              "(default on; override with NVC_ISLAND_SPEC=0)" },
@@ -3720,6 +3743,7 @@ int main(int argc, char **argv)
       { "dump-islands",  no_argument,       0, OPT_CLI_DUMP_ISLANDS },
       { "2state",        optional_argument, 0, OPT_CLI_TWO_STATE },
       { "2state-time0",  no_argument,       0, OPT_CLI_TWO_STATE_TIME0 },
+      { "no-2state-time0", no_argument,     0, OPT_CLI_NO_TWO_STATE_TIME0 },
       { "threads",       required_argument, 0, OPT_CLI_THREADS },
       { 0, 0, 0, 0 }
    };
@@ -3823,7 +3847,10 @@ int main(int argc, char **argv)
          parse_two_state_option(optarg);
          break;
       case OPT_CLI_TWO_STATE_TIME0:
-         opt_set_int(OPT_TWO_STATE_TIME0, 1);
+         set_two_state_time0(true);
+         break;
+      case OPT_CLI_NO_TWO_STATE_TIME0:
+         set_two_state_time0(false);
          break;
       case OPT_CLI_DUMP_ISLANDS:
          opt_set_int(OPT_DUMP_ISLANDS, 1);

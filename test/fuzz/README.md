@@ -74,7 +74,7 @@ of the named class B rules below.
 | `svsim`, `svsim_arm0`, `svsim_2s0`, `svsim_2s1` | the SV engine (`--sv-engine=fast`, with `NVC_SVSIM_ARM=0` / `NVC_SVSIM_2S=0` / `NVC_SVSIM_2S=1`, the 2-state cone variants that are off by default); skipped while the build lacks the option; see "svsim configurations" |
 | `ref2s`, `default2s`, `svsim2s` | `--2state=all` (the whole design 2-state) with `--rtl-islands=off`, the islands and the SV engine; compare against `ref2s` (`HDLFUZZ_REF=ref2s`) |
 | `isl2s`, `svsimisl2s` | `--2state` (the RTL nets 2-state) with the islands and the SV engine; compare against `isl2s` (`HDLFUZZ_REF=isl2s`) |
-| `ref2st0`, `default2st0`, `svsim2st0` | as `ref2s`, `default2s`, `svsim2s` with `--2state-time0`; compare against `ref2st0` (`HDLFUZZ_REF=ref2st0`) |
+| `ref2sn`, `default2sn`, `svsim2sn` | as `ref2s`, `default2s`, `svsim2s` with `--no-2state-time0` (the `2s` configurations run level-sensitive always blocks once at time zero, the default); compare against `ref2sn` (`HDLFUZZ_REF=ref2sn`) |
 
 Default list: VHDL `ref default nospec nofast spec specA ghdl`; SV `ref
 default nospec nofast specA stress icarus verilator`.  A configuration is a

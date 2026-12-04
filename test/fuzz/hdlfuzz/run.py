@@ -143,15 +143,16 @@ CONFIGS: Dict[str, Config] = {c.name: c for c in (
     Config("isl2s", elab_args=("--2state",)),
     Config("svsimisl2s", elab_args=("--sv-engine=fast", "--2state"),
            waves=False, needs=("sv_engine",), svsim=True),
-    # --2state=all with --2state-time0 (level-sensitive always blocks run
-    # once at time zero); compare against "ref2st0" (HDLFUZZ_REF)
-    Config("ref2st0", elab_args=("--rtl-islands=off", "--2state=all",
-                                 "--2state-time0"),
+    # --2state=all without the time-0 run of level-sensitive always blocks
+    # (--no-2state-time0, the default of the "2s" configurations); compare
+    # against "ref2sn" (HDLFUZZ_REF)
+    Config("ref2sn", elab_args=("--rtl-islands=off", "--2state=all",
+                                "--no-2state-time0"),
            needs=("rtl_islands", "two_state_time0")),
-    Config("default2st0", elab_args=("--2state=all", "--2state-time0"),
+    Config("default2sn", elab_args=("--2state=all", "--no-2state-time0"),
            needs=("two_state_time0",)),
-    Config("svsim2st0", elab_args=("--sv-engine=fast", "--2state=all",
-                                   "--2state-time0"),
+    Config("svsim2sn", elab_args=("--sv-engine=fast", "--2state=all",
+                                  "--no-2state-time0"),
            waves=False, needs=("sv_engine", "two_state_time0"), svsim=True),
     Config("icarus", tool="icarus"),
     Config("verilator", tool="verilator", waves=False),

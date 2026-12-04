@@ -237,10 +237,10 @@ details of each option.  Known limits are in [TODO.md](TODO.md).
   `NVC_ISLAND_SPEC=0` turns them off.
 - Opt-in two-state mode (`--2state=off|islands|all`, `NVC_2STATE`) and
   multi-threaded simulation (`--threads=N|auto`, `NVC_THREADS`).
-  `--2state-time0` (`NVC_2STATE_TIME0=1`, default off) runs each plain
-  `always @(...)` block that waits only on level events once at time zero
-  in the kernel, the RTL islands and the fast engine, as the change from x
-  does in four-state.
+  With two-state on, each plain `always @(...)` block that waits only on
+  level events runs once at time zero in the kernel, the RTL islands and
+  the fast engine, as the change from x does in four-state;
+  `--no-2state-time0` (`NVC_2STATE_TIME0=0`) turns it off.
 - Persistent relocatable AOT LLVM JIT cache (`--jit-cache={on,off,clear}`,
   `--no-jit-cache`, `--jit-cache-dir`, `NVC_JIT_CACHE_DIR`,
   `NVC_JIT_CACHE_LIMIT_MB`, `NVC_JIT_WORKERS`, `NVC_JIT_CACHE_DRAIN`) with MIR-based cache keys
