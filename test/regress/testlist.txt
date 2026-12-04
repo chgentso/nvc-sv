@@ -3773,3 +3773,4 @@ crvmsg6         shell
 wave_bigarr1    shell
 wave_vlog_mem1  shell
 wave_vlog_mem2  shell
+wave_vlog_mem3  shell

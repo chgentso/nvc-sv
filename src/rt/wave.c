@@ -1556,6 +1556,20 @@ static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
       return;
    }
 
+   if (vlog_ranges(v) > 0) {
+      // Unpacked array: not supported.  This is decided from the declaration
+      // so the note is the same whichever engine holds the memory
+      if (wd->nskipped < ARRAY_LEN(wd->skipped)) {
+         LOCAL_TEXT_BUF path = tb_new();
+         get_path_name(scope, path);
+         tb_append(path, ':');
+         tb_istr(path, vlog_ident(v));
+         wd->skipped[wd->nskipped] = tb_claim(path);
+      }
+      wd->nskipped++;
+      return;
+   }
+
    rt_signal_t *s = find_signal(scope, wrap, NULL);
    fst_data_t *source = NULL;
    rt_signal_t *ssig = NULL;
@@ -1572,19 +1586,6 @@ static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
                "waveform", istr(vlog_ident(v)));
          warned = true;
       }
-      return;
-   }
-
-   if (vlog_ranges(v) > 0) {
-      // Unpacked array: not supported
-      if (wd->nskipped < ARRAY_LEN(wd->skipped)) {
-         LOCAL_TEXT_BUF path = tb_new();
-         get_path_name(scope, path);
-         tb_append(path, ':');
-         tb_istr(path, vlog_ident(v));
-         wd->skipped[wd->nskipped] = tb_claim(path);
-      }
-      wd->nskipped++;
       return;
    }
 

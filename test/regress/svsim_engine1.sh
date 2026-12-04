@@ -90,7 +90,7 @@ diff -u o.txt g.cmp
 run gw NVC_SVSIM_STATS=1 nvc --work=wgw -a eng1.sv -e --sv-engine=fast eng1 \
     -r --wave=gw.vcd --format=vcd
 grep -q '^SVSIM: WGW.ENG1_UNIT#0 svsim (4 cones)$' gw.txt
-grep -v '^SVSIM' gw.txt > gw.cmp
+grep -v -e '^SVSIM' -e '^\*\* Note: not dumped to the waveform' gw.txt > gw.cmp
 diff -u o.txt gw.cmp
 test -s gw.vcd
 run gn NVC_SVSIM_STATS=1 nvc --work=wgn -a eng1.sv -e --sv-engine=fast eng1 \

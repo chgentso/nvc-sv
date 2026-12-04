@@ -97,6 +97,9 @@ def time_fs(num, unit):
 
 
 PROC_LINE = re.compile(r'^\s+Process :')
+# Informational: printed only by a run that dumps a waveform (the "svsim"
+# configurations run without one), so it says nothing about the simulation
+WAVE_SKIP_NOTE = re.compile(r'^\*\* Note: not dumped to the waveform')
 _DIAG_LINE = re.compile(r'^\s*\d+\s*\|')
 
 
@@ -120,7 +123,7 @@ def parse_nvc(text, drop_process=False):
             if cur:
                 items.append(_mk(cur))
                 cur = None
-            if line.strip():
+            if line.strip() and not WAVE_SKIP_NOTE.match(line):
                 items.append(line.rstrip())
     if cur:
         items.append(_mk(cur))
