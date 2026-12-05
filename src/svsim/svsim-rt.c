@@ -460,6 +460,7 @@ struct _rt_svsim_mgr {
    bool            t0_published; // 2-state nets published at reset
    bool            in_defer_flush;
    bool            in_update_loop;
+   bool            in_publish;   // svsim_kernel_publish_range deposits
    svsim_phase_t   phase;
 
    // State
@@ -637,6 +638,7 @@ struct _rt_svsim_mgr {
    u32_list_t      t0ev;         // Observed from before 0+0 (svsim_t0_events)
    A(svsim_defer_in_t) defer_in; // Blocking ingresses waiting for FF samples
    A(uint64_t)     defer_words;  // Saved A/B words for defer_in
+   u32_list_t      publish_in;   // Inputs woken while in_publish
    uint32_t        pass_limit;
 
    bool            fast2s;       // Run 2-state variants (NVC_SVSIM_2S=1)
@@ -4495,6 +4497,16 @@ void rt_svsim_input_watch(rt_model_t *m, rt_watch_t *w)
 {
    rt_svsim_mgr_t *mgr = *rt_svsim_model_ref(m);
    const uint32_t g = (uint32_t)(uintptr_t)w->user_data;
+   if (unlikely(mgr->in_publish)) {
+      // The signal is half updated: read once the deposit is done
+      // (svsim_kernel_publish_range)
+      for (unsigned i = 0; i < mgr->publish_in.count; i++) {
+         if (mgr->publish_in.items[i] == g)
+            return;
+      }
+      APUSH(mgr->publish_in, g);
+      return;
+   }
    const bool blocking = model_blocking_update(m);
    const rt_nexus_t *nx = model_wake_nexus(m);
    const svsim_net_t *n = &(mgr->nets[g]);
@@ -4803,8 +4815,25 @@ static void svsim_kernel_publish_range(rt_model_t *m, rt_svsim_mgr_t *mgr,
       ;
    else if (svsim_silent_mem(mgr, g) && !mgr->in_reset)
       memcpy(sig->shared.data + first, bytes, total);
-   else
+   else if (likely(n->watch == NULL))
       deposit_signal(m, sig, bytes, first, total);
+   else {
+      // The deposit wakes the watches of each nexus of the range as it
+      // updates it, each watch once: the input watch of the net itself (a
+      // net a cone writes, watched since a scheduled deposit split its
+      // signal: rt_svsim_on_ext_deposit) would read the bits of the
+      // nexuses after the first one still old, a glitch, an edge that
+      // never happened.  The inputs it wakes read the signal when all of
+      // it is updated.
+      const bool nested = mgr->in_publish;
+      mgr->in_publish = true;
+      deposit_signal(m, sig, bytes, first, total);
+      mgr->in_publish = nested;
+      while (!nested && unlikely(mgr->publish_in.count > 0)) {
+         const uint32_t ig = mgr->publish_in.items[--mgr->publish_in.count];
+         svsim_ingest_signal(mgr, ig, model_blocking_update(m));
+      }
+   }
    if (bytes != buf)
       free(bytes);
 }
@@ -5178,6 +5207,7 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
    ACLEAR(mgr->t0ev);
    ACLEAR(mgr->defer_in);
    ACLEAR(mgr->defer_words);
+   ACLEAR(mgr->publish_in);
    ACLEAR(mgr->report_hits);
    free(mgr->report_proc_id);
    free(mgr->report_proc);
