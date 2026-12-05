@@ -175,8 +175,11 @@ static vlog_node_t reheat_find_cell(ident_t cell, void *arg)
       obj = lib_search_generic(unit, reheat_is_instantiable, &found);
    }
 
+   // A primitive too, as elab_gen_find_mod finds when the design is
+   // elaborated: its first terminal is its only output
    vlog_node_t mod = obj != NULL ? vlog_from_object(obj) : NULL;
-   return (mod != NULL && vlog_kind(mod) == V_MODULE) ? mod : NULL;
+   return (mod != NULL && (vlog_kind(mod) == V_MODULE
+                           || vlog_kind(mod) == V_PRIMITIVE)) ? mod : NULL;
 }
 
 static vlog_node_t reheat_find_mod(vlog_node_t list, vlog_node_t inst,
