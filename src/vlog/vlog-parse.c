@@ -8259,6 +8259,7 @@ static vlog_node_t future_post_cb(vlog_node_t v, void *ctx)
       case V_VAR_DECL:
       case V_NET_DECL:
       case V_PORT_DECL:
+      case V_TF_PORT_DECL:   // Formal of a sequence or property
          break;
       default:
          return v;
