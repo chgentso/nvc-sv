@@ -3150,7 +3150,7 @@ svcrvoob4 verilog
 svcrvobjsize1 verilog
 svcrvspecextern1 verilog
 svstructdynarr1 verilog
-svcrvstructsorry1 verilog,fail,gold
+svcrvstructsorry1 verilog
 svcrvsorryfind1 verilog
 svcrvstructnest1 verilog
 svcrvstructrandc1 verilog
@@ -3831,3 +3831,4 @@ vlog_crv_locator1 verilog
 vlog_crv_struct_md verilog
 vlog_assoc_pattern2 verilog
 vlog_crv_assoc_nested verilog
+vlog_crv_struct_arrmem verilog

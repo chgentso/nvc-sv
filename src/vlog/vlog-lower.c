@@ -27477,14 +27477,36 @@ static bool vlog_crv_massoc(vlog_gen_t *g, vlog_node_t decl, crv_massoc_t *m)
       type = vlog_get_type(tnode);
    }
 
-   if (!any_assoc || type == NULL)
+   if (m->nlevels == 0 || type == NULL)
       return false;
 
    m->elem = tnode;
 
-   if (vlog_kind(type) == V_STRUCT_DECL && !(vlog_flags(type) & VLOG_F_PACKED))
+   if (vlog_kind(type) == V_STRUCT_DECL && !(vlog_flags(type) & VLOG_F_PACKED)) {
       m->st = type;
-   else if (m->nlevels < 2 || !vlog_crv_is_integral(g, tnode)
+
+      // The rand members of a structure in an array are otherwise held in
+      // an array for each member, which must be integral
+      bool complex = false;
+      const int ndecls = vlog_decls(type);
+      for (int i = 0; i < ndecls && !complex; i++) {
+         vlog_node_t d = vlog_decl(type, i);
+         if (vlog_kind(d) != V_VAR_DECL
+             || !(vlog_flags(d) & (VLOG_F_RAND | VLOG_F_RANDC)))
+            continue;
+
+         vlog_node_t mt = vlog_get_type(vlog_type(d));
+         complex = vlog_ranges(d) > 0
+            || (mt != NULL && (vlog_kind(mt) == V_STRUCT_DECL
+                               || (vlog_kind(mt) == V_DATA_TYPE
+                                   && (vlog_subkind(mt) == DT_DYNARRAY
+                                       || vlog_subkind(mt) == DT_QUEUE
+                                       || vlog_subkind(mt) == DT_ASSOC))));
+      }
+
+      return any_assoc || complex;
+   }
+   else if (!any_assoc || m->nlevels < 2 || !vlog_crv_is_integral(g, tnode)
             || vlog_crv_is_wide(g, tnode))
       return false;   // An associative array of values or not supported
 
@@ -33455,6 +33477,12 @@ static bool vlog_crv_sized_by_solver(vlog_gen_t *g, vlog_node_t decl)
    if (!(vlog_flags(decl) & (VLOG_F_RAND | VLOG_F_RANDC)) || !vlog_has_type(decl))
       return false;
 
+   // Each element of an array of structures with array members is a
+   // variable of its own and the size does not change
+   crv_massoc_t ma;
+   if (vlog_crv_massoc(g, decl, &ma))
+      return false;
+
    vlog_node_t type = vlog_get_type(vlog_type(decl));
    if (type == NULL || vlog_kind(type) != V_DATA_TYPE
        || !(vlog_subkind(type) == DT_QUEUE
@@ -33470,6 +33498,22 @@ static bool vlog_crv_sized_by_solver(vlog_gen_t *g, vlog_node_t decl)
    }
 
    return vlog_crv_is_integral(g, vlog_crv_elem_type(decl));
+}
+
+static bool vlog_crv_in_tree(vlog_gen_t *g, vlog_node_t v)
+{
+   // Part of an associative array of arrays or structures, or of an array
+   // of structures with array members, whose elements are variables of
+   // their own
+
+   while (vlog_kind(v) == V_BIT_SELECT
+          || (vlog_kind(v) == V_MEMBER_REF && vlog_get_type(vlog_value(v)) != NULL
+              && vlog_kind(vlog_get_type(vlog_value(v))) == V_STRUCT_DECL))
+      v = vlog_value(v);
+
+   crv_massoc_t ma;
+   return (vlog_kind(v) == V_REF || vlog_kind(v) == V_MEMBER_REF)
+      && vlog_has_ref(v) && vlog_crv_massoc(g, vlog_ref(v), &ma);
 }
 
 static mir_value_t vlog_crv_inrange(vlog_gen_t *g, vlog_node_t e)
@@ -33489,7 +33533,9 @@ static mir_value_t vlog_crv_inrange(vlog_gen_t *g, vlog_node_t e)
       vlog_node_t base = vlog_value(c.sel[i]);
       vlog_node_t decl = vlog_ref(base);
 
-      if (!vlog_crv_uses_index(g, idx) || !vlog_crv_is_state(g, idx)
+      if (vlog_crv_in_tree(g, c.sel[i]))
+         continue;   // Checked when the element is found
+      else if (!vlog_crv_uses_index(g, idx) || !vlog_crv_is_state(g, idx)
           || vlog_crv_sized_by_solver(g, decl))
          continue;
       else if (vlog_ranges(decl) > 1)
@@ -33539,6 +33585,9 @@ static mir_value_t vlog_crv_inrange_node(vlog_gen_t *g, vlog_node_t e)
       vlog_node_t idx = vlog_param(c.sel[i], 0);
       vlog_node_t base = vlog_value(c.sel[i]);
       vlog_node_t decl = vlog_ref(base);
+
+      if (vlog_crv_in_tree(g, c.sel[i]))
+         continue;   // Checked when the element is found
 
       const bool solver_sized = vlog_crv_sized_by_solver(g, decl);
       if (!vlog_crv_uses_index(g, idx)
@@ -34639,12 +34688,75 @@ static void vlog_crv_nest_run(vlog_gen_t *g, mir_value_t this,
    vlog_crv_nest_walk(&b, 0, ua, vlog_crv_int(g, 0));
 }
 
+// The values of an associative array of arrays or structures, or of an
+// array of structures with array members, are walked with a cursor which
+// describes the value at a pointer: an array held as a dynamic array
+// (pointer to it), an array held in place (pointer to its first element),
+// a structure (pointer to its handle) or an integral value
+
+typedef struct {
+   vlog_node_t tnode;   // Type of the value
+   vlog_node_t mdecl;   // Member with unpacked dimensions held in place
+} crv_cursor_t;
+
+typedef enum {
+   CRV_CUR_DYN, CRV_CUR_FIXED, CRV_CUR_STRUCT, CRV_CUR_LEAF, CRV_CUR_OTHER
+} crv_cur_kind_t;
+
+static crv_cur_kind_t vlog_crv_cur_kind(vlog_gen_t *g, const crv_cursor_t *c)
+{
+   if (c->mdecl != NULL)
+      return CRV_CUR_FIXED;
+
+   vlog_node_t type = vlog_get_type(c->tnode);
+   if (type == NULL)
+      return CRV_CUR_OTHER;
+   else if (vlog_kind(type) == V_DATA_TYPE
+            && (vlog_subkind(type) == DT_ASSOC
+                || vlog_subkind(type) == DT_DYNARRAY
+                || vlog_subkind(type) == DT_QUEUE))
+      return CRV_CUR_DYN;
+   else if (vlog_kind(type) == V_STRUCT_DECL
+            && !(vlog_flags(type) & VLOG_F_PACKED))
+      return CRV_CUR_STRUCT;
+   else if (vlog_crv_is_integral(g, c->tnode) && !vlog_crv_is_wide(g, c->tnode))
+      return CRV_CUR_LEAF;
+   else
+      return CRV_CUR_OTHER;
+}
+
+static crv_cursor_t vlog_crv_cur_elem(const crv_cursor_t *c)
+{
+   if (c->mdecl != NULL)
+      return (crv_cursor_t){ .tnode = vlog_type(c->mdecl) };
+   else
+      return (crv_cursor_t){ .tnode = vlog_type(vlog_get_type(c->tnode)) };
+}
+
+static crv_cursor_t vlog_crv_cur_member(vlog_node_t m)
+{
+   if (vlog_ranges(m) > 0)
+      return (crv_cursor_t){ .tnode = vlog_type(m), .mdecl = m };
+   else
+      return (crv_cursor_t){ .tnode = vlog_type(m) };
+}
+
+static mir_value_t vlog_crv_tree_mix(vlog_gen_t *g, mir_value_t acc,
+                                     mir_value_t pos, int64_t scale)
+{
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   return mir_build_add(g->mu, t_offset,
+                        mir_build_mul(g->mu, t_offset, acc,
+                                      vlog_crv_int(g, scale)), pos);
+}
+
+#define CRV_TREE_ELEM   1000003
+#define CRV_TREE_MEMBER 131
+
 typedef struct {
    vlog_gen_t         *g;
    const crv_massoc_t *m;
    mir_value_t         ctx, obj, is_free;
-   crv_member_t        members[CRV_MAX_MEMBERS];
-   int                 count;
    bool                store;
 } crv_mwalk_t;
 
@@ -34692,33 +34804,16 @@ static void vlog_crv_massoc_value(crv_mwalk_t *w, mir_value_t ptr,
    }
 }
 
-static void vlog_crv_massoc_leaf(crv_mwalk_t *w, mir_value_t ptr,
-                                 mir_value_t acc)
+static void vlog_crv_tree_walk(crv_mwalk_t *w, const crv_cursor_t *c,
+                               mir_value_t ptr, mir_value_t acc);
+
+static void vlog_crv_tree_walk_dyn(crv_mwalk_t *w, const crv_cursor_t *c,
+                                   mir_value_t ua, mir_value_t acc)
 {
    vlog_gen_t *g = w->g;
-
-   if (w->m->st == NULL) {
-      vlog_crv_massoc_value(w, ptr, vlog_crv_nest_key(g, w->m->decl, NULL, acc),
-                            w->m->elem);
-      return;
-   }
-
-   // Only the rand members of a structure change (18.4)
-   mir_value_t rec = mir_build_all(g->mu, mir_build_load(g->mu, ptr));
-   for (int k = 0; k < w->count; k++) {
-      mir_value_t field = mir_build_record_ref(g->mu, rec, w->members[k].field);
-      vlog_crv_massoc_value(w, field,
-                            vlog_crv_nest_key(g, w->m->decl,
-                                              w->members[k].decl, acc),
-                            vlog_type(w->members[k].decl));
-   }
-}
-
-static void vlog_crv_massoc_walk(crv_mwalk_t *w, int level, mir_value_t ua,
-                                 mir_value_t acc)
-{
-   vlog_gen_t *g = w->g;
-   const bool pairs = vlog_subkind(w->m->levels[level]) == DT_ASSOC;
+   vlog_node_t type = vlog_get_type(c->tnode);
+   const bool pairs = vlog_subkind(type) == DT_ASSOC;
+   const crv_cursor_t ec = vlog_crv_cur_elem(c);
 
    mir_value_t data = mir_build_unwrap(g->mu, ua);
 
@@ -34726,15 +34821,61 @@ static void vlog_crv_massoc_walk(crv_mwalk_t *w, int level, mir_value_t ua,
    vlog_loop_begin(g, &l, vlog_crv_int(g, 0),
                    mir_build_uarray_len(g->mu, ua, 0));
 
-   mir_value_t ptr = vlog_crv_elem_ptr(g, data, l.i, pairs);
-   mir_value_t next = vlog_crv_nest_acc(g, acc, l.i);
-
-   if (level + 1 < w->m->nlevels)
-      vlog_crv_massoc_walk(w, level + 1, mir_build_load(g->mu, ptr), next);
-   else
-      vlog_crv_massoc_leaf(w, ptr, next);
+   vlog_crv_tree_walk(w, &ec, vlog_crv_elem_ptr(g, data, l.i, pairs),
+                      vlog_crv_tree_mix(g, acc, l.i, CRV_TREE_ELEM));
 
    vlog_loop_end(g, &l);
+}
+
+static void vlog_crv_tree_walk(crv_mwalk_t *w, const crv_cursor_t *c,
+                               mir_value_t ptr, mir_value_t acc)
+{
+   vlog_gen_t *g = w->g;
+
+   switch (vlog_crv_cur_kind(g, c)) {
+   case CRV_CUR_DYN:
+      vlog_crv_tree_walk_dyn(w, c, mir_build_load(g->mu, ptr), acc);
+      break;
+   case CRV_CUR_FIXED:
+      {
+         const crv_cursor_t ec = vlog_crv_cur_elem(c);
+
+         vlog_loop_t l;
+         vlog_loop_begin(g, &l, vlog_crv_int(g, 0),
+                         vlog_crv_int(g, vlog_size(c->mdecl)));
+
+         vlog_crv_tree_walk(w, &ec, mir_build_array_ref(g->mu, ptr, l.i),
+                            vlog_crv_tree_mix(g, acc, l.i, CRV_TREE_ELEM));
+
+         vlog_loop_end(g, &l);
+      }
+      break;
+   case CRV_CUR_STRUCT:
+      {
+         // Only the members declared rand change (18.4)
+         vlog_node_t st = vlog_get_type(c->tnode);
+         mir_value_t rec = mir_build_all(g->mu, mir_build_load(g->mu, ptr));
+         const int ndecls = vlog_decls(st);
+         for (int i = 0; i < ndecls; i++) {
+            vlog_node_t m = vlog_decl(st, i);
+            if (vlog_kind(m) != V_VAR_DECL
+                || !(vlog_flags(m) & (VLOG_F_RAND | VLOG_F_RANDC)))
+               continue;
+
+            const crv_cursor_t mc = vlog_crv_cur_member(m);
+            vlog_crv_tree_walk(w, &mc, mir_build_record_ref(g->mu, rec, i),
+                               vlog_crv_tree_mix(g, acc, vlog_crv_int(g, i + 1),
+                                                 CRV_TREE_MEMBER));
+         }
+      }
+      break;
+   case CRV_CUR_LEAF:
+      vlog_crv_massoc_value(w, ptr, vlog_crv_nest_key(g, w->m->decl, NULL, acc),
+                            c->tnode);
+      break;
+   default:
+      break;
+   }
 }
 
 static void vlog_crv_massoc_run(vlog_gen_t *g, mir_value_t this,
@@ -34747,38 +34888,65 @@ static void vlog_crv_massoc_run(vlog_gen_t *g, mir_value_t this,
       .store = store
    };
 
-   if (m->st != NULL) {
-      w.count = vlog_crv_members(g, m->st, w.members, true);
-      if (w.count == 0) {
-         if (!store && vlog_crv_has_rand_member(m->st))
-            warn_at(vlog_loc(m->decl), "sorry, the elements of this rand "
-                    "array are not randomized");
-         return;
+   if (!store && g->crv_class != NULL) {
+      bool resizable = false;
+      for (int i = 0; i < m->nlevels; i++)
+         resizable |= vlog_subkind(m->levels[i]) == DT_QUEUE
+            || (vlog_subkind(m->levels[i]) == DT_DYNARRAY
+                && vlog_ranges(m->levels[i]) == 0);
+
+      crv_size_use_t su = { .decl = m->decl };
+      for (vlog_node_t c = g->crv_class; resizable && !su.found;
+           c = vlog_ref(c)) {
+         const int ndecls = vlog_decls(c);
+         for (int i = 0; i < ndecls && !su.found; i++) {
+            if (vlog_kind(vlog_decl(c, i)) == V_CONSTRAINT)
+               vlog_visit(vlog_decl(c, i), vlog_crv_size_use_cb, &su);
+         }
+         if (!vlog_has_ref(c))
+            break;
       }
+
+      if (su.found)
+         warn_at(vlog_loc(m->decl), "sorry, randomize does not change the "
+                 "size of a rand dynamic array or queue of structures with "
+                 "array members or of associative arrays");
    }
 
    const type_info_t *ti = vlog_type_info(g, vlog_type(m->decl));
    mir_value_t ua = mir_build_load(
       g->mu, vlog_crv_slot(g, this, m->decl, ti->type));
 
-   vlog_crv_massoc_walk(&w, 0, ua, vlog_crv_int(g, 0));
+   const crv_cursor_t top = { .tnode = vlog_type(m->decl) };
+   vlog_crv_tree_walk_dyn(&w, &top, ua, vlog_crv_int(g, 0));
 }
 
-static bool vlog_crv_massoc_sels(vlog_gen_t *g, vlog_node_t v,
-                                 crv_massoc_t *m, vlog_node_t *root,
-                                 vlog_node_t *idx, int *nidx)
-{
-   // The indices of a select of an element of an associative array of
-   // arrays, outermost first
+typedef struct {
+   vlog_node_t node;     // Index, or member reference
+   bool        member;
+} crv_tstep_t;
 
-   vlog_node_t sels[CRV_MAX_MLEVELS];
-   int nsel = 0, total = 0;
+#define CRV_MAX_TSTEPS 16
+
+static bool vlog_crv_tree_steps(vlog_gen_t *g, vlog_node_t v,
+                                crv_massoc_t *m, vlog_node_t *root,
+                                crv_tstep_t *steps, int *nsteps)
+{
+   // The indices and members which select from an associative array of
+   // arrays or an array of structures, in order from the variable
+
+   vlog_node_t chain[CRV_MAX_TSTEPS];
+   int nchain = 0;
    vlog_node_t e = v;
-   while (vlog_kind(e) == V_BIT_SELECT) {
-      total += vlog_params(e);
-      if (nsel == CRV_MAX_MLEVELS || total > CRV_MAX_MLEVELS)
+   while (vlog_kind(e) == V_BIT_SELECT || vlog_kind(e) == V_MEMBER_REF) {
+      if (nchain == CRV_MAX_TSTEPS)
          return false;
-      sels[nsel++] = e;
+      if (vlog_kind(e) == V_MEMBER_REF) {
+         vlog_node_t type = vlog_get_type(vlog_value(e));
+         if (type == NULL || vlog_kind(type) != V_STRUCT_DECL)
+            break;   // The root is a member of another object
+      }
+      chain[nchain++] = e;
       e = vlog_value(e);
    }
 
@@ -34787,198 +34955,289 @@ static bool vlog_crv_massoc_sels(vlog_gen_t *g, vlog_node_t v,
       return false;
 
    *root = e;
-   *nidx = 0;
-   for (int i = nsel - 1; i >= 0; i--) {
-      const int nparams = vlog_params(sels[i]);
-      for (int j = 0; j < nparams; j++)
-         idx[(*nidx)++] = vlog_param(sels[i], j);
+   *nsteps = 0;
+   for (int i = nchain - 1; i >= 0; i--) {
+      if (vlog_kind(chain[i]) == V_MEMBER_REF) {
+         if (*nsteps == CRV_MAX_TSTEPS)
+            return false;
+         steps[(*nsteps)++] = (crv_tstep_t){ chain[i], true };
+      }
+      else {
+         const int nparams = vlog_params(chain[i]);
+         for (int j = 0; j < nparams; j++) {
+            if (*nsteps == CRV_MAX_TSTEPS)
+               return false;
+            steps[(*nsteps)++] = (crv_tstep_t){ vlog_param(chain[i], j), false };
+         }
+      }
    }
 
    return true;
 }
 
-static void vlog_crv_massoc_find(vlog_gen_t *g, const crv_massoc_t *m,
-                                 vlog_node_t root, vlog_node_t *idx, int nidx,
-                                 mir_value_t *ptr, mir_value_t *acc,
-                                 mir_block_t fail_bb)
+static mir_value_t vlog_crv_tree_pos(vlog_gen_t *g, vlog_node_t r,
+                                     mir_value_t index)
 {
-   // The element the indices select, jumping to FAIL_BB if it does not
-   // exist
+   // Position of an index in a dimension with constant bounds
 
    mir_type_t t_offset = mir_offset_type(g->mu);
+   int64_t left, right;
+   if (r == NULL || !vlog_get_const(vlog_left(r), &left)
+       || !vlog_get_const(vlog_right(r), &right))
+      return index;
 
-   mir_value_t ua = vlog_lower_rvalue(g, root);
-   *acc = vlog_crv_int(g, 0);
-
-   for (int i = 0; i < nidx; i++) {
-      vlog_node_t level = m->levels[i];
-      mir_value_t len = mir_build_uarray_len(g->mu, ua, 0);
-      mir_value_t pos, ok;
-
-      if (vlog_subkind(level) == DT_ASSOC) {
-         mir_value_t key = vlog_assoc_key_value(g, level, idx[i]);
-         vlog_assoc_search(g, ua, vlog_assoc_key(level), key, &pos, &ok);
-      }
-      else {
-         pos = vlog_lower_cast(g, t_offset, vlog_lower_rvalue(g, idx[i]));
-         if (vlog_ranges(level) > 0) {
-            int64_t left, right;
-            vlog_node_t r = vlog_range(level, 0);
-            if (vlog_get_const(vlog_left(r), &left)
-                && vlog_get_const(vlog_right(r), &right)) {
-               mir_value_t base = mir_const(g->mu, t_offset, left);
-               pos = left > right ? mir_build_sub(g->mu, t_offset, base, pos)
-                  : mir_build_sub(g->mu, t_offset, pos, base);
-            }
-         }
-
-         ok = mir_build_and(
-            g->mu,
-            mir_build_cmp(g->mu, MIR_CMP_GEQ, pos, mir_const(g->mu, t_offset, 0)),
-            mir_build_cmp(g->mu, MIR_CMP_LT, pos, len));
-      }
-
-      mir_block_t next_bb = mir_add_block(g->mu);
-      mir_build_cond(g->mu, ok, next_bb, fail_bb);
-      mir_set_cursor(g->mu, next_bb, MIR_APPEND);
-
-      *ptr = vlog_crv_elem_ptr(g, mir_build_unwrap(g->mu, ua), pos,
-                               vlog_subkind(level) == DT_ASSOC);
-      *acc = vlog_crv_nest_acc(g, *acc, pos);
-
-      if (i + 1 < nidx)
-         ua = mir_build_load(g->mu, *ptr);
-   }
+   mir_value_t base = mir_const(g->mu, t_offset, left);
+   return left > right ? mir_build_sub(g->mu, t_offset, base, index)
+      : mir_build_sub(g->mu, t_offset, index, base);
 }
 
-static mir_value_t vlog_crv_massoc_ref(vlog_gen_t *g, vlog_node_t v,
-                                       const crv_massoc_t *m, vlog_node_t root,
-                                       vlog_node_t *idx, vlog_node_t member)
+static void vlog_crv_tree_check(vlog_gen_t *g, mir_value_t ok,
+                                mir_block_t fail_bb)
 {
-   // An element of an associative array of arrays, or a member of an
-   // element of an associative array of structures, with indices known
-   // before solving.  An element which does not exist is an error of the
-   // constraint (18.5.8).
+   mir_block_t next_bb = mir_add_block(g->mu);
+   mir_build_cond(g->mu, ok, next_bb, fail_bb);
+   mir_set_cursor(g->mu, next_bb, MIR_APPEND);
+}
 
-   for (int i = 0; i < m->nlevels; i++) {
-      if (!vlog_crv_is_state(g, idx[i]))
-         fatal_at(vlog_loc(idx[i]), "sorry, the index of an element of an "
-                  "associative array of arrays or structures in a constraint "
-                  "must be known before solving");
-   }
+static int vlog_crv_tree_find(vlog_gen_t *g, vlog_node_t where,
+                              const crv_massoc_t *m, vlog_node_t root,
+                              const crv_tstep_t *steps, int nsteps,
+                              crv_cursor_t *c, mir_value_t *ptr,
+                              mir_value_t *ua, mir_value_t *acc,
+                              mir_block_t fail_bb)
+{
+   // Follows the steps from the variable.  Returns the number of steps
+   // taken, with the cursor and pointer of the value reached; UA is the
+   // value of the variable when no step was taken.
 
    mir_type_t t_offset = mir_offset_type(g->mu);
-   mir_value_t result = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
-                                    ident_uniq("crv_node"), MIR_VAR_TEMP);
+   mir_value_t zero = mir_const(g->mu, t_offset, 0);
 
-   vlog_node_t tnode = m->elem;
-   int field = -1;
-   if (member != NULL) {
-      crv_member_t members[CRV_MAX_MEMBERS];
-      const int count = vlog_crv_members(g, m->st, members, false);
-      for (int k = 0; k < count; k++) {
-         if (members[k].decl == member)
-            field = members[k].field;
+   *c = (crv_cursor_t){ .tnode = vlog_type(m->decl) };
+   *ua = vlog_lower_rvalue(g, root);
+   *ptr = MIR_NULL_VALUE;
+   *acc = vlog_crv_int(g, 0);
+
+   int k = 0;
+   while (k < nsteps) {
+      switch (vlog_crv_cur_kind(g, c)) {
+      case CRV_CUR_DYN:
+         {
+            if (steps[k].member)
+               return k;
+
+            if (!vlog_crv_is_state(g, steps[k].node))
+               fatal_at(vlog_loc(steps[k].node), "sorry, this index must be "
+                        "known before solving in a constraint on an "
+                        "associative array of arrays or an array of "
+                        "structures with array members");
+
+            vlog_node_t type = vlog_get_type(c->tnode);
+            mir_value_t arr = mir_is_null(*ptr) ? *ua
+               : mir_build_load(g->mu, *ptr);
+            mir_value_t len = mir_build_uarray_len(g->mu, arr, 0);
+            mir_value_t pos, ok;
+            if (vlog_subkind(type) == DT_ASSOC) {
+               mir_value_t key = vlog_assoc_key_value(g, type, steps[k].node);
+               vlog_assoc_search(g, arr, vlog_assoc_key(type), key, &pos, &ok);
+            }
+            else {
+               pos = vlog_lower_cast(g, t_offset,
+                                     vlog_lower_rvalue(g, steps[k].node));
+               if (vlog_ranges(type) > 0)
+                  pos = vlog_crv_tree_pos(g, vlog_range(type, 0), pos);
+               ok = mir_build_and(
+                  g->mu, mir_build_cmp(g->mu, MIR_CMP_GEQ, pos, zero),
+                  mir_build_cmp(g->mu, MIR_CMP_LT, pos, len));
+            }
+            vlog_crv_tree_check(g, ok, fail_bb);
+
+            *ptr = vlog_crv_elem_ptr(g, mir_build_unwrap(g->mu, arr), pos,
+                                     vlog_subkind(type) == DT_ASSOC);
+            *acc = vlog_crv_tree_mix(g, *acc, pos, CRV_TREE_ELEM);
+            *c = vlog_crv_cur_elem(c);
+            k++;
+         }
+         break;
+      case CRV_CUR_FIXED:
+         {
+            // Every dimension of a member array held in place
+            const int nranges = vlog_ranges(c->mdecl);
+            if (k + nranges > nsteps)
+               return k;
+
+            mir_value_t flat = zero, ok = mir_const(g->mu, mir_bool_type(g->mu), 1);
+            for (int r = 0; r < nranges; r++) {
+               if (steps[k + r].member)
+                  return k;
+               else if (!vlog_crv_is_state(g, steps[k + r].node))
+                  fatal_at(vlog_loc(steps[k + r].node), "sorry, this index "
+                           "must be known before solving in a constraint on "
+                           "an associative array of arrays or an array of "
+                           "structures with array members");
+
+               vlog_node_t dim = vlog_range(c->mdecl, r);
+               const int64_t size = vlog_size(dim);
+               mir_value_t pos = vlog_crv_tree_pos(
+                  g, dim, vlog_lower_cast(g, t_offset, vlog_lower_rvalue(
+                                             g, steps[k + r].node)));
+               ok = mir_build_and(
+                  g->mu, ok,
+                  mir_build_and(
+                     g->mu, mir_build_cmp(g->mu, MIR_CMP_GEQ, pos, zero),
+                     mir_build_cmp(g->mu, MIR_CMP_LT, pos,
+                                   mir_const(g->mu, t_offset, size))));
+               flat = mir_build_add(g->mu, t_offset,
+                                    mir_build_mul(g->mu, t_offset, flat,
+                                                  mir_const(g->mu, t_offset,
+                                                            size)), pos);
+            }
+            vlog_crv_tree_check(g, ok, fail_bb);
+
+            *ptr = mir_build_array_ref(g->mu, *ptr, flat);
+            *acc = vlog_crv_tree_mix(g, *acc, flat, CRV_TREE_ELEM);
+            *c = vlog_crv_cur_elem(c);
+            k += nranges;
+         }
+         break;
+      case CRV_CUR_STRUCT:
+         {
+            if (!steps[k].member || !vlog_has_ref(steps[k].node))
+               return k;
+
+            vlog_node_t st = vlog_get_type(c->tnode);
+            vlog_node_t md = vlog_ref(steps[k].node);
+            int field = -1;
+            const int ndecls = vlog_decls(st);
+            for (int i = 0; i < ndecls; i++) {
+               if (vlog_decl(st, i) == md)
+                  field = i;
+            }
+            if (field < 0)
+               return k;
+
+            mir_value_t rec = mir_build_all(g->mu, mir_build_load(g->mu, *ptr));
+            *ptr = mir_build_record_ref(g->mu, rec, field);
+            *acc = vlog_crv_tree_mix(g, *acc, vlog_crv_int(g, field + 1),
+                                     CRV_TREE_MEMBER);
+            *c = vlog_crv_cur_member(md);
+            k++;
+         }
+         break;
+      default:
+         return k;
       }
-
-      if (field < 0)
-         fatal_at(vlog_loc(v), "sorry, this member of a structure cannot be "
-                  "used in a constraint");
-
-      tnode = vlog_type(member);
    }
 
-   const type_info_t *ti = vlog_type_info(g, tnode);
-   mir_value_t flags =
-      vlog_crv_flags(g, ti->size, mir_get_signed(g->mu, ti->type));
-
-   mir_block_t fail_bb = mir_add_block(g->mu);
-   mir_block_t done_bb = mir_add_block(g->mu);
-
-   mir_value_t ptr, acc;
-   vlog_crv_massoc_find(g, m, root, idx, m->nlevels, &ptr, &acc, fail_bb);
-
-   if (field >= 0) {
-      mir_value_t rec = mir_build_all(g->mu, mir_build_load(g->mu, ptr));
-      ptr = mir_build_record_ref(g->mu, rec, field);
-   }
-
-   mir_value_t current = vlog_crv_to_offset(g, mir_build_load(g->mu, ptr));
-   mir_build_store(g->mu, result,
-                   CRV5(g, CRV_OP_REF, g->crv_ctx, vlog_crv_object(g, root),
-                        vlog_crv_nest_key(g, m->decl, member, acc), current,
-                        flags));
-   mir_build_jump(g->mu, done_bb);
-
-   mir_set_cursor(g->mu, fail_bb, MIR_APPEND);
-   mir_value_t zero = CRV3(g, CRV_OP_CONST, g->crv_ctx, vlog_crv_int(g, 0),
-                           flags);
-   CRV4(g, CRV_OP_REQUIRE, g->crv_ctx,
-        CRV3(g, CRV_OP_CONST, g->crv_ctx, vlog_crv_int(g, 0),
-             vlog_crv_flags(g, 1, false)),
-        vlog_crv_int(g, 0), vlog_crv_loc(g, vlog_loc(v)));
-   mir_build_store(g->mu, result, zero);
-   mir_build_jump(g->mu, done_bb);
-
-   mir_set_cursor(g->mu, done_bb, MIR_APPEND);
-   return mir_build_load(g->mu, result);
+   return k;
 }
 
 static bool vlog_crv_massoc_expr(vlog_gen_t *g, vlog_node_t v,
                                  mir_value_t *node)
 {
-   vlog_node_t member = NULL, e = v;
-   if (vlog_kind(v) == V_MEMBER_REF && vlog_has_ref(v)) {
-      member = vlog_ref(v);
-      e = vlog_value(v);
-   }
+   // An integral value in an associative array of arrays or structures,
+   // or in an array of structures with array members, selected by indices
+   // and keys known before solving.  An element which does not exist is
+   // an error of the constraint (18.5.8).
 
    crv_massoc_t m;
-   vlog_node_t root, idx[CRV_MAX_MLEVELS];
-   int nidx;
-   if (!vlog_crv_massoc_sels(g, e, &m, &root, idx, &nidx))
+   vlog_node_t root;
+   crv_tstep_t steps[CRV_MAX_TSTEPS];
+   int nsteps;
+   if (!vlog_crv_tree_steps(g, v, &m, &root, steps, &nsteps))
       return false;
 
-   if (nidx != m.nlevels || (m.st != NULL) != (member != NULL))
-      fatal_at(vlog_loc(v), "sorry, only a whole element of an associative "
-               "array of arrays, or a member of an element of an associative "
-               "array of structures, can be used in a constraint");
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t result = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                                    ident_uniq("crv_node"), MIR_VAR_TEMP);
 
-   *node = vlog_crv_massoc_ref(g, v, &m, root, idx, member);
+   mir_block_t fail_bb = mir_add_block(g->mu);
+   mir_block_t done_bb = mir_add_block(g->mu);
+
+   crv_cursor_t c;
+   mir_value_t ptr, ua, acc;
+   const int taken = vlog_crv_tree_find(g, v, &m, root, steps, nsteps, &c,
+                                        &ptr, &ua, &acc, fail_bb);
+   if (taken != nsteps || vlog_crv_cur_kind(g, &c) != CRV_CUR_LEAF)
+      fatal_at(vlog_loc(v), "sorry, only an integral element or member of an "
+               "associative array of arrays or structures, or of an array of "
+               "structures with array members, can be used in a constraint");
+
+   const type_info_t *ti = vlog_type_info(g, c.tnode);
+   mir_value_t flags =
+      vlog_crv_flags(g, ti->size, mir_get_signed(g->mu, ti->type));
+
+   mir_value_t current = vlog_crv_to_offset(g, mir_build_load(g->mu, ptr));
+   mir_build_store(g->mu, result,
+                   CRV5(g, CRV_OP_REF, g->crv_ctx, vlog_crv_object(g, root),
+                        vlog_crv_nest_key(g, m.decl, NULL, acc), current,
+                        flags));
+   mir_build_jump(g->mu, done_bb);
+
+   mir_set_cursor(g->mu, fail_bb, MIR_APPEND);
+   CRV4(g, CRV_OP_REQUIRE, g->crv_ctx,
+        CRV3(g, CRV_OP_CONST, g->crv_ctx, vlog_crv_int(g, 0),
+             vlog_crv_flags(g, 1, false)),
+        vlog_crv_int(g, 0), vlog_crv_loc(g, vlog_loc(v)));
+   mir_build_store(g->mu, result,
+                   CRV3(g, CRV_OP_CONST, g->crv_ctx, vlog_crv_int(g, 0),
+                        flags));
+   mir_build_jump(g->mu, done_bb);
+
+   mir_set_cursor(g->mu, done_bb, MIR_APPEND);
+   *node = mir_build_load(g->mu, result);
    return true;
 }
 
-static void vlog_crv_massoc_foreach_level(vlog_gen_t *g, vlog_node_t v,
-                                          mir_value_t guard,
-                                          const crv_massoc_t *m, int level,
-                                          int decl, mir_value_t ua)
+static void vlog_crv_tree_foreach(vlog_gen_t *g, vlog_node_t v,
+                                  mir_value_t guard, const crv_cursor_t *c,
+                                  mir_value_t ptr, mir_value_t ua, int decl,
+                                  int range)
 {
-   // Each element of an associative array of arrays is a variable of its
-   // own so the foreach is unrolled with the key of each level
+   // Each element is a variable of its own so the foreach is unrolled
+   // with the key or index of each dimension
 
    const int ndecls = vlog_decls(v);
-   if (decl == ndecls || level == m->nlevels) {
+   if (decl == ndecls) {
       const int nstmts = vlog_stmts(v);
       for (int k = 0; k < nstmts; k++)
          vlog_crv_items(g, vlog_stmt(v, k), guard, NULL);
       return;
    }
 
-   vlog_node_t ltype = m->levels[level];
-   vlog_node_t idecl = vlog_decl(v, decl);
-   const bool pairs = vlog_subkind(ltype) == DT_ASSOC;
-
    mir_type_t t_offset = mir_offset_type(g->mu);
-   mir_value_t data = mir_build_unwrap(g->mu, ua);
+   const crv_cur_kind_t kind = vlog_crv_cur_kind(g, c);
+   if (kind != CRV_CUR_DYN && kind != CRV_CUR_FIXED)
+      fatal_at(vlog_loc(v), "sorry, this foreach constraint over an "
+               "associative array of arrays or an array of structures with "
+               "array members is not supported");
 
+   vlog_node_t idecl = vlog_decl(v, decl);
    const type_info_t *iti = vlog_type_info(g, vlog_type(idecl));
    mir_value_t index = mir_add_var(g->mu, iti->type, iti->stamp,
                                    vlog_ident(idecl), MIR_VAR_TEMP);
    mir_put_object(g->mu, idecl, index);
 
+   vlog_node_t type = vlog_get_type(c->tnode);
+   const bool pairs = kind == CRV_CUR_DYN && vlog_subkind(type) == DT_ASSOC;
+
+   mir_value_t data, len;
+   vlog_node_t dim = NULL;
+   if (kind == CRV_CUR_DYN) {
+      mir_value_t arr = mir_is_null(ptr) ? ua : mir_build_load(g->mu, ptr);
+      data = mir_build_unwrap(g->mu, arr);
+      len = mir_build_uarray_len(g->mu, arr, 0);
+      if (vlog_ranges(type) > 0)
+         dim = vlog_range(type, 0);
+   }
+   else {
+      dim = vlog_range(c->mdecl, range);
+      data = ptr;
+      len = vlog_crv_int(g, vlog_size(dim));
+   }
+
    vlog_loop_t l;
-   vlog_loop_begin(g, &l, vlog_crv_int(g, 0),
-                   mir_build_uarray_len(g->mu, ua, 0));
+   vlog_loop_begin(g, &l, vlog_crv_int(g, 0), len);
 
    mir_value_t value;
    if (pairs) {
@@ -34990,15 +35249,12 @@ static void vlog_crv_massoc_foreach_level(vlog_gen_t *g, vlog_node_t v,
    }
    else {
       value = l.i;
-      if (vlog_ranges(ltype) > 0) {
-         int64_t left, right;
-         vlog_node_t r = vlog_range(ltype, 0);
-         if (vlog_get_const(vlog_left(r), &left)
-             && vlog_get_const(vlog_right(r), &right)) {
-            mir_value_t base = mir_const(g->mu, t_offset, left);
-            value = left > right ? mir_build_sub(g->mu, t_offset, base, l.i)
-               : mir_build_add(g->mu, t_offset, base, l.i);
-         }
+      int64_t left, right;
+      if (dim != NULL && vlog_get_const(vlog_left(dim), &left)
+          && vlog_get_const(vlog_right(dim), &right)) {
+         mir_value_t base = mir_const(g->mu, t_offset, left);
+         value = left > right ? mir_build_sub(g->mu, t_offset, base, l.i)
+            : mir_build_add(g->mu, t_offset, base, l.i);
       }
       value = vlog_lower_cast(g, iti->type, value);
    }
@@ -35019,12 +35275,22 @@ static void vlog_crv_massoc_foreach_level(vlog_gen_t *g, vlog_node_t v,
       g->crv_nindex++;
    }
 
-   mir_value_t ptr = vlog_crv_elem_ptr(g, data, l.i, pairs);
-   mir_value_t inner = MIR_NULL_VALUE;
-   if (level + 1 < m->nlevels)
-      inner = mir_build_load(g->mu, ptr);
-
-   vlog_crv_massoc_foreach_level(g, v, guard, m, level + 1, decl + 1, inner);
+   if (kind == CRV_CUR_FIXED && range + 1 < vlog_ranges(c->mdecl)) {
+      // The next dimension of the same member: its elements are the
+      // rows of this one
+      const unsigned per = vlog_size(c->mdecl) / vlog_size(dim);
+      mir_value_t row = mir_build_array_ref(
+         g->mu, data, mir_build_mul(g->mu, t_offset, l.i,
+                                    mir_const(g->mu, t_offset, per)));
+      vlog_crv_tree_foreach(g, v, guard, c, row, MIR_NULL_VALUE, decl + 1,
+                            range + 1);
+   }
+   else {
+      const crv_cursor_t ec = vlog_crv_cur_elem(c);
+      vlog_crv_tree_foreach(g, v, guard, &ec,
+                            vlog_crv_elem_ptr(g, data, l.i, pairs),
+                            MIR_NULL_VALUE, decl + 1, 0);
+   }
 
    g->crv_nindex = saved_nindex;
 
@@ -35035,44 +35301,32 @@ static bool vlog_crv_massoc_foreach(vlog_gen_t *g, vlog_node_t v,
                                     mir_value_t guard)
 {
    crv_massoc_t m;
-   vlog_node_t root, idx[CRV_MAX_MLEVELS];
-   int nidx;
-   if (!vlog_crv_massoc_sels(g, vlog_value(v), &m, &root, idx, &nidx))
+   vlog_node_t root;
+   crv_tstep_t steps[CRV_MAX_TSTEPS];
+   int nsteps;
+   if (!vlog_crv_tree_steps(g, vlog_value(v), &m, &root, steps, &nsteps))
       return false;
 
-   if (nidx + vlog_decls(v) > m.nlevels)
+   mir_block_t fail_bb = mir_add_block(g->mu);
+   mir_block_t done_bb = mir_add_block(g->mu);
+
+   crv_cursor_t c;
+   mir_value_t ptr, ua, acc;
+   const int taken = vlog_crv_tree_find(g, v, &m, root, steps, nsteps, &c,
+                                        &ptr, &ua, &acc, fail_bb);
+   if (taken != nsteps)
       fatal_at(vlog_loc(v), "sorry, this foreach constraint over an "
-               "associative array of arrays or structures is not supported");
+               "associative array of arrays or an array of structures with "
+               "array members is not supported");
 
-   for (int i = 0; i < nidx; i++) {
-      if (!vlog_crv_is_state(g, idx[i]))
-         fatal_at(vlog_loc(idx[i]), "sorry, the index of an element of an "
-                  "associative array of arrays or structures in a constraint "
-                  "must be known before solving");
-   }
+   vlog_crv_tree_foreach(g, v, guard, &c, ptr, ua, 0, 0);
+   mir_build_jump(g->mu, done_bb);
 
-   mir_value_t ua;
-   mir_block_t done_bb = MIR_NULL_BLOCK;
-   if (nidx > 0) {
-      // A row selected by indices known before solving
-      mir_block_t fail_bb = mir_add_block(g->mu);
-      done_bb = mir_add_block(g->mu);
-      mir_value_t ptr, acc;
-      vlog_crv_massoc_find(g, &m, root, idx, nidx, &ptr, &acc, fail_bb);
-      ua = mir_build_load(g->mu, ptr);
+   // A row which does not exist has no elements
+   mir_set_cursor(g->mu, fail_bb, MIR_APPEND);
+   mir_build_jump(g->mu, done_bb);
 
-      vlog_crv_massoc_foreach_level(g, v, guard, &m, nidx, 0, ua);
-      mir_build_jump(g->mu, done_bb);
-
-      mir_set_cursor(g->mu, fail_bb, MIR_APPEND);
-      mir_build_jump(g->mu, done_bb);
-      mir_set_cursor(g->mu, done_bb, MIR_APPEND);
-   }
-   else {
-      ua = vlog_lower_rvalue(g, root);
-      vlog_crv_massoc_foreach_level(g, v, guard, &m, 0, 0, ua);
-   }
-
+   mir_set_cursor(g->mu, done_bb, MIR_APPEND);
    return true;
 }
 
