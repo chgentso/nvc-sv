@@ -6912,8 +6912,10 @@ static vlog_node_t p_pattern_elem_expr(int array_depth, vlog_node_t dt)
 
    if (dt != NULL
        && ((peek() == tTICK && peek_nth(2) == tLBRACE) || nested_brace)) {
+      // The elements of an associative array have its element type too
       if (vlog_kind(dt) == V_DATA_TYPE
-          && (vlog_subkind(dt) == DT_DYNARRAY || vlog_subkind(dt) == DT_QUEUE)) {
+          && (vlog_subkind(dt) == DT_DYNARRAY || vlog_subkind(dt) == DT_QUEUE
+              || vlog_subkind(dt) == DT_ASSOC)) {
          vlog_node_t et = vlog_get_type(vlog_type(dt));
          if (et != NULL)
             return p_assignment_pattern_expression(et);
