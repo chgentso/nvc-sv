@@ -89,15 +89,13 @@ static bool reheat_is_instantiable(object_t *obj)
 
 static vlog_node_t reheat_config = NULL;   // Configuration of the design
 static tree_t reheat_config_top = NULL;    // Design of reheat_config_paths
-static hash_t *reheat_config_paths = NULL; // Instance list to its path
-
-#define REHEAT_ROOT_PATH ((void *)-1)   // Instances named by their label
+static hash_t *reheat_config_paths = NULL; // Body to the path of instances
 
 static void reheat_config_walk(tree_t b, ident_t parent_path)
 {
-   // The path of the instances of each list as elab_config_bind forms it:
-   // the labels of the enclosing Verilog module instances and generate
-   // blocks, which restart below VHDL (whose context has no path)
+   // The path of the instances of each body as elab_config_bind forms
+   // it: the labels of the enclosing Verilog module instances and
+   // generate blocks, which restart below VHDL (whose context has no path)
    tree_t hier = tree_decl(b, 0);
    ident_t path = NULL;
    if (tree_kind(hier) == T_HIER && tree_subkind(hier) == T_VERILOG
@@ -106,14 +104,9 @@ static void reheat_config_walk(tree_t b, ident_t parent_path)
       path = ident_prefix(parent_path, tree_ident(b), '.');
 
       // A body is analysed for its first instance and shared only by
-      // instances whose children no instance clause names
-      const int nstmts = vlog_stmts(body);
-      for (int i = 0; i < nstmts; i++) {
-         vlog_node_t s = vlog_stmt(body, i);
-         if (vlog_kind(s) == V_INST_LIST
-             && hash_get(reheat_config_paths, s) == NULL)
-            hash_put(reheat_config_paths, s, path ?: REHEAT_ROOT_PATH);
-      }
+      // instances below which no instance clause names an instance
+      if (hash_get(reheat_config_paths, body) == NULL)
+         hash_put(reheat_config_paths, body, path);
    }
 
    const int nstmts = tree_stmts(b);
@@ -194,12 +187,12 @@ static vlog_node_t reheat_find_mod(vlog_node_t list, void *arg)
 static vlog_node_t reheat_config_find_mod(vlog_node_t list, void *arg)
 {
    // As elab_island_find_mod for a design elaborated through a
-   // configuration
+   // configuration, with the path of the first instance of the body
    assert(reheat_config != NULL);
-   void *path = hash_get(reheat_config_paths, list);
-   return vlog_config_inst_mod(reheat_config, list, path != NULL,
-                               path == REHEAT_ROOT_PATH ? NULL : path,
-                               reheat_find_cell, arg);
+   vlog_node_t body = vlog_island_find_body();
+   ident_t path = body != NULL ? hash_get(reheat_config_paths, body) : NULL;
+   return vlog_config_inst_mod(reheat_config, path != NULL ? body : NULL,
+                               path, list, reheat_find_cell, arg);
 }
 
 static bool reheat_is_vhdl_shim(tree_t b)
@@ -230,12 +223,14 @@ static lib_t reheat_body_lib(vlog_node_t body)
    return lib != NULL ? lib : lib_work();
 }
 
-static void reheat_set_find_mod(bool has_config, lib_t lib)
+static void reheat_set_find_mod(bool has_config, lib_t lib, vlog_node_t body)
 {
    if (lib == NULL)
       vlog_island_set_find_mod(NULL, NULL);
-   else if (has_config)
+   else if (has_config) {
       vlog_island_set_find_mod(reheat_config_find_mod, lib);
+      vlog_island_set_find_body(body);
+   }
    else
       vlog_island_set_find_mod(reheat_find_mod, lib);
 }
@@ -244,12 +239,12 @@ static void reheat_lower_vlog_instance(const reheat_ctx_t *ctx,
                                        vlog_node_t body, ident_t parent_cloned,
                                        tree_t b, ident_t dotted)
 {
-   reheat_set_find_mod(ctx->has_config, reheat_body_lib(body));
+   reheat_set_find_mod(ctx->has_config, reheat_body_lib(body), body);
 
    vlog_lower_instance(ctx->mir, body, parent_cloned, b, ctx->cover,
                        reheat_cover_scope(ctx->cover, dotted));
 
-   reheat_set_find_mod(ctx->has_config, NULL);
+   reheat_set_find_mod(ctx->has_config, NULL, NULL);
 }
 
 static void reheat_lower_verilog(tree_t b, const reheat_ctx_t *parent,
@@ -408,7 +403,7 @@ static void reheat_par_run(reheat_par_state_t *st, unsigned id)
 
       reheat_inst_t *item = &st->insts[st->work[wi]];
       item->prep_worker = id;
-      reheat_set_find_mod(st->has_config, item->lib);
+      reheat_set_find_mod(st->has_config, item->lib, item->body);
 
       item->lower = vlog_lower_instance_prepare(
          st->mc, item->body, NULL, item->parent_cloned,
@@ -425,7 +420,7 @@ static void reheat_par_run(reheat_par_state_t *st, unsigned id)
             atomic_store(&st->worker_keep_arena[id], true);
       }
 
-      reheat_set_find_mod(st->has_config, NULL);
+      reheat_set_find_mod(st->has_config, NULL, NULL);
    }
 
    barrier_wait(st->bar1);
@@ -449,12 +444,12 @@ static void reheat_par_run(reheat_par_state_t *st, unsigned id)
          if (!item->needs_b)
             continue;
 
-         reheat_set_find_mod(st->has_config, item->lib);
+         reheat_set_find_mod(st->has_config, item->lib, item->body);
          vlog_island_lower_reset_thread_kept_arena();
          vlog_lower_instance_emit(item->lower);
          if (vlog_island_lower_thread_kept_arena())
             atomic_store(&st->worker_keep_arena[item->prep_worker], true);
-         reheat_set_find_mod(st->has_config, NULL);
+         reheat_set_find_mod(st->has_config, NULL, NULL);
       }
    }
 
@@ -463,7 +458,7 @@ static void reheat_par_run(reheat_par_state_t *st, unsigned id)
    barrier_wait(st->bar3);
 
    if (id > 0) {
-      reheat_set_find_mod(st->has_config, NULL);
+      reheat_set_find_mod(st->has_config, NULL, NULL);
 
       object_arena_t *arena = detach_global_arena();
       if (arena != NULL) {
@@ -566,13 +561,13 @@ static void reheat_lower_verilog_all(tree_t top, int ntops,
                     | COVER_MASK_FUNCTIONAL);
    for (unsigned i = 0; i < col.insts.count; i++) {
       reheat_inst_t *item = &col.insts.items[i];
-      reheat_set_find_mod(ctx->has_config, item->lib);
+      reheat_set_find_mod(ctx->has_config, item->lib, item->body);
       vlog_find_multi_driver_nets_body(ctx->mir, item->body);
       if (cover_tags && !cover_is_null(item->cscope))
          vlog_cover_bind(item->body, ctx->cover, item->cscope);
       if (vlog_flags(item->body) & VLOG_F_INTERFACE)
          vlog_note_iface_body(item->body);
-      reheat_set_find_mod(ctx->has_config, NULL);
+      reheat_set_find_mod(ctx->has_config, NULL, NULL);
    }
 
    sort_insts_ctx = col.insts.items;
@@ -679,9 +674,9 @@ static void reheat_block(tree_t b, const reheat_ctx_t *parent)
          else if (have_inst && !hset_contains(ctx.instances, body)) {
             // The analysis needs the direction of the ports of each child
             // instance, as when the instance was lowered
-            reheat_set_find_mod(ctx.has_config, reheat_body_lib(body));
+            reheat_set_find_mod(ctx.has_config, reheat_body_lib(body), body);
             vlog_lower_note_two_state(body, b);
-            reheat_set_find_mod(ctx.has_config, NULL);
+            reheat_set_find_mod(ctx.has_config, NULL, NULL);
          }
 
          if (have_inst && ctx.cover != NULL
@@ -1020,10 +1015,10 @@ static void reheat_recover_verilog_chain(const reheat_missing_ctx_t *mctx,
       ident_t parent_cloned = (i > 0)
          ? tree_ident2(tree_decl(chain[i - 1], 0)) : NULL;
 
-      reheat_set_find_mod(mctx->has_config, reheat_body_lib(body));
+      reheat_set_find_mod(mctx->has_config, reheat_body_lib(body), body);
       vlog_lower_instance(mc, body, parent_cloned, bi, mctx->cover,
                           reheat_cover_scope(mctx->cover, tree_ident(hi)));
-      reheat_set_find_mod(mctx->has_config, NULL);
+      reheat_set_find_mod(mctx->has_config, NULL, NULL);
 
       vlog_lower_block(mc, parent_cloned, bi);
    }
@@ -1050,10 +1045,10 @@ static bool reheat_recover_verilog_dfs_walk(const reheat_missing_ctx_t *mctx,
       vlog_node_t body = tree_vlog(tree_ref(hier));
       if (!hset_contains(seen_bodies, body)) {
          hset_insert(seen_bodies, body);
-         reheat_set_find_mod(mctx->has_config, reheat_body_lib(body));
+         reheat_set_find_mod(mctx->has_config, reheat_body_lib(body), body);
          vlog_lower_instance(mc, body, parent_cloned, b, mctx->cover,
                              reheat_cover_scope(mctx->cover, tree_ident(hier)));
-         reheat_set_find_mod(mctx->has_config, NULL);
+         reheat_set_find_mod(mctx->has_config, NULL, NULL);
          if (mir_contains_unit(mc, target))
             return true;
       }

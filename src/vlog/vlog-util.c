@@ -3324,16 +3324,176 @@ static ident_t vlog_config_cell(ident_t name)
    return dot != NULL ? ident_new(dot + 1) : name;
 }
 
-vlog_node_t vlog_config_inst_mod(vlog_node_t config, vlog_node_t list,
-                                 bool path_known, ident_t prefix,
+static bool vlog_config_path_match(const char *path, const char *pattern)
+{
+   // True if the instance clause path PATH matches PATTERN, where "[*]"
+   // matches any index
+
+   while (*pattern != '\0') {
+      if (strncmp(pattern, "[*]", 3) == 0) {
+         if (*path++ != '[')
+            return false;
+         while (*path != ']' && *path != '\0')
+            path++;
+         if (*path++ != ']')
+            return false;
+         pattern += 3;
+      }
+      else if (*path++ != *pattern++)
+         return false;
+   }
+
+   return *path == '\0';
+}
+
+static vlog_node_t vlog_config_bound_mod(vlog_node_t config, vlog_node_t mod,
+                                         const char *pattern,
+                                         vlog_find_cell_fn_t find, void *ctx)
+{
+   // The module an instance at PATTERN is bound to, MOD unless an instance
+   // clause names it, or NULL when instance clauses for paths PATTERN
+   // matches bind them to different modules
+
+   const bool exact = strstr(pattern, "[*]") == NULL;
+   ident_t path = exact ? ident_new(pattern) : NULL;
+
+   vlog_node_t irule = NULL;
+   const int nrules = vlog_stmts(config);
+   for (int i = 0; i < nrules; i++) {
+      vlog_node_t r = vlog_stmt(config, i);
+      if (vlog_subkind(r) != V_CONFIG_INSTANCE)
+         continue;
+      else if (exact && vlog_ident(r) == path)
+         irule = r;   // The last one wins as in elab_config_bind
+      else if (!exact && vlog_has_ident2(r)
+               && vlog_config_path_match(istr(vlog_ident(r)), pattern)
+               && (*find)(vlog_config_cell(vlog_ident2(r)), ctx) != mod)
+         return NULL;
+   }
+
+   if (irule == NULL || !vlog_has_ident2(irule))
+      return mod;
+
+   return (*find)(vlog_config_cell(vlog_ident2(irule)), ctx);
+}
+
+typedef struct {
+   vlog_node_t          config;
+   vlog_node_t          list;     // List whose module is wanted
+   vlog_node_t          mod;      // Module of its cell
+   bool                 same;     // Lists with the same instances match
+   unsigned             nfound;
+   vlog_node_t          result;
+   bool                 ambiguous;
+   text_buf_t          *tb;
+   vlog_find_cell_fn_t  find;
+   void                *ctx;
+} config_walk_t;
+
+static bool vlog_config_same_list(vlog_node_t a, vlog_node_t b)
+{
+   // The island analysis may ask about a copy of a list in a for-generate
+   // loop made for one iteration
+   if (vlog_ident(a) != vlog_ident(b))
+      return false;
+
+   const int ninsts = vlog_stmts(a);
+   if (vlog_stmts(b) != ninsts)
+      return false;
+
+   for (int i = 0; i < ninsts; i++) {
+      if (vlog_ident(vlog_stmt(a, i)) != vlog_ident(vlog_stmt(b, i)))
+         return false;
+   }
+
+   return true;
+}
+
+static void vlog_config_walk_list(config_walk_t *w, vlog_node_t s)
+{
+   // The instances of S are at the path in W->tb: merge the modules they
+   // are bound to into W->result
+
+   w->nfound++;
+
+   if (tb_len(w->tb) > 0)
+      tb_append(w->tb, '.');
+
+   const size_t len = tb_len(w->tb);
+   const int ninsts = vlog_stmts(s);
+   for (int j = 0; j < ninsts && !w->ambiguous; j++) {
+      tb_trim(w->tb, len);
+      tb_istr(w->tb, vlog_ident(vlog_stmt(s, j)));
+
+      vlog_node_t m = vlog_config_bound_mod(w->config, w->mod,
+                                            tb_get(w->tb), w->find, w->ctx);
+      if (m == NULL || (w->result != NULL && m != w->result))
+         w->ambiguous = true;
+      else
+         w->result = m;
+   }
+}
+
+static void vlog_config_walk(config_walk_t *w, vlog_node_t container)
+{
+   // Find the list in CONTAINER, also in its generate constructs whose
+   // blocks continue the path of its instances in elab_config_bind.  The
+   // blocks of a for-generate loop are named by "[*]" for any index
+
+   const size_t len = tb_len(w->tb);
+   const int nstmts = vlog_stmts(container);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(container, i);
+      switch (vlog_kind(s)) {
+      case V_INST_LIST:
+         if (s == w->list
+             || (w->same && vlog_config_same_list(s, w->list))) {
+            vlog_config_walk_list(w, s);
+            tb_trim(w->tb, len);
+         }
+         break;
+      case V_GEN_BLOCK:
+         if (len > 0)
+            tb_append(w->tb, '.');
+         tb_istr(w->tb, vlog_ident(s));
+         vlog_config_walk(w, s);
+         tb_trim(w->tb, len);
+         break;
+      case V_IF_GENERATE:
+         {
+            const int nconds = vlog_conds(s);
+            for (int j = 0; j < nconds; j++)
+               vlog_config_walk(w, vlog_cond(s, j));
+         }
+         break;
+      case V_FOR_GENERATE:
+         {
+            vlog_node_t blk = vlog_stmt(s, 0);
+            if (len > 0)
+               tb_append(w->tb, '.');
+            tb_printf(w->tb, "%s[*]", istr(vlog_ident(blk)));
+            vlog_config_walk(w, blk);
+            tb_trim(w->tb, len);
+         }
+         break;
+      default:
+         break;
+      }
+   }
+}
+
+vlog_node_t vlog_config_inst_mod(vlog_node_t config, vlog_node_t body,
+                                 ident_t path, vlog_node_t list,
                                  vlog_find_cell_fn_t find, void *ctx)
 {
    // The module configuration CONFIG binds every instance of LIST to
-   // (33.4), or NULL when they are bound to different modules.  With
-   // PATH_KNOWN the instances of LIST are at PREFIX.<name> (just <name>
-   // when PREFIX is NULL) as in elab_config_bind, and an instance clause
-   // for that path wins over the cell clauses.  Otherwise any instance
-   // clause which may bind one of them to another module gives NULL
+   // (33.4), or NULL when they are bound to different modules.  LIST is
+   // in BODY, also in a generate construct of it, and the instances of
+   // BODY are at PATH (NULL for none) as elab_config_bind forms it: an
+   // instance clause for the path of an instance of LIST wins over the
+   // cell clauses.  Without BODY, or when LIST is not found there, any
+   // instance clause which may bind one of them to another module gives
+   // NULL
 
    ident_t cell = vlog_ident(list), target = cell;
 
@@ -3349,41 +3509,49 @@ vlog_node_t vlog_config_inst_mod(vlog_node_t config, vlog_node_t list,
    if (mod == NULL)
       return NULL;
 
-   const int ninsts = vlog_stmts(list);
+   if (body != NULL) {
+      LOCAL_TEXT_BUF tb = tb_new();
+      if (path != NULL) {
+         tb_istr(tb, path);
 
-   if (path_known) {
-      vlog_node_t result = NULL;
-      for (int j = 0; j < ninsts; j++) {
-         vlog_node_t inst = vlog_stmt(list, j);
-         ident_t path = prefix != NULL
-            ? ident_prefix(prefix, vlog_ident(inst), '.') : vlog_ident(inst);
-
-         vlog_node_t irule = NULL;
-         for (int i = 0; i < nrules; i++) {
-            vlog_node_t r = vlog_stmt(config, i);
-            if (vlog_subkind(r) == V_CONFIG_INSTANCE && vlog_ident(r) == path)
-               irule = r;
+         // A generate body shared by the iterations of a loop is analysed
+         // for all of them
+         const size_t len = tb_len(tb);
+         if ((vlog_flags(body) & VLOG_F_GEN_SHARED) && len > 0
+             && tb_get(tb)[len - 1] == ']') {
+            const char *open = strrchr(tb_get(tb), '[');
+            tb_trim(tb, open - tb_get(tb));
+            tb_cat(tb, "[*]");
          }
-
-         vlog_node_t m = mod;
-         if (irule != NULL && vlog_has_ident2(irule)
-             && (m = (*find)(vlog_config_cell(vlog_ident2(irule)), ctx)) == NULL)
-            return NULL;
-         else if (result != NULL && m != result)
-            return NULL;
-
-         result = m;
       }
 
-      return result ?: mod;
+      config_walk_t w = {
+         .config = config,
+         .list   = list,
+         .mod    = mod,
+         .tb     = tb,
+         .find   = find,
+         .ctx    = ctx,
+      };
+      vlog_config_walk(&w, body);
+
+      if (w.nfound == 0) {
+         // Each list which may be the one copied must agree
+         w.same = true;
+         vlog_config_walk(&w, body);
+      }
+
+      if (w.nfound > 0)
+         return w.ambiguous ? NULL : w.result ?: mod;
    }
 
+   const int ninsts = vlog_stmts(list);
    for (int i = 0; i < nrules; i++) {
       vlog_node_t r = vlog_stmt(config, i);
       if (vlog_subkind(r) != V_CONFIG_INSTANCE || !vlog_has_ident2(r))
          continue;
 
-      const char *path = istr(vlog_ident(r)), *dot = strrchr(path, '.');
+      const char *rpath = istr(vlog_ident(r)), *dot = strrchr(rpath, '.');
       ident_t last = dot != NULL ? ident_new(dot + 1) : vlog_ident(r);
 
       for (int j = 0; j < ninsts; j++) {

@@ -37,6 +37,7 @@
 
 static __thread vlog_find_mod_fn_t island_find_mod = NULL;
 static __thread void *island_find_mod_ctx = NULL;
+static __thread vlog_node_t island_find_body = NULL;
 static __thread vlog_node_t last_analyzed_body = NULL;
 static __thread bool last_analyzed_is_mixed = false;
 
@@ -51,9 +52,20 @@ void vlog_island_set_find_mod(vlog_find_mod_fn_t fn, void *ctx)
    island_find_mod = fn;
    island_find_mod_ctx = ctx;
    if (fn == NULL) {
+      island_find_body = NULL;
       last_analyzed_body = NULL;
       last_analyzed_is_mixed = false;
    }
+}
+
+void vlog_island_set_find_body(vlog_node_t body)
+{
+   island_find_body = body;
+}
+
+vlog_node_t vlog_island_find_body(void)
+{
+   return island_find_body;
 }
 
 bool vlog_island_body_is_mixed(vlog_node_t body)

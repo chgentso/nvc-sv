@@ -458,7 +458,11 @@ static void body_analyse(vlog_node_t body, auto_body_t *info)
    if (vlog_flags(body) & VLOG_F_INTERFACE)
       return;   // Runs in islands whatever the engine
 
+   // The module finder of a configuration depends on the body
+   vlog_node_t saved = vlog_island_find_body();
+   vlog_island_set_find_body(body);
    vlog_island_plan_t *plan = vlog_island_analyze_flat(body, false);
+   vlog_island_set_find_body(saved);
    body_take_plan(body, info, plan);
    vlog_island_plan_free(plan);
 }

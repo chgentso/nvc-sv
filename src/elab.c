@@ -6268,22 +6268,14 @@ static vlog_node_t elab_island_find_mod(vlog_node_t list, void *arg)
 {
    // The island analysis of a body needs the ports of the modules it
    // instantiates, also those a configuration binds (as reheat_find_mod
-   // when the design is read from the library).  The instances of a list
-   // in the body itself are bound with the path of the instance as
-   // elab_config_bind does, those of a list in a generate construct of
-   // the body only when no instance clause can bind them elsewhere
+   // when the design is read from the library), bound with the path of
+   // the instance whose body it is as elab_config_bind does
    const elab_island_find_t *f = arg;
    if (f->ctx->config == NULL)
       return elab_gen_find_mod(list, (void *)f->ctx);
 
-   bool direct = false;
-   const int nstmts = vlog_stmts(f->body);
-   for (int i = 0; i < nstmts && !direct; i++)
-      direct = vlog_stmt(f->body, i) == list;
-
-   return vlog_config_inst_mod(f->ctx->config, list, direct,
-                               f->ctx->cfg_path, elab_find_cell,
-                               (void *)f->ctx);
+   return vlog_config_inst_mod(f->ctx->config, f->body, f->ctx->cfg_path,
+                               list, elab_find_cell, (void *)f->ctx);
 }
 
 static bool elab_gen_share_loop(vlog_node_t v, const elab_ctx_t *ctx)

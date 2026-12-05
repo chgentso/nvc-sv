@@ -418,6 +418,11 @@ typedef struct {
 
 void vlog_island_set_find_mod(vlog_find_mod_fn_t fn, void *ctx);
 
+// The body whose instance lists the module finder is asked about, for a
+// finder which depends on the path of its instances
+void vlog_island_set_find_body(vlog_node_t body);
+vlog_node_t vlog_island_find_body(void);
+
 // The module or interface an instance list instantiates, while the
 // elaborator lowers the body that contains it (NULL if not known)
 vlog_node_t vlog_island_inst_mod(vlog_node_t list);
