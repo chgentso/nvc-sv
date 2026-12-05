@@ -1,0 +1,17 @@
+5 x=00 o=001 pcnt=1
+10 x=01 o=101 pcnt=1
+15 x=02 o=101 pcnt=1
+20 x=03 o=001 pcnt=1
+25 x=04 o=111 pcnt=1
+30 x=05 o=001 pcnt=1
+35 x=06 o=001 pcnt=1
+40 x=07 o=101 pcnt=1
+120 x=17 o=001 pcnt=2
+215 x=2a o=101 pcnt=3
+305 x=3c o=011 pcnt=4
+310 x=3d o=111 pcnt=4
+315 x=3e o=111 pcnt=4
+320 x=3f o=011 pcnt=4
+325 x=10x101 o=xx1 pcnt=4
+335 forced o=011
+340 released o=001
