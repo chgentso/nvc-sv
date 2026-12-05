@@ -3781,3 +3781,4 @@ vlog_past_proc2 verilog
 vlog_sampled_clock1 verilog
 vlog_future_gclk_formal verilog
 vlog_sampled_proc1 verilog
+vlog_force_slice2 verilog

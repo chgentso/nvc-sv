@@ -15931,8 +15931,16 @@ static void vlog_lower_force(vlog_gen_t *g, vlog_node_t v)
       mir_value_t cast = MIR_NULL_VALUE;
       if (vlog_kind(v) != V_RELEASE) {
          vlog_node_t rhs = vlog_value(v);
+         vlog_node_t dims[MAX_UNPACKED_DIMS];
+         int ndims;
          mir_value_t value;
-         if (vlog_kind(rhs) == V_PATTERN_EXPR && !vlog_has_type(rhs))
+         if (vlog_is_array_pattern(rhs)
+             && (ndims = vlog_unpacked_dims(target, dims)) > 0) {
+            // The elements of an unpacked array or a slice of one
+            const type_info_t *eti = vlog_array_elem_info(g, target);
+            value = vlog_lower_array_pattern(g, rhs, dims, ndims, eti);
+         }
+         else if (vlog_kind(rhs) == V_PATTERN_EXPR && !vlog_has_type(rhs))
             value = vlog_lower_pattern_with_type(g, rhs, vlog_get_type(target),
                                                  lvalue.type);
          else
