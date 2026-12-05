@@ -754,7 +754,10 @@ struct _rt_svsim_mgr {
    // Native 1-bit table/LUT evaluators (svsim_build_luts / svsim_eval_lut)
    svsim_lut_t    *luts;         // [nluts] 64-byte aligned descriptors
    uint32_t       *disp_lut;     // [ncomb] cone id -> index in luts[]
+   uint64_t       *lut_mask;     // [l0.nw] bitset of active LUT cones
    uint8_t        *lut_const;    // [nnets] non-zero if baked as const input
+   uint8_t        *val1;         // [arena_words] dense 1-byte (b<<1|a) mirror
+   uint8_t        *val1_watch;   // [nnets] non-zero if synced into val1[]
    uint32_t        nluts;
    uint64_t        n_lut_evals;
 
@@ -1641,6 +1644,8 @@ static inline void svsim_slink_unprime_all(rt_svsim_mgr_t *mgr)
       mgr->slink_dn_par[p].primed = 0;
 }
 
+static inline void svsim_sync_val1_net(rt_svsim_mgr_t *mgr, uint32_t g);
+
 __attribute__((noinline))
 static void svsim_forced_store(rt_svsim_mgr_t *mgr, uint32_t g)
 {
@@ -1668,6 +1673,8 @@ static void svsim_forced_store(rt_svsim_mgr_t *mgr, uint32_t g)
          if (!two_state)
             net_b(mgr, g)[w] = b[w];
       }
+      if (mgr->val1 != NULL && mgr->val1_watch[g])
+         svsim_sync_val1_net(mgr, g);
    }
    svsim_sync_next(mgr, g);
    free(heap);
@@ -1704,6 +1711,8 @@ static void svsim_forced_store(rt_svsim_mgr_t *mgr, uint32_t g)
             net_a(mgr, o), net_b(mgr, o), oa, ob, on->nwords, on->width, two_o);
          free(oheap);
          if (ochanged) {
+            if (mgr->val1 != NULL && mgr->val1_watch[o])
+               svsim_sync_val1_net(mgr, o);
             svsim_slink_unprime(mgr, o);
             svsim_sync_next(mgr, o);
             if (unlikely(mgr->in_reset)) {
@@ -1844,6 +1853,38 @@ static void census_mark(rt_svsim_mgr_t *mgr, uint32_t g);
 static void census_ingress(rt_svsim_mgr_t *mgr, uint32_t g);
 static void census_after_reset(rt_svsim_mgr_t *mgr);
 
+static inline void svsim_sync_val1_net(rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   const uint32_t off = mgr->nets[g].a_off;
+   const uint64_t a = mgr->arena[off] & 1u;
+   const uint64_t b = (mgr->hot[g].flags & SVSIM_NET_TWO_STATE)
+      ? 0u : (mgr->arena[mgr->arena_words + off] & 1u);
+   mgr->val1[off] = (uint8_t)((b << 1) | a);
+}
+
+static void svsim_sync_val1_all(rt_svsim_mgr_t *mgr)
+{
+   if (mgr->val1 == NULL)
+      return;
+   for (uint32_t g = 0; g < mgr->nnets; g++) {
+      if ((mgr->hot[g].flags & SVSIM_NET_FWDQ) && mgr->edge_fwd)
+         continue;
+      const svsim_net_t *n = &(mgr->nets[g]);
+      if (n->width == 1 && n->nelems == 1 && n->nwords == 1)
+         svsim_sync_val1_net(mgr, g);
+   }
+}
+
+static inline void svsim_mark_fast(rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   const svsim_hot_t *h = &(mgr->hot[g]);
+   svsim_mark_words(mgr, h);
+   for (uint32_t i = h->fan_hi; i < h->ff_hi; i++)
+      svsim_arm(mgr, mgr->fan[i]);
+   if (unlikely(h->flags & SVSIM_NET_SLOW))
+      svsim_mark_slow_ex(mgr, g, false, false);
+}
+
 static inline void svsim_mark_ex(rt_svsim_mgr_t *mgr, uint32_t g,
                                  bool from_ingress, bool force_mark)
 {
@@ -1856,6 +1897,8 @@ static inline void svsim_mark_ex(rt_svsim_mgr_t *mgr, uint32_t g,
    }
 
    const svsim_hot_t *h = &(mgr->hot[g]);
+   if (mgr->val1 != NULL && mgr->val1_watch[g])
+      svsim_sync_val1_net(mgr, g);
    svsim_mark_words(mgr, h);
    for (uint32_t i = h->fan_hi; i < h->ff_hi; i++)
       svsim_arm(mgr, mgr->fan[i]);
@@ -1954,6 +1997,8 @@ static void svsim_edge_fwd_off(rt_svsim_mgr_t *mgr)
    if (mgr->nluts > 0) {
       for (uint32_t id = 0; id < mgr->ncomb; id++)
          mgr->disp[id].lut = 0;
+      if (mgr->lut_mask != NULL)
+         memset(mgr->lut_mask, 0, mgr->l0.nw * sizeof(uint64_t));
    }
    if (mgr->ff_lut != NULL)
       memset(mgr->ff_lut, 0, mgr->nff * sizeof(uint32_t));
@@ -2128,6 +2173,8 @@ static void svsim_slclk_off(rt_svsim_mgr_t *mgr, uint32_t g)
    net_a(mgr, g)[0] = v & 1u;
    if (!net_two_state(mgr, g))
       net_b(mgr, g)[0] = v >> 1;
+   if (mgr->val1 != NULL && mgr->val1_watch[g])
+      svsim_sync_val1_net(mgr, g);
    n->last_clk = SVSIM_SLCLK_LAST(e->st);
    mgr->slink_dn_u1[e->u1_slot] = g;
    n->slclk = 0;
@@ -2207,6 +2254,8 @@ static void svsim_mtab_update(rt_svsim_mgr_t *mgr, uint32_t g)
    };
    if (mgr->cen != NULL)
       ;   // The census counts the marks that reach svsim_mark
+   else if (mgr->val1_watch != NULL && mgr->val1_watch[g])
+      ;   // Keep dense 1-bit mirror synced on JIT stores
    else if ((h->flags & SVSIM_NET_SLOW) == SVSIM_NET_EDGES) {
       e.kind = SVSIM_MARK_EDGE;
       e.w    = g;
@@ -3445,6 +3494,8 @@ static void svsim_invalidate_const_luts(rt_svsim_mgr_t *mgr, uint32_t g)
          if (inst->net_ids[desc->list[cd->reads + r]] == g) {
             lut->probed = 2;
             mgr->disp[id].lut = 0;
+            if (mgr->lut_mask != NULL)
+               mgr->lut_mask[id >> 6] &= ~(UINT64_C(1) << (id & 63));
             break;
          }
       }
@@ -3566,6 +3617,8 @@ static bool svsim_probe_lut(rt_svsim_mgr_t *mgr, uint32_t id, svsim_lut_t *lut)
    if (!ok) {
       lut->probed = 2;
       e->lut = 0;
+      if (mgr->lut_mask != NULL)
+         mgr->lut_mask[id >> 6] &= ~(UINT64_C(1) << (id & 63));
       return false;
    }
 
@@ -3587,85 +3640,55 @@ static inline bool svsim_eval_lut(rt_svsim_mgr_t *mgr, uint32_t id)
    if (unlikely(mgr->nforced > 0 || mgr->cen != NULL))
       return svsim_call_l0(mgr, id, SVSIM_MODE_EXACT);
 
-   uint64_t *arena_a = mgr->arena;
-   uint64_t *arena_b = mgr->arena + mgr->arena_words;
+   uint8_t *v1 = mgr->val1;
    const uint32_t *io = lut->in_off;
-   const uint8_t nin = lut->nin;
-   const uint8_t m4 = lut->in_4s_mask;
-
-   uint64_t b_or = 0;
+   uint32_t unk = 0;
    uint32_t idx = 0;
-   if (likely(m4 == (uint8_t)((1u << nin) - 1))) {
-      switch (nin) {
-      case 6: { const uint32_t o = io[5]; b_or |= arena_b[o]; idx |= (uint32_t)(arena_a[o] & 1u) << 5; } /* fallthrough */
-      case 5: { const uint32_t o = io[4]; b_or |= arena_b[o]; idx |= (uint32_t)(arena_a[o] & 1u) << 4; } /* fallthrough */
-      case 4: { const uint32_t o = io[3]; b_or |= arena_b[o]; idx |= (uint32_t)(arena_a[o] & 1u) << 3; } /* fallthrough */
-      case 3: { const uint32_t o = io[2]; b_or |= arena_b[o]; idx |= (uint32_t)(arena_a[o] & 1u) << 2; } /* fallthrough */
-      case 2: { const uint32_t o = io[1]; b_or |= arena_b[o]; idx |= (uint32_t)(arena_a[o] & 1u) << 1; } /* fallthrough */
-      case 1: { const uint32_t o = io[0]; b_or |= arena_b[o]; idx |= (uint32_t)(arena_a[o] & 1u); } break;
-      }
-   }
-   else {
-      for (uint32_t i = 0; i < nin; i++) {
-         const uint32_t o = io[i];
-         if (m4 & (1u << i))
-            b_or |= arena_b[o];
-         idx |= (uint32_t)(arena_a[o] & 1u) << i;
-      }
+   switch (lut->nin) {
+   case 6: { const uint32_t v = v1[io[5]]; unk |= v; idx |= (v & 1u) << 5; } /* fallthrough */
+   case 5: { const uint32_t v = v1[io[4]]; unk |= v; idx |= (v & 1u) << 4; } /* fallthrough */
+   case 4: { const uint32_t v = v1[io[3]]; unk |= v; idx |= (v & 1u) << 3; } /* fallthrough */
+   case 3: { const uint32_t v = v1[io[2]]; unk |= v; idx |= (v & 1u) << 2; } /* fallthrough */
+   case 2: { const uint32_t v = v1[io[1]]; unk |= v; idx |= (v & 1u) << 1; } /* fallthrough */
+   case 1: { const uint32_t v = v1[io[0]]; unk |= v; idx |= (v & 1u); } break;
    }
 
-   if (unlikely(b_or != 0))
+   if (unlikely(unk & 2u))
       return svsim_call_l0(mgr, id, SVSIM_MODE_EXACT);
 
    const uint64_t oa = (lut->tab_a >> idx) & 1u;
    const uint64_t ob = (lut->flags & SVSIM_LUT_HAS_B)
       ? ((lut->tab_b >> idx) & 1u) : 0;
+   const uint8_t nval = (uint8_t)((ob << 1) | oa);
    const uint32_t ooff = lut->out_off;
-   const bool out_2s = !!(lut->flags & SVSIM_LUT_OUT_2S);
-
-   bool chg;
-   if (out_2s) {
-      chg = arena_a[ooff] != oa;
-      if (chg)
-         arena_a[ooff] = oa;
-   }
-   else {
-      chg = (arena_a[ooff] != oa) | (arena_b[ooff] != ob);
-      if (chg) {
-         arena_a[ooff] = oa;
-         arena_b[ooff] = ob;
-      }
-   }
 
    mgr->n_visits++;
    mgr->n_lut_evals++;
 
-   if (chg) {
-      const uint32_t foff = lut->fwd_off;
-      if (foff != SVSIM_NONE
-          && likely((mgr->hot[lut->raw_g].flags & SVSIM_NET_SLOW)
-                    == SVSIM_NET_FWD)) {
-         mgr->n_fwd++;
-         const bool fwd_2s = !!(lut->flags & SVSIM_LUT_FWD_2S);
-         bool fchg;
-         if (fwd_2s) {
-            fchg = arena_a[foff] != oa;
-            if (fchg)
-               arena_a[foff] = oa;
-         }
-         else {
-            fchg = (arena_a[foff] != oa) | (arena_b[foff] != ob);
-            if (fchg) {
-               arena_a[foff] = oa;
-               arena_b[foff] = ob;
-            }
-         }
-         if (fchg)
-            svsim_mark_ex(mgr, lut->out_g, false, false);
+   if (v1[ooff] == nval)
+      return true;
+
+   v1[ooff] = nval;
+   uint64_t *arena_a = mgr->arena;
+   arena_a[ooff] = oa;
+   if (!(lut->flags & SVSIM_LUT_OUT_2S))
+      arena_a[mgr->arena_words + ooff] = ob;
+
+   const uint32_t foff = lut->fwd_off;
+   if (foff != SVSIM_NONE
+       && likely((mgr->hot[lut->raw_g].flags & SVSIM_NET_SLOW)
+                 == SVSIM_NET_FWD)) {
+      mgr->n_fwd++;
+      if (v1[foff] != nval) {
+         v1[foff] = nval;
+         arena_a[foff] = oa;
+         if (!(lut->flags & SVSIM_LUT_FWD_2S))
+            arena_a[mgr->arena_words + foff] = ob;
+         svsim_mark_fast(mgr, lut->out_g);
       }
-      else
-         svsim_mark_ex(mgr, lut->raw_g, false, false);
    }
+   else
+      svsim_mark_fast(mgr, lut->raw_g);
 
    return true;
 }
@@ -3674,6 +3697,7 @@ static bool svsim_settle_l0(rt_svsim_mgr_t *mgr)
 {
    svsim_bits_t *b = &(mgr->l0);
    svsim_l0_hdr_t *hdr = b->hdr;
+   const uint64_t *lmask = mgr->lut_mask;
    unsigned passes = 0;
 
    for (;;) {
@@ -3686,6 +3710,7 @@ static bool svsim_settle_l0(rt_svsim_mgr_t *mgr)
       uint64_t *wp = &(b->w[w]);
       uint64_t bits = *wp;
       unsigned bit = __builtin_ctzll(bits);
+      const uint64_t lm = lmask != NULL ? lmask[w] : 0;
       hdr->lo = w + 1;   // Lowered only by a mark at or behind word w
       for (;;) {
          *wp = bits & ~(UINT64_C(1) << bit);
@@ -3696,16 +3721,18 @@ static bool svsim_settle_l0(rt_svsim_mgr_t *mgr)
          // not in the cache (one per instance)
          const uint64_t rest = bits & (bits - 1);
          if (rest != 0) {
-            const uint32_t nid = w * 64 + __builtin_ctzll(rest);
-            if (mgr->disp[nid].lut)
+            const unsigned nbit = __builtin_ctzll(rest);
+            const uint32_t nid = w * 64 + nbit;
+            if ((lm >> nbit) & 1u)
                __builtin_prefetch(&(mgr->luts[mgr->disp_lut[nid]]));
             else
                __builtin_prefetch(mgr->disp[nid].ctx);
          }
 
-         if (mgr->disp[id].lut) {
+         if ((lm >> bit) & 1u) {
             if (!svsim_eval_lut(mgr, id))
                return false;
+            bits = *wp;
          }
          else {
             const uint32_t run_n = mgr->disp[id].run_n;
@@ -3745,26 +3772,26 @@ static bool svsim_settle_l0(rt_svsim_mgr_t *mgr)
             }
             else if (!svsim_call_l0(mgr, id, SVSIM_MODE_EXACT))
                return false;
-         }
 
-         bits = *wp;
-         if (unlikely(mgr->disp[id].snap) && (bits & (UINT64_C(1) << bit))
-             && svsim_self_same(mgr, id)) {
-            // An always_comb block is woken by its own writes only when
-            // a value it reads ends different from what it was
-            bits &= ~(UINT64_C(1) << bit);
-            *wp = bits;
-            if (hdr->lo == w && !(bits & ((UINT64_C(2) << bit) - 1)))
-               hdr->lo = w + 1;
-         }
-         if (unlikely(mgr->disp[id].flags & SVSIM_CF_ARM_WAIT)
-             && (bits & (UINT64_C(1) << bit))) {
-            // An always @(...) block waits for its event control again
-            // only after it ran: its own stores do not wake it
-            bits &= ~(UINT64_C(1) << bit);
-            *wp = bits;
-            if (hdr->lo == w && !(bits & ((UINT64_C(2) << bit) - 1)))
-               hdr->lo = w + 1;
+            bits = *wp;
+            if (unlikely(mgr->disp[id].snap) && (bits & (UINT64_C(1) << bit))
+                && svsim_self_same(mgr, id)) {
+               // An always_comb block is woken by its own writes only when
+               // a value it reads ends different from what it was
+               bits &= ~(UINT64_C(1) << bit);
+               *wp = bits;
+               if (hdr->lo == w && !(bits & ((UINT64_C(2) << bit) - 1)))
+                  hdr->lo = w + 1;
+            }
+            if (unlikely(mgr->disp[id].flags & SVSIM_CF_ARM_WAIT)
+                && (bits & (UINT64_C(1) << bit))) {
+               // An always @(...) block waits for its event control again
+               // only after it ran: its own stores do not wake it
+               bits &= ~(UINT64_C(1) << bit);
+               *wp = bits;
+               if (hdr->lo == w && !(bits & ((UINT64_C(2) << bit) - 1)))
+                  hdr->lo = w + 1;
+            }
          }
          if (unlikely(hdr->lo <= w)) {
             if (hdr->lo < w) {
@@ -4135,6 +4162,8 @@ static bool svsim_probe_fflut(rt_svsim_mgr_t *mgr, uint32_t k, uint32_t id,
 
                if (d_ok) {
                   de->lut = 0;
+                  if (mgr->lut_mask != NULL)
+                     mgr->lut_mask[did >> 6] &= ~(UINT64_C(1) << (did & 63));
                   fl->dly_g = dg;
                   fl->dly_after = (uint32_t)first_after;
                   fl->dly_map = dmap;
@@ -4173,34 +4202,20 @@ static inline bool svsim_eval_fflut(rt_svsim_mgr_t *mgr, uint32_t k,
    if (unlikely(mgr->nforced > 0 || mgr->cen != NULL))
       goto fallback;
 
-   uint64_t *arena_a = mgr->arena;
-   uint64_t *arena_b = mgr->arena + mgr->arena_words;
+   const uint8_t *v1 = mgr->val1;
    const uint32_t *io = fl->in_off;
-   const uint8_t nin = fl->nin;
-   const uint8_t m4 = fl->in_4s_mask;
-
-   uint64_t b_or = 0;
+   uint32_t unk = 0;
    uint32_t idx = 0;
-   if (likely(m4 == (uint8_t)((1u << nin) - 1))) {
-      switch (nin) {
-      case 6: { const uint32_t o = io[5]; b_or |= arena_b[o]; idx |= (uint32_t)(arena_a[o] & 1u) << 5; } /* fallthrough */
-      case 5: { const uint32_t o = io[4]; b_or |= arena_b[o]; idx |= (uint32_t)(arena_a[o] & 1u) << 4; } /* fallthrough */
-      case 4: { const uint32_t o = io[3]; b_or |= arena_b[o]; idx |= (uint32_t)(arena_a[o] & 1u) << 3; } /* fallthrough */
-      case 3: { const uint32_t o = io[2]; b_or |= arena_b[o]; idx |= (uint32_t)(arena_a[o] & 1u) << 2; } /* fallthrough */
-      case 2: { const uint32_t o = io[1]; b_or |= arena_b[o]; idx |= (uint32_t)(arena_a[o] & 1u) << 1; } /* fallthrough */
-      case 1: { const uint32_t o = io[0]; b_or |= arena_b[o]; idx |= (uint32_t)(arena_a[o] & 1u); } break;
-      }
-   }
-   else {
-      for (uint32_t i = 0; i < nin; i++) {
-         const uint32_t o = io[i];
-         if (m4 & (1u << i))
-            b_or |= arena_b[o];
-         idx |= (uint32_t)(arena_a[o] & 1u) << i;
-      }
+   switch (fl->nin) {
+   case 6: { const uint32_t v = v1[io[5]]; unk |= v; idx |= (v & 1u) << 5; } /* fallthrough */
+   case 5: { const uint32_t v = v1[io[4]]; unk |= v; idx |= (v & 1u) << 4; } /* fallthrough */
+   case 4: { const uint32_t v = v1[io[3]]; unk |= v; idx |= (v & 1u) << 3; } /* fallthrough */
+   case 3: { const uint32_t v = v1[io[2]]; unk |= v; idx |= (v & 1u) << 2; } /* fallthrough */
+   case 2: { const uint32_t v = v1[io[1]]; unk |= v; idx |= (v & 1u) << 1; } /* fallthrough */
+   case 1: { const uint32_t v = v1[io[0]]; unk |= v; idx |= (v & 1u); } break;
    }
 
-   if (unlikely(b_or != 0))
+   if (unlikely(unk & 2u))
       goto fallback;
 
    const uint64_t na = (fl->tab_a >> idx) & 1u;
@@ -4712,16 +4727,20 @@ bool svsim_commit_body(rt_svsim_mgr_t *mgr, bool finishing)
             }
          }
          if (chg) {
+            const uint32_t v = (uint32_t)((nb << 1) | na);
+            if (mgr->val1 != NULL)
+               mgr->val1[ooff] = (uint8_t)v;
             const uint32_t og = fl->out_g;
             if ((fl->flags & SVSIM_FFLUT_DLY) && likely(dly_ok)
                 && likely((mgr->hot[og].flags & SVSIM_NET_SLOW) == 0)) {
                if (unlikely((fl->flags & SVSIM_FFLUT_SELF_ARM)
                             || (nb != 0 && mgr->hot[og].ff_hi > mgr->hot[og].fan_hi)))
                   svsim_arm(mgr, k);
-               const uint32_t v = (uint32_t)((nb << 1) | na);
                const uint8_t dbits = (fl->dly_map >> (v * 2)) & 3u;
                svsim_delay_direct(mgr, fl->dly_g, dbits, fl->dly_after);
             }
+            else if (likely(dly_ok))
+               svsim_mark_fast(mgr, og);
             else
                svsim_mark_ex(mgr, og, false, false);
          }
@@ -6243,7 +6262,10 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
    free(mgr->ff_eg_bit);
    free(mgr->luts);
    free(mgr->disp_lut);
+   free(mgr->lut_mask);
    free(mgr->lut_const);
+   free(mgr->val1);
+   free(mgr->val1_watch);
    free(mgr->ffluts);
    free(mgr->ff_lut);
    free(mgr->fflut_k);
@@ -10668,9 +10690,12 @@ static void svsim_build_luts(rt_svsim_mgr_t *mgr)
       fatal("out of memory");
    memcpy(mgr->luts, tmp, (size_t)n * sizeof(svsim_lut_t));
    mgr->disp_lut = xmalloc_array(mgr->ncomb, sizeof(uint32_t));
+   mgr->lut_mask = xcalloc_array(MAX(mgr->l0.nw, 1u), sizeof(uint64_t));
    for (uint32_t i = 0; i < n; i++) {
-      mgr->disp_lut[cids[i]] = i;
-      mgr->disp[cids[i]].lut = 1;
+      const uint32_t cid = cids[i];
+      mgr->disp_lut[cid] = i;
+      mgr->disp[cid].lut = 1;
+      mgr->lut_mask[cid >> 6] |= UINT64_C(1) << (cid & 63);
    }
    mgr->nluts = n;
    free(cids);
@@ -10851,6 +10876,42 @@ static void svsim_build_ffluts(rt_svsim_mgr_t *mgr)
    free(tmp);
 }
 
+static void svsim_build_val1(rt_svsim_mgr_t *mgr)
+{
+   if ((mgr->nluts == 0 && mgr->nffluts == 0) || mgr->arena_words == 0)
+      return;
+
+   mgr->val1 = xcalloc_array(mgr->arena_words, sizeof(uint8_t));
+   mgr->val1_watch = xcalloc_array(MAX(mgr->nnets, 1u), sizeof(uint8_t));
+   uint8_t *off_used LOCAL = xcalloc_array(mgr->arena_words, sizeof(uint8_t));
+
+   for (uint32_t i = 0; i < mgr->nluts; i++) {
+      const svsim_lut_t *lut = &(mgr->luts[i]);
+      for (uint32_t j = 0; j < lut->nin; j++)
+         off_used[lut->in_off[j]] = 1;
+      off_used[lut->out_off] = 1;
+      if (lut->fwd_off != SVSIM_NONE)
+         off_used[lut->fwd_off] = 1;
+   }
+   for (uint32_t i = 0; i < mgr->nffluts; i++) {
+      const svsim_fflut_t *fl = &(mgr->ffluts[i]);
+      for (uint32_t j = 0; j < fl->nin; j++)
+         off_used[fl->in_off[j]] = 1;
+   }
+
+   for (uint32_t g = 0; g < mgr->nnets; g++) {
+      const svsim_net_t *n = &(mgr->nets[g]);
+      if (n->width == 1 && n->nelems == 1 && n->nwords == 1
+          && off_used[n->a_off]) {
+         mgr->val1_watch[g] = 1;
+         svsim_need_marks(mgr, g);
+         svsim_mtab_update(mgr, g);
+      }
+   }
+
+   svsim_sync_val1_all(mgr);
+}
+
 static void svsim_build_all(rt_svsim_mgr_t *mgr)
 {
    svsim_finish(mgr);
@@ -10863,6 +10924,7 @@ static void svsim_build_all(rt_svsim_mgr_t *mgr)
    svsim_build_luts(mgr);
    svsim_build_armed_bits(mgr);
    svsim_build_ffluts(mgr);
+   svsim_build_val1(mgr);
 }
 
 static void svsim_mem_fill_plane(uint8_t *plane, uint32_t nelems, uint32_t esz,
@@ -11088,6 +11150,7 @@ void rt_svsim_reset(rt_model_t *m, rt_svsim_mgr_t *mgr)
 
    svsim_slink_unprime_all(mgr);
    svsim_sync_all_next(mgr);
+   svsim_sync_val1_all(mgr);
 
    // Every FF cone runs on its first edge
    svsim_arm_all(mgr);
@@ -11217,6 +11280,7 @@ static bool svsim_eval_reset_inner(rt_model_t *m, rt_svsim_mgr_t *mgr,
 
    mgr->in_reset = false;
    svsim_update_mark_slow(mgr);
+   svsim_sync_val1_all(mgr);
 
    if (progress != NULL && mgr->n_visits != before)
       *progress = true;

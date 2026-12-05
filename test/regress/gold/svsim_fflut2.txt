@@ -1,0 +1,5 @@
+forced q=00 y=0
+forced2 q=00 y=0
+rel1 q=01 y=1
+rel2 q=11 y=0
+rel3 q=10 y=1
