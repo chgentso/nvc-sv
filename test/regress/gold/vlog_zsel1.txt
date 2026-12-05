@@ -1,0 +1,5 @@
+o=z p=0z
+o=1 p=01
+o=z p=0z
+o=1 p=z1
+o=x p=xx

@@ -11177,7 +11177,11 @@ static mir_value_t vlog_lower_partial_select(vlog_gen_t *g,
             mir_const(g->mu, t_offset, sig_w),
             mir_const(g->mu, mir_bool_type(g->mu), 0));
 
-         if (sig_w <= 64 && select->size <= 64) {
+         // The mask and merge below use bitwise operators which turn a z
+         // bit into x (IEEE 1800-2017 11.4.8), so only a two-state
+         // selection takes this path
+         if (sig_w <= 64 && select->size <= 64
+             && mir_get_class(g->mu, select->type) == MIR_TYPE_VEC2) {
             mir_type_t full_t =
                mir_get_class(g->mu, select->type) == MIR_TYPE_VEC2
                ? mir_vec2_type(g->mu, sig_w, false)
@@ -11394,7 +11398,8 @@ static mir_value_t vlog_lower_rvalue_select_bits(vlog_gen_t *g, vlog_node_t v)
       return mir_build_load(g->mu, result);
    }
 
-   if (!mir_is_signal(g->mu, select.obj)
+   if ((!mir_is_signal(g->mu, select.obj)
+        || vlog_is_packed_signal(g->mu, select.obj))
        && (mir_get_class(g->mu, select.type) == MIR_TYPE_VEC2
            || mir_get_class(g->mu, select.type) == MIR_TYPE_VEC4)) {
       // The selected bits may be out of range which needs the slow path
