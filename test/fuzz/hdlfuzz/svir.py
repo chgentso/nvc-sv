@@ -399,6 +399,10 @@ class SModule:
     # constants inside the module, set per instance (whole-design
     # optimisation tests: constants through the hierarchy)
     params: List[SLParam] = field(default_factory=list)
+    # tier S1N cells: the text of the module (or of several), printed as it
+    # is; ports, signals and params declare its interface to check() and it
+    # has no items
+    raw: str = ""
 
 
 @node("sv_design")
@@ -452,6 +456,9 @@ class STb:
     # access specs ("r:GLOB", "rw:GLOB", "-GLOB") of the access file of the
     # case (--access-file); empty: the case has no access file
     access: List[str] = field(default_factory=list)
+    # lines printed in the testbench module after the design instance
+    # (tier S1N: the instance of the global reset module)
+    extra: List[str] = field(default_factory=list)
 
 
 @node("sv_case_")
@@ -896,6 +903,10 @@ class _Check:
         for p in m.ports:
             if p.name not in sig:
                 self.err(where, "port %s has no signal record" % p.name)
+        if m.raw:
+            if m.items:
+                self.err(where, "raw module with items")
+            return
         drivers = {}
 
         def drive(n, what):

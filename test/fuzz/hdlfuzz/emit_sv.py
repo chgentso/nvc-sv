@@ -262,6 +262,8 @@ def item(m, it, ind=2):
 
 
 def module(m):
+    if m.raw:
+        return m.raw
     out = []
     ports = ",\n".join("  %s %s %s" % ("input" if p.dir == "in" else "output",
                                        vdecl(p.t), p.name) for p in m.ports)
@@ -330,6 +332,7 @@ def testbench(case):
             out.append("  logic [%d:0] %s;" % (width(p.t) - 1, p.name))
     pm = ",\n".join("    .%s(%s)" % (p.name, p.name) for p in top.ports)
     out.append("  %s dut (\n%s);" % (top.name, pm))
+    out += tb.extra
     # Only Icarus dumps through $dumpvars (iverilog -DFZ_DUMPVARS): in nvc
     # the call would make every signal visible under --access=auto
     out.append("`ifdef FZ_DUMPVARS")

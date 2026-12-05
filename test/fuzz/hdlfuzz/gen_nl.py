@@ -1,0 +1,460 @@
+#
+#  Copyright (C) 2026  Nick Gasson
+#
+#  This program is free software: you can redistribute it and/or modify
+#  it under the terms of the GNU General Public License as published by
+#  the Free Software Foundation, either version 3 of the License, or
+#  (at your option) any later version.
+#
+#  This program is distributed in the hope that it will be useful,
+#  but WITHOUT ANY WARRANTY; without even the implied warranty of
+#  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+#  GNU General Public License for more details.
+#
+#  You should have received a copy of the GNU General Public License
+#  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+#
+
+"""Tier S1N: random netlists of small leaf cells (gen.generate(seed, "S1N")).
+
+The cells are written here in the shape of post-synthesis primitives:
+table lookups with an INIT parameter copied into a variable that is never
+written again and X pessimism with === guards (one with a mux function
+that assigns its result through the function name), flip-flops whose
+output is a continuous assignment with a constant delay of an internal
+register, held by a procedural assign while a global reset is active (a
+net of a port-less module read through a hierarchical reference, which
+the testbench instantiates), a carry chain cell, delay buffers with a
+single and with rise/fall delays, and a RAM with delayed non-blocking
+writes.  The netlist `m0` instantiates them (an SInst per cell, so
+svir.check() verifies the connections); the cell modules are raw text
+(SModule.raw).
+
+Race freedom (FORMAT.md "SV timing"): flip-flops run on clk (a cell with
+IS_C_INV on its falling edge); every delayed net is a flip-flop output, a
+testbench input or a buffer of one (at most two buffers deep), so the
+delayed values change once per time step and settle before the next clock
+edge (delays below 9 ns, period 20 ns); table cells and the carry cell have
+no delay.  The global reset is released at 7 ns past a multiple of the
+period, away from every edge and input change.
+"""
+
+from . import prng
+from .ir import Observe
+from .svir import (SvT, SModule, SPort, SSignal, SInst, SPMap, SLParam,
+                   SMonitor, SDesign, SClock, STbReset, SInput, STb, SvCase,
+                   SAssign, SRef, SCat, SBsel, SIdx, TIME_CLASSES)
+
+PERIOD = 20
+IDX = SvT(32, True, True)       # type of constant indexes (int)
+
+CELLS = r"""`timescale 1ns/1ps
+
+module fz_gsr;
+  wire GSR;
+  reg gsr_r;
+  assign (strong1, weak0) GSR = gsr_r;
+  initial begin
+    gsr_r = 1'b1;
+    #(@REL@) gsr_r = 1'b0;
+  end
+endmodule
+
+module fz_lut2 #(parameter [3:0] init = 4'h0) (output o, input i0, i1);
+  reg [3:0] init_r = init;
+  reg o_r;
+  assign o = o_r;
+  always @(i0 or i1)
+    if ((i0 ^ i1) === 1'b0 || (i0 ^ i1) === 1'b1)
+      o_r = init_r[{i1, i0}];
+    else if (~(|init_r) || &init_r)
+      o_r = init_r[0];
+    else if ((i0 === 1'b0 || i0 === 1'b1)
+             && init_r[{1'b0, i0}] === init_r[{1'b1, i0}])
+      o_r = init_r[{1'b0, i0}];
+    else if ((i1 === 1'b0 || i1 === 1'b1)
+             && init_r[{i1, 1'b0}] === init_r[{i1, 1'b1}])
+      o_r = init_r[{i1, 1'b0}];
+    else
+      o_r = 1'bx;
+endmodule
+
+module fz_lut4 #(parameter [15:0] init = 16'h0000)
+  (output o, input i0, i1, i2, i3);
+  reg [15:0] init_r = init;
+  reg o_r;
+  assign o = o_r;
+
+  function mux4;
+    input [3:0] d;
+    input [1:0] s;
+    begin
+      if ((s[1] ^ s[0]) === 1'b1 || (s[1] ^ s[0]) === 1'b0)
+        mux4 = d[s];
+      else if (~(|d) || &d)
+        mux4 = d[0];
+      else if ((s[0] === 1'b1 || s[0] === 1'b0)
+               && d[{1'b0, s[0]}] === d[{1'b1, s[0]}])
+        mux4 = d[{1'b0, s[0]}];
+      else if ((s[1] === 1'b1 || s[1] === 1'b0)
+               && d[{s[1], 1'b0}] === d[{s[1], 1'b1}])
+        mux4 = d[{s[1], 1'b0}];
+      else
+        mux4 = 1'bx;
+    end
+  endfunction
+
+  always @(i0 or i1 or i2 or i3)
+    if ((i0 ^ i1 ^ i2 ^ i3) === 1'b0 || (i0 ^ i1 ^ i2 ^ i3) === 1'b1)
+      o_r = init_r[{i3, i2, i1, i0}];
+    else if (~(|init_r) || &init_r)
+      o_r = init_r[0];
+    else
+      o_r = mux4({mux4(init_r[15:12], {i1, i0}),
+                  mux4(init_r[11:8], {i1, i0}),
+                  mux4(init_r[7:4], {i1, i0}),
+                  mux4(init_r[3:0], {i1, i0})}, {i3, i2});
+endmodule
+
+module fz_dff #(parameter [0:0] init = 1'b0,
+                parameter [0:0] is_c_inv = 1'b0,
+                parameter [0:0] is_d_inv = 1'b0,
+                parameter integer dq = 100)
+  (output q, input c, ce, d, r);
+  reg [0:0] d_inv_r = is_d_inv;
+  reg q_r;
+  tri0 gsr = fz_gsr.GSR;
+
+  assign #(dq * 0.001) q = q_r;
+
+  always @(gsr)
+    if (gsr)
+      assign q_r = init;
+    else
+      deassign q_r;
+
+  generate
+    if (is_c_inv == 1'b0) begin : g_pos
+      always @(posedge c)
+        if ((r && (r !== 1'bz)) || (r === 1'bx && q_r == 1'b0))
+          q_r <= 1'b0;
+        else if (ce || (ce === 1'bz)
+                 || ((ce === 1'bx) && (q_r == (d ^ d_inv_r))))
+          q_r <= d ^ d_inv_r;
+    end
+    else begin : g_neg
+      always @(negedge c)
+        if ((r && (r !== 1'bz)) || (r === 1'bx && q_r == 1'b0))
+          q_r <= 1'b0;
+        else if (ce || (ce === 1'bz)
+                 || ((ce === 1'bx) && (q_r == (d ^ d_inv_r))))
+          q_r <= d ^ d_inv_r;
+    end
+  endgenerate
+endmodule
+
+module fz_dffs #(parameter [0:0] init = 1'b1) (output q, input c, ce, d, s);
+  reg q_r;
+  tri0 gsr = fz_gsr.GSR;
+
+  assign #0.1 q = q_r;
+
+  always @(gsr)
+    if (gsr)
+      assign q_r = init;
+    else
+      deassign q_r;
+
+  always @(posedge c)
+    if ((s && (s !== 1'bz)) || (s === 1'bx && q_r == 1'b1))
+      q_r <= 1'b1;
+    else if (ce || (ce === 1'bz) || ((ce === 1'bx) && (q_r == d)))
+      q_r <= d;
+endmodule
+
+module fz_carry4 (output [3:0] co, output [3:0] o,
+                  input ci, input [3:0] di, input [3:0] s);
+  tri0 gsr = fz_gsr.GSR;
+  wire [3:0] cy = {co[2:0], ci};
+  assign o = s ^ cy;
+  assign co[0] = s[0] ? cy[0] : di[0];
+  assign co[1] = s[1] ? cy[1] : di[1];
+  assign co[2] = s[2] ? cy[2] : di[2];
+  assign co[3] = s[3] ? cy[3] : di[3];
+endmodule
+
+module fz_bufd #(parameter integer d = 1000) (output o, input i);
+  assign #(d * 0.001) o = i;
+endmodule
+
+module fz_invd (output o, input i);
+  assign #(1.5, 2.5) o = ~i;
+endmodule
+
+module fz_ram32 #(parameter [31:0] init = 32'h0)
+  (output o, input wclk, we, d, input [4:0] a);
+  reg [31:0] mem = init;
+  assign o = mem[a];
+  always @(posedge wclk)
+    if (we === 1'b1)
+      mem[a] <= #0.1 d;
+endmodule
+`timescale 1ns/1ns
+"""
+
+T1 = SvT(1, scalar=True)
+
+
+def _times():
+    return list(TIME_CLASSES)
+
+
+def _sig(name, t=T1, kind="comb", rank=0):
+    return SSignal(name, t, net=True, kind=kind, rank=rank, times=_times())
+
+
+def _cell(name, ports, params, raw=""):
+    """A raw cell module: ports [(name, dir, width)], params [(name, v)]."""
+    sp = [SPort(n, d, SvT(w, scalar=(w == 1))) for n, d, w in ports]
+    # An input port reads any rank, an output drives rank 0 or more
+    # (svir port_facts)
+    sigs = [SSignal(n, SvT(w, scalar=(w == 1)), net=True,
+                    kind="clk" if n in ("c", "wclk") else "comb",
+                    rank=(1 << 20) if d == "in" else 0,
+                    times=_times()) for n, d, w in ports]
+    return SModule(name, sp, [], [], sigs, [],
+                   [SLParam(n, v) for n, v in params], raw=raw)
+
+
+def _library(rel):
+    text = CELLS.replace("@REL@", str(rel))
+    mods = [
+        _cell("fz_lut2", [("o", "out", 1), ("i0", "in", 1), ("i1", "in", 1)],
+              [("init", 0)]),
+        _cell("fz_lut4", [("o", "out", 1)] +
+              [("i%d" % i, "in", 1) for i in range(4)], [("init", 0)]),
+        _cell("fz_dff", [("q", "out", 1), ("c", "in", 1), ("ce", "in", 1),
+                         ("d", "in", 1), ("r", "in", 1)],
+              [("init", 0), ("is_c_inv", 0), ("is_d_inv", 0), ("dq", 100)]),
+        _cell("fz_dffs", [("q", "out", 1), ("c", "in", 1), ("ce", "in", 1),
+                          ("d", "in", 1), ("s", "in", 1)], [("init", 1)]),
+        _cell("fz_carry4", [("co", "out", 4), ("o", "out", 4),
+                            ("ci", "in", 1), ("di", "in", 4),
+                            ("s", "in", 4)], []),
+        _cell("fz_bufd", [("o", "out", 1), ("i", "in", 1)], [("d", 1000)]),
+        _cell("fz_invd", [("o", "out", 1), ("i", "in", 1)], []),
+        _cell("fz_ram32", [("o", "out", 1), ("wclk", "in", 1),
+                           ("we", "in", 1), ("d", "in", 1),
+                           ("a", "in", 5)], [("init", 0)]),
+    ]
+    # The whole library is the text of the first cell; the others are
+    # declarations for the checker only
+    mods[0].raw = text
+    for m in mods[1:]:
+        m.raw = "\n"
+    return mods
+
+
+class NlGen:
+    def __init__(self, seed):
+        self.seed = seed
+        self.rng = prng.Rng(prng.mix64(seed ^ 0x6e65746c697374))
+        self.signals = []
+        self.items = []
+        self.n = 0
+        # Nets by kind: "q" changes once per time step (flip-flop outputs,
+        # inputs and their buffers), "c" combinational (any number of
+        # changes in a time step), with the buffer depth of q nets
+        self.q = []
+        self.c = []
+        self.rank = {}
+
+    def net(self, prefix, kind, depth=0, w=1, reads=()):
+        """A new net: kind "q" (a register-like net, rank 0) or "c"
+        (combinational, of a rank above the nets it is computed from)"""
+        self.n += 1
+        name = "%s%d" % (prefix, self.n)
+        rank = 0 if kind == "q" else \
+            1 + max([self.rank.get(x, 0) for x in reads] + [0])
+        self.rank[name] = rank
+        self.signals.append(_sig(name, SvT(w, scalar=(w == 1)),
+                                 kind="reg" if kind == "q" else "comb",
+                                 rank=rank))
+        if w == 1:
+            if kind == "q":
+                self.q.append((name, depth))
+            else:
+                self.c.append(name)
+        return name
+
+    def any_net(self):
+        pool = [n for n, _ in self.q] + self.c
+        return self.rng.choice(pool)
+
+    def inst(self, module, ports, params=()):
+        self.n += 1
+        label = "u%d_%s" % (self.n, module[3:])
+        self.items.append(SInst(label, module,
+                                [SPMap(f, a) for f, a in ports],
+                                [SLParam(k, v) for k, v in params]))
+
+    def lut(self):
+        r = self.rng
+        if r.chance(40):
+            ins = [self.any_net() for _ in range(2)]
+            o = self.net("l", "c", reads=ins)
+            self.inst("fz_lut2", [("o", o), ("i0", ins[0]), ("i1", ins[1])],
+                      [("init", r.below(16))])
+        else:
+            ins = [self.any_net() for _ in range(4)]
+            o = self.net("l", "c", reads=ins)
+            self.inst("fz_lut4", [("o", o)] +
+                      [("i%d" % i, ins[i]) for i in range(4)],
+                      [("init", r.below(1 << 16))])
+
+    def flop(self, ce, rst):
+        r = self.rng
+        d = self.any_net()
+        q = self.net("q", "q")
+        if r.chance(20):
+            self.inst("fz_dffs", [("q", q), ("c", "clk"), ("ce", ce),
+                                  ("d", d), ("s", rst)],
+                      [("init", r.below(2))])
+        else:
+            neg = r.chance(15)
+            if neg:
+                # The reset changes at a falling edge with a blocking
+                # assignment: a race with a flip-flop on that edge
+                rst = r.choice(self.ins)
+            self.inst("fz_dff", [("q", q), ("c", "clk"), ("ce", ce),
+                                 ("d", d), ("r", rst)],
+                      [("init", r.below(2)),
+                       ("is_c_inv", 1 if neg else 0),
+                       ("is_d_inv", 1 if r.chance(20) else 0),
+                       ("dq", r.choice([100, 100, 500, 1000, 2500]))])
+
+    def buf(self):
+        r = self.rng
+        cand = [(n, dp) for n, dp in self.q if dp < 2]
+        if not cand:
+            return
+        src, dp = r.choice(cand)
+        o = self.net("b", "q", dp + 1)
+        if r.chance(30):
+            self.inst("fz_invd", [("o", o), ("i", src)])
+        else:
+            self.inst("fz_bufd", [("o", o), ("i", src)],
+                      [("d", r.choice([100, 300, 1000, 2000, 3000]))])
+
+    def carry(self, ci):
+        cin = ci or self.any_net()
+        # 4-bit buses from single-bit nets
+        bits = [self.any_net() for _ in range(8)]
+        di = self.net("cd", "c", w=4, reads=bits[:4])
+        s = self.net("cs", "c", w=4, reads=bits[4:])
+        co = self.net("co", "c", w=4, reads=[cin, di, s])
+        o = self.net("cx", "c", w=4, reads=[co])
+        self.items.append(SAssign("a_%s" % di, SRef(SvT(4), di),
+                                  SCat(SvT(4), [SRef(T1, b)
+                                                for b in bits[:4]])))
+        self.items.append(SAssign("a_%s" % s, SRef(SvT(4), s),
+                                  SCat(SvT(4), [SRef(T1, b)
+                                                for b in bits[4:]])))
+        self.inst("fz_carry4", [("co", co), ("o", o), ("ci", cin),
+                                ("di", di), ("s", s)])
+        outs = []
+        for k in range(4):
+            for bus in (co, o):
+                b = self.net("cb", "c", reads=[bus])
+                self.items.append(SAssign("a_%s" % b, SRef(T1, b),
+                                          SBsel(SvT(1), SRef(SvT(4), bus),
+                                                SIdx(IDX, k))))
+                outs.append(b)
+        return outs[-2]   # CO[3]
+
+    def ram(self):
+        r = self.rng
+        bits = [self.any_net() for _ in range(5)]
+        a = self.net("ra", "c", w=5, reads=bits)
+        self.items.append(SAssign("a_%s" % a, SRef(SvT(5), a),
+                                  SCat(SvT(5), [SRef(T1, b) for b in bits])))
+        we, d = self.any_net(), self.any_net()
+        o = self.net("rm", "c", reads=[a, we, d])
+        self.inst("fz_ram32", [("o", o), ("wclk", "clk"),
+                               ("we", we), ("d", d), ("a", a)],
+                  [("init", r.below(1 << 31))])
+
+    def generate(self):
+        r = self.rng
+        cycles = r.range(24, 48)
+        rel = PERIOD * r.range(0, 3) + 7
+        n_in = r.range(2, 6)
+        ports = [SPort("clk", "in", T1), SPort("rst", "in", T1)]
+        self.signals = [SSignal("clk", T1, net=True, kind="clk",
+                                times=_times()),
+                        _sig("rst")]
+        ins = []
+        for i in range(n_in):
+            p = "in%d" % i
+            ports.append(SPort(p, "in", T1))
+            self.signals.append(_sig(p))
+            self.q.append((p, 0))
+            ins.append(p)
+        self.ins = ins
+        self.q.append(("rst", 0))
+        ce = ins[0]
+
+        n_ff = r.range(3, 20)
+        n_lut = r.range(3, 30)
+        for _ in range(r.range(1, 4)):
+            self.flop(ce if r.chance(70) else self.any_net(), "rst")
+        steps = (["ff"] * (n_ff - 1) + ["lut"] * n_lut +
+                 ["buf"] * r.range(0, 5) + ["carry"] * r.range(0, 3) +
+                 ["ram"] * r.range(0, 2))
+        r.shuffle(steps)
+        ci = None
+        for st in steps:
+            if st == "ff":
+                self.flop(ce if r.chance(70) else self.any_net(), "rst")
+            elif st == "lut":
+                self.lut()
+            elif st == "buf":
+                self.buf()
+            elif st == "carry":
+                ci = self.carry(ci if r.chance(50) else None)
+            else:
+                self.ram()
+        # Flip-flops at the end too, so table outputs feed state
+        for _ in range(r.range(1, 4)):
+            self.flop(ce, "rst")
+
+        pool = [n for n, _ in self.q if n not in ins and n != "rst"] + self.c
+        outs = r.sample(pool, min(len(pool), r.range(3, 10)))
+        for k, n in enumerate(outs):
+            p = "out%d" % k
+            ports.append(SPort(p, "out", T1))
+            self.signals.append(_sig(p, rank=self.rank.get(n, 0) + 1))
+            self.items.append(SAssign("a_%s" % p, SRef(T1, p), SRef(T1, n)))
+            self.items.append(SMonitor("m_%s" % p, p))
+
+        top = SModule("m0", ports, [], [], self.signals, self.items)
+        mods = _library(rel) + [top]
+
+        inputs = []
+        for p in ins:
+            mode = r.weighted([("fall", 50), ("rise", 50)])
+            vals = [r.bits(1, "01") if c == 0 or r.below(100) < 92 else
+                    r.bits(1, "xz") for c in range(cycles)]
+            inputs.append(SInput(p, mode, 0, vals))
+        tb = STb(PERIOD, cycles, [SClock("clk", PERIOD // 2, PERIOD // 2)],
+                 STbReset("rst", "1", 3, PERIOD * r.range(1, 3) + 3),
+                 inputs, Observe(vcd=False, monitors=True, sampler=True,
+                                 final=True), [],
+                 extra=["  fz_gsr fz_gsr();"])
+        feats = ["netlist", "obs:full"]
+        return SvCase(1, self.seed, "S1N", "netlist", feats, False,
+                      SDesign("m0", mods), tb)
+
+
+def generate(seed):
+    return NlGen(seed).generate()

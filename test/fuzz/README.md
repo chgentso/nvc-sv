@@ -21,6 +21,7 @@ python3 -m unittest discover -s tests -t .                     # unit tests (no 
 python3 -m hdlfuzz gen --tier S1 --cases 0..9 --out /tmp/svcases  # SystemVerilog cases
 python3 -m hdlfuzz gen --tier S1R --cases 0..9 --out /tmp/svr      # SV, reduced visibility
 python3 -m hdlfuzz gen --tier S1W --cases 0..9 --out /tmp/svw      # SV, whole-design optimisation targets
+python3 -m hdlfuzz gen --tier S1N --cases 0..9 --out /tmp/svn      # SV, netlists of small leaf cells
 python3 -m hdlfuzz probe   CASE --build <dir> --work W --a ref --b icarus  # SV triage
 python3 -m hdlfuzz reduce  CASE --build <dir> --work W --a ref --b default --out DIR
 ```
@@ -41,6 +42,15 @@ profiles. Inputs change at the falling edge, in the clock-edge delta or one to
 three deltas after it, so delta-timing bugs are exercised. Observers: per-signal
 monitors (`FZ M`), a per-cycle sampler (`FZ S`), a final dump (`FZ F`), the end
 marker (`FZ END`) and an optional VCD.
+
+Tier S1N (`hdlfuzz/gen_nl.py`, `--tier S1N`): netlists of small leaf cells
+written in the generator in the shape of post-synthesis primitives (table
+lookups on an INIT copy with X pessimism, one with a mux function that sets
+its result by name; flip-flops with a delayed output held by a procedural
+assign while a global reset, read by hierarchical reference, is active; a
+carry cell; delay buffers with one and with rise/fall delays; a RAM with
+delayed writes), connected at random with the observers of tier S1.  The
+delays and the reset release are placed so that the designs stay race free.
 
 Tier S1 (`hdlfuzz/gen_sv.py`, `--tier S1`; `S1R` and `S1W` in "Reduced visibility and whole-design optimisation"): SystemVerilog RTL. `assign`,
 `always_comb`, `always @*`, `always_ff` / `always` flip-flops on both edges

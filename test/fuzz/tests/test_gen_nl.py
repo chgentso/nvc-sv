@@ -1,0 +1,53 @@
+#
+#  Copyright (C) 2026  Nick Gasson
+#
+#  This program is free software: you can redistribute it and/or modify
+#  it under the terms of the GNU General Public License as published by
+#  the Free Software Foundation, either version 3 of the License, or
+#  (at your option) any later version.
+#
+#  This program is distributed in the hope that it will be useful,
+#  but WITHOUT ANY WARRANTY; without even the implied warranty of
+#  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+#  GNU General Public License for more details.
+#
+#  You should have received a copy of the GNU General Public License
+#  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+#
+
+import json
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from hdlfuzz import casefile, gen, gen_nl, ir, svir
+
+
+class TestGenNl(unittest.TestCase):
+    def test_deterministic_bytes(self):
+        for seed in (0, 1, 777, 2 ** 63 + 5):
+            a = casefile.render(gen_nl.generate(seed))
+            b = casefile.render(gen.generate(seed, tier="S1N"))
+            self.assertEqual(a, b)
+
+    def test_legal_and_round_trip(self):
+        for seed in range(40):
+            case = gen.generate(seed, tier="S1N")
+            svir.check(case)
+            back = ir.from_json(json.loads(json.dumps(ir.to_json(case))))
+            self.assertEqual(casefile.render(back), casefile.render(case))
+
+    def test_netlist_constructs(self):
+        text = casefile.render(gen.generate(3, tier="S1N"))
+        dut, tb = text["dut.sv"], text["tb.sv"]
+        self.assertIn("assign #(dq * 0.001) q = q_r;", dut)
+        self.assertIn("deassign q_r;", dut)
+        self.assertIn("tri0 gsr = fz_gsr.GSR;", dut)
+        self.assertIn("fz_gsr fz_gsr();", tb)
+        self.assertIn("fz_dff", dut.split("module m0")[1])
+
+
+if __name__ == "__main__":
+    unittest.main()
