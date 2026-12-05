@@ -3790,3 +3790,7 @@ vlog_array_negbound_p verilog
 vlog_task_typedef_matrix verilog
 svsim_slclk1    shell
 svsim_slclk2    shell
+vlog_nl_counter verilog,gold,top2=nl_gsr
+vlog_nl_lfsr    verilog,gold,top2=nl_gsr
+vlog_nl_adder   verilog,gold,top2=nl_gsr
+vlog_nl_ram     verilog,gold,top2=nl_gsr
