@@ -36,6 +36,15 @@ static PLI_INT32 at_23(p_cb_data cb)
    return 0;
 }
 
+static PLI_INT32 at_43(p_cb_data cb)
+{
+   // kc[1] rises (not a negative edge) and stays high until the clock
+   // falls at 50; kc[2] is not forced
+   put(1, 1, vpiNoDelay, 0);
+   put(2, 0, vpiReleaseFlag, 0);
+   return 0;
+}
+
 static PLI_INT32 at_63(p_cb_data cb)
 {
    put(3, 1, vpiInertialDelay, 1);
@@ -45,6 +54,7 @@ static PLI_INT32 at_63(p_cb_data cb)
 static PLI_INT32 on_start(p_cb_data cb)
 {
    vpi_test_cb(cbAfterDelay, at_23, 23, NULL);
+   vpi_test_cb(cbAfterDelay, at_43, 43, NULL);
    vpi_test_cb(cbAfterDelay, at_63, 63, NULL);
    return 0;
 }

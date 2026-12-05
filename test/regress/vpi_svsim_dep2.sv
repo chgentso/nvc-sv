@@ -3,7 +3,8 @@
 // Puts from VPI (test/vpi/vpi_svsim_dep2.c) into bits of a net that
 // continuous assignments write in slices and whose bits clock flip-flops:
 // a put with a delay splits the kernel signal, and svsim publishing the
-// whole net must not see its other bits half updated
+// whole net must not see its other bits half updated; a release of bits
+// that are not forced changes nothing, also not a deposit on other bits
 
 module vpi_svsim_dep2_pos(input wire clk, output logic [3:0] q = 0);
    always @(posedge clk) q <= q + 1;

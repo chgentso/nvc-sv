@@ -10278,6 +10278,13 @@ bool rt_svsim_vpi_release_slice(rt_model_t *m, rt_signal_t *sig,
    if (mgr == NULL || mgr->sig_map == NULL)
       return false;
 
+   // A release of bits that are not forced changes nothing (as
+   // release_signal_now): the writers of the net do not run again, which
+   // would take back a value deposited on other bits they write
+   if (!(sig->shared.flags & SIG_F_PACKED)
+       && !signal_is_forced(sig, offset, count))
+      return true;
+
    svsim_snapshot_shadows(mgr);
    rt_svsim_mem_unrelease(m, sig);
    model_svsim_release(m, sig, offset, count);
