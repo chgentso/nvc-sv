@@ -468,12 +468,98 @@ static void nba_count_cb(vlog_node_t v, void *arg)
    }
 }
 
+static int nba_lval_count(vlog_node_t t, vlog_node_t decl)
+{
+   switch (vlog_kind(t)) {
+   case V_BIT_SELECT:
+   case V_PART_SELECT:
+   case V_MEMBER_REF:
+      return nba_lval_count(vlog_value(t), decl);
+   case V_CONCAT:
+      {
+         int sum = 0;
+         for (unsigned i = 0; i < vlog_params(t); i++)
+            sum += nba_lval_count(vlog_param(t, i), decl);
+         return sum;
+      }
+   case V_REF:
+      if (vlog_has_ref(t)) {
+         vlog_node_t d = vlog_ref(t);
+         if (vlog_kind(d) == V_PORT_DECL && vlog_has_ref(d))
+            d = vlog_ref(d);
+         return d == decl ? 1 : 0;
+      }
+      return 0;
+   default:
+      return 0;
+   }
+}
+
+// Maximum number of non-blocking assignments to decl along any single
+// execution path through v (branches of if/case are mutually exclusive)
+static int nba_path_count(vlog_node_t v, vlog_node_t decl)
+{
+   switch (vlog_kind(v)) {
+   case V_NBASSIGN:
+      return nba_lval_count(vlog_target(v), decl);
+   case V_ALWAYS:
+   case V_INITIAL:
+   case V_SEQ_BLOCK:
+   case V_TIMING:
+   case V_FORK:
+      {
+         int sum = 0;
+         for (unsigned i = 0; i < vlog_stmts(v); i++)
+            sum += nba_path_count(vlog_stmt(v, i), decl);
+         return sum;
+      }
+   case V_IF:
+      {
+         int most = 0;
+         for (unsigned i = 0; i < vlog_conds(v); i++) {
+            vlog_node_t c = vlog_cond(v, i);
+            int sum = 0;
+            for (unsigned j = 0; j < vlog_stmts(c); j++)
+               sum += nba_path_count(vlog_stmt(c, j), decl);
+            most = MAX(most, sum);
+         }
+         return most;
+      }
+   case V_CASE:
+      {
+         int most = 0;
+         for (unsigned i = 0; i < vlog_stmts(v); i++) {
+            vlog_node_t item = vlog_stmt(v, i);
+            int sum = 0;
+            for (unsigned j = 0; j < vlog_stmts(item); j++)
+               sum += nba_path_count(vlog_stmt(item, j), decl);
+            most = MAX(most, sum);
+         }
+         return most;
+      }
+   case V_FOR_LOOP:
+   case V_WHILE:
+   case V_DO_WHILE:
+   case V_REPEAT:
+   case V_FOREACH:
+   case V_FOREVER:
+      {
+         int sum = 0;
+         for (unsigned i = 0; i < vlog_stmts(v); i++)
+            sum += nba_path_count(vlog_stmt(v, i), decl);
+         return sum > 0 ? 2 : 0;
+      }
+   default:
+      return 0;
+   }
+}
+
 // The registers a flip-flop process may assign more than once in one
-// sample (two non-blocking assignments, or one in a loop): each update
-// that changes the value is an event even when a later one restores it,
-// so the sample tells the runtime (vlog_svsim_glitch); with a kernel
-// always @(...) reader of such a register (SVSIM_NET_GLITCH) the process
-// stays in the kernel, which publishes each update
+// sample (two non-blocking assignments along one path, or one in a loop):
+// each update that changes the value is an event even when a later one
+// restores it, so the sample tells the runtime (vlog_svsim_glitch); with a
+// kernel always @(...) reader of such a register (SVSIM_NET_GLITCH) the
+// process stays in the kernel, which publishes each update
 static bool nba_multi(svsim_model_t *m, const island_proc_t *ip)
 {
    const vlog_island_t *isl = m->isl;
@@ -485,9 +571,12 @@ static bool nba_multi(svsim_model_t *m, const island_proc_t *ip)
       const island_sig_t *s = &(isl->sigs[ip->writes[j]]);
       vlog_node_t d = s->decl;
       const uintptr_t c = (uintptr_t)hash_get(nc.count, d);
-      if (c > 1 || (c > 0 && nc.loop)) {
-         m->sig_multi[ip->writes[j]] = true;
-         kernel_reader |= s->glitch_off != 0;
+      if (c > 0) {
+         const int path = nba_path_count(ip->stmt, d);
+         if (path == 0 || path > 1 || nc.loop) {
+            m->sig_multi[ip->writes[j]] = true;
+            kernel_reader |= s->glitch_off != 0;
+         }
       }
    }
 
