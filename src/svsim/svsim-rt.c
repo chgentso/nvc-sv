@@ -3752,16 +3752,12 @@ static inline bool svsim_eval_lut(rt_svsim_mgr_t *mgr, uint32_t id)
 
    uint8_t *v1 = mgr->val1;
    const uint32_t *io = lut->in_off;
-   uint32_t unk = 0;
-   uint32_t idx = 0;
-   switch (lut->nin) {
-   case 6: { const uint32_t v = v1[io[5]]; unk |= v; idx |= (v & 1u) << 5; } /* fallthrough */
-   case 5: { const uint32_t v = v1[io[4]]; unk |= v; idx |= (v & 1u) << 4; } /* fallthrough */
-   case 4: { const uint32_t v = v1[io[3]]; unk |= v; idx |= (v & 1u) << 3; } /* fallthrough */
-   case 3: { const uint32_t v = v1[io[2]]; unk |= v; idx |= (v & 1u) << 2; } /* fallthrough */
-   case 2: { const uint32_t v = v1[io[1]]; unk |= v; idx |= (v & 1u) << 1; } /* fallthrough */
-   case 1: { const uint32_t v = v1[io[0]]; unk |= v; idx |= (v & 1u); } break;
-   }
+   // Unused inputs read the 0 byte past the arena (svsim_build_val1)
+   const uint32_t v0 = v1[io[0]], va = v1[io[1]], vb = v1[io[2]];
+   const uint32_t vc = v1[io[3]], vd = v1[io[4]], ve = v1[io[5]];
+   const uint32_t unk = v0 | va | vb | vc | vd | ve;
+   const uint32_t idx = (v0 & 1u) | ((va & 1u) << 1) | ((vb & 1u) << 2)
+      | ((vc & 1u) << 3) | ((vd & 1u) << 4) | ((ve & 1u) << 5);
 
    if (unlikely(unk & 2u)) {
       if (unlikely(mgr->val1_dirty))
@@ -3890,8 +3886,15 @@ static bool svsim_settle_l0(rt_svsim_mgr_t *mgr)
          if (rest != 0) {
             const unsigned nbit = __builtin_ctzll(rest);
             const uint32_t nid = w * 64 + nbit;
-            if ((lm >> nbit) & 1u)
-               __builtin_prefetch(&(mgr->luts[mgr->disp_lut[nid]]));
+            if (lmask != NULL) {
+               // Selected with no branch: tables and other cones mix in
+               // a word in no predictable order
+               const uintptr_t pl =
+                  (uintptr_t)&(mgr->luts[mgr->disp_lut[nid]]);
+               const uintptr_t pc = (uintptr_t)mgr->disp[nid].ctx;
+               const uintptr_t sel = -(uintptr_t)((lm >> nbit) & 1u);
+               __builtin_prefetch((const void *)((pl & sel) | (pc & ~sel)));
+            }
             else
                __builtin_prefetch(mgr->disp[nid].ctx);
          }
@@ -4375,16 +4378,12 @@ static inline bool svsim_eval_fflut(rt_svsim_mgr_t *mgr, uint32_t k,
 
    const uint8_t *v1 = mgr->val1;
    const uint32_t *io = fl->in_off;
-   uint32_t unk = 0;
-   uint32_t idx = 0;
-   switch (fl->nin) {
-   case 6: { const uint32_t v = v1[io[5]]; unk |= v; idx |= (v & 1u) << 5; } /* fallthrough */
-   case 5: { const uint32_t v = v1[io[4]]; unk |= v; idx |= (v & 1u) << 4; } /* fallthrough */
-   case 4: { const uint32_t v = v1[io[3]]; unk |= v; idx |= (v & 1u) << 3; } /* fallthrough */
-   case 3: { const uint32_t v = v1[io[2]]; unk |= v; idx |= (v & 1u) << 2; } /* fallthrough */
-   case 2: { const uint32_t v = v1[io[1]]; unk |= v; idx |= (v & 1u) << 1; } /* fallthrough */
-   case 1: { const uint32_t v = v1[io[0]]; unk |= v; idx |= (v & 1u); } break;
-   }
+   // Unused inputs read the 0 byte past the arena (svsim_build_val1)
+   const uint32_t v0 = v1[io[0]], va = v1[io[1]], vb = v1[io[2]];
+   const uint32_t vc = v1[io[3]], vd = v1[io[4]], ve = v1[io[5]];
+   const uint32_t unk = v0 | va | vb | vc | vd | ve;
+   const uint32_t idx = (v0 & 1u) | ((va & 1u) << 1) | ((vb & 1u) << 2)
+      | ((vc & 1u) << 3) | ((vd & 1u) << 4) | ((ve & 1u) << 5);
 
    if (unlikely(unk & 2u))
       goto fallback;
@@ -10905,7 +10904,7 @@ static void svsim_build_luts(rt_svsim_mgr_t *mgr)
       fatal("out of memory");
    memcpy(mgr->luts, tmp, (size_t)n * sizeof(svsim_lut_t));
    mgr->lut_raw_g = raws;
-   mgr->disp_lut = xmalloc_array(mgr->ncomb, sizeof(uint32_t));
+   mgr->disp_lut = xcalloc_array(mgr->ncomb, sizeof(uint32_t));
    mgr->lut_mask = xcalloc_array(MAX(mgr->l0.nw, 1u), sizeof(uint64_t));
    for (uint32_t i = 0; i < n; i++) {
       const uint32_t cid = cids[i];
@@ -11097,9 +11096,21 @@ static void svsim_build_val1(rt_svsim_mgr_t *mgr)
    if ((mgr->nluts == 0 && mgr->nffluts == 0) || mgr->arena_words == 0)
       return;
 
-   mgr->val1 = xcalloc_array(mgr->arena_words, sizeof(uint8_t));
+   // One byte past the arena words stays 0 (a known 0): the unused inputs
+   // of a table read it, so the evaluators gather all six inputs with no
+   // branch on the input count (the lookup index bits they add are 0)
+   mgr->val1 = xcalloc_array(mgr->arena_words + 1, sizeof(uint8_t));
    mgr->val1_watch = xcalloc_array(MAX(mgr->nnets, 1u), sizeof(uint8_t));
    uint8_t *off_used LOCAL = xcalloc_array(mgr->arena_words, sizeof(uint8_t));
+
+   for (uint32_t i = 0; i < mgr->nluts; i++) {
+      for (uint32_t j = mgr->luts[i].nin; j < 6; j++)
+         mgr->luts[i].in_off[j] = mgr->arena_words;
+   }
+   for (uint32_t i = 0; i < mgr->nffluts; i++) {
+      for (uint32_t j = mgr->ffluts[i].nin; j < 6; j++)
+         mgr->ffluts[i].in_off[j] = mgr->arena_words;
+   }
 
    for (uint32_t i = 0; i < mgr->nluts; i++) {
       const svsim_lut_t *lut = &(mgr->luts[i]);

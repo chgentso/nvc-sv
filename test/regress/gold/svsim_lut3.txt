@@ -1,0 +1,20 @@
+0 in=000011 o=0111 n=11 q=100
+5 in=x11001 o=000x n=xx q=000
+42 in=01100x o=xxxx n=xx q=111
+50 in=011000 o=1101 n=11 q=000
+79 in=1001x1 o=0xxx n=xx q=011
+100 in=100111 o=0001 n=10 q=000
+116 in=100x01 o=0xxx n=xx q=101
+150 in=010100 o=1011 n=11 q=101
+153 in=10x000 o=11xx n=xx q=010
+190 in=0x0011 o=01xx n=xx q=111
+200 in=000110 o=1100 n=01 q=111
+227 in=x10000 o=111x n=xx q=000
+250 in=111110 o=1100 n=00 q=000
+264 in=10101x o=xxxx n=xx q=100
+300 in=011010 o=1010 n=00 q=110
+301 in=1101x0 o=1xxx n=xx q=000
+338 in=101x11 o=0xxx n=xx q=101
+350 in=110011 o=0101 n=11 q=111
+375 in=00x110 o=11xx n=xx q=010
+hash=7d3a75de unknown=22
