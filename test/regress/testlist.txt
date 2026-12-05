@@ -3830,3 +3830,4 @@ vlog_crv_reduce_with verilog
 vlog_crv_locator1 verilog
 vlog_crv_struct_md verilog
 vlog_assoc_pattern2 verilog
+vlog_crv_assoc_nested verilog

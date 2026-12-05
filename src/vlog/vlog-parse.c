@@ -9386,26 +9386,45 @@ static vlog_node_t p_constraint_foreach(void)
 
    consume(tLSQUARE);
 
-   // The index of an associative array has the type of its key
-   vlog_node_t key = NULL;
-   if ((vlog_kind(vlog_value(v)) == V_REF
-        || vlog_kind(vlog_value(v)) == V_MEMBER_REF)
-       && vlog_has_ref(vlog_value(v))) {
-      vlog_node_t decl = vlog_ref(vlog_value(v));
+   // The index of an associative array has the type of its key, at any
+   // level of an array of arrays
+   vlog_node_t level = NULL;
+   int nfixed = 0;
+   vlog_node_t base = vlog_value(v);
+   int nsel = 0;
+   while (vlog_kind(base) == V_BIT_SELECT) {
+      nsel += vlog_params(base);
+      base = vlog_value(base);
+   }
+
+   if ((vlog_kind(base) == V_REF || vlog_kind(base) == V_MEMBER_REF)
+       && vlog_has_ref(base)) {
+      vlog_node_t decl = vlog_ref(base);
       switch (vlog_kind(decl)) {
       case V_VAR_DECL:
       case V_LOCAL_DECL:
       case V_TF_PORT_DECL:
-         if (vlog_has_type(decl) && vlog_ranges(decl) == 0) {
-            vlog_node_t type = vlog_get_type(vlog_type(decl));
-            if (type != NULL && vlog_kind(type) == V_DATA_TYPE
-                && vlog_subkind(type) == DT_ASSOC)
-               key = vlog_assoc_key(type);
+         if (vlog_has_type(decl)) {
+            nfixed = vlog_ranges(decl);
+            level = vlog_get_type(vlog_type(decl));
          }
          break;
       default:
          break;
       }
+   }
+
+   for (; nsel > 0 && nfixed > 0; nsel--)
+      nfixed--;
+
+   for (; nsel > 0 && level != NULL; nsel--) {
+      if (vlog_kind(level) != V_DATA_TYPE
+          || (vlog_subkind(level) != DT_ASSOC
+              && vlog_subkind(level) != DT_DYNARRAY
+              && vlog_subkind(level) != DT_QUEUE))
+         level = NULL;
+      else
+         level = vlog_get_type(vlog_type(level));
    }
 
    do {
@@ -9419,7 +9438,21 @@ static vlog_node_t p_constraint_foreach(void)
       vlog_set_ident(d, p_identifier());
       vlog_set_loc(d, &state.last_loc);
 
-      if (key != NULL && vlog_decls(v) == 0)
+      vlog_node_t key = NULL;
+      if (nfixed > 0)
+         nfixed--;
+      else if (level != NULL && vlog_kind(level) == V_DATA_TYPE
+               && (vlog_subkind(level) == DT_ASSOC
+                   || vlog_subkind(level) == DT_DYNARRAY
+                   || vlog_subkind(level) == DT_QUEUE)) {
+         if (vlog_subkind(level) == DT_ASSOC)
+            key = vlog_assoc_key(level);
+         level = vlog_get_type(vlog_type(level));
+      }
+      else
+         level = NULL;
+
+      if (key != NULL)
          vlog_set_type(d, key);
       else {
          vlog_node_t dt = make_integer_atom_type(DT_INT);
