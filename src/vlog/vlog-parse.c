@@ -109,6 +109,9 @@ static bool is_type_name(vlog_node_t d);
 static vlog_node_t p_typedef_dimensions(vlog_node_t dt);
 static vlog_node_t package_by_name(ident_t id);
 static A(vlog_node_t) typedef_dims = AINIT;
+static bool module_var_decl = false;   // Parsing variables of a module
+
+#define MAX_TYPEDEF_DIMS 16
 static bool struct_dims_deferred = false;   // Left to the variable declaration
 static vlog_node_t p_variable_dimensions(vlog_node_t dt, vlog_node_t decl);
 static bool at_checker(void);
@@ -15378,6 +15381,36 @@ static vlog_node_t p_variable_dimensions(vlog_node_t dt, vlog_node_t decl)
    for (int i = 0; i < typedef_dims.count; i++)
       APUSH(dims, typedef_dims.items[i]);
 
+   if (module_var_decl && decl != NULL && dt != NULL) {
+      // A variable of a module whose type is a fixed size unpacked array
+      // type is the same as one with those dimensions written after its
+      // own (7.4.2), so the elements are held in signals like those of
+      // any other unpacked array of integral values
+      bool fixed = true;
+      for (int i = 0; i < dims.count; i++)
+         fixed &= vlog_subkind(dims.items[i]) == V_DIM_UNPACKED;
+
+      vlog_node_t elem = dt, base = vlog_get_type(dt);
+      int ntdims = 0;
+      while (fixed && base != NULL && vlog_kind(base) == V_DATA_TYPE
+             && vlog_subkind(base) == DT_DYNARRAY && vlog_ranges(base) == 1
+             && vlog_subkind(vlog_range(base, 0)) == V_DIM_UNPACKED
+             && dims.count + ntdims < MAX_TYPEDEF_DIMS) {
+         elem = vlog_type(base);
+         base = vlog_get_type(elem);
+         ntdims++;
+      }
+
+      if (ntdims > 0 && base != NULL && !vlog_is_dynamic_type(base)) {
+         base = vlog_get_type(dt);
+         for (int i = 0; i < ntdims; i++) {
+            APUSH(dims, vlog_range(base, 0));
+            base = vlog_get_type(vlog_type(base));
+         }
+         dt = elem;
+      }
+   }
+
    // An unpacked array of structures, strings, classes, or queues cannot be
    // a vector of signals so it is a dynamic array with a fixed size
    bool wrap_sized = false;
@@ -16337,7 +16370,11 @@ static void p_data_declaration(vlog_node_t parent, vlog_kind_t kind)
          if (home != NULL)
             p_static_local_decls(parent, home, dt, is_static, is_const);
          else {
+            module_var_decl = kind == V_VAR_DECL && class_depth == 0
+               && (vlog_kind(parent) == V_MODULE
+                   || vlog_kind(parent) == V_GEN_BLOCK);
             p_list_of_variable_decl_assignments(parent, dt, kind);
+            module_var_decl = false;
             if (is_const) {
                const int ndecls = vlog_decls(parent);
                for (int i = first; i < ndecls; i++) {
