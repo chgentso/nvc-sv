@@ -5620,7 +5620,7 @@ static void vlog_svsim_nba_delay(vlog_gen_t *g, const vlog_select_t *lval,
 {
    mir_unit_t *mu = g->mu;
    assert(lval->island_sig_plus1 > 0);
-   assert(mir_is_null(lval->island_elem));
+   assert(lval->island_nelems == 1);   // A vector: no element index
 
    mir_type_t t_offset = mir_offset_type(mu);
    mir_type_t t_time = mir_time_type(mu);
