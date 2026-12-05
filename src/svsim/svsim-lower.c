@@ -1608,7 +1608,8 @@ static void build_nets(svsim_model_t *m, mir_context_t *mc)
          && (s->eject_reason == ISIG_EJ_NONE
              || s->eject_reason == ISIG_EJ_SHARED_EJECTED
              || s->eject_reason == ISIG_EJ_HIER_REF
-             || s->eject_reason == ISIG_EJ_FORCE_TARGET);
+             || s->eject_reason == ISIG_EJ_FORCE_TARGET
+             || s->eject_reason == ISIG_EJ_FORCE_HELD);
       if (!plain || (s->port == NULL && n->nchild == 0))
          n->sig = NULL;
    }

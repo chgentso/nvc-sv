@@ -59,6 +59,10 @@ typedef enum {
    ISIG_EJ_MIXED_PORT,
    ISIG_EJ_SHARED_EJECTED,
    ISIG_EJ_UNSUPPORTED_TYPE,
+   ISIG_EJ_FORCE_HELD,      // Flat: a variable the kernel forces (or holds
+                            // with a procedural assign) that only
+                            // non-blocking assignments of flip-flop
+                            // processes write otherwise
    ISIG_EJ_MAX
 } island_sig_eject_reason_t;
 

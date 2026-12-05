@@ -162,6 +162,7 @@ const char *vlog_island_sig_eject_str(island_sig_eject_reason_t r)
    case ISIG_EJ_MIXED_PORT:       return "mixed_vhdl_port";
    case ISIG_EJ_SHARED_EJECTED:   return "shared_ejected";
    case ISIG_EJ_UNSUPPORTED_TYPE: return "unsupported_type";
+   case ISIG_EJ_FORCE_HELD:       return "force_held";
    default:                       return "unknown";
    }
 }
@@ -2020,8 +2021,51 @@ static void mark_force_cb(vlog_node_t v, void *arg)
    }
 }
 
+// The flat analysis (svsim) lets the non-blocking assignments of
+// flip-flop processes write a variable of the body that the kernel forces
+// or holds with a procedural assign (which the parser makes a force): the
+// runtime blocks the stores while it is forced (svsim_set_forced)
+static void mark_force_held_cb(vlog_node_t v, void *arg)
+{
+   analyze_ctx_t *ctx = arg;
+   if (!vlog_has_target(v))
+      return;
+
+   vlog_node_t t = vlog_target(v);
+   if (vlog_kind(t) == V_REF && vlog_has_ref(t)
+       && vlog_kind(vlog_ref(t)) == V_VAR_DECL) {
+      const int idx = find_sig_idx(ctx, vlog_ref(t));
+      if (idx >= 0 && ctx->sigs[idx].nelems == 1
+          && !ctx->sigs[idx].is_gen_local) {
+         sig_meta_t *s = &(ctx->sigs[idx]);
+         if (s->eject_reason == ISIG_EJ_NONE
+             || s->eject_reason == ISIG_EJ_FORCE_HELD) {
+            mark_sig_external(s, ISIG_EJ_FORCE_HELD);
+            s->ext_read = true;
+            return;
+         }
+      }
+   }
+
+   mark_force_cb(v, arg);
+}
+
 static void prescan_forces(analyze_ctx_t *ctx)
 {
+   if (ctx->flat) {
+      vlog_visit_only(ctx->body, mark_force_held_cb, ctx, V_FORCE);
+      vlog_visit_only(ctx->body, mark_force_held_cb, ctx, V_RELEASE);
+
+      // A variable also forced through a part of it or from another
+      // module is an ordinary force target
+      for (uint32_t i = 0; i < ctx->nsigs; i++) {
+         sig_meta_t *s = &(ctx->sigs[i]);
+         if (s->eject_reason == ISIG_EJ_FORCE_HELD && s->ext_written)
+            s->eject_reason = ISIG_EJ_FORCE_TARGET;
+      }
+      return;
+   }
+
    vlog_visit_only(ctx->body, mark_force_cb, ctx, V_FORCE);
    vlog_visit_only(ctx->body, mark_force_cb, ctx, V_RELEASE);
 }
@@ -2623,7 +2667,8 @@ static bool check_lvalue(check_ctx_t *cc, vlog_node_t lhs, bool is_nba,
             return false;
          }
 
-         if (s->ext_written) {
+         if (s->ext_written
+             || (s->eject_reason == ISIG_EJ_FORCE_HELD && !is_nba)) {
             fail_proc(cc, IPROC_EJ_MULTI_DRIVER_TARGET);
             return false;
          }

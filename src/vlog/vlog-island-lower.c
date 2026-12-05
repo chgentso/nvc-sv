@@ -414,7 +414,9 @@ static bool m2_proc_eligible(const vlog_island_t *isl,
           || isig->eject_reason == ISIG_EJ_FORCE_TARGET
           || isig->eject_reason == ISIG_EJ_INOUT_PORT
           || isig->eject_reason == ISIG_EJ_NETTYPE
-          || isig->eject_reason == ISIG_EJ_ALIAS)
+          || isig->eject_reason == ISIG_EJ_ALIAS
+          || (isig->eject_reason == ISIG_EJ_FORCE_HELD
+              && ip->kind != IPROC_FF))
          return false;
    }
 
