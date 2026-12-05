@@ -1627,6 +1627,24 @@ static void svsim_mark_slow_ex(rt_svsim_mgr_t *mgr, uint32_t g,
       svsim_mark_ccone_in(mgr, g);
 }
 
+// Whether net g has a bit that is 0 or 1 (for a two-state net: one that
+// is 1), so that its value at time zero is an event (fire_init_events)
+static bool svsim_net_t0_known(rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   const svsim_net_t *n = &(mgr->nets[g]);
+   const bool two_state = net_two_state(mgr, g);
+   if (n->nelems > 1)
+      return true;   // A memory: any change, its elements are not tested
+   const uint64_t *p = two_state ? net_a(mgr, g) : net_b(mgr, g);
+   for (uint32_t w = 0; w < n->nwords; w++) {
+      const uint64_t msk = (w == n->nwords - 1)
+         ? top_mask(n->width) : ~UINT64_C(0);
+      if ((two_state ? p[w] : ~p[w]) & msk)
+         return true;
+   }
+   return false;
+}
+
 __attribute__((noinline))
 static void svsim_mark_reset_ex(rt_svsim_mgr_t *mgr, uint32_t g,
                                 bool from_ingress)
@@ -1634,12 +1652,15 @@ static void svsim_mark_reset_ex(rt_svsim_mgr_t *mgr, uint32_t g,
    // A change in the reset passes is an event when the simulation starts
    // only for a net with a time-zero event (one driven by a continuous
    // assignment, a port): an always @* block reading another net (a
-   // variable an always_comb block wrote at time zero) does not run
+   // variable an always_comb block wrote at time zero) does not run, nor
+   // does one reading a net still x or z, which has not changed from its
+   // initial value (fire_init_events)
    const svsim_hot_t *h = &(mgr->hot[g]);
+   const bool initev = (h->flags & SVSIM_NET_INITEV)
+      && svsim_net_t0_known(mgr, g);
    for (uint32_t i = h->fan_lo; i < h->fan_hi; i++) {
       const uint32_t id = mgr->fan[i] & ~SVSIM_FAN_PROC;
-      if ((h->flags & SVSIM_NET_INITEV)
-          || !(mgr->disp[id].flags & SVSIM_CF_ARM_WAIT))
+      if (initev || !(mgr->disp[id].flags & SVSIM_CF_ARM_WAIT))
          bits_set(&(mgr->l0), id);
    }
    if (unlikely(h->flags & SVSIM_NET_SLOW))

@@ -3799,3 +3799,4 @@ vlog_constvar2  shell
 vpi_portbit1    shell
 vpi_svsim_dep2  shell
 svsim_func1     shell
+svsim_t0ev1     shell
