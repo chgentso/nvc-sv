@@ -2730,6 +2730,12 @@ static bool check_func_body(check_ctx_t *cc, vlog_node_t fn)
       }
    }
 
+   // The implicit variable that holds the result is named by the function
+   // declaration itself (svsim; the RTL islands keep such a process in the
+   // kernel)
+   if (cc->ctx->flat)
+      hset_insert(cc->locals, fn);
+
    const unsigned nd = vlog_decls(fn);
    for (unsigned i = 0; i < nd; i++) {
       vlog_node_t d = vlog_decl(fn, i);
@@ -2804,6 +2810,7 @@ static bool check_expr(check_ctx_t *cc, vlog_node_t v)
             return true;
          case V_LOCAL_DECL:
          case V_TF_PORT_DECL:
+         case V_FUNC_DECL:
             if (hset_contains(cc->locals, d))
                return true;
             fail_proc(cc, IPROC_EJ_UNSUPPORTED_EXPR);

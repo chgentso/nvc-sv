@@ -187,6 +187,14 @@ static void m2_check_ref_decl(m2_check_t *mc, vlog_node_t ref_node,
       }
       return;
 
+   case V_FUNC_DECL:
+      // The implicit variable holding the result of the function being
+      // checked
+      if (!mc->in_func || mc->active_funcs.count == 0
+          || mc->active_funcs.items[mc->active_funcs.count - 1] != decl)
+         mc->ok = false;
+      return;
+
    default:
       mc->ok = false;
       return;
