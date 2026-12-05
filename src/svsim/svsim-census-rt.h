@@ -530,6 +530,17 @@ static void census_report(rt_svsim_mgr_t *mgr)
          }
       }
    }
+   // A net a slice link drives (a port of a child instance, a parent net
+   // assembled from its children) is live through the nets that drive it,
+   // as in svsim_find_dead
+   uint32_t *dn_parent = NULL, *rev_up_lo = NULL, *rev_up = NULL;
+   svsim_build_slink_rev(mgr, &dn_parent, &rev_up_lo, &rev_up);
+#define CEN_LIVE(h_) do {                \
+      if (!lnet[(h_)]) {                 \
+         lnet[(h_)] = true;              \
+         APUSH(work, (h_));              \
+      }                                  \
+   } while (0)
    while (work.count > 0) {
       const uint32_t g = work.items[--work.count];
       for (uint32_t k = wlo[g]; k < wlo[g + 1]; k++) {
@@ -537,18 +548,25 @@ static void census_report(rt_svsim_mgr_t *mgr)
          if (lcone[id])
             continue;
          lcone[id] = true;
-         for (uint32_t r = rd_lo[id]; r < rd_lo[id + 1]; r++) {
-            const uint32_t h = rd.items[r];
-            if (!lnet[h]) {
-               lnet[h] = true;
-               APUSH(work, h);
-            }
-         }
+         for (uint32_t r = rd_lo[id]; r < rd_lo[id + 1]; r++)
+            CEN_LIVE(rd.items[r]);
+      }
+      const uint8_t si = mgr->nets[g].slink_in;
+      if (dn_parent != NULL && (si & SVSIM_SLINK_IN_DN)
+          && dn_parent[g] != SVSIM_NONE)
+         CEN_LIVE(dn_parent[g]);
+      if (rev_up_lo != NULL && (si & SVSIM_SLINK_IN_UP)) {
+         for (uint32_t k = rev_up_lo[g]; k < rev_up_lo[g + 1]; k++)
+            CEN_LIVE(rev_up[k]);
       }
    }
+#undef CEN_LIVE
    ACLEAR(work);
    free(wlo);
    free(wl);
+   free(dn_parent);
+   free(rev_up_lo);
+   free(rev_up);
 
    // Cone classes
    enum { K_TOTAL, K_DEAD, K_CONST, K_PCONST, K_LIVE, K_FFCONST, K_COUNT };

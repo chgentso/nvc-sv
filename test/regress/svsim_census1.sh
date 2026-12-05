@@ -29,7 +29,7 @@ diff -u off.txt f2.txt
 ! grep -q '^CENSUS' f0.txt
 
 for f in c1.raw c2.raw; do
-  grep -q '^CENSUS-DESIGN insts=3 ' $f
+  grep -q '^CENSUS-DESIGN insts=4 ' $f
   grep -q '^CENSUS-VIS ' $f
   grep -q '^CENSUS-INLINE ' $f
   grep -q '^CENSUS-MEM ' $f
@@ -39,6 +39,10 @@ done
 sed -n 's/^CENSUS-VIS .* dead_total=\([0-9]*\) .*/\1/p' c1.raw > dead.txt
 test "$(cat dead.txt)" -ge 1
 grep -q '^CENSUS-CONST ' c1.raw
+
+# Only the two unread outputs are dead: the writer of v is live through
+# the bit selects of the port actuals that read it (slice links)
+grep -q '^CENSUS-CONES class=dead n=2 ' c1.raw
 
 # Run counts only at level 2: the registered output changed on every edge
 grep -q '^CENSUS-DESIGN .* dyn=0' c1.raw

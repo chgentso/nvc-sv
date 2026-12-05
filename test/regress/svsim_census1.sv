@@ -9,10 +9,15 @@ module svsim_census1_leaf(input logic a, input logic b, input logic tie,
 endmodule
 
 module svsim_census1_mid(input logic [3:0] x, output logic [3:0] z);
-   logic w;
+   logic w, w2;
+   logic [1:0] v;
    wire one = 1'b1;
    svsim_census1_leaf u0(.a(x[0]), .b(x[1]), .tie(one), .y(w), .unused());
-   assign z = {3'b0, w} | {x[3:2], 2'b00};
+   // v reaches the leaf only through bit selects of a port actual: its
+   // writer is live
+   assign v = x[3:2] ^ x[1:0];
+   svsim_census1_leaf u1(.a(v[0]), .b(v[1]), .tie(one), .y(w2), .unused());
+   assign z = {2'b0, w2, w} | {x[3:2], 2'b00};
 endmodule
 
 module svsim_census1;
