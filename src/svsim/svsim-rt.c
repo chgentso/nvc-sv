@@ -3192,7 +3192,9 @@ static bool svsim_dnba_store(rt_svsim_mgr_t *mgr, const svsim_dnba_t *u)
 
 // The delayed non-blocking assignments due in this time step, in the
 // non-blocking region before the commits of the flip-flops sampled in it,
-// as the kernel makes them
+// as the kernel makes them.  Each update that changes a variable is an
+// event: a published one is deposited at once, so a kernel process waiting
+// on it wakes also when a later update of the step restores the value.
 static void svsim_apply_dnbas(rt_svsim_mgr_t *mgr)
 {
    for (unsigned i = 0; i < mgr->dnba_due.count; i++) {
@@ -3201,6 +3203,8 @@ static void svsim_apply_dnbas(rt_svsim_mgr_t *mgr)
          mgr->n_dnba_commit++;
          if (unlikely(svsim_tracing()))
             svsim_trace_net(mgr, "delayed non-blocking update", u->net);
+         if (mgr->hot[u->net].flags & SVSIM_NET_PUB)
+            svsim_publish_now(mgr, u->net);
          svsim_mark(mgr, u->net);
       }
    }

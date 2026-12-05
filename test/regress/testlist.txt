@@ -3836,3 +3836,4 @@ svsim_dnba1     shell
 svsim_init1     shell
 vlog_hier_up1   verilog,gold,top2=hu_glob
 svsim_nlpub1    shell
+svsim_dnba2     shell
