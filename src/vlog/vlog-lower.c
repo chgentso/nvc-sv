@@ -156,6 +156,12 @@ typedef struct {
       bool        has_sval;   // Index of a foreach unrolled while building
       int64_t     sval;
    }              crv_index[8];
+   struct {
+      vlog_node_t decl;    // Variable of a with clause
+      vlog_node_t arr;     // Array of structures whose element it is
+      mir_value_t index;   // Node of the position of the element
+   }              crv_selem[4];
+   int            crv_nselem;
    mir_value_t    last_index;
    vlog_node_t    subr;
    mir_value_t    static_ret;
@@ -27059,9 +27065,20 @@ static bool vlog_crv_is_dynamic_array(vlog_node_t decl);
 static void vlog_crv_emit(vlog_gen_t *g, mir_value_t guard, mir_value_t node,
                           bool soft, mir_value_t *sink);
 
-static bool vlog_crv_is_reduction(vlog_node_t v)
+static vlog_node_t vlog_crv_assoc_type(vlog_node_t decl);
+
+static bool vlog_crv_is_reduction_ex(vlog_node_t v, bool locator)
 {
    switch (vlog_subkind(v)) {
+   case V_METHOD_ARR_FIND:
+   case V_METHOD_ARR_FIND_INDEX:
+   case V_METHOD_ARR_FIND_FIRST:
+   case V_METHOD_ARR_FIND_FIRST_INDEX:
+   case V_METHOD_ARR_FIND_LAST:
+   case V_METHOD_ARR_FIND_LAST_INDEX:
+      if (!locator)
+         return false;
+      // Fall-through
    case V_METHOD_ARR_SUM:
    case V_METHOD_ARR_PRODUCT:
    case V_METHOD_ARR_AND:
@@ -27078,6 +27095,8 @@ static bool vlog_crv_is_reduction(vlog_node_t v)
              || vlog_kind(vlog_ref(prefix)) != V_VAR_DECL
              || !(vlog_flags(vlog_ref(prefix)) & VLOG_F_RAND))
             return false;
+         else if (vlog_crv_assoc_type(vlog_ref(prefix)) != NULL)
+            return true;
          else if (vlog_ranges(vlog_ref(prefix)) == 0)
             return vlog_crv_is_dynamic_array(vlog_ref(prefix));
          else
@@ -27085,6 +27104,27 @@ static bool vlog_crv_is_reduction(vlog_node_t v)
                && vlog_subkind(vlog_range(vlog_ref(prefix), 0))
                   == V_DIM_UNPACKED;
       }
+   default:
+      return false;
+   }
+}
+
+static bool vlog_crv_is_reduction(vlog_node_t v)
+{
+   return vlog_crv_is_reduction_ex(v, false);
+}
+
+static bool vlog_crv_is_locator_count(vlog_node_t v)
+{
+   // A locator method with a with clause whose result is only counted
+   switch (vlog_subkind(v)) {
+   case V_METHOD_ARR_FIND:
+   case V_METHOD_ARR_FIND_INDEX:
+   case V_METHOD_ARR_FIND_FIRST:
+   case V_METHOD_ARR_FIND_FIRST_INDEX:
+   case V_METHOD_ARR_FIND_LAST:
+   case V_METHOD_ARR_FIND_LAST_INDEX:
+      return vlog_stmts(v) == 3 && vlog_crv_is_reduction_ex(v, true);
    default:
       return false;
    }
@@ -28280,6 +28320,19 @@ static int vlog_crv_members(vlog_gen_t *g, vlog_node_t type,
    }
 
    return count;
+}
+
+static bool vlog_crv_has_rand_member(vlog_node_t type)
+{
+   const int ndecls = vlog_decls(type);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(type, i);
+      if (vlog_kind(d) == V_VAR_DECL
+          && (vlog_flags(d) & (VLOG_F_RAND | VLOG_F_RANDC)))
+         return true;
+   }
+
+   return false;
 }
 
 static void vlog_crv_struct_load(vlog_gen_t *g, mir_value_t ctx,
@@ -31333,17 +31386,97 @@ static mir_value_t vlog_crv_binary(vlog_gen_t *g, vlog_node_t v)
    return CRV5(g, CRV_OP_BINARY, g->crv_ctx, vlog_crv_int(g, op), l, r, flags);
 }
 
+static mir_value_t vlog_crv_with_term(vlog_gen_t *g, vlog_node_t v,
+                                      bool count, unsigned rw, bool rs)
+{
+   // The expression of the with clause for one element, or one if it is
+   // true when counting the elements a locator method finds
+
+   if (!count)
+      return vlog_crv_expr(g, vlog_stmt(v, 2), rw, rs);
+
+   mir_value_t flags = vlog_crv_flags(g, rw, rs);
+   return CRV4(g, CRV_OP_COND, g->crv_ctx, vlog_crv_bool(g, vlog_stmt(v, 2)),
+               CRV3(g, CRV_OP_CONST, g->crv_ctx, vlog_crv_int(g, 1), flags),
+               CRV3(g, CRV_OP_CONST, g->crv_ctx, vlog_crv_int(g, 0), flags));
+}
+
+static void vlog_crv_push_selem(vlog_gen_t *g, vlog_node_t v,
+                                vlog_node_t prefix, mir_value_t index)
+{
+   // The variable of the with clause of an array of structures stands for
+   // the element whose members are held in arrays of their own
+
+   if (g->crv_nselem == ARRAY_LEN(g->crv_selem))
+      fatal_at(vlog_loc(v), "sorry, array reductions in a constraint are "
+               "nested too deeply");
+
+   g->crv_selem[g->crv_nselem].decl = vlog_stmt(v, 0);
+   g->crv_selem[g->crv_nselem].arr = prefix;
+   g->crv_selem[g->crv_nselem].index = index;
+   g->crv_nselem++;
+}
+
+static int vlog_crv_find_selem(vlog_gen_t *g, vlog_node_t decl)
+{
+   for (int i = g->crv_nselem - 1; i >= 0; i--) {
+      if (g->crv_selem[i].decl == decl)
+         return i;
+   }
+
+   return -1;
+}
+
+static mir_value_t vlog_crv_count_result(vlog_gen_t *g, vlog_node_t v,
+                                         mir_value_t total)
+{
+   // The size of the queue a locator method returns: every element found,
+   // or at most one for find_first and find_last (7.12.1)
+
+   switch (vlog_subkind(v)) {
+   case V_METHOD_ARR_FIND_FIRST:
+   case V_METHOD_ARR_FIND_FIRST_INDEX:
+   case V_METHOD_ARR_FIND_LAST:
+   case V_METHOD_ARR_FIND_LAST_INDEX:
+      {
+         mir_value_t flags32 = vlog_crv_flags(g, 32, true);
+         mir_value_t zero = CRV3(g, CRV_OP_CONST, g->crv_ctx,
+                                 vlog_crv_int(g, 0), flags32);
+         mir_value_t found = CRV5(g, CRV_OP_BINARY, g->crv_ctx,
+                                  vlog_crv_int(g, CRV_GT), total, zero,
+                                  vlog_crv_flags(g, 1, false));
+         return CRV3(g, CRV_OP_CAST, g->crv_ctx, found, flags32);
+      }
+   default:
+      return total;
+   }
+}
+
 static mir_value_t vlog_crv_reduction(vlog_gen_t *g, vlog_node_t v)
 {
-   // Combine the elements of a fixed size array
+   // Combine the elements of an array, or count the elements a locator
+   // method with a with clause finds when the size of its result is used
+   // (7.12.1, 7.12.3, 18.5.8.2)
 
-   crv_binary_t op;
+   crv_binary_t op = CRV_ADD;
+   bool count = false;
    switch (vlog_subkind(v)) {
    case V_METHOD_ARR_SUM:     op = CRV_ADD; break;
    case V_METHOD_ARR_PRODUCT: op = CRV_MUL; break;
    case V_METHOD_ARR_AND:     op = CRV_AND; break;
    case V_METHOD_ARR_OR:      op = CRV_OR; break;
    case V_METHOD_ARR_XOR:     op = CRV_XOR; break;
+   case V_METHOD_ARR_FIND:
+   case V_METHOD_ARR_FIND_INDEX:
+   case V_METHOD_ARR_FIND_FIRST:
+   case V_METHOD_ARR_FIND_FIRST_INDEX:
+   case V_METHOD_ARR_FIND_LAST:
+   case V_METHOD_ARR_FIND_LAST_INDEX:
+      count = true;
+      if (vlog_stmts(v) != 3)
+         fatal_at(vlog_loc(v), "sorry, a locator method without a with "
+                  "clause is not supported in a constraint");
+      break;
    default:
       fatal_at(vlog_loc(v), "sorry, this array method is not supported in a "
                "constraint");
@@ -31351,7 +31484,11 @@ static mir_value_t vlog_crv_reduction(vlog_gen_t *g, vlog_node_t v)
 
    vlog_node_t prefix = vlog_value(v);
    const bool with = vlog_stmts(v) == 3;
-   if (op == CRV_ADD && !with && vlog_crv_is_reduction(v)
+   const bool is_struct = vlog_crv_is_array_ref(prefix)
+      && vlog_crv_elem_struct(vlog_ref(prefix)) != NULL;
+   const bool is_assoc = vlog_crv_is_assoc_ref(prefix);
+   const bool red = vlog_crv_is_reduction_ex(v, count);
+   if (op == CRV_ADD && !with && red
        && vlog_crv_is_array_ref(prefix)
        && vlog_crv_is_dynamic_array(vlog_ref(prefix))
        && vlog_ranges(vlog_ref(prefix)) == 0) {
@@ -31363,7 +31500,7 @@ static mir_value_t vlog_crv_reduction(vlog_gen_t *g, vlog_node_t v)
                   vlog_crv_flags(g, w, s));
    }
 
-   if (op == CRV_ADD && !with && vlog_crv_is_reduction(v)
+   if (op == CRV_ADD && !with && !count && red
        && vlog_crv_is_assoc_ref(prefix)
        && (vlog_flags(vlog_ref(prefix)) & VLOG_F_RAND)
        && vlog_crv_is_integral(g, vlog_crv_elem_type(vlog_ref(prefix)))) {
@@ -31374,19 +31511,23 @@ static mir_value_t vlog_crv_reduction(vlog_gen_t *g, vlog_node_t v)
                   vlog_crv_flags(g, w, s));
    }
 
-   if (vlog_crv_is_reduction(v) && vlog_crv_is_array_ref(prefix)
-       && vlog_crv_is_dynamic_array(vlog_ref(prefix))
-       && vlog_ranges(vlog_ref(prefix)) == 0) {
+   if (red
+       && ((vlog_crv_is_array_ref(prefix)
+            && vlog_crv_is_dynamic_array(vlog_ref(prefix))
+            && vlog_ranges(vlog_ref(prefix)) == 0)
+           || (is_assoc && with))) {
       // The number of elements is only known once the solver has chosen
       // it so only a sum of the element itself, possibly widened by one
       // cast, is independent of the size
       vlog_node_t decl = vlog_ref(prefix);
-      const unsigned w = vlog_type_info(g, vlog_crv_elem_type(decl))->size;
-      const bool s = vlog_is_signed(vlog_crv_elem_type(decl));
+      const unsigned w = is_struct ? 32
+         : vlog_type_info(g, vlog_crv_elem_type(decl))->size;
+      const bool s = is_struct || vlog_is_signed(vlog_crv_elem_type(decl));
       vlog_node_t body = with ? vlog_stmt(v, 2) : NULL;
       if (with && vlog_kind(body) == V_CAST)
          body = vlog_value(body);
-      if (with && op == CRV_ADD && vlog_kind(body) == V_REF
+      if (with && op == CRV_ADD && !count && !is_struct && !is_assoc
+          && vlog_kind(body) == V_REF
           && vlog_has_ref(body) && vlog_ref(body) == vlog_stmt(v, 0)
           && vlog_crv_width(g, vlog_stmt(v, 2)) >= w)
          return CRV3(g, CRV_OP_ARRAY_SUM, g->crv_ctx,
@@ -31400,19 +31541,27 @@ static mir_value_t vlog_crv_reduction(vlog_gen_t *g, vlog_node_t v)
          fatal_at(vlog_loc(v), "sorry, array reductions in a constraint are "
                   "nested too deeply");
 
-      const unsigned rw = with ? vlog_crv_width(g, vlog_stmt(v, 2)) : w;
-      const bool rs = with ? vlog_crv_signed(g, vlog_stmt(v, 2)) : s;
+      const unsigned rw = count ? 32 : with ? vlog_crv_width(g, vlog_stmt(v, 2)) : w;
+      const bool rs = count || (with ? vlog_crv_signed(g, vlog_stmt(v, 2)) : s);
 
       mir_value_t array = vlog_crv_array(g, prefix);
       mir_value_t index = CRV1(g, CRV_OP_INDEX, g->crv_ctx);
       mir_value_t elem = CRV3(g, CRV_OP_ARRAY_ELEM, g->crv_ctx, array, index);
+
+      // The index of an associative array is its key
+      mir_value_t key = index;
+      if (is_assoc && vlog_crv_assoc_key_ok(vlog_crv_assoc_type(decl)))
+         key = CRV3(g, CRV_OP_CAST, g->crv_ctx,
+                    CRV3(g, CRV_OP_ARRAY_ELEM, g->crv_ctx,
+                         vlog_crv_assoc_keys(g, prefix), index),
+                    vlog_crv_flags(g, 32, true));
 
       mir_value_t term = elem;
       if (with) {
          const int saved = g->crv_nindex;
          for (int k = 0; k < 2; k++) {
             g->crv_index[g->crv_nindex].decl = vlog_stmt(v, k);
-            g->crv_index[g->crv_nindex].node = k == 0 ? elem : index;
+            g->crv_index[g->crv_nindex].node = k == 0 ? elem : key;
             g->crv_index[g->crv_nindex].assoc = NULL;
             g->crv_index[g->crv_nindex].key = MIR_NULL_VALUE;
             g->crv_index[g->crv_nindex].known = false;
@@ -31420,15 +31569,24 @@ static mir_value_t vlog_crv_reduction(vlog_gen_t *g, vlog_node_t v)
             g->crv_nindex++;
          }
 
-         term = vlog_crv_expr(g, vlog_stmt(v, 2), rw, rs);
-         g->crv_nindex = saved;
-      }
+         const int saved_selem = g->crv_nselem;
+         if (is_struct)
+            vlog_crv_push_selem(g, v, prefix, index);
 
-      return CRV6(g, CRV_OP_ARRAY_REDUCE, g->crv_ctx, vlog_crv_int(g, op),
-                  array, index, term, vlog_crv_flags(g, rw, rs));
+         term = vlog_crv_with_term(g, v, count, rw, rs);
+         g->crv_nindex = saved;
+         g->crv_nselem = saved_selem;
+      }
+      else if (is_struct)
+         fatal_at(vlog_loc(v), "sorry, an array of structures can only be "
+                  "reduced with a with clause in a constraint");
+
+      return vlog_crv_count_result(
+         g, v, CRV6(g, CRV_OP_ARRAY_REDUCE, g->crv_ctx, vlog_crv_int(g, op),
+                    array, index, term, vlog_crv_flags(g, rw, rs)));
    }
 
-   if (!vlog_crv_is_reduction(v) || !vlog_crv_is_array_ref(prefix)
+   if (!red || !vlog_crv_is_array_ref(prefix)
        || vlog_crv_is_dynamic_array(vlog_ref(prefix))
        || vlog_ranges(vlog_ref(prefix)) != 1)
       fatal_at(vlog_loc(v), "sorry, an array reduction in a constraint is "
@@ -31436,14 +31594,19 @@ static mir_value_t vlog_crv_reduction(vlog_gen_t *g, vlog_node_t v)
                "sum() of a dynamic array");
 
    vlog_node_t decl = vlog_ref(prefix);
-   const unsigned count = vlog_size(vlog_range(decl, 0));
-   const unsigned w = vlog_type_info(g, vlog_crv_elem_type(decl))->size;
-   const bool s = vlog_is_signed(vlog_crv_elem_type(decl));
+   const unsigned nelems = vlog_size(vlog_range(decl, 0));
+   const unsigned w = is_struct ? 32
+      : vlog_type_info(g, vlog_crv_elem_type(decl))->size;
+   const bool s = is_struct || vlog_is_signed(vlog_crv_elem_type(decl));
+
+   if (is_struct && !with)
+      fatal_at(vlog_loc(v), "sorry, an array of structures can only be "
+               "reduced with a with clause in a constraint");
 
    mir_value_t flags32 = vlog_crv_flags(g, 32, true);
 
-   const unsigned rw = with ? vlog_crv_width(g, vlog_stmt(v, 2)) : w;
-   const bool rs = with ? vlog_crv_signed(g, vlog_stmt(v, 2)) : s;
+   const unsigned rw = count ? 32 : with ? vlog_crv_width(g, vlog_stmt(v, 2)) : w;
+   const bool rs = count || (with ? vlog_crv_signed(g, vlog_stmt(v, 2)) : s);
    mir_value_t flags = vlog_crv_flags(g, rw, rs);
 
    if (with && g->crv_nindex + 2 > ARRAY_LEN(g->crv_index))
@@ -31451,11 +31614,12 @@ static mir_value_t vlog_crv_reduction(vlog_gen_t *g, vlog_node_t v)
                "nested too deeply");
 
    mir_value_t acc = MIR_NULL_VALUE;
-   for (unsigned i = 0; i < count; i++) {
+   for (unsigned i = 0; i < nelems; i++) {
       mir_value_t index = CRV3(g, CRV_OP_CONST, g->crv_ctx,
                                vlog_crv_int(g, i), flags32);
-      mir_value_t elem = CRV3(g, CRV_OP_ARRAY_ELEM, g->crv_ctx,
-                              vlog_crv_array(g, prefix), index);
+      mir_value_t elem = is_struct ? index
+         : CRV3(g, CRV_OP_ARRAY_ELEM, g->crv_ctx, vlog_crv_array(g, prefix),
+                index);
 
       if (with) {
          // The expression is evaluated for each element in turn
@@ -31468,8 +31632,13 @@ static mir_value_t vlog_crv_reduction(vlog_gen_t *g, vlog_node_t v)
             g->crv_nindex++;
          }
 
-         elem = vlog_crv_expr(g, vlog_stmt(v, 2), rw, rs);
+         const int saved_selem = g->crv_nselem;
+         if (is_struct)
+            vlog_crv_push_selem(g, v, prefix, index);
+
+         elem = vlog_crv_with_term(g, v, count, rw, rs);
          g->crv_nindex = saved;
+         g->crv_nselem = saved_selem;
       }
 
       acc = mir_is_null(acc) ? elem
@@ -31478,9 +31647,11 @@ static mir_value_t vlog_crv_reduction(vlog_gen_t *g, vlog_node_t v)
    }
 
    if (mir_is_null(acc))
-      acc = CRV3(g, CRV_OP_CONST, g->crv_ctx, vlog_crv_int(g, 0), flags);
+      acc = CRV3(g, CRV_OP_CONST, g->crv_ctx,
+                 vlog_crv_int(g, op == CRV_MUL ? 1 : op == CRV_AND ? -1 : 0),
+                 flags);
 
-   return acc;
+   return vlog_crv_count_result(g, v, acc);
 }
 
 static mir_value_t vlog_crv_expr(vlog_gen_t *g, vlog_node_t v, unsigned width,
@@ -31519,7 +31690,11 @@ static mir_value_t vlog_crv_expr(vlog_gen_t *g, vlog_node_t v, unsigned width,
          {
             vlog_node_t decl = vlog_ref(v);
             mir_value_t index = vlog_crv_find_index(g, decl);
-            if (!mir_is_null(index))
+            if (vlog_crv_find_selem(g, decl) >= 0)
+               fatal_at(vlog_loc(v), "sorry, a whole element of an array of "
+                        "structures cannot be used in a with clause in a "
+                        "constraint");
+            else if (!mir_is_null(index))
                node = index;
             else if (vlog_crv_is_target(g, decl)
                      && vlog_crv_is_packed_rand(decl))
@@ -31530,6 +31705,20 @@ static mir_value_t vlog_crv_expr(vlog_gen_t *g, vlog_node_t v, unsigned width,
          break;
       case V_MEMBER_REF:
          {
+            // A member of the element of an array of structures for which
+            // the variable of a with clause stands
+            vlog_node_t value = vlog_value(v);
+            const int si = vlog_kind(value) == V_REF && vlog_has_ref(value)
+               && vlog_has_ref(v)
+               ? vlog_crv_find_selem(g, vlog_ref(value)) : -1;
+            if (si >= 0) {
+               node = CRV3(g, CRV_OP_ARRAY_ELEM, g->crv_ctx,
+                           vlog_crv_member_array(g, g->crv_selem[si].arr,
+                                                 vlog_ref(v)),
+                           g->crv_selem[si].index);
+               break;
+            }
+
             crv_nsel_t ns;
             if (vlog_has_ref(v) && vlog_kind(vlog_value(v)) == V_BIT_SELECT
                 && vlog_crv_nsel(g, vlog_value(v), &ns)
@@ -31656,6 +31845,24 @@ static mir_value_t vlog_crv_expr(vlog_gen_t *g, vlog_node_t v, unsigned width,
 
             if (et != NULL && vlog_kind(et) == V_CLASS_DECL)
                node = vlog_crv_obj_size(g, arr);
+            else if (vlog_kind(arr) == V_METHOD_CALL
+                     && vlog_crv_is_locator_count(arr))
+               node = vlog_crv_reduction(g, arr);
+            else if (vlog_kind(arr) == V_METHOD_CALL
+                     && (vlog_subkind(arr) == V_METHOD_ARR_MIN
+                         || vlog_subkind(arr) == V_METHOD_ARR_MAX)) {
+               // One element unless the array is empty (7.12.1)
+               mir_value_t flags32 = vlog_crv_flags(g, 32, true);
+               mir_value_t zero = CRV3(g, CRV_OP_CONST, g->crv_ctx,
+                                       vlog_crv_int(g, 0), flags32);
+               mir_value_t len = CRV2(g, CRV_OP_ARRAY_SIZE, g->crv_ctx,
+                                      vlog_crv_array(g, vlog_value(arr)));
+               node = CRV3(g, CRV_OP_CAST, g->crv_ctx,
+                           CRV5(g, CRV_OP_BINARY, g->crv_ctx,
+                                vlog_crv_int(g, CRV_GT), len, zero,
+                                vlog_crv_flags(g, 1, false)),
+                           flags32);
+            }
             else
                node = CRV2(g, CRV_OP_ARRAY_SIZE, g->crv_ctx,
                            vlog_crv_array(g, arr));
@@ -34005,8 +34212,10 @@ static void vlog_crv_build_struct_array(vlog_gen_t *g, mir_value_t this,
    crv_member_t members[CRV_MAX_MEMBERS];
    const int count = vlog_crv_members(g, st, members, true);
    if (count == 0) {
-      warn_at(vlog_loc(d), "sorry, the elements of this rand array are not "
-              "randomized");
+      // Only the members declared rand are randomized (18.4)
+      if (vlog_crv_has_rand_member(st))
+         warn_at(vlog_loc(d), "sorry, the elements of this rand array are "
+                 "not randomized");
       return;
    }
 
@@ -34331,7 +34540,7 @@ static void vlog_crv_nest_run(vlog_gen_t *g, mir_value_t this,
    if (n->st != NULL) {
       b.count = vlog_crv_members(g, n->st, b.members, true);
       if (b.count == 0) {
-         if (!store)
+         if (!store && vlog_crv_has_rand_member(n->st))
             warn_at(vlog_loc(d), "sorry, the elements of this rand array are "
                     "not randomized");
          return;

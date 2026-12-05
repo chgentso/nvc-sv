@@ -3151,7 +3151,7 @@ svcrvobjsize1 verilog
 svcrvspecextern1 verilog
 svstructdynarr1 verilog
 svcrvstructsorry1 verilog,fail,gold
-svcrvsorryfind1 verilog,fail,gold
+svcrvsorryfind1 verilog
 svcrvstructnest1 verilog
 svcrvstructrandc1 verilog
 svcrvstructunref1 verilog
@@ -3826,3 +3826,5 @@ wave_vlog_mem5  shell
 vlog_sampled_proc2 verilog
 vlog_force_struct1 verilog
 vlog_crv_objsize2 verilog
+vlog_crv_reduce_with verilog
+vlog_crv_locator1 verilog
