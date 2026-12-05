@@ -3626,6 +3626,48 @@ static mir_value_t vlog_flat_to_dynamic(vlog_gen_t *g, vlog_node_t src,
                                         const type_info_t *eti,
                                         unsigned count, mir_value_t flat);
 
+static mir_value_t vlog_fixed_to_dynamic_dims(vlog_gen_t *g,
+                                              vlog_node_t dyn_type,
+                                              vlog_node_t src,
+                                              mir_value_t flat,
+                                              vlog_node_t *dims, int ndims)
+{
+   vlog_node_t inner = vlog_get_type(vlog_type(dyn_type));
+   const type_info_t *eti = vlog_type_info(g, vlog_type(dyn_type));
+
+   if (ndims > 1 && inner != NULL && vlog_kind(inner) == V_DATA_TYPE
+       && vlog_subkind(inner) == DT_DYNARRAY && vlog_ranges(inner) == 1) {
+      // An array of arrays declared with typedefs: each row is its own
+      // dynamic array so gather them from slices of the vector
+      mir_type_t t_offset = mir_offset_type(g->mu);
+      const unsigned n = vlog_size(dims[0]);
+      const unsigned total = mir_get_size(g->mu, mir_get_type(g->mu, flat));
+      if (n == 0 || total % n != 0)
+         fatal_at(vlog_loc(src), "sorry, the element type of this array does "
+                  "not match the dynamic array");
+
+      const unsigned sub = total / n;
+      mir_type_t t_sub = vlog_vec_type_for(
+         g->mu, mir_get_type(g->mu, flat), sub, false);
+
+      mir_value_t count = mir_const(g->mu, t_offset, n);
+      mir_value_t data = vlog_alloc_array(g, eti->type, count);
+      for (unsigned i = 0; i < n; i++) {
+         mir_value_t part = mir_build_extract(g->mu, t_sub, flat,
+                                              mir_const(g->mu, t_offset,
+                                                        i * sub));
+         mir_value_t row = vlog_fixed_to_dynamic_dims(
+            g, inner, src, part, dims + 1, ndims - 1);
+         mir_build_store(g->mu, mir_build_array_ref(
+                            g->mu, data, mir_const(g->mu, t_offset, i)), row);
+      }
+      return vlog_wrap_array(g, data, count);
+   }
+
+   return vlog_flat_to_dynamic(g, src, eti, vlog_unpacked_count(dims, ndims),
+                               flat);
+}
+
 static mir_value_t vlog_fixed_to_dynamic(vlog_gen_t *g, vlog_node_t dyn_type,
                                          vlog_node_t src, mir_value_t flat)
 {
@@ -3633,13 +3675,11 @@ static mir_value_t vlog_fixed_to_dynamic(vlog_gen_t *g, vlog_node_t dyn_type,
 
    vlog_node_t dims[MAX_UNPACKED_DIMS];
    const int ndims = vlog_unpacked_dims(src, dims);
-   if (ndims != 1)
-      fatal_at(vlog_loc(src), "sorry, only a one dimensional fixed size "
-               "array can be converted to a dynamic array");
+   if (ndims < 1)
+      fatal_at(vlog_loc(src), "sorry, only a fixed size unpacked array "
+               "can be converted to a dynamic array");
 
-   const type_info_t *eti = vlog_type_info(g, vlog_type(dyn_type));
-   return vlog_flat_to_dynamic(g, src, eti, vlog_unpacked_count(dims, ndims),
-                               flat);
+   return vlog_fixed_to_dynamic_dims(g, dyn_type, src, flat, dims, ndims);
 }
 
 static mir_value_t vlog_flat_to_dynamic(vlog_gen_t *g, vlog_node_t src,
