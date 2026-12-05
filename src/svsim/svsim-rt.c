@@ -10108,6 +10108,8 @@ static void svsim_find_dead(rt_svsim_mgr_t *mgr)
    // Nets visible under one of their names
    uint8_t *named = xcalloc_array(MAX(nnets, 1), sizeof(uint8_t));
    u32_list_t names = AINIT;
+   vlog_node_t byname_body = NULL;   // Body of the declarations by name
+   hash_t *byname = NULL;
    for (unsigned i = 0; i < mgr->insts.count; i++) {
       const svsim_inst_t *inst = &(mgr->insts.items[i]);
       const svsim_desc_t *d = &(inst->mod->desc);
@@ -10142,13 +10144,21 @@ static void svsim_find_dead(rt_svsim_mgr_t *mgr)
                decl = vlog_decl(body, nd->decl);
          }
          else if (nd->flags & SVSIM_NET_OBSERVER) {
-            // Observer nets are named by their declaration
-            const int ndecls = vlog_decls(body);
-            for (int j = 0; j < ndecls && decl == NULL; j++) {
-               vlog_node_t dj = vlog_decl(body, j);
-               if (vlog_has_ident(dj) && strcmp(istr(vlog_ident(dj)), name) == 0)
-                  decl = dj;
+            // Observer nets are named by their declaration (the first of
+            // that name)
+            if (body != byname_body) {
+               if (byname != NULL)
+                  hash_free(byname);
+               const int ndecls = vlog_decls(body);
+               byname = hash_new(MAX(ndecls * 2, 16));
+               byname_body = body;
+               for (int j = ndecls - 1; j >= 0; j--) {
+                  vlog_node_t dj = vlog_decl(body, j);
+                  if (vlog_has_ident(dj))
+                     hash_put(byname, vlog_ident(dj), dj);
+               }
             }
+            decl = hash_get(byname, ident_new(name));
          }
          else if (name[0] != '%')
             continue;   // A temporary
@@ -10161,6 +10171,8 @@ static void svsim_find_dead(rt_svsim_mgr_t *mgr)
       }
    }
    ACLEAR(names);
+   if (byname != NULL)
+      hash_free(byname);
 
    // Writers of each net (CSR)
    uint32_t *wlo = xcalloc_array(nnets + 1, sizeof(uint32_t));
