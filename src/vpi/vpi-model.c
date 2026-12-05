@@ -7995,6 +7995,15 @@ PLI_BYTE8 *vpi_get_str(PLI_INT32 property, vpiHandle object)
    return NULL;
 }
 
+static char *const_var_write_msg(const char *name)
+{
+   // The design never writes the variable: where it is read its constant
+   // initial value is used (vlog_lower_is_const_var)
+   return xasprintf("%s cannot be written: the design never writes it and "
+                    "reads its initial value as a constant; an --access "
+                    "specification that names it makes it writable", name);
+}
+
 static bool vpi_check_access(c_abstractDecl *decl, bool write)
 {
    // A signal the visibility plan hides (see --access) cannot be read,
@@ -8015,8 +8024,10 @@ static bool vpi_check_access(c_abstractDecl *decl, bool write)
       return true;
 
    char *msg = NULL;
-   if (svsim_plan_check(root->scope->block, root->where,
-                        vpi_obj_fullname(&(root->object)), write, &msg))
+   if (write && root->where != NULL && vlog_lower_is_const_var(root->where))
+      msg = const_var_write_msg(vpi_obj_fullname(&(root->object)));
+   else if (svsim_plan_check(root->scope->block, root->where,
+                             vpi_obj_fullname(&(root->object)), write, &msg))
       return true;
 
    vpi_error(vpiError, &(decl->object.loc), "%s", msg);
@@ -9090,7 +9101,18 @@ static hdl_access_t hdl_check_access(c_abstractScope *scope,
       return HDL_SIGNAL;
 
    char *msg = NULL;
-   if (svsim_plan_check(scope->block, decl->where, NULL, write, &msg))
+   if (write && decl->where != NULL && vlog_lower_is_const_var(decl->where)) {
+      if (!decl->hidden_reported) {
+         decl->hidden_reported = true;
+         char *cmsg LOCAL =
+            const_var_write_msg(vpi_obj_fullname(&(decl->object)));
+         diag_t *d = diag_new(DIAG_ERROR, NULL);
+         diag_printf(d, "%s", cmsg);
+         diag_emit(d);
+      }
+      return HDL_HIDDEN;
+   }
+   else if (svsim_plan_check(scope->block, decl->where, NULL, write, &msg))
       return HDL_SIGNAL;
 
    rt_model_t *model = vpi_get_model(vpi_context());

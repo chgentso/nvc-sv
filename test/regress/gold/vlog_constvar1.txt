@@ -1,0 +1,12 @@
+vlog_constvar1.c0 x=1 k=77
+vlog_constvar1.c1 x=2 k=77
+v1=10 v2=20 v3=30 v4=40 v5=50 v6=60 v7=70 v8=81 v9=90 v10=100
+sub.v2=20
+vlog_constvar1.c0 x=1 k=77
+vlog_constvar1.c1 x=2 k=77
+v1=11 v2=20 v3=31 v4=41 v5=51 v6=61 v7=71 v8=81 v9=91 v10=100
+sub.v2=21
+vlog_constvar1.c0 x=1 k=77
+vlog_constvar1.c1 x=2 k=77
+v1=11 v2=20 v3=31 v4=41 v5=51 v6=61 v7=71 v8=81 v9=91 v10=100
+sub.v2=21

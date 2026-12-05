@@ -38,6 +38,10 @@ void vlog_note_iface_body(vlog_node_t body);
 void vlog_find_multi_driver_nets_body(mir_context_t *mc, vlog_node_t body);
 void vlog_lower_set_design(mir_context_t *mc, tree_t top);
 
+// A variable read as its constant initial value as nothing writes it:
+// a tool may not write it either
+bool vlog_lower_is_const_var(vlog_node_t decl);
+
 typedef struct _vlog_inst_lower vlog_inst_lower_t;
 
 vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,

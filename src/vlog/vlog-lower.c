@@ -230,6 +230,7 @@ typedef struct {
    bool           ingress_2s;   // Signals read as two-state (--2state=islands)
    bool           read_2s;      // Unknown bits read from signals are 0
    hset_t        *rtl_only;     // Variables that start at 0 (--2state=islands)
+   bool           fold_const_vars;   // Reading a value (vlog_is_const_var)
 } vlog_gen_t;
 
 static uint32_t vlog_svsim_const_off(vlog_gen_t *g, const island_sig_t *s)
@@ -626,6 +627,11 @@ static hset_t *sv_watched_nets = NULL;   // A time-zero event can be seen
 static tree_t sv_href_top = NULL;       // Design for vlog_net_is_watched
 static mir_context_t *sv_driver_mc = NULL;
 static void vlog_reset_driver_sets(void);
+static hset_t *sv_const_vars = NULL;       // Never written after their
+static mir_context_t *sv_const_mc = NULL;  // constant initial value
+static nvc_lock_t sv_const_lock = 0;
+static bool vlog_is_const_var(vlog_gen_t *g, vlog_node_t decl);
+static vlog_select_t vlog_lower_const_var(vlog_gen_t *g, vlog_node_t decl);
 static hash_t *sv_fork_caps = NULL;     // Forked statement to captured decls
 static hash_t *sv_fork_up = NULL;       // Forked statement to enclosing fork
 static nvc_lock_t sv_fork_lock = 0;
@@ -2137,6 +2143,10 @@ static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
             // Fall-through
          case V_ENUM_NAME:
             return vlog_lower_param_value(g, decl);
+         case V_VAR_DECL:
+            if (g->fold_const_vars && vlog_is_const_var(g, decl))
+               return vlog_lower_const_var(g, decl);
+            break;
          default:
             break;
          }
@@ -11319,7 +11329,12 @@ static mir_value_t vlog_lower_rvalue_select_bits(vlog_gen_t *g, vlog_node_t v)
       }
    }
 
+   // Only a value read here may be a variable folded to its constant
+   // initial value: event controls and waits need the signal
+   const bool save_fold = g->fold_const_vars;
+   g->fold_const_vars = true;
    vlog_select_t select = vlog_lower_select(g, v);
+   g->fold_const_vars = save_fold;
 
    if (select.island_sig_plus1 == 0 && vlog_is_vhdl_signal(g, select.obj))
       return vlog_lower_partial_select(g, &select);
@@ -36688,6 +36703,14 @@ void vlog_lower_forget_context(void)
       SCOPED_LOCK(sv_driver_lock);
       vlog_reset_driver_sets();
    }
+   {
+      SCOPED_LOCK(sv_const_lock);
+      if (sv_const_vars != NULL) {
+         hset_free(sv_const_vars);
+         sv_const_vars = NULL;
+      }
+      sv_const_mc = NULL;
+   }
    vlog_island_lower_forget();
 }
 
@@ -42230,18 +42253,315 @@ static void vlog_find_href_watched_nets(void)
    hset_free(seen);
 }
 
+////////////////////////////////////////////////////////////////////////////
+// Variables that keep their initial value
+//
+// A module variable with a constant initial value that nothing writes is
+// read as that constant, so what depends on it folds when the processes
+// are lowered (the configuration of a table lookup or the polarity of a
+// flop copied from a parameter into a variable).  Its storage is kept:
+// tools and waveforms read the same value from it.  Writers are searched
+// in every body of the design (a generate block writes the variables of
+// its module by simple name, and the bodies of differently specialised
+// instances share declarations that do not depend on a parameter), and
+// the visibility plan supplies the writers from outside a body: a
+// hierarchical assignment, force, procedural assign, $deposit, $readmem,
+// a uvm_hdl_* path or an --access specification that makes it writable.
+// Without a plan (--access=full, VPI and Tcl) a tool may write any
+// variable at run time and nothing is folded.  A write by a tool that the
+// plan allows (a path built at run time) is refused for such a variable
+// (vlog_lower_is_const_var).
+
+typedef struct {
+   hset_t *cands;
+   hset_t *written;
+} const_scan_t;
+
+static void vlog_const_mark_cb(vlog_node_t v, void *ctx)
+{
+   hset_t *written = ctx;
+   if ((vlog_kind(v) == V_REF || vlog_kind(v) == V_HIER_REF)
+       && vlog_has_ref(v))
+      hset_insert(written, vlog_unwrap_port_decl(vlog_ref(v)));
+}
+
+static bool vlog_const_read_only_sys(ident_t name)
+{
+   // System tasks and functions that only read their arguments
+   static const char *ro[] = {
+      "$display", "$displayb", "$displayh", "$displayo", "$write",
+      "$writeb", "$writeh", "$writeo", "$strobe", "$strobeb", "$strobeh",
+      "$strobeo", "$monitor", "$monitorb", "$monitorh", "$monitoro",
+      "$fdisplay", "$fdisplayb", "$fdisplayh", "$fdisplayo", "$fwrite",
+      "$fwriteb", "$fwriteh", "$fwriteo", "$fstrobe", "$fstrobeb",
+      "$fstrobeh", "$fstrobeo", "$fmonitor", "$fmonitorb", "$fmonitorh",
+      "$fmonitoro", "$info", "$warning", "$error", "$fatal", "$sformatf",
+      "$signed", "$unsigned", "$bits", "$size", "$isunknown", "$countones",
+      "$onehot", "$onehot0", "$clog2", "$finish", "$stop", "$time",
+      "$stime", "$realtime",
+   };
+
+   const char *str = istr(name);
+   for (size_t i = 0; i < ARRAY_LEN(ro); i++) {
+      if (strcmp(str, ro[i]) == 0)
+         return true;
+   }
+
+   return false;
+}
+
+static void vlog_const_scan_call(vlog_node_t v, hset_t *written)
+{
+   // An argument passed to an output, inout or ref port is written
+
+   vlog_node_t subr = vlog_has_ref(v) ? vlog_ref(v) : NULL;
+   if (subr != NULL && vlog_kind(subr) != V_FUNC_DECL
+       && vlog_kind(subr) != V_TASK_DECL)
+      subr = NULL;
+
+   const int nparams = vlog_params(v);
+   const int nports = subr != NULL ? vlog_ports(subr) : 0;
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(v, i), port = NULL;
+      if (vlog_kind(p) == V_NAMED_ARG) {
+         for (int j = 0; j < nports && port == NULL; j++) {
+            if (vlog_ident(vlog_port(subr, j)) == vlog_ident(p))
+               port = vlog_port(subr, j);
+         }
+      }
+      else if (i < nports)
+         port = vlog_port(subr, i);
+
+      if (port == NULL || vlog_kind(port) != V_TF_PORT_DECL
+          || (vlog_subkind(port) != V_PORT_INPUT && !vlog_is_const_ref(port)))
+         vlog_visit(p, vlog_const_mark_cb, written);
+   }
+}
+
+static void vlog_const_scan_cb(vlog_node_t v, void *ctx)
+{
+   const_scan_t *cs = ctx;
+
+   switch (vlog_kind(v)) {
+   case V_NBASSIGN:
+   case V_ASSIGN:
+   case V_BASSIGN:
+   case V_GATE_INST:
+   case V_PREFIX:
+   case V_POSTFIX:
+   case V_DEASSIGN:
+   case V_FORCE:
+   case V_RELEASE:
+   case V_OP_ASSIGN:
+   case V_DEFPARAM:
+      if (vlog_has_target(v))
+         vlog_visit(vlog_target(v), vlog_const_mark_cb, cs->written);
+      break;
+   case V_MOD_INST:
+   case V_PORT_CONN:
+   case V_PORT_MAP:
+   case V_TCHECK:
+   case V_STD_RANDOMIZE:
+      // Conservatively everything named by a port connection is written
+      vlog_visit(v, vlog_const_mark_cb, cs->written);
+      break;
+   case V_SYS_TCALL:
+   case V_SYS_FCALL:
+      if (!vlog_const_read_only_sys(vlog_ident(v))) {
+         const int nparams = vlog_params(v);
+         for (int i = 0; i < nparams; i++)
+            vlog_visit(vlog_param(v, i), vlog_const_mark_cb, cs->written);
+      }
+      break;
+   case V_USER_TCALL:
+   case V_USER_FCALL:
+      vlog_const_scan_call(v, cs->written);
+      break;
+   case V_METHOD_CALL:
+      vlog_visit(v, vlog_const_mark_cb, cs->written);
+      break;
+   default:
+      break;
+   }
+}
+
+static bool vlog_const_candidate(vlog_node_t body, vlog_node_t d)
+{
+   if (vlog_kind(d) != V_VAR_DECL || !vlog_has_value(d)
+       || !vlog_is_const(vlog_value(d)) || vlog_ranges(d) > 0
+       || (vlog_flags(d) & (VLOG_F_SIGNAL_STATIC | VLOG_F_USERNET
+                            | VLOG_F_VHDL | VLOG_F_VHDL_PATH))
+       || vlog_nettype_of(d) != NULL || vlog_is_real(d)
+       || vlog_is_dynamic_type(vlog_type(d)))
+      return false;
+
+   vlog_node_t type = vlog_get_type(vlog_type(d));
+   if (type == NULL || vlog_kind(type) != V_DATA_TYPE)
+      return false;
+
+   switch (vlog_subkind(type)) {
+   case DT_LOGIC:
+   case DT_IMPLICIT:
+   case DT_BIT:
+   case DT_INTEGER:
+   case DT_INT:
+   case DT_BYTE:
+   case DT_SHORTINT:
+   case DT_LONGINT:
+      break;
+   default:
+      return false;
+   }
+
+   const int nports = vlog_ports(body);
+   for (int i = 0; i < nports; i++) {
+      vlog_node_t pr = vlog_port(body, i);
+      if (vlog_kind(pr) == V_REF && vlog_has_ref(pr)
+          && vlog_unwrap_port_decl(vlog_ref(pr)) == d)
+         return false;
+   }
+
+   return true;
+}
+
+static void vlog_const_vars_walk(tree_t b, svsim_plan_t *plan, hset_t *seen,
+                                 const_scan_t *cs)
+{
+   tree_t hier = tree_decl(b, 0);
+   if (tree_kind(hier) == T_HIER && tree_subkind(hier) == T_VERILOG
+       && tree_has_ref(hier) && tree_kind(tree_ref(hier)) == T_VERILOG) {
+      vlog_node_t body = tree_vlog(tree_ref(hier));
+      const bool first = !hset_contains(seen, body);
+      if (first) {
+         hset_insert(seen, body);
+         vlog_visit(body, vlog_const_scan_cb, cs);
+      }
+
+      if (vlog_kind(body) == V_INST_BODY
+          && !(vlog_flags(body) & VLOG_F_INTERFACE)) {
+         const int ndecls = vlog_decls(body);
+         for (int i = 0; i < ndecls; i++) {
+            vlog_node_t d = vlog_decl(body, i);
+            if (!vlog_const_candidate(body, d))
+               continue;
+            else if (svsim_plan_level(plan, b, d, NULL) == ACCESS_RW)
+               hset_insert(cs->written, d);   // Written from outside
+            else if (first)
+               hset_insert(cs->cands, d);
+         }
+      }
+   }
+
+   const int nstmts = tree_stmts(b);
+   for (int i = 0; i < nstmts; i++) {
+      tree_t s = tree_stmt(b, i);
+      if (tree_kind(s) == T_BLOCK && tree_decls(s) > 0)
+         vlog_const_vars_walk(s, plan, seen, cs);
+   }
+}
+
+static void vlog_find_const_vars(mir_context_t *mc, tree_t top)
+{
+   // Called with sv_const_lock held
+
+   if (sv_const_vars != NULL) {
+      hset_free(sv_const_vars);
+      sv_const_vars = NULL;
+   }
+   sv_const_mc = NULL;
+
+   svsim_plan_t *plan = svsim_plan_current();
+   if (plan == NULL || opt_get_int(OPT_DEBUG_STMTS)
+       || getenv("NVC_NO_CONST_VARS") != NULL)
+      return;
+
+   const_scan_t cs = {
+      .cands   = hset_new(256),
+      .written = hset_new(1024),
+   };
+   hset_t *seen = hset_new(256);
+
+   const int ntops = tree_stmts(top);
+   for (int i = 0; i < ntops; i++) {
+      tree_t s = tree_stmt(top, i);
+      if (tree_kind(s) == T_BLOCK && tree_decls(s) > 0)
+         vlog_const_vars_walk(s, plan, seen, &cs);
+   }
+
+   hset_t *result = NULL;
+   hash_iter_t it = HASH_BEGIN;
+   const void *d;
+   while (hset_iter(cs.cands, &it, &d)) {
+      if (hset_contains(cs.written, d))
+         continue;
+      if (result == NULL)
+         result = hset_new(256);
+      hset_insert(result, (void *)d);
+   }
+
+   hset_free(seen);
+   hset_free(cs.cands);
+   hset_free(cs.written);
+
+   sv_const_vars = result;
+   sv_const_mc = mc;
+}
+
+static bool vlog_is_const_var(vlog_gen_t *g, vlog_node_t decl)
+{
+   if (vlog_kind(decl) != V_VAR_DECL)
+      return false;
+
+   SCOPED_LOCK(sv_const_lock);
+   return sv_const_vars != NULL && g->mir == sv_const_mc
+      && hset_contains(sv_const_vars, decl);
+}
+
+bool vlog_lower_is_const_var(vlog_node_t decl)
+{
+   SCOPED_LOCK(sv_const_lock);
+   return sv_const_vars != NULL && hset_contains(sv_const_vars, decl);
+}
+
+static vlog_select_t vlog_lower_const_var(vlog_gen_t *g, vlog_node_t decl)
+{
+   // The value of a variable that is never written, see above
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t zero = mir_const(g->mu, t_offset, 0);
+
+   const type_info_t *ti = vlog_type_info(g, vlog_type(decl));
+   mir_value_t value = vlog_lower_var_init_value(g, decl, ti);
+
+   vlog_select_t result = {
+      .obj        = value,
+      .type       = ti->type,
+      .dst_offset = zero,
+      .count      = mir_const(g->mu, t_offset, ti->size),
+      .src_offset = zero,
+      .size       = ti->size,
+      .two_state  = mir_get_class(g->mu, ti->type) == MIR_TYPE_VEC2,
+   };
+   return result;
+}
+
 void vlog_lower_set_design(mir_context_t *mc, tree_t top)
 {
    // The design whose instances are lowered in MC from now on
 
-   SCOPED_LOCK(sv_driver_lock);
+   {
+      SCOPED_LOCK(sv_driver_lock);
 
-   if (sv_driver_mc != mc) {
-      vlog_reset_driver_sets();
-      sv_driver_mc = mc;
+      if (sv_driver_mc != mc) {
+         vlog_reset_driver_sets();
+         sv_driver_mc = mc;
+      }
+
+      sv_href_top = top;
    }
 
-   sv_href_top = top;
+   SCOPED_LOCK(sv_const_lock);
+   vlog_find_const_vars(mc, top);
 }
 
 static bool vlog_net_is_watched(vlog_node_t decl)
