@@ -106,6 +106,8 @@ typedef struct {
    bool              delayed;      // Continuous assignment with a delay:
                                    // the runtime updates its net later
                                    // (x_svsim_delay)
+   bool              cycle;        // On a cycle that is free of cycles at
+                                   // bit level (island_proc_t bit_acyclic)
    u32_list_t        succ;         // Combinational successors (bit level)
    u32_list_t        restore;      // SVSIM_CF_FAST: nets its 2-state
                                    // variant puts back before a deopt
@@ -2117,6 +2119,51 @@ static bool topo_sort(svsim_model_t *m, u32_list_t *topo)
    return true;
 }
 
+// When topo_sort finds cycles and the island analysis found each of them
+// free of cycles at bit level, the edges inside them are dropped and the
+// order is made again: the runtime evaluates a cone again when a cone
+// after it changes a net it reads (svsim_settle_l0), until the values
+// reach their one fixed point
+static bool accept_bit_cycles(svsim_model_t *m, u32_list_t *topo)
+{
+   const vlog_island_t *isl = m->isl;
+   const uint32_t ncones = m->cones.count;
+
+   // The island cycle of a cone, + 1, or 0
+   int *scc LOCAL = xcalloc_array(MAX(1u, ncones), sizeof(int));
+   for (uint32_t u = 0; u < ncones; u++) {
+      const scone_t *c = &(m->cones.items[u]);
+      if (c->dead || c->kind == SVSIM_CONE_FF || c->members.count != 1)
+         continue;
+      const island_proc_t *ip = &(isl->procs[c->members.items[0]]);
+      if (ip->bit_acyclic)
+         scc[u] = ip->scc_id + 1;
+   }
+
+   for (uint32_t u = 0; u < ncones; u++) {
+      scone_t *c = &(m->cones.items[u]);
+      if (scc[u] == 0)
+         continue;
+      uint32_t keep = 0;
+      for (uint32_t j = 0; j < c->succ.count; j++) {
+         const uint32_t v = c->succ.items[j];
+         if (scc[v] == scc[u])
+            c->cycle = m->cones.items[v].cycle = true;
+         else
+            c->succ.items[keep++] = v;
+      }
+      ATRIM(c->succ, keep);
+   }
+
+   ATRIM(*topo, 0);
+   const uint32_t ncycle = m->n_cycle_cones;
+   if (!topo_sort(m, topo))
+      return false;
+
+   m->n_cycle_cones = ncycle;
+   return true;
+}
+
 ////////////////////////////////////////////////////////////////////////////
 // Merging single-reader chains
 
@@ -2136,7 +2183,7 @@ static bool mergeable(const scone_t *c)
    // Only cones that run at time zero and have no state of their own
    return c->kind != SVSIM_CONE_FF && (c->flags & SVSIM_CF_RESET_RUN)
       && !(c->flags & (SVSIM_CF_ARM_WAIT | SVSIM_CF_SELF_READ))
-      && !c->unique && !c->delayed;
+      && !c->unique && !c->delayed && !c->cycle;
 }
 
 // The single cone reading every net u writes, if all are hidden
@@ -3293,7 +3340,7 @@ static svsim_model_t *svsim_model_build(vlog_node_t body, ident_t qual,
    build_graph(m);
 
    u32_list_t topo = AINIT;
-   if (!topo_sort(m, &topo)) {
+   if (!topo_sort(m, &topo) && !accept_bit_cycles(m, &topo)) {
       ACLEAR(topo);
       *why = SVSIM_FB_COMB_CYCLE;
       return m;

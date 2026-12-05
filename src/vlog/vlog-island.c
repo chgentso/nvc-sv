@@ -5533,6 +5533,387 @@ static bool sv_assign_lvalue_idx_overlaps(const analyze_ctx_t *ctx,
    }
 }
 
+////////////////////////////////////////////////////////////////////////////
+// Bit-level dependencies of continuous assignments on a cycle
+//
+// For each bit of the value of an expression (bit 0 is the least
+// significant) the bits of signals it may depend on, as keys sig << 32 |
+// bit, where bit 0 is the least significant bit of the signal (vector
+// signals only).  An over-approximation: an operation whose result bits
+// depend on many operand bits makes them depend on all bits of all
+// signals the operands read.
+
+#define BITDEP_MAX_WIDTH 256
+
+typedef A(uint64_t) bitdep_t;
+
+typedef struct {
+   const analyze_ctx_t *ctx;
+   bool                 ok;
+} bitdep_ctx_t;
+
+static void bitdep_add(bitdep_t *d, uint64_t key)
+{
+   for (unsigned i = 0; i < d->count; i++) {
+      if (d->items[i] == key)
+         return;
+   }
+   APUSH(*d, key);
+}
+
+static void bitdep_merge(bitdep_t *d, const bitdep_t *from)
+{
+   for (unsigned i = 0; i < from->count; i++)
+      bitdep_add(d, from->items[i]);
+}
+
+static void bitdep_free(bitdep_t *deps, unsigned width)
+{
+   for (unsigned i = 0; i < width; i++)
+      ACLEAR(deps[i]);
+   free(deps);
+}
+
+static void bitdep_all_cb(vlog_node_t v, void *arg)
+{
+   // Every bit of every vector signal V names
+   void **args = arg;
+   bitdep_ctx_t *bc = args[0];
+   bitdep_t *d = args[1];
+   if (vlog_kind(v) == V_HIER_REF) {
+      bc->ok = false;
+      return;
+   }
+   if (vlog_kind(v) != V_REF || !vlog_has_ref(v))
+      return;
+   const int idx = find_sig_idx(bc->ctx, vlog_ref(v));
+   if (idx < 0)
+      return;
+   const sig_meta_t *s = &(bc->ctx->sigs[idx]);
+   if (s->nelems != 1 || s->width > BITDEP_MAX_WIDTH) {
+      bc->ok = false;
+      return;
+   }
+   for (uint32_t b = 0; b < s->width; b++)
+      bitdep_add(d, ((uint64_t)idx << 32) | b);
+}
+
+static void bitdep_all(bitdep_ctx_t *bc, vlog_node_t v, bitdep_t *d)
+{
+   void *args[] = { bc, d };
+   vlog_visit(v, bitdep_all_cb, args);
+}
+
+static bitdep_t *bitdep_expr(bitdep_ctx_t *bc, vlog_node_t v, unsigned width);
+
+static void bitdep_fill_all(bitdep_ctx_t *bc, vlog_node_t v, bitdep_t *deps,
+                            unsigned width)
+{
+   bitdep_t all = AINIT;
+   bitdep_all(bc, v, &all);
+   for (unsigned i = 0; i < width; i++)
+      bitdep_merge(&(deps[i]), &all);
+   ACLEAR(all);
+}
+
+static bitdep_t *bitdep_expr(bitdep_ctx_t *bc, vlog_node_t v, unsigned width)
+{
+   bitdep_t *deps = xcalloc_array(MAX(width, 1), sizeof(bitdep_t));
+   if (!bc->ok)
+      return deps;
+
+   switch (vlog_kind(v)) {
+   case V_NUMBER:
+      return deps;
+
+   case V_REF:
+   case V_BIT_SELECT:
+   case V_PART_SELECT:
+      {
+         if (vlog_kind(v) == V_REF && vlog_has_ref(v)) {
+            vlog_node_t d = vlog_ref(v);
+            switch (vlog_kind(d)) {
+            case V_PARAM_DECL:
+            case V_LOCALPARAM:
+               return deps;
+            case V_VAR_DECL:
+               if (vlog_lower_is_const_var(d))
+                  return deps;
+               break;
+            default:
+               break;
+            }
+         }
+
+         uint32_t sig;
+         uint64_t lo, hi;
+         bool exact = false;
+         if (!sv_expr_bit_range(bc->ctx, v, &sig, &lo, &hi, NULL, &exact)
+             || !exact) {
+            bitdep_fill_all(bc, v, deps, width);
+            return deps;
+         }
+
+         const sig_meta_t *s = &(bc->ctx->sigs[sig]);
+         if (s->nelems != 1 || s->width > BITDEP_MAX_WIDTH) {
+            bc->ok = false;
+            return deps;
+         }
+
+         // The range counts from the most significant bit
+         const unsigned rw = hi - lo + 1;
+         for (unsigned i = 0; i < width && i < rw; i++)
+            bitdep_add(&(deps[i]),
+                       ((uint64_t)sig << 32) | (s->width - 1 - (hi - i)));
+         if (width > rw && vlog_is_signed(v)) {
+            for (unsigned i = rw; i < width; i++)
+               bitdep_add(&(deps[i]),
+                          ((uint64_t)sig << 32) | (s->width - 1 - lo));
+         }
+         return deps;
+      }
+
+   case V_CONCAT:
+      {
+         if (vlog_has_value(v)) {
+            bitdep_fill_all(bc, v, deps, width);   // Replication
+            return deps;
+         }
+         unsigned pos = 0;
+         for (int i = vlog_params(v) - 1; i >= 0 && pos < width; i--) {
+            vlog_node_t p = vlog_param(v, i);
+            const unsigned pw = vlog_width(p);
+            if (pw == 0 || pw > BITDEP_MAX_WIDTH) {
+               bc->ok = false;
+               return deps;
+            }
+            bitdep_t *pd = bitdep_expr(bc, p, pw);
+            for (unsigned j = 0; j < pw && pos + j < width; j++)
+               bitdep_merge(&(deps[pos + j]), &(pd[j]));
+            bitdep_free(pd, pw);
+            pos += pw;
+         }
+         return deps;
+      }
+
+   case V_UNARY:
+      switch (vlog_subkind(v)) {
+      case V_UNARY_BITNEG:
+      case V_UNARY_IDENTITY:
+         {
+            bitdep_t *od = bitdep_expr(bc, vlog_value(v), width);
+            for (unsigned i = 0; i < width; i++)
+               bitdep_merge(&(deps[i]), &(od[i]));
+            bitdep_free(od, width);
+            return deps;
+         }
+      case V_UNARY_NOT:
+      case V_UNARY_AND:
+      case V_UNARY_OR:
+      case V_UNARY_XOR:
+      case V_UNARY_NAND:
+      case V_UNARY_NOR:
+      case V_UNARY_XNOR:
+         // One bit, then zero extension
+         bitdep_fill_all(bc, vlog_value(v), deps, MIN(width, 1));
+         return deps;
+      default:
+         bitdep_fill_all(bc, v, deps, width);
+         return deps;
+      }
+
+   case V_BINARY:
+      switch (vlog_subkind(v)) {
+      case V_BINARY_OR:
+      case V_BINARY_AND:
+      case V_BINARY_XOR:
+      case V_BINARY_XNOR:
+         {
+            bitdep_t *ld = bitdep_expr(bc, vlog_left(v), width);
+            bitdep_t *rd = bitdep_expr(bc, vlog_right(v), width);
+            for (unsigned i = 0; i < width; i++) {
+               bitdep_merge(&(deps[i]), &(ld[i]));
+               bitdep_merge(&(deps[i]), &(rd[i]));
+            }
+            bitdep_free(ld, width);
+            bitdep_free(rd, width);
+            return deps;
+         }
+      case V_BINARY_PLUS:
+      case V_BINARY_MINUS:
+         {
+            // Bit i depends on bits 0..i of both operands
+            bitdep_t *ld = bitdep_expr(bc, vlog_left(v), width);
+            bitdep_t *rd = bitdep_expr(bc, vlog_right(v), width);
+            bitdep_t acc = AINIT;
+            for (unsigned i = 0; i < width; i++) {
+               bitdep_merge(&acc, &(ld[i]));
+               bitdep_merge(&acc, &(rd[i]));
+               bitdep_merge(&(deps[i]), &acc);
+            }
+            ACLEAR(acc);
+            bitdep_free(ld, width);
+            bitdep_free(rd, width);
+            return deps;
+         }
+      case V_BINARY_LOG_EQ:
+      case V_BINARY_LOG_NEQ:
+      case V_BINARY_CASE_EQ:
+      case V_BINARY_CASE_NEQ:
+      case V_BINARY_LOG_OR:
+      case V_BINARY_LOG_AND:
+      case V_BINARY_LT:
+      case V_BINARY_GT:
+      case V_BINARY_LEQ:
+      case V_BINARY_GEQ:
+         bitdep_fill_all(bc, v, deps, MIN(width, 1));
+         return deps;
+      default:
+         bitdep_fill_all(bc, v, deps, width);
+         return deps;
+      }
+
+   case V_COND_EXPR:
+      {
+         bitdep_t cd = AINIT;
+         bitdep_all(bc, vlog_value(v), &cd);
+         bitdep_t *ld = bitdep_expr(bc, vlog_left(v), width);
+         bitdep_t *rd = bitdep_expr(bc, vlog_right(v), width);
+         for (unsigned i = 0; i < width; i++) {
+            bitdep_merge(&(deps[i]), &cd);
+            bitdep_merge(&(deps[i]), &(ld[i]));
+            bitdep_merge(&(deps[i]), &(rd[i]));
+         }
+         ACLEAR(cd);
+         bitdep_free(ld, width);
+         bitdep_free(rd, width);
+         return deps;
+      }
+
+   default:
+      bitdep_fill_all(bc, v, deps, width);
+      return deps;
+   }
+}
+
+// Whether the continuous assignments NODES (indices of comb_idx) of a
+// combinational cycle are free of cycles at bit level
+static bool cycle_bit_acyclic(const analyze_ctx_t *ctx,
+                              const vlog_island_t *isl,
+                              const uint32_t *comb_idx,
+                              const uint32_t *p_indices,
+                              const uint32_t *nodes, uint32_t count)
+{
+   bitdep_ctx_t bc = { .ctx = ctx, .ok = true };
+
+   // Bits written by the cycle: graph node index + 1
+   hash_t *node_of = hash_new(64);
+   A(uint64_t) keys = AINIT;
+   typedef struct { uint32_t from, to; } edge_t;
+   A(edge_t) edges = AINIT;
+   A(uint64_t) srcs = AINIT;   // Pending (src key, dst node)
+
+   for (uint32_t k = 0; k < count && bc.ok; k++) {
+      const island_proc_t *ip = &(isl->procs[comb_idx[nodes[k]]]);
+      if (ip->kind != IPROC_ASSIGN || ip->delayed || ip->from_gen
+          || vlog_kind(ip->stmt) != V_ASSIGN) {
+         bc.ok = false;
+         break;
+      }
+
+      const proc_meta_t *pm = &(ctx->procs[p_indices[comb_idx[nodes[k]]]]);
+      vlog_node_t tgt = vlog_target(pm->stmt);
+      uint32_t sig;
+      uint64_t lo, hi;
+      bool exact = false;
+      if (vlog_kind(tgt) == V_CONCAT
+          || !sv_expr_bit_range(ctx, tgt, &sig, &lo, &hi, NULL, &exact)
+          || !exact) {
+         bc.ok = false;
+         break;
+      }
+
+      const sig_meta_t *s = &(ctx->sigs[sig]);
+      const unsigned w = hi - lo + 1;
+      if (s->nelems != 1 || s->width > BITDEP_MAX_WIDTH) {
+         bc.ok = false;
+         break;
+      }
+
+      bitdep_t *deps = bitdep_expr(&bc, vlog_value(pm->stmt), w);
+      for (unsigned i = 0; i < w && bc.ok; i++) {
+         const uint64_t dst = ((uint64_t)sig << 32) | (s->width - 1 - (hi - i));
+         if (hash_get(node_of, (void *)(uintptr_t)(dst + 1)) == NULL) {
+            APUSH(keys, dst);
+            hash_put(node_of, (void *)(uintptr_t)(dst + 1),
+                     (void *)(uintptr_t)keys.count);
+         }
+         const uint32_t dn =
+            (uintptr_t)hash_get(node_of, (void *)(uintptr_t)(dst + 1)) - 1;
+         for (unsigned j = 0; j < deps[i].count; j++) {
+            APUSH(srcs, deps[i].items[j]);
+            APUSH(srcs, dn);
+         }
+      }
+      bitdep_free(deps, w);
+   }
+
+   // Edges between bits the cycle writes (other bits are its inputs)
+   for (unsigned i = 0; bc.ok && i < srcs.count; i += 2) {
+      void *n = hash_get(node_of, (void *)(uintptr_t)(srcs.items[i] + 1));
+      if (n != NULL) {
+         edge_t e = { (uintptr_t)n - 1, srcs.items[i + 1] };
+         APUSH(edges, e);
+      }
+   }
+
+   // Kahn's algorithm over the bits
+   bool acyclic = false;
+   if (bc.ok) {
+      const unsigned nn = keys.count;
+      unsigned *indeg = xcalloc_array(MAX(nn, 1), sizeof(unsigned));
+      unsigned *first = xcalloc_array(nn + 1, sizeof(unsigned));
+      unsigned *succ = xmalloc_array(MAX(edges.count, 1), sizeof(unsigned));
+      for (unsigned i = 0; i < edges.count; i++) {
+         indeg[edges.items[i].to]++;
+         first[edges.items[i].from + 1]++;
+      }
+      for (unsigned i = 0; i < nn; i++)
+         first[i + 1] += first[i];
+      unsigned *fill = xmalloc_array(MAX(nn, 1), sizeof(unsigned));
+      memcpy(fill, first, MAX(nn, 1) * sizeof(unsigned));
+      for (unsigned i = 0; i < edges.count; i++)
+         succ[fill[edges.items[i].from]++] = edges.items[i].to;
+
+      unsigned *queue = xmalloc_array(MAX(nn, 1), sizeof(unsigned));
+      unsigned qh = 0, qt = 0;
+      for (unsigned i = 0; i < nn; i++) {
+         if (indeg[i] == 0)
+            queue[qt++] = i;
+      }
+      while (qh < qt) {
+         const unsigned u = queue[qh++];
+         for (unsigned j = first[u]; j < first[u + 1]; j++) {
+            if (--indeg[succ[j]] == 0)
+               queue[qt++] = succ[j];
+         }
+      }
+      acyclic = qt == nn;
+
+      free(queue);
+      free(fill);
+      free(succ);
+      free(first);
+      free(indeg);
+   }
+
+   hash_free(node_of);
+   ACLEAR(keys);
+   ACLEAR(edges);
+   ACLEAR(srcs);
+   return acyclic;
+}
+
 static void run_comb_tarjan_topo(const analyze_ctx_t *ctx, vlog_island_t *isl,
                                  const uint32_t *l_sigs,
                                  const uint32_t *p_indices)
@@ -5744,6 +6125,21 @@ static void run_comb_tarjan_topo(const analyze_ctx_t *ctx, vlog_island_t *isl,
       }
    }
    isl->comb_levels = (uint32_t)(max_level + 1);
+
+   if (ctx->flat) {
+      for (uint32_t i = 0; i < nsccs; i++) {
+         const scc_group_t *g = &(sccs[i]);
+         if (!g->is_cycle || g->count > NVC_ISLAND_MAX_BIT_SCC
+             || !cycle_bit_acyclic(ctx, isl, comb_idx.items, p_indices,
+                                   g->nodes, g->count))
+            continue;
+         for (uint32_t k = 0; k < g->count; k++) {
+            island_proc_t *ip = &(isl->procs[comb_idx.items[g->nodes[k]]]);
+            ip->bit_acyclic = true;
+            ip->self_loop = false;
+         }
+      }
+   }
 
    for (uint32_t i = 0; i < nsccs; i++)
       free(sccs[i].nodes);

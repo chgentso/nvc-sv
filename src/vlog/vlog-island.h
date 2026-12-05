@@ -26,6 +26,7 @@
 
 #define NVC_ISLAND_MAX_NODES 8000
 #define NVC_ISLAND_MAX_SCC 8
+#define NVC_ISLAND_MAX_BIT_SCC 64     // Processes of a bit-level acyclic cycle
 #define NVC_ISLAND_MAX_SCC_SNAP_ELEMS 32
 #define ISLAND_GUARD_MAX_WORDS 8      // Per signal of a run guard
 #define ISLAND_GUARD_MAX_BYTES 1024   // Copies of one run guard
@@ -241,6 +242,12 @@ typedef struct {
    // gives the value and the delay to the runtime (x_svsim_delay), which
    // updates the net when the delay has passed
    bool               delayed;
+   // Only from vlog_island_analyze_flat, of the continuous assignments of
+   // a combinational cycle: the cycle is one of whole processes only, as
+   // no bit of a signal it writes depends on itself (a carry chain written
+   // as vectors).  Evaluating the processes again while a value they read
+   // changes reaches the one fixed point in a bounded number of passes.
+   bool               bit_acyclic;
 } island_proc_t;
 
 // State word of an island_proc_t run guard
