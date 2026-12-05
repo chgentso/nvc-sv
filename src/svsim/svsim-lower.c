@@ -3143,12 +3143,15 @@ static void print_summary(const svsim_model_t *m, const svsim_desc_t *d)
              d->hdr->nccone_helpers);
    printf(" merged=%u) nets=%u (pub=%u port=%u clock=%u mem=%u bitorder=%u) "
           "edges=%u levels=%u regions=%u max_region=%u chunks=%u "
-          "shadow=%u block=%u conn(alias=%u expr=%u link=%u)",
+          "shadow=%u block=%u conn(alias=%u expr=%u",
           m->n_merged,
           d->hdr->nnets, npub, nport, nclock, nmem, nbit, d->hdr->nedges,
           m->n_levels, m->n_regions, m->max_region, d->hdr->nchunks,
           d->hdr->shadow_words, d->hdr->block_words, m->n_conn_alias,
-          m->n_conn_expr, m->n_conn_link);
+          m->n_conn_expr);
+   if (m->n_conn_link > 0)
+      printf(" link=%u", m->n_conn_link);
+   printf(")");
 
    bool first = true;
    for (int r = 1; r < IPROC_EJ_MAX; r++) {
