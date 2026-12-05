@@ -5163,6 +5163,15 @@ static void svsim_link_const(jit_func_t *func, jit_anchor_t *caller,
                                         (uint64_t)args[5].integer);
 }
 
+static void svsim_nba_delay(jit_func_t *func, jit_anchor_t *caller,
+                            jit_scalar_t *args, tlab_t *tlab)
+{
+   x_svsim_nba_delay(args[0].pointer, (uint32_t)args[1].integer,
+                     args[2].integer, args[3].integer, args[4].pointer,
+                     args[5].integer);
+   args[0].integer = 0;
+}
+
 static void svsim_inst_new(jit_func_t *func, jit_anchor_t *caller,
                            jit_scalar_t *args, tlab_t *tlab)
 {
@@ -7416,7 +7425,8 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       svsim_module_i = NULL, svsim_instance_i = NULL, svsim_finish_i = NULL,
       svsim_mark_i = NULL, svsim_inst_new_i = NULL, svsim_bind_i = NULL,
       svsim_chunk_i = NULL, svsim_touch_i = NULL, svsim_glitch_i = NULL,
-      svsim_delay_i = NULL, svsim_link_i = NULL, svsim_link_const_i = NULL;
+      svsim_delay_i = NULL, svsim_link_i = NULL, svsim_link_const_i = NULL,
+      svsim_nba_delay_i = NULL;
 
    INIT_ONCE({
          dispatch_func_i    = ident_new("__nvc_protected_dispatch_func");
@@ -7474,6 +7484,7 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
          svsim_touch_i      = ident_new("__svsim_touch");
          svsim_glitch_i     = ident_new("__svsim_glitch");
          svsim_delay_i      = ident_new("__svsim_delay");
+         svsim_nba_delay_i  = ident_new("__svsim_nba_delay");
          svsim_link_i       = ident_new("__svsim_link");
          svsim_link_const_i = ident_new("__svsim_link_const");
 
@@ -7542,6 +7553,8 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       return svsim_glitch;
    else if (name == svsim_delay_i)
       return svsim_delay;
+   else if (name == svsim_nba_delay_i)
+      return svsim_nba_delay;
    else if (name == svsim_link_i)
       return svsim_link;
    else if (name == svsim_link_const_i)

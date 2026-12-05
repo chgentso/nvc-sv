@@ -222,6 +222,15 @@ void svsim_desc_set_async_edge(svsim_desc_builder_t *b, uint32_t cone,
    b->cones.items[cone].async_edge = edge;
 }
 
+void svsim_desc_set_cone_ndly(svsim_desc_builder_t *b, uint32_t cone,
+                              uint32_t ndly)
+{
+   assert(cone < b->cones.count);
+   assert(b->cones.items[cone].kind == SVSIM_CONE_FF);
+   assert(ndly <= b->cones.items[cone].nwrites);
+   b->cones.items[cone].ndly = ndly;
+}
+
 void svsim_desc_set_cone_report_proc(svsim_desc_builder_t *b, uint32_t cone,
                                      uint32_t proc_id)
 {
@@ -556,6 +565,16 @@ bool svsim_desc_parse(const void *blob, size_t size, svsim_desc_t *out,
           && (c->kind != SVSIM_CONE_FF || c->nwrites != 0
               || !(c->flags & SVSIM_CF_REPORT)))
          DESC_FAIL("bad report cone");
+
+      if (c->ndly != 0) {
+         if (c->kind != SVSIM_CONE_FF || c->ndly > c->nwrites)
+            DESC_FAIL("bad delayed writes of a cone");
+         for (uint32_t j = c->nwrites - c->ndly; j < c->nwrites; j++) {
+            const svsim_net_desc_t *n = &(out->nets[out->list[c->writes + j]]);
+            if (n->nelems != 1 || (n->flags & SVSIM_NET_FFW))
+               DESC_FAIL("bad delayed write of a cone");
+         }
+      }
 
       if (c->sens != SVSIM_NONE) {
          if (c->kind != SVSIM_CONE_COMB || c->sens >= h->nlist)

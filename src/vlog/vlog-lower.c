@@ -5611,6 +5611,41 @@ static mir_type_t vlog_svsim_net_offs(vlog_gen_t *g, uint32_t sig,
       : mir_vec4_type(mu, s->width, false);
 }
 
+// A non-blocking assignment with a constant intra-assignment delay of an
+// svsim flip-flop cone: the value of the part and the delay go to the
+// runtime, which updates the net in the non-blocking region of the time
+// step the delay ends in (x_svsim_nba_delay)
+static void vlog_svsim_nba_delay(vlog_gen_t *g, const vlog_select_t *lval,
+                                 mir_value_t part, mir_value_t after)
+{
+   mir_unit_t *mu = g->mu;
+   assert(lval->island_sig_plus1 > 0);
+   assert(mir_is_null(lval->island_elem));
+
+   mir_type_t t_offset = mir_offset_type(mu);
+   mir_type_t t_time = mir_time_type(mu);
+   const unsigned width = mir_get_size(mu, mir_get_type(mu, part));
+   assert(width >= 1 && width <= 64);
+
+   // One byte per bit, b << 1 | a, the most significant first
+   mir_type_t t_array = mir_carray_type(mu, width, mir_logic_type(mu));
+   mir_value_t tmp = vlog_get_temp(g, t_array);
+   mir_build_unpack(mu, part, 0, tmp);
+
+   mir_value_t args[] = {
+      g->svsim_ctx,
+      mir_const(mu, t_offset, g->svsim->sig_net[lval->island_sig_plus1 - 1]),
+      mir_build_cast(mu, t_offset, lval->dst_offset),
+      mir_const(mu, t_offset, width),
+      mir_build_array_ref(mu, tmp, mir_const(mu, t_offset, 0)),
+      mir_build_cast(mu, t_time, after),
+   };
+   mir_value_t res = mir_build_fcall(mu, ident_new("__svsim_nba_delay"),
+                                     t_offset, MIR_NULL_STAMP, args,
+                                     ARRAY_LEN(args));
+   mir_build_consume(mu, res);
+}
+
 // After a non-blocking assignment to a register assigned more than once
 // in a sample: if its next value now differs from the state, the update
 // is an event even if a later one restores the value (vlog_svsim_chunk_t
@@ -17267,6 +17302,11 @@ static void vlog_lower_non_blocking_assignment(vlog_gen_t *g, vlog_node_t v)
       }
    }
 
+   // A non-blocking assignment of an svsim flip-flop cone with a constant
+   // intra-assignment delay (island_proc_t dly_writes): the runtime makes
+   // the update when the delay has passed (x_svsim_nba_delay)
+   const bool svsim_dly = any_island && g->svsim != NULL && vlog_has_delay(v);
+
    if (any_island) {
       for (int i = 0, offset = 0; i < nlvalues;
            offset += lvalues[i].size, i++) {
@@ -17297,7 +17337,16 @@ static void vlog_lower_non_blocking_assignment(vlog_gen_t *g, vlog_node_t v)
          mir_value_t pos = mir_build_add(g->mu, t_offset,
                                          mir_const(g->mu, t_offset, offset),
                                          lvalues[i].src_offset);
-         if (!mir_is_null(merge_bb) && lvalues[i].size > 1)
+         if (svsim_dly) {
+            assert(mir_is_null(merge_bb) || lvalues[i].size == 1);
+            mir_type_t t_src = mir_get_type(g->mu, source);
+            mir_value_t part = mir_build_extract(
+               g->mu, mir_vector_slice(g->mu, t_src,
+                                       mir_get_size(g->mu, part_type)),
+               source, pos);
+            vlog_svsim_nba_delay(g, &(lvalues[i]), part, after);
+         }
+         else if (!mir_is_null(merge_bb) && lvalues[i].size > 1)
             vlog_island_store_dynamic(g, &(lvalues[i]), source, pos,
                                       g->island_state_stride);
          else {
@@ -49657,6 +49706,17 @@ static void vlog_svsim_udp(vlog_gen_t *g, const island_proc_t *ip)
    vlog_island_store_part(g, &out, mir_build_load(mu, result), 0);
 }
 
+// Signal SIG is one a non-blocking assignment with an intra-assignment
+// delay of flip-flop process IP writes: it has no next values
+static bool proc_dly_write(const island_proc_t *ip, uint32_t sig)
+{
+   for (uint32_t i = 0; i < ip->ndly_writes; i++) {
+      if (ip->dly_writes[i] == sig)
+         return true;
+   }
+   return false;
+}
+
 static void vlog_lower_svsim_proc(vlog_gen_t *g, const island_proc_t *ip)
 {
    vlog_node_t s = ip->stmt;
@@ -50031,7 +50091,7 @@ void vlog_lower_svsim_chunk(mir_context_t *mc, vlog_node_t body, ident_t qual,
          }
          for (uint32_t j = 0; j < ip->nwrites; j++) {
             vlog_svsim_load_slot(&g, ip->writes[j], false);
-            if (ip->kind == IPROC_FF)
+            if (ip->kind == IPROC_FF && !proc_dly_write(ip, ip->writes[j]))
                vlog_svsim_load_slot(&g, ip->writes[j], true);
             vlog_svsim_load_mem(&g, ip->writes[j]);
          }
@@ -50062,8 +50122,10 @@ void vlog_lower_svsim_chunk(mir_context_t *mc, vlog_node_t body, ident_t qual,
          mir_build_cond(mu, is_commit, commit_bb, sample_bb);
 
          mir_set_cursor(mu, commit_bb, MIR_APPEND);
-         for (uint32_t j = 0; j < ip0->nwrites; j++)
-            vlog_svsim_commit_net(&g, ip0->writes[j]);
+         for (uint32_t j = 0; j < ip0->nwrites; j++) {
+            if (!proc_dly_write(ip0, ip0->writes[j]))
+               vlog_svsim_commit_net(&g, ip0->writes[j]);
+         }
          mir_build_return(mu, mir_const(mu, t_offset, 0));
 
          mir_set_cursor(mu, sample_bb, MIR_APPEND);

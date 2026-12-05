@@ -242,6 +242,14 @@ typedef struct {
    // gives the value and the delay to the runtime (x_svsim_delay), which
    // updates the net when the delay has passed
    bool               delayed;
+   // Only from vlog_island_analyze_flat, of IPROC_FF: the signals that its
+   // non-blocking assignments with a constant intra-assignment delay
+   // write (a subset of writes).  The sample gives each such update and
+   // its delay to the runtime (x_svsim_nba_delay), which makes it in the
+   // non-blocking region of the time step the delay ends in; these
+   // signals have no next values and no other writer
+   uint32_t          *dly_writes;
+   uint32_t           ndly_writes;
    // Only from vlog_island_analyze_flat, of the continuous assignments of
    // a combinational cycle: the cycle is one of whole processes only, as
    // no bit of a signal it writes depends on itself (a carry chain written

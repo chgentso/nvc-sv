@@ -132,7 +132,7 @@
 #include <stdbool.h>
 
 #define SVSIM_DESC_MAGIC   0x4d535653u   // "SVSM"
-#define SVSIM_ABI_VERSION  15
+#define SVSIM_ABI_VERSION  16
 
 #define SVSIM_NONE         UINT32_MAX     // Absent index
 
@@ -264,6 +264,11 @@ typedef struct {
    uint32_t report_proc_id; // Clocked R-cone (SVSIM_CONE_FF | SVSIM_CF_REPORT
                         // with nwrites == 0): 1-based engine process id for
                         // rt_engine_claim_proc / rt_engine_get_proc, else 0
+   uint32_t ndly;       // SVSIM_CONE_FF: the last ndly nets of its writes
+                        // are written only by its non-blocking assignments
+                        // with an intra-assignment delay
+                        // (x_svsim_nba_delay): they have no next values
+                        // and the commit leaves them alone
 } svsim_cone_desc_t;
 
 // The cone may read bits outside its event expressions (or calls a
@@ -482,6 +487,17 @@ void x_svsim_glitch(svsim_inst_ctx_t *ctx, uint32_t local);
 void x_svsim_delay(svsim_inst_ctx_t *ctx, uint32_t local, uint8_t bits,
                    int64_t after);
 
+// Called by the sample of a flip-flop cone for a non-blocking assignment
+// with an intra-assignment delay to bits of the vector net `local` (one of
+// the last ndly writes of the cone): `width` bits starting `pos` bits
+// after the most significant bit of the net get `bits` (one byte per bit,
+// b << 1 | a, the most significant first) in the non-blocking region of
+// the time step `after` later, as a delayed non-blocking assignment of
+// the kernel updates its target (transport: every update is made, in the
+// order the samples made them)
+void x_svsim_nba_delay(svsim_inst_ctx_t *ctx, uint32_t local, int64_t pos,
+                       int64_t width, const uint8_t *bits, int64_t after);
+
 // Called by the init code of an instance whose port is connected to a
 // concatenation of nets or constant selects of nets: the port is a
 // continuous assignment of the parts (SVSIM_LINK_IN, an input port) or to
@@ -568,6 +584,8 @@ uint32_t svsim_desc_add_cone(svsim_desc_builder_t *b, svsim_cone_kind_t kind,
                              uint32_t edge, uint32_t stmt);
 void svsim_desc_set_async_edge(svsim_desc_builder_t *b, uint32_t cone,
                                uint32_t edge);
+void svsim_desc_set_cone_ndly(svsim_desc_builder_t *b, uint32_t cone,
+                              uint32_t ndly);
 void svsim_desc_set_cone_name(svsim_desc_builder_t *b, uint32_t cone,
                               const char *name);
 void svsim_desc_set_cone_sens(svsim_desc_builder_t *b, uint32_t cone,

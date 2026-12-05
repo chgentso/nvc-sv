@@ -109,6 +109,9 @@ typedef struct {
    bool              delayed;      // Continuous assignment with a delay:
                                    // the runtime updates its net later
                                    // (x_svsim_delay)
+   uint32_t          ndly;         // SVSIM_CONE_FF: the last ndly writes
+                                   // are updated later by the runtime
+                                   // (x_svsim_nba_delay)
    bool              cycle;        // On a cycle that is free of cycles at
                                    // bit level (island_proc_t bit_acyclic)
    u32_list_t        succ;         // Combinational successors (bit level)
@@ -449,6 +452,8 @@ static void nba_count_cb(vlog_node_t v, void *arg)
       nc->loop = true;
       return;
    case V_NBASSIGN:
+      if (vlog_has_delay(v))
+         return;   // Updates in a later time step (x_svsim_nba_delay)
       break;
    default:
       return;
@@ -501,6 +506,8 @@ static int nba_path_count(vlog_node_t v, vlog_node_t decl)
 {
    switch (vlog_kind(v)) {
    case V_NBASSIGN:
+      if (vlog_has_delay(v))
+         return 0;   // Updates in a later time step (x_svsim_nba_delay)
       return nba_lval_count(vlog_target(v), decl);
    case V_ALWAYS:
    case V_INITIAL:
@@ -2195,13 +2202,29 @@ static void build_cones(svsim_model_t *m)
          list_add_unique(&(m->nets[ip->reads[j]].readers), id);
       }
       hset_free(ec.early);
-      for (uint32_t j = 0; j < ip->nwrites; j++) {
-         APUSH(c.writes, ip->writes[j]);
-         list_add_unique(&(m->nets[ip->writes[j]].writers), id);
-         if (c.kind == SVSIM_CONE_FF
-             && (m->nets[ip->writes[j]].flags & SVSIM_NET_GLITCH))
-            c.flags |= SVSIM_CF_NO_SKIP;
+      // The signals of non-blocking assignments with a delay come last
+      // (svsim_cone_desc_t ndly)
+      for (int pass = 0; pass < 2; pass++) {
+         for (uint32_t j = 0; j < ip->nwrites; j++) {
+            bool dly = false;
+            for (uint32_t k = 0; k < ip->ndly_writes && !dly; k++)
+               dly = ip->dly_writes[k] == ip->writes[j];
+            if (dly != (pass == 1))
+               continue;
+            APUSH(c.writes, ip->writes[j]);
+            list_add_unique(&(m->nets[ip->writes[j]].writers), id);
+            if (c.kind == SVSIM_CONE_FF
+                && (m->nets[ip->writes[j]].flags & SVSIM_NET_GLITCH))
+               c.flags |= SVSIM_CF_NO_SKIP;
+            c.ndly += dly;
+         }
       }
+
+      // The updates a sample schedules are made later and leave the next
+      // values alone, so a sample with the same inputs as the last one
+      // cannot be known to change nothing: the cone runs on every edge
+      if (c.ndly > 0)
+         c.flags |= SVSIM_CF_NO_SKIP;
 
       if (c.kind == SVSIM_CONE_COMB) {
          for (uint32_t j = 0; j < c.reads.count; j++) {
@@ -2674,7 +2697,7 @@ typedef struct {
 static void nba_scan_cb(vlog_node_t v, void *arg)
 {
    nba_scan_t *ns = arg;
-   if (vlog_kind(v) != V_NBASSIGN)
+   if (vlog_kind(v) != V_NBASSIGN || vlog_has_delay(v))
       return;
 
    vlog_node_t t = vlog_target(v);
@@ -2784,7 +2807,7 @@ static void decide_fast(svsim_model_t *m)
    const vlog_island_t *isl = m->isl;
    for (uint32_t i = 0; i < m->n_live; i++) {
       scone_t *c = &(m->cones.items[m->order[i]]);
-      if (c->report_proc_id != 0 || c->delayed)
+      if (c->report_proc_id != 0 || c->delayed || c->ndly > 0)
          continue;
 
       bool four_state = false;
@@ -3083,7 +3106,7 @@ static void *build_desc(svsim_model_t *m, size_t *size)
    for (uint32_t i = 0; i < m->n_live; i++) {
       const scone_t *c = &(m->cones.items[m->order[i]]);
       if (c->kind == SVSIM_CONE_FF) {
-         for (uint32_t j = 0; j < c->writes.count; j++)
+         for (uint32_t j = 0; j + c->ndly < c->writes.count; j++)
             m->nets[c->writes.items[j]].flags |= SVSIM_NET_FFW;
       }
    }
@@ -3154,6 +3177,9 @@ static void *build_desc(svsim_model_t *m, size_t *size)
 
       if (c->async_edge != SVSIM_NONE)
          svsim_desc_set_async_edge(b, id, edge_desc[c->async_edge]);
+
+      if (c->ndly > 0)
+         svsim_desc_set_cone_ndly(b, id, c->ndly);
 
       if (c->report_proc_id != 0)
          svsim_desc_set_cone_report_proc(b, id, c->report_proc_id);

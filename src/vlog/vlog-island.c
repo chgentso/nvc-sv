@@ -126,6 +126,7 @@ typedef struct {
    bool                       report_dead;
    bool                       report_comb;
    bool                       delayed;
+   A(uint32_t)                dly_writes;   // See island_proc_t
    int                        island_idx;
 } proc_meta_t;
 
@@ -251,7 +252,10 @@ static void nba_count_target(nba_count_ctx_t *nc, vlog_node_t lhs)
 
 static void nba_count_cb(vlog_node_t v, void *context)
 {
-   nba_count_target(context, vlog_target(v));
+   // An assignment with an intra-assignment delay updates its target in a
+   // later time step, on its own (island_proc_t dly_writes)
+   if (!vlog_has_delay(v))
+      nba_count_target(context, vlog_target(v));
 }
 
 static void nba_count_loop_cb(vlog_node_t v, void *context)
@@ -270,7 +274,9 @@ static int nba_path_count(const analyze_ctx_t *ctx, vlog_node_t v, int idx)
 
    switch (vlog_kind(v)) {
    case V_NBASSIGN:
-      {
+      if (vlog_has_delay(v))
+         return 0;   // Updates in a later time step (nba_count_cb)
+      else {
          uint8_t site = 0;
          // Count the parts of the target that are IDX
          vlog_node_t lhs = vlog_target(v);
@@ -2119,6 +2125,54 @@ static void add_u32_unique(uint32_t **arr, uint32_t *count, hset_t *seen,
    (*arr)[(*count)++] = val;
 }
 
+static bool delay_expr_const(vlog_node_t v);
+
+// The signal a non-blocking assignment with a constant intra-assignment
+// delay updates, if svsim can make the update when the delay has passed
+// (island_proc_t dly_writes): the whole of a variable of at most 64 bits,
+// one bit of a vector variable or a constant part of one of at most 64
+// bits.  Else -1.
+static int delayed_nba_target(const analyze_ctx_t *ctx, vlog_node_t v)
+{
+   vlog_node_t delay = vlog_delay(v);
+   if (vlog_kind(delay) != V_DELAY_CONTROL || vlog_params(delay) > 0
+       || !delay_expr_const(vlog_value(delay)))
+      return -1;
+
+   vlog_node_t tgt = vlog_target(v), ref = tgt;
+   bool narrow = false;   // At most 64 bits whatever the variable's width
+   switch (vlog_kind(tgt)) {
+   case V_REF:
+      break;
+   case V_BIT_SELECT:
+      if (vlog_params(tgt) != 1)
+         return -1;
+      ref = vlog_value(tgt);
+      narrow = true;
+      break;
+   case V_PART_SELECT:
+      if (vlog_subkind(tgt) != V_RANGE_CONST)
+         return -1;
+      ref = vlog_value(tgt);
+      break;
+   default:
+      return -1;
+   }
+
+   if (vlog_kind(ref) != V_REF || !vlog_has_ref(ref))
+      return -1;
+
+   const int idx = find_sig_idx(ctx, vlog_ref(ref));
+   if (idx < 0)
+      return -1;
+
+   const sig_meta_t *sm = &(ctx->sigs[idx]);
+   if (!sm->eligible || sm->nelems != 1 || (!narrow && sm->width > 64))
+      return -1;
+
+   return idx;
+}
+
 static void fail_proc(check_ctx_t *cc, island_proc_eject_reason_t r)
 {
    if (cc->reject == IPROC_EJ_NONE)
@@ -3175,18 +3229,30 @@ static bool check_stmt(check_ctx_t *cc, vlog_node_t v)
 
    case V_ASSIGN:
    case V_NBASSIGN:
-      if (!cc->allow_nbassign) {
-         fail_proc(cc, IPROC_EJ_UNSUPPORTED_STMT);
-         return false;
+      {
+         if (!cc->allow_nbassign) {
+            fail_proc(cc, IPROC_EJ_UNSUPPORTED_STMT);
+            return false;
+         }
+         int dly_sig = -1;
+         if (vlog_has_delay(v)
+             && (vlog_kind(v) != V_NBASSIGN || !cc->ctx->flat || cc->in_func
+                 || (dly_sig = delayed_nba_target(cc->ctx, v)) < 0)) {
+            fail_proc(cc, IPROC_EJ_DELAY);
+            return false;
+         }
+         if (!check_lvalue(cc, vlog_target(v), true, false))
+            return false;
+         if (dly_sig >= 0) {
+            bool dup = false;
+            for (unsigned i = 0; i < cc->proc->dly_writes.count && !dup; i++)
+               dup = cc->proc->dly_writes.items[i] == (uint32_t)dly_sig;
+            if (!dup)
+               APUSH(cc->proc->dly_writes, (uint32_t)dly_sig);
+         }
+         record_lvalue_write_ranges(cc, vlog_target(v));
+         return check_expr(cc, vlog_value(v));
       }
-      if (vlog_has_delay(v)) {
-         fail_proc(cc, IPROC_EJ_DELAY);
-         return false;
-      }
-      if (!check_lvalue(cc, vlog_target(v), true, false))
-         return false;
-      record_lvalue_write_ranges(cc, vlog_target(v));
-      return check_expr(cc, vlog_value(v));
 
    case V_IF:
       for (unsigned i = 0; i < vlog_conds(v); i++) {
@@ -4400,6 +4466,7 @@ static void check_always_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
             ACLEAR(pm->reads);
             ACLEAR(pm->writes);
             ACLEAR(pm->write_ranges);
+            ACLEAR(pm->dly_writes);
             pm->node_count = 0;
 
             check_ctx_t rc = {
@@ -4588,6 +4655,7 @@ static void check_always_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
             ACLEAR(pm->reads);
             ACLEAR(pm->writes);
             ACLEAR(pm->write_ranges);
+            ACLEAR(pm->dly_writes);
             pm->node_count = 0;
 
             check_ctx_t rc = {
@@ -4732,6 +4800,7 @@ static void check_always_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
          ACLEAR(pm->reads);
          ACLEAR(pm->writes);
          ACLEAR(pm->write_ranges);
+         ACLEAR(pm->dly_writes);
          pm->node_count = 0;
 
          check_ctx_t rc = {
@@ -4915,6 +4984,7 @@ static void check_all_procs(analyze_ctx_t *ctx)
          ACLEAR(pm->reads);
          ACLEAR(pm->writes);
          ACLEAR(pm->write_ranges);
+         ACLEAR(pm->dly_writes);
          if (k == V_ASSIGN || k == V_ALWAYS
              || (ctx->flat && k == V_GATE_INST && gate_flat_ok(ctx, s))
              || (ctx->flat && k == V_UDP_TABLE))
@@ -4954,6 +5024,7 @@ static void check_all_procs(analyze_ctx_t *ctx)
          ACLEAR(pm->reads);
          ACLEAR(pm->writes);
          ACLEAR(pm->write_ranges);
+         ACLEAR(pm->dly_writes);
          if (k == V_ASSIGN || k == V_ALWAYS)
             mark_ejected_proc_refs(ctx, s);
       }
@@ -5044,6 +5115,102 @@ static bool sv_output_port_fully_written(const analyze_ctx_t *ctx, uint32_t si)
 
    ACLEAR(ranges);
    return covered >= total_bits;
+}
+
+typedef struct {
+   const analyze_ctx_t *ctx;
+   const proc_meta_t   *proc;
+   bool                 conflict;
+} dly_scan_t;
+
+static bool lvalue_has_dly_sig(const dly_scan_t *ds, vlog_node_t t)
+{
+   switch (vlog_kind(t)) {
+   case V_BIT_SELECT:
+   case V_PART_SELECT:
+   case V_MEMBER_REF:
+      return lvalue_has_dly_sig(ds, vlog_value(t));
+   case V_CONCAT:
+      for (unsigned i = 0; i < vlog_params(t); i++) {
+         if (lvalue_has_dly_sig(ds, vlog_param(t, i)))
+            return true;
+      }
+      return false;
+   case V_REF:
+      if (vlog_has_ref(t)) {
+         const int idx = find_sig_idx(ds->ctx, vlog_ref(t));
+         for (unsigned i = 0; i < ds->proc->dly_writes.count; i++) {
+            if (ds->proc->dly_writes.items[i] == (uint32_t)idx)
+               return true;
+         }
+      }
+      return false;
+   default:
+      return false;
+   }
+}
+
+static void dly_scan_cb(vlog_node_t v, void *arg)
+{
+   dly_scan_t *ds = arg;
+   switch (vlog_kind(v)) {
+   case V_NBASSIGN:
+      if (vlog_has_delay(v))
+         return;
+      // Fall-through
+   case V_BASSIGN:
+   case V_OP_ASSIGN:
+   case V_PREFIX:
+   case V_POSTFIX:
+   case V_ASSIGN:
+      if (vlog_has_target(v) && lvalue_has_dly_sig(ds, vlog_target(v)))
+         ds->conflict = true;
+      break;
+   default:
+      break;
+   }
+}
+
+static void check_delayed_nbas(analyze_ctx_t *ctx)
+{
+   // The signals that non-blocking assignments with an intra-assignment
+   // delay write (island_proc_t dly_writes) have no next values: any other
+   // write of them, also an assignment of the same process without a
+   // delay, keeps the process in the kernel
+   for (uint32_t i = 0; i < ctx->nprocs; i++) {
+      proc_meta_t *p = &(ctx->procs[i]);
+      if (!p->eligible || p->dly_writes.count == 0)
+         continue;
+
+      bool conflict = p->kind != IPROC_FF;
+      for (unsigned j = 0; j < p->dly_writes.count && !conflict; j++) {
+         const uint32_t si = p->dly_writes.items[j];
+         conflict = ctx->sigs[si].ext_written;
+         for (uint32_t k = 0; k < ctx->nprocs && !conflict; k++) {
+            const proc_meta_t *q = &(ctx->procs[k]);
+            if (k == i || !q->eligible)
+               continue;
+            for (unsigned w = 0; w < q->writes.count && !conflict; w++)
+               conflict = q->writes.items[w] == si;
+         }
+      }
+
+      if (!conflict) {
+         dly_scan_t ds = { .ctx = ctx, .proc = p };
+         vlog_visit(p->stmt, dly_scan_cb, &ds);
+         conflict = ds.conflict;
+      }
+
+      if (conflict) {
+         p->eligible = false;
+         p->eject_reason = IPROC_EJ_DELAY;
+         ACLEAR(p->reads);
+         ACLEAR(p->writes);
+         ACLEAR(p->write_ranges);
+         ACLEAR(p->dly_writes);
+         mark_ejected_proc_refs(ctx, p->stmt);
+      }
+   }
 }
 
 static void resolve_multi_drivers(analyze_ctx_t *ctx)
@@ -5146,6 +5313,7 @@ static void resolve_multi_drivers(analyze_ctx_t *ctx)
             ACLEAR(p->reads);
             ACLEAR(p->writes);
             ACLEAR(p->write_ranges);
+            ACLEAR(p->dly_writes);
             mark_ejected_proc_refs(ctx, p->stmt);
             changed = true;
          }
@@ -5337,6 +5505,7 @@ static uint32_t partition_islands(analyze_ctx_t *ctx)
                ACLEAR(pm->reads);
                ACLEAR(pm->writes);
                ACLEAR(pm->write_ranges);
+               ACLEAR(pm->dly_writes);
                mark_ejected_proc_refs(ctx, pm->stmt);
                split_multi = true;
                continue;
@@ -6561,6 +6730,13 @@ static vlog_island_t *build_island(analyze_ctx_t *ctx, uint32_t island_id)
          ip->writes = xmalloc_array(ip->nwrites, sizeof(uint32_t));
          for (uint32_t j = 0; j < ip->nwrites; j++)
             ip->writes[j] = (uint32_t)g_to_l[pm->writes.items[j]];
+      }
+
+      ip->ndly_writes = pm->dly_writes.count;
+      if (ip->ndly_writes > 0) {
+         ip->dly_writes = xmalloc_array(ip->ndly_writes, sizeof(uint32_t));
+         for (uint32_t j = 0; j < ip->ndly_writes; j++)
+            ip->dly_writes[j] = (uint32_t)g_to_l[pm->dly_writes.items[j]];
       }
 
       switch (ip->kind) {
@@ -8222,6 +8398,8 @@ static vlog_island_plan_t *island_analyze(vlog_node_t body, bool is_mixed,
    prescan_external_and_drivers(&ctx);
    prescan_forces(&ctx);
    check_all_procs(&ctx);
+   if (flat)
+      check_delayed_nbas(&ctx);
    resolve_multi_drivers(&ctx);
 
    const uint32_t nislands = partition_islands(&ctx);
@@ -8289,6 +8467,7 @@ static vlog_island_plan_t *island_analyze(vlog_node_t body, bool is_mixed,
       ACLEAR(ctx.procs[i].reads);
       ACLEAR(ctx.procs[i].writes);
       ACLEAR(ctx.procs[i].write_ranges);
+      ACLEAR(ctx.procs[i].dly_writes);
    }
    ACLEAR(ctx.gen_procs);
    ACLEAR(ctx.gen_ext_stmts);
@@ -8576,6 +8755,7 @@ void vlog_island_plan_free(vlog_island_plan_t *plan)
       for (uint32_t j = 0; j < isl->nprocs; j++) {
          free(isl->procs[j].reads);
          free(isl->procs[j].writes);
+         free(isl->procs[j].dly_writes);
          free(isl->procs[j].arm_snap);
          free(isl->procs[j].arm_plane);
          free(isl->procs[j].arm_sig);

@@ -47,6 +47,8 @@ typedef struct {
    A(vlog_node_t)       active_funcs;
    bool                 allow_nbassign;
    bool                 allow_report;
+   bool                 allow_dly_nba;   // island_proc_t dly_writes
+   vlog_node_t          dly_skip;        // Delay of such an assignment
    unsigned             skip_depth;
    bool                 in_func;
    bool                 ok;
@@ -219,8 +221,19 @@ static void m2_check_pre_cb(vlog_node_t v, void *arg)
       mc->skip_depth = 1;
       return;
    }
+   if (v == mc->dly_skip) {
+      // The constant delay of a non-blocking assignment the runtime makes
+      // later (delayed_nba_target)
+      mc->skip_depth = 1;
+      return;
+   }
 
    switch (k) {
+   case V_NBASSIGN:
+      if (mc->allow_dly_nba && vlog_has_delay(v))
+         mc->dly_skip = vlog_delay(v);
+      break;
+
    case V_SEQ_BLOCK:
    case V_FOR_INIT:
       {
@@ -331,7 +344,8 @@ static void m2_check_post_cb(vlog_node_t v, void *arg)
       return;
 
    case V_NBASSIGN:
-      if (!mc->allow_nbassign || mc->in_func || vlog_has_delay(v))
+      if (!mc->allow_nbassign || mc->in_func
+          || (vlog_has_delay(v) && !mc->allow_dly_nba))
          mc->ok = false;
       return;
 
@@ -430,6 +444,7 @@ static bool m2_proc_eligible(const vlog_island_t *isl,
       .allowed_timings = hset_new(4),
       .checked_funcs   = hset_new(8),
       .allow_nbassign  = (ip->kind == IPROC_FF),
+      .allow_dly_nba   = (ip->kind == IPROC_FF && ip->ndly_writes > 0),
       .ok              = true,
    };
 

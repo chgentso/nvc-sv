@@ -463,11 +463,24 @@ typedef struct {
                         // from every value the driver gives it)
 } svsim_delay_t;
 
+// A non-blocking assignment with an intra-assignment delay
+// (x_svsim_nba_delay) waiting for its time step or, in that time step, for
+// the non-blocking region
+typedef struct {
+   uint32_t net;
+   uint32_t lsb;        // Least significant bit it updates (bit 0 of the
+                        // net is its least significant bit)
+   uint32_t width;      // Bits updated, at most 64
+   uint32_t pad;
+   uint64_t a, b;       // Their values, bit 0 for bit lsb
+} svsim_dnba_t;
+
 // The nets with an update due at one time: one kernel timeout each
 typedef struct {
    rt_svsim_mgr_t *mgr;
    uint64_t        when;
    A(uint32_t)     nets;
+   A(svsim_dnba_t) nbas;   // Delayed non-blocking assignments, in order
 } svsim_dslot_t;
 
 typedef struct _svsim_census svsim_census_t;   // svsim-census-rt.h
@@ -753,6 +766,12 @@ struct _rt_svsim_mgr {
    svsim_dslot_t  *dly_free_slot;// Reusable slot buffer across time steps
    uint64_t        n_dly_sched;  // Updates scheduled
    uint64_t        n_dly_commit; // Updates made
+
+   // Delayed non-blocking assignments (x_svsim_nba_delay) of this time
+   // step, made in its non-blocking region
+   A(svsim_dnba_t) dnba_due;
+   uint64_t        n_dnba_sched; // Scheduled
+   uint64_t        n_dnba_commit;// Made and changed their net
 
    // Armed FF bitset per edge group (svsim_build_arming / svsim_sample_ffs)
    uint64_t       *eg_armed;     // Packed 64-bit armed bitset per edge group
@@ -2955,7 +2974,8 @@ static void svsim_delay_timeout_cb(rt_model_t *m, void *arg)
    // The updates of one time come due: those not replaced or cancelled
    // since are made at the start of the time step, as the kernel updates
    // the driver of the net, and the slots of this delta cycle propagate
-   // them
+   // them.  The delayed non-blocking assignments wait for the non-blocking
+   // region of the time step (svsim_commit_body), as the kernel's do.
    svsim_dslot_t *ds = arg;
    rt_svsim_mgr_t *mgr = ds->mgr;
    ihash_put(mgr->dly_slots, ds->when, NULL);
@@ -2973,16 +2993,48 @@ static void svsim_delay_timeout_cb(rt_model_t *m, void *arg)
          mgr->n_dly_commit++;
          svsim_delay_store(mgr, g, d->bits);
       }
+      for (unsigned i = 0; i < ds->nbas.count; i++)
+         APUSH(mgr->dnba_due, ds->nbas.items[i]);
    }
 
    if (mgr->dly_free_slot == NULL) {
       ds->nets.count = 0;
+      ds->nbas.count = 0;
       mgr->dly_free_slot = ds;
    }
    else {
       ACLEAR(ds->nets);
+      ACLEAR(ds->nbas);
       free(ds);
    }
+}
+
+// The slot of the updates due at time WHEN, with a kernel timeout
+static svsim_dslot_t *svsim_dslot_get(rt_svsim_mgr_t *mgr, uint64_t when)
+{
+   svsim_dslot_t *ds = mgr->dly_last_slot;
+   if (likely(ds != NULL && ds->when == when))
+      return ds;
+
+   if (mgr->dly_slots == NULL)
+      mgr->dly_slots = ihash_new(64);
+   ds = ihash_get(mgr->dly_slots, when);
+   if (ds == NULL) {
+      if (mgr->dly_free_slot != NULL) {
+         ds = mgr->dly_free_slot;
+         mgr->dly_free_slot = NULL;
+         ds->nets.count = 0;
+         ds->nbas.count = 0;
+      }
+      else
+         ds = xcalloc(sizeof(svsim_dslot_t));
+      ds->mgr  = mgr;
+      ds->when = when;
+      ihash_put(mgr->dly_slots, when, ds);
+      model_set_timeout_cb(mgr->model, when, svsim_delay_timeout_cb, ds);
+   }
+   mgr->dly_last_slot = ds;
+   return ds;
 }
 
 static inline void svsim_delay_direct(rt_svsim_mgr_t *mgr, uint32_t g,
@@ -3016,27 +3068,7 @@ static inline void svsim_delay_direct(rt_svsim_mgr_t *mgr, uint32_t g,
    d->due   = when;
    mgr->n_dly_sched++;
 
-   svsim_dslot_t *ds = mgr->dly_last_slot;
-   if (unlikely(ds == NULL || ds->when != when)) {
-      if (mgr->dly_slots == NULL)
-         mgr->dly_slots = ihash_new(64);
-      ds = ihash_get(mgr->dly_slots, when);
-      if (ds == NULL) {
-         if (mgr->dly_free_slot != NULL) {
-            ds = mgr->dly_free_slot;
-            mgr->dly_free_slot = NULL;
-            ds->nets.count = 0;
-         }
-         else
-            ds = xcalloc(sizeof(svsim_dslot_t));
-         ds->mgr  = mgr;
-         ds->when = when;
-         ihash_put(mgr->dly_slots, when, ds);
-         model_set_timeout_cb(mgr->model, when, svsim_delay_timeout_cb, ds);
-      }
-      mgr->dly_last_slot = ds;
-   }
-   APUSH(ds->nets, g);
+   APUSH(svsim_dslot_get(mgr, when)->nets, g);
 }
 
 void x_svsim_delay(svsim_inst_ctx_t *ctx, uint32_t local, uint8_t bits,
@@ -3060,6 +3092,121 @@ void x_svsim_delay(svsim_inst_ctx_t *ctx, uint32_t local, uint8_t bits,
    svsim_delay_direct(mgr, g, bits, after);
 }
 
+void x_svsim_nba_delay(svsim_inst_ctx_t *ctx, uint32_t local, int64_t pos,
+                       int64_t width, const uint8_t *bits, int64_t after)
+{
+   rt_svsim_mgr_t *mgr = ctx->mgr;
+   if (unlikely(mgr->in_probe)) {
+      mgr->probe_bad = true;
+      return;
+   }
+
+   const uint32_t g = ctx->net_ids[local];
+   const int64_t W = mgr->nets[g].width;
+   assert(mgr->nets[g].nelems == 1);
+   assert(width >= 1 && width <= 64);
+
+   // Bits outside the net are not updated
+   svsim_dnba_t u = { .net = g };
+   int64_t lo = W, hi = -1;
+   for (int64_t i = 0; i < width; i++) {
+      const int64_t bit = W - 1 - (pos + i);   // From the least significant
+      if (bit >= 0 && bit < W) {
+         lo = MIN(lo, bit);
+         hi = MAX(hi, bit);
+      }
+   }
+   if (hi < lo)
+      return;
+   u.lsb = lo;
+   u.width = hi - lo + 1;
+   for (int64_t i = 0; i < width; i++) {
+      const int64_t bit = W - 1 - (pos + i);
+      if (bit >= lo && bit <= hi) {
+         u.a |= (uint64_t)(bits[i] & 1) << (bit - lo);
+         u.b |= (uint64_t)((bits[i] >> 1) & 1) << (bit - lo);
+      }
+   }
+
+   mgr->n_dnba_sched++;
+   if (after <= 0 || mgr->model == NULL)
+      APUSH(mgr->dnba_due, u);   // The non-blocking region of this step
+   else {
+      const uint64_t when = model_now(mgr->model, NULL) + after;
+      APUSH(svsim_dslot_get(mgr, when)->nbas, u);
+   }
+}
+
+static bool svsim_dnba_store(rt_svsim_mgr_t *mgr, const svsim_dnba_t *u)
+{
+   const uint32_t g = u->net;
+   const svsim_net_t *n = &(mgr->nets[g]);
+   const bool two = net_two_state(mgr, g);
+   uint64_t a[2], b[2];
+   const uint32_t w0 = u->lsb / 64, w1 = (u->lsb + u->width - 1) / 64;
+   const uint32_t sh = u->lsb % 64;
+   const uint64_t mask = top_mask(u->width);
+   assert(w1 < n->nwords && w1 <= w0 + 1);
+
+   bool changed = false;
+   for (uint32_t w = w0; w <= w1; w++) {
+      uint64_t m, va, vb;
+      if (w == w0) {
+         m = mask << sh;
+         va = u->a << sh;
+         vb = u->b << sh;
+      }
+      else {
+         m = mask >> (64 - sh);
+         va = u->a >> (64 - sh);
+         vb = u->b >> (64 - sh);
+      }
+      const uint64_t ca = net_a(mgr, g)[w], cb = net_b(mgr, g)[w];
+      a[w - w0] = (ca & ~m) | (va & m);
+      b[w - w0] = two ? 0 : ((cb & ~m) | (vb & m));
+      if (two)
+         a[w - w0] &= ~(vb & m);   // Unknown bits read as 0
+      changed |= a[w - w0] != ca || (!two && b[w - w0] != cb);
+   }
+   if (!changed)
+      return false;
+
+   if (unlikely(svsim_has_sens(mgr, g)) && !mgr->in_reset) {
+      uint64_t *na LOCAL = xmalloc_array(n->nwords * 2, sizeof(uint64_t));
+      memcpy(na, net_a(mgr, g), n->nwords * sizeof(uint64_t));
+      memcpy(na + n->nwords, net_b(mgr, g), n->nwords * sizeof(uint64_t));
+      for (uint32_t w = w0; w <= w1; w++) {
+         na[w] = a[w - w0];
+         na[n->nwords + w] = b[w - w0];
+      }
+      svsim_sens_note(mgr, g, na, two ? NULL : na + n->nwords);
+   }
+
+   for (uint32_t w = w0; w <= w1; w++) {
+      net_a(mgr, g)[w] = a[w - w0];
+      if (!two)
+         net_b(mgr, g)[w] = b[w - w0];
+   }
+   return true;
+}
+
+// The delayed non-blocking assignments due in this time step, in the
+// non-blocking region before the commits of the flip-flops sampled in it,
+// as the kernel makes them
+static void svsim_apply_dnbas(rt_svsim_mgr_t *mgr)
+{
+   for (unsigned i = 0; i < mgr->dnba_due.count; i++) {
+      const svsim_dnba_t *u = &(mgr->dnba_due.items[i]);
+      if (svsim_dnba_store(mgr, u)) {
+         mgr->n_dnba_commit++;
+         if (unlikely(svsim_tracing()))
+            svsim_trace_net(mgr, "delayed non-blocking update", u->net);
+         svsim_mark(mgr, u->net);
+      }
+   }
+   mgr->dnba_due.count = 0;
+}
+
 static void svsim_delay_free(rt_svsim_mgr_t *mgr)
 {
    // Slots still waiting for their timeout belong to the kernel's event
@@ -3069,9 +3216,11 @@ static void svsim_delay_free(rt_svsim_mgr_t *mgr)
    mgr->dly_last_slot = NULL;
    if (mgr->dly_free_slot != NULL) {
       ACLEAR(mgr->dly_free_slot->nets);
+      ACLEAR(mgr->dly_free_slot->nbas);
       free(mgr->dly_free_slot);
       mgr->dly_free_slot = NULL;
    }
+   ACLEAR(mgr->dnba_due);
    if (mgr->dly_slots != NULL) {
       ihash_free(mgr->dly_slots);
       mgr->dly_slots = NULL;
@@ -4876,7 +5025,8 @@ bool rt_svsim_has_dirty(rt_svsim_mgr_t *mgr)
 
 bool rt_svsim_has_commits(rt_svsim_mgr_t *mgr)
 {
-   return mgr != NULL && (mgr->commits.count > 0 || mgr->ff_chg.count > 0);
+   return mgr != NULL && (mgr->commits.count > 0 || mgr->ff_chg.count > 0
+                          || mgr->dnba_due.count > 0);
 }
 
 static inline __attribute__((always_inline))
@@ -4887,6 +5037,9 @@ bool svsim_commit_body(rt_svsim_mgr_t *mgr, bool finishing)
 
    // Commits run in the NBA region, after which the marked processes and
    // edge groups run in the next delta cycle
+   if (unlikely(mgr->dnba_due.count > 0))
+      svsim_apply_dnbas(mgr);
+
    if (mgr->ff_chg.count > 0) {
       uint64_t *arena_a = mgr->arena;
       uint64_t *arena_b = mgr->arena + mgr->arena_words;
@@ -6404,6 +6557,9 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
       if (mgr->n_dly_sched > 0)
          fprintf(stderr, " delayed=%"PRIu64"/%"PRIu64, mgr->n_dly_commit,
                  mgr->n_dly_sched);
+      if (mgr->n_dnba_sched > 0)
+         fprintf(stderr, " delayed_nba=%"PRIu64"/%"PRIu64,
+                 mgr->n_dnba_commit, mgr->n_dnba_sched);
       unsigned nlinks = 0;
       for (unsigned i = 0; i < mgr->insts.count; i++)
          nlinks += mgr->insts.items[i].link;
@@ -8863,7 +9019,8 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
       for (uint32_t w = 0; w < cd->nwrites; w++) {
          const uint32_t g = inst->net_ids[d->list[cd->writes + w]];
          mgr->nets[g].written = 1;
-         mgr->hot[g].flags |= SVSIM_NET_FFW;
+         if (w + cd->ndly < cd->nwrites)
+            mgr->hot[g].flags |= SVSIM_NET_FFW;
       }
    }
 
@@ -10995,7 +11152,7 @@ static void svsim_build_ffluts(rt_svsim_mgr_t *mgr)
       const svsim_cone_desc_t *cd = &(desc->cones[mgr->cone_local[id]]);
       if (inst->mod->chunk_fn[cd->chunk] != svsim_jit_chunk)
          continue;
-      if (cd->nwrites != 1 || cd->nreads > 16)
+      if (cd->nwrites != 1 || cd->nreads > 16 || cd->ndly != 0)
          continue;
 
       const uint32_t out_g = inst->net_ids[desc->list[cd->writes]];
