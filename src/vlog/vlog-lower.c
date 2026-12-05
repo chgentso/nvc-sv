@@ -41459,11 +41459,16 @@ static void vlog_scan_stmt_driven_inputs(vlog_node_t mod, vlog_node_t scope,
 
             // A configuration may bind each instance to another module
             vlog_node_t sub_mod = vlog_island_inst_mod(s, inst);
+            const bool udp = sub_mod != NULL
+               && vlog_kind(sub_mod) == V_PRIMITIVE;
             if (sub_mod != NULL && vlog_kind(sub_mod) != V_MODULE)
                sub_mod = NULL;
 
             if (sub_mod == NULL) {
-               const int nconns = vlog_params(inst);
+               // Only the first terminal of a primitive, its output,
+               // drives what it is connected to
+               const int nconns = udp ? MIN(vlog_params(inst), 1)
+                  : vlog_params(inst);
                for (int j = 0; j < nconns; j++) {
                   vlog_node_t conn = vlog_param(inst, j);
                   if (vlog_kind(conn) == V_PORT_CONN && vlog_has_value(conn))
