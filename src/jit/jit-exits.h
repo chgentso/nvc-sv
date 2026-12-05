@@ -249,6 +249,10 @@ int64_t x_sv_event_triggered(void *event);
 void x_sv_nba_store(void *dest, const void *value, int64_t bytes,
                     int64_t offset, int64_t count, int64_t after,
                     int64_t wide);
+void x_sv_mforce_path(void *ptr, void *base, int64_t op);
+void x_sv_mforce_region(void *ptr, void *end, const void *maskp, int64_t op,
+                        int64_t is_net);
+void x_sv_mforce_written(void *wptr, void *wend);
 void x_sv_spawn(const ffi_closure_t *closure, void *group, int64_t label);
 void x_sv_sched_postponed(bool late);
 int64_t x_sv_sva_flushing(void);

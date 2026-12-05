@@ -232,6 +232,7 @@ typedef struct {
    bool           read_2s;      // Unknown bits read from signals are 0
    hset_t        *rtl_only;     // Variables that start at 0 (--2state=islands)
    bool           fold_const_vars;   // Reading a value (vlog_is_const_var)
+   bool           in_mforce;    // Storing the value of a force
 } vlog_gen_t;
 
 static uint32_t vlog_svsim_const_off(vlog_gen_t *g, const island_sig_t *s)
@@ -5896,8 +5897,19 @@ static mir_value_t vlog_lvalue_two_state(vlog_gen_t *g,
    return value;
 }
 
+static void vlog_assign_variable_raw(vlog_gen_t *g, vlog_node_t target,
+                                     mir_value_t value, vlog_node_t rhs);
+static void vlog_mforce_written(vlog_gen_t *g, vlog_node_t target);
+
 static void vlog_assign_variable(vlog_gen_t *g, vlog_node_t target,
                                  mir_value_t value, vlog_node_t rhs)
+{
+   vlog_assign_variable_raw(g, target, value, rhs);
+   vlog_mforce_written(g, target);
+}
+
+static void vlog_assign_variable_raw(vlog_gen_t *g, vlog_node_t target,
+                                     mir_value_t value, vlog_node_t rhs)
 {
    if (rhs != NULL && vlog_kind(rhs) == V_CLASS_NEW && !vlog_has_type(rhs)
        && vlog_kind(target) == V_HIER_REF) {
@@ -15944,14 +15956,442 @@ static mir_value_t vlog_force_source(vlog_gen_t *g,
    return vlog_lvalue_source(g, lvalue, src);
 }
 
+static vlog_node_t vlog_mforce_root(vlog_node_t target, bool *is_net)
+{
+   // The variable or net held in memory whose bits a force or an
+   // assignment to TARGET changes, if it can be forced
+
+   for (;;) {
+      switch (vlog_kind(target)) {
+      case V_BIT_SELECT:
+      case V_PART_SELECT:
+         target = vlog_value(target);
+         continue;
+      case V_MEMBER_REF:
+         {
+            vlog_node_t type = vlog_get_type(vlog_value(target));
+            if (type == NULL || vlog_kind(type) == V_CLASS_DECL)
+               return NULL;   // A class property
+            target = vlog_value(target);
+         }
+         continue;
+      case V_REF:
+      case V_HIER_REF:
+         break;
+      default:
+         return NULL;
+      }
+      break;
+   }
+
+   if (!vlog_has_ref(target))
+      return NULL;
+
+   vlog_node_t decl = vlog_ref(target);
+   if (vlog_kind(decl) == V_PORT_DECL && vlog_has_ref(decl))
+      decl = vlog_ref(decl);
+
+   switch (vlog_kind(decl)) {
+   case V_VAR_DECL:
+   case V_NET_DECL:
+      break;
+   default:
+      return NULL;
+   }
+
+   if (!vlog_has_type(decl))
+      return NULL;
+
+   // The elements of an unpacked array declared with a typedef
+   vlog_node_t type = vlog_get_type(vlog_type(decl));
+   while (type != NULL && vlog_kind(type) == V_DATA_TYPE
+          && vlog_subkind(type) == DT_DYNARRAY && vlog_ranges(type) == 1
+          && vlog_subkind(vlog_range(type, 0)) == V_DIM_UNPACKED
+          && vlog_has_type(type))
+      type = vlog_get_type(vlog_type(type));
+
+   if (!vlog_is_unpacked_struct(type))
+      return NULL;
+
+   if (is_net != NULL)
+      *is_net = vlog_kind(decl) == V_NET_DECL
+         || (vlog_flags(decl) & VLOG_F_STRUCT_NET);
+
+   return decl;
+}
+
+static void vlog_mforce_call(vlog_gen_t *g, const char *name,
+                             mir_value_t *args, int nargs)
+{
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t res = mir_build_fcall(g->mu, ident_new(name), t_offset,
+                                     MIR_NULL_STAMP, args, nargs);
+   mir_build_consume(g->mu, res);
+}
+
+static mir_value_t vlog_mforce_null(vlog_gen_t *g)
+{
+   mir_type_t t_ptr = mir_pointer_type(g->mu, mir_offset_type(g->mu));
+   return mir_build_null(g->mu, t_ptr);
+}
+
+static void vlog_mforce_written(vlog_gen_t *g, vlog_node_t target)
+{
+   // The forced bits of a variable or net held in memory hide the value
+   // of any other assignment until they are released (10.6.2)
+
+   if (g->in_mforce)
+      return;
+
+   if (vlog_kind(target) == V_CONCAT) {
+      const int nparams = vlog_params(target);
+      for (int i = 0; i < nparams; i++)
+         vlog_mforce_written(g, vlog_param(target, i));
+      return;
+   }
+
+   bool is_net = false;
+   if (vlog_mforce_root(target, &is_net) == NULL)
+      return;
+
+   mir_value_t wptr = vlog_mforce_null(g), wend = wptr;
+   if (is_net) {
+      // The driven value of a forced net is kept for when it is released
+      vlog_select_t lv = vlog_lower_select(g, target);
+      if (!mir_is_signal(g->mu, lv.obj)
+          && mir_get_class(g->mu, mir_get_type(g->mu, lv.obj))
+             == MIR_TYPE_POINTER) {
+         mir_type_t t_offset = mir_offset_type(g->mu);
+         wptr = lv.obj;
+         wend = mir_build_array_ref(g->mu, lv.obj,
+                                    mir_const(g->mu, t_offset, 1));
+      }
+   }
+
+   mir_value_t args[] = { wptr, wend };
+   vlog_mforce_call(g, "__sv_mforce_written", args, 2);
+}
+
+typedef struct {
+   mir_value_t root;
+   int         nsteps;
+   mir_value_t slot[16];
+   mir_value_t base[16];
+} mforce_path_t;
+
+static bool vlog_mforce_push(vlog_gen_t *g, mforce_path_t *mp,
+                             mir_value_t ptr, mir_value_t *base)
+{
+   // Follows the pointer to the data of a structure or dynamic array
+
+   if (mp->nsteps == ARRAY_LEN(mp->slot))
+      return false;
+
+   mir_value_t held = mir_build_load(g->mu, ptr);
+   if (mir_points_to(g->mu, ptr, MIR_TYPE_ACCESS))
+      *base = mir_build_all(g->mu, held);
+   else
+      *base = mir_build_unwrap(g->mu, held);
+
+   mp->slot[mp->nsteps] = ptr;
+   mp->base[mp->nsteps] = *base;
+   mp->nsteps++;
+   return true;
+}
+
+static void vlog_mforce_emit_path(vlog_gen_t *g, const mforce_path_t *mp)
+{
+   mir_type_t t_offset = mir_offset_type(g->mu);
+
+   mir_value_t args0[] = { mp->root, mp->root, mir_const(g->mu, t_offset, 0) };
+   vlog_mforce_call(g, "__sv_mforce_path", args0, 3);
+
+   for (int i = 0; i < mp->nsteps; i++) {
+      mir_value_t args[] = {
+         mp->slot[i], mp->base[i], mir_const(g->mu, t_offset, 1)
+      };
+      vlog_mforce_call(g, "__sv_mforce_path", args, 3);
+   }
+}
+
+static bool vlog_mforce_follows(vlog_gen_t *g, mir_value_t ptr)
+{
+   return mir_points_to(g->mu, ptr, MIR_TYPE_ACCESS)
+      || mir_points_to(g->mu, ptr, MIR_TYPE_UARRAY);
+}
+
+static void vlog_mforce_region(vlog_gen_t *g, const mforce_path_t *mp,
+                               bool is_net, mir_value_t ptr, mir_value_t end,
+                               mir_value_t mask, mir_value_t store_dst,
+                               mir_value_t store_src, mir_value_t count,
+                               vlog_node_t store_target, vlog_node_t release)
+{
+   // Forces or releases the bytes from PTR to END, the bits in MASK if it
+   // is not null.  The value is stored to STORE_DST, COUNT elements copied
+   // from STORE_SRC if COUNT is not null, or assigned to STORE_TARGET.
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t net = mir_const(g->mu, t_offset, is_net);
+
+   if (mir_is_null(mask))
+      mask = vlog_mforce_null(g);
+
+   vlog_mforce_emit_path(g, mp);
+
+   if (release != NULL) {
+      mir_value_t args[] = { ptr, end, mask, mir_const(g->mu, t_offset, 2),
+                             net };
+      vlog_mforce_call(g, "__sv_mforce_region", args, 5);
+      return;
+   }
+
+   mir_value_t args0[] = { ptr, end, mask, mir_const(g->mu, t_offset, 0),
+                           net };
+   vlog_mforce_call(g, "__sv_mforce_region", args0, 5);
+
+   if (store_target != NULL) {
+      g->in_mforce = true;
+      vlog_assign_variable(g, store_target, store_src, NULL);
+      g->in_mforce = false;
+   }
+   else if (!mir_is_null(count))
+      mir_build_copy(g->mu, store_dst, store_src, count);
+   else
+      mir_build_store(g->mu, store_dst, store_src);
+
+   mir_value_t args1[] = { ptr, end, mask, mir_const(g->mu, t_offset, 1),
+                           net };
+   vlog_mforce_call(g, "__sv_mforce_region", args1, 5);
+}
+
+static void vlog_mforce_value(vlog_gen_t *g, vlog_node_t v, mforce_path_t *mp,
+                              bool is_net, vlog_node_t type, int nelems,
+                              mir_value_t dst, mir_value_t src);
+
+static void vlog_mforce_struct(vlog_gen_t *g, vlog_node_t v, mforce_path_t *mp,
+                               bool is_net, vlog_node_t type, mir_value_t slot,
+                               mir_value_t src)
+{
+   // Each member of a structure is forced on its own as the structure is
+   // replaced when it is assigned as a whole.  SRC is the structure with
+   // the value, null for a release.
+
+   mir_value_t base;
+   if (!vlog_mforce_push(g, mp, slot, &base))
+      fatal_at(vlog_loc(v), "sorry, force and release of a structure "
+               "nested this deep are not supported");
+
+   mir_value_t sbase = MIR_NULL_VALUE;
+   if (!mir_is_null(src))
+      sbase = mir_build_all(g->mu, src);
+
+   if (vlog_kind(type) == V_UNION_DECL) {
+      // The members share their bits
+      mir_type_t t_offset = mir_offset_type(g->mu);
+      mir_value_t end = mir_build_array_ref(g->mu, base,
+                                            mir_const(g->mu, t_offset, 1));
+      mir_value_t value = mir_is_null(sbase) ? sbase
+         : mir_build_load(g->mu, sbase);
+      vlog_mforce_region(g, mp, is_net, base, end, MIR_NULL_VALUE, base,
+                         value, MIR_NULL_VALUE, NULL,
+                         mir_is_null(src) ? v : NULL);
+      mp->nsteps--;
+      return;
+   }
+
+   const int ndecls = vlog_decls(type);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(type, i);
+      mir_value_t field = mir_build_record_ref(g->mu, base, i);
+      mir_value_t sfield = mir_is_null(sbase) ? sbase
+         : mir_build_record_ref(g->mu, sbase, i);
+      const int nelems = vlog_ranges(d) > 0 ? vlog_size(d) : 1;
+      vlog_mforce_value(g, v, mp, is_net, vlog_get_type(vlog_type(d)), nelems,
+                        field, sfield);
+   }
+
+   mp->nsteps--;
+}
+
+static void vlog_mforce_value(vlog_gen_t *g, vlog_node_t v, mforce_path_t *mp,
+                              bool is_net, vlog_node_t type, int nelems,
+                              mir_value_t dst, mir_value_t src)
+{
+   // Forces the NELEMS values of TYPE at DST from the memory at SRC, or
+   // releases them if SRC is null
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   const bool release = mir_is_null(src);
+
+   if (vlog_is_dynamic_type(type) && !vlog_is_unpacked_struct(type))
+      fatal_at(vlog_loc(v), "sorry, force and release of a member of "
+               "this type are not supported");
+
+   mir_value_t data = dst, sdata = src;
+   bool pushed = false;
+   if (mir_points_to(g->mu, dst, MIR_TYPE_UARRAY)) {
+      // The elements of a fixed size array held as a dynamic array
+      if (!vlog_mforce_push(g, mp, dst, &data))
+         fatal_at(vlog_loc(v), "sorry, force and release of a structure "
+                  "nested this deep are not supported");
+      pushed = true;
+      if (!release)
+         sdata = mir_build_unwrap(g->mu, mir_build_load(g->mu, src));
+   }
+   else if (nelems == 1 && vlog_is_unpacked_struct(type)) {
+      vlog_mforce_struct(g, v, mp, is_net, type, dst,
+                         release ? src : mir_build_load(g->mu, src));
+      return;
+   }
+
+   if (vlog_is_unpacked_struct(type)) {
+      for (int i = 0; i < nelems; i++) {
+         mir_value_t at = mir_const(g->mu, t_offset, i);
+         mir_value_t elem = mir_build_array_ref(g->mu, data, at);
+         mir_value_t selem = release ? sdata
+            : mir_build_load(g->mu, mir_build_array_ref(g->mu, sdata, at));
+         vlog_mforce_struct(g, v, mp, is_net, type, elem, selem);
+      }
+   }
+   else {
+      mir_value_t count = mir_const(g->mu, t_offset, nelems);
+      mir_value_t end = mir_build_array_ref(g->mu, data, count);
+      vlog_mforce_region(g, mp, is_net, data, end, MIR_NULL_VALUE, data,
+                         sdata, count, NULL, release ? v : NULL);
+   }
+
+   if (pushed)
+      mp->nsteps--;
+}
+
+static void vlog_lower_force_memory(vlog_gen_t *g, vlog_node_t v,
+                                    vlog_node_t target,
+                                    const vlog_select_t *lvalue,
+                                    mir_value_t cast)
+{
+   // Force or release of a variable or net held in memory such as a
+   // member of an unpacked structure (10.6.2)
+
+   bool is_net = false;
+   if (vlog_mforce_root(target, &is_net) == NULL
+       || mir_get_class(g->mu, mir_get_type(g->mu, lvalue->obj))
+          != MIR_TYPE_POINTER)
+      fatal_at(vlog_loc(v), "sorry, force and release of this kind of "
+               "variable are not supported");
+
+   vlog_node_t chain[64];
+   int nchain = 0;
+   for (vlog_node_t it = target; ; it = vlog_value(it)) {
+      if (nchain == ARRAY_LEN(chain))
+         fatal_at(vlog_loc(v), "sorry, force and release of a structure "
+                  "nested this deep are not supported");
+
+      chain[nchain++] = it;
+      const vlog_kind_t kind = vlog_kind(it);
+      if (kind != V_BIT_SELECT && kind != V_PART_SELECT
+          && kind != V_MEMBER_REF)
+         break;
+   }
+
+   // The pointers from the variable to the forced bits
+   mforce_path_t mp = { .nsteps = 0 };
+   for (int k = nchain - 1; k > 0; k--) {
+      mir_value_t ptr = vlog_lower_select(g, chain[k]).obj;
+      if (k == nchain - 1)
+         mp.root = ptr;
+
+      mir_value_t base;
+      if (mir_get_class(g->mu, mir_get_type(g->mu, ptr)) == MIR_TYPE_POINTER
+          && vlog_mforce_follows(g, ptr) && !vlog_mforce_push(g, &mp, ptr, &base))
+         fatal_at(vlog_loc(v), "sorry, force and release of a structure "
+                  "nested this deep are not supported");
+   }
+
+   if (nchain == 1)
+      mp.root = lvalue->obj;
+
+   const bool release = vlog_kind(v) == V_RELEASE;
+   vlog_node_t ttype = vlog_get_type(target);
+   mir_value_t obj = lvalue->obj;
+   mir_type_t t_offset = mir_offset_type(g->mu);
+
+   vlog_node_t dims[MAX_UNPACKED_DIMS];
+   const int ndims = vlog_unpacked_dims(target, dims);
+
+   if (ndims > 0 || vlog_is_unpacked_struct(ttype)) {
+      // A whole structure or unpacked array
+      const int nelems = ndims > 0 ? vlog_unpacked_count(dims, ndims) : 1;
+      mir_value_t src = MIR_NULL_VALUE;
+      if (!release) {
+         // The value is copied from memory
+         mir_type_t t_val = mir_get_type(g->mu, cast);
+         mir_value_t tmp = mir_add_var(g->mu, t_val, MIR_NULL_STAMP,
+                                       ident_uniq("force"), MIR_VAR_TEMP);
+         mir_build_store(g->mu, tmp, cast);
+         if (mir_get_class(g->mu, t_val) == MIR_TYPE_CARRAY)
+            src = mir_build_array_ref(g->mu, tmp, mir_const(g->mu, t_offset, 0));
+         else
+            src = tmp;
+      }
+
+      if (ndims > 0 && mir_points_to(g->mu, obj, MIR_TYPE_UARRAY)
+          && !release && !mir_is(g->mu, cast, MIR_TYPE_UARRAY))
+         fatal_at(vlog_loc(v), "sorry, force of this unpacked array is not "
+                  "supported");
+
+      if (ndims > 0 && !mir_points_to(g->mu, obj, MIR_TYPE_UARRAY))
+         obj = mir_build_array_ref(g->mu, obj, lvalue->dst_offset);
+
+      vlog_node_t etype = ttype;
+      if (ndims > 0) {
+         etype = vlog_get_type(target);
+         while (etype != NULL && vlog_kind(etype) == V_DATA_TYPE
+                && (vlog_subkind(etype) == DT_DYNARRAY)
+                && vlog_has_type(etype))
+            etype = vlog_get_type(vlog_type(etype));
+      }
+
+      vlog_mforce_value(g, v, &mp, is_net, etype, nelems, obj, src);
+      return;
+   }
+
+   // A single value, or the bits of a select of a vector
+   mir_value_t mask = MIR_NULL_VALUE;
+   mir_type_t t_cont = mir_get_pointer(g->mu, mir_get_type(g->mu, obj));
+   const mir_class_t cclass = mir_get_class(g->mu, t_cont);
+   if ((cclass == MIR_TYPE_VEC2 || cclass == MIR_TYPE_VEC4)
+       && mir_get_size(g->mu, t_cont) != lvalue->size) {
+      if (mir_get_size(g->mu, t_cont) > 64)
+         fatal_at(vlog_loc(v), "sorry, force and release of a select of a "
+                  "member wider than 64 bits are not supported");
+
+      mir_type_t t_part = mir_vector_slice(g->mu, t_cont, lvalue->size);
+      const uint64_t ones = lvalue->size >= 64
+         ? ~UINT64_C(0) : (UINT64_C(1) << lvalue->size) - 1;
+      mir_value_t part = mir_const_vec(g->mu, t_part, ones,
+                                       cclass == MIR_TYPE_VEC4 ? ones : 0);
+      mir_value_t zero = mir_const_vec(g->mu, t_cont, 0, 0);
+      mir_value_t bits = mir_build_insert(g->mu, part, zero, lvalue->dst_offset);
+      mask = mir_add_var(g->mu, t_cont, MIR_NULL_STAMP, ident_uniq("fmask"),
+                         MIR_VAR_TEMP);
+      mir_build_store(g->mu, mask, bits);
+   }
+
+   mir_value_t end = mir_build_array_ref(g->mu, obj,
+                                         mir_const(g->mu, t_offset, 1));
+   vlog_mforce_region(g, &mp, is_net, obj, end, mask, obj, cast,
+                      MIR_NULL_VALUE, target, release ? v : NULL);
+}
+
 static void vlog_lower_force_one(vlog_gen_t *g, vlog_node_t v,
                                  vlog_node_t target,
                                  const vlog_select_t *lvalue,
                                  mir_value_t cast)
 {
-   if (!mir_is_signal(g->mu, lvalue->obj))
-      fatal_at(vlog_loc(v), "sorry, force and release of this kind of "
-               "variable are not supported");
+   if (!mir_is_signal(g->mu, lvalue->obj)) {
+      vlog_lower_force_memory(g, v, target, lvalue, cast);
+      return;
+   }
 
    const bool is_var = vlog_is_variable_target(target);
    const bool packed = vlog_is_packed_signal(g->mu, lvalue->obj);

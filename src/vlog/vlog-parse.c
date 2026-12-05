@@ -12891,10 +12891,72 @@ static void *pca_hier_key(vlog_node_t target)
    return (void *)ident_new(tb_get(tb));
 }
 
+typedef struct {
+   vlog_node_t  node;     // Variable or block
+   void        *root;
+   ident_t      path;
+   vlog_node_t  scope;
+   int          which;
+} pca_path_t;
+
+static A(pca_path_t) pca_member_vars = AINIT;
+static A(pca_path_t) pca_member_blocks = AINIT;
+
+static void *pca_base(vlog_node_t target);
+
+static bool pca_member_path(vlog_node_t target, text_buf_t *tb, void **root)
+{
+   // The text of a select of members and elements with constant indices
+
+   switch (vlog_kind(target)) {
+   case V_MEMBER_REF:
+      if (!pca_member_path(vlog_value(target), tb, root))
+         return false;
+      tb_printf(tb, ".%s", istr(vlog_ident(target)));
+      return true;
+   case V_BIT_SELECT:
+      {
+         if (!pca_member_path(vlog_value(target), tb, root))
+            return false;
+
+         const int nparams = vlog_params(target);
+         for (int i = 0; i < nparams; i++) {
+            vlog_node_t p = vlog_param(target, i);
+            if (vlog_kind(p) == V_NUMBER && number_is_defined(vlog_number(p)))
+               tb_printf(tb, "[%"PRIi64"]", number_integer(vlog_number(p)));
+            else
+               tb_cat(tb, "[*]");
+         }
+         return true;
+      }
+   default:
+      *root = pca_base(target);
+      return *root != NULL;
+   }
+}
+
+static bool pca_path_extends(ident_t path, ident_t prefix)
+{
+   const char *p = istr(path), *q = istr(prefix);
+   const size_t len = strlen(q);
+   return strncmp(p, q, len) == 0 && (p[len] == '.' || p[len] == '[');
+}
+
 static void *pca_base(vlog_node_t target)
 {
    while (vlog_kind(target) == V_BIT_SELECT || vlog_kind(target) == V_PART_SELECT)
       target = vlog_value(target);
+
+   if (vlog_kind(target) == V_MEMBER_REF) {
+      // A member of an unpacked structure has its own state as it is
+      // forced on its own
+      LOCAL_TEXT_BUF tb = tb_new();
+      void *root;
+      if (!pca_member_path(target, tb, &root))
+         return NULL;
+
+      return (void *)ident_sprintf("%p%s", root, tb_get(tb));
+   }
 
    if (vlog_kind(target) == V_HIER_REF)
       return pca_hier_key(target);
@@ -12998,7 +13060,8 @@ static vlog_node_t p_sva_trigger(vlog_node_t decl)
    return pca_ref(var, &loc);
 }
 
-static vlog_node_t pca_var(void *base, int which, const loc_t *loc)
+static vlog_node_t pca_var(void *base, int which, const loc_t *loc,
+                           void *member_root, ident_t member_target)
 {
    // One variable records the active assign and another the active force
 
@@ -13020,6 +13083,26 @@ static vlog_node_t pca_var(void *base, int which, const loc_t *loc)
       vlog_add_decl(current_module, var);
       hash_put(pca_vars, key, var);
       hash_put(pca_scopes, var, current_module);
+
+      if (member_target != NULL) {
+         // A force or release of a structure which contains this member
+         // ends its force
+         pca_path_t pp = {
+            .node  = var,
+            .root  = member_root,
+            .path  = member_target,
+            .scope = current_module,
+            .which = which,
+         };
+         APUSH(pca_member_vars, pp);
+
+         for (int i = 0; i < pca_member_blocks.count; i++) {
+            const pca_path_t *b = &(pca_member_blocks.items[i]);
+            if (b->root == member_root && b->scope == current_module
+                && b->which == which && pca_path_extends(member_target, b->path))
+               vlog_add_stmt(b->node, pca_set(var, 0, loc));
+         }
+      }
    }
 
    return var;
@@ -13078,11 +13161,45 @@ static vlog_node_t rewrite_pca(vlog_node_t stmt, bool is_assign)
    if (base == NULL || current_module == NULL)
       return stmt;
 
-   vlog_node_t avar = pca_var(base, 0, loc);
-   vlog_node_t fvar = pca_var(base, 1, loc);
+   // A member of an unpacked structure or an element of an array of them
+   void *member_root = NULL;
+   ident_t member_target = NULL;
+   vlog_node_t mtarget = vlog_target(stmt);
+   while (vlog_kind(mtarget) == V_PART_SELECT)
+      mtarget = vlog_value(mtarget);
+   if (vlog_kind(mtarget) == V_MEMBER_REF || vlog_kind(mtarget) == V_BIT_SELECT
+       || vlog_kind(mtarget) == V_REF || vlog_kind(mtarget) == V_HIER_REF) {
+      LOCAL_TEXT_BUF tb = tb_new();
+      tb_cat(tb, "$");   // The whole variable
+      if (pca_member_path(mtarget, tb, &member_root))
+         member_target = ident_new(tb_get(tb));
+   }
+
+   vlog_node_t avar = pca_var(base, 0, loc, member_root, member_target);
+   vlog_node_t fvar = pca_var(base, 1, loc, member_root, member_target);
 
    vlog_node_t blk = vlog_new(V_SEQ_BLOCK);
    vlog_set_loc(blk, loc);
+
+   if (member_target != NULL) {
+      // Ends the force of any member of this structure
+      const int which = is_assign ? 0 : 1;
+      pca_path_t pp = {
+         .node  = blk,
+         .root  = member_root,
+         .path  = member_target,
+         .scope = current_module,
+         .which = which,
+      };
+      APUSH(pca_member_blocks, pp);
+
+      for (int i = 0; i < pca_member_vars.count; i++) {
+         const pca_path_t *mv = &(pca_member_vars.items[i]);
+         if (mv->root == member_root && mv->scope == current_module
+             && mv->which == which && pca_path_extends(mv->path, member_target))
+            vlog_add_stmt(blk, pca_set(mv->node, 0, loc));
+      }
+   }
 
    if (vlog_kind(stmt) == V_RELEASE) {
       vlog_node_t mine = is_assign ? avar : fvar;
@@ -14897,6 +15014,8 @@ static vlog_node_t p_net_decl_assignment(vlog_net_kind_t kind,
    vlog_node_t v = vlog_new(is_struct ? V_VAR_DECL : V_NET_DECL);
    if (!is_struct)
       vlog_set_subkind(v, kind);
+   else
+      vlog_set_flags(v, VLOG_F_STRUCT_NET);
    vlog_set_type(v, datatype);
    vlog_set_ident(v, p_identifier());
 

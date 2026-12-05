@@ -1096,6 +1096,7 @@ static void cleanup_scope(rt_model_t *m, rt_scope_t *scope)
 }
 
 static void sv_poll_free(void);
+static void sv_mforce_free(rt_model_t *m);
 
 void model_free(rt_model_t *m)
 {
@@ -1107,6 +1108,7 @@ void model_free(rt_model_t *m)
    }
 
    sv_poll_free();
+   sv_mforce_free(m);
    for (rt_mixed_bridge_t *b = m->mixed_bridges, *tmp; b; b = tmp) {
       tmp = b->next;
       free(b);
@@ -12988,6 +12990,10 @@ static void async_sv_nba_store(rt_model_t *m, void *arg)
 
    mptr_free(m->mspace, &n->root);
 
+   // Forced bits hide the new value (10.6.2)
+   if (!n->trigger)
+      x_sv_mforce_written(NULL, NULL);
+
    *n->pprev = n->next;
    if (n->next != NULL)
       n->next->pprev = n->pprev;
@@ -13063,6 +13069,327 @@ void x_sv_event_trigger_nba(void *event, int64_t after)
       deferq_do(&m->nonblockq, async_sv_nba_store, n);
    else
       model_set_timeout_cb(m, m->now + after, sv_nba_timeout_cb, n);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Force and release of variables and nets held in memory such as the
+// members of an unpacked structure (IEEE 1800-2017 10.6.2)
+//
+// Each force records the path from the variable to the forced bytes: the
+// memory of a structure or array is reached through pointers which change
+// when the whole value is assigned.  After every assignment to such a
+// variable the forced bits are written again so they hide the new value.
+// The value the drivers of a net give the forced bits is kept so release
+// can restore it.
+
+#define SV_MFORCE_MAX_STEPS 16
+
+typedef struct {
+   void      *root;          // Variable which holds the first pointer
+   int        nsteps;        // Number of pointers followed
+   intptr_t   off[SV_MFORCE_MAX_STEPS + 1];
+   intptr_t   delta[SV_MFORCE_MAX_STEPS];
+   size_t     len;           // Bytes from the last offset
+   bool       is_net;
+   mptr_t     mem;           // Mask, forced value and driven value
+} sv_mforce_t;
+
+typedef struct {
+   void      *root;
+   int        nsteps;
+   bool       failed;
+   void      *slot[SV_MFORCE_MAX_STEPS];
+   intptr_t   off[SV_MFORCE_MAX_STEPS + 1];
+   intptr_t   delta[SV_MFORCE_MAX_STEPS];
+   void      *last;          // Base of the block reached last
+} sv_mforce_path_t;
+
+static A(sv_mforce_t *) sv_mforces = AINIT;
+static sv_mforce_path_t sv_mforce_path;
+
+static inline uint8_t *sv_mforce_bytes(sv_mforce_t *f, int which)
+{
+   // Which is 0 for the mask, 1 for the forced value, 2 for the driven
+   // value
+   uint8_t *block = *mptr_get(f->mem);
+   return block + which * f->len;
+}
+
+static uint8_t *sv_mforce_navigate(const sv_mforce_t *f, void **slots)
+{
+   // The address of the forced bytes now, or NULL if a pointer on the way
+   // is null
+
+   char *p = f->root;
+   for (int i = 0; i < f->nsteps; i++) {
+      if (slots != NULL)
+         slots[i] = p;
+
+      char *block = *(char **)p;
+      if (block == NULL)
+         return NULL;
+
+      p = block + f->delta[i] + f->off[i + 1];
+   }
+
+   return (uint8_t *)p;
+}
+
+void x_sv_mforce_path(void *ptr, void *base, int64_t op)
+{
+   sv_mforce_path_t *mp = &sv_mforce_path;
+
+   if (op == 0) {
+      // The variable itself
+      mp->root   = ptr;
+      mp->nsteps = 0;
+      mp->failed = false;
+      mp->last   = NULL;
+      mp->off[0] = 0;
+      return;
+   }
+
+   // A pointer at PTR to the block whose data starts at BASE
+   if (mp->nsteps == SV_MFORCE_MAX_STEPS) {
+      mp->failed = true;
+      return;
+   }
+
+   const int n = mp->nsteps++;
+   mp->slot[n] = ptr;
+   if (n > 0)
+      mp->off[n] = (char *)ptr - (char *)mp->last;
+   else if (ptr != mp->root)
+      mp->failed = true;   // The variable must hold the first pointer
+
+   char *block = *(char **)ptr;
+   mp->delta[n] = block == NULL ? 0 : (char *)base - block;
+   mp->last = base;
+}
+
+static void sv_mforce_overlap(uint8_t *a, size_t alen, uint8_t *b,
+                              size_t blen, size_t *aoff, size_t *boff,
+                              size_t *count)
+{
+   uint8_t *lo = MAX(a, b), *hi = MIN(a + alen, b + blen);
+   if (hi <= lo) {
+      *count = 0;
+      return;
+   }
+
+   *aoff = lo - a;
+   *boff = lo - b;
+   *count = hi - lo;
+}
+
+static bool sv_mforce_same(const sv_mforce_t *f, const sv_mforce_path_t *mp,
+                           intptr_t roff, size_t len)
+{
+   if (f->root != mp->root || f->nsteps != mp->nsteps || f->len != len
+       || f->off[f->nsteps] != roff)
+      return false;
+
+   for (int i = 0; i < f->nsteps; i++) {
+      if (f->delta[i] != mp->delta[i] || (i > 0 && f->off[i] != mp->off[i]))
+         return false;
+   }
+
+   return true;
+}
+
+static void sv_mforce_remove_empty(rt_model_t *m)
+{
+   int wptr = 0;
+   for (int i = 0; i < sv_mforces.count; i++) {
+      sv_mforce_t *f = sv_mforces.items[i];
+      const uint8_t *mask = sv_mforce_bytes(f, 0);
+      bool any = false;
+      for (size_t j = 0; j < f->len && !any; j++)
+         any = mask[j] != 0;
+
+      if (any)
+         sv_mforces.items[wptr++] = f;
+      else {
+         mptr_free(m->mspace, &f->mem);
+         free(f);
+      }
+   }
+   ATRIM(sv_mforces, wptr);
+}
+
+void x_sv_mforce_region(void *ptr, void *end, const void *maskp, int64_t op,
+                        int64_t is_net)
+{
+   // OP is 0 before the forced value is stored, 1 after, and 2 to release
+
+   rt_model_t *m = get_model();
+   sv_mforce_path_t *mp = &sv_mforce_path;
+
+   if (mp->failed || ptr == NULL || end <= ptr)
+      return;
+
+   uint8_t *region = ptr;
+   const size_t len = (uint8_t *)end - region;
+   const intptr_t roff = mp->nsteps == 0 ? (intptr_t)region
+      : region - (uint8_t *)mp->last;
+
+   uint8_t *relmask LOCAL = xmalloc(len);
+   if (maskp != NULL)
+      memcpy(relmask, maskp, len);
+   else
+      memset(relmask, 0xff, len);
+
+   m->sv_poll_mem_dirty = true;
+
+   if (op == 0) {
+      // A net keeps the value of its drivers for the bits not yet forced
+      if (!is_net)
+         return;
+
+      for (int i = 0; i < sv_mforces.count; i++) {
+         if (sv_mforce_same(sv_mforces.items[i], mp, roff, len))
+            return;
+      }
+
+      // Kept until the force is committed
+      sv_mforce_t *f = xcalloc(sizeof(sv_mforce_t));
+      f->root   = mp->root;
+      f->nsteps = mp->nsteps;
+      memcpy(f->off, mp->off, sizeof(f->off));
+      memcpy(f->delta, mp->delta, sizeof(f->delta));
+      f->off[f->nsteps] = roff;
+      f->len    = len;
+      f->is_net = true;
+      f->mem    = mptr_new(m->mspace, "forced memory");
+      *mptr_get(f->mem) = mspace_alloc(m->mspace, 3 * len);
+      memset(sv_mforce_bytes(f, 0), 0, len);
+      memcpy(sv_mforce_bytes(f, 2), region, len);
+
+      // Bits already forced by another force keep their driven value
+      for (int i = 0; i < sv_mforces.count; i++) {
+         sv_mforce_t *o = sv_mforces.items[i];
+         uint8_t *at = sv_mforce_navigate(o, NULL);
+         size_t ooff, noff, count;
+         if (at == NULL || !o->is_net)
+            continue;
+         sv_mforce_overlap(at, o->len, region, len, &ooff, &noff, &count);
+         const uint8_t *omask = sv_mforce_bytes(o, 0);
+         const uint8_t *odrv = sv_mforce_bytes(o, 2);
+         uint8_t *ndrv = sv_mforce_bytes(f, 2);
+         for (size_t j = 0; j < count; j++) {
+            const uint8_t bits = omask[ooff + j];
+            ndrv[noff + j] = (ndrv[noff + j] & ~bits) | (odrv[ooff + j] & bits);
+         }
+      }
+
+      APUSH(sv_mforces, f);
+      return;
+   }
+
+   // Bits of other forces which this one covers are no longer theirs
+   sv_mforce_t *mine = NULL;
+   for (int i = 0; i < sv_mforces.count; i++) {
+      sv_mforce_t *o = sv_mforces.items[i];
+      if (op == 1 && sv_mforce_same(o, mp, roff, len)) {
+         mine = o;
+         continue;
+      }
+
+      uint8_t *at = sv_mforce_navigate(o, NULL);
+      if (at == NULL)
+         continue;
+
+      size_t ooff, noff, count;
+      sv_mforce_overlap(at, o->len, region, len, &ooff, &noff, &count);
+
+      uint8_t *omask = sv_mforce_bytes(o, 0);
+      const uint8_t *odrv = sv_mforce_bytes(o, 2);
+      for (size_t j = 0; j < count; j++) {
+         const uint8_t bits = omask[ooff + j] & relmask[noff + j];
+         if (op == 2 && o->is_net) {
+            // A released net has the value of its drivers again
+            region[noff + j] = (region[noff + j] & ~bits)
+               | (odrv[ooff + j] & bits);
+         }
+         omask[ooff + j] &= ~bits;
+      }
+   }
+
+   if (op == 1) {
+      if (mine == NULL) {
+         mine = xcalloc(sizeof(sv_mforce_t));
+         mine->root   = mp->root;
+         mine->nsteps = mp->nsteps;
+         memcpy(mine->off, mp->off, sizeof(mine->off));
+         memcpy(mine->delta, mp->delta, sizeof(mine->delta));
+         mine->off[mine->nsteps] = roff;
+         mine->len    = len;
+         mine->is_net = is_net;
+         mine->mem    = mptr_new(m->mspace, "forced memory");
+         *mptr_get(mine->mem) = mspace_alloc(m->mspace, 3 * len);
+         memset(sv_mforce_bytes(mine, 0), 0, 3 * len);
+         APUSH(sv_mforces, mine);
+      }
+
+      uint8_t *mask = sv_mforce_bytes(mine, 0);
+      uint8_t *fval = sv_mforce_bytes(mine, 1);
+      for (size_t j = 0; j < len; j++) {
+         mask[j] |= relmask[j];
+         fval[j] = (fval[j] & ~relmask[j]) | (region[j] & relmask[j]);
+      }
+   }
+
+   sv_mforce_remove_empty(m);
+}
+
+void x_sv_mforce_written(void *wptr, void *wend)
+{
+   // A variable which may have forced bits was assigned: the bytes from
+   // WPTR to WEND if known
+
+   if (sv_mforces.count == 0)
+      return;
+
+   for (int i = 0; i < sv_mforces.count; i++) {
+      sv_mforce_t *f = sv_mforces.items[i];
+      void *slots[SV_MFORCE_MAX_STEPS];
+      uint8_t *at = sv_mforce_navigate(f, slots);
+      if (at == NULL)
+         continue;
+
+      const uint8_t *mask = sv_mforce_bytes(f, 0);
+      const uint8_t *fval = sv_mforce_bytes(f, 1);
+      uint8_t *drv = sv_mforce_bytes(f, 2);
+
+      if (f->is_net && wptr != NULL) {
+         // Keep what the driver wrote for when the net is released
+         bool whole = false;
+         for (int j = 0; j < f->nsteps && !whole; j++)
+            whole = (uint8_t *)slots[j] >= (uint8_t *)wptr
+               && (uint8_t *)slots[j] < (uint8_t *)wend;
+
+         size_t foff = 0, woff, count = f->len;
+         if (!whole)
+            sv_mforce_overlap(at, f->len, wptr,
+                              (uint8_t *)wend - (uint8_t *)wptr,
+                              &foff, &woff, &count);
+
+         for (size_t j = foff; j < foff + count; j++)
+            drv[j] = (drv[j] & ~mask[j]) | (at[j] & mask[j]);
+      }
+
+      for (size_t j = 0; j < f->len; j++)
+         at[j] = (at[j] & ~mask[j]) | (fval[j] & mask[j]);
+   }
+}
+
+static void sv_mforce_free(rt_model_t *m)
+{
+   for (int i = 0; i < sv_mforces.count; i++) {
+      mptr_free(m->mspace, &sv_mforces.items[i]->mem);
+      free(sv_mforces.items[i]);
+   }
+   ACLEAR(sv_mforces);
 }
 
 static void sv_poll_free(void)
