@@ -298,7 +298,8 @@ typedef struct {
 typedef struct {
    uint32_t serial;     // Delta serial of the last sample
    uint8_t  in_commit;
-   uint8_t  pad;
+   uint8_t  nforced;    // Forced nets it reads or writes: never skipped
+                        // while non-zero (svsim_pin_net)
    uint8_t  pinned;     // Never skipped
    uint8_t  is_report;  // Clocked R-cone (SVSIM_CF_REPORT with report_proc_id)
    uint32_t group[2];   // Edge groups (clock, async) or SVSIM_NONE
@@ -336,6 +337,8 @@ typedef struct {
    uint32_t           next_off;    // First word in FFW plane A'
    bool               own_ctx;     // Allocated by x_svsim_inst_new
    bool               claimed;     // Report/C-cone procs claimed for this instance
+   bool               need_marks;  // Stores of its SVSIM_NET_UNMARKED nets
+                                   // mark (svsim_need_marks)
    rt_scope_t        *scope;       // Instance scope, or NULL
    uint8_t           *ccone_shadow;   // [mod->desc.hdr->shadow_bytes]
    rt_signal_t      **ccone_dis_sigs; // [mod->desc.hdr->nccones]
@@ -648,6 +651,8 @@ struct _rt_svsim_mgr {
                                  // (SVSIM_MODE_RUN, NVC_SVSIM_RUN)
    bool            fwd_on;       // Copies made by the runtime
                                  // (NVC_SVSIM_FWD)
+   bool            all_marked;   // Every mark_all set (svsim_set_forced)
+   uint32_t        nforced;      // Nets with SVSIM_NET_FORCED
 
    // Statistics
    uint64_t        n_visits;
@@ -1107,7 +1112,7 @@ static inline void svsim_arm(rt_svsim_mgr_t *mgr, uint32_t k)
 static inline void svsim_disarm(rt_svsim_mgr_t *mgr, uint32_t k)
 {
    const svsim_ffstate_t *fs = &(mgr->ff[k]);
-   if (!mgr->ff_armed[k] || fs->pinned)
+   if (!mgr->ff_armed[k] || fs->pinned || fs->nforced)
       return;
    mgr->ff_armed[k] = 0;
    mgr->groups[fs->group[0]].narmed--;
@@ -1153,19 +1158,42 @@ static void svsim_wake_comb_writers(rt_svsim_mgr_t *mgr, uint32_t g,
    }
 }
 
-// Net g is forced: the FF cones that read or write it are never skipped
-static void svsim_pin_net(rt_svsim_mgr_t *mgr, uint32_t g)
+// Net g is forced: the flip-flops that read or write it sample on every
+// edge while it is (count: g has just become forced), and at the next one
+static void svsim_pin_net(rt_svsim_mgr_t *mgr, uint32_t g, bool count)
 {
    if (mgr->ffw_lo == NULL)
       return;
    const svsim_hot_t *h = &(mgr->hot[g]);
    for (uint32_t i = h->fan_hi; i < h->ff_hi; i++) {
       svsim_arm(mgr, mgr->fan[i]);
-      mgr->ff[mgr->fan[i]].pinned = 1;
+      svsim_ffstate_t *fs = &(mgr->ff[mgr->fan[i]]);
+      if (count && fs->nforced < UINT8_MAX)
+         fs->nforced++;
    }
    for (uint32_t i = mgr->ffw_lo[g]; i < mgr->ffw_lo[g + 1]; i++) {
       svsim_arm(mgr, mgr->ffw[i]);
-      mgr->ff[mgr->ffw[i]].pinned = 1;
+      svsim_ffstate_t *fs = &(mgr->ff[mgr->ffw[i]]);
+      if (count && fs->nforced < UINT8_MAX)
+         fs->nforced++;
+   }
+}
+
+// Net g is no longer forced (a saturated count stays)
+static void svsim_unpin_net(rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   if (mgr->ffw_lo == NULL)
+      return;
+   const svsim_hot_t *h = &(mgr->hot[g]);
+   for (uint32_t i = h->fan_hi; i < h->ff_hi; i++) {
+      svsim_ffstate_t *fs = &(mgr->ff[mgr->fan[i]]);
+      if (fs->nforced > 0 && fs->nforced < UINT8_MAX)
+         fs->nforced--;
+   }
+   for (uint32_t i = mgr->ffw_lo[g]; i < mgr->ffw_lo[g + 1]; i++) {
+      svsim_ffstate_t *fs = &(mgr->ff[mgr->ffw[i]]);
+      if (fs->nforced > 0 && fs->nforced < UINT8_MAX)
+         fs->nforced--;
    }
 }
 
@@ -8194,8 +8222,10 @@ static void svsim_need_marks(rt_svsim_mgr_t *mgr, uint32_t g)
 {
    const svsim_net_t *n = &(mgr->nets[g]);
    svsim_inst_t *inst = &(mgr->insts.items[n->inst]);
-   if (inst->mod->desc.nets[n->local].flags & SVSIM_NET_UNMARKED)
+   if (inst->mod->desc.nets[n->local].flags & SVSIM_NET_UNMARKED) {
       inst->ctx->mark_all = 1;
+      inst->need_marks = true;
+   }
 }
 
 // Changes of the kernel signal of net g enter svsim (ingress)
@@ -10125,6 +10155,27 @@ static void svsim_ext_write(rt_model_t *m, rt_signal_t *sig, uint32_t offset,
    }
 }
 
+// No bit of net g is forced any more (the release of a force, the
+// deassign of a procedural assign): its stores, its readers and writers
+// and the stores of unmarked nets take the paths without checks again,
+// so a hold costs nothing once none is active
+static void svsim_unforce(rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   assert(mgr->hot[g].flags & SVSIM_NET_FORCED);
+   assert(mgr->nforced > 0);
+   mgr->hot[g].flags &= ~SVSIM_NET_FORCED;
+   svsim_mtab_update(mgr, g);
+   svsim_unpin_net(mgr, g);
+
+   if (--mgr->nforced == 0) {
+      mgr->all_marked = false;
+      for (unsigned i = 0; i < mgr->insts.count; i++) {
+         svsim_inst_t *inst = &(mgr->insts.items[i]);
+         inst->ctx->mark_all = !mgr->unmarked || inst->need_marks;
+      }
+   }
+}
+
 static void svsim_set_forced(rt_model_t *m, rt_signal_t *sig)
 {
    rt_svsim_mgr_t *mgr = *rt_svsim_model_ref(m);
@@ -10134,9 +10185,11 @@ static void svsim_set_forced(rt_model_t *m, rt_signal_t *sig)
       svsim_check_fwdq(mgr, g);
       svsim_mem_unrelease(mgr, g);
       svsim_slink_unprime(mgr, g);
+      const bool was = !!(mgr->hot[g].flags & SVSIM_NET_FORCED);
       mgr->hot[g].flags |= SVSIM_NET_FORCED;
       svsim_mtab_update(mgr, g);
-      svsim_pin_net(mgr, g);
+      svsim_pin_net(mgr, g, !was);
+      mgr->nforced += !was;
 
       // A block that assigns a variable before it reads it does not have
       // it in its read set (early_stmt in svsim-lower.c), but runs again
@@ -10147,8 +10200,11 @@ static void svsim_set_forced(rt_model_t *m, rt_signal_t *sig)
 
    // Every store marks from now on, so that a forced value is put back
    // at once (SVSIM_NET_UNMARKED)
-   for (unsigned i = 0; i < mgr->insts.count; i++)
-      mgr->insts.items[i].ctx->mark_all = 1;
+   if (!mgr->all_marked) {
+      for (unsigned i = 0; i < mgr->insts.count; i++)
+         mgr->insts.items[i].ctx->mark_all = 1;
+      mgr->all_marked = true;
+   }
 }
 
 // A force from outside (VPI, $deposit-like tools) is seen at once, as the
@@ -10332,6 +10388,19 @@ bool rt_svsim_vpi_release_slice(rt_model_t *m, rt_signal_t *sig,
          svsim_slink_push_down(mgr, g, false, false);
       if (unlikely(mgr->hot[g].flags & SVSIM_NET_CC_IN))
          svsim_mark_ccone_in(mgr, g);
+   }
+   // Once no bit of the signal is forced its nets are not either (nets
+   // on one signal overlap: a port collapsed into a bit of its actual)
+   uint32_t sig_bits = 0;
+   FOR_SIG_NETS(mgr, sig, g) {
+      const svsim_net_t *n = &(mgr->nets[g]);
+      sig_bits = MAX(sig_bits, n->sig_off + n->width * n->nelems);
+   }
+   if (!signal_is_forced(sig, 0, sig_bits)) {
+      FOR_SIG_NETS(mgr, sig, g) {
+         if (mgr->hot[g].flags & SVSIM_NET_FORCED)
+            svsim_unforce(mgr, g);
+      }
    }
    svsim_after_ingress(mgr, model_blocking_update(m));
    return true;

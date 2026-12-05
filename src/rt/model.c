@@ -8411,6 +8411,8 @@ bool signal_is_forced(rt_signal_t *s, int offset, size_t count)
 
    if (count == 0)
       return false;
+   else if (s->shared.flags & SIG_F_PACKED)
+      return !!(s->nexus.flags & NET_F_FORCED);   // Any bit
 
    for (rt_nexus_t *it = lookup_index(s, &offset); it != NULL && count > 0;
         it = it->chain) {
