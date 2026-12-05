@@ -75,7 +75,8 @@ typedef struct {
    uint32_t            decl;       // Index in the body declarations
    uint32_t            nchild;     // Whole actual of this many child ports
    bool                used;       // Read or written by a cone
-   bool                kernel_ref; // Referenced outside the cones
+   bool                kernel_ref; // Read or referenced outside the cones (PUB)
+   bool                kernel_force; // Whole-var force/release target only (keeps sig, not PUB)
    bool                report_ref; // Referenced by an owned R-cone (needs sig)
    bool                live_report_ref; // Read by a live R-cone (visible to $display)
    bool                hidden;     // No kernel signal (decide_hidden)
@@ -1302,6 +1303,46 @@ static void kernel_ref_cb(vlog_node_t v, void *arg)
    }
 }
 
+typedef struct {
+   ref_scan_t *rs;
+   vlog_node_t skip_target;
+} kref_stmt_t;
+
+static void kernel_ref_stmt_pre(vlog_node_t v, void *arg)
+{
+   kref_stmt_t *ks = arg;
+   const vlog_kind_t k = vlog_kind(v);
+   if (v == ks->skip_target)
+      return;
+
+   if ((k == V_FORCE || k == V_RELEASE) && vlog_has_target(v)) {
+      vlog_node_t t = vlog_target(v);
+      if (vlog_kind(t) == V_REF && vlog_has_ref(t)) {
+         const int n = net_of_decl(ks->rs->decl_net, vlog_ref(t));
+         if (n >= 0) {
+            ks->rs->model->nets[n].kernel_force = true;
+            ks->skip_target = t;
+            return;
+         }
+      }
+   }
+
+   kernel_ref_cb(v, ks->rs);
+}
+
+static void kernel_ref_stmt_post(vlog_node_t v, void *arg)
+{
+   kref_stmt_t *ks = arg;
+   if (v == ks->skip_target)
+      ks->skip_target = NULL;
+}
+
+static void scan_kernel_stmt(vlog_node_t s, ref_scan_t *rs)
+{
+   kref_stmt_t ks = { .rs = rs, .skip_target = NULL };
+   vlog_visit_prepost(s, kernel_ref_stmt_pre, kernel_ref_stmt_post, &ks);
+}
+
 static void obs_add(ref_scan_t *rs, vlog_node_t root, bool is_slice,
                     uint32_t cnt)
 {
@@ -1538,9 +1579,13 @@ static void build_nets(svsim_model_t *m, mir_context_t *mc)
          n->flags |= SVSIM_NET_GLITCH;
       // Hierarchical references, forces and the like; a net the island
       // analysis only shares with a child instance (SHARED_EJECTED) is
-      // classified by the port connection scan below
-      if (s->eject_reason != ISIG_EJ_NONE
-          && s->eject_reason != ISIG_EJ_SHARED_EJECTED)
+      // classified by the port connection scan below, and one only held by
+      // a body-local force/release (FORCE_HELD) keeps its signal without
+      // publishing on every store unless a kernel process reads it.
+      if (s->eject_reason == ISIG_EJ_FORCE_HELD)
+         n->kernel_force = true;
+      else if (s->eject_reason != ISIG_EJ_NONE
+               && s->eject_reason != ISIG_EJ_SHARED_EJECTED)
          n->kernel_ref = true;
 
       hash_put(decl_net, s->decl, (void *)(uintptr_t)(i + 1));
@@ -1621,7 +1666,7 @@ static void build_nets(svsim_model_t *m, mir_context_t *mc)
       if (vlog_kind(s) == V_INST_LIST)
          scan_inst_list(m, &rs, s);
       else
-         vlog_visit(s, kernel_ref_cb, &rs);
+         scan_kernel_stmt(s, &rs);
    }
 
    // The generate constructs the analysis expanded: the expansions of the
@@ -1631,7 +1676,7 @@ static void build_nets(svsim_model_t *m, mir_context_t *mc)
       for (uint32_t i = 0; i < m->plan->nejected_procs; i++) {
          vlog_node_t es = m->plan->ejected_procs[i].stmt;
          if (!hset_contains(cone_stmts, es))
-            vlog_visit(es, kernel_ref_cb, &rs);
+            scan_kernel_stmt(es, &rs);
       }
       for (uint32_t p = 0; p < isl->nprocs; p++) {
          if (isl->procs[p].from_gen && m->proc_ej[p] != SVSIM_EJ_NONE)
@@ -2804,6 +2849,7 @@ static void decide_unmarked(svsim_model_t *m)
    for (uint32_t n = 0; n < m->nnets; n++) {
       snet_t *net = &(m->nets[n]);
       if (net->sig != NULL && net->sig->nelems == 1 && !net->kernel_ref
+          && !net->kernel_force
           && net->nchild == 0 && !net->link_ref && !(net->flags & seen)
           && nread[n] == 0
           && nwrite[n] == 1 && !ffw[n])
@@ -2874,8 +2920,8 @@ static void decide_hidden(svsim_model_t *m, hset_t *hide)
           || !hset_contains(hide, s->decl) || hset_contains(obs, s->decl))
          continue;
       else if (!net->used || net->writers.count == 0 || net->kernel_ref
-               || net->report_ref || net->nchild > 0 || net->link_ref
-               || (net->flags & seen)
+               || net->kernel_force || net->report_ref || net->nchild > 0
+               || net->link_ref || (net->flags & seen)
                || s->eject_reason != ISIG_EJ_NONE)
          continue;
 
@@ -4085,8 +4131,8 @@ void vlog_svsim_kernel_refs(const vlog_svsim_ctx_t *ctx,
    for (uint32_t n = 0; n < m->nnets; n++) {
       const island_sig_t *s = m->nets[n].sig;
       if (s != NULL && s->gen_path == NULL)
-         (*fn)(s->decl, m->nets[n].kernel_ref || m->nets[n].live_report_ref,
-               arg);
+         (*fn)(s->decl, m->nets[n].kernel_ref || m->nets[n].kernel_force
+               || m->nets[n].live_report_ref, arg);
    }
 
    for (uint32_t i = 0; i < m->obs.count; i++)

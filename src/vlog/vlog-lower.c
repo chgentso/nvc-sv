@@ -44879,7 +44879,11 @@ typedef struct {
    hset_t         *seen_decls;
    hset_t         *seen_funcs;
    A(vlog_node_t)  decls;
+   vlog_node_t     skip_target;
 } unfused_read_ctx_t;
+
+static void vlog_collect_unfused_reads_pre(vlog_node_t v, void *arg);
+static void vlog_collect_unfused_reads_post(vlog_node_t v, void *arg);
 
 static void vlog_collect_unfused_reads_cb(vlog_node_t v, void *arg)
 {
@@ -44902,9 +44906,35 @@ static void vlog_collect_unfused_reads_cb(vlog_node_t v, void *arg)
       if ((fk == V_FUNC_DECL || fk == V_TASK_DECL)
           && !hset_contains(rc->seen_funcs, fn)) {
          hset_insert(rc->seen_funcs, fn);
-         vlog_visit(fn, vlog_collect_unfused_reads_cb, rc);
+         vlog_visit_prepost(fn, vlog_collect_unfused_reads_pre,
+                            vlog_collect_unfused_reads_post, rc);
       }
    }
+}
+
+static void vlog_collect_unfused_reads_pre(vlog_node_t v, void *arg)
+{
+   unfused_read_ctx_t *rc = arg;
+   if (v == rc->skip_target)
+      return;
+
+   const vlog_kind_t k = vlog_kind(v);
+   if ((k == V_FORCE || k == V_RELEASE) && vlog_has_target(v)) {
+      vlog_node_t t = vlog_target(v);
+      if (vlog_kind(t) == V_REF && vlog_has_ref(t)) {
+         rc->skip_target = t;
+         return;
+      }
+   }
+
+   vlog_collect_unfused_reads_cb(v, rc);
+}
+
+static void vlog_collect_unfused_reads_post(vlog_node_t v, void *arg)
+{
+   unfused_read_ctx_t *rc = arg;
+   if (v == rc->skip_target)
+      rc->skip_target = NULL;
 }
 
 static bool vlog_body_has_sva_procs(vlog_node_t body)
@@ -45765,7 +45795,8 @@ void vlog_lower_instance_emit(vlog_inst_lower_t *st)
                if (eid != 0 && eid < ENGINE_PROC_CCONE_BASE)
                   break;
             }
-            vlog_visit(s, vlog_collect_unfused_reads_cb, &rc);
+            vlog_visit_prepost(s, vlog_collect_unfused_reads_pre,
+                               vlog_collect_unfused_reads_post, &rc);
             break;
          default:
             break;
