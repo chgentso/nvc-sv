@@ -3649,8 +3649,10 @@ static vlog_node_t elab_early_port_body(vlog_node_t port, void *arg)
    return (vlog_flags(body) & VLOG_F_INTERFACE) ? body : NULL;
 }
 
-static vlog_node_t elab_gen_find_mod(vlog_node_t list, void *arg);
-static vlog_node_t elab_island_find_mod(vlog_node_t list, void *arg);
+static vlog_node_t elab_gen_find_mod(vlog_node_t list, vlog_node_t inst,
+                                     void *arg);
+static vlog_node_t elab_island_find_mod(vlog_node_t list, vlog_node_t inst,
+                                        void *arg);
 
 typedef struct {
    const elab_ctx_t *ctx;    // Context of the instances of the body
@@ -6244,7 +6246,8 @@ static void elab_verilog_block(vlog_node_t v, const elab_ctx_t *ctx)
    elab_verilog_gen_block(v, NULL, 0, false, ctx);
 }
 
-static vlog_node_t elab_gen_find_mod(vlog_node_t list, void *arg)
+static vlog_node_t elab_gen_find_mod(vlog_node_t list, vlog_node_t inst,
+                                     void *arg)
 {
    const elab_ctx_t *ctx = arg;
 
@@ -6264,7 +6267,8 @@ static vlog_node_t elab_find_cell(ident_t cell, void *arg)
    return mod != NULL && vlog_kind(mod) == V_MODULE ? mod : NULL;
 }
 
-static vlog_node_t elab_island_find_mod(vlog_node_t list, void *arg)
+static vlog_node_t elab_island_find_mod(vlog_node_t list, vlog_node_t inst,
+                                        void *arg)
 {
    // The island analysis of a body needs the ports of the modules it
    // instantiates, also those a configuration binds (as reheat_find_mod
@@ -6272,10 +6276,10 @@ static vlog_node_t elab_island_find_mod(vlog_node_t list, void *arg)
    // the instance whose body it is as elab_config_bind does
    const elab_island_find_t *f = arg;
    if (f->ctx->config == NULL)
-      return elab_gen_find_mod(list, (void *)f->ctx);
+      return elab_gen_find_mod(list, inst, (void *)f->ctx);
 
    return vlog_config_inst_mod(f->ctx->config, f->body, f->ctx->cfg_path,
-                               list, elab_find_cell, (void *)f->ctx);
+                               list, inst, elab_find_cell, (void *)f->ctx);
 }
 
 static bool elab_gen_share_loop(vlog_node_t v, const elab_ctx_t *ctx)

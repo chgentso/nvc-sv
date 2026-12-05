@@ -179,7 +179,7 @@ static bool check_port_conn(share_ctx_t *ctx, int k)
          return false;   // Selects the body of the instance
    }
 
-   vlog_node_t mod = (*ctx->find_mod)(list, ctx->find_ctx);
+   vlog_node_t mod = (*ctx->find_mod)(list, inst, ctx->find_ctx);
    if (mod == NULL || vlog_kind(mod) != V_MODULE)
       return false;
 

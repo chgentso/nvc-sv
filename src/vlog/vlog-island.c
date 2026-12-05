@@ -41,10 +41,10 @@ static __thread vlog_node_t island_find_body = NULL;
 static __thread vlog_node_t last_analyzed_body = NULL;
 static __thread bool last_analyzed_is_mixed = false;
 
-vlog_node_t vlog_island_inst_mod(vlog_node_t list)
+vlog_node_t vlog_island_inst_mod(vlog_node_t list, vlog_node_t inst)
 {
    return island_find_mod != NULL
-      ? (*island_find_mod)(list, island_find_mod_ctx) : NULL;
+      ? (*island_find_mod)(list, inst, island_find_mod_ctx) : NULL;
 }
 
 void vlog_island_set_find_mod(vlog_find_mod_fn_t fn, void *ctx)
@@ -957,29 +957,30 @@ static void prescan_stmt_drivers(analyze_ctx_t *ctx, vlog_node_t s,
 
    case V_INST_LIST:
       {
-         vlog_node_t mod = island_find_mod != NULL
-            ? (*island_find_mod)(s, island_find_mod_ctx) : NULL;
-         if (mod != NULL && vlog_kind(mod) != V_MODULE)
-            mod = NULL;
-
-         bool has_iface = false;
-         int nmod_ports = 0;
-         if (mod != NULL) {
-            nmod_ports = vlog_ports(mod);
-            const int ndecls = vlog_decls(mod);
-            for (int d = 0; d < ndecls; d++) {
-               if (vlog_kind(vlog_decl(mod, d)) == V_IFACE_PORT) {
-                  has_iface = true;
-                  break;
-               }
-            }
-         }
-
          const int ninst = vlog_stmts(s);
          for (int j = 0; j < ninst; j++) {
             vlog_node_t inst = vlog_stmt(s, j);
             if (vlog_kind(inst) != V_MOD_INST)
                continue;
+
+            // A configuration may bind each instance to another module
+            vlog_node_t mod = vlog_island_inst_mod(s, inst);
+            if (mod != NULL && vlog_kind(mod) != V_MODULE)
+               mod = NULL;
+
+            bool has_iface = false;
+            int nmod_ports = 0;
+            if (mod != NULL) {
+               nmod_ports = vlog_ports(mod);
+               const int ndecls = vlog_decls(mod);
+               for (int d = 0; d < ndecls; d++) {
+                  if (vlog_kind(vlog_decl(mod, d)) == V_IFACE_PORT) {
+                     has_iface = true;
+                     break;
+                  }
+               }
+            }
+
             bool seen_named = false;
             const int nconns = vlog_params(inst);
             for (int p = 0; p < nconns; p++) {

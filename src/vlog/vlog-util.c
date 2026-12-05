@@ -3380,6 +3380,7 @@ static vlog_node_t vlog_config_bound_mod(vlog_node_t config, vlog_node_t mod,
 typedef struct {
    vlog_node_t          config;
    vlog_node_t          list;     // List whose module is wanted
+   vlog_node_t          inst;     // Instance of it, or NULL for all
    vlog_node_t          mod;      // Module of its cell
    bool                 same;     // Lists with the same instances match
    unsigned             nfound;
@@ -3422,8 +3423,12 @@ static void vlog_config_walk_list(config_walk_t *w, vlog_node_t s)
    const size_t len = tb_len(w->tb);
    const int ninsts = vlog_stmts(s);
    for (int j = 0; j < ninsts && !w->ambiguous; j++) {
+      ident_t name = vlog_ident(vlog_stmt(s, j));
+      if (w->inst != NULL && name != vlog_ident(w->inst))
+         continue;
+
       tb_trim(w->tb, len);
-      tb_istr(w->tb, vlog_ident(vlog_stmt(s, j)));
+      tb_istr(w->tb, name);
 
       vlog_node_t m = vlog_config_bound_mod(w->config, w->mod,
                                             tb_get(w->tb), w->find, w->ctx);
@@ -3484,10 +3489,12 @@ static void vlog_config_walk(config_walk_t *w, vlog_node_t container)
 
 vlog_node_t vlog_config_inst_mod(vlog_node_t config, vlog_node_t body,
                                  ident_t path, vlog_node_t list,
-                                 vlog_find_cell_fn_t find, void *ctx)
+                                 vlog_node_t inst, vlog_find_cell_fn_t find,
+                                 void *ctx)
 {
-   // The module configuration CONFIG binds every instance of LIST to
-   // (33.4), or NULL when they are bound to different modules.  LIST is
+   // The module configuration CONFIG binds instance INST of LIST to, or
+   // with INST NULL every instance of it (33.4), or NULL when they are
+   // bound to different modules.  LIST is
    // in BODY, also in a generate construct of it, and the instances of
    // BODY are at PATH (NULL for none) as elab_config_bind forms it: an
    // instance clause for the path of an instance of LIST wins over the
@@ -3528,6 +3535,7 @@ vlog_node_t vlog_config_inst_mod(vlog_node_t config, vlog_node_t body,
       config_walk_t w = {
          .config = config,
          .list   = list,
+         .inst   = inst,
          .mod    = mod,
          .tb     = tb,
          .find   = find,
@@ -3555,8 +3563,11 @@ vlog_node_t vlog_config_inst_mod(vlog_node_t config, vlog_node_t body,
       ident_t last = dot != NULL ? ident_new(dot + 1) : vlog_ident(r);
 
       for (int j = 0; j < ninsts; j++) {
-         if (vlog_ident(vlog_stmt(list, j)) == last
-             && (*find)(vlog_config_cell(vlog_ident2(r)), ctx) != mod)
+         vlog_node_t sj = vlog_stmt(list, j);
+         if (inst != NULL && sj != inst)
+            continue;
+         else if (vlog_ident(sj) == last
+                  && (*find)(vlog_config_cell(vlog_ident2(r)), ctx) != mod)
             return NULL;
       }
    }

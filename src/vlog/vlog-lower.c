@@ -41144,21 +41144,16 @@ static void vlog_scan_stmt_driven_inputs(vlog_node_t mod, vlog_node_t scope,
 
    case V_INST_LIST:
       {
-         vlog_node_t sub_mod = vlog_island_inst_mod(s);
-         if (sub_mod != NULL && vlog_kind(sub_mod) != V_MODULE)
-            sub_mod = NULL;
-
-         const int nports = sub_mod != NULL ? vlog_ports(sub_mod) : 0;
-         const int ndecls = sub_mod != NULL ? vlog_decls(sub_mod) : 0;
-         const bool has_iface = vlog_has_iface_port(sub_mod);
-         bool *covered LOCAL =
-            nports > 0 ? xcalloc_array(nports, sizeof(bool)) : NULL;
-
          const int ninst = vlog_stmts(s);
          for (int i = 0; i < ninst; i++) {
             vlog_node_t inst = vlog_stmt(s, i);
             if (vlog_kind(inst) != V_MOD_INST)
                continue;
+
+            // A configuration may bind each instance to another module
+            vlog_node_t sub_mod = vlog_island_inst_mod(s, inst);
+            if (sub_mod != NULL && vlog_kind(sub_mod) != V_MODULE)
+               sub_mod = NULL;
 
             if (sub_mod == NULL) {
                const int nconns = vlog_params(inst);
@@ -41170,8 +41165,11 @@ static void vlog_scan_stmt_driven_inputs(vlog_node_t mod, vlog_node_t scope,
                continue;
             }
 
-            if (covered != NULL)
-               memset(covered, 0, nports * sizeof(bool));
+            const int nports = vlog_ports(sub_mod);
+            const int ndecls = vlog_decls(sub_mod);
+            const bool has_iface = vlog_has_iface_port(sub_mod);
+            bool *covered LOCAL =
+               nports > 0 ? xcalloc_array(nports, sizeof(bool)) : NULL;
 
             vlog_node_t wildcard = NULL;
             bool seen_named = false;
@@ -41314,21 +41312,16 @@ static bool vlog_port_drives_actual(vlog_node_t mod, vlog_node_t port,
 static void vlog_count_inst_list_drivers(driver_count_t *c, vlog_node_t scope,
                                          vlog_node_t v)
 {
-   vlog_node_t mod = vlog_island_inst_mod(v);
-   if (mod != NULL && vlog_kind(mod) != V_MODULE)
-      mod = NULL;
-
-   const int nports = mod != NULL ? vlog_ports(mod) : 0;
-   const int ndecls = mod != NULL ? vlog_decls(mod) : 0;
-   const bool has_iface = vlog_has_iface_port(mod);
-
-   bool *covered LOCAL = nports > 0 ? xcalloc_array(nports, sizeof(bool)) : NULL;
-
    const int ninst = vlog_stmts(v);
    for (int i = 0; i < ninst; i++) {
       vlog_node_t inst = vlog_stmt(v, i);
       if (vlog_kind(inst) != V_MOD_INST)
          continue;
+
+      // A configuration may bind each instance to another module
+      vlog_node_t mod = vlog_island_inst_mod(v, inst);
+      if (mod != NULL && vlog_kind(mod) != V_MODULE)
+         mod = NULL;
 
       const int64_t inst_count = vlog_inst_array_count(inst);
 
@@ -41344,8 +41337,11 @@ static void vlog_count_inst_list_drivers(driver_count_t *c, vlog_node_t scope,
          continue;
       }
 
-      if (covered != NULL)
-         memset(covered, 0, nports * sizeof(bool));
+      const int nports = vlog_ports(mod);
+      const int ndecls = vlog_decls(mod);
+      const bool has_iface = vlog_has_iface_port(mod);
+      bool *covered LOCAL =
+         nports > 0 ? xcalloc_array(nports, sizeof(bool)) : NULL;
 
       vlog_node_t wildcard = NULL;
       bool seen_named = false;
@@ -41633,17 +41629,17 @@ static void vlog_find_assigned_cb(vlog_node_t v, void *ctx)
       {
          // A net connected to an inout port (or an internally driven input
          // port) of an instance may be driven there too
-         vlog_node_t mod = vlog_island_inst_mod(v);
-         if (mod == NULL || vlog_kind(mod) != V_MODULE)
-            break;   // Interfaces are modules with VLOG_F_INTERFACE
-         const int nports = vlog_ports(mod);
-         const int ndecls = vlog_decls(mod);
-         const bool has_iface = vlog_has_iface_port(mod);
          const int ninst = vlog_stmts(v);
          for (int i = 0; i < ninst; i++) {
             vlog_node_t inst = vlog_stmt(v, i);
             if (vlog_kind(inst) != V_MOD_INST)
                continue;
+            vlog_node_t mod = vlog_island_inst_mod(v, inst);
+            if (mod == NULL || vlog_kind(mod) != V_MODULE)
+               continue;   // Interfaces are modules with VLOG_F_INTERFACE
+            const int nports = vlog_ports(mod);
+            const int ndecls = vlog_decls(mod);
+            const bool has_iface = vlog_has_iface_port(mod);
             const int nconns = vlog_params(inst);
             bool named = false;
             int pos = 0;
@@ -41704,19 +41700,20 @@ static void vlog_walk_watchers_stmt(vlog_node_t s, const watch_walk_t *w)
       break;
    case V_INST_LIST:
       {
-         vlog_node_t mod = vlog_island_inst_mod(s);
-         if (mod != NULL && vlog_kind(mod) != V_MODULE)
-            mod = NULL;
-
-         const int nports = mod != NULL ? vlog_ports(mod) : 0;
-         const int ndecls = mod != NULL ? vlog_decls(mod) : 0;
-         const bool has_iface = vlog_has_iface_port(mod);
-
          const int ninsts = vlog_stmts(s);
          for (int i = 0; i < ninsts; i++) {
             vlog_node_t inst = vlog_stmt(s, i);
             if (vlog_kind(inst) != V_MOD_INST)
                continue;
+
+            // A configuration may bind each instance to another module
+            vlog_node_t mod = vlog_island_inst_mod(s, inst);
+            if (mod != NULL && vlog_kind(mod) != V_MODULE)
+               mod = NULL;
+
+            const int nports = mod != NULL ? vlog_ports(mod) : 0;
+            const int ndecls = mod != NULL ? vlog_decls(mod) : 0;
+            const bool has_iface = vlog_has_iface_port(mod);
 
             bool named = false;
             int pos = 0;

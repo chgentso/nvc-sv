@@ -179,12 +179,14 @@ static vlog_node_t reheat_find_cell(ident_t cell, void *arg)
    return (mod != NULL && vlog_kind(mod) == V_MODULE) ? mod : NULL;
 }
 
-static vlog_node_t reheat_find_mod(vlog_node_t list, void *arg)
+static vlog_node_t reheat_find_mod(vlog_node_t list, vlog_node_t inst,
+                                   void *arg)
 {
    return reheat_find_cell(vlog_ident(list), arg);
 }
 
-static vlog_node_t reheat_config_find_mod(vlog_node_t list, void *arg)
+static vlog_node_t reheat_config_find_mod(vlog_node_t list, vlog_node_t inst,
+                                          void *arg)
 {
    // As elab_island_find_mod for a design elaborated through a
    // configuration, with the path of the first instance of the body
@@ -192,7 +194,7 @@ static vlog_node_t reheat_config_find_mod(vlog_node_t list, void *arg)
    vlog_node_t body = vlog_island_find_body();
    ident_t path = body != NULL ? hash_get(reheat_config_paths, body) : NULL;
    return vlog_config_inst_mod(reheat_config, path != NULL ? body : NULL,
-                               path, list, reheat_find_cell, arg);
+                               path, list, inst, reheat_find_cell, arg);
 }
 
 static bool reheat_is_vhdl_shim(tree_t b)
