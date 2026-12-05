@@ -3390,7 +3390,8 @@ static const char *modtypes[] = {"module",
                                  "vhdl_for_generate",
                                  "vhdl_if_generate",
                                  "vhdl_generate",
-                                 "vhdl_package"};
+                                 "vhdl_package",
+                                 "sv_array"};
 
 static const char *attrtypes[] = {"misc", "array", "enum", "class"};
 

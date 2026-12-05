@@ -121,6 +121,7 @@ static bool started_as_nvc(const char *argv0)
 
 static int process_command(int argc, char **argv, cmd_state_t *state);
 static int parse_int(const char *str);
+static size_t parse_size(const char *str);
 static jit_t *get_jit(cmd_state_t *state);
 
 static ident_t to_unit_name_in(const char *str, lib_t *lib)
@@ -357,6 +358,7 @@ enum {
    OPT_CLI_ACCESS_FILE,
    OPT_CLI_ACCESS_REPORT,
    OPT_CLI_STATUS_FILE,
+   OPT_CLI_DUMP_ARRAYS_BITS,
 };
 
 static void parse_rtl_islands_option(const char *arg)
@@ -1654,6 +1656,7 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
       { "exclude",       required_argument, 0, 'e' },
       { "exit-severity", required_argument, 0, 'x' },
       { "dump-arrays",   optional_argument, 0, 'a' },
+      { "dump-arrays-bits", required_argument, 0, OPT_CLI_DUMP_ARRAYS_BITS },
       { "load",          required_argument, 0, 'l' },
       { "sv-lib",        required_argument, 0, 'Q' },
       { "vhpi-debug",    no_argument,       0, 'D' },
@@ -1849,6 +1852,11 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
          break;
       case OPT_CLI_ACCESS_REPORT:
          access_set_report(optarg);
+         break;
+      case OPT_CLI_DUMP_ARRAYS_BITS:
+         // Zero for no limit
+         opt_set_size(OPT_DUMP_ARRAYS_BITS,
+                      strcmp(optarg, "0") == 0 ? 0 : parse_size(optarg));
          break;
       case OPT_CLI_STATUS_FILE:
          if (*optarg == '\0')
@@ -3435,7 +3443,11 @@ static void usage(void)
            { "--access-report[=FILE]",
              "List the visibility of every signal and why" },
            { "--dump-arrays[=N]",
-             "Include nested arrays with up to N elements in waveform dump" },
+             "Include nested arrays and SystemVerilog memories with up to N "
+             "elements in waveform dump" },
+           { "--dump-arrays-bits=N",
+             "Leave out of the waveform dump arrays of more than N bits "
+             "(default 1M, 16 times as many in total; 0 for no limit)" },
            { "--exclude=GLOB",
              "Exclude signals matching GLOB from waveform dump" },
            { "--exit-severity={note,warning,error,failure}",

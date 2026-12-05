@@ -3821,3 +3821,5 @@ svsim_udpin1    shell
 svsim_link1     shell
 svsim_fwdobs1   shell
 wave_arrdiff1   shell
+wave_vlog_mem4  shell
+wave_vlog_mem5  shell

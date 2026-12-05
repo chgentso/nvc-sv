@@ -3597,3 +3597,33 @@ bool vlog_config_has_inst_rules(vlog_node_t config, ident_t path)
 
    return false;
 }
+
+bool vlog_unpacked_size(vlog_node_t decl, uint64_t *length, uint64_t *bits)
+{
+   // The number of elements of the first dimension and of bits in all of
+   // a Verilog unpacked array of a fixed size
+
+   const int nranges = vlog_ranges(decl);
+   if (nranges == 0 || !vlog_has_type(decl))
+      return false;
+
+   uint64_t count = vlog_size(vlog_type(decl));
+   if (count == 0)
+      return false;
+
+   for (int i = 0; i < nranges; i++) {
+      vlog_node_t r = vlog_range(decl, i);
+      int64_t left, right;
+      if (vlog_subkind(r) != V_DIM_UNPACKED || !vlog_bounds(r, &left, &right))
+         return false;
+
+      const uint64_t dlen = llabs(left - right) + 1;
+      if (i == 0)
+         *length = dlen;
+      if ((count *= dlen) > UINT32_MAX)
+         return false;
+   }
+
+   *bits = count;
+   return true;
+}

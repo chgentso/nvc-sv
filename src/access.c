@@ -18,6 +18,8 @@
 #include "util.h"
 #include "access.h"
 #include "array.h"
+#include "rt/wave.h"
+#include "vlog/vlog-util.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -40,6 +42,7 @@ typedef struct {
 typedef struct {
    char *glob;
    bool  include;
+   bool  exact;     // No wildcard
 } wave_glob_t;
 
 enum { GROUP_EXPLICIT, GROUP_WAVE, GROUP_READ_ALL };
@@ -237,7 +240,11 @@ void access_imply_wave_glob(const char *glob, bool include, const char *why)
          tb_append(tb2, *p);
    }
 
-   wave_glob_t wg = { .glob = tb_claim(tb2), .include = include };
+   wave_glob_t wg = {
+      .glob    = tb_claim(tb2),
+      .include = include,
+      .exact   = strchr(glob, '*') == NULL,
+   };
    APUSH(wave_globs, wg);
 }
 
@@ -424,9 +431,25 @@ access_level_t access_match_path(const char *path, const char **why)
    return match_path(path, true, why);
 }
 
-access_level_t access_match_path_nowave(const char *path, const char **why)
+access_level_t access_match_memory(const char *path, vlog_node_t decl,
+                                   const char **why)
 {
-   return match_path(path, false, why);
+   // The waveform dump writes a memory within the limits of --dump-arrays
+   // or when an include glob names it exactly
+
+   bool dumped = false;
+   if (wave_why != NULL) {
+      for (int i = 0; i < wave_globs.count && !dumped; i++) {
+         const wave_glob_t *wg = &(wave_globs.items[i]);
+         dumped = wg->include && wg->exact && strcmp(wg->glob, path) == 0;
+      }
+
+      uint64_t length, bits;
+      if (!dumped && vlog_unpacked_size(decl, &length, &bits))
+         dumped = wave_array_in_limits(length, bits);
+   }
+
+   return match_path(path, dumped, why);
 }
 
 void access_set_report(const char *fname)

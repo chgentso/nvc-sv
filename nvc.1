@@ -1107,11 +1107,32 @@ Writes the visibility of every signal and the reason for it to
 or to standard output.
 .\" --dump-arrays
 .It Fl \-dump-arrays Ns Op =N
-Include memories and nested arrays in the waveform data.  This is
-disabled by default as it can have significant performance, memory, and
-disk space overhead.  With optional argument
+Include memories and nested arrays in the waveform data, VHDL arrays of
+composite types and SystemVerilog unpacked arrays of vectors alike.  This
+is disabled by default as it can have significant performance, memory,
+and disk space overhead.  With optional argument
 .Ar N
-only arrays with up to this many elements will be dumped.
+only arrays with up to this many elements in their first dimension will
+be dumped.  Arrays over the size limit of
+.Fl \-dump-arrays-bits
+are also left out, and one note lists those which were not dumped.  An
+.Fl \-include
+glob without wildcards which names an array exactly dumps it whatever its
+size, even without this option.  Each dimension of a SystemVerilog memory
+is a scope of the FST type for SystemVerilog arrays, which waveform
+viewers can show as a memory.
+.\" --dump-arrays-bits
+.It Fl \-dump-arrays-bits Ns = Ns Ar N
+The largest array in bits that
+.Fl \-dump-arrays
+dumps, with an optional
+.Ql k ,
+.Ql m
+or
+.Ql g
+suffix.  The arrays it dumps have at most 16 times as many bits in
+total.  The default is 1M bits per array and 16M in total; 0 removes the
+limits.
 .\" --exit-severity
 .It Fl \-exit-severity Ns = Ns Ar level
 Terminate the simulation after an assertion failures (including Verilog

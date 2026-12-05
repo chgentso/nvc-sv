@@ -24,3 +24,12 @@ cat > expect.txt <<EOT
 #3000000 wave_arrdiff1.n[0] 00000000000000000000000000000001
 EOT
 diff -u expect.txt a.dump
+
+# Over the limit of --dump-arrays-bits an array is left out with a note,
+# unless an include names it exactly
+nvc -r --wave=b.fst --dump-arrays --dump-arrays-bits=4 \
+    --include=':wave_arrdiff1:*' --include=':wave_arrdiff1:n' \
+    wave_arrdiff1 > b.out 2>&1
+grep -qF 'Note: not dumped to the waveform: 1 array over the limits of --dump-arrays (4 bits per array and 64 in total): :wave_arrdiff1:s;' b.out
+fstdump -o b.dump b.fst
+grep -v 'wave_arrdiff1.s' a.dump | diff -u - b.dump

@@ -208,6 +208,11 @@ details of each option.  Known limits are in [TODO.md](TODO.md).
 - `--wave-flush` keeps the FST file written by `--wave` readable while
   the simulation runs.  FST value-change blocks are compressed on a writer
   thread and island signals are read directly.
+- `--dump-arrays` also dumps SystemVerilog memories (unpacked arrays of
+  vectors) in every engine, as FST scopes of SystemVerilog array type, within
+  the size limits of `--dump-arrays-bits` (1M bits per array, 16M in total);
+  an exact `--include` dumps one memory whatever its size.  Only the elements
+  which changed are written.
 
 ## Simulation speed
 

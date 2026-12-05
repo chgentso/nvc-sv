@@ -122,6 +122,22 @@ typedef struct {
    bool        end_of_record;
 } gtkw_writer_t;
 
+// Arrays which are not dumped, listed in one note at the end of the setup
+typedef struct {
+   unsigned  count;
+   char     *names[4];   // The first few
+} skip_list_t;
+
+typedef enum {
+   ARRAY_DUMP,
+   ARRAY_OFF,        // Without --dump-arrays
+   ARRAY_OVERSIZE,   // Over the limits of --dump-arrays and its bits
+} array_policy_t;
+
+// The total of the bits of the arrays dumped by --dump-arrays is at most
+// this many times the limit for one array
+#define ARRAY_TOTAL_FACTOR 16
+
 typedef struct _wave_dumper {
    tree_t         top;
    void          *fst_ctx;
@@ -145,8 +161,9 @@ typedef struct _wave_dumper {
    unsigned       tap_free;
    void          *scratch;     // Reused by the format callbacks
    size_t         scratch_size;
-   unsigned       nskipped;     // Unpacked arrays which are not dumped
-   char          *skipped[4];   // Names of the first few
+   skip_list_t    skipped;      // Memories left out without --dump-arrays
+   skip_list_t    oversize;     // Arrays over the limits of --dump-arrays
+   uint64_t       array_bits;   // Dumped by --dump-arrays so far
 } wave_dumper_t;
 
 static glob_array_t incl;
@@ -157,14 +174,129 @@ static void fst_process_signal(wave_dumper_t *wd, rt_scope_t *scope, tree_t d,
                                type_t type, text_buf_t *tb);
 static bool wave_should_dump(rt_scope_t *scope, ident_t id);
 
-static bool should_dump_array(tree_t where, unsigned length)
+static void wave_object_path(rt_scope_t *scope, ident_t id, text_buf_t *tb)
 {
-   const unsigned limit = opt_get_int(OPT_DUMP_ARRAYS);
-   if (limit > 0 && length <= limit)
+   get_path_name(scope, tb);
+   tb_append(tb, ':');
+   tb_istr(tb, id);
+   tb_downcase(tb);
+}
+
+static bool wave_exact_include(rt_scope_t *scope, ident_t id)
+{
+   // An include glob with no wildcard which names this object
+
+   if (incl.count == 0)
+      return false;
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   wave_object_path(scope, id, tb);
+
+   for (int i = 0; i < incl.count; i++) {
+      if (strchr(incl.items[i].text, '*') == NULL
+          && strcmp(incl.items[i].text, tb_get(tb)) == 0)
+         return true;
+   }
+
+   return false;
+}
+
+static void skip_list_add(skip_list_t *l, rt_scope_t *scope, ident_t id)
+{
+   if (l->count < ARRAY_LEN(l->names)) {
+      // The name as an include glob matches it
+      LOCAL_TEXT_BUF path = tb_new();
+      wave_object_path(scope, id, path);
+      l->names[l->count] = tb_claim(path);
+   }
+   l->count++;
+}
+
+static void skip_list_names(skip_list_t *l, text_buf_t *tb)
+{
+   const unsigned nshown = MIN(l->count, ARRAY_LEN(l->names));
+   for (unsigned i = 0; i < nshown; i++) {
+      tb_printf(tb, "%s%s", i > 0 ? ", " : "", l->names[i]);
+      free(l->names[i]);
+      l->names[i] = NULL;
+   }
+   if (l->count > nshown)
+      tb_printf(tb, " and %u more", l->count - nshown);
+}
+
+static void wave_skip_notes(wave_dumper_t *wd)
+{
+   if (wd->skipped.count > 0) {
+      const unsigned n = wd->skipped.count;
+      LOCAL_TEXT_BUF tb = tb_new();
+      skip_list_names(&(wd->skipped), tb);
+      notef("not dumped to the waveform: %u unpacked array%s (memories): %s; "
+            "pass $bold$--dump-arrays$$ to include %s or $bold$--include$$ "
+            "with the full name of one", n, n == 1 ? "" : "s", tb_get(tb),
+            n == 1 ? "it" : "them");
+      wd->skipped.count = 0;
+   }
+
+   if (wd->oversize.count > 0) {
+      const unsigned n = wd->oversize.count;
+      LOCAL_TEXT_BUF tb = tb_new();
+      skip_list_names(&(wd->oversize), tb);
+
+      LOCAL_TEXT_BUF limits = tb_new();
+      const int max_length = opt_get_int(OPT_DUMP_ARRAYS);
+      if (max_length < INT_MAX)
+         tb_printf(limits, "%d elements, ", max_length);
+      const size_t max_bits = opt_get_size(OPT_DUMP_ARRAYS_BITS);
+      tb_printf(limits, "%zu bits per array and %zu in total", max_bits,
+                max_bits * ARRAY_TOTAL_FACTOR);
+
+      notef("not dumped to the waveform: %u array%s over the limits of "
+            "$bold$--dump-arrays$$ (%s): %s; raise them with "
+            "$bold$--dump-arrays-bits$$ or pass $bold$--include$$ with the "
+            "full name of one", n, n == 1 ? "" : "s", tb_get(limits),
+            tb_get(tb));
+      wd->oversize.count = 0;
+   }
+}
+
+static array_policy_t wave_array_policy(wave_dumper_t *wd, rt_scope_t *scope,
+                                        ident_t id, uint64_t length,
+                                        uint64_t bits)
+{
+   // Whether an array of LENGTH elements in the first dimension and BITS
+   // bits in all is dumped: an include which names it exactly overrides
+   // the limits of --dump-arrays and the total of the arrays it dumps
+
+   if (wave_exact_include(scope, id))
+      return ARRAY_DUMP;
+   else if (opt_get_int(OPT_DUMP_ARRAYS) <= 0)
+      return ARRAY_OFF;
+   else if (!wave_array_in_limits(length, bits))
+      return ARRAY_OVERSIZE;
+
+   const size_t max_bits = opt_get_size(OPT_DUMP_ARRAYS_BITS);
+   if (max_bits > 0 && wd->array_bits + bits > max_bits * ARRAY_TOTAL_FACTOR)
+      return ARRAY_OVERSIZE;
+
+   wd->array_bits += bits;
+   return ARRAY_DUMP;
+}
+
+static bool should_dump_array(wave_dumper_t *wd, rt_scope_t *scope,
+                              tree_t where, unsigned length, uint64_t bits)
+{
+   switch (wave_array_policy(wd, scope, tree_ident(where), length, bits)) {
+   case ARRAY_DUMP:
       return true;
+   case ARRAY_OVERSIZE:
+      skip_list_add(&(wd->oversize), scope, tree_ident(where));
+      return false;
+   case ARRAY_OFF:
+      break;
+   }
 
    static bool warned = false;
-   if (warned || limit > 0)
+   if (warned)
       return false;
 
    notef("arrays of composite types such as %pT are not dumped by default, "
@@ -841,6 +973,33 @@ static void fst_get_array_range(wave_dumper_t *wd, type_t type,
    assert(*length >= 0 && *length < UINT32_MAX);
 }
 
+static unsigned fst_scalar_bits(const fst_type_t *ft)
+{
+   // The bits of one scalar element counted against the limits of
+   // --dump-arrays-bits
+
+   if (ft->size > 0)
+      return ft->size;
+#if !USE_FST_ENUMS
+   else if (ft->fn == fst_fmt_enum)
+      return MAX(1, bits_for_range(0, ft->u.literals.count - 1));
+#endif
+   else
+      return 64;
+}
+
+static uint64_t fst_scope_scalars(rt_scope_t *scope)
+{
+   // The scalar elements of the signals of an array of records
+
+   uint64_t count = 0;
+   for (int i = 0; i < scope->signals.count; i++)
+      count += signal_width(scope->signals.items[i]);
+   for (int i = 0; i < scope->children.count; i++)
+      count += fst_scope_scalars(scope->children.items[i]);
+   return count;
+}
+
 static fstHandle fst_create_handle(wave_dumper_t *wd, fst_data_t *data,
                                    const char *name, enum fstVarDir dir,
                                    type_t type, fstHandle alias)
@@ -929,7 +1088,8 @@ static void fst_create_array_var(wave_dumper_t *wd, tree_t d, rt_signal_t *s,
       if (wd->gtkw != NULL)
          fprintf(wd->gtkw->file, "%s.%s\n", tb_get(wd->gtkw->hier), tb_get(tb));
    }
-   else if (!should_dump_array(d, length))
+   else if (!should_dump_array(wd, s->parent, d, length,
+                               (uint64_t)signal_width(s) * fst_scalar_bits(ft)))
       return;   // Dumping memories and nested arrays can be slow
    else if (type_is_record(elem))
       return;   // Not yet supported
@@ -1234,7 +1394,8 @@ static void fst_process_signal(wave_dumper_t *wd, rt_scope_t *scope, tree_t d,
    }
    else {
       rt_scope_t *sub = child_scope(scope, d);
-      if (sub != NULL && should_dump_array(d, sub->children.count))
+      if (sub != NULL && should_dump_array(wd, scope, d, sub->children.count,
+                                           fst_scope_scalars(sub)))
          fst_create_record_array_var(wd, d, sub, type, 0, 0,
                                      sub->children.count, "", tb);
    }
@@ -1632,6 +1793,243 @@ static bool fst_port_has_map(tree_t block, vlog_node_t v)
    return false;
 }
 
+static void fst_vlog_array_scope(wave_dumper_t *wd, const char *name,
+                                 const fst_dim_t *dim)
+{
+   // The bounds attribute which other tools write tells viewers that the
+   // elements are not the bits of a vector.  The VCD output has no such
+   // attribute.
+   if (wd->vcdfile == NULL) {
+      const uint64_t bounds = ((uint64_t)(uint32_t)dim->msb << 32)
+         | (uint32_t)dim->lsb;
+      fstWriterSetAttrBegin(wd->fst_ctx, FST_AT_ARRAY, FST_AR_UNPACKED,
+                            "bounds", bounds);
+   }
+
+   fstWriterSetScope(wd->fst_ctx, FST_ST_SV_ARRAY, name, NULL);
+}
+
+static void fst_vlog_array_upscope(wave_dumper_t *wd)
+{
+   fstWriterSetUpscope(wd->fst_ctx);
+
+   if (wd->vcdfile == NULL)
+      fstWriterSetAttrEnd(wd->fst_ctx);
+}
+
+typedef struct {
+   const fst_data_t *data;
+   fstHandle        *handles;   // Set to the new variables
+   const fstHandle  *alias;     // Or the variables they alias
+   const fst_dim_t  *dims;
+   int               ndims;
+   const char       *suffix;
+   bool              scopes;    // Emit the nested scopes
+   bool              leaves;    // Emit the variables
+   int               pos;
+} fst_mem_ctx_t;
+
+static void fst_create_vlog_elems(wave_dumper_t *wd, fst_mem_ctx_t *ctx,
+                                  int curdim, text_buf_t *tb)
+{
+   const size_t pfxlen = tb_len(tb);
+   const fst_dim_t *d = &(ctx->dims[curdim]);
+
+   for (int64_t i = 0; i < d->length; i++) {
+      const int64_t index = d->msb + (d->dir == RANGE_TO ? i : -i);
+
+      tb_trim(tb, pfxlen);
+      tb_printf(tb, "[%"PRIi64"]", index);
+
+      if (curdim == ctx->ndims - 1) {
+         if (!ctx->leaves)
+            continue;
+
+         const size_t elen = tb_len(tb);
+         tb_cat(tb, ctx->suffix);
+
+         const fstHandle h = fstWriterCreateVar2(
+            wd->fst_ctx, ctx->data->type->vartype, FST_VD_IMPLICIT,
+            ctx->data->size, tb_get(tb),
+            ctx->alias != NULL ? ctx->alias[ctx->pos] : 0, NULL,
+            FST_SVT_NONE, ctx->data->type->sdt);
+
+         if (ctx->handles != NULL)
+            ctx->handles[ctx->pos] = h;
+         ctx->pos++;
+
+         tb_trim(tb, elen);
+      }
+      else if (ctx->scopes) {
+         char name[32];
+         checked_sprintf(name, sizeof(name), "[%"PRIi64"]", index);
+         fst_vlog_array_scope(wd, name, &(ctx->dims[curdim + 1]));
+         fst_create_vlog_elems(wd, ctx, curdim + 1, tb);
+         fst_vlog_array_upscope(wd);
+      }
+      else
+         fst_create_vlog_elems(wd, ctx, curdim + 1, tb);
+   }
+
+   tb_trim(tb, pfxlen);
+}
+
+static void fst_create_vlog_memory(wave_dumper_t *wd, const fst_data_t *data,
+                                   fstHandle *handles, const fstHandle *alias,
+                                   vlog_node_t v, vlog_node_t d0,
+                                   text_buf_t *tb)
+{
+   // Each dimension of a memory is a scope of SystemVerilog array type
+   // which waveform viewers can show as a memory, a nested dimension named
+   // by its index alone.  The variables have the full name of the element
+   // and the packed range, as other tools write them, and viewers split
+   // the indices of the name into the scopes of the array.  That takes the
+   // index of an element which is the same as the index of its enclosing
+   // scope for a range of bits, so the elements of a memory of vectors of
+   // several dimensions are declared outside the scopes, which viewers
+   // merge with the scopes of the same names.
+
+   const int ndims = vlog_ranges(v);
+   fst_dim_t *dims LOCAL = xmalloc_array(ndims, sizeof(fst_dim_t));
+   for (int i = 0; i < ndims; i++) {
+      int64_t left, right;
+      vlog_bounds(vlog_range(v, i), &left, &right);
+      dims[i].msb    = left;
+      dims[i].lsb    = right;
+      dims[i].dir    = left <= right ? RANGE_TO : RANGE_DOWNTO;
+      dims[i].length = llabs(left - right) + 1;
+   }
+
+   char suffix[64] = "";
+   if (d0 != NULL && data->size > 1) {
+      int64_t left, right;
+      vlog_bounds(d0, &left, &right);
+      checked_sprintf(suffix, sizeof(suffix), "[%"PRIi64":%"PRIi64"]",
+                      left, right);
+   }
+
+   const bool outside = ndims > 1 && data->size > 1;
+
+   fst_mem_ctx_t ctx = {
+      .data    = data,
+      .handles = handles,
+      .alias   = alias,
+      .dims    = dims,
+      .ndims   = ndims,
+      .suffix  = suffix,
+      .scopes  = true,
+      .leaves  = !outside,
+   };
+
+   tb_rewind(tb);
+   tb_istr(tb, vlog_ident(v));
+
+   fst_vlog_array_scope(wd, tb_get(tb), &(dims[0]));
+   fst_create_vlog_elems(wd, &ctx, 0, tb);
+   fst_vlog_array_upscope(wd);
+
+   if (outside) {
+      ctx.scopes = false;
+      ctx.leaves = true;
+      fst_create_vlog_elems(wd, &ctx, 0, tb);
+   }
+
+   assert(ctx.pos == data->count);
+}
+
+static void fst_process_vlog_memory(wave_dumper_t *wd, rt_scope_t *scope,
+                                    tree_t block, tree_t wrap, vlog_node_t v,
+                                    text_buf_t *tb)
+{
+   // An unpacked array of vectors (a memory) is a signal of all its
+   // elements, dumped within the limits of --dump-arrays.  This is decided
+   // from the declaration so the notes are the same whichever engine
+   // holds the memory.
+
+   uint64_t length, bits;
+   if (!vlog_unpacked_size(v, &length, &bits))
+      return;   // Not of a fixed size
+
+   vlog_node_t type = vlog_type(v), d0 = NULL;
+   data_type_t dt;
+   if (!fst_vlog_vector(type, &dt, &d0))
+      return;
+
+   fst_type_t *ft = fst_get_data_type(wd, dt);
+   if (ft == NULL)
+      return;
+
+   switch (wave_array_policy(wd, scope, vlog_ident(v), length, bits)) {
+   case ARRAY_DUMP:
+      break;
+   case ARRAY_OFF:
+      skip_list_add(&(wd->skipped), scope, vlog_ident(v));
+      return;
+   case ARRAY_OVERSIZE:
+      skip_list_add(&(wd->oversize), scope, vlog_ident(v));
+      return;
+   }
+
+   const unsigned esize = ft->size * vlog_size(type);
+   const unsigned count = bits / vlog_size(type);
+
+   rt_signal_t *s = find_signal(scope, wrap, NULL);
+
+   // A port shares the memory connected to it in the parent and is shown
+   // as an alias of the same elements
+   const fst_data_t *pd = NULL;
+   if (s != NULL) {
+      rt_watch_t *w = find_watch(&(s->nexus), fst_event_cb);
+      if (w != NULL)
+         pd = w->user_data;
+   }
+   else {
+      unsigned soff, swidth;
+      rt_signal_t *ssig;
+      pd = fst_port_source(wd, scope, block, v, &soff, &swidth, &ssig);
+      if (pd != NULL && swidth > 0)
+         return;
+   }
+
+   if (pd != NULL) {
+      if (pd->count != count || pd->size != esize)
+         return;
+
+      if (wd->vlog_data != NULL)
+         hash_put(wd->vlog_data, v, (void *)pd);
+
+      fst_create_vlog_memory(wd, pd, NULL, pd->handle, v, d0, tb);
+      return;
+   }
+   else if (s == NULL)
+      return;
+   else if ((s->shared.flags & SIG_F_PACKED)
+            || signal_width(s) != (uint64_t)count * esize)
+      return;   // Not the layout of a memory
+
+   fst_data_t *data = xcalloc_flex(sizeof(fst_data_t), count,
+                                   sizeof(fstHandle));
+   data->type   = ft;
+   data->count  = count;
+   data->size   = esize;
+   data->dumper = wd;
+   data->decl   = wrap;
+   data->signal = s;
+
+   fst_create_vlog_memory(wd, data, data->handle, NULL, v, d0, tb);
+
+   // One watch on the whole signal: the elements which changed are found
+   // when it runs (wave_next_changed)
+   data->watch = watch_new(wd->model, fst_event_cb, data, WATCH_POSTPONED, 1);
+   model_set_event_cb(wd->model, s, 0, signal_width(s), data->watch);
+
+   APUSH(wd->dumped, data);
+
+   if (wd->vlog_data == NULL)
+      wd->vlog_data = hash_new(64);
+   hash_put(wd->vlog_data, v, data);
+}
+
 static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
                                 tree_t block, tree_t wrap, vlog_node_t v,
                                 text_buf_t *tb)
@@ -1649,16 +2047,7 @@ static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
    }
 
    if (vlog_ranges(v) > 0) {
-      // Unpacked array: not supported.  This is decided from the declaration
-      // so the note is the same whichever engine holds the memory
-      if (wd->nskipped < ARRAY_LEN(wd->skipped)) {
-         LOCAL_TEXT_BUF path = tb_new();
-         get_path_name(scope, path);
-         tb_append(path, ':');
-         tb_istr(path, vlog_ident(v));
-         wd->skipped[wd->nskipped] = tb_claim(path);
-      }
-      wd->nskipped++;
+      fst_process_vlog_memory(wd, scope, block, wrap, v, tb);
       return;
    }
 
@@ -2092,21 +2481,7 @@ void wave_dumper_restart(wave_dumper_t *wd, rt_model_t *m, jit_t *jit)
       wd->gtkw = NULL;
    }
 
-   if (wd->nskipped > 0) {
-      LOCAL_TEXT_BUF tb = tb_new();
-      const unsigned nshown = MIN(wd->nskipped, ARRAY_LEN(wd->skipped));
-      for (unsigned i = 0; i < nshown; i++) {
-         tb_printf(tb, "%s%s", i > 0 ? ", " : "", wd->skipped[i]);
-         free(wd->skipped[i]);
-         wd->skipped[i] = NULL;
-      }
-      if (wd->nskipped > nshown)
-         tb_printf(tb, " and %u more", wd->nskipped - nshown);
-
-      notef("not dumped to the waveform: %u unpacked array%s (memories): %s",
-            wd->nskipped, wd->nskipped == 1 ? "" : "s", tb_get(tb));
-      wd->nskipped = 0;
-   }
+   wave_skip_notes(wd);
 
    if (wd->dumped.count == 0)
       warnf("no signals are selected for the waveform dump");

@@ -19,6 +19,7 @@
 #define _RT_WAVE_H
 
 #include "prim.h"
+#include "option.h"
 
 typedef enum {
    WAVE_FORMAT_FST,
@@ -42,5 +43,18 @@ void wave_include_file(const char *base);
 // The --include and --exclude globs and those of the include files
 typedef void (*wave_glob_fn_t)(const char *glob, bool include, void *ctx);
 void wave_glob_iter(wave_glob_fn_t fn, void *ctx);
+
+// Whether --dump-arrays dumps an array of LENGTH elements in its first
+// dimension and BITS bits in all (an include glob which names the array
+// exactly dumps it whatever its size)
+static inline bool wave_array_in_limits(uint64_t length, uint64_t bits)
+{
+   const int limit = opt_get_int(OPT_DUMP_ARRAYS);
+   if (limit <= 0 || length > limit)
+      return false;
+
+   const size_t max_bits = opt_get_size(OPT_DUMP_ARRAYS_BITS);
+   return max_bits == 0 || bits <= max_bits;
+}
 
 #endif  // _RT_WAVE_H
