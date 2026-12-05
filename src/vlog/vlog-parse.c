@@ -217,6 +217,7 @@ static void p_action_block(vlog_node_t parent);
 static vlog_node_t p_assertion_process(vlog_node_t v);
 static A(vlog_node_t) proc_asserts = AINIT;
 static A(vlog_node_t) module_asserts = AINIT;
+static unsigned sampled_calls;   // Calls of sampled value functions parsed
 static int always_depth = 0;
 static void p_assertion_item_declaration(vlog_node_t parent);
 static void p_clocking_declaration(vlog_node_t parent, bool is_default);
@@ -4957,6 +4958,13 @@ static vlog_node_t p_system_tf_call(vlog_kind_t kind)
    vlog_set_ival(v, time_ival());
    if (in_subroutine)
       vlog_set_flags(v, VLOG_F_IN_SUBR);
+
+   const char *name = istr(id);
+   if (strcmp(name, "$sampled") == 0 || strcmp(name, "$past") == 0
+       || strcmp(name, "$rose") == 0 || strcmp(name, "$fell") == 0
+       || strcmp(name, "$stable") == 0 || strcmp(name, "$changed") == 0
+       || strstr(name, "_gclk") != NULL)
+      sampled_calls++;
 
    if (optional(tLPAREN)) {
       if (subk == V_SYSTF_BITS
@@ -29406,13 +29414,61 @@ static void clock_sampled_functions(vlog_node_t mod)
    hash_free(cc.past_types);
 }
 
-static void sample_assertions(vlog_node_t mod, int first)
+typedef struct {
+   sample_ctx_t *sc;
+   int           depth;
+} sample_proc_t;
+
+static bool sample_proc_skip(vlog_node_t v)
+{
+   // A process sensitive to what it reads would wait for the copy instead
+   // of the variable
+
+   switch (vlog_kind(v)) {
+   case V_ALWAYS:
+      return vlog_subkind(v) == V_ALWAYS_COMB
+         || vlog_subkind(v) == V_ALWAYS_LATCH;
+   case V_ASSIGN:
+      return true;
+   default:
+      return clksmp_is_concurrent(v);
+   }
+}
+
+static void sample_proc_pre_cb(vlog_node_t v, void *ctx)
+{
+   sample_proc_t *sp = ctx;
+   if (sample_proc_skip(v))
+      sp->depth++;
+}
+
+static vlog_node_t sample_proc_post_cb(vlog_node_t v, void *ctx)
+{
+   // $sampled in procedural code also gives the value of its argument in
+   // the Preponed region (16.5.1, 16.9.3).  Those in concurrent assertions
+   // and their action blocks were done with the assertion, and those in
+   // always_comb, always_latch and continuous assignments keep the
+   // current value.
+
+   sample_proc_t *sp = ctx;
+   if (sample_proc_skip(v))
+      sp->depth--;
+   else if (sp->depth == 0 && vlog_kind(v) == V_SYS_FCALL
+            && vlog_ident(v) == ident_new("$sampled")
+            && vlog_params(v) == 1)
+      vlog_set_param(v, 0, vlog_rewrite(vlog_param(v, 0), NULL,
+                                        sample_rewrite_cb, sp->sc));
+
+   return v;
+}
+
+static void sample_assertions(vlog_node_t mod, int first, bool procedural)
 {
    // A concurrent assertion uses the values its variables had in the
    // Preponed region.  These are copies updated in the Postponed region of
    // each time step in which the variable changed.
 
-   if (module_asserts.count == first)
+   if (module_asserts.count == first && !procedural)
       return;
 
    static unsigned count = 0;
@@ -29449,6 +29505,11 @@ static void sample_assertions(vlog_node_t mod, int first)
       for (int j = 0; j < nconds; j++)
          (void)vlog_rewrite(vlog_cond(module_asserts.items[i], j), NULL,
                             sample_action_cb, &sc);
+   }
+
+   if (procedural) {
+      sample_proc_t sp = { .sc = &sc };
+      (void)vlog_rewrite(mod, sample_proc_pre_cb, sample_proc_post_cb, &sp);
    }
 
    for (unsigned i = 0; i < sc.src.count; i++) {
@@ -29792,6 +29853,7 @@ static vlog_node_t p_module_declaration(void)
    const unsigned first_tick = shared_ticks.count;
    const unsigned first_edge = shared_edges.count;
    const int first_assert = module_asserts.count;
+   const unsigned first_sampled = sampled_calls;
 
    vlog_node_t saved_clock = default_clock;
    vlog_node_t saved_disable = default_disable;
@@ -29945,8 +30007,10 @@ static vlog_node_t p_module_declaration(void)
 
    (void)vlog_rewrite(mod, NULL, rewrite_forward_member_cb, NULL);
 
-   clock_sampled_functions(mod);
-   sample_assertions(mod, first_assert);
+   const bool has_sampled = sampled_calls != first_sampled;
+   if (has_sampled)
+      clock_sampled_functions(mod);
+   sample_assertions(mod, first_assert, has_sampled);
    module_asserts.count = first_assert;
 
    return mod;
