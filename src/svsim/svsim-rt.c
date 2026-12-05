@@ -396,6 +396,24 @@ typedef struct {
    uint32_t elem;
 } svsim_touch_t;
 
+// Pending update of a one-bit net written by a delayed continuous
+// assignment (x_svsim_delay)
+typedef struct {
+   uint64_t due;        // Time of the update
+   uint8_t  bits;       // Its value, b << 1 | a
+   uint8_t  valid;
+   uint8_t  driven;     // An update was made: the net has the value of
+                        // the driver (before, its initial value differs
+                        // from every value the driver gives it)
+} svsim_delay_t;
+
+// The nets with an update due at one time: one kernel timeout each
+typedef struct {
+   rt_svsim_mgr_t *mgr;
+   uint64_t        when;
+   A(uint32_t)     nets;
+} svsim_dslot_t;
+
 typedef struct _svsim_census svsim_census_t;   // svsim-census-rt.h
 // One word of a bit range an always @(...) cone waits on (the event table
 // of its descriptor): the cone runs only when the masked bits differ from
@@ -667,10 +685,17 @@ struct _rt_svsim_mgr {
    uint64_t        n_deopt[SVSIM_DEOPT_COUNT];
 
    svsim_census_t *cen;          // NVC_SVSIM_CENSUS, else NULL
+
+   // Delayed continuous assignments (x_svsim_delay)
+   svsim_delay_t  *dly;          // [nnets] pending update, or NULL
+   ihash_t        *dly_slots;    // Time -> svsim_dslot_t with a timeout
+   uint64_t        n_dly_sched;  // Updates scheduled
+   uint64_t        n_dly_commit; // Updates made
 };
 
 static svsim_census_t *census_new(void);
 static void census_report(rt_svsim_mgr_t *mgr);
+static void svsim_delay_free(rt_svsim_mgr_t *mgr);
 // Iterates over the global nets on a kernel signal
 #define FOR_SIG_NETS(mgr, sig, g)                                        \
    for (uint32_t g = (uint32_t)(uintptr_t)hash_get((mgr)->sig_map, (sig)); \
@@ -2485,6 +2510,126 @@ void x_svsim_glitch(svsim_inst_ctx_t *ctx, uint32_t local)
    // an event for the readers of the register: it is not skipped next time
    if (mgr->cur_ff != SVSIM_NONE)
       svsim_arm(mgr, mgr->cur_ff);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Delayed continuous assignments
+
+// Stores bits (b << 1 | a) in one-bit net g and marks it as a store of
+// its writer would.  The first update of the driver is an event even if
+// the value is the initial value of the net, as for the kernel driver
+static void svsim_delay_store(rt_svsim_mgr_t *mgr, uint32_t g, uint8_t bits)
+{
+   svsim_delay_t *d = &(mgr->dly[g]);
+   const bool first = !d->driven;
+   d->driven = 1;
+
+   uint64_t a = bits & 1, b = bits >> 1;
+   if (unlikely(svsim_has_sens(mgr, g)) && !mgr->in_reset)
+      svsim_sens_note(mgr, g, &a, &b);
+   if (!svsim_store_words(net_a(mgr, g), net_b(mgr, g), &a, &b, 1, 1,
+                          false)) {
+      const svsim_net_t *n = &(mgr->nets[g]);
+      if (first && n->sig != NULL && mgr->model != NULL && !mgr->in_reset) {
+         svsim_mark(mgr, g);
+         model_svsim_t0_event(mgr->model, n->sig, n->sig_off, 1);
+      }
+      return;
+   }
+   if (unlikely(svsim_tracing()))
+      svsim_trace_net(mgr, "delayed update", g);
+   svsim_mark(mgr, g);
+}
+
+static inline uint8_t svsim_delay_cur(rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   return (net_a(mgr, g)[0] & 1) | ((net_b(mgr, g)[0] & 1) << 1);
+}
+
+static void svsim_delay_timeout_cb(rt_model_t *m, void *arg)
+{
+   // The updates of one time come due: those not replaced or cancelled
+   // since are made at the start of the time step, as the kernel updates
+   // the driver of the net, and the slots of this delta cycle propagate
+   // them
+   svsim_dslot_t *ds = arg;
+   rt_svsim_mgr_t *mgr = ds->mgr;
+   ihash_put(mgr->dly_slots, ds->when, NULL);
+
+   if (mgr->finished) {
+      svsim_snapshot_shadows(mgr);
+      for (unsigned i = 0; i < ds->nets.count; i++) {
+         const uint32_t g = ds->nets.items[i];
+         svsim_delay_t *d = &(mgr->dly[g]);
+         if (!d->valid || d->due != ds->when)
+            continue;   // Replaced, cancelled or made already
+         d->valid = 0;
+         mgr->n_dly_commit++;
+         svsim_delay_store(mgr, g, d->bits);
+      }
+   }
+
+   ACLEAR(ds->nets);
+   free(ds);
+}
+
+void x_svsim_delay(svsim_inst_ctx_t *ctx, uint32_t local, uint8_t bits,
+                   int64_t after)
+{
+   rt_svsim_mgr_t *mgr = ctx->mgr;
+   const uint32_t g = ctx->net_ids[local];
+   bits &= 3;
+
+   if (unlikely(mgr->dly == NULL))
+      mgr->dly = xcalloc_array(MAX(mgr->nnets, 1), sizeof(svsim_delay_t));
+
+   svsim_delay_t *d = &(mgr->dly[g]);
+
+   // The kernel driver keeps a pending update with the same value (its
+   // earlier time stands) and deletes one with another value (inertial
+   // delay with the pulse limit equal to the delay, insert_transaction)
+   if (d->valid && d->bits == bits)
+      return;
+
+   d->valid = 0;
+   if (d->driven && bits == svsim_delay_cur(mgr, g))
+      return;   // Its update would change nothing
+
+   if (after <= 0 || mgr->model == NULL) {
+      svsim_delay_store(mgr, g, bits);   // Same time step
+      return;
+   }
+
+   const uint64_t when = model_now(mgr->model, NULL) + after;
+   d->valid = 1;
+   d->bits  = bits;
+   d->due   = when;
+   mgr->n_dly_sched++;
+
+   if (mgr->dly_slots == NULL)
+      mgr->dly_slots = ihash_new(64);
+
+   svsim_dslot_t *ds = ihash_get(mgr->dly_slots, when);
+   if (ds == NULL) {
+      ds = xcalloc(sizeof(svsim_dslot_t));
+      ds->mgr  = mgr;
+      ds->when = when;
+      ihash_put(mgr->dly_slots, when, ds);
+      model_set_timeout_cb(mgr->model, when, svsim_delay_timeout_cb, ds);
+   }
+   APUSH(ds->nets, g);
+}
+
+static void svsim_delay_free(rt_svsim_mgr_t *mgr)
+{
+   // Slots still waiting for their timeout belong to the kernel's event
+   // queue, freed with the model
+   free(mgr->dly);
+   mgr->dly = NULL;
+   if (mgr->dly_slots != NULL) {
+      ihash_free(mgr->dly_slots);
+      mgr->dly_slots = NULL;
+   }
 }
 
 static bool svsim_commit_mem_elem(rt_svsim_mgr_t *mgr, uint32_t g, uint32_t elem)
@@ -5072,6 +5217,9 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
       if (mgr->n_reports > 0)
          fprintf(stderr, " reports=%u report_hits=%"PRIu64,
                  mgr->n_reports, mgr->n_report_hits);
+      if (mgr->n_dly_sched > 0)
+         fprintf(stderr, " delayed=%"PRIu64"/%"PRIu64, mgr->n_dly_commit,
+                 mgr->n_dly_sched);
       if (mgr->nccones > 0)
          fprintf(stderr, " ccones=%u cc_evals=%"PRIu64" cc_skips=%"PRIu64
                  " cc_parked=%"PRIu64" cc_ticks=%"PRIu64" cc_wakes=%"PRIu64
@@ -5102,6 +5250,8 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
              - mgr->n_deopt[SVSIM_DEOPT_XSTORE],
              pstats.recovered_units);
    }
+
+   svsim_delay_free(mgr);
 
    for (unsigned i = 0; i < mgr->modules.count; i++) {
       rt_svsim_module_t *mod = mgr->modules.items[i];

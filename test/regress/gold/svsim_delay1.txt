@@ -1,0 +1,98 @@
+                   0 a=0 b=0 copy=z expr=z par=z rf=z real=z chain=z ring=z cnt=0
+                  16 event chain=z rf=z real=0
+                  16 a=0 b=0 copy=z expr=z par=z rf=z real=0 chain=z ring=z cnt=0
+                 100 event chain=z rf=z real=0
+                 100 a=0 b=0 copy=z expr=z par=z rf=z real=0 chain=z ring=z cnt=0
+                 200 event chain=0 rf=z real=0
+                 200 edge copy=z expr=0
+                 200 a=0 b=0 copy=z expr=0 par=z rf=z real=0 chain=0 ring=z cnt=0
+                 300 a=0 b=0 copy=0 expr=0 par=z rf=z real=0 chain=0 ring=z cnt=0
+                 400 a=0 b=0 copy=0 expr=0 par=0 rf=z real=0 chain=0 ring=z cnt=0
+                 500 event chain=0 rf=0 real=0
+                 500 a=0 b=0 copy=0 expr=0 par=0 rf=0 real=0 chain=0 ring=0 cnt=0
+                1000 a=1 b=0 copy=0 expr=0 par=0 rf=0 real=0 chain=0 ring=0 cnt=0
+                1016 event chain=0 rf=0 real=1
+                1016 a=1 b=0 copy=0 expr=0 par=0 rf=0 real=1 chain=0 ring=0 cnt=0
+                1200 event chain=1 rf=0 real=1
+                1200 a=1 b=0 copy=0 expr=1 par=0 rf=0 real=1 chain=1 ring=0 cnt=0
+                1300 edge copy=1 expr=1
+                1300 a=1 b=0 copy=1 expr=1 par=0 rf=0 real=1 chain=1 ring=0 cnt=0
+                1400 a=1 b=0 copy=1 expr=1 par=1 rf=0 real=1 chain=1 ring=0 cnt=0
+                2000 a=0 b=0 copy=1 expr=1 par=1 rf=0 real=1 chain=1 ring=0 cnt=0
+                2016 event chain=1 rf=0 real=0
+                2016 a=0 b=0 copy=1 expr=1 par=1 rf=0 real=0 chain=1 ring=0 cnt=0
+                2100 a=1 b=0 copy=1 expr=1 par=1 rf=0 real=0 chain=1 ring=0 cnt=0
+                2116 event chain=1 rf=0 real=1
+                2116 a=1 b=0 copy=1 expr=1 par=1 rf=0 real=1 chain=1 ring=0 cnt=0
+                2200 event chain=0 rf=0 real=1
+                2200 a=0 b=0 copy=1 expr=1 par=1 rf=0 real=1 chain=0 ring=0 cnt=0
+                2216 event chain=0 rf=0 real=0
+                2216 a=0 b=0 copy=1 expr=1 par=1 rf=0 real=0 chain=0 ring=0 cnt=0
+                2300 event chain=1 rf=0 real=0
+                2300 a=0 b=0 copy=1 expr=1 par=1 rf=0 real=0 chain=1 ring=0 cnt=0
+                2400 event chain=0 rf=0 real=0
+                2400 edge copy=1 expr=0
+                2400 a=0 b=0 copy=1 expr=0 par=1 rf=0 real=0 chain=0 ring=0 cnt=0
+                2500 a=0 b=0 copy=0 expr=0 par=1 rf=0 real=0 chain=0 ring=0 cnt=0
+                2600 a=0 b=0 copy=0 expr=0 par=0 rf=0 real=0 chain=0 ring=0 cnt=0
+                3200 a=0 b=1 copy=0 expr=0 par=0 rf=0 real=0 chain=0 ring=0 cnt=0
+                3300 a=0 b=0 copy=0 expr=0 par=0 rf=0 real=0 chain=0 ring=0 cnt=0
+                3400 event chain=1 rf=0 real=0
+                3400 a=0 b=0 copy=0 expr=0 par=0 rf=0 real=0 chain=1 ring=0 cnt=0
+                3500 event chain=0 rf=0 real=0
+                3500 a=0 b=0 copy=0 expr=0 par=0 rf=0 real=0 chain=0 ring=0 cnt=0
+                4300 a=0 b=1 copy=0 expr=0 par=0 rf=0 real=0 chain=0 ring=0 cnt=0
+                4500 event chain=1 rf=1 real=0
+                4500 a=0 b=1 copy=0 expr=0 par=0 rf=1 real=0 chain=1 ring=0 cnt=0
+                4700 a=0 b=1 copy=0 expr=0 par=1 rf=1 real=0 chain=1 ring=0 cnt=0
+                4900 a=0 b=0 copy=0 expr=0 par=1 rf=1 real=0 chain=1 ring=0 cnt=0
+                5100 event chain=0 rf=1 real=0
+                5100 a=0 b=0 copy=0 expr=0 par=1 rf=1 real=0 chain=0 ring=0 cnt=0
+                5200 a=0 b=x copy=0 expr=0 par=1 rf=1 real=0 chain=0 ring=0 cnt=0
+                5400 event chain=x rf=x real=0
+                5400 a=0 b=x copy=0 expr=0 par=1 rf=x real=0 chain=x ring=0 cnt=0
+                5600 a=0 b=z copy=0 expr=0 par=x rf=x real=0 chain=x ring=0 cnt=0
+                5800 event chain=x rf=z real=0
+                5800 a=0 b=z copy=0 expr=0 par=x rf=z real=0 chain=x ring=0 cnt=0
+                6000 a=0 b=0 copy=0 expr=0 par=x rf=z real=0 chain=x ring=0 cnt=0
+                6200 event chain=0 rf=z real=0
+                6200 a=0 b=0 copy=0 expr=0 par=x rf=z real=0 chain=0 ring=0 cnt=0
+                6400 a=0 b=0 copy=0 expr=0 par=0 rf=z real=0 chain=0 ring=0 cnt=0
+                6500 event chain=0 rf=0 real=0
+                6500 a=0 b=0 copy=0 expr=0 par=0 rf=0 real=0 chain=0 ring=0 cnt=0
+                7000 a=x b=0 copy=0 expr=0 par=0 rf=0 real=0 chain=0 ring=0 cnt=0
+                7016 event chain=0 rf=0 real=x
+                7016 a=x b=0 copy=0 expr=0 par=0 rf=0 real=x chain=0 ring=0 cnt=0
+                7200 event chain=x rf=0 real=x
+                7200 a=1 b=0 copy=0 expr=x par=0 rf=0 real=x chain=x ring=0 cnt=0
+                7216 event chain=x rf=0 real=1
+                7216 a=1 b=0 copy=0 expr=x par=0 rf=0 real=1 chain=x ring=0 cnt=0
+                7400 event chain=1 rf=0 real=1
+                7400 a=1 b=0 copy=0 expr=1 par=0 rf=0 real=1 chain=1 ring=0 cnt=0
+                7500 edge copy=1 expr=1
+                7500 a=1 b=0 copy=1 expr=1 par=0 rf=0 real=1 chain=1 ring=0 cnt=0
+                7600 a=1 b=0 copy=1 expr=1 par=1 rf=0 real=1 chain=1 ring=0 cnt=0
+                8200 a=0 b=0 copy=1 expr=1 par=1 rf=0 real=1 chain=1 ring=0 cnt=0
+                8216 event chain=1 rf=0 real=0
+                8216 a=0 b=0 copy=1 expr=1 par=1 rf=0 real=0 chain=1 ring=0 cnt=0
+                8350 a=1 b=0 copy=1 expr=1 par=1 rf=0 real=0 chain=1 ring=0 cnt=0
+                8360 a=0 b=0 copy=1 expr=1 par=1 rf=0 real=0 chain=1 ring=0 cnt=0
+                8370 a=1 b=0 copy=1 expr=1 par=1 rf=0 real=0 chain=1 ring=0 cnt=0
+                8386 event chain=1 rf=0 real=1
+                8386 a=1 b=0 copy=1 expr=1 par=1 rf=0 real=1 chain=1 ring=0 cnt=0
+                8400 event chain=0 rf=0 real=1
+                8400 a=1 b=0 copy=1 expr=1 par=1 rf=0 real=1 chain=0 ring=0 cnt=0
+                8570 event chain=1 rf=0 real=1
+                8570 a=1 b=0 copy=1 expr=1 par=1 rf=0 real=1 chain=1 ring=0 cnt=0
+                9870 a=1 b=0 copy=1 expr=1 par=1 rf=0 real=1 chain=1 ring=1 cnt=0
+                9970 a=1 b=0 copy=1 expr=1 par=1 rf=0 real=1 chain=1 ring=1 cnt=1
+               10370 a=1 b=0 copy=1 expr=1 par=1 rf=0 real=1 chain=1 ring=0 cnt=1
+               10870 a=1 b=0 copy=1 expr=1 par=1 rf=0 real=1 chain=1 ring=1 cnt=1
+               10970 a=1 b=0 copy=1 expr=1 par=1 rf=0 real=1 chain=1 ring=1 cnt=2
+               11370 a=1 b=0 copy=1 expr=1 par=1 rf=0 real=1 chain=1 ring=0 cnt=2
+               11870 a=1 b=0 copy=1 expr=1 par=1 rf=0 real=1 chain=1 ring=1 cnt=2
+               11970 a=1 b=0 copy=1 expr=1 par=1 rf=0 real=1 chain=1 ring=1 cnt=3
+               12370 a=1 b=0 copy=1 expr=1 par=1 rf=0 real=1 chain=1 ring=0 cnt=3
+               12870 a=1 b=0 copy=1 expr=1 par=1 rf=0 real=1 chain=1 ring=1 cnt=3
+               12970 a=1 b=0 copy=1 expr=1 par=1 rf=0 real=1 chain=1 ring=1 cnt=4
+               13370 a=1 b=0 copy=1 expr=1 par=1 rf=0 real=1 chain=1 ring=0 cnt=4

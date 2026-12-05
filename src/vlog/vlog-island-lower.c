@@ -445,7 +445,13 @@ static bool m2_proc_eligible(const vlog_island_t *isl,
          hset_insert(mc.allowed_timings, timing);
    }
 
-   m2_check_subtree(ip->stmt, &mc);
+   if (ip->delayed) {
+      // The delay is constant (delayed_assign_ok)
+      m2_check_subtree(vlog_target(ip->stmt), &mc);
+      m2_check_subtree(vlog_value(ip->stmt), &mc);
+   }
+   else
+      m2_check_subtree(ip->stmt, &mc);
    const bool ok = mc.ok;
    hset_free(mc.local_vars);
    hset_free(mc.indexed_refs);

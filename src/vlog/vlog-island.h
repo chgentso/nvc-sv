@@ -236,6 +236,11 @@ typedef struct {
    // true when the report is combinational (always_comb / always @(*)/@(sig))
    bool               report_dead;
    bool               report_comb;
+   // Only from vlog_island_analyze_flat, of IPROC_ASSIGN: a continuous
+   // assignment with a constant delay to a whole one-bit net; its cone
+   // gives the value and the delay to the runtime (x_svsim_delay), which
+   // updates the net when the delay has passed
+   bool               delayed;
 } island_proc_t;
 
 // State word of an island_proc_t run guard

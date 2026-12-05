@@ -132,7 +132,7 @@
 #include <stdbool.h>
 
 #define SVSIM_DESC_MAGIC   0x4d535653u   // "SVSM"
-#define SVSIM_ABI_VERSION  14
+#define SVSIM_ABI_VERSION  15
 
 #define SVSIM_NONE         UINT32_MAX     // Absent index
 
@@ -471,6 +471,16 @@ void x_svsim_touch(svsim_inst_ctx_t *ctx, uint32_t local, int64_t elem);
 // next value equals the state (each update that changes a variable is an
 // event)
 void x_svsim_glitch(svsim_inst_ctx_t *ctx, uint32_t local);
+
+// Called by the cone of a continuous assignment with a delay to the
+// one-bit net `local` (it does not store the net): `bits` is the value of
+// the right-hand side (b << 1 | a) and `after` the delay of the update.
+// The runtime keeps one pending update per net with the inertial
+// cancellation of the kernel driver (a new value replaces a pending one
+// with another value, the same value keeps the earlier time) and stores
+// and marks the net when its time comes.
+void x_svsim_delay(svsim_inst_ctx_t *ctx, uint32_t local, uint8_t bits,
+                   int64_t after);
 
 // Generated chunk functions: "<unit>.$svsim_chunk<N>", MIR parameters
 // (instance context, a_base, svsim_inst_ctx_t pointer, local, mode),

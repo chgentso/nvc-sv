@@ -47778,6 +47778,42 @@ bool vlog_svsim_stmt_unique(vlog_node_t stmt)
    return vlog_stmt_unique_kind(stmt) != 0;
 }
 
+static void vlog_svsim_delayed_assign(vlog_gen_t *g, const island_proc_t *ip)
+{
+   // A continuous assignment with a delay to a one-bit net (island_proc_t
+   // delayed): the value and the delay, computed as the kernel process
+   // computes them (vlog_lower_assign_process), go to the runtime, which
+   // keeps the pending update with inertial cancellation and makes it
+   // when the delay has passed
+
+   mir_unit_t *mu = g->mu;
+   vlog_node_t s = ip->stmt;
+   assert(ip->nwrites == 1);
+
+   mir_type_t t_offset = mir_offset_type(mu);
+   mir_type_t t_logic = mir_vec4_type(mu, 1, false);
+   mir_type_t t_time = mir_time_type(mu);
+
+   vlog_node_t rhs = vlog_value(s);
+   mir_value_t value = vlog_lower_cast(
+      g, t_logic,
+      vlog_lower_with_context(g, rhs, vlog_assign_context(g, t_logic, rhs)));
+   mir_value_t after = vlog_lower_net_delay(g, vlog_delay(s), value, 1);
+
+   // One byte per bit, b << 1 | a
+   mir_value_t bits = mir_build_unpack(mu, value, 0, MIR_NULL_VALUE);
+
+   mir_value_t args[] = {
+      g->svsim_ctx,
+      mir_const(mu, t_offset, g->svsim->sig_net[ip->writes[0]]),
+      mir_build_cast(mu, t_offset, bits),
+      mir_build_cast(mu, t_time, after),
+   };
+   mir_value_t res = mir_build_fcall(mu, ident_new("__svsim_delay"), t_offset,
+                                     MIR_NULL_STAMP, args, ARRAY_LEN(args));
+   mir_build_consume(mu, res);
+}
+
 static void vlog_lower_svsim_proc(vlog_gen_t *g, const island_proc_t *ip)
 {
    vlog_node_t s = ip->stmt;
@@ -47793,7 +47829,9 @@ static void vlog_lower_svsim_proc(vlog_gen_t *g, const island_proc_t *ip)
       vlog_island_emit_unique_flush(g, pidx, ukind);
       g->island_proc_id = pidx + 1;
    }
-   if (ip->kind == IPROC_ASSIGN)
+   if (ip->kind == IPROC_ASSIGN && ip->delayed)
+      vlog_svsim_delayed_assign(g, ip);
+   else if (ip->kind == IPROC_ASSIGN)
       vlog_assign_variable(g, vlog_target(s), MIR_NULL_VALUE, vlog_value(s));
    else if (ip->kind == IPROC_FF) {
       // A sample: non-blocking assignments write the next values (any

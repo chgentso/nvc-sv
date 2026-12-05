@@ -125,6 +125,7 @@ typedef struct {
    bool                       rst_posedge;
    bool                       report_dead;
    bool                       report_comb;
+   bool                       delayed;
    int                        island_idx;
 } proc_meta_t;
 
@@ -3371,6 +3372,69 @@ static vlog_node_t first_exec_stmt(vlog_node_t s)
    return s;
 }
 
+static bool delay_expr_const(vlog_node_t v)
+{
+   switch (vlog_kind(v)) {
+   case V_NUMBER:
+   case V_REAL:
+      return true;
+   case V_REF:
+      if (!vlog_has_ref(v))
+         return false;
+      switch (vlog_kind(vlog_ref(v))) {
+      case V_PARAM_DECL:
+      case V_LOCALPARAM:
+         return vlog_ranges(vlog_ref(v)) == 0;
+      default:
+         return false;
+      }
+   case V_UNARY:
+      return delay_expr_const(vlog_value(v));
+   case V_BINARY:
+      return delay_expr_const(vlog_left(v))
+         && delay_expr_const(vlog_right(v));
+   default:
+      return false;
+   }
+}
+
+// A continuous assignment with a constant delay that svsim can run
+// (island_proc_t delayed): its target is a whole one-bit net with no
+// other kind of resolution than a single driver gives
+static bool delayed_assign_ok(analyze_ctx_t *ctx, vlog_node_t s)
+{
+   if (vlog_params(s) > 0)
+      return false;   // Strength
+
+   vlog_node_t delay = vlog_delay(s);
+   if (vlog_kind(delay) != V_DELAY_CONTROL
+       || !delay_expr_const(vlog_value(delay)))
+      return false;
+   for (unsigned i = 0; i < vlog_params(delay); i++) {
+      if (!delay_expr_const(vlog_param(delay, i)))
+         return false;
+   }
+
+   vlog_node_t tgt = vlog_target(s);
+   if (vlog_kind(tgt) != V_REF || !vlog_has_ref(tgt))
+      return false;
+
+   vlog_node_t decl = vlog_ref(tgt);
+   if (vlog_kind(decl) == V_PORT_DECL && vlog_has_ref(decl))
+      decl = vlog_ref(decl);
+   if (vlog_kind(decl) != V_NET_DECL || vlog_has_delay(decl)
+       || vlog_subkind(decl) != V_NET_WIRE)
+      return false;
+
+   const int idx = find_sig_idx(ctx, decl);
+   if (idx < 0)
+      return false;
+
+   const sig_meta_t *sm = &(ctx->sigs[idx]);
+   return sm->eligible && sm->width == 1 && sm->nelems == 1
+      && !sm->two_state;
+}
+
 static void check_assign_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
                               vlog_node_t s)
 {
@@ -3382,13 +3446,16 @@ static void check_assign_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
       return;
    }
 
+   vlog_node_t tgt = vlog_target(s);
    if (vlog_has_delay(s)) {
-      pm->eject_reason = IPROC_EJ_DELAY;
-      return;
+      if (!ctx->flat || !delayed_assign_ok(ctx, s)) {
+         pm->eject_reason = IPROC_EJ_DELAY;
+         return;
+      }
+      pm->delayed = true;
    }
 
    // Check net declaration delay if target is a net
-   vlog_node_t tgt = vlog_target(s);
    if (vlog_kind(tgt) == V_REF && vlog_has_ref(tgt)
        && vlog_kind(vlog_ref(tgt)) == V_NET_DECL
        && vlog_has_delay(vlog_ref(tgt))) {
@@ -5898,6 +5965,7 @@ static vlog_island_t *build_island(analyze_ctx_t *ctx, uint32_t island_id)
       ip->node_count = pm->node_count;
       ip->report_dead = pm->report_dead;
       ip->report_comb = pm->report_comb;
+      ip->delayed = pm->delayed;
       ip->topo_order = -1;
       ip->topo_level = -1;
       ip->scc_id = -1;

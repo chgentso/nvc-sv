@@ -103,6 +103,9 @@ typedef struct {
    bool              dead;         // Merged into another cone
    bool              has_comb;     // Contains a combinational process
    bool              unique;       // Has unique/unique0/priority checks
+   bool              delayed;      // Continuous assignment with a delay:
+                                   // the runtime updates its net later
+                                   // (x_svsim_delay)
    u32_list_t        succ;         // Combinational successors (bit level)
    u32_list_t        restore;      // SVSIM_CF_FAST: nets its 2-state
                                    // variant puts back before a deopt
@@ -1890,6 +1893,7 @@ static void build_cones(svsim_model_t *m)
       case IPROC_ASSIGN:
          c.kind = SVSIM_CONE_ASSIGN;
          c.flags |= SVSIM_CF_RESET_RUN;
+         c.delayed = ip->delayed;
          break;
       case IPROC_COMB:
          c.kind = SVSIM_CONE_COMB;
@@ -2051,8 +2055,8 @@ static void build_graph(svsim_model_t *m)
       for (uint32_t i = 0; i < net->writers.count; i++) {
          const uint32_t u = net->writers.items[i];
          scone_t *cu = &(m->cones.items[u]);
-         if (cu->kind == SVSIM_CONE_FF)
-            continue;
+         if (cu->kind == SVSIM_CONE_FF || cu->delayed)
+            continue;   // Its readers see its stores later
          for (uint32_t j = 0; j < net->readers.count; j++) {
             const uint32_t v = net->readers.items[j];
             const scone_t *cv = &(m->cones.items[v]);
@@ -2132,7 +2136,7 @@ static bool mergeable(const scone_t *c)
    // Only cones that run at time zero and have no state of their own
    return c->kind != SVSIM_CONE_FF && (c->flags & SVSIM_CF_RESET_RUN)
       && !(c->flags & (SVSIM_CF_ARM_WAIT | SVSIM_CF_SELF_READ))
-      && !c->unique;
+      && !c->unique && !c->delayed;
 }
 
 // The single cone reading every net u writes, if all are hidden
@@ -2499,7 +2503,7 @@ static void decide_fast(svsim_model_t *m)
    const vlog_island_t *isl = m->isl;
    for (uint32_t i = 0; i < m->n_live; i++) {
       scone_t *c = &(m->cones.items[m->order[i]]);
-      if (c->report_proc_id != 0)
+      if (c->report_proc_id != 0 || c->delayed)
          continue;
 
       bool four_state = false;
@@ -2618,7 +2622,7 @@ static void decide_copies(svsim_model_t *m)
    const vlog_island_t *isl = m->isl;
    for (uint32_t i = 0; i < m->n_live; i++) {
       scone_t *c = &(m->cones.items[m->order[i]]);
-      if (c->report_proc_id != 0)
+      if (c->report_proc_id != 0 || c->delayed)
          continue;
       if (c->kind != SVSIM_CONE_ASSIGN || c->members.count != 1
           || c->reads.count != 1 || c->writes.count != 1
