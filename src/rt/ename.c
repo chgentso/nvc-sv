@@ -1087,6 +1087,25 @@ static hier_cache_entry_t *hier_cache = NULL;
 static unsigned            hier_cache_cap = 0;
 static unsigned            hier_cache_used = 0;
 
+// The names of the child instances of instance scopes with many
+// statements, in lower case (scope_has_child)
+static rt_model_t *child_names_model = NULL;
+static hash_t     *child_names = NULL;   // rt_scope_t * -> hash_t *
+
+static void child_names_free(void)
+{
+   if (child_names != NULL) {
+      const void *key;
+      void *value;
+      for (hash_iter_t it = HASH_BEGIN; hash_iter(child_names, &it, &key,
+                                                  &value); )
+         hash_free(value);
+      hash_free(child_names);
+      child_names = NULL;
+   }
+   child_names_model = NULL;
+}
+
 void ename_free_cache(rt_model_t *m)
 {
    if (hier_cache_model == m) {
@@ -1096,6 +1115,60 @@ void ename_free_cache(rt_model_t *m)
       hier_cache_used = 0;
       hier_cache_model = NULL;
    }
+   if (child_names_model == m)
+      child_names_free();
+}
+
+// Whether instance scope S has a child instance named NAME, in any case.
+// Each cell of a netlist binds the same upwards name, and its parent has
+// a statement per cell: the names of a large scope are kept in a set.
+static bool scope_has_child(rt_model_t *m, rt_scope_t *s, ident_t name)
+{
+   const int nstmts = tree_stmts(s->where);
+   if (nstmts < 64) {
+      for (int i = 0; i < nstmts; i++) {
+         tree_t c = tree_stmt(s->where, i);
+         if (tree_kind(c) == T_BLOCK && ident_casecmp(tree_ident(c), name))
+            return true;
+      }
+      return false;
+   }
+
+   if (child_names_model != m) {
+      child_names_free();
+      child_names = hash_new(16);
+      child_names_model = m;
+   }
+
+   hash_t *names = hash_get(child_names, s);
+   if (names == NULL) {
+      names = hash_new(nstmts * 2);
+      for (int i = 0; i < nstmts; i++) {
+         tree_t c = tree_stmt(s->where, i);
+         if (tree_kind(c) == T_BLOCK) {
+            ident_t id = tree_ident(c);
+            ident_t key = ident_downcase(id);
+            if (hash_get(names, key) == NULL)
+               hash_put(names, key, (void *)id);
+            else
+               hash_put(names, key, (void *)names);   // Ambiguous: scan
+         }
+      }
+      hash_put(child_names, s, names);
+   }
+
+   void *id = hash_get(names, ident_downcase(name));
+   if (id == NULL)
+      return false;   // Equal ignoring case implies equal in lower case
+   else if (id != names)
+      return ident_casecmp(id, name);
+
+   for (int i = 0; i < nstmts; i++) {
+      tree_t c = tree_stmt(s->where, i);
+      if (tree_kind(c) == T_BLOCK && ident_casecmp(tree_ident(c), name))
+         return true;
+   }
+   return false;
 }
 
 static inline uint64_t hier_cache_hash(vlog_node_t v, rt_scope_t *s, bool is_net)
@@ -1288,14 +1361,9 @@ static void bind_hier_ref(vlog_node_t v, jit_handle_t scope,
             continue;
          }
 
-         const int nstmts = tree_stmts(it->where);
-         for (int i = 0; i < nstmts; i++) {
-            tree_t c = tree_stmt(it->where, i);
-            if (tree_kind(c) == T_BLOCK
-                && ident_casecmp(tree_ident(c), vlog_mod_ref_name(root))) {
-               s = it;
-               goto found;
-            }
+         if (scope_has_child(m, it, vlog_mod_ref_name(root))) {
+            s = it;
+            goto found;
          }
       }
    }
@@ -1308,11 +1376,7 @@ static void bind_hier_ref(vlog_node_t v, jit_handle_t scope,
          if (it->kind != SCOPE_INSTANCE || tree_kind(it->where) != T_BLOCK)
             continue;
 
-         const int nstmts = tree_stmts(it->where);
-         for (int i = 0; i < nstmts && !child; i++) {
-            tree_t c = tree_stmt(it->where, i);
-            child = tree_kind(c) == T_BLOCK && ident_casecmp(tree_ident(c), name);
-         }
+         child = scope_has_child(m, it, name);
 
          if (!child && vlog_block_is_named(it->where, name)) {
             alias = it->where;
