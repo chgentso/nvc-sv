@@ -1,6 +1,5 @@
 // IEEE 1800-2017 18.4: randomize resizes a rand dynamic array of class
-// handles whose size is constrained.  This is not supported, which is
-// reported, and the array keeps its size.
+// handles whose size is constrained.
 module vlog_crv_objsize;
   class item;
     rand bit [3:0] v;

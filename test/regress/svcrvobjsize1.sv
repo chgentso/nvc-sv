@@ -1,4 +1,5 @@
-// The size of an array of objects in a constraint is its length: the solver does not hold the array.
+// The size of a rand array of objects in a constraint is chosen by the solver: randomize keeps the
+// objects up to the new size and adds null handles (IEEE 1800-2017 18.4).
 class It; rand int v; endclass
 
 class A;
@@ -20,7 +21,8 @@ module svcrvobjsize1;
     automatic A a = new;
     automatic B b = new;
     if (a.randomize() != 1 || a.other != 5 || a.it.size() != 3) $error("A");
-    if (b.randomize() != 0) $error("B succeeded");
+    if (b.randomize() != 1 || b.it.size() != 100 || b.it[2] == null || b.it[3] != null)
+      $error("B");
     $display("PASSED");
   end
 endmodule

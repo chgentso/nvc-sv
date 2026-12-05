@@ -28677,6 +28677,45 @@ static bool vlog_crv_uses_index(vlog_gen_t *g, vlog_node_t v)
    return u.found;
 }
 
+static bool vlog_crv_obj_array_sized(vlog_node_t d);
+
+static mir_value_t vlog_crv_obj_size(vlog_gen_t *g, vlog_node_t arr)
+{
+   // The size of an array of class handles: the solver chooses it for a
+   // rand dynamic array or queue of an object being randomized, which
+   // otherwise keeps the length it has
+
+   mir_value_t len = mir_build_uarray_len(g->mu, vlog_lower_rvalue(g, arr), 0);
+   mir_value_t fixed = CRV3(g, CRV_OP_CONST, g->crv_ctx,
+                            vlog_crv_to_offset(g, len),
+                            vlog_crv_flags(g, 32, true));
+
+   vlog_node_t d = vlog_ref(arr);
+   if (!vlog_crv_obj_array_sized(d))
+      return fixed;
+
+   mir_value_t found = CRV3(g, CRV_OP_FIND_ARRAY, g->crv_ctx,
+                            vlog_crv_object(g, arr), vlog_crv_key(g, d));
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t var = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                                 ident_uniq("crv_size"), MIR_VAR_TEMP);
+   mir_build_store(g->mu, var, fixed);
+
+   mir_block_t solver_bb = mir_add_block(g->mu);
+   mir_block_t done_bb = mir_add_block(g->mu);
+   mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_GEQ, found,
+                                       vlog_crv_int(g, 0)),
+                  solver_bb, done_bb);
+
+   mir_set_cursor(g->mu, solver_bb, MIR_APPEND);
+   mir_build_store(g->mu, var, CRV2(g, CRV_OP_ARRAY_SIZE, g->crv_ctx, found));
+   mir_build_jump(g->mu, done_bb);
+
+   mir_set_cursor(g->mu, done_bb, MIR_APPEND);
+   return mir_build_load(g->mu, var);
+}
+
 static mir_value_t vlog_crv_array(vlog_gen_t *g, vlog_node_t v)
 {
    // Rand arrays were registered when the object was added and anything
@@ -31615,22 +31654,8 @@ static mir_value_t vlog_crv_expr(vlog_gen_t *g, vlog_node_t v, unsigned width,
                 && vlog_has_ref(arr) && vlog_crv_is_array_decl(vlog_ref(arr)))
                et = vlog_get_type(vlog_crv_elem_type(vlog_ref(arr)));
 
-            if (et != NULL && vlog_kind(et) == V_CLASS_DECL) {
-               // The solver does not hold an array of objects: the size
-               // is the length it has
-               vlog_node_t d = vlog_ref(arr);
-               if ((vlog_flags(d) & VLOG_F_RAND)
-                   && vlog_crv_is_dynamic_array(d))
-                  warn_at(vlog_loc(v), "sorry, randomize does not change "
-                          "the size of a rand dynamic array or queue of "
-                          "class handles");
-
-               mir_value_t len = mir_build_uarray_len(
-                  g->mu, vlog_lower_rvalue(g, arr), 0);
-               node = CRV3(g, CRV_OP_CONST, g->crv_ctx,
-                           vlog_crv_to_offset(g, len),
-                           vlog_crv_flags(g, 32, true));
-            }
+            if (et != NULL && vlog_kind(et) == V_CLASS_DECL)
+               node = vlog_crv_obj_size(g, arr);
             else
                node = CRV2(g, CRV_OP_ARRAY_SIZE, g->crv_ctx,
                            vlog_crv_array(g, arr));
@@ -32393,6 +32418,46 @@ static void vlog_crv_foreach_assoc(vlog_gen_t *g, vlog_node_t v,
            vlog_crv_loc(g, vlog_loc(v)));
 }
 
+typedef struct {
+   vlog_node_t decl;
+   bool        found;
+} crv_size_use_t;
+
+static void vlog_crv_size_use_cb(vlog_node_t v, void *ctx)
+{
+   crv_size_use_t *su = ctx;
+   if (vlog_kind(v) == V_METHOD_CALL && vlog_subkind(v) == V_METHOD_SIZE) {
+      vlog_node_t arr = vlog_value(v);
+      if ((vlog_kind(arr) == V_REF || vlog_kind(arr) == V_MEMBER_REF)
+          && vlog_has_ref(arr) && vlog_ref(arr) == su->decl)
+         su->found = true;
+   }
+}
+
+static bool vlog_crv_obj_size_used(vlog_gen_t *g, vlog_node_t decl)
+{
+   // The size of a rand array of class handles is constrained by the
+   // class so the solver may change it
+
+   if (!vlog_crv_obj_array_sized(decl) || g->crv_class == NULL)
+      return false;
+
+   crv_size_use_t su = { .decl = decl };
+   for (vlog_node_t c = g->crv_class; !su.found; c = vlog_ref(c)) {
+      const int ndecls = vlog_decls(c);
+      for (int i = 0; i < ndecls && !su.found; i++) {
+         vlog_node_t d = vlog_decl(c, i);
+         if (vlog_kind(d) == V_CONSTRAINT)
+            vlog_visit(d, vlog_crv_size_use_cb, &su);
+      }
+
+      if (!vlog_has_ref(c))
+         break;
+   }
+
+   return su.found;
+}
+
 static void vlog_crv_objects_level(vlog_gen_t *g, vlog_node_t v,
                                    mir_value_t guard, mir_value_t ua,
                                    int level, vlog_node_t dim)
@@ -32454,6 +32519,19 @@ static void vlog_crv_objects_level(vlog_gen_t *g, vlog_node_t v,
    g->crv_index[g->crv_nindex].has_sval = false;
    g->crv_nindex++;
 
+   mir_value_t eguard = guard;
+   if (level == 0 && nvars == 1
+       && vlog_crv_obj_size_used(g, vlog_ref(vlog_value(v)))) {
+      // An element past the size the solver chooses is removed so its
+      // constraints do not apply
+      mir_value_t size = vlog_crv_obj_size(g, vlog_value(v));
+      mir_value_t inside = CRV5(g, CRV_OP_BINARY, g->crv_ctx,
+                                vlog_crv_int(g, CRV_LT),
+                                CRV3(g, CRV_OP_CONST, g->crv_ctx, i, flags32),
+                                size, vlog_crv_flags(g, 1, false));
+      eguard = mir_is_null(guard) ? inside : vlog_crv_and(g, guard, inside);
+   }
+
    if (level + 1 < nvars) {
       vlog_node_t type = vlog_get_type(vlog_type(vlog_ref(vlog_value(v))));
       for (int k = 0; k <= level; k++)
@@ -32467,7 +32545,7 @@ static void vlog_crv_objects_level(vlog_gen_t *g, vlog_node_t v,
    else {
       const int nstmts = vlog_stmts(v);
       for (int k = 0; k < nstmts; k++)
-         vlog_crv_items(g, vlog_stmt(v, k), guard, NULL);
+         vlog_crv_items(g, vlog_stmt(v, k), eguard, NULL);
    }
 
    g->crv_nindex = saved_nindex;
@@ -33838,6 +33916,85 @@ static bool vlog_crv_is_resizable(vlog_node_t d)
    return vlog_crv_is_dynamic_array(d) && vlog_ranges(type) == 0;
 }
 
+static bool vlog_crv_obj_array_sized(vlog_node_t d)
+{
+   // A rand dynamic array or queue of class handles whose size randomize
+   // changes when it is constrained (18.4).  The solver holds an array of
+   // the same size whose elements nothing reads.
+
+   if (vlog_kind(d) != V_VAR_DECL || !(vlog_flags(d) & VLOG_F_RAND)
+       || !vlog_crv_is_resizable(d))
+      return false;
+
+   crv_nest_t nest;
+   if (vlog_crv_nest(d, &nest))
+      return false;
+
+   vlog_node_t et = vlog_get_type(vlog_crv_elem_type(d));
+   return et != NULL && vlog_kind(et) == V_CLASS_DECL;
+}
+
+static void vlog_crv_build_obj_sizes(vlog_gen_t *g, mir_value_t this,
+                                     mir_value_t ctx, vlog_node_t d,
+                                     mir_value_t obj, mir_value_t key,
+                                     mir_value_t is_free)
+{
+   const type_info_t *ti = vlog_type_info(g, vlog_type(d));
+   mir_value_t ua = mir_build_load(g->mu, vlog_crv_slot(g, this, d, ti->type));
+   mir_value_t len = mir_build_uarray_len(g->mu, ua, 0);
+
+   const int fl = CRV_FLAGS(1, false) | CRV_FLAG_DYNAMIC;
+   mir_value_t array = CRV6(g, CRV_OP_ARRAY, ctx, obj, key,
+                            vlog_crv_int(g, fl), len, is_free);
+
+   vlog_loop_t l;
+   vlog_loop_begin(g, &l, vlog_crv_int(g, 0), len);
+   CRV4(g, CRV_OP_ARRAY_INIT, ctx, array, l.i, vlog_crv_int(g, 0));
+   vlog_loop_end(g, &l);
+}
+
+static void vlog_crv_store_obj_sizes(vlog_gen_t *g, mir_value_t this,
+                                     mir_value_t ctx, vlog_node_t d,
+                                     mir_value_t obj, mir_value_t key)
+{
+   // The handles up to the new size are kept and the new elements are
+   // null as randomize does not construct objects (18.4)
+
+   mir_value_t array = CRV3(g, CRV_OP_FIND_FREE_ARRAY, ctx, obj, key);
+
+   mir_block_t store_bb = mir_add_block(g->mu);
+   mir_block_t done_bb = mir_add_block(g->mu);
+   mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_GEQ, array,
+                                       vlog_crv_int(g, 0)),
+                  store_bb, done_bb);
+   mir_set_cursor(g->mu, store_bb, MIR_APPEND);
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   const type_info_t *ti = vlog_type_info(g, vlog_type(d));
+   const type_info_t *eti = vlog_type_info(g, vlog_crv_elem_type(d));
+
+   mir_value_t len = CRV2(g, CRV_OP_ARRAY_LEN, ctx, array);
+   mir_value_t slot = vlog_crv_slot(g, this, d, ti->type);
+   mir_value_t old = mir_build_load(g->mu, slot);
+   mir_value_t old_len = mir_build_uarray_len(g->mu, old, 0);
+
+   mir_block_t resize_bb = mir_add_block(g->mu);
+   mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_EQ, old_len, len),
+                  done_bb, resize_bb);
+   mir_set_cursor(g->mu, resize_bb, MIR_APPEND);
+
+   mir_value_t data = vlog_alloc_array(g, eti->type, len);
+   mir_value_t keep = mir_build_select(
+      g->mu, t_offset, mir_build_cmp(g->mu, MIR_CMP_LT, old_len, len),
+      old_len, len);
+   mir_build_copy(g->mu, data, mir_build_unwrap(g->mu, old), keep);
+   vlog_init_elements(g, data, keep, len, eti);
+   mir_build_store(g->mu, slot, vlog_wrap_array(g, data, len));
+
+   mir_build_jump(g->mu, done_bb);
+   mir_set_cursor(g->mu, done_bb, MIR_APPEND);
+}
+
 static void vlog_crv_build_struct_array(vlog_gen_t *g, mir_value_t this,
                                         mir_value_t ctx, vlog_node_t d,
                                         vlog_node_t st, mir_value_t obj,
@@ -34335,8 +34492,12 @@ static void vlog_crv_build_decl(vlog_gen_t *g, mir_value_t this,
       const bool wide = is_rand && vlog_crv_is_wide(g, etype);
       vlog_node_t ctype = vlog_get_type(etype);
       if ((ctype != NULL && vlog_kind(ctype) == V_CLASS_DECL)
-          || vlog_crv_leaf_class(d, NULL) != NULL)
-         return;   // The objects are randomized with this one
+          || vlog_crv_leaf_class(d, NULL) != NULL) {
+         // The objects are randomized with this one
+         if (is_rand && vlog_crv_obj_array_sized(d))
+            vlog_crv_build_obj_sizes(g, this, ctx, d, obj, key, is_free);
+         return;
+      }
       else if (!wide && !vlog_crv_is_integral(g, etype)) {
          if (is_rand) {
             warn_at(vlog_loc(d), "sorry, the elements of this rand array "
@@ -34554,6 +34715,11 @@ static void vlog_crv_store_decl(vlog_gen_t *g, mir_value_t this,
    if (st != NULL) {
       if (vlog_flags(d) & VLOG_F_RAND)
          vlog_crv_store_struct_array(g, this, ctx, d, st, obj);
+      return;
+   }
+
+   if (vlog_crv_obj_array_sized(d)) {
+      vlog_crv_store_obj_sizes(g, this, ctx, d, obj, key);
       return;
    }
 
