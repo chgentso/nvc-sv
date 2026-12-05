@@ -5996,6 +5996,24 @@ static void vlog_assign_variable(vlog_gen_t *g, vlog_node_t target,
       node1 = target;
       targetsz = lvalue1.size;
       type = lvalue1.type;
+
+      vlog_node_t vdims[MAX_UNPACKED_DIMS];
+      int vn;
+      if (!mir_is_null(value) && mir_is(g->mu, value, MIR_TYPE_UARRAY)
+          && mir_is_vector_type(g->mu, type)
+          && (vn = vlog_unpacked_dims(target, vdims)) > 0) {
+         // The value of an array declared with a typedef, such as an
+         // output argument, assigned to an array held as a vector
+         const type_info_t *veti = vlog_array_elem_info(g, target);
+         if (vn > 1 && mir_get_class(g->mu, mir_get_elem(
+                                        g->mu, mir_get_type(g->mu, value)))
+             == MIR_TYPE_UARRAY)
+            value = vlog_load_uarray_dims(g, value, vdims, vn, veti);
+         else
+            value = vlog_load_flat_array(
+               g, mir_build_unwrap(g->mu, value),
+               vlog_unpacked_count(vdims, vn), veti, false);
+      }
    }
 
    const bool copy = mir_is_null(value);
@@ -24521,6 +24539,13 @@ static mir_value_t vlog_lower_subr_call(vlog_gen_t *g, vlog_node_t decl,
             else {
                mir_value_t value = vlog_lower_with_context(
                   g, actual, vlog_assign_context(g, ptype, actual));
+               vlog_node_t atype = vlog_get_type(port);
+               if (mir_get_class(g->mu, ptype) == MIR_TYPE_UARRAY
+                   && mir_is_vector(g->mu, value)
+                   && vlog_kind(atype) == V_DATA_TYPE
+                   && (vlog_subkind(atype) == DT_DYNARRAY
+                       || vlog_subkind(atype) == DT_QUEUE))
+                  value = vlog_fixed_to_dynamic(g, atype, actual, value);
                init = vlog_lower_cast(g, ptype, value);
             }
 
