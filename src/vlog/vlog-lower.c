@@ -27409,6 +27409,13 @@ static bool vlog_crv_nest(vlog_node_t decl, crv_nest_t *n)
       type = vlog_get_type(vlog_type(type));
    }
 
+   if (n->nouter >= 2 && type != NULL && vlog_kind(type) == V_STRUCT_DECL
+       && !(vlog_flags(type) & VLOG_F_PACKED)) {
+      // A fixed size array of structures with several dimensions: the
+      // last one is the inner array
+      type = n->levels[--n->nouter];
+   }
+
    if (n->nouter == 0 || type == NULL || vlog_kind(type) != V_DATA_TYPE
        || (vlog_subkind(type) != DT_DYNARRAY && vlog_subkind(type) != DT_QUEUE))
       return false;
@@ -34406,7 +34413,7 @@ static void vlog_crv_nest_build_leaf(crv_nbuild_t *b, mir_value_t q,
    if (n->st == NULL) {
       const type_info_t *eti = vlog_type_info(g, vlog_type(n->inner));
       const int fl = CRV_FLAGS(eti->size, mir_get_signed(g->mu, eti->type))
-         | CRV_FLAG_DYNAMIC;
+         | (vlog_ranges(n->inner) == 0 ? CRV_FLAG_DYNAMIC : 0);
       mir_value_t array = CRV6(g, CRV_OP_ARRAY, b->ctx, b->obj,
                                vlog_crv_nest_key(g, n->decl, NULL, acc),
                                vlog_crv_int(g, fl), len, b->is_free);
@@ -34417,7 +34424,7 @@ static void vlog_crv_nest_build_leaf(crv_nbuild_t *b, mir_value_t q,
    mir_value_t arrays[CRV_MAX_MEMBERS];
    for (int k = 0; k < b->count; k++) {
       const int fl = CRV_FLAGS(b->members[k].size, b->members[k].is_signed)
-         | CRV_FLAG_DYNAMIC;
+         | (vlog_ranges(n->inner) == 0 ? CRV_FLAG_DYNAMIC : 0);
       arrays[k] = CRV6(g, CRV_OP_ARRAY, b->ctx, b->obj,
                        vlog_crv_nest_key(g, n->decl, b->members[k].decl, acc),
                        vlog_crv_int(g, fl), len, b->is_free);
