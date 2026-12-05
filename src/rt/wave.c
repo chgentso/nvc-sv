@@ -91,6 +91,7 @@ typedef struct _fst_data {
    unsigned       size;
    unsigned       count;
    unsigned       offset;   // First bit of the signal which is shown
+   uint8_t       *shadow;   // Elements of an array as last written
    fstHandle      handle[];
 } fst_data_t;
 
@@ -274,19 +275,79 @@ static void *wave_scratch(wave_dumper_t *wd, size_t bytes)
    return wd->scratch;
 }
 
+// The next element of an array at or after FROM whose value changed since
+// it was last written to the dump, or -1 when there are no more.  The
+// watch covers the whole signal, so comparing with a copy of the elements
+// as last written keeps a write to one element of a large array from
+// emitting every element.  The initial values write every element.
+static int wave_next_changed(fst_data_t *data, const uint8_t *cur,
+                             size_t ebytes, int from)
+{
+   const size_t total = (size_t)data->count * ebytes;
+
+   if (unlikely(!data->dumper->steady || data->shadow == NULL)) {
+      if (from == 0) {
+         if (data->shadow == NULL)
+            data->shadow = xmalloc(total);
+         memcpy(data->shadow, cur, total);
+      }
+      return from < data->count ? from : -1;
+   }
+
+   uint8_t *shadow = data->shadow;
+   size_t pos = (size_t)from * ebytes;
+   for (; pos + sizeof(uint64_t) <= total; pos += sizeof(uint64_t)) {
+      uint64_t a, b;
+      memcpy(&a, cur + pos, sizeof(uint64_t));
+      memcpy(&b, shadow + pos, sizeof(uint64_t));
+      if (a != b)
+         break;
+   }
+
+   for (; pos < total && cur[pos] == shadow[pos]; pos++)
+      ;
+
+   if (pos >= total)
+      return -1;
+
+   const size_t elem = pos / ebytes;
+   memcpy(shadow + elem * ebytes, cur + elem * ebytes, ebytes);
+   return elem;
+}
+
+static inline uint64_t wave_scalar(const uint8_t *p, unsigned size)
+{
+   switch (size) {
+   case 1: return *p;
+   case 2: { uint16_t v; memcpy(&v, p, 2); return v; }
+   case 4: { uint32_t v; memcpy(&v, p, 4); return v; }
+   default: { uint64_t v; memcpy(&v, p, 8); return v; }
+   }
+}
+
 static void fst_fmt_int(rt_watch_t *w, fst_data_t *data)
 {
    const size_t bsize = data->type->size + 1;
-   uint64_t *val = wave_scratch(data->dumper,
-                                data->count * sizeof(uint64_t) + bsize);
-   char *buf = (char *)(val + data->count);
-   wave_expand(data, val, data->count);
 
-   for (int i = 0; i < data->count; i++) {
-      fst_write_binary(val[i], data->type->size, buf);
-
-      fstWriterEmitValueChange(data->dumper->fst_ctx, data->handle[i], buf);
+   if (data->count > 1) {
+      // Arrays: only the elements which changed
+      char *buf = wave_scratch(data->dumper, bsize);
+      const uint8_t *p = wave_value(data);
+      const unsigned esize = data->signal->nexus.size;
+      for (int i = wave_next_changed(data, p, esize, 0); i >= 0;
+           i = wave_next_changed(data, p, esize, i + 1)) {
+         const uint64_t val = wave_scalar(p + i * esize, esize);
+         fst_write_binary(val, data->type->size, buf);
+         fstWriterEmitValueChange(data->dumper->fst_ctx, data->handle[i], buf);
+      }
+      return;
    }
+
+   uint64_t val;
+   char *buf = wave_scratch(data->dumper, bsize);
+   wave_expand(data, &val, 1);
+   fst_write_binary(val, data->type->size, buf);
+   fstWriterEmitValueChange(data->dumper->fst_ctx, data->handle[0], buf);
 }
 
 static void fst_fmt_real(rt_watch_t *w, fst_data_t *data)
@@ -312,51 +373,82 @@ static void fst_fmt_physical(rt_watch_t *w, fst_data_t *data)
       data->dumper->fst_ctx, data->handle[0], buf, strlen(buf));
 }
 
+static void fst_emit_chars(fst_data_t *data, int i, const uint8_t *p)
+{
+   if (likely(data->type->u.map != NULL)) {
+      char *buf = wave_scratch(data->dumper, data->size);
+      for (int j = 0; j < data->size; j++)
+         buf[j] = data->type->u.map[p[j]];
+      fstWriterEmitValueChange(data->dumper->fst_ctx, data->handle[i], buf);
+   }
+   else
+      fstWriterEmitVariableLengthValueChange(
+         data->dumper->fst_ctx, data->handle[i], p, data->size);
+}
+
 static void fst_fmt_chars(rt_watch_t *w, fst_data_t *data)
 {
    const uint8_t *p = wave_value(data);
-   for (int i = 0; i < data->count; i++, p += data->size) {
-      if (likely(data->type->u.map != NULL)) {
-         char *buf = wave_scratch(data->dumper, data->size);
-         for (int j = 0; j < data->size; j++)
-            buf[j] = data->type->u.map[p[j]];
-         fstWriterEmitValueChange(data->dumper->fst_ctx, data->handle[i], buf);
-      }
-      else
-         fstWriterEmitVariableLengthValueChange(
-            data->dumper->fst_ctx, data->handle[i], p, data->size);
+   if (data->count > 1) {
+      // Arrays: only the elements which changed
+      for (int i = wave_next_changed(data, p, data->size, 0); i >= 0;
+           i = wave_next_changed(data, p, data->size, i + 1))
+         fst_emit_chars(data, i, p + (size_t)i * data->size);
    }
+   else
+      fst_emit_chars(data, 0, p);
 }
 
 #if !USE_FST_ENUMS
+static void fst_emit_enum(fst_data_t *data, int i, uint64_t val)
+{
+   fst_enum_t *e = &(data->type->u.literals);
+   assert(val < e->count);
+
+   const char *literal = e->strings + val * e->size;
+   fstWriterEmitVariableLengthValueChange(data->dumper->fst_ctx,
+                                          data->handle[i],
+                                          literal,
+                                          strnlen(literal, e->size));
+}
+
 static void fst_fmt_enum(rt_watch_t *w, fst_data_t *data)
 {
-   uint64_t *val = wave_scratch(data->dumper,
-                                data->count * sizeof(uint64_t));
-   wave_expand(data, val, data->count);
-
-   for (int i = 0; i < data->count; i++) {
-      fst_enum_t *e = &(data->type->u.literals);
-      assert(val[i] < e->count);
-
-      const char *literal = e->strings + val[i] * e->size;
-      fstWriterEmitVariableLengthValueChange(data->dumper->fst_ctx,
-                                             data->handle[i],
-                                             literal,
-                                             strnlen(literal, e->size));
+   if (data->count > 1) {
+      // Arrays: only the elements which changed
+      const uint8_t *p = wave_value(data);
+      const unsigned esize = data->signal->nexus.size;
+      for (int i = wave_next_changed(data, p, esize, 0); i >= 0;
+           i = wave_next_changed(data, p, esize, i + 1))
+         fst_emit_enum(data, i, wave_scalar(p + i * esize, esize));
+      return;
    }
+
+   uint64_t val;
+   wave_expand(data, &val, 1);
+   fst_emit_enum(data, 0, val);
 }
 #endif
+
+static void fst_emit_verilog(fst_data_t *data, int i, const uint8_t *p)
+{
+   char *buf = wave_scratch(data->dumper, data->size);
+   for (int j = 0; j < data->size; j++)
+      buf[j] = data->type->u.map[p[j] & 3];
+   fstWriterEmitValueChange(data->dumper->fst_ctx, data->handle[i], buf);
+}
 
 static void fst_fmt_verilog(rt_watch_t *w, fst_data_t *data)
 {
    const uint8_t *p = wave_value(data) + data->offset;
-   for (int i = 0; i < data->count; i++, p += data->size) {
-      char *buf = wave_scratch(data->dumper, data->size);
-      for (int j = 0; j < data->size; j++)
-         buf[j] = data->type->u.map[p[j] & 3];
-      fstWriterEmitValueChange(data->dumper->fst_ctx, data->handle[i], buf);
+   if (data->count > 1) {
+      // Arrays: only the elements which changed
+      for (int i = wave_next_changed(data, p, data->size, 0); i >= 0;
+           i = wave_next_changed(data, p, data->size, i + 1))
+         fst_emit_verilog(data, i, p + (size_t)i * data->size);
    }
+   else
+      fst_emit_verilog(data, 0, p);
 }
 
 static void fst_fmt_verilog_packed4(rt_watch_t *w, fst_data_t *data)
@@ -2110,8 +2202,10 @@ wave_dumper_t *wave_dumper_new(const char *file, const char *gtkw_file,
 
 void wave_dumper_free(wave_dumper_t *wd)
 {
-   for (int i = 0; i < wd->dumped.count; i++)
+   for (int i = 0; i < wd->dumped.count; i++) {
+      free(wd->dumped.items[i]->shadow);
       free(wd->dumped.items[i]);
+   }
    ACLEAR(wd->dumped);
 
    for (unsigned i = 0; i < wd->tap_blocks.count; i++)
