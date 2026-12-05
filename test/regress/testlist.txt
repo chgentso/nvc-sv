@@ -3804,3 +3804,4 @@ svsim_constvar1 shell
 svsim_hold1     shell
 svsim_delay1    shell
 vlog_zsel1       shell
+svsim_udp1      shell

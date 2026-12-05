@@ -450,6 +450,25 @@ static bool m2_proc_eligible(const vlog_island_t *isl,
       m2_check_subtree(vlog_target(ip->stmt), &mc);
       m2_check_subtree(vlog_value(ip->stmt), &mc);
    }
+   else if (vlog_kind(ip->stmt) == V_GATE_INST) {
+      // The terminals of a gate primitive (gate_flat_ok)
+      m2_check_subtree(vlog_target(ip->stmt), &mc);
+      const int nparams = vlog_params(ip->stmt);
+      for (int i = 0; i < nparams; i++) {
+         vlog_node_t p = vlog_param(ip->stmt, i);
+         if (vlog_kind(p) != V_STRENGTH)
+            m2_check_subtree(p, &mc);
+      }
+   }
+   else if (vlog_kind(ip->stmt) == V_UDP_TABLE) {
+      // The ports of a combinational table (check_udp_proc)
+      for (uint32_t i = 0; i < ip->nreads && mc.ok; i++)
+         mc.ok = m2_decl_in_island(inst_mu, sig_map,
+                                   isl->sigs[ip->reads[i]].decl);
+      for (uint32_t i = 0; i < ip->nwrites && mc.ok; i++)
+         mc.ok = m2_decl_in_island(inst_mu, sig_map,
+                                   isl->sigs[ip->writes[i]].decl);
+   }
    else
       m2_check_subtree(ip->stmt, &mc);
    const bool ok = mc.ok;

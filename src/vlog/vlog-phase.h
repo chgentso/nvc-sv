@@ -32,6 +32,14 @@ void vlog_simp(vlog_node_t mod);
 vlog_node_t vlog_simp_format(vlog_node_t v);
 void vlog_trans(vlog_node_t mod, tree_t out);
 void vlog_lower_udp(mir_unit_t *mu, object_t *obj);
+
+// Combinational tables svsim runs as continuous assignments (vlog-udp.c)
+#define VLOG_UDP_SVSIM_MAX_INPUTS 12
+#define VLOG_UDP_SVSIM_WORDS(n) (((UINT64_C(1) << (n)) + 63) / 64)
+bool vlog_udp_svsim_ok(vlog_node_t body);
+void vlog_udp_svsim_masks(vlog_node_t body, uint64_t *ones, uint64_t *unknown);
+mir_value_t vlog_udp_svsim_value(mir_unit_t *mu, vlog_node_t body,
+                                 const mir_value_t *ins);
 void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b);
 void vlog_set_interconnect_nettype(vlog_node_t decl, vlog_node_t nettype);
 void vlog_note_iface_body(vlog_node_t body);

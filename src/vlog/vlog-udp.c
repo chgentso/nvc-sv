@@ -27,6 +27,7 @@
 #include <assert.h>
 #include <math.h>
 #include <stdlib.h>
+#include <string.h>
 
 static mir_value_t vlog_lower_rvalue(mir_unit_t *mu, vlog_node_t v)
 {
@@ -636,4 +637,151 @@ void vlog_lower_udp(mir_unit_t *mu, object_t *obj)
       vlog_lower_seq_udp(mu, body);
    else
       vlog_lower_comb_udp(mu, body);
+}
+
+////////////////////////////////////////////////////////////////////////////
+// Combinational tables evaluated by svsim (--sv-engine=fast)
+//
+// A combinational table with no delay whose entries hold only level
+// symbols gives a value that depends on the input values alone: svsim
+// runs it as a continuous assignment of that value to the output.  The
+// value is computed as vlog_lower_comb_udp computes it: the first entry
+// that matches the inputs (compared with ===) gives the output, x when
+// none does.
+
+static bool vlog_udp_level_sym(unsigned sym, bool output)
+{
+   switch (sym) {
+   case '0':
+   case '1':
+   case 'x':
+   case 'X':
+      return true;
+   case '?':
+      return !output;
+   default:
+      return false;
+   }
+}
+
+bool vlog_udp_svsim_ok(vlog_node_t body)
+{
+   if (vlog_kind(body) != V_INST_BODY || vlog_stmts(body) != 1)
+      return false;
+
+   vlog_node_t table = vlog_stmt(body, 0);
+   if (vlog_kind(table) != V_UDP_TABLE || vlog_subkind(table) != V_UDP_COMB
+       || vlog_stmts(table) > 0)
+      return false;   // Delay or initial value
+
+   const int nports = vlog_ports(body);
+   if (nports < 2 || nports - 1 > VLOG_UDP_SVSIM_MAX_INPUTS)
+      return false;
+
+   const int nentries = vlog_params(table);
+   for (int i = 0; i < nentries; i++) {
+      vlog_node_t entry = vlog_param(table, i);
+      if (vlog_kind(entry) != V_UDP_ENTRY || vlog_params(entry) != nports)
+         return false;
+      for (int j = 0; j < nports; j++) {
+         vlog_node_t sym = vlog_param(entry, j);
+         if (vlog_kind(sym) != V_UDP_LEVEL
+             || !vlog_udp_level_sym(vlog_ival(sym), j == nports - 1))
+            return false;
+      }
+   }
+
+   return true;
+}
+
+void vlog_udp_svsim_masks(vlog_node_t body, uint64_t *ones, uint64_t *unknown)
+{
+   // The output for each combination of 0 and 1 inputs: bit k of the
+   // ONES (UNKNOWN) word array is set when it is 1 (x) for the inputs
+   // whose bit i is bit i of k, input i being port i + 1.  The arrays have
+   // VLOG_UDP_SVSIM_WORDS(inputs) words.
+   vlog_node_t table = vlog_stmt(body, 0);
+   const int nins = vlog_ports(body) - 1;
+   const int nentries = vlog_params(table);
+   assert(nins <= VLOG_UDP_SVSIM_MAX_INPUTS);
+
+   const unsigned nwords = VLOG_UDP_SVSIM_WORDS(nins);
+   memset(ones, 0, nwords * sizeof(uint64_t));
+   memset(unknown, 0, nwords * sizeof(uint64_t));
+
+   for (uint64_t k = 0; k < (UINT64_C(1) << nins); k++) {
+      unsigned out = 'x';
+      for (int i = 0; i < nentries; i++) {
+         vlog_node_t entry = vlog_param(table, i);
+         bool match = true;
+         for (int j = 0; j < nins && match; j++) {
+            const unsigned sym = vlog_ival(vlog_param(entry, j));
+            const unsigned bit = (k >> j) & 1;
+            match = sym == '?' || sym == (bit ? '1' : '0');
+         }
+         if (match) {
+            out = vlog_ival(vlog_param(entry, nins));
+            break;
+         }
+      }
+      if (out == '1')
+         ones[k / 64] |= UINT64_C(1) << (k % 64);
+      else if (out != '0')
+         unknown[k / 64] |= UINT64_C(1) << (k % 64);
+   }
+}
+
+mir_value_t vlog_udp_svsim_value(mir_unit_t *mu, vlog_node_t body,
+                                 const mir_value_t *ins)
+{
+   // Exact value for inputs which may be unknown: the entries in order
+   vlog_node_t table = vlog_stmt(body, 0);
+   const int nins = vlog_ports(body) - 1;
+   const int nentries = vlog_params(table);
+
+   mir_type_t t_logic = mir_vec4_type(mu, 1, false);
+   mir_value_t level_map[127];
+   level_map['0'] = mir_const_vec(mu, t_logic, 0, 0);
+   level_map['1'] = mir_const_vec(mu, t_logic, 1, 0);
+   level_map['x'] = level_map['X'] = mir_const_vec(mu, t_logic, 1, 1);
+
+   mir_value_t result = mir_add_var(mu, t_logic, MIR_NULL_STAMP,
+                                    ident_uniq("udp_result"), MIR_VAR_TEMP);
+   mir_block_t done_bb = mir_add_block(mu);
+
+   for (int i = 0; i < nentries; i++) {
+      vlog_node_t entry = vlog_param(table, i);
+      mir_value_t and = MIR_NULL_VALUE;
+      for (int j = 0; j < nins; j++) {
+         const unsigned sym = vlog_ival(vlog_param(entry, j));
+         if (sym == '?')
+            continue;
+         mir_value_t cmp = vlog_udp_cmp(mu, ins[j], sym, level_map);
+         and = mir_is_null(and) ? cmp : mir_build_and(mu, and, cmp);
+      }
+
+      const unsigned out = vlog_ival(vlog_param(entry, nins));
+      if (mir_is_null(and)) {
+         mir_build_store(mu, result, level_map[out]);
+         mir_build_jump(mu, done_bb);
+         mir_set_cursor(mu, done_bb, MIR_APPEND);
+         return mir_build_load(mu, result);
+      }
+
+      mir_block_t hit_bb = mir_add_block(mu);
+      mir_block_t next_bb = mir_add_block(mu);
+      mir_build_cond(mu, and, hit_bb, next_bb);
+
+      mir_set_cursor(mu, hit_bb, MIR_APPEND);
+      mir_build_store(mu, result, level_map[out]);
+      mir_build_jump(mu, done_bb);
+
+      mir_set_cursor(mu, next_bb, MIR_APPEND);
+   }
+
+   mir_build_store(mu, result, level_map['x']);
+   mir_build_jump(mu, done_bb);
+
+   mir_set_cursor(mu, done_bb, MIR_APPEND);
+   return mir_build_load(mu, result);
 }

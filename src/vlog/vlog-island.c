@@ -486,10 +486,14 @@ static void collect_module_sigs(analyze_ctx_t *ctx)
    ctx->sigs = xcalloc_array(ctx->cap_sigs, sizeof(sig_meta_t));
    ctx->decl_map = hash_new(MAX(16, ndecls * 2));
 
+   // The ports of a combinational table svsim runs are its signals
+   const bool udp_ports = ctx->flat && vlog_udp_svsim_ok(ctx->body);
+
    for (int i = 0; i < ndecls; i++) {
       vlog_node_t d = vlog_decl(ctx->body, i);
       const vlog_kind_t k = vlog_kind(d);
-      if (k != V_NET_DECL && k != V_VAR_DECL)
+      if (k != V_NET_DECL && k != V_VAR_DECL
+          && !(udp_ports && k == V_PORT_DECL && !vlog_has_ref(d)))
          continue;
 
       uint32_t idx = ctx->nsigs++;
@@ -767,6 +771,7 @@ static void collect_stmt_writes_ext_rec(analyze_ctx_t *ctx, vlog_node_t stmt,
    case V_OP_ASSIGN:
    case V_PREFIX:
    case V_POSTFIX:
+   case V_GATE_INST:
       if (vlog_has_target(stmt))
          scan_lvalue_refs(ctx, vlog_target(stmt), false, true, false, NULL);
       break;
@@ -858,6 +863,8 @@ static void collect_stmt_writes_ext(analyze_ctx_t *ctx, vlog_node_t stmt)
    vlog_visit_only(stmt, scan_mutating_sysf_cb, ctx, V_SYS_FCALL);
 }
 
+static bool gate_flat_ok(analyze_ctx_t *ctx, vlog_node_t s);
+
 static void prescan_stmt_drivers(analyze_ctx_t *ctx, vlog_node_t s,
                                  bool in_generate)
 {
@@ -927,6 +934,12 @@ static void prescan_stmt_drivers(analyze_ctx_t *ctx, vlog_node_t s,
          }
 
          hset_t *once = hset_new(8);
+         if (ctx->flat && gate_flat_ok(ctx, s)) {
+            // Runs as a continuous assignment (check_gate_proc)
+            scan_lvalue_refs(ctx, vlog_target(s), false, false, true, once);
+            hset_free(once);
+            break;
+         }
          if (vlog_has_target(s))
             scan_lvalue_refs(ctx, vlog_target(s), false, true, true, once);
          for (unsigned j = 0; j < vlog_params(s); j++) {
@@ -947,6 +960,14 @@ static void prescan_stmt_drivers(analyze_ctx_t *ctx, vlog_node_t s,
       break;
 
    case V_UDP_TABLE:
+      if (ctx->flat && vlog_udp_svsim_ok(ctx->body)) {
+         // Runs as a continuous assignment to the output (check_udp_proc)
+         const int idx = find_sig_idx(ctx, vlog_ref(vlog_port(ctx->body, 0)));
+         if (idx >= 0)
+            ctx->sigs[idx].driver_count++;
+         break;
+      }
+      // Fall-through
    case V_SPECIFY:
       {
          ref_scan_t rs = {
@@ -3435,6 +3456,139 @@ static bool delayed_assign_ok(analyze_ctx_t *ctx, vlog_node_t s)
       && !sm->two_state;
 }
 
+// A gate primitive svsim runs as a continuous assignment of the value
+// the kernel process computes (vlog_lower_gate_value): a logic gate or
+// three-state buffer with no delay or strength and one output, which is
+// a wire with no delay
+static bool gate_flat_ok(analyze_ctx_t *ctx, vlog_node_t s)
+{
+   // Enable gates carry their drive strength as the first parameter: the
+   // kernel drives the value with strong strength whatever it is, but
+   // only the default is taken here
+   int nparams = vlog_params(s);
+   for (int i = 0; i < vlog_params(s); i++) {
+      vlog_node_t p = vlog_param(s, i);
+      if (vlog_kind(p) != V_STRENGTH)
+         continue;
+      else if (vlog_subkind(p) != ST_STRONG)
+         return false;
+      nparams--;
+   }
+
+   switch (vlog_subkind(s)) {
+   case V_GATE_AND:
+   case V_GATE_NAND:
+   case V_GATE_OR:
+   case V_GATE_NOR:
+   case V_GATE_XOR:
+   case V_GATE_XNOR:
+      if (nparams < 1)
+         return false;
+      break;
+   case V_GATE_BUF:
+   case V_GATE_NOT:
+      if (nparams != 1)
+         return false;   // Several outputs
+      break;
+   case V_GATE_BUFIF0:
+   case V_GATE_BUFIF1:
+   case V_GATE_NOTIF0:
+   case V_GATE_NOTIF1:
+      if (nparams != 2)
+         return false;
+      break;
+   default:
+      return false;
+   }
+
+   if (vlog_has_delay(s) || !vlog_has_target(s))
+      return false;
+
+   vlog_node_t tgt = vlog_target(s);
+   while (vlog_kind(tgt) == V_BIT_SELECT || vlog_kind(tgt) == V_PART_SELECT)
+      tgt = vlog_value(tgt);
+   if (vlog_kind(tgt) != V_REF || !vlog_has_ref(tgt))
+      return false;
+
+   vlog_node_t decl = vlog_ref(tgt);
+   if (vlog_kind(decl) == V_PORT_DECL && vlog_has_ref(decl))
+      decl = vlog_ref(decl);
+   if (vlog_kind(decl) != V_NET_DECL || vlog_has_delay(decl)
+       || vlog_subkind(decl) != V_NET_WIRE)
+      return false;
+
+   const int idx = find_sig_idx(ctx, decl);
+   return idx >= 0 && ctx->sigs[idx].eligible;
+}
+
+static void check_gate_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
+                            vlog_node_t s)
+{
+   check_ctx_t cc = {
+      .ctx               = ctx,
+      .proc              = pm,
+      .locals            = hset_new(8),
+      .read_set          = hset_new(16),
+      .write_set         = hset_new(8),
+      .allow_nbassign    = false,
+      .allow_mod_bassign = true,
+   };
+
+   vlog_node_t tgt = vlog_target(s);
+   bool ok = check_lvalue(&cc, tgt, false, false);
+   const int nparams = vlog_params(s);
+   for (int i = 0; ok && i < nparams; i++) {
+      vlog_node_t p = vlog_param(s, i);
+      if (vlog_kind(p) != V_STRENGTH)
+         ok = check_expr(&cc, p);
+   }
+
+   if (ok) {
+      record_lvalue_write_ranges(&cc, tgt);
+      pm->eligible = true;
+      pm->kind = IPROC_ASSIGN;
+   }
+   else
+      pm->eject_reason = cc.reject ?: IPROC_EJ_GATE_OR_UDP;
+
+   hset_free(cc.locals);
+   hset_free(cc.read_set);
+   hset_free(cc.write_set);
+   ACLEAR(cc.active_funcs);
+}
+
+// A combinational table svsim runs (vlog_udp_svsim_ok): reads its inputs,
+// writes its output
+static void check_udp_proc(analyze_ctx_t *ctx, proc_meta_t *pm)
+{
+   hset_t *seen = hset_new(8);
+   const int nports = vlog_ports(ctx->body);
+   for (int i = 0; i < nports; i++) {
+      const int idx = find_sig_idx(ctx, vlog_ref(vlog_port(ctx->body, i)));
+      if (idx < 0 || !ctx->sigs[idx].eligible
+          || ctx->sigs[idx].width != 1 || ctx->sigs[idx].nelems != 1) {
+         pm->eject_reason = IPROC_EJ_GATE_OR_UDP;
+         ACLEAR(pm->reads);
+         ACLEAR(pm->writes);
+         hset_free(seen);
+         return;
+      }
+      if (i == 0) {
+         add_u32_unique(&pm->writes.items, &pm->writes.count, seen,
+                        (uint32_t)idx);
+         sv_write_range_t wr = { (uint32_t)idx, 0, 0 };
+         APUSH(pm->write_ranges, wr);
+      }
+      else
+         add_u32_unique(&pm->reads.items, &pm->reads.count, seen,
+                        (uint32_t)idx);
+   }
+   hset_free(seen);
+
+   pm->eligible = true;
+   pm->kind = IPROC_ASSIGN;
+}
+
 static void check_assign_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
                               vlog_node_t s)
 {
@@ -4662,6 +4816,21 @@ static void mark_ejected_level_watches(analyze_ctx_t *ctx, vlog_node_t s)
 
 static void mark_ejected_proc_refs(analyze_ctx_t *ctx, vlog_node_t s)
 {
+   if (vlog_kind(s) == V_UDP_TABLE) {
+      // The ports of a table the kernel runs (check_udp_proc)
+      const int nports = vlog_ports(ctx->body);
+      for (int i = 0; i < nports; i++) {
+         const int idx = find_sig_idx(ctx, vlog_ref(vlog_port(ctx->body, i)));
+         if (idx < 0)
+            continue;
+         else if (i == 0)
+            ctx->sigs[idx].ext_written = true;
+         else
+            ctx->sigs[idx].ext_read = true;
+      }
+      return;
+   }
+
    collect_stmt_writes_ext(ctx, s);
    mark_ejected_level_watches(ctx, s);
 
@@ -4723,8 +4892,16 @@ static void check_all_procs(analyze_ctx_t *ctx)
          pm->eject_reason = IPROC_EJ_FINAL;
          break;
       case V_GATE_INST:
+         if (ctx->flat && gate_flat_ok(ctx, s))
+            check_gate_proc(ctx, pm, s);
+         else
+            pm->eject_reason = IPROC_EJ_GATE_OR_UDP;
+         break;
       case V_UDP_TABLE:
-         pm->eject_reason = IPROC_EJ_GATE_OR_UDP;
+         if (ctx->flat && vlog_udp_svsim_ok(ctx->body))
+            check_udp_proc(ctx, pm);
+         else
+            pm->eject_reason = IPROC_EJ_GATE_OR_UDP;
          break;
       case V_SPECIFY:
          pm->eject_reason = IPROC_EJ_SVA_KERNEL;
@@ -4738,7 +4915,9 @@ static void check_all_procs(analyze_ctx_t *ctx)
          ACLEAR(pm->reads);
          ACLEAR(pm->writes);
          ACLEAR(pm->write_ranges);
-         if (k == V_ASSIGN || k == V_ALWAYS)
+         if (k == V_ASSIGN || k == V_ALWAYS
+             || (ctx->flat && k == V_GATE_INST && gate_flat_ok(ctx, s))
+             || (ctx->flat && k == V_UDP_TABLE))
             mark_ejected_proc_refs(ctx, s);
       }
    }
@@ -5401,7 +5580,10 @@ static void run_comb_tarjan_topo(const analyze_ctx_t *ctx, vlog_island_t *isl,
                // Only continuous assign reading bits overlapping its own
                // written slice is a self-loop cycle (e.g. short_op_a[16] =
                // ... & short_op_a[15] is acyclic).
-               if (pv->kind == IPROC_ASSIGN) {
+               if (pv->kind == IPROC_ASSIGN
+                   && vlog_kind(pv->stmt) != V_ASSIGN)
+                  self_loop[u] = true;   // Gate or table reading its output
+               else if (pv->kind == IPROC_ASSIGN) {
                   const proc_meta_t *pm =
                      &(ctx->procs[p_indices[comb_idx.items[v]]]);
                   const uint32_t gsig = l_sigs[s];

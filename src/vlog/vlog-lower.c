@@ -205,6 +205,7 @@ typedef struct {
    uint32_t       verify_proc_id;        // Engine report proc_id for verify mode
    int            verify_hops;           // Context upref hops to root scope
    const vlog_svsim_chunk_t *svsim;      // Lowering an svsim chunk
+   vlog_node_t    svsim_body;            // Its module body
    mir_value_t    svsim_ctx;             // svsim_inst_ctx_t
    mir_value_t    svsim_plane;           // Bytes from plane A to plane B
    mir_value_t    svsim_next;            // Bytes from local A to A'
@@ -39493,54 +39494,17 @@ static vlog_node_t vlog_assign_delay(vlog_node_t v)
    return vlog_decl_delay(v);
 }
 
-static void vlog_lower_gate_inst(vlog_gen_t *g, vlog_node_t v)
+// The value a gate primitive drives (svsim cones compute it the same way)
+static mir_value_t vlog_lower_gate_value(vlog_gen_t *g, vlog_node_t v,
+                                         uint8_t *strength_out)
 {
-   mir_block_t start_bb = mir_add_block(g->mu);
-   assert(start_bb.id == 1);
-
-   vlog_lower_driver(g, vlog_target(v));
-
-   // A gate with a delay outputs x until its first update takes effect.
-   // This is driven when the gate first runs rather than during reset
-   // where the driving value of a net with other drivers cannot be
-   // resolved yet
-   mir_value_t first_var = MIR_NULL_VALUE;
-   if (vlog_has_delay(v)) {
-      mir_type_t t_bool = mir_bool_type(g->mu);
-      first_var = mir_add_var(g->mu, t_bool, MIR_NULL_STAMP,
-                              ident_new("first"), 0);
-      mir_build_store(g->mu, first_var, mir_const(g->mu, t_bool, 1));
-   }
-
    mir_type_t t_logic = mir_vec4_type(g->mu, 1, false);
 
    const int nparams = vlog_params(v);
    int first_term = 0;
    for (int i = 0; i < nparams; i++) {
-      vlog_node_t p = vlog_param(v, i);
-      if (vlog_kind(p) == V_STRENGTH)
+      if (vlog_kind(vlog_param(v, i)) == V_STRENGTH)
          first_term = i + 1;
-      else
-         vlog_lower_sensitivity(g, p);
-   }
-
-   mir_build_return(g->mu, MIR_NULL_VALUE);
-
-   mir_set_cursor(g->mu, start_bb, MIR_APPEND);
-
-   if (!mir_is_null(first_var)) {
-      mir_block_t init_bb = mir_add_block(g->mu);
-      mir_block_t eval_bb = mir_add_block(g->mu);
-      mir_build_cond(g->mu, mir_build_load(g->mu, first_var), init_bb,
-                     eval_bb);
-
-      mir_set_cursor(g->mu, init_bb, MIR_APPEND);
-      vlog_lower_initial_x(g, vlog_target(v));
-      mir_build_store(g->mu, first_var,
-                      mir_const(g->mu, mir_bool_type(g->mu), 0));
-      mir_build_jump(g->mu, eval_bb);
-
-      mir_set_cursor(g->mu, eval_bb, MIR_APPEND);
    }
 
    bool negate = false;
@@ -39648,6 +39612,58 @@ static void vlog_lower_gate_inst(vlog_gen_t *g, vlog_node_t v)
    default:
       fatal_at(vlog_loc(v), "sorry, switch primitives are not supported");
    }
+
+   *strength_out = strength;
+   return value;
+}
+
+static void vlog_lower_gate_inst(vlog_gen_t *g, vlog_node_t v)
+{
+   mir_block_t start_bb = mir_add_block(g->mu);
+   assert(start_bb.id == 1);
+
+   vlog_lower_driver(g, vlog_target(v));
+
+   // A gate with a delay outputs x until its first update takes effect.
+   // This is driven when the gate first runs rather than during reset
+   // where the driving value of a net with other drivers cannot be
+   // resolved yet
+   mir_value_t first_var = MIR_NULL_VALUE;
+   if (vlog_has_delay(v)) {
+      mir_type_t t_bool = mir_bool_type(g->mu);
+      first_var = mir_add_var(g->mu, t_bool, MIR_NULL_STAMP,
+                              ident_new("first"), 0);
+      mir_build_store(g->mu, first_var, mir_const(g->mu, t_bool, 1));
+   }
+
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(v, i);
+      if (vlog_kind(p) != V_STRENGTH)
+         vlog_lower_sensitivity(g, p);
+   }
+
+   mir_build_return(g->mu, MIR_NULL_VALUE);
+
+   mir_set_cursor(g->mu, start_bb, MIR_APPEND);
+
+   if (!mir_is_null(first_var)) {
+      mir_block_t init_bb = mir_add_block(g->mu);
+      mir_block_t eval_bb = mir_add_block(g->mu);
+      mir_build_cond(g->mu, mir_build_load(g->mu, first_var), init_bb,
+                     eval_bb);
+
+      mir_set_cursor(g->mu, init_bb, MIR_APPEND);
+      vlog_lower_initial_x(g, vlog_target(v));
+      mir_build_store(g->mu, first_var,
+                      mir_const(g->mu, mir_bool_type(g->mu), 0));
+      mir_build_jump(g->mu, eval_bb);
+
+      mir_set_cursor(g->mu, eval_bb, MIR_APPEND);
+   }
+
+   uint8_t strength = ST_STRONG;
+   mir_value_t value = vlog_lower_gate_value(g, v, &strength);
 
    mir_value_t unpacked =
       mir_build_unpack(g->mu, value, strength, MIR_NULL_VALUE);
@@ -45568,6 +45584,8 @@ void vlog_lower_instance_emit(vlog_inst_lower_t *st)
          }
          break;
       case V_UDP_TABLE:
+         if (vlog_svsim_owns(svsim_ctx, s))
+            break;   // Lowered into an svsim cone
          {
             ident_t sym = ident_prefix(qual, vlog_ident(s), '.');
             mir_defer(mc, sym, qual, MIR_UNIT_PROCESS,
@@ -47819,6 +47837,152 @@ static void vlog_svsim_delayed_assign(vlog_gen_t *g, const island_proc_t *ip)
    mir_build_consume(mu, res);
 }
 
+static vlog_select_t vlog_svsim_sig_select(vlog_gen_t *g, uint32_t sig)
+{
+   // A whole net of the cone, as a reference to its declaration selects it
+   const island_sig_t *isig = &(g->svsim->isl->sigs[sig]);
+   assert(isig->nelems == 1);
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t zero = mir_const(g->mu, t_offset, 0);
+   const type_info_t *ti = vlog_type_info(g, vlog_type(isig->decl));
+   vlog_select_t result = {
+      .obj              = MIR_NULL_VALUE,
+      .type             = ti->type,
+      .dst_offset       = zero,
+      .count            = mir_const(g->mu, t_offset, ti->size),
+      .src_offset       = zero,
+      .size             = ti->size,
+      .two_state        = mir_get_class(g->mu, ti->type) == MIR_TYPE_VEC2,
+      .island_sig_plus1 = (int)sig + 1,
+      .island_two_state = isig->two_state,
+      .island_a_off     = vlog_svsim_const_off(g, isig),
+      .island_b_off     = isig->b_off,
+      .island_width     = isig->width,
+      .island_nelems    = isig->nelems,
+      .island_elem      = zero,
+   };
+   return result;
+}
+
+static void vlog_svsim_udp(vlog_gen_t *g, const island_proc_t *ip)
+{
+   // A combinational table (vlog_udp_svsim_ok) as a continuous assignment
+   // to its output.  Inputs all 0 or 1 select the output in a mask of all
+   // such combinations; otherwise the entries are compared in order.
+   mir_unit_t *mu = g->mu;
+   vlog_node_t body = g->svsim_body;
+   const int nins = vlog_ports(body) - 1;
+   assert(ip->nwrites == 1);
+
+   mir_type_t t_logic = mir_vec4_type(mu, 1, false);
+   mir_type_t t_u64 = mir_vec2_type(mu, 64, false);
+
+   mir_value_t ins[VLOG_UDP_SVSIM_MAX_INPUTS];
+   mir_value_t known = MIR_NULL_VALUE, index = mir_const_vec(mu, t_u64, 0, 0);
+   for (int i = 0; i < nins; i++) {
+      // The analysis may have seen another instance body of the module:
+      // the input is found by its name
+      ident_t name = vlog_ident(vlog_ref(vlog_port(body, i + 1)));
+      uint32_t sig = UINT32_MAX;
+      for (uint32_t j = 0; j < ip->nreads && sig == UINT32_MAX; j++) {
+         if (g->svsim->isl->sigs[ip->reads[j]].name == name)
+            sig = ip->reads[j];
+      }
+      if (sig == UINT32_MAX)
+         fatal_trace("input %s of table is not read by its cone", istr(name));
+      vlog_select_t sel = vlog_svsim_sig_select(g, sig);
+      ins[i] = vlog_lower_cast(g, t_logic, vlog_island_load_elem(g, &sel));
+
+      mir_value_t def = mir_build_defined(mu, ins[i]);
+      known = mir_is_null(known) ? def : mir_build_and(mu, known, def);
+
+      mir_value_t bit = mir_build_cast(
+         mu, t_u64, mir_build_cast(mu, mir_vec2_type(mu, 1, false), ins[i]));
+      index = mir_build_binary(
+         mu, MIR_VEC_BIT_OR, t_u64, index,
+         mir_build_binary(mu, MIR_VEC_SLL, t_u64, bit,
+                          mir_const_vec(mu, t_u64, i, 0)));
+   }
+
+   const unsigned nwords = VLOG_UDP_SVSIM_WORDS(nins);
+   uint64_t ones[VLOG_UDP_SVSIM_WORDS(VLOG_UDP_SVSIM_MAX_INPUTS)];
+   uint64_t unknown[VLOG_UDP_SVSIM_WORDS(VLOG_UDP_SVSIM_MAX_INPUTS)];
+   vlog_udp_svsim_masks(body, ones, unknown);
+
+   // The word of the masks that holds the bit of the combination
+   mir_value_t shift = index, ones_w, unknown_w;
+   bool any_unknown = false;
+   for (unsigned i = 0; i < nwords; i++)
+      any_unknown |= unknown[i] != 0;
+   if (nwords == 1) {
+      ones_w = mir_const_vec(mu, t_u64, ones[0], 0);
+      unknown_w = mir_const_vec(mu, t_u64, unknown[0], 0);
+   }
+   else {
+      mir_type_t t_offset = mir_offset_type(mu);
+      mir_type_t t_word = mir_int_type(mu, INT64_MIN, INT64_MAX);
+      mir_type_t t_table = mir_carray_type(mu, nwords, t_word);
+      mir_value_t word = mir_build_cast(
+         mu, t_offset, mir_build_binary(mu, MIR_VEC_SRL, t_u64, index,
+                                        mir_const_vec(mu, t_u64, 6, 0)));
+      shift = mir_build_binary(mu, MIR_VEC_BIT_AND, t_u64, index,
+                               mir_const_vec(mu, t_u64, 63, 0));
+      mir_value_t tmp[VLOG_UDP_SVSIM_WORDS(VLOG_UDP_SVSIM_MAX_INPUTS)];
+      for (unsigned i = 0; i < nwords; i++)
+         tmp[i] = mir_const(mu, t_word, (int64_t)ones[i]);
+      mir_value_t table = mir_const_array(mu, t_table, tmp, nwords);
+      ones_w = mir_build_cast(
+         mu, t_u64, mir_build_load(
+            mu, mir_build_array_ref(mu, mir_build_address_of(mu, table),
+                                    word)));
+      if (any_unknown) {
+         for (unsigned i = 0; i < nwords; i++)
+            tmp[i] = mir_const(mu, t_word, (int64_t)unknown[i]);
+         table = mir_const_array(mu, t_table, tmp, nwords);
+         unknown_w = mir_build_cast(
+            mu, t_u64, mir_build_load(
+               mu, mir_build_array_ref(mu, mir_build_address_of(mu, table),
+                                       word)));
+      }
+      else
+         unknown_w = mir_const_vec(mu, t_u64, 0, 0);
+   }
+
+   mir_value_t result = mir_add_var(mu, t_logic, MIR_NULL_STAMP,
+                                    ident_uniq("udp_out"), MIR_VAR_TEMP);
+   mir_block_t mask_bb = mir_add_block(mu);
+   mir_block_t table_bb = mir_add_block(mu);
+   mir_block_t store_bb = mir_add_block(mu);
+   if (any_unknown) {
+      // A combination with no entry is x: the entries give it
+      mir_value_t miss = mir_build_test(
+         mu, mir_build_binary(
+            mu, MIR_VEC_BIT_AND, t_u64,
+            mir_build_binary(mu, MIR_VEC_SRL, t_u64, unknown_w, shift),
+            mir_const_vec(mu, t_u64, 1, 0)));
+      known = mir_build_and(mu, known, mir_build_not(mu, miss));
+   }
+   mir_build_cond(mu, known, mask_bb, table_bb);
+
+   mir_set_cursor(mu, mask_bb, MIR_APPEND);
+   mir_value_t bit = mir_build_binary(
+      mu, MIR_VEC_BIT_AND, t_u64,
+      mir_build_binary(mu, MIR_VEC_SRL, t_u64, ones_w, shift),
+      mir_const_vec(mu, t_u64, 1, 0));
+   mir_build_store(mu, result, mir_build_cast(
+                      mu, t_logic, mir_build_cast(
+                         mu, mir_vec2_type(mu, 1, false), bit)));
+   mir_build_jump(mu, store_bb);
+
+   mir_set_cursor(mu, table_bb, MIR_APPEND);
+   mir_build_store(mu, result, vlog_udp_svsim_value(mu, body, ins));
+   mir_build_jump(mu, store_bb);
+
+   mir_set_cursor(mu, store_bb, MIR_APPEND);
+   vlog_select_t out = vlog_svsim_sig_select(g, ip->writes[0]);
+   vlog_island_store_part(g, &out, mir_build_load(mu, result), 0);
+}
+
 static void vlog_lower_svsim_proc(vlog_gen_t *g, const island_proc_t *ip)
 {
    vlog_node_t s = ip->stmt;
@@ -47836,6 +48000,14 @@ static void vlog_lower_svsim_proc(vlog_gen_t *g, const island_proc_t *ip)
    }
    if (ip->kind == IPROC_ASSIGN && ip->delayed)
       vlog_svsim_delayed_assign(g, ip);
+   else if (ip->kind == IPROC_ASSIGN && vlog_kind(s) == V_GATE_INST) {
+      uint8_t strength;
+      mir_value_t value = vlog_lower_gate_value(g, s, &strength);
+      assert(strength == ST_STRONG);
+      vlog_assign_variable(g, vlog_target(s), value, NULL);
+   }
+   else if (ip->kind == IPROC_ASSIGN && vlog_kind(s) == V_UDP_TABLE)
+      vlog_svsim_udp(g, ip);
    else if (ip->kind == IPROC_ASSIGN)
       vlog_assign_variable(g, vlog_target(s), MIR_NULL_VALUE, vlog_value(s));
    else if (ip->kind == IPROC_FF) {
@@ -48106,6 +48278,7 @@ void vlog_lower_svsim_chunk(mir_context_t *mc, vlog_node_t body, ident_t qual,
       .two_state       = opt_get_int(OPT_TWO_STATE) >= TWO_STATE_ISLANDS,
       .island_cur_proc = -1,
       .svsim           = ch,
+      .svsim_body      = body,
       .svsim_ctx       = svctx,
       .svsim_base      = base,
       .svsim_next_base = next_base,

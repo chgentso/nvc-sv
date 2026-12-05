@@ -2519,7 +2519,7 @@ static void decide_fast(svsim_model_t *m)
       bool moves = true;
       for (uint32_t k = 0; k < c->members.count && moves; k++) {
          const island_proc_t *ip = &(isl->procs[c->members.items[k]]);
-         moves = ip->kind == IPROC_ASSIGN
+         moves = ip->kind == IPROC_ASSIGN && vlog_kind(ip->stmt) == V_ASSIGN
             && expr_moves_bits(vlog_value(ip->stmt));
       }
       if (moves)
