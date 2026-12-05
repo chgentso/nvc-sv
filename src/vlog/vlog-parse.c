@@ -2824,6 +2824,33 @@ static vlog_node_t p_data_type(void)
          consume(tRPAREN);
 
          vlog_node_t type = vlog_get_type(e);
+         if (type != NULL && vlog_kind(e) == V_REF && vlog_has_ref(e)) {
+            // The unpacked dimensions of a variable are part of its type
+            vlog_node_t d = vlog_ref(e);
+            switch (vlog_kind(d)) {
+            case V_VAR_DECL:
+            case V_NET_DECL:
+            case V_LOCAL_DECL:
+            case V_PARAM_DECL:
+            case V_LOCALPARAM:
+               for (int i = vlog_ranges(d) - 1; i >= 0; i--) {
+                  vlog_node_t r = vlog_range(d, i);
+                  if (vlog_subkind(r) != V_DIM_UNPACKED)
+                     continue;
+
+                  vlog_node_t wrap = vlog_new(V_DATA_TYPE);
+                  vlog_set_subkind(wrap, DT_DYNARRAY);
+                  vlog_set_type(wrap, type);
+                  vlog_add_range(wrap, r);
+                  vlog_set_loc(wrap, vlog_loc(r));
+                  type = wrap;
+               }
+               break;
+            default:
+               break;
+            }
+         }
+
          if (type != NULL)
             return type;
 

@@ -3783,3 +3783,4 @@ vlog_future_gclk_formal verilog
 vlog_sampled_proc1 verilog
 vlog_force_slice2 verilog
 vlog_task_typedef_arg verilog
+vlog_typeref_unpacked verilog
