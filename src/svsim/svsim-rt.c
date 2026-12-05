@@ -6624,8 +6624,11 @@ typedef struct {
    uint32_t dir;        // SVSIM_LINK_IN: parts to port, else port to parts
    uint32_t width;      // Bits of the port
    uint32_t nparts;
-   uint32_t lsb[64];    // Least significant bit of each part in the port
-   uint32_t pw[64];     // Width of each part
+   uint64_t const_mask; // Constant bit positions (SVSIM_LINK_IN only)
+   uint64_t const_a;    // Constant A-plane bits (masked by const_mask)
+   uint64_t const_b;    // Constant B-plane bits (masked by const_mask)
+   uint32_t lsb[64];    // Least significant bit of each dynamic part
+   uint32_t pw[64];     // Width of each dynamic part
 } svsim_link_t;
 
 static inline uint64_t svsim_link_mask(uint32_t w)
@@ -6647,7 +6650,7 @@ static int32_t svsim_link_chunk(void *aux, svsim_inst_ctx_t *ctx,
    const uint64_t pmask = svsim_link_mask(l->width);
 
    if (l->dir == SVSIM_LINK_IN) {
-      uint64_t a = 0, b = 0;
+      uint64_t a = l->const_a, b = l->const_b;
       for (uint32_t k = 0; k < l->nparts; k++) {
          const uint64_t *ea = LINK_A(k + 1);
          const uint64_t *eb = (const uint64_t *)((const char *)ea + pd);
@@ -6680,20 +6683,34 @@ static int32_t svsim_link_chunk(void *aux, svsim_inst_ctx_t *ctx,
    return SVSIM_OK;
 }
 
-void *x_svsim_link(uint32_t dir, uint32_t width, uint64_t starts)
+void *x_svsim_link_const(uint32_t dir, uint32_t width, uint64_t starts,
+                         uint64_t const_mask, uint64_t const_a,
+                         uint64_t const_b)
 {
-   // STARTS has bit i set where a part starts (its least significant bit)
-   // in a port of WIDTH bits; bit 0 is always set
+   // STARTS has bit i set where a dynamic part starts (its least significant
+   // bit) in a port of WIDTH bits; CONST_MASK marks constant bit positions
+   // (SVSIM_LINK_IN only), whose values come from CONST_A / CONST_B.
    rt_svsim_mgr_t *mgr = svsim_model_mgr();
-   if (width == 0 || width > 64 || !(starts & 1)
-       || (width < 64 && (starts >> width) != 0))
+   const uint64_t pmask = svsim_link_mask(width);
+   if (width == 0 || width > 64 || !((starts | const_mask) & 1)
+       || (starts & ~pmask) != 0 || (const_mask & ~pmask) != 0
+       || (starts & const_mask) != 0
+       || (dir != SVSIM_LINK_IN && const_mask != 0))
       fatal_trace("invalid svsim port link layout");
+
+   const_a &= const_mask;
+   const_b &= const_mask;
 
    if (mgr->link_mods == NULL)
       mgr->link_mods = ihash_new(16);
 
-   const uint64_t key = (starts * UINT64_C(0x9e3779b97f4a7c15))
+   uint64_t key = (starts * UINT64_C(0x9e3779b97f4a7c15))
       ^ ((uint64_t)width << 1) ^ (dir == SVSIM_LINK_IN);
+   if (const_mask != 0) {
+      key ^= const_mask * UINT64_C(0xbf58476d1ce4e5b9);
+      key ^= const_a * UINT64_C(0x94d049bb133111eb);
+      key ^= const_b * UINT64_C(0x517cc1b727220a95);
+   }
    rt_svsim_module_t *mod = NULL;
    for (uint64_t k = key;; k++) {
       // Open addressing on collisions of the layout key
@@ -6702,18 +6719,30 @@ void *x_svsim_link(uint32_t dir, uint32_t width, uint64_t starts)
          svsim_link_t *l = xcalloc(sizeof(svsim_link_t));
          l->dir = dir;
          l->width = width;
-         uint32_t pos[64], n = 0;
-         for (uint32_t i = 0; i < width; i++) {
-            if (starts & (UINT64_C(1) << i))
-               pos[n++] = i;
+         l->const_mask = const_mask;
+         l->const_a = const_a;
+         l->const_b = const_b;
+         uint32_t pos[64], pw[64], n = 0;
+         for (uint32_t i = 0; i < width; ) {
+            if (const_mask & (UINT64_C(1) << i)) {
+               i++;
+               continue;
+            }
+            if (!(starts & (UINT64_C(1) << i)))
+               fatal_trace("invalid svsim port link dynamic start");
+            const uint32_t lsb = i++;
+            while (i < width && !(const_mask & (UINT64_C(1) << i))
+                   && !(starts & (UINT64_C(1) << i)))
+               i++;
+            pos[n] = lsb;
+            pw[n] = i - lsb;
+            n++;
          }
          l->nparts = n;
          for (uint32_t j = 0; j < n; j++) {
             // Part 0 is the most significant
-            const uint32_t lsb = pos[n - 1 - j];
-            const uint32_t end = (n - 1 - j + 1 < n) ? pos[n - j] : width;
-            l->lsb[j] = lsb;
-            l->pw[j] = end - lsb;
+            l->lsb[j] = pos[n - 1 - j];
+            l->pw[j]  = pw[n - 1 - j];
          }
 
          svsim_desc_builder_t *b = svsim_desc_builder_new("$svsim_link");
@@ -6750,7 +6779,9 @@ void *x_svsim_link(uint32_t dir, uint32_t width, uint64_t starts)
       uint64_t mstarts = 0;
       for (uint32_t j = 0; j < l->nparts; j++)
          mstarts |= UINT64_C(1) << l->lsb[j];
-      if (l->dir == dir && l->width == width && mstarts == starts) {
+      if (l->dir == dir && l->width == width && mstarts == starts
+          && l->const_mask == const_mask && l->const_a == const_a
+          && l->const_b == const_b) {
          mod = m;
          break;
       }
@@ -6759,6 +6790,11 @@ void *x_svsim_link(uint32_t dir, uint32_t width, uint64_t starts)
    svsim_inst_ctx_t *ctx = rt_svsim_add_own_instance(mgr, mod, NULL, NULL);
    mgr->insts.items[mgr->insts.count - 1].link = true;
    return ctx;
+}
+
+void *x_svsim_link(uint32_t dir, uint32_t width, uint64_t starts)
+{
+   return x_svsim_link_const(dir, width, starts, 0, 0, 0);
 }
 
 void *x_svsim_inst_new(void *module)

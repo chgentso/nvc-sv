@@ -48907,13 +48907,76 @@ static mir_value_t vlog_lower_port_fallback(vlog_gen_t *g, tree_t t,
    return nets;
 }
 
-// A port connected to a concatenation of nets, or of constant selects of
-// nets, is a continuous assignment of the parts to the port (input) or of
-// the port to the parts (output): with svsim it is a port link
-// (x_svsim_link) instead of a kernel process.  Only where the assignment
-// is the one driver of what it writes: an output drives nets with no other
-// driver, an input a net port that nothing in the instance drives; the
-// values are four-state and the port is at most 64 bits wide.
+static bool vlog_const_link_bits(vlog_node_t v, unsigned *width_out,
+                                 uint64_t *a_out, uint64_t *b_out)
+{
+   switch (vlog_kind(v)) {
+   case V_NUMBER:
+      {
+         number_t num = vlog_number(v);
+         const unsigned w = number_width(num);
+         if (w == 0 || w > 64)
+            return false;
+         uint64_t a = 0, b = 0;
+         number_word(num, 0, &a, &b);
+         const uint64_t m = w == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << w) - 1);
+         *width_out = w;
+         *a_out = a & m;
+         *b_out = b & m;
+         return true;
+      }
+   case V_CONCAT:
+      {
+         int64_t rep = 1;
+         if (vlog_has_value(v)) {
+            vlog_node_t rv = vlog_value(v);
+            if (vlog_kind(rv) != V_NUMBER)
+               return false;
+            number_t rn = vlog_number(rv);
+            if (!number_is_defined(rn))
+               return false;
+            rep = number_integer(rn);
+            if (rep <= 0 || rep > 64)
+               return false;
+         }
+         unsigned inner_w = 0;
+         uint64_t inner_a = 0, inner_b = 0;
+         for (int i = vlog_params(v) - 1; i >= 0; i--) {
+            unsigned pw = 0;
+            uint64_t pa = 0, pb = 0;
+            if (!vlog_const_link_bits(vlog_param(v, i), &pw, &pa, &pb))
+               return false;
+            if (inner_w + pw > 64)
+               return false;
+            inner_a |= pa << inner_w;
+            inner_b |= pb << inner_w;
+            inner_w += pw;
+         }
+         if (inner_w == 0 || (uint64_t)inner_w * (uint64_t)rep > 64)
+            return false;
+         uint64_t a = 0, b = 0;
+         for (int64_t r = 0; r < rep; r++) {
+            a |= inner_a << (r * inner_w);
+            b |= inner_b << (r * inner_w);
+         }
+         *width_out = (unsigned)(inner_w * rep);
+         *a_out = a;
+         *b_out = b;
+         return true;
+      }
+   default:
+      return false;
+   }
+}
+
+// A port connected to a concatenation of nets/constants, a constant select
+// of nets, or a constant literal is a continuous assignment of the parts to
+// the port (input) or of the port to the parts (output): with svsim it is a
+// port link (x_svsim_link / x_svsim_link_const) instead of a kernel process.
+// Only where the assignment is the one driver of what it writes: an output
+// drives nets with no other driver, an input a net port that nothing in the
+// instance drives; the values are four-state and the port is at most 64 bits
+// wide.
 static bool vlog_lower_port_link(vlog_gen_t *g, vlog_node_t body,
                                  vlog_node_t v, vlog_node_t port,
                                  tree_t wrap, mir_value_t resfn)
@@ -48926,9 +48989,10 @@ static bool vlog_lower_port_link(vlog_gen_t *g, vlog_node_t body,
 
    vlog_node_t value = vlog_value(v);
    vlog_node_t d = vlog_ref(port);
-   if (vlog_has_value(value) || vlog_size(port) != 1
-       || vlog_uses_memory_member(value) || vlog_nettype_of(port) != NULL)
-      return false;   // Replication, unpacked or user net type
+   const vlog_kind_t vk = vlog_kind(value);
+   if (vlog_size(port) != 1 || vlog_uses_memory_member(value)
+       || vlog_nettype_of(port) != NULL)
+      return false;   // Unpacked or user net type
 
    const type_info_t *ti = vlog_type_info(g, vlog_type(d));
    if (mir_is_null(ti->signal) || ti->size == 0 || ti->size > 64
@@ -48947,48 +49011,94 @@ static bool vlog_lower_port_link(vlog_gen_t *g, vlog_node_t body,
                     && hset_contains(sv_assigned_nets, d))))
       return false;   // Driven inside the instance too
 
-   const int nparts = vlog_params(value);
-   if (nparts < 1 || nparts > 64)
-      return false;
+   uint64_t starts = 0, const_mask = 0, const_a = 0, const_b = 0;
+   int nparts = 0;
+   vlog_select_t *parts LOCAL = NULL;
+   bool *is_dyn LOCAL = NULL;
 
-   vlog_select_t *parts LOCAL = xmalloc_array(nparts, sizeof(vlog_select_t));
-   unsigned total = 0;
-   uint64_t starts = 0;
-   for (int i = nparts - 1; i >= 0; i--) {
-      vlog_node_t p = vlog_param(value, i);
-      vlog_node_t root = p;
-      while (vlog_kind(root) == V_BIT_SELECT || vlog_kind(root) == V_PART_SELECT)
-         root = vlog_value(root);
-      if (vlog_kind(root) != V_REF || !vlog_has_ref(root))
+   if (vk == V_NUMBER || (vk == V_CONCAT && vlog_has_value(value))) {
+      if (pkind != V_PORT_INPUT)
          return false;
-
-      vlog_node_t rd = vlog_unwrap_port_decl(vlog_ref(root));
-      const vlog_kind_t rk = vlog_kind(rd);
-      if (rk != V_NET_DECL && rk != V_VAR_DECL)
+      unsigned cw = 0;
+      uint64_t ca = 0, cb = 0;
+      if (!vlog_const_link_bits(value, &cw, &ca, &cb))
          return false;
-      else if (pkind == V_PORT_OUTPUT
-               && (rk != V_NET_DECL
-                   || (sv_multi_driver_nets != NULL
-                       && hset_contains(sv_multi_driver_nets, rd))
-                   || (sv_forced_decls != NULL
-                       && hset_contains(sv_forced_decls, rd))))
-         return false;
-
-      vlog_select_t sel = vlog_lower_select(g, p);
-      int64_t count;
-      if (!mir_is_signal(g->mu, sel.obj) || vlog_is_packed_signal(g->mu, sel.obj)
-          || !mir_get_const(g->mu, sel.count, &count) || count != sel.size
-          || sel.size == 0 || mir_get_class(g->mu, sel.type) != MIR_TYPE_VEC4)
-         return false;
-
-      if (total + sel.size > ti->size)
-         return false;
-      starts |= UINT64_C(1) << total;
-      total += sel.size;
-      parts[i] = sel;
+      if (cw < ti->size) {
+         if (vk == V_NUMBER && number_signed(vlog_number(value)))
+            return false;
+         if (cb & (UINT64_C(1) << (cw - 1)))
+            return false;   // Leave X/Z-extending widths to kernel
+      }
+      const uint64_t pmask = ti->size == 64
+         ? ~UINT64_C(0) : ((UINT64_C(1) << ti->size) - 1);
+      const_mask = pmask;
+      const_a = ca & pmask;
+      const_b = cb & pmask;
    }
+   else if (vk == V_CONCAT) {
+      nparts = vlog_params(value);
+      if (nparts < 1 || nparts > 64)
+         return false;
 
-   if (total != ti->size)
+      parts = xmalloc_array(nparts, sizeof(vlog_select_t));
+      is_dyn = xcalloc_array(nparts, sizeof(bool));
+      unsigned total = 0;
+      for (int i = nparts - 1; i >= 0; i--) {
+         vlog_node_t p = vlog_param(value, i);
+         unsigned cw = 0;
+         uint64_t ca = 0, cb = 0;
+         if (pkind == V_PORT_INPUT && vlog_const_link_bits(p, &cw, &ca, &cb)) {
+            if (total + cw > ti->size)
+               return false;
+            const uint64_t cm = cw == 64
+               ? ~UINT64_C(0) : ((UINT64_C(1) << cw) - 1);
+            const_mask |= cm << total;
+            const_a |= ca << total;
+            const_b |= cb << total;
+            total += cw;
+            continue;
+         }
+
+         vlog_node_t root = p;
+         while (vlog_kind(root) == V_BIT_SELECT
+                || vlog_kind(root) == V_PART_SELECT)
+            root = vlog_value(root);
+         if (vlog_kind(root) != V_REF || !vlog_has_ref(root))
+            return false;
+
+         vlog_node_t rd = vlog_unwrap_port_decl(vlog_ref(root));
+         const vlog_kind_t rk = vlog_kind(rd);
+         if (rk != V_NET_DECL && rk != V_VAR_DECL)
+            return false;
+         else if (pkind == V_PORT_OUTPUT
+                  && (rk != V_NET_DECL
+                      || (sv_multi_driver_nets != NULL
+                          && hset_contains(sv_multi_driver_nets, rd))
+                      || (sv_forced_decls != NULL
+                          && hset_contains(sv_forced_decls, rd))))
+            return false;
+
+         vlog_select_t sel = vlog_lower_select(g, p);
+         int64_t count;
+         if (!mir_is_signal(g->mu, sel.obj)
+             || vlog_is_packed_signal(g->mu, sel.obj)
+             || !mir_get_const(g->mu, sel.count, &count) || count != sel.size
+             || sel.size == 0
+             || mir_get_class(g->mu, sel.type) != MIR_TYPE_VEC4)
+            return false;
+
+         if (total + sel.size > ti->size)
+            return false;
+         starts |= UINT64_C(1) << total;
+         total += sel.size;
+         parts[i] = sel;
+         is_dyn[i] = true;
+      }
+
+      if (total != ti->size)
+         return false;
+   }
+   else
       return false;
 
    // The port is a net of its own, as for any expression (no process)
@@ -49004,22 +49114,52 @@ static bool vlog_lower_port_link(vlog_gen_t *g, vlog_node_t body,
    mir_type_t t_ptr = mir_pointer_type(g->mu, mir_int_type(g->mu, 0, 255));
    mir_type_t t_u64 = mir_int_type(g->mu, INT64_MIN, INT64_MAX);
 
-   mir_value_t l_args[] = {
-      mir_const(g->mu, t_offset,
-                pkind == V_PORT_INPUT ? SVSIM_LINK_IN : SVSIM_LINK_OUT),
-      mir_const(g->mu, t_offset, ti->size),
-      mir_const(g->mu, t_u64, (int64_t)starts),
-   };
-   mir_value_t link = mir_build_fcall(g->mu, ident_new("__svsim_link"), t_ptr,
-                                      MIR_NULL_STAMP, l_args,
-                                      ARRAY_LEN(l_args));
+   mir_value_t link;
+   if (const_mask == 0) {
+      mir_value_t l_args[] = {
+         mir_const(g->mu, t_offset,
+                   pkind == V_PORT_INPUT ? SVSIM_LINK_IN : SVSIM_LINK_OUT),
+         mir_const(g->mu, t_offset, ti->size),
+         mir_const(g->mu, t_u64, (int64_t)starts),
+      };
+      link = mir_build_fcall(g->mu, ident_new("__svsim_link"), t_ptr,
+                             MIR_NULL_STAMP, l_args, ARRAY_LEN(l_args));
+   }
+   else {
+      mir_value_t l_args[] = {
+         mir_const(g->mu, t_offset, SVSIM_LINK_IN),
+         mir_const(g->mu, t_offset, ti->size),
+         mir_const(g->mu, t_u64, (int64_t)starts),
+         mir_const(g->mu, t_u64, (int64_t)const_mask),
+         mir_const(g->mu, t_u64, (int64_t)const_a),
+         mir_const(g->mu, t_u64, (int64_t)const_b),
+      };
+      link = mir_build_fcall(g->mu, ident_new("__svsim_link_const"), t_ptr,
+                             MIR_NULL_STAMP, l_args, ARRAY_LEN(l_args));
+   }
 
-   for (int i = -1; i < nparts; i++) {
-      mir_value_t pnets = i < 0 ? nets
-         : mir_build_array_ref(g->mu, parts[i].obj, parts[i].dst_offset);
+   {
       mir_value_t b_args[] = {
          link,
-         mir_const(g->mu, t_offset, i + 1),
+         mir_const(g->mu, t_offset, 0),
+         nets,
+         mir_const(g->mu, t_offset, 0),
+      };
+      mir_value_t res = mir_build_fcall(g->mu, ident_new("__svsim_bind"),
+                                        t_offset, MIR_NULL_STAMP, b_args,
+                                        ARRAY_LEN(b_args));
+      mir_build_consume(g->mu, res);
+   }
+
+   int slot = 1;
+   for (int i = 0; i < nparts; i++) {
+      if (!is_dyn[i])
+         continue;
+      mir_value_t pnets = mir_build_array_ref(g->mu, parts[i].obj,
+                                              parts[i].dst_offset);
+      mir_value_t b_args[] = {
+         link,
+         mir_const(g->mu, t_offset, slot++),
          pnets,
          mir_const(g->mu, t_offset, 0),
       };
@@ -49147,6 +49287,12 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
 
       vlog_note_watched_port(port, value, vhdl_nports > 0);
       switch (vlog_kind(value)) {
+      case V_NUMBER:
+         if (vhdl_nports == 0
+             && vlog_lower_port_link(&g, body, v, port,
+                                     hash_get(map, vlog_ref(port)), resfn))
+            continue;
+         break;
       case V_CONCAT:
          if (vhdl_nports == 0
              && vlog_lower_port_link(&g, body, v, port,

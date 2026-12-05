@@ -1,9 +1,9 @@
 set -xe
 
-# Ports connected to concatenations of nets, as the carry cells of a
-# netlist are connected bit by bit, are port links of svsim with
-# --sv-engine=fast instead of kernel processes; a concatenation with a
-# constant or with a net that has another driver stays a kernel
+# Ports connected to concatenations of nets/constants or constant literals,
+# as the carry cells of a netlist are connected bit by bit, are port links
+# of svsim with --sv-engine=fast instead of kernel processes; an output
+# concatenation with a net that has another driver stays a kernel
 # connection.  The values equal those of --rtl-islands=off
 
 unset NVC_SV_ENGINE NVC_ISLAND_FAST NVC_RTL_ISLANDS
@@ -23,7 +23,7 @@ diff -u <(nodebug < $TESTDIR/regress/gold/svsim_link1.txt) off.txt
 diff -u off.txt f.txt
 ! grep -q FAILED f.txt
 
-# Seven connections of the body are concatenations it lists for links;
-# the six without a constant or a net with another driver are links
-grep -q "^SVSIM-DESC: WF.SVSIM_LINK1_DUT#0 .* link=7)" f.raw
-grep -q "^SVSIM-RT: .* links=6" f.raw
+# Ten connections of the body are concatenations/constants it lists for links;
+# the nine without an output net that has another driver are links
+grep -q "^SVSIM-DESC: WF.SVSIM_LINK1_DUT#0 .* link=10)" f.raw
+grep -q "^SVSIM-RT: .* links=9" f.raw

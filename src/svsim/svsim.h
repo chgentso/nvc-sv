@@ -494,6 +494,9 @@ void x_svsim_delay(svsim_inst_ctx_t *ctx, uint32_t local, uint8_t bits,
 #define SVSIM_LINK_OUT 2
 
 void *x_svsim_link(uint32_t dir, uint32_t width, uint64_t starts);
+void *x_svsim_link_const(uint32_t dir, uint32_t width, uint64_t starts,
+                         uint64_t const_mask, uint64_t const_a,
+                         uint64_t const_b);
 
 // Generated chunk functions: "<unit>.$svsim_chunk<N>", MIR parameters
 // (instance context, a_base, svsim_inst_ctx_t pointer, local, mode),

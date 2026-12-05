@@ -3812,6 +3812,7 @@ svsim_paramshare1 shell
 svsim_lut1      shell
 svsim_fflut1    shell
 svsim_fflut2    shell
+svsim_link_const1 shell
 svsim_udpin1    shell
 svsim_link1     shell
 svsim_fwdobs1   shell

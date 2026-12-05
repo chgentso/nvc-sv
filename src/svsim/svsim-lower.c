@@ -1503,14 +1503,34 @@ static void obs_scan_cb(vlog_node_t v, void *arg)
    }
 }
 
-// Whether every part of concatenation V is a net or a constant select of
-// a net the descriptor lists (a net of the cones or an observer)
+static bool concat_part_const(vlog_node_t v)
+{
+   if (vlog_kind(v) == V_NUMBER)
+      return true;
+   if (vlog_kind(v) == V_CONCAT) {
+      if (vlog_has_value(v) && vlog_kind(vlog_value(v)) != V_NUMBER)
+         return false;
+      for (int i = 0; i < vlog_params(v); i++) {
+         if (!concat_part_const(vlog_param(v, i)))
+            return false;
+      }
+      return true;
+   }
+   return false;
+}
+
+// Whether every part of concatenation V is a constant literal, a net, or a
+// constant select of a net the descriptor lists (a net of the cones or an
+// observer)
 static bool concat_link_parts(svsim_model_t *m, ref_scan_t *rs, vlog_node_t v)
 {
    const int nparts = vlog_params(v);
    for (int k = 0; k < nparts; k++) {
+      vlog_node_t part = vlog_param(v, k);
+      if (concat_part_const(part))
+         continue;
       bool is_slice = false;
-      vlog_node_t root = port_conn_scalar_root(vlog_param(v, k), &is_slice);
+      vlog_node_t root = port_conn_scalar_root(part, &is_slice);
       if (root == NULL)
          return false;
       vlog_node_t decl = vlog_ref(root);
@@ -1558,8 +1578,9 @@ static void scan_inst_list(svsim_model_t *m, ref_scan_t *rs, vlog_node_t s)
             continue;
 
          vlog_node_t value = vlog_value(conn);
-         if (cnt > 0 && vlog_kind(value) == V_CONCAT && !vlog_has_value(value)
-             && concat_link_parts(m, rs, value)) {
+         if (cnt > 0 && ((vlog_kind(value) == V_CONCAT && !vlog_has_value(value)
+                          && concat_link_parts(m, rs, value))
+                         || concat_part_const(value))) {
             // The child connects the parts with a port link, or else with
             // a kernel process the runtime sees waiting on them
             // (svsim_kernel_observed)
