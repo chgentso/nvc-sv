@@ -13,6 +13,7 @@ module vlog_zsel1;
   wire o;
   wire [1:0] p;
   reg [31:0] r;
+  reg [3:0] zr = 4'bz1zx;
   cell c(o, p, clk, we, d, a);
   initial begin
     a = 3; d = 1'bz; we = 1;
@@ -27,6 +28,8 @@ module vlog_zsel1;
     a = 31; d = 1'bx;
     #1 clk = 1;
     #1 $display("o=%b p=%b", o, p);
+    // Constant out of range part select: z stays z, outside bits are x
+    $display("q=%b", zr[4:2]);
     $finish;
   end
 endmodule

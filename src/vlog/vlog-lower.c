@@ -11416,8 +11416,12 @@ static mir_value_t vlog_lower_rvalue_select_bits(vlog_gen_t *g, vlog_node_t v)
       return mir_build_load(g->mu, result);
    }
 
+   // A constant count other than zero or the full size was handled above
+   // so the range check would only branch on a constant
+   int64_t count_const;
    if ((!mir_is_signal(g->mu, select.obj)
         || vlog_is_packed_signal(g->mu, select.obj))
+       && !mir_get_const(g->mu, select.count, &count_const)
        && (mir_get_class(g->mu, select.type) == MIR_TYPE_VEC2
            || mir_get_class(g->mu, select.type) == MIR_TYPE_VEC4)) {
       // The selected bits may be out of range which needs the slow path
