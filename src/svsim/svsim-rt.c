@@ -254,6 +254,13 @@ typedef struct {
    uint64_t ticks;      // Committed Observed clock ticks
 } svsim_egroup_t;
 
+// An entry of net_groups: the group id and, in the top two bits, its
+// svsim_edge_kind_t, so that an edge test does not load the groups its
+// edge does not trigger
+#define SVSIM_NG_SHIFT      30
+#define SVSIM_NG_GROUP(e)   ((e) & ((UINT32_C(1) << SVSIM_NG_SHIFT) - 1))
+#define SVSIM_NG_EDGE(e)    ((e) >> SVSIM_NG_SHIFT)
+
 // Armed flip-flop skipping: an FF cone whose read set did not change
 // since it last ran computes the next values it computed then, which its
 // commit already made the current values (it is the only writer of those
@@ -582,7 +589,9 @@ struct _rt_svsim_mgr {
    uint32_t        ngroups;
    svsim_egroup_t *groups;
    uint32_t       *ffmem;
-   uint32_t       *net_groups;   // Group ids by clock net (eg_lo..eg_hi)
+   uint32_t       *net_groups;   // Group ids by clock net (eg_lo..eg_hi),
+                                 // each with its edge kind in the top
+                                 // bits (SVSIM_NG_*)
 
    // Scheduling
    svsim_bits_t    l0;           // Dirty combinational cones
@@ -1207,8 +1216,9 @@ static void svsim_edge_test(rt_svsim_mgr_t *mgr, uint32_t g)
    const bool neg = svsim_is_negedge(old_v, new_v);
 
    for (uint32_t i = n->eg_lo; i < n->eg_hi; i++) {
-      const uint32_t group = mgr->net_groups[i];
-      switch (mgr->groups[group].edge) {
+      const uint32_t ent = mgr->net_groups[i];
+      const uint32_t group = SVSIM_NG_GROUP(ent);
+      switch (SVSIM_NG_EDGE(ent)) {
       case SVSIM_EDGE_POS:
          if (pos)
             svsim_trigger(mgr, group);
@@ -3986,8 +3996,9 @@ static void svsim_defer_slink_edges(rt_svsim_mgr_t *mgr, uint32_t g,
          const bool neg = svsim_is_negedge(old_v, new_v);
          bool any_checked = false, any_changed = false;
          for (uint32_t j = dn->eg_lo; j < dn->eg_hi; j++) {
-            const uint32_t group = mgr->net_groups[j];
-            switch (mgr->groups[group].edge) {
+            const uint32_t ent = mgr->net_groups[j];
+            const uint32_t group = SVSIM_NG_GROUP(ent);
+            switch (SVSIM_NG_EDGE(ent)) {
             case SVSIM_EDGE_POS:
                if (pos)
                   svsim_trigger(mgr, group);
@@ -4046,8 +4057,9 @@ static void svsim_defer_ingress(rt_svsim_mgr_t *mgr, uint32_t g,
       const bool pos = svsim_is_posedge(old_v, new_v);
       const bool neg = svsim_is_negedge(old_v, new_v);
       for (uint32_t i = n->eg_lo; i < n->eg_hi; i++) {
-         const uint32_t group = mgr->net_groups[i];
-         switch (mgr->groups[group].edge) {
+         const uint32_t ent = mgr->net_groups[i];
+         const uint32_t group = SVSIM_NG_GROUP(ent);
+         switch (SVSIM_NG_EDGE(ent)) {
          case SVSIM_EDGE_POS:
             if (pos)
                svsim_trigger(mgr, group);
@@ -7895,8 +7907,12 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
    }
    mgr->ngroups = ng;
 
+   if (ng >= (UINT32_C(1) << SVSIM_NG_SHIFT))
+      fatal("too many edge groups for --sv-engine=fast");
    for (uint32_t i = 0; i < ng; i++) {
-      mgr->net_groups[i] = i;
+      assert(mgr->groups[i].edge >= SVSIM_EDGE_POS
+             && mgr->groups[i].edge <= SVSIM_EDGE_ANY);
+      mgr->net_groups[i] = i | (mgr->groups[i].edge << SVSIM_NG_SHIFT);
       svsim_net_t *n = &(mgr->nets[mgr->groups[i].net]);
       if (n->eg_hi == 0)
          n->eg_lo = i;
