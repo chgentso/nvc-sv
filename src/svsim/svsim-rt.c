@@ -1869,6 +1869,148 @@ static void svsim_edge_fwd_off(rt_svsim_mgr_t *mgr)
    }
 }
 
+// The copy entry of quiet copy g and its source, or false
+static bool svsim_fwd_source(rt_svsim_mgr_t *mgr, uint32_t g, uint32_t *fi,
+                             uint32_t *src)
+{
+   const uint32_t nnets = mgr->nnets;
+   const uint32_t nfwd = mgr->fwd_lo[nnets];
+   uint32_t i = 0;
+   while (i < nfwd && mgr->fwd[i].net != g)
+      i++;
+   if (i == nfwd || !mgr->fwd[i].quiet)
+      return false;
+
+   // The source s has fwd_lo[s] <= i < fwd_lo[s + 1]
+   uint32_t lo = 0, hi = nnets;
+   while (hi - lo > 1) {
+      const uint32_t mid = lo + (hi - lo) / 2;
+      if (mgr->fwd_lo[mid] <= i)
+         lo = mid;
+      else
+         hi = mid;
+   }
+   *fi = i;
+   *src = lo;
+   return true;
+}
+
+// Where the edge groups of net g (its own and those of its quiet copies)
+// start in the merged list of net a, which has them as one run
+// (svsim_build_edge_fwd), or UINT32_MAX
+static uint32_t svsim_eg_run(rt_svsim_mgr_t *mgr, uint32_t a, uint32_t g)
+{
+   const svsim_net_t *na = &(mgr->nets[a]), *ng = &(mgr->nets[g]);
+   const uint32_t len = ng->eg_hi - ng->eg_lo;
+   for (uint32_t p = na->eg_lo; p + len <= na->eg_hi; p++) {
+      if (memcmp(mgr->net_groups + p, mgr->net_groups + ng->eg_lo,
+                 len * sizeof(uint32_t)) == 0)
+         return p;
+   }
+   return UINT32_MAX;
+}
+
+// Quiet copy g is looked at from outside (a kernel observer attaches, as a
+// hierarchical reference of a test bench does when its process first
+// runs): g alone stops being quiet, edge forwarding stays on for the
+// others.  It takes back storage of its own with the value of the storage
+// it shared, which its own quiet copies share from now on; the merged
+// edge groups of the nets up its chain lose its run, it tests the edges of
+// its own groups and those of its quiet copies, and its source stores it
+// again (svsim_forward)
+static void svsim_fwdq_unquiet(rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   assert(mgr->edge_fwd && (mgr->hot[g].flags & SVSIM_NET_FWDQ));
+
+   uint32_t fi, src;
+   if (!svsim_fwd_source(mgr, g, &fi, &src)) {
+      svsim_edge_fwd_off(mgr);
+      return;
+   }
+
+   // The nets up the chain of g, to the first one that is not quiet, and
+   // where its run starts in their merged lists: checked before anything
+   // changes
+   const uint32_t len = mgr->nets[g].eg_hi - mgr->nets[g].eg_lo;
+   u32_list_t chain = AINIT, runs = AINIT;
+   for (uint32_t a = src;;) {
+      const uint32_t p = len > 0 ? svsim_eg_run(mgr, a, g) : 0;
+      uint32_t afi, asrc;
+      if (p == UINT32_MAX || chain.count > mgr->nnets) {
+         ACLEAR(chain);
+         ACLEAR(runs);
+         svsim_edge_fwd_off(mgr);
+         return;
+      }
+      APUSH(chain, a);
+      APUSH(runs, p);
+      if (!(mgr->hot[a].flags & SVSIM_NET_FWDQ))
+         break;
+      else if (!svsim_fwd_source(mgr, a, &afi, &asrc)) {
+         ACLEAR(chain);
+         ACLEAR(runs);
+         svsim_edge_fwd_off(mgr);
+         return;
+      }
+      a = asrc;
+   }
+
+   // Storage of its own, with the value of the storage it shared
+   const svsim_net_t *n = &(mgr->nets[g]);
+   const uint32_t own = mgr->fwd[fi].a_off;
+   uint64_t *ra = mgr->arena + own;
+   memcpy(ra, net_a(mgr, g), n->nwords * sizeof(uint64_t));
+   if (!net_two_state(mgr, g))
+      memcpy(ra + mgr->arena_words, net_b(mgr, g),
+             n->nwords * sizeof(uint64_t));
+   u32_list_t stack = AINIT;
+   APUSH(stack, g);
+   while (stack.count > 0) {
+      const uint32_t x = stack.items[--stack.count];
+      mgr->nets[x].a_off = own;
+      for (uint32_t i = mgr->fwd_lo[x]; i < mgr->fwd_lo[x + 1]; i++) {
+         if (mgr->fwd[i].quiet)
+            APUSH(stack, mgr->fwd[i].net);
+      }
+   }
+   ACLEAR(stack);
+
+   // Its run leaves the merged lists up the chain
+   for (unsigned k = 0; k < chain.count && len > 0; k++) {
+      const uint32_t a = chain.items[k], p = runs.items[k];
+      svsim_net_t *na = &(mgr->nets[a]);
+      memmove(mgr->net_groups + p, mgr->net_groups + p + len,
+              (na->eg_hi - p - len) * sizeof(uint32_t));
+      na->eg_hi -= len;
+      if (!(mgr->hot[a].flags & SVSIM_NET_FWDQ) && na->eg_hi == na->eg_lo) {
+         mgr->hot[a].flags &= ~SVSIM_NET_EDGES;
+         svsim_mtab_update(mgr, a);
+      }
+   }
+   ACLEAR(chain);
+   ACLEAR(runs);
+
+   // The source stores it again: among the copies svsim_forward visits
+   if (fi >= mgr->fwd_qhi[src]) {
+      const uint32_t q = mgr->fwd_qhi[src]++;
+      const svsim_fwd_t tmp = mgr->fwd[q];
+      mgr->fwd[q] = mgr->fwd[fi];
+      mgr->fwd[fi] = tmp;
+      fi = q;
+   }
+   mgr->fwd[fi].quiet = 0;
+   mgr->n_quiet--;
+
+   svsim_net_t *ng = &(mgr->nets[g]);
+   svsim_hot_t *h = &(mgr->hot[g]);
+   ng->last_clk = svsim_edge_bit0(mgr, g);
+   h->flags &= ~(SVSIM_NET_FWDQ | SVSIM_NET_EDGES);
+   if (ng->eg_hi > ng->eg_lo)
+      h->flags |= SVSIM_NET_EDGES;
+   svsim_mtab_update(mgr, g);
+   svsim_refresh_sampled_ptrs(mgr);
+}
+
 // Clock bit g (svsim_build_slclk) is looked at from outside (forced,
 // released, written, read, watched): it takes back a store of its own
 // with its value and is marked and tests its own edges from now on
@@ -10326,9 +10468,10 @@ void rt_svsim_on_observer_attached(rt_model_t *m, rt_signal_t *sig)
    FOR_SIG_NETS(mgr, sig, g) {
       // A clock bit through a slice link (svsim_build_slclk) keeps no
       // store of its own: the kernel reads the bits of the signal, which
-      // the net that drives them keeps current
-      if (unlikely(mgr->hot[g].flags & SVSIM_NET_FWDQ))
-         svsim_edge_fwd_off(mgr);
+      // the net that drives them keeps current.  A quiet copy is quiet no
+      // longer (svsim_fwdq_unquiet)
+      if (unlikely(mgr->hot[g].flags & SVSIM_NET_FWDQ) && mgr->edge_fwd)
+         svsim_fwdq_unquiet(mgr, g);
       svsim_mem_unrelease(mgr, g);
       const svsim_net_t *n = &(mgr->nets[g]);
       const bool driven = n->written || (n->slink_in & SVSIM_SLINK_IN_UP);
