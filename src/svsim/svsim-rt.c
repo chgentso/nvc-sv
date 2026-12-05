@@ -7856,14 +7856,6 @@ static bool svsim_obs_port_bridge(const svsim_inst_t *inst,
    return found && !pub;
 }
 
-// Whether net g is the only global net on its kernel signal
-static bool svsim_sole_net(rt_svsim_mgr_t *mgr, uint32_t g)
-{
-   const rt_signal_t *sig = mgr->nets[g].sig;
-   return sig != NULL && mgr->sig_next[g] == 0
-      && (uintptr_t)hash_get(mgr->sig_map, sig) == g + 1;
-}
-
 // Reverse slice-link maps built on demand: dn_parent[C] is the unique
 // parent feeding C via slink_dn (or SVSIM_NONE), and rev_up[rev_up_lo[P]..+1]
 // lists every child C feeding P via slink_up.
@@ -8057,8 +8049,14 @@ static void svsim_boundary_pub(rt_svsim_mgr_t *mgr)
             // whose kernel process waits on the signal and so makes it
             // observed (svsim_attach_kernel).  A port on a slice of a
             // wider net without an enclosing slink_up parent shares the
-            // signal with another net and is kept current for it.
-            pub = !shared && (p == SVSIM_NONE || !svsim_sole_net(mgr, g));
+            // signal with other nets, but whatever reads that signal
+            // outside svsim is seen too: a kernel process of the parent
+            // through its observer net (SVSIM_NET_PUB), a process that
+            // waits on it or a hierarchical name in svsim_attach_kernel,
+            // a net that takes its value from the signal through its
+            // input watch below, VPI and waves when they attach
+            // (rt_svsim_on_observer_attached).
+            pub = !shared && p == SVSIM_NONE;
          }
 
          if (!pub && nd->nchild > 0) {

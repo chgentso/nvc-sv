@@ -3835,3 +3835,4 @@ vlog_crv_struct_arrmem verilog
 svsim_dnba1     shell
 svsim_init1     shell
 vlog_hier_up1   verilog,gold,top2=hu_glob
+svsim_nlpub1    shell
