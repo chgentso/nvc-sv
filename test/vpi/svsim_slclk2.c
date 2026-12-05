@@ -26,6 +26,14 @@ static void put(int i, int value)
    check_error();
 }
 
+static void put_flags(int i, int value, PLI_INT32 flags, unsigned delay)
+{
+   s_vpi_value v = { .format = vpiIntVal, .value.integer = value };
+   s_vpi_time t = { .type = vpiSimTime, .low = delay };
+   vpi_put_value(clk_of(i), &v, &t, flags);
+   check_error();
+}
+
 static PLI_INT32 on_change(p_cb_data cb)
 {
    vpi_printf("%u: change u2.clk=%d\n", (unsigned)vpi_test_now(),
@@ -57,6 +65,28 @@ static PLI_INT32 at_23(p_cb_data cb)
    return 0;
 }
 
+static PLI_INT32 at_44(p_cb_data cb)
+{
+   put_flags(5, 1, vpiForceFlag, 0);
+   show(5);
+   show(4);
+   return 0;
+}
+
+static PLI_INT32 at_57(p_cb_data cb)
+{
+   put_flags(5, 0, vpiReleaseFlag, 0);
+   show(5);
+   return 0;
+}
+
+static PLI_INT32 at_62(p_cb_data cb)
+{
+   put_flags(6, 1, vpiTransportDelay, 2);
+   show(6);
+   return 0;
+}
+
 static PLI_INT32 at_88(p_cb_data cb)
 {
    put(7, 1);
@@ -69,6 +99,9 @@ static PLI_INT32 on_start(p_cb_data cb)
 {
    vpi_test_cb(cbAfterDelay, at_12, 12, NULL);
    vpi_test_cb(cbAfterDelay, at_23, 23, NULL);
+   vpi_test_cb(cbAfterDelay, at_44, 44, NULL);
+   vpi_test_cb(cbAfterDelay, at_57, 57, NULL);
+   vpi_test_cb(cbAfterDelay, at_62, 62, NULL);
    vpi_test_cb(cbAfterDelay, at_88, 88, NULL);
    return 0;
 }

@@ -33,5 +33,6 @@ grep -v ': change ' off.txt > off2.txt
 grep -v ': change ' f.txt > f2.txt
 diff -u off2.txt f2.txt
 
-# The deposited bit took back its store, the others kept none
-grep -q '^SVSIM-RT: .* slclk=7/8 ' f.raw
+# Clock bits were built; the force of one bit took back the stores of
+# every bit of its signal
+grep -q '^SVSIM-RT: .* slclk=0/8 ' f.raw

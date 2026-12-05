@@ -2,8 +2,8 @@
 
 // Clock bits through slice links (svsim_build_slclk) seen from VPI: a read
 // and a value-change callback (the kernel signal, which the parent keeps
-// current, the bit keeps no store) and a deposit (the bit takes back its
-// store: svsim_slclk_off)
+// current, the bit keeps no store), deposits, a force and release and a
+// put with a delay (the bit takes back its store: svsim_slclk_off)
 
 module svsim_slclk2_sub(input wire clk, input logic [3:0] d,
                         output logic [3:0] q = 0);

@@ -4248,12 +4248,25 @@ static bool vpi_is_signed(c_abstractDecl *d)
       return vlog_is_signed(type);
 }
 
-static rt_signal_t *vpi_signal(c_abstractDecl *d)
+static uint32_t vpi_frame_offset(sig_shared_t **ss)
 {
+   // A variable holding a signal is the shared part of the signal followed
+   // by an offset into it: a port collapsed into a slice of the net it is
+   // connected to (one bit of a wider net in each element of an array of
+   // instances) starts at that offset
+   return *(const int32_t *)((const char *)ss + sizeof(sig_shared_t *));
+}
+
+static rt_signal_t *vpi_signal(c_abstractDecl *d, uint32_t *offset)
+{
+   // The signal holding the value of D and the offset of its first element
+   // in that signal
+
    sig_shared_t **ss = vpi_get_ptr(d);
    if (ss == NULL)
       return NULL;
 
+   *offset = vpi_frame_offset(ss) + d->offset;
    return container_of(*ss, rt_signal_t, shared);
 }
 
@@ -4375,13 +4388,14 @@ static bool vpi_read_bits(c_abstractDecl *d, uint64_t *abits, uint64_t *bbits)
    switch (d->storage) {
    case STORE_SIGNAL:
       {
-         rt_signal_t *s = vpi_signal(d);
+         uint32_t off;
+         rt_signal_t *s = vpi_signal(d, &off);
          if (s == NULL)
             return false;
 
          if (unlikely(s->shared.flags & SIG_F_ISLAND))
             rt_island_sync_slice_to_signal(vpi_get_model(vpi_context()), s,
-                                           d->offset, d->size);
+                                           off, d->size);
 
          if (s->shared.flags & SIG_F_PACKED) {
             const uint32_t total = signal_width(s);
@@ -4389,7 +4403,7 @@ static bool vpi_read_bits(c_abstractDecl *d, uint64_t *abits, uint64_t *bbits)
             const uint64_t *sa = (const uint64_t *)signal_value(s);
             const uint64_t *sb = (s->shared.flags & SIG_F_PACKED4)
                ? sa + snwords : NULL;
-            const uint32_t lsb = total - d->offset - d->size;
+            const uint32_t lsb = total - off - d->size;
             for (int i = 0; i < d->size; i++) {
                const uint32_t bit = lsb + i;
                const int w = bit / 64, sh = bit % 64;
@@ -4402,7 +4416,7 @@ static bool vpi_read_bits(c_abstractDecl *d, uint64_t *abits, uint64_t *bbits)
             return true;
          }
 
-         const uint8_t *vals = (const uint8_t *)signal_value(s) + d->offset;
+         const uint8_t *vals = (const uint8_t *)signal_value(s) + off;
          vpi_gather_bits(vals, d->size, abits, bbits);
       }
       return true;
@@ -4435,14 +4449,15 @@ static bool vpi_read_bits(c_abstractDecl *d, uint64_t *abits, uint64_t *bbits)
 static bool vpi_read_real(c_abstractDecl *d, double *value)
 {
    if (d->storage == STORE_REAL) {
-      rt_signal_t *s = vpi_signal(d);
+      uint32_t off;
+      rt_signal_t *s = vpi_signal(d, &off);
       if (s == NULL)
          return false;
 
       if (unlikely(s->shared.flags & SIG_F_ISLAND))
          rt_island_sync_to_signal(vpi_get_model(vpi_context()), s);
 
-      *value = unaligned_load((const double *)signal_value(s) + d->offset,
+      *value = unaligned_load((const double *)signal_value(s) + off,
                               double);
       return true;
    }
@@ -4580,13 +4595,14 @@ static bool vpi_value_decl(c_abstractDecl *d, p_vpi_value value_p)
       {
          if (d->storage == STORE_SIGNAL && value_p->format == vpiStrengthVal
              && d->size >= 1) {
-            rt_signal_t *s = vpi_signal(d);
+            uint32_t off;
+            rt_signal_t *s = vpi_signal(d, &off);
             if (s == NULL)
                return false;
 
             if (unlikely(s->shared.flags & SIG_F_ISLAND))
                rt_island_sync_slice_to_signal(vpi_get_model(vpi_context()), s,
-                                              d->offset, d->size);
+                                              off, d->size);
 
             if (!(s->shared.flags & SIG_F_PACKED)) {
                // The upper bits of each element hold the strength of
@@ -4598,7 +4614,7 @@ static bool vpi_value_decl(c_abstractDecl *d, p_vpi_value value_p)
                };
                static s_vpi_strengthval st;
                const uint8_t v =
-                  ((const uint8_t *)signal_value(s) + d->offset)[d->size - 1];
+                  ((const uint8_t *)signal_value(s) + off)[d->size - 1];
                st.logic = lmap[v & 3];
                st.s0 = smap[STRENGTH0(v)];
                st.s1 = smap[STRENGTH1(v)];
@@ -4611,13 +4627,14 @@ static bool vpi_value_decl(c_abstractDecl *d, p_vpi_value value_p)
 
          if (d->storage == STORE_SIGNAL && value_p->format == vpiBinStrVal) {
             // The elements of a signal are already the digits
-            rt_signal_t *s = vpi_signal(d);
+            uint32_t off;
+            rt_signal_t *s = vpi_signal(d, &off);
             if (s == NULL)
                return false;
 
             if (unlikely(s->shared.flags & SIG_F_ISLAND))
                rt_island_sync_slice_to_signal(vpi_get_model(vpi_context()), s,
-                                              d->offset, d->size);
+                                              off, d->size);
 
             static const char map[] = "01zx";
             char *p = tb_reserve(c->valuestr, d->size);
@@ -4628,7 +4645,7 @@ static bool vpi_value_decl(c_abstractDecl *d, p_vpi_value value_p)
                const uint64_t *sb = (s->shared.flags & SIG_F_PACKED4)
                   ? sa + snwords : NULL;
                for (int i = 0; i < d->size; i++) {
-                  const uint32_t bit = total - 1 - (d->offset + i);
+                  const uint32_t bit = total - 1 - (off + i);
                   const int w = bit / 64, sh = bit % 64;
                   const uint64_t a = (sa[w] >> sh) & 1;
                   const uint64_t b = sb ? ((sb[w] >> sh) & 1) : 0;
@@ -4637,7 +4654,7 @@ static bool vpi_value_decl(c_abstractDecl *d, p_vpi_value value_p)
             }
             else {
                const uint8_t *vals =
-                  (const uint8_t *)signal_value(s) + d->offset;
+                  (const uint8_t *)signal_value(s) + off;
                for (int i = 0; i < d->size; i++)
                   p[i] = map[vals[i] & 3];
             }
@@ -4988,7 +5005,7 @@ static void vpi_fill_time(c_vpiObject *obj, int64_t now, p_vpi_time time_p)
    }
 }
 
-static void vpi_write_signal(c_abstractDecl *d, rt_signal_t *s,
+static void vpi_write_signal(c_abstractDecl *d, rt_signal_t *s, uint32_t off,
                              const void *values, PLI_INT32 flags,
                              int64_t delay)
 {
@@ -5000,23 +5017,23 @@ static void vpi_write_signal(c_abstractDecl *d, rt_signal_t *s,
    if (unlikely(s->shared.flags & SIG_F_ISLAND)) {
       switch (flags & 0xff) {
       case vpiForceFlag:
-         if (rt_island_put_bytes(m, s, values, d->offset, count, true))
+         if (rt_island_put_bytes(m, s, values, off, count, true))
             return;
          break;
       case vpiReleaseFlag:
          // A released net takes the value of its drivers at once, as
          // with release_signal_now below (rt_island_release_slice)
-         if (rt_island_vpi_release_slice(m, s, d->offset, count))
+         if (rt_island_vpi_release_slice(m, s, off, count))
             return;
          break;
       case vpiInertialDelay:
       case vpiTransportDelay:
       case vpiPureTransportDelay:
          rt_island_on_ext_deposit(m, s);
-         sched_deposit(m, s, values, d->offset, count, delay, false);
+         sched_deposit(m, s, values, off, count, delay, false);
          return;
       default:
-         if (rt_island_put_bytes(m, s, values, d->offset, count, false))
+         if (rt_island_put_bytes(m, s, values, off, count, false))
             return;
          break;
       }
@@ -5024,27 +5041,27 @@ static void vpi_write_signal(c_abstractDecl *d, rt_signal_t *s,
 
    switch (flags & 0xff) {
    case vpiForceFlag:
-      force_signal(m, s, values, d->offset, count);
+      force_signal(m, s, values, off, count);
       break;
    case vpiReleaseFlag:
       if (is_var) {
          // A variable keeps the forced value until the next assignment
          const uint8_t *cur = signal_value(s);
          const size_t elemsz = d->storage == STORE_REAL ? sizeof(double) : 1;
-         sched_deposit(m, s, cur + d->offset * elemsz, d->offset, count,
+         sched_deposit(m, s, cur + off * elemsz, off, count,
                        -1, true);
-         release_signal(m, s, d->offset, count);
+         release_signal(m, s, off, count);
       }
       else
-         release_signal_now(m, s, d->offset, count);
+         release_signal_now(m, s, off, count);
       break;
    case vpiInertialDelay:
    case vpiTransportDelay:
    case vpiPureTransportDelay:
-      sched_deposit(m, s, values, d->offset, count, delay, false);
+      sched_deposit(m, s, values, off, count, delay, false);
       break;
    default:
-      deposit_signal(m, s, values, d->offset, count);
+      deposit_signal(m, s, values, off, count);
       break;
    }
 }
@@ -5076,11 +5093,12 @@ static bool vpi_put_decl(c_abstractDecl *d, p_vpi_value value_p,
       if (!is_signal)
          goto unsupported;
 
-      rt_signal_t *s = vpi_signal(d);
+      uint32_t off;
+      rt_signal_t *s = vpi_signal(d, &off);
       if (s == NULL)
          return false;
 
-      vpi_write_signal(d, s, NULL, flags, 0);
+      vpi_write_signal(d, s, off, NULL, flags, 0);
       return true;
    }
 
@@ -5120,11 +5138,12 @@ static bool vpi_put_decl(c_abstractDecl *d, p_vpi_value value_p,
             return true;
          }
 
-         rt_signal_t *s = vpi_signal(d);
+         uint32_t off;
+         rt_signal_t *s = vpi_signal(d, &off);
          if (s == NULL)
             return false;
 
-         vpi_write_signal(d, s, &value, flags, delay);
+         vpi_write_signal(d, s, off, &value, flags, delay);
          return true;
       }
 
@@ -5152,7 +5171,8 @@ static bool vpi_put_decl(c_abstractDecl *d, p_vpi_value value_p,
 
    case STORE_SIGNAL:
       {
-         rt_signal_t *s = vpi_signal(d);
+         uint32_t off;
+         rt_signal_t *s = vpi_signal(d, &off);
          if (s == NULL)
             return false;
 
@@ -5166,7 +5186,7 @@ static bool vpi_put_decl(c_abstractDecl *d, p_vpi_value value_p,
                unpacked[i] = unpacked[i] == 1;
          }
 
-         vpi_write_signal(d, s, unpacked, flags, delay);
+         vpi_write_signal(d, s, off, unpacked, flags, delay);
          return true;
       }
 
@@ -5355,7 +5375,8 @@ static rt_watch_t *vpi_watch_decl(vpi_context_t *c, c_abstractDecl *d,
    if (d->storage != STORE_SIGNAL && d->storage != STORE_REAL)
       return NULL;
 
-   rt_signal_t *s = vpi_signal(d);
+   uint32_t off;
+   rt_signal_t *s = vpi_signal(d, &off);
    if (s == NULL)
       return NULL;
 
@@ -5369,7 +5390,7 @@ static rt_watch_t *vpi_watch_decl(vpi_context_t *c, c_abstractDecl *d,
    rt_model_t *m = vpi_get_model(c);
    mtp_tag_fn(vpi_value_change_cb, MTP_VPI);
    rt_watch_t *w = watch_new(m, vpi_value_change_cb, handle, WATCH_EVENT, 1);
-   model_set_event_cb(m, s, d->offset, count, w);
+   model_set_event_cb(m, s, off, count, w);
    return w;
 }
 
@@ -9241,8 +9262,8 @@ static bool hdl_lookup_ex(const char *path, hdl_target_t *t, bool whole_array,
             return false;   // A memory only svsim holds is not supported
          if ((ss = vpi_get_ptr(decl)) == NULL)
             return false;
-         t->offset = (aleft > aright ? (count - 1 - (hi - low)) : (hi - low))
-            * size;
+         t->offset = vpi_frame_offset(ss)
+            + (aleft > aright ? (count - 1 - (hi - low)) : (hi - low)) * size;
          t->count = size;
 
          if (*end == '[') {
@@ -9269,6 +9290,7 @@ static bool hdl_lookup_ex(const char *path, hdl_target_t *t, bool whole_array,
          case HDL_SIGNAL:
             if ((ss = vpi_get_ptr(decl)) == NULL)
                return false;
+            t->offset += vpi_frame_offset(ss);
             break;
          }
          t->count = size;
@@ -9769,7 +9791,8 @@ vpi_mem_bulk_t *vpi_mem_bulk_open(vpiHandle mem, int64_t *low, int64_t *high,
       if (arr->elemsz != (uint32_t)w)
          return NULL;
 
-      rt_signal_t *sig = vpi_signal(&(arr->decl));
+      uint32_t off;
+      rt_signal_t *sig = vpi_signal(&(arr->decl), &off);
       if (sig == NULL)
          return NULL;
 
@@ -9785,7 +9808,7 @@ vpi_mem_bulk_t *vpi_mem_bulk_open(vpiHandle mem, int64_t *low, int64_t *high,
       b->width       = w;
       b->loc         = arr->decl.object.loc;
       b->sig         = sig;
-      b->base_offset = arr->decl.offset;
+      b->base_offset = off;
       b->stage_cap   = cap;
       b->stage       = xmalloc((size_t)cap * w);
 
