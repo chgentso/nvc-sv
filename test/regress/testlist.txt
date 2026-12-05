@@ -3823,3 +3823,4 @@ svsim_fwdobs1   shell
 wave_arrdiff1   shell
 wave_vlog_mem4  shell
 wave_vlog_mem5  shell
+vlog_sampled_proc2 verilog

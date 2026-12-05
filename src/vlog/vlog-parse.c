@@ -29485,13 +29485,12 @@ typedef struct {
 
 static bool sample_proc_skip(vlog_node_t v)
 {
-   // A process sensitive to what it reads would wait for the copy instead
-   // of the variable
+   // A continuous assignment is sensitive to what it reads so would wait
+   // for the copy instead of the variable.  The implicit sensitivity list
+   // of always_comb, always_latch and always @* has the variable the copy
+   // is made from instead (see build_sensitivity).
 
    switch (vlog_kind(v)) {
-   case V_ALWAYS:
-      return vlog_subkind(v) == V_ALWAYS_COMB
-         || vlog_subkind(v) == V_ALWAYS_LATCH;
    case V_ASSIGN:
       return true;
    default:
@@ -29511,8 +29510,7 @@ static vlog_node_t sample_proc_post_cb(vlog_node_t v, void *ctx)
    // $sampled in procedural code also gives the value of its argument in
    // the Preponed region (16.5.1, 16.9.3).  Those in concurrent assertions
    // and their action blocks were done with the assertion, and those in
-   // always_comb, always_latch and continuous assignments keep the
-   // current value.
+   // continuous assignments keep the current value.
 
    sample_proc_t *sp = ctx;
    if (sample_proc_skip(v))

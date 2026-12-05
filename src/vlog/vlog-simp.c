@@ -136,6 +136,97 @@ static bool is_non_event_root(vlog_node_t root)
 static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
                               bool is_comb);
 
+static hash_t *sampled_src;   // Copy for $sampled to its source
+
+static void collect_sampled_src_cb(vlog_node_t v, void *ctx)
+{
+   // The copies of variables for sampled values are assigned from their
+   // source by an always_comb process of the Postponed region
+
+   if (!ident_starts_with(vlog_ident(v), ident_new("$postponed_a"))
+       || vlog_stmts(v) != 1)
+      return;
+
+   vlog_node_t s = vlog_stmt(v, 0);
+   if (vlog_kind(s) != V_BASSIGN)
+      return;
+
+   vlog_node_t target = vlog_target(s);
+   if (vlog_kind(target) != V_REF || !vlog_has_ref(target))
+      return;
+
+   vlog_node_t copy = vlog_ref(target);
+   if (ident_starts_with(vlog_ident(copy), ident_new("$sampled.")))
+      hash_put(ctx, copy, vlog_value(s));
+}
+
+static vlog_node_t sampled_source(vlog_node_t d)
+{
+   if (sampled_src == NULL || vlog_kind(d) != V_VAR_DECL)
+      return NULL;
+
+   return hash_get(sampled_src, d);
+}
+
+static vlog_node_t sampled_unmap(vlog_node_t v)
+{
+   // The same select of the variable a copy for $sampled is made from
+
+   switch (vlog_kind(v)) {
+   case V_REF:
+      {
+         vlog_node_t src = vlog_has_ref(v) ? sampled_source(vlog_ref(v)) : NULL;
+         if (src == NULL)
+            return v;
+
+         vlog_node_t new = vlog_new(vlog_kind(src));
+         vlog_set_ident(new, vlog_ident(src));
+         if (vlog_has_ref(src))
+            vlog_set_ref(new, vlog_ref(src));
+         if (vlog_kind(src) == V_HIER_REF)
+            vlog_set_value(new, vlog_value(src));
+         vlog_set_loc(new, vlog_loc(v));
+         return new;
+      }
+   case V_BIT_SELECT:
+   case V_PART_SELECT:
+   case V_MEMBER_REF:
+      {
+         vlog_node_t value = sampled_unmap(vlog_value(v));
+         if (value == vlog_value(v))
+            return v;
+
+         vlog_node_t new = vlog_new(vlog_kind(v));
+         vlog_set_value(new, value);
+         vlog_set_loc(new, vlog_loc(v));
+
+         switch (vlog_kind(v)) {
+         case V_BIT_SELECT:
+            {
+               const int nparams = vlog_params(v);
+               for (int i = 0; i < nparams; i++)
+                  vlog_add_param(new, vlog_param(v, i));
+            }
+            break;
+         case V_PART_SELECT:
+            vlog_set_subkind(new, vlog_subkind(v));
+            vlog_set_left(new, vlog_left(v));
+            vlog_set_right(new, vlog_right(v));
+            break;
+         default:
+            vlog_set_ident(new, vlog_ident(v));
+            if (vlog_has_ref(v))
+               vlog_set_ref(new, vlog_ref(v));
+            break;
+         }
+
+         return new;
+      }
+   default:
+      return v;
+   }
+}
+
 static void build_target_sensitivity(vlog_node_t ctrl, vlog_node_t t,
                                      hset_t *set, bool is_comb)
 {
@@ -167,6 +258,28 @@ static void build_target_sensitivity(vlog_node_t ctrl, vlog_node_t t,
 static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
                               bool is_comb)
 {
+   switch (vlog_kind(v)) {
+   case V_REF:
+   case V_BIT_SELECT:
+   case V_PART_SELECT:
+   case V_MEMBER_REF:
+      if (sampled_src != NULL && hash_members(sampled_src) > 0) {
+         // The argument of $sampled in procedural code reads the copy of
+         // a variable which holds its value in the Preponed region
+         // (16.5.1).  The copy changes in the Postponed region where no
+         // process may be woken so the process is sensitive to the
+         // variable it is made from instead (9.2.2.2.1).
+         vlog_node_t src = sampled_unmap(v);
+         if (src != v) {
+            build_sensitivity(ctrl, src, set, is_comb);
+            return;
+         }
+      }
+      break;
+   default:
+      break;
+   }
+
    switch (vlog_kind(v)) {
    case V_NBASSIGN:
    case V_BASSIGN:
@@ -2347,7 +2460,16 @@ vlog_node_t vlog_simp_format(vlog_node_t v)
 void vlog_simp(vlog_node_t mod)
 {
    vlog_rewrite(mod, NULL, simp_hoist_cb, mod);
+
+   sampled_src = hash_new(16);
+   vlog_visit_only(mod, collect_sampled_src_cb, sampled_src, V_ALWAYS);
+
    vlog_rewrite(mod, NULL, vlog_simp_cb, mod);
+
+   if (sampled_src != NULL) {
+      hash_free(sampled_src);
+      sampled_src = NULL;
+   }
 
    // The formals of a checker may be replaced by their actuals
    if ((vlog_kind(mod) == V_MODULE && !(vlog_flags(mod) & VLOG_F_CHECKER))
