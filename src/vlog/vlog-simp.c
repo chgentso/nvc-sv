@@ -1640,6 +1640,7 @@ static vlog_node_t pfmt_array_string(vlog_node_t v, vlog_node_t arg,
 
    vlog_node_t itype = vlog_new(V_DATA_TYPE);
    vlog_set_subkind(itype, DT_INT);
+   vlog_set_flags(itype, VLOG_F_SIGNED);   // The bounds can be negative
    vlog_add_range(itype, dim);
    vlog_set_loc(itype, loc);
 
