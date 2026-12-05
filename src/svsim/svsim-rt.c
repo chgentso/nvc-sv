@@ -117,6 +117,11 @@
 #define SVSIM_SLINK_COVERED (1u << 2)   // 100% covered by slink_up, 0 kernel drivers
 #define SVSIM_SLINK_SVSRC   (1u << 3)   // Sourced by svsim (written or slink chain)
 
+// Net slice-link bits stored in svsim_net_t.slink_out: the net has entries
+// in slink_dn (children it drives) or slink_up (enclosing nets it drives)
+#define SVSIM_SLINK_OUT_DN  (1u << 0)
+#define SVSIM_SLINK_OUT_UP  (1u << 1)
+
 typedef struct {
    uint32_t target;    // Global net index of destination
    uint32_t lsb_off;   // LSB-first bit offset within wider enclosing net
@@ -199,7 +204,7 @@ typedef struct {
    uint8_t       last_clk;  // Bit 0 at the last edge test (b << 1 | a)
    uint8_t       written;   // Some cone writes it
    uint8_t       slink_in;  // SVSIM_SLINK_* bits
-   uint8_t       pad;
+   uint8_t       slink_out; // SVSIM_SLINK_OUT_* bits
    uint32_t      inst;      // An instance that declares the net
    uint32_t      local;     // Its local index there
    rt_signal_t  *sig;       // Kernel signal, or NULL
@@ -1547,25 +1552,28 @@ static void svsim_mark_slow_ex(rt_svsim_mgr_t *mgr, uint32_t g,
    if (h->flags & SVSIM_NET_EDGES)
       svsim_edge_test(mgr, g);
 
-   const svsim_net_t *n = &(mgr->nets[g]);
-   if (from_ingress
-       || (!n->written && !(n->slink_in & SVSIM_SLINK_IN_UP)
-           && !((n->slink_in & SVSIM_SLINK_IN_DN)
-                && (h->flags & (SVSIM_NET_PUB | SVSIM_NET_GLITCH)))))
-      ;   // Kernel ingress or non-published slink child
-   else if (h->flags & SVSIM_NET_GLITCH)
-      svsim_publish_now(mgr, g);   // Every store is an event
-   else if ((h->flags & SVSIM_NET_QUEUED) == 0 && (h->flags & SVSIM_NET_PUB)) {
-      h->flags |= SVSIM_NET_QUEUED;
-      APUSH(mgr->pubq, g);
+   // Only a published net needs its svsim_net_t here (a clock fanned out
+   // to many slink children is not published)
+   if ((h->flags & (SVSIM_NET_PUB | SVSIM_NET_GLITCH)) && !from_ingress) {
+      const svsim_net_t *n = &(mgr->nets[g]);
+      if (!n->written
+          && !(n->slink_in & (SVSIM_SLINK_IN_UP | SVSIM_SLINK_IN_DN)))
+         ;   // Kernel ingress
+      else if (h->flags & SVSIM_NET_GLITCH)
+         svsim_publish_now(mgr, g);   // Every store is an event
+      else if ((h->flags & SVSIM_NET_QUEUED) == 0) {
+         h->flags |= SVSIM_NET_QUEUED;
+         APUSH(mgr->pubq, g);
+      }
    }
 
    if (h->flags & SVSIM_NET_SLINK) {
-      if (mgr->slink_dn != NULL
-          && mgr->slink_dn_lo[g] < mgr->slink_dn_lo[g + 1u])
+      // A slink child that drives nothing itself (a clock bit fanned out to
+      // many instances) needs no look at the slink tables
+      const uint8_t out = mgr->nets[g].slink_out;
+      if (out & SVSIM_SLINK_OUT_DN)
          svsim_slink_push_down(mgr, g, from_ingress, force_mark);
-      if (mgr->slink_up != NULL
-          && mgr->slink_up_lo[g] < mgr->slink_up_lo[g + 1u])
+      if (out & SVSIM_SLINK_OUT_UP)
          svsim_slink_push_up(mgr, g);
    }
 
@@ -6714,8 +6722,11 @@ static void svsim_build_slinks(rt_svsim_mgr_t *mgr)
       mgr->slink_dn_lo = xcalloc_array(nnets + 1u, sizeof(uint32_t));
       for (unsigned i = 0; i < dn_pairs.count; i++)
          mgr->slink_dn_lo[dn_pairs.items[i].src + 1u]++;
-      for (uint32_t g = 0; g < nnets; g++)
+      for (uint32_t g = 0; g < nnets; g++) {
          mgr->slink_dn_lo[g + 1u] += mgr->slink_dn_lo[g];
+         if (mgr->slink_dn_lo[g + 1u] > mgr->slink_dn_lo[g])
+            mgr->nets[g].slink_out |= SVSIM_SLINK_OUT_DN;
+      }
       mgr->slink_dn = xmalloc_array(dn_pairs.count, sizeof(svsim_slink_t));
       uint32_t *fill LOCAL = xmalloc_array(nnets, sizeof(uint32_t));
       memcpy(fill, mgr->slink_dn_lo, nnets * sizeof(uint32_t));
@@ -6893,8 +6904,11 @@ static void svsim_build_slinks(rt_svsim_mgr_t *mgr)
       mgr->slink_up_lo = xcalloc_array(nnets + 1u, sizeof(uint32_t));
       for (unsigned i = 0; i < up_pairs.count; i++)
          mgr->slink_up_lo[up_pairs.items[i].src + 1u]++;
-      for (uint32_t g = 0; g < nnets; g++)
+      for (uint32_t g = 0; g < nnets; g++) {
          mgr->slink_up_lo[g + 1u] += mgr->slink_up_lo[g];
+         if (mgr->slink_up_lo[g + 1u] > mgr->slink_up_lo[g])
+            mgr->nets[g].slink_out |= SVSIM_SLINK_OUT_UP;
+      }
       mgr->slink_up = xmalloc_array(up_pairs.count, sizeof(svsim_slink_t));
       uint32_t *fill LOCAL = xmalloc_array(nnets, sizeof(uint32_t));
       memcpy(fill, mgr->slink_up_lo, nnets * sizeof(uint32_t));
