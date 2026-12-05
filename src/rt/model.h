@@ -82,6 +82,15 @@ bool model_psl_get_cover_assert(rt_model_t *m);
 
 rt_watch_t *watch_new(rt_model_t *m, sig_event_fn_t fn, void *user,
                       watch_kind_t kind, unsigned slots);
+
+// The elements of the first signal of a watch whose nexuses had events
+// since the range was last taken, as [lo, hi), so a callback on a large
+// signal can look at those alone.  A wakeup which did not come from an
+// event of a nexus of that signal gives all of it, as does a callback
+// run directly.
+void watch_track_range(rt_watch_t *w);
+void watch_take_range(rt_watch_t *w, uint32_t *lo, uint32_t *hi);
+
 void watch_free(rt_model_t *m, rt_watch_t *w);
 
 void model_set_phase_cb(rt_model_t *m, model_phase_t phase, rt_event_fn_t fn,

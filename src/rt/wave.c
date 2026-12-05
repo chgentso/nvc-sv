@@ -407,13 +407,31 @@ static void *wave_scratch(wave_dumper_t *wd, size_t bytes)
    return wd->scratch;
 }
 
-// The next element of an array at or after FROM whose value changed since
-// it was last written to the dump, or -1 when there are no more.  The
-// watch covers the whole signal, so comparing with a copy of the elements
-// as last written keeps a write to one element of a large array from
-// emitting every element.  The initial values write every element.
+// The elements of an array which may have changed since the watch last
+// ran, [*first, *end), from the nexuses which had events
+static void wave_elem_range(fst_data_t *data, rt_watch_t *w,
+                            unsigned scalars, int *first, int *end)
+{
+   *first = 0;
+   *end = data->count;
+
+   uint32_t lo, hi;
+   watch_take_range(w, &lo, &hi);
+
+   if (hi != UINT32_MAX && data->shadow != NULL && data->dumper->steady) {
+      *first = MIN(lo / scalars, data->count);
+      *end = MIN((hi + scalars - 1) / scalars, data->count);
+   }
+}
+
+// The next element of an array at or after FROM and before END whose value
+// changed since it was last written to the dump, or -1 when there are no
+// more.  The watch covers the whole signal, so comparing with a copy of
+// the elements as last written keeps a write to one element of a large
+// array from emitting every element.  The initial values write every
+// element.
 static int wave_next_changed(fst_data_t *data, const uint8_t *cur,
-                             size_t ebytes, int from)
+                             size_t ebytes, int from, int end)
 {
    const size_t total = (size_t)data->count * ebytes;
 
@@ -427,8 +445,9 @@ static int wave_next_changed(fst_data_t *data, const uint8_t *cur,
    }
 
    uint8_t *shadow = data->shadow;
+   const size_t limit = (size_t)end * ebytes;
    size_t pos = (size_t)from * ebytes;
-   for (; pos + sizeof(uint64_t) <= total; pos += sizeof(uint64_t)) {
+   for (; pos + sizeof(uint64_t) <= limit; pos += sizeof(uint64_t)) {
       uint64_t a, b;
       memcpy(&a, cur + pos, sizeof(uint64_t));
       memcpy(&b, shadow + pos, sizeof(uint64_t));
@@ -436,10 +455,10 @@ static int wave_next_changed(fst_data_t *data, const uint8_t *cur,
          break;
    }
 
-   for (; pos < total && cur[pos] == shadow[pos]; pos++)
+   for (; pos < limit && cur[pos] == shadow[pos]; pos++)
       ;
 
-   if (pos >= total)
+   if (pos >= limit)
       return -1;
 
    const size_t elem = pos / ebytes;
@@ -466,8 +485,10 @@ static void fst_fmt_int(rt_watch_t *w, fst_data_t *data)
       char *buf = wave_scratch(data->dumper, bsize);
       const uint8_t *p = wave_value(data);
       const unsigned esize = data->signal->nexus.size;
-      for (int i = wave_next_changed(data, p, esize, 0); i >= 0;
-           i = wave_next_changed(data, p, esize, i + 1)) {
+      int first, end;
+      wave_elem_range(data, w, 1, &first, &end);
+      for (int i = wave_next_changed(data, p, esize, first, end); i >= 0;
+           i = wave_next_changed(data, p, esize, i + 1, end)) {
          const uint64_t val = wave_scalar(p + i * esize, esize);
          fst_write_binary(val, data->type->size, buf);
          fstWriterEmitValueChange(data->dumper->fst_ctx, data->handle[i], buf);
@@ -523,8 +544,10 @@ static void fst_fmt_chars(rt_watch_t *w, fst_data_t *data)
    const uint8_t *p = wave_value(data);
    if (data->count > 1) {
       // Arrays: only the elements which changed
-      for (int i = wave_next_changed(data, p, data->size, 0); i >= 0;
-           i = wave_next_changed(data, p, data->size, i + 1))
+      int first, end;
+      wave_elem_range(data, w, data->size, &first, &end);
+      for (int i = wave_next_changed(data, p, data->size, first, end); i >= 0;
+           i = wave_next_changed(data, p, data->size, i + 1, end))
          fst_emit_chars(data, i, p + (size_t)i * data->size);
    }
    else
@@ -550,8 +573,10 @@ static void fst_fmt_enum(rt_watch_t *w, fst_data_t *data)
       // Arrays: only the elements which changed
       const uint8_t *p = wave_value(data);
       const unsigned esize = data->signal->nexus.size;
-      for (int i = wave_next_changed(data, p, esize, 0); i >= 0;
-           i = wave_next_changed(data, p, esize, i + 1))
+      int first, end;
+      wave_elem_range(data, w, 1, &first, &end);
+      for (int i = wave_next_changed(data, p, esize, first, end); i >= 0;
+           i = wave_next_changed(data, p, esize, i + 1, end))
          fst_emit_enum(data, i, wave_scalar(p + i * esize, esize));
       return;
    }
@@ -575,8 +600,10 @@ static void fst_fmt_verilog(rt_watch_t *w, fst_data_t *data)
    const uint8_t *p = wave_value(data) + data->offset;
    if (data->count > 1) {
       // Arrays: only the elements which changed
-      for (int i = wave_next_changed(data, p, data->size, 0); i >= 0;
-           i = wave_next_changed(data, p, data->size, i + 1))
+      int first, end;
+      wave_elem_range(data, w, data->size, &first, &end);
+      for (int i = wave_next_changed(data, p, data->size, first, end); i >= 0;
+           i = wave_next_changed(data, p, data->size, i + 1, end))
          fst_emit_verilog(data, i, p + (size_t)i * data->size);
    }
    else
@@ -1157,6 +1184,9 @@ static void fst_create_array_var(wave_dumper_t *wd, tree_t d, rt_signal_t *s,
    data->signal = s;
    data->dumper = wd;
    data->watch  = watch_new(wd->model, fst_event_cb, data, WATCH_POSTPONED, 1);
+
+   if (data->count > 1)
+      watch_track_range(data->watch);
 
    const int width = signal_width(data->signal);
    model_set_event_cb(wd->model, data->signal, 0, width, data->watch);
@@ -2019,8 +2049,10 @@ static void fst_process_vlog_memory(wave_dumper_t *wd, rt_scope_t *scope,
    fst_create_vlog_memory(wd, data, data->handle, NULL, v, d0, tb);
 
    // One watch on the whole signal: the elements which changed are found
-   // when it runs (wave_next_changed)
+   // when it runs from the nexuses which had events (wave_elem_range) and a
+   // compare with the values last written (wave_next_changed)
    data->watch = watch_new(wd->model, fst_event_cb, data, WATCH_POSTPONED, 1);
+   watch_track_range(data->watch);
    model_set_event_cb(wd->model, s, 0, signal_width(s), data->watch);
 
    APUSH(wd->dumped, data);

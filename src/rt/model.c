@@ -4892,10 +4892,35 @@ static void async_edge_callback(rt_model_t *m, void *arg)
       rt_island_edge_watch_fire(m, w, edge);
 }
 
+static void watch_note_range(rt_model_t *m, rt_watch_t *w)
+{
+   // The elements of the signal whose nexus had the event which woke the
+   // watch, or all of them when the wakeup did not come from a nexus
+
+   if (likely(!w->track_range))
+      return;
+
+   const rt_nexus_t *n = m->wake_nexus;
+   if (n == NULL || n->signal != w->signals[0]
+       || (n->signal->shared.flags & SIG_F_PACKED)) {
+      w->range_lo = 0;
+      w->range_hi = UINT32_MAX;
+   }
+   else {
+      const uint32_t first = n->offset / n->size;   // Offset is in bytes
+      w->range_lo = MIN(w->range_lo, first);
+      w->range_hi = MAX(w->range_hi, first + n->width);
+   }
+}
+
 static void wakeup_one(rt_model_t *m, rt_wakeable_t *obj)
 {
-   if (obj->pending)
-      return;   // Already scheduled
+   if (obj->pending) {
+      // Already scheduled
+      if (unlikely(obj->kind == W_WATCH))
+         watch_note_range(m, container_of(obj, rt_watch_t, wakeable));
+      return;
+   }
 
    if (likely(obj->kind == W_PROC)) {
       rt_proc_t *proc = container_of(obj, rt_proc_t, wakeable);
@@ -4964,6 +4989,8 @@ static void wakeup_one(rt_model_t *m, rt_wakeable_t *obj)
          }
          TRACE("wakeup %svalue change callback %p %s",
                obj->postponed ? "postponed " : "", w, debug_symbol_name(w->fn));
+
+         watch_note_range(m, w);
 
          assert(!w->wakeable.zombie);
          procq_do(m, obj, async_watch_callback, w);
@@ -8274,6 +8301,31 @@ rt_watch_t *watch_new(rt_model_t *m, sig_event_fn_t fn, void *user,
    m->watches = w;
 
    return w;
+}
+
+void watch_track_range(rt_watch_t *w)
+{
+   w->track_range = true;
+   w->range_lo    = UINT32_MAX;
+   w->range_hi    = 0;
+}
+
+void watch_take_range(rt_watch_t *w, uint32_t *lo, uint32_t *hi)
+{
+   assert(w->track_range);
+
+   if (w->range_lo >= w->range_hi) {
+      // No event recorded: the callback was run directly
+      *lo = 0;
+      *hi = UINT32_MAX;
+   }
+   else {
+      *lo = w->range_lo;
+      *hi = w->range_hi;
+   }
+
+   w->range_lo = UINT32_MAX;
+   w->range_hi = 0;
 }
 
 void watch_free(rt_model_t *m, rt_watch_t *w)

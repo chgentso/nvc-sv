@@ -355,6 +355,9 @@ typedef struct _rt_watch {
    bool            inline_edge;
    bool            edge_seen;
    bool            inline_svsim_input;
+   bool            track_range;   // Record the nexuses which had events
+   uint32_t        range_lo;      // First element of those nexuses
+   uint32_t        range_hi;      // One past the last
    rt_signal_t    *signals[];
 } rt_watch_t;
 
