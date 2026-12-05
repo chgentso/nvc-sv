@@ -165,6 +165,8 @@ typedef struct {
    hash_t        *fork_escape;
    gen_stack_t   *wait_gs;
    hash_t        *past;
+   hash_t        *proc_past;   // Sampled value functions of a procedure
+   vlog_node_t    proc_past_timing;
    bool           in_sva;
    vlog_node_t    sva_clock;
    vlog_node_t    sva_clk;     // Clock edge when an idle assertion may sleep
@@ -10276,6 +10278,150 @@ static mir_value_t vlog_sampled_compare(vlog_gen_t *g, sva_sampled_t kind,
    }
 }
 
+static void vlog_static_refs_cb(vlog_node_t v, void *ctx)
+{
+   bool *ok = ctx;
+   if (!vlog_has_ref(v)) {
+      *ok = false;
+      return;
+   }
+
+   switch (vlog_kind(vlog_ref(v))) {
+   case V_VAR_DECL:
+   case V_NET_DECL:
+   case V_PORT_DECL:
+   case V_PARAM_DECL:
+   case V_LOCALPARAM:
+   case V_GENVAR_DECL:
+   case V_ENUM_NAME:
+      break;
+   default:
+      *ok = false;
+      break;
+   }
+}
+
+static bool vlog_has_static_refs(vlog_node_t expr)
+{
+   // True if every name in EXPR is a variable, net or constant of the
+   // module rather than a variable of the procedure
+
+   bool ok = true;
+   vlog_visit_only(expr, vlog_static_refs_cb, &ok, V_REF);
+   return ok;
+}
+
+static void vlog_proc_past_cb(vlog_node_t v, void *ctx)
+{
+   vlog_gen_t *g = ctx;
+
+   sva_sampled_t kind;
+   if (!vlog_sva_sampled_kind(v, &kind) || kind == SVA_SAMPLED)
+      return;
+   else if (vlog_params(v) < 1 || vlog_sva_past_event(v) != NULL)
+      return;
+   else if (hash_get(g->proc_past, v) != NULL)
+      return;
+
+   vlog_node_t arg = vlog_param(v, 0);
+   vlog_node_t gate = kind == SVA_PAST ? vlog_sva_past_param(v, 2) : NULL;
+   if (!vlog_has_static_refs(arg)
+       || (gate != NULL && !vlog_has_static_refs(gate)))
+      return;
+
+   const int n = vlog_sva_past_depth(v, kind);
+   if (n + 1 > SVA_MAX_PAST)
+      return;
+
+   // Before the first tick the past value is the default sampled value
+   // which is the value of the expression when the process starts
+   mir_value_t init = vlog_lower_rvalue(g, arg);
+   if (!mir_is_vector(g->mu, init))
+      return;
+
+   sva_past_t *st = xcalloc(sizeof(sva_past_t));
+   st->n = n;
+   st->arg = arg;
+   st->gate = gate;
+   st->result = MIR_NULL_VALUE;
+
+   const int size = mir_get_size(g->mu, mir_get_type(g->mu, init));
+   st->type = mir_vec4_type(g->mu, size, false);
+
+   mir_value_t initial = mir_build_cast(g->mu, st->type, init);
+   for (int i = 0; i <= n; i++) {
+      st->hist[i] = mir_add_var(g->mu, st->type, MIR_NULL_STAMP,
+                                ident_uniq("past"), 0);
+      mir_build_store(g->mu, st->hist[i], initial);
+   }
+
+   if (gate != NULL) {
+      // Whether the gated clock ticked in the current time step
+      mir_type_t t_bool = mir_bool_type(g->mu);
+      st->result = mir_add_var(g->mu, t_bool, MIR_NULL_STAMP,
+                               ident_uniq("ticked"), 0);
+      mir_build_store(g->mu, st->result, mir_const(g->mu, t_bool, 0));
+   }
+
+   hash_put(g->proc_past, v, st);
+}
+
+static void vlog_proc_past_prepare(vlog_gen_t *g, vlog_node_t v)
+{
+   // The sampled value functions of an always procedure with an event
+   // control use it as their clocking event (16.9.3, 16.14.6): the history
+   // of each argument is shifted after each wait for the event and before
+   // the statements of the procedure run
+
+   if (vlog_stmts(v) != 1)
+      return;
+
+   vlog_node_t timing = vlog_stmt(v, 0);
+   if (vlog_kind(timing) != V_TIMING
+       || vlog_kind(vlog_value(timing)) != V_EVENT_CONTROL)
+      return;
+
+   g->proc_past = hash_new(16);
+   vlog_visit_only(timing, vlog_proc_past_cb, g, V_SYS_FCALL);
+
+   if (hash_members(g->proc_past) > 0)
+      g->proc_past_timing = timing;
+}
+
+static void vlog_proc_past_shift(vlog_gen_t *g)
+{
+   hash_iter_t it = HASH_BEGIN;
+   const void *key;
+   void *value;
+   while (hash_iter(g->proc_past, &it, &key, &value)) {
+      sva_past_t *st = value;
+      mir_value_t cur = mir_build_cast(g->mu, st->type,
+                                       vlog_lower_rvalue(g, st->arg));
+
+      mir_block_t skip_bb = MIR_NULL_BLOCK;
+      if (st->gate != NULL) {
+         mir_value_t gate = vlog_lower_test(g, vlog_lower_rvalue(g, st->gate));
+         mir_build_store(g->mu, st->result, gate);
+
+         mir_block_t shift_bb = mir_add_block(g->mu);
+         skip_bb = mir_add_block(g->mu);
+         mir_build_cond(g->mu, gate, shift_bb, skip_bb);
+         mir_set_cursor(g->mu, shift_bb, MIR_APPEND);
+      }
+
+      for (int j = st->n; j > 0; j--)
+         mir_build_store(g->mu, st->hist[j],
+                         mir_build_load(g->mu, st->hist[j - 1]));
+
+      mir_build_store(g->mu, st->hist[0], cur);
+
+      if (st->gate != NULL) {
+         mir_build_jump(g->mu, skip_bb);
+         mir_set_cursor(g->mu, skip_bb, MIR_APPEND);
+      }
+   }
+}
+
 static mir_value_t vlog_lower_sampled_proc(vlog_gen_t *g, vlog_node_t v,
                                            sva_sampled_t kind)
 {
@@ -10285,6 +10431,19 @@ static mir_value_t vlog_lower_sampled_proc(vlog_gen_t *g, vlog_node_t v,
    mir_value_t arg = vlog_lower_rvalue(g, vlog_param(v, 0));
    if (kind == SVA_SAMPLED)
       return arg;
+
+   sva_past_t *st = g->proc_past != NULL ? hash_get(g->proc_past, v) : NULL;
+   if (st != NULL) {
+      // The history slot zero holds the value of the current tick when the
+      // clock ticked in this time step
+      mir_value_t cur = mir_build_cast(g->mu, st->type, arg);
+      mir_value_t past = mir_build_load(g->mu, st->hist[st->n]);
+      if (st->gate != NULL)
+         past = mir_build_select(g->mu, st->type,
+                                 mir_build_load(g->mu, st->result), past,
+                                 mir_build_load(g->mu, st->hist[st->n - 1]));
+      return vlog_sampled_compare(g, kind, st->type, cur, past);
+   }
    else if (!mir_is_vector(g->mu, arg)) {
       error_at(vlog_loc(v), "sorry, the argument of a sampled value function "
                "must be an integral expression");
@@ -15542,6 +15701,9 @@ static void vlog_lower_timing(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
    g->wait_gs = gs;
    vlog_lower_timing_ctrl(g, vlog_value(v));
    g->wait_gs = saved;
+
+   if (v == g->proc_past_timing)
+      vlog_proc_past_shift(g);
 
    vlog_lower_stmts(g, v, gs);
 }
@@ -38055,6 +38217,9 @@ static void vlog_lower_always(vlog_gen_t *g, vlog_node_t v)
    mir_block_t start_bb = mir_add_block(g->mu);
    assert(start_bb.id == 1);
 
+   if (vlog_assertion_clock(v) == NULL)
+      vlog_proc_past_prepare(g, v);
+
    const bool is_comb = vlog_subkind(v) == V_ALWAYS_COMB_DONE
       || vlog_subkind(v) == V_ALWAYS_LATCH_DONE;
    const int nstmts = vlog_stmts(v);
@@ -40076,6 +40241,15 @@ static void vlog_lower_cleanup(vlog_gen_t *g)
       while (hash_iter(g->past, &it, &key, &value))
          free(value);
       hash_free(g->past);
+   }
+
+   if (g->proc_past != NULL) {
+      hash_iter_t it = HASH_BEGIN;
+      const void *key;
+      void *value;
+      while (hash_iter(g->proc_past, &it, &key, &value))
+         free(value);
+      hash_free(g->proc_past);
    }
 
    if (g->temps != NULL)
