@@ -59,6 +59,7 @@ static const vpi_test_t tests[] = {
    { "vpi_island_mem1", vpi_island_mem1_startup },
    { "vpi_svsim_dep1", vpi_svsim_dep1_startup },
    { "vpi_access1", vpi_access1_startup },
+   { "svsim_slclk2", svsim_slclk2_startup },
    { NULL,    NULL },
 };
 

@@ -3788,3 +3788,5 @@ vlog_typedef_array_var verilog
 vlog_crv_objsize verilog,gold
 vlog_array_negbound_p verilog
 vlog_task_typedef_matrix verilog
+svsim_slclk1    shell
+svsim_slclk2    shell
