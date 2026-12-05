@@ -31096,6 +31096,13 @@ static mir_value_t vlog_crv_expr(vlog_gen_t *g, vlog_node_t v, unsigned width,
             if (et != NULL && vlog_kind(et) == V_CLASS_DECL) {
                // The solver does not hold an array of objects: the size
                // is the length it has
+               vlog_node_t d = vlog_ref(arr);
+               if ((vlog_flags(d) & VLOG_F_RAND)
+                   && vlog_crv_is_dynamic_array(d))
+                  warn_at(vlog_loc(v), "sorry, randomize does not change "
+                          "the size of a rand dynamic array or queue of "
+                          "class handles");
+
                mir_value_t len = mir_build_uarray_len(
                   g->mu, vlog_lower_rvalue(g, arr), 0);
                node = CRV3(g, CRV_OP_CONST, g->crv_ctx,

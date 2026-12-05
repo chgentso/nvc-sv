@@ -3785,3 +3785,4 @@ vlog_force_slice2 verilog
 vlog_task_typedef_arg verilog
 vlog_typeref_unpacked verilog
 vlog_typedef_array_var verilog
+vlog_crv_objsize verilog,gold

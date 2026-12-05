@@ -1,0 +1,2 @@
+sorry, randomize does not change the size of a rand dynamic array or queue of class handles
+PASSED
