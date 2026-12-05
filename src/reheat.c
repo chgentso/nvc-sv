@@ -96,16 +96,14 @@ static hash_t *reheat_config_paths = NULL; // Instance list to its path
 static void reheat_config_walk(tree_t b, ident_t parent_path)
 {
    // The path of the instances of each list as elab_config_bind forms it:
-   // the labels of the enclosing Verilog module instances, which restart
-   // in a generate block or below VHDL (whose context has no path)
+   // the labels of the enclosing Verilog module instances and generate
+   // blocks, which restart below VHDL (whose context has no path)
    tree_t hier = tree_decl(b, 0);
    ident_t path = NULL;
    if (tree_kind(hier) == T_HIER && tree_subkind(hier) == T_VERILOG
        && tree_has_ref(hier) && tree_kind(tree_ref(hier)) == T_VERILOG) {
       vlog_node_t body = tree_vlog(tree_ref(hier));
-      if (!(vlog_flags(body) & VLOG_F_GEN_BODY))
-         path = parent_path != NULL
-            ? ident_prefix(parent_path, tree_ident(b), '.') : tree_ident(b);
+      path = ident_prefix(parent_path, tree_ident(b), '.');
 
       // A body is analysed for its first instance and shared only by
       // instances whose children no instance clause names

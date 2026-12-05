@@ -3398,8 +3398,9 @@ vlog_node_t vlog_config_inst_mod(vlog_node_t config, vlog_node_t list,
 
 bool vlog_config_has_inst_rules(vlog_node_t config, ident_t path)
 {
-   // True if an instance clause of CONFIG names a child of the instance
-   // at PATH, so the modules of its instances depend on the path
+   // True if an instance clause of CONFIG names an instance below the one
+   // at PATH, also in a generate block, so the modules of the instances
+   // of its body depend on the path
 
    const char *pstr = istr(path);
    const size_t plen = strlen(pstr);
@@ -3411,8 +3412,7 @@ bool vlog_config_has_inst_rules(vlog_node_t config, ident_t path)
          continue;
 
       const char *rstr = istr(vlog_ident(r));
-      if (strncmp(rstr, pstr, plen) == 0 && rstr[plen] == '.'
-          && strchr(rstr + plen + 1, '.') == NULL)
+      if (strncmp(rstr, pstr, plen) == 0 && rstr[plen] == '.')
          return true;
    }
 

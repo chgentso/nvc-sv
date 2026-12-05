@@ -6066,6 +6066,11 @@ static void elab_verilog_gen_block(vlog_node_t tmpl, vlog_node_t genvar,
    };
    elab_inherit_context(&new_ctx, ctx);
 
+   // The hierarchical name of an instance in the block, which an instance
+   // clause of a configuration names, goes through the block (33.4.1.6)
+   if (ctx->config != NULL)
+      new_ctx.cfg_path = ident_prefix(ctx->cfg_path, id, '.');
+
    new_ctx.defparams  = ctx->defparams;
    new_ctx.ndefparams = ctx->ndefparams;
 
