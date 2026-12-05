@@ -214,10 +214,14 @@ typedef struct _generic_list {
 } generic_list_t;
 
 typedef struct {
-   object_t *object;
-   ghash_t  *instances;
-   unsigned  count;
-   unsigned  unique;
+   object_t   *object;
+   ghash_t    *instances;
+   ghash_t    *shared_instances;
+   vlog_node_t empty_list;
+   uint64_t    rparam_mask;
+   bool        rparams_checked;
+   unsigned    count;
+   unsigned    unique;
 } mod_cache_t;
 
 typedef struct _elab_instance elab_instance_t;
@@ -3663,6 +3667,192 @@ typedef struct {
 // being elaborated: the unit of the delays of UDP instances
 static int64_t elab_vlog_time = 0;
 
+static bool elab_eval_rparam_value(vlog_node_t val, unsigned width,
+                                   bool two_state, uint64_t *a_out,
+                                   uint64_t *b_out)
+{
+   assert(width >= 1 && width <= 64);
+
+   const uint64_t mask =
+      width == 64 ? ~UINT64_C(0) : (UINT64_C(1) << width) - 1;
+
+   if (vlog_kind(val) == V_REF && vlog_has_ref(val)) {
+      vlog_node_t d = vlog_ref(val);
+      if (vlog_kind(d) == V_LOCALPARAM && vlog_has_value(d)
+          && vlog_ranges(d) == 0 && vlog_has_type(d)
+          && is_implicit_data_type(vlog_type(d))
+          && vlog_ranges(vlog_type(d)) == 0
+          && !(vlog_flags(vlog_type(d)) & (VLOG_F_SIGNED | VLOG_F_UNSIGNED)))
+         val = vlog_value(d);
+   }
+
+   if (vlog_kind(val) == V_UNARY && vlog_subkind(val) == V_UNARY_NEG
+       && vlog_has_value(val) && vlog_kind(vlog_value(val)) == V_NUMBER) {
+      number_t num = vlog_number(vlog_value(val));
+      if (!number_is_defined(num) || number_width(num) > 64)
+         return false;
+      *a_out = (uint64_t)(-number_integer(num)) & mask;
+      *b_out = 0;
+      return true;
+   }
+
+   if (vlog_kind(val) != V_NUMBER)
+      return false;
+
+   number_t num = vlog_number(val);
+   const unsigned nw = number_width(num);
+   uint64_t a = 0, b = 0;
+   number_word(num, 0, &a, &b);
+
+   if (vlog_flags(val) & VLOG_F_FILL) {
+      a = (a & 1) ? ~UINT64_C(0) : 0;
+      b = (b & 1) ? ~UINT64_C(0) : 0;
+   }
+   else if (nw < width) {
+      if ((vlog_flags(val) & VLOG_F_UNSIZED) && b != 0)
+         return false;   // Unsized X/Z extends to target width
+      if (number_signed(num)) {
+         const uint64_t ext = ~((UINT64_C(1) << nw) - 1);
+         if ((a >> (nw - 1)) & 1)
+            a |= ext;
+         if ((b >> (nw - 1)) & 1)
+            b |= ext;
+      }
+   }
+
+   a &= mask;
+   b &= mask;
+   if (two_state) {
+      a &= ~b;
+      b = 0;
+   }
+
+   *a_out = a;
+   *b_out = b;
+   return true;
+}
+
+static bool elab_extract_runtime_params(vlog_node_t mod, vlog_node_t list,
+                                        mod_cache_t *mc, uint64_t *rparam_a,
+                                        uint64_t *rparam_b, bool *rparam_ov,
+                                        int *n_rparams_out,
+                                        vlog_node_t *key_list_out)
+{
+   const uint64_t rmask = mc->rparam_mask;
+   const int ndecls = vlog_decls(mod);
+
+   // Collect module parameters in declaration order
+   vlog_node_t mparams[64];
+   int nmod_params = 0;
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(mod, i);
+      if (vlog_kind(d) == V_PARAM_DECL
+          || (vlog_kind(d) == V_TYPE_DECL
+              && (vlog_flags(d) & VLOG_F_TYPEPARAM))) {
+         if (nmod_params >= 64)
+            return false;
+         mparams[nmod_params++] = d;
+      }
+   }
+
+   const int nlist = list != NULL ? vlog_params(list) : 0;
+   if (nlist > nmod_params)
+      return false;   // Let normal path diagnose extra parameters
+
+   // Validate named overrides exist on mod
+   for (int i = 0; i < nlist; i++) {
+      vlog_node_t p = vlog_param(list, i);
+      if (!vlog_has_ident(p))
+         continue;
+      ident_t pid = vlog_ident(p);
+      bool found = false;
+      for (int j = 0; j < nmod_params && !found; j++)
+         found = vlog_ident(mparams[j]) == pid;
+      if (!found)
+         return false;   // Let normal path diagnose unknown parameter
+   }
+
+   int nr = 0;
+   vlog_node_t struct_d[64], struct_v[64];
+   int nstruct = 0;
+
+   for (int pidx = 0; pidx < nmod_params; pidx++) {
+      vlog_node_t d = mparams[pidx];
+      vlog_node_t ov = NULL;
+
+      if (list != NULL) {
+         if (pidx < nlist && !vlog_has_ident(vlog_param(list, pidx)))
+            ov = vlog_param(list, pidx);
+         else {
+            ident_t id = vlog_ident(d);
+            for (int j = 0; j < nlist; j++) {
+               vlog_node_t p = vlog_param(list, j);
+               if (vlog_has_ident(p) && vlog_ident(p) == id) {
+                  ov = p;
+                  break;
+               }
+            }
+         }
+      }
+
+      if (rmask & (UINT64_C(1) << pidx)) {
+         vlog_node_t val = NULL;
+         bool given = false;
+         if (ov != NULL && vlog_has_value(ov)) {
+            val = vlog_value(ov);
+            given = true;
+         }
+         else if (vlog_has_value(d))
+            val = vlog_value(d);
+         else
+            return false;   // Missing required parameter
+
+         const unsigned width = vlog_width(d);
+         const bool two_state = vlog_is_two_state(vlog_type(d));
+         if (width == 0 || width > 64)
+            return false;
+         if (!elab_eval_rparam_value(val, width, two_state,
+                                     &rparam_a[nr], &rparam_b[nr]))
+            return false;
+         rparam_ov[nr] = given;
+         nr++;
+      }
+      else if (ov != NULL && vlog_has_value(ov)) {
+         struct_d[nstruct] = d;
+         struct_v[nstruct] = vlog_value(ov);
+         nstruct++;
+      }
+   }
+
+   if (nr == 0)
+      return false;
+
+   if (nstruct == 0) {
+      if (mc->empty_list == NULL) {
+         mc->empty_list = vlog_new(V_INST_LIST);
+         vlog_set_ident(mc->empty_list, vlog_ident2(mod));
+         vlog_set_loc(mc->empty_list, vlog_loc(mod));
+      }
+      *key_list_out = mc->empty_list;
+   }
+   else {
+      vlog_node_t kl = vlog_new(V_INST_LIST);
+      vlog_set_ident(kl, vlog_ident2(mod));
+      vlog_set_loc(kl, vlog_loc(list ?: mod));
+      for (int i = 0; i < nstruct; i++) {
+         vlog_node_t pa = vlog_new(V_PARAM_ASSIGN);
+         vlog_set_ident(pa, vlog_ident(struct_d[i]));
+         vlog_set_value(pa, struct_v[i]);
+         vlog_set_loc(pa, vlog_loc(struct_v[i]));
+         vlog_add_param(kl, pa);
+      }
+      *key_list_out = kl;
+   }
+
+   *n_rparams_out = nr;
+   return true;
+}
+
 static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
                                 vlog_node_t list, vlog_node_t inst,
                                 tree_t entity, const elab_ctx_t *ctx)
@@ -3721,18 +3911,44 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
    }
 
    bool cover_made = false;
-   elab_instance_t *ei = ghash_get(mc->instances, list), *chain = NULL;
    // An instance clause of a configuration may bind the instances of
    // this one to other modules than those of another instance, which the
    // island analysis of the body depends on
    const bool own_body = ctx->config != NULL
       && vlog_config_has_inst_rules(ctx->config, new_ctx.cfg_path);
+   const bool has_ev_actuals = elab_has_event_actuals(mod, inst);
+   const bool sel_bind = vlog_kind(mod) == V_MODULE
+      && vlog_bind_is_selective(mod);
 
-   if (vlog_kind(mod) == V_MODULE && vlog_bind_is_selective(mod))
+   uint64_t rparam_a[64], rparam_b[64];
+   bool rparam_ov[64];
+   int n_rparams = 0;
+   vlog_node_t lookup_list = list;
+   bool use_rparams = false;
+
+   if (vlog_kind(mod) == V_MODULE && comp == NULL && entity == NULL
+       && !own_body && !has_iface_port && !has_ev_actuals && !sel_bind) {
+      if (!mc->rparams_checked) {
+         mc->rparam_mask = vlog_module_runtime_params(mod);
+         mc->rparams_checked = true;
+      }
+      if (mc->rparam_mask != 0
+          && elab_extract_runtime_params(mod, list, mc, rparam_a, rparam_b,
+                                         rparam_ov, &n_rparams, &lookup_list)) {
+         use_rparams = true;
+         if (mc->shared_instances == NULL)
+            mc->shared_instances = ghash_new(4, elab_hash_inst, elab_cmp_inst);
+      }
+   }
+
+   ghash_t *inst_cache = use_rparams ? mc->shared_instances : mc->instances;
+   elab_instance_t *ei = ghash_get(inst_cache, lookup_list), *chain = NULL;
+
+   if (sel_bind)
       ei = NULL;   // The instance may have its own bound instances
    else if (own_body)
       ei = NULL;
-   else if (elab_has_event_actuals(mod, inst)) {
+   else if (has_ev_actuals) {
       // Each event expression gives a different body
       chain = ei;
       ei = NULL;
@@ -3748,10 +3964,12 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
       const int base_errors = error_count();
       vlog_set_instance_scope(ndotted);
       vlog_set_instance_time(elab_vlog_time);
-      vlog_node_t body = vlog_new_instance(mod, list, id);
+      vlog_node_t body = use_rparams
+         ? vlog_new_instance_shared(mod, lookup_list, id, mc->rparam_mask)
+         : vlog_new_instance(mod, list, id);
       bool folded = false;
 
-      if (elab_has_event_actuals(mod, inst))
+      if (has_ev_actuals)
          elab_bind_event_formals(body, inst);
 
       // The layout of an interface depends on its parameters and a virtual
@@ -3858,11 +4076,33 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
       vlog_island_set_find_mod(NULL, NULL);
 
       if (!own_body)
-         ghash_put(mc->instances, list, ei);
+         ghash_put(inst_cache, lookup_list, ei);
       mc->unique++;
    }
 
  have_instance:
+   if (use_rparams) {
+      // Pass each runtime data parameter as a pair of (abits, bbits) genmaps
+      for (int i = 0; i < n_rparams; i++) {
+         for (int half = 0; half < 2; half++) {
+            tree_t map = tree_new(T_PARAM);
+            tree_set_subkind(map, P_POS);
+            tree_set_pos(map, half == 0 ? (unsigned)(2 * i)
+                         : (unsigned)(rparam_ov[i] ? 1 : 0));
+            tree_set_loc(map, tree_loc(b));
+
+            tree_t lit = tree_new(T_LITERAL);
+            tree_set_subkind(lit, L_INT);
+            tree_set_ival(lit, (int64_t)(half == 0 ? rparam_a[i] : rparam_b[i]));
+            tree_set_loc(lit, tree_loc(b));
+            tree_set_type(lit, std_type(NULL, STD_INTEGER));
+
+            tree_set_value(map, lit);
+            tree_add_genmap(b, map);
+         }
+      }
+   }
+
    if (!cover_made)
       vlog_cover_block(ei->body, ctx->cover, new_ctx.cscope);
 
@@ -9086,8 +9326,7 @@ static vlog_node_t elab_shared_body(tree_t b)
 {
    // The body of a generate block shared by the iterations of a loop
 
-   if (tree_kind(b) != T_BLOCK || tree_decls(b) == 0
-       || tree_genmaps(b) != 1)
+   if (tree_kind(b) != T_BLOCK || tree_decls(b) == 0 || tree_genmaps(b) == 0)
       return NULL;
 
    tree_t h = tree_decl(b, 0);
@@ -9096,11 +9335,15 @@ static vlog_node_t elab_shared_body(tree_t b)
       return NULL;
 
    vlog_node_t body = tree_vlog(tree_ref(h));
-   if (vlog_kind(body) != V_INST_BODY
-       || !(vlog_flags(body) & VLOG_F_GEN_SHARED))
+   if (vlog_kind(body) != V_INST_BODY)
       return NULL;
 
-   return body;
+   if ((vlog_flags(body) & VLOG_F_GEN_SHARED) && tree_genmaps(b) == 1)
+      return body;
+   if ((vlog_flags(body) & VLOG_F_PARAM_SHARED) && (tree_genmaps(b) & 1) == 0)
+      return body;
+
+   return NULL;
 }
 
 typedef struct {
@@ -9247,21 +9490,44 @@ static vlog_node_t elab_gen_param_value(tree_t b, vlog_node_t d,
       }
 
       const int ndecls = vlog_decls(body);
-      vlog_node_t gv = vlog_decl(body, ndecls - 1);
-      assert(vlog_kind(gv) == V_GENVAR_DECL);
+      if (vlog_flags(body) & VLOG_F_GEN_SHARED) {
+         vlog_node_t gv = vlog_decl(body, ndecls - 1);
+         assert(vlog_kind(gv) == V_GENVAR_DECL);
 
-      vlog_node_t num = vlog_new(V_NUMBER);
-      vlog_set_loc(num, vlog_loc(gv));
-      vlog_set_number(num, number_from_int(
-                         tree_ival(tree_value(tree_genmap(it, 0)))));
-      hash_put(gs.values, gv, num);
+         vlog_node_t num = vlog_new(V_NUMBER);
+         vlog_set_loc(num, vlog_loc(gv));
+         vlog_set_number(num, number_from_int(
+                            tree_ival(tree_value(tree_genmap(it, 0)))));
+         hash_put(gs.values, gv, num);
+      }
+      else if (vlog_flags(body) & VLOG_F_PARAM_SHARED) {
+         int gp = 0;
+         for (int i = 0; i < ndecls; i++) {
+            vlog_node_t p = vlog_decl(body, i);
+            if (vlog_kind(p) != V_LOCALPARAM
+                || !(vlog_flags(p) & VLOG_F_RUNTIME_PARAM))
+               continue;
+            assert(gp + 1 < tree_genmaps(it));
+            jit_scalar_t a = { .integer = tree_ival(tree_value(tree_genmap(it, gp))) };
+            jit_scalar_t b = { .integer = tree_ival(tree_value(tree_genmap(it, gp + 1))) };
+            gp += 2;
+
+            vlog_node_t num = vlog_new(V_NUMBER);
+            vlog_set_loc(num, vlog_loc(p));
+            vlog_set_number(num, number_from_jit(vlog_width(p),
+                                                 vlog_is_signed(p), a, b));
+            hash_put(gs.values, p, num);
+         }
+      }
    }
 
    if (gs.values == NULL)
       return vlog_value(d);
 
    vlog_node_t result;
-   if (vlog_kind(d) == V_GENVAR_DECL)
+   if (vlog_kind(d) == V_GENVAR_DECL
+       || (vlog_kind(d) == V_LOCALPARAM
+           && (vlog_flags(d) & VLOG_F_RUNTIME_PARAM)))
       result = hash_get(gs.values, d);
    else if ((result = elab_gen_subst_value(vlog_value(d), &gs)) == NULL) {
       error_at(vlog_loc(d), "sorry, the value of this parameter of a "
@@ -9294,7 +9560,11 @@ static vlog_node_t elab_hier_ref_param(tree_t b, ident_t id, hash_t *parents)
       vlog_node_t d = vlog_decl(body, i);
       const vlog_kind_t kind = vlog_kind(d);
       if ((kind == V_PARAM_DECL || kind == V_LOCALPARAM)
-          && vlog_ident(d) == id && vlog_has_value(d))
+          && vlog_ident(d) == id
+          && (vlog_has_value(d)
+              || (kind == V_LOCALPARAM
+                  && (vlog_flags(d) & VLOG_F_RUNTIME_PARAM)
+                  && elab_shared_body(b) == body)))
          return elab_gen_param_value(b, d, parents);
       else if (kind == V_GENVAR_DECL && vlog_ident(d) == id
                && i == ndecls - 1 && elab_shared_body(b) == body)
@@ -10451,21 +10721,26 @@ static void elab_fold_hrefs(mod_cache_t *mc, const elab_ctx_t *ctx)
             && !vlog_bind_has_hier_ref(v))
       return;
 
-   const void *key;
-   void *value;
-   for (hash_iter_t it = HASH_BEGIN;
-        ghash_iter(mc->instances, &it, &key, &value); ) {
-      for (elab_instance_t *ei = value; ei != NULL; ei = ei->chain) {
-         elab_href_ctx_t hctx = {
-            .where   = ei->first,
-            .parents = ctx->block_parents,
-            .iface_first  = ctx->iface_first,
-            .iface_values = ctx->iface_values,
-            .root    = ei->body,
-         };
-         vlog_rewrite(ei->body, elab_rewrite_hier_ref_pre_cb,
-                      elab_rewrite_hier_ref_cb, &hctx);
-         vlog_fold(ei->body, ctx->mir, ctx->jit);
+   for (int pass = 0; pass < 2; pass++) {
+      ghash_t *tab = pass == 0 ? mc->instances : mc->shared_instances;
+      if (tab == NULL)
+         continue;
+      const void *key;
+      void *value;
+      for (hash_iter_t it = HASH_BEGIN;
+           ghash_iter(tab, &it, &key, &value); ) {
+         for (elab_instance_t *ei = value; ei != NULL; ei = ei->chain) {
+            elab_href_ctx_t hctx = {
+               .where   = ei->first,
+               .parents = ctx->block_parents,
+               .iface_first  = ctx->iface_first,
+               .iface_values = ctx->iface_values,
+               .root    = ei->body,
+            };
+            vlog_rewrite(ei->body, elab_rewrite_hier_ref_pre_cb,
+                         elab_rewrite_hier_ref_cb, &hctx);
+            vlog_fold(ei->body, ctx->mir, ctx->jit);
+         }
       }
    }
 }
@@ -10925,8 +11200,12 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
    const void *key;
    void *value;
    for (hash_iter_t it = HASH_BEGIN;
-        hash_iter(ctx.modcache, &it, &key, &value); )
-      ghash_free(((mod_cache_t *)value)->instances);
+        hash_iter(ctx.modcache, &it, &key, &value); ) {
+      mod_cache_t *mc = value;
+      ghash_free(mc->instances);
+      if (mc->shared_instances != NULL)
+         ghash_free(mc->shared_instances);
+   }
 
    hash_free(ctx.modcache);
    ghash_free(ctx.gencache);

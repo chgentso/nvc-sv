@@ -1495,11 +1495,13 @@ static bool vpi_shared_param_value(vlog_node_t v, c_abstractScope *scope,
    // iteration of the loop
 
    if (scope->rtscope == NULL || vlog_kind(scope->where) != V_INST_BODY
-       || !(vlog_flags(scope->where) & VLOG_F_GEN_SHARED))
+       || !(vlog_flags(scope->where) & (VLOG_F_GEN_SHARED | VLOG_F_PARAM_SHARED)))
       return false;
 
    vlog_node_t expr;
-   if (vlog_kind(v) == V_GENVAR_DECL)
+   if (vlog_kind(v) == V_GENVAR_DECL
+       || (vlog_kind(v) == V_LOCALPARAM
+           && (vlog_flags(v) & VLOG_F_RUNTIME_PARAM)))
       expr = v;
    else if (vlog_ranges(v) > 0 || !vlog_has_value(v))
       return false;
@@ -1543,7 +1545,9 @@ static void build_parameter(vlog_node_t v, c_abstractScope *scope)
    param->decl.dtype = vlog_has_type(v) ? vlog_get_type(v) : NULL;
    param->decl.storage = STORE_NONE;
 
-   if (vlog_kind(v) == V_GENVAR_DECL) {
+   if (vlog_kind(v) == V_GENVAR_DECL
+       || (vlog_kind(v) == V_LOCALPARAM
+           && (vlog_flags(v) & VLOG_F_RUNTIME_PARAM))) {
       int64_t ival;
       if (vpi_shared_param_value(v, scope, &ival))
          param->value = &(build_int_constant(ival)->expr.object);

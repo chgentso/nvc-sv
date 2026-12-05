@@ -3807,6 +3807,7 @@ vlog_zsel1       shell
 svsim_udp1      shell
 svsim_carry1    shell
 svsim_auto_nl1  shell
+svsim_paramshare1 shell
 svsim_udpin1    shell
 svsim_link1     shell
 svsim_fwdobs1   shell

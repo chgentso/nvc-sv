@@ -629,6 +629,11 @@ typedef enum {
    VLOG_F_GEN_SHARED = VLOG_F_RAND,  // On a generate body shared by the
                                      // iterations of a loop: the genvar is
                                      // its last declaration
+   VLOG_F_PARAM_SHARED = VLOG_F_UNIQUE, // On a module body shared by instances
+                                        // that differ only in runtime data
+                                        // parameters (VLOG_F_RUNTIME_PARAM)
+   VLOG_F_RUNTIME_PARAM = VLOG_F_UNIQUE, // On a V_LOCALPARAM in a shared body
+                                         // passed per instance at creation
    VLOG_F_REALVIEW = VLOG_F_ONESTEP, // On a real member of a union held as bits
    VLOG_F_REFVAR = VLOG_F_TIMELIT,   // On a class property holding a reference
    VLOG_F_SVA_LOCAL = VLOG_F_SOFT,   // On a local variable of a sequence

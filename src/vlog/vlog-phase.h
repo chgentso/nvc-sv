@@ -205,6 +205,10 @@ ident_t vlog_cover_scope_name(vlog_node_t v, int nth);
 void vlog_lower_const_funcs(mir_context_t *mc, vlog_node_t inst);
 mir_unit_t *vlog_lower_thunk(mir_context_t *mc, ident_t parent, vlog_node_t v);
 vlog_node_t vlog_new_instance(vlog_node_t mod, vlog_node_t inst, ident_t id);
+vlog_node_t vlog_new_instance_shared(vlog_node_t mod, vlog_node_t inst,
+                                     ident_t id, uint64_t runtime_mask);
+uint64_t vlog_module_runtime_params(vlog_node_t mod);
+bool vlog_is_runtime_const(vlog_node_t v);
 void vlog_set_instance_scope(ident_t dotted);
 void vlog_set_instance_time(int64_t ival);
 bool vlog_bind_is_selective(vlog_node_t mod);

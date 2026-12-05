@@ -2139,6 +2139,23 @@ static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
             break;
          case V_PARAM_DECL:
          case V_LOCALPARAM:
+            if (vlog_kind(decl) == V_LOCALPARAM
+                && (vlog_flags(decl) & VLOG_F_RUNTIME_PARAM)) {
+               mir_value_t ptr = vlog_lower_decl_ptr(g, decl);
+               mir_value_t val = mir_build_load(g->mu, ptr);
+               mir_type_t vtype = mir_get_type(g->mu, val);
+               const unsigned size = mir_get_size(g->mu, vtype);
+               vlog_select_t result = {
+                  .obj        = val,
+                  .type       = vtype,
+                  .dst_offset = zero,
+                  .count      = mir_const(g->mu, t_offset, size),
+                  .src_offset = zero,
+                  .size       = size,
+                  .two_state  = mir_get_class(g->mu, vtype) == MIR_TYPE_VEC2,
+               };
+               return result;
+            }
             if (vlog_ranges(decl) > 0)
                break;   // Unpacked array is initialised on each use
             // Fall-through
@@ -42414,7 +42431,7 @@ static void vlog_const_scan_cb(vlog_node_t v, void *ctx)
 static bool vlog_const_candidate(vlog_node_t body, vlog_node_t d)
 {
    if (vlog_kind(d) != V_VAR_DECL || !vlog_has_value(d)
-       || !vlog_is_const(vlog_value(d)) || vlog_ranges(d) > 0
+       || !vlog_is_runtime_const(vlog_value(d)) || vlog_ranges(d) > 0
        || (vlog_flags(d) & (VLOG_F_SIGNAL_STATIC | VLOG_F_USERNET
                             | VLOG_F_VHDL | VLOG_F_VHDL_PATH))
        || vlog_nettype_of(d) != NULL || vlog_is_real(d)
@@ -45198,6 +45215,24 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
       mir_build_store(mu, var, p);
       mir_put_object(mu, d, var);
    }
+   else if (vlog_flags(body) & VLOG_F_PARAM_SHARED) {
+      // Runtime data parameters are passed by each instance block before
+      // any declaration that may reference them is initialised
+      for (int i = 0; i < vlog_ndecls; i++) {
+         vlog_node_t d = vlog_decl(body, i);
+         if (vlog_kind(d) != V_LOCALPARAM
+             || !(vlog_flags(d) & VLOG_F_RUNTIME_PARAM))
+            continue;
+
+         const type_info_t *ti = vlog_type_info(&st->g, vlog_type(d));
+         mir_value_t p = mir_add_param(mu, ti->type, MIR_NULL_STAMP,
+                                       vlog_ident(d));
+         mir_value_t var = mir_add_var(mu, ti->type, MIR_NULL_STAMP,
+                                       vlog_ident(d), 0);
+         mir_build_store(mu, var, p);
+         mir_put_object(mu, d, var);
+      }
+   }
 
    const bool cover_counts =
       cover_enabled(cover, COVER_MASK_STMT | COVER_MASK_BRANCH
@@ -45366,7 +45401,7 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
             vlog_lower_genvar_decl(&st->g, d);
          break;
       case V_LOCALPARAM:
-         break;  // Always inlined for now
+         break;  // Always inlined or passed as a runtime parameter
       case V_FUNC_DECL:
          mir_defer(mc, ident_prefix(vlog_ident2(d), vlog_ident(d), '.'), qual,
                    MIR_UNIT_FUNCTION, vlog_lower_func_decl, vlog_to_object(d));
@@ -49361,8 +49396,12 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
       }
    }
 
+   const int extra_args = (body_kind == V_INST_BODY
+                           && (vlog_flags(body) & VLOG_F_PARAM_SHARED))
+      ? tree_genmaps(b) / 2 : 0;
+
    mir_value_t *args LOCAL =
-      xmalloc_array(vlog_nports + 3, sizeof(mir_value_t));
+      xmalloc_array(vlog_nports + extra_args + 3, sizeof(mir_value_t));
 
    if (mir_is_null(context))
       args[0] = mir_build_null(mu, mir_context_type(mu, qual));
@@ -49401,6 +49440,29 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
 
       const type_info_t *ti = vlog_type_info(&g, vlog_type(d));
       args[nargs++] = mir_const_vec(mu, ti->type, (uint32_t)index, 0);
+   }
+   else if (body_kind == V_INST_BODY
+            && (vlog_flags(body) & VLOG_F_PARAM_SHARED)) {
+      int gp = 0;
+      for (int i = 0; i < vlog_ndecls; i++) {
+         vlog_node_t d = vlog_decl(body, i);
+         if (vlog_kind(d) != V_LOCALPARAM
+             || !(vlog_flags(d) & VLOG_F_RUNTIME_PARAM))
+            continue;
+
+         assert(gp + 1 < tree_genmaps(b));
+         uint64_t abits = (uint64_t)tree_ival(tree_value(tree_genmap(b, gp)));
+         uint64_t bbits = (uint64_t)tree_ival(tree_value(tree_genmap(b, gp + 1)));
+         gp += 2;
+
+         const type_info_t *ti = vlog_type_info(&g, vlog_type(d));
+         if (mir_get_class(mu, ti->type) == MIR_TYPE_VEC2) {
+            abits &= ~bbits;
+            bbits = 0;
+         }
+         args[nargs++] = mir_const_vec(mu, ti->type, abits, bbits);
+      }
+      assert(gp == tree_genmaps(b));
    }
 
    mir_shape_t *bshape = mir_get_shape(mc, vlog_ident(body));
@@ -49600,6 +49662,24 @@ mir_unit_t *vlog_lower_thunk(mir_context_t *mc, ident_t parent, vlog_node_t v)
       }
       break;
    case V_LOCALPARAM:
+      if (vlog_flags(v) & VLOG_F_RUNTIME_PARAM) {
+         int hops;
+         mir_value_t var = mir_search_object(mu, v, &hops);
+         assert(!mir_is_null(var));
+         mir_value_t ref = hops > 0
+            ? mir_build_var_upref(mu, hops, var.id) : var;
+         mir_value_t value = mir_build_load(mu, ref);
+         if (mir_is_vector(mu, value)
+             && mir_get_class(mu, mir_get_type(mu, value)) == MIR_TYPE_VEC2) {
+            mir_type_t vt = mir_get_type(mu, value);
+            value = mir_build_cast(
+               mu, mir_vec4_type(mu, mir_get_size(mu, vt),
+                                 mir_get_signed(mu, vt)), value);
+         }
+         mir_set_result(mu, mir_get_type(mu, value));
+         mir_build_return(mu, value);
+         break;
+      }
       {
          vlog_node_t dt = vlog_type(v);
          mir_value_t res;

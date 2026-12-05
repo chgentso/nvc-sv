@@ -305,7 +305,7 @@ static void bind_verilog_constant(tree_t name, vlog_node_t vd,
               "referencing Verilog %s parameter %s is not supported",
               verilog_dynamic_kind_str(vtype), istr(pname));
 
-   vlog_node_t val = vlog_value(vd);
+   vlog_node_t val = vlog_has_value(vd) ? vlog_value(vd) : vd;
    type_t expect = tree_type(name);
 
    // Case 1: string literal / string parameter
@@ -401,7 +401,8 @@ static void bind_verilog_constant(tree_t name, vlog_node_t vd,
       has_num = true;
       has_int = true;
    }
-   else if (body != NULL && (vlog_flags(body) & VLOG_F_GEN_SHARED)
+   else if (body != NULL
+            && (vlog_flags(body) & (VLOG_F_GEN_SHARED | VLOG_F_PARAM_SHARED))
             && ctx != NULL) {
       const int w = vlog_width(vd);
       if (w > 0 && w <= 64) {

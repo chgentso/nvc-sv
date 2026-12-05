@@ -2728,13 +2728,51 @@ static const char *vlog_param_kind(const char *text, bool *exact)
    return "other";
 }
 
+static const char *vlog_runtime_param_value(conn_design_t *cd, vlog_node_t d,
+                                            uint64_t abits, uint64_t bbits)
+{
+   LOCAL_TEXT_BUF tb = tb_new();
+
+   vlog_node_t type = vlog_has_type(d) ? vlog_type(d) : NULL;
+   if (type != NULL && vlog_kind(type) == V_DATA_TYPE && vlog_has_type(type)
+       && vlog_get_type(type) != NULL)
+      type = vlog_get_type(type);
+
+   const unsigned w = vlog_width(d);
+   const bool issigned = vlog_is_signed(d);
+   jit_scalar_t a = { .integer = (int64_t)abits };
+   jit_scalar_t b = { .integer = (int64_t)bbits };
+   number_t n = number_from_jit(w, issigned, a, b);
+
+   const bool intlike = vlog_param_is_integer(type)
+      || (type == NULL && number_width(n) == 32 && number_signed(n))
+      || (type != NULL && vlog_kind(type) == V_DATA_TYPE
+          && vlog_subkind(type) == DT_IMPLICIT && vlog_ranges(type) == 0
+          && number_width(n) == 32 && number_signed(n));
+   if (intlike && number_is_defined(n) && number_width(n) <= 64)
+      tb_printf(tb, "%"PRIi64, number_integer(n));
+   else {
+      unsigned width = 0;
+      if (type != NULL && vlog_kind(type) == V_DATA_TYPE
+          && !vlog_has_type(type) && vlog_ranges(type) > 0) {
+         const unsigned tw = vlog_size(type);
+         if (tw > 0)
+            width = tw;
+      }
+      vlog_param_literal(tb, n, width);
+   }
+
+   return dstr(cd, tb_get(tb));
+}
+
 static void vlog_block_params(conn_design_t *cd, conn_block_t *blk,
-                              vlog_node_t body)
+                              tree_t b, vlog_node_t body)
 {
    if (vlog_flags(body) & (VLOG_F_BLACKBOX | VLOG_F_GEN_BODY))
       return;
 
    param_list_t list = AINIT;
+   int rparam_gp = 0;
 
    // A parameter that can be overridden is a local parameter of the
    // instance bound to its value
@@ -2743,7 +2781,28 @@ static void vlog_block_params(conn_design_t *cd, conn_block_t *blk,
       vlog_node_t d = vlog_decl(body, i);
       switch (vlog_kind(d)) {
       case V_LOCALPARAM:
-         if ((vlog_flags(d) & VLOG_F_OVERRIDABLE) && vlog_has_value(d)) {
+         if ((vlog_flags(d) & VLOG_F_OVERRIDABLE)
+             && (vlog_flags(d) & VLOG_F_RUNTIME_PARAM)
+             && b != NULL && rparam_gp + 1 < tree_genmaps(b)) {
+            tree_t ma = tree_genmap(b, rparam_gp);
+            tree_t mb = tree_genmap(b, rparam_gp + 1);
+            rparam_gp += 2;
+            const uint64_t abits = (uint64_t)tree_ival(tree_value(ma));
+            const uint64_t bbits = (uint64_t)tree_ival(tree_value(mb));
+            const bool overridden = tree_pos(mb) != 0;
+
+            const char *text = vlog_runtime_param_value(cd, d, abits, bbits);
+            bool exact;
+            const char *kind = vlog_param_kind(text, &exact);
+
+            LOCAL_TEXT_BUF tb = tb_new();
+            if (vlog_has_type(d))
+               vlog_param_type_text(tb, vlog_type(d));
+
+            add_block_param(cd, &list, istr(vlog_ident(d)), text,
+                            tb_get(tb), kind, overridden, exact);
+         }
+         else if ((vlog_flags(d) & VLOG_F_OVERRIDABLE) && vlog_has_value(d)) {
             const char *text = vlog_param_value(cd, d);
             bool exact;
             const char *kind = vlog_param_kind(text, &exact);
@@ -3779,7 +3838,7 @@ static conn_block_t *build_instance(conn_design_t *cd, tree_t b,
    }
 
    if (body != NULL)
-      vlog_block_params(cd, blk, body);
+      vlog_block_params(cd, blk, b, body);
    else
       vhdl_block_params(cd, blk, b, outer);
 

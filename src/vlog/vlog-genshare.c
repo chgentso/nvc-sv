@@ -24,6 +24,7 @@
 #include "vlog/vlog-util.h"
 
 #include <assert.h>
+#include <stdlib.h>
 #include <string.h>
 
 //
@@ -517,4 +518,421 @@ bool vlog_gen_shareable(vlog_node_t loop, vlog_find_mod_fn_t find_mod,
    }
 
    return true;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Runtime data parameters for sharing module bodies across parameter values
+//
+// Finds which V_PARAM_DECLs of a module have a fixed packed width (<= 64 bits)
+// and are only ever read as runtime data (never in types, dimensions, generate
+// constructs, child parameter overrides, port connections, or delays).  Such
+// parameters can be passed per instance at creation time so instances that
+// differ only in their values share one elaborated and compiled body.
+
+bool vlog_is_runtime_const(vlog_node_t v)
+{
+   if (v == NULL)
+      return false;
+   else if (vlog_is_const(v))
+      return true;
+
+   switch (vlog_kind(v)) {
+   case V_REF:
+      if (!vlog_has_ref(v))
+         return false;
+      {
+         vlog_node_t d = vlog_ref(v);
+         if (vlog_kind(d) == V_LOCALPARAM
+             && (vlog_flags(d) & VLOG_F_RUNTIME_PARAM))
+            return true;
+         if (vlog_kind(d) == V_LOCALPARAM && vlog_has_value(d))
+            return vlog_is_runtime_const(vlog_value(d));
+         return false;
+      }
+   case V_CONCAT:
+      if (vlog_has_value(v))
+         return false;
+      for (int i = 0; i < vlog_params(v); i++) {
+         if (!vlog_is_runtime_const(vlog_param(v, i)))
+            return false;
+      }
+      return vlog_params(v) > 0;
+   case V_CAST:
+      return vlog_has_value(v) && vlog_is_runtime_const(vlog_value(v));
+   case V_UNARY:
+      return vlog_has_value(v) && vlog_is_runtime_const(vlog_value(v));
+   case V_BINARY:
+      return vlog_is_runtime_const(vlog_left(v))
+         && vlog_is_runtime_const(vlog_right(v));
+   case V_COND_EXPR:
+      return vlog_is_runtime_const(vlog_value(v))
+         && vlog_is_runtime_const(vlog_left(v))
+         && vlog_is_runtime_const(vlog_right(v));
+   case V_BIT_SELECT:
+      if (!vlog_is_runtime_const(vlog_value(v)))
+         return false;
+      for (int i = 0; i < vlog_params(v); i++) {
+         if (!vlog_is_runtime_const(vlog_param(v, i)))
+            return false;
+      }
+      return true;
+   case V_PART_SELECT:
+      return vlog_is_runtime_const(vlog_value(v))
+         && vlog_is_runtime_const(vlog_left(v))
+         && vlog_is_runtime_const(vlog_right(v));
+   default:
+      return false;
+   }
+}
+
+static bool rparam_fixed_width(vlog_node_t d, unsigned *width_out)
+{
+   if (vlog_ranges(d) > 0 || !vlog_has_type(d))
+      return false;
+
+   vlog_node_t dt = vlog_type(d);
+   if (vlog_kind(dt) != V_DATA_TYPE)
+      return false;
+
+   uint64_t width = 0;
+   switch (vlog_subkind(dt)) {
+   case DT_LOGIC:
+   case DT_BIT:
+      width = 1;
+      break;
+   case DT_IMPLICIT:
+      if (vlog_ranges(dt) == 0)
+         return false;   // Width depends on override expression
+      width = 1;
+      break;
+   case DT_BYTE:
+      width = 8;
+      break;
+   case DT_SHORTINT:
+      width = 16;
+      break;
+   case DT_INT:
+   case DT_INTEGER:
+      width = 32;
+      break;
+   case DT_LONGINT:
+      width = 64;
+      break;
+   default:
+      return false;
+   }
+
+   const int nr = vlog_ranges(dt);
+   for (int i = 0; i < nr; i++) {
+      vlog_node_t r = vlog_range(dt, i);
+      if (vlog_subkind(r) != V_DIM_PACKED)
+         return false;
+      int64_t l, ri;
+      if (!vlog_get_const(vlog_left(r), &l)
+          || !vlog_get_const(vlog_right(r), &ri))
+         return false;
+      const uint64_t sz = (uint64_t)(l >= ri ? l - ri : ri - l) + 1;
+      if (sz == 0 || sz > 64 || width * sz > 64)
+         return false;
+      width *= sz;
+   }
+
+   if (width == 0 || width > 64)
+      return false;
+
+   if (width_out != NULL)
+      *width_out = (unsigned)width;
+   return true;
+}
+
+typedef struct {
+   hash_t      *dep_idx;     // decl -> 1-based index into masks[]
+   A(uint64_t)  masks;
+   uint64_t     cand_mask;
+   node_list_t  stack;
+   node_list_t  typed;
+} rparam_ctx_t;
+
+static uint64_t rparam_dep_of(const rparam_ctx_t *ctx, vlog_node_t d)
+{
+   uintptr_t idx = (uintptr_t)hash_get(ctx->dep_idx, d);
+   return idx > 0 ? ctx->masks.items[idx - 1] : 0;
+}
+
+static void rparam_set_dep(rparam_ctx_t *ctx, vlog_node_t d, uint64_t mask)
+{
+   uintptr_t idx = (uintptr_t)hash_get(ctx->dep_idx, d);
+   if (idx > 0)
+      ctx->masks.items[idx - 1] = mask;
+   else {
+      APUSH(ctx->masks, mask);
+      hash_put(ctx->dep_idx, d, (void *)(uintptr_t)ctx->masks.count);
+   }
+}
+
+typedef struct {
+   const rparam_ctx_t *ctx;
+   uint64_t            mask;
+} rparam_dep_scan_t;
+
+static void rparam_dep_scan_cb(vlog_node_t v, void *arg)
+{
+   rparam_dep_scan_t *ds = arg;
+   if (vlog_kind(v) == V_REF && vlog_has_ref(v))
+      ds->mask |= rparam_dep_of(ds->ctx, vlog_ref(v));
+}
+
+static uint64_t rparam_expr_deps(const rparam_ctx_t *ctx, vlog_node_t v)
+{
+   rparam_dep_scan_t ds = { .ctx = ctx, .mask = 0 };
+   vlog_visit(v, rparam_dep_scan_cb, &ds);
+   return ds.mask;
+}
+
+static bool rparam_is_ro_systask(vlog_node_t v)
+{
+   if (is_display_task(v))
+      return true;
+
+   static const char *extra[] = {
+      "$strobe", "$strobeb", "$strobeh", "$strobeo",
+      "$monitor", "$monitorb", "$monitorh", "$monitoro",
+      "$info", "$warning", "$error", "$fatal",
+   };
+   const char *name = istr(vlog_ident(v));
+   for (size_t i = 0; i < ARRAY_LEN(extra); i++) {
+      if (strcmp(name, extra[i]) == 0)
+         return true;
+   }
+   return false;
+}
+
+static bool rparam_check_use(const rparam_ctx_t *ctx)
+{
+   vlog_node_t c = ctx->stack.items[ctx->stack.count - 1];
+
+   for (int k = ctx->stack.count - 2; k >= 0; c = ctx->stack.items[k--]) {
+      vlog_node_t p = ctx->stack.items[k];
+
+      switch (vlog_kind(p)) {
+      case V_BINARY:
+      case V_UNARY:
+      case V_COND_EXPR:
+      case V_BIT_SELECT:
+      case V_USER_FCALL:
+      case V_SEQ_BLOCK:
+      case V_IF:
+      case V_FOR_LOOP:
+         continue;
+      case V_PART_SELECT:
+         if (c == vlog_value(p))
+            continue;
+         return false;
+      case V_CONCAT:
+         if (is_value_of(p, c))
+            return false;   // Replication count
+         continue;
+      case V_CAST:
+         if (is_value_of(p, c))
+            continue;
+         return false;
+      case V_SYS_FCALL:
+         switch (vlog_subkind(p)) {
+         case V_SYSTF_SIGNED:
+         case V_SYSTF_UNSIGNED:
+         case V_SYSTF_BITS:
+            continue;
+         default:
+            return false;
+         }
+      case V_SYS_TCALL:
+         if (rparam_is_ro_systask(p) && is_param_of(p, c))
+            continue;
+         return false;
+      case V_BASSIGN:
+      case V_NBASSIGN:
+      case V_FORCE:
+         if (is_value_of(p, c))
+            continue;
+         if (c == vlog_target(p)) {
+            // Only allowed as an index inside the target, not the target itself
+            if (vlog_kind(c) == V_BIT_SELECT || vlog_kind(c) == V_PART_SELECT)
+               continue;
+         }
+         return false;
+      case V_COND:
+         if (k > 0 && vlog_kind(ctx->stack.items[k - 1]) == V_IF
+             && is_stmt_of(p, c))
+            continue;
+         return false;   // Keep constant folding of if/if-generate conditions
+      case V_CASE:
+         if (is_value_of(p, c) || is_stmt_of(p, c))
+            continue;
+         return false;
+      case V_CASE_ITEM:
+         if (is_stmt_of(p, c))
+            continue;
+         return false;
+      case V_TIMING:
+         if (is_stmt_of(p, c))
+            continue;
+         return false;   // Disallow delay/event controls
+      case V_ASSIGN:
+         return is_value_of(p, c);
+      case V_VAR_DECL:
+      case V_NET_DECL:
+         return is_value_of(p, c);
+      case V_LOCALPARAM:
+         return is_value_of(p, c) && vlog_ranges(p) == 0;
+      case V_ALWAYS:
+      case V_INITIAL:
+      case V_FINAL:
+         return true;
+      default:
+         return false;
+      }
+   }
+
+   return false;
+}
+
+static void rparam_pre_cb(vlog_node_t v, void *arg)
+{
+   rparam_ctx_t *ctx = arg;
+   APUSH(ctx->stack, v);
+
+   const vlog_kind_t kind = vlog_kind(v);
+   if (vlog_kind_has_type(kind) && vlog_has_type(v))
+      APUSH(ctx->typed, v);
+
+   if (kind == V_REF && vlog_has_ref(v)) {
+      const uint64_t dep = rparam_dep_of(ctx, vlog_ref(v)) & ctx->cand_mask;
+      if (dep != 0 && !rparam_check_use(ctx))
+         ctx->cand_mask &= ~dep;
+   }
+}
+
+static void rparam_post_cb(vlog_node_t v, void *arg)
+{
+   rparam_ctx_t *ctx = arg;
+   assert(ctx->stack.count > 0);
+   assert(ctx->stack.items[ctx->stack.count - 1] == v);
+   ctx->stack.count--;
+}
+
+typedef struct {
+   rparam_ctx_t *ctx;
+   hset_t       *seen;
+} rparam_type_scan_t;
+
+static void rparam_scan_type(rparam_type_scan_t *ts, vlog_node_t type);
+
+static void rparam_scan_type_cb(vlog_node_t v, void *arg)
+{
+   rparam_type_scan_t *ts = arg;
+   if (vlog_kind(v) == V_REF && vlog_has_ref(v))
+      ts->ctx->cand_mask &= ~rparam_dep_of(ts->ctx, vlog_ref(v));
+   else if (vlog_kind_has_type(vlog_kind(v)) && vlog_has_type(v))
+      rparam_scan_type(ts, vlog_type(v));
+}
+
+static void rparam_scan_type(rparam_type_scan_t *ts, vlog_node_t type)
+{
+   if (ts->ctx->cand_mask == 0 || hset_contains(ts->seen, type))
+      return;
+   hset_insert(ts->seen, type);
+   vlog_visit(type, rparam_scan_type_cb, ts);
+}
+
+uint64_t vlog_module_runtime_params(vlog_node_t mod)
+{
+   static int disabled = -1;
+   if (unlikely(disabled < 0)) {
+      const char *env = getenv("NVC_NO_PARAM_SHARE");
+      disabled = env != NULL && *env != '\0' && *env != '0';
+   }
+   if (disabled)
+      return 0;
+
+   if (vlog_kind(mod) != V_MODULE
+       || (vlog_flags(mod) & (VLOG_F_INTERFACE | VLOG_F_CHECKER
+                              | VLOG_F_BLACKBOX)))
+      return 0;
+
+   rparam_ctx_t ctx = {
+      .dep_idx = hash_new(16),
+   };
+
+   int pidx = 0;
+   const int ndecls = vlog_decls(mod);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(mod, i);
+      if (vlog_kind(d) == V_TYPE_DECL && (vlog_flags(d) & VLOG_F_TYPEPARAM)) {
+         pidx++;
+         continue;
+      }
+      if (vlog_kind(d) != V_PARAM_DECL)
+         continue;
+
+      if (pidx < 64 && rparam_fixed_width(d, NULL)) {
+         const uint64_t bit = UINT64_C(1) << pidx;
+         ctx.cand_mask |= bit;
+         rparam_set_dep(&ctx, d, bit);
+      }
+      pidx++;
+   }
+
+   if (ctx.cand_mask == 0) {
+      hash_free(ctx.dep_idx);
+      ACLEAR(ctx.masks);
+      return 0;
+   }
+
+   // Propagate dependencies through localparams
+   node_list_t lparams = AINIT;
+   vlog_visit_only(mod, collect_localparams_cb, &lparams, V_LOCALPARAM);
+
+   for (bool changed = true; changed; ) {
+      changed = false;
+      for (int i = 0; i < lparams.count; i++) {
+         vlog_node_t lp = lparams.items[i];
+         if (!vlog_has_value(lp))
+            continue;
+         const uint64_t prev = rparam_dep_of(&ctx, lp);
+         const uint64_t next = prev | rparam_expr_deps(&ctx, vlog_value(lp));
+         if (next != prev) {
+            rparam_set_dep(&ctx, lp, next);
+            changed = true;
+         }
+      }
+   }
+
+   for (int i = 0; i < lparams.count; i++) {
+      vlog_node_t lp = lparams.items[i];
+      const uint64_t dep = rparam_dep_of(&ctx, lp);
+      if (dep != 0 && vlog_ranges(lp) > 0)
+         ctx.cand_mask &= ~dep;
+   }
+   ACLEAR(lparams);
+
+   if (ctx.cand_mask != 0)
+      vlog_visit_prepost(mod, rparam_pre_cb, rparam_post_cb, &ctx);
+
+   if (ctx.cand_mask != 0) {
+      rparam_type_scan_t ts = {
+         .ctx  = &ctx,
+         .seen = hset_new(16),
+      };
+      for (int i = 0; i < ctx.typed.count && ctx.cand_mask != 0; i++)
+         rparam_scan_type(&ts, vlog_type(ctx.typed.items[i]));
+      hset_free(ts.seen);
+   }
+
+   const uint64_t result = ctx.cand_mask;
+   ACLEAR(ctx.stack);
+   ACLEAR(ctx.typed);
+   ACLEAR(ctx.masks);
+   hash_free(ctx.dep_idx);
+
+   return result;
 }

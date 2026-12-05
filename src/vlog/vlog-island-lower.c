@@ -1301,6 +1301,13 @@ static void m2_pure_state_cb(vlog_node_t v, void *arg)
          if (vlog_kind(d) == V_GENVAR_DECL
              && (vlog_flags(pc->body) & VLOG_F_GEN_SHARED))
             pc->pure = false;
+         else if (vlog_kind(d) == V_LOCALPARAM
+                  && (vlog_flags(d) & VLOG_F_RUNTIME_PARAM))
+            pc->pure = false;
+         else if (vlog_kind(d) == V_VAR_DECL
+                  && (vlog_flags(pc->body) & VLOG_F_PARAM_SHARED)
+                  && vlog_lower_is_const_var(d))
+            pc->pure = false;
          else if ((vlog_kind(d) == V_PARAM_DECL
                    || vlog_kind(d) == V_LOCALPARAM)
                   && vlog_ranges(d) > 0)
@@ -1381,7 +1388,7 @@ static bool m2_append_module_spec(text_buf_t *tb, vlog_node_t body,
                                   const vlog_island_m2_t *m2)
 {
    if (vlog_flags(body) & (VLOG_F_GEN_BODY | VLOG_F_GEN_SHARED
-                           | VLOG_F_INTERFACE))
+                           | VLOG_F_PARAM_SHARED | VLOG_F_INTERFACE))
       return false;
 
    const vlog_island_t *isl = m2->isl;

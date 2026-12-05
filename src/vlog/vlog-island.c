@@ -1140,7 +1140,7 @@ static void prescan_external_and_drivers(analyze_ctx_t *ctx)
       }
       else if (vlog_kind(s->decl) == V_VAR_DECL && vlog_has_value(s->decl)) {
          vlog_node_t init = vlog_value(s->decl);
-         if (!vlog_is_const(init)) {
+         if (!vlog_is_runtime_const(init)) {
             s->ext_written = true;
             ref_scan_t rs = { .ctx = ctx, .mark_ext_read = true };
             vlog_visit(init, scan_refs_cb, &rs);

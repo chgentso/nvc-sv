@@ -1135,7 +1135,8 @@ static void add_bound_instances(vlog_node_t v, vlog_node_t mod,
    }
 }
 
-vlog_node_t vlog_new_instance(vlog_node_t mod, vlog_node_t inst, ident_t id)
+vlog_node_t vlog_new_instance_shared(vlog_node_t mod, vlog_node_t inst,
+                                     ident_t id, uint64_t runtime_mask)
 {
    vlog_node_t v = vlog_new(V_INST_BODY);
    vlog_set_ident(v, id);
@@ -1212,7 +1213,17 @@ vlog_node_t vlog_new_instance(vlog_node_t mod, vlog_node_t inst, ident_t id)
       vlog_node_t d = vlog_decl(copy, i);
       switch (vlog_kind(d)) {
       case V_PARAM_DECL:
-         {
+         if (pidx < 64 && (runtime_mask & (UINT64_C(1) << pidx))) {
+            vlog_node_t rp = vlog_new(V_LOCALPARAM);
+            vlog_set_loc(rp, vlog_loc(d));
+            vlog_set_ident(rp, vlog_ident(d));
+            vlog_set_type(rp, vlog_type(d));
+            vlog_set_flags(rp, VLOG_F_OVERRIDABLE | VLOG_F_RUNTIME_PARAM);
+            vlog_add_decl(v, rp);
+            hash_put(map, d, rp);
+            pidx++;
+         }
+         else {
             vlog_node_t local = bind_parameter(d, pidx++, inst);
             if (local != NULL) {
                vlog_add_decl(v, local);
@@ -1310,6 +1321,9 @@ vlog_node_t vlog_new_instance(vlog_node_t mod, vlog_node_t inst, ident_t id)
    hash_put(map, copy, v);
    vlog_rewrite(v, NULL, fixup_refs_cb, map);
 
+   if (runtime_mask != 0)
+      vlog_set_flags(v, vlog_flags(v) | VLOG_F_PARAM_SHARED);
+
    hash_free(map);
    hset_free(shared_nodes);
    shared_nodes = NULL;
@@ -1318,6 +1332,11 @@ vlog_node_t vlog_new_instance(vlog_node_t mod, vlog_node_t inst, ident_t id)
       copy_scope = NULL;
    }
    return v;
+}
+
+vlog_node_t vlog_new_instance(vlog_node_t mod, vlog_node_t inst, ident_t id)
+{
+   return vlog_new_instance_shared(mod, inst, id, 0);
 }
 
 static bool copy_generate_pred(vlog_node_t v, void *ctx)

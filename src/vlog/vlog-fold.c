@@ -227,6 +227,10 @@ static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
          vlog_node_t d = vlog_ref(v);
          switch (vlog_kind(d)) {
          case V_LOCALPARAM:
+            if (vlog_flags(d) & VLOG_F_RUNTIME_PARAM) {
+               ctx->later++;
+               return FOLD_LATER;
+            }
             return get_fold_state(vlog_value(d), ctx);
          case V_PARAM_DECL:
          case V_GENVAR_DECL:
@@ -732,6 +736,9 @@ static vlog_node_t fold_unpack_array_pattern(number_t flat, vlog_node_t v,
 
 static vlog_node_t fold_localparam(vlog_node_t v, fold_ctx_t *ctx)
 {
+   if (vlog_flags(v) & VLOG_F_RUNTIME_PARAM)
+      return v;
+
    vlog_node_t value = vlog_value(v);
    switch (get_fold_state(value, ctx)) {
    case FOLD_CONST:
