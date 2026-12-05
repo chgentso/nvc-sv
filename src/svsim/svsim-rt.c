@@ -1228,6 +1228,25 @@ static inline bool svsim_is_negedge(uint8_t old_v, uint8_t new_v)
 
 static inline void svsim_arm(rt_svsim_mgr_t *mgr, uint32_t k)
 {
+   if (likely(mgr->eg_armed != NULL)) {
+      // With no branch on the armed state: marks arm flip-flops already
+      // armed in no order the predictor can learn.  Only the first arm
+      // counts and sets the group bits (an armed flip-flop that never
+      // samples has neither: svsim_arm_all)
+      const uint32_t first = mgr->ff_armed[k] ^ 1u;
+      const uint64_t fm = UINT64_C(0) - first;
+      mgr->ff_armed[k] = 1;
+      const svsim_ffstate_t *fs = &(mgr->ff[k]);
+      mgr->groups[fs->group[0]].narmed += first;
+      const uint32_t b0 = mgr->ff_eg_bit[2 * k];
+      mgr->eg_armed[b0 >> 6] |= (UINT64_C(1) << (b0 & 63)) & fm;
+      if (fs->group[1] != SVSIM_NONE) {
+         mgr->groups[fs->group[1]].narmed += first;
+         const uint32_t b1 = mgr->ff_eg_bit[2 * k + 1];
+         mgr->eg_armed[b1 >> 6] |= (UINT64_C(1) << (b1 & 63)) & fm;
+      }
+      return;
+   }
    if (mgr->ff_armed[k])
       return;
    mgr->ff_armed[k] = 1;
