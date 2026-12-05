@@ -3806,3 +3806,4 @@ svsim_delay1    shell
 vlog_zsel1       shell
 svsim_udp1      shell
 svsim_carry1    shell
+svsim_auto_nl1  shell

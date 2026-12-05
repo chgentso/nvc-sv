@@ -99,6 +99,8 @@ typedef struct {
    uint32_t       stmts;      // Statements (the cheap estimate)
    uint32_t       svsim_insts;
    uint32_t       islands_insts;
+   int8_t         cell;       // Leaf cell of a netlist (body_is_cell), -1
+                              // not known yet
 } auto_body_t;
 
 typedef struct {
@@ -120,6 +122,8 @@ typedef struct {
    uint64_t         net_bits, port_bits, nodes, wide_bits;
    ihash_t         *groups;
    uint32_t         ngroups;
+   uint32_t         cells;      // Instances of leaf cells (body_is_cell)
+   uint32_t         nl_insts;   // Instances other than of primitives
    bool             child_svsim;
    A(vlog_node_t)   bodies;
    A(vlog_node_t)   small;      // Bodies of small subtrees below
@@ -160,6 +164,10 @@ typedef struct {
    double max_cut;      // Percent of the net bits that are root ports
    double min_wide;     // Bits in vectors of >= 256 bits for svsim
    double wide_per_proc;   // ... and per eligible process
+   double nl_cells;     // Leaf cell instances of a netlist for svsim
+   double nl_pct;       // ... and percent of all instances
+   double cell_stmts;   // Statements of a leaf cell
+   double cell_bits;    // Bits declared in a leaf cell
 } auto_limits_t;
 
 static auto_limits_t auto_limits(void)
@@ -174,6 +182,10 @@ static auto_limits_t auto_limits(void)
       .max_cut    = auto_env_num("NVC_SV_AUTO_MAX_CUT", 10.0),
       .min_wide   = auto_env_num("NVC_SV_AUTO_MIN_WIDE", 32768),
       .wide_per_proc = auto_env_num("NVC_SV_AUTO_WIDE_PER_PROC", 16),
+      .nl_cells   = auto_env_num("NVC_SV_AUTO_NL_CELLS", 200),
+      .nl_pct     = auto_env_num("NVC_SV_AUTO_NL_PCT", 80),
+      .cell_stmts = auto_env_num("NVC_SV_AUTO_CELL_STMTS", 24),
+      .cell_bits  = auto_env_num("NVC_SV_AUTO_CELL_BITS", 256),
    };
    return l;
 }
@@ -208,9 +220,75 @@ static auto_body_t *body_info(vlog_node_t body)
    if (info == NULL) {
       info = xcalloc(sizeof(auto_body_t));
       info->stmts = vlog_stmts(body);
+      info->cell = -1;
       hash_put(auto_infos, body, info);
    }
    return info;
+}
+
+static bool body_is_primitive(vlog_node_t body)
+{
+   return vlog_stmts(body) > 0
+      && vlog_kind(vlog_stmt(body, 0)) == V_UDP_TABLE;
+}
+
+static bool cell_scan(tree_t b, const auto_limits_t *lim, uint32_t *stmts,
+                      uint64_t *bits)
+{
+   // Statements and declared bits of a leaf cell and its generate scopes;
+   // its only instances are of primitives
+   vlog_node_t body = block_body(b);
+   const int nvstmts = vlog_stmts(body);
+   for (int i = 0; i < nvstmts; i++) {
+      const vlog_kind_t k = vlog_kind(vlog_stmt(body, i));
+      if (k != V_INST_LIST && k != V_IF_GENERATE && k != V_FOR_GENERATE
+          && k != V_GEN_BLOCK)
+         (*stmts)++;
+   }
+
+   const int ndecls = vlog_decls(body);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(body, i);
+      const vlog_kind_t k = vlog_kind(d);
+      if ((k == V_NET_DECL || k == V_VAR_DECL) && vlog_has_type(d))
+         *bits += (uint64_t)vlog_size(vlog_type(d)) * MAX(vlog_size(d), 1);
+   }
+
+   if (*stmts > lim->cell_stmts || *bits > lim->cell_bits)
+      return false;
+
+   const int nstmts = tree_stmts(b);
+   for (int i = 0; i < nstmts; i++) {
+      tree_t s = tree_stmt(b, i);
+      if (tree_kind(s) != T_BLOCK)
+         continue;
+      vlog_node_t cb = block_body(s);
+      if (cb == NULL || block_is_shim(s))
+         return false;
+      else if (vlog_flags(cb) & VLOG_F_GEN_BODY) {
+         if (!cell_scan(s, lim, stmts, bits))
+            return false;
+      }
+      else if (!body_is_primitive(cb))
+         return false;
+   }
+
+   return true;
+}
+
+// A leaf cell of a netlist: a small body with no instances but of
+// primitives (D3 of the netlist plan: at most NVC_SV_AUTO_CELL_STMTS
+// statements and NVC_SV_AUTO_CELL_BITS declared bits)
+static bool body_is_cell(tree_t b, vlog_node_t body, auto_body_t *info,
+                         const auto_limits_t *lim)
+{
+   if (info->cell < 0) {
+      uint32_t stmts = 0;
+      uint64_t bits = 0;
+      info->cell = !(vlog_flags(body) & VLOG_F_INTERFACE)
+         && cell_scan(b, lim, &stmts, &bits);
+   }
+   return info->cell > 0;
 }
 
 typedef struct {
@@ -672,6 +750,15 @@ static void walk_unit(auto_unit_t *u, level_list_t *stack, tree_t b,
       }
       else
          unit_add_body(u, stack, body, info);
+
+      // A netlist is mostly instances of small leaf cells; an instance of
+      // a primitive is part of the cell that contains it
+      if (!body_is_primitive(body)) {
+         const auto_limits_t lim = auto_limits();
+         u->nl_insts++;
+         if (body_is_cell(b, body, info, &lim))
+            u->cells++;
+      }
    }
 
    const int nstmts = tree_stmts(b);
@@ -732,8 +819,18 @@ static bool decide_unit(level_list_t *stack, tree_t root, bool top_group,
    const bool many_ff = u.eligible >= lim.mid_procs && u.ff >= lim.many_ff;
    const bool groups = u.ff >= lim.min_ff && group_ratio >= lim.min_groups;
 
+   // A netlist of many small leaf cells: svsim evaluates the cells a
+   // change reaches as small cones instead of one kernel process each
+   const bool netlist = u.cells >= lim.nl_cells
+      && 100.0 * u.cells >= lim.nl_pct * u.nl_insts;
+
    bool svsim = false;
-   if (!u.analyse)
+   if (netlist) {
+      svsim = true;
+      tb_printf(reason, "netlist: %u of %u instances are leaf cells",
+                u.cells, u.nl_insts);
+   }
+   else if (!u.analyse)
       tb_printf(reason, "small: %u statements", u.stmts);
    else if (u.eligible < lim.min_procs && !wide && !many_ff && !groups)
       tb_printf(reason, "below %.0f processes, %.0f flip-flops with %.0f "
