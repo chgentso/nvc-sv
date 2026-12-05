@@ -27,6 +27,7 @@
 #include "vlog/vlog-island.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
+#include "vlog/vlog-phase.h"
 #include "vlog/vlog-util.h"
 
 #include <assert.h>
@@ -2820,6 +2821,8 @@ static bool check_expr(check_ctx_t *cc, vlog_node_t v)
          case V_PORT_DECL:
             if (hset_contains(cc->locals, d))
                return true;
+            else if (cc->ctx->flat && vlog_lower_is_const_var(d))
+               return true;   // Read as its constant initial value
             {
                const int idx = find_sig_idx(cc->ctx, d);
                if (idx < 0) {
@@ -3395,6 +3398,32 @@ static bool event_to_sig(analyze_ctx_t *ctx, vlog_node_t ev, int *sig_idx,
    *sig_idx = idx;
    *is_posedge = (ek == V_EVENT_POSEDGE);
    return true;
+}
+
+// A variable read as its constant initial value is no read of a signal
+// (check_expr), but one the event control names has an event when the
+// simulation starts, which wakes the block
+static void add_const_event_reads(check_ctx_t *cc, vlog_node_t ctrl)
+{
+   const unsigned n = vlog_params(ctrl);
+   for (unsigned i = 0; i < n; i++) {
+      vlog_node_t ev = vlog_param(ctrl, i);
+      if (vlog_kind(ev) != V_EVENT || !vlog_has_value(ev))
+         continue;
+      vlog_node_t val = vlog_value(ev);
+      while (vlog_kind(val) == V_BIT_SELECT || vlog_kind(val) == V_PART_SELECT
+             || vlog_kind(val) == V_MEMBER_REF)
+         val = vlog_value(val);
+      if (vlog_kind(val) != V_REF || !vlog_has_ref(val))
+         continue;
+      vlog_node_t d = vlog_ref(val);
+      if (vlog_kind(d) != V_VAR_DECL || !vlog_lower_is_const_var(d))
+         continue;
+      const int idx = find_sig_idx(cc->ctx, d);
+      if (idx >= 0 && cc->ctx->sigs[idx].eligible)
+         add_u32_unique(&cc->proc->reads.items, &cc->proc->reads.count,
+                        cc->read_set, (uint32_t)idx);
+   }
 }
 
 static bool sensitivity_covers_reads(analyze_ctx_t *ctx, vlog_node_t ctrl,
@@ -4266,6 +4295,9 @@ static void check_always_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
       bool ok = true;
       for (unsigned i = 0; i < body_stmts.count && ok; i++)
          ok = check_stmt(&cc, body_stmts.items[i]);
+
+      if (ok && ctx->flat)
+         add_const_event_reads(&cc, ctrl);
 
       if (ok && !sensitivity_covers_reads(ctx, ctrl, pm)) {
          ok = false;

@@ -174,6 +174,9 @@ static void m2_check_ref_decl(m2_check_t *mc, vlog_node_t ref_node,
       {
          if (mc->local_vars != NULL && hset_contains(mc->local_vars, decl))
             return;
+         else if (vlog_kind(decl) == V_VAR_DECL
+                  && vlog_lower_is_const_var(decl))
+            return;   // Read as its constant initial value
          // Static package/class vars have ident2 set -> allow as global const/var
          if (vlog_kind(decl) == V_VAR_DECL && vlog_has_ident2(decl))
             return;
