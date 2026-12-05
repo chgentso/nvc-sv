@@ -3228,6 +3228,20 @@ static void svsim_takeover(vlog_svsim_ctx_t *ctx, const svsim_desc_t *d)
 ////////////////////////////////////////////////////////////////////////////
 // Entry points
 
+// A body that instantiates modules: with no cones of its own it still
+// lists the nets that connect the ports of its children (observers), so
+// the runtime connects the instances svsim runs below it without kernel
+// signals in between (svsim_boundary_pub)
+static bool body_has_insts(vlog_node_t body)
+{
+   const int nstmts = vlog_stmts(body);
+   for (int i = 0; i < nstmts; i++) {
+      if (vlog_kind(vlog_stmt(body, i)) == V_INST_LIST)
+         return true;
+   }
+   return false;
+}
+
 static svsim_model_t *svsim_model_build(vlog_node_t body, ident_t qual,
                                         bool is_mixed, mir_unit_t *inst_mu,
                                         bool assert_cover, hset_t *hide,
@@ -3235,7 +3249,7 @@ static svsim_model_t *svsim_model_build(vlog_node_t body, ident_t qual,
 {
    vlog_island_plan_t *plan =
       vlog_island_analyze_ex(body, is_mixed, true, assert_cover);
-   if (plan->nislands == 0 && plan->nccones == 0) {
+   if (plan->nislands == 0 && plan->nccones == 0 && !body_has_insts(body)) {
       vlog_island_plan_free(plan);
       *why = SVSIM_FB_NO_CONES;
       return NULL;
@@ -3271,7 +3285,7 @@ static svsim_model_t *svsim_model_build(vlog_node_t body, ident_t qual,
    for (uint32_t p = 0; p < m->isl->nprocs; p++)
       m->ej_counts[m->proc_ej[p]]++;
 
-   if (m->cones.count == 0 && m->ccones.count == 0) {
+   if (m->cones.count == 0 && m->ccones.count == 0 && m->obs.count == 0) {
       *why = SVSIM_FB_NO_CONES;
       return m;
    }
