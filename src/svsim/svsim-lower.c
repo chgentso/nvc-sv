@@ -109,6 +109,9 @@ typedef struct {
    bool              delayed;      // Continuous assignment with a delay:
                                    // the runtime updates its net later
                                    // (x_svsim_delay)
+   bool              init;         // Initial block that sets variables
+                                   // to constants (island_proc_t init):
+                                   // runs once, at time zero
    uint32_t          ndly;         // SVSIM_CONE_FF: the last ndly writes
                                    // are updated later by the runtime
                                    // (x_svsim_nba_delay)
@@ -2137,6 +2140,7 @@ static void build_cones(svsim_model_t *m)
          c.kind = SVSIM_CONE_ASSIGN;
          c.flags |= SVSIM_CF_RESET_RUN;
          c.delayed = ip->delayed;
+         c.init = ip->init;
          break;
       case IPROC_COMB:
          c.kind = SVSIM_CONE_COMB;
@@ -2440,7 +2444,7 @@ static bool mergeable(const scone_t *c)
    // Only cones that run at time zero and have no state of their own
    return c->kind != SVSIM_CONE_FF && (c->flags & SVSIM_CF_RESET_RUN)
       && !(c->flags & (SVSIM_CF_ARM_WAIT | SVSIM_CF_SELF_READ))
-      && !c->unique && !c->delayed && !c->cycle;
+      && !c->unique && !c->delayed && !c->init && !c->cycle;
 }
 
 // The single cone reading every net u writes, if all are hidden
@@ -2578,7 +2582,9 @@ static void compute_levels(svsim_model_t *m, const u32_list_t *topo)
       for (uint32_t j = 0; j < c->succ.count; j++) {
          scone_t *s = &(cones[c->succ.items[j]]);
          s->level = MAX(s->level, c->level + 1);
-         if (is_latency0(c) && is_latency0(s)) {
+         // A region is evaluated straight through when one of its inputs
+         // changes: an initial block runs only once
+         if (is_latency0(c) && is_latency0(s) && !c->init) {
             s->rlevel = MAX(s->rlevel, c->rlevel + 1);
             const uint32_t a = uf_find(cones, topo->items[i], true);
             const uint32_t b = uf_find(cones, c->succ.items[j], true);
@@ -2807,7 +2813,7 @@ static void decide_fast(svsim_model_t *m)
    const vlog_island_t *isl = m->isl;
    for (uint32_t i = 0; i < m->n_live; i++) {
       scone_t *c = &(m->cones.items[m->order[i]]);
-      if (c->report_proc_id != 0 || c->delayed || c->ndly > 0)
+      if (c->report_proc_id != 0 || c->delayed || c->init || c->ndly > 0)
          continue;
 
       bool four_state = false;

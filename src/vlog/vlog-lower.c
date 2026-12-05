@@ -49734,6 +49734,17 @@ static void vlog_lower_svsim_proc(vlog_gen_t *g, const island_proc_t *ip)
    }
    if (ip->kind == IPROC_ASSIGN && ip->delayed)
       vlog_svsim_delayed_assign(g, ip);
+   else if (ip->kind == IPROC_ASSIGN && ip->init) {
+      // An initial block of blocking assignments of constants
+      vlog_node_t b = vlog_stmt(s, 0);
+      const bool block = vlog_kind(b) == V_SEQ_BLOCK;
+      const int n = block ? vlog_stmts(b) : 1;
+      for (int i = 0; i < n; i++) {
+         vlog_node_t a = block ? vlog_stmt(b, i) : b;
+         vlog_assign_variable(g, vlog_target(a), MIR_NULL_VALUE,
+                              vlog_value(a));
+      }
+   }
    else if (ip->kind == IPROC_ASSIGN && vlog_kind(s) == V_GATE_INST) {
       uint8_t strength;
       mir_value_t value = vlog_lower_gate_value(g, s, &strength);

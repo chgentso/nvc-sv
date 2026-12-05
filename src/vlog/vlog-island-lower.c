@@ -465,6 +465,17 @@ static bool m2_proc_eligible(const vlog_island_t *isl,
       m2_check_subtree(vlog_target(ip->stmt), &mc);
       m2_check_subtree(vlog_value(ip->stmt), &mc);
    }
+   else if (ip->init) {
+      // Blocking assignments of constants (init_block_ok)
+      vlog_node_t b = vlog_stmt(ip->stmt, 0);
+      const bool block = vlog_kind(b) == V_SEQ_BLOCK;
+      const int n = block ? vlog_stmts(b) : 1;
+      for (int i = 0; i < n; i++) {
+         vlog_node_t a = block ? vlog_stmt(b, i) : b;
+         m2_check_subtree(vlog_target(a), &mc);
+         m2_check_subtree(vlog_value(a), &mc);
+      }
+   }
    else if (vlog_kind(ip->stmt) == V_GATE_INST) {
       // The terminals of a gate primitive (gate_flat_ok)
       m2_check_subtree(vlog_target(ip->stmt), &mc);

@@ -175,3 +175,35 @@ module nl_ram64 #(parameter [63:0] INIT = 64'h0) (output O, input WCLK, WE, D, i
       mem[A] <= #0.1 D;
 endmodule
 `endcelldefine
+
+// Quad-port 64x1 RAM: three read ports and one read/write port, contents
+// set by an initial block, writes through an inverted-clock option and a
+// write enable that treats z as 1
+`celldefine
+module nl_ram64q #(parameter [63:0] INIT_A = 64'h0, INIT_B = 64'h0,
+                   INIT_C = 64'h0, INIT_D = 64'h0,
+                   parameter [0:0] IS_WCLK_INV = 1'b0)
+  (output OA, OB, OC, OD, input [5:0] AA, AB, AC, AD,
+   input DA, DB, DC, DD, input WCLK, WE);
+  reg [63:0] mem_a, mem_b, mem_c, mem_d;
+  wire wclk_in = WCLK ^ IS_WCLK_INV;
+  wire we_in = (WE === 1'bz) || WE;
+  initial begin
+    mem_a = INIT_A;
+    mem_b = INIT_B;
+    mem_c = INIT_C;
+    mem_d = INIT_D;
+  end
+  always @(posedge wclk_in)
+    if (we_in) begin
+      mem_a[AD] <= #0.1 DA;
+      mem_b[AD] <= #0.1 DB;
+      mem_c[AD] <= #0.1 DC;
+      mem_d[AD] <= #0.1 DD;
+    end
+  assign OA = mem_a[AA];
+  assign OB = mem_b[AB];
+  assign OC = mem_c[AC];
+  assign OD = mem_d[AD];
+endmodule
+`endcelldefine

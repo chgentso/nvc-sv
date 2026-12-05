@@ -126,6 +126,7 @@ typedef struct {
    bool                       report_dead;
    bool                       report_comb;
    bool                       delayed;
+   bool                       init;         // See island_proc_t
    A(uint32_t)                dly_writes;   // See island_proc_t
    int                        island_idx;
 } proc_meta_t;
@@ -145,6 +146,7 @@ typedef struct {
    hset_t            *expanded_gens;
    hash_t            *gen_orig_map;
    bool               flat;             // One island, no size budget
+   hset_t            *init_stmts;       // Initial blocks of init_block_ok
    bool               gen_ccone;        // C-cone-only generate-body analysis
    bool               no_assert_report; // Keep immediate assert/assume in kernel
 } analyze_ctx_t;
@@ -767,6 +769,76 @@ static void scan_mutating_sysf_cb(vlog_node_t v, void *arg)
    }
 }
 
+static bool init_expr_const(vlog_node_t v)
+{
+   switch (vlog_kind(v)) {
+   case V_NUMBER:
+      return true;
+   case V_REF:
+      if (!vlog_has_ref(v))
+         return false;
+      switch (vlog_kind(vlog_ref(v))) {
+      case V_PARAM_DECL:
+      case V_LOCALPARAM:
+         return true;
+      default:
+         return false;
+      }
+   case V_UNARY:
+      return init_expr_const(vlog_value(v));
+   case V_BINARY:
+      return init_expr_const(vlog_left(v)) && init_expr_const(vlog_right(v));
+   default:
+      return false;
+   }
+}
+
+// An initial block that only sets whole vector variables without an
+// initial value of their own to constants, with blocking assignments:
+// svsim runs it as a cone at time zero (island_proc_t init), as the kernel
+// would run the block then
+static bool init_block_ok(const analyze_ctx_t *ctx, vlog_node_t s)
+{
+   if (vlog_stmts(s) != 1)
+      return false;
+
+   vlog_node_t b = vlog_stmt(s, 0);
+   const bool block = vlog_kind(b) == V_SEQ_BLOCK;
+   if (block && (vlog_decls(b) > 0 || (vlog_flags(b) & VLOG_F_NAMED_DISABLE)))
+      return false;
+
+   const int n = block ? vlog_stmts(b) : 1;
+   if (n == 0)
+      return false;
+
+   for (int i = 0; i < n; i++) {
+      vlog_node_t a = block ? vlog_stmt(b, i) : b;
+      if (vlog_kind(a) != V_BASSIGN || vlog_has_delay(a)
+          || !init_expr_const(vlog_value(a)))
+         return false;
+
+      vlog_node_t t = vlog_target(a);
+      if (vlog_kind(t) != V_REF || !vlog_has_ref(t))
+         return false;
+
+      vlog_node_t d = vlog_ref(t);
+      if (vlog_kind(d) != V_VAR_DECL || vlog_has_value(d))
+         return false;
+
+      const int idx = find_sig_idx(ctx, d);
+      if (idx < 0 || !ctx->sigs[idx].eligible || ctx->sigs[idx].nelems != 1)
+         return false;
+
+      for (int j = 0; j < i; j++) {
+         vlog_node_t t2 = vlog_target(vlog_stmt(b, j));
+         if (vlog_ref(t2) == d)
+            return false;
+      }
+   }
+
+   return true;
+}
+
 static void collect_stmt_writes_ext_rec(analyze_ctx_t *ctx, vlog_node_t stmt,
                                         hset_t *seen_tasks)
 {
@@ -908,6 +980,14 @@ static void prescan_stmt_drivers(analyze_ctx_t *ctx, vlog_node_t s,
       break;
 
    case V_INITIAL:
+      if (ctx->flat && init_block_ok(ctx, s)) {
+         // Its cone sets the variables at time zero (check_init_procs)
+         if (ctx->init_stmts == NULL)
+            ctx->init_stmts = hset_new(16);
+         hset_insert(ctx->init_stmts, s);
+         break;
+      }
+      // Fall-through
    case V_FINAL:
       {
          // Mark writes as external without inflating multi-driver counts
@@ -4362,6 +4442,45 @@ static bool report_stmt_is_uncond(vlog_node_t v)
    }
 }
 
+static void check_init_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
+                            vlog_node_t s)
+{
+   // An initial block of init_block_ok
+   check_ctx_t cc = {
+      .ctx               = ctx,
+      .proc              = pm,
+      .locals            = hset_new(4),
+      .read_set          = hset_new(4),
+      .write_set         = hset_new(16),
+      .allow_mod_bassign = true,
+   };
+
+   vlog_node_t b = vlog_stmt(s, 0);
+   const bool block = vlog_kind(b) == V_SEQ_BLOCK;
+   const int n = block ? vlog_stmts(b) : 1;
+   bool ok = true;
+   for (int i = 0; i < n && ok; i++) {
+      vlog_node_t a = block ? vlog_stmt(b, i) : b;
+      pm->node_count++;
+      ok = check_lvalue(&cc, vlog_target(a), false, false);
+      if (ok)
+         record_lvalue_write_ranges(&cc, vlog_target(a));
+   }
+
+   if (ok) {
+      pm->eligible = true;
+      pm->kind = IPROC_ASSIGN;
+      pm->init = true;
+   }
+   else
+      pm->eject_reason = IPROC_EJ_INITIAL;
+
+   hset_free(cc.locals);
+   hset_free(cc.read_set);
+   hset_free(cc.write_set);
+   ACLEAR(cc.active_funcs);
+}
+
 static void check_always_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
                               vlog_node_t s)
 {
@@ -4955,7 +5074,10 @@ static void check_all_procs(analyze_ctx_t *ctx)
          check_always_proc(ctx, pm, s);
          break;
       case V_INITIAL:
-         pm->eject_reason = IPROC_EJ_INITIAL;
+         if (ctx->init_stmts != NULL && hset_contains(ctx->init_stmts, s))
+            check_init_proc(ctx, pm, s);
+         else
+            pm->eject_reason = IPROC_EJ_INITIAL;
          break;
       case V_FINAL:
          pm->eject_reason = IPROC_EJ_FINAL;
@@ -5171,6 +5293,50 @@ static void dly_scan_cb(vlog_node_t v, void *arg)
    }
 }
 
+static void check_init_procs(analyze_ctx_t *ctx)
+{
+   // A variable an initial block sets (island_proc_t init) is written by
+   // nothing else that could write it at time zero: only non-blocking
+   // assignments with a delay of flip-flop processes may write it too.
+   // Otherwise the block runs in the kernel and writes from outside.
+   for (uint32_t i = 0; i < ctx->nprocs; i++) {
+      proc_meta_t *p = &(ctx->procs[i]);
+      if (!p->eligible || !p->init)
+         continue;
+
+      bool conflict = false;
+      for (unsigned j = 0; j < p->writes.count && !conflict; j++) {
+         const uint32_t si = p->writes.items[j];
+         conflict = ctx->sigs[si].ext_written;
+         for (uint32_t k = 0; k < ctx->nprocs && !conflict; k++) {
+            const proc_meta_t *q = &(ctx->procs[k]);
+            if (k == i || !q->eligible)
+               continue;
+            bool writes = false;
+            for (unsigned w = 0; w < q->writes.count && !writes; w++)
+               writes = q->writes.items[w] == si;
+            if (!writes)
+               continue;
+            bool dly = false;
+            for (unsigned w = 0; w < q->dly_writes.count && !dly; w++)
+               dly = q->dly_writes.items[w] == si;
+            conflict = !dly || q->kind != IPROC_FF;
+         }
+      }
+
+      if (conflict) {
+         p->eligible = false;
+         p->init = false;
+         p->eject_reason = IPROC_EJ_INITIAL;
+         ACLEAR(p->reads);
+         ACLEAR(p->writes);
+         ACLEAR(p->write_ranges);
+         ACLEAR(p->dly_writes);
+         collect_stmt_writes_ext(ctx, p->stmt);
+      }
+   }
+}
+
 static void check_delayed_nbas(analyze_ctx_t *ctx)
 {
    // The signals that non-blocking assignments with an intra-assignment
@@ -5188,8 +5354,8 @@ static void check_delayed_nbas(analyze_ctx_t *ctx)
          conflict = ctx->sigs[si].ext_written;
          for (uint32_t k = 0; k < ctx->nprocs && !conflict; k++) {
             const proc_meta_t *q = &(ctx->procs[k]);
-            if (k == i || !q->eligible)
-               continue;
+            if (k == i || !q->eligible || q->init)
+               continue;   // An initial block writes at time zero only
             for (unsigned w = 0; w < q->writes.count && !conflict; w++)
                conflict = q->writes.items[w] == si;
          }
@@ -6713,6 +6879,7 @@ static vlog_island_t *build_island(analyze_ctx_t *ctx, uint32_t island_id)
       ip->report_dead = pm->report_dead;
       ip->report_comb = pm->report_comb;
       ip->delayed = pm->delayed;
+      ip->init = pm->init;
       ip->topo_order = -1;
       ip->topo_level = -1;
       ip->scc_id = -1;
@@ -8398,8 +8565,10 @@ static vlog_island_plan_t *island_analyze(vlog_node_t body, bool is_mixed,
    prescan_external_and_drivers(&ctx);
    prescan_forces(&ctx);
    check_all_procs(&ctx);
-   if (flat)
+   if (flat) {
+      check_init_procs(&ctx);
       check_delayed_nbas(&ctx);
+   }
    resolve_multi_drivers(&ctx);
 
    const uint32_t nislands = partition_islands(&ctx);
@@ -8473,6 +8642,8 @@ static vlog_island_plan_t *island_analyze(vlog_node_t body, bool is_mixed,
    ACLEAR(ctx.gen_ext_stmts);
    if (ctx.expanded_gens != NULL)
       hset_free(ctx.expanded_gens);
+   if (ctx.init_stmts != NULL)
+      hset_free(ctx.init_stmts);
    free(ctx.procs);
    free(ctx.sigs);
    hash_free(ctx.decl_map);

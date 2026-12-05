@@ -250,6 +250,12 @@ typedef struct {
    // signals have no next values and no other writer
    uint32_t          *dly_writes;
    uint32_t           ndly_writes;
+   // Only from vlog_island_analyze_flat, of IPROC_ASSIGN: stmt is an
+   // initial block that only sets whole variables to constants
+   // (init_block_ok); its cone runs once, at time zero.  Nothing else
+   // writes those variables except non-blocking assignments with a delay
+   // (dly_writes), which cannot update them at time zero.
+   bool               init;
    // Only from vlog_island_analyze_flat, of the continuous assignments of
    // a combinational cycle: the cycle is one of whole processes only, as
    // no bit of a signal it writes depends on itself (a carry chain written

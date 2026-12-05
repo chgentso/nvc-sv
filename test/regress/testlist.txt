@@ -3833,3 +3833,4 @@ vlog_assoc_pattern2 verilog
 vlog_crv_assoc_nested verilog
 vlog_crv_struct_arrmem verilog
 svsim_dnba1     shell
+svsim_init1     shell
