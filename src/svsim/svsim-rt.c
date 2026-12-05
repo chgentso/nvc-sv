@@ -268,7 +268,7 @@ typedef struct {
 typedef struct {
    uint32_t serial;     // Delta serial of the last sample
    uint8_t  in_commit;
-   uint8_t  armed;      // Inputs changed since the last sample
+   uint8_t  pad;
    uint8_t  pinned;     // Never skipped
    uint8_t  is_report;  // Clocked R-cone (SVSIM_CF_REPORT with report_proc_id)
    uint32_t group[2];   // Edge groups (clock, async) or SVSIM_NONE
@@ -527,6 +527,9 @@ struct _rt_svsim_mgr {
    uint8_t        *net_dead;     // [nnets] or NULL: written by dead cones
    uint32_t        n_dead;
    svsim_ffstate_t *ff;          // Indexed by cone id - ncomb
+   uint8_t        *ff_armed;     // [nff]: inputs changed since the last
+                                 // sample (svsim_arm); kept out of ff so
+                                 // that a mark tests a small array
    uint32_t        nff;
    uint32_t       *ffw_lo;       // [nnets + 1]: FF writers of each net in
    uint32_t       *ffw;          // ffw[ffw_lo[g]..ffw_lo[g + 1])
@@ -1053,10 +1056,10 @@ static inline bool svsim_is_negedge(uint8_t old_v, uint8_t new_v)
 
 static inline void svsim_arm(rt_svsim_mgr_t *mgr, uint32_t k)
 {
-   svsim_ffstate_t *fs = &(mgr->ff[k]);
-   if (fs->armed)
+   if (mgr->ff_armed[k])
       return;
-   fs->armed = 1;
+   mgr->ff_armed[k] = 1;
+   const svsim_ffstate_t *fs = &(mgr->ff[k]);
    mgr->groups[fs->group[0]].narmed++;
    if (fs->group[1] != SVSIM_NONE)
       mgr->groups[fs->group[1]].narmed++;
@@ -1064,10 +1067,10 @@ static inline void svsim_arm(rt_svsim_mgr_t *mgr, uint32_t k)
 
 static inline void svsim_disarm(rt_svsim_mgr_t *mgr, uint32_t k)
 {
-   svsim_ffstate_t *fs = &(mgr->ff[k]);
-   if (!fs->armed || fs->pinned)
+   const svsim_ffstate_t *fs = &(mgr->ff[k]);
+   if (!mgr->ff_armed[k] || fs->pinned)
       return;
-   fs->armed = 0;
+   mgr->ff_armed[k] = 0;
    mgr->groups[fs->group[0]].narmed--;
    if (fs->group[1] != SVSIM_NONE)
       mgr->groups[fs->group[1]].narmed--;
@@ -1077,7 +1080,7 @@ static void svsim_arm_all(rt_svsim_mgr_t *mgr)
 {
    for (uint32_t k = 0; k < mgr->nff; k++) {
       if (mgr->cone_dead != NULL && mgr->cone_dead[mgr->ncomb + k])
-         mgr->ff[k].armed = 1;   // Never samples, never counted
+         mgr->ff_armed[k] = 1;   // Never samples, never counted
       else
          svsim_arm(mgr, k);
    }
@@ -3140,7 +3143,7 @@ static bool svsim_sample_ffs(rt_svsim_mgr_t *mgr)
          if (unlikely(fs->is_report)) {
             if (!own && !verify)
                continue;   // Kernel process runs on its own sensitivity
-            if (!fs->armed) {
+            if (!mgr->ff_armed[k]) {
                mgr->n_ff_skips++;
                if (unlikely(verify)) {
                   fs->serial = mgr->serial;
@@ -3170,7 +3173,7 @@ static bool svsim_sample_ffs(rt_svsim_mgr_t *mgr)
                                             mgr->report_proc_id[k], hit);
             continue;
          }
-         else if (!fs->armed) {
+         else if (!mgr->ff_armed[k]) {
             mgr->n_ff_skips++;
             continue;
          }
@@ -4964,6 +4967,7 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
       free(mgr->fwd_qhi);
       free(mgr->disp);
       free(mgr->ff);
+      free(mgr->ff_armed);
       free(mgr->groups);
       free(mgr->ffmem);
       free(mgr->net_groups);
@@ -7200,6 +7204,7 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
    mgr->cone_local = xcalloc_array(MAX(ncones, 1), sizeof(uint32_t));
    mgr->cone_cyc  = xcalloc_array(MAX(ncones, 1), sizeof(uint8_t));
    mgr->ff        = xcalloc_array(MAX(nff, 1), sizeof(svsim_ffstate_t));
+   mgr->ff_armed  = xcalloc_array(MAX(nff, 1), sizeof(uint8_t));
 
    uint32_t shadow_off = 0;
    for (unsigned i = 0; i < mgr->insts.count; i++) {
@@ -8614,6 +8619,7 @@ static void svsim_pack_meta_slab(rt_svsim_mgr_t *mgr)
       ? (size_t)MAX(mgr->nslink_up, 1u) * sizeof(svsim_slink_t) : 0;
    const size_t sz_disp  = (size_t)MAX(ncones, 1u) * sizeof(svsim_disp_t);
    const size_t sz_ff    = (size_t)MAX(nff, 1u) * sizeof(svsim_ffstate_t);
+   const size_t sz_ffarm = (size_t)MAX(nff, 1u) * sizeof(uint8_t);
    const size_t sz_mtab  = (size_t)MAX(mgr->nmtab, 1u) * sizeof(svsim_mtab_t);
    const size_t sz_fan   = (size_t)MAX(mgr->nfan, 1u) * sizeof(uint32_t);
    const size_t sz_fanw  = mgr->fanw != NULL
@@ -8651,6 +8657,7 @@ static void svsim_pack_meta_slab(rt_svsim_mgr_t *mgr)
    ADD_SLICE(sz_su);
    ADD_SLICE(sz_disp);
    ADD_SLICE(sz_ff);
+   ADD_SLICE(sz_ffarm);
    ADD_SLICE(sz_mtab);
    ADD_SLICE(sz_fan);
    ADD_SLICE(sz_fanw);
@@ -8698,6 +8705,7 @@ static void svsim_pack_meta_slab(rt_svsim_mgr_t *mgr)
    MOVE_SLICE(mgr->slink_up, sz_su);
    MOVE_SLICE(mgr->disp, sz_disp);
    MOVE_SLICE(mgr->ff, sz_ff);
+   MOVE_SLICE(mgr->ff_armed, sz_ffarm);
    MOVE_SLICE(mgr->mtab, sz_mtab);
    MOVE_SLICE(mgr->fan, sz_fan);
    MOVE_SLICE(mgr->fanw, sz_fanw);
