@@ -102,6 +102,8 @@ typedef enum {
    OPT_SV_ENGINE,
    OPT_LOWER_THREADS,
    OPT_TWO_STATE_TIME0,
+   OPT_NO_SPECIFY,
+   OPT_NO_TIMING_CHECKS,
 
    OPT_LAST_NAME
 } opt_name_t;

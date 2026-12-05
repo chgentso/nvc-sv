@@ -191,6 +191,11 @@ details of each option.  Known limits are in [TODO.md](TODO.md).
   `--symbols` adds declarations and references, `--fsm` extracts
   enumeration state machines, and `--recover` enables error recovery for
   partial results.  All are meant for editors and language servers.
+- Gate-level and post-synthesis netlists: `specify` timing checks are
+  evaluated by default (IEEE 1800 31).  `--no-timing-checks` skips the
+  checks and their notifier updates; `--no-specify` ignores the whole
+  block (path delays are not applied yet, so both currently remove the
+  same checks).  Both are elaboration options (also accepted globally).
 
 ## Debugging and waveforms
 

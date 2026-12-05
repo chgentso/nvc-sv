@@ -348,6 +348,8 @@ enum {
    OPT_CLI_TWO_STATE,
    OPT_CLI_TWO_STATE_TIME0,
    OPT_CLI_NO_TWO_STATE_TIME0,
+   OPT_CLI_NO_SPECIFY,
+   OPT_CLI_NO_TIMING_CHECKS,
    OPT_CLI_THREADS,
    OPT_CLI_REPORT_ORDER,
    OPT_CLI_SV_ENGINE,
@@ -1124,6 +1126,8 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       { "no-2state-time0", no_argument,       0, OPT_CLI_NO_TWO_STATE_TIME0 },
       { "island-spec",     no_argument,       0, OPT_CLI_ISLAND_SPEC },
       { "no-island-spec",  no_argument,       0, OPT_CLI_NO_ISLAND_SPEC },
+      { "no-specify",      no_argument,       0, OPT_CLI_NO_SPECIFY },
+      { "no-timing-checks", no_argument,      0, OPT_CLI_NO_TIMING_CHECKS },
       { 0, 0, 0, 0 }
    };
 
@@ -1226,6 +1230,12 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
          break;
       case OPT_CLI_NO_ISLAND_SPEC:
          opt_set_int(OPT_ISLAND_SPEC, 0);
+         break;
+      case OPT_CLI_NO_SPECIFY:
+         opt_set_int(OPT_NO_SPECIFY, 1);
+         break;
+      case OPT_CLI_NO_TIMING_CHECKS:
+         opt_set_int(OPT_NO_TIMING_CHECKS, 1);
          break;
       case OPT_CLI_DUMP_ISLANDS:
          opt_set_int(OPT_DUMP_ISLANDS, 1);
@@ -3401,6 +3411,13 @@ static void usage(void)
              "@(...) block that waits only on level events once at time "
              "zero, as the change from x does in four-state (override with "
              "NVC_2STATE_TIME0=0)" },
+           { "--no-specify",
+             "Ignore Verilog specify blocks: module path delays, specparams "
+             "used for timing and all timing checks (default: honoured)" },
+           { "--no-timing-checks",
+             "Keep the module path delays of specify blocks but skip the "
+             "timing checks ($setup, $hold, $recovery, $removal, ...) and "
+             "their notifier updates (default: checked)" },
            { "--island-spec, --no-island-spec",
              "Enable/disable speculative two-state variants of RTL islands "
              "(default on; override with NVC_ISLAND_SPEC=0)" },
@@ -3744,6 +3761,8 @@ int main(int argc, char **argv)
       { "2state",        optional_argument, 0, OPT_CLI_TWO_STATE },
       { "2state-time0",  no_argument,       0, OPT_CLI_TWO_STATE_TIME0 },
       { "no-2state-time0", no_argument,     0, OPT_CLI_NO_TWO_STATE_TIME0 },
+      { "no-specify",    no_argument,       0, OPT_CLI_NO_SPECIFY },
+      { "no-timing-checks", no_argument,    0, OPT_CLI_NO_TIMING_CHECKS },
       { "threads",       required_argument, 0, OPT_CLI_THREADS },
       { 0, 0, 0, 0 }
    };
@@ -3851,6 +3870,12 @@ int main(int argc, char **argv)
          break;
       case OPT_CLI_NO_TWO_STATE_TIME0:
          set_two_state_time0(false);
+         break;
+      case OPT_CLI_NO_SPECIFY:
+         opt_set_int(OPT_NO_SPECIFY, 1);
+         break;
+      case OPT_CLI_NO_TIMING_CHECKS:
+         opt_set_int(OPT_NO_TIMING_CHECKS, 1);
          break;
       case OPT_CLI_DUMP_ISLANDS:
          opt_set_int(OPT_DUMP_ISLANDS, 1);

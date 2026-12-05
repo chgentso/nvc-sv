@@ -18,6 +18,7 @@
 #include "util.h"
 #include "common.h"
 #include "diag.h"
+#include "option.h"
 #include "hash.h"
 #include "tree.h"
 #include "type.h"
@@ -584,6 +585,8 @@ void vlog_trans(vlog_node_t mod, tree_t out)
          }
          break;
       case V_SPECIFY:
+         if (opt_get_int(OPT_NO_SPECIFY) || opt_get_int(OPT_NO_TIMING_CHECKS))
+            break;   // Only the timing checks are elaborated
          {
             int n_stmts = vlog_stmts(s);
             for (int i = 0; i < n_stmts; i++) {

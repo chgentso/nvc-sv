@@ -6722,6 +6722,8 @@ static void elab_verilog_processes(vlog_node_t v, const elab_ctx_t *ctx)
          }
          break;
       case V_SPECIFY:
+         if (opt_get_int(OPT_NO_SPECIFY) || opt_get_int(OPT_NO_TIMING_CHECKS))
+            break;   // Only the timing checks are elaborated
          {
             int n_stmts = vlog_stmts(s);
             for (int i = 0; i < n_stmts; i++) {

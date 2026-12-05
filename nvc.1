@@ -888,6 +888,29 @@ Enabled by default; override with
 .Ev NVC_ISLAND_SPEC=0 .
 .Fl \-no-island-spec
 is also accepted as a run option.
+.\" --no-specify
+.It Fl \-no-specify
+Ignore SystemVerilog and Verilog
+.Cm specify
+blocks during elaboration: module path delays, the effect of
+.Cm specparam
+on timing, and all timing checks.
+By default the blocks are honoured as IEEE 1800 requires.
+Use it for gate-level or post-synthesis netlists whose cell library carries
+timing information that a functional simulation does not need.
+Also accepted as a global option.
+.\" --no-timing-checks
+.It Fl \-no-timing-checks
+Skip the timing checks of
+.Cm specify
+blocks
+.Pf ( Cm $setup , Cm $hold , Cm $recovery , Cm $removal ,
+and the other system timing checks) and the notifier updates they make, but
+keep the module path delays.
+By default every check is evaluated and a violation is reported.
+The cell library of a functional netlist usually needs this option, because
+register inputs change at the clock edge in a zero-delay simulation.
+Also accepted as a global option.
 .\" --rtl-islands
 .It Fl \-rtl-islands Ns Op = Ns Bo Cm off Ns | Ns Cm module Ns | Ns Cm hier Bc
 Control compiled RTL island partitioning (default

@@ -3795,6 +3795,7 @@ vlog_nl_counter verilog,gold,top2=nl_gsr
 vlog_nl_lfsr    verilog,gold,top2=nl_gsr
 vlog_nl_adder   verilog,gold,top2=nl_gsr
 vlog_nl_ram     verilog,gold,top2=nl_gsr
+vlog_nl_tcheck  shell
 vlog_constvar1  verilog,gold
 vlog_constvar2  shell
 vpi_portbit1    shell
