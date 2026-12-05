@@ -80,6 +80,7 @@ typedef struct {
 
 // Design-level decision for the current lowering run
 svsim_fallback_t vlog_svsim_design_fallback(bool cover_counts);
+bool vlog_svsim_link_enabled(void);
 void vlog_svsim_set_run_fallback(bool fallback);
 const char *vlog_svsim_fallback_str(svsim_fallback_t why);
 bool vlog_svsim_body_selected(vlog_node_t body);

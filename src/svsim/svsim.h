@@ -482,6 +482,19 @@ void x_svsim_glitch(svsim_inst_ctx_t *ctx, uint32_t local);
 void x_svsim_delay(svsim_inst_ctx_t *ctx, uint32_t local, uint8_t bits,
                    int64_t after);
 
+// Called by the init code of an instance whose port is connected to a
+// concatenation of nets or constant selects of nets: the port is a
+// continuous assignment of the parts (SVSIM_LINK_IN, an input port) or to
+// them (SVSIM_LINK_OUT).  Returns the context of a link instance with
+// net 0 for the port, of WIDTH bits, and nets 1..n for the parts, the
+// most significant first; STARTS has bit i set where a part starts in the
+// port (bit 0 is the least significant).  The init code binds the nets to
+// their kernel signals (x_svsim_bind) and creates no kernel process.
+#define SVSIM_LINK_IN  1
+#define SVSIM_LINK_OUT 2
+
+void *x_svsim_link(uint32_t dir, uint32_t width, uint64_t starts);
+
 // Generated chunk functions: "<unit>.$svsim_chunk<N>", MIR parameters
 // (instance context, a_base, svsim_inst_ctx_t pointer, local, mode),
 // integer result.  One switch over the local cone index; several cones

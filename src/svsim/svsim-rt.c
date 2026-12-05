@@ -336,6 +336,8 @@ typedef struct {
    uint32_t           block_off;   // First word of the instance block
    uint32_t           next_off;    // First word in FFW plane A'
    bool               own_ctx;     // Allocated by x_svsim_inst_new
+   bool               link;        // Port link (x_svsim_link): no scope,
+                                   // its nets are not names of a body
    bool               claimed;     // Report/C-cone procs claimed for this instance
    bool               need_marks;  // Stores of its SVSIM_NET_UNMARKED nets
                                    // mark (svsim_need_marks)
@@ -463,6 +465,9 @@ typedef A(rt_svsim_module_t *) module_list_t;
 typedef A(svsim_inst_t) inst_list_t;
 typedef A(uint32_t) u32_list_t;
 
+static int32_t svsim_link_chunk(void *aux, svsim_inst_ctx_t *ctx,
+                                uint32_t local, uint32_t mode);
+
 struct _rt_svsim_mgr {
    rt_model_t               *model;
    const svsim_kernel_ops_t *ops;
@@ -471,6 +476,7 @@ struct _rt_svsim_mgr {
    module_list_t   modules;
    inst_list_t     insts;
    hash_t         *mod_map;      // Descriptor blob -> module
+   ihash_t        *link_mods;    // Layout of a port link -> svsim_link_t
    bool            finished;
    bool            error;
    bool            in_reset;
@@ -5220,6 +5226,11 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
       if (mgr->n_dly_sched > 0)
          fprintf(stderr, " delayed=%"PRIu64"/%"PRIu64, mgr->n_dly_commit,
                  mgr->n_dly_sched);
+      unsigned nlinks = 0;
+      for (unsigned i = 0; i < mgr->insts.count; i++)
+         nlinks += mgr->insts.items[i].link;
+      if (nlinks > 0)
+         fprintf(stderr, " links=%u", nlinks);
       if (mgr->nccones > 0)
          fprintf(stderr, " ccones=%u cc_evals=%"PRIu64" cc_skips=%"PRIu64
                  " cc_parked=%"PRIu64" cc_ticks=%"PRIu64" cc_wakes=%"PRIu64
@@ -5255,10 +5266,17 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
 
    for (unsigned i = 0; i < mgr->modules.count; i++) {
       rt_svsim_module_t *mod = mgr->modules.items[i];
+      bool link = false;
       for (uint32_t c = 0; c < MAX(mod->desc.hdr->nchunks, 1); c++) {
          if (mod->chunk_fn[c] == svsim_jit_chunk)
             free(mod->chunk_aux[c]);
+         else if (mod->chunk_fn[c] == svsim_link_chunk) {
+            free(mod->chunk_aux[c]);
+            link = true;
+         }
       }
+      if (link)
+         free((void *)mod->blob);   // Made by x_svsim_link
       free(mod->chunk_fn);
       free(mod->chunk_aux);
       free(mod->ccone_eval_fn);
@@ -5323,6 +5341,8 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
    }
 
    hash_free(mgr->mod_map);
+   if (mgr->link_mods != NULL)
+      ihash_free(mgr->link_mods);
    if (mgr->sig_map != NULL)
       hash_free(mgr->sig_map);
    svsim_free_arena(mgr->arena, mgr->arena_mmap_bytes);
@@ -5576,6 +5596,161 @@ svsim_inst_ctx_t *rt_svsim_add_own_instance(rt_svsim_mgr_t *mgr,
    rt_svsim_add_instance(mgr, mod, ctx, sigs, sig_offsets, slots);
    mgr->insts.items[mgr->insts.count - 1].own_ctx = true;
    ctx->net_base = mgr->insts.count - 1;
+   return ctx;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Port links
+//
+// A port connected to a concatenation of nets or of constant selects of
+// them (the carry outputs of a netlist cell connected bit by bit) is a
+// continuous assignment between the port and the parts.  Instead of a
+// kernel process per connection, the init code of the instance registers
+// a link (x_svsim_link): an instance of a descriptor made here with a net
+// for the port (net 0) and one for each part of the concatenation (nets
+// 1..n, the most significant part first) and one continuous assignment
+// cone, evaluated by svsim_link_chunk.  The nets are port nets bound to
+// the kernel signals of the port and of the parts, so they are the global
+// nets of whatever else svsim runs on those signals.
+
+typedef struct {
+   uint32_t dir;        // SVSIM_LINK_IN: parts to port, else port to parts
+   uint32_t width;      // Bits of the port
+   uint32_t nparts;
+   uint32_t lsb[64];    // Least significant bit of each part in the port
+   uint32_t pw[64];     // Width of each part
+} svsim_link_t;
+
+static inline uint64_t svsim_link_mask(uint32_t w)
+{
+   return w >= 64 ? ~UINT64_C(0) : (UINT64_C(1) << w) - 1;
+}
+
+static int32_t svsim_link_chunk(void *aux, svsim_inst_ctx_t *ctx,
+                                uint32_t local, uint32_t mode)
+{
+   // The context of the link instance is followed by the distance from
+   // a_base to the A word of each port slot (svsim.h, SVSIM_CTX_SLOT_OFF)
+   const svsim_link_t *l = aux;
+   const intptr_t pd = ctx->plane_delta;
+   const intptr_t *slot = (const intptr_t *)((char *)ctx + SVSIM_CTX_SLOT_OFF);
+#define LINK_A(k) ((uint64_t *)((char *)ctx->a_base + slot[(k)]))
+   uint64_t *pa = LINK_A(0);
+   uint64_t *pb = (uint64_t *)((char *)pa + pd);
+   const uint64_t pmask = svsim_link_mask(l->width);
+
+   if (l->dir == SVSIM_LINK_IN) {
+      uint64_t a = 0, b = 0;
+      for (uint32_t k = 0; k < l->nparts; k++) {
+         const uint64_t *ea = LINK_A(k + 1);
+         const uint64_t *eb = (const uint64_t *)((const char *)ea + pd);
+         const uint64_t m = svsim_link_mask(l->pw[k]);
+         a |= (*ea & m) << l->lsb[k];
+         b |= (*eb & m) << l->lsb[k];
+      }
+      if (((*pa ^ a) | (*pb ^ b)) & pmask) {
+         *pa = (*pa & ~pmask) | a;
+         *pb = (*pb & ~pmask) | b;
+         x_svsim_mark(ctx, 0);
+      }
+   }
+   else {
+      for (uint32_t k = 0; k < l->nparts; k++) {
+         uint64_t *ea = LINK_A(k + 1);
+         uint64_t *eb = (uint64_t *)((char *)ea + pd);
+         const uint64_t m = svsim_link_mask(l->pw[k]);
+         const uint64_t a = (*pa >> l->lsb[k]) & m;
+         const uint64_t b = (*pb >> l->lsb[k]) & m;
+         if (((*ea ^ a) | (*eb ^ b)) & m) {
+            *ea = (*ea & ~m) | a;
+            *eb = (*eb & ~m) | b;
+            x_svsim_mark(ctx, k + 1);
+         }
+      }
+   }
+
+#undef LINK_A
+   return SVSIM_OK;
+}
+
+void *x_svsim_link(uint32_t dir, uint32_t width, uint64_t starts)
+{
+   // STARTS has bit i set where a part starts (its least significant bit)
+   // in a port of WIDTH bits; bit 0 is always set
+   rt_svsim_mgr_t *mgr = svsim_model_mgr();
+   if (width == 0 || width > 64 || !(starts & 1)
+       || (width < 64 && (starts >> width) != 0))
+      fatal_trace("invalid svsim port link layout");
+
+   if (mgr->link_mods == NULL)
+      mgr->link_mods = ihash_new(16);
+
+   const uint64_t key = (starts * UINT64_C(0x9e3779b97f4a7c15))
+      ^ ((uint64_t)width << 1) ^ (dir == SVSIM_LINK_IN);
+   rt_svsim_module_t *mod = NULL;
+   for (uint64_t k = key;; k++) {
+      // Open addressing on collisions of the layout key
+      rt_svsim_module_t *m = ihash_get(mgr->link_mods, k);
+      if (m == NULL) {
+         svsim_link_t *l = xcalloc(sizeof(svsim_link_t));
+         l->dir = dir;
+         l->width = width;
+         uint32_t pos[64], n = 0;
+         for (uint32_t i = 0; i < width; i++) {
+            if (starts & (UINT64_C(1) << i))
+               pos[n++] = i;
+         }
+         l->nparts = n;
+         for (uint32_t j = 0; j < n; j++) {
+            // Part 0 is the most significant
+            const uint32_t lsb = pos[n - 1 - j];
+            const uint32_t end = (n - 1 - j + 1 < n) ? pos[n - j] : width;
+            l->lsb[j] = lsb;
+            l->pw[j] = end - lsb;
+         }
+
+         svsim_desc_builder_t *b = svsim_desc_builder_new("$svsim_link");
+         const uint32_t pin = dir == SVSIM_LINK_IN
+            ? SVSIM_NET_OUTPUT : SVSIM_NET_INPUT;
+         const uint32_t ein = dir == SVSIM_LINK_IN
+            ? SVSIM_NET_INPUT : SVSIM_NET_OUTPUT;
+         svsim_desc_add_port_net(b, "port", width, 1, pin, SVSIM_NONE);
+         uint32_t parts[64];
+         for (uint32_t j = 0; j < n; j++) {
+            char name[16];
+            checked_sprintf(name, sizeof(name), "part%u", j);
+            parts[j] = svsim_desc_add_port_net(b, name, l->pw[j], 1, ein,
+                                               SVSIM_NONE);
+         }
+         const uint32_t port = 0;
+         if (dir == SVSIM_LINK_IN)
+            svsim_desc_add_cone(b, SVSIM_CONE_ASSIGN, SVSIM_CF_RESET_RUN, 0, 0,
+                                parts, n, &port, 1, SVSIM_NONE, SVSIM_NONE);
+         else
+            svsim_desc_add_cone(b, SVSIM_CONE_ASSIGN, SVSIM_CF_RESET_RUN, 0, 0,
+                                &port, 1, parts, n, SVSIM_NONE, SVSIM_NONE);
+         size_t size;
+         void *blob = svsim_desc_finish(b, &size);
+         svsim_desc_builder_free(b);
+
+         m = rt_svsim_add_module(mgr, blob, size);
+         rt_svsim_module_set_chunk(m, 0, svsim_link_chunk, l);
+         ihash_put(mgr->link_mods, k, m);
+         mod = m;
+         break;
+      }
+      const svsim_link_t *l = m->chunk_aux[0];
+      uint64_t mstarts = 0;
+      for (uint32_t j = 0; j < l->nparts; j++)
+         mstarts |= UINT64_C(1) << l->lsb[j];
+      if (l->dir == dir && l->width == width && mstarts == starts) {
+         mod = m;
+         break;
+      }
+   }
+
+   svsim_inst_ctx_t *ctx = rt_svsim_add_own_instance(mgr, mod, NULL, NULL);
+   mgr->insts.items[mgr->insts.count - 1].link = true;
    return ctx;
 }
 
@@ -6368,7 +6543,9 @@ static void svsim_boundary_pub(rt_svsim_mgr_t *mgr)
    bool known = true;
    for (unsigned i = 0; i < ninst; i++) {
       rt_scope_t *s = mgr->insts.items[i].scope;
-      if (s == NULL)
+      if (mgr->insts.items[i].link)
+         continue;   // Not a body: x_svsim_link
+      else if (s == NULL)
          known = false;
       else if (!svsim_is_gen_scope(s))
          hash_put(scope_inst, s, (void *)(uintptr_t)(i + 1));
@@ -6401,6 +6578,8 @@ static void svsim_boundary_pub(rt_svsim_mgr_t *mgr)
    u32_list_t tmp = AINIT;
    for (unsigned i = 0; i < ninst; i++) {
       const svsim_inst_t *inst = &(mgr->insts.items[i]);
+      if (inst->link)
+         continue;   // Kept current only for the kernel (svsim_attach_kernel)
       for (uint32_t k = 0; k < inst->mod->desc.hdr->nnets; k++) {
          svsim_name_nets(mgr, inst, k, &tmp);
          for (unsigned t = 0; t < tmp.count; t++)
@@ -6415,6 +6594,8 @@ static void svsim_boundary_pub(rt_svsim_mgr_t *mgr)
    memcpy(fill, lo, nnets * sizeof(uint32_t));
    for (unsigned i = 0; i < ninst; i++) {
       const svsim_inst_t *inst = &(mgr->insts.items[i]);
+      if (inst->link)
+         continue;
       for (uint32_t k = 0; k < inst->mod->desc.hdr->nnets; k++) {
          svsim_name_nets(mgr, inst, k, &tmp);
          for (unsigned t = 0; t < tmp.count; t++)

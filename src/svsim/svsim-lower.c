@@ -79,6 +79,8 @@ typedef struct {
    bool                report_ref; // Referenced by an owned R-cone (needs sig)
    bool                live_report_ref; // Read by a live R-cone (visible to $display)
    bool                hidden;     // No kernel signal (decide_hidden)
+   bool                link_ref;   // Part of a concatenation connected to
+                                   // a child port (a port link)
    u32_list_t          readers;    // Cones (all kinds)
    u32_list_t          writers;
 } snet_t;
@@ -178,6 +180,7 @@ struct _svsim_model {
    uint32_t            n_chunks;
    uint32_t            n_conn_alias;
    uint32_t            n_conn_expr;
+   uint32_t            n_conn_link;
    uint32_t            n_false_edges;
    uint32_t            n_cycle_cones;
    uint32_t            shadow_words;
@@ -279,6 +282,29 @@ svsim_fallback_t vlog_svsim_design_fallback(bool cover_counts)
       return SVSIM_FB_RUN_OPTION;
    else
       return SVSIM_FB_NONE;
+}
+
+// Whether the init code of an instance may connect a port to a
+// concatenation with a port link of svsim (x_svsim_link) instead of a
+// kernel process: svsim runs for the design (as the bodies lowered so far
+// found, with the coverage they were lowered with)
+bool vlog_svsim_link_enabled(void)
+{
+   const int engine = opt_get_int(OPT_SV_ENGINE);
+   if (engine == SV_ENGINE_ISLANDS)
+      return false;
+   else if (engine == SV_ENGINE_AUTO && !svsim_auto_any())
+      return false;
+   else if (opt_get_int(OPT_RTL_ISLANDS) != RTL_ISLANDS_HIER)
+      return false;
+   else if (opt_get_int(OPT_DEBUG_STMTS))
+      return false;
+   else if (relaxed_load(&svsim_last_cover))
+      return false;
+   else if (opt_get_int(OPT_SIM_THREADS) > 1)
+      return false;
+   else
+      return !svsim_run_fallback;
 }
 
 // Whether svsim may run BODY: always with --sv-engine=fast, and with
@@ -1276,12 +1302,43 @@ static void kernel_ref_cb(vlog_node_t v, void *arg)
    }
 }
 
+static void obs_add(ref_scan_t *rs, vlog_node_t root, bool is_slice,
+                    uint32_t cnt)
+{
+   svsim_model_t *m = rs->model;
+   vlog_node_t decl = vlog_ref(root);
+   const int n = net_of_decl(rs->decl_net, decl);
+   if (n >= 0) {
+      if (cnt == 0)
+         m->nets[n].link_ref = true;
+      return;
+   }
+   const bool is_port = vlog_kind(decl) == V_PORT_DECL;
+   if (is_port && vlog_has_ref(decl))
+      decl = vlog_ref(decl);
+   if ((vlog_kind(decl) != V_NET_DECL && vlog_kind(decl) != V_VAR_DECL)
+       || !hset_contains(rs->body_decls, decl))
+      return;
+   if (is_slice && !is_scalar_decl(decl))
+      return;
+   sobs_t *o = obs_of_decl(m, decl);
+   if (o == NULL) {
+      if (m->obs_map == NULL)
+         m->obs_map = hash_new(16);
+      sobs_t new = { .decl = decl, .desc = SVSIM_NONE };
+      APUSH(m->obs, new);
+      hash_put(m->obs_map, decl, (void *)(uintptr_t)m->obs.count);
+      o = &(m->obs.items[m->obs.count - 1]);
+   }
+   o->nchild += cnt;
+   o->is_port |= is_port;
+}
+
 static void obs_scan_cb(vlog_node_t v, void *arg)
 {
    // Nets outside the island signals that are whole actuals or static
    // scalar slices of child ports become observer nets
    ref_scan_t *rs = arg;
-   svsim_model_t *m = rs->model;
    if (vlog_kind(v) != V_MOD_INST)
       return;
 
@@ -1294,33 +1351,47 @@ static void obs_scan_cb(vlog_node_t v, void *arg)
       vlog_node_t conn = vlog_param(v, j);
       if (vlog_kind(conn) != V_PORT_CONN || !vlog_has_value(conn))
          continue;
+      vlog_node_t value = vlog_value(conn);
+      if (vlog_kind(value) == V_CONCAT && !vlog_has_value(value)) {
+         // The parts of a concatenation the child may connect with a port
+         // link (vlog_lower_port_link): observed, not child ports
+         const int nparts = vlog_params(value);
+         for (int k = 0; k < nparts; k++) {
+            bool part_slice = false;
+            vlog_node_t root =
+               port_conn_scalar_root(vlog_param(value, k), &part_slice);
+            if (root != NULL)
+               obs_add(rs, root, part_slice, 0);
+         }
+         continue;
+      }
       bool is_slice = false;
-      vlog_node_t root = port_conn_scalar_root(vlog_value(conn), &is_slice);
+      vlog_node_t root = port_conn_scalar_root(value, &is_slice);
       if (root == NULL)
          continue;
+      obs_add(rs, root, is_slice, cnt);
+   }
+}
+
+// Whether every part of concatenation V is a net or a constant select of
+// a net the descriptor lists (a net of the cones or an observer)
+static bool concat_link_parts(svsim_model_t *m, ref_scan_t *rs, vlog_node_t v)
+{
+   const int nparts = vlog_params(v);
+   for (int k = 0; k < nparts; k++) {
+      bool is_slice = false;
+      vlog_node_t root = port_conn_scalar_root(vlog_param(v, k), &is_slice);
+      if (root == NULL)
+         return false;
       vlog_node_t decl = vlog_ref(root);
       if (net_of_decl(rs->decl_net, decl) >= 0)
          continue;
-      const bool is_port = vlog_kind(decl) == V_PORT_DECL;
-      if (is_port && vlog_has_ref(decl))
+      else if (vlog_kind(decl) == V_PORT_DECL && vlog_has_ref(decl))
          decl = vlog_ref(decl);
-      if ((vlog_kind(decl) != V_NET_DECL && vlog_kind(decl) != V_VAR_DECL)
-          || !hset_contains(rs->body_decls, decl))
-         continue;
-      if (is_slice && !is_scalar_decl(decl))
-         continue;
-      sobs_t *o = obs_of_decl(m, decl);
-      if (o == NULL) {
-         if (m->obs_map == NULL)
-            m->obs_map = hash_new(16);
-         sobs_t new = { .decl = decl, .desc = SVSIM_NONE };
-         APUSH(m->obs, new);
-         hash_put(m->obs_map, decl, (void *)(uintptr_t)m->obs.count);
-         o = &(m->obs.items[m->obs.count - 1]);
-      }
-      o->nchild += cnt;
-      o->is_port |= is_port;
+      if (obs_of_decl(m, decl) == NULL)
+         return false;
    }
+   return true;
 }
 
 static void scan_inst_list(svsim_model_t *m, ref_scan_t *rs, vlog_node_t s)
@@ -1357,6 +1428,14 @@ static void scan_inst_list(svsim_model_t *m, ref_scan_t *rs, vlog_node_t s)
             continue;
 
          vlog_node_t value = vlog_value(conn);
+         if (cnt > 0 && vlog_kind(value) == V_CONCAT && !vlog_has_value(value)
+             && concat_link_parts(m, rs, value)) {
+            // The child connects the parts with a port link, or else with
+            // a kernel process the runtime sees waiting on them
+            // (svsim_kernel_observed)
+            m->n_conn_link++;
+            continue;
+         }
          bool is_slice = false;
          vlog_node_t root = cnt > 0 ? port_conn_scalar_root(value, &is_slice)
             : NULL;
@@ -2725,7 +2804,8 @@ static void decide_unmarked(svsim_model_t *m)
    for (uint32_t n = 0; n < m->nnets; n++) {
       snet_t *net = &(m->nets[n]);
       if (net->sig != NULL && net->sig->nelems == 1 && !net->kernel_ref
-          && net->nchild == 0 && !(net->flags & seen) && nread[n] == 0
+          && net->nchild == 0 && !net->link_ref && !(net->flags & seen)
+          && nread[n] == 0
           && nwrite[n] == 1 && !ffw[n])
          net->flags |= SVSIM_NET_UNMARKED;
    }
@@ -2794,7 +2874,8 @@ static void decide_hidden(svsim_model_t *m, hset_t *hide)
           || !hset_contains(hide, s->decl) || hset_contains(obs, s->decl))
          continue;
       else if (!net->used || net->writers.count == 0 || net->kernel_ref
-               || net->report_ref || net->nchild > 0 || (net->flags & seen)
+               || net->report_ref || net->nchild > 0 || net->link_ref
+               || (net->flags & seen)
                || s->eject_reason != ISIG_EJ_NONE)
          continue;
 
@@ -3062,12 +3143,12 @@ static void print_summary(const svsim_model_t *m, const svsim_desc_t *d)
              d->hdr->nccone_helpers);
    printf(" merged=%u) nets=%u (pub=%u port=%u clock=%u mem=%u bitorder=%u) "
           "edges=%u levels=%u regions=%u max_region=%u chunks=%u "
-          "shadow=%u block=%u conn(alias=%u expr=%u)",
+          "shadow=%u block=%u conn(alias=%u expr=%u link=%u)",
           m->n_merged,
           d->hdr->nnets, npub, nport, nclock, nmem, nbit, d->hdr->nedges,
           m->n_levels, m->n_regions, m->max_region, d->hdr->nchunks,
           d->hdr->shadow_words, d->hdr->block_words, m->n_conn_alias,
-          m->n_conn_expr);
+          m->n_conn_expr, m->n_conn_link);
 
    bool first = true;
    for (int r = 1; r < IPROC_EJ_MAX; r++) {

@@ -48841,6 +48841,131 @@ static mir_value_t vlog_lower_port_fallback(vlog_gen_t *g, tree_t t,
    return nets;
 }
 
+// A port connected to a concatenation of nets, or of constant selects of
+// nets, is a continuous assignment of the parts to the port (input) or of
+// the port to the parts (output): with svsim it is a port link
+// (x_svsim_link) instead of a kernel process.  Only where the assignment
+// is the one driver of what it writes: an output drives nets with no other
+// driver, an input a net port that nothing in the instance drives; the
+// values are four-state and the port is at most 64 bits wide.
+static bool vlog_lower_port_link(vlog_gen_t *g, vlog_node_t body,
+                                 vlog_node_t v, vlog_node_t port,
+                                 tree_t wrap, mir_value_t resfn)
+{
+   const v_port_kind_t pkind = vlog_subkind(port);
+   if ((pkind != V_PORT_INPUT && pkind != V_PORT_OUTPUT)
+       || sv_elab_only || !vlog_svsim_link_enabled()
+       || !vlog_svsim_body_selected(body))
+      return false;
+
+   vlog_node_t value = vlog_value(v);
+   vlog_node_t d = vlog_ref(port);
+   if (vlog_has_value(value) || vlog_size(port) != 1
+       || vlog_uses_memory_member(value) || vlog_nettype_of(port) != NULL)
+      return false;   // Replication, unpacked or user net type
+
+   const type_info_t *ti = vlog_type_info(g, vlog_type(d));
+   if (mir_is_null(ti->signal) || ti->size == 0 || ti->size > 64
+       || mir_get_class(g->mu, ti->type) != MIR_TYPE_VEC4)
+      return false;
+
+   if (vlog_kind(d) != V_NET_DECL
+       || (sv_forced_decls != NULL && hset_contains(sv_forced_decls, d)))
+      return false;
+   else if (pkind == V_PORT_INPUT
+            && ((sv_driven_input_ports != NULL
+                 && hset_contains(sv_driven_input_ports, port))
+                || (sv_multi_driver_nets != NULL
+                    && hset_contains(sv_multi_driver_nets, d))
+                || (sv_assigned_nets != NULL
+                    && hset_contains(sv_assigned_nets, d))))
+      return false;   // Driven inside the instance too
+
+   const int nparts = vlog_params(value);
+   if (nparts < 1 || nparts > 64)
+      return false;
+
+   vlog_select_t *parts LOCAL = xmalloc_array(nparts, sizeof(vlog_select_t));
+   unsigned total = 0;
+   uint64_t starts = 0;
+   for (int i = nparts - 1; i >= 0; i--) {
+      vlog_node_t p = vlog_param(value, i);
+      vlog_node_t root = p;
+      while (vlog_kind(root) == V_BIT_SELECT || vlog_kind(root) == V_PART_SELECT)
+         root = vlog_value(root);
+      if (vlog_kind(root) != V_REF || !vlog_has_ref(root))
+         return false;
+
+      vlog_node_t rd = vlog_unwrap_port_decl(vlog_ref(root));
+      const vlog_kind_t rk = vlog_kind(rd);
+      if (rk != V_NET_DECL && rk != V_VAR_DECL)
+         return false;
+      else if (pkind == V_PORT_OUTPUT
+               && (rk != V_NET_DECL
+                   || (sv_multi_driver_nets != NULL
+                       && hset_contains(sv_multi_driver_nets, rd))
+                   || (sv_forced_decls != NULL
+                       && hset_contains(sv_forced_decls, rd))))
+         return false;
+
+      vlog_select_t sel = vlog_lower_select(g, p);
+      int64_t count;
+      if (!mir_is_signal(g->mu, sel.obj) || vlog_is_packed_signal(g->mu, sel.obj)
+          || !mir_get_const(g->mu, sel.count, &count) || count != sel.size
+          || sel.size == 0 || mir_get_class(g->mu, sel.type) != MIR_TYPE_VEC4)
+         return false;
+
+      if (total + sel.size > ti->size)
+         return false;
+      starts |= UINT64_C(1) << total;
+      total += sel.size;
+      parts[i] = sel;
+   }
+
+   if (total != ti->size)
+      return false;
+
+   // The port is a net of its own, as for any expression (no process)
+   vlog_lower_net_signal(g, d, wrap, resfn, 0);
+
+   int hops;
+   mir_value_t var = mir_search_object(g->mu, d, &hops);
+   assert(!mir_is_null(var) && hops == 0);
+   mir_value_t nets = mir_build_load(g->mu, var);
+   mir_put_object(g->mu, port, nets);
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_type_t t_ptr = mir_pointer_type(g->mu, mir_int_type(g->mu, 0, 255));
+   mir_type_t t_u64 = mir_int_type(g->mu, INT64_MIN, INT64_MAX);
+
+   mir_value_t l_args[] = {
+      mir_const(g->mu, t_offset,
+                pkind == V_PORT_INPUT ? SVSIM_LINK_IN : SVSIM_LINK_OUT),
+      mir_const(g->mu, t_offset, ti->size),
+      mir_const(g->mu, t_u64, (int64_t)starts),
+   };
+   mir_value_t link = mir_build_fcall(g->mu, ident_new("__svsim_link"), t_ptr,
+                                      MIR_NULL_STAMP, l_args,
+                                      ARRAY_LEN(l_args));
+
+   for (int i = -1; i < nparts; i++) {
+      mir_value_t pnets = i < 0 ? nets
+         : mir_build_array_ref(g->mu, parts[i].obj, parts[i].dst_offset);
+      mir_value_t b_args[] = {
+         link,
+         mir_const(g->mu, t_offset, i + 1),
+         pnets,
+         mir_const(g->mu, t_offset, 0),
+      };
+      mir_value_t res = mir_build_fcall(g->mu, ident_new("__svsim_bind"),
+                                        t_offset, MIR_NULL_STAMP, b_args,
+                                        ARRAY_LEN(b_args));
+      mir_build_consume(g->mu, res);
+   }
+
+   return true;
+}
+
 void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
 {
    tree_t hier = tree_decl(b, 0);
@@ -48957,7 +49082,11 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
       vlog_note_watched_port(port, value, vhdl_nports > 0);
       switch (vlog_kind(value)) {
       case V_CONCAT:
-         if (vlog_subkind(port) != V_PORT_INOUT || vhdl_nports > 0)
+         if (vhdl_nports == 0
+             && vlog_lower_port_link(&g, body, v, port,
+                                     hash_get(map, vlog_ref(port)), resfn))
+            continue;
+         else if (vlog_subkind(port) != V_PORT_INOUT || vhdl_nports > 0)
             break;
 
          vlog_lower_inout_nets(&g, port, value, hash_get(map, vlog_ref(port)),
