@@ -10318,9 +10318,13 @@ static void vlog_proc_past_cb(vlog_node_t v, void *ctx)
    sva_sampled_t kind;
    if (!vlog_sva_sampled_kind(v, &kind) || kind == SVA_SAMPLED)
       return;
-   else if (vlog_params(v) < 1 || vlog_sva_past_event(v) != NULL)
+   else if (vlog_params(v) < 1 || hash_get(g->proc_past, v) != NULL)
       return;
-   else if (hash_get(g->proc_past, v) != NULL)
+
+   // An explicit clocking event must be the event of the procedure
+   vlog_node_t event = vlog_sva_past_event(v);
+   if (event != NULL
+       && !vlog_sva_same_event(event, vlog_value(g->proc_past_timing)))
       return;
 
    vlog_node_t arg = vlog_param(v, 0);
@@ -10382,10 +10386,11 @@ static void vlog_proc_past_prepare(vlog_gen_t *g, vlog_node_t v)
       return;
 
    g->proc_past = hash_new(16);
+   g->proc_past_timing = timing;
    vlog_visit_only(timing, vlog_proc_past_cb, g, V_SYS_FCALL);
 
-   if (hash_members(g->proc_past) > 0)
-      g->proc_past_timing = timing;
+   if (hash_members(g->proc_past) == 0)
+      g->proc_past_timing = NULL;
 }
 
 static void vlog_proc_past_shift(vlog_gen_t *g)
@@ -10443,6 +10448,10 @@ static mir_value_t vlog_lower_sampled_proc(vlog_gen_t *g, vlog_node_t v,
                                  mir_build_load(g->mu, st->result), past,
                                  mir_build_load(g->mu, st->hist[st->n - 1]));
       return vlog_sampled_compare(g, kind, st->type, cur, past);
+   }
+   else if (vlog_sva_past_event(v) != NULL) {
+      fatal_at(vlog_loc(v), "sorry, this sampled value function with a "
+               "clocking event is not supported here");
    }
    else if (!mir_is_vector(g->mu, arg)) {
       error_at(vlog_loc(v), "sorry, the argument of a sampled value function "

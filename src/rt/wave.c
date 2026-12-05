@@ -1754,6 +1754,8 @@ static bool is_synth_sva_var(ident_t id)
       return false;
    if (strncmp(s, "$sampled.", 9) == 0)
       return true;
+   if (strncmp(s, "$smp", 4) == 0 && s[4] >= '0' && s[4] <= '9')
+      return true;   // History of a sampled value function
    const char *p = NULL;
    if (strncmp(s, "$tick", 5) == 0)
       p = s + 5;

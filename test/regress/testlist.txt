@@ -3778,3 +3778,4 @@ svconfig2      verilog
 vlog_2state_cfg3 shell
 vlog_2state_cfg4 shell
 vlog_past_proc2 verilog
+vlog_sampled_clock1 verilog

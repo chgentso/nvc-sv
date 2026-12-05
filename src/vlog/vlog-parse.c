@@ -29010,6 +29010,401 @@ static vlog_node_t rewrite_forward_member_cb(vlog_node_t v, void *ctx)
    return leaf;
 }
 
+typedef struct {
+   vlog_node_t     mod;
+   hset_t         *mod_decls;
+   A(vlog_node_t)  clocks;
+   A(vlog_node_t)  decls;
+   A(vlog_node_t)  procs;
+   hash_t         *past_types;
+   bool            ok;
+} clksmp_ctx_t;
+
+static bool clksmp_same_event(vlog_node_t a, vlog_node_t b)
+{
+   // The same test as the lowering of an assertion makes for the clocking
+   // event of a sampled value function
+
+   if (b == NULL || vlog_kind(b) != V_EVENT_CONTROL || vlog_params(a) != 1
+       || vlog_params(b) != 1)
+      return false;
+
+   vlog_node_t ea = vlog_param(a, 0), eb = vlog_param(b, 0);
+   if (vlog_kind(ea) != V_EVENT || vlog_kind(eb) != V_EVENT
+       || vlog_subkind(ea) != vlog_subkind(eb))
+      return false;
+
+   vlog_node_t va = vlog_value(ea), vb = vlog_value(eb);
+   if (vlog_kind(va) == V_REF && vlog_kind(vb) == V_REF)
+      return vlog_ident(va) == vlog_ident(vb);
+   else if (vlog_kind(va) == V_HIER_REF && vlog_kind(vb) == V_HIER_REF) {
+      vlog_node_t ma = vlog_value(va), mb = vlog_value(vb);
+      return vlog_ident(va) == vlog_ident(vb)
+         && vlog_kind(ma) == V_MOD_REF && vlog_kind(mb) == V_MOD_REF
+         && !vlog_has_value(ma) && !vlog_has_value(mb)
+         && vlog_ident(ma) == vlog_ident(mb);
+   }
+
+   return false;
+}
+
+static void clksmp_check_cb(vlog_node_t v, void *ctx)
+{
+   clksmp_ctx_t *cc = ctx;
+
+   switch (vlog_kind(v)) {
+   case V_REF:
+      if (!vlog_has_ref(v))
+         cc->ok = false;
+      else {
+         vlog_node_t d = vlog_ref(v);
+         switch (vlog_kind(d)) {
+         case V_ENUM_NAME:
+            break;
+         case V_VAR_DECL:
+         case V_NET_DECL:
+         case V_PORT_DECL:
+         case V_PARAM_DECL:
+         case V_LOCALPARAM:
+            if (!hset_contains(cc->mod_decls, d))
+               cc->ok = false;
+            break;
+         default:
+            cc->ok = false;
+            break;
+         }
+      }
+      break;
+   case V_HIER_REF:
+   case V_USER_FCALL:
+   case V_METHOD_CALL:
+   case V_MEMBER_REF:
+      cc->ok = false;
+      break;
+   default:
+      break;
+   }
+}
+
+static void clksmp_collect_cb(vlog_node_t v, void *ctx)
+{
+   hset_insert(ctx, v);
+}
+
+static bool clksmp_copy_pred(vlog_node_t v, void *ctx)
+{
+   return hset_contains(ctx, v);
+}
+
+static vlog_node_t clksmp_copy(vlog_node_t expr)
+{
+   // A copy of the expression which shares the declarations and types
+
+   hset_t *nodes = hset_new(16);
+   vlog_visit(expr, clksmp_collect_cb, nodes);
+   vlog_node_t copy = vlog_copy(expr, clksmp_copy_pred, nodes);
+   hset_free(nodes);
+   return copy;
+}
+
+static vlog_node_t clksmp_binary(vlog_binary_t op, vlog_node_t l,
+                                 vlog_node_t r, const loc_t *loc)
+{
+   vlog_node_t v = vlog_new(V_BINARY);
+   vlog_set_subkind(v, op);
+   vlog_set_left(v, l);
+   vlog_set_right(v, r);
+   vlog_set_loc(v, loc);
+   return v;
+}
+
+static vlog_node_t clksmp_lsb(vlog_node_t expr, const loc_t *loc)
+{
+   vlog_node_t cast = vlog_new(V_CAST);
+   vlog_set_subkind(cast, V_CAST_WIDTH);
+   vlog_set_left(cast, sva_number(1, loc));
+   vlog_set_value(cast, expr);
+   vlog_set_loc(cast, loc);
+   return cast;
+}
+
+static vlog_node_t clksmp_rewrite(clksmp_ctx_t *cc, vlog_node_t v)
+{
+   // A sampled value function whose clocking event is not the clock of
+   // its context uses the values of its argument kept by a process which
+   // waits for that event (16.9.3).  The history slot zero holds the value
+   // sampled at the last tick and the time of that tick tells whether it
+   // is in the current time step and so not a strictly prior one.
+
+   static unsigned count = 0;
+
+   const loc_t *loc = vlog_loc(v);
+   const int nparams = vlog_params(v);
+   vlog_node_t ctrl = vlog_param(v, nparams - 1);
+   vlog_node_t expr = vlog_param(v, 0);
+   const bool is_past = vlog_ident(v) == ident_new("$past");
+
+   int64_t ticks = 1;
+   vlog_node_t gate = NULL;
+   if (is_past) {
+      if (nparams > 2 && vlog_kind(vlog_param(v, 1)) != V_EMPTY) {
+         if (!vlog_get_const(vlog_param(v, 1), &ticks) || ticks < 1
+             || ticks > 64)
+            return v;
+      }
+
+      if (nparams > 3 && vlog_kind(vlog_param(v, 2)) != V_EMPTY)
+         gate = vlog_param(v, 2);
+   }
+   else if (nparams != 2)
+      return v;
+
+   cc->ok = true;
+   vlog_visit(expr, clksmp_check_cb, cc);
+   if (gate != NULL)
+      vlog_visit(gate, clksmp_check_cb, cc);
+   if (!cc->ok)
+      return v;
+
+   // The past value of a nested function has the type of its history
+   vlog_node_t type = hash_get(cc->past_types, expr);
+   if (type == NULL && vlog_kind(expr) == V_REF) {
+      vlog_node_t d = vlog_ref(expr);
+      bool unpacked = false;
+      const int nranges = vlog_ranges(d);
+      for (int i = 0; i < nranges; i++)
+         unpacked |= vlog_subkind(vlog_range(d, i)) != V_DIM_PACKED;
+
+      if (unpacked)
+         return v;
+      else if (vlog_kind(d) != V_PARAM_DECL && vlog_kind(d) != V_LOCALPARAM
+               && vlog_kind(d) != V_ENUM_NAME && vlog_has_type(d)
+               && nranges == 0) {
+         vlog_node_t dt = vlog_type(d);
+         if (vlog_kind(dt) != V_DATA_TYPE
+             || vlog_subkind(dt) != DT_IMPLICIT)
+            type = dt;
+      }
+   }
+
+   if (type == NULL) {
+      // As wide as the argument
+      vlog_node_t bits = vlog_new(V_SYS_FCALL);
+      vlog_set_ident(bits, ident_new("$bits"));
+      vlog_set_subkind(bits, V_SYSTF_BITS);
+      vlog_add_param(bits, clksmp_copy(expr));
+      vlog_set_loc(bits, loc);
+
+      vlog_node_t dim = vlog_new(V_DIMENSION);
+      vlog_set_subkind(dim, V_DIM_PACKED);
+      vlog_set_left(dim, clksmp_binary(V_BINARY_MINUS, bits,
+                                       sva_number(1, loc), loc));
+      vlog_set_right(dim, sva_number(0, loc));
+      vlog_set_loc(dim, loc);
+
+      type = logic_type();
+      vlog_set_loc(type, loc);
+      vlog_add_range(type, dim);
+   }
+
+   const unsigned n = count++;
+
+   // The history starts with the default sampled value of the argument
+   vlog_node_t hist[66];
+   for (int i = 0; i <= ticks; i++) {
+      hist[i] = vlog_new(V_VAR_DECL);
+      vlog_set_ident(hist[i], ident_sprintf("$smp%u$h%d", n, i));
+      vlog_set_type(hist[i], type);
+      vlog_set_value(hist[i], clksmp_copy(expr));
+      vlog_set_loc(hist[i], loc);
+      APUSH(cc->decls, hist[i]);
+      hset_insert(cc->mod_decls, hist[i]);
+   }
+
+   vlog_node_t rt = vlog_new(V_DATA_TYPE);
+   vlog_set_subkind(rt, DT_REALTIME);
+   vlog_set_loc(rt, loc);
+
+   vlog_node_t stamp = vlog_new(V_VAR_DECL);
+   vlog_set_ident(stamp, ident_sprintf("$smp%u$t", n));
+   vlog_set_type(stamp, rt);
+   vlog_set_loc(stamp, loc);
+   APUSH(cc->decls, stamp);
+   hset_insert(cc->mod_decls, stamp);
+
+   vlog_node_t now = vlog_new(V_SYS_FCALL);
+   vlog_set_ident(now, ident_new("$realtime"));
+   vlog_set_subkind(now, V_SYSTF_NONE);
+   vlog_set_ival(now, vlog_ival(cc->mod));
+   vlog_set_loc(now, loc);
+
+   // The process which samples the argument at each tick
+   vlog_node_t body = vlog_new(V_SEQ_BLOCK);
+   vlog_set_loc(body, loc);
+
+   for (int i = ticks; i > 0; i--)
+      vlog_add_stmt(body, clocking_assign(clocking_ref(hist[i], loc),
+                                          clocking_ref(hist[i - 1], loc),
+                                          NULL, false, loc));
+
+   vlog_add_stmt(body, clocking_assign(clocking_ref(hist[0], loc),
+                                       clksmp_copy(expr), NULL, false, loc));
+   vlog_add_stmt(body, clocking_assign(clocking_ref(stamp, loc), now,
+                                       NULL, false, loc));
+
+   if (gate != NULL) {
+      vlog_node_t c0 = vlog_new(V_COND);
+      vlog_set_value(c0, clksmp_copy(gate));
+      vlog_set_loc(c0, loc);
+      vlog_add_stmt(c0, body);
+
+      body = vlog_new(V_IF);
+      vlog_set_loc(body, loc);
+      vlog_add_cond(body, c0);
+   }
+
+   vlog_node_t proc = vlog_new(V_ALWAYS);
+   vlog_set_subkind(proc, V_ALWAYS_PLAIN);
+   vlog_set_ident(proc, ident_sprintf("$smp%u", n));
+   vlog_set_loc(proc, loc);
+
+   vlog_node_t timing = vlog_new(V_TIMING);
+   vlog_set_value(timing, clksmp_copy(ctrl));
+   vlog_set_loc(timing, loc);
+   vlog_add_stmt(timing, body);
+   vlog_add_stmt(proc, timing);
+   APUSH(cc->procs, proc);
+
+   // The value at the k-th strictly prior tick
+   vlog_node_t now2 = vlog_new(V_SYS_FCALL);
+   vlog_set_ident(now2, ident_new("$realtime"));
+   vlog_set_subkind(now2, V_SYSTF_NONE);
+   vlog_set_ival(now2, vlog_ival(cc->mod));
+   vlog_set_loc(now2, loc);
+
+   vlog_node_t past = vlog_new(V_COND_EXPR);
+   vlog_set_value(past, clksmp_binary(V_BINARY_LOG_EQ,
+                                      clocking_ref(stamp, loc), now2, loc));
+   vlog_set_left(past, clocking_ref(hist[ticks], loc));
+   vlog_set_right(past, clocking_ref(hist[ticks - 1], loc));
+   vlog_set_loc(past, loc);
+   hash_put(cc->past_types, past, type);
+
+   // The current sampled value, which is the same as the value of the
+   // expression in an assertion but not in its action blocks
+   vlog_node_t cur = vlog_new(V_SYS_FCALL);
+   vlog_set_ident(cur, ident_new("$sampled"));
+   vlog_set_subkind(cur, V_SYSTF_NONE);
+   vlog_set_ival(cur, vlog_ival(cc->mod));
+   vlog_add_param(cur, clksmp_copy(expr));
+   vlog_set_loc(cur, loc);
+
+   const char *name = istr(vlog_ident(v));
+   if (is_past)
+      return past;
+   else if (strcmp(name, "$stable") == 0)
+      return clksmp_binary(V_BINARY_CASE_EQ, cur, past, loc);
+   else if (strcmp(name, "$changed") == 0)
+      return clksmp_binary(V_BINARY_CASE_NEQ, cur, past, loc);
+   else {
+      const int level = strcmp(name, "$rose") == 0;
+      vlog_node_t now_lvl =
+         clksmp_binary(V_BINARY_CASE_EQ, clksmp_lsb(cur, loc),
+                       sva_number(level, loc), loc);
+      vlog_node_t was_lvl =
+         clksmp_binary(V_BINARY_CASE_NEQ, clksmp_lsb(past, loc),
+                       sva_number(level, loc), loc);
+      return clksmp_binary(V_BINARY_LOG_AND, now_lvl, was_lvl, loc);
+   }
+}
+
+static bool clksmp_is_concurrent(vlog_node_t v)
+{
+   switch (vlog_kind(v)) {
+   case V_ASSERT:
+   case V_ASSUME:
+   case V_COVER:
+      return vlog_has_value(v) && vlog_kind(vlog_value(v)) == V_PROP_SPEC;
+   default:
+      return false;
+   }
+}
+
+static void clksmp_pre_cb(vlog_node_t v, void *ctx)
+{
+   // The action blocks of an assertion use its clock (16.9.3)
+
+   clksmp_ctx_t *cc = ctx;
+   if (clksmp_is_concurrent(v)) {
+      vlog_node_t spec = vlog_value(v);
+      APUSH(cc->clocks, vlog_has_target(spec) ? vlog_target(spec) : NULL);
+   }
+}
+
+static vlog_node_t clksmp_post_cb(vlog_node_t v, void *ctx)
+{
+   clksmp_ctx_t *cc = ctx;
+
+   if (clksmp_is_concurrent(v)) {
+      cc->clocks.count--;
+      return v;
+   }
+
+   switch (vlog_kind(v)) {
+   case V_SYS_FCALL:
+      break;
+   default:
+      return v;
+   }
+
+   const int nparams = vlog_params(v);
+   if (nparams < 2 || !is_sampled_value_name(vlog_ident(v)))
+      return v;
+
+   vlog_node_t ctrl = vlog_param(v, nparams - 1);
+   if (vlog_kind(ctrl) != V_EVENT_CONTROL)
+      return v;
+   else if (cc->clocks.count > 0
+            && clksmp_same_event(ctrl, cc->clocks.items[cc->clocks.count - 1]))
+      return v;
+
+   return clksmp_rewrite(cc, v);
+}
+
+static void clock_sampled_functions(vlog_node_t mod)
+{
+   // Sampled value functions with a clocking event that differs from the
+   // clock of the assertion they are in, or used in procedural code
+
+   clksmp_ctx_t cc = {
+      .mod        = mod,
+      .mod_decls  = hset_new(64),
+      .past_types = hash_new(16),
+   };
+
+   const int ndecls = vlog_decls(mod);
+   for (int i = 0; i < ndecls; i++)
+      hset_insert(cc.mod_decls, vlog_decl(mod, i));
+
+   const int nports = vlog_ports(mod);
+   for (int i = 0; i < nports; i++)
+      hset_insert(cc.mod_decls, vlog_port(mod, i));
+
+   (void)vlog_rewrite(mod, clksmp_pre_cb, clksmp_post_cb, &cc);
+
+   for (unsigned i = 0; i < cc.decls.count; i++)
+      vlog_add_decl(mod, cc.decls.items[i]);
+
+   for (unsigned i = 0; i < cc.procs.count; i++)
+      vlog_add_stmt(mod, cc.procs.items[i]);
+
+   ACLEAR(cc.clocks);
+   ACLEAR(cc.decls);
+   ACLEAR(cc.procs);
+   hset_free(cc.mod_decls);
+   hash_free(cc.past_types);
+}
+
 static void sample_assertions(vlog_node_t mod, int first)
 {
    // A concurrent assertion uses the values its variables had in the
@@ -29549,6 +29944,7 @@ static vlog_node_t p_module_declaration(void)
 
    (void)vlog_rewrite(mod, NULL, rewrite_forward_member_cb, NULL);
 
+   clock_sampled_functions(mod);
    sample_assertions(mod, first_assert);
    module_asserts.count = first_assert;
 
