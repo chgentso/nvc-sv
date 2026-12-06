@@ -162,6 +162,7 @@ void vpi_access1_startup(void);
 void svsim_slclk2_startup(void);
 void vpi_portbit1_startup(void);
 void vpi_svsim_dep2_startup(void);
+void vpi_putrand1_startup(void);
 // The late-observer probe, for every test named vpi_probe*
 void vpi_probe_startup(void);
 

@@ -60,6 +60,7 @@ void model_run(rt_model_t *m, uint64_t stop_time);
 bool model_step(rt_model_t *m);
 bool model_can_create_delta(rt_model_t *m);
 bool model_blocking_update(rt_model_t *m);
+void model_vpi_put_done(rt_model_t *m);
 rt_nexus_t *model_wake_nexus(rt_model_t *m);
 bool model_in_reset(rt_model_t *m);
 int64_t model_now(rt_model_t *m, unsigned *deltas);

@@ -3845,3 +3845,4 @@ vlog_rand_size_struct1 verilog
 vlog_crv_nest_size1 verilog
 vlog_crv_obj_arr_md1 verilog
 vlog_crv_assoc_obj_nested1 verilog
+vpi_putops1     shell

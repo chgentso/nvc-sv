@@ -8154,6 +8154,32 @@ bool model_blocking_update(rt_model_t *m)
    return m->blocking_update;
 }
 
+void model_vpi_put_done(rt_model_t *m)
+{
+   // A put from VPI changes a SystemVerilog object at once, as a blocking
+   // assignment does: an edge is detected when the value changes (IEEE
+   // 1800-2017 4.5, 9.4.2), so the triggers the put woke run now, and a
+   // change and a change back in one callback are two edges, as the
+   // islands see them (inline_edge), rather than what the triggers would
+   // see at the end of the region
+   if (m->triggerq.count == 0)
+      return;
+
+   m->trigger_epoch++;
+
+   // Only the triggers, not the processes on the reschedule queue as
+   // deferq_run would
+   deferq_t dq = {};
+   while (m->triggerq.count > 0) {
+      deferq_swap(&m->triggerq, &dq);
+      for (unsigned i = 0; i < dq.count; i++)
+         (*dq.tasks[i].fn)(m, dq.tasks[i].arg);
+      dq.count = 0;
+   }
+   deferq_swap(&m->triggerq, &dq);   // Keep the larger buffer
+   free(dq.tasks);
+}
+
 rt_nexus_t *model_wake_nexus(rt_model_t *m)
 {
    // The nexus whose event wakes the watch that is running inline, if any

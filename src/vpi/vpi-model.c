@@ -5009,9 +5009,27 @@ static void vpi_fill_time(c_vpiObject *obj, int64_t now, p_vpi_time time_p)
    }
 }
 
+static void vpi_write_signal_now(c_abstractDecl *d, rt_signal_t *s,
+                                 uint32_t off, const void *values,
+                                 PLI_INT32 flags, int64_t delay);
+
 static void vpi_write_signal(c_abstractDecl *d, rt_signal_t *s, uint32_t off,
                              const void *values, PLI_INT32 flags,
                              int64_t delay)
+{
+   rt_model_t *m = vpi_get_model(vpi_context());
+
+   vpi_write_signal_now(d, s, off, values, flags, delay);
+
+   // The edges of a SystemVerilog object are those of each put
+   // (model_vpi_put_done)
+   if (d->is_net || !(vlog_flags(d->where) & VLOG_F_VHDL))
+      model_vpi_put_done(m);
+}
+
+static void vpi_write_signal_now(c_abstractDecl *d, rt_signal_t *s,
+                                 uint32_t off, const void *values,
+                                 PLI_INT32 flags, int64_t delay)
 {
    rt_model_t *m = vpi_get_model(vpi_context());
 
