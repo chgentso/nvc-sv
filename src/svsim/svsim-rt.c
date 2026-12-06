@@ -826,6 +826,8 @@ struct _rt_svsim_mgr {
    uint32_t       *v1_only_nets; // [nv1_only] nets with deferred arena writes
    uint32_t        nv1_only;
    bool            val1_dirty;   // v1_only_nets hold updates not yet in arena
+   uint32_t       *v1_dirty_luts;   // [nluts] LUTs with such an update
+   uint32_t        nv1_dirty;
    uint32_t        nluts;
    uint64_t        n_lut_evals;
 
@@ -1991,14 +1993,25 @@ static void svsim_flush_val1_to_arena(rt_svsim_mgr_t *mgr)
    const uint8_t *v1 = mgr->val1;
    uint64_t *arena_a = mgr->arena;
    uint64_t *arena_b = mgr->arena + mgr->arena_words;
-   for (uint32_t i = 0; i < mgr->nv1_only; i++) {
-      const uint32_t g = mgr->v1_only_nets[i];
-      const uint32_t off = mgr->nets[g].a_off;
-      const uint8_t v = v1[off];
-      arena_a[off] = v & 1u;
-      if (!(mgr->hot[g].flags & SVSIM_NET_TWO_STATE))
-         arena_b[off] = (v >> 1) & 1u;
+
+   // Only the outputs of the tables evaluated since the last flush: the
+   // flush runs whenever a fallback reads the arena, so a walk over all
+   // the nets deferred would make each of those reads cost the design
+   for (uint32_t i = 0; i < mgr->nv1_dirty; i++) {
+      svsim_lut_t *lut = &(mgr->luts[mgr->v1_dirty_luts[i]]);
+      lut->pad[0] = 0;
+      const uint8_t v = v1[lut->out_off];
+      arena_a[lut->out_off] = v & 1u;
+      if (!(lut->flags & SVSIM_LUT_OUT_2S))
+         arena_b[lut->out_off] = (v >> 1) & 1u;
+      if (lut->fwd_off != SVSIM_NONE) {
+         const uint8_t f = v1[lut->fwd_off];
+         arena_a[lut->fwd_off] = f & 1u;
+         if (!(lut->flags & SVSIM_LUT_FWD_2S))
+            arena_b[lut->fwd_off] = (f >> 1) & 1u;
+      }
    }
+   mgr->nv1_dirty = 0;
 }
 
 __attribute__((noinline))
@@ -4316,6 +4329,10 @@ static inline bool svsim_eval_lut(rt_svsim_mgr_t *mgr, uint32_t id)
    const uint32_t foff = lut->fwd_off;
    if (likely(flags & SVSIM_LUT_V1_ONLY)) {
       mgr->val1_dirty = true;
+      if (!lut->pad[0]) {
+         lut->pad[0] = 1;
+         mgr->v1_dirty_luts[mgr->nv1_dirty++] = li;
+      }
       if (foff != SVSIM_NONE) {
          mgr->n_fwd++;
          if (v1[foff] == nval)
@@ -6986,6 +7003,7 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
    free(mgr->val1);
    free(mgr->val1_watch);
    free(mgr->v1_only_nets);
+   free(mgr->v1_dirty_luts);
    free(mgr->ffluts);
    free(mgr->ff_lut);
    free(mgr->fflut_k);
@@ -11748,6 +11766,11 @@ static void svsim_build_val1(rt_svsim_mgr_t *mgr)
       }
       mgr->v1_only_nets = list;
       mgr->nv1_only = nv1;
+      free(mgr->v1_dirty_luts);
+      mgr->v1_dirty_luts = xcalloc_array(mgr->nluts, sizeof(uint32_t));
+      mgr->nv1_dirty = 0;
+      for (uint32_t i = 0; i < mgr->nluts; i++)
+         mgr->luts[i].pad[0] = 0;
    }
 
    svsim_sync_val1_all(mgr);
