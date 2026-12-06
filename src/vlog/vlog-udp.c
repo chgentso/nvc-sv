@@ -37,7 +37,8 @@ static mir_value_t vlog_lower_rvalue(mir_unit_t *mu, vlog_node_t v)
          number_t num = vlog_number(v);
 
          mir_type_t t_logic = mir_vec4_type(mu, 1, false);
-         return mir_const_vec(mu, t_logic, number_bit(num, 0), 1);
+         const unsigned bit = number_bit(num, 0);
+         return mir_const_vec(mu, t_logic, bit & 1, (bit >> 1) & 1);
       }
    default:
       CANNOT_HANDLE(v);
@@ -398,6 +399,18 @@ static void vlog_lower_seq_udp(mir_unit_t *mu, vlog_node_t udp)
    mir_value_t result_var = mir_add_var(mu, t_logic, MIR_NULL_STAMP,
                                         ident_new("result"), MIR_VAR_TEMP);
 
+   // An edge is a change of an input since the process last ran, not an
+   // event in the current delta cycle: the process also runs again in the
+   // same cycle when another input changes, as the cells around it update
+   // without delta cycles in between, and an edge must not be seen twice
+   mir_value_t first_var = mir_add_var(mu, mir_bool_type(mu), MIR_NULL_STAMP,
+                                       ident_new("first"), 0);
+   mir_value_t *prev_vars LOCAL = xmalloc_array(nports, sizeof(mir_value_t));
+   for (int i = 1; i < nports; i++) {
+      prev_vars[i - 1] = mir_add_var(mu, t_logic, MIR_NULL_STAMP,
+                                     ident_uniq("prev"), 0);
+   }
+
    {
       mir_value_t one = mir_const(mu, t_offset, 1);
 
@@ -407,12 +420,17 @@ static void vlog_lower_seq_udp(mir_unit_t *mu, vlog_node_t udp)
          mir_build_sched_event(mu, nets, one);
       }
 
+      mir_build_store(mu, first_var, mir_const(mu, mir_bool_type(mu), 1));
+
       vlog_node_t initial = vlog_udp_initial(table);
       if (initial != NULL) {
          mir_value_t upref = mir_build_var_upref(mu, hops, out_var.id);
          mir_value_t out = mir_build_load(mu, upref);
-         vlog_node_t init = vlog_value(initial);
-         mir_build_map_const(mu, vlog_lower_rvalue(mu, init), out, one);
+         // The start value of the output, and an event at time zero for
+         // anything waiting on it (29.7): like a continuous assignment
+         // it changes the output from x
+         mir_value_t init = vlog_lower_rvalue(mu, vlog_value(initial));
+         mir_build_map_const_event(mu, init, out, one);
       }
 
       mir_build_return(mu, MIR_NULL_VALUE);
@@ -446,19 +464,41 @@ static void vlog_lower_seq_udp(mir_unit_t *mu, vlog_node_t udp)
          in_nets[i - 1] = nets;
       }
 
-      mir_block_t test_bb = start_bb;
+      // The first run, at time zero, sees no change: the previous values
+      // are the current ones
+      mir_block_t init_bb = mir_add_block(mu);
+      mir_block_t cont_bb = mir_add_block(mu);
+      mir_build_cond(mu, mir_build_load(mu, first_var), init_bb, cont_bb);
+
+      mir_set_cursor(mu, init_bb, MIR_APPEND);
+      for (int i = 1; i < nports; i++)
+         mir_build_store(mu, prev_vars[i - 1], in_regs[i - 1]);
+
+      mir_build_store(mu, first_var, mir_const(mu, mir_bool_type(mu), 0));
+      mir_build_jump(mu, cont_bb);
+
+      mir_set_cursor(mu, cont_bb, MIR_APPEND);
+
+      mir_value_t *last_in LOCAL = xmalloc_array(nports, sizeof(mir_value_t));
+      mir_value_t *changed_in LOCAL =
+         xmalloc_array(nports, sizeof(mir_value_t));
+      mir_value_t changed = MIR_NULL_VALUE;
+      for (int i = 1; i < nports; i++) {
+         last_in[i - 1] = mir_build_load(mu, prev_vars[i - 1]);
+         mir_value_t eq = mir_build_binary(mu, MIR_VEC_CASE_EQ, t_logic,
+                                           last_in[i - 1], in_regs[i - 1]);
+         changed_in[i - 1] = mir_build_not(mu, mir_build_test(mu, eq));
+         mir_build_store(mu, prev_vars[i - 1], in_regs[i - 1]);
+         changed = mir_is_null(changed)
+            ? changed_in[i - 1] : mir_build_or(mu, changed, changed_in[i - 1]);
+      }
+
+      mir_block_t test_bb = cont_bb;
 
       if (vlog_udp_initial(table) != NULL) {
          // The output keeps the value of the initial statement until an
-         // input changes (29.7): no input has changed when the process
-         // first runs at time zero
-         mir_value_t changed = MIR_NULL_VALUE;
-         for (int i = 1; i < nports; i++) {
-            mir_value_t event = mir_build_event_flag(mu, in_nets[i - 1], one);
-            changed = mir_is_null(changed)
-               ? event : mir_build_or(mu, changed, event);
-         }
-
+         // input changes: no input has changed when the process first runs
+         // at time zero
          mir_block_t idle_bb = mir_add_block(mu);
          test_bb = mir_add_block(mu);
          mir_build_cond(mu, changed, test_bb, idle_bb);
@@ -486,7 +526,7 @@ static void vlog_lower_seq_udp(mir_unit_t *mu, vlog_node_t udp)
                {
                   const unsigned val = vlog_ival(sym);
                   if (val == '*')
-                     cmp = mir_build_event_flag(mu, in_nets[j], one);
+                     cmp = changed_in[j];
                   else if (val != '?')
                      cmp = vlog_udp_cmp(mu, in_regs[j], val, level_map);
                }
@@ -497,14 +537,11 @@ static void vlog_lower_seq_udp(mir_unit_t *mu, vlog_node_t udp)
                   const unsigned left = vlog_ival(vlog_left(sym));
                   const unsigned right = vlog_ival(vlog_right(sym));
 
-                  cmp = mir_build_event_flag(mu, in_nets[j], one);
+                  cmp = changed_in[j];
 
                   if (left != '?') {
-                     mir_value_t last_ptr =
-                        mir_build_last_value(mu, in_nets[j]);
-                     mir_value_t last = mir_build_load(mu, last_ptr);
-                     mir_value_t packed = mir_build_pack(mu, t_logic, last);
-                     mir_value_t eq = vlog_udp_cmp(mu, packed, left, level_map);
+                     mir_value_t eq = vlog_udp_cmp(mu, last_in[j], left,
+                                                   level_map);
                      cmp = mir_build_and(mu, cmp, eq);
                   }
 

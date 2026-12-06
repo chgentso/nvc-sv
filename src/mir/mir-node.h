@@ -736,6 +736,8 @@ void mir_build_alias_signal(mir_unit_t *mu, mir_value_t signal,
                             mir_value_t locus);
 void mir_build_map_signal(mir_unit_t *mu, mir_value_t src, mir_value_t dst,
                           mir_value_t count);
+void mir_build_map_const_event(mir_unit_t *mu, mir_value_t src,
+                               mir_value_t dst, mir_value_t count);
 void mir_build_map_const(mir_unit_t *mu, mir_value_t src, mir_value_t dst,
                          mir_value_t count);
 

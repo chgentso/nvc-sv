@@ -3102,6 +3102,20 @@ void mir_build_map_const(mir_unit_t *mu, mir_value_t src, mir_value_t dst,
               "count argument to map const is not offset type");
 }
 
+void mir_build_map_const_event(mir_unit_t *mu, mir_value_t src,
+                               mir_value_t dst, mir_value_t count)
+{
+   // As mir_build_map_const, and the new value is an event at time zero
+   // like one from a continuous assignment (IEEE 1800-2017 29.7)
+   mir_build_4(mu, MIR_OP_MAP_CONST, MIR_NULL_TYPE, MIR_NULL_STAMP,
+               src, dst, count, mir_const(mu, mir_bool_type(mu), 1));
+
+   MIR_ASSERT(mir_is_signal(mu, dst),
+              "dst argument to map const is not a signal");
+   MIR_ASSERT(mir_is_offset(mu, count),
+              "count argument to map const is not offset type");
+}
+
 mir_value_t mir_build_level_trigger(mir_unit_t *mu, mir_value_t signal,
                                     mir_value_t count)
 {

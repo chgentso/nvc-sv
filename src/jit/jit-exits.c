@@ -711,10 +711,11 @@ void __nvc_do_exit(jit_exit_t which, jit_anchor_t *anchor, jit_scalar_t *args,
          uint32_t      dst_offset = args[1].integer;
          uint32_t      dst_count  = args[3].integer;
          bool          scalar     = args[4].integer;
+         bool          event      = args[5].integer;
 
          const void *vptr = scalar ? &args[2].integer : args[2].pointer;
 
-         x_map_const(dst_ss, dst_offset, vptr, dst_count);
+         x_map_const(dst_ss, dst_offset, vptr, dst_count, event);
       }
       break;
 

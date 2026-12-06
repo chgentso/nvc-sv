@@ -3791,12 +3791,15 @@ static void irgen_op_map_const(jit_irgen_t *g, mir_value_t n)
    jit_value_t dst_count = irgen_get_arg(g, n, 2);
 
    jit_value_t scalar = irgen_is_scalar(g, n, 0);
+   jit_value_t event = mir_count_args(g->mu, n) > 3
+      ? irgen_get_arg(g, n, 3) : jit_value_from_int64(0);
 
    j_send(g, 0, dst_ss);
    j_send(g, 1, dst_off);
    j_send(g, 2, initval);
    j_send(g, 3, dst_count);
    j_send(g, 4, scalar);
+   j_send(g, 5, event);
 
    macro_exit(g, JIT_EXIT_MAP_CONST);
 }

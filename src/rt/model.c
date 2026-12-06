@@ -10629,7 +10629,7 @@ void x_map_signal(sig_shared_t *src_ss, uint32_t src_offset,
 }
 
 void x_map_const(sig_shared_t *ss, uint32_t offset,
-                 const uint8_t *values, uint32_t count)
+                 const uint8_t *values, uint32_t count, bool event)
 {
    rt_signal_t *s = container_of(ss, rt_signal_t, shared);
    RT_LOCK(s->lock);
@@ -10638,6 +10638,13 @@ void x_map_const(sig_shared_t *ss, uint32_t offset,
          istr(tree_ident(s->where)), offset, count);
 
    rt_model_t *m = get_model();
+
+   if (event && (s->shared.flags & SIG_F_INIT_EVENT) && m->now == 0
+       && m->iteration <= 0) {
+      const init_event_t ev = { s, offset, count };
+      APUSH(m->init_events, ev);
+   }
+
    rt_nexus_t *n = split_nexus(m, s, offset, count);
    for (; count > 0; n = n->chain) {
       const size_t valuesz = n->size * n->width;
