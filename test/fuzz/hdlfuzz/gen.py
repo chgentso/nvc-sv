@@ -616,12 +616,12 @@ def features(case, sw=None):
     return sorted(f)
 
 
-TIERS = ("V1", "S1", "S1R", "S1W", "S1A", "S1N")
+TIERS = ("V1", "S1", "S1R", "S1W", "S1A", "S1N", "S1T")
 
 
 def generate(seed, tier="V1", profile=None, sva=False):
     """Generate one case; the result passes ir.check() (svir.check() for
-    the SystemVerilog tiers S1, S1R, S1W, S1A and S1N)."""
+    the SystemVerilog tiers S1, S1R, S1W, S1A, S1T and S1N)."""
     if tier == "S1":
         from . import gen_sv
         return gen_sv.generate(seed, profile, sva=sva)
@@ -635,6 +635,12 @@ def generate(seed, tier="V1", profile=None, sva=False):
         return gen_sv.generate(seed, profile or "wdo", None,
                                [("reduced", 60), ("sparse", 30),
                                 ("full", 10)], sva=sva)
+    if tier == "S1T":
+        # clocks that always_comb blocks drive at time zero
+        from . import gen_sv
+        return gen_sv.generate(seed, profile or "t0c", None,
+                               [("full", 60), ("sparse", 40)], sva=sva,
+                               tier="S1T")
     if tier == "S1N":
         # netlists of small leaf cells with delays, procedural assign
         # holds and a global reset read by hierarchical reference

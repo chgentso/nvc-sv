@@ -78,6 +78,12 @@ PROFILES = {
     # logic and unread instance outputs; one clock domain
     "wdo": dict(n_in=(2, 4), n_out=(2, 4), n_reg=(2, 5), n_comb=(3, 6),
                 depth=2, wide=6, children=(2, 4), hier=3, xz=15, wdo=True),
+    # Time-zero events of always_comb (tier S1T, never drawn by the default
+    # weights): in every module a clock net that an always_comb block drives
+    # with a constant, so it changes from x when the block runs once at
+    # time zero (IEEE 1800-2017 9.2.2.2), and counters clocked by it
+    "t0c": dict(n_in=(1, 3), n_out=(1, 3), n_reg=(1, 3), n_comb=(2, 5),
+                depth=3, wide=8, children=(0, 2), hier=2, xz=30, t0c=True),
 }
 
 PROFILE_WEIGHTS = [("default", 30), ("comb", 10), ("ff", 10), ("wide", 8),
@@ -1041,6 +1047,8 @@ class SvGen:
                     self.new_assign(m)
                 else:
                     self.new_comb(m, k == "star")
+        if p.get("t0c"):
+            self.t0_clocks(m)
         for clock, edge, regs, reset_k in groups:
             self.make_ff(m, clock, edge, regs, reset_k)
         # outputs: a register or a continuous assignment
@@ -1472,6 +1480,55 @@ class SvGen:
         for _ in range(r.range(2, 4)):
             self._add_concurrent_assert(m)
         self.features.add("sva")
+
+    def t0_clocks(self, m):
+        """Clock nets driven by an always_comb block with a constant: the
+        only event is the change from x at time zero.  Counters clocked by
+        them (on either edge) count that event, so an engine that misses
+        it, or sees it for the wrong edge, shows in the output.  The
+        counters read only themselves and the nets are not clocks of any
+        other process, so the designs stay race free."""
+        rng = self.rng.fork("t0c")
+        t1 = SvT(1, False, False, True)
+        for _ in range(rng.range(1, 2)):
+            clk = m.fresh("tk")
+            val = rng.choice(["0", "1"])
+            self.add_sig(m, clk, t1, "gen", 0, False, [])
+            m.items.append(SComb(m.fresh("t"), False, [],
+                                 [SAsg(SRef(t1, clk), SConst(t1, val))]))
+            # x -> 1 is a rising edge only, x -> 0 a falling edge only
+            for edge in rng.sample(["pos", "neg"], rng.range(1, 2)):
+                w = rng.choice([1, 4, 8])
+                t = SvT(w)
+                n = m.fresh("tc")
+                # a reset (clean cases need one) clears the counter at
+                # 3 ns when it is asynchronous: the count then shows only
+                # in the monitors, and a synchronous one never fires
+                rk = None
+                if m.reset and (self.clean or rng.chance(40)):
+                    rk = rng.choice(["sync", "async"])
+                times = ["c0"] + (["off"] if rk == "async" else [])
+                self.add_sig(m, n, t, "reg", 0, False, times,
+                             init="0" * w)
+                rst = None
+                if rk:
+                    rst = SReset(m.reset[0], m.reset[1], rk == "async",
+                                 [SAsg(SRef(t, n), SConst(t, "0" * w), True)])
+                one = "0" * (w - 1) + "1"
+                m.items.append(SFF(m.fresh("p"), clk, edge, rst, [],
+                                   [SAsg(SRef(t, n),
+                                         SBin(t, "+", SRef(t, n),
+                                              SConst(t, one)), True)],
+                                   rng.chance(30)))
+                on = m.fresh("o")
+                item = SAssign(m.fresh("a"), SRef(t, on), SRef(t, n))
+                m.ports.append(SPort(on, "out", t))
+                self.add_sig(m, on, t, "comb", self.next_rank(), False,
+                             times, port=True)
+                m.items.append(item)
+            if self.observe.monitors and not self.shared:
+                m.items.append(SMonitor(m.fresh("mon"), clk))
+        self.features.add("t0clk")
 
     def top_clocks(self, m):
         """Gated and divided clocks of the top module (from clk2)."""

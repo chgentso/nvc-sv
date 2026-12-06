@@ -22,6 +22,7 @@ python3 -m hdlfuzz gen --tier S1 --cases 0..9 --out /tmp/svcases  # SystemVerilo
 python3 -m hdlfuzz gen --tier S1R --cases 0..9 --out /tmp/svr      # SV, reduced visibility
 python3 -m hdlfuzz gen --tier S1W --cases 0..9 --out /tmp/svw      # SV, whole-design optimisation targets
 python3 -m hdlfuzz gen --tier S1N --cases 0..9 --out /tmp/svn      # SV, netlists of small leaf cells
+python3 -m hdlfuzz gen --tier S1T --cases 0..9 --out /tmp/svt      # SV, clocks an always_comb drives at time zero
 python3 -m hdlfuzz probe   CASE --build <dir> --work W --a ref --b icarus  # SV triage
 python3 -m hdlfuzz reduce  CASE --build <dir> --work W --a ref --b default --out DIR
 ```
@@ -42,6 +43,16 @@ profiles. Inputs change at the falling edge, in the clock-edge delta or one to
 three deltas after it, so delta-timing bugs are exercised. Observers: per-signal
 monitors (`FZ M`), a per-cycle sampler (`FZ S`), a final dump (`FZ F`), the end
 marker (`FZ END`) and an optional VCD.
+
+Tier S1T (`--tier S1T`, profile `t0c` of `hdlfuzz/gen_sv.py`): the S1 designs
+with, in every module, one or two clock nets that an `always_comb` block
+drives with a constant and counters clocked by them on either edge.  The
+only event on such a net is the change from x when the block runs once at
+time zero, after the other processes have started (IEEE 1800-2017 9.2.2.2),
+so the counters, the monitors and the outputs show whether an engine sees
+that event (a rising edge for x -> 1, a falling edge for x -> 0, none for
+the other edge).  Run it with `ot-work/tools/fuzz-run.sh <build> <out> S1T N
+test/fuzz`; the `gate` tool runs only S1 and S1W.
 
 Tier S1N (`hdlfuzz/gen_nl.py`, `--tier S1N`): netlists of small leaf cells
 written in the generator in the shape of post-synthesis primitives (table

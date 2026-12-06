@@ -449,6 +449,28 @@ class TestWdo(unittest.TestCase):
         self.assertNotIn("wdo", [p for p, _ in gen_sv.PROFILE_WEIGHTS])
 
 
+class TestTimeZeroComb(unittest.TestCase):
+    """Tier S1T: clock nets that an always_comb block drives at time zero
+    and counters clocked by them."""
+
+    def test_legal_deterministic_and_round_trip(self):
+        for seed in range(60):
+            c = gen.generate(seed, "S1T")
+            self.assertEqual(c.tier, "S1T")
+            self.assertIn("t0clk", c.features)
+            self.assertEqual(svir.errors(c), [], "seed %d" % seed)
+            files = casefile.render(gen.generate(seed, "S1T"))
+            self.assertEqual(files, casefile.render(c))
+            c2 = ir.from_json(json.loads(files["case.json"])["ir"])
+            self.assertEqual(c, c2)
+
+    def test_other_tiers_do_not_draw_it(self):
+        self.assertIn("t0c", gen_sv.PROFILES)
+        self.assertNotIn("t0c", [p for p, _ in gen_sv.PROFILE_WEIGHTS])
+        for seed in range(30):
+            self.assertNotIn("t0clk", gen.generate(seed, "S1").features)
+
+
 class TestSva(unittest.TestCase):
     """Tier S1A and --sva / --assertions mode: clocked report processes,
     immediate assertions and concurrent SVA assertions."""
