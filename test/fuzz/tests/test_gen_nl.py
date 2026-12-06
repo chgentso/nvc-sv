@@ -62,6 +62,12 @@ class TestGenNl(unittest.TestCase):
         self.assertIn("tri0 gsr = fz_gsr.GSR;", dut)
         self.assertIn("fz_gsr fz_gsr();", tb)
         self.assertIn("fz_dff", dut.split("module m0")[1])
+        self.assertIn("primitive udp_dff_r", dut)
+        self.assertIn("primitive udp_dff_i0", dut)
+        self.assertIn("primitive udp_dff_i1", dut)
+        self.assertIn("primitive udp_latch", dut)
+        self.assertIn("fz_udff_r", dut.split("module m0")[1])
+        self.assertIn('always @(posedge clk) begin #0; $display("FZ R %0d act %b"', tb)
 
 
 if __name__ == "__main__":

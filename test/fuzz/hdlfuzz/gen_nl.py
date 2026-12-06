@@ -24,26 +24,31 @@ that assigns its result through the function name), flip-flops whose
 output is a continuous assignment with a constant delay of an internal
 register, held by a procedural assign while a global reset is active (a
 net of a port-less module read through a hierarchical reference, which
-the testbench instantiates), a carry chain cell, delay buffers with a
-single and with rise/fall delays, and a RAM with delayed non-blocking
-writes.  The netlist `m0` instantiates them (an SInst per cell, so
-svir.check() verifies the connections); the cell modules are raw text
-(SModule.raw).
+the testbench instantiates), delay-free sequential UDP flip-flops (async
+reset with enable/notifier and initial-0/1 variants) and a transparent
+UDP latch, a carry chain cell, delay buffers with a single and with
+rise/fall delays, and a RAM with delayed non-blocking writes.  The
+netlist `m0` instantiates them (an SInst per cell, so svir.check()
+verifies the connections); the cell modules are raw text (SModule.raw).
 
 Race freedom (FORMAT.md "SV timing"): flip-flops run on clk (a cell with
 IS_C_INV on its falling edge); every delayed net is a flip-flop output, a
 testbench input or a buffer of one (at most two buffers deep), so the
 delayed values change once per time step and settle before the next clock
-edge (delays below 9 ns, period 20 ns); table cells and the carry cell have
-no delay.  The global reset is released at 7 ns past a multiple of the
-period, away from every edge and input change.
+edge (delays below 9 ns, period 20 ns); table cells, the carry cell and
+sequential UDP cells have no delay.  The global reset is released at 7 ns
+past a multiple of the period, away from every edge and input change.
+The testbench observes the outputs at #0 after every posedge clk (between
+the Active and NBA regions) so delay-free sequential UDP updates and
+their combinational/latch fanout must commit in the Active region rather
+than NBA.
 """
 
 from . import prng
 from .ir import Observe
 from .svir import (SvT, SModule, SPort, SSignal, SInst, SPMap, SLParam,
                    SMonitor, SDesign, SClock, STbReset, SInput, STb, SvCase,
-                   SAssign, SRef, SCat, SBsel, SIdx, TIME_CLASSES)
+                   SAssign, SRef, SConst, SCat, SBsel, SIdx, TIME_CLASSES)
 
 PERIOD = 20
 IDX = SvT(32, True, True)       # type of constant indexes (int)
@@ -199,6 +204,83 @@ module fz_ram32 #(parameter [31:0] init = 32'h0)
     if (we === 1'b1)
       mem[a] <= #0.1 d;
 endmodule
+
+primitive udp_dff_r (q, r, en, d, c, notif);
+  output q;
+  reg q;
+  input r, en, d, c, notif;
+  table
+    // r en d c    notif : q : q_next
+       1 ?  ? ?    ?     : ? : 0;
+       0 1  0 r    ?     : ? : 0;
+       0 1  1 r    ?     : ? : 1;
+       0 0  ? p    ?     : ? : -;
+       0 1  0 (0x) ?     : 0 : 0;
+       0 1  1 (0x) ?     : 1 : 1;
+       0 1  0 (1x) ?     : 0 : 0;
+       0 1  1 (1x) ?     : 1 : 1;
+       0 ?  ? n    ?     : ? : -;
+       0 ?  ? ?    *     : ? : x;
+       0 ?  * ?    ?     : b : -;
+       0 *  ? ?    ?     : b : -;
+       (?0) ? ? ?  ?     : ? : -;
+  endtable
+endprimitive
+
+primitive udp_dff_i0 (q, d, c);
+  output q;
+  reg q;
+  input d, c;
+  initial q = 1'b0;
+  table
+    0 (01) : ? : 0;
+    1 (01) : ? : 1;
+    ? (?0) : ? : -;
+    * ?    : ? : -;
+  endtable
+endprimitive
+
+primitive udp_dff_i1 (q, d, c);
+  output q;
+  reg q;
+  input d, c;
+  initial q = 1'b1;
+  table
+    0 (01) : ? : 0;
+    1 (01) : ? : 1;
+    ? (?0) : ? : -;
+    * ?    : ? : -;
+  endtable
+endprimitive
+
+primitive udp_latch (q, en, d);
+  output q;
+  reg q;
+  input en, d;
+  table
+    1 0 : ? : 0;
+    1 1 : ? : 1;
+    0 ? : ? : -;
+    x 0 : 0 : 0;
+    x 1 : 1 : 1;
+  endtable
+endprimitive
+
+module fz_udff_r (output q, input c, ce, d, r, n);
+  udp_dff_r u0 (q, r, ce, d, c, n);
+endmodule
+
+module fz_udff_i0 (output q, input c, d);
+  udp_dff_i0 u0 (q, d, c);
+endmodule
+
+module fz_udff_i1 (output q, input c, d);
+  udp_dff_i1 u0 (q, d, c);
+endmodule
+
+module fz_ulatch (output q, input en, d);
+  udp_latch u0 (q, en, d);
+endmodule
 `timescale 1ns/1ns
 """
 
@@ -307,6 +389,15 @@ def _library(rel, paths=False):
         _cell("fz_ram32", [("o", "out", 1), ("wclk", "in", 1),
                            ("we", "in", 1), ("d", "in", 1),
                            ("a", "in", 5)], [("init", 0)]),
+        _cell("fz_udff_r", [("q", "out", 1), ("c", "in", 1), ("ce", "in", 1),
+                            ("d", "in", 1), ("r", "in", 1), ("n", "in", 1)],
+              []),
+        _cell("fz_udff_i0", [("q", "out", 1), ("c", "in", 1), ("d", "in", 1)],
+              []),
+        _cell("fz_udff_i1", [("q", "out", 1), ("c", "in", 1), ("d", "in", 1)],
+              []),
+        _cell("fz_ulatch", [("q", "out", 1), ("en", "in", 1), ("d", "in", 1)],
+              []),
     ]
     if paths:
         mods += [
@@ -337,12 +428,22 @@ class NlGen:
         self.n = 0
         # Nets by kind: "q" changes once per time step (flip-flop outputs,
         # inputs and their buffers), "c" combinational (any number of
-        # changes in a time step), with the buffer depth of q nets
+        # changes in a time step), with the buffer depth of q nets.
+        # act_clk tracks nets that can change in the Active region at
+        # posedge clk (delay-free sequential UDP flops and their
+        # zero-delay combinational/latch fanout); posedge-clocked flops
+        # and RAMs never sample act_clk directly (avoiding Active-region
+        # shoot-through races), only through a delay buffer.
         self.q = []
         self.c = []
+        self.act_clk = set()
+        self.udp_ff_q = []
+        self.udp_q = []
+        self.udp_init = []
+        self.delayed_q = []
         self.rank = {}
 
-    def net(self, prefix, kind, depth=0, w=1, reads=()):
+    def net(self, prefix, kind, depth=0, w=1, reads=(), act_clk=False):
         """A new net: kind "q" (a register-like net, rank 0) or "c"
         (combinational, of a rank above the nets it is computed from)"""
         self.n += 1
@@ -350,6 +451,8 @@ class NlGen:
         rank = 0 if kind == "q" else \
             1 + max([self.rank.get(x, 0) for x in reads] + [0])
         self.rank[name] = rank
+        if act_clk or any(x in self.act_clk for x in reads):
+            self.act_clk.add(name)
         self.signals.append(_sig(name, SvT(w, scalar=(w == 1)),
                                  kind="reg" if kind == "q" else "comb",
                                  rank=rank))
@@ -362,6 +465,12 @@ class NlGen:
 
     def any_net(self):
         pool = [n for n, _ in self.q] + self.c
+        return self.rng.choice(pool)
+
+    def safe_net(self):
+        """A net that never changes in the Active region at posedge clk."""
+        pool = [n for n, _ in self.q if n not in self.act_clk] + \
+               [n for n in self.c if n not in self.act_clk]
         return self.rng.choice(pool)
 
     def inst(self, module, ports, params=()):
@@ -425,8 +534,9 @@ class NlGen:
 
     def flop(self, ce, rst):
         r = self.rng
-        d = self.any_net()
+        d = self.safe_net()
         q = self.net("q", "q")
+        self.delayed_q.append(q)
         if r.chance(20):
             self.inst("fz_dffs", [("q", q), ("c", "clk"), ("ce", ce),
                                   ("d", d), ("s", rst)],
@@ -447,6 +557,45 @@ class NlGen:
                        ("is_c_inv", 1 if neg else 0),
                        ("is_d_inv", 1 if r.chance(20) else 0),
                        ("dq", r.choice([100, 100, 500, 1000, 2500]))])
+
+    def udp_flop(self, ce, rst, kind=None, d=None):
+        """Delay-free sequential UDP flip-flop (updates in the Active region)."""
+        r = self.rng
+        d = d if d is not None else self.safe_net()
+        q = self.net("uq", "q", act_clk=True)
+        self.udp_ff_q.append(q)
+        self.udp_q.append(q)
+        if kind is None:
+            kind = r.weighted([("r", 50), ("i0", 25), ("i1", 25)])
+        if kind == "r":
+            notif = self.z0 if r.chance(80) else \
+                (r.choice(self.delayed_q) if self.delayed_q else self.z0)
+            self.inst("fz_udff_r", [("q", q), ("c", "clk"), ("ce", ce),
+                                    ("d", d), ("r", rst), ("n", notif)])
+        elif kind == "i0":
+            self.udp_init.append(q)
+            self.inst("fz_udff_i0", [("q", q), ("c", "clk"), ("d", d)])
+        else:
+            self.udp_init.append(q)
+            self.inst("fz_udff_i1", [("q", q), ("c", "clk"), ("d", d)])
+        return q
+
+    def udp_latch(self):
+        """Delay-free level-sensitive UDP latch.  d is a glitch-free
+        sequential UDP flop output (changes only at posedge clk or rst),
+        and en is constant 1'b1 or a delayed flop output (changes only at
+        t + dq, never at posedge clk or rst), so en and d never change in
+        the same time step and no combinational glitch can be latched."""
+        r = self.rng
+        if not self.udp_ff_q:
+            return None
+        d = r.choice(self.udp_ff_q)
+        en = self.o1 if (not self.delayed_q or r.chance(30)) else \
+            r.choice(self.delayed_q)
+        q = self.net("ul", "c", reads=[en, d])
+        self.udp_q.append(q)
+        self.inst("fz_ulatch", [("q", q), ("en", en), ("d", d)])
+        return q
 
     def buf(self):
         r = self.rng
@@ -489,11 +638,11 @@ class NlGen:
 
     def ram(self):
         r = self.rng
-        bits = [self.any_net() for _ in range(5)]
+        bits = [self.safe_net() for _ in range(5)]
         a = self.net("ra", "c", w=5, reads=bits)
         self.items.append(SAssign("a_%s" % a, SRef(SvT(5), a),
                                   SCat(SvT(5), [SRef(T1, b) for b in bits])))
-        we, d = self.any_net(), self.any_net()
+        we, d = self.safe_net(), self.safe_net()
         o = self.net("rm", "c", reads=[a, we, d])
         self.inst("fz_ram32", [("o", o), ("wclk", "clk"),
                                ("we", we), ("d", d), ("a", a)],
@@ -519,20 +668,42 @@ class NlGen:
         self.q.append(("rst", 0))
         ce = ins[0]
 
+        self.z0 = "z0"
+        self.o1 = "o1"
+        self.rank[self.z0] = 0
+        self.rank[self.o1] = 0
+        self.signals.append(_sig(self.z0, kind="comb", rank=0))
+        self.signals.append(_sig(self.o1, kind="comb", rank=0))
+        self.items.append(SAssign("a_z0", SRef(T1, self.z0),
+                                  SConst(T1, "0")))
+        self.items.append(SAssign("a_o1", SRef(T1, self.o1),
+                                  SConst(T1, "1")))
+
         n_ff = r.range(3, 20)
         n_lut = r.range(3, 30)
         for _ in range(r.range(1, 4)):
-            self.flop(ce if r.chance(70) else self.any_net(), "rst")
+            self.flop(ce if r.chance(70) else self.safe_net(), "rst")
+        # Always include delay-free sequential UDP flops (one driven directly
+        # by an input so every seed toggles at posedge clk and tests Active
+        # vs NBA ordering at #0)
+        self.udp_flop(ce, "rst", kind=r.choice(["i0", "i1"]),
+                      d=r.choice(ins))
+        self.udp_flop(ce, "rst", kind="r")
         steps = (["ff"] * (n_ff - 1) + ["lut"] * n_lut +
+                 ["uff"] * r.range(1, 5) + ["ulat"] * r.range(1, 4) +
                  ["buf"] * r.range(0, 5) + ["carry"] * r.range(0, 3) +
                  ["ram"] * r.range(0, 2))
         r.shuffle(steps)
         ci = None
         for st in steps:
             if st == "ff":
-                self.flop(ce if r.chance(70) else self.any_net(), "rst")
+                self.flop(ce if r.chance(70) else self.safe_net(), "rst")
             elif st == "lut":
                 self.lut()
+            elif st == "uff":
+                self.udp_flop(ce if r.chance(70) else self.safe_net(), "rst")
+            elif st == "ulat":
+                self.udp_latch()
             elif st == "buf":
                 self.buf()
             elif st == "carry":
@@ -544,9 +715,17 @@ class NlGen:
             self.flop(ce, "rst")
 
         pool = [n for n, _ in self.q if n not in ins and n != "rst"] + self.c
-        outs = r.sample(pool, min(len(pool), r.range(3, 10)))
+        want = min(len(pool), r.range(3, 10))
+        must = [self.udp_init[0]]
+        other_udp = [n for n in self.udp_q if n not in must]
+        if other_udp and want > len(must):
+            must.append(r.choice(other_udp))
+        rest = [n for n in pool if n not in must]
+        outs = must + r.sample(rest, min(len(rest), max(0, want - len(must))))
+        out_ports = []
         for k, n in enumerate(outs):
             p = "out%d" % k
+            out_ports.append(p)
             ports.append(SPort(p, "out", T1))
             self.signals.append(_sig(p, rank=self.rank.get(n, 0) + 1))
             self.items.append(SAssign("a_%s" % p, SRef(T1, p), SRef(T1, n)))
@@ -561,11 +740,14 @@ class NlGen:
             vals = [r.bits(1, "01") if c == 0 or r.below(100) < 92 else
                     r.bits(1, "xz") for c in range(cycles)]
             inputs.append(SInput(p, mode, 0, vals))
+        act_obs = ('  always @(posedge clk) begin #0; '
+                   '$display("FZ R %%0d act %%b", $time, {%s}); end'
+                   % ", ".join(out_ports))
         tb = STb(PERIOD, cycles, [SClock("clk", PERIOD // 2, PERIOD // 2)],
                  STbReset("rst", "1", 3, PERIOD * r.range(1, 3) + 3),
                  inputs, Observe(vcd=False, monitors=True, sampler=True,
                                  final=True), [],
-                 extra=["  fz_gsr fz_gsr();"])
+                 extra=["  fz_gsr fz_gsr();", act_obs])
         feats = ["netlist", "obs:full"]
         return SvCase(1, self.seed, ("S1Q" if self.paths == "once" else "S1P") if self.paths else "S1N",
                       "netlist", feats, False,
