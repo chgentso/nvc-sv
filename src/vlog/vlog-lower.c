@@ -975,13 +975,28 @@ static mir_value_t vlog_lvalue_source(vlog_gen_t *g, const vlog_select_t *lvalue
    return lvalue->size == 1 ? mir_build_load(g->mu, tmp) : tmp;
 }
 
+static uint64_t vlog_loc_file_hash(const loc_t *loc)
+{
+   // loc->file_ref is process-local and can differ between -e and lazy -r
+   const char *file = loc_file_str(loc);
+   if (file == NULL)
+      return 0;
+
+   uint64_t h = UINT64_C(14695981039346656037);
+   for (const unsigned char *p = (const unsigned char *)file; *p != '\0'; p++) {
+      h ^= *p;
+      h *= UINT64_C(1099511628211);
+   }
+   return h;
+}
+
 static ident_t vlog_type_name(vlog_node_t v)
 {
    // The same declaration must have the same type in every unit
 
    const loc_t *loc = vlog_loc(v);
-   return ident_sprintf("type$%u_%u_%u", loc->file_ref, loc->first_line,
-                        loc->first_column);
+   return ident_sprintf("type$%"PRIx64"_%u_%u", vlog_loc_file_hash(loc),
+                        loc->first_line, loc->first_column);
 }
 
 static void vlog_type_sig(text_buf_t *tb, vlog_node_t type)
@@ -991,8 +1006,8 @@ static void vlog_type_sig(text_buf_t *tb, vlog_node_t type)
    vlog_node_t t = vlog_get_type(type);
    if (vlog_kind(t) != V_DATA_TYPE) {
       const loc_t *loc = vlog_loc(t);
-      tb_printf(tb, "u%u_%u_%u", loc->file_ref, loc->first_line,
-                loc->first_column);
+      tb_printf(tb, "u%"PRIx64"_%u_%u", vlog_loc_file_hash(loc),
+                loc->first_line, loc->first_column);
       return;
    }
 
