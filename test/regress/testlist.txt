@@ -3878,3 +3878,4 @@ vlog_path1      shell
 vlog_path2      shell
 vlog_path4      shell
 vlog_path3      shell
+vlog_path5      shell
