@@ -674,6 +674,7 @@ typedef enum {
    VLOG_F_OVERRIDE_EXTENDS = VLOG_F_UNIQUE0, // On a method declared :extends
    VLOG_F_OVERRIDE_FINAL = VLOG_F_PRIORITY,  // On a method declared :final
    VLOG_F_SIGNAL_STATIC = VLOG_F_UNIQUE0,    // Static local lowered as signal
+   VLOG_F_TCHECK_DELAY = VLOG_F_SOFT, // On a V_ASSIGN of a delayed timing check signal
    VLOG_F_FOREACH_INNER = VLOG_F_PRIORITY,   // Inner dim var of multi-dim foreach
    VLOG_F_STRUCT_NET = VLOG_F_UNIQUE,  // On a variable holding a net of an
                                        // unpacked structure type

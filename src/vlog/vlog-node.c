@@ -16,6 +16,7 @@
 //
 
 #include "util.h"
+#include "option.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
 #include "object.h"
@@ -70,7 +71,7 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
     | I_PRAGMAS),
 
    // V_ASSIGN
-   (I_TARGET | I_VALUE | I_IDENT | I_DELAY | I_PARAMS),
+   (I_TARGET | I_VALUE | I_IDENT | I_DELAY | I_PARAMS | I_FLAGS),
 
    // V_DIMENSION
    (I_SUBKIND | I_LEFT | I_RIGHT | I_FLAGS),
@@ -865,7 +866,17 @@ vlog_node_t vlog_delay(vlog_node_t v)
 
 bool vlog_has_delay(vlog_node_t v)
 {
-   return lookup_item(&vlog_object, v, I_DELAY)->object != NULL;
+   if (lookup_item(&vlog_object, v, I_DELAY)->object == NULL)
+      return false;
+
+   // The delay of a delayed timing check signal is part of the timing
+   // checks: without them the signal is a plain copy (1800-2017 31.9.4)
+   if (v->object.kind == V_ASSIGN
+       && (lookup_item(&vlog_object, v, I_FLAGS)->ival & VLOG_F_TCHECK_DELAY)
+       && (opt_get_int(OPT_NO_SPECIFY) || opt_get_int(OPT_NO_TIMING_CHECKS)))
+      return false;
+
+   return true;
 }
 
 void vlog_set_delay(vlog_node_t v, vlog_node_t d)

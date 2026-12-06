@@ -1412,6 +1412,8 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
    }
    meta.two_state = opt_get_int(OPT_TWO_STATE);
    meta.island_spec = opt_get_int(OPT_ISLAND_SPEC);
+   meta.no_specify = opt_get_int(OPT_NO_SPECIFY);
+   meta.no_timing_checks = opt_get_int(OPT_NO_TIMING_CHECKS);
    meta.two_state_time0 = opt_get_int(OPT_TWO_STATE_TIME0)
       && meta.two_state != TWO_STATE_OFF;
 
@@ -1959,6 +1961,9 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
    // this run (--no-island-spec or NVC_ISLAND_SPEC=0)
    opt_set_int(OPT_ISLAND_SPEC,
                meta->island_spec && opt_get_int(OPT_ISLAND_SPEC));
+   // Part of the code depends on these options: as elaborated
+   opt_set_int(OPT_NO_SPECIFY, meta->no_specify);
+   opt_set_int(OPT_NO_TIMING_CHECKS, meta->no_timing_checks);
 
    wave_dumper_t *dumper = NULL;
    if (wave_fname != NULL) {

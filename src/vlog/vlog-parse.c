@@ -26570,6 +26570,10 @@ static vlog_node_t p_timing_check_condition(void)
       return p_scalar_timing_check_condition();
 }
 
+// The terminals of the events of a $setuphold or $recrem keep their
+// selects as they are copied to the delayed signals
+static bool tcheck_keep_select = false;
+
 static vlog_node_t p_timing_check_event(void)
 {
    // [ timing_check_event_control ] specify_terminal_descriptor
@@ -26581,12 +26585,12 @@ static vlog_node_t p_timing_check_event(void)
 
    if (scan(tPOSEDGE, tNEGEDGE, tEDGE)) {
       vlog_node_t v_e = p_timing_check_event_control();
-      vlog_set_value(v_e, p_specify_terminal_descriptor(false));
+      vlog_set_value(v_e, p_specify_terminal_descriptor(tcheck_keep_select));
       vlog_set_loc(v_e, CURRENT_LOC);
       vlog_add_param(v, v_e);
    }
    else
-      vlog_add_param(v, p_specify_terminal_descriptor(false));
+      vlog_add_param(v, p_specify_terminal_descriptor(tcheck_keep_select));
 
    if (optional(tTRPLAMP))
       vlog_add_param(v, p_timing_check_condition());
@@ -26875,6 +26879,133 @@ static void p_showcancelled_declaration(void)
    consume(tSEMI);
 }
 
+// The delayed reference and data signals of the $setuphold and $recrem
+// checks of a specify block (1800-2017 31.9).  They are copies of the
+// signals of the events, delayed when a negative limit requires it.
+typedef struct {
+   ident_t       key;       // Identifies the signal of the event
+   vlog_node_t   source;    // Expression for the signal
+   A(vlog_node_t) copies;   // Delayed signals named for it
+   A(ident_t)     copy_keys;
+   double        delay[3];  // Min, typ and max
+} dly_signal_t;
+
+typedef struct {
+   int    ref, data;        // Index of the signals
+   double limit[2][3];      // Setup and hold for min, typ and max
+   bool   known;
+} dly_check_t;
+
+static A(dly_signal_t) dly_signals = AINIT;
+static A(dly_check_t) dly_checks = AINIT;
+static A(vlog_node_t) dly_assigns = AINIT;
+
+static ident_t dly_key(vlog_node_t v)
+{
+   // The signal an event or delayed signal names, or NULL if it is a
+   // select which is not constant
+
+   vlog_node_t root = v;
+   int64_t bit = -1;
+   if (vlog_kind(v) == V_BIT_SELECT) {
+      root = vlog_value(v);
+      if (vlog_params(v) != 1 || !vlog_get_const(vlog_param(v, 0), &bit))
+         return NULL;
+   }
+   else if (vlog_kind(v) != V_REF)
+      return NULL;
+
+   if (vlog_kind(root) != V_REF)
+      return NULL;
+   else if (bit < 0)
+      return vlog_ident(root);
+   else
+      return ident_sprintf("%s[%"PRIi64"]", istr(vlog_ident(root)), bit);
+}
+
+static bool dly_eval(vlog_node_t e, int sel, int depth, double *out)
+{
+   // Constant value of a limit with the min:typ:max values chosen
+
+   if (e == NULL || depth > 16)
+      return false;
+
+   switch (vlog_kind(e)) {
+   case V_NUMBER:
+      {
+         number_t n = vlog_number(e);
+         if (!number_is_defined(n))
+            return false;
+         *out = number_integer(n);
+         return true;
+      }
+   case V_REAL:
+      *out = vlog_dval(e);
+      return true;
+   case V_MIN_TYP_MAX:
+      return dly_eval(sel == 0 ? vlog_left(e)
+                      : sel == 2 ? vlog_right(e) : vlog_value(e),
+                      sel, depth + 1, out);
+   case V_REF:
+      if (!vlog_has_ref(e))
+         return false;
+      else {
+         vlog_node_t d = vlog_ref(e);
+         return vlog_kind(d) == V_LOCALPARAM
+            && !(vlog_flags(d) & VLOG_F_RUNTIME_PARAM)
+            && vlog_has_value(d) && dly_eval(vlog_value(d), sel, depth + 1, out);
+      }
+   case V_UNARY:
+      {
+         double v;
+         if (!dly_eval(vlog_value(e), sel, depth + 1, &v))
+            return false;
+
+         switch (vlog_subkind(e)) {
+         case V_UNARY_NEG: *out = -v; return true;
+         case V_UNARY_IDENTITY: *out = v; return true;
+         default: return false;
+         }
+      }
+   case V_BINARY:
+      {
+         double l, r;
+         if (!dly_eval(vlog_left(e), sel, depth + 1, &l)
+             || !dly_eval(vlog_right(e), sel, depth + 1, &r))
+            return false;
+
+         switch (vlog_subkind(e)) {
+         case V_BINARY_PLUS:   *out = l + r; return true;
+         case V_BINARY_MINUS:  *out = l - r; return true;
+         case V_BINARY_TIMES:  *out = l * r; return true;
+         case V_BINARY_DIVIDE:
+            if (r == 0.0)
+               return false;
+            *out = l / r;
+            return true;
+         default:
+            return false;
+         }
+      }
+   default:
+      return false;
+   }
+}
+
+static int dly_signal_index(ident_t key, vlog_node_t source)
+{
+   if (key != NULL) {
+      for (int i = 0; i < dly_signals.count; i++) {
+         if (dly_signals.items[i].key == key)
+            return i;
+      }
+   }
+
+   dly_signal_t s = { .key = key, .source = source };
+   APUSH(dly_signals, s);
+   return dly_signals.count - 1;
+}
+
 static vlog_node_t p_delayed_data_or_reference(void)
 {
    // terminal_identifier
@@ -26882,9 +27013,189 @@ static vlog_node_t p_delayed_data_or_reference(void)
 
    BEGIN("delayed data/reference");
 
-   p_identifier();
+   return p_specify_terminal_descriptor(true);
+}
 
-   return NULL;
+static vlog_node_t tcheck_terminal(vlog_node_t event)
+{
+   vlog_node_t t = vlog_param(event, 0);
+   if (vlog_kind(t) == V_EVENT)
+      t = vlog_value(t);
+   return t;
+}
+
+static void dly_note_check(vlog_node_t ref, vlog_node_t data,
+                           vlog_node_t d_ref, vlog_node_t d_data,
+                           vlog_node_t setup, vlog_node_t hold)
+{
+   dly_check_t c = { .known = true, .ref = -1, .data = -1 };
+
+   for (int sel = 0; sel < 3; sel++) {
+      if (!dly_eval(setup, sel, 0, &c.limit[0][sel])
+          || !dly_eval(hold, sel, 0, &c.limit[1][sel]))
+         c.known = false;
+   }
+
+   vlog_node_t sig[2] = { ref, data };
+   vlog_node_t cp[2] = { d_ref, d_data };
+   int *index[2] = { &c.ref, &c.data };
+
+   for (int i = 0; i < 2; i++) {
+      if (sig[i] == NULL)
+         continue;
+
+      *index[i] = dly_signal_index(dly_key(sig[i]), sig[i]);
+
+      if (cp[i] == NULL)
+         continue;
+
+      dly_signal_t *s = &(dly_signals.items[*index[i]]);
+      ident_t ck = dly_key(cp[i]);
+
+      bool have = false;
+      for (int j = 0; ck != NULL && j < s->copy_keys.count; j++)
+         have |= (s->copy_keys.items[j] == ck);
+
+      if (!have) {
+         APUSH(s->copies, cp[i]);
+         APUSH(s->copy_keys, ck);
+      }
+   }
+
+   APUSH(dly_checks, c);
+}
+
+static void dly_solve(int sel, double *delay, bool *ok)
+{
+   // The delayed reference and data signals are delayed so that every
+   // limit is non-negative (31.9.3): with reference delay r and data
+   // delay d, setup + r - d >= 0 and hold + d - r >= 0.  The least
+   // delays are found by relaxation.  A signal without a delayed copy
+   // cannot be delayed.
+
+   const int nsig = dly_signals.count;
+
+   for (int i = 0; i < nsig; i++)
+      delay[i] = 0.0;
+
+   for (int iter = 0; iter <= nsig + 1; iter++) {
+      bool changed = false;
+
+      for (int i = 0; i < dly_checks.count; i++) {
+         const dly_check_t *c = &(dly_checks.items[i]);
+         if (!c->known || c->ref < 0 || c->data < 0)
+            continue;
+
+         // delay[ref] >= delay[data] - setup
+         // delay[data] >= delay[ref] - hold
+         const int to[2] = { c->ref, c->data };
+         const int from[2] = { c->data, c->ref };
+         for (int k = 0; k < 2; k++) {
+            const double want = delay[from[k]] - c->limit[k][sel];
+            if (want > delay[to[k]] + 1e-12) {
+               const bool fixed = dly_signals.items[to[k]].copies.count == 0;
+               if (fixed) {
+                  *ok = false;
+                  return;
+               }
+               delay[to[k]] = want;
+               changed = true;
+            }
+         }
+      }
+
+      if (!changed)
+         return;
+   }
+
+   *ok = false;
+}
+
+static vlog_node_t dly_number(double v)
+{
+   vlog_node_t n = vlog_new(V_REAL);
+   vlog_set_dval(n, v);
+   vlog_set_loc(n, &state.last_loc);
+   return n;
+}
+
+static void dly_finish(void)
+{
+   // Make a continuous assignment for each delayed signal
+
+   const int nsig = dly_signals.count;
+   if (nsig > 0) {
+      double *delay[3];
+      for (int sel = 0; sel < 3; sel++)
+         delay[sel] = xmalloc_array(nsig, sizeof(double));
+
+      bool ok = true;
+      for (int sel = 0; sel < 3 && ok; sel++)
+         dly_solve(sel, delay[sel], &ok);
+
+      if (!ok) {
+         for (int sel = 0; sel < 3; sel++) {
+            for (int i = 0; i < nsig; i++)
+               delay[sel][i] = 0.0;
+         }
+
+         warn_at(&state.last_loc, "the negative limits of the timing checks "
+                 "of this specify block cannot be met by delaying the "
+                 "reference and data signals: the delayed signals are "
+                 "copies without delay");
+      }
+
+      for (int i = 0; i < nsig; i++) {
+         dly_signal_t *s = &(dly_signals.items[i]);
+
+         for (int j = 0; j < s->copies.count; j++) {
+            vlog_node_t copy = s->copies.items[j];
+
+            vlog_node_t v = vlog_new(V_ASSIGN);
+            vlog_set_target(v, copy);
+            vlog_set_ident(v, default_label("assign"));
+            vlog_set_value(v, s->source);
+            vlog_set_loc(v, vlog_loc(copy));
+
+            if (delay[0][i] != 0.0 || delay[1][i] != 0.0
+                || delay[2][i] != 0.0) {
+               vlog_node_t value;
+               if (delay[0][i] == delay[1][i] && delay[1][i] == delay[2][i])
+                  value = dly_number(delay[1][i]);
+               else {
+                  value = vlog_new(V_MIN_TYP_MAX);
+                  vlog_set_left(value, dly_number(delay[0][i]));
+                  vlog_set_value(value, dly_number(delay[1][i]));
+                  vlog_set_right(value, dly_number(delay[2][i]));
+                  vlog_set_loc(value, &state.last_loc);
+               }
+
+               vlog_node_t dc = vlog_new(V_DELAY_CONTROL);
+               vlog_set_value(dc, value);
+               vlog_set_ival(dc, time_ival());
+               vlog_set_loc(dc, &state.last_loc);
+
+               vlog_set_delay(v, dc);
+               vlog_set_flags(v, VLOG_F_TCHECK_DELAY);
+            }
+
+            APUSH(dly_assigns, v);
+
+            // Each copy is driven once even if several checks name it
+            s->source = vlog_copy(s->source, path_copy_pred, NULL);
+         }
+      }
+
+      for (int sel = 0; sel < 3; sel++)
+         free(delay[sel]);
+   }
+
+   for (int i = 0; i < dly_signals.count; i++) {
+      ACLEAR(dly_signals.items[i].copies);
+      ACLEAR(dly_signals.items[i].copy_keys);
+   }
+   ACLEAR(dly_signals);
+   ACLEAR(dly_checks);
 }
 
 static vlog_node_t p_period_timing_check(void)
@@ -26920,25 +27231,32 @@ static vlog_node_t p_setuphold_or_recrem_timing_check(void)
    //    timing_check_limit [ , [ notifier ] [ , [ timestamp_condition ]
    //    [ , [ timecheck_condition ] [ , [ delayed_reference ]
    //    [ , [ delayed_data ] ] ] ] ] ] ) ;
+   //
+   // The check is not modelled but the delayed reference and data
+   // signals, which other logic may depend on, are
 
    BEGIN("setuphold/recrem timing check");
 
    one_of(tDLRSETUPHOLD, tDLRRECREM);
    consume(tLPAREN);
 
-   (void)p_timing_check_event();
+   tcheck_keep_select = true;
+   vlog_node_t e_ref = p_timing_check_event();
 
    consume(tCOMMA);
 
-   (void)p_timing_check_event();
+   vlog_node_t e_data = p_timing_check_event();
+   tcheck_keep_select = false;
 
    consume(tCOMMA);
 
-   (void)p_mintypmax_expression();
+   vlog_node_t setup = p_mintypmax_expression();
 
    consume(tCOMMA);
 
-   (void)p_mintypmax_expression();
+   vlog_node_t hold = p_mintypmax_expression();
+
+   vlog_node_t d_ref = NULL, d_data = NULL;
 
    if (optional(tCOMMA)) {
       if (peek() == tID)
@@ -26954,11 +27272,11 @@ static vlog_node_t p_setuphold_or_recrem_timing_check(void)
 
             if (optional(tCOMMA)) {
                if (not_at_token(tCOMMA, tRPAREN))
-                  p_delayed_data_or_reference();  // delayed_reference
+                  d_ref = p_delayed_data_or_reference();
 
                if (optional(tCOMMA)) {
                   if (not_at_token(tCOMMA, tRPAREN))
-                     p_delayed_data_or_reference();  // delayed_data
+                     d_data = p_delayed_data_or_reference();
                }
             }
          }
@@ -26967,6 +27285,9 @@ static vlog_node_t p_setuphold_or_recrem_timing_check(void)
 
    consume(tRPAREN);
    consume(tSEMI);
+
+   dly_note_check(tcheck_terminal(e_ref), tcheck_terminal(e_data),
+                  d_ref, d_data, setup, hold);
 
    return NULL;
 }
@@ -27155,6 +27476,8 @@ static vlog_node_t p_specify_block(void)
    scope_leave();
 
    consume(tENDSPECIFY);
+
+   dly_finish();
 
    vlog_set_loc(v, CURRENT_LOC);
    return v;
@@ -28381,6 +28704,9 @@ static void p_non_port_module_item(vlog_node_t mod)
       break;
    case tSPECIFY:
       vlog_add_stmt(mod, p_specify_block());
+      for (int i = 0; i < dly_assigns.count; i++)
+         vlog_add_stmt(mod, dly_assigns.items[i]);
+      ACLEAR(dly_assigns);
       break;
    case tGENERATE:
       p_generate_region(mod);

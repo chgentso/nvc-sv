@@ -36,6 +36,8 @@ typedef struct {
    bool     two_state_time0;   // Elaborated with --2state-time0
    bool     sv_auto;       // Elaborated with --sv-engine=auto
    bool     sv_auto_kept;  // ... and its choice is kept in the design
+   bool     no_specify;    // Elaborated with --no-specify
+   bool     no_timing_checks;   // Elaborated with --no-timing-checks
 } unit_meta_t;
 
 lib_t lib_find(ident_t name);
