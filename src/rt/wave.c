@@ -134,36 +134,78 @@ typedef enum {
    ARRAY_OVERSIZE,   // Over the limits of --dump-arrays and its bits
 } array_policy_t;
 
+typedef enum {
+   MEM_STRUCT,   // Unpacked struct/union (deref t_rec * at base + offset)
+   MEM_UARRAY,   // Fixed-size DT_DYNARRAY (ffi_uarray_t at base + offset)
+   MEM_CARRAY,   // Inline fixed-size array (contiguous at base + offset)
+   MEM_VEC2,     // MIR_TYPE_VEC2 (width <= 64 inline, > 64 pointer)
+   MEM_VEC4,     // MIR_TYPE_VEC4 (width <= 64 inline[2], > 64 pointer[2])
+   MEM_REAL,     // MIR_TYPE_REAL (double at base + offset)
+} fst_mem_kind_t;
+
+typedef struct _fst_mem_node fst_mem_node_t;
+
+struct _fst_mem_node {
+   fst_mem_kind_t kind;
+   uint32_t       offset;
+   union {
+      struct {
+         fst_mem_node_t *children;
+         uint32_t        nchildren;
+      } rec;
+      struct {
+         fst_mem_node_t *elems;
+         uint32_t        length;
+         uint32_t        stride;
+      } arr;
+      struct {
+         fstHandle  handle;
+         uint32_t   width;
+         uint64_t  *shadow;
+         uint64_t   inline_sh[2];
+      } leaf;
+   } u;
+};
+
+typedef struct {
+   void           *slot;
+   fst_mem_node_t  root;
+} fst_mem_root_t;
+
+typedef A(fst_mem_root_t *) mem_root_array_t;
+
 // The total of the bits of the arrays dumped by --dump-arrays is at most
 // this many times the limit for one array
 #define ARRAY_TOTAL_FACTOR 16
 
 typedef struct _wave_dumper {
-   tree_t         top;
-   void          *fst_ctx;
-   rt_model_t    *model;
-   gtkw_writer_t *gtkw;
-   FILE          *vcdfile;
-   char          *tmpfst;
-   char          *final_file;   // Where the FST goes when it is complete
-   uint64_t       last_flush_us;
-   uint64_t       last_flush_time;
-   uint64_t       last_time;
-   bool           steady;       // Initial values written
-   jit_t         *jit;
-   hash_t        *typecache;
-   hash_t        *vlog_data;    // Net declaration to the dumped data
-   fst_type_t    *datatypes[DT_STRING + 1];
-   data_array_t   dumped;
-   tap_array_t    taps;         // Changed in this time step
-   tap_array_t    tap_blocks;   // Allocated blocks of taps
-   fst_tap_t     *tap_next;
-   unsigned       tap_free;
-   void          *scratch;     // Reused by the format callbacks
-   size_t         scratch_size;
-   skip_list_t    skipped;      // Memories left out without --dump-arrays
-   skip_list_t    oversize;     // Arrays over the limits of --dump-arrays
-   uint64_t       array_bits;   // Dumped by --dump-arrays so far
+   tree_t           top;
+   void            *fst_ctx;
+   rt_model_t      *model;
+   gtkw_writer_t   *gtkw;
+   FILE            *vcdfile;
+   char            *tmpfst;
+   char            *final_file;   // Where the FST goes when it is complete
+   uint64_t         last_flush_us;
+   uint64_t         last_flush_time;
+   uint64_t         last_time;
+   bool             steady;       // Initial values written
+   jit_t           *jit;
+   hash_t          *typecache;
+   hash_t          *vlog_data;    // Net declaration to the dumped data
+   fst_type_t      *datatypes[DT_STRING + 1];
+   data_array_t     dumped;
+   mem_root_array_t mem_roots;    // Unpacked structs/unions and their arrays
+   rt_sampler_t    *sampler;      // Model sampler for mem_roots
+   tap_array_t      taps;         // Changed in this time step
+   tap_array_t      tap_blocks;   // Allocated blocks of taps
+   fst_tap_t       *tap_next;
+   unsigned         tap_free;
+   void            *scratch;     // Reused by the format callbacks
+   size_t           scratch_size;
+   skip_list_t      skipped;      // Memories left out without --dump-arrays
+   skip_list_t      oversize;     // Arrays over the limits of --dump-arrays
+   uint64_t         array_bits;   // Dumped by --dump-arrays so far
 } wave_dumper_t;
 
 static glob_array_t incl;
@@ -173,6 +215,7 @@ static double       flush_interval = -1.0;
 static void fst_process_signal(wave_dumper_t *wd, rt_scope_t *scope, tree_t d,
                                type_t type, text_buf_t *tb);
 static bool wave_should_dump(rt_scope_t *scope, ident_t id);
+static void fst_sample_mem_roots(wave_dumper_t *wd, uint64_t now, bool initial);
 
 static void wave_object_path(rt_scope_t *scope, ident_t id, text_buf_t *tb)
 {
@@ -311,6 +354,12 @@ static void fst_close(rt_model_t *m, void *arg)
 {
    wave_dumper_t *wd = arg;
 
+   if (wd->sampler != NULL) {
+      fst_sample_mem_roots(wd, model_now(m, NULL), false);
+      model_remove_sampler(m, wd->sampler);
+      wd->sampler = NULL;
+   }
+
    fstWriterEmitTimeChange(wd->fst_ctx, model_now(m, NULL));
    fstWriterClose(wd->fst_ctx);
 
@@ -325,7 +374,7 @@ static void fst_close(rt_model_t *m, void *arg)
    }
 
    if (wd->vcdfile) {
-      if (wd->dumped.count == 0) {
+      if (wd->dumped.count == 0 && wd->mem_roots.count == 0) {
          // The FST writer leaves a file with no variables that the reader
          // rejects (every signal excluded, or no include glob matched):
          // write the header of an empty VCD instead
@@ -2062,6 +2111,720 @@ static void fst_process_vlog_memory(wave_dumper_t *wd, rt_scope_t *scope,
    hash_put(wd->vlog_data, v, data);
 }
 
+static vlog_node_t fst_mem_unwrap(vlog_node_t type)
+{
+   while (type != NULL && (vlog_kind(type) == V_TYPE_DECL
+                           || vlog_kind(type) == V_ENUM_DECL))
+      type = vlog_type(type);
+   return type;
+}
+
+static unsigned fst_mem_type_bytes(vlog_node_t type)
+{
+   type = fst_mem_unwrap(type);
+   if (type == NULL)
+      return 0;
+
+   switch (vlog_kind(type)) {
+   case V_STRUCT_DECL:
+   case V_UNION_DECL:
+      if (!(vlog_flags(type) & VLOG_F_PACKED))
+         return sizeof(void *);
+      return vlog_is_two_state(type) ? sizeof(uint64_t) : 2 * sizeof(uint64_t);
+   case V_CLASS_DECL:
+      return sizeof(void *);
+   case V_DATA_TYPE:
+      switch (vlog_subkind(type)) {
+      case DT_STRING:
+      case DT_DYNARRAY:
+      case DT_QUEUE:
+      case DT_ASSOC:
+         return sizeof(ffi_uarray_t);
+      case DT_PROCESS:
+      case DT_CHANDLE:
+      case DT_EVENT:
+      case DT_MAILBOX:
+      case DT_SEMAPHORE:
+      case DT_VIRTUAL:
+         return sizeof(void *);
+      case DT_REAL:
+      case DT_SHORTREAL:
+      case DT_REALTIME:
+         return sizeof(double);
+      case DT_BIT:
+      case DT_INT:
+      case DT_SHORTINT:
+      case DT_LONGINT:
+      case DT_BYTE:
+         return sizeof(uint64_t);
+      case DT_LOGIC:
+      case DT_IMPLICIT:
+      case DT_INTEGER:
+      case DT_TIME:
+         return 2 * sizeof(uint64_t);
+      default:
+         return 0;
+      }
+   default:
+      return 0;
+   }
+}
+
+static bool fst_mem_fixed_dynarray_dim(vlog_node_t type, fst_dim_t *dim)
+{
+   type = fst_mem_unwrap(type);
+   if (type == NULL || vlog_kind(type) != V_DATA_TYPE
+       || vlog_subkind(type) != DT_DYNARRAY || vlog_ranges(type) != 1)
+      return false;
+
+   vlog_node_t r = vlog_range(type, 0);
+   int64_t left, right;
+   if (vlog_subkind(r) != V_DIM_UNPACKED || !vlog_bounds(r, &left, &right))
+      return false;
+
+   dim->msb    = left;
+   dim->lsb    = right;
+   dim->dir    = left <= right ? RANGE_TO : RANGE_DOWNTO;
+   dim->length = llabs(left - right) + 1;
+   return dim->length > 0;
+}
+
+static bool fst_mem_classify_leaf(vlog_node_t type, fst_mem_kind_t *kind,
+                                  enum fstVarType *vt, unsigned *width,
+                                  vlog_node_t *range)
+{
+   *range = NULL;
+
+   vlog_node_t ut = fst_mem_unwrap(type);
+   if (ut == NULL)
+      return false;
+
+   if (vlog_kind(ut) == V_DATA_TYPE) {
+      switch (vlog_subkind(ut)) {
+      case DT_STRING:
+      case DT_DYNARRAY:
+      case DT_QUEUE:
+      case DT_ASSOC:
+      case DT_PROCESS:
+      case DT_CHANDLE:
+      case DT_EVENT:
+      case DT_MAILBOX:
+      case DT_SEMAPHORE:
+      case DT_VIRTUAL:
+         return false;
+      case DT_REAL:
+         *kind = MEM_REAL; *vt = FST_VT_VCD_REAL; *width = 0; return true;
+      case DT_REALTIME:
+         *kind = MEM_REAL; *vt = FST_VT_VCD_REALTIME; *width = 0; return true;
+      case DT_SHORTREAL:
+         *kind = MEM_REAL; *vt = FST_VT_SV_SHORTREAL; *width = 0; return true;
+      default:
+         break;
+      }
+   }
+
+   data_type_t dt;
+   if (!fst_vlog_vector(ut, &dt, range))
+      return false;
+
+   const unsigned w = vlog_size(ut);
+   if (w == 0)
+      return false;
+
+   const unsigned bytes = fst_mem_type_bytes(ut);
+   if (bytes == 0)
+      return false;
+
+   *width = w;
+   *kind = (bytes == sizeof(uint64_t)) ? MEM_VEC2 : MEM_VEC4;
+
+   switch (dt) {
+   case DT_BIT:
+   case DT_INT:
+   case DT_SHORTINT:
+   case DT_LONGINT:
+   case DT_BYTE:
+      *vt = FST_VT_SV_BIT;
+      return true;
+   case DT_INTEGER:
+      *vt = FST_VT_VCD_INTEGER;
+      return true;
+   case DT_LOGIC:
+   case DT_IMPLICIT:
+   case DT_TIME:
+      *vt = FST_VT_SV_LOGIC;
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool fst_mem_type_bits(vlog_node_t type, uint64_t *bits)
+{
+   *bits = 0;
+   type = fst_mem_unwrap(type);
+   if (type == NULL)
+      return true;
+
+   fst_dim_t dim;
+   if (fst_mem_fixed_dynarray_dim(type, &dim)) {
+      uint64_t ebits = 0;
+      if (!fst_mem_type_bits(vlog_type(type), &ebits))
+         return false;
+      if (ebits > 0 && (uint64_t)dim.length > UINT64_MAX / ebits)
+         return false;
+      *bits = (uint64_t)dim.length * ebits;
+      return true;
+   }
+
+   if ((vlog_kind(type) == V_STRUCT_DECL || vlog_kind(type) == V_UNION_DECL)
+       && !(vlog_flags(type) & VLOG_F_PACKED)) {
+      uint64_t total = 0;
+      const int ndecls = vlog_decls(type);
+      for (int i = 0; i < ndecls; i++) {
+         vlog_node_t m = vlog_decl(type, i);
+         if (vlog_flags(m) & VLOG_F_VOID)
+            continue;
+         uint64_t mbits = 0;
+         if (!fst_mem_type_bits(vlog_type(m), &mbits))
+            return false;
+         if (vlog_is_fixed_unpacked(m)) {
+            const uint64_t cnt = vlog_size(m);
+            if (mbits > 0 && cnt > UINT64_MAX / mbits)
+               return false;
+            mbits *= cnt;
+         }
+         if (mbits > UINT64_MAX - total)
+            return false;
+         total += mbits;
+      }
+      *bits = total;
+      return true;
+   }
+
+   fst_mem_kind_t kind;
+   enum fstVarType vt;
+   unsigned width;
+   vlog_node_t range;
+   if (fst_mem_classify_leaf(type, &kind, &vt, &width, &range))
+      *bits = (kind == MEM_REAL) ? 64 : width;
+
+   return true;
+}
+
+static void fst_mem_build_leaf(wave_dumper_t *wd, fst_mem_node_t *node,
+                               uint32_t offset, fst_mem_kind_t kind,
+                               enum fstVarType vt, unsigned width,
+                               vlog_node_t range, const char *name,
+                               text_buf_t *tb)
+{
+   tb_rewind(tb);
+   tb_cat(tb, name);
+   if (range != NULL && width > 1) {
+      int64_t left, right;
+      if (vlog_bounds(range, &left, &right))
+         tb_printf(tb, "[%"PRIi64":%"PRIi64"]", left, right);
+   }
+
+   node->kind = kind;
+   node->offset = offset;
+   node->u.leaf.width = width;
+   node->u.leaf.handle = fstWriterCreateVar2(
+      wd->fst_ctx, vt, FST_VD_IMPLICIT, width, tb_get(tb), 0, NULL,
+      FST_SVT_NONE, FST_SDT_NONE);
+
+   if (width > 64) {
+      const uint32_t nwords = (width + 63) / 64;
+      node->u.leaf.shadow = xcalloc_array(
+         nwords * (kind == MEM_VEC4 ? 2 : 1), sizeof(uint64_t));
+   }
+}
+
+static bool fst_mem_build_type(wave_dumper_t *wd, fst_mem_node_t *node,
+                               uint32_t offset, vlog_node_t type,
+                               const char *name, const char *full_pfx,
+                               text_buf_t *tb);
+
+static bool fst_mem_build_carray(wave_dumper_t *wd, fst_mem_node_t *node,
+                                 uint32_t offset, vlog_node_t mtype,
+                                 const fst_dim_t *dims, int ndims, int curdim,
+                                 uint32_t elem_stride, const char *scope_name,
+                                 const char *full_pfx, text_buf_t *tb)
+{
+   const fst_dim_t *d = &(dims[curdim]);
+   uint32_t stride = elem_stride;
+   for (int i = curdim + 1; i < ndims; i++)
+      stride *= (uint32_t)dims[i].length;
+
+   node->kind = MEM_CARRAY;
+   node->offset = offset;
+   node->u.arr.length = (uint32_t)d->length;
+   node->u.arr.stride = stride;
+   node->u.arr.elems = xcalloc_array(d->length, sizeof(fst_mem_node_t));
+
+   fst_vlog_array_scope(wd, scope_name, d);
+
+   for (int64_t i = 0; i < d->length; i++) {
+      const int64_t index = d->msb + (d->dir == RANGE_TO ? i : -i);
+      char idxname[32];
+      checked_sprintf(idxname, sizeof(idxname), "[%"PRIi64"]", index);
+
+      char *elem_pfx LOCAL = xasprintf("%s%s", full_pfx, idxname);
+
+      if (curdim + 1 < ndims) {
+         fst_mem_build_carray(wd, &(node->u.arr.elems[i]), 0, mtype,
+                              dims, ndims, curdim + 1, elem_stride,
+                              idxname, elem_pfx, tb);
+      }
+      else {
+         fst_mem_build_type(wd, &(node->u.arr.elems[i]), 0, mtype,
+                            elem_pfx, elem_pfx, tb);
+      }
+   }
+
+   fst_vlog_array_upscope(wd);
+   return true;
+}
+
+static bool fst_mem_build_type(wave_dumper_t *wd, fst_mem_node_t *node,
+                               uint32_t offset, vlog_node_t type,
+                               const char *name, const char *full_pfx,
+                               text_buf_t *tb)
+{
+   type = fst_mem_unwrap(type);
+   if (type == NULL)
+      return false;
+
+   fst_dim_t dim;
+   if (fst_mem_fixed_dynarray_dim(type, &dim)) {
+      vlog_node_t elem = vlog_type(type);
+      const unsigned ebytes = fst_mem_type_bytes(elem);
+      if (ebytes == 0)
+         return false;
+
+      node->kind = MEM_UARRAY;
+      node->offset = offset;
+      node->u.arr.length = (uint32_t)dim.length;
+      node->u.arr.stride = ALIGN_UP(ebytes, 8);
+      node->u.arr.elems = xcalloc_array(dim.length, sizeof(fst_mem_node_t));
+
+      vlog_node_t uelem = fst_mem_unwrap(elem);
+      fst_dim_t dummy;
+      const bool elem_is_scope = fst_mem_fixed_dynarray_dim(uelem, &dummy)
+         || ((vlog_kind(uelem) == V_STRUCT_DECL
+              || vlog_kind(uelem) == V_UNION_DECL)
+             && !(vlog_flags(uelem) & VLOG_F_PACKED));
+
+      fst_vlog_array_scope(wd, name, &dim);
+
+      for (int64_t i = 0; i < dim.length; i++) {
+         const int64_t index = dim.msb + (dim.dir == RANGE_TO ? i : -i);
+         char idxname[32];
+         checked_sprintf(idxname, sizeof(idxname), "[%"PRIi64"]", index);
+
+         char *elem_pfx LOCAL = xasprintf("%s%s", full_pfx, idxname);
+         fst_mem_build_type(wd, &(node->u.arr.elems[i]), 0, elem,
+                            elem_is_scope ? idxname : elem_pfx,
+                            elem_pfx, tb);
+      }
+
+      fst_vlog_array_upscope(wd);
+      return true;
+   }
+
+   if ((vlog_kind(type) == V_STRUCT_DECL || vlog_kind(type) == V_UNION_DECL)
+       && !(vlog_flags(type) & VLOG_F_PACKED)) {
+      const enum fstScopeType st = (vlog_kind(type) == V_UNION_DECL)
+         ? FST_ST_VCD_UNION : FST_ST_VCD_STRUCT;
+
+      fstWriterSetScope(wd->fst_ctx, st, name, NULL);
+
+      SCOPED_A(fst_mem_node_t) children = AINIT;
+      uint32_t foff = 0;
+
+      const int ndecls = vlog_decls(type);
+      for (int i = 0; i < ndecls; i++) {
+         vlog_node_t m = vlog_decl(type, i);
+         vlog_node_t mtype = vlog_type(m);
+         const unsigned fbytes = fst_mem_type_bytes(mtype);
+         if (fbytes == 0)
+            break;   // Unknown layout: offsets of remaining fields are unknown
+
+         const bool is_carray = vlog_is_fixed_unpacked(m);
+         const uint32_t estride = ALIGN_UP(fbytes, 8);
+         const uint32_t total_bytes = is_carray
+            ? estride * (uint32_t)vlog_size(m) : fbytes;
+
+         if (!(vlog_flags(m) & VLOG_F_VOID)) {
+            uint64_t mbits = 0;
+            if (fst_mem_type_bits(mtype, &mbits) && mbits > 0) {
+               const char *mname = istr(vlog_ident(m));
+               fst_mem_node_t child = { 0 };
+               bool ok = false;
+
+               if (is_carray) {
+                  const int ndims = vlog_ranges(m);
+                  fst_dim_t *dims LOCAL = xmalloc_array(ndims, sizeof(fst_dim_t));
+                  bool bounds_ok = true;
+                  for (int d = 0; d < ndims; d++) {
+                     int64_t left, right;
+                     if (!vlog_bounds(vlog_range(m, d), &left, &right)) {
+                        bounds_ok = false;
+                        break;
+                     }
+                     dims[d].msb    = left;
+                     dims[d].lsb    = right;
+                     dims[d].dir    = left <= right ? RANGE_TO : RANGE_DOWNTO;
+                     dims[d].length = llabs(left - right) + 1;
+                     if (dims[d].length <= 0) {
+                        bounds_ok = false;
+                        break;
+                     }
+                  }
+                  if (bounds_ok)
+                     ok = fst_mem_build_carray(wd, &child, foff, mtype,
+                                               dims, ndims, 0, estride,
+                                               mname, mname, tb);
+               }
+               else {
+                  ok = fst_mem_build_type(wd, &child, foff, mtype,
+                                          mname, mname, tb);
+               }
+
+               if (ok)
+                  APUSH(children, child);
+            }
+         }
+
+         foff += ALIGN_UP(total_bytes, 8);
+      }
+
+      fstWriterSetUpscope(wd->fst_ctx);
+
+      node->kind = MEM_STRUCT;
+      node->offset = offset;
+      node->u.rec.nchildren = children.count;
+      if (children.count > 0) {
+         node->u.rec.children = xmalloc_array(children.count,
+                                              sizeof(fst_mem_node_t));
+         memcpy(node->u.rec.children, children.items,
+                children.count * sizeof(fst_mem_node_t));
+      }
+      return true;
+   }
+
+   fst_mem_kind_t kind;
+   enum fstVarType vt;
+   unsigned width;
+   vlog_node_t range;
+   if (!fst_mem_classify_leaf(type, &kind, &vt, &width, &range))
+      return false;
+
+   fst_mem_build_leaf(wd, node, offset, kind, vt, width, range, name, tb);
+   return true;
+}
+
+static void fst_mem_node_free(fst_mem_node_t *node)
+{
+   switch (node->kind) {
+   case MEM_STRUCT:
+      for (uint32_t i = 0; i < node->u.rec.nchildren; i++)
+         fst_mem_node_free(&(node->u.rec.children[i]));
+      free(node->u.rec.children);
+      break;
+   case MEM_UARRAY:
+   case MEM_CARRAY:
+      for (uint32_t i = 0; i < node->u.arr.length; i++)
+         fst_mem_node_free(&(node->u.arr.elems[i]));
+      free(node->u.arr.elems);
+      break;
+   case MEM_VEC2:
+   case MEM_VEC4:
+      free(node->u.leaf.shadow);
+      break;
+   case MEM_REAL:
+      break;
+   }
+}
+
+static inline void fst_ensure_time(wave_dumper_t *wd, uint64_t now)
+{
+   if (now != wd->last_time) {
+      fstWriterEmitTimeChange(wd->fst_ctx, now);
+      wd->last_time = now;
+   }
+}
+
+static void fst_sample_mem_node(wave_dumper_t *wd, fst_mem_node_t *node,
+                                const uint8_t *base, uint64_t now,
+                                bool initial)
+{
+   const uint8_t *p = base != NULL ? base + node->offset : NULL;
+
+   switch (node->kind) {
+   case MEM_STRUCT:
+      {
+         const uint8_t *rec = p != NULL ? *(const uint8_t * const *)p : NULL;
+         if (rec == NULL && !initial)
+            return;
+
+         for (uint32_t i = 0; i < node->u.rec.nchildren; i++)
+            fst_sample_mem_node(wd, &(node->u.rec.children[i]), rec, now,
+                                initial);
+      }
+      break;
+
+   case MEM_UARRAY:
+      {
+         const ffi_uarray_t *u = (const ffi_uarray_t *)p;
+         const uint8_t *data = (u != NULL) ? u->ptr : NULL;
+         const uint64_t ulen = (data != NULL)
+            ? ffi_array_length(u->dims[0].length) : 0;
+         if (data == NULL && !initial)
+            return;
+
+         for (uint32_t i = 0; i < node->u.arr.length; i++) {
+            const uint8_t *ep = (data != NULL && i < ulen)
+               ? data + (size_t)i * node->u.arr.stride : NULL;
+            if (ep != NULL || initial)
+               fst_sample_mem_node(wd, &(node->u.arr.elems[i]), ep, now,
+                                   initial);
+         }
+      }
+      break;
+
+   case MEM_CARRAY:
+      for (uint32_t i = 0; i < node->u.arr.length; i++) {
+         const uint8_t *ep = (p != NULL)
+            ? p + (size_t)i * node->u.arr.stride : NULL;
+         fst_sample_mem_node(wd, &(node->u.arr.elems[i]), ep, now, initial);
+      }
+      break;
+
+   case MEM_REAL:
+      {
+         double val = 0.0;
+         if (p != NULL)
+            memcpy(&val, p, sizeof(double));
+         uint64_t bits;
+         memcpy(&bits, &val, sizeof(uint64_t));
+
+         if (initial || bits != node->u.leaf.inline_sh[0]) {
+            node->u.leaf.inline_sh[0] = bits;
+            fst_ensure_time(wd, now);
+            fstWriterEmitValueChange(wd->fst_ctx, node->u.leaf.handle, &val);
+         }
+      }
+      break;
+
+   case MEM_VEC2:
+      {
+         const uint32_t width = node->u.leaf.width;
+         const uint32_t nwords = (width + 63) / 64;
+         const uint64_t top_mask = (width % 64) == 0
+            ? UINT64_MAX : ((UINT64_C(1) << (width % 64)) - 1);
+
+         const uint64_t *abits = NULL;
+         if (p != NULL)
+            abits = width <= 64 ? (const uint64_t *)p
+                                : *(const uint64_t * const *)p;
+
+         if (abits == NULL && !initial)
+            return;
+
+         uint64_t *sh = width <= 64 ? node->u.leaf.inline_sh
+                                    : node->u.leaf.shadow;
+         bool changed = initial;
+         if (!changed) {
+            for (uint32_t w = 0; w < nwords; w++) {
+               const uint64_t mask = (w == nwords - 1) ? top_mask : UINT64_MAX;
+               if ((abits[w] & mask) != sh[w]) {
+                  changed = true;
+                  break;
+               }
+            }
+         }
+         if (!changed)
+            return;
+
+         for (uint32_t w = 0; w < nwords; w++) {
+            const uint64_t mask = (w == nwords - 1) ? top_mask : UINT64_MAX;
+            sh[w] = abits != NULL ? (abits[w] & mask) : 0;
+         }
+
+         char *buf = wave_scratch(wd, width);
+         for (uint32_t j = 0; j < width; j++) {
+            const uint32_t bit = width - 1 - j;
+            const uint64_t a = (sh[bit / 64] >> (bit % 64)) & 1;
+            buf[j] = a ? '1' : '0';
+         }
+
+         fst_ensure_time(wd, now);
+         fstWriterEmitValueChange(wd->fst_ctx, node->u.leaf.handle, buf);
+      }
+      break;
+
+   case MEM_VEC4:
+      {
+         const uint32_t width = node->u.leaf.width;
+         const uint32_t nwords = (width + 63) / 64;
+         const uint64_t top_mask = (width % 64) == 0
+            ? UINT64_MAX : ((UINT64_C(1) << (width % 64)) - 1);
+
+         const uint64_t *abits = NULL, *bbits = NULL;
+         if (p != NULL) {
+            if (width <= 64) {
+               const uint64_t *cell = (const uint64_t *)p;
+               abits = &cell[0];
+               bbits = &cell[1];
+            }
+            else {
+               const uint64_t * const *cell = (const uint64_t * const *)p;
+               abits = cell[0];
+               bbits = cell[1];
+            }
+         }
+
+         if ((abits == NULL || bbits == NULL) && !initial)
+            return;
+
+         uint64_t *sh_a = width <= 64 ? &(node->u.leaf.inline_sh[0])
+                                      : node->u.leaf.shadow;
+         uint64_t *sh_b = width <= 64 ? &(node->u.leaf.inline_sh[1])
+                                      : node->u.leaf.shadow + nwords;
+         bool changed = initial;
+         if (!changed) {
+            for (uint32_t w = 0; w < nwords; w++) {
+               const uint64_t mask = (w == nwords - 1) ? top_mask : UINT64_MAX;
+               if ((abits[w] & mask) != sh_a[w]
+                   || (bbits[w] & mask) != sh_b[w]) {
+                  changed = true;
+                  break;
+               }
+            }
+         }
+         if (!changed)
+            return;
+
+         const bool valid = abits != NULL && bbits != NULL;
+         for (uint32_t w = 0; w < nwords; w++) {
+            const uint64_t mask = (w == nwords - 1) ? top_mask : UINT64_MAX;
+            sh_a[w] = valid ? (abits[w] & mask) : mask;
+            sh_b[w] = valid ? (bbits[w] & mask) : mask;
+         }
+
+         static const char map[4] = "01zx";
+         char *buf = wave_scratch(wd, width);
+         for (uint32_t j = 0; j < width; j++) {
+            const uint32_t bit = width - 1 - j;
+            const uint64_t a = (sh_a[bit / 64] >> (bit % 64)) & 1;
+            const uint64_t b = (sh_b[bit / 64] >> (bit % 64)) & 1;
+            buf[j] = map[(b << 1) | a];
+         }
+
+         fst_ensure_time(wd, now);
+         fstWriterEmitValueChange(wd->fst_ctx, node->u.leaf.handle, buf);
+      }
+      break;
+   }
+}
+
+static void fst_sample_mem_roots(wave_dumper_t *wd, uint64_t now, bool initial)
+{
+   for (unsigned i = 0; i < wd->mem_roots.count; i++) {
+      fst_mem_root_t *r = wd->mem_roots.items[i];
+      fst_sample_mem_node(wd, &(r->root), r->slot, now, initial);
+   }
+}
+
+static void fst_sampler_cb(rt_model_t *m, void *arg)
+{
+   wave_dumper_t *wd = arg;
+   fst_sample_mem_roots(wd, model_now(m, NULL), false);
+}
+
+static void fst_process_vlog_struct(wave_dumper_t *wd, rt_scope_t *scope,
+                                    vlog_node_t v, text_buf_t *tb)
+{
+   if (vlog_ranges(v) > 0)
+      return;
+
+   // Check whether this is a single unpacked struct/union or a fixed-size
+   // array of them (rejecting dynamic arrays, queues, associative arrays)
+   vlog_node_t t = fst_mem_unwrap(vlog_type(v));
+   uint64_t outer_len = 0;
+   bool is_array = false;
+   while (t != NULL && vlog_kind(t) == V_DATA_TYPE && vlog_has_type(t)) {
+      fst_dim_t dim;
+      if (!fst_mem_fixed_dynarray_dim(t, &dim))
+         return;   // Queue, unsized dynamic array, or associative array
+      if (!is_array) {
+         outer_len = (uint64_t)dim.length;
+         is_array = true;
+      }
+      t = fst_mem_unwrap(vlog_type(t));
+   }
+
+   if (t == NULL || (vlog_kind(t) != V_STRUCT_DECL
+                     && vlog_kind(t) != V_UNION_DECL)
+       || (vlog_flags(t) & VLOG_F_PACKED))
+      return;
+
+   uint64_t total_bits = 0;
+   if (!fst_mem_type_bits(vlog_type(v), &total_bits) || total_bits == 0)
+      return;
+
+   if (is_array) {
+      switch (wave_array_policy(wd, scope, vlog_ident(v), outer_len,
+                                total_bits)) {
+      case ARRAY_DUMP:
+         break;
+      case ARRAY_OFF:
+         skip_list_add(&(wd->skipped), scope, vlog_ident(v));
+         return;
+      case ARRAY_OVERSIZE:
+         skip_list_add(&(wd->oversize), scope, vlog_ident(v));
+         return;
+      }
+   }
+   else if (!wave_exact_include(scope, vlog_ident(v))) {
+      const size_t max_bits = opt_get_size(OPT_DUMP_ARRAYS_BITS);
+      if (max_bits > 0 && total_bits > max_bits) {
+         skip_list_add(&(wd->oversize), scope, vlog_ident(v));
+         return;
+      }
+   }
+
+   if (scope->where == NULL || tree_decls(scope->where) == 0
+       || scope->privdata == NULL)
+      return;
+
+   tree_t hier = tree_decl(scope->where, 0);
+   if (tree_kind(hier) != T_HIER)
+      return;
+
+   void *ctx = *mptr_get(scope->privdata);
+   if (ctx == NULL)
+      return;
+
+   jit_handle_t h = jit_lazy_compile(wd->jit, tree_ident2(hier));
+   void *slot = jit_get_frame_var(wd->jit, h, ctx, vlog_ident(v));
+   if (slot == NULL)
+      return;
+
+   fst_mem_root_t *root = xcalloc(sizeof(fst_mem_root_t));
+   root->slot = slot;
+
+   const char *name = istr(vlog_ident(v));
+   if (!fst_mem_build_type(wd, &(root->root), 0, vlog_type(v), name, name, tb)) {
+      fst_mem_node_free(&(root->root));
+      free(root);
+      return;
+   }
+
+   APUSH(wd->mem_roots, root);
+}
+
 static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
                                 tree_t block, tree_t wrap, vlog_node_t v,
                                 text_buf_t *tb)
@@ -2069,12 +2832,7 @@ static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
    gtkw_start_of_signal(wd->gtkw);
 
    if (vlog_has_type(v) && fst_vlog_unpacked_struct(vlog_type(v))) {
-      static bool warned = false;
-      if (!warned) {
-         notef("unpacked structures and unions are not dumped to the "
-               "waveform, such as %s", istr(vlog_ident(v)));
-         warned = true;
-      }
+      fst_process_vlog_struct(wd, scope, v, tb);
       return;
    }
 
@@ -2515,7 +3273,7 @@ void wave_dumper_restart(wave_dumper_t *wd, rt_model_t *m, jit_t *jit)
 
    wave_skip_notes(wd);
 
-   if (wd->dumped.count == 0)
+   if (wd->dumped.count == 0 && wd->mem_roots.count == 0)
       warnf("no signals are selected for the waveform dump");
 
    // Emitting the initial values must happen after all FST variables
@@ -2523,6 +3281,11 @@ void wave_dumper_restart(wave_dumper_t *wd, rt_model_t *m, jit_t *jit)
    for (int i = 0; i < wd->dumped.count; i++) {
       fst_data_t *data = wd->dumped.items[i];
       fst_event_cb(0, data->signal, data->watch, data);
+   }
+   if (wd->mem_roots.count > 0) {
+      fst_sample_mem_roots(wd, 0, true);
+      wd->sampler = model_add_sampler(m, fst_sampler_cb, wd);
+      mtp_tag_fn(fst_sampler_cb, MTP_WAVE);
    }
    wd->steady = true;
 
@@ -2609,6 +3372,17 @@ wave_dumper_t *wave_dumper_new(const char *file, const char *gtkw_file,
 
 void wave_dumper_free(wave_dumper_t *wd)
 {
+   if (wd->sampler != NULL && wd->model != NULL) {
+      model_remove_sampler(wd->model, wd->sampler);
+      wd->sampler = NULL;
+   }
+
+   for (unsigned i = 0; i < wd->mem_roots.count; i++) {
+      fst_mem_node_free(&(wd->mem_roots.items[i]->root));
+      free(wd->mem_roots.items[i]);
+   }
+   ACLEAR(wd->mem_roots);
+
    for (int i = 0; i < wd->dumped.count; i++) {
       free(wd->dumped.items[i]->shadow);
       free(wd->dumped.items[i]);

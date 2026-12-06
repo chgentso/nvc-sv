@@ -2,7 +2,7 @@ set -xe
 
 # Struct, interface and modport ports of a child instance are dumped as
 # aliases of the connected data, with the same signals and values in every
-# engine.  Unpacked structures are in memory and produce a one-time note.
+# engine.  Unpacked structures are dumped as struct scopes via the sampler.
 
 cat >wavevlogport3.sv <<'EOS'
 typedef struct packed { logic [3:0] a; logic b; } ps_t;
@@ -56,6 +56,7 @@ grep -q 'wavevlogport3\.u\.pc 00011' auto.dump
 grep -q 'wavevlogport3\.u\.cnt\[2:0\] ' auto.dump
 grep -q 'wavevlogport3\.pso 00010' auto.dump
 
-# Unpacked structure: not dumped, one note
-! grep -q 'wavevlogport3\.us' auto.dump
-grep -c 'unpacked structures and unions are not dumped' auto.err | grep -qx 1
+# Unpacked structure: dumped as struct scope with members, no skip note
+grep -q 'wavevlogport3\.us\.a\[3:0\] 0011' auto.dump
+grep -q 'wavevlogport3\.us\.b 1' auto.dump
+if grep -q 'unpacked structures and unions are not dumped' auto.err; then exit 1; fi
