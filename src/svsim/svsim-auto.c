@@ -124,6 +124,7 @@ typedef struct {
    uint32_t         ngroups;
    uint32_t         cells;      // Instances of leaf cells (body_is_cell)
    uint32_t         nl_insts;   // Instances other than of primitives
+   unsigned         in_cell;    // Depth inside a leaf cell being walked
    bool             child_svsim;
    A(vlog_node_t)   bodies;
    A(vlog_node_t)   small;      // Bodies of small subtrees below
@@ -265,20 +266,21 @@ static bool cell_scan(tree_t b, const auto_limits_t *lim, uint32_t *stmts,
       vlog_node_t cb = block_body(s);
       if (cb == NULL || block_is_shim(s))
          return false;
-      else if (vlog_flags(cb) & VLOG_F_GEN_BODY) {
+      else if ((vlog_flags(cb) & VLOG_F_GEN_BODY) || !body_is_primitive(cb)) {
+         // A cell made of another cell (a flip-flop around its core): the
+         // two together are small
          if (!cell_scan(s, lim, stmts, bits))
             return false;
       }
-      else if (!body_is_primitive(cb))
-         return false;
    }
 
    return true;
 }
 
 // A leaf cell of a netlist: a small body with no instances but of
-// primitives (D3 of the netlist plan: at most NVC_SV_AUTO_CELL_STMTS
-// statements and NVC_SV_AUTO_CELL_BITS declared bits)
+// primitives and of other such cells (D3 of the netlist plan: at most
+// NVC_SV_AUTO_CELL_STMTS statements and NVC_SV_AUTO_CELL_BITS declared bits
+// in all)
 static bool body_is_cell(tree_t b, vlog_node_t body, auto_body_t *info,
                          const auto_limits_t *lim)
 {
@@ -742,6 +744,7 @@ static void walk_unit(auto_unit_t *u, level_list_t *stack, tree_t b,
    };
    APUSH(*stack, l);
 
+   bool in_cell = false;
    if (!gen) {
       if (block_is_shim(b)) {
          // Mixed-language shims run in islands whatever the engine
@@ -753,13 +756,19 @@ static void walk_unit(auto_unit_t *u, level_list_t *stack, tree_t b,
 
       // A netlist is mostly instances of small leaf cells; an instance of
       // a primitive is part of the cell that contains it
-      if (!body_is_primitive(body)) {
+      // (a cell made of another cell is one cell)
+      if (!body_is_primitive(body) && u->in_cell == 0) {
          const auto_limits_t lim = auto_limits();
          u->nl_insts++;
-         if (body_is_cell(b, body, info, &lim))
+         if (!is_root && body_is_cell(b, body, info, &lim)) {
             u->cells++;
+            in_cell = true;
+         }
       }
    }
+
+   if (in_cell)
+      u->in_cell++;
 
    const int nstmts = tree_stmts(b);
    for (int i = 0; i < nstmts; i++) {
@@ -767,6 +776,9 @@ static void walk_unit(auto_unit_t *u, level_list_t *stack, tree_t b,
       if (tree_kind(s) == T_BLOCK)
          walk_unit(u, stack, s, false);
    }
+
+   if (in_cell)
+      u->in_cell--;
 
    auto_level_t *top = &(stack->items[stack->count - 1]);
    if (top->maps != NULL)
