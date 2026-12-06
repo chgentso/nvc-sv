@@ -943,6 +943,19 @@ static void collect_stmt_writes_ext(analyze_ctx_t *ctx, vlog_node_t stmt)
 
 static bool gate_flat_ok(analyze_ctx_t *ctx, vlog_node_t s);
 
+static bool specify_has_checks(vlog_node_t s)
+{
+   // Path delays and specparams are not simulated, so a specify block is
+   // only a process when it holds a timing check (see elab_verilog_stmts)
+   const int nstmts = vlog_stmts(s);
+   for (int i = 0; i < nstmts; i++) {
+      if (vlog_kind(vlog_stmt(s, i)) == V_TCHECK)
+         return true;
+   }
+
+   return false;
+}
+
 static void prescan_stmt_drivers(analyze_ctx_t *ctx, vlog_node_t s,
                                  bool in_generate)
 {
@@ -1060,6 +1073,8 @@ static void prescan_stmt_drivers(analyze_ctx_t *ctx, vlog_node_t s,
       }
       // Fall-through
    case V_SPECIFY:
+      if (vlog_kind(s) == V_SPECIFY && !specify_has_checks(s))
+         break;
       {
          ref_scan_t rs = {
             .ctx              = ctx,
@@ -5073,6 +5088,10 @@ static void check_all_procs(analyze_ctx_t *ctx)
          // The template of an array of gate instances is not elaborated
          // (vlog_trans added one gate per element)
          if (vlog_gate_dimension(s) != NULL)
+            continue;
+         break;
+      case V_SPECIFY:
+         if (!specify_has_checks(s))
             continue;
          break;
       default:
