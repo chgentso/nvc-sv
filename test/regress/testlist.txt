@@ -3800,6 +3800,7 @@ vlog_nl_gatearr shell
 vlog_nl_cellcache1 shell
 vlog_nl_xflush shell
 vlog_attr_empty1 verilog
+vlog_inout_varsel1 verilog
 vlog_constvar1  verilog,gold
 vlog_constvar2  shell
 vpi_portbit1    shell

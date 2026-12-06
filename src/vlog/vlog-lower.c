@@ -6474,7 +6474,11 @@ static void vlog_assign_variable_raw(vlog_gen_t *g, vlog_node_t target,
             mir_value_t pos = mir_build_add(g->mu, t_offset,
                                             mir_const(g->mu, t_offset, offset),
                                             lvalues[i].src_offset);
-            mir_value_t src = mir_build_array_ref(g->mu, unpacked, pos);
+            // A single bit of the value is not an array: the offset is
+            // zero whenever there is something to assign
+            mir_value_t src = unpacked;
+            if (mir_is(g->mu, src, MIR_TYPE_POINTER))
+               src = mir_build_array_ref(g->mu, unpacked, pos);
 
             src = vlog_lvalue_source(g, &(lvalues[i]), src);
 
