@@ -94,6 +94,7 @@ typedef struct {
    bool                      ext_written;
    bool                      level_watched;
    uint32_t                  driver_count;
+   uint32_t                  init_write_count;
    vlog_node_t               tri_pull_stmt;
    island_sig_eject_reason_t eject_reason;
 } sig_meta_t;
@@ -801,46 +802,78 @@ static bool init_expr_const(vlog_node_t v)
 // initial value of their own to constants, with blocking assignments:
 // svsim runs it as a cone at time zero (island_proc_t init), as the kernel
 // would run the block then
+static bool init_stmt_ok(const analyze_ctx_t *ctx, vlog_node_t stmt,
+                         hset_t *seen_decls, int *n_assigns)
+{
+   switch (vlog_kind(stmt)) {
+   case V_EMPTY:
+      return true;
+   case V_SEQ_BLOCK:
+      if (vlog_decls(stmt) > 0 || (vlog_flags(stmt) & VLOG_F_NAMED_DISABLE))
+         return false;
+      for (int i = 0; i < vlog_stmts(stmt); i++) {
+         if (!init_stmt_ok(ctx, vlog_stmt(stmt, i), seen_decls, n_assigns))
+            return false;
+      }
+      return true;
+   case V_BASSIGN:
+      {
+         if (vlog_has_delay(stmt) || !init_expr_const(vlog_value(stmt)))
+            return false;
+
+         vlog_node_t t = vlog_target(stmt);
+         if (vlog_kind(t) != V_REF || !vlog_has_ref(t))
+            return false;
+
+         vlog_node_t d = vlog_ref(t);
+         if (vlog_kind(d) != V_VAR_DECL || vlog_has_value(d))
+            return false;
+
+         const int idx = find_sig_idx(ctx, d);
+         if (idx < 0 || !ctx->sigs[idx].eligible || ctx->sigs[idx].nelems != 1)
+            return false;
+
+         if (hset_contains(seen_decls, d))
+            return false;
+         hset_insert(seen_decls, d);
+         (*n_assigns)++;
+         return true;
+      }
+   default:
+      return false;
+   }
+}
+
+static void init_mark_writes(analyze_ctx_t *ctx, vlog_node_t stmt)
+{
+   switch (vlog_kind(stmt)) {
+   case V_SEQ_BLOCK:
+      for (int i = 0; i < vlog_stmts(stmt); i++)
+         init_mark_writes(ctx, vlog_stmt(stmt, i));
+      break;
+   case V_BASSIGN:
+      {
+         const int idx = find_sig_idx(ctx, vlog_ref(vlog_target(stmt)));
+         if (idx >= 0)
+            ctx->sigs[idx].init_write_count++;
+      }
+      break;
+   default:
+      break;
+   }
+}
+
 static bool init_block_ok(const analyze_ctx_t *ctx, vlog_node_t s)
 {
    if (vlog_stmts(s) != 1)
       return false;
 
-   vlog_node_t b = vlog_stmt(s, 0);
-   const bool block = vlog_kind(b) == V_SEQ_BLOCK;
-   if (block && (vlog_decls(b) > 0 || (vlog_flags(b) & VLOG_F_NAMED_DISABLE)))
-      return false;
-
-   const int n = block ? vlog_stmts(b) : 1;
-   if (n == 0)
-      return false;
-
-   for (int i = 0; i < n; i++) {
-      vlog_node_t a = block ? vlog_stmt(b, i) : b;
-      if (vlog_kind(a) != V_BASSIGN || vlog_has_delay(a)
-          || !init_expr_const(vlog_value(a)))
-         return false;
-
-      vlog_node_t t = vlog_target(a);
-      if (vlog_kind(t) != V_REF || !vlog_has_ref(t))
-         return false;
-
-      vlog_node_t d = vlog_ref(t);
-      if (vlog_kind(d) != V_VAR_DECL || vlog_has_value(d))
-         return false;
-
-      const int idx = find_sig_idx(ctx, d);
-      if (idx < 0 || !ctx->sigs[idx].eligible || ctx->sigs[idx].nelems != 1)
-         return false;
-
-      for (int j = 0; j < i; j++) {
-         vlog_node_t t2 = vlog_target(vlog_stmt(b, j));
-         if (vlog_ref(t2) == d)
-            return false;
-      }
-   }
-
-   return true;
+   hset_t *seen = hset_new(8);
+   int n_assigns = 0;
+   const bool ok = init_stmt_ok(ctx, vlog_stmt(s, 0), seen, &n_assigns)
+      && n_assigns > 0;
+   hset_free(seen);
+   return ok;
 }
 
 static void collect_stmt_writes_ext_rec(analyze_ctx_t *ctx, vlog_node_t stmt,
@@ -1027,6 +1060,7 @@ static void prescan_stmt_drivers(analyze_ctx_t *ctx, vlog_node_t s,
          if (ctx->init_stmts == NULL)
             ctx->init_stmts = hset_new(16);
          hset_insert(ctx->init_stmts, s);
+         init_mark_writes(ctx, vlog_stmt(s, 0));
          break;
       }
       // Fall-through
@@ -3999,8 +4033,13 @@ static bool sensitivity_covers_reads(analyze_ctx_t *ctx, vlog_node_t ctrl,
 
    bool ok = true;
    for (uint32_t i = 0; i < pm->reads.count && ok; i++) {
-      if (!hset_contains(sens, (void *)(uintptr_t)(pm->reads.items[i] + 1)))
-         ok = false;
+      const uint32_t ri = pm->reads.items[i];
+      if (!hset_contains(sens, (void *)(uintptr_t)(ri + 1))) {
+         const sig_meta_t *sm = &(ctx->sigs[ri]);
+         if (!(ctx->flat && sm->init_write_count == 1 && sm->driver_count == 0
+               && !sm->ext_written && !sm->is_input_port))
+            ok = false;
+      }
    }
 
    hset_free(sens);
@@ -4595,6 +4634,28 @@ static bool report_stmt_is_uncond(vlog_node_t v)
    }
 }
 
+static bool check_init_stmt(check_ctx_t *cc, proc_meta_t *pm, vlog_node_t stmt)
+{
+   switch (vlog_kind(stmt)) {
+   case V_EMPTY:
+      return true;
+   case V_SEQ_BLOCK:
+      for (int i = 0; i < vlog_stmts(stmt); i++) {
+         if (!check_init_stmt(cc, pm, vlog_stmt(stmt, i)))
+            return false;
+      }
+      return true;
+   case V_BASSIGN:
+      pm->node_count++;
+      if (!check_lvalue(cc, vlog_target(stmt), false, false))
+         return false;
+      record_lvalue_write_ranges(cc, vlog_target(stmt));
+      return true;
+   default:
+      return false;
+   }
+}
+
 static void check_init_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
                             vlog_node_t s)
 {
@@ -4608,17 +4669,7 @@ static void check_init_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
       .allow_mod_bassign = true,
    };
 
-   vlog_node_t b = vlog_stmt(s, 0);
-   const bool block = vlog_kind(b) == V_SEQ_BLOCK;
-   const int n = block ? vlog_stmts(b) : 1;
-   bool ok = true;
-   for (int i = 0; i < n && ok; i++) {
-      vlog_node_t a = block ? vlog_stmt(b, i) : b;
-      pm->node_count++;
-      ok = check_lvalue(&cc, vlog_target(a), false, false);
-      if (ok)
-         record_lvalue_write_ranges(&cc, vlog_target(a));
-   }
+   const bool ok = check_init_stmt(&cc, pm, vlog_stmt(s, 0));
 
    if (ok) {
       pm->eligible = true;

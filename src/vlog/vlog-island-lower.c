@@ -383,6 +383,8 @@ static void m2_check_subtree(vlog_node_t root, m2_check_t *mc)
    vlog_visit_prepost(root, m2_check_pre_cb, m2_check_post_cb, mc);
 }
 
+static void m2_check_init_stmt(vlog_node_t stmt, m2_check_t *mc);
+
 static bool m2_proc_eligible(const vlog_island_t *isl,
                              const island_proc_t *ip, hash_t *sig_map,
                              mir_unit_t *inst_mu)
@@ -467,14 +469,7 @@ static bool m2_proc_eligible(const vlog_island_t *isl,
    }
    else if (ip->init) {
       // Blocking assignments of constants (init_block_ok)
-      vlog_node_t b = vlog_stmt(ip->stmt, 0);
-      const bool block = vlog_kind(b) == V_SEQ_BLOCK;
-      const int n = block ? vlog_stmts(b) : 1;
-      for (int i = 0; i < n; i++) {
-         vlog_node_t a = block ? vlog_stmt(b, i) : b;
-         m2_check_subtree(vlog_target(a), &mc);
-         m2_check_subtree(vlog_value(a), &mc);
-      }
+      m2_check_init_stmt(vlog_stmt(ip->stmt, 0), &mc);
    }
    else if (vlog_kind(ip->stmt) == V_GATE_INST) {
       // The terminals of a gate primitive (gate_flat_ok)
@@ -505,6 +500,25 @@ static bool m2_proc_eligible(const vlog_island_t *isl,
    hset_free(mc.checked_funcs);
    ACLEAR(mc.active_funcs);
    return ok;
+}
+
+static void m2_check_init_stmt(vlog_node_t stmt, m2_check_t *mc)
+{
+   switch (vlog_kind(stmt)) {
+   case V_EMPTY:
+      break;
+   case V_SEQ_BLOCK:
+      for (int i = 0; i < vlog_stmts(stmt); i++)
+         m2_check_init_stmt(vlog_stmt(stmt, i), mc);
+      break;
+   case V_BASSIGN:
+      m2_check_subtree(vlog_target(stmt), mc);
+      m2_check_subtree(vlog_value(stmt), mc);
+      break;
+   default:
+      mc->ok = false;
+      break;
+   }
 }
 
 bool vlog_island_proc_lowerable(const vlog_island_t *isl,

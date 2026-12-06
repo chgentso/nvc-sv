@@ -51628,6 +51628,24 @@ static mir_value_t vlog_svsim_apply_tri_pull(vlog_gen_t *g, mir_value_t val,
    return mir_build_pack(g->mu, t_vec4, tmp);
 }
 
+static void vlog_svsim_lower_init_stmt(vlog_gen_t *g, vlog_node_t stmt)
+{
+   switch (vlog_kind(stmt)) {
+   case V_EMPTY:
+      break;
+   case V_SEQ_BLOCK:
+      for (int i = 0; i < vlog_stmts(stmt); i++)
+         vlog_svsim_lower_init_stmt(g, vlog_stmt(stmt, i));
+      break;
+   case V_BASSIGN:
+      vlog_assign_variable(g, vlog_target(stmt), MIR_NULL_VALUE,
+                           vlog_value(stmt));
+      break;
+   default:
+      should_not_reach_here();
+   }
+}
+
 static void vlog_lower_svsim_proc(vlog_gen_t *g, const island_proc_t *ip)
 {
    vlog_node_t s = ip->stmt;
@@ -51647,14 +51665,7 @@ static void vlog_lower_svsim_proc(vlog_gen_t *g, const island_proc_t *ip)
       vlog_svsim_delayed_assign(g, ip);
    else if (ip->kind == IPROC_ASSIGN && ip->init) {
       // An initial block of blocking assignments of constants
-      vlog_node_t b = vlog_stmt(s, 0);
-      const bool block = vlog_kind(b) == V_SEQ_BLOCK;
-      const int n = block ? vlog_stmts(b) : 1;
-      for (int i = 0; i < n; i++) {
-         vlog_node_t a = block ? vlog_stmt(b, i) : b;
-         vlog_assign_variable(g, vlog_target(a), MIR_NULL_VALUE,
-                              vlog_value(a));
-      }
+      vlog_svsim_lower_init_stmt(g, vlog_stmt(s, 0));
    }
    else if (ip->kind == IPROC_ASSIGN && vlog_kind(s) == V_GATE_INST) {
       const vlog_gate_kind_t gk = vlog_subkind(s);

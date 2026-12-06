@@ -3273,7 +3273,7 @@ static void *build_desc(svsim_model_t *m, size_t *size)
 
       const island_proc_t *ip0 = &(isl->procs[c->members.items[0]]);
       if (c->kind == SVSIM_CONE_COMB && ip0->arm_off != 0
-          && arm_partial(m, ip0)) {
+          && (arm_partial(m, ip0) || ip0->arm_recheck)) {
          assert(c->members.count == 1);
          uint32_t *t LOCAL = xmalloc_array(3 * ip0->n_arm, sizeof(uint32_t));
          for (uint32_t k = 0; k < ip0->n_arm; k++) {

@@ -50,6 +50,7 @@ typedef struct {
    bool            retry;
    bool            defer_typeparams;
    unsigned        gen_depth;
+   unsigned        in_initial;
    A(fold_saved_t) stack;
    A(vlog_node_t)  pending_funcs;
 } fold_ctx_t;
@@ -1090,6 +1091,78 @@ static vlog_node_t fold_if_generate(vlog_node_t v, fold_ctx_t *ctx)
    return NULL;   // None of the conditions are true
 }
 
+static void cond_has_call_cb(vlog_node_t v, void *context)
+{
+   bool *has_call = context;
+   switch (vlog_kind(v)) {
+   case V_USER_FCALL:
+   case V_METHOD_CALL:
+   case V_SYS_FCALL:
+      *has_call = true;
+      break;
+   default:
+      break;
+   }
+}
+
+static vlog_node_t fold_if(vlog_node_t v, fold_ctx_t *ctx)
+{
+   if (ctx->defer_typeparams || ctx->func != NULL || ctx->in_initial == 0)
+      return v;
+
+   if (vlog_flags(v) & (VLOG_F_UNIQUE | VLOG_F_UNIQUE0 | VLOG_F_PRIORITY))
+      return v;
+
+   const int nconds = vlog_conds(v);
+   for (int i = 0; i < nconds; i++) {
+      vlog_node_t c = vlog_cond(v, i);
+      if (vlog_has_value(c)) {
+         vlog_node_t cond = vlog_value(c);
+         bool has_call = false;
+         vlog_visit(cond, cond_has_call_cb, &has_call);
+         if (has_call)
+            return v;
+
+         const fold_state_t st = get_fold_state(cond, ctx);
+         if (st > FOLD_POSSIBLE)
+            return v;
+
+         vlog_node_t value = st == FOLD_CONST ? cond
+            : fold_call_thunk(cond, ctx);
+         if (value == NULL)
+            return v;
+
+         int64_t ival;
+         if (!vlog_get_const(value, &ival))
+            return v;
+         if (ival == 0)
+            continue;
+      }
+
+      const int nstmts = vlog_stmts(c);
+      if (nstmts == 0) {
+         vlog_node_t e = vlog_new(V_SEQ_BLOCK);
+         vlog_set_loc(e, vlog_loc(v));
+         return e;
+      }
+      else if (nstmts == 1) {
+         vlog_node_t s = vlog_stmt(c, 0);
+         return vlog_kind(s) == V_IF ? fold_if(s, ctx) : s;
+      }
+      else {
+         vlog_node_t blk = vlog_new(V_SEQ_BLOCK);
+         vlog_set_loc(blk, vlog_loc(c));
+         for (int j = 0; j < nstmts; j++)
+            vlog_add_stmt(blk, vlog_stmt(c, j));
+         return blk;
+      }
+   }
+
+   vlog_node_t e = vlog_new(V_SEQ_BLOCK);
+   vlog_set_loc(e, vlog_loc(v));
+   return e;
+}
+
 static vlog_node_t fold_func_decl(vlog_node_t v, fold_ctx_t *ctx)
 {
    assert(ctx->func == v);
@@ -1224,6 +1297,8 @@ static void vlog_fold_pre_cb(vlog_node_t v, void *context)
 
    if (vlog_kind(v) == V_GEN_BLOCK)
       ctx->gen_depth++;
+   else if (vlog_kind(v) == V_INITIAL)
+      ctx->in_initial++;
 
    if (vlog_kind(v) == V_FUNC_DECL) {
       if (ctx->func != NULL) {
@@ -1242,6 +1317,8 @@ static vlog_node_t vlog_fold_post_cb(vlog_node_t v, void *context)
    fold_ctx_t *fctx = context;
    if (vlog_kind(v) == V_GEN_BLOCK && fctx->gen_depth > 0)
       fctx->gen_depth--;
+   else if (vlog_kind(v) == V_INITIAL && fctx->in_initial > 0)
+      fctx->in_initial--;
 
    switch (vlog_kind(v)) {
    case V_BINARY:
@@ -1315,6 +1392,8 @@ static vlog_node_t vlog_fold_post_cb(vlog_node_t v, void *context)
       return fold_cast(v, context);
    case V_IF_GENERATE:
       return fold_if_generate(v, context);
+   case V_IF:
+      return fold_if(v, context);
    case V_FUNC_DECL:
       return fold_func_decl(v, context);
    case V_USER_FCALL:
