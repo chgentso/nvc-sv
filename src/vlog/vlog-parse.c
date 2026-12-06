@@ -16735,8 +16735,14 @@ static void p_tf_item_declaration(vlog_node_t tf)
    case tOUTPUT:
    case tINOUT:
    case tREF:
-   case tCONST:
       p_tf_port_declaration(tf);
+      break;
+   case tCONST:
+      // const ref is a port direction, otherwise a constant variable
+      if (peek_nth(2) == tREF)
+         p_tf_port_declaration(tf);
+      else
+         p_block_item_declaration(tf);
       break;
    default:
       p_block_item_declaration(tf);
