@@ -1096,6 +1096,9 @@ static void prescan_stmt_drivers(analyze_ctx_t *ctx, vlog_node_t s,
 
             // A configuration may bind each instance to another module
             vlog_node_t mod = vlog_island_inst_mod(s, inst);
+
+            // The first port of a UDP is its output, the others inputs
+            const bool udp_inst = mod != NULL && vlog_kind(mod) == V_PRIMITIVE;
             if (mod != NULL && vlog_kind(mod) != V_MODULE)
                mod = NULL;
 
@@ -1147,7 +1150,11 @@ static void prescan_stmt_drivers(analyze_ctx_t *ctx, vlog_node_t s,
                }
 
                bool is_in = false, is_out = false;
-               if (port != NULL && vlog_kind(port) == V_PORT_DECL) {
+               if (udp_inst && !seen_named) {
+                  is_out = p == 0;
+                  is_in = !is_out;
+               }
+               else if (port != NULL && vlog_kind(port) == V_PORT_DECL) {
                   switch (vlog_subkind(port)) {
                   case V_PORT_INPUT:  is_in = true; break;
                   case V_PORT_OUTPUT: is_out = true; break;
@@ -1166,7 +1173,7 @@ static void prescan_stmt_drivers(analyze_ctx_t *ctx, vlog_node_t s,
                   .ctx              = ctx,
                   .mark_ext_read    = is_in,
                   .mark_ext_written = is_out,
-                  .add_driver       = (port != NULL && is_out),
+                  .add_driver       = ((port != NULL || udp_inst) && is_out),
                };
                vlog_visit(vlog_value(conn), scan_refs_cb, &rs);
             }
