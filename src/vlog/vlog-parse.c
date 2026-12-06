@@ -26028,10 +26028,37 @@ static void p_polarity_operator(void)
    (void)one_of(tPLUS, tMINUS);
 }
 
+static void p_path_data_source(void)
+{
+   // ( list_of_path_outputs [ polarity_operator ] : data_source_expression )
+
+   BEGIN("path data source");
+
+   consume(tLPAREN);
+
+   p_list_of_path_outputs(NULL);
+
+   if (scan(tPLUS, tMINUS)) {
+      (void)p_polarity_operator();
+      consume(tCOLON);
+   }
+   else if (scan(tINDEXPOS, tINDEXNEG))
+      consume(peek());  // Lexing ambiguity with +: and -:
+   else
+      consume(tCOLON);
+
+   (void)p_expression();
+
+   consume(tRPAREN);
+}
+
 static vlog_node_t p_parallel_path_description(vlog_node_t head)
 {
    // ( specify_input_terminal_descriptor [ polarity_operator ]
    //     => specify_output_terminal_descriptor )
+   //
+   // The data source form of an edge sensitive path is also accepted
+   // without an edge identifier
 
    EXTEND("parallel path description");
 
@@ -26040,7 +26067,10 @@ static vlog_node_t p_parallel_path_description(vlog_node_t head)
 
    consume(tASSOC);
 
-   (void)p_specify_terminal_descriptor();
+   if (peek() == tLPAREN)
+      p_path_data_source();
+   else
+      (void)p_specify_terminal_descriptor();
 
    consume(tRPAREN);
    return NULL;
@@ -26059,7 +26089,10 @@ static vlog_node_t p_full_path_description(vlog_node_t head)
 
    consume(tTIMESGT);
 
-   p_list_of_path_outputs(NULL);
+   if (peek() == tLPAREN)
+      p_path_data_source();
+   else
+      p_list_of_path_outputs(NULL);
 
    consume(tRPAREN);
    return NULL;
