@@ -82,3 +82,8 @@ grep -q '^137: kr=0111 r=1000 pr\[2\]=0011$' woff.release2
 # stays unknown
 run comb1 "1 force aa[1] 1" "wisl wf"
 grep -q '^1: clk=0 .* aa=1x ' woff.comb1
+
+# A release of a packed signal gives the bits that are forced the value of
+# the drivers: the others keep the value put on them
+run release3 "11 force kr[0] 1; 21 put kr[2] 0; 21 release kr" "wisl wf"
+grep -q '^21: kr=1000 ' woff.release3

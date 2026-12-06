@@ -7575,6 +7575,11 @@ static void release_packed(rt_model_t *m, rt_signal_t *s, uint32_t msb_off,
    const int nwords = (width + 63) / 64;
    const bool is4 = !!(s->shared.flags & SIG_F_PACKED4);
 
+   // Only the bits that are forced take the value of the drivers: a
+   // release of the others changes nothing (as release_signal_now)
+   uint64_t was_buf[4];
+   uint64_t *was = nwords <= ARRAY_LEN(was_buf)
+      ? was_buf : xmalloc_array(nwords, sizeof(uint64_t));
    const uint32_t lsb_off = width - msb_off - count;
    const int w0 = lsb_off / 64;
    const int w1 = (lsb_off + count - 1) / 64;
@@ -7584,6 +7589,7 @@ static void release_packed(rt_model_t *m, rt_signal_t *s, uint32_t msb_off,
       const uint32_t span = d_end - d_start + 1;
       const uint64_t wmask = (span == 64)
          ? ~UINT64_C(0) : (((UINT64_C(1) << span) - 1) << d_start);
+      was[w] = pf->mask[w] & wmask;
       pf->mask[w] &= ~wmask;
    }
 
@@ -7603,6 +7609,8 @@ static void release_packed(rt_model_t *m, rt_signal_t *s, uint32_t msb_off,
        && (s->shared.flags & SIG_F_REGISTER)) {
       if (!any_forced)
          s->shared.flags &= ~SIG_F_REGISTER;
+      if (was != was_buf)
+         free(was);
       return;
    }
 
@@ -7612,16 +7620,9 @@ static void release_packed(rt_model_t *m, rt_signal_t *s, uint32_t msb_off,
    uint64_t *eff_b = is4 ? eff_a + nwords : NULL;
    uint64_t *last_a = (uint64_t *)(s->shared.data + s->shared.size);
 
-   const uint64_t *fmask = any_forced ? pf->mask : NULL;
    bool changed = false;
    for (int w = w0; w <= w1; w++) {
-      const uint32_t d_start = (w == w0) ? (lsb_off % 64) : 0;
-      const uint32_t d_end = (w == w1) ? ((lsb_off + count - 1) % 64) : 63;
-      const uint32_t span = d_end - d_start + 1;
-      uint64_t wmask = (span == 64)
-         ? ~UINT64_C(0) : (((UINT64_C(1) << span) - 1) << d_start);
-      if (fmask != NULL)
-         wmask &= ~fmask[w];
+      const uint64_t wmask = was[w];
       if ((eff_a[w] ^ drv_a[w]) & wmask)
          changed = true;
       if (is4 && ((eff_b[w] ^ drv_b[w]) & wmask))
@@ -7634,13 +7635,7 @@ static void release_packed(rt_model_t *m, rt_signal_t *s, uint32_t msb_off,
       if (likely(!already_delta))
          memcpy(last_a, eff_a, s->shared.size);
       for (int w = w0; w <= w1; w++) {
-         const uint32_t d_start = (w == w0) ? (lsb_off % 64) : 0;
-         const uint32_t d_end = (w == w1) ? ((lsb_off + count - 1) % 64) : 63;
-         const uint32_t span = d_end - d_start + 1;
-         uint64_t wmask = (span == 64)
-            ? ~UINT64_C(0) : (((UINT64_C(1) << span) - 1) << d_start);
-         if (fmask != NULL)
-            wmask &= ~fmask[w];
+         const uint64_t wmask = was[w];
          const uint64_t oa = eff_a[w];
          const uint64_t ob = is4 ? eff_b[w] : 0;
          eff_a[w] = (eff_a[w] & ~wmask) | (drv_a[w] & wmask);
@@ -7657,6 +7652,8 @@ static void release_packed(rt_model_t *m, rt_signal_t *s, uint32_t msb_off,
 
    if (!any_forced)
       s->shared.flags &= ~SIG_F_REGISTER;
+   if (was != was_buf)
+      free(was);
 }
 
 static bool heap_delete_ptr_cb(uint64_t key, void *value, void *ctx)
