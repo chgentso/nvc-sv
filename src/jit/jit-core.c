@@ -1902,6 +1902,16 @@ void jit_tier_up(jit_func_t *f)
 {
    assert(f->hotness <= 0);
 
+   if (jit_is_silent(f->jit)) {
+      // Speculative constant folding relies on the depth guard in
+      // jit_interp to stop unbounded recursion.  Native code has no such
+      // guard and a compile thread may install it at any point, so the
+      // outcome would depend on timing: stay in the interpreter and tier
+      // up at the next call outside constant folding
+      f->hotness = 1;
+      return;
+   }
+
    jit_tier_t *tier = atomic_xchg(&f->next_tier, NULL);
    if (tier == NULL)
       return;
