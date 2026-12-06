@@ -135,6 +135,7 @@ static const char *type_mask_str(type_mask_t tm)
    case TM(DT_SHORTINT): return "shortint";
    case TM(DT_REAL): return "real";
    case TM(DT_SHORTREAL): return "shortreal";
+   case TM(DT_REALTIME): return "realtime";
    case TM(DT_TIME): return "time";
    case TM(DT_STRING): return "string";
    case TM(DT_DYNARRAY): return "dynamic array";
@@ -4824,6 +4825,12 @@ static type_mask_t vlog_check_binary(vlog_node_t v)
       error_at(vlog_loc(v), "operator cannot be applied to an associative "
                "array");
       return TM_ERROR;
+   }
+
+   if ((lmask & TM_REAL) && (rmask & TM_REAL)) {
+      // real, shortreal and realtime operands mix freely (6.12)
+      lmask |= TM_REAL;
+      rmask |= TM_REAL;
    }
 
    if ((lmask & TM_REAL) && (rmask & TM_INTEGRAL))
