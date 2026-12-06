@@ -200,9 +200,16 @@ details of each option.  Known limits are in [TODO.md](TODO.md).
   reject limit (the delay unless `PATHPULSE$` says otherwise) is rejected.
   `--delay=min|typ|max` chooses the value of every `min:typ:max` expression
   (delays of gates, nets, assignments and statements, paths, parameters;
-  default `typ`; widths use `typ` when a unit is analysed).  `--no-timing-checks` skips the checks and their notifier updates
+  default `typ`; widths use `typ` when a unit is analysed).
+  `--no-timing-checks` skips the checks and their notifier updates
   and keeps the path delays; `--no-specify` ignores the whole block.  They
-  are elaboration options (also accepted globally).  The path delays of an
+  are elaboration options (also accepted globally).  The delayed reference
+  and data signals named by `$setuphold` and `$recrem` (31.9) are always
+  driven: copies of the signals of the check, delayed by the least amounts
+  that make the limits non-negative when a limit is negative (limits that
+  need a module parameter are not examined), and plain copies with either
+  option.  Such a signal passes any pulse and its driver stays in the
+  kernel.  The path delays of an
   instance are kept in its output port connection, not in the body shared
   by instances, and are applied by a kernel process of the instance:
   the RTL islands and svsim match the kernel because the delay of a path
