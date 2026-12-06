@@ -521,6 +521,8 @@ int64_t crv_generated(crv_op_t op, const int64_t *args)
       return crv_array_reduce(c, args[1], args[2], args[3], args[4],
                               crv_flags_width(args[5]),
                               crv_flags_signed(args[5]));
+   case CRV_OP_ARRAY_UNIQUE_COUNT:
+      return crv_array_unique_count(c, args[1], args[2], args[3]);
    case CRV_OP_ARRAY_ELEM:
       return crv_array_elem(c, args[1], args[2]);
    case CRV_OP_SET_NEW:

@@ -703,6 +703,17 @@ crv_node_t crv_array_reduce(crv_t *c, crv_binary_t op, crv_array_t a,
    return add_node(c, n);
 }
 
+crv_node_t crv_array_unique_count(crv_t *c, crv_array_t a,
+                                  crv_node_t index, crv_node_t key)
+{
+   if (!array_valid(c, a))
+      return crv_const(c, 0, 32, true);
+
+   node_t n = { .kind = N_AUNIQUE, .width = 32, .sgn = true,
+                .a = index, .b = key, .aux = a, .inst = true };
+   return add_node(c, n);
+}
+
 crv_set_t crv_set_new(crv_t *c)
 {
    cset_t s = { 0 };
@@ -1722,6 +1733,7 @@ static void visit(const crv_t *c, int n, visit_fn fn, void *ctx)
       visit(c, nd->a, fn, ctx);
       break;
    case N_AREDUCE:
+   case N_AUNIQUE:
       visit(c, nd->b, fn, ctx);
       break;
    case N_COND:
@@ -1760,7 +1772,7 @@ static void collect_vars_cb(void *ctx, const node_t *nd, int n)
    if (nd->kind == N_VAR && nd->aux >= 0 && (unsigned)nd->aux < m->count)
       m->vars[nd->aux] = true;
    else if ((nd->kind == N_AELEM || nd->kind == N_ASIZE || nd->kind == N_ASUM
-             || nd->kind == N_AREDUCE)
+             || nd->kind == N_AREDUCE || nd->kind == N_AUNIQUE)
             && nd->aux >= 0 && (unsigned)nd->aux < m->acount)
       m->arrs[nd->aux] = true;
 }
@@ -1773,7 +1785,7 @@ static void mention_vars_cb(void *ctx, const node_t *nd, int n)
        && m->vars[nd->aux])
       m->found = true;
    else if ((nd->kind == N_AELEM || nd->kind == N_ASIZE || nd->kind == N_ASUM
-             || nd->kind == N_AREDUCE)
+             || nd->kind == N_AREDUCE || nd->kind == N_AUNIQUE)
             && nd->aux >= 0 && (unsigned)nd->aux < m->acount
             && m->arrs[nd->aux])
       m->found = true;
@@ -1970,6 +1982,106 @@ static int inst(ictx_t *I, int n)
          return res;
       }
 
+   case N_AUNIQUE:
+      {
+         const unsigned sz = I->sizes[nd.aux];
+         if (sz == 0)
+            return mk_const(c, 0, 32, true);
+         if (sz == 1)
+            return mk_const(c, 1, 32, true);
+         if (I->nb >= MAX_BIND) {
+            I->toobig = true;
+            return mk_fail(c);
+         }
+
+         const int idx_id = c->nodes[nd.a].aux;
+         const int slot = I->nb++;
+         I->bidx[slot] = idx_id;
+
+         int *keys = xmalloc_array(sz, sizeof(int));
+         for (unsigned k = 0; k < sz; k++) {
+            I->bval[slot] = k;
+            int t = inst(I, nd.b);
+            if (I->toobig) {
+               I->nb--;
+               free(keys);
+               return mk_fail(c);
+            }
+            keys[k] = t;
+         }
+         I->nb--;
+
+         const int zero = mk_const(c, 0, 32, true);
+         const int one = mk_const(c, 1, 32, true);
+         int *terms = xmalloc_array(sz, sizeof(int));
+         terms[0] = one;
+
+         for (unsigned i = 1; i < sz; i++) {
+            if (c->nnodes > MAX_NODES) {
+               I->toobig = true;
+               free(keys);
+               free(terms);
+               return mk_fail(c);
+            }
+
+            const node_t *ki = &c->nodes[keys[i]];
+            const bool ki_const = ki->kind == N_CONST && ki->width <= 64;
+            const i128 ki_val = ki_const ? mathv(ki->val, ki->sgn) : 0;
+
+            bool always_dup = false;
+            int dup = -1;
+            for (unsigned j = 0; j < i; j++) {
+               const node_t *kj = &c->nodes[keys[j]];
+               if (ki_const && kj->kind == N_CONST && kj->width <= 64) {
+                  if (mathv(kj->val, kj->sgn) == ki_val) {
+                     always_dup = true;
+                     break;
+                  }
+                  continue;
+               }
+               const int eq = crv_binary(c, CRV_EQ, keys[j], keys[i],
+                                         1, false);
+               dup = dup < 0 ? eq
+                  : crv_binary(c, CRV_LOG_OR, dup, eq, 1, false);
+            }
+
+            if (always_dup)
+               terms[i] = zero;
+            else if (dup < 0)
+               terms[i] = one;
+            else
+               terms[i] = crv_cond(c, dup, zero, one);
+         }
+         free(keys);
+
+         // Balanced tree sum reduction
+         unsigned cur = sz;
+         while (cur > 1) {
+            unsigned out = 0;
+            for (unsigned k = 0; k + 1 < cur; k += 2) {
+               const int l = terms[k], r = terms[k + 1];
+               const bool fold = c->nodes[l].kind == N_CONST
+                  && c->nodes[r].kind == N_CONST;
+               const int m = crv_binary(c, CRV_ADD, l, r, 32, true);
+               if (fold) {
+                  ectx_t E = { .c = c };
+                  const int64_t v = ev(&E, m);
+                  terms[out++] = E.fail ? mk_fail(c)
+                     : mk_const(c, mathv(v, true), 32, true);
+               }
+               else
+                  terms[out++] = m;
+            }
+            if (cur & 1)
+               terms[out++] = terms[cur - 1];
+            cur = out;
+         }
+
+         const int res = terms[0];
+         free(terms);
+         return res;
+      }
+
    case N_BIN:
       {
          nd.a = inst(I, nd.a);
@@ -2097,7 +2209,8 @@ static void rsize_cb(void *ctx, const node_t *nd, int n)
 {
    (void)n;
    crv_rsize_t *r = ctx;
-   if ((nd->kind == N_AELEM || nd->kind == N_ASUM || nd->kind == N_AREDUCE)
+   if ((nd->kind == N_AELEM || nd->kind == N_ASUM || nd->kind == N_AREDUCE
+        || nd->kind == N_AUNIQUE)
        && r->c->arrays[nd->aux].size_rand)
       r->bad = true;
 }
