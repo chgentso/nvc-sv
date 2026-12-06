@@ -1440,6 +1440,9 @@ static ident_t attr_value_text(vlog_node_t e)
             return NULL;
 
          const int len = number_width(n) / 8;
+         if (len == 0)
+            return NULL;   // An identifier cannot be empty: no value
+
          char *text LOCAL = xmalloc(len + 1);
          for (int j = 0; j < len; j++)
             text[j] = number_byte(n, len - 1 - j);
