@@ -12400,7 +12400,12 @@ void rt_svsim_mark_reset_edges(rt_svsim_mgr_t *mgr)
           && svsrc && n->nelems == 1) {
          if (!(n->slink_in & SVSIM_SLINK_IN_DN)
              || svsim_slink_bit0_initev(mgr, g)) {
-            mgr->nets[g].last_clk = 3;
+            // A two-state net starts at 0, not x; one with a kernel
+            // signal is what that signal is
+            const bool two = n->sig != NULL
+               ? !!(n->sig->shared.flags & SIG_F_TWO_STATE)
+               : net_two_state(mgr, g);
+            mgr->nets[g].last_clk = two ? 0 : 3;
             svsim_edge_test(mgr, g);
          }
       }
