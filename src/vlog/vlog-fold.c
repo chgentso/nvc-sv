@@ -1105,9 +1105,17 @@ static void cond_has_call_cb(vlog_node_t v, void *context)
    }
 }
 
+static bool fold_preserve_stmts = false;
+
+void vlog_fold_set_preserve_stmts(bool on)
+{
+   fold_preserve_stmts = on;
+}
+
 static vlog_node_t fold_if(vlog_node_t v, fold_ctx_t *ctx)
 {
-   if (ctx->defer_typeparams || ctx->func != NULL || ctx->in_initial == 0)
+   if (fold_preserve_stmts || ctx->defer_typeparams || ctx->func != NULL
+       || ctx->in_initial == 0)
       return v;
 
    if (vlog_flags(v) & (VLOG_F_UNIQUE | VLOG_F_UNIQUE0 | VLOG_F_PRIORITY))

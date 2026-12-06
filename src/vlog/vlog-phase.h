@@ -231,6 +231,7 @@ typedef vlog_node_t (*vlog_find_mod_fn_t)(vlog_node_t list, vlog_node_t inst,
 bool vlog_gen_shareable(vlog_node_t loop, vlog_find_mod_fn_t find_mod,
                         void *find_ctx, const char **why, vlog_node_t *where);
 void vlog_fold(vlog_node_t mod, mir_context_t *mc, jit_t *j);
+void vlog_fold_set_preserve_stmts(bool on);
 void vlog_lint(vlog_node_t unit);
 void vlog_lint_partial(vlog_node_t unit);
 void vlog_lint_design(vlog_node_t mod);

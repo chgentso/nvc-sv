@@ -11605,10 +11605,17 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
       .pool      = pool_new(),
    };
 
+   const bool preserve_stmts =
+      cover_enabled(cover, COVER_MASK_STMT | COVER_MASK_BRANCH
+                    | COVER_MASK_EXPRESSION | COVER_MASK_ASSERTION
+                    | COVER_MASK_FUNCTIONAL);
+
    elab_sv_only_mode = has_vlog_root;
    vlog_lower_set_elab_only(has_vlog_root);
    vlog_lower_set_elaborating(true);
+   vlog_fold_set_preserve_stmts(preserve_stmts);
    call_with_model(elab_m, elab_root_cb, &ctx);
+   vlog_fold_set_preserve_stmts(false);
    vlog_lower_set_elaborating(false);
    vlog_lower_set_elab_only(false);
    elab_sv_only_mode = false;
