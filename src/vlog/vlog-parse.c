@@ -25949,6 +25949,81 @@ static vlog_node_t p_module_path_expression(void)
    return p_expression();
 }
 
+static bool path_copy_pred(vlog_node_t v, void *ctx)
+{
+   return true;
+}
+
+static vlog_node_t path_mode_cb(vlog_node_t v, void *ctx)
+{
+   // A specparam with a min:typ:max value takes the component of the mode
+   // being expanded
+
+   const int mode = *(int *)ctx;
+
+   if (vlog_kind(v) != V_REF || !vlog_has_ref(v))
+      return v;
+
+   vlog_node_t decl = vlog_ref(v);
+   if (vlog_kind(decl) != V_LOCALPARAM || !vlog_has_value(decl)
+       || !(vlog_flags(decl) & VLOG_F_SPECPARAM))
+      return v;
+
+   vlog_node_t value = vlog_value(decl);
+   if (vlog_kind(value) != V_MIN_TYP_MAX)
+      return v;
+
+   switch (mode) {
+   case 0: return vlog_left(value);
+   case 2: return vlog_right(value);
+   default: return vlog_value(value);
+   }
+}
+
+static void path_find_mtm_cb(vlog_node_t v, void *ctx)
+{
+   if (vlog_kind(v) == V_REF && vlog_has_ref(v)
+       && vlog_kind(vlog_ref(v)) == V_LOCALPARAM
+       && (vlog_flags(vlog_ref(v)) & VLOG_F_SPECPARAM)
+       && vlog_has_value(vlog_ref(v))
+       && vlog_kind(vlog_value(vlog_ref(v))) == V_MIN_TYP_MAX)
+      *(bool *)ctx = true;
+}
+
+static vlog_node_t path_mode(vlog_node_t e, int mode)
+{
+   vlog_node_t copy = vlog_copy(e, path_copy_pred, NULL);
+   return vlog_rewrite(copy, NULL, path_mode_cb, &mode);
+}
+
+static vlog_node_t path_expand_mtm(vlog_node_t e)
+{
+   // The delay of a path is chosen from min, typ and max when the design is
+   // elaborated.  A specparam which has a min:typ:max value is replaced by
+   // its components so each of the three values of the expression is kept.
+
+   bool found = false;
+   vlog_visit_only(e, path_find_mtm_cb, &found, V_REF);
+   if (!found)
+      return e;
+
+   vlog_node_t mtm = vlog_new(V_MIN_TYP_MAX);
+   vlog_set_loc(mtm, vlog_loc(e));
+
+   if (vlog_kind(e) == V_MIN_TYP_MAX) {
+      vlog_set_left(mtm, path_mode(vlog_left(e), 0));
+      vlog_set_value(mtm, path_mode(vlog_value(e), 1));
+      vlog_set_right(mtm, path_mode(vlog_right(e), 2));
+   }
+   else {
+      vlog_set_left(mtm, path_mode(e, 0));
+      vlog_set_value(mtm, path_mode(e, 1));
+      vlog_set_right(mtm, path_mode(e, 2));
+   }
+
+   return mtm;
+}
+
 // The module path being parsed: the parts of a declaration are collected
 // here and the delay value is added when the whole declaration is known
 typedef struct {
@@ -25967,7 +26042,7 @@ static void p_path_delay_expression(vlog_node_t v)
 
    BEGIN("path delay expression");
 
-   vlog_add_stmt(v, p_constant_mintypmax_expression());
+   vlog_add_stmt(v, path_expand_mtm(p_constant_mintypmax_expression()));
 }
 
 static void p_list_of_path_delay_expressions(vlog_node_t v)
@@ -26942,16 +27017,16 @@ static void p_pulse_control_specparam(vlog_node_t parent)
    consume(tEQ);
 
    if (optional(tLPAREN)) {
-      vlog_add_stmt(v, p_constant_mintypmax_expression());
+      vlog_add_stmt(v, path_expand_mtm(p_constant_mintypmax_expression()));
 
       if (optional(tCOMMA))
-         vlog_add_stmt(v, p_constant_mintypmax_expression());
+         vlog_add_stmt(v, path_expand_mtm(p_constant_mintypmax_expression()));
 
       consume(tRPAREN);
    }
    else {
       // Accepted by other simulators and present in vendor models
-      vlog_add_stmt(v, p_constant_mintypmax_expression());
+      vlog_add_stmt(v, path_expand_mtm(p_constant_mintypmax_expression()));
    }
 
    vlog_set_loc(v, CURRENT_LOC);
