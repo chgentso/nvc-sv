@@ -1,9 +1,7 @@
 // A net that a kernel always @(...) block waits on, written by continuous
-// assignments run as cones of --sv-engine=fast: the net is published and
-// the block wakes in each time step in which it changes.  An always_comb
-// block writing such a net stays in the kernel, as the waiting block must
-// see each change it makes in one activation.  Compared with
-// --rtl-islands=off per time step.
+// assignments or a single-write-per-path always_comb run as cones of
+// --sv-engine=fast: the net is published and the block wakes in each time
+// step in which it changes.  Compared with --rtl-islands=off per time step.
 
 module pubw1_dut(input logic clk, input logic [3:0] a, output logic [3:0] q);
   wire [3:0] s;

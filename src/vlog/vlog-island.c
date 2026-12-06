@@ -364,6 +364,111 @@ static int nba_path_count(const analyze_ctx_t *ctx, vlog_node_t v, int idx)
    }
 }
 
+static int comb_write_path_count(const analyze_ctx_t *ctx, vlog_node_t v,
+                                 int idx)
+{
+   if (v == NULL)
+      return 0;
+
+   switch (vlog_kind(v)) {
+   case V_BASSIGN:
+   case V_NBASSIGN:
+   case V_OP_ASSIGN:
+   case V_PREFIX:
+   case V_POSTFIX:
+   case V_ASSIGN:
+      {
+         int site = 0;
+         A(vlog_node_t) work = AINIT;
+         APUSH(work, vlog_target(v));
+         while (work.count > 0) {
+            vlog_node_t t = work.items[--work.count];
+            switch (vlog_kind(t)) {
+            case V_BIT_SELECT:
+            case V_PART_SELECT:
+            case V_MEMBER_REF:
+               APUSH(work, vlog_value(t));
+               break;
+            case V_CONCAT:
+               for (unsigned i = 0; i < vlog_params(t); i++)
+                  APUSH(work, vlog_param(t, i));
+               break;
+            case V_REF:
+               if (vlog_has_ref(t) && find_sig_idx(ctx, vlog_ref(t)) == idx)
+                  site++;
+               break;
+            default:
+               break;
+            }
+         }
+         ACLEAR(work);
+         return site;
+      }
+   case V_ALWAYS:
+   case V_INITIAL:
+   case V_SEQ_BLOCK:
+   case V_TIMING:
+   case V_FOR_INIT:
+   case V_FOR_STEP:
+      {
+         int sum = 0;
+         for (unsigned i = 0; i < vlog_stmts(v); i++)
+            sum += comb_write_path_count(ctx, vlog_stmt(v, i), idx);
+         return sum;
+      }
+   case V_IF:
+      {
+         int most = 0;
+         for (unsigned i = 0; i < vlog_conds(v); i++) {
+            vlog_node_t c = vlog_cond(v, i);
+            int sum = 0;
+            for (unsigned j = 0; j < vlog_stmts(c); j++)
+               sum += comb_write_path_count(ctx, vlog_stmt(c, j), idx);
+            most = MAX(most, sum);
+         }
+         return most;
+      }
+   case V_CASE:
+      {
+         int most = 0;
+         for (unsigned i = 0; i < vlog_stmts(v); i++) {
+            vlog_node_t item = vlog_stmt(v, i);
+            int sum = 0;
+            for (unsigned j = 0; j < vlog_stmts(item); j++)
+               sum += comb_write_path_count(ctx, vlog_stmt(item, j), idx);
+            most = MAX(most, sum);
+         }
+         return most;
+      }
+   case V_FOR_LOOP:
+   case V_WHILE:
+   case V_DO_WHILE:
+   case V_REPEAT:
+   case V_FOREACH:
+   case V_FOREVER:
+      {
+         int sum = 0;
+         if (vlog_kind(v) == V_FOR_LOOP) {
+            if (vlog_has_left(v))
+               sum += comb_write_path_count(ctx, vlog_left(v), idx);
+            if (vlog_has_right(v))
+               sum += comb_write_path_count(ctx, vlog_right(v), idx);
+         }
+         for (unsigned i = 0; i < vlog_stmts(v); i++)
+            sum += comb_write_path_count(ctx, vlog_stmt(v, i), idx);
+         return sum > 0 ? 2 : 0;   // May run more than once
+      }
+   case V_EMPTY:
+   case V_VAR_DECL:
+   case V_LOCALPARAM:
+   case V_PARAM_DECL:
+   case V_TYPE_DECL:
+      return 0;
+   default:
+      return 2;
+   }
+}
+
 static void count_nba_sites(const analyze_ctx_t *ctx, vlog_node_t stmt,
                             uint8_t *sites)
 {
@@ -5787,12 +5892,16 @@ static void resolve_multi_drivers(analyze_ctx_t *ctx)
             }
             // A kernel always @(...) block waits on it.  With
             // --sv-engine=fast publishing the net is enough for a
-            // continuous assignment, which stores it once per evaluation
-            // (an event in every time step in which it changes); a
-            // combinational process may store it more than once in one
-            // activation, and the block must see each change (9.4.2)
+            // continuous assignment or a combinational process that
+            // writes the net at most once on every path (an event in
+            // every time step in which it changes); a combinational
+            // process that may store it more than once in one
+            // activation must stay in the kernel so the block sees
+            // each change (9.4.2)
             if (sm->level_watched
-                && (p->kind == IPROC_COMB
+                && ((p->kind == IPROC_COMB
+                     && (!ctx->flat
+                         || comb_write_path_count(ctx, p->stmt, si) > 1))
                     || (p->kind == IPROC_ASSIGN && !ctx->flat))) {
                conflict = true;
                break;
