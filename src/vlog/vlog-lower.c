@@ -27788,6 +27788,21 @@ static bool vlog_crv_type_has_resizable(vlog_node_t tnode, int depth)
    return false;
 }
 
+static bool vlog_crv_nest_has_resizable_outer(const crv_nest_t *n, int from)
+{
+   for (int i = from; i < n->nouter; i++) {
+      if (vlog_crv_level_resizable(n->levels[i]))
+         return true;
+   }
+   return false;
+}
+
+static bool vlog_crv_nest_has_nested_resizable_outer(const crv_nest_t *n)
+{
+   return n->nouter >= 2 && vlog_crv_level_resizable(n->levels[0])
+      && vlog_crv_nest_has_resizable_outer(n, 1);
+}
+
 typedef struct {
    vlog_node_t node;     // Index, or member reference
    bool        member;
@@ -28104,6 +28119,8 @@ typedef struct {
    bool           has_nested_resize;  // Inner size constraint with resizable outer
 } crv_staged_t;
 
+static bool vlog_crv_nsel(vlog_gen_t *g, vlog_node_t v, crv_nsel_t *s);
+
 static void vlog_crv_staged_cb(vlog_node_t v, void *context)
 {
    // A call with a random argument, or a size constraint on a resizable
@@ -28127,6 +28144,27 @@ static void vlog_crv_staged_cb(vlog_node_t v, void *context)
             if (vlog_crv_level_resizable(m.levels[0]))
                st->has_nested_resize = true;
          }
+         return;
+      }
+
+      vlog_node_t arr = vlog_value(v);
+      crv_nest_t nest;
+      if ((vlog_kind(arr) == V_REF || vlog_kind(arr) == V_MEMBER_REF)
+          && vlog_has_ref(arr) && vlog_crv_nest(vlog_ref(arr), &nest)
+          && (vlog_flags(nest.decl) & (VLOG_F_RAND | VLOG_F_RANDC))
+          && vlog_crv_level_resizable(nest.levels[0])) {
+         st->has_massoc_size = true;
+         return;
+      }
+
+      crv_nsel_t ns;
+      if (vlog_kind(arr) == V_BIT_SELECT
+          && vlog_crv_nsel(st->cv.gen, arr, &ns) && ns.nidx < ns.nest.nouter
+          && (vlog_flags(ns.nest.decl) & (VLOG_F_RAND | VLOG_F_RANDC))
+          && vlog_crv_level_resizable(ns.nest.levels[ns.nidx])) {
+         st->has_massoc_size = true;
+         if (ns.nidx > 0 && vlog_crv_level_resizable(ns.nest.levels[0]))
+            st->has_nested_resize = true;
       }
       return;
    }
@@ -28790,6 +28828,15 @@ static mir_value_t vlog_crv_nest_key(vlog_gen_t *g, vlog_node_t decl,
                         vlog_crv_int(g, (int64_t)(hash >> 17)), acc);
 }
 
+static mir_value_t vlog_crv_nest_size_key(vlog_gen_t *g, vlog_node_t decl,
+                                          int level, mir_value_t acc)
+{
+   // Distinct key for the outer dynamic array / queue at LEVEL
+   uint64_t hash = vlog_crv_hash(decl, 100003 + level);
+   return mir_build_add(g->mu, mir_offset_type(g->mu),
+                        vlog_crv_int(g, (int64_t)(hash >> 17)), acc);
+}
+
 static mir_value_t vlog_crv_nest_acc(vlog_gen_t *g, mir_value_t acc,
                                      mir_value_t pos)
 {
@@ -29163,6 +29210,100 @@ static mir_value_t vlog_crv_obj_size(vlog_gen_t *g, vlog_node_t arr)
 
    mir_set_cursor(g->mu, done_bb, MIR_APPEND);
    return mir_build_load(g->mu, var);
+}
+
+static bool vlog_crv_nest_size(vlog_gen_t *g, vlog_node_t v, mir_value_t *node)
+{
+   // Size (.size()) of an outer dynamic array or queue in a nested container
+   // (e.g. q2.size() for rand int q2[$][$], or q3[i].size() for 3D)
+
+   vlog_node_t arr = vlog_value(v);
+   crv_nest_t nest;
+   crv_nsel_t ns;
+   vlog_node_t root = NULL;
+   int level = 0;
+
+   if ((vlog_kind(arr) == V_REF || vlog_kind(arr) == V_MEMBER_REF)
+       && vlog_has_ref(arr) && vlog_crv_nest(vlog_ref(arr), &nest)) {
+      root = arr;
+      level = 0;
+   }
+   else if (vlog_kind(arr) == V_BIT_SELECT && vlog_crv_nsel(g, arr, &ns)
+            && ns.nidx < ns.nest.nouter) {
+      nest = ns.nest;
+      root = ns.root;
+      level = ns.nidx;
+   }
+   else
+      return false;
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t flags32 = vlog_crv_flags(g, 32, true);
+   mir_value_t var = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                                 ident_uniq("crv_nsize"), MIR_VAR_TEMP);
+
+   mir_value_t ua = vlog_lower_rvalue(g, root);
+   mir_value_t acc = vlog_crv_int(g, 0);
+   mir_block_t fail_bb = MIR_NULL_BLOCK, done_bb = mir_add_block(g->mu);
+
+   if (level > 0) {
+      fail_bb = mir_add_block(g->mu);
+      for (int i = 0; i < level; i++) {
+         mir_value_t pos = vlog_crv_nest_pos(g, &ns, i);
+         mir_value_t ulen = mir_build_uarray_len(g->mu, ua, 0);
+         mir_value_t in = mir_build_and(
+            g->mu,
+            mir_build_cmp(g->mu, MIR_CMP_GEQ, pos, vlog_crv_int(g, 0)),
+            mir_build_cmp(g->mu, MIR_CMP_LT, pos, ulen));
+
+         mir_block_t ok_bb = mir_add_block(g->mu);
+         mir_build_cond(g->mu, in, ok_bb, fail_bb);
+         mir_set_cursor(g->mu, ok_bb, MIR_APPEND);
+
+         acc = vlog_crv_nest_acc(g, acc, pos);
+         mir_value_t data = mir_build_unwrap(g->mu, ua);
+         ua = mir_build_load(g->mu, mir_build_array_ref(g->mu, data, pos));
+      }
+   }
+
+   mir_value_t len = mir_build_uarray_len(g->mu, ua, 0);
+   mir_value_t fixed = CRV3(g, CRV_OP_CONST, g->crv_ctx,
+                            vlog_crv_to_offset(g, len), flags32);
+   mir_build_store(g->mu, var, fixed);
+
+   if (vlog_crv_level_resizable(nest.levels[level])
+       && (vlog_flags(nest.decl) & (VLOG_F_RAND | VLOG_F_RANDC))) {
+      mir_value_t found = CRV3(
+         g, CRV_OP_FIND_ARRAY, g->crv_ctx, vlog_crv_object(g, root),
+         vlog_crv_nest_size_key(g, nest.decl, level, acc));
+
+      mir_block_t solver_bb = mir_add_block(g->mu);
+      mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_GEQ, found,
+                                          vlog_crv_int(g, 0)),
+                     solver_bb, done_bb);
+
+      mir_set_cursor(g->mu, solver_bb, MIR_APPEND);
+      mir_build_store(g->mu, var, CRV2(g, CRV_OP_ARRAY_SIZE, g->crv_ctx, found));
+      mir_build_jump(g->mu, done_bb);
+   }
+   else
+      mir_build_jump(g->mu, done_bb);
+
+   if (!mir_is_null(fail_bb)) {
+      mir_set_cursor(g->mu, fail_bb, MIR_APPEND);
+      CRV4(g, CRV_OP_REQUIRE, g->crv_ctx,
+           CRV3(g, CRV_OP_CONST, g->crv_ctx, vlog_crv_int(g, 0),
+                vlog_crv_flags(g, 1, false)),
+           vlog_crv_int(g, 0), vlog_crv_loc(g, vlog_loc(v)));
+      mir_build_store(g->mu, var,
+                      CRV3(g, CRV_OP_CONST, g->crv_ctx, vlog_crv_int(g, 0),
+                           flags32));
+      mir_build_jump(g->mu, done_bb);
+   }
+
+   mir_set_cursor(g->mu, done_bb, MIR_APPEND);
+   *node = mir_build_load(g->mu, var);
+   return true;
 }
 
 static mir_value_t vlog_crv_array(vlog_gen_t *g, vlog_node_t v)
@@ -32321,6 +32462,8 @@ static mir_value_t vlog_crv_expr(vlog_gen_t *g, vlog_node_t v, unsigned width,
                node = vlog_crv_obj_size(g, arr);
             else if (vlog_crv_massoc_size(g, v, &node))
                ;
+            else if (vlog_crv_nest_size(g, v, &node))
+               ;
             else if (vlog_kind(arr) == V_METHOD_CALL
                      && vlog_crv_is_locator_count(arr))
                node = vlog_crv_reduction(g, arr);
@@ -33512,6 +33655,13 @@ static void vlog_crv_nest_dist_cb(vlog_node_t v, void *context)
 static void vlog_crv_foreach_nested(vlog_gen_t *g, vlog_node_t v,
                                     mir_value_t guard, const crv_nest_t *n)
 {
+   if (g->crv_stage > 0 && vlog_crv_nest_has_resizable_outer(n, 0)) {
+      if (g->crv_stage == 1 && vlog_crv_level_resizable(n->levels[0]))
+         return;
+      if (g->crv_stage == 2 && n->nouter < 2)
+         return;
+   }
+
    const int nidx = vlog_decls(v);
    if (nidx != n->nouter && nidx != n->nouter + 1)
       fatal_at(vlog_loc(v), "sorry, a foreach constraint over an array of "
@@ -34921,6 +35071,7 @@ typedef struct {
    crv_member_t       members[CRV_MAX_MEMBERS];
    int                count;
    bool               store;
+   int                stage;   // 0 = leaves, 1 = outer sizes, 2 = inner outer sizes
 } crv_nbuild_t;
 
 static void vlog_crv_nest_build_leaf(crv_nbuild_t *b, mir_value_t q,
@@ -35030,10 +35181,81 @@ static void vlog_crv_nest_store_leaf(crv_nbuild_t *b, mir_value_t slot,
    mir_set_cursor(g->mu, done_bb, MIR_APPEND);
 }
 
-static void vlog_crv_nest_walk(crv_nbuild_t *b, int level, mir_value_t ua,
+static void vlog_crv_nest_reg_size(crv_nbuild_t *b, int level, mir_value_t ua,
+                                   mir_value_t acc)
+{
+   vlog_gen_t *g = b->g;
+   mir_value_t key = vlog_crv_nest_size_key(g, b->nest->decl, level, acc);
+   mir_value_t len = mir_build_uarray_len(g->mu, ua, 0);
+
+   const int fl = CRV_FLAGS(1, false) | CRV_FLAG_DYNAMIC;
+   mir_value_t array = CRV6(g, CRV_OP_ARRAY, b->ctx, b->obj, key,
+                            vlog_crv_int(g, fl), len, b->is_free);
+
+   vlog_loop_t l;
+   vlog_loop_begin(g, &l, vlog_crv_int(g, 0), len);
+   CRV4(g, CRV_OP_ARRAY_INIT, b->ctx, array, l.i, vlog_crv_int(g, 0));
+   vlog_loop_end(g, &l);
+}
+
+static void vlog_crv_nest_walk(crv_nbuild_t *b, int level, mir_value_t slot_ptr,
                                mir_value_t acc)
 {
    vlog_gen_t *g = b->g;
+   vlog_node_t ltype = b->nest->levels[level];
+   const bool resizable = vlog_crv_level_resizable(ltype);
+
+   mir_value_t ua = mir_build_load(g->mu, slot_ptr);
+
+   if (b->store && resizable) {
+      mir_value_t key = vlog_crv_nest_size_key(g, b->nest->decl, level, acc);
+      mir_value_t array = CRV3(g, CRV_OP_FIND_FREE_ARRAY, b->ctx, b->obj, key);
+
+      mir_block_t check_bb = mir_add_block(g->mu);
+      mir_block_t done_bb = mir_add_block(g->mu);
+      mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_GEQ, array,
+                                          vlog_crv_int(g, 0)),
+                     check_bb, done_bb);
+      mir_set_cursor(g->mu, check_bb, MIR_APPEND);
+
+      mir_type_t t_offset = mir_offset_type(g->mu);
+      mir_value_t new_len = CRV2(g, CRV_OP_ARRAY_LEN, b->ctx, array);
+      mir_value_t old_len = mir_build_uarray_len(g->mu, ua, 0);
+
+      mir_block_t resize_bb = mir_add_block(g->mu);
+      mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_EQ, old_len, new_len),
+                     done_bb, resize_bb);
+      mir_set_cursor(g->mu, resize_bb, MIR_APPEND);
+
+      const type_info_t *eti = vlog_type_info(g, vlog_type(ltype));
+      mir_value_t new_data = vlog_alloc_array(g, eti->type, new_len);
+      mir_value_t keep = mir_build_select(
+         g->mu, t_offset, mir_build_cmp(g->mu, MIR_CMP_LT, old_len, new_len),
+         old_len, new_len);
+      mir_build_copy(g->mu, new_data, mir_build_unwrap(g->mu, ua), keep);
+      vlog_init_elements(g, new_data, keep, new_len, eti);
+      mir_build_store(g->mu, slot_ptr, vlog_wrap_array(g, new_data, new_len));
+
+      mir_build_jump(g->mu, done_bb);
+      mir_set_cursor(g->mu, done_bb, MIR_APPEND);
+      ua = mir_build_load(g->mu, slot_ptr);
+   }
+   else if (!b->store && b->stage == 1) {
+      if (resizable) {
+         vlog_crv_nest_reg_size(b, level, ua, acc);
+         return;
+      }
+      if (!vlog_crv_nest_has_resizable_outer(b->nest, level + 1))
+         return;
+   }
+   else if (!b->store && b->stage == 2) {
+      if (level > 0 && resizable) {
+         vlog_crv_nest_reg_size(b, level, ua, acc);
+         return;
+      }
+      if (!vlog_crv_nest_has_resizable_outer(b->nest, level + 1))
+         return;
+   }
 
    mir_value_t data = mir_build_unwrap(g->mu, ua);
 
@@ -35044,10 +35266,10 @@ static void vlog_crv_nest_walk(crv_nbuild_t *b, int level, mir_value_t ua,
    mir_value_t next = vlog_crv_nest_acc(g, acc, l.i);
 
    if (level + 1 < b->nest->nouter)
-      vlog_crv_nest_walk(b, level + 1, mir_build_load(g->mu, slot), next);
+      vlog_crv_nest_walk(b, level + 1, slot, next);
    else if (b->store)
       vlog_crv_nest_store_leaf(b, slot, next);
-   else
+   else if (b->stage == 0)
       vlog_crv_nest_build_leaf(b, mir_build_load(g->mu, slot), next);
 
    vlog_loop_end(g, &l);
@@ -35063,7 +35285,8 @@ static void vlog_crv_nest_run(vlog_gen_t *g, mir_value_t this,
 
    crv_nbuild_t b = {
       .g = g, .nest = n, .ctx = ctx, .obj = obj,
-      .is_free = is_free, .store = store
+      .is_free = is_free, .store = store,
+      .stage = store ? 0 : g->crv_stage
    };
 
    if (n->st != NULL) {
@@ -35083,10 +35306,9 @@ static void vlog_crv_nest_run(vlog_gen_t *g, mir_value_t this,
    }
 
    const type_info_t *ti = vlog_type_info(g, vlog_type(d));
-   mir_value_t ua = mir_build_load(
-      g->mu, vlog_crv_slot(g, this, d, ti->type));
+   mir_value_t slot = vlog_crv_slot(g, this, d, ti->type);
 
-   vlog_crv_nest_walk(&b, 0, ua, vlog_crv_int(g, 0));
+   vlog_crv_nest_walk(&b, 0, slot, vlog_crv_int(g, 0));
 }
 
 // The values of an associative array of arrays or structures, or of an
@@ -35764,6 +35986,30 @@ static void vlog_crv_mskip_size_cb(vlog_node_t v, void *ctx)
          if (e == root)
             break;
       }
+      return;
+   }
+
+   crv_nsel_t ns;
+   if (vlog_kind(arr) == V_BIT_SELECT && vlog_crv_nsel(ms->g, arr, &ns)
+       && vlog_crv_nest_has_resizable_outer(&ns.nest, 0)) {
+      if (ns.nidx == ns.nest.nouter
+          || (ms->g->crv_stage == 1 && ns.nidx > 0
+              && vlog_crv_level_resizable(ns.nest.levels[0]))) {
+         ms->skip = true;
+         return;
+      }
+
+      for (vlog_node_t e = arr;
+           e != NULL && (vlog_kind(e) == V_BIT_SELECT
+                         || vlog_kind(e) == V_MEMBER_REF
+                         || vlog_kind(e) == V_REF);
+           e = (vlog_kind(e) == V_BIT_SELECT || vlog_kind(e) == V_MEMBER_REF)
+              ? vlog_value(e) : NULL) {
+         if (ms->nignore < ARRAY_LEN(ms->ignore))
+            ms->ignore[ms->nignore++] = e;
+         if (e == ns.root)
+            break;
+      }
    }
 }
 
@@ -35785,7 +36031,14 @@ static void vlog_crv_mskip_elem_cb(vlog_node_t v, void *ctx)
    vlog_node_t root;
    crv_tstep_t steps[CRV_MAX_TSTEPS];
    int nsteps;
-   if (vlog_crv_tree_steps(ms->g, v, &m, &root, steps, &nsteps) && nsteps > 0)
+   if (vlog_crv_tree_steps(ms->g, v, &m, &root, steps, &nsteps) && nsteps > 0) {
+      ms->skip = true;
+      return;
+   }
+
+   crv_nsel_t ns;
+   if (vlog_kind(v) == V_BIT_SELECT && vlog_crv_nsel(ms->g, v, &ns)
+       && vlog_crv_nest_has_resizable_outer(&ns.nest, 0))
       ms->skip = true;
 }
 
@@ -36844,6 +37097,15 @@ static void vlog_crv_scan_massoc_resizable(vlog_gen_t *g, vlog_node_t class,
                *any = true;
             if (vlog_crv_level_resizable(ma.levels[0])
                 && vlog_crv_type_has_resizable(vlog_type(ma.levels[0]), 1))
+               *nested = true;
+            continue;
+         }
+
+         crv_nest_t nest;
+         if (vlog_crv_nest(d, &nest)) {
+            if (vlog_crv_nest_has_resizable_outer(&nest, 0))
+               *any = true;
+            if (vlog_crv_nest_has_nested_resizable_outer(&nest))
                *nested = true;
             continue;
          }

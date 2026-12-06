@@ -3842,3 +3842,4 @@ vlog_hier_up1   verilog,gold,top2=hu_glob
 svsim_nlpub1    shell
 svsim_dnba2     shell
 vlog_rand_size_struct1 verilog
+vlog_crv_nest_size1 verilog
