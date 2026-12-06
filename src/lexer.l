@@ -1053,9 +1053,12 @@ PROTECT           ?i:protect
 <VLOG>"strong"           { return KEYWORD_2012(tSTRONG); }
 <VLOG>"eventually"       { return KEYWORD_2012(tEVENTUALLY); }
 <VLOG>"defparam"         { return tDEFPARAM; }
-<VLOG>"PATHPULSE$"       { return tPATHPULSE; }
+<VLOG>"PATHPULSE$"       { yylval.ident = ident_new(yytext); return tPATHPULSE; }
 
-<VLOG>"PATHPULSE$"{VLOG_ID}"$"{VLOG_ID} { return tPATHPULSE; }
+<VLOG>"PATHPULSE$"{VLOG_ID}"$"{VLOG_ID} {
+   yylval.ident = ident_new(yytext);
+   return tPATHPULSE;
+}
 
 <VLOG>"`unconnected_drive"   { return tUNCTDRIVE; }
 <VLOG>"`nounconnected_drive" { return tNOUNCTDRIVE; }

@@ -6094,6 +6094,79 @@ static void vlog_check_tcheck(vlog_node_t v)
    }
 }
 
+static void vlog_check_path_const(vlog_node_t e)
+{
+   type_mask_t tmask = vlog_check_expr(e);
+
+   if ((tmask & TM_CONST) == 0) {
+      diag_t *d = diag_new(DIAG_ERROR, vlog_loc(e));
+      diag_printf(d, "not a constant expression");
+      diag_hint(d, vlog_loc(e), "have '%s'", type_mask_str(tmask));
+      diag_emit(d);
+   }
+}
+
+static void vlog_check_path_terminal(vlog_node_t v)
+{
+   vlog_node_t root = v;
+   while (vlog_kind(root) == V_BIT_SELECT || vlog_kind(root) == V_PART_SELECT)
+      root = vlog_value(root);
+
+   if (vlog_kind(root) != V_REF || !vlog_has_ref(root))
+      return;   // Already reported
+
+   vlog_node_t ref = vlog_ref(root);
+   switch (vlog_kind(ref)) {
+   case V_PORT_DECL:
+   case V_VAR_DECL:
+   case V_NET_DECL:
+      break;
+   default:
+      {
+         diag_t *d = diag_new(DIAG_ERROR, vlog_loc(root));
+         diag_printf(d, "invalid specify terminal descriptor kind: %s",
+                     vlog_kind_str(vlog_kind(ref)));
+         diag_emit(d);
+         return;
+      }
+   }
+}
+
+static void vlog_check_path(vlog_node_t v)
+{
+   const int nin = vlog_params(v);
+   for (int i = 0; i < nin; i++)
+      vlog_check_path_terminal(vlog_param(v, i));
+
+   const int nout = vlog_decls(v);
+   for (int i = 0; i < nout; i++)
+      vlog_check_path_terminal(vlog_decl(v, i));
+
+   if (vlog_has_value(v))
+      (void)vlog_check_expr(vlog_value(v));
+
+   const int ndelays = vlog_stmts(v);
+   for (int i = 0; i < ndelays; i++)
+      vlog_check_path_const(vlog_stmt(v, i));
+
+   if (vlog_subkind(v) & V_PATH_PULSE)
+      return;
+
+   switch (ndelays) {
+   case 1:
+   case 2:
+   case 3:
+   case 6:
+   case 12:
+      break;
+   default:
+      error_at(vlog_loc(v), "a module path delay must have 1, 2, 3, 6 or 12 "
+               "values but %d %s given", ndelays,
+               ndelays == 1 ? "was" : "were");
+      break;
+   }
+}
+
 static void vlog_check_specify(vlog_node_t v)
 {
    const int n_stmts = vlog_stmts(v);
@@ -6104,6 +6177,9 @@ static void vlog_check_specify(vlog_node_t v)
       switch (vlog_kind(stmt)) {
       case V_TCHECK:
          vlog_check_tcheck(stmt);
+         break;
+      case V_PATH:
+         vlog_check_path(stmt);
          break;
       default:
          break;

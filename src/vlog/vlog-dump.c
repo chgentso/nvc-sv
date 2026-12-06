@@ -1273,6 +1273,73 @@ static void vlog_dump_specify(vlog_node_t v, int indent)
    print_syntax("#endspecify\n");
 }
 
+static void vlog_dump_path(vlog_node_t v)
+{
+   const int flags = vlog_subkind(v);
+
+   const int nin = vlog_params(v);
+   const int nout = vlog_decls(v);
+   const int ndelays = vlog_stmts(v);
+
+   if (flags & V_PATH_PULSE) {
+      print_syntax("#specparam PATHPULSE$");
+      if (nin > 0) {
+         vlog_dump(vlog_param(v, 0), 0);
+         print_syntax("$");
+         vlog_dump(vlog_decl(v, 0), 0);
+      }
+      print_syntax(" = (");
+      for (int i = 0; i < ndelays; i++) {
+         if (i > 0)
+            print_syntax(", ");
+         vlog_dump(vlog_stmt(v, i), 0);
+      }
+      print_syntax(");\n");
+      return;
+   }
+
+   if (flags & V_PATH_IFNONE)
+      print_syntax("#ifnone ");
+   else if (vlog_has_value(v)) {
+      print_syntax("#if (");
+      vlog_dump(vlog_value(v), 0);
+      print_syntax(") ");
+   }
+
+   print_syntax("(");
+
+   switch (flags & V_PATH_EDGE_MASK) {
+   case V_PATH_POSEDGE: print_syntax("#posedge "); break;
+   case V_PATH_NEGEDGE: print_syntax("#negedge "); break;
+   case V_PATH_EDGE:    print_syntax("#edge "); break;
+   default: break;
+   }
+
+   for (int i = 0; i < nin; i++) {
+      if (i > 0)
+         print_syntax(", ");
+      vlog_dump(vlog_param(v, i), 0);
+   }
+
+   print_syntax((flags & V_PATH_FULL) ? " *> " : " => ");
+
+   for (int i = 0; i < nout; i++) {
+      if (i > 0)
+         print_syntax(", ");
+      vlog_dump(vlog_decl(v, i), 0);
+   }
+
+   print_syntax(") = (");
+
+   for (int i = 0; i < ndelays; i++) {
+      if (i > 0)
+         print_syntax(", ");
+      vlog_dump(vlog_stmt(v, i), 0);
+   }
+
+   print_syntax(");\n");
+}
+
 static void vlog_dump_tcheck(vlog_node_t v)
 {
    vlog_tcheck_kind_t tkind = vlog_subkind(v);
@@ -1772,6 +1839,9 @@ void vlog_dump(vlog_node_t v, int indent)
       break;
    case V_TCHECK:
       vlog_dump_tcheck(v);
+      break;
+   case V_PATH:
+      vlog_dump_path(v);
       break;
    case V_TCHECK_EVENT:
       vlog_dump_tcheck_event(v);

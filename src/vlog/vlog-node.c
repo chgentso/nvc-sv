@@ -468,6 +468,9 @@ static const imask_t has_map[V_LAST_NODE_KIND] = {
 
    // V_FOREACH
    (I_VALUE | I_DECLS | I_STMTS),
+
+   // V_PATH
+   (I_SUBKIND | I_PARAMS | I_DECLS | I_STMTS | I_VALUE | I_IVAL),
 };
 
 static const char *kind_text_map[V_LAST_NODE_KIND] = {
@@ -508,6 +511,7 @@ static const char *kind_text_map[V_LAST_NODE_KIND] = {
    "V_MATCH_PAT",    "V_SVA_OP",       "V_SVA_DECL",      "V_PROP_SPEC",
    "V_EXPECT",        "V_BIND",         "V_DPI_EXPORT",
    "V_CONFIG",        "V_CONFIG_RULE",  "V_FOREACH",
+   "V_PATH",
 };
 
 static const change_allowed_t change_allowed[] = {

@@ -25949,42 +25949,53 @@ static vlog_node_t p_module_path_expression(void)
    return p_expression();
 }
 
-static void p_path_delay_expression(void)
+// The module path being parsed: the parts of a declaration are collected
+// here and the delay value is added when the whole declaration is known
+typedef struct {
+   A(vlog_node_t)   inputs;
+   A(vlog_node_t)   outputs;
+   vlog_path_edge_t edge;
+   bool             full;
+   bool             ifnone;
+   vlog_node_t      cond;
+} path_decl_t;
+
+static void p_path_delay_expression(vlog_node_t v)
 {
    // constant_expression
    //   | constant_expression : constant_expression : constant_expression
 
    BEGIN("path delay expression");
 
-   (void)p_constant_mintypmax_expression();
+   vlog_add_stmt(v, p_constant_mintypmax_expression());
 }
 
-static void p_list_of_path_delay_expressions(void)
+static void p_list_of_path_delay_expressions(vlog_node_t v)
 {
    // path_delay_expression { , path_delay_expression }
 
    BEGIN("list of path delay expressions");
 
    do {
-      p_path_delay_expression();
+      p_path_delay_expression(v);
    } while (optional(tCOMMA));
 }
 
-static void p_path_delay_value(void)
+static void p_path_delay_value(vlog_node_t v)
 {
    // list_of_path_delay_expressions | ( list_of_path_delay_expressions )
 
    BEGIN("path delay value");
 
    if (optional(tLPAREN)) {
-      p_list_of_path_delay_expressions();
+      p_list_of_path_delay_expressions(v);
       consume(tRPAREN);
    }
    else
-      p_list_of_path_delay_expressions();
+      p_list_of_path_delay_expressions(v);
 }
 
-static vlog_node_t p_specify_terminal_descriptor(void)
+static vlog_node_t p_specify_terminal_descriptor(bool keep_select)
 {
    // identifier [ [ constant_range_expression ] ]
 
@@ -25997,26 +26008,50 @@ static vlog_node_t p_specify_terminal_descriptor(void)
    vlog_symtab_lookup(symtab, v);
 
    if (optional(tLSQUARE)) {
-      (void)p_constant_range_expression();
-      if (optional(tCOLON) || optional(tINDEXPOS) || optional(tINDEXNEG))
-         (void)p_constant_expression();   // Part select
+      vlog_node_t expr = p_constant_range_expression();
+      if (scan(tCOLON, tINDEXPOS, tINDEXNEG)) {
+         // Part select
+         if (keep_select) {
+            vlog_node_t ps = vlog_new(V_PART_SELECT);
+            vlog_set_left(ps, expr);
+            vlog_set_value(ps, v);
+            p_part_select_range(ps);
+            consume(tRSQUARE);
+            vlog_set_loc(ps, CURRENT_LOC);
+            return ps;
+         }
+
+         consume(peek());
+         (void)p_constant_expression();
+      }
+      else if (keep_select) {
+         vlog_node_t bs = vlog_new(V_BIT_SELECT);
+         vlog_set_value(bs, v);
+         vlog_add_param(bs, expr);
+         consume(tRSQUARE);
+         vlog_set_loc(bs, CURRENT_LOC);
+         return bs;
+      }
+
       consume(tRSQUARE);
    }
 
    return v;
 }
 
-static void p_list_of_path_inputs(vlog_node_t v, vlog_node_t head)
+static void p_list_of_path_inputs(path_decl_t *pd, vlog_node_t head)
 {
    // specify_input_terminal_descriptor { , specify_input_terminal_descriptor }
 
    BEGIN_WITH_HEAD("list of path inputs", head);
 
+   APUSH(pd->inputs, head);
+
    while (optional(tCOMMA))
-      (void)p_specify_terminal_descriptor();
+      APUSH(pd->inputs, p_specify_terminal_descriptor(true));
 }
 
-static void p_list_of_path_outputs(vlog_node_t v)
+static void p_list_of_path_outputs(path_decl_t *pd)
 {
    // specify_output_terminal_descriptor
    //     { , specify_output_terminal_descriptor }
@@ -26024,7 +26059,7 @@ static void p_list_of_path_outputs(vlog_node_t v)
    BEGIN("list of path outputs");
 
    do {
-      (void)p_specify_terminal_descriptor();
+      APUSH(pd->outputs, p_specify_terminal_descriptor(true));
    } while (optional(tCOMMA));
 }
 
@@ -26037,7 +26072,7 @@ static void p_polarity_operator(void)
    (void)one_of(tPLUS, tMINUS);
 }
 
-static void p_path_data_source(void)
+static void p_path_data_source(path_decl_t *pd)
 {
    // ( list_of_path_outputs [ polarity_operator ] : data_source_expression )
 
@@ -26045,7 +26080,7 @@ static void p_path_data_source(void)
 
    consume(tLPAREN);
 
-   p_list_of_path_outputs(NULL);
+   p_list_of_path_outputs(pd);
 
    if (scan(tPLUS, tMINUS)) {
       (void)p_polarity_operator();
@@ -26061,7 +26096,7 @@ static void p_path_data_source(void)
    consume(tRPAREN);
 }
 
-static vlog_node_t p_parallel_path_description(vlog_node_t head)
+static void p_parallel_path_description(path_decl_t *pd, vlog_node_t head)
 {
    // ( specify_input_terminal_descriptor [ polarity_operator ]
    //     => specify_output_terminal_descriptor )
@@ -26071,43 +26106,45 @@ static vlog_node_t p_parallel_path_description(vlog_node_t head)
 
    EXTEND("parallel path description");
 
+   APUSH(pd->inputs, head);
+
    if (scan(tPLUS, tMINUS))
       (void)p_polarity_operator();
 
    consume(tASSOC);
 
    if (peek() == tLPAREN)
-      p_path_data_source();
+      p_path_data_source(pd);
    else
-      (void)p_specify_terminal_descriptor();
+      APUSH(pd->outputs, p_specify_terminal_descriptor(true));
 
    consume(tRPAREN);
-   return NULL;
 }
 
-static vlog_node_t p_full_path_description(vlog_node_t head)
+static void p_full_path_description(path_decl_t *pd, vlog_node_t head)
 {
    // ( list_of_path_inputs [ polarity_operator ] *> list_of_path_outputs )
 
    EXTEND("full path description");
 
-   p_list_of_path_inputs(NULL, head);
+   p_list_of_path_inputs(pd, head);
 
    if (scan(tPLUS, tMINUS))
       (void)p_polarity_operator();
 
    consume(tTIMESGT);
 
+   pd->full = true;
+
    if (peek() == tLPAREN)
-      p_path_data_source();
+      p_path_data_source(pd);
    else
-      p_list_of_path_outputs(NULL);
+      p_list_of_path_outputs(pd);
 
    consume(tRPAREN);
-   return NULL;
 }
 
-static vlog_node_t p_simple_path_declaration(void)
+static void p_simple_path_declaration(path_decl_t *pd)
 {
    // parallel_path_description = path_delay_value
    //   | full_path_description = path_delay_value
@@ -26119,36 +26156,39 @@ static vlog_node_t p_simple_path_declaration(void)
 
    consume(tLPAREN);
 
-   vlog_node_t head = p_specify_terminal_descriptor();
+   vlog_node_t head = p_specify_terminal_descriptor(true);
 
    if (scan(tCOMMA, tTIMESGT) || peek_nth(2) == tTIMESGT)
-      (void)p_full_path_description(head);
+      p_full_path_description(pd, head);
    else
-      (void)p_parallel_path_description(head);
+      p_parallel_path_description(pd, head);
 
    consume(tEQ);
-
-   (void)p_path_delay_value();
-
-   return NULL;
 }
 
-static void p_edge_identifier(void)
+static void p_edge_identifier(path_decl_t *pd)
 {
    // posedge | negedge | edge
 
    BEGIN("edge identifier");
 
-   one_of(tPOSEDGE, tNEGEDGE, tEDGE);
+   switch (one_of(tPOSEDGE, tNEGEDGE, tEDGE)) {
+   case tPOSEDGE: pd->edge = V_PATH_POSEDGE; break;
+   case tNEGEDGE: pd->edge = V_PATH_NEGEDGE; break;
+   default:       pd->edge = V_PATH_EDGE; break;
+   }
 }
 
-static vlog_node_t p_parallel_edge_sensitive_path_description(vlog_node_t head)
+static void p_parallel_edge_sensitive_path_description(path_decl_t *pd,
+                                                       vlog_node_t head)
 {
    // ( [ edge_identifier ] specify_input_terminal_descriptor
    //     [ polarity_operator ] => ( specify_output_terminal_descriptor
    //     [ polarity_operator ] : data_source_expression ) )
 
    EXTEND("parallel edge sensitive path description");
+
+   APUSH(pd->inputs, head);
 
    if (scan(tPLUS, tMINUS))
       (void)p_polarity_operator();
@@ -26157,7 +26197,7 @@ static vlog_node_t p_parallel_edge_sensitive_path_description(vlog_node_t head)
 
    consume(tLPAREN);
 
-   (void)p_specify_terminal_descriptor();
+   APUSH(pd->outputs, p_specify_terminal_descriptor(true));
 
    if (scan(tPLUS, tMINUS)) {
       (void)p_polarity_operator();
@@ -26172,10 +26212,10 @@ static vlog_node_t p_parallel_edge_sensitive_path_description(vlog_node_t head)
 
    consume(tRPAREN);
    consume(tRPAREN);
-   return NULL;
 }
 
-static vlog_node_t p_full_edge_sensitive_path_description(vlog_node_t head)
+static void p_full_edge_sensitive_path_description(path_decl_t *pd,
+                                                   vlog_node_t head)
 {
    // ( [ edge_identifier ] list_of_path_inputs [ polarity_operator ] *>
    //     ( list_of_path_outputs [ polarity_operator ]
@@ -26183,16 +26223,18 @@ static vlog_node_t p_full_edge_sensitive_path_description(vlog_node_t head)
 
    EXTEND("full edge sensitive path description");
 
-   p_list_of_path_inputs(NULL, head);
+   p_list_of_path_inputs(pd, head);
 
    if (scan(tPLUS, tMINUS))
       (void)p_polarity_operator();
 
    consume(tTIMESGT);
 
+   pd->full = true;
+
    consume(tLPAREN);
 
-   p_list_of_path_outputs(NULL);
+   p_list_of_path_outputs(pd);
 
    if (scan(tPLUS, tMINUS)) {
       (void)p_polarity_operator();
@@ -26207,10 +26249,9 @@ static vlog_node_t p_full_edge_sensitive_path_description(vlog_node_t head)
 
    consume(tRPAREN);
    consume(tRPAREN);
-   return NULL;
 }
 
-static vlog_node_t p_edge_sensitive_path_declaration(void)
+static void p_edge_sensitive_path_declaration(path_decl_t *pd)
 {
    // parallel_edge_sensitive_path_description = path_delay_value
    //   | full_edge_sensitive_path_description = path_delay_value
@@ -26223,23 +26264,19 @@ static vlog_node_t p_edge_sensitive_path_declaration(void)
    consume(tLPAREN);
 
    if (scan(tEDGE, tPOSEDGE, tNEGEDGE))
-      p_edge_identifier();
+      p_edge_identifier(pd);
 
-   vlog_node_t head = p_specify_terminal_descriptor();
+   vlog_node_t head = p_specify_terminal_descriptor(true);
 
    if (scan(tCOMMA, tTIMESGT) || peek_nth(2) == tTIMESGT)
-      (void)p_full_edge_sensitive_path_description(head);
+      p_full_edge_sensitive_path_description(pd, head);
    else
-      (void)p_parallel_edge_sensitive_path_description(head);
+      p_parallel_edge_sensitive_path_description(pd, head);
 
    consume(tEQ);
-
-   (void)p_path_delay_value();
-
-   return NULL;
 }
 
-static vlog_node_t p_state_dependent_path_declaration(void)
+static void p_state_dependent_path_declaration(path_decl_t *pd)
 {
    // if ( module_path_expression ) simple_path_declaration
    //   | if ( module_path_expression ) edge_sensitive_path_declaration
@@ -26250,25 +26287,24 @@ static vlog_node_t p_state_dependent_path_declaration(void)
    switch (one_of(tIF, tIFNONE)) {
    case tIF:
       consume(tLPAREN);
-      (void)p_module_path_expression();
+      pd->cond = p_module_path_expression();
       consume(tRPAREN);
       break;
    case tIFNONE:
+      pd->ifnone = true;
       break;
    }
 
    if (peek_nth(2) == tID)
-      (void)p_simple_path_declaration();
+      p_simple_path_declaration(pd);
    else {
       // This is invalid for ifnone according to the grammar but is
       // accepted by some simulators and seen in the wild
-      (void)p_edge_sensitive_path_declaration();
+      p_edge_sensitive_path_declaration(pd);
    }
-
-   return NULL;
 }
 
-static vlog_node_t p_path_declaration(void)
+static void p_path_declaration(vlog_node_t parent)
 {
    // simple_path_declaration ;
    //  | edge_sensitive_path_declaration ;
@@ -26276,20 +26312,22 @@ static vlog_node_t p_path_declaration(void)
 
    BEGIN("path declaration");
 
+   path_decl_t pd = { .edge = V_PATH_LEVEL };
+
    switch (peek()) {
    case tIF:
    case tIFNONE:
-      (void)p_state_dependent_path_declaration();
+      p_state_dependent_path_declaration(&pd);
       break;
    case tLPAREN:
       switch (peek_nth(2)) {
       case tEDGE:
       case tNEGEDGE:
       case tPOSEDGE:
-         (void)p_edge_sensitive_path_declaration();
+         p_edge_sensitive_path_declaration(&pd);
          break;
       default:
-         (void)p_simple_path_declaration();
+         p_simple_path_declaration(&pd);
          break;
       }
       break;
@@ -26297,8 +26335,27 @@ static vlog_node_t p_path_declaration(void)
       one_of(tIF, tIFNONE);
    }
 
+   vlog_node_t v = vlog_new(V_PATH);
+   vlog_set_subkind(v, pd.edge | (pd.full ? V_PATH_FULL : 0)
+                    | (pd.ifnone ? V_PATH_IFNONE : 0));
+   vlog_set_ival(v, time_ival());
+
+   for (unsigned i = 0; i < pd.inputs.count; i++)
+      vlog_add_param(v, pd.inputs.items[i]);
+   for (unsigned i = 0; i < pd.outputs.count; i++)
+      vlog_add_decl(v, pd.outputs.items[i]);
+   if (pd.cond != NULL)
+      vlog_set_value(v, pd.cond);
+
+   ACLEAR(pd.inputs);
+   ACLEAR(pd.outputs);
+
+   p_path_delay_value(v);
+
    consume(tSEMI);
-   return NULL;
+
+   vlog_set_loc(v, CURRENT_LOC);
+   vlog_add_stmt(parent, v);
 }
 
 static v_event_kind_t p_edge_control_specifier(void)
@@ -26423,12 +26480,12 @@ static vlog_node_t p_timing_check_event(void)
 
    if (scan(tPOSEDGE, tNEGEDGE, tEDGE)) {
       vlog_node_t v_e = p_timing_check_event_control();
-      vlog_set_value(v_e, p_specify_terminal_descriptor());
+      vlog_set_value(v_e, p_specify_terminal_descriptor(false));
       vlog_set_loc(v_e, CURRENT_LOC);
       vlog_add_param(v, v_e);
    }
    else
-      vlog_add_param(v, p_specify_terminal_descriptor());
+      vlog_add_param(v, p_specify_terminal_descriptor(false));
 
    if (optional(tTRPLAMP))
       vlog_add_param(v, p_timing_check_condition());
@@ -26445,7 +26502,7 @@ static vlog_node_t p_controlled_timing_check_event(void)
 
    p_timing_check_event_control();
 
-   (void)p_specify_terminal_descriptor();
+   (void)p_specify_terminal_descriptor(false);
 
    if (optional(tTRPLAMP))
       p_timing_check_condition();
@@ -26711,7 +26768,7 @@ static void p_showcancelled_declaration(void)
    one_of(tSHOWCANCEL, tNOSHOWCANCEL, tPULSEONEVENT, tPULSEONDETECT);
 
    do {
-      (void)p_specify_terminal_descriptor();
+      (void)p_specify_terminal_descriptor(false);
    } while (optional(tCOMMA));
 
    consume(tSEMI);
@@ -26846,32 +26903,59 @@ static vlog_node_t p_system_timing_check(void)
    }
 }
 
-static void p_pulse_control_specparam(void)
+static void p_pulse_control_specparam(vlog_node_t parent)
 {
    // PATHPULSE$ = (reject_limit_value [, error_limit_value])
    //   | PATHPULSE$specify_input_terminal_descriptor
    //       $specify_output_terminal_descriptor =
    //       (reject_limit_value [, error_limit_value])
    //
-   // Pulse limits are parsed and ignored as path delays are not simulated
+   // The limits are kept as a V_PATH marked V_PATH_PULSE which names the
+   // terminals, if any, and is matched to the paths when the specify
+   // block is elaborated
 
    BEGIN("pulse control specparam");
 
    consume(tPATHPULSE);
+
+   vlog_node_t v = vlog_new(V_PATH);
+   vlog_set_subkind(v, V_PATH_PULSE);
+   vlog_set_ival(v, time_ival());
+
+   // The lexer returns the whole token as one identifier
+   const char *text = istr(state.last_lval.ident) + 10;
+   if (*text != '\0') {
+      const char *dollar = strchr(text, '$');
+      if (dollar != NULL) {
+         vlog_node_t in = vlog_new(V_REF);
+         vlog_set_ident(in, ident_new_n(text, dollar - text));
+         vlog_set_loc(in, &state.last_loc);
+         vlog_add_param(v, in);
+
+         vlog_node_t out = vlog_new(V_REF);
+         vlog_set_ident(out, ident_new(dollar + 1));
+         vlog_set_loc(out, &state.last_loc);
+         vlog_add_decl(v, out);
+      }
+   }
+
    consume(tEQ);
 
    if (optional(tLPAREN)) {
-      (void)p_constant_mintypmax_expression();
+      vlog_add_stmt(v, p_constant_mintypmax_expression());
 
       if (optional(tCOMMA))
-         (void)p_constant_mintypmax_expression();
+         vlog_add_stmt(v, p_constant_mintypmax_expression());
 
       consume(tRPAREN);
    }
    else {
-      // Accepted by other simulators and present in Xilinx models
-      (void)p_constant_mintypmax_expression();
+      // Accepted by other simulators and present in vendor models
+      vlog_add_stmt(v, p_constant_mintypmax_expression());
    }
+
+   vlog_set_loc(v, CURRENT_LOC);
+   vlog_add_stmt(parent, v);
 }
 
 static void p_specparam_declaration(vlog_node_t parent)
@@ -26889,7 +26973,7 @@ static void p_specparam_declaration(vlog_node_t parent)
 
    do {
       if (peek() == tPATHPULSE)
-         p_pulse_control_specparam();
+         p_pulse_control_specparam(parent);
       else {
          vlog_node_t v = p_param_assignment(dt, V_LOCALPARAM);
          vlog_set_flags(v, vlog_flags(v) | VLOG_F_SPECPARAM);
@@ -26915,7 +26999,7 @@ static void p_specify_item(vlog_node_t parent)
    case tLPAREN:
    case tIF:
    case tIFNONE:
-      (void)p_path_declaration();
+      p_path_declaration(parent);
       break;
    case tDLRSETUP:
    case tDLRHOLD:

@@ -676,6 +676,80 @@ START_TEST(test_specify1)
 }
 END_TEST
 
+START_TEST(test_path1)
+{
+   input_from_file(TESTDIR "/vlog/path1.v");
+
+   const error_t expect[] = {
+      { 13, "a module path delay must have 1, 2, 3, 6 or 12 values but 4 "
+        "were given" },
+      { 14, "not a constant expression" },
+      { 15, "not a constant expression" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   vlog_node_t m = vlog_parse();
+   fail_if(m == NULL);
+   fail_unless(vlog_kind(m) == V_MODULE);
+
+   vlog_check(m);
+
+   fail_unless(vlog_parse() == NULL);
+
+   // The paths and pulse limits of the specify block
+   vlog_node_t spec = NULL;
+   for (int i = 0; i < vlog_stmts(m) && spec == NULL; i++) {
+      if (vlog_kind(vlog_stmt(m, i)) == V_SPECIFY)
+         spec = vlog_stmt(m, i);
+   }
+   fail_if(spec == NULL);
+   ck_assert_int_eq(vlog_stmts(spec), 12);
+
+   vlog_node_t p0 = vlog_stmt(spec, 0);
+   fail_unless(vlog_kind(p0) == V_PATH);
+   ck_assert_int_eq(vlog_subkind(p0), V_PATH_LEVEL);
+   ck_assert_int_eq(vlog_params(p0), 1);
+   ck_assert_int_eq(vlog_decls(p0), 1);
+   ck_assert_int_eq(vlog_stmts(p0), 1);
+
+   vlog_node_t p1 = vlog_stmt(spec, 1);
+   ck_assert_int_eq(vlog_subkind(p1), V_PATH_FULL);
+   ck_assert_int_eq(vlog_params(p1), 2);
+   ck_assert_int_eq(vlog_decls(p1), 2);
+   ck_assert_int_eq(vlog_stmts(p1), 2);
+
+   vlog_node_t p3 = vlog_stmt(spec, 3);
+   fail_unless(vlog_has_value(p3));   // if (a)
+   ck_assert_int_eq(vlog_stmts(p3), 6);
+
+   vlog_node_t p4 = vlog_stmt(spec, 4);
+   ck_assert_int_eq(vlog_subkind(p4), V_PATH_IFNONE);
+   ck_assert_int_eq(vlog_stmts(p4), 12);
+
+   vlog_node_t p5 = vlog_stmt(spec, 5);
+   ck_assert_int_eq(vlog_subkind(p5), V_PATH_POSEDGE);
+   fail_unless(vlog_kind(vlog_decl(p5, 0)) == V_BIT_SELECT);
+
+   vlog_node_t p6 = vlog_stmt(spec, 6);
+   ck_assert_int_eq(vlog_subkind(p6), V_PATH_NEGEDGE | V_PATH_FULL);
+   fail_unless(vlog_kind(vlog_decl(p6, 0)) == V_REF);
+
+   vlog_node_t pp0 = vlog_stmt(spec, 10);
+   ck_assert_int_eq(vlog_subkind(pp0), V_PATH_PULSE);
+   ck_assert_int_eq(vlog_params(pp0), 0);
+   ck_assert_int_eq(vlog_stmts(pp0), 1);
+
+   vlog_node_t pp1 = vlog_stmt(spec, 11);
+   ck_assert_int_eq(vlog_subkind(pp1), V_PATH_PULSE);
+   ck_assert_ptr_eq(vlog_ident(vlog_param(pp1, 0)), ident_new("a"));
+   ck_assert_ptr_eq(vlog_ident(vlog_decl(pp1, 0)), ident_new("y"));
+   ck_assert_int_eq(vlog_stmts(pp1), 2);
+
+   check_expected_errors();
+}
+END_TEST
+
 START_TEST(test_udp1)
 {
    input_from_file(TESTDIR "/vlog/udp1.v");
@@ -5866,6 +5940,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_gate1);
    tcase_add_test(tc, test_pp2);
    tcase_add_test(tc, test_specify1);
+   tcase_add_test(tc, test_path1);
    tcase_add_test(tc, test_udp1);
    tcase_add_test(tc, test_implicit1);
    tcase_add_test(tc, test_struct1);

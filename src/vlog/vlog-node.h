@@ -142,6 +142,20 @@ typedef enum {
    V_CASE_INSIDE,
 } vlog_case_kind_t;
 
+// Edge qualifier of a module path source and the flags of a module path
+// declaration, packed in the subkind of V_PATH
+typedef enum {
+   V_PATH_LEVEL,
+   V_PATH_POSEDGE,
+   V_PATH_NEGEDGE,
+   V_PATH_EDGE,
+} vlog_path_edge_t;
+
+#define V_PATH_EDGE_MASK  3
+#define V_PATH_FULL       (1 << 2)   // *> rather than =>
+#define V_PATH_IFNONE     (1 << 3)
+#define V_PATH_PULSE      (1 << 4)   // PATHPULSE$ specparam, not a path
+
 typedef enum {
    V_TCHECK_SETUP,
    V_TCHECK_HOLD,
@@ -295,6 +309,7 @@ typedef enum {
    V_CONFIG,
    V_CONFIG_RULE,
    V_FOREACH,
+   V_PATH,
 
    V_LAST_NODE_KIND
 } vlog_kind_t;
