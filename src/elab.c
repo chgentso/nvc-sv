@@ -4109,6 +4109,136 @@ static bool elab_extract_runtime_params(vlog_node_t mod, vlog_node_t list,
    return true;
 }
 
+// Module paths: which modules keep their logic in the kernel, see
+// the VLOG_F_PATH_ flags.  The modules below a module are found once, when
+// the first of them is elaborated.
+
+typedef struct {
+   const elab_ctx_t *ctx;
+   vlog_node_t       mods[64];
+   int               nmods;
+} elab_path_scan_t;
+
+static hset_t *elab_path_seen = NULL;
+static hash_t *elab_path_reach = NULL;
+static hash_t *elab_path_levels = NULL;
+
+static void elab_path_level(vlog_node_t mod, int level)
+{
+   if (elab_path_levels == NULL)
+      elab_path_levels = hash_new(64);
+
+   const intptr_t old = (intptr_t)hash_get(elab_path_levels, vlog_ident2(mod));
+   if (level > old)
+      hash_put(elab_path_levels, vlog_ident2(mod), (void *)(intptr_t)level);
+}
+
+static void elab_path_apply(vlog_node_t body)
+{
+   // The body is saved with the design so a later run plans the engines
+   // in the same way
+
+   if (elab_path_levels == NULL || opt_get_int(OPT_NO_SPECIFY)
+       || !vlog_has_ident2(body))
+      return;
+
+   const intptr_t level = (intptr_t)hash_get(elab_path_levels,
+                                             vlog_ident2(body));
+   if (level == 2)
+      vlog_set_flags(body, vlog_flags(body) | VLOG_F_PATH_ALL);
+   else if (level == 1)
+      vlog_set_flags(body, vlog_flags(body) | VLOG_F_PATH_COMB);
+}
+
+static void elab_path_list_cb(vlog_node_t v, void *arg)
+{
+   elab_path_scan_t *sc = arg;
+
+   if (vlog_kind(v) != V_INST_LIST || sc->nmods == ARRAY_LEN(sc->mods))
+      return;
+
+   ident_t qual;
+   object_t *obj = elab_find_instance_unit(v, sc->ctx, &qual);
+   vlog_node_t m = obj != NULL ? vlog_from_object(obj) : NULL;
+   if (m != NULL && vlog_kind(m) == V_MODULE)
+      sc->mods[sc->nmods++] = m;
+}
+
+static bool elab_module_own_paths(vlog_node_t mod)
+{
+   const int nstmts = vlog_stmts(mod);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(mod, i);
+      if (vlog_kind(s) != V_SPECIFY)
+         continue;
+
+      const int nspec = vlog_stmts(s);
+      for (int j = 0; j < nspec; j++) {
+         vlog_node_t p = vlog_stmt(s, j);
+         if (vlog_kind(p) == V_PATH && !(vlog_subkind(p) & V_PATH_PULSE))
+            return true;
+      }
+   }
+
+   return false;
+}
+
+static void elab_path_mark_all(vlog_node_t mod, const elab_ctx_t *ctx,
+                               int depth)
+{
+   elab_path_level(mod, 2);
+
+   if (depth > 32)
+      return;
+
+   elab_path_scan_t sc = { .ctx = ctx };
+   vlog_visit_only(mod, elab_path_list_cb, &sc, V_INST_LIST);
+   for (int i = 0; i < sc.nmods; i++)
+      elab_path_mark_all(sc.mods[i], ctx, depth + 1);
+}
+
+static bool elab_path_scan(vlog_node_t mod, const elab_ctx_t *ctx, int depth)
+{
+   if (elab_path_seen == NULL) {
+      elab_path_seen = hset_new(64);
+      elab_path_reach = hash_new(64);
+   }
+
+   if (hset_contains(elab_path_seen, mod))
+      return hash_get(elab_path_reach, mod) != NULL;
+
+   hset_insert(elab_path_seen, mod);
+
+   elab_path_scan_t sc = { .ctx = ctx };
+   if (depth < 32)
+      vlog_visit_only(mod, elab_path_list_cb, &sc, V_INST_LIST);
+
+   const bool own = elab_module_own_paths(mod);
+   bool reach = own;
+   bool child_reach[ARRAY_LEN(sc.mods)];
+   for (int i = 0; i < sc.nmods; i++) {
+      child_reach[i] = elab_path_scan(sc.mods[i], ctx, depth + 1);
+      reach |= child_reach[i];
+   }
+
+   if (reach) {
+      hash_put(elab_path_reach, mod, (void *)1);
+
+      if (own)
+         elab_path_level(mod, 2);
+      else
+         elab_path_level(mod, 1);
+
+      // What is beside the modules with paths may drive their sources
+      for (int i = 0; i < sc.nmods; i++) {
+         if (!child_reach[i])
+            elab_path_mark_all(sc.mods[i], ctx, depth + 1);
+      }
+   }
+
+   return reach;
+}
+
 static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
                                 vlog_node_t list, vlog_node_t inst,
                                 tree_t entity, const elab_ctx_t *ctx)
@@ -4165,6 +4295,10 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
       for (int i = 0; !has_iface_port && i < ndecls; i++)
          has_iface_port = vlog_kind(vlog_decl(mod, i)) == V_IFACE_PORT;
    }
+
+   if (ctx->config == NULL && !opt_get_int(OPT_NO_SPECIFY)
+       && vlog_kind(mod) == V_MODULE)
+      elab_path_scan(mod, ctx, 0);
 
    bool cover_made = false;
    // An instance clause of a configuration may bind the instances of
@@ -4259,6 +4393,7 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
       ei = pool_calloc(ctx->pool, sizeof(elab_instance_t));
       ei->chain = chain;
       ei->body = body;
+      elab_path_apply(body);
 
       if (key != NULL)
          hash_put(ctx->iface_units, id, ei);

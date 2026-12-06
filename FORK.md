@@ -204,10 +204,11 @@ details of each option.  Known limits are in [TODO.md](TODO.md).
   are elaboration options (also accepted globally).  The path delays of an
   instance are kept in its output port connection, not in the body shared
   by instances, and are applied by a kernel process of the instance:
-  svsim and the RTL islands keep the logic of the cell and match the kernel
-  where the nets of a cell change once per time step; a zero-delay glitch on
-  the inputs of a cell can select another path or another transition delay
-  in the islands or svsim than in the kernel, which is the reference.
+  the RTL islands and svsim match the kernel because the delay of a path
+  depends on the changes of its source inside a time step, zero-delay
+  glitches included: the logic of a module with paths, of the modules
+  beside it and of the combinational processes above it stays in the
+  kernel (not in islands or svsim).
   Not supported yet: paths to inout ports, in modules instantiated from
   VHDL and from sources that are not input ports are ignored with a
   warning; an output port with paths connected to a variable or a

@@ -943,6 +943,22 @@ static void collect_stmt_writes_ext(analyze_ctx_t *ctx, vlog_node_t stmt)
 
 static bool gate_flat_ok(analyze_ctx_t *ctx, vlog_node_t s);
 
+// Modules whose logic stays in the kernel because of module paths (see
+// elab_path_scan): VLOG_F_PATH_ALL is a module with paths and the modules
+// inside or beside it, VLOG_F_PATH_COMB a module that has such modules
+// below it, whose combinational processes stay in the kernel.  The delay of
+// a path depends on the changes of its source inside a time step, including
+// the zero-delay glitches which only the kernel produces, so what drives a
+// source must produce them too.
+static int body_path_kernel(vlog_node_t body)
+{
+   if (opt_get_int(OPT_NO_SPECIFY) || vlog_kind(body) != V_INST_BODY)
+      return 0;
+
+   const vlog_flags_t flags = vlog_flags(body);
+   return (flags & VLOG_F_PATH_ALL) ? 2 : ((flags & VLOG_F_PATH_COMB) ? 1 : 0);
+}
+
 static bool specify_has_checks(vlog_node_t s)
 {
    // Specparams are not simulated, so a specify block is only a process
@@ -5112,6 +5128,8 @@ static void mark_ejected_proc_refs(analyze_ctx_t *ctx, vlog_node_t s)
 static void check_all_procs(analyze_ctx_t *ctx)
 {
    const int nstmts = vlog_stmts(ctx->body);
+   const int path_kernel = body_path_kernel(ctx->body);
+   const bool body_paths = path_kernel == 2;
    ctx->cap_procs = MAX(8u, (uint32_t)nstmts + ctx->gen_procs.count);
    ctx->procs = xcalloc_array(ctx->cap_procs, sizeof(proc_meta_t));
 
@@ -5156,7 +5174,7 @@ static void check_all_procs(analyze_ctx_t *ctx)
       pm->rst_sig_idx = -1;
       pm->island_idx = -1;
 
-      switch (k) {
+      switch (body_paths && k != V_SPECIFY ? V_SPECIFY : k) {
       case V_ASSIGN:
          check_assign_proc(ctx, pm, s);
          break;
@@ -5190,6 +5208,12 @@ static void check_all_procs(analyze_ctx_t *ctx)
       default:
          pm->eject_reason = IPROC_EJ_UNSUPPORTED_STMT;
          break;
+      }
+
+      if (path_kernel == 1 && pm->eligible
+          && (pm->kind == IPROC_ASSIGN || pm->kind == IPROC_COMB)) {
+         pm->eligible = false;
+         pm->eject_reason = IPROC_EJ_SVA_KERNEL;
       }
 
       if (!pm->eligible) {

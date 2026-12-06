@@ -372,22 +372,36 @@ class NlGen:
                                 [SLParam(k, v) for k, v in params]))
 
     def lutp(self):
-        """A table cell with module paths: a delayed net must change once
-        per time step (a zero-delay glitch on its inputs gives engine
-        dependent delays), so it reads and is a "q" net of depth below 2"""
+        """A table cell with module paths.  Tier S1P reads and drives any
+        net; tier S1Q only nets that change once per time step (flip-flop
+        outputs, inputs and the nets of such cells, at most two deep)"""
         r = self.rng
-        cand = [(n, dp) for n, dp in self.q if dp < 2]
-        if len(cand) < 4:
-            return False
+        if self.paths == "once":
+            cand = [(n, dp) for n, dp in self.q if dp < 2]
+            if len(cand) < 4:
+                return False
+
+            def pick(k):
+                return [r.choice(cand) for _ in range(k)]
+
+            def out(ins):
+                return self.net("l", "q", max(dp for _, dp in ins) + 1)
+        else:
+            def pick(k):
+                return [(self.any_net(), 0) for _ in range(k)]
+
+            def out(ins):
+                return self.net("l", "c", reads=[n for n, _ in ins])
+
         if r.chance(40):
-            ins = [r.choice(cand) for _ in range(2)]
-            o = self.net("l", "q", max(dp for _, dp in ins) + 1)
+            ins = pick(2)
+            o = out(ins)
             self.inst("fz_lut2p", [("o", o), ("i0", ins[0][0]),
                                    ("i1", ins[1][0])],
                       [("init", r.below(16))])
         else:
-            ins = [r.choice(cand) for _ in range(4)]
-            o = self.net("l", "q", max(dp for _, dp in ins) + 1)
+            ins = pick(4)
+            o = out(ins)
             self.inst("fz_lut4p", [("o", o)] +
                       [("i%d" % i, ins[i][0]) for i in range(4)],
                       [("init", r.below(1 << 16))])
@@ -553,7 +567,7 @@ class NlGen:
                                  final=True), [],
                  extra=["  fz_gsr fz_gsr();"])
         feats = ["netlist", "obs:full"]
-        return SvCase(1, self.seed, "S1P" if self.paths else "S1N",
+        return SvCase(1, self.seed, ("S1Q" if self.paths == "once" else "S1P") if self.paths else "S1N",
                       "netlist", feats, False,
                       SDesign("m0", mods), tb)
 

@@ -644,6 +644,12 @@ typedef enum {
    VLOG_F_GEN_SHARED = VLOG_F_RAND,  // On a generate body shared by the
                                      // iterations of a loop: the genvar is
                                      // its last declaration
+   VLOG_F_PATH_COMB = VLOG_F_SOFT,   // On an instance body with module paths
+                                     // below it: its combinational processes
+                                     // stay in the kernel
+   VLOG_F_PATH_ALL = VLOG_F_PROPERTY, // On an instance body with module paths
+                                      // or beside them: all its processes
+                                      // stay in the kernel
    VLOG_F_PARAM_SHARED = VLOG_F_UNIQUE, // On a module body shared by instances
                                         // that differ only in runtime data
                                         // parameters (VLOG_F_RUNTIME_PARAM)

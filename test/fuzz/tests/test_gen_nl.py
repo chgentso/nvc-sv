@@ -44,6 +44,10 @@ class TestGenNl(unittest.TestCase):
             case = gen.generate(seed, tier="S1P")
             svir.check(case)
             self.assertEqual(case.tier, "S1P")
+        for seed in range(20):
+            case = gen.generate(seed, tier="S1Q")
+            svir.check(case)
+            self.assertEqual(case.tier, "S1Q")
         text = casefile.render(gen.generate(3, tier="S1P"))
         self.assertIn("ifnone (i0 => o)", text["dut.sv"])
         self.assertIn("(posedge c => (q : d))", text["dut.sv"])
