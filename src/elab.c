@@ -6729,7 +6729,7 @@ static void elab_verilog_processes(vlog_node_t v, const elab_ctx_t *ctx)
             for (int i = 0; i < n_stmts; i++) {
                vlog_node_t stmt = vlog_stmt(s, i);
 
-               if (vlog_kind(stmt) == V_TCHECK) {
+               if (vlog_kind(stmt) == V_TCHECK && !vlog_tcheck_inert(stmt)) {
                   tree_t wrap = tree_new(T_VERILOG);
                   tree_set_loc(wrap, vlog_loc(stmt));
                   tree_set_vlog(wrap, stmt);

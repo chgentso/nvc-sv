@@ -15,4 +15,5 @@ NVC_SVSIM_STATS=1 nvc --work=wf -a $TESTDIR/regress/svsim_specify1.v \
 grep -q '^PASSED' off.txt
 grep -q '^PASSED' f.raw
 grep -q '^SVSIM-DESC: WF.SPF_AND#0 ' f.raw
+grep -q '^SVSIM-DESC: WF.SPF_FF#0 ' f.raw
 ! grep -q 'sva_kernel' f.raw

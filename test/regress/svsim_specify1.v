@@ -14,11 +14,24 @@ module spf_and (output y, input a, b);
   endspecify
 endmodule
 
+// Timing checks with a limit of zero never report either
+module spf_ff (output reg q, input c, d);
+  reg ntf = 1'b0;
+  always @(posedge c) q <= d;
+  specify
+    specparam tSetup = (0.0);
+    $setup(d, posedge c, tSetup, ntf);
+    $hold(posedge c, d, 0, ntf);
+  endspecify
+endmodule
+
 module svsim_specify1;
   reg a = 0, b = 0;
   wire y;
   integer errors = 0;
+  wire q;
   spf_and u (y, a, b);
+  spf_ff f (q, a, b);
   initial begin
     #1 a = 1;
     #1 if (y !== 1'b0) errors = errors + 1;

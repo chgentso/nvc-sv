@@ -3631,3 +3631,52 @@ bool vlog_unpacked_size(vlog_node_t decl, uint64_t *length, uint64_t *bits)
    *bits = count;
    return true;
 }
+
+static bool vlog_const_zero(vlog_node_t v, int depth)
+{
+   // A literal, or a parameter with a literal value, that is zero
+
+   if (depth > 8)
+      return false;
+
+   switch (vlog_kind(v)) {
+   case V_NUMBER:
+      return number_is_defined(vlog_number(v))
+         && number_integer(vlog_number(v)) == 0;
+   case V_REAL:
+      return vlog_dval(v) == 0.0;
+   case V_MIN_TYP_MAX:
+      return vlog_const_zero(vlog_left(v), depth + 1)
+         && vlog_const_zero(vlog_value(v), depth + 1)
+         && vlog_const_zero(vlog_right(v), depth + 1);
+   case V_REF:
+      if (!vlog_has_ref(v))
+         return false;
+      else {
+         vlog_node_t d = vlog_ref(v);
+         return (vlog_kind(d) == V_LOCALPARAM || vlog_kind(d) == V_PARAM_DECL)
+            && !(vlog_flags(d) & VLOG_F_RUNTIME_PARAM)
+            && vlog_has_value(d) && vlog_const_zero(vlog_value(d), depth + 1);
+      }
+   default:
+      return false;
+   }
+}
+
+bool vlog_tcheck_inert(vlog_node_t v)
+{
+   // A timing check with a limit of zero never reports: the interval the
+   // violation lies in is empty (1800-2017 31.3)
+
+   assert(vlog_kind(v) == V_TCHECK);
+
+   switch (vlog_subkind(v)) {
+   case V_TCHECK_SETUP:
+   case V_TCHECK_HOLD:
+   case V_TCHECK_RECOVERY:
+   case V_TCHECK_REMOVAL:
+      return vlog_params(v) >= 3 && vlog_const_zero(vlog_param(v, 2), 0);
+   default:
+      return false;
+   }
+}

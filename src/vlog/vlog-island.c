@@ -949,7 +949,8 @@ static bool specify_has_checks(vlog_node_t s)
    // only a process when it holds a timing check (see elab_verilog_stmts)
    const int nstmts = vlog_stmts(s);
    for (int i = 0; i < nstmts; i++) {
-      if (vlog_kind(vlog_stmt(s, i)) == V_TCHECK)
+      vlog_node_t stmt = vlog_stmt(s, i);
+      if (vlog_kind(stmt) == V_TCHECK && !vlog_tcheck_inert(stmt))
          return true;
    }
 
