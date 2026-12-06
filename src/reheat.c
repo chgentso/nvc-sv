@@ -156,7 +156,47 @@ static bool reheat_is_config(tree_t top)
    return true;
 }
 
+typedef struct {
+   lib_t        lib;
+   vlog_node_t  mod;
+} reheat_cell_t;
+
+// Looking a module up in the libraries opens a file in each library that
+// does not have it, and the design analyses ask once for every instance
+// again and again: remember the answers of this elaboration.  The thread
+// caches are dropped when the generation changes (the libraries may
+// change between two elaborations in one process).
+static unsigned reheat_cell_gen = 1;
+static __thread hash_t *reheat_cell_cache = NULL;
+static __thread unsigned reheat_cell_cache_gen = 0;
+
+static vlog_node_t reheat_find_cell_slow(ident_t cell, void *arg);
+
 static vlog_node_t reheat_find_cell(ident_t cell, void *arg)
+{
+   const unsigned gen = relaxed_load(&reheat_cell_gen);
+   if (reheat_cell_cache == NULL || reheat_cell_cache_gen != gen) {
+      if (reheat_cell_cache != NULL)
+         hash_free(reheat_cell_cache);
+      reheat_cell_cache = hash_new(256);
+      reheat_cell_cache_gen = gen;
+   }
+
+   reheat_cell_t *e = hash_get(reheat_cell_cache, cell);
+   if (e != NULL && e->lib == arg)
+      return e->mod;
+
+   vlog_node_t mod = reheat_find_cell_slow(cell, arg);
+   if (e == NULL) {
+      e = xmalloc(sizeof(reheat_cell_t));
+      hash_put(reheat_cell_cache, cell, e);
+   }
+   e->lib = arg;
+   e->mod = mod;
+   return mod;
+}
+
+static vlog_node_t reheat_find_cell_slow(ident_t cell, void *arg)
 {
    lib_t lib = arg;
 
@@ -745,6 +785,8 @@ static void reheat_block(tree_t b, const reheat_ctx_t *parent)
 // in the design for a later run).  Returns whether svsim runs any of it.
 bool reheat_sv_auto(tree_t top, bool keep)
 {
+   relaxed_add(&reheat_cell_gen, 1);
+
    if (opt_get_int(OPT_SV_ENGINE) != SV_ENGINE_AUTO
        || opt_get_int(OPT_RTL_ISLANDS) != RTL_ISLANDS_HIER)
       return false;
@@ -771,6 +813,8 @@ bool reheat_sv_auto(tree_t top, bool keep)
 void reheat_lower_at_elab(tree_t top, unit_registry_t *ur, mir_context_t *mc,
                           cover_data_t *cover, rt_model_t *m)
 {
+   relaxed_add(&reheat_cell_gen, 1);
+
    assert(tree_kind(top) == T_ELAB);
 
    vlog_set_design_precision(tree_ival(top));
