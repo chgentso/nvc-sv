@@ -589,6 +589,7 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
    case V_EMPTY:
    case V_LOOP_JUMP:
    case V_DISABLE:
+   case V_RELEASE:   // The target of a release or deassign is not read
    case V_REAL:
    case V_NULL:
       break;
