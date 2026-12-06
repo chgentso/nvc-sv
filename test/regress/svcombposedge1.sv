@@ -3,7 +3,8 @@
 // 0) is an update event for explicit waiters (IEEE 1800-2017 9.4.2) but an
 // edge control is evaluated against the final value, so @(posedge p) does not
 // resume.  A change that makes it resume is a deliberate one and should
-// update this test.
+// update this test.  The first change is the one at time zero, from x to 0,
+// which the block makes after the waiting processes have started.
 module svcombposedge1;
   logic d = 0, p;
   int nany = 0, npos = 0;
@@ -13,7 +14,7 @@ module svcombposedge1;
   initial begin
     #1 d = 1;
     #1 if (npos != 0) $error("posedge seen %0d times", npos);
-    if (nany != 1) $error("any-change seen %0d times, expected 1", nany);
+    if (nany != 2) $error("any-change seen %0d times, expected 2", nany);
     $display("PASSED");
   end
 endmodule

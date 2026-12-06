@@ -1,6 +1,6 @@
-t0 n4=1 w=11 q=11 p=x hi=1 lo=0
+t0 n4=1 w=11 hi=1 lo=0
 0 pair mid=0
-1 edge 0 n4=1 w=11 q=11 p=x hi=1 lo=0 py=0 pn=f
+1 edge 0 n4=1 w=11 q=11 p=0 hi=1 lo=0 py=0 pn=f
 2 pair mid=a
 3 edge 1 n4=0 w=2b q=2b p=0 hi=2 lo=a py=a pn=5
 4 pair mid=b

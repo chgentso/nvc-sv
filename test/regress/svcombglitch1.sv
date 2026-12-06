@@ -25,9 +25,11 @@ module svcombglitch1;
     #1 if (q !== 1'b1) $error("q = %b expected 1", q);
     // q went 1 -> 0 -> 1 inside one activation of the always_comb block: the
     // update events still resume an explicit event control (9.4.2) but the
-    // always_comb block sensitive to q does not run for them
-    if (nq != 1) $error("q event seen %0d times, expected 1", nq);
-    if (nobs != 0) $error("always_comb observer ran %0d times for q, expected 0", nobs);
+    // always_comb block sensitive to q does not run for them.  The first
+    // events are those of time zero, from x, which the block makes after
+    // the explicit waits have started (9.2.2.2)
+    if (nq != 2) $error("q event seen %0d times, expected 2", nq);
+    if (nobs != 1) $error("o event seen %0d times, expected 1", nobs);
     d = 0;
     #1 if (q !== 1'b1) $error("q = %b expected 1", q);
     $display("PASSED");

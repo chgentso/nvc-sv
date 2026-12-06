@@ -481,6 +481,10 @@ hset_t *vlog_island_rtl_only_decls(vlog_node_t body, bool is_mixed);
 // One of the variables vlog_island_rtl_only_decls found, for the processes
 // lowered after it
 bool vlog_island_rtl_only_var(vlog_node_t decl);
+
+// Whether an always_comb block writes the variable: its first value has an
+// event although the variable starts at zero
+bool vlog_island_comb0_var(vlog_node_t decl);
 void vlog_island_dump(const vlog_island_plan_t *plan);
 
 const char *vlog_island_sig_eject_str(island_sig_eject_reason_t r);

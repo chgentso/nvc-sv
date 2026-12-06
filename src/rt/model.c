@@ -326,6 +326,7 @@ typedef struct _rt_model {
    model_thread_t    *threads[MAX_THREADS];
    signal_list_t      eventsigs;
    init_event_list_t  init_events;
+   A(rt_proc_t *)     comb_late;
    rt_trigger_t     **triggertab;
    unsigned           triggertab_size;
    unsigned           ntriggers;
@@ -2421,8 +2422,13 @@ static void reset_scope(rt_model_t *m, rt_scope_t *s)
          reset_scope(m, s->children.items[ci++]);
       else if (is_fused)
          reset_fused_process(m, s, fused[fi++]);
-      else
-         reset_process(m, s->procs.items[pi++]);
+      else {
+         rt_proc_t *p = s->procs.items[pi++];
+         if (p->comb && p->verilog)
+            APUSH(m->comb_late, p);   // IEEE 1800-2017 9.2.2.2
+         else
+            reset_process(m, p);
+      }
    }
 
    for (; ci < s->children.count; ci++)
@@ -4061,6 +4067,13 @@ void model_reset(rt_model_t *m)
    m->sva_batch_tmp.count = 0;
    m->ccone_verify_active.count = 0;
    reset_scope(m, m->root);
+
+   // An always_comb or always_latch procedure runs once at time zero after
+   // all the initial and always procedures have started, so its first
+   // writes are events for the ones waiting for them
+   for (int i = 0; i < m->comb_late.count; i++)
+      reset_process(m, m->comb_late.items[i]);
+   ACLEAR(m->comb_late);
 
    if (m->force_stop) {
       rorder_window_end();

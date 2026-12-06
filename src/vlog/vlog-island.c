@@ -3914,19 +3914,37 @@ static int island_event_base(analyze_ctx_t *ctx, vlog_node_t ev)
       return -1;
 }
 
+static bool island_proc_always_comb(const island_proc_t *ip)
+{
+   if (ip->kind != IPROC_COMB || vlog_kind(ip->stmt) != V_ALWAYS)
+      return false;
+
+   switch (vlog_subkind(ip->stmt)) {
+   case V_ALWAYS_COMB:
+   case V_ALWAYS_COMB_DONE:
+   case V_ALWAYS_LATCH:
+   case V_ALWAYS_LATCH_DONE:
+      return true;
+   default:
+      return false;
+   }
+}
+
 static bool island_sig_init_event(analyze_ctx_t *ctx, const vlog_island_t *isl,
                                   int gs, uint32_t lidx)
 {
    // A net, an input port and a variable written by a continuous
    // assignment get their first value from a driver when the simulation
-   // starts (SIG_F_INIT_EVENT)
+   // starts (SIG_F_INIT_EVENT); so does a variable an always_comb or
+   // always_latch block writes, as the block runs once at time zero after
+   // the other processes have started (IEEE 1800-2017 9.2.2.2)
    const island_sig_t *s = &(isl->sigs[lidx]);
    if (vlog_kind(s->decl) == V_NET_DECL || ctx->sigs[gs].is_input_port)
       return true;
 
    for (uint32_t i = 0; i < isl->nprocs; i++) {
       const island_proc_t *ip = &(isl->procs[i]);
-      if (ip->kind != IPROC_ASSIGN)
+      if (ip->kind != IPROC_ASSIGN && !island_proc_always_comb(ip))
          continue;
       for (uint32_t j = 0; j < ip->nwrites; j++) {
          if (ip->writes[j] == lidx)
@@ -8835,6 +8853,7 @@ vlog_island_plan_t *vlog_island_analyze_gen_ccones(vlog_node_t body)
 static hset_t    *kernel_stmts;
 static hash_t    *kernel_gen;
 static hset_t    *kernel_rtl_only;
+static hset_t    *kernel_comb0;
 static nvc_lock_t kernel_lock = 0;
 
 static void note_two_state_proc(ident_t root, const island_proc_t *ip)
@@ -8874,6 +8893,12 @@ bool vlog_island_kernel_two_state(vlog_node_t stmt, ident_t root)
    return set != NULL && hset_contains(set, vlog_ident(stmt));
 }
 
+bool vlog_island_comb0_var(vlog_node_t decl)
+{
+   SCOPED_LOCK(kernel_lock);
+   return kernel_comb0 != NULL && hset_contains(kernel_comb0, decl);
+}
+
 bool vlog_island_rtl_only_var(vlog_node_t decl)
 {
    SCOPED_LOCK(kernel_lock);
@@ -8909,6 +8934,19 @@ hset_t *vlog_island_rtl_only_decls(vlog_node_t body, bool is_mixed)
          }
       }
 
+      // The variables an always_comb block writes: the first value the
+      // block gives them is an event even though they start at zero
+      bool *comb0 LOCAL = xcalloc_array(isl->nsigs, sizeof(bool));
+      for (uint32_t j = 0; j < isl->nprocs; j++) {
+         const island_proc_t *ip = &(isl->procs[j]);
+         if (island_proc_always_comb(ip)) {
+            for (uint32_t k = 0; k < ip->nwrites; k++) {
+               if (ip->writes[k] < isl->nsigs)
+                  comb0[ip->writes[k]] = true;
+            }
+         }
+      }
+
       for (uint32_t j = 0; j < isl->nsigs; j++) {
          const island_sig_t *s = &(isl->sigs[j]);
          if (s->rtl_only && !assigned[j] && s->gen_path == NULL
@@ -8919,6 +8957,12 @@ hset_t *vlog_island_rtl_only_decls(vlog_node_t body, bool is_mixed)
             if (kernel_rtl_only == NULL)
                kernel_rtl_only = hset_new(64);
             hset_insert(kernel_rtl_only, s->decl);
+
+            if (comb0[j]) {
+               if (kernel_comb0 == NULL)
+                  kernel_comb0 = hset_new(64);
+               hset_insert(kernel_comb0, s->decl);
+            }
          }
       }
    }

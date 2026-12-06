@@ -11667,8 +11667,11 @@ static void island_unsettled_init_events(rt_island_mgr_t *mgr,
    if (isl->eval_handle == JIT_HANDLE_INVALID)
       return;
 
-   const uint32_t skip = RT_ISIG_PRUNED | RT_ISIG_RESET_LATE
-      | RT_ISIG_PROC_COMB | RT_ISIG_FF_WRITTEN;
+   // The outputs of an always_comb block, and those computed from them,
+   // change from x when the block runs once at time zero after the other
+   // processes have started (IEEE 1800-2017 9.2.2.2): the processes that
+   // wait for them see that change as an event
+   const uint32_t skip = RT_ISIG_PRUNED | RT_ISIG_FF_WRITTEN;
    const uint32_t nouts = mgr->hier_built ? isl->n_ext_out_sigs
       : isl->n_out_sigs;
    for (uint32_t j = 0; j < nouts; j++) {

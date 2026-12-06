@@ -46172,7 +46172,7 @@ static void vlog_lower_var_decl_ex(vlog_gen_t *g, vlog_node_t v, tree_t wrap,
    // whichever engine runs them, so it starts at zero without an event
    const bool rtl2 = nt == NULL && g->rtl_only != NULL
       && !vlog_has_value(v) && hset_contains(g->rtl_only, v);
-   if (rtl2)
+   if (rtl2 && !vlog_island_comb0_var(v))
       extra_flags &= ~SIG_F_INIT_EVENT;
 
    if (nt != NULL) {

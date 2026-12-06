@@ -9707,8 +9707,10 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
    }
 
    // Nets with an event when the simulation starts: those a continuous
-   // assignment drives (as x_put_driver records it) and kernel nets that
-   // have one; not a variable a process writes at time zero, nor one a
+   // assignment drives (as x_put_driver records it), those an always_comb
+   // block drives, which runs once at time zero after the other processes
+   // have started (IEEE 1800-2017 9.2.2.2), and kernel nets that have
+   // one; not a variable another process writes at time zero, nor one a
    // flip-flop writes, which keeps its initial value until the flip-flop
    // first assigns it (also an output port collapsed with the net it
    // drives)
@@ -9717,7 +9719,9 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
          continue;
       const uint32_t w = mgr->net_writer[g];
       const rt_signal_t *sig = mgr->nets[g].sig;
-      if (w != SVSIM_NONE ? svsim_cone_latency(mgr->disp[w].kind) == 0
+      if (w != SVSIM_NONE ? (svsim_cone_latency(mgr->disp[w].kind) == 0
+                             || (mgr->disp[w].kind == SVSIM_CONE_COMB
+                                 && (mgr->disp[w].flags & SVSIM_CF_RESET_RUN)))
           : (sig != NULL && (sig->shared.flags & SIG_F_INIT_EVENT)
              && !(mgr->hot[g].flags & SVSIM_NET_FFW)))
          mgr->hot[g].flags |= SVSIM_NET_INITEV;

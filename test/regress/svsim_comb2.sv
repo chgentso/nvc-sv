@@ -55,8 +55,9 @@ module svsim_comb2;
   b_pair up(.a(lo), .y(py), .n(pn));
 
   initial begin
-    // Continuous assignments have their value before time zero
-    $display("t0 n4=%b w=%h q=%h p=%b hi=%h lo=%h", n4, w, q, p, hi, lo);
+    // Continuous assignments have their value before time zero (an
+    // always_comb block runs after the initial procedures have started)
+    $display("t0 n4=%b w=%h hi=%h lo=%h", n4, w, hi, lo);
   end
 
   // Samples what the cones computed from inputs set in the same step
