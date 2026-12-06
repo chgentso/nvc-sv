@@ -181,6 +181,7 @@ typedef struct _rt_island_ccone {
 #define RT_IFF_TOUCH_LOG    (1u << 7)
 #define RT_IFF_RUN          (1u << 8)   // Contiguous words of several signals
 #define RT_IFF_GLITCH       (1u << 9)   // Overwritten NBA value log
+#define RT_IFF_SPEC_ROWF    (1u << 10)  // Mode A 2D signal with row clean bytes
 #define RT_IFF_HAS_NOTIFY   (RT_IFF_DIRECT_LINK | RT_IFF_SYNC_OUT)
 
 // Element write log of a SystemVerilog island memory (RT_ISIG_TOUCH_LOG):

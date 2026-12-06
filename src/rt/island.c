@@ -1542,7 +1542,7 @@ static void island_refresh_ext_out_descs(rt_island_t *isl)
       }
       else if ((os->flags & (RT_ISIG_VHDL | RT_ISIG_TWO_STATE
                              | RT_ISIG_STD_LOGIC9 | RT_ISIG_SOLE_OWNER
-                             | RT_ISIG_PRUNED))
+                             | RT_ISIG_PRUNED | RT_ISIG_SPEC_ROWF))
                == (RT_ISIG_VHDL | RT_ISIG_TWO_STATE | RT_ISIG_SOLE_OWNER)
                && os->nwords * os->nelems == 1
                && isl->mgr->fast && os->sig != NULL
@@ -3445,8 +3445,10 @@ static void island_refresh_domain_descs(rt_island_t *isl)
          fd->count   = (fl & RT_IFF_STD_LOGIC9)
             ? (s->width * s->nelems * s->elem_size)
             : (s->nwords * s->nelems);
-         if (s->flags & RT_ISIG_SPEC_ROWF)   // Row clean bytes follow
+         if (s->flags & RT_ISIG_SPEC_ROWF) {   // Row clean bytes follow
             fd->count += RT_ISLAND_SPEC_ROWF_BYTES(s->nelems) / 8u;
+            fl |= RT_IFF_SPEC_ROWF;
+         }
          fd->sig_idx = sidx;
          fd->flags   = fl;
          if (!(fl & (RT_IFF_STD_LOGIC9 | RT_IFF_TWO_STATE))) {
@@ -4249,7 +4251,17 @@ static void island_sync_dirty_inputs(rt_island_t *isl)
    }
 }
 
-static void island_spec_whole_read(rt_island_t *isl, rt_island_sig_t *s);
+static inline const uint8_t *island_spec_rowf(const rt_island_t *isl,
+                                              const rt_island_sig_t *s)
+{
+   return isl->state + s->a_off + (size_t)s->nwords * s->nelems * 8u;
+}
+
+static inline const uint8_t *island_spec_row_x(const rt_island_t *isl,
+                                               const rt_island_sig_t *s)
+{
+   return isl->state + isl->spec->x_off[s->sig_idx];
+}
 
 static void island_clk_fanout(rt_model_t *m, rt_island_t *isl,
                               const rt_island_sig_t *s);
@@ -4260,8 +4272,6 @@ static void island_sync_out_sig_slow(rt_model_t *m, rt_island_t *isl,
 {
    if (unlikely(s->flags & RT_ISIG_CLK_FANOUT))
       island_clk_fanout(m, isl, s);
-   if (unlikely(s->flags & RT_ISIG_SPEC_ROWS))
-      island_spec_whole_read(isl, s);
    WSTAT_COUNT(s, 2);
    rt_signal_t *sig = s->sig;
    const uint32_t width = s->width;
@@ -4290,6 +4300,7 @@ static void island_sync_out_sig_slow(rt_model_t *m, rt_island_t *isl,
 
    if (isl->mgr->fast && nelems == 1 && nwords == 1
        && (s->flags & RT_ISIG_SOLE_OWNER)
+       && !(s->flags & RT_ISIG_SPEC_ROWF)
        && !isl->has_forces && s->ext_write_watch == NULL) {
       const uint64_t a0 = src_a[0] & top_mask;
       const uint64_t b0 = src_b != NULL ? (src_b[0] & top_mask) : 0u;
@@ -4403,7 +4414,7 @@ static void island_sync_out_sig_slow(rt_model_t *m, rt_island_t *isl,
 
    const bool is_std = island_sig_is_std(sig, s->flags);
 
-   if (nelems == 1 && width == 1) {
+   if (nelems == 1 && width == 1 && !(s->flags & RT_ISIG_SPEC_ROWF)) {
       const uint8_t a = (uint8_t)(src_a[0] & 1u);
       const uint8_t b = src_b != NULL ? (uint8_t)(src_b[0] & 1u) : 0u;
       const uint8_t sv = (uint8_t)(a | (b << 1));
@@ -4413,7 +4424,7 @@ static void island_sync_out_sig_slow(rt_model_t *m, rt_island_t *isl,
       return;
    }
 
-   if (nelems == 1 && width <= 64) {
+   if (nelems == 1 && width <= 64 && !(s->flags & RT_ISIG_SPEC_ROWF)) {
       uint8_t out_bytes[64];
       const uint64_t a0 = src_a[0] & top_mask;
       const uint64_t b0 = src_b != NULL ? (src_b[0] & top_mask) : 0u;
@@ -4466,7 +4477,15 @@ static void island_sync_out_sig_slow(rt_model_t *m, rt_island_t *isl,
       out_bytes = heap_buf;
    }
 
+   const bool rowf = !!(s->flags & RT_ISIG_SPEC_ROWF);
+   const uint8_t *rf = rowf ? island_spec_rowf(isl, s) : NULL;
+   const uint8_t *rx = rowf ? island_spec_row_x(isl, s) : NULL;
+
    for (uint32_t e = 0; e < nelems; e++) {
+      if (unlikely(rowf && rf[e])) {
+         memcpy(out_bytes + (size_t)e * width, rx + (size_t)e * width, width);
+         continue;
+      }
       const uint64_t *ea = src_a + e * nwords;
       const uint64_t *eb = src_b != NULL ? src_b + e * nwords : NULL;
       for (uint32_t i = 0; i < width; i++) {
@@ -4492,7 +4511,7 @@ static void island_sync_out_sig_slow(rt_model_t *m, rt_island_t *isl,
 static inline void island_sync_out_sig(rt_model_t *m, rt_island_t *isl,
                                        rt_island_sig_t *s)
 {
-   const uint32_t memo_mask = RT_ISIG_CLK_FANOUT | RT_ISIG_SPEC_ROWS
+   const uint32_t memo_mask = RT_ISIG_CLK_FANOUT | RT_ISIG_SPEC_ROWF
       | RT_ISIG_STD_LOGIC9 | RT_ISIG_LAST_OUT_VALID | RT_ISIG_SOLE_OWNER;
    if (likely((s->flags & memo_mask)
               == (RT_ISIG_LAST_OUT_VALID | RT_ISIG_SOLE_OWNER))
@@ -4526,8 +4545,6 @@ static void island_sync_out_slice(rt_model_t *m, rt_island_t *isl,
       island_sync_out_sig(m, isl, s);
       return;
    }
-   if (unlikely(s->flags & RT_ISIG_SPEC_ROWS))
-      island_spec_whole_read(isl, s);
    s->flags &= ~RT_ISIG_LAST_OUT_VALID;
 
    rt_signal_t *sig = s->sig;
@@ -4606,9 +4623,17 @@ static void island_sync_out_slice(rt_model_t *m, rt_island_t *isl,
       out_bytes = heap_buf;
    }
 
+   const bool rowf = !!(s->flags & RT_ISIG_SPEC_ROWF);
+   const uint8_t *rf = rowf ? island_spec_rowf(isl, s) : NULL;
+   const uint8_t *rx = rowf ? island_spec_row_x(isl, s) : NULL;
+
    for (uint32_t k = 0; k < local_cnt; k++) {
       const uint32_t pos = local_off + k;
       const uint32_t e = pos / width;
+      if (unlikely(rowf && rf[e])) {
+         out_bytes[k] = rx[pos];
+         continue;
+      }
       const uint32_t bit = width - 1u - (pos % width);
       const uint64_t *ea = src_a + e * nwords;
       const uint64_t *eb = src_b != NULL ? src_b + e * nwords : NULL;
@@ -4714,8 +4739,15 @@ static void island_sync_sig_raw_to(rt_island_t *isl, const rt_island_sig_t *s,
    const bool is_std = island_sig_is_std(sig, s->flags);
    uint8_t *dst = sig->shared.data + sig_offset;
    uint8_t *last_dst = sig->shared.data + sig->shared.size + sig_offset;
+   const bool rowf = !!(s->flags & RT_ISIG_SPEC_ROWF);
+   const uint8_t *rf = rowf ? island_spec_rowf(isl, s) : NULL;
+   const uint8_t *rx = rowf ? island_spec_row_x(isl, s) : NULL;
 
    for (uint32_t e = 0; e < nelems; e++) {
+      if (unlikely(rowf && rf[e])) {
+         memcpy(dst + (size_t)e * width, rx + (size_t)e * width, width);
+         continue;
+      }
       const uint64_t *ea = src_a + e * nwords;
       const uint64_t *eb = src_b != NULL ? src_b + e * nwords : NULL;
       for (uint32_t i = 0; i < width; i++) {
@@ -4811,10 +4843,17 @@ static void island_sync_sig_raw_slice_to(rt_island_t *isl,
    const bool is_std = island_sig_is_std(sig, s->flags);
    uint8_t *dst = sig->shared.data + sig_offset;
    uint8_t *last_dst = sig->shared.data + sig->shared.size + sig_offset;
+   const bool rowf = !!(s->flags & RT_ISIG_SPEC_ROWF);
+   const uint8_t *rf = rowf ? island_spec_rowf(isl, s) : NULL;
+   const uint8_t *rx = rowf ? island_spec_row_x(isl, s) : NULL;
 
    for (uint32_t k = 0; k < local_cnt; k++) {
       const uint32_t pos = local_off + k;
       const uint32_t e = pos / width;
+      if (unlikely(rowf && rf[e])) {
+         dst[pos] = rx[pos];
+         continue;
+      }
       const uint32_t bit = width - 1u - (pos % width);
       const uint64_t *ea = src_a + e * nwords;
       const uint64_t *eb = src_b != NULL ? src_b + e * nwords : NULL;
@@ -6571,17 +6610,15 @@ static inline uint32_t island_spec_rows_bytes(const rt_island_sig_t *s)
 }
 
 // Row clean tracking keeps the rows of a 2D signal packed while some are
-// held.  Only the island's own flip-flop functions and its comb processes
-// read or write such a signal; any other reader of the state (outputs,
-// direct wires, inputs, observers) needs the whole value, so a 2D signal
-// with one of those is held whole instead.
+// held.  Outputs and observers read clean rows from a_off and held rows
+// from x_off; inputs, direct wires and comb-written 2D signals are held
+// whole instead.
 static bool island_spec_rows_ok(const rt_island_t *isl, uint32_t i)
 {
    const rt_island_sig_t *s = &(isl->sigs[i]);
    if (!(isl->spec->a_flags[i] & RT_ISIG_SPEC_ROWF))
       return false;
-   const uint32_t ext = RT_ISIG_IN | RT_ISIG_OUT | RT_ISIG_OBSERVED
-      | RT_ISIG_DIRECT_LINK | RT_ISIG_COMB_WRITTEN;
+   const uint32_t ext = RT_ISIG_IN | RT_ISIG_DIRECT_LINK | RT_ISIG_COMB_WRITTEN;
    return (s->flags & RT_ISIG_FF_WRITTEN) && !(s->flags & ext)
       && s->n_direct_targets == 0 && s->direct_src == NULL
       && s->n_direct_aliases == 0;
@@ -7298,15 +7335,6 @@ static void island_spec_ff_unhold(rt_island_domain_t *dom)
       island_spec_rebuild(isl);
 }
 
-// The runtime is about to read the whole value of signal S, a 2D signal of
-// a Mode A island whose rows may be held: convert the island back to Mode B
-__attribute__((noinline))
-static void island_spec_whole_read(rt_island_t *isl, rt_island_sig_t *s)
-{
-   assert(isl->spec_a && s->isl == isl);
-   island_spec_demote(isl, RT_ISLAND_DEOPT_ROW);
-}
-
 // No flip-flop commit of island ISL is pending and nothing forces it: its
 // functions can be switched
 static bool island_spec_safe(const rt_island_t *isl)
@@ -7352,14 +7380,8 @@ static bool island_spec_try_promote(rt_island_t *isl)
    uint8_t *held = tmp + RT_ISLAND_SPEC_HELD_OFF(sp->hdr_bytes);
    uint32_t n_rows = 0, n_held = 0;
    for (uint32_t i = 0; i < isl->nsigs; i++) {
-      const rt_island_sig_t *s = &(isl->sigs[i]);
-      // Only the island's own functions read a packed sparse RAM: its
-      // commit logs rows, an output or observer would need the bytes
-      const bool hold = (s->flags & RT_ISIG_SPARSE_RAM)
-         && (sp->a_flags[i] & RT_ISIG_TWO_STATE)
-         && (s->flags & (RT_ISIG_OUT | RT_ISIG_OBSERVED));
       n_rows += island_spec_promote_sig(isl, i, isl->state, tmp, held,
-                                        island_spec_rows_ok(isl, i), hold);
+                                        island_spec_rows_ok(isl, i), false);
       n_held += held[i];
    }
 
@@ -12352,7 +12374,7 @@ static inline bool island_out_memo_ok(const rt_island_t *isl,
 {
    return isl->mgr->fast
       && (s->flags & (RT_ISIG_TWO_STATE | RT_ISIG_STD_LOGIC9
-                      | RT_ISIG_SOLE_OWNER))
+                      | RT_ISIG_SOLE_OWNER | RT_ISIG_SPEC_ROWF))
          == (RT_ISIG_TWO_STATE | RT_ISIG_SOLE_OWNER)
       && !(s->sig->shared.flags & SIG_F_PACKED)
       && !isl->has_forces && s->ext_write_watch == NULL;
@@ -13989,16 +14011,29 @@ static void island_sched_out_sig(rt_model_t *m, rt_island_t *isl,
       out_bytes = heap_buf;
    }
 
+   const bool rowf = !!(s->flags & RT_ISIG_SPEC_ROWF);
+   const uint8_t *rf = rowf ? island_spec_rowf(isl, s) : NULL;
+   const uint8_t *rx = rowf ? island_spec_row_x(isl, s) : NULL;
+
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
    if (two_state) {
       const uint64_t base = is_std ? ISL_ONES8 * 2u : 0u;
-      for (uint32_t e = 0; e < nelems; e++)
-         island_unpack_elem_2s(out_bytes + e * width, src_a + e * nwords,
-                               width, base);
+      for (uint32_t e = 0; e < nelems; e++) {
+         if (unlikely(rowf && rf[e]))
+            memcpy(out_bytes + (size_t)e * width, rx + (size_t)e * width,
+                   width);
+         else
+            island_unpack_elem_2s(out_bytes + (size_t)e * width,
+                                  src_a + (size_t)e * nwords, width, base);
+      }
    }
    else
 #endif
    for (uint32_t e = 0; e < nelems; e++) {
+      if (unlikely(rowf && rf[e])) {
+         memcpy(out_bytes + (size_t)e * width, rx + (size_t)e * width, width);
+         continue;
+      }
       const uint64_t *ea = src_a + e * nwords;
       const uint64_t *eb = src_b != NULL ? src_b + e * nwords : NULL;
       for (uint32_t i = 0; i < width; i++) {
@@ -14078,9 +14113,34 @@ static void island_sched_out_slice(rt_model_t *m, rt_island_t *isl,
       out_bytes = heap_buf;
    }
 
+   const bool rowf = !!(s->flags & RT_ISIG_SPEC_ROWF);
+   const uint8_t *rf = rowf ? island_spec_rowf(isl, s) : NULL;
+   const uint8_t *rx = rowf ? island_spec_row_x(isl, s) : NULL;
+
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+   if (two_state && (local_off % width) == 0 && (local_cnt % width) == 0) {
+      const uint64_t base = is_std ? ISL_ONES8 * 2u : 0u;
+      const uint32_t e0 = local_off / width;
+      const uint32_t n_rows = local_cnt / width;
+      for (uint32_t r = 0; r < n_rows; r++) {
+         const uint32_t e = e0 + r;
+         if (unlikely(rowf && rf[e]))
+            memcpy(out_bytes + (size_t)r * width, rx + (size_t)e * width,
+                   width);
+         else
+            island_unpack_elem_2s(out_bytes + (size_t)r * width,
+                                  src_a + (size_t)e * nwords, width, base);
+      }
+   }
+   else
+#endif
    for (uint32_t k = 0; k < local_cnt; k++) {
       const uint32_t pos = local_off + k;
       const uint32_t e = pos / width;
+      if (unlikely(rowf && rf[e])) {
+         out_bytes[k] = rx[pos];
+         continue;
+      }
       const uint32_t bit = width - 1u - (pos % width);
       const uint64_t *ea = src_a + e * nwords;
       const uint64_t *eb = src_b != NULL ? src_b + e * nwords : NULL;
@@ -14184,7 +14244,12 @@ static void island_commit_sparse_entries(rt_model_t *m, rt_island_t *isl,
          if (unlikely((s->flags & (RT_ISIG_OUT | RT_ISIG_OBSERVED))
                       && !(s->flags & RT_ISIG_PRUNED))) {
             s->flags |= RT_ISIG_VHDL_SCHED;
-            island_sched_out_slice(m, isl, s, boff, len);
+            if (unlikely(s->flags & RT_ISIG_SPEC_ROWF)) {
+               const uint32_t row = boff / (s->nwords * 8u);
+               island_sched_out_slice(m, isl, s, row * s->width, s->width);
+            }
+            else
+               island_sched_out_slice(m, isl, s, boff, len);
          }
       }
    }
@@ -14215,6 +14280,76 @@ static void island_commit_sparse_log(rt_model_t *m, rt_island_t *isl,
    }
 }
 
+__attribute__((noinline))
+static void island_commit_vhdl_rowf(rt_model_t *m, rt_island_t *isl,
+                                    const rt_island_ff_desc_t *d,
+                                    bool *comb_need_eval)
+{
+   rt_island_sig_t *s = &(isl->sigs[d->sig_idx]);
+   const uint32_t nelems = s->nelems;
+   const uint32_t nwords = s->nwords;
+   const uint32_t width = s->width;
+   uint64_t * restrict dst_a = (uint64_t *)(isl->state + d->a_off);
+   const uint64_t * restrict src_a = (const uint64_t *)(isl->next_state + d->a_off);
+   const size_t rf_off = (size_t)nwords * nelems * sizeof(uint64_t);
+   uint8_t * restrict dst_rf = isl->state + d->a_off + rf_off;
+   const uint8_t * restrict src_rf = isl->next_state + d->a_off + rf_off;
+
+   bool any_changed = false;
+   uint32_t run_start = 0, run_end = 0;
+
+   for (uint32_t e = 0; e < nelems; e++) {
+      bool row_ch = (dst_rf[e] != src_rf[e]);
+      if (row_ch)
+         dst_rf[e] = src_rf[e];
+      uint64_t *da = dst_a + (size_t)e * nwords;
+      const uint64_t *sa = src_a + (size_t)e * nwords;
+      if (nwords == 1) {
+         if (da[0] != sa[0]) {
+            da[0] = sa[0];
+            row_ch = true;
+         }
+      }
+      else {
+         for (uint32_t w = 0; w < nwords; w++) {
+            if (da[w] != sa[w]) {
+               da[w] = sa[w];
+               row_ch = true;
+            }
+         }
+      }
+      if (row_ch) {
+         if (!any_changed) {
+            any_changed = true;
+            s->flags |= RT_ISIG_VHDL_SCHED;
+         }
+         if (run_end == 0) {
+            run_start = e;
+            run_end = e + 1;
+         }
+         else if (run_end == e)
+            run_end = e + 1;
+         else {
+            island_sched_out_slice(m, isl, s, run_start * width,
+                                   (run_end - run_start) * width);
+            run_start = e;
+            run_end = e + 1;
+         }
+      }
+   }
+
+   if (run_end > run_start)
+      island_sched_out_slice(m, isl, s, run_start * width,
+                             (run_end - run_start) * width);
+
+   if (any_changed) {
+      if (d->flags & RT_IFF_ACT)
+         isl->state[d->sig_idx] = 1;
+      if (d->flags & RT_IFF_COMB_READ)
+         *comb_need_eval = true;
+   }
+}
+
 static inline void island_commit_vhdl_desc(rt_model_t *m, rt_island_t *isl,
                                            const rt_island_ff_desc_t *d,
                                            bool has_forces,
@@ -14222,6 +14357,13 @@ static inline void island_commit_vhdl_desc(rt_model_t *m, rt_island_t *isl,
 {
    if (unlikely(d->flags & RT_IFF_SPARSE_RAM)) {
       island_commit_sparse_log(m, isl, has_forces, comb_need_eval);
+      return;
+   }
+
+   if (unlikely(!has_forces
+                && (d->flags & (RT_IFF_SPEC_ROWF | RT_IFF_SYNC_OUT))
+                   == (RT_IFF_SPEC_ROWF | RT_IFF_SYNC_OUT))) {
+      island_commit_vhdl_rowf(m, isl, d, comb_need_eval);
       return;
    }
 
@@ -14278,6 +14420,11 @@ static void island_commit_vhdl_domain_mask(rt_model_t *m,
                                              d->count);
             else if (d->flags & RT_IFF_SPARSE_RAM) {
                island_commit_sparse_log(m, isl, false, &comb_need_eval);
+               continue;
+            }
+            else if (unlikely((d->flags & (RT_IFF_SPEC_ROWF | RT_IFF_SYNC_OUT))
+                              == (RT_IFF_SPEC_ROWF | RT_IFF_SYNC_OUT))) {
+               island_commit_vhdl_rowf(m, isl, d, &comb_need_eval);
                continue;
             }
             else
@@ -15879,8 +16026,6 @@ bool rt_island_read_sig(rt_island_mgr_t *mgr, rt_signal_t *sig,
       return false;
 
    rt_island_t *isl = s->isl;
-   if (unlikely(s->flags & RT_ISIG_SPEC_ROWS))
-      island_spec_whole_read(isl, s);
    const uint32_t nwords = s->nwords;
    const uint32_t nelems = s->nelems;
    if (s->flags & RT_ISIG_STD_LOGIC9) {
@@ -15913,8 +16058,29 @@ bool rt_island_read_sig(rt_island_mgr_t *mgr, rt_signal_t *sig,
    const uint64_t *src_b = two_state
       ? NULL : (const uint64_t *)(isl->state + s->b_off);
    const uint64_t top_mask = island_top_mask(s->width);
+   const bool rowf = !!(s->flags & RT_ISIG_SPEC_ROWF);
+   const uint8_t *rf = rowf ? island_spec_rowf(isl, s) : NULL;
+   const uint8_t *rx = rowf ? island_spec_row_x(isl, s) : NULL;
+   bool any_held = false;
 
    for (uint32_t e = 0; e < nelems; e++) {
+      if (unlikely(rowf && rf[e])) {
+         any_held = true;
+         uint64_t *ea = a_out != NULL ? a_out + (size_t)e * nwords : NULL;
+         uint64_t *eb = b_out != NULL ? b_out + (size_t)e * nwords : NULL;
+         if (ea != NULL) memset(ea, 0, nwords * sizeof(uint64_t));
+         if (eb != NULL) memset(eb, 0, nwords * sizeof(uint64_t));
+         const uint8_t *row = rx + (size_t)e * s->width;
+         for (uint32_t i = 0; i < s->width; i++) {
+            const uint8_t sv = std_logic_to_sv(row[i]);
+            const uint32_t bit = s->width - 1u - i;
+            if (ea != NULL && (sv & 1u))
+               ea[bit / 64u] |= UINT64_C(1) << (bit & 63u);
+            if (eb != NULL && (sv & 2u))
+               eb[bit / 64u] |= UINT64_C(1) << (bit & 63u);
+         }
+         continue;
+      }
       for (uint32_t w = 0; w < nwords; w++) {
          const uint64_t msk = (w == nwords - 1) ? top_mask : ~UINT64_C(0);
          const uint32_t idx = e * nwords + w;
@@ -15928,7 +16094,7 @@ bool rt_island_read_sig(rt_island_mgr_t *mgr, rt_signal_t *sig,
    if (width_out != NULL)
       *width_out = s->width;
    if (two_state_out != NULL)
-      *two_state_out = two_state;
+      *two_state_out = two_state && !any_held;
    return true;
 }
 
@@ -16256,13 +16422,6 @@ void rt_island_on_observer_attached(rt_model_t *m, rt_signal_t *sig)
    for (; s != NULL; s = s->next_owner) {
       if (unlikely(island_wstats_on))
          island_wstat_cause(s, WB_OBSERVER);
-      // A packed sparse RAM or 2D signal with held rows of a Mode A island
-      // has no exact whole value for the observer (and a sparse RAM logs
-      // packed rows): back to Mode B, promoted again with the signal held
-      if (unlikely(s->flags & RT_ISIG_SPEC_A)
-          && (s->flags & (RT_ISIG_SPEC_ROWS | RT_ISIG_SPARSE_RAM))
-          && (s->flags & RT_ISIG_TWO_STATE))
-         island_spec_demote(s->isl, RT_ISLAND_DEOPT_ROW);
       s->flags &= ~RT_ISIG_LAST_OUT_VALID;
       if (s->flags & RT_ISIG_DIRECT_PUB)
          continue;   // The kernel signal is up to date
