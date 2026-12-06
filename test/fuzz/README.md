@@ -62,6 +62,10 @@ assign while a global reset, read by hierarchical reference, is active; a
 carry cell; delay buffers with one and with rise/fall delays; a RAM with
 delayed writes), connected at random with the observers of tier S1.  The
 delays and the reset release are placed so that the designs stay race free.
+Tier S1P (`--tier S1P`) is S1N with module path delays (`specify` paths: parallel,
+full, state dependent with `ifnone`, edge sensitive) on most table cells and
+some flip-flops; run it with `ot-work/tools/fuzz-run.sh <build> <out> S1P N
+test/fuzz`.
 
 Tier S1 (`hdlfuzz/gen_sv.py`, `--tier S1`; `S1R` and `S1W` in "Reduced visibility and whole-design optimisation"): SystemVerilog RTL. `assign`,
 `always_comb`, `always @*`, `always_ff` / `always` flip-flops on both edges

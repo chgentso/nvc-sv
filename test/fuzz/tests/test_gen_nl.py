@@ -39,6 +39,17 @@ class TestGenNl(unittest.TestCase):
             back = ir.from_json(json.loads(json.dumps(ir.to_json(case))))
             self.assertEqual(casefile.render(back), casefile.render(case))
 
+    def test_paths_tier(self):
+        for seed in range(40):
+            case = gen.generate(seed, tier="S1P")
+            svir.check(case)
+            self.assertEqual(case.tier, "S1P")
+        text = casefile.render(gen.generate(3, tier="S1P"))
+        self.assertIn("ifnone (i0 => o)", text["dut.sv"])
+        self.assertIn("(posedge c => (q : d))", text["dut.sv"])
+        plain = casefile.render(gen.generate(3, tier="S1N"))
+        self.assertNotIn("fz_lut2p", plain["dut.sv"])
+
     def test_netlist_constructs(self):
         text = casefile.render(gen.generate(3, tier="S1N"))
         dut, tb = text["dut.sv"], text["tb.sv"]

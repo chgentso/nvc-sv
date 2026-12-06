@@ -202,6 +202,64 @@ endmodule
 `timescale 1ns/1ns
 """
 
+# Tier S1P: table cells and a flip-flop with module paths
+CELLS_P = r"""// Module paths (IEEE 1800-2017 30.4): parallel, full, state dependent with
+// ifnone, edge sensitive
+module fz_lut2p #(parameter [3:0] init = 4'h0) (output o, input i0, i1);
+  reg [3:0] init_r = init;
+  reg o_r;
+  assign o = o_r;
+  always @(i0 or i1)
+    if ((i0 ^ i1) === 1'b0 || (i0 ^ i1) === 1'b1)
+      o_r = init_r[{i1, i0}];
+    else
+      o_r = 1'bx;
+  specify
+    if (i1) (i0 => o) = (0.05, 0.1);
+    ifnone (i0 => o) = (0.2, 0.15);
+    (i1 *> o) = 0.1;
+  endspecify
+endmodule
+
+module fz_lut4p #(parameter [15:0] init = 16'h0000)
+  (output o, input i0, i1, i2, i3);
+  reg [15:0] init_r = init;
+  reg o_r;
+  assign o = o_r;
+  always @(i0 or i1 or i2 or i3)
+    if ((i0 ^ i1 ^ i2 ^ i3) === 1'b0 || (i0 ^ i1 ^ i2 ^ i3) === 1'b1)
+      o_r = init_r[{i3, i2, i1, i0}];
+    else
+      o_r = 1'bx;
+  specify
+    (i0 => o) = (0.1, 0.05);
+    (i1, i2 *> o) = (0.15, 0.2, 0.1);
+    if (i0 == i1) (i3 => o) = 0.05;
+    ifnone (i3 => o) = 0.2;
+  endspecify
+endmodule
+
+module fz_dffp #(parameter [0:0] init = 1'b0) (output q, input c, ce, d, r);
+  reg q_r;
+  tri0 gsr = fz_gsr.GSR;
+  assign #0.05 q = q_r;
+  always @(gsr)
+    if (gsr)
+      assign q_r = init;
+    else
+      deassign q_r;
+  always @(posedge c)
+    if (r && (r !== 1'bz))
+      q_r <= 1'b0;
+    else if (ce || (ce === 1'bz))
+      q_r <= d;
+  specify
+    (posedge c => (q : d)) = (0.3, 0.2);
+  endspecify
+endmodule
+
+"""
+
 T1 = SvT(1, scalar=True)
 
 
@@ -226,8 +284,11 @@ def _cell(name, ports, params, raw=""):
                    [SLParam(n, v) for n, v in params], raw=raw)
 
 
-def _library(rel):
+def _library(rel, paths=False):
     text = CELLS.replace("@REL@", str(rel))
+    if paths:
+        text = text.replace("`timescale 1ns/1ns\n", "") + CELLS_P \
+            + "`timescale 1ns/1ns\n"
     mods = [
         _cell("fz_lut2", [("o", "out", 1), ("i0", "in", 1), ("i1", "in", 1)],
               [("init", 0)]),
@@ -247,6 +308,16 @@ def _library(rel):
                            ("we", "in", 1), ("d", "in", 1),
                            ("a", "in", 5)], [("init", 0)]),
     ]
+    if paths:
+        mods += [
+            _cell("fz_lut2p", [("o", "out", 1), ("i0", "in", 1),
+                               ("i1", "in", 1)], [("init", 0)]),
+            _cell("fz_lut4p", [("o", "out", 1)] +
+                  [("i%d" % i, "in", 1) for i in range(4)], [("init", 0)]),
+            _cell("fz_dffp", [("q", "out", 1), ("c", "in", 1),
+                              ("ce", "in", 1), ("d", "in", 1),
+                              ("r", "in", 1)], [("init", 0)]),
+        ]
     # The whole library is the text of the first cell; the others are
     # declarations for the checker only
     mods[0].raw = text
@@ -256,8 +327,10 @@ def _library(rel):
 
 
 class NlGen:
-    def __init__(self, seed):
+    def __init__(self, seed, paths=False):
         self.seed = seed
+        # Tier S1P: cells with module paths in place of most table cells
+        self.paths = paths
         self.rng = prng.Rng(prng.mix64(seed ^ 0x6e65746c697374))
         self.signals = []
         self.items = []
@@ -300,15 +373,17 @@ class NlGen:
 
     def lut(self):
         r = self.rng
+        p = "p" if self.paths and r.chance(80) else ""
         if r.chance(40):
             ins = [self.any_net() for _ in range(2)]
             o = self.net("l", "c", reads=ins)
-            self.inst("fz_lut2", [("o", o), ("i0", ins[0]), ("i1", ins[1])],
+            self.inst("fz_lut2" + p, [("o", o), ("i0", ins[0]),
+                                      ("i1", ins[1])],
                       [("init", r.below(16))])
         else:
             ins = [self.any_net() for _ in range(4)]
             o = self.net("l", "c", reads=ins)
-            self.inst("fz_lut4", [("o", o)] +
+            self.inst("fz_lut4" + p, [("o", o)] +
                       [("i%d" % i, ins[i]) for i in range(4)],
                       [("init", r.below(1 << 16))])
 
@@ -319,6 +394,10 @@ class NlGen:
         if r.chance(20):
             self.inst("fz_dffs", [("q", q), ("c", "clk"), ("ce", ce),
                                   ("d", d), ("s", rst)],
+                      [("init", r.below(2))])
+        elif self.paths and r.chance(50):
+            self.inst("fz_dffp", [("q", q), ("c", "clk"), ("ce", ce),
+                                  ("d", d), ("r", rst)],
                       [("init", r.below(2))])
         else:
             neg = r.chance(15)
@@ -438,7 +517,7 @@ class NlGen:
             self.items.append(SMonitor("m_%s" % p, p))
 
         top = SModule("m0", ports, [], [], self.signals, self.items)
-        mods = _library(rel) + [top]
+        mods = _library(rel, self.paths) + [top]
 
         inputs = []
         for p in ins:
@@ -452,9 +531,10 @@ class NlGen:
                                  final=True), [],
                  extra=["  fz_gsr fz_gsr();"])
         feats = ["netlist", "obs:full"]
-        return SvCase(1, self.seed, "S1N", "netlist", feats, False,
+        return SvCase(1, self.seed, "S1P" if self.paths else "S1N",
+                      "netlist", feats, False,
                       SDesign("m0", mods), tb)
 
 
-def generate(seed):
-    return NlGen(seed).generate()
+def generate(seed, paths=False):
+    return NlGen(seed, paths).generate()

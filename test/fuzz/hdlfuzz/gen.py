@@ -616,12 +616,12 @@ def features(case, sw=None):
     return sorted(f)
 
 
-TIERS = ("V1", "S1", "S1R", "S1W", "S1A", "S1N", "S1T")
+TIERS = ("V1", "S1", "S1R", "S1W", "S1A", "S1N", "S1P", "S1T")
 
 
 def generate(seed, tier="V1", profile=None, sva=False):
     """Generate one case; the result passes ir.check() (svir.check() for
-    the SystemVerilog tiers S1, S1R, S1W, S1A, S1T and S1N)."""
+    the SystemVerilog tiers S1, S1R, S1W, S1A, S1T, S1N and S1P)."""
     if tier == "S1":
         from . import gen_sv
         return gen_sv.generate(seed, profile, sva=sva)
@@ -646,6 +646,10 @@ def generate(seed, tier="V1", profile=None, sva=False):
         # holds and a global reset read by hierarchical reference
         from . import gen_nl
         return gen_nl.generate(seed)
+    if tier == "S1P":
+        # the same with module paths on most table cells and flip-flops
+        from . import gen_nl
+        return gen_nl.generate(seed, paths=True)
     if tier == "S1A":
         # clocked report processes, immediate assertions and SVA concurrent
         # assertions
