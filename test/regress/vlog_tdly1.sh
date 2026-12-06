@@ -59,21 +59,33 @@ module h_ff (output reg q, input c, d);
   endspecify
 endmodule
 
+// A pulse of the data shorter than the delay of 3 ns passes the delayed signal
+module p_ff (output reg q, input c, d);
+  wire c_dly, d_dly;
+  reg ntf;
+  always @(posedge c_dly) q <= d_dly;
+  specify
+    $setuphold(posedge c, d, 4, -3, ntf, , , c_dly, d_dly);
+  endspecify
+endmodule
+
 module tdly1;
-  reg c = 0, d = 0, r = 0;
+  reg c = 0, d = 0, r = 0, dp = 0;
   reg [1:0] dv = 0;
-  wire q1, q3, q4;
+  wire q1, q3, q4, q5;
   wire [1:0] qv;
 
   d_ff u1 (q1, c, d);
   v_ff u2 (qv, c, dv, r);
   n_ff u3 (q3, c, d);
   h_ff u4 (q4, c, d);
+  p_ff u5 (q5, c, dp);
 
   always @(q1)  $display("%0.3f q1=%b", $realtime, q1);
   always @(qv)  $display("%0.3f qv=%b", $realtime, qv);
   always @(q3)  $display("%0.3f q3=%b", $realtime, q3);
   always @(q4)  $display("%0.3f q4=%b", $realtime, q4);
+  always @(q5)  $display("%0.3f q5=%b", $realtime, q5);
 
   initial begin
     #5 d = 1; dv = 2'b10;
@@ -82,7 +94,11 @@ module tdly1;
     #10 c = 0; d = 1; dv = 2'b01;
     #1.5 d = 0;                // 2.5 ns before the edge
     #2.5 c = 1;
-    #20 $finish;
+    #10 c = 0;
+    #4 dp = 1;
+    #1.5 dp = 0;               // A pulse of 1.5 ns
+    #2.5 c = 1;
+    #10 $finish;
   end
 endmodule
 EOF2
@@ -109,16 +125,19 @@ check() {
 
 cat >gold_typ.txt <<'EOF2'
 10.000 q4=1
+10.000 q5=0
 10.000 qv=10
 11.000 q1=1
 13.000 q3=0
 26.000 q4=0
 26.000 qv=01
 27.000 q1=0
+44.000 q5=1
 EOF2
 cat >gold_notc.txt <<'EOF2'
 10.000 q3=1
 10.000 q4=1
+10.000 q5=0
 10.000 qv=10
 11.000 q1=1
 26.000 q3=0
@@ -130,6 +149,7 @@ cat >gold_nospec.txt <<'EOF2'
 10.000 q1=1
 10.000 q3=1
 10.000 q4=1
+10.000 q5=0
 10.000 qv=10
 26.000 q1=0
 26.000 q3=0

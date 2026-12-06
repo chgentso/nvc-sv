@@ -41865,8 +41865,12 @@ static void vlog_lower_assign_process(vlog_gen_t *g, vlog_node_t v)
 
       if (mir_is_null(after))
          mir_build_put_driver(g->mu, nets, lvalues[i].count, src);
-      else
-         mir_build_sched_waveform(g->mu, nets, lvalues[i].count, src, after,
+      else {
+         // The delayed signals of timing checks pass any pulse
+         mir_value_t reject = after;
+         if (vlog_kind(v) == V_ASSIGN && (vlog_flags(v) & VLOG_F_TCHECK_DELAY))
+            reject = mir_const(g->mu, mir_time_type(g->mu), 0);
+         mir_build_sched_waveform(g->mu, nets, lvalues[i].count, src, reject,
                                   after);
    }
 
@@ -42101,7 +42105,13 @@ static void vlog_lower_net_process(vlog_gen_t *g, vlog_node_t v)
          if (vlog_has_delay(v)) {
             mir_value_t after =
                vlog_lower_net_delay(g, vlog_delay(v), resize, ti->size);
-            mir_build_sched_waveform(g->mu, nets, count, unpacked, after, after);
+            // The delayed signals of timing checks pass any pulse
+            mir_value_t reject = after;
+            if (vlog_kind(v) == V_ASSIGN
+                && (vlog_flags(v) & VLOG_F_TCHECK_DELAY))
+               reject = mir_const(g->mu, mir_time_type(g->mu), 0);
+            mir_build_sched_waveform(g->mu, nets, count, unpacked, reject,
+                                     after);
          }
          else
             mir_build_put_driver(g->mu, nets, count, unpacked);

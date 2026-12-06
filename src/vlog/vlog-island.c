@@ -3747,6 +3747,11 @@ static bool delayed_assign_ok(analyze_ctx_t *ctx, vlog_node_t s)
       return false;   // Strength
 
    vlog_node_t delay = vlog_delay(s);
+   // A delayed timing check signal passes pulses shorter than the delay
+   // but the update here is cancelled by a later one
+   if (vlog_kind(s) == V_ASSIGN && (vlog_flags(s) & VLOG_F_TCHECK_DELAY))
+      return false;
+
    if (vlog_kind(delay) != V_DELAY_CONTROL
        || !delay_expr_const(vlog_value(delay)))
       return false;
