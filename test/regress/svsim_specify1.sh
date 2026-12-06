@@ -1,9 +1,10 @@
 set -xe
 
-# A specify block without timing checks is not a process of the island
-# analysis: --sv-engine=fast takes the whole cell, nothing stays in the
-# kernel (no sva_kernel ejection), and the output equals that of
-# --rtl-islands=off
+# Timing checks with a zero limit are not a process of the island analysis:
+# --sv-engine=fast takes the whole cell and the output equals that of
+# --rtl-islands=off.  The module paths of a cell are followed by a process
+# of the instance, which is the only part of spf_and that stays in the
+# kernel.
 
 unset NVC_SV_ENGINE NVC_ISLAND_FAST NVC_RTL_ISLANDS
 
@@ -16,4 +17,5 @@ grep -q '^PASSED' off.txt
 grep -q '^PASSED' f.raw
 grep -q '^SVSIM-DESC: WF.SPF_AND#0 ' f.raw
 grep -q '^SVSIM-DESC: WF.SPF_FF#0 ' f.raw
-! grep -q 'sva_kernel' f.raw
+grep '^SVSIM-DESC: WF.SPF_AND#0 ' f.raw | grep -q 'cones=1'
+! grep '^SVSIM-DESC: WF.SPF_FF#0 ' f.raw | grep -q 'ejected'

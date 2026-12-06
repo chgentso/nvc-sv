@@ -351,6 +351,7 @@ enum {
    OPT_CLI_NO_TWO_STATE_TIME0,
    OPT_CLI_NO_SPECIFY,
    OPT_CLI_NO_TIMING_CHECKS,
+   OPT_CLI_DELAY,
    OPT_CLI_THREADS,
    OPT_CLI_REPORT_ORDER,
    OPT_CLI_SV_ENGINE,
@@ -1137,6 +1138,7 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       { "no-island-spec",  no_argument,       0, OPT_CLI_NO_ISLAND_SPEC },
       { "no-specify",      no_argument,       0, OPT_CLI_NO_SPECIFY },
       { "no-timing-checks", no_argument,      0, OPT_CLI_NO_TIMING_CHECKS },
+      { "delay",           required_argument, 0, OPT_CLI_DELAY },
       { 0, 0, 0, 0 }
    };
 
@@ -1245,6 +1247,17 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
          break;
       case OPT_CLI_NO_TIMING_CHECKS:
          opt_set_int(OPT_NO_TIMING_CHECKS, 1);
+         break;
+      case OPT_CLI_DELAY:
+         if (strcmp(optarg, "min") == 0)
+            opt_set_int(OPT_DELAY_SELECT, 1);
+         else if (strcmp(optarg, "typ") == 0)
+            opt_set_int(OPT_DELAY_SELECT, 0);
+         else if (strcmp(optarg, "max") == 0)
+            opt_set_int(OPT_DELAY_SELECT, 2);
+         else
+            fatal("invalid argument '%s' for --delay: expecting one of "
+                  "min, typ, or max", optarg);
          break;
       case OPT_CLI_DUMP_ISLANDS:
          opt_set_int(OPT_DUMP_ISLANDS, 1);
@@ -3443,6 +3456,9 @@ static void usage(void)
              "Keep the module path delays of specify blocks but skip the "
              "timing checks ($setup, $hold, $recovery, $removal, ...) and "
              "their notifier updates (default: checked)" },
+           { "--delay=min|typ|max",
+             "Use the minimum, typical or maximum value of the min:typ:max "
+             "delays of module paths (default: typ)" },
            { "--island-spec, --no-island-spec",
              "Enable/disable speculative two-state variants of RTL islands "
              "(default on; override with NVC_ISLAND_SPEC=0)" },
@@ -3793,6 +3809,7 @@ int main(int argc, char **argv)
       { "no-2state-time0", no_argument,     0, OPT_CLI_NO_TWO_STATE_TIME0 },
       { "no-specify",    no_argument,       0, OPT_CLI_NO_SPECIFY },
       { "no-timing-checks", no_argument,    0, OPT_CLI_NO_TIMING_CHECKS },
+      { "delay",         required_argument, 0, OPT_CLI_DELAY },
       { "threads",       required_argument, 0, OPT_CLI_THREADS },
       { 0, 0, 0, 0 }
    };
@@ -3906,6 +3923,17 @@ int main(int argc, char **argv)
          break;
       case OPT_CLI_NO_TIMING_CHECKS:
          opt_set_int(OPT_NO_TIMING_CHECKS, 1);
+         break;
+      case OPT_CLI_DELAY:
+         if (strcmp(optarg, "min") == 0)
+            opt_set_int(OPT_DELAY_SELECT, 1);
+         else if (strcmp(optarg, "typ") == 0)
+            opt_set_int(OPT_DELAY_SELECT, 0);
+         else if (strcmp(optarg, "max") == 0)
+            opt_set_int(OPT_DELAY_SELECT, 2);
+         else
+            fatal("invalid argument '%s' for --delay: expecting one of "
+                  "min, typ, or max", optarg);
          break;
       case OPT_CLI_DUMP_ISLANDS:
          opt_set_int(OPT_DUMP_ISLANDS, 1);

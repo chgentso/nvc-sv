@@ -1,7 +1,6 @@
 `timescale 1ns/1ps
-// A leaf cell whose specify block only has path delays and specparams: the
-// block does nothing at run time, so it neither pins the cell's nets nor
-// stays behind as a kernel process when svsim takes the cell over.
+// A leaf cell with path delays: svsim takes over the logic of the cell and
+// a process of the instance applies the delays.
 module spf_and (output y, input a, b);
   wire a_in, b_in;
   buf (a_in, a);

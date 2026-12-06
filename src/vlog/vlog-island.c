@@ -945,12 +945,18 @@ static bool gate_flat_ok(analyze_ctx_t *ctx, vlog_node_t s);
 
 static bool specify_has_checks(vlog_node_t s)
 {
-   // Path delays and specparams are not simulated, so a specify block is
-   // only a process when it holds a timing check (see elab_verilog_stmts)
+   // Specparams are not simulated, so a specify block is only a process
+   // when it holds a timing check (see elab_verilog_processes).  The module
+   // paths are followed by a process of the instance which reads the
+   // signals they name
    const int nstmts = vlog_stmts(s);
    for (int i = 0; i < nstmts; i++) {
       vlog_node_t stmt = vlog_stmt(s, i);
       if (vlog_kind(stmt) == V_TCHECK && !vlog_tcheck_inert(stmt))
+         return true;
+      else if (vlog_kind(stmt) == V_PATH
+               && !(vlog_subkind(stmt) & V_PATH_PULSE)
+               && !opt_get_int(OPT_NO_SPECIFY))
          return true;
    }
 
@@ -1074,8 +1080,36 @@ static void prescan_stmt_drivers(analyze_ctx_t *ctx, vlog_node_t s,
       }
       // Fall-through
    case V_SPECIFY:
-      if (vlog_kind(s) == V_SPECIFY && !specify_has_checks(s))
+      if (vlog_kind(s) == V_SPECIFY) {
+         if (!specify_has_checks(s))
+            break;
+
+         // A timing check may write its notifier but the process which
+         // follows the module paths only reads the ports and the nets of
+         // the conditions
+         ref_scan_t rt = {
+            .ctx              = ctx,
+            .mark_ext_read    = true,
+            .mark_ext_written = true,
+         };
+         ref_scan_t rp = {
+            .ctx              = ctx,
+            .mark_ext_read    = true,
+         };
+
+         const int nspec = vlog_stmts(s);
+         for (int j = 0; j < nspec; j++) {
+            vlog_node_t item = vlog_stmt(s, j);
+            if (vlog_kind(item) == V_TCHECK)
+               vlog_visit(item, scan_refs_cb, &rt);
+            else if (vlog_kind(item) == V_PATH
+                     && !(vlog_subkind(item) & V_PATH_PULSE))
+               vlog_visit(item, scan_refs_cb, &rp);
+         }
+
          break;
+      }
+
       {
          ref_scan_t rs = {
             .ctx              = ctx,

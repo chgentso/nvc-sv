@@ -348,6 +348,7 @@ void set_default_options(void)
    opt_set_int(OPT_TWO_STATE_TIME0, get_bool_env("NVC_2STATE_TIME0", 1));
    opt_set_int(OPT_NO_SPECIFY, 0);
    opt_set_int(OPT_NO_TIMING_CHECKS, 0);
+   opt_set_int(OPT_DELAY_SELECT, 0);
    opt_set_int(OPT_SIM_THREADS, get_sim_threads_env());
    opt_set_int(OPT_JIT_WORKERS, get_jit_workers_env());
    opt_set_int(OPT_REPORT_ORDER, get_report_order_env());

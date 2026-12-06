@@ -191,11 +191,25 @@ details of each option.  Known limits are in [TODO.md](TODO.md).
   `--symbols` adds declarations and references, `--fsm` extracts
   enumeration state machines, and `--recover` enables error recovery for
   partial results.  All are meant for editors and language servers.
-- Gate-level and post-synthesis netlists: `specify` timing checks are
-  evaluated by default (IEEE 1800 31).  `--no-timing-checks` skips the
-  checks and their notifier updates; `--no-specify` ignores the whole
-  block (path delays are not applied yet, so both currently remove the
-  same checks).  Both are elaboration options (also accepted globally).
+- Gate-level and post-synthesis netlists: `specify` module path delays
+  (IEEE 1800 30: simple, edge sensitive and state dependent paths, `ifnone`,
+  delay lists of 1, 2, 3, 6 or 12 values, `min:typ:max`, `specparam` values,
+  `PATHPULSE$` reject limits) and timing checks (IEEE 1800 31) are
+  evaluated by default.  A path delay replaces a shorter distributed delay
+  at the output, the larger is used (30.6), and a pulse shorter than the
+  reject limit (the delay unless `PATHPULSE$` says otherwise) is rejected.
+  `--delay=min|typ|max` chooses the value of a `min:typ:max` delay (default
+  `typ`).  `--no-timing-checks` skips the checks and their notifier updates
+  and keeps the path delays; `--no-specify` ignores the whole block.  They
+  are elaboration options (also accepted globally).  The path delays of an
+  instance are kept in its output port connection, not in the body shared
+  by instances, and are applied by a kernel process of the instance:
+  svsim and the RTL islands keep the logic of the cell and match the kernel.
+  Not supported yet: paths to inout ports, in modules instantiated from
+  VHDL and from sources that are not input ports are ignored with a
+  warning; an output port with paths connected to a variable or a
+  concatenation, and an error limit different from the reject limit in
+  `PATHPULSE$`, are reported as not supported (use `--no-specify`).
 
 ## Debugging and waveforms
 

@@ -2675,6 +2675,256 @@ static void elab_check_nettype_conn(vlog_node_t port, vlog_node_t value,
 static bool elab_is_event_formal(vlog_node_t port);
 static vlog_node_t elab_conn_event(vlog_node_t conn);
 
+static vlog_node_t elab_path_root(vlog_node_t v)
+{
+   while (vlog_kind(v) == V_BIT_SELECT || vlog_kind(v) == V_PART_SELECT)
+      v = vlog_value(v);
+   return v;
+}
+
+typedef struct {
+   vlog_node_t  body;
+   vlog_node_t  map;
+   vlog_node_t  path;
+   bool         ok;
+} elab_path_ctx_t;
+
+static vlog_node_t elab_find_input_port(vlog_node_t body, ident_t name)
+{
+   const int nports = vlog_ports(body);
+   for (int i = 0; i < nports; i++) {
+      vlog_node_t pd = vlog_ref(vlog_port(body, i));
+      if (vlog_ident(pd) == name && vlog_subkind(pd) != V_PORT_OUTPUT)
+         return pd;
+   }
+
+   return NULL;
+}
+
+static void elab_path_ref_cb(vlog_node_t v, void *arg)
+{
+   elab_path_ctx_t *ctx = arg;
+
+   if (vlog_kind(v) != V_REF || !ctx->ok)
+      return;
+
+   if (vlog_has_ref(v)) {
+      switch (vlog_kind(vlog_ref(v))) {
+      case V_LOCALPARAM:
+      case V_PARAM_DECL:
+      case V_ENUM_NAME:
+      case V_GENVAR_DECL:
+         return;
+      default:
+         break;
+      }
+   }
+
+   if (elab_find_input_port(ctx->body, vlog_ident(v)) == NULL)
+      ctx->ok = false;
+}
+
+static bool elab_path_valid(vlog_node_t body, vlog_node_t p)
+{
+   // The sources of a module path and the names in its condition are
+   // input ports of the module
+
+   const int nin = vlog_params(p);
+   for (int i = 0; i < nin; i++) {
+      vlog_node_t root = elab_path_root(vlog_param(p, i));
+      if (elab_find_input_port(body, vlog_ident(root)) == NULL) {
+         warn_at(vlog_loc(root), "module path source %pQ is not an input "
+                 "port: the path is ignored", vlog_ident(root));
+         return false;
+      }
+   }
+
+   if (vlog_has_value(p)) {
+      elab_path_ctx_t ctx = { .body = body, .ok = true };
+      vlog_visit_only(vlog_value(p), elab_path_ref_cb, &ctx, V_REF);
+      if (!ctx.ok) {
+         warn_at(vlog_loc(vlog_value(p)), "the condition of a module path "
+                 "may only use input ports and constants: the path is "
+                 "ignored");
+         return false;
+      }
+   }
+
+   return true;
+}
+
+static void elab_add_path_input(vlog_node_t map, vlog_node_t body,
+                                ident_t name)
+{
+   vlog_node_t pd = elab_find_input_port(body, name);
+   assert(pd != NULL);
+
+   const int nparams = vlog_params(map);
+   for (int i = 0; i < nparams; i++) {
+      if (vlog_param(map, i) == pd)
+         return;
+   }
+
+   vlog_add_param(map, pd);
+}
+
+static void elab_path_input_cb(vlog_node_t v, void *arg)
+{
+   elab_path_ctx_t *ctx = arg;
+
+   if (vlog_kind(v) != V_REF)
+      return;
+
+   if (vlog_has_ref(v)) {
+      switch (vlog_kind(vlog_ref(v))) {
+      case V_LOCALPARAM:
+      case V_PARAM_DECL:
+      case V_ENUM_NAME:
+      case V_GENVAR_DECL:
+         return;
+      default:
+         break;
+      }
+   }
+
+   elab_add_path_input(ctx->map, ctx->body, vlog_ident(v));
+}
+
+static void elab_port_paths(vlog_node_t map, vlog_node_t port,
+                            vlog_node_t body)
+{
+   // The module paths to an output port are kept in the connection of the
+   // port, which is made for each instance, so they can be replaced one
+   // instance at a time while the body is shared.  The parameters of the
+   // connection are the paths, then the pulse limits, then the input ports
+   // that the paths read.
+
+   if (opt_get_int(OPT_NO_SPECIFY))
+      return;
+   else if (vlog_subkind(port) == V_PORT_INOUT) {
+      // Bidirectional ports are not supported
+      const int nstmts = vlog_stmts(body);
+      for (int i = 0; i < nstmts; i++) {
+         vlog_node_t s = vlog_stmt(body, i);
+         if (vlog_kind(s) != V_SPECIFY)
+            continue;
+
+         const int nspec = vlog_stmts(s);
+         for (int j = 0; j < nspec; j++) {
+            vlog_node_t p = vlog_stmt(s, j);
+            if (vlog_kind(p) != V_PATH || (vlog_subkind(p) & V_PATH_PULSE))
+               continue;
+
+            const int nout = vlog_decls(p);
+            for (int k = 0; k < nout; k++) {
+               vlog_node_t root = elab_path_root(vlog_decl(p, k));
+               if (vlog_ident(root) == vlog_ident(port)) {
+                  warn_at(vlog_loc(p), "module path delay to inout port %pQ "
+                          "is not supported: the path is ignored",
+                          vlog_ident(port));
+                  return;
+               }
+            }
+         }
+      }
+
+      return;
+   }
+   else if (vlog_subkind(port) != V_PORT_OUTPUT)
+      return;
+
+   int npaths = 0;
+   for (int pass = 0; pass < 2; pass++) {
+      const int nstmts = vlog_stmts(body);
+      for (int i = 0; i < nstmts; i++) {
+         vlog_node_t s = vlog_stmt(body, i);
+         if (vlog_kind(s) != V_SPECIFY)
+            continue;
+
+         const int nspec = vlog_stmts(s);
+         for (int j = 0; j < nspec; j++) {
+            vlog_node_t p = vlog_stmt(s, j);
+            if (vlog_kind(p) != V_PATH)
+               continue;
+
+            const bool pulse = !!(vlog_subkind(p) & V_PATH_PULSE);
+            if (pass == 0 && pulse)
+               continue;
+            else if (pass == 1 && (!pulse || npaths == 0))
+               continue;
+
+            const int nout = vlog_decls(p);
+            if (pulse && nout == 0) {
+               vlog_add_param(map, p);   // Applies to all paths
+               continue;
+            }
+
+            for (int k = 0; k < nout; k++) {
+               vlog_node_t root = elab_path_root(vlog_decl(p, k));
+               if (vlog_ident(root) != vlog_ident(port))
+                  continue;
+               else if (!pulse && !elab_path_valid(body, p))
+                  break;
+
+               vlog_add_param(map, p);
+               npaths += !pulse;
+               break;
+            }
+         }
+      }
+   }
+
+   if (npaths > 0) {
+      vlog_set_subkind(map, opt_get_int(OPT_DELAY_SELECT));
+
+      elab_path_ctx_t ctx = { .body = body, .map = map, .ok = true };
+      const int nparams = vlog_params(map);
+      for (int i = 0; i < nparams; i++) {
+         vlog_node_t p = vlog_param(map, i);
+         if (vlog_kind(p) != V_PATH || (vlog_subkind(p) & V_PATH_PULSE))
+            continue;
+
+         const int nin = vlog_params(p);
+         for (int k = 0; k < nin; k++)
+            elab_add_path_input(map, body,
+                                vlog_ident(elab_path_root(vlog_param(p, k))));
+
+         if (vlog_has_value(p))
+            vlog_visit_only(vlog_value(p), elab_path_input_cb, &ctx, V_REF);
+      }
+   }
+}
+
+static void elab_warn_vhdl_paths(vlog_node_t port, vlog_node_t body)
+{
+   // A module with module paths which is instantiated from VHDL
+
+   const int nstmts = vlog_stmts(body);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(body, i);
+      if (vlog_kind(s) != V_SPECIFY)
+         continue;
+
+      const int nspec = vlog_stmts(s);
+      for (int j = 0; j < nspec; j++) {
+         vlog_node_t p = vlog_stmt(s, j);
+         if (vlog_kind(p) != V_PATH || (vlog_subkind(p) & V_PATH_PULSE))
+            continue;
+
+         const int nout = vlog_decls(p);
+         for (int k = 0; k < nout; k++) {
+            vlog_node_t root = elab_path_root(vlog_decl(p, k));
+            if (vlog_ident(root) == vlog_ident(port)) {
+               warn_at(vlog_loc(p), "module path delays are not applied "
+                       "to a module instantiated from VHDL: the path is "
+                       "ignored");
+               return;
+            }
+         }
+      }
+   }
+}
+
 static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
                                bool nocase, const elab_ctx_t *ctx)
 {
@@ -2977,6 +3227,11 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
       vlog_set_ref(map, port);
       vlog_set_value(map, value);
       vlog_set_loc(map, where);
+
+      if (!nocase)
+         elab_port_paths(map, port, ei->body);
+      else if (!opt_get_int(OPT_NO_SPECIFY) && vlog_subkind(port) == V_PORT_OUTPUT)
+         elab_warn_vhdl_paths(port, ei->body);
 
       tree_t wrap = tree_new(T_VERILOG);
       tree_set_ident(wrap, vlog_ident(port));

@@ -895,7 +895,10 @@ Ignore SystemVerilog and Verilog
 blocks during elaboration: module path delays, the effect of
 .Cm specparam
 on timing, and all timing checks.
-By default the blocks are honoured as IEEE 1800 requires.
+By default the blocks are honoured as IEEE 1800 requires: the delay of the
+path from the input that changed last is applied to a change of an output,
+the larger of a path delay and a distributed delay is used, and a pulse
+shorter than the reject limit is rejected.
 Use it for gate-level or post-synthesis netlists whose cell library carries
 timing information that a functional simulation does not need.
 Also accepted as a global option.
@@ -910,6 +913,18 @@ keep the module path delays.
 By default every check is evaluated and a violation is reported.
 The cell library of a functional netlist usually needs this option, because
 register inputs change at the clock edge in a zero-delay simulation.
+Also accepted as a global option.
+.\" --delay
+.It Fl \-delay Ns = Ns Cm min Ns | Ns Cm typ Ns | Ns Cm max
+Choose the minimum, typical or maximum value of the
+.Cm min:typ:max
+delays of module paths in
+.Cm specify
+blocks, including those given by
+.Cm specparam
+values.
+The default is
+.Cm typ .
 Also accepted as a global option.
 .\" --rtl-islands
 .It Fl \-rtl-islands Ns Op = Ns Bo Cm off Ns | Ns Cm module Ns | Ns Cm hier Bc

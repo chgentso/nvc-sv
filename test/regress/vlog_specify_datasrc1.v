@@ -20,7 +20,7 @@ module vlog_specify_datasrc1;
   wire q;
   cell c (in, a, out, q);
   initial begin
-    #1;
+    #100;   // The longest path delay is 50
     if (out !== 2'b10 || q !== 1'b1) $display("FAILED: %b %b", out, q);
     else $display("PASSED");
   end
