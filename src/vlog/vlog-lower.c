@@ -235,6 +235,7 @@ typedef struct {
    unsigned       svsim_nrestore;        // back before it returns a deopt
    bool           two_state;
    bool           preserve_xz;
+   bool           operand_2s;   // Operand of an operator: z reads as 0
    bool           ingress_2s;   // Signals read as two-state (--2state=islands)
    bool           read_2s;      // Unknown bits read from signals are 0
    hset_t        *rtl_only;     // Variables that start at 0 (--2state=islands)
@@ -7733,8 +7734,11 @@ static mir_value_t vlog_lower_binary(vlog_gen_t *g, vlog_node_t v,
    }
 
    const bool saved_preserve_xz = g->preserve_xz;
+   const bool saved_operand_2s = g->operand_2s;
    if (op == V_BINARY_CASE_EQ || op == V_BINARY_CASE_NEQ)
       g->preserve_xz = g->two_state;
+   else
+      g->operand_2s = true;
 
    // The type of null comes from the other operand
    mir_value_t left;
@@ -7815,6 +7819,7 @@ static mir_value_t vlog_lower_binary(vlog_gen_t *g, vlog_node_t v,
                                       mir_is_null(rtype_ctx) ? type : rtype_ctx);
 
    g->preserve_xz = saved_preserve_xz;
+   g->operand_2s = saved_operand_2s;
 
    mir_value_t result;
    if (mir_is_vector(g->mu, left) && mir_is_vector(g->mu, right)) {
@@ -12918,12 +12923,14 @@ static mir_value_t vlog_lower_with_context_1(vlog_gen_t *g, vlog_node_t v,
          const bool issigned = number_signed(num);
 
          // With --2state=all a kernel process keeps a z which a
-         // continuous assignment drives on a net with other drivers
+         // continuous assignment drives on a net with other drivers, but
+         // not in an operand, which reads it as 0 as the islands do
          const bool want_vec2 = g->two_state
             && (number_is_defined(num)
                 || (vlog_compiled_two_state(g) && !g->preserve_xz
                     && (g->ingress_2s || g->in_island_comb
-                        || g->in_island_ff || !vlog_number_has_z(num))));
+                        || g->in_island_ff || g->operand_2s
+                        || !vlog_number_has_z(num))));
 
          if (vlog_kind(v) == V_NUMBER && issigned && width <= 64
              && !(vlog_flags(v) & VLOG_F_FILL) && !mir_is_null(context)

@@ -3859,3 +3859,4 @@ multicmd1       shell
 multicmd2       shell
 vlog_comb_time0_1 shell
 vlog_2state_t0edge1 shell
+vlog_2state_xlit1 shell
