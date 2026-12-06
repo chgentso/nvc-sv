@@ -69,13 +69,13 @@ grep -q '^198: kr=0001 pr\[0\]=0100$' woff.later3
 # A released bit of a net takes the value of its assignment as it is: r
 # changed in the same callback, so the assignment changes kr later
 run release1 "127 force r 0100; 127 force kr 0010; 127 release kr[1]" "wisl wf"
-grep -q '^127: kr=0010 r=0100 pr\[1\]=0011 nr\[0\]=0011 nr\[1\]=0011$' \
+grep -q '^127: kr=0010 r=0100 ac=0010 pr\[1\]=0011 nr\[0\]=0011 nr\[1\]=0011 ' \
      woff.release1
 
 # A release of a bit that is not forced changes nothing: the assignment to
 # kr changes it after the put
 run release2 "137 put r[2] 0; 137 release r[3]; 137 put kr[2] 0" "wisl wf"
-grep -q '^137: kr=0111 r=1000 pr\[2\]=0011$' woff.release2
+grep -q '^137: kr=0111 r=1000 ac=0001 pr\[2\]=0011 ' woff.release2
 
 # A force of a bit of a variable an always @* block writes but does not
 # read does not run the block (it waits on g and clk): the other bit
@@ -87,3 +87,40 @@ grep -q '^1: clk=0 .* aa=1x ' woff.comb1
 # the drivers: the others keep the value put on them
 run release3 "11 force kr[0] 1; 21 put kr[2] 0; 21 release kr" "wisl wf"
 grep -q '^21: kr=1000 ' woff.release3
+
+# A value put on a variable an always_comb block writes stays until the
+# block runs again, when an input changes (9.2.2.2): not at the clock edge
+# at 100, which the block does not read
+run comb2 "96 put ac[2] x" "wisl wf"
+grep -q '^96: ac=1x11 na\[2\]=0010$' woff.comb2
+! grep -q '^100: .* ac=' woff.comb2
+grep -q '^105: .* ac=1110 ' woff.comb2
+
+# An input put on before in the same callback, or changed and changed
+# back, runs the block after the put
+run comb3 "66 force r[1] 1; 167 put r[2] 0; 167 put ac[0] x" "wisl wf"
+grep -q '^167: kr=0101 r=1010 ac=1001 ' woff.comb3
+run comb4 "77 put g[0] 0; 106 transport ac 1100 113; 117 force r[3] x; 117 force r[3] 0" "wisl wf"
+grep -q '^117: ac=0010 ' woff.comb4
+
+# A released variable keeps the forced value until the block runs again
+# (10.6.2)
+run comb5 "37 force ac 0101; 52 put g[0] x; 76 release ac[3]" "wisl wf"
+! grep -q '^80: .* ac=' woff.comb5
+grep -q '^85: .* ac=x101 ' woff.comb5
+
+# A value put on a variable that a continuous assignment writes is
+# overwritten when the assignment runs again, even with the same value
+run comb6 "12 put cv 11; 14 put g[1] 0" "wisl wf"
+grep -q '^14: .* cv=01 ' woff.comb6
+
+# A force of a bit of that variable does not run the assignment; a
+# released bit takes the value the assignment gave it, not the value put
+# before the force, and the assignment does not run again after the
+# release: a value put then stays
+run comb7 "67 put cv[1] 0; 67 force cv[0] 1" "wisl wf"
+grep -q '^67: cv=01$' woff.comb7
+run comb8 "47 force g[0] 0; 76 put cv[0] 1; 77 force cv 01; 77 release cv[0]" "wisl wf"
+grep -q '^77: cv=00$' woff.comb8
+run comb9 "107 force cv[1] 0; 131 release cv[1]; 131 put cv 11" "wisl wf"
+grep -q '^131: cv=11$' woff.comb9

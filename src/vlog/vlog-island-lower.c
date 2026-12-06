@@ -3211,6 +3211,44 @@ void vlog_island_lower_emit_init(vlog_island_lower_ctx_t *ctx,
          rt_dom_idx++;
       }
 
+      // The inputs of the combinational process or the continuous
+      // assignment that writes each variable (not the signals it writes):
+      // a value put on the variable from VPI stays until one changes
+      // (rt_island_add_comb_read)
+      ident_t add_comb_read_fn = ident_new("__sv_island_add_comb_read");
+      for (uint32_t p = 0; p < isl->nprocs; p++) {
+         const island_proc_t *ip = &(isl->procs[p]);
+         if (!m2->fused_proc[p]
+             || (ip->kind != IPROC_COMB && ip->kind != IPROC_ASSIGN))
+            continue;
+         for (uint32_t w = 0; w < ip->nwrites; w++) {
+            vlog_node_t wdecl = isl->sigs[ip->writes[w]].decl;
+            if (ip->kind == IPROC_ASSIGN
+                && (wdecl == NULL || vlog_kind(wdecl) != V_VAR_DECL))
+               continue;   // A net: its drivers' values (island_hold_net)
+            for (uint32_t r = 0; r <= ip->nreads; r++) {
+               uint32_t ridx = UINT32_MAX;   // The end of the list
+               if (r < ip->nreads) {
+                  bool own = false;
+                  for (uint32_t k = 0; k < ip->nwrites && !own; k++)
+                     own = ip->writes[k] == ip->reads[r];
+                  if (own)
+                     continue;
+                  ridx = ip->reads[r];
+               }
+               mir_value_t cr_args[] = {
+                  handle,
+                  mir_const(inst_mu, t_offset, ip->writes[w]),
+                  mir_const(inst_mu, t_offset, ridx),
+               };
+               mir_value_t cr_res = mir_build_fcall(
+                  inst_mu, add_comb_read_fn, t_offset, MIR_NULL_STAMP,
+                  cr_args, ARRAY_LEN(cr_args));
+               mir_build_consume(inst_mu, cr_res);
+            }
+         }
+      }
+
       if (m2->n_comb_report_live > 0) {
          mir_value_t sr_args[] = {
             handle,

@@ -197,6 +197,8 @@ void x_sv_island_set_comb_reports(void *handle, uint32_t hit_off,
 void x_sv_island_add_comb_report(void *handle, uint32_t rep_idx,
                                  uint32_t proc_id, uint32_t n_reads,
                                  uint32_t guard_off);
+void x_sv_island_add_comb_read(void *handle, uint32_t sig_idx,
+                               uint32_t read_idx);
 void x_sv_island_add_comb_report_read(void *handle, uint32_t rep_idx,
                                       uint32_t sig_idx);
 void x_sv_island_set_ccones(void *handle, uint32_t shadow_bytes,

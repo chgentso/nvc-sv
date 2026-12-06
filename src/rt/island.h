@@ -298,12 +298,17 @@ typedef struct {
 } rt_island_force_t;
 
 // A value put from VPI on bits of a net the island computes, or forced
-// (island_hold_*): the bits held, the bits forced, the value put and the
-// value the island last gave them, nwords words each
+// (island_hold_*): the bits held, the bits forced, the bits of a variable
+// a combinational process writes held, the value put and the value the
+// island last gave them, nwords words each
 typedef struct {
    uint32_t  sig_idx;
    uint64_t *mask;
    uint64_t *fmask;
+   uint64_t *cmask;         // Held while its process's inputs keep their
+   uint64_t *inputs;        // values, which these are
+   uint32_t  n_inputs;
+   bool      stale;         // An input changed since (island_note_put)
    uint64_t *val_a;
    uint64_t *val_b;
    uint64_t *drv_a;
@@ -357,6 +362,9 @@ typedef struct _rt_island_sig {
                                        // into this direct target, or the
                                        // source bytes last packed (<= 8)
    uint8_t                *mix_shadow; // Source bytes last packed (> 8)
+   uint32_t               *comb_reads; // Inputs of its combinational
+   uint32_t                n_comb_reads; // process (rt_island_add_comb_read)
+   bool                    comb_known;
 } rt_island_sig_t;
 
 typedef struct _rt_island_domain {
@@ -513,6 +521,10 @@ typedef struct _rt_island {
    uint32_t               cap_forces;
    rt_island_hold_t      *holds;          // Values put from VPI
    uint32_t               n_holds;
+   uint32_t              *put_changed;    // Signals put on since the last
+   uint32_t               n_put_changed;  // evaluation (island_hold_take)
+   uint32_t               cap_put_changed;
+   uint32_t               put_epoch;      // mgr->eval_epoch of that list
    bool                   hold_probe;     // Holds not applied (island_hold_eval)
    bool                   hold_busy;      // In island_hold_eval
    uint64_t              *scratch;
@@ -794,6 +806,8 @@ void rt_island_set_comb_reports(void *handle, uint32_t hit_off,
 void rt_island_add_comb_report(void *handle, uint32_t rep_idx,
                                uint32_t proc_id, uint32_t n_reads,
                                uint32_t guard_off);
+void rt_island_add_comb_read(void *handle, uint32_t sig_idx,
+                             uint32_t read_idx);
 void rt_island_add_comb_report_read(void *handle, uint32_t rep_idx,
                                     uint32_t sig_idx);
 void rt_island_set_ccones(void *handle, uint32_t shadow_bytes,

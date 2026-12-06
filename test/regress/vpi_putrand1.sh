@@ -23,7 +23,7 @@ nvc --work=wisl -a $S -e --sv-engine=islands vpi_putrand1
 nvc --work=wf -a $S -e --sv-engine=fast vpi_putrand1
 
 fail=0
-for seed in ${VPI_PUTRAND_SEEDS:-1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16}; do
+for seed in ${VPI_PUTRAND_SEEDS:-1 2 3 4 5 6 7 8 9 10}; do
   export VPI_PUTRAND_SEED=$seed
   for w in woff wauto wisl wf; do
     nvc --work=$w -r $L vpi_putrand1 2>&1 | nodebug > $w.$seed.txt

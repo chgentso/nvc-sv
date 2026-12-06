@@ -31,13 +31,15 @@ typedef struct {
 
 static const target_t targets[] = {
    { "kc", 4 }, { "kd", 2 }, { "kr", 4 }, { "g", 2 }, { "r", 4 },
+   { "ac", 4 }, { "aa", 2 }, { "cv", 2 },
 };
 
 static const char *watched[] = {
-   "clk", "kc", "kd", "kr", "g", "r", "aa",
+   "clk", "kc", "kd", "kr", "g", "r", "ac", "aa", "cv",
    "pc[0]", "pc[1]", "pc[2]", "pc[3]", "nc[0]", "nc[1]", "nc[2]", "nc[3]",
    "pd[0]", "pd[1]", "nd[0]", "nd[1]",
    "pr[0]", "pr[1]", "pr[2]", "pr[3]", "nr[0]", "nr[1]", "nr[2]", "nr[3]",
+   "pa[0]", "pa[1]", "pa[2]", "pa[3]", "na[0]", "na[1]", "na[2]", "na[3]",
    "pb[0]", "pb[1]", "nb[0]", "nb[1]",
 };
 

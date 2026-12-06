@@ -12772,6 +12772,12 @@ void x_sv_island_add_comb_report(void *handle, uint32_t rep_idx,
    rt_island_add_comb_report(handle, rep_idx, proc_id, n_reads, guard_off);
 }
 
+void x_sv_island_add_comb_read(void *handle, uint32_t sig_idx,
+                               uint32_t read_idx)
+{
+   rt_island_add_comb_read(handle, sig_idx, read_idx);
+}
+
 void x_sv_island_add_comb_report_read(void *handle, uint32_t rep_idx,
                                       uint32_t sig_idx)
 {
