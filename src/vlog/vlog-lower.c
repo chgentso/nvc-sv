@@ -16231,6 +16231,49 @@ static void vlog_mforce_region(vlog_gen_t *g, const mforce_path_t *mp,
    vlog_mforce_call(g, "__sv_mforce_region", args1, 5);
 }
 
+static void vlog_mforce_wide_vec(vlog_gen_t *g, const mforce_path_t *mp,
+                                 bool is_net, mir_type_t t_vec,
+                                 mir_value_t obj, mir_value_t msb_off,
+                                 int count, mir_value_t store_src,
+                                 vlog_node_t store_target, vlog_node_t release)
+{
+   // Wide VEC2/VEC4 (> 64 bits) stores 1 or 2 pointers to heap bit-plane
+   // buffers at OBJ.  Force or release the bit range in each plane buffer.
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   const int width = mir_get_size(g->mu, t_vec);
+   const int nplanes = mir_get_class(g->mu, t_vec) == MIR_TYPE_VEC4 ? 2 : 1;
+   mir_value_t v_width = mir_const(g->mu, t_offset, width);
+   mir_value_t v_nplanes = mir_const(g->mu, t_offset, nplanes);
+   mir_value_t v_count = mir_const(g->mu, t_offset, count);
+   mir_value_t net = mir_const(g->mu, t_offset, is_net);
+
+   vlog_mforce_emit_path(g, mp);
+
+   if (release != NULL) {
+      mir_value_t args[] = { obj, v_width, v_nplanes, msb_off, v_count,
+                             mir_const(g->mu, t_offset, 2), net };
+      vlog_mforce_call(g, "__sv_mforce_vec", args, 7);
+      return;
+   }
+
+   mir_value_t args0[] = { obj, v_width, v_nplanes, msb_off, v_count,
+                           mir_const(g->mu, t_offset, 0), net };
+   vlog_mforce_call(g, "__sv_mforce_vec", args0, 7);
+
+   if (store_target != NULL) {
+      g->in_mforce = true;
+      vlog_assign_variable(g, store_target, store_src, NULL);
+      g->in_mforce = false;
+   }
+   else
+      mir_build_store(g->mu, obj, store_src);
+
+   mir_value_t args1[] = { obj, v_width, v_nplanes, msb_off, v_count,
+                           mir_const(g->mu, t_offset, 1), net };
+   vlog_mforce_call(g, "__sv_mforce_vec", args1, 7);
+}
+
 static void vlog_mforce_value(vlog_gen_t *g, vlog_node_t v, mforce_path_t *mp,
                               bool is_net, vlog_node_t type, int nelems,
                               mir_value_t dst, mir_value_t src);
@@ -16321,10 +16364,38 @@ static void vlog_mforce_value(vlog_gen_t *g, vlog_node_t v, mforce_path_t *mp,
       }
    }
    else {
-      mir_value_t count = mir_const(g->mu, t_offset, nelems);
-      mir_value_t end = mir_build_array_ref(g->mu, data, count);
-      vlog_mforce_region(g, mp, is_net, data, end, MIR_NULL_VALUE, data,
-                         sdata, count, NULL, release ? v : NULL);
+      mir_value_t elem_data = data, elem_sdata = sdata;
+      mir_type_t t_elem = mir_get_pointer(g->mu, mir_get_type(g->mu, elem_data));
+      while (mir_get_class(g->mu, t_elem) == MIR_TYPE_CARRAY) {
+         mir_value_t zero = mir_const(g->mu, t_offset, 0);
+         elem_data = mir_build_array_ref(g->mu, elem_data, zero);
+         if (!release)
+            elem_sdata = mir_build_array_ref(g->mu, elem_sdata, zero);
+         t_elem = mir_get_pointer(g->mu, mir_get_type(g->mu, elem_data));
+      }
+
+      const mir_class_t eclass = mir_get_class(g->mu, t_elem);
+      if ((eclass == MIR_TYPE_VEC2 || eclass == MIR_TYPE_VEC4)
+          && mir_get_size(g->mu, t_elem) > 64) {
+         mir_value_t zero = mir_const(g->mu, t_offset, 0);
+         const int width = mir_get_size(g->mu, t_elem);
+         for (int i = 0; i < nelems; i++) {
+            mir_value_t at = mir_const(g->mu, t_offset, i);
+            mir_value_t elem = i == 0 ? elem_data
+               : mir_build_array_ref(g->mu, elem_data, at);
+            mir_value_t selem = release ? MIR_NULL_VALUE
+               : mir_build_load(g->mu, i == 0 ? elem_sdata
+                                : mir_build_array_ref(g->mu, elem_sdata, at));
+            vlog_mforce_wide_vec(g, mp, is_net, t_elem, elem, zero, width,
+                                 selem, NULL, release ? v : NULL);
+         }
+      }
+      else {
+         mir_value_t count = mir_const(g->mu, t_offset, nelems);
+         mir_value_t end = mir_build_array_ref(g->mu, data, count);
+         vlog_mforce_region(g, mp, is_net, data, end, MIR_NULL_VALUE, data,
+                            sdata, count, NULL, release ? v : NULL);
+      }
    }
 
    if (pushed)
@@ -16427,11 +16498,15 @@ static void vlog_lower_force_memory(vlog_gen_t *g, vlog_node_t v,
    mir_type_t t_cont = mir_get_pointer(g->mu, mir_get_type(g->mu, obj));
    const mir_class_t cclass = mir_get_class(g->mu, t_cont);
    if ((cclass == MIR_TYPE_VEC2 || cclass == MIR_TYPE_VEC4)
-       && mir_get_size(g->mu, t_cont) != lvalue->size) {
-      if (mir_get_size(g->mu, t_cont) > 64)
-         fatal_at(vlog_loc(v), "sorry, force and release of a select of a "
-                  "member wider than 64 bits are not supported");
+       && mir_get_size(g->mu, t_cont) > 64) {
+      vlog_mforce_wide_vec(g, &mp, is_net, t_cont, obj,
+                           lvalue->dst_offset, lvalue->size,
+                           cast, target, release ? v : NULL);
+      return;
+   }
 
+   if ((cclass == MIR_TYPE_VEC2 || cclass == MIR_TYPE_VEC4)
+       && mir_get_size(g->mu, t_cont) != lvalue->size) {
       mir_type_t t_part = mir_vector_slice(g->mu, t_cont, lvalue->size);
       const uint64_t ones = lvalue->size >= 64
          ? ~UINT64_C(0) : (UINT64_C(1) << lvalue->size) - 1;

@@ -5725,6 +5725,15 @@ static void sv_mforce_region(jit_func_t *func, jit_anchor_t *caller,
    args[0].integer = 0;
 }
 
+static void sv_mforce_vec(jit_func_t *func, jit_anchor_t *caller,
+                          jit_scalar_t *args, tlab_t *tlab)
+{
+   x_sv_mforce_vec(args[0].pointer, args[1].integer, args[2].integer,
+                   args[3].integer, args[4].integer, args[5].integer,
+                   args[6].integer);
+   args[0].integer = 0;
+}
+
 static void sv_mforce_written(jit_func_t *func, jit_anchor_t *caller,
                               jit_scalar_t *args, tlab_t *tlab)
 {
@@ -6831,6 +6840,7 @@ static jit_intrinsic_t intrinsic_list[] = {
    { "__sv_nba_store", sv_nba_store },
    { "__sv_mforce_path", sv_mforce_path },
    { "__sv_mforce_region", sv_mforce_region },
+   { "__sv_mforce_vec", sv_mforce_vec },
    { "__sv_mforce_written", sv_mforce_written },
    { "__sv_cmdline_arg", sv_cmdline_arg },
    { "__sv_plusarg_find", sv_plusarg_find },

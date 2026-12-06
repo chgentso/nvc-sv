@@ -13342,6 +13342,52 @@ void x_sv_mforce_region(void *ptr, void *end, const void *maskp, int64_t op,
    sv_mforce_remove_empty(m);
 }
 
+void x_sv_mforce_vec(void *obj, int64_t width, int64_t nplanes,
+                     int64_t msb_off, int64_t count, int64_t op,
+                     int64_t is_net)
+{
+   // Wide VEC2/VEC4 (> 64 bits) stores 1 or 2 pointers to heap bit-plane
+   // buffers at OBJ.  Each plane holds uint64_t words in LSB-first order,
+   // while MSB_OFF is measured from the leftmost bit.
+
+   sv_mforce_path_t saved = sv_mforce_path;
+   if (saved.failed || obj == NULL || width <= 0 || nplanes <= 0
+       || count <= 0 || msb_off < 0 || count > width - msb_off)
+      return;
+
+   const size_t nwords = (width + 63) / 64;
+   const size_t wbytes = nwords * sizeof(uint64_t);
+   uint64_t *wmask LOCAL = xcalloc_array(nwords, sizeof(uint64_t));
+
+   const int64_t lsb = width - msb_off - count;
+   for (int64_t b = lsb; b < lsb + count; ) {
+      const size_t w = b / 64;
+      const int off = b % 64;
+      const int64_t rem = lsb + count - b;
+      const int chunk = MIN(64 - off, rem);
+      const uint64_t bits = chunk == 64 ? ~UINT64_C(0)
+         : ((UINT64_C(1) << chunk) - 1) << off;
+      wmask[w] |= bits;
+      b += chunk;
+   }
+
+   for (int64_t p = 0; p < nplanes; p++) {
+      sv_mforce_path = saved;
+      void *slot = (char *)obj + p * sizeof(void *);
+      void *plane = *(void **)slot;
+      if (plane == NULL)
+         continue;
+
+      if (saved.nsteps == 0)
+         sv_mforce_path.root = slot;
+
+      x_sv_mforce_path(slot, plane, 1);
+      x_sv_mforce_region(plane, (char *)plane + wbytes, wmask, op, is_net);
+   }
+
+   sv_mforce_path = saved;
+}
+
 void x_sv_mforce_written(void *wptr, void *wend)
 {
    // A variable which may have forced bits was assigned: the bytes from
