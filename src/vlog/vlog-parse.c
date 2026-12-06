@@ -1337,6 +1337,32 @@ static bool scan_tf_item_declaration(void)
 
 static ident_t p_identifier(void)
 {
+   switch (peek()) {
+   case tCONFIG:
+   case tENDCONFIG:
+   case tDESIGN:
+   case tCELL:
+   case tINSTANCE:
+   case tLIBLIST:
+   case tUSE:
+   case tLIBRARY:
+   case tINCDIR:
+   case tINCLUDEWORD:
+      {
+         diag_t *d = diag_new(DIAG_ERROR, &state.tokenq[state.tokenq_tail].loc);
+         diag_printf(d, "'%s' is a reserved keyword and cannot be used as an "
+                     "identifier", token_str(peek()));
+         diag_hint(d, NULL, "use $bold$--keywords=1364-2001-noconfig$$ or an "
+                   "escaped identifier to use this name");
+         diag_emit(d);
+         state.n_correct = 0;
+         consume(peek());
+         return state.last_lval.ident;
+      }
+   default:
+      break;
+   }
+
    if (consume(tID))
       return state.last_lval.ident;
    else
@@ -31200,11 +31226,6 @@ static void p_non_port_program_item(vlog_node_t parent)
 }
 
 
-static bool at_config_word(const char *word)
-{
-   return peek() == tID && peek_ident_nth(1) == ident_new(word);
-}
-
 static void config_unexpected(const char *expect)
 {
    error_at(&state.tokenq[state.tokenq_tail].loc, "unexpected %s while parsing "
@@ -31228,7 +31249,7 @@ static void p_config_liblist(void)
 {
    // liblist { library_identifier }
 
-   consume(tID);
+   consume(tLIBLIST);
    while (peek() == tID || peek() == tDOT)
       consume(peek());
 }
@@ -31240,7 +31261,7 @@ static void p_config_use_clause(vlog_node_t rule)
    //   | use [ library_identifier . ] cell_identifier
    //       named_parameter_assignment { , named_parameter_assignment }
 
-   consume(tID);
+   consume(tUSE);
 
    if (peek() == tID)
       vlog_set_ident2(rule, p_config_cell_name());
@@ -31266,7 +31287,7 @@ static void p_config_use_clause(vlog_node_t rule)
    }
 
    if (optional(tCOLON))
-      consume(tID);   // config
+      consume(tCONFIG);
 }
 
 static vlog_node_t p_config_declaration(void)
@@ -31277,7 +31298,7 @@ static vlog_node_t p_config_declaration(void)
 
    BEGIN("configuration declaration");
 
-   consume(tID);
+   consume(tCONFIG);
 
    vlog_node_t v = vlog_new(V_CONFIG);
 
@@ -31301,8 +31322,8 @@ static vlog_node_t p_config_declaration(void)
       drop_tokens_until(&state, tSEMI);
    }
 
-   if (at_config_word("design")) {
-      consume(tID);
+   if (peek() == tDESIGN) {
+      consume(tDESIGN);
 
       while (peek() == tID) {
          vlog_node_t cell = vlog_new(V_CONFIG_RULE);
@@ -31318,7 +31339,7 @@ static vlog_node_t p_config_declaration(void)
       config_unexpected("design");
 
    bool have_default = false;
-   while (peek() != tEOF && !at_config_word("endconfig")) {
+   while (peek() != tEOF && peek() != tENDCONFIG) {
       vlog_node_t rule = vlog_new(V_CONFIG_RULE);
 
       if (peek() == tDEFAULT) {
@@ -31333,8 +31354,8 @@ static vlog_node_t p_config_declaration(void)
 
          have_default = true;
       }
-      else if (at_config_word("instance")) {
-         consume(tID);
+      else if (peek() == tINSTANCE) {
+         consume(tINSTANCE);
 
          LOCAL_TEXT_BUF tb = tb_new();
          ident_t first = p_identifier();
@@ -31361,8 +31382,8 @@ static vlog_node_t p_config_declaration(void)
             error_at(&loc, "'%s' is not a top-level cell of configuration "
                      "'%s'", istr(first), istr(vlog_ident2(v)));
       }
-      else if (at_config_word("cell")) {
-         consume(tID);
+      else if (peek() == tCELL) {
+         consume(tCELL);
          vlog_set_subkind(rule, V_CONFIG_CELL);
          vlog_set_ident(rule, p_config_cell_name());
          vlog_set_loc(rule, &state.last_loc);
@@ -31373,9 +31394,9 @@ static vlog_node_t p_config_declaration(void)
          continue;
       }
 
-      if (at_config_word("liblist"))
+      if (peek() == tLIBLIST)
          p_config_liblist();
-      else if (at_config_word("use")) {
+      else if (peek() == tUSE) {
          p_config_use_clause(rule);
          if (vlog_subkind(rule) != V_CONFIG_DEFAULT)
             vlog_add_stmt(v, rule);
@@ -31388,7 +31409,7 @@ static vlog_node_t p_config_declaration(void)
 
    scope_leave();
 
-   consume(tID);   // endconfig
+   consume(tENDCONFIG);
 
    if (optional(tCOLON)) {
       ident_t end_name = p_identifier();
@@ -32088,8 +32109,7 @@ static vlog_node_t p_description(void)
    if (peek() == tID && peek_ident_nth(1) == ident_new("bind"))
       return p_bind_directive();
 
-   if (peek() == tID && peek_ident_nth(1) == ident_new("config")
-       && peek_nth(2) == tID)
+   if (peek() == tCONFIG)
       return p_config_declaration();
 
    switch (peek()) {

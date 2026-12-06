@@ -681,5 +681,10 @@ void reset_sdf_parser(void);
 #define tPULSEONEVENT  721
 #define tPULSEONDETECT 722
 #define tCMOS          723
+#define tCONFIG        724
+#define tENDCONFIG     725
+#define tLIBLIST       726
+#define tINCDIR        727
+#define tINCLUDEWORD   728
 
 #endif  // _SCAN_H

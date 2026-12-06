@@ -1,6 +1,6 @@
 // A z bit read by a variable bit or part select stays z (IEEE 1800-2017
 // 11.5.1); only out of range bits are x
-module cell(output o, output [1:0] p, input wclk, we, d, input [4:0] a);
+module leafcell(output o, output [1:0] p, input wclk, we, d, input [4:0] a);
   reg [31:0] mem = 32'h5;
   assign o = mem[a];
   assign p = mem[a+:2];
@@ -14,7 +14,7 @@ module vlog_zsel1;
   wire [1:0] p;
   reg [31:0] r;
   reg [3:0] zr = 4'bz1zx;
-  cell c(o, p, clk, we, d, a);
+  leafcell c(o, p, clk, we, d, a);
   initial begin
     a = 3; d = 1'bz; we = 1;
     #1 clk = 1;

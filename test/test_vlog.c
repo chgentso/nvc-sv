@@ -1368,6 +1368,27 @@ START_TEST(test_keywords)
 }
 END_TEST
 
+START_TEST(test_cfgkw1)
+{
+   input_from_file(TESTDIR "/vlog/cfgkw1.v");
+
+   set_default_keywords(VLOG_1800_2023);
+
+   const error_t expect[] = {
+      {  1, "unexpected cell while parsing module declaration" },
+      {  5, "'use' is a reserved keyword and cannot be used as an "
+        "identifier" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   while (vlog_parse() != NULL)
+      ;
+
+   check_expected_errors();
+}
+END_TEST
+
 START_TEST(test_error1)
 {
    input_from_file(TESTDIR "/vlog/error1.v");
@@ -5968,6 +5989,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_initial1);
    tcase_add_test(tc, test_nets1);
    tcase_add_test(tc, test_keywords);
+   tcase_add_test(tc, test_cfgkw1);
    tcase_add_test(tc, test_error1);
    tcase_add_test(tc, test_pp5);
    tcase_add_test(tc, test_integers1);

@@ -602,6 +602,7 @@ const char *token_str(token_t tok)
          "endproperty", "expect", "first_match", "throughout", "intersect", "weak", "nexttime", "s_nexttime", "s_always", "s_eventually", "implies", "iff", "accept_on", "reject_on", "sync_accept_on", "sync_reject_on", "s_until", "until_with", "s_until_with", "untyped", "#-#", "#=#", "clocking", "endclocking", "==?", "!=?",
          "$skew", "$timeskew", "$fullskew", "$nochange", "showcancelled",
          "noshowcancelled", "pulsestyle_onevent", "pulsestyle_ondetect", "cmos",
+         "config", "endconfig", "liblist", "incdir", "include",
       };
 
       if (tok >= 200 && tok - 200 < ARRAY_LEN(token_strs))

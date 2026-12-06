@@ -275,6 +275,29 @@ void parse_vexpect(parse_state_t *state, va_list ap)
 
       diag_hint(d, &(state->tokenq[state->tokenq_tail].loc),
                 "this token was unexpected");
+
+      if (source_kind() == SOURCE_VERILOG) {
+         switch (tail.token) {
+         case tCONFIG:
+         case tENDCONFIG:
+         case tDESIGN:
+         case tCELL:
+         case tINSTANCE:
+         case tLIBLIST:
+         case tUSE:
+         case tLIBRARY:
+         case tINCDIR:
+         case tINCLUDEWORD:
+            diag_hint(d, NULL, "'%s' is a reserved keyword of configuration "
+                      "declarations so cannot be used as an identifier: use "
+                      "$bold$--keywords=1364-2001-noconfig$$ or an escaped "
+                      "identifier", token_str(tail.token));
+            break;
+         default:
+            break;
+         }
+      }
+
       diag_emit(d);
    }
 

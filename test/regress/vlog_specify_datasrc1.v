@@ -2,7 +2,7 @@
 // Edge sensitive path declarations with a data source and no edge identifier
 // (1364-2005 14.2.4): the parenthesised output has a polarity and a data
 // source expression, with a full or a parallel connection.
-module cell(input [1:0] in, input a, output [1:0] out, output q);
+module dcell(input [1:0] in, input a, output [1:0] out, output q);
   assign out = in;
   assign q = a;
   specify
@@ -18,7 +18,7 @@ module vlog_specify_datasrc1;
   reg a = 1'b1;
   wire [1:0] out;
   wire q;
-  cell c (in, a, out, q);
+  dcell c (in, a, out, q);
   initial begin
     #100;   // The longest path delay is 50
     if (out !== 2'b10 || q !== 1'b1) $display("FAILED: %b %b", out, q);

@@ -95,6 +95,7 @@ static bool begin_psl_comment(void);
 static int report_unterminated_string(void);
 static int report_bad_identifier(char *str);
 static int verilog_keyword(int token, vlog_version_t vers);
+static int verilog_identifier(void);
 static void string_begin(int state);
 static token_t string_end(void);
 static void string_append(const char *text);
@@ -1067,7 +1068,7 @@ PROTECT           ?i:protect
 <VLOG>"`nounconnected_drive" { return tNOUNCTDRIVE; }
 
 <VLOG>{SYSTASK}          { yylval.ident = ident_new(yytext); return tSYSTASK; }
-<VLOG>{VLOG_ID}          { yylval.ident = ident_new(yytext); return tID; }
+<VLOG>{VLOG_ID}          { return verilog_identifier(); }
 <VLOG>{VLOG_ESCAPED}     { yylval.ident = ident_new(yytext + 1); return tID; }
 <VLOG>{INTEGER}          { yylval.str = xstrdup(yytext); return tUNSNUM; }
 <VLOG>{TIME_LITERAL}     { yylval.str = xstrdup(yytext); return tTIMELIT; }
@@ -1645,6 +1646,45 @@ static int verilog_keyword(int token, vlog_version_t vers)
       diag_emit(d);
 
       warned = true;
+   }
+
+   yylval.ident = ident_new(yytext);
+   return tID;
+}
+
+static int verilog_identifier(void)
+{
+   // The words of configuration declarations are reserved keywords
+   // from IEEE 1364-2001 (1800-2017 Annex B) so cannot name anything
+   static const struct {
+      const char *text;
+      int         token;
+   } words[] = {
+      { "config",    tCONFIG },
+      { "endconfig", tENDCONFIG },
+      { "design",    tDESIGN },
+      { "cell",      tCELL },
+      { "instance",  tINSTANCE },
+      { "liblist",   tLIBLIST },
+      { "use",       tUSE },
+      { "library",   tLIBRARY },
+      { "incdir",    tINCDIR },
+      { "include",   tINCLUDEWORD },
+   };
+
+   if (yyleng >= 3) {
+      for (int i = 0; i < ARRAY_LEN(words); i++) {
+         if (strcmp(yytext, words[i].text) != 0)
+            continue;
+
+         vlog_version_t cur;
+         (void)get_verilog_keywords(&cur);
+         if (cur < VLOG_1364_2001)
+            break;   // Not reserved in 1364-1995 or 1364-2001-noconfig
+
+         yylval.ident = ident_new(yytext);
+         return words[i].token;
+      }
    }
 
    yylval.ident = ident_new(yytext);

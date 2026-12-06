@@ -1,5 +1,5 @@
 // Generate blocks of a module body shared by several instances
-module cell #(parameter int N = 8) (input logic [N-1:0] a, output logic [N-1:0] y,
+module leafcell #(parameter int N = 8) (input logic [N-1:0] a, output logic [N-1:0] y,
                                      output logic p);
    for (genvar i = 0; i < N; i++) begin : g
       if (i % 2 == 0) begin : even
@@ -22,10 +22,10 @@ module vlog_gencache1;
    logic p2;
 
    for (genvar k = 0; k < 100; k++) begin : u
-      cell c (.a(a[k]), .y(y[k]), .p(p[k]));
+      leafcell c (.a(a[k]), .y(y[k]), .p(p[k]));
    end
 
-   cell #(.N(4)) c2 (.a(a2), .y(y2), .p(p2));
+   leafcell #(.N(4)) c2 (.a(a2), .y(y2), .p(p2));
 
    initial begin
       for (int k = 0; k < 100; k++)
