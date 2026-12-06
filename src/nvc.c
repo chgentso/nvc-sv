@@ -895,6 +895,13 @@ static int analyse_files(int argc, char **argv, cmd_state_t *state,
       if (state->registry == NULL)
          state->registry = unit_registry_new(state->mir);
 
+      // A model left by an earlier -e owns mptrs in the mspace of this
+      // JIT and must be released before the JIT is destroyed
+      if (state->model != NULL) {
+         model_free(state->model);
+         state->model = NULL;
+      }
+
       if (state->jit != NULL)
          jit_free(state->jit);
 
