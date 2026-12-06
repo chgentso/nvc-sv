@@ -570,6 +570,13 @@ class NlGen:
         if kind == "r":
             notif = self.z0 if r.chance(80) else \
                 (r.choice(self.delayed_q) if self.delayed_q else self.z0)
+            if self.paths:
+                # A notifier event makes the output x in the time step of
+                # the delayed flop, so the path cells reading both see the
+                # two change in one time step and the delay a state
+                # dependent path selects follows their order; in the
+                # netlists with paths the notifier stays quiet
+                notif = self.z0
             self.inst("fz_udff_r", [("q", q), ("c", "clk"), ("ce", ce),
                                     ("d", d), ("r", rst), ("n", notif)])
         elif kind == "i0":
