@@ -3827,6 +3827,7 @@ vlog_sampled_proc2 verilog
 vlog_sampled_assign1 shell
 vlog_force_struct1 verilog
 vlog_force_struct_wide1 verilog
+vlog_force_dyn1 verilog
 vlog_crv_objsize2 verilog
 vlog_crv_reduce_with verilog
 vlog_crv_locator1 verilog

@@ -1712,6 +1712,179 @@ static void vlog_check_force_select(vlog_node_t target)
    }
 }
 
+static bool vlog_is_unpacked_struct_type(vlog_node_t type)
+{
+   if (type == NULL)
+      return false;
+
+   switch (vlog_kind(type)) {
+   case V_STRUCT_DECL:
+   case V_UNION_DECL:
+      return !(vlog_flags(type) & VLOG_F_PACKED);
+   default:
+      return false;
+   }
+}
+
+static bool vlog_force_aggregate(vlog_node_t type, bool dims, int depth)
+{
+   // True if the type is a dynamic array, queue or associative array, an
+   // unpacked array of singular dynamic types (strings, handles, etc.),
+   // or an unpacked structure/union containing one (IEEE 1800-2017 6.4, 10.6.2).
+
+   if (type == NULL || depth > 8)
+      return false;
+
+   switch (vlog_kind(type)) {
+   case V_TYPE_DECL:
+   case V_ENUM_DECL:
+      return vlog_force_aggregate(vlog_type(type), dims, depth + 1);
+   case V_STRUCT_DECL:
+   case V_UNION_DECL:
+      {
+         if (vlog_flags(type) & VLOG_F_PACKED)
+            return false;
+
+         const int ndecls = vlog_decls(type);
+         for (int i = 0; i < ndecls; i++) {
+            vlog_node_t d = vlog_decl(type, i);
+            if (vlog_has_type(d)
+                && vlog_force_aggregate(vlog_get_type(vlog_type(d)),
+                                        vlog_ranges(d) > 0, depth + 1))
+               return true;
+         }
+         return false;
+      }
+   case V_DATA_TYPE:
+      switch (vlog_subkind(type)) {
+      case DT_QUEUE:
+      case DT_ASSOC:
+         return true;
+      case DT_DYNARRAY:
+         if (vlog_ranges(type) == 0
+             || vlog_subkind(vlog_range(type, 0)) != V_DIM_UNPACKED)
+            return true;
+         return !vlog_has_type(type)
+            || vlog_force_aggregate(vlog_get_type(vlog_type(type)), true,
+                                    depth + 1);
+      default:
+         return dims && vlog_is_dynamic_type(type);
+      }
+   case V_CLASS_DECL:
+      return dims;
+   default:
+      return false;
+   }
+}
+
+static void vlog_check_force_type(vlog_node_t target)
+{
+   // The target of a force or release must be a singular variable or a
+   // net (IEEE 1800-2017 6.4 and 10.6.2).
+
+   if (in_pca_process)
+      return;
+
+   if (vlog_kind(target) == V_CONCAT) {
+      const int nparams = vlog_params(target);
+      for (int i = 0; i < nparams; i++)
+         vlog_check_force_type(vlog_param(target, i));
+      return;
+   }
+
+   for (vlog_node_t v = target;; ) {
+      switch (vlog_kind(v)) {
+      case V_BIT_SELECT:
+      case V_PART_SELECT:
+         {
+            vlog_node_t btype = vlog_get_type(vlog_value(v));
+            while (btype != NULL && vlog_kind(btype) == V_DATA_TYPE
+                   && vlog_subkind(btype) == DT_DYNARRAY
+                   && vlog_ranges(btype) > 0
+                   && vlog_subkind(vlog_range(btype, 0)) == V_DIM_UNPACKED
+                   && vlog_has_type(btype))
+               btype = vlog_get_type(vlog_type(btype));
+
+            if (btype != NULL && vlog_is_dynamic_type(btype)
+                && !vlog_is_unpacked_struct_type(btype)) {
+               error_at(vlog_loc(v), "cannot force or release a select of "
+                        "a dynamic type (IEEE 1800-2017 6.4 and 10.6.2)");
+               return;
+            }
+            v = vlog_value(v);
+            continue;
+         }
+      case V_MEMBER_REF:
+         {
+            vlog_node_t btype = vlog_get_type(vlog_value(v));
+            if (btype != NULL && vlog_kind(btype) == V_CLASS_DECL) {
+               error_at(vlog_loc(v), "cannot force or release a class "
+                        "property: the target must be a singular variable or "
+                        "a net (IEEE 1800-2017 10.6.2)");
+               return;
+            }
+            if (btype != NULL && vlog_kind(btype) == V_DATA_TYPE
+                && vlog_subkind(btype) == DT_VIRTUAL) {
+               error_at(vlog_loc(v), "cannot force or release a member of "
+                        "a virtual interface (IEEE 1800-2017 10.6.2 and 25.9)");
+               return;
+            }
+            v = vlog_value(v);
+            continue;
+         }
+      default:
+         break;
+      }
+      break;
+   }
+
+   vlog_node_t type = NULL;
+   bool dims = false;
+   vlog_node_t decl = NULL;
+   switch (vlog_kind(target)) {
+   case V_REF:
+   case V_HIER_REF:
+      if (vlog_has_ref(target)) {
+         decl = vlog_ref(target);
+         if (vlog_kind(decl) == V_PORT_DECL && vlog_has_ref(decl))
+            decl = vlog_ref(decl);
+      }
+      break;
+   case V_MEMBER_REF:
+      if (vlog_has_ref(target))
+         decl = vlog_member_decl(target);
+      break;
+   case V_BIT_SELECT:
+   case V_PART_SELECT:
+      type = vlog_get_type(target);
+      break;
+   default:
+      return;
+   }
+
+   if (decl != NULL) {
+      switch (vlog_kind(decl)) {
+      case V_VAR_DECL:
+      case V_NET_DECL:
+      case V_PORT_DECL:
+      case V_LOCAL_DECL:
+         if (vlog_has_type(decl)) {
+            type = vlog_get_type(vlog_type(decl));
+            dims = vlog_ranges(decl) > 0;
+         }
+         break;
+      default:
+         return;
+      }
+   }
+
+   if (type != NULL && vlog_force_aggregate(type, dims, 0))
+      error_at(vlog_loc(target), "the target of a force or release must be "
+               "a singular variable or a net, not a dynamic array, queue, "
+               "associative array or unpacked array of dynamic types "
+               "(IEEE 1800-2017 6.4 and 10.6.2)");
+}
+
 static void vlog_check_force(vlog_node_t v)
 {
    vlog_node_t target = vlog_target(v);
@@ -1719,6 +1892,7 @@ static void vlog_check_force(vlog_node_t v)
 
    vlog_check_net_lvalue(target, target);
    vlog_check_force_select(target);
+   vlog_check_force_type(target);
 
    vlog_node_t value = vlog_value(v);
    type_mask_t rmask = vlog_check_expr(value);
@@ -1734,6 +1908,7 @@ static void vlog_check_release(vlog_node_t v)
    vlog_check_expr(target);
    vlog_check_net_lvalue(target, target);
    vlog_check_force_select(target);
+   vlog_check_force_type(target);
 }
 
 static void vlog_check_type(vlog_node_t v)

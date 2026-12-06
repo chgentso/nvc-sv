@@ -16023,6 +16023,26 @@ static mir_value_t vlog_force_source(vlog_gen_t *g,
    return vlog_lvalue_source(g, lvalue, src);
 }
 
+static bool vlog_is_singular_dynamic_type(vlog_node_t type)
+{
+   if (type == NULL || !vlog_is_dynamic_type(type)
+       || vlog_is_unpacked_struct(type))
+      return false;
+
+   if (vlog_kind(type) == V_DATA_TYPE) {
+      switch (vlog_subkind(type)) {
+      case DT_DYNARRAY:
+      case DT_QUEUE:
+      case DT_ASSOC:
+         return false;
+      default:
+         return true;
+      }
+   }
+
+   return true;
+}
+
 static vlog_node_t vlog_mforce_root(vlog_node_t target, bool *is_net)
 {
    // The variable or net held in memory whose bits a force or an
@@ -16071,13 +16091,15 @@ static vlog_node_t vlog_mforce_root(vlog_node_t target, bool *is_net)
 
    // The elements of an unpacked array declared with a typedef
    vlog_node_t type = vlog_get_type(vlog_type(decl));
+   const bool singular_dyn = vlog_ranges(decl) == 0
+      && vlog_is_singular_dynamic_type(type);
    while (type != NULL && vlog_kind(type) == V_DATA_TYPE
           && vlog_subkind(type) == DT_DYNARRAY && vlog_ranges(type) == 1
           && vlog_subkind(vlog_range(type, 0)) == V_DIM_UNPACKED
           && vlog_has_type(type))
       type = vlog_get_type(vlog_type(type));
 
-   if (!vlog_is_unpacked_struct(type))
+   if (!singular_dyn && !vlog_is_unpacked_struct(type))
       return NULL;
 
    if (is_net != NULL)
@@ -16333,13 +16355,18 @@ static void vlog_mforce_value(vlog_gen_t *g, vlog_node_t v, mforce_path_t *mp,
    mir_type_t t_offset = mir_offset_type(g->mu);
    const bool release = mir_is_null(src);
 
-   if (vlog_is_dynamic_type(type) && !vlog_is_unpacked_struct(type))
-      fatal_at(vlog_loc(v), "sorry, force and release of a member of "
-               "this type are not supported");
+   const bool singular_dyn = nelems == 1
+      && vlog_is_singular_dynamic_type(type);
+   if (!singular_dyn && vlog_is_dynamic_type(type)
+       && !vlog_is_unpacked_struct(type))
+      fatal_at(vlog_loc(v), "the target of a force or release must be a "
+               "singular variable or a net, not a dynamic array, queue, "
+               "associative array or unpacked array of dynamic types "
+               "(IEEE 1800-2017 6.4 and 10.6.2)");
 
    mir_value_t data = dst, sdata = src;
    bool pushed = false;
-   if (mir_points_to(g->mu, dst, MIR_TYPE_UARRAY)) {
+   if (!singular_dyn && mir_points_to(g->mu, dst, MIR_TYPE_UARRAY)) {
       // The elements of a fixed size array held as a dynamic array
       if (!vlog_mforce_push(g, mp, dst, &data))
          fatal_at(vlog_loc(v), "sorry, force and release of a structure "
@@ -16414,8 +16441,8 @@ static void vlog_lower_force_memory(vlog_gen_t *g, vlog_node_t v,
    if (vlog_mforce_root(target, &is_net) == NULL
        || mir_get_class(g->mu, mir_get_type(g->mu, lvalue->obj))
           != MIR_TYPE_POINTER)
-      fatal_at(vlog_loc(v), "sorry, force and release of this kind of "
-               "variable are not supported");
+      fatal_at(vlog_loc(v), "the target of a force or release must be a "
+               "singular variable or a net (IEEE 1800-2017 6.4 and 10.6.2)");
 
    vlog_node_t chain[64];
    int nchain = 0;
@@ -16424,8 +16451,23 @@ static void vlog_lower_force_memory(vlog_gen_t *g, vlog_node_t v,
          fatal_at(vlog_loc(v), "sorry, force and release of a structure "
                   "nested this deep are not supported");
 
-      chain[nchain++] = it;
       const vlog_kind_t kind = vlog_kind(it);
+      if (kind == V_BIT_SELECT || kind == V_PART_SELECT) {
+         vlog_node_t btype = vlog_get_type(vlog_value(it));
+         while (btype != NULL && vlog_kind(btype) == V_DATA_TYPE
+                && vlog_subkind(btype) == DT_DYNARRAY
+                && vlog_ranges(btype) > 0
+                && vlog_subkind(vlog_range(btype, 0)) == V_DIM_UNPACKED
+                && vlog_has_type(btype))
+            btype = vlog_get_type(vlog_type(btype));
+
+         if (btype != NULL && vlog_is_dynamic_type(btype)
+             && !vlog_is_unpacked_struct(btype))
+            fatal_at(vlog_loc(v), "cannot force or release a select of a "
+                     "dynamic type (IEEE 1800-2017 6.4 and 10.6.2)");
+      }
+
+      chain[nchain++] = it;
       if (kind != V_BIT_SELECT && kind != V_PART_SELECT
           && kind != V_MEMBER_REF)
          break;
@@ -16494,6 +16536,12 @@ static void vlog_lower_force_memory(vlog_gen_t *g, vlog_node_t v,
    }
 
    // A single value, or the bits of a select of a vector
+   if (vlog_is_dynamic_type(ttype) && !vlog_is_singular_dynamic_type(ttype))
+      fatal_at(vlog_loc(v), "the target of a force or release must be a "
+               "singular variable or a net, not a dynamic array, queue, "
+               "associative array or unpacked array of dynamic types "
+               "(IEEE 1800-2017 6.4 and 10.6.2)");
+
    mir_value_t mask = MIR_NULL_VALUE;
    mir_type_t t_cont = mir_get_pointer(g->mu, mir_get_type(g->mu, obj));
    const mir_class_t cclass = mir_get_class(g->mu, t_cont);
@@ -16629,6 +16677,10 @@ static void vlog_lower_force(vlog_gen_t *g, vlog_node_t v)
             value = vlog_lower_with_context(
                g, rhs, vlog_assign_context(g, lvalue.type, rhs));
          cast = vlog_lower_cast(g, lvalue.type, value);
+         vlog_node_t ttype = vlog_get_type(target);
+         if (ttype != NULL && vlog_kind(ttype) == V_DATA_TYPE
+             && vlog_subkind(ttype) == DT_STRING)
+            cast = vlog_copy_value(g, cast, ttype);
       }
       vlog_lower_force_one(g, v, target, &lvalue, cast);
       return;

@@ -4292,6 +4292,61 @@ START_TEST(test_forcesel1)
 }
 END_TEST
 
+START_TEST(test_forcedyn1)
+{
+   const error_t expect[] = {
+      {  60, "IEEE 1800-2017 6.4 and 10.6.2" },
+      {  61, "IEEE 1800-2017 6.4 and 10.6.2" },
+      {  62, "IEEE 1800-2017 6.4 and 10.6.2" },
+      {  63, "IEEE 1800-2017 6.4 and 10.6.2" },
+      {  64, "IEEE 1800-2017 6.4 and 10.6.2" },
+      {  65, "IEEE 1800-2017 6.4 and 10.6.2" },
+      {  68, "IEEE 1800-2017 6.4 and 10.6.2" },
+      {  69, "IEEE 1800-2017 6.4 and 10.6.2" },
+      {  70, "IEEE 1800-2017 6.4 and 10.6.2" },
+      {  71, "IEEE 1800-2017 6.4 and 10.6.2" },
+      {  72, "IEEE 1800-2017 6.4 and 10.6.2" },
+      {  73, "IEEE 1800-2017 6.4 and 10.6.2" },
+      {  76, "IEEE 1800-2017 6.4 and 10.6.2" },
+      {  77, "IEEE 1800-2017 6.4 and 10.6.2" },
+      {  78, "IEEE 1800-2017 6.4 and 10.6.2" },
+      {  79, "IEEE 1800-2017 6.4 and 10.6.2" },
+      {  80, "IEEE 1800-2017 6.4 and 10.6.2" },
+      {  81, "IEEE 1800-2017 6.4 and 10.6.2" },
+      {  82, "IEEE 1800-2017 6.4 and 10.6.2" },
+      {  83, "IEEE 1800-2017 6.4 and 10.6.2" },
+      {  86, "IEEE 1800-2017 6.4 and 10.6.2" },
+      {  87, "IEEE 1800-2017 6.4 and 10.6.2" },
+      {  88, "IEEE 1800-2017 6.4 and 10.6.2" },
+      {  89, "IEEE 1800-2017 6.4 and 10.6.2" },
+      {  90, "IEEE 1800-2017 6.4 and 10.6.2" },
+      {  91, "IEEE 1800-2017 6.4 and 10.6.2" },
+      {  92, "IEEE 1800-2017 6.4 and 10.6.2" },
+      {  93, "IEEE 1800-2017 6.4 and 10.6.2" },
+      {  94, "IEEE 1800-2017 6.4 and 10.6.2" },
+      {  95, "IEEE 1800-2017 6.4 and 10.6.2" },
+      {  96, "IEEE 1800-2017 6.4 and 10.6.2" },
+      {  97, "IEEE 1800-2017 6.4 and 10.6.2" },
+      {  98, "IEEE 1800-2017 6.4 and 10.6.2" },
+      { 101, "IEEE 1800-2017 10.6.2" },
+      { 102, "IEEE 1800-2017 10.6.2" },
+      { 103, "IEEE 1800-2017 10.6.2 and 25.9" },
+      { 104, "IEEE 1800-2017 10.6.2 and 25.9" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/vlog/forcedyn1.sv");
+
+   vlog_check(do_parse_only(V_MODULE));
+   vlog_check(do_parse_only(V_MODULE));
+
+   fail_unless(vlog_parse() == NULL);
+
+   check_expected_errors();
+}
+END_TEST
+
 START_TEST(test_castsize1)
 {
    const error_t expect[] = {
@@ -5948,6 +6003,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_genvar3);
    tcase_add_test(tc, test_waitevent1);
    tcase_add_test(tc, test_forcesel1);
+   tcase_add_test(tc, test_forcedyn1);
    tcase_add_test(tc, test_castsize1);
    tcase_add_test(tc, test_dimsize1);
    tcase_add_test(tc, test_selcount1);
