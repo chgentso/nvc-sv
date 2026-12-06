@@ -407,7 +407,19 @@ typedef struct _vpi_context {
    bool           readonly;    // In a read-only synchronisation callback
    hash_t        *classdesc;   // Layout of each class
    vpiObjectList  pins;        // Objects kept alive for a debugger
+   struct _vpi_put_event *puts; // Puts with a delay, by time (vpi_put_later)
 } vpi_context_t;
+
+// A put from VPI with a delay on a SystemVerilog object (vpi_put_later)
+typedef struct _vpi_put_event {
+   struct _vpi_put_event *next;
+   uint64_t               when;
+   rt_signal_t           *signal;
+   uint32_t               offset;
+   uint32_t               count;
+   bool                   cancelled;
+   uint8_t                values[];
+} vpi_put_event_t;
 
 static c_vpiObject *build_expr(vlog_node_t v, c_abstractScope *scope);
 static c_vpiObject *vpi_lookup_name(const char *path, c_vpiObject *scope);
@@ -5013,18 +5025,97 @@ static void vpi_write_signal_now(c_abstractDecl *d, rt_signal_t *s,
                                  uint32_t off, const void *values,
                                  PLI_INT32 flags, int64_t delay);
 
+static void vpi_put_now(rt_model_t *m, rt_signal_t *s, uint32_t off,
+                        uint32_t count, const void *values)
+{
+   // A put with no delay on a SystemVerilog object: its edges are those of
+   // each put (model_vpi_put_done)
+   if (!(s->shared.flags & SIG_F_ISLAND)
+       || !rt_island_put_bytes(m, s, values, off, count, false))
+      deposit_signal(m, s, values, off, count);
+   model_vpi_put_done(m);
+}
+
+static void vpi_put_matured(rt_model_t *m, void *arg)
+{
+   vpi_context_t *c = arg;
+   const uint64_t now = model_now(m, NULL);
+
+   // The puts that mature now, in the order they were made
+   while (c->puts != NULL && c->puts->when <= now) {
+      vpi_put_event_t *e = c->puts;
+      c->puts = e->next;
+      if (!e->cancelled)
+         vpi_put_now(m, e->signal, e->offset, e->count, e->values);
+      free(e);
+   }
+}
+
+static void vpi_put_later(rt_model_t *m, rt_signal_t *s, uint32_t off,
+                          uint32_t count, size_t elemsz, const void *values,
+                          PLI_INT32 mode, int64_t delay)
+{
+   // A put with a delay on a SystemVerilog object is made when it matures
+   // as a put with no delay (vpi_put_now), so that it is the same in every
+   // engine.  An inertial delay removes the puts scheduled before on the
+   // object, a transport delay those that mature after it (IEEE 1800-2017
+   // 38.34)
+   vpi_context_t *c = vpi_context();
+   const uint64_t when = model_now(m, NULL) + MAX(delay, 0);
+
+   bool timeout = true;
+   vpi_put_event_t **p = &(c->puts);
+   for (vpi_put_event_t *it = c->puts; it != NULL; it = it->next) {
+      if (it->when == when)
+         timeout = false;   // A timeout for that time is set
+      if (it->signal != s || it->offset != off || it->count != count)
+         continue;
+      else if (mode == vpiInertialDelay)
+         it->cancelled = true;
+      else if (mode == vpiTransportDelay && it->when > when)
+         it->cancelled = true;
+   }
+   while (*p != NULL && (*p)->when <= when)
+      p = &((*p)->next);
+
+   const size_t valsz = count * elemsz;
+   vpi_put_event_t *e = xcalloc_flex(sizeof(vpi_put_event_t), valsz, 1);
+   e->when   = when;
+   e->signal = s;
+   e->offset = off;
+   e->count  = count;
+   memcpy(e->values, values, valsz);
+   e->next = *p;
+   *p = e;
+
+   if (delay <= 0)
+      vpi_put_matured(m, c);
+   else if (timeout)
+      model_set_timeout_cb(m, when, vpi_put_matured, c);
+}
+
 static void vpi_write_signal(c_abstractDecl *d, rt_signal_t *s, uint32_t off,
                              const void *values, PLI_INT32 flags,
                              int64_t delay)
 {
    rt_model_t *m = vpi_get_model(vpi_context());
 
-   vpi_write_signal_now(d, s, off, values, flags, delay);
-
-   // The edges of a SystemVerilog object are those of each put
-   // (model_vpi_put_done)
-   if (d->is_net || !(vlog_flags(d->where) & VLOG_F_VHDL))
+   const int mode = flags & 0xff;
+   const bool sv = d->is_net || !(vlog_flags(d->where) & VLOG_F_VHDL);
+   if (!sv)
+      vpi_write_signal_now(d, s, off, values, flags, delay);
+   else if (mode == vpiInertialDelay || mode == vpiTransportDelay
+            || mode == vpiPureTransportDelay) {
+      const int count = d->storage == STORE_REAL ? 1 : d->size;
+      const size_t elemsz = d->storage == STORE_REAL ? sizeof(double) : 1;
+      vpi_put_later(m, s, off, count, elemsz, values, mode, delay);
+   }
+   else {
+      // The edges of a SystemVerilog object are those of each put
+      // (model_vpi_put_done)
+      vpi_write_signal_now(d, s, off, values, flags, delay);
       model_vpi_put_done(m);
+   }
 }
 
 static void vpi_write_signal_now(c_abstractDecl *d, rt_signal_t *s,
@@ -8630,6 +8721,11 @@ void vpi_context_free(vpi_context_t *c)
    if (npages > 1)
       debugf("VPI allocated %zu bytes in %zu pages", alloc, npages);
 #endif
+
+   for (vpi_put_event_t *it = c->puts, *next; it != NULL; it = next) {
+      next = it->next;
+      free(it);
+   }
 
    pool_free(c->pool);
    tb_free(c->valuestr);
