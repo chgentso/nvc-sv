@@ -129,6 +129,22 @@ module svsim_udp_seq1;
   seq_dff_c u_s2 (s2, s_clr, s1,   s_ck);
   seq_dff_c u_s3 (s3, s_clr, s2,   s_ck);
 
+  // 6. Active-region update before #0/NBA (contrast with regular NBA FF)
+  reg a_clr = 0, a_d = 0, a_ck = 0;
+  wire a_q, a_qn, a_lq;
+  reg a_nba = 0;
+  seq_dff_c u_adff (a_q, a_clr, a_d, a_ck);
+  seq_inv   u_ainv (a_qn, a_q);
+  seq_latch u_alat (a_lq, 1'b1, a_qn);
+  always @(posedge a_ck or negedge a_clr) begin
+    if (!a_clr) a_nba <= 1'b0;
+    else        a_nba <= a_d;
+  end
+  always @(posedge a_ck) begin
+    #0;
+    $display("act_#0: d=%b udp=%b lat=%b nba=%b", a_d, a_q, a_lq, a_nba);
+  end
+
   integer i;
 
   initial begin
@@ -191,6 +207,16 @@ module svsim_udp_seq1;
       #1 s_ck = 1;
       #1 $display("sr[%0d]: %b%b%b%b", i, s0, s1, s2, s3);
       #1 s_ck = 0;
+    end
+
+    // Test Active-region update vs NBA: at #0 after posedge a_ck,
+    // a_q and a_lq must already reflect a_d while a_nba still holds old value
+    a_clr = 1;
+    for (i = 0; i < 4; i = i + 1) begin
+      a_d = (i == 0 || i == 2) ? 1'b1 : 1'b0;
+      #1 a_ck = 1;
+      #1 $display("act_post[%0d]: udp=%b lat=%b nba=%b", i, a_q, a_lq, a_nba);
+      #1 a_ck = 0;
     end
 
     $finish;

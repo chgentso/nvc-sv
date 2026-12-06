@@ -5142,6 +5142,50 @@ svsim_eval_sequdp(rt_svsim_mgr_t *mgr, uint32_t k, svsim_ffstate_t *fs)
    }
 }
 
+static __attribute__((noinline)) void svsim_commit_sequdps(rt_svsim_mgr_t *mgr)
+{
+   uint64_t *arena_a = mgr->arena;
+   uint64_t *arena_b = mgr->arena + mgr->arena_words;
+   uint64_t *next_a = mgr->arena + mgr->next_words;
+   uint64_t *next_b = mgr->arena + mgr->next_words + mgr->ff_words;
+   const bool fast_ok = mgr->nforced == 0 && mgr->cen == NULL
+      && !unlikely(svsim_tracing());
+   for (unsigned i = 0; i < mgr->sequdp_chg.count; i++) {
+      const uint32_t si = mgr->sequdp_chg.items[i];
+      const svsim_sequdp_rt_t *su = &(mgr->sequdps[si]);
+      mgr->ff[su->k].in_commit = 0;
+      const uint32_t og = su->out_g;
+      if (unlikely(mgr->hot[og].flags & SVSIM_NET_FORCED))
+         continue;
+      const uint32_t noff = su->out_next;
+      const uint32_t ooff = su->out_off;
+      const uint64_t na = next_a[noff] & 1u;
+      const uint64_t nb = su->out_2s ? 0 : (next_b[noff] & 1u);
+      bool chg;
+      if (su->out_2s) {
+         chg = arena_a[ooff] != na;
+         if (chg)
+            arena_a[ooff] = na;
+      }
+      else {
+         chg = (arena_a[ooff] != na) | (arena_b[ooff] != nb);
+         if (chg) {
+            arena_a[ooff] = na;
+            arena_b[ooff] = nb;
+         }
+      }
+      if (chg) {
+         if (mgr->val1 != NULL)
+            mgr->val1[ooff] = (uint8_t)((nb << 1) | na);
+         if (likely(fast_ok))
+            svsim_mark_fast(mgr, og);
+         else
+            svsim_mark_ex(mgr, og, false, false);
+      }
+   }
+   mgr->sequdp_chg.count = 0;
+}
+
 static bool svsim_sample_ffs(rt_svsim_mgr_t *mgr)
 {
    u32_list_t *trig = mgr->trig_cur;
@@ -5489,6 +5533,14 @@ bool svsim_eval_slot(rt_model_t *m, rt_svsim_mgr_t *mgr, svsim_slot_t slot,
          if (unlikely(mgr->defer_in.count > 0))
             svsim_flush_defer_in(mgr);
 
+         // Delay-free sequential UDPs update in the Active region (IEEE
+         // 1800-2017 4.4 / 29.5), after all simultaneously triggered FFs and
+         // sequential UDPs have sampled pre-update values, so combinational
+         // cones, level-sensitive latches, and Active/#0 observers see the
+         // new state before NBA.
+         if (unlikely(mgr->sequdp_chg.count > 0))
+            svsim_commit_sequdps(mgr);
+
          if (!svsim_settle_l0_any(mgr, finishing))
             return false;
 
@@ -5584,52 +5636,7 @@ bool rt_svsim_has_dirty(rt_svsim_mgr_t *mgr)
 bool rt_svsim_has_commits(rt_svsim_mgr_t *mgr)
 {
    return mgr != NULL && (mgr->commits.count > 0 || mgr->ff_chg.count > 0
-                          || mgr->sequdp_chg.count > 0
                           || mgr->dnba_due.count > 0);
-}
-
-static __attribute__((noinline)) void svsim_commit_sequdps(rt_svsim_mgr_t *mgr)
-{
-   uint64_t *arena_a = mgr->arena;
-   uint64_t *arena_b = mgr->arena + mgr->arena_words;
-   uint64_t *next_a = mgr->arena + mgr->next_words;
-   uint64_t *next_b = mgr->arena + mgr->next_words + mgr->ff_words;
-   const bool fast_ok = mgr->nforced == 0 && mgr->cen == NULL
-      && !unlikely(svsim_tracing());
-   for (unsigned i = 0; i < mgr->sequdp_chg.count; i++) {
-      const uint32_t si = mgr->sequdp_chg.items[i];
-      const svsim_sequdp_rt_t *su = &(mgr->sequdps[si]);
-      mgr->ff[su->k].in_commit = 0;
-      const uint32_t og = su->out_g;
-      if (unlikely(mgr->hot[og].flags & SVSIM_NET_FORCED))
-         continue;
-      const uint32_t noff = su->out_next;
-      const uint32_t ooff = su->out_off;
-      const uint64_t na = next_a[noff] & 1u;
-      const uint64_t nb = su->out_2s ? 0 : (next_b[noff] & 1u);
-      bool chg;
-      if (su->out_2s) {
-         chg = arena_a[ooff] != na;
-         if (chg)
-            arena_a[ooff] = na;
-      }
-      else {
-         chg = (arena_a[ooff] != na) | (arena_b[ooff] != nb);
-         if (chg) {
-            arena_a[ooff] = na;
-            arena_b[ooff] = nb;
-         }
-      }
-      if (chg) {
-         if (mgr->val1 != NULL)
-            mgr->val1[ooff] = (uint8_t)((nb << 1) | na);
-         if (likely(fast_ok))
-            svsim_mark_fast(mgr, og);
-         else
-            svsim_mark_ex(mgr, og, false, false);
-      }
-   }
-   mgr->sequdp_chg.count = 0;
 }
 
 static inline __attribute__((always_inline))
@@ -5695,8 +5702,7 @@ bool svsim_commit_body(rt_svsim_mgr_t *mgr, bool finishing)
       mgr->ff_chg.count = 0;
    }
 
-   if (unlikely(mgr->sequdp_chg.count > 0))
-      svsim_commit_sequdps(mgr);
+   assert(mgr->sequdp_chg.count == 0);
 
    for (unsigned i = 0; i < mgr->commits.count; i++) {
       const uint32_t id = mgr->commits.items[i];
