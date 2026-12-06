@@ -26804,22 +26804,22 @@ static vlog_node_t p_system_timing_check(void)
    }
 }
 
-static vlog_node_t p_pulse_control_specparam(void)
+static void p_pulse_control_specparam(void)
 {
    // PATHPULSE$ = (reject_limit_value [, error_limit_value])
    //   | PATHPULSE$specify_input_terminal_descriptor
    //       $specify_output_terminal_descriptor =
    //       (reject_limit_value [, error_limit_value])
+   //
+   // Pulse limits are parsed and ignored as path delays are not simulated
 
    BEGIN("pulse control specparam");
-
-   vlog_node_t v = vlog_new(V_SPECPARAM);
 
    consume(tPATHPULSE);
    consume(tEQ);
 
    if (optional(tLPAREN)) {
-      vlog_set_value(v, p_constant_mintypmax_expression());
+      (void)p_constant_mintypmax_expression();
 
       if (optional(tCOMMA))
          (void)p_constant_mintypmax_expression();
@@ -26828,59 +26828,33 @@ static vlog_node_t p_pulse_control_specparam(void)
    }
    else {
       // Accepted by other simulators and present in Xilinx models
-      vlog_set_value(v, p_constant_mintypmax_expression());
+      (void)p_constant_mintypmax_expression();
    }
-
-   vlog_set_loc(v, CURRENT_LOC);
-   return v;
-}
-
-static vlog_node_t p_specparam_assignment(void)
-{
-   // specparam_identifier = constant_mintypmax_expression
-   //   | pulse_control_specparam
-
-   BEGIN("specparam assignment");
-
-   if (peek() == tPATHPULSE)
-      return p_pulse_control_specparam();
-   else {
-      vlog_node_t v = vlog_new(V_SPECPARAM);
-      vlog_set_ident(v, p_identifier());
-
-      consume(tEQ);
-
-      vlog_set_value(v, p_constant_mintypmax_expression());
-
-      vlog_set_loc(v, CURRENT_LOC);
-      vlog_symtab_put(symtab, v);
-      return v;
-   }
-}
-
-static void p_list_of_specparam_assignments(vlog_node_t parent)
-{
-   // specparam_assignment { , specparam_assignment }
-
-   BEGIN("list of specparam assignments");
-
-   do {
-      vlog_add_decl(parent, p_specparam_assignment());
-   } while (optional(tCOMMA));
 }
 
 static void p_specparam_declaration(vlog_node_t parent)
 {
    // specparam [ packed_dimension ] list_of_specparam_assignments ;
+   //
+   // As outside a specify block, a specparam is a constant like a local
+   // parameter so timing check limits can refer to it
 
    BEGIN("specparam declaration");
 
    consume(tSPECPARAM);
 
-   if (peek() == tLSQUARE)
-      (void)p_packed_dimension();
+   vlog_node_t dt = p_data_type_or_implicit();
 
-   p_list_of_specparam_assignments(parent);
+   do {
+      if (peek() == tPATHPULSE)
+         p_pulse_control_specparam();
+      else {
+         vlog_node_t v = p_param_assignment(dt, V_LOCALPARAM);
+         vlog_set_flags(v, vlog_flags(v) | VLOG_F_SPECPARAM);
+         vlog_symtab_put(symtab, v);
+         vlog_add_decl(parent, v);
+      }
+   } while (optional(tCOMMA));
 
    consume(tSEMI);
 }
