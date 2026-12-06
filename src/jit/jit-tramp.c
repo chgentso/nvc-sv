@@ -47,7 +47,7 @@ bool jit_trampoline(jit_thread_local_t *thread, jit_func_t *f,
 
    bool ok = true;
    __try {
-      jit_entry_fn_t entry = load_acquire(&f->entry);
+      jit_entry_fn_t entry = jit_call_entry(f);
       (*entry)(f, NULL, args, tlab);
    }
    __except (jit_seh_filter(GetExceptionCode())) {
@@ -118,7 +118,7 @@ bool jit_trampoline(jit_thread_local_t *thread, jit_func_t *f,
    if (likely(rc == 0)) {
       relaxed_store(&thread->jmp_buf, jmp_buf);
 
-      jit_entry_fn_t entry = load_acquire(&f->entry);
+      jit_entry_fn_t entry = jit_call_entry(f);
       (*entry)(f, NULL, args, tlab);
 
       relaxed_store(&thread->jmp_buf, saved_jmp);

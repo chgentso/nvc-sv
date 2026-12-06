@@ -535,6 +535,7 @@ void jit_bind_foreign(jit_func_t *f, const uint8_t *spec, size_t length,
 
       assert(f->entry != jit_ghdl_entry);   // Should only be called once
       f->entry = jit_ghdl_entry;
+      f->c_entry = 1;
    }
    else if (strcmp(p, "VHPI") == 0) {
       const char *obj_lib = strtok(NULL, " ");
@@ -554,6 +555,7 @@ void jit_bind_foreign(jit_func_t *f, const uint8_t *spec, size_t length,
 
       assert(f->entry != jit_vhpi_entry);   // Should only be called once
       f->entry = jit_vhpi_entry;
+      f->c_entry = 1;
    }
    else if (strcmp(p, "INTERNAL") == 0) {
       p = strtok(NULL, " ");
@@ -567,6 +569,7 @@ void jit_bind_foreign(jit_func_t *f, const uint8_t *spec, size_t length,
 
       assert(f->entry != jit_internal_entry);   // Should only be called once
       f->entry = jit_internal_entry;
+      f->c_entry = 1;
    }
    else {
       diag_t *d = diag_new(DIAG_FATAL, NULL);

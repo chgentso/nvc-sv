@@ -692,7 +692,7 @@ static void interp_call(jit_interp_t *state, jit_ir_t *ir)
    }
    else {
       jit_func_t *f = jit_get_func(state->func->jit, ir->arg1.handle);
-      jit_entry_fn_t entry = load_acquire(&f->entry);
+      jit_entry_fn_t entry = jit_call_entry(f);
       (*entry)(f, state->anchor, state->args, state->tlab);
    }
 }
@@ -924,7 +924,7 @@ static void interp_trim(jit_interp_t *state, jit_ir_t *ir)
 
 static void interp_reexec(jit_interp_t *state, jit_ir_t *ir)
 {
-   jit_entry_fn_t entry = load_acquire(&state->func->entry);
+   jit_entry_fn_t entry = jit_call_entry(state->func);
    (*entry)(state->func, state->anchor->caller, state->args, state->tlab);
 }
 
@@ -1158,7 +1158,7 @@ void jit_interp(jit_func_t *f, jit_anchor_t *caller, jit_scalar_t *args,
                 tlab_t *tlab)
 {
    jit_entry_fn_t entry = load_acquire(&f->entry);
-   if (unlikely(entry != jit_interp)) {
+   if (unlikely(entry != jit_interp) && !jit_force_interp(f, entry)) {
       // Raced with a code generation thread installing a compiled
       // version of this function
       return (*entry)(f, caller, args, tlab);
@@ -1184,7 +1184,8 @@ void jit_interp(jit_func_t *f, jit_anchor_t *caller, jit_scalar_t *args,
 
          // Code for a function that was hot in an earlier run or reached
          // threshold 1 can be installed straight from the cache
-         if ((entry = load_acquire(&f->entry)) != jit_interp)
+         if ((entry = load_acquire(&f->entry)) != jit_interp
+             && !jit_force_interp(f, entry))
             return (*entry)(f, caller, args, tlab);
       }
 

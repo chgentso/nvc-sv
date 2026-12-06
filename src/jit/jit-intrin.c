@@ -7396,7 +7396,7 @@ static void protected_dispatch_call(jit_func_t *func, jit_anchor_t *anchor,
            (JIT_MAX_ARGS - first - nprefix) * sizeof(*args));
 
    jit_func_t *f = jit_get_func(func->jit, handle);
-   jit_entry_fn_t entry = load_acquire(&f->entry);
+   jit_entry_fn_t entry = jit_call_entry(f);
    (*entry)(f, anchor, args, tlab);
 }
 

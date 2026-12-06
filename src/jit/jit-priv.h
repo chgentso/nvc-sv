@@ -371,6 +371,7 @@ typedef struct _jit_func {
    object_t       *object;
    frame_layout_t *frame;    // Variables passed to the statement probe
    unsigned        signal_only : 1;
+   unsigned        c_entry : 1;   // Entry is an intrinsic or foreign call
    unsigned        deps_prepared : 1;
    unsigned        mt_unsafe : 1;
    unsigned        hint_pending : 1;
@@ -448,6 +449,8 @@ bool jit_func_claim_for_cache(jit_func_t *f);
 void jit_func_finish_cache(jit_func_t *f, bool ok);
 jit_thread_local_t *jit_thread_local(void);
 void jit_fill_irbuf(jit_func_t *f);
+jit_entry_fn_t jit_call_entry(jit_func_t *f);
+bool jit_force_interp(jit_func_t *f, jit_entry_fn_t entry);
 jit_entry_fn_t jit_bind_intrinsic(ident_t name);
 jit_thread_local_t *jit_attach_thread(jit_anchor_t *anchor);
 

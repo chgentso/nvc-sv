@@ -3439,6 +3439,41 @@ START_TEST(test_loop_tier_up)
 END_TEST
 
 #ifndef __MINGW32__
+#ifdef ENABLE_LLVM
+START_TEST(test_silent_native_recurse)
+{
+   // A function that is already native when speculative constant folding
+   // starts must still not overflow the stack on unbounded recursion
+   opt_set_int(OPT_JIT_CACHE, 0);
+   opt_set_int(OPT_JIT_THRESHOLD, 1);
+   opt_set_int(OPT_JIT_ASYNC, 0);
+
+   input_from_file(TESTDIR "/jit/recurse1.vhd");
+
+   parse_check_and_simplify(T_PACKAGE, T_PACK_BODY);
+
+   jit_t *j = jit_new(get_registry(), get_mir());
+   jit_register_llvm_plugin(j);
+
+   jit_handle_t depth = compile_for_test(j, "WORK.RECURSE1.DEPTH(I)I");
+
+   jit_scalar_t result;
+   fail_unless(jit_try_call(j, depth, &result, NULL, -3));
+   ck_assert_int_eq(result.integer, 3);
+   fail_unless(jit_try_call(j, depth, &result, NULL, -5));
+   ck_assert_ptr_ne(jit_get_func(j, depth)->entry, jit_interp);
+
+   jit_set_silent(j, true);
+   fail_if(jit_try_call(j, depth, &result, NULL, 1));
+   fail_unless(jit_try_call(j, depth, &result, NULL, -4));
+   ck_assert_int_eq(result.integer, 4);
+   jit_set_silent(j, false);
+
+   jit_free(j);
+}
+END_TEST
+#endif
+
 START_TEST(test_fatal_exit_async_llvm)
 {
    input_from_file(TESTDIR "/jit/context1.vhd");
@@ -4166,6 +4201,9 @@ Suite *get_jit_tests(void)
    tcase_add_test(tc, test_cache_v5_mir_roundtrip);
 #ifndef __MINGW32__
    tcase_add_test(tc, test_fatal_exit_async_llvm);
+#ifdef ENABLE_LLVM
+   tcase_add_test(tc, test_silent_native_recurse);
+#endif
 #endif
 #endif
    suite_add_tcase(s, tc);

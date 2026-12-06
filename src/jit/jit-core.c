@@ -353,6 +353,7 @@ static jit_handle_t jit_lazy_compile_locked(jit_t *j, ident_t name)
    f->next_tier = j->tiers;
    f->hotness   = f->next_tier ? f->next_tier->threshold : 0;
    f->entry     = entry;
+   f->c_entry   = entry != jit_interp;
 
    // Checked at the first call: a function that was hot in an earlier run
    // is then looked up in the code cache instead of being interpreted until
@@ -1371,7 +1372,7 @@ void jit_call_closure_guarded(jit_t *j, ffi_closure_t *closure,
    thread->state = JIT_RUNNING;
    thread->jit = j;
 
-   jit_entry_fn_t entry = load_acquire(&f->entry);
+   jit_entry_fn_t entry = jit_call_entry(f);
    (*entry)(f, NULL, args, tlab);
 
    thread->anchor = saved_anchor;
@@ -1400,7 +1401,7 @@ void jit_fastcall_guarded(jit_t *j, jit_handle_t handle, jit_scalar_t *result,
    thread->state = JIT_RUNNING;
    thread->jit = j;
 
-   jit_entry_fn_t entry = load_acquire(&f->entry);
+   jit_entry_fn_t entry = jit_call_entry(f);
    (*entry)(f, NULL, args, tlab);
 
    thread->anchor = saved_anchor;
@@ -1416,7 +1417,7 @@ void jit_call_args_guarded(jit_t *j, jit_handle_t handle, jit_scalar_t *args,
                            tlab_t *tlab)
 {
    jit_func_t *f = jit_get_func(j, handle);
-   jit_entry_fn_t entry = load_acquire(&f->entry);
+   jit_entry_fn_t entry = jit_call_entry(f);
    (*entry)(f, NULL, args, tlab);
 }
 
@@ -1545,6 +1546,20 @@ bool jit_set_silent(jit_t *j, bool silent)
 bool jit_is_silent(jit_t *j)
 {
    return j->silent;
+}
+
+bool jit_force_interp(jit_func_t *f, jit_entry_fn_t entry)
+{
+   // Speculative constant folding relies on the depth guard in jit_interp
+   // to stop unbounded recursion, which generated code does not have, so
+   // run everything through the interpreter while folding silently
+   return entry != jit_interp && jit_is_silent(f->jit) && !f->c_entry;
+}
+
+jit_entry_fn_t jit_call_entry(jit_func_t *f)
+{
+   jit_entry_fn_t entry = load_acquire(&f->entry);
+   return unlikely(jit_force_interp(f, entry)) ? jit_interp : entry;
 }
 
 void jit_msg(const loc_t *where, diag_level_t level, const char *fmt, ...)
