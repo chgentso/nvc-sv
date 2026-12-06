@@ -43356,8 +43356,10 @@ static bool vlog_path_terms_equal(vlog_node_t a, vlog_node_t b, bool outputs)
       return false;
 
    for (int i = 0; i < na; i++) {
-      vlog_node_t ta = vlog_path_root(outputs ? vlog_decl(a, i) : vlog_param(a, i));
-      vlog_node_t tb = vlog_path_root(outputs ? vlog_decl(b, i) : vlog_param(b, i));
+      vlog_node_t ta = vlog_path_root(outputs ? vlog_decl(a, i)
+                                      : vlog_param(a, i));
+      vlog_node_t tb = vlog_path_root(outputs ? vlog_decl(b, i)
+                                      : vlog_param(b, i));
       if (vlog_ident(ta) != vlog_ident(tb))
          return false;
    }
@@ -43615,7 +43617,8 @@ static void vlog_lower_port_paths(vlog_gen_t *g, vlog_node_t map)
    mir_set_cursor(g->mu, start_bb, MIR_APPEND);
 
    // Get current time
-   ident_t now_func = ident_new("STD.STANDARD.NOW()25STD.STANDARD.DELAY_LENGTH");
+   ident_t now_func =
+      ident_new("STD.STANDARD.NOW()25STD.STANDARD.DELAY_LENGTH");
    mir_value_t pkg = mir_build_link_package(g->mu, well_known(W_STD_STANDARD));
    mir_value_t pargs[1] = { pkg };
    mir_value_t now = mir_build_fcall(g->mu, now_func, t_time, MIR_NULL_STAMP,
@@ -43772,7 +43775,8 @@ static void vlog_lower_port_paths(vlog_gen_t *g, vlog_node_t map)
             vlog_node_t term = vlog_param(paths.items[in->path].path, in->term);
 
             if (in->stamp >= 0) {
-               mir_value_t st = mir_build_load(g->mu, stamps.items[in->stamp].var);
+               mir_value_t st = mir_build_load(
+                  g->mu, stamps.items[in->stamp].var);
                mir_value_t unset = mir_build_cmp(g->mu, MIR_CMP_LT, st,
                                                  zero_time);
                mir_value_t diff = mir_build_sub(g->mu, t_time, now, st);
