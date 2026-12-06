@@ -2371,6 +2371,9 @@ void rt_island_mgr_free(rt_island_mgr_t *mgr)
       for (uint32_t f = 0; f < isl->n_forces; f++)
          free(isl->forces[f].mask);
       free(isl->forces);
+      for (uint32_t h = 0; h < isl->n_holds; h++)
+         free(isl->holds[h].mask);
+      free(isl->holds);
       for (uint32_t s = 0; s < isl->nsigs; s++) {
          free(isl->sigs[s].direct_targets);
          free(isl->sigs[s].direct_aliases);
@@ -4975,16 +4978,292 @@ static void island_restore_saved_force(uint8_t *base, const rt_island_sig_t *s,
    }
 }
 
+////////////////////////////////////////////////////////////////////////////////
+// Values put from VPI on nets that islands compute
+
+// A value put from VPI on bits of a net (vpi_put_now) stays until one of
+// its drivers changes value (IEEE 1800-2017 38.34), as the kernel keeps it
+// (put_driver_held).  An island with such bits evaluates its combinational
+// logic once with them set back to the value it last gave them
+// (island_hold_eval): a bit with that value after it takes the value put
+// again, one with another loses the hold.  The held bits are then applied
+// like the forced ones, so that the logic that reads them sees the value
+// put (island_apply_holds).  A forced bit of a net that continuous
+// assignments write notes the value the island gives it in the same
+// evaluation, which it takes when released (island_hold_release), as in
+// the kernel (release_signal_now).
+
+static inline bool island_hold_net(const rt_island_sig_t *s)
+{
+   // A SystemVerilog net that continuous assignments of the island write
+   return (s->flags & RT_ISIG_COMB_WRITTEN)
+      && !(s->flags & (RT_ISIG_STD_LOGIC9 | RT_ISIG_VHDL | RT_ISIG_PROC_COMB))
+      && s->nelems == 1 && s->sig != NULL;
+}
+
+static inline bool island_hold_eligible(const rt_island_sig_t *s)
+{
+   return island_hold_net(s) && (s->sig->shared.flags & SIG_F_VPI_HELD);
+}
+
+static inline void island_hold_bit(const rt_island_sig_t *s, uint32_t k,
+                                   uint32_t *w, uint64_t *m)
+{
+   // Bit k of the signal from its left
+   const uint32_t lsb = s->width - 1u - k;
+   *w = lsb / 64u;
+   *m = UINT64_C(1) << (lsb & 63u);
+}
+
+static rt_island_hold_t *island_hold_find(rt_island_t *isl, uint32_t sig_idx)
+{
+   for (uint32_t i = 0; i < isl->n_holds; i++) {
+      if (isl->holds[i].sig_idx == sig_idx)
+         return &(isl->holds[i]);
+   }
+   return NULL;
+}
+
+static void island_sync_has_forces(rt_island_t *isl)
+{
+   const bool any = isl->n_forces > 0 || isl->n_holds > 0;
+   if (any == isl->has_forces)
+      return;
+   else if (any) {
+      for (uint32_t i = 0; i < isl->nsigs; i++)
+         isl->sigs[i].flags &= ~RT_ISIG_LAST_OUT_VALID;
+      isl->mgr->n_forced_islands++;
+   }
+   else {
+      assert(isl->mgr->n_forced_islands > 0);
+      isl->mgr->n_forced_islands--;
+   }
+   isl->has_forces = any;
+   island_sync_force_hdr(isl);
+}
+
+static void island_hold_prune(rt_island_t *isl)
+{
+   for (uint32_t i = 0; i < isl->n_holds; ) {
+      rt_island_hold_t *h = &(isl->holds[i]);
+      const uint32_t nw = isl->sigs[h->sig_idx].nwords;
+      bool any = false;
+      for (uint32_t w = 0; w < nw && !any; w++)
+         any = (h->mask[w] | h->fmask[w]) != 0;
+      if (any) {
+         i++;
+         continue;
+      }
+      free(h->mask);
+      isl->holds[i] = isl->holds[--isl->n_holds];
+   }
+   if (isl->n_holds == 0) {
+      free(isl->holds);
+      isl->holds = NULL;
+   }
+   island_sync_has_forces(isl);
+}
+
+static void island_apply_holds(rt_island_t *isl)
+{
+   for (uint32_t i = 0; i < isl->n_holds; i++) {
+      const rt_island_hold_t *h = &(isl->holds[i]);
+      const rt_island_sig_t *s = &(isl->sigs[h->sig_idx]);
+      uint64_t *ap = (uint64_t *)(isl->state + s->a_off);
+      uint64_t *bp = (s->flags & RT_ISIG_TWO_STATE)
+         ? NULL : (uint64_t *)(isl->state + s->b_off);
+      for (uint32_t w = 0; w < s->nwords; w++) {
+         const uint64_t m = h->mask[w];
+         ap[w] = (ap[w] & ~m) | (h->val_a[w] & m);
+         if (bp != NULL)
+            bp[w] = (bp[w] & ~m) | (h->val_b[w] & m);
+      }
+   }
+}
+
+static void island_apply_forces_probe(rt_island_t *isl, rt_island_force_t *f)
+{
+   // A force but on the bits whose unforced value island_hold_eval finds
+   const rt_island_sig_t *s = &(isl->sigs[f->sig_idx]);
+   const rt_island_hold_t *h = island_hold_find(isl, f->sig_idx);
+   if (h == NULL || (s->flags & RT_ISIG_STD_LOGIC9)) {
+      island_apply_force_entry(isl->state, s, f, false);
+      return;
+   }
+   uint64_t *ap = (uint64_t *)(isl->state + s->a_off);
+   uint64_t *bp = (s->flags & RT_ISIG_TWO_STATE)
+      ? NULL : (uint64_t *)(isl->state + s->b_off);
+   for (uint32_t w = 0; w < s->nwords * s->nelems; w++) {
+      const uint64_t m = f->mask[w] & ~(w < s->nwords ? h->fmask[w] : 0);
+      ap[w] = (ap[w] & ~m) | (f->a[w] & m);
+      if (bp != NULL)
+         bp[w] = (bp[w] & ~m) | (f->b[w] & m);
+   }
+}
+
 static void island_apply_forces_comb(rt_island_t *isl)
 {
    island_snapshot_shadows(isl);
    for (uint32_t i = 0; i < isl->n_forces; i++) {
       rt_island_force_t *f = &(isl->forces[i]);
       const rt_island_sig_t *s = &(isl->sigs[f->sig_idx]);
-      island_apply_force_entry(isl->state, s, f, false);
+      if (unlikely(isl->hold_probe))
+         island_apply_forces_probe(isl, f);
+      else
+         island_apply_force_entry(isl->state, s, f, false);
    }
+   if (unlikely(isl->n_holds > 0) && !isl->hold_probe)
+      island_apply_holds(isl);
    if (unlikely(isl->has_ccone_dis))
       island_ccone_check_dis_sigs(isl);
+}
+
+// The value of the signal of island signal s before a put (island_hold_take)
+typedef struct {
+   uint64_t a[4];
+   uint64_t b[4];
+   uint64_t *heap;
+} island_hold_save_t;
+
+static bool island_hold_save(rt_island_t *isl, const rt_island_sig_t *s,
+                             island_hold_save_t *sv, bool is_force)
+{
+   if (!(is_force ? island_hold_net(s) : island_hold_eligible(s)))
+      return false;
+   uint64_t *a = sv->a, *b = sv->b;
+   sv->heap = NULL;
+   if (s->nwords > ARRAY_LEN(sv->a)) {
+      sv->heap = xcalloc_array(2 * s->nwords, sizeof(uint64_t));
+      a = sv->heap;
+      b = sv->heap + s->nwords;
+   }
+   memcpy(a, isl->state + s->a_off, s->nwords * sizeof(uint64_t));
+   if (s->flags & RT_ISIG_TWO_STATE)
+      memset(b, 0, s->nwords * sizeof(uint64_t));
+   else
+      memcpy(b, isl->state + s->b_off, s->nwords * sizeof(uint64_t));
+   return true;
+}
+
+static rt_island_hold_t *island_hold_new(rt_island_t *isl,
+                                         const rt_island_sig_t *s)
+{
+   const uint32_t nw = s->nwords;
+   isl->holds = xrealloc_array(isl->holds, isl->n_holds + 1,
+                               sizeof(rt_island_hold_t));
+   rt_island_hold_t *h = &(isl->holds[isl->n_holds++]);
+   h->sig_idx = s->sig_idx;
+   h->mask = xcalloc_array(6 * nw, sizeof(uint64_t));
+   h->fmask = h->mask + nw;
+   h->val_a = h->fmask + nw;
+   h->val_b = h->val_a + nw;
+   h->drv_a = h->val_b + nw;
+   h->drv_b = h->drv_a + nw;
+   island_sync_has_forces(isl);
+   return h;
+}
+
+static void island_hold_take(rt_island_t *isl, const rt_island_sig_t *s,
+                             uint32_t local_off, uint32_t local_cnt,
+                             island_hold_save_t *sv)
+{
+   // Bits [local_off, local_off + local_cnt) of island signal s took a
+   // value put from VPI: they keep it until the island gives them another
+   // value, except those that are forced
+   const uint32_t nw = s->nwords;
+   const uint64_t *sa = sv->heap != NULL ? sv->heap : sv->a;
+   const uint64_t *sb = sv->heap != NULL ? sv->heap + nw : sv->b;
+   const uint64_t *ap = (const uint64_t *)(isl->state + s->a_off);
+   const uint64_t *bp = (s->flags & RT_ISIG_TWO_STATE)
+      ? NULL : (const uint64_t *)(isl->state + s->b_off);
+   const rt_island_force_t *f =
+      isl->has_forces ? island_find_force(isl, s->sig_idx) : NULL;
+
+   rt_island_hold_t *h = island_hold_find(isl, s->sig_idx);
+   for (uint32_t k = local_off; k < local_off + local_cnt; k++) {
+      uint32_t w;
+      uint64_t m;
+      island_hold_bit(s, k, &w, &m);
+      const uint64_t a = ap[w], b = bp != NULL ? bp[w] : 0;
+      const bool held = h != NULL && (h->mask[w] & m);
+      if ((f != NULL && (f->mask[w] & m)) || (h != NULL && (h->fmask[w] & m)))
+         continue;
+      else if (!held && !((a ^ sa[w]) & m) && !((b ^ sb[w]) & m))
+         continue;   // The value it has: nothing to keep
+      if (h == NULL)
+         h = island_hold_new(isl, s);
+      if (!held) {
+         h->mask[w] |= m;
+         h->drv_a[w] = (h->drv_a[w] & ~m) | (sa[w] & m);
+         h->drv_b[w] = (h->drv_b[w] & ~m) | (sb[w] & m);
+      }
+      h->val_a[w] = (h->val_a[w] & ~m) | (a & m);
+      h->val_b[w] = (h->val_b[w] & ~m) | (b & m);
+   }
+   free(sv->heap);
+}
+
+static void island_hold_force(rt_island_t *isl, const rt_island_sig_t *s,
+                              uint32_t local_off, uint32_t local_cnt,
+                              island_hold_save_t *sv)
+{
+   // Bits of island signal s, a net continuous assignments write, are
+   // forced: they keep the value the island gives them, which they take
+   // when released, as in the kernel (release_signal_now).  A value put
+   // before is not kept.
+   const uint32_t nw = s->nwords;
+   const uint64_t *sa = sv->heap != NULL ? sv->heap : sv->a;
+   const uint64_t *sb = sv->heap != NULL ? sv->heap + nw : sv->b;
+   rt_island_hold_t *h = island_hold_find(isl, s->sig_idx);
+   if (h == NULL)
+      h = island_hold_new(isl, s);
+   for (uint32_t k = local_off; k < local_off + local_cnt; k++) {
+      uint32_t w;
+      uint64_t m;
+      island_hold_bit(s, k, &w, &m);
+      if (!((h->mask[w] | h->fmask[w]) & m)) {
+         h->drv_a[w] = (h->drv_a[w] & ~m) | (sa[w] & m);
+         h->drv_b[w] = (h->drv_b[w] & ~m) | (sb[w] & m);
+      }
+      h->mask[w] &= ~m;
+      h->fmask[w] |= m;
+   }
+   free(sv->heap);
+}
+
+static inline void island_copy_sig_buf(uint8_t *dst_base,
+                                       const uint8_t *src_base,
+                                       const rt_island_sig_t *s);
+
+static bool island_hold_release(rt_island_t *isl, const rt_island_sig_t *s,
+                                uint32_t local_off, uint32_t local_cnt)
+{
+   // Bits of island signal s are released: those it tracks while forced
+   // take the value the island gives them now (island_hold_force)
+   rt_island_hold_t *h =
+      isl->n_holds > 0 ? island_hold_find(isl, s->sig_idx) : NULL;
+   if (h == NULL)
+      return false;
+   uint64_t *ap = (uint64_t *)(isl->state + s->a_off);
+   uint64_t *bp = (s->flags & RT_ISIG_TWO_STATE)
+      ? NULL : (uint64_t *)(isl->state + s->b_off);
+   bool any = false;
+   for (uint32_t k = local_off; k < local_off + local_cnt; k++) {
+      uint32_t w;
+      uint64_t m;
+      island_hold_bit(s, k, &w, &m);
+      if (!(h->fmask[w] & m))
+         continue;
+      h->fmask[w] &= ~m;
+      ap[w] = (ap[w] & ~m) | (h->drv_a[w] & m);
+      if (bp != NULL)
+         bp[w] = (bp[w] & ~m) | (h->drv_b[w] & m);
+      any = true;
+   }
+   if (any && isl->next_state != NULL && !(s->flags & RT_ISIG_SPARSE_RAM))
+      island_copy_sig_buf(isl->next_state, isl->state, s);
+   island_hold_prune(isl);
+   return any;
 }
 
 void rt_island_apply_forces(void *handle)
@@ -10716,6 +10995,11 @@ void rt_island_reset_all(rt_island_mgr_t *mgr)
       for (uint32_t f = 0; f < isl->n_forces; f++)
          free(isl->forces[f].mask);
       isl->n_forces = 0;
+      for (uint32_t h = 0; h < isl->n_holds; h++)
+         free(isl->holds[h].mask);
+      free(isl->holds);
+      isl->holds = NULL;
+      isl->n_holds = 0;
       isl->has_forces = false;
 
       island_init_state_defaults(isl);
@@ -11634,9 +11918,79 @@ static bool island_spec_sample_domain(jit_t *jit, rt_island_domain_t *dom,
 }
 
 static bool island_call_comb_slow(jit_t *jit, rt_model_t *m, rt_island_t *isl,
+                                  tlab_t *tlab);
+
+__attribute__((noinline))
+static bool island_hold_eval(jit_t *jit, rt_model_t *m, rt_island_t *isl,
+                             tlab_t *tlab)
+{
+   // The held bits have the value the island last gave them while it
+   // evaluates (island_hold_*)
+   for (uint32_t i = 0; i < isl->n_holds; i++) {
+      const rt_island_hold_t *h = &(isl->holds[i]);
+      const rt_island_sig_t *s = &(isl->sigs[h->sig_idx]);
+      uint64_t *ap = (uint64_t *)(isl->state + s->a_off);
+      uint64_t *bp = (s->flags & RT_ISIG_TWO_STATE)
+         ? NULL : (uint64_t *)(isl->state + s->b_off);
+      for (uint32_t w = 0; w < s->nwords; w++) {
+         const uint64_t m = h->mask[w] | h->fmask[w];
+         ap[w] = (ap[w] & ~m) | (h->drv_a[w] & m);
+         if (bp != NULL)
+            bp[w] = (bp[w] & ~m) | (h->drv_b[w] & m);
+      }
+   }
+
+   isl->hold_busy = isl->hold_probe = true;
+   const bool ok = island_call_comb_slow(jit, m, isl, tlab);
+   isl->hold_probe = false;
+   if (!ok) {
+      isl->hold_busy = false;
+      return false;
+   }
+
+   // A bit with the same value keeps the value put, one with another
+   // value loses the hold.  A forced bit notes the value for a release.
+   bool again = false;
+   for (uint32_t i = 0; i < isl->n_holds; i++) {
+      rt_island_hold_t *h = &(isl->holds[i]);
+      const rt_island_sig_t *s = &(isl->sigs[h->sig_idx]);
+      uint64_t *ap = (uint64_t *)(isl->state + s->a_off);
+      uint64_t *bp = (s->flags & RT_ISIG_TWO_STATE)
+         ? NULL : (uint64_t *)(isl->state + s->b_off);
+      bool kept = false;
+      for (uint32_t w = 0; w < s->nwords; w++) {
+         const uint64_t b = bp != NULL ? bp[w] : 0;
+         const uint64_t same =
+            ~((ap[w] ^ h->drv_a[w]) | (b ^ h->drv_b[w])) & h->mask[w];
+         h->mask[w] = same;
+         kept |= (same & ((h->val_a[w] ^ h->drv_a[w])
+                          | (h->val_b[w] ^ h->drv_b[w]))) != 0;
+         const uint64_t fm = h->fmask[w];
+         h->drv_a[w] = (h->drv_a[w] & ~fm) | (ap[w] & fm);
+         h->drv_b[w] = (h->drv_b[w] & ~fm) | (b & fm);
+         kept |= fm != 0;
+      }
+      if (kept && (s->flags & RT_ISIG_COMB_READ))
+         again = true;   // The logic that reads it must see the value put
+   }
+   island_apply_forces_comb(isl);
+   for (uint32_t i = 0; i < isl->n_holds; i++) {
+      const rt_island_sig_t *s = &(isl->sigs[isl->holds[i].sig_idx]);
+      if (isl->next_state != NULL && !(s->flags & RT_ISIG_SPARSE_RAM))
+         island_copy_sig_buf(isl->next_state, isl->state, s);
+   }
+   island_hold_prune(isl);
+
+   const bool ok2 = !again || island_call_comb_slow(jit, m, isl, tlab);
+   isl->hold_busy = false;
+   return ok2;
+}
+
+static bool island_call_comb_slow(jit_t *jit, rt_model_t *m, rt_island_t *isl,
                                   tlab_t *tlab)
 {
-   (void)m;
+   if (unlikely(isl->n_holds > 0) && !isl->hold_busy)
+      return island_hold_eval(jit, m, isl, tlab);
    if (unlikely(isl->spec != NULL && isl->spec->force_a)) {
       bool done;
       if (!island_spec_call_comb(jit, isl, tlab, &done))
@@ -16046,10 +16400,19 @@ bool rt_island_put_bytes(rt_model_t *m, rt_signal_t *sig,
       if (is_force && island_defer_vhdl_put(m, s))
          saved = island_save_sig_state(s->isl, s);
 
+      island_hold_save_t hsv;
+      const bool hold = island_hold_save(s->isl, s, &hsv, is_force);
+
       const size_t step = (s->flags & RT_ISIG_STD_LOGIC9) ? s->elem_size : 1u;
       island_write_bits_slice(s->isl, s, r_start - s_start, r_end - r_start,
                               bytes != NULL ? bytes + (size_t)(r_start - offset) * step : NULL,
                               NULL, NULL, false, 0, is_force);
+      if (hold && is_force)
+         island_hold_force(s->isl, s, r_start - s_start, r_end - r_start,
+                           &hsv);
+      else if (hold)
+         island_hold_take(s->isl, s, r_start - s_start, r_end - r_start,
+                          &hsv);
       island_flush_out_slice(m, s->isl, s, r_start - s_start, r_end - r_start);
 
       if (saved != NULL)
@@ -16144,6 +16507,9 @@ bool rt_island_put_packed(rt_model_t *m, rt_signal_t *sig,
       if (s->flags & RT_ISIG_PRUNED)
          island_unprune_sig(mgr, s);
 
+      island_hold_save_t hsv;
+      const bool hold = island_hold_save(s->isl, s, &hsv, is_force);
+
       // For exact alignment with r_start == msb_off:
       const uint32_t skip = r_start - msb_off;
       if (skip == 0) {
@@ -16167,6 +16533,12 @@ bool rt_island_put_packed(rt_model_t *m, rt_signal_t *sig,
                                  buf, NULL, NULL, false, 0, is_force);
          free(heap_b);
       }
+      if (hold && is_force)
+         island_hold_force(s->isl, s, r_start - s_start, r_end - r_start,
+                           &hsv);
+      else if (hold)
+         island_hold_take(s->isl, s, r_start - s_start, r_end - r_start,
+                          &hsv);
       island_sync_out_slice(m, s->isl, s, r_start - s_start, r_end - r_start);
 
       if (is_force || !(s->flags & RT_ISIG_COMB_WRITTEN)) {
@@ -16336,12 +16708,7 @@ bool rt_island_release_slice(rt_model_t *m, rt_signal_t *sig,
             if ((uint32_t)fidx + 1u < isl->n_forces)
                isl->forces[fidx] = isl->forces[isl->n_forces - 1u];
             isl->n_forces--;
-            if (isl->n_forces == 0 && isl->has_forces) {
-               isl->has_forces = false;
-               assert(isl->mgr->n_forced_islands > 0);
-               isl->mgr->n_forced_islands--;
-               island_sync_force_hdr(isl);
-            }
+            island_sync_has_forces(isl);
          }
       }
       else {
@@ -16382,17 +16749,28 @@ bool rt_island_release_slice(rt_model_t *m, rt_signal_t *sig,
             if ((uint32_t)fidx + 1u < isl->n_forces)
                isl->forces[fidx] = isl->forces[isl->n_forces - 1u];
             isl->n_forces--;
-            if (isl->n_forces == 0 && isl->has_forces) {
-               isl->has_forces = false;
-               assert(isl->mgr->n_forced_islands > 0);
-               isl->mgr->n_forced_islands--;
-               island_sync_force_hdr(isl);
-            }
+            island_sync_has_forces(isl);
          }
       }
 
       if (!released_any) {
          free(saved);
+         continue;
+      }
+
+      if (immediate && island_hold_release(isl, s, r_start - s_start,
+                                           r_end - r_start)) {
+         // A net continuous assignments write takes the value they give
+         // it now, as in the kernel (release_signal_now), with no
+         // evaluation: what reads it sees the value from the next one
+         free(saved);
+         island_flush_out_slice(m, isl, s, r_start - s_start,
+                                r_end - r_start);
+         if ((s->flags & RT_ISIG_COMB_READ)
+             && isl->eval_handle != JIT_HANDLE_INVALID) {
+            island_mark_dirty(isl);
+            rt_island_request_delta(m);
+         }
          continue;
       }
 

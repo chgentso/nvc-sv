@@ -5100,7 +5100,12 @@ static void vpi_write_signal(c_abstractDecl *d, rt_signal_t *s, uint32_t off,
 {
    rt_model_t *m = vpi_get_model(vpi_context());
 
+   // A value put on a net stays until one of its drivers changes value
+   // (IEEE 1800-2017 38.34, put_driver_held)
    const int mode = flags & 0xff;
+   if (d->is_net && mode != vpiForceFlag && mode != vpiReleaseFlag)
+      s->shared.flags |= SIG_F_VPI_HELD;
+
    const bool sv = d->is_net || !(vlog_flags(d->where) & VLOG_F_VHDL);
    if (!sv)
       vpi_write_signal_now(d, s, off, values, flags, delay);

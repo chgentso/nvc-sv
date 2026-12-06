@@ -37,6 +37,22 @@ run() {
 run force2 "21 force kc[0] 1; 21 force kc[0] 0" "wisl wf"
 grep -q '^21: pc\[0\]=0011 nc\[0\]=0100$' woff.force2
 
+# A value put on a net stays until the driver of a bit changes value: g
+# changes but not the value of the assignment to kc
+run hold1 "21 put kc 1011; 21 put g 01" "wisl wf"
+grep -q '^21: kc=1011 ' woff.hold1
+grep -q '^190: clk=0 kc=1000 ' woff.hold1
+
+# Sibling bits forced and released, which re-runs the assignment in an
+# engine, keep a value put
+run hold2 "41 put kc[0] 1; 41 force kc[2] 1; 46 release kc[2]; 47 put kr 1001; 47 force kr[0] 0; 51 release kr[0]" "wisl wf"
+grep -q '^41: kc=0101 pc\[0\]=0101 pc\[2\]=0101$' woff.hold2
+
+# The island evaluates again at the clock edge: kr keeps the value put
+run hold3 "7 put kr[3] 0" "wisl wf"
+grep -q '^7: kr=0110 nr\[3\]=0001$' woff.hold3
+! grep -q '^10: .* kr=' woff.hold3
+
 # Puts that mature at the same time are made in order, each a change; an
 # inertial delay removes the puts scheduled before on the object, a
 # transport delay those that mature after it
@@ -49,3 +65,14 @@ grep -q '^19: kd=11 pd\[0\]=0011$' woff.later2
 # A put that matures on a forced bit does not change it
 run later3 "187 transport kr 0101 198; 191 force kr[2] 0" "wisl wf"
 grep -q '^198: kr=0001 pr\[0\]=0100$' woff.later3
+
+# A released bit of a net takes the value of its assignment as it is: r
+# changed in the same callback, so the assignment changes kr later
+run release1 "127 force r 0100; 127 force kr 0010; 127 release kr[1]" "wisl wf"
+grep -q '^127: kr=0010 r=0100 pr\[1\]=0011 nr\[0\]=0011 nr\[1\]=0011$' \
+     woff.release1
+
+# A release of a bit that is not forced changes nothing: the assignment to
+# kr changes it after the put
+run release2 "137 put r[2] 0; 137 release r[3]; 137 put kr[2] 0" "wisl wf"
+grep -q '^137: kr=0111 r=1000 pr\[2\]=0011$' woff.release2

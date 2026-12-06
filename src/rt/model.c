@@ -265,6 +265,7 @@ typedef struct _rt_model {
    bool               sva_flush;
    bool               finished;
    bool               blocking_update;
+   bool               held_put;     // In put_driver_held
    bool               procq_is_current;
    bool               psl_cover_assert;
    bool               has_verilog;
@@ -10856,6 +10857,44 @@ void x_sched_deposit(sig_shared_t *ss, uint32_t offset, int32_t count,
    sched_deposit(m, s, values, offset, count, after, true);
 }
 
+__attribute__((noinline))
+static void put_driver_held(rt_model_t *m, rt_signal_t *s, rt_proc_t *proc,
+                            uint32_t offset, int32_t count,
+                            const uint8_t *values)
+{
+   // A value put on a net from VPI overrides its resolved value until one
+   // of its drivers changes value (IEEE 1800-2017 38.34): the elements
+   // whose driver value is unchanged keep the value they have, those whose
+   // value changes take the value of their drivers
+   const size_t elemsz = s->nexus.size;
+   bool *changed LOCAL = xmalloc_array(count, sizeof(bool));
+
+   rt_nexus_t *n = split_nexus(m, s, offset, count);
+   for (int32_t pos = 0; pos < count; n = n->chain) {
+      rt_source_t *d = find_driver(n, proc);
+      assert(d != NULL);
+
+      // A pending transaction is replaced, as by put_driver
+      const bool pending = d->u.driver.waveforms.next != NULL;
+      const uint8_t *old = value_ptr(n, &(d->u.driver.waveforms.value));
+      for (uint32_t i = 0; i < n->width; i++, pos++)
+         changed[pos] = pending
+            || !cmp_bytes(old + i * elemsz, values + pos * elemsz, elemsz);
+   }
+
+   assert(!m->held_put);
+   m->held_put = true;
+   for (int32_t pos = 0; pos < count; ) {
+      const int32_t first = pos;
+      while (pos < count && changed[pos] == changed[first])
+         pos++;
+      if (changed[first])
+         x_put_driver(&(s->shared), offset + first, pos - first,
+                      (void *)(values + first * elemsz));
+   }
+   m->held_put = false;
+}
+
 void x_put_driver(sig_shared_t *ss, uint32_t offset, int32_t count,
                   void *values)
 {
@@ -10866,6 +10905,11 @@ void x_put_driver(sig_shared_t *ss, uint32_t offset, int32_t count,
 
    rt_proc_t *proc = get_active_proc();
    rt_model_t *m = get_model();
+
+   if (unlikely(s->shared.flags & SIG_F_VPI_HELD) && !m->held_put) {
+      put_driver_held(m, s, proc, offset, count, values);
+      return;
+   }
 
    if ((s->shared.flags & SIG_F_INIT_EVENT) && m->now == 0
        && m->iteration <= 0) {

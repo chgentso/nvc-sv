@@ -297,6 +297,19 @@ typedef struct {
    uint64_t *saved_b;
 } rt_island_force_t;
 
+// A value put from VPI on bits of a net the island computes, or forced
+// (island_hold_*): the bits held, the bits forced, the value put and the
+// value the island last gave them, nwords words each
+typedef struct {
+   uint32_t  sig_idx;
+   uint64_t *mask;
+   uint64_t *fmask;
+   uint64_t *val_a;
+   uint64_t *val_b;
+   uint64_t *drv_a;
+   uint64_t *drv_b;
+} rt_island_hold_t;
+
 typedef struct _rt_island_alias {
    rt_signal_t             *sig;
    struct _rt_island_sig   *src_s;
@@ -498,6 +511,10 @@ typedef struct _rt_island {
    rt_island_force_t     *forces;
    uint32_t               n_forces;
    uint32_t               cap_forces;
+   rt_island_hold_t      *holds;          // Values put from VPI
+   uint32_t               n_holds;
+   bool                   hold_probe;     // Holds not applied (island_hold_eval)
+   bool                   hold_busy;      // In island_hold_eval
    uint64_t              *scratch;
    uint32_t               scratch_words;
    uint32_t               dirty_gen;
@@ -714,6 +731,7 @@ bool rt_island_edge_watch_hit(rt_model_t *m, rt_watch_t *w);
 void rt_island_edge_watch_fire(rt_model_t *m, rt_watch_t *w, bool edge);
 void rt_island_promote_deferred(rt_island_mgr_t *mgr);
 void rt_island_on_ext_deposit(rt_model_t *m, rt_signal_t *sig);
+
 bool rt_island_vpi_put(rt_model_t *m, rt_signal_t *sig,
                        const uint64_t *a_val, const uint64_t *b_val,
                        uint32_t width, bool is_force);

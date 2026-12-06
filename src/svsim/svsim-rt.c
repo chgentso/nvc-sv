@@ -264,6 +264,40 @@ typedef struct {
 _Static_assert(sizeof(svsim_disp_t) == 32, "svsim_disp_t must stay 32 bytes");
 #define SVSIM_RUN_MAX  ((1u << 12) - 1)
 
+// The values before a put from VPI of the nets on its signal that cones
+// write (svsim_vhold_take)
+typedef struct {
+   uint32_t  g;
+   uint64_t *a;
+   uint64_t *b;
+} svsim_vhold_save_t;
+
+typedef A(svsim_vhold_save_t) svsim_vhold_saves_t;
+
+// Bits of a net that cones write with a value put from VPI or forced
+// (svsim_vhold_*): nwords words each of the held bits, the forced bits, the
+// value put or forced (A, B) and the value the writers last gave them (A,
+// B)
+typedef struct {
+   uint32_t  g;
+   bool      checked;      // svsim_vhold_resolve ran in this writer run
+   uint64_t *mask;
+   uint64_t *fmask;
+   uint64_t *val_a;
+   uint64_t *val_b;
+   uint64_t *drv_a;
+   uint64_t *drv_b;
+} svsim_vhold_t;
+
+// A writer of a net in vholds runs through svsim_vhold_chunk in place of
+// its chunk function, which this keeps
+typedef struct {
+   uint32_t   id;
+   uint8_t    native;
+   void      *fn;
+   A(uint32_t) nets;       // The nets it writes
+} svsim_vwrap_t;
+
 #define SVSIM_LUT_OUT_2S      (1u << 0)
 #define SVSIM_LUT_FWD_2S      (1u << 1)
 #define SVSIM_LUT_CONST       (1u << 2)
@@ -809,6 +843,13 @@ struct _rt_svsim_mgr {
    uint32_t        probe_dly_g;
    uint8_t         probe_dly_bits;
    int64_t         probe_dly_after;
+
+   A(svsim_vhold_t) vholds;      // Values put from VPI (svsim_vhold_*)
+   A(svsim_vwrap_t) vwraps;      // Their writers (svsim_vhold_chunk)
+   A(uint64_t)     vhold_snap;   // Values before a writer ran
+   uint32_t        vhold_run;    // Cone run by svsim_vhold_chunk
+   bool            release_woke; // Writers woken by a release
+                                 // (rt_svsim_release_now)
 };
 
 static svsim_census_t *census_new(void);
@@ -1701,12 +1742,18 @@ static inline void svsim_sync_val1_net(rt_svsim_mgr_t *mgr, uint32_t g);
 static void svsim_flush_val1_to_arena(rt_svsim_mgr_t *mgr);
 static void svsim_luts_drop_fast(rt_svsim_mgr_t *mgr, bool drop_inline);
 
+static void svsim_vhold_mark(rt_svsim_mgr_t *mgr, uint32_t g);
+
 __attribute__((noinline))
 static void svsim_forced_store(rt_svsim_mgr_t *mgr, uint32_t g)
 {
    // A net that is or was forced: the kernel signal holds the forced bits
    // (a deposit does not change them) and the svsim net takes its value
-   // back from it
+   // back from it.  A writer that svsim_vhold_chunk runs has its value
+   // noted first.
+   if (unlikely(mgr->vhold_run != SVSIM_NONE))
+      svsim_vhold_mark(mgr, g);
+
    svsim_publish_now(mgr, g);
    svsim_slink_unprime(mgr, g);
 
@@ -3641,6 +3688,218 @@ static bool svsim_call_held(rt_svsim_mgr_t *mgr, uint32_t id, uint32_t mode)
          svsim_mark(mgr, g);   // A forced net was marked at the store
    }
    return true;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Values put from VPI on nets that cones write
+
+// A value put from VPI on bits of a net (vpi_put_now) stays until one of
+// its drivers changes value (IEEE 1800-2017 38.34), as the kernel keeps it
+// (put_driver_held).  After a writer of the net ran, a bit with the value
+// the writers gave it before takes the value put again, one with another
+// value loses the hold (svsim_vhold_resolve).  A forced bit of a net that
+// continuous assignments write notes the value they give it, which it
+// takes when released (svsim_vhold_release), as in the kernel
+// (release_signal_now).  The writers run one at a time for that, not in
+// runs or as tables (svsim_vhold_writers).
+
+static svsim_vhold_t *svsim_vhold_find(rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   for (unsigned i = 0; i < mgr->vholds.count; i++) {
+      if (mgr->vholds.items[i].g == g)
+         return &(mgr->vholds.items[i]);
+   }
+   return NULL;
+}
+
+static bool svsim_cone_writes(rt_svsim_mgr_t *mgr, uint32_t id, uint32_t g)
+{
+   for (uint32_t i = mgr->cw_lo[g]; i < mgr->cw_lo[g + 1]; i++) {
+      if (mgr->cw[i] == id)
+         return true;
+   }
+   return false;
+}
+
+static void svsim_vhold_resolve(rt_svsim_mgr_t *mgr, svsim_vhold_t *h)
+{
+   const uint32_t g = h->g;
+   const bool two = net_two_state(mgr, g);
+   uint64_t *a = net_a(mgr, g), *b = net_b(mgr, g);
+   for (uint32_t w = 0; w < mgr->nets[g].nwords; w++) {
+      const uint64_t bw = two ? 0 : b[w];
+      const uint64_t same =
+         ~((a[w] ^ h->drv_a[w]) | (bw ^ h->drv_b[w])) & h->mask[w];
+      h->mask[w] = same;
+      // A forced bit keeps the value its writers give it for a release
+      const uint64_t fm = h->fmask[w];
+      h->drv_a[w] = (h->drv_a[w] & ~fm) | (a[w] & fm);
+      h->drv_b[w] = (h->drv_b[w] & ~fm) | (bw & fm);
+      const uint64_t m = same | fm;
+      a[w] = (a[w] & ~m) | (h->val_a[w] & m);
+      if (!two)
+         b[w] = (b[w] & ~m) | (h->val_b[w] & m);
+   }
+   if (mgr->val1 != NULL && mgr->val1_watch[g])
+      svsim_sync_val1_net(mgr, g);
+   h->checked = true;
+}
+
+__attribute__((noinline, cold))
+static void svsim_vhold_mark(rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   // A writer of a forced net with a value put from VPI on other bits
+   // stored it: the value is noted before the forced bits take their value
+   // back (svsim_forced_store)
+   svsim_vhold_t *h = svsim_vhold_find(mgr, g);
+   if (h != NULL && !h->checked && svsim_cone_writes(mgr, mgr->vhold_run, g))
+      svsim_vhold_resolve(mgr, h);
+}
+
+static void svsim_vhold_pre(rt_svsim_mgr_t *mgr, uint32_t id)
+{
+   // A net with one writer, which gives all its bits a value, keeps the
+   // value put or forced while it runs, so that the writer reads it back
+   // (a chain of assignments in one cone): svsim_vhold_resolve sees the
+   // value the writer gave the bits.  A net with several writers has the
+   // bits a writer does not give a value hold the value the writers gave
+   // them last.
+   if (unlikely(mgr->val1_dirty))
+      svsim_flush_val1_to_arena(mgr);
+   for (unsigned i = 0; i < mgr->vholds.count; i++) {
+      svsim_vhold_t *h = &(mgr->vholds.items[i]);
+      h->checked = false;
+      if (!svsim_cone_writes(mgr, id, h->g)
+          || mgr->cw_lo[h->g + 1] - mgr->cw_lo[h->g] < 2)
+         continue;
+      const uint32_t g = h->g;
+      const bool two = net_two_state(mgr, g);
+      uint64_t *a = net_a(mgr, g), *b = net_b(mgr, g);
+      for (uint32_t w = 0; w < mgr->nets[g].nwords; w++) {
+         const uint64_t m = h->mask[w] | h->fmask[w];
+         a[w] = (a[w] & ~m) | (h->drv_a[w] & m);
+         if (!two)
+            b[w] = (b[w] & ~m) | (h->drv_b[w] & m);
+      }
+      if (mgr->val1 != NULL && mgr->val1_watch[g])
+         svsim_sync_val1_net(mgr, g);
+   }
+}
+
+static void svsim_vhold_unmark(rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   // The writers of net g, which has no hold any more, run as before but
+   // for runs and tables
+   for (uint32_t i = mgr->cw_lo[g]; i < mgr->cw_lo[g + 1]; i++) {
+      const uint32_t id = mgr->cw[i];
+      bool other = false;
+      for (unsigned j = 0; j < mgr->vholds.count && !other; j++)
+         other = svsim_cone_writes(mgr, id, mgr->vholds.items[j].g);
+      for (unsigned j = 0; j < mgr->vwraps.count && !other; j++) {
+         svsim_vwrap_t *vw = &(mgr->vwraps.items[j]);
+         if (vw->id != id)
+            continue;
+         svsim_disp_t *e = &(mgr->disp[id]);
+         memcpy(&(e->fn), &(vw->fn), sizeof(void *));
+         e->native = vw->native;
+         ACLEAR(vw->nets);
+         mgr->vwraps.items[j] = mgr->vwraps.items[--mgr->vwraps.count];
+         break;
+      }
+   }
+}
+
+static void svsim_vhold_prune(rt_svsim_mgr_t *mgr)
+{
+   for (unsigned i = 0; i < mgr->vholds.count; ) {
+      svsim_vhold_t *h = &(mgr->vholds.items[i]);
+      bool any = false;
+      for (uint32_t w = 0; w < mgr->nets[h->g].nwords && !any; w++)
+         any = (h->mask[w] | h->fmask[w]) != 0;
+      if (any) {
+         i++;
+         continue;
+      }
+      const uint32_t g = h->g;
+      free(h->mask);
+      mgr->vholds.items[i] = mgr->vholds.items[--mgr->vholds.count];
+      svsim_vhold_unmark(mgr, g);
+   }
+}
+
+static void svsim_vhold_post(rt_svsim_mgr_t *mgr, uint32_t id)
+{
+   for (unsigned i = 0; i < mgr->vholds.count; i++) {
+      svsim_vhold_t *h = &(mgr->vholds.items[i]);
+      if (!h->checked && svsim_cone_writes(mgr, id, h->g))
+         svsim_vhold_resolve(mgr, h);
+   }
+}
+
+static int32_t svsim_vhold_chunk(void *aux, svsim_inst_ctx_t *ctx,
+                                 uint32_t local, uint32_t mode)
+{
+   // The chunk function of a writer of a net in vholds
+   // (svsim_vhold_writers): the writer runs with its marks held until the
+   // values put or forced are kept or given up, then the nets it changed
+   // are marked, as svsim_call_held does
+   rt_svsim_mgr_t *mgr = ctx->mgr;
+   svsim_vwrap_t *vw = NULL;
+   for (unsigned i = 0; i < mgr->vwraps.count && vw == NULL; i++) {
+      const svsim_disp_t *e = &(mgr->disp[mgr->vwraps.items[i].id]);
+      if (e->ctx == ctx && e->local == local && e->aux == aux)
+         vw = &(mgr->vwraps.items[i]);
+   }
+   assert(vw != NULL);
+   const uint32_t id = vw->id;
+   svsim_disp_t *e = &(mgr->disp[id]);
+
+   if (unlikely(mgr->val1_dirty))
+      svsim_flush_val1_to_arena(mgr);
+   ATRIM(mgr->vhold_snap, 0);
+   for (unsigned i = 0; i < vw->nets.count; i++) {
+      const uint32_t g = vw->nets.items[i];
+      if (mgr->nets[g].nelems != 1)
+         continue;
+      for (uint32_t w = 0; w < mgr->nets[g].nwords; w++) {
+         APUSH(mgr->vhold_snap, net_a(mgr, g)[w]);
+         APUSH(mgr->vhold_snap, net_b(mgr, g)[w]);
+      }
+   }
+
+   assert(mgr->vhold_run == SVSIM_NONE && !mgr->mark_hold);
+   mgr->vhold_run = id;
+   mgr->mark_hold = true;
+   svsim_update_mark_slow(mgr);
+   svsim_vhold_pre(mgr, id);
+
+   memcpy(&(e->fn), &(vw->fn), sizeof(void *));
+   e->native = vw->native;
+   const int32_t rc = svsim_invoke_disp(e, ctx, mode);
+   memcpy(&(vw->fn), &(e->fn), sizeof(void *));   // Resolved since
+   vw->native = e->native;
+   e->fn = svsim_vhold_chunk;
+   e->native = 0;
+
+   mgr->mark_hold = false;
+   svsim_update_mark_slow(mgr);
+   svsim_vhold_post(mgr, id);
+   mgr->vhold_run = SVSIM_NONE;
+
+   unsigned j = 0;
+   for (unsigned i = 0; i < vw->nets.count; i++) {
+      const uint32_t g = vw->nets.items[i];
+      bool changed = mgr->nets[g].nelems != 1;   // A memory: not noted
+      if (!changed) {
+         for (uint32_t w = 0; w < mgr->nets[g].nwords; w++, j += 2)
+            changed |= net_a(mgr, g)[w] != mgr->vhold_snap.items[j]
+               || net_b(mgr, g)[w] != mgr->vhold_snap.items[j + 1];
+      }
+      if (changed && !(mgr->hot[g].flags & SVSIM_NET_FORCED))
+         svsim_mark(mgr, g);   // A forced net was marked at the store
+   }
+   svsim_vhold_prune(mgr);
+   return rc;
 }
 
 static inline bool svsim_call_snap(rt_svsim_mgr_t *mgr, uint32_t id,
@@ -6494,6 +6753,7 @@ rt_svsim_mgr_t *rt_svsim_mgr_new(rt_model_t *m, const svsim_kernel_ops_t *ops,
    mgr->phase   = PHASE_AFTER;
    mgr->serial  = 1;
    mgr->pass_limit = SVSIM_DEFAULT_PASS_LIMIT;
+   mgr->vhold_run = SVSIM_NONE;
    mgr->cur_ff  = SVSIM_NONE;
 
    const char *arm = getenv("NVC_SVSIM_ARM");
@@ -6787,6 +7047,13 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
    ACLEAR(mgr->defer_in);
    ACLEAR(mgr->defer_words);
    ACLEAR(mgr->publish_in);
+   for (unsigned i = 0; i < mgr->vholds.count; i++)
+      free(mgr->vholds.items[i].mask);
+   ACLEAR(mgr->vholds);
+   for (unsigned i = 0; i < mgr->vwraps.count; i++)
+      ACLEAR(mgr->vwraps.items[i].nets);
+   ACLEAR(mgr->vwraps);
+   ACLEAR(mgr->vhold_snap);
    ACLEAR(mgr->report_hits);
    free(mgr->report_proc_id);
    free(mgr->report_proc);
@@ -12444,6 +12711,264 @@ static void svsim_sync_before_partial_write(rt_model_t *m, rt_signal_t *sig)
    }
 }
 
+static bool svsim_assign_net(rt_svsim_mgr_t *mgr, uint32_t g);
+
+static bool svsim_vhold_net(rt_svsim_mgr_t *mgr, uint32_t g, uint32_t offset,
+                            uint32_t count)
+{
+   const svsim_net_t *n = &(mgr->nets[g]);
+   return svsim_assign_net(mgr, g)
+      && offset < n->sig_off + n->width && offset + count > n->sig_off;
+}
+
+static void svsim_vhold_save(rt_svsim_mgr_t *mgr, rt_signal_t *sig,
+                             uint32_t offset, uint32_t count,
+                             svsim_vhold_saves_t *saves)
+{
+   if (mgr == NULL || mgr->sig_map == NULL
+       || !(sig->shared.flags & SIG_F_VPI_HELD))
+      return;
+   if (unlikely(mgr->val1_dirty))
+      svsim_flush_val1_to_arena(mgr);
+   FOR_SIG_NETS(mgr, sig, g) {
+      if (!svsim_vhold_net(mgr, g, offset, count))
+         continue;
+      const uint32_t nw = mgr->nets[g].nwords;
+      svsim_vhold_save_t sv = {
+         .g = g,
+         .a = xmalloc_array(2 * nw, sizeof(uint64_t)),
+      };
+      sv.b = sv.a + nw;
+      svsim_check_fwdq(mgr, g);
+      memcpy(sv.a, net_a(mgr, g), nw * sizeof(uint64_t));
+      memcpy(sv.b, net_b(mgr, g), nw * sizeof(uint64_t));
+      APUSH(*saves, sv);
+   }
+}
+
+static void svsim_vhold_writers(rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   // The writers of net g run one at a time through svsim_vhold_chunk, a
+   // copy too rather than the runtime (svsim_forward).  Copies of nets
+   // keep storage of their own when the net has several writers
+   // (svsim_vhold_pre changes its value while one runs).
+   if (mgr->cw_lo[g + 1] - mgr->cw_lo[g] > 1)
+      svsim_edge_fwd_off(mgr);
+   for (uint32_t i = mgr->cw_lo[g]; i < mgr->cw_lo[g + 1]; i++) {
+      const uint32_t id = mgr->cw[i];
+      svsim_disp_t *e = &(mgr->disp[id]);
+      if (mgr->edge_fwd && (e->flags & SVSIM_CF_COPY))
+         svsim_edge_fwd_off(mgr);
+      if (e->fn == svsim_vhold_chunk && !e->native)
+         continue;   // Wrapped for another net
+
+      svsim_vwrap_t vw = { .id = id, .native = e->native };
+      memcpy(&(vw.fn), &(e->fn), sizeof(void *));
+      for (uint32_t k = 0; k < mgr->nnets; k++) {
+         if (svsim_cone_writes(mgr, id, k))
+            APUSH(vw.nets, k);
+      }
+      APUSH(mgr->vwraps, vw);
+      e->fn = svsim_vhold_chunk;
+      e->native = 0;
+
+      if (e->lut) {
+         e->lut = 0;
+         if (mgr->lut_mask != NULL)
+            mgr->lut_mask[id >> 6] &= ~(UINT64_C(1) << (id & 63));
+      }
+      e->run_n = 1;
+      for (uint32_t p = id; p-- > 0 && id - p <= SVSIM_RUN_MAX; ) {
+         if (mgr->disp[p].run_n > id - p)
+            mgr->disp[p].run_n = id - p;
+      }
+   }
+}
+
+static svsim_vhold_t *svsim_vhold_new(rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   const uint32_t nw = mgr->nets[g].nwords;
+   const svsim_vhold_t new = {
+      .g    = g,
+      .mask = xcalloc_array(6 * nw, sizeof(uint64_t)),
+   };
+   APUSH(mgr->vholds, new);
+   svsim_vhold_t *h = &(mgr->vholds.items[mgr->vholds.count - 1]);
+   h->fmask = h->mask + nw;
+   h->val_a = h->fmask + nw;
+   h->val_b = h->val_a + nw;
+   h->drv_a = h->val_b + nw;
+   h->drv_b = h->drv_a + nw;
+   svsim_vhold_writers(mgr, g);
+   return h;
+}
+
+static bool svsim_assign_net(rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   // Net g has continuous assignments as its writers: a release gives it
+   // the value they give it (IEEE 1800-2017 10.6.2)
+   if (mgr->nets[g].nelems != 1 || mgr->cw_lo[g] == mgr->cw_lo[g + 1])
+      return false;
+   for (uint32_t i = mgr->cw_lo[g]; i < mgr->cw_lo[g + 1]; i++) {
+      const uint8_t kind = mgr->disp[mgr->cw[i]].kind;
+      if (kind != SVSIM_CONE_ASSIGN && kind != SVSIM_CONE_CONNECT)
+         return false;
+   }
+   return true;
+}
+
+static void svsim_vhold_force_save(rt_svsim_mgr_t *mgr, rt_signal_t *sig,
+                                   uint32_t offset, uint32_t count,
+                                   svsim_vhold_saves_t *saves)
+{
+   // The values of the nets that continuous assignments write before bits
+   // of signal sig are forced (svsim_vhold_force_take)
+   if (mgr == NULL || mgr->sig_map == NULL)
+      return;
+   if (unlikely(mgr->val1_dirty))
+      svsim_flush_val1_to_arena(mgr);
+   FOR_SIG_NETS(mgr, sig, g) {
+      const svsim_net_t *n = &(mgr->nets[g]);
+      if (!svsim_assign_net(mgr, g) || offset >= n->sig_off + n->width
+          || offset + count <= n->sig_off)
+         continue;
+      const uint32_t nw = n->nwords;
+      svsim_vhold_save_t sv = {
+         .g = g,
+         .a = xmalloc_array(2 * nw, sizeof(uint64_t)),
+      };
+      sv.b = sv.a + nw;
+      svsim_check_fwdq(mgr, g);
+      memcpy(sv.a, net_a(mgr, g), nw * sizeof(uint64_t));
+      memcpy(sv.b, net_b(mgr, g), nw * sizeof(uint64_t));
+      APUSH(*saves, sv);
+   }
+}
+
+static void svsim_vhold_force_take(rt_svsim_mgr_t *mgr, rt_signal_t *sig,
+                                   uint32_t offset, uint32_t count,
+                                   svsim_vhold_saves_t *saves)
+{
+   // Bits [offset, offset + count) of signal sig are forced: those of nets
+   // that continuous assignments write keep the value the assignments give
+   // them, which they take when released, as the kernel does
+   // (release_signal_now).  A value put before is not kept.
+   if (unlikely(mgr != NULL && mgr->val1_dirty))
+      svsim_flush_val1_to_arena(mgr);
+   for (unsigned i = 0; i < saves->count; i++) {
+      const svsim_vhold_save_t *sv = &(saves->items[i]);
+      const uint32_t g = sv->g;
+      const svsim_net_t *n = &(mgr->nets[g]);
+      // The forced value is that of the kernel signal
+      uint64_t buf[8], *a = buf, *b = buf + 4, *heap = NULL;
+      if (n->nwords > 4) {
+         heap = xmalloc_array(2 * n->nwords, sizeof(uint64_t));
+         a = heap;
+         b = heap + n->nwords;
+      }
+      svsim_read_signal(mgr, g, a, b);
+      svsim_vhold_t *h = svsim_vhold_find(mgr, g);
+      if (h == NULL)
+         h = svsim_vhold_new(mgr, g);
+      const uint32_t lo = MAX(offset, (uint32_t)n->sig_off);
+      const uint32_t hi = MIN(offset + count, n->sig_off + n->width);
+      for (uint32_t k = lo; k < hi; k++) {
+         const uint32_t bit = n->width - 1 - (k - n->sig_off);
+         const uint32_t w = bit / 64;
+         const uint64_t m = UINT64_C(1) << (bit & 63);
+         if (!((h->mask[w] | h->fmask[w]) & m)) {
+            h->drv_a[w] = (h->drv_a[w] & ~m) | (sv->a[w] & m);
+            h->drv_b[w] = (h->drv_b[w] & ~m) | (sv->b[w] & m);
+         }
+         h->mask[w] &= ~m;
+         h->fmask[w] |= m;
+         h->val_a[w] = (h->val_a[w] & ~m) | (a[w] & m);
+         h->val_b[w] = (h->val_b[w] & ~m) | (b[w] & m);
+      }
+      free(heap);
+      free(sv->a);
+   }
+   ACLEAR(*saves);
+}
+
+static bool svsim_vhold_release(rt_svsim_mgr_t *mgr, uint32_t g,
+                                uint32_t offset, uint32_t count)
+{
+   // Bits [offset, offset + count) of the signal of net g are released:
+   // those that a continuous assignment writes take the value it gives
+   // them now (svsim_vhold_force_take), with no cone run
+   svsim_vhold_t *h = svsim_vhold_find(mgr, g);
+   if (h == NULL)
+      return false;
+   if (unlikely(mgr->val1_dirty))
+      svsim_flush_val1_to_arena(mgr);
+   const svsim_net_t *n = &(mgr->nets[g]);
+   const bool two = net_two_state(mgr, g);
+   uint64_t *a = net_a(mgr, g), *b = net_b(mgr, g);
+   const uint32_t lo = MAX(offset, (uint32_t)n->sig_off);
+   const uint32_t hi = MIN(offset + count, n->sig_off + n->width);
+   bool any = false;
+   for (uint32_t k = lo; k < hi; k++) {
+      const uint32_t bit = n->width - 1 - (k - n->sig_off);
+      const uint32_t w = bit / 64;
+      const uint64_t m = UINT64_C(1) << (bit & 63);
+      if (!(h->fmask[w] & m))
+         continue;
+      h->fmask[w] &= ~m;
+      a[w] = (a[w] & ~m) | (h->drv_a[w] & m);
+      if (!two)
+         b[w] = (b[w] & ~m) | (h->drv_b[w] & m);
+      any = true;
+   }
+   if (mgr->val1 != NULL && mgr->val1_watch[g])
+      svsim_sync_val1_net(mgr, g);
+   svsim_vhold_prune(mgr);
+   return any;
+}
+
+static void svsim_vhold_take(rt_svsim_mgr_t *mgr, rt_signal_t *sig,
+                             uint32_t offset, uint32_t count,
+                             svsim_vhold_saves_t *saves)
+{
+   // Bits [offset, offset + count) of signal sig (from its left) took a
+   // value put from VPI: those of nets that cones write keep it until a
+   // writer changes their value, except those that are forced
+   if (unlikely(mgr != NULL && mgr->val1_dirty))
+      svsim_flush_val1_to_arena(mgr);
+   for (unsigned i = 0; i < saves->count; i++) {
+      const svsim_vhold_save_t *sv = &(saves->items[i]);
+      const uint32_t g = sv->g;
+      const svsim_net_t *n = &(mgr->nets[g]);
+      const uint64_t *a = net_a(mgr, g), *b = net_b(mgr, g);
+
+      svsim_vhold_t *h = svsim_vhold_find(mgr, g);
+      const uint32_t lo = MAX(offset, (uint32_t)n->sig_off);
+      const uint32_t hi = MIN(offset + count, n->sig_off + n->width);
+      for (uint32_t k = lo; k < hi; k++) {
+         const uint32_t bit = n->width - 1 - (k - n->sig_off);
+         const uint32_t w = bit / 64;
+         const uint64_t m = UINT64_C(1) << (bit & 63);
+         const bool held = h != NULL && (h->mask[w] & m);
+         if (!held && !((a[w] ^ sv->a[w]) & m) && !((b[w] ^ sv->b[w]) & m))
+            continue;   // The value it has: nothing to keep
+         else if ((h != NULL && (h->fmask[w] & m))
+                  || signal_is_forced(sig, k, 1))
+            continue;
+         if (h == NULL)
+            h = svsim_vhold_new(mgr, g);
+         if (!held) {
+            h->mask[w] |= m;
+            h->drv_a[w] = (h->drv_a[w] & ~m) | (sv->a[w] & m);
+            h->drv_b[w] = (h->drv_b[w] & ~m) | (sv->b[w] & m);
+         }
+         h->val_a[w] = (h->val_a[w] & ~m) | (a[w] & m);
+         h->val_b[w] = (h->val_b[w] & ~m) | (b[w] & m);
+      }
+      free(sv->a);
+   }
+   ACLEAR(*saves);
+}
+
 bool rt_svsim_put_bytes(rt_model_t *m, rt_signal_t *sig,
                         const uint8_t *bytes, uint32_t offset, uint32_t count,
                         bool is_force)
@@ -12471,7 +12996,9 @@ bool rt_svsim_put_bytes(rt_model_t *m, rt_signal_t *sig,
    if (!silent)
       svsim_sync_before_partial_write(m, sig);
 
+   svsim_vhold_saves_t saves = AINIT;
    if (is_force) {
+      svsim_vhold_force_save(mgr, sig, offset, count, &saves);
       svsim_force_prepare(m, sig, offset, count);
       deposit_signal(m, sig, bytes, offset, count);
       rt_island_force_unowned_bytes(m, sig, bytes, offset, count);
@@ -12479,9 +13006,15 @@ bool rt_svsim_put_bytes(rt_model_t *m, rt_signal_t *sig,
    }
    else if (silent)
       memcpy(sig->shared.data + offset, bytes, count);   // svsim_silent_mem
-   else
+   else {
+      svsim_vhold_save(mgr, sig, offset, count, &saves);
       deposit_signal(m, sig, bytes, offset, count);
+   }
    svsim_ext_write(m, sig, offset, count);
+   if (saves.count > 0 && is_force)
+      svsim_vhold_force_take(mgr, sig, offset, count, &saves);
+   else if (saves.count > 0)
+      svsim_vhold_take(mgr, sig, offset, count, &saves);
    if (two != buf)
       free(two);
    return true;
@@ -12517,7 +13050,9 @@ bool rt_svsim_put_packed(rt_model_t *m, rt_signal_t *sig, uint32_t msb_off,
       src_flags |= PACK_SRC_VEC2;
    }
 
+   svsim_vhold_saves_t saves = AINIT;
    if (is_force) {
+      svsim_vhold_force_save(mgr, sig, msb_off, count, &saves);
       svsim_force_prepare(m, sig, msb_off, count);
       rt_island_deposit_unowned_packed(m, sig, msb_off, count, a_val, b_val,
                                        src_flags);
@@ -12525,10 +13060,16 @@ bool rt_svsim_put_packed(rt_model_t *m, rt_signal_t *sig, uint32_t msb_off,
                                      src_flags);
       svsim_set_forced(m, sig);
    }
-   else
+   else {
+      svsim_vhold_save(mgr, sig, msb_off, count, &saves);
       rt_island_deposit_unowned_packed(m, sig, msb_off, count, a_val, b_val,
                                        src_flags);
+   }
    svsim_ext_write(m, sig, msb_off, count);
+   if (saves.count > 0 && is_force)
+      svsim_vhold_force_take(mgr, sig, msb_off, count, &saves);
+   else if (saves.count > 0)
+      svsim_vhold_take(mgr, sig, msb_off, count, &saves);
    if (two != buf)
       free(two);
    return true;
@@ -12549,19 +13090,30 @@ bool rt_svsim_vpi_release_slice(rt_model_t *m, rt_signal_t *sig,
 
    // A release of bits that are not forced changes nothing (as
    // release_signal_now): the writers of the net do not run again, which
-   // would take back a value deposited on other bits they write
-   if (!(sig->shared.flags & SIG_F_PACKED)
-       && !signal_is_forced(sig, offset, count))
+   // would take back a value deposited on other bits they write (a packed
+   // signal: when none of its bits is forced)
+   mgr->release_woke = false;
+   if (!signal_is_forced(sig, offset, count))
       return true;
 
    svsim_snapshot_shadows(mgr);
    rt_svsim_mem_unrelease(m, sig);
    model_svsim_release(m, sig, offset, count);
 
+   // The released bits of a net that continuous assignments write take
+   // the value the assignments give them now, as the kernel's
+   // (svsim_vhold_release), and the assignments run again with the other
+   // cones that wait (one may compute other nets from it); the writers of
+   // other nets run again at once (rt_svsim_release_now)
+   u32_list_t released = AINIT;
    FOR_SIG_NETS(mgr, sig, g) {
       svsim_check_fwdq(mgr, g);
       svsim_mem_unrelease(mgr, g);
       svsim_slink_unprime(mgr, g);
+      if (svsim_vhold_release(mgr, g, offset, count))
+         APUSH(released, g);
+      else
+         mgr->release_woke |= mgr->cw_lo[g] < mgr->cw_lo[g + 1];
       svsim_wake_comb_writers(mgr, g, true);
       svsim_arm_writers(mgr, g);
       const svsim_net_t *n = &(mgr->nets[g]);
@@ -12594,6 +13146,12 @@ bool rt_svsim_vpi_release_slice(rt_model_t *m, rt_signal_t *sig,
             svsim_unforce(mgr, g);
       }
    }
+   for (unsigned i = 0; i < released.count; i++) {
+      // Its kernel signal and readers see the value now
+      svsim_publish_now(mgr, released.items[i]);
+      svsim_mark(mgr, released.items[i]);
+   }
+   ACLEAR(released);
    svsim_after_ingress(mgr, model_blocking_update(m));
    return true;
 }
@@ -12615,9 +13173,10 @@ void rt_svsim_release_now(rt_model_t *m, rt_signal_t *sig)
    // so that a read right after the release sees it.  A variable a
    // process writes keeps its value until it is next assigned
    rt_svsim_mgr_t *mgr = *rt_svsim_model_ref(m);
-   if (mgr == NULL || !mgr->finished || mgr->t0_pending || mgr->error
-       || svsim_batch_args != NULL || bits_empty(&(mgr->l0)))
+   if (mgr == NULL || !mgr->release_woke || !mgr->finished || mgr->t0_pending
+       || mgr->error || svsim_batch_args != NULL || bits_empty(&(mgr->l0)))
       return;
+   mgr->release_woke = false;
 
    svsim_snapshot_shadows(mgr);
    (void)svsim_run_guarded(m, mgr, svsim_settle_now, NULL);
