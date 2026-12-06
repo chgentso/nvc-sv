@@ -1002,6 +1002,11 @@ static void prescan_stmt_drivers(analyze_ctx_t *ctx, vlog_node_t s,
 
    case V_GATE_INST:
       {
+         // The template of an array of gate instances is not elaborated:
+         // vlog_trans added one gate per element
+         if (vlog_gate_dimension(s) != NULL)
+            break;
+
          if (vlog_subkind(s) == V_GATE_ALIAS) {
             hset_t *once = hset_new(8);
             ref_scan_t rs = {
@@ -5046,6 +5051,12 @@ static void check_all_procs(analyze_ctx_t *ctx)
       case V_FOR_GENERATE:
       case V_DEFPARAM:
          continue;
+      case V_GATE_INST:
+         // The template of an array of gate instances is not elaborated
+         // (vlog_trans added one gate per element)
+         if (vlog_gate_dimension(s) != NULL)
+            continue;
+         break;
       default:
          break;
       }
