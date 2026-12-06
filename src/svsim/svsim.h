@@ -132,9 +132,18 @@
 #include <stdbool.h>
 
 #define SVSIM_DESC_MAGIC   0x4d535653u   // "SVSM"
-#define SVSIM_ABI_VERSION  16
+#define SVSIM_ABI_VERSION  17
 
 #define SVSIM_NONE         UINT32_MAX     // Absent index
+#define SVSIM_CHUNK_NONE   UINT16_MAX     // Native cone with no JIT chunk
+
+#define SVSIM_SEQUDP_MAX_INPUTS 16
+
+// Next-state / initial value encoding for sequential UDPs
+#define SVSIM_SEQ_VAL_0    0   // Logic 0 (a=0, b=0)
+#define SVSIM_SEQ_VAL_1    1   // Logic 1 (a=1, b=0)
+#define SVSIM_SEQ_VAL_X    3   // Logic x (a=1, b=1)
+#define SVSIM_SEQ_VAL_HOLD 4   // '-' (no change)
 
 // High-bit tag ranges for x_svsim_chunk / x_svsim_bind to register C-cone
 // evaluator/history/disable closures and kernel $disableN signals without
@@ -269,6 +278,8 @@ typedef struct {
                         // with an intra-assignment delay
                         // (x_svsim_nba_delay): they have no next values
                         // and the commit leaves them alone
+   uint32_t sequdp;     // SVSIM_CONE_FF: index into desc->sequdps[] for a
+                        // native sequential UDP, or SVSIM_NONE
 } svsim_cone_desc_t;
 
 // The cone may read bits outside its event expressions (or calls a
@@ -315,10 +326,31 @@ typedef struct {
    uint32_t hist_depth; // Max history depth (0 if history-free)
 } svsim_ccone_desc_t;
 
+typedef struct _svsim_seq_row {
+   uint64_t cur_reject;    // Bit (4*j + v) set if current input j != v rejects
+   uint64_t prev_reject;   // Bit (4*j + v) set if prev input j != v rejects
+   uint64_t edge_col_mask; // 0xFULL << (4*j) for the edge column, or 0
+   uint8_t  q_allow;       // Bit v (0, 1, 3) set if current state v matches
+   uint8_t  next_val;      // SVSIM_SEQ_VAL_{0, 1, X, HOLD}
+   uint8_t  pad[6];
+} svsim_seq_row_t;
+
+typedef struct {
+   uint32_t rows;          // First entry in desc->seq_rows[]
+   uint32_t nrows;         // Number of rows in the table
+   uint32_t edges;         // First edge group index in desc->list[]
+   uint32_t nedges;        // Number of edge groups in desc->list[]
+   uint32_t inputs;        // First input local net index in desc->list[]
+   uint8_t  ninputs;       // Number of inputs (1..SVSIM_SEQUDP_MAX_INPUTS)
+   uint8_t  has_init;      // Non-zero if the UDP has an initial statement
+   uint8_t  init_val;      // SVSIM_SEQ_VAL_{0, 1, X}
+   uint8_t  has_level_row; // Non-zero if any row has edge_col_mask == 0
+} svsim_sequdp_desc_t;
+
 // Header of a module descriptor.  The lowering emits it as constant data
 // in the instance init unit: header, then the net, cone, edge, ccone,
-// sampled, list (uint32_t) arrays and the string table, each aligned to
-// 8 bytes.
+// sampled, sequdp, seq_row, list (uint32_t) arrays and the string table,
+// each aligned to 8 bytes.
 typedef struct {
    uint32_t magic;          // SVSIM_DESC_MAGIC
    uint16_t abi;            // SVSIM_ABI_VERSION
@@ -342,6 +374,8 @@ typedef struct {
    uint32_t shadow_bytes;   // Byte size of inst->ccone_shadow
    uint32_t ccone_helpers;  // First replaceable helper proc_id in list table
    uint32_t nccone_helpers; // Number of replaceable helper proc_ids to claim
+   uint32_t nsequdps;       // Native sequential UDP descriptors
+   uint32_t nseq_rows;      // Packed sequential UDP rows
    uint32_t pad0;
    uint64_t total_bytes;    // Size of the whole descriptor
 } svsim_desc_header_t;
@@ -354,6 +388,8 @@ typedef struct {
    const svsim_edge_desc_t    *edges;
    const svsim_ccone_desc_t   *ccones;
    const svsim_sampled_desc_t *sampled;
+   const svsim_sequdp_desc_t  *sequdps;
+   const svsim_seq_row_t      *seq_rows;
    const uint32_t             *list;
    const char                 *strtab;
 } svsim_desc_t;
@@ -586,6 +622,12 @@ void svsim_desc_set_async_edge(svsim_desc_builder_t *b, uint32_t cone,
                                uint32_t edge);
 void svsim_desc_set_cone_ndly(svsim_desc_builder_t *b, uint32_t cone,
                               uint32_t ndly);
+void svsim_desc_set_cone_sequdp(svsim_desc_builder_t *b, uint32_t cone,
+                                const svsim_seq_row_t *rows, uint32_t nrows,
+                                const uint32_t *edges, uint32_t nedges,
+                                const uint32_t *inputs, uint32_t ninputs,
+                                bool has_init, uint8_t init_val,
+                                bool has_level_row);
 void svsim_desc_set_cone_name(svsim_desc_builder_t *b, uint32_t cone,
                               const char *name);
 void svsim_desc_set_cone_sens(svsim_desc_builder_t *b, uint32_t cone,

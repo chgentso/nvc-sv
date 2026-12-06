@@ -27,6 +27,8 @@ typedef A(svsim_cone_desc_t) cone_list_t;
 typedef A(svsim_edge_desc_t) edge_list_t;
 typedef A(svsim_ccone_desc_t) ccone_list_t;
 typedef A(svsim_sampled_desc_t) sampled_list_t;
+typedef A(svsim_sequdp_desc_t) sequdp_list_t;
+typedef A(svsim_seq_row_t) seq_row_list_t;
 typedef A(uint32_t) u32_list_t;
 typedef A(char) char_list_t;
 
@@ -36,6 +38,8 @@ struct _svsim_desc_builder {
    edge_list_t    edges;
    ccone_list_t   ccones;
    sampled_list_t sampled;
+   sequdp_list_t  sequdps;
+   seq_row_list_t seq_rows;
    u32_list_t     list;
    char_list_t    strtab;
    uint32_t       name;
@@ -74,6 +78,8 @@ void svsim_desc_builder_free(svsim_desc_builder_t *b)
    ACLEAR(b->edges);
    ACLEAR(b->ccones);
    ACLEAR(b->sampled);
+   ACLEAR(b->sequdps);
+   ACLEAR(b->seq_rows);
    ACLEAR(b->list);
    ACLEAR(b->strtab);
    free(b);
@@ -165,6 +171,7 @@ uint32_t svsim_desc_add_cone(svsim_desc_builder_t *b, svsim_cone_kind_t kind,
       .stmt    = stmt,
       .name    = SVSIM_NONE,
       .sens    = SVSIM_NONE,
+      .sequdp  = SVSIM_NONE,
    };
 
    for (uint32_t i = 0; i < nreads; i++) {
@@ -177,7 +184,8 @@ uint32_t svsim_desc_add_cone(svsim_desc_builder_t *b, svsim_cone_kind_t kind,
    }
 
    APUSH(b->cones, c);
-   b->nchunks = MAX(b->nchunks, chunk + 1);
+   if (chunk != SVSIM_CHUNK_NONE)
+      b->nchunks = MAX(b->nchunks, chunk + 1);
    return b->cones.count - 1;
 }
 
@@ -229,6 +237,51 @@ void svsim_desc_set_cone_ndly(svsim_desc_builder_t *b, uint32_t cone,
    assert(b->cones.items[cone].kind == SVSIM_CONE_FF);
    assert(ndly <= b->cones.items[cone].nwrites);
    b->cones.items[cone].ndly = ndly;
+}
+
+void svsim_desc_set_cone_sequdp(svsim_desc_builder_t *b, uint32_t cone,
+                                const svsim_seq_row_t *rows, uint32_t nrows,
+                                const uint32_t *edges, uint32_t nedges,
+                                const uint32_t *inputs, uint32_t ninputs,
+                                bool has_init, uint8_t init_val,
+                                bool has_level_row)
+{
+   assert(cone < b->cones.count);
+   assert(b->cones.items[cone].kind == SVSIM_CONE_FF);
+   assert(b->cones.items[cone].nwrites == 1);
+   assert(b->cones.items[cone].chunk == SVSIM_CHUNK_NONE);
+   assert(ninputs >= 1 && ninputs <= SVSIM_SEQUDP_MAX_INPUTS);
+   assert(nedges >= 1);
+
+   const uint32_t row_off = b->seq_rows.count;
+   for (uint32_t i = 0; i < nrows; i++)
+      APUSH(b->seq_rows, rows[i]);
+
+   const uint32_t edge_off = b->list.count;
+   for (uint32_t i = 0; i < nedges; i++) {
+      assert(edges[i] < b->edges.count);
+      APUSH(b->list, edges[i]);
+   }
+
+   const uint32_t in_off = b->list.count;
+   for (uint32_t i = 0; i < ninputs; i++) {
+      assert(inputs[i] < b->nets.count);
+      APUSH(b->list, inputs[i]);
+   }
+
+   svsim_sequdp_desc_t sd = {
+      .rows          = row_off,
+      .nrows         = nrows,
+      .edges         = edge_off,
+      .nedges        = nedges,
+      .inputs        = in_off,
+      .ninputs       = (uint8_t)ninputs,
+      .has_init      = has_init ? 1 : 0,
+      .init_val      = init_val,
+      .has_level_row = has_level_row ? 1 : 0,
+   };
+   b->cones.items[cone].sequdp = b->sequdps.count;
+   APUSH(b->sequdps, sd);
 }
 
 void svsim_desc_set_cone_report_proc(svsim_desc_builder_t *b, uint32_t cone,
@@ -331,9 +384,11 @@ void svsim_desc_set_shadow_words(svsim_desc_builder_t *b, uint32_t words)
    b->shadow_words = words;
 }
 
-_Static_assert(sizeof(svsim_desc_header_t) == 96, "svsim_desc_header_t size");
+_Static_assert(sizeof(svsim_desc_header_t) == 104, "svsim_desc_header_t size");
 _Static_assert(sizeof(svsim_ccone_desc_t) == 48, "svsim_ccone_desc_t size");
 _Static_assert(sizeof(svsim_sampled_desc_t) == 16, "svsim_sampled_desc_t size");
+_Static_assert(sizeof(svsim_sequdp_desc_t) == 24, "svsim_sequdp_desc_t size");
+_Static_assert(sizeof(svsim_seq_row_t) == 32, "svsim_seq_row_t size");
 
 void *svsim_desc_finish(svsim_desc_builder_t *b, size_t *size)
 {
@@ -370,10 +425,14 @@ void *svsim_desc_finish(svsim_desc_builder_t *b, size_t *size)
       svsim_align8(b->ccones.count * sizeof(svsim_ccone_desc_t));
    const size_t s_samp   =
       svsim_align8(b->sampled.count * sizeof(svsim_sampled_desc_t));
+   const size_t s_sequdp =
+      svsim_align8(b->sequdps.count * sizeof(svsim_sequdp_desc_t));
+   const size_t s_srows  =
+      svsim_align8(b->seq_rows.count * sizeof(svsim_seq_row_t));
    const size_t s_list   = svsim_align8(b->list.count * sizeof(uint32_t));
    const size_t s_str    = svsim_align8(b->strtab.count);
    const size_t total = s_hdr + s_nets + s_cones + s_edges + s_ccones
-      + s_samp + s_list + s_str;
+      + s_samp + s_sequdp + s_srows + s_list + s_str;
 
    char *blob = xcalloc(total);
 
@@ -399,6 +458,8 @@ void *svsim_desc_finish(svsim_desc_builder_t *b, size_t *size)
    h->shadow_bytes   = b->shadow_bytes;
    h->ccone_helpers  = b->ccone_helpers;
    h->nccone_helpers = b->nccone_helpers;
+   h->nsequdps       = b->sequdps.count;
+   h->nseq_rows      = b->seq_rows.count;
    h->total_bytes    = total;
 
    char *p = blob + s_hdr;
@@ -418,6 +479,14 @@ void *svsim_desc_finish(svsim_desc_builder_t *b, size_t *size)
       memcpy(p, b->sampled.items,
              b->sampled.count * sizeof(svsim_sampled_desc_t));
    p += s_samp;
+   if (b->sequdps.count > 0)
+      memcpy(p, b->sequdps.items,
+             b->sequdps.count * sizeof(svsim_sequdp_desc_t));
+   p += s_sequdp;
+   if (b->seq_rows.count > 0)
+      memcpy(p, b->seq_rows.items,
+             b->seq_rows.count * sizeof(svsim_seq_row_t));
+   p += s_srows;
    if (b->list.count > 0)
       memcpy(p, b->list.items, b->list.count * sizeof(uint32_t));
    p += s_list;
@@ -460,26 +529,35 @@ bool svsim_desc_parse(const void *blob, size_t size, svsim_desc_t *out,
                                         * sizeof(svsim_ccone_desc_t));
    const size_t s_samp   = svsim_align8((size_t)h->nsampled
                                         * sizeof(svsim_sampled_desc_t));
+   const size_t s_sequdp = svsim_align8((size_t)h->nsequdps
+                                        * sizeof(svsim_sequdp_desc_t));
+   const size_t s_srows  = svsim_align8((size_t)h->nseq_rows
+                                        * sizeof(svsim_seq_row_t));
    const size_t s_list   = svsim_align8((size_t)h->nlist * sizeof(uint32_t));
    const size_t s_str    = svsim_align8(h->strtab_bytes);
 
-   if (s_hdr + s_nets + s_cones + s_edges + s_ccones + s_samp
-       + s_list + s_str != size)
+   if (s_hdr + s_nets + s_cones + s_edges + s_ccones + s_samp + s_sequdp
+       + s_srows + s_list + s_str != size)
       DESC_FAIL("descriptor section sizes do not add up");
 
    const char *base = blob;
-   out->hdr     = h;
-   out->nets    = (const svsim_net_desc_t *)(base + s_hdr);
-   out->cones   = (const svsim_cone_desc_t *)(base + s_hdr + s_nets);
-   out->edges   = (const svsim_edge_desc_t *)(base + s_hdr + s_nets + s_cones);
-   out->ccones  = (const svsim_ccone_desc_t *)(base + s_hdr + s_nets + s_cones
-                                               + s_edges);
-   out->sampled = (const svsim_sampled_desc_t *)(base + s_hdr + s_nets + s_cones
-                                                 + s_edges + s_ccones);
-   out->list    = (const uint32_t *)(base + s_hdr + s_nets + s_cones + s_edges
-                                     + s_ccones + s_samp);
-   out->strtab  = base + s_hdr + s_nets + s_cones + s_edges + s_ccones
-      + s_samp + s_list;
+   out->hdr      = h;
+   out->nets     = (const svsim_net_desc_t *)(base + s_hdr);
+   out->cones    = (const svsim_cone_desc_t *)(base + s_hdr + s_nets);
+   out->edges    = (const svsim_edge_desc_t *)(base + s_hdr + s_nets + s_cones);
+   out->ccones   = (const svsim_ccone_desc_t *)(base + s_hdr + s_nets + s_cones
+                                                + s_edges);
+   out->sampled  = (const svsim_sampled_desc_t *)(base + s_hdr + s_nets + s_cones
+                                                  + s_edges + s_ccones);
+   out->sequdps  = (const svsim_sequdp_desc_t *)(base + s_hdr + s_nets + s_cones
+                                                 + s_edges + s_ccones + s_samp);
+   out->seq_rows = (const svsim_seq_row_t *)(base + s_hdr + s_nets + s_cones
+                                             + s_edges + s_ccones + s_samp
+                                             + s_sequdp);
+   out->list     = (const uint32_t *)(base + s_hdr + s_nets + s_cones + s_edges
+                                      + s_ccones + s_samp + s_sequdp + s_srows);
+   out->strtab   = base + s_hdr + s_nets + s_cones + s_edges + s_ccones
+      + s_samp + s_sequdp + s_srows + s_list;
 
    if (h->strtab_bytes == 0 || out->strtab[0] != '\0'
        || out->strtab[h->strtab_bytes - 1] != '\0')
@@ -538,8 +616,12 @@ bool svsim_desc_parse(const void *blob, size_t size, svsim_desc_t *out,
       const svsim_cone_desc_t *c = &(out->cones[i]);
       if (c->kind > SVSIM_CONE_LAST)
          DESC_FAIL("bad cone kind");
-      else if (c->chunk >= h->nchunks)
+      else if (c->sequdp == SVSIM_NONE && c->chunk >= h->nchunks)
          DESC_FAIL("bad cone chunk");
+      else if (c->sequdp != SVSIM_NONE
+               && (c->kind != SVSIM_CONE_FF || c->sequdp >= h->nsequdps
+                   || c->nwrites != 1 || c->chunk != SVSIM_CHUNK_NONE))
+         DESC_FAIL("bad sequdp cone");
       else if ((c->kind == SVSIM_CONE_FF) != (c->edge != SVSIM_NONE))
          DESC_FAIL("edge group on a non-FF cone or FF cone without one");
       else if (c->edge != SVSIM_NONE && c->edge >= h->nedges)
@@ -617,6 +699,26 @@ bool svsim_desc_parse(const void *blob, size_t size, svsim_desc_t *out,
       for (uint32_t j = 0; j < cc->ndis_nets; j++) {
          if (out->list[cc->dis_nets + j] >= h->nnets)
             DESC_FAIL("bad ccone disable net");
+      }
+   }
+
+   for (uint32_t i = 0; i < h->nsequdps; i++) {
+      const svsim_sequdp_desc_t *sd = &(out->sequdps[i]);
+      if (sd->ninputs < 1 || sd->ninputs > SVSIM_SEQUDP_MAX_INPUTS
+          || sd->nedges < 1)
+         DESC_FAIL("bad sequdp descriptor");
+      if ((uint64_t)sd->rows + sd->nrows > h->nseq_rows)
+         DESC_FAIL("sequdp rows outside seq_rows table");
+      if ((uint64_t)sd->edges + sd->nedges > h->nlist
+          || (uint64_t)sd->inputs + sd->ninputs > h->nlist)
+         DESC_FAIL("sequdp list outside the list table");
+      for (uint32_t j = 0; j < sd->nedges; j++) {
+         if (out->list[sd->edges + j] >= h->nedges)
+            DESC_FAIL("bad sequdp edge");
+      }
+      for (uint32_t j = 0; j < sd->ninputs; j++) {
+         if (out->list[sd->inputs + j] >= h->nnets)
+            DESC_FAIL("bad sequdp input");
       }
    }
 

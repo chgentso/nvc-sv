@@ -117,6 +117,8 @@ typedef struct {
                                    // (x_svsim_nba_delay)
    bool              cycle;        // On a cycle that is free of cycles at
                                    // bit level (island_proc_t bit_acyclic)
+   bool              sequdp;       // Native sequential UDP (no JIT chunk)
+   u32_list_t        seq_edges;    // Edge indices for a sequential UDP
    u32_list_t        succ;         // Combinational successors (bit level)
    u32_list_t        restore;      // SVSIM_CF_FAST: nets its 2-state
                                    // variant puts back before a deopt
@@ -387,6 +389,7 @@ static void svsim_model_free(svsim_model_t *m)
       ACLEAR(c->members);
       ACLEAR(c->reads);
       ACLEAR(c->writes);
+      ACLEAR(c->seq_edges);
       ACLEAR(c->succ);
       ACLEAR(c->restore);
    }
@@ -2161,6 +2164,30 @@ static void build_cones(svsim_model_t *m)
          }
          break;
       case IPROC_FF:
+         if (vlog_kind(ip->stmt) == V_UDP_TABLE) {
+            c.kind = SVSIM_CONE_FF;
+            c.sequdp = true;
+            c.flags |= SVSIM_CF_NO_SKIP;
+            const int nins = vlog_ports(m->body) - 1;
+            const uint32_t used = vlog_udp_svsim_seq_inputs_used(m->body);
+            for (int j = 0; j < nins; j++) {
+               if (!(used & (UINT32_C(1) << j)))
+                  continue;
+               ident_t pname = vlog_ident(vlog_ref(vlog_port(m->body, j + 1)));
+               uint32_t sig = UINT32_MAX;
+               for (uint32_t r = 0; r < ip->nreads && sig == UINT32_MAX; r++) {
+                  if (isl->sigs[ip->reads[r]].name == pname)
+                     sig = ip->reads[r];
+               }
+               assert(sig != UINT32_MAX);
+               const uint32_t e = find_edge(m, sig, SVSIM_EDGE_ANY,
+                                            c.seq_edges.count > 0);
+               APUSH(c.seq_edges, e);
+            }
+            assert(c.seq_edges.count > 0);
+            c.edge = c.seq_edges.items[0];
+            break;
+         }
          {
             c.kind = SVSIM_CONE_FF;
             const island_domain_t *dom = &(isl->domains[ip->domain_id]);
@@ -2678,8 +2705,14 @@ static void order_cones(svsim_model_t *m)
 static void assign_chunks(svsim_model_t *m)
 {
    uint32_t chunk = 0, local = 0, nodes = 0;
+   bool any = false;
    for (uint32_t i = 0; i < m->n_live; i++) {
       scone_t *c = &(m->cones.items[m->order[i]]);
+      if (c->sequdp) {
+         c->chunk = SVSIM_CHUNK_NONE;
+         c->local = 0;
+         continue;
+      }
       const uint32_t cn = (c->flags & SVSIM_CF_FAST) ? 2 * c->nodes : c->nodes;
       if (local > 0 && nodes + cn > SVSIM_CHUNK_NODES) {
          chunk++;
@@ -2688,8 +2721,9 @@ static void assign_chunks(svsim_model_t *m)
       c->chunk = chunk;
       c->local = local++;
       nodes += cn;
+      any = true;
    }
-   m->n_chunks = m->n_live > 0 ? chunk + 1 : 0;
+   m->n_chunks = any ? chunk + 1 : 0;
 }
 
 ////////////////////////////////////////////////////////////////////////////
@@ -2813,7 +2847,8 @@ static void decide_fast(svsim_model_t *m)
    const vlog_island_t *isl = m->isl;
    for (uint32_t i = 0; i < m->n_live; i++) {
       scone_t *c = &(m->cones.items[m->order[i]]);
-      if (c->report_proc_id != 0 || c->delayed || c->init || c->ndly > 0)
+      if (c->report_proc_id != 0 || c->delayed || c->init || c->ndly > 0
+          || c->sequdp)
          continue;
 
       bool four_state = false;
@@ -3186,6 +3221,40 @@ static void *build_desc(svsim_model_t *m, size_t *size)
 
       if (c->ndly > 0)
          svsim_desc_set_cone_ndly(b, id, c->ndly);
+
+      if (c->sequdp) {
+         const uint32_t nrows =
+            vlog_udp_svsim_seq_encode(m->body, NULL, NULL, NULL, NULL);
+         svsim_seq_row_t *rows LOCAL =
+            xmalloc_array(MAX(1u, nrows), sizeof(svsim_seq_row_t));
+         bool has_init = false, has_level_row = false;
+         uint8_t init_val = SVSIM_SEQ_VAL_X;
+         vlog_udp_svsim_seq_encode(m->body, rows, &has_init, &init_val,
+                                   &has_level_row);
+
+         uint32_t *se LOCAL =
+            xmalloc_array(c->seq_edges.count, sizeof(uint32_t));
+         for (uint32_t j = 0; j < c->seq_edges.count; j++)
+            se[j] = edge_desc[c->seq_edges.items[j]];
+
+         const int nins = vlog_ports(m->body) - 1;
+         uint32_t in_nets[SVSIM_SEQUDP_MAX_INPUTS];
+         const island_proc_t *ip0 = &(isl->procs[c->members.items[0]]);
+         for (int j = 0; j < nins; j++) {
+            ident_t pname = vlog_ident(vlog_ref(vlog_port(m->body, j + 1)));
+            uint32_t sig = UINT32_MAX;
+            for (uint32_t r = 0; r < ip0->nreads && sig == UINT32_MAX; r++) {
+               if (isl->sigs[ip0->reads[r]].name == pname)
+                  sig = ip0->reads[r];
+            }
+            assert(sig != UINT32_MAX);
+            in_nets[j] = m->nets[sig].desc;
+         }
+
+         svsim_desc_set_cone_sequdp(b, id, rows, nrows, se, c->seq_edges.count,
+                                    in_nets, (uint32_t)nins, has_init, init_val,
+                                    has_level_row);
+      }
 
       if (c->report_proc_id != 0)
          svsim_desc_set_cone_report_proc(b, id, c->report_proc_id);

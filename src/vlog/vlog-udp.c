@@ -19,6 +19,7 @@
 #include "ident.h"
 #include "mir/mir-node.h"
 #include "mir/mir-unit.h"
+#include "svsim/svsim.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
 #include "vlog/vlog-phase.h"
@@ -132,6 +133,7 @@ static mir_value_t vlog_udp_cmp(mir_unit_t *mu, mir_value_t left,
 
    switch (sym) {
    case 'b':
+   case 'B':
       {
          mir_value_t eq0 = mir_build_binary(mu, MIR_VEC_CASE_EQ, t_logic, left,
                                             level_map['0']);
@@ -139,7 +141,7 @@ static mir_value_t vlog_udp_cmp(mir_unit_t *mu, mir_value_t left,
                                             level_map['1']);
          mir_value_t test0 = mir_build_test(mu, eq0);
          mir_value_t test1 = mir_build_test(mu, eq1);
-         return mir_build_and(mu, test0, test1);
+         return mir_build_or(mu, test0, test1);
       }
    case '*':
       should_not_reach_here();
@@ -446,6 +448,7 @@ static void vlog_lower_seq_udp(mir_unit_t *mu, vlog_node_t udp)
       mir_value_t one = mir_const(mu, t_offset, 1);
       mir_value_t logic0 = mir_const_vec(mu, t_logic, 0, 0);
       mir_value_t logic1 = mir_const_vec(mu, t_logic, 1, 0);
+      mir_value_t logicZ = mir_const_vec(mu, t_logic, 0, 1);
       mir_value_t logicX = mir_const_vec(mu, t_logic, 1, 1);
 
       mir_value_t level_map[127];
@@ -460,7 +463,11 @@ static void vlog_lower_seq_udp(mir_unit_t *mu, vlog_node_t udp)
          mir_value_t upref = mir_build_var_upref(mu, hops, in_vars[i - 1].id);
          mir_value_t nets = mir_build_load(mu, upref);
          mir_value_t value = mir_build_load(mu, mir_build_resolved(mu, nets));
-         in_regs[i - 1] = mir_build_pack(mu, t_logic, value);
+         mir_value_t packed = mir_build_pack(mu, t_logic, value);
+         // IEEE 1800-2017 29.6: z values on UDP inputs are treated as x
+         mir_value_t is_z = mir_build_test(
+            mu, mir_build_binary(mu, MIR_VEC_CASE_EQ, t_logic, packed, logicZ));
+         in_regs[i - 1] = mir_build_select(mu, t_logic, is_z, logicX, packed);
          in_nets[i - 1] = nets;
       }
 
@@ -578,6 +585,8 @@ static void vlog_lower_seq_udp(mir_unit_t *mu, vlog_node_t udp)
          case '1':
          case 'x':
          case 'X':
+         case 'b':
+         case 'B':
             cmp = vlog_udp_cmp(mu, packed, vlog_ival(isym), level_map);
             break;
          case '?':
@@ -701,34 +710,242 @@ static bool vlog_udp_level_sym(unsigned sym, bool output)
    }
 }
 
+static bool vlog_udp_seq_level_sym(unsigned sym)
+{
+   switch (sym) {
+   case '0':
+   case '1':
+   case 'x':
+   case 'X':
+   case '?':
+   case 'b':
+   case 'B':
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool vlog_udp_seq_next_sym(unsigned sym)
+{
+   switch (sym) {
+   case '0':
+   case '1':
+   case 'x':
+   case 'X':
+   case '-':
+      return true;
+   default:
+      return false;
+   }
+}
+
+bool vlog_udp_is_seq(vlog_node_t body)
+{
+   if (vlog_kind(body) != V_INST_BODY || vlog_stmts(body) != 1)
+      return false;
+   vlog_node_t table = vlog_stmt(body, 0);
+   return vlog_kind(table) == V_UDP_TABLE && vlog_subkind(table) == V_UDP_SEQ;
+}
+
 bool vlog_udp_svsim_ok(vlog_node_t body)
 {
    if (vlog_kind(body) != V_INST_BODY || vlog_stmts(body) != 1)
       return false;
 
    vlog_node_t table = vlog_stmt(body, 0);
-   if (vlog_kind(table) != V_UDP_TABLE || vlog_subkind(table) != V_UDP_COMB
-       || vlog_stmts(table) > 0)
-      return false;   // Delay or initial value
+   if (vlog_kind(table) != V_UDP_TABLE)
+      return false;
 
    const int nports = vlog_ports(body);
-   if (nports < 2 || nports - 1 > VLOG_UDP_SVSIM_MAX_INPUTS)
+   if (vlog_subkind(table) == V_UDP_COMB) {
+      if (vlog_stmts(table) > 0)
+         return false;   // Delay or initial value
+
+      if (nports < 2 || nports - 1 > VLOG_UDP_SVSIM_MAX_INPUTS)
+         return false;
+
+      const int nentries = vlog_params(table);
+      for (int i = 0; i < nentries; i++) {
+         vlog_node_t entry = vlog_param(table, i);
+         if (vlog_kind(entry) != V_UDP_ENTRY || vlog_params(entry) != nports)
+            return false;
+         for (int j = 0; j < nports; j++) {
+            vlog_node_t sym = vlog_param(entry, j);
+            if (vlog_kind(sym) != V_UDP_LEVEL
+                || !vlog_udp_level_sym(vlog_ival(sym), j == nports - 1))
+               return false;
+         }
+      }
+
+      return true;
+   }
+
+   if (vlog_subkind(table) != V_UDP_SEQ)
+      return false;
+
+   if (vlog_udp_delay(table) != NULL)
+      return false;
+
+   vlog_node_t initial = vlog_udp_initial(table);
+   if (initial != NULL
+       && (!vlog_has_value(initial)
+           || vlog_kind(vlog_value(initial)) != V_NUMBER))
+      return false;
+
+   const int nins = nports - 1;
+   if (nins < 1 || nins > VLOG_UDP_SEQ_MAX_INPUTS)
       return false;
 
    const int nentries = vlog_params(table);
    for (int i = 0; i < nentries; i++) {
       vlog_node_t entry = vlog_param(table, i);
-      if (vlog_kind(entry) != V_UDP_ENTRY || vlog_params(entry) != nports)
+      if (vlog_kind(entry) != V_UDP_ENTRY || vlog_params(entry) != nports + 1)
          return false;
-      for (int j = 0; j < nports; j++) {
+
+      int nedges = 0;
+      for (int j = 0; j < nins; j++) {
          vlog_node_t sym = vlog_param(entry, j);
-         if (vlog_kind(sym) != V_UDP_LEVEL
-             || !vlog_udp_level_sym(vlog_ival(sym), j == nports - 1))
+         switch (vlog_kind(sym)) {
+         case V_UDP_LEVEL:
+            if (vlog_ival(sym) == '*')
+               nedges++;
+            else if (!vlog_udp_seq_level_sym(vlog_ival(sym)))
+               return false;
+            break;
+         case V_UDP_EDGE:
+            nedges++;
+            if (vlog_kind(vlog_left(sym)) != V_UDP_LEVEL
+                || vlog_kind(vlog_right(sym)) != V_UDP_LEVEL
+                || !vlog_udp_seq_level_sym(vlog_ival(vlog_left(sym)))
+                || !vlog_udp_seq_level_sym(vlog_ival(vlog_right(sym))))
+               return false;
+            break;
+         default:
             return false;
+         }
       }
+      if (nedges > 1)
+         return false;
+
+      vlog_node_t isym = vlog_param(entry, nins);
+      vlog_node_t osym = vlog_param(entry, nins + 1);
+      if (vlog_kind(isym) != V_UDP_LEVEL
+          || !vlog_udp_seq_level_sym(vlog_ival(isym))
+          || vlog_kind(osym) != V_UDP_LEVEL
+          || !vlog_udp_seq_next_sym(vlog_ival(osym)))
+         return false;
    }
 
    return true;
+}
+
+static uint8_t vlog_udp_allow_mask(unsigned sym)
+{
+   switch (sym) {
+   case '0':           return (1u << 0);
+   case '1':           return (1u << 1);
+   case 'x': case 'X': return (1u << 3);
+   case 'b': case 'B': return (1u << 0) | (1u << 1);
+   case '?':           return (1u << 0) | (1u << 1) | (1u << 3);
+   default:            should_not_reach_here();
+   }
+}
+
+uint32_t vlog_udp_svsim_seq_inputs_used(vlog_node_t body)
+{
+   assert(vlog_udp_is_seq(body));
+   vlog_node_t table = vlog_stmt(body, 0);
+   const int nins = vlog_ports(body) - 1;
+   const int nentries = vlog_params(table);
+
+   uint32_t used = 0;
+   for (int i = 0; i < nentries; i++) {
+      vlog_node_t entry = vlog_param(table, i);
+      for (int j = 0; j < nins; j++) {
+         vlog_node_t sym = vlog_param(entry, j);
+         if (vlog_kind(sym) == V_UDP_EDGE || vlog_ival(sym) != '?')
+            used |= UINT32_C(1) << j;
+      }
+   }
+
+   return used != 0 ? used : 1u;
+}
+
+uint32_t vlog_udp_svsim_seq_encode(vlog_node_t body, svsim_seq_row_t *rows,
+                                   bool *has_init, uint8_t *init_val,
+                                   bool *has_level_row)
+{
+   assert(vlog_udp_is_seq(body));
+   vlog_node_t table = vlog_stmt(body, 0);
+   const int nins = vlog_ports(body) - 1;
+   const int nentries = vlog_params(table);
+
+   if (has_init != NULL) {
+      vlog_node_t initial = vlog_udp_initial(table);
+      *has_init = (initial != NULL);
+      if (init_val != NULL) {
+         if (initial != NULL) {
+            number_t num = vlog_number(vlog_value(initial));
+            const unsigned bit = number_bit(num, 0) & 3u;
+            *init_val = (uint8_t)(bit | ((bit & 2u) >> 1));
+         }
+         else
+            *init_val = SVSIM_SEQ_VAL_X;
+      }
+   }
+
+   if (rows == NULL)
+      return (uint32_t)nentries;
+
+   bool any_level = false;
+   for (int i = 0; i < nentries; i++) {
+      vlog_node_t entry = vlog_param(table, i);
+      svsim_seq_row_t r = {};
+
+      for (int j = 0; j < nins; j++) {
+         vlog_node_t sym = vlog_param(entry, j);
+         if (vlog_kind(sym) == V_UDP_LEVEL) {
+            const unsigned val = vlog_ival(sym);
+            if (val == '*')
+               r.edge_col_mask |= UINT64_C(0xF) << (4 * j);
+            else {
+               const uint64_t rej = (~vlog_udp_allow_mask(val)) & 0xFu;
+               r.cur_reject |= rej << (4 * j);
+            }
+         }
+         else {
+            assert(vlog_kind(sym) == V_UDP_EDGE);
+            const unsigned left = vlog_ival(vlog_left(sym));
+            const unsigned right = vlog_ival(vlog_right(sym));
+            const uint64_t prej = (~vlog_udp_allow_mask(left)) & 0xFu;
+            const uint64_t crej = (~vlog_udp_allow_mask(right)) & 0xFu;
+            r.prev_reject |= prej << (4 * j);
+            r.cur_reject |= crej << (4 * j);
+            r.edge_col_mask |= UINT64_C(0xF) << (4 * j);
+         }
+      }
+
+      if (r.edge_col_mask == 0)
+         any_level = true;
+
+      r.q_allow = vlog_udp_allow_mask(vlog_ival(vlog_param(entry, nins)));
+
+      switch (vlog_ival(vlog_param(entry, nins + 1))) {
+      case '0':           r.next_val = SVSIM_SEQ_VAL_0;    break;
+      case '1':           r.next_val = SVSIM_SEQ_VAL_1;    break;
+      case 'x': case 'X': r.next_val = SVSIM_SEQ_VAL_X;    break;
+      case '-':           r.next_val = SVSIM_SEQ_VAL_HOLD; break;
+      default:            should_not_reach_here();
+      }
+
+      rows[i] = r;
+   }
+
+   if (has_level_row != NULL)
+      *has_level_row = any_level;
+
+   return (uint32_t)nentries;
 }
 
 void vlog_udp_svsim_masks(vlog_node_t body, uint64_t *ones, uint64_t *unknown)

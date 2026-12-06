@@ -402,6 +402,32 @@ typedef struct {
 // write, release); a cone that writes a net with a glitch reader, reads
 // or writes a forced net or left a glitch in its last sample is never
 // skipped.  NVC_SVSIM_ARM=0 runs every cone on each edge.
+// High bit of svsim_ffstate_t.group[1] when an FF cone (sequential UDP)
+// belongs to more than two edge groups: low bits index mgr->ff_extra_lo[]
+#define SVSIM_EG_EXTRA (UINT32_C(1) << 31)
+
+typedef struct {
+   uint32_t group;
+   uint32_t bit;
+} svsim_ff_extra_eg_t;
+
+typedef struct {
+   uint64_t                  prev_bits;   // Packed previous inputs (4 bits/in)
+   const svsim_seq_row_t    *rows;        // Rows in descriptor blob
+   uint32_t                  nrows;
+   uint32_t                  out_g;       // Global net of output q
+   uint32_t                  out_off;     // Arena word offset of output q
+   uint32_t                  out_next;    // Next-plane word offset of output q
+   uint32_t                  k;           // FF index (id - ncomb)
+   uint32_t                  in_off[SVSIM_SEQUDP_MAX_INPUTS];
+   uint8_t                   in_2s[SVSIM_SEQUDP_MAX_INPUTS];
+   uint8_t                   ninputs;
+   uint8_t                   out_2s;
+   uint8_t                   has_init;
+   uint8_t                   init_val;    // SVSIM_SEQ_VAL_{0, 1, X}
+   uint8_t                   has_level_row;
+} svsim_sequdp_rt_t;
+
 typedef struct {
    uint32_t serial;     // Delta serial of the last sample
    uint8_t  in_commit;
@@ -828,6 +854,16 @@ struct _rt_svsim_mgr {
    // Armed FF bitset per edge group (svsim_build_arming / svsim_sample_ffs)
    uint64_t       *eg_armed;     // Packed 64-bit armed bitset per edge group
    uint32_t       *ff_eg_bit;    // [2*nff] bit index in eg_armed per group[0/1]
+   uint32_t       *ff_extra_lo;  // CSR offsets for FFs with > 2 edge groups
+   svsim_ff_extra_eg_t *ff_extra_eg; // Extra (group, armed bit) pairs
+   uint32_t        n_ff_extra;   // Count of FFs with extra edge groups
+
+   // Native sequential UDP evaluators (svsim_build_sequdps / svsim_eval_sequdp)
+   svsim_sequdp_rt_t *sequdps;   // [nsequdps] per-instance runtime state
+   uint32_t       *ff_sequdp;    // [nff] 1-based index in sequdps[], or 0
+   u32_list_t      sequdp_chg;   // Indices in sequdps[] with pending commits
+   uint32_t        nsequdps;
+   uint64_t        n_sequdp_evals;
 
    // Native 1-bit table/LUT evaluators (svsim_build_luts / svsim_eval_lut)
    svsim_lut_t    *luts;         // [nluts] 64-byte aligned descriptors
@@ -1320,9 +1356,21 @@ static inline void svsim_arm(rt_svsim_mgr_t *mgr, uint32_t k)
       const uint32_t b0 = mgr->ff_eg_bit[2 * k];
       mgr->eg_armed[b0 >> 6] |= (UINT64_C(1) << (b0 & 63)) & fm;
       if (fs->group[1] != SVSIM_NONE) {
-         mgr->groups[fs->group[1]].narmed += first;
-         const uint32_t b1 = mgr->ff_eg_bit[2 * k + 1];
-         mgr->eg_armed[b1 >> 6] |= (UINT64_C(1) << (b1 & 63)) & fm;
+         if (unlikely(fs->group[1] & SVSIM_EG_EXTRA)) {
+            const uint32_t ei = fs->group[1] & ~SVSIM_EG_EXTRA;
+            for (uint32_t p = mgr->ff_extra_lo[ei];
+                 p < mgr->ff_extra_lo[ei + 1]; p++) {
+               const svsim_ff_extra_eg_t *ex = &(mgr->ff_extra_eg[p]);
+               mgr->groups[ex->group].narmed += first;
+               mgr->eg_armed[ex->bit >> 6] |=
+                  (UINT64_C(1) << (ex->bit & 63)) & fm;
+            }
+         }
+         else {
+            mgr->groups[fs->group[1]].narmed += first;
+            const uint32_t b1 = mgr->ff_eg_bit[2 * k + 1];
+            mgr->eg_armed[b1 >> 6] |= (UINT64_C(1) << (b1 & 63)) & fm;
+         }
       }
       return;
    }
@@ -1336,10 +1384,22 @@ static inline void svsim_arm(rt_svsim_mgr_t *mgr, uint32_t k)
       mgr->eg_armed[b0 >> 6] |= UINT64_C(1) << (b0 & 63);
    }
    if (fs->group[1] != SVSIM_NONE) {
-      mgr->groups[fs->group[1]].narmed++;
-      if (likely(mgr->eg_armed != NULL)) {
-         const uint32_t b1 = mgr->ff_eg_bit[2 * k + 1];
-         mgr->eg_armed[b1 >> 6] |= UINT64_C(1) << (b1 & 63);
+      if (unlikely(fs->group[1] & SVSIM_EG_EXTRA)) {
+         const uint32_t ei = fs->group[1] & ~SVSIM_EG_EXTRA;
+         for (uint32_t p = mgr->ff_extra_lo[ei];
+              p < mgr->ff_extra_lo[ei + 1]; p++) {
+            const svsim_ff_extra_eg_t *ex = &(mgr->ff_extra_eg[p]);
+            mgr->groups[ex->group].narmed++;
+            if (likely(mgr->eg_armed != NULL))
+               mgr->eg_armed[ex->bit >> 6] |= UINT64_C(1) << (ex->bit & 63);
+         }
+      }
+      else {
+         mgr->groups[fs->group[1]].narmed++;
+         if (likely(mgr->eg_armed != NULL)) {
+            const uint32_t b1 = mgr->ff_eg_bit[2 * k + 1];
+            mgr->eg_armed[b1 >> 6] |= UINT64_C(1) << (b1 & 63);
+         }
       }
    }
 }
@@ -1356,10 +1416,22 @@ static inline void svsim_disarm(rt_svsim_mgr_t *mgr, uint32_t k)
       mgr->eg_armed[b0 >> 6] &= ~(UINT64_C(1) << (b0 & 63));
    }
    if (fs->group[1] != SVSIM_NONE) {
-      mgr->groups[fs->group[1]].narmed--;
-      if (likely(mgr->eg_armed != NULL)) {
-         const uint32_t b1 = mgr->ff_eg_bit[2 * k + 1];
-         mgr->eg_armed[b1 >> 6] &= ~(UINT64_C(1) << (b1 & 63));
+      if (unlikely(fs->group[1] & SVSIM_EG_EXTRA)) {
+         const uint32_t ei = fs->group[1] & ~SVSIM_EG_EXTRA;
+         for (uint32_t p = mgr->ff_extra_lo[ei];
+              p < mgr->ff_extra_lo[ei + 1]; p++) {
+            const svsim_ff_extra_eg_t *ex = &(mgr->ff_extra_eg[p]);
+            mgr->groups[ex->group].narmed--;
+            if (likely(mgr->eg_armed != NULL))
+               mgr->eg_armed[ex->bit >> 6] &= ~(UINT64_C(1) << (ex->bit & 63));
+         }
+      }
+      else {
+         mgr->groups[fs->group[1]].narmed--;
+         if (likely(mgr->eg_armed != NULL)) {
+            const uint32_t b1 = mgr->ff_eg_bit[2 * k + 1];
+            mgr->eg_armed[b1 >> 6] &= ~(UINT64_C(1) << (b1 & 63));
+         }
       }
    }
 }
@@ -4999,6 +5071,87 @@ fallback:
    return true;
 }
 
+static inline uint64_t svsim_sequdp_pack_inputs(const rt_svsim_mgr_t *mgr,
+                                                const svsim_sequdp_rt_t *su)
+{
+   uint64_t bits = 0;
+   const uint64_t *aa = mgr->arena;
+   const uint64_t *ab = mgr->arena + mgr->arena_words;
+   for (uint32_t j = 0; j < su->ninputs; j++) {
+      const uint32_t off = su->in_off[j];
+      uint32_t v = (uint32_t)(aa[off] & 1u)
+         | (su->in_2s[j] ? 0u : (uint32_t)((ab[off] & 1u) << 1));
+      v |= (v >> 1);   // z(2) -> x(3) per IEEE 1800-2017 29.6
+      bits |= UINT64_C(1) << (4u * j + v);
+   }
+   return bits;
+}
+
+static inline uint32_t svsim_sequdp_cur_q(const rt_svsim_mgr_t *mgr,
+                                          const svsim_sequdp_rt_t *su)
+{
+   const uint64_t *aa = mgr->arena;
+   const uint64_t *ab = mgr->arena + mgr->arena_words;
+   const uint32_t v = (uint32_t)(aa[su->out_off] & 1u)
+      | (su->out_2s ? 0u : (uint32_t)((ab[su->out_off] & 1u) << 1));
+   return v | (v >> 1);
+}
+
+static inline void svsim_eval_sequdp(rt_svsim_mgr_t *mgr, uint32_t k,
+                                     svsim_ffstate_t *fs)
+{
+   if (unlikely(mgr->val1_dirty))
+      svsim_flush_val1_to_arena(mgr);
+
+   const uint32_t si = mgr->ff_sequdp[k] - 1;
+   svsim_sequdp_rt_t *su = &(mgr->sequdps[si]);
+
+   const uint64_t cur_bits = svsim_sequdp_pack_inputs(mgr, su);
+   const uint64_t prev_bits = su->prev_bits;
+   const uint64_t diff_bits = cur_bits ^ prev_bits;
+   su->prev_bits = cur_bits;
+
+   mgr->n_visits++;
+   mgr->n_sequdp_evals++;
+
+   if (diff_bits == 0)
+      return;
+
+   const uint32_t cur_q = svsim_sequdp_cur_q(mgr, su);
+   const uint8_t q_bit = (uint8_t)(1u << cur_q);
+
+   uint8_t next_val = SVSIM_SEQ_VAL_X;
+   const svsim_seq_row_t *rows = su->rows;
+   const uint32_t nrows = su->nrows;
+   for (uint32_t i = 0; i < nrows; i++) {
+      const svsim_seq_row_t *r = &(rows[i]);
+      if ((r->q_allow & q_bit)
+          && (((cur_bits & r->cur_reject) | (prev_bits & r->prev_reject)) == 0)
+          && (r->edge_col_mask == 0 || (diff_bits & r->edge_col_mask) != 0)) {
+         next_val = r->next_val;
+         break;
+      }
+   }
+
+   if (next_val == SVSIM_SEQ_VAL_HOLD)
+      return;
+
+   if (next_val == cur_q && !fs->in_commit)
+      return;
+
+   const uint32_t noff = su->out_next;
+   const uint64_t na = next_val & 1u;
+   const uint64_t nb = (next_val >> 1) & 1u;
+   mgr->arena[mgr->next_words + noff] = su->out_2s ? (na & ~nb) : na;
+   if (!su->out_2s)
+      mgr->arena[mgr->next_words + mgr->ff_words + noff] = nb;
+
+   if (!fs->in_commit) {
+      fs->in_commit = 1;
+      APUSH(mgr->sequdp_chg, si);
+   }
+}
+
 static bool svsim_sample_ffs(rt_svsim_mgr_t *mgr)
 {
    u32_list_t *trig = mgr->trig_cur;
@@ -5110,6 +5263,10 @@ static bool svsim_sample_ffs(rt_svsim_mgr_t *mgr)
                fs->serial = mgr->serial;
                svsim_disarm(mgr, k);   // Marks of its inputs from now on arm it
                mgr->n_ff_runs++;
+               if (mgr->ff_sequdp != NULL && mgr->ff_sequdp[k] != 0) {
+                  svsim_eval_sequdp(mgr, k, fs);
+                  continue;
+               }
                if (mgr->ff_lut != NULL && mgr->ff_lut[k] != 0) {
                   if (!svsim_eval_fflut(mgr, k, id, fs))
                      return false;
@@ -5174,8 +5331,12 @@ static bool svsim_sample_ffs(rt_svsim_mgr_t *mgr)
          }
          fs->serial = mgr->serial;
          svsim_disarm(mgr, k);   // Marks of its inputs from now on arm it
-         mgr->cur_ff = k;
          mgr->n_ff_runs++;
+         if (mgr->ff_sequdp != NULL && mgr->ff_sequdp[k] != 0) {
+            svsim_eval_sequdp(mgr, k, fs);
+            continue;
+         }
+         mgr->cur_ff = k;
          const bool ok = svsim_call(mgr, id, SVSIM_MODE_SAMPLE);
          mgr->cur_ff = SVSIM_NONE;
          if (!ok)
@@ -5431,6 +5592,7 @@ bool rt_svsim_has_dirty(rt_svsim_mgr_t *mgr)
 bool rt_svsim_has_commits(rt_svsim_mgr_t *mgr)
 {
    return mgr != NULL && (mgr->commits.count > 0 || mgr->ff_chg.count > 0
+                          || mgr->sequdp_chg.count > 0
                           || mgr->dnba_due.count > 0);
 }
 
@@ -5495,6 +5657,49 @@ bool svsim_commit_body(rt_svsim_mgr_t *mgr, bool finishing)
          }
       }
       mgr->ff_chg.count = 0;
+   }
+
+   if (mgr->sequdp_chg.count > 0) {
+      uint64_t *arena_a = mgr->arena;
+      uint64_t *arena_b = mgr->arena + mgr->arena_words;
+      uint64_t *next_a = mgr->arena + mgr->next_words;
+      uint64_t *next_b = mgr->arena + mgr->next_words + mgr->ff_words;
+      const bool fast_ok = mgr->nforced == 0 && mgr->cen == NULL
+         && !unlikely(svsim_tracing());
+      for (unsigned i = 0; i < mgr->sequdp_chg.count; i++) {
+         const uint32_t si = mgr->sequdp_chg.items[i];
+         const svsim_sequdp_rt_t *su = &(mgr->sequdps[si]);
+         mgr->ff[su->k].in_commit = 0;
+         const uint32_t og = su->out_g;
+         if (unlikely(mgr->hot[og].flags & SVSIM_NET_FORCED))
+            continue;
+         const uint32_t noff = su->out_next;
+         const uint32_t ooff = su->out_off;
+         const uint64_t na = next_a[noff] & 1u;
+         const uint64_t nb = su->out_2s ? 0 : (next_b[noff] & 1u);
+         bool chg;
+         if (su->out_2s) {
+            chg = arena_a[ooff] != na;
+            if (chg)
+               arena_a[ooff] = na;
+         }
+         else {
+            chg = (arena_a[ooff] != na) | (arena_b[ooff] != nb);
+            if (chg) {
+               arena_a[ooff] = na;
+               arena_b[ooff] = nb;
+            }
+         }
+         if (chg) {
+            if (mgr->val1 != NULL)
+               mgr->val1[ooff] = (uint8_t)((nb << 1) | na);
+            if (likely(fast_ok))
+               svsim_mark_fast(mgr, og);
+            else
+               svsim_mark_ex(mgr, og, false, false);
+         }
+      }
+      mgr->sequdp_chg.count = 0;
    }
 
    for (unsigned i = 0; i < mgr->commits.count; i++) {
@@ -7019,6 +7224,11 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
    svsim_delay_free(mgr);
    free(mgr->eg_armed);
    free(mgr->ff_eg_bit);
+   free(mgr->ff_extra_lo);
+   free(mgr->ff_extra_eg);
+   free(mgr->sequdps);
+   free(mgr->ff_sequdp);
+   ACLEAR(mgr->sequdp_chg);
    free(mgr->luts);
    free(mgr->lut_raw_g);
    free(mgr->disp_lut);
@@ -8589,11 +8799,51 @@ static void svsim_build_arming(rt_svsim_mgr_t *mgr, const svsim_cref_t *cref)
 
    for (uint32_t k = 0; k < nff; k++)
       mgr->ff[k].group[0] = mgr->ff[k].group[1] = SVSIM_NONE;
+   uint32_t *ff_gcnt LOCAL = xcalloc_array(MAX(nff, 1u), sizeof(uint32_t));
+   for (uint32_t i = 0; i < mgr->ngroups; i++) {
+      const svsim_egroup_t *eg = &(mgr->groups[i]);
+      for (uint32_t j = eg->mem_lo; j < eg->mem_hi; j++)
+         ff_gcnt[mgr->ffmem[j] - ncomb]++;
+   }
+   uint32_t n_extra_ffs = 0, n_extra_ents = 0;
+   for (uint32_t k = 0; k < nff; k++) {
+      if (ff_gcnt[k] > 2) {
+         n_extra_ffs++;
+         n_extra_ents += ff_gcnt[k] - 1;
+      }
+   }
+   uint32_t *extra_fill LOCAL = NULL;
+   if (n_extra_ffs > 0) {
+      mgr->n_ff_extra = n_extra_ffs;
+      mgr->ff_extra_lo = xcalloc_array(n_extra_ffs + 1, sizeof(uint32_t));
+      mgr->ff_extra_eg = xcalloc_array(n_extra_ents,
+                                       sizeof(svsim_ff_extra_eg_t));
+      extra_fill = xmalloc_array(n_extra_ffs, sizeof(uint32_t));
+      uint32_t ei = 0, off = 0;
+      for (uint32_t k = 0; k < nff; k++) {
+         if (ff_gcnt[k] > 2) {
+            mgr->ff[k].group[1] = SVSIM_EG_EXTRA | ei;
+            mgr->ff_extra_lo[ei] = off;
+            extra_fill[ei] = off;
+            off += ff_gcnt[k] - 1;
+            ei++;
+         }
+      }
+      mgr->ff_extra_lo[n_extra_ffs] = off;
+   }
    for (uint32_t i = 0; i < mgr->ngroups; i++) {
       const svsim_egroup_t *eg = &(mgr->groups[i]);
       for (uint32_t j = eg->mem_lo; j < eg->mem_hi; j++) {
          svsim_ffstate_t *fs = &(mgr->ff[mgr->ffmem[j] - ncomb]);
-         fs->group[fs->group[0] == SVSIM_NONE ? 0 : 1] = i;
+         if (fs->group[0] == SVSIM_NONE)
+            fs->group[0] = i;
+         else if (fs->group[1] == SVSIM_NONE)
+            fs->group[1] = i;
+         else {
+            assert(fs->group[1] & SVSIM_EG_EXTRA);
+            const uint32_t ei = fs->group[1] & ~SVSIM_EG_EXTRA;
+            mgr->ff_extra_eg[extra_fill[ei]++].group = i;
+         }
       }
    }
    for (uint32_t k = 0; k < nff; k++)
@@ -9670,16 +9920,22 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
       const svsim_inst_t *inst = &(mgr->insts.items[cref[c].inst]);
       const svsim_cone_desc_t *cd = &(inst->mod->desc.cones[cref[c].local]);
       svsim_disp_t *e = &(mgr->disp[id]);
-      e->fn    = inst->mod->chunk_fn[cd->chunk];
-      e->aux   = inst->mod->chunk_aux[cd->chunk];
+      if (cd->sequdp != SVSIM_NONE) {
+         e->fn  = NULL;
+         e->aux = NULL;
+      }
+      else {
+         e->fn  = inst->mod->chunk_fn[cd->chunk];
+         e->aux = inst->mod->chunk_aux[cd->chunk];
+         if (e->fn == NULL)
+            fatal_trace("svsim chunk %u of %s has no function", cd->chunk,
+                        svsim_desc_str(&(inst->mod->desc),
+                                       inst->mod->desc.hdr->name));
+      }
       e->ctx   = inst->ctx;
       e->local = cd->local;
       e->kind  = cd->kind;
       e->flags = cd->flags;
-      if (e->fn == NULL)
-         fatal_trace("svsim chunk %u of %s has no function", cd->chunk,
-                     svsim_desc_str(&(inst->mod->desc),
-                                    inst->mod->desc.hdr->name));
       mgr->cone_stmt[id] = cd->stmt;
       mgr->cone_name[id] = cd->name;
       mgr->cone_inst[id] = cref[c].inst;
@@ -9756,14 +10012,25 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
              && !(mgr->hot[g].flags & SVSIM_NET_FFW)))
          mgr->hot[g].flags |= SVSIM_NET_INITEV;
    }
+   for (uint32_t c = ncomb; c < ncones; c++) {
+      const svsim_inst_t *inst = &(mgr->insts.items[cref[c].inst]);
+      const svsim_desc_t *d = &(inst->mod->desc);
+      const svsim_cone_desc_t *cd = &(d->cones[cref[c].local]);
+      if (cd->sequdp == SVSIM_NONE)
+         continue;
+      const svsim_sequdp_desc_t *sd = &(d->sequdps[cd->sequdp]);
+      if ((sd->has_init && sd->init_val != SVSIM_SEQ_VAL_X)
+          || (!sd->has_init && sd->has_level_row)) {
+         const uint32_t og = inst->net_ids[d->list[cd->writes]];
+         mgr->hot[og].flags |= SVSIM_NET_INITEV;
+      }
+   }
    if (mgr->slink_up != NULL) {
       bool again = true;
       while (again) {
          again = false;
          for (uint32_t g = 0; g < nnets; g++) {
-            const bool g_init = (mgr->hot[g].flags & SVSIM_NET_INITEV)
-               && (mgr->net_writer[g] != SVSIM_NONE
-                   || !(mgr->hot[g].flags & SVSIM_NET_FFW));
+            const bool g_init = !!(mgr->hot[g].flags & SVSIM_NET_INITEV);
             const bool g_glitch = !!(mgr->hot[g].flags & SVSIM_NET_GLITCH);
             if (!g_init && !g_glitch)
                continue;
@@ -10222,6 +10489,16 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
       const svsim_inst_t *inst = &(mgr->insts.items[cref[c].inst]);
       const svsim_desc_t *d = &(inst->mod->desc);
       const svsim_cone_desc_t *cd = &(d->cones[cref[c].local]);
+      if (cd->sequdp != SVSIM_NONE) {
+         const svsim_sequdp_desc_t *sd = &(d->sequdps[cd->sequdp]);
+         for (uint32_t ei = 0; ei < sd->nedges; ei++) {
+            const svsim_edge_desc_t *ed =
+               &(d->edges[d->list[sd->edges + ei]]);
+            eg_ent_t ent = { inst->net_ids[ed->net], ed->edge, c, 0 };
+            APUSH(ents, ent);
+         }
+         continue;
+      }
       const svsim_edge_desc_t *ed = &(d->edges[cd->edge]);
       eg_ent_t ent = { inst->net_ids[ed->net], ed->edge, c, 0 };
       APUSH(ents, ent);
@@ -10256,6 +10533,20 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
          ents.items[j] = *p;
       }
       ents.items[j] = v;
+   }
+
+   // Deduplicate identical (net, edge, is_cc, id) entries (e.g. two ports
+   // of a sequential UDP bound to the same parent net)
+   if (ents.count > 1) {
+      uint32_t out = 1;
+      for (uint32_t i = 1; i < ents.count; i++) {
+         const eg_ent_t *a = &(ents.items[out - 1]);
+         const eg_ent_t *b = &(ents.items[i]);
+         if (a->net != b->net || a->edge != b->edge
+             || a->is_cc != b->is_cc || a->id != b->id)
+            ents.items[out++] = *b;
+      }
+      ents.count = out;
    }
 
    uint32_t nff_ents = 0, ncc_ents = 0;
@@ -11565,9 +11856,23 @@ static void svsim_build_armed_bits(rt_svsim_mgr_t *mgr)
       for (uint32_t j = eg->mem_lo; j < eg->mem_hi; j++) {
          const uint32_t k = mgr->ffmem[j] - ncomb;
          const svsim_ffstate_t *fs = &(mgr->ff[k]);
-         const uint32_t slot = (fs->group[0] == i) ? 0u : 1u;
          const uint32_t b = (eg->armed_wlo << 6) + (j - eg->mem_lo);
-         mgr->ff_eg_bit[2 * k + slot] = b;
+         if (fs->group[0] == i)
+            mgr->ff_eg_bit[2 * k] = b;
+         else if (fs->group[1] == i)
+            mgr->ff_eg_bit[2 * k + 1] = b;
+         else {
+            assert(fs->group[1] != SVSIM_NONE
+                   && (fs->group[1] & SVSIM_EG_EXTRA));
+            const uint32_t ei = fs->group[1] & ~SVSIM_EG_EXTRA;
+            for (uint32_t p = mgr->ff_extra_lo[ei];
+                 p < mgr->ff_extra_lo[ei + 1]; p++) {
+               if (mgr->ff_extra_eg[p].group == i) {
+                  mgr->ff_extra_eg[p].bit = b;
+                  break;
+               }
+            }
+         }
          if (mgr->ff_armed[k])
             mgr->eg_armed[b >> 6] |= UINT64_C(1) << (b & 63);
       }
@@ -11816,6 +12121,65 @@ static void svsim_build_val1(rt_svsim_mgr_t *mgr)
    svsim_sync_val1_all(mgr);
 }
 
+static void svsim_build_sequdps(rt_svsim_mgr_t *mgr)
+{
+   if (mgr->nff == 0 || mgr->arena == NULL)
+      return;
+
+   const uint32_t ncomb = mgr->ncomb;
+   uint32_t count = 0;
+   for (uint32_t k = 0; k < mgr->nff; k++) {
+      const uint32_t id = ncomb + k;
+      if (mgr->cone_dead != NULL && mgr->cone_dead[id])
+         continue;
+      const svsim_inst_t *inst = &(mgr->insts.items[mgr->cone_inst[id]]);
+      const svsim_cone_desc_t *cd =
+         &(inst->mod->desc.cones[mgr->cone_local[id]]);
+      if (cd->sequdp != SVSIM_NONE)
+         count++;
+   }
+   if (count == 0)
+      return;
+
+   mgr->sequdps = xcalloc_array(count, sizeof(svsim_sequdp_rt_t));
+   mgr->ff_sequdp = xcalloc_array(mgr->nff, sizeof(uint32_t));
+
+   uint32_t si = 0;
+   for (uint32_t k = 0; k < mgr->nff; k++) {
+      const uint32_t id = ncomb + k;
+      if (mgr->cone_dead != NULL && mgr->cone_dead[id])
+         continue;
+      const svsim_inst_t *inst = &(mgr->insts.items[mgr->cone_inst[id]]);
+      const svsim_desc_t *d = &(inst->mod->desc);
+      const svsim_cone_desc_t *cd = &(d->cones[mgr->cone_local[id]]);
+      if (cd->sequdp == SVSIM_NONE)
+         continue;
+
+      const svsim_sequdp_desc_t *sd = &(d->sequdps[cd->sequdp]);
+      const uint32_t og = inst->net_ids[d->list[cd->writes]];
+      svsim_sequdp_rt_t *su = &(mgr->sequdps[si]);
+      su->rows          = d->seq_rows + sd->rows;
+      su->nrows         = sd->nrows;
+      su->out_g         = og;
+      su->out_off       = mgr->hot[og].a_off;
+      su->out_next      = mgr->hot[og].next_off;
+      su->k             = k;
+      su->ninputs       = sd->ninputs;
+      su->out_2s        = net_two_state(mgr, og) ? 1 : 0;
+      su->has_init      = sd->has_init;
+      su->init_val      = sd->init_val;
+      su->has_level_row = sd->has_level_row;
+      for (uint32_t j = 0; j < sd->ninputs; j++) {
+         const uint32_t ig = inst->net_ids[d->list[sd->inputs + j]];
+         su->in_off[j] = mgr->hot[ig].a_off;
+         su->in_2s[j]  = net_two_state(mgr, ig) ? 1 : 0;
+      }
+      mgr->ff_sequdp[k] = si + 1;
+      si++;
+   }
+   mgr->nsequdps = count;
+}
+
 static void svsim_build_all(rt_svsim_mgr_t *mgr)
 {
    svsim_finish(mgr);
@@ -11828,6 +12192,7 @@ static void svsim_build_all(rt_svsim_mgr_t *mgr)
    svsim_build_luts(mgr);
    svsim_build_armed_bits(mgr);
    svsim_build_ffluts(mgr);
+   svsim_build_sequdps(mgr);
    svsim_build_val1(mgr);
 }
 
@@ -12074,6 +12439,7 @@ void rt_svsim_reset(rt_model_t *m, rt_svsim_mgr_t *mgr)
 
    mgr->t0_pending = true;
    mgr->t0_published = false;
+   mgr->sequdp_chg.count = 0;
    mgr->defer_in.count = 0;
    mgr->defer_words.count = 0;
    mgr->report_hits.count = 0;
@@ -12132,6 +12498,29 @@ static bool svsim_eval_reset_inner(rt_model_t *m, rt_svsim_mgr_t *mgr,
       }
    }
 
+   if (rc->first && mgr->nsequdps > 0) {
+      // Sequential UDPs with an initial statement set their output at time
+      // zero and emit a time-zero event when the initial value is 0 or 1
+      // (IEEE 1800-2017 29.7)
+      uint64_t *aa = mgr->arena;
+      uint64_t *ab = mgr->arena + mgr->arena_words;
+      for (uint32_t si = 0; si < mgr->nsequdps; si++) {
+         const svsim_sequdp_rt_t *su = &(mgr->sequdps[si]);
+         if (!su->has_init)
+            continue;
+         const uint32_t ooff = su->out_off;
+         const uint64_t na = su->init_val & 1u;
+         const uint64_t nb = (su->init_val >> 1) & 1u;
+         aa[ooff] = su->out_2s ? (na & ~nb) : na;
+         if (!su->out_2s)
+            ab[ooff] = nb;
+         if (mgr->val1 != NULL)
+            mgr->val1[ooff] = su->out_2s ? (uint8_t)(na & ~nb) : su->init_val;
+         if (su->init_val != SVSIM_SEQ_VAL_X)
+            svsim_mark(mgr, su->out_g);
+      }
+   }
+
    svsim_bits_t *todo = &(mgr->reset_todo), *l0 = &(mgr->l0);
    for (uint32_t w = 0; w < todo->nw; w++)
       bits_put_word(l0, w, bits_take_word(todo, w));
@@ -12158,6 +12547,52 @@ static bool svsim_eval_reset_inner(rt_model_t *m, rt_svsim_mgr_t *mgr,
          for (uint32_t k = l0->hdr->lo * 64; k <= id && ok && !again; k++)
             again = bits_test(l0, k)
                && !(mgr->disp[k].flags & SVSIM_CF_ARM_WAIT);
+      }
+      if (ok && mgr->nsequdps > 0) {
+         // Sequential UDPs without an initial statement evaluate their
+         // level-only rows at time zero (matching vlog_lower_seq_udp)
+         uint64_t *aa = mgr->arena;
+         uint64_t *ab = mgr->arena + mgr->arena_words;
+         for (uint32_t si = 0; si < mgr->nsequdps; si++) {
+            const svsim_sequdp_rt_t *su = &(mgr->sequdps[si]);
+            if (su->has_init || !su->has_level_row)
+               continue;
+            uint64_t cur_bits = 0;
+            for (uint32_t j = 0; j < su->ninputs; j++) {
+               const uint32_t off = su->in_off[j];
+               uint32_t v = (uint32_t)(aa[off] & 1u)
+                  | (su->in_2s[j] ? 0u : (uint32_t)((ab[off] & 1u) << 1));
+               v |= (v >> 1);
+               cur_bits |= UINT64_C(1) << (4u * j + v);
+            }
+            const uint32_t ooff = su->out_off;
+            uint32_t cur_q = (uint32_t)(aa[ooff] & 1u)
+               | (su->out_2s ? 0u : (uint32_t)((ab[ooff] & 1u) << 1));
+            cur_q |= (cur_q >> 1);
+            const uint8_t q_bit = (uint8_t)(1u << cur_q);
+
+            uint8_t next_val = SVSIM_SEQ_VAL_HOLD;
+            for (uint32_t r = 0; r < su->nrows; r++) {
+               const svsim_seq_row_t *row = &(su->rows[r]);
+               if (row->edge_col_mask == 0 && (row->q_allow & q_bit)
+                   && (cur_bits & row->cur_reject) == 0) {
+                  next_val = row->next_val;
+                  break;
+               }
+            }
+            if (next_val != SVSIM_SEQ_VAL_HOLD && next_val != cur_q) {
+               const uint64_t na = next_val & 1u;
+               const uint64_t nb = (next_val >> 1) & 1u;
+               aa[ooff] = su->out_2s ? (na & ~nb) : na;
+               if (!su->out_2s)
+                  ab[ooff] = nb;
+               if (mgr->val1 != NULL)
+                  mgr->val1[ooff] = su->out_2s ? (uint8_t)(na & ~nb) : next_val;
+               svsim_mark(mgr, su->out_g);
+               mgr->n_visits++;
+               again = true;
+            }
+         }
       }
       l0->hdr->lo = 0;
       if (again && svsim_count_pass(mgr, &passes))
@@ -12202,6 +12637,17 @@ bool rt_svsim_eval_reset(rt_model_t *m, rt_svsim_mgr_t *mgr, bool first,
    return svsim_run_guarded(m, mgr, svsim_eval_reset_inner, &rc);
 }
 
+static bool svsim_is_sequdp_out(const rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   if (mgr->ff_sequdp == NULL)
+      return false;
+   for (uint32_t i = mgr->ffw_lo[g]; i < mgr->ffw_lo[g + 1]; i++) {
+      if (mgr->ff_sequdp[mgr->ffw[i]] != 0)
+         return true;
+   }
+   return false;
+}
+
 static bool svsim_slink_bit0_initev(const rt_svsim_mgr_t *mgr, uint32_t g)
 {
    const svsim_net_t *n = &(mgr->nets[g]);
@@ -12219,7 +12665,8 @@ static bool svsim_slink_bit0_initev(const rt_svsim_mgr_t *mgr, uint32_t g)
       if (on->sig_off <= b0 && b0 < on->sig_off + (int32_t)oh->width) {
          return (oh->flags & SVSIM_NET_INITEV)
             && (mgr->net_writer[o] != SVSIM_NONE
-                || !(oh->flags & SVSIM_NET_FFW));
+                || !(oh->flags & SVSIM_NET_FFW)
+                || svsim_is_sequdp_out(mgr, o));
       }
    }
    return true;
@@ -12414,7 +12861,8 @@ void rt_svsim_mark_reset_edges(rt_svsim_mgr_t *mgr)
          // A variable a flip-flop assigns has no such event, whatever
          // its kernel signal records for its initial value
          const uint32_t f = mgr->hot[e->net].flags;
-         if ((f & SVSIM_NET_INITEV) && !(f & SVSIM_NET_FFW)
+         if ((f & SVSIM_NET_INITEV)
+             && (!(f & SVSIM_NET_FFW) || svsim_is_sequdp_out(mgr, e->net))
              && (mgr->disp[id].flags & SVSIM_CF_ARM_WAIT)) {
             const bool two = f & SVSIM_NET_TWO_STATE;
             mgr->sens_snap[2 * i] = two ? 0 : e->mask;
@@ -12427,6 +12875,13 @@ void rt_svsim_mark_reset_edges(rt_svsim_mgr_t *mgr)
       svsim_mark_time0(mgr);
 
    svsim_sync_all_next(mgr);
+
+   // Capture settled time-0 input values for sequential UDPs so edges count
+   // from the end of the reset passes (matching vlog_lower_seq_udp first_var)
+   for (uint32_t si = 0; si < mgr->nsequdps; si++) {
+      svsim_sequdp_rt_t *su = &(mgr->sequdps[si]);
+      su->prev_bits = svsim_sequdp_pack_inputs(mgr, su);
+   }
 
    mgr->trig_cur->count = 0;
 
@@ -12537,6 +12992,8 @@ static bool svsim_has_reset_run(const rt_svsim_mgr_t *mgr, uint32_t g)
       if (mgr->disp[mgr->cw[i]].flags & SVSIM_CF_RESET_RUN)
          return true;
    }
+   if (svsim_is_sequdp_out(mgr, g))
+      return true;
    const svsim_net_t *n = &(mgr->nets[g]);
    const svsim_hotrec_t *h = &(mgr->hot[g]);
    if (!(h->slink_in & SVSIM_SLINK_IN_UP) || n->sig == NULL || n->sig_off < 0)

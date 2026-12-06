@@ -3782,8 +3782,8 @@ static void check_gate_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
    ACLEAR(cc.active_funcs);
 }
 
-// A combinational table svsim runs (vlog_udp_svsim_ok): reads its inputs,
-// writes its output
+// A combinational or sequential table svsim runs (vlog_udp_svsim_ok):
+// reads its inputs, writes its output
 static void check_udp_proc(analyze_ctx_t *ctx, proc_meta_t *pm)
 {
    hset_t *seen = hset_new(8);
@@ -3811,7 +3811,14 @@ static void check_udp_proc(analyze_ctx_t *ctx, proc_meta_t *pm)
    hset_free(seen);
 
    pm->eligible = true;
-   pm->kind = IPROC_ASSIGN;
+   if (vlog_udp_is_seq(ctx->body)) {
+      pm->kind = IPROC_FF;
+      pm->clk_sig_idx = (int)pm->reads.items[0];
+      pm->clk_posedge = true;
+      pm->rst_sig_idx = -1;
+   }
+   else
+      pm->kind = IPROC_ASSIGN;
 }
 
 static void check_assign_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
