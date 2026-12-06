@@ -12633,6 +12633,8 @@ static void svsim_unforce(rt_svsim_mgr_t *mgr, uint32_t g)
    }
 }
 
+static bool svsim_force_wakes(rt_svsim_mgr_t *mgr, uint32_t id, uint32_t g);
+
 static void svsim_set_forced(rt_model_t *m, rt_signal_t *sig)
 {
    rt_svsim_mgr_t *mgr = *rt_svsim_model_ref(m);
@@ -12653,8 +12655,16 @@ static void svsim_set_forced(rt_model_t *m, rt_signal_t *sig)
       // A block that assigns a variable before it reads it does not have
       // it in its read set (early_stmt in svsim-lower.c), but runs again
       // when it is forced, as a block that reads it would: it computes
-      // its other outputs from the forced value
-      svsim_wake_comb_writers(mgr, g, false);
+      // its other outputs from the forced value.  One that only writes it
+      // does not (svsim_force_wakes).
+      for (uint32_t i = mgr->cw_lo[g]; i < mgr->cw_lo[g + 1]; i++) {
+         const uint32_t w = mgr->cw[i];
+         if (!svsim_force_wakes(mgr, w, g))
+            continue;
+         if (unlikely(mgr->edge_fwd && (mgr->disp[w].flags & SVSIM_CF_COPY)))
+            svsim_edge_fwd_off(mgr);
+         bits_set(&(mgr->l0), w);
+      }
    }
 
    // Every store marks from now on, so that a forced value is put back
@@ -12664,6 +12674,56 @@ static void svsim_set_forced(rt_model_t *m, rt_signal_t *sig)
          mgr->insts.items[i].ctx->mark_all = 1;
       mgr->all_marked = true;
    }
+}
+
+typedef struct {
+   vlog_node_t decl;
+   vlog_node_t ctrl;     // First event control
+   bool        found;
+} svsim_sens_find_t;
+
+static void svsim_find_ctrl_cb(vlog_node_t v, void *arg)
+{
+   svsim_sens_find_t *sf = arg;
+   if (sf->ctrl == NULL && vlog_kind(v) == V_EVENT_CONTROL)
+      sf->ctrl = v;
+}
+
+static void svsim_find_ref_cb(vlog_node_t v, void *arg)
+{
+   svsim_sens_find_t *sf = arg;
+   if (vlog_kind(v) == V_REF && vlog_has_ref(v) && vlog_ref(v) == sf->decl)
+      sf->found = true;
+}
+
+static bool svsim_force_wakes(rt_svsim_mgr_t *mgr, uint32_t id, uint32_t g)
+{
+   // Whether a force of net g, which combinational process id writes,
+   // runs the process again: the kernel runs it on an event of its event
+   // control (always_comb has its sensitivity made explicit), so a block
+   // that only writes the net does not run
+   if (mgr->disp[id].kind != SVSIM_CONE_COMB || mgr->cone_stmt[id] == SVSIM_NONE)
+      return true;
+   const svsim_inst_t *inst = &(mgr->insts.items[mgr->cone_inst[id]]);
+   const svsim_desc_t *d = &(inst->mod->desc);
+   const svsim_cone_desc_t *cd = &(d->cones[mgr->cone_local[id]]);
+   vlog_node_t body = svsim_inst_body(inst);
+   if (body == NULL || mgr->cone_stmt[id] >= vlog_stmts(body))
+      return true;
+   svsim_sens_find_t sf = {};
+   for (uint32_t w = 0; w < cd->nwrites && sf.decl == NULL; w++) {
+      const uint32_t k = d->list[cd->writes + w];
+      if (inst->net_ids[k] == g && d->nets[k].decl != SVSIM_NONE
+          && d->nets[k].decl < (uint32_t)vlog_decls(body))
+         sf.decl = vlog_decl(body, d->nets[k].decl);
+   }
+   if (sf.decl == NULL)
+      return true;
+   vlog_visit(vlog_stmt(body, mgr->cone_stmt[id]), svsim_find_ctrl_cb, &sf);
+   if (sf.ctrl == NULL)
+      return true;
+   vlog_visit(sf.ctrl, svsim_find_ref_cb, &sf);
+   return sf.found;
 }
 
 // A force from outside (VPI, $deposit-like tools) is seen at once, as the

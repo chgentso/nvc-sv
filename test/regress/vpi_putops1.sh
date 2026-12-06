@@ -76,3 +76,9 @@ grep -q '^127: kr=0010 r=0100 pr\[1\]=0011 nr\[0\]=0011 nr\[1\]=0011$' \
 # kr changes it after the put
 run release2 "137 put r[2] 0; 137 release r[3]; 137 put kr[2] 0" "wisl wf"
 grep -q '^137: kr=0111 r=1000 pr\[2\]=0011$' woff.release2
+
+# A force of a bit of a variable an always @* block writes but does not
+# read does not run the block (it waits on g and clk): the other bit
+# stays unknown
+run comb1 "1 force aa[1] 1" "wisl wf"
+grep -q '^1: clk=0 .* aa=1x ' woff.comb1

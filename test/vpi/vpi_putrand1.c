@@ -34,10 +34,11 @@ static const target_t targets[] = {
 };
 
 static const char *watched[] = {
-   "clk", "kc", "kd", "kr", "g", "r",
+   "clk", "kc", "kd", "kr", "g", "r", "aa",
    "pc[0]", "pc[1]", "pc[2]", "pc[3]", "nc[0]", "nc[1]", "nc[2]", "nc[3]",
    "pd[0]", "pd[1]", "nd[0]", "nd[1]",
    "pr[0]", "pr[1]", "pr[2]", "pr[3]", "nr[0]", "nr[1]", "nr[2]", "nr[3]",
+   "pb[0]", "pb[1]", "nb[0]", "nb[1]",
 };
 
 #define NWATCHED (sizeof(watched) / sizeof(watched[0]))

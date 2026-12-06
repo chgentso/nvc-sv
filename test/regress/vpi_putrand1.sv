@@ -3,12 +3,19 @@
 // Random sequences of puts, forces and releases from VPI
 // (test/vpi/vpi_putrand1.c) on bits of nets that continuous assignments
 // write in slices, on variables and on flip-flops.  The counters show
-// every edge of each bit of the nets.  Every engine gives the output of
-// --rtl-islands=off.
+// every edge of each bit of the nets and of a variable an always @* block
+// writes.  Every engine gives the output of --rtl-islands=off.
 
 module vpi_putrand1_cnt(input wire clk, output logic [3:0] p = 0, n = 0);
    always @(posedge clk) p <= p + 1;
    always @(negedge clk) n <= n + 1;
+endmodule
+
+// The same after time zero: a combinational variable's first value is
+// not compared here
+module vpi_putrand1_cnt1(input wire clk, output logic [3:0] p = 0, n = 0);
+   always @(posedge clk) if ($time > 0) p <= p + 1;
+   always @(negedge clk) if ($time > 0) n <= n + 1;
 endmodule
 
 module vpi_putrand1;
@@ -18,9 +25,11 @@ module vpi_putrand1;
    wire  [1:0] kd;         // One bit per assignment
    wire  [3:0] kr;         // All of it from one assignment
    logic [3:0] r = 0;      // Flip-flops
+   logic [1:0] aa;         // always @*
    wire  [3:0] pc[4], nc[4];
    wire  [3:0] pd[2], nd[2];
    wire  [3:0] pr[4], nr[4];
+   wire  [3:0] pb[2], nb[2];
 
    for (genvar i = 0; i < 2; i++) begin : gk
       assign kc[i*2 +: 2] = {2{g[i] & clk}};
@@ -40,6 +49,12 @@ module vpi_putrand1;
    for (genvar i = 0; i < 4; i++) begin : e
       vpi_putrand1_cnt u(.clk(kr[i]), .p(pr[i]), .n(nr[i]));
    end
+
+   for (genvar i = 0; i < 2; i++) begin : h
+      vpi_putrand1_cnt1 u(.clk(aa[i]), .p(pb[i]), .n(nb[i]));
+   end
+
+   always @* aa = g & {2{clk}};
 
    always @(posedge clk) r <= {r[2:0], r[3] ^ g[0]};
 
