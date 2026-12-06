@@ -283,8 +283,12 @@ static fold_state_t get_fold_state(vlog_node_t v, fold_ctx_t *ctx)
          fold_state_t state = MAX(left, right);
          return state == FOLD_CONST ? FOLD_POSSIBLE : state;
       }
-   case V_UNARY:
    case V_MIN_TYP_MAX:
+      // The component is chosen by --delay which is known when the design
+      // is elaborated
+      ctx->later++;
+      return FOLD_LATER;
+   case V_UNARY:
       {
          fold_state_t state = get_fold_state(vlog_value(v), ctx);
          return state == FOLD_CONST ? FOLD_POSSIBLE : state;

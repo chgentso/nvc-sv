@@ -49,7 +49,8 @@ module n_ff (output reg q, input c, d);
   endspecify
 endmodule
 
-// A negative hold limit delays the data by 2 ns
+// A negative hold limit delays the data by 2 ns (3 ns for --delay=max,
+// and a pulse shorter than that passes)
 module h_ff (output reg q, input c, d);
   wire c_dly, d_dly;
   reg ntf;
@@ -134,6 +135,17 @@ cat >gold_typ.txt <<'EOF2'
 27.000 q1=0
 44.000 q5=1
 EOF2
+cat >gold_max.txt <<'EOF2'
+10.000 q4=1
+10.000 q5=0
+10.000 qv=10
+11.000 q1=1
+13.000 q3=0
+26.000 qv=01
+27.000 q1=0
+44.000 q4=0
+44.000 q5=1
+EOF2
 cat >gold_notc.txt <<'EOF2'
 10.000 q3=1
 10.000 q4=1
@@ -158,5 +170,6 @@ cat >gold_nospec.txt <<'EOF2'
 EOF2
 
 check typ ""
+check max "--delay=max"
 check notc "--no-timing-checks"
 check nospec "--no-specify"

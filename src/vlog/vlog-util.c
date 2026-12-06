@@ -163,6 +163,20 @@ static vlog_node_t vlog_const_element(vlog_node_t v)
    }
 }
 
+vlog_node_t vlog_mtm_select(vlog_node_t v)
+{
+   // The minimum, typical or maximum of a min:typ:max expression is
+   // chosen by the tool (1800-2017 11.11), here by --delay
+
+   assert(vlog_kind(v) == V_MIN_TYP_MAX);
+
+   switch (opt_get_int(OPT_DELAY_SELECT)) {
+   case 1:  return vlog_left(v);
+   case 2:  return vlog_right(v);
+   default: return vlog_value(v);
+   }
+}
+
 bool vlog_get_const(vlog_node_t v, int64_t *value)
 {
    if (v == NULL)
@@ -187,6 +201,8 @@ bool vlog_get_const(vlog_node_t v, int64_t *value)
       }
    case V_REF:
       return vlog_has_ref(v) && vlog_get_const(vlog_ref(v), value);
+   case V_MIN_TYP_MAX:
+      return vlog_get_const(vlog_mtm_select(v), value);
    case V_LOCALPARAM:
    case V_PARAM_DECL:
       return vlog_has_value(v) && vlog_get_const(vlog_value(v), value);

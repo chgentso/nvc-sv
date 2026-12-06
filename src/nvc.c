@@ -1414,6 +1414,7 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
    meta.island_spec = opt_get_int(OPT_ISLAND_SPEC);
    meta.no_specify = opt_get_int(OPT_NO_SPECIFY);
    meta.no_timing_checks = opt_get_int(OPT_NO_TIMING_CHECKS);
+   meta.delay_select = opt_get_int(OPT_DELAY_SELECT);
    meta.two_state_time0 = opt_get_int(OPT_TWO_STATE_TIME0)
       && meta.two_state != TWO_STATE_OFF;
 
@@ -1964,6 +1965,7 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
    // Part of the code depends on these options: as elaborated
    opt_set_int(OPT_NO_SPECIFY, meta->no_specify);
    opt_set_int(OPT_NO_TIMING_CHECKS, meta->no_timing_checks);
+   opt_set_int(OPT_DELAY_SELECT, meta->delay_select);
 
    wave_dumper_t *dumper = NULL;
    if (wave_fname != NULL) {
@@ -3462,8 +3464,9 @@ static void usage(void)
              "timing checks ($setup, $hold, $recovery, $removal, ...) and "
              "their notifier updates (default: checked)" },
            { "--delay=min|typ|max",
-             "Use the minimum, typical or maximum value of the min:typ:max "
-             "delays of module paths (default: typ)" },
+             "Use the minimum, typical or maximum value of every "
+             "min:typ:max expression: delays of gates, nets, assignments, "
+             "module paths and timing check signals (default: typ)" },
            { "--island-spec, --no-island-spec",
              "Enable/disable speculative two-state variants of RTL islands "
              "(default on; override with NVC_ISLAND_SPEC=0)" },

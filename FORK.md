@@ -198,8 +198,9 @@ details of each option.  Known limits are in [TODO.md](TODO.md).
   evaluated by default.  A path delay replaces a shorter distributed delay
   at the output, the larger is used (30.6), and a pulse shorter than the
   reject limit (the delay unless `PATHPULSE$` says otherwise) is rejected.
-  `--delay=min|typ|max` chooses the value of a `min:typ:max` delay (default
-  `typ`).  `--no-timing-checks` skips the checks and their notifier updates
+  `--delay=min|typ|max` chooses the value of every `min:typ:max` expression
+  (delays of gates, nets, assignments and statements, paths, parameters;
+  default `typ`; widths use `typ` when a unit is analysed).  `--no-timing-checks` skips the checks and their notifier updates
   and keeps the path delays; `--no-specify` ignores the whole block.  They
   are elaboration options (also accepted globally).  The path delays of an
   instance are kept in its output port connection, not in the body shared

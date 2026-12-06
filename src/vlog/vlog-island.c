@@ -3237,7 +3237,8 @@ static bool check_expr(check_ctx_t *cc, vlog_node_t v)
          fail_proc(cc, IPROC_EJ_UNSUPPORTED_EXPR);
          return false;
       }
-      return check_expr(cc, vlog_value(v));
+      return check_expr(cc, vlog_kind(v) == V_MIN_TYP_MAX
+                        ? vlog_mtm_select(v) : vlog_value(v));
 
    case V_BINARY:
       if (vlog_is_real(v)) {
@@ -3746,12 +3747,12 @@ static bool delayed_assign_ok(analyze_ctx_t *ctx, vlog_node_t s)
    if (vlog_params(s) > 0)
       return false;   // Strength
 
-   vlog_node_t delay = vlog_delay(s);
    // A delayed timing check signal passes pulses shorter than the delay
    // but the update here is cancelled by a later one
    if (vlog_kind(s) == V_ASSIGN && (vlog_flags(s) & VLOG_F_TCHECK_DELAY))
       return false;
 
+   vlog_node_t delay = vlog_delay(s);
    if (vlog_kind(delay) != V_DELAY_CONTROL
        || !delay_expr_const(vlog_value(delay)))
       return false;
@@ -6158,7 +6159,9 @@ static bool sv_expr_reads_overlap_sig(const analyze_ctx_t *ctx, vlog_node_t v,
    case V_UNARY:
    case V_CAST:
    case V_MIN_TYP_MAX:
-      return sv_expr_reads_overlap_sig(ctx, vlog_value(v), gsig, pm);
+      return sv_expr_reads_overlap_sig(ctx, vlog_kind(v) == V_MIN_TYP_MAX
+                                       ? vlog_mtm_select(v) : vlog_value(v),
+                                       gsig, pm);
    case V_BINARY:
    case V_INSIDE_RANGE:
       return sv_expr_reads_overlap_sig(ctx, vlog_left(v), gsig, pm)
@@ -7575,7 +7578,8 @@ static bool ccone_check_expr(ccone_expr_ctx_t *ec, vlog_node_t v)
    case V_UNARY:
    case V_CAST:
    case V_MIN_TYP_MAX:
-      return ccone_check_expr(ec, vlog_value(v));
+      return ccone_check_expr(ec, vlog_kind(v) == V_MIN_TYP_MAX
+                              ? vlog_mtm_select(v) : vlog_value(v));
 
    case V_BINARY:
       return ccone_check_expr(ec, vlog_left(v))

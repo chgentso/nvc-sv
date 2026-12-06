@@ -13044,7 +13044,7 @@ static mir_value_t vlog_lower_with_context_1(vlog_gen_t *g, vlog_node_t v,
          return res;
       }
    case V_MIN_TYP_MAX:
-      return vlog_lower_with_context(g, vlog_value(v), context);
+      return vlog_lower_with_context(g, vlog_mtm_select(v), context);
    case V_CONCAT:
       if (vlog_params(v) == 0) {
          if (mir_is_null(context)
@@ -41872,6 +41872,7 @@ static void vlog_lower_assign_process(vlog_gen_t *g, vlog_node_t v)
             reject = mir_const(g->mu, mir_time_type(g->mu), 0);
          mir_build_sched_waveform(g->mu, nets, lvalues[i].count, src, reject,
                                   after);
+      }
    }
 
    if (polled) {

@@ -24,6 +24,7 @@ bool vlog_is_net(vlog_node_t v);
 unsigned vlog_dimensions(vlog_node_t v);
 vlog_node_t vlog_gate_dimension(vlog_node_t gate);
 bool vlog_get_const(vlog_node_t v, int64_t *value);
+vlog_node_t vlog_mtm_select(vlog_node_t v);   // Component chosen by --delay
 int64_t vlog_must_be_const(vlog_node_t v);
 bool vlog_is_const(vlog_node_t v);
 bool vlog_is_up(vlog_node_t v);

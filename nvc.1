@@ -916,13 +916,14 @@ register inputs change at the clock edge in a zero-delay simulation.
 Also accepted as a global option.
 .\" --delay
 .It Fl \-delay Ns = Ns Cm min Ns | Ns Cm typ Ns | Ns Cm max
-Choose the minimum, typical or maximum value of the
+Choose the minimum, typical or maximum value of every
 .Cm min:typ:max
-delays of module paths in
+expression: the delays of gates, nets, continuous assignments and
+procedural statements, those of module paths in
 .Cm specify
-blocks, including those given by
+blocks, and parameters and
 .Cm specparam
-values.
+values with such a value.
 The default is
 .Cm typ .
 Also accepted as a global option.
