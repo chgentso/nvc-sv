@@ -371,19 +371,41 @@ class NlGen:
                                 [SPMap(f, a) for f, a in ports],
                                 [SLParam(k, v) for k, v in params]))
 
+    def lutp(self):
+        """A table cell with module paths: a delayed net must change once
+        per time step (a zero-delay glitch on its inputs gives engine
+        dependent delays), so it reads and is a "q" net of depth below 2"""
+        r = self.rng
+        cand = [(n, dp) for n, dp in self.q if dp < 2]
+        if len(cand) < 4:
+            return False
+        if r.chance(40):
+            ins = [r.choice(cand) for _ in range(2)]
+            o = self.net("l", "q", max(dp for _, dp in ins) + 1)
+            self.inst("fz_lut2p", [("o", o), ("i0", ins[0][0]),
+                                   ("i1", ins[1][0])],
+                      [("init", r.below(16))])
+        else:
+            ins = [r.choice(cand) for _ in range(4)]
+            o = self.net("l", "q", max(dp for _, dp in ins) + 1)
+            self.inst("fz_lut4p", [("o", o)] +
+                      [("i%d" % i, ins[i][0]) for i in range(4)],
+                      [("init", r.below(1 << 16))])
+        return True
+
     def lut(self):
         r = self.rng
-        p = "p" if self.paths and r.chance(80) else ""
+        if self.paths and r.chance(70) and self.lutp():
+            return
         if r.chance(40):
             ins = [self.any_net() for _ in range(2)]
             o = self.net("l", "c", reads=ins)
-            self.inst("fz_lut2" + p, [("o", o), ("i0", ins[0]),
-                                      ("i1", ins[1])],
+            self.inst("fz_lut2", [("o", o), ("i0", ins[0]), ("i1", ins[1])],
                       [("init", r.below(16))])
         else:
             ins = [self.any_net() for _ in range(4)]
             o = self.net("l", "c", reads=ins)
-            self.inst("fz_lut4" + p, [("o", o)] +
+            self.inst("fz_lut4", [("o", o)] +
                       [("i%d" % i, ins[i]) for i in range(4)],
                       [("init", r.below(1 << 16))])
 
