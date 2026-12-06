@@ -3824,6 +3824,7 @@ wave_arrdiff1   shell
 wave_vlog_mem4  shell
 wave_vlog_mem5  shell
 vlog_sampled_proc2 verilog
+vlog_sampled_assign1 shell
 vlog_force_struct1 verilog
 vlog_crv_objsize2 verilog
 vlog_crv_reduce_with verilog

@@ -4907,6 +4907,8 @@ static type_mask_t vlog_check_sys_fcall(vlog_node_t v)
    ident_t id = vlog_ident(v);
    if (id == ident_new("$cast"))
       return vlog_check_cast_call(v);
+   else if (id == ident_new("$sampled") && vlog_params(v) == 1)
+      return vlog_check_expr(vlog_param(v, 0)) & ~TM_CONST;
    else if (id == ident_new("$process_self"))
       return TM(DT_PROCESS) | TM_CLASS;
    else if (id == ident_new("$countbits") || id == ident_new("$countones")

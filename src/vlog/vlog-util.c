@@ -2547,6 +2547,10 @@ vlog_node_t vlog_get_type(vlog_node_t v)
       }
    case V_THIS:
       return vlog_has_type(v) ? vlog_type(v) : NULL;
+   case V_SYS_FCALL:
+      if (vlog_sampled_value_call(v))
+         return vlog_get_type(vlog_param(v, 0));
+      return NULL;
    case V_COND_EXPR:
       {
          // Only of interest when the operands are not integral

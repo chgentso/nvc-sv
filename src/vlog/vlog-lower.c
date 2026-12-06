@@ -185,6 +185,7 @@ typedef struct {
    hash_t        *ccone_sampled_map;     // $sampled.x decl -> orig decl x
    mir_value_t    ccone_hist_state;      // Arena buffer for C-cone history slots
    bool           sens_clear;
+   bool           sens_unsample;
    vlog_node_t    static_ctrl;
    struct {
       vlog_node_t expr;
@@ -2112,6 +2113,19 @@ static mir_value_t vlog_lower_select_index(vlog_gen_t *g, vlog_node_t index)
    return vlog_lower_rvalue(g, index);
 }
 
+static vlog_node_t vlog_sampled_source(vlog_node_t d)
+{
+   // The source declaration or hierarchical reference a $sampled.* copy
+   // is made from (see sample_rewrite_cb)
+
+   if (vlog_kind(d) == V_VAR_DECL
+       && ident_starts_with(vlog_ident(d), ident_new("$sampled."))
+       && vlog_has_ref(d))
+      return vlog_ref(d);
+
+   return NULL;
+}
+
 static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
 {
    PUSH_DEBUG_INFO(g->mu, v);
@@ -2138,6 +2152,14 @@ static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
             vlog_node_t orig = hash_get(g->ccone_sampled_map, decl);
             if (orig != NULL)
                decl = orig;
+         }
+         else if (g->sens_unsample) {
+            vlog_node_t orig = vlog_sampled_source(decl);
+            if (orig != NULL) {
+               if (vlog_kind(orig) == V_HIER_REF)
+                  return vlog_lower_select(g, orig);
+               decl = orig;
+            }
          }
          vlog_node_t array_decl = decl;   // Port declaration has the ranges
          switch (vlog_kind(decl)) {
@@ -15597,8 +15619,12 @@ static void vlog_lower_poll_expr(vlog_gen_t *g, vlog_node_t expr)
    // A condition is evaluated again each time it is polled so a missing
    // key of an associative array is not reported again
    const bool quiet = g->quiet_assoc;
+   const bool prev_unsample = g->sens_unsample;
    g->quiet_assoc = true;
+   if (!g->in_sva)
+      g->sens_unsample = true;
    vlog_lower_poll_expr_inner(g, expr);
+   g->sens_unsample = prev_unsample;
    g->quiet_assoc = quiet;
 }
 
@@ -21233,6 +21259,12 @@ static mir_value_t vlog_link_property(vlog_gen_t *g, mir_value_t base,
 
 static mir_value_t vlog_lower_decl_ptr(vlog_gen_t *g, vlog_node_t decl)
 {
+   if (g->sens_unsample) {
+      vlog_node_t orig = vlog_sampled_source(decl);
+      if (orig != NULL && vlog_kind(orig) != V_HIER_REF)
+         decl = orig;
+   }
+
    int hops;
    mir_value_t var = mir_search_object(g->mu, decl, &hops);
 
@@ -40367,6 +40399,10 @@ static void vlog_sensitivity_event(vlog_gen_t *g, mir_value_t on,
 
 static void vlog_lower_sensitivity(vlog_gen_t *g, vlog_node_t v)
 {
+   const bool prev_unsample = g->sens_unsample;
+   if (!g->in_sva)
+      g->sens_unsample = true;
+
    const vlog_kind_t kind = vlog_kind(v);
    switch (kind) {
    case V_REF:
@@ -40533,6 +40569,8 @@ static void vlog_lower_sensitivity(vlog_gen_t *g, vlog_node_t v)
    default:
       CANNOT_HANDLE(v);
    }
+
+   g->sens_unsample = prev_unsample;
 }
 
 static void vlog_lower_initial_x(vlog_gen_t *g, vlog_node_t v)

@@ -29010,6 +29010,7 @@ static vlog_node_t sample_rewrite_cb(vlog_node_t v, void *ctx)
          s = vlog_new(V_VAR_DECL);
          vlog_set_ident(s, ident_prefix(ident_new("$sampled"), key, '.'));
          vlog_set_type(s, vlog_type(d));
+         vlog_set_ref(s, v);
          vlog_set_loc(s, vlog_loc(v));
          vlog_add_decl(sc->mod, s);
 
@@ -29063,6 +29064,7 @@ static vlog_node_t sample_rewrite_cb(vlog_node_t v, void *ctx)
       s = vlog_new(V_VAR_DECL);
       vlog_set_ident(s, ident_prefix(ident_new("$sampled"), vlog_ident(d), '.'));
       vlog_set_type(s, vlog_type(d));
+      vlog_set_ref(s, d);
       vlog_set_loc(s, vlog_loc(d));
 
       if (vlog_kind(d) == V_PORT_DECL) {
@@ -29639,17 +29641,13 @@ typedef struct {
 
 static bool sample_proc_skip(vlog_node_t v)
 {
-   // A continuous assignment is sensitive to what it reads so would wait
-   // for the copy instead of the variable.  The implicit sensitivity list
-   // of always_comb, always_latch and always @* has the variable the copy
-   // is made from instead (see build_sensitivity).
+   // Concurrent assertions and their action blocks were already sampled
+   // with the assertion.  Procedural blocks (always_comb, always_latch,
+   // always @*) and continuous assignments get their sensitivity from the
+   // source variable rather than the $sampled.* copy (see build_sensitivity
+   // and vlog_lower_sensitivity).
 
-   switch (vlog_kind(v)) {
-   case V_ASSIGN:
-      return true;
-   default:
-      return clksmp_is_concurrent(v);
-   }
+   return clksmp_is_concurrent(v);
 }
 
 static void sample_proc_pre_cb(vlog_node_t v, void *ctx)
@@ -29661,10 +29659,9 @@ static void sample_proc_pre_cb(vlog_node_t v, void *ctx)
 
 static vlog_node_t sample_proc_post_cb(vlog_node_t v, void *ctx)
 {
-   // $sampled in procedural code also gives the value of its argument in
-   // the Preponed region (16.5.1, 16.9.3).  Those in concurrent assertions
-   // and their action blocks were done with the assertion, and those in
-   // continuous assignments keep the current value.
+   // $sampled outside assertions gives the value of its argument in the
+   // Preponed region (16.5.1, 16.9.3).  Those in concurrent assertions
+   // and their action blocks were done with the assertion.
 
    sample_proc_t *sp = ctx;
    if (sample_proc_skip(v))
