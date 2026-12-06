@@ -3867,3 +3867,4 @@ vlog_deassign_star1 verilog
 vlog_udp_init_event1 verilog
 vlog_net_self_init1 verilog
 svsim_specify1  shell
+vlog_udp_edge_loop1 verilog
