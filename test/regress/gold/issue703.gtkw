@@ -1,6 +1,21 @@
 -/
 [color] 4
 issue703.s
+-t:
+[color] 4
+issue703.t[1].x
+[color] 4
+issue703.t[1].y
+-t:
+[color] 4
+issue703.t[2].x
+[color] 4
+issue703.t[2].y
+-t:
+[color] 4
+issue703.t[3].x
+[color] 4
+issue703.t[3].y
 -/u/
 -r:
 -r.p:

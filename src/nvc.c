@@ -1695,6 +1695,8 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
    const char   *pli_plugins = NULL;
    const char   *status_fname = NULL;
    bool          clear_jit_cache = false;
+   bool          dump_arrays_unbounded = false;
+   bool          dump_arrays_bits_set = false;
 
    static bool have_run = false;
    if (have_run)
@@ -1804,10 +1806,14 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
          }
          break;
       case 'a':
-         if (optarg == NULL)
+         if (optarg == NULL) {
             opt_set_int(OPT_DUMP_ARRAYS, INT_MAX);
-         else
+            dump_arrays_unbounded = true;
+         }
+         else {
             opt_set_int(OPT_DUMP_ARRAYS, parse_int(optarg));
+            dump_arrays_unbounded = false;
+         }
          break;
       case 'B':
          opt_set_int(OPT_DEBUG_STMTS, 1);
@@ -1864,6 +1870,7 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
          // Zero for no limit
          opt_set_size(OPT_DUMP_ARRAYS_BITS,
                       strcmp(optarg, "0") == 0 ? 0 : parse_size(optarg));
+         dump_arrays_bits_set = true;
          break;
       case OPT_CLI_STATUS_FILE:
          if (*optarg == '\0')
@@ -1874,6 +1881,9 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
          should_not_reach_here();
       }
    }
+
+   if (dump_arrays_unbounded && !dump_arrays_bits_set)
+      opt_set_size(OPT_DUMP_ARRAYS_BITS, 0);
 
    if (clear_jit_cache)
       jit_cache_clear();
@@ -3451,7 +3461,8 @@ static void usage(void)
              "List the visibility of every signal and why" },
            { "--dump-arrays[=N]",
              "Include nested arrays and SystemVerilog memories with up to N "
-             "elements in waveform dump" },
+             "elements in waveform dump (default: on within "
+             "--dump-arrays-bits; no N for all sizes; 0 to disable)" },
            { "--dump-arrays-bits=N",
              "Leave out of the waveform dump arrays of more than N bits "
              "(default 1M, 16 times as many in total; 0 for no limit)" },

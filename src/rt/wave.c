@@ -342,7 +342,7 @@ static bool should_dump_array(wave_dumper_t *wd, rt_scope_t *scope,
    if (warned)
       return false;
 
-   notef("arrays of composite types such as %pT are not dumped by default, "
+   notef("arrays of composite types such as %pT are not dumped; "
          "pass $bold$--dump-arrays$$ to include these in the waveform dump",
          tree_type(where));
 
@@ -1691,9 +1691,11 @@ static fst_data_t *fst_port_source(wave_dumper_t *wd, rt_scope_t *scope,
          decl = vlog_ref(decl);
 
       fst_data_t *pd = hash_get(wd->vlog_data, decl);
-      if (pd == NULL && sel != NULL && vlog_kind(sel) == V_BIT_SELECT
-          && vlog_params(sel) == 1 && vlog_ranges(decl) == 1
-          && vlog_kind(decl) != V_PORT_DECL) {
+      if (sel != NULL && vlog_ranges(decl) > 0) {
+         if (vlog_kind(sel) != V_BIT_SELECT || vlog_params(sel) != 1
+             || vlog_ranges(decl) != 1 || vlog_kind(decl) == V_PORT_DECL)
+            return NULL;
+
          // Element of an unpacked array
          int64_t dleft, dright, index;
          const unsigned esize = vlog_size(vlog_type(decl));

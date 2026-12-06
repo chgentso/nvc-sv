@@ -25,6 +25,7 @@
 #include <strings.h>
 #include <assert.h>
 #include <ctype.h>
+#include <limits.h>
 
 typedef enum {
    OPT_KIND_UNDEF,
@@ -280,7 +281,7 @@ void set_default_options(void)
    opt_set_int(OPT_MISSING_BODY, 1);
    opt_set_int(OPT_IEEE_WARNINGS, IEEE_WARNINGS_ON);
    opt_set_size(OPT_ARENA_SIZE, 1 << 24);
-   opt_set_int(OPT_DUMP_ARRAYS, 0);
+   opt_set_int(OPT_DUMP_ARRAYS, INT_MAX);
    opt_set_size(OPT_DUMP_ARRAYS_BITS, 1 << 20);
    opt_set_str(OPT_OBJECT_VERBOSE, getenv("NVC_OBJECT_VERBOSE"));
    opt_set_str(OPT_GC_VERBOSE, getenv("NVC_GC_VERBOSE") DEBUG_ONLY(?: "1"));
