@@ -105,6 +105,7 @@ typedef struct {
    uint32_t          report_proc_id; // 1-based engine proc id for R-cone, else 0
    bool              dead;         // Merged into another cone
    bool              has_comb;     // Contains a combinational process
+   bool              has_nba;      // Combinational process with NBAs
    bool              unique;       // Has unique/unique0/priority checks
    bool              delayed;      // Continuous assignment with a delay:
                                    // the runtime updates its net later
@@ -2151,6 +2152,7 @@ static void build_cones(svsim_model_t *m)
       case IPROC_COMB:
          c.kind = SVSIM_CONE_COMB;
          c.has_comb = true;
+         c.has_nba = ip->has_nba;
          if (ip->arm_off != 0)
             c.flags |= SVSIM_CF_ARM_WAIT;
          if (vlog_kind(ip->stmt) == V_ALWAYS) {
@@ -2474,7 +2476,7 @@ static bool mergeable(const scone_t *c)
    // Only cones that run at time zero and have no state of their own
    return c->kind != SVSIM_CONE_FF && (c->flags & SVSIM_CF_RESET_RUN)
       && !(c->flags & (SVSIM_CF_ARM_WAIT | SVSIM_CF_SELF_READ))
-      && !c->unique && !c->delayed && !c->init && !c->cycle;
+      && !c->unique && !c->delayed && !c->init && !c->cycle && !c->has_nba;
 }
 
 // The single cone reading every net u writes, if all are hidden
@@ -2614,7 +2616,7 @@ static void compute_levels(svsim_model_t *m, const u32_list_t *topo)
          s->level = MAX(s->level, c->level + 1);
          // A region is evaluated straight through when one of its inputs
          // changes: an initial block runs only once
-         if (is_latency0(c) && is_latency0(s) && !c->init) {
+         if (is_latency0(c) && is_latency0(s) && !c->init && !c->has_nba) {
             s->rlevel = MAX(s->rlevel, c->rlevel + 1);
             const uint32_t a = uf_find(cones, topo->items[i], true);
             const uint32_t b = uf_find(cones, c->succ.items[j], true);
@@ -2851,7 +2853,7 @@ static void decide_fast(svsim_model_t *m)
    for (uint32_t i = 0; i < m->n_live; i++) {
       scone_t *c = &(m->cones.items[m->order[i]]);
       if (c->report_proc_id != 0 || c->delayed || c->init || c->ndly > 0
-          || c->sequdp)
+          || c->has_nba || c->sequdp)
          continue;
 
       bool four_state = false;

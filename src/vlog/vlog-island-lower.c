@@ -445,7 +445,8 @@ static bool m2_proc_eligible(const vlog_island_t *isl,
       .pattern_keys    = hset_new(16),
       .allowed_timings = hset_new(4),
       .checked_funcs   = hset_new(8),
-      .allow_nbassign  = (ip->kind == IPROC_FF),
+      .allow_nbassign  = (ip->kind == IPROC_FF
+                          || (ip->kind == IPROC_COMB && ip->has_nba)),
       .allow_dly_nba   = (ip->kind == IPROC_FF && ip->ndly_writes > 0),
       .ok              = true,
    };

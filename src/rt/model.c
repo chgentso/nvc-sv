@@ -6376,7 +6376,7 @@ static void model_cycle_body(rt_model_t *m)
             deferq_swap(&m->reschedq, &m->nonblockq);
             deferq_run(m, &m->nonblockq);
          }
-         if (rt_svsim_has_dirty(m->svsim))
+         if (rt_svsim_has_dirty(m->svsim) || rt_svsim_has_commits(m->svsim))
             m->quiet.next_is_delta = true;
       }
       (void)mtp_enter(MTP_OTHER);

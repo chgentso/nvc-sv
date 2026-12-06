@@ -267,6 +267,10 @@ typedef struct {
    // continuous assignment (z -> 0 / z -> 1).  Owned by svsim whenever
    // this assignment is lowered as a cone.
    vlog_node_t        elided_pull;
+   // Only from vlog_island_analyze_flat, of IPROC_COMB: the combinational
+   // block contains one or more delay-free non-blocking assignments, lowered
+   // via x_svsim_nba_delay(..., 0) to commit in SVSIM_SLOT_NBA.
+   bool               has_nba;
 } island_proc_t;
 
 // State word of an island_proc_t run guard

@@ -3298,6 +3298,8 @@ static bool svsim_dnba_store(rt_svsim_mgr_t *mgr, const svsim_dnba_t *u)
 {
    const uint32_t g = u->net;
    const svsim_hotrec_t *h = &(mgr->hot[g]);
+   if (unlikely(h->flags & SVSIM_NET_FORCED))
+      return false;
    const bool two = !!(h->flags & SVSIM_NET_TWO_STATE);
    uint64_t a[2], b[2];
    const uint32_t w0 = u->lsb / 64, w1 = (u->lsb + u->width - 1) / 64;
@@ -3344,6 +3346,8 @@ static bool svsim_dnba_store(rt_svsim_mgr_t *mgr, const svsim_dnba_t *u)
       if (!two)
          net_b(mgr, g)[w] = b[w - w0];
    }
+   if (mgr->val1 != NULL && h->width == 1 && mgr->nets[g].nelems == 1)
+      svsim_sync_val1_net(mgr, g);
    return true;
 }
 

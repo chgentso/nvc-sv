@@ -17485,7 +17485,8 @@ static void vlog_lower_non_blocking_assignment(vlog_gen_t *g, vlog_node_t v)
    // A non-blocking assignment of an svsim flip-flop cone with a constant
    // intra-assignment delay (island_proc_t dly_writes): the runtime makes
    // the update when the delay has passed (x_svsim_nba_delay)
-   const bool svsim_dly = any_island && g->svsim != NULL && vlog_has_delay(v);
+   const bool svsim_dly = any_island && g->svsim != NULL
+      && (vlog_has_delay(v) || g->in_island_comb);
 
    if (any_island) {
       for (int i = 0, offset = 0; i < nlvalues;

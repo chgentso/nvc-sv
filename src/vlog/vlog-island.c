@@ -129,6 +129,7 @@ typedef struct {
    bool                       report_comb;
    bool                       delayed;
    bool                       init;         // See island_proc_t
+   bool                       has_nba;      // See island_proc_t
    bool                       is_tri_pull;
    bool                       elided_pull_proc;
    vlog_node_t                elided_pull;  // See island_proc_t
@@ -2315,6 +2316,7 @@ typedef struct {
    hset_t                     *write_set;
    A(vlog_node_t)              active_funcs;
    bool                        allow_nbassign;
+   bool                        comb_nba_mode;
    bool                        allow_mod_bassign;
    bool                        allow_report;
    bool                        saw_report;
@@ -3359,6 +3361,35 @@ static bool check_expr(check_ctx_t *cc, vlog_node_t v)
    }
 }
 
+static bool comb_nba_lvalue_ok(const analyze_ctx_t *ctx, vlog_node_t tgt)
+{
+   switch (vlog_kind(tgt)) {
+   case V_CONCAT:
+      for (int i = 0; i < vlog_params(tgt); i++) {
+         if (!comb_nba_lvalue_ok(ctx, vlog_param(tgt, i)))
+            return false;
+      }
+      return vlog_params(tgt) > 0;
+   case V_BIT_SELECT:
+      return comb_nba_lvalue_ok(ctx, vlog_value(tgt));
+   case V_PART_SELECT:
+      if (vlog_subkind(tgt) != V_RANGE_CONST)
+         return false;
+      return comb_nba_lvalue_ok(ctx, vlog_value(tgt));
+   case V_REF:
+      {
+         if (!vlog_has_ref(tgt))
+            return false;
+         const int idx = find_sig_idx(ctx, vlog_ref(tgt));
+         return idx >= 0 && ctx->sigs[idx].eligible
+            && ctx->sigs[idx].nelems == 1
+            && ctx->sigs[idx].width >= 1 && ctx->sigs[idx].width <= 64;
+      }
+   default:
+      return false;
+   }
+}
+
 static bool check_stmt(check_ctx_t *cc, vlog_node_t v)
 {
    if (v == NULL)
@@ -3444,9 +3475,22 @@ static bool check_stmt(check_ctx_t *cc, vlog_node_t v)
             return false;
          }
          int dly_sig = -1;
-         if (vlog_has_delay(v)
-             && (vlog_kind(v) != V_NBASSIGN || !cc->ctx->flat || cc->in_func
-                 || (dly_sig = delayed_nba_target(cc->ctx, v)) < 0)) {
+         if (cc->comb_nba_mode) {
+            if (vlog_kind(v) != V_NBASSIGN || cc->in_func
+                || !comb_nba_lvalue_ok(cc->ctx, vlog_target(v))) {
+               fail_proc(cc, IPROC_EJ_UNSUPPORTED_STMT);
+               return false;
+            }
+            if (vlog_has_delay(v)) {
+               fail_proc(cc, IPROC_EJ_DELAY);
+               return false;
+            }
+            cc->proc->has_nba = true;
+         }
+         else if (vlog_has_delay(v)
+                  && (vlog_kind(v) != V_NBASSIGN || !cc->ctx->flat
+                      || cc->in_func
+                      || (dly_sig = delayed_nba_target(cc->ctx, v)) < 0)) {
             fail_proc(cc, IPROC_EJ_DELAY);
             return false;
          }
@@ -4722,7 +4766,8 @@ static void check_always_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
          .locals            = hset_new(16),
          .read_set          = hset_new(16),
          .write_set         = hset_new(16),
-         .allow_nbassign    = false,
+         .allow_nbassign    = ctx->flat,
+         .comb_nba_mode     = ctx->flat,
          .allow_mod_bassign = true,
       };
 
@@ -4944,7 +4989,8 @@ static void check_always_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
          .locals            = hset_new(16),
          .read_set          = hset_new(16),
          .write_set         = hset_new(16),
-         .allow_nbassign    = false,
+         .allow_nbassign    = ctx->flat,
+         .comb_nba_mode     = ctx->flat,
          .allow_mod_bassign = true,
       };
 
@@ -7192,6 +7238,7 @@ static vlog_island_t *build_island(analyze_ctx_t *ctx, uint32_t island_id)
       ip->report_comb = pm->report_comb;
       ip->delayed = pm->delayed;
       ip->init = pm->init;
+      ip->has_nba = pm->has_nba;
       ip->elided_pull = pm->elided_pull;
       ip->topo_order = -1;
       ip->topo_level = -1;
