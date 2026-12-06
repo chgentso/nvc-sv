@@ -3871,3 +3871,5 @@ vlog_udp_edge_loop1 verilog
 vlog_func_const_var1 verilog
 vlog_tcheck_zero1 verilog,fail,gold
 svsim_auto_nl3  shell
+svsim_lutrun1   shell
+svsim_udpring1  shell

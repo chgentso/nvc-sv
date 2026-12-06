@@ -11530,6 +11530,15 @@ static void svsim_build_luts(rt_svsim_mgr_t *mgr)
       mgr->disp_lut[cid] = i;
       mgr->disp[cid].lut = 1;
       mgr->lut_mask[cid >> 6] |= UINT64_C(1) << (cid & 63);
+
+      // The table is evaluated natively with its output in the byte
+      // mirror, so a run of cones of the chunk function must not go on
+      // through it: the run would store the output in the arena only
+      // (compare with a stale value) and leave the mirror behind
+      for (uint32_t p = cid; p-- > 0 && cid - p <= SVSIM_RUN_MAX; ) {
+         if (mgr->disp[p].run_n > cid - p)
+            mgr->disp[p].run_n = cid - p;
+      }
    }
    mgr->nluts = n;
    free(cids);
