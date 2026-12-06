@@ -151,16 +151,17 @@ static void census_after_reset(rt_svsim_mgr_t *mgr)
    c->preload = xcalloc_array(MAX(mgr->nnets, 1), sizeof(bool));
    for (uint32_t g = 0; g < mgr->nnets; g++) {
       const svsim_net_t *n = &(mgr->nets[g]);
+      const svsim_hotrec_t *h = &(mgr->hot[g]);
       if (n->nelems <= 1)
          continue;
       const svsim_mem_t *m = net_mem(mgr, g);
       const uint8_t *ma = mem_a(mgr, g);
-      const bool two = !!(mgr->hot[g].flags & SVSIM_NET_TWO_STATE);
+      const bool two = !!(h->flags & SVSIM_NET_TWO_STATE);
       const uint8_t *mb = two ? NULL : mem_b(mgr, g);
-      const uint64_t tm = top_mask(n->width);
+      const uint64_t tm = top_mask(h->width);
       for (uint32_t e = 0; e < n->nelems && !c->preload[g]; e++) {
-         for (uint32_t w = 0; w < n->nwords; w++) {
-            const uint64_t msk = (w == n->nwords - 1) ? tm : ~UINT64_C(0);
+         for (uint32_t w = 0; w < h->nwords; w++) {
+            const uint64_t msk = (w == h->nwords - 1) ? tm : ~UINT64_C(0);
             if (two) {
                if ((mem_plane_read_elem(ma, m->esz, e, w) & msk) != 0) {
                   c->preload[g] = true;
@@ -551,7 +552,7 @@ static void census_report(rt_svsim_mgr_t *mgr)
          for (uint32_t r = rd_lo[id]; r < rd_lo[id + 1]; r++)
             CEN_LIVE(rd.items[r]);
       }
-      const uint8_t si = mgr->nets[g].slink_in;
+      const uint8_t si = mgr->hot[g].slink_in;
       if (dn_parent != NULL && (si & SVSIM_SLINK_IN_DN)
           && dn_parent[g] != SVSIM_NONE)
          CEN_LIVE(dn_parent[g]);
@@ -668,13 +669,14 @@ static void census_report(rt_svsim_mgr_t *mgr)
    uint32_t n_dyn_const_hidden = 0;
    for (uint32_t g = 0; g < nn; g++) {
       const svsim_net_t *n = &(mgr->nets[g]);
-      const uint32_t words = n->nwords * n->nelems;
+      const svsim_hotrec_t *h = &(mgr->hot[g]);
+      const uint32_t words = h->nwords * n->nelems;
       const uint64_t net_bytes = n->nelems > 1
          ? (uint64_t)net_mem(mgr, g)->plane_bytes
            * (net_two_state(mgr, g) ? 1u : 2u)
-           * ((mgr->hot[g].flags & SVSIM_NET_FFW) ? 2u : 1u)
-         : (uint64_t)n->nwords * (mgr->b_planes ? 2u : 1u)
-           * ((mgr->hot[g].flags & SVSIM_NET_FFW) ? 2u : 1u) * 8u;
+           * ((h->flags & SVSIM_NET_FFW) ? 2u : 1u)
+         : (uint64_t)h->nwords * (mgr->b_planes ? 2u : 1u)
+           * ((h->flags & SVSIM_NET_FFW) ? 2u : 1u) * 8u;
       const bool visible = vis[g] != 0;
       const bool dead = !lnet[g];
       const bool constant = cnet[g];
@@ -788,7 +790,7 @@ static void census_report(rt_svsim_mgr_t *mgr)
                  svsim_desc_str(od, od->nets[n->local].name), vis[g], !lnet[g],
                  cnet[g], nwr[g], nrd[g], nnames[g], fdesc[g],
                  mgr->hot[g].flags, n->sig ? n->sig->shared.flags : 0, unconn[g],
-                 n->nwords * n->nelems, dyn ? c->ingress[g] : 0,
+                 mgr->hot[g].nwords * n->nelems, dyn ? c->ingress[g] : 0,
                  dyn ? c->marks[g] : 0);
       }
    }
@@ -1042,7 +1044,7 @@ static void census_report(rt_svsim_mgr_t *mgr)
                   }
                }
                else {
-                  const uint32_t words = mgr->nets[g].nwords;
+                  const uint32_t words = mgr->hot[g].nwords;
                   for (uint32_t w = 0; w < words; w++) {
                      h = cen_fnv(h, net_a(mgr, g)[w]);
                      h = cen_fnv(h, net_b(mgr, g)[w]);
