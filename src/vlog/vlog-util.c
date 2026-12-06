@@ -3663,6 +3663,22 @@ static bool vlog_const_zero(vlog_node_t v, int depth)
    }
 }
 
+bool vlog_path_inert(vlog_node_t v)
+{
+   // A module path whose delays are all constant zero changes nothing:
+   // the output follows the logic of the module (30.6)
+
+   assert(vlog_kind(v) == V_PATH);
+
+   const int ndelays = vlog_stmts(v);
+   for (int i = 0; i < ndelays; i++) {
+      if (!vlog_const_zero(vlog_stmt(v, i), 0))
+         return false;
+   }
+
+   return ndelays > 0;
+}
+
 bool vlog_tcheck_inert(vlog_node_t v)
 {
    // A timing check with a limit of zero never reports: the interval the

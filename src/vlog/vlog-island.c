@@ -972,6 +972,7 @@ static bool specify_has_checks(vlog_node_t s)
          return true;
       else if (vlog_kind(stmt) == V_PATH
                && !(vlog_subkind(stmt) & V_PATH_PULSE)
+               && !vlog_path_inert(stmt)
                && !opt_get_int(OPT_NO_SPECIFY))
          return true;
    }

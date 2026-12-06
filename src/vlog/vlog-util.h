@@ -112,6 +112,7 @@ int64_t vlog_label_hash(ident_t name);
 unsigned vlog_stmt_unique_kind(vlog_node_t v);
 
 bool vlog_tcheck_inert(vlog_node_t v);
+bool vlog_path_inert(vlog_node_t v);
 
 bool vlog_always_time0_2state(vlog_node_t v);
 bool vlog_two_state_time0(void);

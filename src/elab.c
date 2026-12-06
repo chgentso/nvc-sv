@@ -2833,6 +2833,35 @@ static void elab_port_paths(vlog_node_t map, vlog_node_t port,
    else if (vlog_subkind(port) != V_PORT_OUTPUT)
       return;
 
+   // All the paths to the port have zero delay: nothing to apply
+   bool nonzero = false;
+   {
+      const int nstmts = vlog_stmts(body);
+      for (int i = 0; i < nstmts && !nonzero; i++) {
+         vlog_node_t s = vlog_stmt(body, i);
+         if (vlog_kind(s) != V_SPECIFY)
+            continue;
+
+         const int nspec = vlog_stmts(s);
+         for (int j = 0; j < nspec && !nonzero; j++) {
+            vlog_node_t p = vlog_stmt(s, j);
+            if (vlog_kind(p) != V_PATH || (vlog_subkind(p) & V_PATH_PULSE)
+                || vlog_path_inert(p))
+               continue;
+
+            const int nout = vlog_decls(p);
+            for (int k = 0; k < nout; k++) {
+               if (vlog_ident(elab_path_root(vlog_decl(p, k)))
+                   == vlog_ident(port))
+                  nonzero = true;
+            }
+         }
+      }
+   }
+
+   if (!nonzero)
+      return;
+
    int npaths = 0;
    for (int pass = 0; pass < 2; pass++) {
       const int nstmts = vlog_stmts(body);
@@ -4175,7 +4204,8 @@ static bool elab_module_own_paths(vlog_node_t mod)
       const int nspec = vlog_stmts(s);
       for (int j = 0; j < nspec; j++) {
          vlog_node_t p = vlog_stmt(s, j);
-         if (vlog_kind(p) == V_PATH && !(vlog_subkind(p) & V_PATH_PULSE))
+         if (vlog_kind(p) == V_PATH && !(vlog_subkind(p) & V_PATH_PULSE)
+             && !vlog_path_inert(p))
             return true;
       }
    }
