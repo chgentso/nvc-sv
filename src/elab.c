@@ -2701,6 +2701,30 @@ static vlog_node_t elab_find_input_port(vlog_node_t body, ident_t name)
    return NULL;
 }
 
+static vlog_node_t elab_find_local_net(vlog_node_t body, ident_t name)
+{
+   // A net or variable of the module a path condition may read: whole
+   // packed values only
+
+   const int ndecls = vlog_decls(body);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(body, i);
+      switch (vlog_kind(d)) {
+      case V_NET_DECL:
+      case V_VAR_DECL:
+         if (vlog_ident(d) == name && vlog_ranges(d) == 0
+             && vlog_has_type(d) && !vlog_is_dynamic_type(vlog_type(d))
+             && !vlog_is_real(d))
+            return d;
+         break;
+      default:
+         break;
+      }
+   }
+
+   return NULL;
+}
+
 static void elab_path_ref_cb(vlog_node_t v, void *arg)
 {
    elab_path_ctx_t *ctx = arg;
@@ -2720,14 +2744,15 @@ static void elab_path_ref_cb(vlog_node_t v, void *arg)
       }
    }
 
-   if (elab_find_input_port(ctx->body, vlog_ident(v)) == NULL)
+   if (elab_find_input_port(ctx->body, vlog_ident(v)) == NULL
+       && elab_find_local_net(ctx->body, vlog_ident(v)) == NULL)
       ctx->ok = false;
 }
 
 static bool elab_path_valid(vlog_node_t body, vlog_node_t p)
 {
-   // The sources of a module path and the names in its condition are
-   // input ports of the module
+   // The sources of a module path are input ports of the module and the
+   // names in its condition input ports, nets or variables of the module
 
    const int nin = vlog_params(p);
    for (int i = 0; i < nin; i++) {
@@ -2744,8 +2769,8 @@ static bool elab_path_valid(vlog_node_t body, vlog_node_t p)
       vlog_visit_only(vlog_value(p), elab_path_ref_cb, &ctx, V_REF);
       if (!ctx.ok) {
          warn_at(vlog_loc(vlog_value(p)), "the condition of a module path "
-                 "may only use input ports and constants: the path is "
-                 "ignored");
+                 "may only use input ports, nets and variables of the "
+                 "module and constants: the path is ignored");
          return false;
       }
    }
@@ -2787,7 +2812,22 @@ static void elab_path_input_cb(vlog_node_t v, void *arg)
       }
    }
 
-   elab_add_path_input(ctx->map, ctx->body, vlog_ident(v));
+   if (elab_find_input_port(ctx->body, vlog_ident(v)) != NULL) {
+      elab_add_path_input(ctx->map, ctx->body, vlog_ident(v));
+      return;
+   }
+
+   // A net or variable of the module is read by the process of the path
+   vlog_node_t d = elab_find_local_net(ctx->body, vlog_ident(v));
+   assert(d != NULL);
+
+   const int nparams = vlog_params(ctx->map);
+   for (int i = 0; i < nparams; i++) {
+      if (vlog_param(ctx->map, i) == d)
+         return;
+   }
+
+   vlog_add_param(ctx->map, d);
 }
 
 static void elab_port_paths(vlog_node_t map, vlog_node_t port,

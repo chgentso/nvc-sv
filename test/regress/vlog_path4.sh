@@ -26,11 +26,11 @@ module m_src (output y, input a);
 endmodule
 
 module m_cond (output y, input a);
-  wire n;
-  assign n = ~a;
+  reg n [0:1];   // A memory cannot be read by a condition
+  initial n[0] = 1'b1;
   assign y = a;
   specify
-    if (n) (a => y) = 5;
+    if (n[0]) (a => y) = 5;
   endspecify
 endmodule
 

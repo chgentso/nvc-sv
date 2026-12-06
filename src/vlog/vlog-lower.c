@@ -43415,7 +43415,20 @@ static void vlog_lower_port_paths(vlog_gen_t *g, vlog_node_t map)
       const int np = vlog_params(map);
       for (int i = 0; i < np; i++) {
          vlog_node_t ip = vlog_param(map, i);
-         if (vlog_kind(ip) != V_PORT_DECL)
+         if (vlog_kind(ip) == V_NET_DECL || vlog_kind(ip) == V_VAR_DECL) {
+            // A net or variable of the module read by a condition
+            const type_info_t *ti = vlog_type_info(g, vlog_type(ip));
+            mir_type_t t_signal = ti->signal;
+            if (vlog_kind(ip) == V_NET_DECL)
+               t_signal = mir_signal_type(g->mu, mir_int_type(g->mu, 0, 255));
+            else if (vlog_var_can_pack(g, ip))
+               t_signal = mir_signal_type(g->mu, ti->type);
+            mir_value_t sig = mir_add_param(g->mu, t_signal, MIR_NULL_STAMP,
+                                            vlog_ident(ip));
+            mir_put_object(g->mu, ip, sig);
+            continue;
+         }
+         else if (vlog_kind(ip) != V_PORT_DECL)
             continue;
 
          const type_info_t *ti = vlog_type_info(g, vlog_type(vlog_ref(ip)));
@@ -52802,6 +52815,77 @@ static bool vlog_lower_port_link(vlog_gen_t *g, vlog_node_t body,
    return true;
 }
 
+typedef struct {
+   vlog_node_t map, port;
+   mir_value_t nets;
+   tree_t      wrap;
+} path_port_t;
+
+static bool vlog_path_map_has_locals(vlog_node_t map)
+{
+   const int np = vlog_params(map);
+   for (int i = 0; i < np; i++) {
+      const vlog_kind_t k = vlog_kind(vlog_param(map, i));
+      if (k == V_NET_DECL || k == V_VAR_DECL)
+         return true;
+   }
+
+   return false;
+}
+
+static void vlog_lower_path_process(vlog_gen_t *g, const path_port_t *pp,
+                                    ident_t qual, ident_t parent,
+                                    mir_value_t context, mir_value_t inst)
+{
+   // The process of the module paths to an output port: its parameters
+   // are the output, then the input ports and the nets and variables of
+   // the instance that the paths and their conditions read
+
+   mir_unit_t *mu = g->mu;
+
+   ident_t sym = ident_prefix(qual, vlog_ident(pp->port), '@');
+   mir_defer(g->mir, sym, parent, MIR_UNIT_PROCESS, vlog_lower_deferred,
+             vlog_to_object(pp->map));
+
+   A(mir_value_t) pargs = AINIT;
+   APUSH(pargs, context);
+   APUSH(pargs, pp->nets);
+
+   const int np = vlog_params(pp->map);
+   for (int k = 0; k < np; k++) {
+      vlog_node_t ip = vlog_param(pp->map, k);
+      if (vlog_kind(ip) == V_PORT_DECL) {
+         int hops;
+         mir_value_t in = mir_search_object(mu, ip, &hops);
+         assert(!mir_is_null(in) && hops == 0);
+         APUSH(pargs, in);
+      }
+      else if (vlog_kind(ip) == V_NET_DECL || vlog_kind(ip) == V_VAR_DECL) {
+         assert(!mir_is_null(inst));
+
+         const type_info_t *ti = vlog_type_info(g, vlog_type(ip));
+         mir_type_t t_signal = ti->signal;
+         if (vlog_kind(ip) == V_NET_DECL) {
+            mir_type_t t_net_value = mir_int_type(mu, 0, 255);
+            t_signal = mir_signal_type(mu, t_net_value);
+         }
+         else if (vlog_var_can_pack(g, ip))
+            t_signal = mir_signal_type(mu, ti->type);   // Packed variable
+
+         mir_value_t link = mir_build_link_var(mu, inst, vlog_ident(ip),
+                                               t_signal);
+         APUSH(pargs, mir_build_load(mu, link));
+      }
+   }
+
+   mir_value_t closure = mir_build_closure(mu, sym, MIR_NULL_TYPE,
+                                           pargs.items, pargs.count);
+   mir_value_t locus = mir_build_debug_locus(mu, tree_to_object(pp->wrap));
+   mir_build_process_init(mu, closure, locus);
+
+   ACLEAR(pargs);
+}
+
 void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
 {
    tree_t hier = tree_decl(b, 0);
@@ -52845,11 +52929,6 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
 
    hash_t *map = hash_new(16);
 
-   typedef struct {
-      vlog_node_t map, port;
-      mir_value_t nets;
-      tree_t      wrap;
-   } path_port_t;
    A(path_port_t) path_ports = AINIT;
 
    const int vhdl_ndecls = tree_decls(b);
@@ -53222,39 +53301,15 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
    }
 
    // The process for the module paths to an output port reads the input
-   // ports which now have signals
+   // ports which now have signals.  One which reads nets or variables of
+   // the instance is made after the instance.
    for (unsigned i = 0; i < path_ports.count; i++) {
-      const path_port_t *pp = &(path_ports.items[i]);
+      if (vlog_path_map_has_locals(path_ports.items[i].map))
+         continue;
 
-      ident_t sym = ident_prefix(qual, vlog_ident(pp->port), '@');
-      mir_defer(mc, sym, parent, MIR_UNIT_PROCESS, vlog_lower_deferred,
-                vlog_to_object(pp->map));
-
-      A(mir_value_t) pargs = AINIT;
-      APUSH(pargs, context);
-      APUSH(pargs, pp->nets);
-
-      const int np = vlog_params(pp->map);
-      for (int k = 0; k < np; k++) {
-         vlog_node_t ip = vlog_param(pp->map, k);
-         if (vlog_kind(ip) != V_PORT_DECL)
-            continue;
-
-         int hops;
-         mir_value_t in = mir_search_object(mu, ip, &hops);
-         assert(!mir_is_null(in) && hops == 0);
-         APUSH(pargs, in);
-      }
-
-      mir_value_t closure = mir_build_closure(mu, sym, MIR_NULL_TYPE,
-                                              pargs.items, pargs.count);
-      mir_value_t locus = mir_build_debug_locus(mu, tree_to_object(pp->wrap));
-      mir_build_process_init(mu, closure, locus);
-
-      ACLEAR(pargs);
+      vlog_lower_path_process(&g, &(path_ports.items[i]), qual, parent,
+                              context, MIR_NULL_VALUE);
    }
-
-   ACLEAR(path_ports);
 
    const int extra_args = (body_kind == V_INST_BODY
                            && (vlog_flags(body) & VLOG_F_PARAM_SHARED))
@@ -53333,6 +53388,14 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
                                               args, nargs);
 
    mir_set_result(mu, mir_get_type(mu, inst));
+
+   for (unsigned i = 0; i < path_ports.count; i++) {
+      if (vlog_path_map_has_locals(path_ports.items[i].map))
+         vlog_lower_path_process(&g, &(path_ports.items[i]), qual, parent,
+                                 context, inst);
+   }
+
+   ACLEAR(path_ports);
 
    if (!sv_elab_only || vhdl_nports > 0) {
       for (int i = 1; i < vhdl_ndecls; i++) {

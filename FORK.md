@@ -210,9 +210,11 @@ details of each option.  Known limits are in [TODO.md](TODO.md).
   glitches included: the logic of a module with paths, of the modules
   beside it and of the combinational processes above it stays in the
   kernel (not in islands or svsim).
+  A condition may read input ports, constants and the nets and
+  variables of the module (a whole packed net or variable, not a memory).
   Not supported yet: paths to inout ports, in modules instantiated from
-  VHDL and from sources that are not input ports are ignored with a
-  warning; an output port with paths connected to a variable or a
+  VHDL, from sources that are not input ports and with a condition that
+  reads anything else are ignored with a warning; an output port with paths connected to a variable or a
   concatenation, and an error limit different from the reject limit in
   `PATHPULSE$`, are reported as not supported (use `--no-specify`).
 
