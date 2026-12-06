@@ -1,5 +1,5 @@
 `timescale 1ns/1ps
-// A leaf cell with path delays: svsim takes over the logic of the cell and
+// A leaf cell with path delays: the logic of the cell stays in the kernel and
 // a process of the instance applies the delays.
 module spf_and (output y, input a, b);
   wire a_in, b_in;

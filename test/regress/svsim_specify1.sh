@@ -1,10 +1,9 @@
 set -xe
 
-# Timing checks with a zero limit are not a process of the island analysis:
-# --sv-engine=fast takes the whole cell and the output equals that of
-# --rtl-islands=off.  The module paths of a cell are followed by a process
-# of the instance, which is the only part of spf_and that stays in the
-# kernel.
+# A module with module paths and the modules beside it stay in the kernel
+# whatever the engine (the delay of a path depends on the changes of its
+# source inside a time step, see FORK.md), and the output equals that of
+# --rtl-islands=off.
 
 unset NVC_SV_ENGINE NVC_ISLAND_FAST NVC_RTL_ISLANDS
 
@@ -15,7 +14,5 @@ NVC_SVSIM_STATS=1 nvc --work=wf -a $TESTDIR/regress/svsim_specify1.v \
 
 grep -q '^PASSED' off.txt
 grep -q '^PASSED' f.raw
-grep -q '^SVSIM-DESC: WF.SPF_AND#0 ' f.raw
-grep -q '^SVSIM-DESC: WF.SPF_FF#0 ' f.raw
-grep '^SVSIM-DESC: WF.SPF_AND#0 ' f.raw | grep -q 'cones=1'
-! grep '^SVSIM-DESC: WF.SPF_FF#0 ' f.raw | grep -q 'ejected'
+! grep -q '^SVSIM-DESC: WF.SPF_AND#0 ' f.raw
+! grep -q '^SVSIM-DESC: WF.SPF_FF#0 ' f.raw
