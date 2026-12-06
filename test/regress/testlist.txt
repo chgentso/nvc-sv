@@ -3864,3 +3864,5 @@ vlog_specparam_tcheck1 verilog,fail,gold
 vlog_realtime_mix1 verilog
 vlog_specify_datasrc1 verilog
 vlog_deassign_star1 verilog
+vlog_udp_init_event1 verilog
+vlog_net_self_init1 verilog

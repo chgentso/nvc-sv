@@ -15060,6 +15060,10 @@ static vlog_node_t p_net_decl_assignment(vlog_net_kind_t kind,
    while (peek() == tLSQUARE)
       vlog_add_range(v, p_unpacked_dimension());
 
+   // The name is visible in its own initial expression
+   vlog_set_loc(v, CURRENT_LOC);
+   vlog_symtab_put(symtab, v);
+
    if (optional(tEQ)) {
       vlog_node_t init;
       if (peek() == tTICK && peek_nth(2) == tLBRACE
@@ -15082,7 +15086,6 @@ static vlog_node_t p_net_decl_assignment(vlog_net_kind_t kind,
    }
 
    vlog_set_loc(v, CURRENT_LOC);
-   vlog_symtab_put(symtab, v);
    return v;
 }
 
