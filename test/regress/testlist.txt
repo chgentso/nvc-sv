@@ -3889,3 +3889,4 @@ vlog_tdly1      shell
 vlog_mtm1       shell
 vlog_pathloc1   shell
 eval_recurse2 shell
+svsim_udp_xinit1 shell

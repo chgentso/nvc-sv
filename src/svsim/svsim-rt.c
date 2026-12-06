@@ -12465,6 +12465,8 @@ typedef struct {
    bool *progress;
 } svsim_reset_ctx_t;
 
+static bool svsim_is_sequdp_out(const rt_svsim_mgr_t *mgr, uint32_t g);
+
 static bool svsim_eval_reset_inner(rt_model_t *m, rt_svsim_mgr_t *mgr,
                                    void *arg)
 {
@@ -12610,13 +12612,19 @@ static bool svsim_eval_reset_inner(rt_model_t *m, rt_svsim_mgr_t *mgr,
 
    if (ok && !mgr->t0_published) {
       // A 2-state net starts as 0 where its kernel signal starts as x:
-      // the kernel signal takes the svsim value before time zero
+      // the kernel signal takes the svsim value before time zero (so does
+      // a sequential UDP output that starts at x, below)
       mgr->t0_published = true;
       for (uint32_t g = 0; g < mgr->nnets; g++) {
          svsim_hotrec_t *h = &(mgr->hot[g]);
          const bool svsrc = h->written
             || (h->slink_in & (SVSIM_SLINK_IN_UP | SVSIM_SLINK_SVSRC));
-         if (svsrc && (h->flags & SVSIM_NET_TWO_STATE)
+         // A sequential UDP output without an initial statement starts at
+         // x (the reg of IEEE 1800-2017 29.7) where the kernel signal of
+         // its connected net starts at z
+         const bool xudp = svsrc && !(h->flags & SVSIM_NET_TWO_STATE)
+            && svsim_is_sequdp_out(mgr, g);
+         if (svsrc && ((h->flags & SVSIM_NET_TWO_STATE) || xudp)
              && (h->flags & SVSIM_NET_PUB) && !(h->flags & SVSIM_NET_QUEUED)) {
             h->flags |= SVSIM_NET_QUEUED;
             APUSH(mgr->pubq, g);
