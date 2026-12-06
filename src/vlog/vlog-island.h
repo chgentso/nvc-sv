@@ -262,6 +262,11 @@ typedef struct {
    // as vectors).  Evaluating the processes again while a value they read
    // changes reaches the one fixed point in a bounded number of passes.
    bool               bit_acyclic;
+   // Only from vlog_island_analyze_flat, of IPROC_ASSIGN targeting a tri0
+   // or tri1 net: the synthesized pullup/pulldown gate absorbed into this
+   // continuous assignment (z -> 0 / z -> 1).  Owned by svsim whenever
+   // this assignment is lowered as a cone.
+   vlog_node_t        elided_pull;
 } island_proc_t;
 
 // State word of an island_proc_t run guard

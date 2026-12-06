@@ -1719,8 +1719,11 @@ static void build_nets(svsim_model_t *m, mir_context_t *mc)
    // reads or writes the kernel signals of the nets it names
    hset_t *cone_stmts = hset_new(64);
    for (uint32_t p = 0; p < isl->nprocs; p++) {
-      if (m->proc_ej[p] == SVSIM_EJ_NONE)
+      if (m->proc_ej[p] == SVSIM_EJ_NONE) {
          hset_insert(cone_stmts, isl->procs[p].stmt);
+         if (isl->procs[p].elided_pull != NULL)
+            hset_insert(cone_stmts, isl->procs[p].elided_pull);
+      }
    }
    for (uint32_t i = 0; i < m->ccones.count; i++)
       hset_insert(cone_stmts, isl->ccones[m->ccones.items[i].cc_idx].stmt);
@@ -2985,6 +2988,11 @@ static void decide_copies(svsim_model_t *m)
           || src->gen_path != NULL || dst->gen_path != NULL)
          continue;
 
+      if (vlog_kind(dst->decl) == V_NET_DECL
+          && (vlog_subkind(dst->decl) == V_NET_TRI0
+              || vlog_subkind(dst->decl) == V_NET_TRI1))
+         continue;
+
       if (vref_names(vlog_target(ip->stmt), dst)
           && vref_names(vlog_value(ip->stmt), src))
          c->flags |= SVSIM_CF_COPY;
@@ -3589,8 +3597,12 @@ static void svsim_takeover(vlog_svsim_ctx_t *ctx, const svsim_desc_t *d)
       const scone_t *sc = &(m->cones.items[m->order[i]]);
       if (sc->report_proc_id != 0)
          continue;   // Keep kernel process for R-cones (woken on hit)
-      for (uint32_t j = 0; j < sc->members.count; j++)
-         hset_insert(ctx->owned_stmts, isl->procs[sc->members.items[j]].stmt);
+      for (uint32_t j = 0; j < sc->members.count; j++) {
+         const island_proc_t *ip = &(isl->procs[sc->members.items[j]]);
+         hset_insert(ctx->owned_stmts, ip->stmt);
+         if (ip->elided_pull != NULL)
+            hset_insert(ctx->owned_stmts, ip->elided_pull);
+      }
    }
    for (uint32_t p = 0; p < isl->nprocs; p++) {
       if (m->proc_ej[p] == SVSIM_EJ_NONE && isl->procs[p].kind == IPROC_REPORT)

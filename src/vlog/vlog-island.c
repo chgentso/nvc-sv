@@ -94,6 +94,7 @@ typedef struct {
    bool                      ext_written;
    bool                      level_watched;
    uint32_t                  driver_count;
+   vlog_node_t               tri_pull_stmt;
    island_sig_eject_reason_t eject_reason;
 } sig_meta_t;
 
@@ -127,6 +128,9 @@ typedef struct {
    bool                       report_comb;
    bool                       delayed;
    bool                       init;         // See island_proc_t
+   bool                       is_tri_pull;
+   bool                       elided_pull_proc;
+   vlog_node_t                elided_pull;  // See island_proc_t
    A(uint32_t)                dly_writes;   // See island_proc_t
    int                        island_idx;
 } proc_meta_t;
@@ -942,6 +946,7 @@ static void collect_stmt_writes_ext(analyze_ctx_t *ctx, vlog_node_t stmt)
 }
 
 static bool gate_flat_ok(analyze_ctx_t *ctx, vlog_node_t s);
+static bool pull_gate_flat_ok(analyze_ctx_t *ctx, vlog_node_t s);
 
 // Modules whose logic stays in the kernel because of module paths (see
 // elab_path_scan): VLOG_F_PATH_ALL is a module with paths and the modules
@@ -1067,6 +1072,17 @@ static void prescan_stmt_drivers(analyze_ctx_t *ctx, vlog_node_t s,
             scan_lvalue_refs(ctx, vlog_target(s), false, false, true, once);
             hset_free(once);
             break;
+         }
+         if (ctx->flat && pull_gate_flat_ok(ctx, s)) {
+            // Synthesized pull gate for tri0/tri1: checked after all procs
+            // (check_tri_pull_procs) so it does not inflate driver_count
+            vlog_node_t decl = unwrap_decl(vlog_ref(vlog_target(s)));
+            const int idx = find_sig_idx(ctx, decl);
+            if (idx >= 0 && ctx->sigs[idx].tri_pull_stmt == NULL) {
+               ctx->sigs[idx].tri_pull_stmt = s;
+               hset_free(once);
+               break;
+            }
          }
          if (vlog_has_target(s))
             scan_lvalue_refs(ctx, vlog_target(s), false, true, true, once);
@@ -3746,6 +3762,39 @@ static bool gate_flat_ok(analyze_ctx_t *ctx, vlog_node_t s)
    return idx >= 0 && ctx->sigs[idx].eligible;
 }
 
+// A pullup/pulldown gate targeting a tri1/tri0 net with pullup strength and
+// no delay (synthesized by simp_net_decl): absorbed either as a constant
+// driver when floating, or elided into a sole strong continuous assignment
+static bool pull_gate_flat_ok(analyze_ctx_t *ctx, vlog_node_t s)
+{
+   const vlog_gate_kind_t gk = vlog_subkind(s);
+   if (gk != V_GATE_PULLUP && gk != V_GATE_PULLDOWN)
+      return false;
+   if (vlog_has_delay(s) || !vlog_has_target(s) || vlog_params(s) != 1)
+      return false;
+
+   vlog_node_t p = vlog_param(s, 0);
+   if (vlog_kind(p) != V_STRENGTH || vlog_subkind(p) != ST_PULLUP)
+      return false;
+
+   vlog_node_t tgt = vlog_target(s);
+   if (vlog_kind(tgt) != V_REF || !vlog_has_ref(tgt))
+      return false;
+
+   vlog_node_t decl = unwrap_decl(vlog_ref(tgt));
+   if (vlog_kind(decl) != V_NET_DECL || vlog_has_delay(decl))
+      return false;
+
+   const vlog_net_kind_t nk = vlog_subkind(decl);
+   if (!((nk == V_NET_TRI0 && gk == V_GATE_PULLDOWN)
+         || (nk == V_NET_TRI1 && gk == V_GATE_PULLUP)))
+      return false;
+
+   const int idx = find_sig_idx(ctx, decl);
+   return idx >= 0 && ctx->sigs[idx].eligible && !ctx->sigs[idx].is_input_port
+      && ctx->sigs[idx].nelems == 1;
+}
+
 static void check_gate_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
                             vlog_node_t s)
 {
@@ -5201,6 +5250,16 @@ static void check_all_procs(analyze_ctx_t *ctx)
       case V_GATE_INST:
          if (ctx->flat && gate_flat_ok(ctx, s))
             check_gate_proc(ctx, pm, s);
+         else if (ctx->flat && pull_gate_flat_ok(ctx, s)) {
+            vlog_node_t decl = unwrap_decl(vlog_ref(vlog_target(s)));
+            const int idx = find_sig_idx(ctx, decl);
+            if (idx >= 0 && ctx->sigs[idx].tri_pull_stmt == s) {
+               pm->is_tri_pull = true;
+               check_gate_proc(ctx, pm, s);
+            }
+            else
+               pm->eject_reason = IPROC_EJ_GATE_OR_UDP;
+         }
          else
             pm->eject_reason = IPROC_EJ_GATE_OR_UDP;
          break;
@@ -5230,7 +5289,8 @@ static void check_all_procs(analyze_ctx_t *ctx)
          ACLEAR(pm->write_ranges);
          ACLEAR(pm->dly_writes);
          if (k == V_ASSIGN || k == V_ALWAYS
-             || (ctx->flat && k == V_GATE_INST && gate_flat_ok(ctx, s))
+             || (ctx->flat && k == V_GATE_INST
+                 && (gate_flat_ok(ctx, s) || pm->is_tri_pull))
              || (ctx->flat && k == V_UDP_TABLE))
             mark_ejected_proc_refs(ctx, s);
       }
@@ -5501,6 +5561,75 @@ static void check_delayed_nbas(analyze_ctx_t *ctx)
    }
 }
 
+static void check_tri_pull_procs(analyze_ctx_t *ctx)
+{
+   for (uint32_t i = 0; i < ctx->nprocs; i++) {
+      proc_meta_t *pm = &(ctx->procs[i]);
+      if (!pm->is_tri_pull || !pm->eligible)
+         continue;
+
+      assert(pm->writes.count == 1);
+      const uint32_t si = pm->writes.items[0];
+      sig_meta_t *sm = &(ctx->sigs[si]);
+
+      if (sm->ext_written || sm->is_input_port || sm->driver_count > 1) {
+         pm->eligible = false;
+         pm->eject_reason = IPROC_EJ_GATE_OR_UDP;
+         ACLEAR(pm->reads);
+         ACLEAR(pm->writes);
+         ACLEAR(pm->write_ranges);
+         sm->ext_written = true;
+         continue;
+      }
+
+      if (sm->driver_count == 0) {
+         // Floating tri0/tri1 net: keep the pull gate as a constant driver
+         sm->driver_count = 1;
+         continue;
+      }
+
+      // Single other driver: absorb the pull gate into it only if it is an
+      // eligible delay-free strong whole-net continuous assignment
+      proc_meta_t *pa = NULL;
+      for (uint32_t j = 0; j < ctx->nprocs; j++) {
+         if (j == i || !ctx->procs[j].eligible)
+            continue;
+         for (uint32_t w = 0; w < ctx->procs[j].writes.count; w++) {
+            if (ctx->procs[j].writes.items[w] == si) {
+               pa = &(ctx->procs[j]);
+               break;
+            }
+         }
+         if (pa != NULL)
+            break;
+      }
+
+      const bool absorb = pa != NULL && pa->kind == IPROC_ASSIGN
+         && vlog_kind(pa->stmt) == V_ASSIGN && !pa->delayed
+         && vlog_params(pa->stmt) == 0 && pa->writes.count == 1
+         && vlog_kind(vlog_target(pa->stmt)) == V_REF
+         && vlog_has_ref(vlog_target(pa->stmt))
+         && find_sig_idx(ctx, vlog_ref(vlog_target(pa->stmt))) == (int)si;
+
+      if (absorb) {
+         pa->elided_pull = pm->stmt;
+         pm->eligible = false;
+         pm->elided_pull_proc = true;
+         ACLEAR(pm->reads);
+         ACLEAR(pm->writes);
+         ACLEAR(pm->write_ranges);
+      }
+      else {
+         pm->eligible = false;
+         pm->eject_reason = IPROC_EJ_GATE_OR_UDP;
+         ACLEAR(pm->reads);
+         ACLEAR(pm->writes);
+         ACLEAR(pm->write_ranges);
+         sm->ext_written = true;
+      }
+   }
+}
+
 static void resolve_multi_drivers(analyze_ctx_t *ctx)
 {
    hset_t *ejected_origs = hset_new(16);
@@ -5596,6 +5725,16 @@ static void resolve_multi_drivers(analyze_ctx_t *ctx)
          if (conflict) {
             p->eligible = false;
             p->eject_reason = IPROC_EJ_MULTI_DRIVER_TARGET;
+            if (p->elided_pull != NULL) {
+               for (uint32_t k = 0; k < ctx->nprocs; k++) {
+                  if (ctx->procs[k].stmt == p->elided_pull) {
+                     ctx->procs[k].elided_pull_proc = false;
+                     ctx->procs[k].eject_reason = IPROC_EJ_GATE_OR_UDP;
+                     break;
+                  }
+               }
+               p->elided_pull = NULL;
+            }
             if (p->from_gen)
                hset_insert(ejected_origs, p->orig_stmt);
             ACLEAR(p->reads);
@@ -7002,6 +7141,7 @@ static vlog_island_t *build_island(analyze_ctx_t *ctx, uint32_t island_id)
       ip->report_comb = pm->report_comb;
       ip->delayed = pm->delayed;
       ip->init = pm->init;
+      ip->elided_pull = pm->elided_pull;
       ip->topo_order = -1;
       ip->topo_level = -1;
       ip->scc_id = -1;
@@ -8690,6 +8830,7 @@ static vlog_island_plan_t *island_analyze(vlog_node_t body, bool is_mixed,
    if (flat) {
       check_init_procs(&ctx);
       check_delayed_nbas(&ctx);
+      check_tri_pull_procs(&ctx);
    }
    resolve_multi_drivers(&ctx);
 
@@ -8718,7 +8859,7 @@ static vlog_island_plan_t *island_analyze(vlog_node_t body, bool is_mixed,
          if (ctx.procs[i].kind == IPROC_REPORT)
             plan->n_report_procs++;
       }
-      else {
+      else if (!ctx.procs[i].elided_pull_proc) {
          island_ejected_proc_t ep = {
             .stmt   = ctx.procs[i].stmt,
             .reason = ctx.procs[i].eject_reason,

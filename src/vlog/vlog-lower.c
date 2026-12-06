@@ -42365,10 +42365,22 @@ static void vlog_lower_gate_inst(vlog_gen_t *g, vlog_node_t v)
    uint8_t strength = ST_STRONG;
    mir_value_t value = vlog_lower_gate_value(g, v, &strength);
 
-   mir_value_t unpacked =
-      mir_build_unpack(g->mu, value, strength, MIR_NULL_VALUE);
-
    vlog_select_t lvalue = vlog_lower_select(g, vlog_target(v));
+
+   mir_value_t unpacked;
+   const vlog_gate_kind_t gk = vlog_subkind(v);
+   if ((gk == V_GATE_PULLUP || gk == V_GATE_PULLDOWN) && lvalue.size > 1) {
+      mir_type_t t_vec4 = mir_vec4_type(g->mu, lvalue.size, false);
+      mir_value_t wide = vlog_lower_zero(g, t_vec4);
+      if (gk == V_GATE_PULLUP)
+         wide = mir_build_unary(g->mu, MIR_VEC_BIT_NOT, t_vec4, wide);
+      mir_type_t t_array = mir_carray_type(g->mu, lvalue.size,
+                                           mir_logic_type(g->mu));
+      mir_value_t tmp = vlog_get_temp(g, t_array);
+      unpacked = mir_build_unpack(g->mu, wide, strength, tmp);
+   }
+   else
+      unpacked = mir_build_unpack(g->mu, value, strength, MIR_NULL_VALUE);
 
    mir_value_t nets =
       mir_build_array_ref(g->mu, lvalue.obj, lvalue.dst_offset);
@@ -51562,6 +51574,60 @@ static bool proc_dly_write(const island_proc_t *ip, uint32_t sig)
    return false;
 }
 
+static mir_value_t vlog_svsim_apply_tri_pull(vlog_gen_t *g, mir_value_t val,
+                                             uint32_t width, bool pull_one)
+{
+   mir_type_t t_vec4 = mir_vec4_type(g->mu, width, false);
+   val = vlog_lower_cast(g, t_vec4, val);
+
+   if (width == 1) {
+      mir_value_t highz = mir_const_vec(g->mu, t_vec4, 0, 1);
+      mir_value_t is_z = vlog_lower_test(
+         g, mir_build_binary(g->mu, MIR_VEC_CASE_EQ, t_vec4, val, highz));
+      mir_value_t pull = mir_const_vec(g->mu, t_vec4, pull_one ? 1 : 0, 0);
+      return mir_build_select(g->mu, t_vec4, is_z, pull, val);
+   }
+
+   mir_type_t t_elem = mir_logic_type(g->mu);
+   mir_type_t t_array = mir_carray_type(g->mu, width, t_elem);
+   mir_value_t tmp = mir_add_var(g->mu, t_array, MIR_NULL_STAMP,
+                                 ident_uniq("tri_pull"), MIR_VAR_TEMP);
+   mir_build_unpack(g->mu, val, 0, tmp);
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t idx_var = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                                     ident_uniq("tri_i"), MIR_VAR_TEMP);
+   mir_build_store(g->mu, idx_var, mir_const(g->mu, t_offset, 0));
+
+   mir_block_t loop_bb = mir_add_block(g->mu);
+   mir_block_t body_bb = mir_add_block(g->mu);
+   mir_block_t done_bb = mir_add_block(g->mu);
+   mir_build_jump(g->mu, loop_bb);
+
+   mir_set_cursor(g->mu, loop_bb, MIR_APPEND);
+   mir_value_t idx = mir_build_load(g->mu, idx_var);
+   mir_value_t cmp = mir_build_cmp(g->mu, MIR_CMP_LT, idx,
+                                   mir_const(g->mu, t_offset, width));
+   mir_build_cond(g->mu, cmp, body_bb, done_bb);
+
+   mir_set_cursor(g->mu, body_bb, MIR_APPEND);
+   mir_value_t ptr = mir_build_array_ref(g->mu, tmp, idx);
+   mir_value_t bit = mir_build_load(g->mu, ptr);
+   mir_value_t is_z = mir_build_cmp(g->mu, MIR_CMP_EQ, bit,
+                                    mir_const(g->mu, t_elem, LOGIC_Z));
+   mir_value_t repl = mir_build_select(
+      g->mu, t_elem, is_z,
+      mir_const(g->mu, t_elem, pull_one ? LOGIC_1 : LOGIC_0), bit);
+   mir_build_store(g->mu, ptr, repl);
+   mir_build_store(g->mu, idx_var,
+                   mir_build_add(g->mu, t_offset, idx,
+                                 mir_const(g->mu, t_offset, 1)));
+   mir_build_jump(g->mu, loop_bb);
+
+   mir_set_cursor(g->mu, done_bb, MIR_APPEND);
+   return mir_build_pack(g->mu, t_vec4, tmp);
+}
+
 static void vlog_lower_svsim_proc(vlog_gen_t *g, const island_proc_t *ip)
 {
    vlog_node_t s = ip->stmt;
@@ -51591,13 +51657,33 @@ static void vlog_lower_svsim_proc(vlog_gen_t *g, const island_proc_t *ip)
       }
    }
    else if (ip->kind == IPROC_ASSIGN && vlog_kind(s) == V_GATE_INST) {
-      uint8_t strength;
-      mir_value_t value = vlog_lower_gate_value(g, s, &strength);
-      assert(strength == ST_STRONG);
-      vlog_assign_variable(g, vlog_target(s), value, NULL);
+      const vlog_gate_kind_t gk = vlog_subkind(s);
+      if (gk == V_GATE_PULLUP || gk == V_GATE_PULLDOWN) {
+         assert(ip->nwrites == 1);
+         const uint32_t width = g->svsim->isl->sigs[ip->writes[0]].width;
+         mir_type_t t_vec4 = mir_vec4_type(g->mu, width, false);
+         mir_value_t value = vlog_lower_zero(g, t_vec4);
+         if (gk == V_GATE_PULLUP)
+            value = mir_build_unary(g->mu, MIR_VEC_BIT_NOT, t_vec4, value);
+         vlog_assign_variable(g, vlog_target(s), value, NULL);
+      }
+      else {
+         uint8_t strength;
+         mir_value_t value = vlog_lower_gate_value(g, s, &strength);
+         assert(strength == ST_STRONG);
+         vlog_assign_variable(g, vlog_target(s), value, NULL);
+      }
    }
    else if (ip->kind == IPROC_ASSIGN && vlog_kind(s) == V_UDP_TABLE)
       vlog_svsim_udp(g, ip);
+   else if (ip->kind == IPROC_ASSIGN && ip->elided_pull != NULL) {
+      assert(ip->nwrites == 1);
+      const uint32_t width = g->svsim->isl->sigs[ip->writes[0]].width;
+      const bool pull_one = vlog_subkind(ip->elided_pull) == V_GATE_PULLUP;
+      mir_value_t value = vlog_lower_rvalue(g, vlog_value(s));
+      value = vlog_svsim_apply_tri_pull(g, value, width, pull_one);
+      vlog_assign_variable(g, vlog_target(s), value, NULL);
+   }
    else if (ip->kind == IPROC_ASSIGN)
       vlog_assign_variable(g, vlog_target(s), MIR_NULL_VALUE, vlog_value(s));
    else if (ip->kind == IPROC_FF) {
