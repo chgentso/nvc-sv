@@ -15621,7 +15621,7 @@ static void vlog_lower_poll_expr(vlog_gen_t *g, vlog_node_t expr)
    const bool quiet = g->quiet_assoc;
    const bool prev_unsample = g->sens_unsample;
    g->quiet_assoc = true;
-   if (!g->in_sva)
+   if (!g->in_sva && g->sva_stmt == NULL)
       g->sens_unsample = true;
    vlog_lower_poll_expr_inner(g, expr);
    g->sens_unsample = prev_unsample;
@@ -41366,7 +41366,7 @@ static void vlog_sensitivity_event(vlog_gen_t *g, mir_value_t on,
 static void vlog_lower_sensitivity(vlog_gen_t *g, vlog_node_t v)
 {
    const bool prev_unsample = g->sens_unsample;
-   if (!g->in_sva)
+   if (!g->in_sva && g->sva_stmt == NULL)
       g->sens_unsample = true;
 
    const vlog_kind_t kind = vlog_kind(v);
