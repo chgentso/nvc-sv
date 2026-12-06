@@ -101,6 +101,8 @@ typedef struct {
    uint32_t       islands_insts;
    int8_t         cell;       // Leaf cell of a netlist (body_is_cell), -1
                               // not known yet
+   int8_t         flat_cell;  // Strictly-flat medium cell (body_is_flat_cell),
+                              // -1 not known yet
 } auto_body_t;
 
 typedef struct {
@@ -124,6 +126,8 @@ typedef struct {
    uint32_t         ngroups;
    uint32_t         cells;      // Instances of leaf cells (body_is_cell)
    uint32_t         nl_insts;   // Instances other than of primitives
+   uint32_t         flat_cells; // Instances of flat cells (body_is_flat_cell)
+   uint32_t         flat_insts; // All non-primitive instances (no collapsing)
    unsigned         in_cell;    // Depth inside a leaf cell being walked
    bool             child_svsim;
    A(vlog_node_t)   bodies;
@@ -169,6 +173,10 @@ typedef struct {
    double nl_pct;       // ... and percent of all instances
    double cell_stmts;   // Statements of a leaf cell
    double cell_bits;    // Bits declared in a leaf cell
+   double med_cells;    // Flat cell instances of a medium netlist for svsim
+   double med_pct;      // ... and percent of all non-primitive instances
+   double med_cell_stmts; // Statements of a strictly-flat medium cell
+   double med_cell_bits;  // Bits declared in a strictly-flat medium cell
 } auto_limits_t;
 
 static auto_limits_t auto_limits(void)
@@ -187,6 +195,10 @@ static auto_limits_t auto_limits(void)
       .nl_pct     = auto_env_num("NVC_SV_AUTO_NL_PCT", 80),
       .cell_stmts = auto_env_num("NVC_SV_AUTO_CELL_STMTS", 24),
       .cell_bits  = auto_env_num("NVC_SV_AUTO_CELL_BITS", 256),
+      .med_cells  = auto_env_num("NVC_SV_AUTO_MED_CELLS", 16),
+      .med_pct    = auto_env_num("NVC_SV_AUTO_MED_PCT", 80),
+      .med_cell_stmts = auto_env_num("NVC_SV_AUTO_MED_CELL_STMTS", 512),
+      .med_cell_bits  = auto_env_num("NVC_SV_AUTO_MED_CELL_BITS", 8192),
    };
    return l;
 }
@@ -222,6 +234,7 @@ static auto_body_t *body_info(vlog_node_t body)
       info = xcalloc(sizeof(auto_body_t));
       info->stmts = vlog_stmts(body);
       info->cell = -1;
+      info->flat_cell = -1;
       hash_put(auto_infos, body, info);
    }
    return info;
@@ -291,6 +304,66 @@ static bool body_is_cell(tree_t b, vlog_node_t body, auto_body_t *info,
          && cell_scan(b, lim, &stmts, &bits);
    }
    return info->cell > 0;
+}
+
+static bool flat_cell_scan(tree_t b, const auto_limits_t *lim, uint32_t *stmts,
+                           uint64_t *bits)
+{
+   // Statements and declared bits of a strictly-flat medium cell and its
+   // generate scopes; no non-primitive child module instances are allowed
+   vlog_node_t body = block_body(b);
+   const int nvstmts = vlog_stmts(body);
+   for (int i = 0; i < nvstmts; i++) {
+      const vlog_kind_t k = vlog_kind(vlog_stmt(body, i));
+      if (k != V_INST_LIST && k != V_IF_GENERATE && k != V_FOR_GENERATE
+          && k != V_GEN_BLOCK)
+         (*stmts)++;
+   }
+
+   const int ndecls = vlog_decls(body);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(body, i);
+      const vlog_kind_t k = vlog_kind(d);
+      if ((k == V_NET_DECL || k == V_VAR_DECL) && vlog_has_type(d))
+         *bits += (uint64_t)vlog_size(vlog_type(d)) * MAX(vlog_size(d), 1);
+   }
+
+   if (*stmts > lim->med_cell_stmts || *bits > lim->med_cell_bits)
+      return false;
+
+   const int nstmts = tree_stmts(b);
+   for (int i = 0; i < nstmts; i++) {
+      tree_t s = tree_stmt(b, i);
+      if (tree_kind(s) != T_BLOCK)
+         continue;
+      vlog_node_t cb = block_body(s);
+      if (cb == NULL || block_is_shim(s))
+         return false;
+      else if (vlog_flags(cb) & VLOG_F_GEN_BODY) {
+         if (!flat_cell_scan(s, lim, stmts, bits))
+            return false;
+      }
+      else if (!body_is_primitive(cb))
+         return false;
+   }
+
+   return true;
+}
+
+// A strictly-flat medium cell: a non-interface body with no non-primitive
+// sub-instances (only UDP primitives and generate scopes) and at most
+// NVC_SV_AUTO_MED_CELL_STMTS statements and NVC_SV_AUTO_MED_CELL_BITS
+// declared bits
+static bool body_is_flat_cell(tree_t b, vlog_node_t body, auto_body_t *info,
+                              const auto_limits_t *lim)
+{
+   if (info->flat_cell < 0) {
+      uint32_t stmts = 0;
+      uint64_t bits = 0;
+      info->flat_cell = !(vlog_flags(body) & VLOG_F_INTERFACE)
+         && flat_cell_scan(b, lim, &stmts, &bits);
+   }
+   return info->flat_cell > 0;
 }
 
 typedef struct {
@@ -717,7 +790,7 @@ static void find_roots(level_list_t *stack, tree_t b)
 }
 
 static void walk_unit(auto_unit_t *u, level_list_t *stack, tree_t b,
-                      bool is_root)
+                      bool is_root, const auto_limits_t *lim)
 {
    vlog_node_t body = block_body(b);
    if (body == NULL) {
@@ -757,13 +830,17 @@ static void walk_unit(auto_unit_t *u, level_list_t *stack, tree_t b,
       // A netlist is mostly instances of small leaf cells; an instance of
       // a primitive is part of the cell that contains it
       // (a cell made of another cell is one cell)
-      if (!body_is_primitive(body) && u->in_cell == 0) {
-         const auto_limits_t lim = auto_limits();
-         u->nl_insts++;
-         if (!is_root && body_is_cell(b, body, info, &lim)) {
-            u->cells++;
-            in_cell = true;
+      if (!body_is_primitive(body)) {
+         if (u->in_cell == 0) {
+            u->nl_insts++;
+            if (!is_root && body_is_cell(b, body, info, lim)) {
+               u->cells++;
+               in_cell = true;
+            }
          }
+         u->flat_insts++;
+         if (!is_root && body_is_flat_cell(b, body, info, lim))
+            u->flat_cells++;
       }
    }
 
@@ -774,7 +851,7 @@ static void walk_unit(auto_unit_t *u, level_list_t *stack, tree_t b,
    for (int i = 0; i < nstmts; i++) {
       tree_t s = tree_stmt(b, i);
       if (tree_kind(s) == T_BLOCK)
-         walk_unit(u, stack, s, false);
+         walk_unit(u, stack, s, false, lim);
    }
 
    if (in_cell)
@@ -809,7 +886,7 @@ static bool decide_unit(level_list_t *stack, tree_t root, bool top_group,
    u.analyse = u.stmts >= MIN(MIN(lim.min_procs, lim.min_ff),
                               MIN(lim.mid_procs, lim.many_ff)) / 2;
 
-   walk_unit(&u, stack, root, true);
+   walk_unit(&u, stack, root, true, &lim);
 
    const uint64_t counted = u.procs - u.initial;
    const double kernel_pct =
@@ -836,6 +913,14 @@ static bool decide_unit(level_list_t *stack, tree_t root, bool top_group,
    const bool netlist = u.cells >= lim.nl_cells
       && 100.0 * u.cells >= lim.nl_pct * u.nl_insts;
 
+   // A netlist of strictly-flat medium cells (such as arithmetic or
+   // memory blocks): fewer, larger cells than a gate-level netlist, still
+   // subject to the kernel and cut gates below
+   const bool medium_netlist = u.flat_cells >= lim.med_cells
+      && u.flat_insts > 0
+      && 100.0 * u.flat_cells >= lim.med_pct * u.flat_insts
+      && u.whole == 0;
+
    bool svsim = false;
    if (netlist) {
       svsim = true;
@@ -844,7 +929,8 @@ static bool decide_unit(level_list_t *stack, tree_t root, bool top_group,
    }
    else if (!u.analyse)
       tb_printf(reason, "small: %u statements", u.stmts);
-   else if (u.eligible < lim.min_procs && !wide && !many_ff && !groups)
+   else if (u.eligible < lim.min_procs && !wide && !many_ff && !groups
+            && !medium_netlist)
       tb_printf(reason, "below %.0f processes, %.0f flip-flops with %.0f "
                 "processes and %.0f flip-flops with %.2f clock groups each",
                 lim.min_procs, lim.many_ff, lim.mid_procs, lim.min_ff,
@@ -857,9 +943,17 @@ static bool decide_unit(level_list_t *stack, tree_t root, bool top_group,
                 "%.2f%%)", cut_pct, lim.max_cut);
    else {
       svsim = true;
-      tb_cat(reason, u.eligible >= lim.min_procs ? "size"
-             : wide ? "wide datapath" : many_ff ? "flip-flops"
-             : "clock groups");
+      if (u.eligible >= lim.min_procs)
+         tb_cat(reason, "size");
+      else if (wide)
+         tb_cat(reason, "wide datapath");
+      else if (many_ff)
+         tb_cat(reason, "flip-flops");
+      else if (groups)
+         tb_cat(reason, "clock groups");
+      else
+         tb_printf(reason, "medium netlist: %u of %u flat cells",
+                   u.flat_cells, u.flat_insts);
    }
 
    if (!svsim && u.child_svsim) {
