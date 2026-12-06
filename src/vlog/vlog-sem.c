@@ -2092,14 +2092,13 @@ static void vlog_check_rand_var(vlog_node_t v)
    const bool is_randc = !!(vlog_flags(v) & VLOG_F_RANDC);
 
    // The elements of nested arrays, any of which may be associative
-   int nassoc = 0, nlevels = 0;
+   int nassoc = 0;
    vlog_node_t base = vlog_get_type(vlog_type(v));
    while (base != NULL && vlog_kind(base) == V_DATA_TYPE
           && (vlog_subkind(base) == DT_DYNARRAY
               || vlog_subkind(base) == DT_QUEUE
               || vlog_subkind(base) == DT_ASSOC)) {
       nassoc += vlog_subkind(base) == DT_ASSOC;
-      nlevels++;
       base = vlog_get_type(vlog_type(base));
    }
 
@@ -2112,7 +2111,7 @@ static void vlog_check_rand_var(vlog_node_t v)
       const type_mask_t amask = get_type_mask(base);
       const bool ok = ((amask & TM_INTEGRAL) && !(amask & TM_ARRAY))
          || (!is_randc && (amask & TM_STRUCT) && !(amask & TM_UNION))
-         || (!is_randc && (amask & TM_CLASS) && nlevels == 1);
+         || (!is_randc && (amask & TM_CLASS));
       if (!ok) {
          warn_at(vlog_loc(v), "sorry, the elements of the rand associative "
                  "array %pQ are not randomized", vlog_ident(v));

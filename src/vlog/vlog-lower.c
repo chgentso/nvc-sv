@@ -27516,6 +27516,23 @@ static vlog_node_t vlog_crv_leaf_class(vlog_node_t decl, int *depth)
       ? type : NULL;
 }
 
+static vlog_node_t vlog_crv_type_leaf_class(vlog_node_t type)
+{
+   // Leaf class of nested associative/dynamic/queue arrays of class handles
+
+   int n = 0;
+   while (type != NULL && vlog_kind(type) == V_DATA_TYPE
+          && (vlog_subkind(type) == DT_ASSOC
+              || vlog_subkind(type) == DT_DYNARRAY
+              || vlog_subkind(type) == DT_QUEUE)) {
+      n++;
+      type = vlog_get_type(vlog_type(type));
+   }
+
+   return n > 0 && type != NULL && vlog_kind(type) == V_CLASS_DECL
+      ? type : NULL;
+}
+
 static vlog_node_t vlog_crv_assoc_type(vlog_node_t decl)
 {
    // Associative array type of this declaration
@@ -27829,7 +27846,8 @@ static bool vlog_crv_is_skipped(vlog_gen_t *g, vlog_node_t decl)
    if (vlog_crv_massoc(g, decl, &ma))
       return false;
    else if (vlog_crv_assoc_type(decl) != NULL)
-      return !vlog_crv_is_integral(g, vlog_crv_elem_type(decl));
+      return vlog_crv_type_leaf_class(vlog_crv_assoc_type(decl)) == NULL
+         && !vlog_crv_is_integral(g, vlog_crv_elem_type(decl));
    else if (!vlog_crv_is_array_decl(decl))
       return false;
 
@@ -32989,17 +33007,18 @@ static void vlog_crv_foreach_unroll(vlog_gen_t *g, vlog_node_t v,
    mir_set_cursor(g->mu, done_bb, MIR_APPEND);
 }
 
-static void vlog_crv_foreach_assoc_objects(vlog_gen_t *g, vlog_node_t v,
-                                           mir_value_t guard)
+static void vlog_crv_foreach_assoc_objects_level(vlog_gen_t *g, vlog_node_t v,
+                                                 mir_value_t guard,
+                                                 vlog_node_t aty,
+                                                 mir_value_t ua,
+                                                 vlog_node_t decl, int level)
 {
-   // The objects held by an associative array are solved with it, so each
-   // element gets its own constraints and the key is a variable that the
-   // names of the objects can use
+   // The objects held by an associative array (possibly nested) are solved
+   // with it, so each element gets its own constraints and the key is a
+   // variable that the names of the objects can use
 
-   vlog_node_t arr = vlog_value(v);
-   vlog_node_t decl = vlog_ref(arr);
-   vlog_node_t idecl = vlog_decl(v, 0);
-   vlog_node_t aty = vlog_crv_assoc_type(decl);
+   const int nvars = vlog_decls(v);
+   vlog_node_t idecl = vlog_decl(v, level);
 
    vlog_node_t kt = vlog_assoc_key(aty);
    if (kt == NULL)
@@ -33009,7 +33028,6 @@ static void vlog_crv_foreach_assoc_objects(vlog_gen_t *g, vlog_node_t v,
    bool is_string;
    (void)vlog_assoc_key_type(g, aty, &is_string);
 
-   mir_value_t ua = vlog_lower_rvalue(g, arr);
    mir_value_t data = mir_build_unwrap(g->mu, ua);
    mir_value_t len = mir_build_uarray_len(g->mu, ua, 0);
 
@@ -33038,9 +33056,9 @@ static void vlog_crv_foreach_assoc_objects(vlog_gen_t *g, vlog_node_t v,
 
    mir_set_cursor(g->mu, body_bb, MIR_APPEND);
 
+   mir_value_t entry = mir_build_array_ref(g->mu, data, i);
    mir_value_t found_key = mir_build_load(
-      g->mu, mir_build_record_ref(g->mu, mir_build_array_ref(g->mu, data, i),
-                                  0));
+      g->mu, mir_build_record_ref(g->mu, entry, 0));
 
    mir_value_t kv;
    if (is_string || vlog_assoc_key_is_struct(kt))
@@ -33069,9 +33087,24 @@ static void vlog_crv_foreach_assoc_objects(vlog_gen_t *g, vlog_node_t v,
    g->crv_index[g->crv_nindex].has_sval = false;
    g->crv_nindex++;
 
-   const int nstmts = vlog_stmts(v);
-   for (int k = 0; k < nstmts; k++)
-      vlog_crv_items(g, vlog_stmt(v, k), guard, NULL);
+   if (level + 1 < nvars) {
+      vlog_node_t next_aty = vlog_get_type(vlog_type(aty));
+      if (next_aty != NULL && vlog_kind(next_aty) == V_DATA_TYPE
+          && vlog_subkind(next_aty) == DT_ASSOC) {
+         mir_value_t inner = mir_build_load(
+            g->mu, mir_build_record_ref(g->mu, entry, 1));
+         vlog_crv_foreach_assoc_objects_level(g, v, guard, next_aty, inner,
+                                              NULL, level + 1);
+      }
+      else
+         fatal_at(vlog_loc(v), "sorry, this foreach constraint over an "
+                  "associative array of objects is not supported");
+   }
+   else {
+      const int nstmts = vlog_stmts(v);
+      for (int k = 0; k < nstmts; k++)
+         vlog_crv_items(g, vlog_stmt(v, k), guard, NULL);
+   }
 
    g->crv_nindex = saved_nindex;
 
@@ -33171,18 +33204,19 @@ static void vlog_crv_foreach_assoc(vlog_gen_t *g, vlog_node_t v,
 {
    vlog_node_t arr = vlog_value(v);
 
-   if (vlog_crv_is_assoc_ref(arr) && vlog_decls(v) == 1) {
-      // The objects held by an array are solved with it, so each element
-      // gets its own constraints
-      vlog_node_t vtype = vlog_get_type(vlog_crv_elem_type(vlog_ref(arr)));
-      if (vtype != NULL && vlog_kind(vtype) == V_CLASS_DECL) {
-         if (g->crv_nindex == ARRAY_LEN(g->crv_index))
-            fatal_at(vlog_loc(v), "sorry, foreach constraints are nested "
-                     "too deeply");
+   vlog_node_t aty = vlog_get_type(arr);
+   if (aty != NULL && vlog_kind(aty) == V_DATA_TYPE
+       && vlog_subkind(aty) == DT_ASSOC && vlog_decls(v) >= 1
+       && vlog_crv_type_leaf_class(aty) != NULL) {
+      if (g->crv_nindex + vlog_decls(v) > ARRAY_LEN(g->crv_index))
+         fatal_at(vlog_loc(v), "sorry, foreach constraints are nested "
+                  "too deeply");
 
-         vlog_crv_foreach_assoc_objects(g, v, guard);
-         return;
-      }
+      vlog_node_t decl = vlog_crv_is_assoc_ref(arr) ? vlog_ref(arr) : NULL;
+      vlog_crv_foreach_assoc_objects_level(g, v, guard, aty,
+                                           vlog_lower_rvalue(g, arr),
+                                           decl, 0);
+      return;
    }
 
    if (!vlog_crv_is_assoc_ref(arr)
@@ -36343,15 +36377,16 @@ static void vlog_crv_build_decl(vlog_gen_t *g, mir_value_t this,
       return;
    }
 
-   if (vlog_crv_assoc_type(d) != NULL) {
+   vlog_node_t assoc = vlog_crv_assoc_type(d);
+   if (assoc != NULL) {
       if (!is_rand)
          return;
 
-      vlog_node_t etype = vlog_crv_elem_type(d);
-      vlog_node_t ctype = vlog_get_type(etype);
-      if (ctype != NULL && vlog_kind(ctype) == V_CLASS_DECL)
+      if (vlog_crv_type_leaf_class(assoc) != NULL)
          return;   // The objects are randomized with this one
-      else if (!vlog_crv_is_integral(g, etype)) {
+
+      vlog_node_t etype = vlog_crv_elem_type(d);
+      if (!vlog_crv_is_integral(g, etype)) {
          warn_at(vlog_loc(d), "sorry, the elements of this rand associative "
                  "array are not randomized");
          return;
@@ -36860,6 +36895,35 @@ static void vlog_crv_nested_level(vlog_gen_t *g, vlog_node_t d,
    vlog_loop_end(g, &l);
 }
 
+static void vlog_crv_nested_assoc_level(vlog_gen_t *g, vlog_node_t d,
+                                        mir_value_t this, mir_value_t ctx,
+                                        int phase, vlog_node_t type,
+                                        mir_value_t ua)
+{
+   mir_value_t data = mir_build_unwrap(g->mu, ua);
+   mir_value_t len = mir_build_uarray_len(g->mu, ua, 0);
+   const bool is_assoc = vlog_subkind(type) == DT_ASSOC;
+
+   vlog_node_t next_tnode = vlog_type(type);
+   vlog_node_t next = vlog_get_type(next_tnode);
+
+   vlog_loop_t l;
+   vlog_loop_begin(g, &l, vlog_crv_int(g, 0), len);
+   mir_value_t slot = mir_build_array_ref(g->mu, data, l.i);
+   mir_value_t val = mir_build_load(
+      g->mu, is_assoc ? mir_build_record_ref(g->mu, slot, 1) : slot);
+   if (next != NULL && vlog_kind(next) == V_CLASS_DECL) {
+      const type_info_t *hti = vlog_type_info(g, next_tnode);
+      vlog_crv_nested_one(g, d, this, ctx, phase, next, val, hti->type);
+   }
+   else if (next != NULL && vlog_kind(next) == V_DATA_TYPE
+            && (vlog_subkind(next) == DT_ASSOC
+                || vlog_subkind(next) == DT_DYNARRAY
+                || vlog_subkind(next) == DT_QUEUE))
+      vlog_crv_nested_assoc_level(g, d, this, ctx, phase, next, val);
+   vlog_loop_end(g, &l);
+}
+
 static void vlog_crv_nested(vlog_gen_t *g, vlog_node_t d, mir_value_t this,
                             mir_value_t ctx, int phase)
 {
@@ -36870,26 +36934,14 @@ static void vlog_crv_nested(vlog_gen_t *g, vlog_node_t d, mir_value_t this,
 
    vlog_node_t assoc = vlog_crv_assoc_type(d);
    if (assoc != NULL) {
-      // The objects held by an associative array
-      vlog_node_t vtype = vlog_get_type(vlog_type(assoc));
-      if (vtype == NULL || vlog_kind(vtype) != V_CLASS_DECL)
+      // The objects held by an associative array (possibly nested)
+      if (vlog_crv_type_leaf_class(assoc) == NULL)
          return;
 
       const type_info_t *ti = vlog_type_info(g, vlog_type(d));
-      const type_info_t *hti = vlog_type_info(g, vlog_crv_elem_type(d));
       mir_value_t ua = mir_build_load(
          g->mu, vlog_crv_slot(g, this, d, ti->type));
-
-      mir_value_t data = mir_build_unwrap(g->mu, ua);
-      mir_value_t len = mir_build_uarray_len(g->mu, ua, 0);
-
-      vlog_loop_t l;
-      vlog_loop_begin(g, &l, vlog_crv_int(g, 0), len);
-      mir_value_t entry = mir_build_array_ref(g->mu, data, l.i);
-      mir_value_t handle = mir_build_load(
-         g->mu, mir_build_record_ref(g->mu, entry, 1));
-      vlog_crv_nested_one(g, d, this, ctx, phase, vtype, handle, hti->type);
-      vlog_loop_end(g, &l);
+      vlog_crv_nested_assoc_level(g, d, this, ctx, phase, assoc, ua);
       return;
    }
 
@@ -37043,9 +37095,11 @@ static void vlog_crv_scan_staged(vlog_gen_t *g, vlog_node_t class,
              || (vlog_flags(d) & VLOG_F_STATIC))
             continue;
 
-         vlog_node_t sub = vlog_get_type(vlog_type(d)) != NULL
-            && vlog_kind(vlog_get_type(vlog_type(d))) == V_CLASS_DECL
-            ? vlog_get_type(vlog_type(d)) : vlog_crv_leaf_class(d, NULL);
+         vlog_node_t dt = vlog_get_type(vlog_type(d));
+         vlog_node_t sub = dt != NULL && vlog_kind(dt) == V_CLASS_DECL
+            ? dt : vlog_crv_leaf_class(d, NULL);
+         if (sub == NULL)
+            sub = vlog_crv_type_leaf_class(dt);
          if (sub != NULL)
             vlog_crv_scan_staged(g, sub, st, false, depth + 1);
       }
@@ -37133,9 +37187,11 @@ static void vlog_crv_scan_massoc_resizable(vlog_gen_t *g, vlog_node_t class,
             continue;
          }
 
-         vlog_node_t sub = vlog_get_type(vlog_type(d)) != NULL
-            && vlog_kind(vlog_get_type(vlog_type(d))) == V_CLASS_DECL
-            ? vlog_get_type(vlog_type(d)) : vlog_crv_leaf_class(d, NULL);
+         vlog_node_t dt = vlog_get_type(vlog_type(d));
+         vlog_node_t sub = dt != NULL && vlog_kind(dt) == V_CLASS_DECL
+            ? dt : vlog_crv_leaf_class(d, NULL);
+         if (sub == NULL)
+            sub = vlog_crv_type_leaf_class(dt);
          if (sub != NULL)
             vlog_crv_scan_massoc_resizable(g, sub, any, nested, depth + 1);
       }
