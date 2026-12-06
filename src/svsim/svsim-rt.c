@@ -412,8 +412,9 @@ typedef struct {
 } svsim_ff_extra_eg_t;
 
 typedef struct {
-   uint64_t                  prev_bits;   // Packed previous inputs (4 bits/in)
-   const svsim_seq_row_t    *rows;        // Rows in descriptor blob
+   uint64_t                  prev_bits;      // Packed previous inputs (z->x)
+   uint64_t                  raw_prev_bits;  // Un-normalized previous inputs
+   const svsim_seq_row_t    *rows;           // Rows in descriptor blob
    uint32_t                  nrows;
    uint32_t                  out_g;       // Global net of output q
    uint32_t                  out_off;     // Arena word offset of output q
@@ -5062,18 +5063,21 @@ fallback:
 }
 
 static inline uint64_t svsim_sequdp_pack_inputs(const rt_svsim_mgr_t *mgr,
-                                                const svsim_sequdp_rt_t *su)
+                                                const svsim_sequdp_rt_t *su,
+                                                uint64_t *raw_out)
 {
-   uint64_t bits = 0;
+   uint64_t bits = 0, raw = 0;
    const uint64_t *aa = mgr->arena;
    const uint64_t *ab = mgr->arena + mgr->arena_words;
    for (uint32_t j = 0; j < su->ninputs; j++) {
       const uint32_t off = su->in_off[j];
-      uint32_t v = (uint32_t)(aa[off] & 1u)
+      const uint32_t rv = (uint32_t)(aa[off] & 1u)
          | (su->in_2s[j] ? 0u : (uint32_t)((ab[off] & 1u) << 1));
-      v |= (v >> 1);   // z(2) -> x(3) per IEEE 1800-2017 29.6
+      const uint32_t v = rv | (rv >> 1);   // z(2) -> x(3) per IEEE 1800-2017 29.6
+      raw  |= UINT64_C(1) << (4u * j + rv);
       bits |= UINT64_C(1) << (4u * j + v);
    }
+   *raw_out = raw;
    return bits;
 }
 
@@ -5096,15 +5100,18 @@ svsim_eval_sequdp(rt_svsim_mgr_t *mgr, uint32_t k, svsim_ffstate_t *fs)
    const uint32_t si = mgr->ff_sequdp[k] - 1;
    svsim_sequdp_rt_t *su = &(mgr->sequdps[si]);
 
-   const uint64_t cur_bits = svsim_sequdp_pack_inputs(mgr, su);
+   uint64_t raw_bits = 0;
+   const uint64_t cur_bits = svsim_sequdp_pack_inputs(mgr, su, &raw_bits);
    const uint64_t prev_bits = su->prev_bits;
+   const uint64_t raw_prev = su->raw_prev_bits;
    const uint64_t diff_bits = cur_bits ^ prev_bits;
    su->prev_bits = cur_bits;
+   su->raw_prev_bits = raw_bits;
 
    mgr->n_visits++;
    mgr->n_sequdp_evals++;
 
-   if (diff_bits == 0)
+   if (raw_bits == raw_prev || (su->has_init && diff_bits == 0))
       return;
 
    const uint32_t cur_q = svsim_sequdp_cur_q(mgr, su);
@@ -10021,8 +10028,7 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
       if (cd->sequdp == SVSIM_NONE)
          continue;
       const svsim_sequdp_desc_t *sd = &(d->sequdps[cd->sequdp]);
-      if ((sd->has_init && sd->init_val != SVSIM_SEQ_VAL_X)
-          || (!sd->has_init && sd->has_level_row)) {
+      if (sd->has_init && sd->init_val != SVSIM_SEQ_VAL_X) {
          const uint32_t og = inst->net_ids[d->list[cd->writes]];
          mgr->hot[og].flags |= SVSIM_NET_INITEV;
       }
@@ -12501,24 +12507,25 @@ static bool svsim_eval_reset_inner(rt_model_t *m, rt_svsim_mgr_t *mgr,
    }
 
    if (rc->first && mgr->nsequdps > 0) {
-      // Sequential UDPs with an initial statement set their output at time
-      // zero and emit a time-zero event when the initial value is 0 or 1
-      // (IEEE 1800-2017 29.7)
+      // Sequential UDP outputs are reg variables (IEEE 1800-2017 29.7):
+      // those with an initial statement start at init_val (emitting a
+      // time-zero event when 0 or 1); those without start at x (not z
+      // from a connected parent wire), with no time-zero event unless a
+      // level row below drives 0 or 1.
       uint64_t *aa = mgr->arena;
       uint64_t *ab = mgr->arena + mgr->arena_words;
       for (uint32_t si = 0; si < mgr->nsequdps; si++) {
          const svsim_sequdp_rt_t *su = &(mgr->sequdps[si]);
-         if (!su->has_init)
-            continue;
+         const uint8_t iv = su->has_init ? su->init_val : SVSIM_SEQ_VAL_X;
          const uint32_t ooff = su->out_off;
-         const uint64_t na = su->init_val & 1u;
-         const uint64_t nb = (su->init_val >> 1) & 1u;
+         const uint64_t na = iv & 1u;
+         const uint64_t nb = (iv >> 1) & 1u;
          aa[ooff] = su->out_2s ? (na & ~nb) : na;
          if (!su->out_2s)
             ab[ooff] = nb;
          if (mgr->val1 != NULL)
-            mgr->val1[ooff] = su->out_2s ? (uint8_t)(na & ~nb) : su->init_val;
-         if (su->init_val != SVSIM_SEQ_VAL_X)
+            mgr->val1[ooff] = su->out_2s ? (uint8_t)(na & ~nb) : iv;
+         if (su->has_init && iv != SVSIM_SEQ_VAL_X)
             svsim_mark(mgr, su->out_g);
       }
    }
@@ -12826,10 +12833,12 @@ void rt_svsim_mark_reset_edges(rt_svsim_mgr_t *mgr)
       const svsim_net_t *n = &(mgr->nets[g]);
       const svsim_hotrec_t *h = &(mgr->hot[g]);
       const bool driven = h->written || (h->slink_in & SVSIM_SLINK_IN_UP);
+      const bool sequdp_out = svsim_is_sequdp_out(mgr, g);
       if (driven && n->nelems == 1 && !svsim_has_slink_up(mgr, g)
-          && !(h->flags & (SVSIM_NET_PUB | SVSIM_NET_FORCED))
+          && !(h->flags & SVSIM_NET_FORCED)
+          && (!(h->flags & SVSIM_NET_PUB) || sequdp_out)
           && (mgr->net_dead == NULL || !mgr->net_dead[g])
-          && svsim_has_reset_run(mgr, g))
+          && (sequdp_out || svsim_has_reset_run(mgr, g)))
          svsim_sync_silent(mgr, g);
    }
 
@@ -12882,7 +12891,7 @@ void rt_svsim_mark_reset_edges(rt_svsim_mgr_t *mgr)
    // from the end of the reset passes (matching vlog_lower_seq_udp first_var)
    for (uint32_t si = 0; si < mgr->nsequdps; si++) {
       svsim_sequdp_rt_t *su = &(mgr->sequdps[si]);
-      su->prev_bits = svsim_sequdp_pack_inputs(mgr, su);
+      su->prev_bits = svsim_sequdp_pack_inputs(mgr, su, &(su->raw_prev_bits));
    }
 
    mgr->trig_cur->count = 0;

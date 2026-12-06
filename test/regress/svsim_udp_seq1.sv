@@ -145,12 +145,32 @@ module svsim_udp_seq1;
     $display("act_#0: d=%b udp=%b lat=%b nba=%b", a_d, a_q, a_lq, a_nba);
   end
 
+  // 7. x-initialized sequential UDP (no initial, no level match at t=0):
+  //    must NOT emit a time-0 event or wake downstream always @(...)
+  reg x_clr = 1'b1, x_d, x_ck, x_sel;
+  wire q_x0;
+  reg lut_x0;
+  integer ev_x0 = 0, ev_lut = 0;
+  seq_dff_c u_x0 (q_x0, x_clr, x_d, x_ck);
+  always @(q_x0) ev_x0 = ev_x0 + 1;
+  always @(q_x0 or x_sel) begin
+    lut_x0 = (q_x0 === 1'b0) ? 1'b1 : 1'b0;
+    ev_lut = ev_lut + 1;
+  end
+
+  // 8. z <-> x input transitions on sequential UDPs (without vs with initial)
+  reg zx_clr = 1'b0, zx_d = 1'b0, zx_ck = 1'b0;
+  wire q_zx, q_zxi;
+  seq_dff_c     u_zx  (q_zx,  zx_clr, zx_d, zx_ck);
+  seq_dff_init0 u_zxi (q_zxi, zx_d,   zx_ck);
+
   integer i;
 
   initial begin
     #1;
-    $display("t0: q_ar=%b i0=%b/%b(%0d) i1=%b/%b(%0d) l=%b t=%b sr=%b%b%b%b",
-             q_ar, q_i0, obs0, ev0, q_i1, obs1, ev1, q_l, t_q, s0, s1, s2, s3);
+    $display("t0: q_ar=%b i0=%b/%b(%0d) i1=%b/%b(%0d) l=%b t=%b sr=%b%b%b%b x0=%b(%0d/%0d)",
+             q_ar, q_i0, obs0, ev0, q_i1, obs1, ev1, q_l, t_q, s0, s1, s2, s3,
+             q_x0, ev_x0, ev_lut);
 
     // Clock initial-value flops
     ck_i = 1;
@@ -218,6 +238,29 @@ module svsim_udp_seq1;
       #1 $display("act_post[%0d]: udp=%b lat=%b nba=%b", i, a_q, a_lq, a_nba);
       #1 a_ck = 0;
     end
+
+    // Test x-init sequential UDP later transition (no t=0 event, then real event)
+    x_clr = 1'b0;
+    #1 $display("x0_clr: q_x0=%b lut=%b ev=%0d/%0d", q_x0, lut_x0, ev_x0, ev_lut);
+
+    // Test z <-> x input transitions:
+    //   without initial: z -> x evaluates table (no edge/level match -> x)
+    //   with initial:    z -> x has no normalized change -> holds value
+    zx_clr = 1'b1;
+    #1 zx_d = 1'b1; zx_ck = 1'b1;
+    #1 zx_ck = 1'b0;
+    #1 zx_d = 1'bz;
+    #1 $display("zx_z: q_zx=%b q_zxi=%b", q_zx, q_zxi);
+    zx_d = 1'bx;
+    #1 $display("zx_x: q_zx=%b q_zxi=%b", q_zx, q_zxi);
+    // Re-latch 1 and test x -> z as well
+    zx_d = 1'b1;
+    #1 zx_ck = 1'b1;
+    #1 zx_ck = 1'b0;
+    #1 zx_d = 1'bx;
+    #1 $display("xz_x: q_zx=%b q_zxi=%b", q_zx, q_zxi);
+    zx_d = 1'bz;
+    #1 $display("xz_z: q_zx=%b q_zxi=%b", q_zx, q_zxi);
 
     $finish;
   end
