@@ -3843,3 +3843,4 @@ svsim_nlpub1    shell
 svsim_dnba2     shell
 vlog_rand_size_struct1 verilog
 vlog_crv_nest_size1 verilog
+vlog_crv_obj_arr_md1 verilog

@@ -27501,7 +27501,7 @@ static vlog_node_t vlog_crv_leaf_class(vlog_node_t decl, int *depth)
    // The class of the objects held by an array or an array of arrays
 
    vlog_node_t type = vlog_get_type(vlog_type(decl));
-   int n = 0;
+   int n = vlog_ranges(decl);
    while (type != NULL && vlog_kind(type) == V_DATA_TYPE
           && (vlog_subkind(type) == DT_DYNARRAY
               || vlog_subkind(type) == DT_QUEUE)) {
@@ -27512,7 +27512,8 @@ static vlog_node_t vlog_crv_leaf_class(vlog_node_t decl, int *depth)
    if (depth != NULL)
       *depth = n;
 
-   return type != NULL && vlog_kind(type) == V_CLASS_DECL ? type : NULL;
+   return n > 0 && type != NULL && vlog_kind(type) == V_CLASS_DECL
+      ? type : NULL;
 }
 
 static vlog_node_t vlog_crv_assoc_type(vlog_node_t decl)
@@ -33289,12 +33290,15 @@ static bool vlog_crv_obj_size_used(vlog_gen_t *g, vlog_node_t decl)
 
 static void vlog_crv_objects_level(vlog_gen_t *g, vlog_node_t v,
                                    mir_value_t guard, mir_value_t ua,
+                                   vlog_node_t decl, int dim_start,
                                    int level, vlog_node_t dim)
 {
    const int nvars = vlog_decls(v);
    vlog_node_t idecl = vlog_decl(v, level);
 
-   mir_value_t len = mir_build_uarray_len(g->mu, ua, 0);
+   mir_value_t len = mir_is_null(ua)
+      ? vlog_crv_int(g, vlog_size(dim))
+      : mir_build_uarray_len(g->mu, ua, 0);
 
    int64_t left = 0, right = 0;
    bool descending = false;
@@ -33349,8 +33353,8 @@ static void vlog_crv_objects_level(vlog_gen_t *g, vlog_node_t v,
    g->crv_nindex++;
 
    mir_value_t eguard = guard;
-   if (level == 0 && nvars == 1
-       && vlog_crv_obj_size_used(g, vlog_ref(vlog_value(v)))) {
+   if (!mir_is_null(ua) && level == 0 && dim_start == 0 && nvars == 1
+       && vlog_crv_obj_size_used(g, decl)) {
       // An element past the size the solver chooses is removed so its
       // constraints do not apply
       mir_value_t size = vlog_crv_obj_size(g, vlog_value(v));
@@ -33362,14 +33366,22 @@ static void vlog_crv_objects_level(vlog_gen_t *g, vlog_node_t v,
    }
 
    if (level + 1 < nvars) {
-      vlog_node_t type = vlog_get_type(vlog_type(vlog_ref(vlog_value(v))));
-      for (int k = 0; k <= level; k++)
-         type = vlog_get_type(vlog_type(type));
-      vlog_node_t idim = vlog_ranges(type) > 0 ? vlog_range(type, 0) : NULL;
+      if (mir_is_null(ua)) {
+         vlog_node_t idim = vlog_range(decl, dim_start + level + 1);
+         vlog_crv_objects_level(g, v, guard, MIR_NULL_VALUE, decl, dim_start,
+                                level + 1, idim);
+      }
+      else {
+         vlog_node_t type = vlog_get_type(vlog_type(decl));
+         for (int k = 0; k <= dim_start + level; k++)
+            type = vlog_get_type(vlog_type(type));
+         vlog_node_t idim = vlog_ranges(type) > 0 ? vlog_range(type, 0) : NULL;
 
-      mir_value_t inner = mir_build_load(
-         g->mu, mir_build_array_ref(g->mu, mir_build_unwrap(g->mu, ua), i));
-      vlog_crv_objects_level(g, v, guard, inner, level + 1, idim);
+         mir_value_t inner = mir_build_load(
+            g->mu, mir_build_array_ref(g->mu, mir_build_unwrap(g->mu, ua), i));
+         vlog_crv_objects_level(g, v, guard, inner, decl, dim_start,
+                                level + 1, idim);
+      }
    }
    else {
       const int nstmts = vlog_stmts(v);
@@ -33387,29 +33399,34 @@ static void vlog_crv_objects_level(vlog_gen_t *g, vlog_node_t v,
 }
 
 static void vlog_crv_foreach_objects(vlog_gen_t *g, vlog_node_t v,
-                                     mir_value_t guard)
+                                     mir_value_t guard, vlog_node_t decl,
+                                     int dim_start)
 {
    // The objects held by an array do not change while solving so each
    // element gets its own constraints
 
-   vlog_node_t arr = vlog_value(v);
    int depth = 0;
-   (void)vlog_crv_leaf_class(vlog_ref(arr), &depth);
+   (void)vlog_crv_leaf_class(decl, &depth);
 
    if (g->crv_nindex + vlog_decls(v) > ARRAY_LEN(g->crv_index)
-       || vlog_decls(v) < 1 || vlog_decls(v) > depth
-       || (depth > 1 && vlog_decls(v) != depth))
+       || vlog_decls(v) < 1 || dim_start + vlog_decls(v) > depth)
       fatal_at(vlog_loc(v), "sorry, this foreach constraint over an array of "
                "objects is not supported");
 
-   vlog_node_t dim = vlog_ranges(vlog_ref(arr)) > 0
-      ? vlog_range(vlog_ref(arr), 0) : NULL;
-   if (dim == NULL && depth > 1) {
-      vlog_node_t type = vlog_get_type(vlog_type(vlog_ref(arr)));
-      dim = vlog_ranges(type) > 0 ? vlog_range(type, 0) : NULL;
+   if (vlog_ranges(decl) > 0) {
+      vlog_node_t dim = vlog_range(decl, dim_start);
+      vlog_crv_objects_level(g, v, guard, MIR_NULL_VALUE, decl, dim_start,
+                             0, dim);
+      return;
    }
 
-   vlog_crv_objects_level(g, v, guard, vlog_lower_rvalue(g, arr), 0, dim);
+   vlog_node_t type = vlog_get_type(vlog_type(decl));
+   for (int k = 0; k < dim_start; k++)
+      type = vlog_get_type(vlog_type(type));
+   vlog_node_t dim = vlog_ranges(type) > 0 ? vlog_range(type, 0) : NULL;
+
+   vlog_crv_objects_level(g, v, guard, vlog_lower_rvalue(g, vlog_value(v)),
+                          decl, dim_start, 0, dim);
 }
 
 static void vlog_crv_needs_unroll_cb(vlog_node_t v, void *ctx)
@@ -33744,6 +33761,12 @@ static void vlog_crv_foreach(vlog_gen_t *g, vlog_node_t v, mir_value_t guard)
          nsel++;
       }
 
+      if (nsel > 0 && vlog_crv_is_array_ref(base)
+          && vlog_crv_leaf_class(vlog_ref(base), NULL) != NULL) {
+         vlog_crv_foreach_objects(g, v, guard, vlog_ref(base), nsel);
+         return;
+      }
+
       if (known && nsel > 0 && vlog_decls(v) == 1 && vlog_crv_is_array_ref(base)
           && !vlog_crv_is_dynamic_array(vlog_ref(base))
           && vlog_ranges(vlog_ref(base)) == nsel + 1) {
@@ -33779,7 +33802,7 @@ static void vlog_crv_foreach(vlog_gen_t *g, vlog_node_t v, mir_value_t guard)
 
    vlog_node_t etype = vlog_get_type(vlog_crv_elem_type(decl));
    if (vlog_crv_leaf_class(decl, NULL) != NULL) {
-      vlog_crv_foreach_objects(g, v, guard);
+      vlog_crv_foreach_objects(g, v, guard, decl, 0);
       return;
    }
 
@@ -36876,7 +36899,7 @@ static void vlog_crv_nested(vlog_gen_t *g, vlog_node_t d, mir_value_t this,
       if (etype == NULL)
          return;
 
-      if (depth > 1) {
+      if (depth > 1 && vlog_ranges(d) == 0) {
          const type_info_t *ti = vlog_type_info(g, vlog_type(d));
          mir_value_t ua = mir_build_load(
             g->mu, mir_build_link_var(g->mu, this,
