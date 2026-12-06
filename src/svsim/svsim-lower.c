@@ -735,12 +735,24 @@ static bool arm_ranges_ok(const vlog_island_t *isl, const island_proc_t *ip)
 
 static bool arm_partial(const svsim_model_t *m, const island_proc_t *ip)
 {
-   // Whether an event expression selects part of its net: a change of the
-   // net is then not always an event
+   // Whether an event expression selects part of its net, or a read of the
+   // block is not in its event control (e.g. an init-only constant variable):
+   // a change of a read net is then not always a sensitivity event
    for (uint32_t k = 0; k < ip->n_arm; k++) {
       const island_sig_t *s = &(m->isl->sigs[ip->arm_sig[k]]);
       if (ip->arm_lo[k] != 0
           || ip->arm_hi[k] + 1 != (uint64_t)s->width * s->nelems)
+         return true;
+   }
+   for (uint32_t r = 0; r < ip->nreads; r++) {
+      bool covered = false;
+      for (uint32_t k = 0; k < ip->n_arm; k++) {
+         if (ip->arm_sig[k] == ip->reads[r]) {
+            covered = true;
+            break;
+         }
+      }
+      if (!covered)
          return true;
    }
    return false;
@@ -3275,7 +3287,7 @@ static void *build_desc(svsim_model_t *m, size_t *size)
 
       const island_proc_t *ip0 = &(isl->procs[c->members.items[0]]);
       if (c->kind == SVSIM_CONE_COMB && ip0->arm_off != 0
-          && (arm_partial(m, ip0) || ip0->arm_recheck)) {
+          && arm_partial(m, ip0)) {
          assert(c->members.count == 1);
          uint32_t *t LOCAL = xmalloc_array(3 * ip0->n_arm, sizeof(uint32_t));
          for (uint32_t k = 0; k < ip0->n_arm; k++) {
