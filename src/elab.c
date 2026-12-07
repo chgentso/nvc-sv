@@ -31,6 +31,7 @@
 #include "object.h"
 #include "option.h"
 #include "phase.h"
+#include "sdf/sdf-annot.h"
 #include "printf.h"
 #include "psl/psl-phase.h"
 #include "rt/model.h"
@@ -3003,6 +3004,10 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
    // Port names are case-insensitive if the module is the shim for a
    // VHDL entity
    assert(vlog_kind(inst) == V_MOD_INST);
+
+   // Annotation records from SDF files for this instance
+   if (ctx->sdf != NULL)
+      sdf_annot_instance(ctx->sdf, ctx->dotted, ei->body, ei->body);
 
    const int nports = vlog_ports(ei->body);
 

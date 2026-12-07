@@ -363,6 +363,9 @@ enum {
    OPT_CLI_DUMP_ARRAYS_BITS,
    OPT_CLI_SDF_RECORDS,
    OPT_CLI_DUMP_SDF_RECORDS,
+   OPT_CLI_SDF_LOG,
+   OPT_CLI_SDF_STRICT,
+   OPT_CLI_NO_SDF,
 };
 
 static void parse_rtl_islands_option(const char *arg)
@@ -1144,13 +1147,19 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       { "delay",           required_argument, 0, OPT_CLI_DELAY },
       { "sdf-records",     required_argument, 0, OPT_CLI_SDF_RECORDS },
       { "dump-sdf-records", no_argument,      0, OPT_CLI_DUMP_SDF_RECORDS },
+      { "sdf-log",         required_argument, 0, OPT_CLI_SDF_LOG },
+      { "sdf-strict",      no_argument,       0, OPT_CLI_SDF_STRICT },
+      { "no-sdf",          no_argument,       0, OPT_CLI_NO_SDF },
       { 0, 0, 0, 0 }
    };
 
    bool no_save = false, check_crv = false, clear_jit_cache = false;
    unit_meta_t meta = {};
    cover_mask_t cover_mask = 0;
-   const char *cover_spec_file = NULL, *sdf_args = NULL;
+   const char *cover_spec_file = NULL, *sdf_log = NULL;
+   const char *sdf_files[64];
+   int nsdf_files = 0;
+   bool sdf_strict = false, no_sdf = false;
    sdf_annot_t *annot = NULL;
    bool dump_sdf_records = false;
    int cover_array_limit = 0;
@@ -1203,7 +1212,18 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
          meta.cover_file = optarg;
          break;
       case 'f':
-         sdf_args = optarg;
+         if (nsdf_files == ARRAY_LEN(sdf_files))
+            fatal("too many $bold$--sdf$$ options");
+         sdf_files[nsdf_files++] = optarg;
+         break;
+      case OPT_CLI_SDF_LOG:
+         sdf_log = optarg;
+         break;
+      case OPT_CLI_SDF_STRICT:
+         sdf_strict = true;
+         break;
+      case OPT_CLI_NO_SDF:
+         no_sdf = true;
          break;
       case 't':
          opt_set_int(OPT_RT_TRACE, 1);
@@ -1331,9 +1351,29 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       }
    }
 
-   if (sdf_args != NULL) {
-      // TODO: Pass min-max spec to underlying sdf_parse somehow
-      analyse_file(sdf_args, state);
+   {
+      // Also made without options as $sdf_annotate calls are found while
+      // elaborating
+      if (annot == NULL)
+         annot = sdf_annot_new();
+
+      sdf_annot_set_options(annot, sdf_strict, no_sdf, sdf_log);
+
+      // --sdf=[SCOPE=]FILE annotates below SCOPE, by default the top level
+      for (int i = 0; i < nsdf_files; i++) {
+         const char *eq = strchr(sdf_files[i], '=');
+         ident_t scope = ident_new(state->top_level_arg);
+         const char *file = sdf_files[i];
+         if (eq != NULL && eq != file) {
+            scope = ident_new_n(file, eq - file);
+            file = eq + 1;
+         }
+
+         if (!sdf_annot_add_file(annot, file, scope, -1, NULL)) {
+            sdf_annot_free(annot);
+            return EXIT_FAILURE;
+         }
+      }
    }
 
    if (state->model != NULL) {
@@ -3500,6 +3540,13 @@ static void usage(void)
              "Keep the module path delays of specify blocks but skip the "
              "timing checks ($setup, $hold, $recovery, $removal, ...) and "
              "their notifier updates (default: checked)" },
+           { "--sdf=[SCOPE=]FILE",
+             "Annotate the design below SCOPE (default: the top level) with "
+             "the delays and timing check limits of an SDF file; may be "
+             "repeated (applies to Verilog module paths and timing checks)" },
+           { "--sdf-log=FILE, --sdf-strict, --no-sdf",
+             "Write every SDF diagnostic to FILE; make SDF mismatches "
+             "errors; ignore $sdf_annotate calls" },
            { "--delay=min|typ|max",
              "Use the minimum, typical or maximum value of every "
              "min:typ:max expression: delays of gates, nets, assignments, "

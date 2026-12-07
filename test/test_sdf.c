@@ -26,6 +26,8 @@
 #include "ident.h"
 #include "scan.h"
 #include "type.h"
+#include "vlog/vlog-node.h"
+#include "vlog/vlog-phase.h"
 
 #include <math.h>
 
@@ -481,6 +483,85 @@ START_TEST(test_store1)
 }
 END_TEST
 
+static vlog_node_t find_module(vlog_node_t *mods, int n, const char *name)
+{
+   for (int i = 0; i < n; i++) {
+      const char *id = istr(vlog_ident2(mods[i]));
+      const char *dot = strrchr(id, '.');
+      if (strcmp(dot ? dot + 1 : id, name) == 0)
+         return mods[i];
+   }
+   ck_abort_msg("no module %s", name);
+}
+
+START_TEST(test_annot1)
+{
+   input_from_file(TESTDIR "/sdf/annot_cells.v");
+
+   vlog_node_t mods[8];
+   int nmods = 0;
+   vlog_node_t m;
+   while (nmods < 8 && (m = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), m);
+      vlog_check(m);
+      mods[nmods++] = m;
+   }
+   fail_if_errors();
+
+   vlog_node_t lut = find_module(mods, nmods, "sdflut");
+   vlog_node_t reg = find_module(mods, nmods, "sdfreg");
+   vlog_node_t bus = find_module(mods, nmods, "sdfbus");
+
+   sdf_annot_t *a = sdf_annot_new();
+   sdf_annot_set_options(a, false, false, "annot1.log");
+   ck_assert(sdf_annot_add_file(a, TESTDIR "/sdf/annot1.sdf",
+                                ident_new("top"), 1, NULL));
+
+   ck_assert_ptr_null(sdf_annot_instance(a, ident_new("top"), NULL, NULL));
+   sdf_annot_instance(a, ident_new("top.u1"), lut, lut);
+   sdf_annot_instance(a, ident_new("top.u2"), reg, reg);
+   sdf_annot_instance(a, ident_new("top.u3"), lut, lut);
+   sdf_annot_instance(a, ident_new("top.b"), bus, bus);
+   // u1 is also named as an sdfreg: ignored for the lut
+   sdf_annot_finish(a);
+
+   text_buf_t *tb = tb_new();
+   sdf_annot_dump(a, tb);
+
+   if (getenv("SDF_UPDATE_GOLD") != NULL) {
+      FILE *f = fopen(TESTDIR "/sdf/annot1.dump", "w");
+      fputs(tb_get(tb), f);
+      fclose(f);
+   }
+
+   char *gold = read_gold(TESTDIR "/sdf/annot1.dump");
+   ck_assert_str_eq(tb_get(tb), gold);
+   free(gold);
+   tb_free(tb);
+   sdf_annot_free(a);
+
+   FILE *log = fopen("annot1.log", "r");
+   ck_assert_ptr_nonnull(log);
+   char line[512];
+   text_buf_t *lb = tb_new();
+   while (fgets(line, sizeof(line), log))
+      tb_cat(lb, line);
+   fclose(log);
+
+   if (getenv("SDF_UPDATE_GOLD") != NULL) {
+      FILE *f = fopen(TESTDIR "/sdf/annot1.log.txt", "w");
+      fputs(tb_get(lb), f);
+      fclose(f);
+   }
+
+   gold = read_gold(TESTDIR "/sdf/annot1.log.txt");
+   ck_assert_str_eq(tb_get(lb), gold);
+   free(gold);
+   tb_free(lb);
+   remove("annot1.log");
+}
+END_TEST
+
 Suite *get_sdf_tests(void)
 {
    Suite *s = suite_create("sdf");
@@ -511,6 +592,7 @@ Suite *get_sdf_tests(void)
    tcase_add_test(tc_core, test_parse23);
    tcase_add_test(tc_core, test_parse24);
    tcase_add_test(tc_core, test_store1);
+   tcase_add_test(tc_core, test_annot1);
    tcase_add_test(tc_core, test_records1);
    tcase_add_test(tc_core, test_records2);
    tcase_add_test(tc_core, test_expand);

@@ -20,13 +20,24 @@
 #include "diag.h"
 #include "hash.h"
 #include "ident.h"
+#include "option.h"
+#include "scan.h"
 #include "sdf/sdf-annot.h"
+#include "sdf/sdf-phase.h"
+#include "sdf/sdf-util.h"
+#include "vlog/vlog-node.h"
+#include "vlog/vlog-number.h"
+#include "vlog/vlog-util.h"
 
 #include <assert.h>
+#include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <stdlib.h>
+#include <limits.h>
+#include <math.h>
 #include <string.h>
+#include <unistd.h>
 
 typedef struct {
    sdf_inst_t  pub;           // Must be first
@@ -37,7 +48,38 @@ typedef struct {
    sdf_rec_t  *recs;
    int64_t    *vals;
    bool        asked;
+   bool        resolved;      // Made from SDF files
 } annot_inst_t;
+
+// A record of an SDF file that applies to an instance
+typedef struct {
+   uint16_t file;
+   uint32_t cell, rec;
+   int32_t  next;
+} item_t;
+
+typedef struct {
+   int32_t head, tail;
+   bool    asked;
+} item_list_t;
+
+typedef struct {
+   sdf_file_t *sdf;
+   ident_t     scope;
+   uint8_t    *used;     // Records that annotated something
+} annot_file_t;
+
+typedef struct {
+   unsigned    npaths, ntchecks;
+   unsigned    ncalls;      // $sdf_annotate calls
+   vlog_node_t *paths;
+   vlog_node_t *tchecks;
+} mod_info_t;
+
+typedef enum {
+   D_FILE, D_INSTANCE, D_CELLTYPE, D_NOPATH, D_NOCHECK, D_NOPORT, D_COND,
+   D_NEG, D_UNSUP, D_NUM
+} diag_class_t;
 
 struct _sdf_annot {
    hash_t        *map;        // Instance name to annot_inst_t
@@ -45,12 +87,31 @@ struct _sdf_annot {
    unsigned       ninsts;
    unsigned       maxinsts;
    unsigned       nqueries;
+
+   annot_file_t  *files;
+   unsigned       nfiles;
+   item_t        *items;
+   unsigned       nitems, maxitems;
+   hash_t        *inst_lists;   // Instance name to item_list_t
+   hash_t        *wild_lists;   // Cell type to item_list_t
+   hash_t        *modinfo;      // Module body to mod_info_t
+   item_list_t  **lists;
+   unsigned       nlists, maxlists;
+
+   bool           strict, no_calls;
+   FILE          *log;
+   unsigned       ndiag[D_NUM];
+   unsigned       nrecs_seen, nrecs_used;
+   unsigned       nretain, nlabel, nenv, npulse_delval;
 };
 
 sdf_annot_t *sdf_annot_new(void)
 {
    sdf_annot_t *a = xcalloc(sizeof(sdf_annot_t));
    a->map = hash_new(64);
+   a->inst_lists = hash_new(64);
+   a->wild_lists = hash_new(64);
+   a->modinfo = hash_new(16);
    return a;
 }
 
@@ -65,7 +126,35 @@ void sdf_annot_free(sdf_annot_t *a)
       free(a->insts[i]);
    }
 
+   for (unsigned i = 0; i < a->nfiles; i++) {
+      sdf_file_free(a->files[i].sdf);
+      free(a->files[i].used);
+   }
+
+   for (unsigned i = 0; i < a->nlists; i++)
+      free(a->lists[i]);
+
+   // The module information is freed as it is not otherwise referenced
+   hash_iter_t it = HASH_BEGIN;
+   const void *key;
+   void *value;
+   while (hash_iter(a->modinfo, &it, &key, &value)) {
+      mod_info_t *mi = value;
+      free(mi->paths);
+      free(mi->tchecks);
+      free(mi);
+   }
+
+   if (a->log != NULL)
+      fclose(a->log);
+
    hash_free(a->map);
+   hash_free(a->inst_lists);
+   hash_free(a->wild_lists);
+   hash_free(a->modinfo);
+   free(a->files);
+   free(a->items);
+   free(a->lists);
    free(a->insts);
    free(a);
 }
@@ -243,6 +332,19 @@ static bool rec_index(const rec_line_t *rl, int n, int32_t *out, bool minus)
    return true;
 }
 
+static bool rec_srcport(const rec_line_t *rl, int n, sdf_rec_t *r)
+{
+   // The port of the driver is a number or, for records made from a file,
+   // a name
+   const char *s = rl->tok[n];
+   if (isalpha((unsigned char)s[0]) || s[0] == '_' || s[0] == '\\') {
+      r->src_port_name = ident_new(s);
+      return true;
+   }
+
+   return rec_index(rl, n, &r->src_port, true);
+}
+
 static bool rec_flag(const rec_line_t *rl, int n, sdf_rec_t *r, bool pulse)
 {
    const char *s = rl->tok[n];
@@ -332,7 +434,7 @@ static bool rec_parse(const rec_line_t *rl, annot_inst_t *ai, sdf_rec_t *r,
          if (!(rec_need(rl, 8, 7 + SDF_NVALS)
                && rec_index(rl, 1, &r->target, false)
                && rec_index(rl, 2, &r->dst_bit, true)
-               && rec_index(rl, 4, &r->src_port, true)
+               && rec_srcport(rl, 4, r)
                && rec_index(rl, 5, &r->src_port_bit, true)
                && rec_flag(rl, 6, r, false)
                && rec_delvals(rl, 7, r, vals)))
@@ -431,26 +533,6 @@ bool sdf_annot_add_records(sdf_annot_t *a, const char *file)
    return ok;
 }
 
-const sdf_inst_t *sdf_annot_instance(sdf_annot_t *a, ident_t hier,
-                                     vlog_node_t module, vlog_node_t body)
-{
-   a->nqueries++;
-
-   annot_inst_t *ai = hash_get(a->map, hier);
-   if (ai == NULL || ai->pub.nrecs == 0)
-      return NULL;
-
-   ai->asked = true;
-   return &(ai->pub);
-}
-
-bool sdf_annot_add_file(sdf_annot_t *a, const char *file, ident_t scope,
-                        int mtm, const char *scale)
-{
-   errorf("reading SDF files is not yet implemented");
-   return false;
-}
-
 static void dump_vals(text_buf_t *tb, const sdf_rec_t *r, const int64_t *vals)
 {
    for (int i = 0; i < r->nvals; i++) {
@@ -502,7 +584,10 @@ void sdf_annot_dump(sdf_annot_t *a, text_buf_t *tb)
             tb_printf(tb, "N %d", r->target);
             dump_bit(tb, r->dst_bit);
             tb_printf(tb, " %s", r->src_inst ? istr(r->src_inst) : "-");
-            dump_bit(tb, r->src_port);
+            if (r->src_port_name != NULL)
+               tb_printf(tb, " %s", istr(r->src_port_name));
+            else
+               dump_bit(tb, r->src_port);
             dump_bit(tb, r->src_port_bit);
             tb_printf(tb, " %c", flag);
             dump_vals(tb, r, vals);
@@ -524,18 +609,1151 @@ void sdf_annot_dump(sdf_annot_t *a, text_buf_t *tb)
    }
 }
 
+void sdf_annot_set_options(sdf_annot_t *a, bool strict, bool no_calls,
+                           const char *log_file)
+{
+   a->strict   = strict;
+   a->no_calls = no_calls;
+
+   if (log_file != NULL && a->log == NULL) {
+      a->log = fopen(log_file, "w");
+      if (a->log == NULL)
+         warnf("cannot open SDF log file %s: %s", log_file, strerror(errno));
+   }
+}
+
+//
+// Diagnostics: the first few of each class go to the console, all of them
+// to the log file, with a summary at the end
+//
+
+#define MAX_DIAG_SHOWN 10
+
+static const char *const diag_names[D_NUM] = {
+   "unreadable file", "instance not found", "cell type mismatch",
+   "no matching path", "no matching timing check", "no matching port",
+   "condition mismatch", "negative value", "unsupported construct",
+};
+
+static void annot_diag(sdf_annot_t *a, diag_class_t c, const char *fmt, ...)
+{
+   va_list ap;
+   va_start(ap, fmt);
+   char *msg LOCAL = xvasprintf(fmt, ap);
+   va_end(ap);
+
+   const unsigned n = ++(a->ndiag[c]);
+
+   if (a->log != NULL)
+      fprintf(a->log, "%s: %s\n", a->strict ? "error" : "warning", msg);
+
+   if (n <= MAX_DIAG_SHOWN) {
+      if (a->strict)
+         errorf("SDF: %s", msg);
+      else
+         warnf("SDF: %s", msg);
+   }
+}
+
+//
+// Reading and indexing the files
+//
+
+static ident_t full_name(ident_t scope, ident_t inst)
+{
+   return inst == NULL ? scope : ident_prefix(scope, inst, '.');
+}
+
+static ident_t owner_of_port(ident_t base, ident_t name)
+{
+   // The instance a port named relative to BASE belongs to
+   const char *s = istr(name), *dot = strrchr(s, '.');
+   if (dot == NULL)
+      return base;
+
+   return ident_prefix(base, ident_new_n(s, dot - s), '.');
+}
+
+static ident_t last_component(ident_t name)
+{
+   const char *s = istr(name), *dot = strrchr(s, '.');
+   return dot == NULL ? name : ident_new(dot + 1);
+}
+
+static void list_push(sdf_annot_t *a, hash_t *h, ident_t key, unsigned file,
+                      unsigned cell, unsigned rec)
+{
+   item_list_t *l = hash_get(h, key);
+   if (l == NULL) {
+      l = xcalloc(sizeof(item_list_t));
+      l->head = l->tail = -1;
+      hash_put(h, key, l);
+
+      if (a->nlists == a->maxlists) {
+         a->maxlists = MAX(64, a->maxlists * 2);
+         a->lists = xrealloc_array(a->lists, a->maxlists,
+                                   sizeof(item_list_t *));
+      }
+      a->lists[a->nlists++] = l;
+   }
+
+   if (a->nitems == a->maxitems) {
+      a->maxitems = MAX(1024, a->maxitems * 2);
+      a->items = xrealloc_array(a->items, a->maxitems, sizeof(item_t));
+   }
+
+   const int32_t idx = a->nitems++;
+   a->items[idx] = (item_t){ file, cell, rec, -1 };
+
+   if (l->tail >= 0)
+      a->items[l->tail].next = idx;
+   else
+      l->head = idx;
+   l->tail = idx;
+}
+
+static bool is_wildcard(ident_t inst)
+{
+   return inst != NULL && strcmp(istr(inst), "*") == 0;
+}
+
+static void index_file(sdf_annot_t *a, unsigned fi)
+{
+   const sdf_file_t *f = a->files[fi].sdf;
+   const ident_t scope = a->files[fi].scope;
+
+   for (unsigned ci = 0; ci < f->ncells; ci++) {
+      const sdf_cell_t *c = &(f->cells[ci]);
+      const bool wild = is_wildcard(c->instance);
+      const ident_t base = wild ? scope : full_name(scope, c->instance);
+
+      for (unsigned ri = c->first; ri < c->first + c->nrecs; ri++) {
+         const sdf_srec_t *sr = &(f->recs[ri]);
+         a->nrecs_seen++;
+
+         if (wild) {
+            list_push(a, a->wild_lists, c->celltype, fi, ci, ri);
+            continue;
+         }
+
+         ident_t owner = base;
+         switch (sr->kind) {
+         case S_REC_INTERCONNECT:
+            owner = owner_of_port(base, f->ports[sr->b].name);
+            break;
+         case S_REC_PORT:
+         case S_REC_NETDELAY:
+            owner = owner_of_port(base, f->ports[sr->a].name);
+            break;
+         }
+
+         list_push(a, a->inst_lists, owner, fi, ci, ri);
+      }
+   }
+
+   a->nretain += f->nretain;
+   a->nlabel += f->nlabel;
+   a->nenv += f->ntenv;
+   a->npulse_delval += f->npulse_delval;
+}
+
+static bool annot_load(sdf_annot_t *a, const char *file, ident_t scope,
+                       int mtm, const char *scale, bool hard)
+{
+   if (access(file, R_OK) != 0) {
+      if (hard)
+         errorf("cannot read SDF file %s: %s", file, strerror(errno));
+      else
+         annot_diag(a, D_FILE, "cannot read SDF file %s: %s", file,
+                    strerror(errno));
+      return false;
+   }
+
+   if (mtm < 0) {
+      // --delay uses 0 for typical and 1 for minimum
+      const int sel = opt_get_int(OPT_DELAY_SELECT);
+      mtm = sel == 0 ? 1 : sel == 1 ? 0 : 2;
+   }
+
+   const sdf_flags_t spec =
+      mtm == 0 ? S_F_MIN_VALUES : mtm == 2 ? S_F_MAX_VALUES : S_F_TYP_VALUES;
+
+   const int base_errors = error_count();
+
+   input_from_sdf_file(file);
+   sdf_file_t *sdf = sdf_parse(file, spec);
+
+   if (sdf == NULL || error_count() != base_errors) {
+      if (sdf != NULL)
+         sdf_file_free(sdf);
+      if (!hard)
+         annot_diag(a, D_FILE, "cannot read SDF file %s", file);
+      return false;
+   }
+
+   if (scale != NULL) {
+      // min:typ:max factors, of which the member that is used applies
+      double factor[3] = { 1.0, 1.0, 1.0 };
+      if (sscanf(scale, "%lf:%lf:%lf", &factor[0], &factor[1],
+                 &factor[2]) != 3)
+         annot_diag(a, D_UNSUP, "scale factors '%s' are not of the form "
+                    "min:typ:max and are ignored", scale);
+      else {
+         const double k = factor[mtm];
+         for (unsigned i = 0; i < sdf->nrecs; i++) {
+            const sdf_srec_t *r = &(sdf->recs[i]);
+            if (r->kind == S_REC_PATHPULSEP)
+               continue;
+            for (unsigned j = 0; j < r->nvals; j++)
+               sdf->vals[r->vals + j] = llround(sdf->vals[r->vals + j] * k);
+         }
+      }
+   }
+
+   if (a->nfiles % 8 == 0)
+      a->files = xrealloc_array(a->files, a->nfiles + 8, sizeof(annot_file_t));
+
+   a->files[a->nfiles] = (annot_file_t){
+      sdf, scope, xcalloc(sdf->nrecs + 1)
+   };
+   index_file(a, a->nfiles++);
+   return true;
+}
+
+bool sdf_annot_add_file(sdf_annot_t *a, const char *file, ident_t scope,
+                        int mtm, const char *scale)
+{
+   assert(scope != NULL);
+   return annot_load(a, file, scope, mtm, scale, true);
+}
+
+//
+// Information about a module taken from the Verilog tree
+//
+
+static void count_calls_cb(vlog_node_t v, void *ctx)
+{
+   if (vlog_ident(v) == ident_new("$sdf_annotate"))
+      (*(unsigned *)ctx)++;
+}
+
+static mod_info_t *module_info(sdf_annot_t *a, vlog_node_t body)
+{
+   mod_info_t *mi = hash_get(a->modinfo, body);
+   if (mi != NULL)
+      return mi;
+
+   mi = xcalloc(sizeof(mod_info_t));
+   hash_put(a->modinfo, body, mi);
+
+   vlog_visit_only(body, count_calls_cb, &mi->ncalls, V_SYS_TCALL);
+
+   unsigned maxpaths = 0, maxchecks = 0;
+   const int nstmts = vlog_stmts(body);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(body, i);
+      if (vlog_kind(s) != V_SPECIFY)
+         continue;
+
+      const int nspec = vlog_stmts(s);
+      for (int j = 0; j < nspec; j++) {
+         vlog_node_t p = vlog_stmt(s, j);
+         if (vlog_kind(p) == V_PATH && !(vlog_subkind(p) & V_PATH_PULSE)) {
+            if (mi->npaths == maxpaths) {
+               maxpaths = MAX(8, maxpaths * 2);
+               mi->paths = xrealloc_array(mi->paths, maxpaths,
+                                          sizeof(vlog_node_t));
+            }
+            mi->paths[mi->npaths++] = p;
+         }
+         else if (vlog_kind(p) == V_TCHECK) {
+            if (mi->ntchecks == maxchecks) {
+               maxchecks = MAX(8, maxchecks * 2);
+               mi->tchecks = xrealloc_array(mi->tchecks, maxchecks,
+                                            sizeof(vlog_node_t));
+            }
+            mi->tchecks[mi->ntchecks++] = p;
+         }
+      }
+   }
+
+   return mi;
+}
+
+static int find_port(vlog_node_t body, ident_t name, unsigned *dir)
+{
+   const int nports = vlog_ports(body);
+   for (int i = 0; i < nports; i++) {
+      vlog_node_t pd = vlog_ref(vlog_port(body, i));
+      if (vlog_ident(pd) == name) {
+         *dir = vlog_subkind(pd);
+         return i;
+      }
+   }
+
+   return -1;
+}
+
+static ident_t term_root(vlog_node_t v, int *bit)
+{
+   *bit = -1;
+   if (vlog_kind(v) == V_BIT_SELECT) {
+      int64_t b;
+      if (vlog_params(v) == 1 && vlog_get_const(vlog_param(v, 0), &b))
+         *bit = b;
+      v = vlog_value(v);
+   }
+
+   while (vlog_kind(v) == V_BIT_SELECT || vlog_kind(v) == V_PART_SELECT)
+      v = vlog_value(v);
+
+   return vlog_kind(v) == V_REF ? vlog_ident(v) : NULL;
+}
+
+static int sdf_bit(const sdf_port_t *p)
+{
+   return p->lo >= 0 && p->hi == p->lo ? p->lo : -1;
+}
+
+static bool term_matches(vlog_node_t term, const sdf_port_t *p)
+{
+   int bit;
+   ident_t name = term_root(term, &bit);
+   if (name == NULL || name != p->name)
+      return false;
+
+   const int sb = sdf_bit(p);
+   return sb < 0 || bit < 0 || sb == bit;
+}
+
+static bool path_has_term(vlog_node_t path, bool outputs, const sdf_port_t *p)
+{
+   const int n = outputs ? vlog_decls(path) : vlog_params(path);
+   for (int i = 0; i < n; i++) {
+      if (term_matches(outputs ? vlog_decl(path, i) : vlog_param(path, i), p))
+         return true;
+   }
+
+   return false;
+}
+
+static bool edge_ok(unsigned sdf_edge, unsigned vlog_edge)
+{
+   // vlog_edge is V_PATH_* or V_EVENT_*, which have the same order
+   STATIC_ASSERT((int)V_PATH_LEVEL == (int)V_EVENT_LEVEL);
+   STATIC_ASSERT((int)V_PATH_POSEDGE == (int)V_EVENT_POSEDGE);
+   STATIC_ASSERT((int)V_PATH_NEGEDGE == (int)V_EVENT_NEGEDGE);
+   STATIC_ASSERT((int)V_PATH_EDGE == (int)V_EVENT_EDGE);
+
+   switch (sdf_edge) {
+   case S_EDGE_NONE:
+      return true;
+   case S_EDGE_POSEDGE:
+   case S_EDGE_01:
+      return vlog_edge == V_PATH_POSEDGE || vlog_edge == V_PATH_EDGE;
+   case S_EDGE_NEGEDGE:
+   case S_EDGE_10:
+      return vlog_edge == V_PATH_NEGEDGE || vlog_edge == V_PATH_EDGE;
+   default:
+      return vlog_edge == V_PATH_EDGE;
+   }
+}
+
+//
+// Conditions are compared as token text without parentheses
+//
+
+static bool vcond_text(vlog_node_t e, text_buf_t *tb)
+{
+   static const char *const bin[] = {
+      [V_BINARY_OR] = "|", [V_BINARY_AND] = "&", [V_BINARY_PLUS] = "+",
+      [V_BINARY_MINUS] = "-", [V_BINARY_TIMES] = "*", [V_BINARY_DIVIDE] = "/",
+      [V_BINARY_MOD] = "%", [V_BINARY_LOG_EQ] = "==",
+      [V_BINARY_LOG_NEQ] = "!=", [V_BINARY_CASE_EQ] = "===",
+      [V_BINARY_CASE_NEQ] = "!==", [V_BINARY_LOG_OR] = "||",
+      [V_BINARY_LOG_AND] = "&&", [V_BINARY_SHIFT_LL] = "<<",
+      [V_BINARY_SHIFT_RL] = ">>", [V_BINARY_LT] = "<", [V_BINARY_GT] = ">",
+      [V_BINARY_LEQ] = "<=", [V_BINARY_GEQ] = ">=", [V_BINARY_XOR] = "^",
+      [V_BINARY_XNOR] = "^~",
+   };
+   static const char *const un[] = {
+      [V_UNARY_BITNEG] = "!", [V_UNARY_NOT] = "!", [V_UNARY_NEG] = "-",
+      [V_UNARY_IDENTITY] = "+", [V_UNARY_AND] = "&", [V_UNARY_OR] = "|",
+      [V_UNARY_XOR] = "^", [V_UNARY_NAND] = "~&", [V_UNARY_NOR] = "~|",
+      [V_UNARY_XNOR] = "^~",
+   };
+
+   if (tb_len(tb) > 0 && e != NULL)
+      tb_cat(tb, " ");
+
+   switch (vlog_kind(e)) {
+   case V_REF:
+      tb_cat(tb, istr(vlog_ident(e)));
+      return true;
+   case V_BIT_SELECT:
+      {
+         int64_t b;
+         if (vlog_params(e) != 1 || !vlog_get_const(vlog_param(e, 0), &b)
+             || vlog_kind(vlog_value(e)) != V_REF)
+            return false;
+         tb_printf(tb, "%s[%"PRIi64"]", istr(vlog_ident(vlog_value(e))), b);
+         return true;
+      }
+   case V_NUMBER:
+      {
+         int64_t v;
+         if (!vlog_get_const(e, &v))
+            return false;
+         tb_printf(tb, "%"PRIi64, v);
+         return true;
+      }
+   case V_UNARY:
+      {
+         const unsigned k = vlog_subkind(e);
+         if (k >= ARRAY_LEN(un) || un[k] == NULL)
+            return false;
+         tb_cat(tb, un[k]);
+         return vcond_text(vlog_value(e), tb);
+      }
+   case V_BINARY:
+      {
+         const unsigned k = vlog_subkind(e);
+         if (k >= ARRAY_LEN(bin) || bin[k] == NULL)
+            return false;
+         if (!vcond_text(vlog_left(e), tb))
+            return false;
+         tb_cat(tb, " ");
+         tb_cat(tb, bin[k]);
+         return vcond_text(vlog_right(e), tb);
+      }
+   default:
+      return false;
+   }
+}
+
+static char *cond_normalise(const char *text)
+{
+   // A scalar compared with 0 or 1 is the scalar or its inversion
+   char *copy LOCAL = xstrdup(text);
+   char *tok[64];
+   int n = 0;
+   char *save = NULL;
+   for (char *p = strtok_r(copy, " ", &save); p != NULL && n < 64;
+        p = strtok_r(NULL, " ", &save))
+      tok[n++] = p;
+
+   text_buf_t *tb = tb_new();
+   for (int i = 0; i < n; i++) {
+      const bool name = isalpha((unsigned char)tok[i][0]) || tok[i][0] == '_'
+         || tok[i][0] == '$';
+      if (name && i + 2 < n + 0 && i + 2 <= n - 1
+          && (!strcmp(tok[i + 1], "==") || !strcmp(tok[i + 1], "===")
+              || !strcmp(tok[i + 1], "!=") || !strcmp(tok[i + 1], "!=="))
+          && (!strcmp(tok[i + 2], "0") || !strcmp(tok[i + 2], "1"))) {
+         const bool eq = tok[i + 1][0] == '=';
+         const bool one = tok[i + 2][0] == '1';
+         if (tb_len(tb) > 0)
+            tb_cat(tb, " ");
+         if (eq != one)
+            tb_cat(tb, "! ");
+         tb_cat(tb, tok[i]);
+         i += 2;
+      }
+      else {
+         if (tb_len(tb) > 0)
+            tb_cat(tb, " ");
+         tb_cat(tb, tok[i]);
+      }
+   }
+
+   char *result = xstrdup(tb_get(tb));
+   tb_free(tb);
+   return result;
+}
+
+static bool cond_equal(vlog_node_t expr, ident_t sdf_text)
+{
+   text_buf_t *tb = tb_new();
+   bool equal = false;
+   if (expr != NULL && vcond_text(expr, tb)) {
+      char *a LOCAL = cond_normalise(tb_get(tb));
+      char *b LOCAL = cond_normalise(istr(sdf_text));
+      equal = strcmp(a, b) == 0;
+   }
+   tb_free(tb);
+   return equal;
+}
+
+//
+// Resolving the records of an instance
+//
+
+typedef struct {
+   sdf_annot_t      *annot;
+   annot_inst_t     *ai;
+   ident_t           hier;
+   vlog_node_t       body;
+   mod_info_t       *mi;
+   const sdf_file_t *file;
+   ident_t           libpfx;   // Leading component of HIER not in the SDF
+   unsigned          used;
+} resolve_t;
+
+static void make_vals(resolve_t *rc, const sdf_srec_t *sr, sdf_rec_t *r,
+                      int64_t out[SDF_NVALS], bool clamp_tcheck)
+{
+   const sdf_file_t *f = rc->file;
+   int64_t in[SDF_NVALS];
+   const unsigned n = MIN(sr->nvals, SDF_NVALS);
+
+   for (unsigned i = 0; i < n; i++)
+      in[i] = f->vals[sr->vals + i];
+
+   const bool increment = !!(sr->flags & S_REC_F_INCREMENT);
+
+   switch (r->kind) {
+   case SDF_R_PULSE:
+      out[0] = in[0];
+      out[1] = n > 1 ? in[1] : in[0];
+      r->nvals = 2;
+      r->present = (sr->present & 1) ? ((sr->present & 2) || n == 1 ? 3 : 1)
+         : (sr->present & 2) ? 2 : 0;
+      break;
+   case SDF_R_TCHECK:
+      memcpy(out, in, n * sizeof(int64_t));
+      r->nvals = n;
+      r->present = sr->present;
+      break;
+   default:
+      sdf_expand_delvals(in, n, sr->present, out, &r->present);
+      r->nvals = SDF_NVALS;
+      break;
+   }
+
+   const bool clamp = r->kind == SDF_R_TCHECK ? clamp_tcheck : !increment;
+   bool negative = false;
+   if (r->kind != SDF_R_PULSE && clamp) {
+      for (unsigned i = 0; i < r->nvals; i++) {
+         if ((r->present & (1 << i)) && out[i] < 0) {
+            out[i] = 0;
+            negative = true;
+         }
+      }
+   }
+
+   if (negative)
+      annot_diag(rc->annot, D_NEG, "negative delay in instance %s is set to "
+                 "zero", istr(rc->hier));
+
+   if (increment)
+      r->flags |= SDF_RF_INCREMENT;
+}
+
+static void emit(resolve_t *rc, const sdf_srec_t *sr, sdf_rec_t r,
+                 bool clamp_tcheck)
+{
+   int64_t vals[SDF_NVALS];
+   make_vals(rc, sr, &r, vals, clamp_tcheck);
+
+   if (r.kind == SDF_R_PULSE && (sr->kind == S_REC_PATHPULSEP))
+      r.flags |= SDF_RF_PERCENT;
+
+   annot_add_rec(rc->ai, &r, vals);
+   rc->used++;
+}
+
+static sdf_rec_t new_rec(sdf_rkind_t kind)
+{
+   return (sdf_rec_t){
+      .kind = kind, .dst_bit = -1, .src_bit = -1, .src_port = -1,
+      .src_port_bit = -1,
+   };
+}
+
+static const char *port_str(const sdf_file_t *f, uint32_t idx)
+{
+   // The result is valid until four more calls
+   static char bufs[4][512];
+   static unsigned next = 0;
+   char *buf = bufs[next++ % 4];
+   if (idx == 0)
+      return "(all)";
+
+   const sdf_port_t *p = &(f->ports[idx]);
+   if (p->lo < 0)
+      return istr(p->name);
+   else if (p->lo == p->hi)
+      checked_sprintf(buf, 512, "%s[%d]", istr(p->name), p->lo);
+   else
+      checked_sprintf(buf, 512, "%s[%d:%d]", istr(p->name), p->lo, p->hi);
+   return buf;
+}
+
+static void resolve_paths(resolve_t *rc, const sdf_srec_t *sr, bool pulse)
+{
+   const sdf_file_t *f = rc->file;
+   const sdf_port_t *src = sr->a ? &(f->ports[sr->a]) : NULL;
+   const sdf_port_t *dst = sr->b ? &(f->ports[sr->b]) : NULL;
+   const bool is_else = !!(sr->flags & S_REC_F_CONDELSE);
+
+   unsigned nmatch = 0;
+   bool ports_ok = false;
+
+   for (unsigned n = 0; n < rc->mi->npaths; n++) {
+      vlog_node_t p = rc->mi->paths[n];
+
+      if (src != NULL && !path_has_term(p, false, src))
+         continue;
+      else if (dst != NULL && !path_has_term(p, true, dst))
+         continue;
+
+      ports_ok = true;
+
+      const unsigned sub = vlog_subkind(p);
+      if (src != NULL && !edge_ok(src->edge, sub & V_PATH_EDGE_MASK))
+         continue;
+      else if (is_else && !(sub & V_PATH_IFNONE))
+         continue;
+      else if (sr->cond != 0 && !(vlog_has_value(p)
+                                  && cond_equal(vlog_value(p),
+                                                f->conds[sr->cond])))
+         continue;
+
+      sdf_rec_t r = new_rec(pulse ? SDF_R_PULSE : SDF_R_IOPATH);
+      r.target = n;
+      if (!pulse) {
+         r.dst_bit = sdf_bit(dst);
+         r.src_bit = sdf_bit(src);
+      }
+      emit(rc, sr, r, true);
+      nmatch++;
+   }
+
+   if (nmatch == 0 && (src != NULL || dst != NULL)) {
+      if (ports_ok)
+         annot_diag(rc->annot, D_COND, "no path from %s to %s in instance %s "
+                    "has the edge or condition of the SDF entry",
+                    port_str(f, sr->a), port_str(f, sr->b), istr(rc->hier));
+      else
+         annot_diag(rc->annot, D_NOPATH, "no module path from %s to %s in "
+                    "instance %s", port_str(f, sr->a), port_str(f, sr->b),
+                    istr(rc->hier));
+   }
+   else if (nmatch == 0 && pulse && rc->mi->npaths == 0)
+      annot_diag(rc->annot, D_NOPATH, "no module paths in instance %s for "
+                 "the pulse limits", istr(rc->hier));
+}
+
+static bool event_matches(vlog_node_t ev, const sdf_file_t *f, uint32_t pidx)
+{
+   const sdf_port_t *p = &(f->ports[pidx]);
+
+   vlog_node_t t = vlog_param(ev, 0);
+   unsigned edge = V_EVENT_LEVEL;
+   if (vlog_kind(t) == V_EVENT) {
+      edge = vlog_subkind(t);
+      t = vlog_value(t);
+   }
+
+   if (!term_matches(t, p) || !edge_ok(p->edge, edge))
+      return false;
+   else if (p->cond == 0)
+      return true;
+   else
+      return vlog_params(ev) > 1 && cond_equal(vlog_param(ev, 1),
+                                               f->conds[p->cond]);
+}
+
+static void resolve_tcheck(resolve_t *rc, const sdf_srec_t *sr)
+{
+   const sdf_file_t *f = rc->file;
+
+   vlog_tcheck_kind_t want;
+   switch (sr->tkind) {
+   case S_TCHECK_SETUP:    want = V_TCHECK_SETUP; break;
+   case S_TCHECK_HOLD:     want = V_TCHECK_HOLD; break;
+   case S_TCHECK_RECOVERY: want = V_TCHECK_RECOVERY; break;
+   case S_TCHECK_REMOVAL:  want = V_TCHECK_REMOVAL; break;
+   default:
+      annot_diag(rc->annot, D_UNSUP, "timing check annotation of %s in "
+                 "instance %s is not supported: the limits are ignored",
+                 sr->tkind == S_TCHECK_SETUPHOLD ? "SETUPHOLD"
+                 : sr->tkind == S_TCHECK_RECREM ? "RECREM"
+                 : sr->tkind == S_TCHECK_WIDTH ? "WIDTH"
+                 : sr->tkind == S_TCHECK_PERIOD ? "PERIOD"
+                 : sr->tkind == S_TCHECK_SKEW ? "SKEW"
+                 : sr->tkind == S_TCHECK_BIDIRSKEW ? "BIDIRECTSKEW"
+                 : "NOCHANGE", istr(rc->hier));
+      return;
+   }
+
+   // SDF names the data event first and then the reference event.  $setup
+   // does the same, the others are reference then data.
+   const int data = want == V_TCHECK_SETUP ? 0 : 1;
+   unsigned nmatch = 0;
+
+   for (unsigned n = 0; n < rc->mi->ntchecks; n++) {
+      vlog_node_t tc = rc->mi->tchecks[n];
+      if (vlog_subkind(tc) != want)
+         continue;
+      else if (!event_matches(vlog_param(tc, data), f, sr->a)
+               || !event_matches(vlog_param(tc, 1 - data), f, sr->b))
+         continue;
+
+      sdf_rec_t r = new_rec(SDF_R_TCHECK);
+      r.target = n;
+      emit(rc, sr, r, true);
+      nmatch++;
+   }
+
+   if (nmatch == 0)
+      annot_diag(rc->annot, D_NOCHECK, "no timing check in instance %s "
+                 "matches the SDF check on %s and %s", istr(rc->hier),
+                 port_str(f, sr->a), port_str(f, sr->b));
+}
+
+static int input_port(resolve_t *rc, const sdf_port_t *p, bool load,
+                      const char *what)
+{
+   unsigned dir = 0;
+   const int idx = find_port(rc->body, last_component(p->name), &dir);
+   if (idx < 0 || (load && dir == V_PORT_OUTPUT)) {
+      annot_diag(rc->annot, D_NOPORT, "%s %s: no input port %s in instance %s",
+                 what, istr(p->name), istr(last_component(p->name)),
+                 istr(rc->hier));
+      return -1;
+   }
+
+   return idx;
+}
+
+static void resolve_rec(resolve_t *rc, const sdf_srec_t *sr, ident_t base)
+{
+   const sdf_file_t *f = rc->file;
+
+   switch (sr->kind) {
+   case S_REC_IOPATH:
+      resolve_paths(rc, sr, false);
+      break;
+
+   case S_REC_PATHPULSE:
+   case S_REC_PATHPULSEP:
+      resolve_paths(rc, sr, true);
+      break;
+
+   case S_REC_TCHECK:
+      resolve_tcheck(rc, sr);
+      break;
+
+   case S_REC_PORT:
+   case S_REC_NETDELAY:
+   case S_REC_INTERCONNECT:
+      {
+         const bool ic = sr->kind == S_REC_INTERCONNECT;
+         const sdf_port_t *load = &(f->ports[ic ? sr->b : sr->a]);
+
+         const int idx = input_port(rc, load, true,
+                                    ic ? "INTERCONNECT to"
+                                    : sr->kind == S_REC_PORT ? "PORT"
+                                    : "NETDELAY");
+         if (idx < 0)
+            break;
+
+         sdf_rec_t r = new_rec(SDF_R_NET);
+         r.target = idx;
+         r.dst_bit = sdf_bit(load);
+
+         if (ic) {
+            const sdf_port_t *src = &(f->ports[sr->a]);
+            r.src_inst = owner_of_port(base, src->name);
+            if (rc->libpfx != NULL)
+               r.src_inst = ident_prefix(rc->libpfx, r.src_inst, '.');
+            r.src_port_name = last_component(src->name);
+            r.src_port_bit = sdf_bit(src);
+         }
+
+         emit(rc, sr, r, true);
+      }
+      break;
+
+   case S_REC_DEVICE:
+      {
+         sdf_rec_t r = new_rec(SDF_R_DEVICE);
+         r.target = -1;
+
+         if (sr->a != 0) {
+            unsigned dir;
+            const sdf_port_t *p = &(f->ports[sr->a]);
+            r.target = find_port(rc->body, last_component(p->name), &dir);
+            if (r.target < 0) {
+               annot_diag(rc->annot, D_NOPORT, "DEVICE %s: no port %s in "
+                          "instance %s", istr(p->name),
+                          istr(last_component(p->name)), istr(rc->hier));
+               break;
+            }
+         }
+
+         emit(rc, sr, r, true);
+      }
+      break;
+   }
+}
+
+static bool owns_record(const sdf_file_t *f, const sdf_srec_t *sr)
+{
+   // The record is about the instance of its cell and not another one
+   switch (sr->kind) {
+   case S_REC_INTERCONNECT:
+      return false;
+   case S_REC_PORT:
+   case S_REC_NETDELAY:
+      return strchr(istr(f->ports[sr->a].name), '.') == NULL;
+   default:
+      return true;
+   }
+}
+
+static int item_cmp(const void *a, const void *b)
+{
+   const item_t *x = a, *y = b;
+   if (x->file != y->file)
+      return x->file < y->file ? -1 : 1;
+   else if (x->rec != y->rec)
+      return x->rec < y->rec ? -1 : 1;
+   else
+      return 0;
+}
+
+static bool in_scope(ident_t hier, ident_t scope)
+{
+   const char *h = istr(hier), *s = istr(scope);
+   const size_t n = strlen(s);
+   return strncmp(h, s, n) == 0 && (h[n] == '.' || h[n] == '\0');
+}
+
+static const sdf_inst_t *resolve_instance(sdf_annot_t *a, annot_inst_t *ai,
+                                          ident_t hier, vlog_node_t body)
+{
+   ai->resolved = true;
+
+   // The module is named by the original spelling, library prefix aside
+   const char *full = istr(vlog_has_ident2(body) ? vlog_ident2(body)
+                           : vlog_ident(body));
+   const char *dot = strrchr(full, '.');
+   ident_t names[2] = { ident_new(full), dot ? ident_new(dot + 1) : NULL };
+
+   // Gather the items: explicit ones then those of wildcard cells
+   item_t *tmp = NULL;
+   unsigned ntmp = 0, maxtmp = 0;
+
+   // The elaborated names start with the library: SDF names do not
+   const char *hs = istr(hier), *hdot = strchr(hs, '.');
+   ident_t short_hier = hdot ? ident_new(hdot + 1) : NULL;
+   ident_t libpfx = NULL;
+
+   item_list_t *own = hash_get(a->inst_lists, hier);
+   if (own == NULL && short_hier != NULL) {
+      own = hash_get(a->inst_lists, short_hier);
+      if (own != NULL)
+         libpfx = ident_new_n(hs, hdot - hs);
+   }
+
+   if (own != NULL)
+      own->asked = true;
+
+   for (int pass = 0; pass < 3; pass++) {
+      item_list_t *l = pass == 0 ? own
+         : names[pass - 1] != NULL ? hash_get(a->wild_lists, names[pass - 1])
+         : NULL;
+
+      if (l == NULL)
+         continue;
+
+      for (int32_t i = l->head; i >= 0; i = a->items[i].next) {
+         const item_t *it = &(a->items[i]);
+         if (pass > 0) {
+            const ident_t scope = a->files[it->file].scope;
+            if (in_scope(hier, scope))
+               ;
+            else if (short_hier != NULL && in_scope(short_hier, scope))
+               libpfx = ident_new_n(hs, hdot - hs);
+            else
+               continue;
+         }
+
+         if (ntmp == maxtmp) {
+            maxtmp = MAX(16, maxtmp * 2);
+            tmp = xrealloc_array(tmp, maxtmp, sizeof(item_t));
+         }
+         tmp[ntmp++] = *it;
+      }
+   }
+
+   if (ntmp == 0)
+      return NULL;
+
+   qsort(tmp, ntmp, sizeof(item_t), item_cmp);
+
+   resolve_t rc = {
+      .annot = a, .ai = ai, .hier = hier, .body = body,
+      .mi = module_info(a, body), .libpfx = libpfx,
+   };
+
+   int bad_cell = -1;
+   unsigned last_file = UINT_MAX, last_rec = UINT_MAX;
+
+   for (unsigned i = 0; i < ntmp; i++) {
+      const item_t *it = &tmp[i];
+      if (it->file == last_file && it->rec == last_rec)
+         continue;   // Named by both the instance and a wildcard
+      last_file = it->file;
+      last_rec = it->rec;
+
+      const sdf_file_t *f = a->files[it->file].sdf;
+      const sdf_cell_t *c = &(f->cells[it->cell]);
+      const sdf_srec_t *sr = &(f->recs[it->rec]);
+
+      if (owns_record(f, sr)) {
+         const bool ok = c->celltype == names[0]
+            || (names[1] != NULL && c->celltype == names[1]);
+         if (!ok) {
+            if (bad_cell != (int)it->cell)
+               annot_diag(a, D_CELLTYPE, "cell type %s of the SDF entry for "
+                          "instance %s does not match module %s: the entry "
+                          "is ignored", istr(c->celltype), istr(hier), full);
+            bad_cell = it->cell;
+            continue;
+         }
+      }
+
+      rc.file = f;
+      const unsigned before = rc.used;
+      ident_t base = is_wildcard(c->instance) ? hier
+         : full_name(a->files[it->file].scope, c->instance);
+      resolve_rec(&rc, sr, base);
+      if (rc.used > before)
+         a->files[it->file].used[it->rec] = 1;
+   }
+
+   free(tmp);
+   return NULL;
+}
+
+//
+// $sdf_annotate calls are found when the instance that has them is made
+//
+
+typedef struct {
+   sdf_annot_t *annot;
+   ident_t      hier;
+   unsigned     nfound;
+   unsigned     nin_initial;
+   bool         count_only;
+} collect_t;
+
+static bool string_arg(vlog_node_t call, unsigned n, char *buf, size_t sz)
+{
+   if (n >= vlog_params(call))
+      return false;
+
+   vlog_node_t v = vlog_param(call, n);
+   if (vlog_kind(v) != V_STRING)
+      return false;
+
+   // A string is a vector of eight bits per character
+   number_t num = vlog_number(v);
+   const unsigned width = number_width(num);
+   const uint64_t *abits, *bbits;
+   number_get(num, &abits, &bbits);
+
+   size_t len = 0;
+   for (int bit = width - 8; bit >= 0 && len + 1 < sz; bit -= 8) {
+      const unsigned byte = (abits[bit / 64] >> (bit % 64)) & 0xff;
+      if (byte != 0)
+         buf[len++] = byte;
+   }
+   buf[len] = '\0';
+   return true;
+}
+
+static ident_t scope_name(vlog_node_t v)
+{
+   // An instance named by the second argument
+   switch (vlog_kind(v)) {
+   case V_REF:
+      return vlog_ident(v);
+   case V_HIER_REF:
+   case V_MOD_REF:
+      if (vlog_has_value(v)) {
+         // The name of an instance is a reference to $self around it
+         ident_t prefix = scope_name(vlog_value(v));
+         if (vlog_ident(v) == ident_new("$self"))
+            return prefix;
+         else if (prefix != NULL)
+            return ident_prefix(prefix, vlog_ident(v), '.');
+      }
+      return vlog_ident(v);
+   default:
+      return NULL;
+   }
+}
+
+static void collect_cb(vlog_node_t v, void *ctx)
+{
+   collect_t *c = ctx;
+   if (vlog_ident(v) != ident_new("$sdf_annotate"))
+      return;
+
+   c->nfound++;
+   if (c->count_only)
+      return;
+
+   char file[1024], scope[512], mtm[32], scale[128];
+   if (!string_arg(v, 0, file, sizeof(file))) {
+      annot_diag(c->annot, D_UNSUP, "the file name of $sdf_annotate in "
+                 "instance %s is not a constant string: the call is "
+                 "ignored, use --sdf", istr(c->hier));
+      return;
+   }
+
+   ident_t where = c->hier;
+   if (string_arg(v, 1, scope, sizeof(scope)) && scope[0] != '\0')
+      where = ident_prefix(c->hier, ident_new(scope), '.');
+   else if (vlog_params(v) > 1) {
+      ident_t name = scope_name(vlog_param(v, 1));
+      if (name != NULL)
+         where = ident_prefix(c->hier, name, '.');
+   }
+
+   int sel = -1;
+   if (string_arg(v, 2, mtm, sizeof(mtm))) {
+      if (!strcasecmp(mtm, "MINIMUM"))
+         sel = 0;
+      else if (!strcasecmp(mtm, "TYPICAL"))
+         sel = 1;
+      else if (!strcasecmp(mtm, "MAXIMUM"))
+         sel = 2;
+   }
+
+   const char *sc = string_arg(v, 3, scale, sizeof(scale)) ? scale : NULL;
+
+   annot_load(c->annot, file, where, sel, sc, false);
+}
+
+static void collect_calls(sdf_annot_t *a, ident_t hier, vlog_node_t body)
+{
+   if (module_info(a, body)->ncalls == 0)
+      return;
+
+   // Only calls in an initial block are used
+   collect_t all = { .annot = a, .hier = hier, .count_only = true };
+   vlog_visit_only(body, collect_cb, &all, V_SYS_TCALL);
+   if (all.nfound == 0)
+      return;
+
+   collect_t use = { .annot = a, .hier = hier };
+   const int nstmts = vlog_stmts(body);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(body, i);
+      if (vlog_kind(s) == V_INITIAL)
+         vlog_visit_only(s, collect_cb, &use, V_SYS_TCALL);
+   }
+
+   if (use.nfound < all.nfound)
+      annot_diag(a, D_UNSUP, "%u $sdf_annotate call%s in instance %s outside "
+                 "an initial block ignored, use --sdf", all.nfound - use.nfound,
+                 all.nfound - use.nfound == 1 ? "" : "s", istr(hier));
+}
+
+const sdf_inst_t *sdf_annot_instance(sdf_annot_t *a, ident_t hier,
+                                     vlog_node_t module, vlog_node_t body)
+{
+   a->nqueries++;
+
+   if (body == NULL)
+      body = module;
+
+   if (body != NULL && !a->no_calls)
+      collect_calls(a, hier, body);
+
+   annot_inst_t *ai = hash_get(a->map, hier);
+   if (ai != NULL && (ai->resolved || ai->pub.nrecs > 0)) {
+      ai->asked = true;
+      return ai->pub.nrecs > 0 ? &(ai->pub) : NULL;
+   }
+
+   if (body == NULL || a->nfiles == 0)
+      return NULL;
+
+   if (ai == NULL)
+      ai = annot_find_or_add(a, hier);
+
+   resolve_instance(a, ai, hier, body);
+
+   ai->asked = true;
+   return ai->pub.nrecs > 0 ? &(ai->pub) : NULL;
+}
+
 void sdf_annot_finish(sdf_annot_t *a)
 {
    if (a->nqueries == 0)
       return;
 
+   // Instances named in a file that the design does not have
    unsigned unused = 0;
    for (unsigned i = 0; i < a->ninsts; i++) {
-      if (a->insts[i]->pub.nrecs > 0 && !a->insts[i]->asked)
+      if (a->insts[i]->pub.nrecs > 0 && !a->insts[i]->asked && !a->insts[i]->resolved)
          unused++;
    }
 
    if (unused > 0)
       warnf("SDF annotation for %u instance%s did not match any instance in "
             "the design", unused, unused == 1 ? "" : "s");
+
+   hash_iter_t it = HASH_BEGIN;
+   const void *key;
+   void *value;
+   while (hash_iter(a->inst_lists, &it, &key, &value)) {
+      const item_list_t *l = value;
+      if (!l->asked)
+         annot_diag(a, D_INSTANCE, "instance %s in the SDF file is not in "
+                    "the design", istr((ident_t)key));
+   }
+
+   if (a->nfiles == 0)
+      return;
+
+   unsigned total = 0;
+   for (int c = 0; c < D_NUM; c++)
+      total += a->ndiag[c];
+
+   for (unsigned i = 0; i < a->nfiles; i++) {
+      for (unsigned j = 0; j < a->files[i].sdf->nrecs; j++)
+         a->nrecs_used += a->files[i].used[j];
+   }
+
+   char *summary LOCAL = xasprintf("SDF: annotated %u of %u records, %u "
+                                   "warning%s", a->nrecs_used, a->nrecs_seen,
+                                   total, total == 1 ? "" : "s");
+
+   if (a->nretain > 0 || a->npulse_delval > 0)
+      notef("SDF: %u RETAIN entr%s and %u pulse limit%s given with delays "
+            "are ignored", a->nretain, a->nretain == 1 ? "y" : "ies",
+            a->npulse_delval, a->npulse_delval == 1 ? "" : "s");
+
+   for (int c = 0; c < D_NUM; c++) {
+      if (a->ndiag[c] > MAX_DIAG_SHOWN)
+         notef("SDF: %u more %s warnings not shown%s", a->ndiag[c] - MAX_DIAG_SHOWN,
+               diag_names[c], a->log ? " (see the log file)" : "");
+   }
+
+   if (a->log != NULL) {
+      fprintf(a->log, "%s\n", summary);
+      for (int c = 0; c < D_NUM; c++) {
+         if (a->ndiag[c] > 0)
+            fprintf(a->log, "  %s: %u\n", diag_names[c], a->ndiag[c]);
+      }
+   }
+
+   notef("%s", summary);
 }

@@ -1,0 +1,19 @@
+warning: no path from d to y in instance top.u1 has the edge or condition of the SDF entry
+warning: no module path from nosuch to y in instance top.u1
+warning: negative delay in instance top.u1 is set to zero
+warning: cell type sdfreg of the SDF entry for instance top.u1 does not match module sdflut: the entry is ignored
+warning: INTERCONNECT to u1.y: no input port y in instance top.u1
+warning: no timing check in instance top.u2 matches the SDF check on d and clk
+warning: timing check annotation of SETUPHOLD in instance top.u2 is not supported: the limits are ignored
+warning: timing check annotation of WIDTH in instance top.u2 is not supported: the limits are ignored
+warning: no module path from i[1] to o[1] in instance top.b
+warning: instance top.nope in the SDF file is not in the design
+SDF: annotated 18 of 27 records, 10 warnings
+  instance not found: 1
+  cell type mismatch: 1
+  no matching path: 2
+  no matching timing check: 1
+  no matching port: 1
+  condition mismatch: 1
+  negative value: 1
+  unsupported construct: 2

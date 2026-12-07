@@ -914,6 +914,45 @@ By default every check is evaluated and a violation is reported.
 The cell library of a functional netlist usually needs this option, because
 register inputs change at the clock edge in a zero-delay simulation.
 Also accepted as a global option.
+.\" --sdf
+.It Fl \-sdf Ns = Ns Oo Ar scope Ns = Oc Ns Ar file
+Annotate the design with the delays and timing check limits of an SDF
+(IEEE 1497) file when it is elaborated.
+The entries of the file are applied below the instance
+.Ar scope ,
+by default the top level.
+Module path delays and the
+.Cm $setup ,
+.Cm $hold ,
+.Cm $recovery
+and
+.Cm $removal
+limits of
+.Cm specify
+blocks of SystemVerilog modules are annotated: an entry that matches no
+instance, cell type, path, port or timing check is reported with a warning,
+the first few of each kind on the console and a count at the end.
+The choice of
+.Cm min:typ:max
+values follows
+.Fl \-delay .
+The option may be repeated, files being applied in order, and
+.Cm $sdf_annotate
+calls in
+.Cm initial
+blocks with a constant file name are applied as if given with this option.
+.\" --sdf-log
+.It Fl \-sdf-log Ns = Ns Ar file
+Write every SDF diagnostic and a summary to
+.Ar file .
+.\" --sdf-strict
+.It Fl \-sdf-strict
+Report the SDF mismatches as errors.
+.\" --no-sdf
+.It Fl \-no-sdf
+Ignore
+.Cm $sdf_annotate
+calls.
 .\" --delay
 .It Fl \-delay Ns = Ns Cm min Ns | Ns Cm typ Ns | Ns Cm max
 Choose the minimum, typical or maximum value of every

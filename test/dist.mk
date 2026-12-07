@@ -2549,6 +2549,10 @@ EXTRA_DIST += \
 	test/regress/xprop2.v \
 	test/regress/xprop3.v \
 	test/regress/xprop4.v \
+	test/sdf/annot1.dump \
+	test/sdf/annot1.log.txt \
+	test/sdf/annot1.sdf \
+	test/sdf/annot_cells.v \
 	test/sdf/parse10.sdf \
 	test/sdf/parse11.sdf \
 	test/sdf/parse12.sdf \

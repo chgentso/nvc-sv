@@ -60,6 +60,7 @@ typedef enum {
 } vlog_version_t;
 
 void input_from_file(const char *file);
+void input_from_sdf_file(const char *file);   // Whatever the extension
 void input_record_includes(bool on);
 const char *const *input_included_files(unsigned *count);
 void input_from_buffer(const char *buf, size_t len, file_ref_t file_ref,

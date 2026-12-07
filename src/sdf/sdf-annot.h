@@ -56,14 +56,18 @@ typedef struct {
    uint8_t  nvals;      // IOPATH/RETAIN/NET/DEVICE: always 12 (expanded)
                         // PULSE: 2 (reject, error); TCHECK: 1 or 2
    uint16_t present;    // Bit i: vals[i] was given
-   int32_t  target;     // IOPATH/RETAIN/PULSE: n-th V_PATH of the module
+   int32_t  target;     // IOPATH/RETAIN/PULSE: n-th V_PATH of the module,
+                        // not counting PATHPULSE$ specparams
                         // TCHECK: n-th V_TCHECK; NET/DEVICE: port index
                         // (DEVICE: -1 = all outputs)
    int32_t  dst_bit;    // Bit of the destination terminal, -1 = all bits
    int32_t  src_bit;    // Bit of the source terminal, -1 = all bits
    ident_t  src_inst;   // NET from INTERCONNECT: full name of the driving
                         // instance, else NULL
-   int32_t  src_port, src_port_bit;
+   int32_t  src_port, src_port_bit;   // -1 if not known
+   ident_t  src_port_name;  // NET from INTERCONNECT: name of the port of
+                            // src_inst, the module is not known to the
+                            // front end so src_port is -1 when this is set
    uint32_t vals;       // Offset into sdf_inst_t.vals
 } sdf_rec_t;
 
@@ -78,6 +82,11 @@ typedef struct {
 
 sdf_annot_t *sdf_annot_new(void);
 void sdf_annot_free(sdf_annot_t *a);
+
+// Mismatches are errors, $sdf_annotate calls are ignored, and a log file
+// of every diagnostic
+void sdf_annot_set_options(sdf_annot_t *a, bool strict, bool no_calls,
+                           const char *log_file);
 
 // Read an SDF file and match it below SCOPE (NULL = the top level).  MTM
 // is 0 for minimum, 1 typical, 2 maximum or -1 to follow --delay.
@@ -116,7 +125,7 @@ bool sdf_expand_delvals(const int64_t *in, unsigned nin, unsigned present_in,
 //  P <path#> <dst_bit> <src_bit> A|I <vals>  IOPATH
 //  R <path#> <dst_bit> <src_bit> A|I <vals>  RETAIN
 //  U <path#> A|I|% <reject> <error>          PATHPULSE (% = PATHPULSEPERCENT)
-//  N <port#> <bit> <src_inst|-> <src_port#> <src_bit> A|I <vals>   NET
+//  N <port#> <bit> <src_inst|-> <src_port#|name|-> <src_bit> A|I <vals>   NET
 //  D <port#|-> A|I <vals>                    DEVICE
 //  T <tcheck#> A|I <v1> [<v2>]               timing check limits
 //

@@ -123,12 +123,14 @@ void input_from_buffer(const char *buf, size_t len, file_ref_t file_ref,
    }
 }
 
-void input_from_file(const char *file)
+static void input_from_file_kind(const char *file, bool force_sdf)
 {
    // TODO: need a more sophisticated mechanism to determine HDL type
    hdl_kind_t kind = SOURCE_VHDL;
    size_t len = strlen(file);
-   if (len > 2 && file[len - 2] == '.' && file[len - 1] == 'v') {
+   if (force_sdf)
+      kind = SOURCE_SDF;
+   else if (len > 2 && file[len - 2] == '.' && file[len - 1] == 'v') {
       kind = SOURCE_VERILOG;
       set_default_keywords(VLOG_1364_2001);
    }
@@ -186,6 +188,16 @@ void input_from_file(const char *file)
       fatal("opening %s: not a regular file", file);
 
    close(fd);
+}
+
+void input_from_file(const char *file)
+{
+   input_from_file_kind(file, false);
+}
+
+void input_from_sdf_file(const char *file)
+{
+   input_from_file_kind(file, true);
 }
 
 void push_buffer(const char *buf, size_t len, file_ref_t file_ref)
