@@ -5,6 +5,10 @@ set -xe
 # --no-2state-time0 restores the old behaviour; --2state-time0 without
 # --2state is an error, --no-2state-time0 is accepted
 
+# The engines are split over vlog_2state_t0 (kernel, separate runs and
+# errors), vlog_2state_t0isl and vlog_2state_t0sv so that each stays well
+# inside the time limit of a slow sanitizer build
+
 unset NVC_SV_ENGINE NVC_ISLAND_FAST NVC_RTL_ISLANDS NVC_2STATE NVC_2STATE_TIME0
 
 run() {
@@ -13,7 +17,7 @@ run() {
          -e '^   Initial procedure' || true
 }
 
-for e in "k:--rtl-islands=off" "isl:--sv-engine=islands" "sv:--sv-engine=fast"
+for e in "k:--rtl-islands=off"
 do
   w=${e%%:*}
   run $w --2state=all -a $TESTDIR/regress/vlog_2state_t0.sv \
