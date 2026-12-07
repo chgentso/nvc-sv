@@ -26,6 +26,7 @@
 #include "rt/crv.h"
 #include "rt/defs.h"
 #include "rt/model.h"
+#include "rt/pathstage.h"
 #include "rt/structs.h"
 #include "rt/sva.h"
 #include "svsim/svsim-rt.h"
@@ -5201,6 +5202,49 @@ static void svsim_finish(jit_func_t *func, jit_anchor_t *caller,
    args[0].integer = 0;
 }
 
+static void path_stage_new(jit_func_t *func, jit_anchor_t *caller,
+                           jit_scalar_t *args, tlab_t *tlab)
+{
+   args[0].pointer = x_path_stage_new(args[0].pointer,
+                                      (size_t)args[1].integer,
+                                      args[2].pointer,
+                                      (size_t)args[3].integer,
+                                      args[4].pointer,
+                                      (uint32_t)args[5].integer);
+}
+
+static void path_stage_add_src(jit_func_t *func, jit_anchor_t *caller,
+                               jit_scalar_t *args, tlab_t *tlab)
+{
+   x_path_stage_add_src(args[0].pointer, (uint32_t)args[1].integer,
+                        args[2].pointer, (uint32_t)args[3].integer,
+                        (uint32_t)args[4].integer);
+   args[0].integer = 0;
+}
+
+static void path_stage_add_dst(jit_func_t *func, jit_anchor_t *caller,
+                               jit_scalar_t *args, tlab_t *tlab)
+{
+   x_path_stage_add_dst(args[0].pointer, (uint32_t)args[1].integer,
+                        args[2].pointer, (uint32_t)args[3].integer,
+                        (uint32_t)args[4].integer);
+   args[0].integer = 0;
+}
+
+static void path_stage_set_cond(jit_func_t *func, jit_anchor_t *caller,
+                                jit_scalar_t *args, tlab_t *tlab)
+{
+   x_path_stage_set_cond(args[0].pointer, args[1].pointer);
+   args[0].integer = 0;
+}
+
+static void path_stage_finish(jit_func_t *func, jit_anchor_t *caller,
+                              jit_scalar_t *args, tlab_t *tlab)
+{
+   x_path_stage_finish(args[0].pointer);
+   args[0].integer = 0;
+}
+
 static void sv_island_begin(jit_func_t *func, jit_anchor_t *caller,
                             jit_scalar_t *args, tlab_t *tlab)
 {
@@ -7445,7 +7489,10 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       svsim_mark_i = NULL, svsim_inst_new_i = NULL, svsim_bind_i = NULL,
       svsim_chunk_i = NULL, svsim_touch_i = NULL, svsim_glitch_i = NULL,
       svsim_delay_i = NULL, svsim_link_i = NULL, svsim_link_const_i = NULL,
-      svsim_nba_delay_i = NULL;
+      svsim_nba_delay_i = NULL,
+      path_stage_new_i = NULL, path_stage_add_src_i = NULL,
+      path_stage_add_dst_i = NULL, path_stage_set_cond_i = NULL,
+      path_stage_finish_i = NULL;
 
    INIT_ONCE({
          dispatch_func_i    = ident_new("__nvc_protected_dispatch_func");
@@ -7507,6 +7554,11 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
          svsim_nba_delay_i  = ident_new("__svsim_nba_delay");
          svsim_link_i       = ident_new("__svsim_link");
          svsim_link_const_i = ident_new("__svsim_link_const");
+         path_stage_new_i      = ident_new("__nvc_path_stage_new");
+         path_stage_add_src_i  = ident_new("__nvc_path_stage_add_src");
+         path_stage_add_dst_i  = ident_new("__nvc_path_stage_add_dst");
+         path_stage_set_cond_i = ident_new("__nvc_path_stage_set_cond");
+         path_stage_finish_i   = ident_new("__nvc_path_stage_finish");
 
          const bool want_intrinsics = !!opt_get_int(OPT_JIT_INTRINSICS);
 
@@ -7579,6 +7631,16 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       return svsim_link;
    else if (name == svsim_link_const_i)
       return svsim_link_const;
+   else if (name == path_stage_new_i)
+      return path_stage_new;
+   else if (name == path_stage_add_src_i)
+      return path_stage_add_src;
+   else if (name == path_stage_add_dst_i)
+      return path_stage_add_dst;
+   else if (name == path_stage_set_cond_i)
+      return path_stage_set_cond;
+   else if (name == path_stage_finish_i)
+      return path_stage_finish;
    else if (name == island_set_reset_i)
       return sv_island_set_reset_comb;
    else if (name == island_bind_i)

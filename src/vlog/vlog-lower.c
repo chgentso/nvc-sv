@@ -37,6 +37,7 @@
 #include "lib.h"
 #include "svsim/svsim-lower.h"
 #include "svsim/svsim-plan.h"
+#include "rt/pathstage.h"
 #include "svsim/svsim.h"
 #include "thread.h"
 #include "type.h"
@@ -44252,10 +44253,17 @@ static void vlog_lower_cleanup(vlog_gen_t *g)
       hset_free(g->rtl_only);
 }
 
+static void vlog_lower_path_cond_deferred(mir_unit_t *mu, object_t *obj);
+
 static void vlog_lower_deferred(mir_unit_t *mu, object_t *obj)
 {
    vlog_node_t v = vlog_from_object(obj);
    assert(v != NULL);
+
+   if (mir_get_kind(mu) == MIR_UNIT_FUNCTION && vlog_kind(v) == V_PORT_MAP) {
+      vlog_lower_path_cond_deferred(mu, obj);
+      return;
+   }
 
    vlog_gen_t g = {
       .mu        = mu,
@@ -53339,6 +53347,816 @@ static void vlog_lower_path_process(vlog_gen_t *g, const path_port_t *pp,
    ACLEAR(pargs);
 }
 
+typedef struct {
+   vlog_node_t decl;
+   mir_value_t sig;
+   int64_t     off;
+   int64_t     cnt;
+} ps_src_t;
+
+typedef A(ps_src_t) ps_src_list_t;
+
+typedef struct {
+   vlog_node_t decl;
+   uint8_t     inv;
+} ps_lit_t;
+
+static bool ps_match_lit(vlog_gen_t *g, vlog_node_t e, ps_lit_t *out)
+{
+   uint8_t inv = 0;
+   while (vlog_kind(e) == V_UNARY) {
+      const vlog_unary_t op = vlog_subkind(e);
+      if (op == V_UNARY_NOT || op == V_UNARY_BITNEG) {
+         inv ^= 1;
+         e = vlog_value(e);
+      }
+      else
+         return false;
+   }
+
+   if (vlog_kind(e) != V_REF || !vlog_has_ref(e))
+      return false;
+
+   vlog_node_t decl = vlog_ref(e);
+   if (vlog_kind(decl) == V_PORT_DECL)
+      decl = vlog_ref(decl);
+   const vlog_kind_t dk = vlog_kind(decl);
+   if (dk != V_NET_DECL && dk != V_VAR_DECL)
+      return false;
+
+   const type_info_t *ti = vlog_type_info(g, vlog_type(decl));
+   if (ti->size * vlog_size(decl) != 1)
+      return false;
+
+   int hops;
+   mir_value_t sig = mir_search_object(g->mu, decl, &hops);
+   if (mir_is_null(sig) || hops != 0 || vlog_is_vhdl_signal(g, sig))
+      return false;
+
+   out->decl = decl;
+   out->inv  = inv;
+   return true;
+}
+
+static int ps_collect_and_lits(vlog_gen_t *g, vlog_node_t e,
+                               ps_lit_t *lits, int n, int max)
+{
+   if (vlog_kind(e) == V_BINARY) {
+      const vlog_binary_t op = vlog_subkind(e);
+      if (op == V_BINARY_LOG_AND || op == V_BINARY_AND) {
+         n = ps_collect_and_lits(g, vlog_left(e), lits, n, max);
+         if (n < 0)
+            return -1;
+         return ps_collect_and_lits(g, vlog_right(e), lits, n, max);
+      }
+      return -1;
+   }
+
+   if (n >= max)
+      return -1;
+
+   if (!ps_match_lit(g, e, &lits[n]))
+      return -1;
+
+   return n + 1;
+}
+
+static uint32_t ps_intern_src(ps_src_list_t *srcs, vlog_node_t decl,
+                              mir_value_t sig, int64_t off, int64_t cnt)
+{
+   for (unsigned i = 0; i < srcs->count; i++) {
+      if (srcs->items[i].decl == decl && srcs->items[i].off == off
+          && srcs->items[i].cnt == cnt)
+         return i;
+   }
+
+   ps_src_t s = { .decl = decl, .sig = sig, .off = off, .cnt = cnt };
+   const uint32_t idx = srcs->count;
+   APUSH(*srcs, s);
+   return idx;
+}
+
+static bool ps_eval_const_time(vlog_gen_t *g, vlog_node_t path,
+                               vlog_node_t e, int sel, int64_t *out)
+{
+   bool neg = false;
+   for (;;) {
+      e = vlog_path_pick(e, sel);
+      if (vlog_kind(e) == V_REF && vlog_has_ref(e)
+          && (vlog_kind(vlog_ref(e)) == V_LOCALPARAM
+              || vlog_kind(vlog_ref(e)) == V_PARAM_DECL)
+          && vlog_has_value(vlog_ref(e)))
+         e = vlog_value(vlog_ref(e));
+      else if (vlog_kind(e) == V_UNARY && vlog_subkind(e) == V_UNARY_NEG) {
+         neg = !neg;
+         e = vlog_value(e);
+      }
+      else
+         break;
+   }
+
+   const int64_t ival = vlog_time_resolve(vlog_ival(path));
+   const int64_t scale = VLOG_TIME_UNIT(ival);
+   const unsigned log10 = VLOG_TIME_LOG10(ival);
+
+   if (vlog_kind(e) == V_NUMBER) {
+      number_t num = vlog_number(e);
+      if (!number_is_defined(num))
+         return false;
+      int64_t fs = number_integer(num);
+      if (neg) fs = -fs;
+      if (vlog_flags(e) & VLOG_F_ONESTEP)
+         fs = vlog_time_quantum(log10);
+      else if (vlog_flags(e) & VLOG_F_TIMELIT)
+         fs = vlog_round_time(fs, log10);
+      else
+         fs *= scale;
+      *out = fs < 0 ? 0 : fs;
+      return true;
+   }
+   else if (vlog_kind(e) == V_REAL) {
+      double d = vlog_dval(e);
+      if (neg) d = -d;
+      double scaled = d * (double)scale;
+      int64_t quantum = 1;
+      for (unsigned i = log10; i > 0; i--)
+         quantum *= 10;
+      double steps = (quantum > 1) ? (scaled / (double)quantum) : scaled;
+      if (steps * steps < 0x1p98)
+         steps *= (1.0 + 4 * DBL_EPSILON);
+      int64_t fs = (int64_t)llround(steps) * quantum;
+      *out = fs < 0 ? 0 : fs;
+      return true;
+   }
+
+   mir_value_t tv = vlog_path_time(g, path, e, sel);
+   int64_t val = 0;
+   if (!mir_get_const(g->mu, tv, &val))
+      return false;
+   *out = val < 0 ? 0 : val;
+   return true;
+}
+
+static void vlog_lower_path_cond_deferred(mir_unit_t *mu, object_t *obj)
+{
+   vlog_node_t map = vlog_from_object(obj);
+   assert(map != NULL && vlog_kind(map) == V_PORT_MAP);
+
+   vlog_gen_t g = {
+      .mu        = mu,
+      .mir       = mir_get_context(mu),
+      .two_state = opt_get_int(OPT_TWO_STATE) == TWO_STATE_ALL,
+   };
+
+   mir_type_t t_context = mir_context_type(mu, mir_get_parent(mu));
+   mir_add_param(mu, t_context, MIR_NULL_STAMP, ident_new("context"));
+
+   vlog_node_t port = vlog_ref(map);
+   const type_info_t *pti = vlog_type_info(&g, vlog_type(vlog_ref(port)));
+   mir_value_t psig = mir_add_param(mu, pti->signal, MIR_NULL_STAMP,
+                                    vlog_ident(port));
+   mir_put_object(mu, vlog_ref(port), psig);
+   mir_put_object(mu, port, psig);
+
+   const int np = vlog_params(map);
+   for (int i = 0; i < np; i++) {
+      vlog_node_t ip = vlog_param(map, i);
+      if (vlog_kind(ip) == V_NET_DECL || vlog_kind(ip) == V_VAR_DECL) {
+         const type_info_t *ti = vlog_type_info(&g, vlog_type(ip));
+         mir_type_t t_signal = ti->signal;
+         if (vlog_kind(ip) == V_NET_DECL)
+            t_signal = mir_signal_type(mu, mir_int_type(mu, 0, 255));
+         else if (vlog_var_can_pack(&g, ip))
+            t_signal = mir_signal_type(mu, ti->type);
+         mir_value_t sig = mir_add_param(mu, t_signal, MIR_NULL_STAMP,
+                                         vlog_ident(ip));
+         mir_put_object(mu, ip, sig);
+         continue;
+      }
+      else if (vlog_kind(ip) != V_PORT_DECL)
+         continue;
+
+      const type_info_t *ti = vlog_type_info(&g, vlog_type(vlog_ref(ip)));
+      mir_value_t sig = mir_add_param(mu, ti->signal, MIR_NULL_STAMP,
+                                      vlog_ident(ip));
+      mir_put_object(mu, vlog_ref(ip), sig);
+      mir_put_object(mu, ip, sig);
+   }
+
+   // Trailing dummy parameter for jit_call_closure
+   mir_type_t t_word = mir_int_type(mu, INT64_MIN, INT64_MAX);
+   mir_add_param(mu, t_word, MIR_NULL_STAMP, ident_new("dummy"));
+   mir_set_result(mu, t_word);
+
+   mir_type_t t_logic = mir_vec4_type(mu, 1, false);
+   mir_value_t c0 = mir_const_vec(mu, t_logic, 0, 0);
+   mir_value_t mask = mir_const(mu, t_word, 0);
+   unsigned bit_idx = 0;
+
+   for (int i = 0; i < np; i++) {
+      vlog_node_t p = vlog_param(map, i);
+      if (vlog_kind(p) != V_PATH || (vlog_subkind(p) & V_PATH_PULSE))
+         continue;
+      if (!vlog_has_value(p))
+         continue;
+
+      ps_lit_t lits[RT_PD_MAX_AND_LITS];
+      if (ps_collect_and_lits(&g, vlog_value(p), lits, 0, RT_PD_MAX_AND_LITS) > 0)
+         continue;   // Handled inline in C
+
+      mir_value_t cv = vlog_lower_rvalue(&g, vlog_value(p));
+      mir_value_t bit = vlog_lower_cast(&g, t_logic, cv);
+      mir_value_t c = mir_build_not(
+         mu, mir_build_test(
+            mu, mir_build_binary(mu, MIR_VEC_CASE_EQ, t_logic, bit, c0)));
+      mir_value_t bit_val = mir_build_select(
+         mu, t_word, c, mir_const(mu, t_word, (int64_t)(UINT64_C(1) << bit_idx)),
+         mir_const(mu, t_word, 0));
+      mask = mir_build_or(mu, mask, bit_val);
+      bit_idx++;
+   }
+
+   mir_build_return(mu, mask);
+   mir_optimise(mu, MIR_PASS_O0);
+   vlog_lower_cleanup(&g);
+}
+
+static bool vlog_lower_path_stage(vlog_gen_t *g, const path_port_t *pp,
+                                  ident_t qual, ident_t parent,
+                                  mir_value_t context, mir_value_t inst)
+{
+   static_assert(RT_PD_ST_STRONG == ST_STRONG);
+
+   mir_unit_t *mu = g->mu;
+   vlog_node_t map = pp->map;
+   vlog_node_t port = pp->port;
+   assert(vlog_kind(port) == V_PORT_DECL);
+   assert(vlog_subkind(port) == V_PORT_OUTPUT);
+
+   if (vlog_has_type(port) && vlog_kind(vlog_type(port)) == V_TYPE_DECL
+       && (vlog_flags(vlog_type(port)) & VLOG_F_NETTYPE))
+      fatal_at(vlog_loc(map), "sorry, a module path delay to a net of a "
+               "user-defined net type is not supported");
+
+   vlog_node_t target = vlog_value(map);
+   if (vlog_uses_memory_member(target))
+      fatal_at(vlog_loc(map), "sorry, a module path delay to an output port "
+               "connected to a member held in memory is not supported (use "
+               "--no-specify)");
+
+   const type_info_t *ti = vlog_type_info(g, vlog_type(vlog_ref(port)));
+   if (mir_get_class(mu, ti->type) == MIR_TYPE_REAL)
+      fatal_at(vlog_loc(map), "sorry, a module path delay to a real port is "
+               "not supported");
+
+   // Bind child decls -> signals in mu so vlog_lower_select / ps_match_lit work
+   mir_put_object(mu, vlog_ref(port), pp->nets);
+
+   const int nparams = vlog_params(map);
+   A(mir_value_t) cl_args = AINIT;
+   APUSH(cl_args, context);
+   APUSH(cl_args, pp->nets);
+
+   for (int k = 0; k < nparams; k++) {
+      vlog_node_t ip = vlog_param(map, k);
+      if (vlog_kind(ip) == V_PORT_DECL) {
+         int hops;
+         mir_value_t in = mir_search_object(mu, ip, &hops);
+         assert(!mir_is_null(in) && hops == 0);
+         mir_put_object(mu, vlog_ref(ip), in);
+         APUSH(cl_args, in);
+      }
+      else if (vlog_kind(ip) == V_NET_DECL || vlog_kind(ip) == V_VAR_DECL) {
+         assert(!mir_is_null(inst));
+         const type_info_t *lti = vlog_type_info(g, vlog_type(ip));
+         mir_type_t t_signal = lti->signal;
+         if (vlog_kind(ip) == V_NET_DECL)
+            t_signal = mir_signal_type(mu, mir_int_type(mu, 0, 255));
+         else if (vlog_var_can_pack(g, ip))
+            t_signal = mir_signal_type(mu, lti->type);
+
+         mir_value_t link = mir_build_link_var(mu, inst, vlog_ident(ip),
+                                               t_signal);
+         mir_value_t sig = mir_build_load(mu, link);
+         mir_put_object(mu, ip, sig);
+         APUSH(cl_args, sig);
+      }
+   }
+
+   const int sel = vlog_subkind(map);
+   const unsigned width = ti->size * vlog_size(port);
+
+   A(vlog_node_t) path_nodes = AINIT;
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(map, i);
+      if (vlog_kind(p) != V_PATH || (vlog_subkind(p) & V_PATH_PULSE))
+         continue;
+      APUSH(path_nodes, p);
+   }
+   assert(path_nodes.count > 0);
+
+   rt_path_shape_path_t *spaths =
+      xcalloc_array(path_nodes.count, sizeof(rt_path_shape_path_t));
+   rt_path_val_entry_t *ventries =
+      xcalloc_array(path_nodes.count, sizeof(rt_path_val_entry_t));
+   A(int64_t) vpool = AINIT;
+   ps_src_list_t srcs = AINIT;
+   A(rt_path_stamp_desc_t) stamps = AINIT;
+   A(uint16_t) peers = AINIT;
+
+   bool ok = true;
+   uint32_t shape_flags = RT_PD_SHAPE_ALL_FULL;
+   if (!mir_is_null(inst))
+      shape_flags |= RT_PD_SHAPE_LATE_INIT;
+   uint32_t vals_flags = RT_PD_VALS_UNIFORM_TRANS | RT_PD_VALS_ALL_SAME_DLY
+      | RT_PD_VALS_UNIFORM_REJECT | RT_PD_VALS_ALL_ZERO;
+   uint32_t n_thunk_conds = 0;
+
+   // 1. Delays (class-tagged into vpool, R2), pulse limits, and conditions
+   for (unsigned pi = 0; pi < path_nodes.count && ok; pi++) {
+      vlog_node_t p = path_nodes.items[pi];
+      rt_path_shape_path_t *sp = &(spaths[pi]);
+      rt_path_val_entry_t *ve = &(ventries[pi]);
+      sp->vpath_idx = pi;
+
+      const int n = vlog_stmts(p);
+      int64_t v[RT_PD_COUNT];
+      for (int i = 0; i < n && ok; i++)
+         ok = ps_eval_const_time(g, p, vlog_stmt(p, i), sel, &v[i]);
+      if (!ok)
+         break;
+
+      bool all_eq = true, any_zero = false, all_zero = true;
+      for (int i = 0; i < n; i++) {
+         if (v[i] != v[0]) all_eq = false;
+         if (v[i] == 0) any_zero = true;
+         if (v[i] != 0) all_zero = false;
+      }
+
+      ve->val_off = vpool.count;
+      if (all_eq) {
+         ve->vclass = RT_PD_CLASS_1;
+         APUSH(vpool, v[0]);
+      }
+      else {
+         ve->vclass = (uint8_t)n;
+         for (int i = 0; i < n; i++)
+            APUSH(vpool, v[i]);
+         vals_flags &= ~(RT_PD_VALS_UNIFORM_TRANS | RT_PD_VALS_ALL_SAME_DLY);
+      }
+
+      ve->has_zero = any_zero ? 1 : 0;
+      if (any_zero)
+         vals_flags |= RT_PD_VALS_HAS_ZERO_DLY;
+      if (!all_zero)
+         vals_flags &= ~RT_PD_VALS_ALL_ZERO;
+
+      // Pulse limits (specific terminals first, then global PATHPULSE$)
+      vlog_node_t limit = NULL;
+      for (int pass = 0; pass < 2 && limit == NULL; pass++) {
+         for (int j = 0; j < nparams; j++) {
+            vlog_node_t q = vlog_param(map, j);
+            if (vlog_kind(q) != V_PATH || !(vlog_subkind(q) & V_PATH_PULSE))
+               continue;
+            else if (pass == 0 && vlog_params(q) == 0)
+               continue;
+            else if (pass == 1 && vlog_params(q) != 0)
+               continue;
+            else if (pass == 0) {
+               vlog_node_t in0 = vlog_path_root(vlog_param(q, 0));
+               vlog_node_t out0 = vlog_path_root(vlog_decl(q, 0));
+               if (vlog_ident(in0)
+                   != vlog_ident(vlog_path_root(vlog_param(p, 0)))
+                   || vlog_ident(out0)
+                   != vlog_ident(vlog_path_root(vlog_decl(p, 0))))
+                  continue;
+            }
+            limit = q;
+            break;
+         }
+      }
+
+      ve->reject = -1;
+      ve->error  = -1;
+      if (limit != NULL) {
+         vlog_node_t r = vlog_stmt(limit, 0);
+         if (vlog_stmts(limit) > 1
+             && !vlog_path_same_limit(vlog_path_pick(r, sel),
+                                      vlog_path_pick(vlog_stmt(limit, 1), sel)))
+            fatal_at(vlog_loc(limit), "sorry, an error limit different "
+                     "from the reject limit in a pulse control specparam "
+                     "is not supported (use --no-specify)");
+         if (!ps_eval_const_time(g, limit, r, sel, &ve->reject)) {
+            ok = false;
+            break;
+         }
+         ve->error = ve->reject;
+         ve->has_reject = 1;
+         ve->has_error = 1;
+      }
+
+      if (pi > 0) {
+         if (ve->reject != ventries[0].reject)
+            vals_flags &= ~(RT_PD_VALS_UNIFORM_REJECT | RT_PD_VALS_ALL_SAME_DLY);
+         if (vpool.items[ve->val_off] != vpool.items[ventries[0].val_off])
+            vals_flags &= ~RT_PD_VALS_ALL_SAME_DLY;
+      }
+
+      // Condition
+      if (vlog_subkind(p) & V_PATH_IFNONE) {
+         sp->cond_kind = RT_PD_COND_IFNONE;
+         shape_flags |= RT_PD_SHAPE_HAS_IFNONE;
+      }
+      else if (vlog_has_value(p)) {
+         shape_flags |= RT_PD_SHAPE_HAS_COND;
+         ps_lit_t lits[RT_PD_MAX_AND_LITS];
+         const int nlits = ps_collect_and_lits(g, vlog_value(p), lits, 0,
+                                               RT_PD_MAX_AND_LITS);
+         if (nlits == 1) {
+            int hops;
+            mir_value_t s = mir_search_object(mu, lits[0].decl, &hops);
+            uint32_t sidx = ps_intern_src(&srcs, lits[0].decl, s, 0, 1);
+            sp->cond_kind = lits[0].inv ? RT_PD_COND_BIT0 : RT_PD_COND_BIT1;
+            sp->cond_arg  = sidx;
+         }
+         else if (nlits >= 2) {
+            sp->cond_kind = RT_PD_COND_AND;
+            sp->cond_arg  = (uint32_t)nlits;
+            for (int l = 0; l < nlits; l++) {
+               int hops;
+               mir_value_t s = mir_search_object(mu, lits[l].decl, &hops);
+               uint32_t sidx = ps_intern_src(&srcs, lits[l].decl, s, 0, 1);
+               sp->cond_srcs[l] = (uint16_t)sidx;
+               sp->cond_invs[l] = lits[l].inv;
+            }
+         }
+         else {
+            if (n_thunk_conds >= 64) {
+               ok = false;
+               break;
+            }
+            sp->cond_kind = RT_PD_COND_THUNK;
+            sp->cond_arg  = n_thunk_conds++;
+         }
+      }
+      else
+         sp->cond_kind = RT_PD_COND_NONE;
+   }
+
+   // 2. ifnone peer lists
+   if (ok && (shape_flags & RT_PD_SHAPE_HAS_IFNONE)) {
+      for (unsigned i = 0; i < path_nodes.count; i++) {
+         rt_path_shape_path_t *sp = &(spaths[i]);
+         if (sp->cond_kind != RT_PD_COND_IFNONE)
+            continue;
+         sp->ifnone_lo = peers.count;
+         for (unsigned j = 0; j < path_nodes.count; j++) {
+            if (j == i || (vlog_subkind(path_nodes.items[j]) & V_PATH_IFNONE)
+                || !vlog_has_value(path_nodes.items[j]))
+               continue;
+            if (!vlog_path_terms_equal(path_nodes.items[i], path_nodes.items[j], true)
+                || !vlog_path_terms_equal(path_nodes.items[i], path_nodes.items[j], false))
+               continue;
+            APUSH(peers, (uint16_t)j);
+         }
+         sp->ifnone_cnt = peers.count - sp->ifnone_lo;
+      }
+   }
+
+   // 3. Per-bit path instances + source deduplication + stamps (with dst_bit/src_bit, R4)
+   typedef struct { A(rt_path_inst_t) insts; } ps_bit_t;
+   ps_bit_t *bits = ok ? xcalloc_array(width, sizeof(ps_bit_t)) : NULL;
+
+   for (unsigned pi = 0; pi < path_nodes.count && ok; pi++) {
+      vlog_node_t p = path_nodes.items[pi];
+      const bool full = !!(vlog_subkind(p) & V_PATH_FULL);
+      const int edge = vlog_subkind(p) & V_PATH_EDGE_MASK;
+      if (!full && width > 1)
+         shape_flags &= ~RT_PD_SHAPE_ALL_FULL;
+
+      const int nin = vlog_params(p);
+      int64_t *in_off = xmalloc_array(nin, sizeof(int64_t));
+      int64_t *in_cnt = xmalloc_array(nin, sizeof(int64_t));
+      vlog_node_t *in_decl = xmalloc_array(nin, sizeof(vlog_node_t));
+      mir_value_t *in_sig = xmalloc_array(nin, sizeof(mir_value_t));
+      int *stamp_idx = xmalloc_array(nin, sizeof(int));
+
+      bool path_ok = true;
+      for (int k = 0; k < nin && path_ok; k++) {
+         vlog_node_t term = vlog_param(p, k);
+         path_ok = vlog_path_term_range(g, term, &in_off[k], &in_cnt[k]);
+         stamp_idx[k] = -1;
+         if (!path_ok)
+            break;
+
+         vlog_node_t root = vlog_path_root(term);
+         in_decl[k] = vlog_ref(root);
+         int hops;
+         in_sig[k] = mir_search_object(mu, in_decl[k], &hops);
+         assert(!mir_is_null(in_sig[k]) && hops == 0);
+
+         if (edge == V_PATH_POSEDGE || edge == V_PATH_NEGEDGE) {
+            const bool packed = vlog_is_packed_signal(mu, in_sig[k]);
+            const int64_t soff = in_off[k]
+               + (packed && in_cnt[k] > 1 ? in_cnt[k] - 1 : 0);
+            uint32_t sidx = ps_intern_src(&srcs, in_decl[k], in_sig[k],
+                                          soff, in_cnt[k]);
+            const uint8_t pos = (edge == V_PATH_POSEDGE) ? 1 : 0;
+            const uint8_t vhdl = vlog_is_vhdl_signal(g, in_sig[k]) ? 1 : 0;
+            int found = -1;
+            for (unsigned si = 0; si < stamps.count; si++) {
+               if (stamps.items[si].src_idx == sidx
+                   && stamps.items[si].posedge == pos
+                   && stamps.items[si].is_vhdl == vhdl) {
+                  found = (int)si;
+                  break;
+               }
+            }
+            if (found >= 0) {
+               stamp_idx[k] = found;
+            }
+            else {
+               rt_path_stamp_desc_t sd = {
+                  .src_idx = sidx,
+                  .posedge = pos,
+                  .is_vhdl = vhdl,
+               };
+               stamp_idx[k] = stamps.count;
+               APUSH(stamps, sd);
+            }
+            shape_flags |= RT_PD_SHAPE_HAS_STAMPS;
+         }
+      }
+
+      for (int o = 0; o < vlog_decls(p) && path_ok; o++) {
+         vlog_node_t term = vlog_decl(p, o);
+         if (vlog_ident(vlog_path_root(term)) != vlog_ident(port))
+            continue;
+
+         int64_t out_off, out_cnt;
+         if (!vlog_path_term_range(g, term, &out_off, &out_cnt))
+            continue;
+
+         if (out_off != 0 || out_cnt != (int64_t)width)
+            shape_flags &= ~RT_PD_SHAPE_ALL_FULL;
+
+         for (int64_t b = 0; b < out_cnt; b++) {
+            const int64_t ob = out_off + b;
+            if (ob < 0 || ob >= width)
+               continue;
+
+            for (int k = 0; k < nin; k++) {
+               rt_path_inst_t inst_e = {
+                  .path_idx = (uint16_t)pi,
+                  .dst_bit  = (uint16_t)ob,
+                  .src_bit  = (uint16_t)(full ? in_off[k] : (in_off[k] + b)),
+                  .is_stamp = (stamp_idx[k] >= 0) ? 1 : 0,
+               };
+
+               if (stamp_idx[k] >= 0) {
+                  inst_e.src_idx = (uint16_t)stamp_idx[k];
+               }
+               else if (full) {
+                  inst_e.src_idx = (uint16_t)ps_intern_src(
+                     &srcs, in_decl[k], in_sig[k], in_off[k], in_cnt[k]);
+               }
+               else if (in_cnt[k] != out_cnt) {
+                  error_at(vlog_loc(p), "the source and destination of a "
+                           "parallel module path must have the same width");
+                  path_ok = false;
+                  break;
+               }
+               else {
+                  inst_e.src_idx = (uint16_t)ps_intern_src(
+                     &srcs, in_decl[k], in_sig[k], in_off[k] + b, 1);
+               }
+
+               APUSH(bits[ob].insts, inst_e);
+            }
+         }
+      }
+
+      free(in_off);
+      free(in_cnt);
+      free(in_decl);
+      free(in_sig);
+      free(stamp_idx);
+   }
+
+   if (!ok || srcs.count > UINT16_MAX || path_nodes.count > UINT16_MAX) {
+      if (bits != NULL) {
+         for (unsigned i = 0; i < width; i++) ACLEAR(bits[i].insts);
+         free(bits);
+      }
+      free(spaths);
+      free(ventries);
+      ACLEAR(vpool);
+      ACLEAR(path_nodes);
+      ACLEAR(srcs);
+      ACLEAR(stamps);
+      ACLEAR(peers);
+      ACLEAR(cl_args);
+      return false;
+   }
+
+   // 4. Target lvalues (concatenation actuals supported)
+   const unsigned nlvalues = vlog_count_lvalues(target);
+   vlog_select_t *lvalues = xmalloc_array(nlvalues, sizeof(vlog_select_t));
+   {
+      unsigned index = 0;
+      vlog_lower_lvalues(g, target, lvalues, NULL, &index);
+      assert(index == nlvalues);
+   }
+
+   unsigned total = 0;
+   for (unsigned i = 0; i < nlvalues; i++) {
+      int64_t src_off;
+      if (vlog_is_packed_signal(mu, lvalues[i].obj))
+         fatal_at(vlog_loc(map), "sorry, a module path delay to an output "
+                  "port connected to a packed variable is not supported (use "
+                  "--no-specify)");
+
+      if (!mir_get_const(mu, lvalues[i].src_offset, &src_off)
+          || src_off != 0)
+         fatal_at(vlog_loc(map), "sorry, a module path delay to an output "
+                  "port connected to this expression is not supported (use "
+                  "--no-specify)");
+      total += lvalues[i].size;
+   }
+
+   if (total != width)
+      fatal_at(vlog_loc(map), "sorry, a module path delay to an output port "
+               "connected to this expression is not supported (use "
+               "--no-specify)");
+
+   // 5. Serialize immutable Shape blob + per-instance Value Slice blob (R1/R2/R6)
+   const uint32_t nbits_desc = (shape_flags & RT_PD_SHAPE_ALL_FULL) ? 1 : width;
+   uint32_t total_insts = 0;
+   for (uint32_t b = 0; b < nbits_desc; b++)
+      total_insts += bits[b].insts.count;
+
+   const size_t sz_shdr   = sizeof(rt_path_shape_hdr_t);
+   const size_t sz_spaths = path_nodes.count * sizeof(rt_path_shape_path_t);
+   const size_t sz_stamps = stamps.count * sizeof(rt_path_stamp_desc_t);
+   const size_t sz_bits   = nbits_desc * sizeof(rt_path_bit_desc_t);
+   const size_t sz_insts  = total_insts * sizeof(rt_path_inst_t);
+   const size_t sz_peers  = peers.count * sizeof(uint16_t);
+   const size_t shape_raw = sz_shdr + sz_spaths + sz_stamps + sz_bits
+      + sz_insts + sz_peers;
+   const size_t s_nwords  = (shape_raw + 7) / 8;
+
+   uint64_t *s_words = xcalloc_array(MAX(s_nwords, 1), sizeof(uint64_t));
+   uint8_t *wp = (uint8_t *)s_words;
+
+   rt_path_shape_hdr_t shdr = {
+      .width         = width,
+      .npaths        = path_nodes.count,
+      .nsrcs         = srcs.count,
+      .nstamps       = stamps.count,
+      .ndsts         = nlvalues,
+      .ninsts        = total_insts,
+      .npeers        = peers.count,
+      .flags         = shape_flags,
+      .n_thunk_conds = n_thunk_conds,
+      .kind          = RT_PD_KIND_PORT,
+   };
+   memcpy(wp, &shdr, sz_shdr); wp += sz_shdr;
+   if (sz_spaths > 0) { memcpy(wp, spaths, sz_spaths); wp += sz_spaths; }
+   if (sz_stamps > 0) { memcpy(wp, stamps.items, sz_stamps); wp += sz_stamps; }
+
+   rt_path_bit_desc_t *bdescs = (rt_path_bit_desc_t *)wp;
+   uint32_t cur_inst = 0;
+   for (uint32_t b = 0; b < nbits_desc; b++) {
+      bdescs[b].start = cur_inst;
+      bdescs[b].count = bits[b].insts.count;
+      cur_inst += bits[b].insts.count;
+   }
+   wp += sz_bits;
+
+   rt_path_inst_t *idest = (rt_path_inst_t *)wp;
+   for (uint32_t b = 0; b < nbits_desc; b++) {
+      if (bits[b].insts.count > 0) {
+         memcpy(idest, bits[b].insts.items,
+                bits[b].insts.count * sizeof(rt_path_inst_t));
+         idest += bits[b].insts.count;
+      }
+   }
+   wp += sz_insts;
+   if (sz_peers > 0) { memcpy(wp, peers.items, sz_peers); wp += sz_peers; }
+
+   // Value slice blob (R1/R2/R3/R6)
+   const size_t sz_vhdr = sizeof(rt_path_vals_hdr_t);
+   const size_t sz_vent = path_nodes.count * sizeof(rt_path_val_entry_t);
+   const size_t sz_pool = vpool.count * sizeof(int64_t);
+   const size_t vals_raw = sz_vhdr + sz_vent + sz_pool;
+   const size_t v_nwords = (vals_raw + 7) / 8;
+
+   uint64_t *v_words = xcalloc_array(MAX(v_nwords, 1), sizeof(uint64_t));
+   uint8_t *vp = (uint8_t *)v_words;
+
+   rt_path_vals_hdr_t vhdr = {
+      .nentries  = path_nodes.count,
+      .nvals     = vpool.count,
+      .flags     = vals_flags,
+      .uniform_d = (vals_flags & RT_PD_VALS_ALL_SAME_DLY) ? vpool.items[0] : 0,
+      .uniform_r = (vals_flags & RT_PD_VALS_UNIFORM_REJECT) ? ventries[0].reject : -1,
+      .uniform_e = (vals_flags & RT_PD_VALS_UNIFORM_REJECT) ? ventries[0].error : -1,
+   };
+   memcpy(vp, &vhdr, sz_vhdr); vp += sz_vhdr;
+   if (sz_vent > 0) { memcpy(vp, ventries, sz_vent); vp += sz_vent; }
+   if (sz_pool > 0) { memcpy(vp, vpool.items, sz_pool); vp += sz_pool; }
+
+   mir_type_t t_offset = mir_offset_type(mu);
+   mir_type_t t_ptr    = mir_pointer_type(mu, mir_int_type(mu, 0, 255));
+   mir_type_t t_word   = mir_int_type(mu, INT64_MIN, INT64_MAX);
+
+   mir_value_t *scvals = xmalloc_array(MAX(s_nwords, 1), sizeof(mir_value_t));
+   for (size_t i = 0; i < s_nwords; i++)
+      scvals[i] = mir_const(mu, t_word, (int64_t)s_words[i]);
+   mir_value_t shape_addr = mir_build_address_of(
+      mu, mir_const_array(mu, mir_carray_type(mu, s_nwords, t_word),
+                          scvals, s_nwords));
+
+   mir_value_t *vcvals = xmalloc_array(MAX(v_nwords, 1), sizeof(mir_value_t));
+   for (size_t i = 0; i < v_nwords; i++)
+      vcvals[i] = mir_const(mu, t_word, (int64_t)v_words[i]);
+   mir_value_t vals_addr = mir_build_address_of(
+      mu, mir_const_array(mu, mir_carray_type(mu, v_nwords, t_word),
+                          vcvals, v_nwords));
+
+   mir_value_t new_args[] = {
+      shape_addr, mir_const(mu, t_offset, (int64_t)shape_raw),
+      vals_addr,  mir_const(mu, t_offset, (int64_t)vals_raw),
+      pp->nets,
+   };
+   mir_value_t stage = mir_build_fcall(mu, ident_new("__nvc_path_stage_new"),
+                                       t_ptr, MIR_NULL_STAMP,
+                                       new_args, ARRAY_LEN(new_args));
+
+   for (uint32_t s = 0; s < srcs.count; s++) {
+      mir_value_t sref = mir_build_array_ref(
+         mu, srcs.items[s].sig, mir_const(mu, t_offset, srcs.items[s].off));
+      mir_value_t s_args[] = {
+         stage, mir_const(mu, t_offset, s), sref,
+         mir_const(mu, t_offset, srcs.items[s].cnt),
+      };
+      mir_value_t r = mir_build_fcall(mu, ident_new("__nvc_path_stage_add_src"),
+                                      t_offset, MIR_NULL_STAMP,
+                                      s_args, ARRAY_LEN(s_args));
+      mir_build_consume(mu, r);
+   }
+
+   for (unsigned d = 0; d < nlvalues; d++) {
+      mir_value_t dref = mir_build_array_ref(
+         mu, lvalues[d].obj, lvalues[d].dst_offset);
+      mir_value_t d_args[] = {
+         stage, mir_const(mu, t_offset, d), dref,
+         mir_const(mu, t_offset, lvalues[d].size),
+      };
+      mir_value_t r = mir_build_fcall(mu, ident_new("__nvc_path_stage_add_dst"),
+                                      t_offset, MIR_NULL_STAMP,
+                                      d_args, ARRAY_LEN(d_args));
+      mir_build_consume(mu, r);
+   }
+
+   if (n_thunk_conds > 0) {
+      ident_t csym = ident_prefix(
+         qual, ident_prefix(vlog_ident(port), ident_new("cond"), '$'), '@');
+      mir_defer(g->mir, csym, parent, MIR_UNIT_FUNCTION,
+                vlog_lower_deferred, vlog_to_object(map));
+      mir_value_t cl = mir_build_closure(mu, csym, t_word,
+                                         cl_args.items, cl_args.count);
+      mir_value_t c_args[] = { stage, cl };
+      mir_value_t r = mir_build_fcall(mu, ident_new("__nvc_path_stage_set_cond"),
+                                      t_offset, MIR_NULL_STAMP,
+                                      c_args, ARRAY_LEN(c_args));
+      mir_build_consume(mu, r);
+   }
+
+   mir_value_t f_args[] = { stage };
+   mir_value_t r = mir_build_fcall(mu, ident_new("__nvc_path_stage_finish"),
+                                   t_offset, MIR_NULL_STAMP,
+                                   f_args, ARRAY_LEN(f_args));
+   mir_build_consume(mu, r);
+
+   for (unsigned i = 0; i < width; i++) ACLEAR(bits[i].insts);
+   free(bits);
+   free(spaths);
+   free(ventries);
+   free(lvalues);
+   free(s_words);
+   free(v_words);
+   free(scvals);
+   free(vcvals);
+   ACLEAR(vpool);
+   ACLEAR(path_nodes);
+   ACLEAR(srcs);
+   ACLEAR(stamps);
+   ACLEAR(peers);
+   ACLEAR(cl_args);
+   return true;
+}
+
 void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
 {
    tree_t hier = tree_decl(b, 0);
@@ -53704,8 +54522,10 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
       if (vlog_path_map_has_locals(path_ports.items[i].map))
          continue;
 
-      vlog_lower_path_process(&g, &(path_ports.items[i]), qual, parent,
-                              context, MIR_NULL_VALUE);
+      if (!vlog_lower_path_stage(&g, &(path_ports.items[i]), qual, parent,
+                                 context, MIR_NULL_VALUE))
+         vlog_lower_path_process(&g, &(path_ports.items[i]), qual, parent,
+                                 context, MIR_NULL_VALUE);
    }
 
    const int extra_args = (body_kind == V_INST_BODY
@@ -53787,9 +54607,12 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
    mir_set_result(mu, mir_get_type(mu, inst));
 
    for (unsigned i = 0; i < path_ports.count; i++) {
-      if (vlog_path_map_has_locals(path_ports.items[i].map))
-         vlog_lower_path_process(&g, &(path_ports.items[i]), qual, parent,
-                                 context, inst);
+      if (vlog_path_map_has_locals(path_ports.items[i].map)) {
+         if (!vlog_lower_path_stage(&g, &(path_ports.items[i]), qual, parent,
+                                    context, inst))
+            vlog_lower_path_process(&g, &(path_ports.items[i]), qual, parent,
+                                    context, inst);
+      }
    }
 
    ACLEAR(path_ports);

@@ -39,6 +39,7 @@
 #include "rt/island.h"
 #include "rt/model.h"
 #include "rt/mtprof.h"
+#include "rt/pathstage.h"
 #include "rt/random.h"
 #include "rt/rorder.h"
 #include "rt/structs.h"
@@ -58,6 +59,10 @@
 #include <string.h>
 
 typedef struct _rt_callback rt_callback_t;
+typedef struct _rt_path_stage rt_path_stage_t;
+
+static void path_stage_reset_all(rt_model_t *m, bool late);
+static void path_stage_free_all(rt_model_t *m);
 
 struct _rt_sampler {
    rt_sampler_t *next;
@@ -332,6 +337,9 @@ typedef struct _rt_model {
    rt_sampler_t      *samplers;
    unsigned           nsamplers;
    rt_mixed_bridge_t *mixed_bridges;
+   A(rt_path_stage_t *) path_stages;
+   A(void *)          path_blobs;
+   hash_t            *path_blob_map;
    unsigned           sampler_depth;
    cover_data_t      *cover;
    nvc_rusage_t       ready_rusage;
@@ -1311,6 +1319,8 @@ void model_free(rt_model_t *m)
       tmp = it->chain_all;
       free(it);
    }
+
+   path_stage_free_all(m);
 
    for (int i = 0; i < ARRAY_LEN(m->phase_cbs); i++) {
       for (rt_callback_t *it = m->phase_cbs[i], *tmp; it; it = tmp) {
@@ -4399,9 +4409,13 @@ void model_reset(rt_model_t *m)
       calculate_effective_value(m, n);
    }
 
+   path_stage_reset_all(m, false);
+
    for (int i = 0; i < m->reschedq.count; i++)
       (*m->reschedq.tasks[i].fn)(m, m->reschedq.tasks[i].arg);
    m->reschedq.count = 0;
+
+   path_stage_reset_all(m, true);
 
    tlab_reset(thread->tlab);   // No allocations can be live past here
 
@@ -11190,17 +11204,9 @@ static void put_driver_held(rt_model_t *m, rt_signal_t *s, rt_proc_t *proc,
    m->held_put = false;
 }
 
-void x_put_driver(sig_shared_t *ss, uint32_t offset, int32_t count,
-                  void *values)
+static void put_driver_proc(rt_model_t *m, rt_proc_t *proc, rt_signal_t *s,
+                            uint32_t offset, int32_t count, const void *values)
 {
-   rt_signal_t *s = container_of(ss, rt_signal_t, shared);
-
-   TRACE("put driver %s+%d value=%s count=%d", istr(tree_ident(s->where)),
-         offset, fmt_values(values, count * s->nexus.size), count);
-
-   rt_proc_t *proc = get_active_proc();
-   rt_model_t *m = get_model();
-
    if (unlikely(s->shared.flags & SIG_F_VPI_HELD) && !m->held_put) {
       put_driver_held(m, s, proc, offset, count, values);
       return;
@@ -11257,6 +11263,20 @@ void x_put_driver(sig_shared_t *ss, uint32_t offset, int32_t count,
 
       vptr += n->size * n->width;
    }
+}
+
+void x_put_driver(sig_shared_t *ss, uint32_t offset, int32_t count,
+                  void *values)
+{
+   rt_signal_t *s = container_of(ss, rt_signal_t, shared);
+
+   TRACE("put driver %s+%d value=%s count=%d", istr(tree_ident(s->where)),
+         offset, fmt_values(values, count * s->nexus.size), count);
+
+   rt_proc_t *proc = get_active_proc();
+   rt_model_t *m = get_model();
+
+   put_driver_proc(m, proc, s, offset, count, values);
 }
 
 sig_shared_t *x_init_packed(int64_t width, uint64_t abits, uint64_t bbits,
@@ -14797,4 +14817,833 @@ void x_timing_check(int64_t stamp, int64_t limit, object_t *where)
    diag_hint(d, NULL, "instance '%s'", tb_get(tb));
 
    emit_vhdl_diag(d, SEVERITY_ERROR);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Table-driven C runtime module path delay stage (IEEE 1800-2017 30.4-30.7)
+
+typedef struct {
+   rt_signal_t *sig;
+   rt_nexus_t  *nexus;
+   uint32_t     offset;
+   uint32_t     count;
+} rt_path_src_t;
+
+typedef struct {
+   rt_signal_t *sig;
+   rt_nexus_t  *nexus;     // Cached when count == 1
+   uint32_t     offset;
+   uint32_t     count;
+   uint32_t     base_bit;
+} rt_path_dst_t;
+
+struct _rt_path_stage {
+   const rt_path_shape_hdr_t  *shdr;
+   const rt_path_shape_path_t *paths;
+   const rt_path_stamp_desc_t *stamps_desc;
+   const rt_path_bit_desc_t   *bits;
+   const rt_path_inst_t       *insts;
+   const uint16_t             *peers;
+   const rt_path_vals_hdr_t   *vhdr;
+   const rt_path_val_entry_t  *ventries;
+   const int64_t              *vpool;
+   rt_signal_t                *port_sig;
+   uint32_t                    port_offset;
+   bool                        inited;
+   rt_path_src_t              *srcs;
+   rt_path_dst_t              *dsts;
+   int64_t                    *stamps;
+   uint8_t                    *prev;
+   ffi_closure_t              *cond_cl;
+   rt_proc_t                   driver_id;
+};
+
+static inline int64_t pd_val_delay(const rt_path_val_entry_t *ve,
+                                   const int64_t *pool, int tr)
+{
+   const int64_t *v = pool + ve->val_off;
+   switch (ve->vclass) {
+   case RT_PD_CLASS_1:
+      return v[0];
+   case RT_PD_CLASS_2:
+      switch (tr) {
+      case RT_PD_01: case RT_PD_0Z: case RT_PD_Z1: case RT_PD_0X: case RT_PD_X1:
+         return v[0];
+      case RT_PD_10: case RT_PD_1Z: case RT_PD_Z0: case RT_PD_1X: case RT_PD_X0:
+         return v[1];
+      case RT_PD_XZ:
+         return MAX(v[0], v[1]);
+      case RT_PD_ZX:
+         return MIN(v[0], v[1]);
+      default:
+         return v[0];
+      }
+   case RT_PD_CLASS_3:
+      switch (tr) {
+      case RT_PD_01: case RT_PD_Z1: case RT_PD_X1: return v[0];
+      case RT_PD_10: case RT_PD_Z0: case RT_PD_X0: return v[1];
+      case RT_PD_0Z: case RT_PD_1Z: case RT_PD_XZ: return v[2];
+      case RT_PD_0X: return MIN(v[2], v[0]);
+      case RT_PD_1X: return MIN(v[2], v[1]);
+      case RT_PD_ZX: return MIN(v[0], v[1]);
+      default: return v[0];
+      }
+   case RT_PD_CLASS_6:
+      if (tr < RT_PD_0X)
+         return v[tr];
+      switch (tr) {
+      case RT_PD_0X: return MIN(v[RT_PD_0Z], v[RT_PD_01]);
+      case RT_PD_X1: return MAX(v[RT_PD_Z1], v[RT_PD_01]);
+      case RT_PD_1X: return MIN(v[RT_PD_1Z], v[RT_PD_10]);
+      case RT_PD_X0: return MAX(v[RT_PD_Z0], v[RT_PD_10]);
+      case RT_PD_XZ: return MAX(v[RT_PD_1Z], v[RT_PD_0Z]);
+      case RT_PD_ZX: return MIN(v[RT_PD_Z1], v[RT_PD_Z0]);
+      default: return v[0];
+      }
+   case RT_PD_CLASS_12:
+      return v[tr];
+   default:
+      should_not_reach_here();
+   }
+}
+
+static const int8_t pd_trans_lut[4][4] = {
+   { -1,       RT_PD_01, RT_PD_0Z, RT_PD_0X },
+   { RT_PD_10, -1,       RT_PD_1Z, RT_PD_1X },
+   { RT_PD_Z0, RT_PD_Z1, -1,       RT_PD_ZX },
+   { RT_PD_X0, RT_PD_X1, RT_PD_XZ, -1       },
+};
+
+static inline uint8_t pd_vhdl_to_4state(uint8_t v)
+{
+   static const uint8_t map[9] = { 3, 3, 0, 1, 2, 3, 0, 1, 3 };
+   return v < 9 ? map[v] : 3;
+}
+
+static inline uint8_t pd_read_bit(const rt_signal_t *s, uint32_t offset,
+                                  bool is_vhdl)
+{
+   if (unlikely(s->shared.flags & SIG_F_PACKED))
+      return packed_read_sv_bit(s, offset);
+   const uint8_t raw = s->shared.data[offset];
+   return unlikely(is_vhdl) ? pd_vhdl_to_4state(raw) : (raw & 3u);
+}
+
+static inline uint8_t pd_read_last_bit(const rt_signal_t *s, uint32_t offset,
+                                       bool is_vhdl)
+{
+   if (unlikely(s->shared.flags & SIG_F_PACKED)) {
+      const uint32_t width = s->bit_width;
+      const uint32_t bit = width - 1 - offset;
+      const int nwords = (width + 63) / 64;
+      const uint64_t *abits = (const uint64_t *)(s->shared.data + s->shared.size);
+      const uint64_t *bbits = (s->shared.flags & SIG_F_PACKED4)
+         ? abits + nwords : NULL;
+      const uint64_t a = (abits[bit / 64] >> (bit % 64)) & 1;
+      const uint64_t b = bbits != NULL ? ((bbits[bit / 64] >> (bit % 64)) & 1) : 0;
+      return (uint8_t)((b << 1) | a);
+   }
+   const uint8_t raw = s->shared.data[s->shared.size + offset];
+   return unlikely(is_vhdl) ? pd_vhdl_to_4state(raw) : (raw & 3u);
+}
+
+static inline int64_t pd_src_last_event(const rt_path_src_t *src, uint64_t now)
+{
+   rt_nexus_t *n = src->nexus;
+   if (likely(n->width >= src->count))
+      return (n->last_event <= now) ? (int64_t)(now - n->last_event) : INT64_MAX;
+
+   int64_t last = INT64_MAX;
+   int32_t rem = (int32_t)src->count;
+   for (; rem > 0; n = n->chain) {
+      if (n->last_event <= now) {
+         const int64_t d = (int64_t)(now - n->last_event);
+         if (d < last)
+            last = d;
+      }
+      rem -= n->width;
+   }
+   return last;
+}
+
+static inline bool pd_match_edge(bool posedge, uint8_t old_v, uint8_t cur_v)
+{
+   if (posedge)
+      return (old_v == 0 && cur_v != 0) || (cur_v == 1 && old_v != 1);
+   else
+      return (old_v == 1 && cur_v != 1) || (cur_v == 0 && old_v != 0);
+}
+
+static void pd_update_stamps(rt_path_stage_t *st, uint64_t now)
+{
+   const uint32_t nst = st->shdr->nstamps;
+   for (uint32_t i = 0; i < nst; i++) {
+      if (st->stamps[i] == (int64_t)now)
+         continue;
+      const rt_path_stamp_desc_t *sd = &(st->stamps_desc[i]);
+      const rt_path_src_t *src = &(st->srcs[sd->src_idx]);
+      if (pd_src_last_event(src, now) != 0)
+         continue;
+
+      const uint8_t cur = pd_read_bit(src->sig, src->offset, sd->is_vhdl);
+      const uint8_t old = pd_read_last_bit(src->sig, src->offset, sd->is_vhdl);
+      if (pd_match_edge(sd->posedge, old, cur))
+         st->stamps[i] = (int64_t)now;
+   }
+}
+
+static void path_stage_stamp_cb(uint64_t now, rt_signal_t *signal,
+                                rt_watch_t *watch, void *user)
+{
+   rt_path_stage_t *st = user;
+   const uint32_t nst = st->shdr->nstamps;
+   for (uint32_t i = 0; i < nst; i++) {
+      if (st->stamps[i] == (int64_t)now)
+         continue;
+      const rt_path_stamp_desc_t *sd = &(st->stamps_desc[i]);
+      const rt_path_src_t *src = &(st->srcs[sd->src_idx]);
+      if (src->sig != signal)
+         continue;
+      if (pd_src_last_event(src, now) != 0)
+         continue;
+
+      const uint8_t cur = pd_read_bit(src->sig, src->offset, sd->is_vhdl);
+      const uint8_t old = pd_read_last_bit(src->sig, src->offset, sd->is_vhdl);
+      if (pd_match_edge(sd->posedge, old, cur))
+         st->stamps[i] = (int64_t)now;
+   }
+}
+
+static void pd_eval_conditions(rt_model_t *m, rt_path_stage_t *st,
+                               uint8_t *enabled)
+{
+   const rt_path_shape_hdr_t *shdr = st->shdr;
+   uint64_t thunk_mask = 0;
+   if (shdr->n_thunk_conds > 0 && st->cond_cl != NULL) {
+      jit_scalar_t result = { .integer = 0 };
+      tlab_t tlab = jit_null_tlab(m->jit);
+      if (jit_call_closure(m->jit, st->cond_cl, &result,
+                           (jit_scalar_t){ .integer = 0 }, &tlab))
+         thunk_mask = (uint64_t)result.integer;
+      else
+         m->force_stop = true;
+   }
+
+   for (uint32_t i = 0; i < shdr->npaths; i++) {
+      const rt_path_shape_path_t *p = &(st->paths[i]);
+      switch (p->cond_kind) {
+      case RT_PD_COND_NONE:
+      case RT_PD_COND_IFNONE:
+         enabled[i] = 1;
+         break;
+      case RT_PD_COND_THUNK:
+         enabled[i] = (uint8_t)((thunk_mask >> p->cond_arg) & 1u);
+         break;
+      case RT_PD_COND_BIT1: {
+         const rt_path_src_t *src = &(st->srcs[p->cond_arg]);
+         enabled[i] = (pd_read_bit(src->sig, src->offset, false) != 0);
+         break;
+      }
+      case RT_PD_COND_BIT0: {
+         const rt_path_src_t *src = &(st->srcs[p->cond_arg]);
+         enabled[i] = (pd_read_bit(src->sig, src->offset, false) != 1);
+         break;
+      }
+      case RT_PD_COND_AND: {
+         uint8_t ok = 1;
+         for (uint32_t l = 0; l < p->cond_arg; l++) {
+            const rt_path_src_t *sl = &(st->srcs[p->cond_srcs[l]]);
+            if (pd_read_bit(sl->sig, sl->offset, false) == p->cond_invs[l]) {
+               ok = 0;
+               break;
+            }
+         }
+         enabled[i] = ok;
+         break;
+      }
+      default:
+         should_not_reach_here();
+      }
+   }
+
+   if (shdr->flags & RT_PD_SHAPE_HAS_IFNONE) {
+      for (uint32_t i = 0; i < shdr->npaths; i++) {
+         const rt_path_shape_path_t *p = &(st->paths[i]);
+         if (p->cond_kind != RT_PD_COND_IFNONE || p->ifnone_cnt == 0)
+            continue;
+         uint8_t other = 0;
+         for (uint32_t j = 0; j < p->ifnone_cnt; j++)
+            other |= enabled[st->peers[p->ifnone_lo + j]];
+         enabled[i] = !other;
+      }
+   }
+}
+
+static inline void pd_select_delay(const rt_path_stage_t *st,
+                                   const rt_path_bit_desc_t *bd,
+                                   const uint8_t *enabled,
+                                   const int64_t *src_ages,
+                                   const int64_t *stamp_ages,
+                                   int tr, uint64_t now,
+                                   int64_t *after_out, int64_t *reject_out)
+{
+   const rt_path_vals_hdr_t *vhdr = st->vhdr;
+   if (bd->count == 0 || (vhdr->flags & RT_PD_VALS_ALL_ZERO)) {
+      *after_out = 0;
+      *reject_out = 0;
+      return;
+   }
+
+   const rt_path_shape_hdr_t *shdr = st->shdr;
+   const rt_path_inst_t *insts = st->insts + bd->start;
+   const uint32_t ninst = bd->count;
+
+   // NET stage kind (R5): single direct delay from source == port_sig (age == 0)
+   if (unlikely(shdr->kind == RT_PD_KIND_NET)) {
+      const uint32_t vidx = (vhdr->flags & RT_PD_VALS_PER_INST)
+         ? bd->start : insts[0].path_idx;
+      const rt_path_val_entry_t *ve = &(st->ventries[vidx]);
+      const int64_t d = pd_val_delay(ve, st->vpool, tr);
+      const int64_t r = (ve->has_reject && ve->reject < d) ? ve->reject : d;
+      *after_out = d;
+      *reject_out = r;
+      return;
+   }
+
+   // Fast path: all entries share identical delay & reject (with or without conditions)
+   if (vhdr->flags & RT_PD_VALS_ALL_SAME_DLY) {
+      int64_t tmin = INT64_MAX;
+      bool anyen = false;
+      for (uint32_t i = 0; i < ninst; i++) {
+         if (enabled != NULL && !enabled[insts[i].path_idx])
+            continue;
+         anyen = true;
+         const int64_t a = insts[i].is_stamp
+            ? stamp_ages[insts[i].src_idx] : src_ages[insts[i].src_idx];
+         if (a < tmin) {
+            tmin = a;
+            if (tmin == 0)
+               break;
+         }
+      }
+      if (!anyen) {
+         *after_out = 0;
+         *reject_out = 0;
+         return;
+      }
+      const int64_t spent = (tmin == INT64_MAX) ? (int64_t)now : tmin;
+      const int64_t d = vhdr->uniform_d;
+      const int64_t after = (d > spent) ? (d - spent) : 0;
+      int64_t r = (vhdr->uniform_r >= 0 && vhdr->uniform_r < d)
+         ? vhdr->uniform_r : d;
+      if (after < r)
+         r = after;
+      *after_out = after;
+      *reject_out = r;
+      return;
+   }
+
+   int64_t tmin = INT64_MAX;
+   bool anyen = false;
+   const bool check_zero = !!(vhdr->flags & RT_PD_VALS_HAS_ZERO_DLY);
+   const bool per_inst = !!(vhdr->flags & RT_PD_VALS_PER_INST);
+
+   for (uint32_t i = 0; i < ninst; i++) {
+      const uint16_t pi = insts[i].path_idx;
+      if (enabled != NULL && !enabled[pi])
+         continue;
+      anyen = true;
+      const int64_t a = insts[i].is_stamp
+         ? stamp_ages[insts[i].src_idx] : src_ages[insts[i].src_idx];
+      if (a == 0 && check_zero) {
+         const uint32_t vidx = per_inst ? (bd->start + i) : pi;
+         const rt_path_val_entry_t *ve = &(st->ventries[vidx]);
+         if (ve->has_zero && pd_val_delay(ve, st->vpool, tr) == 0) {
+            // Active zero-delay path wins 30.5.3 tie-breaking immediately
+            *after_out = 0;
+            *reject_out = 0;
+            return;
+         }
+      }
+      if (a < tmin)
+         tmin = a;
+   }
+
+   if (!anyen) {
+      *after_out = 0;
+      *reject_out = 0;
+      return;
+   }
+
+   int64_t best_d = INT64_MAX, best_r = 0;
+   for (uint32_t i = 0; i < ninst; i++) {
+      const uint16_t pi = insts[i].path_idx;
+      if (enabled != NULL && !enabled[pi])
+         continue;
+      const int64_t a = insts[i].is_stamp
+         ? stamp_ages[insts[i].src_idx] : src_ages[insts[i].src_idx];
+      if (a != tmin)
+         continue;
+      const uint32_t vidx = per_inst ? (bd->start + i) : pi;
+      const rt_path_val_entry_t *ve = &(st->ventries[vidx]);
+      const int64_t d = pd_val_delay(ve, st->vpool, tr);
+      if (d < best_d) {
+         best_d = d;
+         best_r = (ve->has_reject && ve->reject < d) ? ve->reject : d;
+      }
+   }
+
+   const int64_t spent = (tmin == INT64_MAX) ? (int64_t)now : tmin;
+   const int64_t after = (best_d > spent) ? (best_d - spent) : 0;
+   const int64_t reject = (best_r < after) ? best_r : after;
+   *after_out = after;
+   *reject_out = reject;
+}
+
+static inline void pd_drive_bit(rt_model_t *m, rt_path_stage_t *st,
+                                uint32_t bit, uint8_t nv,
+                                int64_t after, int64_t reject)
+{
+   const rt_path_dst_t *dst = &(st->dsts[0]);
+   if (unlikely(st->shdr->ndsts > 1)) {
+      uint32_t el = 0;
+      while (el + 1 < st->shdr->ndsts && bit >= st->dsts[el + 1].base_bit)
+         el++;
+      dst = &(st->dsts[el]);
+   }
+
+   const uint8_t byte = (uint8_t)(nv | RT_PD_ST_STRONG);
+   const uint32_t off = dst->offset + (bit - dst->base_bit);
+
+   if (after == 0)
+      put_driver_proc(m, &st->driver_id, dst->sig, off, 1, &byte);
+   else {
+      rt_nexus_t *n = (dst->nexus != NULL)
+         ? dst->nexus : split_nexus(m, dst->sig, off, 1);
+      sched_driver(m, n, (uint64_t)after, (uint64_t)reject,
+                   &byte, &st->driver_id);
+   }
+}
+
+static void path_stage_port_cb(uint64_t now, rt_signal_t *signal,
+                               rt_watch_t *watch, void *user)
+{
+   rt_path_stage_t *st = user;
+   if (unlikely(!st->inited))
+      return;
+
+   rt_model_t *m = get_model();
+   const rt_path_shape_hdr_t *shdr = st->shdr;
+   const rt_path_vals_hdr_t *vhdr = st->vhdr;
+   const uint32_t width = shdr->width;
+
+   if (shdr->flags & RT_PD_SHAPE_HAS_STAMPS)
+      pd_update_stamps(st, now);
+
+   // Fast scalar path (width == 1, unpacked)
+   if (likely(width == 1 && !(st->port_sig->shared.flags & SIG_F_PACKED))) {
+      const uint8_t nv = st->port_sig->shared.data[st->port_offset] & 3u;
+      const uint8_t ov = st->prev[0];
+      if (nv == ov)
+         return;
+      st->prev[0] = nv;
+
+      uint8_t en_stack[64];
+      uint8_t *enabled = NULL;
+      if (shdr->flags & (RT_PD_SHAPE_HAS_COND | RT_PD_SHAPE_HAS_IFNONE)) {
+         enabled = (shdr->npaths <= 64) ? en_stack : xmalloc(shdr->npaths);
+         pd_eval_conditions(m, st, enabled);
+      }
+
+      int64_t age_stack[64], st_stack[16];
+      int64_t *src_ages = NULL, *stamp_ages = NULL;
+      if (shdr->kind != RT_PD_KIND_NET) {
+         src_ages = (shdr->nsrcs <= 64)
+            ? age_stack : xmalloc_array(shdr->nsrcs, sizeof(int64_t));
+         for (uint32_t i = 0; i < shdr->nsrcs; i++)
+            src_ages[i] = pd_src_last_event(&(st->srcs[i]), now);
+
+         stamp_ages = (shdr->nstamps <= 16)
+            ? st_stack : xmalloc_array(shdr->nstamps, sizeof(int64_t));
+         for (uint32_t i = 0; i < shdr->nstamps; i++)
+            stamp_ages[i] = (st->stamps[i] < 0)
+               ? INT64_MAX : (int64_t)now - st->stamps[i];
+      }
+
+      const int tr = pd_trans_lut[ov][nv];
+      int64_t after = 0, reject = 0;
+      pd_select_delay(st, &(st->bits[0]), enabled, src_ages, stamp_ages,
+                      tr, now, &after, &reject);
+      pd_drive_bit(m, st, 0, nv, after, reject);
+
+      if (enabled != NULL && enabled != en_stack) free(enabled);
+      if (src_ages != NULL && src_ages != age_stack) free(src_ages);
+      if (stamp_ages != NULL && stamp_ages != st_stack) free(stamp_ages);
+      return;
+   }
+
+   // General multi-bit (or packed) path with word-level change detection
+   const bool packed = !!(st->port_sig->shared.flags & SIG_F_PACKED);
+   const uint8_t *pdata = packed ? NULL : st->port_sig->shared.data + st->port_offset;
+
+   uint8_t chg_stack[64];
+   uint32_t chg_idx_stack[64];
+   uint32_t *chg_bits = (width <= 64)
+      ? chg_idx_stack : xmalloc_array(width, sizeof(uint32_t));
+   uint8_t *old_vals = (width <= 64)
+      ? chg_stack : xmalloc(width);
+   uint32_t nchg = 0;
+
+   if (!packed) {
+      uint32_t bit = 0;
+      for (; bit + 8 <= width; bit += 8) {
+         uint64_t cw, pw;
+         memcpy(&cw, pdata + bit, 8);
+         memcpy(&pw, st->prev + bit, 8);
+         cw &= UINT64_C(0x0303030303030303);
+         uint64_t diff = cw ^ pw;
+         if (diff == 0)
+            continue;
+         memcpy(st->prev + bit, &cw, 8);
+         while (diff != 0) {
+            const uint32_t lane = (uint32_t)(__builtin_ctzll(diff) >> 3);
+            const uint32_t b = bit + lane;
+            old_vals[nchg] = (uint8_t)((pw >> (lane * 8)) & 3u);
+            chg_bits[nchg++] = b;
+            diff &= ~(UINT64_C(0xff) << (lane * 8));
+         }
+      }
+      for (; bit < width; bit++) {
+         const uint8_t nv = pdata[bit] & 3u;
+         const uint8_t ov = st->prev[bit];
+         if (nv != ov) {
+            st->prev[bit] = nv;
+            old_vals[nchg] = ov;
+            chg_bits[nchg++] = bit;
+         }
+      }
+   }
+   else {
+      for (uint32_t bit = 0; bit < width; bit++) {
+         const uint8_t nv = packed_read_sv_bit(st->port_sig, st->port_offset + bit);
+         const uint8_t ov = st->prev[bit];
+         if (nv != ov) {
+            st->prev[bit] = nv;
+            old_vals[nchg] = ov;
+            chg_bits[nchg++] = bit;
+         }
+      }
+   }
+
+   if (nchg == 0) {
+      if (chg_bits != chg_idx_stack) free(chg_bits);
+      if (old_vals != chg_stack) free(old_vals);
+      return;
+   }
+
+   uint8_t en_stack[64];
+   uint8_t *enabled = NULL;
+   if (shdr->flags & (RT_PD_SHAPE_HAS_COND | RT_PD_SHAPE_HAS_IFNONE)) {
+      enabled = (shdr->npaths <= 64) ? en_stack : xmalloc(shdr->npaths);
+      pd_eval_conditions(m, st, enabled);
+   }
+
+   // Hoist source last_event and stamp ages outside the per-bit loop
+   int64_t age_stack[64], st_stack[16];
+   int64_t *src_ages = NULL, *stamp_ages = NULL;
+   if (shdr->kind != RT_PD_KIND_NET) {
+      src_ages = (shdr->nsrcs <= 64)
+         ? age_stack : xmalloc_array(shdr->nsrcs, sizeof(int64_t));
+      for (uint32_t i = 0; i < shdr->nsrcs; i++)
+         src_ages[i] = pd_src_last_event(&(st->srcs[i]), now);
+
+      stamp_ages = (shdr->nstamps <= 16)
+         ? st_stack : xmalloc_array(shdr->nstamps, sizeof(int64_t));
+      for (uint32_t i = 0; i < shdr->nstamps; i++)
+         stamp_ages[i] = (st->stamps[i] < 0)
+            ? INT64_MAX : (int64_t)now - st->stamps[i];
+   }
+
+   const bool all_full = !!(shdr->flags & RT_PD_SHAPE_ALL_FULL);
+   const bool hoist_delay = all_full
+      && !!(vhdr->flags & RT_PD_VALS_UNIFORM_TRANS)
+      && !(vhdr->flags & RT_PD_VALS_PER_INST);
+
+   if (hoist_delay) {
+      int64_t after = 0, reject = 0;
+      pd_select_delay(st, &(st->bits[0]), enabled, src_ages, stamp_ages,
+                      0, now, &after, &reject);
+      for (uint32_t k = 0; k < nchg; k++) {
+         const uint32_t b = chg_bits[k];
+         pd_drive_bit(m, st, b, st->prev[b], after, reject);
+      }
+   }
+   else {
+      for (uint32_t k = 0; k < nchg; k++) {
+         const uint32_t b = chg_bits[k];
+         const uint8_t nv = st->prev[b];
+         const uint8_t ov = old_vals[k];
+         const int tr = pd_trans_lut[ov][nv];
+         const rt_path_bit_desc_t *bd = all_full ? &(st->bits[0]) : &(st->bits[b]);
+         int64_t after = 0, reject = 0;
+         pd_select_delay(st, bd, enabled, src_ages, stamp_ages,
+                         tr, now, &after, &reject);
+         pd_drive_bit(m, st, b, nv, after, reject);
+      }
+   }
+
+   if (chg_bits != chg_idx_stack) free(chg_bits);
+   if (old_vals != chg_stack) free(old_vals);
+   if (enabled != NULL && enabled != en_stack) free(enabled);
+   if (src_ages != NULL && src_ages != age_stack) free(src_ages);
+   if (stamp_ages != NULL && stamp_ages != st_stack) free(stamp_ages);
+}
+
+static void path_stage_reset_all(rt_model_t *m, bool late)
+{
+   uint8_t buf_stack[64];
+   for (unsigned i = 0; i < m->path_stages.count; i++) {
+      rt_path_stage_t *st = m->path_stages.items[i];
+      const bool is_late = !!(st->shdr->flags & RT_PD_SHAPE_LATE_INIT);
+      if (is_late != late)
+         continue;
+      const uint32_t width = st->shdr->width;
+      uint8_t *buf = (width <= 64) ? buf_stack : xmalloc(width);
+
+      const bool packed = !!(st->port_sig->shared.flags & SIG_F_PACKED);
+      for (uint32_t b = 0; b < width; b++) {
+         const uint8_t v = packed
+            ? packed_read_sv_bit(st->port_sig, st->port_offset + b)
+            : (st->port_sig->shared.data[st->port_offset + b] & 3u);
+         st->prev[b] = v;
+         buf[b] = (uint8_t)(v | RT_PD_ST_STRONG);
+      }
+
+      for (uint32_t d = 0; d < st->shdr->ndsts; d++) {
+         const rt_path_dst_t *dst = &(st->dsts[d]);
+         put_driver_proc(m, &st->driver_id, dst->sig, dst->offset,
+                         dst->count, buf + dst->base_bit);
+      }
+
+      if (buf != buf_stack)
+         free(buf);
+      st->inited = true;
+   }
+}
+
+static void path_stage_free_all(rt_model_t *m)
+{
+   for (unsigned i = 0; i < m->path_stages.count; i++) {
+      rt_path_stage_t *st = m->path_stages.items[i];
+      free(st->srcs);
+      free(st->dsts);
+      free(st->stamps);
+      free(st->prev);
+      free(st->cond_cl);
+      free(st);
+   }
+   ACLEAR(m->path_stages);
+   for (unsigned i = 0; i < m->path_blobs.count; i++)
+      free(m->path_blobs.items[i]);
+   ACLEAR(m->path_blobs);
+   if (m->path_blob_map != NULL) {
+      hash_free(m->path_blob_map);
+      m->path_blob_map = NULL;
+   }
+}
+
+typedef struct {
+   size_t  size;
+   uint8_t data[];
+} rt_path_blob_t;
+
+static const void *path_blob_intern(rt_model_t *m, const void *src, size_t size)
+{
+   // Content-addressed interning so unannotated instances of the same body
+   // share one immutable shape and one default value slice (R1), independent
+   // of one-shot block-init JIT/MIR release.
+   uint64_t h = UINT64_C(14695981039346656037);
+   const uint8_t *p = src;
+   for (size_t i = 0; i < size; i++) {
+      h ^= p[i];
+      h *= UINT64_C(1099511628211);
+   }
+   h ^= (uint64_t)size;
+   if (h == 0) h = 1;
+
+   if (m->path_blob_map == NULL)
+      m->path_blob_map = hash_new(64);
+
+   rt_path_blob_t *existing = hash_get(m->path_blob_map, (const void *)(uintptr_t)h);
+   if (existing != NULL && existing->size == size
+       && memcmp(existing->data, src, size) == 0)
+      return existing->data;
+
+   rt_path_blob_t *blob = xmalloc(sizeof(rt_path_blob_t) + size);
+   blob->size = size;
+   memcpy(blob->data, src, size);
+   APUSH(m->path_blobs, blob);
+   if (existing == NULL)
+      hash_put(m->path_blob_map, (const void *)(uintptr_t)h, blob);
+   return blob->data;
+}
+
+void *x_path_stage_new(const void *shape, size_t shape_size,
+                       const void *vals, size_t vals_size,
+                       sig_shared_t *port_sig, uint32_t port_offset)
+{
+   rt_model_t *m = get_model();
+   shape = path_blob_intern(m, shape, shape_size);
+   vals  = path_blob_intern(m, vals, vals_size);
+
+   const rt_path_shape_hdr_t *shdr = shape;
+   const uint32_t nbits_desc =
+      (shdr->flags & RT_PD_SHAPE_ALL_FULL) ? 1 : shdr->width;
+
+   const rt_path_shape_path_t *paths = (const rt_path_shape_path_t *)(shdr + 1);
+   const rt_path_stamp_desc_t *sdesc =
+      (const rt_path_stamp_desc_t *)(paths + shdr->npaths);
+   const rt_path_bit_desc_t *bits =
+      (const rt_path_bit_desc_t *)(sdesc + shdr->nstamps);
+   const rt_path_inst_t *insts =
+      (const rt_path_inst_t *)(bits + nbits_desc);
+   const uint16_t *peers = (const uint16_t *)(insts + shdr->ninsts);
+
+   const rt_path_vals_hdr_t *vhdr = vals;
+   const rt_path_val_entry_t *ventries = (const rt_path_val_entry_t *)(vhdr + 1);
+   const int64_t *vpool = (const int64_t *)(ventries + vhdr->nentries);
+
+   rt_path_stage_t *st = xcalloc(sizeof(rt_path_stage_t));
+   st->shdr        = shdr;
+   st->paths       = paths;
+   st->stamps_desc = sdesc;
+   st->bits        = bits;
+   st->insts       = insts;
+   st->peers       = peers;
+   st->vhdr        = vhdr;
+   st->ventries    = ventries;
+   st->vpool       = vpool;
+   st->port_sig    = container_of(port_sig, rt_signal_t, shared);
+   st->port_offset = port_offset;
+   st->srcs        = shdr->nsrcs > 0
+      ? xcalloc_array(shdr->nsrcs, sizeof(rt_path_src_t)) : NULL;
+   st->dsts        = shdr->ndsts > 0
+      ? xcalloc_array(shdr->ndsts, sizeof(rt_path_dst_t)) : NULL;
+   st->prev        = xcalloc(shdr->width);
+
+   if (shdr->nstamps > 0) {
+      st->stamps = xmalloc_array(shdr->nstamps, sizeof(int64_t));
+      for (uint32_t i = 0; i < shdr->nstamps; i++)
+         st->stamps[i] = -1;
+   }
+
+   model_thread_t *thread = model_thread(m);
+   st->driver_id.scope = thread->active_scope;
+   st->driver_id.where = st->port_sig->where;
+   st->driver_id.name  = tree_ident(st->port_sig->where);
+
+   return st;
+}
+
+void x_path_stage_add_src(void *stage, uint32_t idx, sig_shared_t *sig,
+                          uint32_t offset, uint32_t count)
+{
+   rt_path_stage_t *st = stage;
+   assert(idx < st->shdr->nsrcs);
+
+   rt_model_t *m = get_model();
+   rt_signal_t *s = container_of(sig, rt_signal_t, shared);
+   if (unlikely((sig->flags & (SIG_F_ISLAND | SIG_F_OBSERVED)) == SIG_F_ISLAND))
+      rt_island_on_observer_attached(m, s);
+   sig->flags &= ~SIG_F_FAST_DIRECT;
+
+   const bool packed = !!(sig->flags & SIG_F_PACKED);
+   const uint32_t eff_cnt = packed ? (count > 0 ? 1u : 0u) : count;
+   rt_nexus_t *n = packed ? &(s->nexus) : split_nexus(m, s, offset, eff_cnt);
+
+   st->srcs[idx] = (rt_path_src_t){
+      .sig    = s,
+      .nexus  = n,
+      .offset = offset,
+      .count  = eff_cnt,
+   };
+}
+
+void x_path_stage_add_dst(void *stage, uint32_t idx, sig_shared_t *sig,
+                          uint32_t offset, uint32_t count)
+{
+   rt_path_stage_t *st = stage;
+   assert(idx < st->shdr->ndsts);
+
+   rt_model_t *m = get_model();
+   rt_signal_t *s = container_of(sig, rt_signal_t, shared);
+   assert(!(sig->flags & SIG_F_PACKED));
+
+   uint32_t base_bit = 0;
+   if (idx > 0)
+      base_bit = st->dsts[idx - 1].base_bit + st->dsts[idx - 1].count;
+
+   rt_nexus_t *first_n = split_nexus(m, s, offset, count);
+   int32_t rem = (int32_t)count;
+   for (rt_nexus_t *n = first_n; rem > 0; n = n->chain) {
+      rt_source_t *src = find_driver(n, &st->driver_id);
+      if (src == NULL) {
+         src = add_source(m, n, SOURCE_DRIVER);
+         src->u.driver.waveforms.value = alloc_value(m, n);
+         src->u.driver.proc = &st->driver_id;
+      }
+      rem -= n->width;
+      assert(rem >= 0);
+   }
+
+   st->dsts[idx] = (rt_path_dst_t){
+      .sig      = s,
+      .nexus    = (count == 1) ? first_n : NULL,
+      .offset   = offset,
+      .count    = count,
+      .base_bit = base_bit,
+   };
+}
+
+void x_path_stage_set_cond(void *stage, void *closure)
+{
+   rt_path_stage_t *st = stage;
+   const ffi_closure_t *cl = closure;
+   const size_t sz = sizeof(ffi_closure_t)
+      + (cl->nargs > 0 ? (cl->nargs - 1) * sizeof(jit_scalar_t) : 0);
+   st->cond_cl = xmalloc(sz);
+   memcpy(st->cond_cl, cl, sz);
+}
+
+void x_path_stage_finish(void *stage)
+{
+   rt_path_stage_t *st = stage;
+   rt_model_t *m = get_model();
+
+   rt_watch_t *pw = watch_new(m, path_stage_port_cb, st, WATCH_EVENT, 1);
+   pw->wakeable.reschedule = 1;
+   const bool port_packed = !!(st->port_sig->shared.flags & SIG_F_PACKED);
+   model_set_event_cb(m, st->port_sig, port_packed ? 0 : st->port_offset,
+                      port_packed ? 1u : st->shdr->width, pw);
+
+   for (uint32_t i = 0; i < st->shdr->nstamps; i++) {
+      const uint32_t sidx = st->stamps_desc[i].src_idx;
+      bool seen = false;
+      for (uint32_t j = 0; j < i; j++) {
+         if (st->stamps_desc[j].src_idx == sidx) {
+            seen = true;
+            break;
+         }
+      }
+      if (seen)
+         continue;
+      const rt_path_src_t *src = &(st->srcs[sidx]);
+      rt_watch_t *sw = watch_new(m, path_stage_stamp_cb, st, WATCH_EVENT, 1);
+      sw->wakeable.reschedule = 1;
+      const bool src_packed = !!(src->sig->shared.flags & SIG_F_PACKED);
+      model_set_event_cb(m, src->sig, src_packed ? 0 : src->offset,
+                         src->count, sw);
+   }
+
+   APUSH(m->path_stages, st);
 }
