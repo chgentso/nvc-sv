@@ -902,6 +902,25 @@ START_TEST(test_barrier)
 }
 END_TEST
 
+static void *noop_thread_fn(void *arg)
+{
+   return arg;
+}
+
+START_TEST(test_async_free)
+{
+   async_free(NULL);
+
+   void *buf = xmalloc(256);
+   memset(buf, 0x5a, 256);
+   async_free(buf);
+
+   int token = 7;
+   nvc_thread_t *t = thread_create(noop_thread_fn, &token, "noop");
+   ck_assert_ptr_eq(thread_join(t), &token);
+}
+END_TEST
+
 START_TEST(test_pool_basic)
 {
    mem_pool_t *mp = pool_new();
@@ -1085,6 +1104,7 @@ Suite *get_misc_tests(void)
    tcase_add_test(tc_thread, test_stop_world);
 #endif
    tcase_add_test(tc_thread, test_barrier);
+   tcase_add_test(tc_thread, test_async_free);
    suite_add_tcase(s, tc_thread);
 
    TCase *tc_pool = tcase_create("pool");

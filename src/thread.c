@@ -41,6 +41,11 @@
 #include <sanitizer/tsan_interface.h>
 #endif
 
+#if ASAN_ENABLED && __has_include(<sanitizer/lsan_interface.h>)
+#include <sanitizer/lsan_interface.h>
+#define HAVE_LSAN_INTERFACE 1
+#endif
+
 #if defined __MINGW32__
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -407,9 +412,6 @@ static void join_worker_threads(void)
 
    assert(atomic_load(&running_threads) == 1);
 
-   for (int i = 0; i < join_list.count; i++)
-      free(join_list.items[i]);
-
 #ifdef DEBUG
    for (int i = 0; i < PARKING_BAYS; i++)
       assert(parking_bays[i].parked == 0);
@@ -657,7 +659,6 @@ void *thread_join(nvc_thread_t *thread)
    PTHREAD_CHECK(pthread_join, thread->handle, &retval);
 #endif
 
-   async_free(thread->name);
    async_free(thread);
 
    return retval;
@@ -1273,7 +1274,15 @@ void async_free(void *ptr)
    if (ptr == NULL)
       return;
 
+   if (atomic_load(&running_threads) <= 1) {
+      free(ptr);
+      return;
+   }
+
    // TODO: free when all threads in quiescent state
+#ifdef HAVE_LSAN_INTERFACE
+   __lsan_ignore_object(ptr);
+#endif
 }
 
 #ifdef POSIX_SUSPEND
