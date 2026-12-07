@@ -54,6 +54,7 @@ typedef enum {
 
 rt_model_t *model_new(jit_t *jit, cover_data_t *cover);
 void model_set_preserve_mir(rt_model_t *m, bool preserve);
+void model_finish_reheat(rt_model_t *m);
 void model_free(rt_model_t *m);
 void model_reset(rt_model_t *m);
 bool model_was_reset(rt_model_t *m);

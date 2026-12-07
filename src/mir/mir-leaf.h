@@ -112,6 +112,7 @@ typedef struct _mir_leaf_table {
 bool mir_leaf_desc_enabled(void);
 
 mir_leaf_table_t *mir_get_leaf_table(mir_context_t *mc);
+void mir_release_leaf_table(mir_context_t *mc);
 const leaf_desc_t *mir_get_leaf_desc(mir_context_t *mc, ident_t qual);
 bool mir_has_leaf_desc(mir_context_t *mc, ident_t qual);
 

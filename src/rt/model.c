@@ -286,6 +286,7 @@ typedef struct _rt_model {
    bool               sv_poll_susp_dirty;
    bool               was_reset;
    bool               preserve_mir;
+   bool               leaf_stats_printed;
    bool               mt_sva_enabled;
    uint32_t           sva_mt_skip;
    unsigned           ndeferred;
@@ -989,6 +990,29 @@ void model_set_preserve_mir(rt_model_t *m, bool preserve)
    m->preserve_mir = preserve;
 }
 
+void model_finish_reheat(rt_model_t *m)
+{
+   if (m->preserve_mir)
+      return;
+
+   mir_context_t *mc = jit_get_mir(m->jit);
+   if (getenv("NVC_LEAF_DESC_STATS") != NULL && !m->leaf_stats_printed) {
+      const mir_leaf_table_t *lt = mir_get_leaf_table(mc);
+      note_at(NULL, "leaf_desc: descs=%u ports=%u links=%u parts=%u res=%u hits=%u",
+              lt ? lt->ndescs : 0u, lt ? lt->nports : 0u,
+              lt ? lt->nlinks : 0u, lt ? lt->nparts : 0u,
+              lt ? lt->nres_fns : 0u, m->leaf_scope_hits);
+      m->leaf_stats_printed = true;
+   }
+
+   free(m->leaf_res_cache);
+   m->leaf_res_cache = NULL;
+   m->leaf_res_cap = 0;
+
+   mir_release_leaf_table(mc);
+   jit_release_instance_inits(m->jit, true);
+}
+
 rt_model_t *get_model(void)
 {
    assert(__model != NULL);
@@ -1313,7 +1337,7 @@ void model_free(rt_model_t *m)
          free(value);
       hash_free(m->taps);
    }
-   if (getenv("NVC_LEAF_DESC_STATS") != NULL) {
+   if (getenv("NVC_LEAF_DESC_STATS") != NULL && !m->leaf_stats_printed) {
       const mir_leaf_table_t *lt = mir_get_leaf_table(jit_get_mir(m->jit));
       note_at(NULL, "leaf_desc: descs=%u ports=%u links=%u parts=%u res=%u hits=%u",
               lt ? lt->ndescs : 0u, lt ? lt->nports : 0u,

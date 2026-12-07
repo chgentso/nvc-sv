@@ -77,6 +77,8 @@ void mir_dump(mir_unit_t *mu);
 void mir_annotate(mir_unit_t *mu, const mir_annotate_t *cb, void *ctx);
 void mir_unit_free(mir_unit_t *mu);
 void mir_free_function(mir_context_t *mc, ident_t name);
+bool mir_is_instance(mir_context_t *mc, ident_t name);
+void mir_free_instance(mir_context_t *mc, ident_t name);
 void mir_unit_discard(mir_unit_t *mu);
 mir_unit_kind_t mir_get_kind(mir_unit_t *mu);
 object_t *mir_get_object(mir_unit_t *mu);

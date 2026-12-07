@@ -81,6 +81,7 @@ jit_handle_t jit_compile(jit_t *j, ident_t name);
 jit_handle_t jit_lazy_compile(jit_t *j, ident_t name);
 void jit_mark_run_once(jit_t *j, jit_handle_t handle);
 void jit_release_run_once(jit_t *j, jit_handle_t handle, bool free_mir);
+void jit_release_instance_inits(jit_t *j, bool free_mir);
 bool jit_prepare_call(jit_t *j, jit_handle_t handle, unsigned count);
 void jit_init_thread(void);
 jit_handle_t jit_assemble(jit_t *j, ident_t name, const char *text);

@@ -419,6 +419,39 @@ void mir_free_function(mir_context_t *mc, ident_t name)
       mir_unit_free(mu);
 }
 
+bool mir_is_instance(mir_context_t *mc, ident_t name)
+{
+   void *ptr = chash_get(mc->map, name);
+   if (ptr == NULL)
+      return false;
+
+   switch (pointer_tag(ptr)) {
+   case UNIT_GENERATED:
+      {
+         mir_unit_t *mu = untag_pointer(ptr, mir_unit_t);
+         return mu->kind == MIR_UNIT_INSTANCE;
+      }
+   case UNIT_FREED:
+      {
+         mir_shape_t *sh = untag_pointer(ptr, mir_shape_t);
+         return sh->kind == MIR_UNIT_INSTANCE;
+      }
+   default:
+      return false;
+   }
+}
+
+void mir_free_instance(mir_context_t *mc, ident_t name)
+{
+   void *ptr = chash_get(mc->map, name);
+   if (ptr == NULL || pointer_tag(ptr) != UNIT_GENERATED)
+      return;
+
+   mir_unit_t *mu = untag_pointer(ptr, mir_unit_t);
+   if (mu->kind == MIR_UNIT_INSTANCE)
+      mir_unit_free(mu);
+}
+
 ident_t mir_get_unit_name(mir_unit_t *mu)
 {
    return mu->name;

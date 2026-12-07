@@ -72,6 +72,14 @@ mir_leaf_table_t *mir_get_leaf_table(mir_context_t *mc)
    return mc != NULL ? mc->leaf_table : NULL;
 }
 
+void mir_release_leaf_table(mir_context_t *mc)
+{
+   if (mc != NULL && mc->leaf_table != NULL) {
+      mir_leaf_table_free(mc->leaf_table);
+      mc->leaf_table = NULL;
+   }
+}
+
 void mir_leaf_table_rebuild_index(mir_leaf_table_t *lt)
 {
    free(lt->htab);

@@ -379,6 +379,7 @@ typedef struct _jit_func {
    unsigned        spec_owned : 1;
    unsigned        mir_has_loci : 1;
    unsigned        mir_cache_missed : 1;
+   unsigned        ir_released : 1;
    uint8_t         mir_hash_state;   // 0 = uncomputed, 1 = eligible, 2 = ineligible
    uint8_t         mir_digest[32];
    mir_locus_map_t *loci_map;

@@ -415,10 +415,70 @@ void jit_release_run_once(jit_t *j, jit_handle_t handle, bool free_mir)
    f->loci_map = NULL;
    f->nloci = 0;
 
+   f->ir_released = 1;
+
    if (free_mir && j->mir != NULL) {
       jit_mutex_lock(&j->mir_lock);
       mir_free_function(j->mir, f->name);
       jit_mutex_unlock(&j->mir_lock);
+   }
+}
+
+void jit_release_instance_inits(jit_t *j, bool free_mir)
+{
+   if (j == NULL || j->mir == NULL)
+      return;
+
+   func_array_t *list = load_acquire(&(j->funcs));
+   const unsigned count = j->next_handle;
+
+   for (unsigned i = 0; i < count; i++) {
+      jit_func_t *f = load_acquire(&(list->items[i]));
+      if (f == NULL || load_acquire(&f->state) != JIT_FUNC_READY
+          || f->irbuf == NULL)
+         continue;
+
+      jit_mutex_lock(&j->mir_lock);
+      const bool is_inst = mir_is_instance(j->mir, f->name);
+      jit_mutex_unlock(&j->mir_lock);
+
+      if (!is_inst)
+         continue;
+
+      // Never race with an in-flight background tier-up compile
+      const bool can_release =
+         j->tiers == NULL
+         || atomic_xchg(&f->next_tier, NULL) != NULL
+         || load_acquire(&f->entry) != jit_interp;
+
+      if (!can_release)
+         continue;
+
+      f->hotness = 0;
+      f->hint_pending = 0;
+      f->mir_hash_state = 2;
+      f->ir_released = 1;
+
+      // Keep f->linktab, f->nvars, f->framesz, and f->cpool intact:
+      // VPI/waves/ename/child irgen read linktab, and frame variables or
+      // descriptors may point into cpool.
+      free(f->irbuf);
+      f->irbuf = NULL;
+      f->nirs = 0;
+
+      free(f->relocs);
+      f->relocs = NULL;
+      f->nrelocs = 0;
+
+      free(f->loci_map);
+      f->loci_map = NULL;
+      f->nloci = 0;
+
+      if (free_mir) {
+         jit_mutex_lock(&j->mir_lock);
+         mir_free_instance(j->mir, f->name);
+         jit_mutex_unlock(&j->mir_lock);
+      }
    }
 }
 
@@ -603,6 +663,9 @@ void jit_fill_irbuf(jit_func_t *f)
       case JIT_FUNC_READY:
          if (f->irbuf != NULL)
             return;
+         if (f->ir_released)
+            fatal_trace("cannot re-enter released one-shot function %s",
+                        istr(f->name));
          // Fall-through
       case JIT_FUNC_PLACEHOLDER:
          if (atomic_cas(&(f->state), state, JIT_FUNC_COMPILING))
@@ -680,7 +743,8 @@ jit_handle_t jit_compile(jit_t *j, ident_t name)
       return handle;
 
    jit_func_t *f = jit_get_func(j, handle);
-   jit_fill_irbuf(f);
+   if (!f->ir_released)
+      jit_fill_irbuf(f);
 
    return handle;
 }
@@ -854,7 +918,8 @@ void **jit_get_privdata_ptr(jit_t *j, jit_func_t *f)
 void *jit_get_frame_var(jit_t *j, jit_handle_t handle, void *p, ident_t name)
 {
    jit_func_t *f = jit_get_func(j, handle);
-   jit_fill_irbuf(f);
+   if (!f->ir_released)
+      jit_fill_irbuf(f);
 
    for (int i = 0; i < f->nvars; i++) {
       if (f->linktab[i].name == name)

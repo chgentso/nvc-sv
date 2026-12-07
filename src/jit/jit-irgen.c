@@ -3569,7 +3569,8 @@ static void irgen_op_link_var(jit_irgen_t *g, mir_value_t n)
    ident_t var_name = mir_get_name(g->mu, mir_get_arg(g->mu, n, 2));
 
    jit_func_t *f = jit_get_func(g->func->jit, handle);
-   jit_fill_irbuf(f);
+   if (load_acquire(&(f->linktab)) == NULL)
+      jit_fill_irbuf(f);
 
    link_tab_t *tab = f->linktab;
    for (; tab < f->linktab + f->nvars; tab++) {

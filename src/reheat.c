@@ -1344,6 +1344,8 @@ void reheat(tree_t top, unit_registry_t *ur, mir_context_t *mc,
       for (int i = 0; i < ntops; i++)
          reheat_block(tree_stmt(top, i), &ctx);
 
+      model_finish_reheat(m);
+
       object_arena_t *note_arena = detach_global_arena();
       if (note_arena != NULL)
          mir_context_on_free(mc, reheat_retained_arena_free, note_arena);
@@ -1365,6 +1367,8 @@ void reheat(tree_t top, unit_registry_t *ur, mir_context_t *mc,
 
    for (int i = 0; i < ntops; i++)
       reheat_block(tree_stmt(top, i), &ctx);
+
+   model_finish_reheat(m);
 
    vlog_island_lower_lazy_gen(false);
 
