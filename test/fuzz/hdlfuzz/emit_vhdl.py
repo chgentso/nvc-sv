@@ -6,10 +6,11 @@ depends on overload resolution from context.
 """
 
 from . import ir
-from .ir import (TLogic, TBits, TBool, TInt, TString, Ref, Const, Index, Slice,
-                 Concat, Unop, Binop, Shift, Resize, Conv, Call, ToStr, Assign,
-                 If, Case, For, Report, Assert, Null, CAssign, CCond, CSel, Comb,
-                 FF, Inst, Monitor)
+from .ir import (TLogic, TBits, TBool, TInt, TString, TRecord, Ref, Const,
+                 Index, Slice, FieldRef, Concat, Unop, Binop, Shift, Resize,
+                 Conv, Call, ToStr, Assign, If, Case, For, Report, Assert,
+                 Null, CAssign, CCond, CSel, Comb, FF, MultiWait, Inst,
+                 GenFor, Monitor)
 
 HEADER = ("library ieee;\n"
           "use ieee.std_logic_1164.all;\n"
@@ -41,6 +42,8 @@ def type_mark(t):
         return "string"
     if isinstance(t, TInt):
         return "integer"
+    if isinstance(t, TRecord):
+        return t.name
     raise NotImplementedError("VHDL type %s is not in tier V1" % t.KIND)
 
 
@@ -62,6 +65,9 @@ def const(t, v):
         return v
     if isinstance(t, TString):
         return '"%s"' % v
+    if isinstance(t, TRecord):
+        return "(" + ", ".join("%s => %s" % (f.name, const(f.t, v[f.name]))
+                               for f in t.fields) + ")"
     raise NotImplementedError("VHDL constant of %s" % t.KIND)
 
 
@@ -86,6 +92,8 @@ def expr(e):
         return "%s(%s)" % (expr(e.base), expr(e.idx))
     if isinstance(e, Slice):
         return "%s(%d downto %d)" % (expr(e.base), e.hi, e.lo)
+    if isinstance(e, FieldRef):
+        return "%s.%s" % (expr(e.base), e.field)
     if isinstance(e, Concat):
         body = " & ".join(expr(p) for p in e.parts)
         if isinstance(e.t, TString):
@@ -199,32 +207,88 @@ def item(w, ind, it, mod):
         stmts(w, ind + 1, it.body)
         w(ind, "end process;")
     elif isinstance(it, FF):
-        sens = [it.clock]
-        if it.reset is not None and it.reset.kind == "async":
-            sens.append(it.reset.signal)
-        w(ind, "%s: process (%s) is" % (it.label, ", ".join(sens)))
-        proc_vars(w, ind + 1, it.vars)
-        w(ind, "begin")
         clk = "%s(%s)" % (edge_fn(it.edge), it.clock)
         r = it.reset
-        if r is None:
-            w(ind + 1, "if %s then" % clk)
-            stmts(w, ind + 2, it.body)
-            w(ind + 1, "end if;")
-        elif r.kind == "async":
-            w(ind + 1, "if %s = '%s' then" % (r.signal, r.level))
-            stmts(w, ind + 2, r.body)
-            w(ind + 1, "elsif %s then" % clk)
-            stmts(w, ind + 2, it.body)
-            w(ind + 1, "end if;")
+        style = getattr(it, "style", "sens")
+        if style == "sens":
+            sens = [it.clock]
+            if r is not None and r.kind == "async":
+                sens.append(r.signal)
+            w(ind, "%s: process (%s) is" % (it.label, ", ".join(sens)))
+            proc_vars(w, ind + 1, it.vars)
+            w(ind, "begin")
+            if r is None:
+                w(ind + 1, "if %s then" % clk)
+                stmts(w, ind + 2, it.body)
+                w(ind + 1, "end if;")
+            elif r.kind == "async":
+                w(ind + 1, "if %s = '%s' then" % (r.signal, r.level))
+                stmts(w, ind + 2, r.body)
+                w(ind + 1, "elsif %s then" % clk)
+                stmts(w, ind + 2, it.body)
+                w(ind + 1, "end if;")
+            else:
+                w(ind + 1, "if %s then" % clk)
+                w(ind + 2, "if %s = '%s' then" % (r.signal, r.level))
+                stmts(w, ind + 3, r.body)
+                w(ind + 2, "else")
+                stmts(w, ind + 3, it.body)
+                w(ind + 2, "end if;")
+                w(ind + 1, "end if;")
+            w(ind, "end process;")
+        elif style in ("wait_first", "wait_last"):
+            w(ind, "%s: process is" % it.label)
+            proc_vars(w, ind + 1, it.vars)
+            w(ind, "begin")
+            if style == "wait_first":
+                w(ind + 1, "wait until %s;" % clk)
+            if r is None:
+                stmts(w, ind + 1, it.body)
+            else:
+                w(ind + 1, "if %s = '%s' then" % (r.signal, r.level))
+                stmts(w, ind + 2, r.body)
+                w(ind + 1, "else")
+                stmts(w, ind + 2, it.body)
+                w(ind + 1, "end if;")
+            if style == "wait_last":
+                w(ind + 1, "wait until %s;" % clk)
+            w(ind, "end process;")
+        elif style == "wait_on":
+            sens = [it.clock]
+            if r is not None and r.kind == "async":
+                sens.append(r.signal)
+            w(ind, "%s: process is" % it.label)
+            proc_vars(w, ind + 1, it.vars)
+            w(ind, "begin")
+            w(ind + 1, "wait on %s;" % ", ".join(sens))
+            if r is None:
+                w(ind + 1, "if %s then" % clk)
+                stmts(w, ind + 2, it.body)
+                w(ind + 1, "end if;")
+            elif r.kind == "async":
+                w(ind + 1, "if %s = '%s' then" % (r.signal, r.level))
+                stmts(w, ind + 2, r.body)
+                w(ind + 1, "elsif %s then" % clk)
+                stmts(w, ind + 2, it.body)
+                w(ind + 1, "end if;")
+            else:
+                w(ind + 1, "if %s then" % clk)
+                w(ind + 2, "if %s = '%s' then" % (r.signal, r.level))
+                stmts(w, ind + 3, r.body)
+                w(ind + 2, "else")
+                stmts(w, ind + 3, it.body)
+                w(ind + 2, "end if;")
+                w(ind + 1, "end if;")
+            w(ind, "end process;")
         else:
-            w(ind + 1, "if %s then" % clk)
-            w(ind + 2, "if %s = '%s' then" % (r.signal, r.level))
-            stmts(w, ind + 3, r.body)
-            w(ind + 2, "else")
-            stmts(w, ind + 3, it.body)
-            w(ind + 2, "end if;")
-            w(ind + 1, "end if;")
+            raise ValueError("unknown FF style %r" % style)
+    elif isinstance(it, MultiWait):
+        clk = "%s(%s)" % (edge_fn(it.edge), it.clock)
+        w(ind, "%s: process is" % it.label)
+        w(ind, "begin")
+        for st in it.steps:
+            w(ind + 1, "wait until %s;" % clk)
+            stmts(w, ind + 1, st)
         w(ind, "end process;")
     elif isinstance(it, Inst):
         w(ind, "%s: entity work.%s" % (it.label, it.module))
@@ -234,12 +298,25 @@ def item(w, ind, it, mod):
         for i, s in enumerate(maps):
             w(ind + 2, s + ("," if i + 1 < len(maps) else ""))
         w(ind + 1, ");")
+    elif isinstance(it, GenFor):
+        w(ind, "%s: for %s in %d to %d generate" % (it.label, it.var, it.lo, it.hi))
+        for sub in it.items:
+            item(w, ind + 1, sub, mod)
+        w(ind, "end generate;")
     elif isinstance(it, Monitor):
         t = _decl_type(mod, it.signal)
-        v = ToStr(TString(), Ref(t, it.signal), "bin")
         w(ind, "%s: process (%s) is" % (it.label, it.signal))
         w(ind, "begin")
-        w(ind + 1, "report \"FZ M %s.%s \" & %s;" % (mod.name, it.signal, expr(v)))
+        if isinstance(t, TRecord):
+            parts = []
+            for f in t.fields:
+                fr = FieldRef(f.t, Ref(t, it.signal), f.name)
+                parts.append(expr(ToStr(TString(), fr, "bin")))
+            val_s = ' & ":" & '.join(parts)
+            w(ind + 1, "report \"FZ M %s.%s \" & %s;" % (mod.name, it.signal, val_s))
+        else:
+            v = ToStr(TString(), Ref(t, it.signal), "bin")
+            w(ind + 1, "report \"FZ M %s.%s \" & %s;" % (mod.name, it.signal, expr(v)))
         w(ind, "end process;")
     else:
         raise NotImplementedError("VHDL item %s is not in tier V1"
@@ -274,6 +351,14 @@ def module(m):
     w(0, "end entity %s;" % m.name)
     w(0, "")
     w(0, "architecture rtl of %s is" % m.name)
+    seen_rec = set()
+    for s in m.signals:
+        if isinstance(s.t, TRecord) and s.t.name not in seen_rec:
+            seen_rec.add(s.t.name)
+            w(1, "type %s is record" % s.t.name)
+            for f in s.t.fields:
+                w(2, "%s : %s;" % (f.name, vtype(f.t)))
+            w(1, "end record;")
     for s in m.signals:
         init = "" if s.init is None else " := " + const(s.t, s.init)
         w(1, "signal %s : %s%s;" % (s.name, vtype(s.t), init))

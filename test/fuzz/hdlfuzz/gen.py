@@ -616,12 +616,15 @@ def features(case, sw=None):
     return sorted(f)
 
 
-TIERS = ("V1", "S1", "S1R", "S1W", "S1A", "S1N", "S1P", "S1Q", "S1T")
+TIERS = ("V1", "V2", "S1", "S1R", "S1W", "S1A", "S1N", "S1P", "S1Q", "S1T")
 
 
 def generate(seed, tier="V1", profile=None, sva=False):
     """Generate one case; the result passes ir.check() (svir.check() for
     the SystemVerilog tiers S1, S1R, S1W, S1A, S1T, S1N and S1P)."""
+    if tier == "V2":
+        from . import gen_v2
+        return gen_v2.generate(seed, profile)
     if tier == "S1":
         from . import gen_sv
         return gen_sv.generate(seed, profile, sva=sva)

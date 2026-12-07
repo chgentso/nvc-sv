@@ -119,6 +119,13 @@ class Slice:
     lo: int
 
 
+@node("fieldref")
+class FieldRef:
+    t: Any
+    base: Any               # Ref (to a TRecord)
+    field: str
+
+
 @node("concat")
 class Concat:
     t: Any
@@ -248,7 +255,8 @@ class Port:
 class Signal:
     name: str
     t: Any
-    init: Optional[str] = None
+    init: Optional[Any] = None
+    multi_driver: bool = False
 
 
 @node("var")
@@ -337,6 +345,15 @@ class FF:
     reset: Optional[Reset]
     vars: List[Var]
     body: List[Any]
+    style: str = "sens"     # sens, wait_first, wait_last, wait_on
+
+
+@node("multiwait")
+class MultiWait:
+    label: str
+    clock: str
+    edge: str               # rise fall
+    steps: List[List[Any]]  # 2+ statement lists separated by wait until edge
 
 
 @node("ram")
@@ -535,7 +552,7 @@ def expr_reads(e, out=None):
         expr_reads(e.base, out)
         if not isinstance(e.idx, int):
             expr_reads(e.idx, out)
-    elif isinstance(e, Slice):
+    elif isinstance(e, (Slice, FieldRef)):
         expr_reads(e.base, out)
     elif isinstance(e, Concat):
         for p in e.parts:
@@ -552,7 +569,7 @@ def expr_reads(e, out=None):
 
 
 def target_name(t):
-    while isinstance(t, (Index, Slice)):
+    while isinstance(t, (Index, Slice, FieldRef)):
         t = t.base
     if not isinstance(t, Ref):
         raise ValueError("bad assignment target")
@@ -634,6 +651,17 @@ def item_rw(it):
         _loop_vars(it.body, loops)
         drop = vs | loops
         return [x for x in r if x not in drop], [x for x in w if x not in drop]
+    if isinstance(it, MultiWait):
+        r, w = [it.clock], []
+        for st in it.steps:
+            sr, sw = stmts_rw(st)
+            for x in sr:
+                if x not in r:
+                    r.append(x)
+            for x in sw:
+                if x not in w:
+                    w.append(x)
+        return r, w
     if isinstance(it, Monitor):
         return [it.signal], []
     if isinstance(it, Ram):
@@ -706,6 +734,17 @@ class _Checker:
 
     def check_value(self, where, t, v):
         if v is None:
+            return
+        if isinstance(t, TRecord):
+            if not isinstance(v, dict):
+                self.err(where, "record constant must be a dict")
+                return
+            fmap = {f.name: f.t for f in t.fields}
+            if set(v) != set(fmap):
+                self.err(where, "record constant fields %r != %r" % (sorted(v), sorted(fmap)))
+                return
+            for fn, ft in fmap.items():
+                self.check_value(where, ft, v[fn])
             return
         if not isinstance(v, str):
             self.err(where, "constant value must be a string")
@@ -788,6 +827,19 @@ class _Checker:
                 self.err(where, "slice %d downto %d out of range" % (e.hi, e.lo))
                 return None
             return TBits(e.hi - e.lo + 1, bt.signed, bt.slv)
+        if isinstance(e, FieldRef):
+            if not isinstance(e.base, Ref):
+                self.err(where, "field base must be a name")
+                return None
+            bt = self.expr(where, e.base, env)
+            if not isinstance(bt, TRecord):
+                self.err(where, "field access on non-record")
+                return None
+            for f in bt.fields:
+                if f.name == e.field:
+                    return f.t
+            self.err(where, "unknown record field %r" % e.field)
+            return None
         if isinstance(e, Concat):
             if isinstance(e.t, TString):
                 for p in e.parts:
@@ -944,7 +996,7 @@ class _Checker:
             if tg.name not in env:
                 self.err(where, "unknown target %r" % tg.name)
                 return None
-        elif isinstance(tg, (Index, Slice)):
+        elif isinstance(tg, (Index, Slice, FieldRef)):
             if not isinstance(tg.base, Ref):
                 self.err(where, "target base must be a name")
                 return None
@@ -1034,11 +1086,81 @@ class _Checker:
         names.add(n)
 
     # module --------------------------------------------------------
+    @staticmethod
+    def _target_part(tg):
+        if isinstance(tg, Ref):
+            return tg.name, ("whole",)
+        if isinstance(tg, Index) and isinstance(tg.base, Ref):
+            if isinstance(tg.idx, int):
+                return tg.base.name, ("bit", tg.idx)
+            return tg.base.name, ("dyn",)
+        if isinstance(tg, Slice) and isinstance(tg.base, Ref):
+            return tg.base.name, ("slice", tg.lo, tg.hi)
+        if isinstance(tg, FieldRef) and isinstance(tg.base, Ref):
+            return tg.base.name, ("field", tg.field)
+        return target_name(tg), ("whole",)
+
+    @staticmethod
+    def _parts_overlap(p1, p2):
+        if p1[0] in ("whole", "dyn") or p2[0] in ("whole", "dyn"):
+            return True
+        if p1[0] == "bit" and p2[0] == "bit":
+            return p1[1] == p2[1]
+        if p1[0] == "bit" and p2[0] == "slice":
+            return p2[1] <= p1[1] <= p2[2]
+        if p1[0] == "slice" and p2[0] == "bit":
+            return p1[1] <= p2[1] <= p1[2]
+        if p1[0] == "slice" and p2[0] == "slice":
+            return not (p1[2] < p2[1] or p2[2] < p1[1])
+        if p1[0] == "field" and p2[0] == "field":
+            return p1[1] == p2[1]
+        return False
+
+    def _stmts_write_parts(self, stmts, out):
+        for s in stmts:
+            if isinstance(s, Assign) and not s.var:
+                out.append(self._target_part(s.target))
+            elif isinstance(s, If):
+                for a in s.arms:
+                    self._stmts_write_parts(a.body, out)
+                if s.els is not None:
+                    self._stmts_write_parts(s.els, out)
+            elif isinstance(s, Case):
+                for a in s.alts:
+                    self._stmts_write_parts(a.body, out)
+                if s.others is not None:
+                    self._stmts_write_parts(s.others, out)
+            elif isinstance(s, For):
+                self._stmts_write_parts(s.body, out)
+
+    def _item_write_parts(self, it, mods):
+        out = []
+        if isinstance(it, (CAssign, CCond, CSel)):
+            out.append(self._target_part(it.target))
+        elif isinstance(it, Comb):
+            self._stmts_write_parts(it.body, out)
+        elif isinstance(it, FF):
+            if it.reset is not None:
+                self._stmts_write_parts(it.reset.body, out)
+            self._stmts_write_parts(it.body, out)
+        elif isinstance(it, MultiWait):
+            for st in it.steps:
+                self._stmts_write_parts(st, out)
+        elif isinstance(it, Inst):
+            child = mods.get(it.module)
+            if child is not None:
+                dirs = {p.name: p.dir for p in child.ports}
+                for pm in it.ports:
+                    if pm.actual is not None and dirs.get(pm.formal) == "out":
+                        out.append(self._target_part(pm.actual))
+        return out
+
     def module(self, m, mods, allow_loops):
         where = "module %s" % m.name
         names = set()
         env = {}
         kinds = {}
+        sig_multi = {}
         self.funcs = {f.name: f for f in m.funcs}
         for p in m.ports:
             self.name(where, p.name, names)
@@ -1053,64 +1175,68 @@ class _Checker:
             self.check_value(where, s.t, s.init)
             env[s.name] = s.t
             kinds[s.name] = "sig"
+            if s.multi_driver:
+                sig_multi[s.name] = True
         for f in m.funcs:
             self.name(where, f.name, names)
 
         sig_writable = {n: False for n, k in kinds.items() if k != "in"}
-        drivers = {}
+        drivers = {}            # name -> [(lab, [part, ...])]
         comb_edges = []         # (reader set, written names) of comb items
         mon_count = {}
 
-        for it in walk_items(m.items):
+        def check_item(it, cur_env):
             lab = getattr(it, "label", None)
             if lab is not None:
                 self.name(where, lab, names)
             w2 = "%s %s" % (where, lab)
             if isinstance(it, CAssign):
-                tt = self.target(w2, it.target, env, sig_writable, False)
-                vt = self.expr(w2, it.value, env)
+                tt = self.target(w2, it.target, cur_env, sig_writable, False)
+                vt = self.expr(w2, it.value, cur_env)
                 if tt is not None and vt is not None and tt != vt:
                     self.err(w2, "assignment of %r to %r" % (vt, tt))
             elif isinstance(it, CCond):
-                tt = self.target(w2, it.target, env, sig_writable, False)
+                tt = self.target(w2, it.target, cur_env, sig_writable, False)
                 if not it.arms:
                     self.err(w2, "conditional assignment without arms")
                 for a in it.arms:
-                    self.bool_expr(w2, a.cond, env)
-                    vt = self.expr(w2, a.value, env)
+                    self.bool_expr(w2, a.cond, cur_env)
+                    vt = self.expr(w2, a.value, cur_env)
                     if tt is not None and vt is not None and tt != vt:
                         self.err(w2, "value of %r for %r" % (vt, tt))
-                vt = self.expr(w2, it.els, env)
+                vt = self.expr(w2, it.els, cur_env)
                 if tt is not None and vt is not None and tt != vt:
                     self.err(w2, "value of %r for %r" % (vt, tt))
             elif isinstance(it, CSel):
-                tt = self.target(w2, it.target, env, sig_writable, False)
+                tt = self.target(w2, it.target, cur_env, sig_writable, False)
                 if not isinstance(it.sel, Ref):
                     self.err(w2, "selector must be a name")
-                    continue
-                st = self.expr(w2, it.sel, env)
+                    return
+                st = self.expr(w2, it.sel, cur_env)
                 seen = set()
                 for a in it.alts:
                     if not a.choices:
                         self.err(w2, "alternative without choices")
                     if st is not None:
                         self.choices(w2, st, a.choices, seen)
-                    vt = self.expr(w2, a.value, env)
+                    vt = self.expr(w2, a.value, cur_env)
                     if tt is not None and vt is not None and tt != vt:
                         self.err(w2, "value of %r for %r" % (vt, tt))
-                vt = self.expr(w2, it.others, env)
+                vt = self.expr(w2, it.others, cur_env)
                 if tt is not None and vt is not None and tt != vt:
                     self.err(w2, "value of %r for %r" % (vt, tt))
             elif isinstance(it, (Comb, FF)):
-                env2 = dict(env)
+                env2 = dict(cur_env)
                 wr = dict(sig_writable)
                 self.vars(w2, it.vars, env2, wr, set(names))
                 if isinstance(it, FF):
                     for n in (it.clock,) + ((it.reset.signal,) if it.reset else ()):
-                        if not isinstance(env.get(n), TLogic):
+                        if not isinstance(cur_env.get(n), TLogic):
                             self.err(w2, "clock/reset %r is not a logic name" % n)
                     if it.edge not in ("rise", "fall"):
                         self.err(w2, "bad edge %r" % it.edge)
+                    if it.style not in ("sens", "wait_first", "wait_last", "wait_on"):
+                        self.err(w2, "bad ff style %r" % it.style)
                     if it.reset is not None:
                         if it.reset.level not in ("0", "1"):
                             self.err(w2, "bad reset level")
@@ -1120,32 +1246,66 @@ class _Checker:
                 self.stmts(w2, it.body, env2, wr)
                 if isinstance(it, Comb):
                     self.comb_rules(w2, it)
+            elif isinstance(it, MultiWait):
+                if not isinstance(cur_env.get(it.clock), TLogic):
+                    self.err(w2, "clock %r is not a logic name" % it.clock)
+                if it.edge not in ("rise", "fall"):
+                    self.err(w2, "bad edge %r" % it.edge)
+                if len(it.steps) < 2:
+                    self.err(w2, "multiwait needs at least 2 steps")
+                for st in it.steps:
+                    self.stmts(w2, st, cur_env, sig_writable)
             elif isinstance(it, Inst):
-                self.inst(w2, it, mods, env, sig_writable)
+                self.inst(w2, it, mods, cur_env, sig_writable)
             elif isinstance(it, Monitor):
-                if it.signal not in env:
+                if it.signal not in cur_env:
                     self.err(w2, "monitor of unknown name %r" % it.signal)
                 mon_count[it.signal] = mon_count.get(it.signal, 0) + 1
+            elif isinstance(it, GenFor):
+                if it.lo > it.hi:
+                    self.err(w2, "empty generate loop")
+                if it.var in cur_env:
+                    self.err(w2, "generate var %r hides a name" % it.var)
+                env_g = dict(cur_env)
+                env_g[it.var] = TInt(it.lo, it.hi)
+                for sub in it.items:
+                    check_item(sub, env_g)
+                return
             elif isinstance(it, Ram):
                 self.err(w2, "ram items are not generated yet (tier V2)")
-            elif isinstance(it, (GenFor, GenIf)):
-                self.err(w2, "generate items are not generated yet (tier V2)")
+            elif isinstance(it, GenIf):
+                self.err(w2, "genif items are not generated yet")
             else:
                 self.err(where, "not a module item: %r" % (it,))
 
             r, w = item_rw(it)
             if isinstance(it, Inst):
                 r, w = self.inst_rw(it, mods)
+            wparts = {}
+            for sn, pk in self._item_write_parts(it, mods):
+                wparts.setdefault(sn, []).append(pk)
             for n in w:
                 if kinds.get(n) == "in":
                     self.err(w2, "drives input port %r" % n)
-                drivers.setdefault(n, []).append(lab)
-            if not isinstance(it, (FF, Monitor)):
+                drivers.setdefault(n, []).append((lab, wparts.get(n, [("whole",)])))
+            if not isinstance(it, (FF, MultiWait, Monitor)):
                 comb_edges.append((r, w))
 
-        for n, labs in drivers.items():
-            if len(labs) > 1:
-                self.err(where, "%r has several drivers: %s" % (n, ", ".join(labs)))
+        for it in m.items:
+            check_item(it, env)
+
+        for n, entries in drivers.items():
+            if len(entries) > 1 and not sig_multi.get(n):
+                overlap = False
+                for i in range(len(entries)):
+                    for j in range(i + 1, len(entries)):
+                        for p1 in entries[i][1]:
+                            for p2 in entries[j][1]:
+                                if self._parts_overlap(p1, p2):
+                                    overlap = True
+                if overlap:
+                    self.err(where, "%r has several drivers: %s"
+                             % (n, ", ".join(lab for lab, _ in entries)))
         for p in m.ports:
             if p.dir == "out" and p.name not in drivers:
                 self.err(where, "output %r is not driven" % p.name)

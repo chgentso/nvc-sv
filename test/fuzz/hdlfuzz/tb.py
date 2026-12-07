@@ -9,7 +9,8 @@ PERIOD_NS = 20
 
 def gen_tb(rng, design, reset, observe, profile):
     top = next(m for m in design.modules if m.name == design.top)
-    cycles = rng.range(20, 80)
+    c_lo, c_hi = profile.get("cycles", (20, 80))
+    cycles = rng.range(c_lo, c_hi)
     tb_reset = None
     if reset is not None:
         tb_reset = TbReset(reset[0], reset[1], rng.range(1, 3))
