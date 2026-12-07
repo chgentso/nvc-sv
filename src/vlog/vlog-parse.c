@@ -288,6 +288,7 @@ static A(cov_toks_t) pending_binds = AINIT;
 static A(ident_t) pending_bind_scopes = AINIT;
 static ident_t bind_scope = NULL;   // Module a replayed bind directive is in
 static A(cov_toks_t) pending_units = AINIT;
+static A(bool)       pending_unit_owned = AINIT;   // Tokens not kept by a checker
 static vlog_node_t p_description(void);
 static hset_t        *block_names = NULL;
 static hset_t        *assertion_labels = NULL;
@@ -13867,6 +13868,22 @@ typedef struct {
 
 static rs_item_t *p_rs_item(void);
 
+static void rs_free_item(rs_item_t *it)
+{
+   if (it == NULL)
+      return;
+
+   free(it->args);
+   rs_free_item(it->a);
+   rs_free_item(it->b);
+   for (int i = 0; i < it->ncases; i++) {
+      free(it->cases[i].vals);
+      rs_free_item(it->cases[i].item);
+   }
+   free(it->cases);
+   free(it);
+}
+
 static vlog_node_t p_rs_code_block(void)
 {
    // { { data_declaration } { statement_or_null } }
@@ -14524,6 +14541,11 @@ static vlog_node_t p_randsequence_statement(void)
 
    for (int i = 0; i < seq.nprods; i++) {
       free(seq.prods[i].formals);
+      for (int j = 0; j < seq.prods[i].nrules; j++) {
+         for (int k = 0; k < seq.prods[i].rules[j].nitems; k++)
+            rs_free_item(seq.prods[i].rules[j].items[k]);
+         free(seq.prods[i].rules[j].items);
+      }
       free(seq.prods[i].rules);
    }
    free(seq.prods);
@@ -17756,6 +17778,27 @@ static bool at_covergroup(void)
       (arr)[(n)++] = (val);                                             \
    } while (0)
 
+// The tree of a covergroup is allocated from a pool released once the
+// covergroup has been expanded
+static mem_pool_t *cov_pool = NULL;
+static A(tokenq_t) cov_owned = AINIT;
+
+static void *cov_grow(void *old, int n, size_t size)
+{
+   if (cov_pool == NULL)
+      return xrealloc_array(old, n + 1, size);
+
+   void *new = pool_malloc_array(cov_pool, n + 1, size);
+   if (n > 0)
+      memcpy(new, old, n * size);
+   return new;
+}
+
+#define COV_APUSH(arr, n, val) do {                                     \
+      (arr) = cov_grow((arr), (n), sizeof(*(arr)));                     \
+      (arr)[(n)++] = (val);                                             \
+   } while (0)
+
 typedef struct {
    cov_group_t group;
    bool        failed;
@@ -17768,6 +17811,28 @@ typedef struct {
 } cov_parse_t;
 
 static token_t replay_lex(void);
+
+static void free_token_texts(const tokenq_t *toks, int n)
+{
+   // The tokens own any text which replay_lex copies for the parser
+
+   for (int i = 0; i < n; i++) {
+      switch (toks[i].token) {
+      case tUNSNUM:
+      case tNUMBER:
+      case tTIMELIT:
+      case tBITSTRING:
+         free(toks[i].lval.str);
+         break;
+      case tSTRING:
+         tb_free(toks[i].lval.text);
+         break;
+      default:
+         break;
+      }
+   }
+}
+
 static void p_class_item(vlog_node_t parent);
 static void p_package_item(vlog_node_t parent);
 extern int yylex(void);
@@ -17777,11 +17842,20 @@ static bool cov_at_id(const char *name)
    return peek() == tID && peek_ident_nth(1) == ident_new(name);
 }
 
-static tokenq_t cov_take(void)
+static tokenq_t cov_take_raw(void)
 {
    (void)peek();
    tokenq_t t = state.tokenq[state.tokenq_tail];
    drop_token(&state);
+   return t;
+}
+
+static tokenq_t cov_take(void)
+{
+   // The text of the token is released with the covergroup
+   tokenq_t t = cov_take_raw();
+   if (cov_pool != NULL)
+      APUSH(cov_owned, t);
    return t;
 }
 
@@ -17817,7 +17891,7 @@ static cov_toks_t cov_capture(const token_t *stops, bool rep_stop)
          depth--;
       }
 
-      COV_PUSH(t, n, cov_take());
+      COV_APUSH(t, n, cov_take());
    }
 
    return (cov_toks_t){ t, n };
@@ -17930,7 +18004,7 @@ static void p_cov_range_list(cov_parse_t *cp, cov_item_t **items, int *n)
       if (!cov_expect_nonempty(cp, it.lo))
          return;
 
-      COV_PUSH(*items, *n, it);
+      COV_APUSH(*items, *n, it);
    } while (optional(tCOMMA));
 }
 
@@ -17981,7 +18055,7 @@ static bool p_cov_trans_list(cov_parse_t *cp, cov_bin_t *b)
             if (!cov_expect_nonempty(cp, it.lo))
                return false;
 
-            COV_PUSH(st.items, st.nitems, it);
+            COV_APUSH(st.items, st.nitems, it);
          } while (optional(tCOMMA));
 
          if (peek() == tTIMESRPT || peek() == tGOTORPT
@@ -18000,12 +18074,12 @@ static bool p_cov_trans_list(cov_parse_t *cp, cov_bin_t *b)
                return false;
          }
 
-         COV_PUSH(q.steps, q.nsteps, st);
+         COV_APUSH(q.steps, q.nsteps, st);
       } while (optional(tASSOC));
 
       consume(tRPAREN);
 
-      COV_PUSH(b->seqs, b->nseqs, q);
+      COV_APUSH(b->seqs, b->nseqs, q);
    } while (optional(tCOMMA));
 
    return true;
@@ -18115,7 +18189,7 @@ static bool p_cov_bins(cov_parse_t *cp, cov_cp_t *c)
 
          cov_item_t all = { .range = true, .lo_dollar = true,
                             .hi_dollar = true };
-         COV_PUSH(b.items, b.nitems, all);
+         COV_APUSH(b.items, b.nitems, all);
 
          b.has_with = true;
          b.with_expr = cov_capture(stops, false);
@@ -18147,7 +18221,7 @@ static bool p_cov_bins(cov_parse_t *cp, cov_cp_t *c)
 
    consume(tSEMI);
 
-   COV_PUSH(c->bins, c->nbins, b);
+   COV_APUSH(c->bins, c->nbins, b);
    return true;
 }
 
@@ -18166,7 +18240,7 @@ static bool p_cov_option(cov_option_t **opts, int *n)
    o.value = cov_capture(stops, false);
    consume(tSEMI);
 
-   COV_PUSH(*opts, *n, o);
+   COV_APUSH(*opts, *n, o);
    return o.value.n > 0;
 }
 
@@ -18381,13 +18455,14 @@ static bool p_cov_coverpoint(cov_parse_t *cp, ident_t label)
       }
    }
 
-   COV_PUSH(cp->group.cps, cp->group.ncps, c);
+   COV_APUSH(cp->group.cps, cp->group.ncps, c);
    return true;
 }
 
 static cov_sel_t *cov_sel_new(cov_sel_kind_t kind)
 {
-   cov_sel_t *s = xcalloc(sizeof(cov_sel_t));
+   cov_sel_t *s = cov_pool ? pool_calloc(cov_pool, sizeof(cov_sel_t))
+      : xcalloc(sizeof(cov_sel_t));
    s->kind = kind;
    return s;
 }
@@ -18554,7 +18629,8 @@ static bool p_cov_cross(cov_parse_t *cp, ident_t label)
       const loc_t loc = state.tokenq[state.tokenq_tail].loc;
 
       // A variable or a hierarchical name of one
-      tokenq_t *t = xmalloc_array(2 * 16, sizeof(tokenq_t));
+      tokenq_t *t = cov_pool ? pool_malloc_array(cov_pool, 2 * 16, sizeof(tokenq_t))
+         : xmalloc_array(2 * 16, sizeof(tokenq_t));
       int ntoks = 0;
       ident_t name = p_identifier();
 
@@ -18605,12 +18681,12 @@ static bool p_cov_cross(cov_parse_t *cp, ident_t label)
          c.implicit = true;
          c.expr = (cov_toks_t){ t, ntoks };
          c.is_enum = cov_expr_is_enum(cp, c.expr, &c.enum_cast);
-         COV_PUSH(cp->group.cps, cp->group.ncps, c);
+         COV_APUSH(cp->group.cps, cp->group.ncps, c);
       }
-      else
+      else if (cov_pool == NULL)
          free(t);
 
-      COV_PUSH(x.cps, x.ncps, name);
+      COV_APUSH(x.cps, x.ncps, name);
    } while (optional(tCOMMA));
 
    if (peek() == tIFFKW)
@@ -18670,7 +18746,7 @@ static bool p_cov_cross(cov_parse_t *cp, ident_t label)
 
             consume(tSEMI);
 
-            COV_PUSH(x.bins, x.nbins, b);
+            COV_APUSH(x.bins, x.nbins, b);
          }
       }
       consume(tRBRACE);
@@ -18680,7 +18756,7 @@ static bool p_cov_cross(cov_parse_t *cp, ident_t label)
    else
       consume(tSEMI);
 
-   COV_PUSH(cp->group.crosses, cp->group.ncrosses, x);
+   COV_APUSH(cp->group.crosses, cp->group.ncrosses, x);
    return true;
 }
 
@@ -18721,7 +18797,7 @@ static void cov_arg_names(cov_parse_t *cp, cov_toks_t args, ident_t **names,
       }
 
       if (last >= 0) {
-         COV_PUSH(*names, *n, args.t[last].lval.ident);
+         COV_APUSH(*names, *n, args.t[last].lval.ident);
 
          if (decls != NULL) {
             // A local of the same type stands in for the argument
@@ -18736,14 +18812,14 @@ static void cov_arg_names(cov_parse_t *cp, cov_toks_t args, ident_t **names,
                start++;
 
             cov_toks_t decl = { args.t + start, end - start };
-            COV_PUSH(*decls, *ndecls, decl);
+            COV_APUSH(*decls, *ndecls, decl);
 
             if (refs != NULL) {
                // A reference is a variable which is not copied
                bool is_ref = false;
                for (int j = seg; j < start; j++)
                   is_ref |= args.t[j].token == tREF;
-               COV_PUSH(*refs, *nrefs, is_ref);
+               COV_APUSH(*refs, *nrefs, is_ref);
             }
          }
 
@@ -18751,17 +18827,17 @@ static void cov_arg_names(cov_parse_t *cp, cov_toks_t args, ident_t **names,
             vlog_node_t td = vlog_symtab_query(symtab, args.t[prev].lval.ident);
             if (td != NULL && vlog_kind(td) == V_TYPE_DECL
                 && cov_is_enum_type(vlog_get_type(td)))
-               COV_PUSH(cp->enum_args, cp->nenum_args,
+               COV_APUSH(cp->enum_args, cp->nenum_args,
                         args.t[last].lval.ident);
             else if (td != NULL) {
                vlog_node_t ct = vlog_kind(td) == V_TYPE_DECL
                   ? vlog_get_type(td) : td;
                if (vlog_kind(ct) == V_CLASS_DECL) {
-                  cp->class_types = xrealloc_array(cp->class_types,
-                                                   cp->nclass_args + 1,
-                                                   sizeof(vlog_node_t));
+                  cp->class_types = cov_grow(cp->class_types,
+                                             cp->nclass_args,
+                                             sizeof(vlog_node_t));
                   cp->class_types[cp->nclass_args] = ct;
-                  COV_PUSH(cp->class_args, cp->nclass_args,
+                  COV_APUSH(cp->class_args, cp->nclass_args,
                            args.t[last].lval.ident);
                }
             }
@@ -18987,6 +19063,7 @@ static void expand_user_nets(vlog_node_t mod)
    }
 
    scan_text_end();
+   free(copy);
 
    if (ntoks > 0) {
       tokenq_t eof = toks[ntoks - 1];
@@ -18996,6 +19073,9 @@ static void expand_user_nets(vlog_node_t mod)
    }
 
    cov_replay(mod, toks, ntoks);
+
+   free_token_texts(toks, ntoks);
+   free(toks);
 }
 
 static vlog_node_t bind_replay(cov_toks_t toks, bool bind)
@@ -19042,6 +19122,8 @@ static vlog_node_t bind_replay(cov_toks_t toks, bool bind)
    restore_parse_state(saved);
    replay_class = saved_class;
    replay_pos = saved_pos;
+
+   free(copy);   // The tokens belong to the caller
    return v;
 }
 
@@ -19070,8 +19152,8 @@ static void cov_expand(vlog_node_t parent, cov_group_t *g, const loc_t *loc)
    char *copy = xmalloc(len + 1);
    memcpy(copy, tb_get(text.text), len + 1);
 
-   tokenq_t *toks = NULL;
-   int ntoks = 0;
+   tokenq_t *toks = NULL, *fresh = NULL;
+   int ntoks = 0, nfresh = 0;
 
    scan_text_begin(copy, len);
 
@@ -19100,9 +19182,11 @@ static void cov_expand(vlog_node_t parent, cov_group_t *g, const loc_t *loc)
       yylloc = *loc;
       tokenq_t t = { tok, yylval, *loc };
       COV_PUSH(toks, ntoks, t);
+      COV_PUSH(fresh, nfresh, t);
    }
 
    scan_text_end();
+   free(copy);
 
    if (ntoks > 0) {
       tokenq_t eof = toks[ntoks - 1];
@@ -19113,6 +19197,11 @@ static void cov_expand(vlog_node_t parent, cov_group_t *g, const loc_t *loc)
 
    cov_replay(parent, toks, ntoks);
 
+   // The tokens of the covergroup itself are not owned by the copies
+   free_token_texts(fresh, nfresh);
+   free(fresh);
+   free(toks);
+   free(text.slots);
    tb_free(text.text);
 }
 
@@ -19126,7 +19215,11 @@ static void p_covergroup_declaration(vlog_node_t parent)
 
    consume(tID);
 
-   cov_parse_t *cp = xcalloc(sizeof(cov_parse_t));
+   mem_pool_t *saved_pool = cov_pool;
+   const int owned_mark = cov_owned.count;
+   cov_pool = pool_new();
+
+   cov_parse_t *cp = pool_calloc(cov_pool, sizeof(cov_parse_t));
    cov_group_t *g = &(cp->group);
 
    g->name = p_identifier();
@@ -19155,9 +19248,9 @@ static void p_covergroup_declaration(vlog_node_t parent)
          if (args.t[i].token == tREF) {
             tokenq_t tok = args.t[i];
             tok.token = tCONST;
-            COV_PUSH(conv, nconv, tok);
+            COV_APUSH(conv, nconv, tok);
          }
-         COV_PUSH(conv, nconv, args.t[i]);
+         COV_APUSH(conv, nconv, args.t[i]);
       }
       g->ctor_args = (cov_toks_t){ conv, nconv };
    }
@@ -19241,6 +19334,14 @@ static void p_covergroup_declaration(vlog_node_t parent)
       (void)p_identifier();
 
    cov_expand(parent, g, &loc);
+
+   free_token_texts(cov_owned.items + owned_mark, cov_owned.count - owned_mark);
+   ARESIZE(cov_owned, owned_mark);
+   if (owned_mark == 0)
+      ACLEAR(cov_owned);
+
+   pool_free(cov_pool);
+   cov_pool = saved_pool;
 }
 
 static vlog_flags_t p_class_item_qualifiers(void)
@@ -20100,6 +20201,7 @@ static void add_pfmt_methods(vlog_node_t class)
    }
 
    scan_text_end();
+   free(copy);
 
    if (ntoks > 0) {
       tokenq_t eof = toks[ntoks - 1];
@@ -20115,6 +20217,9 @@ static void add_pfmt_methods(vlog_node_t class)
    vlog_symtab_put(symtab, self_td);
 
    cov_replay(class, toks, ntoks);
+
+   free_token_texts(toks, ntoks);
+   free(toks);
 }
 
 static void p_class_body(vlog_node_t v, ident_t name, generic_class_t *g,
@@ -20385,7 +20490,9 @@ static void p_class_body(vlog_node_t v, ident_t name, generic_class_t *g,
                const token_t tok = peek();
                if (tok == tEOF)
                   break;
+               const tokenq_t dropped = state.tokenq[state.tokenq_tail];
                drop_token(&state);
+               free_token_texts(&dropped, 1);
                if (tok == tLPAREN || tok == tLSQUARE || tok == tLBRACE)
                   sub++;
                else if (tok == tRPAREN || tok == tRSQUARE || tok == tRBRACE)
@@ -20870,8 +20977,8 @@ static vlog_node_t p_checker_call(void)
    BEGIN("checker instantiation");
 
    checker_def_t *def = find_checker(peek_ident_nth(1));
-   const tokenq_t cname = cov_take();
-   const tokenq_t iname = cov_take();
+   const tokenq_t cname = cov_take_raw();
+   const tokenq_t iname = cov_take_raw();
    (void)cname;
 
    tokenq_t *actual[def->nformals + 1];
@@ -20881,7 +20988,7 @@ static vlog_node_t p_checker_call(void)
       nactual[i] = 0;
    }
 
-   (void)cov_take();   // (
+   (void)cov_take_raw();   // (
 
    int index = 0, depth = 1, named = -1;
    bool first = true;
@@ -20900,7 +21007,7 @@ static vlog_node_t p_checker_call(void)
       }
 
       if (depth == 1 && tok == tCOMMA) {
-         (void)cov_take();
+         (void)cov_take_raw();
          index++;
          named = -1;
          first = true;
@@ -20908,9 +21015,9 @@ static vlog_node_t p_checker_call(void)
       }
 
       if (first && depth == 1 && tok == tDOT && peek_nth(2) == tID) {
-         (void)cov_take();
-         ident_t n = cov_take().lval.ident;
-         (void)cov_take();   // (
+         (void)cov_take_raw();
+         ident_t n = cov_take_raw().lval.ident;
+         (void)cov_take_raw();   // (
          depth++;
          named = -1;
          for (int i = 0; i < def->nformals; i++) {
@@ -20923,7 +21030,7 @@ static vlog_node_t p_checker_call(void)
 
       first = false;
 
-      tokenq_t t = cov_take();
+      tokenq_t t = cov_take_raw();
       if (depth == 1 && named >= 0 && tok == tRPAREN)
          continue;
 
@@ -21012,6 +21119,12 @@ static vlog_node_t p_checker_call(void)
    replay_pos = saved_pos;
 
    free(out);
+
+   for (int i = 0; i < def->nformals; i++) {
+      free_token_texts(actual[i], nactual[i]);
+      free(actual[i]);
+   }
+
    return v;
 }
 
@@ -22704,6 +22817,7 @@ static void flush_deferred_bodies(bool end_of_unit)
              && vlog_symtab_current(symtab) != NULL)
          scope_leave();
 
+      free_token_texts(d.body.tokens, d.body.ntokens);
       free(d.body.tokens);
    }
 
@@ -28415,6 +28529,7 @@ static void p_module_or_generate_item_1(vlog_node_t mod)
 
       register_checker(t, n);
       APUSH(pending_units, ((cov_toks_t){ t, n }));
+      APUSH(pending_unit_owned, false);
       return;
    }
 
@@ -28444,6 +28559,7 @@ static void p_module_or_generate_item_1(vlog_node_t mod)
       }
 
       APUSH(pending_units, ((cov_toks_t){ t, n }));
+      APUSH(pending_unit_owned, true);
       return;
    }
 
@@ -32780,7 +32896,17 @@ static vlog_node_t end_of_file(void)
    ACLEAR(forward_types);
 
    // Anything still waiting to be replayed belongs to this file
+   for (int i = 0; i < pending_units.count; i++) {
+      if (pending_unit_owned.items[i])
+         free_token_texts(pending_units.items[i].t, pending_units.items[i].n);
+      free((tokenq_t *)pending_units.items[i].t);
+   }
+   for (int i = 0; i < pending_binds.count; i++) {
+      free_token_texts(pending_binds.items[i].t, pending_binds.items[i].n);
+      free((tokenq_t *)pending_binds.items[i].t);
+   }
    ACLEAR(pending_units);
+   ACLEAR(pending_unit_owned);
    ACLEAR(pending_binds);
    ACLEAR(pending_bind_scopes);
 
@@ -32880,9 +33006,16 @@ vlog_node_t vlog_parse(void)
       for (int i = 1; i < pending_units.count; i++)
          pending_units.items[i - 1] = pending_units.items[i];
       pending_units.count--;
+      const bool owned = pending_unit_owned.items[0];
+      for (int i = 1; i < pending_unit_owned.count; i++)
+         pending_unit_owned.items[i - 1] = pending_unit_owned.items[i];
+      pending_unit_owned.count--;
 
       make_new_arena();
       vlog_node_t u = bind_replay(toks, false);
+      if (owned)
+         free_token_texts(toks.t, toks.n);   // Not those a checker keeps
+      free((tokenq_t *)toks.t);
       if (u != NULL)
          return u;
    }
@@ -32900,6 +33033,8 @@ vlog_node_t vlog_parse(void)
 
       make_new_arena();
       vlog_node_t b = bind_replay(toks, true);
+      free_token_texts(toks.t, toks.n);
+      free((tokenq_t *)toks.t);
       bind_scope = NULL;
       if (b != NULL)
          return b;
