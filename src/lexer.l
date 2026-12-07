@@ -159,9 +159,9 @@ BAD_ID          ({LOWER}|{UPPER}|_)({LOWER}|{UPPER}|[0-9_])*
 EXID            \\([^\\\n]|\\\\)*\\
 VLOG_ID         [a-zA-Z_]([a-zA-Z0-9_$])*
 VLOG_ESCAPED    \\[\x21-\x7e]+
-/* TODO: Add "escaped_character" handling to SDF ID */
+/* An escaped character is a backslash and any character except space */
 /* TODO: According to spec, identifier could even start with number*/
-SDF_ID          ([a-zA-Z$_])([a-zA-Z$_0-9])*
+SDF_ID          ([a-zA-Z$_]|\\[^ \t\r\n])([a-zA-Z$_0-9]|\\[^ \t\r\n])*
 SYSTASK         \$[a-zA-Z_$]([a-zA-Z0-9_$])*
 BITSTR          [0-9]*[usUS]?(?i:[boxd])"\""
 PBITSTR         [0-9]*[usUS]?(?i:[boxd])"%"
@@ -1208,7 +1208,18 @@ PROTECT           ?i:protect
 <SDF>{SCOND}            { TOKEN(tSCOND); }
 <SDF>{CCOND}            { TOKEN(tCCOND); }
 
-<SDF,SDF_EXPR>{SDF_ID}  { yylval.str = xstrdup(yytext); TOKEN(tID); }
+<SDF,SDF_EXPR>{SDF_ID}  {
+                           // Remove the escapes
+                           char *s = xstrdup(yytext), *d = s;
+                           for (const char *p = yytext; *p != '\0'; p++) {
+                              if (*p == '\\' && p[1] != '\0')
+                                 p++;
+                              *d++ = *p;
+                           }
+                           *d = '\0';
+                           yylval.str = s;
+                           TOKEN(tID);
+                        }
 
 <PROTECT>`{PROTECT}        { TOKEN(tPROTECT); }
 <PROTECT>"begin_protected" { TOKEN(tBEGINPROT); }

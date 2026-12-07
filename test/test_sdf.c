@@ -444,6 +444,43 @@ START_TEST(test_expand)
 }
 END_TEST
 
+static void check_store(const char *sdf, sdf_flags_t spec, const char *gold)
+{
+   input_from_file(sdf);
+
+   sdf_file_t *file = sdf_parse("dummy.sdf", spec);
+   ck_assert_ptr_nonnull(file);
+
+   fail_if_errors();
+
+   text_buf_t *tb = tb_new();
+   sdf_file_dump(file, tb);
+
+   if (getenv("SDF_UPDATE_GOLD") != NULL) {
+      FILE *f = fopen(gold, "w");
+      fputs(tb_get(tb), f);
+      fclose(f);
+   }
+
+   char *expect = read_gold(gold);
+   ck_assert_str_eq(tb_get(tb), expect);
+
+   free(expect);
+   tb_free(tb);
+   sdf_file_free(file);
+}
+
+START_TEST(test_store1)
+{
+   check_store(TESTDIR "/sdf/store1.sdf", S_F_MIN_MAX_SPEC_ALL,
+               TESTDIR "/sdf/store1.typ.dump");
+   check_store(TESTDIR "/sdf/store1.sdf", S_F_MIN_VALUES,
+               TESTDIR "/sdf/store1.min.dump");
+   check_store(TESTDIR "/sdf/store1.sdf", S_F_MAX_VALUES,
+               TESTDIR "/sdf/store1.max.dump");
+}
+END_TEST
+
 Suite *get_sdf_tests(void)
 {
    Suite *s = suite_create("sdf");
@@ -473,6 +510,7 @@ Suite *get_sdf_tests(void)
    tcase_add_test(tc_core, test_parse22);
    tcase_add_test(tc_core, test_parse23);
    tcase_add_test(tc_core, test_parse24);
+   tcase_add_test(tc_core, test_store1);
    tcase_add_test(tc_core, test_records1);
    tcase_add_test(tc_core, test_records2);
    tcase_add_test(tc_core, test_expand);

@@ -17,6 +17,7 @@
 
 #include "util.h"
 #include "diag.h"
+#include "hash.h"
 #include "ident.h"
 #include "parse.h"
 #include "scan.h"
@@ -59,6 +60,180 @@ static bool doubles_equal(double a, double b)
       return true;
    return false;
 }
+
+///////////////////////////////////////////////////////////////////////////////
+// Storing the contents of the file
+
+// Text of the condition being parsed or NULL
+static text_buf_t *cond_tb = NULL;
+
+static void cond_begin(void)
+{
+   assert(cond_tb == NULL);
+   cond_tb = tb_new();
+}
+
+static uint32_t cond_end(void)
+{
+   // Intern the condition and return its index
+   ident_t id = ident_new(tb_get(cond_tb));
+   tb_free(cond_tb);
+   cond_tb = NULL;
+
+   uintptr_t idx = (uintptr_t)hash_get(sdf_file->cond_map, id);
+   if (idx == 0) {
+      if (sdf_file->nconds == sdf_file->maxconds) {
+         sdf_file->maxconds *= 2;
+         sdf_file->conds = xrealloc_array(sdf_file->conds,
+                                          sdf_file->maxconds,
+                                          sizeof(ident_t));
+      }
+
+      idx = sdf_file->nconds++;
+      sdf_file->conds[idx] = id;
+      hash_put(sdf_file->cond_map, id, (void *)idx);
+   }
+
+   return idx;
+}
+
+static void cond_add(const char *str)
+{
+   if (cond_tb == NULL)
+      return;
+
+   if (tb_len(cond_tb) > 0)
+      tb_cat(cond_tb, " ");
+
+   tb_cat(cond_tb, str);
+}
+
+static uint32_t port_intern(const sdf_port_t *p)
+{
+   sdf_file_t *f = sdf_file;
+
+   const uint64_t h = ((uintptr_t)p->name >> 4) * 0x9e3779b97f4a7c15ull
+      ^ ((uint64_t)(uint32_t)p->lo << 32 | (uint32_t)p->hi) * 0xff51afd7ed558ccdull
+      ^ ((uint64_t)p->edge << 40 | p->cond) * 0xc4ceb9fe1a85ec53ull;
+
+   unsigned pos = (h >> 20) & (f->port_hash_size - 1);
+   for (;;) {
+      const uint32_t idx = f->port_hash[pos];
+      if (idx == 0)
+         break;
+
+      const sdf_port_t *q = &(f->ports[idx]);
+      if (q->name == p->name && q->lo == p->lo && q->hi == p->hi
+          && q->edge == p->edge && q->cond == p->cond)
+         return idx;
+
+      pos = (pos + 1) & (f->port_hash_size - 1);
+   }
+
+   if (f->nports == f->maxports) {
+      f->maxports *= 2;
+      f->ports = xrealloc_array(f->ports, f->maxports, sizeof(sdf_port_t));
+   }
+
+   const uint32_t idx = f->nports++;
+   f->ports[idx] = *p;
+   f->port_hash[pos] = idx;
+
+   if (f->nports * 2 > f->port_hash_size) {
+      // Grow and rehash
+      free(f->port_hash);
+      f->port_hash_size *= 2;
+      f->port_hash = xcalloc_array(f->port_hash_size, sizeof(uint32_t));
+
+      for (uint32_t i = 1; i < f->nports; i++) {
+         const sdf_port_t *q = &(f->ports[i]);
+         const uint64_t qh = ((uintptr_t)q->name >> 4) * 0x9e3779b97f4a7c15ull
+            ^ ((uint64_t)(uint32_t)q->lo << 32 | (uint32_t)q->hi)
+            * 0xff51afd7ed558ccdull
+            ^ ((uint64_t)q->edge << 40 | q->cond) * 0xc4ceb9fe1a85ec53ull;
+         unsigned at = (qh >> 20) & (f->port_hash_size - 1);
+         while (f->port_hash[at] != 0)
+            at = (at + 1) & (f->port_hash_size - 1);
+         f->port_hash[at] = i;
+      }
+   }
+
+   return idx;
+}
+
+static uint32_t port_index(const sdf_port_t *p)
+{
+   return p->name == NULL ? 0 : port_intern(p);
+}
+
+static void port_text(const sdf_port_t *p)
+{
+   if (cond_tb == NULL || p->name == NULL)
+      return;
+
+   char *buf LOCAL;
+   if (p->lo < 0)
+      buf = xstrdup(istr(p->name));
+   else if (p->hi == p->lo)
+      buf = xasprintf("%s[%d]", istr(p->name), p->lo);
+   else
+      buf = xasprintf("%s[%d:%d]", istr(p->name), p->lo, p->hi);
+
+   cond_add(buf);
+}
+
+// Percentages are not times
+static bool no_scale = false;
+
+static int64_t to_fs(double v)
+{
+   return llround(no_scale ? v : v * sdf_file->unit_mult);
+}
+
+static void emit_rec(sdf_rec_kind_t kind, sdf_tcheck_kind_t tkind,
+                     unsigned flags, uint32_t a, uint32_t b, uint32_t cond,
+                     uint32_t scond, uint32_t ccond, const sdf_val_t *vals,
+                     unsigned nvals)
+{
+   sdf_file_t *f = sdf_file;
+
+   if (f->nrecs == f->maxrecs) {
+      f->maxrecs = MAX(1024, f->maxrecs * 2);
+      f->recs = xrealloc_array(f->recs, f->maxrecs, sizeof(sdf_srec_t));
+   }
+
+   if (f->nvals + nvals > f->maxvals) {
+      f->maxvals = MAX(4096, MAX(f->maxvals * 2, f->nvals + nvals));
+      f->vals = xrealloc_array(f->vals, f->maxvals, sizeof(int64_t));
+   }
+
+   sdf_srec_t *r = &(f->recs[f->nrecs++]);
+   r->kind    = kind;
+   r->tkind   = tkind;
+   r->flags   = flags;
+   r->nvals   = nvals;
+   r->present = 0;
+   r->a       = a;
+   r->b       = b;
+   r->cond    = cond;
+   r->scond   = scond;
+   r->ccond   = ccond;
+   r->vals    = f->nvals;
+
+   for (unsigned i = 0; i < nvals; i++) {
+      if (vals[i].present) {
+         r->present |= 1 << i;
+         f->vals[f->nvals + i] = to_fs(vals[i].value);
+      }
+      else
+         f->vals[f->nvals + i] = 0;
+   }
+
+   f->nvals += nvals;
+}
+
+// Deltype currently being parsed
+static unsigned cur_flags;
 
 static ident_t p_identifier(void)
 {
@@ -176,7 +351,7 @@ static double p_signed_real_number(void)
    }
 }
 
-static void p_scalar_constant(void)
+static int p_scalar_constant(void)
 {
    // scalar_constant ::=
    //       0     // logical zero
@@ -209,9 +384,12 @@ static void p_scalar_constant(void)
       val = 0;
       break;
    }
+
+   cond_add(val ? "1" : "0");
+   return val;
 }
 
-static void p_scalar_node(void)
+static sdf_port_t p_scalar_node(void)
 {
    // scalar_node ::=
    //       scalar_port
@@ -225,15 +403,18 @@ static void p_scalar_node(void)
 
    BEGIN("scalar node");
 
-   p_hierarchical_identifier();
+   sdf_port_t port = { .name = p_hierarchical_identifier(), .lo = -1, .hi = -1 };
 
    if (optional(tLSQUARE)) {
-      p_integer();
+      port.lo = port.hi = p_integer();
       consume(tRSQUARE);
    }
+
+   port_text(&port);
+   return port;
 }
 
-static void p_port_instance(void)
+static sdf_port_t p_port_instance(void)
 {
    // port_instance ::=
    //       port
@@ -260,27 +441,87 @@ static void p_port_instance(void)
 
    BEGIN("port instance");
 
-   p_hierarchical_identifier();
+   sdf_port_t port = { .name = p_hierarchical_identifier(), .lo = -1, .hi = -1 };
 
    if (optional(tLSQUARE)) {
-      p_integer();
+      port.lo = port.hi = p_integer();
 
       if (optional(tCOLON))
-         p_integer();
+         port.hi = p_integer();
 
       consume(tRSQUARE);
    }
+
+   port_text(&port);
+   return port;
 }
 
 static void p_port_or_scalar_constant(void)
 {
    if (scan(tINT, tSCALARONE, tSCALARZERO))
-      return p_scalar_constant();
-
-   return p_port_instance();
+      p_scalar_constant();
+   else
+      p_port_instance();
 }
 
-static void p_port_edge(void)
+static sdf_edge_t p_edge_identifier(void)
+{
+   // edge_identifier ::=
+   //       posedge | negedge | 01 | 10 | 0z | z1 | 1z | z0
+   //
+   // The scanner has no tokens for the last six: "01" is an integer, "10"
+   // is an integer, "0z" and "1z" are an integer followed by an identifier
+   // and "z1" and "z0" are identifiers
+
+   switch (peek()) {
+   case tPOSEDGE:
+      consume(tPOSEDGE);
+      return S_EDGE_POSEDGE;
+   case tNEGEDGE:
+      consume(tNEGEDGE);
+      return S_EDGE_NEGEDGE;
+   case tINT:
+      {
+         consume(tINT);
+         const int64_t v = yylval.i64;
+         if ((v == 0 || v == 1) && peek() == tID) {
+            const int pos = state.tokenq_tail & (TOKENQ_SIZE - 1);
+            const char *next = state.tokenq[pos].lval.str;
+            if (!strcasecmp(next, "z")) {
+               consume(tID);
+               free(state.last_lval.str);
+               return v == 0 ? S_EDGE_0Z : S_EDGE_1Z;
+            }
+         }
+
+         if (v == 1)
+            return S_EDGE_01;
+         else if (v == 10)
+            return S_EDGE_10;
+
+         parse_error(&state.last_loc, "invalid edge identifier");
+         return S_EDGE_NONE;
+      }
+   case tID:
+      {
+         consume(tID);
+         sdf_edge_t e = S_EDGE_NONE;
+         if (!strcasecmp(state.last_lval.str, "z1"))
+            e = S_EDGE_Z1;
+         else if (!strcasecmp(state.last_lval.str, "z0"))
+            e = S_EDGE_Z0;
+         else
+            parse_error(&state.last_loc, "invalid edge identifier");
+         free(state.last_lval.str);
+         return e;
+      }
+   default:
+      one_of(tPOSEDGE, tNEGEDGE);
+      return S_EDGE_NONE;
+   }
+}
+
+static sdf_port_t p_port_edge(void)
 {
    // port_edge ::=
    //       ( edge_identifier port_instance )
@@ -289,15 +530,17 @@ static void p_port_edge(void)
 
    consume(tLPAREN);
 
-   // TODO: Implement other edge identifier types!
-   one_of(tPOSEDGE, tNEGEDGE);
+   const sdf_edge_t edge = p_edge_identifier();
 
-   p_port_instance();
+   sdf_port_t port = p_port_instance();
+   port.edge = edge;
 
    consume(tRPAREN);
+
+   return port;
 }
 
-static void p_port_spec(void)
+static sdf_port_t p_port_spec(void)
 {
    // port_spec ::=
    //          port_instance
@@ -408,8 +651,14 @@ static inline sdf_binary_expr_kind_t p_binary_operator_optional(void)
       break;
    }
 
-   if (rv != S_BINARY_EXPR_NONE)
+   if (rv != S_BINARY_EXPR_NONE) {
+      static const char *const text[] = {
+         "+", "-", "*", "/", "%", "==", "!=", "===", "!==", "&&", "||", "<",
+         "<=", ">", ">=", "&", "|", "^", "^~", ">>", "<<"
+      };
+      cond_add(text[rv]);
       consume(tok);
+   }
 
    return rv;
 }
@@ -467,8 +716,14 @@ static sdf_unary_expr_kind_t p_unary_operator_optional(void)
       break;
    }
 
-   if (rv != S_UNARY_EXPR_NONE)
+   if (rv != S_UNARY_EXPR_NONE) {
+      // The bitwise and logical inversion of a scalar are the same
+      static const char *const text[] = {
+         "+", "-", "!", "!", "&", "~&", "|", "~|", "^", "^~"
+      };
+      cond_add(text[rv]);
       consume(tok);
+   }
 
    return rv;
 }
@@ -509,28 +764,37 @@ static void p_simple_expression(void)
 
    // simple_expression
    if (optional(tLBRACE)) {
+      cond_add("{");
       p_simple_expression();
 
-      while (optional(tCOMMA))
+      while (optional(tCOMMA)) {
+         cond_add(",");
          p_simple_expression();
+      }
 
       if (optional(tRBRACE)) {
+         cond_add("}");
          p_simple_expression();
 
-         while (optional(tCOMMA))
+         while (optional(tCOMMA)) {
+            cond_add(",");
             p_simple_expression();
+         }
 
          consume(tRBRACE);
       }
       consume(tRBRACE);
+      cond_add("}");
    }
 
    p_port_or_scalar_constant();
 
    // simple_expression ? simple_expression : simple_expression
    if (optional(tQUESTION)) {
+      cond_add("?");
       p_simple_expression();
       consume(tCOLON);
+      cond_add(":");
       p_simple_expression();
    }
  }
@@ -582,6 +846,7 @@ static void p_timing_check_condition(void)
    if (scan(tBANG, tTILDE)) {
       int tok = peek();
       consume(tok);
+      cond_add("!");
 
       p_scalar_node();
 
@@ -594,6 +859,8 @@ static void p_timing_check_condition(void)
    if (scan(tLOGEQ, tLOGNEQ, tCASEEQ, tCASENEQ)) {
       int tok = peek();
       consume(tok);
+      cond_add(tok == tLOGEQ ? "==" : tok == tLOGNEQ ? "!="
+               : tok == tCASEEQ ? "===" : "!==");
 
       p_scalar_constant();
    }
@@ -698,7 +965,7 @@ static ident_t p_cell_instance(void)
    return hier;
 }
 
-static void p_real_number_or_tripple(void)
+static sdf_val_t p_real_number_or_tripple(void)
 {
    // real_number ::=
    //       integer
@@ -721,37 +988,31 @@ static void p_real_number_or_tripple(void)
 
    if (is_tripple) {
       bool number_present = false;
+      sdf_val_t result = { false, 0.0 };
 
-      if (not_at_token(tCOLON)) {
-         p_real_number();
-         number_present = true;
-      }
+      for (int i = 0; i < 3; i++) {
+         if (i == 2 ? not_at_token(tRPAREN) : not_at_token(tCOLON)) {
+            const double v = p_real_number();
+            number_present = true;
+            if (i == sdf_file->select)
+               result = (sdf_val_t){ true, v };
+         }
 
-      consume(tCOLON);
-
-      if (not_at_token(tCOLON)) {
-         p_real_number();
-         number_present = true;
-      }
-
-      consume(tCOLON);
-
-      if (not_at_token(tRPAREN)) {
-         p_real_number();
-         number_present = true;
+         if (i < 2)
+            consume(tCOLON);
       }
 
       if (!number_present)
          parse_error(&state.last_loc,
                      "'tripple' shall have at least one number specified");
 
-      return;
+      return result;
    }
 
-   p_real_number();
+   return (sdf_val_t){ true, p_real_number() };
 }
 
-static void p_value(void)
+static sdf_val_t p_value(void)
 {
    // value ::=
    //       ( [ real_number ] )
@@ -761,13 +1022,16 @@ static void p_value(void)
 
    consume(tLPAREN);
 
+   sdf_val_t result = { false, 0.0 };
    if (not_at_token(tRPAREN))
-      p_real_number_or_tripple();
+      result = p_real_number_or_tripple();
 
    consume(tRPAREN);
+
+   return result;
 }
 
-static void p_signed_real_number_or_rtripple(void)
+static sdf_val_t p_signed_real_number_or_rtripple(void)
 {
    // signed_real_number ::=
    //       [ sign ] real_number
@@ -789,37 +1053,31 @@ static void p_signed_real_number_or_rtripple(void)
 
    if (is_rtripple) {
       bool number_present = false;
+      sdf_val_t result = { false, 0.0 };
 
-      if (not_at_token(tCOLON)) {
-         p_signed_real_number();
-         number_present = true;
-      }
+      for (int i = 0; i < 3; i++) {
+         if (i == 2 ? not_at_token(tRPAREN) : not_at_token(tCOLON)) {
+            const double v = p_signed_real_number();
+            number_present = true;
+            if (i == sdf_file->select)
+               result = (sdf_val_t){ true, v };
+         }
 
-      consume(tCOLON);
-
-      if (not_at_token(tCOLON)) {
-         p_signed_real_number();
-         number_present = true;
-      }
-
-      consume(tCOLON);
-
-      if (not_at_token(tRPAREN)) {
-         p_signed_real_number();
-         number_present = true;
+         if (i < 2)
+            consume(tCOLON);
       }
 
       if (!number_present)
          parse_error(&state.last_loc,
                      "'rtripple' shall have at least one number specified");
 
-      return;
+      return result;
    }
 
-   p_signed_real_number();
+   return (sdf_val_t){ true, p_signed_real_number() };
 }
 
-static void p_rvalue(void)
+static sdf_val_t p_rvalue(void)
 {
    // rvalue ::=
    //       ( [ signed_real_number ] )
@@ -829,10 +1087,13 @@ static void p_rvalue(void)
 
    consume(tLPAREN);
 
+   sdf_val_t result = { false, 0.0 };
    if (not_at_token(tRPAREN))
-      p_signed_real_number_or_rtripple();
+      result = p_signed_real_number_or_rtripple();
 
    consume(tRPAREN);
+
+   return result;
 }
 
 static void p_name(void)
@@ -1084,6 +1345,8 @@ static void p_te_spec(void)
    consume(tLPAREN);
    consume(tTIMINGENV);
 
+   sdf_file->ntenv++;
+
    do {
       switch (peek_nth(2)) {
       case tPATHCONSTR:
@@ -1123,7 +1386,7 @@ static void p_te_spec(void)
    consume(tRPAREN);
 }
 
-static void p_delval(void)
+static sdf_val_t p_delval(void)
 {
    // delval ::=
    //       rvalue
@@ -1132,25 +1395,29 @@ static void p_delval(void)
 
    BEGIN("delval");
 
-   // Multiple rvalues in delval
+   // Multiple rvalues in delval: the delay and its pulse limits, which are
+   // not stored
    if (peek_nth(2) == tLPAREN) {
       consume(tLPAREN);
 
-      if (scan(tLPAREN))
-         p_rvalue();
-      if (scan(tLPAREN))
-         p_rvalue();
-      if (scan(tLPAREN))
-         p_rvalue();
+      sdf_val_t result = { false, 0.0 };
+      for (int i = 0; i < 3 && scan(tLPAREN); i++) {
+         const sdf_val_t v = p_rvalue();
+         if (i == 0)
+            result = v;
+         else
+            sdf_file->npulse_delval++;
+      }
 
       consume(tRPAREN);
+      return result;
    }
    // Single rvalue in delval
    else
-      p_rvalue();
+      return p_rvalue();
 }
 
-static void p_delval_list(void)
+static unsigned p_delval_list(sdf_val_t *out)
 {
    // delval_list ::=
    //          delval
@@ -1162,12 +1429,16 @@ static void p_delval_list(void)
 
    BEGIN("delval list");
 
-   while (scan(tLPAREN))
-      p_delval();
+   unsigned n = 0;
+   while (scan(tLPAREN)) {
+      const sdf_val_t v = p_delval();
+      // Values beyond the twelfth are ignored
+      if (n < 12)
+         out[n] = v;
+      n++;
+   }
 
-   //   if (sdf_values(delay) > 12)
-   //   parse_error(&state.last_loc,
-   //               "'delval_list' shall have at most 12 'delval' entries");
+   return MIN(n, 12);
 }
 
 static void p_lbl_def(sdf_flags_t flag)
@@ -1182,7 +1453,8 @@ static void p_lbl_def(sdf_flags_t flag)
    p_identifier();
 
    // Reuse delay for current label. Delvals are both "value" for these
-   p_delval_list();
+   sdf_val_t unused[12];
+   p_delval_list(unused);
 
    consume(tRPAREN);
 }
@@ -1219,6 +1491,8 @@ static void p_lbl_spec(void)
    consume(tLPAREN);
    consume(tLABEL);
 
+   sdf_file->nlabel++;
+
    do
       p_lbl_type();
    while (scan(tLPAREN));
@@ -1226,7 +1500,7 @@ static void p_lbl_spec(void)
    consume(tRPAREN);
 }
 
-static void p_port_tchk(void)
+static sdf_port_t p_port_tchk(void)
 {
    // port_tchk ::=
    //          port_spec
@@ -1241,15 +1515,27 @@ static void p_port_tchk(void)
       if (scan(tSTRING))
          p_qstring();
 
+      cond_begin();
       p_timing_check_condition();
-      p_port_spec();
+      const uint32_t cond = cond_end();
+
+      sdf_port_t port = p_port_spec();
+      port.cond = cond;
 
       consume(tRPAREN);
 
-      return;
+      return port;
    }
 
    return p_port_spec();
+}
+
+static void emit_tcheck(sdf_tcheck_kind_t kind, const sdf_port_t *p1,
+                        const sdf_port_t *p2, uint32_t scond, uint32_t ccond,
+                        const sdf_val_t *vals, unsigned nvals)
+{
+   emit_rec(S_REC_TCHECK, kind, cur_flags, port_index(p1),
+            p2 ? port_index(p2) : 0, 0, scond, ccond, vals, nvals);
 }
 
 static void p_nochange_timing_check(void)
@@ -1262,12 +1548,15 @@ static void p_nochange_timing_check(void)
    consume(tLPAREN);
    consume(tNOCHANGE);
 
-   p_port_tchk();
-   p_port_tchk();
-   p_rvalue();
-   p_rvalue();
+   const sdf_port_t p1 = p_port_tchk();
+   const sdf_port_t p2 = p_port_tchk();
+   sdf_val_t v[2];
+   v[0] = p_rvalue();
+   v[1] = p_rvalue();
 
    consume(tRPAREN);
+
+   emit_tcheck(S_TCHECK_NOCHANGE, &p1, &p2, 0, 0, v, 2);
 }
 
 static void p_bidirectskew_timing_check(void)
@@ -1280,12 +1569,15 @@ static void p_bidirectskew_timing_check(void)
    consume(tLPAREN);
    consume(tBIDIRSKEW);
 
-   p_port_tchk();
-   p_port_tchk();
-   p_value();
-   p_value();
+   const sdf_port_t p1 = p_port_tchk();
+   const sdf_port_t p2 = p_port_tchk();
+   sdf_val_t v[2];
+   v[0] = p_value();
+   v[1] = p_value();
 
    consume(tRPAREN);
+
+   emit_tcheck(S_TCHECK_BIDIRSKEW, &p1, &p2, 0, 0, v, 2);
 }
 
 static void p_skew_timing_check(void)
@@ -1298,11 +1590,13 @@ static void p_skew_timing_check(void)
    consume(tLPAREN);
    consume(tSKEW);
 
-   p_port_tchk();
-   p_port_tchk();
-   p_rvalue();
+   const sdf_port_t p1 = p_port_tchk();
+   const sdf_port_t p2 = p_port_tchk();
+   const sdf_val_t v = p_rvalue();
 
    consume(tRPAREN);
+
+   emit_tcheck(S_TCHECK_SKEW, &p1, &p2, 0, 0, &v, 1);
 }
 
 #define DEFINE_1P1V_TCHK(func_name, msg, tok, subkind)                        \
@@ -1318,16 +1612,18 @@ static void p_skew_timing_check(void)
          consume(tLPAREN);                                                    \
          consume(tok);                                                        \
                                                                               \
-         p_port_tchk();                                                       \
-         p_value();                                                           \
+         const sdf_port_t p1 = p_port_tchk();                                 \
+         const sdf_val_t v = p_value();                                       \
                                                                               \
          consume(tRPAREN);                                                    \
+                                                                              \
+         emit_tcheck(subkind, &p1, NULL, 0, 0, &v, 1);                        \
       }
 
 DEFINE_1P1V_TCHK(p_width_timing_check, "width timing check", tWIDTH, S_TCHECK_WIDTH);
 DEFINE_1P1V_TCHK(p_period_timing_check, "period timing check", tPERIOD, S_TCHECK_PERIOD);
 
-static void p_scond_or_ccond(sdf_cond_kind_t kind)
+static uint32_t p_scond_or_ccond(sdf_cond_kind_t kind)
 {
    // scond ::=
    //       ( SCOND [ qstring ] timing_check_condition )
@@ -1345,11 +1641,13 @@ static void p_scond_or_ccond(sdf_cond_kind_t kind)
    if (scan(tSTRING))
       p_qstring();
 
+   cond_begin();
    p_timing_check_condition();
+   const uint32_t cond = cond_end();
 
    consume(tRPAREN);
 
-   return;
+   return cond;
 }
 
 #define DEFINE_2P2RV_TCHK(func_name, msg, tok, subkind)                       \
@@ -1368,21 +1666,25 @@ static void p_scond_or_ccond(sdf_cond_kind_t kind)
          bool cond_seen = false;                                              \
          if (peek_nth(2) == tSDFCOND)                                         \
             cond_seen = true;                                                 \
-         p_port_tchk();                                                       \
+         const sdf_port_t p1 = p_port_tchk();                                 \
                                                                               \
          if (peek_nth(2) == tSDFCOND)                                         \
             cond_seen = true;                                                 \
-         p_port_tchk();                                                       \
+         const sdf_port_t p2 = p_port_tchk();                                 \
                                                                               \
-         p_rvalue();                                                          \
-         p_rvalue();                                                          \
+         sdf_val_t v[2];                                                      \
+         v[0] = p_rvalue();                                                   \
+         v[1] = p_rvalue();                                                   \
                                                                               \
+         uint32_t scond = 0, ccond = 0;                                       \
          if (!cond_seen && (peek_nth(2) == tSCOND))                           \
-            p_scond_or_ccond(S_COND_SCOND);                                   \
+            scond = p_scond_or_ccond(S_COND_SCOND);                           \
          if (!cond_seen && (peek_nth(2) == tCCOND))                           \
-            p_scond_or_ccond(S_COND_CCOND);                                   \
+            ccond = p_scond_or_ccond(S_COND_CCOND);                           \
                                                                               \
          consume(tRPAREN);                                                    \
+                                                                              \
+         emit_tcheck(subkind, &p1, &p2, scond, ccond, v, 2);                  \
       }
 
 DEFINE_2P2RV_TCHK(p_setuphold_timing_check, "setuphold timing check", tSETUPHOLD, S_TCHECK_SETUPHOLD);
@@ -1405,11 +1707,13 @@ DEFINE_2P2RV_TCHK(p_recrem_timing_check,    "recrem timing check",    tRECREM,  
          consume(tLPAREN);                                                    \
          consume(tok);                                                        \
                                                                               \
-         p_port_tchk();                                                       \
-         p_port_tchk();                                                       \
-         p_value();                                                           \
+         const sdf_port_t p1 = p_port_tchk();                                 \
+         const sdf_port_t p2 = p_port_tchk();                                 \
+         const sdf_val_t v = p_value();                                       \
                                                                               \
          consume(tRPAREN);                                                    \
+                                                                              \
+         emit_tcheck(subkind, &p1, &p2, 0, 0, &v, 1);                         \
       }
 
 DEFINE_2P1V_TCHK(p_setup_timing_check,    "setup timing check",   tSETUP,     S_TCHECK_SETUP);
@@ -1426,6 +1730,8 @@ static void p_tc_spec(void)
 
    consume(tLPAREN);
    consume(tTIMINGCHECK);
+
+   cur_flags = 0;
 
    do {
       switch (peek_nth(2)) {
@@ -1482,16 +1788,25 @@ static void p_pathpulsepercent_deltype(void)
    consume(tLPAREN);
    consume(tPATHPULSEP);
 
+   sdf_port_t p1 = {}, p2 = {};
    if (scan(tID)) {
-      p_port_instance();
-      p_port_instance();
+      p1 = p_port_instance();
+      p2 = p_port_instance();
    }
 
-   p_value();
-   if (scan(tLPAREN))
-      p_value();
+   sdf_val_t v[2] = { p_value(), { false, 0.0 } };
+   unsigned nv = 1;
+   if (scan(tLPAREN)) {
+      v[1] = p_value();
+      nv = 2;
+   }
 
    consume(tRPAREN);
+
+   no_scale = true;
+   emit_rec(S_REC_PATHPULSEP, 0, 0, port_index(&p1), port_index(&p2), 0, 0, 0,
+            v, nv);
+   no_scale = false;
 }
 
 static void p_pathpulse_deltype(void)
@@ -1504,16 +1819,23 @@ static void p_pathpulse_deltype(void)
    consume(tLPAREN);
    consume(tPATHPULSE);
 
+   sdf_port_t p1 = {}, p2 = {};
    if (scan(tID)) {
-      p_port_instance();
-      p_port_instance();
+      p1 = p_port_instance();
+      p2 = p_port_instance();
    }
 
-   p_value();
-   if (scan(tLPAREN))
-      p_value();
+   sdf_val_t v[2] = { p_value(), { false, 0.0 } };
+   unsigned nv = 1;
+   if (scan(tLPAREN)) {
+      v[1] = p_value();
+      nv = 2;
+   }
 
    consume(tRPAREN);
+
+   emit_rec(S_REC_PATHPULSE, 0, 0, port_index(&p1), port_index(&p2), 0, 0, 0,
+            v, nv);
 }
 
 static void p_retain_def(void)
@@ -1530,6 +1852,8 @@ static void p_retain_def(void)
    consume(tLPAREN);
    consume(tRETAIN);
 
+   sdf_file->nretain++;
+
    while (scan(tLPAREN))
       p_delval();
 
@@ -1542,7 +1866,7 @@ static void p_retain_def(void)
    return;
 }
 
-static void p_iopath_def(void)
+static void p_iopath_def(uint32_t cond, unsigned flags)
 {
    // iopath_def ::=
    //       ( IOPATH port_spec port_instance { retain_def } delval_list )
@@ -1552,15 +1876,19 @@ static void p_iopath_def(void)
    consume(tLPAREN);
    consume(tIOPATH);
 
-   p_port_spec();
-   p_port_instance();
+   const sdf_port_t src = p_port_spec();
+   const sdf_port_t dst = p_port_instance();
 
-   if (peek_nth(2) == tRETAIN)
+   while (peek_nth(2) == tRETAIN)
       p_retain_def();
 
-   p_delval_list();
+   sdf_val_t v[12];
+   const unsigned n = p_delval_list(v);
 
    consume(tRPAREN);
+
+   emit_rec(S_REC_IOPATH, 0, cur_flags | flags, port_index(&src),
+            port_index(&dst), cond, 0, 0, v, n);
 }
 
 static void p_condelse_def(void)
@@ -1573,7 +1901,7 @@ static void p_condelse_def(void)
    consume(tLPAREN);
    consume(tSDFCONDELSE);
 
-   p_iopath_def();
+   p_iopath_def(0, S_REC_F_CONDELSE);
 
    consume(tRPAREN);
 }
@@ -1591,9 +1919,11 @@ static void p_cond_def(void)
    if (scan(tSTRING))
       p_qstring();
 
+   cond_begin();
    p_conditional_port_expr();
+   const uint32_t cond = cond_end();
 
-   p_iopath_def();
+   p_iopath_def(cond, 0);
 
    consume(tRPAREN);
 }
@@ -1608,11 +1938,14 @@ static void p_port_def(void)
    consume(tLPAREN);
    consume(tPORT);
 
-   p_port_instance();
+   const sdf_port_t p = p_port_instance();
 
-   p_delval_list();
+   sdf_val_t v[12];
+   const unsigned n = p_delval_list(v);
 
    consume(tRPAREN);
+
+   emit_rec(S_REC_PORT, 0, cur_flags, port_index(&p), 0, 0, 0, 0, v, n);
 }
 
 static void p_interconnect_def(void)
@@ -1625,12 +1958,16 @@ static void p_interconnect_def(void)
    consume(tLPAREN);
    consume(tINTERCONNECT);
 
-   p_port_instance();
-   p_port_instance();
+   const sdf_port_t src = p_port_instance();
+   const sdf_port_t dst = p_port_instance();
 
-   p_delval_list();
+   sdf_val_t v[12];
+   const unsigned n = p_delval_list(v);
 
    consume(tRPAREN);
+
+   emit_rec(S_REC_INTERCONNECT, 0, cur_flags, port_index(&src),
+            port_index(&dst), 0, 0, 0, v, n);
 }
 
 static void p_netdelay_def(void)
@@ -1643,11 +1980,14 @@ static void p_netdelay_def(void)
    consume(tLPAREN);
    consume(tNETDELAY);
 
-   p_port_spec();
+   const sdf_port_t p = p_port_spec();
 
-   p_delval_list();
+   sdf_val_t v[12];
+   const unsigned n = p_delval_list(v);
 
    consume(tRPAREN);
+
+   emit_rec(S_REC_NETDELAY, 0, cur_flags, port_index(&p), 0, 0, 0, 0, v, n);
 }
 
 static void p_device_def(void)
@@ -1660,12 +2000,16 @@ static void p_device_def(void)
    consume(tLPAREN);
    consume(tDEVICE);
 
+   sdf_port_t p = {};
    if (scan(tID))
-      p_port_instance();
+      p = p_port_instance();
 
-   p_delval_list();
+   sdf_val_t v[12];
+   const unsigned n = p_delval_list(v);
 
    consume(tRPAREN);
+
+   emit_rec(S_REC_DEVICE, 0, cur_flags, port_index(&p), 0, 0, 0, 0, v, n);
 }
 
 static void p_deldef_list(sdf_flags_t flag)
@@ -1674,6 +2018,8 @@ static void p_deldef_list(sdf_flags_t flag)
 
    BEGIN("deldef list");
 
+   cur_flags = flag == S_F_VALUE_INCREMENT ? S_REC_F_INCREMENT : 0;
+
    int tok = peek_nth(2);
    while (tok == tIOPATH || tok == tSDFCOND      || tok == tSDFCONDELSE ||
           tok == tPORT   || tok == tINTERCONNECT || tok == tNETDELAY ||
@@ -1681,7 +2027,7 @@ static void p_deldef_list(sdf_flags_t flag)
 
       switch (tok) {
       case tIOPATH:
-         p_iopath_def();
+         p_iopath_def(0, 0);
          break;
       case tSDFCOND:
          p_cond_def();
@@ -1788,12 +2134,23 @@ static void p_cell(void)
    consume(tLPAREN);
    consume(tCELLTYPE);
 
-   p_qstring();
+   ident_t quoted = p_qstring();
 
    consume(tRPAREN);
 
    // cell_instance
-   p_cell_instance();
+   ident_t instance = p_cell_instance();
+
+   if (sdf_file->ncells == sdf_file->maxcells) {
+      sdf_file->maxcells = MAX(1024, sdf_file->maxcells * 2);
+      sdf_file->cells = xrealloc_array(sdf_file->cells, sdf_file->maxcells,
+                                       sizeof(sdf_cell_t));
+   }
+
+   sdf_cell_t *cell = &(sdf_file->cells[sdf_file->ncells++]);
+   cell->celltype = ident_new_n(istr(quoted) + 1, ident_len(quoted) - 2);
+   cell->instance = instance;
+   cell->first    = sdf_file->nrecs;
 
    // { timing_spec }
    int tok = peek_nth(2);
@@ -1818,6 +2175,10 @@ static void p_cell(void)
    }
 
    consume(tRPAREN);
+
+   // The array may have moved while the cell was parsed
+   cell = &(sdf_file->cells[sdf_file->ncells - 1]);
+   cell->nrecs = sdf_file->nrecs - cell->first;
 }
 
 static void p_timescale(void)
@@ -2047,6 +2408,15 @@ static sdf_file_t *p_delay_file(const char *file, sdf_flags_t min_max_spec)
 
    sdf_file->hchar = '.';
    sdf_file->min_max_spec = min_max_spec;
+
+   // Keep one member of each min:typ:max triple
+   const sdf_flags_t only = min_max_spec & S_F_MIN_MAX_SPEC_ALL;
+   if (only == S_F_MIN_VALUES)
+      sdf_file->select = 0;
+   else if (only == S_F_MAX_VALUES)
+      sdf_file->select = 2;
+   else
+      sdf_file->select = 1;
 
    p_sdf_header();
 

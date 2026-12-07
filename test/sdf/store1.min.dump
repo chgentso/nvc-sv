@@ -1,0 +1,25 @@
+CELL lut u1.g[3].x
+  IOPATH a y : 150000 300000
+  IOPATH posedge clk q[2] : 1000000 - 100000
+  IOPATH 01 b y : -
+  IOPATH 0z c y : 100000 200000 300000
+  IOPATH d y COND(en == 1 && ! rst) : 400000
+  IOPATH ELSE d y : 900000
+  IOPATH INCR a y : 100000 100000
+  IOPATH INCR z1 a y : 100000
+CELL net *
+  INTERCONNECT u1.y u2.a[0] : 10000
+  PORT i : 500000 600000
+  NETDELAY n[1:3] : 700000
+  DEVICE - : 800000
+  DEVICE o : 1100000
+  PATHPULSE a y : 100000 200000
+  PATHPULSEPERCENT - : 50
+CELL ff -
+  SETUPHOLD d posedge clk SCOND(en == 1) CCOND(! rst) : 300000 -100000
+  SETUP d ?(r == 0) negedge clk : 600000
+  HOLD d negedge clk : 700000
+  WIDTH posedge clk - : 2000000
+  PERIOD clk - : 4000000
+  RECREM rn ?(a == 1) posedge clk : 100000 200000
+  SKEW a b : 300000

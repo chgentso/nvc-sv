@@ -120,6 +120,72 @@ typedef enum {
    S_BINARY_EXPR_NONE
 } sdf_binary_expr_kind_t;
 
+// Edge identifiers of a port (SDF 3.0 edge_identifier)
+typedef enum {
+   S_EDGE_NONE,
+   S_EDGE_POSEDGE,
+   S_EDGE_NEGEDGE,
+   S_EDGE_01,
+   S_EDGE_10,
+   S_EDGE_0Z,
+   S_EDGE_Z1,
+   S_EDGE_1Z,
+   S_EDGE_Z0,
+} sdf_edge_t;
+
+// A port as written in the file, with its edge and condition.  Ports
+// are interned in the file: records refer to them by index.
+typedef struct {
+   ident_t  name;       // Hierarchical name with '.' separators
+   int32_t  lo, hi;     // Bit or range select, -1 if none
+   uint8_t  edge;       // sdf_edge_t
+   uint32_t cond;       // Index into sdf_file_t.conds for a timing check
+                        // COND, else 0
+} sdf_port_t;
+
+typedef enum {
+   S_REC_IOPATH,
+   S_REC_PORT,
+   S_REC_INTERCONNECT,
+   S_REC_NETDELAY,
+   S_REC_DEVICE,
+   S_REC_PATHPULSE,
+   S_REC_PATHPULSEP,
+   S_REC_TCHECK,
+} sdf_rec_kind_t;
+
+#define S_REC_F_INCREMENT 1   // INCREMENT, else ABSOLUTE
+#define S_REC_F_CONDELSE  2   // IOPATH under CONDELSE
+
+// One annotation construct of a cell in file order.  Values are
+// femtoseconds after selecting the min:typ:max member; a delval that is
+// empty or lacks that member is not present.
+typedef struct {
+   uint8_t  kind;       // sdf_rec_kind_t
+   uint8_t  tkind;      // sdf_tcheck_kind_t for S_REC_TCHECK
+   uint8_t  flags;
+   uint8_t  nvals;
+   uint16_t present;    // Bit i: value i is present
+   uint32_t a, b;       // Port indices, 0 if none.  IOPATH: source and
+                        // destination; INTERCONNECT: driver and load; PORT,
+                        // NETDELAY, DEVICE, PATHPULSE: a only (or a and b
+                        // for PATHPULSE); TCHECK: the ports in file order
+   uint32_t cond;       // IOPATH COND expression: index into conds, or 0
+   uint32_t scond, ccond;
+   uint32_t vals;       // Offset into sdf_file_t.vals
+} sdf_srec_t;
+
+typedef struct {
+   ident_t  celltype;   // Without quotes
+   ident_t  instance;   // Dotted path, "*" for a wildcard, NULL if none
+   uint32_t first, nrecs;
+} sdf_cell_t;
+
+typedef struct {
+   bool   present;
+   double value;
+} sdf_val_t;
+
 struct _sdf_file {
    // SDF standard
    sdf_std_t   std;
@@ -152,7 +218,31 @@ struct _sdf_file {
    // Mask of delays that are parsed:
    //    S_F_MIN_DELAYS, S_F_TYP_DELAYS, S_F_MAX_DELAYS
    sdf_flags_t min_max_spec;
+
+   // Member of min:typ:max that is kept: 0, 1 or 2
+   unsigned    select;
+
+   // The contents in file order
+   sdf_cell_t  *cells;
+   unsigned     ncells, maxcells;
+   sdf_srec_t  *recs;
+   unsigned     nrecs, maxrecs;
+   int64_t     *vals;
+   unsigned     nvals, maxvals;
+   sdf_port_t  *ports;      // Index 0 unused
+   unsigned     nports, maxports;
+   uint32_t    *port_hash;  // Open addressing, entries are port index + 0
+   unsigned     port_hash_size;
+   ident_t     *conds;      // Index 0 unused
+   unsigned     nconds, maxconds;
+   hash_t      *cond_map;
+
+   // Constructs that are parsed and not stored
+   unsigned     nlabel, ntenv, nretain, npulse_delval;
 };
+
+// Text form of the stored cells and records, for tests and debugging
+void sdf_file_dump(const sdf_file_t *sdf, text_buf_t *tb);
 
 sdf_file_t *sdf_file_new(int exp_hier_cells, int exp_wild_cells);
 void sdf_file_free(sdf_file_t *sdf);

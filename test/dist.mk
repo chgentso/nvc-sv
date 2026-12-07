@@ -2574,6 +2574,10 @@ EXTRA_DIST += \
 	test/sdf/parse8.sdf \
 	test/sdf/parse9.sdf \
 	test/sdf/records1.dump \
+	test/sdf/store1.max.dump \
+	test/sdf/store1.min.dump \
+	test/sdf/store1.typ.dump \
+	test/sdf/store1.sdf \
 	test/sdf/records1.txt \
 	test/sdf/records2.txt \
 	test/sdf/records3.txt \
