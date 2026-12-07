@@ -13139,6 +13139,7 @@ void rt_svsim_on_observer_attached(rt_model_t *m, rt_signal_t *sig)
             svsim_luts_drop_fast(mgr, true);
       }
    }
+   sig->shared.flags |= SIG_F_OBSERVED;
 }
 
 

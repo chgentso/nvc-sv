@@ -9695,10 +9695,12 @@ static void island_activate_clk_elide(rt_island_mgr_t *mgr)
             if (!obs) {
                so->flags &= ~(RT_ISIG_OBSERVED | RT_ISIG_LAST_OUT_VALID);
                so->flags |= RT_ISIG_PRUNED;
+               so->sig->shared.flags &= ~SIG_F_OBSERVED;
             }
             else if (island_sole_tap(so, &mb->tap_fn, &mb->tap_user)) {
                so->flags &= ~(RT_ISIG_OBSERVED | RT_ISIG_LAST_OUT_VALID);
                so->flags |= RT_ISIG_PRUNED;
+               so->sig->shared.flags &= ~SIG_F_OBSERVED;
                mgr->n_taps++;
                mgr->n_taps_made++;
             }
@@ -10371,6 +10373,7 @@ static void island_classify_outputs(rt_island_mgr_t *mgr)
              && !(s->flags & (RT_ISIG_DIRECT_LINK | RT_ISIG_OBSERVED))
              && !has_any_obs) {
             s->flags |= RT_ISIG_PRUNED;
+            s->sig->shared.flags &= ~SIG_F_OBSERVED;
             n_pruned++;
          }
       }
@@ -16445,6 +16448,7 @@ void rt_island_on_observer_attached(rt_model_t *m, rt_signal_t *sig)
          island_refresh_domain_descs(s->isl);
       }
    }
+   sig->shared.flags |= SIG_F_OBSERVED;
 }
 
 static void island_eval_comb_now(rt_model_t *m, rt_island_t *isl)

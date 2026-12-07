@@ -10475,8 +10475,10 @@ int32_t x_test_net_event(sig_shared_t *ss, uint32_t offset, int32_t count)
 
    int32_t result = 0;
    rt_model_t *m = get_model();
-   if (unlikely(ss->flags & SIG_F_ISLAND))
+   if (unlikely((ss->flags & (SIG_F_ISLAND | SIG_F_OBSERVED)) == SIG_F_ISLAND)) {
+      ss->flags |= SIG_F_EXT_READ;
       rt_island_on_observer_attached(m, s);
+   }
    if (unlikely(ss->flags & SIG_F_PACKED))
       count = count > 0 ? 1 : 0;
    rt_nexus_t *n = split_nexus(m, s, offset, count);
@@ -10512,8 +10514,10 @@ int32_t x_test_net_active(sig_shared_t *ss, uint32_t offset, int32_t count)
    ss->flags &= ~SIG_F_FAST_DIRECT;
 
    rt_model_t *m = get_model();
-   if (unlikely(ss->flags & SIG_F_ISLAND))
+   if (unlikely((ss->flags & (SIG_F_ISLAND | SIG_F_OBSERVED)) == SIG_F_ISLAND)) {
+      ss->flags |= SIG_F_EXT_READ;
       rt_island_on_observer_attached(m, s);
+   }
    if (unlikely(ss->flags & SIG_F_PACKED))
       count = count > 0 ? 1 : 0;
    rt_nexus_t *n = split_nexus(m, s, offset, count);
@@ -10541,7 +10545,7 @@ void x_sched_event(sig_shared_t *ss, uint32_t offset, int32_t count)
    rt_wakeable_t *obj = get_active_wakeable();
 
    rt_model_t *m = get_model();
-   if (unlikely(ss->flags & SIG_F_ISLAND))
+   if (unlikely((ss->flags & (SIG_F_ISLAND | SIG_F_OBSERVED)) == SIG_F_ISLAND))
       rt_island_on_observer_attached(m, s);
    if (unlikely(ss->flags & SIG_F_PACKED))
       count = count > 0 ? 1 : 0;
@@ -10587,7 +10591,7 @@ void x_sched_active(sig_shared_t *ss, uint32_t offset, int32_t count)
 
    rt_wakeable_t *obj = get_active_wakeable();
    rt_model_t *m = get_model();
-   if (unlikely(ss->flags & SIG_F_ISLAND))
+   if (unlikely((ss->flags & (SIG_F_ISLAND | SIG_F_OBSERVED)) == SIG_F_ISLAND))
       rt_island_on_observer_attached(m, s);
 
    if (obj->kind == W_PROC)
@@ -10802,8 +10806,10 @@ int64_t x_last_event(sig_shared_t *ss, uint32_t offset, int32_t count)
    int64_t last = TIME_HIGH;
 
    rt_model_t *m = get_model();
-   if (unlikely(ss->flags & SIG_F_ISLAND))
+   if (unlikely((ss->flags & (SIG_F_ISLAND | SIG_F_OBSERVED)) == SIG_F_ISLAND)) {
+      ss->flags |= SIG_F_EXT_READ;
       rt_island_on_observer_attached(m, s);
+   }
    if (unlikely(ss->flags & SIG_F_PACKED))
       count = count > 0 ? 1 : 0;
    rt_nexus_t *n = split_nexus(m, s, offset, count);
@@ -10831,8 +10837,10 @@ int64_t x_last_active(sig_shared_t *ss, uint32_t offset, int32_t count)
    int64_t last = TIME_HIGH;
 
    rt_model_t *m = get_model();
-   if (unlikely(ss->flags & SIG_F_ISLAND))
+   if (unlikely((ss->flags & (SIG_F_ISLAND | SIG_F_OBSERVED)) == SIG_F_ISLAND)) {
+      ss->flags |= SIG_F_EXT_READ;
       rt_island_on_observer_attached(m, s);
+   }
    if (unlikely(ss->flags & SIG_F_PACKED))
       count = count > 0 ? 1 : 0;
    rt_nexus_t *n = split_nexus(m, s, offset, count);
