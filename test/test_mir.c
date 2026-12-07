@@ -19,6 +19,7 @@
 #include "hash.h"
 #include "ident.h"
 #include "jit/jit.h"
+#include "mir/mir-leaf.h"
 #include "mir/mir-node.h"
 #include "mir/mir-persist.h"
 #include "mir/mir-priv.h"
@@ -1960,6 +1961,109 @@ START_TEST(test_persist_missing_fatal)
 }
 END_TEST
 
+START_TEST(test_persist_leaf_table)
+{
+   make_new_arena();
+   tree_t top = tree_new(T_ELAB);
+   tree_set_ident(top, ident_new("WORK.LEAF_PERSIST_TOP.ELAB"));
+   freeze_global_arena();
+   arena_set_checksum(object_arena(tree_to_object(top)), 0x11223344);
+
+   mir_context_t *src = mir_context_new();
+   const uint8_t res0 = mir_leaf_intern_res_fn(
+      src, ident_new("NVC.VERILOG"), ident_new("NVC.VERILOG.T_WIRE$resolution"));
+   ck_assert_uint_eq(res0, 0);
+
+   const leaf_part_t parts[2] = {
+      { .hops = 1, .slot = 3, .bit_offset = 0 },
+      { .hops = 2, .slot = 5, .bit_offset = 4 },
+   };
+   const leaf_link_t link = {
+      .starts     = 0x5,
+      .const_mask = 0x2,
+      .const_a    = 0x2,
+      .const_b    = 0x0,
+      .width      = 4,
+   };
+   const uint32_t link_idx = mir_leaf_add_link(src, &link, parts, 2);
+   ck_assert_uint_eq(link_idx, 0);
+
+   const leaf_port_t ports[3] = {
+      { .kind = LEAF_PORT_ALIAS, .hops = 1, .res_idx = LEAF_RES_NONE,
+        .slot = 2, .bit_offset = 7 },
+      { .kind = LEAF_PORT_LOCAL, .res_idx = res0, .init_val = 2, .elem_size = 1,
+        .wrap_decl_idx = 4, .sig_flags = 0x123, .bit_offset = 1 },
+      { .kind = LEAF_PORT_LINK, .res_idx = res0, .link_dir = 1, .init_val = 2,
+        .elem_size = 1, .wrap_decl_idx = 6, .sig_flags = 0x456,
+        .bit_offset = 4, .link_idx = link_idx },
+   };
+   ident_t q0 = ident_new("TOP.U0");
+   ident_t b0 = ident_new("WORK.CELL0");
+   const leaf_desc_t d0 = {
+      .qual            = q0,
+      .body_name       = b0,
+      .flags           = LEAF_F_PARAM_SHARED,
+      .param_vec2_mask = 0x5,
+   };
+   mir_leaf_put_desc(src, &d0, ports, 3);
+
+   ident_t q1 = ident_new("TOP.U0.G0");
+   ident_t b1 = ident_new("WORK.CELL0.G0");
+   const leaf_desc_t d1 = {
+      .qual      = q1,
+      .body_name = b1,
+   };
+   mir_leaf_put_desc(src, &d1, NULL, 0);
+
+   mir_persist_fp_t fp;
+   uint8_t fp_digest[32];
+   mir_persist_fp_collect(&fp, fp_digest, top, NULL, true);
+
+   char tmp_path[128];
+   checked_sprintf(tmp_path, sizeof(tmp_path), "mir_persist_leaf_%d.elab.mir",
+                   (int)getpid());
+   ck_assert(mir_persist_write_file(tmp_path, top, src, &fp, fp_digest));
+
+   mir_context_t *dst = mir_context_new();
+   ck_assert(mir_persist_load_file(tmp_path, dst, top, &fp, fp_digest,
+                                   true, true));
+
+   const mir_leaf_table_t *lt = mir_get_leaf_table(dst);
+   ck_assert_ptr_nonnull(lt);
+   ck_assert_uint_eq(lt->nres_fns, 1);
+   ck_assert_uint_eq(lt->nparts, 2);
+   ck_assert_uint_eq(lt->nlinks, 1);
+   ck_assert_uint_eq(lt->nports, 3);
+   ck_assert_uint_eq(lt->ndescs, 2);
+   ck_assert(lt->res_fns[0].pkg_name == ident_new("NVC.VERILOG"));
+   ck_assert(lt->res_fns[0].var_name
+             == ident_new("NVC.VERILOG.T_WIRE$resolution"));
+
+   const leaf_desc_t *rd0 = mir_get_leaf_desc(dst, q0);
+   ck_assert_ptr_nonnull(rd0);
+   ck_assert(rd0->body_name == b0);
+   ck_assert_uint_eq(rd0->nports, 3);
+   ck_assert_uint_eq(rd0->flags, LEAF_F_PARAM_SHARED);
+   ck_assert_uint_eq(rd0->param_vec2_mask, 0x5);
+   ck_assert_uint_eq(lt->ports[rd0->port_base + 0].kind, LEAF_PORT_ALIAS);
+   ck_assert_int_eq(lt->ports[rd0->port_base + 0].bit_offset, 7);
+   ck_assert_uint_eq(lt->ports[rd0->port_base + 2].kind, LEAF_PORT_LINK);
+   ck_assert_uint_eq(lt->links[0].const_mask, 0x2);
+   ck_assert_uint_eq(lt->links[0].nparts, 2);
+   ck_assert_int_eq(lt->parts[1].bit_offset, 4);
+
+   const leaf_desc_t *rd1 = mir_get_leaf_desc(dst, q1);
+   ck_assert_ptr_nonnull(rd1);
+   ck_assert(rd1->body_name == b1);
+   ck_assert_uint_eq(rd1->nports, 0);
+   ck_assert_ptr_null(mir_get_leaf_desc(dst, ident_new("TOP.MISSING")));
+
+   remove(tmp_path);
+   mir_context_free(dst);
+   mir_context_free(src);
+}
+END_TEST
+
 Suite *get_mir_tests(void)
 {
    Suite *s = suite_create("mir");
@@ -1996,6 +2100,7 @@ Suite *get_mir_tests(void)
    tcase_add_test(tc, test_persist_null_objmap);
    tcase_add_test(tc, test_persist_fp_rtl_islands);
    tcase_add_test(tc, test_persist_missing_recovery);
+   tcase_add_test(tc, test_persist_leaf_table);
    tcase_add_exit_test(tc, test_persist_missing_fatal, 1);
    suite_add_tcase(s, tc);
 

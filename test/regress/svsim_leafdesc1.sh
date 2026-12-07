@@ -20,12 +20,21 @@ grep -q 'T=14 resp=1110 zspec=0' ref.txt
 grep -q 'T=26 forced resp=1110 zspec=0' ref.txt
 grep -q 'T=38 released resp=1000 zspec=0' ref.txt
 
-# Default engine (separate -e and -r, leaf descriptors enabled)
+# Default engine (separate -e and -r, leaf descriptors persisted in .elab.mir)
 nvc --work=wdef -a $TESTDIR/regress/svsim_leafdesc1.sv -e svsim_leafdesc1
-NVC_LEAF_DESC_STATS=1 nvc --work=wdef -r svsim_leafdesc1 > def.raw 2>&1
+NVC_LEAF_DESC_STATS=1 nvc --work=wdef -r --stats svsim_leafdesc1 > def.raw 2>&1
 grep -q 'leaf_desc: descs=[1-9][0-9]* ports=[1-9][0-9]* links=[0-9]* .* hits=[1-9][0-9]*' def.raw
-nodebug < def.raw > def.txt
+grep -q 'elab_mir:yes recovered:0' def.raw
+nodebug < def.raw | grep -v -e '^\*\* Note: setup:' -e 'elab_mir:' > def.txt
 diff -u ref.txt def.txt
+
+# --sv-engine=fast (separate -e and -r): all 12 leaf scopes including 3 port links persisted
+NVC_SV_ENGINE=fast nvc --work=wfasts -a $TESTDIR/regress/svsim_leafdesc1.sv -e svsim_leafdesc1
+NVC_SV_ENGINE=fast NVC_LEAF_DESC_STATS=1 nvc --work=wfasts -r --stats svsim_leafdesc1 > fasts.raw 2>&1
+grep -q 'leaf_desc: descs=12 ports=25 links=3 parts=4 res=1 hits=12' fasts.raw
+grep -q 'elab_mir:yes recovered:0' fasts.raw
+nodebug < fasts.raw | grep -v -e '^\*\* Note: setup:' -e 'elab_mir:' > fasts.txt
+diff -u ref.txt fasts.txt
 
 # --sv-engine=fast (chained -e -r): all 12 leaf scopes including u_zspec and 3 port links
 NVC_LEAF_DESC_STATS=1 nvc --work=wfast -a $TESTDIR/regress/svsim_leafdesc1.sv \

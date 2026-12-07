@@ -121,5 +121,6 @@ uint32_t mir_leaf_add_link(mir_context_t *mc, const leaf_link_t *link,
                            const leaf_part_t *parts, uint16_t nparts);
 void mir_leaf_put_desc(mir_context_t *mc, const leaf_desc_t *desc,
                        const leaf_port_t *ports, uint16_t nports);
+void mir_leaf_table_rebuild_index(mir_leaf_table_t *lt);
 
 #endif  // _MIR_LEAF_H

@@ -24,7 +24,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define NVC_MIR_PERSIST_ABI 2
+#define NVC_MIR_PERSIST_ABI 3
 
 enum {
    MIR_FP_ISLAND_SPEC   = (1u << 0),
@@ -41,6 +41,7 @@ enum {
    MIR_FP_SVSIM_STRICT  = (1u << 11),
    MIR_FP_LOWER_VERBOSE = (1u << 12),
    MIR_FP_2STATE_TIME0  = (1u << 13),
+   MIR_FP_NO_LEAF_DESC  = (1u << 14),
 };
 
 typedef struct {

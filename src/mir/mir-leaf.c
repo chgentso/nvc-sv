@@ -72,6 +72,36 @@ mir_leaf_table_t *mir_get_leaf_table(mir_context_t *mc)
    return mc != NULL ? mc->leaf_table : NULL;
 }
 
+void mir_leaf_table_rebuild_index(mir_leaf_table_t *lt)
+{
+   free(lt->htab);
+   lt->htab = NULL;
+   lt->htab_cap = 0;
+
+   if (lt->ndescs == 0)
+      return;
+
+   uint32_t cap = 64u;
+   while (lt->ndescs * 5u > cap * 3u)
+      cap *= 2u;
+
+   uint32_t *tab = xcalloc_array(cap, sizeof(uint32_t));
+   const uint32_t mask = cap - 1u;
+
+   for (uint32_t i = 0; i < lt->ndescs; i++) {
+      uint32_t slot = leaf_hash_ident(lt->descs[i].qual) & mask;
+      while (tab[slot] != 0) {
+         if (lt->descs[tab[slot] - 1u].qual == lt->descs[i].qual)
+            break;
+         slot = (slot + 1u) & mask;
+      }
+      tab[slot] = i + 1u;
+   }
+
+   lt->htab = tab;
+   lt->htab_cap = cap;
+}
+
 static void leaf_htab_grow(mir_leaf_table_t *lt)
 {
    const uint32_t new_cap = lt->htab_cap == 0 ? 64u : lt->htab_cap * 2u;

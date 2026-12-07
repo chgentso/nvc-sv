@@ -1957,8 +1957,11 @@ static void elab_lower(tree_t b, elab_ctx_t *ctx)
    tree_t hier = tree_decl(b, 0);
    assert(tree_kind(hier) == T_HIER);
 
-   if (tree_subkind(hier) == T_VERILOG)
-      vlog_lower_block(ctx->mir, ctx->parent->cloned ?: ctx->parent->dotted, b);
+   if (tree_subkind(hier) == T_VERILOG) {
+      ident_t parent = ctx->parent->cloned ?: ctx->parent->dotted;
+      if (!vlog_try_leaf_desc(ctx->mir, parent, b))
+         vlog_lower_block(ctx->mir, parent, b);
+   }
    else {
       ctx->lowered = lower_instance(ctx->registry, ctx->parent->lowered,
                                     ctx->cover, ctx->cscope, b);

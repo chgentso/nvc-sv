@@ -54081,14 +54081,27 @@ bool vlog_try_leaf_desc(mir_context_t *mc, ident_t parent, tree_t b)
       vlog_node_t v = sv_elab_only ? NULL : hash_get(port_map, port);
 
       if (v == NULL) {
-         // Unmapped port (or sv_elab_only): only handle standard V_NET_DECL
-         if (vlog_kind(d) != V_NET_DECL || wrap_idx == 0) {
+         if (wrap_idx == 0) {
             ok = false;
             break;
          }
-         ports[i].kind = LEAF_PORT_LOCAL;
-         vlog_fill_leaf_local_port(mc, d, wrap_idx, port_width, &ports[i]);
-         continue;
+         if (vlog_kind(d) == V_NET_DECL) {
+            ports[i].kind = LEAF_PORT_LOCAL;
+            vlog_fill_leaf_local_port(mc, d, wrap_idx, port_width, &ports[i]);
+            continue;
+         }
+         if (sv_elab_only && vlog_kind(d) == V_VAR_DECL) {
+            ports[i].kind          = LEAF_PORT_LOCAL;
+            ports[i].res_idx       = LEAF_RES_NONE;
+            ports[i].init_val      = port_type_vec2 ? 0 : (uint8_t)LOGIC_X;
+            ports[i].elem_size     = 1;
+            ports[i].wrap_decl_idx = wrap_idx;
+            ports[i].sig_flags     = NET_F_R_IDENT | SIG_F_INIT_EVENT;
+            ports[i].bit_offset    = (int32_t)port_width;
+            continue;
+         }
+         ok = false;
+         break;
       }
 
       if (vlog_port_map_has_paths(v, port, 0)) {

@@ -25,6 +25,7 @@
 #include "ident.h"
 #include "jit/jit-cache.h"
 #include "lib.h"
+#include "mir/mir-leaf.h"
 #include "mir/mir-node.h"
 #include "mir/mir-persist.h"
 #include "mir/mir-priv.h"
@@ -193,6 +194,8 @@ void mir_persist_fp_collect(mir_persist_fp_t *fp, uint8_t digest[32],
       flags |= MIR_FP_SVSIM_STRICT;
    if (opt_get_int(OPT_TWO_STATE_TIME0) && fp->two_state != TWO_STATE_OFF)
       flags |= MIR_FP_2STATE_TIME0;
+   if (!mir_leaf_desc_enabled())
+      flags |= MIR_FP_NO_LEAF_DESC;
 
    if (!elab_default) {
       if (access_is_full(NULL))
@@ -1530,6 +1533,19 @@ bool mir_persist_write_file(const char *path, tree_t top, mir_context_t *mc,
    vlog_lower_export_persist_state(mc, &vstate);
    wr_scan_vlog_state(&tabs, &vstate);
 
+   // Pre-scan leaf-cell descriptor table (idents only, no object relocations)
+   const mir_leaf_table_t *lt = mc->leaf_table;
+   if (lt != NULL) {
+      for (uint32_t i = 0; i < lt->nres_fns; i++) {
+         (void)wr_str(&tabs, lt->res_fns[i].pkg_name);
+         (void)wr_str(&tabs, lt->res_fns[i].var_name);
+      }
+      for (uint32_t i = 0; i < lt->ndescs; i++) {
+         (void)wr_str(&tabs, lt->descs[i].qual);
+         (void)wr_str(&tabs, lt->descs[i].body_name);
+      }
+   }
+
    if (tabs.abort_non_persist) {
       ok = false;
       goto cleanup;
@@ -1763,6 +1779,66 @@ bool mir_persist_write_file(const char *path, tree_t top, mir_context_t *mc,
    for (unsigned i = 0; i < vstate.ngen_parents; i++) {
       pb_wr_uint(&toc_buf, wr_str_ro(&tabs, vstate.gen_parents[i].qual));
       pb_wr_uint(&toc_buf, wr_str_ro(&tabs, vstate.gen_parents[i].parent));
+   }
+
+   // Leaf-cell descriptor table (5 flat arrays)
+   const uint32_t leaf_nres   = lt != NULL ? lt->nres_fns : 0u;
+   const uint32_t leaf_nparts = lt != NULL ? lt->nparts   : 0u;
+   const uint32_t leaf_nlinks = lt != NULL ? lt->nlinks   : 0u;
+   const uint32_t leaf_nports = lt != NULL ? lt->nports   : 0u;
+   const uint32_t leaf_ndescs = lt != NULL ? lt->ndescs   : 0u;
+
+   pb_wr_uint(&toc_buf, leaf_nres);
+   for (uint32_t i = 0; i < leaf_nres; i++) {
+      pb_wr_uint(&toc_buf, wr_str_ro(&tabs, lt->res_fns[i].pkg_name));
+      pb_wr_uint(&toc_buf, wr_str_ro(&tabs, lt->res_fns[i].var_name));
+   }
+
+   pb_wr_uint(&toc_buf, leaf_nparts);
+   for (uint32_t i = 0; i < leaf_nparts; i++) {
+      const leaf_part_t *lp = &lt->parts[i];
+      pb_wr_u8(&toc_buf, lp->hops);
+      pb_wr_u16(&toc_buf, lp->slot);
+      pb_wr_int(&toc_buf, lp->bit_offset);
+   }
+
+   pb_wr_uint(&toc_buf, leaf_nlinks);
+   for (uint32_t i = 0; i < leaf_nlinks; i++) {
+      const leaf_link_t *ll = &lt->links[i];
+      pb_wr_u64(&toc_buf, ll->starts);
+      pb_wr_u64(&toc_buf, ll->const_mask);
+      pb_wr_u64(&toc_buf, ll->const_a);
+      pb_wr_u64(&toc_buf, ll->const_b);
+      pb_wr_uint(&toc_buf, ll->part_base);
+      pb_wr_u16(&toc_buf, ll->nparts);
+      pb_wr_u16(&toc_buf, ll->width);
+   }
+
+   pb_wr_uint(&toc_buf, leaf_nports);
+   for (uint32_t i = 0; i < leaf_nports; i++) {
+      const leaf_port_t *lp = &lt->ports[i];
+      pb_wr_u8(&toc_buf, lp->kind);
+      pb_wr_u8(&toc_buf, lp->hops);
+      pb_wr_u8(&toc_buf, lp->res_idx);
+      pb_wr_u8(&toc_buf, lp->link_dir);
+      pb_wr_u8(&toc_buf, lp->init_val);
+      pb_wr_u8(&toc_buf, lp->elem_size);
+      pb_wr_u16(&toc_buf, lp->slot);
+      pb_wr_u16(&toc_buf, lp->wrap_decl_idx);
+      pb_wr_u32(&toc_buf, lp->sig_flags);
+      pb_wr_int(&toc_buf, lp->bit_offset);
+      pb_wr_uint(&toc_buf, lp->link_idx);
+   }
+
+   pb_wr_uint(&toc_buf, leaf_ndescs);
+   for (uint32_t i = 0; i < leaf_ndescs; i++) {
+      const leaf_desc_t *ld = &lt->descs[i];
+      pb_wr_uint(&toc_buf, wr_str_ro(&tabs, ld->qual));
+      pb_wr_uint(&toc_buf, wr_str_ro(&tabs, ld->body_name));
+      pb_wr_uint(&toc_buf, ld->port_base);
+      pb_wr_u16(&toc_buf, ld->nports);
+      pb_wr_u16(&toc_buf, ld->flags);
+      pb_wr_u32(&toc_buf, ld->param_vec2_mask);
    }
 
    // Lazy stubs directory
@@ -2690,6 +2766,7 @@ bool mir_persist_load_file(const char *path, mir_context_t *mc, tree_t top,
    } rd_defer_t;
 
    rd_defer_t *defers = NULL;
+   mir_leaf_table_t *leaf_tab = NULL;
    mir_persist_t *p = xcalloc(sizeof(mir_persist_t));
    p->fd = fd;
    p->total_units = hdr.nunits;
@@ -2891,6 +2968,116 @@ bool mir_persist_load_file(const char *path, mir_context_t *mc, tree_t top,
       goto fail;
    }
 
+   // Leaf-cell descriptor table (5 flat arrays)
+   const uint32_t leaf_nres = (uint32_t)pb_rd_uint(&tr);
+   if (!tr.err && leaf_nres > 0) {
+      if (leaf_nres >= LEAF_RES_NONE)
+         tr.err = true;
+      else {
+         leaf_tab = xcalloc(sizeof(mir_leaf_table_t));
+         leaf_tab->nres_fns = leaf_nres;
+         leaf_tab->max_res_fns = leaf_nres;
+         leaf_tab->res_fns = xcalloc_array(leaf_nres, sizeof(leaf_res_fn_t));
+         for (uint32_t i = 0; i < leaf_nres && !tr.err; i++) {
+            leaf_tab->res_fns[i].pkg_name = rd_str(p, &tr);
+            leaf_tab->res_fns[i].var_name = rd_str(p, &tr);
+            if (!tr.err && (leaf_tab->res_fns[i].pkg_name == NULL
+                            || leaf_tab->res_fns[i].var_name == NULL))
+               tr.err = true;
+         }
+      }
+   }
+
+   const uint32_t leaf_nparts = !tr.err ? (uint32_t)pb_rd_uint(&tr) : 0u;
+   if (!tr.err && leaf_nparts > 0) {
+      if (leaf_tab == NULL)
+         leaf_tab = xcalloc(sizeof(mir_leaf_table_t));
+      leaf_tab->nparts = leaf_nparts;
+      leaf_tab->max_parts = leaf_nparts;
+      leaf_tab->parts = xcalloc_array(leaf_nparts, sizeof(leaf_part_t));
+      for (uint32_t i = 0; i < leaf_nparts && !tr.err; i++) {
+         leaf_tab->parts[i].hops       = pb_rd_u8(&tr);
+         leaf_tab->parts[i].slot       = pb_rd_u16(&tr);
+         leaf_tab->parts[i].bit_offset = (int32_t)pb_rd_int(&tr);
+      }
+   }
+
+   const uint32_t leaf_nlinks = !tr.err ? (uint32_t)pb_rd_uint(&tr) : 0u;
+   if (!tr.err && leaf_nlinks > 0) {
+      if (leaf_tab == NULL)
+         leaf_tab = xcalloc(sizeof(mir_leaf_table_t));
+      leaf_tab->nlinks = leaf_nlinks;
+      leaf_tab->max_links = leaf_nlinks;
+      leaf_tab->links = xcalloc_array(leaf_nlinks, sizeof(leaf_link_t));
+      for (uint32_t i = 0; i < leaf_nlinks && !tr.err; i++) {
+         leaf_link_t *ll = &leaf_tab->links[i];
+         ll->starts     = pb_rd_u64(&tr);
+         ll->const_mask = pb_rd_u64(&tr);
+         ll->const_a    = pb_rd_u64(&tr);
+         ll->const_b    = pb_rd_u64(&tr);
+         ll->part_base  = (uint32_t)pb_rd_uint(&tr);
+         ll->nparts     = pb_rd_u16(&tr);
+         ll->width      = pb_rd_u16(&tr);
+         if (!tr.err && (uint64_t)ll->part_base + ll->nparts > leaf_nparts)
+            tr.err = true;
+      }
+   }
+
+   const uint32_t leaf_nports = !tr.err ? (uint32_t)pb_rd_uint(&tr) : 0u;
+   if (!tr.err && leaf_nports > 0) {
+      if (leaf_tab == NULL)
+         leaf_tab = xcalloc(sizeof(mir_leaf_table_t));
+      leaf_tab->nports = leaf_nports;
+      leaf_tab->max_ports = leaf_nports;
+      leaf_tab->ports = xcalloc_array(leaf_nports, sizeof(leaf_port_t));
+      for (uint32_t i = 0; i < leaf_nports && !tr.err; i++) {
+         leaf_port_t *lp = &leaf_tab->ports[i];
+         lp->kind          = pb_rd_u8(&tr);
+         lp->hops          = pb_rd_u8(&tr);
+         lp->res_idx       = pb_rd_u8(&tr);
+         lp->link_dir      = pb_rd_u8(&tr);
+         lp->init_val      = pb_rd_u8(&tr);
+         lp->elem_size     = pb_rd_u8(&tr);
+         lp->slot          = pb_rd_u16(&tr);
+         lp->wrap_decl_idx = pb_rd_u16(&tr);
+         lp->sig_flags     = pb_rd_u32(&tr);
+         lp->bit_offset    = (int32_t)pb_rd_int(&tr);
+         lp->link_idx      = (uint32_t)pb_rd_uint(&tr);
+         if (!tr.err) {
+            if (lp->res_idx != LEAF_RES_NONE && lp->res_idx >= leaf_nres)
+               tr.err = true;
+            if (lp->kind == LEAF_PORT_LINK && lp->link_idx >= leaf_nlinks)
+               tr.err = true;
+         }
+      }
+   }
+
+   const uint32_t leaf_ndescs = !tr.err ? (uint32_t)pb_rd_uint(&tr) : 0u;
+   if (!tr.err && leaf_ndescs > 0) {
+      if (leaf_tab == NULL)
+         leaf_tab = xcalloc(sizeof(mir_leaf_table_t));
+      leaf_tab->ndescs = leaf_ndescs;
+      leaf_tab->max_descs = leaf_ndescs;
+      leaf_tab->descs = xcalloc_array(leaf_ndescs, sizeof(leaf_desc_t));
+      for (uint32_t i = 0; i < leaf_ndescs && !tr.err; i++) {
+         leaf_desc_t *ld = &leaf_tab->descs[i];
+         ld->qual            = rd_str(p, &tr);
+         ld->body_name       = rd_str(p, &tr);
+         ld->port_base       = (uint32_t)pb_rd_uint(&tr);
+         ld->nports          = pb_rd_u16(&tr);
+         ld->flags           = pb_rd_u16(&tr);
+         ld->param_vec2_mask = pb_rd_u32(&tr);
+         if (!tr.err && (ld->qual == NULL || ld->body_name == NULL
+                         || (uint64_t)ld->port_base + ld->nports > leaf_nports))
+            tr.err = true;
+      }
+   }
+
+   if (tr.err) {
+      vlog_lower_free_persist_state(&vs);
+      goto fail;
+   }
+
    // Lazy stubs directory
    const uint32_t nlazy = (uint32_t)pb_rd_uint(&tr);
    if (tr.err || nlazy != hdr.nlazy) {
@@ -3000,6 +3187,13 @@ bool mir_persist_load_file(const char *path, mir_context_t *mc, tree_t top,
    vlog_lower_import_persist_state(mc, &vs);
    vlog_lower_free_persist_state(&vs);
 
+   if (leaf_tab != NULL) {
+      mir_leaf_table_rebuild_index(leaf_tab);
+      mir_leaf_table_free(mc->leaf_table);
+      mc->leaf_table = leaf_tab;
+      leaf_tab = NULL;
+   }
+
    mc->persist = p;
    free(defers);
    free(eager_raw);
@@ -3007,6 +3201,7 @@ bool mir_persist_load_file(const char *path, mir_context_t *mc, tree_t top,
    return true;
 
  fail:
+   mir_leaf_table_free(leaf_tab);
    free(defers);
    mir_persist_free(p);
    free(eager_raw);
