@@ -26570,9 +26570,11 @@ static vlog_node_t p_timing_check_condition(void)
       return p_scalar_timing_check_condition();
 }
 
-// The terminals of the events of a $setuphold or $recrem keep their
-// selects as they are copied to the delayed signals
-static bool tcheck_keep_select = false;
+// The terminals of the events of a timing check keep their selects: they
+// name the bits that are watched and are copied to the delayed signals
+static bool tcheck_keep_select = true;
+
+static vlog_node_t dly_number(double v);
 
 static vlog_node_t p_timing_check_event(void)
 {
@@ -26598,24 +26600,7 @@ static vlog_node_t p_timing_check_event(void)
    return v;
 }
 
-static vlog_node_t p_controlled_timing_check_event(void)
-{
-   // timing_check_event_control specify_terminal_descriptor
-   //    [ &&& timing_check_condition ]
-
-   BEGIN("controlled timing check event");
-
-   p_timing_check_event_control();
-
-   (void)p_specify_terminal_descriptor(false);
-
-   if (optional(tTRPLAMP))
-      p_timing_check_condition();
-
-   return NULL;
-}
-
-static void p_notifier(vlog_node_t tcheck)
+static vlog_node_t p_notifier(void)
 {
    // notifier ::= variable_identifier
    //
@@ -26623,14 +26608,14 @@ static void p_notifier(vlog_node_t tcheck)
    // is left unchanged (1800-2017 section 31.6)
 
    if (peek() != tID)
-      return;
+      return NULL;
 
    const loc_t loc = state.last_loc;
    ident_t id = p_identifier();
 
    vlog_node_t decl = vlog_symtab_query(symtab, id);
    if (decl == NULL || vlog_kind(decl) != V_VAR_DECL)
-      return;
+      return NULL;
 
    vlog_node_t ref = vlog_new(V_REF);
    vlog_set_ident(ref, id);
@@ -26678,7 +26663,7 @@ static void p_notifier(vlog_node_t tcheck)
    vlog_set_value(assign, toggle);
    vlog_set_loc(assign, &loc);
 
-   vlog_add_param(tcheck, assign);
+   return assign;
 }
 
 static vlog_node_t p_setup_or_hold_timing_check(void)
@@ -26712,8 +26697,11 @@ static vlog_node_t p_setup_or_hold_timing_check(void)
    consume(tCOMMA);
    vlog_add_param(v, p_mintypmax_expression());
 
-   if (optional(tCOMMA))
-      p_notifier(v);
+   if (optional(tCOMMA)) {
+      vlog_node_t ntf = p_notifier();
+      if (ntf != NULL)
+         vlog_add_param(v, ntf);
+   }
 
    consume(tRPAREN);
    consume(tSEMI);
@@ -26758,8 +26746,11 @@ static vlog_node_t p_recovery_or_removal_timing_check(void)
 
    vlog_add_param(v, p_mintypmax_expression());
 
-   if (optional(tCOMMA))
-      p_notifier(v);
+   if (optional(tCOMMA)) {
+      vlog_node_t ntf = p_notifier();
+      if (ntf != NULL)
+         vlog_add_param(v, ntf);
+   }
 
    consume(tRPAREN);
    consume(tSEMI);
@@ -26773,32 +26764,49 @@ static vlog_node_t p_width_timing_check(void)
 {
    // $width ( controlled_reference_event , timing_check_limit , threshold
    //   [ , [ notifier ] ] ) ;
+   //
+   // The reference event must name an edge, which sem checks.  The
+   // threshold is zero if it is omitted.
 
    BEGIN("width timing check");
 
    consume(tDLRWIDTH);
    consume(tLPAREN);
 
-   (void)p_controlled_timing_check_event();
+   vlog_node_t v = vlog_new(V_TCHECK);
+   vlog_set_subkind(v, V_TCHECK_WIDTH);
+   vlog_set_ival(v, time_ival());
+
+   vlog_add_param(v, p_timing_check_event());
 
    consume(tCOMMA);
 
-   (void)p_mintypmax_expression();
+   vlog_add_param(v, p_mintypmax_expression());
 
-   // The threshold may be omitted when there is no notifier
+   vlog_node_t threshold = NULL;
+   vlog_node_t ntf = NULL;
    if (optional(tCOMMA)) {
-      (void)p_constant_expression();
+      if (not_at_token(tCOMMA, tRPAREN))
+         threshold = p_constant_expression();
 
-      if (optional(tCOMMA)) {
-         if (peek() == tID)
-            p_identifier();
-      }
+      if (optional(tCOMMA))
+         ntf = p_notifier();
    }
+
+   if (threshold == NULL)
+      threshold = dly_number(0.0);
+
+   vlog_add_param(v, threshold);
+
+   if (ntf != NULL)
+      vlog_add_param(v, ntf);
 
    consume(tRPAREN);
    consume(tSEMI);
 
-   return NULL;
+   vlog_set_loc(v, CURRENT_LOC);
+
+   return v;
 }
 
 static vlog_node_t p_skew_or_nochange_timing_check(void)
@@ -26817,34 +26825,51 @@ static vlog_node_t p_skew_or_nochange_timing_check(void)
    // $nochange ( reference_event , data_event , start_edge_offset ,
    //   end_edge_offset [ , [ notifier ] ] ) ;
    //
-   // These checks are parsed but not modelled, as $width and $period
+   // Only $skew is modelled, the others are parsed and ignored with a
+   // warning
 
    BEGIN("skew/nochange timing check");
 
    int nlimits, nflags;
-   switch (one_of(tDLRSKEW, tDLRTIMESKEW, tDLRFULLSKEW, tDLRNOCHANGE)) {
-   case tDLRSKEW:     nlimits = 1; nflags = 0; break;
-   case tDLRTIMESKEW: nlimits = 1; nflags = 2; break;
-   case tDLRFULLSKEW: nlimits = 2; nflags = 2; break;
-   default:           nlimits = 2; nflags = 0; break;
+   const char *name;
+   const token_t which = one_of(tDLRSKEW, tDLRTIMESKEW, tDLRFULLSKEW,
+                                tDLRNOCHANGE);
+   switch (which) {
+   case tDLRSKEW:     nlimits = 1; nflags = 0; name = "$skew"; break;
+   case tDLRTIMESKEW: nlimits = 1; nflags = 2; name = "$timeskew"; break;
+   case tDLRFULLSKEW: nlimits = 2; nflags = 2; name = "$fullskew"; break;
+   default:           nlimits = 2; nflags = 0; name = "$nochange"; break;
    }
+
+   const loc_t where = state.last_loc;
+   const bool modelled = which == tDLRSKEW;
 
    consume(tLPAREN);
 
-   (void)p_timing_check_event();
+   vlog_node_t v = NULL;
+   if (modelled) {
+      v = vlog_new(V_TCHECK);
+      vlog_set_subkind(v, V_TCHECK_SKEW);
+      vlog_set_ival(v, time_ival());
+   }
+
+   vlog_node_t e0 = p_timing_check_event();
 
    consume(tCOMMA);
 
-   (void)p_timing_check_event();
+   vlog_node_t e1 = p_timing_check_event();
 
+   vlog_node_t limit = NULL;
    for (int i = 0; i < nlimits; i++) {
       consume(tCOMMA);
-      (void)p_mintypmax_expression();
+      vlog_node_t l = p_mintypmax_expression();
+      if (i == 0)
+         limit = l;
    }
 
+   vlog_node_t ntf = NULL;
    if (optional(tCOMMA)) {
-      if (peek() == tID)
-         p_identifier();   // Notifier
+      ntf = p_notifier();
 
       for (int i = 0; i < nflags && optional(tCOMMA); i++) {
          if (not_at_token(tCOMMA, tRPAREN))
@@ -26855,7 +26880,26 @@ static vlog_node_t p_skew_or_nochange_timing_check(void)
    consume(tRPAREN);
    consume(tSEMI);
 
-   return NULL;
+   if (!modelled) {
+      static bool warned[4];
+      const int idx = which - tDLRSKEW;
+      if (idx >= 0 && idx < 4 && !warned[idx]) {
+         warned[idx] = true;
+         warn_at(&where, "the %s timing check is not supported and is "
+                 "ignored", name);
+      }
+      return NULL;
+   }
+
+   vlog_add_param(v, e0);
+   vlog_add_param(v, e1);
+   vlog_add_param(v, limit);
+   if (ntf != NULL)
+      vlog_add_param(v, ntf);
+
+   vlog_set_loc(v, CURRENT_LOC);
+
+   return v;
 }
 
 static void p_showcancelled_declaration(void)
@@ -27191,21 +27235,28 @@ static vlog_node_t p_period_timing_check(void)
    consume(tDLRPERIOD);
    consume(tLPAREN);
 
-   (void)p_controlled_timing_check_event();
+   vlog_node_t v = vlog_new(V_TCHECK);
+   vlog_set_subkind(v, V_TCHECK_PERIOD);
+   vlog_set_ival(v, time_ival());
+
+   vlog_add_param(v, p_timing_check_event());
 
    consume(tCOMMA);
 
-   (void)p_mintypmax_expression();
+   vlog_add_param(v, p_mintypmax_expression());
 
    if (optional(tCOMMA)) {
-      if (peek() == tID)
-         p_identifier();
+      vlog_node_t ntf = p_notifier();
+      if (ntf != NULL)
+         vlog_add_param(v, ntf);
    }
 
    consume(tRPAREN);
    consume(tSEMI);
 
-   return NULL;
+   vlog_set_loc(v, CURRENT_LOC);
+
+   return v;
 }
 
 static vlog_node_t p_setuphold_or_recrem_timing_check(void)
@@ -27215,21 +27266,34 @@ static vlog_node_t p_setuphold_or_recrem_timing_check(void)
    //    [ , [ timecheck_condition ] [ , [ delayed_reference ]
    //    [ , [ delayed_data ] ] ] ] ] ] ) ;
    //
-   // The check is not modelled but the delayed reference and data
-   // signals, which other logic may depend on, are
+   // The node has the parameters reference event, data event, setup and
+   // hold limit, delayed reference and delayed data signal, then the
+   // notifier if there is one.  The delayed signals are the signals of
+   // the events themselves when they are not given.  The timestamp and
+   // timecheck conditions are parsed and ignored.
 
    BEGIN("setuphold/recrem timing check");
 
-   one_of(tDLRSETUPHOLD, tDLRRECREM);
+   vlog_tcheck_kind_t subkind;
+   switch (one_of(tDLRSETUPHOLD, tDLRRECREM)) {
+   case tDLRSETUPHOLD:
+      subkind = V_TCHECK_SETUPHOLD;
+      break;
+   default:
+      subkind = V_TCHECK_RECREM;
+      break;
+   }
    consume(tLPAREN);
 
-   tcheck_keep_select = true;
+   vlog_node_t v = vlog_new(V_TCHECK);
+   vlog_set_subkind(v, subkind);
+   vlog_set_ival(v, time_ival());
+
    vlog_node_t e_ref = p_timing_check_event();
 
    consume(tCOMMA);
 
    vlog_node_t e_data = p_timing_check_event();
-   tcheck_keep_select = false;
 
    consume(tCOMMA);
 
@@ -27239,11 +27303,10 @@ static vlog_node_t p_setuphold_or_recrem_timing_check(void)
 
    vlog_node_t hold = p_mintypmax_expression();
 
-   vlog_node_t d_ref = NULL, d_data = NULL;
+   vlog_node_t d_ref = NULL, d_data = NULL, ntf = NULL;
 
    if (optional(tCOMMA)) {
-      if (peek() == tID)
-         p_identifier(); // notifier
+      ntf = p_notifier();
 
       if (optional(tCOMMA)) {
          if (not_at_token(tCOMMA, tRPAREN))
@@ -27269,10 +27332,28 @@ static vlog_node_t p_setuphold_or_recrem_timing_check(void)
    consume(tRPAREN);
    consume(tSEMI);
 
-   dly_note_check(tcheck_terminal(e_ref), tcheck_terminal(e_data),
-                  d_ref, d_data, setup, hold);
+   vlog_node_t t_ref = tcheck_terminal(e_ref);
+   vlog_node_t t_data = tcheck_terminal(e_data);
 
-   return NULL;
+   dly_note_check(t_ref, t_data, d_ref, d_data, setup, hold);
+
+   if (d_ref == NULL)
+      d_ref = vlog_copy(t_ref, path_copy_pred, NULL);
+   if (d_data == NULL)
+      d_data = vlog_copy(t_data, path_copy_pred, NULL);
+
+   vlog_add_param(v, e_ref);
+   vlog_add_param(v, e_data);
+   vlog_add_param(v, setup);
+   vlog_add_param(v, hold);
+   vlog_add_param(v, d_ref);
+   vlog_add_param(v, d_data);
+   if (ntf != NULL)
+      vlog_add_param(v, ntf);
+
+   vlog_set_loc(v, CURRENT_LOC);
+
+   return v;
 }
 
 static vlog_node_t p_system_timing_check(void)
@@ -27420,7 +27501,6 @@ static void p_specify_item(vlog_node_t parent)
    case tDLRNOCHANGE:
       {
          vlog_node_t tcheck = p_system_timing_check();
-         // TODO: Remove once all timing checks are supported.
          if (tcheck != NULL)
             vlog_add_stmt(parent, tcheck);
       }

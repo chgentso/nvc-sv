@@ -6044,6 +6044,10 @@ static void vlog_check_tcheck_event(vlog_node_t v)
    if (vlog_kind(val) == V_EVENT)
       val = vlog_value(val);
 
+   // A bit or part select names the bits that are watched
+   while (vlog_kind(val) == V_BIT_SELECT || vlog_kind(val) == V_PART_SELECT)
+      val = vlog_value(val);
+
    assert(vlog_kind(val) == V_REF);
    vlog_node_t ref = vlog_ref(val);
    vlog_kind_t ref_kind = vlog_kind(ref);
@@ -6066,32 +6070,67 @@ static void vlog_check_tcheck_event(vlog_node_t v)
       vlog_check_expr(cond);
 }
 
+static void vlog_check_tcheck_limit(vlog_node_t limit)
+{
+   type_mask_t tmask = vlog_check_expr(limit);
+
+   if ((tmask & TM_CONST) == 0) {
+      diag_t *d = diag_new(DIAG_ERROR, vlog_loc(limit));
+      diag_printf(d, "not a constant expression");
+      diag_hint(d, vlog_loc(limit), "have '%s'", type_mask_str(tmask));
+      diag_emit(d);
+   }
+}
+
+static void vlog_check_tcheck_edge(vlog_node_t event)
+{
+   // The data event of $width and $period is derived from the reference
+   // event which must therefore be an edge (1800-2017 31.4.4, 31.4.5)
+
+   vlog_node_t ev = vlog_param(event, 0);
+   if (vlog_kind(ev) != V_EVENT || vlog_subkind(ev) == V_EVENT_LEVEL) {
+      diag_t *d = diag_new(DIAG_ERROR, vlog_loc(event));
+      diag_printf(d, "the reference event of this timing check must be an "
+                  "edge specification");
+      diag_emit(d);
+   }
+}
+
 static void vlog_check_tcheck(vlog_node_t v)
 {
    vlog_tcheck_kind_t kind = vlog_subkind(v);
 
+   // Events, then limits, the rest are delayed signals or the notifier
+   int nevents, nlimits;
    switch (kind) {
    case V_TCHECK_SETUP:
    case V_TCHECK_HOLD:
-      {
-         vlog_check_tcheck_event(vlog_param(v, 0));
-         vlog_check_tcheck_event(vlog_param(v, 1));
-
-         vlog_node_t limit = vlog_param(v, 2);
-         type_mask_t tmask = vlog_check_expr(limit);
-
-         if ((tmask & TM_CONST) == 0) {
-            diag_t *d = diag_new(DIAG_ERROR, vlog_loc(limit));
-            diag_printf(d, "not a constant expression");
-            diag_hint(d, vlog_loc(limit), "have '%s'", type_mask_str(tmask));
-            diag_emit(d);
-         }
-      }
+   case V_TCHECK_RECOVERY:
+   case V_TCHECK_REMOVAL:
+   case V_TCHECK_SKEW:
+      nevents = 2, nlimits = 1;
       break;
-
+   case V_TCHECK_SETUPHOLD:
+   case V_TCHECK_RECREM:
+      nevents = 2, nlimits = 2;
+      break;
+   case V_TCHECK_WIDTH:
+      nevents = 1, nlimits = 2;   // Limit and threshold
+      vlog_check_tcheck_edge(vlog_param(v, 0));
+      break;
+   case V_TCHECK_PERIOD:
+      nevents = 1, nlimits = 1;
+      vlog_check_tcheck_edge(vlog_param(v, 0));
+      break;
    default:
-      break;
+      return;
    }
+
+   for (int i = 0; i < nevents; i++)
+      vlog_check_tcheck_event(vlog_param(v, i));
+
+   for (int i = 0; i < nlimits; i++)
+      vlog_check_tcheck_limit(vlog_param(v, nevents + i));
 }
 
 static void vlog_check_path_const(vlog_node_t e)

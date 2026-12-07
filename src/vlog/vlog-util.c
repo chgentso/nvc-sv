@@ -3708,6 +3708,14 @@ bool vlog_tcheck_inert(vlog_node_t v)
    case V_TCHECK_RECOVERY:
    case V_TCHECK_REMOVAL:
       return vlog_params(v) >= 3 && vlog_const_zero(vlog_param(v, 2), 0);
+   case V_TCHECK_SETUPHOLD:
+   case V_TCHECK_RECREM:
+      return vlog_params(v) >= 4 && vlog_const_zero(vlog_param(v, 2), 0)
+         && vlog_const_zero(vlog_param(v, 3), 0);
+   case V_TCHECK_WIDTH:
+   case V_TCHECK_PERIOD:
+      // Every width is at least a zero limit
+      return vlog_params(v) >= 2 && vlog_const_zero(vlog_param(v, 1), 0);
    default:
       return false;
    }

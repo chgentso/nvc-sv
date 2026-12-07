@@ -42919,30 +42919,55 @@ static mir_value_t vlog_lower_edge_step(vlog_gen_t *g, bool posedge,
                           MIR_NULL_STAMP, args, 2);
 }
 
-static mir_value_t vlog_lower_tcheck_event(vlog_gen_t *g, vlog_node_t v)
+static mir_value_t vlog_lower_tcheck_event_as(vlog_gen_t *g, vlog_node_t v,
+                                              int force)
 {
+   // True if the event occurred in this time step.  FORCE is a different
+   // edge to test for in place of the one written, or -1.
    assert (vlog_kind(v) == V_TCHECK_EVENT);
 
    vlog_node_t sig = vlog_param(v, 0);
 
-   mir_value_t cond;
-   if (vlog_kind(sig) == V_EVENT && vlog_subkind(sig) != V_EVENT_LEVEL) {
-      cond = vlog_lower_edge_step(g, vlog_subkind(sig) == V_EVENT_POSEDGE,
-                                  vlog_value(sig));
+   int kind = V_EVENT_LEVEL;
+   if (vlog_kind(sig) == V_EVENT) {
+      kind = vlog_subkind(sig);
+      sig = vlog_value(sig);
    }
-   else {
-      if (vlog_kind(sig) == V_EVENT)
-         sig = vlog_value(sig);
 
-      mir_type_t t_offset = mir_offset_type(g->mu);
-      mir_type_t t_time = mir_time_type(g->mu);
-      mir_value_t t_zero = mir_const(g->mu, t_time, 0);
+   if (force >= 0)
+      kind = force;
 
-      vlog_select_t lvalue = vlog_lower_select(g, sig);
-      int total_size = vlog_whole_size(g, sig, &lvalue);
-      mir_value_t count = mir_const(g->mu, t_offset, total_size);
-      mir_value_t last_event = mir_build_last_event(g->mu, lvalue.obj, count);
-      cond = mir_build_cmp(g->mu, MIR_CMP_EQ, last_event, t_zero);
+   mir_value_t cond;
+   switch (kind) {
+   case V_EVENT_POSEDGE:
+   case V_EVENT_NEGEDGE:
+      cond = vlog_lower_edge_step(g, kind == V_EVENT_POSEDGE, sig);
+      break;
+   case V_EVENT_EDGE:
+      cond = mir_build_or(g->mu, vlog_lower_edge_step(g, true, sig),
+                          vlog_lower_edge_step(g, false, sig));
+      break;
+   default:
+      {
+         mir_type_t t_offset = mir_offset_type(g->mu);
+         mir_type_t t_time = mir_time_type(g->mu);
+         mir_value_t t_zero = mir_const(g->mu, t_time, 0);
+
+         vlog_select_t lvalue = vlog_lower_select(g, sig);
+         mir_value_t nets = lvalue.obj, count;
+         if (vlog_kind(sig) == V_REF) {
+            int total_size = vlog_whole_size(g, sig, &lvalue);
+            count = mir_const(g->mu, t_offset, total_size);
+         }
+         else {
+            // The bits of a select
+            nets = mir_build_array_ref(g->mu, lvalue.obj, lvalue.dst_offset);
+            count = lvalue.count;
+         }
+         mir_value_t last_event = mir_build_last_event(g->mu, nets, count);
+         cond = mir_build_cmp(g->mu, MIR_CMP_EQ, last_event, t_zero);
+      }
+      break;
    }
 
    if (vlog_params(v) > 1) {
@@ -42954,15 +42979,202 @@ static mir_value_t vlog_lower_tcheck_event(vlog_gen_t *g, vlog_node_t v)
    return cond;
 }
 
+static mir_value_t vlog_lower_tcheck_event(vlog_gen_t *g, vlog_node_t v)
+{
+   return vlog_lower_tcheck_event_as(g, v, -1);
+}
+
+static int vlog_tcheck_opposite(vlog_node_t v)
+{
+   // The edge a $width check ends on
+
+   vlog_node_t ev = vlog_param(v, 0);
+   assert(vlog_kind(ev) == V_EVENT);
+
+   switch (vlog_subkind(ev)) {
+   case V_EVENT_POSEDGE: return V_EVENT_NEGEDGE;
+   case V_EVENT_NEGEDGE: return V_EVENT_POSEDGE;
+   default: return V_EVENT_EDGE;
+   }
+}
+
+static vlog_node_t vlog_tcheck_notifier(vlog_node_t tcheck)
+{
+   const int nparams = vlog_params(tcheck);
+   if (nparams > 0 && vlog_kind(vlog_param(tcheck, nparams - 1)) == V_BASSIGN)
+      return vlog_param(tcheck, nparams - 1);
+
+   return NULL;
+}
+
+static mir_value_t vlog_lower_tcheck_limit(vlog_gen_t *g, vlog_node_t tcheck,
+                                           int index)
+{
+   // Limits are the parameters after the events: this is the only place
+   // that reads them
+   return vlog_lower_scaled_time(g, vlog_param(tcheck, index),
+                                 vlog_ival(tcheck));
+}
+
+static void vlog_lower_tcheck_setuphold(vlog_gen_t *g, vlog_node_t tcheck)
+{
+   // $setuphold and $recrem (1800-2017 31.3, 31.9).  The setup and hold
+   // checks are one window around the reference event, which may lie
+   // after it or before it when a limit is negative:
+   //
+   //    -setup < data - ref < hold
+   //
+   // The window is open at the hold limit, and at the setup limit if it is
+   // positive.  The event at the reference time itself belongs to the hold
+   // check, which includes it (31.3.2), so it is a violation if the setup
+   // limit is zero and the hold limit is positive.  The check is made when
+   // the later of the two events occurs, with the time of the last earlier
+   // one.  (The delayed signals shift both events by the delays chosen so
+   // that the limits in terms of them are not negative: the window is the
+   // same.)
+
+   vlog_node_t v_ref = vlog_param(tcheck, 0);
+   vlog_node_t v_data = vlog_param(tcheck, 1);
+   assert(vlog_kind(v_ref) == V_TCHECK_EVENT);
+   assert(vlog_kind(v_data) == V_TCHECK_EVENT);
+
+   mir_value_t trig_ref = vlog_lower_trigger(g, vlog_param(v_ref, 0));
+   mir_value_t trig_data = vlog_lower_trigger(g, vlog_param(v_data, 0));
+
+   mir_value_t trigger = vlog_or_triggers(g, 2, trig_ref, trig_data);
+   assert(!mir_is_null(trigger));
+
+   mir_type_t t_trigger = mir_trigger_type(g->mu);
+   mir_value_t trigger_var =
+      mir_add_var(g->mu, t_trigger, MIR_NULL_STAMP, ident_new("trigger"), 0);
+   mir_build_store(g->mu, trigger_var, trigger);
+
+   mir_type_t t_time = mir_time_type(g->mu);
+   mir_type_t t_bool = mir_bool_type(g->mu);
+   mir_value_t t_zero = mir_const(g->mu, t_time, 0);
+   mir_value_t stamp_var[2], have_var[2];
+   for (int i = 0; i < 2; i++) {
+      stamp_var[i] = mir_add_var(g->mu, t_time, MIR_NULL_STAMP,
+                                 ident_new(i == 0 ? "stamp_ref" : "stamp_data"),
+                                 0);
+      mir_build_store(g->mu, stamp_var[i], t_zero);
+      have_var[i] = mir_add_var(g->mu, t_bool, MIR_NULL_STAMP,
+                                ident_new(i == 0 ? "have_ref" : "have_data"),
+                                0);
+      mir_build_store(g->mu, have_var[i], mir_const(g->mu, t_bool, 0));
+   }
+   mir_build_return(g->mu, MIR_NULL_VALUE);
+
+   mir_block_t start_bb = mir_add_block(g->mu);
+   assert(start_bb.id == 1);
+
+   mir_set_cursor(g->mu, start_bb, MIR_APPEND);
+
+   mir_value_t t = mir_build_load(g->mu, trigger_var);
+   mir_build_sched_event(g->mu, t, MIR_NULL_VALUE);
+
+   mir_block_t wait_bb = mir_add_block(g->mu);
+   mir_build_wait(g->mu, wait_bb);
+   mir_set_cursor(g->mu, wait_bb, MIR_APPEND);
+
+   mir_value_t t2 = mir_build_load(g->mu, trigger_var);
+   mir_build_clear_event(g->mu, t2, MIR_NULL_VALUE);
+
+   ident_t now_func =
+      ident_new("STD.STANDARD.NOW()25STD.STANDARD.DELAY_LENGTH");
+   mir_value_t pkg = mir_build_link_package(g->mu, well_known(W_STD_STANDARD));
+   mir_value_t args[1] = { pkg };
+   mir_value_t now = mir_build_fcall(g->mu, now_func, t_time, MIR_NULL_STAMP,
+                                     args, ARRAY_LEN(args));
+
+   mir_value_t ref_now = vlog_lower_tcheck_event(g, v_ref);
+   mir_value_t data_now = vlog_lower_tcheck_event(g, v_data);
+
+   mir_block_t eval_bb = mir_add_block(g->mu);
+   mir_block_t fire_bb = mir_add_block(g->mu);
+   mir_block_t update_bb = mir_add_block(g->mu);
+   mir_build_cond(g->mu, mir_build_or(g->mu, ref_now, data_now),
+                  eval_bb, start_bb);
+
+   mir_set_cursor(g->mu, eval_bb, MIR_APPEND);
+
+   mir_value_t ref_time = mir_build_select(g->mu, t_time, ref_now, now,
+                                           mir_build_load(g->mu, stamp_var[0]));
+   mir_value_t data_time = mir_build_select(g->mu, t_time, data_now, now,
+                                            mir_build_load(g->mu, stamp_var[1]));
+   mir_value_t have_ref = mir_build_or(g->mu, ref_now,
+                                       mir_build_load(g->mu, have_var[0]));
+   mir_value_t have_data = mir_build_or(g->mu, data_now,
+                                        mir_build_load(g->mu, have_var[1]));
+   mir_value_t valid = mir_build_and(g->mu, have_ref, have_data);
+
+   mir_value_t diff = mir_build_sub(g->mu, t_time, data_time, ref_time);
+
+   // $recrem has the recovery limit first: it applies after the reference
+   // event as the hold limit does, and the removal limit before it
+   const bool recrem = vlog_subkind(tcheck) == V_TCHECK_RECREM;
+   mir_value_t setup = vlog_lower_tcheck_limit(g, tcheck, recrem ? 3 : 2);
+   mir_value_t hold = vlog_lower_tcheck_limit(g, tcheck, recrem ? 2 : 3);
+   mir_value_t lo = mir_build_sub(g->mu, t_time, t_zero, setup);
+
+   mir_value_t setup_pos = mir_build_cmp(g->mu, MIR_CMP_GT, setup, t_zero);
+   mir_value_t lo_open = mir_build_cmp(g->mu, MIR_CMP_GT, diff, lo);
+   mir_value_t lo_closed = mir_build_cmp(g->mu, MIR_CMP_GEQ, diff, lo);
+   mir_value_t lo_ok = mir_build_select(g->mu, t_bool, setup_pos,
+                                        lo_open, lo_closed);
+   mir_value_t hi_ok = mir_build_cmp(g->mu, MIR_CMP_LT, diff, hold);
+   mir_value_t viol = mir_build_and(g->mu, valid,
+                                    mir_build_and(g->mu, lo_ok, hi_ok));
+   mir_build_cond(g->mu, viol, fire_bb, update_bb);
+
+   mir_set_cursor(g->mu, fire_bb, MIR_APPEND);
+
+   // Report the time of the earlier event and the limit that applies on
+   // that side of the reference event
+   mir_value_t before = mir_build_cmp(g->mu, MIR_CMP_LT, diff, t_zero);
+   mir_value_t stamp_display = mir_build_select(g->mu, t_time, ref_now,
+                                                data_time, ref_time);
+   mir_value_t limit_display = mir_build_select(g->mu, t_time, before,
+                                                setup, hold);
+   mir_value_t locus = vlog_debug_locus(g, tcheck);
+   mir_build_tcheck(g->mu, stamp_display, limit_display, locus);
+
+   vlog_node_t ntf = vlog_tcheck_notifier(tcheck);
+   if (ntf != NULL)
+      vlog_lower_blocking_assignment(g, ntf);
+   mir_build_jump(g->mu, update_bb);
+
+   mir_set_cursor(g->mu, update_bb, MIR_APPEND);
+   mir_build_store(g->mu, stamp_var[0], ref_time);
+   mir_build_store(g->mu, stamp_var[1], data_time);
+   mir_build_store(g->mu, have_var[0], have_ref);
+   mir_build_store(g->mu, have_var[1], have_data);
+   mir_build_jump(g->mu, start_bb);
+}
+
 static void vlog_lower_tcheck(vlog_gen_t *g, vlog_node_t tcheck)
 {
    vlog_tcheck_kind_t tkind = vlog_subkind(tcheck);
 
+   // Every other check is a timestamp event, a timecheck event and a
+   // limit: the time of the last timestamp is kept and a timecheck event
+   // compares it with the time now
+   vlog_node_t v_stamp, v_check;
+   int stamp_force = -1, check_force = -1;
+   mir_value_t trigger;
+   bool fail_simul = false;
+
    switch (tkind) {
+   case V_TCHECK_SETUPHOLD:
+   case V_TCHECK_RECREM:
+      vlog_lower_tcheck_setuphold(g, tcheck);
+      return;
+
    case V_TCHECK_SETUP:
    case V_TCHECK_HOLD:
    case V_TCHECK_RECOVERY:
    case V_TCHECK_REMOVAL:
+   case V_TCHECK_SKEW:
       {
          assert(vlog_params(tcheck) >= 3);
 
@@ -42977,91 +43189,153 @@ static void vlog_lower_tcheck(vlog_gen_t *g, vlog_node_t tcheck)
          // The ineqalities convert to:
          //    limit >  check - stamp  >  0
          //    limit >  check - stamp  >= 0
+         //
+         // $skew (31.4.1) is stamped by the reference event and fails when
+         // the data event is more than the limit later.
 
          int stamp_index = (tkind == V_TCHECK_REMOVAL) ? 1 : 0;
          int check_index = (tkind == V_TCHECK_REMOVAL) ? 0 : 1;
 
-         bool fail_simul = (tkind == V_TCHECK_HOLD ||
-                            tkind == V_TCHECK_RECOVERY);
+         fail_simul = (tkind == V_TCHECK_HOLD || tkind == V_TCHECK_RECOVERY);
 
-         vlog_node_t v_stamp = vlog_param(tcheck, stamp_index);
-         vlog_node_t v_check = vlog_param(tcheck, check_index);
-         vlog_node_t v_limit = vlog_param(tcheck, 2);
+         v_stamp = vlog_param(tcheck, stamp_index);
+         v_check = vlog_param(tcheck, check_index);
 
          assert(vlog_kind(v_stamp) == V_TCHECK_EVENT);
          assert(vlog_kind(v_check) == V_TCHECK_EVENT);
 
-         vlog_node_t sig_stamp = vlog_param(v_stamp, 0);
-         vlog_node_t sig_check = vlog_param(v_check, 0);
+         mir_value_t trig_stamp = vlog_lower_trigger(g, vlog_param(v_stamp, 0));
+         mir_value_t trig_check = vlog_lower_trigger(g, vlog_param(v_check, 0));
 
-         mir_value_t trig_stamp = vlog_lower_trigger(g, sig_stamp);
-         mir_value_t trig_check = vlog_lower_trigger(g, sig_check);
+         trigger = vlog_or_triggers(g, 2, trig_stamp, trig_check);
+      }
+      break;
 
-         mir_value_t trigger = vlog_or_triggers(g, 2, trig_stamp, trig_check);
-         assert(!mir_is_null(trigger));
+   case V_TCHECK_WIDTH:
+   case V_TCHECK_PERIOD:
+      {
+         // $width (31.4.4): the stamp is the reference edge, the check the
+         // opposite edge of the same signal.  $period (31.4.5): both are
+         // the reference edge.
+         v_stamp = v_check = vlog_param(tcheck, 0);
+         assert(vlog_kind(v_stamp) == V_TCHECK_EVENT);
 
-         mir_type_t t_trigger = mir_trigger_type(g->mu);
-         mir_value_t trigger_var =
-            mir_add_var(g->mu, t_trigger, MIR_NULL_STAMP, ident_new("trigger"), 0);
-         mir_build_store(g->mu, trigger_var, trigger);
+         if (tkind == V_TCHECK_WIDTH)
+            check_force = vlog_tcheck_opposite(v_stamp);
 
-         mir_type_t t_time = mir_time_type(g->mu);
-         mir_value_t t_zero = mir_const(g->mu, t_time, 0);
-         mir_value_t stamp_var = mir_add_var(g->mu, t_time,  MIR_NULL_STAMP,
-                                             ident_new("stamp"), 0);
-         mir_build_store(g->mu, stamp_var, t_zero);
+         vlog_node_t sig = vlog_param(v_stamp, 0);
+         if (vlog_kind(sig) == V_EVENT)
+            sig = vlog_value(sig);
 
-         // There is no violation until the first stamp event (31.3)
-         mir_type_t t_bool = mir_bool_type(g->mu);
-         mir_value_t stamped_var = mir_add_var(g->mu, t_bool, MIR_NULL_STAMP,
-                                               ident_new("stamped"), 0);
-         mir_build_store(g->mu, stamped_var, mir_const(g->mu, t_bool, 0));
-         mir_build_return(g->mu, MIR_NULL_VALUE);
+         trigger = vlog_lower_trigger(g, sig);
+      }
+      break;
 
-         mir_block_t start_bb = mir_add_block(g->mu);
-         assert(start_bb.id == 1);
+   default:
+      return;
+   }
 
-         mir_set_cursor(g->mu, start_bb, MIR_APPEND);
+   assert(!mir_is_null(trigger));
 
-         mir_value_t t = mir_build_load(g->mu, trigger_var);
-         mir_build_sched_event(g->mu, t, MIR_NULL_VALUE);
+   mir_type_t t_trigger = mir_trigger_type(g->mu);
+   mir_value_t trigger_var =
+      mir_add_var(g->mu, t_trigger, MIR_NULL_STAMP, ident_new("trigger"), 0);
+   mir_build_store(g->mu, trigger_var, trigger);
 
-         mir_block_t wait_bb = mir_add_block(g->mu);
-         mir_build_wait(g->mu, wait_bb);
-         mir_set_cursor(g->mu, wait_bb, MIR_APPEND);
+   mir_type_t t_time = mir_time_type(g->mu);
+   mir_value_t t_zero = mir_const(g->mu, t_time, 0);
+   mir_value_t stamp_var = mir_add_var(g->mu, t_time,  MIR_NULL_STAMP,
+                                       ident_new("stamp"), 0);
+   mir_build_store(g->mu, stamp_var, t_zero);
 
-         mir_value_t t2 = mir_build_load(g->mu, trigger_var);
-         mir_build_clear_event(g->mu, t2, MIR_NULL_VALUE);
+   // There is no violation until the first stamp event (31.3)
+   mir_type_t t_bool = mir_bool_type(g->mu);
+   mir_value_t stamped_var = mir_add_var(g->mu, t_bool, MIR_NULL_STAMP,
+                                         ident_new("stamped"), 0);
+   mir_build_store(g->mu, stamped_var, mir_const(g->mu, t_bool, 0));
+   mir_build_return(g->mu, MIR_NULL_VALUE);
 
-         // Get current time
-         ident_t now_func =
-            ident_new("STD.STANDARD.NOW()25STD.STANDARD.DELAY_LENGTH");
-         mir_value_t pkg = mir_build_link_package(g->mu, well_known(W_STD_STANDARD));
-         mir_value_t args[1] = { pkg };
-         mir_value_t now = mir_build_fcall(g->mu, now_func, t_time, MIR_NULL_STAMP,
-                                           args, ARRAY_LEN(args));
+   mir_block_t start_bb = mir_add_block(g->mu);
+   assert(start_bb.id == 1);
 
-         // Check if events occured at this simulation time
-         mir_value_t stamp_cond = vlog_lower_tcheck_event(g, v_stamp);
-         mir_value_t check_cond = vlog_lower_tcheck_event(g, v_check);
+   mir_set_cursor(g->mu, start_bb, MIR_APPEND);
 
-         mir_block_t check_bb = mir_add_block(g->mu);
-         mir_block_t stamp_bb = mir_add_block(g->mu);
-         mir_build_cond(g->mu, check_cond, check_bb, stamp_bb);
+   mir_value_t t = mir_build_load(g->mu, trigger_var);
+   mir_build_sched_event(g->mu, t, MIR_NULL_VALUE);
 
-         // Check time limit if check was active
-         mir_set_cursor(g->mu, check_bb, MIR_APPEND);
-         mir_value_t stamp = mir_build_load(g->mu, stamp_var);
+   mir_block_t wait_bb = mir_add_block(g->mu);
+   mir_build_wait(g->mu, wait_bb);
+   mir_set_cursor(g->mu, wait_bb, MIR_APPEND);
+
+   mir_value_t t2 = mir_build_load(g->mu, trigger_var);
+   mir_build_clear_event(g->mu, t2, MIR_NULL_VALUE);
+
+   // Get current time
+   ident_t now_func =
+      ident_new("STD.STANDARD.NOW()25STD.STANDARD.DELAY_LENGTH");
+   mir_value_t pkg = mir_build_link_package(g->mu, well_known(W_STD_STANDARD));
+   mir_value_t args[1] = { pkg };
+   mir_value_t now = mir_build_fcall(g->mu, now_func, t_time, MIR_NULL_STAMP,
+                                     args, ARRAY_LEN(args));
+
+   // Check if events occured at this simulation time
+   mir_value_t stamp_cond = vlog_lower_tcheck_event_as(g, v_stamp, stamp_force);
+   mir_value_t check_cond = vlog_lower_tcheck_event_as(g, v_check, check_force);
+
+   mir_block_t check_bb = mir_add_block(g->mu);
+   mir_block_t stamp_bb = mir_add_block(g->mu);
+   mir_build_cond(g->mu, check_cond, check_bb, stamp_bb);
+
+   // Check time limit if check was active
+   mir_set_cursor(g->mu, check_bb, MIR_APPEND);
+   mir_value_t stamp = mir_build_load(g->mu, stamp_var);
+   mir_value_t stamped = mir_build_load(g->mu, stamped_var);
+
+   int limit_index = 2;
+   if (tkind == V_TCHECK_WIDTH || tkind == V_TCHECK_PERIOD)
+      limit_index = 1;
+
+   mir_value_t limit_time = vlog_lower_tcheck_limit(g, tcheck, limit_index);
+
+   mir_value_t ok, stamp_display = stamp;
+   switch (tkind) {
+   case V_TCHECK_SKEW:
+      {
+         // Simultaneous events never violate the check
+         stamp = mir_build_select(g->mu, t_time, stamp_cond, now, stamp);
+         stamped = mir_build_or(g->mu, stamped, stamp_cond);
+         stamp_display = stamp;
+
          mir_value_t diff_time = mir_build_sub(g->mu, t_time, now, stamp);
+         mir_value_t late =
+            mir_build_cmp(g->mu, MIR_CMP_GT, diff_time, limit_time);
+         ok = mir_build_not(g->mu, mir_build_and(g->mu, stamped, late));
+      }
+      break;
 
-         mir_value_t limit_time =
-            vlog_lower_scaled_time(g, v_limit, vlog_ival(tcheck));
-         mir_value_t ok = mir_build_cmp(g->mu, MIR_CMP_GEQ, diff_time, limit_time);
-         ok = mir_build_or(g->mu, ok,
-                           mir_build_not(g->mu,
-                                         mir_build_load(g->mu, stamped_var)));
+   case V_TCHECK_WIDTH:
+   case V_TCHECK_PERIOD:
+      {
+         mir_value_t diff_time = mir_build_sub(g->mu, t_time, now, stamp);
+         mir_value_t short_ =
+            mir_build_cmp(g->mu, MIR_CMP_LT, diff_time, limit_time);
+         if (tkind == V_TCHECK_WIDTH) {
+            // Glitches narrower than the threshold are not reported
+            mir_value_t thr = vlog_lower_tcheck_limit(g, tcheck, 2);
+            mir_value_t above =
+               mir_build_cmp(g->mu, MIR_CMP_GT, diff_time, thr);
+            short_ = mir_build_and(g->mu, short_, above);
+         }
+         ok = mir_build_not(g->mu, mir_build_and(g->mu, stamped, short_));
+      }
+      break;
 
-         mir_value_t stamp_display = stamp;
+   default:
+      {
+         mir_value_t diff_time = mir_build_sub(g->mu, t_time, now, stamp);
+         ok = mir_build_cmp(g->mu, MIR_CMP_GEQ, diff_time, limit_time);
+         ok = mir_build_or(g->mu, ok, mir_build_not(g->mu, stamped));
+
          if (fail_simul) {
             // A zero limit is an empty interval so cannot be violated
             mir_value_t positive =
@@ -43071,33 +43345,31 @@ static void vlog_lower_tcheck(vlog_gen_t *g, vlog_node_t tcheck)
             stamp_display = mir_build_select(g->mu, t_time, stamp_cond,
                                              now, stamp);
          }
-
-         mir_block_t fire_bb = mir_add_block(g->mu);
-         mir_build_cond(g->mu, ok, stamp_bb, fire_bb);
-
-         mir_set_cursor(g->mu, fire_bb, MIR_APPEND);
-         mir_value_t locus = vlog_debug_locus(g, tcheck);
-         mir_build_tcheck(g->mu, stamp_display, limit_time, locus);
-         if (vlog_params(tcheck) > 3)
-            vlog_lower_blocking_assignment(g, vlog_param(tcheck, 3));
-         mir_build_jump(g->mu, stamp_bb);
-
-         // Store time if stamp was active
-         mir_set_cursor(g->mu, stamp_bb, MIR_APPEND);
-         mir_block_t sample_bb = mir_add_block(g->mu);
-         mir_build_cond(g->mu, stamp_cond, sample_bb, start_bb);
-
-         mir_set_cursor(g->mu, sample_bb, MIR_APPEND);
-         mir_build_store(g->mu, stamp_var, now);
-         mir_build_store(g->mu, stamped_var, mir_const(g->mu, t_bool, 1));
-         mir_build_jump(g->mu, start_bb);
       }
       break;
-
-   // TODO: Support other timing check kinds
-   default:
-      break;
    }
+
+   mir_block_t fire_bb = mir_add_block(g->mu);
+   mir_build_cond(g->mu, ok, stamp_bb, fire_bb);
+
+   mir_set_cursor(g->mu, fire_bb, MIR_APPEND);
+   mir_value_t locus = vlog_debug_locus(g, tcheck);
+   mir_build_tcheck(g->mu, stamp_display, limit_time, locus);
+
+   vlog_node_t ntf = vlog_tcheck_notifier(tcheck);
+   if (ntf != NULL)
+      vlog_lower_blocking_assignment(g, ntf);
+   mir_build_jump(g->mu, stamp_bb);
+
+   // Store time if stamp was active
+   mir_set_cursor(g->mu, stamp_bb, MIR_APPEND);
+   mir_block_t sample_bb = mir_add_block(g->mu);
+   mir_build_cond(g->mu, stamp_cond, sample_bb, start_bb);
+
+   mir_set_cursor(g->mu, sample_bb, MIR_APPEND);
+   mir_build_store(g->mu, stamp_var, now);
+   mir_build_store(g->mu, stamped_var, mir_const(g->mu, t_bool, 1));
+   mir_build_jump(g->mu, start_bb);
 }
 
 //
@@ -49261,6 +49533,21 @@ void vlog_lower_instance_emit(vlog_inst_lower_t *st)
                break;
             case V_TCHECK_REMOVAL:
                prefix = "$removal";
+               break;
+            case V_TCHECK_SETUPHOLD:
+               prefix = "$setuphold";
+               break;
+            case V_TCHECK_RECREM:
+               prefix = "$recrem";
+               break;
+            case V_TCHECK_SKEW:
+               prefix = "$skew";
+               break;
+            case V_TCHECK_WIDTH:
+               prefix = "$width";
+               break;
+            case V_TCHECK_PERIOD:
+               prefix = "$period";
                break;
             default:
                should_not_reach_here();

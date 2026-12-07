@@ -908,7 +908,7 @@ Skip the timing checks of
 .Cm specify
 blocks
 .Pf ( Cm $setup , Cm $hold , Cm $recovery , Cm $removal ,
-and the other system timing checks) and the notifier updates they make, but
+Cm $setuphold , Cm $recrem , Cm $width , Cm $period , Cm $skew ) and the notifier updates they make, but
 keep the module path delays.
 By default every check is evaluated and a violation is reported.
 The cell library of a functional netlist usually needs this option, because

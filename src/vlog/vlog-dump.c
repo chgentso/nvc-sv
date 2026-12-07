@@ -1351,6 +1351,27 @@ static void vlog_dump_tcheck(vlog_node_t v)
    case V_TCHECK_HOLD:
       print_syntax("$hold(");
       break;
+   case V_TCHECK_RECOVERY:
+      print_syntax("$recovery(");
+      break;
+   case V_TCHECK_REMOVAL:
+      print_syntax("$removal(");
+      break;
+   case V_TCHECK_SETUPHOLD:
+      print_syntax("$setuphold(");
+      break;
+   case V_TCHECK_RECREM:
+      print_syntax("$recrem(");
+      break;
+   case V_TCHECK_SKEW:
+      print_syntax("$skew(");
+      break;
+   case V_TCHECK_WIDTH:
+      print_syntax("$width(");
+      break;
+   case V_TCHECK_PERIOD:
+      print_syntax("$period(");
+      break;
    default:
       should_not_reach_here();
    }

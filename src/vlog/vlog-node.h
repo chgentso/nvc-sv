@@ -160,7 +160,12 @@ typedef enum {
    V_TCHECK_SETUP,
    V_TCHECK_HOLD,
    V_TCHECK_RECOVERY,
-   V_TCHECK_REMOVAL
+   V_TCHECK_REMOVAL,
+   V_TCHECK_SETUPHOLD,
+   V_TCHECK_RECREM,
+   V_TCHECK_SKEW,
+   V_TCHECK_WIDTH,
+   V_TCHECK_PERIOD,
 } vlog_tcheck_kind_t;
 
 typedef enum {
