@@ -4186,28 +4186,49 @@ static bool elab_extract_runtime_params(vlog_node_t mod, vlog_node_t list,
    return true;
 }
 
-// Module paths: which modules keep their logic in the kernel, see
-// the VLOG_F_PATH_ flags.  The modules below a module are found once, when
-// the first of them is elaborated.
+// Module paths: which modules keep combinational cones in the kernel, see
+// the VLOG_F_PATH_ flags.  Bit 0 (VLOG_F_PATH_COMB) marks a module whose
+// combinational outputs/child-inputs may feed a module path; bit 1
+// (VLOG_F_PATH_ALL) marks a module that owns active module paths.
 
 typedef struct {
-   const elab_ctx_t *ctx;
-   vlog_node_t       mods[64];
-   int               nmods;
+   vlog_node_t list;
+   vlog_node_t mod;
+} elab_path_inst_t;
+
+typedef struct {
+   const elab_ctx_t   *ctx;
+   A(elab_path_inst_t) insts;
 } elab_path_scan_t;
+
+typedef A(ident_t) elab_ident_list_t;
+
+typedef struct {
+   vlog_node_t       mod;
+   bool              reach;
+   bool              marked;
+   elab_ident_list_t in_nets;
+   elab_ident_list_t out_nets;
+} elab_path_node_t;
+
+typedef A(elab_path_node_t) elab_path_node_list_t;
+
+typedef struct {
+   elab_ident_list_t *dst;
+} elab_path_net_cb_t;
 
 static hset_t *elab_path_seen = NULL;
 static hash_t *elab_path_reach = NULL;
 static hash_t *elab_path_levels = NULL;
 
-static void elab_path_level(vlog_node_t mod, int level)
+static void elab_path_level(vlog_node_t mod, int bits)
 {
    if (elab_path_levels == NULL)
       elab_path_levels = hash_new(64);
 
    const intptr_t old = (intptr_t)hash_get(elab_path_levels, vlog_ident2(mod));
-   if (level > old)
-      hash_put(elab_path_levels, vlog_ident2(mod), (void *)(intptr_t)level);
+   if ((old | bits) != old)
+      hash_put(elab_path_levels, vlog_ident2(mod), (void *)(old | bits));
 }
 
 static void elab_path_apply(vlog_node_t body)
@@ -4219,30 +4240,87 @@ static void elab_path_apply(vlog_node_t body)
        || !vlog_has_ident2(body))
       return;
 
-   const intptr_t level = (intptr_t)hash_get(elab_path_levels,
-                                             vlog_ident2(body));
-   if (level == 2)
-      vlog_set_flags(body, vlog_flags(body) | VLOG_F_PATH_ALL);
-   else if (level == 1)
-      vlog_set_flags(body, vlog_flags(body) | VLOG_F_PATH_COMB);
+   const intptr_t mask = (intptr_t)hash_get(elab_path_levels,
+                                            vlog_ident2(body));
+   if (mask != 0) {
+      vlog_flags_t flags = vlog_flags(body);
+      if (mask & 1)
+         flags |= VLOG_F_PATH_COMB;
+      if (mask & 2)
+         flags |= VLOG_F_PATH_ALL;
+      vlog_set_flags(body, flags);
+   }
 }
 
 static void elab_path_list_cb(vlog_node_t v, void *arg)
 {
    elab_path_scan_t *sc = arg;
 
-   if (vlog_kind(v) != V_INST_LIST || sc->nmods == ARRAY_LEN(sc->mods))
+   if (vlog_kind(v) != V_INST_LIST)
       return;
 
    ident_t qual;
    object_t *obj = elab_find_instance_unit(v, sc->ctx, &qual);
    vlog_node_t m = obj != NULL ? vlog_from_object(obj) : NULL;
-   if (m != NULL && vlog_kind(m) == V_MODULE)
-      sc->mods[sc->nmods++] = m;
+   if (m != NULL
+       && (vlog_kind(m) == V_MODULE || vlog_kind(m) == V_PRIMITIVE)) {
+      elab_path_inst_t item = { .list = v, .mod = m };
+      APUSH(sc->insts, item);
+   }
+}
+
+static void elab_path_collect_ref_cb(vlog_node_t v, void *arg)
+{
+   elab_path_net_cb_t *cb = arg;
+   if (vlog_kind(v) == V_REF && vlog_has_ident(v))
+      APUSH(*cb->dst, vlog_ident(v));
+}
+
+static void elab_path_collect_nets(vlog_node_t v, elab_ident_list_t *dst)
+{
+   if (v == NULL)
+      return;
+   elab_path_net_cb_t cb = { .dst = dst };
+   vlog_visit_only(v, elab_path_collect_ref_cb, &cb, V_REF);
+}
+
+typedef struct {
+   elab_path_node_list_t *nodes;
+} elab_path_local_cb_t;
+
+static void elab_path_local_stmt_cb(vlog_node_t v, void *arg)
+{
+   elab_path_local_cb_t *cb = arg;
+   const vlog_kind_t k = vlog_kind(v);
+   if (k == V_ASSIGN) {
+      elab_path_node_t n = { 0 };
+      elab_path_collect_nets(vlog_target(v), &n.out_nets);
+      elab_path_collect_nets(vlog_value(v), &n.in_nets);
+      APUSH(*cb->nodes, n);
+   }
+   else if (k == V_GATE_INST) {
+      elab_path_node_t n = { 0 };
+      if (vlog_has_target(v))
+         elab_path_collect_nets(vlog_target(v), &n.out_nets);
+      const int np = vlog_params(v);
+      for (int i = 0; i < np; i++)
+         elab_path_collect_nets(vlog_param(v, i), &n.in_nets);
+      APUSH(*cb->nodes, n);
+   }
+   else if (k == V_ALWAYS) {
+      elab_path_node_t n = { 0 };
+      elab_path_collect_nets(v, &n.in_nets);
+      for (unsigned i = 0; i < n.in_nets.count; i++)
+         APUSH(n.out_nets, n.in_nets.items[i]);
+      APUSH(*cb->nodes, n);
+   }
 }
 
 static bool elab_module_own_paths(vlog_node_t mod)
 {
+   if (vlog_kind(mod) != V_MODULE)
+      return false;
+
    const int nstmts = vlog_stmts(mod);
    for (int i = 0; i < nstmts; i++) {
       vlog_node_t s = vlog_stmt(mod, i);
@@ -4261,18 +4339,91 @@ static bool elab_module_own_paths(vlog_node_t mod)
    return false;
 }
 
-static void elab_path_mark_all(vlog_node_t mod, const elab_ctx_t *ctx,
-                               int depth)
+static void elab_path_mark_comb(vlog_node_t mod, const elab_ctx_t *ctx,
+                                int depth)
 {
-   elab_path_level(mod, 2);
+   const intptr_t old = elab_path_levels != NULL
+      ? (intptr_t)hash_get(elab_path_levels, vlog_ident2(mod)) : 0;
+   if (old & 1)
+      return;
 
-   if (depth > 32)
+   elab_path_level(mod, 1);
+
+   if (depth > 32 || vlog_kind(mod) != V_MODULE)
       return;
 
    elab_path_scan_t sc = { .ctx = ctx };
    vlog_visit_only(mod, elab_path_list_cb, &sc, V_INST_LIST);
-   for (int i = 0; i < sc.nmods; i++)
-      elab_path_mark_all(sc.mods[i], ctx, depth + 1);
+   for (unsigned i = 0; i < sc.insts.count; i++)
+      elab_path_mark_comb(sc.insts.items[i].mod, ctx, depth + 1);
+   ACLEAR(sc.insts);
+}
+
+static void elab_path_add_inst_nodes(vlog_node_t list, vlog_node_t child_mod,
+                                     bool reach, elab_path_node_list_t *nodes)
+{
+   const bool is_udp = vlog_kind(child_mod) == V_PRIMITIVE;
+   const int nmod_ports = vlog_ports(child_mod);
+   const int ninst = vlog_stmts(list);
+   for (int j = 0; j < ninst; j++) {
+      vlog_node_t inst = vlog_stmt(list, j);
+      if (vlog_kind(inst) != V_MOD_INST)
+         continue;
+
+      elab_path_node_t n = { .mod = child_mod, .reach = reach };
+      bool seen_named = false;
+      const int nconns = vlog_params(inst);
+      for (int p = 0; p < nconns; p++) {
+         vlog_node_t conn = vlog_param(inst, p);
+         if (vlog_kind(conn) != V_PORT_CONN)
+            continue;
+         if (vlog_has_ident(conn))
+            seen_named = true;
+         if (!vlog_has_value(conn))
+            continue;
+
+         bool is_in = false, is_out = false;
+         if (is_udp && !seen_named) {
+            is_out = (p == 0);
+            is_in = !is_out;
+         }
+         else {
+            vlog_node_t port = NULL;
+            if (vlog_has_ident(conn)) {
+               ident_t cname = vlog_ident(conn);
+               for (int k = 0; k < nmod_ports; k++) {
+                  vlog_node_t pr = vlog_port(child_mod, k);
+                  if (vlog_has_ref(pr) && vlog_ident(vlog_ref(pr)) == cname) {
+                     port = vlog_ref(pr);
+                     break;
+                  }
+               }
+            }
+            else if (!seen_named && p < nmod_ports) {
+               vlog_node_t pr = vlog_port(child_mod, p);
+               if (vlog_has_ref(pr))
+                  port = vlog_ref(pr);
+            }
+
+            if (port != NULL && vlog_kind(port) == V_PORT_DECL) {
+               switch (vlog_subkind(port)) {
+               case V_PORT_INPUT:  is_in = true; break;
+               case V_PORT_OUTPUT: is_out = true; break;
+               default:            is_in = is_out = true; break;
+               }
+            }
+            else
+               is_in = is_out = true;
+         }
+
+         if (is_in)
+            elab_path_collect_nets(vlog_value(conn), &n.in_nets);
+         if (is_out)
+            elab_path_collect_nets(vlog_value(conn), &n.out_nets);
+      }
+
+      APUSH(*nodes, n);
+   }
 }
 
 static bool elab_path_scan(vlog_node_t mod, const elab_ctx_t *ctx, int depth)
@@ -4287,33 +4438,93 @@ static bool elab_path_scan(vlog_node_t mod, const elab_ctx_t *ctx, int depth)
 
    hset_insert(elab_path_seen, mod);
 
+   if (vlog_kind(mod) != V_MODULE)
+      return false;
+
    elab_path_scan_t sc = { .ctx = ctx };
    if (depth < 32)
       vlog_visit_only(mod, elab_path_list_cb, &sc, V_INST_LIST);
 
    const bool own = elab_module_own_paths(mod);
    bool reach = own;
-   bool child_reach[ARRAY_LEN(sc.mods)];
-   for (int i = 0; i < sc.nmods; i++) {
-      child_reach[i] = elab_path_scan(sc.mods[i], ctx, depth + 1);
+   bool *child_reach = sc.insts.count > 0
+      ? xcalloc_array(sc.insts.count, sizeof(bool)) : NULL;
+   for (unsigned i = 0; i < sc.insts.count; i++) {
+      child_reach[i] = elab_path_scan(sc.insts.items[i].mod, ctx, depth + 1);
       reach |= child_reach[i];
    }
 
    if (reach) {
       hash_put(elab_path_reach, mod, (void *)1);
 
-      if (own)
+      if (own) {
          elab_path_level(mod, 2);
-      else
+         for (unsigned i = 0; i < sc.insts.count; i++)
+            elab_path_mark_comb(sc.insts.items[i].mod, ctx, depth + 1);
+      }
+      else {
          elab_path_level(mod, 1);
 
-      // What is beside the modules with paths may drive their sources
-      for (int i = 0; i < sc.nmods; i++) {
-         if (!child_reach[i])
-            elab_path_mark_all(sc.mods[i], ctx, depth + 1);
+         // Propagate VLOG_F_PATH_COMB backwards only to siblings whose
+         // outputs can transitively feed a path-bearing child's inputs
+         elab_path_node_list_t nodes = AINIT;
+         for (unsigned i = 0; i < sc.insts.count; i++)
+            elab_path_add_inst_nodes(sc.insts.items[i].list,
+                                     sc.insts.items[i].mod,
+                                     child_reach[i], &nodes);
+
+         elab_path_local_cb_t lcb = { .nodes = &nodes };
+         vlog_visit(mod, elab_path_local_stmt_cb, &lcb);
+
+         hset_t *needed = hset_new(64);
+         for (unsigned i = 0; i < nodes.count; i++) {
+            const elab_path_node_t *n = &(nodes.items[i]);
+            if (n->reach) {
+               for (unsigned k = 0; k < n->in_nets.count; k++)
+                  hset_insert(needed, n->in_nets.items[k]);
+            }
+         }
+
+         bool changed = true;
+         while (changed) {
+            changed = false;
+            for (unsigned i = 0; i < nodes.count; i++) {
+               elab_path_node_t *n = &(nodes.items[i]);
+               if (n->marked)
+                  continue;
+               bool drives = false;
+               for (unsigned k = 0; k < n->out_nets.count; k++) {
+                  if (hset_contains(needed, n->out_nets.items[k])) {
+                     drives = true;
+                     break;
+                  }
+               }
+               if (!drives)
+                  continue;
+
+               n->marked = true;
+               if (n->mod != NULL)
+                  elab_path_mark_comb(n->mod, ctx, depth + 1);
+               for (unsigned k = 0; k < n->in_nets.count; k++) {
+                  if (!hset_contains(needed, n->in_nets.items[k])) {
+                     hset_insert(needed, n->in_nets.items[k]);
+                     changed = true;
+                  }
+               }
+            }
+         }
+
+         hset_free(needed);
+         for (unsigned i = 0; i < nodes.count; i++) {
+            ACLEAR(nodes.items[i].in_nets);
+            ACLEAR(nodes.items[i].out_nets);
+         }
+         ACLEAR(nodes);
       }
    }
 
+   free(child_reach);
+   ACLEAR(sc.insts);
    return reach;
 }
 

@@ -1087,20 +1087,22 @@ static void collect_stmt_writes_ext(analyze_ctx_t *ctx, vlog_node_t stmt)
 static bool gate_flat_ok(analyze_ctx_t *ctx, vlog_node_t s);
 static bool pull_gate_flat_ok(analyze_ctx_t *ctx, vlog_node_t s);
 
-// Modules whose logic stays in the kernel because of module paths (see
-// elab_path_scan): VLOG_F_PATH_ALL is a module with paths and the modules
-// inside or beside it, VLOG_F_PATH_COMB a module that has such modules
-// below it, whose combinational processes stay in the kernel.  The delay of
-// a path depends on the changes of its source inside a time step, including
-// the zero-delay glitches which only the kernel produces, so what drives a
-// source must produce them too.
+// Modules whose combinational cones may stay in the kernel because of
+// module paths (see elab_path_scan): returns a bitmask where bit 0 is
+// VLOG_F_PATH_COMB (outputs/child-inputs may feed a module path) and
+// bit 1 is VLOG_F_PATH_ALL (this body owns active module paths).
 static int body_path_kernel(vlog_node_t body)
 {
    if (opt_get_int(OPT_NO_SPECIFY) || vlog_kind(body) != V_INST_BODY)
       return 0;
 
    const vlog_flags_t flags = vlog_flags(body);
-   return (flags & VLOG_F_PATH_ALL) ? 2 : ((flags & VLOG_F_PATH_COMB) ? 1 : 0);
+   int mask = 0;
+   if (flags & VLOG_F_PATH_COMB)
+      mask |= 1;
+   if (flags & VLOG_F_PATH_ALL)
+      mask |= 2;
+   return mask;
 }
 
 static bool specify_has_checks(vlog_node_t s)
@@ -5390,11 +5392,209 @@ static void mark_ejected_proc_refs(analyze_ctx_t *ctx, vlog_node_t s)
    vlog_visit(s, scan_refs_cb, &rs);
 }
 
+typedef struct {
+   analyze_ctx_t *ctx;
+   bool          *roots;
+   bool           mark_ext_read;
+} path_root_cb_t;
+
+static void mark_path_sig_root(analyze_ctx_t *ctx, bool *roots,
+                               vlog_node_t v, bool mark_ext_read)
+{
+   while (v != NULL
+          && (vlog_kind(v) == V_BIT_SELECT || vlog_kind(v) == V_PART_SELECT
+              || vlog_kind(v) == V_MEMBER_REF))
+      v = vlog_value(v);
+
+   if (v == NULL || vlog_kind(v) != V_REF)
+      return;
+
+   int si = vlog_has_ref(v) ? find_sig_idx(ctx, vlog_ref(v)) : -1;
+   if (si < 0 && vlog_has_ident(v)) {
+      ident_t id = vlog_ident(v);
+      for (uint32_t i = 0; i < ctx->nsigs; i++) {
+         if (!ctx->sigs[i].is_gen_local && ctx->sigs[i].name == id) {
+            si = (int)i;
+            break;
+         }
+      }
+   }
+   if (si >= 0) {
+      if (roots != NULL)
+         roots[si] = true;
+      if (mark_ext_read)
+         ctx->sigs[si].ext_read = true;
+   }
+}
+
+static void mark_path_cond_ref_cb(vlog_node_t v, void *arg)
+{
+   path_root_cb_t *cb = arg;
+   if (vlog_kind(v) == V_REF)
+      mark_path_sig_root(cb->ctx, cb->roots, v, cb->mark_ext_read);
+}
+
+static void eject_path_comb_cones(analyze_ctx_t *ctx, int path_mask)
+{
+   if (path_mask == 0 || ctx->nsigs == 0 || ctx->nprocs == 0)
+      return;
+
+   bool *glitch_src = xcalloc_array(ctx->nsigs, sizeof(bool));
+   bool *path_root = xcalloc_array(ctx->nsigs, sizeof(bool));
+
+   // Forward reachability of signals that can carry a within-step
+   // zero-delay glitch through combinational cones (stopping at IPROC_FF,
+   // which commits once per step in NBA and does not generate glitches).
+   for (uint32_t si = 0; si < ctx->nsigs; si++) {
+      if (ctx->sigs[si].is_input_port || ctx->sigs[si].is_inout
+          || ctx->sigs[si].ext_written)
+         glitch_src[si] = true;
+   }
+
+   bool changed = true;
+   while (changed) {
+      changed = false;
+      for (uint32_t i = 0; i < ctx->nprocs; i++) {
+         const proc_meta_t *pm = &(ctx->procs[i]);
+         if (!pm->eligible
+             || (pm->kind != IPROC_ASSIGN && pm->kind != IPROC_COMB))
+            continue;
+
+         bool has_src = false;
+         for (unsigned r = 0; r < pm->reads.count; r++) {
+            if (glitch_src[pm->reads.items[r]]) {
+               has_src = true;
+               break;
+            }
+         }
+         if (!has_src)
+            continue;
+
+         for (unsigned w = 0; w < pm->writes.count; w++) {
+            const uint32_t si = pm->writes.items[w];
+            if (!glitch_src[si]) {
+               glitch_src[si] = true;
+               changed = true;
+            }
+         }
+      }
+   }
+
+   // Seed path-sensitive root signals:
+   // - VLOG_F_PATH_COMB (bit 0): any output/inout port or signal read
+   //   externally (including child-instance inputs)
+   // - VLOG_F_PATH_ALL  (bit 1): any pathed output port or local-net
+   //   path condition of this body's active V_PATH declarations
+   if (path_mask & 1) {
+      for (uint32_t si = 0; si < ctx->nsigs; si++) {
+         if (ctx->sigs[si].is_output_port || ctx->sigs[si].is_inout
+             || ctx->sigs[si].ext_read)
+            path_root[si] = true;
+      }
+   }
+
+   if (path_mask & 2) {
+      path_root_cb_t cb = {
+         .ctx           = ctx,
+         .roots         = path_root,
+         .mark_ext_read = true,
+      };
+      const int nstmts = vlog_stmts(ctx->body);
+      for (int i = 0; i < nstmts; i++) {
+         vlog_node_t s = vlog_stmt(ctx->body, i);
+         if (vlog_kind(s) != V_SPECIFY)
+            continue;
+
+         const int nspec = vlog_stmts(s);
+         for (int j = 0; j < nspec; j++) {
+            vlog_node_t p = vlog_stmt(s, j);
+            if (vlog_kind(p) != V_PATH || (vlog_subkind(p) & V_PATH_PULSE)
+                || vlog_path_inert(p))
+               continue;
+
+            const int nout = vlog_decls(p);
+            for (int k = 0; k < nout; k++)
+               mark_path_sig_root(ctx, path_root, vlog_decl(p, k), true);
+
+            const int nin = vlog_params(p);
+            for (int k = 0; k < nin; k++)
+               mark_path_sig_root(ctx, NULL, vlog_param(p, k), true);
+
+            if (vlog_has_value(p))
+               vlog_visit_only(vlog_value(p), mark_path_cond_ref_cb,
+                               &cb, V_REF);
+         }
+      }
+   }
+
+   // Backward reachability: eject only combinational processes that lie
+   // on a glitch-carrying path into a path-sensitive root.
+   bool *eject = xcalloc_array(ctx->nprocs, sizeof(bool));
+   changed = true;
+   while (changed) {
+      changed = false;
+      for (uint32_t i = 0; i < ctx->nprocs; i++) {
+         if (eject[i])
+            continue;
+         const proc_meta_t *pm = &(ctx->procs[i]);
+         if (!pm->eligible
+             || (pm->kind != IPROC_ASSIGN && pm->kind != IPROC_COMB))
+            continue;
+
+         bool hits_root = false;
+         for (unsigned w = 0; w < pm->writes.count; w++) {
+            if (path_root[pm->writes.items[w]]) {
+               hits_root = true;
+               break;
+            }
+         }
+         if (!hits_root)
+            continue;
+
+         bool has_src = false;
+         for (unsigned r = 0; r < pm->reads.count; r++) {
+            if (glitch_src[pm->reads.items[r]]) {
+               has_src = true;
+               break;
+            }
+         }
+         if (!has_src)
+            continue;
+
+         eject[i] = true;
+         changed = true;
+         for (unsigned r = 0; r < pm->reads.count; r++) {
+            const uint32_t si = pm->reads.items[r];
+            if (glitch_src[si] && !path_root[si])
+               path_root[si] = true;
+         }
+      }
+   }
+
+   for (uint32_t i = 0; i < ctx->nprocs; i++) {
+      if (!eject[i])
+         continue;
+      proc_meta_t *pm = &(ctx->procs[i]);
+      pm->eligible = false;
+      pm->eject_reason = IPROC_EJ_SVA_KERNEL;
+      ACLEAR(pm->reads);
+      ACLEAR(pm->writes);
+      ACLEAR(pm->write_ranges);
+      ACLEAR(pm->dly_writes);
+      mark_ejected_proc_refs(ctx, pm->stmt);
+   }
+
+   free(eject);
+   free(path_root);
+   free(glitch_src);
+}
+
 static void check_all_procs(analyze_ctx_t *ctx)
 {
    const int nstmts = vlog_stmts(ctx->body);
-   const int path_kernel = body_path_kernel(ctx->body);
-   const bool body_paths = path_kernel == 2;
+   const int path_mask = body_path_kernel(ctx->body);
+   const bool body_paths = !ctx->flat && (path_mask & 2) != 0;
+   const bool rtl_comb_paths = !ctx->flat && (path_mask & 1) != 0;
    ctx->cap_procs = MAX(8u, (uint32_t)nstmts + ctx->gen_procs.count);
    ctx->procs = xcalloc_array(ctx->cap_procs, sizeof(proc_meta_t));
 
@@ -5485,7 +5685,7 @@ static void check_all_procs(analyze_ctx_t *ctx)
          break;
       }
 
-      if (path_kernel == 1 && pm->eligible
+      if (rtl_comb_paths && pm->eligible
           && (pm->kind == IPROC_ASSIGN || pm->kind == IPROC_COMB)) {
          pm->eligible = false;
          pm->eject_reason = IPROC_EJ_SVA_KERNEL;
@@ -5534,7 +5734,7 @@ static void check_all_procs(analyze_ctx_t *ctx)
       else
          pm->eject_reason = IPROC_EJ_UNSUPPORTED_STMT;
 
-      if (path_kernel == 1 && pm->eligible
+      if (rtl_comb_paths && pm->eligible
           && (pm->kind == IPROC_ASSIGN || pm->kind == IPROC_COMB)) {
          pm->eligible = false;
          pm->eject_reason = IPROC_EJ_SVA_KERNEL;
@@ -5549,6 +5749,9 @@ static void check_all_procs(analyze_ctx_t *ctx)
             mark_ejected_proc_refs(ctx, s);
       }
    }
+
+   if (ctx->flat && path_mask != 0)
+      eject_path_comb_cones(ctx, path_mask);
 }
 
 static bool sv_procs_write_conflict(const proc_meta_t *a, const proc_meta_t *b,
