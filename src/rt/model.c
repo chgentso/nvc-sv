@@ -1348,6 +1348,7 @@ void model_free(rt_model_t *m)
    free(m->leaf_res_cache);
    ihash_free(m->res_memo);
    ACLEAR(m->eventsigs);
+   ACLEAR(m->init_events);
    free(m);
 }
 
