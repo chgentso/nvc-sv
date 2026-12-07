@@ -2067,6 +2067,11 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
 
    model_reset(state->model);
 
+   if (pli_plugins == NULL && state->plugins == NULL && access_plan != NULL) {
+      svsim_plan_free(access_plan);
+      access_plan = NULL;
+   }
+
    if (dumper != NULL)
       wave_dumper_restart(dumper, state->model, state->jit);
 
