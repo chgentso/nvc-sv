@@ -86,6 +86,10 @@ void jit_init_thread(void);
 jit_handle_t jit_assemble(jit_t *j, ident_t name, const char *text);
 void *jit_link(jit_t *j, jit_handle_t handle);
 void *jit_get_frame_var(jit_t *j, jit_handle_t handle, void *p, ident_t name);
+void *jit_get_frame_slot(jit_t *j, jit_handle_t handle, void *p, unsigned slot);
+#ifdef DEBUG
+unsigned jit_get_arg_slots(jit_t *j, jit_handle_t handle);
+#endif
 bool jit_set_silent(jit_t *j, bool silent);
 bool jit_is_silent(jit_t *j);
 unsigned jit_suppressed_count(jit_t *j);

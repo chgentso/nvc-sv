@@ -64,6 +64,7 @@ STATIC_ASSERT((sizeof(mir_lazy_stub_t) & 7) == 0);
 
 void mir_persist_free(struct _mir_persist *p);
 void mir_elab_meta_free(struct _mir_elab_meta *m);
+void mir_leaf_table_free(struct _mir_leaf_table *lt);
 mir_unit_t *mir_persist_materialize_stub(mir_context_t *mc,
                                          mir_lazy_stub_t *stub);
 mir_shape_t *mir_unit_ensure_shape(mir_unit_t *mu);

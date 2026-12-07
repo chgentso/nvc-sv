@@ -3623,6 +3623,7 @@ svsim_release1  shell
 svsim_fwdoff1   shell
 vpi_probe_memrel1 shell
 svsim_unconn1   shell
+svsim_leafdesc1 shell
 svsim_vis1      shell
 svsim_wave1     shell
 svsim_vpi1      shell

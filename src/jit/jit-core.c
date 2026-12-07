@@ -864,6 +864,46 @@ void *jit_get_frame_var(jit_t *j, jit_handle_t handle, void *p, ident_t name)
    fatal_trace("%s has no variable %s", istr(f->name), istr(name));
 }
 
+void *jit_get_frame_slot(jit_t *j, jit_handle_t handle, void *p, unsigned slot)
+{
+   jit_func_t *f = jit_get_func(j, handle);
+   if (unlikely(f->linktab == NULL))
+      jit_fill_irbuf(f);
+
+   assert(slot < f->nvars);
+   return (char *)p + f->linktab[slot].offset;
+}
+
+#ifdef DEBUG
+unsigned jit_get_arg_slots(jit_t *j, jit_handle_t handle)
+{
+   jit_func_t *f = jit_get_func(j, handle);
+   if (!ffi_spec_valid(f->spec)) {
+      (void)jit_try_warm_cached(f, true);
+      if (!ffi_spec_valid(f->spec)
+          && load_acquire(&f->state) != JIT_FUNC_READY)
+         jit_fill_irbuf(f);
+   }
+
+   unsigned slots = 0;
+   for (int i = 1; ffi_spec_has(f->spec, i); i++) {
+      switch (ffi_spec_get(f->spec, i)) {
+      case FFI_SIGNAL:
+      case FFI_VEC4:
+         slots += 2;
+         break;
+      case FFI_UARRAY:
+         slots += 3;
+         break;
+      default:
+         slots += 1;
+         break;
+      }
+   }
+   return slots;
+}
+#endif
+
 // Name the process of an RTL island function that contains LOC.  A process
 // longer than a loc_t line delta can express (DELTA_INVALID) contains every
 // line after its first: the one starting last before LOC is taken when no

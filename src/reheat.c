@@ -23,6 +23,7 @@
 #include "ident.h"
 #include "lib.h"
 #include "lower.h"
+#include "mir/mir-leaf.h"
 #include "mir/mir-persist.h"
 #include "mir/mir-unit.h"
 #include "object.h"
@@ -313,7 +314,8 @@ static void reheat_lower_verilog(tree_t b, const reheat_ctx_t *parent,
       hset_insert(parent->instances, body);
    }
 
-   vlog_lower_block(parent->mir, parent_cloned, b);
+   if (!vlog_try_leaf_desc(parent->mir, parent_cloned, b))
+      vlog_lower_block(parent->mir, parent_cloned, b);
    hset_insert(parent->lowered_blocks, b);
 
    const int nstmts = tree_stmts(b);
@@ -668,7 +670,8 @@ static void reheat_lower_verilog_all(tree_t top, int ntops,
             vlog_lower_instance_finish(item->lower, item->parent_cloned);
          hset_insert(ctx->instances, item->body);
       }
-      vlog_lower_block(ctx->mir, blk->parent_cloned, blk->b);
+      if (!vlog_try_leaf_desc(ctx->mir, blk->parent_cloned, blk->b))
+         vlog_lower_block(ctx->mir, blk->parent_cloned, blk->b);
       hset_insert(ctx->lowered_blocks, blk->b);
    }
 
@@ -709,7 +712,8 @@ static void reheat_block(tree_t b, const reheat_ctx_t *parent)
       if (!hset_contains(ctx.lowered_blocks, b)) {
          vlog_node_t body = tree_vlog(tree_ref(hier));
          const bool have_inst = mir_contains_unit(ctx.mir, vlog_ident(body));
-         const bool have_blk = mir_contains_unit(ctx.mir, ctx.dotted);
+         const bool have_blk = mir_contains_unit(ctx.mir, ctx.dotted)
+            || mir_has_leaf_desc(ctx.mir, ctx.dotted);
 
          if (!have_inst && !hset_contains(ctx.instances, body)) {
             reheat_lower_vlog_instance(&ctx, body, parent->cloned, b,
@@ -736,8 +740,11 @@ static void reheat_block(tree_t b, const reheat_ctx_t *parent)
             hset_insert(ctx.instances, body);
          }
 
-         if (!have_blk)
-            vlog_lower_block(ctx.mir, parent->cloned, b);
+         if (!have_blk) {
+            if (reheat_is_vhdl_shim(b)
+                || !vlog_try_leaf_desc(ctx.mir, parent->cloned, b))
+               vlog_lower_block(ctx.mir, parent->cloned, b);
+         }
          hset_insert(ctx.lowered_blocks, b);
       }
 

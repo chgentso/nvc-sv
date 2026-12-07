@@ -339,6 +339,7 @@ typedef struct _rt_scope {
    ident_t          name;
    tree_t           where;
    mptr_t           privdata;
+   jit_handle_t     body_handle;
    rt_scope_t      *parent;
    scope_list_t     children;
 } rt_scope_t;

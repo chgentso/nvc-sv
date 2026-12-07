@@ -22,6 +22,7 @@
 #include "diag.h"
 #include "hash.h"
 #include "ident.h"
+#include "mir/mir-leaf.h"
 #include "mir/mir-node.h"
 #include "mir/mir-unit.h"
 #include "object.h"
@@ -52646,17 +52647,19 @@ static bool vlog_const_link_bits(vlog_node_t v, unsigned *width_out,
    }
 }
 
-// A port connected to a concatenation of nets/constants, a constant select
-// of nets, or a constant literal is a continuous assignment of the parts to
-// the port (input) or of the port to the parts (output): with svsim it is a
-// port link (x_svsim_link / x_svsim_link_const) instead of a kernel process.
-// Only where the assignment is the one driver of what it writes: an output
-// drives nets with no other driver, an input a net port that nothing in the
-// instance drives; the values are four-state and the port is at most 64 bits
-// wide.
-static bool vlog_lower_port_link(vlog_gen_t *g, vlog_node_t body,
-                                 vlog_node_t v, vlog_node_t port,
-                                 tree_t wrap, mir_value_t resfn)
+static bool vlog_port_map_has_paths(vlog_node_t v, vlog_node_t port,
+                                    int vhdl_nports)
+{
+   // elab_port_paths already skips ports whose specify paths are all zero
+   // (vlog_path_inert), so vlog_params(v) > 0 iff a non-zero path delay
+   // process must be emitted.
+   return vlog_params(v) > 0 && vhdl_nports == 0
+      && vlog_subkind(port) == V_PORT_OUTPUT && !sv_elab_only;
+}
+
+static bool vlog_port_link_port_ok(vlog_node_t body, vlog_node_t v,
+                                   vlog_node_t port, unsigned width,
+                                   bool is_vec4)
 {
    const v_port_kind_t pkind = vlog_subkind(port);
    if ((pkind != V_PORT_INPUT && pkind != V_PORT_OUTPUT)
@@ -52666,14 +52669,11 @@ static bool vlog_lower_port_link(vlog_gen_t *g, vlog_node_t body,
 
    vlog_node_t value = vlog_value(v);
    vlog_node_t d = vlog_ref(port);
-   const vlog_kind_t vk = vlog_kind(value);
    if (vlog_size(port) != 1 || vlog_uses_memory_member(value)
        || vlog_nettype_of(port) != NULL)
       return false;   // Unpacked or user net type
 
-   const type_info_t *ti = vlog_type_info(g, vlog_type(d));
-   if (mir_is_null(ti->signal) || ti->size == 0 || ti->size > 64
-       || mir_get_class(g->mu, ti->type) != MIR_TYPE_VEC4)
+   if (width == 0 || width > 64 || !is_vec4)
       return false;
 
    if (vlog_kind(d) != V_NET_DECL
@@ -52688,29 +52688,165 @@ static bool vlog_lower_port_link(vlog_gen_t *g, vlog_node_t body,
                     && hset_contains(sv_assigned_nets, d))))
       return false;   // Driven inside the instance too
 
+   return true;
+}
+
+static bool vlog_port_link_part_decl_ok(v_port_kind_t pkind, vlog_node_t rd)
+{
+   const vlog_kind_t rk = vlog_kind(rd);
+   if (rk != V_NET_DECL && rk != V_VAR_DECL)
+      return false;
+   else if (pkind == V_PORT_OUTPUT
+            && (rk != V_NET_DECL
+                || (sv_multi_driver_nets != NULL
+                    && hset_contains(sv_multi_driver_nets, rd))
+                || (sv_forced_decls != NULL
+                    && hset_contains(sv_forced_decls, rd))))
+      return false;
+
+   return true;
+}
+
+static bool vlog_port_link_const_ok(vlog_node_t value, v_port_kind_t pkind,
+                                    unsigned port_width,
+                                    uint64_t *const_mask, uint64_t *const_a,
+                                    uint64_t *const_b)
+{
+   if (pkind != V_PORT_INPUT)
+      return false;
+
+   unsigned cw = 0;
+   uint64_t ca = 0, cb = 0;
+   if (!vlog_const_link_bits(value, &cw, &ca, &cb))
+      return false;
+
+   const vlog_kind_t vk = vlog_kind(value);
+   if (cw < port_width) {
+      if (vk == V_NUMBER && number_signed(vlog_number(value)))
+         return false;
+      if (cb & (UINT64_C(1) << (cw - 1)))
+         return false;   // Leave X/Z-extending widths to kernel
+   }
+
+   const uint64_t pmask = port_width == 64
+      ? ~UINT64_C(0) : ((UINT64_C(1) << port_width) - 1);
+   *const_mask = pmask;
+   *const_a = ca & pmask;
+   *const_b = cb & pmask;
+   return true;
+}
+
+static bool vlog_port_can_collapse(vlog_node_t body, vlog_node_t port,
+                                   vlog_node_t root_decl,
+                                   bool islands_enabled,
+                                   bool port_two_state,
+                                   bool actual_four_state,
+                                   bool actual_starts_known,
+                                   bool port_var_starts_known)
+{
+   const v_port_kind_t pkind = vlog_subkind(port);
+   vlog_node_t pdecl = vlog_ref(port);
+
+   // A procedural assignment to a variable output port is a
+   // deposit, which another driver of the net connected to it
+   // would override the next time the net is resolved, so the
+   // variable needs its own driver of that net
+   if (pkind == V_PORT_OUTPUT
+       && vlog_kind(pdecl) == V_VAR_DECL
+       && root_decl != NULL
+       && vlog_kind(root_decl) == V_NET_DECL
+       && hset_contains(sv_multi_driver_nets, root_decl)
+       && !vlog_has_net_driver(body, pdecl, port))
+      return false;
+
+   // Islands and svsim turn the continuous assignments of a body
+   // to its output port into deposits of the port's net, which a
+   // continuous assignment or gate of the parent driving the net
+   // it is collapsed into would override or ignore instead of
+   // being resolved with: the port needs a net and a driver of
+   // the actual of its own.  The bits of a variable port that the
+   // body does not drive would drive x on the actual instead of
+   // nothing: only a variable it drives whole gets a net of its
+   // own
+   if (islands_enabled
+       && pkind == V_PORT_OUTPUT
+       && root_decl != NULL
+       && vlog_kind(root_decl) == V_NET_DECL
+       && hset_contains(sv_assigned_nets, root_decl)
+       && (vlog_kind(pdecl) == V_NET_DECL
+           || vlog_has_whole_driver(body, pdecl, port)))
+      return false;
+
+   // A variable output port is a continuous assignment to the
+   // actual (IEEE 1800-2017 23.3.3) so forcing the actual must not
+   // change the variable inside the instance
+   if (pkind == V_PORT_OUTPUT
+       && vlog_kind(pdecl) == V_VAR_DECL
+       && root_decl != NULL
+       && hset_contains(sv_forced_decls, root_decl))
+      return false;
+
+   // A port connection is a continuous assignment (IEEE 1800-2017
+   // 23.3.3): a variable which starts with a known value gives the
+   // net on the other side an event in the first time step, which
+   // the variable itself does not have, so the two cannot be the
+   // same signal when something can wait for that event.
+   if (pkind == V_PORT_INPUT
+       && root_decl != NULL
+       && vlog_kind(root_decl) == V_VAR_DECL
+       && actual_starts_known
+       && vlog_port_sees_init(body, port, root_decl))
+      return false;
+   else if (pkind == V_PORT_OUTPUT
+            && vlog_kind(pdecl) == V_VAR_DECL
+            && root_decl != NULL
+            && vlog_kind(root_decl) == V_NET_DECL
+            && port_var_starts_known
+            && vlog_net_watched_lock(root_decl)
+            && !vlog_has_net_driver(body, pdecl, port))
+      return false;
+
+   // Unknown bits of a four-state actual become zero in a
+   // two-state port so the nets cannot be shared
+   if (pkind == V_PORT_INPUT && port_two_state && actual_four_state)
+      return false;
+
+   return true;
+}
+
+// A port connected to a concatenation of nets/constants, a constant select
+// of nets, or a constant literal is a continuous assignment of the parts to
+// the port (input) or of the port to the parts (output): with svsim it is a
+// port link (x_svsim_link / x_svsim_link_const) instead of a kernel process.
+// Only where the assignment is the one driver of what it writes: an output
+// drives nets with no other driver, an input a net port that nothing in the
+// instance drives; the values are four-state and the port is at most 64 bits
+// wide.
+static bool vlog_lower_port_link(vlog_gen_t *g, vlog_node_t body,
+                                 vlog_node_t v, vlog_node_t port,
+                                 tree_t wrap, mir_value_t resfn)
+{
+   const v_port_kind_t pkind = vlog_subkind(port);
+   vlog_node_t value = vlog_value(v);
+   vlog_node_t d = vlog_ref(port);
+   const vlog_kind_t vk = vlog_kind(value);
+
+   const type_info_t *ti = vlog_type_info(g, vlog_type(d));
+   if (mir_is_null(ti->signal)
+       || !vlog_port_link_port_ok(
+             body, v, port, ti->size,
+             mir_get_class(g->mu, ti->type) == MIR_TYPE_VEC4))
+      return false;
+
    uint64_t starts = 0, const_mask = 0, const_a = 0, const_b = 0;
    int nparts = 0;
    vlog_select_t *parts LOCAL = NULL;
    bool *is_dyn LOCAL = NULL;
 
    if (vk == V_NUMBER || (vk == V_CONCAT && vlog_has_value(value))) {
-      if (pkind != V_PORT_INPUT)
+      if (!vlog_port_link_const_ok(value, pkind, ti->size,
+                                   &const_mask, &const_a, &const_b))
          return false;
-      unsigned cw = 0;
-      uint64_t ca = 0, cb = 0;
-      if (!vlog_const_link_bits(value, &cw, &ca, &cb))
-         return false;
-      if (cw < ti->size) {
-         if (vk == V_NUMBER && number_signed(vlog_number(value)))
-            return false;
-         if (cb & (UINT64_C(1) << (cw - 1)))
-            return false;   // Leave X/Z-extending widths to kernel
-      }
-      const uint64_t pmask = ti->size == 64
-         ? ~UINT64_C(0) : ((UINT64_C(1) << ti->size) - 1);
-      const_mask = pmask;
-      const_a = ca & pmask;
-      const_b = cb & pmask;
    }
    else if (vk == V_CONCAT) {
       nparts = vlog_params(value);
@@ -52744,15 +52880,7 @@ static bool vlog_lower_port_link(vlog_gen_t *g, vlog_node_t body,
             return false;
 
          vlog_node_t rd = vlog_unwrap_port_decl(vlog_ref(root));
-         const vlog_kind_t rk = vlog_kind(rd);
-         if (rk != V_NET_DECL && rk != V_VAR_DECL)
-            return false;
-         else if (pkind == V_PORT_OUTPUT
-                  && (rk != V_NET_DECL
-                      || (sv_multi_driver_nets != NULL
-                          && hset_contains(sv_multi_driver_nets, rd))
-                      || (sv_forced_decls != NULL
-                          && hset_contains(sv_forced_decls, rd))))
+         if (!vlog_port_link_part_decl_ok(pkind, rd))
             return false;
 
          vlog_select_t sel = vlog_lower_select(g, p);
@@ -53038,8 +53166,7 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
       // The module paths to an output port delay its connection to the
       // actual, which is done by a process of the instance rather than a
       // port process (see vlog_lower_port_paths)
-      const bool has_paths = vlog_params(v) > 0 && vhdl_nports == 0
-         && vlog_subkind(port) == V_PORT_OUTPUT && !sv_elab_only;
+      const bool has_paths = vlog_port_map_has_paths(v, port, vhdl_nports);
 
       vlog_note_watched_port(port, value, vhdl_nports > 0);
       switch (has_paths ? V_LAST_NODE_KIND : vlog_kind(value)) {
@@ -53122,72 +53249,6 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
                (vlog_kind(root) == V_REF && vlog_has_ref(root))
                ? vlog_unwrap_port_decl(vlog_ref(root)) : NULL;
 
-            // A procedural assignment to a variable output port is a
-            // deposit, which another driver of the net connected to it
-            // would override the next time the net is resolved, so the
-            // variable needs its own driver of that net
-            if (vlog_subkind(port) == V_PORT_OUTPUT
-                && vlog_kind(vlog_ref(port)) == V_VAR_DECL
-                && root_decl != NULL
-                && vlog_kind(root_decl) == V_NET_DECL
-                && hset_contains(sv_multi_driver_nets, root_decl)
-                && !vlog_has_net_driver(body, vlog_ref(port), port))
-               break;
-
-            // Islands and svsim turn the continuous assignments of a body
-            // to its output port into deposits of the port's net, which a
-            // continuous assignment or gate of the parent driving the net
-            // it is collapsed into would override or ignore instead of
-            // being resolved with: the port needs a net and a driver of
-            // the actual of its own.  The bits of a variable port that the
-            // body does not drive would drive x on the actual instead of
-            // nothing: only a variable it drives whole gets a net of its
-            // own
-            if (islands_enabled
-                && vlog_subkind(port) == V_PORT_OUTPUT
-                && root_decl != NULL
-                && vlog_kind(root_decl) == V_NET_DECL
-                && hset_contains(sv_assigned_nets, root_decl)
-                && (vlog_kind(vlog_ref(port)) == V_NET_DECL
-                    || vlog_has_whole_driver(body, vlog_ref(port), port)))
-               break;
-
-            // A variable output port is a continuous assignment to the
-            // actual (IEEE 1800-2017 23.3.3) so forcing the actual must not
-            // change the variable inside the instance
-            if (vlog_subkind(port) == V_PORT_OUTPUT
-                && vlog_kind(vlog_ref(port)) == V_VAR_DECL
-                && root_decl != NULL
-                && hset_contains(sv_forced_decls, root_decl))
-               break;
-
-            // A port connection is a continuous assignment (IEEE 1800-2017
-            // 23.3.3): a variable which starts with a known value gives the
-            // net on the other side an event in the first time step, which
-            // the variable itself does not have, so the two cannot be the
-            // same signal when something can wait for that event.  The
-            // net of an input port is seen by the event controls of the
-            // body, the net an output port drives by those of the parent
-            // and of the instances below it (sv_watched_nets).  A variable
-            // a continuous assignment drives gives the net its event
-            // through the driver
-            if (vlog_subkind(port) == V_PORT_INPUT
-                && root_decl != NULL
-                && vlog_kind(root_decl) == V_VAR_DECL
-                && vlog_var_starts_known(&g, root_decl)
-                && vlog_port_sees_init(body, port, root_decl))
-               break;
-            else if (vlog_subkind(port) == V_PORT_OUTPUT
-                     && vlog_kind(vlog_ref(port)) == V_VAR_DECL
-                     && root_decl != NULL
-                     && vlog_kind(root_decl) == V_NET_DECL
-                     && vlog_var_starts_known(&g, vlog_ref(port))
-                     && vlog_net_watched_lock(root_decl)
-                     && !vlog_has_net_driver(body, vlog_ref(port), port))
-               break;
-
-            // Unknown bits of a four-state actual become zero in a
-            // two-state port so the nets cannot be shared
             vlog_node_t atype = vlog_get_type(root);
             const bool port_two_state =
                vlog_kind(vlog_ref(port)) != V_NET_DECL
@@ -53199,8 +53260,19 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
                     && g.two_state)
                    || mir_get_class(
                       mu, vlog_type_info(&g, atype)->type) == MIR_TYPE_VEC4);
-            if (vlog_subkind(port) == V_PORT_INPUT
-                && port_two_state && actual_four_state)
+            const bool actual_starts_known =
+               vlog_subkind(port) == V_PORT_INPUT
+               && root_decl != NULL
+               && vlog_kind(root_decl) == V_VAR_DECL
+               && vlog_var_starts_known(&g, root_decl);
+            const bool port_var_starts_known =
+               vlog_subkind(port) == V_PORT_OUTPUT
+               && vlog_kind(vlog_ref(port)) == V_VAR_DECL
+               && vlog_var_starts_known(&g, vlog_ref(port));
+            if (!vlog_port_can_collapse(body, port, root_decl, islands_enabled,
+                                        port_two_state, actual_four_state,
+                                        actual_starts_known,
+                                        port_var_starts_known))
                break;
             else if (lvalue.size != ti->size * vlog_size(port)) {
                if (vlog_subkind(port) != V_PORT_INOUT || vhdl_nports > 0)
@@ -53575,6 +53647,661 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
 
    mir_optimise(mu, sv_elab_only ? MIR_PASS_O0 : MIR_PASS_O1);
    mir_put_unit(mc, mu);
+}
+
+static bool vlog_simple_vec_type(vlog_node_t v, bool two_state_all,
+                                 unsigned *size_out, bool *is_vec2_out)
+{
+   while (v != NULL && (vlog_kind(v) == V_TYPE_DECL
+                        || vlog_kind(v) == V_ENUM_DECL))
+      v = vlog_type(v);
+
+   if (v == NULL || vlog_kind(v) != V_DATA_TYPE)
+      return false;
+
+   switch (vlog_subkind(v)) {
+   case DT_LOGIC:
+   case DT_IMPLICIT:
+   case DT_INTEGER:
+   case DT_TIME:
+      if (size_out != NULL) *size_out = vlog_size(v);
+      if (is_vec2_out != NULL) *is_vec2_out = two_state_all;
+      return true;
+   case DT_BIT:
+   case DT_INT:
+   case DT_SHORTINT:
+   case DT_LONGINT:
+   case DT_BYTE:
+      if (size_out != NULL) *size_out = vlog_size(v);
+      if (is_vec2_out != NULL) *is_vec2_out = true;
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool vlog_var_starts_known_ast(vlog_node_t var, bool two_state_all)
+{
+   if (vlog_has_value(var) || vlog_island_rtl_only_var(var))
+      return true;
+
+   bool is_vec2 = false;
+   if (vlog_simple_vec_type(vlog_type(var), two_state_all, NULL, &is_vec2))
+      return is_vec2;
+   return false;
+}
+
+typedef struct {
+   uint8_t     hops;
+   uint16_t    slot;
+   int32_t     bit_offset;
+   unsigned    size;
+   bool        is_vec4;
+   bool        is_vec2;
+   vlog_node_t root_decl;
+} leaf_const_sel_t;
+
+static bool vlog_resolve_const_select(mir_context_t *mc,
+                                      mir_shape_t *parent_shape,
+                                      vlog_node_t expr, bool two_state_all,
+                                      leaf_const_sel_t *out)
+{
+   switch (vlog_kind(expr)) {
+   case V_REF:
+      {
+         if (!vlog_has_ref(expr))
+            return false;
+
+         vlog_node_t array_decl = vlog_ref(expr);
+         vlog_node_t decl = array_decl;
+         if (vlog_kind(decl) == V_PORT_DECL) {
+            if (!vlog_has_ref(decl))
+               return false;
+            decl = vlog_ref(decl);
+         }
+
+         const vlog_kind_t dk = vlog_kind(decl);
+         if (dk != V_NET_DECL && dk != V_VAR_DECL)
+            return false;
+         if (dk == V_VAR_DECL && vlog_has_ident2(decl))
+            return false;   // Package or static variable
+         if (vlog_nettype_of(decl) != NULL || vlog_is_dynamic_type(vlog_type(decl)))
+            return false;
+
+         unsigned elem_size = 0;
+         bool is_vec2 = false;
+         if (!vlog_simple_vec_type(vlog_type(decl), two_state_all,
+                                   &elem_size, &is_vec2))
+            return false;
+
+         int hops = 0;
+         mir_type_t slot_type = MIR_NULL_TYPE;
+         const int slot = mir_shape_search_object(
+            parent_shape, decl, vlog_ident(decl), &hops, &slot_type);
+         if (slot < 0 || slot > UINT16_MAX || hops < 1 || hops > UINT8_MAX)
+            return false;
+
+         if (!mir_type_is_unpacked_signal(mc, slot_type))
+            return false;
+
+         unsigned total_size = elem_size;
+         if (vlog_is_fixed_unpacked(array_decl))
+            total_size *= vlog_size(array_decl);
+
+         const bool net_4state = two_state_all && dk == V_NET_DECL;
+         const bool eff_vec2 = !net_4state && is_vec2;
+
+         out->hops       = (uint8_t)hops;
+         out->slot       = (uint16_t)slot;
+         out->bit_offset = 0;
+         out->size       = total_size;
+         out->is_vec2    = eff_vec2;
+         out->is_vec4    = !eff_vec2;
+         out->root_decl  = decl;
+         return true;
+      }
+
+   case V_BIT_SELECT:
+      {
+         vlog_node_t value = vlog_value(expr);
+         if (vlog_kind(value) != V_REF)
+            return false;
+
+         leaf_const_sel_t prefix;
+         if (!vlog_resolve_const_select(mc, parent_shape, value,
+                                        two_state_all, &prefix))
+            return false;
+
+         unsigned size = prefix.size;
+         int64_t bit_off = prefix.bit_offset;
+         const int nparams = vlog_params(expr);
+         for (int i = 0; i < nparams; i++) {
+            vlog_node_t dim = vlog_get_dim(value, i);
+            if (dim == NULL || vlog_subkind(dim) == V_DIM_UNSIZED)
+               return false;
+
+            int64_t idx = 0;
+            if (!vlog_get_const(vlog_param(expr, i), &idx))
+               return false;
+
+            int64_t lconst = 0, rconst = 0;
+            vlog_bounds(dim, &lconst, &rconst);
+            const int64_t this_off =
+               (lconst < rconst) ? (idx - lconst) : (lconst - idx);
+            const unsigned dim_size = vlog_size(dim);
+            if (this_off < 0 || this_off >= (int64_t)dim_size)
+               return false;
+
+            if (size % dim_size != 0)
+               return false;
+            size /= dim_size;
+            bit_off += this_off * (int64_t)size;
+         }
+
+         if (bit_off < 0 || bit_off > INT32_MAX)
+            return false;
+
+         *out = prefix;
+         out->bit_offset = (int32_t)bit_off;
+         out->size = size;
+         return true;
+      }
+
+   case V_PART_SELECT:
+      {
+         vlog_node_t value = vlog_value(expr);
+         const vlog_kind_t vk = vlog_kind(value);
+         if (vk != V_REF && vk != V_BIT_SELECT)
+            return false;
+
+         leaf_const_sel_t prefix;
+         if (!vlog_resolve_const_select(mc, parent_shape, value,
+                                        two_state_all, &prefix))
+            return false;
+
+         vlog_node_t dim = vlog_get_dim(value, 0);
+         if (dim == NULL || vlog_subkind(dim) == V_DIM_UNSIZED)
+            return false;
+
+         int64_t idx = 0;
+         if (!vlog_get_const(vlog_left(expr), &idx))
+            return false;
+
+         int64_t lconst = 0, rconst = 0;
+         vlog_bounds(dim, &lconst, &rconst);
+         const int64_t base =
+            (lconst < rconst) ? (idx - lconst) : (lconst - idx);
+
+         const vlog_range_kind_t rkind = vlog_subkind(expr);
+         const unsigned nelems = vlog_size(expr);
+         int64_t off = base;
+         if (rkind != V_RANGE_CONST) {
+            const bool is_up = vlog_is_up(dim);
+            const bool same_dir = (rkind == V_RANGE_POS && is_up)
+               || (rkind == V_RANGE_NEG && !is_up);
+            if (!same_dir)
+               off = base - (int64_t)(nelems - 1);
+         }
+
+         const unsigned dim_size = vlog_size(dim);
+         if (dim_size == 0 || prefix.size % dim_size != 0)
+            return false;
+
+         const unsigned stride = prefix.size / dim_size;
+         const unsigned size = nelems * stride;
+         const int64_t scaled_off = off * (int64_t)stride;
+         if (scaled_off < 0 || scaled_off + (int64_t)size > (int64_t)prefix.size)
+            return false;
+
+         const int64_t bit_off = (int64_t)prefix.bit_offset + scaled_off;
+         if (bit_off < 0 || bit_off > INT32_MAX)
+            return false;
+
+         *out = prefix;
+         out->bit_offset = (int32_t)bit_off;
+         out->size = size;
+         return true;
+      }
+
+   default:
+      return false;
+   }
+}
+
+typedef struct {
+   leaf_link_t link;
+   uint32_t    part_off;
+   uint16_t    nparts;
+} leaf_pending_link_t;
+
+static void vlog_fill_leaf_local_port(mir_context_t *mc, vlog_node_t d,
+                                      uint16_t wrap_decl_idx, unsigned width,
+                                      leaf_port_t *lp)
+{
+   const bool trireg =
+      vlog_kind(d) == V_NET_DECL && vlog_subkind(d) == V_NET_TRIREG;
+   const uint8_t init = trireg
+      ? (uint8_t)(LOGIC_X | MAKE_STRENGTH(V_STRENGTH_MEDIUM, V_STRENGTH_MEDIUM))
+      : (uint8_t)LOGIC_Z;
+
+   const char *rname = vlog_kind(d) == V_NET_DECL
+      ? vlog_net_resolution(d) : NULL;
+   if (rname == NULL)
+      rname = "NVC.VERILOG.T_WIRE$resolution";
+
+   lp->res_idx       = mir_leaf_intern_res_fn(mc, well_known(W_NVC_VERILOG),
+                                              ident_new(rname));
+   lp->init_val      = init;
+   lp->elem_size     = 1;
+   lp->wrap_decl_idx = wrap_decl_idx;
+   lp->sig_flags     = NET_F_R_IDENT | SIG_F_INIT_EVENT;
+   lp->bit_offset    = (int32_t)width;
+}
+
+bool vlog_try_leaf_desc(mir_context_t *mc, ident_t parent, tree_t b)
+{
+   if (!mir_leaf_desc_enabled())
+      return false;
+
+   if (parent == NULL || tree_ports(b) != 0 || tree_decls(b) == 0)
+      return false;
+
+   tree_t hier = tree_decl(b, 0);
+   if (tree_kind(hier) != T_HIER || tree_subkind(hier) != T_VERILOG)
+      return false;
+
+   mir_shape_t *parent_shape = mir_get_shape(mc, parent);
+   if (parent_shape == NULL)
+      return false;
+
+   tree_t wrap = tree_ref(hier);
+   assert(tree_kind(wrap) == T_VERILOG);
+
+   vlog_node_t body = tree_vlog(wrap);
+   const vlog_kind_t body_kind = vlog_kind(body);
+   if (body_kind != V_INST_BODY && body_kind != V_GEN_BLOCK)
+      return false;
+
+   mir_shape_t *bshape = mir_get_shape(mc, vlog_ident(body));
+   if (bshape == NULL || mir_find_slot(bshape, well_known(W_COUNTERS)) >= 0)
+      return false;
+
+   const int vhdl_ndecls = tree_decls(b);
+   for (int i = 1; i < vhdl_ndecls; i++) {
+      tree_t t = tree_decl(b, i);
+      if (vlog_kind(tree_vlog(t)) == V_IFACE_PORT)
+         return false;
+   }
+
+   ident_t qual = tree_ident(hier);
+
+   if (body_kind == V_GEN_BLOCK) {
+      leaf_desc_t desc = {
+         .qual            = qual,
+         .body_name       = vlog_ident(body),
+         .port_base       = 0,
+         .nports          = 0,
+         .flags           = 0,
+         .param_vec2_mask = 0,
+      };
+      mir_leaf_put_desc(mc, &desc, NULL, 0);
+      return true;
+   }
+
+   if (!sv_elab_only)
+      vlog_find_multi_driver_nets(mc, body);
+
+   const bool two_state_all = opt_get_int(OPT_TWO_STATE) == TWO_STATE_ALL;
+   const bool islands_enabled =
+      !sv_elab_only
+      && opt_get_int(OPT_RTL_ISLANDS) != RTL_ISLANDS_OFF
+      && !opt_get_int(OPT_DEBUG_STMTS);
+
+   const int vlog_nports = vlog_ports(body);
+   const int vlog_ndecls = vlog_decls(body);
+
+   uint16_t flags = 0;
+   uint32_t param_vec2_mask = 0;
+   unsigned arg_slots = 1 + (unsigned)vlog_nports * 2u;
+
+   if (vlog_flags(body) & VLOG_F_GEN_SHARED) {
+      flags |= LEAF_F_GEN_SHARED;
+      if (tree_genmaps(b) != 1 || vlog_ndecls == 0)
+         return false;
+      vlog_node_t d = vlog_decl(body, vlog_ndecls - 1);
+      if (vlog_kind(d) != V_GENVAR_DECL)
+         return false;
+      bool is_vec2 = false;
+      if (!vlog_simple_vec_type(vlog_type(d), two_state_all, NULL, &is_vec2))
+         return false;
+      if (is_vec2)
+         param_vec2_mask |= 1u;
+      arg_slots += is_vec2 ? 1u : 2u;
+   }
+   else if (vlog_flags(body) & VLOG_F_PARAM_SHARED) {
+      flags |= LEAF_F_PARAM_SHARED;
+      unsigned pidx = 0;
+      for (int i = 0; i < vlog_ndecls; i++) {
+         vlog_node_t d = vlog_decl(body, i);
+         if (vlog_kind(d) != V_LOCALPARAM
+             || !(vlog_flags(d) & VLOG_F_RUNTIME_PARAM))
+            continue;
+         if (pidx >= 32u)
+            return false;
+         bool is_vec2 = false;
+         if (!vlog_simple_vec_type(vlog_type(d), two_state_all, NULL, &is_vec2))
+            return false;
+         if (is_vec2)
+            param_vec2_mask |= (1u << pidx);
+         arg_slots += is_vec2 ? 1u : 2u;
+         pidx++;
+      }
+      if ((int)(pidx * 2u) != tree_genmaps(b))
+         return false;
+   }
+
+   if (arg_slots > LEAF_MAX_ARGS)
+      return false;
+
+   // Map body declarations to their tree_decl(b, i) indices and collect
+   // port maps for this instance.
+   hash_t *decl_idx_map = hash_new(MAX(16, vlog_nports * 2));
+   hash_t *port_map = hash_new(MAX(16, vlog_nports * 2));
+   bool ok = true;
+
+   for (int i = 1, pos = 0; i < vhdl_ndecls; i++) {
+      tree_t t = tree_decl(b, i);
+      vlog_node_t tv = tree_vlog(t);
+      const vlog_kind_t tkind = vlog_kind(tv);
+      if (tkind == V_PORT_MAP) {
+         vlog_node_t port = vlog_ref(tv);
+         if (vlog_nettype_of(port) != NULL || vlog_is_memory_port(port)) {
+            ok = false;
+            break;
+         }
+         hash_put(port_map, port, tv);
+         continue;
+      }
+
+      ident_t id = tree_ident(t);
+      for (; pos < vlog_ndecls; pos++) {
+         vlog_node_t v = vlog_decl(body, pos);
+         const vlog_kind_t kind = vlog_kind(v);
+         if (kind == V_PORT_DECL || kind == V_IMPORT_DECL
+             || kind == V_DPI_EXPORT)
+            continue;
+         else if (vlog_ident(v) == id) {
+            if (i > UINT16_MAX) {
+               ok = false;
+               break;
+            }
+            hash_put(decl_idx_map, v, (void *)(uintptr_t)i);
+            break;
+         }
+      }
+      if (!ok || pos == vlog_ndecls) {
+         ok = false;
+         break;
+      }
+   }
+
+   leaf_port_t *ports LOCAL = vlog_nports > 0
+      ? xcalloc_array(vlog_nports, sizeof(leaf_port_t)) : NULL;
+   A(leaf_pending_link_t) pending_links = AINIT;
+   A(leaf_part_t) pending_parts = AINIT;
+
+   for (int i = 0; ok && i < vlog_nports; i++) {
+      vlog_node_t ref = vlog_port(body, i);
+      assert(vlog_kind(ref) == V_REF);
+      vlog_node_t port = vlog_ref(ref);
+      assert(vlog_kind(port) == V_PORT_DECL);
+      vlog_node_t d = vlog_ref(port);
+
+      if (vlog_nettype_of(port) != NULL || vlog_is_memory_port(port)
+          || vlog_size(port) != 1) {
+         ok = false;
+         break;
+      }
+
+      if (vlog_kind(d) == V_VAR_DECL && vlog_has_value(d)) {
+         ok = false;
+         break;
+      }
+
+      unsigned port_width = 0;
+      bool port_type_vec2 = false;
+      if (!vlog_simple_vec_type(vlog_type(d), two_state_all,
+                                &port_width, &port_type_vec2)
+          || port_width == 0) {
+         ok = false;
+         break;
+      }
+
+      const uint16_t wrap_idx = (uint16_t)(uintptr_t)hash_get(decl_idx_map, d);
+      vlog_node_t v = sv_elab_only ? NULL : hash_get(port_map, port);
+
+      if (v == NULL) {
+         // Unmapped port (or sv_elab_only): only handle standard V_NET_DECL
+         if (vlog_kind(d) != V_NET_DECL || wrap_idx == 0) {
+            ok = false;
+            break;
+         }
+         ports[i].kind = LEAF_PORT_LOCAL;
+         vlog_fill_leaf_local_port(mc, d, wrap_idx, port_width, &ports[i]);
+         continue;
+      }
+
+      if (vlog_port_map_has_paths(v, port, 0)) {
+         ok = false;
+         break;
+      }
+
+      vlog_node_t value = vlog_value(v);
+      const vlog_kind_t vk = vlog_kind(value);
+
+      if (vk == V_NUMBER || vk == V_CONCAT) {
+         const v_port_kind_t pkind = vlog_subkind(port);
+         if (wrap_idx == 0
+             || !vlog_port_link_port_ok(body, v, port, port_width,
+                                        !port_type_vec2)) {
+            ok = false;
+            break;
+         }
+
+         uint64_t starts = 0, const_mask = 0, const_a = 0, const_b = 0;
+         const uint32_t part_base = pending_parts.count;
+         uint16_t dyn_count = 0;
+
+         if (vk == V_NUMBER || (vk == V_CONCAT && vlog_has_value(value))) {
+            if (!vlog_port_link_const_ok(value, pkind, port_width,
+                                         &const_mask, &const_a, &const_b)) {
+               ok = false;
+               break;
+            }
+         }
+         else {
+            const int nparts = vlog_params(value);
+            if (nparts < 1 || nparts > 64) {
+               ok = false;
+               break;
+            }
+
+            leaf_const_sel_t dyn_sels[64];
+            bool is_dyn[64] = { false };
+            unsigned total = 0;
+
+            for (int k = nparts - 1; k >= 0; k--) {
+               vlog_node_t p = vlog_param(value, k);
+               unsigned cw = 0;
+               uint64_t ca = 0, cb = 0;
+               if (pkind == V_PORT_INPUT
+                   && vlog_const_link_bits(p, &cw, &ca, &cb)) {
+                  if (total + cw > port_width) {
+                     ok = false;
+                     break;
+                  }
+                  const uint64_t cm = cw == 64
+                     ? ~UINT64_C(0) : ((UINT64_C(1) << cw) - 1);
+                  const_mask |= cm << total;
+                  const_a |= ca << total;
+                  const_b |= cb << total;
+                  total += cw;
+                  continue;
+               }
+
+               vlog_node_t root = p;
+               while (vlog_kind(root) == V_BIT_SELECT
+                      || vlog_kind(root) == V_PART_SELECT)
+                  root = vlog_value(root);
+               if (vlog_kind(root) != V_REF || !vlog_has_ref(root)) {
+                  ok = false;
+                  break;
+               }
+
+               vlog_node_t rd = vlog_unwrap_port_decl(vlog_ref(root));
+               if (!vlog_port_link_part_decl_ok(pkind, rd)) {
+                  ok = false;
+                  break;
+               }
+
+               leaf_const_sel_t psel;
+               if (!vlog_resolve_const_select(mc, parent_shape, p,
+                                              two_state_all, &psel)
+                   || psel.size == 0 || !psel.is_vec4
+                   || total + psel.size > port_width) {
+                  ok = false;
+                  break;
+               }
+
+               starts |= UINT64_C(1) << total;
+               total += psel.size;
+               dyn_sels[k] = psel;
+               is_dyn[k] = true;
+            }
+
+            if (!ok || total != port_width) {
+               ok = false;
+               break;
+            }
+
+            // Store dynamic parts in MSB-first order (i = 0 .. nparts - 1),
+            // matching vlog_lower_port_link's x_svsim_bind slot numbering.
+            for (int k = 0; k < nparts; k++) {
+               if (!is_dyn[k])
+                  continue;
+               leaf_part_t lp = {
+                  .hops       = dyn_sels[k].hops,
+                  .pad        = 0,
+                  .slot       = dyn_sels[k].slot,
+                  .bit_offset = dyn_sels[k].bit_offset,
+               };
+               APUSH(pending_parts, lp);
+               dyn_count++;
+            }
+         }
+
+         leaf_pending_link_t pl = {
+            .link = {
+               .starts     = starts,
+               .const_mask = const_mask,
+               .const_a    = const_a,
+               .const_b    = const_b,
+               .part_base  = 0,
+               .nparts     = dyn_count,
+               .width      = (uint16_t)port_width,
+            },
+            .part_off = part_base,
+            .nparts   = dyn_count,
+         };
+         const uint32_t pending_idx = pending_links.count;
+         APUSH(pending_links, pl);
+
+         ports[i].kind     = LEAF_PORT_LINK;
+         ports[i].link_dir = (uint8_t)(pkind == V_PORT_INPUT
+                                       ? SVSIM_LINK_IN : SVSIM_LINK_OUT);
+         ports[i].link_idx = pending_idx;
+         vlog_fill_leaf_local_port(mc, d, wrap_idx, port_width, &ports[i]);
+      }
+      else if (vk == V_REF || vk == V_BIT_SELECT || vk == V_PART_SELECT) {
+         leaf_const_sel_t sel;
+         if (!vlog_resolve_const_select(mc, parent_shape, value,
+                                        two_state_all, &sel)) {
+            ok = false;
+            break;
+         }
+
+         const bool port_two_state =
+            vlog_kind(d) != V_NET_DECL && port_type_vec2;
+         const bool actual_four_state = sel.is_vec4;
+         const bool actual_starts_known =
+            vlog_subkind(port) == V_PORT_INPUT
+            && sel.root_decl != NULL
+            && vlog_kind(sel.root_decl) == V_VAR_DECL
+            && vlog_var_starts_known_ast(sel.root_decl, two_state_all);
+         const bool port_var_starts_known =
+            vlog_subkind(port) == V_PORT_OUTPUT
+            && vlog_kind(d) == V_VAR_DECL
+            && vlog_var_starts_known_ast(d, two_state_all);
+
+         if (!vlog_port_can_collapse(body, port, sel.root_decl, islands_enabled,
+                                     port_two_state, actual_four_state,
+                                     actual_starts_known, port_var_starts_known)
+             || sel.size != port_width) {
+            ok = false;
+            break;
+         }
+
+         ports[i].kind       = LEAF_PORT_ALIAS;
+         ports[i].hops       = sel.hops;
+         ports[i].res_idx    = LEAF_RES_NONE;
+         ports[i].slot       = sel.slot;
+         ports[i].bit_offset = sel.bit_offset;
+      }
+      else {
+         ok = false;
+         break;
+      }
+   }
+
+   if (ok) {
+      if (!sv_elab_only) {
+         for (int i = 1; i < vhdl_ndecls; i++) {
+            vlog_node_t v = tree_vlog(tree_decl(b, i));
+            if (vlog_kind(v) == V_PORT_MAP)
+               vlog_note_watched_port(vlog_ref(v), vlog_value(v), false);
+         }
+      }
+
+      // Commit pending links into mir_leaf_table_t and patch port link_idx
+      uint32_t *link_map LOCAL = pending_links.count > 0
+         ? xmalloc_array(pending_links.count, sizeof(uint32_t)) : NULL;
+      for (unsigned k = 0; k < pending_links.count; k++) {
+         const leaf_pending_link_t *pl = &pending_links.items[k];
+         const leaf_part_t *pp = pl->nparts > 0
+            ? &pending_parts.items[pl->part_off] : NULL;
+         link_map[k] = mir_leaf_add_link(mc, &pl->link, pp, pl->nparts);
+      }
+      for (int i = 0; i < vlog_nports; i++) {
+         if (ports[i].kind == LEAF_PORT_LINK)
+            ports[i].link_idx = link_map[ports[i].link_idx];
+      }
+
+      leaf_desc_t desc = {
+         .qual            = qual,
+         .body_name       = vlog_ident(body),
+         .port_base       = 0,
+         .nports          = (uint16_t)vlog_nports,
+         .flags           = flags,
+         .param_vec2_mask = param_vec2_mask,
+      };
+      mir_leaf_put_desc(mc, &desc, ports, (uint16_t)vlog_nports);
+   }
+
+   ACLEAR(pending_links);
+   ACLEAR(pending_parts);
+   hash_free(decl_idx_map);
+   hash_free(port_map);
+   return ok;
 }
 
 mir_unit_t *vlog_lower_thunk(mir_context_t *mc, ident_t parent, vlog_node_t v)

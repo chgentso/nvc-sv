@@ -804,4 +804,9 @@ mir_value_t mir_build_cast(mir_unit_t *mu, mir_type_t type, mir_value_t value);
 void mir_build_debug_out(mir_unit_t *mu, mir_value_t value);
 void mir_build_stmt_probe(mir_unit_t *mu, mir_value_t locus, uint32_t site);
 
+int mir_shape_search_object(mir_shape_t *shape, const void *obj,
+                            ident_t fallback_name, int *hops_out,
+                            mir_type_t *type_out);
+bool mir_type_is_unpacked_signal(mir_context_t *mc, mir_type_t type);
+
 #endif   // _MIR_NODE_H

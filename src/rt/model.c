@@ -26,6 +26,7 @@
 #include "jit/jit-exits.h"
 #include "jit/jit.h"
 #include "lib.h"
+#include "mir/mir-leaf.h"
 #include "mir/mir-persist.h"
 #include "option.h"
 #include "object.h"
@@ -42,6 +43,7 @@
 #include "rt/rorder.h"
 #include "rt/structs.h"
 #include "rt/sva.h"
+#include "svsim/svsim.h"
 #include "svsim/svsim-rt.h"
 #include "thread.h"
 #include "tree.h"
@@ -245,6 +247,13 @@ typedef struct {
    bool                 in_active;
 } rt_sva_verify_t;
 
+typedef struct {
+   ffi_closure_t *closure;
+   int32_t        nlits;
+   int32_t        flags;
+   bool           valid;
+} leaf_res_cache_t;
+
 typedef struct _rt_model {
    tree_t             top;
    hash_t            *scopes;
@@ -296,6 +305,9 @@ typedef struct _rt_model {
    bool               has_fused;
    heap_t            *eventq_heap;
    ihash_t           *res_memo;
+   leaf_res_cache_t  *leaf_res_cache;
+   unsigned           leaf_res_cap;
+   uint32_t           leaf_scope_hits;
    rt_watch_t        *watches;
    uint32_t           proc_seq;
    deferq_t           procq;
@@ -1300,6 +1312,15 @@ void model_free(rt_model_t *m)
          free(value);
       hash_free(m->taps);
    }
+   if (getenv("NVC_LEAF_DESC_STATS") != NULL) {
+      const mir_leaf_table_t *lt = mir_get_leaf_table(jit_get_mir(m->jit));
+      note_at(NULL, "leaf_desc: descs=%u ports=%u links=%u parts=%u res=%u hits=%u",
+              lt ? lt->ndescs : 0u, lt ? lt->nports : 0u,
+              lt ? lt->nlinks : 0u, lt ? lt->nparts : 0u,
+              lt ? lt->nres_fns : 0u, m->leaf_scope_hits);
+   }
+
+   free(m->leaf_res_cache);
    ihash_free(m->res_memo);
    ACLEAR(m->eventsigs);
    free(m);
@@ -1373,6 +1394,191 @@ rt_watch_t *find_watch(rt_nexus_t *n, sig_event_fn_t fn)
    }
 }
 
+static void resolve_ancestor_signal(rt_model_t *m, rt_scope_t *s, uint8_t hops,
+                                    uint16_t slot, int32_t bit_offset,
+                                    sig_shared_t **ss_out, int32_t *off_out)
+{
+   assert(hops >= 1);
+   rt_scope_t *anc = s->parent;
+   for (uint8_t h = 1; h < hops; h++) {
+      assert(anc != NULL);
+      anc = anc->parent;
+   }
+   assert(anc != NULL && anc->kind != SCOPE_ROOT);
+
+   void *ctx = *mptr_get(anc->privdata);
+   assert(ctx != NULL);
+
+   if (unlikely(anc->body_handle == JIT_HANDLE_INVALID)) {
+      tree_t hier = tree_decl(anc->where, 0);
+      assert(tree_kind(hier) == T_HIER);
+      anc->body_handle = jit_lazy_compile(m->jit, tree_ident2(hier));
+      if (anc->body_handle == JIT_HANDLE_INVALID)
+         fatal_trace("failed to compile ancestor %s", istr(tree_ident2(hier)));
+   }
+
+   void *ptr = jit_get_frame_slot(m->jit, anc->body_handle, ctx, slot);
+   *ss_out  = *(sig_shared_t **)ptr;
+   *off_out = *(int32_t *)((char *)ptr + 8) + bit_offset;
+}
+
+static void rt_leaf_resolve_signal(rt_model_t *m, const mir_leaf_table_t *lt,
+                                   sig_shared_t *ss, uint8_t res_idx)
+{
+   if (res_idx == LEAF_RES_NONE)
+      return;
+
+   assert(res_idx < lt->nres_fns);
+
+   if (unlikely(res_idx >= m->leaf_res_cap)) {
+      const unsigned new_cap = MAX(8u, (unsigned)res_idx + 1u);
+      m->leaf_res_cache = xrealloc_array(m->leaf_res_cache, new_cap,
+                                         sizeof(leaf_res_cache_t));
+      memset(&m->leaf_res_cache[m->leaf_res_cap], '\0',
+             (new_cap - m->leaf_res_cap) * sizeof(leaf_res_cache_t));
+      m->leaf_res_cap = new_cap;
+   }
+
+   leaf_res_cache_t *c = &m->leaf_res_cache[res_idx];
+   if (unlikely(!c->valid)) {
+      const leaf_res_fn_t *rf = &lt->res_fns[res_idx];
+      jit_handle_t ph = jit_lazy_compile(m->jit, rf->pkg_name);
+      if (ph == JIT_HANDLE_INVALID)
+         fatal_trace("failed to compile package %s", istr(rf->pkg_name));
+
+      void *pctx = jit_link(m->jit, ph);
+      void *rvar = jit_get_frame_var(m->jit, ph, pctx, rf->var_name);
+
+      c->closure = *(ffi_closure_t **)((char *)rvar + 0);
+      c->nlits   = (int32_t)*(int64_t *)((char *)rvar + 8);
+      c->flags   = *(int32_t *)((char *)rvar + 16);
+      c->valid   = true;
+   }
+
+   x_resolve_signal(ss, c->closure, c->nlits, c->flags);
+}
+
+static void rt_init_leaf_scope(rt_model_t *m, rt_scope_t *s,
+                               const mir_leaf_table_t *lt,
+                               const leaf_desc_t *desc, void *parent_ctx)
+{
+   jit_scalar_t args[LEAF_MAX_ARGS + 2];
+   unsigned nargs = 0;
+
+   args[nargs++].pointer = parent_ctx;
+
+   for (uint16_t i = 0; i < desc->nports; i++) {
+      const leaf_port_t *p = &lt->ports[desc->port_base + i];
+      switch (p->kind) {
+      case LEAF_PORT_ALIAS:
+         {
+            sig_shared_t *ss = NULL;
+            int32_t off = 0;
+            resolve_ancestor_signal(m, s, p->hops, p->slot, p->bit_offset,
+                                    &ss, &off);
+            args[nargs++].pointer = ss;
+            args[nargs++].integer = off;
+         }
+         break;
+
+      case LEAF_PORT_LOCAL:
+         {
+            jit_scalar_t val = { .integer = p->init_val };
+            sig_shared_t *ss = x_init_signal(p->bit_offset, p->elem_size, val,
+                                             true, p->sig_flags,
+                                             tree_decl(s->where, p->wrap_decl_idx),
+                                             0);
+            rt_leaf_resolve_signal(m, lt, ss, p->res_idx);
+            args[nargs++].pointer = ss;
+            args[nargs++].integer = 0;
+         }
+         break;
+
+      case LEAF_PORT_LINK:
+         {
+            jit_scalar_t val = { .integer = p->init_val };
+            sig_shared_t *ss = x_init_signal(p->bit_offset, p->elem_size, val,
+                                             true, p->sig_flags,
+                                             tree_decl(s->where, p->wrap_decl_idx),
+                                             0);
+            rt_leaf_resolve_signal(m, lt, ss, p->res_idx);
+
+            const leaf_link_t *lk = &lt->links[p->link_idx];
+            void *link = lk->const_mask == 0
+               ? x_svsim_link(p->link_dir, lk->width, lk->starts)
+               : x_svsim_link_const(p->link_dir, lk->width, lk->starts,
+                                    lk->const_mask, lk->const_a, lk->const_b);
+
+            x_svsim_bind(link, 0, ss, 0);
+
+            for (uint16_t k = 0; k < lk->nparts; k++) {
+               const leaf_part_t *pt = &lt->parts[lk->part_base + k];
+               sig_shared_t *pss = NULL;
+               int32_t poff = 0;
+               resolve_ancestor_signal(m, s, pt->hops, pt->slot, pt->bit_offset,
+                                       &pss, &poff);
+               x_svsim_bind(link, (uint32_t)(k + 1u), pss, poff);
+            }
+
+            args[nargs++].pointer = ss;
+            args[nargs++].integer = 0;
+         }
+         break;
+
+      default:
+         should_not_reach_here();
+      }
+   }
+
+   if (desc->flags & LEAF_F_GEN_SHARED) {
+      assert(tree_genmaps(s->where) == 1);
+      const uint64_t index =
+         (uint32_t)tree_ival(tree_value(tree_genmap(s->where, 0)));
+      args[nargs++].integer = index;
+      if (!(desc->param_vec2_mask & 1u))
+         args[nargs++].integer = 0;
+   }
+   else if (desc->flags & LEAF_F_PARAM_SHARED) {
+      const int ngm = tree_genmaps(s->where);
+      for (int gp = 0, pidx = 0; gp < ngm; gp += 2, pidx++) {
+         uint64_t abits =
+            (uint64_t)tree_ival(tree_value(tree_genmap(s->where, gp)));
+         uint64_t bbits =
+            (uint64_t)tree_ival(tree_value(tree_genmap(s->where, gp + 1)));
+         if (desc->param_vec2_mask & (1u << pidx))
+            args[nargs++].integer = abits & ~bbits;
+         else {
+            args[nargs++].integer = abits;
+            args[nargs++].integer = bbits;
+         }
+      }
+   }
+
+   assert(nargs <= LEAF_MAX_ARGS);
+
+   jit_handle_t bh = jit_lazy_compile(m->jit, desc->body_name);
+   if (bh == JIT_HANDLE_INVALID)
+      fatal_trace("failed to compile %s", istr(desc->body_name));
+
+   s->body_handle = bh;
+
+#ifdef DEBUG
+   assert(nargs == jit_get_arg_slots(m->jit, bh));
+#endif
+
+   tlab_t tlab = jit_null_tlab(m->jit);
+   jit_scalar_t result;
+   if (jit_vfastcall(m->jit, bh, args, nargs, &result, 1, &tlab)) {
+      *mptr_get(s->privdata) = result.pointer;
+      if (result.pointer != NULL)
+         hash_put(m->ctx_scopes, result.pointer, s);
+   }
+   else
+      m->force_stop = true;
+
+   m->leaf_scope_hits++;
+}
+
 rt_scope_t *create_scope(rt_model_t *m, tree_t block, rt_scope_t *parent)
 {
    if (parent == NULL) {
@@ -1382,20 +1588,22 @@ rt_scope_t *create_scope(rt_model_t *m, tree_t block, rt_scope_t *parent)
       m->top = block;
 
       m->root = xcalloc(sizeof(rt_scope_t));
-      m->root->kind     = SCOPE_ROOT;
-      m->root->where    = block;
-      m->root->privdata = MPTR_INVALID;
-      m->root->name     = lib_name(lib_work());
+      m->root->kind        = SCOPE_ROOT;
+      m->root->where       = block;
+      m->root->privdata    = MPTR_INVALID;
+      m->root->body_handle = JIT_HANDLE_INVALID;
+      m->root->name        = lib_name(lib_work());
 
       return m->root;
    }
    else {
       rt_scope_t *s = xcalloc(sizeof(rt_scope_t));
-      s->where    = block;
-      s->kind     = SCOPE_INSTANCE;
-      s->privdata = mptr_new(m->mspace, "block privdata");
-      s->parent   = parent;
-      s->name     = ident_prefix(parent->name, tree_ident(block), '.');
+      s->where       = block;
+      s->kind        = SCOPE_INSTANCE;
+      s->privdata    = mptr_new(m->mspace, "block privdata");
+      s->body_handle = JIT_HANDLE_INVALID;
+      s->parent      = parent;
+      s->name        = ident_prefix(parent->name, tree_ident(block), '.');
 
       APUSH(parent->children, s);
 
@@ -1407,6 +1615,26 @@ rt_scope_t *create_scope(rt_model_t *m, tree_t block, rt_scope_t *parent)
 
       model_thread_t *thread = model_thread(m);
       thread->active_scope = s;
+
+      mir_context_t *mc = jit_get_mir(m->jit);
+      const leaf_desc_t *leaf = mir_get_leaf_desc(mc, s->name);
+      if (leaf != NULL) {
+         void *parent_ctx = NULL;
+         if (s->parent->kind != SCOPE_ROOT) {
+            parent_ctx = *mptr_get(s->parent->privdata);
+            if (parent_ctx == NULL) {
+               m->force_stop = true;
+               thread->active_scope = NULL;
+               return s;
+            }
+         }
+
+         rt_init_leaf_scope(m, s, mir_get_leaf_table(mc), leaf, parent_ctx);
+
+         assert(thread->active_scope == s);
+         thread->active_scope = NULL;
+         return s;
+      }
 
       const bool vlog_wrapper = tree_decls(block) > 0
          && tree_kind(tree_decl(block, 0)) == T_HIER

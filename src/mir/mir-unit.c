@@ -142,6 +142,7 @@ void mir_context_free(mir_context_t *mc)
       (*c->fn)(c->arg);
 
    chash_iter(mc->map, mir_free_unit_cb);
+   mir_leaf_table_free(mc->leaf_table);
    mir_persist_free(mc->persist);
    mir_elab_meta_free(mc->elab_meta);
    mir_free_types(mc->typetab);
@@ -202,6 +203,58 @@ int mir_find_slot(mir_shape_t *shape, ident_t name)
    }
 
    return -1;
+}
+
+int mir_shape_search_object(mir_shape_t *shape, const void *obj,
+                            ident_t fallback_name, int *hops_out,
+                            mir_type_t *type_out)
+{
+   int hops = 0;
+   for (mir_shape_t *s = shape; s != NULL; s = s->parent) {
+      hops++;
+      if (s->objmap != NULL) {
+         void *ptr = hash_get(s->objmap, obj);
+         if (ptr != NULL) {
+            mir_value_t value = { .bits = (uintptr_t)ptr };
+            assert(value.tag == MIR_TAG_VAR);
+            assert(value.id < s->num_slots);
+            if (hops_out != NULL) *hops_out = hops;
+            if (type_out != NULL) *type_out = s->slots[value.id].type;
+            return (int)value.id;
+         }
+      }
+      else if (fallback_name != NULL) {
+         const int slot = mir_find_slot(s, fallback_name);
+         if (slot >= 0) {
+            if (hops_out != NULL) *hops_out = hops;
+            if (type_out != NULL) *type_out = s->slots[slot].type;
+            return slot;
+         }
+      }
+   }
+
+   return -1;
+}
+
+bool mir_type_is_unpacked_signal(mir_context_t *mc, mir_type_t type)
+{
+   if (mir_is_null(type) || type.tag != MIR_TAG_TYPE)
+      return false;
+
+   type_tab_t *tab = load_acquire(&mc->typetab);
+   if (type.id >= tab->max_types)
+      return false;
+
+   const type_data_t *td = &(tab->types[type.id]);
+   if (td->class != MIR_TYPE_SIGNAL)
+      return false;
+
+   const mir_type_t base = td->u.signal.base;
+   if (mir_is_null(base) || base.tag != MIR_TAG_TYPE || base.id >= tab->max_types)
+      return false;
+
+   const mir_class_t bcls = tab->types[base.id].class;
+   return bcls != MIR_TYPE_VEC2 && bcls != MIR_TYPE_VEC4;
 }
 
 ident_t mir_get_shape_parent(mir_shape_t *shape)

@@ -49,6 +49,7 @@ void vlog_udp_svsim_masks(vlog_node_t body, uint64_t *ones, uint64_t *unknown);
 mir_value_t vlog_udp_svsim_value(mir_unit_t *mu, vlog_node_t body,
                                  const mir_value_t *ins);
 void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b);
+bool vlog_try_leaf_desc(mir_context_t *mc, ident_t parent, tree_t b);
 void vlog_set_interconnect_nettype(vlog_node_t decl, vlog_node_t nettype);
 void vlog_note_iface_body(vlog_node_t body);
 void vlog_find_multi_driver_nets_body(mir_context_t *mc, vlog_node_t body);

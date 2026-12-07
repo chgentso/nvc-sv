@@ -271,6 +271,7 @@ typedef struct _mir_cleanup {
 
 typedef struct _mir_persist mir_persist_t;
 typedef struct _mir_elab_meta mir_elab_meta_t;
+typedef struct _mir_leaf_table mir_leaf_table_t;
 
 typedef struct _mir_context {
    type_tab_t    *typetab;
@@ -280,9 +281,10 @@ typedef struct _mir_context {
    nvc_lock_t     pool_mtx;
    nvc_lock_t     shape_mtx;
    nvc_lock_t     defer_mtx;
-   mir_cleanup_t   *cleanups;
-   mir_persist_t   *persist;
-   mir_elab_meta_t *elab_meta;
+   mir_cleanup_t    *cleanups;
+   mir_persist_t    *persist;
+   mir_elab_meta_t  *elab_meta;
+   mir_leaf_table_t *leaf_table;
    mir_missing_fn_t missing_fn;
    void            *missing_ctx;
    unsigned         missing_recovered;
