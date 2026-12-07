@@ -6132,11 +6132,13 @@ static void vlog_assign_variable_raw(vlog_gen_t *g, vlog_node_t target,
    unsigned nlvalues = 1, targetsz = 0;
    mir_type_t type;
    vlog_select_t lvalue1, *lvalues = &lvalue1;
+   vlog_select_t *lvalues_heap LOCAL = NULL;
    vlog_node_t node1, *nodes = &node1;
+   vlog_node_t *nodes_heap LOCAL = NULL;
    if (vlog_kind(target) == V_CONCAT) {
       nlvalues = vlog_count_lvalues(target);
-      lvalues = xmalloc_array(nlvalues, sizeof(vlog_select_t));
-      nodes = xmalloc_array(nlvalues, sizeof(vlog_node_t));
+      lvalues = lvalues_heap = xmalloc_array(nlvalues, sizeof(vlog_select_t));
+      nodes = nodes_heap = xmalloc_array(nlvalues, sizeof(vlog_node_t));
 
       unsigned index = 0;
       vlog_lower_lvalues(g, target, lvalues, nodes, &index);
@@ -17344,9 +17346,10 @@ static void vlog_lower_non_blocking_assignment(vlog_gen_t *g, vlog_node_t v)
    mir_class_t class = MIR_TYPE_VEC4;
    unsigned nlvalues = 1, targetsz = 0;
    vlog_select_t lvalue1, *lvalues = &lvalue1;
+   vlog_select_t *lvalues_heap LOCAL = NULL;
    if (vlog_kind(target) == V_CONCAT) {
       nlvalues = vlog_count_lvalues(target);
-      lvalues = xmalloc_array(nlvalues, sizeof(vlog_select_t));
+      lvalues = lvalues_heap = xmalloc_array(nlvalues, sizeof(vlog_select_t));
 
       unsigned index = 0;
       vlog_lower_lvalues(g, target, lvalues, NULL, &index);
@@ -26214,12 +26217,25 @@ static void vlog_lower_fork(vlog_gen_t *g, vlog_node_t v, gen_stack_t *gs)
 
       {
          SCOPED_LOCK(sv_fork_lock);
+         // The statement is lowered again for another instance
          if (sv_fork_caps == NULL)
             sv_fork_caps = hash_new(16);
+         fork_caps_t *old_caps = hash_get(sv_fork_caps, s);
+         if (old_caps != NULL) {
+            free(old_caps->decls);
+            free(old_caps->by_ref);
+            free(old_caps->is_sigref);
+            free(old_caps);
+         }
          hash_put(sv_fork_caps, s, caps);
 
          if (sv_fork_up == NULL)
             sv_fork_up = hash_new(16);
+         fork_up_t *old_up = hash_get(sv_fork_up, s);
+         if (old_up != NULL) {
+            free(old_up->blocks);
+            free(old_up);
+         }
          hash_put(sv_fork_up, s, up);
       }
 
