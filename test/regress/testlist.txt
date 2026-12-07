@@ -3924,3 +3924,4 @@ sdf_tchk1       shell
 vlog_tchk_ntf1  shell
 vlog_sdf_a1     shell
 vhdl_island_fb_act1 shell
+vhdl_island_extout_act1 shell

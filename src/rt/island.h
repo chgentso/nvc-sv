@@ -516,6 +516,12 @@ typedef struct _rt_island {
    uint32_t                 n_out_sigs;
    uint32_t                 *ext_out_sigs;
    uint32_t                  n_ext_out_sigs;
+   uint64_t                 *ext_out_mask;
+   uint32_t                 *ext_out_map;
+   uint32_t                  n_ext_out_words;
+   bool                      ext_out_always_full;
+   bool                      ext_out_force_full;
+   bool                      has_ext_write_watch;
    uint32_t                *direct_comb_outs;
    uint32_t                 n_direct_comb_outs;
    uint32_t              *obs_sigs;

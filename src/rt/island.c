@@ -1563,18 +1563,34 @@ static void island_add_obs_sig(rt_island_t *isl, uint32_t sig_idx)
 static void island_refresh_ext_out_descs(rt_island_t *isl)
 {
    island_afree(isl->mgr, isl->ext_out_descs);
+   free(isl->ext_out_mask);
+   free(isl->ext_out_map);
    isl->ext_out_descs = NULL;
+   isl->ext_out_mask = NULL;
+   isl->ext_out_map = NULL;
    isl->n_ext_out_descs = 0;
+   isl->n_ext_out_words = 0;
+   isl->ext_out_always_full = false;
+   isl->ext_out_force_full = true;
    if (isl->n_ext_out_sigs == 0)
       return;
 
    isl->ext_out_descs = island_acalloc(isl->mgr, isl->n_ext_out_sigs,
                                        sizeof(rt_island_ext_out_desc_t));
+   uint32_t max_word = 0;
    for (uint32_t j = 0; j < isl->n_ext_out_sigs; j++) {
       const uint32_t sidx = isl->ext_out_sigs[j];
       const rt_island_sig_t *os = &(isl->sigs[sidx]);
       rt_island_ext_out_desc_t *ed = &(isl->ext_out_descs[j]);
       ed->sig_idx = sidx;
+      if (isl->is_vhdl) {
+         const uint32_t w = (sidx >> 6) + 1u;
+         if (w > max_word)
+            max_word = w;
+         if (os->ext_write_watch != NULL
+             || (os->flags & (RT_ISIG_FF_WRITTEN | RT_ISIG_PRUNED)))
+            isl->ext_out_always_full = true;
+      }
       if ((os->flags & (RT_ISIG_VHDL | RT_ISIG_STD_LOGIC9 | RT_ISIG_PRUNED))
           == (RT_ISIG_VHDL | RT_ISIG_STD_LOGIC9)
           && os->sig != NULL
@@ -1596,6 +1612,16 @@ static void island_refresh_ext_out_descs(rt_island_t *isl)
       }
    }
    isl->n_ext_out_descs = isl->n_ext_out_sigs;
+   if (isl->is_vhdl && !isl->ext_out_always_full && max_word > 0) {
+      isl->n_ext_out_words = max_word;
+      isl->ext_out_mask = xcalloc_array(max_word, sizeof(uint64_t));
+      isl->ext_out_map = xmalloc_array(isl->nsigs, sizeof(uint32_t));
+      for (uint32_t j = 0; j < isl->n_ext_out_sigs; j++) {
+         const uint32_t sidx = isl->ext_out_sigs[j];
+         isl->ext_out_mask[sidx >> 6] |= UINT64_C(1) << (sidx & 63u);
+         isl->ext_out_map[sidx] = j;
+      }
+   }
 }
 
 static void island_add_ext_out_sig(rt_island_t *isl, uint32_t sig_idx)
@@ -2441,6 +2467,8 @@ void rt_island_mgr_free(rt_island_mgr_t *mgr)
       free(isl->dirty_in_words);
       free(isl->out_sigs);
       free(isl->ext_out_sigs);
+      free(isl->ext_out_mask);
+      free(isl->ext_out_map);
       island_afree(mgr, isl->ext_out_descs);
       free(isl->direct_comb_outs);
       island_afree(mgr, isl->direct_comb_descs);
@@ -12630,41 +12658,68 @@ static inline void island_flush_comb_out_sig(rt_model_t *m, rt_island_t *isl,
    }
 }
 
+static inline void island_flush_ext_desc(rt_model_t *m, rt_island_t *isl,
+                                         const rt_island_ext_out_desc_t *ed,
+                                         bool can_delta)
+{
+   if (likely(ed->src != NULL && can_delta)) {
+      WSTAT_COUNT(&(isl->sigs[ed->sig_idx]), 2);
+      if (island_bytes_diff(ed->cur, ed->src, ed->nbytes)) {
+         rt_island_sig_t *os = &(isl->sigs[ed->sig_idx]);
+         WSTAT_COUNT(os, 3);
+         ISTAT(island_stats.ext_sched++);
+         os->flags |= RT_ISIG_VHDL_SCHED;
+         sched_deposit(m, os->sig, ed->src, os->sig_offset,
+                       os->width * os->nelems, 0, false);
+      }
+   }
+   else if (ed->word != NULL && can_delta) {
+      // island_flush_comb_out_sig for a one-word packed output whose
+      // value is the one last scheduled
+      rt_island_sig_t *os = &(isl->sigs[ed->sig_idx]);
+      os->flags |= RT_ISIG_VHDL_SCHED;
+      if ((os->flags & RT_ISIG_LAST_OUT_VALID)
+          && os->last_out_a == *ed->word && os->last_out_b == 0
+          && !isl->has_forces && os->ext_write_watch == NULL)
+         return;
+      ISTAT(island_stats.ext_sched++);
+      island_sched_out_sig(m, isl, os);
+   }
+   else
+      island_flush_comb_out_sig(m, isl, &(isl->sigs[ed->sig_idx]));
+}
+
 static inline void island_flush_ext_outs(rt_model_t *m, rt_island_t *isl)
 {
    const uint32_t n_ext = isl->n_ext_out_descs;
    if (n_ext == 0)
       return;
-   ISTAT(island_stats.ext_checked += n_ext);
    const rt_island_ext_out_desc_t *ed = isl->ext_out_descs;
    const bool can_delta = model_can_create_delta(m);
-   for (uint32_t j = 0; j < n_ext; j++, ed++) {
-      if (likely(ed->src != NULL && can_delta)) {
-         WSTAT_COUNT(&(isl->sigs[ed->sig_idx]), 2);
-         if (island_bytes_diff(ed->cur, ed->src, ed->nbytes)) {
-            rt_island_sig_t *os = &(isl->sigs[ed->sig_idx]);
-            WSTAT_COUNT(os, 3);
-            ISTAT(island_stats.ext_sched++);
-            os->flags |= RT_ISIG_VHDL_SCHED;
-            sched_deposit(m, os->sig, ed->src, os->sig_offset,
-                          os->width * os->nelems, 0, false);
+   if (likely(isl->act_on && isl->ext_out_mask != NULL && can_delta
+              && !isl->has_forces && !isl->has_ext_write_watch
+              && !isl->ext_out_always_full && !isl->ext_out_force_full
+              && !isl->state[RT_ISLAND_ACT_ALL(isl->nsigs)])) {
+      const uint64_t *wbits =
+         (const uint64_t *)(isl->state + RT_ISLAND_ACT_WBITS(isl->nsigs));
+      const uint64_t *emask = isl->ext_out_mask;
+      const uint32_t *emap = isl->ext_out_map;
+      const uint32_t nw = isl->n_ext_out_words;
+      for (uint32_t w = 0; w < nw; w++) {
+         uint64_t bm = wbits[w] & emask[w];
+         while (bm != 0) {
+            const uint32_t sidx = (w << 6) + (uint32_t)__builtin_ctzll(bm);
+            bm &= bm - 1u;
+            ISTAT(island_stats.ext_checked++);
+            island_flush_ext_desc(m, isl, &(ed[emap[sidx]]), true);
          }
       }
-      else if (ed->word != NULL && can_delta) {
-         // island_flush_comb_out_sig for a one-word packed output whose
-         // value is the one last scheduled
-         rt_island_sig_t *os = &(isl->sigs[ed->sig_idx]);
-         os->flags |= RT_ISIG_VHDL_SCHED;
-         if ((os->flags & RT_ISIG_LAST_OUT_VALID)
-             && os->last_out_a == *ed->word && os->last_out_b == 0
-             && !isl->has_forces && os->ext_write_watch == NULL)
-            continue;
-         ISTAT(island_stats.ext_sched++);
-         island_sched_out_sig(m, isl, os);
-      }
-      else
-         island_flush_comb_out_sig(m, isl, &(isl->sigs[ed->sig_idx]));
+      return;
    }
+   isl->ext_out_force_full = false;
+   ISTAT(island_stats.ext_checked += n_ext);
+   for (uint32_t j = 0; j < n_ext; j++, ed++)
+      island_flush_ext_desc(m, isl, ed, can_delta);
 }
 
 // One evaluation of a dirty cluster member (island_eval_cluster)
@@ -16553,6 +16608,7 @@ void rt_island_on_ext_deposit(rt_model_t *m, rt_signal_t *sig)
       }
       s->flags |= RT_ISIG_VHDL_SCHED;
       if (s->ext_write_watch == NULL && s->sig != NULL) {
+         s->isl->has_ext_write_watch = true;
          s->ext_write_watch = watch_new(m, island_ext_deposit_watch_cb, s,
                                         WATCH_EVENT, 1);
          if (s->sig->shared.flags & SIG_F_PACKED)
