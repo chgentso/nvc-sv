@@ -2448,6 +2448,8 @@ void rt_island_mgr_free(rt_island_mgr_t *mgr)
       free(isl->scratch);
       free(isl->fb_sigs);
       free(isl->fb_shadow);
+      free(isl->fb_mask);
+      free(isl->fb_always_mask);
       free(isl->sparse_ovf_entries);
       free(isl->sparse_ovf_data);
       free(isl->shadow_state);
@@ -6188,16 +6190,44 @@ static bool island_sig_buf_differs(const uint8_t *a_base, const uint8_t *b_base,
 
 static bool island_check_feedback(rt_island_t *isl)
 {
-   ISTAT(island_stats.fb_calls++;
-         island_stats.fb_checked += isl->n_fb_sigs);
+   ISTAT(island_stats.fb_calls++);
    bool changed = false;
-   for (uint32_t j = 0; j < isl->n_fb_sigs; j++) {
-      const rt_island_sig_t *s = &(isl->sigs[isl->fb_sigs[j]]);
-      if (island_sig_buf_differs(isl->state, isl->fb_shadow, s)) {
-         island_copy_sig_buf(isl->fb_shadow, isl->state, s);
-         island_act_mark(isl, isl->fb_sigs[j]);
-         changed = true;
-         ISTAT(island_stats.fb_changed++);
+   if (likely(isl->act_on && isl->fb_mask != NULL
+              && !isl->state[RT_ISLAND_ACT_ALL(isl->nsigs)])) {
+      const uint64_t *wbits =
+         (const uint64_t *)(isl->state + RT_ISLAND_ACT_WBITS(isl->nsigs));
+      const uint64_t *fb_mask = isl->fb_mask;
+      const uint64_t *always = isl->fb_always_mask;
+      const uint32_t nw = isl->n_fb_words;
+      for (uint32_t w = 0; w < nw; w++) {
+         uint64_t m = wbits[w];
+         if (unlikely(always != NULL))
+            m |= always[w];
+         m &= fb_mask[w];
+         while (m != 0) {
+            const uint32_t sidx = (w << 6) + (uint32_t)__builtin_ctzll(m);
+            m &= m - 1u;
+            ISTAT(island_stats.fb_checked++);
+            const rt_island_sig_t *s = &(isl->sigs[sidx]);
+            if (island_sig_buf_differs(isl->state, isl->fb_shadow, s)) {
+               island_copy_sig_buf(isl->fb_shadow, isl->state, s);
+               island_act_mark(isl, sidx);
+               changed = true;
+               ISTAT(island_stats.fb_changed++);
+            }
+         }
+      }
+   }
+   else {
+      ISTAT(island_stats.fb_checked += isl->n_fb_sigs);
+      for (uint32_t j = 0; j < isl->n_fb_sigs; j++) {
+         const rt_island_sig_t *s = &(isl->sigs[isl->fb_sigs[j]]);
+         if (island_sig_buf_differs(isl->state, isl->fb_shadow, s)) {
+            island_copy_sig_buf(isl->fb_shadow, isl->state, s);
+            island_act_mark(isl, isl->fb_sigs[j]);
+            changed = true;
+            ISTAT(island_stats.fb_changed++);
+         }
       }
    }
    if (changed) {
@@ -6231,14 +6261,21 @@ static void island_init_feedback(rt_island_t *isl)
 {
    free(isl->fb_sigs);
    free(isl->fb_shadow);
+   free(isl->fb_mask);
+   free(isl->fb_always_mask);
    isl->fb_sigs = NULL;
    isl->fb_shadow = NULL;
+   isl->fb_mask = NULL;
+   isl->fb_always_mask = NULL;
    isl->n_fb_sigs = 0;
+   isl->n_fb_words = 0;
 
    if (isl->eval_handle == JIT_HANDLE_INVALID)
       return;
 
    const uint32_t mask = RT_ISIG_VHDL | RT_ISIG_COMB_WRITTEN | RT_ISIG_COMB_READ;
+   uint32_t max_word = 0;
+   bool any_always = false;
    for (uint32_t j = 0; j < isl->nsigs; j++) {
       const rt_island_sig_t *s = &(isl->sigs[j]);
       if ((s->flags & mask) != mask || (s->flags & RT_ISIG_SPARSE_RAM))
@@ -6246,11 +6283,24 @@ static void island_init_feedback(rt_island_t *isl)
       if (isl->fb_sigs == NULL)
          isl->fb_sigs = xmalloc_array(isl->nsigs, sizeof(uint32_t));
       isl->fb_sigs[isl->n_fb_sigs++] = j;
+      max_word = (j >> 6) + 1u;
+      if (s->flags & (RT_ISIG_FF_WRITTEN | RT_ISIG_IN))
+         any_always = true;
    }
 
    if (isl->n_fb_sigs > 0) {
       isl->fb_shadow = xmalloc(MAX(1u, isl->state_bytes));
       memcpy(isl->fb_shadow, isl->state, isl->state_bytes);
+      isl->n_fb_words = max_word;
+      isl->fb_mask = xcalloc_array(max_word, sizeof(uint64_t));
+      if (any_always)
+         isl->fb_always_mask = xcalloc_array(max_word, sizeof(uint64_t));
+      for (uint32_t k = 0; k < isl->n_fb_sigs; k++) {
+         const uint32_t sidx = isl->fb_sigs[k];
+         isl->fb_mask[sidx >> 6] |= UINT64_C(1) << (sidx & 63u);
+         if (any_always && (isl->sigs[sidx].flags & (RT_ISIG_FF_WRITTEN | RT_ISIG_IN)))
+            isl->fb_always_mask[sidx >> 6] |= UINT64_C(1) << (sidx & 63u);
+      }
    }
 }
 
@@ -6387,6 +6437,13 @@ static inline void island_act_prepare(rt_island_t *isl)
       || !island_act_enabled;
    ai->all = false;
    isl->state[RT_ISLAND_ACT_ALL(isl->nsigs)] = all;
+   if (likely(!all)) {
+      const uint32_t wbytes = RT_ISLAND_ACT_WBYTES(isl->nsigs);
+      if (likely(wbytes == 8u))
+         *(uint64_t *)(isl->state + RT_ISLAND_ACT_WBITS(isl->nsigs)) = 0;
+      else if (wbytes > 0)
+         memset(isl->state + RT_ISLAND_ACT_WBITS(isl->nsigs), 0, wbytes);
+   }
 
    if (unlikely(island_stats_on)) {
       island_stats.comb_act_calls++;
@@ -12368,6 +12425,8 @@ static bool island_call_comb_slow(jit_t *jit, rt_model_t *m, rt_island_t *isl,
       if (!island_spec_call_comb(jit, isl, tlab, &done))
          return false;
       if (done) {
+         if (isl->act_on)
+            isl->state[RT_ISLAND_ACT_ALL(isl->nsigs)] = 1;
          if (unlikely(isl->has_forces))
             island_apply_forces_comb(isl);
          return true;

@@ -97,7 +97,10 @@ typedef enum {
 #define RT_ISLAND_ACT_ALL(nsigs)    (nsigs)
 #define RT_ISLAND_ACT_CNT(nsigs)    ALIGN_UP((nsigs) + 1u, 8u)
 #define RT_ISLAND_ACT_NOWARN(nsigs) (RT_ISLAND_ACT_CNT(nsigs) + 16u)
-#define RT_ISLAND_ACT_BYTES(nsigs)  (RT_ISLAND_ACT_CNT(nsigs) + 24u)
+#define RT_ISLAND_ACT_WBITS(nsigs)  (RT_ISLAND_ACT_CNT(nsigs) + 24u)
+#define RT_ISLAND_ACT_WBYTES(nsigs) ((((nsigs) + 63u) >> 6) * 8u)
+#define RT_ISLAND_ACT_BYTES(nsigs)  (RT_ISLAND_ACT_WBITS(nsigs) \
+                                     + RT_ISLAND_ACT_WBYTES(nsigs))
 
 #define RT_IEDGE_CLK_POSEDGE  (1u << 0)
 #define RT_IEDGE_RST_POSEDGE  (1u << 1)
@@ -539,6 +542,9 @@ typedef struct _rt_island {
    uint32_t               pending_vhdl_ff;
    uint32_t              *fb_sigs;
    uint8_t               *fb_shadow;
+   uint64_t              *fb_mask;
+   uint64_t              *fb_always_mask;
+   uint32_t               n_fb_words;
    bool                   mt_fb_changed;
    bool                   mt_defer_direct;
    bool                   initialized;
