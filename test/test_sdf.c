@@ -20,7 +20,10 @@
 #include "lib.h"
 #include "option.h"
 #include "phase.h"
+#include "sdf/sdf-annot.h"
 #include "sdf/sdf-phase.h"
+#include "util.h"
+#include "ident.h"
 #include "scan.h"
 #include "type.h"
 
@@ -326,6 +329,121 @@ START_TEST(test_parse24)
 }
 END_TEST
 
+static char *read_gold(const char *path)
+{
+   FILE *f = fopen(path, "r");
+   ck_assert_ptr_nonnull(f);
+
+   char *buf = xmalloc(65536);
+   const size_t n = fread(buf, 1, 65535, f);
+   buf[n] = '\0';
+   fclose(f);
+   return buf;
+}
+
+START_TEST(test_records1)
+{
+   sdf_annot_t *a = sdf_annot_new();
+   ck_assert(sdf_annot_add_records(a, TESTDIR "/sdf/records1.txt"));
+
+   const sdf_inst_t *u1 = sdf_annot_instance(a, ident_new("top.u1"),
+                                             NULL, NULL);
+   ck_assert_ptr_nonnull(u1);
+   ck_assert_int_eq(u1->nrecs, 6);
+   ck_assert_int_eq(u1->recs[0].kind, SDF_R_IOPATH);
+   ck_assert_int_eq(u1->recs[0].present, 0xfff);
+   ck_assert_int_eq(u1->recs[0].dst_bit, -1);
+   ck_assert_int_eq(u1->vals[u1->recs[0].vals + SDF_T_0X], 10);
+   ck_assert_int_eq(u1->recs[1].flags, SDF_RF_INCREMENT);
+   ck_assert_int_eq(u1->recs[1].src_bit, 2);
+   ck_assert_int_eq(u1->recs[3].flags, SDF_RF_PERCENT);
+   ck_assert_int_eq(u1->recs[4].present, 2);
+   ck_assert_ptr_null(sdf_annot_instance(a, ident_new("top.u3"), NULL, NULL));
+
+   const sdf_inst_t *u2 = sdf_annot_instance(a, ident_new("top.u2"),
+                                             NULL, NULL);
+   ck_assert_ptr_nonnull(u2);
+   ck_assert_int_eq(u2->recs[0].kind, SDF_R_NET);
+   ck_assert_ptr_eq(u2->recs[0].src_inst, ident_new("top.u1"));
+   ck_assert_int_eq(u2->recs[2].target, -1);
+   ck_assert_int_eq(u2->recs[5].nvals, 2);
+   ck_assert_int_eq(u2->recs[5].present, 2);
+   ck_assert_int_eq(u2->recs[3].present, 0xfff);
+
+   text_buf_t *tb = tb_new();
+   sdf_annot_dump(a, tb);
+   char *gold = read_gold(TESTDIR "/sdf/records1.dump");
+   ck_assert_str_eq(tb_get(tb), gold);
+
+   // The dump is itself valid input and dumps the same again
+   const char *tmp = "records1.tmp";
+   FILE *f = fopen(tmp, "w");
+   ck_assert_ptr_nonnull(f);
+   fputs(tb_get(tb), f);
+   fclose(f);
+
+   sdf_annot_t *b = sdf_annot_new();
+   ck_assert(sdf_annot_add_records(b, tmp));
+   text_buf_t *tb2 = tb_new();
+   sdf_annot_dump(b, tb2);
+   ck_assert_str_eq(tb_get(tb2), gold);
+   remove(tmp);
+
+   free(gold);
+   tb_free(tb);
+   tb_free(tb2);
+   sdf_annot_free(a);
+   sdf_annot_free(b);
+
+   fail_if_errors();
+}
+END_TEST
+
+START_TEST(test_records2)
+{
+   const error_t expect[] = {
+      { LINE_INVALID, "records2.txt:2: expected 1, 2, 3, 6 or 12 delay "
+        "values but have 4" },
+      { LINE_INVALID, "records3.txt:2: unknown record type 'X'" },
+      { LINE_INVALID, "records4.txt:1: record before the first 'I' line" },
+      { LINE_INVALID, "cannot open SDF records file" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   sdf_annot_t *a = sdf_annot_new();
+   ck_assert(!sdf_annot_add_records(a, TESTDIR "/sdf/records2.txt"));
+   ck_assert(!sdf_annot_add_records(a, TESTDIR "/sdf/records3.txt"));
+   ck_assert(!sdf_annot_add_records(a, TESTDIR "/sdf/records4.txt"));
+   ck_assert(!sdf_annot_add_records(a, TESTDIR "/sdf/nonexistent.txt"));
+   sdf_annot_free(a);
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_expand)
+{
+   const int64_t one[] = { 7 };
+   int64_t out[SDF_NVALS];
+   uint16_t present;
+
+   ck_assert(sdf_expand_delvals(one, 1, 1, out, &present));
+   ck_assert_int_eq(present, 0xfff);
+   for (int i = 0; i < SDF_NVALS; i++)
+      ck_assert_int_eq(out[i], 7);
+
+   // A missing member leaves what depends on it missing
+   const int64_t two[] = { 0, 9 };
+   ck_assert(sdf_expand_delvals(two, 2, 2, out, &present));
+   ck_assert_int_eq(present, (1 << SDF_T_10) | (1 << SDF_T_1Z)
+                    | (1 << SDF_T_Z0) | (1 << SDF_T_1X) | (1 << SDF_T_X0));
+   ck_assert_int_eq(out[SDF_T_Z0], 9);
+
+   ck_assert(!sdf_expand_delvals(two, 4, 3, out, &present));
+}
+END_TEST
+
 Suite *get_sdf_tests(void)
 {
    Suite *s = suite_create("sdf");
@@ -355,6 +473,9 @@ Suite *get_sdf_tests(void)
    tcase_add_test(tc_core, test_parse22);
    tcase_add_test(tc_core, test_parse23);
    tcase_add_test(tc_core, test_parse24);
+   tcase_add_test(tc_core, test_records1);
+   tcase_add_test(tc_core, test_records2);
+   tcase_add_test(tc_core, test_expand);
    suite_add_tcase(s, tc_core);
 
    return s;

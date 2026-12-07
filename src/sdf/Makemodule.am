@@ -1,4 +1,6 @@
 lib_libnvc_a_SOURCES += \
+	src/sdf/sdf-annot.c \
+	src/sdf/sdf-annot.h \
 	src/sdf/sdf-phase.h \
 	src/sdf/sdf-parse.c \
 	src/sdf/sdf-util.h \

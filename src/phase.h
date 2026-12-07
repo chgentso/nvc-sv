@@ -42,7 +42,7 @@ void bounds_check_case_stmt(tree_t t);
 
 // Elaborate top level design units
 tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
-            mir_context_t *mc, cover_data_t *cover, sdf_file_t *sdf,
+            mir_context_t *mc, cover_data_t *cover, sdf_annot_t *sdf,
             rt_model_t *m);
 
 // The number of black boxes made for missing units by the last elaboration

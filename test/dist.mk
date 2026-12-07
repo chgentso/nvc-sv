@@ -2573,6 +2573,11 @@ EXTRA_DIST += \
 	test/sdf/parse7.sdf \
 	test/sdf/parse8.sdf \
 	test/sdf/parse9.sdf \
+	test/sdf/records1.dump \
+	test/sdf/records1.txt \
+	test/sdf/records2.txt \
+	test/sdf/records3.txt \
+	test/sdf/records4.txt \
 	test/sem/access.vhd \
 	test/sem/afunc.vhd \
 	test/sem/agg2008.vhd \

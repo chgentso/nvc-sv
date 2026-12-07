@@ -45,6 +45,7 @@
 #include "svsim/svsim-plan.h"
 #include "scan.h"
 #include "scandeps.h"
+#include "sdf/sdf-annot.h"
 #include "sdf/sdf-phase.h"
 #include "svsim/svsim-lower.h"
 #include "svsim/svsim-auto.h"
@@ -360,6 +361,8 @@ enum {
    OPT_CLI_ACCESS_REPORT,
    OPT_CLI_STATUS_FILE,
    OPT_CLI_DUMP_ARRAYS_BITS,
+   OPT_CLI_SDF_RECORDS,
+   OPT_CLI_DUMP_SDF_RECORDS,
 };
 
 static void parse_rtl_islands_option(const char *arg)
@@ -1139,6 +1142,8 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       { "no-specify",      no_argument,       0, OPT_CLI_NO_SPECIFY },
       { "no-timing-checks", no_argument,      0, OPT_CLI_NO_TIMING_CHECKS },
       { "delay",           required_argument, 0, OPT_CLI_DELAY },
+      { "sdf-records",     required_argument, 0, OPT_CLI_SDF_RECORDS },
+      { "dump-sdf-records", no_argument,      0, OPT_CLI_DUMP_SDF_RECORDS },
       { 0, 0, 0, 0 }
    };
 
@@ -1146,6 +1151,8 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
    unit_meta_t meta = {};
    cover_mask_t cover_mask = 0;
    const char *cover_spec_file = NULL, *sdf_args = NULL;
+   sdf_annot_t *annot = NULL;
+   bool dump_sdf_records = false;
    int cover_array_limit = 0;
    int threshold = 1;
    const int next_cmd = scan_cmd(2, argc, argv);
@@ -1247,6 +1254,15 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
          break;
       case OPT_CLI_NO_TIMING_CHECKS:
          opt_set_int(OPT_NO_TIMING_CHECKS, 1);
+         break;
+      case OPT_CLI_SDF_RECORDS:
+         if (annot == NULL)
+            annot = sdf_annot_new();
+         if (!sdf_annot_add_records(annot, optarg))
+            return EXIT_FAILURE;
+         break;
+      case OPT_CLI_DUMP_SDF_RECORDS:
+         dump_sdf_records = true;
          break;
       case OPT_CLI_DELAY:
          if (strcmp(optarg, "min") == 0)
@@ -1364,8 +1380,23 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
 
    reheat_set_skip_elab_lower(defer_lower);
    tree_t e = elab(tops, ntops, state->jit, state->registry, state->mir,
-                   state->cover, NULL, state->model);
+                   state->cover, annot, state->model);
    reheat_set_skip_elab_lower(false);
+
+   if (annot != NULL) {
+      if (e != NULL) {
+         sdf_annot_finish(annot);
+
+         if (dump_sdf_records) {
+            text_buf_t *tb = tb_new();
+            sdf_annot_dump(annot, tb);
+            fputs(tb_get(tb), stdout);
+            tb_free(tb);
+         }
+      }
+
+      sdf_annot_free(annot);
+   }
 
    if (e == NULL) {
       reheat_take_elab_deferred();

@@ -1,0 +1,16 @@
+# Text annotation records
+I top.u1
+P 0 - - A 10 20
+P 1 0 2 I 1 2 3 4 5 6
+R 0 - - A 5
+U 0 % 50 80
+U 1 A - 30
+I top.u2
+N 1 - top.u1 2 - A 7
+N 0 3 - - - I 1 2 3
+D - A 100 200 300
+D 2 A 1 2 3 4 5 6 7 8 9 10 11 12
+T 0 A 40
+T 1 I - 25
+I top.u1
+P 2 - - A 3

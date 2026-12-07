@@ -168,7 +168,7 @@ typedef struct _elab_ctx {
    mir_context_t    *mir;
    lower_unit_t     *lowered;
    cover_data_t     *cover;
-   sdf_file_t       *sdf;
+   sdf_annot_t      *sdf;
    hash_t           *modcache;
    ghash_t          *gencache;
    hash_t           *gencheck;
@@ -11514,7 +11514,7 @@ static void elab_print_stats(const elab_ctx_t *ctx)
 }
 
 tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
-            mir_context_t *mc, cover_data_t *cover, sdf_file_t *sdf,
+            mir_context_t *mc, cover_data_t *cover, sdf_annot_t *sdf,
             rt_model_t *m)
 {
    assert(ntop >= 1);
