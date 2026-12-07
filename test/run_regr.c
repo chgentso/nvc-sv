@@ -1179,10 +1179,6 @@ static bool run_test(test_t *test)
       push_arg(&args, "--out=export.xml");
       push_arg(&args, "--format=%s", test->export);
 
-      char *unit = strdup(test->name);
-      for (char *p = unit; *p; p++)
-         *p = toupper((int)*p);
-
       push_arg(&args, "%s.ncdb", test->name);
 
       if (run_cmd(outf, &args) != RUN_OK) {
