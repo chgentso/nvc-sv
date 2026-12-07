@@ -303,6 +303,26 @@ module fz_lut2p #(parameter [3:0] init = 4'h0) (output o, input i0, i1);
   endspecify
 endmodule
 
+// Two outputs as a vector, connected to a concatenation of nets
+module fz_lutdp #(parameter [3:0] init = 4'h0, parameter [3:0] init2 = 4'h0)
+  (output [1:0] o, input i0, i1, i2);
+  reg [3:0] init_r = init;
+  reg [3:0] init2_r = init2;
+  reg [1:0] o_r;
+  assign o = o_r;
+  always @(i0 or i1 or i2)
+    if ((i0 ^ i1 ^ i2) === 1'b0 || (i0 ^ i1 ^ i2) === 1'b1)
+      o_r = {init2_r[{i2, i1}], init_r[{i1, i0}]};
+    else
+      o_r = 2'bxx;
+  specify
+    if (i2) (i0 => o[0]) = (0.05, 0.1);
+    ifnone (i0 => o[0]) = (0.2, 0.15);
+    (i1 *> o) = (0.1, 0.05);
+    (i2 => o[1]) = (0.15, 0.1);
+  endspecify
+endmodule
+
 module fz_lut4p #(parameter [15:0] init = 16'h0000)
   (output o, input i0, i1, i2, i3);
   reg [15:0] init_r = init;
@@ -403,6 +423,9 @@ def _library(rel, paths=False):
         mods += [
             _cell("fz_lut2p", [("o", "out", 1), ("i0", "in", 1),
                                ("i1", "in", 1)], [("init", 0)]),
+            _cell("fz_lutdp", [("o", "out", 2), ("i0", "in", 1),
+                               ("i1", "in", 1), ("i2", "in", 1)],
+                  [("init", 0), ("init2", 0)]),
             _cell("fz_lut4p", [("o", "out", 1)] +
                   [("i%d" % i, "in", 1) for i in range(4)], [("init", 0)]),
             _cell("fz_dffp", [("q", "out", 1), ("c", "in", 1),
@@ -502,7 +525,16 @@ class NlGen:
             def out(ins):
                 return self.net("l", "c", reads=[n for n, _ in ins])
 
-        if r.chance(40):
+        if r.chance(25):
+            # Two outputs connected to a concatenation of nets
+            ins = pick(3)
+            o1 = out(ins)
+            o2 = out(ins)
+            self.inst("fz_lutdp", [("o", "{%s, %s}" % (o2, o1)),
+                                   ("i0", ins[0][0]), ("i1", ins[1][0]),
+                                   ("i2", ins[2][0])],
+                      [("init", r.below(16)), ("init2", r.below(16))])
+        elif r.chance(40):
             ins = pick(2)
             o = out(ins)
             self.inst("fz_lut2p", [("o", o), ("i0", ins[0][0]),

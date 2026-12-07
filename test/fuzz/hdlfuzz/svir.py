@@ -325,7 +325,15 @@ class SFF:
 @node("sv_pmap")
 class SPMap:
     formal: str
-    actual: str
+    actual: str     # a net, or a concatenation of nets "{a,b}" (MSB first)
+
+
+def pm_names(pm):
+    """The nets of the actual of a port map, MSB first"""
+    a = pm.actual
+    if a.startswith("{"):
+        return [x.strip() for x in a[1:-1].split(",")]
+    return [a]
 
 
 @node("sv_inst")
@@ -1029,16 +1037,23 @@ class _Check:
                     self.err(where, "bad port map %s" % pm.formal)
                     continue
                 seen.add(pm.formal)
-                if pm.actual not in env:
+                names = pm_names(pm)
+                if any(n not in env for n in names) or \
+                   len(set(names)) != len(names):
                     self.err(where, "unknown actual %s" % pm.actual)
                     continue
-                if as_vec(env[pm.actual]) != as_vec(p.t):
+                if len(names) == 1:
+                    if as_vec(env[names[0]]) != as_vec(p.t):
+                        self.err(where, "port %s type mismatch" % pm.formal)
+                elif sum(as_vec(env[n]).w for n in names) != as_vec(p.t).w \
+                        or any(as_vec(env[n]).w != 1 for n in names):
                     self.err(where, "port %s type mismatch" % pm.formal)
-                if p.dir == "out":
-                    drive(pm.actual, it.label)
-                self.port_facts(where, it, p, sig.get(pm.actual),
-                                {s.name: s for s in child.signals}
-                                .get(p.name))
+                for n in names:
+                    if p.dir == "out":
+                        drive(n, it.label)
+                    self.port_facts(where, it, p, sig.get(n),
+                                    {s.name: s for s in child.signals}
+                                    .get(p.name))
             if seen != set(formals):
                 self.err(where, "%s: ports not all mapped" % it.label)
         elif isinstance(it, SGenFor):
@@ -1310,7 +1325,8 @@ def port_glitch_readers(case):
                 continue
             dirs = {p.name: p.dir for p in mods[it.module].ports}
             for pm in it.ports:
-                outer, inner = (m.name, pm.actual), (it.module, pm.formal)
+              for nm in pm_names(pm):
+                outer, inner = (m.name, nm), (it.module, pm.formal)
                 if dirs.get(pm.formal) == "in":
                     edges.setdefault(outer, set()).add(inner)
                 elif dirs.get(pm.formal) == "out":

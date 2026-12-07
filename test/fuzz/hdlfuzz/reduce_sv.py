@@ -142,7 +142,7 @@ class Reducer:
                     w = svir.item_rw(it)[1] if not isinstance(
                         it, (svir.SInst, svir.SGenFor, svir.SGenIf)) else set()
                     if isinstance(it, svir.SInst):
-                        w = {pm.actual for pm in it.ports}
+                        w = {n for pm in it.ports for n in svir.pm_names(pm)}
                         w &= outs
                     if w & outs:
                         continue
