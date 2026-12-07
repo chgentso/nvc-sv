@@ -1758,6 +1758,8 @@ static PLI_INT32 fatal_tf(PLI_BYTE8 *userdata)
 
    diag_t *d = diag_new(DIAG_FATAL, NULL);
    diag_write(d, tb_get(tb), tb_len(tb));
+   tb_free(tb);   // Emitting a fatal diagnostic may not return
+   tb = NULL;
    diag_show_source(d, false);
    notify_assert_hook(d, SEVERITY_FAILURE);
    diag_emit(d);

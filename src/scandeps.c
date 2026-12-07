@@ -534,7 +534,9 @@ static char UNUSED *sym_loc_text(sym_ctx_t *sc, const loc_t *loc,
       tb_append(tb, *p);
    }
 
-   return tb_claim(tb);
+   char *result = tb_claim(tb);
+   tb_free(tb);
+   return result;
 }
 
 static void sym_add(sym_ctx_t *sc, const char *name, const char *kind,

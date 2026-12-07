@@ -2057,7 +2057,9 @@ static char *vhdl_param_source(const loc_t *loc)
       }
    }
 
-   return tb_claim(tb);
+   char *result = tb_claim(tb);
+   tb_free(tb);
+   return result;
 }
 
 static void vhdl_param_real(text_buf_t *tb, double value)

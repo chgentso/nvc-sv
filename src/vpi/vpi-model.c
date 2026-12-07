@@ -8747,6 +8747,15 @@ void vpi_context_free(vpi_context_t *c)
       free(it);
    }
 
+   // A callback still registered owns the snapshot of what it samples
+   for (unsigned i = 0; i < c->num_handles; i++) {
+      c_callback *cb = c->handles[i].obj ? is_callback(c->handles[i].obj) : NULL;
+      if (cb != NULL) {
+         free(cb->snapshot);
+         cb->snapshot = NULL;
+      }
+   }
+
    pool_free(c->pool);
    tb_free(c->valuestr);
    hash_free(c->objcache);
