@@ -383,6 +383,7 @@ typedef struct _vpi_context {
    shash_t       *strtab;
    rt_model_t    *model;
    hash_t        *objcache;
+   A(hash_t *)    callcaches;  // The calls hash of each scope
    tree_t         top;
    jit_t         *jit;
    handle_slot_t *handles;
@@ -8674,6 +8675,13 @@ static void vpi_check_leaks(vpi_context_t *c)
 #endif
 }
 
+static void vpi_free_callcaches(vpi_context_t *c)
+{
+   for (int i = 0; i < c->callcaches.count; i++)
+      hash_free(c->callcaches.items[i]);
+   ACLEAR(c->callcaches);
+}
+
 void vpi_context_forget_design(vpi_context_t *c)
 {
    // The design is lowered again for a new model before it runs: the
@@ -8692,6 +8700,8 @@ void vpi_context_forget_design(vpi_context_t *c)
 
    hash_free(c->objcache);
    c->objcache = hash_new(128);
+
+   vpi_free_callcaches(c);
 }
 
 void vpi_context_free(vpi_context_t *c)
@@ -8740,6 +8750,7 @@ void vpi_context_free(vpi_context_t *c)
    pool_free(c->pool);
    tb_free(c->valuestr);
    hash_free(c->objcache);
+   vpi_free_callcaches(c);
    free(c->handles);
    free(c->vecbuf);
    free(c);
@@ -8764,8 +8775,10 @@ vpiHandle vpi_bind_foreign(ident_t name, vlog_node_t where)
    // arguments must be bound separately in each scope
    hash_t *cache = c->objcache;
    if (scope != NULL) {
-      if (scope->calls == NULL)
+      if (scope->calls == NULL) {
          scope->calls = hash_new(16);
+         APUSH(c->callcaches, scope->calls);
+      }
       cache = scope->calls;
    }
 
