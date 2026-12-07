@@ -5941,6 +5941,66 @@ START_TEST(test_reheat_missing_recovery)
 }
 END_TEST
 
+START_TEST(test_dly_solve)
+{
+   // Negative limits of $setuphold and $recrem: the delays of the delayed
+   // reference (0) and data (1) signals, 1800-2017 31.9.3
+   double delay[3];
+   const bool both[] = { true, true };
+
+   // A negative setup limit delays the reference signal
+   vlog_dly_check_t c1[] = {
+      { .ref = 0, .data = 1, .setup = -3.0, .hold = 8.0, .known = true },
+   };
+   ck_assert(vlog_dly_solve(c1, 1, both, 2, delay));
+   ck_assert_double_eq(delay[0], 3.0);
+   ck_assert_double_eq(delay[1], 0.0);
+
+   // A negative hold limit delays the data signal
+   vlog_dly_check_t c2[] = {
+      { .ref = 0, .data = 1, .setup = 6.0, .hold = -2.0, .known = true },
+   };
+   ck_assert(vlog_dly_solve(c2, 1, both, 2, delay));
+   ck_assert_double_eq(delay[0], 0.0);
+   ck_assert_double_eq(delay[1], 2.0);
+
+   // Checks sharing a signal: the larger delay wins, and a chain is solved
+   vlog_dly_check_t c3[] = {
+      { .ref = 0, .data = 1, .setup = -3.0, .hold = 8.0, .known = true },
+      { .ref = 2, .data = 0, .setup = -1.0, .hold = 8.0, .known = true },
+      { .ref = 0, .data = 2, .setup = 5.0, .hold = 5.0, .known = false },
+   };
+   const bool all3[] = { true, true, true };
+   ck_assert(vlog_dly_solve(c3, 3, all3, 3, delay));
+   ck_assert_double_eq(delay[0], 3.0);
+   ck_assert_double_eq(delay[1], 0.0);
+   ck_assert_double_eq(delay[2], 4.0);
+
+   // Unnamed signals and unknown limits are ignored
+   vlog_dly_check_t c4[] = {
+      { .ref = -1, .data = 1, .setup = -3.0, .hold = 8.0, .known = true },
+      { .ref = 0, .data = 1, .setup = -3.0, .hold = 8.0, .known = false },
+   };
+   ck_assert(vlog_dly_solve(c4, 2, both, 2, delay));
+   ck_assert_double_eq(delay[0], 0.0);
+   ck_assert_double_eq(delay[1], 0.0);
+
+   // A signal without a delayed copy cannot be delayed
+   const bool fixed_ref[] = { false, true };
+   delay[0] = delay[1] = 9.0;
+   ck_assert(!vlog_dly_solve(c1, 1, fixed_ref, 2, delay));
+   ck_assert_double_eq(delay[0], 0.0);
+   ck_assert_double_eq(delay[1], 0.0);
+
+   // The sum of the limits around a loop must not be negative
+   vlog_dly_check_t c5[] = {
+      { .ref = 0, .data = 1, .setup = -1.0, .hold = -1.0, .known = true },
+   };
+   ck_assert(!vlog_dly_solve(c5, 1, both, 2, delay));
+   ck_assert_double_eq(delay[0], 0.0);
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -6153,6 +6213,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_parallel_lower_parity);
    tcase_add_test(tc, test_time0);
    tcase_add_test(tc, test_reheat_missing_recovery);
+   tcase_add_test(tc, test_dly_solve);
    suite_add_tcase(s, tc);
 
    return s;

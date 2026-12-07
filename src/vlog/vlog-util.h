@@ -113,6 +113,27 @@ int64_t vlog_label_hash(ident_t name);
 unsigned vlog_stmt_unique_kind(vlog_node_t v);
 
 bool vlog_tcheck_inert(vlog_node_t v);
+
+// The delayed reference and data signals of $setuphold and $recrem
+// (1800-2017 31.9.3).  One entry of a problem is a check between the
+// signal of its reference event and that of its data event, identified by
+// small indices of the signals of the module.  Limits are in any one unit
+// (the specify block's time unit at parse time, femtoseconds for per
+// instance SDF limits); the delays come out in the same unit.
+typedef struct {
+   int    ref, data;       // Signal index, -1 if the event has no signal
+   double setup, hold;     // Limits, either may be negative
+   bool   known;           // False if the limits are not constants: ignored
+} vlog_dly_check_t;
+
+// Find the least delays of the signals such that every effective limit
+// setup + delay[ref] - delay[data] and hold + delay[data] - delay[ref] is
+// not negative.  DELAYABLE[i] is false for a signal that has no delayed
+// copy to carry a delay.  Returns false if the limits cannot be met (a
+// loop of limits whose sum is negative, or a signal that cannot be
+// delayed): the delays are then all zero and the caller reports it.
+bool vlog_dly_solve(const vlog_dly_check_t *checks, unsigned nchecks,
+                    const bool *delayable, unsigned nsigs, double *delay);
 bool vlog_path_inert(vlog_node_t v);
 
 bool vlog_always_time0_2state(vlog_node_t v);

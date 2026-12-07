@@ -27065,50 +27065,33 @@ static void dly_note_check(vlog_node_t ref, vlog_node_t data,
    APUSH(dly_checks, c);
 }
 
-static void dly_solve(int sel, double *delay, bool *ok)
+static bool dly_solve(int sel, double *delay)
 {
-   // The delayed reference and data signals are delayed so that every
-   // limit is non-negative (31.9.3): with reference delay r and data
-   // delay d, setup + r - d >= 0 and hold + d - r >= 0.  The least
-   // delays are found by relaxation.  A signal without a delayed copy
-   // cannot be delayed.
+   // Solve for one of the min, typ and max limits.  A signal without a
+   // delayed copy cannot be delayed.
 
    const int nsig = dly_signals.count;
+   const int nchecks = dly_checks.count;
 
-   for (int i = 0; i < nsig; i++)
-      delay[i] = 0.0;
+   vlog_dly_check_t *checks = xmalloc_array(MAX(nchecks, 1), sizeof(*checks));
+   bool *delayable = xmalloc_array(MAX(nsig, 1), sizeof(bool));
 
-   for (int iter = 0; iter <= nsig + 1; iter++) {
-      bool changed = false;
-
-      for (int i = 0; i < dly_checks.count; i++) {
-         const dly_check_t *c = &(dly_checks.items[i]);
-         if (!c->known || c->ref < 0 || c->data < 0)
-            continue;
-
-         // delay[ref] >= delay[data] - setup
-         // delay[data] >= delay[ref] - hold
-         const int to[2] = { c->ref, c->data };
-         const int from[2] = { c->data, c->ref };
-         for (int k = 0; k < 2; k++) {
-            const double want = delay[from[k]] - c->limit[k][sel];
-            if (want > delay[to[k]] + 1e-12) {
-               const bool fixed = dly_signals.items[to[k]].copies.count == 0;
-               if (fixed) {
-                  *ok = false;
-                  return;
-               }
-               delay[to[k]] = want;
-               changed = true;
-            }
-         }
-      }
-
-      if (!changed)
-         return;
+   for (int i = 0; i < nchecks; i++) {
+      const dly_check_t *c = &(dly_checks.items[i]);
+      checks[i] = (vlog_dly_check_t){
+         .ref = c->ref, .data = c->data, .known = c->known,
+         .setup = c->limit[0][sel], .hold = c->limit[1][sel],
+      };
    }
 
-   *ok = false;
+   for (int i = 0; i < nsig; i++)
+      delayable[i] = dly_signals.items[i].copies.count > 0;
+
+   const bool ok = vlog_dly_solve(checks, nchecks, delayable, nsig, delay);
+
+   free(checks);
+   free(delayable);
+   return ok;
 }
 
 static vlog_node_t dly_number(double v)
@@ -27131,7 +27114,7 @@ static void dly_finish(void)
 
       bool ok = true;
       for (int sel = 0; sel < 3 && ok; sel++)
-         dly_solve(sel, delay[sel], &ok);
+         ok = dly_solve(sel, delay[sel]);
 
       if (!ok) {
          for (int sel = 0; sel < 3; sel++) {

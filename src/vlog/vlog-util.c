@@ -3712,3 +3712,46 @@ bool vlog_tcheck_inert(vlog_node_t v)
       return false;
    }
 }
+
+bool vlog_dly_solve(const vlog_dly_check_t *checks, unsigned nchecks,
+                    const bool *delayable, unsigned nsigs, double *delay)
+{
+   // Relaxation: a signal must be delayed to at least the delay of the
+   // other signal less the limit
+
+   for (unsigned i = 0; i < nsigs; i++)
+      delay[i] = 0.0;
+
+   for (unsigned iter = 0; iter <= nsigs + 1; iter++) {
+      bool changed = false;
+
+      for (unsigned i = 0; i < nchecks; i++) {
+         const vlog_dly_check_t *c = &(checks[i]);
+         if (!c->known || c->ref < 0 || c->data < 0)
+            continue;
+
+         // delay[ref] >= delay[data] - setup
+         // delay[data] >= delay[ref] - hold
+         const int to[2] = { c->ref, c->data };
+         const int from[2] = { c->data, c->ref };
+         const double limit[2] = { c->setup, c->hold };
+         for (int k = 0; k < 2; k++) {
+            const double want = delay[from[k]] - limit[k];
+            if (want > delay[to[k]] + 1e-12) {
+               if (!delayable[to[k]])
+                  goto fail;
+               delay[to[k]] = want;
+               changed = true;
+            }
+         }
+      }
+
+      if (!changed)
+         return true;
+   }
+
+ fail:
+   for (unsigned i = 0; i < nsigs; i++)
+      delay[i] = 0.0;
+   return false;
+}
