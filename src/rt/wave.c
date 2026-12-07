@@ -74,6 +74,9 @@ typedef struct {
    enum fstVarType              vartype;
    enum fstSupplementalDataType sdt;
    unsigned                     size;
+   unsigned                     nunits;
+   bool                         owns_literals;   // u.literals.strings
+   bool                         owns_units;      // u.units and the names
    union {
       const char    *map;
       fst_unit_t    *units;
@@ -92,6 +95,7 @@ typedef struct _fst_data {
    unsigned       count;
    unsigned       offset;   // First bit of the signal which is shown
    uint8_t       *shadow;   // Elements of an array as last written
+   bool           own_type;  // A private copy of the type
    fstHandle      handle[];
 } fst_data_t;
 
@@ -759,11 +763,12 @@ static fst_tap_t *fst_new_tap(wave_dumper_t *wd, fstHandle handle)
    return t;
 }
 
-static fst_unit_t *fst_make_unit_map(type_t type)
+static fst_unit_t *fst_make_unit_map(type_t type, unsigned *nunits_out)
 {
    type_t base = type_base_recur(type);
 
    const int nunits = type_units(base);
+   *nunits_out = nunits;
 
    fst_unit_t *map = xmalloc(nunits * sizeof(fst_unit_t));
    for (int i = 0; i < nunits; i++) {
@@ -799,6 +804,7 @@ static fst_type_t *fst_type_for(wave_dumper_t *wd, type_t type,
             goto poison;
 
          *ft = *baseft;
+         ft->owns_literals = ft->owns_units = false;   // The base owns them
 
          switch (is_well_known(type_ident(type))) {
          case W_STD_NATURAL:  ft->sdt = FST_SDT_VHDL_NATURAL; break;
@@ -917,6 +923,7 @@ static fst_type_t *fst_type_for(wave_dumper_t *wd, type_t type,
          ft->u.literals.size  = maxsize;
 
          ft->u.literals.strings = xmalloc(maxsize * nlits);
+         ft->owns_literals = true;
          for (int i = 0; i < nlits; i++) {
             char *p = ft->u.literals.strings + i*maxsize;
             strncpy(p, istr(tree_ident(type_enum_literal(type, i))), maxsize);
@@ -931,7 +938,8 @@ static fst_type_t *fst_type_for(wave_dumper_t *wd, type_t type,
       ft->sdt     = FST_SDT_NONE;
       ft->vartype = FST_VT_GEN_STRING;
       ft->size    = 0;
-      ft->u.units = fst_make_unit_map(type);
+      ft->u.units = fst_make_unit_map(type, &ft->nunits);
+      ft->owns_units = true;
       ft->fn      = fst_fmt_physical;
       break;
 
@@ -952,6 +960,7 @@ static fst_type_t *fst_type_for(wave_dumper_t *wd, type_t type,
          }
 
          *ft = *elemft;
+         ft->owns_literals = ft->owns_units = false;
 
          switch (is_well_known(type_ident(type))) {
          case W_IEEE_ULOGIC_VECTOR:
@@ -1254,9 +1263,11 @@ static void fst_create_scalar_var(wave_dumper_t *wd, tree_t d, rt_signal_t *s,
    if (s->shared.flags & SIG_F_PACKED) {
       fst_type_t *pft = xcalloc(sizeof(fst_type_t));
       *pft = *ft;
+      pft->owns_literals = pft->owns_units = false;
       pft->fn = (s->shared.flags & SIG_F_PACKED4)
          ? fst_fmt_verilog_packed4 : fst_fmt_verilog_packed2;
       data->type = pft;
+      data->own_type = true;
    }
    else
       data->type = ft;
@@ -2922,9 +2933,11 @@ static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
    if (s->shared.flags & SIG_F_PACKED) {
       fst_type_t *pft = xcalloc(sizeof(fst_type_t));
       *pft = *ft;
+      pft->owns_literals = pft->owns_units = false;
       pft->fn = (s->shared.flags & SIG_F_PACKED4)
          ? fst_fmt_verilog_packed4 : fst_fmt_verilog_packed2;
       data->type = pft;
+      data->own_type = true;
    }
    else
       data->type = ft;
@@ -3372,6 +3385,18 @@ wave_dumper_t *wave_dumper_new(const char *file, const char *gtkw_file,
    return wd;
 }
 
+static void fst_type_free(fst_type_t *ft)
+{
+   if (ft->owns_literals)
+      free(ft->u.literals.strings);
+   if (ft->owns_units) {
+      for (unsigned i = 0; i < ft->nunits; i++)
+         free(ft->u.units[i].name);
+      free(ft->u.units);
+   }
+   free(ft);
+}
+
 void wave_dumper_free(wave_dumper_t *wd)
 {
    if (wd->sampler != NULL && wd->model != NULL) {
@@ -3387,9 +3412,30 @@ void wave_dumper_free(wave_dumper_t *wd)
 
    for (int i = 0; i < wd->dumped.count; i++) {
       free(wd->dumped.items[i]->shadow);
+      if (wd->dumped.items[i]->own_type)
+         free(wd->dumped.items[i]->type);
       free(wd->dumped.items[i]);
    }
    ACLEAR(wd->dumped);
+
+   {
+      const void *key;
+      void *value;
+      for (hash_iter_t it = HASH_BEGIN;
+           hash_iter(wd->typecache, &it, &key, &value); ) {
+         if (value != (void *)-1)
+            fst_type_free(value);
+      }
+   }
+
+   for (int i = 0; i < ARRAY_LEN(wd->datatypes); i++) {
+      if (wd->datatypes[i] != NULL && wd->datatypes[i] != (void *)-1)
+         fst_type_free(wd->datatypes[i]);
+   }
+
+   if (wd->vlog_data != NULL)
+      hash_free(wd->vlog_data);
+   free(wd->scratch);
 
    for (unsigned i = 0; i < wd->tap_blocks.count; i++)
       free(wd->tap_blocks.items[i]);
