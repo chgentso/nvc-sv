@@ -3902,6 +3902,7 @@ vlog_path8      shell
 vlog_path_gen1  shell
 vlog_path_narrow1 shell
 vlog_path_zero1 shell
+vlog_path_t0    shell
 island_last_event1 shell
 vlog_tdly1      shell
 vlog_mtm1       shell

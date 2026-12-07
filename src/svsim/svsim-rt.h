@@ -95,6 +95,7 @@ void model_svsim_release(rt_model_t *m, rt_signal_t *s, uint32_t offset,
                          uint32_t count);
 void model_svsim_init_event(rt_model_t *m, rt_signal_t *s, uint32_t offset,
                             int32_t count);
+void model_svsim_stamp_t0(rt_model_t *m, rt_signal_t *s, uint32_t offset);
 void model_svsim_t0_event(rt_model_t *m, rt_signal_t *s, uint32_t offset,
                           uint32_t count);
 void watch_set_inline_svsim(rt_watch_t *w, bool enable);
@@ -154,6 +155,7 @@ void rt_svsim_reset(rt_model_t *m, rt_svsim_mgr_t *mgr);
 bool rt_svsim_eval_reset(rt_model_t *m, rt_svsim_mgr_t *mgr, bool first,
                          bool *progress);
 void rt_svsim_mark_reset_edges(rt_svsim_mgr_t *mgr);
+void rt_svsim_stamp_t0(rt_svsim_mgr_t *mgr);
 
 // Delta cycle slots (model_cycle_body)
 bool rt_svsim_eval(rt_model_t *m, rt_svsim_mgr_t *mgr, svsim_slot_t slot);

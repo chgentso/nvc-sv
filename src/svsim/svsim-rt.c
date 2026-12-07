@@ -12284,6 +12284,35 @@ static void svsim_mem_fill(rt_svsim_mgr_t *mgr, uint32_t g, uint8_t fill)
    }
 }
 
+void rt_svsim_stamp_t0(rt_svsim_mgr_t *mgr)
+{
+   // The sequential primitives that have no initial value (or x) drive
+   // their outputs in the kernel's own reset, before the module path
+   // stages run; the nets are bound to their kernel signals by now but the
+   // manager is built later (model_svsim_stamp_t0)
+   rt_model_t *m = mgr->model;
+   if (m == NULL)
+      return;
+
+   for (uint32_t i = 0; i < mgr->insts.count; i++) {
+      svsim_inst_t *inst = &(mgr->insts.items[i]);
+      const svsim_desc_t *d = &(inst->mod->desc);
+      for (uint32_t c = 0; c < d->hdr->ncones; c++) {
+         const svsim_cone_desc_t *cd = &(d->cones[c]);
+         if (cd->sequdp == SVSIM_NONE)
+            continue;
+         const svsim_sequdp_desc_t *sd = &(d->sequdps[cd->sequdp]);
+         if (sd->has_init && sd->init_val != SVSIM_SEQ_VAL_X)
+            continue;
+         const uint32_t local = d->list[cd->writes];
+         if (inst->sigs[local] != NULL)
+            model_svsim_stamp_t0(
+               m, container_of(inst->sigs[local], rt_signal_t, shared),
+               inst->sig_offsets[local]);
+      }
+   }
+}
+
 void rt_svsim_reset(rt_model_t *m, rt_svsim_mgr_t *mgr)
 {
    (void)m;

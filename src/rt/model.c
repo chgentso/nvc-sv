@@ -4411,6 +4411,9 @@ void model_reset(rt_model_t *m)
 
    path_stage_reset_all(m, false);
 
+   if (unlikely(m->svsim != NULL))
+      rt_svsim_stamp_t0(m->svsim);
+
    for (int i = 0; i < m->reschedq.count; i++)
       (*m->reschedq.tasks[i].fn)(m, m->reschedq.tasks[i].arg);
    m->reschedq.count = 0;
@@ -12806,6 +12809,24 @@ void model_svsim_init_event(rt_model_t *m, rt_signal_t *s, uint32_t offset,
       const init_event_t ev = { s, offset, count };
       APUSH(m->init_events, ev);
    }
+}
+
+void model_svsim_stamp_t0(rt_model_t *m, rt_signal_t *s, uint32_t offset)
+{
+   // The kernel process of a primitive without an initial value drives its
+   // output to x when the simulation starts: an event at time zero, unless
+   // the net is x already.  The module path stages of the reset run after
+   // these processes and take the age of the event to select a delay, but
+   // svsim publishes the net only when it has evaluated its reset.
+   const uint8_t v = (s->shared.flags & SIG_F_PACKED)
+      ? packed_read_sv_bit(s, offset) : (s->shared.data[offset] & 3u);
+   if (v == 3)
+      return;
+
+   rt_nexus_t *n = (s->shared.flags & SIG_F_PACKED)
+      ? &(s->nexus) : split_nexus(m, s, offset, 1);
+   n->last_event = m->now;
+   n->event_delta = m->iteration;
 }
 
 void model_svsim_t0_event(rt_model_t *m, rt_signal_t *s, uint32_t offset,
