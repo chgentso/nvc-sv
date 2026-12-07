@@ -271,6 +271,19 @@ class TestWithinTime(unittest.TestCase):
         sa, sb = compare.sv_monitor_series(a, b)
         self.assertNotEqual(sa, sb)
 
+    def test_initial_z_is_not_a_change(self):
+        """The same for the z of a net: a run that shows it after a glitch
+        and one that is silent agree, a first value that is not z differs."""
+        b = compare.sv_monitor_events(compare.fz_lines(REF))
+        cfg = REF.replace("FZ END", "FZ M 3 m1.q zzz\nFZ M 3 m1.q 000\nFZ END")
+        a = compare.sv_monitor_events(compare.fz_lines(cfg))
+        sa, sb = compare.sv_monitor_series(a, b)
+        self.assertNotEqual(sa, sb)
+        cfg = REF.replace("FZ END", "FZ M 3 m1.q zzz\nFZ END")
+        a = compare.sv_monitor_events(compare.fz_lines(cfg))
+        sa, sb = compare.sv_monitor_series(a, b)
+        self.assertEqual(sa, sb)
+
     def test_report_repeats_without_monitors_or_at_time0(self):
         u = "** Warning: %s+1: unique case violation: no item\n"
         sparse = "FZ S 0 o0=0011 o1=1x\nFZ F o0 0011\nFZ END\n"

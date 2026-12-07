@@ -899,12 +899,15 @@ def sv_monitor_series(ev_a, ev_b, start=SV_START_NS):
             ser = [e for e in vcdmod.final_series(seq) if e[0] > 0]
             if ser:
                 out[n] = ser
-        # an all-x first value is the initial value of a 4-state variable
-        # when the other run printed nothing at or before that time: a
-        # monitor only prints on an event, so the unchanged initial x shows
-        # up in one run only if that run saw a glitch (x, a transient, x)
+        # an all-x first value is the initial value of a 4-state variable,
+        # an all-z one that of a net, when the other run printed nothing at
+        # or before that time: a monitor only prints on an event, so the
+        # unchanged initial value shows up in one run only if that run saw a
+        # glitch (a transient, then the initial value again: the order of
+        # the updates of a vector in a ripple decides whether a reader sees
+        # it, LRM 4.7)
         for a, b in ((out_a, out_b), (out_b, out_a)):
-            if n in a and set(a[n][0][1].lower()) == {"x"} and \
+            if n in a and set(a[n][0][1].lower()) in ({"x"}, {"z"}) and \
                (n not in b or b[n][0][0] > a[n][0][0]):
                 del a[n][0]
                 if not a[n]:
@@ -1312,7 +1315,8 @@ def compare_reports_sv(res_a, res_b, ieee=False, meta=None):
         # before time 0 (the SV engine gives no event for it, an island
         # shows the settled value after a glitch of its inputs): the first
         # event of a run that equals what the other keeps is that value
-        inits = ["x" * w]
+        # (the nets of the test bench are wires: z until driven)
+        inits = ["x" * w, "z" * w]
         if n in bits:
             # a bit variable starts at 0 and never holds x: the first
             # event of a run that keeps 0 (a glitch, or an x that the
