@@ -460,6 +460,12 @@ class NlGen:
         self.q = []
         self.c = []
         self.act_clk = set()
+        # nets a UDP latch (or logic fed by one) drives: they change a delta
+        # after the latch's data or enable.  A module path cell reading
+        # one of them and a net that changes in the same step would pick
+        # its state-dependent delay from the order inside the step, which
+        # IEEE 1800 4.7 leaves undefined, so S1P/S1Q cells do not read them
+        self.late = set()
         self.udp_ff_q = []
         self.udp_q = []
         self.udp_init = []
@@ -476,6 +482,8 @@ class NlGen:
         self.rank[name] = rank
         if act_clk or any(x in self.act_clk for x in reads):
             self.act_clk.add(name)
+        if any(x in self.late for x in reads):
+            self.late.add(name)
         self.signals.append(_sig(name, SvT(w, scalar=(w == 1)),
                                  kind="reg" if kind == "q" else "comb",
                                  rank=rank))
@@ -520,7 +528,9 @@ class NlGen:
                 return self.net("l", "q", max(dp for _, dp in ins) + 1)
         else:
             def pick(k):
-                return [(self.any_net(), 0) for _ in range(k)]
+                pool = [n for n, _ in self.q if n not in self.late] + \
+                       [n for n in self.c if n not in self.late]
+                return [(r.choice(pool), 0) for _ in range(k)]
 
             def out(ins):
                 return self.net("l", "c", reads=[n for n, _ in ins])
@@ -632,6 +642,7 @@ class NlGen:
         en = self.o1 if (not self.delayed_q or r.chance(30)) else \
             r.choice(self.delayed_q)
         q = self.net("ul", "c", reads=[en, d])
+        self.late.add(q)
         self.udp_q.append(q)
         self.inst("fz_ulatch", [("q", q), ("en", en), ("d", d)])
         return q
