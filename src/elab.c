@@ -2882,8 +2882,396 @@ static bool elab_sdf_has_nonzero_path(const sdf_inst_t *sdf)
    return false;
 }
 
+static bool elab_sdf_has_nonzero_net(const sdf_inst_t *sdf)
+{
+   if (sdf == NULL)
+      return false;
+
+   for (unsigned i = 0; i < sdf->nrecs; i++) {
+      const sdf_rec_t *r = &(sdf->recs[i]);
+      if (r->kind == SDF_R_NET && elab_sdf_rec_has_nonzero(sdf, r))
+         return true;
+   }
+   return false;
+}
+
+typedef struct {
+   vlog_node_t inst;
+   vlog_node_t list;
+} elab_inst_entry_t;
+
+static hash_t *elab_parent_inst_maps = NULL;
+static A(hash_t *) elab_parent_inst_map_list = AINIT;
+
+typedef struct {
+   hash_t     *map;
+   mem_pool_t *pool;
+} elab_inst_map_ctx_t;
+
+static void elab_inst_map_cb(vlog_node_t v, void *arg)
+{
+   if (vlog_kind(v) != V_INST_LIST)
+      return;
+
+   elab_inst_map_ctx_t *mc = arg;
+   const int ninst = vlog_stmts(v);
+   for (int i = 0; i < ninst; i++) {
+      vlog_node_t inst = vlog_stmt(v, i);
+      if (vlog_kind(inst) == V_MOD_INST && vlog_has_ident(inst)) {
+         elab_inst_entry_t *e = pool_malloc(mc->pool, sizeof(elab_inst_entry_t));
+         e->inst = inst;
+         e->list = v;
+         hash_put(mc->map, vlog_ident(inst), e);
+      }
+   }
+}
+
+static hash_t *elab_get_parent_inst_map(vlog_node_t p_body,
+                                        const elab_ctx_t *p_ctx)
+{
+   if (elab_parent_inst_maps == NULL)
+      elab_parent_inst_maps = hash_new(32);
+
+   hash_t *map = hash_get(elab_parent_inst_maps, p_body);
+   if (map != NULL)
+      return map;
+
+   map = hash_new(64);
+   elab_inst_map_ctx_t mc = { .map = map, .pool = p_ctx->pool };
+   vlog_visit_only(p_body, elab_inst_map_cb, &mc, V_INST_LIST);
+   hash_put(elab_parent_inst_maps, p_body, map);
+   APUSH(elab_parent_inst_map_list, map);
+   return map;
+}
+
+static vlog_node_t elab_unwrap_port_decl(vlog_node_t d)
+{
+   return (d != NULL && vlog_kind(d) == V_PORT_DECL && vlog_has_ref(d))
+      ? vlog_ref(d) : d;
+}
+
+static unsigned elab_expr_bit_width(vlog_node_t expr)
+{
+   switch (vlog_kind(expr)) {
+   case V_BIT_SELECT:
+      return 1;
+   case V_PART_SELECT:
+      {
+         vlog_node_t l = vlog_left(expr), r = vlog_right(expr);
+         if (vlog_kind(l) == V_NUMBER && vlog_kind(r) == V_NUMBER) {
+            int64_t lv = number_integer(vlog_number(l));
+            int64_t rv = number_integer(vlog_number(r));
+            if (vlog_subkind(expr) == V_RANGE_CONST)
+               return (unsigned)(lv >= rv ? (lv - rv + 1) : (rv - lv + 1));
+            else
+               return (unsigned)(rv > 0 ? rv : 1);
+         }
+         return 1;
+      }
+   case V_CONCAT:
+      {
+         unsigned sum = 0;
+         const int np = vlog_params(expr);
+         for (int i = 0; i < np; i++)
+            sum += elab_expr_bit_width(vlog_param(expr, i));
+         return sum > 0 ? sum : 1;
+      }
+   case V_REF:
+      if (vlog_has_ref(expr)) {
+         vlog_node_t d = elab_unwrap_port_decl(vlog_ref(expr));
+         vlog_node_t dt = vlog_has_type(d) ? vlog_type(d) : NULL;
+         if (dt != NULL && vlog_kind(dt) == V_DATA_TYPE && vlog_ranges(dt) == 1) {
+            int64_t left, right;
+            if (vlog_bounds(vlog_range(dt, 0), &left, &right))
+               return (unsigned)(left >= right
+                                 ? (left - right + 1) : (right - left + 1));
+         }
+      }
+      return 1;
+   default:
+      return 1;
+   }
+}
+
+static bool elab_extract_decl_bit(vlog_node_t expr, vlog_node_t *out_decl,
+                                  int32_t *out_bit)
+{
+   if (expr == NULL)
+      return false;
+
+   switch (vlog_kind(expr)) {
+   case V_REF:
+      if (!vlog_has_ref(expr))
+         return false;
+      *out_decl = elab_unwrap_port_decl(vlog_ref(expr));
+      *out_bit = -1;
+      return true;
+   case V_BIT_SELECT:
+      {
+         vlog_node_t base = vlog_value(expr);
+         if (vlog_kind(base) != V_REF || !vlog_has_ref(base))
+            return false;
+         *out_decl = elab_unwrap_port_decl(vlog_ref(base));
+         *out_bit = -1;
+         if (vlog_params(expr) == 1
+             && vlog_kind(vlog_param(expr, 0)) == V_NUMBER) {
+            number_t n = vlog_number(vlog_param(expr, 0));
+            if (number_is_defined(n))
+               *out_bit = (int32_t)number_integer(n);
+         }
+         return true;
+      }
+   case V_PART_SELECT:
+      {
+         vlog_node_t base = vlog_value(expr);
+         if (vlog_kind(base) != V_REF || !vlog_has_ref(base))
+            return false;
+         *out_decl = elab_unwrap_port_decl(vlog_ref(base));
+         *out_bit = -1;
+         return true;
+      }
+   default:
+      return false;
+   }
+}
+
+static bool elab_drv_matches_load_decl(vlog_node_t drv_expr, int32_t drv_bit,
+                                       vlog_node_t drv_port_decl,
+                                       vlog_node_t load_decl, int32_t load_bit)
+{
+   if (drv_expr == NULL)
+      return false;
+
+   if (vlog_kind(drv_expr) == V_CONCAT) {
+      int64_t lsb = 0;
+      bool descending = true;
+      if (drv_port_decl != NULL) {
+         vlog_node_t d = elab_unwrap_port_decl(drv_port_decl);
+         vlog_node_t dt = vlog_has_type(d) ? vlog_type(d) : NULL;
+         if (dt != NULL && vlog_kind(dt) == V_DATA_TYPE && vlog_ranges(dt) == 1) {
+            int64_t left, right;
+            if (vlog_bounds(vlog_range(dt, 0), &left, &right)) {
+               descending = (left >= right);
+               lsb = right;
+            }
+         }
+      }
+
+      const int np = vlog_params(drv_expr);
+      int64_t pos = lsb;
+      for (int i = np - 1; i >= 0; i--) {
+         vlog_node_t elem = vlog_param(drv_expr, i);
+         const unsigned ew = elab_expr_bit_width(elem);
+         int64_t lo, hi;
+         if (descending) {
+            lo = pos;
+            hi = pos + (int64_t)ew - 1;
+            pos += (int64_t)ew;
+         }
+         else {
+            hi = pos;
+            lo = pos - (int64_t)ew + 1;
+            pos -= (int64_t)ew;
+         }
+
+         if (drv_bit < 0 || (drv_bit >= lo && drv_bit <= hi)) {
+            int32_t sub_bit = -1;
+            if (drv_bit >= 0 && ew > 1)
+               sub_bit = (int32_t)(drv_bit - lo);
+            if (elab_drv_matches_load_decl(elem, sub_bit, NULL,
+                                           load_decl, load_bit))
+               return true;
+         }
+      }
+      return false;
+   }
+
+   vlog_node_t d_decl = NULL;
+   int32_t d_bit = -1;
+   if (!elab_extract_decl_bit(drv_expr, &d_decl, &d_bit))
+      return false;
+
+   if (d_decl != load_decl)
+      return false;
+
+   const int32_t eff_drv_bit = (d_bit >= 0) ? d_bit : drv_bit;
+   if (eff_drv_bit >= 0 && load_bit >= 0)
+      return eff_drv_bit == load_bit;
+   return true;
+}
+
+static bool elab_drv_matches_load(vlog_node_t drv_expr, int32_t drv_bit,
+                                  vlog_node_t drv_port_decl,
+                                  vlog_node_t load_actual, int32_t load_dst_bit)
+{
+   if (load_actual == NULL)
+      return false;
+
+   if (vlog_kind(load_actual) == V_CONCAT) {
+      const int np = vlog_params(load_actual);
+      for (int i = 0; i < np; i++) {
+         if (elab_drv_matches_load(drv_expr, drv_bit, drv_port_decl,
+                                   vlog_param(load_actual, i), load_dst_bit))
+            return true;
+      }
+      return false;
+   }
+
+   vlog_node_t load_decl = NULL;
+   int32_t load_bit = -1;
+   if (!elab_extract_decl_bit(load_actual, &load_decl, &load_bit))
+      return false;
+
+   if (load_bit < 0 && load_dst_bit >= 0)
+      load_bit = load_dst_bit;
+
+   return elab_drv_matches_load_decl(drv_expr, drv_bit, drv_port_decl,
+                                     load_decl, load_bit);
+}
+
+static bool elab_interconnect_matches(const sdf_rec_t *rec,
+                                      vlog_node_t load_actual,
+                                      const elab_ctx_t *ctx)
+{
+   assert(rec->src_inst != NULL);
+   const elab_ctx_t *p = ctx->parent;
+   if (p == NULL || p->out == NULL || tree_decls(p->out) == 0)
+      return false;
+
+   tree_t h = tree_decl(p->out, 0);
+   tree_t wrap = (tree_kind(h) == T_HIER) ? tree_ref(h) : h;
+   if (wrap == NULL || tree_kind(wrap) != T_VERILOG)
+      return false;
+
+   vlog_node_t p_body = tree_vlog(wrap);
+
+   // Case 1: driver is a port of the enclosing module itself
+   if (rec->src_inst == p->dotted) {
+      vlog_node_t p_port = NULL;
+      const int nports = vlog_ports(p_body);
+      if (rec->src_port_name != NULL) {
+         for (int i = 0; i < nports; i++) {
+            vlog_node_t pr = vlog_ref(vlog_port(p_body, i));
+            if (vlog_ident(pr) == rec->src_port_name) {
+               p_port = pr;
+               break;
+            }
+         }
+      }
+      else if (rec->src_port >= 0 && rec->src_port < nports)
+         p_port = vlog_ref(vlog_port(p_body, rec->src_port));
+
+      if (p_port == NULL)
+         return false;
+
+      vlog_node_t p_decl = elab_unwrap_port_decl(p_port);
+      vlog_node_t load_decl = NULL;
+      int32_t load_bit = -1;
+      if (!elab_extract_decl_bit(load_actual, &load_decl, &load_bit))
+         return false;
+      if (load_decl != p_decl)
+         return false;
+      if (rec->src_port_bit >= 0 && load_bit >= 0)
+         return rec->src_port_bit == load_bit;
+      return true;
+   }
+
+   // Check whether src_inst is below p->dotted
+   const char *p_str = istr(p->dotted);
+   const char *s_str = istr(rec->src_inst);
+   const size_t p_len = strlen(p_str);
+   if (strncmp(s_str, p_str, p_len) != 0 || s_str[p_len] != '.')
+      return false;
+
+   const char *rest = s_str + p_len + 1;
+   const char *dot = strchr(rest, '.');
+   hash_t *imap = elab_get_parent_inst_map(p_body, p);
+
+   if (dot == NULL) {
+      // Case 2: direct sibling instance in p_body
+      elab_inst_entry_t *e = hash_get(imap, ident_new(rest));
+      if (e == NULL)
+         return false;
+
+      vlog_node_t drv_inst = e->inst;
+      ident_t qual;
+      object_t *obj = elab_find_instance_unit(e->list, p, &qual);
+      vlog_node_t drv_mod = obj != NULL ? vlog_from_object(obj) : NULL;
+
+      ident_t target_port = rec->src_port_name;
+      int target_idx = rec->src_port;
+      vlog_node_t drv_port_decl = NULL;
+
+      if (drv_mod != NULL
+          && (vlog_kind(drv_mod) == V_MODULE
+              || vlog_kind(drv_mod) == V_PRIMITIVE)) {
+         const int nmp = vlog_ports(drv_mod);
+         if (target_port != NULL) {
+            for (int k = 0; k < nmp; k++) {
+               vlog_node_t pr = vlog_port(drv_mod, k);
+               if (vlog_has_ref(pr)
+                   && vlog_ident(vlog_ref(pr)) == target_port) {
+                  target_idx = k;
+                  drv_port_decl = vlog_ref(pr);
+                  break;
+               }
+            }
+         }
+         else if (target_idx >= 0 && target_idx < nmp) {
+            vlog_node_t pr = vlog_port(drv_mod, target_idx);
+            if (vlog_has_ref(pr)) {
+               drv_port_decl = vlog_ref(pr);
+               target_port = vlog_ident(drv_port_decl);
+            }
+         }
+      }
+
+      vlog_node_t drv_conn = NULL;
+      const int nconns = vlog_params(drv_inst);
+      for (int k = 0; k < nconns; k++) {
+         vlog_node_t c = vlog_param(drv_inst, k);
+         if (vlog_kind(c) != V_PORT_CONN || !vlog_has_value(c))
+            continue;
+         if (vlog_has_ident(c)) {
+            if (target_port != NULL && vlog_ident(c) == target_port) {
+               drv_conn = c;
+               break;
+            }
+         }
+         else if (target_idx >= 0 && k == target_idx) {
+            drv_conn = c;
+            break;
+         }
+      }
+
+      if (drv_conn == NULL)
+         return false;
+
+      return elab_drv_matches_load(vlog_value(drv_conn), rec->src_port_bit,
+                                   drv_port_decl, load_actual, rec->dst_bit);
+   }
+   else {
+      // Case 3: descendant of a sibling instance in p_body
+      char *sub_str LOCAL = xstrndup(rest, (size_t)(dot - rest));
+      elab_inst_entry_t *e = hash_get(imap, ident_new(sub_str));
+      if (e == NULL)
+         return false;
+
+      const int nconns = vlog_params(e->inst);
+      for (int k = 0; k < nconns; k++) {
+         vlog_node_t c = vlog_param(e->inst, k);
+         if (vlog_kind(c) == V_PORT_CONN && vlog_has_value(c)
+             && elab_drv_matches_load(vlog_value(c), -1, NULL,
+                                      load_actual, rec->dst_bit))
+            return true;
+      }
+      return false;
+   }
+}
+
 static void elab_port_paths(vlog_node_t map, vlog_node_t port, int port_idx,
-                            vlog_node_t body, const sdf_inst_t *sdf_inst)
+                            vlog_node_t body, const sdf_inst_t *sdf_inst,
+                            const elab_ctx_t *ctx)
 {
    // The module paths to an output port are kept in the connection of the
    // port, which is made for each instance, so they can be replaced one
@@ -2921,6 +3309,82 @@ static void elab_port_paths(vlog_node_t map, vlog_node_t port, int port_idx,
          }
       }
 
+      if (sdf_inst != NULL) {
+         for (unsigned r = 0; r < sdf_inst->nrecs; r++) {
+            const sdf_rec_t *rec = &(sdf_inst->recs[r]);
+            if (rec->kind == SDF_R_NET && rec->target == port_idx
+                && elab_sdf_rec_has_nonzero(sdf_inst, rec)) {
+               warn_at(vlog_loc(map), "SDF net delay to inout port %pQ "
+                       "is not supported: ignored", vlog_ident(port));
+               break;
+            }
+         }
+      }
+
+      return;
+   }
+   else if (vlog_subkind(port) == V_PORT_INPUT) {
+      if (sdf_inst == NULL)
+         return;
+
+      int64_t eff[SDF_NVALS] = { 0 };
+      bool may_nz = false;
+      A(vlog_sdfval_rec_t) out_recs = AINIT;
+
+      for (unsigned r = 0; r < sdf_inst->nrecs; r++) {
+         const sdf_rec_t *rec = &(sdf_inst->recs[r]);
+         if (rec->kind != SDF_R_NET || rec->target != port_idx
+             || rec->present == 0)
+            continue;
+
+         if (rec->src_inst != NULL
+             && !elab_interconnect_matches(rec, vlog_value(map), ctx))
+            continue;
+
+         vlog_sdfval_rec_t vr = {
+            .kind    = VLOG_SDFVAL_NET,
+            .flags   = (uint8_t)(rec->flags & SDF_RF_INCREMENT
+                                 ? VLOG_SDFVAL_F_INCREMENT : 0),
+            .present = rec->present,
+            .target  = -1,
+            .dst_bit = rec->dst_bit,
+            .src_bit = -1,
+         };
+         for (unsigned t = 0; t < rec->nvals && t < VLOG_SDFVAL_MAX_VALS; t++) {
+            if (!(rec->present & (1u << t)))
+               continue;
+            const int64_t v = sdf_inst->vals[rec->vals + t];
+            vr.vals[t] = v;
+            if (rec->dst_bit < 0) {
+               if (rec->flags & SDF_RF_INCREMENT) {
+                  eff[t] += v;
+                  if (eff[t] < 0) eff[t] = 0;
+               }
+               else
+                  eff[t] = v < 0 ? 0 : v;
+            }
+            else if (v > 0)
+               may_nz = true;
+         }
+         APUSH(out_recs, vr);
+      }
+
+      if (!may_nz) {
+         for (unsigned t = 0; t < SDF_NVALS; t++) {
+            if (eff[t] > 0) {
+               may_nz = true;
+               break;
+            }
+         }
+      }
+
+      if (out_recs.count > 0 && may_nz) {
+         vlog_node_t blob =
+            vlog_sdfval_encode_node(out_recs.items, out_recs.count);
+         vlog_set_loc(blob, vlog_loc(map));
+         vlog_add_param(map, blob);
+      }
+      ACLEAR(out_recs);
       return;
    }
    else if (vlog_subkind(port) != V_PORT_OUTPUT)
@@ -3462,7 +3926,7 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
       vlog_set_loc(map, where);
 
       if (!nocase)
-         elab_port_paths(map, port, i, ei->body, sdf_inst);
+         elab_port_paths(map, port, i, ei->body, sdf_inst, ctx);
       else if (!opt_get_int(OPT_NO_SPECIFY)
                && vlog_subkind(port) == V_PORT_OUTPUT)
          elab_warn_vhdl_paths(port, ei->body);
@@ -4377,6 +4841,7 @@ static hset_t *elab_path_seen = NULL;
 static hash_t *elab_path_reach = NULL;
 static hash_t *elab_path_levels = NULL;
 static hset_t *elab_sdf_path_mods = NULL;
+static hset_t *elab_sdf_net_mods = NULL;
 
 static void elab_path_level(vlog_node_t mod, int bits)
 {
@@ -4532,18 +4997,25 @@ static void elab_sdf_path_scan(vlog_node_t mod, ident_t dotted,
       return;
 
    // At depth 0, collect any $sdf_annotate calls in the top module.
-   // For child modules, only query SDF when the module has specify paths
-   // that are all-zero in source (so SDF could activate them) and not yet
-   // marked in elab_sdf_path_mods.  This preserves --dump-sdf-records order
-   // for non-zero specify modules and avoids overhead when no SDF is active.
-   if (depth == 0
-       || (elab_module_has_any_path(mod) && !elab_module_own_paths(mod))) {
+   // For child modules without non-zero source specify paths, query SDF so
+   // all-zero specify cells activated by IOPATH/DEVICE and modules receiving
+   // PORT/INTERCONNECT/NETDELAY net delays are visible to elab_path_scan.
+   const bool own_paths = elab_module_own_paths(mod);
+   const bool known_net = elab_sdf_net_mods != NULL
+      && hset_contains(elab_sdf_net_mods, mod);
+   if (depth == 0 || (!own_paths && !known_net)) {
       const sdf_inst_t *sdf = elab_sdf_query(ctx->sdf, dotted, mod, mod);
-      if (sdf != NULL && elab_module_has_any_path(mod)
-          && elab_sdf_has_nonzero_path(sdf)) {
-         if (elab_sdf_path_mods == NULL)
-            elab_sdf_path_mods = hset_new(32);
-         hset_insert(elab_sdf_path_mods, mod);
+      if (sdf != NULL) {
+         if (elab_module_has_any_path(mod) && elab_sdf_has_nonzero_path(sdf)) {
+            if (elab_sdf_path_mods == NULL)
+               elab_sdf_path_mods = hset_new(32);
+            hset_insert(elab_sdf_path_mods, mod);
+         }
+         if (elab_sdf_has_nonzero_net(sdf)) {
+            if (elab_sdf_net_mods == NULL)
+               elab_sdf_net_mods = hset_new(32);
+            hset_insert(elab_sdf_net_mods, mod);
+         }
       }
    }
 
@@ -4675,7 +5147,9 @@ static bool elab_path_scan(vlog_node_t mod, const elab_ctx_t *ctx, int depth)
       vlog_visit_only(mod, elab_path_list_cb, &sc, V_INST_LIST);
 
    const bool own = elab_module_own_paths(mod);
-   bool reach = own;
+   const bool own_net = elab_sdf_net_mods != NULL
+      && hset_contains(elab_sdf_net_mods, mod);
+   bool reach = own || own_net;
    bool *child_reach = sc.insts.count > 0
       ? xcalloc_array(sc.insts.count, sizeof(bool)) : NULL;
    for (unsigned i = 0; i < sc.insts.count; i++) {
@@ -4691,7 +5165,7 @@ static bool elab_path_scan(vlog_node_t mod, const elab_ctx_t *ctx, int depth)
          for (unsigned i = 0; i < sc.insts.count; i++)
             elab_path_mark_comb(sc.insts.items[i].mod, ctx, depth + 1);
       }
-      else {
+      else if (!own_net || sc.insts.count > 0) {
          elab_path_level(mod, 1);
 
          // Propagate VLOG_F_PATH_COMB backwards only to siblings whose
@@ -12168,6 +12642,17 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
    if (elab_sdf_path_mods != NULL) {
       hset_free(elab_sdf_path_mods);
       elab_sdf_path_mods = NULL;
+   }
+   if (elab_sdf_net_mods != NULL) {
+      hset_free(elab_sdf_net_mods);
+      elab_sdf_net_mods = NULL;
+   }
+   if (elab_parent_inst_maps != NULL) {
+      for (unsigned i = 0; i < elab_parent_inst_map_list.count; i++)
+         hash_free(elab_parent_inst_map_list.items[i]);
+      ACLEAR(elab_parent_inst_map_list);
+      hash_free(elab_parent_inst_maps);
+      elab_parent_inst_maps = NULL;
    }
    if (elab_sdf_queried != NULL) {
       hset_free(elab_sdf_queried);

@@ -52967,11 +52967,12 @@ static bool vlog_const_link_bits(vlog_node_t v, unsigned *width_out,
 static bool vlog_port_map_has_paths(vlog_node_t v, vlog_node_t port,
                                     int vhdl_nports)
 {
-   // elab_port_paths already skips ports whose specify paths are all zero
-   // (vlog_path_inert), so vlog_params(v) > 0 iff a non-zero path delay
-   // process must be emitted.
+   // elab_port_paths already skips ports whose specify paths / SDF net delays
+   // are all zero, so vlog_params(v) > 0 iff a non-zero path or net delay
+   // stage must be emitted.
+   const v_port_kind_t pkind = vlog_subkind(port);
    return vlog_params(v) > 0 && vhdl_nports == 0
-      && vlog_subkind(port) == V_PORT_OUTPUT && !sv_elab_only;
+      && (pkind == V_PORT_OUTPUT || pkind == V_PORT_INPUT) && !sv_elab_only;
 }
 
 static bool vlog_port_link_port_ok(vlog_node_t body, vlog_node_t v,
@@ -54457,6 +54458,246 @@ static bool vlog_lower_path_stage(vlog_gen_t *g, const path_port_t *pp,
    return true;
 }
 
+static void vlog_lower_net_stage(vlog_gen_t *g, const path_port_t *pp,
+                                 ident_t qual, ident_t parent,
+                                 mir_value_t context)
+{
+   mir_unit_t *mu = g->mu;
+   vlog_node_t map = pp->map;
+   vlog_node_t port = pp->port;
+   assert(vlog_kind(port) == V_PORT_DECL);
+   assert(vlog_subkind(port) == V_PORT_INPUT);
+
+   const type_info_t *ti = vlog_type_info(g, vlog_type(vlog_ref(port)));
+   if (mir_get_class(mu, ti->type) == MIR_TYPE_REAL)
+      fatal_at(vlog_loc(map), "sorry, an SDF net delay on a real input port "
+               "is not supported");
+
+   if (vlog_is_packed_signal(mu, pp->nets))
+      fatal_at(vlog_loc(map), "sorry, an SDF net delay on a packed variable "
+               "input port is not supported");
+
+   const unsigned width = ti->size * vlog_size(port);
+   assert(width > 0);
+
+   vlog_sdfval_rec_t *sdf_recs = NULL;
+   uint32_t nsdf_recs = 0;
+   const bool decoded = vlog_sdfval_decode_map(map, &sdf_recs, &nsdf_recs);
+   assert(decoded && nsdf_recs > 0);
+   (void)decoded;
+
+   bool has_bit_sel = false;
+   for (uint32_t i = 0; i < nsdf_recs; i++) {
+      if (sdf_recs[i].kind == VLOG_SDFVAL_NET && sdf_recs[i].dst_bit >= 0) {
+         has_bit_sel = true;
+         break;
+      }
+   }
+   const bool per_inst = has_bit_sel && width > 1;
+   const uint32_t nbits_desc = per_inst ? width : 1u;
+   const uint32_t nentries = nbits_desc;
+
+   rt_path_val_entry_t *ventries =
+      xcalloc_array(nentries, sizeof(rt_path_val_entry_t));
+   ps_vpool_t vpool = AINIT;
+   uint32_t vals_flags = RT_PD_VALS_UNIFORM_TRANS | RT_PD_VALS_ALL_SAME_DLY
+      | RT_PD_VALS_UNIFORM_REJECT | RT_PD_VALS_ALL_ZERO
+      | (per_inst ? RT_PD_VALS_PER_INST : 0);
+
+   int64_t first_d0 = 0;
+   for (uint32_t ei = 0; ei < nentries; ei++) {
+      const int32_t vbit = per_inst ? ps_offset_to_vbit(port, ei) : -1;
+      int64_t d[RT_PD_COUNT] = { 0 };
+      for (uint32_t i = 0; i < nsdf_recs; i++) {
+         const vlog_sdfval_rec_t *rec = &(sdf_recs[i]);
+         if (rec->kind != VLOG_SDFVAL_NET)
+            continue;
+         if (rec->dst_bit >= 0 && vbit >= 0 && rec->dst_bit != vbit)
+            continue;
+
+         for (int t = 0; t < RT_PD_COUNT; t++) {
+            if (!(rec->present & (1u << t)))
+               continue;
+            if (rec->flags & VLOG_SDFVAL_F_INCREMENT) {
+               d[t] += rec->vals[t];
+               if (d[t] < 0)
+                  d[t] = 0;
+            }
+            else
+               d[t] = rec->vals[t] < 0 ? 0 : rec->vals[t];
+         }
+      }
+
+      if (ei == 0)
+         first_d0 = d[0];
+      ps_emit_val_entry(d, -1, -1, &(ventries[ei]), &vpool, &vals_flags,
+                        ei, &(ventries[0]), first_d0);
+   }
+
+   // Build immutable RT_PD_KIND_NET shape blob
+   const size_t sz_shdr  = sizeof(rt_path_shape_hdr_t);
+   const size_t sz_spath = sizeof(rt_path_shape_path_t);
+   const size_t sz_bits  = nbits_desc * sizeof(rt_path_bit_desc_t);
+   const size_t sz_insts = nentries * sizeof(rt_path_inst_t);
+   const size_t shape_raw = sz_shdr + sz_spath + sz_bits + sz_insts;
+   const size_t s_nwords = (shape_raw + 7) / 8;
+   uint64_t *s_words = xcalloc_array(s_nwords, sizeof(uint64_t));
+   uint8_t *sp = (uint8_t *)s_words;
+
+   rt_path_shape_hdr_t shdr = {
+      .width         = width,
+      .npaths        = 1,
+      .nsrcs         = 0,
+      .nstamps       = 0,
+      .ndsts         = 1,
+      .ninsts        = nentries,
+      .npeers        = 0,
+      .flags         = per_inst ? 0u : RT_PD_SHAPE_ALL_FULL,
+      .n_thunk_conds = 0,
+      .kind          = RT_PD_KIND_NET,
+   };
+   rt_path_shape_path_t spath = {
+      .vpath_idx = 0,
+      .cond_kind = RT_PD_COND_NONE,
+   };
+   memcpy(sp, &shdr, sz_shdr);   sp += sz_shdr;
+   memcpy(sp, &spath, sz_spath); sp += sz_spath;
+
+   for (uint32_t b = 0; b < nbits_desc; b++) {
+      rt_path_bit_desc_t bd = { .start = b, .count = 1 };
+      memcpy(sp, &bd, sizeof(bd)); sp += sizeof(bd);
+   }
+   for (uint32_t b = 0; b < nentries; b++) {
+      rt_path_inst_t ri = {
+         .path_idx = 0,
+         .src_idx  = 0,
+         .dst_bit  = (uint16_t)b,
+         .src_bit  = (uint16_t)b,
+         .is_stamp = 0,
+      };
+      memcpy(sp, &ri, sizeof(ri)); sp += sizeof(ri);
+   }
+
+   // Build per-instance value slice blob
+   const size_t sz_vhdr = sizeof(rt_path_vals_hdr_t);
+   const size_t sz_vent = nentries * sizeof(rt_path_val_entry_t);
+   const size_t sz_pool = vpool.count * sizeof(int64_t);
+   const size_t vals_raw = sz_vhdr + sz_vent + sz_pool;
+   const size_t v_nwords = (vals_raw + 7) / 8;
+   uint64_t *v_words = xcalloc_array(v_nwords, sizeof(uint64_t));
+   uint8_t *vp = (uint8_t *)v_words;
+
+   rt_path_vals_hdr_t vhdr = {
+      .nentries  = nentries,
+      .nvals     = vpool.count,
+      .flags     = vals_flags,
+      .uniform_d = (vals_flags & RT_PD_VALS_ALL_SAME_DLY) && vpool.count > 0
+         ? vpool.items[0] : 0,
+      .uniform_r = -1,
+      .uniform_e = -1,
+   };
+   memcpy(vp, &vhdr, sz_vhdr); vp += sz_vhdr;
+   if (sz_vent > 0) { memcpy(vp, ventries, sz_vent); vp += sz_vent; }
+   if (sz_pool > 0) { memcpy(vp, vpool.items, sz_pool); vp += sz_pool; }
+
+   mir_type_t t_offset = mir_offset_type(mu);
+   mir_type_t t_ptr    = mir_pointer_type(mu, mir_int_type(mu, 0, 255));
+   mir_type_t t_word   = mir_int_type(mu, INT64_MIN, INT64_MAX);
+
+   // Resolve watched parent actual signal; fall back to a zero-delay staging
+   // net when the actual is an expression, concat, constant, or width mismatch.
+   mir_value_t watched_sig = MIR_NULL_VALUE;
+   vlog_node_t actual = vlog_value(map);
+   const vlog_kind_t ak = vlog_kind(actual);
+   if ((ak == V_REF || ak == V_BIT_SELECT || ak == V_PART_SELECT)
+       && !vlog_uses_memory_member(actual)) {
+      vlog_node_t root = actual;
+      while (vlog_kind(root) == V_BIT_SELECT || vlog_kind(root) == V_PART_SELECT
+             || vlog_kind(root) == V_MEMBER_REF)
+         root = vlog_value(root);
+
+      if (vlog_kind(root) != V_HIER_REF) {
+         vlog_select_t lvalue = vlog_lower_select(g, actual);
+         int64_t count_const = 0;
+         if (mir_is_signal(mu, lvalue.obj)
+             && !vlog_is_packed_signal(mu, lvalue.obj)
+             && lvalue.size == width
+             && mir_get_const(mu, lvalue.count, &count_const)
+             && count_const == (int64_t)width) {
+            watched_sig = mir_build_array_ref(mu, lvalue.obj,
+                                              lvalue.dst_offset);
+         }
+      }
+   }
+
+   if (mir_is_null(watched_sig)) {
+      mir_type_t t_net_value = mir_int_type(mu, 0, 255);
+      mir_value_t cnt  = mir_const(mu, t_offset, width);
+      mir_value_t sz   = mir_const(mu, t_offset, 1);
+      mir_value_t init = mir_const(mu, t_net_value, LOGIC_Z | ST_STRONG);
+      mir_value_t flgs = mir_const(mu, t_offset,
+                                   NET_F_R_IDENT | SIG_F_INIT_EVENT);
+      mir_value_t loc  = mir_build_debug_locus(mu, tree_to_object(pp->wrap));
+      watched_sig = mir_build_init_signal(mu, t_net_value, cnt, sz,
+                                          init, flgs, loc, MIR_NULL_VALUE);
+
+      ident_t sym = ident_prefix(
+         qual, ident_prefix(vlog_ident(port), ident_new("netin"), '$'), '@');
+      mir_defer(g->mir, sym, parent, MIR_UNIT_PROCESS,
+                vlog_lower_deferred, vlog_to_object(map));
+      mir_value_t p_args[] = { context, watched_sig };
+      mir_value_t cl = mir_build_closure(mu, sym, MIR_NULL_TYPE,
+                                         p_args, ARRAY_LEN(p_args));
+      mir_build_process_init(mu, cl, loc);
+   }
+
+   mir_value_t *scvals = xmalloc_array(MAX(s_nwords, 1), sizeof(mir_value_t));
+   for (size_t i = 0; i < s_nwords; i++)
+      scvals[i] = mir_const(mu, t_word, (int64_t)s_words[i]);
+   mir_value_t shape_addr = mir_build_address_of(
+      mu, mir_const_array(mu, mir_carray_type(mu, s_nwords, t_word),
+                          scvals, s_nwords));
+
+   mir_value_t *vcvals = xmalloc_array(MAX(v_nwords, 1), sizeof(mir_value_t));
+   for (size_t i = 0; i < v_nwords; i++)
+      vcvals[i] = mir_const(mu, t_word, (int64_t)v_words[i]);
+   mir_value_t vals_addr = mir_build_address_of(
+      mu, mir_const_array(mu, mir_carray_type(mu, v_nwords, t_word),
+                          vcvals, v_nwords));
+
+   mir_value_t new_args[] = {
+      shape_addr, mir_const(mu, t_offset, (int64_t)shape_raw),
+      vals_addr,  mir_const(mu, t_offset, (int64_t)vals_raw),
+      watched_sig,
+   };
+   mir_value_t stage = mir_build_fcall(mu, ident_new("__nvc_path_stage_new"),
+                                       t_ptr, MIR_NULL_STAMP,
+                                       new_args, ARRAY_LEN(new_args));
+
+   mir_value_t d_args[] = {
+      stage, mir_const(mu, t_offset, 0), pp->nets,
+      mir_const(mu, t_offset, width),
+   };
+   mir_value_t dr = mir_build_fcall(mu, ident_new("__nvc_path_stage_add_dst"),
+                                    t_offset, MIR_NULL_STAMP,
+                                    d_args, ARRAY_LEN(d_args));
+   mir_build_consume(mu, dr);
+
+   mir_value_t f_args[] = { stage };
+   mir_value_t fr = mir_build_fcall(mu, ident_new("__nvc_path_stage_finish"),
+                                    t_offset, MIR_NULL_STAMP,
+                                    f_args, ARRAY_LEN(f_args));
+   mir_build_consume(mu, fr);
+
+   free(sdf_recs);
+   free(ventries);
+   free(s_words);
+   free(v_words);
+   free(scvals);
+   free(vcvals);
+   ACLEAR(vpool);
+}
+
 void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
 {
    tree_t hier = tree_decl(b, 0);
@@ -54819,6 +55060,12 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
    // ports which now have signals.  One which reads nets or variables of
    // the instance is made after the instance.
    for (unsigned i = 0; i < path_ports.count; i++) {
+      if (vlog_subkind(path_ports.items[i].port) == V_PORT_INPUT) {
+         vlog_lower_net_stage(&g, &(path_ports.items[i]), qual, parent,
+                              context);
+         continue;
+      }
+
       if (vlog_path_map_has_locals(path_ports.items[i].map))
          continue;
 

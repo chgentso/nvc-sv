@@ -15711,6 +15711,7 @@ void x_path_stage_finish(void *stage)
 
    rt_watch_t *pw = watch_new(m, path_stage_port_cb, st, WATCH_EVENT, 1);
    pw->wakeable.reschedule = 1;
+   st->port_sig->shared.flags &= ~SIG_F_FAST_DIRECT;
    const bool port_packed = !!(st->port_sig->shared.flags & SIG_F_PACKED);
    model_set_event_cb(m, st->port_sig, port_packed ? 0 : st->port_offset,
                       port_packed ? 1u : st->shdr->width, pw);
