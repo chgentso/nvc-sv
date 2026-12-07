@@ -697,10 +697,12 @@ static void set_default_timescale(const char *arg)
    vlog_set_default_timescale(unit_fs, prec_log10);
 }
 
-static const char *append_plugin(const char *list, const char *plugin)
+static char *append_plugin(const char *list, const char *plugin)
 {
    // Each --load option adds a plugin, loaded in command line order
-   return list == NULL ? plugin : xasprintf("%s,%s", list, plugin);
+   char *new = list == NULL ? xstrdup(plugin) : xasprintf("%s,%s", list, plugin);
+   free((char *)list);
+   return new;
 }
 
 static const char *default_surfer_plugin(void)
@@ -1779,7 +1781,7 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
    uint64_t      stop_time = TIME_HIGH;
    const char   *wave_fname = NULL;
    const char   *gtkw_fname = NULL;
-   const char   *pli_plugins = NULL;
+   char         *pli_plugins LOCAL = NULL;
    const char   *status_fname = NULL;
    bool          clear_jit_cache = false;
    bool          dump_arrays_unbounded = false;
@@ -2727,7 +2729,7 @@ static int do_cmd(int argc, char **argv, cmd_state_t *state)
    if (optind < next_cmd && strpbrk(argv[optind], "./\\") == NULL) {
       ident_t unit_name = to_unit_name(argv[optind]);
       if (lib_get(state->work, unit_name) != NULL) {
-         state->top_level_arg = xstrdup(argv[optind]);
+         state->top_level_arg = argv[optind];
          state->top_level = unit_name;
          optind++;
       }
@@ -3027,6 +3029,9 @@ static int coverage_cmd(int argc, char **argv, cmd_state_t *state)
       fclose(f);
    }
 
+   if (merged != NULL)
+      cover_data_free(merged);
+
    return 0;
 }
 
@@ -3074,8 +3079,10 @@ static cover_data_t *merge_coverage_files(int argc, int next_cmd, char **argv,
 
       if (i == optind)
          merged = db;
-      else
+      else {
          cover_merge(merged, db, mode);
+         cover_data_free(db);
+      }
 
       fbuf_close(f, NULL);
    }
@@ -3186,6 +3193,8 @@ static int cover_export_cmd(int argc, char **argv, cmd_state_t *state)
    if (file != stdout)
       fclose(file);
 
+   cover_data_free(cover);
+
    argc -= next_cmd - 1;
    argv += next_cmd - 1;
 
@@ -3261,6 +3270,7 @@ static int cover_report_cmd(int argc, char **argv, cmd_state_t *state)
 
    progress("generating code coverage report");
    cover_report(outdir, cover, item_limit);
+   cover_data_free(cover);
 
    argc -= next_cmd - 1;
    argv += next_cmd - 1;
@@ -3316,6 +3326,7 @@ static int cover_merge_cmd(int argc, char **argv, cmd_state_t *state)
    fbuf_t *f = fbuf_open(out_db, FBUF_OUT, FBUF_CS_NONE);
    cover_write(cover, f, COV_DUMP_PROCESSING);
    fbuf_close(f, NULL);
+   cover_data_free(cover);
 
    argc -= next_cmd - 1;
    argv += next_cmd - 1;
@@ -4103,6 +4114,8 @@ int main(int argc, char **argv)
 
    if (state.cover != NULL)
       cover_data_free(state.cover);
+
+   free((char *)state.plugins);
 
    return ret;
 }

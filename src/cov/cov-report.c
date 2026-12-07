@@ -35,6 +35,7 @@ typedef struct _cover_rpt {
    mem_pool_t   *pool;
    shash_t      *files;
    ihash_t      *hier;
+   A(rpt_hier_t *) hiers;
    unsigned      skipped;
    unsigned      item_limit;
 } cover_rpt_t;
@@ -472,6 +473,7 @@ static rpt_hier_t *rpt_visit_inst(cover_rpt_t *rpt, cover_obj_t inst)
 
    assert(ihash_get(rpt->hier, inst.bits) == NULL);
    ihash_put(rpt->hier, inst.bits, h);
+   APUSH(rpt->hiers, h);
 
    rpt_visit_scope(rpt, h, root);
 
@@ -587,6 +589,15 @@ cover_rpt_t *cover_report_new(cover_data_t *db, int item_limit)
    return rpt;
 }
 
+static void rpt_detail_free(rpt_detail_t *d)
+{
+   for (int i = 0; i < NUM_COVER_KINDS; i++) {
+      ACLEAR(d->hits[i]);
+      ACLEAR(d->miss[i]);
+      ACLEAR(d->excl[i]);
+   }
+}
+
 void cover_report_free(cover_rpt_t *rpt)
 {
 #ifdef DEBUG
@@ -596,6 +607,19 @@ void cover_report_free(cover_rpt_t *rpt)
       debugf("coverage report allocated %zu bytes in %zu pages",
              alloc, npages);
 #endif
+
+   // The tables are in the pool but the arrays of them are not
+   for (unsigned i = 0; i < rpt->hiers.count; i++)
+      rpt_detail_free(&(rpt->hiers.items[i]->detail));
+   ACLEAR(rpt->hiers);
+
+   const char *key;
+   void *value;
+   for (hash_iter_t it = HASH_BEGIN; shash_iter(rpt->files, &it, &key, &value); ) {
+      rpt_file_t *f = value;
+      rpt_detail_free(&(f->detail));
+      ACLEAR(f->items);
+   }
 
    pool_free(rpt->pool);
    shash_free(rpt->files);

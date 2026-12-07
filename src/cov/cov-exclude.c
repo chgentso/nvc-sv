@@ -438,6 +438,7 @@ static void cover_parse_exclude_file(const char *path, cover_data_t *data)
       line_num++;
    }
 
+   free(line);
    fclose(ef);
 }
 

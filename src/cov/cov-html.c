@@ -831,7 +831,13 @@ static void html_print_table(html_gen_t *g, const rpt_table_t *table,
 
                cover_print_bin(g, f, item, bin, table->items[i].data,
                                COV_FLAG_USER_DEFINED, pkind, n_ranges, v);
+
+               for (int j = 0; j < n_ranges; j++)
+                  free((char *)v[j]);
             }
+
+            for (int i = 0; i < n_ranges0; i++)
+               free((char *)title[i]);
 
             fprintf(f, "</table>");
          }

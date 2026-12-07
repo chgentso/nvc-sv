@@ -605,6 +605,12 @@ void cover_data_free(cover_data_t *db)
    ACLEAR(db->roots);
    ACLEAR(db->flush_cbs);
 
+   if (db->ef != NULL) {
+      free(db->ef->excl);
+      free(db->ef->fold);
+      free(db->ef);
+   }
+
    free(db->items.items);
    free(db->bins.items);
    free(db->ranges.items);
