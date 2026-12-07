@@ -870,6 +870,7 @@ static void *static_alloc(rt_model_t *m, size_t size)
          MAX(MEMBLOCK_PAGE_SZ, total_bytes + 2 * MEMBLOCK_ALIGN);
 
       mb = map_huge_pages(MEMBLOCK_ALIGN, pagesz);
+      mb->chain = m->memblocks;
       mb->alloc = MEMBLOCK_ALIGN;
       mb->limit = pagesz - MEMBLOCK_ALIGN;   // Allow overreading in intrinsics
 
@@ -1157,7 +1158,7 @@ void model_free(rt_model_t *m)
       nvc_rusage_t ru;
       nvc_rusage(&ru);
 
-      unsigned mem = 0;
+      size_t mem = 0;
       for (memblock_t *mb = m->memblocks; mb; mb = mb->chain)
          mem += mb->alloc;
 
@@ -1168,7 +1169,7 @@ void model_free(rt_model_t *m)
       mir_persist_stats_t pstats;
       mir_persist_get_stats(jit_get_mir(m->jit), &pstats);
 
-      notef("setup:%ums run:%ums user:%ums sys:%ums maxrss:%ukB static:%ukB "
+      notef("setup:%ums run:%ums user:%ums sys:%ums maxrss:%ukB static:%zukB "
             "funcs:%u compiled:%u ir:%zukB elab_mir:%s recovered:%u",
             m->ready_rusage.ms, ru.ms, ru.user, ru.sys, ru.rss, mem / 1024,
             nfuncs, nirfuncs, irbytes / 1024,
