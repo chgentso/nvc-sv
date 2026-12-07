@@ -203,7 +203,14 @@ void x_range_fail(int64_t value, int64_t left, int64_t right, int8_t dir,
       break;
    }
 
-   jit_msg(tree_loc(where), DIAG_FATAL, "%s", tb_get(tb));
+   // The message is copied to the stack as jit_msg does not return
+   const size_t len = tb_len(tb);
+   char msg[len + 1];
+   memcpy(msg, tb_get(tb), len + 1);
+   tb_free(tb);
+   tb = NULL;
+
+   jit_msg(tree_loc(where), DIAG_FATAL, "%s", msg);
 }
 
 void x_exponent_fail(int64_t value, tree_t where)
