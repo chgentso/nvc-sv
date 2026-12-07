@@ -10,6 +10,8 @@ lib_libnvc_a_SOURCES += \
 	src/vlog/vlog-simp.c \
 	src/vlog/vlog-util.c \
 	src/vlog/vlog-defs.h \
+	src/vlog/vlog-sdfval.h \
+	src/vlog/vlog-sdfval.c \
 	src/vlog/vlog-util.h \
 	src/vlog/vlog-sem.c \
 	src/vlog/vlog-parse.c \

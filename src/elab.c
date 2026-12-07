@@ -47,6 +47,7 @@
 #include "vlog/vlog-island.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-phase.h"
+#include "vlog/vlog-sdfval.h"
 #include "vlog/vlog-util.h"
 
 #include <assert.h>
@@ -3062,107 +3063,63 @@ static void elab_port_paths(vlog_node_t map, vlog_node_t port, int port_idx,
             vlog_visit_only(vlog_value(p), elab_path_input_cb, &ctx, V_REF);
       }
 
-      // Attach matching per-instance SDF overrides as a compact V_STRING blob
+      // Attach matching per-instance SDF overrides via the unified codec
       if (sdf_inst != NULL && vpath_to_local != NULL) {
-         uint32_t nmatched = 0;
-         size_t blob_sz = 8;   // magic + nrecs
+         A(vlog_sdfval_rec_t) out_recs = AINIT;
          for (unsigned r = 0; r < sdf_inst->nrecs; r++) {
             const sdf_rec_t *rec = &(sdf_inst->recs[r]);
-            bool match = false;
-            if ((rec->kind == SDF_R_IOPATH || rec->kind == SDF_R_PULSE)
-                && rec->target >= 0 && rec->target < total_vpaths
-                && vpath_to_local[rec->target] >= 0)
-               match = true;
-            else if (rec->kind == SDF_R_DEVICE
-                     && (rec->target == -1 || rec->target == port_idx))
-               match = true;
-            if (!match || rec->present == 0)
-               continue;
-
-            int nvals_out = 0;
-            bool uniform = true;
-            int64_t first = 0;
-            for (unsigned t = 0; t < rec->nvals; t++) {
-               if (!(rec->present & (1u << t)))
+            vlog_sdfval_kind_t vkind;
+            int32_t local_tgt = -1;
+            if (rec->kind == SDF_R_IOPATH) {
+               if (rec->target < 0 || rec->target >= total_vpaths
+                   || vpath_to_local[rec->target] < 0)
                   continue;
-               const int64_t v = sdf_inst->vals[rec->vals + t];
-               if (nvals_out == 0)
-                  first = v;
-               else if (v != first)
-                  uniform = false;
-               nvals_out++;
+               vkind = VLOG_SDFVAL_IOPATH;
+               local_tgt = vpath_to_local[rec->target];
             }
-            if (nvals_out == 0)
+            else if (rec->kind == SDF_R_PULSE) {
+               if (rec->target < 0 || rec->target >= total_vpaths
+                   || vpath_to_local[rec->target] < 0)
+                  continue;
+               vkind = VLOG_SDFVAL_PULSE;
+               local_tgt = vpath_to_local[rec->target];
+            }
+            else if (rec->kind == SDF_R_DEVICE) {
+               if (rec->target != -1 && rec->target != port_idx)
+                  continue;
+               vkind = VLOG_SDFVAL_DEVICE;
+            }
+            else
                continue;
 
-            nmatched++;
-            blob_sz += sizeof(path_sdf_rec_t)
-               + (size_t)(uniform ? 1 : nvals_out) * sizeof(int64_t);
+            if (rec->present == 0)
+               continue;
+
+            vlog_sdfval_rec_t vr = {
+               .kind    = (uint8_t)vkind,
+               .flags   = (uint8_t)((rec->flags & SDF_RF_INCREMENT
+                                     ? VLOG_SDFVAL_F_INCREMENT : 0)
+                                    | (rec->flags & SDF_RF_PERCENT
+                                       ? VLOG_SDFVAL_F_PERCENT : 0)),
+               .present = rec->present,
+               .target  = local_tgt,
+               .dst_bit = rec->dst_bit,
+               .src_bit = rec->src_bit,
+            };
+            for (unsigned t = 0; t < rec->nvals && t < VLOG_SDFVAL_MAX_VALS; t++) {
+               if (rec->present & (1u << t))
+                  vr.vals[t] = sdf_inst->vals[rec->vals + t];
+            }
+            APUSH(out_recs, vr);
          }
 
-         if (nmatched > 0) {
-            uint8_t *buf LOCAL = xmalloc(blob_sz);
-            uint8_t *wp = buf;
-            const uint32_t magic = PATH_SDF_MAGIC;
-            memcpy(wp, &magic, sizeof(magic)); wp += sizeof(magic);
-            memcpy(wp, &nmatched, sizeof(nmatched)); wp += sizeof(nmatched);
-
-            for (unsigned r = 0; r < sdf_inst->nrecs; r++) {
-               const sdf_rec_t *rec = &(sdf_inst->recs[r]);
-               int32_t local_tgt = -1;
-               if (rec->kind == SDF_R_IOPATH || rec->kind == SDF_R_PULSE) {
-                  if (rec->target < 0 || rec->target >= total_vpaths
-                      || vpath_to_local[rec->target] < 0)
-                     continue;
-                  local_tgt = vpath_to_local[rec->target];
-               }
-               else if (rec->kind == SDF_R_DEVICE) {
-                  if (rec->target != -1 && rec->target != port_idx)
-                     continue;
-               }
-               else
-                  continue;
-
-               if (rec->present == 0)
-                  continue;
-
-               int64_t pvals[SDF_NVALS];
-               int nvals_out = 0;
-               bool uniform = true;
-               for (unsigned t = 0; t < rec->nvals; t++) {
-                  if (!(rec->present & (1u << t)))
-                     continue;
-                  const int64_t v = sdf_inst->vals[rec->vals + t];
-                  if (nvals_out > 0 && v != pvals[0])
-                     uniform = false;
-                  pvals[nvals_out++] = v;
-               }
-               if (nvals_out == 0)
-                  continue;
-
-               path_sdf_rec_t hdr = {
-                  .kind    = rec->kind,
-                  .flags   = (uint8_t)(rec->flags
-                                       | (uniform ? PATH_SDF_F_UNIFORM : 0)),
-                  .present = rec->present,
-                  .target  = local_tgt,
-                  .dst_bit = rec->dst_bit,
-                  .src_bit = rec->src_bit,
-               };
-               memcpy(wp, &hdr, sizeof(hdr)); wp += sizeof(hdr);
-               const int ncopy = uniform ? 1 : nvals_out;
-               memcpy(wp, pvals, (size_t)ncopy * sizeof(int64_t));
-               wp += (size_t)ncopy * sizeof(int64_t);
-            }
-
-            assert((size_t)(wp - buf) == blob_sz);
-
-            vlog_node_t blob = vlog_new(V_STRING);
-            vlog_set_number(blob, number_from_string((const char *)buf,
-                                                     blob_sz));
+         if (out_recs.count > 0) {
+            vlog_node_t blob =
+               vlog_sdfval_encode_node(out_recs.items, out_recs.count);
             vlog_set_loc(blob, vlog_loc(map));
             vlog_add_param(map, blob);
          }
+         ACLEAR(out_recs);
       }
    }
 }

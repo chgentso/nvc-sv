@@ -37,6 +37,7 @@
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
 #include "vlog/vlog-phase.h"
+#include "vlog/vlog-sdfval.h"
 #include "vlog/vlog-util.h"
 #include "vpi/vpi-model.h"
 
@@ -6001,6 +6002,127 @@ START_TEST(test_dly_solve)
 }
 END_TEST
 
+START_TEST(test_sdfval_codec)
+{
+   vlog_sdfval_rec_t in[5] = {
+      {
+         .kind    = VLOG_SDFVAL_IOPATH,
+         .flags   = 0,
+         .present = 0xfffu,
+         .target  = 2,
+         .dst_bit = 1,
+         .src_bit = 0,
+         .vals    = { 100, 100, 100, 100, 100, 100,
+                      100, 100, 100, 100, 100, 100 },
+      },
+      {
+         .kind    = VLOG_SDFVAL_PULSE,
+         .flags   = VLOG_SDFVAL_F_PERCENT | VLOG_SDFVAL_F_INCREMENT,
+         .present = 0x3u,
+         .target  = 2,
+         .dst_bit = -1,
+         .src_bit = -1,
+         .vals    = { 40, 50 },
+      },
+      {
+         .kind    = VLOG_SDFVAL_DEVICE,
+         .flags   = VLOG_SDFVAL_F_INCREMENT,
+         .present = (1u << 0) | (1u << 1) | (1u << 5),
+         .target  = -1,
+         .dst_bit = -1,
+         .src_bit = -1,
+         .vals    = { [0] = -250, [1] = 300, [5] = 0 },
+      },
+      {
+         .kind    = VLOG_SDFVAL_NET,
+         .flags   = 0,
+         .present = 0xfffu,
+         .target  = -1,
+         .dst_bit = 3,
+         .src_bit = -1,
+         .vals    = { 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120 },
+      },
+      {
+         .kind    = VLOG_SDFVAL_TCHECK,
+         .flags   = VLOG_SDFVAL_F_INCREMENT,
+         .present = 0x3u,
+         .target  = 7,
+         .dst_bit = -1,
+         .src_bit = -1,
+         .vals    = { -150, 450 },
+      },
+   };
+
+   // Buffer round-trip
+   size_t len = 0;
+   uint8_t *buf = vlog_sdfval_encode_buf(in, ARRAY_LEN(in), &len);
+   ck_assert_ptr_nonnull(buf);
+   ck_assert_uint_gt(len, 12);
+
+   vlog_sdfval_rec_t *out = NULL;
+   uint32_t nout = 0;
+   ck_assert_int_eq(vlog_sdfval_decode_buf(buf, len, &out, &nout),
+                    VLOG_SDFVAL_OK);
+   ck_assert_uint_eq(nout, ARRAY_LEN(in));
+
+   for (unsigned i = 0; i < ARRAY_LEN(in); i++) {
+      ck_assert_uint_eq(out[i].kind, in[i].kind);
+      ck_assert_uint_eq(out[i].flags, in[i].flags);
+      ck_assert_uint_eq(out[i].present, in[i].present);
+      ck_assert_int_eq(out[i].target, in[i].target);
+      ck_assert_int_eq(out[i].dst_bit, in[i].dst_bit);
+      ck_assert_int_eq(out[i].src_bit, in[i].src_bit);
+      for (unsigned t = 0; t < VLOG_SDFVAL_MAX_VALS; t++) {
+         if (in[i].present & (1u << t))
+            ck_assert_int_eq(out[i].vals[t], in[i].vals[t]);
+      }
+   }
+   free(out);
+
+   // V_PORT_MAP + V_STRING node round-trip
+   vlog_node_t map = vlog_new(V_PORT_MAP);
+   vlog_add_param(map, vlog_sdfval_encode_node(in, ARRAY_LEN(in)));
+   ck_assert(vlog_sdfval_decode_map(map, &out, &nout));
+   ck_assert_uint_eq(nout, ARRAY_LEN(in));
+   ck_assert_int_eq(out[3].vals[11], 120);
+   ck_assert_int_eq(out[4].vals[0], -150);
+   free(out);
+
+   // Version mismatch rejection
+   uint8_t *bad_ver = xmalloc(len);
+   memcpy(bad_ver, buf, len);
+   bad_ver[4] = VLOG_SDFVAL_VERSION + 1;
+   ck_assert_int_eq(vlog_sdfval_decode_buf(bad_ver, len, &out, &nout),
+                    VLOG_SDFVAL_ERR_VERSION);
+   ck_assert_ptr_null(out);
+   free(bad_ver);
+
+   // Bad magic rejection
+   uint8_t *bad_magic = xmalloc(len);
+   memcpy(bad_magic, buf, len);
+   bad_magic[0] ^= 0xff;
+   ck_assert_int_eq(vlog_sdfval_decode_buf(bad_magic, len, &out, &nout),
+                    VLOG_SDFVAL_ERR_MAGIC);
+   free(bad_magic);
+
+   // Truncated header and payload rejection
+   ck_assert_int_eq(vlog_sdfval_decode_buf(buf, 8, &out, &nout),
+                    VLOG_SDFVAL_ERR_TRUNCATED);
+   ck_assert_int_eq(vlog_sdfval_decode_buf(buf, len - 4, &out, &nout),
+                    VLOG_SDFVAL_ERR_TRUNCATED);
+
+   // Unknown record kind rejection
+   uint8_t *bad_kind = xmalloc(len);
+   memcpy(bad_kind, buf, len);
+   bad_kind[12] = 99;
+   ck_assert_int_eq(vlog_sdfval_decode_buf(bad_kind, len, &out, &nout),
+                    VLOG_SDFVAL_ERR_KIND);
+   free(bad_kind);
+
+   free(buf);
+}
+END_TEST
+
 Suite *get_vlog_tests(void)
 {
    Suite *s = suite_create("vlog");
@@ -6214,6 +6336,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_time0);
    tcase_add_test(tc, test_reheat_missing_recovery);
    tcase_add_test(tc, test_dly_solve);
+   tcase_add_test(tc, test_sdfval_codec);
    suite_add_tcase(s, tc);
 
    return s;

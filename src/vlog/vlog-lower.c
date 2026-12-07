@@ -48,6 +48,7 @@
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
 #include "vlog/vlog-phase.h"
+#include "vlog/vlog-sdfval.h"
 #include "vlog/vlog-util.h"
 #include "vpi/vpi-model.h"
 #include "vpi/vpi_user.h"
@@ -53598,11 +53599,6 @@ static void vlog_lower_path_cond_deferred(mir_unit_t *mu, object_t *obj)
    vlog_lower_cleanup(&g);
 }
 
-typedef struct {
-   path_sdf_rec_t hdr;
-   int64_t        vals[SDF_NVALS];
-} ps_sdf_rec_t;
-
 static int32_t ps_offset_to_vbit(vlog_node_t decl, int64_t off)
 {
    vlog_node_t dt = vlog_type(decl);
@@ -53618,80 +53614,7 @@ static int32_t ps_offset_to_vbit(vlog_node_t decl, int64_t off)
    return (int32_t)off;
 }
 
-static bool ps_decode_sdf_recs(vlog_node_t map, ps_sdf_rec_t **out_recs,
-                               uint32_t *out_nrecs, bool *has_bit_sel)
-{
-   *out_recs = NULL;
-   *out_nrecs = 0;
-   *has_bit_sel = false;
-
-   const int np = vlog_params(map);
-   vlog_node_t blob = NULL;
-   for (int i = 0; i < np; i++) {
-      vlog_node_t p = vlog_param(map, i);
-      if (vlog_kind(p) == V_STRING) {
-         blob = p;
-         break;
-      }
-   }
-   if (blob == NULL)
-      return false;
-
-   number_t num = vlog_number(blob);
-   const size_t len = number_width(num) / 8;
-   if (len < 8)
-      return false;
-
-   uint8_t *buf LOCAL = xmalloc(len);
-   for (size_t i = 0; i < len; i++)
-      buf[i] = number_byte(num, (unsigned)(len - 1 - i));
-
-   uint32_t magic = 0, nrecs = 0;
-   memcpy(&magic, buf, 4);
-   memcpy(&nrecs, buf + 4, 4);
-   if (magic != PATH_SDF_MAGIC || nrecs == 0)
-      return false;
-
-   ps_sdf_rec_t *recs = xcalloc_array(nrecs, sizeof(ps_sdf_rec_t));
-   size_t pos = 8;
-   for (uint32_t i = 0; i < nrecs; i++) {
-      assert(pos + sizeof(path_sdf_rec_t) <= len);
-      memcpy(&recs[i].hdr, buf + pos, sizeof(path_sdf_rec_t));
-      pos += sizeof(path_sdf_rec_t);
-
-      const uint16_t mask = recs[i].hdr.present;
-      const bool uniform = !!(recs[i].hdr.flags & PATH_SDF_F_UNIFORM);
-      if (uniform) {
-         int64_t v = 0;
-         assert(pos + sizeof(int64_t) <= len);
-         memcpy(&v, buf + pos, sizeof(int64_t));
-         pos += sizeof(int64_t);
-         for (unsigned t = 0; t < SDF_NVALS; t++) {
-            if (mask & (1u << t))
-               recs[i].vals[t] = v;
-         }
-      }
-      else {
-         for (unsigned t = 0; t < SDF_NVALS; t++) {
-            if (!(mask & (1u << t)))
-               continue;
-            assert(pos + sizeof(int64_t) <= len);
-            memcpy(&recs[i].vals[t], buf + pos, sizeof(int64_t));
-            pos += sizeof(int64_t);
-         }
-      }
-
-      if (recs[i].hdr.kind == SDF_R_IOPATH
-          && (recs[i].hdr.dst_bit >= 0 || recs[i].hdr.src_bit >= 0))
-         *has_bit_sel = true;
-   }
-
-   *out_recs = recs;
-   *out_nrecs = nrecs;
-   return true;
-}
-
-static void ps_apply_sdf_recs(const ps_sdf_rec_t *recs, uint32_t nrecs,
+static void ps_apply_sdf_recs(const vlog_sdfval_rec_t *recs, uint32_t nrecs,
                               uint32_t pi, int32_t dst_vbit,
                               int32_t src_vbit_lo, int32_t src_vbit_hi,
                               vlog_node_t map, int64_t d[RT_PD_COUNT],
@@ -53700,26 +53623,26 @@ static void ps_apply_sdf_recs(const ps_sdf_rec_t *recs, uint32_t nrecs,
    int64_t pct_r = -1, pct_e = -1;
 
    for (uint32_t i = 0; i < nrecs; i++) {
-      const ps_sdf_rec_t *rec = &(recs[i]);
-      const uint8_t kind = rec->hdr.kind;
-      const uint8_t flags = rec->hdr.flags;
-      const uint16_t present = rec->hdr.present;
+      const vlog_sdfval_rec_t *rec = &(recs[i]);
+      const uint8_t kind = rec->kind;
+      const uint8_t flags = rec->flags;
+      const uint16_t present = rec->present;
 
-      if (kind == SDF_R_IOPATH) {
-         if (rec->hdr.target != (int32_t)pi)
+      if (kind == VLOG_SDFVAL_IOPATH) {
+         if (rec->target != (int32_t)pi)
             continue;
-         if (rec->hdr.dst_bit >= 0 && dst_vbit >= 0
-             && rec->hdr.dst_bit != dst_vbit)
+         if (rec->dst_bit >= 0 && dst_vbit >= 0
+             && rec->dst_bit != dst_vbit)
             continue;
-         if (rec->hdr.src_bit >= 0 && src_vbit_lo >= 0
-             && (rec->hdr.src_bit < src_vbit_lo
-                 || rec->hdr.src_bit > src_vbit_hi))
+         if (rec->src_bit >= 0 && src_vbit_lo >= 0
+             && (rec->src_bit < src_vbit_lo
+                 || rec->src_bit > src_vbit_hi))
             continue;
 
          for (int t = 0; t < RT_PD_COUNT; t++) {
             if (!(present & (1u << t)))
                continue;
-            if (flags & SDF_RF_INCREMENT) {
+            if (flags & VLOG_SDFVAL_F_INCREMENT) {
                d[t] += rec->vals[t];
                if (d[t] < 0)
                   d[t] = 0;
@@ -53736,11 +53659,11 @@ static void ps_apply_sdf_recs(const ps_sdf_rec_t *recs, uint32_t nrecs,
             *error  = (base * pct_e) / 100;
          }
       }
-      else if (kind == SDF_R_DEVICE) {
+      else if (kind == VLOG_SDFVAL_DEVICE) {
          for (int t = 0; t < RT_PD_COUNT; t++) {
             if (!(present & (1u << t)))
                continue;
-            if (flags & SDF_RF_INCREMENT) {
+            if (flags & VLOG_SDFVAL_F_INCREMENT) {
                d[t] += rec->vals[t];
                if (d[t] < 0)
                   d[t] = 0;
@@ -53757,8 +53680,8 @@ static void ps_apply_sdf_recs(const ps_sdf_rec_t *recs, uint32_t nrecs,
             *error  = (base * pct_e) / 100;
          }
       }
-      else if (kind == SDF_R_PULSE) {
-         if (rec->hdr.target != (int32_t)pi)
+      else if (kind == VLOG_SDFVAL_PULSE) {
+         if (rec->target != (int32_t)pi)
             continue;
 
          const bool has_r = !!(present & 1u);
@@ -53771,7 +53694,7 @@ static void ps_apply_sdf_recs(const ps_sdf_rec_t *recs, uint32_t nrecs,
             continue;
 
          int64_t r_fs, e_fs;
-         if (flags & SDF_RF_PERCENT) {
+         if (flags & VLOG_SDFVAL_F_PERCENT) {
             int64_t base = d[0];
             for (int t = 1; t < RT_PD_COUNT; t++)
                if (d[t] < base) base = d[t];
@@ -53786,7 +53709,7 @@ static void ps_apply_sdf_recs(const ps_sdf_rec_t *recs, uint32_t nrecs,
             pct_r = pct_e = -1;
          }
 
-         if (flags & SDF_RF_INCREMENT) {
+         if (flags & VLOG_SDFVAL_F_INCREMENT) {
             *reject = (*reject >= 0 ? *reject : 0) + r_fs;
             *error  = (*error >= 0 ? *error : 0) + e_fs;
             if (*reject < 0) *reject = 0;
@@ -53959,10 +53882,16 @@ static bool vlog_lower_path_stage(vlog_gen_t *g, const path_port_t *pp,
    }
    assert(path_nodes.count > 0);
 
-   ps_sdf_rec_t *sdf_recs = NULL;
+   vlog_sdfval_rec_t *sdf_recs = NULL;
    uint32_t nsdf_recs = 0;
    bool sdf_has_bit_sel = false;
-   ps_decode_sdf_recs(map, &sdf_recs, &nsdf_recs, &sdf_has_bit_sel);
+   if (vlog_sdfval_decode_map(map, &sdf_recs, &nsdf_recs)) {
+      for (uint32_t i = 0; i < nsdf_recs; i++) {
+         if (sdf_recs[i].kind == VLOG_SDFVAL_IOPATH
+             && (sdf_recs[i].dst_bit >= 0 || sdf_recs[i].src_bit >= 0))
+            sdf_has_bit_sel = true;
+      }
+   }
    const bool per_inst = sdf_has_bit_sel && width > 1;
 
    rt_path_shape_path_t *spaths =

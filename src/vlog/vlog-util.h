@@ -136,26 +136,6 @@ bool vlog_dly_solve(const vlog_dly_check_t *checks, unsigned nchecks,
                     const bool *delayable, unsigned nsigs, double *delay);
 bool vlog_path_inert(vlog_node_t v);
 
-// Compact per-port SDF path override record packed into a V_STRING param of
-// V_PORT_MAP (persisted across -e and -r).  Blob layout:
-//   uint32_t       magic;   // PATH_SDF_MAGIC
-//   uint32_t       nrecs;
-//   For each record:
-//     path_sdf_rec_t hdr;
-//     int64_t        vals[ (hdr.flags & PATH_SDF_F_UNIFORM) ? 1
-//                          : __builtin_popcount(hdr.present) ];
-#define PATH_SDF_MAGIC     0x53444631u
-#define PATH_SDF_F_UNIFORM (1u << 7)
-
-typedef struct {
-   uint8_t  kind;     // SDF_R_IOPATH, SDF_R_PULSE, SDF_R_DEVICE
-   uint8_t  flags;    // SDF_RF_INCREMENT | SDF_RF_PERCENT | PATH_SDF_F_UNIFORM
-   uint16_t present;  // Bitmask of present values
-   int32_t  target;   // Local V_PATH index in V_PORT_MAP, or -1 for DEVICE
-   int32_t  dst_bit;  // Verilog bit index (-1 = all bits)
-   int32_t  src_bit;  // Verilog bit index (-1 = all bits)
-} path_sdf_rec_t;
-
 bool vlog_always_time0_2state(vlog_node_t v);
 bool vlog_two_state_time0(void);
 
