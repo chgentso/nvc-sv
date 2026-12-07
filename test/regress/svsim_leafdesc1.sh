@@ -48,9 +48,12 @@ NVC_ELAB_MIR=0 nvc --work=wfull -a $TESTDIR/regress/svsim_leafdesc1.sv \
     -e --sv-engine=fast svsim_leafdesc1 -r --access=full 2>&1 | nodebug > full.txt
 diff -u ref.txt full.txt
 
-# Byte-identical FST dump: NVC_LEAF_DESC=1 vs NVC_LEAF_DESC=0
+# Identical FST dump (via fstdump, avoiding 1s FST header timestamp races):
+# NVC_LEAF_DESC=1 vs NVC_LEAF_DESC=0
 NVC_LEAF_DESC=1 nvc --work=wfon -a $TESTDIR/regress/svsim_leafdesc1.sv \
     -e --sv-engine=fast svsim_leafdesc1 -r --wave=on.fst > /dev/null 2>&1
 NVC_LEAF_DESC=0 nvc --work=wfoff -a $TESTDIR/regress/svsim_leafdesc1.sv \
     -e --sv-engine=fast svsim_leafdesc1 -r --wave=off.fst > /dev/null 2>&1
-cmp on.fst off.fst
+fstdump on.fst > on.dump
+fstdump off.fst > off.dump
+diff -u on.dump off.dump
