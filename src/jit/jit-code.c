@@ -426,7 +426,10 @@ void code_cache_free(code_cache_t *code)
 #endif
 
 #ifdef DEBUG
-      if (code->used > 0)
+      // Whether the asynchronous compiler ran, and so how much code was
+      // generated, depends on timing: not part of normal output
+      if (code->used > 0 && (opt_get_verbose(OPT_JIT_VERBOSE, NULL)
+                             || opt_get_int(OPT_RT_STATS)))
          debugf("JIT code footprint: %zu bytes", code->used);
 #endif
 
