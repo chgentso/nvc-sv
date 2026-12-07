@@ -93,18 +93,21 @@ static void p_block_of_text(void);
 static void p_expression(text_buf_t *tb);
 static void p_text_macro_usage(void);
 
+static void free_macro(macro_t *m)
+{
+   tb_free(m->text);
+   for (int i = 0; i < m->args.count; i++)
+      free(m->args.items[i].def);
+   ACLEAR(m->args);
+   free(m);
+}
+
 static void free_macros(void)
 {
    const void *key;
    void *value;
-   for (hash_iter_t it = HASH_BEGIN; hash_iter(macros, &it, &key, &value); ) {
-      macro_t *m = value;
-      tb_free(m->text);
-      for (int i = 0; i < m->args.count; i++)
-         free(m->args.items[i].def);
-      ACLEAR(m->args);
-      free(m);
-   }
+   for (hash_iter_t it = HASH_BEGIN; hash_iter(macros, &it, &key, &value); )
+      free_macro(value);
 
    hash_free(macros);
    macros = NULL;
@@ -664,6 +667,10 @@ static macro_t *p_text_macro_name(void)
       p_list_of_formal_arguments(m);
       consume(tRPAREN);
    }
+
+   macro_t *old = hash_get(macros, m->name);
+   if (old != NULL)
+      free_macro(old);   // Redefined
 
    hash_put(macros, m->name, m);
    return m;
@@ -1376,7 +1383,11 @@ static void p_undef_compiler_directive(void)
 
    ident_t id = p_macro_identifier();
 
-   hash_delete(macros, id);
+   macro_t *old = hash_get(macros, id);
+   if (old != NULL) {
+      hash_delete(macros, id);
+      free_macro(old);
+   }
 }
 
 static void p_block_of_text(void)
