@@ -527,6 +527,25 @@ START_TEST(test_negative_lookup_cache)
    ck_assert_ptr_eq(lib_get(work, name), NULL);
    ck_assert_uint_eq(lib_get_mtime(work, name), 0);
 
+   // Switching work to another library must not share negative entries
+   char *spec2 LOCAL = xasprintf("test_lib2:%s" DIR_SEP "test_lib2", tmp);
+   lib_t work2 = lib_new(spec2);
+   fail_if(work2 == NULL);
+   lib_set_work(work2);
+
+   ident_t name2 = ident_new("TEST_LIB2.LATE_UNIT");
+   ck_assert_ptr_eq(lib_get(work2, name2), NULL);
+
+   make_new_arena();
+   tree_t ent2 = tree_new(T_ENTITY);
+   tree_set_ident(ent2, name2);
+   lib_put(work2, ent2);
+   ck_assert_ptr_eq(lib_get(work2, name2), ent2);
+
+   // Original library still has its negative entry until populated
+   lib_set_work(work);
+   ck_assert_ptr_eq(lib_get(work, name), NULL);
+
    // Putting a unit under that name must replace the negative entry
    make_new_arena();
    tree_t ent = tree_new(T_ENTITY);
@@ -535,6 +554,38 @@ START_TEST(test_negative_lookup_cache)
 
    ck_assert_ptr_eq(lib_get(work, name), ent);
    ck_assert_uint_ne(lib_get_mtime(work, name), 0);
+
+   // A library found later on a newly added -L search path must be discoverable
+   char *sp_dir LOCAL = xasprintf("%s" DIR_SEP "test_lib_sp", tmp);
+   make_dir("%s", sp_dir);
+   char *sp_spec LOCAL = xasprintf("late_lib:%s" DIR_SEP "late_lib", sp_dir);
+   lib_t late = lib_new(sp_spec);
+   fail_if(late == NULL);
+
+   ident_t lname = ident_new("LATE_LIB.LATE_ENT");
+   make_new_arena();
+   tree_t lent = tree_new(T_ENTITY);
+   tree_set_ident(lent, lname);
+   lib_put(late, lent);
+   lib_save(late);
+   lib_free(late);
+
+   // Not on search path yet -> lib_find misses
+   ck_assert_ptr_eq(lib_find(ident_new("LATE_LIB")), NULL);
+
+   // Adding search path makes it discoverable and unit readable
+   lib_add_search_path(sp_dir);
+   lib_t found = lib_find(ident_new("LATE_LIB"));
+   fail_if(found == NULL);
+   fail_if(lib_get(found, lname) == NULL);
+
+   lib_destroy(found);
+   lib_free(found);
+   remove(sp_dir);
+
+   lib_set_work(NULL);
+   lib_destroy(work2);
+   lib_free(work2);
 }
 END_TEST
 

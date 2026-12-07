@@ -3900,3 +3900,4 @@ vlog_pathloc1   shell
 eval_recurse2 shell
 svsim_udp_xinit1 shell
 svsim_auto_medcell1 shell
+vlog_lib_negcache1 shell
