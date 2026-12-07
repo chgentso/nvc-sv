@@ -3399,6 +3399,12 @@ static void bad_timescale_scope(const char *name)
    emit_vhdl_diag(d, SEVERITY_ERROR);
 }
 
+static PLI_INT32 sdf_annotate_tf(PLI_BYTE8 *userdata)
+{
+   // The annotation was made when the design was elaborated
+   return 0;
+}
+
 static PLI_INT32 printtimescale_tf(PLI_BYTE8 *userdata)
 {
    vpiHandle call = vpi_handle(vpiSysTfCall, NULL);
@@ -3820,6 +3826,11 @@ static s_vpi_systf_data builtins[] = {
       .type   = vpiSysTask,
       .tfname = "$printtimescale",
       .calltf = printtimescale_tf
+   },
+   {
+      .type   = vpiSysTask,
+      .tfname = "$sdf_annotate",
+      .calltf = sdf_annotate_tf
    },
    {
       .type        = vpiSysFunc,
