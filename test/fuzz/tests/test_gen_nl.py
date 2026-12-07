@@ -54,6 +54,27 @@ class TestGenNl(unittest.TestCase):
         plain = casefile.render(gen.generate(3, tier="S1N"))
         self.assertNotIn("fz_lut2p", plain["dut.sv"])
 
+        # Both S1P and S1Q exercise UDP latch outputs feeding module-path cells
+        for tier in ("S1P", "S1Q"):
+            hits = 0
+            for seed in range(60):
+                case = gen.generate(seed, tier=tier)
+                top = case.design.modules[-1]
+                latches = {pm.actual for it in top.items
+                           if isinstance(it, svir.SInst)
+                           and it.module == "fz_ulatch"
+                           for pm in it.ports if pm.formal == "q"}
+                for it in top.items:
+                    if isinstance(it, svir.SInst) and it.module in (
+                            "fz_lut2p", "fz_lut4p", "fz_lutdp"):
+                        if any(pm.formal != "o" and pm.actual in latches
+                               for pm in it.ports):
+                            hits += 1
+                            break
+            self.assertGreater(hits, 10,
+                               "%s should feed UDP latch outputs to path cells"
+                               % tier)
+
     def test_netlist_constructs(self):
         text = casefile.render(gen.generate(3, tier="S1N"))
         dut, tb = text["dut.sv"], text["tb.sv"]

@@ -460,19 +460,15 @@ class NlGen:
         self.q = []
         self.c = []
         self.act_clk = set()
-        # nets a UDP latch (or logic fed by one) drives: they change a delta
-        # after the latch's data or enable.  A module path cell reading
-        # one of them and a net that changes in the same step would pick
-        # its state-dependent delay from the order inside the step, which
-        # IEEE 1800 4.7 leaves undefined, so S1P/S1Q cells do not read them
-        self.late = set()
+        self.n_ulatch = 0
         self.udp_ff_q = []
         self.udp_q = []
         self.udp_init = []
         self.delayed_q = []
         self.rank = {}
 
-    def net(self, prefix, kind, depth=0, w=1, reads=(), act_clk=False):
+    def net(self, prefix, kind, depth=0, w=1, reads=(), act_clk=False,
+            pooled=True):
         """A new net: kind "q" (a register-like net, rank 0) or "c"
         (combinational, of a rank above the nets it is computed from)"""
         self.n += 1
@@ -482,12 +478,10 @@ class NlGen:
         self.rank[name] = rank
         if act_clk or any(x in self.act_clk for x in reads):
             self.act_clk.add(name)
-        if any(x in self.late for x in reads):
-            self.late.add(name)
         self.signals.append(_sig(name, SvT(w, scalar=(w == 1)),
                                  kind="reg" if kind == "q" else "comb",
                                  rank=rank))
-        if w == 1:
+        if w == 1 and pooled:
             if kind == "q":
                 self.q.append((name, depth))
             else:
@@ -528,9 +522,7 @@ class NlGen:
                 return self.net("l", "q", max(dp for _, dp in ins) + 1)
         else:
             def pick(k):
-                pool = [n for n, _ in self.q if n not in self.late] + \
-                       [n for n in self.c if n not in self.late]
-                return [(r.choice(pool), 0) for _ in range(k)]
+                return [(self.any_net(), 0) for _ in range(k)]
 
             def out(ins):
                 return self.net("l", "c", reads=[n for n, _ in ins])
@@ -634,15 +626,37 @@ class NlGen:
         sequential UDP flop output (changes only at posedge clk or rst),
         and en is constant 1'b1 or a delayed flop output (changes only at
         t + dq, never at posedge clk or rst), so en and d never change in
-        the same time step and no combinational glitch can be latched."""
+        the same time step and no combinational glitch can be latched.
+
+        In tiers with module paths (S1P/S1Q), every other cell delay is a
+        multiple of 50 ps; buffering d and en through distinct non-50-ps
+        delays keeps each latch output changing in its own time step,
+        avoiding same-step ties (IEEE 1800 4.7) when path cells read it."""
         r = self.rng
         if not self.udp_ff_q:
             return None
         d = r.choice(self.udp_ff_q)
         en = self.o1 if (not self.delayed_q or r.chance(30)) else \
             r.choice(self.delayed_q)
-        q = self.net("ul", "c", reads=[en, d])
-        self.late.add(q)
+        if self.paths:
+            idx = self.n_ulatch
+            self.n_ulatch += 1
+            d_delay = 100 + (13, 19, 23, 29)[idx % 4]
+            en_delay = 300 + (31, 37, 41, 43)[idx % 4]
+            ud = self.net("ub", "q", depth=2, pooled=False)
+            self.inst("fz_bufd", [("o", ud), ("i", d)], [("d", d_delay)])
+            d = ud
+            if en != self.o1:
+                ue = self.net("ub", "q", depth=2, pooled=False)
+                self.inst("fz_bufd", [("o", ue), ("i", en)], [("d", en_delay)])
+                en = ue
+            # Glitch-free and changes at most once per time step; depth=1
+            # lets S1Q path cells read it directly while keeping ub out of
+            # S1Q's cand pool (depth < 2).
+            q = self.net("ul", "q" if self.paths == "once" else "c",
+                         depth=1, reads=[en, d])
+        else:
+            q = self.net("ul", "c", reads=[en, d])
         self.udp_q.append(q)
         self.inst("fz_ulatch", [("q", q), ("en", en), ("d", d)])
         return q
