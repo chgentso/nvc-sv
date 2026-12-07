@@ -38,6 +38,7 @@
 #include "svsim/svsim-lower.h"
 #include "svsim/svsim-plan.h"
 #include "rt/pathstage.h"
+#include "sdf/sdf-annot.h"
 #include "svsim/svsim.h"
 #include "thread.h"
 #include "type.h"
@@ -53581,6 +53582,293 @@ static void vlog_lower_path_cond_deferred(mir_unit_t *mu, object_t *obj)
    vlog_lower_cleanup(&g);
 }
 
+typedef struct {
+   path_sdf_rec_t hdr;
+   int64_t        vals[SDF_NVALS];
+} ps_sdf_rec_t;
+
+static int32_t ps_offset_to_vbit(vlog_node_t decl, int64_t off)
+{
+   vlog_node_t dt = vlog_type(decl);
+   if (dt != NULL && vlog_kind(dt) == V_DATA_TYPE && vlog_ranges(dt) == 1) {
+      int64_t left, right;
+      if (vlog_bounds(vlog_range(dt, 0), &left, &right)) {
+         if (left >= right)
+            return (int32_t)(left - off);
+         else
+            return (int32_t)(left + off);
+      }
+   }
+   return (int32_t)off;
+}
+
+static bool ps_decode_sdf_recs(vlog_node_t map, ps_sdf_rec_t **out_recs,
+                               uint32_t *out_nrecs, bool *has_bit_sel)
+{
+   *out_recs = NULL;
+   *out_nrecs = 0;
+   *has_bit_sel = false;
+
+   const int np = vlog_params(map);
+   vlog_node_t blob = NULL;
+   for (int i = 0; i < np; i++) {
+      vlog_node_t p = vlog_param(map, i);
+      if (vlog_kind(p) == V_STRING) {
+         blob = p;
+         break;
+      }
+   }
+   if (blob == NULL)
+      return false;
+
+   number_t num = vlog_number(blob);
+   const size_t len = number_width(num) / 8;
+   if (len < 8)
+      return false;
+
+   uint8_t *buf LOCAL = xmalloc(len);
+   for (size_t i = 0; i < len; i++)
+      buf[i] = number_byte(num, (unsigned)(len - 1 - i));
+
+   uint32_t magic = 0, nrecs = 0;
+   memcpy(&magic, buf, 4);
+   memcpy(&nrecs, buf + 4, 4);
+   if (magic != PATH_SDF_MAGIC || nrecs == 0)
+      return false;
+
+   ps_sdf_rec_t *recs = xcalloc_array(nrecs, sizeof(ps_sdf_rec_t));
+   size_t pos = 8;
+   for (uint32_t i = 0; i < nrecs; i++) {
+      assert(pos + sizeof(path_sdf_rec_t) <= len);
+      memcpy(&recs[i].hdr, buf + pos, sizeof(path_sdf_rec_t));
+      pos += sizeof(path_sdf_rec_t);
+
+      const uint16_t mask = recs[i].hdr.present;
+      const bool uniform = !!(recs[i].hdr.flags & PATH_SDF_F_UNIFORM);
+      if (uniform) {
+         int64_t v = 0;
+         assert(pos + sizeof(int64_t) <= len);
+         memcpy(&v, buf + pos, sizeof(int64_t));
+         pos += sizeof(int64_t);
+         for (unsigned t = 0; t < SDF_NVALS; t++) {
+            if (mask & (1u << t))
+               recs[i].vals[t] = v;
+         }
+      }
+      else {
+         for (unsigned t = 0; t < SDF_NVALS; t++) {
+            if (!(mask & (1u << t)))
+               continue;
+            assert(pos + sizeof(int64_t) <= len);
+            memcpy(&recs[i].vals[t], buf + pos, sizeof(int64_t));
+            pos += sizeof(int64_t);
+         }
+      }
+
+      if (recs[i].hdr.kind == SDF_R_IOPATH
+          && (recs[i].hdr.dst_bit >= 0 || recs[i].hdr.src_bit >= 0))
+         *has_bit_sel = true;
+   }
+
+   *out_recs = recs;
+   *out_nrecs = nrecs;
+   return true;
+}
+
+static void ps_apply_sdf_recs(const ps_sdf_rec_t *recs, uint32_t nrecs,
+                              uint32_t pi, int32_t dst_vbit,
+                              int32_t src_vbit_lo, int32_t src_vbit_hi,
+                              vlog_node_t map, int64_t d[RT_PD_COUNT],
+                              int64_t *reject, int64_t *error)
+{
+   int64_t pct_r = -1, pct_e = -1;
+
+   for (uint32_t i = 0; i < nrecs; i++) {
+      const ps_sdf_rec_t *rec = &(recs[i]);
+      const uint8_t kind = rec->hdr.kind;
+      const uint8_t flags = rec->hdr.flags;
+      const uint16_t present = rec->hdr.present;
+
+      if (kind == SDF_R_IOPATH) {
+         if (rec->hdr.target != (int32_t)pi)
+            continue;
+         if (rec->hdr.dst_bit >= 0 && dst_vbit >= 0
+             && rec->hdr.dst_bit != dst_vbit)
+            continue;
+         if (rec->hdr.src_bit >= 0 && src_vbit_lo >= 0
+             && (rec->hdr.src_bit < src_vbit_lo
+                 || rec->hdr.src_bit > src_vbit_hi))
+            continue;
+
+         for (int t = 0; t < RT_PD_COUNT; t++) {
+            if (!(present & (1u << t)))
+               continue;
+            if (flags & SDF_RF_INCREMENT) {
+               d[t] += rec->vals[t];
+               if (d[t] < 0)
+                  d[t] = 0;
+            }
+            else
+               d[t] = rec->vals[t] < 0 ? 0 : rec->vals[t];
+         }
+
+         if (pct_r >= 0) {
+            int64_t base = d[0];
+            for (int t = 1; t < RT_PD_COUNT; t++)
+               if (d[t] < base) base = d[t];
+            *reject = (base * pct_r) / 100;
+            *error  = (base * pct_e) / 100;
+         }
+      }
+      else if (kind == SDF_R_DEVICE) {
+         for (int t = 0; t < RT_PD_COUNT; t++) {
+            if (!(present & (1u << t)))
+               continue;
+            if (flags & SDF_RF_INCREMENT) {
+               d[t] += rec->vals[t];
+               if (d[t] < 0)
+                  d[t] = 0;
+            }
+            else
+               d[t] = rec->vals[t] < 0 ? 0 : rec->vals[t];
+         }
+
+         if (pct_r >= 0) {
+            int64_t base = d[0];
+            for (int t = 1; t < RT_PD_COUNT; t++)
+               if (d[t] < base) base = d[t];
+            *reject = (base * pct_r) / 100;
+            *error  = (base * pct_e) / 100;
+         }
+      }
+      else if (kind == SDF_R_PULSE) {
+         if (rec->hdr.target != (int32_t)pi)
+            continue;
+
+         const bool has_r = !!(present & 1u);
+         const bool has_e = !!(present & 2u);
+         int64_t rv = has_r ? rec->vals[0] : -1;
+         int64_t ev = has_e ? rec->vals[1] : rv;
+         if (rv < 0 && ev >= 0)
+            rv = ev;
+         if (rv < 0)
+            continue;
+
+         int64_t r_fs, e_fs;
+         if (flags & SDF_RF_PERCENT) {
+            int64_t base = d[0];
+            for (int t = 1; t < RT_PD_COUNT; t++)
+               if (d[t] < base) base = d[t];
+            r_fs = (base * rv) / 100;
+            e_fs = (base * ev) / 100;
+            pct_r = rv;
+            pct_e = ev;
+         }
+         else {
+            r_fs = rv;
+            e_fs = ev;
+            pct_r = pct_e = -1;
+         }
+
+         if (flags & SDF_RF_INCREMENT) {
+            *reject = (*reject >= 0 ? *reject : 0) + r_fs;
+            *error  = (*error >= 0 ? *error : 0) + e_fs;
+            if (*reject < 0) *reject = 0;
+            if (*error < 0)  *error = 0;
+         }
+         else {
+            *reject = r_fs < 0 ? 0 : r_fs;
+            *error  = e_fs < 0 ? 0 : e_fs;
+         }
+      }
+   }
+
+   if (*reject != *error)
+      fatal_at(vlog_loc(map), "sorry, an error limit different from the "
+               "reject limit in SDF PATHPULSE is not supported (use "
+               "--no-specify)");
+}
+
+typedef A(int64_t) ps_vpool_t;
+
+static void ps_emit_val_entry(const int64_t d[RT_PD_COUNT], int64_t reject,
+                              int64_t error, rt_path_val_entry_t *ve,
+                              ps_vpool_t *vpool, uint32_t *vals_flags,
+                              uint32_t ei, const rt_path_val_entry_t *ve0,
+                              int64_t first_d0)
+{
+   bool all_eq = true, any_zero = false, all_zero = true;
+   for (int t = 0; t < RT_PD_COUNT; t++) {
+      if (d[t] != d[0]) all_eq = false;
+      if (d[t] == 0)    any_zero = true;
+      if (d[t] != 0)    all_zero = false;
+   }
+
+   ve->val_off = vpool->count;
+   if (all_eq) {
+      ve->vclass = RT_PD_CLASS_1;
+      APUSH(*vpool, d[0]);
+   }
+   else if (d[RT_PD_0Z] == d[RT_PD_01] && d[RT_PD_Z1] == d[RT_PD_01]
+            && d[RT_PD_0X] == d[RT_PD_01] && d[RT_PD_X1] == d[RT_PD_01]
+            && d[RT_PD_1Z] == d[RT_PD_10] && d[RT_PD_Z0] == d[RT_PD_10]
+            && d[RT_PD_1X] == d[RT_PD_10] && d[RT_PD_X0] == d[RT_PD_10]
+            && d[RT_PD_XZ] == MAX(d[RT_PD_01], d[RT_PD_10])
+            && d[RT_PD_ZX] == MIN(d[RT_PD_01], d[RT_PD_10])) {
+      ve->vclass = RT_PD_CLASS_2;
+      APUSH(*vpool, d[RT_PD_01]);
+      APUSH(*vpool, d[RT_PD_10]);
+      *vals_flags &= ~(RT_PD_VALS_UNIFORM_TRANS | RT_PD_VALS_ALL_SAME_DLY);
+   }
+   else if (d[RT_PD_Z1] == d[RT_PD_01] && d[RT_PD_X1] == d[RT_PD_01]
+            && d[RT_PD_Z0] == d[RT_PD_10] && d[RT_PD_X0] == d[RT_PD_10]
+            && d[RT_PD_1Z] == d[RT_PD_0Z] && d[RT_PD_XZ] == d[RT_PD_0Z]
+            && d[RT_PD_0X] == MIN(d[RT_PD_0Z], d[RT_PD_01])
+            && d[RT_PD_1X] == MIN(d[RT_PD_0Z], d[RT_PD_10])
+            && d[RT_PD_ZX] == MIN(d[RT_PD_01], d[RT_PD_10])) {
+      ve->vclass = RT_PD_CLASS_3;
+      APUSH(*vpool, d[RT_PD_01]);
+      APUSH(*vpool, d[RT_PD_10]);
+      APUSH(*vpool, d[RT_PD_0Z]);
+      *vals_flags &= ~(RT_PD_VALS_UNIFORM_TRANS | RT_PD_VALS_ALL_SAME_DLY);
+   }
+   else if (d[RT_PD_0X] == MIN(d[RT_PD_0Z], d[RT_PD_01])
+            && d[RT_PD_X1] == MAX(d[RT_PD_Z1], d[RT_PD_01])
+            && d[RT_PD_1X] == MIN(d[RT_PD_1Z], d[RT_PD_10])
+            && d[RT_PD_X0] == MAX(d[RT_PD_Z0], d[RT_PD_10])
+            && d[RT_PD_XZ] == MAX(d[RT_PD_1Z], d[RT_PD_0Z])
+            && d[RT_PD_ZX] == MIN(d[RT_PD_Z1], d[RT_PD_Z0])) {
+      ve->vclass = RT_PD_CLASS_6;
+      for (int t = 0; t < 6; t++)
+         APUSH(*vpool, d[t]);
+      *vals_flags &= ~(RT_PD_VALS_UNIFORM_TRANS | RT_PD_VALS_ALL_SAME_DLY);
+   }
+   else {
+      ve->vclass = RT_PD_CLASS_12;
+      for (int t = 0; t < RT_PD_COUNT; t++)
+         APUSH(*vpool, d[t]);
+      *vals_flags &= ~(RT_PD_VALS_UNIFORM_TRANS | RT_PD_VALS_ALL_SAME_DLY);
+   }
+
+   ve->has_zero   = any_zero ? 1 : 0;
+   ve->reject     = reject;
+   ve->error      = error;
+   ve->has_reject = reject >= 0 ? 1 : 0;
+   ve->has_error  = error >= 0 ? 1 : 0;
+
+   if (any_zero)
+      *vals_flags |= RT_PD_VALS_HAS_ZERO_DLY;
+   if (!all_zero)
+      *vals_flags &= ~RT_PD_VALS_ALL_ZERO;
+
+   if (ei > 0) {
+      if (ve->reject != ve0->reject || ve->error != ve0->error)
+         *vals_flags &= ~(RT_PD_VALS_UNIFORM_REJECT | RT_PD_VALS_ALL_SAME_DLY);
+      if (d[0] != first_d0)
+         *vals_flags &= ~RT_PD_VALS_ALL_SAME_DLY;
+   }
+}
+
 static bool vlog_lower_path_stage(vlog_gen_t *g, const path_port_t *pp,
                                   ident_t qual, ident_t parent,
                                   mir_value_t context, mir_value_t inst)
@@ -53655,61 +53943,51 @@ static bool vlog_lower_path_stage(vlog_gen_t *g, const path_port_t *pp,
    }
    assert(path_nodes.count > 0);
 
+   ps_sdf_rec_t *sdf_recs = NULL;
+   uint32_t nsdf_recs = 0;
+   bool sdf_has_bit_sel = false;
+   ps_decode_sdf_recs(map, &sdf_recs, &nsdf_recs, &sdf_has_bit_sel);
+   const bool per_inst = sdf_has_bit_sel && width > 1;
+
    rt_path_shape_path_t *spaths =
       xcalloc_array(path_nodes.count, sizeof(rt_path_shape_path_t));
-   rt_path_val_entry_t *ventries =
-      xcalloc_array(path_nodes.count, sizeof(rt_path_val_entry_t));
-   A(int64_t) vpool = AINIT;
+   int64_t (*base_d)[RT_PD_COUNT] =
+      xcalloc_array(path_nodes.count, sizeof(*base_d));
+   int64_t *base_reject = xmalloc_array(path_nodes.count, sizeof(int64_t));
+   int64_t *base_error  = xmalloc_array(path_nodes.count, sizeof(int64_t));
+   ps_vpool_t vpool = AINIT;
    ps_src_list_t srcs = AINIT;
    A(rt_path_stamp_desc_t) stamps = AINIT;
    A(uint16_t) peers = AINIT;
 
    bool ok = true;
    uint32_t shape_flags = RT_PD_SHAPE_ALL_FULL;
+   if (per_inst)
+      shape_flags &= ~RT_PD_SHAPE_ALL_FULL;
    if (!mir_is_null(inst))
       shape_flags |= RT_PD_SHAPE_LATE_INIT;
    uint32_t vals_flags = RT_PD_VALS_UNIFORM_TRANS | RT_PD_VALS_ALL_SAME_DLY
       | RT_PD_VALS_UNIFORM_REJECT | RT_PD_VALS_ALL_ZERO;
+   if (per_inst)
+      vals_flags |= RT_PD_VALS_PER_INST;
    uint32_t n_thunk_conds = 0;
 
-   // 1. Delays (class-tagged into vpool, R2), pulse limits, and conditions
+   // 1. Base specify delays (expanded to 12 transitions), pulse limits, and conditions
    for (unsigned pi = 0; pi < path_nodes.count && ok; pi++) {
       vlog_node_t p = path_nodes.items[pi];
       rt_path_shape_path_t *sp = &(spaths[pi]);
-      rt_path_val_entry_t *ve = &(ventries[pi]);
       sp->vpath_idx = pi;
 
       const int n = vlog_stmts(p);
-      int64_t v[RT_PD_COUNT];
+      int64_t raw[RT_PD_COUNT];
       for (int i = 0; i < n && ok; i++)
-         ok = ps_eval_const_time(g, p, vlog_stmt(p, i), sel, &v[i]);
+         ok = ps_eval_const_time(g, p, vlog_stmt(p, i), sel, &raw[i]);
       if (!ok)
          break;
 
-      bool all_eq = true, any_zero = false, all_zero = true;
-      for (int i = 0; i < n; i++) {
-         if (v[i] != v[0]) all_eq = false;
-         if (v[i] == 0) any_zero = true;
-         if (v[i] != 0) all_zero = false;
-      }
-
-      ve->val_off = vpool.count;
-      if (all_eq) {
-         ve->vclass = RT_PD_CLASS_1;
-         APUSH(vpool, v[0]);
-      }
-      else {
-         ve->vclass = (uint8_t)n;
-         for (int i = 0; i < n; i++)
-            APUSH(vpool, v[i]);
-         vals_flags &= ~(RT_PD_VALS_UNIFORM_TRANS | RT_PD_VALS_ALL_SAME_DLY);
-      }
-
-      ve->has_zero = any_zero ? 1 : 0;
-      if (any_zero)
-         vals_flags |= RT_PD_VALS_HAS_ZERO_DLY;
-      if (!all_zero)
-         vals_flags &= ~RT_PD_VALS_ALL_ZERO;
+      uint16_t dummy_pres = 0;
+      sdf_expand_delvals(raw, (unsigned)n, (1u << n) - 1u,
+                         base_d[pi], &dummy_pres);
 
       // Pulse limits (specific terminals first, then global PATHPULSE$)
       vlog_node_t limit = NULL;
@@ -53736,8 +54014,8 @@ static bool vlog_lower_path_stage(vlog_gen_t *g, const path_port_t *pp,
          }
       }
 
-      ve->reject = -1;
-      ve->error  = -1;
+      base_reject[pi] = -1;
+      base_error[pi]  = -1;
       if (limit != NULL) {
          vlog_node_t r = vlog_stmt(limit, 0);
          if (vlog_stmts(limit) > 1
@@ -53746,20 +54024,11 @@ static bool vlog_lower_path_stage(vlog_gen_t *g, const path_port_t *pp,
             fatal_at(vlog_loc(limit), "sorry, an error limit different "
                      "from the reject limit in a pulse control specparam "
                      "is not supported (use --no-specify)");
-         if (!ps_eval_const_time(g, limit, r, sel, &ve->reject)) {
+         if (!ps_eval_const_time(g, limit, r, sel, &base_reject[pi])) {
             ok = false;
             break;
          }
-         ve->error = ve->reject;
-         ve->has_reject = 1;
-         ve->has_error = 1;
-      }
-
-      if (pi > 0) {
-         if (ve->reject != ventries[0].reject)
-            vals_flags &= ~(RT_PD_VALS_UNIFORM_REJECT | RT_PD_VALS_ALL_SAME_DLY);
-         if (vpool.items[ve->val_off] != vpool.items[ventries[0].val_off])
-            vals_flags &= ~RT_PD_VALS_ALL_SAME_DLY;
+         base_error[pi] = base_reject[pi];
       }
 
       // Condition
@@ -53824,7 +54093,15 @@ static bool vlog_lower_path_stage(vlog_gen_t *g, const path_port_t *pp,
    }
 
    // 3. Per-bit path instances + source deduplication + stamps (with dst_bit/src_bit, R4)
-   typedef struct { A(rt_path_inst_t) insts; } ps_bit_t;
+   typedef struct {
+      int32_t dst_vbit;
+      int32_t src_vbit_lo;
+      int32_t src_vbit_hi;
+   } ps_inst_vbits_t;
+   typedef struct {
+      A(rt_path_inst_t)  insts;
+      A(ps_inst_vbits_t) vbits;
+   } ps_bit_t;
    ps_bit_t *bits = ok ? xcalloc_array(width, sizeof(ps_bit_t)) : NULL;
 
    for (unsigned pi = 0; pi < path_nodes.count && ok; pi++) {
@@ -53932,6 +54209,26 @@ static bool vlog_lower_path_stage(vlog_gen_t *g, const path_port_t *pp,
                }
 
                APUSH(bits[ob].insts, inst_e);
+
+               if (per_inst) {
+                  const int32_t dv = ps_offset_to_vbit(vlog_ref(port), ob);
+                  int32_t sv0, sv1;
+                  if (full) {
+                     sv0 = ps_offset_to_vbit(in_decl[k], in_off[k]);
+                     sv1 = ps_offset_to_vbit(in_decl[k],
+                                             in_off[k] + in_cnt[k] - 1);
+                     if (sv0 > sv1) { int32_t tmp = sv0; sv0 = sv1; sv1 = tmp; }
+                  }
+                  else {
+                     sv0 = sv1 = ps_offset_to_vbit(in_decl[k], in_off[k] + b);
+                  }
+                  ps_inst_vbits_t vb = {
+                     .dst_vbit    = dv,
+                     .src_vbit_lo = sv0,
+                     .src_vbit_hi = sv1,
+                  };
+                  APUSH(bits[ob].vbits, vb);
+               }
             }
          }
       }
@@ -53945,11 +54242,17 @@ static bool vlog_lower_path_stage(vlog_gen_t *g, const path_port_t *pp,
 
    if (!ok || srcs.count > UINT16_MAX || path_nodes.count > UINT16_MAX) {
       if (bits != NULL) {
-         for (unsigned i = 0; i < width; i++) ACLEAR(bits[i].insts);
+         for (unsigned i = 0; i < width; i++) {
+            ACLEAR(bits[i].insts);
+            ACLEAR(bits[i].vbits);
+         }
          free(bits);
       }
+      free(sdf_recs);
       free(spaths);
-      free(ventries);
+      free(base_d);
+      free(base_reject);
+      free(base_error);
       ACLEAR(vpool);
       ACLEAR(path_nodes);
       ACLEAR(srcs);
@@ -53994,6 +54297,48 @@ static bool vlog_lower_path_stage(vlog_gen_t *g, const path_port_t *pp,
    uint32_t total_insts = 0;
    for (uint32_t b = 0; b < nbits_desc; b++)
       total_insts += bits[b].insts.count;
+
+   const uint32_t nentries = per_inst ? total_insts : path_nodes.count;
+   rt_path_val_entry_t *ventries =
+      xcalloc_array(MAX(nentries, 1), sizeof(rt_path_val_entry_t));
+
+   int64_t first_d0 = 0;
+   if (per_inst) {
+      uint32_t ei = 0;
+      for (uint32_t b = 0; b < nbits_desc; b++) {
+         for (unsigned k = 0; k < bits[b].insts.count; k++) {
+            const uint32_t pi = bits[b].insts.items[k].path_idx;
+            const ps_inst_vbits_t *vb = &(bits[b].vbits.items[k]);
+            int64_t d[RT_PD_COUNT];
+            memcpy(d, base_d[pi], sizeof(d));
+            int64_t rej = base_reject[pi], err = base_error[pi];
+            if (nsdf_recs > 0)
+               ps_apply_sdf_recs(sdf_recs, nsdf_recs, pi, vb->dst_vbit,
+                                 vb->src_vbit_lo, vb->src_vbit_hi,
+                                 map, d, &rej, &err);
+            if (ei == 0)
+               first_d0 = d[0];
+            ps_emit_val_entry(d, rej, err, &(ventries[ei]), &vpool,
+                              &vals_flags, ei, &(ventries[0]), first_d0);
+            ei++;
+         }
+      }
+      assert(ei == nentries);
+   }
+   else {
+      for (uint32_t pi = 0; pi < path_nodes.count; pi++) {
+         int64_t d[RT_PD_COUNT];
+         memcpy(d, base_d[pi], sizeof(d));
+         int64_t rej = base_reject[pi], err = base_error[pi];
+         if (nsdf_recs > 0)
+            ps_apply_sdf_recs(sdf_recs, nsdf_recs, pi, -1, -1, -1,
+                              map, d, &rej, &err);
+         if (pi == 0)
+            first_d0 = d[0];
+         ps_emit_val_entry(d, rej, err, &(ventries[pi]), &vpool,
+                           &vals_flags, pi, &(ventries[0]), first_d0);
+      }
+   }
 
    const size_t sz_shdr   = sizeof(rt_path_shape_hdr_t);
    const size_t sz_spaths = path_nodes.count * sizeof(rt_path_shape_path_t);
@@ -54046,7 +54391,7 @@ static bool vlog_lower_path_stage(vlog_gen_t *g, const path_port_t *pp,
 
    // Value slice blob (R1/R2/R3/R6)
    const size_t sz_vhdr = sizeof(rt_path_vals_hdr_t);
-   const size_t sz_vent = path_nodes.count * sizeof(rt_path_val_entry_t);
+   const size_t sz_vent = nentries * sizeof(rt_path_val_entry_t);
    const size_t sz_pool = vpool.count * sizeof(int64_t);
    const size_t vals_raw = sz_vhdr + sz_vent + sz_pool;
    const size_t v_nwords = (vals_raw + 7) / 8;
@@ -54055,12 +54400,15 @@ static bool vlog_lower_path_stage(vlog_gen_t *g, const path_port_t *pp,
    uint8_t *vp = (uint8_t *)v_words;
 
    rt_path_vals_hdr_t vhdr = {
-      .nentries  = path_nodes.count,
+      .nentries  = nentries,
       .nvals     = vpool.count,
       .flags     = vals_flags,
-      .uniform_d = (vals_flags & RT_PD_VALS_ALL_SAME_DLY) ? vpool.items[0] : 0,
-      .uniform_r = (vals_flags & RT_PD_VALS_UNIFORM_REJECT) ? ventries[0].reject : -1,
-      .uniform_e = (vals_flags & RT_PD_VALS_UNIFORM_REJECT) ? ventries[0].error : -1,
+      .uniform_d = (vals_flags & RT_PD_VALS_ALL_SAME_DLY) && vpool.count > 0
+         ? vpool.items[0] : 0,
+      .uniform_r = (vals_flags & RT_PD_VALS_UNIFORM_REJECT) && nentries > 0
+         ? ventries[0].reject : -1,
+      .uniform_e = (vals_flags & RT_PD_VALS_UNIFORM_REJECT) && nentries > 0
+         ? ventries[0].error : -1,
    };
    memcpy(vp, &vhdr, sz_vhdr); vp += sz_vhdr;
    if (sz_vent > 0) { memcpy(vp, ventries, sz_vent); vp += sz_vent; }
@@ -54139,9 +54487,16 @@ static bool vlog_lower_path_stage(vlog_gen_t *g, const path_port_t *pp,
                                    f_args, ARRAY_LEN(f_args));
    mir_build_consume(mu, r);
 
-   for (unsigned i = 0; i < width; i++) ACLEAR(bits[i].insts);
+   for (unsigned i = 0; i < width; i++) {
+      ACLEAR(bits[i].insts);
+      ACLEAR(bits[i].vbits);
+   }
    free(bits);
+   free(sdf_recs);
    free(spaths);
+   free(base_d);
+   free(base_reject);
+   free(base_error);
    free(ventries);
    free(lvalues);
    free(s_words);
