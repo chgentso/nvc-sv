@@ -3,7 +3,7 @@ set -xe
 # Module paths that are not applied are reported: a path to an inout port,
 # from a net that is not an input port or with a condition that reads one
 # are ignored with a warning, and an output port with paths connected to a
-# concatenation is not supported.  --no-specify removes the paths.
+# member held in memory is not supported.  --no-specify removes the paths.
 
 unset NVC_SV_ENGINE NVC_ISLAND_FAST NVC_RTL_ISLANDS
 
@@ -48,7 +48,7 @@ module path4;
 endmodule
 EOF2
 
-cat >path4c.v <<'EOF2'
+cat >path4c.sv <<'EOF2'
 `timescale 1ns/1ps
 module m_buf (output y, input a);
   assign y = a;
@@ -59,9 +59,9 @@ endmodule
 
 module path4c;
   reg a = 0;
-  wire w1;
-  m_buf u (.y({w1}), .a(a));
-  initial begin #10 a = 1; #6 $display("%b", w1); $finish; end
+  struct { logic w1; } s;
+  m_buf u (.y(s.w1), .a(a));
+  initial begin #10 a = 1; #6 $display("%b", s.w1); $finish; end
 endmodule
 EOF2
 
@@ -71,10 +71,10 @@ grep -q "module path source 'w' is not an input port" out.txt
 grep -q "the condition of a module path may only use input ports" out.txt
 grep -q '^1 1 1$' out.txt
 
-nvc --work=w2 -a path4c.v -e path4c -r > outc.txt 2>&1 && exit 1
-grep -q "sorry, a module path delay to an output port connected to this expression is not supported" outc.txt
+nvc --work=w2 -a path4c.sv -e path4c -r > outc.txt 2>&1 && exit 1
+grep -q "sorry, a module path delay to an output port connected to a member held in memory is not supported" outc.txt
 
 nvc --work=w3 -a path4.v -e --no-specify path4 -r > outn.txt 2>&1
 ! grep -q "module path" outn.txt
-nvc --work=w4 -a path4c.v -e --no-specify path4c -r > outcn.txt 2>&1
+nvc --work=w4 -a path4c.sv -e --no-specify path4c -r > outcn.txt 2>&1
 grep -q '^1$' outcn.txt

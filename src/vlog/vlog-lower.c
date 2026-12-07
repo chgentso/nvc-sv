@@ -43445,9 +43445,9 @@ static void vlog_lower_port_paths(vlog_gen_t *g, vlog_node_t map)
                "user-defined net type is not supported");
 
    vlog_node_t target = vlog_value(map);
-   if (vlog_kind(target) == V_CONCAT || vlog_uses_memory_member(target))
+   if (vlog_uses_memory_member(target))
       fatal_at(vlog_loc(map), "sorry, a module path delay to an output port "
-               "connected to this expression is not supported (use "
+               "connected to a member held in memory is not supported (use "
                "--no-specify)");
 
    // A reference to the whole port
@@ -43674,10 +43674,32 @@ static void vlog_lower_port_paths(vlog_gen_t *g, vlog_node_t map)
    mir_value_t pval = vlog_lower_rvalue(g, whole);
    pval = vlog_lower_cast(g, t_vec, pval);
 
-   // The actual
-   vlog_select_t lvalue = vlog_lower_select(g, target);
-   if (vlog_is_packed_signal(g->mu, lvalue.obj)
-       || lvalue.size != width)
+   // The actual: a concatenation is delayed bit by bit and each bit goes
+   // to its element
+   const unsigned nlvalues = vlog_count_lvalues(target);
+   vlog_select_t *lvalues = xmalloc_array(nlvalues, sizeof(vlog_select_t));
+   unsigned *lv_base = xmalloc_array(nlvalues, sizeof(unsigned));
+   {
+      unsigned index = 0;
+      vlog_lower_lvalues(g, target, lvalues, NULL, &index);
+      assert(index == nlvalues);
+   }
+
+   unsigned total = 0;
+   for (unsigned i = 0; i < nlvalues; i++) {
+      int64_t src_off;
+      if (vlog_is_packed_signal(g->mu, lvalues[i].obj)
+          || !mir_get_const(g->mu, lvalues[i].src_offset, &src_off)
+          || src_off != 0)
+         fatal_at(vlog_loc(map), "sorry, a module path delay to an output "
+                  "port connected to this expression is not supported (use "
+                  "--no-specify)");
+
+      lv_base[i] = total;
+      total += lvalues[i].size;
+   }
+
+   if (total != width)
       fatal_at(vlog_loc(map), "sorry, a module path delay to an output port "
                "connected to this expression is not supported (use "
                "--no-specify)");
@@ -43699,10 +43721,16 @@ static void vlog_lower_port_paths(vlog_gen_t *g, vlog_node_t map)
    mir_set_cursor(g->mu, first_bb, MIR_APPEND);
    {
       mir_value_t unpacked = mir_build_unpack(g->mu, pval, ST_STRONG, tmp);
-      mir_value_t nets = mir_build_array_ref(g->mu, lvalue.obj,
-                                             lvalue.dst_offset);
-      mir_build_put_driver(g->mu, nets, mir_const(g->mu, t_offset, width),
-                           unpacked);
+      for (unsigned i = 0; i < nlvalues; i++) {
+         mir_value_t nets = mir_build_array_ref(g->mu, lvalues[i].obj,
+                                                lvalues[i].dst_offset);
+         mir_value_t cnt = mir_const(g->mu, t_offset, lvalues[i].size);
+         mir_value_t src = unpacked;
+         if (nlvalues > 1)
+            src = mir_build_array_ref(g->mu, unpacked,
+                                      mir_const(g->mu, t_offset, lv_base[i]));
+         mir_build_put_driver(g->mu, nets, cnt, src);
+      }
       mir_build_store(g->mu, prev_var, pval);
       mir_build_store(g->mu, inited_var, mir_const(g->mu, t_bool, 1));
       mir_build_jump(g->mu, wait_bb);
@@ -43868,10 +43896,14 @@ static void vlog_lower_port_paths(vlog_gen_t *g, vlog_node_t map)
          reject = vlog_path_min(g, best_r, after);
       }
 
+      unsigned el = 0;
+      while (el + 1 < nlvalues && bit >= lv_base[el + 1])
+         el++;
+
       mir_value_t nets = mir_build_array_ref(
-         g->mu, lvalue.obj,
-         mir_build_add(g->mu, t_offset, lvalue.dst_offset,
-                       mir_const(g->mu, t_offset, bit)));
+         g->mu, lvalues[el].obj,
+         mir_build_add(g->mu, t_offset, lvalues[el].dst_offset,
+                       mir_const(g->mu, t_offset, bit - lv_base[el])));
       mir_value_t count = mir_const(g->mu, t_offset, 1);
       mir_value_t src = width == 1
          ? unpacked
@@ -43903,6 +43935,8 @@ static void vlog_lower_port_paths(vlog_gen_t *g, vlog_node_t map)
    for (unsigned i = 0; i < width; i++)
       ACLEAR(bits[i].insts);
    free(bits);
+   free(lvalues);
+   free(lv_base);
    free(changed);
    free(newbit);
    free(oldbit);
