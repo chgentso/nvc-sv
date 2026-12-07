@@ -103,7 +103,7 @@ typedef enum {
                                      + RT_ISLAND_ACT_WBYTES(nsigs))
 // Minimum comb-only external outputs before bitmap-driven A2 flush beats
 // a contiguous sequential scan (shared between lowering and runtime).
-#define RT_ISLAND_EXT_OUT_ACT_MIN   4u
+#define RT_ISLAND_EXT_OUT_ACT_MIN   16u
 
 #define RT_IEDGE_CLK_POSEDGE  (1u << 0)
 #define RT_IEDGE_RST_POSEDGE  (1u << 1)

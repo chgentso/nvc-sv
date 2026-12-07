@@ -20,7 +20,10 @@ entity extout_dut is
         y_a  : out std_logic_vector(7 downto 0);
         y_b  : out std_logic_vector(7 downto 0);
         y_c  : out std_logic_vector(7 downto 0);
-        y_ab : out std_logic_vector(7 downto 0) );
+        y_ab : out std_logic_vector(7 downto 0);
+        y_a1, y_a2, y_a3, y_a4 : out std_logic_vector(7 downto 0);
+        y_b1, y_b2, y_b3, y_b4 : out std_logic_vector(7 downto 0);
+        y_c1, y_c2, y_c3, y_c4 : out std_logic_vector(7 downto 0) );
 end entity;
 
 architecture rtl of extout_dut is
@@ -37,17 +40,29 @@ begin
 
     p_ya : process (ra) is
     begin
-        y_a <= std_logic_vector(unsigned(ra) + 3);
+        y_a  <= std_logic_vector(unsigned(ra) + 3);
+        y_a1 <= ra xor x"11";
+        y_a2 <= ra xor x"22";
+        y_a3 <= ra xor x"33";
+        y_a4 <= ra xor x"44";
     end process;
 
     p_yb : process (rb) is
     begin
-        y_b <= rb xor x"A5";
+        y_b  <= rb xor x"A5";
+        y_b1 <= rb xor x"51";
+        y_b2 <= rb xor x"52";
+        y_b3 <= rb xor x"53";
+        y_b4 <= rb xor x"54";
     end process;
 
     p_yc : process (rc) is
     begin
-        y_c <= not rc;
+        y_c  <= not rc;
+        y_c1 <= rc xor x"61";
+        y_c2 <= rc xor x"62";
+        y_c3 <= rc xor x"63";
+        y_c4 <= rc xor x"64";
     end process;
 
     p_yab : process (ra, rb) is
@@ -67,15 +82,23 @@ architecture tb of extout_act1 is
     signal clk, dummy : std_logic := '0';
     signal a_in, b_in, c_in : std_logic_vector(7 downto 0) := x"00";
     signal y_a, y_b, y_c, y_ab : std_logic_vector(7 downto 0);
+    signal y_a1, y_a2, y_a3, y_a4 : std_logic_vector(7 downto 0);
+    signal y_b1, y_b2, y_b3, y_b4 : std_logic_vector(7 downto 0);
+    signal y_c1, y_c2, y_c3, y_c4 : std_logic_vector(7 downto 0);
 begin
     dut : entity work.extout_dut
         port map (clk => clk, a_in => a_in, b_in => b_in, c_in => c_in,
-                  y_a => y_a, y_b => y_b, y_c => y_c, y_ab => y_ab);
+                  y_a => y_a, y_b => y_b, y_c => y_c, y_ab => y_ab,
+                  y_a1 => y_a1, y_a2 => y_a2, y_a3 => y_a3, y_a4 => y_a4,
+                  y_b1 => y_b1, y_b2 => y_b2, y_b3 => y_b3, y_b4 => y_b4,
+                  y_c1 => y_c1, y_c2 => y_c2, y_c3 => y_c3, y_c4 => y_c4);
 
-    p_mon : process (y_a, y_b, y_c, y_ab) is
+    p_mon : process (y_a, y_b, y_c, y_ab, y_a4, y_b4, y_c4) is
     begin
         report "y=" & to_hstring(y_a) & ":" & to_hstring(y_b) & ":"
-             & to_hstring(y_c) & ":" & to_hstring(y_ab);
+             & to_hstring(y_c) & ":" & to_hstring(y_ab) & ":"
+             & to_hstring(y_a4) & ":" & to_hstring(y_b4) & ":"
+             & to_hstring(y_c4);
     end process;
 
     p_stim : process is

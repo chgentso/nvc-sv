@@ -12745,9 +12745,7 @@ static inline void island_flush_ext_outs(rt_model_t *m, rt_island_t *isl)
 
 static inline void island_flush_ext_outs_vhdl(rt_model_t *m, rt_island_t *isl)
 {
-   if (isl->n_ext_out_descs == 0)
-      return;
-   if (isl->ext_out_mask != NULL
+   if (unlikely(isl->ext_out_mask != NULL)
        && likely(island_flush_ext_outs_act(m, isl, model_can_create_delta(m))))
       return;
    island_flush_ext_outs(m, isl);
