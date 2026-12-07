@@ -408,8 +408,11 @@ static void bind_verilog_constant(tree_t name, vlog_node_t vd,
       if (w > 0 && w <= 64) {
          mir_unit_t *thunk = vlog_lower_thunk(jit_get_mir(j),
                                               vlog_ident(body), val);
-         if (jit_call_thunk2(j, thunk, ctx, shared_param_thunk_cb, &ival)
-             != NULL) {
+         const bool ok =
+            jit_call_thunk2(j, thunk, ctx, shared_param_thunk_cb, &ival)
+            != NULL;
+         mir_unit_free(thunk);
+         if (ok) {
             num = number_from_int(ival);
             has_num = true;
             has_int = true;
