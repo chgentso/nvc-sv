@@ -1991,7 +1991,8 @@ mir_value_t mir_build_wrap(mir_unit_t *mu, mir_value_t data,
    mir_stamp_t stamp = mir_get_stamp(mu, data);
 
    const type_data_t *td = mir_type_data(mu, type);
-   mir_type_t elem = td->class == MIR_TYPE_POINTER ? td->u.pointer : type;
+   const mir_class_t class = td->class;
+   mir_type_t elem = class == MIR_TYPE_POINTER ? td->u.pointer : type;
 
    mir_type_t uarray = mir_uarray_type(mu, ndims, elem);
 
@@ -2006,7 +2007,7 @@ mir_value_t mir_build_wrap(mir_unit_t *mu, mir_value_t data,
       mir_set_arg(mu, n, i*3 + 3, dims[i].dir);
    }
 
-   MIR_ASSERT(td->class == MIR_TYPE_POINTER || td->class == MIR_TYPE_SIGNAL,
+   MIR_ASSERT(class == MIR_TYPE_POINTER || class == MIR_TYPE_SIGNAL,
               "wrapped data is not pointer or signal");
 
    for (int i = 0; i < ndims; i++) {
