@@ -45,6 +45,36 @@ typedef enum {
 
 #define SDF_NVALS 12         // Transitions of 1800-2017 Table 30-2
 
+// Timing checks.  A TCHECK record addresses the n-th V_TCHECK of the
+// module, counting every timing check of its specify blocks in source order
+// whether or not it is inert (a zero limit) or elaborated.  The values are
+// the limits of the check in order, each present or not:
+//
+//    $setup $hold $recovery $removal $skew   1: the limit
+//    $setuphold $recrem                      2: setup, hold; recovery, removal
+//    $width $period                          1: the limit (not the threshold)
+//
+// Parameters of the V_TCHECK node, for the code that applies the records
+// (vlog_lower_tcheck): events first, then limits, then for $setuphold and
+// $recrem the delayed reference and data signals (the terminals of the
+// events when not given), then the notifier assignment if any.
+//
+//    $setup/$hold/$recovery/$removal/$skew   ev, ev, limit
+//    $setuphold/$recrem                      ev(ref), ev(data), setup, hold,
+//                                            delayed ref, delayed data
+//    $width                                  ev, limit, threshold
+//    $period                                 ev, limit
+//
+// The delays of the delayed signals follow from the limits of all the
+// $setuphold and $recrem checks of an instance: when the limits of an
+// instance are annotated, vlog_dly_solve (vlog-util.h) must be called again
+// with the new limits (in femtoseconds), a vlog_dly_check_t per check whose
+// ref and data are the indices of the signals, in the order they are first
+// named, and delayable[i] true when the signal has a delayed copy (a
+// V_ASSIGN with VLOG_F_TCHECK_DELAY or a copy without delay that could take
+// one).  The parse time call does the same with the limits written in the
+// source.
+
 // Order of the 12 values of an IOPATH, RETAIN, NET or DEVICE record
 enum {
    SDF_T_01, SDF_T_10, SDF_T_0Z, SDF_T_Z1, SDF_T_1Z, SDF_T_Z0,

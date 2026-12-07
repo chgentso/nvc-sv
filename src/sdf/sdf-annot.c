@@ -1264,45 +1264,149 @@ static bool event_matches(vlog_node_t ev, const sdf_file_t *f, uint32_t pidx)
                                                f->conds[p->cond]);
 }
 
+// One timing check an SDF record annotates (1800-2017 Table 32-2): the
+// check, which of the SDF values go to which of its limits, and whether
+// the limit may be negative
+typedef struct {
+   vlog_tcheck_kind_t kind;
+   uint8_t            src, nsrc;   // First SDF value and how many
+   uint8_t            dst, ndst;   // First limit of the record, how many
+   bool               negok;
+} tcheck_map_t;
+
+static void emit_tcheck_vals(resolve_t *rc, const sdf_srec_t *sr,
+                             unsigned target, const tcheck_map_t *m)
+{
+   const sdf_file_t *f = rc->file;
+
+   sdf_rec_t r = new_rec(SDF_R_TCHECK);
+   r.target = target;
+   r.nvals  = m->ndst;
+
+   int64_t vals[SDF_NVALS] = { 0 };
+   bool negative = false;
+   for (unsigned i = 0; i < m->nsrc; i++) {
+      if (!(sr->present & (1 << (m->src + i))))
+         continue;
+
+      int64_t v = f->vals[sr->vals + m->src + i];
+      if (v < 0 && !m->negok) {
+         v = 0;
+         negative = true;
+      }
+
+      vals[m->dst + i] = v;
+      r.present |= 1 << (m->dst + i);
+   }
+
+   if (negative)
+      annot_diag(rc->annot, D_NEG, "negative delay in instance %s is set to "
+                 "zero", istr(rc->hier));
+
+   if (sr->flags & S_REC_F_INCREMENT)
+      r.flags |= SDF_RF_INCREMENT;
+
+   annot_add_rec(rc->ai, &r, vals);
+   rc->used++;
+}
+
 static void resolve_tcheck(resolve_t *rc, const sdf_srec_t *sr)
 {
    const sdf_file_t *f = rc->file;
 
-   vlog_tcheck_kind_t want;
+   // Table 32-2.  A limit is a number of the SDF value, setuphold and
+   // recrem take both
+   const tcheck_map_t *map;
+   unsigned nmap;
+
+   static const tcheck_map_t setup_m[] = {
+      { V_TCHECK_SETUP, 0, 1, 0, 1, false },
+      { V_TCHECK_SETUPHOLD, 0, 1, 0, 2, true },
+   };
+   static const tcheck_map_t hold_m[] = {
+      { V_TCHECK_HOLD, 0, 1, 0, 1, false },
+      { V_TCHECK_SETUPHOLD, 0, 1, 1, 2, true },
+   };
+   static const tcheck_map_t setuphold_m[] = {
+      { V_TCHECK_SETUP, 0, 1, 0, 1, false },
+      { V_TCHECK_HOLD, 1, 1, 0, 1, false },
+      { V_TCHECK_SETUPHOLD, 0, 2, 0, 2, true },
+   };
+   static const tcheck_map_t recovery_m[] = {
+      { V_TCHECK_RECOVERY, 0, 1, 0, 1, false },
+      { V_TCHECK_RECREM, 0, 1, 0, 2, true },
+   };
+   static const tcheck_map_t removal_m[] = {
+      { V_TCHECK_REMOVAL, 0, 1, 0, 1, false },
+      { V_TCHECK_RECREM, 0, 1, 1, 2, true },
+   };
+   static const tcheck_map_t recrem_m[] = {
+      { V_TCHECK_RECOVERY, 0, 1, 0, 1, false },
+      { V_TCHECK_REMOVAL, 1, 1, 0, 1, false },
+      { V_TCHECK_RECREM, 0, 2, 0, 2, true },
+   };
+   static const tcheck_map_t skew_m[] = {
+      { V_TCHECK_SKEW, 0, 1, 0, 1, false },
+   };
+   static const tcheck_map_t width_m[] = {
+      { V_TCHECK_WIDTH, 0, 1, 0, 1, false },
+   };
+   static const tcheck_map_t period_m[] = {
+      { V_TCHECK_PERIOD, 0, 1, 0, 1, false },
+   };
+
+#define SET_MAP(m) do { map = m; nmap = ARRAY_LEN(m); } while (0)
+
    switch (sr->tkind) {
-   case S_TCHECK_SETUP:    want = V_TCHECK_SETUP; break;
-   case S_TCHECK_HOLD:     want = V_TCHECK_HOLD; break;
-   case S_TCHECK_RECOVERY: want = V_TCHECK_RECOVERY; break;
-   case S_TCHECK_REMOVAL:  want = V_TCHECK_REMOVAL; break;
+   case S_TCHECK_SETUP:     SET_MAP(setup_m); break;
+   case S_TCHECK_HOLD:      SET_MAP(hold_m); break;
+   case S_TCHECK_SETUPHOLD: SET_MAP(setuphold_m); break;
+   case S_TCHECK_RECOVERY:  SET_MAP(recovery_m); break;
+   case S_TCHECK_REMOVAL:   SET_MAP(removal_m); break;
+   case S_TCHECK_RECREM:    SET_MAP(recrem_m); break;
+   case S_TCHECK_SKEW:      SET_MAP(skew_m); break;
+   case S_TCHECK_WIDTH:     SET_MAP(width_m); break;
+   case S_TCHECK_PERIOD:    SET_MAP(period_m); break;
    default:
       annot_diag(rc->annot, D_UNSUP, "timing check annotation of %s in "
                  "instance %s is not supported: the limits are ignored",
-                 sr->tkind == S_TCHECK_SETUPHOLD ? "SETUPHOLD"
-                 : sr->tkind == S_TCHECK_RECREM ? "RECREM"
-                 : sr->tkind == S_TCHECK_WIDTH ? "WIDTH"
-                 : sr->tkind == S_TCHECK_PERIOD ? "PERIOD"
-                 : sr->tkind == S_TCHECK_SKEW ? "SKEW"
-                 : sr->tkind == S_TCHECK_BIDIRSKEW ? "BIDIRECTSKEW"
+                 sr->tkind == S_TCHECK_BIDIRSKEW ? "BIDIRECTSKEW"
                  : "NOCHANGE", istr(rc->hier));
       return;
    }
 
-   // SDF names the data event first and then the reference event.  $setup
-   // does the same, the others are reference then data.
-   const int data = want == V_TCHECK_SETUP ? 0 : 1;
+#undef SET_MAP
+
    unsigned nmatch = 0;
 
    for (unsigned n = 0; n < rc->mi->ntchecks; n++) {
       vlog_node_t tc = rc->mi->tchecks[n];
-      if (vlog_subkind(tc) != want)
-         continue;
-      else if (!event_matches(vlog_param(tc, data), f, sr->a)
-               || !event_matches(vlog_param(tc, 1 - data), f, sr->b))
+
+      const tcheck_map_t *m = NULL;
+      for (unsigned i = 0; i < nmap; i++) {
+         if (vlog_subkind(tc) == map[i].kind)
+            m = &(map[i]);
+      }
+
+      if (m == NULL)
          continue;
 
-      sdf_rec_t r = new_rec(SDF_R_TCHECK);
-      r.target = n;
-      emit(rc, sr, r, true);
+      const vlog_tcheck_kind_t kind = vlog_subkind(tc);
+      if (kind == V_TCHECK_WIDTH || kind == V_TCHECK_PERIOD) {
+         // The one event, SDF names a single port
+         if (!event_matches(vlog_param(tc, 0), f, sr->a))
+            continue;
+      }
+      else {
+         // SDF names the data event first and then the reference event.
+         // $setup does the same, the others are reference then data.
+         const int data = kind == V_TCHECK_SETUP ? 0 : 1;
+         if (!event_matches(vlog_param(tc, data), f, sr->a)
+             || !event_matches(vlog_param(tc, 1 - data), f, sr->b))
+            continue;
+      }
+
+      emit_tcheck_vals(rc, sr, n, m);
       nmatch++;
    }
 

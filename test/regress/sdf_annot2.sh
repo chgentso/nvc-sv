@@ -132,7 +132,13 @@ P 3 - - A 30000000 30000000 30000000 30000000 30000000 30000000 30000000 3000000
 I W.annot2.u2
 P 0 - - A 1000000 2000000 1000000 1000000 2000000 2000000 1000000 1000000 2000000 2000000 2000000 1000000
 T 0 A 3000000
+T 2 A 3000000 -
 T 1 A 4000000
+T 2 A - 4000000
+T 0 A 6000000
+T 1 A 7000000
+T 2 A 6000000 7000000
+T 3 A 8000000
 N 2 - W.annot2.u1 y - A 2000000 4000000 2000000 2000000 4000000 4000000 2000000 2000000 4000000 4000000 4000000 2000000
 I W.annot2.b
 P 0 2 2 A 5000000 5000000 5000000 5000000 5000000 5000000 5000000 5000000 5000000 5000000 5000000 5000000
@@ -147,11 +153,9 @@ warning: negative delay in instance W.annot2.u1 is set to zero
 warning: cell type sdfreg of the SDF entry for instance W.annot2.u1 does not match module sdflut: the entry is ignored
 warning: INTERCONNECT to u1.y: no input port y in instance W.annot2.u1
 warning: no timing check in instance W.annot2.u2 matches the SDF check on d and clk
-warning: timing check annotation of SETUPHOLD in instance W.annot2.u2 is not supported: the limits are ignored
-warning: timing check annotation of WIDTH in instance W.annot2.u2 is not supported: the limits are ignored
 warning: no module path from i[1] to o[1] in instance W.annot2.b
 warning: instance annot2.nope in the SDF file is not in the design
-SDF: annotated 18 of 27 records, 10 warnings
+SDF: annotated 20 of 27 records, 8 warnings
   instance not found: 1
   cell type mismatch: 1
   no matching path: 2
@@ -159,7 +163,6 @@ SDF: annotated 18 of 27 records, 10 warnings
   no matching port: 1
   condition mismatch: 1
   negative value: 1
-  unsupported construct: 2
 EOF2
 
 nvc --work=w -a annot2.v
@@ -167,7 +170,7 @@ nvc --work=w -e --sdf=annot2.sdf --sdf-log=annot2.log --dump-sdf-records annot2 
     >out.txt 2>err.txt
 diff -u gold.txt out.txt
 diff -u gold.log annot2.log
-grep -F 'annotated 18 of 27 records, 10 warnings' err.txt
+grep -F 'annotated 20 of 27 records, 8 warnings' err.txt
 grep -F 'no module path from nosuch to y' err.txt
 
 # With --sdf-strict the mismatches are errors
