@@ -218,6 +218,15 @@ void jit_init_thread(void)
    (void)jit_thread_local();
 }
 
+void jit_exit_thread(void)
+{
+   // The block is only reachable through thread-local storage, which is
+   // gone once a worker thread exits
+   jit_thread_local_t **ptr = jit_thread_local_ptr();
+   free(*ptr);
+   *ptr = NULL;
+}
+
 jit_t *jit_new(unit_registry_t *ur, mir_context_t *mc)
 {
    jit_t *j = xcalloc(sizeof(jit_t));
@@ -1872,6 +1881,7 @@ static void *jit_pool_worker(void *arg)
 
       if (pool->stop) {
          jit_mutex_unlock(&pool->mtx);
+         jit_exit_thread();
          return NULL;
       }
 

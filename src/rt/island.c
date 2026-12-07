@@ -12885,8 +12885,10 @@ static void *island_worker_entry(void *arg)
    for (;;) {
       bool got_work = false;
       for (int spin = 0; spin < RT_ISLAND_SPIN_ITERS; spin++) {
-         if (unlikely(load_acquire(&pool->stop)))
+         if (unlikely(load_acquire(&pool->stop))) {
+            jit_exit_thread();
             return NULL;
+         }
          const uint64_t ep = load_acquire(&pool->epoch);
          if (ep != my_epoch) {
             my_epoch = ep;
@@ -12905,8 +12907,10 @@ static void *island_worker_entry(void *arg)
          atomic_fetch_add(&pool->n_parked, -1);
          island_mutex_unlock(&pool->park_mtx);
 
-         if (load_acquire(&pool->stop))
+         if (load_acquire(&pool->stop)) {
+            jit_exit_thread();
             return NULL;
+         }
          const uint64_t ep = load_acquire(&pool->epoch);
          if (ep == my_epoch)
             continue;
