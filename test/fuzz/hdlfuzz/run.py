@@ -87,9 +87,17 @@ class Config:
     # NVC_SVSIM_STATS=1 so that a design-wide fallback to the RTL islands is
     # an error and the result records whether svsim took the DUT
     svsim: bool = False
+    # tiers S1D/S1E/S1C (gen_sdf): elaborate with the SDF file of the case
+    # (--sdf, --delay), the baked design (the SDF values written into
+    # per-instance cell copies, no SDF), or only dump the annotation
+    # records (compared with the gold records of the case)
+    sdf: bool = False
+    baked: bool = False
+    records: bool = False
 
     def elab_key(self):
-        return (self.tool, self.elab_args, self.elab_env)
+        return (self.tool, self.elab_args, self.elab_env, self.sdf,
+                self.baked)
 
 
 # plan section 5.2 (C2 subset); C7 adds the rest
@@ -158,6 +166,23 @@ CONFIGS: Dict[str, Config] = {c.name: c for c in (
     Config("svsim2sn", elab_args=("--sv-engine=fast", "--2state=all",
                                   "--no-2state-time0"),
            waves=False, needs=("sv_engine", "two_state_time0"), svsim=True),
+    # SDF tiers: sdf_* annotate the netlist with the SDF file of the case
+    # (sdf_ref = islands off is their reference), bk_* run the baked design
+    # (bk_ref = islands off is the baked oracle, compared with sdf_ref; the
+    # other bk_* only with bk_ref, HDLFUZZ_REF=bk_ref), sdf_records checks
+    # the annotation records against the gold records
+    Config("sdf_ref", elab_args=("--rtl-islands=off",), sdf=True,
+           needs=("rtl_islands", "sdf_records")),
+    Config("sdf_default", sdf=True, needs=("sdf_records",)),
+    Config("sdf_svsim", elab_args=("--sv-engine=fast",), waves=False,
+           sdf=True, needs=("sv_engine", "sdf_records"), svsim=True),
+    Config("bk_ref", elab_args=("--rtl-islands=off",), baked=True,
+           needs=("rtl_islands",)),
+    Config("bk_default", baked=True),
+    Config("bk_svsim", elab_args=("--sv-engine=fast",), waves=False,
+           baked=True, needs=("sv_engine",), svsim=True),
+    Config("sdf_records", sdf=True, records=True, waves=False,
+           needs=("sdf_records",)),
     Config("icarus", tool="icarus"),
     Config("verilator", tool="verilator", waves=False),
     # The late-observer probe (test/vpi/vpi_probe.c, test/vhpi/vhpi_probe.c):
@@ -347,6 +372,7 @@ class RunResult:
     engine: str = ""
     svsim_bodies: int = 0                 # bodies run by svsim
     svsim_fallbacks: Tuple[str, ...] = () # per-body fallback reasons
+    gold: str = ""                        # sdf_records: the expected records
 
 
 def worker_env(tools: Tools, extra=None):
@@ -412,6 +438,13 @@ def classify(rc, text, timed_out):
     return "failure"
 
 
+def sdf_records_option(build, tools_env):
+    """--dump-sdf-records is a long option that --help does not list"""
+    _, text, _, _ = call([build.bin, "-e", "--dump-sdf-records"],
+                         os.getcwd(), tools_env or dict(os.environ), 30)
+    return "unrecognised" not in text
+
+
 def probe_build(build: Build, tools_env=None):
     """Capability probe from `nvc --help` (cached on the Build)."""
     if build.caps:
@@ -428,6 +461,7 @@ def probe_build(build: Build, tools_env=None):
                   is not None,
                   "access": re.search(r'--access(?![-\w])', text) is not None,
                   "access_file": "--access-file" in text,
+                  "sdf_records": sdf_records_option(build, tools_env),
                   "probe": any(os.path.exists(os.path.join(build.lib, n + e))
                                for n in ("vhpi_test", "vpi_test")
                                for e in (".so", ".dll", ".dylib"))}
@@ -457,6 +491,8 @@ def run_nvc(tools: Tools, case, cfg: Config, workdir, elab_done: dict,
     waves = cfg.waves and case.waves if waves is None else waves
     key = cfg.elab_key()
     base_env = worker_env(tools)
+    if cfg.records:
+        return run_sdf_records(tools, case, cfg, workdir, base_env)
     if key not in elab_done:
         edir = os.path.join(workdir, "e%d" % len(elab_done))
         os.makedirs(edir, exist_ok=True)
@@ -464,12 +500,14 @@ def run_nvc(tools: Tools, case, cfg: Config, workdir, elab_done: dict,
         env.update(dict(cfg.elab_env))
         t = 0.0
         rc, text, to, w = call(_nvc_base(tools, case, edir) + ["-a"] +
-                               case.files, edir, env, tools.timeout)
+                               case_files(case, cfg), edir, env,
+                               tools.timeout)
         t += w
         stage = "analyse"
         if rc == 0 and not to:
             rc, text, to, w = call(_nvc_base(tools, case, edir) + ["-e"] +
-                                   list(cfg.elab_args) + [case.top], edir,
+                                   list(cfg.elab_args) +
+                                   sdf_args(case, cfg) + [case.top], edir,
                                    env, tools.timeout)
             t += w
             stage = "elab"
@@ -520,6 +558,53 @@ def run_nvc(tools: Tools, case, cfg: Config, workdir, elab_done: dict,
     res.outcome = finished(case, classify(rc, text, to), text)
     if waves and os.path.exists(wave):
         res.wave = wave
+    return res
+
+
+def case_files(case, cfg):
+    """Source files of a run: the baked design replaces dut.sv"""
+    if cfg.baked:
+        return [os.path.join(case.dir, n) for n in case.meta["baked_files"]]
+    return case.files
+
+
+def sdf_args(case, cfg):
+    """Elaboration arguments of an SDF run (tiers S1D, S1E, S1C)"""
+    if not cfg.sdf:
+        return []
+    arg = case.meta["sdf_arg"]
+    name = arg.rsplit("=", 1)[-1]
+    arg = arg[:len(arg) - len(name)] + os.path.join(case.dir, name)
+    return ["--sdf=" + arg, "--delay=" + case.meta.get("sdf_delay", "typ")]
+
+
+RECORD_RE = re.compile(r"^[IPUNDTR] ")
+
+
+def run_sdf_records(tools, case, cfg, workdir, base_env):
+    """Analyse and elaborate with --dump-sdf-records: the text of the result
+    is the records, res.gold the ones the generator expects"""
+    res = RunResult(cfg.name)
+    edir = os.path.join(workdir, "rec")
+    os.makedirs(edir, exist_ok=True)
+    rc, text, to, w = call(_nvc_base(tools, case, edir) + ["-a"] +
+                           case.files, edir, base_env, tools.timeout)
+    stage = "analyse"
+    if rc == 0 and not to:
+        rc, text, to, w = call(_nvc_base(tools, case, edir) + ["-e"] +
+                               sdf_args(case, cfg) +
+                               ["--dump-sdf-records", case.top], edir,
+                               base_env, tools.timeout)
+        stage = "elab"
+    res.stage, res.rc, res.wall = stage, rc, w
+    if rc != 0 or to:
+        res.text = text
+        res.outcome = _stage_fail(rc, text, to)
+        return res
+    res.text = "\n".join(l for l in text.splitlines()
+                         if RECORD_RE.match(l)) + "\n"
+    with open(os.path.join(case.dir, case.meta["records_gold"])) as f:
+        res.gold = f.read()
     return res
 
 

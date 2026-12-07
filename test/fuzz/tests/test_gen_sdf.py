@@ -1,0 +1,94 @@
+#
+#  Copyright (C) 2026  Nick Gasson
+#
+#  This program is free software: you can redistribute it and/or modify
+#  it under the terms of the GNU General Public License as published by
+#  the Free Software Foundation, either version 3 of the License, or
+#  (at your option) any later version.
+#
+#  This program is distributed in the hope that it will be useful,
+#  but WITHOUT ANY WARRANTY; without even the implied warranty of
+#  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+#  GNU General Public License for more details.
+#
+#  You should have received a copy of the GNU General Public License
+#  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+#
+
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from hdlfuzz import casefile, gen, gen_sdf, svir
+
+
+class TestTables(unittest.TestCase):
+    """1800-2017 Tables 30-2 and 30-3, written down independently"""
+
+    def test_one_value(self):
+        self.assertEqual(gen_sdf.expand([7]), [7] * 12)
+
+    def test_two_values(self):
+        # rise fall: 01 10 0z z1 1z z0 | 0x x1 1x x0 xz zx
+        self.assertEqual(gen_sdf.expand([2, 3]),
+                         [2, 3, 2, 2, 3, 3, 2, 2, 3, 3, 3, 2])
+
+    def test_three_values(self):
+        # rise fall turn-off
+        self.assertEqual(gen_sdf.expand([2, 3, 1]),
+                         [2, 3, 1, 2, 1, 3, 1, 2, 1, 3, 1, 2])
+
+    def test_six_values(self):
+        self.assertEqual(gen_sdf.expand([1, 2, 3, 4, 5, 6]),
+                         [1, 2, 3, 4, 5, 6, 1, 4, 2, 6, 5, 4])
+
+    def test_missing_values_keep_the_old_one(self):
+        out = gen_sdf.expand([5, None])
+        self.assertEqual(out[gen_sdf.T01], 5)
+        self.assertIsNone(out[gen_sdf.T10])
+        self.assertIsNone(out[gen_sdf.T1X])
+        self.assertEqual(out[gen_sdf.T0X], 5)
+
+
+class TestGen(unittest.TestCase):
+    def test_tiers_legal_and_deterministic(self):
+        for tier in ("S1D", "S1E", "S1C"):
+            for seed in range(25):
+                case = gen.generate(seed, tier=tier)
+                svir.check(case)
+                self.assertEqual(case.tier, tier)
+                a = casefile.render(case)
+                b = casefile.render(gen.generate(seed, tier=tier))
+                self.assertEqual(a, b)
+                for name in ("sdf.sdf", "baked.sv", "records.gold"):
+                    self.assertIn(name, a)
+
+    def test_baked_replaces_annotated_cells(self):
+        text = casefile.render(gen.generate(2, tier="S1D"))
+        self.assertIn("_b0", text["baked.sv"])
+        self.assertNotIn("_b0", text["dut.sv"])
+        self.assertIn("(IOPATH", text["sdf.sdf"])
+        self.assertTrue(text["records.gold"].startswith("I W.fz_tb.dut."))
+
+    def test_tier_features(self):
+        sdf = "".join(casefile.render(gen.generate(s, tier="S1E"))["sdf.sdf"]
+                      for s in range(30))
+        for word in ("(PORT ", "(INTERCONNECT ", "(NETDELAY ", "(DEVICE "):
+            self.assertIn(word, sdf)
+        sdf = "".join(casefile.render(gen.generate(s, tier="S1D"))["sdf.sdf"]
+                      for s in range(30))
+        for word in ("(COND ", "(CONDELSE ", "(PATHPULSE ",
+                     "(PATHPULSEPERCENT ", "(INCREMENT ", "(INSTANCE *)"):
+            self.assertIn(word, sdf)
+        sdf = "".join(casefile.render(gen.generate(s, tier="S1C"))["sdf.sdf"]
+                      for s in range(30))
+        for word in ("(SETUPHOLD ", "(RECREM ", "(WIDTH ", "(PERIOD ",
+                     "(SKEW ", "(SETUP ", "(HOLD ", "(RECOVERY ",
+                     "(REMOVAL "):
+            self.assertIn(word, sdf)
+
+
+if __name__ == "__main__":
+    unittest.main()

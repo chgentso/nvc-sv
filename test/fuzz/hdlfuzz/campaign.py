@@ -181,6 +181,9 @@ def keep(out, case, results, verdict, rec):
     cj = os.path.join(case.dir, "case.json")
     if os.path.exists(cj):
         shutil.copy(cj, d)
+    for n in ["sdf.sdf", "baked.sv", "records.gold"]:
+        if os.path.exists(os.path.join(case.dir, n)):
+            shutil.copy(os.path.join(case.dir, n), d)
     for name, r in results.items():
         with open(os.path.join(d, name + ".log"), "w") as f:
             f.write(r.text)

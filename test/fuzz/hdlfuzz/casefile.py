@@ -27,7 +27,12 @@ def run_info_sv(case):
         for it in svir.walk_items(m.items):
             if isinstance(it, svir.SMonitor):
                 monitors.append("%s.%s" % (m.name, it.signal))
+    extra = {}
+    if case.tier in ("S1D", "S1E", "S1C"):
+        from . import gen_sdf
+        extra = gen_sdf.side_files(case, emit_sv.design(case.design))[1]
     return {
+        **extra,
         "lang": "sv",
         "seed": case.seed,
         "std": "1800-2017",
@@ -102,10 +107,16 @@ def access_file(specs):
 def render(case):
     """{file name: text} of a case directory (deterministic bytes)."""
     if is_sv(case):
+        dut = emit_sv.design(case.design)
+        side = {}
+        if case.tier in ("S1D", "S1E", "S1C"):
+            from . import gen_sdf
+            side = gen_sdf.side_files(case, dut)[0]
         return {
             CASE_JSON: case_json(case),
-            DUT_SV: emit_sv.design(case.design),
+            DUT_SV: dut,
             TB_SV: emit_sv.testbench(case),
+            **side,
             **({ACCESS_TXT: access_file(case.tb.access)}
                if case.tb.access else {}),
         }

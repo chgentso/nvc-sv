@@ -481,6 +481,12 @@ def compare_case(results, ref=None, levels=("L0", "L1", "L3"),
         ref = os.environ.get("HDLFUZZ_REF") or "ref"
     meta = meta or {}
     v = Verdict()
+    for name, res in results.items():
+        if res.config == "sdf_records" and res.available and \
+           res.outcome == "ok":
+            d = records_difference(res)
+            if d:
+                v.diffs.append(d)
     r = results.get(ref)
     if r is None and not ((PROBE_NAMES | PROBE_ACCESS_NAMES) & set(results)):
         v.notes.append("no reference result")
@@ -501,6 +507,8 @@ def compare_case(results, ref=None, levels=("L0", "L1", "L3"),
             v.info["%s.svsim_bodies" % name] = res.svsim_bodies
     for name, res in results.items():
         if name == ref or not res.available:
+            continue
+        if res.config == "sdf_records":
             continue
         if res.config == "ghdl":
             if r is not None:
@@ -526,6 +534,45 @@ def compare_case(results, ref=None, levels=("L0", "L1", "L3"),
         _nvc_pair(v, r, res, levels, report_stable, meta)
     _blame(v, results, ref)
     return v
+
+
+def record_blocks(text):
+    """{instance line: record lines}: the order of instances is free, that
+    of the records of an instance is the file order.  The library prefix of
+    the names is not compared."""
+    text = re.sub(r"\b\w+\.fz_tb\.", "W.fz_tb.", text)
+    out, cur = {}, None
+    for line in text.splitlines():
+        if line.startswith("I "):
+            cur = line
+            out[cur] = []
+        elif cur is not None and line.strip():
+            out[cur].append(line)
+    return out
+
+
+def records_difference(res):
+    """The annotation records of an SDF run against the generator's gold
+    records (tiers S1D, S1E, S1C)"""
+    got, gold = record_blocks(res.text), record_blocks(res.gold)
+    bad = [k for k in sorted(set(got) | set(gold))
+           if got.get(k) != gold.get(k)]
+    if not bad:
+        return None
+    k = bad[0]
+    a, b = got.get(k) or [], gold.get(k) or []
+    first = next((x for x in range(max(len(a), len(b)))
+                  if (a[x] if x < len(a) else None) !=
+                  (b[x] if x < len(b) else None)), 0)
+    kind = (b[first] if first < len(b) else a[first])[:1]
+    d = Difference("L0", "sdf-records", res.config, "", "mismatch",
+                   "missing" if k not in got else
+                   "extra" if k not in gold else "record-" + kind,
+                   "%d of %d instances differ; %s: got %r, expected %r" % (
+                       len(bad), len(gold), k,
+                       a[first] if first < len(a) else None,
+                       b[first] if first < len(b) else None))
+    return d
 
 
 STRICT_RE = re.compile(r'NVC_SVSIM_STRICT: [^\n]*\(([^)\n]*)\)')

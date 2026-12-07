@@ -444,10 +444,18 @@ def _cell(name, ports, params, raw=""):
                    [SLParam(n, v) for n, v in params], raw=raw)
 
 
-def _library(rel, paths=False):
+def _library(rel, paths=False, sdf=None):
     text = CELLS.replace("@REL@", str(rel))
     if paths:
-        text = text.replace("`timescale 1ns/1ns\n", "") + CELLS_P \
+        cells_p = CELLS_P
+        if sdf:
+            # tiers S1D, S1E, S1C: the cells of gen_sdf (paths and checks
+            # with default limits that the SDF file replaces)
+            from . import gen_sdf
+            cells_p = gen_sdf.library_text(
+                gen_sdf.PATH_CELLS + (gen_sdf.CHECK_CELLS
+                                      if sdf == "C" else ()))
+        text = text.replace("`timescale 1ns/1ns\n", "") + cells_p \
             + "`timescale 1ns/1ns\n"
     mods = [
         _cell("fz_lut2", [("o", "out", 1), ("i0", "in", 1), ("i1", "in", 1)],
@@ -498,6 +506,14 @@ def _library(rel, paths=False):
             _cell("fz_glt_p", [("g_pulse", "out", 1), ("g_dbl", "out", 1),
                                ("y", "out", 1), ("x", "in", 1)], []),
         ]
+        if sdf == "C":
+            from . import gen_sdf
+            for n in gen_sdf.CHECK_CELLS:
+                nv = gen_sdf.CELLS[n].nv
+                mods.append(_cell(n, [("q", "out", 1), ("v", "out", nv),
+                                      ("c", "in", 1), ("ce", "in", 1),
+                                      ("d", "in", 1), ("r", "in", 1)],
+                                  [("init", 0)]))
     # The whole library is the text of the first cell; the others are
     # declarations for the checker only
     mods[0].raw = text
@@ -507,8 +523,12 @@ def _library(rel, paths=False):
 
 
 class NlGen:
-    def __init__(self, seed, paths=False):
+    def __init__(self, seed, paths=False, sdf=None):
         self.seed = seed
+        # tiers S1D/S1E/S1C ("D", "E", "C"): SDF back-annotation of the
+        # cells (gen_sdf), on the netlist of S1P (paths True) or S1Q ("once")
+        self.sdf = sdf
+        self.vnets = []
         # Tier S1P: cells with module paths in place of most table cells
         self.paths = paths
         self.rng = prng.Rng(prng.mix64(seed ^ 0x6e65746c697374))
@@ -640,6 +660,19 @@ class NlGen:
         if r.chance(20):
             self.inst("fz_dffs", [("q", q), ("c", "clk"), ("ce", ce),
                                   ("d", d), ("s", rst)],
+                      [("init", r.below(2))])
+        elif self.sdf == "C" and r.chance(65):
+            from . import gen_sdf
+            kind = r.choice(gen_sdf.CHECK_CELLS)
+            vs = [self.net("v", "q", 2, pooled=False)
+                  for _ in range(gen_sdf.CELLS[kind].nv)]
+            self.vnets += vs
+            rr = rst
+            if kind == "fz_dffr" and r.chance(40):
+                rr = self.safe_net()
+            self.inst(kind, [("q", q), ("v", "{%s}" % ", ".join(reversed(vs))
+                                       if len(vs) > 1 else vs[0]),
+                             ("c", "clk"), ("ce", ce), ("d", d), ("r", rr)],
                       [("init", r.below(2))])
         elif self.paths and r.chance(50):
             self.inst("fz_dffp", [("q", q), ("c", "clk"), ("ce", ce),
@@ -873,7 +906,7 @@ class NlGen:
 
         pool = [n for n, _ in self.q if n not in ins and n != "rst"] + self.c
         want = min(len(pool), r.range(3, 10))
-        must = [self.udp_init[0]] + glt_outs
+        must = [self.udp_init[0]] + glt_outs + self.vnets[:8]
         other_udp = [n for n in self.udp_q if n not in must]
         if other_udp and want > len(must):
             must.append(r.choice(other_udp))
@@ -889,7 +922,7 @@ class NlGen:
             self.items.append(SMonitor("m_%s" % p, p))
 
         top = SModule("m0", ports, [], [], self.signals, self.items)
-        mods = _library(rel, self.paths) + [top]
+        mods = _library(rel, self.paths, self.sdf) + [top]
 
         inputs = []
         for p in ins:
@@ -906,10 +939,15 @@ class NlGen:
                                  final=True), [],
                  extra=["  fz_gsr fz_gsr();", act_obs])
         feats = ["netlist", "obs:full"]
-        return SvCase(1, self.seed, ("S1Q" if self.paths == "once" else "S1P") if self.paths else "S1N",
+        tier = ("S1Q" if self.paths == "once" else "S1P") if self.paths \
+            else "S1N"
+        if self.sdf:
+            tier = "S1" + self.sdf
+            feats.append("paths:once" if self.paths == "once" else "paths:any")
+        return SvCase(1, self.seed, tier,
                       "netlist", feats, False,
                       SDesign("m0", mods), tb)
 
 
-def generate(seed, paths=False):
-    return NlGen(seed, paths).generate()
+def generate(seed, paths=False, sdf=None):
+    return NlGen(seed, paths, sdf).generate()

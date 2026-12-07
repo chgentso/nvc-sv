@@ -616,7 +616,8 @@ def features(case, sw=None):
     return sorted(f)
 
 
-TIERS = ("V1", "V2", "S1", "S1R", "S1W", "S1A", "S1N", "S1P", "S1Q", "S1T")
+TIERS = ("V1", "V2", "S1", "S1R", "S1W", "S1A", "S1N", "S1P", "S1Q", "S1T",
+         "S1D", "S1E", "S1C")
 
 
 def generate(seed, tier="V1", profile=None, sva=False):
@@ -657,6 +658,12 @@ def generate(seed, tier="V1", profile=None, sva=False):
         # S1P with the paths only on nets that change once per time step
         from . import gen_nl
         return gen_nl.generate(seed, paths="once")
+    if tier in ("S1D", "S1E", "S1C"):
+        # SDF back-annotation of module paths (S1D, S1E: net delays) and
+        # timing checks (S1C), on the netlists of S1P/S1Q (gen_sdf)
+        from . import gen_nl
+        once = tier == "S1E" or seed % 2 == 1
+        return gen_nl.generate(seed, "once" if once else True, tier[2])
     if tier == "S1A":
         # clocked report processes, immediate assertions and SVA concurrent
         # assertions
