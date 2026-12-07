@@ -23,6 +23,7 @@
 
 void dpi_add_lib(const char *name);
 void dpi_load_libs(void);
+bool dpi_has_libs(void);
 int64_t dpi_call(const char *sig, int64_t siglen, void *context,
                  void *result, void **argv);
 int64_t dpi_resume(int64_t handle, void **argv);

@@ -159,6 +159,11 @@ void dpi_add_lib(const char *name)
    *where = lib;
 }
 
+bool dpi_has_libs(void)
+{
+   return dpi_pending != NULL || dpi_loaded != NULL;
+}
+
 #ifdef __MINGW32__
 #define dpi_dlopen(path) ((void *)LoadLibraryA(path))
 #define dpi_dlsym(h, name) ((void *)GetProcAddress((HMODULE)(h), name))

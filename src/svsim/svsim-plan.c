@@ -147,6 +147,8 @@ struct _svsim_plan {
    loc_t             dumpvars_loc;
    A(dumpscope_t)    dumpscopes;
    A(hdl_path_t)     hdl_paths;
+   hset_t           *hdl_seen;     // Packages / external subrs checked for uvm_hdl_*
+   bool              has_runtime_hdl;
    bool              finalised;
 };
 
@@ -356,6 +358,89 @@ static void mark_dumpvars(mark_ctx_t *mc, vlog_node_t v)
    p->dumpvars_seen = true;
 }
 
+static bool is_uvm_hdl_dpi(vlog_node_t subr)
+{
+   switch (vlog_kind(subr)) {
+   case V_FUNC_DECL:
+   case V_TASK_DECL:
+      break;
+   default:
+      return false;
+   }
+
+   if (!(vlog_flags(subr) & VLOG_F_DPI))
+      return false;
+
+   const char *cname = istr(vlog_has_ident3(subr) ? vlog_ident3(subr)
+                            : vlog_ident(subr));
+   return strncmp(cname, "uvm_hdl_", 8) == 0;
+}
+
+static bool hdl_mark_seen(svsim_plan_t *p, vlog_node_t v)
+{
+   if (p->hdl_seen == NULL)
+      p->hdl_seen = hset_new(32);
+   if (hset_contains(p->hdl_seen, v))
+      return false;
+   hset_insert(p->hdl_seen, v);
+   return true;
+}
+
+static void scan_pkg_for_hdl(svsim_plan_t *p, vlog_node_t pkg)
+{
+   if (pkg == NULL || p->has_runtime_hdl || !hdl_mark_seen(p, pkg))
+      return;
+
+   const int ndecls = vlog_decls(pkg);
+   for (int i = 0; i < ndecls && !p->has_runtime_hdl; i++) {
+      vlog_node_t d = vlog_decl(pkg, i);
+      switch (vlog_kind(d)) {
+      case V_FUNC_DECL:
+      case V_TASK_DECL:
+         if (is_uvm_hdl_dpi(d))
+            p->has_runtime_hdl = true;
+         break;
+      case V_IMPORT_DECL:
+         if (vlog_has_ref(d) && vlog_kind(vlog_ref(d)) == V_PACKAGE)
+            scan_pkg_for_hdl(p, vlog_ref(d));
+         break;
+      default:
+         break;
+      }
+   }
+}
+
+static void scan_subr_for_hdl(svsim_plan_t *p, vlog_node_t subr);
+
+static void hdl_subr_cb(vlog_node_t v, void *arg)
+{
+   svsim_plan_t *p = arg;
+   if (p->has_runtime_hdl)
+      return;
+
+   if ((vlog_kind(v) == V_USER_FCALL || vlog_kind(v) == V_USER_TCALL)
+       && vlog_has_ref(v)) {
+      vlog_node_t subr = vlog_ref(v);
+      if (is_uvm_hdl_dpi(subr))
+         p->has_runtime_hdl = true;
+      else if (vlog_kind(subr) == V_FUNC_DECL || vlog_kind(subr) == V_TASK_DECL)
+         scan_subr_for_hdl(p, subr);
+   }
+}
+
+static void scan_subr_for_hdl(svsim_plan_t *p, vlog_node_t subr)
+{
+   if (subr == NULL || p->has_runtime_hdl || !hdl_mark_seen(p, subr))
+      return;
+
+   if (is_uvm_hdl_dpi(subr)) {
+      p->has_runtime_hdl = true;
+      return;
+   }
+
+   vlog_visit(subr, hdl_subr_cb, p);
+}
+
 static void mark_hdl_path(mark_ctx_t *mc, vlog_node_t v)
 {
    // A call of a UVM register backdoor routine (uvm_hdl_read and the
@@ -363,24 +448,19 @@ static void mark_hdl_path(mark_ctx_t *mc, vlog_node_t v)
    // writes, the signal it names; a path built at run time is checked
    // when the call is made (hdl_check_access in vpi-model.c)
 
-   if (!vlog_has_ref(v) || vlog_params(v) == 0)
+   if (!vlog_has_ref(v))
       return;
 
    vlog_node_t subr = vlog_ref(v);
-   switch (vlog_kind(subr)) {
-   case V_FUNC_DECL:
-   case V_TASK_DECL:
-      break;
-   default:
+   if (!is_uvm_hdl_dpi(subr)) {
+      if (vlog_kind(subr) == V_FUNC_DECL || vlog_kind(subr) == V_TASK_DECL)
+         scan_subr_for_hdl(mc->plan, subr);
       return;
    }
 
-   if (!(vlog_flags(subr) & VLOG_F_DPI))
-      return;
+   mc->plan->has_runtime_hdl = true;
 
-   const char *cname = istr(vlog_has_ident3(subr) ? vlog_ident3(subr)
-                            : vlog_ident(subr));
-   if (strncmp(cname, "uvm_hdl_", 8) != 0)
+   if (vlog_params(v) == 0)
       return;
 
    vlog_node_t arg = vlog_param(v, 0);
@@ -404,6 +484,8 @@ static void mark_hdl_path(mark_ctx_t *mc, vlog_node_t v)
    if (tb_len(tb) == 0)
       return;
 
+   const char *cname = istr(vlog_has_ident3(subr) ? vlog_ident3(subr)
+                            : vlog_ident(subr));
    const bool read = strcmp(cname, "uvm_hdl_read") == 0
       || strcmp(cname, "uvm_hdl_check_path") == 0;
 
@@ -806,9 +888,19 @@ static void scan_body(svsim_plan_t *p, vlog_node_t body)
          break;
       case V_TASK_DECL:
       case V_FUNC_DECL:
-      case V_CLASS_DECL:
+         if (is_uvm_hdl_dpi(d))
+            p->has_runtime_hdl = true;
          // Called from procedural code, or may be
          scan_tree(p, d, d, true);
+         break;
+      case V_CLASS_DECL:
+         // Class methods may call into packages (e.g. UVM register backdoors)
+         p->has_runtime_hdl = true;
+         scan_tree(p, d, d, true);
+         break;
+      case V_IMPORT_DECL:
+         if (vlog_has_ref(d) && vlog_kind(vlog_ref(d)) == V_PACKAGE)
+            scan_pkg_for_hdl(p, vlog_ref(d));
          break;
       default:
          break;
@@ -1096,6 +1188,8 @@ void svsim_plan_free(svsim_plan_t *p)
    hash_free(p->body_first);
    hset_free(p->bodies);
    hset_free(p->port_nets);
+   if (p->hdl_seen != NULL)
+      hset_free(p->hdl_seen);
    free(p);
 }
 
@@ -1107,6 +1201,11 @@ void svsim_plan_set_current(svsim_plan_t *p)
 svsim_plan_t *svsim_plan_current(void)
 {
    return current_plan;
+}
+
+bool svsim_plan_needs_runtime(const svsim_plan_t *p)
+{
+   return p != NULL && p->has_runtime_hdl;
 }
 
 static void decl_path(const plan_block_t *pb, vlog_node_t decl,

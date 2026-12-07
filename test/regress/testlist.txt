@@ -3698,6 +3698,7 @@ vlog_2state_t0c906 shell
 vis_cg1         shell
 vis_hdl1        shell
 vis_hdl2        shell
+vis_hdl3        shell
 vlog_port_collapse_gen1 shell
 svsim_slink1    shell
 svsim_elab_mir1 shell

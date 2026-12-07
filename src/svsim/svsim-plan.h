@@ -37,6 +37,10 @@ void svsim_plan_free(svsim_plan_t *p);
 void svsim_plan_set_current(svsim_plan_t *p);
 svsim_plan_t *svsim_plan_current(void);
 
+// Whether the design may call run-time HDL backdoor routines (uvm_hdl_*)
+// during simulation and therefore needs the plan to stay alive after reset
+bool svsim_plan_needs_runtime(const svsim_plan_t *p);
+
 // Visibility of DECL (a Verilog net, variable or port declaration) in
 // the instance BLOCK, with the reason; ACCESS_RW for an object the plan
 // does not know

@@ -2067,7 +2067,8 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
 
    model_reset(state->model);
 
-   if (pli_plugins == NULL && state->plugins == NULL && access_plan != NULL) {
+   if (pli_plugins == NULL && state->plugins == NULL && !dpi_has_libs()
+       && access_plan != NULL && !svsim_plan_needs_runtime(access_plan)) {
       svsim_plan_free(access_plan);
       access_plan = NULL;
    }
