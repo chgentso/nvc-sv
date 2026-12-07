@@ -1105,12 +1105,13 @@ static int body_path_kernel(vlog_node_t body)
    return mask;
 }
 
-static bool specify_has_checks(vlog_node_t s)
+static bool specify_has_checks(vlog_node_t body, vlog_node_t s)
 {
    // Specparams are not simulated, so a specify block is only a process
    // when it holds a timing check (see elab_verilog_processes).  The module
    // paths are followed by a process of the instance which reads the
    // signals they name
+   const bool sdf_paths = !!(vlog_flags(body) & VLOG_F_SDF_PATH);
    const int nstmts = vlog_stmts(s);
    for (int i = 0; i < nstmts; i++) {
       vlog_node_t stmt = vlog_stmt(s, i);
@@ -1118,7 +1119,7 @@ static bool specify_has_checks(vlog_node_t s)
          return true;
       else if (vlog_kind(stmt) == V_PATH
                && !(vlog_subkind(stmt) & V_PATH_PULSE)
-               && !vlog_path_inert(stmt)
+               && (!vlog_path_inert(stmt) || sdf_paths)
                && !opt_get_int(OPT_NO_SPECIFY))
          return true;
    }
@@ -1256,7 +1257,7 @@ static void prescan_stmt_drivers(analyze_ctx_t *ctx, vlog_node_t s,
       // Fall-through
    case V_SPECIFY:
       if (vlog_kind(s) == V_SPECIFY) {
-         if (!specify_has_checks(s))
+         if (!specify_has_checks(ctx->body, s))
             break;
 
          // A timing check may write its notifier but the process which
@@ -5494,6 +5495,7 @@ static void eject_path_comb_cones(analyze_ctx_t *ctx, int path_mask)
    }
 
    if (path_mask & 2) {
+      const bool sdf_paths = !!(vlog_flags(ctx->body) & VLOG_F_SDF_PATH);
       path_root_cb_t cb = {
          .ctx           = ctx,
          .roots         = path_root,
@@ -5509,7 +5511,7 @@ static void eject_path_comb_cones(analyze_ctx_t *ctx, int path_mask)
          for (int j = 0; j < nspec; j++) {
             vlog_node_t p = vlog_stmt(s, j);
             if (vlog_kind(p) != V_PATH || (vlog_subkind(p) & V_PATH_PULSE)
-                || vlog_path_inert(p))
+                || (!sdf_paths && vlog_path_inert(p)))
                continue;
 
             const int nout = vlog_decls(p);
@@ -5616,7 +5618,7 @@ static void check_all_procs(analyze_ctx_t *ctx)
             continue;
          break;
       case V_SPECIFY:
-         if (!specify_has_checks(s))
+         if (!specify_has_checks(ctx->body, s))
             continue;
          break;
       default:

@@ -655,6 +655,8 @@ typedef enum {
    VLOG_F_PATH_ALL = VLOG_F_PROPERTY, // On an instance body with module paths
                                       // or beside them: all its processes
                                       // stay in the kernel
+   VLOG_F_SDF_PATH = VLOG_F_EXTERN,  // On an instance body whose specify paths
+                                     // are activated by SDF annotation
    VLOG_F_PARAM_SHARED = VLOG_F_UNIQUE, // On a module body shared by instances
                                         // that differ only in runtime data
                                         // parameters (VLOG_F_RUNTIME_PARAM)

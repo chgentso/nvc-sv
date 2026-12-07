@@ -2834,14 +2834,62 @@ static void elab_path_input_cb(vlog_node_t v, void *arg)
    vlog_add_param(ctx->map, d);
 }
 
-static void elab_port_paths(vlog_node_t map, vlog_node_t port,
-                            vlog_node_t body)
+static hset_t *elab_sdf_queried = NULL;
+static hash_t *elab_sdf_cache = NULL;
+
+static const sdf_inst_t *elab_sdf_query(sdf_annot_t *sdf, ident_t dotted,
+                                        vlog_node_t mod, vlog_node_t body)
+{
+   if (sdf == NULL)
+      return NULL;
+
+   if (elab_sdf_queried != NULL && hset_contains(elab_sdf_queried, dotted))
+      return (const sdf_inst_t *)hash_get(elab_sdf_cache, dotted);
+
+   const sdf_inst_t *res = sdf_annot_instance(sdf, dotted, mod, body);
+   if (elab_sdf_queried == NULL) {
+      elab_sdf_queried = hset_new(64);
+      elab_sdf_cache = hash_new(64);
+   }
+   hset_insert(elab_sdf_queried, dotted);
+   if (res != NULL)
+      hash_put(elab_sdf_cache, dotted, (void *)res);
+   return res;
+}
+
+static bool elab_sdf_rec_has_nonzero(const sdf_inst_t *sdf,
+                                     const sdf_rec_t *r)
+{
+   for (unsigned t = 0; t < r->nvals; t++) {
+      if ((r->present & (1u << t)) && sdf->vals[r->vals + t] > 0)
+         return true;
+   }
+   return false;
+}
+
+static bool elab_sdf_has_nonzero_path(const sdf_inst_t *sdf)
+{
+   if (sdf == NULL)
+      return false;
+
+   for (unsigned i = 0; i < sdf->nrecs; i++) {
+      const sdf_rec_t *r = &(sdf->recs[i]);
+      if ((r->kind == SDF_R_IOPATH || r->kind == SDF_R_DEVICE)
+          && elab_sdf_rec_has_nonzero(sdf, r))
+         return true;
+   }
+   return false;
+}
+
+static void elab_port_paths(vlog_node_t map, vlog_node_t port, int port_idx,
+                            vlog_node_t body, const sdf_inst_t *sdf_inst)
 {
    // The module paths to an output port are kept in the connection of the
    // port, which is made for each instance, so they can be replaced one
    // instance at a time while the body is shared.  The parameters of the
    // connection are the paths, then the pulse limits, then the input ports
-   // that the paths read.
+   // that the paths read, and an optional V_STRING holding per-instance SDF
+   // override records.
 
    if (opt_get_int(OPT_NO_SPECIFY))
       return;
@@ -2877,28 +2925,63 @@ static void elab_port_paths(vlog_node_t map, vlog_node_t port,
    else if (vlog_subkind(port) != V_PORT_OUTPUT)
       return;
 
-   // All the paths to the port have zero delay: nothing to apply
+   // Check whether any path to this port has a non-zero effective delay
+   // (accounting for per-instance SDF IOPATH/DEVICE overrides).
    bool nonzero = false;
+   int total_vpaths = 0;
    {
       const int nstmts = vlog_stmts(body);
-      for (int i = 0; i < nstmts && !nonzero; i++) {
+      for (int i = 0; i < nstmts; i++) {
          vlog_node_t s = vlog_stmt(body, i);
          if (vlog_kind(s) != V_SPECIFY)
             continue;
 
          const int nspec = vlog_stmts(s);
-         for (int j = 0; j < nspec && !nonzero; j++) {
+         for (int j = 0; j < nspec; j++) {
             vlog_node_t p = vlog_stmt(s, j);
-            if (vlog_kind(p) != V_PATH || (vlog_subkind(p) & V_PATH_PULSE)
-                || vlog_path_inert(p))
+            if (vlog_kind(p) != V_PATH || (vlog_subkind(p) & V_PATH_PULSE))
                continue;
 
+            const int vp_idx = total_vpaths++;
+            if (nonzero && sdf_inst == NULL)
+               continue;
+
+            bool targets_port = false;
             const int nout = vlog_decls(p);
             for (int k = 0; k < nout; k++) {
                if (vlog_ident(elab_path_root(vlog_decl(p, k)))
-                   == vlog_ident(port))
-                  nonzero = true;
+                   == vlog_ident(port)) {
+                  targets_port = true;
+                  break;
+               }
             }
+            if (!targets_port)
+               continue;
+
+            bool may_nz = !vlog_path_inert(p);
+            if (sdf_inst != NULL) {
+               for (unsigned r = 0; r < sdf_inst->nrecs; r++) {
+                  const sdf_rec_t *rec = &(sdf_inst->recs[r]);
+                  const bool match_io =
+                     rec->kind == SDF_R_IOPATH && rec->target == vp_idx;
+                  const bool match_dev =
+                     rec->kind == SDF_R_DEVICE
+                     && (rec->target == -1 || rec->target == port_idx);
+                  if (!match_io && !match_dev)
+                     continue;
+
+                  if (elab_sdf_rec_has_nonzero(sdf_inst, rec))
+                     may_nz = true;
+                  else if (!(rec->flags & SDF_RF_INCREMENT)
+                           && rec->present == 0xfffu
+                           && (match_dev
+                               || (rec->dst_bit < 0 && rec->src_bit < 0)))
+                     may_nz = false;
+               }
+            }
+
+            if (may_nz)
+               nonzero = true;
          }
       }
    }
@@ -2906,8 +2989,16 @@ static void elab_port_paths(vlog_node_t map, vlog_node_t port,
    if (!nonzero)
       return;
 
+   int *vpath_to_local LOCAL = (sdf_inst != NULL && total_vpaths > 0)
+      ? xmalloc_array(total_vpaths, sizeof(int)) : NULL;
+   if (vpath_to_local != NULL) {
+      for (int i = 0; i < total_vpaths; i++)
+         vpath_to_local[i] = -1;
+   }
+
    int npaths = 0;
    for (int pass = 0; pass < 2; pass++) {
+      int vp_idx = 0;
       const int nstmts = vlog_stmts(body);
       for (int i = 0; i < nstmts; i++) {
          vlog_node_t s = vlog_stmt(body, i);
@@ -2921,6 +3012,7 @@ static void elab_port_paths(vlog_node_t map, vlog_node_t port,
                continue;
 
             const bool pulse = !!(vlog_subkind(p) & V_PATH_PULSE);
+            const int cur_vp = !pulse ? vp_idx++ : -1;
             if (pass == 0 && pulse)
                continue;
             else if (pass == 1 && (!pulse || npaths == 0))
@@ -2940,7 +3032,11 @@ static void elab_port_paths(vlog_node_t map, vlog_node_t port,
                   break;
 
                vlog_add_param(map, p);
-               npaths += !pulse;
+               if (!pulse) {
+                  if (vpath_to_local != NULL && cur_vp >= 0)
+                     vpath_to_local[cur_vp] = npaths;
+                  npaths++;
+               }
                break;
             }
          }
@@ -2964,6 +3060,109 @@ static void elab_port_paths(vlog_node_t map, vlog_node_t port,
 
          if (vlog_has_value(p))
             vlog_visit_only(vlog_value(p), elab_path_input_cb, &ctx, V_REF);
+      }
+
+      // Attach matching per-instance SDF overrides as a compact V_STRING blob
+      if (sdf_inst != NULL && vpath_to_local != NULL) {
+         uint32_t nmatched = 0;
+         size_t blob_sz = 8;   // magic + nrecs
+         for (unsigned r = 0; r < sdf_inst->nrecs; r++) {
+            const sdf_rec_t *rec = &(sdf_inst->recs[r]);
+            bool match = false;
+            if ((rec->kind == SDF_R_IOPATH || rec->kind == SDF_R_PULSE)
+                && rec->target >= 0 && rec->target < total_vpaths
+                && vpath_to_local[rec->target] >= 0)
+               match = true;
+            else if (rec->kind == SDF_R_DEVICE
+                     && (rec->target == -1 || rec->target == port_idx))
+               match = true;
+            if (!match || rec->present == 0)
+               continue;
+
+            int nvals_out = 0;
+            bool uniform = true;
+            int64_t first = 0;
+            for (unsigned t = 0; t < rec->nvals; t++) {
+               if (!(rec->present & (1u << t)))
+                  continue;
+               const int64_t v = sdf_inst->vals[rec->vals + t];
+               if (nvals_out == 0)
+                  first = v;
+               else if (v != first)
+                  uniform = false;
+               nvals_out++;
+            }
+            if (nvals_out == 0)
+               continue;
+
+            nmatched++;
+            blob_sz += sizeof(path_sdf_rec_t)
+               + (size_t)(uniform ? 1 : nvals_out) * sizeof(int64_t);
+         }
+
+         if (nmatched > 0) {
+            uint8_t *buf LOCAL = xmalloc(blob_sz);
+            uint8_t *wp = buf;
+            const uint32_t magic = PATH_SDF_MAGIC;
+            memcpy(wp, &magic, sizeof(magic)); wp += sizeof(magic);
+            memcpy(wp, &nmatched, sizeof(nmatched)); wp += sizeof(nmatched);
+
+            for (unsigned r = 0; r < sdf_inst->nrecs; r++) {
+               const sdf_rec_t *rec = &(sdf_inst->recs[r]);
+               int32_t local_tgt = -1;
+               if (rec->kind == SDF_R_IOPATH || rec->kind == SDF_R_PULSE) {
+                  if (rec->target < 0 || rec->target >= total_vpaths
+                      || vpath_to_local[rec->target] < 0)
+                     continue;
+                  local_tgt = vpath_to_local[rec->target];
+               }
+               else if (rec->kind == SDF_R_DEVICE) {
+                  if (rec->target != -1 && rec->target != port_idx)
+                     continue;
+               }
+               else
+                  continue;
+
+               if (rec->present == 0)
+                  continue;
+
+               int64_t pvals[SDF_NVALS];
+               int nvals_out = 0;
+               bool uniform = true;
+               for (unsigned t = 0; t < rec->nvals; t++) {
+                  if (!(rec->present & (1u << t)))
+                     continue;
+                  const int64_t v = sdf_inst->vals[rec->vals + t];
+                  if (nvals_out > 0 && v != pvals[0])
+                     uniform = false;
+                  pvals[nvals_out++] = v;
+               }
+               if (nvals_out == 0)
+                  continue;
+
+               path_sdf_rec_t hdr = {
+                  .kind    = rec->kind,
+                  .flags   = (uint8_t)(rec->flags
+                                       | (uniform ? PATH_SDF_F_UNIFORM : 0)),
+                  .present = rec->present,
+                  .target  = local_tgt,
+                  .dst_bit = rec->dst_bit,
+                  .src_bit = rec->src_bit,
+               };
+               memcpy(wp, &hdr, sizeof(hdr)); wp += sizeof(hdr);
+               const int ncopy = uniform ? 1 : nvals_out;
+               memcpy(wp, pvals, (size_t)ncopy * sizeof(int64_t));
+               wp += (size_t)ncopy * sizeof(int64_t);
+            }
+
+            assert((size_t)(wp - buf) == blob_sz);
+
+            vlog_node_t blob = vlog_new(V_STRING);
+            vlog_set_number(blob, number_from_string((const char *)buf,
+                                                     blob_sz));
+            vlog_set_loc(blob, vlog_loc(map));
+            vlog_add_param(map, blob);
+         }
       }
    }
 }
@@ -3006,8 +3205,8 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
    assert(vlog_kind(inst) == V_MOD_INST);
 
    // Annotation records from SDF files for this instance
-   if (ctx->sdf != NULL)
-      sdf_annot_instance(ctx->sdf, ctx->dotted, ei->body, ei->body);
+   const sdf_inst_t *sdf_inst =
+      elab_sdf_query(ctx->sdf, ctx->dotted, ei->body, ei->body);
 
    const int nports = vlog_ports(ei->body);
 
@@ -3306,7 +3505,7 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
       vlog_set_loc(map, where);
 
       if (!nocase)
-         elab_port_paths(map, port, ei->body);
+         elab_port_paths(map, port, i, ei->body, sdf_inst);
       else if (!opt_get_int(OPT_NO_SPECIFY)
                && vlog_subkind(port) == V_PORT_OUTPUT)
          elab_warn_vhdl_paths(port, ei->body);
@@ -4220,6 +4419,7 @@ typedef struct {
 static hset_t *elab_path_seen = NULL;
 static hash_t *elab_path_reach = NULL;
 static hash_t *elab_path_levels = NULL;
+static hset_t *elab_sdf_path_mods = NULL;
 
 static void elab_path_level(vlog_node_t mod, int bits)
 {
@@ -4248,6 +4448,8 @@ static void elab_path_apply(vlog_node_t body)
          flags |= VLOG_F_PATH_COMB;
       if (mask & 2)
          flags |= VLOG_F_PATH_ALL;
+      if (mask & 4)
+         flags |= VLOG_F_SDF_PATH;
       vlog_set_flags(body, flags);
    }
 }
@@ -4316,10 +4518,37 @@ static void elab_path_local_stmt_cb(vlog_node_t v, void *arg)
    }
 }
 
+static bool elab_module_has_any_path(vlog_node_t mod)
+{
+   if (vlog_kind(mod) != V_MODULE)
+      return false;
+
+   const int nstmts = vlog_stmts(mod);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(mod, i);
+      if (vlog_kind(s) != V_SPECIFY)
+         continue;
+
+      const int nspec = vlog_stmts(s);
+      for (int j = 0; j < nspec; j++) {
+         vlog_node_t p = vlog_stmt(s, j);
+         if (vlog_kind(p) == V_PATH && !(vlog_subkind(p) & V_PATH_PULSE))
+            return true;
+      }
+   }
+
+   return false;
+}
+
 static bool elab_module_own_paths(vlog_node_t mod)
 {
    if (vlog_kind(mod) != V_MODULE)
       return false;
+
+   if (elab_sdf_path_mods != NULL && hset_contains(elab_sdf_path_mods, mod)) {
+      elab_path_level(mod, 4);
+      return true;
+   }
 
    const int nstmts = vlog_stmts(mod);
    for (int i = 0; i < nstmts; i++) {
@@ -4337,6 +4566,49 @@ static bool elab_module_own_paths(vlog_node_t mod)
    }
 
    return false;
+}
+
+static void elab_sdf_path_scan(vlog_node_t mod, ident_t dotted,
+                               const elab_ctx_t *ctx, int depth)
+{
+   if (ctx->sdf == NULL || vlog_kind(mod) != V_MODULE || depth > 32)
+      return;
+
+   // At depth 0, collect any $sdf_annotate calls in the top module.
+   // For child modules, only query SDF when the module has specify paths
+   // that are all-zero in source (so SDF could activate them) and not yet
+   // marked in elab_sdf_path_mods.  This preserves --dump-sdf-records order
+   // for non-zero specify modules and avoids overhead when no SDF is active.
+   if (depth == 0
+       || (elab_module_has_any_path(mod) && !elab_module_own_paths(mod))) {
+      const sdf_inst_t *sdf = elab_sdf_query(ctx->sdf, dotted, mod, mod);
+      if (sdf != NULL && elab_module_has_any_path(mod)
+          && elab_sdf_has_nonzero_path(sdf)) {
+         if (elab_sdf_path_mods == NULL)
+            elab_sdf_path_mods = hset_new(32);
+         hset_insert(elab_sdf_path_mods, mod);
+      }
+   }
+
+   elab_path_scan_t sc = { .ctx = ctx };
+   vlog_visit_only(mod, elab_path_list_cb, &sc, V_INST_LIST);
+   for (unsigned i = 0; i < sc.insts.count; i++) {
+      vlog_node_t list = sc.insts.items[i].list;
+      vlog_node_t cmod = sc.insts.items[i].mod;
+      if (vlog_kind(cmod) != V_MODULE)
+         continue;
+
+      const int ninst = vlog_stmts(list);
+      for (int j = 0; j < ninst; j++) {
+         vlog_node_t inst = vlog_stmt(list, j);
+         if (vlog_kind(inst) != V_MOD_INST || !vlog_has_ident(inst)
+             || vlog_ranges(inst) > 0)
+            continue;
+         ident_t cdotted = ident_prefix(dotted, vlog_ident(inst), '.');
+         elab_sdf_path_scan(cmod, cdotted, ctx, depth + 1);
+      }
+   }
+   ACLEAR(sc.insts);
 }
 
 static void elab_path_mark_comb(vlog_node_t mod, const elab_ctx_t *ctx,
@@ -4586,8 +4858,12 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
    }
 
    if (ctx->config == NULL && !opt_get_int(OPT_NO_SPECIFY)
-       && vlog_kind(mod) == V_MODULE)
+       && vlog_kind(mod) == V_MODULE) {
+      if (ctx->sdf != NULL
+          && (elab_path_seen == NULL || !hset_contains(elab_path_seen, mod)))
+         elab_sdf_path_scan(mod, ndotted, ctx, 0);
       elab_path_scan(mod, ctx, 0);
+   }
 
    bool cover_made = false;
    // An instance clause of a configuration may bind the instances of
@@ -4683,6 +4959,16 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
       ei->chain = chain;
       ei->body = body;
       elab_path_apply(body);
+      if (ctx->sdf != NULL && !opt_get_int(OPT_NO_SPECIFY)
+          && vlog_kind(mod) == V_MODULE
+          && !(vlog_flags(body) & VLOG_F_PATH_ALL)
+          && elab_module_has_any_path(mod)) {
+         const sdf_inst_t *sdf = elab_sdf_query(ctx->sdf, new_ctx.dotted,
+                                                mod, body);
+         if (elab_sdf_has_nonzero_path(sdf))
+            vlog_set_flags(body, vlog_flags(body) | VLOG_F_PATH_ALL
+                           | VLOG_F_SDF_PATH);
+      }
 
       if (key != NULL)
          hash_put(ctx->iface_units, id, ei);
@@ -11909,6 +12195,31 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
    hash_free(ctx.iface_units);
    hset_free(ctx.iface_values);
    pool_free(ctx.pool);
+
+   if (elab_path_seen != NULL) {
+      hset_free(elab_path_seen);
+      elab_path_seen = NULL;
+   }
+   if (elab_path_reach != NULL) {
+      hash_free(elab_path_reach);
+      elab_path_reach = NULL;
+   }
+   if (elab_path_levels != NULL) {
+      hash_free(elab_path_levels);
+      elab_path_levels = NULL;
+   }
+   if (elab_sdf_path_mods != NULL) {
+      hset_free(elab_sdf_path_mods);
+      elab_sdf_path_mods = NULL;
+   }
+   if (elab_sdf_queried != NULL) {
+      hset_free(elab_sdf_queried);
+      elab_sdf_queried = NULL;
+   }
+   if (elab_sdf_cache != NULL) {
+      hash_free(elab_sdf_cache);
+      elab_sdf_cache = NULL;
+   }
 
    if (error_count() > 0) {
       if (has_vlog_root) {
