@@ -92,6 +92,7 @@ struct _search_path {
 };
 
 static lib_t          work = NULL;
+static lib_unit_t     lib_unit_missing;   // Negative-lookup sentinel in lib->lookup
 static bool           scan_mode = false;
 static ident_t       *scan_refs = NULL;
 static unsigned       scan_nrefs = 0, scan_maxrefs = 0;
@@ -222,6 +223,9 @@ static void lib_read_index(lib_t lib)
             *insert = new;
             insert = &(new->next);
          }
+
+         if (ghash_get(lib->lookup, name) == &lib_unit_missing)
+            ghash_put(lib->lookup, name, NULL);
       }
 
       ident_read_end(ictx);
@@ -426,7 +430,7 @@ static lib_unit_t *lib_put_aux(lib_t lib, object_t *object, bool dirty,
 
    bool fresh = false;
    lib_unit_t *where = ghash_get(lib->lookup, name);
-   if (where == NULL) {
+   if (where == NULL || where == &lib_unit_missing) {
       where = xcalloc(sizeof(lib_unit_t));
       fresh = true;
    }
@@ -837,15 +841,23 @@ static bool lib_unit_usable(lib_t lib, ident_t qual)
    // Loading a unit analysed using another standard revision is a fatal
    // error so check that without reading the whole unit
 
-   if (ghash_get(lib->lookup, qual) != NULL)
-      return true;   // Already loaded
+   lib_unit_t *lu = ghash_get(lib->lookup, qual);
+   if (lu == &lib_unit_missing)
+      return false;   // Known absent
+   else if (lu != NULL)
+      return true;    // Already loaded
 
    LOCAL_TEXT_BUF tb = tb_new();
    lib_encode_file_name(qual, tb);
 
    fbuf_t *f = lib_fbuf_open(lib, tb_get(tb), FBUF_IN, FBUF_CS_ADLER32);
-   if (f == NULL)
-      return true;   // Not found
+   if (f == NULL) {
+      if (lib_find_in_index(lib, qual) != NULL)
+         return true;   // Let lib_get_aux report corrupt library
+      if (lib->path != NULL)
+         ghash_put(lib->lookup, qual, &lib_unit_missing);
+      return false;   // Not found
+   }
 
    // Same layout as written by lib_save and object_write
    const uint8_t tag = read_u8(f);
@@ -1212,7 +1224,9 @@ static lib_unit_t *lib_get_aux(lib_t lib, ident_t ident)
    assert(lib != NULL);
 
    lib_unit_t *lu = ghash_get(lib->lookup, ident);
-   if (lu != NULL)
+   if (lu == &lib_unit_missing)
+      return NULL;
+   else if (lu != NULL)
       return lu;
 
    if (lib->path == NULL)   // Temporary library
@@ -1226,9 +1240,14 @@ static lib_unit_t *lib_get_aux(lib_t lib, ident_t ident)
 
    file_unlock(lib->lock_fd);
 
-   if (lu == NULL && lib_find_in_index(lib, ident) != NULL)
-      fatal("library %s corrupt: unit %s present in index but missing "
-            "on disk", istr(lib->name), istr(ident));
+   if (lu == NULL) {
+      if (lib_find_in_index(lib, ident) != NULL)
+         fatal("library %s corrupt: unit %s present in index but missing "
+               "on disk", istr(lib->name), istr(ident));
+
+      ghash_put(lib->lookup, ident, &lib_unit_missing);
+      return NULL;
+   }
 
    if (lu != NULL && !opt_get_int(OPT_IGNORE_TIME)) {
       bool stale = false;
@@ -1336,7 +1355,9 @@ timestamp_t lib_get_mtime(lib_t lib, ident_t ident)
    SCOPED_LIB_LOCK();
 
    lib_unit_t *lu = ghash_get(lib->lookup, ident);
-   if (lu != NULL)
+   if (lu == &lib_unit_missing)
+      return 0;
+   else if (lu != NULL)
       return lu->mtime;
 
    LOCAL_TEXT_BUF path = lib_file_path(lib, istr(ident));

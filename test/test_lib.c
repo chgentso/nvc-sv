@@ -518,6 +518,26 @@ START_TEST(test_deterministic_write)
 }
 END_TEST
 
+START_TEST(test_negative_lookup_cache)
+{
+   ident_t name = ident_new("TEST_LIB.LATE_UNIT");
+
+   // First and second lookups miss and populate the negative cache
+   ck_assert_ptr_eq(lib_get(work, name), NULL);
+   ck_assert_ptr_eq(lib_get(work, name), NULL);
+   ck_assert_uint_eq(lib_get_mtime(work, name), 0);
+
+   // Putting a unit under that name must replace the negative entry
+   make_new_arena();
+   tree_t ent = tree_new(T_ENTITY);
+   tree_set_ident(ent, name);
+   lib_put(work, ent);
+
+   ck_assert_ptr_eq(lib_get(work, name), ent);
+   ck_assert_uint_ne(lib_get_mtime(work, name), 0);
+}
+END_TEST
+
 Suite *get_lib_tests(void)
 {
    Suite *s = suite_create("lib");
@@ -532,6 +552,7 @@ Suite *get_lib_tests(void)
    tcase_add_test(tc_core, test_arena_grow);
 #endif
    tcase_add_test(tc_core, test_deterministic_write);
+   tcase_add_test(tc_core, test_negative_lookup_cache);
    suite_add_tcase(s, tc_core);
 
    return s;
