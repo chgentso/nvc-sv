@@ -556,11 +556,12 @@ typedef struct {
 } svsim_dnba_t;
 
 // The nets with an update due at one time: one kernel timeout each
-typedef struct {
-   rt_svsim_mgr_t *mgr;
-   uint64_t        when;
-   A(uint32_t)     nets;
-   A(svsim_dnba_t) nbas;   // Delayed non-blocking assignments, in order
+typedef struct _svsim_dslot {
+   rt_svsim_mgr_t       *mgr;
+   uint64_t              when;
+   A(uint32_t)           nets;
+   A(svsim_dnba_t)       nbas;   // Delayed non-blocking assignments, in order
+   struct _svsim_dslot  *all_next, **all_prev;   // Slots waiting for a timeout
 } svsim_dslot_t;
 
 typedef struct _svsim_census svsim_census_t;   // svsim-census-rt.h
@@ -843,6 +844,7 @@ struct _rt_svsim_mgr {
    ihash_t        *dly_slots;    // Time -> svsim_dslot_t with a timeout
    svsim_dslot_t  *dly_last_slot;// Cached slot for the most recent timestamp
    svsim_dslot_t  *dly_free_slot;// Reusable slot buffer across time steps
+   svsim_dslot_t  *dly_waiting;  // Every slot waiting for its timeout
    uint64_t        n_dly_sched;  // Updates scheduled
    uint64_t        n_dly_commit; // Updates made
 
@@ -909,6 +911,7 @@ struct _rt_svsim_mgr {
 
 static svsim_census_t *census_new(void);
 static void census_report(rt_svsim_mgr_t *mgr);
+static void census_free(svsim_census_t *c);
 static void svsim_delay_free(rt_svsim_mgr_t *mgr);
 // Iterates over the global nets on a kernel signal
 #define FOR_SIG_NETS(mgr, sig, g)                                        \
@@ -3126,6 +3129,10 @@ static void svsim_delay_timeout_cb(rt_model_t *m, void *arg)
    if (mgr->dly_last_slot == ds)
       mgr->dly_last_slot = NULL;
 
+   *(ds->all_prev) = ds->all_next;
+   if (ds->all_next != NULL)
+      ds->all_next->all_prev = ds->all_prev;
+
    if (mgr->finished) {
       svsim_snapshot_shadows(mgr);
       for (unsigned i = 0; i < ds->nets.count; i++) {
@@ -3174,6 +3181,11 @@ static svsim_dslot_t *svsim_dslot_get(rt_svsim_mgr_t *mgr, uint64_t when)
          ds = xcalloc(sizeof(svsim_dslot_t));
       ds->mgr  = mgr;
       ds->when = when;
+      ds->all_next = mgr->dly_waiting;
+      ds->all_prev = &(mgr->dly_waiting);
+      if (mgr->dly_waiting != NULL)
+         mgr->dly_waiting->all_prev = &(ds->all_next);
+      mgr->dly_waiting = ds;
       ihash_put(mgr->dly_slots, when, ds);
       model_set_timeout_cb(mgr->model, when, svsim_delay_timeout_cb, ds);
    }
@@ -3361,8 +3373,16 @@ static void svsim_apply_dnbas(rt_svsim_mgr_t *mgr)
 
 static void svsim_delay_free(rt_svsim_mgr_t *mgr)
 {
-   // Slots still waiting for their timeout belong to the kernel's event
-   // queue, freed with the model
+   // The kernel frees the timeouts of the slots still waiting but not the
+   // slots
+   for (svsim_dslot_t *ds = mgr->dly_waiting, *next; ds != NULL; ds = next) {
+      next = ds->all_next;
+      ACLEAR(ds->nets);
+      ACLEAR(ds->nbas);
+      free(ds);
+   }
+   mgr->dly_waiting = NULL;
+
    free(mgr->dly);
    mgr->dly = NULL;
    mgr->dly_last_slot = NULL;
@@ -7150,6 +7170,10 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
 
    if (mgr->cen != NULL && mgr->finished)
       census_report(mgr);
+   if (mgr->cen != NULL) {
+      census_free(mgr->cen);
+      mgr->cen = NULL;
+   }
 
    const char *stats = getenv("NVC_SVSIM_RTSTATS");
    if (stats != NULL && *stats != '\0' && *stats != '0' && mgr->finished) {

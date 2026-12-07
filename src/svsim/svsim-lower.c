@@ -2105,6 +2105,7 @@ static void build_cones(svsim_model_t *m)
 {
    const vlog_island_t *isl = m->isl;
 
+   free(m->proc_cone);   // A placeholder from the generate path
    m->proc_cone = xmalloc_array(MAX(1u, isl->nprocs), sizeof(uint32_t));
    hset_t *dead_gen = NULL;
 

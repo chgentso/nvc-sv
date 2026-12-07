@@ -94,6 +94,18 @@ static svsim_census_t *census_new(void)
    return c;
 }
 
+static void census_free(svsim_census_t *c)
+{
+   free(c->cone_local);
+   free(c->runs);
+   free(c->cycles);
+   free(c->changed);
+   free(c->marks);
+   free(c->ingress);
+   free(c->preload);
+   free(c);
+}
+
 static void census_after_finish(rt_svsim_mgr_t *mgr, const svsim_cref_t *cref,
                                 const uint32_t *rank, uint32_t ncomb)
 {
