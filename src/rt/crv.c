@@ -16,6 +16,8 @@
 //
 
 #include "util.h"
+#include "array.h"
+#include "thread.h"
 #include "rt/crv.h"
 #include "rt/crv-priv.h"
 #include "rt/crv-bdd.h"
@@ -490,6 +492,30 @@ void crv_var_fix(crv_t *c, crv_var_t v)
       cv->wfixed = true;
 }
 
+// The state of a randc variable is held in the object, which the garbage
+// collector does not tell us about, so keep a list to release at exit
+static A(void *) randc_all = AINIT;
+static nvc_lock_t randc_lock = 0;
+
+static void *randc_register(void *rc)
+{
+   SCOPED_LOCK(randc_lock);
+   APUSH(randc_all, rc);
+   return rc;
+}
+
+void crv_free_randc(void)
+{
+   SCOPED_LOCK(randc_lock);
+   for (unsigned i = 0; i < randc_all.count; i++) {
+      randc_t *rc = randc_all.items[i];
+      if (rc->n == 0)
+         free(rc->used);   // Only a wide variable has the hash table
+      free(rc);
+   }
+   ACLEAR(randc_all);
+}
+
 void crv_var_randc(crv_t *c, crv_var_t v, uint64_t *state)
 {
    cvar_t *cv = &c->vars[v];
@@ -498,7 +524,7 @@ void crv_var_randc(crv_t *c, crv_var_t v, uint64_t *state)
 
    if (cv->width > 16) {
       if (*state == 0)
-         *state = (uint64_t)(uintptr_t)xcalloc(sizeof(randc_t));
+         *state = (uint64_t)(uintptr_t)randc_register(xcalloc(sizeof(randc_t)));
       cv->rc = state;
       return;
    }
@@ -509,7 +535,7 @@ void crv_var_randc(crv_t *c, crv_var_t v, uint64_t *state)
       rc->n = rc->left = n;
       for (uint32_t i = 0; i < n; i++)
          rc->vals[i] = rc->vals[n + i] = i;
-      *state = (uint64_t)(uintptr_t)rc;
+      *state = (uint64_t)(uintptr_t)randc_register(rc);
    }
    cv->rc = state;
 }

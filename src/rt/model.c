@@ -38,6 +38,7 @@
 #include "rt/heap.h"
 #include "rt/island.h"
 #include "rt/model.h"
+#include "rt/crv.h"
 #include "rt/mtprof.h"
 #include "rt/pathstage.h"
 #include "rt/random.h"
@@ -1151,6 +1152,8 @@ static void cleanup_scope(rt_model_t *m, rt_scope_t *scope)
 static void sv_poll_free(void);
 static void sv_mforce_free(rt_model_t *m);
 
+static void sv_groups_free(void);
+
 void model_free(rt_model_t *m)
 {
    cover_remove_flush_cb(m->cover, model_flush_cover_cb, m);
@@ -1161,14 +1164,27 @@ void model_free(rt_model_t *m)
    }
 
    sv_poll_free();
+   sv_groups_free();
+   crv_free_randc();
    sv_mforce_free(m);
    for (rt_mixed_bridge_t *b = m->mixed_bridges, *tmp; b; b = tmp) {
       tmp = b->next;
+      cleanup_signal(m, b->vhdl_sig);   // The proxy is in no scope
       free(b);
    }
    m->mixed_bridges = NULL;
    free(m->sva_procs);
    free(m->deferred);
+   for (unsigned i = 0; m->triggertab != NULL && i < m->triggertab_size; i++) {
+      // The triggers are static but the list of what waits on one is not
+      for (rt_trigger_t *t = m->triggertab[i]; t; t = t->chain) {
+         if (t->pending != NULL && pointer_tag(t->pending) == 0) {
+            rt_pending_t *p = t->pending;
+            free(p->index);
+            free(p);
+         }
+      }
+   }
    free(m->triggertab);
 
    for (rt_packed_force_t *pf = m->packed_force_list, *tmp; pf; pf = tmp) {
@@ -1300,6 +1316,19 @@ void model_free(rt_model_t *m)
       m->samplers = next;
    }
 
+   // Deposits still waiting in a queue when the simulation stopped
+   deferq_t *packed_qs[] = { &m->nonblockq, &m->driverq, &m->next_driverq };
+   for (int i = 0; i < ARRAY_LEN(packed_qs); i++) {
+      for (unsigned j = 0; j < packed_qs[i]->count; j++) {
+         const defer_task_t *t = &(packed_qs[i]->tasks[j]);
+         if (t->fn == async_packed_deposit) {
+            rt_packed_sched_t *ps = t->arg;
+            free(ps->abits);
+            free(ps);
+         }
+      }
+   }
+
    free(m->procq.tasks);
    free(m->spawnq.tasks);
    free(m->next_procq.tasks);
@@ -1317,6 +1346,8 @@ void model_free(rt_model_t *m)
 
    for (rt_watch_t *it = m->watches, *tmp; it; it = tmp) {
       tmp = it->chain_all;
+      if (it->owns_user)
+         free(it->user_data);
       free(it);
    }
 
@@ -4989,8 +5020,11 @@ static void async_watch_callback(rt_model_t *m, void *arg)
    assert(w->wakeable.pending);
    w->wakeable.pending = false;
 
-   if (w->wakeable.zombie)
+   if (w->wakeable.zombie) {
+      if (w->owns_user)
+         free(w->user_data);
       free(w);
+   }
    else if (unlikely(mtp.on)) {
       const mtp_phase_t ph = mtp_classify_fn((void *)w->fn, MTP_WATCH);
       const mtp_phase_t prev = mtp_enter(ph);
@@ -5187,8 +5221,11 @@ static void async_edge_callback(rt_model_t *m, void *arg)
    const bool edge = w->edge_seen;
    w->edge_seen = false;
 
-   if (w->wakeable.zombie)
+   if (w->wakeable.zombie) {
+      if (w->owns_user)
+         free(w->user_data);
       free(w);
+   }
    else if (m->now == 0)
       (*w->fn)(m->now, w->signals[0], w, w->user_data);
    else
@@ -8682,8 +8719,11 @@ void watch_free(rt_model_t *m, rt_watch_t *w)
 
    if (w->wakeable.pending)
       w->wakeable.zombie = true;   // Will be freed in callback
-   else
+   else {
+      if (w->owns_user)
+         free(w->user_data);
       free(w);
+   }
 }
 
 void model_set_event_cb(rt_model_t *m, rt_signal_t *s, int offset,
@@ -11493,9 +11533,27 @@ typedef struct {
 } sv_named_t;
 
 static A(sv_named_t) sv_named_groups = AINIT;
+static A(sv_group_t *) sv_all_groups = AINIT;
+
+static void sv_groups_free(void)
+{
+   // Forked children can still be running when the simulation ends
+   for (int i = 0; i < sv_all_groups.count; i++)
+      free(sv_all_groups.items[i]);
+
+   ACLEAR(sv_all_groups);
+   ACLEAR(sv_named_groups);
+}
 
 static void sv_group_free(sv_group_t *g)
 {
+   for (int i = 0; i < sv_all_groups.count; i++) {
+      if (sv_all_groups.items[i] == g) {
+         sv_all_groups.items[i] = sv_all_groups.items[--sv_all_groups.count];
+         break;
+      }
+   }
+
    for (int i = 0; i < sv_named_groups.count; i++) {
       if (sv_named_groups.items[i].group == g) {
          sv_named_groups.items[i] = sv_named_groups.items[--sv_named_groups.count];
@@ -14154,6 +14212,7 @@ static void async_spawn_process(rt_model_t *m, void *arg)
 void *x_sv_fork_begin(void)
 {
    sv_group_t *g = xcalloc(sizeof(sv_group_t));
+   APUSH(sv_all_groups, g);
    rt_proc_t *proc = get_active_proc();
    g->parent = proc != NULL ? sv_task_for(proc) : NULL;
    return g;

@@ -356,6 +356,7 @@ typedef struct _rt_watch {
    bool            inline_edge;
    bool            edge_seen;
    bool            inline_svsim_input;
+   bool            owns_user;     // user_data is released with the watch
    bool            track_range;   // Record the nexuses which had events
    uint32_t        range_lo;      // First element of those nexuses
    uint32_t        range_hi;      // One past the last

@@ -76,6 +76,7 @@ void crv_var_fix(crv_t *c, crv_var_t v);
 // must be passed again on the next call for this variable and object: the
 // solver keeps the cycle there and it is never freed.
 void crv_var_randc(crv_t *c, crv_var_t v, uint64_t *state);
+void crv_free_randc(void);
 
 // Solves of a solver in trial mode draw randc values without taking them
 // from the cycle, so the same value may be drawn again by the next solve.

@@ -359,6 +359,7 @@ void x_cover_setup_toggle_cb(sig_shared_t *ss, uint32_t offset, int32_t count,
    td->verilog  = verilog;
 
    rt_watch_t *w = watch_new(m, fn, td, WATCH_EVENT, 1);
+   w->owns_user = true;
    model_set_event_cb(m, s, offset, count, w);
 }
 
