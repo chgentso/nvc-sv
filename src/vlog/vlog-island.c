@@ -5525,12 +5525,20 @@ static void check_all_procs(analyze_ctx_t *ctx)
       pm->rst_sig_idx = -1;
       pm->island_idx = -1;
 
-      if (k == V_ASSIGN)
+      if (body_paths)
+         pm->eject_reason = IPROC_EJ_SVA_KERNEL;
+      else if (k == V_ASSIGN)
          check_assign_proc(ctx, pm, s);
       else if (k == V_ALWAYS)
          check_always_proc(ctx, pm, s);
       else
          pm->eject_reason = IPROC_EJ_UNSUPPORTED_STMT;
+
+      if (path_kernel == 1 && pm->eligible
+          && (pm->kind == IPROC_ASSIGN || pm->kind == IPROC_COMB)) {
+         pm->eligible = false;
+         pm->eject_reason = IPROC_EJ_SVA_KERNEL;
+      }
 
       if (!pm->eligible) {
          ACLEAR(pm->reads);

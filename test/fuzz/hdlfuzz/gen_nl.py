@@ -291,11 +291,15 @@ module fz_lut2p #(parameter [3:0] init = 4'h0) (output o, input i0, i1);
   reg [3:0] init_r = init;
   reg o_r;
   assign o = o_r;
-  always @(i0 or i1)
-    if ((i0 ^ i1) === 1'b0 || (i0 ^ i1) === 1'b1)
-      o_r = init_r[{i1, i0}];
-    else
-      o_r = 1'bx;
+  generate
+    if (1) begin : g_lut
+      always @(i0 or i1)
+        if ((i0 ^ i1) === 1'b0 || (i0 ^ i1) === 1'b1)
+          o_r = init_r[{i1, i0}];
+        else
+          o_r = 1'bx;
+    end
+  endgenerate
   specify
     if (i1) (i0 => o) = (0.05, 0.1);
     ifnone (i0 => o) = (0.2, 0.15);
