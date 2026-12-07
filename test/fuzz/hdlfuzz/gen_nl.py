@@ -593,6 +593,15 @@ class NlGen:
                [n for n in self.c if n not in self.act_clk]
         return self.rng.choice(pool)
 
+    def check_net(self):
+        """A net for the data pin of a cell with timing checks: S1C reports
+        every violation, and a net that changes more than once in a time
+        step (a RAM read, say, whose address bits arrive in two phases) may
+        or may not glitch to a value that violates a check (LRM 4.7), so
+        only nets that change once per time step"""
+        pool = [n for n, dp in self.q if dp < 2 and n not in self.act_clk]
+        return self.rng.choice(pool) if pool else self.safe_net()
+
     def inst(self, module, ports, params=()):
         self.n += 1
         label = "u%d_%s" % (self.n, module[3:])
@@ -616,7 +625,16 @@ class NlGen:
             def out(ins):
                 return self.net("l", "q", max(dp for _, dp in ins) + 1)
         else:
+            # The SDF tiers compare the time of a path output, which follows
+            # the youngest source event: a source that may glitch in a time
+            # step (a carry ripple, a RAM read) may or may not show the
+            # event before it settles (LRM 4.7), so only nets that change
+            # once per time step
+            cand = [(n, dp) for n, dp in self.q if dp < 2] if self.sdf else []
+
             def pick(k):
+                if len(cand) >= 4:
+                    return [r.choice(cand) for _ in range(k)]
                 return [(self.any_net(), 0) for _ in range(k)]
 
             def out(ins):
@@ -663,7 +681,7 @@ class NlGen:
 
     def flop(self, ce, rst):
         r = self.rng
-        d = self.safe_net()
+        d = self.check_net() if self.sdf == "C" else self.safe_net()
         q = self.net("q", "q")
         self.delayed_q.append(q)
         if r.chance(20):
