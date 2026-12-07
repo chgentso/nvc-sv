@@ -24,6 +24,10 @@ endmodule
 module s_vec2 (output [1:0] y, input a);
   assign y = {a, ~a};
 endmodule
+
+module s_invec (output [1:0] y, input [1:0] a);
+  assign y = a;
+endmodule
 EOF2
 
 cat >tb.sv <<'EOF2'
@@ -33,6 +37,7 @@ module top;
   reg a = 0, b = 0;
   wire w_drv, w_other, w_hi, w_lo;
   wire yp0, yp1, yp2, yic_ok, yic_no, yic_vec, ynd, yinc, yrej;
+  wire [1:0] ycat;
 
   // Drivers for INTERCONNECT tests
   s_plain u_drv   (.y(w_drv),   .a(a));
@@ -58,6 +63,9 @@ module top;
   // Inertial pulse rejection (reject = delay = 10ns)
   s_plain u_rej (.y(yrej), .a(w_drv));
 
+  // PORT on multi-bit input port connected to a concatenation actual
+  s_invec u_cat (.y(ycat), .a({1'b0, w_drv}));
+
   always @(yp0)     $display("%0t yp0=%b",     $time, yp0);
   always @(yp1)     $display("%0t yp1=%b",     $time, yp1);
   always @(yp2)     $display("%0t yp2=%b",     $time, yp2);
@@ -67,6 +75,7 @@ module top;
   always @(ynd)     $display("%0t ynd=%b",     $time, ynd);
   always @(yinc)    $display("%0t yinc=%b",    $time, yinc);
   always @(yrej)    $display("%0t yrej=%b",    $time, yrej);
+  always @(ycat[0]) $display("%0t ycat0=%b",   $time, ycat[0]);
 
   initial begin
     // Step 1: rising edge at 100ns
@@ -104,6 +113,8 @@ cat >ann.sdf <<'EOF2'
     (DELAY (INCREMENT (PORT a (-8) (4)))))
   (CELL (CELLTYPE "s_plain") (INSTANCE u_rej)
     (DELAY (ABSOLUTE (PORT a (10)))))
+  (CELL (CELLTYPE "s_invec") (INSTANCE u_cat)
+    (DELAY (ABSOLUTE (PORT a (7) (5)))))
 )
 EOF2
 
@@ -156,6 +167,9 @@ fi
 #   12ns pulse at 400ns..412ns must pass (410000 yrej=1, 422000 yrej=0)
 grep -qx '410000 yrej=1' ref.txt
 grep -qx '422000 yrej=0' ref.txt
+# u_cat (PORT 7/5 on concat actual {1'b0, w_drv}): 107ns rise, 205ns fall
+grep -qx '107000 ycat0=1' ref.txt
+grep -qx '205000 ycat0=0' ref.txt
 
 # 2. --sdf-records round-trip
 nvc -e --sdf=ann.sdf --dump-sdf-records top >ann.rec

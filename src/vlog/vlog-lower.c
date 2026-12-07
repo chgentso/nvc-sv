@@ -42608,7 +42608,7 @@ static void vlog_lower_port_map(vlog_gen_t *g, vlog_node_t v)
       fatal_at(vlog_loc(v), "sorry, a net of a user-defined net type "
                "cannot be connected through a module port");
 
-   if (vlog_params(v) > 0) {
+   if (vlog_params(v) > 0 && vlog_subkind(port) == V_PORT_OUTPUT) {
       vlog_lower_port_paths(g, v);
       return;
    }
