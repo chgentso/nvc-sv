@@ -3538,6 +3538,24 @@ static void island_refresh_domain_descs(rt_island_t *isl)
 
       if (!isl->is_vhdl)
          island_merge_ff_runs(dom);
+      else {
+         const uint32_t lim = MIN(dom->n_write_sigs, 62u);
+         bool all_2s_1w = (lim > 0);
+         bool all_sl9 = (lim > 0);
+         const uint16_t k2s = RT_IFF_STD_LOGIC9 | RT_IFF_SPARSE_RAM
+            | RT_IFF_SPEC_ROWF | RT_IFF_TWO_STATE;
+         const uint16_t ksl = RT_IFF_STD_LOGIC9 | RT_IFF_SPARSE_RAM
+            | RT_IFF_SPEC_ROWF;
+         for (uint32_t j = 0; j < lim && (all_2s_1w || all_sl9); j++) {
+            const rt_island_ff_desc_t *fd = &(dom->ff_descs[j]);
+            if ((fd->flags & k2s) != RT_IFF_TWO_STATE || fd->count != 1u)
+               all_2s_1w = false;
+            if ((fd->flags & ksl) != RT_IFF_STD_LOGIC9)
+               all_sl9 = false;
+         }
+         dom->vhdl_ff_kind = all_2s_1w ? RT_VHDL_FF_TWO_STATE_1W
+            : (all_sl9 ? RT_VHDL_FF_STD_LOGIC9 : RT_VHDL_FF_GENERIC);
+      }
    }
 }
 
@@ -14601,6 +14619,86 @@ static inline void island_commit_vhdl_desc(rt_model_t *m, rt_island_t *isl,
 
 static void island_spec_ff_unhold(rt_island_domain_t *dom);
 
+static inline __attribute__((always_inline)) bool
+island_commit_bytes_vhdl(uint8_t * restrict dst,
+                         const uint8_t * restrict src, size_t n)
+{
+   if (n == 1) {
+      if (*dst != *src) {
+         *dst = *src;
+         return true;
+      }
+      return false;
+   }
+   if (n == 2) {
+      uint16_t d2, s2;
+      memcpy(&d2, dst, 2);
+      memcpy(&s2, src, 2);
+      if (d2 != s2) {
+         memcpy(dst, &s2, 2);
+         return true;
+      }
+      return false;
+   }
+   if (n == 4) {
+      uint32_t d4, s4;
+      memcpy(&d4, dst, 4);
+      memcpy(&s4, src, 4);
+      if (d4 != s4) {
+         memcpy(dst, &s4, 4);
+         return true;
+      }
+      return false;
+   }
+   if (n == 8) {
+      uint64_t d8, s8;
+      memcpy(&d8, dst, 8);
+      memcpy(&s8, src, 8);
+      if (d8 != s8) {
+         memcpy(dst, &s8, 8);
+         return true;
+      }
+      return false;
+   }
+   if (n == 16) {
+      uint64_t d0, d1, s0, s1;
+      memcpy(&d0, dst, 8);     memcpy(&d1, dst + 8, 8);
+      memcpy(&s0, src, 8);     memcpy(&s1, src + 8, 8);
+      if (((d0 ^ s0) | (d1 ^ s1)) != 0) {
+         memcpy(dst, &s0, 8);  memcpy(dst + 8, &s1, 8);
+         return true;
+      }
+      return false;
+   }
+   if (n == 32) {
+      uint64_t d0, d1, d2, d3, s0, s1, s2, s3;
+      memcpy(&d0, dst, 8);      memcpy(&d1, dst + 8, 8);
+      memcpy(&d2, dst + 16, 8); memcpy(&d3, dst + 24, 8);
+      memcpy(&s0, src, 8);      memcpy(&s1, src + 8, 8);
+      memcpy(&s2, src + 16, 8); memcpy(&s3, src + 24, 8);
+      if (((d0 ^ s0) | (d1 ^ s1) | (d2 ^ s2) | (d3 ^ s3)) != 0) {
+         memcpy(dst, &s0, 8);      memcpy(dst + 8, &s1, 8);
+         memcpy(dst + 16, &s2, 8); memcpy(dst + 24, &s3, 8);
+         return true;
+      }
+      return false;
+   }
+   if (n == 64) {
+      const uint64_t *dp = (const uint64_t *)dst;
+      const uint64_t *sp = (const uint64_t *)src;
+      uint64_t diff = (dp[0] ^ sp[0]) | (dp[1] ^ sp[1])
+         | (dp[2] ^ sp[2]) | (dp[3] ^ sp[3])
+         | (dp[4] ^ sp[4]) | (dp[5] ^ sp[5])
+         | (dp[6] ^ sp[6]) | (dp[7] ^ sp[7]);
+      if (diff != 0) {
+         memcpy(dst, src, 64);
+         return true;
+      }
+      return false;
+   }
+   return island_commit_bytes_other(dst, src, n);
+}
+
 static void island_commit_vhdl_domain_mask(rt_model_t *m,
                                            rt_island_domain_t *dom,
                                            uint64_t dmask,
@@ -14620,41 +14718,89 @@ static void island_commit_vhdl_domain_mask(rt_model_t *m,
          return;
       uint8_t * restrict state = isl->state;
       const uint8_t * restrict next_state = isl->next_state;
-      while (bits != 0) {
-         const uint32_t j = (uint32_t)__builtin_ctzll(bits);
-         bits &= bits - 1u;
-         if (likely(j < n_write)) {
-            const rt_island_ff_desc_t *d = &(descs[j]);
-            ISTAT(island_stats.ff_visited++;
-                  if (d->flags & RT_IFF_STD_LOGIC9) {
+      if (dom->vhdl_ff_kind == RT_VHDL_FF_TWO_STATE_1W) {
+         while (bits != 0) {
+            const uint32_t j = (uint32_t)__builtin_ctzll(bits);
+            bits &= bits - 1u;
+            if (likely(j < n_write)) {
+               const rt_island_ff_desc_t *d = &(descs[j]);
+               ISTAT(island_stats.ff_visited++);
+               uint64_t *dst = (uint64_t *)(state + d->a_off);
+               const uint64_t nv = *(const uint64_t *)(next_state + d->a_off);
+               if (*dst != nv) {
+                  *dst = nv;
+                  ISTAT(island_stats.ff_changed++);
+                  if (d->flags & RT_IFF_ACT)
+                     state[d->sig_idx] = 1;
+                  if (d->flags & RT_IFF_COMB_READ)
+                     comb_need_eval = true;
+                  if (unlikely(d->flags & RT_IFF_HAS_NOTIFY))
+                     island_notify_vhdl_ff_desc(m, isl, d);
+               }
+            }
+         }
+      }
+      else if (dom->vhdl_ff_kind == RT_VHDL_FF_STD_LOGIC9) {
+         while (bits != 0) {
+            const uint32_t j = (uint32_t)__builtin_ctzll(bits);
+            bits &= bits - 1u;
+            if (likely(j < n_write)) {
+               const rt_island_ff_desc_t *d = &(descs[j]);
+               ISTAT(island_stats.ff_visited++;
                      island_stats.ff_stdlogic++;
                      if (!(d->flags & (RT_IFF_ACT | RT_IFF_HAS_NOTIFY)))
-                        island_stats.ff_sl_plain++;
-                  });
-            bool changed;
-            if (likely(d->flags & RT_IFF_STD_LOGIC9))
-               changed = island_commit_bytes(state + d->a_off,
-                                             next_state + d->a_off,
-                                             d->count);
-            else if (d->flags & RT_IFF_SPARSE_RAM) {
-               island_commit_sparse_log(m, isl, false, &comb_need_eval);
-               continue;
+                        island_stats.ff_sl_plain++);
+               if (island_commit_bytes_vhdl(state + d->a_off,
+                                            next_state + d->a_off,
+                                            d->count)) {
+                  ISTAT(island_stats.ff_changed++);
+                  if (d->flags & RT_IFF_ACT)
+                     state[d->sig_idx] = 1;
+                  if (d->flags & RT_IFF_COMB_READ)
+                     comb_need_eval = true;
+                  if (unlikely(d->flags & RT_IFF_HAS_NOTIFY))
+                     island_notify_vhdl_ff_desc(m, isl, d);
+               }
             }
-            else if (unlikely((d->flags & (RT_IFF_SPEC_ROWF | RT_IFF_SYNC_OUT))
-                              == (RT_IFF_SPEC_ROWF | RT_IFF_SYNC_OUT))) {
-               island_commit_vhdl_rowf(m, isl, d, &comb_need_eval);
-               continue;
-            }
-            else
-               changed = island_commit_words(isl, d);
-            if (changed) {
-               ISTAT(island_stats.ff_changed++);
-               if (d->flags & RT_IFF_ACT)
-                  isl->state[d->sig_idx] = 1;
-               if (d->flags & RT_IFF_COMB_READ)
-                  comb_need_eval = true;
-               if (unlikely(d->flags & RT_IFF_HAS_NOTIFY))
-                  island_notify_vhdl_ff_desc(m, isl, d);
+         }
+      }
+      else {
+         while (bits != 0) {
+            const uint32_t j = (uint32_t)__builtin_ctzll(bits);
+            bits &= bits - 1u;
+            if (likely(j < n_write)) {
+               const rt_island_ff_desc_t *d = &(descs[j]);
+               ISTAT(island_stats.ff_visited++;
+                     if (d->flags & RT_IFF_STD_LOGIC9) {
+                        island_stats.ff_stdlogic++;
+                        if (!(d->flags & (RT_IFF_ACT | RT_IFF_HAS_NOTIFY)))
+                           island_stats.ff_sl_plain++;
+                     });
+               bool changed;
+               if (likely(d->flags & RT_IFF_STD_LOGIC9))
+                  changed = island_commit_bytes_vhdl(state + d->a_off,
+                                                     next_state + d->a_off,
+                                                     d->count);
+               else if (d->flags & RT_IFF_SPARSE_RAM) {
+                  island_commit_sparse_log(m, isl, false, &comb_need_eval);
+                  continue;
+               }
+               else if (unlikely((d->flags & (RT_IFF_SPEC_ROWF | RT_IFF_SYNC_OUT))
+                                 == (RT_IFF_SPEC_ROWF | RT_IFF_SYNC_OUT))) {
+                  island_commit_vhdl_rowf(m, isl, d, &comb_need_eval);
+                  continue;
+               }
+               else
+                  changed = island_commit_words(isl, d);
+               if (changed) {
+                  ISTAT(island_stats.ff_changed++);
+                  if (d->flags & RT_IFF_ACT)
+                     state[d->sig_idx] = 1;
+                  if (d->flags & RT_IFF_COMB_READ)
+                     comb_need_eval = true;
+                  if (unlikely(d->flags & RT_IFF_HAS_NOTIFY))
+                     island_notify_vhdl_ff_desc(m, isl, d);
+               }
             }
          }
       }

@@ -371,6 +371,10 @@ typedef struct _rt_island_sig {
    bool                    comb_known;
 } rt_island_sig_t;
 
+#define RT_VHDL_FF_GENERIC      0
+#define RT_VHDL_FF_TWO_STATE_1W 1
+#define RT_VHDL_FF_STD_LOGIC9   2
+
 typedef struct _rt_island_domain {
    // Fields used on every clock edge first
    struct _rt_island        *isl;
@@ -379,6 +383,7 @@ typedef struct _rt_island_domain {
    bool                      clk_posedge;
    bool                      rst_posedge;
    uint8_t                   edge_flags;
+   uint8_t                   vhdl_ff_kind;
    uint8_t                   prev_clk;
    uint8_t                   prev_rst;
    bool                      in_sample_q;
