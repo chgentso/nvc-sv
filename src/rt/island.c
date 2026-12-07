@@ -718,6 +718,19 @@ typedef struct {
    uint64_t        dom_commits;   // Island domains committed
    uint64_t        dom_fast;      // Of them sampled from a packed entry
    uint64_t        dom_packed;    // Committed by a packed program
+   uint64_t        fb_calls;      // island_check_feedback calls
+   uint64_t        fb_checked;    // Feedback signals compared
+   uint64_t        fb_changed;    // Feedback signals changed
+   uint64_t        fb_reruns;     // Feedback calls that differed
+   uint64_t        ext_checked;   // External output descriptors visited
+   uint64_t        ext_sched;     // External outputs actually scheduled/synced
+   uint64_t        ff_visited;    // VHDL FF commit descriptors visited
+   uint64_t        ff_changed;    // VHDL FF commit descriptors changed
+   uint64_t        ff_stdlogic;   // VHDL FF std_logic9 descriptors visited
+   uint64_t        ff_sl_plain;   // VHDL FF std_logic9 without ACT/NOTIFY
+   uint64_t        comb_act_calls;// VHDL act_on comb calls
+   uint64_t        comb_no_chg;   // act_on comb calls with !all and no change byte
+   uint64_t        comb_all_skip; // act_on comb calls where 0 processes ran
    int64_t         now;
    uint32_t        delta;
    island_istat_t *isl;
@@ -897,6 +910,37 @@ static void island_stats_report(rt_island_mgr_t *mgr)
    printf("ISLAND_STATS: packed domains: %.1f%% of samples, %.1f%% of commits\n",
           100.0 * st->dom_fast / MAX(st->dom_samples, 1u),
           100.0 * st->dom_packed / MAX(st->dom_commits, 1u));
+   if (st->fb_calls > 0 || st->ext_checked > 0 || st->ff_visited > 0
+       || st->comb_act_calls > 0) {
+      printf("ISLAND_STATS: feedback: %" PRIu64 " calls, %" PRIu64
+             " checked (%.2f/call), %" PRIu64 " changed (%.2f%%), %" PRIu64
+             " reruns (%.1f%%)\n",
+             st->fb_calls, st->fb_checked,
+             st->fb_checked / (double)MAX(st->fb_calls, 1u),
+             st->fb_changed,
+             100.0 * st->fb_changed / MAX(st->fb_checked, 1u),
+             st->fb_reruns,
+             100.0 * st->fb_reruns / MAX(st->fb_calls, 1u));
+      printf("ISLAND_STATS: ext outputs: %" PRIu64 " checked, %" PRIu64
+             " scheduled (%.2f%%)\n",
+             st->ext_checked, st->ext_sched,
+             100.0 * st->ext_sched / MAX(st->ext_checked, 1u));
+      printf("ISLAND_STATS: vhdl ff commit: %" PRIu64 " visited, %" PRIu64
+             " changed (%.2f%%), %" PRIu64 " std_logic9 (%.1f%%, %" PRIu64
+             " plain %.1f%%)\n",
+             st->ff_visited, st->ff_changed,
+             100.0 * st->ff_changed / MAX(st->ff_visited, 1u),
+             st->ff_stdlogic,
+             100.0 * st->ff_stdlogic / MAX(st->ff_visited, 1u),
+             st->ff_sl_plain,
+             100.0 * st->ff_sl_plain / MAX(st->ff_visited, 1u));
+      printf("ISLAND_STATS: vhdl comb act: %" PRIu64 " calls, %" PRIu64
+             " no-change-byte (%.2f%%), %" PRIu64 " all-skipped (%.2f%%)\n",
+             st->comb_act_calls, st->comb_no_chg,
+             100.0 * st->comb_no_chg / MAX(st->comb_act_calls, 1u),
+             st->comb_all_skip,
+             100.0 * st->comb_all_skip / MAX(st->comb_act_calls, 1u));
+   }
 
    qsort(bodies, n_bodies, sizeof(island_istat_body_t), island_istat_body_cmp);
    jit_t *jit = rt_island_model_jit(mgr->model);
@@ -6144,6 +6188,8 @@ static bool island_sig_buf_differs(const uint8_t *a_base, const uint8_t *b_base,
 
 static bool island_check_feedback(rt_island_t *isl)
 {
+   ISTAT(island_stats.fb_calls++;
+         island_stats.fb_checked += isl->n_fb_sigs);
    bool changed = false;
    for (uint32_t j = 0; j < isl->n_fb_sigs; j++) {
       const rt_island_sig_t *s = &(isl->sigs[isl->fb_sigs[j]]);
@@ -6151,10 +6197,14 @@ static bool island_check_feedback(rt_island_t *isl)
          island_copy_sig_buf(isl->fb_shadow, isl->state, s);
          island_act_mark(isl, isl->fb_sigs[j]);
          changed = true;
+         ISTAT(island_stats.fb_changed++);
       }
    }
-   if (changed && unlikely(island_act_stats) && isl->act_on)
-      island_act_info(isl)->fb_reruns++;
+   if (changed) {
+      ISTAT(island_stats.fb_reruns++);
+      if (unlikely(island_act_stats) && isl->act_on)
+         island_act_info(isl)->fb_reruns++;
+   }
    return changed;
 }
 
@@ -6337,6 +6387,21 @@ static inline void island_act_prepare(rt_island_t *isl)
       || !island_act_enabled;
    ai->all = false;
    isl->state[RT_ISLAND_ACT_ALL(isl->nsigs)] = all;
+
+   if (unlikely(island_stats_on)) {
+      island_stats.comb_act_calls++;
+      if (!all) {
+         bool any_chg = false;
+         for (uint32_t j = 0; j < isl->nsigs; j++) {
+            if (isl->state[j] != 0) {
+               any_chg = true;
+               break;
+            }
+         }
+         if (!any_chg)
+            island_stats.comb_no_chg++;
+      }
+   }
 
    if (unlikely(island_act_check))
       island_act_verify(isl, all);
@@ -12406,7 +12471,16 @@ static bool island_call_comb_act(jit_t *jit, rt_model_t *m, rt_island_t *isl,
                                  tlab_t *tlab)
 {
    island_act_prepare(isl);
+   uint64_t ran_before = 0;
+   if (unlikely(island_stats_on && island_act_stats))
+      ran_before = *(const uint64_t *)(isl->state + RT_ISLAND_ACT_CNT(isl->nsigs));
    const bool ok = island_call_comb_raw(jit, m, isl, tlab);
+   if (unlikely(island_stats_on && island_act_stats)) {
+      const uint64_t ran_after =
+         *(const uint64_t *)(isl->state + RT_ISLAND_ACT_CNT(isl->nsigs));
+      if (ran_after == ran_before)
+         island_stats.comb_all_skip++;
+   }
    island_act_done(isl);
    return ok;
 }
@@ -12488,10 +12562,13 @@ static inline void island_flush_comb_out_sig(rt_model_t *m, rt_island_t *isl,
       s->flags |= RT_ISIG_VHDL_SCHED;
       if (island_out_memo_ok(isl, s) && island_out_memo_hit(isl, s))
          return;
+      ISTAT(island_stats.ext_sched++);
       island_sched_out_sig(m, isl, s);
    }
-   else
+   else {
+      ISTAT(island_stats.ext_sched++);
       island_sync_out_sig(m, isl, s);
+   }
 }
 
 static inline void island_flush_ext_outs(rt_model_t *m, rt_island_t *isl)
@@ -12499,6 +12576,7 @@ static inline void island_flush_ext_outs(rt_model_t *m, rt_island_t *isl)
    const uint32_t n_ext = isl->n_ext_out_descs;
    if (n_ext == 0)
       return;
+   ISTAT(island_stats.ext_checked += n_ext);
    const rt_island_ext_out_desc_t *ed = isl->ext_out_descs;
    const bool can_delta = model_can_create_delta(m);
    for (uint32_t j = 0; j < n_ext; j++, ed++) {
@@ -12507,6 +12585,7 @@ static inline void island_flush_ext_outs(rt_model_t *m, rt_island_t *isl)
          if (island_bytes_diff(ed->cur, ed->src, ed->nbytes)) {
             rt_island_sig_t *os = &(isl->sigs[ed->sig_idx]);
             WSTAT_COUNT(os, 3);
+            ISTAT(island_stats.ext_sched++);
             os->flags |= RT_ISIG_VHDL_SCHED;
             sched_deposit(m, os->sig, ed->src, os->sig_offset,
                           os->width * os->nelems, 0, false);
@@ -12521,6 +12600,7 @@ static inline void island_flush_ext_outs(rt_model_t *m, rt_island_t *isl)
              && os->last_out_a == *ed->word && os->last_out_b == 0
              && !isl->has_forces && os->ext_write_watch == NULL)
             continue;
+         ISTAT(island_stats.ext_sched++);
          island_sched_out_sig(m, isl, os);
       }
       else
@@ -14365,6 +14445,12 @@ static inline void island_commit_vhdl_desc(rt_model_t *m, rt_island_t *isl,
                                            bool has_forces,
                                            bool *comb_need_eval)
 {
+   ISTAT(island_stats.ff_visited++;
+         if (d->flags & RT_IFF_STD_LOGIC9) {
+            island_stats.ff_stdlogic++;
+            if (!(d->flags & (RT_IFF_ACT | RT_IFF_HAS_NOTIFY)))
+               island_stats.ff_sl_plain++;
+         });
    if (unlikely(d->flags & RT_IFF_SPARSE_RAM)) {
       island_commit_sparse_log(m, isl, has_forces, comb_need_eval);
       return;
@@ -14386,6 +14472,8 @@ static inline void island_commit_vhdl_desc(rt_model_t *m, rt_island_t *isl,
 
    if (!island_commit_desc_buf(isl, d))
       return;
+
+   ISTAT(island_stats.ff_changed++);
 
    if (d->flags & RT_IFF_ACT)
       isl->state[d->sig_idx] = 1;
@@ -14423,6 +14511,12 @@ static void island_commit_vhdl_domain_mask(rt_model_t *m,
          bits &= bits - 1u;
          if (likely(j < n_write)) {
             const rt_island_ff_desc_t *d = &(descs[j]);
+            ISTAT(island_stats.ff_visited++;
+                  if (d->flags & RT_IFF_STD_LOGIC9) {
+                     island_stats.ff_stdlogic++;
+                     if (!(d->flags & (RT_IFF_ACT | RT_IFF_HAS_NOTIFY)))
+                        island_stats.ff_sl_plain++;
+                  });
             bool changed;
             if (likely(d->flags & RT_IFF_STD_LOGIC9))
                changed = island_commit_bytes(state + d->a_off,
@@ -14440,6 +14534,7 @@ static void island_commit_vhdl_domain_mask(rt_model_t *m,
             else
                changed = island_commit_words(isl, d);
             if (changed) {
+               ISTAT(island_stats.ff_changed++);
                if (d->flags & RT_IFF_ACT)
                   isl->state[d->sig_idx] = 1;
                if (d->flags & RT_IFF_COMB_READ)
