@@ -196,3 +196,51 @@ Values are `%b` (MSB first, `x`/`z` in lower case), times in ns.  The
 `sparse` profile has no monitors and no VCD: monitors make every
 observed net a published boundary net and would hide bugs in nets
 nobody watches.
+
+### SDF cases (tiers S1D, S1E, S1C)
+
+The netlist is a tier S1P (seed odd or S1E: S1Q) netlist, with the cells of
+`hdlfuzz/gen_sdf.py` (module paths, and in S1C flip-flops with timing checks
+whose notifiers go to extra monitored outputs) and `m0` in picoseconds (so
+`FZ M <time>` is in ps for these tiers).  Besides `dut.sv` and `tb.sv` the case
+directory has
+
+| File | Content |
+|---|---|
+| `sdf.sdf` | the SDF file; instance paths `dut/<label>` (or `dut.<label>` with `(DIVIDER .)`), or relative to `fz_tb.dut` when `run.sdf_arg` has a scope |
+| `baked.sv` | `dut.sv` with the SDF values written into per-instance copies of the annotated cells (`<cell>_b<n>`, `specify` literals, `$setuphold` limits) and one `fz_ic<n>` buffer cell with a one-path `specify` in front of every load port with a net delay |
+| `records.gold` | the records of `--dump-sdf-records` (`I fz_tb.dut.<label>` blocks, `W.` stands for the library name, blocks in any order) |
+
+`run` adds `sdf_arg` (the `--sdf` value, file name relative to the case),
+`sdf_delay` (`--delay` selection min, typ or max: triples with a missing
+member give no value for that selection), `baked_files`, `records_gold` and
+`sdf_tier`.  Tiers:
+
+* S1D: IOPATH on the paths of `fz_lut2p`, `fz_lutdp`, `fz_lut4p`, `fz_dffp`
+  (edges `posedge`, `01`, a non matching edge; whole vector or bit select of the
+  two-bit output; `COND` in four spellings, `CONDELSE`, a condition that
+  matches nothing), 1, 2, 3, 6 or 12 delay values with empty `()` and
+  `min:typ:max` with missing members, ABSOLUTE and INCREMENT (single value
+  or 12 values, negative increments that keep the delay at or above zero),
+  `INSTANCE *` for every instance of a cell type, PATHPULSE (reject = error)
+  and PATHPULSEPERCENT after the delays (percent only on single uniform paths).
+* S1E: the same without pulses, plus `PORT`, `INTERCONNECT` (driver and load
+  are an instance output and the input of a path cell; the driver may be a
+  bit of a concatenation), `NETDELAY` and `DEVICE` (one output or all).  Only
+  loads other than a clock take a net delay.
+* S1C: `SETUP`, `HOLD`, `SETUPHOLD`, `RECOVERY`, `REMOVAL`, `RECREM`, `WIDTH`,
+  `PERIOD` and `SKEW` on the checks of `fz_dffc`, `fz_dffk`, `fz_dffr` and
+  `fz_dffn`; `fz_dffn` clocks on the delayed signals of `$setuphold`, and its
+  negative limits are 7 ps off the 50 ps grid of the other delays, so the
+  delayed edge never meets another event.
+
+Configurations: `sdf_ref` (`--rtl-islands=off --sdf=... --delay=...`),
+`sdf_default`, `sdf_svsim`, `bk_ref` (baked, islands off), `bk_default`,
+`bk_svsim`, `sdf_records` (elaborate with `--dump-sdf-records`, compare with
+`records.gold`: signature `l0-sdf-records`).  The comparison with reference
+`sdf_ref` is the engine differential (`sdf_default`, `sdf_svsim`) and the
+baked oracle (`bk_ref`); `HDLFUZZ_REF=bk_ref` with the `bk_*` configurations
+is the differential of the baked design alone.  `HDLFUZZ_SDF_BUG=records-swap01`
+or `baked-swap01` swaps the 01 and 10 values of the gold records or of the
+baked cells (a seeded bug: the matching check must fail).
+

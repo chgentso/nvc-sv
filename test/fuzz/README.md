@@ -69,6 +69,14 @@ only on nets that change once per time step.  Some of the cells have a two-bit o
 connected to a concatenation of two nets.  Run them with
 `ot-work/tools/fuzz-run.sh <build> <out> S1P N test/fuzz`.
 
+Tiers S1D, S1E and S1C (`hdlfuzz/gen_sdf.py`) annotate such a netlist with an
+SDF file, see FORMAT.md "SDF cases": the case directory also holds the SDF
+file, the baked design (the SDF values written into the cells) and the
+expected annotation records.  Run them with `FUZZ_SDF_MODE=baked
+ot-work/tools/fuzz-run.sh <build> <out> S1D N test/fuzz` (baked design in three
+engines and the records check) or without it (the annotated design against
+the baked one and the engines; needs the runtime to apply SDF values).
+
 Tier S1 (`hdlfuzz/gen_sv.py`, `--tier S1`; `S1R` and `S1W` in "Reduced visibility and whole-design optimisation"): SystemVerilog RTL. `assign`,
 `always_comb`, `always @*`, `always_ff` / `always` flip-flops on both edges
 with sync or async reset, blocking and non-blocking assignments, if, case,

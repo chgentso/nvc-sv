@@ -90,5 +90,46 @@ class TestGen(unittest.TestCase):
             self.assertIn(word, sdf)
 
 
+class TestBaked(unittest.TestCase):
+    def test_net_buffer_wires_are_unique(self):
+        import re
+        for seed in range(60):
+            text = casefile.render(gen.generate(seed, tier="S1E"))["baked.sv"]
+            wires = re.findall(r"^  wire (\w+__ic\d+);", text, re.M)
+            self.assertEqual(len(wires), len(set(wires)))
+        self.assertIn("__ic", "".join(
+            casefile.render(gen.generate(s, tier="S1E"))["baked.sv"]
+            for s in range(10)))
+
+    def test_netlist_is_in_picoseconds(self):
+        text = casefile.render(gen.generate(2, tier="S1D"))
+        import re
+        for name in ("dut.sv", "baked.sv"):
+            self.assertTrue(re.search(r"`timescale 1ps/1ps\n\s*module m0 \(",
+                                      text[name]) or re.search(
+                r"`timescale 1ps/1ps\n(?:`timescale[^\n]*\n)?\s*module m0 \(",
+                text[name]), name)
+
+    def test_seeded_bugs_change_the_files(self):
+        seed = 2
+        good = casefile.render(gen.generate(seed, tier="S1D"))
+        old = os.environ.get("HDLFUZZ_SDF_BUG")
+        try:
+            os.environ["HDLFUZZ_SDF_BUG"] = "records-swap01"
+            rec = casefile.render(gen.generate(seed, tier="S1D"))
+            os.environ["HDLFUZZ_SDF_BUG"] = "baked-swap01"
+            bak = casefile.render(gen.generate(seed, tier="S1D"))
+        finally:
+            if old is None:
+                os.environ.pop("HDLFUZZ_SDF_BUG", None)
+            else:
+                os.environ["HDLFUZZ_SDF_BUG"] = old
+        self.assertNotEqual(good["records.gold"], rec["records.gold"])
+        self.assertEqual(good["baked.sv"], rec["baked.sv"])
+        self.assertNotEqual(good["baked.sv"], bak["baked.sv"])
+        self.assertEqual(good["records.gold"], bak["records.gold"])
+        self.assertEqual(good["sdf.sdf"], rec["sdf.sdf"])
+
+
 if __name__ == "__main__":
     unittest.main()

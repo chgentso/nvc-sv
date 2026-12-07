@@ -47,6 +47,7 @@ that the same-step ties of gen_nl stay away), the negative limits of
 $setuphold are 7 ps off the grid for the same reason.
 """
 
+import os
 import re
 
 from . import prng
@@ -1006,12 +1007,21 @@ class Gen:
                                  for t in self.text] + [")"]) + "\n"
 
     def gold(self):
+        """The expected records.  HDLFUZZ_SDF_BUG=records-swap01 swaps the
+        first two values (01 and 10) of every path record: the seeded bug
+        that shows the records check finds a wrong transition index"""
+        bug = os.environ.get("HDLFUZZ_SDF_BUG") == "records-swap01"
         out = []
         for label in sorted(self.insts):
             I = self.insts[label]
             if I.lines:
                 out.append("I W.fz_tb.dut.%s" % label)
-                out += I.lines
+                for ln in I.lines:
+                    w = ln.split()
+                    if bug and w[0] == "P":
+                        w[5], w[6] = w[6], w[5]
+                        ln = " ".join(w)
+                    out.append(ln)
         return "\n".join(out) + "\n"
 
     def baked(self, dut_text):
@@ -1038,6 +1048,12 @@ class Gen:
                     paths[n] = dict(st)
             limits = {n: l for n, l in enumerate(I.limits)
                       if l != cell.checks[n].limits}
+            if os.environ.get("HDLFUZZ_SDF_BUG") == "baked-swap01":
+                # seeded bug: the oracle has 01 and 10 the wrong way round
+                for n, v in list(paths.items()):
+                    vs = [v] if isinstance(v, list) else list(v.values())
+                    for x in vs:
+                        x[0], x[1] = x[1], x[0]
             name = "%s_b%d" % (cell.name, k)
             if paths or limits or I.pulse:
                 mods.append(module_text(cell, name, paths, I.pulse, limits))
@@ -1065,20 +1081,20 @@ class Gen:
                     m = re.match(r"(\s+\.%s\()(\w+)(\).*)$" % port, lines[q])
                     if m:
                         net = m.group(2)
-                        lines[q] = m.group(1) + net + "__ic" + m.group(3)
+                        lines[q] = m.group(1) + net + "__ic%d" % self.nic + m.group(3)
                         break
                 mod = "fz_ic%d" % self.nic
                 icmods.append(
                     "module %s (output o, input i);\n  assign o = i;\n"
                     "  specify\n    (i => o) = %s;\n  endspecify\nendmodule\n"
                     % (mod, lit(v12)))
-                pre.append("  wire %s__ic;\n  %s u_%s (.o(%s__ic), .i(%s));"
-                           % (net, mod, mod, net, net))
+                pre.append("  wire %s__ic%d;\n  %s u_%s (.o(%s__ic%d), .i(%s));"
+                           % (net, self.nic, mod, mod, net, self.nic, net))
             if pre:
                 lines[i:i] = ["\n".join(pre)]
             text = "\n".join(lines)
         lib = "`timescale 1ns/1ps\n" + "\n".join(mods + icmods) + \
-            "`timescale 1ns/1ns\n"
+            "`timescale 1ps/1ps\n"
         return text.replace("module m0 (", lib + "module m0 (", 1)
 
 

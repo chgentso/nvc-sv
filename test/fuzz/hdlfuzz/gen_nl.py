@@ -455,8 +455,10 @@ def _library(rel, paths=False, sdf=None):
             cells_p = gen_sdf.library_text(
                 gen_sdf.PATH_CELLS + (gen_sdf.CHECK_CELLS
                                       if sdf == "C" else ()))
+        # The netlist of the SDF tiers is in ps, so that its monitors show
+        # a difference of one picosecond between two annotations
         text = text.replace("`timescale 1ns/1ns\n", "") + cells_p \
-            + "`timescale 1ns/1ns\n"
+            + ("`timescale 1ps/1ps\n" if sdf else "`timescale 1ns/1ns\n")
     mods = [
         _cell("fz_lut2", [("o", "out", 1), ("i0", "in", 1), ("i1", "in", 1)],
               [("init", 0)]),
