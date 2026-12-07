@@ -278,7 +278,10 @@ int dpi_userdata(int value)
    static int key;
    int *old = svGetUserData(svGetScope(), &key);
    int result = old ? *old : -1;
-   int *copy = malloc(sizeof(int));
+   // One slot for each scope that calls this, kept for the whole run
+   static int store[8];
+   static unsigned nstore;
+   int *copy = old ? old : &store[nstore++ % 8];
    *copy = value;
    svPutUserData(svGetScope(), &key, copy);
    return result;

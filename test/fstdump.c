@@ -126,6 +126,7 @@ static void fst_callback2(void *ctx, uint64_t pnt_time, fstHandle pnt_facidx,
    fn = get_facname(ctx, pnt_facidx);
 
    fprintf(outf, "#%"PRIu64" %s %.*s\n", pnt_time, fn, plen, pnt_value);
+   free(fn);
 }
 
 static void fst_callback(void *ctx, uint64_t pnt_time, fstHandle pnt_facidx,
