@@ -264,6 +264,7 @@ static void jit_free_func(jit_func_t *f)
    free(f->cpool);
    free(f->relocs);
    free(f->loci_map);
+   free(f->frame);
    if (f->spec_owned)
       free((void *)f->spec.ext);
    free(f);

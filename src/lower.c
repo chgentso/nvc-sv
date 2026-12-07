@@ -15369,6 +15369,10 @@ lower_unit_t *lower_verilog_parent(unit_registry_t *ur, ident_t name,
       }
    }
 
+   // Never emitted so there is nothing to finish, but units for the VHDL
+   // inside it refer to it until the registry is released
+   lu->finished = true;
+   unit_registry_adopt(ur, lu);
    return lu;
 }
 
@@ -15418,7 +15422,13 @@ typedef struct _unit_registry {
    hset_t        *visited;
    hset_t        *fused_procs;
    mir_context_t *mir;
+   A(lower_unit_t *) adopted;   // Units never emitted, freed with the registry
 } unit_registry_t;
+
+void unit_registry_adopt(unit_registry_t *ur, lower_unit_t *lu)
+{
+   APUSH(ur->adopted, lu);
+}
 
 static mir_context_t *unit_registry_mir(unit_registry_t *ur)
 {
@@ -15479,6 +15489,12 @@ void unit_registry_free(unit_registry_t *ur)
          fatal_trace("invalid tagged pointer %p", value);
       }
    }
+
+   for (unsigned i = 0; i < ur->adopted.count; i++) {
+      vcode_unit_unref(ur->adopted.items[i]->vunit);
+      lower_unit_free(ur->adopted.items[i]);
+   }
+   ACLEAR(ur->adopted);
 
    if (ur->fused_procs != NULL)
       hset_free(ur->fused_procs);

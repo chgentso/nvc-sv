@@ -524,6 +524,18 @@ static void *reheat_worker_entry(void *arg)
 {
    reheat_worker_arg_t *wa = arg;
    reheat_par_run(wa->st, wa->id);
+
+   // The cache of this thread goes with it
+   if (reheat_cell_cache != NULL) {
+      const void *key;
+      void *value;
+      for (hash_iter_t it = HASH_BEGIN;
+           hash_iter(reheat_cell_cache, &it, &key, &value); )
+         free(value);
+      hash_free(reheat_cell_cache);
+      reheat_cell_cache = NULL;
+   }
+
    return NULL;
 }
 
@@ -785,6 +797,7 @@ static void reheat_block(tree_t b, const reheat_ctx_t *parent)
          model_run_island_init(ctx.model, ctx.scope, thunk);
       }
    }
+
 }
 
 // --sv-engine=auto: the engine of each Verilog subtree, decided once for
@@ -1157,7 +1170,6 @@ static void reheat_recover_vhdl_chain(const reheat_missing_ctx_t *mctx,
 {
    unit_registry_t *tmp_ur = unit_registry_new(mc);
    lower_unit_t *cur_lu = NULL;
-   A(lower_unit_t *) shim_lus = AINIT;
 
    for (int i = 0; i < len; i++) {
       tree_t bi = chain[i];
@@ -1168,8 +1180,6 @@ static void reheat_recover_vhdl_chain(const reheat_missing_ctx_t *mctx,
                reheat_recover_verilog_chain(mctx, mc, chain, i + 1);
             cur_lu = reheat_make_vhdl_shim_lu(
                tmp_ur, mc, bi, tree_ident2(hi), tree_ident(hi));
-            if (cur_lu != NULL)
-               APUSH(shim_lus, cur_lu);
          }
          else
             cur_lu = NULL;
@@ -1216,12 +1226,7 @@ static void reheat_recover_vhdl_chain(const reheat_missing_ctx_t *mctx,
       }
    }
 
-   unit_registry_free(tmp_ur);
-   for (unsigned i = 0; i < shim_lus.count; i++) {
-      vcode_unit_unref(shim_lus.items[i]->vunit);
-      lower_unit_free(shim_lus.items[i]);
-   }
-   ACLEAR(shim_lus);
+   unit_registry_free(tmp_ur);   // Also releases the shim placeholders
 }
 
 static mir_unit_t *reheat_recover_missing_unit(mir_context_t *mc, ident_t name,

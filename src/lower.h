@@ -82,6 +82,7 @@ lower_unit_t *lower_unit_new(unit_registry_t *ur, lower_unit_t *parent,
                              vcode_unit_t vunit, cover_data_t *cover,
                              tree_t container);
 void lower_unit_free(lower_unit_t *lu);
+void unit_registry_adopt(unit_registry_t *ur, lower_unit_t *lu);
 void lower_finished(lower_unit_t *lu);
 
 vcode_reg_t lower_lvalue(lower_unit_t *lu, tree_t expr);

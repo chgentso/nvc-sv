@@ -131,7 +131,7 @@ const type_info_t *type_info(vhdl_gen_t *g, type_t type)
    case T_RECORD:
       {
          const int nfields = type_fields(type);
-         mir_type_t *fields = xmalloc_array(nfields, sizeof(mir_type_t));
+         mir_type_t *fields LOCAL = xmalloc_array(nfields, sizeof(mir_type_t));
          for (int i = 0; i < nfields; i++)
             fields[i] = type_info(g, tree_type(type_field(type, i)))->type;
 
