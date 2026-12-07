@@ -1165,11 +1165,15 @@ vlog_node_t vlog_new_instance_shared(vlog_node_t mod, vlog_node_t inst,
       should_not_reach_here();
    }
 
+   // Specialising a class used by the module can create another instance
+   hset_t *outer_shared = shared_nodes, *outer_scope = copy_scope;
+   hset_t *own_scope = NULL;
+
    shared_nodes = hset_new(64);
    vlog_visit(mod, collect_shared_class_cb, NULL);
 
    if (vlog_kind(mod) == V_GEN_BLOCK) {
-      copy_scope = hset_new(64);
+      own_scope = copy_scope = hset_new(64);
       vlog_visit(mod, collect_scope_cb, NULL);
    }
 
@@ -1326,10 +1330,10 @@ vlog_node_t vlog_new_instance_shared(vlog_node_t mod, vlog_node_t inst,
 
    hash_free(map);
    hset_free(shared_nodes);
-   shared_nodes = NULL;
-   if (copy_scope != NULL) {
-      hset_free(copy_scope);
-      copy_scope = NULL;
+   shared_nodes = outer_shared;
+   if (own_scope != NULL) {
+      hset_free(own_scope);
+      copy_scope = outer_scope;
    }
    return v;
 }

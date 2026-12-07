@@ -734,14 +734,18 @@ static void vlog_cover_toggle_decl(vlog_cover_t *g, vlog_node_t d,
    cover_obj_t first = cover_at(g->db, item, COV_REL_BINS, 0);
 
    if (g->bind) {
-      toggle_info_t *ti = xmalloc(sizeof(toggle_info_t));
-      ti->tag = cover_get_tag(g->db, first);
-      ti->count = width;
-
       if (g->tags->toggle == NULL)
          g->tags->toggle = hash_new(64);
 
-      hash_put(g->tags->toggle, d, ti);
+      // Another instance of the body replaces the tags of an earlier one
+      toggle_info_t *ti = hash_get(g->tags->toggle, d);
+      if (ti == NULL) {
+         ti = xmalloc(sizeof(toggle_info_t));
+         hash_put(g->tags->toggle, d, ti);
+      }
+
+      ti->tag = cover_get_tag(g->db, first);
+      ti->count = width;
       ACLEAR(bits);
       return;
    }
