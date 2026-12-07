@@ -1,8 +1,8 @@
 set -e
 
 # Random sequences of puts, forces and releases from VPI
-# (vpi_putrand1.sv, test/vpi/vpi_putrand1.c) for a fixed set of seeds
-# (VPI_PUTRAND_SEEDS overrides it): the default engine, --sv-engine=islands
+# (vpi_putrand1.sv, test/vpi/vpi_putrand1.c) for a fixed set of seeds, seeds 1-5
+# (VPI_PUTRAND_SEEDS overrides it; vpi_putrand2 has the others): the default engine, --sv-engine=islands
 # and --sv-engine=fast give the output of --rtl-islands=off
 
 unset NVC_SV_ENGINE NVC_ISLAND_FAST NVC_RTL_ISLANDS NVC_SVSIM_2S NVC_SVSIM_SLCLK
@@ -23,7 +23,7 @@ nvc --work=wisl -a $S -e --sv-engine=islands vpi_putrand1
 nvc --work=wf -a $S -e --sv-engine=fast vpi_putrand1
 
 fail=0
-for seed in ${VPI_PUTRAND_SEEDS:-1 2 3 4 5 6 7 8 9 10}; do
+for seed in ${VPI_PUTRAND_SEEDS:-1 2 3 4 5}; do
   export VPI_PUTRAND_SEED=$seed
   for w in woff wauto wisl wf; do
     nvc --work=$w -r $L vpi_putrand1 2>&1 | nodebug > $w.$seed.txt

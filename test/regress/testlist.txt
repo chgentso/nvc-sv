@@ -3872,6 +3872,7 @@ vpi_putops3     shell
 vpi_putops4     shell
 vpi_putops5     shell
 vpi_putrand1    shell
+vpi_putrand2    shell
 multicmd1       shell
 multicmd2       shell
 vlog_comb_time0_1 shell
