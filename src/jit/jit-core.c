@@ -26,6 +26,7 @@
 #include "jit/jit.h"
 #include "lib.h"
 #include "lower.h"
+#include "mir/mir-node.h"
 #include "mir/mir-unit.h"
 #include "object.h"
 #include "option.h"
@@ -943,28 +944,22 @@ void *jit_get_frame_slot(jit_t *j, jit_handle_t handle, void *p, unsigned slot)
 unsigned jit_get_arg_slots(jit_t *j, jit_handle_t handle)
 {
    jit_func_t *f = jit_get_func(j, handle);
-   if (!ffi_spec_valid(f->spec)) {
-      (void)jit_try_warm_cached(f, true);
-      if (!ffi_spec_valid(f->spec)
-          && load_acquire(&f->state) != JIT_FUNC_READY)
-         jit_fill_irbuf(f);
-   }
 
+   jit_mutex_lock(&j->mir_lock);
+   mir_unit_t *mu = jit_resolve_mir_unit_locked(j, f->name);
    unsigned slots = 0;
-   for (int i = 1; ffi_spec_has(f->spec, i); i++) {
-      switch (ffi_spec_get(f->spec, i)) {
-      case FFI_SIGNAL:
-      case FFI_VEC4:
-         slots += 2;
-         break;
-      case FFI_UARRAY:
-         slots += 3;
-         break;
-      default:
-         slots += 1;
-         break;
+   if (mu != NULL) {
+      const mir_unit_kind_t kind = mir_get_kind(mu);
+      if (kind == MIR_UNIT_INSTANCE || kind == MIR_UNIT_PROCESS)
+         slots = 1;   // Context pointer
+
+      const int nparams = mir_count_params(mu);
+      for (int i = 0; i < nparams; i++) {
+         mir_value_t p = mir_get_param(mu, i);
+         slots += mir_get_slots(mu, mir_get_type(mu, p));
       }
    }
+   jit_mutex_unlock(&j->mir_lock);
    return slots;
 }
 #endif
