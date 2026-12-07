@@ -378,6 +378,50 @@ jit_handle_t jit_lazy_compile(jit_t *j, ident_t name)
    return jit_lazy_compile_locked(j, name);
 }
 
+void jit_mark_run_once(jit_t *j, jit_handle_t handle)
+{
+   jit_func_t *f = jit_get_func(j, handle);
+   if (load_acquire(&f->state) == JIT_FUNC_PLACEHOLDER
+       && load_acquire(&f->entry) == jit_interp) {
+      store_release(&f->next_tier, NULL);
+      f->hotness = 0;
+      f->hint_pending = 0;
+      f->mir_hash_state = 2;   // Ineligible for code cache
+   }
+}
+
+void jit_release_run_once(jit_t *j, jit_handle_t handle, bool free_mir)
+{
+   jit_func_t *f = jit_get_func(j, handle);
+   if (load_acquire(&f->entry) != jit_interp
+       || load_acquire(&f->state) != JIT_FUNC_READY
+       || relaxed_load(&f->next_tier) != NULL
+       || f->nvars != 0)
+      return;
+
+   free(f->irbuf);
+   f->irbuf = NULL;
+   f->nirs = 0;
+
+   free(f->cpool);
+   f->cpool = NULL;
+   f->cpoolsz = 0;
+
+   free(f->relocs);
+   f->relocs = NULL;
+   f->nrelocs = 0;
+
+   free(f->loci_map);
+   f->loci_map = NULL;
+   f->nloci = 0;
+
+   if (free_mir && j->mir != NULL) {
+      jit_mutex_lock(&j->mir_lock);
+      mir_free_function(j->mir, f->name);
+      jit_mutex_unlock(&j->mir_lock);
+   }
+}
+
 bool jit_is_fused_proc(jit_t *j, ident_t name)
 {
    return j != NULL && j->registry != NULL

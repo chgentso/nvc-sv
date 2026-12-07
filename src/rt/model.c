@@ -276,6 +276,7 @@ typedef struct _rt_model {
    bool               sv_poll_mem_dirty;
    bool               sv_poll_susp_dirty;
    bool               was_reset;
+   bool               preserve_mir;
    bool               mt_sva_enabled;
    uint32_t           sva_mt_skip;
    unsigned           ndeferred;
@@ -970,6 +971,11 @@ rt_model_t *model_new(jit_t *jit, cover_data_t *cover)
    return m;
 }
 
+void model_set_preserve_mir(rt_model_t *m, bool preserve)
+{
+   m->preserve_mir = preserve;
+}
+
 rt_model_t *get_model(void)
 {
    assert(__model != NULL);
@@ -1402,9 +1408,16 @@ rt_scope_t *create_scope(rt_model_t *m, tree_t block, rt_scope_t *parent)
       model_thread_t *thread = model_thread(m);
       thread->active_scope = s;
 
+      const bool vlog_wrapper = tree_decls(block) > 0
+         && tree_kind(tree_decl(block, 0)) == T_HIER
+         && tree_subkind(tree_decl(block, 0)) == T_VERILOG;
+
       jit_handle_t handle = jit_lazy_compile(m->jit, s->name);
       if (handle == JIT_HANDLE_INVALID)
          fatal_trace("failed to compile %s", istr(s->name));
+
+      if (vlog_wrapper)
+         jit_mark_run_once(m->jit, handle);
 
       jit_scalar_t result, context = { .pointer = NULL };
       jit_scalar_t p2 = { .integer = 0 };
@@ -1429,6 +1442,9 @@ rt_scope_t *create_scope(rt_model_t *m, tree_t block, rt_scope_t *parent)
       }
       else
          m->force_stop = true;
+
+      if (vlog_wrapper)
+         jit_release_run_once(m->jit, handle, !m->preserve_mir);
 
       assert(thread->active_scope == s);
       thread->active_scope = NULL;
