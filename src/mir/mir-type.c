@@ -416,6 +416,9 @@ static mir_type_t mir_try_build_type(mir_unit_t *mu, const type_data_t *td,
             type_data_t copy;
             mir_install_type(mu, &copy, td, hash);
 
+            if (load_acquire(&mc->typetab) != tab)
+               return MIR_NULL_TYPE;
+
             const type_slot_t busy = { .marker = BUSY_MARKER };
             if (atomic_cas(&tab->hashtab[pos].bits, slot.bits, busy.bits)) {
                const uint32_t id = atomic_fetch_add(&tab->next_id, 1);

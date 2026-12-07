@@ -2064,6 +2064,70 @@ START_TEST(test_persist_leaf_table)
 }
 END_TEST
 
+START_TEST(test_typetab_grow_recursive)
+{
+   mir_context_t *mc = mir_context_new();
+   mir_unit_t *mu = mir_unit_new(mc, ident_new("typetab_grow"), NULL,
+                                 MIR_UNIT_FUNCTION, NULL);
+
+   type_tab_t *tab0 = load_acquire(&mc->typetab);
+   int seed = 0;
+   while (relaxed_load(&tab0->next_id) < tab0->max_types / 2)
+      (void)mir_int_type(mu, 0, ++seed);
+
+   // mir_install_type for a record allocates pointer types for each field;
+   // at next_id == max_types / 2 the second pointer triggers mir_grow_table
+   // while the outer mir_try_build_type still holds tab0.
+   const mir_type_t edge_fields[] = {
+      mir_int_type(mu, 0, 1),
+      mir_int_type(mu, 0, 2),
+   };
+   ident_t edge_name = ident_new("t_edge_rec");
+   mir_type_t edge_rec = mir_record_type(mu, edge_name, edge_fields,
+                                         ARRAY_LEN(edge_fields));
+   ck_assert_ptr_ne(load_acquire(&mc->typetab), tab0);
+   ck_assert(mir_equals(edge_rec,
+                        mir_record_type(mu, edge_name, edge_fields,
+                                        ARRAY_LEN(edge_fields))));
+
+   enum { N = 200 };
+   mir_type_t recs[N], carrays[N], uarrays[N];
+   for (int i = 0; i < N; i++) {
+      mir_type_t f0 = mir_int_type(mu, 10000, 10000 + i * 2 + 1);
+      mir_type_t f1 = mir_int_type(mu, 10000, 10000 + i * 2 + 2);
+      const mir_type_t fields[] = { f0, f1 };
+      char name[32];
+      checked_sprintf(name, sizeof(name), "t_grow_rec_%d", i);
+      recs[i] = mir_record_type(mu, ident_new(name), fields, ARRAY_LEN(fields));
+
+      mir_type_t ce = mir_int_type(mu, 20000, 20000 + i + 1);
+      carrays[i] = mir_carray_type(mu, i + 1, ce);
+
+      mir_type_t ue = mir_int_type(mu, 30000, 30000 + i + 1);
+      uarrays[i] = mir_uarray_type(mu, 1, ue);
+   }
+
+   for (int i = 0; i < N; i++) {
+      mir_type_t f0 = mir_int_type(mu, 10000, 10000 + i * 2 + 1);
+      mir_type_t f1 = mir_int_type(mu, 10000, 10000 + i * 2 + 2);
+      const mir_type_t fields[] = { f0, f1 };
+      char name[32];
+      checked_sprintf(name, sizeof(name), "t_grow_rec_%d", i);
+      ck_assert(mir_equals(recs[i], mir_record_type(mu, ident_new(name),
+                                                    fields, ARRAY_LEN(fields))));
+
+      mir_type_t ce = mir_int_type(mu, 20000, 20000 + i + 1);
+      ck_assert(mir_equals(carrays[i], mir_carray_type(mu, i + 1, ce)));
+
+      mir_type_t ue = mir_int_type(mu, 30000, 30000 + i + 1);
+      ck_assert(mir_equals(uarrays[i], mir_uarray_type(mu, 1, ue)));
+   }
+
+   mir_unit_free(mu);
+   mir_context_free(mc);
+}
+END_TEST
+
 Suite *get_mir_tests(void)
 {
    Suite *s = suite_create("mir");
@@ -2101,6 +2165,7 @@ Suite *get_mir_tests(void)
    tcase_add_test(tc, test_persist_fp_rtl_islands);
    tcase_add_test(tc, test_persist_missing_recovery);
    tcase_add_test(tc, test_persist_leaf_table);
+   tcase_add_test(tc, test_typetab_grow_recursive);
    tcase_add_exit_test(tc, test_persist_missing_fatal, 1);
    suite_add_tcase(s, tc);
 
