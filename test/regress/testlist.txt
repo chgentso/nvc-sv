@@ -3867,6 +3867,10 @@ vlog_crv_nest_size1 verilog
 vlog_crv_obj_arr_md1 verilog
 vlog_crv_assoc_obj_nested1 verilog
 vpi_putops1     shell
+vpi_putops2     shell
+vpi_putops3     shell
+vpi_putops4     shell
+vpi_putops5     shell
 vpi_putrand1    shell
 multicmd1       shell
 multicmd2       shell
