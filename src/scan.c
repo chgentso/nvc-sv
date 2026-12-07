@@ -861,6 +861,8 @@ static void pp_nvc_push(void)
    else
       exp.include = tb_claim(yylval.text);
 
+   tb_free(yylval.text);
+
    if ((tok = pp_yylex()) != tCOMMA)
       goto error;
 
