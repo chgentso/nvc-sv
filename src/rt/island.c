@@ -718,19 +718,6 @@ typedef struct {
    uint64_t        dom_commits;   // Island domains committed
    uint64_t        dom_fast;      // Of them sampled from a packed entry
    uint64_t        dom_packed;    // Committed by a packed program
-   uint64_t        fb_calls;      // island_check_feedback calls
-   uint64_t        fb_checked;    // Feedback signals compared
-   uint64_t        fb_changed;    // Feedback signals changed
-   uint64_t        fb_reruns;     // Feedback calls that differed
-   uint64_t        ext_checked;   // External output descriptors visited
-   uint64_t        ext_sched;     // External outputs actually scheduled/synced
-   uint64_t        ff_visited;    // VHDL FF commit descriptors visited
-   uint64_t        ff_changed;    // VHDL FF commit descriptors changed
-   uint64_t        ff_stdlogic;   // VHDL FF std_logic9 descriptors visited
-   uint64_t        ff_sl_plain;   // VHDL FF std_logic9 without ACT/NOTIFY
-   uint64_t        comb_act_calls;// VHDL act_on comb calls
-   uint64_t        comb_no_chg;   // act_on comb calls with !all and no change byte
-   uint64_t        comb_all_skip; // act_on comb calls where 0 processes ran
    int64_t         now;
    uint32_t        delta;
    island_istat_t *isl;
@@ -910,37 +897,6 @@ static void island_stats_report(rt_island_mgr_t *mgr)
    printf("ISLAND_STATS: packed domains: %.1f%% of samples, %.1f%% of commits\n",
           100.0 * st->dom_fast / MAX(st->dom_samples, 1u),
           100.0 * st->dom_packed / MAX(st->dom_commits, 1u));
-   if (st->fb_calls > 0 || st->ext_checked > 0 || st->ff_visited > 0
-       || st->comb_act_calls > 0) {
-      printf("ISLAND_STATS: feedback: %" PRIu64 " calls, %" PRIu64
-             " checked (%.2f/call), %" PRIu64 " changed (%.2f%%), %" PRIu64
-             " reruns (%.1f%%)\n",
-             st->fb_calls, st->fb_checked,
-             st->fb_checked / (double)MAX(st->fb_calls, 1u),
-             st->fb_changed,
-             100.0 * st->fb_changed / MAX(st->fb_checked, 1u),
-             st->fb_reruns,
-             100.0 * st->fb_reruns / MAX(st->fb_calls, 1u));
-      printf("ISLAND_STATS: ext outputs: %" PRIu64 " checked, %" PRIu64
-             " scheduled (%.2f%%)\n",
-             st->ext_checked, st->ext_sched,
-             100.0 * st->ext_sched / MAX(st->ext_checked, 1u));
-      printf("ISLAND_STATS: vhdl ff commit: %" PRIu64 " visited, %" PRIu64
-             " changed (%.2f%%), %" PRIu64 " std_logic9 (%.1f%%, %" PRIu64
-             " plain %.1f%%)\n",
-             st->ff_visited, st->ff_changed,
-             100.0 * st->ff_changed / MAX(st->ff_visited, 1u),
-             st->ff_stdlogic,
-             100.0 * st->ff_stdlogic / MAX(st->ff_visited, 1u),
-             st->ff_sl_plain,
-             100.0 * st->ff_sl_plain / MAX(st->ff_visited, 1u));
-      printf("ISLAND_STATS: vhdl comb act: %" PRIu64 " calls, %" PRIu64
-             " no-change-byte (%.2f%%), %" PRIu64 " all-skipped (%.2f%%)\n",
-             st->comb_act_calls, st->comb_no_chg,
-             100.0 * st->comb_no_chg / MAX(st->comb_act_calls, 1u),
-             st->comb_all_skip,
-             100.0 * st->comb_all_skip / MAX(st->comb_act_calls, 1u));
-   }
 
    qsort(bodies, n_bodies, sizeof(island_istat_body_t), island_istat_body_cmp);
    jit_t *jit = rt_island_model_jit(mgr->model);
@@ -1563,21 +1519,27 @@ static void island_add_obs_sig(rt_island_t *isl, uint32_t sig_idx)
 static void island_refresh_ext_out_descs(rt_island_t *isl)
 {
    island_afree(isl->mgr, isl->ext_out_descs);
+   free(isl->ext_out_word_idx);
    free(isl->ext_out_mask);
+   free(isl->ext_out_always_mask);
    free(isl->ext_out_map);
    isl->ext_out_descs = NULL;
+   isl->ext_out_word_idx = NULL;
    isl->ext_out_mask = NULL;
+   isl->ext_out_always_mask = NULL;
    isl->ext_out_map = NULL;
    isl->n_ext_out_descs = 0;
    isl->n_ext_out_words = 0;
    isl->ext_out_always_full = false;
    isl->ext_out_force_full = true;
+   isl->act_wbits_used = (isl->fb_mask != NULL);
    if (isl->n_ext_out_sigs == 0)
       return;
 
    isl->ext_out_descs = island_acalloc(isl->mgr, isl->n_ext_out_sigs,
                                        sizeof(rt_island_ext_out_desc_t));
-   uint32_t max_word = 0;
+   uint32_t max_word = 0, n_comb_ext = 0;
+   bool any_always = false;
    for (uint32_t j = 0; j < isl->n_ext_out_sigs; j++) {
       const uint32_t sidx = isl->ext_out_sigs[j];
       const rt_island_sig_t *os = &(isl->sigs[sidx]);
@@ -1587,9 +1549,14 @@ static void island_refresh_ext_out_descs(rt_island_t *isl)
          const uint32_t w = (sidx >> 6) + 1u;
          if (w > max_word)
             max_word = w;
-         if (os->ext_write_watch != NULL
-             || (os->flags & (RT_ISIG_FF_WRITTEN | RT_ISIG_PRUNED)))
+         if (os->ext_write_watch != NULL || (os->flags & RT_ISIG_PRUNED))
             isl->ext_out_always_full = true;
+         else if ((os->flags & (RT_ISIG_COMB_WRITTEN | RT_ISIG_OUT))
+                  == (RT_ISIG_COMB_WRITTEN | RT_ISIG_OUT)
+                  && !(os->flags & RT_ISIG_FF_WRITTEN))
+            n_comb_ext++;
+         else
+            any_always = true;
       }
       if ((os->flags & (RT_ISIG_VHDL | RT_ISIG_STD_LOGIC9 | RT_ISIG_PRUNED))
           == (RT_ISIG_VHDL | RT_ISIG_STD_LOGIC9)
@@ -1612,15 +1579,45 @@ static void island_refresh_ext_out_descs(rt_island_t *isl)
       }
    }
    isl->n_ext_out_descs = isl->n_ext_out_sigs;
-   if (isl->is_vhdl && !isl->ext_out_always_full && max_word > 0) {
-      isl->n_ext_out_words = max_word;
-      isl->ext_out_mask = xcalloc_array(max_word, sizeof(uint64_t));
+   if (isl->is_vhdl && !isl->ext_out_always_full && max_word > 0
+       && n_comb_ext >= RT_ISLAND_EXT_OUT_ACT_MIN) {
+      uint64_t *tmp_mask LOCAL = xcalloc_array(max_word, sizeof(uint64_t));
+      uint64_t *tmp_always LOCAL = any_always
+         ? xcalloc_array(max_word, sizeof(uint64_t)) : NULL;
       isl->ext_out_map = xmalloc_array(isl->nsigs, sizeof(uint32_t));
       for (uint32_t j = 0; j < isl->n_ext_out_sigs; j++) {
          const uint32_t sidx = isl->ext_out_sigs[j];
-         isl->ext_out_mask[sidx >> 6] |= UINT64_C(1) << (sidx & 63u);
+         const rt_island_sig_t *os = &(isl->sigs[sidx]);
+         const uint64_t bit = UINT64_C(1) << (sidx & 63u);
+         tmp_mask[sidx >> 6] |= bit;
+         if (any_always
+             && ((os->flags & (RT_ISIG_COMB_WRITTEN | RT_ISIG_OUT))
+                 != (RT_ISIG_COMB_WRITTEN | RT_ISIG_OUT)
+                 || (os->flags & RT_ISIG_FF_WRITTEN)))
+            tmp_always[sidx >> 6] |= bit;
          isl->ext_out_map[sidx] = j;
       }
+      uint32_t n_compact = 0;
+      for (uint32_t w = 0; w < max_word; w++) {
+         if (tmp_mask[w] != 0)
+            n_compact++;
+      }
+      isl->n_ext_out_words = n_compact;
+      isl->ext_out_word_idx = xmalloc_array(n_compact, sizeof(uint32_t));
+      isl->ext_out_mask = xmalloc_array(n_compact, sizeof(uint64_t));
+      if (any_always)
+         isl->ext_out_always_mask = xmalloc_array(n_compact, sizeof(uint64_t));
+      uint32_t c = 0;
+      for (uint32_t w = 0; w < max_word; w++) {
+         if (tmp_mask[w] == 0)
+            continue;
+         isl->ext_out_word_idx[c] = w;
+         isl->ext_out_mask[c] = tmp_mask[w];
+         if (any_always)
+            isl->ext_out_always_mask[c] = tmp_always[w];
+         c++;
+      }
+      isl->act_wbits_used = true;
    }
 }
 
@@ -2467,7 +2464,9 @@ void rt_island_mgr_free(rt_island_mgr_t *mgr)
       free(isl->dirty_in_words);
       free(isl->out_sigs);
       free(isl->ext_out_sigs);
+      free(isl->ext_out_word_idx);
       free(isl->ext_out_mask);
+      free(isl->ext_out_always_mask);
       free(isl->ext_out_map);
       island_afree(mgr, isl->ext_out_descs);
       free(isl->direct_comb_outs);
@@ -6236,7 +6235,6 @@ static bool island_sig_buf_differs(const uint8_t *a_base, const uint8_t *b_base,
 
 static bool island_check_feedback(rt_island_t *isl)
 {
-   ISTAT(island_stats.fb_calls++);
    bool changed = false;
    if (likely(isl->act_on && isl->fb_mask != NULL
               && !isl->state[RT_ISLAND_ACT_ALL(isl->nsigs)])) {
@@ -6253,34 +6251,27 @@ static bool island_check_feedback(rt_island_t *isl)
          while (m != 0) {
             const uint32_t sidx = (w << 6) + (uint32_t)__builtin_ctzll(m);
             m &= m - 1u;
-            ISTAT(island_stats.fb_checked++);
             const rt_island_sig_t *s = &(isl->sigs[sidx]);
             if (island_sig_buf_differs(isl->state, isl->fb_shadow, s)) {
                island_copy_sig_buf(isl->fb_shadow, isl->state, s);
                island_act_mark(isl, sidx);
                changed = true;
-               ISTAT(island_stats.fb_changed++);
             }
          }
       }
    }
    else {
-      ISTAT(island_stats.fb_checked += isl->n_fb_sigs);
       for (uint32_t j = 0; j < isl->n_fb_sigs; j++) {
          const rt_island_sig_t *s = &(isl->sigs[isl->fb_sigs[j]]);
          if (island_sig_buf_differs(isl->state, isl->fb_shadow, s)) {
             island_copy_sig_buf(isl->fb_shadow, isl->state, s);
             island_act_mark(isl, isl->fb_sigs[j]);
             changed = true;
-            ISTAT(island_stats.fb_changed++);
          }
       }
    }
-   if (changed) {
-      ISTAT(island_stats.fb_reruns++);
-      if (unlikely(island_act_stats) && isl->act_on)
-         island_act_info(isl)->fb_reruns++;
-   }
+   if (changed && unlikely(island_act_stats) && isl->act_on)
+      island_act_info(isl)->fb_reruns++;
    return changed;
 }
 
@@ -6347,7 +6338,10 @@ static void island_init_feedback(rt_island_t *isl)
          if (any_always && (isl->sigs[sidx].flags & (RT_ISIG_FF_WRITTEN | RT_ISIG_IN)))
             isl->fb_always_mask[sidx >> 6] |= UINT64_C(1) << (sidx & 63u);
       }
+      isl->act_wbits_used = true;
    }
+   else
+      isl->act_wbits_used = (isl->ext_out_mask != NULL);
 }
 
 // Process activity (see RT_ISLAND_ACT_BYTES): every runtime path that
@@ -6483,27 +6477,12 @@ static inline void island_act_prepare(rt_island_t *isl)
       || !island_act_enabled;
    ai->all = false;
    isl->state[RT_ISLAND_ACT_ALL(isl->nsigs)] = all;
-   if (likely(!all)) {
+   if (likely(!all) && isl->act_wbits_used) {
       const uint32_t wbytes = RT_ISLAND_ACT_WBYTES(isl->nsigs);
       if (likely(wbytes == 8u))
          *(uint64_t *)(isl->state + RT_ISLAND_ACT_WBITS(isl->nsigs)) = 0;
       else if (wbytes > 0)
          memset(isl->state + RT_ISLAND_ACT_WBITS(isl->nsigs), 0, wbytes);
-   }
-
-   if (unlikely(island_stats_on)) {
-      island_stats.comb_act_calls++;
-      if (!all) {
-         bool any_chg = false;
-         for (uint32_t j = 0; j < isl->nsigs; j++) {
-            if (isl->state[j] != 0) {
-               any_chg = true;
-               break;
-            }
-         }
-         if (!any_chg)
-            island_stats.comb_no_chg++;
-      }
    }
 
    if (unlikely(island_act_check))
@@ -12576,16 +12555,7 @@ static bool island_call_comb_act(jit_t *jit, rt_model_t *m, rt_island_t *isl,
                                  tlab_t *tlab)
 {
    island_act_prepare(isl);
-   uint64_t ran_before = 0;
-   if (unlikely(island_stats_on && island_act_stats))
-      ran_before = *(const uint64_t *)(isl->state + RT_ISLAND_ACT_CNT(isl->nsigs));
    const bool ok = island_call_comb_raw(jit, m, isl, tlab);
-   if (unlikely(island_stats_on && island_act_stats)) {
-      const uint64_t ran_after =
-         *(const uint64_t *)(isl->state + RT_ISLAND_ACT_CNT(isl->nsigs));
-      if (ran_after == ran_before)
-         island_stats.comb_all_skip++;
-   }
    island_act_done(isl);
    return ok;
 }
@@ -12632,6 +12602,19 @@ static void island_check_comb_reports(rt_island_t *isl)
    }
 }
 
+static inline bool island_call_comb_noact(jit_t *jit, rt_model_t *m,
+                                          rt_island_t *isl, tlab_t *tlab)
+{
+   ISTAT(island_stats_eval(isl));
+   island_snapshot_shadows(isl);
+   const bool ok = island_call_comb_raw(jit, m, isl, tlab);
+   if (ok && unlikely(isl->has_ccone_dis_internal))
+      island_ccone_check_dis_sigs(isl);
+   if (ok && unlikely(isl->n_comb_reports > 0))
+      island_check_comb_reports(isl);
+   return ok;
+}
+
 static inline bool island_call_comb(jit_t *jit, rt_model_t *m, rt_island_t *isl,
                                     tlab_t *tlab)
 {
@@ -12667,44 +12650,63 @@ static inline void island_flush_comb_out_sig(rt_model_t *m, rt_island_t *isl,
       s->flags |= RT_ISIG_VHDL_SCHED;
       if (island_out_memo_ok(isl, s) && island_out_memo_hit(isl, s))
          return;
-      ISTAT(island_stats.ext_sched++);
       island_sched_out_sig(m, isl, s);
    }
-   else {
-      ISTAT(island_stats.ext_sched++);
+   else
       island_sync_out_sig(m, isl, s);
-   }
 }
 
-static inline void island_flush_ext_desc(rt_model_t *m, rt_island_t *isl,
-                                         const rt_island_ext_out_desc_t *ed,
-                                         bool can_delta)
+static __attribute__((noinline)) bool
+island_flush_ext_outs_act(rt_model_t *m, rt_island_t *isl, bool can_delta)
 {
-   if (likely(ed->src != NULL && can_delta)) {
-      WSTAT_COUNT(&(isl->sigs[ed->sig_idx]), 2);
-      if (island_bytes_diff(ed->cur, ed->src, ed->nbytes)) {
-         rt_island_sig_t *os = &(isl->sigs[ed->sig_idx]);
-         WSTAT_COUNT(os, 3);
-         ISTAT(island_stats.ext_sched++);
-         os->flags |= RT_ISIG_VHDL_SCHED;
-         sched_deposit(m, os->sig, ed->src, os->sig_offset,
-                       os->width * os->nelems, 0, false);
+   if (unlikely(!isl->act_on || !can_delta || isl->has_forces
+                || isl->has_ext_write_watch || isl->ext_out_force_full
+                || isl->state[RT_ISLAND_ACT_ALL(isl->nsigs)])) {
+      isl->ext_out_force_full = false;
+      return false;
+   }
+   const rt_island_ext_out_desc_t *ed_base = isl->ext_out_descs;
+   const uint64_t *wbits =
+      (const uint64_t *)(isl->state + RT_ISLAND_ACT_WBITS(isl->nsigs));
+   const uint32_t *widx = isl->ext_out_word_idx;
+   const uint64_t *emask = isl->ext_out_mask;
+   const uint64_t *always = isl->ext_out_always_mask;
+   const uint32_t *emap = isl->ext_out_map;
+   const uint32_t nw = isl->n_ext_out_words;
+   for (uint32_t c = 0; c < nw; c++) {
+      const uint32_t w = widx[c];
+      uint64_t bm = wbits[w];
+      if (unlikely(always != NULL))
+         bm |= always[c];
+      bm &= emask[c];
+      while (bm != 0) {
+         const uint32_t sidx = (w << 6) + (uint32_t)__builtin_ctzll(bm);
+         bm &= bm - 1u;
+         const rt_island_ext_out_desc_t *ed = &(ed_base[emap[sidx]]);
+         if (likely(ed->src != NULL)) {
+            WSTAT_COUNT(&(isl->sigs[ed->sig_idx]), 2);
+            if (island_bytes_diff(ed->cur, ed->src, ed->nbytes)) {
+               rt_island_sig_t *os = &(isl->sigs[ed->sig_idx]);
+               WSTAT_COUNT(os, 3);
+               os->flags |= RT_ISIG_VHDL_SCHED;
+               sched_deposit(m, os->sig, ed->src, os->sig_offset,
+                             os->width * os->nelems, 0, false);
+            }
+         }
+         else if (ed->word != NULL) {
+            rt_island_sig_t *os = &(isl->sigs[ed->sig_idx]);
+            os->flags |= RT_ISIG_VHDL_SCHED;
+            if ((os->flags & RT_ISIG_LAST_OUT_VALID)
+                && os->last_out_a == *ed->word && os->last_out_b == 0
+                && !isl->has_forces && os->ext_write_watch == NULL)
+               continue;
+            island_sched_out_sig(m, isl, os);
+         }
+         else
+            island_flush_comb_out_sig(m, isl, &(isl->sigs[ed->sig_idx]));
       }
    }
-   else if (ed->word != NULL && can_delta) {
-      // island_flush_comb_out_sig for a one-word packed output whose
-      // value is the one last scheduled
-      rt_island_sig_t *os = &(isl->sigs[ed->sig_idx]);
-      os->flags |= RT_ISIG_VHDL_SCHED;
-      if ((os->flags & RT_ISIG_LAST_OUT_VALID)
-          && os->last_out_a == *ed->word && os->last_out_b == 0
-          && !isl->has_forces && os->ext_write_watch == NULL)
-         return;
-      ISTAT(island_stats.ext_sched++);
-      island_sched_out_sig(m, isl, os);
-   }
-   else
-      island_flush_comb_out_sig(m, isl, &(isl->sigs[ed->sig_idx]));
+   return true;
 }
 
 static inline void island_flush_ext_outs(rt_model_t *m, rt_island_t *isl)
@@ -12714,30 +12716,66 @@ static inline void island_flush_ext_outs(rt_model_t *m, rt_island_t *isl)
       return;
    const rt_island_ext_out_desc_t *ed = isl->ext_out_descs;
    const bool can_delta = model_can_create_delta(m);
-   if (likely(isl->act_on && isl->ext_out_mask != NULL && can_delta
-              && !isl->has_forces && !isl->has_ext_write_watch
-              && !isl->ext_out_always_full && !isl->ext_out_force_full
-              && !isl->state[RT_ISLAND_ACT_ALL(isl->nsigs)])) {
-      const uint64_t *wbits =
-         (const uint64_t *)(isl->state + RT_ISLAND_ACT_WBITS(isl->nsigs));
-      const uint64_t *emask = isl->ext_out_mask;
-      const uint32_t *emap = isl->ext_out_map;
-      const uint32_t nw = isl->n_ext_out_words;
-      for (uint32_t w = 0; w < nw; w++) {
-         uint64_t bm = wbits[w] & emask[w];
-         while (bm != 0) {
-            const uint32_t sidx = (w << 6) + (uint32_t)__builtin_ctzll(bm);
-            bm &= bm - 1u;
-            ISTAT(island_stats.ext_checked++);
-            island_flush_ext_desc(m, isl, &(ed[emap[sidx]]), true);
+   for (uint32_t j = 0; j < n_ext; j++, ed++) {
+      if (likely(ed->src != NULL && can_delta)) {
+         WSTAT_COUNT(&(isl->sigs[ed->sig_idx]), 2);
+         if (island_bytes_diff(ed->cur, ed->src, ed->nbytes)) {
+            rt_island_sig_t *os = &(isl->sigs[ed->sig_idx]);
+            WSTAT_COUNT(os, 3);
+            os->flags |= RT_ISIG_VHDL_SCHED;
+            sched_deposit(m, os->sig, ed->src, os->sig_offset,
+                          os->width * os->nelems, 0, false);
          }
       }
-      return;
+      else if (ed->word != NULL && can_delta) {
+         // island_flush_comb_out_sig for a one-word packed output whose
+         // value is the one last scheduled
+         rt_island_sig_t *os = &(isl->sigs[ed->sig_idx]);
+         os->flags |= RT_ISIG_VHDL_SCHED;
+         if ((os->flags & RT_ISIG_LAST_OUT_VALID)
+             && os->last_out_a == *ed->word && os->last_out_b == 0
+             && !isl->has_forces && os->ext_write_watch == NULL)
+            continue;
+         island_sched_out_sig(m, isl, os);
+      }
+      else
+         island_flush_comb_out_sig(m, isl, &(isl->sigs[ed->sig_idx]));
    }
-   isl->ext_out_force_full = false;
-   ISTAT(island_stats.ext_checked += n_ext);
-   for (uint32_t j = 0; j < n_ext; j++, ed++)
-      island_flush_ext_desc(m, isl, ed, can_delta);
+}
+
+static inline void island_flush_ext_outs_vhdl(rt_model_t *m, rt_island_t *isl)
+{
+   if (isl->n_ext_out_descs == 0)
+      return;
+   if (isl->ext_out_mask != NULL
+       && likely(island_flush_ext_outs_act(m, isl, model_can_create_delta(m))))
+      return;
+   island_flush_ext_outs(m, isl);
+}
+
+static __attribute__((noinline)) bool
+island_eval_act_member(jit_t *jit, rt_model_t *m, rt_island_t *isl,
+                       tlab_t *tlab)
+{
+   ISTAT(island_stats_eval(isl));
+   island_snapshot_shadows(isl);
+   if (!island_call_comb_act(jit, m, isl, tlab))
+      return false;
+   if (unlikely(isl->has_ccone_dis_internal))
+      island_ccone_check_dis_sigs(isl);
+   if (unlikely(isl->n_comb_reports > 0))
+      island_check_comb_reports(isl);
+
+   island_after_comb(isl);
+   if (isl->n_direct_comb_descs > 0)
+      island_comb_direct_outs(isl);
+
+   island_flush_ext_outs_vhdl(m, isl);
+   if (unlikely(isl->n_obs_sigs > 0)) {
+      for (uint32_t j = 0; j < isl->n_obs_sigs; j++)
+         island_flush_comb_out_sig(m, isl, &(isl->sigs[isl->obs_sigs[j]]));
+   }
+   return true;
 }
 
 // One evaluation of a dirty cluster member (island_eval_cluster)
@@ -12752,7 +12790,10 @@ static inline bool island_eval_cluster_member(jit_t *jit, rt_model_t *m,
    if (isl->eval_handle == JIT_HANDLE_INVALID)
       return true;
 
-   if (!island_call_comb(jit, m, isl, tlab))
+   if (isl->act_on)
+      return island_eval_act_member(jit, m, isl, tlab);
+
+   if (!island_call_comb_noact(jit, m, isl, tlab))
       return false;
 
    island_after_comb(isl);
@@ -12854,7 +12895,15 @@ static bool island_eval_cluster(jit_t *jit, rt_model_t *m,
       if (isl->eval_handle == JIT_HANDLE_INVALID)
          continue;
 
-      if (!island_call_comb(jit, m, isl, tlab)) {
+      if (isl->act_on) {
+         if (!island_eval_act_member(jit, m, isl, tlab)) {
+            ok = false;
+            break;
+         }
+         continue;
+      }
+
+      if (!island_call_comb_noact(jit, m, isl, tlab)) {
          ok = false;
          break;
       }
@@ -13277,8 +13326,12 @@ uint32_t rt_island_eval_sva_batch(jit_t *jit, rt_model_t *m,
 
 static void island_sync_out_island(rt_model_t *m, rt_island_t *isl)
 {
-   if (isl->mgr->hier_built)
-      island_flush_ext_outs(m, isl);
+   if (isl->mgr->hier_built) {
+      if (isl->act_on)
+         island_flush_ext_outs_vhdl(m, isl);
+      else
+         island_flush_ext_outs(m, isl);
+   }
    else {
       for (uint32_t j = 0; j < isl->n_out_sigs; j++)
          island_flush_comb_out_sig(m, isl, &(isl->sigs[isl->out_sigs[j]]));
@@ -13658,8 +13711,12 @@ static bool rt_island_eval_dirty_inner(jit_t *jit, rt_model_t *m,
             island_after_comb(isl);
             if (isl->n_direct_comb_descs > 0)
                island_comb_direct_outs(isl);
-            if (mgr->hier_built)
-               island_flush_ext_outs(m, isl);
+            if (mgr->hier_built) {
+               if (isl->act_on)
+                  island_flush_ext_outs_vhdl(m, isl);
+               else
+                  island_flush_ext_outs(m, isl);
+            }
             else {
                for (uint32_t j = 0; j < isl->n_out_sigs; j++)
                   island_flush_comb_out_sig(m, isl, &(isl->sigs[isl->out_sigs[j]]));
@@ -14577,12 +14634,6 @@ static inline void island_commit_vhdl_desc(rt_model_t *m, rt_island_t *isl,
                                            bool has_forces,
                                            bool *comb_need_eval)
 {
-   ISTAT(island_stats.ff_visited++;
-         if (d->flags & RT_IFF_STD_LOGIC9) {
-            island_stats.ff_stdlogic++;
-            if (!(d->flags & (RT_IFF_ACT | RT_IFF_HAS_NOTIFY)))
-               island_stats.ff_sl_plain++;
-         });
    if (unlikely(d->flags & RT_IFF_SPARSE_RAM)) {
       island_commit_sparse_log(m, isl, has_forces, comb_need_eval);
       return;
@@ -14604,8 +14655,6 @@ static inline void island_commit_vhdl_desc(rt_model_t *m, rt_island_t *isl,
 
    if (!island_commit_desc_buf(isl, d))
       return;
-
-   ISTAT(island_stats.ff_changed++);
 
    if (d->flags & RT_IFF_ACT)
       isl->state[d->sig_idx] = 1;
@@ -14630,12 +14679,15 @@ island_commit_bytes_vhdl(uint8_t * restrict dst,
       }
       return false;
    }
-   if (n == 2) {
-      uint16_t d2, s2;
-      memcpy(&d2, dst, 2);
-      memcpy(&s2, src, 2);
-      if (d2 != s2) {
-         memcpy(dst, &s2, 2);
+   if (n == 32) {
+      uint64_t d0, d1, d2, d3, s0, s1, s2, s3;
+      memcpy(&d0, dst, 8);      memcpy(&d1, dst + 8, 8);
+      memcpy(&d2, dst + 16, 8); memcpy(&d3, dst + 24, 8);
+      memcpy(&s0, src, 8);      memcpy(&s1, src + 8, 8);
+      memcpy(&s2, src + 16, 8); memcpy(&s3, src + 24, 8);
+      if (((d0 ^ s0) | (d1 ^ s1) | (d2 ^ s2) | (d3 ^ s3)) != 0) {
+         memcpy(dst, &s0, 8);      memcpy(dst + 8, &s1, 8);
+         memcpy(dst + 16, &s2, 8); memcpy(dst + 24, &s3, 8);
          return true;
       }
       return false;
@@ -14660,6 +14712,19 @@ island_commit_bytes_vhdl(uint8_t * restrict dst,
       }
       return false;
    }
+   if (n == 64) {
+      const uint64_t *dp = (const uint64_t *)dst;
+      const uint64_t *sp = (const uint64_t *)src;
+      uint64_t diff = (dp[0] ^ sp[0]) | (dp[1] ^ sp[1])
+         | (dp[2] ^ sp[2]) | (dp[3] ^ sp[3])
+         | (dp[4] ^ sp[4]) | (dp[5] ^ sp[5])
+         | (dp[6] ^ sp[6]) | (dp[7] ^ sp[7]);
+      if (diff != 0) {
+         memcpy(dst, src, 64);
+         return true;
+      }
+      return false;
+   }
    if (n == 16) {
       uint64_t d0, d1, s0, s1;
       memcpy(&d0, dst, 8);     memcpy(&d1, dst + 8, 8);
@@ -14670,28 +14735,12 @@ island_commit_bytes_vhdl(uint8_t * restrict dst,
       }
       return false;
    }
-   if (n == 32) {
-      uint64_t d0, d1, d2, d3, s0, s1, s2, s3;
-      memcpy(&d0, dst, 8);      memcpy(&d1, dst + 8, 8);
-      memcpy(&d2, dst + 16, 8); memcpy(&d3, dst + 24, 8);
-      memcpy(&s0, src, 8);      memcpy(&s1, src + 8, 8);
-      memcpy(&s2, src + 16, 8); memcpy(&s3, src + 24, 8);
-      if (((d0 ^ s0) | (d1 ^ s1) | (d2 ^ s2) | (d3 ^ s3)) != 0) {
-         memcpy(dst, &s0, 8);      memcpy(dst + 8, &s1, 8);
-         memcpy(dst + 16, &s2, 8); memcpy(dst + 24, &s3, 8);
-         return true;
-      }
-      return false;
-   }
-   if (n == 64) {
-      const uint64_t *dp = (const uint64_t *)dst;
-      const uint64_t *sp = (const uint64_t *)src;
-      uint64_t diff = (dp[0] ^ sp[0]) | (dp[1] ^ sp[1])
-         | (dp[2] ^ sp[2]) | (dp[3] ^ sp[3])
-         | (dp[4] ^ sp[4]) | (dp[5] ^ sp[5])
-         | (dp[6] ^ sp[6]) | (dp[7] ^ sp[7]);
-      if (diff != 0) {
-         memcpy(dst, src, 64);
+   if (n == 2) {
+      uint16_t d2, s2;
+      memcpy(&d2, dst, 2);
+      memcpy(&s2, src, 2);
+      if (d2 != s2) {
+         memcpy(dst, &s2, 2);
          return true;
       }
       return false;
@@ -14724,12 +14773,10 @@ static void island_commit_vhdl_domain_mask(rt_model_t *m,
             bits &= bits - 1u;
             if (likely(j < n_write)) {
                const rt_island_ff_desc_t *d = &(descs[j]);
-               ISTAT(island_stats.ff_visited++);
                uint64_t *dst = (uint64_t *)(state + d->a_off);
                const uint64_t nv = *(const uint64_t *)(next_state + d->a_off);
                if (*dst != nv) {
                   *dst = nv;
-                  ISTAT(island_stats.ff_changed++);
                   if (d->flags & RT_IFF_ACT)
                      state[d->sig_idx] = 1;
                   if (d->flags & RT_IFF_COMB_READ)
@@ -14746,14 +14793,9 @@ static void island_commit_vhdl_domain_mask(rt_model_t *m,
             bits &= bits - 1u;
             if (likely(j < n_write)) {
                const rt_island_ff_desc_t *d = &(descs[j]);
-               ISTAT(island_stats.ff_visited++;
-                     island_stats.ff_stdlogic++;
-                     if (!(d->flags & (RT_IFF_ACT | RT_IFF_HAS_NOTIFY)))
-                        island_stats.ff_sl_plain++);
                if (island_commit_bytes_vhdl(state + d->a_off,
                                             next_state + d->a_off,
                                             d->count)) {
-                  ISTAT(island_stats.ff_changed++);
                   if (d->flags & RT_IFF_ACT)
                      state[d->sig_idx] = 1;
                   if (d->flags & RT_IFF_COMB_READ)
@@ -14770,17 +14812,11 @@ static void island_commit_vhdl_domain_mask(rt_model_t *m,
             bits &= bits - 1u;
             if (likely(j < n_write)) {
                const rt_island_ff_desc_t *d = &(descs[j]);
-               ISTAT(island_stats.ff_visited++;
-                     if (d->flags & RT_IFF_STD_LOGIC9) {
-                        island_stats.ff_stdlogic++;
-                        if (!(d->flags & (RT_IFF_ACT | RT_IFF_HAS_NOTIFY)))
-                           island_stats.ff_sl_plain++;
-                     });
                bool changed;
                if (likely(d->flags & RT_IFF_STD_LOGIC9))
-                  changed = island_commit_bytes_vhdl(state + d->a_off,
-                                                     next_state + d->a_off,
-                                                     d->count);
+                  changed = island_commit_bytes(state + d->a_off,
+                                                next_state + d->a_off,
+                                                d->count);
                else if (d->flags & RT_IFF_SPARSE_RAM) {
                   island_commit_sparse_log(m, isl, false, &comb_need_eval);
                   continue;
@@ -14793,7 +14829,6 @@ static void island_commit_vhdl_domain_mask(rt_model_t *m,
                else
                   changed = island_commit_words(isl, d);
                if (changed) {
-                  ISTAT(island_stats.ff_changed++);
                   if (d->flags & RT_IFF_ACT)
                      state[d->sig_idx] = 1;
                   if (d->flags & RT_IFF_COMB_READ)

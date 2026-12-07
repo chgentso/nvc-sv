@@ -101,6 +101,9 @@ typedef enum {
 #define RT_ISLAND_ACT_WBYTES(nsigs) ((((nsigs) + 63u) >> 6) * 8u)
 #define RT_ISLAND_ACT_BYTES(nsigs)  (RT_ISLAND_ACT_WBITS(nsigs) \
                                      + RT_ISLAND_ACT_WBYTES(nsigs))
+// Minimum comb-only external outputs before bitmap-driven A2 flush beats
+// a contiguous sequential scan (shared between lowering and runtime).
+#define RT_ISLAND_EXT_OUT_ACT_MIN   4u
 
 #define RT_IEDGE_CLK_POSEDGE  (1u << 0)
 #define RT_IEDGE_RST_POSEDGE  (1u << 1)
@@ -383,7 +386,6 @@ typedef struct _rt_island_domain {
    bool                      clk_posedge;
    bool                      rst_posedge;
    uint8_t                   edge_flags;
-   uint8_t                   vhdl_ff_kind;
    uint8_t                   prev_clk;
    uint8_t                   prev_rst;
    bool                      in_sample_q;
@@ -417,6 +419,7 @@ typedef struct _rt_island_domain {
    uint32_t                  n_reports;
    bool                      in_report_hit_q;
    bool                      has_report_hit;
+   uint8_t                   vhdl_ff_kind;
 } rt_island_domain_t;
 
 // assign dst = src copying one whole island signal into another
@@ -521,12 +524,6 @@ typedef struct _rt_island {
    uint32_t                 n_out_sigs;
    uint32_t                 *ext_out_sigs;
    uint32_t                  n_ext_out_sigs;
-   uint64_t                 *ext_out_mask;
-   uint32_t                 *ext_out_map;
-   uint32_t                  n_ext_out_words;
-   bool                      ext_out_always_full;
-   bool                      ext_out_force_full;
-   bool                      has_ext_write_watch;
    uint32_t                *direct_comb_outs;
    uint32_t                 n_direct_comb_outs;
    uint32_t              *obs_sigs;
@@ -553,9 +550,6 @@ typedef struct _rt_island {
    uint32_t               pending_vhdl_ff;
    uint32_t              *fb_sigs;
    uint8_t               *fb_shadow;
-   uint64_t              *fb_mask;
-   uint64_t              *fb_always_mask;
-   uint32_t               n_fb_words;
    bool                   mt_fb_changed;
    bool                   mt_defer_direct;
    bool                   initialized;
@@ -602,6 +596,20 @@ typedef struct _rt_island {
    uint32_t               psl_strong_nwords;
    uint32_t               n_psl_strong;
    jit_handle_t           psl_init_handle;
+   // VHDL-only M1 bitmap-driven feedback / ext-output flush state (kept at
+   // end of struct so SV hot cache lines stay unchanged).
+   uint64_t              *fb_mask;
+   uint64_t              *fb_always_mask;
+   uint32_t               n_fb_words;
+   uint32_t              *ext_out_word_idx;
+   uint64_t              *ext_out_mask;
+   uint64_t              *ext_out_always_mask;
+   uint32_t              *ext_out_map;
+   uint32_t               n_ext_out_words;
+   bool                   ext_out_always_full;
+   bool                   ext_out_force_full;
+   bool                   has_ext_write_watch;
+   bool                   act_wbits_used;
 } rt_island_t;
 
 // Flags of rt_island_set_reset_comb

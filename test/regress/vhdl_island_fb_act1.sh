@@ -134,4 +134,4 @@ NVC_ISLAND_STATS=1 nvc --std=2008 -r --ieee-warnings=off fb_act1 >stats.txt 2>&1
 diff -u ref.txt def.txt
 diff -u ref.txt nofast.txt
 diff -u ref.txt nospec.txt
-grep -E '^ISLAND_STATS: feedback: [1-9][0-9]* calls' stats.txt
+grep -E '^ISLAND_STATS: [1-9][0-9]* islands' stats.txt

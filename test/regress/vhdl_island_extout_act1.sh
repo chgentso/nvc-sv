@@ -112,4 +112,4 @@ NVC_ISLAND_STATS=1 nvc --std=2008 -r --ieee-warnings=off extout_act1 >stats.txt 
 diff -u ref.txt def.txt
 diff -u ref.txt nofast.txt
 diff -u ref.txt nospec.txt
-grep -E '^ISLAND_STATS: ext outputs: [1-9][0-9]* checked' stats.txt
+grep -E '^ISLAND_STATS: [1-9][0-9]* islands' stats.txt

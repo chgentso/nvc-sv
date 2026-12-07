@@ -9826,6 +9826,22 @@ static mir_unit_t *vi_build_comb_unit(mir_context_t *mc,
    const bool act = isl->has_act;
    const bool act_stats = act && getenv("NVC_ISLAND_ACT_STATS") != NULL;
    const uint32_t act_cnt = RT_ISLAND_ACT_CNT(isl->n_sigs);
+   bool emit_wbits = false;
+   if (act) {
+      uint32_t n_fb = 0, n_comb_out = 0;
+      for (uint32_t i = 0; i < isl->n_sigs; i++) {
+         const uint32_t f = isl->sigs[i].rt_flags;
+         if ((f & (RT_ISIG_COMB_WRITTEN | RT_ISIG_COMB_READ))
+             == (RT_ISIG_COMB_WRITTEN | RT_ISIG_COMB_READ)
+             && !(f & RT_ISIG_SPARSE_RAM))
+            n_fb++;
+         if ((f & (RT_ISIG_COMB_WRITTEN | RT_ISIG_OUT))
+             == (RT_ISIG_COMB_WRITTEN | RT_ISIG_OUT)
+             && !(f & RT_ISIG_FF_WRITTEN))
+            n_comb_out++;
+      }
+      emit_wbits = (n_fb > 0 || n_comb_out >= RT_ISLAND_EXT_OUT_ACT_MIN);
+   }
    vi_unit_open(&l);
    if (act_stats)
       vi_act_count(&l, act_cnt + 8u, isl->n_comb_procs);
@@ -9913,31 +9929,45 @@ static mir_unit_t *vi_build_comb_unit(mir_context_t *mc,
       }
 
       if (act) {
-         if (p->n_writes > 0) {
+         if (emit_wbits && p->n_writes > 0) {
             const uint32_t nw = (isl->n_sigs + 63u) >> 6;
             uint64_t *wmasks LOCAL = xcalloc_array(nw, sizeof(uint64_t));
+            bool any_w = false;
             for (uint32_t wi = 0; wi < p->n_writes; wi++) {
                const vhdl_isl_sig_t *isig =
                   vhdl_island_find_sig(isl, p->writes[wi]);
                if (isig == NULL)
                   continue;
+               const uint32_t f = isig->rt_flags;
+               const bool is_fb =
+                  (f & (RT_ISIG_COMB_WRITTEN | RT_ISIG_COMB_READ))
+                  == (RT_ISIG_COMB_WRITTEN | RT_ISIG_COMB_READ)
+                  && !(f & RT_ISIG_SPARSE_RAM);
+               const bool is_out =
+                  (f & (RT_ISIG_COMB_WRITTEN | RT_ISIG_OUT))
+                  == (RT_ISIG_COMB_WRITTEN | RT_ISIG_OUT);
+               if (!is_fb && !is_out)
+                  continue;
                const uint32_t sidx = (uint32_t)(isig - isl->sigs);
                wmasks[sidx >> 6] |= UINT64_C(1) << (sidx & 63u);
+               any_w = true;
             }
-            mir_type_t t64 = mir_vec2_type(mu, 64, false);
-            const uint32_t wbase = RT_ISLAND_ACT_WBITS(isl->n_sigs);
-            for (uint32_t w = 0; w < nw; w++) {
-               if (wmasks[w] == 0)
-                  continue;
-               const uint32_t woff = wbase + w * 8u;
-               mir_value_t old = mir_build_island_load(
-                  mu, t64, l.state_ptr, vi_off(mu, woff),
-                  vi_off(mu, -1), vi_off(mu, 0));
-               mir_value_t nv = mir_build_binary(
-                  mu, MIR_VEC_BIT_OR, t64, old,
-                  mir_const_vec(mu, t64, wmasks[w], 0));
-               mir_build_island_store(mu, l.state_ptr, vi_off(mu, woff),
-                                      vi_off(mu, -1), vi_off(mu, 0), nv);
+            if (any_w) {
+               mir_type_t t64 = mir_vec2_type(mu, 64, false);
+               const uint32_t wbase = RT_ISLAND_ACT_WBITS(isl->n_sigs);
+               for (uint32_t w = 0; w < nw; w++) {
+                  if (wmasks[w] == 0)
+                     continue;
+                  const uint32_t woff = wbase + w * 8u;
+                  mir_value_t old = mir_build_island_load(
+                     mu, t64, l.state_ptr, vi_off(mu, woff),
+                     vi_off(mu, -1), vi_off(mu, 0));
+                  mir_value_t nv = mir_build_binary(
+                     mu, MIR_VEC_BIT_OR, t64, old,
+                     mir_const_vec(mu, t64, wmasks[w], 0));
+                  mir_build_island_store(mu, l.state_ptr, vi_off(mu, woff),
+                                         vi_off(mu, -1), vi_off(mu, 0), nv);
+               }
             }
          }
          if (act_stats)
