@@ -54,6 +54,17 @@ from . import prng
 
 TIERS = ("S1D", "S1E", "S1C")
 
+
+def icarus_profile():
+    """HDLFUZZ_SDF_PROFILE=icarus: only what Icarus Verilog applies from an
+    SDF file (the comparison harness of the lane keeps the list): IOPATH
+    ABSOLUTE with whole delay values, COND, edges posedge/negedge, scalar
+    outputs, INTERCONNECT; no INCREMENT, CONDELSE, wildcard instances,
+    pulses, DEVICE, PORT, NETDELAY, empty or missing values, and at most 2
+    delay values (with 3 or more the specify literal and the SDF value of
+    Icarus differ in the transitions to and from x and z)"""
+    return os.environ.get("HDLFUZZ_SDF_PROFILE") == "icarus"
+
 GRID = (50, 100, 150, 200, 250, 300, 400, 500)
 # order of 1800-2017 Table 30-2
 T01, T10, T0Z, TZ1, T1Z, TZ0, T0X, TX1, T1X, TX0, TXZ, TZX = range(12)
@@ -98,8 +109,20 @@ def ns(ps):
     return s if s else "0"
 
 
+def short(v12):
+    """The shortest delay list of 1, 2, 3, 6 or 12 values that expands to v12"""
+    if len(v12) == 12:
+        for n, pick in ((1, (T01,)), (2, (T01, T10)), (3, (T01, T10, T0Z)),
+                        (6, tuple(range(6)))):
+            lst = [v12[i] for i in pick]
+            if expand(lst) == list(v12):
+                return lst
+    return list(v12)
+
+
 def lit(vals):
     """A specify delay list of 1, 2, 3, 6 or 12 values"""
+    vals = short(vals)
     return "(" + ", ".join(ns(v) for v in vals) + ")" if len(vals) > 1 \
         else ns(vals[0])
 
@@ -420,9 +443,12 @@ class Gen:
             case.seed ^ 0x736466 ^ (sum(map(ord, case.tier)) * 977)))
         self.divider = "." if r.chance(20) else "/"
         self.timescale = r.choice(["1ps", "1ns", "10 ps"])
+        if icarus_profile() and self.timescale == "10 ps":
+            self.timescale = "1ps"
         self.mtm = r.weighted([("typ", 70), ("min", 15), ("max", 15)])
         self.scope_cli = r.chance(25)
         self.zero_ok = "paths:once" in case.features
+        self.iv = icarus_profile()
         self.insts = {}
         self.cells = {}         # label -> SInst
         self.drv = {}           # net -> (label, port, bit)
@@ -466,13 +492,13 @@ class Gen:
     def triple(self):
         r = self.rng
         a = sorted([self.pick(), self.pick(), self.pick()])
-        if r.chance(25):
+        if r.chance(25) and not self.iv:
             a[r.below(3)] = None
         return a
 
     def delval(self, empty=True):
         k = self.rng.below(100)
-        if empty and k < 10:
+        if empty and k < 10 and not self.iv:
             return None
         if k < 45:
             v = self.pick()
@@ -561,12 +587,16 @@ class Gen:
         r = self.rng
         c = I.cell
         n = r.below(len(c.paths))
+        while self.iv and c.name == "fz_lut4p" and c.paths[n].src == "i3":
+            # Icarus cannot match a path with a condition `i0 == i1`
+            n = r.below(len(c.paths))
         p = c.paths[n]
         edge = ""
         if p.edge:
-            edge = r.weighted([("", 20), ("posedge", 45), ("01", 20),
-                               ("negedge", 15)])
-        elif r.chance(4):
+            edge = r.weighted([("", 20), ("posedge", 45),
+                               ("" if self.iv else "01", 20),
+                               ("posedge" if self.iv else "negedge", 15)])
+        elif r.chance(4) and not self.iv:
             edge = "posedge"
         sbit = None
         dbit = p.dbit
@@ -576,20 +606,23 @@ class Gen:
             dbit = p.dbit if r.chance(60) else None
             if r.chance(5):
                 dbit = 1 - p.dbit
+        if self.iv:
+            dbit = None
         cond = None
         ctext = None
         if p.cond == "ifnone":
-            if r.chance(60):
+            if r.chance(60) and not self.iv:
                 cond = "ELSE"
         elif p.cond:
             if r.chance(60):
-                form = r.choice(COND_FORMS[p.cond])
+                form = COND_FORMS[p.cond][0] if self.iv \
+                    else r.choice(COND_FORMS[p.cond])
                 cond = (p.cond, form)
                 ctext = form
-        if r.chance(3) and cond is None:
+        if r.chance(3) and cond is None and not self.iv:
             cond = ("i3", "i3")                 # matches no path
             ctext = "i3"
-        incr = incr_ok and r.chance(20)
+        incr = incr_ok and r.chance(20) and not self.iv
         matched = self.match_paths(I, (p.src, edge, sbit), (p.dst, dbit),
                                    cond)
         if incr:
@@ -613,6 +646,7 @@ class Gen:
                     vals[0] = [50, 50, 50]
         else:
             vals = self.delvals(r.weighted(
+                [(1, 30), (2, 25)] if self.iv else
                 [(1, 30), (2, 25), (3, 15), (6, 10), (12, 20)]))
         body = "(IOPATH %s %s %s)" % (
             self.pt(p.src, sbit, edge), self.pt(p.dst, dbit),
@@ -659,7 +693,8 @@ class Gen:
         I = self.inst(label)
         recs = []
         for _ in range(r.range(1, 4)):
-            if tier_e and r.chance(25) and I.cell.name in PATH_CELLS:
+            if tier_e and r.chance(25) and I.cell.name in PATH_CELLS \
+               and not self.iv:
                 recs.append(self.gen_device(I))
             else:
                 text, incr, app = self.gen_iopath(I)
@@ -734,10 +769,15 @@ class Gen:
             forms = ["PORT", "NETDELAY"]
             if drv is not None and drv[0] != label:
                 forms += ["IC", "IC"]
+            if self.iv:
+                if drv is None or drv[0] == label or drv[2] is not None:
+                    continue
+                forms = ["IC"]
             form = r.choice(forms)
-            for k in range(2 if r.chance(25) else 1):
+            for k in range(2 if r.chance(25) and not self.iv else 1):
                 incr = k == 1 and r.chance(60)
-                n = r.weighted([(1, 40), (2, 25), (3, 15), (6, 10),
+                n = r.weighted([(1, 40), (2, 25)] if self.iv else
+                               [(1, 40), (2, 25), (3, 15), (6, 10),
                                 (12, 10)])
                 if incr:
                     n = 1
@@ -921,7 +961,7 @@ class Gen:
             mods = sorted({self.cells[l].module for l in pcells})
         slots += [("i", l) for l in ann]
         for m in mods:
-            if r.chance(25):
+            if r.chance(25) and not self.iv:
                 slots.append(("w", m))
         if tier == "S1E":
             self.plan_nets()
@@ -943,7 +983,7 @@ class Gen:
                     recs.append((incr, text))
                 self.entry("m0", "" if self.scope_cli else "dut",
                            self.blocks(recs))
-        if tier == "S1D":
+        if tier == "S1D" and not self.iv:
             self.pulse_pass([l for l in ann if self.cells[l].module
                              in PATH_CELLS])
         return self

@@ -244,3 +244,10 @@ is the differential of the baked design alone.  `HDLFUZZ_SDF_BUG=records-swap01`
 or `baked-swap01` swaps the 01 and 10 values of the gold records or of the
 baked cells (a seeded bug: the matching check must fail).
 
+`HDLFUZZ_SDF_PROFILE=icarus` narrows S1D and S1E to what Icarus Verilog applies
+from an SDF file, for the comparison harness (IOPATH ABSOLUTE with one or two
+whole delay values, plain COND, `posedge`/`negedge`, scalar outputs,
+INTERCONNECT; no INCREMENT, CONDELSE, wildcards, pulses, DEVICE, PORT,
+NETDELAY, vector paths).  The baked cells write each delay list as short as
+its expansion allows (1, 2, 3, 6 or 12 values).
+

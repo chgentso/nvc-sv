@@ -131,5 +131,37 @@ class TestBaked(unittest.TestCase):
         self.assertEqual(good["sdf.sdf"], rec["sdf.sdf"])
 
 
+class TestProfile(unittest.TestCase):
+    def test_short_delay_lists(self):
+        self.assertEqual(gen_sdf.short(gen_sdf.expand([2, 3])), [2, 3])
+        self.assertEqual(gen_sdf.short(gen_sdf.expand([5])), [5])
+        self.assertEqual(gen_sdf.short(gen_sdf.expand([2, 3, 1])), [2, 3, 1])
+        v = gen_sdf.expand([2, 3, 1])
+        v[gen_sdf.TX1] += 50
+        self.assertEqual(len(gen_sdf.short(v)), 12)
+
+    def test_icarus_profile_keeps_to_what_icarus_applies(self):
+        import re
+        old = os.environ.get("HDLFUZZ_SDF_PROFILE")
+        os.environ["HDLFUZZ_SDF_PROFILE"] = "icarus"
+        try:
+            text = ""
+            for tier in ("S1D", "S1E"):
+                for seed in range(30):
+                    text += casefile.render(gen.generate(seed, tier=tier))[
+                        "sdf.sdf"]
+        finally:
+            if old is None:
+                os.environ.pop("HDLFUZZ_SDF_PROFILE", None)
+            else:
+                os.environ["HDLFUZZ_SDF_PROFILE"] = old
+        self.assertIn("(IOPATH", text)
+        self.assertIn("(INTERCONNECT", text)
+        for word in ("INCREMENT", "CONDELSE", "PATHPULSE", "(DEVICE", "(PORT ",
+                     "NETDELAY", "(INSTANCE *)", "(01 ", "(10 "):
+            self.assertNotIn(word, text)
+        self.assertIsNone(re.search(r"IOPATH [^\n]*\(\)", text))
+
+
 if __name__ == "__main__":
     unittest.main()

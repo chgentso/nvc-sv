@@ -420,6 +420,13 @@ endmodule
 
 """
 
+def _no_vector_paths():
+    """HDLFUZZ_SDF_PROFILE=icarus: no cells with paths to bits of a vector
+    (Icarus applies a bit select path to the whole vector)"""
+    from . import gen_sdf
+    return gen_sdf.icarus_profile()
+
+
 T1 = SvT(1, scalar=True)
 
 
@@ -615,7 +622,7 @@ class NlGen:
             def out(ins):
                 return self.net("l", "c", reads=[n for n, _ in ins])
 
-        if r.chance(25):
+        if r.chance(25) and not (self.sdf and _no_vector_paths()):
             # Two outputs connected to a concatenation of nets
             ins = pick(3)
             o1 = out(ins)
