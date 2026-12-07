@@ -43689,8 +43689,12 @@ static void vlog_lower_port_paths(vlog_gen_t *g, vlog_node_t map)
    unsigned total = 0;
    for (unsigned i = 0; i < nlvalues; i++) {
       int64_t src_off;
-      if (vlog_is_packed_signal(g->mu, lvalues[i].obj)
-          || !mir_get_const(g->mu, lvalues[i].src_offset, &src_off)
+      if (vlog_is_packed_signal(g->mu, lvalues[i].obj))
+         fatal_at(vlog_loc(map), "sorry, a module path delay to an output "
+                  "port connected to a packed variable is not supported (use "
+                  "--no-specify)");
+
+      if (!mir_get_const(g->mu, lvalues[i].src_offset, &src_off)
           || src_off != 0)
          fatal_at(vlog_loc(map), "sorry, a module path delay to an output "
                   "port connected to this expression is not supported (use "

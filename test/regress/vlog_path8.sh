@@ -113,3 +113,87 @@ diff -u o.txt d.txt
 diff -u o.txt f.txt
 ! grep -q sorry o.raw
 ! cmp -s o.txt m.txt
+
+# Local variables (logic, packed struct fields) in concatenations are unpacked
+# per-bit signals and get exact path delays in all three engines.  Truly packed
+# signals (e.g. via hierarchical reference to another module) and memory members
+# (unpacked struct fields) keep a precise sorry because they have no per-bit
+# kernel driver queue.
+cat >path8_sv.sv <<'EOF2'
+`timescale 1ns/1ps
+
+module p_two (output [1:0] y, input [1:0] a);
+  assign y = a;
+  specify
+    (a[0] => y[0]) = (2, 3);
+    (a[1] => y[1]) = (4, 5);
+  endspecify
+endmodule
+
+module sub;
+  logic r;
+endmodule
+
+module path8_vars;
+  reg [1:0] a = 0;
+  wire w0;
+  logic [1:0] r;
+  struct packed { logic hi; logic lo; } ps;
+
+  p_two u1 (.y({w0, r[0]}), .a(a));
+  p_two u2 (.y({r[1], ps.lo}), .a(a));
+
+  always @(w0 or r or ps.lo)
+    $display("%0.3f w0=%b r=%b lo=%b", $realtime, w0, r, ps.lo);
+
+  initial begin
+    #100 a = 2'b01;
+    #100 a = 2'b10;
+    #100 a = 2'b11;
+    #100 $finish;
+  end
+endmodule
+
+module path8_packed;
+  reg [1:0] a = 0;
+  wire w0;
+  sub u_sub();
+  p_two u1 (.y({w0, u_sub.r}), .a(a));
+  initial begin #10 a = 2'b01; #10 $display("%b %b", w0, u_sub.r); $finish; end
+endmodule
+
+module path8_mem;
+  reg [1:0] a = 0;
+  wire w0;
+  struct { logic w1; } s;
+  p_two u1 (.y({w0, s.w1}), .a(a));
+  initial begin #10 a = 2'b01; #10 $display("%b %b", w0, s.w1); $finish; end
+endmodule
+EOF2
+
+cat >gold_vars.txt <<'EOF2'
+3.000 w0=z r=z0 lo=0
+5.000 w0=0 r=00 lo=0
+102.000 w0=0 r=01 lo=1
+203.000 w0=0 r=00 lo=0
+204.000 w0=1 r=10 lo=0
+302.000 w0=1 r=11 lo=1
+EOF2
+
+nvc --work=wsv_o -a path8_sv.sv -e --rtl-islands=off path8_vars
+nvc --work=wsv_d -a path8_sv.sv -e path8_vars
+nvc --work=wsv_f -a path8_sv.sv -e --sv-engine=fast path8_vars
+run svo nvc --work=wsv_o -r path8_vars
+run svd nvc --work=wsv_d -r path8_vars
+run svf nvc --work=wsv_f -r path8_vars
+diff -u gold_vars.txt svo.txt
+diff -u svo.txt svd.txt
+diff -u svo.txt svf.txt
+
+nvc --work=wpk -a path8_sv.sv -e path8_packed -r > pk.raw 2>&1 && exit 1
+grep -q "sorry, a module path delay to an output port connected to a packed variable is not supported" pk.raw
+nvc --work=wpkn -a path8_sv.sv -e --no-specify path8_packed -r > pkn.raw 2>&1
+grep -q '^0 1$' pkn.raw
+
+nvc --work=wmm -a path8_sv.sv -e path8_mem -r > mm.raw 2>&1 && exit 1
+grep -q "sorry, a module path delay to an output port connected to a member held in memory is not supported" mm.raw
