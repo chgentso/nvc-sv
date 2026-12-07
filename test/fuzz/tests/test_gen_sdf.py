@@ -65,6 +65,25 @@ class TestGen(unittest.TestCase):
                 for name in ("sdf.sdf", "baked.sv", "records.gold"):
                     self.assertIn(name, a)
 
+    def test_every_cell_of_the_netlist_is_covered(self):
+        """gen_nl emits no cell with module paths that gen_sdf does not know
+        (its paths, checks, baked literals and records), and the baked
+        design defines every module it instantiates"""
+        import re
+        from hdlfuzz import gen_nl
+        for m in re.findall(r"^module (fz_\w+)", gen_nl.CELLS_P, re.M):
+            self.assertIn(m, gen_sdf.CELLS, m)
+        for tier in ("S1D", "S1E", "S1C"):
+            for seed in range(120):
+                files = casefile.render(gen.generate(seed, tier=tier))
+                for name in ("baked.sv", "dut.sv"):
+                    text = files[name]
+                    defined = set(re.findall(r"^module (\w+)", text, re.M))
+                    used = set(re.findall(r"^  (fz_\w+) (?:#\(.*?\) )?\w+ \(\n",
+                                          text, re.M))
+                    self.assertEqual(used - defined, set(),
+                                     "%s seed %d %s" % (tier, seed, name))
+
     def test_baked_replaces_annotated_cells(self):
         text = casefile.render(gen.generate(2, tier="S1D"))
         self.assertIn("_b0", text["baked.sv"])

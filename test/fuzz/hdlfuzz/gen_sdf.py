@@ -206,6 +206,28 @@ DFF = """  reg q_r;
       q_r <= %s;
 """
 
+DFFA = """  reg q_r;
+  tri0 gsr = fz_gsr.GSR;
+  assign #0.05 q = q_r;
+  always @(gsr)
+    if (gsr)
+      assign q_r = init;
+    else
+      deassign q_r;
+  always @(posedge c or posedge ar)
+    if (ar && (ar !== 1'bz))
+      q_r <= 1'b0;
+    else if (ce || (ce === 1'bz))
+      q_r <= d;
+"""
+
+GLT = """  wire nx = ~x;
+  wire nnx = ~nx;
+  assign g_pulse = x & nx;
+  assign g_dbl = (x & nx) | nnx;
+  assign y = x;
+"""
+
 CELLS = {c.name: c for c in (
     Cell("fz_lut2p", 1,
          "#(parameter [3:0] init = 4'h0) (output o, input i0, i1)", LUT2,
@@ -231,6 +253,21 @@ CELLS = {c.name: c for c in (
          "#(parameter [0:0] init = 1'b0) (output q, input c, ce, d, r)",
          DFF % ("", "c", "d"),
          [P("c", "q", None, None, "posedge", [300, 200], dsrc="d")]),
+    # S1P cells that gen_nl adds for the glitches of the kernel: a flip-flop
+    # with an asynchronous reset that has a path of its own, one clocked by
+    # a combinational signal, and a combinational cell that glitches
+    Cell("fz_dffap", 1,
+         "#(parameter [0:0] init = 1'b0) (output q, input c, ce, d, ar)",
+         DFFA,
+         [P("c", "q", None, None, "posedge", [300, 200], dsrc="d"),
+          P("ar", "q", None, None, "posedge", [250, 150], dsrc="1'b0")]),
+    Cell("fz_dffgp", 1,
+         "#(parameter [0:0] init = 1'b0) (output q, input gc, ce, d, r)",
+         DFF % ("", "gc", "d"),
+         [P("gc", "q", None, None, "posedge", [300, 200], dsrc="d")]),
+    Cell("fz_glt_p", 1,
+         "(output g_pulse, output g_dbl, output y, input x)", GLT,
+         [P("x", "y", None, None, None, [100, 100])]),
     # S1C: flip-flops with timing checks.  The violation port v is the
     # notifier of every check; nothing reads it
     Cell("fz_dffc", 1,
@@ -273,7 +310,8 @@ CELLS = {c.name: c for c in (
             extra=", , , dc, dd")], nv=1, delayed=True),
 )}
 
-PATH_CELLS = ("fz_lut2p", "fz_lutdp", "fz_lut4p", "fz_dffp")
+PATH_CELLS = ("fz_lut2p", "fz_lutdp", "fz_lut4p", "fz_dffp", "fz_dffap",
+              "fz_dffgp", "fz_glt_p")
 CHECK_CELLS = ("fz_dffc", "fz_dffk", "fz_dffr", "fz_dffn")
 
 
