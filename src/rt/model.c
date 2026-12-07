@@ -6740,6 +6740,15 @@ static void model_cycle_body(rt_model_t *m)
 
       m->can_create_delta = true;
       sync_quiet(m);
+
+      // A postponed process of a Verilog timing check toggles its notifier
+      // in the time step of the violation: the combinational logic of an
+      // island or svsim that reads it was marked dirty while no delta cycle
+      // could be requested (rt_island_request_delta), so run it now
+      if (unlikely(m->has_verilog) && !m->force_stop
+          && ((m->islands != NULL && rt_island_has_dirty(m->islands))
+              || (m->svsim != NULL && rt_svsim_has_dirty(m->svsim))))
+         m->quiet.next_is_delta = true;
    }
    else if (!m->force_stop && m->stop_delta > 0 && m->iteration == m->stop_delta)
       reached_iteration_limit(m);
