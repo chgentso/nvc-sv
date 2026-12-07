@@ -3821,6 +3821,7 @@ svsim_comb_nba1 shell
 svsim_const_init1 shell
 svsim_const_branch1 shell
 svsim_comb_watch1 shell
+svsim_2state_watch_edge1 shell
 svsim_tri_pull1 shell
 svsim_udp_seq1  shell
 svsim_carry1    shell

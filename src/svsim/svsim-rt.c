@@ -12917,10 +12917,11 @@ void rt_svsim_mark_reset_edges(rt_svsim_mgr_t *mgr)
          if (!(h->slink_in & SVSIM_SLINK_IN_DN)
              || svsim_slink_bit0_initev(mgr, g)) {
             // A two-state net starts at 0, not x; one with a kernel
-            // signal is what that signal is
+            // signal is what that signal is (packed 2-state signals carry
+            // SIG_F_PACKED2 rather than SIG_F_TWO_STATE)
             const rt_signal_t *sig = mgr->nets[g].sig;
             const bool two = sig != NULL
-               ? !!(sig->shared.flags & SIG_F_TWO_STATE)
+               ? !!(sig->shared.flags & (SIG_F_TWO_STATE | SIG_F_PACKED2))
                : net_two_state(mgr, g);
             h->last_clk = two ? 0 : 3;
             svsim_edge_test(mgr, g);
