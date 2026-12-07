@@ -408,7 +408,11 @@ void code_cache_free(code_cache_t *code)
 
       for (code_span_t *it = code->spans, *tmp; it; it = tmp) {
          tmp = it->next;
-         DEBUG_ONLY(free(it->debug.comments));
+#ifdef DEBUG
+         for (unsigned i = 0; i < it->debug.count; i++)
+            free(it->debug.comments[i].text);
+         free(it->debug.comments);
+#endif
          free(it);
       }
 
