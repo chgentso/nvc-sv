@@ -15500,18 +15500,49 @@ static void path_stage_reset_all(rt_model_t *m, bool late)
       uint8_t *buf = (width <= 64) ? buf_stack : xmalloc(width);
 
       const bool packed = !!(st->port_sig->shared.flags & SIG_F_PACKED);
-      for (uint32_t b = 0; b < width; b++) {
-         const uint8_t v = packed
-            ? packed_read_sv_bit(st->port_sig, st->port_offset + b)
-            : (st->port_sig->shared.data[st->port_offset + b] & 3u);
-         st->prev[b] = v;
-         buf[b] = (uint8_t)(v | RT_PD_ST_STRONG);
-      }
+      const bool is_net = (st->shdr->kind == RT_PD_KIND_NET);
 
-      for (uint32_t d = 0; d < st->shdr->ndsts; d++) {
-         const rt_path_dst_t *dst = &(st->dsts[d]);
-         put_driver_proc(m, &st->driver_id, dst->sig, dst->offset,
-                         dst->count, buf + dst->base_bit);
+      if (is_net) {
+         // A NET stage starts from z (like a one-path buffer cell) and
+         // schedules any already-settled time-0 value through its z->v delay.
+         memset(buf, (uint8_t)(2u | RT_PD_ST_STRONG), width);
+         for (uint32_t d = 0; d < st->shdr->ndsts; d++) {
+            const rt_path_dst_t *dst = &(st->dsts[d]);
+            put_driver_proc(m, &st->driver_id, dst->sig, dst->offset,
+                            dst->count, buf + dst->base_bit);
+         }
+
+         const bool all_full = !!(st->shdr->flags & RT_PD_SHAPE_ALL_FULL);
+         for (uint32_t b = 0; b < width; b++) {
+            const uint8_t v = packed
+               ? packed_read_sv_bit(st->port_sig, st->port_offset + b)
+               : (st->port_sig->shared.data[st->port_offset + b] & 3u);
+            st->prev[b] = v;
+            if (v != 2u) {
+               const int tr = pd_trans_lut[2u][v];
+               const rt_path_bit_desc_t *bd =
+                  all_full ? &(st->bits[0]) : &(st->bits[b]);
+               int64_t after = 0, reject = 0;
+               pd_select_delay(st, bd, NULL, NULL, NULL, tr, 0,
+                               &after, &reject);
+               pd_drive_bit(m, st, b, v, after, reject);
+            }
+         }
+      }
+      else {
+         for (uint32_t b = 0; b < width; b++) {
+            const uint8_t v = packed
+               ? packed_read_sv_bit(st->port_sig, st->port_offset + b)
+               : (st->port_sig->shared.data[st->port_offset + b] & 3u);
+            st->prev[b] = v;
+            buf[b] = (uint8_t)(v | RT_PD_ST_STRONG);
+         }
+
+         for (uint32_t d = 0; d < st->shdr->ndsts; d++) {
+            const rt_path_dst_t *dst = &(st->dsts[d]);
+            put_driver_proc(m, &st->driver_id, dst->sig, dst->offset,
+                            dst->count, buf + dst->base_bit);
+         }
       }
 
       if (buf != buf_stack)
