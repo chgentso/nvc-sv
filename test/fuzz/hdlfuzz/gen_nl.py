@@ -364,6 +364,60 @@ module fz_dffp #(parameter [0:0] init = 1'b0) (output q, input c, ce, d, r);
   endspecify
 endmodule
 
+// Registered-output path cell with async reset
+module fz_dffap #(parameter [0:0] init = 1'b0) (output q, input c, ce, d, ar);
+  reg q_r;
+  tri0 gsr = fz_gsr.GSR;
+  assign #0.05 q = q_r;
+  always @(gsr)
+    if (gsr)
+      assign q_r = init;
+    else
+      deassign q_r;
+  always @(posedge c or posedge ar)
+    if (ar && (ar !== 1'bz))
+      q_r <= 1'b0;
+    else if (ce || (ce === 1'bz))
+      q_r <= d;
+  specify
+    (posedge c => (q : d)) = (0.3, 0.2);
+    (posedge ar => (q : 1'b0)) = (0.25, 0.15);
+  endspecify
+endmodule
+
+// Registered-output path cell clocked by a combinational signal
+module fz_dffgp #(parameter [0:0] init = 1'b0) (output q, input gc, ce, d, r);
+  reg q_r;
+  tri0 gsr = fz_gsr.GSR;
+  assign #0.05 q = q_r;
+  always @(gsr)
+    if (gsr)
+      assign q_r = init;
+    else
+      deassign q_r;
+  always @(posedge gc)
+    if (r && (r !== 1'bz))
+      q_r <= 1'b0;
+    else if (ce || (ce === 1'bz))
+      q_r <= d;
+  specify
+    (posedge gc => (q : d)) = (0.3, 0.2);
+  endspecify
+endmodule
+
+// Combinational kernel-resident path cell producing zero-delay glitches
+// (0->1->0 on g_pulse and 0->1->0->1 on g_dbl) when x rises
+module fz_glt_p (output g_pulse, output g_dbl, output y, input x);
+  wire nx = ~x;
+  wire nnx = ~nx;
+  assign g_pulse = x & nx;
+  assign g_dbl = (x & nx) | nnx;
+  assign y = x;
+  specify
+    (x => y) = (0.1, 0.1);
+  endspecify
+endmodule
+
 """
 
 T1 = SvT(1, scalar=True)
@@ -435,6 +489,14 @@ def _library(rel, paths=False):
             _cell("fz_dffp", [("q", "out", 1), ("c", "in", 1),
                               ("ce", "in", 1), ("d", "in", 1),
                               ("r", "in", 1)], [("init", 0)]),
+            _cell("fz_dffap", [("q", "out", 1), ("c", "in", 1),
+                               ("ce", "in", 1), ("d", "in", 1),
+                               ("ar", "in", 1)], [("init", 0)]),
+            _cell("fz_dffgp", [("q", "out", 1), ("gc", "in", 1),
+                               ("ce", "in", 1), ("d", "in", 1),
+                               ("r", "in", 1)], [("init", 0)]),
+            _cell("fz_glt_p", [("g_pulse", "out", 1), ("g_dbl", "out", 1),
+                               ("y", "out", 1), ("x", "in", 1)], []),
         ]
     # The whole library is the text of the first cell; the others are
     # declarations for the checker only
@@ -782,9 +844,36 @@ class NlGen:
         for _ in range(r.range(1, 4)):
             self.flop(ce, "rst")
 
+        # In S1P, add path-bearing FFs whose clock or async reset is driven
+        # by combinational kernel logic that produces zero-delay glitches
+        # (0->1->0 and 0->1->0->1 within a single time step)
+        glt_outs = []
+        if self.paths is True and self.delayed_q:
+            src = r.choice(self.delayed_q)
+            gp = self.net("gp", "c", reads=[src])
+            gd = self.net("gd", "c", reads=[src])
+            gy = self.net("gy", "c", reads=[src])
+            self.inst("fz_glt_p", [("g_pulse", gp), ("g_dbl", gd),
+                                   ("y", gy), ("x", src)])
+            # Async-reset FF reset by glitching 0->1->0 pulse
+            qa = self.net("qa", "q")
+            self.delayed_q.append(qa)
+            glt_outs.append(qa)
+            self.inst("fz_dffap", [("q", qa), ("c", "clk"), ("ce", ce),
+                                   ("d", r.choice(ins)), ("ar", gp)],
+                      [("init", r.below(2))])
+            # FF clocked by glitching 0->1->0->1 (or 0->1->0) kernel signal
+            qc = self.net("qc", "q")
+            self.delayed_q.append(qc)
+            glt_outs.append(qc)
+            gclk = gd if r.chance(50) else gp
+            self.inst("fz_dffgp", [("q", qc), ("gc", gclk), ("ce", self.o1),
+                                   ("d", r.choice(ins)), ("r", self.z0)],
+                      [("init", r.below(2))])
+
         pool = [n for n, _ in self.q if n not in ins and n != "rst"] + self.c
         want = min(len(pool), r.range(3, 10))
-        must = [self.udp_init[0]]
+        must = [self.udp_init[0]] + glt_outs
         other_udp = [n for n in self.udp_q if n not in must]
         if other_udp and want > len(must):
             must.append(r.choice(other_udp))
