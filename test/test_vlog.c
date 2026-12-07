@@ -6080,6 +6080,7 @@ START_TEST(test_sdfval_codec)
    free(out);
 
    // V_PORT_MAP + V_STRING node round-trip
+   make_new_arena();
    vlog_node_t map = vlog_new(V_PORT_MAP);
    vlog_add_param(map, vlog_sdfval_encode_node(in, ARRAY_LEN(in)));
    ck_assert(vlog_sdfval_decode_map(map, &out, &nout));
