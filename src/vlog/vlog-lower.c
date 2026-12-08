@@ -54490,10 +54490,13 @@ static void vlog_lower_tcheck_stage(vlog_gen_t *g, vlog_node_t body,
          }
       }
 
-      // Timestamp / timecheck conditions (IEEE 1800-2017 31.9.2):
-      // runtime already implements ts_cond/tc_cond; default to NONE here.
-      ed.ts_cond.kind = RT_TC_COND_NONE;
-      ed.tc_cond.kind = RT_TC_COND_NONE;
+      // Timestamp / timecheck conditions (IEEE 1800-2017 31.9.2)
+      if (ok) {
+         vlog_node_t ts_c = vlog_has_left(tc) ? vlog_left(tc) : NULL;
+         vlog_node_t tc_c = vlog_has_right(tc) ? vlog_right(tc) : NULL;
+         ok = tc_encode_cond(g, ts_c, &sigs, &ed.ts_cond)
+            && tc_encode_cond(g, tc_c, &sigs, &ed.tc_cond);
+      }
 
       // Optional notifier (must be a simple 1-bit local V_VAR_DECL)
       if (ok) {
