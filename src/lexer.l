@@ -86,6 +86,7 @@ static int parse_id(char *str);
 static int parse_ex_id(char *str);
 static int parse_bit_string(void);
 static int parse_decimal_literal(const char *str);
+static int sdf_identifier(const char *text, int len);
 static int parse_verilog_real(const char *str);
 static int parse_based_literal(const char *str);
 static int resolve_ir1045(void);
@@ -105,6 +106,7 @@ static void cstring_append(const char *text);
 
 static int last_token = -1;
 static bool delay_before_base = false;
+static bool sdf_dot_in_id = false;
 static int comment_caller = 0;
 static int string_caller = 0;
 static bool in_psl_comment = false;
@@ -1208,17 +1210,23 @@ PROTECT           ?i:protect
 <SDF>{SCOND}            { TOKEN(tSCOND); }
 <SDF>{CCOND}            { TOKEN(tCCOND); }
 
-<SDF,SDF_EXPR>{SDF_ID}  {
-                           // Remove the escapes
-                           char *s = xstrdup(yytext), *d = s;
-                           for (const char *p = yytext; *p != '\0'; p++) {
-                              if (*p == '\\' && p[1] != '\0')
-                                 p++;
-                              *d++ = *p;
+<SDF,SDF_EXPR>{SDF_ID}  { return sdf_identifier(yytext, yyleng); }
+
+% /* With the "/" divider a "." is an ordinary identifier character, so
+%    "mem.0.0_RAM" is one name and not a real number after "mem".  With the
+%    "." divider it separates path elements and is left to the parser. */
+<SDF,SDF_EXPR>{SDF_ID}(\.([a-zA-Z$_0-9]|\\[^ \t\r\n])+)+ {
+                           int len = yyleng;
+                           if (!sdf_dot_in_id) {
+                              len = 0;
+                              while (yytext[len] != '.') {
+                                 if (yytext[len] == '\\')
+                                    len++;
+                                 len++;
+                              }
+                              yyless(len);
                            }
-                           *d = '\0';
-                           yylval.str = s;
-                           TOKEN(tID);
+                           return sdf_identifier(yytext, len);
                         }
 
 <PROTECT>`{PROTECT}        { TOKEN(tPROTECT); }
@@ -1322,6 +1330,25 @@ static void strip_underscores(char *s, int base)
       }
    }
    *p = '\0';
+}
+
+void scan_sdf_dot_in_id(bool enable)
+{
+   sdf_dot_in_id = enable;
+}
+
+static int sdf_identifier(const char *text, int len)
+{
+   // Remove the escapes
+   char *s = xmalloc(len + 1), *d = s;
+   for (const char *p = text; p < text + len; p++) {
+      if (*p == '\\' && p + 1 < text + len)
+         p++;
+      *d++ = *p;
+   }
+   *d = '\0';
+   yylval.str = s;
+   TOKEN(tID);
 }
 
 static int parse_decimal_literal(const char *str)

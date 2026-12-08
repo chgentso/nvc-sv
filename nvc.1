@@ -921,6 +921,15 @@ Annotate the design with the delays and timing check limits of an SDF
 The entries of the file are applied below the instance
 .Ar scope ,
 by default the top level.
+With the
+.Cm /
+divider of the file a
+.Ql .\&
+is part of a name, as in
+.Ar mem.0.0_RAM ;
+with the
+.Cm .
+divider it separates path elements and must be escaped in a name.
 Module path delays and the
 .Cm $setup ,
 .Cm $hold ,

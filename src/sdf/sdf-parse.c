@@ -2279,6 +2279,7 @@ static void p_hierarchy_divider(void)
                   hchar);
 
    sdf_file->hchar = hchar;
+   scan_sdf_dot_in_id(hchar == tOVER);
 
    if (hchar == tDOT)
       sdf_file->hchar_other = tOVER;
@@ -2435,6 +2436,7 @@ static sdf_file_t *p_delay_file(const char *file, sdf_flags_t min_max_spec)
 sdf_file_t *sdf_parse(const char *file, sdf_flags_t min_max_spec)
 {
    scan_as_sdf();
+   scan_sdf_dot_in_id(false);
 
    reset_sdf_parser();
 

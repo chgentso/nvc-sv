@@ -102,6 +102,7 @@ void scan_as_verilog(void);
 void scan_as_udp(void);
 void scan_as_sdf(void);
 void scan_as_sdf_expr(void);
+void scan_sdf_dot_in_id(bool enable);
 
 const char *verilog_version_string(vlog_version_t vers);
 bool parse_verilog_version(const char *str, vlog_version_t *vers);
