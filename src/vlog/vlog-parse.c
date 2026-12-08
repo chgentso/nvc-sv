@@ -16353,7 +16353,8 @@ static void p_package_import_declaration(vlog_node_t parent)
 
    if (peek() == tSTRING) {
       // import "DPI-C" [ context | pure ] [ c_identifier = ] prototype ;
-      consume(tSTRING);
+      if (consume(tSTRING))
+         tb_free(state.last_lval.text);   // The language is not used
 
       bool is_context = false;
       if (peek() == tID && peek_ident_nth(1) == ident_new("context")) {
@@ -23112,7 +23113,8 @@ static void p_dpi_export(vlog_node_t parent)
    BEGIN("DPI export declaration");
 
    consume(tEXPORT);
-   consume(tSTRING);
+   if (consume(tSTRING))
+      tb_free(state.last_lval.text);   // The language is not used
 
    ident_t cname = NULL;
    if (peek() == tID && peek_nth(2) == tEQ) {
