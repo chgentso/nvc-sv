@@ -39,6 +39,14 @@
 #include <string.h>
 #include <unistd.h>
 
+#define NO_FILE UINT16_MAX
+
+typedef struct {
+   uint16_t file;             // NO_FILE for records not from a file
+   uint32_t srec;
+   bool     applied;
+} origin_t;
+
 typedef struct {
    sdf_inst_t  pub;           // Must be first
    ident_t     hier;
@@ -49,6 +57,11 @@ typedef struct {
    int64_t    *vals;
    bool        asked;
    bool        resolved;      // Made from SDF files
+   bool        consumed;      // The port stages of the instance were made
+   // The SDF record each of recs was made from and whether it was applied
+   origin_t   *origin;
+   uint16_t    cur_file;
+   uint32_t    cur_srec;
 } annot_inst_t;
 
 // A record of an SDF file that applies to an instance
@@ -66,7 +79,8 @@ typedef struct {
 typedef struct {
    sdf_file_t *sdf;
    ident_t     scope;
-   uint8_t    *used;     // Records that annotated something
+   uint8_t    *used;     // Records that matched something
+   uint8_t    *applied;  // Records that had an effect or nothing to apply
    bool        cli;      // Named by --sdf: the scope must be in the design
    bool        seen;     // An instance at or below the scope was elaborated
    const char *spelled;  // Scope as written on the command line
@@ -82,7 +96,7 @@ typedef struct {
 
 typedef enum {
    D_FILE, D_INSTANCE, D_CELLTYPE, D_NOPATH, D_NOCHECK, D_NOPORT, D_COND,
-   D_NEG, D_UNSUP, D_NUM
+   D_NEG, D_UNSUP, D_NOAPPLY, D_NUM
 } diag_class_t;
 
 struct _sdf_annot {
@@ -105,7 +119,8 @@ struct _sdf_annot {
    bool           strict, no_calls;
    FILE          *log;
    unsigned       ndiag[D_NUM];
-   unsigned       nrecs_seen, nrecs_used;
+   unsigned       nrecs_seen, nrecs_used, nrecs_unapplied;
+   bool           reported;   // Elab said what it did with the records
    unsigned       nretain, nlabel, nenv, npulse_delval;
 };
 
@@ -126,6 +141,7 @@ void sdf_annot_free(sdf_annot_t *a)
 
    for (unsigned i = 0; i < a->ninsts; i++) {
       free(a->insts[i]->recs);
+      free(a->insts[i]->origin);
       free(a->insts[i]->vals);
       free(a->insts[i]);
    }
@@ -133,6 +149,7 @@ void sdf_annot_free(sdf_annot_t *a)
    for (unsigned i = 0; i < a->nfiles; i++) {
       sdf_file_free(a->files[i].sdf);
       free(a->files[i].used);
+      free(a->files[i].applied);
       free((char *)a->files[i].name);
       free((char *)a->files[i].spelled);
    }
@@ -173,6 +190,7 @@ static annot_inst_t *annot_find_or_add(sdf_annot_t *a, ident_t hier)
 
    ai = xcalloc(sizeof(annot_inst_t));
    ai->hier = hier;
+   ai->cur_file = NO_FILE;
 
    if (a->ninsts == a->maxinsts) {
       a->maxinsts = MAX(16, a->maxinsts * 2);
@@ -190,6 +208,7 @@ static sdf_rec_t *annot_add_rec(annot_inst_t *ai, const sdf_rec_t *rec,
    if (ai->pub.nrecs == ai->maxrecs) {
       ai->maxrecs = MAX(4, ai->maxrecs * 2);
       ai->recs = xrealloc_array(ai->recs, ai->maxrecs, sizeof(sdf_rec_t));
+      ai->origin = xrealloc_array(ai->origin, ai->maxrecs, sizeof(origin_t));
    }
 
    if (ai->nvals + rec->nvals > ai->maxvals) {
@@ -197,6 +216,7 @@ static sdf_rec_t *annot_add_rec(annot_inst_t *ai, const sdf_rec_t *rec,
       ai->vals = xrealloc_array(ai->vals, ai->maxvals, sizeof(int64_t));
    }
 
+   ai->origin[ai->pub.nrecs] = (origin_t){ ai->cur_file, ai->cur_srec, false };
    sdf_rec_t *r = &(ai->recs[ai->pub.nrecs++]);
    *r = *rec;
    r->vals = ai->nvals;
@@ -639,6 +659,7 @@ static const char *const diag_names[D_NUM] = {
    "unreadable file", "instance not found", "cell type mismatch",
    "no matching path", "no matching timing check", "no matching port",
    "condition mismatch", "negative value", "unsupported construct",
+   "matched but not applied",
 };
 
 static void annot_diag(sdf_annot_t *a, diag_class_t c, const char *fmt, ...)
@@ -821,6 +842,7 @@ static bool annot_load(sdf_annot_t *a, const char *file, ident_t scope,
 
    a->files[a->nfiles] = (annot_file_t){
       .sdf = sdf, .scope = scope, .used = xcalloc(sdf->nrecs + 1),
+      .applied = xcalloc(sdf->nrecs + 1),
       .name = xstrdup(file)
    };
    index_file(a, a->nfiles++);
@@ -1638,6 +1660,8 @@ static const sdf_inst_t *resolve_instance(sdf_annot_t *a, annot_inst_t *ai,
       }
 
       rc.file = f;
+      ai->cur_file = it->file;
+      ai->cur_srec = it->rec;
       const unsigned before = rc.used;
       ident_t base = is_wildcard(c->instance) ? hier
          : full_name(a->files[it->file].scope, c->instance);
@@ -1645,6 +1669,8 @@ static const sdf_inst_t *resolve_instance(sdf_annot_t *a, annot_inst_t *ai,
       if (rc.used > before)
          a->files[it->file].used[it->rec] = 1;
    }
+
+   ai->cur_file = NO_FILE;
 
    free(tmp);
    return NULL;
@@ -1877,6 +1903,85 @@ const sdf_inst_t *sdf_annot_instance(sdf_annot_t *a, ident_t hier,
    return ai->pub.nrecs > 0 ? &(ai->pub) : NULL;
 }
 
+void sdf_annot_applied(sdf_annot_t *a, const sdf_inst_t *inst, unsigned rec)
+{
+   annot_inst_t *ai = (annot_inst_t *)inst;   // The public part is first
+   assert(rec < ai->pub.nrecs);
+   ai->origin[rec].applied = true;
+   a->reported = true;
+}
+
+void sdf_annot_consumed(sdf_annot_t *a, const sdf_inst_t *inst)
+{
+   ((annot_inst_t *)inst)->consumed = true;
+   a->reported = true;
+}
+
+static void check_applied(sdf_annot_t *a)
+{
+   if (!a->reported)
+      return;   // Only the matcher ran, as in a unit test
+
+   // A record that matched an instance annotated something only if the
+   // stages that implement it were made.  Net delays are applied by input
+   // port, module path delays by instance; the other kinds are not used
+   // until their stages exist
+   for (unsigned i = 0; i < a->ninsts; i++) {
+      const annot_inst_t *ai = a->insts[i];
+      for (unsigned j = 0; j < ai->pub.nrecs; j++) {
+         const origin_t *o = &(ai->origin[j]);
+         if (o->file == NO_FILE)
+            continue;
+
+         bool ok;
+         switch (ai->recs[j].kind) {
+         case SDF_R_NET:
+            ok = o->applied;
+            break;
+         case SDF_R_IOPATH:
+         case SDF_R_PULSE:
+         case SDF_R_DEVICE:
+            ok = ai->consumed;
+            break;
+         default:
+            ok = true;
+         }
+
+         if (ok)
+            a->files[o->file].applied[o->srec] = 1;
+      }
+   }
+
+   for (unsigned i = 0; i < a->nfiles; i++) {
+      const annot_file_t *f = &(a->files[i]);
+      for (unsigned j = 0; j < f->sdf->nrecs; j++) {
+         if (!f->used[j] || f->applied[j])
+            continue;
+
+         const sdf_srec_t *sr = &(f->sdf->recs[j]);
+         a->nrecs_unapplied++;
+
+         switch (sr->kind) {
+         case S_REC_INTERCONNECT:
+            annot_diag(a, D_NOAPPLY, "INTERCONNECT %s %s matched but no "
+                       "delay could be applied to the load",
+                       port_str(f->sdf, sr->a), port_str(f->sdf, sr->b));
+            break;
+         case S_REC_PORT:
+         case S_REC_NETDELAY:
+            annot_diag(a, D_NOAPPLY, "%s %s matched but no delay could be "
+                       "applied to the port",
+                       sr->kind == S_REC_PORT ? "PORT" : "NETDELAY",
+                       port_str(f->sdf, sr->a));
+            break;
+         default:
+            annot_diag(a, D_NOAPPLY, "SDF record %u of the file %s matched "
+                       "an instance that has no stage for it", j, f->name);
+         }
+      }
+   }
+}
+
 void sdf_annot_finish(sdf_annot_t *a)
 {
    if (a->nqueries == 0)
@@ -1919,6 +2024,8 @@ void sdf_annot_finish(sdf_annot_t *a)
       }
    }
 
+   check_applied(a);
+
    unsigned total = 0;
    for (int c = 0; c < D_NUM; c++)
       total += a->ndiag[c];
@@ -1941,9 +2048,13 @@ void sdf_annot_finish(sdf_annot_t *a)
       }
    }
 
-   char *summary LOCAL = xasprintf("SDF: annotated %u of %u records, %u "
-                                   "warning%s", a->nrecs_used, a->nrecs_seen,
-                                   total, total == 1 ? "" : "s");
+   const unsigned annotated = a->nrecs_used - a->nrecs_unapplied;
+   char *summary LOCAL = a->nrecs_unapplied > 0
+      ? xasprintf("SDF: annotated %u of %u records, %u matched but not "
+                  "applied, %u warning%s", annotated, a->nrecs_seen,
+                  a->nrecs_unapplied, total, total == 1 ? "" : "s")
+      : xasprintf("SDF: annotated %u of %u records, %u warning%s", annotated,
+                  a->nrecs_seen, total, total == 1 ? "" : "s");
 
    if (a->nretain > 0 || a->npulse_delval > 0)
       notef("SDF: %u RETAIN entr%s and %u pulse limit%s given with delays "

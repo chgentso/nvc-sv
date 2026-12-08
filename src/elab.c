@@ -3424,12 +3424,16 @@ static void elab_port_paths(vlog_node_t map, vlog_node_t port, int port_idx,
 
       for (unsigned r = 0; r < sdf_inst->nrecs; r++) {
          const sdf_rec_t *rec = &(sdf_inst->recs[r]);
-         if (rec->kind != SDF_R_NET || rec->target != port_idx
-             || rec->present == 0)
+         if (rec->kind != SDF_R_NET || rec->target != port_idx)
             continue;
 
          if (rec->src_inst != NULL
              && !elab_interconnect_matches(rec, vlog_value(map), ctx))
+            continue;
+
+         sdf_annot_applied(ctx->sdf, sdf_inst, r);
+
+         if (rec->present == 0)
             continue;
 
          vlog_sdfval_rec_t vr = {
@@ -4042,6 +4046,9 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
                   vlog_ident(conn), vlog_ident2(ei->body));
       }
    }
+
+   if (sdf_inst != NULL && !nocase)
+      sdf_annot_consumed(ctx->sdf, sdf_inst);
 }
 
 static void elab_vhdl_in_verilog(tree_t entity, vlog_node_t inst,

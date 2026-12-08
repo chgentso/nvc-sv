@@ -155,7 +155,8 @@ warning: INTERCONNECT to u1.y: no input port y in instance W.annot2.u1
 warning: no timing check in instance W.annot2.u2 matches the SDF check on d and clk
 warning: no module path from i[1] to o[1] in instance W.annot2.b
 warning: instance annot2.nope in the SDF file is not in the design
-SDF: annotated 20 of 27 records, 8 warnings
+warning: INTERCONNECT u1.y u1.a matched but no delay could be applied to the load
+SDF: annotated 19 of 27 records, 1 matched but not applied, 9 warnings
   instance not found: 1
   cell type mismatch: 1
   no matching path: 2
@@ -163,6 +164,7 @@ SDF: annotated 20 of 27 records, 8 warnings
   no matching port: 1
   condition mismatch: 1
   negative value: 1
+  matched but not applied: 1
 EOF2
 
 nvc --work=w -a annot2.v
@@ -170,7 +172,7 @@ nvc --work=w -e --sdf=annot2.sdf --sdf-log=annot2.log --dump-sdf-records annot2 
     >out.txt 2>err.txt
 diff -u gold.txt out.txt
 diff -u gold.log annot2.log
-grep -F 'annotated 20 of 27 records, 8 warnings' err.txt
+grep -F 'annotated 19 of 27 records, 1 matched but not applied, 9 warnings' err.txt
 grep -F 'no module path from nosuch to y' err.txt
 
 # With --sdf-strict the mismatches are errors

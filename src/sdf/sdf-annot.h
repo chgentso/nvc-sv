@@ -137,6 +137,14 @@ bool sdf_annot_add_records(sdf_annot_t *a, const char *file);
 const sdf_inst_t *sdf_annot_instance(sdf_annot_t *a, ident_t hier,
                                      vlog_node_t module, vlog_node_t body);
 
+// Elab reports what it did with the records of an instance.  A record
+// that matched but was never applied is a warning (an error with strict)
+// and is not counted as annotated.  REC is the index in sdf_inst_t.recs.
+// Net delays are reported one at a time when they reach their load, the
+// other kinds by instance when the stages of its ports were made.
+void sdf_annot_applied(sdf_annot_t *a, const sdf_inst_t *inst, unsigned rec);
+void sdf_annot_consumed(sdf_annot_t *a, const sdf_inst_t *inst);
+
 // Text records of every instance that has any, in the order first added
 void sdf_annot_dump(sdf_annot_t *a, text_buf_t *tb);
 
