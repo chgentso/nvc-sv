@@ -5963,6 +5963,38 @@ void vhdl_island_rebuild(vhdl_island_ctx_t *ctx)
       }
    }
 
+   // Prune init-only processes that do not co-write any signal with a live
+   // non-init-only process: a sole-driver constant process runs once at delta 0
+   // and never wakes again, so fusing it gives zero runtime benefit while
+   // adding init_done checks, ext_out flushes, and state footprint.
+   bool *has_active_writer LOCAL = xcalloc_array(MAX(1u, ctx->n_sigs),
+                                                 sizeof(bool));
+   for (unsigned i = 0; i < procs.count; i++) {
+      const vhdl_iproc_t *p = &(procs.items[i]);
+      if (p->rejected || p->is_init_only)
+         continue;
+      for (uint32_t j = 0; j < p->n_writes; j++)
+         has_active_writer[p->writes[j]] = true;
+   }
+   for (unsigned i = 0; i < procs.count; i++) {
+      vhdl_iproc_t *p = &(procs.items[i]);
+      if (p->rejected || !p->is_init_only)
+         continue;
+      bool co_writes = false;
+      for (uint32_t j = 0; j < p->n_writes; j++) {
+         if (has_active_writer[p->writes[j]]) {
+            co_writes = true;
+            break;
+         }
+      }
+      if (!co_writes) {
+         p->rejected = true;
+         p->reason = "prune: init-only sole driver";
+         for (uint32_t j = 0; j < p->n_writes; j++)
+            sigs.items[p->writes[j]].has_ext_driver = true;
+      }
+   }
+
    // Record reads of rejected processes as ext_reads so boundary signals stay visible
    for (unsigned i = 0; i < procs.count; i++) {
       if (procs.items[i].rejected) {
@@ -5986,6 +6018,70 @@ void vhdl_island_rebuild(vhdl_island_ctx_t *ctx)
          driver_count[sid]++;
       }
    }
+
+   // Prune leaf combinational output muxes whose writes have no internal
+   // consumers and whose reads pull >= 3 wide (>= 64 B total) private external
+   // inputs into an island: fusing them inflates island state and wakes the
+   // whole island on external RAM/bus reads for zero internal dataflow gain.
+   uint32_t *sig_readers LOCAL = xcalloc_array(MAX(1u, ctx->n_sigs),
+                                               sizeof(uint32_t));
+   for (unsigned i = 0; i < procs.count; i++) {
+      const vhdl_iproc_t *p = &(procs.items[i]);
+      if (p->rejected)
+         continue;
+      for (uint32_t j = 0; j < p->n_reads; j++)
+         sig_readers[p->reads[j]]++;
+   }
+   for (uint32_t i = 0; i < ctx->n_psls; i++) {
+      const vhdl_ipsl_t *psl = &(ctx->psls[i]);
+      if (psl->rejected)
+         continue;
+      for (uint32_t j = 0; j < psl->n_reads; j++)
+         sig_readers[psl->reads[j]]++;
+   }
+   for (unsigned i = 0; i < procs.count; i++) {
+      vhdl_iproc_t *p = &(procs.items[i]);
+      if (p->rejected || p->kind != VIPROC_COMB || p->is_init_only
+          || p->n_writes == 0 || p->n_writes >= VHDL_ISLAND_PRUNE_KEEP_WRITES)
+         continue;
+      bool leaf_out = true;
+      for (uint32_t j = 0; j < p->n_writes; j++) {
+         const uint32_t sid = p->writes[j];
+         if (driver_count[sid] != 1 || sig_readers[sid] != 0) {
+            leaf_out = false;
+            break;
+         }
+      }
+      if (!leaf_out)
+         continue;
+      uint32_t int_reads = 0;
+      uint32_t priv_ext_cnt = 0;
+      uint64_t priv_ext_bytes = 0;
+      for (uint32_t j = 0; j < p->n_reads; j++) {
+         const uint32_t rsid = p->reads[j];
+         if (driver_count[rsid] > 0)
+            int_reads++;
+         else if (sig_readers[rsid] == 1) {
+            const vhdl_isig_t *s = &(ctx->sigs[rsid]);
+            priv_ext_cnt++;
+            priv_ext_bytes += (uint64_t)s->width * s->nelems * s->byte_size;
+         }
+      }
+      if (int_reads == 1u && priv_ext_cnt >= 3u && priv_ext_bytes >= 64u) {
+         p->rejected = true;
+         p->reason = "prune: leaf comb mux with wide private external inputs";
+         for (uint32_t j = 0; j < p->n_writes; j++) {
+            const uint32_t sid = p->writes[j];
+            ctx->sigs[sid].driver_proc = -1;
+            driver_count[sid] = 0;
+            sigs.items[sid].has_ext_driver = true;
+         }
+         vhdl_island_set_eval_scope(ctx, p->owner_block, p->owner_ancestors,
+                                    p->n_owner_ancestors);
+         scan_unfused_refs(ctx, p->stmt, false, &ext_reads, false, &sigs, 0);
+      }
+   }
+   vhdl_island_set_eval_scope(ctx, ctx->block, ctx->ancestors, ctx->n_ancestors);
 
    // Promote medium (>128-bit) local single-FF-writer 2D arrays without
    // whole-array writes to sparse-row RAMs to avoid double-buffering and
@@ -6169,7 +6265,8 @@ void vhdl_island_rebuild(vhdl_island_ctx_t *ctx)
          if (!procs.items[i].is_init_only)
             root_non_init_comb_cnt[r]++;
       }
-      root_writes[r] += procs.items[i].n_writes;
+      if (!procs.items[i].is_init_only)
+         root_writes[r] += procs.items[i].n_writes;
    }
    for (uint32_t pi = 0; pi < ctx->n_psls; pi++) {
       if (ctx->psls[pi].rejected)
@@ -6179,7 +6276,7 @@ void vhdl_island_rebuild(vhdl_island_ctx_t *ctx)
    }
    for (unsigned i = 0; i < procs.count; i++) {
       const vhdl_iproc_t *p = &(procs.items[i]);
-      if (p->rejected || p->kind != VIPROC_COMB)
+      if (p->rejected || p->kind != VIPROC_COMB || p->is_init_only)
          continue;
       uint32_t r = find_root(uf_parent, i);
       if (root_ff_cnt[r] > 0 || root_psl_cnt[r] > 0 || root_has_comb_edge[r])
@@ -6187,6 +6284,7 @@ void vhdl_island_rebuild(vhdl_island_ctx_t *ctx)
       for (uint32_t j = 0; j < p->n_reads; j++) {
          int dp = ctx->sigs[p->reads[j]].driver_proc;
          if (dp >= 0 && (unsigned)dp != i && !procs.items[dp].rejected
+             && !procs.items[dp].is_init_only
              && find_root(uf_parent, (uint32_t)dp) == r) {
             root_has_comb_edge[r] = true;
             break;
@@ -6200,7 +6298,7 @@ void vhdl_island_rebuild(vhdl_island_ctx_t *ctx)
       uint32_t r = find_root(uf_parent, i);
       if (root_ff_cnt[r] == 0 && root_psl_cnt[r] == 0
           && (root_non_init_comb_cnt[r] == 0
-              || ((root_comb_cnt[r] == 1 || !root_has_comb_edge[r])
+              || ((root_non_init_comb_cnt[r] == 1 || !root_has_comb_edge[r])
                   && root_writes[r] < VHDL_ISLAND_PRUNE_KEEP_WRITES))) {
          p->rejected = true;
          p->reason = root_non_init_comb_cnt[r] == 0

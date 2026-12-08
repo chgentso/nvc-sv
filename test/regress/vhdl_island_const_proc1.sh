@@ -120,8 +120,11 @@ VHDL_EOF
 nvc --std=2008 -a const_proc1.vhd
 NVC_DUMP_ISLANDS=1 nvc --std=2008 -e const_proc1 >dump.log 2>&1
 
-# All 7 DUT processes (including 4 constant processes and disjoint-slice writer) fuse
-grep -q 'VHDL_ISLAND_ELAB: WORK.CONST_PROC1.DUT islands=1 fused_procs=7/7' dump.log
+# Disjoint-slice constant co-writer p_const_hi + p_ff + p_comb_lo + p_out fuse
+# (4/7); the 3 sole-driver constant processes (k_ne, k_eq, k_fold) are pruned
+# because they never wake after delta 0 and unblock no co-writer.
+grep -q 'VHDL_ISLAND_ELAB: WORK.CONST_PROC1.DUT islands=1 fused_procs=4/7' dump.log
+[ "$(grep -c 'reason=prune: init-only sole driver' dump.log)" -eq 3 ]
 
 NVC_RTL_ISLANDS=off nvc --std=2008 -r const_proc1 >ref.log 2>&1
 nvc --std=2008 -r const_proc1 >def.log 2>&1

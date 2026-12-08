@@ -9854,6 +9854,13 @@ static mir_unit_t *vi_build_comb_unit(mir_context_t *mc,
       return NULL;
    }
 
+   mir_value_t is_init_val = MIR_NULL_VALUE;
+   if (isl->has_init_only) {
+      mir_value_t done = mir_build_load(
+         mu, vi_state_ptr_at(&l, isl->init_done_off));
+      is_init_val = mir_build_cmp(mu, MIR_CMP_EQ, done, vi_u8(mu, 0));
+   }
+
    // Readers before writers: comb_procs is in topological order, so going
    // backwards every process reads the signal values of the current delta
    // cycle, as a VHDL signal assignment only takes effect in the next one.
@@ -9862,6 +9869,10 @@ static mir_unit_t *vi_build_comb_unit(mir_context_t *mc,
    for (uint32_t k = isl->n_comb_procs; k-- > 0; ) {
       uint32_t pi = isl->comb_procs[k];
       const vhdl_iproc_t *p = &(ctx->procs[pi]);
+      // Pure-constant init-only processes (n_reads == 0) are grouped into a
+      // single cold init_done == 0 block at the end of the comb unit.
+      if (p->is_init_only && p->n_reads == 0)
+         continue;
       vhdl_island_var_defs_clear((vhdl_island_ctx_t *)ctx);
       vhdl_island_set_eval_scope((vhdl_island_ctx_t *)ctx, p->owner_block,
                                  p->owner_ancestors, p->n_owner_ancestors);
@@ -9871,7 +9882,8 @@ static mir_unit_t *vi_build_comb_unit(mir_context_t *mc,
       mir_block_t test_bb = MIR_NULL_BLOCK, body_bb = MIR_NULL_BLOCK;
       mir_block_t next_bb = MIR_NULL_BLOCK;
       const bool guard = vi_proc_guarded(&l, p);
-      if (act || guard)
+      const bool init_guard = !act && p->is_init_only;
+      if (act || guard || init_guard)
          next_bb = mir_add_block(mu);
       if (act) {
          test_bb = mir_add_block(mu);
@@ -9881,6 +9893,11 @@ static mir_unit_t *vi_build_comb_unit(mir_context_t *mc,
 
          l.n_act_rd = 0;
          l.act_track = true;
+      }
+      else if (init_guard) {
+         body_bb = mir_add_block(mu);
+         mir_build_cond(mu, is_init_val, body_bb, next_bb);
+         mir_set_cursor(mu, body_bb, MIR_APPEND);
       }
 
       const bool restore = !guard && l.spec && p->has_warn;
@@ -9974,26 +9991,110 @@ static mir_unit_t *vi_build_comb_unit(mir_context_t *mc,
             vi_act_count(&l, act_cnt, 1);
          mir_build_jump(mu, next_bb);
          mir_set_cursor(mu, test_bb, MIR_APPEND);
-         if (p->is_init_only) {
-            mir_value_t done = mir_build_load(
-               mu, vi_state_ptr_at(&l, isl->init_done_off));
-            mir_value_t is_init = mir_build_cmp(mu, MIR_CMP_EQ, done,
-                                                vi_u8(mu, 0));
-            mir_build_cond(mu, is_init, body_bb, next_bb);
-         }
+         if (p->is_init_only)
+            mir_build_cond(mu, is_init_val, body_bb, next_bb);
          else
             vi_emit_act_test(&l, p, body_bb, next_bb);
          mir_set_cursor(mu, next_bb, MIR_APPEND);
       }
-      else if (guard) {
+      else if (guard || init_guard) {
          mir_build_jump(mu, next_bb);
          mir_set_cursor(mu, next_bb, MIR_APPEND);
       }
    }
 
-   if (isl->has_init_only)
+   if (isl->has_init_only) {
+      mir_block_t init_bb = mir_add_block(mu);
+      mir_block_t after_init_bb = mir_add_block(mu);
+      mir_build_cond(mu, is_init_val, init_bb, after_init_bb);
+      mir_set_cursor(mu, init_bb, MIR_APPEND);
+
+      for (uint32_t k = isl->n_comb_procs; k-- > 0; ) {
+         uint32_t pi = isl->comb_procs[k];
+         const vhdl_iproc_t *p = &(ctx->procs[pi]);
+         if (!p->is_init_only || p->n_reads != 0)
+            continue;
+         vhdl_island_var_defs_clear((vhdl_island_ctx_t *)ctx);
+         vhdl_island_set_eval_scope((vhdl_island_ctx_t *)ctx, p->owner_block,
+                                    p->owner_ancestors, p->n_owner_ancestors);
+         vi_scope_t sc = { .ret_bb = MIR_NULL_BLOCK };
+         l.scope = &sc;
+
+         bool ok = vi_bind_process_locals(&l, p->stmt, &sc, false);
+         const int ns = tree_stmts(p->stmt) - 1;
+         for (int i = 0; i < ns && ok; i++)
+            ok = vi_lower_stmt(&l, tree_stmt(p->stmt, i));
+
+         vi_scope_clear(&sc);
+         l.scope = NULL;
+         vi_proc_done(&l, ctx, pi, ok && !l.failed);
+         vhdl_island_set_eval_scope((vhdl_island_ctx_t *)ctx, ctx->block,
+                                    ctx->ancestors, ctx->n_ancestors);
+         if (!ok || l.failed) {
+            *failed_proc_out = (int)pi;
+            free(l.act_rd);
+            free(l.shadow_sig);
+            free(l.shadow_ptr);
+            free(l.entry_sig);
+            free(l.entry_ptr);
+            free(l.restore_sig);
+            free(l.restore_ptr);
+            free(l.restore_bytes);
+            vi_unit_free_cov(&l);
+            mir_unit_discard(mu);
+            return NULL;
+         }
+
+         if (act && emit_wbits && p->n_writes > 0) {
+            const uint32_t nw = (isl->n_sigs + 63u) >> 6;
+            uint64_t *wmasks LOCAL = xcalloc_array(nw, sizeof(uint64_t));
+            bool any_w = false;
+            for (uint32_t wi = 0; wi < p->n_writes; wi++) {
+               const vhdl_isl_sig_t *isig =
+                  vhdl_island_find_sig(isl, p->writes[wi]);
+               if (isig == NULL)
+                  continue;
+               const uint32_t f = isig->rt_flags;
+               const bool is_fb =
+                  (f & (RT_ISIG_COMB_WRITTEN | RT_ISIG_COMB_READ))
+                  == (RT_ISIG_COMB_WRITTEN | RT_ISIG_COMB_READ)
+                  && !(f & RT_ISIG_SPARSE_RAM);
+               const bool is_out =
+                  (f & (RT_ISIG_COMB_WRITTEN | RT_ISIG_OUT))
+                  == (RT_ISIG_COMB_WRITTEN | RT_ISIG_OUT);
+               if (!is_fb && !is_out)
+                  continue;
+               const uint32_t sidx = (uint32_t)(isig - isl->sigs);
+               wmasks[sidx >> 6] |= UINT64_C(1) << (sidx & 63u);
+               any_w = true;
+            }
+            if (any_w) {
+               mir_type_t t64 = mir_vec2_type(mu, 64, false);
+               const uint32_t wbase = RT_ISLAND_ACT_WBITS(isl->n_sigs);
+               for (uint32_t w = 0; w < nw; w++) {
+                  if (wmasks[w] == 0)
+                     continue;
+                  const uint32_t woff = wbase + w * 8u;
+                  mir_value_t old = mir_build_island_load(
+                     mu, t64, l.state_ptr, vi_off(mu, woff),
+                     vi_off(mu, -1), vi_off(mu, 0));
+                  mir_value_t nv = mir_build_binary(
+                     mu, MIR_VEC_BIT_OR, t64, old,
+                     mir_const_vec(mu, t64, wmasks[w], 0));
+                  mir_build_island_store(mu, l.state_ptr, vi_off(mu, woff),
+                                         vi_off(mu, -1), vi_off(mu, 0), nv);
+               }
+            }
+         }
+         if (act && act_stats)
+            vi_act_count(&l, act_cnt, 1);
+      }
+
       mir_build_store(mu, vi_state_ptr_at(&l, isl->init_done_off),
                       vi_u8(mu, 1));
+      mir_build_jump(mu, after_init_bb);
+      mir_set_cursor(mu, after_init_bb, MIR_APPEND);
+   }
 
    if (l.spec)
       vi_flush_assert_slots(&l);

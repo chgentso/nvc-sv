@@ -1538,7 +1538,7 @@ static void island_refresh_ext_out_descs(rt_island_t *isl)
 
    isl->ext_out_descs = island_acalloc(isl->mgr, isl->n_ext_out_sigs,
                                        sizeof(rt_island_ext_out_desc_t));
-   uint32_t max_word = 0, n_comb_ext = 0;
+   uint32_t max_word = 0, n_comb_ext = 0, comb_ext_bytes = 0;
    bool any_always = false;
    for (uint32_t j = 0; j < isl->n_ext_out_sigs; j++) {
       const uint32_t sidx = isl->ext_out_sigs[j];
@@ -1553,8 +1553,10 @@ static void island_refresh_ext_out_descs(rt_island_t *isl)
             isl->ext_out_always_full = true;
          else if ((os->flags & (RT_ISIG_COMB_WRITTEN | RT_ISIG_OUT))
                   == (RT_ISIG_COMB_WRITTEN | RT_ISIG_OUT)
-                  && !(os->flags & RT_ISIG_FF_WRITTEN))
+                  && !(os->flags & RT_ISIG_FF_WRITTEN)) {
             n_comb_ext++;
+            comb_ext_bytes += os->width * os->nelems * os->elem_size;
+         }
          else
             any_always = true;
       }
@@ -1580,7 +1582,9 @@ static void island_refresh_ext_out_descs(rt_island_t *isl)
    }
    isl->n_ext_out_descs = isl->n_ext_out_sigs;
    if (isl->is_vhdl && !isl->ext_out_always_full && max_word > 0
-       && n_comb_ext >= RT_ISLAND_EXT_OUT_ACT_MIN) {
+       && (n_comb_ext >= RT_ISLAND_EXT_OUT_ACT_MIN
+           || (isl->fb_mask != NULL
+               && (n_comb_ext >= 8u || comb_ext_bytes >= 64u)))) {
       uint64_t *tmp_mask LOCAL = xcalloc_array(max_word, sizeof(uint64_t));
       uint64_t *tmp_always LOCAL = any_always
          ? xcalloc_array(max_word, sizeof(uint64_t)) : NULL;
