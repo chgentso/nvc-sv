@@ -54,3 +54,37 @@ grep -q "annotated 2 of 2 records, 0 warnings" wrap2.log
 grep -qx '100 q0=1' out.txt
 grep -qx '2100 q1=1' out.txt
 grep -qx '3100 q2=1' out.txt
+
+# The name of an instance may itself contain dots (flattened netlists)
+cat >dots.v <<'EOF2'
+`timescale 1ps/1ps
+module bufd (output o, input i);
+  assign o = i;
+endmodule
+module leafd (output reg q, input clk);
+  initial q = 0;
+  always @(posedge clk) q <= 1;
+endmodule
+module dots2;
+  reg clk = 0;
+  wire n, q;
+  bufd \core.drv (.o(n), .i(clk));
+  leafd ld (.clk(n), .q(q));
+  always @(q) $display("%0t q=%b", $time, q);
+  initial begin #100 clk = 1; #5000 $finish; end
+endmodule
+EOF2
+
+cat >dots.sdf <<'EOF2'
+(DELAYFILE (SDFVERSION "3.0") (DESIGN "dots2") (DIVIDER /) (TIMESCALE 1ps)
+ (CELL (CELLTYPE "dots2") (INSTANCE)
+   (DELAY (ABSOLUTE
+     (INTERCONNECT core.drv/o ld/clk (1500:1500:1500) (1500:1500:1500))
+   ))))
+EOF2
+
+nvc -a dots.v
+nvc -e --sdf=dots.sdf --sdf-strict --sdf-log=dots.log dots2 -r >dots.txt
+cat dots.log dots.txt
+grep -q "annotated 1 of 1 records, 0 warnings" dots.log
+grep -qx '1600 q=1' dots.txt

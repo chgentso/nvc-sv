@@ -3256,6 +3256,10 @@ static bool elab_interconnect_here(const sdf_rec_t *rec, int32_t load_pos,
    const char *dot = strchr(rest, '.');
    hash_t *imap = elab_get_parent_inst_map(p_body, p);
 
+   // The name of an instance may contain dots (a flattened netlist)
+   if (dot != NULL && hash_get(imap, ident_new(rest)) != NULL)
+      dot = NULL;
+
    if (dot == NULL) {
       // Case 2: direct sibling instance in p_body
       elab_inst_entry_t *e = hash_get(imap, ident_new(rest));
