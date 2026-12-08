@@ -69,7 +69,7 @@ typedef struct _rt_s0_stats rt_s0_stats_t;
 static void path_stage_reset_all(rt_model_t *m, bool late);
 static void path_stage_free_all(rt_model_t *m);
 static void tcheck_stage_free_all(rt_model_t *m);
-static bool tcheck_watch_edge_match(rt_model_t *m, const rt_watch_t *w);
+static bool tcheck_watch_edge_match(rt_model_t *m, rt_watch_t *w);
 static rt_s0_stats_t *s0_stats_new(void) __attribute__((noinline, cold));
 static void s0_stats_count_proc(rt_s0_stats_t *s0, const rt_proc_t *proc)
    __attribute__((noinline, cold));
@@ -5379,8 +5379,22 @@ static void wakeup_one(rt_model_t *m, rt_wakeable_t *obj)
                procq_do(m, obj, async_edge_callback, w);
             break;
          }
-         if (unlikely(w->edge_filter != 0) && !tcheck_watch_edge_match(m, w))
-            break;
+         if (unlikely(w->edge_filter != 0)) {
+            const rt_signal_t *es = w->signals[0];
+            const uint8_t cur = es->shared.data[0] & 3u;
+            const uint8_t old = es->shared.data[es->shared.size] & 3u;
+            const bool pos = (w->edge_filter == 1);
+            const bool hit = pos
+               ? ((old == 0 && cur != 0) || (cur == 1 && old != 1))
+               : ((old == 1 && cur != 1) || (cur == 0 && old != 0));
+            if (!hit) {
+               if (unlikely(w->inline_stamp_now == m->now))
+                  (void)tcheck_watch_edge_match(m, w);
+               break;
+            }
+            if (!tcheck_watch_edge_match(m, w))
+               break;
+         }
 
          TRACE("wakeup %svalue change callback %p %s",
                obj->postponed ? "postponed " : "", w, debug_symbol_name(w->fn));
@@ -16211,50 +16225,90 @@ static inline void tcheck_eval_target(rt_model_t *m,
                                       const rt_tcheck_target_t *t,
                                       uint64_t now, uint32_t iter)
 {
-   if (likely(t->simple_sh != 0 && t->other_nexus->last_event != now)) {
+   const uint8_t mode = t->simple_sh;
+   if (likely(mode != 0)) {
       rt_tcheck_state_t *cs = t->state;
       const int64_t inow = (int64_t)now;
-      if (t->simple_sh == 1) {
-         if (cs->have1) {
-            const int64_t diff  = cs->stamp1 - inow;
-            const int64_t setup = cs->lim0;
-            const bool lo_ok = (setup > 0) ? (diff > -setup) : (diff >= -setup);
-            if (unlikely(lo_ok && diff < cs->lim1))
-               tcheck_report_violation(m, t->stage,
-                                       &(t->stage->entries[t->check_idx]),
-                                       cs, cs->stamp1,
-                                       (diff < 0) ? setup : cs->lim1);
+      if (mode <= 2) {
+         if (likely(t->other_nexus->last_event != now)) {
+            if (mode == 1) {
+               if (cs->have1) {
+                  const int64_t diff  = cs->stamp1 - inow;
+                  const int64_t setup = cs->lim0;
+                  const bool lo_ok = (setup > 0)
+                     ? (diff > -setup) : (diff >= -setup);
+                  if (unlikely(lo_ok && diff < cs->lim1))
+                     tcheck_report_violation(
+                        m, t->stage, &(t->stage->entries[t->check_idx]),
+                        cs, cs->stamp1, (diff < 0) ? setup : cs->lim1);
+               }
+               cs->stamp0 = inow;
+               cs->have0  = 1;
+            }
+            else {
+               tcheck_sync_ref_hub(cs);
+               if (cs->have0) {
+                  const int64_t diff  = inow - cs->stamp0;
+                  const int64_t setup = cs->lim0;
+                  const bool lo_ok = (setup > 0)
+                     ? (diff > -setup) : (diff >= -setup);
+                  if (unlikely(lo_ok && diff < cs->lim1))
+                     tcheck_report_violation(
+                        m, t->stage, &(t->stage->entries[t->check_idx]),
+                        cs, cs->stamp0, (diff < 0) ? setup : cs->lim1);
+               }
+               cs->stamp1 = inow;
+               cs->have1  = 1;
+               tcheck_arm_data(t->stage, cs, t->check_idx);
+            }
+            return;
          }
+      }
+      else if (mode == 4) {
+         // Unconditional $hold/$recovery stamp side (CLK fired)
+         if (likely(t->other_nexus->last_event != now)) {
+            cs->stamp0 = inow;
+            cs->have0  = 1;
+            return;
+         }
+      }
+      else if (mode == 5) {
+         // Unconditional $setup/$removal check side (CLK fired)
+         if (likely(t->other_nexus->last_event != now)) {
+            if (cs->have0 && unlikely((inow - cs->stamp0) < cs->lim0))
+               tcheck_report_violation(
+                  m, t->stage, &(t->stage->entries[t->check_idx]),
+                  cs, cs->stamp0, cs->lim0);
+            return;
+         }
+      }
+      else if (mode == 6) {
+         // Unconditional $width stamp edge
          cs->stamp0 = inow;
          cs->have0  = 1;
+         return;
       }
-      else {
-         tcheck_sync_ref_hub(cs);
+      else if (mode == 7) {
+         // Unconditional $width check edge
          if (cs->have0) {
-            const int64_t diff  = inow - cs->stamp0;
-            const int64_t setup = cs->lim0;
-            const bool lo_ok = (setup > 0) ? (diff > -setup) : (diff >= -setup);
-            if (unlikely(lo_ok && diff < cs->lim1))
-               tcheck_report_violation(m, t->stage,
-                                       &(t->stage->entries[t->check_idx]),
-                                       cs, cs->stamp0,
-                                       (diff < 0) ? setup : cs->lim1);
+            const int64_t diff = inow - cs->stamp0;
+            if (unlikely(diff < cs->lim0 && diff > cs->lim1))
+               tcheck_report_violation(
+                  m, t->stage, &(t->stage->entries[t->check_idx]),
+                  cs, cs->stamp0, cs->lim0);
          }
-         cs->stamp1 = inow;
-         cs->have1  = 1;
-         tcheck_arm_data(t->stage, cs, t->check_idx);
+         return;
       }
-      return;
    }
    tcheck_eval_one(m, t->stage, t->check_idx, now, iter);
 }
 
-static bool tcheck_watch_edge_match(rt_model_t *m, const rt_watch_t *w)
+static bool tcheck_watch_edge_match(rt_model_t *m, rt_watch_t *w)
 {
    rt_tcheck_hub_t *h = w->user_data;
    const rt_signal_t *s = h->sig;
-   const uint8_t cur = s->shared.data[h->offset] & 3u;
-   const uint8_t old = s->shared.data[s->shared.size + h->offset] & 3u;
+   const uint8_t cur = s->shared.data[0] & 3u;
+   const uint8_t old = s->shared.data[s->shared.size] & 3u;
    if (pd_match_edge(w->edge_filter == 1, old, cur)) {
       if (likely(h->inline_ref_ok && h->armed_targets.count == 0)) {
          const int64_t inow = (int64_t)m->now;
@@ -16262,17 +16316,19 @@ static bool tcheck_watch_edge_match(rt_model_t *m, const rt_watch_t *w)
             h->prev_ref_stamp = h->ref_stamp;
             h->prev_ref_have  = h->ref_have;
          }
-         h->ref_stamp     = inow;
-         h->ref_have      = 1;
-         h->ref_stamp_now = inow;
+         h->ref_stamp        = inow;
+         h->ref_have         = 1;
+         h->ref_stamp_now    = inow;
+         w->inline_stamp_now = m->now;
          return false;
       }
       return true;
    }
    if (unlikely(h->inline_ref_ok && h->ref_stamp_now == (int64_t)m->now)) {
-      h->ref_stamp     = h->prev_ref_stamp;
-      h->ref_have      = h->prev_ref_have;
-      h->ref_stamp_now = -1;
+      h->ref_stamp        = h->prev_ref_stamp;
+      h->ref_have         = h->prev_ref_have;
+      h->ref_stamp_now    = -1;
+      w->inline_stamp_now = UINT64_MAX;
    }
    return false;
 }
@@ -16367,6 +16423,7 @@ static rt_tcheck_hub_t *tcheck_get_hub(rt_model_t *m, const rt_tcheck_sig_t *s,
    h->next          = head;
 
    rt_watch_t *w = watch_new(m, tcheck_hub_cb, h, WATCH_POSTPONED, 1);
+   w->inline_stamp_now = UINT64_MAX;
    const bool packed = !!(s->sig->shared.flags & SIG_F_PACKED);
    model_set_event_cb(m, s->sig, packed ? 0 : s->offset, s->count, w);
    h->watch = w;
@@ -16381,7 +16438,8 @@ static void tcheck_hub_update_filter(rt_tcheck_hub_t *h, uint8_t simple_sh)
    if (simple_sh != 1)
       h->inline_ref_ok = 0;
 
-   if (h->is_vhdl || h->count != 1 || (h->sig->shared.flags & SIG_F_PACKED)) {
+   if (h->is_vhdl || h->offset != 0 || h->count != 1
+       || (h->sig->shared.flags & SIG_F_PACKED)) {
       h->watch->edge_filter = 0;
       h->inline_ref_ok = 0;
       return;
@@ -16580,31 +16638,59 @@ void x_tcheck_stage_finish(void *stage)
          continue;
 
       const rt_tcheck_entry_desc_t *ed = &(st->entries[i]);
-      const bool uncond_sh =
-         (ed->kind == V_TCHECK_SETUPHOLD || ed->kind == V_TCHECK_RECREM)
-         && ed->ev0_sig != ed->ev1_sig
-         && ed->ev0_cond.kind == RT_TC_COND_NONE
+      const bool no_cond =
+         ed->ev0_cond.kind == RT_TC_COND_NONE
          && ed->ev1_cond.kind == RT_TC_COND_NONE
          && ed->ts_cond.kind == RT_TC_COND_NONE
          && ed->tc_cond.kind == RT_TC_COND_NONE;
 
       const rt_tcheck_sig_t *s0 = &(st->sigs[ed->ev0_sig]);
       const rt_tcheck_sig_t *s1 = &(st->sigs[ed->ev1_sig]);
-      const bool fast0 = uncond_sh && s1->nexus->width >= s1->count;
-      const bool fast1 = uncond_sh && s0->nexus->width >= s0->count;
+
+      uint8_t mode0 = 0, mode1 = 0;
+      rt_nexus_t *other0 = NULL, *other1 = NULL;
+      if (no_cond) {
+         if ((ed->kind == V_TCHECK_SETUPHOLD || ed->kind == V_TCHECK_RECREM)
+             && ed->ev0_sig != ed->ev1_sig) {
+            if (s1->nexus->width >= s1->count) {
+               mode0 = 1u;
+               other0 = s1->nexus;
+            }
+            if (s0->nexus->width >= s0->count) {
+               mode1 = 2u;
+               other1 = s0->nexus;
+            }
+         }
+         else if ((ed->kind == V_TCHECK_HOLD || ed->kind == V_TCHECK_RECOVERY)
+                  && ed->ev0_sig != ed->ev1_sig
+                  && s1->nexus->width >= s1->count) {
+            mode0 = 4u;
+            other0 = s1->nexus;
+         }
+         else if ((ed->kind == V_TCHECK_SETUP || ed->kind == V_TCHECK_REMOVAL)
+                  && ed->ev0_sig != ed->ev1_sig
+                  && s0->nexus->width >= s0->count) {
+            mode1 = 5u;
+            other1 = s0->nexus;
+         }
+         else if (ed->kind == V_TCHECK_WIDTH
+                  && (ed->ev0_edge == RT_TC_EDGE_POSEDGE
+                      || ed->ev0_edge == RT_TC_EDGE_NEGEDGE)) {
+            mode0 = 6u;
+            mode1 = 7u;
+         }
+      }
 
       rt_tcheck_hub_t *h0 = tcheck_get_hub(
          m, s0, st->sdescs[ed->ev0_sig].is_vhdl);
-      tcheck_hub_add_target(h0, ed->ev0_edge, st, i,
-                            fast0 ? 1u : 0u, fast0 ? s1->nexus : NULL);
-      if (fast0)
+      tcheck_hub_add_target(h0, ed->ev0_edge, st, i, mode0, other0);
+      if (mode0 == 1u)
          st->states[i].ref_hub = h0;
 
       if (ed->ev1_sig != ed->ev0_sig || ed->ev1_edge != ed->ev0_edge) {
          rt_tcheck_hub_t *h1 = tcheck_get_hub(
             m, s1, st->sdescs[ed->ev1_sig].is_vhdl);
-         tcheck_hub_add_target(h1, ed->ev1_edge, st, i,
-                               fast1 ? 2u : 0u, fast1 ? s0->nexus : NULL);
+         tcheck_hub_add_target(h1, ed->ev1_edge, st, i, mode1, other1);
       }
    }
 
