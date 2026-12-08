@@ -246,6 +246,21 @@ member give no value for that selection), `baked_files`, `records_gold` and
   either way.  Violation notes are compared without their indent (it follows
   the width of the line number in baked.sv).
 
+  Shapes for hosted path and net stages (S1D, S1E, and S1P without SDF):
+  "near" cells (`near_pairs`: two flip-flops of clk on one data net with
+  different delays of 100 to 250 ps feed a path cell, so source events come a
+  few picoseconds apart; more zero delays and pulse limits on them), multi-source
+  INTERCONNECT (`fz_msrc`: two buffers drive one net, records from
+  `<label>/a/o` and `<label>/b/o`, the later absolute record wins as for any two
+  records of one pin), equal delays across many stages (one delay list for 80%
+  of the records of a file, up to 23 loads), a zero delay on one transition of a
+  net delay, and in S1E the glitching cell `fz_glt_p` (its outputs are
+  INTERCONNECT sources, its input is never a load; no zero delays on the
+  cells it drives, the result would depend on the order of the events of the
+  glitch, IEEE 1800 4.7).  `sdf_hostoff` and `bk_hostoff` run svsim with
+  `NVC_SVSIM_STAGE=0` (all stages in the kernel; an extra engine pair for triage:
+  `FUZZ_CONFIGS=sdf_ref,sdf_default,sdf_svsim,sdf_hostoff,bk_ref,sdf_records`).
+
 Configurations: `sdf_ref` (`--rtl-islands=off --sdf=... --delay=...`),
 `sdf_default`, `sdf_svsim`, `bk_ref` (baked, islands off), `bk_default`,
 `bk_svsim`, `sdf_records` (elaborate with `--dump-sdf-records`, compare with

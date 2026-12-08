@@ -65,6 +65,12 @@ def icarus_profile():
     Icarus differ in the transitions to and from x and z)"""
     return os.environ.get("HDLFUZZ_SDF_PROFILE") == "icarus"
 
+# cells that a glitching signal drives (an asynchronous reset or a clock that
+# pulses at zero width): a zero delay on their paths or nets makes the result
+# depend on the order of the events of the glitch (IEEE 1800 4.7), so no
+# zero delays there
+GLITCH_CELLS = ("fz_dffap", "fz_dffgp", "fz_glt_p")
+
 GRID = (50, 100, 150, 200, 250, 300, 400, 500)
 # order of 1800-2017 Table 30-2
 T01, T10, T0Z, TZ1, T1Z, TZ0, T0X, TX1, T1X, TX0, TXZ, TZX = range(12)
@@ -556,8 +562,11 @@ class Gen:
         self.iv = icarus_profile()
         self.insts = {}
         self.off = {}
+        self.near = set()       # path cells whose sources change close together
+        self.zero_pct = 8
         self.cells = {}         # label -> SInst
         self.drv = {}           # net -> (label, port, bit)
+        self.drvs = {}          # net -> all its drivers (a multi-source net)
         self.text = []          # the CELL entries
         self.nic = 0
         self._scan()
@@ -569,17 +578,35 @@ class Gen:
                    if m.name == self.case.design.top)
         self.off = nominal_offsets(top.items)
         for it in svir.walk_items(top.items):
+            if isinstance(it, svir.SInst) and it.module in ("fz_lut2p",
+                                                            "fz_lut4p"):
+                pm = [p.actual for p in it.ports if p.formal in ("i0", "i1")]
+                o = [self.off.get(n) for n in pm]
+                if all(o) and o[0][0] == o[1][0] \
+                        and 0 < abs(o[0][1] - o[1][1]) <= 150:
+                    self.near.add(it.label)
+        for it in svir.walk_items(top.items):
             if not isinstance(it, svir.SInst):
                 continue
             self.cells[it.label] = it
             if it.module == "fz_carry4":
                 continue
             for pm in it.ports:
-                if pm.formal in ("o", "q"):
+                if pm.formal in ("o", "q") or (
+                        it.module == "fz_glt_p"
+                        and pm.formal in ("g_pulse", "g_dbl", "y")):
                     names = svir.pm_names(pm)
                     for k, nm in enumerate(reversed(names)):
                         self.drv[nm] = (it.label, pm.formal,
                                         k if len(names) > 1 else None)
+                        self.drvs[nm] = [self.drv[nm]]
+            if it.module == "fz_msrc":
+                # two buffers inside the cell drive its output: the sources
+                # of an INTERCONNECT are the two buffers
+                o = [pm.actual for pm in it.ports if pm.formal == "o"][0]
+                self.drvs[o] = [("%s.%s" % (it.label, sub), "o", None)
+                                for sub in ("a", "b")]
+                self.drv[o] = self.drvs[o][0]
 
     def inst(self, label):
         if label not in self.insts:
@@ -592,7 +619,7 @@ class Gen:
     # ------------------------------------------------------------ values
     def pick(self):
         r = self.rng
-        if self.zero_ok and r.chance(8):
+        if self.zero_ok and r.chance(self.zero_pct):
             return 0
         return r.choice(GRID)
 
@@ -645,6 +672,7 @@ class Gen:
         return "(%s %s)" % (edge, t) if edge else t
 
     def hp(self, label, port=None, bit=None):
+        label = label.replace(".", self.divider)
         s = "%s%s%s" % (label, self.divider, port) if port else label
         return s if bit is None else "%s[%d]" % (s, bit)
 
@@ -799,7 +827,12 @@ class Gen:
         r = self.rng
         I = self.inst(label)
         recs = []
-        for _ in range(r.range(1, 4)):
+        # sources a few picoseconds apart: more zero delays (a zero and a
+        # non-zero path with near-simultaneous sources)
+        self.zero_pct = 0 if I.module in GLITCH_CELLS else \
+            30 if label in self.near else 8
+        for _ in range(r.range(1, 4) if label not in self.near
+                       else r.range(2, 5)):
             if tier_e and r.chance(25) and I.cell.name in PATH_CELLS \
                and not self.iv:
                 recs.append(self.gen_device(I))
@@ -817,7 +850,7 @@ class Gen:
     def gen_device(self, I):
         r = self.rng
         c = I.cell
-        port = "q" if "q" in c.ports else "o"
+        port = next(x for x in ("q", "o", "y") if x in c.ports)
         if r.chance(20):
             port = None
         vals = self.delvals(r.weighted([(1, 40), (2, 25), (3, 15),
@@ -845,7 +878,8 @@ class Gen:
             if it.module not in PATH_CELLS:
                 continue
             for pm in it.ports:
-                if pm.formal in ("c", "o", "q") or pm.actual.startswith("{"):
+                if pm.formal in ("c", "o", "q", "g_pulse", "g_dbl", "y") \
+                        or pm.actual.startswith("{"):
                     continue
                 out.append((label, pm.formal, pm.actual))
         return out
@@ -871,7 +905,16 @@ class Gen:
         r = self.rng
         loads = self.load_ports()
         r.shuffle(loads)
-        for label, port, net in loads[:r.range(2, 9)]:
+        # equal delays: one delay list for many stages (their due times
+        # coincide), and a zero delay on one transition
+        uni = None
+        if r.chance(35):
+            uni = r.choice([[50], [100], [150], [100, 100], [200, 200],
+                            [100, 100, 100]])
+        nload = r.range(2, 9) if not r.chance(30) else r.range(9, 24)
+        for label, port, net in loads[:nload]:
+            self.zero_pct = 0 if self.cells[label].module in GLITCH_CELLS \
+                else 8
             drv = self.drv.get(net)
             forms = ["PORT", "NETDELAY"]
             if drv is not None and drv[0] != label:
@@ -881,16 +924,25 @@ class Gen:
                     continue
                 forms = ["IC"]
             form = r.choice(forms)
-            for k in range(2 if r.chance(25) and not self.iv else 1):
+            multi = form == "IC" and len(self.drvs.get(net, ())) > 1
+            for k in range(2 if (multi or r.chance(25)) and not self.iv
+                           else 1):
                 incr = k == 1 and r.chance(60)
+                if multi:
+                    drv = self.drvs[net][k]
                 n = r.weighted([(1, 40), (2, 25)] if self.iv else
                                [(1, 40), (2, 25), (3, 15), (6, 10),
                                 (12, 10)])
                 if incr:
                     n = 1
                 vals = self.delvals(n, empty=not incr)
-                if self.zero_ok is False and False:
-                    pass
+                if uni is not None and not incr and r.chance(80):
+                    vals = [[v, v, v] for v in uni]
+                elif self.zero_ok and not incr and r.chance(25) \
+                        and self.zero_pct:
+                    n = r.choice([2, 3, 6])
+                    vals = self.delvals(n, empty=False)
+                    vals[r.below(n)] = [0, 0, 0]
                 e12 = expand([self.sel(v) for v in vals])
                 src = None
                 if form == "IC":
@@ -1042,7 +1094,7 @@ class Gen:
     def pulse_pass(self, labels):
         r = self.rng
         for label in labels:
-            if not r.chance(35):
+            if not r.chance(80 if label in self.near else 35):
                 continue
             I = self.inst(label)
             pairs = []
@@ -1097,7 +1149,8 @@ class Gen:
         else:
             pcells = [l for l, c in self.cells.items()
                       if c.module in PATH_CELLS]
-            ann = [l for l in pcells if r.chance(60)]
+            ann = [l for l in pcells
+                   if r.chance(90 if l in self.near else 60)]
             mods = sorted({self.cells[l].module for l in pcells})
         slots += [("i", l) for l in ann]
         for m in mods:
@@ -1144,6 +1197,7 @@ class Gen:
             self.tcheck_entry(I0, labels, "*", wild_celltype=module)
             return
         recs = []
+        self.zero_pct = 0 if module in GLITCH_CELLS else 8
         for _ in range(r.range(1, 2)):
             text, incr, app = self.gen_iopath(I0, wild=True)
             # state of the first instance was only used for the range of

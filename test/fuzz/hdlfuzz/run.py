@@ -181,6 +181,14 @@ CONFIGS: Dict[str, Config] = {c.name: c for c in (
     Config("bk_default", baked=True),
     Config("bk_svsim", elab_args=("--sv-engine=fast",), waves=False,
            baked=True, needs=("sv_engine",), svsim=True),
+    # the hosted path and net stages off (NVC_SVSIM_STAGE=0, svsim only; a
+    # build without the switch runs as sdf_svsim)
+    Config("sdf_hostoff", elab_args=("--sv-engine=fast",), waves=False,
+           sdf=True, run_env=(("NVC_SVSIM_STAGE", "0"),),
+           needs=("sv_engine", "sdf_records"), svsim=True),
+    Config("bk_hostoff", elab_args=("--sv-engine=fast",), waves=False,
+           baked=True, run_env=(("NVC_SVSIM_STAGE", "0"),),
+           needs=("sv_engine",), svsim=True),
     Config("sdf_records", sdf=True, records=True, waves=False,
            needs=("sdf_records",)),
     Config("icarus", tool="icarus"),

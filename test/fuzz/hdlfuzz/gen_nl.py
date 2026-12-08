@@ -192,6 +192,13 @@ module fz_bufd #(parameter integer d = 1000) (output o, input i);
   assign #(d * 0.001) o = i;
 endmodule
 
+// Two buffers on one output net (a multi-source net)
+module fz_msrc #(parameter integer da = 100, parameter integer db = 200)
+  (output o, input i);
+  fz_bufd #(.d(da)) a (.o(o), .i(i));
+  fz_bufd #(.d(db)) b (.o(o), .i(i));
+endmodule
+
 module fz_invd (output o, input i);
   assign #(1.5, 2.5) o = ~i;
 endmodule
@@ -613,6 +620,8 @@ def _library(rel, paths=False, sdf=None):
                             ("s", "in", 4)], []),
         _cell("fz_bufd", [("o", "out", 1), ("i", "in", 1)], [("d", 1000)]),
         _cell("fz_invd", [("o", "out", 1), ("i", "in", 1)], []),
+        _cell("fz_msrc", [("o", "out", 1), ("i", "in", 1)],
+              [("da", 100), ("db", 200)]),
         _cell("fz_dfx", [("q0", "out", 1), ("q1", "out", 1), ("c", "in", 1),
                          ("ce", "in", 1), ("d0", "in", 1), ("d1", "in", 1),
                          ("r", "in", 1)],
@@ -1085,6 +1094,68 @@ class NlGen:
             ci = co
             self.m1_out += [o, co]
 
+    def multi_source(self):
+        """A net driven by two buffers of one source (INTERCONNECT from
+        either): x between the two delays (different, so the two changes of
+        the net are in different time steps), read by a cell with paths"""
+        r = self.r3
+        for _ in range(r.range(1, 2)):
+            cand = [n for n, dp in self.q if dp < 1 and n not in self.act_clk]
+            src = r.choice(cand)
+            da = r.choice([100, 200, 300])
+            db = r.choice([x for x in (150, 250, 350, 450) if x != da])
+            m = self.net("m", "q", 1)
+            self.inst("fz_msrc", [("o", m), ("i", src)],
+                      [("da", da), ("db", db)])
+            cand = [n for n, dp in self.q if dp < 2 and n not in self.act_clk]
+            ins = [m, r.choice(cand)]
+            o = self.net("l", "q", 1) if self.paths == "once" else \
+                self.net("l", "c", reads=ins)
+            self.inst("fz_lut2p", [("o", o), ("i0", ins[0]),
+                                   ("i1", ins[1])],
+                      [("init", r.below(16))])
+            self.near_out.append(o)
+
+    def near_pairs(self, ce):
+        """Path cells whose sources change a few picoseconds apart: two
+        flip-flops of clk on the same data with different delays (100 to
+        250 ps, never equal, so that the state dependent paths of the cell
+        do not depend on the order of two changes in a time step) feed a
+        cell with module paths.  Path delays of 50 to 500 ps and pulse
+        limits below them make the pending queue of the path output deeper
+        than one."""
+        r = self.r3
+        self.near_out = []
+        for _ in range(r.range(1, 3)):
+            d = self.safe_net()
+            dqa = r.choice([100, 150, 200])
+            dqb = r.choice([x for x in (100, 150, 200, 250) if x != dqa])
+            nets = []
+            for dq in (dqa, dqb):
+                q = self.net("q", "q")
+                self.delayed_q.append(q)
+                self.inst("fz_dff", [("q", q), ("c", "clk"), ("ce", ce),
+                                     ("d", d), ("r", "rst")],
+                          [("init", r.below(2)), ("is_c_inv", 0),
+                           ("is_d_inv", r.below(2)), ("dq", dq)])
+                nets.append(q)
+            cand = [n for n, dp in self.q if dp < 2 and n not in self.act_clk]
+            if r.chance(50):
+                ins = nets
+                o = self.net("l", "q", 1) if self.paths == "once" else \
+                    self.net("l", "c", reads=ins)
+                self.inst("fz_lut2p", [("o", o), ("i0", ins[0]),
+                                       ("i1", ins[1])],
+                          [("init", r.below(16))])
+            else:
+                ins = nets + [r.choice(cand), r.choice(cand)]
+                o = self.net("l", "q", 1) if self.paths == "once" else \
+                    self.net("l", "c", reads=ins)
+                self.inst("fz_lut4p", [("o", o)] +
+                          [("i%d" % i, ins[i]) for i in range(4)],
+                          [("init", r.below(1 << 16))])
+            self.near_out.append(o)
+
     def generate(self):
         r = self.rng
         cycles = r.range(24, 48)
@@ -1148,8 +1219,13 @@ class NlGen:
             else:
                 self.ram()
         self.m1_out = []
+        self.near_out = []
         if not self.sdf:
             self.m1_shapes(ce)
+        if self.paths and self.sdf != "C":
+            self.near_pairs(ce)
+        if self.sdf in ("D", "E"):
+            self.multi_source()
         if self.sdf == "C":
             # many instances of one cell: one shape of timing checks, the
             # limits of every instance set by the SDF file of its own
@@ -1165,7 +1241,7 @@ class NlGen:
         # by combinational kernel logic that produces zero-delay glitches
         # (0->1->0 and 0->1->0->1 within a single time step)
         glt_outs = []
-        if self.paths is True and self.delayed_q:
+        if (self.paths is True or self.sdf == "E") and self.delayed_q:
             src = r.choice(self.delayed_q)
             gp = self.net("gp", "c", reads=[src])
             gd = self.net("gd", "c", reads=[src])
@@ -1191,7 +1267,8 @@ class NlGen:
         pool = [n for n, _ in self.q if n not in ins and n != "rst"] + self.c
         want = min(len(pool), r.range(3, 10))
         must = [self.udp_init[0]] + glt_outs + self.vnets[:12] \
-            + self.r2.sample(self.m1_out, min(len(self.m1_out), 4))
+            + self.r2.sample(self.m1_out, min(len(self.m1_out), 4)) \
+            + self.near_out
         other_udp = [n for n in self.udp_q if n not in must]
         if other_udp and want > len(must):
             must.append(r.choice(other_udp))

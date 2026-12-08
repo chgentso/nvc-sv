@@ -262,6 +262,72 @@ class TestChecks(unittest.TestCase):
                         eq += abs(v[0][0] - d) <= 1
         self.assertGreater(eq, 3)
 
+class TestStages(unittest.TestCase):
+    """S1D/S1E/S1P shapes for hosted path and net stages (M2)"""
+
+    def test_near_pairs(self):
+        near = 0
+        for tier in ("S1D", "S1E"):
+            for seed in range(30):
+                case = gen.generate(seed, tier=tier)
+                g = gen_sdf.Gen(case)
+                near += bool(g.near)
+        self.assertGreater(near, 40)
+        for seed in range(30):
+            top = gen.generate(seed, tier="S1P").design.modules[-1]
+            dffs = [i for i in top.items if isinstance(i, svir.SInst)
+                    and i.module == "fz_dff"]
+            offs = gen_sdf.nominal_offsets(top.items)
+            self.assertTrue(offs)
+
+    def test_multi_source_nets(self):
+        multi = 0
+        for seed in range(40):
+            case = gen.generate(seed, tier="S1E")
+            g = gen_sdf.Gen(case)
+            if any(len(v) > 1 for v in g.drvs.values()):
+                multi += 1
+            sdf = casefile.render(case)["sdf.sdf"]
+            if "msrc/a/o" in sdf.replace(".", "/") and \
+               "msrc/b/o" in sdf.replace(".", "/"):
+                multi += 100
+        self.assertGreater(multi, 300)
+
+    def test_glitching_driver_into_net_stage(self):
+        # the outputs of the glitching cell are INTERCONNECT sources and its
+        # input is never a load; no zero delay on cells it drives
+        seen = 0
+        for seed in range(60):
+            case = gen.generate(seed, tier="S1E")
+            g = gen_sdf.Gen(case)
+            for nm, drv in g.drv.items():
+                if drv[1] in ("g_pulse", "g_dbl", "y"):
+                    seen += 1
+            for label, port, net in g.load_ports():
+                self.assertNotIn(port, ("g_pulse", "g_dbl", "y"))
+        self.assertGreater(seen, 40)
+
+    def test_equal_and_zero_net_delays(self):
+        import re
+        from collections import Counter
+        equal = zero = 0
+        for seed in range(80):
+            sdf = casefile.render(gen.generate(seed, tier="S1E"))["sdf.sdf"]
+            recs = re.findall(r"\((?:INTERCONNECT \S+ \S+|PORT \S+|NETDELAY \S+)"
+                              r" ((?:\([^()]*\) ?)+)\)", sdf)
+            if recs and Counter(recs).most_common(1)[0][1] >= 3:
+                equal += 1
+            zero += any("(0)" in r for r in recs)
+        self.assertGreater(equal, 5)
+        self.assertGreater(zero, 5)
+
+    def test_hostoff_configs(self):
+        from hdlfuzz import run
+        for n in ("sdf_hostoff", "bk_hostoff"):
+            c = run.CONFIGS[n]
+            self.assertIn(("NVC_SVSIM_STAGE", "0"), c.run_env)
+            self.assertIn("--sv-engine=fast", c.elab_args)
+
 
 if __name__ == "__main__":
     unittest.main()
