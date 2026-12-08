@@ -212,9 +212,10 @@ DFF = """  reg q_r;
       q_r <= %s;
 """
 
-DFFA = """  reg q_r;
+DFFA = """  // 70 ps, not 50: a tie with an ar glitch is a race (see gen_nl.py)
+  reg q_r;
   tri0 gsr = fz_gsr.GSR;
-  assign #0.05 q = q_r;
+  assign #0.07 q = q_r;
   always @(gsr)
     if (gsr)
       assign q_r = init;

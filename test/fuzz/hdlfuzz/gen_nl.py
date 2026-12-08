@@ -505,9 +505,12 @@ endmodule
 
 // Registered-output path cell with async reset
 module fz_dffap #(parameter [0:0] init = 1'b0) (output q, input c, ce, d, ar);
+  // 70 ps, not the 50 ps of the other cells: ar may glitch 50 ps after the
+  // clock edge (fz_glt_p) and q changing in that step is a race (IEEE
+  // 1800 4.7) that the path delay from the youngest source depends on
   reg q_r;
   tri0 gsr = fz_gsr.GSR;
-  assign #0.05 q = q_r;
+  assign #0.07 q = q_r;
   always @(gsr)
     if (gsr)
       assign q_r = init;
