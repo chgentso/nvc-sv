@@ -917,21 +917,36 @@ Also accepted as a global option.
 .\" --sdf
 .It Fl \-sdf Ns = Ns Oo Ar scope Ns = Oc Ns Ar file
 Annotate the design with the delays and timing check limits of an SDF
-(IEEE 1497) file when it is elaborated.
+(IEEE 1497) file when it is elaborated, for gate-level and post-route
+simulation of SystemVerilog and Verilog netlists.
+The option may be repeated: files are applied in the order given, then the
+.Cm $sdf_annotate
+calls in the order they are found.
+The values are saved with the elaborated design, so a separate
+.Cm -r
+run needs no SDF option and another corner needs another
+.Cm -e .
+.Pp
 The entries of the file are applied below the instance
 .Ar scope ,
 by default the top level.
-The scope is the instance the top cell of the file stands for, written as a
-path from the top level of the design, with or without the library, as in
+The scope is the instance that the top cell of the file stands for, written
+as a path from the top level of the design, with or without the library, as
+in
 .Ar tb.dut ,
 or relative to the top-level instance as in
 .Ar dut
 unless it starts with the name of a top-level unit.
-A scope that is not in the design is an error.
 A relative scope needs a single top-level unit.
-The scope of a
-.Cm $sdf_annotate
-call is, as in IEEE 1800, an instance relative to the calling module.
+A scope that is not in the design is one error.
+Inside the file,
+.Cm INSTANCE
+paths (with generate blocks, instance arrays and escaped identifiers),
+.Cm INSTANCE *
+wildcards and
+.Cm CELLTYPE
+names are matched against the design; a cell whose type differs from the
+module name is skipped.
 With the
 .Cm /
 divider of the file a
@@ -941,44 +956,154 @@ is part of a name, as in
 with the
 .Cm .
 divider it separates path elements and must be escaped in a name.
-Module path delays and the
+.Cm TIMESCALE
+is honoured, and the choice of the
+.Cm min:typ:max
+value follows
+.Fl \-delay .
+A member that is missing from a triple leaves the value unchanged.
+.Pp
+These entries are applied:
+.Bl -tag -width Ds -compact
+.It Cm IOPATH
+Module path delays of the
+.Cm specify
+block between the two ports, for every path between them, or for the paths
+with the given edge, including
+.Cm COND
+and
+.Cm CONDELSE
+(the condition is compared with that of the path after normalising spaces,
+parentheses and constants; a mismatch is a warning), bit and part selects,
+and 1, 2, 3, 6 or 12 delay values as in IEEE 1800 Table 30-2.
+An empty value keeps the old one.
+.It Cm DEVICE
+All paths to an output port, or to every output of the cell.
+.It Cm PATHPULSE , PATHPULSEPERCENT
+The reject limit of a path, absolute or as a percentage of its delay.
+Without them the limits follow the new delays.
+.It Cm INCREMENT , ABSOLUTE
+Add to the current value or replace it, in file order.
+A negative delay is set to 0 with a warning; limits of
+.Cm $setuphold
+and
+.Cm $recrem
+may stay negative.
+.It Cm INTERCONNECT , PORT , NETDELAY
+A delay on the input port of the load, which the cell then sees as a delayed
+input (IEEE 1800 32.4.2): the net is inertial and a pulse shorter than the
+delay is rejected.
+.It Cm SETUP , HOLD , SETUPHOLD , RECOVERY , REMOVAL , RECREM
+The limits of the
 .Cm $setup ,
 .Cm $hold ,
-.Cm $recovery ,
-.Cm $removal ,
 .Cm $setuphold ,
-.Cm $recrem ,
+.Cm $recovery ,
+.Cm $removal
+and
+.Cm $recrem
+checks (IEEE 1800 Table 32-2) of the cell, negative limits of
+.Cm $setuphold
+and
+.Cm $recrem
+included, with their delayed signals.
+A check whose limit is zero in the netlist runs once SDF gives it a limit.
+The data event is taken as the first port of the SDF check and the
+reference event as the second.
+.It Cm WIDTH , PERIOD , SKEW
+The limits of
 .Cm $width ,
 .Cm $period
 and
-.Cm $skew
-limits of
+.Cm $skew .
+.El
+.Pp
+Timing check entries match the check on the same ports and edges; a
+.Cm COND
+.Pf ( Cm SCOND , Cm CCOND )
+on the entry is not compared with the
+.Cm &&&
+condition of the check.
+.Cm NOCHANGE
+and
+.Cm BIDIRECTSKEW
+entries, and the
+.Cm RETAIN
+entries and pulse limits given with delays, are ignored with a message, and
+.Cm LABEL
+and
+.Cm TIMINGENV
+are ignored.
+Annotation needs the corresponding
 .Cm specify
-blocks of SystemVerilog modules are annotated: an entry that matches no
-instance, cell type, path, port or timing check is reported with a warning,
-the first few of each kind on the console and a count at the end.
-The choice of
-.Cm min:typ:max
-values follows
-.Fl \-delay .
-The option may be repeated, files being applied in order, and
+paths and checks in the cell library, SDF cannot create them: an entry that
+matches no instance, cell type, path, port or timing check is a warning, the
+first ten of each kind on the console and a count of the rest.
+An entry that matched but could not be applied is counted apart.
+At the end one line reports
+.Dq SDF: annotated N of M records, W warnings ,
+with ", K matched but not applied" added when there are such records, and a file of which no entry could be annotated is reported once.
+A file that ends early, lacking only its last closing parentheses, is read
+with a warning.
+A reference to a module that is not part of the design, such as
+.Cm glbl ,
+gets a hint to add it as a top-level unit.
+.Pp
 .Cm $sdf_annotate
-calls in
+is supported in this form:
+.Bd -literal -offset indent
+$sdf_annotate("file" [, instance [, "mtm_spec" [, "scale_factors"]]]);
+.Ed
+The call must be in an
 .Cm initial
-blocks with a constant file name are applied as if given with this option.
+block with a constant string for the file name; it is collected at elaboration
+and does nothing at run time, and any other call is ignored with a warning
+(use
+.Fl \-sdf ) .
+The optional instance is relative to the calling module (and not, unlike
+.Fl \-sdf ,
+to the top level), by default the calling module itself.
+The arguments are positional as shown, the third being the
+.Cm mtm_spec ;
+a call that passes the
+.Cm config_file
+and
+.Cm log_file
+of other tools in those places is not understood.
+.Cm mtm_spec
+is
+.Cm MINIMUM ,
+.Cm TYPICAL
+or
+.Cm MAXIMUM
+and overrides
+.Fl \-delay
+for this file; the scale factors are three numbers
+.Cm min:typ:max .
 .\" --sdf-log
 .It Fl \-sdf-log Ns = Ns Ar file
-Write every SDF diagnostic and a summary to
+Write every SDF diagnostic, not only the first ten of each kind, and the
+summary to
 .Ar file .
 .\" --sdf-strict
 .It Fl \-sdf-strict
-Report the SDF mismatches as errors, including a file of which no entry could
-be annotated (a warning otherwise).
+Report the SDF mismatches as errors rather than warnings, including a file of
+which no entry could be annotated and a truncated file.
 .\" --no-sdf
 .It Fl \-no-sdf
 Ignore
 .Cm $sdf_annotate
 calls.
+.\" --sdf-records
+.It Fl \-sdf-records Ns = Ns Ar file , Fl \-dump-sdf-records
+Debugging aids for the SDF support.
+.Fl \-sdf-records
+reads the flat annotation records in their text form from
+.Ar file
+instead of an SDF file and
+.Fl \-dump-sdf-records
+prints the records resulting from the SDF files to standard output.
+Not needed for normal use.
 .\" --delay
 .It Fl \-delay Ns = Ns Cm min Ns | Ns Cm typ Ns | Ns Cm max
 Choose the minimum, typical or maximum value of every
