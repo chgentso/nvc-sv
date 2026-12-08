@@ -43089,6 +43089,50 @@ static mir_value_t vlog_lower_tcheck_limit(vlog_gen_t *g, vlog_node_t tcheck,
                                  vlog_ival(tcheck));
 }
 
+static mir_value_t vlog_lower_tcheck_cond(vlog_gen_t *g, vlog_node_t cond)
+{
+   // A condition is true when it evaluates to one; no condition is true
+   if (cond == NULL)
+      return mir_const(g->mu, mir_bool_type(g->mu), 1);
+
+   return vlog_lower_test(g, vlog_lower_rvalue(g, cond));
+}
+
+static void vlog_lower_tcheck_gates(vlog_gen_t *g, vlog_node_t tcheck,
+                                    mir_value_t ref_now, mir_value_t data_now,
+                                    mir_value_t *stamp_ref,
+                                    mir_value_t *stamp_data,
+                                    mir_value_t *check_ok)
+{
+   // The timestamp_condition and timecheck_condition of $setuphold and
+   // $recrem (IEEE 1800-2017 31.9.2) are associated with the event that
+   // occurs first and with the one that occurs second.  The condition is
+   // read when the event occurs.  Whichever event occurs now is the
+   // timecheck event, the stored time of the other one the timestamp:
+   //
+   //  - an event is stored as a timestamp only if it occurs and the
+   //    timestamp condition holds;
+   //  - a check is made only if the timecheck condition holds;
+   //  - for simultaneous events either could be first so both conditions
+   //    must hold.
+   //
+   // The &&& conditions of the events apply to each event as before.  The
+   // delayed signals do not depend on the conditions.  This is the only
+   // place that gives the conditions their meaning.
+
+   mir_value_t ts = vlog_lower_tcheck_cond(g, vlog_has_left(tcheck)
+                                           ? vlog_left(tcheck) : NULL);
+   mir_value_t tc = vlog_lower_tcheck_cond(g, vlog_has_right(tcheck)
+                                           ? vlog_right(tcheck) : NULL);
+
+   *stamp_ref = mir_build_and(g->mu, ref_now, ts);
+   *stamp_data = mir_build_and(g->mu, data_now, ts);
+
+   mir_value_t both = mir_build_and(g->mu, ref_now, data_now);
+   mir_value_t simul_ok = mir_build_and(g->mu, ts, tc);
+   *check_ok = mir_build_select(g->mu, mir_bool_type(g->mu), both, simul_ok, tc);
+}
+
 static void vlog_lower_tcheck_setuphold(vlog_gen_t *g, vlog_node_t tcheck)
 {
    // $setuphold and $recrem (1800-2017 31.3, 31.9).  The setup and hold
@@ -43163,6 +43207,10 @@ static void vlog_lower_tcheck_setuphold(vlog_gen_t *g, vlog_node_t tcheck)
    mir_value_t ref_now = vlog_lower_tcheck_event(g, v_ref);
    mir_value_t data_now = vlog_lower_tcheck_event(g, v_data);
 
+   mir_value_t stamp_ref, stamp_data, check_ok;
+   vlog_lower_tcheck_gates(g, tcheck, ref_now, data_now,
+                           &stamp_ref, &stamp_data, &check_ok);
+
    mir_block_t eval_bb = mir_add_block(g->mu);
    mir_block_t fire_bb = mir_add_block(g->mu);
    mir_block_t update_bb = mir_add_block(g->mu);
@@ -43171,15 +43219,20 @@ static void vlog_lower_tcheck_setuphold(vlog_gen_t *g, vlog_node_t tcheck)
 
    mir_set_cursor(g->mu, eval_bb, MIR_APPEND);
 
+   // The event now is the timecheck event, the stamp of the other one
+   // the timestamp.  Both are the time now if the events are simultaneous.
+   mir_value_t old_ref = mir_build_load(g->mu, stamp_var[0]);
+   mir_value_t old_data = mir_build_load(g->mu, stamp_var[1]);
    mir_value_t ref_time = mir_build_select(g->mu, t_time, ref_now, now,
-                                           mir_build_load(g->mu, stamp_var[0]));
+                                           old_ref);
    mir_value_t data_time = mir_build_select(g->mu, t_time, data_now, now,
-                                            mir_build_load(g->mu, stamp_var[1]));
+                                            old_data);
    mir_value_t have_ref = mir_build_or(g->mu, ref_now,
                                        mir_build_load(g->mu, have_var[0]));
    mir_value_t have_data = mir_build_or(g->mu, data_now,
                                         mir_build_load(g->mu, have_var[1]));
-   mir_value_t valid = mir_build_and(g->mu, have_ref, have_data);
+   mir_value_t valid = mir_build_and(g->mu, check_ok,
+                                     mir_build_and(g->mu, have_ref, have_data));
 
    mir_value_t diff = mir_build_sub(g->mu, t_time, data_time, ref_time);
 
@@ -43217,11 +43270,18 @@ static void vlog_lower_tcheck_setuphold(vlog_gen_t *g, vlog_node_t tcheck)
       vlog_lower_blocking_assignment(g, ntf);
    mir_build_jump(g->mu, update_bb);
 
+   // An event only becomes a timestamp when the timestamp condition holds
    mir_set_cursor(g->mu, update_bb, MIR_APPEND);
-   mir_build_store(g->mu, stamp_var[0], ref_time);
-   mir_build_store(g->mu, stamp_var[1], data_time);
-   mir_build_store(g->mu, have_var[0], have_ref);
-   mir_build_store(g->mu, have_var[1], have_data);
+   mir_build_store(g->mu, stamp_var[0],
+                   mir_build_select(g->mu, t_time, stamp_ref, now, old_ref));
+   mir_build_store(g->mu, stamp_var[1],
+                   mir_build_select(g->mu, t_time, stamp_data, now, old_data));
+   mir_build_store(g->mu, have_var[0],
+                   mir_build_or(g->mu, stamp_ref,
+                                mir_build_load(g->mu, have_var[0])));
+   mir_build_store(g->mu, have_var[1],
+                   mir_build_or(g->mu, stamp_data,
+                                mir_build_load(g->mu, have_var[1])));
    mir_build_jump(g->mu, start_bb);
 }
 

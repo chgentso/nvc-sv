@@ -27390,7 +27390,8 @@ static vlog_node_t p_setuphold_or_recrem_timing_check(void)
    // hold limit, delayed reference and delayed data signal, then the
    // notifier if there is one.  The delayed signals are the signals of
    // the events themselves when they are not given.  The timestamp and
-   // timecheck conditions are parsed and ignored.
+   // timecheck conditions are kept as the left and right of the node
+   // when they are given (IEEE 1800-2017 31.9.2).
 
    BEGIN("setuphold/recrem timing check");
 
@@ -27430,11 +27431,11 @@ static vlog_node_t p_setuphold_or_recrem_timing_check(void)
 
       if (optional(tCOMMA)) {
          if (not_at_token(tCOMMA, tRPAREN))
-            (void)p_mintypmax_expression();  // timestamp_condition
+            vlog_set_left(v, p_mintypmax_expression());   // timestamp_condition
 
          if (optional(tCOMMA)) {
             if (not_at_token(tCOMMA, tRPAREN))
-               (void)p_mintypmax_expression();  // timecheck_condition
+               vlog_set_right(v, p_mintypmax_expression());  // timecheck_condition
 
             if (optional(tCOMMA)) {
                if (not_at_token(tCOMMA, tRPAREN))

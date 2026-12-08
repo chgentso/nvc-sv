@@ -6131,6 +6131,12 @@ static void vlog_check_tcheck(vlog_node_t v)
 
    for (int i = 0; i < nlimits; i++)
       vlog_check_tcheck_limit(vlog_param(v, nevents + i));
+
+   // Timestamp and timecheck conditions of negative timing checks
+   if (vlog_has_left(v))
+      (void)vlog_check_expr(vlog_left(v));
+   if (vlog_has_right(v))
+      (void)vlog_check_expr(vlog_right(v));
 }
 
 static void vlog_check_path_const(vlog_node_t e)

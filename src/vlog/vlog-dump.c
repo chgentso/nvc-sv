@@ -1387,6 +1387,15 @@ static void vlog_dump_tcheck(vlog_node_t v)
          print_syntax(", ");
    }
 
+   if (vlog_has_left(v)) {
+      print_syntax(", /* timestamp */ ");
+      vlog_dump(vlog_left(v), 0);
+   }
+   if (vlog_has_right(v)) {
+      print_syntax(", /* timecheck */ ");
+      vlog_dump(vlog_right(v), 0);
+   }
+
    print_syntax(");\n");
 }
 
