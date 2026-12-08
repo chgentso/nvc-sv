@@ -299,6 +299,41 @@ CELLS = {c.name: c for c in (
           C("recrem", (("negedge", "r"), ("posedge", "c")), [400, 250],
             "n2"),
           C("skew", (("posedge", "c"), ("", "d")), [8000], "n3")], nv=4),
+    # S1C, timing check kinds on the other edge, a notifier read by the
+    # cell (the output goes x on a violation), `&&&` conditions on the data
+    # and on the reference event (ce is an input that changes at the clock
+    # edges, never together with the data of the check)
+    Cell("fz_dffm", 1,
+         "#(parameter [0:0] init = 1'b0)\n"
+         "  (output q, output [3:0] v, input c, ce, d, r)",
+         DFF % ("  reg n0 = 1'b0, n1 = 1'b0, n2 = 1'b0, n3 = 1'b0;\n"
+                "  assign v = {n3, n2, n1, n0};\n"
+                "  always @(n0) q_r <= 1'bx;\n"
+                "  always @(n3) q_r <= 1'bx;\n", "c", "d"),
+         [P("c", "q", None, None, "posedge", [300, 200], dsrc="d")],
+         [C("setuphold", (("negedge", "c"), ("", "d", "ce")), [200, 100],
+            "n0"),
+          C("width", (("posedge", "c"),), [500], "n1"),
+          C("period", (("negedge", "c"),), [5000], "n2"),
+          C("setup", (("", "d"), ("posedge", "c", "ce")), [150], "n3")],
+         nv=4),
+    # every check kind with a zero limit in the netlist, set by the SDF file
+    Cell("fz_dffz", 1,
+         "#(parameter [0:0] init = 1'b0)\n"
+         "  (output q, output [7:0] v, input c, ce, d, r)",
+         DFF % ("  reg n0 = 1'b0, n1 = 1'b0, n2 = 1'b0, n3 = 1'b0, "
+                "n4 = 1'b0, n5 = 1'b0, n6 = 1'b0, n7 = 1'b0;\n"
+                "  assign v = {n7, n6, n5, n4, n3, n2, n1, n0};\n",
+                "c", "d"),
+         [P("c", "q", None, None, "posedge", [300, 200], dsrc="d")],
+         [C("setup", (("", "d"), ("posedge", "c")), [0], "n0"),
+          C("hold", (("posedge", "c"), ("", "d")), [0], "n1"),
+          C("setuphold", (("posedge", "c"), ("", "d")), [0, 0], "n2"),
+          C("recovery", (("negedge", "r"), ("posedge", "c")), [0], "n3"),
+          C("removal", (("negedge", "r"), ("posedge", "c")), [0], "n4"),
+          C("recrem", (("negedge", "r"), ("posedge", "c")), [0, 0], "n5"),
+          C("width", (("negedge", "c"),), [0], "n6"),
+          C("period", (("posedge", "c"),), [0], "n7")], nv=8),
     # delayed reference and data signals: a negative limit delays them
     Cell("fz_dffn", 1,
          "#(parameter [0:0] init = 1'b0)\n"
@@ -312,7 +347,8 @@ CELLS = {c.name: c for c in (
 
 PATH_CELLS = ("fz_lut2p", "fz_lutdp", "fz_lut4p", "fz_dffp", "fz_dffap",
               "fz_dffgp", "fz_glt_p")
-CHECK_CELLS = ("fz_dffc", "fz_dffk", "fz_dffr", "fz_dffn")
+CHECK_CELLS = ("fz_dffc", "fz_dffk", "fz_dffr", "fz_dffn", "fz_dffm",
+               "fz_dffz")
 
 
 def path_text(p, vals):
@@ -345,7 +381,8 @@ def path_text(p, vals):
 
 def check_text(c, limits):
     def ev(e):
-        return ("%s %s" % e).strip()
+        t = ("%s %s" % (e[0], e[1])).strip()
+        return t + (" &&& %s" % e[2] if len(e) > 2 else "")
     a = ", ".join(ev(e) for e in c.ev)
     if c.kind in ("setuphold", "recrem"):
         lim = "%s, %s" % (ns(limits[0]), ns(limits[1]))
@@ -411,6 +448,36 @@ def cell_ports(cell):
 
 for _c in CELLS.values():
     _c.ports = cell_ports(_c)
+
+
+def nominal_offsets(items):
+    """net -> (edge of clk, delay in ps): where the output of a flip-flop of
+    clk (or a buffer of one) changes after that edge"""
+    from . import svir
+    off = {}
+
+    def par(it, name, default):
+        for lp in it.params:
+            if lp.name == name:
+                return lp.value
+        return default
+
+    for it in svir.walk_items(items):
+        if not isinstance(it, svir.SInst):
+            continue
+        pm = {p.formal: p.actual for p in it.ports}
+        if it.module == "fz_dff" and pm.get("c") == "clk":
+            off[pm["q"]] = ("n" if par(it, "is_c_inv", 0) else "p",
+                            par(it, "dq", 100))
+        elif it.module == "fz_dffs" and pm.get("c") == "clk":
+            off[pm["q"]] = ("p", 100)
+        elif (it.module in CHECK_CELLS and it.module != "fz_dffn") \
+                or it.module == "fz_dffp":
+            off[pm["q"]] = ("p", 50)
+        elif it.module == "fz_bufd" and pm.get("i") in off:
+            e, d0 = off[pm["i"]]
+            off[pm["o"]] = (e, d0 + par(it, "d", 1000))
+    return off
 
 
 # ------------------------------------------------------------- the model
@@ -488,6 +555,7 @@ class Gen:
         self.zero_ok = "paths:once" in case.features
         self.iv = icarus_profile()
         self.insts = {}
+        self.off = {}
         self.cells = {}         # label -> SInst
         self.drv = {}           # net -> (label, port, bit)
         self.text = []          # the CELL entries
@@ -499,6 +567,7 @@ class Gen:
         from . import svir
         top = next(m for m in self.case.design.modules
                    if m.name == self.case.design.top)
+        self.off = nominal_offsets(top.items)
         for it in svir.walk_items(top.items):
             if not isinstance(it, svir.SInst):
                 continue
@@ -867,7 +936,7 @@ class Gen:
             evs = [chk.ev[1], chk.ev[0]]       # data, reference
 
         def spell(ev):
-            edge, port = ev
+            edge, port = ev[0], ev[1]
             if not edge:
                 return port, ""
             k = r.below(100)
@@ -880,10 +949,12 @@ class Gen:
             return port, ""
         sp = [spell(e) for e in evs]
         two = sk in ("SETUPHOLD", "RECREM")
+        edge_vals = None if wild else self.boundary(I, chk, sk)
         if sk == "WIDTH":
-            dom = [200, 500, 1000, 5000, 9000, 11000]
+            # the pulses of clk are 10 ns wide: limits at the boundary
+            dom = [200, 500, 1000, 5000, 9000, 11000, 9999, 10000, 10001]
         elif sk == "PERIOD":
-            dom = [3000, 8000, 19000, 21000]
+            dom = [3000, 8000, 19000, 21000, 19999, 20000, 20001]
         elif sk == "SKEW":
             dom = [2000, 5000, 9000, 12000]
         else:
@@ -901,11 +972,42 @@ class Gen:
                 vals = [[x] * 3 for x in (r.choice(dom), r.choice(dom))]
         else:
             vals = [[r.choice(dom)] * 3]
+        if edge_vals:
+            vals = edge_vals
         text = "(%s %s%s)" % (sk, " ".join(t for t, _ in sp),
                               " " + self.dl_text(vals))
         sevs = [(e[1], x[1]) for e, x in zip(evs, sp)]
         return text, (lambda J, sk=sk, sevs=sevs, v=vals:
                       self.apply_tcheck(J, sk, sevs, v))
+
+    def boundary(self, I, chk, sk):
+        """Limits at the exact distance of the data events of a check, one
+        picosecond either way (a violation needs the distance to be less
+        than the limit, 1800-2017 31.3): for SETUP, HOLD and SETUPHOLD of a
+        cell whose data comes from a flip-flop (or a buffer of one) of known
+        delay, the next data event after the reference edge is D (same edge
+        of clk) or 10 ns + D (the other edge) later, the last one before it
+        20 ns - D or 10 ns - D earlier.  None when the model does not know."""
+        r = self.rng
+        if sk not in ("SETUP", "HOLD", "SETUPHOLD") or \
+           chk.kind not in ("setup", "hold", "setuphold") or \
+           I.cell.delayed or not r.chance(45):
+            return None
+        pm = {p.formal: p.actual for p in self.cells[I.label].ports}
+        o = self.off.get(pm.get("d"))
+        if not o:
+            return None
+        ref = chk.ev[1] if chk.kind == "setup" else chk.ev[0]
+        er = "p" if ref[0] == "posedge" else "n"
+        same = o[0] == er
+        after = o[1] if same else 10000 + o[1]
+        before = (20000 if same else 10000) - o[1]
+        dl = lambda: r.choice((-1, 0, 0, 1))
+        if sk == "SETUP":
+            return [[before + dl()] * 3]
+        if sk == "HOLD":
+            return [[after + dl()] * 3]
+        return [[before + dl()] * 3, [after + dl()] * 3]
 
     def apply_tcheck(self, I, sk, sevs, vals):
         """sevs: (port, SDF edge) of the data and the reference event"""

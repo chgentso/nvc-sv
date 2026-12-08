@@ -181,6 +181,87 @@ class TestProfile(unittest.TestCase):
             self.assertNotIn(word, text)
         self.assertIsNone(re.search(r"IOPATH [^\n]*\(\)", text))
 
+class TestChecks(unittest.TestCase):
+    """S1C: boundary limits, zero limits, conditions, many instances"""
+
+    def test_nominal_offsets(self):
+        items = [
+            svir.SInst("a", "fz_dff", [svir.SPMap("q", "q1"),
+                                       svir.SPMap("c", "clk")],
+                       [svir.SLParam("dq", 500), svir.SLParam("is_c_inv", 1)]),
+            svir.SInst("b", "fz_bufd", [svir.SPMap("o", "b1"),
+                                        svir.SPMap("i", "q1")],
+                       [svir.SLParam("d", 300)]),
+            svir.SInst("c", "fz_dffk", [svir.SPMap("q", "q2"),
+                                        svir.SPMap("c", "clk")]),
+            svir.SInst("d", "fz_dffn", [svir.SPMap("q", "q3"),
+                                        svir.SPMap("c", "clk")]),
+        ]
+        off = gen_sdf.nominal_offsets(items)
+        self.assertEqual(off["q1"], ("n", 500))
+        self.assertEqual(off["b1"], ("n", 800))
+        self.assertEqual(off["q2"], ("p", 50))
+        self.assertNotIn("q3", off)
+
+    def test_cells_and_instance_counts(self):
+        seen = {"fz_dffm": 0, "fz_dffz": 0}
+        most = 0
+        for seed in range(60):
+            case = gen.generate(seed, tier="S1C")
+            svir.check(case)
+            top = [m for m in case.design.modules if m.name == "m0"][0]
+            mods = [i.module for i in top.items
+                    if isinstance(i, svir.SInst)]
+            for m in seen:
+                seen[m] += mods.count(m)
+            most = max(most, max(mods.count(m) for m in gen_sdf.CHECK_CELLS))
+        for m, n in seen.items():
+            self.assertGreater(n, 40, m)
+        self.assertGreaterEqual(most, 5)
+
+    def test_zero_limits_and_conditions_in_the_netlist(self):
+        text = gen_sdf.library_text(("fz_dffz", "fz_dffm"))
+        self.assertIn("$setuphold(posedge c, d, 0, 0, n2);", text)
+        self.assertIn("$recrem(negedge r, posedge c, 0, 0, n5);", text)
+        self.assertIn("$width(negedge c, 0, 0, n6);", text)
+        self.assertIn("$setuphold(negedge c, d &&& ce, 0.2, 0.1, n0);", text)
+        self.assertIn("$setup(d, posedge c &&& ce, 0.15, n3);", text)
+        self.assertIn("always @(n0) q_r <= 1'bx;", text)
+
+    def test_boundary_limits(self):
+        """Limits one picosecond either side of the distance of the data
+        events appear, and the 10 ns / 20 ns limits of width and period"""
+        hits = 0
+        for seed in range(80):
+            case = gen.generate(seed, tier="S1C")
+            sdf = casefile.render(case)["sdf.sdf"]
+            hits += ("(9.999)" in sdf or "(10.001)" in sdf
+                     or "(19.999)" in sdf or "(20.001)" in sdf)
+        self.assertGreater(hits, 3)
+        # every distance is covered: the same instance has a limit
+        # equal to the distance of its data
+        eq = 0
+        for seed in range(80):
+            case = gen.generate(seed, tier="S1C")
+            g = gen_sdf.Gen(case)
+            for label, it in g.cells.items():
+                if it.module not in ("fz_dffk", "fz_dffm"):
+                    continue
+                I = g.inst(label)
+                pm = {p.formal: p.actual for p in it.ports}
+                if pm["d"] not in g.off:
+                    continue
+                chk = I.cell.checks[0] if it.module == "fz_dffm" \
+                    else I.cell.checks[1]
+                for _ in range(20):
+                    v = g.boundary(I, chk, "HOLD") if chk.kind == "hold" \
+                        else None
+                    if v:
+                        o = g.off[pm["d"]]
+                        d = o[1] if o[0] == "p" else 10000 + o[1]
+                        eq += abs(v[0][0] - d) <= 1
+        self.assertGreater(eq, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

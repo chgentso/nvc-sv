@@ -712,6 +712,7 @@ class NlGen:
         # were; the clocks a cell can use: clk and the nets derived from it
         self.r2 = prng.Rng(prng.mix64(seed ^ 0x6d31636c6b))
         self.clks = ["clk"]
+        self.r3 = prng.Rng(prng.mix64(seed ^ 0x6d33746368))
 
     def net(self, prefix, kind, depth=0, w=1, reads=(), act_clk=False,
             pooled=True):
@@ -830,24 +831,44 @@ class NlGen:
                       [("i%d" % i, ins[i]) for i in range(4)],
                       [("init", r.below(1 << 16))])
 
-    def flop(self, ce, rst, clk="clk"):
+    def known_net(self):
+        """A check_net whose change time after a clk edge is known
+        (gen_sdf.nominal_offsets), or any check_net"""
+        from . import gen_sdf
+        off = gen_sdf.nominal_offsets(self.items)
+        pool = [n for n, dp in self.q if dp < 2 and n not in self.act_clk
+                and n in off]
+        return self.rng.choice(pool) if pool else self.check_net()
+
+    def flop(self, ce, rst, clk="clk", kind=None):
         r = self.rng
         d = self.check_net() if self.sdf == "C" else self.safe_net()
+        if self.sdf == "C" and self.r3.chance(40):
+            d = self.known_net()
         q = self.net("q", "q")
         self.delayed_q.append(q)
-        if r.chance(20):
+        if r.chance(20) and kind is None:
             self.inst("fz_dffs", [("q", q), ("c", clk), ("ce", ce),
                                   ("d", d), ("s", rst)],
                       [("init", r.below(2))])
-        elif self.sdf == "C" and r.chance(65) and clk == "clk":
+        elif self.sdf == "C" and (kind or r.chance(65)) and clk == "clk":
             from . import gen_sdf
-            kind = r.choice(gen_sdf.CHECK_CELLS)
+            kind = kind or r.choice(gen_sdf.CHECK_CELLS)
+            if kind == "fz_dffm":
+                # conditions on the data and the reference event: an input
+                # that changes at the clock edges, a data net that never
+                # does (a flip-flop output)
+                ce = self.ins[0]
+                d = self.known_net()
             vs = [self.net("v", "q", 2, pooled=False)
                   for _ in range(gen_sdf.CELLS[kind].nv)]
             self.vnets += vs
             rr = rst
             if kind == "fz_dffr" and r.chance(40):
-                rr = self.safe_net()
+                # the reference of recovery and removal: like the data
+                # of a check, a net that changes once per time step (a
+                # glitch is a negedge only in some engines, LRM 4.7)
+                rr = self.check_net()
             self.inst(kind, [("q", q), ("v", "{%s}" % ", ".join(reversed(vs))
                                        if len(vs) > 1 else vs[0]),
                              ("c", "clk"), ("ce", ce), ("d", d), ("r", rr)],
@@ -1129,6 +1150,13 @@ class NlGen:
         self.m1_out = []
         if not self.sdf:
             self.m1_shapes(ce)
+        if self.sdf == "C":
+            # many instances of one cell: one shape of timing checks, the
+            # limits of every instance set by the SDF file of its own
+            from . import gen_sdf
+            kind = self.r3.choice(gen_sdf.CHECK_CELLS)
+            for _ in range(self.r3.range(5, 14)):
+                self.flop(ce, "rst", kind=kind)
         # Flip-flops at the end too, so table outputs feed state
         for _ in range(r.range(1, 4)):
             self.flop(ce, "rst")
@@ -1162,7 +1190,7 @@ class NlGen:
 
         pool = [n for n, _ in self.q if n not in ins and n != "rst"] + self.c
         want = min(len(pool), r.range(3, 10))
-        must = [self.udp_init[0]] + glt_outs + self.vnets[:8] \
+        must = [self.udp_init[0]] + glt_outs + self.vnets[:12] \
             + self.r2.sample(self.m1_out, min(len(self.m1_out), 4))
         other_udp = [n for n in self.udp_q if n not in must]
         if other_udp and want > len(must):

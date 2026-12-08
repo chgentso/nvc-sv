@@ -234,6 +234,18 @@ member give no value for that selection), `baked_files`, `records_gold` and
   negative limits are 7 ps off the 50 ps grid of the other delays, so the
   delayed edge never meets another event.
 
+  S1C also has `fz_dffm` (checks on the other edge of clk, `&&&` conditions on
+  the data and on the reference event, notifiers `n0`/`n3` that the cell reads:
+  its output goes x on a violation) and `fz_dffz` (every check kind with a limit
+  of zero in the netlist, set by the SDF file); a case has five to thirteen more
+  instances of one check cell (shared shape, limits of their own per instance).
+  Limits at the boundary: for SETUP, HOLD and SETUPHOLD of a cell whose data comes
+  from a flip-flop (or a buffer of one) of known delay (`gen_sdf.nominal_offsets`),
+  the limit is the distance of the data event from the reference edge, one
+  picosecond either way; WIDTH and PERIOD get 10 ns and 20 ns, one picosecond
+  either way.  Violation notes are compared without their indent (it follows
+  the width of the line number in baked.sv).
+
 Configurations: `sdf_ref` (`--rtl-islands=off --sdf=... --delay=...`),
 `sdf_default`, `sdf_svsim`, `bk_ref` (baked, islands off), `bk_default`,
 `bk_svsim`, `sdf_records` (elaborate with `--dump-sdf-records`, compare with

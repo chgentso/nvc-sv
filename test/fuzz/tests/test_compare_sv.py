@@ -837,6 +837,14 @@ class TestPortGlitch(unittest.TestCase):
             f.write(casefile.dumps(doc))
         self.assertEqual(caseio.load_case(d).meta["port_glitch"], ["m3.p0"])
 
+    def test_note_indent_follows_the_line_number_width(self):
+        a = ("** Error: 5ns+0: boom\n     > dut.sv:99\n     |\n"
+             "  99 |     $hold(a);\n     |\n     = Note: instance ':t:u'\n")
+        b = a.replace("dut.sv:99", "baked.sv:1014").replace(
+            "  99 |", "1014 |").replace("     = Note", "      = Note")
+        self.assertEqual(compare.parse_nvc(a)[-1].msg.splitlines()[-1],
+                         compare.parse_nvc(b)[-1].msg.splitlines()[-1])
+
 
 if __name__ == "__main__":
     unittest.main()

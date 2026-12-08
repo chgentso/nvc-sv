@@ -101,6 +101,7 @@ PROC_LINE = re.compile(r'^\s+Process :')
 # configurations run without one), so it says nothing about the simulation
 WAVE_SKIP_NOTE = re.compile(r'^\*\* Note: not dumped to the waveform')
 _DIAG_LINE = re.compile(r'^\s*\d+\s*\|')
+_NOTE_INDENT = re.compile(r'^\s+= (?=\w)')
 _SRC_LINE = re.compile(r'^\s*(?:> |\||\d+\s*\|)')
 
 
@@ -122,7 +123,10 @@ def parse_nvc(text, drop_process=False, drop_source=False):
                 continue
             if drop_source and _SRC_LINE.match(line):
                 continue
-            cur[3].append(line.rstrip())
+            # the indent of a note follows the width of the line number
+            # of the source line: a design of 1000 lines or more has one
+            # more space (baked.sv against dut.sv)
+            cur[3].append(_NOTE_INDENT.sub("     = ", line.rstrip()))
         else:
             if cur:
                 items.append(_mk(cur))
