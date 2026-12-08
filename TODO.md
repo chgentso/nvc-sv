@@ -72,17 +72,17 @@
   - A `local::` function call inside `randomize() with` is made on the object that called `randomize()` only when
     the function is not also a method of the randomized class.
 - SDF back-annotation, remaining limits (see GATE-LEVEL.md; each is a warning or a message, not a crash):
-  - `SCOND` and `CCOND` of a timing check entry are parsed but not compared with the `&&&` condition of the
-    check: the entry annotates every check on the same ports and edges.
   - `NOCHANGE` and `BIDIRECTSKEW` entries are not applied (a warning); `$timeskew`, `$fullskew` and `$nochange`
     checks are not modelled (a warning each), so there is nothing to annotate.
   - The two ports of an SDF check are taken as data event first, reference event second (for `SKEW` and
-    `RECREM` too); this has not been checked against IEEE 1497.
+    `RECREM` too); IEEE 1800-2017 Table 32-2 does not give the order and IEEE 1497 is not at hand, so
+    this is unchecked.
   - `RETAIN` entries and pulse limits given with delay values (`PATHPULSE` inside a delay list) are ignored
     (one message with the counts); `PATHPULSE` entries of their own are applied.
   - `$sdf_annotate` is collected at elaboration only: a call outside an `initial` block or with a file name
-    that is not a constant string is ignored with a warning (use `--sdf`).  Its arguments are the file, the
-    instance, `mtm_spec` and `scale_factors`, in that order; the `config_file`, `log_file` and `scale_type`
-    arguments of other tools are not supported, and the instance is relative to the calling module.
+    that is not a constant string is ignored with a warning (use `--sdf`).  Its `config_file` argument is not
+    supported (a warning), one log is written for the whole run (`--sdf-log`, else the first `log_file`), and
+    the instance is relative to the calling module: a hierarchical name that starts with the calling module's
+    own name is not taken from the top level.
   - SDF needs the paths and checks to exist in the cell library: it cannot create them, and it annotates
     SystemVerilog and Verilog instances only.

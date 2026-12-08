@@ -57,6 +57,19 @@ The same can be written in the testbench:
 The call must be in an `initial` block with a constant file name; it is
 collected when the design is elaborated and does nothing at run time, and
 its scope is relative to the calling module.  `--no-sdf` ignores such calls.
+The arguments are those of IEEE 1800-2017 32.9, in this order, and an empty
+argument or an empty string is the default:
+
+    $sdf_annotate("file", instance, "config_file", "log_file",
+                  "mtm_spec", "scale_factors", "scale_type");
+
+so the common `$sdf_annotate("f.sdf", dut, , "f.log", "MAXIMUM")` selects
+the maximum values and writes the log of `--sdf-log`.  A `config_file` is
+not supported (a warning).  `scale_factors` is `"min:typ:max"` and
+`scale_type` (`FROM_MTM`, the default, `FROM_MINIMUM`, `FROM_TYPICAL`,
+`FROM_MAXIMUM`) says which member of each triple of the file the selected
+factor multiplies.  One log is written per run: `--sdf-log`, else the first
+`log_file`.
 Because the values are saved with the elaborated design, the corner is
 chosen at `-e`: another corner needs another `-e` (or another `--delay`).
 
@@ -83,8 +96,13 @@ What is annotated: `IOPATH` (with `COND`, `CONDELSE`, edges, bit selects),
 `DEVICE`, `PATHPULSE`/`PATHPULSEPERCENT`, `INCREMENT`/`ABSOLUTE`,
 `INTERCONNECT`/`PORT`/`NETDELAY` (a delayed, inertial input net) and the
 limits of `SETUP`, `HOLD`, `SETUPHOLD`, `RECOVERY`, `REMOVAL`, `RECREM`,
-`WIDTH`, `PERIOD` and `SKEW`, negative limits included.  Details and what
-is ignored are in the manual page.
+`WIDTH`, `PERIOD` and `SKEW`, negative limits included.  A condition on a
+port (`COND`) or in a `SETUPHOLD`/`RECREM` entry (`SCOND` for the first port,
+`CCOND` for the second) must be the same expression as the `&&&` condition
+of the check; an entry without conditions annotates every check on its
+ports, conditional ones too, and an entry whose conditions match no check
+is reported as a condition mismatch.  Details and what is ignored are in
+the manual page.
 
 ## Engines
 
@@ -109,9 +127,12 @@ spurious violations and mismatches that real hardware would show as well.
 - **Start the clock at 0** (`initial clk = 0;`).  A clock that starts at X
   or at 1 gives pad and clock models an edge at time 0 that real hardware
   does not have.
-- **Do not assign inputs at exactly time 0 from an `initial` block** that
-  races with the cell models' `always @*` blocks, which have not run yet.
-  Delay the first assignment or give the cells time to evaluate first.
+- **Do not assign inputs at exactly time 0**, from an `initial` block or
+  with a declaration initialiser (`reg rst = 1;`): that races with the cell
+  models' `always @*` blocks, which have not run yet, and a net with an
+  annotated delay then keeps X.  The symptom is outputs that are X with the
+  SDF file and fine without it.  Delay the first assignment
+  (`initial #1 rst = 1;`) or give the cells time to evaluate first.
 - **RAM and register models may start with X.**  Block RAM models of
   FPGA vendors often have unknown contents until written, and the
   read-during-write behaviour can differ from the RTL: the RTL describes one
@@ -126,26 +147,41 @@ spurious violations and mismatches that real hardware would show as well.
 
 ## An open example: Yosys and nextpnr-ice40
 
-The flow below uses only open tools.  `top.v` is the design with module
-`top`, `tb.v` the testbench instantiating it as `dut`.
+The flow below uses only open tools.  `design.v` is the design (module
+`mydesign`, any name), `tb.v` the testbench.  nextpnr names the top module
+of its netlist and the top cell of its SDF file `top` whatever the design is
+called, so the testbench instantiates `top` as `dut`.
 
     # synthesise and place and route; write the SDF
-    yosys -q -p "read_verilog top.v; synth_ice40 -top top -json syn.json"
+    yosys -q -p "read_verilog design.v; synth_ice40 -top mydesign -json syn.json"
     nextpnr-ice40 --hx8k --package ct256 --json syn.json --freq 20 \
         --pcf-allow-unconstrained --sdf routed.sdf --write routed.json
 
-    # write the routed netlist back as Verilog
+    # write the routed netlist back as Verilog (module top)
     yosys -q -p "read_json routed.json; write_verilog -noattr -norename routed.v"
 
     # the ice40 cell models with their specify blocks (path of your Yosys)
     CELLS=$(yosys-config --datdir)/ice40/cells_sim.v
 
-    nvc --std=2019 -a -DTIMING tb.v routed.v $CELLS
+    nvc --std=2019 -a -DTIMING --timescale=1ns/1ps tb.v routed.v $CELLS
     nvc --std=2019 -e --sdf=tb.dut=routed.sdf --sdf-log=sdf.log tb
     nvc --std=2019 -r tb
 
+The scope of `--sdf` is the instance of the netlist in the testbench
+(`tb.dut`, or `dut`): the name of the SDF top cell is not compared, so a
+design called something else needs no renaming of the SDF file.  Without
+the scope nothing is annotated (every entry is reported as an instance that
+is not in the design).  To give the netlist the name of the design, rename
+it in Yosys (`rename top mydesign` before `write_verilog`) and instantiate
+that name; the SDF file is still read with the same `--sdf` scope.
+`--timescale` gives `routed.v`, which has none, the unit of the testbench;
+`-DTIMING` selects the delays of the cell models.  A warning
+`missing port connection` for each cell port that nextpnr leaves open is
+normal.
+
 nextpnr writes instance names with dots (`mem.0.0_RAM`) and a `(DIVIDER /)`
-entry, which nvc-sv reads as part of a name.  If the testbench names the
-design differently from the SDF top cell, give the scope as above.  Comparing
-the run with the same netlist without `--sdf` shows the effect of routing
-delays on the clock period and on the outputs.
+entry, which nvc-sv reads as part of a name.  The testbench drives its
+inputs after time 0 (see the advice above): a declaration `reg rst = 1;` or an `initial` assignment at time 0
+leaves the net of `rst` at X under the SDF delays.  Comparing the run with
+the same netlist without `--sdf` shows the effect of routing delays on the
+clock period and on the outputs.

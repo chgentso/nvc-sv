@@ -1018,12 +1018,27 @@ and
 .Cm $skew .
 .El
 .Pp
-Timing check entries match the check on the same ports and edges; a
+Timing check entries match the check on the same ports and edges.
+A
 .Cm COND
-.Pf ( Cm SCOND , Cm CCOND )
-on the entry is not compared with the
+on a port, and the
+.Cm SCOND
+and
+.Cm CCOND
+of a
+.Cm SETUPHOLD
+or
+.Cm RECREM
+entry (for the first and the second port), must be the same expression as the
 .Cm &&&
-condition of the check.
+condition of the check, compared without parentheses and white space, with
+.Cm sig == 1'b0
+the same as
+.Cm !sig ;
+an entry without conditions annotates every check on its ports, conditional
+ones included.
+An entry whose ports match but whose conditions do not is reported as a
+condition mismatch.
 .Cm NOCHANGE
 and
 .Cm BIDIRECTSKEW
@@ -1052,7 +1067,8 @@ gets a hint to add it as a top-level unit.
 .Cm $sdf_annotate
 is supported in this form:
 .Bd -literal -offset indent
-$sdf_annotate("file" [, instance [, "mtm_spec" [, "scale_factors"]]]);
+$sdf_annotate("file" [, instance [, "config_file" [, "log_file"
+    [, "mtm_spec" [, "scale_factors" [, "scale_type"]]]]]]);
 .Ed
 The call must be in an
 .Cm initial
@@ -1063,23 +1079,35 @@ and does nothing at run time, and any other call is ignored with a warning
 The optional instance is relative to the calling module (and not, unlike
 .Fl \-sdf ,
 to the top level), by default the calling module itself.
-The arguments are positional as shown, the third being the
-.Cm mtm_spec ;
-a call that passes the
+The arguments are positional as in IEEE 1800-2017 32.9; an empty argument
+or an empty string is the default.
 .Cm config_file
-and
+is not supported and is reported with a warning.
 .Cm log_file
-of other tools in those places is not understood.
+names the file written by
+.Fl \-sdf-log
+(one log is written for the whole run: the option, else the first call).
 .Cm mtm_spec
 is
 .Cm MINIMUM ,
-.Cm TYPICAL
-or
+.Cm TYPICAL ,
 .Cm MAXIMUM
+or
+.Cm TOOL_CONTROL
 and overrides
 .Fl \-delay
 for this file; the scale factors are three numbers
-.Cm min:typ:max .
+.Cm min:typ:max ,
+of which the member that is selected applies.
+.Cm scale_type
+is
+.Cm FROM_MTM
+(the default),
+.Cm FROM_MINIMUM ,
+.Cm FROM_TYPICAL
+or
+.Cm FROM_MAXIMUM ,
+the member of each triple of the SDF file the factor is applied to.
 .\" --sdf-log
 .It Fl \-sdf-log Ns = Ns Ar file
 Write every SDF diagnostic, not only the first ten of each kind, and the
