@@ -229,6 +229,17 @@ details of each option.  Known limits are in [TODO.md](TODO.md).
   reads anything else are ignored with a warning; an output port with paths connected to a variable or a
   concatenation, and an error limit different from the reject limit in
   `PATHPULSE$`, are reported as not supported (use `--no-specify`).
+- SDF back-annotation (IEEE 1497): `--sdf=[SCOPE=]FILE` (repeatable) or
+  `$sdf_annotate` in an `initial` block applies the delays and timing check
+  limits of an SDF file to a netlist at elaboration, in every engine:
+  `IOPATH` (with `COND`, `CONDELSE`, edges), `DEVICE`, `PATHPULSE`,
+  `INCREMENT`/`ABSOLUTE`, `INTERCONNECT`/`PORT`/`NETDELAY` as inertial input
+  delays, and the `SETUP`, `HOLD`, `SETUPHOLD`, `RECOVERY`, `REMOVAL`,
+  `RECREM`, `WIDTH`, `PERIOD` and `SKEW` limits, negative ones included.
+  `--sdf-log=FILE` keeps every diagnostic, `--sdf-strict` makes mismatches
+  errors, `--no-sdf` ignores `$sdf_annotate`.  Guide with command lines,
+  cell library requirements and testbench advice:
+  [GATE-LEVEL.md](GATE-LEVEL.md).
 
 ## Debugging and waveforms
 
