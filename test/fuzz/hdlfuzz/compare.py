@@ -101,9 +101,10 @@ PROC_LINE = re.compile(r'^\s+Process :')
 # configurations run without one), so it says nothing about the simulation
 WAVE_SKIP_NOTE = re.compile(r'^\*\* Note: not dumped to the waveform')
 _DIAG_LINE = re.compile(r'^\s*\d+\s*\|')
+_SRC_LINE = re.compile(r'^\s*(?:> |\||\d+\s*\|)')
 
 
-def parse_nvc(text, drop_process=False):
+def parse_nvc(text, drop_process=False, drop_source=False):
     """Items of nvc output in order: Rec for '** Sev: time+delta: msg' blocks
     (with indented continuation lines), plain strings for the rest."""
     items, cur = [], None
@@ -117,8 +118,11 @@ def parse_nvc(text, drop_process=False):
         elif cur is not None and (line[:1] in (" ", "\t") or
                                   _DIAG_LINE.match(line)):
             # a fused process is named differently in the trace
-            if not (drop_process and PROC_LINE.match(line)):
-                cur[3].append(line.rstrip())
+            if drop_process and PROC_LINE.match(line):
+                continue
+            if drop_source and _SRC_LINE.match(line):
+                continue
+            cur[3].append(line.rstrip())
         else:
             if cur:
                 items.append(_mk(cur))
@@ -1225,14 +1229,14 @@ FZ_MON = re.compile(r"^FZ M (\d+) ")
 FZ_REP = re.compile(r"^FZ R (\d+) (.*)$")
 
 
-def _sv_steps(text, ieee):
+def _sv_steps(text, ieee, drop_source=False):
     """Items of an SV run split by time step: {time_fs: Counter of report
     records (severity, message)}, the monitor lines and the other lines in
     order (sampler, final and end lines, which carry no time).  Timed
     $display report lines ('FZ R <ns> <msg>') join the per-step multiset
     under severity 'display'."""
     recs, untimed = {}, []
-    for it in parse_nvc(text, drop_process=True):
+    for it in parse_nvc(text, drop_process=True, drop_source=drop_source):
         if isinstance(it, Rec):
             if is_ieee_warning(it) != ieee:
                 continue
@@ -1256,8 +1260,9 @@ def compare_reports_sv(res_a, res_b, ieee=False, meta=None):
     change back inside one step may vanish) and in the sampler, final and
     end lines.  Returns a Difference naming the first time step that
     differs, or None."""
-    ra, ua = _sv_steps(res_a.text, ieee)
-    rb, ub = _sv_steps(res_b.text, ieee)
+    drop_src = (res_a.config == "bk_ref" or res_b.config == "bk_ref")
+    ra, ua = _sv_steps(res_a.text, ieee, drop_source=drop_src)
+    rb, ub = _sv_steps(res_b.text, ieee, drop_source=drop_src)
     rules = [RULE_PROC, RULE_IEEE, RULE_SV_STEP, RULE_SV_DELTA,
              RULE_ORDER_TIME]
     what = "ieee" if ieee else "report"
