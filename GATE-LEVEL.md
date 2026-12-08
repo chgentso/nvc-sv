@@ -96,13 +96,27 @@ What is annotated: `IOPATH` (with `COND`, `CONDELSE`, edges, bit selects),
 `DEVICE`, `PATHPULSE`/`PATHPULSEPERCENT`, `INCREMENT`/`ABSOLUTE`,
 `INTERCONNECT`/`PORT`/`NETDELAY` (a delayed, inertial input net) and the
 limits of `SETUP`, `HOLD`, `SETUPHOLD`, `RECOVERY`, `REMOVAL`, `RECREM`,
-`WIDTH`, `PERIOD` and `SKEW`, negative limits included.  A condition on a
-port (`COND`) or in a `SETUPHOLD`/`RECREM` entry (`SCOND` for the first port,
-`CCOND` for the second) must be the same expression as the `&&&` condition
-of the check; an entry without conditions annotates every check on its
-ports, conditional ones too, and an entry whose conditions match no check
-is reported as a condition mismatch.  Details and what is ignored are in
-the manual page.
+`WIDTH`, `PERIOD` and `SKEW`, negative limits included.  A condition and
+an edge on a port of an entry (`COND`, `posedge`, `negedge`) must be the
+`&&&` condition and the edge of the event of that port in the check (IEEE
+1800-2017 32.4.2: `(SETUPHOLD data (posedge clk) ...)` annotates
+`$setuphold(posedge clk &&& mode, data, ...)` but not `edge clk`, and a
+port without them annotates all the checks).  `SCOND` and `CCOND` are the
+conditions of the timestamp event and of the timecheck event: they must be
+the same expression as the `timestamp_condition` and `timecheck_condition`
+of a `$setuphold` or `$recrem`, and as the `&&&` condition of the timestamp
+or timecheck event of the other checks.  An entry without them annotates
+every check on its ports, and an entry whose conditions match no check is
+reported as a condition mismatch.  Details and what is ignored are in the
+manual page.
+
+The `timestamp_condition` and `timecheck_condition` of `$setuphold` and
+`$recrem` (IEEE 1800-2017 31.9.2) are honoured: an event is only stored as
+the timestamp while the condition of the event that occurs first holds, a
+check is only made when the condition of the event that occurs second
+holds, and both must hold when the events are simultaneous.  They are read
+when the events of the signals in the check occur, not at the time of the
+delayed signals, which is also when the notifier toggles.
 
 ## Engines
 

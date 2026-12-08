@@ -1021,22 +1021,35 @@ and
 Timing check entries match the check on the same ports and edges.
 A
 .Cm COND
-on a port, and the
-.Cm SCOND
-and
-.Cm CCOND
-of a
-.Cm SETUPHOLD
-or
-.Cm RECREM
-entry (for the first and the second port), must be the same expression as the
+and an edge on a port must be the
 .Cm &&&
-condition of the check, compared without parentheses and white space, with
+condition and the edge of the event of that port, compared without
+parentheses and white space, with
 .Cm sig == 1'b0
 the same as
 .Cm !sig ;
-an entry without conditions annotates every check on its ports, conditional
-ones included.
+an edge on a port does not match
+.Cm edge ,
+and a port without a condition or an edge matches the events with and
+without them (IEEE 1800-2017 32.4.2).
+The
+.Cm SCOND
+and
+.Cm CCOND
+of an entry are the conditions of the timestamp and of the timecheck event:
+they must be the
+.Cm timestamp_condition
+and
+.Cm timecheck_condition
+of a
+.Cm $setuphold
+or
+.Cm $recrem ,
+and the
+.Cm &&&
+condition of the timestamp or timecheck event of the other checks.
+An entry without them annotates every check on its ports, conditional ones
+included.
 An entry whose ports match but whose conditions do not is reported as a
 condition mismatch.
 .Cm NOCHANGE
