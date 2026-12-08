@@ -148,6 +148,42 @@ class TestGenNl(unittest.TestCase):
                         self.assertNotIn(i.module, ("fz_clkd", "fz_dfx",
                                                     "fz_dfy", "fz_lcx"))
 
+    def test_m3_shapes(self):
+        """S1P/S1Q: cones and cells for path hosting, gated clocks"""
+        want = {"fz_lutu": 0, "fz_luta": 0, "fz_lutal": 0, "fz_udpm": 0,
+                "fz_recon": 0, "fz_lutps": 0, "fz_clkand": 0}
+        const_in = gated = 0
+        for tier in ("S1P", "S1Q"):
+            for seed in range(60):
+                top = self._top(seed, tier)
+                insts = [i for i in top.items if isinstance(i, svir.SInst)]
+                for i in insts:
+                    if i.module in want:
+                        want[i.module] += 1
+                        if any(p.actual in ("z0", "o1") for p in i.ports
+                               if p.formal != "o"):
+                            const_in += 1
+                clk = [i for i in insts if i.module == "fz_clkand"]
+                outs = {p.actual for i in clk for p in i.ports
+                        if p.formal == "go"}
+                gated += any(p.actual in outs for i in insts
+                             if i.module == "fz_dffgp"
+                             for p in i.ports if p.formal == "gc")
+        for m, n in want.items():
+            self.assertGreater(n, 30, m)
+        self.assertGreater(const_in, 20)
+        self.assertGreater(gated, 50)
+
+    def test_m3_text_and_tiers(self):
+        text = casefile.render(gen.generate(3, tier="S1P"))["dut.sv"]
+        self.assertIn("wire u = i2_pd ? init[2] : v;", text)
+        self.assertIn("primitive udp_mux2", text)
+        self.assertIn("(c => go) = 0.1;", text)
+        # not in the SDF tiers, whose cells gen_sdf knows
+        for tier in ("S1D", "S1E", "S1C", "S1N"):
+            t = casefile.render(gen.generate(3, tier=tier))["dut.sv"]
+            self.assertNotIn("module fz_lutu", t)
+
 
 if __name__ == "__main__":
     unittest.main()

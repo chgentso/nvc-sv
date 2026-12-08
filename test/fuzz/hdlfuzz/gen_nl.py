@@ -559,6 +559,109 @@ endmodule
 
 """
 
+# Tier S1P and S1Q only (not the SDF tiers): M3 shapes
+CELLS_M3 = r"""// M3 shapes: cells whose paths a netlist engine may host.  Delays come from
+// a few small values (50, 100, 150 ps) so that equal arrivals and
+// coincidences of clock and data are frequent.
+// Unbalanced mux tree of pull-normalised net declarations (LUT form)
+module fz_lutu #(parameter [7:0] init = 8'h00) (output o, input i0, i1, i2);
+  wire i0_pd = (i0 === 1'bz) ? 1'b0 : i0;
+  wire i1_pd = (i1 === 1'bz) ? 1'b0 : i1;
+  wire i2_pd = (i2 === 1'bz) ? 1'b0 : i2;
+  wire t = i1_pd ? init[0] : init[1];
+  wire v = i0_pd ? init[3] : init[4];
+  wire u = i2_pd ? init[2] : v;
+  wire w = i0_pd ? t : u;
+  assign o = w;
+  specify
+    (i0 => o) = (0.1, 0.05);
+    (i1 => o) = (0.05, 0.1);
+    (i2 => o) = (0.15, 0.1);
+  endspecify
+endmodule
+
+// One assign
+module fz_luta (output o, input i0, i1, i2);
+  assign o = (i0 ^ i1) | (i2 & ~i0);
+  specify
+    (i0 => o) = 0.1;
+    (i1 => o) = 0.1;
+    (i2 => o) = 0.05;
+  endspecify
+endmodule
+
+// One always @* process
+module fz_lutal (output o, input i0, i1, i2);
+  reg o_r;
+  assign o = o_r;
+  always @*
+    o_r = i0 ? (i1 & i2) : (i1 | i2);
+  specify
+    (i0 => o) = (0.05, 0.15);
+    (i1 => o) = 0.1;
+    (i2 => o) = 0.1;
+  endspecify
+endmodule
+
+// One combinational UDP
+primitive udp_mux2 (o, s, a, b);
+  output o;
+  input s, a, b;
+  table
+    0 1 ? : 1;
+    0 0 ? : 0;
+    1 ? 1 : 1;
+    1 ? 0 : 0;
+    ? 1 1 : 1;
+    ? 0 0 : 0;
+  endtable
+endprimitive
+
+module fz_udpm (output o, input s, a, b);
+  udp_mux2 u0 (o, s, a, b);
+  specify
+    (s => o) = 0.1;
+    (a => o) = 0.05;
+    (b => o) = 0.15;
+  endspecify
+endmodule
+
+// Reconvergent gate cone: i0 reaches the output through two paths of
+// different depth (a glitch at the output when i0 changes)
+module fz_recon (output o, input i0, i1, i2);
+  wire n1 = ~i0;
+  wire n2 = ~n1;
+  wire a = n2 & i1;
+  wire b = ~i0 | i2;
+  assign o = a ^ b;
+  specify
+    (i0 => o) = (0.1, 0.05);
+    (i1 => o) = 0.05;
+    (i2 => o) = 0.1;
+  endspecify
+endmodule
+
+// Paths from two of the three inputs the function depends on
+module fz_lutps (output o, input i0, i1, i2);
+  assign o = i0 ^ i1 ^ i2;
+  specify
+    (i0 => o) = 0.1;
+    (i1 => o) = 0.05;
+  endspecify
+endmodule
+
+// Gated clock with paths
+module fz_clkand (output go, input c, en);
+  assign go = c & en;
+  specify
+    (c => go) = 0.1;
+    (en => go) = 0.05;
+  endspecify
+endmodule
+
+
+"""
+
 def _no_vector_paths():
     """HDLFUZZ_SDF_PROFILE=icarus: no cells with paths to bits of a vector
     (Icarus applies a bit select path to the whole vector)"""
@@ -593,7 +696,7 @@ def _cell(name, ports, params, raw=""):
 def _library(rel, paths=False, sdf=None):
     text = CELLS.replace("@REL@", str(rel))
     if paths:
-        cells_p = CELLS_P
+        cells_p = CELLS_P if sdf else CELLS_P + CELLS_M3
         if sdf:
             # tiers S1D, S1E, S1C: the cells of gen_sdf (paths and checks
             # with default limits that the SDF file replaces)
@@ -670,6 +773,17 @@ def _library(rel, paths=False, sdf=None):
             _cell("fz_glt_p", [("g_pulse", "out", 1), ("g_dbl", "out", 1),
                                ("y", "out", 1), ("x", "in", 1)], []),
         ]
+        if not sdf:
+            for n in ("fz_lutu", "fz_luta", "fz_lutal", "fz_recon",
+                      "fz_lutps"):
+                mods.append(_cell(n, [("o", "out", 1), ("i0", "in", 1),
+                                      ("i1", "in", 1), ("i2", "in", 1)],
+                                  [("init", 0)] if n == "fz_lutu" else []))
+            mods.append(_cell("fz_udpm", [("o", "out", 1), ("s", "in", 1),
+                                          ("a", "in", 1), ("b", "in", 1)],
+                              []))
+            mods.append(_cell("fz_clkand", [("go", "out", 1), ("c", "in", 1),
+                                            ("en", "in", 1)], []))
         if sdf == "C":
             from . import gen_sdf
             for n in gen_sdf.CHECK_CELLS:
@@ -722,6 +836,7 @@ class NlGen:
         self.r2 = prng.Rng(prng.mix64(seed ^ 0x6d31636c6b))
         self.clks = ["clk"]
         self.r3 = prng.Rng(prng.mix64(seed ^ 0x6d33746368))
+        self.r4 = prng.Rng(prng.mix64(seed ^ 0x6d33706174))
 
     def net(self, prefix, kind, depth=0, w=1, reads=(), act_clk=False,
             pooled=True):
@@ -1156,6 +1271,65 @@ class NlGen:
                           [("init", r.below(1 << 16))])
             self.near_out.append(o)
 
+    def m3_shapes(self, ce):
+        """Shapes of the M3 optimisations (path cones in a netlist engine):
+        cells with an unbalanced mux tree of net declarations, a single
+        assign, a single always @*, a combinational UDP, a reconvergent gate
+        cone of unequal depth, paths from only some of the inputs, constant
+        inputs (time-zero events), and flip-flops clocked by a gated clock
+        that goes through a cell with paths.  Delays are 50, 100 or 150 ps."""
+        r = self.r4
+        self.m3_out = []
+        once = self.paths == "once"
+        cand = [(n, dp) for n, dp in self.q if dp < 2 and n not in self.act_clk]
+        for _ in range(r.range(3, 8)):
+            kind = r.weighted([("fz_lutu", 25), ("fz_luta", 15),
+                               ("fz_lutal", 15), ("fz_udpm", 15),
+                               ("fz_recon", 20), ("fz_lutps", 10)])
+            ins = []
+            for _k in range(3):
+                if r.chance(15):
+                    ins.append((r.choice([self.z0, self.o1]), 0))
+                else:
+                    ins.append(r.choice(cand))
+            names = [n for n, _ in ins]
+            o = self.net("l", "q", max(dp for _, dp in ins) + 1) if once \
+                else self.net("l", "c", reads=names)
+            if kind == "fz_udpm":
+                self.inst(kind, [("o", o), ("s", names[0]), ("a", names[1]),
+                                 ("b", names[2])])
+            else:
+                self.inst(kind, [("o", o), ("i0", names[0]),
+                                 ("i1", names[1]), ("i2", names[2])],
+                          [("init", r.below(256))] if kind == "fz_lutu"
+                          else [])
+            self.m3_out.append(o)
+        # gated clocks: the enable changes while clk is low (a flip-flop on
+        # the falling edge), so the gated clock does not glitch
+        from . import gen_sdf
+        off = gen_sdf.nominal_offsets(self.items)
+        dpool = list(self.ins) + [n for n, (e, d0) in off.items()
+                                  if (e == "p" and d0 >= 300 or e == "n")
+                                  and n in dict(self.q)
+                                  and n not in self.act_clk]
+        for _ in range(r.range(1, 2)):
+            en = self.net("q", "q")
+            self.delayed_q.append(en)
+            self.inst("fz_dff", [("q", en), ("c", "clk"), ("ce", ce),
+                                 ("d", self.safe_net()), ("r", "rst")],
+                      [("init", r.below(2)), ("is_c_inv", 1),
+                       ("is_d_inv", 0), ("dq", r.choice([100, 500, 1000]))])
+            g = self.net("g", "c", reads=[en])
+            self.inst("fz_clkand", [("go", g), ("c", "clk"), ("en", en)])
+            for _k in range(r.range(1, 2)):
+                q = self.net("qg", "q")
+                self.delayed_q.append(q)
+                self.inst("fz_dffgp", [("q", q), ("gc", g), ("ce", self.o1),
+                                       ("d", r.choice(dpool)),
+                                       ("r", self.z0)],
+                          [("init", r.below(2))])
+                self.m3_out.append(q)
+
     def generate(self):
         r = self.rng
         cycles = r.range(24, 48)
@@ -1226,6 +1400,9 @@ class NlGen:
             self.near_pairs(ce)
         if self.sdf in ("D", "E"):
             self.multi_source()
+        self.m3_out = []
+        if self.paths and not self.sdf:
+            self.m3_shapes(ce)
         if self.sdf == "C":
             # many instances of one cell: one shape of timing checks, the
             # limits of every instance set by the SDF file of its own
@@ -1268,7 +1445,8 @@ class NlGen:
         want = min(len(pool), r.range(3, 10))
         must = [self.udp_init[0]] + glt_outs + self.vnets[:12] \
             + self.r2.sample(self.m1_out, min(len(self.m1_out), 4)) \
-            + self.near_out
+            + self.near_out + self.r4.sample(self.m3_out,
+                                              min(len(self.m3_out), 4))
         other_udp = [n for n in self.udp_q if n not in must]
         if other_udp and want > len(must):
             must.append(r.choice(other_udp))

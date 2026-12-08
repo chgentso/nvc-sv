@@ -80,6 +80,18 @@ declaration assignments (`fz_lcx`: `wire x = (a === 1'bz) ? 1'b0 : a;`,
 a mux chain, a carry).  All clock derivation is zero delay and every
 flip-flop output is delayed, so the designs stay race free.
 
+M3 shapes (S1P and S1Q only; their own random stream): path cells with delays of
+50, 100 or 150 ps only (frequent coincidences): an unbalanced mux tree of
+net declaration assignments with pull normalisation (`fz_lutu`), a single
+assign (`fz_luta`), a single `always @*` (`fz_lutal`), a combinational UDP
+(`fz_udpm`), a reconvergent gate cone whose inputs reach the output through
+paths of different depth (`fz_recon`, a glitch at the output), paths from only
+two of the three inputs (`fz_lutps`), constant inputs (events at time zero),
+and flip-flops clocked by a gated clock through a cell with paths
+(`fz_clkand`, the enable from a falling-edge flip-flop so the gated clock does
+not glitch).  Near-simultaneous sources (S1P, S1Q, S1D, S1E): two flip-flops of
+clk on one data net with delays 50 to 150 ps apart feed a path cell.
+
 Tiers S1D, S1E and S1C (`hdlfuzz/gen_sdf.py`) annotate such a netlist with an
 SDF file, see FORMAT.md "SDF cases": the case directory also holds the SDF
 file, the baked design (the SDF values written into the cells) and the
