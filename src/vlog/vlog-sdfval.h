@@ -88,8 +88,12 @@ vlog_node_t vlog_sdfval_encode_node(const vlog_sdfval_rec_t *recs,
 vlog_sdfval_status_t vlog_sdfval_decode_buf(const uint8_t *buf, size_t len,
                                             vlog_sdfval_rec_t **out_recs,
                                             uint32_t *out_nrecs);
+bool vlog_sdfval_decode_node(vlog_node_t blob, vlog_sdfval_rec_t **out_recs,
+                             uint32_t *out_nrecs);
 bool vlog_sdfval_decode_map(vlog_node_t map, vlog_sdfval_rec_t **out_recs,
                             uint32_t *out_nrecs);
+bool vlog_sdfval_decode_block(tree_t block, vlog_sdfval_rec_t **out_recs,
+                              uint32_t *out_nrecs);
 
 const char *vlog_sdfval_strerror(vlog_sdfval_status_t status);
 

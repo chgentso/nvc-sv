@@ -6089,6 +6089,67 @@ START_TEST(test_sdfval_codec)
    ck_assert_int_eq(out[4].vals[0], -150);
    free(out);
 
+   // T_BLOCK + T_PARAM + T_VERILOG(V_STRING) timing-check round-trip
+   const vlog_sdfval_rec_t tchk_in[4] = {
+      {
+         .kind    = VLOG_SDFVAL_TCHECK,
+         .flags   = 0,
+         .present = 0x1u,
+         .target  = 0,
+         .dst_bit = -1,
+         .src_bit = -1,
+         .vals    = { [0] = 250000 },
+      },
+      {
+         .kind    = VLOG_SDFVAL_TCHECK,
+         .flags   = 0,
+         .present = 0x2u,
+         .target  = 1,
+         .dst_bit = -1,
+         .src_bit = -1,
+         .vals    = { [1] = -125000 },
+      },
+      {
+         .kind    = VLOG_SDFVAL_TCHECK,
+         .flags   = 0,
+         .present = 0x3u,
+         .target  = 2,
+         .dst_bit = -1,
+         .src_bit = -1,
+         .vals    = { [0] = -300000, [1] = 500000 },
+      },
+      {
+         .kind    = VLOG_SDFVAL_TCHECK,
+         .flags   = VLOG_SDFVAL_F_INCREMENT,
+         .present = 0x3u,
+         .target  = 2,
+         .dst_bit = -1,
+         .src_bit = -1,
+         .vals    = { [0] = 50000, [1] = -100000 },
+      },
+   };
+   tree_t blk = tree_new(T_BLOCK);
+   tree_t wrap = tree_new(T_VERILOG);
+   tree_set_vlog(wrap, vlog_sdfval_encode_node(tchk_in, ARRAY_LEN(tchk_in)));
+   tree_t bp = tree_new(T_PARAM);
+   tree_set_subkind(bp, P_POS);
+   tree_set_value(bp, wrap);
+   tree_add_param(blk, bp);
+
+   ck_assert(vlog_sdfval_decode_block(blk, &out, &nout));
+   ck_assert_uint_eq(nout, ARRAY_LEN(tchk_in));
+   for (unsigned i = 0; i < ARRAY_LEN(tchk_in); i++) {
+      ck_assert_uint_eq(out[i].kind, VLOG_SDFVAL_TCHECK);
+      ck_assert_uint_eq(out[i].flags, tchk_in[i].flags);
+      ck_assert_uint_eq(out[i].present, tchk_in[i].present);
+      ck_assert_int_eq(out[i].target, tchk_in[i].target);
+      for (unsigned t = 0; t < 2; t++) {
+         if (tchk_in[i].present & (1u << t))
+            ck_assert_int_eq(out[i].vals[t], tchk_in[i].vals[t]);
+      }
+   }
+   free(out);
+
    // Version mismatch rejection
    uint8_t *bad_ver = xmalloc(len);
    memcpy(bad_ver, buf, len);

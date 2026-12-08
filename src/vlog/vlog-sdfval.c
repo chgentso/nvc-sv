@@ -17,6 +17,7 @@
 
 #include "util.h"
 #include "diag.h"
+#include "tree.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
 #include "vlog/vlog-sdfval.h"
@@ -238,22 +239,13 @@ vlog_sdfval_status_t vlog_sdfval_decode_buf(const uint8_t *buf, size_t len,
    return VLOG_SDFVAL_OK;
 }
 
-bool vlog_sdfval_decode_map(vlog_node_t map, vlog_sdfval_rec_t **out_recs,
-                            uint32_t *out_nrecs)
+bool vlog_sdfval_decode_node(vlog_node_t blob, vlog_sdfval_rec_t **out_recs,
+                             uint32_t *out_nrecs)
 {
    *out_recs = NULL;
    *out_nrecs = 0;
 
-   const int np = vlog_params(map);
-   vlog_node_t blob = NULL;
-   for (int i = 0; i < np; i++) {
-      vlog_node_t p = vlog_param(map, i);
-      if (vlog_kind(p) == V_STRING) {
-         blob = p;
-         break;
-      }
-   }
-   if (blob == NULL)
+   if (blob == NULL || vlog_kind(blob) != V_STRING)
       return false;
 
    number_t num = vlog_number(blob);
@@ -280,6 +272,43 @@ bool vlog_sdfval_decode_map(vlog_node_t map, vlog_sdfval_rec_t **out_recs,
    else
       fatal_trace("corrupt SDF override record blob: %s",
                   vlog_sdfval_strerror(st));
+}
+
+bool vlog_sdfval_decode_map(vlog_node_t map, vlog_sdfval_rec_t **out_recs,
+                            uint32_t *out_nrecs)
+{
+   *out_recs = NULL;
+   *out_nrecs = 0;
+
+   const int np = vlog_params(map);
+   for (int i = 0; i < np; i++) {
+      vlog_node_t p = vlog_param(map, i);
+      if (vlog_kind(p) == V_STRING)
+         return vlog_sdfval_decode_node(p, out_recs, out_nrecs);
+   }
+   return false;
+}
+
+bool vlog_sdfval_decode_block(tree_t block, vlog_sdfval_rec_t **out_recs,
+                              uint32_t *out_nrecs)
+{
+   *out_recs = NULL;
+   *out_nrecs = 0;
+
+   const int np = tree_params(block);
+   for (int i = 0; i < np; i++) {
+      tree_t p = tree_param(block, i);
+      if (tree_kind(p) != T_PARAM)
+         continue;
+      tree_t val = tree_value(p);
+      if (tree_kind(val) != T_VERILOG)
+         continue;
+      vlog_node_t v = tree_vlog(val);
+      if (vlog_kind(v) == V_STRING
+          && vlog_sdfval_decode_node(v, out_recs, out_nrecs))
+         return true;
+   }
+   return false;
 }
 
 const char *vlog_sdfval_strerror(vlog_sdfval_status_t status)
