@@ -122,6 +122,7 @@ typedef struct {
    uint8_t           edge_flags;
    tree_t            if_stmt;
    tree_t            clk_branch;
+   int               clk_stmt_start;
    tree_t            rst_branch;
    uint32_t         *reads;
    uint32_t          n_reads;

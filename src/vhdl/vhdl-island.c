@@ -3531,6 +3531,97 @@ static void analyze_process(vhdl_island_ctx_t *ctx, tree_t proc, int stmt_idx,
          ACLEAR(c.loop_vars);
          ACLEAR(c.active_funcs);
       }
+      // B2: `wait until <edge>; <stmts>` as the first non-dummy statement of
+      // an endless process is semantically identical to a clock-only FF
+      // process (`if <edge> then <stmts> end if; wait on clk;`): at time 0
+      // both execute nothing and suspend until the first clock edge.
+      int first_idx = -1;
+      for (int i = 0; i < nstmts; i++) {
+         if (tree_kind(tree_stmt(proc, i)) != T_DUMMY_DRIVER) {
+            first_idx = i;
+            break;
+         }
+      }
+      if (first_idx >= 0 && first_idx + 1 < nstmts) {
+         tree_t w0 = tree_stmt(proc, first_idx);
+         uint32_t clk_sig = 0;
+         bool clk_pos = false;
+         uint8_t edge_flags = 0;
+         if (tree_kind(w0) == T_WAIT && !tree_has_delay(w0)
+             && tree_has_value(w0)
+             && extract_clk_edge(ctx, tree_value(w0), &clk_sig, &clk_pos,
+                                 &edge_flags)
+             && wait_covers_sig(ctx, w0, clk_sig)) {
+            check_ctx_t c = {
+               .ctx           = ctx,
+               .two_state     = two_state,
+               .allow_signals = true,
+               .allow_report  = true,
+               .in_func       = false,
+            };
+            bool ok = check_process_decls(&c, proc)
+               && check_stmt_list(&c, proc, first_idx + 1, nstmts, false);
+            if (ok) {
+               for (unsigned i = 0; i < c.writes.count; i++) {
+                  if (c.writes.items[i] == clk_sig)
+                     ok = false;
+               }
+            }
+            if (ok && c.writes.count > 0) {
+               const uint32_t n_body_reads = c.reads.count;
+               push_unique_u32(&c.reads, clk_sig);
+
+               vhdl_iproc_t p = {
+                  .stmt              = proc,
+                  .block_stmt_idx    = stmt_idx,
+                  .owner_block       = owner_block,
+                  .n_owner_ancestors = n_owner_ancs,
+                  .fused_key         = ident_prefix(owner_prefix,
+                                                    tree_ident(proc), '.'),
+                  .kind              = VIPROC_FF,
+                  .clk_sig           = clk_sig,
+                  .rst_sig           = -1,
+                  .clk_posedge       = clk_pos,
+                  .rst_posedge       = false,
+                  .edge_flags        = edge_flags,
+                  .clk_branch        = proc,
+                  .clk_stmt_start    = first_idx + 1,
+                  .reads             = c.reads.items,
+                  .n_reads           = c.reads.count,
+                  .n_body_reads      = n_body_reads,
+                  .writes            = c.writes.items,
+                  .n_writes          = c.writes.count,
+                  .read_ranges       = c.read_ranges.items,
+                  .n_read_ranges     = c.read_ranges.count,
+                  .write_ranges      = c.write_ranges.items,
+                  .n_write_ranges    = c.write_ranges.count,
+                  .island_idx        = -1,
+                  .dom_idx           = -1,
+               };
+               if (n_owner_ancs > 0)
+                  memcpy(p.owner_ancestors, owner_ancs,
+                         n_owner_ancs * sizeof(tree_t));
+               ACLEAR(c.var_decls);
+               ACLEAR(c.var_assigned);
+               ACLEAR(c.var_base);
+               ACLEAR(c.var_npos);
+               ACLEAR(c.loop_vars);
+               ACLEAR(c.active_funcs);
+               APUSH(*procs, p);
+               return;
+            }
+            ACLEAR(c.reads);
+            ACLEAR(c.writes);
+            ACLEAR(c.read_ranges);
+            ACLEAR(c.write_ranges);
+            ACLEAR(c.var_decls);
+            ACLEAR(c.var_assigned);
+            ACLEAR(c.var_base);
+            ACLEAR(c.var_npos);
+            ACLEAR(c.loop_vars);
+            ACLEAR(c.active_funcs);
+         }
+      }
       reason = classify_wait_shape(proc);
       goto eject_scan_reads;
    }

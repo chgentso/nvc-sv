@@ -11137,7 +11137,7 @@ static mir_unit_t *vi_build_ff_unit(mir_context_t *mc,
          vi_scope_t sc = { .ret_bb = MIR_NULL_BLOCK };
          l.scope = &sc;
          bool ok = vi_bind_process_locals(&l, p->stmt, &sc, false);
-         for (int j = 0; j < tree_stmts(p->clk_branch) && ok; j++)
+         for (int j = p->clk_stmt_start; j < tree_stmts(p->clk_branch) && ok; j++)
             ok = vi_lower_stmt(&l, tree_stmt(p->clk_branch, j));
          vi_scope_clear(&sc);
          l.scope = NULL;
@@ -11164,7 +11164,7 @@ static mir_unit_t *vi_build_ff_unit(mir_context_t *mc,
          vi_scope_t sc = { .ret_bb = MIR_NULL_BLOCK };
          l.scope = &sc;
          bool ok = vi_bind_process_locals(&l, p->stmt, &sc, false);
-         for (int j = 0; j < tree_stmts(p->clk_branch) && ok; j++)
+         for (int j = p->clk_stmt_start; j < tree_stmts(p->clk_branch) && ok; j++)
             ok = vi_lower_stmt(&l, tree_stmt(p->clk_branch, j));
          vi_scope_clear(&sc);
          l.scope = NULL;
