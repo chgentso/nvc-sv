@@ -118,6 +118,7 @@ struct _sdf_annot {
 
    bool           strict, no_calls;
    FILE          *log;
+   char          *log_name;
    unsigned       ndiag[D_NUM];
    unsigned       nrecs_seen, nrecs_used, nrecs_unapplied;
    bool           reported;   // Elab said what it did with the records
@@ -170,6 +171,7 @@ void sdf_annot_free(sdf_annot_t *a)
 
    if (a->log != NULL)
       fclose(a->log);
+   free(a->log_name);
 
    hash_free(a->map);
    hash_free(a->inst_lists);
@@ -635,17 +637,31 @@ void sdf_annot_dump(sdf_annot_t *a, text_buf_t *tb)
    }
 }
 
+static void open_log(sdf_annot_t *a, const char *log_file)
+{
+   // One log is written for the whole run: the first name given wins
+   if (a->log != NULL) {
+      if (strcmp(a->log_name, log_file))
+         warnf("SDF log file %s ignored: the annotation log is written to %s",
+               log_file, a->log_name);
+      return;
+   }
+
+   a->log = fopen(log_file, "w");
+   if (a->log == NULL)
+      warnf("cannot open SDF log file %s: %s", log_file, strerror(errno));
+   else
+      a->log_name = xstrdup(log_file);
+}
+
 void sdf_annot_set_options(sdf_annot_t *a, bool strict, bool no_calls,
                            const char *log_file)
 {
    a->strict   = strict;
    a->no_calls = no_calls;
 
-   if (log_file != NULL && a->log == NULL) {
-      a->log = fopen(log_file, "w");
-      if (a->log == NULL)
-         warnf("cannot open SDF log file %s: %s", log_file, strerror(errno));
-   }
+   if (log_file != NULL)
+      open_log(a, log_file);
 }
 
 //
@@ -785,7 +801,7 @@ static void index_file(sdf_annot_t *a, unsigned fi)
 }
 
 static bool annot_load(sdf_annot_t *a, const char *file, ident_t scope,
-                       int mtm, const char *scale, bool hard)
+                       int mtm, const char *scale, int from, bool hard)
 {
    if (access(file, R_OK) != 0) {
       if (hard)
@@ -802,8 +818,13 @@ static bool annot_load(sdf_annot_t *a, const char *file, ident_t scope,
       mtm = sel == 0 ? 1 : sel == 1 ? 0 : 2;
    }
 
+   // The scale_type of $sdf_annotate names the member of each triple the
+   // scale factors apply to, by default the member that is selected
+   if (from < 0)
+      from = mtm;
+
    const sdf_flags_t spec =
-      mtm == 0 ? S_F_MIN_VALUES : mtm == 2 ? S_F_MAX_VALUES : S_F_TYP_VALUES;
+      from == 0 ? S_F_MIN_VALUES : from == 2 ? S_F_MAX_VALUES : S_F_TYP_VALUES;
 
    const int base_errors = error_count();
 
@@ -858,7 +879,7 @@ bool sdf_annot_add_file(sdf_annot_t *a, const char *file, ident_t scope,
                         int mtm, const char *scale)
 {
    assert(scope != NULL);
-   return annot_load(a, file, scope, mtm, scale, true);
+   return annot_load(a, file, scope, mtm, scale, -1, true);
 }
 
 //
@@ -1298,6 +1319,18 @@ static bool event_matches(vlog_node_t ev, const sdf_file_t *f, uint32_t pidx)
                                                f->conds[p->cond]);
 }
 
+static bool tcond_matches(vlog_node_t ev, const sdf_file_t *f, uint32_t cond)
+{
+   // SCOND and CCOND of an SDF check give the condition of the event of the
+   // first and of the second port: a check without that condition is not
+   // annotated, one without SCOND or CCOND is annotated whatever the
+   // conditions of the check are (IEEE 1800-2017 32.4.2)
+   if (cond == 0)
+      return true;
+
+   return vlog_params(ev) > 1 && cond_equal(vlog_param(ev, 1), f->conds[cond]);
+}
+
 // One timing check an SDF record annotates (1800-2017 Table 32-2): the
 // check, which of the SDF values go to which of its limits, and whether
 // the limit may be negative
@@ -1319,18 +1352,6 @@ static void emit_tcheck_vals(resolve_t *rc, const sdf_srec_t *sr,
 
    int64_t vals[SDF_NVALS] = { 0 };
    bool negative = false;
-static bool tcond_matches(vlog_node_t ev, const sdf_file_t *f, uint32_t cond)
-{
-   // SCOND and CCOND of an SDF check give the condition of the event of the
-   // first and of the second port: a check without that condition is not
-   // annotated, one without SCOND or CCOND is annotated whatever the
-   // conditions of the check are (IEEE 1800-2017 32.4.2)
-   if (cond == 0)
-      return true;
-
-   return vlog_params(ev) > 1 && cond_equal(vlog_param(ev, 1), f->conds[cond]);
-}
-
    for (unsigned i = 0; i < m->nsrc; i++) {
       if (!(sr->present & (1 << (m->src + i))))
          continue;
@@ -1424,6 +1445,7 @@ static void resolve_tcheck(resolve_t *rc, const sdf_srec_t *sr)
 #undef SET_MAP
 
    unsigned nmatch = 0;
+   bool ports_ok = false;
 
    for (unsigned n = 0; n < rc->mi->ntchecks; n++) {
       vlog_node_t tc = rc->mi->tchecks[n];
@@ -1445,11 +1467,15 @@ static void resolve_tcheck(resolve_t *rc, const sdf_srec_t *sr)
       }
       else {
          // SDF names the data event first and then the reference event.
-   bool ports_ok = false;
          // $setup does the same, the others are reference then data.
          const int data = kind == V_TCHECK_SETUP ? 0 : 1;
          if (!event_matches(vlog_param(tc, data), f, sr->a)
              || !event_matches(vlog_param(tc, 1 - data), f, sr->b))
+            continue;
+
+         ports_ok = true;
+         if (!tcond_matches(vlog_param(tc, data), f, sr->scond)
+             || !tcond_matches(vlog_param(tc, 1 - data), f, sr->ccond))
             continue;
       }
 
@@ -1476,11 +1502,6 @@ static int input_port(resolve_t *rc, const sdf_port_t *p, bool load,
       annot_diag(rc->annot, D_NOPORT, "%s %s: no input port %s in instance %s",
                  what, istr(p->name), istr(last_component(p->name)),
                  istr(rc->hier));
-
-         ports_ok = true;
-         if (!tcond_matches(vlog_param(tc, data), f, sr->scond)
-             || !tcond_matches(vlog_param(tc, 1 - data), f, sr->ccond))
-            continue;
       return -1;
    }
 
@@ -1751,7 +1772,7 @@ bool sdf_annot_add_cli_file(sdf_annot_t *a, const char *file, const char *scope,
                               '.');
    }
 
-   if (!annot_load(a, file, where, -1, NULL, true))
+   if (!annot_load(a, file, where, -1, NULL, -1, true))
       return false;
 
    annot_file_t *f = &(a->files[a->nfiles - 1]);
@@ -1843,8 +1864,13 @@ static void collect_cb(vlog_node_t v, void *ctx)
    if (c->count_only)
       return;
 
-   char file[1024], scope[512], mtm[32], scale[128];
-   if (!string_arg(v, 0, file, sizeof(file))) {
+   // $sdf_annotate (sdf_file [, [module_instance] [, ["config_file"]
+   //    [, ["log_file"] [, ["mtm_spec"] [, ["scale_factors"]
+   //    [, ["scale_type"]]]]]]]) (1800-2017 32.9).  An empty argument or an
+   // empty string is the default.
+   char file[1024], scope[512], config[1024], log[1024], mtm[32];
+   char scale[128], stype[32];
+   if (!string_arg(v, 0, file, sizeof(file)) || file[0] == '\0') {
       annot_diag(c->annot, D_UNSUP, "the file name of $sdf_annotate in "
                  "instance %s is not a constant string: the call is "
                  "ignored, use --sdf", istr(c->hier));
@@ -1854,25 +1880,78 @@ static void collect_cb(vlog_node_t v, void *ctx)
    ident_t where = c->hier;
    if (string_arg(v, 1, scope, sizeof(scope)) && scope[0] != '\0')
       where = ident_prefix(c->hier, ident_new(scope), '.');
-   else if (vlog_params(v) > 1) {
+   else if (vlog_params(v) > 1 && vlog_kind(vlog_param(v, 1)) != V_EMPTY) {
       ident_t name = scope_name(vlog_param(v, 1));
       if (name != NULL)
          where = ident_prefix(c->hier, name, '.');
    }
 
+   struct {
+      unsigned    pos;
+      char       *buf;
+      size_t      sz;
+      const char *what;
+      bool        given;
+   } opt[] = {
+      { 2, config, sizeof(config), "config_file" },
+      { 3, log, sizeof(log), "log_file" },
+      { 4, mtm, sizeof(mtm), "mtm_spec" },
+      { 5, scale, sizeof(scale), "scale_factors" },
+      { 6, stype, sizeof(stype), "scale_type" },
+   };
+
+   for (int i = 0; i < ARRAY_LEN(opt); i++) {
+      opt[i].buf[0] = '\0';
+      if (opt[i].pos >= vlog_params(v)
+          || vlog_kind(vlog_param(v, opt[i].pos)) == V_EMPTY)
+         continue;
+      else if (!string_arg(v, opt[i].pos, opt[i].buf, opt[i].sz))
+         annot_diag(c->annot, D_UNSUP, "the %s argument of $sdf_annotate in "
+                    "instance %s is not a constant string and is ignored",
+                    opt[i].what, istr(c->hier));
+      else
+         opt[i].given = opt[i].buf[0] != '\0';
+   }
+
+   if (opt[0].given)
+      annot_diag(c->annot, D_UNSUP, "the SDF configuration file %s of "
+                 "$sdf_annotate in instance %s is ignored: configuration "
+                 "files are not supported", config, istr(c->hier));
+
+   if (opt[1].given)
+      open_log(c->annot, log);
+
    int sel = -1;
-   if (string_arg(v, 2, mtm, sizeof(mtm))) {
+   if (opt[2].given) {
       if (!strcasecmp(mtm, "MINIMUM"))
          sel = 0;
       else if (!strcasecmp(mtm, "TYPICAL"))
          sel = 1;
       else if (!strcasecmp(mtm, "MAXIMUM"))
          sel = 2;
+      else if (strcasecmp(mtm, "TOOL_CONTROL"))
+         annot_diag(c->annot, D_UNSUP, "mtm_spec '%s' of $sdf_annotate in "
+                    "instance %s is not MINIMUM, TYPICAL, MAXIMUM or "
+                    "TOOL_CONTROL and is ignored", mtm, istr(c->hier));
    }
 
-   const char *sc = string_arg(v, 3, scale, sizeof(scale)) ? scale : NULL;
+   int from = -1;
+   if (opt[4].given) {
+      if (!strcasecmp(stype, "FROM_MINIMUM"))
+         from = 0;
+      else if (!strcasecmp(stype, "FROM_TYPICAL"))
+         from = 1;
+      else if (!strcasecmp(stype, "FROM_MAXIMUM"))
+         from = 2;
+      else if (strcasecmp(stype, "FROM_MTM"))
+         annot_diag(c->annot, D_UNSUP, "scale_type '%s' of $sdf_annotate in "
+                    "instance %s is not FROM_MINIMUM, FROM_TYPICAL, "
+                    "FROM_MAXIMUM or FROM_MTM and is ignored", stype,
+                    istr(c->hier));
+   }
 
-   annot_load(c->annot, file, where, sel, sc, false);
+   annot_load(c->annot, file, where, sel, opt[3].given ? scale : NULL, from,
+              false);
 }
 
 static void collect_calls(sdf_annot_t *a, ident_t hier, vlog_node_t body)

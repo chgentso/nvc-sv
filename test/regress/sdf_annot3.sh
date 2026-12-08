@@ -26,9 +26,9 @@ module annot3;
   sub s (.y(y3), .a(a));
   initial begin
     // The scope is an instance, the corner and the scale factors follow
-    $sdf_annotate("annot3.sdf", u1, "MAXIMUM", "1.0:1.0:2.0");
+    $sdf_annotate("annot3.sdf", u1, , , "MAXIMUM", "1.0:1.0:2.0");
     // The default scope is the instance of the call
-    $sdf_annotate("annot3b.sdf", , "MINIMUM");
+    $sdf_annotate("annot3b.sdf", , , , "MINIMUM");
     // Not a constant
     $sdf_annotate(name);
     // A file that does not exist
