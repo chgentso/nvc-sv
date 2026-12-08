@@ -3921,6 +3921,7 @@ sdf_annot1      shell
 sdf_annot2      shell
 sdf_annot3      shell
 sdf_wrap1       shell
+sdf_wrap2       shell
 sdf_apply1      shell
 sdf_trunc1      shell
 svhref_lib1     shell

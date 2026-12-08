@@ -3035,101 +3035,170 @@ static bool elab_extract_decl_bit(vlog_node_t expr, vlog_node_t *out_decl,
    }
 }
 
-static bool elab_drv_matches_load_decl(vlog_node_t drv_expr, int32_t drv_bit,
-                                       vlog_node_t drv_port_decl,
+static bool elab_decl_range(vlog_node_t decl, int64_t *left, int64_t *right)
+{
+   vlog_node_t d = elab_unwrap_port_decl(decl);
+   vlog_node_t dt = vlog_has_type(d) ? vlog_type(d) : NULL;
+   return dt != NULL && vlog_kind(dt) == V_DATA_TYPE && vlog_ranges(dt) == 1
+      && vlog_bounds(vlog_range(dt, 0), left, right);
+}
+
+static int32_t elab_decl_index(vlog_node_t decl, int32_t pos)
+{
+   // The declared index of the bit POS places from the right end of DECL
+   int64_t left = 0, right = 0;
+   elab_decl_range(decl, &left, &right);
+   return (int32_t)(left >= right ? right + pos : right - pos);
+}
+
+static int32_t elab_decl_pos(vlog_node_t decl, int64_t index)
+{
+   int64_t left = 0, right = 0;
+   elab_decl_range(decl, &left, &right);
+   return (int32_t)llabs(index - right);
+}
+
+static bool elab_part_select_const(vlog_node_t sel, int64_t *left,
+                                   int64_t *right)
+{
+   if (vlog_subkind(sel) != V_RANGE_CONST)
+      return false;
+
+   vlog_node_t l = vlog_left(sel), r = vlog_right(sel);
+   if (vlog_kind(l) != V_NUMBER || vlog_kind(r) != V_NUMBER)
+      return false;
+
+   *left = number_integer(vlog_number(l));
+   *right = number_integer(vlog_number(r));
+   return true;
+}
+
+static bool elab_load_expr(vlog_node_t expr, int32_t pos, vlog_node_t *decl,
+                           int32_t *index, int32_t *decl_pos)
+{
+   // The net and the bit of it (INDEX is the declared index, DECL_POS
+   // counts from the right) of the bit POS places from the right end of
+   // the connection EXPR, -1 for all the bits.  The bit is -1 if not known.
+
+   while (vlog_kind(expr) == V_CONCAT) {
+      if (pos < 0)
+         return false;
+
+      int32_t off = 0;
+      vlog_node_t found = NULL;
+      for (int i = vlog_params(expr) - 1; i >= 0 && found == NULL; i--) {
+         vlog_node_t elem = vlog_param(expr, i);
+         const int32_t w = elab_expr_bit_width(elem);
+         if (pos < off + w)
+            found = elem;
+         else
+            off += w;
+      }
+
+      if (found == NULL)
+         return false;
+
+      expr = found;
+      pos -= off;
+   }
+
+   int32_t bit = -1;
+   if (!elab_extract_decl_bit(expr, decl, &bit))
+      return false;
+
+   *decl_pos = -1;
+   *index = -1;
+
+   switch (vlog_kind(expr)) {
+   case V_REF:
+      *decl_pos = pos;
+      break;
+   case V_BIT_SELECT:
+      *index = bit;
+      if (bit >= 0)
+         *decl_pos = elab_decl_pos(*decl, bit);
+      return true;
+   case V_PART_SELECT:
+      {
+         int64_t left, right;
+         if (pos >= 0 && elab_part_select_const(expr, &left, &right)) {
+            if (pos > llabs(left - right))
+               return false;
+            *index = (int32_t)(left >= right ? right + pos : right - pos);
+            *decl_pos = elab_decl_pos(*decl, *index);
+         }
+         return true;
+      }
+   default:
+      return false;
+   }
+
+   if (pos >= 0)
+      *index = elab_decl_index(*decl, pos);
+
+   return true;
+}
+
+static bool elab_drv_matches_load_decl(vlog_node_t drv_expr, int32_t drv_pos,
                                        vlog_node_t load_decl, int32_t load_bit)
 {
+   // DRV_POS counts from the right end of the connection DRV_EXPR of the
+   // driving port, -1 for all its bits
    if (drv_expr == NULL)
       return false;
 
-   if (vlog_kind(drv_expr) == V_CONCAT) {
-      int64_t lsb = 0;
-      bool descending = true;
-      if (drv_port_decl != NULL) {
-         vlog_node_t d = elab_unwrap_port_decl(drv_port_decl);
-         vlog_node_t dt = vlog_has_type(d) ? vlog_type(d) : NULL;
-         if (dt != NULL && vlog_kind(dt) == V_DATA_TYPE && vlog_ranges(dt) == 1) {
-            int64_t left, right;
-            if (vlog_bounds(vlog_range(dt, 0), &left, &right)) {
-               descending = (left >= right);
-               lsb = right;
-            }
-         }
-      }
-
+   if (vlog_kind(drv_expr) == V_CONCAT && drv_pos < 0) {
       const int np = vlog_params(drv_expr);
-      int64_t pos = lsb;
-      for (int i = np - 1; i >= 0; i--) {
-         vlog_node_t elem = vlog_param(drv_expr, i);
-         const unsigned ew = elab_expr_bit_width(elem);
-         int64_t lo, hi;
-         if (descending) {
-            lo = pos;
-            hi = pos + (int64_t)ew - 1;
-            pos += (int64_t)ew;
-         }
-         else {
-            hi = pos;
-            lo = pos - (int64_t)ew + 1;
-            pos -= (int64_t)ew;
-         }
-
-         if (drv_bit < 0 || (drv_bit >= lo && drv_bit <= hi)) {
-            int32_t sub_bit = -1;
-            if (drv_bit >= 0 && ew > 1)
-               sub_bit = (int32_t)(drv_bit - lo);
-            if (elab_drv_matches_load_decl(elem, sub_bit, NULL,
-                                           load_decl, load_bit))
-               return true;
-         }
+      for (int i = 0; i < np; i++) {
+         if (elab_drv_matches_load_decl(vlog_param(drv_expr, i), -1,
+                                        load_decl, load_bit))
+            return true;
       }
       return false;
    }
 
    vlog_node_t d_decl = NULL;
-   int32_t d_bit = -1;
-   if (!elab_extract_decl_bit(drv_expr, &d_decl, &d_bit))
+   int32_t d_bit = -1, d_pos;
+   if (!elab_load_expr(drv_expr, drv_pos, &d_decl, &d_bit, &d_pos))
       return false;
 
    if (d_decl != load_decl)
       return false;
 
-   const int32_t eff_drv_bit = (d_bit >= 0) ? d_bit : drv_bit;
-   if (eff_drv_bit >= 0 && load_bit >= 0)
-      return eff_drv_bit == load_bit;
+   if (d_bit >= 0 && load_bit >= 0)
+      return d_bit == load_bit;
    return true;
 }
 
 static bool elab_drv_matches_load(vlog_node_t drv_expr, int32_t drv_bit,
                                   vlog_node_t drv_port_decl,
-                                  vlog_node_t load_actual, int32_t load_dst_bit)
+                                  vlog_node_t load_actual, int32_t load_pos)
 {
    if (load_actual == NULL)
       return false;
 
-   if (vlog_kind(load_actual) == V_CONCAT) {
+   if (vlog_kind(load_actual) == V_CONCAT && load_pos < 0) {
       const int np = vlog_params(load_actual);
       for (int i = 0; i < np; i++) {
          if (elab_drv_matches_load(drv_expr, drv_bit, drv_port_decl,
-                                   vlog_param(load_actual, i), load_dst_bit))
+                                   vlog_param(load_actual, i), load_pos))
             return true;
       }
       return false;
    }
 
    vlog_node_t load_decl = NULL;
-   int32_t load_bit = -1;
-   if (!elab_extract_decl_bit(load_actual, &load_decl, &load_bit))
+   int32_t load_bit = -1, load_dpos;
+   if (!elab_load_expr(load_actual, load_pos, &load_decl, &load_bit,
+                       &load_dpos))
       return false;
 
-   if (load_bit < 0 && load_dst_bit >= 0)
-      load_bit = load_dst_bit;
-
-   return elab_drv_matches_load_decl(drv_expr, drv_bit, drv_port_decl,
-                                     load_decl, load_bit);
+   const int32_t drv_pos = (drv_bit >= 0 && drv_port_decl != NULL)
+      ? elab_decl_pos(drv_port_decl, drv_bit) : drv_bit;
+   return elab_drv_matches_load_decl(drv_expr, drv_pos, load_decl, load_bit);
 }
 
-static bool elab_interconnect_here(const sdf_rec_t *rec, int32_t dst_bit,
+static bool elab_interconnect_here(const sdf_rec_t *rec, int32_t load_pos,
                                    vlog_node_t load_actual,
                                    const elab_ctx_t *p)
 {
@@ -3165,8 +3234,9 @@ static bool elab_interconnect_here(const sdf_rec_t *rec, int32_t dst_bit,
 
       vlog_node_t p_decl = elab_unwrap_port_decl(p_port);
       vlog_node_t load_decl = NULL;
-      int32_t load_bit = -1;
-      if (!elab_extract_decl_bit(load_actual, &load_decl, &load_bit))
+      int32_t load_bit = -1, load_dpos;
+      if (!elab_load_expr(load_actual, load_pos, &load_decl, &load_bit,
+                          &load_dpos))
          return false;
       if (load_decl != p_decl)
          return false;
@@ -3247,7 +3317,7 @@ static bool elab_interconnect_here(const sdf_rec_t *rec, int32_t dst_bit,
          return false;
 
       return elab_drv_matches_load(vlog_value(drv_conn), rec->src_port_bit,
-                                   drv_port_decl, load_actual, dst_bit);
+                                   drv_port_decl, load_actual, load_pos);
    }
    else {
       // Case 3: descendant of a sibling instance in p_body
@@ -3261,7 +3331,7 @@ static bool elab_interconnect_here(const sdf_rec_t *rec, int32_t dst_bit,
          vlog_node_t c = vlog_param(e->inst, k);
          if (vlog_kind(c) == V_PORT_CONN && vlog_has_value(c)
              && elab_drv_matches_load(vlog_value(c), -1, NULL,
-                                      load_actual, dst_bit))
+                                      load_actual, load_pos))
             return true;
       }
       return false;
@@ -3282,28 +3352,58 @@ static vlog_node_t elab_ctx_vlog_body(const elab_ctx_t *c)
 }
 
 static bool elab_interconnect_lift(const elab_ctx_t *p, vlog_node_t *actual,
-                                   int32_t *dst_bit)
+                                   int32_t *pos)
 {
-   // The load is a port of the module P: replace it with the actual that
-   // the instance of P connects to the port, one level up
+   // The load is inside the module P: replace it with what the instance of
+   // P connects to the port that the load is wired to, one level up.  A
+   // wire that is assigned from the port is the same net as the port.
    const elab_ctx_t *gp = p->parent;
    vlog_node_t p_body = elab_ctx_vlog_body(p), gp_body = elab_ctx_vlog_body(gp);
    if (p_body == NULL || gp_body == NULL)
       return false;
 
-   vlog_node_t decl = NULL;
-   int32_t bit = -1;
-   if (!elab_extract_decl_bit(*actual, &decl, &bit))
-      return false;
-
    const int nports = vlog_ports(p_body);
    int pidx = -1;
-   for (int i = 0; i < nports; i++) {
-      vlog_node_t pr = vlog_port(p_body, i);
-      if (vlog_has_ref(pr) && elab_unwrap_port_decl(vlog_ref(pr)) == decl) {
-         pidx = i;
+   vlog_node_t decl = NULL;
+
+   for (int depth = 0; depth < 8 && pidx < 0; depth++) {
+      // The bit of the declaration that the expression is connected to
+      int32_t index, dpos;
+      if (!elab_load_expr(*actual, *pos, &decl, &index, &dpos))
+         return false;
+
+      for (int i = 0; i < nports; i++) {
+         vlog_node_t pr = vlog_port(p_body, i);
+         if (vlog_has_ref(pr) && elab_unwrap_port_decl(vlog_ref(pr)) == decl) {
+            pidx = i;
+            break;
+         }
+      }
+
+      if (pidx >= 0) {
+         *pos = dpos;
          break;
       }
+
+      // Not a port: find the continuous assignment to the whole net
+      vlog_node_t src = NULL;
+      const int nstmts = vlog_stmts(p_body);
+      for (int i = 0; i < nstmts && src == NULL; i++) {
+         vlog_node_t st = vlog_stmt(p_body, i);
+         if (vlog_kind(st) != V_ASSIGN)
+            continue;
+
+         vlog_node_t t = vlog_target(st);
+         if (vlog_kind(t) == V_REF && vlog_has_ref(t)
+             && elab_unwrap_port_decl(vlog_ref(t)) == decl)
+            src = vlog_value(st);
+      }
+
+      if (src == NULL)
+         return false;
+
+      *actual = src;
+      *pos = dpos;
    }
 
    if (pidx < 0)
@@ -3325,8 +3425,6 @@ static bool elab_interconnect_lift(const elab_ctx_t *p, vlog_node_t *actual,
       const bool match = vlog_has_ident(c)
          ? vlog_ident(c) == vlog_ident(decl) : k == pidx;
       if (match) {
-         if (bit >= 0)
-            *dst_bit = bit;
          *actual = vlog_value(c);
          return true;
       }
@@ -3337,6 +3435,7 @@ static bool elab_interconnect_lift(const elab_ctx_t *p, vlog_node_t *actual,
 
 static bool elab_interconnect_matches(const sdf_rec_t *rec,
                                       vlog_node_t load_actual,
+                                      vlog_node_t load_port,
                                       const elab_ctx_t *ctx)
 {
    // The driver is named by the full path of its instance but the load is
@@ -3345,15 +3444,19 @@ static bool elab_interconnect_matches(const sdf_rec_t *rec,
    // or is one of its own ports
    assert(rec->src_inst != NULL);
 
-   int32_t dst_bit = rec->dst_bit;
+   // Position of the bit in the connection, counting from the right
+   int32_t pos = rec->dst_bit;
+   if (pos >= 0)
+      pos = elab_decl_pos(load_port, pos);
+
    const char *src = istr(rec->src_inst);
 
    for (const elab_ctx_t *p = ctx->parent; p != NULL; p = p->parent) {
       const char *pstr = istr(p->dotted);
       const size_t plen = strlen(pstr);
       if (strncmp(src, pstr, plen) == 0 && (src[plen] == '.' || src[plen] == '\0'))
-         return elab_interconnect_here(rec, dst_bit, load_actual, p);
-      else if (!elab_interconnect_lift(p, &load_actual, &dst_bit))
+         return elab_interconnect_here(rec, pos, load_actual, p);
+      else if (!elab_interconnect_lift(p, &load_actual, &pos))
          return false;
    }
 
@@ -3428,7 +3531,7 @@ static void elab_port_paths(vlog_node_t map, vlog_node_t port, int port_idx,
             continue;
 
          if (rec->src_inst != NULL
-             && !elab_interconnect_matches(rec, vlog_value(map), ctx))
+             && !elab_interconnect_matches(rec, vlog_value(map), port, ctx))
             continue;
 
          sdf_annot_applied(ctx->sdf, sdf_inst, r);
