@@ -5106,7 +5106,6 @@ static hash_t *elab_path_reach = NULL;
 static hash_t *elab_path_levels = NULL;
 static hset_t *elab_sdf_path_mods = NULL;
 static hset_t *elab_sdf_net_mods = NULL;
-static hset_t *elab_sdf_tcheck_mods = NULL;
 
 static void elab_path_level(vlog_node_t mod, int bits)
 {
@@ -5137,8 +5136,6 @@ static void elab_path_apply(vlog_node_t body)
          flags |= VLOG_F_PATH_ALL;
       if (mask & 4)
          flags |= VLOG_F_SDF_PATH;
-      if ((mask & 8) && !opt_get_int(OPT_NO_TIMING_CHECKS))
-         flags |= VLOG_F_SDF_TCHECK;
       vlog_set_flags(body, flags);
    }
 }
@@ -5291,11 +5288,7 @@ static void elab_sdf_path_scan(vlog_node_t mod, ident_t dotted,
    const bool own_paths = elab_module_own_paths(mod);
    const bool known_net = elab_sdf_net_mods != NULL
       && hset_contains(elab_sdf_net_mods, mod);
-   const bool known_tcheck = elab_sdf_tcheck_mods != NULL
-      && hset_contains(elab_sdf_tcheck_mods, mod);
-   const bool check_tcheck = !opt_get_int(OPT_NO_TIMING_CHECKS)
-      && !known_tcheck && elab_module_has_any_tcheck(mod);
-   if (depth == 0 || (!own_paths && !known_net) || check_tcheck) {
+   if (depth == 0 || (!own_paths && !known_net)) {
       const sdf_inst_t *sdf = elab_sdf_query(ctx->sdf, dotted, mod, mod);
       if (sdf != NULL) {
          if (elab_module_has_any_path(mod) && elab_sdf_has_nonzero_path(sdf)) {
@@ -5307,12 +5300,6 @@ static void elab_sdf_path_scan(vlog_node_t mod, ident_t dotted,
             if (elab_sdf_net_mods == NULL)
                elab_sdf_net_mods = hset_new(32);
             hset_insert(elab_sdf_net_mods, mod);
-         }
-         if (check_tcheck && elab_sdf_has_tcheck(sdf)) {
-            if (elab_sdf_tcheck_mods == NULL)
-               elab_sdf_tcheck_mods = hset_new(32);
-            hset_insert(elab_sdf_tcheck_mods, mod);
-            elab_path_level(mod, 8);
          }
       }
    }
@@ -5648,10 +5635,8 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
             && elab_module_has_any_tcheck(mod)) {
       const sdf_inst_t *sdf = elab_sdf_query(ctx->sdf, new_ctx.dotted,
                                              mod, ei->body);
-      if (elab_sdf_has_tcheck(sdf)) {
-         own_body = true;
-         ei = NULL;
-      }
+      if (elab_sdf_has_tcheck(sdf))
+         ei = NULL;   // Replace cached body with an SDF-tcheck-enabled body
    }
 
    if (!elab_can_clone_instance(ei, &new_ctx)) {
@@ -12965,10 +12950,6 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
    if (elab_sdf_net_mods != NULL) {
       hset_free(elab_sdf_net_mods);
       elab_sdf_net_mods = NULL;
-   }
-   if (elab_sdf_tcheck_mods != NULL) {
-      hset_free(elab_sdf_tcheck_mods);
-      elab_sdf_tcheck_mods = NULL;
    }
    if (elab_parent_inst_maps != NULL) {
       for (unsigned i = 0; i < elab_parent_inst_map_list.count; i++)
