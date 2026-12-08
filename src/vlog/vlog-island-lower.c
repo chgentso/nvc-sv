@@ -491,6 +491,11 @@ static bool m2_proc_eligible(const vlog_island_t *isl,
          mc.ok = m2_decl_in_island(inst_mu, sig_map,
                                    isl->sigs[ip->writes[i]].decl);
    }
+   else if (vlog_kind(ip->stmt) == V_NET_DECL) {
+      mc.ok = m2_decl_in_island(inst_mu, sig_map, ip->stmt);
+      if (mc.ok)
+         m2_check_subtree(vlog_value(ip->stmt), &mc);
+   }
    else
       m2_check_subtree(ip->stmt, &mc);
    const bool ok = mc.ok;
@@ -736,6 +741,7 @@ static void m2_compute_boundaries(vlog_island_m2_t *m2)
    bool *write_comb LOCAL = xcalloc_array(MAX(1u, nsigs), sizeof(bool));
    bool *read_other LOCAL = xcalloc_array(MAX(1u, nsigs), sizeof(bool));
    bool *write_other LOCAL = xcalloc_array(MAX(1u, nsigs), sizeof(bool));
+   bool *net_init_fused LOCAL = xcalloc_array(MAX(1u, nsigs), sizeof(bool));
 
    for (uint32_t p = 0; p < isl->nprocs; p++) {
       const island_proc_t *ip = &(isl->procs[p]);
@@ -751,6 +757,8 @@ static void m2_compute_boundaries(vlog_island_m2_t *m2)
             write_fused[ip->writes[j]] = true;
             if (is_comb)
                write_comb[ip->writes[j]] = true;
+            if (ip->kind == IPROC_ASSIGN && vlog_kind(ip->stmt) == V_NET_DECL)
+               net_init_fused[ip->writes[j]] = true;
          }
          if (ip->kind == IPROC_FF && ip->domain_id >= 0
              && (uint32_t)ip->domain_id < isl->ndomains) {
@@ -827,7 +835,8 @@ static void m2_compute_boundaries(vlog_island_m2_t *m2)
          || s->kind == ISIG_CLOCK || s->kind == ISIG_RESET
          || (s->is_external && s->port == NULL
              && s->kind != ISIG_BOUNDARY_OUT)
-         || (vlog_kind(s->decl) == V_NET_DECL && vlog_has_value(s->decl));
+         || (vlog_kind(s->decl) == V_NET_DECL && vlog_has_value(s->decl)
+             && !net_init_fused[i]);
       const bool ext_r = read_other[i] || out_port
          || s->kind == ISIG_BOUNDARY_OUT || s->kind == ISIG_BOUNDARY_INOUT
          || (s->is_external && s->port == NULL
@@ -1967,6 +1976,124 @@ static void m2_spec_feedback(vlog_island_m2_t *m2, hash_t *sig_map)
    }
 }
 
+static bool vlog_stmt_has_inst_list(vlog_node_t s)
+{
+   switch (vlog_kind(s)) {
+   case V_INST_LIST:
+      return true;
+   case V_GEN_BLOCK:
+   case V_FOR_GENERATE:
+      for (int i = 0; i < vlog_stmts(s); i++) {
+         if (vlog_stmt_has_inst_list(vlog_stmt(s, i)))
+            return true;
+      }
+      return false;
+   case V_IF_GENERATE:
+      for (int c = 0; c < vlog_conds(s); c++) {
+         vlog_node_t cond = vlog_cond(s, c);
+         for (int i = 0; i < vlog_stmts(cond); i++) {
+            if (vlog_stmt_has_inst_list(vlog_stmt(cond, i)))
+               return true;
+         }
+      }
+      return false;
+   default:
+      return false;
+   }
+}
+
+// Under explicit --sv-engine=islands, a small leaf-cell body whose clock
+// comes from outside (matching svsim-auto's leaf-cell limits: no child
+// module instances, <= 24 statements, <= 256 declared bits, <= 4 flops)
+// must not be turned into an island of its own: every clock edge would
+// cross the island/kernel boundary per cell instance.
+// Under auto/fast such cells run in svsim; under explicit islands they stay
+// in the kernel so --sv-engine=islands is never slower than --rtl-islands=off.
+static bool vlog_body_is_leaf_cell_ext_clk(vlog_node_t body,
+                                           const vlog_island_plan_t *plan)
+{
+   if (opt_get_int(OPT_SV_ENGINE) != SV_ENGINE_ISLANDS)
+      return false;
+   if (vlog_flags(body) & (VLOG_F_GEN_BODY | VLOG_F_INTERFACE))
+      return false;
+   if (vlog_ports(body) == 0)
+      return false;
+   if (plan->nccones > 0 || plan->nccone_helpers > 0)
+      return false;
+
+   uint32_t body_stmts = 0;
+   const int nstmts = vlog_stmts(body);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(body, i);
+      if (vlog_stmt_has_inst_list(s))
+         return false;
+      const vlog_kind_t k = vlog_kind(s);
+      if (k != V_SPECIFY && k != V_DEFPARAM)
+         body_stmts++;
+   }
+   if (body_stmts > 24)
+      return false;
+
+   uint32_t total_ff = 0;
+   uint64_t total_bits = 0;
+   for (uint32_t ii = 0; ii < plan->nislands; ii++) {
+      const vlog_island_t *isl = plan->islands[ii];
+      if (isl->n_report > 0 || isl->nccones > 0)
+         return false;
+      total_ff += isl->n_ff;
+      if (total_ff > 4)
+         return false;
+
+      for (uint32_t i = 0; i < isl->nsigs; i++) {
+         const island_sig_t *s = &(isl->sigs[i]);
+         if (s->nelems > 1)
+            return false;
+         if (s->port != NULL && s->width > 1)
+            return false;
+         total_bits += s->width;
+         if (total_bits > 256)
+            return false;
+      }
+
+      if (isl->ndomains > 0) {
+         bool *ext_clk LOCAL = xcalloc_array(MAX(1u, isl->nsigs), sizeof(bool));
+         for (uint32_t i = 0; i < isl->nsigs; i++) {
+            const island_sig_t *s = &(isl->sigs[i]);
+            if (s->port != NULL && vlog_subkind(s->port) == V_PORT_INPUT)
+               ext_clk[i] = true;
+         }
+         bool changed = true;
+         while (changed) {
+            changed = false;
+            for (uint32_t p = 0; p < isl->nprocs; p++) {
+               const island_proc_t *ip = &(isl->procs[p]);
+               if ((ip->kind != IPROC_ASSIGN && ip->kind != IPROC_COMB)
+                   || ip->nreads == 0)
+                  continue;
+               bool all_ext = true;
+               for (uint32_t r = 0; r < ip->nreads && all_ext; r++)
+                  all_ext = ext_clk[ip->reads[r]];
+               if (!all_ext)
+                  continue;
+               for (uint32_t w = 0; w < ip->nwrites; w++) {
+                  if (!ext_clk[ip->writes[w]]) {
+                     ext_clk[ip->writes[w]] = true;
+                     changed = true;
+                  }
+               }
+            }
+         }
+         for (uint32_t d = 0; d < isl->ndomains; d++) {
+            const int32_t cs = isl->domains[d].clk_sig;
+            if (cs < 0 || (uint32_t)cs >= isl->nsigs || !ext_clk[cs])
+               return false;
+         }
+      }
+   }
+
+   return total_ff > 0;
+}
+
 static vlog_island_lower_ctx_t *
 vlog_island_lower_prepare_internal(vlog_node_t body, bool is_mixed,
                                    mir_unit_t *inst_mu, bool cover_counts,
@@ -1987,6 +2114,11 @@ vlog_island_lower_prepare_internal(vlog_node_t body, bool is_mixed,
          has_orphan_helper = plan->ccone_helpers[i].dead_orphan;
    }
    if (plan == NULL || (plan->nislands == 0 && !has_orphan_helper)) {
+      vlog_island_plan_free(plan);
+      return NULL;
+   }
+
+   if (custom_plan == NULL && vlog_body_is_leaf_cell_ext_clk(body, plan)) {
       vlog_island_plan_free(plan);
       return NULL;
    }
