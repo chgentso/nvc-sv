@@ -475,7 +475,8 @@ static void vlog_lower_seq_udp(mir_unit_t *mu, vlog_node_t udp)
       // are the current ones
       mir_block_t init_bb = mir_add_block(mu);
       mir_block_t cont_bb = mir_add_block(mu);
-      mir_build_cond(mu, mir_build_load(mu, first_var), init_bb, cont_bb);
+      mir_value_t first = mir_build_load(mu, first_var);
+      mir_build_cond(mu, first, init_bb, cont_bb);
 
       mir_set_cursor(mu, init_bb, MIR_APPEND);
       for (int i = 1; i < nports; i++)
@@ -502,13 +503,19 @@ static void vlog_lower_seq_udp(mir_unit_t *mu, vlog_node_t udp)
 
       mir_block_t test_bb = cont_bb;
 
-      if (vlog_udp_initial(table) != NULL) {
-         // The output keeps the value of the initial statement until an
-         // input changes: no input has changed when the process first runs
-         // at time zero
+      // An input going from z to x is no change once z is treated as x
+      // (29.6): the table is not evaluated again, which also makes the
+      // result independent of a glitch value the input may take in the
+      // same time step.  The first run at time zero evaluates the level
+      // entries.  With an initial statement the output keeps that value
+      // until an input changes, so the first run is idle too
+      if (!mir_is_null(changed)) {
          mir_block_t idle_bb = mir_add_block(mu);
          test_bb = mir_add_block(mu);
-         mir_build_cond(mu, changed, test_bb, idle_bb);
+         mir_value_t run = changed;
+         if (vlog_udp_initial(table) == NULL)
+            run = mir_build_or(mu, changed, first);
+         mir_build_cond(mu, run, test_bb, idle_bb);
 
          mir_set_cursor(mu, idle_bb, MIR_APPEND);
          mir_build_wait(mu, start_bb);

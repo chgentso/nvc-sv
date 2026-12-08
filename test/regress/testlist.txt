@@ -3947,3 +3947,4 @@ vlog_sdf_a3     shell
 vlog_modname_port verilog
 vlog_gate_strength verilog
 svsim_auto_nl4  shell
+svsim_udp_zx1   shell

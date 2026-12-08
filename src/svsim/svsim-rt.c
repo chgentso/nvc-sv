@@ -5131,7 +5131,9 @@ svsim_eval_sequdp(rt_svsim_mgr_t *mgr, uint32_t k, svsim_ffstate_t *fs)
    mgr->n_visits++;
    mgr->n_sequdp_evals++;
 
-   if (raw_bits == raw_prev || (su->has_init && diff_bits == 0))
+   // z is x for the table (IEEE 1800-2017 29.6): an input going from z to
+   // x is no change and the table is not evaluated
+   if (raw_bits == raw_prev || diff_bits == 0)
       return;
 
    const uint32_t cur_q = svsim_sequdp_cur_q(mgr, su);
