@@ -3929,8 +3929,10 @@ vlog_tchk_sh1   shell
 vlog_tchk_wps1  shell
 vlog_tchk_edge1 shell
 sdf_tchk1       shell
+sdf_tchk2       shell
 vlog_tchk_ntf1  shell
 vlog_sdf_a1     shell
+vlog_sdf_tchk2  shell
 vhdl_island_fb_act1 shell
 vhdl_island_extout_act1 shell
 vhdl_island_ff_commit1 shell

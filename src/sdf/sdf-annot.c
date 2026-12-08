@@ -1319,6 +1319,18 @@ static void emit_tcheck_vals(resolve_t *rc, const sdf_srec_t *sr,
 
    int64_t vals[SDF_NVALS] = { 0 };
    bool negative = false;
+static bool tcond_matches(vlog_node_t ev, const sdf_file_t *f, uint32_t cond)
+{
+   // SCOND and CCOND of an SDF check give the condition of the event of the
+   // first and of the second port: a check without that condition is not
+   // annotated, one without SCOND or CCOND is annotated whatever the
+   // conditions of the check are (IEEE 1800-2017 32.4.2)
+   if (cond == 0)
+      return true;
+
+   return vlog_params(ev) > 1 && cond_equal(vlog_param(ev, 1), f->conds[cond]);
+}
+
    for (unsigned i = 0; i < m->nsrc; i++) {
       if (!(sr->present & (1 << (m->src + i))))
          continue;
@@ -1433,6 +1445,7 @@ static void resolve_tcheck(resolve_t *rc, const sdf_srec_t *sr)
       }
       else {
          // SDF names the data event first and then the reference event.
+   bool ports_ok = false;
          // $setup does the same, the others are reference then data.
          const int data = kind == V_TCHECK_SETUP ? 0 : 1;
          if (!event_matches(vlog_param(tc, data), f, sr->a)
@@ -1444,7 +1457,11 @@ static void resolve_tcheck(resolve_t *rc, const sdf_srec_t *sr)
       nmatch++;
    }
 
-   if (nmatch == 0)
+   if (nmatch == 0 && ports_ok)
+      annot_diag(rc->annot, D_COND, "no timing check in instance %s has the "
+                 "condition of the SDF check on %s and %s", istr(rc->hier),
+                 port_str(f, sr->a), port_str(f, sr->b));
+   else if (nmatch == 0)
       annot_diag(rc->annot, D_NOCHECK, "no timing check in instance %s "
                  "matches the SDF check on %s and %s", istr(rc->hier),
                  port_str(f, sr->a), port_str(f, sr->b));
@@ -1459,6 +1476,11 @@ static int input_port(resolve_t *rc, const sdf_port_t *p, bool load,
       annot_diag(rc->annot, D_NOPORT, "%s %s: no input port %s in instance %s",
                  what, istr(p->name), istr(last_component(p->name)),
                  istr(rc->hier));
+
+         ports_ok = true;
+         if (!tcond_matches(vlog_param(tc, data), f, sr->scond)
+             || !tcond_matches(vlog_param(tc, 1 - data), f, sr->ccond))
+            continue;
       return -1;
    }
 
