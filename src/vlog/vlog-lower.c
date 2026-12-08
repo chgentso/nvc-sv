@@ -42234,13 +42234,16 @@ static mir_value_t vlog_lower_gate_value(vlog_gen_t *g, vlog_node_t v,
 
    const int nparams = vlog_params(v);
    int first_term = 0;
+   uint8_t strength = ST_STRONG;
    for (int i = 0; i < nparams; i++) {
-      if (vlog_kind(vlog_param(v, i)) == V_STRENGTH)
+      vlog_node_t p = vlog_param(v, i);
+      if (vlog_kind(p) == V_STRENGTH) {
          first_term = i + 1;
+         strength = vlog_subkind(p);
+      }
    }
 
    bool negate = false;
-   uint8_t strength = ST_STRONG;
    mir_value_t value = MIR_NULL_VALUE;
    const vlog_gate_kind_t kind = vlog_subkind(v);
    switch (kind) {
