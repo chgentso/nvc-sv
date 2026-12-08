@@ -384,6 +384,15 @@ typedef struct {
    uint64_t ticks;      // Committed Observed clock ticks
 } svsim_egroup_t;
 
+typedef struct {
+   uint32_t net;      // Derived clock global net id
+   uint32_t root;     // Root clock global net id
+   uint32_t src;      // Direct source net id
+   uint32_t cone;     // Writer cone id (0..ncomb-1)
+   uint8_t  pol;      // 0 = same polarity, 1 = inverted
+   uint8_t  z_to_x;   // 1 if f(z) == x, 0 if f(z) == z
+} svsim_dclk_ent_t;
+
 // An entry of net_groups: the group id and, in the top two bits, its
 // svsim_edge_kind_t, so that an edge test does not load the groups its
 // edge does not trigger
@@ -683,6 +692,34 @@ struct _rt_svsim_mgr {
                                  // into their sources
    uint32_t       *own_groups;   // Saved net_groups and eg_lo/eg_hi
    uint32_t       *own_eg;       // ranges (2 per net) of each net
+   bool            dclk_active;  // Derived-clock edge groups merged
+   bool            dclk_done;    // Post-t0 derived-clock pass attempted
+   bool            dclk_slab_orig; // dclk_orig_* pointers live inside meta_slab
+   uint32_t        ndclk;        // Merged derived-clock nets
+   svsim_dclk_ent_t *dclk_ents;  // [ndclk]
+   uint8_t        *dclk_flag;    // [nnets] 1 iff net is a merged derived clock
+   uint8_t        *dclk_cone;    // [ncomb] 1 iff cone is a merged derived clock
+   svsim_egroup_t *dclk_orig_groups;
+   uint32_t        dclk_orig_ngroups;
+   uint32_t       *dclk_orig_ffmem;
+   uint32_t        dclk_orig_nffmem;
+   uint32_t       *dclk_orig_ccmem;
+   uint32_t        dclk_orig_nccmem;
+   uint32_t       *dclk_orig_net_groups;
+   uint32_t        dclk_orig_n_net_groups;
+   uint32_t       *dclk_orig_eg_range;   // [2 * nnets]
+   uint32_t       *dclk_orig_ff_groups;  // [2 * nff]
+   svsim_ff_extra_eg_t *dclk_orig_ff_extra;
+   uint32_t        dclk_orig_nff_extra;
+   uint32_t       *dclk_orig_fan;
+   uint32_t       *dclk_orig_fan_hi;     // [nnets]
+   uint32_t       *dclk_orig_ff_hi;      // [nnets]
+   svsim_fanw_t   *dclk_orig_fanw;
+   svsim_egroup_t *dclk_new_groups;      // Heap-allocated merged arrays when
+   uint32_t       *dclk_new_ffmem;       // dclk_slab_orig is true
+   uint32_t       *dclk_new_net_groups;
+   svsim_fanw_t   *dclk_new_fanw;
+   svsim_fanw_t   *dclk_restored_fanw;   // Rebuilt fanw if meta_slab != NULL
    A(svsim_memrel_t) memrel;     // Kernel copies given back
    hash_t         *sig_map;      // rt_signal_t * -> first net + 1
    uint32_t       *sig_next;     // Next net on the same signal + 1
@@ -1463,6 +1500,13 @@ static void svsim_arm_writers(rt_svsim_mgr_t *mgr, uint32_t g)
 }
 
 static void svsim_edge_fwd_off(rt_svsim_mgr_t *mgr);
+static void svsim_dclk_off(rt_svsim_mgr_t *mgr);
+static void svsim_build_dclk(rt_svsim_mgr_t *mgr);
+static void svsim_build_armed_bits(rt_svsim_mgr_t *mgr);
+static void svsim_build_luts(rt_svsim_mgr_t *mgr);
+static void svsim_build_ffluts(rt_svsim_mgr_t *mgr);
+static void svsim_build_val1(rt_svsim_mgr_t *mgr);
+static void svsim_sync_val1_all(rt_svsim_mgr_t *mgr);
 
 // Net g is forced or released: every combinational cone that writes it
 // (LATENCY0: only continuous assignments) runs again
@@ -1472,6 +1516,8 @@ static void svsim_wake_comb_writers(rt_svsim_mgr_t *mgr, uint32_t g,
    for (uint32_t i = mgr->cw_lo[g]; i < mgr->cw_lo[g + 1]; i++) {
       const uint32_t w = mgr->cw[i];
       if (!latency0 || svsim_cone_latency(mgr->disp[w].kind) == 0) {
+         if (unlikely(mgr->dclk_active && mgr->dclk_cone[w]))
+            svsim_dclk_off(mgr);
          if (unlikely(mgr->edge_fwd && (mgr->disp[w].flags & SVSIM_CF_COPY)))
             svsim_edge_fwd_off(mgr);
          bits_set(&(mgr->l0), w);
@@ -2480,6 +2526,8 @@ static void svsim_slclk_off_all(rt_svsim_mgr_t *mgr);
 
 static inline void svsim_check_fwdq(rt_svsim_mgr_t *mgr, uint32_t g)
 {
+   if (unlikely(mgr->dclk_active && mgr->dclk_flag[g]))
+      svsim_dclk_off(mgr);
    const svsim_hotrec_t *h = &(mgr->hot[g]);
    if (unlikely(h->flags & SVSIM_NET_FWDQ))
       svsim_edge_fwd_off(mgr);
@@ -5686,6 +5734,13 @@ bool svsim_eval_slot(rt_model_t *m, rt_svsim_mgr_t *mgr, svsim_slot_t slot,
          mgr->serial++;
 
          mgr->phase = PHASE_AFTER;
+         if (unlikely(!mgr->dclk_done && !mgr->t0_pending
+                      && mgr->trig_cur->count == 0
+                      && mgr->trig_next->count == 0
+                      && mgr->nforced == 0)) {
+            mgr->dclk_done = true;
+            svsim_build_dclk(mgr);
+         }
          return true;
       }
 
@@ -7314,6 +7369,9 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
       if (mgr->n_reports > 0)
          fprintf(stderr, " reports=%u report_hits=%"PRIu64,
                  mgr->n_reports, mgr->n_report_hits);
+      if (mgr->ndclk > 0)
+         fprintf(stderr, " dclk=%u%s", mgr->ndclk,
+                 mgr->dclk_active ? "" : "(off)");
       if (mgr->n_dly_sched > 0)
          fprintf(stderr, " delayed=%"PRIu64"/%"PRIu64, mgr->n_dly_commit,
                  mgr->n_dly_sched);
@@ -7516,6 +7574,26 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
    free(mgr->mtab_ent);
    ACLEAR(mgr->memrel);
    free(mgr->own_eg);
+   free(mgr->dclk_ents);
+   free(mgr->dclk_flag);
+   free(mgr->dclk_cone);
+   if (!mgr->dclk_slab_orig) {
+      free(mgr->dclk_orig_groups);
+      free(mgr->dclk_orig_ffmem);
+      free(mgr->dclk_orig_net_groups);
+   }
+   free(mgr->dclk_orig_ccmem);
+   free(mgr->dclk_orig_eg_range);
+   free(mgr->dclk_orig_ff_groups);
+   free(mgr->dclk_orig_ff_extra);
+   free(mgr->dclk_orig_fan);
+   free(mgr->dclk_orig_fan_hi);
+   free(mgr->dclk_orig_ff_hi);
+   free(mgr->dclk_new_groups);
+   free(mgr->dclk_new_ffmem);
+   free(mgr->dclk_new_net_groups);
+   free(mgr->dclk_new_fanw);
+   free(mgr->dclk_restored_fanw);
    free(mgr->sig_next);
    free(mgr->cone_stmt);
    free(mgr->cone_name);
@@ -11235,6 +11313,687 @@ static void svsim_sync_all_next(rt_svsim_mgr_t *mgr)
       svsim_sync_next(mgr, g);
 }
 
+typedef struct {
+   uint32_t net;
+   uint32_t edge;
+   uint32_t id;
+   uint8_t  is_cc;
+} svsim_dclk_eg_ent_t;
+
+static int svsim_dclk_eg_cmp(const void *pa, const void *pb)
+{
+   const svsim_dclk_eg_ent_t *a = pa, *b = pb;
+   if (a->net != b->net)
+      return a->net < b->net ? -1 : 1;
+   if (a->edge != b->edge)
+      return a->edge < b->edge ? -1 : 1;
+   if (a->is_cc != b->is_cc)
+      return a->is_cc < b->is_cc ? -1 : 1;
+   if (a->id != b->id)
+      return a->id < b->id ? -1 : 1;
+   return 0;
+}
+
+static bool svsim_probe_dclk_cone(rt_svsim_mgr_t *mgr, uint32_t c,
+                                  uint32_t s, uint32_t d,
+                                  uint8_t *pol_out, uint8_t *z_to_x_out)
+{
+   svsim_disp_t *e = &(mgr->disp[c]);
+   svsim_inst_ctx_t *ctx = e->ctx;
+   uint64_t *arena_a = mgr->arena;
+   uint64_t *arena_b = mgr->b_planes ? (mgr->arena + mgr->arena_words) : NULL;
+
+   const uint32_t sa = mgr->hot[s].a_off;
+   const uint32_t da = mgr->hot[d].a_off;
+   const bool s_2s = net_two_state(mgr, s);
+   const bool d_2s = net_two_state(mgr, d);
+
+   const uint64_t save_sa = arena_a[sa];
+   const uint64_t save_sb = s_2s ? 0 : arena_b[sa];
+   const uint64_t save_da = arena_a[da];
+   const uint64_t save_db = d_2s ? 0 : arena_b[da];
+
+   mgr->in_probe = true;
+   mgr->probe_bad = false;
+   svsim_update_mark_slow(mgr);
+
+   uint8_t out[4] = { 0, 0, 0, 0 };
+   const uint32_t nvals = s_2s ? 2u : 4u;
+   bool ok = true;
+   for (uint32_t v = 0; v < nvals && ok; v++) {
+      arena_a[sa] = v & 1u;
+      if (!s_2s)
+         arena_b[sa] = (v >> 1) & 1u;
+      arena_a[da] = 0;
+      if (!d_2s)
+         arena_b[da] = 0;
+      mgr->probe_marks = 0;
+      const int32_t rc = svsim_invoke_disp(e, ctx, SVSIM_MODE_EXACT);
+      if (rc != SVSIM_OK || mgr->probe_bad) {
+         ok = false;
+         break;
+      }
+      const uint8_t oa = (uint8_t)(arena_a[da] & 1u);
+      const uint8_t ob = d_2s ? 0 : (uint8_t)(arena_b[da] & 1u);
+      out[v] = (uint8_t)((ob << 1) | oa);
+   }
+
+   mgr->in_probe = false;
+   svsim_update_mark_slow(mgr);
+
+   arena_a[sa] = save_sa;
+   if (!s_2s)
+      arena_b[sa] = save_sb;
+   arena_a[da] = save_da;
+   if (!d_2s)
+      arena_b[da] = save_db;
+
+   if (!ok)
+      return false;
+
+   if (out[0] == 0 && out[1] == 1) {
+      if (!s_2s && (out[3] != 3 || (out[2] != 2 && out[2] != 3)))
+         return false;
+      *pol_out = 0;
+      *z_to_x_out = (!s_2s && out[2] == 3) ? 1 : 0;
+      return true;
+   }
+   if (out[0] == 1 && out[1] == 0) {
+      if (!s_2s && (out[3] != 3 || out[2] != 3))
+         return false;
+      *pol_out = 1;
+      *z_to_x_out = 1;
+      return true;
+   }
+   return false;
+}
+
+static void svsim_dclk_off(rt_svsim_mgr_t *mgr)
+{
+   if (!mgr->dclk_active)
+      return;
+   if (mgr->edge_fwd)
+      svsim_edge_fwd_off(mgr);
+   if (unlikely(mgr->val1_dirty))
+      svsim_flush_val1_to_arena(mgr);
+
+   mgr->dclk_active = false;
+
+   // Restore each derived clock net's value and last_clk from its root
+   for (uint32_t i = 0; i < mgr->ndclk; i++) {
+      const svsim_dclk_ent_t *de = &(mgr->dclk_ents[i]);
+      const uint32_t d = de->net;
+      const uint8_t rv = svsim_edge_bit0(mgr, de->root);
+      uint8_t dv;
+      if (rv == 0)
+         dv = de->pol ? 1 : 0;
+      else if (rv == 1)
+         dv = de->pol ? 0 : 1;
+      else if (rv == 2)
+         dv = (de->pol || de->z_to_x) ? 3 : 2;
+      else
+         dv = 3;
+
+      *net_a(mgr, d) = dv & 1u;
+      if (!net_two_state(mgr, d))
+         *net_b(mgr, d) = (dv >> 1) & 1u;
+      if (mgr->val1 != NULL)
+         mgr->val1[d] = dv;
+      mgr->hot[d].last_clk = dv;
+   }
+
+   // Remap any currently queued triggers in trig_cur / trig_next
+   A(uint32_t) saved_cur = AINIT;
+   A(uint32_t) saved_next = AINIT;
+   if (mgr->trig_cur->count > 0 || mgr->trig_next->count > 0) {
+      for (uint32_t og = 0; og < mgr->dclk_orig_ngroups; og++) {
+         const svsim_egroup_t *oeg = &(mgr->dclk_orig_groups[og]);
+         uint32_t rnet = oeg->net, redge = oeg->edge;
+         if (mgr->dclk_flag[rnet]) {
+            for (uint32_t i = 0; i < mgr->ndclk; i++) {
+               if (mgr->dclk_ents[i].net == rnet) {
+                  rnet = mgr->dclk_ents[i].root;
+                  if (mgr->dclk_ents[i].pol) {
+                     if (redge == SVSIM_EDGE_POS)
+                        redge = SVSIM_EDGE_NEG;
+                     else if (redge == SVSIM_EDGE_NEG)
+                        redge = SVSIM_EDGE_POS;
+                  }
+                  break;
+               }
+            }
+         }
+         const svsim_hotrec_t *rh = &(mgr->hot[rnet]);
+         for (uint32_t k = rh->eg_lo; k < rh->eg_hi; k++) {
+            const uint32_t mg = SVSIM_NG_GROUP(mgr->net_groups[k]);
+            if (mgr->groups[mg].edge == redge) {
+               if (mgr->groups[mg].serial == mgr->serial)
+                  APUSH(saved_cur, og);
+               else if (mgr->groups[mg].serial == mgr->serial + 1)
+                  APUSH(saved_next, og);
+               break;
+            }
+         }
+      }
+      mgr->trig_cur->count = 0;
+      mgr->trig_next->count = 0;
+   }
+
+   // Restore unmerged groups, ffmem, ccmem, net_groups, and fan
+   if (!mgr->dclk_slab_orig) {
+      free(mgr->groups);
+      free(mgr->ffmem);
+      free(mgr->net_groups);
+      free(mgr->fan);
+      free(mgr->fanw);
+      mgr->groups = mgr->dclk_orig_groups;
+      mgr->ffmem = mgr->dclk_orig_ffmem;
+      mgr->net_groups = mgr->dclk_orig_net_groups;
+      mgr->fan = mgr->dclk_orig_fan;
+      mgr->fanw = mgr->dclk_orig_fanw;
+      mgr->dclk_orig_groups = NULL;
+      mgr->dclk_orig_ffmem = NULL;
+      mgr->dclk_orig_net_groups = NULL;
+      mgr->dclk_orig_fan = NULL;
+      mgr->dclk_orig_fanw = NULL;
+   }
+   else {
+      mgr->groups = mgr->dclk_orig_groups;
+      mgr->ffmem = mgr->dclk_orig_ffmem;
+      mgr->net_groups = mgr->dclk_orig_net_groups;
+      mgr->fanw = mgr->dclk_orig_fanw;
+      memcpy(mgr->fan, mgr->dclk_orig_fan, mgr->nfan * sizeof(uint32_t));
+   }
+   free(mgr->ccmem);
+   mgr->ccmem = mgr->dclk_orig_ccmem;
+   mgr->dclk_orig_ccmem = NULL;
+
+   mgr->ngroups = mgr->dclk_orig_ngroups;
+   mgr->nffmem = mgr->dclk_orig_nffmem;
+   mgr->nccmem = mgr->dclk_orig_nccmem;
+   mgr->n_net_groups = mgr->dclk_orig_n_net_groups;
+
+   for (uint32_t k = 0; k < mgr->nff; k++) {
+      mgr->ff[k].group[0] = mgr->dclk_orig_ff_groups[2 * k];
+      mgr->ff[k].group[1] = mgr->dclk_orig_ff_groups[2 * k + 1];
+   }
+   if (mgr->dclk_orig_ff_extra != NULL)
+      memcpy(mgr->ff_extra_eg, mgr->dclk_orig_ff_extra,
+             mgr->dclk_orig_nff_extra * sizeof(svsim_ff_extra_eg_t));
+   for (uint32_t i = 0; i < mgr->ngroups; i++) {
+      svsim_egroup_t *eg = &(mgr->groups[i]);
+      eg->narmed = 0;
+      eg->serial = 0;
+      for (uint32_t j = eg->mem_lo; j < eg->mem_hi; j++) {
+         if (mgr->ff_armed[mgr->ffmem[j] - mgr->ncomb])
+            eg->narmed++;
+      }
+      for (uint32_t j = eg->cc_lo; j < eg->cc_hi; j++) {
+         const uint32_t cci = mgr->ccmem[j];
+         mgr->ccones[cci].eg_idx = i;
+         mgr->ccones[cci].eg_pos = j;
+         mgr->ccones[cci].cc_parked = 0;
+      }
+      eg->cc_active_hi = eg->cc_hi;
+   }
+
+   for (unsigned i = 0; i < saved_cur.count; i++) {
+      const uint32_t og = saved_cur.items[i];
+      mgr->groups[og].serial = mgr->serial;
+      APUSH(*mgr->trig_cur, og);
+   }
+   for (unsigned i = 0; i < saved_next.count; i++) {
+      const uint32_t og = saved_next.items[i];
+      mgr->groups[og].serial = mgr->serial + 1;
+      APUSH(*mgr->trig_next, og);
+   }
+   ACLEAR(saved_cur);
+   ACLEAR(saved_next);
+
+   if (mgr->nluts > 0)
+      svsim_luts_drop_fast(mgr, true);
+   if (mgr->ff_lut != NULL)
+      memset(mgr->ff_lut, 0, mgr->nff * sizeof(uint32_t));
+
+   free(mgr->eg_armed);
+   free(mgr->ff_eg_bit);
+   mgr->eg_armed = NULL;
+   mgr->ff_eg_bit = NULL;
+   svsim_build_armed_bits(mgr);
+
+   for (uint32_t g = 0; g < mgr->nnets; g++) {
+      svsim_hotrec_t *h = &(mgr->hot[g]);
+      h->fan_hi = mgr->dclk_orig_fan_hi[g];
+      h->ff_hi = mgr->dclk_orig_ff_hi[g];
+      h->eg_lo = mgr->dclk_orig_eg_range[2 * g];
+      h->eg_hi = mgr->dclk_orig_eg_range[2 * g + 1];
+      h->flags &= ~SVSIM_NET_EDGES;
+      if (h->eg_hi > h->eg_lo)
+         h->flags |= SVSIM_NET_EDGES;
+   }
+   if (!mgr->dclk_slab_orig)
+      free(mgr->fanw);
+   svsim_build_fanw(mgr);
+   if (mgr->dclk_slab_orig) {
+      free(mgr->dclk_restored_fanw);
+      mgr->dclk_restored_fanw = mgr->fanw;
+   }
+   for (uint32_t g = 0; g < mgr->nnets; g++)
+      svsim_mtab_update(mgr, g);
+}
+
+// Derived-clock merging with a polarity bit: when a 1-bit net d is driven
+// solely by a buffer, inverter, or xor-with-known-2-state-constant of
+// another 1-bit net s, and d is read only by posedge/negedge edge groups
+// (no comb/FF data readers, no kernel/wave/VPI observers), merge d's edge
+// group subscribers directly into s's edge group (flipping posedge <->
+// negedge when inverted) and remove d's writer cone from s's fanout.
+// Turned off cleanly by svsim_dclk_off() if d is ever forced/observed.
+static void svsim_build_dclk(rt_svsim_mgr_t *mgr)
+{
+   const char *env = getenv("NVC_SVSIM_DCLK");
+   if (env != NULL && strcmp(env, "0") == 0)
+      return;
+   if (mgr->ngroups == 0 || mgr->ncomb == 0 || mgr->cen != NULL || !mgr->arm_on)
+      return;
+   if (mgr->nforced > 0 || mgr->in_reset || mgr->t0_pending)
+      return;
+   if (unlikely(mgr->val1_dirty))
+      svsim_flush_val1_to_arena(mgr);
+
+   const uint32_t nnets = mgr->nnets;
+   const uint32_t ncomb = mgr->ncomb;
+   const uint32_t loud = (SVSIM_NET_SLOW & ~(SVSIM_NET_EDGES | SVSIM_NET_FWD))
+      | SVSIM_NET_KOBS | SVSIM_NET_WATCHED | SVSIM_NET_CC_IN | SVSIM_NET_FWDQ;
+
+   A(svsim_dclk_ent_t) ents = AINIT;
+   for (uint32_t d = 0; d < nnets; d++) {
+      const svsim_hotrec_t *hd = &(mgr->hot[d]);
+      const svsim_net_t *nd = &(mgr->nets[d]);
+      if (hd->width != 1 || nd->nelems != 1)
+         continue;
+      if (hd->flags & loud)
+         continue;
+      if (hd->eg_hi <= hd->eg_lo)
+         continue;
+      if (hd->fan_hi != nd->fan_lo || hd->fan_hi != hd->ff_hi)
+         continue;
+      if (mgr->fwd_lo[d] != mgr->fwd_lo[d + 1])
+         continue;
+
+      const uint32_t c = mgr->net_writer[d];
+      if (c >= ncomb || (mgr->cone_dead != NULL && mgr->cone_dead[c]))
+         continue;
+      if (mgr->cone_cyc != NULL && mgr->cone_cyc[c])
+         continue;
+
+      const svsim_disp_t *e = &(mgr->disp[c]);
+      if (e->kind != SVSIM_CONE_ASSIGN || e->snap || e->hold
+          || (e->flags & (SVSIM_CF_REPORT | SVSIM_CF_SELF_READ)))
+         continue;
+
+      const svsim_inst_t *inst = &(mgr->insts.items[mgr->cone_inst[c]]);
+      if (inst->link)
+         continue;
+      const svsim_desc_t *desc = &(inst->mod->desc);
+      const svsim_cone_desc_t *cd = &(desc->cones[mgr->cone_local[c]]);
+      if (cd->ndly != 0 || cd->nwrites != 1 || cd->nreads != 1)
+         continue;
+
+      const uint32_t s = inst->net_ids[desc->list[cd->reads]];
+      if (s == d || s >= nnets)
+         continue;
+      const svsim_hotrec_t *hs = &(mgr->hot[s]);
+      if (hs->width != 1 || mgr->nets[s].nelems != 1)
+         continue;
+      if (net_two_state(mgr, d) != net_two_state(mgr, s))
+         continue;
+      if (net_two_state(mgr, s) && (hs->flags & SVSIM_NET_WATCHED))
+         continue;
+
+      // Reject if any FF subscriber uses extra edge groups (sequential UDP)
+      bool has_any = false, has_extra = false;
+      for (uint32_t k = hd->eg_lo; k < hd->eg_hi && !has_extra; k++) {
+         const uint32_t ng_ent = mgr->net_groups[k];
+         if (SVSIM_NG_EDGE(ng_ent) == SVSIM_EDGE_ANY)
+            has_any = true;
+         const svsim_egroup_t *eg = &(mgr->groups[SVSIM_NG_GROUP(ng_ent)]);
+         for (uint32_t j = eg->mem_lo; j < eg->mem_hi; j++) {
+            const uint32_t fk = mgr->ffmem[j] - ncomb;
+            if (mgr->ff[fk].group[1] != SVSIM_NONE
+                && (mgr->ff[fk].group[1] & SVSIM_EG_EXTRA)) {
+               has_extra = true;
+               break;
+            }
+         }
+      }
+      if (has_extra)
+         continue;
+
+      uint8_t pol = 0, z_to_x = 0;
+      if (e->flags & SVSIM_CF_COPY) {
+         pol = 0;
+         z_to_x = 0;
+      }
+      else if (!svsim_probe_dclk_cone(mgr, c, s, d, &pol, &z_to_x))
+         continue;
+
+      if (has_any && (pol != 0 || z_to_x != 0))
+         continue;
+
+      svsim_dclk_ent_t de = {
+         .net    = d,
+         .root   = s,
+         .src    = s,
+         .cone   = c,
+         .pol    = pol,
+         .z_to_x = z_to_x,
+      };
+      APUSH(ents, de);
+   }
+
+   if (ents.count == 0) {
+      ACLEAR(ents);
+      return;
+   }
+
+   // If edge_fwd is active, turn it off before replacing net_groups/groups
+   const bool had_edge_fwd = mgr->edge_fwd;
+   if (had_edge_fwd)
+      svsim_edge_fwd_off(mgr);
+
+   mgr->dclk_slab_orig = (mgr->meta_slab != NULL);
+   mgr->dclk_orig_fanw = mgr->fanw;
+
+   mgr->ndclk = ents.count;
+   mgr->dclk_ents = ents.items;   // Ownership moves
+   mgr->dclk_flag = xcalloc_array(MAX(nnets, 1u), sizeof(uint8_t));
+   mgr->dclk_cone = xcalloc_array(MAX(ncomb, 1u), sizeof(uint8_t));
+   uint32_t *dclk_idx LOCAL = xmalloc_array(MAX(nnets, 1u), sizeof(uint32_t));
+   for (uint32_t i = 0; i < mgr->ndclk; i++) {
+      const svsim_dclk_ent_t *de = &(mgr->dclk_ents[i]);
+      mgr->dclk_flag[de->net] = 1;
+      mgr->dclk_cone[de->cone] = 1;
+      dclk_idx[de->net] = i;
+   }
+
+   // Save original unmerged state for svsim_dclk_off()
+   mgr->dclk_orig_groups = mgr->groups;
+   mgr->dclk_orig_ngroups = mgr->ngroups;
+   mgr->dclk_orig_ffmem = mgr->ffmem;
+   mgr->dclk_orig_nffmem = mgr->nffmem;
+   mgr->dclk_orig_ccmem = mgr->ccmem;
+   mgr->dclk_orig_nccmem = mgr->nccmem;
+   mgr->dclk_orig_net_groups = mgr->net_groups;
+   mgr->dclk_orig_n_net_groups = mgr->n_net_groups;
+   mgr->dclk_orig_eg_range = xmalloc_array(2 * (size_t)MAX(nnets, 1u),
+                                           sizeof(uint32_t));
+   mgr->dclk_orig_fan_hi = xmalloc_array(MAX(nnets, 1u), sizeof(uint32_t));
+   mgr->dclk_orig_ff_hi = xmalloc_array(MAX(nnets, 1u), sizeof(uint32_t));
+   for (uint32_t g = 0; g < nnets; g++) {
+      mgr->dclk_orig_eg_range[2 * g] = mgr->hot[g].eg_lo;
+      mgr->dclk_orig_eg_range[2 * g + 1] = mgr->hot[g].eg_hi;
+      mgr->dclk_orig_fan_hi[g] = mgr->hot[g].fan_hi;
+      mgr->dclk_orig_ff_hi[g] = mgr->hot[g].ff_hi;
+   }
+   mgr->dclk_orig_ff_groups = xmalloc_array(2 * (size_t)MAX(mgr->nff, 1u),
+                                            sizeof(uint32_t));
+   for (uint32_t k = 0; k < mgr->nff; k++) {
+      mgr->dclk_orig_ff_groups[2 * k] = mgr->ff[k].group[0];
+      mgr->dclk_orig_ff_groups[2 * k + 1] = mgr->ff[k].group[1];
+   }
+   if (mgr->n_ff_extra > 0) {
+      const uint32_t nent = mgr->ff_extra_lo[mgr->n_ff_extra];
+      mgr->dclk_orig_nff_extra = nent;
+      mgr->dclk_orig_ff_extra = xmalloc_array(MAX(nent, 1u),
+                                              sizeof(svsim_ff_extra_eg_t));
+      memcpy(mgr->dclk_orig_ff_extra, mgr->ff_extra_eg,
+             nent * sizeof(svsim_ff_extra_eg_t));
+   }
+   mgr->dclk_orig_fan = xmalloc_array(MAX(mgr->nfan, 1u), sizeof(uint32_t));
+   memcpy(mgr->dclk_orig_fan, mgr->fan, mgr->nfan * sizeof(uint32_t));
+
+   // Collect remapped (net, edge, is_cc, id) entries across all edge groups
+   A(svsim_dclk_eg_ent_t) meg = AINIT;
+   const uint32_t old_ng = mgr->dclk_orig_ngroups;
+   uint32_t *old_rnet LOCAL = xmalloc_array(MAX(old_ng, 1u), sizeof(uint32_t));
+   uint32_t *old_redge LOCAL = xmalloc_array(MAX(old_ng, 1u), sizeof(uint32_t));
+   for (uint32_t og = 0; og < old_ng; og++) {
+      const svsim_egroup_t *eg = &(mgr->dclk_orig_groups[og]);
+      uint32_t rnet = eg->net, redge = eg->edge;
+      if (mgr->dclk_flag[rnet]) {
+         const svsim_dclk_ent_t *de = &(mgr->dclk_ents[dclk_idx[rnet]]);
+         rnet = de->root;
+         if (de->pol) {
+            if (redge == SVSIM_EDGE_POS)
+               redge = SVSIM_EDGE_NEG;
+            else if (redge == SVSIM_EDGE_NEG)
+               redge = SVSIM_EDGE_POS;
+         }
+      }
+      old_rnet[og] = rnet;
+      old_redge[og] = redge;
+      for (uint32_t j = eg->mem_lo; j < eg->mem_hi; j++) {
+         svsim_dclk_eg_ent_t e = { rnet, redge, mgr->dclk_orig_ffmem[j], 0 };
+         APUSH(meg, e);
+      }
+      for (uint32_t j = eg->cc_lo; j < eg->cc_hi; j++) {
+         svsim_dclk_eg_ent_t e = { rnet, redge, mgr->dclk_orig_ccmem[j], 1 };
+         APUSH(meg, e);
+      }
+   }
+
+   if (meg.count > 1) {
+      qsort(meg.items, meg.count, sizeof(svsim_dclk_eg_ent_t),
+            svsim_dclk_eg_cmp);
+      uint32_t out = 1;
+      for (uint32_t i = 1; i < meg.count; i++) {
+         const svsim_dclk_eg_ent_t *a = &(meg.items[out - 1]);
+         const svsim_dclk_eg_ent_t *b = &(meg.items[i]);
+         if (a->net != b->net || a->edge != b->edge
+             || a->is_cc != b->is_cc || a->id != b->id)
+            meg.items[out++] = *b;
+      }
+      meg.count = out;
+   }
+
+   uint32_t nff_ents = 0, ncc_ents = 0;
+   for (uint32_t i = 0; i < meg.count; i++) {
+      if (meg.items[i].is_cc)
+         ncc_ents++;
+      else
+         nff_ents++;
+   }
+
+   svsim_egroup_t *new_groups = xcalloc_array(MAX(meg.count, 1u),
+                                              sizeof(svsim_egroup_t));
+   uint32_t *new_ffmem = xmalloc_array(MAX(nff_ents, 1u), sizeof(uint32_t));
+   uint32_t *new_ccmem = ncc_ents > 0
+      ? xmalloc_array(ncc_ents, sizeof(uint32_t)) : NULL;
+   uint32_t *new_ng = xmalloc_array(MAX(meg.count, 1u), sizeof(uint32_t));
+
+   uint32_t ng = 0, ff_pos = 0, cc_pos = 0;
+   for (uint32_t i = 0; i < meg.count; i++) {
+      if (i == 0 || meg.items[i].net != meg.items[i - 1].net
+          || meg.items[i].edge != meg.items[i - 1].edge) {
+         svsim_egroup_t *eg = &(new_groups[ng++]);
+         eg->net = meg.items[i].net;
+         eg->edge = meg.items[i].edge;
+         eg->mem_lo = ff_pos;
+         eg->mem_hi = ff_pos;
+         eg->cc_lo = cc_pos;
+         eg->cc_hi = cc_pos;
+         eg->cc_active_hi = cc_pos;
+      }
+      if (meg.items[i].is_cc) {
+         const uint32_t cci = meg.items[i].id;
+         const uint32_t pos = cc_pos++;
+         new_ccmem[pos] = cci;
+         mgr->ccones[cci].eg_idx = ng - 1;
+         mgr->ccones[cci].eg_pos = pos;
+         mgr->ccones[cci].cc_parked = 0;
+         new_groups[ng - 1].cc_hi = cc_pos;
+         new_groups[ng - 1].cc_active_hi = cc_pos;
+      }
+      else {
+         new_ffmem[ff_pos++] = meg.items[i].id;
+         new_groups[ng - 1].mem_hi = ff_pos;
+      }
+   }
+   ACLEAR(meg);
+
+   mgr->groups = new_groups;
+   mgr->ngroups = ng;
+   mgr->ffmem = new_ffmem;
+   mgr->nffmem = nff_ents;
+   mgr->ccmem = new_ccmem;
+   mgr->nccmem = ncc_ents;
+   mgr->net_groups = new_ng;
+   mgr->n_net_groups = ng;
+
+   for (uint32_t g = 0; g < nnets; g++) {
+      mgr->hot[g].eg_lo = 0;
+      mgr->hot[g].eg_hi = 0;
+      mgr->hot[g].flags &= ~SVSIM_NET_EDGES;
+   }
+   for (uint32_t i = 0; i < ng; i++) {
+      new_ng[i] = i | (new_groups[i].edge << SVSIM_NG_SHIFT);
+      svsim_hotrec_t *h = &(mgr->hot[new_groups[i].net]);
+      if (h->eg_hi == 0)
+         h->eg_lo = i;
+      h->eg_hi = i + 1;
+      h->flags |= SVSIM_NET_EDGES;
+   }
+
+   // Build old_group -> new_group map and remap ff[].group[0..1]
+   uint32_t *gmap LOCAL = xmalloc_array(MAX(old_ng, 1u), sizeof(uint32_t));
+   for (uint32_t og = 0; og < old_ng; og++) {
+      const svsim_hotrec_t *h = &(mgr->hot[old_rnet[og]]);
+      uint32_t mapped = SVSIM_NONE;
+      for (uint32_t k = h->eg_lo; k < h->eg_hi; k++) {
+         const uint32_t gi = SVSIM_NG_GROUP(new_ng[k]);
+         if (new_groups[gi].edge == old_redge[og]) {
+            mapped = gi;
+            break;
+         }
+      }
+      assert(mapped != SVSIM_NONE);
+      gmap[og] = mapped;
+   }
+
+   for (uint32_t k = 0; k < mgr->nff; k++) {
+      svsim_ffstate_t *fs = &(mgr->ff[k]);
+      if (fs->group[0] != SVSIM_NONE)
+         fs->group[0] = gmap[fs->group[0]];
+      if (fs->group[1] != SVSIM_NONE && !(fs->group[1] & SVSIM_EG_EXTRA)) {
+         const uint32_t g1 = gmap[fs->group[1]];
+         fs->group[1] = (g1 == fs->group[0]) ? SVSIM_NONE : g1;
+      }
+   }
+   if (mgr->n_ff_extra > 0) {
+      const uint32_t nent = mgr->ff_extra_lo[mgr->n_ff_extra];
+      for (uint32_t p = 0; p < nent; p++)
+         mgr->ff_extra_eg[p].group = gmap[mgr->ff_extra_eg[p].group];
+   }
+
+   for (uint32_t i = 0; i < ng; i++) {
+      svsim_egroup_t *eg = &(new_groups[i]);
+      uint32_t na = 0;
+      for (uint32_t j = eg->mem_lo; j < eg->mem_hi; j++) {
+         if (mgr->ff_armed[new_ffmem[j] - ncomb])
+            na++;
+      }
+      eg->narmed = na;
+   }
+
+   // Remove merged derived-clock cones from their source nets' fanout slices
+   uint8_t *src_touched LOCAL = xcalloc_array(MAX(nnets, 1u), sizeof(uint8_t));
+   for (uint32_t i = 0; i < mgr->ndclk; i++) {
+      const svsim_dclk_ent_t *de = &(mgr->dclk_ents[i]);
+      if (!(mgr->disp[de->cone].flags & SVSIM_CF_COPY))
+         src_touched[de->src] = 1;
+   }
+   for (uint32_t s = 0; s < nnets; s++) {
+      if (!src_touched[s])
+         continue;
+      uint32_t out = mgr->nets[s].fan_lo;
+      const uint32_t old_fan_hi = mgr->hot[s].fan_hi;
+      const uint32_t old_ff_hi = mgr->hot[s].ff_hi;
+      for (uint32_t k = out; k < old_fan_hi; k++) {
+         const uint32_t cid = mgr->fan[k] & ~SVSIM_FAN_PROC;
+         if (!mgr->dclk_cone[cid])
+            mgr->fan[out++] = mgr->fan[k];
+      }
+      const uint32_t new_fan_hi = out;
+      for (uint32_t k = old_fan_hi; k < old_ff_hi; k++)
+         mgr->fan[out++] = mgr->fan[k];
+      mgr->hot[s].fan_hi = new_fan_hi;
+      mgr->hot[s].ff_hi = out;
+   }
+
+   if (mgr->dclk_slab_orig) {
+      mgr->dclk_new_groups = new_groups;
+      mgr->dclk_new_ffmem = new_ffmem;
+      mgr->dclk_new_net_groups = new_ng;
+   }
+
+   if (had_edge_fwd) {
+      // svsim_edge_fwd_off() cleared disp[].lut / lut_mask / ff_lut; rebuild
+      // LUTs, FFLUTs and val1 cleanly on the post-t0 layout.
+      free(mgr->luts);          mgr->luts = NULL;
+      free(mgr->lut_raw_g);     mgr->lut_raw_g = NULL;
+      free(mgr->disp_lut);      mgr->disp_lut = NULL;
+      free(mgr->lut_mask);      mgr->lut_mask = NULL;
+      mgr->nluts = 0;
+      free(mgr->ffluts);        mgr->ffluts = NULL;
+      free(mgr->ff_lut);        mgr->ff_lut = NULL;
+      free(mgr->fflut_k);       mgr->fflut_k = NULL;
+      mgr->nffluts = 0;
+      mgr->nffluts_dly = 0;
+      free(mgr->val1);          mgr->val1 = NULL;
+      free(mgr->v1_only_nets);  mgr->v1_only_nets = NULL;
+      free(mgr->v1_dirty_luts); mgr->v1_dirty_luts = NULL;
+      mgr->nv1_only = 0;
+      mgr->nv1_dirty = 0;
+      mgr->val1_dirty = false;
+      svsim_build_luts(mgr);
+      svsim_build_ffluts(mgr);
+      svsim_build_val1(mgr);
+      svsim_sync_val1_all(mgr);
+   }
+
+   if (mgr->nluts > 0) {
+      for (uint32_t i = 0; i < mgr->ndclk; i++) {
+         const uint32_t c = mgr->dclk_ents[i].cone;
+         mgr->disp[c].lut = 0;
+         if (mgr->lut_mask != NULL)
+            mgr->lut_mask[c >> 6] &= ~(UINT64_C(1) << (c & 63));
+      }
+   }
+
+   // Sync last_clk on root nets that newly gained SVSIM_NET_EDGES
+   for (uint32_t i = 0; i < mgr->ndclk; i++) {
+      const uint32_t r = mgr->dclk_ents[i].root;
+      if (mgr->dclk_orig_eg_range[2 * r] == mgr->dclk_orig_eg_range[2 * r + 1])
+         mgr->hot[r].last_clk = svsim_edge_bit0(mgr, r);
+   }
+
+   free(mgr->eg_armed);
+   free(mgr->ff_eg_bit);
+   mgr->eg_armed = NULL;
+   mgr->ff_eg_bit = NULL;
+   svsim_build_armed_bits(mgr);
+
+   svsim_build_fanw(mgr);
+   if (mgr->dclk_slab_orig)
+      mgr->dclk_new_fanw = mgr->fanw;
+
+   for (uint32_t g = 0; g < nnets; g++)
+      svsim_mtab_update(mgr, g);
+
+   mgr->dclk_active = true;
+}
+
 // A copy the runtime makes (svsim_forward) is quiet when nothing but its
 // edge groups looks at it: no cone reads it, the kernel does not observe
 // it, it is not forced.  It then shares the storage of its source (only
@@ -11246,7 +12005,7 @@ static void svsim_sync_all_next(rt_svsim_mgr_t *mgr)
 static void svsim_build_edge_fwd(rt_svsim_mgr_t *mgr)
 {
    const uint32_t nnets = mgr->nnets;
-   if (mgr->fwd == NULL || mgr->fwd_lo[nnets] == 0)
+   if (mgr->fwd == NULL || mgr->fwd_lo[nnets] == 0 || !mgr->arm_on)
       return;
 
    const uint32_t loud = (SVSIM_NET_SLOW & ~(SVSIM_NET_EDGES | SVSIM_NET_FWD))
@@ -11341,6 +12100,8 @@ static void svsim_build_edge_fwd(rt_svsim_mgr_t *mgr)
    mgr->net_groups = merged.items;   // Ownership moves
    mgr->n_net_groups = merged.count;
    mgr->edge_fwd = true;
+   for (uint32_t g = 0; g < nnets; g++)
+      svsim_mtab_update(mgr, g);
 }
 
 // The kernel signal of a large memory that nothing in the kernel reads is
@@ -13278,6 +14039,8 @@ void rt_svsim_on_observer_attached(rt_model_t *m, rt_signal_t *sig)
       // store of its own: the kernel reads the bits of the signal, which
       // the net that drives them keeps current.  A quiet copy is quiet no
       // longer (svsim_fwdq_unquiet)
+      if (unlikely(mgr->dclk_active && mgr->dclk_flag[g]))
+         svsim_dclk_off(mgr);
       if (unlikely(mgr->hot[g].flags & SVSIM_NET_FWDQ) && mgr->edge_fwd)
          svsim_fwdq_unquiet(mgr, g);
       svsim_mem_unrelease(mgr, g);
@@ -13651,6 +14414,8 @@ static void svsim_vhold_writers(rt_svsim_mgr_t *mgr, uint32_t g)
    for (uint32_t i = mgr->cw_lo[g]; i < mgr->cw_lo[g + 1]; i++) {
       const uint32_t id = mgr->cw[i];
       svsim_disp_t *e = &(mgr->disp[id]);
+      if (mgr->dclk_active && mgr->dclk_cone[id])
+         svsim_dclk_off(mgr);
       if (mgr->edge_fwd && (e->flags & SVSIM_CF_COPY))
          svsim_edge_fwd_off(mgr);
       if (e->fn == svsim_vhold_chunk && !e->native)
