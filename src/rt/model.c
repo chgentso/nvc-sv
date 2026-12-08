@@ -61,9 +61,24 @@
 
 typedef struct _rt_callback rt_callback_t;
 typedef struct _rt_path_stage rt_path_stage_t;
+typedef struct _rt_s0_stats rt_s0_stats_t;
 
 static void path_stage_reset_all(rt_model_t *m, bool late);
 static void path_stage_free_all(rt_model_t *m);
+static rt_s0_stats_t *s0_stats_new(void) __attribute__((noinline, cold));
+static void s0_stats_count_proc(rt_s0_stats_t *s0, const rt_proc_t *proc)
+   __attribute__((noinline, cold));
+static void s0_stats_record_cb(rt_s0_stats_t *s0, bool is_net, bool nochg)
+   __attribute__((noinline, cold));
+static void s0_stats_record_drive(rt_model_t *m, rt_path_stage_t *st,
+                                  rt_nexus_t *n, uint8_t byte,
+                                  int64_t after, int64_t reject)
+   __attribute__((noinline, cold));
+static void s0_stats_report_and_free(rt_model_t *m)
+   __attribute__((noinline, cold));
+
+static bool     proc_run_hook = false;
+static unsigned s0_stats_active = 0;
 
 struct _rt_sampler {
    rt_sampler_t *next;
@@ -368,6 +383,7 @@ typedef struct _rt_model {
    hash_t            *sva_verify;   // sva_t * -> rt_sva_verify_t *
    A(sva_t *)         sva_verify_active;
    bool               checker_verify;
+   rt_s0_stats_t     *s0_stats;
 } rt_model_t;
 
 #define FMT_VALUES_SZ   128
@@ -982,12 +998,19 @@ rt_model_t *model_new(jit_t *jit, cover_data_t *cover)
    const char *cv = getenv("NVC_CHECKER_VERIFY");
    m->checker_verify = cv != NULL && *cv != '\0' && atoi(cv) != 0;
 
+   const char *rts = getenv("NVC_SVSIM_RTSTATS");
+   if (rts != NULL && *rts != '\0' && *rts != '0') {
+      m->s0_stats = s0_stats_new();
+      s0_stats_active++;
+   }
+
    m->threads[thread_id()] = static_alloc(m, sizeof(model_thread_t));
 
    __trace_on = opt_get_int(OPT_RT_TRACE);
    sync_quiet(m);
 
    mtp_init();
+   proc_run_hook = mtp.enabled || (s0_stats_active > 0);
 
    cover_add_flush_cb(m->cover, model_flush_cover_cb, m);
 
@@ -1246,6 +1269,13 @@ void model_free(rt_model_t *m)
 
    ACLEAR(m->sva_batch);
    ACLEAR(m->sva_batch_tmp);
+
+   if (m->s0_stats != NULL) {
+      s0_stats_report_and_free(m);
+      if (s0_stats_active > 0)
+         s0_stats_active--;
+      proc_run_hook = mtp.enabled || (s0_stats_active > 0);
+   }
 
    rt_island_mgr_free(m->islands);
    m->islands = NULL;
@@ -2645,9 +2675,13 @@ static void run_process_inner(rt_model_t *m, rt_proc_t *proc)
       flush_deferred(m);
 }
 
-static void run_process(rt_model_t *m, rt_proc_t *proc)
+__attribute__((noinline, cold))
+static void run_process_hooked(rt_model_t *m, rt_proc_t *proc)
 {
-   if (likely(!mtp.on)) {
+   if (m->s0_stats != NULL)
+      s0_stats_count_proc(m->s0_stats, proc);
+
+   if (!mtp.on) {
       run_process_inner(m, proc);
       return;
    }
@@ -2658,6 +2692,14 @@ static void run_process(rt_model_t *m, rt_proc_t *proc)
    mtp.cycle_procs++;
    run_process_inner(m, proc);
    MTP_LEAVE(prev);
+}
+
+static inline void run_process(rt_model_t *m, rt_proc_t *proc)
+{
+   if (likely(!proc_run_hook))
+      run_process_inner(m, proc);
+   else
+      run_process_hooked(m, proc);
 }
 
 static bool tree_precedes(tree_t a, tree_t b)
@@ -15304,11 +15346,16 @@ static inline void pd_drive_bit(rt_model_t *m, rt_path_stage_t *st,
    const uint8_t byte = (uint8_t)(nv | RT_PD_ST_STRONG);
    const uint32_t off = dst->offset + (bit - dst->base_bit);
 
-   if (after == 0)
+   if (after == 0) {
+      if (unlikely(m->s0_stats != NULL))
+         s0_stats_record_drive(m, st, dst->nexus, byte, 0, 0);
       put_driver_proc(m, &st->driver_id, dst->sig, off, 1, &byte);
+   }
    else {
       rt_nexus_t *n = (dst->nexus != NULL)
          ? dst->nexus : split_nexus(m, dst->sig, off, 1);
+      if (unlikely(m->s0_stats != NULL))
+         s0_stats_record_drive(m, st, n, byte, after, reject);
       sched_driver(m, n, (uint64_t)after, (uint64_t)reject,
                    &byte, &st->driver_id);
    }
@@ -15333,8 +15380,13 @@ static void path_stage_port_cb(uint64_t now, rt_signal_t *signal,
    if (likely(width == 1 && !(st->port_sig->shared.flags & SIG_F_PACKED))) {
       const uint8_t nv = st->port_sig->shared.data[st->port_offset] & 3u;
       const uint8_t ov = st->prev[0];
-      if (nv == ov)
+      if (nv == ov) {
+         if (unlikely(m->s0_stats != NULL))
+            s0_stats_record_cb(m->s0_stats, shdr->kind == RT_PD_KIND_NET, true);
          return;
+      }
+      if (unlikely(m->s0_stats != NULL))
+         s0_stats_record_cb(m->s0_stats, shdr->kind == RT_PD_KIND_NET, false);
       st->prev[0] = nv;
 
       uint8_t en_stack[64];
@@ -15425,10 +15477,14 @@ static void path_stage_port_cb(uint64_t now, rt_signal_t *signal,
    }
 
    if (nchg == 0) {
+      if (unlikely(m->s0_stats != NULL))
+         s0_stats_record_cb(m->s0_stats, shdr->kind == RT_PD_KIND_NET, true);
       if (chg_bits != chg_idx_stack) free(chg_bits);
       if (old_vals != chg_stack) free(old_vals);
       return;
    }
+   if (unlikely(m->s0_stats != NULL))
+      s0_stats_record_cb(m->s0_stats, shdr->kind == RT_PD_KIND_NET, false);
 
    uint8_t en_stack[64];
    uint8_t *enabled = NULL;
@@ -15767,4 +15823,463 @@ void x_path_stage_finish(void *stage)
    }
 
    APUSH(m->path_stages, st);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// S0 runtime/stage statistics (gated on NVC_SVSIM_RTSTATS)
+
+typedef struct {
+   uint64_t key;
+   uint32_t gen;
+} s0_due_slot_t;
+
+typedef struct {
+   jit_handle_t handle;
+   uint64_t     count;
+} s0_proc_entry_t;
+
+struct _rt_s0_stats {
+   uint64_t path_cbs;
+   uint64_t path_cbs_nochg;
+   uint64_t net_cbs;
+   uint64_t net_cbs_nochg;
+   uint64_t tx_path_sched;
+   uint64_t tx_net_sched;
+   uint64_t tx_path_after0;
+   uint64_t tx_net_after0;
+   uint64_t tx_cancelled;
+   uint64_t tx_matured;
+   uint64_t tx_depth_gt1;
+   uint32_t tx_max_depth;
+
+   uint64_t cur_step_time;
+   uint32_t step_gen;
+   uint32_t step_due_cnt;
+   uint32_t due_cap;
+   s0_due_slot_t *due_tab;
+   uint64_t due_steps;
+   uint64_t due_total;
+   uint32_t due_max;
+   uint64_t due_hist[6];   // 1, 2..4, 5..16, 17..64, 65..256, >256
+
+   uint64_t proc_total;
+   uint32_t proc_cap;
+   uint32_t proc_used;
+   s0_proc_entry_t *proc_tab;
+
+   uint32_t drv_cap;
+   uint32_t drv_used;
+   rt_source_t **drv_tab;
+};
+
+static rt_s0_stats_t *s0_stats_new(void)
+{
+   rt_s0_stats_t *s0 = xcalloc(sizeof(rt_s0_stats_t));
+   s0->cur_step_time = UINT64_MAX;
+   s0->step_gen      = 1;
+   s0->due_cap       = 256;
+   s0->due_tab       = xcalloc_array(s0->due_cap, sizeof(s0_due_slot_t));
+   s0->proc_cap      = 256;
+   s0->proc_tab      = xcalloc_array(s0->proc_cap, sizeof(s0_proc_entry_t));
+   for (uint32_t i = 0; i < s0->proc_cap; i++)
+      s0->proc_tab[i].handle = JIT_HANDLE_INVALID;
+   s0->drv_cap       = 256;
+   s0->drv_tab       = xcalloc_array(s0->drv_cap, sizeof(rt_source_t *));
+   return s0;
+}
+
+static void s0_stats_flush_step(rt_s0_stats_t *s0)
+{
+   const uint32_t n = s0->step_due_cnt;
+   if (n == 0)
+      return;
+   s0->due_steps++;
+   s0->due_total += n;
+   if (n > s0->due_max)
+      s0->due_max = n;
+   if (n == 1)
+      s0->due_hist[0]++;
+   else if (n <= 4)
+      s0->due_hist[1]++;
+   else if (n <= 16)
+      s0->due_hist[2]++;
+   else if (n <= 64)
+      s0->due_hist[3]++;
+   else if (n <= 256)
+      s0->due_hist[4]++;
+   else
+      s0->due_hist[5]++;
+   s0->step_due_cnt = 0;
+}
+
+static void s0_stats_add_due(rt_s0_stats_t *s0, uint64_t now, uint64_t when)
+{
+   if (now != s0->cur_step_time) {
+      s0_stats_flush_step(s0);
+      s0->cur_step_time = now;
+      s0->step_gen++;
+      if (s0->step_gen == 0) {
+         memset(s0->due_tab, 0, s0->due_cap * sizeof(s0_due_slot_t));
+         s0->step_gen = 1;
+      }
+   }
+
+   if (s0->step_due_cnt * 2 >= s0->due_cap) {
+      const uint32_t new_cap = s0->due_cap * 2;
+      s0_due_slot_t *ntab = xcalloc_array(new_cap, sizeof(s0_due_slot_t));
+      const uint32_t mask = new_cap - 1;
+      for (uint32_t i = 0; i < s0->due_cap; i++) {
+         if (s0->due_tab[i].gen != s0->step_gen)
+            continue;
+         uint32_t idx = (uint32_t)((s0->due_tab[i].key * UINT64_C(11400714819323198485)) >> 32) & mask;
+         while (ntab[idx].gen == s0->step_gen)
+            idx = (idx + 1) & mask;
+         ntab[idx] = s0->due_tab[i];
+      }
+      free(s0->due_tab);
+      s0->due_tab = ntab;
+      s0->due_cap = new_cap;
+   }
+
+   const uint32_t mask = s0->due_cap - 1;
+   uint32_t idx = (uint32_t)((when * UINT64_C(11400714819323198485)) >> 32) & mask;
+   for (;;) {
+      if (s0->due_tab[idx].gen != s0->step_gen) {
+         s0->due_tab[idx].key = when;
+         s0->due_tab[idx].gen = s0->step_gen;
+         s0->step_due_cnt++;
+         return;
+      }
+      if (s0->due_tab[idx].key == when)
+         return;
+      idx = (idx + 1) & mask;
+   }
+}
+
+static void s0_stats_track_drv(rt_s0_stats_t *s0, rt_source_t *d)
+{
+   if (s0->drv_used * 2 >= s0->drv_cap) {
+      const uint32_t new_cap = s0->drv_cap * 2;
+      rt_source_t **ntab = xcalloc_array(new_cap, sizeof(rt_source_t *));
+      const uint32_t mask = new_cap - 1;
+      for (uint32_t i = 0; i < s0->drv_cap; i++) {
+         rt_source_t *p = s0->drv_tab[i];
+         if (p == NULL)
+            continue;
+         uint32_t idx = (uint32_t)((((uintptr_t)p) >> 4) * UINT64_C(11400714819323198485) >> 32) & mask;
+         while (ntab[idx] != NULL)
+            idx = (idx + 1) & mask;
+         ntab[idx] = p;
+      }
+      free(s0->drv_tab);
+      s0->drv_tab = ntab;
+      s0->drv_cap = new_cap;
+   }
+
+   const uint32_t mask = s0->drv_cap - 1;
+   uint32_t idx = (uint32_t)((((uintptr_t)d) >> 4) * UINT64_C(11400714819323198485) >> 32) & mask;
+   for (;;) {
+      if (s0->drv_tab[idx] == d)
+         return;
+      if (s0->drv_tab[idx] == NULL) {
+         s0->drv_tab[idx] = d;
+         s0->drv_used++;
+         return;
+      }
+      idx = (idx + 1) & mask;
+   }
+}
+
+static void s0_stats_record_cb(rt_s0_stats_t *s0, bool is_net, bool nochg)
+{
+   if (is_net) {
+      s0->net_cbs++;
+      if (nochg)
+         s0->net_cbs_nochg++;
+   }
+   else {
+      s0->path_cbs++;
+      if (nochg)
+         s0->path_cbs_nochg++;
+   }
+}
+
+static void s0_stats_record_drive(rt_model_t *m, rt_path_stage_t *st,
+                                  rt_nexus_t *n, uint8_t byte,
+                                  int64_t after, int64_t reject)
+{
+   rt_s0_stats_t *s0 = m->s0_stats;
+   const bool is_net = (st->shdr->kind == RT_PD_KIND_NET);
+   if (after == 0) {
+      if (is_net)
+         s0->tx_net_after0++;
+      else
+         s0->tx_path_after0++;
+      if (n != NULL) {
+         rt_source_t *d = find_driver(n, &st->driver_id);
+         if (d != NULL) {
+            for (waveform_t *it = d->u.driver.waveforms.next; it != NULL; it = it->next)
+               s0->tx_cancelled++;
+         }
+      }
+      return;
+   }
+
+   if (is_net)
+      s0->tx_net_sched++;
+   else
+      s0->tx_path_sched++;
+
+   const uint64_t when = m->now + (uint64_t)after;
+   s0_stats_add_due(s0, m->now, when);
+
+   rt_source_t *d = find_driver(n, &st->driver_id);
+   if (d != NULL) {
+      s0_stats_track_drv(s0, d);
+      uint32_t kept = 0, cancelled = 0;
+      waveform_t *it = d->u.driver.waveforms.next;
+      while (it != NULL && it->when < when) {
+         if (it->when >= when - (uint64_t)reject
+             && !cmp_bytes(&byte, value_ptr(n, &it->value), 1))
+            cancelled++;
+         else
+            kept++;
+         it = it->next;
+      }
+      while (it != NULL) {
+         cancelled++;
+         it = it->next;
+      }
+      const uint32_t new_depth = kept + 1;
+      s0->tx_cancelled += cancelled;
+      if (new_depth > 1)
+         s0->tx_depth_gt1++;
+      if (new_depth > s0->tx_max_depth)
+         s0->tx_max_depth = new_depth;
+   }
+}
+
+static void s0_stats_count_proc(rt_s0_stats_t *s0, const rt_proc_t *proc)
+{
+   s0->proc_total++;
+   const jit_handle_t h = proc->closure.handle;
+   if (s0->proc_used * 2 >= s0->proc_cap) {
+      const uint32_t new_cap = s0->proc_cap * 2;
+      s0_proc_entry_t *ntab = xcalloc_array(new_cap, sizeof(s0_proc_entry_t));
+      for (uint32_t i = 0; i < new_cap; i++)
+         ntab[i].handle = JIT_HANDLE_INVALID;
+      const uint32_t mask = new_cap - 1;
+      for (uint32_t i = 0; i < s0->proc_cap; i++) {
+         if (s0->proc_tab[i].handle == JIT_HANDLE_INVALID)
+            continue;
+         uint32_t idx = (s0->proc_tab[i].handle * 2654435761u) & mask;
+         while (ntab[idx].handle != JIT_HANDLE_INVALID)
+            idx = (idx + 1) & mask;
+         ntab[idx] = s0->proc_tab[i];
+      }
+      free(s0->proc_tab);
+      s0->proc_tab = ntab;
+      s0->proc_cap = new_cap;
+   }
+
+   const uint32_t mask = s0->proc_cap - 1;
+   uint32_t idx = (h * 2654435761u) & mask;
+   for (;;) {
+      if (s0->proc_tab[idx].handle == h) {
+         s0->proc_tab[idx].count++;
+         return;
+      }
+      if (s0->proc_tab[idx].handle == JIT_HANDLE_INVALID) {
+         s0->proc_tab[idx].handle = h;
+         s0->proc_tab[idx].count = 1;
+         s0->proc_used++;
+         return;
+      }
+      idx = (idx + 1) & mask;
+   }
+}
+
+static int s0_proc_cmp(const void *a, const void *b)
+{
+   const s0_proc_entry_t *pa = a;
+   const s0_proc_entry_t *pb = b;
+   if (pb->count > pa->count) return 1;
+   if (pb->count < pa->count) return -1;
+   return 0;
+}
+
+typedef struct {
+   rt_signal_t *sig;
+   uint32_t     nwatches;
+   uint32_t     nsvsim;
+} s0_watch_sig_t;
+
+static int s0_watch_cmp(const void *a, const void *b)
+{
+   const s0_watch_sig_t *wa = a;
+   const s0_watch_sig_t *wb = b;
+   if (wb->nwatches > wa->nwatches) return 1;
+   if (wb->nwatches < wa->nwatches) return -1;
+   return 0;
+}
+
+static void s0_stats_report_and_free(rt_model_t *m)
+{
+   rt_s0_stats_t *s0 = m->s0_stats;
+   m->s0_stats = NULL;
+   if (s0 == NULL)
+      return;
+
+   s0_stats_flush_step(s0);
+
+   if (m->was_reset) {
+      const char *stenv = getenv("NVC_SVSIM_STAGE");
+      const bool stage_on = stenv == NULL || *stenv == '\0' || *stenv != '0';
+      unsigned n_path = 0, n_net = 0, n_thunk = 0, n_cond = 0, n_stamps = 0;
+      unsigned n_multidst = 0, n_wide = 0, n_uniform = 0, n_allzero = 0;
+      unsigned n_port_island = 0;
+      for (unsigned i = 0; i < m->path_stages.count; i++) {
+         const rt_path_stage_t *st = m->path_stages.items[i];
+         if (st->shdr->kind == RT_PD_KIND_NET)
+            n_net++;
+         else
+            n_path++;
+         if (st->shdr->n_thunk_conds > 0) n_thunk++;
+         if (st->shdr->flags & (RT_PD_SHAPE_HAS_COND | RT_PD_SHAPE_HAS_IFNONE)) n_cond++;
+         if (st->shdr->nstamps > 0) n_stamps++;
+         if (st->shdr->ndsts > 1) n_multidst++;
+         if (st->shdr->width > 1) n_wide++;
+         if (st->vhdr->flags & RT_PD_VALS_ALL_SAME_DLY) n_uniform++;
+         if (st->vhdr->flags & RT_PD_VALS_ALL_ZERO) n_allzero++;
+         if (st->port_sig->shared.flags & SIG_F_ISLAND) n_port_island++;
+      }
+
+      fprintf(stderr, "SVSIM-RT: stages total=%u (svsim=0 kernel=%u reason=%s)"
+              " path=%u net=%u cond=%u(thunk=%u) stamps=%u multidst=%u"
+              " wide=%u uniform=%u allzero=%u port_island=%u\n",
+              m->path_stages.count, m->path_stages.count,
+              stage_on ? "s0_kernel" : "hostoff",
+              n_path, n_net, n_cond, n_thunk, n_stamps, n_multidst,
+              n_wide, n_uniform, n_allzero, n_port_island);
+
+      const uint64_t tx_sched = s0->tx_path_sched + s0->tx_net_sched;
+      const uint64_t tx_after0 = s0->tx_path_after0 + s0->tx_net_after0;
+      uint64_t tx_pending = 0;
+      for (uint32_t i = 0; i < s0->drv_cap; i++) {
+         rt_source_t *d = s0->drv_tab[i];
+         if (d == NULL)
+            continue;
+         for (waveform_t *it = d->u.driver.waveforms.next; it != NULL; it = it->next)
+            tx_pending++;
+      }
+      const uint64_t tx_matured = (tx_sched >= s0->tx_cancelled + tx_pending)
+         ? (tx_sched - s0->tx_cancelled - tx_pending) : 0;
+      fprintf(stderr, "SVSIM-RT: cbs path=%"PRIu64"(nochg=%"PRIu64")"
+              " net=%"PRIu64"(nochg=%"PRIu64")\n",
+              s0->path_cbs, s0->path_cbs_nochg,
+              s0->net_cbs, s0->net_cbs_nochg);
+      fprintf(stderr, "SVSIM-RT: tx sched=%"PRIu64"(path=%"PRIu64" net=%"PRIu64")"
+              " cancelled=%"PRIu64" matured=%"PRIu64
+              " after0=%"PRIu64"(path=%"PRIu64" net=%"PRIu64")"
+              " depth_gt1=%"PRIu64" max_depth=%u\n",
+              tx_sched, s0->tx_path_sched, s0->tx_net_sched,
+              s0->tx_cancelled, tx_matured,
+              tx_after0, s0->tx_path_after0, s0->tx_net_after0,
+              s0->tx_depth_gt1, s0->tx_max_depth);
+      fprintf(stderr, "SVSIM-RT: due steps=%"PRIu64" avg=%.2f max=%u"
+              " hist=[1:%"PRIu64" 2-4:%"PRIu64" 5-16:%"PRIu64
+              " 17-64:%"PRIu64" 65-256:%"PRIu64" >256:%"PRIu64"]\n",
+              s0->due_steps,
+              s0->due_steps ? (double)s0->due_total / (double)s0->due_steps : 0.0,
+              s0->due_max,
+              s0->due_hist[0], s0->due_hist[1], s0->due_hist[2],
+              s0->due_hist[3], s0->due_hist[4], s0->due_hist[5]);
+
+      // Top 20 kernel process bodies
+      if (s0->proc_used > 0) {
+         s0_proc_entry_t *arr = xmalloc_array(s0->proc_used, sizeof(s0_proc_entry_t));
+         uint32_t k = 0;
+         for (uint32_t i = 0; i < s0->proc_cap; i++) {
+            if (s0->proc_tab[i].handle != JIT_HANDLE_INVALID)
+               arr[k++] = s0->proc_tab[i];
+         }
+         qsort(arr, k, sizeof(s0_proc_entry_t), s0_proc_cmp);
+         const uint32_t top = k < 20 ? k : 20;
+         fprintf(stderr, "SVSIM-RT: procs total=%"PRIu64" distinct=%u top=%u\n",
+                 s0->proc_total, k, top);
+         for (uint32_t i = 0; i < top; i++) {
+            const double pct = s0->proc_total
+               ? 100.0 * (double)arr[i].count / (double)s0->proc_total : 0.0;
+            fprintf(stderr, "SVSIM-RT: proc[%2u] %12"PRIu64" (%5.1f%%) %s\n",
+                    i + 1, arr[i].count, pct,
+                    istr(jit_get_name(m->jit, arr[i].handle)));
+         }
+         free(arr);
+      }
+      else
+         fprintf(stderr, "SVSIM-RT: procs total=0 distinct=0\n");
+
+      // Watches per kernel signal
+      hash_t *wmap = hash_new(256);
+      A(s0_watch_sig_t) wlist = AINIT;
+      uint64_t total_watches = 0, svsim_watches = 0;
+      for (rt_watch_t *w = m->watches; w != NULL; w = w->chain_all) {
+         if (w->wakeable.zombie)
+            continue;
+         total_watches++;
+         if (w->inline_svsim_input)
+            svsim_watches++;
+         for (unsigned s = 0; s < w->next_slot; s++) {
+            rt_signal_t *sig = w->signals[s];
+            if (sig == NULL)
+               continue;
+            uintptr_t idx1 = (uintptr_t)hash_get(wmap, sig);
+            if (idx1 == 0) {
+               s0_watch_sig_t ws = { .sig = sig, .nwatches = 1,
+                                     .nsvsim = w->inline_svsim_input ? 1u : 0u };
+               APUSH(wlist, ws);
+               hash_put(wmap, sig, (void *)(uintptr_t)wlist.count);
+            }
+            else {
+               wlist.items[idx1 - 1].nwatches++;
+               if (w->inline_svsim_input)
+                  wlist.items[idx1 - 1].nsvsim++;
+            }
+         }
+      }
+      uint64_t whist[5] = { 0 }; // 1, 2..4, 5..16, 17..64, >64
+      uint32_t wmax = 0;
+      for (unsigned i = 0; i < wlist.count; i++) {
+         const uint32_t nw = wlist.items[i].nwatches;
+         if (nw > wmax) wmax = nw;
+         if (nw == 1) whist[0]++;
+         else if (nw <= 4) whist[1]++;
+         else if (nw <= 16) whist[2]++;
+         else if (nw <= 64) whist[3]++;
+         else whist[4]++;
+      }
+      fprintf(stderr, "SVSIM-RT: watches total=%"PRIu64"(svsim_in=%"PRIu64") sigs=%u max=%u"
+              " hist=[1:%"PRIu64" 2-4:%"PRIu64" 5-16:%"PRIu64
+              " 17-64:%"PRIu64" >64:%"PRIu64"]\n",
+              total_watches, svsim_watches, wlist.count, wmax,
+              whist[0], whist[1], whist[2], whist[3], whist[4]);
+      if (wlist.count > 0) {
+         qsort(wlist.items, wlist.count, sizeof(s0_watch_sig_t), s0_watch_cmp);
+         const unsigned topw = wlist.count < 5 ? wlist.count : 5;
+         for (unsigned i = 0; i < topw; i++) {
+            rt_signal_t *sig = wlist.items[i].sig;
+            fprintf(stderr, "SVSIM-RT: wsig[%u] watches=%u(svsim_in=%u) %s.%s\n",
+                    i + 1, wlist.items[i].nwatches, wlist.items[i].nsvsim,
+                    sig->parent ? istr(sig->parent->name) : "?",
+                    sig->where ? istr(tree_ident(sig->where)) : "?");
+         }
+      }
+      ACLEAR(wlist);
+      hash_free(wmap);
+   }
+
+   free(s0->due_tab);
+   free(s0->proc_tab);
+   free(s0->drv_tab);
+   free(s0);
 }
