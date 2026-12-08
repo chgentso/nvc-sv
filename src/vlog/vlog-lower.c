@@ -38,6 +38,7 @@
 #include "svsim/svsim-lower.h"
 #include "svsim/svsim-plan.h"
 #include "rt/pathstage.h"
+#include "rt/tcheckstage.h"
 #include "sdf/sdf-annot.h"
 #include "svsim/svsim.h"
 #include "thread.h"
@@ -49089,6 +49090,7 @@ struct _vlog_inst_lower {
    tree_t                   trans;
    mir_unit_t              *mu;
    mir_value_t              self;
+   mir_value_t              tcheck_slots_ptr;
    vlog_gen_t               g;
    hash_t                  *map;
    hset_t                  *hide;
@@ -49294,6 +49296,10 @@ static void vlog_tcheck_layout_free(tcheck_layout_t *tl)
    ACLEAR(tl->assigns);
 }
 
+static void vlog_lower_tcheck_stage(vlog_gen_t *g, vlog_node_t body,
+                                    tree_t trans, mir_value_t tcheck_slots_ptr,
+                                    hset_t **handled_out);
+
 vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
                                                vlog_node_t body,
                                                ident_t parent,
@@ -49443,6 +49449,7 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
       mir_put_object(mu, well_known(W_COUNTERS), var);
    }
 
+   st->tcheck_slots_ptr = MIR_NULL_VALUE;
    if (vlog_flags(body) & VLOG_F_SDF_TCHECK) {
       // Per-instance timing-check limits and negative-limit delayed-signal
       // delays are passed as a flat int64_t fs array pointer by each instance
@@ -49456,6 +49463,7 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
 
       mir_value_t p = mir_add_param(mu, t_tcheck_ptr, MIR_NULL_STAMP,
                                     ident_new("$tcheck_slots"));
+      st->tcheck_slots_ptr = p;
 
       for (unsigned i = 0; i < tl.checks.count; i++) {
          const tcheck_entry_t *ce = &(tl.checks.items[i]);
@@ -49837,6 +49845,11 @@ void vlog_lower_instance_emit(vlog_inst_lower_t *st)
    }
 
    const int nstmts = sv_elab_only ? 0 : tree_stmts(trans);
+   hset_t *handled_tchecks = NULL;
+   if (nstmts > 0)
+      vlog_lower_tcheck_stage(&st->g, body, trans, st->tcheck_slots_ptr,
+                              &handled_tchecks);
+
    for (int i = 0; i < nstmts; i++) {
       tree_t wrap = tree_stmt(trans, i);
       if (tree_kind(wrap) != T_VERILOG)
@@ -49893,6 +49906,8 @@ void vlog_lower_instance_emit(vlog_inst_lower_t *st)
          break;
 
       case V_TCHECK:
+         if (handled_tchecks != NULL && hset_contains(handled_tchecks, s))
+            break;
          {
             mir_type_t t_offset = mir_offset_type(mu);
 
@@ -49947,6 +49962,9 @@ void vlog_lower_instance_emit(vlog_inst_lower_t *st)
          break;
       }
    }
+
+   if (handled_tchecks != NULL)
+      hset_free(handled_tchecks);
 
    vlog_island_lower_emit_init(island_ctx, mu, self);
    vlog_svsim_emit_init(svsim_ctx, mu, self);
@@ -53987,6 +54005,662 @@ static mir_value_t vlog_lower_tcheck_slots(vlog_gen_t *g, vlog_node_t body,
    free(slots);
    vlog_tcheck_layout_free(&tl);
    return addr;
+}
+
+typedef struct {
+   mir_value_t sig;
+   uint32_t    off;
+   uint32_t    cnt;
+   uint8_t     is_vhdl;
+   uint8_t     is_watched;
+} tc_sig_rec_t;
+
+typedef A(tc_sig_rec_t) tc_sig_list_t;
+
+static bool tc_is_const_sig_term(vlog_gen_t *g, vlog_node_t term)
+{
+   vlog_node_t base = NULL;
+   switch (vlog_kind(term)) {
+   case V_REF:
+      base = term;
+      break;
+   case V_BIT_SELECT:
+      if (vlog_params(term) != 1 || vlog_kind(vlog_param(term, 0)) != V_NUMBER)
+         return false;
+      base = vlog_value(term);
+      break;
+   case V_PART_SELECT:
+      if (vlog_kind(vlog_left(term)) != V_NUMBER
+          || vlog_kind(vlog_right(term)) != V_NUMBER)
+         return false;
+      base = vlog_value(term);
+      break;
+   default:
+      return false;
+   }
+
+   if (base == NULL || vlog_kind(base) != V_REF || !vlog_has_ref(base))
+      return false;
+
+   vlog_node_t d = vlog_ref(base);
+   if (vlog_kind(d) == V_PORT_DECL)
+      d = vlog_ref(d);
+
+   const vlog_kind_t dk = vlog_kind(d);
+   if (dk != V_NET_DECL && dk != V_VAR_DECL)
+      return false;
+   if (vlog_ranges(d) > 0 || vlog_struct_nettype_of(d) != NULL)
+      return false;
+
+   int hops = 0;
+   mir_value_t v = mir_search_object(g->mu, d, &hops);
+   return !mir_is_null(v) && hops == 0;
+}
+
+static bool tc_add_sig(vlog_gen_t *g, vlog_node_t term, bool is_edge,
+                       bool require_1bit, bool is_watched,
+                       tc_sig_list_t *sigs, uint16_t *idx_out)
+{
+   if (!tc_is_const_sig_term(g, term))
+      return false;
+
+   vlog_select_t lv = vlog_lower_select(g, term);
+   if (mir_is_null(lv.obj) || !mir_is(g->mu, lv.obj, MIR_TYPE_SIGNAL))
+      return false;
+
+   if (require_1bit && lv.size != 1)
+      return false;
+
+   int64_t off = 0, cnt = 0;
+   if (!mir_get_const(g->mu, lv.dst_offset, &off) || off < 0)
+      return false;
+
+   const bool packed = vlog_is_packed_signal(g->mu, lv.obj);
+   const bool is_vhdl = vlog_is_vhdl_signal(g, lv.obj);
+
+   if (is_edge) {
+      if (packed && lv.size > 1)
+         off += (int64_t)(lv.size - 1);
+      cnt = 1;
+   }
+   else if (vlog_kind(term) == V_REF) {
+      cnt = (int64_t)vlog_whole_size(g, term, &lv);
+   }
+   else {
+      if (!mir_get_const(g->mu, lv.count, &cnt) || cnt <= 0)
+         return false;
+   }
+
+   for (unsigned i = 0; i < sigs->count; i++) {
+      tc_sig_rec_t *r = &(sigs->items[i]);
+      if (mir_equals(r->sig, lv.obj) && r->off == (uint32_t)off
+          && r->cnt == (uint32_t)cnt && r->is_vhdl == (uint8_t)is_vhdl) {
+         if (is_watched)
+            r->is_watched = 1;
+         *idx_out = (uint16_t)i;
+         return true;
+      }
+   }
+
+   if (sigs->count >= UINT16_MAX)
+      return false;
+
+   tc_sig_rec_t rec = {
+      .sig        = lv.obj,
+      .off        = (uint32_t)off,
+      .cnt        = (uint32_t)cnt,
+      .is_vhdl    = is_vhdl ? 1u : 0u,
+      .is_watched = is_watched ? 1u : 0u,
+   };
+   APUSH(*sigs, rec);
+   *idx_out = (uint16_t)(sigs->count - 1);
+   return true;
+}
+
+static bool tc_eval_const_number(vlog_node_t expr, number_t *out)
+{
+   for (;;) {
+      switch (vlog_kind(expr)) {
+      case V_NUMBER:
+         *out = vlog_number(expr);
+         return true;
+      case V_REF:
+         if (vlog_has_ref(expr)) {
+            vlog_node_t d = vlog_ref(expr);
+            if ((vlog_kind(d) == V_LOCALPARAM || vlog_kind(d) == V_PARAM_DECL)
+                && !(vlog_flags(d) & VLOG_F_RUNTIME_PARAM)
+                && vlog_has_value(d)) {
+               expr = vlog_value(d);
+               continue;
+            }
+         }
+         return false;
+      default:
+         return false;
+      }
+   }
+}
+
+static uint8_t tc_const_cmp_mask(vlog_binary_t op, number_t num)
+{
+   // Build 4-bit mask over 1-bit 4-state signal v in {0, 1, 2(z), 3(x)}
+   const unsigned w = number_width(num);
+   bool upper_zero = true, upper_xz = false;
+   for (unsigned b = 1; b < w; b++) {
+      const vlog_logic_t lb = number_bit(num, b);
+      if (lb != LOGIC_0)
+         upper_zero = false;
+      if (lb == LOGIC_X || lb == LOGIC_Z)
+         upper_xz = true;
+   }
+   const vlog_logic_t b0 = (w > 0) ? number_bit(num, 0) : LOGIC_0;
+
+   switch (op) {
+   case V_BINARY_LOG_EQ:
+      if (upper_xz || b0 == LOGIC_X || b0 == LOGIC_Z)
+         return 0u;
+      if (!upper_zero)
+         return 0u;
+      return (b0 == LOGIC_0) ? 0x1u : 0x2u;
+   case V_BINARY_LOG_NEQ:
+      if (upper_xz || b0 == LOGIC_X || b0 == LOGIC_Z)
+         return 0u;
+      if (!upper_zero)
+         return 0x3u;   // 0 or 1 != non-zero upper -> true; x/z -> x (false)
+      return (b0 == LOGIC_0) ? 0x2u : 0x1u;
+   case V_BINARY_CASE_EQ:
+      if (!upper_zero)
+         return 0u;
+      return (uint8_t)(1u << (unsigned)b0);
+   case V_BINARY_CASE_NEQ:
+      if (!upper_zero)
+         return 0xfu;
+      return (uint8_t)(0xfu & ~(1u << (unsigned)b0));
+   default:
+      return 0u;
+   }
+}
+
+static bool tc_encode_lit(vlog_gen_t *g, vlog_node_t expr, tc_sig_list_t *sigs,
+                          uint16_t *sidx_out, uint8_t *mask_out,
+                          int *const_out)
+{
+   *const_out = -1;
+
+   while (vlog_kind(expr) == V_UNARY
+          && vlog_subkind(expr) == V_UNARY_IDENTITY)
+      expr = vlog_value(expr);
+
+   number_t cnum;
+   if (tc_eval_const_number(expr, &cnum)) {
+      *const_out = number_truthy(cnum) ? 1 : 0;
+      return true;
+   }
+
+   if (vlog_kind(expr) == V_UNARY) {
+      const vlog_unary_t uop = vlog_subkind(expr);
+      if (uop == V_UNARY_BITNEG || uop == V_UNARY_NOT) {
+         vlog_node_t inner = vlog_value(expr);
+         if (tc_add_sig(g, inner, false, true, false, sigs, sidx_out)) {
+            *mask_out = 0x1u;   // true iff 1'b0
+            return true;
+         }
+         return false;
+      }
+      return false;
+   }
+
+   if (vlog_kind(expr) == V_BINARY) {
+      const vlog_binary_t bop = vlog_subkind(expr);
+      if (bop == V_BINARY_LOG_EQ || bop == V_BINARY_LOG_NEQ
+          || bop == V_BINARY_CASE_EQ || bop == V_BINARY_CASE_NEQ) {
+         vlog_node_t lhs = vlog_left(expr);
+         vlog_node_t rhs = vlog_right(expr);
+         number_t num;
+         if (tc_eval_const_number(rhs, &num)
+             && tc_add_sig(g, lhs, false, true, false, sigs, sidx_out)) {
+            *mask_out = tc_const_cmp_mask(bop, num);
+            if (*mask_out == 0u)
+               *const_out = 0;
+            else if (*mask_out == 0xfu)
+               *const_out = 1;
+            return true;
+         }
+         if (tc_eval_const_number(lhs, &num)
+             && tc_add_sig(g, rhs, false, true, false, sigs, sidx_out)) {
+            *mask_out = tc_const_cmp_mask(bop, num);
+            if (*mask_out == 0u)
+               *const_out = 0;
+            else if (*mask_out == 0xfu)
+               *const_out = 1;
+            return true;
+         }
+      }
+      return false;
+   }
+
+   if (tc_add_sig(g, expr, false, true, false, sigs, sidx_out)) {
+      *mask_out = 0x2u;   // true iff 1'b1
+      return true;
+   }
+
+   return false;
+}
+
+static bool tc_collect_lits(vlog_gen_t *g, vlog_node_t expr, bool is_and,
+                            tc_sig_list_t *sigs, uint16_t *lit_sigs,
+                            uint8_t *lit_masks, uint8_t *nlits, int *short_out)
+{
+   if (vlog_kind(expr) == V_BINARY) {
+      const vlog_binary_t bop = vlog_subkind(expr);
+      if ((is_and && (bop == V_BINARY_AND || bop == V_BINARY_LOG_AND))
+          || (!is_and && (bop == V_BINARY_OR || bop == V_BINARY_LOG_OR))) {
+         if (!tc_collect_lits(g, vlog_left(expr), is_and, sigs,
+                              lit_sigs, lit_masks, nlits, short_out))
+            return false;
+         if (*short_out >= 0)
+            return true;
+         return tc_collect_lits(g, vlog_right(expr), is_and, sigs,
+                                lit_sigs, lit_masks, nlits, short_out);
+      }
+   }
+
+   uint16_t sidx = 0;
+   uint8_t mask = 0;
+   int cval = -1;
+   if (!tc_encode_lit(g, expr, sigs, &sidx, &mask, &cval))
+      return false;
+
+   if (cval >= 0) {
+      if ((is_and && cval == 0) || (!is_and && cval == 1))
+         *short_out = cval;
+      return true;
+   }
+
+   if (*nlits >= RT_TC_MAX_LITS)
+      return false;
+
+   lit_sigs[*nlits]  = sidx;
+   lit_masks[*nlits] = mask;
+   (*nlits)++;
+   return true;
+}
+
+static bool tc_encode_cond(vlog_gen_t *g, vlog_node_t expr,
+                           tc_sig_list_t *sigs, rt_tcheck_cond_t *out)
+{
+   memset(out, 0, sizeof(*out));
+   if (expr == NULL) {
+      out->kind = RT_TC_COND_NONE;
+      return true;
+   }
+
+   uint16_t sidx = 0;
+   uint8_t mask = 0;
+   int cval = -1;
+   if (tc_encode_lit(g, expr, sigs, &sidx, &mask, &cval)) {
+      if (cval == 1)
+         out->kind = RT_TC_COND_NONE;
+      else if (cval == 0)
+         out->kind = RT_TC_COND_FALSE;
+      else {
+         out->kind     = RT_TC_COND_BIT_MASK;
+         out->nargs    = 1;
+         out->sigs[0]  = sidx;
+         out->masks[0] = mask;
+      }
+      return true;
+   }
+
+   if (vlog_kind(expr) == V_BINARY) {
+      const vlog_binary_t bop = vlog_subkind(expr);
+      if (bop == V_BINARY_AND || bop == V_BINARY_LOG_AND
+          || bop == V_BINARY_OR || bop == V_BINARY_LOG_OR) {
+         const bool is_and = (bop == V_BINARY_AND || bop == V_BINARY_LOG_AND);
+         uint16_t lsigs[RT_TC_MAX_LITS];
+         uint8_t lmasks[RT_TC_MAX_LITS];
+         uint8_t nlits = 0;
+         int short_val = -1;
+         if (tc_collect_lits(g, expr, is_and, sigs, lsigs, lmasks,
+                             &nlits, &short_val)) {
+            if (short_val == 1)
+               out->kind = RT_TC_COND_NONE;
+            else if (short_val == 0)
+               out->kind = RT_TC_COND_FALSE;
+            else if (nlits == 0)
+               out->kind = is_and ? RT_TC_COND_NONE : RT_TC_COND_FALSE;
+            else if (nlits == 1) {
+               out->kind     = RT_TC_COND_BIT_MASK;
+               out->nargs    = 1;
+               out->sigs[0]  = lsigs[0];
+               out->masks[0] = lmasks[0];
+            }
+            else {
+               out->kind  = is_and ? RT_TC_COND_AND : RT_TC_COND_OR;
+               out->nargs = nlits;
+               for (uint8_t i = 0; i < nlits; i++) {
+                  out->sigs[i]  = lsigs[i];
+                  out->masks[i] = lmasks[i];
+               }
+            }
+            return true;
+         }
+         return false;
+      }
+
+      if (bop == V_BINARY_LOG_EQ || bop == V_BINARY_CASE_EQ
+          || bop == V_BINARY_LOG_NEQ || bop == V_BINARY_CASE_NEQ) {
+         uint16_t s0 = 0, s1 = 0;
+         if (tc_add_sig(g, vlog_left(expr), false, true, false, sigs, &s0)
+             && tc_add_sig(g, vlog_right(expr), false, true, false, sigs, &s1)) {
+            out->kind    = RT_TC_COND_EQ_SIG;
+            out->sigs[0] = s0;
+            out->sigs[1] = s1;
+            switch (bop) {
+            case V_BINARY_LOG_EQ:   out->nargs = RT_TC_EQ_LOG; break;
+            case V_BINARY_CASE_EQ:  out->nargs = RT_TC_EQ_CASE; break;
+            case V_BINARY_LOG_NEQ:  out->nargs = RT_TC_NE_LOG; break;
+            case V_BINARY_CASE_NEQ: out->nargs = RT_TC_NE_CASE; break;
+            default:                break;
+            }
+            return true;
+         }
+      }
+   }
+
+   return false;
+}
+
+static uint8_t tc_edge_from_event(vlog_node_t ev, vlog_node_t *term_out)
+{
+   vlog_node_t sig = vlog_param(ev, 0);
+   if (vlog_kind(sig) == V_EVENT) {
+      *term_out = vlog_value(sig);
+      switch (vlog_subkind(sig)) {
+      case V_EVENT_POSEDGE: return RT_TC_EDGE_POSEDGE;
+      case V_EVENT_NEGEDGE: return RT_TC_EDGE_NEGEDGE;
+      case V_EVENT_EDGE:    return RT_TC_EDGE_EDGE;
+      default:              return RT_TC_EDGE_LEVEL;
+      }
+   }
+   *term_out = sig;
+   return RT_TC_EDGE_LEVEL;
+}
+
+static uint8_t tc_opposite_edge(uint8_t edge)
+{
+   switch (edge) {
+   case RT_TC_EDGE_POSEDGE: return RT_TC_EDGE_NEGEDGE;
+   case RT_TC_EDGE_NEGEDGE: return RT_TC_EDGE_POSEDGE;
+   default:                 return RT_TC_EDGE_EDGE;
+   }
+}
+
+static void vlog_lower_tcheck_stage(vlog_gen_t *g, vlog_node_t body,
+                                    tree_t trans, mir_value_t tcheck_slots_ptr,
+                                    hset_t **handled_out)
+{
+   const int nstmts = tree_stmts(trans);
+   bool any_tc = false;
+   for (int i = 0; i < nstmts && !any_tc; i++) {
+      tree_t w = tree_stmt(trans, i);
+      if (tree_kind(w) == T_VERILOG && vlog_kind(tree_vlog(w)) == V_TCHECK)
+         any_tc = true;
+   }
+   if (!any_tc)
+      return;
+
+   const bool has_sdf_slots = !!(vlog_flags(body) & VLOG_F_SDF_TCHECK)
+      && !mir_is_null(tcheck_slots_ptr);
+   tcheck_layout_t tl = { 0 };
+   if (has_sdf_slots)
+      vlog_tcheck_layout_build(body, &tl);
+
+   const int sel = opt_get_int(OPT_DELAY_SELECT);
+
+   A(rt_tcheck_entry_desc_t) entries = AINIT;
+   A(vlog_node_t) entry_nodes = AINIT;
+   tc_sig_list_t sigs = AINIT;
+
+   for (int i = 0; i < nstmts; i++) {
+      tree_t wrap = tree_stmt(trans, i);
+      if (tree_kind(wrap) != T_VERILOG)
+         continue;
+
+      vlog_node_t tc = tree_vlog(wrap);
+      if (vlog_kind(tc) != V_TCHECK)
+         continue;
+
+      const vlog_tcheck_kind_t tk = vlog_subkind(tc);
+      switch (tk) {
+      case V_TCHECK_SETUP:
+      case V_TCHECK_HOLD:
+      case V_TCHECK_RECOVERY:
+      case V_TCHECK_REMOVAL:
+      case V_TCHECK_SETUPHOLD:
+      case V_TCHECK_RECREM:
+      case V_TCHECK_SKEW:
+      case V_TCHECK_WIDTH:
+      case V_TCHECK_PERIOD:
+         break;
+      default:
+         continue;
+      }
+
+      const unsigned saved_sigs = sigs.count;
+      rt_tcheck_entry_desc_t ed = {
+         .kind      = (uint8_t)tk,
+         .lim0_slot = RT_TC_NO_SLOT,
+         .lim1_slot = RT_TC_NO_SLOT,
+      };
+
+      bool ok = true;
+      if (tk == V_TCHECK_WIDTH || tk == V_TCHECK_PERIOD) {
+         vlog_node_t v_ev = vlog_param(tc, 0);
+         vlog_node_t term = NULL;
+         ed.ev0_edge = tc_edge_from_event(v_ev, &term);
+         ed.ev1_edge = (tk == V_TCHECK_WIDTH)
+            ? tc_opposite_edge(ed.ev0_edge) : ed.ev0_edge;
+         const bool is_edge = (ed.ev0_edge != RT_TC_EDGE_LEVEL);
+         ok = tc_add_sig(g, term, is_edge, false, true, &sigs, &ed.ev0_sig);
+         ed.ev1_sig = ed.ev0_sig;
+         if (ok) {
+            vlog_node_t c0 = vlog_params(v_ev) > 1 ? vlog_param(v_ev, 1) : NULL;
+            ok = tc_encode_cond(g, c0, &sigs, &ed.ev0_cond);
+            ed.ev1_cond = ed.ev0_cond;
+         }
+      }
+      else {
+         const int i0 = (tk == V_TCHECK_REMOVAL) ? 1 : 0;
+         const int i1 = (tk == V_TCHECK_REMOVAL) ? 0 : 1;
+         vlog_node_t v0 = vlog_param(tc, i0);
+         vlog_node_t v1 = vlog_param(tc, i1);
+         vlog_node_t t0 = NULL, t1 = NULL;
+         ed.ev0_edge = tc_edge_from_event(v0, &t0);
+         ed.ev1_edge = tc_edge_from_event(v1, &t1);
+         ok = tc_add_sig(g, t0, ed.ev0_edge != RT_TC_EDGE_LEVEL,
+                         false, true, &sigs, &ed.ev0_sig)
+            && tc_add_sig(g, t1, ed.ev1_edge != RT_TC_EDGE_LEVEL,
+                          false, true, &sigs, &ed.ev1_sig);
+         if (ok) {
+            vlog_node_t c0 = vlog_params(v0) > 1 ? vlog_param(v0, 1) : NULL;
+            vlog_node_t c1 = vlog_params(v1) > 1 ? vlog_param(v1, 1) : NULL;
+            ok = tc_encode_cond(g, c0, &sigs, &ed.ev0_cond)
+               && tc_encode_cond(g, c1, &sigs, &ed.ev1_cond);
+         }
+      }
+
+      // Timestamp / timecheck conditions (IEEE 1800-2017 31.9.2):
+      // runtime already implements ts_cond/tc_cond; default to NONE here.
+      ed.ts_cond.kind = RT_TC_COND_NONE;
+      ed.tc_cond.kind = RT_TC_COND_NONE;
+
+      // Optional notifier (must be a simple 1-bit local V_VAR_DECL)
+      if (ok) {
+         vlog_node_t ntf = vlog_tcheck_notifier(tc);
+         if (ntf != NULL) {
+            vlog_node_t tgt = vlog_target(ntf);
+            if (vlog_kind(tgt) != V_REF || !vlog_has_ref(tgt)
+                || vlog_kind(vlog_ref(tgt)) != V_VAR_DECL
+                || !tc_add_sig(g, tgt, false, true, false, &sigs, &ed.ntf_sig)
+                || sigs.items[ed.ntf_sig].is_vhdl)
+               ok = false;
+            else
+               ed.has_notifier = 1;
+         }
+      }
+
+      // Resolve limit slots (per-instance SDF) or inline constants
+      if (ok) {
+         const tcheck_entry_t *ce = NULL;
+         if (has_sdf_slots) {
+            for (unsigned k = 0; k < tl.checks.count; k++) {
+               if (tl.checks.items[k].tc == tc) {
+                  ce = &(tl.checks.items[k]);
+                  break;
+               }
+            }
+         }
+
+         if (tk == V_TCHECK_SETUPHOLD || tk == V_TCHECK_RECREM) {
+            const bool recrem = (tk == V_TCHECK_RECREM);
+            if (ce != NULL) {
+               ed.lim0_slot = (uint16_t)(ce->slot0 + (recrem ? 1u : 0u));
+               ed.lim1_slot = (uint16_t)(ce->slot0 + (recrem ? 0u : 1u));
+            }
+            else {
+               int64_t setup = 0, hold = 0;
+               ok = ps_eval_const_time_ex(g, tc, vlog_param(tc, recrem ? 3 : 2),
+                                          sel, true, &setup)
+                  && ps_eval_const_time_ex(g, tc, vlog_param(tc, recrem ? 2 : 3),
+                                           sel, true, &hold);
+               ed.lim0_const = setup;
+               ed.lim1_const = hold;
+            }
+         }
+         else if (tk == V_TCHECK_WIDTH) {
+            int64_t thr = 0;
+            ok = ps_eval_const_time_ex(g, tc, vlog_param(tc, 2),
+                                       sel, false, &thr);
+            ed.lim1_const = thr;
+            if (ok) {
+               if (ce != NULL)
+                  ed.lim0_slot = (uint16_t)ce->slot0;
+               else
+                  ok = ps_eval_const_time_ex(g, tc, vlog_param(tc, 1),
+                                             sel, false, &ed.lim0_const);
+            }
+         }
+         else {
+            const int lim_p = (tk == V_TCHECK_PERIOD) ? 1 : 2;
+            if (ce != NULL)
+               ed.lim0_slot = (uint16_t)ce->slot0;
+            else
+               ok = ps_eval_const_time_ex(g, tc, vlog_param(tc, lim_p),
+                                          sel, false, &ed.lim0_const);
+         }
+      }
+
+      if (!ok) {
+         sigs.count = saved_sigs;
+         continue;
+      }
+
+      APUSH(entries, ed);
+      APUSH(entry_nodes, tc);
+      if (*handled_out == NULL)
+         *handled_out = hset_new(16);
+      hset_insert(*handled_out, tc);
+   }
+
+   if (entries.count > 0) {
+      const size_t shape_raw = sizeof(rt_tcheck_shape_hdr_t)
+         + entries.count * sizeof(rt_tcheck_entry_desc_t)
+         + sigs.count * sizeof(rt_tcheck_sig_desc_t);
+      const size_t s_nwords = (shape_raw + 7) / 8;
+      uint64_t *s_words = xcalloc_array(MAX(s_nwords, 1), sizeof(uint64_t));
+
+      uint8_t *p = (uint8_t *)s_words;
+      rt_tcheck_shape_hdr_t shdr = {
+         .nchecks = entries.count,
+         .nsigs   = sigs.count,
+         .nslots  = has_sdf_slots ? tl.nslots : 0u,
+         .flags   = 0,
+      };
+      memcpy(p, &shdr, sizeof(shdr));
+      p += sizeof(shdr);
+
+      memcpy(p, entries.items, entries.count * sizeof(rt_tcheck_entry_desc_t));
+      p += entries.count * sizeof(rt_tcheck_entry_desc_t);
+
+      rt_tcheck_sig_desc_t *sdescs = (rt_tcheck_sig_desc_t *)p;
+      for (unsigned i = 0; i < sigs.count; i++) {
+         sdescs[i] = (rt_tcheck_sig_desc_t){
+            .is_vhdl    = sigs.items[i].is_vhdl,
+            .is_watched = sigs.items[i].is_watched,
+         };
+      }
+
+      mir_unit_t *mu = g->mu;
+      mir_type_t t_word = mir_int_type(mu, INT64_MIN, INT64_MAX);
+      mir_type_t t_offset = mir_offset_type(mu);
+      mir_type_t t_ptr = mir_pointer_type(mu, mir_int_type(mu, 0, 255));
+      mir_type_t t_slots_ptr = mir_pointer_type(mu, mir_time_type(mu));
+
+      mir_value_t *scvals = xmalloc_array(MAX(s_nwords, 1), sizeof(mir_value_t));
+      for (size_t i = 0; i < s_nwords; i++)
+         scvals[i] = mir_const(mu, t_word, (int64_t)s_words[i]);
+      mir_value_t shape_addr = mir_build_address_of(
+         mu, mir_const_array(mu, mir_carray_type(mu, s_nwords, t_word),
+                             scvals, s_nwords));
+
+      mir_value_t slots_arg = has_sdf_slots
+         ? tcheck_slots_ptr : mir_build_null(mu, t_slots_ptr);
+      mir_value_t new_args[] = {
+         shape_addr, mir_const(mu, t_offset, (int64_t)shape_raw), slots_arg,
+      };
+      mir_value_t stage = mir_build_fcall(
+         mu, ident_new("__nvc_tcheck_stage_new"), t_ptr, MIR_NULL_STAMP,
+         new_args, ARRAY_LEN(new_args));
+
+      for (uint32_t s = 0; s < sigs.count; s++) {
+         mir_value_t sref = mir_build_array_ref(
+            mu, sigs.items[s].sig, mir_const(mu, t_offset, sigs.items[s].off));
+         mir_value_t s_args[] = {
+            stage, mir_const(mu, t_offset, s), sref,
+            mir_const(mu, t_offset, sigs.items[s].cnt),
+         };
+         mir_value_t r = mir_build_fcall(
+            mu, ident_new("__nvc_tcheck_stage_add_sig"), t_offset,
+            MIR_NULL_STAMP, s_args, ARRAY_LEN(s_args));
+         mir_build_consume(mu, r);
+      }
+
+      for (uint32_t c = 0; c < entry_nodes.count; c++) {
+         mir_value_t locus = mir_build_debug_locus(
+            mu, vlog_to_object(entry_nodes.items[c]));
+         mir_value_t l_args[] = { stage, mir_const(mu, t_offset, c), locus };
+         mir_value_t r = mir_build_fcall(
+            mu, ident_new("__nvc_tcheck_stage_set_locus"), t_offset,
+            MIR_NULL_STAMP, l_args, ARRAY_LEN(l_args));
+         mir_build_consume(mu, r);
+      }
+
+      mir_value_t f_args[] = { stage };
+      mir_value_t r = mir_build_fcall(
+         mu, ident_new("__nvc_tcheck_stage_finish"), t_offset,
+         MIR_NULL_STAMP, f_args, ARRAY_LEN(f_args));
+      mir_build_consume(mu, r);
+
+      free(scvals);
+      free(s_words);
+   }
+
+   ACLEAR(entries);
+   ACLEAR(entry_nodes);
+   ACLEAR(sigs);
+   if (has_sdf_slots)
+      vlog_tcheck_layout_free(&tl);
 }
 
 static void vlog_lower_path_cond_deferred(mir_unit_t *mu, object_t *obj)
