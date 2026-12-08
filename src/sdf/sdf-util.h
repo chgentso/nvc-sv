@@ -227,6 +227,7 @@ struct _sdf_file {
    unsigned     ncells, maxcells;
    sdf_srec_t  *recs;
    unsigned     nrecs, maxrecs;
+   unsigned     eof_parens;  // Closing parentheses missing at the end
    int64_t     *vals;
    unsigned     nvals, maxvals;
    sdf_port_t  *ports;      // Index 0 unused

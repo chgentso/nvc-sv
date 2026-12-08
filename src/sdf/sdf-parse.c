@@ -43,6 +43,33 @@ static parse_state_t state;
    EXTEND(s);                                            \
    state.start_loc = LOC_INVALID;                        \
 
+// Some tools write files that stop before the closing parentheses of the
+// last entries.  A premature end of file is only forgiven where a closing
+// parenthesis is wanted: whatever else is missing is an error as usual.
+static token_t last_lexed;
+
+static token_t sdf_yylex(void)
+{
+   const token_t tok = processed_yylex();
+   if (tok != tEOF)
+      last_lexed = tok;
+   return tok;
+}
+
+static bool sdf_consume(token_t tok)
+{
+   // Only when the file ends right after a closing parenthesis
+   if (tok == tRPAREN && peek() == tEOF && last_lexed == tRPAREN) {
+      sdf_file->eof_parens++;
+      return true;
+   }
+
+   return parse_consume(&state, tok);
+}
+
+#undef consume
+#define consume(tok) sdf_consume(tok)
+
 #define PARSE_MIN_DELAYS      (!!(sdf_file->min_max_spec & S_F_MIN_VALUES))
 #define PARSE_TYP_DELAYS      (!!(sdf_file->min_max_spec & S_F_TYP_VALUES))
 #define PARSE_MAX_DELAYS      (!!(sdf_file->min_max_spec & S_F_MAX_VALUES))
@@ -2450,5 +2477,6 @@ void reset_sdf_parser(void)
 {
    state.n_correct = RECOVER_THRESH;
    state.tokenq_head = state.tokenq_tail = 0;
-   state.lex_fn = processed_yylex;
+   state.lex_fn = sdf_yylex;
+   last_lexed = tEOF;
 }

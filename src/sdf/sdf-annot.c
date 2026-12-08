@@ -96,7 +96,7 @@ typedef struct {
 
 typedef enum {
    D_FILE, D_INSTANCE, D_CELLTYPE, D_NOPATH, D_NOCHECK, D_NOPORT, D_COND,
-   D_NEG, D_UNSUP, D_NOAPPLY, D_NUM
+   D_NEG, D_UNSUP, D_NOAPPLY, D_TRUNC, D_NUM
 } diag_class_t;
 
 struct _sdf_annot {
@@ -659,7 +659,7 @@ static const char *const diag_names[D_NUM] = {
    "unreadable file", "instance not found", "cell type mismatch",
    "no matching path", "no matching timing check", "no matching port",
    "condition mismatch", "negative value", "unsupported construct",
-   "matched but not applied",
+   "matched but not applied", "truncated file",
 };
 
 static void annot_diag(sdf_annot_t *a, diag_class_t c, const char *fmt, ...)
@@ -817,6 +817,11 @@ static bool annot_load(sdf_annot_t *a, const char *file, ident_t scope,
          annot_diag(a, D_FILE, "cannot read SDF file %s", file);
       return false;
    }
+
+   if (sdf->eof_parens > 0)
+      annot_diag(a, D_TRUNC, "unexpected end of file: %u closing "
+                 "parenthes%s assumed", sdf->eof_parens,
+                 sdf->eof_parens == 1 ? "is" : "es");
 
    if (scale != NULL) {
       // min:typ:max factors, of which the member that is used applies

@@ -3922,6 +3922,7 @@ sdf_annot2      shell
 sdf_annot3      shell
 sdf_wrap1       shell
 sdf_apply1      shell
+sdf_trunc1      shell
 vlog_tchk_sh1   shell
 vlog_tchk_wps1  shell
 vlog_tchk_edge1 shell
