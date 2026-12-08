@@ -982,6 +982,30 @@ static bool init_block_ok(const analyze_ctx_t *ctx, vlog_node_t s)
    return ok;
 }
 
+static bool vlog_fmt_has_strength(vlog_node_t v)
+{
+   number_t n = vlog_number(v);
+   const int len = number_width(n) / 8;
+   for (int i = len - 1; i >= 0; i--) {
+      if (number_byte(n, i) != '%')
+         continue;
+      if (--i < 0)
+         break;
+      uint8_t c = number_byte(n, i);
+      if (c == '%')
+         continue;
+      while (i >= 0 && (c == '-' || c == '+' || c == ' '
+                        || (c >= '0' && c <= '9'))) {
+         if (--i < 0)
+            return false;
+         c = number_byte(n, i);
+      }
+      if (c == 'v' || c == 'V')
+         return true;
+   }
+   return false;
+}
+
 static void collect_stmt_writes_ext_rec(analyze_ctx_t *ctx, vlog_node_t stmt,
                                         hset_t *seen_tasks)
 {
@@ -1015,6 +1039,24 @@ static void collect_stmt_writes_ext_rec(analyze_ctx_t *ctx, vlog_node_t stmt,
                   || id == ident_new("$swriteh")) {
             if (np >= 1)
                scan_lvalue_refs(ctx, vlog_param(stmt, 0), false, true, false, NULL);
+         }
+         // A %v strength format reads the kernel net's strength bits, which
+         // svsim's 4-state deposit does not carry: keep its drivers in kernel.
+         bool has_v = false;
+         for (unsigned i = 0; i < np && !has_v; i++) {
+            vlog_node_t p = vlog_param(stmt, i);
+            if (vlog_kind(p) == V_STRING && vlog_fmt_has_strength(p))
+               has_v = true;
+         }
+         if (has_v) {
+            ref_scan_t rs = {
+               .ctx              = ctx,
+               .mark_ext_read    = true,
+               .mark_ext_written = true,
+               .force_reason     = ISIG_EJ_NETTYPE,
+            };
+            for (unsigned i = 0; i < np; i++)
+               vlog_visit(vlog_param(stmt, i), scan_refs_cb, &rs);
          }
       }
       break;
