@@ -358,6 +358,7 @@ typedef struct _rt_watch {
    bool            inline_svsim_input;
    bool            owns_user;     // user_data is released with the watch
    bool            track_range;   // Record the nexuses which had events
+   uint8_t         edge_filter;   // 1=posedge-only, 2=negedge-only (unpacked 1b)
    uint32_t        range_lo;      // First element of those nexuses
    uint32_t        range_hi;      // One past the last
    rt_signal_t    *signals[];
