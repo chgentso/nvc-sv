@@ -53868,14 +53868,8 @@ static mir_value_t vlog_lower_tcheck_slots(vlog_gen_t *g, vlog_node_t body,
          delayable[s] = tl.sigs.items[s].delayable;
 
       double *dly_out = xcalloc_array(tl.sigs.count, sizeof(double));
-      const bool ok = vlog_dly_solve(dchecks.items, dchecks.count,
-                                     delayable, tl.sigs.count, dly_out);
-      if (!ok) {
-         warn_at(vlog_loc(body), "the negative limits of the timing checks "
-                 "of this specify block cannot be met by delaying the "
-                 "reference and data signals: the delayed signals are "
-                 "copies without delay");
-      }
+      (void)vlog_dly_solve(dchecks.items, dchecks.count,
+                           delayable, tl.sigs.count, dly_out);
 
       for (unsigned s = 0; s < tl.sigs.count; s++)
          slots[tl.nlimit_slots + s] =
