@@ -2304,10 +2304,18 @@ static void chk_generic(check_ctx_t *c, const char *what, tree_t t)
          return;
       }
    }
-   if (k == T_FCALL || k == T_PCALL)
-      c->reason = istr(ident_sprintf("%s %s %s", what, tree_kind_str(k),
-                                     istr(tree_ident(t))));
-   else if (k == T_REF && tree_has_ref(t) && tree_ref(t) != NULL)
+   if (k == T_FCALL || k == T_PCALL) {
+      ident_t id = tree_has_ident(t) ? tree_ident(t)
+         : (tree_has_ref(t) && tree_ref(t) != NULL
+            && tree_has_ident(tree_ref(t)) ? tree_ident(tree_ref(t)) : NULL);
+      if (id != NULL)
+         c->reason = istr(ident_sprintf("%s %s %s", what, tree_kind_str(k),
+                                        istr(id)));
+      else
+         c->reason = istr(ident_sprintf("%s %s", what, tree_kind_str(k)));
+   }
+   else if (k == T_REF && tree_has_ref(t) && tree_ref(t) != NULL
+            && tree_has_ident(t))
       c->reason = istr(ident_sprintf("%s T_REF %s %s", what,
                                      tree_kind_str(tree_kind(tree_ref(t))),
                                      istr(tree_ident(t))));
