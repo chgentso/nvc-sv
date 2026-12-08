@@ -41,6 +41,7 @@
 #include "rt/crv.h"
 #include "rt/mtprof.h"
 #include "rt/pathstage.h"
+#include "rt/tcheckstage.h"
 #include "rt/random.h"
 #include "rt/rorder.h"
 #include "rt/structs.h"
@@ -61,10 +62,13 @@
 
 typedef struct _rt_callback rt_callback_t;
 typedef struct _rt_path_stage rt_path_stage_t;
+typedef struct _rt_tcheck_stage rt_tcheck_stage_t;
+typedef struct _rt_tcheck_hub rt_tcheck_hub_t;
 typedef struct _rt_s0_stats rt_s0_stats_t;
 
 static void path_stage_reset_all(rt_model_t *m, bool late);
 static void path_stage_free_all(rt_model_t *m);
+static void tcheck_stage_free_all(rt_model_t *m);
 static rt_s0_stats_t *s0_stats_new(void) __attribute__((noinline, cold));
 static void s0_stats_count_proc(rt_s0_stats_t *s0, const rt_proc_t *proc)
    __attribute__((noinline, cold));
@@ -384,6 +388,9 @@ typedef struct _rt_model {
    A(sva_t *)         sva_verify_active;
    bool               checker_verify;
    rt_s0_stats_t     *s0_stats;
+   A(rt_tcheck_stage_t *) tcheck_stages;
+   A(rt_tcheck_hub_t *)   tcheck_hubs;
+   hash_t            *tcheck_hub_map;
 } rt_model_t;
 
 #define FMT_VALUES_SZ   128
@@ -1381,6 +1388,7 @@ void model_free(rt_model_t *m)
       free(it);
    }
 
+   tcheck_stage_free_all(m);
    path_stage_free_all(m);
 
    for (int i = 0; i < ARRAY_LEN(m->phase_cbs); i++) {
@@ -15841,6 +15849,560 @@ void x_path_stage_finish(void *stage)
    }
 
    APUSH(m->path_stages, st);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Table-driven C runtime timing-check stage (IEEE 1800-2017 Clause 31)
+
+typedef struct {
+   rt_signal_t *sig;
+   rt_nexus_t  *nexus;
+   uint32_t     offset;
+   uint32_t     count;
+} rt_tcheck_sig_t;
+
+typedef struct {
+   int64_t   lim0;           // SETUPHOLD/RECREM: setup; others: limit
+   int64_t   lim1;           // SETUPHOLD/RECREM: hold; WIDTH: threshold
+   int64_t   stamp0;         // ref or stamp timestamp
+   int64_t   stamp1;         // data timestamp (SETUPHOLD/RECREM)
+   int64_t   last_eval_now;  // Deduplication within same (now, iteration)
+   uint32_t  last_eval_iter;
+   uint8_t   have0;
+   uint8_t   have1;
+   uint8_t   active;
+   uint8_t   pad;
+   object_t *where;          // V_TCHECK locus for diagnostics
+} rt_tcheck_state_t;
+
+struct _rt_tcheck_stage {
+   const rt_tcheck_shape_hdr_t  *shdr;
+   const rt_tcheck_entry_desc_t *entries;
+   const rt_tcheck_sig_desc_t   *sdescs;
+   rt_scope_t                   *scope;
+   rt_tcheck_sig_t              *sigs;
+   rt_tcheck_state_t            *states;
+   bool                          any_active;
+};
+
+typedef struct {
+   rt_tcheck_stage_t *stage;
+   uint32_t           check_idx;
+} rt_tcheck_target_t;
+
+struct _rt_tcheck_hub {
+   rt_signal_t          *sig;
+   rt_nexus_t           *nexus;
+   uint32_t              offset;
+   uint32_t              count;
+   uint8_t               is_vhdl;
+   uint8_t               pad[3];
+   rt_tcheck_hub_t      *next;
+   rt_watch_t           *watch;
+   A(rt_tcheck_target_t) pos_targets;
+   A(rt_tcheck_target_t) neg_targets;
+   A(rt_tcheck_target_t) lvl_targets;
+};
+
+static inline bool tc_sig_event_now(rt_nexus_t *n, uint32_t count, uint64_t now)
+{
+   if (likely(n->width >= count))
+      return n->last_event == now;
+
+   int32_t rem = (int32_t)count;
+   for (; rem > 0; n = n->chain) {
+      if (n->last_event == now)
+         return true;
+      rem -= n->width;
+   }
+   return false;
+}
+
+static inline bool tc_event_occurred(const rt_tcheck_stage_t *st, uint16_t sidx,
+                                     uint8_t edge, uint64_t now)
+{
+   const rt_tcheck_sig_t *s = &(st->sigs[sidx]);
+   if (!tc_sig_event_now(s->nexus, s->count, now))
+      return false;
+
+   if (edge == RT_TC_EDGE_LEVEL)
+      return true;
+
+   const bool is_vhdl = st->sdescs[sidx].is_vhdl;
+   const uint8_t cur = pd_read_bit(s->sig, s->offset, is_vhdl);
+   const uint8_t old = pd_read_last_bit(s->sig, s->offset, is_vhdl);
+   switch (edge) {
+   case RT_TC_EDGE_POSEDGE:
+      return pd_match_edge(true, old, cur);
+   case RT_TC_EDGE_NEGEDGE:
+      return pd_match_edge(false, old, cur);
+   default:
+      return pd_match_edge(true, old, cur) || pd_match_edge(false, old, cur);
+   }
+}
+
+static inline bool tc_eval_cond(const rt_tcheck_stage_t *st,
+                                const rt_tcheck_cond_t *c)
+{
+   switch (c->kind) {
+   case RT_TC_COND_NONE:
+      return true;
+   case RT_TC_COND_FALSE:
+      return false;
+   case RT_TC_COND_BIT_MASK: {
+      const uint16_t si = c->sigs[0];
+      const rt_tcheck_sig_t *s = &(st->sigs[si]);
+      const uint8_t v = pd_read_bit(s->sig, s->offset, st->sdescs[si].is_vhdl);
+      return ((c->masks[0] >> v) & 1u) != 0;
+   }
+   case RT_TC_COND_AND:
+      for (uint8_t i = 0; i < c->nargs; i++) {
+         const uint16_t si = c->sigs[i];
+         const rt_tcheck_sig_t *s = &(st->sigs[si]);
+         const uint8_t v = pd_read_bit(s->sig, s->offset, st->sdescs[si].is_vhdl);
+         if (((c->masks[i] >> v) & 1u) == 0)
+            return false;
+      }
+      return true;
+   case RT_TC_COND_OR:
+      for (uint8_t i = 0; i < c->nargs; i++) {
+         const uint16_t si = c->sigs[i];
+         const rt_tcheck_sig_t *s = &(st->sigs[si]);
+         const uint8_t v = pd_read_bit(s->sig, s->offset, st->sdescs[si].is_vhdl);
+         if (((c->masks[i] >> v) & 1u) != 0)
+            return true;
+      }
+      return false;
+   case RT_TC_COND_EQ_SIG: {
+      const uint16_t s0 = c->sigs[0], s1 = c->sigs[1];
+      const uint8_t va = pd_read_bit(st->sigs[s0].sig, st->sigs[s0].offset,
+                                     st->sdescs[s0].is_vhdl);
+      const uint8_t vb = pd_read_bit(st->sigs[s1].sig, st->sigs[s1].offset,
+                                     st->sdescs[s1].is_vhdl);
+      switch (c->nargs) {
+      case RT_TC_EQ_LOG:  return va <= 1 && vb <= 1 && va == vb;
+      case RT_TC_EQ_CASE: return va == vb;
+      case RT_TC_NE_LOG:  return va <= 1 && vb <= 1 && va != vb;
+      case RT_TC_NE_CASE: return va != vb;
+      default:            return false;
+      }
+   }
+   default:
+      should_not_reach_here();
+   }
+}
+
+__attribute__((noinline, cold))
+static void tcheck_report_violation(rt_model_t *m, const rt_tcheck_stage_t *st,
+                                    const rt_tcheck_entry_desc_t *ed,
+                                    const rt_tcheck_state_t *cs,
+                                    int64_t stamp, int64_t limit)
+{
+   diag_t *d = diag_new(DIAG_ERROR, &(cs->where->loc));
+
+   static const char *names[] = {
+      [V_TCHECK_SETUP]     = "$setup",
+      [V_TCHECK_HOLD]      = "$hold",
+      [V_TCHECK_RECOVERY]  = "$recovery",
+      [V_TCHECK_REMOVAL]   = "$removal",
+      [V_TCHECK_SETUPHOLD] = "$setuphold",
+      [V_TCHECK_RECREM]    = "$recrem",
+      [V_TCHECK_SKEW]      = "$skew",
+      [V_TCHECK_WIDTH]     = "$width",
+      [V_TCHECK_PERIOD]    = "$period",
+   };
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   get_instance_name(st->scope, tb);
+
+   char stamp_buf[32], now_buf[32], limit_buf[32];
+   fmt_time_r(stamp_buf, sizeof(stamp_buf), stamp, "");
+   fmt_time_r(now_buf, sizeof(now_buf), model_now(m, NULL), "");
+   fmt_time_r(limit_buf, sizeof(limit_buf), limit, "");
+
+   diag_printf(d, "timing check violation: %s(%s, %s, %s)",
+               names[ed->kind], stamp_buf, now_buf, limit_buf);
+   diag_hint(d, NULL, "instance '%s'", tb_get(tb));
+
+   emit_vhdl_diag(d, SEVERITY_ERROR);
+
+   if (ed->has_notifier) {
+      const rt_tcheck_sig_t *ns = &(st->sigs[ed->ntf_sig]);
+      const uint8_t cur = pd_read_bit(ns->sig, ns->offset, false);
+      if (cur != 2u) {   // 1'bz stays 1'bz (IEEE 1800-2017 31.6)
+         const uint8_t nv = (cur == 0u) ? 1u : 0u;
+         if (ns->sig->shared.flags & SIG_F_PACKED) {
+            const uint32_t sflags = PACK_SRC_SCALAR
+               | ((ns->sig->shared.flags & SIG_F_PACKED4) ? 0u : PACK_SRC_VEC2);
+            x_deposit_packed(&(ns->sig->shared), ns->offset, 1, nv, 0, sflags);
+         }
+         else {
+            uint8_t byte = nv;
+            x_deposit_signal(&(ns->sig->shared), ns->offset, 1, &byte);
+         }
+      }
+   }
+}
+
+static inline void tcheck_eval_one(rt_model_t *m, rt_tcheck_stage_t *st,
+                                   uint32_t idx, uint64_t now, uint32_t iter)
+{
+   rt_tcheck_state_t *cs = &(st->states[idx]);
+   if (cs->last_eval_now == (int64_t)now && cs->last_eval_iter == iter)
+      return;
+   cs->last_eval_now  = (int64_t)now;
+   cs->last_eval_iter = iter;
+
+   const rt_tcheck_entry_desc_t *ed = &(st->entries[idx]);
+   const int64_t inow = (int64_t)now;
+
+   if (likely(ed->kind == V_TCHECK_SETUPHOLD || ed->kind == V_TCHECK_RECREM)) {
+      const bool ref_now = tc_event_occurred(st, ed->ev0_sig, ed->ev0_edge, now)
+         && tc_eval_cond(st, &(ed->ev0_cond));
+      const bool data_now = tc_event_occurred(st, ed->ev1_sig, ed->ev1_edge, now)
+         && tc_eval_cond(st, &(ed->ev1_cond));
+      if (!ref_now && !data_now)
+         return;
+
+      const bool ts = tc_eval_cond(st, &(ed->ts_cond));
+      const bool tc = tc_eval_cond(st, &(ed->tc_cond));
+      const bool check_ok = (ref_now && data_now) ? (ts && tc) : tc;
+
+      const int64_t old_ref  = cs->stamp0;
+      const int64_t old_data = cs->stamp1;
+      const int64_t ref_time  = ref_now ? inow : old_ref;
+      const int64_t data_time = data_now ? inow : old_data;
+      const bool have_ref  = ref_now || cs->have0;
+      const bool have_data = data_now || cs->have1;
+
+      if (check_ok && have_ref && have_data) {
+         const int64_t setup = cs->lim0;
+         const int64_t hold  = cs->lim1;
+         const int64_t diff  = data_time - ref_time;
+         const int64_t lo    = -setup;
+         const bool lo_ok = (setup > 0) ? (diff > lo) : (diff >= lo);
+         if (unlikely(lo_ok && diff < hold)) {
+            const int64_t stamp_disp = ref_now ? data_time : ref_time;
+            const int64_t limit_disp = (diff < 0) ? setup : hold;
+            tcheck_report_violation(m, st, ed, cs, stamp_disp, limit_disp);
+         }
+      }
+
+      if (ref_now && ts) {
+         cs->stamp0 = inow;
+         cs->have0  = 1;
+      }
+      if (data_now && ts) {
+         cs->stamp1 = inow;
+         cs->have1  = 1;
+      }
+      return;
+   }
+
+   const bool stamp_cond = tc_event_occurred(st, ed->ev0_sig, ed->ev0_edge, now)
+      && tc_eval_cond(st, &(ed->ev0_cond));
+   const bool check_cond = tc_event_occurred(st, ed->ev1_sig, ed->ev1_edge, now)
+      && tc_eval_cond(st, &(ed->ev1_cond));
+
+   if (check_cond) {
+      const int64_t limit = cs->lim0;
+      switch (ed->kind) {
+      case V_TCHECK_SKEW: {
+         const int64_t stamp  = stamp_cond ? inow : cs->stamp0;
+         const bool    stamped = cs->have0 || stamp_cond;
+         if (unlikely(stamped && (inow - stamp) > limit))
+            tcheck_report_violation(m, st, ed, cs, stamp, limit);
+         break;
+      }
+      case V_TCHECK_WIDTH:
+      case V_TCHECK_PERIOD: {
+         if (cs->have0) {
+            const int64_t diff = inow - cs->stamp0;
+            bool viol = diff < limit;
+            if (ed->kind == V_TCHECK_WIDTH)
+               viol = viol && (diff > cs->lim1);
+            if (unlikely(viol))
+               tcheck_report_violation(m, st, ed, cs, cs->stamp0, limit);
+         }
+         break;
+      }
+      default: {
+         // $setup, $hold, $recovery, $removal
+         const bool fail_simul = (ed->kind == V_TCHECK_HOLD
+                                  || ed->kind == V_TCHECK_RECOVERY);
+         const int64_t stamp = cs->stamp0;
+         bool ok = !cs->have0 || (inow - stamp) >= limit;
+         int64_t stamp_disp = stamp;
+         if (fail_simul) {
+            if (stamp_cond && limit > 0)
+               ok = false;
+            if (stamp_cond)
+               stamp_disp = inow;
+         }
+         if (unlikely(!ok))
+            tcheck_report_violation(m, st, ed, cs, stamp_disp, limit);
+         break;
+      }
+      }
+   }
+
+   if (stamp_cond) {
+      cs->stamp0 = inow;
+      cs->have0  = 1;
+   }
+}
+
+static void tcheck_hub_cb(uint64_t now, rt_signal_t *signal,
+                          rt_watch_t *watch, void *user)
+{
+   rt_tcheck_hub_t *hub = user;
+   if (unlikely(!tc_sig_event_now(hub->nexus, hub->count, now)))
+      return;
+
+   rt_model_t *m = get_model();
+   const uint32_t iter = m->iteration;
+
+   if (hub->lvl_targets.count > 0) {
+      const rt_tcheck_target_t *items = hub->lvl_targets.items;
+      const unsigned n = hub->lvl_targets.count;
+      for (unsigned i = 0; i < n; i++)
+         tcheck_eval_one(m, items[i].stage, items[i].check_idx, now, iter);
+   }
+
+   if (hub->pos_targets.count > 0 || hub->neg_targets.count > 0) {
+      const uint8_t cur = pd_read_bit(hub->sig, hub->offset, hub->is_vhdl);
+      const uint8_t old = pd_read_last_bit(hub->sig, hub->offset, hub->is_vhdl);
+      if (hub->pos_targets.count > 0 && pd_match_edge(true, old, cur)) {
+         const rt_tcheck_target_t *items = hub->pos_targets.items;
+         const unsigned n = hub->pos_targets.count;
+         for (unsigned i = 0; i < n; i++)
+            tcheck_eval_one(m, items[i].stage, items[i].check_idx, now, iter);
+      }
+      if (hub->neg_targets.count > 0 && pd_match_edge(false, old, cur)) {
+         const rt_tcheck_target_t *items = hub->neg_targets.items;
+         const unsigned n = hub->neg_targets.count;
+         for (unsigned i = 0; i < n; i++)
+            tcheck_eval_one(m, items[i].stage, items[i].check_idx, now, iter);
+      }
+   }
+}
+
+static rt_tcheck_hub_t *tcheck_get_hub(rt_model_t *m, const rt_tcheck_sig_t *s,
+                                       uint8_t is_vhdl)
+{
+   if (m->tcheck_hub_map == NULL)
+      m->tcheck_hub_map = hash_new(64);
+
+   rt_tcheck_hub_t *head = hash_get(m->tcheck_hub_map, s->sig);
+   for (rt_tcheck_hub_t *h = head; h != NULL; h = h->next) {
+      if (h->offset == s->offset && h->count == s->count
+          && h->is_vhdl == is_vhdl)
+         return h;
+   }
+
+   rt_tcheck_hub_t *h = xcalloc(sizeof(rt_tcheck_hub_t));
+   h->sig     = s->sig;
+   h->nexus   = s->nexus;
+   h->offset  = s->offset;
+   h->count   = s->count;
+   h->is_vhdl = is_vhdl;
+   h->next    = head;
+
+   rt_watch_t *w = watch_new(m, tcheck_hub_cb, h, WATCH_POSTPONED, 1);
+   const bool packed = !!(s->sig->shared.flags & SIG_F_PACKED);
+   model_set_event_cb(m, s->sig, packed ? 0 : s->offset, s->count, w);
+   h->watch = w;
+
+   hash_put(m->tcheck_hub_map, s->sig, h);
+   APUSH(m->tcheck_hubs, h);
+   return h;
+}
+
+static void tcheck_hub_add_target(rt_tcheck_hub_t *h, uint8_t edge,
+                                  rt_tcheck_stage_t *st, uint32_t idx)
+{
+   const rt_tcheck_target_t tgt = { .stage = st, .check_idx = idx };
+   switch (edge) {
+   case RT_TC_EDGE_LEVEL:
+      APUSH(h->lvl_targets, tgt);
+      break;
+   case RT_TC_EDGE_POSEDGE:
+      APUSH(h->pos_targets, tgt);
+      break;
+   case RT_TC_EDGE_NEGEDGE:
+      APUSH(h->neg_targets, tgt);
+      break;
+   case RT_TC_EDGE_EDGE:
+      APUSH(h->pos_targets, tgt);
+      APUSH(h->neg_targets, tgt);
+      break;
+   }
+}
+
+static bool tcheck_is_inert(const rt_tcheck_entry_desc_t *ed,
+                            int64_t lim0, int64_t lim1)
+{
+   if (ed->ev0_cond.kind == RT_TC_COND_FALSE
+       || ed->ev1_cond.kind == RT_TC_COND_FALSE
+       || ed->ts_cond.kind == RT_TC_COND_FALSE
+       || ed->tc_cond.kind == RT_TC_COND_FALSE)
+      return true;
+
+   switch (ed->kind) {
+   case V_TCHECK_SETUPHOLD:
+   case V_TCHECK_RECREM: {
+      const __int128 sum = (__int128)lim0 + (__int128)lim1;
+      return (lim0 > 0) ? (sum <= 1) : (sum <= 0);
+   }
+   case V_TCHECK_SETUP:
+   case V_TCHECK_HOLD:
+   case V_TCHECK_RECOVERY:
+   case V_TCHECK_REMOVAL:
+   case V_TCHECK_PERIOD:
+      return lim0 <= 0;
+   case V_TCHECK_WIDTH:
+      return lim0 <= 0 || (__int128)lim0 <= (__int128)lim1 + 1;
+   case V_TCHECK_SKEW:
+      return false;
+   default:
+      return true;
+   }
+}
+
+static void tcheck_stage_free_all(rt_model_t *m)
+{
+   for (unsigned i = 0; i < m->tcheck_hubs.count; i++) {
+      rt_tcheck_hub_t *h = m->tcheck_hubs.items[i];
+      ACLEAR(h->pos_targets);
+      ACLEAR(h->neg_targets);
+      ACLEAR(h->lvl_targets);
+      free(h);
+   }
+   ACLEAR(m->tcheck_hubs);
+
+   if (m->tcheck_hub_map != NULL) {
+      hash_free(m->tcheck_hub_map);
+      m->tcheck_hub_map = NULL;
+   }
+
+   for (unsigned i = 0; i < m->tcheck_stages.count; i++) {
+      rt_tcheck_stage_t *st = m->tcheck_stages.items[i];
+      free(st->sigs);
+      free(st->states);
+      free(st);
+   }
+   ACLEAR(m->tcheck_stages);
+}
+
+void *x_tcheck_stage_new(const void *shape, size_t shape_size,
+                         const int64_t *slots)
+{
+   rt_model_t *m = get_model();
+   shape = path_blob_intern(m, shape, shape_size);
+
+   const rt_tcheck_shape_hdr_t *shdr = shape;
+   const rt_tcheck_entry_desc_t *entries =
+      (const rt_tcheck_entry_desc_t *)(shdr + 1);
+   const rt_tcheck_sig_desc_t *sdescs =
+      (const rt_tcheck_sig_desc_t *)(entries + shdr->nchecks);
+
+   rt_tcheck_stage_t *st = xcalloc(sizeof(rt_tcheck_stage_t));
+   st->shdr    = shdr;
+   st->entries = entries;
+   st->sdescs  = sdescs;
+   st->scope   = model_thread(m)->active_scope;
+   st->sigs    = shdr->nsigs > 0
+      ? xcalloc_array(shdr->nsigs, sizeof(rt_tcheck_sig_t)) : NULL;
+   st->states  = shdr->nchecks > 0
+      ? xcalloc_array(shdr->nchecks, sizeof(rt_tcheck_state_t)) : NULL;
+
+   bool any_active = false;
+   for (uint32_t i = 0; i < shdr->nchecks; i++) {
+      const rt_tcheck_entry_desc_t *ed = &(entries[i]);
+      const int64_t lim0 = (ed->lim0_slot != RT_TC_NO_SLOT && slots != NULL)
+         ? slots[ed->lim0_slot] : ed->lim0_const;
+      const int64_t lim1 = (ed->lim1_slot != RT_TC_NO_SLOT && slots != NULL)
+         ? slots[ed->lim1_slot] : ed->lim1_const;
+      const bool active = !tcheck_is_inert(ed, lim0, lim1);
+      if (active)
+         any_active = true;
+
+      st->states[i] = (rt_tcheck_state_t){
+         .lim0          = lim0,
+         .lim1          = lim1,
+         .last_eval_now = -1,
+         .active        = active ? 1u : 0u,
+      };
+   }
+
+   st->any_active = any_active;
+   return st;
+}
+
+void x_tcheck_stage_add_sig(void *stage, uint32_t idx, sig_shared_t *sig,
+                            uint32_t offset, uint32_t count)
+{
+   rt_tcheck_stage_t *st = stage;
+   if (!st->any_active)
+      return;
+   assert(idx < st->shdr->nsigs);
+
+   rt_model_t *m = get_model();
+   rt_signal_t *s = container_of(sig, rt_signal_t, shared);
+   if (unlikely((sig->flags & (SIG_F_ISLAND | SIG_F_OBSERVED)) == SIG_F_ISLAND))
+      rt_island_on_observer_attached(m, s);
+   sig->flags &= ~SIG_F_FAST_DIRECT;
+
+   const bool packed = !!(sig->flags & SIG_F_PACKED);
+   const uint32_t eff_cnt = packed ? (count > 0 ? 1u : 0u) : count;
+   rt_nexus_t *n = packed ? &(s->nexus) : split_nexus(m, s, offset, eff_cnt);
+
+   st->sigs[idx] = (rt_tcheck_sig_t){
+      .sig    = s,
+      .nexus  = n,
+      .offset = offset,
+      .count  = eff_cnt,
+   };
+}
+
+void x_tcheck_stage_set_locus(void *stage, uint32_t idx, object_t *where)
+{
+   rt_tcheck_stage_t *st = stage;
+   if (!st->any_active)
+      return;
+   assert(idx < st->shdr->nchecks);
+   st->states[idx].where = where;
+}
+
+void x_tcheck_stage_finish(void *stage)
+{
+   rt_tcheck_stage_t *st = stage;
+   if (!st->any_active) {
+      free(st->sigs);
+      free(st->states);
+      free(st);
+      return;
+   }
+
+   rt_model_t *m = get_model();
+
+   for (uint32_t i = 0; i < st->shdr->nchecks; i++) {
+      if (!st->states[i].active)
+         continue;
+
+      const rt_tcheck_entry_desc_t *ed = &(st->entries[i]);
+      rt_tcheck_hub_t *h0 = tcheck_get_hub(
+         m, &(st->sigs[ed->ev0_sig]), st->sdescs[ed->ev0_sig].is_vhdl);
+      tcheck_hub_add_target(h0, ed->ev0_edge, st, i);
+
+      if (ed->ev1_sig != ed->ev0_sig || ed->ev1_edge != ed->ev0_edge) {
+         rt_tcheck_hub_t *h1 = tcheck_get_hub(
+            m, &(st->sigs[ed->ev1_sig]), st->sdescs[ed->ev1_sig].is_vhdl);
+         tcheck_hub_add_target(h1, ed->ev1_edge, st, i);
+      }
+   }
+
+   APUSH(m->tcheck_stages, st);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
