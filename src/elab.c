@@ -5635,8 +5635,10 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
             && elab_module_has_any_tcheck(mod)) {
       const sdf_inst_t *sdf = elab_sdf_query(ctx->sdf, new_ctx.dotted,
                                              mod, ei->body);
-      if (elab_sdf_has_tcheck(sdf))
+      if (elab_sdf_has_tcheck(sdf)) {
+         chain = ei;
          ei = NULL;   // Replace cached body with an SDF-tcheck-enabled body
+      }
    }
 
    if (!elab_can_clone_instance(ei, &new_ctx)) {
