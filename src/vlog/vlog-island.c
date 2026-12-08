@@ -5766,6 +5766,28 @@ static void eject_path_comb_cones(analyze_ctx_t *ctx, int path_mask)
    free(glitch_src);
 }
 
+static bool body_has_active_paths(vlog_node_t body, int path_mask)
+{
+   if (!(path_mask & 2))
+      return false;
+   if (vlog_flags(body) & VLOG_F_SDF_PATH)
+      return true;
+   const int nstmts = vlog_stmts(body);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(body, i);
+      if (vlog_kind(s) != V_SPECIFY)
+         continue;
+      const int nspec = vlog_stmts(s);
+      for (int j = 0; j < nspec; j++) {
+         vlog_node_t p = vlog_stmt(s, j);
+         if (vlog_kind(p) == V_PATH && !(vlog_subkind(p) & V_PATH_PULSE)
+             && !vlog_path_inert(p))
+            return true;
+      }
+   }
+   return false;
+}
+
 static void check_all_procs(analyze_ctx_t *ctx)
 {
    const int nstmts = vlog_stmts(ctx->body);
@@ -5881,7 +5903,11 @@ static void check_all_procs(analyze_ctx_t *ctx)
       }
    }
 
-   // Net declaration continuous assignments (wire x = expr;) in svsim
+   // Net declaration continuous assignments (wire x = expr;) in svsim.
+   // Skip when this body has active non-zero specify/SDF paths: path comb
+   // ejection leaves downstream readers in the kernel, so absorbing upstream
+   // V_NET_DECLs would only add svsim->kernel publishes.
+   const bool active_paths = ctx->flat && body_has_active_paths(ctx->body, path_mask);
    for (uint32_t i = 0; ctx->flat && i < ctx->nsigs; i++) {
       sig_meta_t *sm = &(ctx->sigs[i]);
       if (sm->is_gen_local || sm->is_input_port
@@ -5905,7 +5931,7 @@ static void check_all_procs(analyze_ctx_t *ctx)
       pm->rst_sig_idx = -1;
       pm->island_idx = -1;
 
-      if (body_paths)
+      if (body_paths || active_paths)
          pm->eject_reason = IPROC_EJ_SVA_KERNEL;
       else
          check_net_decl_proc(ctx, pm, d, i);
