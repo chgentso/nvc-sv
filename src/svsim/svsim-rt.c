@@ -719,6 +719,8 @@ struct _rt_svsim_mgr {
    uint32_t       *dclk_new_ffmem;       // dclk_slab_orig is true
    uint32_t       *dclk_new_net_groups;
    svsim_fanw_t   *dclk_new_fanw;
+   uint32_t       *dclk_new_fwd_qhi;     // Rebuilt edge_fwd arrays when
+   uint32_t       *dclk_new_efwd_groups; // dclk_slab_orig is true
    svsim_fanw_t   *dclk_restored_fanw;   // Rebuilt fanw if meta_slab != NULL
    A(svsim_memrel_t) memrel;     // Kernel copies given back
    hash_t         *sig_map;      // rt_signal_t * -> first net + 1
@@ -1500,6 +1502,7 @@ static void svsim_arm_writers(rt_svsim_mgr_t *mgr, uint32_t g)
 }
 
 static void svsim_edge_fwd_off(rt_svsim_mgr_t *mgr);
+static void svsim_build_edge_fwd(rt_svsim_mgr_t *mgr);
 static void svsim_dclk_off(rt_svsim_mgr_t *mgr);
 static void svsim_build_dclk(rt_svsim_mgr_t *mgr);
 static void svsim_build_armed_bits(rt_svsim_mgr_t *mgr);
@@ -7593,6 +7596,8 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
    free(mgr->dclk_new_ffmem);
    free(mgr->dclk_new_net_groups);
    free(mgr->dclk_new_fanw);
+   free(mgr->dclk_new_fwd_qhi);
+   free(mgr->dclk_new_efwd_groups);
    free(mgr->dclk_restored_fanw);
    free(mgr->sig_next);
    free(mgr->cone_stmt);
@@ -11937,9 +11942,44 @@ static void svsim_build_dclk(rt_svsim_mgr_t *mgr)
       mgr->dclk_new_net_groups = new_ng;
    }
 
+   // Sync last_clk on root nets that newly gained SVSIM_NET_EDGES
+   for (uint32_t i = 0; i < mgr->ndclk; i++) {
+      const uint32_t r = mgr->dclk_ents[i].root;
+      if (mgr->dclk_orig_eg_range[2 * r] == mgr->dclk_orig_eg_range[2 * r + 1])
+         mgr->hot[r].last_clk = svsim_edge_bit0(mgr, r);
+   }
+
+   free(mgr->eg_armed);
+   free(mgr->ff_eg_bit);
+   mgr->eg_armed = NULL;
+   mgr->ff_eg_bit = NULL;
+   svsim_build_armed_bits(mgr);
+
+   svsim_build_fanw(mgr);
+   if (mgr->dclk_slab_orig)
+      mgr->dclk_new_fanw = mgr->fanw;
+
    if (had_edge_fwd) {
-      // svsim_edge_fwd_off() cleared disp[].lut / lut_mask / ff_lut; rebuild
-      // LUTs, FFLUTs and val1 cleanly on the post-t0 layout.
+      // Re-enable edge_fwd on the merged groups so quiet copies (e.g. clock
+      // buffers on RTL designs) stay quiet, then rebuild LUTs/FFLUTs/val1.
+      free(mgr->own_eg);
+      mgr->own_eg = NULL;
+      if (!mgr->dclk_slab_orig) {
+         free(mgr->own_groups);
+         free(mgr->fwd_qhi);
+      }
+      mgr->own_groups = NULL;
+      mgr->n_own_groups = 0;
+      mgr->fwd_qhi = NULL;
+      mgr->n_quiet = 0;
+      for (uint32_t i = 0; i < mgr->fwd_lo[nnets]; i++)
+         mgr->fwd[i].quiet = 0;
+      svsim_build_edge_fwd(mgr);
+      if (mgr->dclk_slab_orig && mgr->edge_fwd) {
+         mgr->dclk_new_fwd_qhi = mgr->fwd_qhi;
+         mgr->dclk_new_efwd_groups = mgr->net_groups;
+      }
+
       free(mgr->luts);          mgr->luts = NULL;
       free(mgr->lut_raw_g);     mgr->lut_raw_g = NULL;
       free(mgr->disp_lut);      mgr->disp_lut = NULL;
@@ -11970,23 +12010,6 @@ static void svsim_build_dclk(rt_svsim_mgr_t *mgr)
             mgr->lut_mask[c >> 6] &= ~(UINT64_C(1) << (c & 63));
       }
    }
-
-   // Sync last_clk on root nets that newly gained SVSIM_NET_EDGES
-   for (uint32_t i = 0; i < mgr->ndclk; i++) {
-      const uint32_t r = mgr->dclk_ents[i].root;
-      if (mgr->dclk_orig_eg_range[2 * r] == mgr->dclk_orig_eg_range[2 * r + 1])
-         mgr->hot[r].last_clk = svsim_edge_bit0(mgr, r);
-   }
-
-   free(mgr->eg_armed);
-   free(mgr->ff_eg_bit);
-   mgr->eg_armed = NULL;
-   mgr->ff_eg_bit = NULL;
-   svsim_build_armed_bits(mgr);
-
-   svsim_build_fanw(mgr);
-   if (mgr->dclk_slab_orig)
-      mgr->dclk_new_fanw = mgr->fanw;
 
    for (uint32_t g = 0; g < nnets; g++)
       svsim_mtab_update(mgr, g);
