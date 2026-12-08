@@ -3935,3 +3935,4 @@ vhdl_island_fb_act1 shell
 vhdl_island_extout_act1 shell
 vhdl_island_ff_commit1 shell
 vlog_sdf_a2     shell
+vlog_modname_port verilog

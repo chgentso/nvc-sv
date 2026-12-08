@@ -28710,7 +28710,10 @@ static void p_module_or_generate_item_1(vlog_node_t mod)
             p_module_or_udp_instantiation(mod);
             break;
          }
-         else if (is_data_type(ref) && scan_module_instantiation(ref)) {
+         else if (scan_module_instantiation(ref)) {
+            // Module names are in the definitions name space (IEEE
+            // 1800-2017 3.13): a port, net or variable of the same name
+            // does not hide the module
             p_module_or_udp_instantiation(mod);
             break;
          }
