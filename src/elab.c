@@ -3129,12 +3129,11 @@ static bool elab_drv_matches_load(vlog_node_t drv_expr, int32_t drv_bit,
                                      load_decl, load_bit);
 }
 
-static bool elab_interconnect_matches(const sdf_rec_t *rec,
-                                      vlog_node_t load_actual,
-                                      const elab_ctx_t *ctx)
+static bool elab_interconnect_here(const sdf_rec_t *rec, int32_t dst_bit,
+                                   vlog_node_t load_actual,
+                                   const elab_ctx_t *p)
 {
    assert(rec->src_inst != NULL);
-   const elab_ctx_t *p = ctx->parent;
    if (p == NULL || p->out == NULL || tree_decls(p->out) == 0)
       return false;
 
@@ -3248,7 +3247,7 @@ static bool elab_interconnect_matches(const sdf_rec_t *rec,
          return false;
 
       return elab_drv_matches_load(vlog_value(drv_conn), rec->src_port_bit,
-                                   drv_port_decl, load_actual, rec->dst_bit);
+                                   drv_port_decl, load_actual, dst_bit);
    }
    else {
       // Case 3: descendant of a sibling instance in p_body
@@ -3262,11 +3261,103 @@ static bool elab_interconnect_matches(const sdf_rec_t *rec,
          vlog_node_t c = vlog_param(e->inst, k);
          if (vlog_kind(c) == V_PORT_CONN && vlog_has_value(c)
              && elab_drv_matches_load(vlog_value(c), -1, NULL,
-                                      load_actual, rec->dst_bit))
+                                      load_actual, dst_bit))
             return true;
       }
       return false;
    }
+}
+
+static vlog_node_t elab_ctx_vlog_body(const elab_ctx_t *c)
+{
+   if (c == NULL || c->out == NULL || tree_decls(c->out) == 0)
+      return NULL;
+
+   tree_t h = tree_decl(c->out, 0);
+   tree_t wrap = (tree_kind(h) == T_HIER) ? tree_ref(h) : h;
+   if (wrap == NULL || tree_kind(wrap) != T_VERILOG)
+      return NULL;
+
+   return tree_vlog(wrap);
+}
+
+static bool elab_interconnect_lift(const elab_ctx_t *p, vlog_node_t *actual,
+                                   int32_t *dst_bit)
+{
+   // The load is a port of the module P: replace it with the actual that
+   // the instance of P connects to the port, one level up
+   const elab_ctx_t *gp = p->parent;
+   vlog_node_t p_body = elab_ctx_vlog_body(p), gp_body = elab_ctx_vlog_body(gp);
+   if (p_body == NULL || gp_body == NULL)
+      return false;
+
+   vlog_node_t decl = NULL;
+   int32_t bit = -1;
+   if (!elab_extract_decl_bit(*actual, &decl, &bit))
+      return false;
+
+   const int nports = vlog_ports(p_body);
+   int pidx = -1;
+   for (int i = 0; i < nports; i++) {
+      vlog_node_t pr = vlog_port(p_body, i);
+      if (vlog_has_ref(pr) && elab_unwrap_port_decl(vlog_ref(pr)) == decl) {
+         pidx = i;
+         break;
+      }
+   }
+
+   if (pidx < 0)
+      return false;
+
+   const char *dot = strrchr(istr(p->dotted), '.');
+   hash_t *imap = elab_get_parent_inst_map(gp_body, gp);
+   elab_inst_entry_t *e =
+      hash_get(imap, ident_new(dot != NULL ? dot + 1 : istr(p->dotted)));
+   if (e == NULL)
+      return false;
+
+   const int nconns = vlog_params(e->inst);
+   for (int k = 0; k < nconns; k++) {
+      vlog_node_t c = vlog_param(e->inst, k);
+      if (vlog_kind(c) != V_PORT_CONN || !vlog_has_value(c))
+         continue;
+
+      const bool match = vlog_has_ident(c)
+         ? vlog_ident(c) == vlog_ident(decl) : k == pidx;
+      if (match) {
+         if (bit >= 0)
+            *dst_bit = bit;
+         *actual = vlog_value(c);
+         return true;
+      }
+   }
+
+   return false;
+}
+
+static bool elab_interconnect_matches(const sdf_rec_t *rec,
+                                      vlog_node_t load_actual,
+                                      const elab_ctx_t *ctx)
+{
+   // The driver is named by the full path of its instance but the load is
+   // the pin of a leaf that may be any number of wrapper modules below the
+   // cell, so climb from the load until the driver is inside the module
+   // or is one of its own ports
+   assert(rec->src_inst != NULL);
+
+   int32_t dst_bit = rec->dst_bit;
+   const char *src = istr(rec->src_inst);
+
+   for (const elab_ctx_t *p = ctx->parent; p != NULL; p = p->parent) {
+      const char *pstr = istr(p->dotted);
+      const size_t plen = strlen(pstr);
+      if (strncmp(src, pstr, plen) == 0 && (src[plen] == '.' || src[plen] == '\0'))
+         return elab_interconnect_here(rec, dst_bit, load_actual, p);
+      else if (!elab_interconnect_lift(p, &load_actual, &dst_bit))
+         return false;
+   }
+
+   return false;
 }
 
 static void elab_port_paths(vlog_node_t map, vlog_node_t port, int port_idx,

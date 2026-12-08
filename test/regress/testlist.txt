@@ -3920,6 +3920,7 @@ sdf_scope1      shell
 sdf_annot1      shell
 sdf_annot2      shell
 sdf_annot3      shell
+sdf_wrap1       shell
 vlog_tchk_sh1   shell
 vlog_tchk_wps1  shell
 vlog_tchk_edge1 shell
