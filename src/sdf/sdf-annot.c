@@ -67,6 +67,10 @@ typedef struct {
    sdf_file_t *sdf;
    ident_t     scope;
    uint8_t    *used;     // Records that annotated something
+   bool        cli;      // Named by --sdf: the scope must be in the design
+   bool        seen;     // An instance at or below the scope was elaborated
+   const char *spelled;  // Scope as written on the command line
+   const char *name;     // File name
 } annot_file_t;
 
 typedef struct {
@@ -129,6 +133,8 @@ void sdf_annot_free(sdf_annot_t *a)
    for (unsigned i = 0; i < a->nfiles; i++) {
       sdf_file_free(a->files[i].sdf);
       free(a->files[i].used);
+      free((char *)a->files[i].name);
+      free((char *)a->files[i].spelled);
    }
 
    for (unsigned i = 0; i < a->nlists; i++)
@@ -814,7 +820,8 @@ static bool annot_load(sdf_annot_t *a, const char *file, ident_t scope,
       a->files = xrealloc_array(a->files, a->nfiles + 8, sizeof(annot_file_t));
 
    a->files[a->nfiles] = (annot_file_t){
-      sdf, scope, xcalloc(sdf->nrecs + 1)
+      .sdf = sdf, .scope = scope, .used = xcalloc(sdf->nrecs + 1),
+      .name = xstrdup(file)
    };
    index_file(a, a->nfiles++);
    return true;
@@ -1643,6 +1650,77 @@ static const sdf_inst_t *resolve_instance(sdf_annot_t *a, annot_inst_t *ai,
    return NULL;
 }
 
+static const char *unit_part(const char *top)
+{
+   // Library prefix of a top-level unit name aside
+   const char *dot = strchr(top, '.');
+   return dot != NULL ? dot + 1 : top;
+}
+
+bool sdf_annot_add_cli_file(sdf_annot_t *a, const char *file, const char *scope,
+                            const char *const *tops, int ntops)
+{
+   // The scope is the instance the top cell of the file stands for.  It is
+   // normally written as a path from the top level of the design, with or
+   // without the library, but a path relative to the top-level instance is
+   // accepted too when it does not start with the name of a top-level unit.
+   assert(ntops > 0);
+
+   ident_t where = NULL;
+   if (scope == NULL || *scope == '\0')
+      where = ident_new(tops[0]);
+   else {
+      const char *dot = strchr(scope, '.');
+      bool absolute = false;
+      for (int i = 0; i < ntops && !absolute; i++) {
+         const char *top = unit_part(tops[i]);
+         const size_t n = strlen(top);
+         if (strncmp(scope, top, n) == 0
+             && (scope[n] == '.' || scope[n] == '\0'))
+            absolute = true;
+         else if (dot != NULL && strncmp(dot + 1, top, n) == 0
+                  && (dot[1 + n] == '.' || dot[1 + n] == '\0')) {
+            absolute = true;
+            scope = dot + 1;   // Instance names do not have the library
+         }
+      }
+
+      if (absolute)
+         where = ident_new(scope);
+      else if (ntops > 1) {
+         errorf("SDF scope %s is relative but the design has %d top-level "
+                "units: give the path from the top level, for example "
+                "%s.%s", scope, ntops, unit_part(tops[0]), scope);
+         return false;
+      }
+      else
+         where = ident_prefix(ident_new(unit_part(tops[0])), ident_new(scope),
+                              '.');
+   }
+
+   if (!annot_load(a, file, where, -1, NULL, true))
+      return false;
+
+   annot_file_t *f = &(a->files[a->nfiles - 1]);
+   f->cli = true;
+   f->spelled = scope != NULL && *scope != '\0' ? xstrdup(scope) : NULL;
+   return true;
+}
+
+static void note_scopes(sdf_annot_t *a, ident_t hier)
+{
+   const char *hs = istr(hier), *hdot = strchr(hs, '.');
+   ident_t short_hier = hdot ? ident_new(hdot + 1) : NULL;
+
+   for (unsigned i = 0; i < a->nfiles; i++) {
+      annot_file_t *f = &(a->files[i]);
+      if (f->cli && !f->seen && (in_scope(hier, f->scope)
+                                 || (short_hier != NULL
+                                     && in_scope(short_hier, f->scope))))
+         f->seen = true;
+   }
+}
+
 //
 // $sdf_annotate calls are found when the instance that has them is made
 //
@@ -1773,6 +1851,7 @@ const sdf_inst_t *sdf_annot_instance(sdf_annot_t *a, ident_t hier,
                                      vlog_node_t module, vlog_node_t body)
 {
    a->nqueries++;
+   note_scopes(a, hier);
 
    if (body == NULL)
       body = module;
@@ -1819,7 +1898,8 @@ void sdf_annot_finish(sdf_annot_t *a)
    void *value;
    while (hash_iter(a->inst_lists, &it, &key, &value)) {
       const item_list_t *l = value;
-      if (!l->asked)
+      const annot_file_t *f = &(a->files[a->items[l->head].file]);
+      if (!l->asked && (f->seen || !f->cli))
          annot_diag(a, D_INSTANCE, "instance %s in the SDF file is not in "
                     "the design", istr((ident_t)key));
    }
@@ -1827,13 +1907,38 @@ void sdf_annot_finish(sdf_annot_t *a)
    if (a->nfiles == 0)
       return;
 
+   for (unsigned i = 0; i < a->nfiles; i++) {
+      const annot_file_t *f = &(a->files[i]);
+      if (f->cli && !f->seen) {
+         // One message instead of one per instance of the file
+         errorf("SDF scope %s%s%s%s is not an instance of the design: no "
+                "entry of the file can be annotated, give the instance path "
+                "from the top level", f->spelled ? f->spelled : istr(f->scope),
+                f->spelled ? " (" : "", f->spelled ? istr(f->scope) : "",
+                f->spelled ? ")" : "");
+      }
+   }
+
    unsigned total = 0;
    for (int c = 0; c < D_NUM; c++)
       total += a->ndiag[c];
 
    for (unsigned i = 0; i < a->nfiles; i++) {
+      unsigned used = 0;
       for (unsigned j = 0; j < a->files[i].sdf->nrecs; j++)
-         a->nrecs_used += a->files[i].used[j];
+         used += a->files[i].used[j];
+      a->nrecs_used += used;
+
+      const annot_file_t *f = &(a->files[i]);
+      if (used == 0 && f->sdf->nrecs > 0 && (f->seen || !f->cli)) {
+         // Nothing matched at all: say so once, whatever the details above
+         if (a->strict)
+            errorf("SDF file %s annotated none of its %u records",
+                   f->name, f->sdf->nrecs);
+         else
+            warnf("SDF file %s annotated none of its %u records",
+                  f->name, f->sdf->nrecs);
+      }
    }
 
    char *summary LOCAL = xasprintf("SDF: annotated %u of %u records, %u "

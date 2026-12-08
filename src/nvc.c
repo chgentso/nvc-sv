@@ -1362,16 +1362,20 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       sdf_annot_set_options(annot, sdf_strict, no_sdf, sdf_log);
 
       // --sdf=[SCOPE=]FILE annotates below SCOPE, by default the top level
+      const char *top_args[ntops];
+      for (int i = 0; i < ntops; i++)
+         top_args[i] = argv[optind + i];
+
       for (int i = 0; i < nsdf_files; i++) {
          const char *eq = strchr(sdf_files[i], '=');
-         ident_t scope = ident_new(state->top_level_arg);
          const char *file = sdf_files[i];
+         char *scope LOCAL = NULL;
          if (eq != NULL && eq != file) {
-            scope = ident_new_n(file, eq - file);
+            scope = xstrndup(file, eq - file);
             file = eq + 1;
          }
 
-         if (!sdf_annot_add_file(annot, file, scope, -1, NULL)) {
+         if (!sdf_annot_add_cli_file(annot, file, scope, top_args, ntops)) {
             sdf_annot_free(annot);
             return EXIT_FAILURE;
          }

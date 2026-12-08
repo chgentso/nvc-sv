@@ -123,6 +123,11 @@ void sdf_annot_set_options(sdf_annot_t *a, bool strict, bool no_calls,
 bool sdf_annot_add_file(sdf_annot_t *a, const char *file, ident_t scope,
                         int mtm, const char *scale);
 
+// As above for --sdf=SCOPE=FILE: SCOPE is a path from the top level, with or
+// without the library, or relative to the only top-level instance
+bool sdf_annot_add_cli_file(sdf_annot_t *a, const char *file, const char *scope,
+                            const char *const *tops, int ntops);
+
 // Read records in the text form below: the debug and test input
 bool sdf_annot_add_records(sdf_annot_t *a, const char *file);
 

@@ -921,6 +921,17 @@ Annotate the design with the delays and timing check limits of an SDF
 The entries of the file are applied below the instance
 .Ar scope ,
 by default the top level.
+The scope is the instance the top cell of the file stands for, written as a
+path from the top level of the design, with or without the library, as in
+.Ar tb.dut ,
+or relative to the top-level instance as in
+.Ar dut
+unless it starts with the name of a top-level unit.
+A scope that is not in the design is an error.
+A relative scope needs a single top-level unit.
+The scope of a
+.Cm $sdf_annotate
+call is, as in IEEE 1800, an instance relative to the calling module.
 With the
 .Cm /
 divider of the file a
@@ -961,7 +972,8 @@ Write every SDF diagnostic and a summary to
 .Ar file .
 .\" --sdf-strict
 .It Fl \-sdf-strict
-Report the SDF mismatches as errors.
+Report the SDF mismatches as errors, including a file of which no entry could
+be annotated (a warning otherwise).
 .\" --no-sdf
 .It Fl \-no-sdf
 Ignore
