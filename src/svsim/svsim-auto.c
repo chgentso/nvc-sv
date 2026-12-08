@@ -126,6 +126,7 @@ typedef struct {
    uint32_t         ngroups;
    uint32_t         cells;      // Instances of leaf cells (body_is_cell)
    uint32_t         nl_insts;   // Instances other than of primitives
+   uint64_t         cell_procs; // Processes in leaf cells (nested ones too)
    uint32_t         flat_cells; // Instances of flat cells (body_is_flat_cell)
    uint32_t         flat_insts; // All non-primitive instances (no collapsing)
    unsigned         in_cell;    // Depth inside a leaf cell being walked
@@ -171,6 +172,7 @@ typedef struct {
    double wide_per_proc;   // ... and per eligible process
    double nl_cells;     // Leaf cell instances of a netlist for svsim
    double nl_pct;       // ... and percent of all instances
+   double nl_proc_pct;  // ... and percent of the processes in the cells
    double cell_stmts;   // Statements of a leaf cell
    double cell_bits;    // Bits declared in a leaf cell
    double med_cells;    // Flat cell instances of a medium netlist for svsim
@@ -193,6 +195,7 @@ static auto_limits_t auto_limits(void)
       .wide_per_proc = auto_env_num("NVC_SV_AUTO_WIDE_PER_PROC", 16),
       .nl_cells   = auto_env_num("NVC_SV_AUTO_NL_CELLS", 200),
       .nl_pct     = auto_env_num("NVC_SV_AUTO_NL_PCT", 80),
+      .nl_proc_pct = auto_env_num("NVC_SV_AUTO_NL_PROC_PCT", 50),
       .cell_stmts = auto_env_num("NVC_SV_AUTO_CELL_STMTS", 24),
       .cell_bits  = auto_env_num("NVC_SV_AUTO_CELL_BITS", 256),
       .med_cells  = auto_env_num("NVC_SV_AUTO_MED_CELLS", 16),
@@ -844,6 +847,9 @@ static void walk_unit(auto_unit_t *u, level_list_t *stack, tree_t b,
       }
    }
 
+   if (u->analyse && (in_cell || u->in_cell > 0))
+      u->cell_procs += info->procs;
+
    if (in_cell)
       u->in_cell++;
 
@@ -911,7 +917,8 @@ static bool decide_unit(level_list_t *stack, tree_t root, bool top_group,
    // A netlist of many small leaf cells: svsim evaluates the cells a
    // change reaches as small cones instead of one kernel process each
    const bool netlist = u.cells >= lim.nl_cells
-      && 100.0 * u.cells >= lim.nl_pct * u.nl_insts;
+      && 100.0 * u.cells >= lim.nl_pct * u.nl_insts
+      && 100.0 * u.cell_procs >= lim.nl_proc_pct * u.procs;
 
    // A netlist of strictly-flat medium cells (such as arithmetic or
    // memory blocks): fewer, larger cells than a gate-level netlist, still
@@ -924,8 +931,9 @@ static bool decide_unit(level_list_t *stack, tree_t root, bool top_group,
    bool svsim = false;
    if (netlist) {
       svsim = true;
-      tb_printf(reason, "netlist: %u of %u instances are leaf cells",
-                u.cells, u.nl_insts);
+      tb_printf(reason, "netlist: %u of %u instances are leaf cells, %"PRIu64
+                " of %"PRIu64" processes", u.cells, u.nl_insts, u.cell_procs,
+                u.procs);
    }
    else if (!u.analyse)
       tb_printf(reason, "small: %u statements", u.stmts);

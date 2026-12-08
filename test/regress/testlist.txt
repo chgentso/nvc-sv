@@ -3940,3 +3940,4 @@ vhdl_island_wait_until1 shell
 vlog_sdf_a2     shell
 vlog_modname_port verilog
 vlog_gate_strength verilog
+svsim_auto_nl4  shell
