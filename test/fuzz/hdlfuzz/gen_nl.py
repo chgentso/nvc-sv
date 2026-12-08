@@ -1209,6 +1209,21 @@ class NlGen:
             ci = co
             self.m1_out += [o, co]
 
+    def apart_pool(self):
+        """Nets that cannot change in the same time step as the source nets
+        of a path cell with sources a few picoseconds apart (100 to 250 ps
+        after the clk edge): the inputs of the design (they change at the
+        edge) and outputs of flip-flops 300 ps or more after a rising or
+        any time after a falling edge.  Not the outputs of other path
+        cells: their change times are not known here."""
+        from . import gen_sdf
+        off = gen_sdf.nominal_offsets(self.items)
+        qn = dict(self.q)
+        return list(self.ins) + [n for n, (e, d0) in off.items()
+                                 if (e == "p" and d0 >= 300 or e == "n")
+                                 and n in qn and qn[n] < 2
+                                 and n not in self.act_clk]
+
     def multi_source(self):
         """A net driven by two buffers of one source (INTERCONNECT from
         either): x between the two delays (different, so the two changes of
@@ -1222,8 +1237,7 @@ class NlGen:
             m = self.net("m", "q", 1)
             self.inst("fz_msrc", [("o", m), ("i", src)],
                       [("da", da), ("db", db)])
-            cand = [n for n, dp in self.q if dp < 2 and n not in self.act_clk]
-            ins = [m, r.choice(cand)]
+            ins = [m, r.choice(self.apart_pool())]
             o = self.net("l", "q", 1) if self.paths == "once" else \
                 self.net("l", "c", reads=ins)
             self.inst("fz_lut2p", [("o", o), ("i0", ins[0]),
@@ -1263,7 +1277,8 @@ class NlGen:
                                        ("i1", ins[1])],
                           [("init", r.below(16))])
             else:
-                ins = nets + [r.choice(cand), r.choice(cand)]
+                pool = self.apart_pool()
+                ins = nets + [r.choice(pool), r.choice(pool)]
                 o = self.net("l", "q", 1) if self.paths == "once" else \
                     self.net("l", "c", reads=ins)
                 self.inst("fz_lut4p", [("o", o)] +
