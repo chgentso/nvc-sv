@@ -3381,6 +3381,75 @@ static void note_ejected(vhdl_island_ctx_t *ctx, ident_t key,
    };
 }
 
+static int count_waits_in_tree(tree_t t, int depth)
+{
+   if (t == NULL || depth > 32)
+      return 0;
+   switch (tree_kind(t)) {
+   case T_WAIT:
+      return 1;
+   case T_PROCESS:
+   case T_LOOP:
+   case T_FOR:
+   case T_WHILE:
+   case T_COND_STMT:
+   case T_ALTERNATIVE:
+   case T_CASE:
+   case T_MATCH_CASE:
+      {
+         int n = 0;
+         for (int i = 0; i < tree_stmts(t); i++)
+            n += count_waits_in_tree(tree_stmt(t, i), depth + 1);
+         return n;
+      }
+   case T_IF:
+      {
+         int n = 0;
+         for (int i = 0; i < tree_conds(t); i++)
+            n += count_waits_in_tree(tree_cond(t, i), depth + 1);
+         return n;
+      }
+   default:
+      return 0;
+   }
+}
+
+static const char *classify_wait_shape(tree_t proc)
+{
+   const int nstmts = tree_stmts(proc);
+   const int nwaits = count_waits_in_tree(proc, 0);
+   if (nwaits == 0)
+      return "shape: no wait";
+   if (nwaits > 1)
+      return "shape: multi-wait";
+
+   tree_t last = nstmts > 0 ? tree_stmt(proc, nstmts - 1) : NULL;
+   if (last != NULL && tree_kind(last) == T_WAIT) {
+      if (tree_has_delay(last))
+         return "shape: wait for";
+      if (tree_has_value(last))
+         return "shape: wait until";
+      if (tree_triggers(last) == 0)
+         return "shape: constant";
+      return "shape: wait";
+   }
+
+   for (int i = 0; i < nstmts; i++) {
+      tree_t st = tree_stmt(proc, i);
+      if (tree_kind(st) == T_DUMMY_DRIVER)
+         continue;
+      if (tree_kind(st) == T_WAIT) {
+         if (tree_has_delay(st))
+            return "shape: wait for";
+         if (tree_has_value(st))
+            return "shape: wait until";
+      }
+      break;
+   }
+
+   return "shape: wait";
+}
+
 static void analyze_process(vhdl_island_ctx_t *ctx, tree_t proc, int stmt_idx,
                             tree_t owner_block, const tree_t *owner_ancs,
                             int n_owner_ancs, ident_t owner_prefix,
@@ -3389,18 +3458,20 @@ static void analyze_process(vhdl_island_ctx_t *ctx, tree_t proc, int stmt_idx,
 {
    vhdl_island_var_defs_clear(ctx);
    const int nstmts = tree_stmts(proc);
-   const char *reason = "shape: process has no sensitivity wait";
+   const char *reason = "shape: no wait";
    const char *ff_reason = NULL;
    ident_t key = NULL;
    if (opt_get_int(OPT_DUMP_ISLANDS))
       key = ident_prefix(owner_prefix, tree_ident(proc), '.');
-   if (nstmts < 2)
+   if (nstmts < 2) {
+      reason = classify_wait_shape(proc);
       goto eject_scan_reads;
+   }
 
    tree_t wait = tree_stmt(proc, nstmts - 1);
    if (tree_kind(wait) != T_WAIT || tree_has_delay(wait)
        || tree_has_value(wait) || tree_triggers(wait) == 0) {
-      reason = "shape: process is not sensitivity-list only";
+      reason = classify_wait_shape(proc);
       goto eject_scan_reads;
    }
 
