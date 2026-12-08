@@ -3931,6 +3931,7 @@ vlog_tchk_wps1  shell
 vlog_tchk_edge1 shell
 sdf_tchk1       shell
 sdf_tchk2       shell
+sdf_tchk3       shell
 vlog_tchk_ntf1  shell
 vlog_sdf_a1     shell
 vlog_sdf_tchk2  shell

@@ -1,10 +1,10 @@
 set -xe
 
 # SCOND and CCOND of an SDF timing check annotate only the checks whose
-# &&& condition on the first (SCOND) or second (CCOND) port is the same
+# timestamp_condition (SCOND) or timecheck_condition (CCOND) is the same
 # expression, a check without conditions in the SDF file annotates every
-# check on the ports (IEEE 1800-2017 32.4.2).  The same violations in all
-# three SV engines.
+# check on the ports (IEEE 1800-2017 31.9.2, 32.4.2).  The same violations
+# in all three SV engines.
 
 unset NVC_SV_ENGINE NVC_ISLAND_FAST NVC_RTL_ISLANDS
 
@@ -15,9 +15,9 @@ module tcell (input d, clk, en, dm, output [3:0] n);
   reg n0 = 0, n1 = 0, n2 = 0, n3 = 0;
   assign n = {n3, n2, n1, n0};
   specify
-    $setuphold(posedge clk &&& en, d, 1, 1, n0);
-    $setuphold(posedge clk &&& !en, d, 1, 1, n1);
-    $setuphold(posedge clk, d &&& dm, 1, 1, n2);
+    $setuphold(posedge clk, d, 1, 1, n0, , en);
+    $setuphold(posedge clk, d, 1, 1, n1, , !en);
+    $setuphold(posedge clk, d, 1, 1, n2, dm);
     $setuphold(posedge clk, d, 1, 1, n3);
   endspecify
 endmodule
@@ -76,7 +76,7 @@ cat >ccond.sdf <<'EOF2'
  (CELL (CELLTYPE "tcell") (INSTANCE u1) (TIMINGCHECK
    (SETUPHOLD d (posedge clk) (5) (1) (CCOND en)))))
 EOF2
-# SCOND on d: only check 2
+# SCOND dm: only check 2 (the timestamp is the data change)
 cat >scond.sdf <<'EOF2'
 (DELAYFILE (SDFVERSION "3.0") (TIMESCALE 1ns)
  (CELL (CELLTYPE "tcell") (INSTANCE u1) (TIMINGCHECK
@@ -98,7 +98,7 @@ cat >ccond.gold <<'EOF2'
 EOF2
 check ccond.sdf ccond.gold
 
-# SCOND dm: only the check with dm on the data event, with dm=1
+# SCOND dm: only the check with timestamp condition dm, with dm=1
 cat >scond.gold <<'EOF2'
 0 n=0000
 60000 n=0100

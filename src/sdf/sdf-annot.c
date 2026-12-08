@@ -1299,8 +1299,29 @@ static void resolve_paths(resolve_t *rc, const sdf_srec_t *sr, bool pulse)
                  "the pulse limits", istr(rc->hier));
 }
 
-static bool event_matches(vlog_node_t ev, const sdf_file_t *f, uint32_t pidx)
+static bool tcheck_edge_ok(unsigned sdf_edge, unsigned vlog_edge)
 {
+   // An edge on the SDF port matches the same edge of the event but not
+   // edge, which is any of them, and a port without one matches every event
+   // (IEEE 1800-2017 32.4.2)
+   switch (sdf_edge) {
+   case S_EDGE_NONE:
+      return true;
+   case S_EDGE_POSEDGE:
+   case S_EDGE_01:
+      return vlog_edge == V_EVENT_POSEDGE;
+   case S_EDGE_NEGEDGE:
+   case S_EDGE_10:
+      return vlog_edge == V_EVENT_NEGEDGE;
+   default:
+      return vlog_edge == V_EVENT_EDGE;
+   }
+}
+
+static bool event_ports_match(vlog_node_t ev, const sdf_file_t *f,
+                              uint32_t pidx)
+{
+   // The signal and the edge of the SDF port are those of the event
    const sdf_port_t *p = &(f->ports[pidx]);
 
    vlog_node_t t = vlog_param(ev, 0);
@@ -1310,25 +1331,63 @@ static bool event_matches(vlog_node_t ev, const sdf_file_t *f, uint32_t pidx)
       t = vlog_value(t);
    }
 
-   if (!term_matches(t, p) || !edge_ok(p->edge, edge))
-      return false;
-   else if (p->cond == 0)
-      return true;
-   else
-      return vlog_params(ev) > 1 && cond_equal(vlog_param(ev, 1),
-                                               f->conds[p->cond]);
+   return term_matches(t, p) && tcheck_edge_ok(p->edge, edge);
 }
 
-static bool tcond_matches(vlog_node_t ev, const sdf_file_t *f, uint32_t cond)
+static bool event_cond_matches(vlog_node_t ev, const sdf_file_t *f,
+                               uint32_t pidx)
 {
-   // SCOND and CCOND of an SDF check give the condition of the event of the
-   // first and of the second port: a check without that condition is not
-   // annotated, one without SCOND or CCOND is annotated whatever the
-   // conditions of the check are (IEEE 1800-2017 32.4.2)
-   if (cond == 0)
+   // A COND on the SDF port is the &&& condition of the event, a port
+   // without one matches events with and without a condition
+   const sdf_port_t *p = &(f->ports[pidx]);
+   if (p->cond == 0)
       return true;
 
-   return vlog_params(ev) > 1 && cond_equal(vlog_param(ev, 1), f->conds[cond]);
+   return vlog_params(ev) > 1 && cond_equal(vlog_param(ev, 1),
+                                            f->conds[p->cond]);
+}
+
+static vlog_node_t event_cond(vlog_node_t ev)
+{
+   return vlog_params(ev) > 1 ? vlog_param(ev, 1) : NULL;
+}
+
+static bool tcheck_conds_match(vlog_node_t tc, const sdf_file_t *f,
+                               const sdf_srec_t *sr)
+{
+   // SCOND and CCOND are the conditions of the timestamp event and of the
+   // timecheck event of the check (SDF 3.0, IEEE 1800-2017 31.9.2): they
+   // are compared with the timestamp_condition and timecheck_condition of
+   // $setuphold and $recrem and with the &&& condition of the events that
+   // are the timestamp and the timecheck of the other checks.  They are
+   // not the conditions of the ports: those are matched with the &&&
+   // condition of the event of the port.  An SDF check without SCOND or
+   // CCOND annotates the checks whatever their conditions are (32.4.2).
+   if (sr->scond == 0 && sr->ccond == 0)
+      return true;
+
+   vlog_node_t stamp, check;
+   switch (vlog_subkind(tc)) {
+   case V_TCHECK_SETUPHOLD:
+   case V_TCHECK_RECREM:
+      stamp = vlog_has_left(tc) ? vlog_left(tc) : NULL;
+      check = vlog_has_right(tc) ? vlog_right(tc) : NULL;
+      break;
+   case V_TCHECK_WIDTH:
+   case V_TCHECK_PERIOD:
+      return true;
+   default:
+      {
+         // $removal has the timestamp event second
+         const int si = vlog_subkind(tc) == V_TCHECK_REMOVAL ? 1 : 0;
+         stamp = event_cond(vlog_param(tc, si));
+         check = event_cond(vlog_param(tc, 1 - si));
+      }
+      break;
+   }
+
+   return (sr->scond == 0 || cond_equal(stamp, f->conds[sr->scond]))
+      && (sr->ccond == 0 || cond_equal(check, f->conds[sr->ccond]));
 }
 
 // One timing check an SDF record annotates (1800-2017 Table 32-2): the
@@ -1462,20 +1521,28 @@ static void resolve_tcheck(resolve_t *rc, const sdf_srec_t *sr)
       const vlog_tcheck_kind_t kind = vlog_subkind(tc);
       if (kind == V_TCHECK_WIDTH || kind == V_TCHECK_PERIOD) {
          // The one event, SDF names a single port
-         if (!event_matches(vlog_param(tc, 0), f, sr->a))
+         vlog_node_t ev = vlog_param(tc, 0);
+         if (!event_ports_match(ev, f, sr->a))
+            continue;
+
+         ports_ok = true;
+         if (!event_cond_matches(ev, f, sr->a))
             continue;
       }
       else {
          // SDF names the data event first and then the reference event.
          // $setup does the same, the others are reference then data.
          const int data = kind == V_TCHECK_SETUP ? 0 : 1;
-         if (!event_matches(vlog_param(tc, data), f, sr->a)
-             || !event_matches(vlog_param(tc, 1 - data), f, sr->b))
+         vlog_node_t ev_a = vlog_param(tc, data);
+         vlog_node_t ev_b = vlog_param(tc, 1 - data);
+         if (!event_ports_match(ev_a, f, sr->a)
+             || !event_ports_match(ev_b, f, sr->b))
             continue;
 
          ports_ok = true;
-         if (!tcond_matches(vlog_param(tc, data), f, sr->scond)
-             || !tcond_matches(vlog_param(tc, 1 - data), f, sr->ccond))
+         if (!event_cond_matches(ev_a, f, sr->a)
+             || !event_cond_matches(ev_b, f, sr->b)
+             || !tcheck_conds_match(tc, f, sr))
             continue;
       }
 
