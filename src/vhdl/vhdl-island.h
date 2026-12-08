@@ -113,6 +113,7 @@ typedef struct {
    int               n_owner_ancestors;
    ident_t           fused_key;
    vhdl_iproc_kind_t kind;
+   bool              is_init_only;
    bool              rejected;
    uint32_t          clk_sig;
    int32_t           rst_sig;
@@ -221,6 +222,8 @@ typedef struct _vhdl_island {
    ident_t         eval_name;
    bool            two_state;
    bool            has_act;          // state starts with RT_ISLAND_ACT_BYTES
+   bool            has_init_only;    // has init-only comb process(es)
+   uint32_t        init_done_off;    // byte offset in hdr: 0 until first comb call finishes
    uint32_t        state_bytes;
    uint32_t        sparse_log_off;
    uint32_t        total_state_bytes;

@@ -3471,6 +3471,66 @@ static void analyze_process(vhdl_island_ctx_t *ctx, tree_t proc, int stmt_idx,
    tree_t wait = tree_stmt(proc, nstmts - 1);
    if (tree_kind(wait) != T_WAIT || tree_has_delay(wait)
        || tree_has_value(wait) || tree_triggers(wait) == 0) {
+      // B1: constant/init-only process (e.g. `s <= C; wait;`): unconditional
+      // final `wait;` with no triggers, value, or delay.  Accepted as an
+      // init-only VIPROC_COMB process that runs only on the first island
+      // evaluation (time 0, delta 0), taking effect at delta 1 and freeing
+      // its target signals from `has_ext_driver`.
+      if (tree_kind(wait) == T_WAIT && !tree_has_delay(wait)
+          && !tree_has_value(wait) && tree_triggers(wait) == 0) {
+         check_ctx_t c = {
+            .ctx           = ctx,
+            .two_state     = two_state,
+            .allow_signals = true,
+            .allow_report  = false,
+            .in_func       = false,
+         };
+         bool ok = check_process_decls(&c, proc)
+            && check_stmt_list(&c, proc, 0, nstmts - 1, false);
+         if (ok && c.writes.count > 0 && c.n_reports == 0 && c.n_warns == 0) {
+            vhdl_iproc_t p = {
+               .stmt              = proc,
+               .block_stmt_idx    = stmt_idx,
+               .owner_block       = owner_block,
+               .n_owner_ancestors = n_owner_ancs,
+               .fused_key         = ident_prefix(owner_prefix, tree_ident(proc), '.'),
+               .kind              = VIPROC_COMB,
+               .is_init_only      = true,
+               .rst_sig           = -1,
+               .reads             = c.reads.items,
+               .n_reads           = c.reads.count,
+               .writes            = c.writes.items,
+               .n_writes          = c.writes.count,
+               .read_ranges       = c.read_ranges.items,
+               .n_read_ranges     = c.read_ranges.count,
+               .write_ranges      = c.write_ranges.items,
+               .n_write_ranges    = c.write_ranges.count,
+               .island_idx        = -1,
+               .dom_idx           = -1,
+            };
+            if (n_owner_ancs > 0)
+               memcpy(p.owner_ancestors, owner_ancs,
+                      n_owner_ancs * sizeof(tree_t));
+            ACLEAR(c.var_decls);
+            ACLEAR(c.var_assigned);
+            ACLEAR(c.var_base);
+            ACLEAR(c.var_npos);
+            ACLEAR(c.loop_vars);
+            ACLEAR(c.active_funcs);
+            APUSH(*procs, p);
+            return;
+         }
+         ACLEAR(c.reads);
+         ACLEAR(c.writes);
+         ACLEAR(c.read_ranges);
+         ACLEAR(c.write_ranges);
+         ACLEAR(c.var_decls);
+         ACLEAR(c.var_assigned);
+         ACLEAR(c.var_base);
+         ACLEAR(c.var_npos);
+         ACLEAR(c.loop_vars);
+         ACLEAR(c.active_funcs);
+      }
       reason = classify_wait_shape(proc);
       goto eject_scan_reads;
    }
@@ -6002,6 +6062,7 @@ void vhdl_island_rebuild(vhdl_island_ctx_t *ctx)
    // outputs on each run): the island commits only the outputs that
    // change, where the process schedules a transaction for each of them.
    uint32_t *root_comb_cnt LOCAL = xcalloc_array(MAX(1u, uf_n), sizeof(uint32_t));
+   uint32_t *root_non_init_comb_cnt LOCAL = xcalloc_array(MAX(1u, uf_n), sizeof(uint32_t));
    uint32_t *root_ff_cnt LOCAL = xcalloc_array(MAX(1u, uf_n), sizeof(uint32_t));
    uint32_t *root_psl_cnt LOCAL = xcalloc_array(MAX(1u, uf_n), sizeof(uint32_t));
    uint32_t *root_writes LOCAL = xcalloc_array(MAX(1u, uf_n), sizeof(uint32_t));
@@ -6012,8 +6073,11 @@ void vhdl_island_rebuild(vhdl_island_ctx_t *ctx)
       uint32_t r = find_root(uf_parent, i);
       if (procs.items[i].kind == VIPROC_FF)
          root_ff_cnt[r]++;
-      else
+      else {
          root_comb_cnt[r]++;
+         if (!procs.items[i].is_init_only)
+            root_non_init_comb_cnt[r]++;
+      }
       root_writes[r] += procs.items[i].n_writes;
    }
    for (uint32_t pi = 0; pi < ctx->n_psls; pi++) {
@@ -6044,10 +6108,13 @@ void vhdl_island_rebuild(vhdl_island_ctx_t *ctx)
          continue;
       uint32_t r = find_root(uf_parent, i);
       if (root_ff_cnt[r] == 0 && root_psl_cnt[r] == 0
-          && (root_comb_cnt[r] == 1 || !root_has_comb_edge[r])
-          && root_writes[r] < VHDL_ISLAND_PRUNE_KEEP_WRITES) {
+          && (root_non_init_comb_cnt[r] == 0
+              || ((root_comb_cnt[r] == 1 || !root_has_comb_edge[r])
+                  && root_writes[r] < VHDL_ISLAND_PRUNE_KEEP_WRITES))) {
          p->rejected = true;
-         p->reason = "prune: comb-only island without internal dataflow";
+         p->reason = root_non_init_comb_cnt[r] == 0
+            ? "prune: init-only island"
+            : "prune: comb-only island without internal dataflow";
 
          n_live--;
          for (uint32_t j = 0; j < p->n_writes; j++) {
@@ -6340,6 +6407,14 @@ void vhdl_island_rebuild(vhdl_island_ctx_t *ctx)
       // they read changed (see RT_ISLAND_ACT_BYTES in rt/island.h)
       isl->has_act = isl_comb.count > 0;
       uint32_t off = isl->has_act ? RT_ISLAND_ACT_BYTES(isl_sig_ids.count) : 0;
+      for (unsigned k = 0; k < isl_comb.count; k++) {
+         if (procs.items[isl_comb.items[k]].is_init_only) {
+            isl->has_init_only = true;
+            isl->init_done_off = off;
+            off += 8;
+            break;
+         }
+      }
       // Run flag and copies of the sensitivity signals of combinational
       // processes with report statements or warnings, compared on each
       // call.  They come before the signals so that the speculative Mode

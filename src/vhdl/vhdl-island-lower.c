@@ -9974,7 +9974,15 @@ static mir_unit_t *vi_build_comb_unit(mir_context_t *mc,
             vi_act_count(&l, act_cnt, 1);
          mir_build_jump(mu, next_bb);
          mir_set_cursor(mu, test_bb, MIR_APPEND);
-         vi_emit_act_test(&l, p, body_bb, next_bb);
+         if (p->is_init_only) {
+            mir_value_t done = mir_build_load(
+               mu, vi_state_ptr_at(&l, isl->init_done_off));
+            mir_value_t is_init = mir_build_cmp(mu, MIR_CMP_EQ, done,
+                                                vi_u8(mu, 0));
+            mir_build_cond(mu, is_init, body_bb, next_bb);
+         }
+         else
+            vi_emit_act_test(&l, p, body_bb, next_bb);
          mir_set_cursor(mu, next_bb, MIR_APPEND);
       }
       else if (guard) {
@@ -9982,6 +9990,10 @@ static mir_unit_t *vi_build_comb_unit(mir_context_t *mc,
          mir_set_cursor(mu, next_bb, MIR_APPEND);
       }
    }
+
+   if (isl->has_init_only)
+      mir_build_store(mu, vi_state_ptr_at(&l, isl->init_done_off),
+                      vi_u8(mu, 1));
 
    if (l.spec)
       vi_flush_assert_slots(&l);
