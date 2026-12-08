@@ -18,6 +18,7 @@
 #include "util.h"
 #include "ident.h"
 #include "hash.h"
+#include "diag.h"
 #include "lib.h"
 #include "option.h"
 #include "thread.h"
@@ -3072,7 +3073,25 @@ tree_t vlog_walk_mod_refs(vlog_node_t v, tree_t where)
          return target;
    }
 
-   error_at(vlog_loc(v), "cannot find %pQ in hierarchical identifier", id);
+   diag_t *d = diag_new(DIAG_ERROR, vlog_loc(v));
+   diag_printf(d, "cannot find %pQ in hierarchical identifier", id);
+
+   if (!vlog_has_value(v) && !vlog_has_ref(v)) {
+      // The first name of a path that is a module nobody instantiated
+      LOCAL_TEXT_BUF tb = tb_new();
+      tb_istr(tb, id);
+      tb_upcase(tb);
+
+      lib_t work = lib_work();
+      ident_t qual = ident_prefix(lib_name(work), ident_new(tb_get(tb)), '.');
+      object_t *obj = lib_get_generic(work, qual, NULL);
+      if (obj != NULL && vlog_from_object(obj) != NULL)
+         diag_hint(d, NULL, "module %s exists in library %s but is not part "
+                   "of the design: add it as a top-level unit", istr(id),
+                   istr(lib_name(work)));
+   }
+
+   diag_emit(d);
    return NULL;
 }
 
