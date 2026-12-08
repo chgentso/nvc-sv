@@ -1368,7 +1368,11 @@ static void prescan_stmt_drivers(analyze_ctx_t *ctx, vlog_node_t s,
                }
                else if (port != NULL && vlog_kind(port) == V_PORT_DECL) {
                   switch (vlog_subkind(port)) {
-                  case V_PORT_INPUT:  is_in = true; break;
+                  case V_PORT_INPUT:
+                     is_in = true;
+                     if (mod != NULL && vlog_lower_port_drives_actual(mod, port))
+                        is_out = true;
+                     break;
                   case V_PORT_OUTPUT: is_out = true; break;
                   default:            is_in = is_out = true; break;
                   }
@@ -1459,10 +1463,13 @@ static void prescan_external_and_drivers(analyze_ctx_t *ctx)
       if (s->is_gen_local)
          continue;
       if (vlog_kind(s->decl) == V_NET_DECL && vlog_has_value(s->decl)) {
-         s->driver_count++;
-         s->ext_written = true;
-         ref_scan_t rs = { .ctx = ctx, .mark_ext_read = true };
-         vlog_visit(vlog_value(s->decl), scan_refs_cb, &rs);
+         if (!s->is_input_port)
+            s->driver_count++;
+         if (!ctx->flat) {
+            s->ext_written = true;
+            ref_scan_t rs = { .ctx = ctx, .mark_ext_read = true };
+            vlog_visit(vlog_value(s->decl), scan_refs_cb, &rs);
+         }
       }
       else if (vlog_kind(s->decl) == V_VAR_DECL && vlog_has_value(s->decl)) {
          vlog_node_t init = vlog_value(s->decl);
@@ -4184,6 +4191,49 @@ static void check_assign_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
    ACLEAR(cc.active_funcs);
 }
 
+static void check_net_decl_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
+                                vlog_node_t d, uint32_t sig_idx)
+{
+   if (ctx->is_mixed) {
+      pm->eject_reason = IPROC_EJ_UNSUPPORTED_STMT;
+      return;
+   }
+
+   if (vlog_has_delay(d) || vlog_params(d) > 0) {
+      pm->eject_reason = IPROC_EJ_DELAY;
+      return;
+   }
+
+   const sig_meta_t *sm = &(ctx->sigs[sig_idx]);
+   if (!sm->eligible || sig_type_is_nettype(d)) {
+      pm->eject_reason = IPROC_EJ_UNSUPPORTED_EXPR;
+      return;
+   }
+
+   check_ctx_t cc = {
+      .ctx               = ctx,
+      .proc              = pm,
+      .locals            = hset_new(8),
+      .read_set          = hset_new(16),
+      .write_set         = hset_new(8),
+      .allow_nbassign    = false,
+      .allow_mod_bassign = true,
+   };
+
+   if (check_expr(&cc, vlog_value(d))) {
+      APUSH(pm->writes, sig_idx);
+      pm->eligible = true;
+      pm->kind = IPROC_ASSIGN;
+   }
+   else
+      pm->eject_reason = cc.reject ?: IPROC_EJ_UNSUPPORTED_EXPR;
+
+   hset_free(cc.locals);
+   hset_free(cc.read_set);
+   hset_free(cc.write_set);
+   ACLEAR(cc.active_funcs);
+}
+
 static bool event_to_sig(analyze_ctx_t *ctx, vlog_node_t ev, int *sig_idx,
                          bool *is_posedge)
 {
@@ -5437,6 +5487,20 @@ static void mark_ejected_level_watches(analyze_ctx_t *ctx, vlog_node_t s)
 
 static void mark_ejected_proc_refs(analyze_ctx_t *ctx, vlog_node_t s)
 {
+   if (vlog_kind(s) == V_NET_DECL) {
+      const int idx = find_sig_idx(ctx, s);
+      if (idx >= 0)
+         ctx->sigs[idx].ext_written = true;
+      if (vlog_has_value(s)) {
+         ref_scan_t rs = {
+            .ctx           = ctx,
+            .mark_ext_read = true,
+         };
+         vlog_visit(vlog_value(s), scan_refs_cb, &rs);
+      }
+      return;
+   }
+
    if (vlog_kind(s) == V_UDP_TABLE) {
       // The ports of a table the kernel runs (check_udp_proc)
       const int nports = vlog_ports(ctx->body);
@@ -5772,6 +5836,49 @@ static void check_all_procs(analyze_ctx_t *ctx)
                  && (gate_flat_ok(ctx, s) || pm->is_tri_pull))
              || (ctx->flat && k == V_UDP_TABLE))
             mark_ejected_proc_refs(ctx, s);
+      }
+   }
+
+   // Net declaration continuous assignments (wire x = expr;) in svsim
+   for (uint32_t i = 0; ctx->flat && i < ctx->nsigs; i++) {
+      sig_meta_t *sm = &(ctx->sigs[i]);
+      if (sm->is_gen_local || sm->is_input_port
+          || vlog_kind(sm->decl) != V_NET_DECL || !vlog_has_value(sm->decl))
+         continue;
+
+      vlog_node_t d = sm->decl;
+      uint32_t pidx = ctx->nprocs++;
+      if (pidx >= ctx->cap_procs) {
+         ctx->cap_procs *= 2;
+         ctx->procs = xrealloc_array(ctx->procs, ctx->cap_procs,
+                                     sizeof(proc_meta_t));
+      }
+
+      proc_meta_t *pm = &(ctx->procs[pidx]);
+      memset(pm, 0, sizeof(*pm));
+      pm->stmt = d;
+      pm->orig_stmt = d;
+      pm->from_gen = false;
+      pm->clk_sig_idx = -1;
+      pm->rst_sig_idx = -1;
+      pm->island_idx = -1;
+
+      if (body_paths)
+         pm->eject_reason = IPROC_EJ_SVA_KERNEL;
+      else
+         check_net_decl_proc(ctx, pm, d, i);
+
+      if (rtl_comb_paths && pm->eligible) {
+         pm->eligible = false;
+         pm->eject_reason = IPROC_EJ_SVA_KERNEL;
+      }
+
+      if (!pm->eligible) {
+         ACLEAR(pm->reads);
+         ACLEAR(pm->writes);
+         ACLEAR(pm->write_ranges);
+         ACLEAR(pm->dly_writes);
+         mark_ejected_proc_refs(ctx, d);
       }
    }
 
@@ -7273,9 +7380,13 @@ static void find_island_copies(const analyze_ctx_t *ctx, vlog_island_t *isl,
          continue;
 
       vlog_node_t stmt = ctx->procs[p_indices[i]].stmt;
-      if (vlog_kind(stmt) != V_ASSIGN)
+      int gd;
+      if (vlog_kind(stmt) == V_ASSIGN)
+         gd = copy_ref_sig(ctx, vlog_target(stmt));
+      else if (vlog_kind(stmt) == V_NET_DECL)
+         gd = find_sig_idx(ctx, stmt);
+      else
          continue;
-      const int gd = copy_ref_sig(ctx, vlog_target(stmt));
       const int gs = copy_ref_sig(ctx, vlog_value(stmt));
       const uint32_t dst = ip->writes[0], src = ip->reads[0];
       if (gd < 0 || gs < 0 || (uint32_t)gd != l_sigs[dst]

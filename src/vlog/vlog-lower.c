@@ -2163,12 +2163,13 @@ static vlog_select_t vlog_lower_select(vlog_gen_t *g, vlog_node_t v)
    }
 
    switch (vlog_kind(v)) {
+   case V_NET_DECL:
    case V_REF:
       {
          mir_type_t t_offset = mir_offset_type(g->mu);
          mir_value_t zero = mir_const(g->mu, t_offset, 0);
 
-         vlog_node_t decl = vlog_ref(v);
+         vlog_node_t decl = (vlog_kind(v) == V_NET_DECL) ? v : vlog_ref(v);
          if (g->ccone_sampled_map != NULL) {
             vlog_node_t orig = hash_get(g->ccone_sampled_map, decl);
             if (orig != NULL)
@@ -45568,6 +45569,14 @@ static void vlog_scan_scope_driven_inputs(vlog_node_t mod, vlog_node_t scope,
 }
 
 static bool vlog_port_drives_actual(vlog_node_t mod, vlog_node_t port,
+                                    hset_t *visiting, int depth);
+
+bool vlog_lower_port_drives_actual(vlog_node_t mod, vlog_node_t port)
+{
+   return vlog_port_drives_actual(mod, port, NULL, 0);
+}
+
+static bool vlog_port_drives_actual(vlog_node_t mod, vlog_node_t port,
                                     hset_t *visiting, int depth)
 {
    if (port == NULL || vlog_kind(port) != V_PORT_DECL)
@@ -49020,9 +49029,12 @@ static hset_t *vlog_svsim_hide_set(vlog_node_t body, tree_t trans,
    for (int i = 0; i < ndecls; i++) {
       vlog_node_t d = vlog_decl(body, i);
       switch (vlog_kind(d)) {
-      case V_NET_DECL:
       case V_VAR_DECL:
          if (vlog_has_value(d))
+            vlog_visit(vlog_value(d), vlog_hide_init_ref_cb, init_refs);
+         break;
+      case V_NET_DECL:
+         if (vlog_has_value(d) && (vlog_has_delay(d) || vlog_nettype_of(d) != NULL))
             vlog_visit(vlog_value(d), vlog_hide_init_ref_cb, init_refs);
          break;
       case V_CLASS_DECL:
@@ -49049,7 +49061,8 @@ static hset_t *vlog_svsim_hide_set(vlog_node_t body, tree_t trans,
          continue;
 
       const bool is_var = vlog_kind(d) == V_VAR_DECL;
-      if (vlog_has_value(d)
+      if ((is_var && vlog_has_value(d))
+          || (!is_var && vlog_has_value(d) && vlog_has_delay(d))
           || (is_var && (vlog_flags(d)
                          & (VLOG_F_SIGNAL_STATIC | VLOG_F_USERNET)))
           || vlog_nettype_of(d) != NULL || vlog_is_real(d)
@@ -49584,19 +49597,10 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
             if (vlog_nettype_of(d) != NULL)
                vlog_lower_var_decl(&st->g, d, hash_get(map, d), 0);
             else
-               vlog_lower_net_decl(&st->g, d, hash_get(map, d), resfn, 0);
+               vlog_lower_net_signal(&st->g, d, hash_get(map, d), resfn, 0);
          }
          else {
-            assert(hops == 0); // Port
-            vlog_node_t port = NULL;
-            for (int j = 0; j < nports && port == NULL; j++) {
-               vlog_node_t p = vlog_ref(vlog_port(body, j));
-               if (vlog_ref(p) == d)
-                  port = p;
-            }
-            if (vlog_has_value(d)
-                && (port == NULL || vlog_subkind(port) != V_PORT_INPUT))
-               vlog_lower_net_assign(&st->g, d, hash_get(map, d));
+            assert(hops == 0); // Port; net initializer emitted in instance_emit
          }
          break;
       case V_VAR_DECL:
@@ -49684,9 +49688,6 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
                                        vlog_ident(d), MIR_VAR_SIGNAL);
          mir_build_store(mu, var, mir_build_load(mu, var_root));
          mir_put_object(mu, d, var);
-
-         if (!sv_elab_only && vlog_has_value(d))
-            vlog_lower_net_assign(&st->g, d, hash_get(map, d));
       }
       hash_free(alias_rep);
    }
@@ -49731,7 +49732,7 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
             if (!hset_contains(hide, d) || vlog_svsim_hidden(st->svsim_ctx, d))
                continue;
             else if (vlog_kind(d) == V_NET_DECL)
-               vlog_lower_net_decl(&st->g, d, hash_get(map, d), resfn, 0);
+               vlog_lower_net_signal(&st->g, d, hash_get(map, d), resfn, 0);
             else
                vlog_lower_var_decl_ex(&st->g, d, hash_get(map, d),
                                       SIG_F_INIT_EVENT, true);
@@ -49812,6 +49813,29 @@ void vlog_lower_instance_emit(vlog_inst_lower_t *st)
    const int vlog_ndecls = vlog_decls(body);
 
    int tcheck_idx = 0;
+   if (!sv_elab_only) {
+      const int nports = vlog_ports(body);
+      for (int i = 0; i < vlog_ndecls; i++) {
+         vlog_node_t d = vlog_decl(body, i);
+         if (vlog_kind(d) != V_NET_DECL || !vlog_has_value(d)
+             || vlog_nettype_of(d) != NULL)
+            continue;
+         bool is_in_port = false;
+         for (int j = 0; j < nports && !is_in_port; j++) {
+            vlog_node_t p = vlog_ref(vlog_port(body, j));
+            if (vlog_ref(p) == d && vlog_subkind(p) == V_PORT_INPUT)
+               is_in_port = true;
+         }
+         if (is_in_port)
+            continue;
+         if (island_ctx != NULL && hset_contains(island_ctx->fused_stmts, d))
+            continue;
+         if (vlog_svsim_owns(svsim_ctx, d))
+            continue;
+         vlog_lower_net_assign(&st->g, d, hash_get(st->map, d));
+      }
+   }
+
    const int nstmts = sv_elab_only ? 0 : tree_stmts(trans);
    for (int i = 0; i < nstmts; i++) {
       tree_t wrap = tree_stmt(trans, i);
@@ -49940,6 +49964,11 @@ void vlog_lower_instance_emit(vlog_inst_lower_t *st)
       for (int i = 0; i < vlog_ndecls; i++) {
          vlog_node_t d = vlog_decl(body, i);
          const vlog_kind_t dk = vlog_kind(d);
+         if (dk == V_NET_DECL && vlog_has_value(d)
+             && ((island_ctx != NULL
+                  && hset_contains(island_ctx->fused_stmts, d))
+                 || vlog_svsim_owns(svsim_ctx, d)))
+            continue;
          if ((dk == V_NET_DECL || dk == V_VAR_DECL) && vlog_has_value(d))
             vlog_visit(vlog_value(d), vlog_collect_unfused_reads_cb, &rc);
       }
@@ -50963,8 +50992,10 @@ static void vlog_lower_island_comb_proc(vlog_gen_t *g, const island_proc_t *ip,
             && (recheck || ip->guard_star))
       after_bb = vlog_island_guard_check(g, ip, recheck);
 
-   if (ip->kind == IPROC_ASSIGN)
-      vlog_assign_variable(g, vlog_target(s), MIR_NULL_VALUE, vlog_value(s));
+   if (ip->kind == IPROC_ASSIGN) {
+      vlog_node_t tgt = (vlog_kind(s) == V_NET_DECL) ? s : vlog_target(s);
+      vlog_assign_variable(g, tgt, MIR_NULL_VALUE, vlog_value(s));
+   }
    else {
       assert(ip->kind == IPROC_COMB);
       if (ukind[pidx] != 0) {
@@ -52398,8 +52429,10 @@ static void vlog_lower_svsim_proc(vlog_gen_t *g, const island_proc_t *ip)
       value = vlog_svsim_apply_tri_pull(g, value, width, pull_one);
       vlog_assign_variable(g, vlog_target(s), value, NULL);
    }
-   else if (ip->kind == IPROC_ASSIGN)
-      vlog_assign_variable(g, vlog_target(s), MIR_NULL_VALUE, vlog_value(s));
+   else if (ip->kind == IPROC_ASSIGN) {
+      vlog_node_t tgt = (vlog_kind(s) == V_NET_DECL) ? s : vlog_target(s);
+      vlog_assign_variable(g, tgt, MIR_NULL_VALUE, vlog_value(s));
+   }
    else if (ip->kind == IPROC_FF) {
       // A sample: non-blocking assignments write the next values (any
       // non-zero stride selects them, see vlog_island_store_part)

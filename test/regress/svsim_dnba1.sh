@@ -22,6 +22,6 @@ diff -u $TESTDIR/regress/gold/svsim_dnba1.txt off.txt
 diff -u off.txt f.txt
 
 # Every process of the cells runs in svsim
-grep -q "^SVSIM-DESC: WF.SVSIM_DNBA1_RAM#0 procs=5/5 cones=5 .*ff=1 " f.raw
+grep -q "^SVSIM-DESC: WF.SVSIM_DNBA1_RAM#0 procs=6/6 cones=6 .*ff=1 " f.raw
 grep -q "^SVSIM-DESC: WF.SVSIM_DNBA1_SRL#0 procs=3/3 cones=3 .*ff=1 " f.raw
 grep -qE 'delayed_nba=[1-9][0-9]*/[1-9]' f.raw

@@ -58,6 +58,7 @@ void vlog_lower_set_design(mir_context_t *mc, tree_t top);
 // A variable read as its constant initial value as nothing writes it:
 // a tool may not write it either
 bool vlog_lower_is_const_var(vlog_node_t decl);
+bool vlog_lower_port_drives_actual(vlog_node_t mod, vlog_node_t port);
 
 typedef struct _vlog_inst_lower vlog_inst_lower_t;
 

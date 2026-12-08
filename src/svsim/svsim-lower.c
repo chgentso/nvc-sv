@@ -1778,9 +1778,13 @@ static void build_nets(svsim_model_t *m, mir_context_t *mc)
    }
 
    // Tasks and functions the kernel processes call, initial values and
-   // net declaration assignments read nets from the kernel too
-   for (int i = 0; i < ndecls; i++)
-      vlog_visit(vlog_decl(m->body, i), kernel_ref_cb, &rs);
+   // unfused net declaration assignments read nets from the kernel too
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(m->body, i);
+      if (hset_contains(cone_stmts, d))
+         continue;
+      vlog_visit(d, kernel_ref_cb, &rs);
+   }
 
    hset_t *expanded = hset_new(16);
    for (uint32_t i = 0; i < m->plan->nexpanded_gens; i++)
@@ -2882,7 +2886,9 @@ static void decide_fast(svsim_model_t *m)
       bool moves = true;
       for (uint32_t k = 0; k < c->members.count && moves; k++) {
          const island_proc_t *ip = &(isl->procs[c->members.items[k]]);
-         moves = ip->kind == IPROC_ASSIGN && vlog_kind(ip->stmt) == V_ASSIGN
+         const vlog_kind_t sk = vlog_kind(ip->stmt);
+         moves = ip->kind == IPROC_ASSIGN
+            && (sk == V_ASSIGN || sk == V_NET_DECL)
             && expr_moves_bits(vlog_value(ip->stmt));
       }
       if (moves)
@@ -2993,7 +2999,8 @@ static void decide_copies(svsim_model_t *m)
          continue;
 
       const island_proc_t *ip = &(isl->procs[c->members.items[0]]);
-      if (ip->kind != IPROC_ASSIGN || vlog_kind(ip->stmt) != V_ASSIGN)
+      const vlog_kind_t sk = vlog_kind(ip->stmt);
+      if (ip->kind != IPROC_ASSIGN || (sk != V_ASSIGN && sk != V_NET_DECL))
          continue;
 
       const island_sig_t *src = &(isl->sigs[c->reads.items[0]]);
@@ -3008,8 +3015,10 @@ static void decide_copies(svsim_model_t *m)
               || vlog_subkind(dst->decl) == V_NET_TRI1))
          continue;
 
-      if (vref_names(vlog_target(ip->stmt), dst)
-          && vref_names(vlog_value(ip->stmt), src))
+      const bool tgt_ok = (sk == V_NET_DECL)
+         ? (ip->stmt == dst->decl)
+         : vref_names(vlog_target(ip->stmt), dst);
+      if (tgt_ok && vref_names(vlog_value(ip->stmt), src))
          c->flags |= SVSIM_CF_COPY;
    }
 }

@@ -21,5 +21,5 @@ grep -v '^SVSIM' f.raw > f.txt
 diff -u <(nodebug < $TESTDIR/regress/gold/svsim_carry1.txt) off.txt
 diff -u off.txt f.txt
 
-grep -q "^SVSIM: WF.T_CARRY4#0 svsim (3 cones)" f.raw
+grep -q "^SVSIM: WF.T_CARRY4#0 svsim (4 cones)" f.raw
 grep -q "^SVSIM: WF.T_LOOP#0 islands (comb cycle)" f.raw

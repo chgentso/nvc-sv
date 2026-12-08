@@ -23,5 +23,5 @@ for t in vlog_nl_adder vlog_nl_counter; do
   diff -u off_$t.txt f_$t.txt
 done
 
-grep -q '^SVSIM-RT: .* pub=15 ' f_vlog_nl_adder.raw
+grep -q '^SVSIM-RT: .* pub=18 ' f_vlog_nl_adder.raw
 grep -q '^SVSIM-RT: .* pub=9 ' f_vlog_nl_counter.raw

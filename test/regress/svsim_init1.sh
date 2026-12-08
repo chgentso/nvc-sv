@@ -20,6 +20,6 @@ diff -u $TESTDIR/regress/gold/svsim_init1.txt off.txt
 diff -u off.txt f.txt
 
 # The RAM cell and the shift register run in svsim, initial blocks too
-grep -q "^SVSIM-DESC: WF.NL_RAM64Q#0 procs=6/6 cones=6 .*ff=1 " f.raw
+grep -q "^SVSIM-DESC: WF.NL_RAM64Q#0 procs=8/8 cones=8 .*ff=1 " f.raw
 grep -q "^SVSIM-DESC: WF.SVSIM_INIT1_SRL#0 procs=4/4 cones=4 .*ff=1 " f.raw
 grep -q "^SVSIM-DESC: WF.SVSIM_INIT1_KERN#0 .*ejected:initial=2 multi_driver_target=1" f.raw

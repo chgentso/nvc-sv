@@ -23,6 +23,6 @@ diff -u <(LC_ALL=C sort off.txt) <(LC_ALL=C sort f.txt)
 
 # The flip-flop and the continuous assignment are cones, and the held register
 # is not published to the kernel on every store
-grep -q "^SVSIM-DESC: WF.SVSIM_HOLD1_FF#0 procs=2/5 .*ff=1" f.raw
+grep -q "^SVSIM-DESC: WF.SVSIM_HOLD1_FF#0 procs=2/6 .*ff=1" f.raw
 grep -q "^SVSIM-DESC: WF.SVSIM_HOLD1_FF#0 .*pub=0 " f.raw
 grep -q "^SVSIM-RT: ff=4 .* skipped=[1-9]" f.raw
