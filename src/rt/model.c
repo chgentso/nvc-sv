@@ -391,6 +391,7 @@ typedef struct _rt_model {
    A(rt_tcheck_stage_t *) tcheck_stages;
    A(rt_tcheck_hub_t *)   tcheck_hubs;
    hash_t            *tcheck_hub_map;
+   bool               postponed_delta;
 } rt_model_t;
 
 #define FMT_VALUES_SZ   128
@@ -6813,6 +6814,7 @@ static void model_cycle_body(rt_model_t *m)
 
    if (!m->quiet.next_is_delta) {
       m->can_create_delta = false;
+      m->postponed_delta = false;
       sync_quiet(m);
 
       // Run all postponed processes and event callbacks
@@ -6836,9 +6838,12 @@ static void model_cycle_body(rt_model_t *m)
       // island or svsim that reads it was marked dirty while no delta cycle
       // could be requested (rt_island_request_delta), so run it now
       if (unlikely(m->has_verilog) && !m->force_stop
-          && ((m->islands != NULL && rt_island_has_dirty(m->islands))
-              || (m->svsim != NULL && rt_svsim_has_dirty(m->svsim))))
+          && (m->postponed_delta
+              || (m->islands != NULL && rt_island_has_dirty(m->islands))
+              || (m->svsim != NULL && rt_svsim_has_dirty(m->svsim)))) {
+         m->postponed_delta = false;
          m->quiet.next_is_delta = true;
+      }
    }
    else if (!m->force_stop && m->stop_delta > 0 && m->iteration == m->stop_delta)
       reached_iteration_limit(m);
@@ -12870,8 +12875,12 @@ void rt_island_force_unowned_bytes(rt_model_t *m, rt_signal_t *s,
 
 void rt_island_request_delta(rt_model_t *m)
 {
-   if (m != NULL && m->can_create_delta)
-      m->quiet.next_is_delta = true;
+   if (m != NULL) {
+      if (m->can_create_delta)
+         m->quiet.next_is_delta = true;
+      else if (m->has_verilog)
+         m->postponed_delta = true;
+   }
 }
 
 jit_t *rt_island_model_jit(rt_model_t *m)
