@@ -15331,9 +15331,10 @@ static inline void pd_select_delay(const rt_path_stage_t *st,
    *reject_out = reject;
 }
 
-static inline void pd_drive_bit(rt_model_t *m, rt_path_stage_t *st,
-                                uint32_t bit, uint8_t nv,
-                                int64_t after, int64_t reject)
+static inline __attribute__((always_inline)) void
+pd_drive_bit(rt_model_t *m, rt_path_stage_t *st,
+             uint32_t bit, uint8_t nv,
+             int64_t after, int64_t reject, bool stats)
 {
    const rt_path_dst_t *dst = &(st->dsts[0]);
    if (unlikely(st->shdr->ndsts > 1)) {
@@ -15347,22 +15348,23 @@ static inline void pd_drive_bit(rt_model_t *m, rt_path_stage_t *st,
    const uint32_t off = dst->offset + (bit - dst->base_bit);
 
    if (after == 0) {
-      if (unlikely(m->s0_stats != NULL))
+      if (stats && m->s0_stats != NULL)
          s0_stats_record_drive(m, st, dst->nexus, byte, 0, 0);
       put_driver_proc(m, &st->driver_id, dst->sig, off, 1, &byte);
    }
    else {
       rt_nexus_t *n = (dst->nexus != NULL)
          ? dst->nexus : split_nexus(m, dst->sig, off, 1);
-      if (unlikely(m->s0_stats != NULL))
+      if (stats && m->s0_stats != NULL)
          s0_stats_record_drive(m, st, n, byte, after, reject);
       sched_driver(m, n, (uint64_t)after, (uint64_t)reject,
                    &byte, &st->driver_id);
    }
 }
 
-static void path_stage_port_cb(uint64_t now, rt_signal_t *signal,
-                               rt_watch_t *watch, void *user)
+static inline __attribute__((always_inline)) void
+path_stage_port_cb_impl(uint64_t now, rt_signal_t *signal,
+                        rt_watch_t *watch, void *user, bool stats)
 {
    rt_path_stage_t *st = user;
    if (unlikely(!st->inited))
@@ -15381,11 +15383,11 @@ static void path_stage_port_cb(uint64_t now, rt_signal_t *signal,
       const uint8_t nv = st->port_sig->shared.data[st->port_offset] & 3u;
       const uint8_t ov = st->prev[0];
       if (nv == ov) {
-         if (unlikely(m->s0_stats != NULL))
+         if (stats && m->s0_stats != NULL)
             s0_stats_record_cb(m->s0_stats, shdr->kind == RT_PD_KIND_NET, true);
          return;
       }
-      if (unlikely(m->s0_stats != NULL))
+      if (stats && m->s0_stats != NULL)
          s0_stats_record_cb(m->s0_stats, shdr->kind == RT_PD_KIND_NET, false);
       st->prev[0] = nv;
 
@@ -15415,7 +15417,7 @@ static void path_stage_port_cb(uint64_t now, rt_signal_t *signal,
       int64_t after = 0, reject = 0;
       pd_select_delay(st, &(st->bits[0]), enabled, src_ages, stamp_ages,
                       tr, now, &after, &reject);
-      pd_drive_bit(m, st, 0, nv, after, reject);
+      pd_drive_bit(m, st, 0, nv, after, reject, stats);
 
       if (enabled != NULL && enabled != en_stack) free(enabled);
       if (src_ages != NULL && src_ages != age_stack) free(src_ages);
@@ -15477,13 +15479,13 @@ static void path_stage_port_cb(uint64_t now, rt_signal_t *signal,
    }
 
    if (nchg == 0) {
-      if (unlikely(m->s0_stats != NULL))
+      if (stats && m->s0_stats != NULL)
          s0_stats_record_cb(m->s0_stats, shdr->kind == RT_PD_KIND_NET, true);
       if (chg_bits != chg_idx_stack) free(chg_bits);
       if (old_vals != chg_stack) free(old_vals);
       return;
    }
-   if (unlikely(m->s0_stats != NULL))
+   if (stats && m->s0_stats != NULL)
       s0_stats_record_cb(m->s0_stats, shdr->kind == RT_PD_KIND_NET, false);
 
    uint8_t en_stack[64];
@@ -15520,7 +15522,7 @@ static void path_stage_port_cb(uint64_t now, rt_signal_t *signal,
                       0, now, &after, &reject);
       for (uint32_t k = 0; k < nchg; k++) {
          const uint32_t b = chg_bits[k];
-         pd_drive_bit(m, st, b, st->prev[b], after, reject);
+         pd_drive_bit(m, st, b, st->prev[b], after, reject, stats);
       }
    }
    else {
@@ -15533,7 +15535,7 @@ static void path_stage_port_cb(uint64_t now, rt_signal_t *signal,
          int64_t after = 0, reject = 0;
          pd_select_delay(st, bd, enabled, src_ages, stamp_ages,
                          tr, now, &after, &reject);
-         pd_drive_bit(m, st, b, nv, after, reject);
+         pd_drive_bit(m, st, b, nv, after, reject, stats);
       }
    }
 
@@ -15542,6 +15544,19 @@ static void path_stage_port_cb(uint64_t now, rt_signal_t *signal,
    if (enabled != NULL && enabled != en_stack) free(enabled);
    if (src_ages != NULL && src_ages != age_stack) free(src_ages);
    if (stamp_ages != NULL && stamp_ages != st_stack) free(stamp_ages);
+}
+
+static void path_stage_port_cb(uint64_t now, rt_signal_t *signal,
+                               rt_watch_t *watch, void *user)
+{
+   path_stage_port_cb_impl(now, signal, watch, user, false);
+}
+
+__attribute__((cold))
+static void path_stage_port_cb_stats(uint64_t now, rt_signal_t *signal,
+                                     rt_watch_t *watch, void *user)
+{
+   path_stage_port_cb_impl(now, signal, watch, user, true);
 }
 
 static void path_stage_reset_all(rt_model_t *m, bool late)
@@ -15581,7 +15596,7 @@ static void path_stage_reset_all(rt_model_t *m, bool late)
                int64_t after = 0, reject = 0;
                pd_select_delay(st, bd, NULL, NULL, NULL, tr, 0,
                                &after, &reject);
-               pd_drive_bit(m, st, b, v, after, reject);
+               pd_drive_bit(m, st, b, v, after, reject, m->s0_stats != NULL);
             }
          }
       }
@@ -15796,7 +15811,10 @@ void x_path_stage_finish(void *stage)
    rt_path_stage_t *st = stage;
    rt_model_t *m = get_model();
 
-   rt_watch_t *pw = watch_new(m, path_stage_port_cb, st, WATCH_EVENT, 1);
+   rt_watch_t *pw = watch_new(m,
+                              m->s0_stats != NULL ? path_stage_port_cb_stats
+                                                  : path_stage_port_cb,
+                              st, WATCH_EVENT, 1);
    pw->wakeable.reschedule = 1;
    st->port_sig->shared.flags &= ~SIG_F_FAST_DIRECT;
    const bool port_packed = !!(st->port_sig->shared.flags & SIG_F_PACKED);
