@@ -90,6 +90,64 @@ class TestGenNl(unittest.TestCase):
         self.assertIn("fz_udff_r", dut.split("module m0")[1])
         self.assertIn('always @(posedge clk) begin #0; $display("FZ R %0d act %b"', tb)
 
+    def _top(self, seed, tier):
+        case = gen.generate(seed, tier=tier)
+        svir.check(case)
+        return [m for m in case.design.modules if m.name == "m0"][0]
+
+    def test_m1_shapes(self):
+        """Derived clocks, two flip-flops on one, net declaration assigns"""
+        mods = {"fz_clkd": 0, "fz_dfx": 0, "fz_dfy": 0, "fz_lcx": 0}
+        chained = mixed = 0
+        for tier in ("S1N", "S1P", "S1Q"):
+            for seed in range(60):
+                top = self._top(seed, tier)
+                insts = [i for i in top.items if isinstance(i, svir.SInst)]
+                clks = {"clk"}
+                for i in insts:
+                    if i.module in mods:
+                        mods[i.module] += 1
+                    if i.module == "fz_clkd":
+                        pm = {p.formal: p.actual for p in i.ports}
+                        if pm["c"] != "clk":
+                            chained += 1
+                        clks.add(pm["cko"])
+                # a cell on a derived clock
+                used = [i for i in insts if i.module in ("fz_dfx", "fz_dfy",
+                        "fz_dff", "fz_dffs")
+                        and any(p.formal == "c" and p.actual in clks - {"clk"}
+                                for p in i.ports)]
+                self.assertTrue(used, (tier, seed))
+                # one design with positive and negative polarity flops
+                neg = any(i.module == "fz_dfy"
+                          and ("other", 1) in [(l.name, l.value)
+                                                for l in i.params]
+                          or i.module == "fz_dff"
+                          and ("is_c_inv", 1) in [(l.name, l.value)
+                                                   for l in i.params]
+                          for i in insts)
+                mixed += neg
+        for m, n in mods.items():
+            self.assertGreater(n, 100, m)
+        self.assertGreater(chained, 20)
+        self.assertGreater(mixed, 50)
+
+    def test_m1_text(self):
+        text = casefile.render(gen.generate(3, tier="S1N"))["dut.sv"]
+        self.assertIn("wire polarized_clk = c ^ neg_clk;", text)
+        self.assertIn("wire i0_pd = (i0 === 1'bz) ? 1'b0 : i0;", text)
+        self.assertIn("wire [7:0] lut_s3 = i3_pd ? init[15:8] : init[7:0];",
+                      text)
+
+    def test_m1_not_in_sdf_tiers(self):
+        for tier in ("S1D", "S1E", "S1C"):
+            for seed in range(10):
+                top = self._top(seed, tier)
+                for i in top.items:
+                    if isinstance(i, svir.SInst):
+                        self.assertNotIn(i.module, ("fz_clkd", "fz_dfx",
+                                                    "fz_dfy", "fz_lcx"))
+
 
 if __name__ == "__main__":
     unittest.main()

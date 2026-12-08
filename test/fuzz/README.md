@@ -69,6 +69,17 @@ only on nets that change once per time step.  Some of the cells have a two-bit o
 connected to a concatenation of two nets.  Run them with
 `ot-work/tools/fuzz-run.sh <build> <out> S1P N test/fuzz`.
 
+M1 shapes (S1N, S1P, S1Q; not the SDF tiers; a separate random stream, so the
+other shapes of a seed do not move): clocks derived in a cell (`fz_clkd`: xor
+with a parameter, buffer, inverter, `not`/`buf` primitives, also one derived
+from another derived clock), two flip-flops on one derived clock
+(`polarized_clk = c ^ neg_clk` in `fz_dfx`, buffer/inverter/primitive in
+`fz_dfy`, whose second flip-flop may be on the other edge), plain flip-flops
+of other cells on a derived clock, and logic cells made only of net
+declaration assignments (`fz_lcx`: `wire x = (a === 1'bz) ? 1'b0 : a;`,
+a mux chain, a carry).  All clock derivation is zero delay and every
+flip-flop output is delayed, so the designs stay race free.
+
 Tiers S1D, S1E and S1C (`hdlfuzz/gen_sdf.py`) annotate such a netlist with an
 SDF file, see FORMAT.md "SDF cases": the case directory also holds the SDF
 file, the baked design (the SDF values written into the cells) and the

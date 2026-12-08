@@ -196,6 +196,138 @@ module fz_invd (output o, input i);
   assign #(1.5, 2.5) o = ~i;
 endmodule
 
+// M1 shapes (derived clocks and net-declaration assignments, as in
+// post-synthesis logic cells).  Two flip-flops share one derived clock
+// polarized_clk = c ^ neg_clk, and the reset is pull-normalised in a net
+// declaration assignment
+module fz_dfx #(parameter [0:0] init0 = 1'b0, parameter [0:0] init1 = 1'b0,
+                parameter [0:0] neg_clk = 1'b0,
+                parameter integer dq0 = 100, parameter integer dq1 = 500)
+  (output q0, q1, input c, ce, d0, d1, r);
+  reg q0_r, q1_r;
+  tri0 gsr = fz_gsr.GSR;
+  wire polarized_clk = c ^ neg_clk;
+  wire r_pd = (r === 1'bz) ? 1'b0 : r;
+  wire ce_pu = (ce === 1'bz) ? 1'b1 : ce;
+  assign #(dq0 * 0.001) q0 = q0_r;
+  assign #(dq1 * 0.001) q1 = q1_r;
+  always @(gsr)
+    if (gsr) begin
+      assign q0_r = init0;
+      assign q1_r = init1;
+    end
+    else begin
+      deassign q0_r;
+      deassign q1_r;
+    end
+  always @(posedge polarized_clk)
+    if (r_pd === 1'b1)
+      q0_r <= 1'b0;
+    else if (ce_pu === 1'b1)
+      q0_r <= d0;
+  always @(posedge polarized_clk)
+    if (r_pd === 1'b1)
+      q1_r <= 1'b0;
+    else if (ce_pu === 1'b1)
+      q1_r <= d1;
+endmodule
+
+// A derived clock made by a buffer, an inverter or a gate primitive, with
+// two flip-flops on it, one of them on the other edge (mixed polarity)
+module fz_dfy #(parameter integer mode = 0, parameter [0:0] other = 1'b0,
+                parameter [0:0] init0 = 1'b0, parameter [0:0] init1 = 1'b0)
+  (output q0, q1, input c, ce, d0, d1, r);
+  reg q0_r, q1_r;
+  tri0 gsr = fz_gsr.GSR;
+  wire dclk;
+  generate
+    if (mode == 0) begin : g_buf
+      assign dclk = c;
+    end
+    else if (mode == 1) begin : g_inv
+      assign dclk = ~c;
+    end
+    else if (mode == 2) begin : g_not
+      not n0 (dclk, c);
+    end
+    else begin : g_gbuf
+      buf b0 (dclk, c);
+    end
+  endgenerate
+  assign #0.1 q0 = q0_r;
+  assign #0.3 q1 = q1_r;
+  always @(gsr)
+    if (gsr) begin
+      assign q0_r = init0;
+      assign q1_r = init1;
+    end
+    else begin
+      deassign q0_r;
+      deassign q1_r;
+    end
+  always @(posedge dclk)
+    if (r && (r !== 1'bz))
+      q0_r <= 1'b0;
+    else if (ce || (ce === 1'bz))
+      q0_r <= d0;
+  generate
+    if (other == 1'b0) begin : g_p
+      always @(posedge dclk)
+        if (ce || (ce === 1'bz))
+          q1_r <= d1;
+    end
+    else begin : g_n
+      always @(negedge dclk)
+        if (ce || (ce === 1'bz))
+          q1_r <= d1;
+    end
+  endgenerate
+endmodule
+
+// A clock derived in a cell, used by flip-flops of other cells
+module fz_clkd #(parameter integer mode = 0, parameter [0:0] neg = 1'b0)
+  (output cko, input c);
+  generate
+    if (mode == 0) begin : g_x
+      wire cx = c ^ neg;
+      assign cko = cx;
+    end
+    else if (mode == 1) begin : g_buf
+      assign cko = c;
+    end
+    else if (mode == 2) begin : g_inv
+      assign cko = ~c;
+    end
+    else if (mode == 3) begin : g_not
+      not n0 (cko, c);
+    end
+    else begin : g_gbuf
+      buf b0 (cko, c);
+    end
+  endgenerate
+endmodule
+
+// A logic cell whose function is a chain of net declaration assignments:
+// pull-normalised inputs, a mux tree selected by them, an optional carry
+module fz_lcx #(parameter [15:0] init = 16'h0000,
+                parameter [0:0] carry_en = 1'b0)
+  (output o, output co, input i0, i1, i2, i3, ci);
+  wire i0_pd = (i0 === 1'bz) ? 1'b0 : i0;
+  wire i1_pd = (i1 === 1'bz) ? 1'b0 : i1;
+  wire i2_pd = (i2 === 1'bz) ? 1'b0 : i2;
+  wire i3_pd = (i3 === 1'bz) ? 1'b0 : i3;
+  wire ci_pu = (ci === 1'bz) ? 1'b1 : ci;
+  wire mux_cin = carry_en ? ci_pu : i2_pd;
+  wire [7:0] lut_s3 = i3_pd ? init[15:8] : init[7:0];
+  wire [3:0] lut_s2 = mux_cin ? lut_s3[7:4] : lut_s3[3:0];
+  wire [1:0] lut_s1 = i1_pd ? lut_s2[3:2] : lut_s2[1:0];
+  wire lut_o = i0_pd ? lut_s1[1] : lut_s1[0];
+  wire cout_i = carry_en ? ((i1_pd & i2_pd) | ((i1_pd | i2_pd) & ci_pu))
+                         : 1'b0;
+  assign o = lut_o;
+  assign co = cout_i;
+endmodule
+
 module fz_ram32 #(parameter [31:0] init = 32'h0)
   (output o, input wclk, we, d, input [4:0] a);
   reg [31:0] mem = init;
@@ -444,7 +576,7 @@ def _cell(name, ports, params, raw=""):
     # An input port reads any rank, an output drives rank 0 or more
     # (svir port_facts)
     sigs = [SSignal(n, SvT(w, scalar=(w == 1)), net=True,
-                    kind="clk" if n in ("c", "wclk") else "comb",
+                    kind="clk" if n in ("c", "wclk", "cko") else "comb",
                     rank=(1 << 20) if d == "in" else 0,
                     times=_times()) for n, d, w in ports]
     return SModule(name, sp, [], [], sigs, [],
@@ -481,6 +613,20 @@ def _library(rel, paths=False, sdf=None):
                             ("s", "in", 4)], []),
         _cell("fz_bufd", [("o", "out", 1), ("i", "in", 1)], [("d", 1000)]),
         _cell("fz_invd", [("o", "out", 1), ("i", "in", 1)], []),
+        _cell("fz_dfx", [("q0", "out", 1), ("q1", "out", 1), ("c", "in", 1),
+                         ("ce", "in", 1), ("d0", "in", 1), ("d1", "in", 1),
+                         ("r", "in", 1)],
+              [("init0", 0), ("init1", 0), ("neg_clk", 0), ("dq0", 100),
+               ("dq1", 500)]),
+        _cell("fz_dfy", [("q0", "out", 1), ("q1", "out", 1), ("c", "in", 1),
+                         ("ce", "in", 1), ("d0", "in", 1), ("d1", "in", 1),
+                         ("r", "in", 1)],
+              [("mode", 0), ("other", 0), ("init0", 0), ("init1", 0)]),
+        _cell("fz_clkd", [("cko", "out", 1), ("c", "in", 1)],
+              [("mode", 0), ("neg", 0)]),
+        _cell("fz_lcx", [("o", "out", 1), ("co", "out", 1), ("i0", "in", 1),
+                         ("i1", "in", 1), ("i2", "in", 1), ("i3", "in", 1),
+                         ("ci", "in", 1)], [("init", 0), ("carry_en", 0)]),
         _cell("fz_ram32", [("o", "out", 1), ("wclk", "in", 1),
                            ("we", "in", 1), ("d", "in", 1),
                            ("a", "in", 5)], [("init", 0)]),
@@ -561,6 +707,11 @@ class NlGen:
         self.udp_init = []
         self.delayed_q = []
         self.rank = {}
+        # M1 shapes (derived clocks, net declaration assignments) draw from
+        # a stream of their own, so the other shapes of a seed stay as they
+        # were; the clocks a cell can use: clk and the nets derived from it
+        self.r2 = prng.Rng(prng.mix64(seed ^ 0x6d31636c6b))
+        self.clks = ["clk"]
 
     def net(self, prefix, kind, depth=0, w=1, reads=(), act_clk=False,
             pooled=True):
@@ -679,16 +830,16 @@ class NlGen:
                       [("i%d" % i, ins[i]) for i in range(4)],
                       [("init", r.below(1 << 16))])
 
-    def flop(self, ce, rst):
+    def flop(self, ce, rst, clk="clk"):
         r = self.rng
         d = self.check_net() if self.sdf == "C" else self.safe_net()
         q = self.net("q", "q")
         self.delayed_q.append(q)
         if r.chance(20):
-            self.inst("fz_dffs", [("q", q), ("c", "clk"), ("ce", ce),
+            self.inst("fz_dffs", [("q", q), ("c", clk), ("ce", ce),
                                   ("d", d), ("s", rst)],
                       [("init", r.below(2))])
-        elif self.sdf == "C" and r.chance(65):
+        elif self.sdf == "C" and r.chance(65) and clk == "clk":
             from . import gen_sdf
             kind = r.choice(gen_sdf.CHECK_CELLS)
             vs = [self.net("v", "q", 2, pooled=False)
@@ -701,7 +852,7 @@ class NlGen:
                                        if len(vs) > 1 else vs[0]),
                              ("c", "clk"), ("ce", ce), ("d", d), ("r", rr)],
                       [("init", r.below(2))])
-        elif self.paths and r.chance(50):
+        elif self.paths and clk == "clk" and r.chance(50):
             self.inst("fz_dffp", [("q", q), ("c", "clk"), ("ce", ce),
                                   ("d", d), ("r", rst)],
                       [("init", r.below(2))])
@@ -711,7 +862,7 @@ class NlGen:
                 # The reset changes at a falling edge with a blocking
                 # assignment: a race with a flip-flop on that edge
                 rst = r.choice(self.ins)
-            self.inst("fz_dff", [("q", q), ("c", "clk"), ("ce", ce),
+            self.inst("fz_dff", [("q", q), ("c", clk), ("ce", ce),
                                  ("d", d), ("r", rst)],
                       [("init", r.below(2)),
                        ("is_c_inv", 1 if neg else 0),
@@ -838,6 +989,81 @@ class NlGen:
                                ("we", we), ("d", d), ("a", a)],
                   [("init", r.below(1 << 31))])
 
+    def clk_net(self):
+        """A new clock net (derived in a cell)"""
+        self.n += 1
+        name = "dk%d" % self.n
+        self.rank[name] = 0
+        self.signals.append(SSignal(name, T1, net=True, kind="clk",
+                                    times=_times()))
+        return name
+
+    def m1_shapes(self, ce):
+        """Shapes of the M1 optimisations of the netlist engine: clocks
+        derived in a cell (buffer, inverter, gate primitive, xor with a
+        parameter, also one derived from another), two flip-flops on one
+        derived clock, flip-flops of other cells on a derived clock, mixed
+        polarities, and logic cells made of net declaration assignments
+        (pull normalisation, mux chains, a carry).  Zero-delay clock
+        derivation changes the derived clock in the Active region of the
+        clk edge, before the NBA region, like clk itself, and every
+        flip-flop output is delayed, so the designs stay race free."""
+        r = self.r2
+        self.m1_out = []
+        for _ in range(r.range(1, 3)):
+            src = r.choice(self.clks)
+            co = self.clk_net()
+            self.inst("fz_clkd", [("cko", co), ("c", src)],
+                      [("mode", r.below(5)), ("neg", r.below(2))])
+            self.clks.append(co)
+        rst = lambda: "rst" if r.chance(75) else r.choice(self.ins)
+        for _ in range(r.range(1, 3)):
+            q0 = self.net("q", "q")
+            q1 = self.net("q", "q")
+            self.delayed_q += [q0, q1]
+            self.m1_out += [q0, q1]
+            self.inst("fz_dfx", [("q0", q0), ("q1", q1),
+                                 ("c", r.choice(self.clks)),
+                                 ("ce", ce if r.chance(70) else
+                                  self.safe_net()),
+                                 ("d0", self.safe_net()),
+                                 ("d1", self.safe_net()), ("r", rst())],
+                      [("init0", r.below(2)), ("init1", r.below(2)),
+                       ("neg_clk", r.below(2)),
+                       ("dq0", r.choice([100, 500, 1000])),
+                       ("dq1", r.choice([100, 500, 1000, 2500]))])
+        for _ in range(r.range(1, 2)):
+            q0 = self.net("q", "q")
+            q1 = self.net("q", "q")
+            self.delayed_q += [q0, q1]
+            self.m1_out += [q0, q1]
+            self.inst("fz_dfy", [("q0", q0), ("q1", q1),
+                                 ("c", r.choice(self.clks)),
+                                 ("ce", ce if r.chance(70) else
+                                  self.safe_net()),
+                                 ("d0", self.safe_net()),
+                                 ("d1", self.safe_net()), ("r", rst())],
+                      [("mode", r.below(4)), ("other", r.below(2)),
+                       ("init0", r.below(2)), ("init1", r.below(2))])
+        # a plain flip-flop of another cell on a derived clock
+        for _ in range(r.range(1, 2)):
+            self.flop(ce, "rst", clk=r.choice(self.clks))
+        # chains of logic cells of net declaration assignments
+        ci = None
+        for _ in range(r.range(2, 5)):
+            ins = [self.any_net() for _ in range(4)]
+            cin = ci if ci and r.chance(70) else self.any_net()
+            carry = r.chance(50)
+            o = self.net("l", "c", reads=ins + [cin])
+            co = self.net("l", "c", reads=ins + [cin])
+            self.inst("fz_lcx", [("o", o), ("co", co), ("i0", ins[0]),
+                                 ("i1", ins[1]), ("i2", ins[2]),
+                                 ("i3", ins[3]), ("ci", cin)],
+                      [("init", r.below(1 << 16)),
+                       ("carry_en", 1 if carry else 0)])
+            ci = co
+            self.m1_out += [o, co]
+
     def generate(self):
         r = self.rng
         cycles = r.range(24, 48)
@@ -900,6 +1126,9 @@ class NlGen:
                 ci = self.carry(ci if r.chance(50) else None)
             else:
                 self.ram()
+        self.m1_out = []
+        if not self.sdf:
+            self.m1_shapes(ce)
         # Flip-flops at the end too, so table outputs feed state
         for _ in range(r.range(1, 4)):
             self.flop(ce, "rst")
@@ -933,7 +1162,8 @@ class NlGen:
 
         pool = [n for n, _ in self.q if n not in ins and n != "rst"] + self.c
         want = min(len(pool), r.range(3, 10))
-        must = [self.udp_init[0]] + glt_outs + self.vnets[:8]
+        must = [self.udp_init[0]] + glt_outs + self.vnets[:8] \
+            + self.r2.sample(self.m1_out, min(len(self.m1_out), 4))
         other_udp = [n for n in self.udp_q if n not in must]
         if other_udp and want > len(must):
             must.append(r.choice(other_udp))
