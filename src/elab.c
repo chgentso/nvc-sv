@@ -2895,6 +2895,19 @@ static bool elab_sdf_has_nonzero_net(const sdf_inst_t *sdf)
    return false;
 }
 
+static bool elab_sdf_has_tcheck(const sdf_inst_t *sdf)
+{
+   if (sdf == NULL)
+      return false;
+
+   for (unsigned i = 0; i < sdf->nrecs; i++) {
+      const sdf_rec_t *r = &(sdf->recs[i]);
+      if (r->kind == SDF_R_TCHECK && r->present != 0)
+         return true;
+   }
+   return false;
+}
+
 typedef struct {
    vlog_node_t inst;
    vlog_node_t list;
@@ -4154,8 +4167,54 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
       }
    }
 
-   if (sdf_inst != NULL && !nocase)
+   if (sdf_inst != NULL && !nocase) {
+      if (!opt_get_int(OPT_NO_SPECIFY) && !opt_get_int(OPT_NO_TIMING_CHECKS)) {
+         A(vlog_sdfval_rec_t) tchk_recs = AINIT;
+         for (unsigned r = 0; r < sdf_inst->nrecs; r++) {
+            const sdf_rec_t *rec = &(sdf_inst->recs[r]);
+            if (rec->kind != SDF_R_TCHECK)
+               continue;
+
+            sdf_annot_applied(ctx->sdf, sdf_inst, r);
+            if (rec->present == 0)
+               continue;
+
+            vlog_sdfval_rec_t vr = {
+               .kind    = VLOG_SDFVAL_TCHECK,
+               .flags   = (uint8_t)(rec->flags & SDF_RF_INCREMENT
+                                    ? VLOG_SDFVAL_F_INCREMENT : 0),
+               .present = rec->present,
+               .target  = rec->target,
+               .dst_bit = -1,
+               .src_bit = -1,
+            };
+            for (unsigned t = 0; t < rec->nvals && t < VLOG_SDFVAL_MAX_VALS; t++) {
+               if (rec->present & (1u << t))
+                  vr.vals[t] = sdf_inst->vals[rec->vals + t];
+            }
+            APUSH(tchk_recs, vr);
+         }
+
+         if (tchk_recs.count > 0) {
+            vlog_node_t blob =
+               vlog_sdfval_encode_node(tchk_recs.items, tchk_recs.count);
+            vlog_set_loc(blob, vlog_loc(inst));
+
+            tree_t wrap = tree_new(T_VERILOG);
+            tree_set_loc(wrap, vlog_loc(inst));
+            tree_set_vlog(wrap, blob);
+
+            tree_t p = tree_new(T_PARAM);
+            tree_set_subkind(p, P_POS);
+            tree_set_loc(p, vlog_loc(inst));
+            tree_set_value(p, wrap);
+            tree_add_param(ctx->out, p);
+         }
+         ACLEAR(tchk_recs);
+      }
+
       sdf_annot_consumed(ctx->sdf, sdf_inst);
+   }
 }
 
 static void elab_vhdl_in_verilog(tree_t entity, vlog_node_t inst,
@@ -5047,6 +5106,7 @@ static hash_t *elab_path_reach = NULL;
 static hash_t *elab_path_levels = NULL;
 static hset_t *elab_sdf_path_mods = NULL;
 static hset_t *elab_sdf_net_mods = NULL;
+static hset_t *elab_sdf_tcheck_mods = NULL;
 
 static void elab_path_level(vlog_node_t mod, int bits)
 {
@@ -5077,6 +5137,8 @@ static void elab_path_apply(vlog_node_t body)
          flags |= VLOG_F_PATH_ALL;
       if (mask & 4)
          flags |= VLOG_F_SDF_PATH;
+      if ((mask & 8) && !opt_get_int(OPT_NO_TIMING_CHECKS))
+         flags |= VLOG_F_SDF_TCHECK;
       vlog_set_flags(body, flags);
    }
 }
@@ -5167,6 +5229,27 @@ static bool elab_module_has_any_path(vlog_node_t mod)
    return false;
 }
 
+static bool elab_module_has_any_tcheck(vlog_node_t mod)
+{
+   if (vlog_kind(mod) != V_MODULE)
+      return false;
+
+   const int nstmts = vlog_stmts(mod);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(mod, i);
+      if (vlog_kind(s) != V_SPECIFY)
+         continue;
+
+      const int nspec = vlog_stmts(s);
+      for (int j = 0; j < nspec; j++) {
+         if (vlog_kind(vlog_stmt(s, j)) == V_TCHECK)
+            return true;
+      }
+   }
+
+   return false;
+}
+
 static bool elab_module_own_paths(vlog_node_t mod)
 {
    if (vlog_kind(mod) != V_MODULE)
@@ -5208,7 +5291,11 @@ static void elab_sdf_path_scan(vlog_node_t mod, ident_t dotted,
    const bool own_paths = elab_module_own_paths(mod);
    const bool known_net = elab_sdf_net_mods != NULL
       && hset_contains(elab_sdf_net_mods, mod);
-   if (depth == 0 || (!own_paths && !known_net)) {
+   const bool known_tcheck = elab_sdf_tcheck_mods != NULL
+      && hset_contains(elab_sdf_tcheck_mods, mod);
+   const bool check_tcheck = !opt_get_int(OPT_NO_TIMING_CHECKS)
+      && !known_tcheck && elab_module_has_any_tcheck(mod);
+   if (depth == 0 || (!own_paths && !known_net) || check_tcheck) {
       const sdf_inst_t *sdf = elab_sdf_query(ctx->sdf, dotted, mod, mod);
       if (sdf != NULL) {
          if (elab_module_has_any_path(mod) && elab_sdf_has_nonzero_path(sdf)) {
@@ -5220,6 +5307,12 @@ static void elab_sdf_path_scan(vlog_node_t mod, ident_t dotted,
             if (elab_sdf_net_mods == NULL)
                elab_sdf_net_mods = hset_new(32);
             hset_insert(elab_sdf_net_mods, mod);
+         }
+         if (check_tcheck && elab_sdf_has_tcheck(sdf)) {
+            if (elab_sdf_tcheck_mods == NULL)
+               elab_sdf_tcheck_mods = hset_new(32);
+            hset_insert(elab_sdf_tcheck_mods, mod);
+            elab_path_level(mod, 8);
          }
       }
    }
@@ -5505,7 +5598,7 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
    // An instance clause of a configuration may bind the instances of
    // this one to other modules than those of another instance, which the
    // island analysis of the body depends on
-   const bool own_body = ctx->config != NULL
+   bool own_body = ctx->config != NULL
       && vlog_config_has_inst_rules(ctx->config, new_ctx.cfg_path);
    const bool has_ev_actuals = elab_has_event_actuals(mod, inst);
    const bool sel_bind = vlog_kind(mod) == V_MODULE
@@ -5547,6 +5640,18 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
    else if (has_iface_port) {
       chain = ei;
       ei = NULL;
+   }
+   else if (ei != NULL && ctx->sdf != NULL && !opt_get_int(OPT_NO_SPECIFY)
+            && !opt_get_int(OPT_NO_TIMING_CHECKS)
+            && vlog_kind(mod) == V_MODULE
+            && !(vlog_flags(ei->body) & VLOG_F_SDF_TCHECK)
+            && elab_module_has_any_tcheck(mod)) {
+      const sdf_inst_t *sdf = elab_sdf_query(ctx->sdf, new_ctx.dotted,
+                                             mod, ei->body);
+      if (elab_sdf_has_tcheck(sdf)) {
+         own_body = true;
+         ei = NULL;
+      }
    }
 
    if (!elab_can_clone_instance(ei, &new_ctx)) {
@@ -5596,14 +5701,21 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
       ei->body = body;
       elab_path_apply(body);
       if (ctx->sdf != NULL && !opt_get_int(OPT_NO_SPECIFY)
-          && vlog_kind(mod) == V_MODULE
-          && !(vlog_flags(body) & VLOG_F_PATH_ALL)
-          && elab_module_has_any_path(mod)) {
-         const sdf_inst_t *sdf = elab_sdf_query(ctx->sdf, new_ctx.dotted,
-                                                mod, body);
-         if (elab_sdf_has_nonzero_path(sdf))
-            vlog_set_flags(body, vlog_flags(body) | VLOG_F_PATH_ALL
-                           | VLOG_F_SDF_PATH);
+          && vlog_kind(mod) == V_MODULE) {
+         const bool want_path = !(vlog_flags(body) & VLOG_F_PATH_ALL)
+            && elab_module_has_any_path(mod);
+         const bool want_tcheck = !opt_get_int(OPT_NO_TIMING_CHECKS)
+            && !(vlog_flags(body) & VLOG_F_SDF_TCHECK)
+            && elab_module_has_any_tcheck(mod);
+         if (want_path || want_tcheck) {
+            const sdf_inst_t *sdf = elab_sdf_query(ctx->sdf, new_ctx.dotted,
+                                                   mod, body);
+            if (want_path && elab_sdf_has_nonzero_path(sdf))
+               vlog_set_flags(body, vlog_flags(body) | VLOG_F_PATH_ALL
+                              | VLOG_F_SDF_PATH);
+            if (want_tcheck && elab_sdf_has_tcheck(sdf))
+               vlog_set_flags(body, vlog_flags(body) | VLOG_F_SDF_TCHECK);
+         }
       }
 
       if (key != NULL)
@@ -8327,11 +8439,13 @@ static void elab_verilog_processes(vlog_node_t v, const elab_ctx_t *ctx)
          if (opt_get_int(OPT_NO_SPECIFY) || opt_get_int(OPT_NO_TIMING_CHECKS))
             break;   // Only the timing checks are elaborated
          {
+            const bool sdf_tchecks = !!(vlog_flags(v) & VLOG_F_SDF_TCHECK);
             int n_stmts = vlog_stmts(s);
             for (int i = 0; i < n_stmts; i++) {
                vlog_node_t stmt = vlog_stmt(s, i);
 
-               if (vlog_kind(stmt) == V_TCHECK && !vlog_tcheck_inert(stmt)) {
+               if (vlog_kind(stmt) == V_TCHECK
+                   && (sdf_tchecks || !vlog_tcheck_inert(stmt))) {
                   tree_t wrap = tree_new(T_VERILOG);
                   tree_set_loc(wrap, vlog_loc(stmt));
                   tree_set_vlog(wrap, stmt);
@@ -12851,6 +12965,10 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
    if (elab_sdf_net_mods != NULL) {
       hset_free(elab_sdf_net_mods);
       elab_sdf_net_mods = NULL;
+   }
+   if (elab_sdf_tcheck_mods != NULL) {
+      hset_free(elab_sdf_tcheck_mods);
+      elab_sdf_tcheck_mods = NULL;
    }
    if (elab_parent_inst_maps != NULL) {
       for (unsigned i = 0; i < elab_parent_inst_map_list.count; i++)

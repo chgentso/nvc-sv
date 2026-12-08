@@ -588,10 +588,12 @@ void vlog_trans(vlog_node_t mod, tree_t out)
          if (opt_get_int(OPT_NO_SPECIFY) || opt_get_int(OPT_NO_TIMING_CHECKS))
             break;   // Only the timing checks are elaborated
          {
+            const bool sdf_tchecks = !!(vlog_flags(mod) & VLOG_F_SDF_TCHECK);
             int n_stmts = vlog_stmts(s);
             for (int i = 0; i < n_stmts; i++) {
                vlog_node_t stmt = vlog_stmt(s, i);
-               if (vlog_kind(stmt) != V_TCHECK || vlog_tcheck_inert(stmt))
+               if (vlog_kind(stmt) != V_TCHECK
+                   || (!sdf_tchecks && vlog_tcheck_inert(stmt)))
                   continue;
 
                tree_t wrap = tree_new(T_VERILOG);

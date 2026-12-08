@@ -657,6 +657,8 @@ typedef enum {
                                       // stay in the kernel
    VLOG_F_SDF_PATH = VLOG_F_EXTERN,  // On an instance body whose specify paths
                                      // are activated by SDF annotation
+   VLOG_F_SDF_TCHECK = VLOG_F_TIMELIT, // On an instance body whose timing
+                                       // checks receive per-instance SDF limits
    VLOG_F_PARAM_SHARED = VLOG_F_UNIQUE, // On a module body shared by instances
                                         // that differ only in runtime data
                                         // parameters (VLOG_F_RUNTIME_PARAM)

@@ -1112,10 +1112,12 @@ static bool specify_has_checks(vlog_node_t body, vlog_node_t s)
    // paths are followed by a process of the instance which reads the
    // signals they name
    const bool sdf_paths = !!(vlog_flags(body) & VLOG_F_SDF_PATH);
+   const bool sdf_tchecks = !!(vlog_flags(body) & VLOG_F_SDF_TCHECK);
    const int nstmts = vlog_stmts(s);
    for (int i = 0; i < nstmts; i++) {
       vlog_node_t stmt = vlog_stmt(s, i);
-      if (vlog_kind(stmt) == V_TCHECK && !vlog_tcheck_inert(stmt))
+      if (vlog_kind(stmt) == V_TCHECK
+          && (sdf_tchecks || !vlog_tcheck_inert(stmt)))
          return true;
       else if (vlog_kind(stmt) == V_PATH
                && !(vlog_subkind(stmt) & V_PATH_PULSE)
@@ -4062,6 +4064,67 @@ static void check_udp_proc(analyze_ctx_t *ctx, proc_meta_t *pm)
       pm->kind = IPROC_ASSIGN;
 }
 
+static ident_t island_tcheck_dly_key(vlog_node_t v)
+{
+   if (v == NULL)
+      return NULL;
+
+   vlog_node_t root = v;
+   int64_t bit = -1;
+   if (vlog_kind(v) == V_BIT_SELECT) {
+      root = vlog_value(v);
+      if (vlog_params(v) != 1 || !vlog_get_const(vlog_param(v, 0), &bit))
+         return NULL;
+   }
+   else if (vlog_kind(v) != V_REF)
+      return NULL;
+
+   if (vlog_kind(root) != V_REF)
+      return NULL;
+   else if (bit < 0)
+      return vlog_ident(root);
+   else
+      return ident_sprintf("%s[%"PRIi64"]", istr(vlog_ident(root)), bit);
+}
+
+static bool island_is_sdf_tcheck_delay_assign(vlog_node_t body, vlog_node_t s)
+{
+   ident_t tk = island_tcheck_dly_key(vlog_target(s));
+   ident_t vk = island_tcheck_dly_key(vlog_value(s));
+   if (tk == NULL || vk == NULL || tk == vk)
+      return false;
+
+   const int nstmts = vlog_stmts(body);
+   for (int i = 0; i < nstmts; i++) {
+      vlog_node_t st = vlog_stmt(body, i);
+      if (vlog_kind(st) != V_SPECIFY)
+         continue;
+
+      const int nspec = vlog_stmts(st);
+      for (int j = 0; j < nspec; j++) {
+         vlog_node_t tc = vlog_stmt(st, j);
+         if (vlog_kind(tc) != V_TCHECK)
+            continue;
+         const vlog_tcheck_kind_t k = vlog_subkind(tc);
+         if ((k != V_TCHECK_SETUPHOLD && k != V_TCHECK_RECREM)
+             || vlog_params(tc) < 6)
+            continue;
+
+         for (int side = 0; side < 2; side++) {
+            vlog_node_t ev = vlog_param(tc, side);
+            vlog_node_t term = vlog_param(ev, 0);
+            if (vlog_kind(term) == V_EVENT)
+               term = vlog_value(term);
+            if (island_tcheck_dly_key(term) == vk
+                && island_tcheck_dly_key(vlog_param(tc, 4 + side)) == tk)
+               return true;
+         }
+      }
+   }
+
+   return false;
+}
+
 static void check_assign_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
                               vlog_node_t s)
 {
@@ -4074,6 +4137,12 @@ static void check_assign_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
    }
 
    vlog_node_t tgt = vlog_target(s);
+   if ((vlog_flags(s) & VLOG_F_TCHECK_DELAY)
+       || ((vlog_flags(ctx->body) & VLOG_F_SDF_TCHECK)
+           && island_is_sdf_tcheck_delay_assign(ctx->body, s))) {
+      pm->eject_reason = IPROC_EJ_DELAY;
+      return;
+   }
    if (vlog_has_delay(s)) {
       if (!ctx->flat || !delayed_assign_ok(ctx, s)) {
          pm->eject_reason = IPROC_EJ_DELAY;
