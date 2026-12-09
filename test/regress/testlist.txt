@@ -3950,5 +3950,6 @@ vlog_modname_port verilog
 vlog_gate_strength verilog
 svsim_auto_nl4  shell
 svsim_udp_zx1   shell
+svsim_stage_m2  shell
 vlog_sdf_devz1  shell
 vlog_tcheck_stage1 shell
