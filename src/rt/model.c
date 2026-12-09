@@ -281,6 +281,12 @@ typedef struct {
    bool           valid;
 } leaf_res_cache_t;
 
+typedef struct {
+   uint32_t  base;
+   uint32_t  count;
+   int64_t  *data;
+} leaf_tcheck_chunk_t;
+
 typedef struct _rt_model {
    tree_t             top;
    hash_t            *scopes;
@@ -363,10 +369,11 @@ typedef struct _rt_model {
    A(void *)          path_blobs;
    hash_t            *path_blob_map;
    rt_pd_cval_pool_t  pd_cvals;
-   uint8_t           *leaf_shape_blobs;
-   uint32_t           leaf_shape_blobs_len;
-   int64_t           *leaf_tcheck_slots;
-   uint32_t           leaf_tcheck_slots_cnt;
+   const void       **leaf_shape_ptrs;
+   uint32_t           leaf_shape_ptrs_cnt;
+   uint32_t           leaf_shape_ptrs_cap;
+   A(leaf_tcheck_chunk_t) leaf_tcheck_chunks;
+   uint32_t           leaf_tcheck_copied;
    unsigned           sampler_depth;
    cover_data_t      *cover;
    nvc_rusage_t       ready_rusage;
@@ -1447,8 +1454,10 @@ void model_free(rt_model_t *m)
    free(m->leaf_res_cache);
    free(m->pd_cvals.u32);
    free(m->pd_cvals.i64);
-   free(m->leaf_shape_blobs);
-   free(m->leaf_tcheck_slots);
+   free(m->leaf_shape_ptrs);
+   for (unsigned i = 0; i < m->leaf_tcheck_chunks.count; i++)
+      free(m->leaf_tcheck_chunks.items[i].data);
+   ACLEAR(m->leaf_tcheck_chunks);
    ihash_free(m->res_memo);
    ACLEAR(m->eventsigs);
    ACLEAR(m->init_events);
@@ -1587,6 +1596,8 @@ static void rt_leaf_resolve_signal(rt_model_t *m, const mir_leaf_table_t *lt,
    x_resolve_signal(ss, c->closure, c->nlits, c->flags);
 }
 
+static const void *path_blob_intern(rt_model_t *m, const void *src,
+                                    size_t size);
 static void *rt_path_stage_new_cval(rt_model_t *m, const void *shape,
                                     uint32_t cval_off, bool err_ne_rej,
                                     sig_shared_t *port_sig,
@@ -1594,31 +1605,92 @@ static void *rt_path_stage_new_cval(rt_model_t *m, const void *shape,
 
 static void rt_leaf_ensure_pools(rt_model_t *m, const mir_leaf_table_t *lt)
 {
-   if (lt->shape_blobs_len > 0 && m->leaf_shape_blobs == NULL) {
-      m->leaf_shape_blobs = xmalloc(lt->shape_blobs_len);
-      memcpy(m->leaf_shape_blobs, lt->shape_blobs, lt->shape_blobs_len);
-      m->leaf_shape_blobs_len = lt->shape_blobs_len;
+   if (lt->nstage_shapes > m->leaf_shape_ptrs_cnt) {
+      if (lt->nstage_shapes > m->leaf_shape_ptrs_cap) {
+         uint32_t cap = m->leaf_shape_ptrs_cap == 0
+            ? MAX(16u, lt->nstage_shapes) : m->leaf_shape_ptrs_cap * 2u;
+         while (cap < lt->nstage_shapes)
+            cap *= 2u;
+         m->leaf_shape_ptrs = xrealloc_array(m->leaf_shape_ptrs, cap,
+                                             sizeof(const void *));
+         m->leaf_shape_ptrs_cap = cap;
+      }
+      for (uint32_t i = m->leaf_shape_ptrs_cnt; i < lt->nstage_shapes; i++) {
+         const leaf_stage_shape_t *sh = &lt->stage_shapes[i];
+         m->leaf_shape_ptrs[i] = path_blob_intern(
+            m, lt->shape_blobs + sh->blob_off, sh->blob_size);
+      }
+      m->leaf_shape_ptrs_cnt = lt->nstage_shapes;
    }
-   if (lt->cvals.u32_cnt > 0 && m->pd_cvals.u32 == NULL) {
+
+   if (lt->cvals.u32_cnt > m->pd_cvals.u32_cnt) {
+      if (lt->cvals.u32_cnt > m->pd_cvals.u32_cap) {
+         uint32_t cap = m->pd_cvals.u32_cap == 0
+            ? lt->cvals.u32_cnt : m->pd_cvals.u32_cap * 2u;
+         while (cap < lt->cvals.u32_cnt)
+            cap *= 2u;
+         m->pd_cvals.u32 = xrealloc_array(m->pd_cvals.u32, cap,
+                                          sizeof(uint32_t));
+         m->pd_cvals.u32_cap = cap;
+      }
+      const uint32_t add = lt->cvals.u32_cnt - m->pd_cvals.u32_cnt;
+      memcpy(m->pd_cvals.u32 + m->pd_cvals.u32_cnt,
+             lt->cvals.u32 + m->pd_cvals.u32_cnt, add * sizeof(uint32_t));
       m->pd_cvals.u32_cnt = lt->cvals.u32_cnt;
-      m->pd_cvals.u32_cap = lt->cvals.u32_cnt;
-      m->pd_cvals.u32 = xmalloc_array(lt->cvals.u32_cnt, sizeof(uint32_t));
-      memcpy(m->pd_cvals.u32, lt->cvals.u32,
-             lt->cvals.u32_cnt * sizeof(uint32_t));
    }
-   if (lt->cvals.i64_cnt > 0 && m->pd_cvals.i64 == NULL) {
+
+   if (lt->cvals.i64_cnt > m->pd_cvals.i64_cnt) {
+      if (lt->cvals.i64_cnt > m->pd_cvals.i64_cap) {
+         uint32_t cap = m->pd_cvals.i64_cap == 0
+            ? lt->cvals.i64_cnt : m->pd_cvals.i64_cap * 2u;
+         while (cap < lt->cvals.i64_cnt)
+            cap *= 2u;
+         m->pd_cvals.i64 = xrealloc_array(m->pd_cvals.i64, cap,
+                                          sizeof(int64_t));
+         m->pd_cvals.i64_cap = cap;
+      }
+      const uint32_t add = lt->cvals.i64_cnt - m->pd_cvals.i64_cnt;
+      memcpy(m->pd_cvals.i64 + m->pd_cvals.i64_cnt,
+             lt->cvals.i64 + m->pd_cvals.i64_cnt, add * sizeof(int64_t));
       m->pd_cvals.i64_cnt = lt->cvals.i64_cnt;
-      m->pd_cvals.i64_cap = lt->cvals.i64_cnt;
-      m->pd_cvals.i64 = xmalloc_array(lt->cvals.i64_cnt, sizeof(int64_t));
-      memcpy(m->pd_cvals.i64, lt->cvals.i64,
-             lt->cvals.i64_cnt * sizeof(int64_t));
    }
-   if (lt->ntcheck_slots > 0 && m->leaf_tcheck_slots == NULL) {
-      m->leaf_tcheck_slots = xmalloc_array(lt->ntcheck_slots, sizeof(int64_t));
-      memcpy(m->leaf_tcheck_slots, lt->tcheck_slots,
-             lt->ntcheck_slots * sizeof(int64_t));
-      m->leaf_tcheck_slots_cnt = lt->ntcheck_slots;
+
+   if (lt->ntcheck_slots > m->leaf_tcheck_copied) {
+      const uint32_t add = lt->ntcheck_slots - m->leaf_tcheck_copied;
+      int64_t *data = xmalloc_array(add, sizeof(int64_t));
+      memcpy(data, &lt->tcheck_slots[m->leaf_tcheck_copied],
+             add * sizeof(int64_t));
+      leaf_tcheck_chunk_t chunk = {
+         .base  = m->leaf_tcheck_copied,
+         .count = add,
+         .data  = data,
+      };
+      APUSH(m->leaf_tcheck_chunks, chunk);
+      m->leaf_tcheck_copied = lt->ntcheck_slots;
    }
+}
+
+static int64_t *rt_leaf_tcheck_ptr(const rt_model_t *m, uint32_t off)
+{
+   assert(m->leaf_tcheck_chunks.count > 0);
+   if (likely(m->leaf_tcheck_chunks.count == 1)) {
+      const leaf_tcheck_chunk_t *c = &m->leaf_tcheck_chunks.items[0];
+      assert(off < c->count);
+      return c->data + off;
+   }
+
+   uint32_t lo = 0, hi = m->leaf_tcheck_chunks.count;
+   while (lo < hi) {
+      const uint32_t mid = lo + (hi - lo) / 2u;
+      const leaf_tcheck_chunk_t *c = &m->leaf_tcheck_chunks.items[mid];
+      if (off < c->base)
+         hi = mid;
+      else if (off >= c->base + c->count)
+         lo = mid + 1u;
+      else
+         return c->data + (off - c->base);
+   }
+   should_not_reach_here();
 }
 
 static void rt_init_leaf_scope(rt_model_t *m, rt_scope_t *s,
@@ -1699,7 +1771,7 @@ static void rt_init_leaf_scope(rt_model_t *m, rt_scope_t *s,
    for (uint16_t k = 0; k < desc->nstages; k++) {
       const leaf_stage_t *ls = &lt->stages[desc->stage_base + k];
       const leaf_stage_shape_t *sh = &lt->stage_shapes[ls->shape_idx];
-      const void *shape_ptr = m->leaf_shape_blobs + sh->blob_off;
+      const void *shape_ptr = m->leaf_shape_ptrs[ls->shape_idx];
       const rt_path_shape_hdr_t *shdr = shape_ptr;
       const uint8_t skind = ls->kind & LEAF_STAGE_KIND_MASK;
       const bool err_ne_rej = !!(ls->kind & LEAF_STAGE_F_ERR_NE_REJ);
@@ -1762,7 +1834,7 @@ static void rt_init_leaf_scope(rt_model_t *m, rt_scope_t *s,
    }
 
    if (desc->flags & LEAF_F_SDF_TCHECK)
-      args[nargs++].pointer = &m->leaf_tcheck_slots[desc->tcheck_off];
+      args[nargs++].pointer = rt_leaf_tcheck_ptr(m, desc->tcheck_off);
 
    assert(nargs <= LEAF_MAX_ARGS);
 
