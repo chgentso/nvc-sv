@@ -27064,6 +27064,7 @@ typedef struct {
 static A(dly_signal_t) dly_signals = AINIT;
 static A(dly_check_t) dly_checks = AINIT;
 static A(vlog_node_t) dly_assigns = AINIT;
+static A(vlog_node_t) dly_decls = AINIT;
 
 static ident_t dly_key(vlog_node_t v)
 {
@@ -27267,9 +27268,127 @@ static vlog_node_t dly_number(double v)
    return n;
 }
 
+static bool dly_is_scalar(vlog_node_t t)
+{
+   // A signal or a bit select of a net or variable which is one bit
+
+   if (vlog_kind(t) == V_BIT_SELECT)
+      return true;
+   else if (vlog_kind(t) != V_REF || !vlog_has_ref(t))
+      return false;
+
+   vlog_node_t d = vlog_ref(t);
+   if (vlog_kind(d) == V_PORT_DECL && vlog_has_ref(d))
+      d = vlog_ref(d);
+
+   const vlog_kind_t dk = vlog_kind(d);
+   if (dk != V_NET_DECL && dk != V_VAR_DECL && dk != V_PORT_DECL)
+      return false;
+   else if (vlog_ranges(d) > 0 || !vlog_has_type(d))
+      return false;
+
+   vlog_node_t type = vlog_type(d);
+   if (vlog_kind(type) != V_DATA_TYPE || vlog_ranges(type) > 0)
+      return false;
+
+   switch (vlog_subkind(type)) {
+   case DT_LOGIC:
+   case DT_BIT:
+   case DT_IMPLICIT:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static vlog_node_t dly_clone_ref(vlog_node_t t)
+{
+   // A new reference to the same signal (vlog_copy would copy the
+   // declaration it refers to as well)
+
+   switch (vlog_kind(t)) {
+   case V_REF:
+      {
+         if (!vlog_has_ref(t))
+            return NULL;
+
+         vlog_node_t n = vlog_new(V_REF);
+         vlog_set_ident(n, vlog_ident(t));
+         vlog_set_loc(n, vlog_loc(t));
+         vlog_set_ref(n, vlog_ref(t));
+         return n;
+      }
+   case V_BIT_SELECT:
+      {
+         vlog_node_t base = dly_clone_ref(vlog_value(t));
+         if (base == NULL || vlog_params(t) != 1)
+            return NULL;
+
+         vlog_node_t n = vlog_new(V_BIT_SELECT);
+         vlog_set_value(n, base);
+         vlog_add_param(n, vlog_param(t, 0));
+         vlog_set_loc(n, vlog_loc(t));
+         return n;
+      }
+   default:
+      return NULL;
+   }
+}
+
+static void dly_implicit_copies(void)
+{
+   // A negative limit needs delayed signals (1800-2017 31.9.1): if none is
+   // named for the reference or data signal an implicit one is created.  It
+   // cannot be named in the model.  Only a one bit signal is supported.
+
+   for (int i = 0; i < dly_checks.count; i++) {
+      const dly_check_t *c = &(dly_checks.items[i]);
+      if (!c->known)
+         continue;
+
+      bool neg = false;
+      for (int sel = 0; sel < 3; sel++)
+         neg |= (c->limit[0][sel] < 0.0 || c->limit[1][sel] < 0.0);
+      if (!neg)
+         continue;
+
+      for (int side = 0; side < 2; side++) {
+         const int sidx = (side == 0) ? c->ref : c->data;
+         if (sidx < 0)
+            continue;
+
+         dly_signal_t *s = &(dly_signals.items[sidx]);
+         if (s->key == NULL || s->copies.count > 0
+             || !dly_is_scalar(s->source))
+            continue;
+
+         vlog_node_t decl = vlog_new(V_NET_DECL);
+         vlog_set_ident(decl, ident_sprintf("$dly$%s", istr(s->key)));
+         vlog_set_loc(decl, vlog_loc(s->source));
+         vlog_set_subkind(decl, V_NET_WIRE);
+
+         vlog_node_t dt = vlog_new(V_DATA_TYPE);
+         vlog_set_subkind(dt, DT_LOGIC);
+         vlog_set_flags(dt, VLOG_F_IMPLICIT_NET);
+         vlog_set_type(decl, dt);
+
+         vlog_node_t ref = vlog_new(V_REF);
+         vlog_set_ident(ref, vlog_ident(decl));
+         vlog_set_loc(ref, vlog_loc(s->source));
+         vlog_set_ref(ref, decl);
+
+         APUSH(dly_decls, decl);
+         APUSH(s->copies, ref);
+         APUSH(s->copy_keys, vlog_ident(decl));
+      }
+   }
+}
+
 static void dly_finish(void)
 {
    // Make a continuous assignment for each delayed signal
+
+   dly_implicit_copies();
 
    const int nsig = dly_signals.count;
    if (nsig > 0) {
@@ -27305,10 +27424,11 @@ static void dly_finish(void)
             const dly_signal_t *s = &(dly_signals.items[sidx]);
             if (s->key == NULL || s->copies.count == 0)
                continue;
-            else if (dly_key(vlog_param(c->tcheck, 4 + side)) == s->key)
-               vlog_set_param(c->tcheck, 4 + side,
-                              vlog_copy(s->copies.items[0],
-                                        path_copy_pred, NULL));
+            else if (dly_key(vlog_param(c->tcheck, 4 + side)) == s->key) {
+               vlog_node_t ref = dly_clone_ref(s->copies.items[0]);
+               if (ref != NULL)
+                  vlog_set_param(c->tcheck, 4 + side, ref);
+            }
          }
       }
 
@@ -28915,6 +29035,9 @@ static void p_non_port_module_item(vlog_node_t mod)
       break;
    case tSPECIFY:
       vlog_add_stmt(mod, p_specify_block());
+      for (int i = 0; i < dly_decls.count; i++)
+         vlog_add_decl(mod, dly_decls.items[i]);
+      ACLEAR(dly_decls);
       for (int i = 0; i < dly_assigns.count; i++)
          vlog_add_stmt(mod, dly_assigns.items[i]);
       ACLEAR(dly_assigns);
