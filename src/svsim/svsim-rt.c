@@ -16904,7 +16904,7 @@ void rt_svsim_get_stats(rt_svsim_mgr_t *mgr, rt_svsim_stats_t *st)
 
 bool rt_svsim_finish_now(rt_svsim_mgr_t *mgr)
 {
-   if (!mgr->finished)
+   if (!mgr->built)
       svsim_build_all(mgr);
    return true;
 }
