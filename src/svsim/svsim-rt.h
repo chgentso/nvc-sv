@@ -28,6 +28,7 @@
 #include "diag.h"
 #include "rt/model.h"
 #include "rt/defs.h"
+#include "rt/pathstage.h"
 #include "rt/structs.h"
 #include "svsim/svsim.h"
 
@@ -157,11 +158,29 @@ bool rt_svsim_delay_next_due(const rt_svsim_mgr_t *mgr, uint64_t *when_out);
 void rt_svsim_delay_pop_due(rt_svsim_mgr_t *mgr, uint64_t now);
 
 // Time zero (model.c reset_scope/reset loop)
+void rt_svsim_adopt_stages(rt_model_t *m, rt_svsim_mgr_t *mgr);
 void rt_svsim_reset(rt_model_t *m, rt_svsim_mgr_t *mgr);
 bool rt_svsim_eval_reset(rt_model_t *m, rt_svsim_mgr_t *mgr, bool first,
                          bool *progress);
 void rt_svsim_mark_reset_edges(rt_svsim_mgr_t *mgr);
 void rt_svsim_stamp_t0(rt_svsim_mgr_t *mgr);
+
+// Hosted path/net stage bridge (model.c <-> svsim-rt.c)
+uint32_t model_path_stage_count(const rt_model_t *m);
+void model_path_stage_info(const rt_model_t *m, uint32_t idx,
+                           rt_path_stage_info_t *out);
+void model_path_stage_src_info(const rt_model_t *m, uint32_t stage_idx,
+                               uint32_t src_idx, rt_signal_t **sig,
+                               uint32_t *offset, uint32_t *count,
+                               uint64_t *last_event);
+void model_path_stage_set_hosted(rt_model_t *m, uint32_t idx, bool hosted);
+void model_path_stage_attach_kernel(rt_model_t *m, uint32_t idx);
+void rt_svsim_stage_stats(const rt_svsim_mgr_t *mgr,
+                          uint32_t *hosted_path, uint32_t *hosted_net,
+                          uint64_t *cbs_path, uint64_t *cbs_net,
+                          uint64_t *tx_sched, uint64_t *tx_cancel,
+                          uint64_t *tx_mature, uint64_t *tx_after0,
+                          uint64_t *tx_deep, uint32_t *max_depth);
 
 // Delta cycle slots (model_cycle_body)
 bool rt_svsim_eval(rt_model_t *m, rt_svsim_mgr_t *mgr, svsim_slot_t slot);

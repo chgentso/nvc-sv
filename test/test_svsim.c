@@ -4127,26 +4127,25 @@ static bool ref_drv_mature(ref_drv_t *d, uint64_t now)
 
 START_TEST(test_rt_delay_queue_diff)
 {
-   svsim_desc_builder_t *b = svsim_desc_builder_new("dly_diff");
-   uint32_t loc[4];
-   for (int i = 0; i < 4; i++) {
-      char nm[8];
-      snprintf(nm, sizeof(nm), "y%d", i);
-      loc[i] = svsim_desc_add_net(b, nm, 1, 1, SVSIM_NET_PUB, i);
-   }
-   size_t sz;
-   void *blob = svsim_desc_finish(b, &sz);
-   svsim_desc_builder_free(b);
+   tkernel_t k;
+   tk_init(&k);
 
-   rt_svsim_mgr_t *mgr = rt_svsim_mgr_new(NULL, NULL, NULL);
-   rt_svsim_module_t *mod = rt_svsim_add_module(mgr, blob, sz);
-   svsim_inst_ctx_t *ctx = rt_svsim_add_own_instance(mgr, mod, NULL, NULL);
-   ck_assert(rt_svsim_finish_now(mgr));
+   const tnet_t n[4] = {
+      { "y0", 1, SVSIM_NET_PUB, false, fake_sig(1, 0, 1) },
+      { "y1", 1, SVSIM_NET_PUB, false, fake_sig(1, 1, 1) },
+      { "y2", 1, SVSIM_NET_PUB, false, fake_sig(1, 0, 0) },
+      { "y3", 1, SVSIM_NET_PUB, false, fake_sig(1, 1, 0) },
+   };
+   tmod_t *tm = tmod_new(k.mgr, "dly_diff", n, 4, NULL, 0, NULL, 0);
+   tinst_t *ti = tinst_new(k.mgr, tm, n, NULL);
+   ck_assert(rt_svsim_finish_now(k.mgr));
+   rt_svsim_reset(NULL, k.mgr);
+   rt_svsim_mgr_t *mgr = k.mgr;
 
    uint32_t g[4];
    ref_drv_t ref[4];
    for (int i = 0; i < 4; i++) {
-      g[i] = rt_svsim_net_id(ctx, loc[i]);
+      g[i] = rt_svsim_net_id(&(ti->ctx), i);
       uint64_t a = 0, bv = 0;
       rt_svsim_net_value(mgr, g[i], &a, &bv);
       ref[i] = (ref_drv_t){
@@ -4262,8 +4261,9 @@ START_TEST(test_rt_delay_queue_diff)
 
    for (int i = 0; i < 4; i++)
       ref_drv_clear(&ref[i]);
-   rt_svsim_mgr_free(mgr);
-   free(blob);
+   tk_free(&k);
+   free(ti);
+   TFREE_MOD(tm);
 }
 END_TEST
 

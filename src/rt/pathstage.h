@@ -712,6 +712,26 @@ static inline void pd_select_delay_impl(const rt_path_shape_hdr_t *shdr,
    *reject_out = reject;
 }
 
+typedef struct {
+   const rt_path_shape_hdr_t  *shdr;
+   const rt_path_shape_path_t *paths;
+   const rt_path_stamp_desc_t *stamps_desc;
+   const rt_path_bit_desc_t   *bits;
+   const rt_path_inst_t       *insts;
+   const uint16_t             *peers;
+   const rt_path_vals_hdr_t   *vhdr;
+   const rt_path_val_entry_t  *ventries;
+   const int64_t              *vpool;
+   rt_signal_t                *port_sig;
+   uint32_t                    port_offset;
+   rt_signal_t                *dst_sig;
+   uint32_t                    dst_offset;
+   uint32_t                    dst_count;
+   bool                        dst_sole_driver;
+   bool                        dst_has_kproc;
+   bool                        has_error_ne_reject;
+} rt_path_stage_info_t;
+
 void *x_path_stage_new(const void *shape, size_t shape_size,
                        const void *vals, size_t vals_size,
                        sig_shared_t *port_sig, uint32_t port_offset);

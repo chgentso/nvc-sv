@@ -4492,6 +4492,9 @@ void model_reset(rt_model_t *m)
       calculate_effective_value(m, n);
    }
 
+   if (unlikely(m->svsim != NULL && m->path_stages.count > 0))
+      rt_svsim_adopt_stages(m, m->svsim);
+
    path_stage_reset_all(m, false);
 
    if (unlikely(m->svsim != NULL))
@@ -15016,6 +15019,8 @@ struct _rt_path_stage {
    rt_signal_t                *port_sig;
    uint32_t                    port_offset;
    bool                        inited;
+   bool                        hosted;
+   bool                        watches_attached;
    rt_path_src_t              *srcs;
    rt_path_dst_t              *dsts;
    int64_t                    *stamps;
@@ -15413,11 +15418,17 @@ static void path_stage_port_cb_stats(uint64_t now, rt_signal_t *signal,
    path_stage_port_cb_impl(now, signal, watch, user, true);
 }
 
+static void path_stage_attach_kernel_watches(rt_model_t *m, rt_path_stage_t *st);
+
 static void path_stage_reset_all(rt_model_t *m, bool late)
 {
    uint8_t buf_stack[64];
    for (unsigned i = 0; i < m->path_stages.count; i++) {
       rt_path_stage_t *st = m->path_stages.items[i];
+      if (st->hosted)
+         continue;
+      if (!st->watches_attached)
+         path_stage_attach_kernel_watches(m, st);
       const bool is_late = !!(st->shdr->flags & RT_PD_SHAPE_LATE_INIT);
       if (is_late != late)
          continue;
@@ -15660,10 +15671,11 @@ void x_path_stage_set_cond(void *stage, void *closure)
    memcpy(st->cond_cl, cl, sz);
 }
 
-void x_path_stage_finish(void *stage)
+static void path_stage_attach_kernel_watches(rt_model_t *m, rt_path_stage_t *st)
 {
-   rt_path_stage_t *st = stage;
-   rt_model_t *m = get_model();
+   if (st->watches_attached)
+      return;
+   st->watches_attached = true;
 
    rt_watch_t *pw = watch_new(m,
                               m->s0_stats != NULL ? path_stage_port_cb_stats
@@ -15693,8 +15705,127 @@ void x_path_stage_finish(void *stage)
       model_set_event_cb(m, src->sig, src_packed ? 0 : src->offset,
                          src->count, sw);
    }
+}
 
+void x_path_stage_finish(void *stage)
+{
+   rt_path_stage_t *st = stage;
+   rt_model_t *m = get_model();
    APUSH(m->path_stages, st);
+}
+
+uint32_t model_path_stage_count(const rt_model_t *m)
+{
+   return m != NULL ? m->path_stages.count : 0;
+}
+
+static bool nexus_has_kproc_reader(const rt_nexus_t *nx)
+{
+   void *pending = nx->pending;
+   if (pending == NULL)
+      return false;
+   if (pointer_tag(pending) == 1) {
+      const rt_wakeable_t *w = untag_pointer(pending, rt_wakeable_t);
+      return !w->zombie && w->kind != W_WATCH;
+   }
+   const rt_pending_t *p = untag_pointer(pending, rt_pending_t);
+   for (unsigned j = 0; j < p->count; j++) {
+      const rt_wakeable_t *w = p->wake[j];
+      if (w != NULL && !w->zombie && w->kind != W_WATCH)
+         return true;
+   }
+   return false;
+}
+
+void model_path_stage_info(const rt_model_t *m, uint32_t idx,
+                           rt_path_stage_info_t *out)
+{
+   const rt_path_stage_t *st = m->path_stages.items[idx];
+   bool err_ne_rej = false;
+   for (uint32_t i = 0; i < st->vhdr->nentries; i++) {
+      const rt_path_val_entry_t *ve = &(st->ventries[i]);
+      if (ve->has_error && (!ve->has_reject || ve->error != ve->reject)) {
+         err_ne_rej = true;
+         break;
+      }
+   }
+
+   bool sole = false, has_kproc = true;
+   rt_signal_t *dsig = NULL;
+   uint32_t doff = 0, dcnt = 0;
+   if (st->shdr->ndsts == 1) {
+      const rt_path_dst_t *dst = &(st->dsts[0]);
+      dsig = dst->sig;
+      doff = dst->offset;
+      dcnt = dst->count;
+      sole = true;
+      has_kproc = false;
+      uint32_t pos = 0;
+      const rt_nexus_t *nx = &(dsig->nexus);
+      for (uint32_t i = 0; i < dsig->n_nexus && nx != NULL; i++, nx = nx->chain) {
+         const uint32_t n_lo = pos, n_hi = pos + nx->width;
+         pos = n_hi;
+         if (n_hi <= doff || n_lo >= doff + dcnt)
+            continue;
+         if (nx->n_sources > 1 || nx->outputs != NULL)
+            sole = false;
+         if (nexus_has_kproc_reader(nx))
+            has_kproc = true;
+      }
+   }
+
+   *out = (rt_path_stage_info_t){
+      .shdr                = st->shdr,
+      .paths               = st->paths,
+      .stamps_desc         = st->stamps_desc,
+      .bits                = st->bits,
+      .insts               = st->insts,
+      .peers               = st->peers,
+      .vhdr                = st->vhdr,
+      .ventries            = st->ventries,
+      .vpool               = st->vpool,
+      .port_sig            = st->port_sig,
+      .port_offset         = st->port_offset,
+      .dst_sig             = dsig,
+      .dst_offset          = doff,
+      .dst_count           = dcnt,
+      .dst_sole_driver     = sole,
+      .dst_has_kproc       = has_kproc,
+      .has_error_ne_reject = err_ne_rej,
+   };
+}
+
+void model_path_stage_src_info(const rt_model_t *m, uint32_t stage_idx,
+                               uint32_t src_idx, rt_signal_t **sig,
+                               uint32_t *offset, uint32_t *count,
+                               uint64_t *last_event)
+{
+   const rt_path_stage_t *st = m->path_stages.items[stage_idx];
+   const rt_path_src_t *src = &(st->srcs[src_idx]);
+   *sig    = src->sig;
+   *offset = src->offset;
+   *count  = src->count;
+   if (last_event != NULL) {
+      uint64_t le = TIME_HIGH;
+      const rt_nexus_t *n = src->nexus;
+      int32_t rem = (int32_t)src->count;
+      for (; rem > 0 && n != NULL; n = n->chain) {
+         if (n->last_event < le)
+            le = n->last_event;
+         rem -= n->width;
+      }
+      *last_event = le;
+   }
+}
+
+void model_path_stage_set_hosted(rt_model_t *m, uint32_t idx, bool hosted)
+{
+   m->path_stages.items[idx]->hosted = hosted;
+}
+
+void model_path_stage_attach_kernel(rt_model_t *m, uint32_t idx)
+{
+   path_stage_attach_kernel_watches(m, m->path_stages.items[idx]);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -16845,16 +16976,28 @@ static void s0_stats_report_and_free(rt_model_t *m)
          if (st->port_sig->shared.flags & SIG_F_ISLAND) n_port_island++;
       }
 
-      fprintf(stderr, "SVSIM-RT: stages total=%u (svsim=0 kernel=%u reason=%s)"
-              " path=%u net=%u cond=%u(thunk=%u) stamps=%u multidst=%u"
+      uint32_t sv_hpath = 0, sv_hnet = 0, sv_max_depth = 0;
+      uint64_t sv_cb_path = 0, sv_cb_net = 0;
+      uint64_t sv_tx_sched = 0, sv_tx_cancel = 0, sv_tx_mature = 0;
+      uint64_t sv_tx_after0 = 0, sv_tx_deep = 0;
+      if (m->svsim != NULL)
+         rt_svsim_stage_stats(m->svsim, &sv_hpath, &sv_hnet,
+                              &sv_cb_path, &sv_cb_net,
+                              &sv_tx_sched, &sv_tx_cancel, &sv_tx_mature,
+                              &sv_tx_after0, &sv_tx_deep, &sv_max_depth);
+      const unsigned n_hosted = sv_hpath + sv_hnet;
+      const unsigned n_kern = m->path_stages.count - n_hosted;
+
+      fprintf(stderr, "SVSIM-RT: stages total=%u (svsim=%u kernel=%u reason=%s)"
+              " path=%u(sv=%u) net=%u(sv=%u) cond=%u(thunk=%u) stamps=%u multidst=%u"
               " wide=%u uniform=%u allzero=%u port_island=%u\n",
-              m->path_stages.count, m->path_stages.count,
-              stage_on ? "s0_kernel" : "hostoff",
-              n_path, n_net, n_cond, n_thunk, n_stamps, n_multidst,
+              m->path_stages.count, n_hosted, n_kern,
+              stage_on ? (n_hosted > 0 ? "hosted" : "kernel") : "hostoff",
+              n_path, sv_hpath, n_net, sv_hnet, n_cond, n_thunk, n_stamps, n_multidst,
               n_wide, n_uniform, n_allzero, n_port_island);
 
-      const uint64_t tx_sched = s0->tx_path_sched + s0->tx_net_sched;
-      const uint64_t tx_after0 = s0->tx_path_after0 + s0->tx_net_after0;
+      const uint64_t tx_sched = s0->tx_path_sched + s0->tx_net_sched + sv_tx_sched;
+      const uint64_t tx_after0 = s0->tx_path_after0 + s0->tx_net_after0 + sv_tx_after0;
       uint64_t tx_pending = 0;
       for (uint32_t i = 0; i < s0->drv_cap; i++) {
          rt_source_t *d = s0->drv_tab[i];
@@ -16863,20 +17006,25 @@ static void s0_stats_report_and_free(rt_model_t *m)
          for (waveform_t *it = d->u.driver.waveforms.next; it != NULL; it = it->next)
             tx_pending++;
       }
-      const uint64_t tx_matured = (tx_sched >= s0->tx_cancelled + tx_pending)
-         ? (tx_sched - s0->tx_cancelled - tx_pending) : 0;
-      fprintf(stderr, "SVSIM-RT: cbs path=%"PRIu64"(nochg=%"PRIu64")"
-              " net=%"PRIu64"(nochg=%"PRIu64")\n",
-              s0->path_cbs, s0->path_cbs_nochg,
-              s0->net_cbs, s0->net_cbs_nochg);
-      fprintf(stderr, "SVSIM-RT: tx sched=%"PRIu64"(path=%"PRIu64" net=%"PRIu64")"
+      const uint64_t k_sched = s0->tx_path_sched + s0->tx_net_sched;
+      const uint64_t k_matured = (k_sched >= s0->tx_cancelled + tx_pending)
+         ? (k_sched - s0->tx_cancelled - tx_pending) : 0;
+      const uint64_t tx_matured = k_matured + sv_tx_mature;
+      const uint64_t tx_cancelled = s0->tx_cancelled + sv_tx_cancel;
+      const uint64_t tx_depth_gt1 = s0->tx_depth_gt1 + sv_tx_deep;
+      const uint32_t tx_max_depth = MAX(s0->tx_max_depth, sv_max_depth);
+      fprintf(stderr, "SVSIM-RT: cbs path=%"PRIu64"(nochg=%"PRIu64" sv=%"PRIu64")"
+              " net=%"PRIu64"(nochg=%"PRIu64" sv=%"PRIu64")\n",
+              s0->path_cbs + sv_cb_path, s0->path_cbs_nochg, sv_cb_path,
+              s0->net_cbs + sv_cb_net, s0->net_cbs_nochg, sv_cb_net);
+      fprintf(stderr, "SVSIM-RT: tx sched=%"PRIu64"(path=%"PRIu64" net=%"PRIu64" sv=%"PRIu64")"
               " cancelled=%"PRIu64" matured=%"PRIu64
-              " after0=%"PRIu64"(path=%"PRIu64" net=%"PRIu64")"
+              " after0=%"PRIu64"(path=%"PRIu64" net=%"PRIu64" sv=%"PRIu64")"
               " depth_gt1=%"PRIu64" max_depth=%u\n",
-              tx_sched, s0->tx_path_sched, s0->tx_net_sched,
-              s0->tx_cancelled, tx_matured,
-              tx_after0, s0->tx_path_after0, s0->tx_net_after0,
-              s0->tx_depth_gt1, s0->tx_max_depth);
+              tx_sched, s0->tx_path_sched, s0->tx_net_sched, sv_tx_sched,
+              tx_cancelled, tx_matured,
+              tx_after0, s0->tx_path_after0, s0->tx_net_after0, sv_tx_after0,
+              tx_depth_gt1, tx_max_depth);
       fprintf(stderr, "SVSIM-RT: due steps=%"PRIu64" avg=%.2f max=%u"
               " hist=[1:%"PRIu64" 2-4:%"PRIu64" 5-16:%"PRIu64
               " 17-64:%"PRIu64" 65-256:%"PRIu64" >256:%"PRIu64"]\n",
