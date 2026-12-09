@@ -218,7 +218,10 @@ details of each option.  Known limits are in [TODO.md](TODO.md).
   are implemented (31.4.1, 31.4.4, 31.4.5); `$timeskew`, `$fullskew` and
   `$nochange` are ignored with a warning.  Such a signal passes any pulse and
   its driver stays in the
-  kernel.  The path delays of an
+  kernel.  The first value a signal takes at time zero, out of the x or z
+  it starts with, is not an event for a timing check, so an input tied to a
+  constant does not report violations against changes just after time zero
+  (a change from x to 1 is otherwise a posedge, 9.4.2).  The path delays of an
   instance are kept in its output port connection, not in the body shared
   by instances, and are applied by a kernel process of the instance:
   the RTL islands and svsim match the kernel because the delay of a path

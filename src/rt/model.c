@@ -5383,6 +5383,8 @@ static void wakeup_one(rt_model_t *m, rt_wakeable_t *obj)
             break;
          }
          if (unlikely(w->edge_filter != 0)) {
+            // A hit can still be refused by tcheck_watch_edge_match: the
+            // first value of the signal at time zero is not an edge
             const rt_signal_t *es = w->signals[0];
             const uint8_t cur = es->shared.data[0] & 3u;
             const uint8_t old = es->shared.data[es->shared.size] & 3u;
@@ -15911,6 +15913,36 @@ static inline bool tc_sig_event_now(rt_nexus_t *n, uint32_t count, uint64_t now)
    return false;
 }
 
+static inline bool tc_match_edge(bool posedge, uint8_t old, uint8_t cur,
+                                 uint64_t now)
+{
+   // A signal starts as x or z and takes its first value at time zero:
+   // that change is not an edge for a timing check
+   if (unlikely(now == 0 && old >= 2))
+      return false;
+
+   return pd_match_edge(posedge, old, cur);
+}
+
+static bool tc_initial_change(const rt_signal_t *s, uint32_t offset,
+                              uint32_t count, bool is_vhdl)
+{
+   // The same for a change of value at time zero which is not an edge: it
+   // is the first value of every bit when all of them were x or z.  A
+   // packed signal is a single nexus, so its every bit is examined.
+   if (s->shared.flags & SIG_F_PACKED) {
+      offset = 0;
+      count = s->bit_width;
+   }
+
+   for (uint32_t i = 0; i < count; i++) {
+      if (pd_read_last_bit(s, offset + i, is_vhdl) < 2)
+         return false;
+   }
+
+   return true;
+}
+
 static inline bool tc_event_occurred(const rt_tcheck_stage_t *st, uint16_t sidx,
                                      uint8_t edge, uint64_t now)
 {
@@ -15918,19 +15950,22 @@ static inline bool tc_event_occurred(const rt_tcheck_stage_t *st, uint16_t sidx,
    if (!tc_sig_event_now(s->nexus, s->count, now))
       return false;
 
-   if (edge == RT_TC_EDGE_LEVEL)
-      return true;
-
    const bool is_vhdl = st->sdescs[sidx].is_vhdl;
+
+   if (edge == RT_TC_EDGE_LEVEL)
+      return now > 0 || !tc_initial_change(s->sig, s->offset, s->count,
+                                           is_vhdl);
+
    const uint8_t cur = pd_read_bit(s->sig, s->offset, is_vhdl);
    const uint8_t old = pd_read_last_bit(s->sig, s->offset, is_vhdl);
    switch (edge) {
    case RT_TC_EDGE_POSEDGE:
-      return pd_match_edge(true, old, cur);
+      return tc_match_edge(true, old, cur, now);
    case RT_TC_EDGE_NEGEDGE:
-      return pd_match_edge(false, old, cur);
+      return tc_match_edge(false, old, cur, now);
    default:
-      return pd_match_edge(true, old, cur) || pd_match_edge(false, old, cur);
+      return tc_match_edge(true, old, cur, now)
+         || tc_match_edge(false, old, cur, now);
    }
 }
 
@@ -16274,7 +16309,7 @@ static bool tcheck_watch_edge_match(rt_model_t *m, rt_watch_t *w)
    const rt_signal_t *s = h->sig;
    const uint8_t cur = s->shared.data[0] & 3u;
    const uint8_t old = s->shared.data[s->shared.size] & 3u;
-   if (pd_match_edge(w->edge_filter == 1, old, cur)) {
+   if (tc_match_edge(w->edge_filter == 1, old, cur, m->now)) {
       if (likely(h->inline_ref_ok && h->armed_targets.count == 0)) {
          const int64_t inow = (int64_t)m->now;
          if (h->ref_stamp_now != inow) {
@@ -16311,7 +16346,7 @@ static void tcheck_hub_cb(uint64_t now, rt_signal_t *signal,
    if (hub->inline_ref_ok) {
       const uint8_t cur = pd_read_bit(hub->sig, hub->offset, false);
       const uint8_t old = pd_read_last_bit(hub->sig, hub->offset, false);
-      if (!pd_match_edge(hub->watch->edge_filter == 1, old, cur))
+      if (!tc_match_edge(hub->watch->edge_filter == 1, old, cur, now))
          return;
 
       const int64_t inow = (int64_t)now;
@@ -16339,7 +16374,9 @@ static void tcheck_hub_cb(uint64_t now, rt_signal_t *signal,
       return;
    }
 
-   if (hub->lvl_targets.count > 0) {
+   if (hub->lvl_targets.count > 0
+       && (now > 0 || !tc_initial_change(hub->sig, hub->offset, hub->count,
+                                         hub->is_vhdl))) {
       const rt_tcheck_target_t *items = hub->lvl_targets.items;
       const unsigned n = hub->lvl_targets.count;
       for (unsigned i = 0; i < n; i++)
@@ -16349,13 +16386,13 @@ static void tcheck_hub_cb(uint64_t now, rt_signal_t *signal,
    if (hub->pos_targets.count > 0 || hub->neg_targets.count > 0) {
       const uint8_t cur = pd_read_bit(hub->sig, hub->offset, hub->is_vhdl);
       const uint8_t old = pd_read_last_bit(hub->sig, hub->offset, hub->is_vhdl);
-      if (hub->pos_targets.count > 0 && pd_match_edge(true, old, cur)) {
+      if (hub->pos_targets.count > 0 && tc_match_edge(true, old, cur, now)) {
          const rt_tcheck_target_t *items = hub->pos_targets.items;
          const unsigned n = hub->pos_targets.count;
          for (unsigned i = 0; i < n; i++)
             tcheck_eval_target(m, &(items[i]), now, iter);
       }
-      if (hub->neg_targets.count > 0 && pd_match_edge(false, old, cur)) {
+      if (hub->neg_targets.count > 0 && tc_match_edge(false, old, cur, now)) {
          const rt_tcheck_target_t *items = hub->neg_targets.items;
          const unsigned n = hub->neg_targets.count;
          for (unsigned i = 0; i < n; i++)
