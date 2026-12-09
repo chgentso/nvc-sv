@@ -3953,3 +3953,4 @@ svsim_udp_zx1   shell
 svsim_stage_m2  shell
 vlog_sdf_devz1  shell
 vlog_tcheck_stage1 shell
+vlog_crv_foreach_call_size1 verilog

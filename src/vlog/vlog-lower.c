@@ -148,6 +148,7 @@ typedef struct {
    bool           crv_signed;
    int            crv_stage;    // 1 while solving the arguments of calls
    bool           crv_staged;   // Calls with random arguments are staged
+   bool           crv_presized; // Sizes were solved by an earlier stage
    int            crv_unchecked; // randomize() is a statement: 1, or 2 under void'
    int            crv_nindex;
    struct {
@@ -28186,16 +28187,39 @@ typedef struct {
    bool           collect;     // Record the arguments
    bool           has_massoc_size;    // Size constraint on resizable massoc
    bool           has_nested_resize;  // Inner size constraint with resizable outer
+   bool           has_sized_unroll;   // Unrolled foreach over a solver size
 } crv_staged_t;
 
 static bool vlog_crv_nsel(vlog_gen_t *g, vlog_node_t v, crv_nsel_t *s);
+static bool vlog_crv_sized_by_solver(vlog_gen_t *g, vlog_node_t decl);
+static void vlog_crv_needs_unroll_nodist_cb(vlog_node_t v, void *ctx);
 
 static void vlog_crv_staged_cb(vlog_node_t v, void *context)
 {
-   // A call with a random argument, or a size constraint on a resizable
-   // dynamic array or queue whose elements are variables of their own
+   // A call with a random argument, a size constraint on a resizable
+   // dynamic array or queue whose elements are variables of their own, or a
+   // foreach unrolled over an array the solver sizes
 
    crv_staged_t *st = context;
+
+   if (vlog_kind(v) == V_CONS_FOREACH) {
+      // A foreach over an array the solver sizes which is unrolled, for
+      // example for a function call in the body, needs the size solved
+      // first, otherwise it is unrolled over the length before solving
+      vlog_node_t arr = vlog_value(v);
+      if ((vlog_kind(arr) == V_REF || vlog_kind(arr) == V_MEMBER_REF)
+          && vlog_has_ref(arr)
+          && vlog_crv_sized_by_solver(st->cv.gen, vlog_ref(arr))) {
+         bool unroll = false;
+         const int n = vlog_stmts(v);
+         for (int i = 0; i < n && !unroll; i++)
+            vlog_visit(vlog_stmt(v, i), vlog_crv_needs_unroll_nodist_cb,
+                       &unroll);
+         if (unroll)
+            st->has_sized_unroll = true;
+      }
+   }
+
    if (vlog_kind(v) == V_METHOD_CALL && vlog_subkind(v) == V_METHOD_SIZE) {
       crv_massoc_t m;
       vlog_node_t root;
@@ -33931,7 +33955,27 @@ static void vlog_crv_foreach(vlog_gen_t *g, vlog_node_t v, mir_value_t guard)
 
       if (unroll) {
          if (vlog_crv_is_dynamic_array(decl)) {
+            // The unroll is over the length the array has now, so the size
+            // the solver gives it is solved first and kept by the final
+            // solve
+            if (by_solver && g->crv_stage > 0)
+               return;
+
             vlog_crv_foreach_dyn_unroll(g, v, guard);
+
+            if (by_solver && g->crv_presized) {
+               mir_value_t ua = vlog_lower_rvalue(g, arr);
+               mir_value_t len = mir_build_uarray_len(g->mu, ua, 0);
+               mir_value_t flags32 = vlog_crv_flags(g, 32, true);
+               mir_value_t size = CRV2(g, CRV_OP_ARRAY_SIZE, g->crv_ctx,
+                                       vlog_crv_array(g, arr));
+               mir_value_t eq =
+                  CRV5(g, CRV_OP_BINARY, g->crv_ctx, vlog_crv_int(g, CRV_EQ),
+                       size, CRV3(g, CRV_OP_CONST, g->crv_ctx, len, flags32),
+                       vlog_crv_flags(g, 1, false));
+               crv_cur_loc = *vlog_loc(v);
+               vlog_crv_emit(g, guard, eq, false, NULL);
+            }
             return;
          }
 
@@ -37262,6 +37306,7 @@ static void vlog_crv_unit_build(vlog_gen_t *g, mir_unit_t *mu,
    mir_value_t zero = vlog_crv_int(g, 0);
 
    g->crv_stage = mode == 1 ? 1 : mode == 3 ? 2 : 0;
+   g->crv_presized = mode == 2;
 
    vlog_crv_walk_props(g, class, class, this, ctx,
                        mode == 1 ? CRV_PHASE_BUILD1
@@ -37411,7 +37456,7 @@ static void vlog_lower_crv_unit(mir_unit_t *mu, object_t *obj)
    vlog_crv_unit_build(&g, mu, class, this, ctx, 0, &st);
 
    const bool staged_calls = st.cv.found && st.supported;
-   const bool staged = staged_calls || has_res_massoc;
+   const bool staged = staged_calls || has_res_massoc || st.has_sized_unroll;
    mir_set_cursor(mu, build1_bb, MIR_APPEND);
    if (staged)
       vlog_crv_unit_build(&g, mu, class, this, ctx, 1, &st);
@@ -37805,7 +37850,8 @@ static mir_value_t vlog_lower_randomize(vlog_gen_t *g, vlog_node_t v)
    }
 
    const bool staged_calls = st.cv.found && st.supported;
-   const bool run_stage1 = staged_calls || st.has_massoc_size;
+   const bool run_stage1 =
+      staged_calls || st.has_massoc_size || st.has_sized_unroll;
    if (run_stage1) {
       g->crv_staged = staged_calls;
       vlog_crv_run_stage(g, v, class, obj, ctx, seed_ptr, seed_in, result,
@@ -37826,7 +37872,9 @@ static mir_value_t vlog_lower_randomize(vlog_gen_t *g, vlog_node_t v)
    for (int i = 0; staged_calls && i < st.ndecls; i++)
       vlog_crv_pin(g, st.decls[i]);
 
+   g->crv_presized = run_stage1;
    vlog_crv_inline_items(g, v, obj);
+   g->crv_presized = false;
 
    mir_value_t ok = CRV3(g, CRV_OP_SOLVE, ctx, vlog_crv_int(g, unchecked),
                          vlog_crv_loc(g, vlog_loc(class)));
