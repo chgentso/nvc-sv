@@ -3714,6 +3714,54 @@ bool vlog_path_inert(vlog_node_t v)
    return ndelays > 0;
 }
 
+static bool vlog_const_positive(vlog_node_t v, int depth)
+{
+   if (depth > 8)
+      return false;
+
+   switch (vlog_kind(v)) {
+   case V_NUMBER:
+      return number_is_defined(vlog_number(v))
+         && number_integer(vlog_number(v)) > 0;
+   case V_REAL:
+      return vlog_dval(v) > 0.0;
+   case V_MIN_TYP_MAX:
+      switch (opt_get_int(OPT_DELAY_SELECT)) {
+      case 1:  return vlog_const_positive(vlog_left(v), depth + 1);
+      case 2:  return vlog_const_positive(vlog_right(v), depth + 1);
+      default: return vlog_const_positive(vlog_value(v), depth + 1);
+      }
+   case V_REF:
+      if (!vlog_has_ref(v))
+         return false;
+      else {
+         vlog_node_t d = vlog_ref(v);
+         return (vlog_kind(d) == V_LOCALPARAM || vlog_kind(d) == V_PARAM_DECL)
+            && !(vlog_flags(d) & VLOG_F_RUNTIME_PARAM)
+            && vlog_has_value(d)
+            && vlog_const_positive(vlog_value(d), depth + 1);
+      }
+   default:
+      return false;
+   }
+}
+
+bool vlog_path_all_positive(vlog_node_t v)
+{
+   assert(vlog_kind(v) == V_PATH);
+
+   const int ndelays = vlog_stmts(v);
+   if (ndelays == 0)
+      return false;
+
+   for (int i = 0; i < ndelays; i++) {
+      if (!vlog_const_positive(vlog_stmt(v, i), 0))
+         return false;
+   }
+
+   return true;
+}
+
 bool vlog_tcheck_inert(vlog_node_t v)
 {
    // A timing check with a limit of zero never reports: the interval the

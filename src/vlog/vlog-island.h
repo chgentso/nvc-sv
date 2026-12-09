@@ -381,6 +381,23 @@ typedef struct {
    bool                dead_orphan;  // True iff zero live consumers in module
 } island_ccone_helper_t;
 
+typedef struct {
+   uint32_t out_sig;      // Local signal index in isl->sigs[] (P net)
+   uint8_t  nin;          // Number of reaching 1-bit D0 inputs (2..6)
+   uint8_t  ndepths;      // Number of distinct depth ranks (2..6)
+   uint32_t in_sig[6];    // Local signal indices in isl->sigs[]
+   uint8_t  in_rank[6];   // Sorted depth rank (0..ndepths-1) per input
+} island_replay_t;
+
+typedef struct {
+   uint32_t ff_proc;      // Local process index in isl->procs[] (IPROC_FF)
+   uint32_t read_sig;     // Local signal index in isl->sigs[]
+   uint8_t  mode;         // 0 = pre-step old value, 1 = depth-c replay
+   uint8_t  nin;          // For mode 1: number of 1-bit D0 inputs (1..6)
+   uint8_t  le_mask;      // For mode 1: bit i set iff depth(in_sig[i]) <= c_depth
+   uint32_t in_sig[6];    // For mode 1: local signal indices of D0 inputs
+} island_ff_staged_t;
+
 typedef struct _vlog_island {
    ident_t          mod_name;
    ident_t          body_name;
@@ -422,6 +439,10 @@ typedef struct _vlog_island {
    uint32_t               nccone_helpers;
    vlog_node_t           *sampled_decls;
    uint32_t               nsampled_decls;
+   island_replay_t       *replays;
+   uint32_t               nreplays;
+   island_ff_staged_t    *ff_staged;
+   uint32_t               nff_staged;
 } vlog_island_t;
 
 typedef struct {
@@ -461,6 +482,8 @@ void vlog_island_set_find_mod(vlog_find_mod_fn_t fn, void *ctx);
 // finder which depends on the path of its instances
 void vlog_island_set_find_body(vlog_node_t body);
 vlog_node_t vlog_island_find_body(void);
+void vlog_island_set_d0_mask(vlog_node_t body, uint64_t mask);
+uint64_t vlog_island_get_d0_mask(vlog_node_t body);
 
 // The module or interface instance INST of an instance list instantiates,
 // or every instance of it when INST is NULL, while the elaborator lowers

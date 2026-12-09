@@ -155,6 +155,8 @@ typedef struct {
    hset_t            *init_stmts;       // Initial blocks of init_block_ok
    bool               gen_ccone;        // C-cone-only generate-body analysis
    bool               no_assert_report; // Keep immediate assert/assume in kernel
+   A(island_replay_t)    replays;
+   A(island_ff_staged_t) ff_staged;
 } analyze_ctx_t;
 
 const char *vlog_island_sig_eject_str(island_sig_eject_reason_t r)
@@ -5610,18 +5612,163 @@ static void mark_path_cond_ref_cb(vlog_node_t v, void *arg)
       mark_path_sig_root(cb->ctx, cb->roots, v, cb->mark_ext_read);
 }
 
+static bool path_cond_is_simple_d0(const analyze_ctx_t *ctx, vlog_node_t v,
+                                   const bool *is_d0_sig)
+{
+   if (v == NULL)
+      return true;
+   switch (vlog_kind(v)) {
+   case V_REF:
+      if (!vlog_has_ref(v))
+         return false;
+      else {
+         const int si = find_sig_idx(ctx, unwrap_decl(vlog_ref(v)));
+         return si >= 0 && is_d0_sig[si] && ctx->sigs[si].width == 1
+            && ctx->sigs[si].nelems == 1;
+      }
+   case V_UNARY:
+      {
+         const vlog_unary_t op = vlog_subkind(v);
+         return (op == V_UNARY_NOT || op == V_UNARY_NEG)
+            && path_cond_is_simple_d0(ctx, vlog_value(v), is_d0_sig);
+      }
+   case V_BINARY:
+      {
+         const vlog_binary_t op = vlog_subkind(v);
+         return (op == V_BINARY_LOG_AND || op == V_BINARY_AND)
+            && path_cond_is_simple_d0(ctx, vlog_left(v), is_d0_sig)
+            && path_cond_is_simple_d0(ctx, vlog_right(v), is_d0_sig);
+      }
+   default:
+      return false;
+   }
+}
+
+void vlog_island_set_d0_mask(vlog_node_t body, uint64_t mask)
+{
+   if (mask == 0 || body == NULL || vlog_kind(body) != V_INST_BODY)
+      return;
+   vlog_node_t a = vlog_new(V_ATTR_INST);
+   vlog_set_ident(a, ident_new("$nvc_d0_mask"));
+   vlog_set_ident2(a, ident_sprintf("%"PRIx64, mask));
+   vlog_set_loc(a, vlog_loc(body));
+   vlog_add_pragma(body, a);
+}
+
+uint64_t vlog_island_get_d0_mask(vlog_node_t body)
+{
+   if (body == NULL || vlog_kind(body) != V_INST_BODY)
+      return 0;
+   const unsigned np = vlog_pragmas(body);
+   if (np == 0)
+      return 0;
+   ident_t key = ident_new("$nvc_d0_mask");
+   for (unsigned i = 0; i < np; i++) {
+      vlog_node_t p = vlog_pragma(body, i);
+      if (vlog_kind(p) == V_ATTR_INST && vlog_ident(p) == key)
+         return (uint64_t)strtoull(istr(vlog_ident2(p)), NULL, 16);
+   }
+   return 0;
+}
+
+static bool body_all_inputs_d0(vlog_node_t body)
+{
+   const uint64_t mask = vlog_island_get_d0_mask(body);
+   if (mask == 0)
+      return false;
+   const int nports = vlog_ports(body);
+   if (nports <= 0 || nports > 64)
+      return false;
+   bool any_in = false;
+   for (int p = 0; p < nports; p++) {
+      vlog_node_t pr = vlog_port(body, p);
+      if (!vlog_has_ref(pr))
+         continue;
+      vlog_node_t pd = vlog_ref(pr);
+      if (vlog_kind(pd) == V_PORT_DECL && vlog_subkind(pd) == V_PORT_INPUT) {
+         any_in = true;
+         if (!(mask & (UINT64_C(1) << p)))
+            return false;
+      }
+   }
+   return any_in;
+}
+
+typedef struct {
+   const analyze_ctx_t *ctx;
+   bool                *kproc_read;
+} kproc_read_cb_t;
+
+static void mark_kproc_read_cb(vlog_node_t v, void *arg)
+{
+   kproc_read_cb_t *cb = arg;
+   if (vlog_kind(v) == V_REF && vlog_has_ref(v)) {
+      const int si = find_sig_idx(cb->ctx, unwrap_decl(vlog_ref(v)));
+      if (si >= 0)
+         cb->kproc_read[si] = true;
+   }
+}
+
 static void eject_path_comb_cones(analyze_ctx_t *ctx, int path_mask)
 {
    if (path_mask == 0 || ctx->nsigs == 0 || ctx->nprocs == 0)
       return;
 
+   bool *is_d0_sig = xcalloc_array(ctx->nsigs, sizeof(bool));
+   int *sig_to_d0 = xmalloc_array(ctx->nsigs, sizeof(int));
+   uint32_t d0_sigs[64];
+   uint32_t nd0 = 0;
+
+   const uint64_t d0_mask = vlog_island_get_d0_mask(ctx->body);
+   if (d0_mask != 0) {
+      const int nports = vlog_ports(ctx->body);
+      for (int p = 0; p < nports && p < 64; p++) {
+         if (!(d0_mask & (UINT64_C(1) << p)))
+            continue;
+         vlog_node_t pr = vlog_port(ctx->body, p);
+         if (!vlog_has_ref(pr))
+            continue;
+         const int si = find_sig_idx(ctx, unwrap_decl(vlog_ref(pr)));
+         if (si >= 0 && ctx->sigs[si].is_input_port && !is_d0_sig[si]
+             && nd0 < 64) {
+            is_d0_sig[si] = true;
+            sig_to_d0[si] = (int)nd0;
+            d0_sigs[nd0++] = (uint32_t)si;
+         }
+      }
+   }
+   for (uint32_t si = 0; si < ctx->nsigs; si++) {
+      if (!is_d0_sig[si])
+         sig_to_d0[si] = -1;
+   }
+
+   // Identify signals read by any already-ejected non-specify kernel process
+   // (unlike V_SPECIFY, which sets ext_read on pathed outputs in prescan).
+   bool *was_ext_read = xcalloc_array(ctx->nsigs, sizeof(bool));
+   {
+      kproc_read_cb_t kcb = { .ctx = ctx, .kproc_read = was_ext_read };
+      for (uint32_t i = 0; i < ctx->nprocs; i++) {
+         const proc_meta_t *pm = &(ctx->procs[i]);
+         if (!pm->eligible && vlog_kind(pm->stmt) != V_SPECIFY)
+            vlog_visit_only(pm->stmt, mark_kproc_read_cb, &kcb, V_REF);
+      }
+   }
+
    bool *glitch_src = xcalloc_array(ctx->nsigs, sizeof(bool));
    bool *path_root = xcalloc_array(ctx->nsigs, sizeof(bool));
+   bool *cond_root = xcalloc_array(ctx->nsigs, sizeof(bool));
+   bool *disq_root = xcalloc_array(ctx->nsigs, sizeof(bool));
 
    // Forward reachability of signals that can carry a within-step
-   // zero-delay glitch through combinational cones (stopping at IPROC_FF,
-   // which commits once per step in NBA and does not generate glitches).
+   // zero-delay glitch through combinational cones (D0 input ports are NOT
+   // seeded; IPROC_FF commits once per step in NBA and does not glitch).
+   // Note: V_TCHECK prescan conservatively marks timing-check input ports
+   // ext_written; an eligible D0 input port with no internal drivers is
+   // read-only inside the cell and cannot glitch.
    for (uint32_t si = 0; si < ctx->nsigs; si++) {
+      if (is_d0_sig[si] && !ctx->sigs[si].is_inout
+          && ctx->sigs[si].driver_count == 0 && ctx->sigs[si].eligible)
+         continue;
       if (ctx->sigs[si].is_input_port || ctx->sigs[si].is_inout
           || ctx->sigs[si].ext_written)
          glitch_src[si] = true;
@@ -5656,6 +5803,57 @@ static void eject_path_comb_cones(analyze_ctx_t *ctx, int path_mask)
       }
    }
 
+   // Compute per-D0-input min/max kernel process depths for every signal.
+   uint8_t *min_d = NULL;
+   uint8_t *max_d = NULL;
+   if (nd0 > 0) {
+      const size_t ncells = (size_t)ctx->nsigs * nd0;
+      min_d = xmalloc(ncells);
+      max_d = xcalloc(ncells);
+      memset(min_d, 0xFF, ncells);
+      for (uint32_t d = 0; d < nd0; d++) {
+         min_d[(size_t)d0_sigs[d] * nd0 + d] = 0;
+         max_d[(size_t)d0_sigs[d] * nd0 + d] = 0;
+      }
+
+      changed = true;
+      uint32_t guard = 0;
+      const uint32_t max_iter = MIN(ctx->nprocs + 2, 34u);
+      while (changed && guard++ < max_iter) {
+         changed = false;
+         for (uint32_t i = 0; i < ctx->nprocs; i++) {
+            const proc_meta_t *pm = &(ctx->procs[i]);
+            if (!pm->eligible
+                || (pm->kind != IPROC_ASSIGN && pm->kind != IPROC_COMB))
+               continue;
+            for (unsigned w = 0; w < pm->writes.count; w++) {
+               const uint32_t wsi = pm->writes.items[w];
+               uint8_t *wmin = min_d + (size_t)wsi * nd0;
+               uint8_t *wmax = max_d + (size_t)wsi * nd0;
+               for (unsigned r = 0; r < pm->reads.count; r++) {
+                  const uint32_t rsi = pm->reads.items[r];
+                  const uint8_t *rmin = min_d + (size_t)rsi * nd0;
+                  const uint8_t *rmax = max_d + (size_t)rsi * nd0;
+                  for (uint32_t d = 0; d < nd0; d++) {
+                     if (rmin[d] == 0xFF)
+                        continue;
+                     const uint8_t nmin = rmin[d] < 33 ? (uint8_t)(rmin[d] + 1) : 33;
+                     const uint8_t nmax = rmax[d] < 33 ? (uint8_t)(rmax[d] + 1) : 33;
+                     if (nmin < wmin[d]) {
+                        wmin[d] = nmin;
+                        changed = true;
+                     }
+                     if (nmax > wmax[d]) {
+                        wmax[d] = nmax;
+                        changed = true;
+                     }
+                  }
+               }
+            }
+         }
+      }
+   }
+
    // Seed path-sensitive root signals:
    // - VLOG_F_PATH_COMB (bit 0): any output/inout port or signal read
    //   externally (including child-instance inputs)
@@ -5669,11 +5867,12 @@ static void eject_path_comb_cones(analyze_ctx_t *ctx, int path_mask)
       }
    }
 
+   bool body_pulse_err_ne_rej = false;
    if (path_mask & 2) {
       const bool sdf_paths = !!(vlog_flags(ctx->body) & VLOG_F_SDF_PATH);
       path_root_cb_t cb = {
          .ctx           = ctx,
-         .roots         = path_root,
+         .roots         = cond_root,
          .mark_ext_read = true,
       };
       const int nstmts = vlog_stmts(ctx->body);
@@ -5685,13 +5884,26 @@ static void eject_path_comb_cones(analyze_ctx_t *ctx, int path_mask)
          const int nspec = vlog_stmts(s);
          for (int j = 0; j < nspec; j++) {
             vlog_node_t p = vlog_stmt(s, j);
-            if (vlog_kind(p) != V_PATH || (vlog_subkind(p) & V_PATH_PULSE)
-                || (!sdf_paths && vlog_path_inert(p)))
+            if (vlog_kind(p) != V_PATH)
+               continue;
+            if (vlog_subkind(p) & V_PATH_PULSE) {
+               if (vlog_stmts(p) >= 2)
+                  body_pulse_err_ne_rej = true;
+               continue;
+            }
+            if (!sdf_paths && vlog_path_inert(p))
                continue;
 
+            const bool bad_cond = vlog_has_value(p)
+               && !(vlog_subkind(p) & V_PATH_IFNONE)
+               && !path_cond_is_simple_d0(ctx, vlog_value(p), is_d0_sig);
+
             const int nout = vlog_decls(p);
-            for (int k = 0; k < nout; k++)
+            for (int k = 0; k < nout; k++) {
                mark_path_sig_root(ctx, path_root, vlog_decl(p, k), true);
+               if (bad_cond)
+                  mark_path_sig_root(ctx, disq_root, vlog_decl(p, k), false);
+            }
 
             const int nin = vlog_params(p);
             for (int k = 0; k < nin; k++)
@@ -5702,10 +5914,299 @@ static void eject_path_comb_cones(analyze_ctx_t *ctx, int path_mask)
                                &cb, V_REF);
          }
       }
+      for (uint32_t si = 0; si < ctx->nsigs; si++) {
+         if (cond_root[si]) {
+            path_root[si] = true;
+            // Condition nets must be D0 inputs directly (depth 0)
+            if (!is_d0_sig[si])
+               disq_root[si] = true;
+         }
+      }
    }
 
-   // Backward reachability: eject only combinational processes that lie
-   // on a glitch-carrying path into a path-sensitive root.
+   // Classify each path_root: replayable cones stay in svsim; non-replayable
+   // cones (non-D0 inputs, reconvergent unequal depth, > 6 inputs with
+   // multiple depths, error != reject, condition thunks, kernel readers,
+   // multi-driver, inout) are ejected to the kernel.
+   bool *eject_root = xcalloc_array(ctx->nsigs, sizeof(bool));
+   for (uint32_t si = 0; si < ctx->nsigs; si++) {
+      if (!path_root[si])
+         continue;
+
+      bool replayable = (nd0 > 0) && !glitch_src[si] && !disq_root[si]
+         && !body_pulse_err_ne_rej && !was_ext_read[si]
+         && !ctx->sigs[si].is_inout && ctx->sigs[si].driver_count <= 1
+         && ctx->sigs[si].nelems == 1;
+
+      uint32_t reach_sigs[6];
+      uint8_t  reach_depths[6];
+      uint32_t nreach = 0;
+      bool uniform = true;
+      uint8_t first_d = 0xFF;
+      bool multi_depth = false;
+
+      if (replayable) {
+         const uint8_t *smin = min_d + (size_t)si * nd0;
+         const uint8_t *smax = max_d + (size_t)si * nd0;
+         for (uint32_t d = 0; d < nd0; d++) {
+            if (smin[d] == 0xFF)
+               continue;
+            if (smin[d] != smax[d] || smax[d] > 32) {
+               uniform = false;
+               break;
+            }
+            if (first_d == 0xFF)
+               first_d = smin[d];
+            else if (smin[d] != first_d)
+               multi_depth = true;
+            if (nreach < 6) {
+               reach_sigs[nreach] = d0_sigs[d];
+               reach_depths[nreach] = smin[d];
+            }
+            nreach++;
+         }
+
+         if (!uniform)
+            replayable = false;
+         else if (multi_depth) {
+            if (nreach > 6 || ctx->sigs[si].width != 1)
+               replayable = false;
+            else {
+               for (uint32_t k = 0; k < nreach; k++) {
+                  if (ctx->sigs[reach_sigs[k]].width != 1
+                      || ctx->sigs[reach_sigs[k]].nelems != 1) {
+                     replayable = false;
+                     break;
+                  }
+               }
+            }
+         }
+      }
+
+      if (!replayable) {
+         // If glitch_src is false and nd0 == 0 (no D0 inputs at all), fall
+         // back to the legacy glitch_src rule so non-glitching FF outputs
+         // stay in svsim.  If any D0 input reaches si non-uniformly (e.g.
+         // reconvergent cone), eject_root forces ejection!
+         bool any_d0_reach = false;
+         if (nd0 > 0) {
+            const uint8_t *smin = min_d + (size_t)si * nd0;
+            for (uint32_t d = 0; d < nd0; d++) {
+               if (smin[d] != 0xFF) {
+                  any_d0_reach = true;
+                  break;
+               }
+            }
+         }
+         if (glitch_src[si] || any_d0_reach)
+            eject_root[si] = true;
+      }
+      else if (multi_depth && nreach >= 2 && (path_mask & 2)) {
+         // Build sorted depth ranks (0..ndepths-1) for this replayable P net
+         uint8_t uniq[6];
+         uint8_t nuniq = 0;
+         for (uint32_t k = 0; k < nreach; k++) {
+            const uint8_t dep = reach_depths[k];
+            bool seen = false;
+            for (uint8_t u = 0; u < nuniq; u++) {
+               if (uniq[u] == dep) {
+                  seen = true;
+                  break;
+               }
+            }
+            if (!seen)
+               uniq[nuniq++] = dep;
+         }
+         // Insertion sort uniq[0..nuniq-1] ascending
+         for (uint8_t a = 1; a < nuniq; a++) {
+            const uint8_t key = uniq[a];
+            int b = (int)a - 1;
+            while (b >= 0 && uniq[b] > key) {
+               uniq[b + 1] = uniq[b];
+               b--;
+            }
+            uniq[b + 1] = key;
+         }
+
+         island_replay_t rep = {
+            .out_sig = si,
+            .nin     = (uint8_t)nreach,
+            .ndepths = nuniq,
+         };
+         for (uint32_t k = 0; k < nreach; k++) {
+            rep.in_sig[k] = reach_sigs[k];
+            for (uint8_t u = 0; u < nuniq; u++) {
+               if (uniq[u] == reach_depths[k]) {
+                  rep.in_rank[k] = u;
+                  break;
+               }
+            }
+         }
+         APUSH(ctx->replays, rep);
+      }
+   }
+
+   // Check cones feeding clocks / async resets of FFs inside the cell, and
+   // record staged FF reads where data-cone depth > clock depth.
+   for (uint32_t i = 0; nd0 > 0 && i < ctx->nprocs; i++) {
+      const proc_meta_t *pm = &(ctx->procs[i]);
+      if (!pm->eligible || pm->kind != IPROC_FF)
+         continue;
+
+      const int csi = pm->clk_sig_idx;
+      if (csi < 0)
+         continue;
+
+      // Clock cone: allowed in svsim only if depth <= 1 from <= 1 D0 input
+      int c_depth = -1;
+      if (!glitch_src[csi]) {
+         const uint8_t *cmin = min_d + (size_t)csi * nd0;
+         const uint8_t *cmax = max_d + (size_t)csi * nd0;
+         uint32_t c_nreach = 0;
+         bool c_ok = true;
+         for (uint32_t d = 0; d < nd0; d++) {
+            if (cmin[d] == 0xFF)
+               continue;
+            c_nreach++;
+            if (cmin[d] != cmax[d] || cmax[d] > 1)
+               c_ok = false;
+            else
+               c_depth = cmin[d];
+         }
+         if (!c_ok || c_nreach > 1) {
+            eject_root[csi] = true;
+            c_depth = -1;
+         }
+         else if (c_nreach == 0)
+            c_depth = 0;
+      }
+
+      if (pm->rst_sig_idx >= 0 && !glitch_src[pm->rst_sig_idx]) {
+         const uint32_t rsi = (uint32_t)pm->rst_sig_idx;
+         const uint8_t *rmin = min_d + (size_t)rsi * nd0;
+         const uint8_t *rmax = max_d + (size_t)rsi * nd0;
+         uint32_t r_nreach = 0;
+         bool r_ok = true;
+         for (uint32_t d = 0; d < nd0; d++) {
+            if (rmin[d] == 0xFF)
+               continue;
+            r_nreach++;
+            if (rmin[d] != rmax[d] || rmax[d] > 1)
+               r_ok = false;
+         }
+         if (!r_ok || r_nreach > 1)
+            eject_root[rsi] = true;
+      }
+
+      if (c_depth < 0)
+         continue;
+
+      for (unsigned r = 0; r < pm->reads.count; r++) {
+         const uint32_t rsi = pm->reads.items[r];
+         if (rsi == (uint32_t)csi || (int)rsi == pm->rst_sig_idx)
+            continue;
+         // Skip self-reads (the flop's own register)
+         bool self_w = false;
+         for (unsigned w = 0; w < pm->writes.count; w++) {
+            if (pm->writes.items[w] == rsi) {
+               self_w = true;
+               break;
+            }
+         }
+         if (self_w || glitch_src[rsi])
+            continue;
+
+         const uint8_t *rmin = min_d + (size_t)rsi * nd0;
+         const uint8_t *rmax = max_d + (size_t)rsi * nd0;
+         uint8_t lo_d = 0xFF, hi_d = 0;
+         bool r_unif = true;
+         uint32_t r_sigs[6];
+         uint8_t  r_le = 0;
+         uint32_t r_n = 0;
+         for (uint32_t d = 0; d < nd0; d++) {
+            if (rmin[d] == 0xFF)
+               continue;
+            if (rmin[d] != rmax[d] || rmax[d] > 32)
+               r_unif = false;
+            if (rmin[d] < lo_d) lo_d = rmin[d];
+            if (rmax[d] > hi_d) hi_d = rmax[d];
+            if (r_n < 6) {
+               r_sigs[r_n] = d0_sigs[d];
+               if (rmin[d] <= (uint8_t)c_depth)
+                  r_le |= (uint8_t)(1u << r_n);
+            }
+            r_n++;
+         }
+
+         if (lo_d == 0xFF || hi_d <= (uint8_t)c_depth)
+            continue;   // Settled at or before clock delta c_depth
+
+         // In the kernel, continuous assignments (IPROC_ASSIGN / V_NET_DECL)
+         // settle to fixed point in reschedq before edge-triggered always
+         // blocks sample; only IPROC_COMB (always @*) lags by a delta.
+         bool has_comb_drv = false;
+         for (uint32_t pi = 0; pi < ctx->nprocs; pi++) {
+            const proc_meta_t *dp = &(ctx->procs[pi]);
+            if (!dp->eligible || dp->kind != IPROC_COMB)
+               continue;
+            for (unsigned w = 0; w < dp->writes.count; w++) {
+               if (dp->writes.items[w] == rsi) {
+                  has_comb_drv = true;
+                  break;
+               }
+            }
+            if (has_comb_drv)
+               break;
+         }
+         if (!has_comb_drv)
+            continue;
+
+         if (lo_d > (uint8_t)c_depth) {
+            // Every input to rsi arrives strictly after c_depth: at clock
+            // delta c_depth, rsi still holds its pre-step old value.
+            if (ctx->sigs[rsi].width == 1 && ctx->sigs[rsi].nelems == 1) {
+               island_ff_staged_t st = {
+                  .ff_proc  = i,
+                  .read_sig = rsi,
+                  .mode     = 0,
+               };
+               APUSH(ctx->ff_staged, st);
+            }
+            else
+               eject_root[rsi] = true;
+         }
+         else if (r_unif && r_n <= 6 && ctx->sigs[rsi].width == 1
+                  && ctx->sigs[rsi].nelems == 1) {
+            bool all_1b = true;
+            for (uint32_t k = 0; k < r_n; k++) {
+               if (ctx->sigs[r_sigs[k]].width != 1
+                   || ctx->sigs[r_sigs[k]].nelems != 1) {
+                  all_1b = false;
+                  break;
+               }
+            }
+            if (all_1b) {
+               island_ff_staged_t st = {
+                  .ff_proc  = i,
+                  .read_sig = rsi,
+                  .mode     = 1,
+                  .nin      = (uint8_t)r_n,
+                  .le_mask  = r_le,
+               };
+               for (uint32_t k = 0; k < r_n; k++)
+                  st.in_sig[k] = r_sigs[k];
+               APUSH(ctx->ff_staged, st);
+            }
+            else
+               eject_root[rsi] = true;
+         }
+         else
+            eject_root[rsi] = true;
+      }
+   }
+
+   // Backward reachability: eject all combinational processes that lie on a
+   // driving path into any non-replayable eject_root.
    bool *eject = xcalloc_array(ctx->nprocs, sizeof(bool));
    changed = true;
    while (changed) {
@@ -5720,7 +6221,7 @@ static void eject_path_comb_cones(analyze_ctx_t *ctx, int path_mask)
 
          bool hits_root = false;
          for (unsigned w = 0; w < pm->writes.count; w++) {
-            if (path_root[pm->writes.items[w]]) {
+            if (eject_root[pm->writes.items[w]]) {
                hits_root = true;
                break;
             }
@@ -5730,9 +6231,21 @@ static void eject_path_comb_cones(analyze_ctx_t *ctx, int path_mask)
 
          bool has_src = false;
          for (unsigned r = 0; r < pm->reads.count; r++) {
-            if (glitch_src[pm->reads.items[r]]) {
+            const uint32_t rsi = pm->reads.items[r];
+            if (glitch_src[rsi] || is_d0_sig[rsi]) {
                has_src = true;
                break;
+            }
+            if (nd0 > 0) {
+               const uint8_t *rmin = min_d + (size_t)rsi * nd0;
+               for (uint32_t d = 0; d < nd0; d++) {
+                  if (rmin[d] != 0xFF) {
+                     has_src = true;
+                     break;
+                  }
+               }
+               if (has_src)
+                  break;
             }
          }
          if (!has_src)
@@ -5742,8 +6255,8 @@ static void eject_path_comb_cones(analyze_ctx_t *ctx, int path_mask)
          changed = true;
          for (unsigned r = 0; r < pm->reads.count; r++) {
             const uint32_t si = pm->reads.items[r];
-            if (glitch_src[si] && !path_root[si])
-               path_root[si] = true;
+            if (!eject_root[si])
+               eject_root[si] = true;
          }
       }
    }
@@ -5761,9 +6274,37 @@ static void eject_path_comb_cones(analyze_ctx_t *ctx, int path_mask)
       mark_ejected_proc_refs(ctx, pm->stmt);
    }
 
+   // Drop any replay / staged-FF entry whose target/read signal was ejected
+   if (ctx->replays.count > 0) {
+      unsigned keep = 0;
+      for (unsigned i = 0; i < ctx->replays.count; i++) {
+         if (!ctx->sigs[ctx->replays.items[i].out_sig].ext_written)
+            ctx->replays.items[keep++] = ctx->replays.items[i];
+      }
+      ATRIM(ctx->replays, keep);
+   }
+   if (ctx->ff_staged.count > 0) {
+      unsigned keep = 0;
+      for (unsigned i = 0; i < ctx->ff_staged.count; i++) {
+         const island_ff_staged_t *f = &(ctx->ff_staged.items[i]);
+         if (ctx->procs[f->ff_proc].eligible
+             && !ctx->sigs[f->read_sig].ext_written)
+            ctx->ff_staged.items[keep++] = *f;
+      }
+      ATRIM(ctx->ff_staged, keep);
+   }
+
    free(eject);
+   free(eject_root);
+   free(disq_root);
+   free(cond_root);
    free(path_root);
    free(glitch_src);
+   free(was_ext_read);
+   free(min_d);
+   free(max_d);
+   free(sig_to_d0);
+   free(is_d0_sig);
 }
 
 static bool body_has_active_paths(vlog_node_t body, int path_mask)
@@ -5904,10 +6445,12 @@ static void check_all_procs(analyze_ctx_t *ctx)
    }
 
    // Net declaration continuous assignments (wire x = expr;) in svsim.
-   // Skip when this body has active non-zero specify/SDF paths: path comb
-   // ejection leaves downstream readers in the kernel, so absorbing upstream
-   // V_NET_DECLs would only add svsim->kernel publishes.
-   const bool active_paths = ctx->flat && body_has_active_paths(ctx->body, path_mask);
+   // Skip when this body has active non-zero specify/SDF paths and no D0
+   // input ports: path comb ejection leaves downstream readers in the kernel,
+   // so absorbing upstream V_NET_DECLs would only add svsim->kernel publishes.
+   const bool active_paths = ctx->flat
+      && body_has_active_paths(ctx->body, path_mask)
+      && !body_all_inputs_d0(ctx->body);
    for (uint32_t i = 0; ctx->flat && i < ctx->nsigs; i++) {
       sig_meta_t *sm = &(ctx->sigs[i]);
       if (sm->is_gen_local || sm->is_input_port
@@ -7948,6 +8491,67 @@ static vlog_island_t *build_island(analyze_ctx_t *ctx, uint32_t island_id)
 
    run_comb_tarjan_topo(ctx, isl, l_sigs.items, p_indices.items);
 
+   if (ctx->flat && ctx->replays.count > 0) {
+      A(island_replay_t) reps = AINIT;
+      for (unsigned i = 0; i < ctx->replays.count; i++) {
+         const island_replay_t *r = &(ctx->replays.items[i]);
+         const int os = g_to_l[r->out_sig];
+         if (os < 0)
+            continue;
+         island_replay_t lr = *r;
+         lr.out_sig = (uint32_t)os;
+         bool ok = true;
+         for (uint8_t k = 0; k < lr.nin; k++) {
+            const int is = g_to_l[lr.in_sig[k]];
+            if (is < 0) {
+               ok = false;
+               break;
+            }
+            lr.in_sig[k] = (uint32_t)is;
+         }
+         if (ok)
+            APUSH(reps, lr);
+      }
+      isl->replays = reps.items;
+      isl->nreplays = reps.count;
+   }
+
+   if (ctx->flat && ctx->ff_staged.count > 0) {
+      int *p_to_l = xmalloc_array(ctx->nprocs, sizeof(int));
+      for (uint32_t i = 0; i < ctx->nprocs; i++)
+         p_to_l[i] = -1;
+      for (uint32_t i = 0; i < isl->nprocs; i++)
+         p_to_l[p_indices.items[i]] = (int)i;
+
+      A(island_ff_staged_t) ffs = AINIT;
+      for (unsigned i = 0; i < ctx->ff_staged.count; i++) {
+         const island_ff_staged_t *f = &(ctx->ff_staged.items[i]);
+         const int lp = p_to_l[f->ff_proc];
+         const int lr = g_to_l[f->read_sig];
+         if (lp < 0 || lr < 0)
+            continue;
+         island_ff_staged_t lf = *f;
+         lf.ff_proc = (uint32_t)lp;
+         lf.read_sig = (uint32_t)lr;
+         bool ok = true;
+         if (lf.mode == 1) {
+            for (uint8_t k = 0; k < lf.nin; k++) {
+               const int is = g_to_l[lf.in_sig[k]];
+               if (is < 0) {
+                  ok = false;
+                  break;
+               }
+               lf.in_sig[k] = (uint32_t)is;
+            }
+         }
+         if (ok)
+            APUSH(ffs, lf);
+      }
+      free(p_to_l);
+      isl->ff_staged = ffs.items;
+      isl->nff_staged = ffs.count;
+   }
+
    free(g_to_l);
    free(sig_read);
    free(sig_write);
@@ -9580,6 +10184,8 @@ static vlog_island_plan_t *island_analyze(vlog_node_t body, bool is_mixed,
    }
    ACLEAR(ctx.gen_procs);
    ACLEAR(ctx.gen_ext_stmts);
+   ACLEAR(ctx.replays);
+   ACLEAR(ctx.ff_staged);
    if (ctx.expanded_gens != NULL)
       hset_free(ctx.expanded_gens);
    if (ctx.init_stmts != NULL)
@@ -9926,6 +10532,8 @@ void vlog_island_plan_free(vlog_island_plan_t *plan)
       free(isl->domains);
       free(isl->topo_order);
       free(isl->copies);
+      free(isl->replays);
+      free(isl->ff_staged);
       free(isl);
    }
 

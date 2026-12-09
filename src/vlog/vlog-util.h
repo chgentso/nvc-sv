@@ -135,6 +135,7 @@ typedef struct {
 bool vlog_dly_solve(const vlog_dly_check_t *checks, unsigned nchecks,
                     const bool *delayable, unsigned nsigs, double *delay);
 bool vlog_path_inert(vlog_node_t v);
+bool vlog_path_all_positive(vlog_node_t v);
 
 bool vlog_always_time0_2state(vlog_node_t v);
 bool vlog_two_state_time0(void);
