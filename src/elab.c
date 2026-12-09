@@ -5275,11 +5275,29 @@ static bool elab_module_own_paths(vlog_node_t mod)
    return false;
 }
 
+typedef struct _sdf_scan_path sdf_scan_path_t;
+
+struct _sdf_scan_path {
+   vlog_node_t      mod;
+   sdf_scan_path_t *up;
+};
+
 static void elab_sdf_path_scan(vlog_node_t mod, ident_t dotted,
-                               const elab_ctx_t *ctx, int depth)
+                               const elab_ctx_t *ctx, int depth,
+                               sdf_scan_path_t *up)
 {
    if (ctx->sdf == NULL || vlog_kind(mod) != V_MODULE || depth > 32)
       return;
+
+   // A recursive module instantiates itself under a parameter-bounded
+   // condition the scan cannot evaluate: visiting it again would explore
+   // a tree of the maximum depth for each level of branching
+   for (sdf_scan_path_t *p = up; p != NULL; p = p->up) {
+      if (p->mod == mod)
+         return;
+   }
+
+   sdf_scan_path_t here = { .mod = mod, .up = up };
 
    // At depth 0, collect any $sdf_annotate calls in the top module.
    // For child modules without non-zero source specify paths, query SDF so
@@ -5319,7 +5337,7 @@ static void elab_sdf_path_scan(vlog_node_t mod, ident_t dotted,
              || vlog_ranges(inst) > 0)
             continue;
          ident_t cdotted = ident_prefix(dotted, vlog_ident(inst), '.');
-         elab_sdf_path_scan(cmod, cdotted, ctx, depth + 1);
+         elab_sdf_path_scan(cmod, cdotted, ctx, depth + 1, &here);
       }
    }
    ACLEAR(sc.insts);
@@ -5577,7 +5595,7 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
        && vlog_kind(mod) == V_MODULE) {
       if (ctx->sdf != NULL
           && (elab_path_seen == NULL || !hset_contains(elab_path_seen, mod)))
-         elab_sdf_path_scan(mod, ndotted, ctx, 0);
+         elab_sdf_path_scan(mod, ndotted, ctx, 0, NULL);
       elab_path_scan(mod, ctx, 0);
    }
 
