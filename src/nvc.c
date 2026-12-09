@@ -1354,12 +1354,16 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
    }
 
    {
+      const bool has_cli_sdf = (annot != NULL || nsdf_files > 0);
+      opt_set_int(OPT_SDF_CLI, has_cli_sdf ? 1 : 0);
+
       // Also made without options as $sdf_annotate calls are found while
-      // elaborating
-      if (annot == NULL)
+      // elaborating (unless --no-sdf suppresses them and no CLI SDF was given)
+      if (annot == NULL && (has_cli_sdf || !no_sdf))
          annot = sdf_annot_new();
 
-      sdf_annot_set_options(annot, sdf_strict, no_sdf, sdf_log);
+      if (annot != NULL)
+         sdf_annot_set_options(annot, sdf_strict, no_sdf, sdf_log);
 
       // --sdf=[SCOPE=]FILE annotates below SCOPE, by default the top level
       const char *top_args[ntops];

@@ -5278,6 +5278,87 @@ static bool elab_module_own_paths(vlog_node_t mod)
    return false;
 }
 
+typedef struct {
+   bool    found;
+   ident_t sdf_annotate_id;
+} elab_sdf_tcall_cb_t;
+
+static void elab_sdf_tcall_cb(vlog_node_t v, void *arg)
+{
+   elab_sdf_tcall_cb_t *cb = arg;
+   if (!cb->found && vlog_kind(v) == V_SYS_TCALL
+       && vlog_ident(v) == cb->sdf_annotate_id)
+      cb->found = true;
+}
+
+typedef struct {
+   const elab_ctx_t *ctx;
+   hset_t           *seen_names;
+   A(vlog_node_t)    mods;
+} elab_sdf_inst_mods_t;
+
+static void elab_sdf_inst_mod_cb(vlog_node_t v, void *arg)
+{
+   elab_sdf_inst_mods_t *sc = arg;
+   if (vlog_kind(v) != V_INST_LIST)
+      return;
+
+   ident_t mname = vlog_ident(v);
+   if (hset_contains(sc->seen_names, mname))
+      return;
+   hset_insert(sc->seen_names, mname);
+
+   ident_t qual;
+   object_t *obj = elab_find_instance_unit(v, sc->ctx, &qual);
+   vlog_node_t m = obj != NULL ? vlog_from_object(obj) : NULL;
+   if (m != NULL && vlog_kind(m) == V_MODULE)
+      APUSH(sc->mods, m);
+}
+
+static bool elab_mod_has_sdf_annotate_r(vlog_node_t mod, const elab_ctx_t *ctx,
+                                        hset_t *visited, ident_t sdf_id)
+{
+   if (mod == NULL || vlog_kind(mod) != V_MODULE || hset_contains(visited, mod))
+      return false;
+   hset_insert(visited, mod);
+
+   elab_sdf_tcall_cb_t tcb = { .found = false, .sdf_annotate_id = sdf_id };
+   elab_sdf_inst_mods_t sc = {
+      .ctx        = ctx,
+      .seen_names = hset_new(16),
+   };
+
+   const int nstmts = vlog_stmts(mod);
+   for (int i = 0; i < nstmts && !tcb.found; i++) {
+      vlog_node_t s = vlog_stmt(mod, i);
+      if (vlog_kind(s) == V_INST_LIST)
+         elab_sdf_inst_mod_cb(s, &sc);
+      else {
+         vlog_visit_only(s, elab_sdf_tcall_cb, &tcb, V_SYS_TCALL);
+         if (!tcb.found)
+            vlog_visit_only(s, elab_sdf_inst_mod_cb, &sc, V_INST_LIST);
+      }
+   }
+
+   bool found = tcb.found;
+   for (unsigned i = 0; i < sc.mods.count && !found; i++)
+      found = elab_mod_has_sdf_annotate_r(sc.mods.items[i], ctx, visited,
+                                           sdf_id);
+
+   hset_free(sc.seen_names);
+   ACLEAR(sc.mods);
+   return found;
+}
+
+static bool elab_mod_has_sdf_annotate(vlog_node_t mod, const elab_ctx_t *ctx)
+{
+   hset_t *visited = hset_new(32);
+   const bool found = elab_mod_has_sdf_annotate_r(mod, ctx, visited,
+                                                  ident_new("$sdf_annotate"));
+   hset_free(visited);
+   return found;
+}
+
 typedef struct _sdf_scan_path sdf_scan_path_t;
 
 struct _sdf_scan_path {
@@ -6551,11 +6632,19 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
          has_iface_port = vlog_kind(vlog_decl(mod, i)) == V_IFACE_PORT;
    }
 
+   if (ctx->sdf != NULL && ctx->config == NULL
+       && vlog_kind(mod) == V_MODULE
+       && !opt_get_int(OPT_SDF_CLI)
+       && (elab_path_seen == NULL || !hset_contains(elab_path_seen, mod))) {
+      if (!elab_mod_has_sdf_annotate(mod, ctx))
+         new_ctx.sdf = NULL;
+   }
+
    if (ctx->config == NULL && !opt_get_int(OPT_NO_SPECIFY)
        && vlog_kind(mod) == V_MODULE) {
-      if (ctx->sdf != NULL
+      if (new_ctx.sdf != NULL
           && (elab_path_seen == NULL || !hset_contains(elab_path_seen, mod)))
-         elab_sdf_path_scan(mod, ndotted, ctx, 0, NULL);
+         elab_sdf_path_scan(mod, ndotted, &new_ctx, 0, NULL);
       elab_path_scan(mod, ctx, 0);
    }
 
