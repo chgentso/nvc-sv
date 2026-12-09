@@ -5115,6 +5115,15 @@ static void vpi_write_signal(c_abstractDecl *d, rt_signal_t *s, uint32_t off,
    }
    if (!sv)
       vpi_write_signal_now(d, s, off, values, flags, delay);
+   else if (delay <= 0 && (mode == vpiInertialDelay
+                           || mode == vpiTransportDelay
+                           || mode == vpiPureTransportDelay)) {
+      // A put with a zero delay is an event of this time step, not a
+      // change made now: a testbench library puts a value this way and
+      // then registers the callback that waits for the change, which must
+      // still see it
+      vpi_write_signal_now(d, s, off, values, flags, delay);
+   }
    else if (mode == vpiInertialDelay || mode == vpiTransportDelay
             || mode == vpiPureTransportDelay) {
       const int count = d->storage == STORE_REAL ? 1 : d->size;

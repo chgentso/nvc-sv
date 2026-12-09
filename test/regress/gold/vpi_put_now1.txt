@@ -1,0 +1,7 @@
+rw: put 0
+rw: put inertial
+1: clk=1
+1: bus=5
+rw: put transport
+2: clk=0
+2: bus=6
