@@ -71,6 +71,11 @@
     properties are randomized and share `rand_mode()` across objects).
   - A `local::` function call inside `randomize() with` is made on the object that called `randomize()` only when
     the function is not also a method of the randomized class.
+- Timing checks ignore the first value of a signal only at time zero: a tied input that reaches the check through a
+  delay (an SDF interconnect or port delay, `assign #1`, a buffer cell with a path delay) still changes from x to
+  its value after time zero and that change is an edge.  A rule of "the first known value of a bit is not an event"
+  would cover it, at the cost of a flag per watched signal.  For a level event on a part of a packed variable the
+  table-driven stage looks at every bit of the variable and the process fallback at the bits of the part.
 - SDF back-annotation, remaining limits (see GATE-LEVEL.md; each is a warning or a message, not a crash):
   - `NOCHANGE` and `BIDIRECTSKEW` entries are not applied (a warning); `$timeskew`, `$fullskew` and `$nochange`
     checks are not modelled (a warning each), so there is nothing to annotate.

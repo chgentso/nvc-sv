@@ -6651,6 +6651,12 @@ static void sv_packed_edge(jit_func_t *func, jit_anchor_t *caller,
       last_cmp = (last_a[w] >> sh) & 1;
    }
 
+   if (edge == 3) {
+      // Not an edge: the last value is x or z
+      args[0].integer = last_cmp >= 2;
+      return;
+   }
+
    static const uint8_t table_entries[16] = {
       0, 1, 1, 1,
       2, 0, 2, 2,

@@ -398,6 +398,7 @@ typedef enum {
    NOEDGE = 0x0,
    POSEDGE = 0x1,
    NEGEDGE = 0x2,
+   FROMXZ = 0x3,    // Not an edge: the last value is x or z
 } vlog_edge_t;
 
 #define PUSH_DEBUG_INFO(mu, v)                                          \
@@ -13677,6 +13678,13 @@ static void vlog_lower_edge_fn(mir_unit_t *mu, vlog_edge_t edge, bool vhdl,
    mir_value_t last_packed = mir_build_pack(mu, t_logic, last_val);
    mir_value_t last_cmp = mir_build_unpack(mu, last_packed, 0, MIR_NULL_VALUE);
 
+   if (edge == FROMXZ) {
+      mir_value_t two = mir_const(mu, mir_logic_type(mu), 2);
+      mir_build_return(mu, mir_build_cmp(mu, MIR_CMP_GEQ, last_cmp, two));
+      mir_optimise(mu, MIR_PASS_O0);
+      return;
+   }
+
    // Truth table from 1800-2023 section 9.4.2
    static const uint8_t table_entries[] = {
       NOEDGE,  POSEDGE, POSEDGE, POSEDGE,
@@ -13757,6 +13765,16 @@ static void vlog_lower_vhdl_step_negedge_fn(mir_unit_t *mu, object_t *obj)
    vlog_lower_edge_fn(mu, NEGEDGE, true, true);
 }
 
+static void vlog_lower_fromxz_fn(mir_unit_t *mu, object_t *obj)
+{
+   vlog_lower_edge_fn(mu, FROMXZ, false, false);
+}
+
+static void vlog_lower_vhdl_fromxz_fn(mir_unit_t *mu, object_t *obj)
+{
+   vlog_lower_edge_fn(mu, FROMXZ, true, false);
+}
+
 static void vlog_lower_packed_edge_fn(mir_unit_t *mu, vlog_edge_t edge,
                                       bool step)
 {
@@ -13776,6 +13794,12 @@ static void vlog_lower_packed_edge_fn(mir_unit_t *mu, vlog_edge_t edge,
    mir_value_t cmp = mir_build_fcall(mu, ident_new("__sv_packed_edge"),
                                      t_bool, MIR_NULL_STAMP,
                                      args, ARRAY_LEN(args));
+
+   if (edge == FROMXZ) {
+      mir_build_return(mu, cmp);
+      mir_optimise(mu, MIR_PASS_O0);
+      return;
+   }
 
    mir_value_t count = mir_const(mu, t_offset, 1);
    mir_value_t event;
@@ -13810,6 +13834,11 @@ static void vlog_lower_packed_step_posedge_fn(mir_unit_t *mu, object_t *obj)
 static void vlog_lower_packed_step_negedge_fn(mir_unit_t *mu, object_t *obj)
 {
    vlog_lower_packed_edge_fn(mu, NEGEDGE, true);
+}
+
+static void vlog_lower_packed_fromxz_fn(mir_unit_t *mu, object_t *obj)
+{
+   vlog_lower_packed_edge_fn(mu, FROMXZ, false);
 }
 
 static unsigned vlog_whole_size(vlog_gen_t *g, vlog_node_t ref,
@@ -42936,6 +42965,38 @@ static void vlog_lower_port_map(vlog_gen_t *g, vlog_node_t v)
       mir_build_wait(g->mu, start_bb);
 }
 
+static mir_value_t vlog_lower_bit_fcall(vlog_gen_t *g,
+                                        const vlog_select_t *lvalue,
+                                        mir_value_t off, ident_t func,
+                                        mir_lower_fn_t fn)
+{
+   // Call a function of one bit of a signal
+
+   mir_defer(mir_get_context(g->mu), func, NULL, MIR_UNIT_FUNCTION, fn, NULL);
+
+   mir_type_t t_context = mir_context_type(g->mu, func);
+   mir_value_t context = mir_build_null(g->mu, t_context);
+   mir_value_t nets = mir_build_array_ref(g->mu, lvalue->obj, off);
+   mir_value_t args[] = { context, nets };
+   return mir_build_fcall(g->mu, func, mir_bool_type(g->mu),
+                          MIR_NULL_STAMP, args, 2);
+}
+
+static mir_value_t vlog_lower_edge_offset(vlog_gen_t *g,
+                                          const vlog_select_t *lvalue,
+                                          bool packed)
+{
+   // The bit an edge of a term is detected on
+
+   if (packed && lvalue->size > 1) {
+      mir_type_t t_offset = mir_offset_type(g->mu);
+      return mir_build_add(g->mu, t_offset, lvalue->dst_offset,
+                           mir_const(g->mu, t_offset, lvalue->size - 1));
+   }
+
+   return lvalue->dst_offset;
+}
+
 static mir_value_t vlog_lower_edge_step(vlog_gen_t *g, bool posedge,
                                         vlog_node_t term)
 {
@@ -42960,25 +43021,84 @@ static mir_value_t vlog_lower_edge_step(vlog_gen_t *g, bool posedge,
          : (vhdl ? vlog_lower_vhdl_step_negedge_fn
             : vlog_lower_step_negedge_fn));
 
-   mir_defer(mir_get_context(g->mu), func, NULL, MIR_UNIT_FUNCTION, fn, NULL);
+   mir_value_t off = vlog_lower_edge_offset(g, &lvalue, packed);
+   return vlog_lower_bit_fcall(g, &lvalue, off, func, fn);
+}
 
-   mir_value_t off = lvalue.dst_offset;
-   if (packed && lvalue.size > 1) {
-      mir_type_t t_offset = mir_offset_type(g->mu);
-      off = mir_build_add(g->mu, t_offset, off,
-                          mir_const(g->mu, t_offset, lvalue.size - 1));
+static mir_value_t vlog_lower_fromxz(vlog_gen_t *g, vlog_node_t term,
+                                     bool level)
+{
+   // The last value of the bit an edge is detected on is x or z, or for a
+   // level event that of every bit of the term
+
+   vlog_select_t lvalue = vlog_lower_select(g, term);
+
+   const bool vhdl = vlog_is_vhdl_signal(g, lvalue.obj);
+   const bool packed = vlog_is_packed_signal(g->mu, lvalue.obj);
+
+   ident_t func = ident_new(packed ? "@fromxz$packed"
+                            : (vhdl ? "@fromxz$vhdl" : "@fromxz"));
+   mir_lower_fn_t fn = packed ? vlog_lower_packed_fromxz_fn
+      : (vhdl ? vlog_lower_vhdl_fromxz_fn : vlog_lower_fromxz_fn);
+
+   if (!level) {
+      mir_value_t off = vlog_lower_edge_offset(g, &lvalue, packed);
+      return vlog_lower_bit_fcall(g, &lvalue, off, func, fn);
    }
 
-   mir_type_t t_context = mir_context_type(g->mu, func);
-   mir_value_t context = mir_build_null(g->mu, t_context);
-   mir_value_t nets = mir_build_array_ref(g->mu, lvalue.obj, off);
-   mir_value_t args[] = { context, nets };
-   return mir_build_fcall(g->mu, func, mir_bool_type(g->mu),
-                          MIR_NULL_STAMP, args, 2);
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_type_t t_bool = mir_bool_type(g->mu);
+
+   mir_value_t count;
+   if (packed)
+      count = mir_const(g->mu, t_offset, lvalue.size);
+   else if (vlog_kind(term) == V_REF)
+      count = mir_const(g->mu, t_offset, vlog_whole_size(g, term, &lvalue));
+   else
+      count = lvalue.count;
+
+   mir_value_t result = mir_add_var(g->mu, t_bool, MIR_NULL_STAMP,
+                                    ident_uniq("fromxz"), MIR_VAR_TEMP);
+   mir_build_store(g->mu, result, mir_const(g->mu, t_bool, 1));
+
+   mir_value_t ivar = mir_add_var(g->mu, t_offset, MIR_NULL_STAMP,
+                                  ident_uniq("fromxz_i"), MIR_VAR_TEMP);
+   mir_build_store(g->mu, ivar, mir_const(g->mu, t_offset, 0));
+
+   mir_block_t test_bb = mir_add_block(g->mu);
+   mir_block_t body_bb = mir_add_block(g->mu);
+   mir_block_t next_bb = mir_add_block(g->mu);
+   mir_block_t known_bb = mir_add_block(g->mu);
+   mir_block_t done_bb = mir_add_block(g->mu);
+
+   mir_build_jump(g->mu, test_bb);
+
+   mir_set_cursor(g->mu, test_bb, MIR_APPEND);
+   mir_value_t i = mir_build_load(g->mu, ivar);
+   mir_build_cond(g->mu, mir_build_cmp(g->mu, MIR_CMP_LT, i, count),
+                  body_bb, done_bb);
+
+   mir_set_cursor(g->mu, body_bb, MIR_APPEND);
+   mir_value_t off = mir_build_add(g->mu, t_offset, lvalue.dst_offset, i);
+   mir_value_t bit = vlog_lower_bit_fcall(g, &lvalue, off, func, fn);
+   mir_build_cond(g->mu, bit, next_bb, known_bb);
+
+   mir_set_cursor(g->mu, next_bb, MIR_APPEND);
+   mir_build_store(g->mu, ivar, mir_build_add(g->mu, t_offset, i,
+                                              mir_const(g->mu, t_offset, 1)));
+   mir_build_jump(g->mu, test_bb);
+
+   mir_set_cursor(g->mu, known_bb, MIR_APPEND);
+   mir_build_store(g->mu, result, mir_const(g->mu, t_bool, 0));
+   mir_build_jump(g->mu, done_bb);
+
+   mir_set_cursor(g->mu, done_bb, MIR_APPEND);
+   return mir_build_load(g->mu, result);
 }
 
 static mir_value_t vlog_lower_tcheck_event_as(vlog_gen_t *g, vlog_node_t v,
-                                              int force, vlog_node_t dsig)
+                                              int force, vlog_node_t dsig,
+                                              mir_value_t now)
 {
    // True if the event occurred in this time step.  FORCE is a different
    // edge to test for in place of the one written, or -1.  DSIG is the
@@ -43032,6 +43152,34 @@ static mir_value_t vlog_lower_tcheck_event_as(vlog_gen_t *g, vlog_node_t v,
       break;
    }
 
+   // A signal starts as x or z and takes its first value at time zero:
+   // that change is not an event, as in the timing-check stage
+   {
+      mir_type_t t_time = mir_time_type(g->mu);
+      mir_type_t t_bool = mir_bool_type(g->mu);
+      mir_value_t event = mir_add_var(g->mu, t_bool, MIR_NULL_STAMP,
+                                      ident_uniq("tcheck_event"),
+                                      MIR_VAR_TEMP);
+      mir_build_store(g->mu, event, cond);
+
+      mir_block_t zero_bb = mir_add_block(g->mu);
+      mir_block_t done_bb = mir_add_block(g->mu);
+      mir_value_t at_zero =
+         mir_build_cmp(g->mu, MIR_CMP_EQ, now, mir_const(g->mu, t_time, 0));
+      mir_build_cond(g->mu, mir_build_and(g->mu, cond, at_zero),
+                     zero_bb, done_bb);
+
+      mir_set_cursor(g->mu, zero_bb, MIR_APPEND);
+      const bool level = kind != V_EVENT_POSEDGE && kind != V_EVENT_NEGEDGE
+         && kind != V_EVENT_EDGE;
+      mir_value_t initial = vlog_lower_fromxz(g, sig, level);
+      mir_build_store(g->mu, event, mir_build_not(g->mu, initial));
+      mir_build_jump(g->mu, done_bb);
+
+      mir_set_cursor(g->mu, done_bb, MIR_APPEND);
+      cond = mir_build_load(g->mu, event);
+   }
+
    if (vlog_params(v) > 1) {
       mir_value_t scond = vlog_lower_rvalue(g, vlog_param(v, 1));
       mir_value_t test = vlog_lower_test(g, scond);
@@ -43042,9 +43190,9 @@ static mir_value_t vlog_lower_tcheck_event_as(vlog_gen_t *g, vlog_node_t v,
 }
 
 static mir_value_t vlog_lower_tcheck_event(vlog_gen_t *g, vlog_node_t v,
-                                           vlog_node_t dsig)
+                                           vlog_node_t dsig, mir_value_t now)
 {
-   return vlog_lower_tcheck_event_as(g, v, -1, dsig);
+   return vlog_lower_tcheck_event_as(g, v, -1, dsig, now);
 }
 
 static int vlog_tcheck_opposite(vlog_node_t v)
@@ -43242,8 +43390,8 @@ static void vlog_lower_tcheck_setuphold(vlog_gen_t *g, vlog_node_t tcheck)
    mir_value_t now = mir_build_fcall(g->mu, now_func, t_time, MIR_NULL_STAMP,
                                      args, ARRAY_LEN(args));
 
-   mir_value_t ref_now = vlog_lower_tcheck_event(g, v_ref, dsig[0]);
-   mir_value_t data_now = vlog_lower_tcheck_event(g, v_data, dsig[1]);
+   mir_value_t ref_now = vlog_lower_tcheck_event(g, v_ref, dsig[0], now);
+   mir_value_t data_now = vlog_lower_tcheck_event(g, v_data, dsig[1], now);
 
    mir_value_t stamp_ref, stamp_data, check_ok;
    vlog_lower_tcheck_gates(g, tcheck, ref_now, data_now,
@@ -43468,9 +43616,9 @@ static void vlog_lower_tcheck(vlog_gen_t *g, vlog_node_t tcheck)
 
    // Check if events occured at this simulation time
    mir_value_t stamp_cond =
-      vlog_lower_tcheck_event_as(g, v_stamp, stamp_force, NULL);
+      vlog_lower_tcheck_event_as(g, v_stamp, stamp_force, NULL, now);
    mir_value_t check_cond =
-      vlog_lower_tcheck_event_as(g, v_check, check_force, NULL);
+      vlog_lower_tcheck_event_as(g, v_check, check_force, NULL, now);
 
    mir_block_t check_bb = mir_add_block(g->mu);
    mir_block_t stamp_bb = mir_add_block(g->mu);
