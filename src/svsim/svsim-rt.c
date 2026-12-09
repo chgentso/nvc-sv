@@ -1149,8 +1149,9 @@ static bool svsim_kernel_observed(const rt_signal_t *sig);
 static bool svsim_is_sequdp_out(const rt_svsim_mgr_t *mgr, uint32_t g);
 static void svsim_stages_reset(rt_svsim_mgr_t *mgr);
 static void svsim_flush_stages(rt_svsim_mgr_t *mgr, uint64_t now);
-static bool svsim_flush_stages_loop(rt_svsim_mgr_t *mgr, bool finishing);
-static inline void svsim_mark_stage_net(rt_svsim_mgr_t *mgr, uint32_t g);
+static __attribute__((noinline, cold))
+bool svsim_flush_stages_loop(rt_svsim_mgr_t *mgr, bool finishing);
+static __attribute__((noinline, cold)) void svsim_mark_stage_net(rt_svsim_mgr_t *mgr, uint32_t g);
 // Iterates over the global nets on a kernel signal
 #define FOR_SIG_NETS(mgr, sig, g)                                        \
    for (uint32_t g = (uint32_t)(uintptr_t)hash_get((mgr)->sig_map, (sig)); \
@@ -4124,7 +4125,7 @@ static inline uint8_t svsim_stage_read_bit0(rt_svsim_mgr_t *mgr,
    return (uint8_t)((b << 1) | a);
 }
 
-static inline void svsim_mark_stage_net(rt_svsim_mgr_t *mgr, uint32_t g)
+static __attribute__((noinline, cold)) void svsim_mark_stage_net(rt_svsim_mgr_t *mgr, uint32_t g)
 {
    if (unlikely(!mgr->stages_inited))
       return;
@@ -4185,8 +4186,11 @@ static inline void svsim_mark_stage_net(rt_svsim_mgr_t *mgr, uint32_t g)
                   ph->aux |= SVSIM_HAUX_STAGE_QUEUED;
                   APUSH(mgr->stage_q, pg);
                }
-               else if (r->kstage_idx != SVSIM_NONE)
+               else if (r->kstage_idx != SVSIM_NONE) {
                   APUSH(mgr->kstage_replay_q, rf->rep_idx);
+                  if (mgr->stage_q.count == 0)
+                     APUSH(mgr->stage_q, SVSIM_NONE);
+               }
             }
          }
       }
@@ -4231,10 +4235,17 @@ static void svsim_stage_eval_conds(rt_svsim_mgr_t *mgr,
    pd_eval_ifnone(shdr, sh->paths, sh->peers, enabled);
 }
 
-static inline bool svsim_call_impl(rt_svsim_mgr_t *mgr, uint32_t id,
-                                   uint32_t mode);
+static inline bool svsim_call(rt_svsim_mgr_t *mgr, uint32_t id, uint32_t mode);
 static void svsim_flush_val1_to_arena(rt_svsim_mgr_t *mgr);
 static void svsim_sync_val1_net(rt_svsim_mgr_t *mgr, uint32_t g);
+
+static __attribute__((noinline, cold))
+void svsim_replay_run_slice(rt_svsim_mgr_t *mgr, uint32_t slice_lo,
+                            uint32_t slice_hi)
+{
+   for (uint32_t c = slice_lo; c < slice_hi; c++)
+      svsim_call(mgr, mgr->replay_cones[c], SVSIM_MODE_EXACT);
+}
 
 static inline void svsim_replay_write_bit0(rt_svsim_mgr_t *mgr, uint32_t g,
                                            uint8_t v)
@@ -4246,7 +4257,8 @@ static inline void svsim_replay_write_bit0(rt_svsim_mgr_t *mgr, uint32_t g,
       mgr->val1[mgr->hot[g].a_off] = v;
 }
 
-static uint8_t svsim_replay_eval_slice(rt_svsim_mgr_t *mgr, uint32_t slice_lo,
+static __attribute__((noinline, cold))
+uint8_t svsim_replay_eval_slice(rt_svsim_mgr_t *mgr, uint32_t slice_lo,
                                        uint32_t slice_hi, uint32_t out_g,
                                        const uint32_t *in_g, uint8_t nin,
                                        const uint8_t *vals)
@@ -4264,8 +4276,7 @@ static uint8_t svsim_replay_eval_slice(rt_svsim_mgr_t *mgr, uint32_t slice_lo,
    mgr->in_probe = true;
    svsim_update_mark_slow(mgr);
 
-   for (uint32_t c = slice_lo; c < slice_hi; c++)
-      svsim_call_impl(mgr, mgr->replay_cones[c], SVSIM_MODE_EXACT);
+   svsim_replay_run_slice(mgr, slice_lo, slice_hi);
 
    const uint8_t res = svsim_stage_read_bit0(mgr, out_g);
 
@@ -4273,15 +4284,15 @@ static uint8_t svsim_replay_eval_slice(rt_svsim_mgr_t *mgr, uint32_t slice_lo,
       svsim_replay_write_bit0(mgr, in_g[i], saved[i]);
 
    // Restore internal nets of the slice to their settled values
-   for (uint32_t c = slice_lo; c < slice_hi; c++)
-      svsim_call_impl(mgr, mgr->replay_cones[c], SVSIM_MODE_EXACT);
+   svsim_replay_run_slice(mgr, slice_lo, slice_hi);
 
    mgr->in_probe = prev_probe;
    svsim_update_mark_slow(mgr);
    return res;
 }
 
-static void svsim_replay_probe(rt_svsim_mgr_t *mgr, uint32_t slice_lo,
+static __attribute__((noinline, cold))
+void svsim_replay_probe(rt_svsim_mgr_t *mgr, uint32_t slice_lo,
                                uint32_t slice_hi, uint32_t out_g,
                                const uint32_t *in_g, uint8_t nin,
                                uint64_t *tab_a_out, uint64_t *tab_b_out)
@@ -4302,8 +4313,7 @@ static void svsim_replay_probe(rt_svsim_mgr_t *mgr, uint32_t slice_lo,
    for (uint32_t idx = 0; idx < ncomb; idx++) {
       for (uint8_t i = 0; i < nin; i++)
          svsim_replay_write_bit0(mgr, in_g[i], (uint8_t)((idx >> i) & 1u));
-      for (uint32_t c = slice_lo; c < slice_hi; c++)
-         svsim_call_impl(mgr, mgr->replay_cones[c], SVSIM_MODE_EXACT);
+      svsim_replay_run_slice(mgr, slice_lo, slice_hi);
       const uint8_t v = svsim_stage_read_bit0(mgr, out_g);
       if (v & 1u) ta |= UINT64_C(1) << idx;
       if (v & 2u) tb |= UINT64_C(1) << idx;
@@ -4311,8 +4321,7 @@ static void svsim_replay_probe(rt_svsim_mgr_t *mgr, uint32_t slice_lo,
 
    for (uint8_t i = 0; i < nin; i++)
       svsim_replay_write_bit0(mgr, in_g[i], saved[i]);
-   for (uint32_t c = slice_lo; c < slice_hi; c++)
-      svsim_call_impl(mgr, mgr->replay_cones[c], SVSIM_MODE_EXACT);
+   svsim_replay_run_slice(mgr, slice_lo, slice_hi);
 
    mgr->in_probe = prev_probe;
    svsim_update_mark_slow(mgr);
@@ -4381,7 +4390,8 @@ static void svsim_stage_feed_1bit(rt_svsim_mgr_t *mgr, uint32_t s,
    if (stamp_ages != st_stack) free(stamp_ages);
 }
 
-static void svsim_eval_stage_replay(rt_svsim_mgr_t *mgr, uint32_t s,
+static __attribute__((noinline, cold))
+void svsim_eval_stage_replay(rt_svsim_mgr_t *mgr, uint32_t s,
                                     svsim_replay_t *r, uint64_t now,
                                     bool is_kstage)
 {
@@ -4591,14 +4601,16 @@ static void svsim_flush_stages(rt_svsim_mgr_t *mgr, uint64_t now)
    memcpy(q, mgr->stage_q.items, nq * sizeof(uint32_t));
    mgr->stage_q.count = 0;
 
-   for (uint32_t i = 0; i < nq; i++)
-      mgr->hot[q[i]].aux &= ~SVSIM_HAUX_STAGE_QUEUED;
+   for (uint32_t i = 0; i < nq; i++) {
+      if (q[i] != SVSIM_NONE)
+         mgr->hot[q[i]].aux &= ~SVSIM_HAUX_STAGE_QUEUED;
+   }
 
    // Evaluate all hosted stages whose P net changed in this slot (source
    // timestamps and edge stamps were already updated on mark).
    for (uint32_t i = 0; i < nq; i++) {
       const uint32_t g = q[i];
-      if (!(mgr->hot[g].aux & SVSIM_HAUX_STAGE_P))
+      if (g == SVSIM_NONE || !(mgr->hot[g].aux & SVSIM_HAUX_STAGE_P))
          continue;
       const uint32_t lo = mgr->stage_p_lo[g];
       const uint32_t hi = mgr->stage_p_lo[g + 1];
@@ -4612,7 +4624,8 @@ static void svsim_flush_stages(rt_svsim_mgr_t *mgr, uint64_t now)
 
 static bool svsim_settle_l0_any(rt_svsim_mgr_t *mgr, bool finishing);
 
-static void svsim_flush_kstage_replays(rt_svsim_mgr_t *mgr, uint64_t now)
+static __attribute__((noinline, cold))
+void svsim_flush_kstage_replays(rt_svsim_mgr_t *mgr, uint64_t now)
 {
    if (mgr->kstage_replay_q.count == 0)
       return;
@@ -4635,7 +4648,8 @@ static void svsim_flush_kstage_replays(rt_svsim_mgr_t *mgr, uint64_t now)
       free(q);
 }
 
-static bool svsim_flush_stages_loop(rt_svsim_mgr_t *mgr, bool finishing)
+static __attribute__((noinline, cold))
+bool svsim_flush_stages_loop(rt_svsim_mgr_t *mgr, bool finishing)
 {
    const uint64_t now = mgr->model != NULL ? model_now(mgr->model, NULL) : 0;
    unsigned passes = 0;
@@ -7670,6 +7684,7 @@ static bool svsim_eval_fflut_slow(rt_svsim_mgr_t *mgr, uint32_t k,
    return svsim_eval_fflut_body(mgr, k, id, fs, fi, fl, true);
 }
 
+__attribute__((always_inline))
 static inline bool svsim_eval_fflut(rt_svsim_mgr_t *mgr, uint32_t k,
                                     uint32_t id, svsim_ffstate_t *fs)
 {
@@ -7960,7 +7975,8 @@ static bool svsim_sample_ff_staged(rt_svsim_mgr_t *mgr, uint32_t k,
    return ok;
 }
 
-static bool svsim_sample_ffs(rt_svsim_mgr_t *mgr)
+static inline __attribute__((always_inline))
+bool svsim_sample_ffs_body(rt_svsim_mgr_t *mgr, bool has_staged)
 {
    u32_list_t *trig = mgr->trig_cur;
    const uint32_t ncomb = mgr->ncomb;
@@ -8076,8 +8092,8 @@ static bool svsim_sample_ffs(rt_svsim_mgr_t *mgr)
                   svsim_eval_sequdp(mgr, k, fs);
                   continue;
                }
-               if (unlikely(mgr->ff_staged_lo != NULL
-                            && mgr->ff_staged_lo[k] < mgr->ff_staged_lo[k + 1])) {
+               if (has_staged
+                   && unlikely(mgr->ff_staged_lo[k] < mgr->ff_staged_lo[k + 1])) {
                   if (!svsim_sample_ff_staged(mgr, k, id, fs, true))
                      return false;
                   continue;
@@ -8152,8 +8168,8 @@ static bool svsim_sample_ffs(rt_svsim_mgr_t *mgr)
             svsim_eval_sequdp(mgr, k, fs);
             continue;
          }
-         if (unlikely(mgr->ff_staged_lo != NULL
-                      && mgr->ff_staged_lo[k] < mgr->ff_staged_lo[k + 1])) {
+         if (has_staged
+             && unlikely(mgr->ff_staged_lo[k] < mgr->ff_staged_lo[k + 1])) {
             if (!svsim_sample_ff_staged(mgr, k, id, fs, false))
                return false;
             continue;
@@ -8171,6 +8187,19 @@ static bool svsim_sample_ffs(rt_svsim_mgr_t *mgr)
    }
    trig->count = 0;
    return true;
+}
+
+static __attribute__((noinline, cold))
+bool svsim_sample_ffs_staged(rt_svsim_mgr_t *mgr)
+{
+   return svsim_sample_ffs_body(mgr, true);
+}
+
+static bool svsim_sample_ffs(rt_svsim_mgr_t *mgr)
+{
+   if (unlikely(mgr->ff_staged_lo != NULL))
+      return svsim_sample_ffs_staged(mgr);
+   return svsim_sample_ffs_body(mgr, false);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -8289,7 +8318,7 @@ bool svsim_eval_slot(rt_model_t *m, rt_svsim_mgr_t *mgr, svsim_slot_t slot,
       if (!mgr->t0_pending) {
          if (!svsim_settle_l0_any(mgr, finishing))
             return false;
-         if (unlikely(mgr->stage_q.count > 0 || mgr->kstage_replay_q.count > 0)
+         if (unlikely(mgr->stage_q.count > 0)
              && !svsim_flush_stages_loop(mgr, finishing))
             return false;
       }
@@ -8334,7 +8363,7 @@ bool svsim_eval_slot(rt_model_t *m, rt_svsim_mgr_t *mgr, svsim_slot_t slot,
 
          if (!svsim_settle_l0_any(mgr, finishing))
             return false;
-         if (unlikely(mgr->stage_q.count > 0 || mgr->kstage_replay_q.count > 0)
+         if (unlikely(mgr->stage_q.count > 0)
              && !svsim_flush_stages_loop(mgr, finishing))
             return false;
 
@@ -8434,7 +8463,7 @@ bool rt_svsim_has_dirty(rt_svsim_mgr_t *mgr)
       return false;
    return mgr->trig_cur->count > 0 || !bits_empty(&(mgr->l0))
       || mgr->pubq.count > 0 || mgr->cc_dis_dirty.count > 0
-      || mgr->stage_q.count > 0 || mgr->kstage_replay_q.count > 0;
+      || mgr->stage_q.count > 0;
 }
 
 bool rt_svsim_has_commits(rt_svsim_mgr_t *mgr)
@@ -8528,7 +8557,7 @@ bool svsim_commit_body(rt_svsim_mgr_t *mgr, bool finishing)
 
    if (!svsim_settle_l0_any(mgr, finishing))
       return false;
-   if (unlikely(mgr->stage_q.count > 0 || mgr->kstage_replay_q.count > 0)
+   if (unlikely(mgr->stage_q.count > 0)
        && !svsim_flush_stages_loop(mgr, finishing))
       return false;
 
