@@ -1049,12 +1049,12 @@ void model_finish_reheat(rt_model_t *m)
          ? (size_t)lt->cvals.u32_cnt * sizeof(uint32_t)
            + (size_t)lt->cvals.i64_cnt * sizeof(int64_t) : 0u;
       note_at(NULL, "leaf_desc: descs=%u ports=%u links=%u parts=%u res=%u "
-              "stages=%u shapes=%u cval_bytes=%zu tcheck=%u hits=%u",
+              "hits=%u stages=%u shapes=%u cval_bytes=%zu tcheck=%u",
               lt ? lt->ndescs : 0u, lt ? lt->nports : 0u,
               lt ? lt->nlinks : 0u, lt ? lt->nparts : 0u,
-              lt ? lt->nres_fns : 0u, lt ? lt->nstages : 0u,
-              lt ? lt->nstage_shapes : 0u, cval_bytes,
-              lt ? lt->ntcheck_slots : 0u, m->leaf_scope_hits);
+              lt ? lt->nres_fns : 0u, m->leaf_scope_hits,
+              lt ? lt->nstages : 0u, lt ? lt->nstage_shapes : 0u,
+              cval_bytes, lt ? lt->ntcheck_slots : 0u);
       m->leaf_stats_printed = true;
    }
 
@@ -1436,12 +1436,12 @@ void model_free(rt_model_t *m)
          ? (size_t)lt->cvals.u32_cnt * sizeof(uint32_t)
            + (size_t)lt->cvals.i64_cnt * sizeof(int64_t) : 0u;
       note_at(NULL, "leaf_desc: descs=%u ports=%u links=%u parts=%u res=%u "
-              "stages=%u shapes=%u cval_bytes=%zu tcheck=%u hits=%u",
+              "hits=%u stages=%u shapes=%u cval_bytes=%zu tcheck=%u",
               lt ? lt->ndescs : 0u, lt ? lt->nports : 0u,
               lt ? lt->nlinks : 0u, lt ? lt->nparts : 0u,
-              lt ? lt->nres_fns : 0u, lt ? lt->nstages : 0u,
-              lt ? lt->nstage_shapes : 0u, cval_bytes,
-              lt ? lt->ntcheck_slots : 0u, m->leaf_scope_hits);
+              lt ? lt->nres_fns : 0u, m->leaf_scope_hits,
+              lt ? lt->nstages : 0u, lt ? lt->nstage_shapes : 0u,
+              cval_bytes, lt ? lt->ntcheck_slots : 0u);
    }
 
    free(m->leaf_res_cache);
