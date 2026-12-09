@@ -43297,10 +43297,10 @@ static void vlog_lower_tcheck_setuphold(vlog_gen_t *g, vlog_node_t tcheck)
    mir_value_t hold = vlog_lower_tcheck_limit(g, tcheck, recrem ? 2 : 3);
    mir_value_t lo = mir_build_sub(g->mu, t_time, t_zero, setup);
 
-   mir_value_t setup_pos = mir_build_cmp(g->mu, MIR_CMP_GT, setup, t_zero);
+   mir_value_t setup_nz = mir_build_cmp(g->mu, MIR_CMP_NEQ, setup, t_zero);
    mir_value_t lo_open = mir_build_cmp(g->mu, MIR_CMP_GT, diff, lo);
    mir_value_t lo_closed = mir_build_cmp(g->mu, MIR_CMP_GEQ, diff, lo);
-   mir_value_t lo_ok = mir_build_select(g->mu, t_bool, setup_pos,
+   mir_value_t lo_ok = mir_build_select(g->mu, t_bool, setup_nz,
                                         lo_open, lo_closed);
    mir_value_t hi_ok = mir_build_cmp(g->mu, MIR_CMP_LT, diff, hold);
    mir_value_t viol = mir_build_and(g->mu, valid,

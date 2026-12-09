@@ -94,7 +94,11 @@ module tchk;
     at(3515); d = 1;
     at(3600); cp = 0;
 
-    // 5: D at the end of the window (10, 20), exclusive: no report
+    // 4, 5: D at the ends of the window (10, 20), exclusive: no report
+    at(4100); d = 0;
+    at(4500); cp = 1;
+    at(4510); d = 1;
+    at(4600); cp = 0;
     at(5100); d = 0;
     at(5500); cp = 1;
     at(5520); d = 1;

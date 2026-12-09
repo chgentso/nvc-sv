@@ -213,7 +213,7 @@ details of each option.  Known limits are in [TODO.md](TODO.md).
   notifier toggled at the delayed time (31.9.2, 31.9.3).
   `$setuphold` and `$recrem` check one window around the reference
   event, `-setup < data - ref < hold` (31.4: open at the hold limit, and at
-  the setup limit when it is positive), and `$width`, `$period` and `$skew`
+  the setup limit unless it is zero, so a negative limit gives a window exclusive of both end points, 31.9.1), and `$width`, `$period` and `$skew`
   are implemented (31.4.1, 31.4.4, 31.4.5); `$timeskew`, `$fullskew` and
   `$nochange` are ignored with a warning.  Such a signal passes any pulse and
   its driver stays in the

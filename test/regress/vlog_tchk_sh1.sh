@@ -23,7 +23,7 @@ module sh_pos (output Q, input C, D);
   endspecify
 endmodule
 
-// Window [0.2, 0.6) after the clock edge
+// Window (0.2, 0.6) after the clock edge, exclusive of its end points
 module sh_negs (output Q, input C, D);
   reg q_r = 1'b0, ntf = 1'b0;
   wire C_d, D_d;
@@ -111,8 +111,10 @@ diff -u o.sum f.sum
 
 # Scenario i has the clock edge at 15 + 10 * i ns and the data and the
 # reset release at the offsets in the table: sh_pos (u1) and rr_cell (u4)
-# report -0.5 < offset < 0.3, sh_negs (u2) 0.2 <= offset < 0.6, sh_negh (u3)
+# report -0.5 < offset < 0.3, sh_negs (u2) 0.2 < offset < 0.6, sh_negh (u3)
 # -0.6 < offset < -0.2, each when the later of the delayed events happens
+# (IEEE 1800-2017 31.9.1: a window with a negative limit is exclusive of its
+# end points, so the data change 0.2 after the edge is not a violation)
 cat >gold.sum <<'EOF2'
 25ns $recrem ':tchk:u4'
 25ns $setuphold ':tchk:u1'
@@ -127,7 +129,6 @@ cat >gold.sum <<'EOF2'
 65100ps $setuphold ':tchk:u1'
 75200ps $recrem ':tchk:u4'
 75200ps $setuphold ':tchk:u1'
-75200ps $setuphold ':tchk:u2'
 85300ps $setuphold ':tchk:u2'
 EOF2
 diff -u gold.sum o.sum

@@ -16108,7 +16108,10 @@ static inline void tcheck_eval_one(rt_model_t *m, rt_tcheck_stage_t *st,
          const int64_t shift = cs->dly1 - cs->dly0;
          const int64_t diff  = data_time - ref_time - shift;
          const int64_t lo    = -setup;
-         const bool lo_ok = (setup > 0) ? (diff > lo) : (diff >= lo);
+         // The window is open at a nonzero setup limit: exclusive of its end
+         // points (31.9.1) when negative; the reference event itself belongs
+         // to the hold check
+         const bool lo_ok = (setup != 0) ? (diff > lo) : (diff >= lo);
          if (unlikely(lo_ok && diff < hold)) {
             const int64_t stamp_disp = ref_now ? data_time : ref_time;
             // The limit adjusted for the delayed signals
@@ -16197,7 +16200,7 @@ static inline void tcheck_eval_target(rt_model_t *m,
                if (cs->have1) {
                   const int64_t diff  = cs->stamp1 - inow;
                   const int64_t setup = cs->lim0;
-                  const bool lo_ok = (setup > 0)
+                  const bool lo_ok = (setup != 0)
                      ? (diff > -setup) : (diff >= -setup);
                   if (unlikely(lo_ok && diff < cs->lim1))
                      tcheck_report_violation(
@@ -16212,7 +16215,7 @@ static inline void tcheck_eval_target(rt_model_t *m,
                if (cs->have0) {
                   const int64_t diff  = inow - cs->stamp0;
                   const int64_t setup = cs->lim0;
-                  const bool lo_ok = (setup > 0)
+                  const bool lo_ok = (setup != 0)
                      ? (diff > -setup) : (diff >= -setup);
                   if (unlikely(lo_ok && diff < cs->lim1))
                      tcheck_report_violation(
@@ -16460,6 +16463,11 @@ static bool tcheck_is_inert(const rt_tcheck_entry_desc_t *ed,
    case V_TCHECK_SETUPHOLD:
    case V_TCHECK_RECREM: {
       const __int128 sum = (__int128)lim0 + (__int128)lim1;
+      if (lim0 < 0 || lim1 < 0) {
+         // The window is exclusive of its end points and cannot hold an
+         // event if it is smaller than two units of precision (31.9.1)
+         return sum < 2 * (__int128)MAX(ed->prec, 1);
+      }
       return (lim0 > 0) ? (sum <= 1) : (sum <= 0);
    }
    case V_TCHECK_SETUP:

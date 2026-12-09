@@ -146,9 +146,8 @@ diff -u o.sum f.sum
 # delayed ones in scenarios 1 and 3 of u5 (data' at -0.2 and clock at 0): u5
 # sees (ts, tc) = (1, 1) in scenario 1 and (0, 1) in scenario 3 so it reports
 # at 40000 and not at 80000.  In scenarios 4-7 of u4 the delayed clock
-# coincides with the data change at +0.2, so both conditions must hold at
-# +0.2: that is only so in scenario 5, where they flip to (1, 1) at +0.1, and
-# u4 reports at 120200 and not at 160200 as the undelayed events gave.
+# coincides with the data change at +0.2, which is the open end of the window
+# (31.9.1) whatever the conditions, so u4 has no report at 120200 or 160200.
 cat >gold.sum <<'EOF2'
 40000 u2
 40000 u5
@@ -157,7 +156,6 @@ cat >gold.sum <<'EOF2'
 80000 u2
 80000 u3
 80000 u6
-120200 u4
 120200 u2
 140200 u1
 160200 u1

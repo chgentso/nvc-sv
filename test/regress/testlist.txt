@@ -3940,6 +3940,7 @@ vlog_sdf_tchk2  shell
 vlog_tchk_cond1 shell
 vlog_tchk_neg1  shell
 vlog_tchk_neg2  shell
+vlog_tchk_neg3  shell
 vhdl_island_fb_act1 shell
 vhdl_island_extout_act1 shell
 vhdl_island_ff_commit1 shell
