@@ -77,10 +77,6 @@
   - The two ports of an SDF check are taken as data event first, reference event second (for `SKEW` and
     `RECREM` too); IEEE 1800-2017 Table 32-2 does not give the order and IEEE 1497 is not at hand, so
     this is unchecked.
-  - The `timestamp_condition` and `timecheck_condition` of `$setuphold` and `$recrem` are applied, but like the
-    limits they are read at the events of the signals named in the check, not at the time of the delayed
-    signals of negative limits (IEEE 1800-2017 31.9.2, 31.9.3 put both at the delayed time), and a condition
-    that is a function of the delayed signals is read before it follows them in that time step.
   - `RETAIN` entries and pulse limits given with delay values (`PATHPULSE` inside a delay list) are ignored
     (one message with the counts); `PATHPULSE` entries of their own are applied.
   - `$sdf_annotate` is collected at elaboration only: a call outside an `initial` block or with a file name

@@ -83,9 +83,16 @@ typedef struct {
    uint16_t         ntf_sig;        // Index into stage->sigs[]
    uint16_t         lim0_slot;      // Slot index or RT_TC_NO_SLOT
    uint16_t         lim1_slot;      // Slot index or RT_TC_NO_SLOT
+   uint16_t         ev0_dsig;       // Delayed copy of ev0_sig or RT_TC_NO_SLOT
+   uint16_t         ev1_dsig;       // Delayed copy of ev1_sig or RT_TC_NO_SLOT
+   uint16_t         dly0_slot;      // Delay of ev0_sig slot or RT_TC_NO_SLOT
+   uint16_t         dly1_slot;      // Delay of ev1_sig slot or RT_TC_NO_SLOT
    uint16_t         pad;
    int64_t          lim0_const;     // Constant limit 0 in fs (setup for sh/rr)
    int64_t          lim1_const;     // Constant limit 1 in fs (hold/thr)
+   int64_t          dly0_const;     // Constant delay of ev0_sig in fs
+   int64_t          dly1_const;     // Constant delay of ev1_sig in fs
+   int64_t          prec;           // Time precision of the check in fs
    rt_tcheck_cond_t ev0_cond;       // &&& condition on ev0
    rt_tcheck_cond_t ev1_cond;       // &&& condition on ev1
    rt_tcheck_cond_t ts_cond;        // IEEE 1800 31.9.2 timestamp condition

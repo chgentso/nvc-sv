@@ -15851,6 +15851,10 @@ typedef struct {
    uint8_t          armed;          // 1 if currently in ref_hub->armed_targets
    object_t        *where;          // V_TCHECK locus for diagnostics
    rt_tcheck_hub_t *ref_hub;        // Non-NULL if ev0 uses hub->ref_stamp
+   int64_t          dly0;           // Delay of the reference signal in use
+   int64_t          dly1;           // Delay of the data signal in use
+   uint16_t         ev0;            // Signal index watched for event 0
+   uint16_t         ev1;            // Signal index watched for event 1
 } rt_tcheck_state_t;
 
 struct _rt_tcheck_stage {
@@ -15860,6 +15864,7 @@ struct _rt_tcheck_stage {
    rt_scope_t                   *scope;
    rt_tcheck_sig_t              *sigs;
    rt_tcheck_state_t            *states;
+   uint8_t                      *need;     // Signals some active check uses
    bool                          any_active;
 };
 
@@ -16038,11 +16043,10 @@ static inline void tcheck_arm_data(rt_tcheck_stage_t *st, rt_tcheck_state_t *cs,
    rt_tcheck_hub_t *rh = cs->ref_hub;
    if (rh != NULL && rh->inline_ref_ok && !cs->armed) {
       cs->armed = 1;
-      const rt_tcheck_entry_desc_t *ed = &(st->entries[idx]);
       const rt_tcheck_target_t tgt = {
          .stage       = st,
          .state       = cs,
-         .other_nexus = st->sigs[ed->ev1_sig].nexus,
+         .other_nexus = st->sigs[cs->ev1].nexus,
          .check_idx   = idx,
          .simple_sh   = 1u,
       };
@@ -16075,9 +16079,14 @@ static inline void tcheck_eval_one(rt_model_t *m, rt_tcheck_stage_t *st,
 
    if (likely(ed->kind == V_TCHECK_SETUPHOLD || ed->kind == V_TCHECK_RECREM)) {
       tcheck_sync_ref_hub(cs);
-      const bool ref_now = tc_event_occurred(st, ed->ev0_sig, ed->ev0_edge, now)
+      // With delayed signals the events are those of the delayed copies, so
+      // the conditions and the notifier are at the delayed time (IEEE
+      // 1800-2017 31.9.2, 31.9.3).  The times are kept as seen on the
+      // delayed signals and the window is tested in terms of the original
+      // signals, where it was written (31.9.1).
+      const bool ref_now = tc_event_occurred(st, cs->ev0, ed->ev0_edge, now)
          && tc_eval_cond(st, &(ed->ev0_cond));
-      const bool data_now = tc_event_occurred(st, ed->ev1_sig, ed->ev1_edge, now)
+      const bool data_now = tc_event_occurred(st, cs->ev1, ed->ev1_edge, now)
          && tc_eval_cond(st, &(ed->ev1_cond));
       if (!ref_now && !data_now)
          return;
@@ -16096,12 +16105,15 @@ static inline void tcheck_eval_one(rt_model_t *m, rt_tcheck_stage_t *st,
       if (check_ok && have_ref && have_data) {
          const int64_t setup = cs->lim0;
          const int64_t hold  = cs->lim1;
-         const int64_t diff  = data_time - ref_time;
+         const int64_t shift = cs->dly1 - cs->dly0;
+         const int64_t diff  = data_time - ref_time - shift;
          const int64_t lo    = -setup;
          const bool lo_ok = (setup > 0) ? (diff > lo) : (diff >= lo);
          if (unlikely(lo_ok && diff < hold)) {
             const int64_t stamp_disp = ref_now ? data_time : ref_time;
-            const int64_t limit_disp = (diff < 0) ? setup : hold;
+            // The limit adjusted for the delayed signals
+            const int64_t limit_disp = (diff < 0) ? setup - shift
+               : hold + shift;
             tcheck_report_violation(m, st, ed, cs, stamp_disp, limit_disp);
          }
       }
@@ -16118,9 +16130,9 @@ static inline void tcheck_eval_one(rt_model_t *m, rt_tcheck_stage_t *st,
       return;
    }
 
-   const bool stamp_cond = tc_event_occurred(st, ed->ev0_sig, ed->ev0_edge, now)
+   const bool stamp_cond = tc_event_occurred(st, cs->ev0, ed->ev0_edge, now)
       && tc_eval_cond(st, &(ed->ev0_cond));
-   const bool check_cond = tc_event_occurred(st, ed->ev1_sig, ed->ev1_edge, now)
+   const bool check_cond = tc_event_occurred(st, cs->ev1, ed->ev1_edge, now)
       && tc_eval_cond(st, &(ed->ev1_cond));
 
    if (check_cond) {
@@ -16486,6 +16498,7 @@ static void tcheck_stage_free_all(rt_model_t *m)
       rt_tcheck_stage_t *st = m->tcheck_stages.items[i];
       free(st->sigs);
       free(st->states);
+      free(st->need);
       free(st);
    }
    ACLEAR(m->tcheck_stages);
@@ -16513,6 +16526,8 @@ void *x_tcheck_stage_new(const void *shape, size_t shape_size,
    st->states  = shdr->nchecks > 0
       ? xcalloc_array(shdr->nchecks, sizeof(rt_tcheck_state_t)) : NULL;
 
+   st->need = shdr->nsigs > 0 ? xcalloc(shdr->nsigs) : NULL;
+
    bool any_active = false;
    for (uint32_t i = 0; i < shdr->nchecks; i++) {
       const rt_tcheck_entry_desc_t *ed = &(entries[i]);
@@ -16524,12 +16539,46 @@ void *x_tcheck_stage_new(const void *shape, size_t shape_size,
       if (active)
          any_active = true;
 
+      // A side is watched through its delayed copy only if it is delayed
+      // by a nonzero time: a zero delay is a copy that never differs
+      const int64_t dly0 = (ed->ev0_dsig == RT_TC_NO_SLOT) ? 0
+         : (ed->dly0_slot != RT_TC_NO_SLOT && slots != NULL)
+         ? slots[ed->dly0_slot] : ed->dly0_const;
+      const int64_t dly1 = (ed->ev1_dsig == RT_TC_NO_SLOT) ? 0
+         : (ed->dly1_slot != RT_TC_NO_SLOT && slots != NULL)
+         ? slots[ed->dly1_slot] : ed->dly1_const;
+
       st->states[i] = (rt_tcheck_state_t){
          .lim0          = lim0,
          .lim1          = lim1,
          .last_eval_now = -1,
          .active        = active ? 1u : 0u,
+         .dly0          = dly0,
+         .dly1          = dly1,
+         .ev0           = dly0 != 0 ? ed->ev0_dsig : ed->ev0_sig,
+         .ev1           = dly1 != 0 ? ed->ev1_dsig : ed->ev1_sig,
       };
+
+      if (!active)
+         continue;
+
+      st->need[st->states[i].ev0] = 1;
+      st->need[st->states[i].ev1] = 1;
+      if (ed->has_notifier)
+         st->need[ed->ntf_sig] = 1;
+
+      const rt_tcheck_cond_t *conds[] = {
+         &(ed->ev0_cond), &(ed->ev1_cond), &(ed->ts_cond), &(ed->tc_cond),
+      };
+      for (int k = 0; k < 4; k++) {
+         const rt_tcheck_cond_t *c = conds[k];
+         const int nsig = (c->kind == RT_TC_COND_BIT_MASK) ? 1
+            : (c->kind == RT_TC_COND_EQ_SIG) ? 2
+            : (c->kind == RT_TC_COND_AND || c->kind == RT_TC_COND_OR)
+            ? c->nargs : 0;
+         for (int j = 0; j < nsig; j++)
+            st->need[c->sigs[j]] = 1;
+      }
    }
 
    st->any_active = any_active;
@@ -16543,6 +16592,8 @@ void x_tcheck_stage_add_sig(void *stage, uint32_t idx, sig_shared_t *sig,
    if (!st->any_active)
       return;
    assert(idx < st->shdr->nsigs);
+   if (!st->need[idx])
+      return;
 
    rt_model_t *m = get_model();
    rt_signal_t *s = container_of(sig, rt_signal_t, shared);
@@ -16577,6 +16628,7 @@ void x_tcheck_stage_finish(void *stage)
    if (!st->any_active) {
       free(st->sigs);
       free(st->states);
+      free(st->need);
       free(st);
       return;
    }
@@ -16594,14 +16646,16 @@ void x_tcheck_stage_finish(void *stage)
          && ed->ts_cond.kind == RT_TC_COND_NONE
          && ed->tc_cond.kind == RT_TC_COND_NONE;
 
-      const rt_tcheck_sig_t *s0 = &(st->sigs[ed->ev0_sig]);
-      const rt_tcheck_sig_t *s1 = &(st->sigs[ed->ev1_sig]);
+      const uint16_t ev0 = st->states[i].ev0, ev1 = st->states[i].ev1;
+      const bool delayed = st->states[i].dly0 != 0 || st->states[i].dly1 != 0;
+      const rt_tcheck_sig_t *s0 = &(st->sigs[ev0]);
+      const rt_tcheck_sig_t *s1 = &(st->sigs[ev1]);
 
       uint8_t mode0 = 0, mode1 = 0;
       rt_nexus_t *other0 = NULL, *other1 = NULL;
-      if (no_cond) {
+      if (no_cond && !delayed) {
          if ((ed->kind == V_TCHECK_SETUPHOLD || ed->kind == V_TCHECK_RECREM)
-             && ed->ev0_sig != ed->ev1_sig) {
+             && ev0 != ev1) {
             if (s1->nexus->width >= s1->count) {
                mode0 = 1u;
                other0 = s1->nexus;
@@ -16612,13 +16666,13 @@ void x_tcheck_stage_finish(void *stage)
             }
          }
          else if ((ed->kind == V_TCHECK_HOLD || ed->kind == V_TCHECK_RECOVERY)
-                  && ed->ev0_sig != ed->ev1_sig
+                  && ev0 != ev1
                   && s1->nexus->width >= s1->count) {
             mode0 = 4u;
             other0 = s1->nexus;
          }
          else if ((ed->kind == V_TCHECK_SETUP || ed->kind == V_TCHECK_REMOVAL)
-                  && ed->ev0_sig != ed->ev1_sig
+                  && ev0 != ev1
                   && s0->nexus->width >= s0->count) {
             mode1 = 5u;
             other1 = s0->nexus;
@@ -16632,14 +16686,14 @@ void x_tcheck_stage_finish(void *stage)
       }
 
       rt_tcheck_hub_t *h0 = tcheck_get_hub(
-         m, s0, st->sdescs[ed->ev0_sig].is_vhdl);
+         m, s0, st->sdescs[ev0].is_vhdl);
       tcheck_hub_add_target(h0, ed->ev0_edge, st, i, mode0, other0);
       if (mode0 == 1u)
          st->states[i].ref_hub = h0;
 
-      if (ed->ev1_sig != ed->ev0_sig || ed->ev1_edge != ed->ev0_edge) {
+      if (ev1 != ev0 || ed->ev1_edge != ed->ev0_edge) {
          rt_tcheck_hub_t *h1 = tcheck_get_hub(
-            m, s1, st->sdescs[ed->ev1_sig].is_vhdl);
+            m, s1, st->sdescs[ev1].is_vhdl);
          tcheck_hub_add_target(h1, ed->ev1_edge, st, i, mode1, other1);
       }
    }

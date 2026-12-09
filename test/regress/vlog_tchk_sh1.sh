@@ -112,7 +112,7 @@ diff -u o.sum f.sum
 # Scenario i has the clock edge at 15 + 10 * i ns and the data and the
 # reset release at the offsets in the table: sh_pos (u1) and rr_cell (u4)
 # report -0.5 < offset < 0.3, sh_negs (u2) 0.2 <= offset < 0.6, sh_negh (u3)
-# -0.6 < offset < -0.2, each when the later event happens
+# -0.6 < offset < -0.2, each when the later of the delayed events happens
 cat >gold.sum <<'EOF2'
 25ns $recrem ':tchk:u4'
 25ns $setuphold ':tchk:u1'

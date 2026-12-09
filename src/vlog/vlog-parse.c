@@ -27058,6 +27058,7 @@ typedef struct {
    int    ref, data;        // Index of the signals
    double limit[2][3];      // Setup and hold for min, typ and max
    bool   known;
+   vlog_node_t tcheck;      // The timing check
 } dly_check_t;
 
 static A(dly_signal_t) dly_signals = AINIT;
@@ -27292,6 +27293,25 @@ static void dly_finish(void)
                  "copies without delay");
       }
 
+      // A signal that has a delayed signal in some timing checks but not in
+      // others uses it in all of them (1800-2017 31.9.1, example 3)
+      for (int i = 0; i < dly_checks.count; i++) {
+         const dly_check_t *c = &(dly_checks.items[i]);
+         for (int side = 0; side < 2; side++) {
+            const int sidx = (side == 0) ? c->ref : c->data;
+            if (c->tcheck == NULL || sidx < 0)
+               continue;
+
+            const dly_signal_t *s = &(dly_signals.items[sidx]);
+            if (s->key == NULL || s->copies.count == 0)
+               continue;
+            else if (dly_key(vlog_param(c->tcheck, 4 + side)) == s->key)
+               vlog_set_param(c->tcheck, 4 + side,
+                              vlog_copy(s->copies.items[0],
+                                        path_copy_pred, NULL));
+         }
+      }
+
       for (int i = 0; i < nsig; i++) {
          dly_signal_t *s = &(dly_signals.items[i]);
 
@@ -27473,6 +27493,8 @@ static vlog_node_t p_setuphold_or_recrem_timing_check(void)
       vlog_add_param(v, ntf);
 
    vlog_set_loc(v, CURRENT_LOC);
+
+   dly_checks.items[dly_checks.count - 1].tcheck = v;
 
    return v;
 }

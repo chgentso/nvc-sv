@@ -208,7 +208,10 @@ details of each option.  Known limits are in [TODO.md](TODO.md).
   driven: copies of the signals of the check, delayed by the least amounts
   that make the limits non-negative when a limit is negative (limits that
   need a module parameter are not examined), and plain copies with either
-  option.  `$setuphold` and `$recrem` check one window around the reference
+  option.  A check with a delayed signal runs on the delayed events with
+  the same window (31.9.1): conditions are read, violations reported and the
+  notifier toggled at the delayed time (31.9.2, 31.9.3).
+  `$setuphold` and `$recrem` check one window around the reference
   event, `-setup < data - ref < hold` (31.4: open at the hold limit, and at
   the setup limit when it is positive), and `$width`, `$period` and `$skew`
   are implemented (31.4.1, 31.4.4, 31.4.5); `$timeskew`, `$fullskew` and

@@ -42978,10 +42978,11 @@ static mir_value_t vlog_lower_edge_step(vlog_gen_t *g, bool posedge,
 }
 
 static mir_value_t vlog_lower_tcheck_event_as(vlog_gen_t *g, vlog_node_t v,
-                                              int force)
+                                              int force, vlog_node_t dsig)
 {
    // True if the event occurred in this time step.  FORCE is a different
-   // edge to test for in place of the one written, or -1.
+   // edge to test for in place of the one written, or -1.  DSIG is the
+   // delayed signal the event is seen on, or NULL.
    assert (vlog_kind(v) == V_TCHECK_EVENT);
 
    vlog_node_t sig = vlog_param(v, 0);
@@ -42991,6 +42992,9 @@ static mir_value_t vlog_lower_tcheck_event_as(vlog_gen_t *g, vlog_node_t v,
       kind = vlog_subkind(sig);
       sig = vlog_value(sig);
    }
+
+   if (dsig != NULL)
+      sig = dsig;
 
    if (force >= 0)
       kind = force;
@@ -43037,9 +43041,10 @@ static mir_value_t vlog_lower_tcheck_event_as(vlog_gen_t *g, vlog_node_t v,
    return cond;
 }
 
-static mir_value_t vlog_lower_tcheck_event(vlog_gen_t *g, vlog_node_t v)
+static mir_value_t vlog_lower_tcheck_event(vlog_gen_t *g, vlog_node_t v,
+                                           vlog_node_t dsig)
 {
-   return vlog_lower_tcheck_event_as(g, v, -1);
+   return vlog_lower_tcheck_event_as(g, v, -1, dsig);
 }
 
 static int vlog_tcheck_opposite(vlog_node_t v)
@@ -43157,8 +43162,23 @@ static void vlog_lower_tcheck_setuphold(vlog_gen_t *g, vlog_node_t tcheck)
    assert(vlog_kind(v_ref) == V_TCHECK_EVENT);
    assert(vlog_kind(v_data) == V_TCHECK_EVENT);
 
-   mir_value_t trig_ref = vlog_lower_trigger(g, vlog_param(v_ref, 0));
-   mir_value_t trig_data = vlog_lower_trigger(g, vlog_param(v_data, 0));
+   // The check is made on the delayed signals where there are any: the
+   // conditions are read and the notifier toggled when the delayed events
+   // occur (31.9.2, 31.9.3).  The delays are variables of the instance.
+   vlog_node_t dsig[2] = { NULL, NULL };
+   mir_value_t dvar[2] = { MIR_NULL_VALUE, MIR_NULL_VALUE };
+   int dhops[2] = { 0, 0 };
+   for (int side = 0; side < 2; side++) {
+      vlog_node_t d = vlog_param(tcheck, 4 + side);
+      dvar[side] = mir_search_object(g->mu, d, &dhops[side]);
+      if (!mir_is_null(dvar[side]))
+         dsig[side] = d;
+   }
+
+   mir_value_t trig_ref = vlog_lower_trigger(
+      g, dsig[0] != NULL ? dsig[0] : vlog_param(v_ref, 0));
+   mir_value_t trig_data = vlog_lower_trigger(
+      g, dsig[1] != NULL ? dsig[1] : vlog_param(v_data, 0));
 
    mir_value_t trigger = vlog_or_triggers(g, 2, trig_ref, trig_data);
    assert(!mir_is_null(trigger));
@@ -43199,6 +43219,22 @@ static void vlog_lower_tcheck_setuphold(vlog_gen_t *g, vlog_node_t tcheck)
    mir_value_t t2 = mir_build_load(g->mu, trigger_var);
    mir_build_clear_event(g->mu, t2, MIR_NULL_VALUE);
 
+   if (dsig[0] != NULL || dsig[1] != NULL) {
+      // Evaluate at the end of the time step, as the table-driven stage
+      // does (IEEE 1800-2017 4.7: the postponed region): a condition that
+      // is a function of the delayed signals has followed them by then
+      mir_type_t t_off = mir_offset_type(g->mu);
+      mir_value_t late = mir_const(g->mu, t_off, 0);
+      mir_value_t res = mir_build_fcall(
+         g->mu, ident_new("__sv_sched_postponed"), t_off, MIR_NULL_STAMP,
+         &late, 1);
+      mir_build_consume(g->mu, res);
+
+      mir_block_t post_bb = mir_add_block(g->mu);
+      mir_build_wait(g->mu, post_bb);
+      mir_set_cursor(g->mu, post_bb, MIR_APPEND);
+   }
+
    ident_t now_func =
       ident_new("STD.STANDARD.NOW()25STD.STANDARD.DELAY_LENGTH");
    mir_value_t pkg = mir_build_link_package(g->mu, well_known(W_STD_STANDARD));
@@ -43206,8 +43242,8 @@ static void vlog_lower_tcheck_setuphold(vlog_gen_t *g, vlog_node_t tcheck)
    mir_value_t now = mir_build_fcall(g->mu, now_func, t_time, MIR_NULL_STAMP,
                                      args, ARRAY_LEN(args));
 
-   mir_value_t ref_now = vlog_lower_tcheck_event(g, v_ref);
-   mir_value_t data_now = vlog_lower_tcheck_event(g, v_data);
+   mir_value_t ref_now = vlog_lower_tcheck_event(g, v_ref, dsig[0]);
+   mir_value_t data_now = vlog_lower_tcheck_event(g, v_data, dsig[1]);
 
    mir_value_t stamp_ref, stamp_data, check_ok;
    vlog_lower_tcheck_gates(g, tcheck, ref_now, data_now,
@@ -43238,6 +43274,22 @@ static void vlog_lower_tcheck_setuphold(vlog_gen_t *g, vlog_node_t tcheck)
 
    mir_value_t diff = mir_build_sub(g->mu, t_time, data_time, ref_time);
 
+   // The window is in terms of the original signals: remove the delay
+   // difference of the delayed ones
+   mir_value_t shift = t_zero;
+   if (dsig[0] != NULL || dsig[1] != NULL) {
+      mir_value_t dly[2] = { t_zero, t_zero };
+      for (int side = 0; side < 2; side++) {
+         if (dsig[side] != NULL)
+            dly[side] = mir_build_load(
+               g->mu, mir_build_var_upref(g->mu, dhops[side], dvar[side].id));
+      }
+      mir_value_t d_ref = dly[0];
+      mir_value_t d_data = dly[1];
+      shift = mir_build_sub(g->mu, t_time, d_data, d_ref);
+      diff = mir_build_sub(g->mu, t_time, diff, shift);
+   }
+
    // $recrem has the recovery limit first: it applies after the reference
    // event as the hold limit does, and the removal limit before it
    const bool recrem = vlog_subkind(tcheck) == V_TCHECK_RECREM;
@@ -43262,8 +43314,9 @@ static void vlog_lower_tcheck_setuphold(vlog_gen_t *g, vlog_node_t tcheck)
    mir_value_t before = mir_build_cmp(g->mu, MIR_CMP_LT, diff, t_zero);
    mir_value_t stamp_display = mir_build_select(g->mu, t_time, ref_now,
                                                 data_time, ref_time);
-   mir_value_t limit_display = mir_build_select(g->mu, t_time, before,
-                                                setup, hold);
+   mir_value_t limit_display = mir_build_select(
+      g->mu, t_time, before, mir_build_sub(g->mu, t_time, setup, shift),
+      mir_build_add(g->mu, t_time, hold, shift));
    mir_value_t locus = vlog_debug_locus(g, tcheck);
    mir_build_tcheck(g->mu, stamp_display, limit_display, locus);
 
@@ -43414,8 +43467,10 @@ static void vlog_lower_tcheck(vlog_gen_t *g, vlog_node_t tcheck)
                                      args, ARRAY_LEN(args));
 
    // Check if events occured at this simulation time
-   mir_value_t stamp_cond = vlog_lower_tcheck_event_as(g, v_stamp, stamp_force);
-   mir_value_t check_cond = vlog_lower_tcheck_event_as(g, v_check, check_force);
+   mir_value_t stamp_cond =
+      vlog_lower_tcheck_event_as(g, v_stamp, stamp_force, NULL);
+   mir_value_t check_cond =
+      vlog_lower_tcheck_event_as(g, v_check, check_force, NULL);
 
    mir_block_t check_bb = mir_add_block(g->mu);
    mir_block_t stamp_bb = mir_add_block(g->mu);
@@ -49138,6 +49193,8 @@ typedef struct {
    uint8_t     nlims;
    int         ref_sig;
    int         dat_sig;
+   bool        ref_dly;    // The event is watched through a delayed signal
+   bool        dat_dly;
 } tcheck_entry_t;
 
 typedef struct {
@@ -49243,6 +49300,10 @@ static void vlog_tcheck_layout_build(vlog_node_t body, tcheck_layout_t *tl)
                ident_t ck = vlog_tcheck_dly_key(dcopy);
                if (sk != NULL && ck != NULL && sk != ck) {
                   tl->sigs.items[sidx].delayable = true;
+                  if (side == 0)
+                     ce.ref_dly = true;
+                  else
+                     ce.dat_dly = true;
 
                   bool dup = false;
                   for (unsigned p = 0; p < pairs.count && !dup; p++)
@@ -54396,6 +54457,67 @@ static uint8_t tc_opposite_edge(uint8_t edge)
    }
 }
 
+static bool vlog_tcheck_const_delay(vlog_gen_t *g, const tcheck_layout_t *tl,
+                                    vlog_node_t dsig, int sel, int64_t *out)
+{
+   // The delay of the continuous assignment which drives a delayed signal
+   // of a timing check: zero if there is none
+
+   *out = 0;
+
+   ident_t ck = vlog_tcheck_dly_key(dsig);
+   for (unsigned i = 0; ck != NULL && i < tl->assigns.count; i++) {
+      vlog_node_t a = tl->assigns.items[i].assign;
+      if (vlog_tcheck_dly_key(vlog_target(a)) != ck)
+         continue;
+      else if (!(vlog_flags(a) & VLOG_F_TCHECK_DELAY) || !vlog_has_delay(a))
+         return true;
+
+      vlog_node_t dc = vlog_delay(a);
+      return ps_eval_const_time_ex(g, dc, vlog_value(dc), sel, false, out);
+   }
+
+   return true;
+}
+
+static void vlog_tcheck_put_delays(vlog_gen_t *g, const tcheck_layout_t *tl,
+                                   const tcheck_entry_t *ce,
+                                   mir_value_t slots_ptr, int sel)
+{
+   // A timing check which is lowered as a process finds the delay of each
+   // of its delayed signals in a variable of the instance, keyed by the
+   // node of the signal
+
+   mir_unit_t *mu = g->mu;
+   mir_type_t t_time = mir_time_type(mu);
+   mir_type_t t_offset = mir_offset_type(mu);
+
+   for (int side = 0; side < 2; side++) {
+      if (!(side == 0 ? ce->ref_dly : ce->dat_dly))
+         continue;
+
+      vlog_node_t dsig = vlog_param(ce->tc, 4 + side);
+      mir_value_t value;
+      if (!mir_is_null(slots_ptr)) {
+         const int sidx = side == 0 ? ce->ref_sig : ce->dat_sig;
+         mir_value_t p = mir_build_array_ref(
+            mu, slots_ptr, mir_const(mu, t_offset, tl->nlimit_slots + sidx));
+         value = mir_build_load(mu, p);
+      }
+      else {
+         int64_t d = 0;
+         if (!vlog_tcheck_const_delay(g, tl, dsig, sel, &d))
+            d = 0;
+         value = mir_const(mu, t_time, d);
+      }
+
+      mir_value_t var = mir_add_var(mu, t_time, MIR_NULL_STAMP,
+                                    ident_uniq("$tcdly"), 0);
+      mir_build_store(mu, var, value);
+      mir_put_object(mu, dsig, var);
+   }
+}
+
 static void vlog_lower_tcheck_stage(vlog_gen_t *g, vlog_node_t body,
                                     tree_t trans, mir_value_t tcheck_slots_ptr,
                                     hset_t **handled_out)
@@ -54413,8 +54535,7 @@ static void vlog_lower_tcheck_stage(vlog_gen_t *g, vlog_node_t body,
    const bool has_sdf_slots = !!(vlog_flags(body) & VLOG_F_SDF_TCHECK)
       && !mir_is_null(tcheck_slots_ptr);
    tcheck_layout_t tl = { 0 };
-   if (has_sdf_slots)
-      vlog_tcheck_layout_build(body, &tl);
+   vlog_tcheck_layout_build(body, &tl);
 
    const int sel = opt_get_int(OPT_DELAY_SELECT);
 
@@ -54452,6 +54573,12 @@ static void vlog_lower_tcheck_stage(vlog_gen_t *g, vlog_node_t body,
          .kind      = (uint8_t)tk,
          .lim0_slot = RT_TC_NO_SLOT,
          .lim1_slot = RT_TC_NO_SLOT,
+         .ev0_dsig  = RT_TC_NO_SLOT,
+         .ev1_dsig  = RT_TC_NO_SLOT,
+         .dly0_slot = RT_TC_NO_SLOT,
+         .dly1_slot = RT_TC_NO_SLOT,
+         .prec      = vlog_time_quantum(
+            VLOG_TIME_LOG10(vlog_time_resolve(vlog_ival(tc)))),
       };
 
       bool ok = true;
@@ -54513,17 +54640,50 @@ static void vlog_lower_tcheck_stage(vlog_gen_t *g, vlog_node_t body,
          }
       }
 
-      // Resolve limit slots (per-instance SDF) or inline constants
-      if (ok) {
-         const tcheck_entry_t *ce = NULL;
-         if (has_sdf_slots) {
-            for (unsigned k = 0; k < tl.checks.count; k++) {
-               if (tl.checks.items[k].tc == tc) {
-                  ce = &(tl.checks.items[k]);
-                  break;
-               }
+      // The delayed reference and data signals of $setuphold and $recrem
+      // with their delays (IEEE 1800-2017 31.9.1)
+      const tcheck_entry_t *ce_any = NULL;
+      for (unsigned k = 0; k < tl.checks.count; k++) {
+         if (tl.checks.items[k].tc == tc) {
+            ce_any = &(tl.checks.items[k]);
+            break;
+         }
+      }
+
+      if (ok && ce_any != NULL && ce_any->nlims == 2
+          && (ce_any->ref_dly || ce_any->dat_dly)) {
+         for (int side = 0; side < 2 && ok; side++) {
+            if (!(side == 0 ? ce_any->ref_dly : ce_any->dat_dly))
+               continue;
+
+            vlog_node_t dsig = vlog_param(tc, 4 + side);
+            const uint8_t edge = side == 0 ? ed.ev0_edge : ed.ev1_edge;
+            uint16_t *didx = side == 0 ? &ed.ev0_dsig : &ed.ev1_dsig;
+            ok = tc_add_sig(g, dsig, edge != RT_TC_EDGE_LEVEL, false, true,
+                            &sigs, didx);
+
+            if (ok && has_sdf_slots) {
+               const int sidx = side == 0 ? ce_any->ref_sig : ce_any->dat_sig;
+               const uint16_t slot = (uint16_t)(tl.nlimit_slots + sidx);
+               if (side == 0)
+                  ed.dly0_slot = slot;
+               else
+                  ed.dly1_slot = slot;
+            }
+            else if (ok) {
+               int64_t d = 0;
+               ok = vlog_tcheck_const_delay(g, &tl, dsig, sel, &d);
+               if (side == 0)
+                  ed.dly0_const = d;
+               else
+                  ed.dly1_const = d;
             }
          }
+      }
+
+      // Resolve limit slots (per-instance SDF) or inline constants
+      if (ok) {
+         const tcheck_entry_t *ce = has_sdf_slots ? ce_any : NULL;
 
          if (tk == V_TCHECK_SETUPHOLD || tk == V_TCHECK_RECREM) {
             const bool recrem = (tk == V_TCHECK_RECREM);
@@ -54566,6 +54726,11 @@ static void vlog_lower_tcheck_stage(vlog_gen_t *g, vlog_node_t body,
 
       if (!ok) {
          sigs.count = saved_sigs;
+         if (ce_any != NULL && ce_any->nlims == 2
+             && (ce_any->ref_dly || ce_any->dat_dly))
+            vlog_tcheck_put_delays(g, &tl, ce_any,
+                                   has_sdf_slots ? tcheck_slots_ptr
+                                   : MIR_NULL_VALUE, sel);
          continue;
       }
 
@@ -54662,8 +54827,7 @@ static void vlog_lower_tcheck_stage(vlog_gen_t *g, vlog_node_t body,
    ACLEAR(entries);
    ACLEAR(entry_nodes);
    ACLEAR(sigs);
-   if (has_sdf_slots)
-      vlog_tcheck_layout_free(&tl);
+   vlog_tcheck_layout_free(&tl);
 }
 
 static void vlog_lower_path_cond_deferred(mir_unit_t *mu, object_t *obj)

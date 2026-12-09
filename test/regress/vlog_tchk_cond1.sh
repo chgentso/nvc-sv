@@ -8,7 +8,10 @@ set -xe
 # between the two events of most scenarios so that each is only read at its
 # own event.  u1: timestamp condition, u2: timecheck condition, u3: both,
 # u4: negative setup limit, u5: negative hold limit, u6: $recrem.  The same
-# notifier toggles in every engine.
+# notifier toggles in every engine.  With a negative limit the check runs on
+# the delayed signals, so a condition is read at the time of the delayed
+# event (31.9.2): the clock is delayed by 0.2 in u4 and the data by 0.2 in
+# u5.
 
 unset NVC_SV_ENGINE NVC_ISLAND_FAST NVC_RTL_ISLANDS
 
@@ -39,7 +42,7 @@ module u3 (input C, D, TS, TC);
   endspecify
 endmodule
 
-// Window [0.2, 0.6) after the clock edge
+// Window (0.2, 0.6) after the clock edge: the delayed clock C_d is 0.2 late
 module u4 (input C, D, TS, TC);
   reg ntf = 0;
   wire C_d, D_d;
@@ -49,7 +52,7 @@ module u4 (input C, D, TS, TC);
   endspecify
 endmodule
 
-// Window (-0.6, -0.2) before the clock edge
+// Window (-0.6, -0.2) before the clock edge: the delayed data D_d is 0.2 late
 module u5 (input C, D, TS, TC);
   reg ntf = 0;
   wire C_d, D_d;
@@ -138,21 +141,28 @@ diff -u o.sum f.sum
 
 # Violations in picoseconds with the cell: scenarios 0-3 have the data
 # change first, 4-7 the clock edge, 8-11 both together, 12-15 the clock
-# first by 0.4, 16-19 the data first by 0.4
+# first by 0.4, 16-19 the data first by 0.4.  The conditions of u4 and u5 flip
+# at tm after the edge, which is between the undelayed events but before both
+# delayed ones in scenarios 1 and 3 of u5 (data' at -0.2 and clock at 0): u5
+# sees (ts, tc) = (1, 1) in scenario 1 and (0, 1) in scenario 3 so it reports
+# at 40000 and not at 80000.  In scenarios 4-7 of u4 the delayed clock
+# coincides with the data change at +0.2, so both conditions must hold at
+# +0.2: that is only so in scenario 5, where they flip to (1, 1) at +0.1, and
+# u4 reports at 120200 and not at 160200 as the undelayed events gave.
 cat >gold.sum <<'EOF2'
 40000 u2
+40000 u5
 60000 u1
 80000 u1
 80000 u2
 80000 u3
-80000 u5
 80000 u6
+120200 u4
 120200 u2
 140200 u1
 160200 u1
 160200 u2
 160200 u3
-160200 u4
 160200 u6
 200000 u2
 220000 u1

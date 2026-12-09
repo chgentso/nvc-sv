@@ -114,9 +114,14 @@ The `timestamp_condition` and `timecheck_condition` of `$setuphold` and
 `$recrem` (IEEE 1800-2017 31.9.2) are honoured: an event is only stored as
 the timestamp while the condition of the event that occurs first holds, a
 check is only made when the condition of the event that occurs second
-holds, and both must hold when the events are simultaneous.  They are read
-when the events of the signals in the check occur, not at the time of the
-delayed signals, which is also when the notifier toggles.
+holds, and both must hold when the events are simultaneous.  When a limit
+is negative the check runs on the delayed reference and data signals (31.9.1)
+with the same window, so the conditions are read, the violation is reported
+and the notifier toggles at the time of the later delayed event (31.9.2,
+31.9.3), after a flop built on the delayed clock has seen its clock edge.  The
+conditions are read at the end of that time step, so a condition that is a
+function of the delayed signals (`assign c = (dTE !== 1'b0);`) has followed
+them if they changed in the same step.
 
 ## Engines
 
