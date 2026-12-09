@@ -6596,19 +6596,23 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
       want_d0_mask = elab_compute_inst_d0_mask(mod, inst, ndotted, ctx);
 
    ghash_t *inst_cache = use_rparams ? mc->shared_instances : mc->instances;
-   elab_instance_t *ei = ghash_get(inst_cache, lookup_list), *chain = NULL;
+   elab_instance_t *ei = ghash_get(inst_cache, lookup_list);
+   elab_instance_t *const cache_head = ei;
+   elab_instance_t *chain = NULL;
 
-   if (sel_bind)
+   if (sel_bind) {
+      chain = cache_head;
       ei = NULL;   // The instance may have its own bound instances
+   }
    else if (own_body)
       ei = NULL;
    else if (has_ev_actuals) {
       // Each event expression gives a different body
-      chain = ei;
+      chain = cache_head;
       ei = NULL;
    }
    else if (has_iface_port) {
-      chain = ei;
+      chain = cache_head;
       ei = NULL;
    }
    else {
@@ -6616,7 +6620,7 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
       if (ei != NULL && ei->d0_mask != want_d0_mask) {
          elab_instance_t *found = NULL;
          int n_d0 = 0;
-         for (elab_instance_t *c = ei; c != NULL; c = c->chain) {
+         for (elab_instance_t *c = cache_head; c != NULL; c = c->chain) {
             if (c->d0_mask == want_d0_mask) {
                found = c;
                break;
@@ -6628,7 +6632,7 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
             ei = found;
          else if (want_d0_mask != 0 && n_d0 >= ELAB_MAX_D0_CLASSES) {
             want_d0_mask = 0;
-            for (elab_instance_t *c = ei; c != NULL; c = c->chain) {
+            for (elab_instance_t *c = cache_head; c != NULL; c = c->chain) {
                if (c->d0_mask == 0) {
                   found = c;
                   break;
@@ -6637,12 +6641,12 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
             if (found != NULL)
                ei = found;
             else {
-               chain = ei;
+               chain = cache_head;
                ei = NULL;
             }
          }
          else {
-            chain = ei;
+            chain = cache_head;
             ei = NULL;
          }
       }
@@ -6655,13 +6659,27 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
          const sdf_inst_t *sdf = elab_sdf_query(ctx->sdf, new_ctx.dotted,
                                                 mod, ei->body);
          if (elab_sdf_has_tcheck(sdf)) {
-            chain = ei;
-            ei = NULL;   // Replace cached body with an SDF-tcheck-enabled body
+            elab_instance_t *found_tc = NULL;
+            for (elab_instance_t *c = cache_head; c != NULL; c = c->chain) {
+               if (c->d0_mask == want_d0_mask
+                   && (vlog_flags(c->body) & VLOG_F_SDF_TCHECK)) {
+                  found_tc = c;
+                  break;
+               }
+            }
+            if (found_tc != NULL)
+               ei = found_tc;
+            else {
+               chain = cache_head;
+               ei = NULL;   // Replace cached body with an SDF-tcheck-enabled body
+            }
          }
       }
    }
 
    if (!elab_can_clone_instance(ei, &new_ctx)) {
+      if (!own_body && chain == NULL)
+         chain = cache_head;
       ident_t id = ident_sprintf("%s#%d", istr(vlog_ident(mod)), mc->unique);
 
       const int base_errors = error_count();
