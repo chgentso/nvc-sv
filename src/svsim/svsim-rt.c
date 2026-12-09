@@ -541,16 +541,34 @@ typedef struct {
    uint32_t elem;
 } svsim_touch_t;
 
-// Pending update of a one-bit net written by a delayed continuous
-// assignment (x_svsim_delay)
+#define SVSIM_DLY_VALID  (1u << 0)
+#define SVSIM_DLY_DRIVEN (1u << 1)
+#define SVSIM_DLY_DEEP   (1u << 2)
+
+// Pending update queue of a one-bit net (or one bit of a multi-bit vector
+// net): inline head plus optional pooled overflow chain sorted by `due`.
 typedef struct {
-   uint64_t due;        // Time of the update
-   uint8_t  bits;       // Its value, b << 1 | a
-   uint8_t  valid;
-   uint8_t  driven;     // An update was made: the net has the value of
-                        // the driver (before, its initial value differs
-                        // from every value the driver gives it)
+   uint64_t due;        // Time of the earliest pending update
+   uint32_t ovf;        // Pool index + 1 of next pending entry, or 0
+   uint8_t  bits;       // Value (b << 1 | a) of earliest pending update
+   uint8_t  flags;      // SVSIM_DLY_*
+   uint8_t  drv_bits;   // Last driven value (for force/release restore)
+   uint8_t  pad;
 } svsim_delay_t;
+
+_Static_assert(sizeof(svsim_delay_t) == 16, "svsim_delay_t must be 16 bytes");
+
+typedef struct {
+   uint64_t due;
+   uint32_t next;       // Pool index + 1, or 0
+   uint8_t  bits;
+   uint8_t  pad[3];
+} svsim_dly_ovf_t;
+
+typedef struct {
+   uint32_t net;        // Global net id (width > 1)
+   uint32_t bit;        // Bit index in svsim LSB-first order (0..width-1)
+} svsim_dly_vec_t;
 
 // A non-blocking assignment with an intra-assignment delay
 // (x_svsim_nba_delay) waiting for its time step or, in that time step, for
@@ -564,13 +582,11 @@ typedef struct {
    uint64_t a, b;       // Their values, bit 0 for bit lsb
 } svsim_dnba_t;
 
-// The nets with an update due at one time: one kernel timeout each
+// The nets with an update due at one time: pooled inside svsim's min-heap
 typedef struct _svsim_dslot {
-   rt_svsim_mgr_t       *mgr;
-   uint64_t              when;
-   A(uint32_t)           nets;
-   A(svsim_dnba_t)       nbas;   // Delayed non-blocking assignments, in order
-   struct _svsim_dslot  *all_next, **all_prev;   // Slots waiting for a timeout
+   uint64_t        when;
+   A(uint32_t)     nets;   // Delay queue ids (0..nnets-1 for 1-bit, >=nnets for vec)
+   A(svsim_dnba_t) nbas;   // Delayed non-blocking assignments, in order
 } svsim_dslot_t;
 
 typedef struct _svsim_census svsim_census_t;   // svsim-census-rt.h
@@ -881,14 +897,33 @@ struct _rt_svsim_mgr {
 
    svsim_census_t *cen;          // NVC_SVSIM_CENSUS, else NULL
 
-   // Delayed continuous assignments (x_svsim_delay)
-   svsim_delay_t  *dly;          // [nnets] pending update, or NULL
-   ihash_t        *dly_slots;    // Time -> svsim_dslot_t with a timeout
-   svsim_dslot_t  *dly_last_slot;// Cached slot for the most recent timestamp
-   svsim_dslot_t  *dly_free_slot;// Reusable slot buffer across time steps
-   svsim_dslot_t  *dly_waiting;  // Every slot waiting for its timeout
-   uint64_t        n_dly_sched;  // Updates scheduled
-   uint64_t        n_dly_commit; // Updates made
+   // Delayed updates (x_svsim_delay & hosted stages) + pooled min-heap
+   svsim_delay_t   *dly;           // [dly_cap] pending update queues, or NULL
+   uint32_t         dly_cnt;       // Active queue slots (nnets + dly_vec_cnt)
+   uint32_t         dly_cap;
+   svsim_dly_vec_t *dly_vec;       // [dly_vec_cnt] mapping for q >= nnets
+   uint32_t         dly_vec_cnt;
+   uint32_t         dly_vec_cap;
+   svsim_dly_ovf_t *dly_ovf;       // Pooled overflow nodes for depth > 1
+   uint32_t         dly_ovf_cnt;
+   uint32_t         dly_ovf_cap;
+   uint32_t         dly_ovf_free;  // Freelist head (index + 1, or 0)
+   svsim_dslot_t  **dly_heap;      // Min-heap of active time slots by `when`
+   uint32_t         dly_heap_cnt;
+   uint32_t         dly_heap_cap;
+   svsim_dslot_t  **dly_pool;      // Recycled empty time slots
+   uint32_t         dly_pool_cnt;
+   uint32_t         dly_pool_cap;
+   svsim_dslot_t   *dly_last_slot; // Cached slot for the most recent timestamp
+   ihash_t         *dly_slot_map;  // Optional map when heap_cnt > 16
+   uint64_t         dly_armed_when;// Earliest time armed with kernel timeout
+   bool             dly_armed;     // True if a kernel timeout is armed
+   uint64_t         n_dly_sched;   // Updates scheduled
+   uint64_t         n_dly_cancel;  // Pending entries cancelled/rejected
+   uint64_t         n_dly_commit;  // Updates matured
+   uint64_t         n_dly_after0;  // Zero-delay immediate stores
+   uint64_t         n_dly_deep;    // Schedules resulting in depth > 1
+   uint32_t         dly_max_depth; // Max pending queue depth observed
 
    // Delayed non-blocking assignments (x_svsim_nba_delay) of this time
    // step, made in its non-blocking region
@@ -3172,37 +3207,269 @@ void x_svsim_glitch(svsim_inst_ctx_t *ctx, uint32_t local)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-// Delayed continuous assignments
+// Unified delayed-update primitive (D1) & pooled min-heap (D2)
 
-// Stores bits (b << 1 | a) in one-bit net g and marks it as a store of
-// its writer would.  The first update of the driver is an event even if
-// the value is the initial value of the net, as for the kernel driver
-static void svsim_delay_store(rt_svsim_mgr_t *mgr, uint32_t g, uint8_t bits)
+static void svsim_dly_ensure(rt_svsim_mgr_t *mgr, uint32_t need)
 {
-   svsim_delay_t *d = &(mgr->dly[g]);
-   const bool first = !d->driven;
-   d->driven = 1;
+   if (likely(mgr->dly != NULL && need <= mgr->dly_cap))
+      return;
+   uint32_t ncap = MAX(mgr->nnets, 16u);
+   while (ncap < need)
+      ncap *= 2;
+   mgr->dly = xrealloc_array(mgr->dly, ncap, sizeof(svsim_delay_t));
+   memset(mgr->dly + mgr->dly_cap, 0,
+          (ncap - mgr->dly_cap) * sizeof(svsim_delay_t));
+   mgr->dly_cap = ncap;
+   if (mgr->dly_cnt < mgr->nnets)
+      mgr->dly_cnt = mgr->nnets;
+}
 
-   uint64_t a = bits & 1, b = bits >> 1;
-   if (unlikely(svsim_has_sens(mgr, g)) && !mgr->in_reset)
-      svsim_sens_note(mgr, g, &a, &b);
-   if (!svsim_store_words(net_a(mgr, g), net_b(mgr, g), &a, &b, 1, 1,
-                          false)) {
+static inline uint32_t svsim_dly_alloc_ovf(rt_svsim_mgr_t *mgr)
+{
+   if (mgr->dly_ovf_free != 0) {
+      const uint32_t idx = mgr->dly_ovf_free - 1;
+      mgr->dly_ovf_free = mgr->dly_ovf[idx].next;
+      mgr->dly_ovf[idx].next = 0;
+      return idx + 1;
+   }
+   if (mgr->dly_ovf_cnt == mgr->dly_ovf_cap) {
+      mgr->dly_ovf_cap = MAX(mgr->dly_ovf_cap * 2, 64u);
+      mgr->dly_ovf = xrealloc_array(mgr->dly_ovf, mgr->dly_ovf_cap,
+                                    sizeof(svsim_dly_ovf_t));
+   }
+   const uint32_t idx = mgr->dly_ovf_cnt++;
+   mgr->dly_ovf[idx].next = 0;
+   return idx + 1;
+}
+
+static inline void svsim_dly_free_ovf_chain(rt_svsim_mgr_t *mgr, uint32_t head)
+{
+   while (head != 0) {
+      const uint32_t idx = head - 1;
+      const uint32_t next = mgr->dly_ovf[idx].next;
+      mgr->dly_ovf[idx].next = mgr->dly_ovf_free;
+      mgr->dly_ovf_free = head;
+      mgr->n_dly_cancel++;
+      head = next;
+   }
+}
+
+// Stores bits (b << 1 | a) in one-bit net g (q < nnets) or one bit of a
+// vector net (q >= nnets) and marks it as a store of its writer would.
+// The first update of the driver is an event even if the value is the
+// initial value of the net, as for the kernel driver.
+static void svsim_delay_store(rt_svsim_mgr_t *mgr, uint32_t q, uint8_t bits)
+{
+   svsim_delay_t *d = &(mgr->dly[q]);
+   const bool first = !(d->flags & SVSIM_DLY_DRIVEN);
+   d->flags |= SVSIM_DLY_DRIVEN;
+   d->drv_bits = bits;
+
+   if (likely(q < mgr->nnets)) {
+      const uint32_t g = q;
+      if (unlikely(mgr->hot[g].flags & SVSIM_NET_FORCED))
+         return;
+
+      uint64_t a = bits & 1, b = bits >> 1;
+      if (unlikely(svsim_has_sens(mgr, g)) && !mgr->in_reset)
+         svsim_sens_note(mgr, g, &a, &b);
+      if (!svsim_store_words(net_a(mgr, g), net_b(mgr, g), &a, &b, 1, 1,
+                             false)) {
+         const svsim_net_t *n = &(mgr->nets[g]);
+         if (first && n->sig != NULL && mgr->model != NULL && !mgr->in_reset) {
+            svsim_mark(mgr, g);
+            model_svsim_t0_event(mgr->model, n->sig, n->sig_off, 1);
+         }
+         return;
+      }
+      if (unlikely(svsim_tracing()))
+         svsim_trace_net(mgr, "delayed update", g);
+      svsim_mark(mgr, g);
+      return;
+   }
+
+   const svsim_dly_vec_t *dv = &(mgr->dly_vec[q - mgr->nnets]);
+   const uint32_t g = dv->net;
+   const uint32_t bit = dv->bit;
+   const svsim_hotrec_t *h = &(mgr->hot[g]);
+   if (unlikely(h->flags & SVSIM_NET_FORCED))
+      return;
+
+   const uint32_t w = bit >> 6;
+   const uint32_t sh = bit & 63;
+   const uint64_t mask = UINT64_C(1) << sh;
+   uint64_t *na = net_a(mgr, g);
+   uint64_t *nb = net_b(mgr, g);
+   const uint8_t cur = (uint8_t)(((na[w] >> sh) & 1u)
+                                 | (((nb[w] >> sh) & 1u) << 1));
+   if (bits == cur) {
       const svsim_net_t *n = &(mgr->nets[g]);
       if (first && n->sig != NULL && mgr->model != NULL && !mgr->in_reset) {
          svsim_mark(mgr, g);
-         model_svsim_t0_event(mgr->model, n->sig, n->sig_off, 1);
+         model_svsim_t0_event(mgr->model, n->sig,
+                              n->sig_off + (h->width - 1 - bit), 1);
       }
       return;
    }
+
+   const uint64_t new_a = (na[w] & ~mask) | ((uint64_t)(bits & 1u) << sh);
+   const uint64_t new_b = (nb[w] & ~mask) | ((uint64_t)((bits >> 1) & 1u) << sh);
+   if (unlikely(svsim_has_sens(mgr, g)) && !mgr->in_reset) {
+      uint64_t *ta LOCAL = xmalloc_array(h->nwords * 2, sizeof(uint64_t));
+      memcpy(ta, na, h->nwords * sizeof(uint64_t));
+      memcpy(ta + h->nwords, nb, h->nwords * sizeof(uint64_t));
+      ta[w] = new_a;
+      ta[h->nwords + w] = new_b;
+      svsim_sens_note(mgr, g, ta, ta + h->nwords);
+   }
+   na[w] = new_a;
+   nb[w] = new_b;
    if (unlikely(svsim_tracing()))
       svsim_trace_net(mgr, "delayed update", g);
    svsim_mark(mgr, g);
 }
 
-static inline uint8_t svsim_delay_cur(rt_svsim_mgr_t *mgr, uint32_t g)
+static inline uint8_t svsim_delay_cur(rt_svsim_mgr_t *mgr, uint32_t q)
 {
-   return (net_a(mgr, g)[0] & 1) | ((net_b(mgr, g)[0] & 1) << 1);
+   if (likely(q < mgr->nnets))
+      return (uint8_t)((net_a(mgr, q)[0] & 1u)
+                       | ((net_b(mgr, q)[0] & 1u) << 1));
+   const svsim_dly_vec_t *dv = &(mgr->dly_vec[q - mgr->nnets]);
+   const uint32_t w = dv->bit >> 6, sh = dv->bit & 63;
+   return (uint8_t)(((net_a(mgr, dv->net)[w] >> sh) & 1u)
+                    | (((net_b(mgr, dv->net)[w] >> sh) & 1u) << 1));
+}
+
+static void svsim_dheap_push(rt_svsim_mgr_t *mgr, svsim_dslot_t *ds)
+{
+   if (mgr->dly_heap_cnt == mgr->dly_heap_cap) {
+      mgr->dly_heap_cap = MAX(mgr->dly_heap_cap * 2, 16u);
+      mgr->dly_heap = xrealloc_array(mgr->dly_heap, mgr->dly_heap_cap,
+                                     sizeof(svsim_dslot_t *));
+   }
+   uint32_t i = mgr->dly_heap_cnt++;
+   while (i > 0) {
+      const uint32_t p = (i - 1) >> 1;
+      if (mgr->dly_heap[p]->when <= ds->when)
+         break;
+      mgr->dly_heap[i] = mgr->dly_heap[p];
+      i = p;
+   }
+   mgr->dly_heap[i] = ds;
+
+   if (mgr->dly_slot_map != NULL)
+      ihash_put(mgr->dly_slot_map, ds->when, ds);
+   else if (mgr->dly_heap_cnt > 16) {
+      mgr->dly_slot_map = ihash_new(64);
+      for (uint32_t k = 0; k < mgr->dly_heap_cnt; k++)
+         ihash_put(mgr->dly_slot_map, mgr->dly_heap[k]->when, mgr->dly_heap[k]);
+   }
+}
+
+static svsim_dslot_t *svsim_dheap_pop(rt_svsim_mgr_t *mgr)
+{
+   assert(mgr->dly_heap_cnt > 0);
+   svsim_dslot_t *top = mgr->dly_heap[0];
+   if (mgr->dly_slot_map != NULL)
+      ihash_put(mgr->dly_slot_map, top->when, NULL);
+
+   const uint32_t n = --mgr->dly_heap_cnt;
+   if (n > 0) {
+      svsim_dslot_t *last = mgr->dly_heap[n];
+      uint32_t i = 0;
+      for (;;) {
+         uint32_t l = 2 * i + 1;
+         if (l >= n)
+            break;
+         uint32_t r = l + 1;
+         uint32_t s = (r < n && mgr->dly_heap[r]->when < mgr->dly_heap[l]->when)
+            ? r : l;
+         if (last->when <= mgr->dly_heap[s]->when)
+            break;
+         mgr->dly_heap[i] = mgr->dly_heap[s];
+         i = s;
+      }
+      mgr->dly_heap[i] = last;
+   }
+   return top;
+}
+
+static void svsim_dslot_recycle(rt_svsim_mgr_t *mgr, svsim_dslot_t *ds)
+{
+   ds->nets.count = 0;
+   ds->nbas.count = 0;
+   if (mgr->dly_pool_cnt < 64) {
+      if (mgr->dly_pool_cnt == mgr->dly_pool_cap) {
+         mgr->dly_pool_cap = MAX(mgr->dly_pool_cap * 2, 16u);
+         mgr->dly_pool = xrealloc_array(mgr->dly_pool, mgr->dly_pool_cap,
+                                        sizeof(svsim_dslot_t *));
+      }
+      mgr->dly_pool[mgr->dly_pool_cnt++] = ds;
+   }
+   else {
+      ACLEAR(ds->nets);
+      ACLEAR(ds->nbas);
+      free(ds);
+   }
+}
+
+static void svsim_delay_timeout_cb(rt_model_t *m, void *arg);
+
+static inline void svsim_dly_arm_earliest(rt_svsim_mgr_t *mgr)
+{
+   if (mgr->model == NULL || mgr->dly_heap_cnt == 0)
+      return;
+   const uint64_t next_when = mgr->dly_heap[0]->when;
+   if (!mgr->dly_armed || next_when < mgr->dly_armed_when) {
+      mgr->dly_armed = true;
+      mgr->dly_armed_when = next_when;
+      model_set_timeout_cb(mgr->model, next_when, svsim_delay_timeout_cb, mgr);
+   }
+}
+
+void rt_svsim_delay_pop_due(rt_svsim_mgr_t *mgr, uint64_t now)
+{
+   if (mgr->dly_heap_cnt == 0 || mgr->dly_heap[0]->when > now)
+      return;
+
+   if (mgr->finished)
+      svsim_snapshot_shadows(mgr);
+
+   while (mgr->dly_heap_cnt > 0 && mgr->dly_heap[0]->when <= now) {
+      svsim_dslot_t *ds = svsim_dheap_pop(mgr);
+      if (mgr->dly_last_slot == ds)
+         mgr->dly_last_slot = NULL;
+
+      if (mgr->finished) {
+         const uint64_t slot_when = ds->when;
+         for (unsigned i = 0; i < ds->nets.count; i++) {
+            const uint32_t q = ds->nets.items[i];
+            svsim_delay_t *d = &(mgr->dly[q]);
+            if (!(d->flags & SVSIM_DLY_VALID) || d->due != slot_when)
+               continue;   // Replaced, cancelled or made already
+            const uint8_t bits = d->bits;
+            if (d->ovf == 0)
+               d->flags &= ~(SVSIM_DLY_VALID | SVSIM_DLY_DEEP);
+            else {
+               const uint32_t idx = d->ovf - 1;
+               svsim_dly_ovf_t *ov = &(mgr->dly_ovf[idx]);
+               d->due  = ov->due;
+               d->bits = ov->bits;
+               d->ovf  = ov->next;
+               if (d->ovf == 0)
+                  d->flags &= ~SVSIM_DLY_DEEP;
+               ov->next = mgr->dly_ovf_free;
+               mgr->dly_ovf_free = idx + 1;
+            }
+            mgr->n_dly_commit++;
+            svsim_delay_store(mgr, q, bits);
+         }
+         for (unsigned i = 0; i < ds->nbas.count; i++)
+            APUSH(mgr->dnba_due, ds->nbas.items[i]);
+      }
+
+      svsim_dslot_recycle(mgr, ds);
+   }
 }
 
 static void svsim_delay_timeout_cb(rt_model_t *m, void *arg)
@@ -3212,108 +3479,252 @@ static void svsim_delay_timeout_cb(rt_model_t *m, void *arg)
    // the driver of the net, and the slots of this delta cycle propagate
    // them.  The delayed non-blocking assignments wait for the non-blocking
    // region of the time step (svsim_commit_body), as the kernel's do.
-   svsim_dslot_t *ds = arg;
-   rt_svsim_mgr_t *mgr = ds->mgr;
-   ihash_put(mgr->dly_slots, ds->when, NULL);
-   if (mgr->dly_last_slot == ds)
-      mgr->dly_last_slot = NULL;
-
-   *(ds->all_prev) = ds->all_next;
-   if (ds->all_next != NULL)
-      ds->all_next->all_prev = ds->all_prev;
-
-   if (mgr->finished) {
-      svsim_snapshot_shadows(mgr);
-      for (unsigned i = 0; i < ds->nets.count; i++) {
-         const uint32_t g = ds->nets.items[i];
-         svsim_delay_t *d = &(mgr->dly[g]);
-         if (!d->valid || d->due != ds->when)
-            continue;   // Replaced, cancelled or made already
-         d->valid = 0;
-         mgr->n_dly_commit++;
-         svsim_delay_store(mgr, g, d->bits);
-      }
-      for (unsigned i = 0; i < ds->nbas.count; i++)
-         APUSH(mgr->dnba_due, ds->nbas.items[i]);
-   }
-
-   if (mgr->dly_free_slot == NULL) {
-      ds->nets.count = 0;
-      ds->nbas.count = 0;
-      mgr->dly_free_slot = ds;
-   }
-   else {
-      ACLEAR(ds->nets);
-      ACLEAR(ds->nbas);
-      free(ds);
-   }
+   rt_svsim_mgr_t *mgr = arg;
+   const uint64_t now = model_now(m, NULL);
+   if (mgr->dly_armed && mgr->dly_armed_when == now)
+      mgr->dly_armed = false;
+   rt_svsim_delay_pop_due(mgr, now);
+   svsim_dly_arm_earliest(mgr);
 }
 
-// The slot of the updates due at time WHEN, with a kernel timeout
+// The slot of the updates due at time WHEN inside svsim's pooled min-heap
 static svsim_dslot_t *svsim_dslot_get(rt_svsim_mgr_t *mgr, uint64_t when)
 {
    svsim_dslot_t *ds = mgr->dly_last_slot;
    if (likely(ds != NULL && ds->when == when))
       return ds;
 
-   if (mgr->dly_slots == NULL)
-      mgr->dly_slots = ihash_new(64);
-   ds = ihash_get(mgr->dly_slots, when);
-   if (ds == NULL) {
-      if (mgr->dly_free_slot != NULL) {
-         ds = mgr->dly_free_slot;
-         mgr->dly_free_slot = NULL;
-         ds->nets.count = 0;
-         ds->nbas.count = 0;
+   if (mgr->dly_slot_map != NULL)
+      ds = ihash_get(mgr->dly_slot_map, when);
+   else {
+      ds = NULL;
+      for (uint32_t i = 0; i < mgr->dly_heap_cnt; i++) {
+         if (mgr->dly_heap[i]->when == when) {
+            ds = mgr->dly_heap[i];
+            break;
+         }
       }
+   }
+
+   if (ds == NULL) {
+      if (mgr->dly_pool_cnt > 0)
+         ds = mgr->dly_pool[--mgr->dly_pool_cnt];
       else
          ds = xcalloc(sizeof(svsim_dslot_t));
-      ds->mgr  = mgr;
       ds->when = when;
-      ds->all_next = mgr->dly_waiting;
-      ds->all_prev = &(mgr->dly_waiting);
-      if (mgr->dly_waiting != NULL)
-         mgr->dly_waiting->all_prev = &(ds->all_next);
-      mgr->dly_waiting = ds;
-      ihash_put(mgr->dly_slots, when, ds);
-      model_set_timeout_cb(mgr->model, when, svsim_delay_timeout_cb, ds);
+      ds->nets.count = 0;
+      ds->nbas.count = 0;
+      svsim_dheap_push(mgr, ds);
+      svsim_dly_arm_earliest(mgr);
    }
    mgr->dly_last_slot = ds;
    return ds;
 }
 
-static inline void svsim_delay_direct(rt_svsim_mgr_t *mgr, uint32_t g,
-                                      uint8_t bits, int64_t after)
+// Unified delayed-update schedule mirroring insert_transaction / sched_driver:
+//   - after <= 0: drop all pending entries and store immediately.
+//   - after > 0: clamp reject to [0, after]; let when = now + after,
+//     cut = when - reject. Drop pending entries at >= when and entries in
+//     [cut, when) with value != bits; append (when, bits) if distinct from
+//     the surviving tail (or from current value when queue is empty and driven).
+static void svsim_delay_sched_at(rt_svsim_mgr_t *mgr, uint32_t q, uint8_t bits,
+                                 uint64_t now, int64_t after, int64_t reject)
 {
-   bits &= 3;
+   bits &= 3u;
+   svsim_dly_ensure(mgr, q + 1);
+   svsim_delay_t *d = &(mgr->dly[q]);
 
-   if (unlikely(mgr->dly == NULL))
-      mgr->dly = xcalloc_array(MAX(mgr->nnets, 1), sizeof(svsim_delay_t));
-
-   svsim_delay_t *d = &(mgr->dly[g]);
-
-   // The kernel driver keeps a pending update with the same value (its
-   // earlier time stands) and deletes one with another value (inertial
-   // delay with the pulse limit equal to the delay, insert_transaction)
-   if (d->valid && d->bits == bits)
-      return;
-
-   d->valid = 0;
-   if (d->driven && bits == svsim_delay_cur(mgr, g))
-      return;   // Its update would change nothing
-
-   if (after <= 0 || mgr->model == NULL) {
-      svsim_delay_store(mgr, g, bits);   // Same time step
+   if (after <= 0) {
+      if (d->flags & SVSIM_DLY_VALID) {
+         mgr->n_dly_cancel++;
+         if (d->ovf != 0) {
+            svsim_dly_free_ovf_chain(mgr, d->ovf);
+            d->ovf = 0;
+         }
+         d->flags &= ~(SVSIM_DLY_VALID | SVSIM_DLY_DEEP);
+      }
+      mgr->n_dly_after0++;
+      svsim_delay_store(mgr, q, bits);
       return;
    }
 
-   const uint64_t when = model_now(mgr->model, NULL) + after;
-   d->valid = 1;
-   d->bits  = bits;
-   d->due   = when;
-   mgr->n_dly_sched++;
+   const uint64_t when = now + (uint64_t)after;
+   const uint64_t rej = (reject < 0 || reject > after)
+      ? (uint64_t)after : (uint64_t)reject;
+   const uint64_t cut = when - rej;
 
-   APUSH(svsim_dslot_get(mgr, when)->nets, g);
+   // Fast path: empty queue
+   if (!(d->flags & SVSIM_DLY_VALID)) {
+      if ((d->flags & SVSIM_DLY_DRIVEN) && bits == svsim_delay_cur(mgr, q))
+         return;
+      d->due   = when;
+      d->bits  = bits;
+      d->flags |= SVSIM_DLY_VALID;
+      mgr->n_dly_sched++;
+      if (mgr->dly_max_depth < 1)
+         mgr->dly_max_depth = 1;
+      APUSH(svsim_dslot_get(mgr, when)->nets, q);
+      return;
+   }
+
+   // Fast path: single pending entry (no overflow chain)
+   if (likely(d->ovf == 0)) {
+      if (d->due >= when || (d->due >= cut && d->bits != bits)) {
+         // Existing entry is dropped or pulse-rejected
+         mgr->n_dly_cancel++;
+         if ((d->flags & SVSIM_DLY_DRIVEN) && bits == svsim_delay_cur(mgr, q)) {
+            d->flags &= ~SVSIM_DLY_VALID;
+            return;
+         }
+         d->due  = when;
+         d->bits = bits;
+         mgr->n_dly_sched++;
+         APUSH(svsim_dslot_get(mgr, when)->nets, q);
+         return;
+      }
+      // Existing entry (d->due < when) survives
+      if (d->bits == bits)
+         return;   // Tail already has value `bits`; earlier time stands
+
+      // Depth becomes 2 (PATHPULSE r < after)
+      const uint32_t ov_id = svsim_dly_alloc_ovf(mgr);
+      svsim_dly_ovf_t *ov = &(mgr->dly_ovf[ov_id - 1]);
+      ov->due  = when;
+      ov->bits = bits;
+      ov->next = 0;
+      d->ovf   = ov_id;
+      d->flags |= SVSIM_DLY_DEEP;
+      mgr->n_dly_sched++;
+      mgr->n_dly_deep++;
+      if (mgr->dly_max_depth < 2)
+         mgr->dly_max_depth = 2;
+      APUSH(svsim_dslot_get(mgr, when)->nets, q);
+      return;
+   }
+
+   // General deep path (d->ovf != 0): filter inline head + overflow chain
+   bool head_kept = false;
+   uint32_t ov_cur = d->ovf;
+   d->ovf = 0;
+
+   // Check inline head
+   if (d->due < when && !(d->due >= cut && d->bits != bits)) {
+      head_kept = true;
+   }
+   else {
+      mgr->n_dly_cancel++;
+      if (d->due >= when) {
+         svsim_dly_free_ovf_chain(mgr, ov_cur);
+         ov_cur = 0;
+      }
+   }
+
+   uint32_t kept_tail = 0;   // 1-based ovf index of tail, or 0 if tail is inline head
+   uint32_t depth = head_kept ? 1u : 0u;
+   uint8_t tail_bits = head_kept ? d->bits : 0u;
+
+   while (ov_cur != 0) {
+      const uint32_t idx = ov_cur - 1;
+      svsim_dly_ovf_t *ov = &(mgr->dly_ovf[idx]);
+      const uint32_t next = ov->next;
+
+      if (ov->due >= when) {
+         svsim_dly_free_ovf_chain(mgr, ov_cur);
+         break;
+      }
+      if (ov->due >= cut && ov->bits != bits) {
+         ov->next = mgr->dly_ovf_free;
+         mgr->dly_ovf_free = ov_cur;
+         mgr->n_dly_cancel++;
+         ov_cur = next;
+         continue;
+      }
+
+      // Keep this node
+      if (!head_kept) {
+         d->due  = ov->due;
+         d->bits = ov->bits;
+         head_kept = true;
+         tail_bits = ov->bits;
+         depth = 1;
+         ov->next = mgr->dly_ovf_free;
+         mgr->dly_ovf_free = ov_cur;
+      }
+      else {
+         ov->next = 0;
+         if (kept_tail == 0)
+            d->ovf = ov_cur;
+         else
+            mgr->dly_ovf[kept_tail - 1].next = ov_cur;
+         kept_tail = ov_cur;
+         tail_bits = ov->bits;
+         depth++;
+      }
+      ov_cur = next;
+   }
+
+   if (!head_kept) {
+      d->flags &= ~(SVSIM_DLY_VALID | SVSIM_DLY_DEEP);
+      if ((d->flags & SVSIM_DLY_DRIVEN) && bits == svsim_delay_cur(mgr, q))
+         return;
+      d->due   = when;
+      d->bits  = bits;
+      d->flags |= SVSIM_DLY_VALID;
+      mgr->n_dly_sched++;
+      if (mgr->dly_max_depth < 1)
+         mgr->dly_max_depth = 1;
+      APUSH(svsim_dslot_get(mgr, when)->nets, q);
+      return;
+   }
+
+   if (tail_bits == bits) {
+      if (d->ovf == 0)
+         d->flags &= ~SVSIM_DLY_DEEP;
+      return;
+   }
+
+   const uint32_t new_id = svsim_dly_alloc_ovf(mgr);
+   svsim_dly_ovf_t *nov = &(mgr->dly_ovf[new_id - 1]);
+   nov->due  = when;
+   nov->bits = bits;
+   nov->next = 0;
+   if (kept_tail == 0)
+      d->ovf = new_id;
+   else
+      mgr->dly_ovf[kept_tail - 1].next = new_id;
+   d->flags |= SVSIM_DLY_DEEP;
+   depth++;
+   mgr->n_dly_sched++;
+   mgr->n_dly_deep++;
+   if (depth > mgr->dly_max_depth)
+      mgr->dly_max_depth = depth;
+   APUSH(svsim_dslot_get(mgr, when)->nets, q);
+}
+
+static inline void svsim_delay_direct(rt_svsim_mgr_t *mgr, uint32_t g,
+                                      uint8_t bits, int64_t after)
+{
+   if (after <= 0 || mgr->model == NULL) {
+      svsim_delay_sched_at(mgr, g, bits, 0, 0, 0);
+      return;
+   }
+   const uint64_t now = model_now(mgr->model, NULL);
+   svsim_delay_sched_at(mgr, g, bits, now, after, after);
+}
+
+void rt_svsim_delay_sched_test(rt_svsim_mgr_t *mgr, uint32_t g, uint8_t bits,
+                               uint64_t now, int64_t after, int64_t reject)
+{
+   svsim_delay_sched_at(mgr, g, bits, now, after, reject);
+}
+
+bool rt_svsim_delay_next_due(const rt_svsim_mgr_t *mgr, uint64_t *when_out)
+{
+   if (mgr->dly_heap_cnt == 0)
+      return false;
+   if (when_out != NULL)
+      *when_out = mgr->dly_heap[0]->when;
+   return true;
 }
 
 void x_svsim_delay(svsim_inst_ctx_t *ctx, uint32_t local, uint8_t bits,
@@ -3462,29 +3873,43 @@ static void svsim_apply_dnbas(rt_svsim_mgr_t *mgr)
 
 static void svsim_delay_free(rt_svsim_mgr_t *mgr)
 {
-   // The kernel frees the timeouts of the slots still waiting but not the
-   // slots
-   for (svsim_dslot_t *ds = mgr->dly_waiting, *next; ds != NULL; ds = next) {
-      next = ds->all_next;
+   for (uint32_t i = 0; i < mgr->dly_heap_cnt; i++) {
+      svsim_dslot_t *ds = mgr->dly_heap[i];
       ACLEAR(ds->nets);
       ACLEAR(ds->nbas);
       free(ds);
    }
-   mgr->dly_waiting = NULL;
+   free(mgr->dly_heap);
+   mgr->dly_heap = NULL;
+   mgr->dly_heap_cnt = mgr->dly_heap_cap = 0;
+
+   for (uint32_t i = 0; i < mgr->dly_pool_cnt; i++) {
+      svsim_dslot_t *ds = mgr->dly_pool[i];
+      ACLEAR(ds->nets);
+      ACLEAR(ds->nbas);
+      free(ds);
+   }
+   free(mgr->dly_pool);
+   mgr->dly_pool = NULL;
+   mgr->dly_pool_cnt = mgr->dly_pool_cap = 0;
 
    free(mgr->dly);
    mgr->dly = NULL;
+   mgr->dly_cnt = mgr->dly_cap = 0;
+   free(mgr->dly_vec);
+   mgr->dly_vec = NULL;
+   mgr->dly_vec_cnt = mgr->dly_vec_cap = 0;
+   free(mgr->dly_ovf);
+   mgr->dly_ovf = NULL;
+   mgr->dly_ovf_cnt = mgr->dly_ovf_cap = mgr->dly_ovf_free = 0;
    mgr->dly_last_slot = NULL;
-   if (mgr->dly_free_slot != NULL) {
-      ACLEAR(mgr->dly_free_slot->nets);
-      ACLEAR(mgr->dly_free_slot->nbas);
-      free(mgr->dly_free_slot);
-      mgr->dly_free_slot = NULL;
-   }
+   mgr->dly_armed = false;
+   mgr->dly_armed_when = 0;
+
    ACLEAR(mgr->dnba_due);
-   if (mgr->dly_slots != NULL) {
-      ihash_free(mgr->dly_slots);
-      mgr->dly_slots = NULL;
+   if (mgr->dly_slot_map != NULL) {
+      ihash_free(mgr->dly_slot_map);
+      mgr->dly_slot_map = NULL;
    }
 }
 

@@ -150,6 +150,12 @@ uint32_t rt_svsim_cone_rank(rt_svsim_mgr_t *mgr, svsim_inst_ctx_t *ctx,
                             uint32_t local_cone);
 void rt_svsim_get_stats(rt_svsim_mgr_t *mgr, rt_svsim_stats_t *st);
 
+// Unit-test entry points for the unified delayed-update queue & min-heap
+void rt_svsim_delay_sched_test(rt_svsim_mgr_t *mgr, uint32_t g, uint8_t bits,
+                               uint64_t now, int64_t after, int64_t reject);
+bool rt_svsim_delay_next_due(const rt_svsim_mgr_t *mgr, uint64_t *when_out);
+void rt_svsim_delay_pop_due(rt_svsim_mgr_t *mgr, uint64_t now);
+
 // Time zero (model.c reset_scope/reset loop)
 void rt_svsim_reset(rt_model_t *m, rt_svsim_mgr_t *mgr);
 bool rt_svsim_eval_reset(rt_model_t *m, rt_svsim_mgr_t *mgr, bool first,

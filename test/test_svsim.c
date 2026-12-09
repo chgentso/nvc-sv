@@ -4043,6 +4043,230 @@ START_TEST(test_rt_slink_diff_dispatch)
 }
 END_TEST
 
+typedef struct _ref_tx {
+   uint64_t        when;
+   uint8_t         val;
+   struct _ref_tx *next;
+} ref_tx_t;
+
+typedef struct {
+   uint8_t   cur;
+   bool      driven;
+   ref_tx_t *head;
+} ref_drv_t;
+
+static void ref_drv_clear(ref_drv_t *d)
+{
+   for (ref_tx_t *it = d->head, *nx; it != NULL; it = nx) {
+      nx = it->next;
+      free(it);
+   }
+   d->head = NULL;
+}
+
+static void ref_drv_sched(ref_drv_t *d, uint8_t val, uint64_t now,
+                          int64_t after, int64_t reject,
+                          bool *ev_out)
+{
+   val &= 3u;
+   *ev_out = false;
+   if (after <= 0) {
+      ref_drv_clear(d);
+      const bool first = !d->driven;
+      d->driven = true;
+      if (d->cur != val || first) {
+         d->cur = val;
+         *ev_out = true;
+      }
+      return;
+   }
+
+   const uint64_t when = now + (uint64_t)after;
+   const uint64_t rej = (reject < 0 || reject > after)
+      ? (uint64_t)after : (uint64_t)reject;
+   const uint64_t cut = when - rej;
+
+   // Exact mirror of model.c insert_transaction
+   ref_tx_t **pp = &(d->head);
+   while (*pp != NULL && (*pp)->when < when) {
+      ref_tx_t *it = *pp;
+      if (it->when >= cut && it->val != val) {
+         *pp = it->next;
+         free(it);
+      }
+      else
+         pp = &(it->next);
+   }
+   for (ref_tx_t *it = *pp, *nx; it != NULL; it = nx) {
+      nx = it->next;
+      free(it);
+   }
+   ref_tx_t *nw = xmalloc(sizeof(ref_tx_t));
+   nw->when = when;
+   nw->val  = val;
+   nw->next = NULL;
+   *pp = nw;
+}
+
+static bool ref_drv_mature(ref_drv_t *d, uint64_t now)
+{
+   bool ev = false;
+   while (d->head != NULL && d->head->when <= now) {
+      ref_tx_t *it = d->head;
+      d->head = it->next;
+      const bool first = !d->driven;
+      d->driven = true;
+      if (d->cur != it->val || first) {
+         d->cur = it->val;
+         ev = true;
+      }
+      free(it);
+   }
+   return ev;
+}
+
+START_TEST(test_rt_delay_queue_diff)
+{
+   svsim_desc_builder_t *b = svsim_desc_builder_new("dly_diff");
+   uint32_t loc[4];
+   for (int i = 0; i < 4; i++) {
+      char nm[8];
+      snprintf(nm, sizeof(nm), "y%d", i);
+      loc[i] = svsim_desc_add_net(b, nm, 1, 1, SVSIM_NET_PUB, i);
+   }
+   size_t sz;
+   void *blob = svsim_desc_finish(b, &sz);
+   svsim_desc_builder_free(b);
+
+   rt_svsim_mgr_t *mgr = rt_svsim_mgr_new(NULL, NULL, NULL);
+   rt_svsim_module_t *mod = rt_svsim_add_module(mgr, blob, sz);
+   svsim_inst_ctx_t *ctx = rt_svsim_add_own_instance(mgr, mod, NULL, NULL);
+   ck_assert(rt_svsim_finish_now(mgr));
+
+   uint32_t g[4];
+   ref_drv_t ref[4];
+   for (int i = 0; i < 4; i++) {
+      g[i] = rt_svsim_net_id(ctx, loc[i]);
+      uint64_t a = 0, bv = 0;
+      rt_svsim_net_value(mgr, g[i], &a, &bv);
+      ref[i] = (ref_drv_t){
+         .cur    = (uint8_t)((a & 1u) | ((bv & 1u) << 1)),
+         .driven = false,
+         .head   = NULL,
+      };
+   }
+
+   // Deterministic PRNG driving both production D1+D2 and reference model
+   uint64_t rng = UINT64_C(0x517cc1b727220a95);
+   uint64_t now = 0;
+
+   // First: explicit edge case — unchanged value on first update, then
+   // PATHPULSE r < after creating depth > 1, then > 20 distinct due times.
+   for (int i = 0; i < 4; i++) {
+      bool rev = false;
+      ref_drv_sched(&ref[i], ref[i].cur, now, 10 + i, 5, &rev);
+      rt_svsim_delay_sched_test(mgr, g[i], ref[i].cur, now, 10 + i, 5);
+   }
+
+   for (int step = 0; step < 4000; step++) {
+      rng = rng * UINT64_C(6364136223846793005) + UINT64_C(1442695040888963407);
+      const uint32_t r = (uint32_t)(rng >> 32);
+
+      // Occasionally burst many distinct due times (> 20) to test slot_map
+      const int burst = (step % 250 == 10) ? 24 : (1 + (int)(r & 3u));
+      for (int k = 0; k < burst; k++) {
+         rng = rng * UINT64_C(6364136223846793005) + UINT64_C(1);
+         const uint32_t x = (uint32_t)(rng >> 32);
+         const int idx = (int)(x & 3u);
+         const uint8_t val = (uint8_t)((x >> 2) & 3u);
+         int64_t after;
+         switch ((x >> 4) & 7u) {
+         case 0:  after = 0; break;                       // Immediate
+         case 1:  after = 1 + ((x >> 7) & 3u); break;     // Short
+         case 2:  after = 5 + ((x >> 7) & 15u); break;    // Medium
+         default: after = 1 + ((x >> 7) & 63u); break;    // Wide
+         }
+         int64_t reject;
+         switch ((x >> 13) & 3u) {
+         case 0:  reject = after; break;                  // Inertial (default)
+         case 1:  reject = 0; break;                      // Transport (deep)
+         case 2:  reject = after / 2; break;              // PATHPULSE r < after
+         default: reject = (after > 2) ? (after - 2) : 0; break;
+         }
+
+         bool rev = false;
+         ref_drv_sched(&ref[idx], val, now, after, reject, &rev);
+         rt_svsim_delay_sched_test(mgr, g[idx], val, now, after, reject);
+
+         if (after == 0) {
+            uint64_t a = 0, bv = 0;
+            rt_svsim_net_value(mgr, g[idx], &a, &bv);
+            const uint8_t got = (uint8_t)((a & 1u) | ((bv & 1u) << 1));
+            ck_assert_uint_eq(got, ref[idx].cur);
+         }
+      }
+
+      // Advance time by a random increment, maturing all due events in order
+      const uint64_t dt = 1 + ((r >> 16) & 15u);
+      const uint64_t target = now + dt;
+      for (;;) {
+         uint64_t next_ref = UINT64_MAX;
+         for (int i = 0; i < 4; i++) {
+            if (ref[i].head != NULL && ref[i].head->when < next_ref)
+               next_ref = ref[i].head->when;
+         }
+         uint64_t next_dut = UINT64_MAX;
+         const bool has_dut = rt_svsim_delay_next_due(mgr, &next_dut);
+         const uint64_t next_t = MIN(next_ref, has_dut ? next_dut : UINT64_MAX);
+         if (next_t > target)
+            break;
+
+         now = next_t;
+         for (int i = 0; i < 4; i++)
+            ref_drv_mature(&ref[i], now);
+         rt_svsim_delay_pop_due(mgr, now);
+
+         for (int i = 0; i < 4; i++) {
+            uint64_t a = 0, bv = 0;
+            rt_svsim_net_value(mgr, g[i], &a, &bv);
+            const uint8_t got = (uint8_t)((a & 1u) | ((bv & 1u) << 1));
+            ck_assert_uint_eq(got, ref[i].cur);
+         }
+      }
+      now = target;
+   }
+
+   // Drain all remaining pending updates
+   for (;;) {
+      uint64_t next_ref = UINT64_MAX;
+      for (int i = 0; i < 4; i++) {
+         if (ref[i].head != NULL && ref[i].head->when < next_ref)
+            next_ref = ref[i].head->when;
+      }
+      uint64_t next_dut = UINT64_MAX;
+      const bool has_dut = rt_svsim_delay_next_due(mgr, &next_dut);
+      const uint64_t next_t = MIN(next_ref, has_dut ? next_dut : UINT64_MAX);
+      if (next_t == UINT64_MAX)
+         break;
+      now = next_t;
+      for (int i = 0; i < 4; i++)
+         ref_drv_mature(&ref[i], now);
+      rt_svsim_delay_pop_due(mgr, now);
+      for (int i = 0; i < 4; i++) {
+         uint64_t a = 0, bv = 0;
+         rt_svsim_net_value(mgr, g[i], &a, &bv);
+         const uint8_t got = (uint8_t)((a & 1u) | ((bv & 1u) << 1));
+         ck_assert_uint_eq(got, ref[i].cur);
+      }
+   }
+
+   for (int i = 0; i < 4; i++)
+      ref_drv_clear(&ref[i]);
+   rt_svsim_mgr_free(mgr);
+   free(blob);
+}
+END_TEST
+
 START_TEST(test_lower_threads_option)
 {
    unsetenv("NVC_LOWER_THREADS");
@@ -4105,6 +4329,7 @@ Suite *get_svsim_tests(void)
    tcase_add_test(tc, test_rt_slink_map_and_wide);
    tcase_add_test(tc, test_rt_slink_safety_and_edges);
    tcase_add_test(tc, test_rt_slink_diff_dispatch);
+   tcase_add_test(tc, test_rt_delay_queue_diff);
    tcase_add_test(tc, test_lower_threads_option);
    suite_add_tcase(s, tc);
 
