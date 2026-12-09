@@ -53963,8 +53963,8 @@ static bool ps_eval_const_time(vlog_gen_t *g, vlog_node_t path,
    return ps_eval_const_time_ex(g, path, e, sel, false, out);
 }
 
-static mir_value_t vlog_lower_tcheck_slots(vlog_gen_t *g, vlog_node_t body,
-                                           tree_t block)
+static int64_t *vlog_compute_tcheck_slots(vlog_node_t body, tree_t block,
+                                          uint32_t *nslots_out)
 {
    tcheck_layout_t tl = { 0 };
    vlog_tcheck_layout_build(body, &tl);
@@ -53982,7 +53982,7 @@ static mir_value_t vlog_lower_tcheck_slots(vlog_gen_t *g, vlog_node_t body,
 
       for (uint8_t k = 0; k < ce->nlims; k++) {
          int64_t fs = 0;
-         ps_eval_const_time_ex(g, ce->tc, vlog_param(ce->tc, p0 + k), sel,
+         ps_eval_const_time_ex(NULL, ce->tc, vlog_param(ce->tc, p0 + k), sel,
                                allow_neg, &fs);
          slots[ce->slot0 + k] = fs;
       }
@@ -54052,6 +54052,17 @@ static mir_value_t vlog_lower_tcheck_slots(vlog_gen_t *g, vlog_node_t body,
       ACLEAR(dchecks);
    }
 
+   vlog_tcheck_layout_free(&tl);
+   *nslots_out = nslots;
+   return slots;
+}
+
+static mir_value_t vlog_lower_tcheck_slots(vlog_gen_t *g, vlog_node_t body,
+                                           tree_t block)
+{
+   uint32_t nslots = 0;
+   int64_t *slots = vlog_compute_tcheck_slots(body, block, &nslots);
+
    mir_unit_t *mu = g->mu;
    mir_type_t t_time = mir_time_type(mu);
    mir_value_t *cvals = xmalloc_array(nslots, sizeof(mir_value_t));
@@ -54064,7 +54075,6 @@ static mir_value_t vlog_lower_tcheck_slots(vlog_gen_t *g, vlog_node_t body,
 
    free(cvals);
    free(slots);
-   vlog_tcheck_layout_free(&tl);
    return addr;
 }
 
@@ -56876,6 +56886,804 @@ static void vlog_fill_leaf_local_port(mir_context_t *mc, vlog_node_t d,
    lp->bit_offset    = (int32_t)width;
 }
 
+typedef struct {
+   uint8_t               kind;
+   uint8_t               dst_hops;
+   uint16_t              port_idx;
+   uint16_t              dst_slot;
+   int32_t               dst_bit_offset;
+   void                 *shape_blob;
+   uint32_t              shape_size;
+   leaf_stage_src_t     *srcs;
+   uint16_t              nsrcs;
+   rt_path_vals_hdr_t    vhdr;
+   rt_path_val_entry_t  *ventries;
+   int64_t              *vpool;
+} leaf_pending_stage_t;
+
+static void leaf_pending_stage_free(leaf_pending_stage_t *ps)
+{
+   free(ps->shape_blob);
+   free(ps->srcs);
+   free(ps->ventries);
+   free(ps->vpool);
+}
+
+static bool vlog_leaf_term_range(vlog_node_t term, bool two_state_all,
+                                 int64_t *off, int64_t *cnt)
+{
+   vlog_node_t root = vlog_path_root(term);
+   if (root == NULL || vlog_kind(root) != V_REF || !vlog_has_ref(root))
+      return false;
+
+   vlog_node_t decl = vlog_ref(root);
+   if (vlog_kind(decl) == V_PORT_DECL)
+      decl = vlog_ref(decl);
+
+   unsigned width = 0;
+   if (!vlog_simple_vec_type(vlog_type(decl), two_state_all, &width, NULL)
+       || width == 0 || vlog_size(decl) != 1)
+      return false;
+
+   if (term == root) {
+      *off = 0;
+      *cnt = (int64_t)width;
+      return true;
+   }
+
+   if (width == 1)
+      return false;   // Scalar select: let MIR emit warning
+
+   const vlog_kind_t tk = vlog_kind(term);
+   if (tk == V_BIT_SELECT && vlog_params(term) == 1
+       && vlog_kind(vlog_value(term)) == V_REF) {
+      vlog_node_t dim = vlog_get_dim(vlog_value(term), 0);
+      int64_t idx = 0;
+      if (dim == NULL || vlog_subkind(dim) == V_DIM_UNSIZED
+          || !vlog_get_const(vlog_param(term, 0), &idx))
+         return false;
+
+      int64_t lconst = 0, rconst = 0;
+      vlog_bounds(dim, &lconst, &rconst);
+      const int64_t this_off =
+         (lconst < rconst) ? (idx - lconst) : (lconst - idx);
+      const unsigned dim_size = vlog_size(dim);
+      if (dim_size != width || this_off < 0 || this_off >= (int64_t)width)
+         return false;
+
+      *off = this_off;
+      *cnt = 1;
+      return true;
+   }
+   else if (tk == V_PART_SELECT && vlog_kind(vlog_value(term)) == V_REF) {
+      vlog_node_t dim = vlog_get_dim(vlog_value(term), 0);
+      int64_t idx = 0;
+      if (dim == NULL || vlog_subkind(dim) == V_DIM_UNSIZED
+          || !vlog_get_const(vlog_left(term), &idx))
+         return false;
+
+      int64_t lconst = 0, rconst = 0;
+      vlog_bounds(dim, &lconst, &rconst);
+      const int64_t base =
+         (lconst < rconst) ? (idx - lconst) : (lconst - idx);
+      const vlog_range_kind_t rkind = vlog_subkind(term);
+      const unsigned nelems = vlog_size(term);
+      int64_t start = base;
+      if (rkind != V_RANGE_CONST) {
+         const bool is_up = vlog_is_up(dim);
+         const bool same_dir = (rkind == V_RANGE_POS && is_up)
+            || (rkind == V_RANGE_NEG && !is_up);
+         if (!same_dir)
+            start = base - (int64_t)(nelems - 1);
+      }
+      const unsigned dim_size = vlog_size(dim);
+      if (dim_size != width || start < 0
+          || start + (int64_t)nelems > (int64_t)width)
+         return false;
+
+      *off = start;
+      *cnt = (int64_t)nelems;
+      return true;
+   }
+
+   return false;
+}
+
+static bool vlog_leaf_match_lit(vlog_node_t e, hash_t *decl_to_port,
+                                bool two_state_all, uint16_t *pidx_out,
+                                uint8_t *inv_out)
+{
+   uint8_t inv = 0;
+   while (vlog_kind(e) == V_UNARY) {
+      const vlog_unary_t op = vlog_subkind(e);
+      if (op == V_UNARY_NOT || op == V_UNARY_BITNEG) {
+         inv ^= 1;
+         e = vlog_value(e);
+      }
+      else
+         return false;
+   }
+
+   if (vlog_kind(e) != V_REF || !vlog_has_ref(e))
+      return false;
+
+   vlog_node_t decl = vlog_ref(e);
+   if (vlog_kind(decl) == V_PORT_DECL)
+      decl = vlog_ref(decl);
+
+   void *found = hash_get(decl_to_port, decl);
+   if (found == NULL)
+      return false;
+
+   unsigned width = 0;
+   if (!vlog_simple_vec_type(vlog_type(decl), two_state_all, &width, NULL)
+       || width != 1 || vlog_size(decl) != 1)
+      return false;
+
+   *pidx_out = (uint16_t)((uintptr_t)found - 1u);
+   *inv_out = inv;
+   return true;
+}
+
+static int vlog_leaf_collect_and_lits(vlog_node_t e, hash_t *decl_to_port,
+                                      bool two_state_all, uint16_t *pidxs,
+                                      uint8_t *invs, int n, int max)
+{
+   if (vlog_kind(e) == V_BINARY) {
+      const vlog_binary_t op = vlog_subkind(e);
+      if (op == V_BINARY_LOG_AND || op == V_BINARY_AND) {
+         n = vlog_leaf_collect_and_lits(vlog_left(e), decl_to_port,
+                                        two_state_all, pidxs, invs, n, max);
+         if (n < 0)
+            return -1;
+         return vlog_leaf_collect_and_lits(vlog_right(e), decl_to_port,
+                                           two_state_all, pidxs, invs, n, max);
+      }
+      return -1;
+   }
+
+   if (n >= max)
+      return -1;
+
+   if (!vlog_leaf_match_lit(e, decl_to_port, two_state_all,
+                            &pidxs[n], &invs[n]))
+      return -1;
+
+   return n + 1;
+}
+
+typedef A(leaf_stage_src_t) leaf_stage_src_list_t;
+
+static uint32_t vlog_leaf_intern_src(leaf_stage_src_list_t *srcs,
+                                     uint16_t port_idx, uint32_t off,
+                                     uint32_t cnt)
+{
+   for (unsigned i = 0; i < srcs->count; i++) {
+      if (srcs->items[i].port_idx == port_idx
+          && srcs->items[i].off == off && srcs->items[i].cnt == cnt)
+         return i;
+   }
+   leaf_stage_src_t s = { .port_idx = port_idx, .off = off, .cnt = cnt };
+   const uint32_t idx = srcs->count;
+   APUSH(*srcs, s);
+   return idx;
+}
+
+static bool vlog_leaf_build_net_stage(vlog_node_t map, vlog_node_t port,
+                                      uint16_t port_idx, unsigned width,
+                                      const leaf_const_sel_t *sel,
+                                      leaf_pending_stage_t *out)
+{
+   vlog_sdfval_rec_t *sdf_recs = NULL;
+   uint32_t nsdf_recs = 0;
+   if (!vlog_sdfval_decode_map(map, &sdf_recs, &nsdf_recs) || nsdf_recs == 0) {
+      free(sdf_recs);
+      return false;
+   }
+
+   bool has_bit_sel = false;
+   for (uint32_t i = 0; i < nsdf_recs; i++) {
+      if (sdf_recs[i].kind == VLOG_SDFVAL_NET && sdf_recs[i].dst_bit >= 0) {
+         has_bit_sel = true;
+         break;
+      }
+   }
+   const bool per_inst = has_bit_sel && width > 1;
+   const uint32_t nbits_desc = per_inst ? width : 1u;
+   const uint32_t nentries = nbits_desc;
+
+   rt_path_val_entry_t *ventries =
+      xcalloc_array(nentries, sizeof(rt_path_val_entry_t));
+   ps_vpool_t vpool = AINIT;
+   uint32_t vals_flags = RT_PD_VALS_UNIFORM_TRANS | RT_PD_VALS_ALL_SAME_DLY
+      | RT_PD_VALS_UNIFORM_REJECT | RT_PD_VALS_ALL_ZERO
+      | (per_inst ? RT_PD_VALS_PER_INST : 0);
+
+   int64_t first_d0 = 0;
+   for (uint32_t ei = 0; ei < nentries; ei++) {
+      const int32_t vbit = per_inst ? ps_offset_to_vbit(port, ei) : -1;
+      int64_t d[RT_PD_COUNT] = { 0 };
+      for (uint32_t i = 0; i < nsdf_recs; i++) {
+         const vlog_sdfval_rec_t *rec = &(sdf_recs[i]);
+         if (rec->kind != VLOG_SDFVAL_NET)
+            continue;
+         if (rec->dst_bit >= 0 && vbit >= 0 && rec->dst_bit != vbit)
+            continue;
+
+         for (int t = 0; t < RT_PD_COUNT; t++) {
+            if (!(rec->present & (1u << t)))
+               continue;
+            if (rec->flags & VLOG_SDFVAL_F_INCREMENT) {
+               d[t] += rec->vals[t];
+               if (d[t] < 0)
+                  d[t] = 0;
+            }
+            else
+               d[t] = rec->vals[t] < 0 ? 0 : rec->vals[t];
+         }
+      }
+
+      if (ei == 0)
+         first_d0 = d[0];
+      ps_emit_val_entry(d, -1, -1, &(ventries[ei]), &vpool, &vals_flags,
+                        ei, &(ventries[0]), first_d0);
+   }
+   free(sdf_recs);
+
+   const size_t sz_shdr  = sizeof(rt_path_shape_hdr_t);
+   const size_t sz_spath = sizeof(rt_path_shape_path_t);
+   const size_t sz_bits  = nbits_desc * sizeof(rt_path_bit_desc_t);
+   const size_t sz_insts = nentries * sizeof(rt_path_inst_t);
+   const size_t shape_raw = sz_shdr + sz_spath + sz_bits + sz_insts;
+   uint8_t *sbuf = xcalloc(shape_raw);
+   uint8_t *sp = sbuf;
+
+   rt_path_shape_hdr_t shdr = {
+      .width         = width,
+      .npaths        = 1,
+      .nsrcs         = 0,
+      .nstamps       = 0,
+      .ndsts         = 1,
+      .ninsts        = nentries,
+      .npeers        = 0,
+      .flags         = per_inst ? 0u : RT_PD_SHAPE_ALL_FULL,
+      .n_thunk_conds = 0,
+      .kind          = RT_PD_KIND_NET,
+   };
+   rt_path_shape_path_t spath = {
+      .vpath_idx = 0,
+      .cond_kind = RT_PD_COND_NONE,
+   };
+   memcpy(sp, &shdr, sz_shdr);   sp += sz_shdr;
+   memcpy(sp, &spath, sz_spath); sp += sz_spath;
+
+   for (uint32_t b = 0; b < nbits_desc; b++) {
+      rt_path_bit_desc_t bd = { .start = b, .count = 1 };
+      memcpy(sp, &bd, sizeof(bd)); sp += sizeof(bd);
+   }
+   for (uint32_t b = 0; b < nentries; b++) {
+      rt_path_inst_t ri = {
+         .path_idx = 0,
+         .src_idx  = 0,
+         .dst_bit  = (uint16_t)b,
+         .src_bit  = (uint16_t)b,
+         .is_stamp = 0,
+      };
+      memcpy(sp, &ri, sizeof(ri)); sp += sizeof(ri);
+   }
+
+   *out = (leaf_pending_stage_t){
+      .kind           = LEAF_STAGE_NET,
+      .dst_hops       = sel->hops,
+      .port_idx       = port_idx,
+      .dst_slot       = sel->slot,
+      .dst_bit_offset = sel->bit_offset,
+      .shape_blob     = sbuf,
+      .shape_size     = (uint32_t)shape_raw,
+      .srcs           = NULL,
+      .nsrcs          = 0,
+      .vhdr           = {
+         .nentries  = nentries,
+         .nvals     = vpool.count,
+         .flags     = vals_flags,
+         .uniform_d = (vals_flags & RT_PD_VALS_ALL_SAME_DLY) && vpool.count > 0
+            ? vpool.items[0] : 0,
+         .uniform_r = -1,
+         .uniform_e = -1,
+      },
+      .ventries       = ventries,
+      .vpool          = vpool.items,
+   };
+   return true;
+}
+
+static bool vlog_leaf_build_port_stage(vlog_node_t map, vlog_node_t port,
+                                       uint16_t port_idx, unsigned width,
+                                       const leaf_const_sel_t *sel,
+                                       hash_t *decl_to_port,
+                                       bool two_state_all,
+                                       leaf_pending_stage_t *out)
+{
+   if (vlog_path_map_has_locals(map))
+      return false;
+
+   const int nparams = vlog_params(map);
+   const int delay_sel = vlog_subkind(map);
+
+   A(vlog_node_t) path_nodes = AINIT;
+   for (int i = 0; i < nparams; i++) {
+      vlog_node_t p = vlog_param(map, i);
+      if (vlog_kind(p) != V_PATH || (vlog_subkind(p) & V_PATH_PULSE))
+         continue;
+      APUSH(path_nodes, p);
+   }
+   if (path_nodes.count == 0 || path_nodes.count > UINT16_MAX) {
+      ACLEAR(path_nodes);
+      return false;
+   }
+
+   vlog_sdfval_rec_t *sdf_recs = NULL;
+   uint32_t nsdf_recs = 0;
+   bool sdf_has_bit_sel = false;
+   if (vlog_sdfval_decode_map(map, &sdf_recs, &nsdf_recs)) {
+      for (uint32_t i = 0; i < nsdf_recs; i++) {
+         if (sdf_recs[i].kind == VLOG_SDFVAL_IOPATH
+             && (sdf_recs[i].dst_bit >= 0 || sdf_recs[i].src_bit >= 0))
+            sdf_has_bit_sel = true;
+      }
+   }
+   const bool per_inst = sdf_has_bit_sel && width > 1;
+
+   rt_path_shape_path_t *spaths =
+      xcalloc_array(path_nodes.count, sizeof(rt_path_shape_path_t));
+   int64_t (*base_d)[RT_PD_COUNT] =
+      xcalloc_array(path_nodes.count, sizeof(*base_d));
+   int64_t *base_reject = xmalloc_array(path_nodes.count, sizeof(int64_t));
+   int64_t *base_error  = xmalloc_array(path_nodes.count, sizeof(int64_t));
+   leaf_stage_src_list_t srcs = AINIT;
+   A(rt_path_stamp_desc_t) stamps = AINIT;
+   A(uint16_t) peers = AINIT;
+
+   bool ok = true;
+   uint32_t shape_flags = RT_PD_SHAPE_ALL_FULL;
+   if (per_inst)
+      shape_flags &= ~RT_PD_SHAPE_ALL_FULL;
+   uint32_t vals_flags = RT_PD_VALS_UNIFORM_TRANS | RT_PD_VALS_ALL_SAME_DLY
+      | RT_PD_VALS_UNIFORM_REJECT | RT_PD_VALS_ALL_ZERO;
+   if (per_inst)
+      vals_flags |= RT_PD_VALS_PER_INST;
+
+   for (unsigned pi = 0; pi < path_nodes.count && ok; pi++) {
+      vlog_node_t p = path_nodes.items[pi];
+      rt_path_shape_path_t *sp = &(spaths[pi]);
+      sp->vpath_idx = pi;
+
+      const int n = vlog_stmts(p);
+      int64_t raw[RT_PD_COUNT];
+      for (int i = 0; i < n && ok; i++)
+         ok = ps_eval_const_time(NULL, p, vlog_stmt(p, i), delay_sel, &raw[i]);
+      if (!ok)
+         break;
+
+      uint16_t dummy_pres = 0;
+      sdf_expand_delvals(raw, (unsigned)n, (1u << n) - 1u,
+                         base_d[pi], &dummy_pres);
+
+      vlog_node_t limit = NULL;
+      for (int pass = 0; pass < 2 && limit == NULL; pass++) {
+         for (int j = 0; j < nparams; j++) {
+            vlog_node_t q = vlog_param(map, j);
+            if (vlog_kind(q) != V_PATH || !(vlog_subkind(q) & V_PATH_PULSE))
+               continue;
+            else if (pass == 0 && vlog_params(q) == 0)
+               continue;
+            else if (pass == 1 && vlog_params(q) != 0)
+               continue;
+            else if (pass == 0) {
+               vlog_node_t in0 = vlog_path_root(vlog_param(q, 0));
+               vlog_node_t out0 = vlog_path_root(vlog_decl(q, 0));
+               if (vlog_ident(in0)
+                   != vlog_ident(vlog_path_root(vlog_param(p, 0)))
+                   || vlog_ident(out0)
+                   != vlog_ident(vlog_path_root(vlog_decl(p, 0))))
+                  continue;
+            }
+            limit = q;
+            break;
+         }
+      }
+
+      base_reject[pi] = -1;
+      base_error[pi]  = -1;
+      if (limit != NULL) {
+         vlog_node_t r = vlog_stmt(limit, 0);
+         if (vlog_stmts(limit) > 1
+             && !vlog_path_same_limit(vlog_path_pick(r, delay_sel),
+                                      vlog_path_pick(vlog_stmt(limit, 1),
+                                                     delay_sel))) {
+            ok = false;
+            break;
+         }
+         if (!ps_eval_const_time(NULL, limit, r, delay_sel, &base_reject[pi])) {
+            ok = false;
+            break;
+         }
+         base_error[pi] = base_reject[pi];
+      }
+
+      if (vlog_subkind(p) & V_PATH_IFNONE) {
+         sp->cond_kind = RT_PD_COND_IFNONE;
+         shape_flags |= RT_PD_SHAPE_HAS_IFNONE;
+      }
+      else if (vlog_has_value(p)) {
+         shape_flags |= RT_PD_SHAPE_HAS_COND;
+         uint16_t lpidxs[RT_PD_MAX_AND_LITS];
+         uint8_t linvs[RT_PD_MAX_AND_LITS];
+         const int nlits = vlog_leaf_collect_and_lits(
+            vlog_value(p), decl_to_port, two_state_all, lpidxs, linvs,
+            0, RT_PD_MAX_AND_LITS);
+         if (nlits == 1) {
+            uint32_t sidx = vlog_leaf_intern_src(&srcs, lpidxs[0], 0, 1);
+            sp->cond_kind = linvs[0] ? RT_PD_COND_BIT0 : RT_PD_COND_BIT1;
+            sp->cond_arg  = sidx;
+         }
+         else if (nlits >= 2) {
+            sp->cond_kind = RT_PD_COND_AND;
+            sp->cond_arg  = (uint32_t)nlits;
+            for (int l = 0; l < nlits; l++) {
+               uint32_t sidx = vlog_leaf_intern_src(&srcs, lpidxs[l], 0, 1);
+               sp->cond_srcs[l] = (uint16_t)sidx;
+               sp->cond_invs[l] = linvs[l];
+            }
+         }
+         else {
+            ok = false;   // Needs condition thunk: fall back to MIR
+            break;
+         }
+      }
+      else
+         sp->cond_kind = RT_PD_COND_NONE;
+   }
+
+   if (ok && (shape_flags & RT_PD_SHAPE_HAS_IFNONE)) {
+      for (unsigned i = 0; i < path_nodes.count; i++) {
+         rt_path_shape_path_t *sp = &(spaths[i]);
+         if (sp->cond_kind != RT_PD_COND_IFNONE)
+            continue;
+         sp->ifnone_lo = peers.count;
+         for (unsigned j = 0; j < path_nodes.count; j++) {
+            if (j == i || (vlog_subkind(path_nodes.items[j]) & V_PATH_IFNONE)
+                || !vlog_has_value(path_nodes.items[j]))
+               continue;
+            if (!vlog_path_terms_equal(path_nodes.items[i],
+                                       path_nodes.items[j], true)
+                || !vlog_path_terms_equal(path_nodes.items[i],
+                                          path_nodes.items[j], false))
+               continue;
+            APUSH(peers, (uint16_t)j);
+         }
+         sp->ifnone_cnt = peers.count - sp->ifnone_lo;
+      }
+   }
+
+   typedef struct {
+      int32_t dst_vbit;
+      int32_t src_vbit_lo;
+      int32_t src_vbit_hi;
+   } ps_inst_vbits_t;
+   typedef struct {
+      A(rt_path_inst_t)  insts;
+      A(ps_inst_vbits_t) vbits;
+   } ps_bit_t;
+   ps_bit_t *bits = ok ? xcalloc_array(width, sizeof(ps_bit_t)) : NULL;
+
+   for (unsigned pi = 0; pi < path_nodes.count && ok; pi++) {
+      vlog_node_t p = path_nodes.items[pi];
+      const bool full = !!(vlog_subkind(p) & V_PATH_FULL);
+      const int edge = vlog_subkind(p) & V_PATH_EDGE_MASK;
+      if (!full && width > 1)
+         shape_flags &= ~RT_PD_SHAPE_ALL_FULL;
+
+      const int nin = vlog_params(p);
+      int64_t *in_off = xmalloc_array(nin, sizeof(int64_t));
+      int64_t *in_cnt = xmalloc_array(nin, sizeof(int64_t));
+      vlog_node_t *in_decl = xmalloc_array(nin, sizeof(vlog_node_t));
+      uint16_t *in_pidx = xmalloc_array(nin, sizeof(uint16_t));
+      int *stamp_idx = xmalloc_array(nin, sizeof(int));
+
+      bool path_ok = true;
+      for (int k = 0; k < nin && path_ok; k++) {
+         vlog_node_t term = vlog_param(p, k);
+         path_ok = vlog_leaf_term_range(term, two_state_all,
+                                        &in_off[k], &in_cnt[k]);
+         stamp_idx[k] = -1;
+         if (!path_ok)
+            break;
+
+         vlog_node_t root = vlog_path_root(term);
+         vlog_node_t rd = vlog_ref(root);
+         if (vlog_kind(rd) == V_PORT_DECL)
+            rd = vlog_ref(rd);
+         in_decl[k] = rd;
+
+         void *pf = hash_get(decl_to_port, rd);
+         if (pf == NULL) {
+            path_ok = false;
+            break;
+         }
+         in_pidx[k] = (uint16_t)((uintptr_t)pf - 1u);
+
+         if (edge == V_PATH_POSEDGE || edge == V_PATH_NEGEDGE) {
+            uint32_t sidx = vlog_leaf_intern_src(&srcs, in_pidx[k],
+                                                 (uint32_t)in_off[k],
+                                                 (uint32_t)in_cnt[k]);
+            const uint8_t pos = (edge == V_PATH_POSEDGE) ? 1 : 0;
+            int found = -1;
+            for (unsigned si = 0; si < stamps.count; si++) {
+               if (stamps.items[si].src_idx == sidx
+                   && stamps.items[si].posedge == pos
+                   && stamps.items[si].is_vhdl == 0) {
+                  found = (int)si;
+                  break;
+               }
+            }
+            if (found >= 0)
+               stamp_idx[k] = found;
+            else {
+               rt_path_stamp_desc_t sd = {
+                  .src_idx = sidx,
+                  .posedge = pos,
+                  .is_vhdl = 0,
+               };
+               stamp_idx[k] = (int)stamps.count;
+               APUSH(stamps, sd);
+            }
+            shape_flags |= RT_PD_SHAPE_HAS_STAMPS;
+         }
+      }
+
+      if (!path_ok)
+         ok = false;
+
+      for (int o = 0; o < vlog_decls(p) && ok; o++) {
+         vlog_node_t term = vlog_decl(p, o);
+         if (vlog_ident(vlog_path_root(term)) != vlog_ident(port))
+            continue;
+
+         int64_t out_off, out_cnt;
+         if (!vlog_leaf_term_range(term, two_state_all, &out_off, &out_cnt)) {
+            ok = false;
+            break;
+         }
+
+         if (out_off != 0 || out_cnt != (int64_t)width)
+            shape_flags &= ~RT_PD_SHAPE_ALL_FULL;
+
+         for (int64_t b = 0; b < out_cnt && ok; b++) {
+            const int64_t ob = out_off + b;
+            if (ob < 0 || ob >= (int64_t)width)
+               continue;
+
+            for (int k = 0; k < nin; k++) {
+               rt_path_inst_t inst_e = {
+                  .path_idx = (uint16_t)pi,
+                  .dst_bit  = (uint16_t)ob,
+                  .src_bit  = (uint16_t)(full ? in_off[k] : (in_off[k] + b)),
+                  .is_stamp = (stamp_idx[k] >= 0) ? 1 : 0,
+               };
+
+               if (stamp_idx[k] >= 0)
+                  inst_e.src_idx = (uint16_t)stamp_idx[k];
+               else if (full)
+                  inst_e.src_idx = (uint16_t)vlog_leaf_intern_src(
+                     &srcs, in_pidx[k], (uint32_t)in_off[k],
+                     (uint32_t)in_cnt[k]);
+               else if (in_cnt[k] != out_cnt) {
+                  ok = false;
+                  break;
+               }
+               else
+                  inst_e.src_idx = (uint16_t)vlog_leaf_intern_src(
+                     &srcs, in_pidx[k], (uint32_t)(in_off[k] + b), 1);
+
+               APUSH(bits[ob].insts, inst_e);
+
+               if (per_inst) {
+                  const int32_t dv = ps_offset_to_vbit(vlog_ref(port), ob);
+                  int32_t sv0, sv1;
+                  if (full) {
+                     sv0 = ps_offset_to_vbit(in_decl[k], in_off[k]);
+                     sv1 = ps_offset_to_vbit(in_decl[k],
+                                             in_off[k] + in_cnt[k] - 1);
+                     if (sv0 > sv1) { int32_t tmp = sv0; sv0 = sv1; sv1 = tmp; }
+                  }
+                  else
+                     sv0 = sv1 = ps_offset_to_vbit(in_decl[k], in_off[k] + b);
+                  ps_inst_vbits_t vb = {
+                     .dst_vbit    = dv,
+                     .src_vbit_lo = sv0,
+                     .src_vbit_hi = sv1,
+                  };
+                  APUSH(bits[ob].vbits, vb);
+               }
+            }
+         }
+      }
+
+      free(in_off);
+      free(in_cnt);
+      free(in_decl);
+      free(in_pidx);
+      free(stamp_idx);
+   }
+
+   if (!ok || srcs.count > UINT16_MAX) {
+      if (bits != NULL) {
+         for (unsigned i = 0; i < width; i++) {
+            ACLEAR(bits[i].insts);
+            ACLEAR(bits[i].vbits);
+         }
+         free(bits);
+      }
+      free(sdf_recs);
+      free(spaths);
+      free(base_d);
+      free(base_reject);
+      free(base_error);
+      ACLEAR(path_nodes);
+      ACLEAR(srcs);
+      ACLEAR(stamps);
+      ACLEAR(peers);
+      return false;
+   }
+
+   const uint32_t nbits_desc = (shape_flags & RT_PD_SHAPE_ALL_FULL) ? 1 : width;
+   uint32_t total_insts = 0;
+   for (uint32_t b = 0; b < nbits_desc; b++)
+      total_insts += bits[b].insts.count;
+
+   const uint32_t nentries = per_inst ? total_insts : path_nodes.count;
+   rt_path_val_entry_t *ventries =
+      xcalloc_array(MAX(nentries, 1u), sizeof(rt_path_val_entry_t));
+   ps_vpool_t vpool = AINIT;
+
+   int64_t first_d0 = 0;
+   if (per_inst) {
+      uint32_t ei = 0;
+      for (uint32_t b = 0; b < nbits_desc; b++) {
+         for (unsigned k = 0; k < bits[b].insts.count; k++) {
+            const uint32_t pi = bits[b].insts.items[k].path_idx;
+            const ps_inst_vbits_t *vb = &(bits[b].vbits.items[k]);
+            int64_t d[RT_PD_COUNT];
+            memcpy(d, base_d[pi], sizeof(d));
+            int64_t rej = base_reject[pi], err = base_error[pi];
+            if (nsdf_recs > 0)
+               ps_apply_sdf_recs(sdf_recs, nsdf_recs, pi, vb->dst_vbit,
+                                 vb->src_vbit_lo, vb->src_vbit_hi,
+                                 map, d, &rej, &err);
+            if (ei == 0)
+               first_d0 = d[0];
+            ps_emit_val_entry(d, rej, err, &(ventries[ei]), &vpool,
+                              &vals_flags, ei, &(ventries[0]), first_d0);
+            ei++;
+         }
+      }
+      assert(ei == nentries);
+   }
+   else {
+      for (uint32_t pi = 0; pi < path_nodes.count; pi++) {
+         int64_t d[RT_PD_COUNT];
+         memcpy(d, base_d[pi], sizeof(d));
+         int64_t rej = base_reject[pi], err = base_error[pi];
+         if (nsdf_recs > 0)
+            ps_apply_sdf_recs(sdf_recs, nsdf_recs, pi, -1, -1, -1,
+                              map, d, &rej, &err);
+         if (pi == 0)
+            first_d0 = d[0];
+         ps_emit_val_entry(d, rej, err, &(ventries[pi]), &vpool,
+                           &vals_flags, pi, &(ventries[0]), first_d0);
+      }
+   }
+
+   bool err_ne_rej = false;
+   for (uint32_t i = 0; i < nentries; i++) {
+      if (ventries[i].has_error
+          && (!ventries[i].has_reject
+              || ventries[i].error != ventries[i].reject)) {
+         err_ne_rej = true;
+         break;
+      }
+   }
+
+   const size_t sz_shdr   = sizeof(rt_path_shape_hdr_t);
+   const size_t sz_spaths = path_nodes.count * sizeof(rt_path_shape_path_t);
+   const size_t sz_stamps = stamps.count * sizeof(rt_path_stamp_desc_t);
+   const size_t sz_bits   = nbits_desc * sizeof(rt_path_bit_desc_t);
+   const size_t sz_insts  = total_insts * sizeof(rt_path_inst_t);
+   const size_t sz_peers  = peers.count * sizeof(uint16_t);
+   const size_t shape_raw = sz_shdr + sz_spaths + sz_stamps + sz_bits
+      + sz_insts + sz_peers;
+   uint8_t *sbuf = xcalloc(shape_raw);
+   uint8_t *wp = sbuf;
+
+   rt_path_shape_hdr_t shdr = {
+      .width         = width,
+      .npaths        = path_nodes.count,
+      .nsrcs         = srcs.count,
+      .nstamps       = stamps.count,
+      .ndsts         = 1,
+      .ninsts        = total_insts,
+      .npeers        = peers.count,
+      .flags         = shape_flags,
+      .n_thunk_conds = 0,
+      .kind          = RT_PD_KIND_PORT,
+   };
+   memcpy(wp, &shdr, sz_shdr); wp += sz_shdr;
+   if (sz_spaths > 0) { memcpy(wp, spaths, sz_spaths); wp += sz_spaths; }
+   if (sz_stamps > 0) { memcpy(wp, stamps.items, sz_stamps); wp += sz_stamps; }
+
+   rt_path_bit_desc_t *bdescs = (rt_path_bit_desc_t *)wp;
+   uint32_t cur_inst = 0;
+   for (uint32_t b = 0; b < nbits_desc; b++) {
+      bdescs[b].start = cur_inst;
+      bdescs[b].count = bits[b].insts.count;
+      cur_inst += bits[b].insts.count;
+   }
+   wp += sz_bits;
+
+   rt_path_inst_t *idest = (rt_path_inst_t *)wp;
+   for (uint32_t b = 0; b < nbits_desc; b++) {
+      if (bits[b].insts.count > 0) {
+         memcpy(idest, bits[b].insts.items,
+                bits[b].insts.count * sizeof(rt_path_inst_t));
+         idest += bits[b].insts.count;
+      }
+   }
+   wp += sz_insts;
+   if (sz_peers > 0) { memcpy(wp, peers.items, sz_peers); wp += sz_peers; }
+
+   *out = (leaf_pending_stage_t){
+      .kind           = LEAF_STAGE_PORT
+                        | (err_ne_rej ? LEAF_STAGE_F_ERR_NE_REJ : 0u),
+      .dst_hops       = sel->hops,
+      .port_idx       = port_idx,
+      .dst_slot       = sel->slot,
+      .dst_bit_offset = sel->bit_offset,
+      .shape_blob     = sbuf,
+      .shape_size     = (uint32_t)shape_raw,
+      .srcs           = srcs.items,
+      .nsrcs          = (uint16_t)srcs.count,
+      .vhdr           = {
+         .nentries  = nentries,
+         .nvals     = vpool.count,
+         .flags     = vals_flags,
+         .uniform_d = (vals_flags & RT_PD_VALS_ALL_SAME_DLY) && vpool.count > 0
+            ? vpool.items[0] : 0,
+         .uniform_r = (vals_flags & RT_PD_VALS_UNIFORM_REJECT) && nentries > 0
+            ? ventries[0].reject : -1,
+         .uniform_e = (vals_flags & RT_PD_VALS_UNIFORM_REJECT) && nentries > 0
+            ? ventries[0].error : -1,
+      },
+      .ventries       = ventries,
+      .vpool          = vpool.items,
+   };
+
+   for (unsigned i = 0; i < width; i++) {
+      ACLEAR(bits[i].insts);
+      ACLEAR(bits[i].vbits);
+   }
+   free(bits);
+   free(sdf_recs);
+   free(spaths);
+   free(base_d);
+   free(base_reject);
+   free(base_error);
+   ACLEAR(path_nodes);
+   ACLEAR(stamps);
+   ACLEAR(peers);
+   return true;
+}
+
 bool vlog_try_leaf_desc(mir_context_t *mc, ident_t parent, tree_t b)
 {
    if (!mir_leaf_desc_enabled())
@@ -56926,9 +57734,6 @@ bool vlog_try_leaf_desc(mir_context_t *mc, ident_t parent, tree_t b)
       return true;
    }
 
-   if (vlog_flags(body) & VLOG_F_SDF_TCHECK)
-      return false;
-
    if (!sv_elab_only)
       vlog_find_multi_driver_nets(mc, body);
 
@@ -56944,6 +57749,11 @@ bool vlog_try_leaf_desc(mir_context_t *mc, ident_t parent, tree_t b)
    uint16_t flags = 0;
    uint32_t param_vec2_mask = 0;
    unsigned arg_slots = 1 + (unsigned)vlog_nports * 2u;
+
+   if (vlog_flags(body) & VLOG_F_SDF_TCHECK) {
+      flags |= LEAF_F_SDF_TCHECK;
+      arg_slots += 1u;
+   }
 
    if (vlog_flags(body) & VLOG_F_GEN_SHARED) {
       flags |= LEAF_F_GEN_SHARED;
@@ -57030,6 +57840,12 @@ bool vlog_try_leaf_desc(mir_context_t *mc, ident_t parent, tree_t b)
       ? xcalloc_array(vlog_nports, sizeof(leaf_port_t)) : NULL;
    A(leaf_pending_link_t) pending_links = AINIT;
    A(leaf_part_t) pending_parts = AINIT;
+   A(leaf_pending_stage_t) pending_stages = AINIT;
+   hash_t *decl_to_port = hash_new(MAX(16, vlog_nports * 2));
+   for (int i = 0; i < vlog_nports; i++) {
+      vlog_node_t port = vlog_ref(vlog_port(body, i));
+      hash_put(decl_to_port, vlog_ref(port), (void *)(uintptr_t)(i + 1u));
+   }
 
    for (int i = 0; ok && i < vlog_nports; i++) {
       vlog_node_t ref = vlog_port(body, i);
@@ -57086,8 +57902,68 @@ bool vlog_try_leaf_desc(mir_context_t *mc, ident_t parent, tree_t b)
       }
 
       if (vlog_port_map_has_paths(v, port, 0)) {
-         ok = false;
-         break;
+         const v_port_kind_t pkind = vlog_subkind(port);
+         vlog_node_t actual = vlog_value(v);
+         const vlog_kind_t ak = vlog_kind(actual);
+         if (wrap_idx == 0 || vlog_uses_memory_member(actual)
+             || (ak != V_REF && ak != V_BIT_SELECT && ak != V_PART_SELECT)) {
+            ok = false;
+            break;
+         }
+
+         leaf_const_sel_t sel;
+         if (!vlog_resolve_const_select(mc, parent_shape, actual,
+                                        two_state_all, &sel)
+             || sel.size != port_width || !sel.is_vec4) {
+            ok = false;
+            break;
+         }
+
+         leaf_pending_stage_t pstage = { 0 };
+         if (pkind == V_PORT_INPUT) {
+            if (vlog_kind(d) != V_NET_DECL) {
+               ok = false;
+               break;
+            }
+            ports[i].kind = LEAF_PORT_LOCAL;
+            vlog_fill_leaf_local_port(mc, d, wrap_idx, port_width, &ports[i]);
+            if (!vlog_leaf_build_net_stage(v, port, (uint16_t)i, port_width,
+                                           &sel, &pstage)) {
+               ok = false;
+               break;
+            }
+         }
+         else {
+            if (vlog_kind(d) == V_NET_DECL) {
+               ports[i].kind = LEAF_PORT_LOCAL;
+               vlog_fill_leaf_local_port(mc, d, wrap_idx, port_width,
+                                         &ports[i]);
+            }
+            else if (vlog_kind(d) == V_VAR_DECL && !port_type_vec2
+                     && !vlog_island_rtl_only_var(d)) {
+               ports[i].kind          = LEAF_PORT_LOCAL;
+               ports[i].res_idx       = LEAF_RES_NONE;
+               ports[i].init_val      = (uint8_t)LOGIC_X;
+               ports[i].elem_size     = 1;
+               ports[i].wrap_decl_idx = wrap_idx;
+               ports[i].sig_flags     = SIG_F_INIT_EVENT;
+               ports[i].bit_offset    = (int32_t)port_width;
+            }
+            else {
+               ok = false;
+               break;
+            }
+
+            if (!vlog_leaf_build_port_stage(v, port, (uint16_t)i, port_width,
+                                            &sel, decl_to_port, two_state_all,
+                                            &pstage)) {
+               ok = false;
+               break;
+            }
+         }
+
+         APUSH(pending_stages, pstage);
+         continue;
       }
 
       vlog_node_t value = vlog_value(v);
@@ -57258,41 +58134,87 @@ bool vlog_try_leaf_desc(mir_context_t *mc, ident_t parent, tree_t b)
    }
 
    if (ok) {
-      if (!sv_elab_only) {
-         for (int i = 1; i < vhdl_ndecls; i++) {
-            vlog_node_t v = tree_vlog(tree_decl(b, i));
-            if (vlog_kind(v) == V_PORT_MAP)
-               vlog_note_watched_port(vlog_ref(v), vlog_value(v), false);
+      // Intern stage shapes first so we can bail out cleanly if full
+      leaf_stage_t *stages LOCAL = pending_stages.count > 0
+         ? xcalloc_array(pending_stages.count, sizeof(leaf_stage_t)) : NULL;
+      for (unsigned k = 0; k < pending_stages.count; k++) {
+         const leaf_pending_stage_t *ps = &pending_stages.items[k];
+         uint16_t sh_idx = 0;
+         if (!mir_leaf_intern_stage_shape(mc, ps->shape_blob, ps->shape_size,
+                                          ps->srcs, ps->nsrcs, &sh_idx)) {
+            ok = false;
+            break;
          }
+         stages[k] = (leaf_stage_t){
+            .kind           = ps->kind,
+            .dst_hops       = ps->dst_hops,
+            .port_idx       = ps->port_idx,
+            .shape_idx      = sh_idx,
+            .dst_slot       = ps->dst_slot,
+            .dst_bit_offset = ps->dst_bit_offset,
+            .val_off        = 0,
+         };
       }
 
-      // Commit pending links into mir_leaf_table_t and patch port link_idx
-      uint32_t *link_map LOCAL = pending_links.count > 0
-         ? xmalloc_array(pending_links.count, sizeof(uint32_t)) : NULL;
-      for (unsigned k = 0; k < pending_links.count; k++) {
-         const leaf_pending_link_t *pl = &pending_links.items[k];
-         const leaf_part_t *pp = pl->nparts > 0
-            ? &pending_parts.items[pl->part_off] : NULL;
-         link_map[k] = mir_leaf_add_link(mc, &pl->link, pp, pl->nparts);
-      }
-      for (int i = 0; i < vlog_nports; i++) {
-         if (ports[i].kind == LEAF_PORT_LINK)
-            ports[i].link_idx = link_map[ports[i].link_idx];
-      }
+      if (ok) {
+         for (unsigned k = 0; k < pending_stages.count; k++) {
+            const leaf_pending_stage_t *ps = &pending_stages.items[k];
+            stages[k].val_off = mir_leaf_add_cval(mc, &ps->vhdr, ps->ventries,
+                                                  ps->vpool);
+         }
 
-      leaf_desc_t desc = {
-         .qual            = qual,
-         .body_name       = vlog_ident(body),
-         .port_base       = 0,
-         .nports          = (uint16_t)vlog_nports,
-         .flags           = flags,
-         .param_vec2_mask = param_vec2_mask,
-      };
-      mir_leaf_put_desc(mc, &desc, ports, (uint16_t)vlog_nports, NULL, 0);
+         uint32_t tcheck_off = 0;
+         if (flags & LEAF_F_SDF_TCHECK) {
+            uint32_t nslots = 0;
+            int64_t *slots = vlog_compute_tcheck_slots(body, b, &nslots);
+            tcheck_off = mir_leaf_intern_tcheck_slots(mc, slots, nslots);
+            free(slots);
+         }
+
+         if (!sv_elab_only) {
+            for (int i = 1; i < vhdl_ndecls; i++) {
+               vlog_node_t v = tree_vlog(tree_decl(b, i));
+               if (vlog_kind(v) == V_PORT_MAP)
+                  vlog_note_watched_port(vlog_ref(v), vlog_value(v), false);
+            }
+         }
+
+         // Commit pending links into mir_leaf_table_t and patch port link_idx
+         uint32_t *link_map LOCAL = pending_links.count > 0
+            ? xmalloc_array(pending_links.count, sizeof(uint32_t)) : NULL;
+         for (unsigned k = 0; k < pending_links.count; k++) {
+            const leaf_pending_link_t *pl = &pending_links.items[k];
+            const leaf_part_t *pp = pl->nparts > 0
+               ? &pending_parts.items[pl->part_off] : NULL;
+            link_map[k] = mir_leaf_add_link(mc, &pl->link, pp, pl->nparts);
+         }
+         for (int i = 0; i < vlog_nports; i++) {
+            if (ports[i].kind == LEAF_PORT_LINK)
+               ports[i].link_idx = link_map[ports[i].link_idx];
+         }
+
+         leaf_desc_t desc = {
+            .qual            = qual,
+            .body_name       = vlog_ident(body),
+            .port_base       = 0,
+            .nports          = (uint16_t)vlog_nports,
+            .flags           = flags,
+            .param_vec2_mask = param_vec2_mask,
+            .stage_base      = 0,
+            .tcheck_off      = tcheck_off,
+            .nstages         = (uint16_t)pending_stages.count,
+         };
+         mir_leaf_put_desc(mc, &desc, ports, (uint16_t)vlog_nports,
+                           stages, (uint16_t)pending_stages.count);
+      }
    }
 
+   for (unsigned k = 0; k < pending_stages.count; k++)
+      leaf_pending_stage_free(&pending_stages.items[k]);
+   ACLEAR(pending_stages);
    ACLEAR(pending_links);
    ACLEAR(pending_parts);
+   hash_free(decl_to_port);
    hash_free(decl_idx_map);
    hash_free(port_map);
    return ok;
