@@ -42,6 +42,7 @@ typedef struct {
 typedef struct {
    mir_context_t  *mir;
    jit_t          *jit;
+   vlog_node_t     mod;
    vlog_node_t     func;
    vlog_node_t     nonconst;
    hset_t         *funcdeps;
@@ -51,6 +52,8 @@ typedef struct {
    bool            defer_typeparams;
    unsigned        gen_depth;
    unsigned        in_proc;
+   unsigned        stmt_folds;
+   unsigned        always_start_folds;
    A(fold_saved_t) stack;
    A(vlog_node_t)  pending_funcs;
 } fold_ctx_t;
@@ -1197,6 +1200,7 @@ static vlog_node_t fold_if(vlog_node_t v, fold_ctx_t *ctx)
             continue;
 
          if (nkept == 0) {
+            ctx->stmt_folds++;
             vlog_node_t body = fold_stmts_to_node(c, vlog_loc(v));
             return vlog_kind(body) == V_IF ? fold_if(body, ctx) : body;
          }
@@ -1214,6 +1218,7 @@ static vlog_node_t fold_if(vlog_node_t v, fold_ctx_t *ctx)
    }
 
    if (nkept == 0) {
+      ctx->stmt_folds++;
       vlog_node_t e = vlog_new(V_SEQ_BLOCK);
       vlog_set_loc(e, vlog_loc(v));
       return e;
@@ -1221,6 +1226,8 @@ static vlog_node_t fold_if(vlog_node_t v, fold_ctx_t *ctx)
 
    if (!changed)
       return v;
+
+   ctx->stmt_folds++;
 
    if (nkept == 1 && !vlog_has_value(kept[0])) {
       vlog_node_t body = fold_stmts_to_node(kept[0], vlog_loc(v));
@@ -1310,6 +1317,7 @@ static vlog_node_t fold_case(vlog_node_t v, fold_ctx_t *ctx)
       for (int j = 0; j < np; j++) {
          if (case_numbers_match(sel_num, pnums[idx++], max_width,
                                 all_signed, ckind)) {
+            ctx->stmt_folds++;
             vlog_node_t body = fold_stmts_to_node(item, vlog_loc(v));
             if (vlog_kind(body) == V_IF)
                return fold_if(body, ctx);
@@ -1319,6 +1327,8 @@ static vlog_node_t fold_case(vlog_node_t v, fold_ctx_t *ctx)
          }
       }
    }
+
+   ctx->stmt_folds++;
 
    if (default_item >= 0) {
       vlog_node_t body = fold_stmts_to_node(vlog_stmt(v, default_item),
@@ -1333,6 +1343,51 @@ static vlog_node_t fold_case(vlog_node_t v, fold_ctx_t *ctx)
    vlog_node_t e = vlog_new(V_SEQ_BLOCK);
    vlog_set_loc(e, vlog_loc(v));
    return e;
+}
+
+static vlog_node_t fold_always(vlog_node_t v, fold_ctx_t *ctx)
+{
+   if (ctx->stmt_folds == ctx->always_start_folds)
+      return v;
+
+   const vlog_always_kind_t ak = vlog_subkind(v);
+   if (ak != V_ALWAYS_COMB_DONE && ak != V_ALWAYS_LATCH_DONE)
+      return v;
+
+   if (vlog_stmts(v) != 1)
+      return v;
+
+   vlog_node_t b = vlog_stmt(v, 0);
+   if (vlog_kind(b) != V_SEQ_BLOCK || vlog_stmts(b) != 2)
+      return v;
+
+   vlog_node_t timing = vlog_stmt(b, 1);
+   if (vlog_kind(timing) != V_TIMING || vlog_stmts(timing) != 0)
+      return v;
+
+   vlog_node_t old_ctrl = vlog_value(timing);
+   if (vlog_kind(old_ctrl) != V_EVENT_CONTROL)
+      return v;
+
+   vlog_node_t new_ctrl = vlog_rebuild_sensitivity(ctx->mod, vlog_stmt(b, 0),
+                                                   vlog_loc(old_ctrl), true);
+   vlog_node_t new_timing = vlog_new(V_TIMING);
+   vlog_set_loc(new_timing, vlog_loc(timing));
+   vlog_set_value(new_timing, new_ctrl);
+
+   vlog_node_t new_b = vlog_new(V_SEQ_BLOCK);
+   vlog_set_loc(new_b, vlog_loc(b));
+   vlog_add_stmt(new_b, vlog_stmt(b, 0));
+   vlog_add_stmt(new_b, new_timing);
+
+   vlog_node_t new_v = vlog_new(V_ALWAYS);
+   vlog_set_loc(new_v, vlog_loc(v));
+   vlog_set_subkind(new_v, ak);
+   vlog_set_ident(new_v, vlog_ident(v));
+   vlog_add_stmt(new_v, new_b);
+
+   ctx->always_start_folds = ctx->stmt_folds;
+   return new_v;
 }
 
 static vlog_node_t fold_func_decl(vlog_node_t v, fold_ctx_t *ctx)
@@ -1469,8 +1524,13 @@ static void vlog_fold_pre_cb(vlog_node_t v, void *context)
 
    if (vlog_kind(v) == V_GEN_BLOCK)
       ctx->gen_depth++;
-   else if (vlog_kind(v) == V_INITIAL || vlog_kind(v) == V_ALWAYS)
+   else if (vlog_kind(v) == V_INITIAL)
       ctx->in_proc++;
+   else if (vlog_kind(v) == V_ALWAYS) {
+      if (ctx->in_proc == 0)
+         ctx->always_start_folds = ctx->stmt_folds;
+      ctx->in_proc++;
+   }
 
    if (vlog_kind(v) == V_FUNC_DECL) {
       if (ctx->func != NULL) {
@@ -1569,6 +1629,8 @@ static vlog_node_t vlog_fold_post_cb(vlog_node_t v, void *context)
       return fold_if(v, context);
    case V_CASE:
       return fold_case(v, context);
+   case V_ALWAYS:
+      return fold_always(v, context);
    case V_FUNC_DECL:
       return fold_func_decl(v, context);
    case V_USER_FCALL:
@@ -1684,6 +1746,7 @@ void vlog_fold(vlog_node_t mod, mir_context_t *mc, jit_t *j)
    fold_ctx_t ctx = {
       .mir = mc,
       .jit = j,
+      .mod = mod,
       .defer_typeparams = vlog_kind(mod) == V_MODULE
          || vlog_kind(mod) == V_PROGRAM,
    };

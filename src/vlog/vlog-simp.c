@@ -148,6 +148,9 @@ static void collect_sampled_src_cb(vlog_node_t v, void *ctx)
       return;
 
    vlog_node_t s = vlog_stmt(v, 0);
+   if (vlog_kind(s) == V_SEQ_BLOCK && vlog_stmts(s) == 2
+       && vlog_kind(vlog_stmt(s, 1)) == V_TIMING)
+      s = vlog_stmt(s, 0);
    if (vlog_kind(s) != V_BASSIGN)
       return;
 
@@ -2451,6 +2454,30 @@ static vlog_node_t simp_memory_port_ref_cb(vlog_node_t v, void *context)
       vlog_set_ref(v, d);
 
    return v;
+}
+
+vlog_node_t vlog_rebuild_sensitivity(vlog_node_t mod, vlog_node_t body,
+                                     const loc_t *loc, bool is_comb)
+{
+   hash_t *saved_sampled = sampled_src;
+   if (mod != NULL) {
+      sampled_src = hash_new(16);
+      vlog_visit_only(mod, collect_sampled_src_cb, sampled_src, V_ALWAYS);
+   }
+
+   vlog_node_t ctrl = vlog_new(V_EVENT_CONTROL);
+   vlog_set_loc(ctrl, loc);
+
+   hset_t *set = hset_new(16);
+   build_sensitivity(ctrl, body, set, is_comb);
+   hset_free(set);
+
+   if (mod != NULL) {
+      hash_free(sampled_src);
+      sampled_src = saved_sampled;
+   }
+
+   return ctrl;
 }
 
 vlog_node_t vlog_simp_format(vlog_node_t v)
