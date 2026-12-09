@@ -376,7 +376,7 @@ typedef struct {
    uint32_t nccone_helpers; // Number of replaceable helper proc_ids to claim
    uint32_t nsequdps;       // Native sequential UDP descriptors
    uint32_t nseq_rows;      // Packed sequential UDP rows
-   uint32_t pad0;
+   uint32_t replay_off;     // 1-based offset in list[] for M3 replay/FF-stage table, or 0
    uint64_t total_bytes;    // Size of the whole descriptor
 } svsim_desc_header_t;
 
@@ -637,6 +637,8 @@ void svsim_desc_set_cone_report_proc(svsim_desc_builder_t *b, uint32_t cone,
                                      uint32_t proc_id);
 void svsim_desc_set_dead_reports(svsim_desc_builder_t *b,
                                  const uint32_t *proc_ids, uint32_t n);
+void svsim_desc_set_replays(svsim_desc_builder_t *b,
+                            const uint32_t *words, uint32_t n);
 void svsim_desc_add_sampled(svsim_desc_builder_t *b, uint32_t net,
                             uint32_t a_off, uint32_t b_off, uint32_t nwords);
 void svsim_desc_set_shadow_bytes(svsim_desc_builder_t *b, uint32_t bytes);

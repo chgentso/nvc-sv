@@ -3387,6 +3387,89 @@ static void *build_desc(svsim_model_t *m, size_t *size)
       }
    }
 
+   if (isl->nreplays > 0 || isl->nff_staged > 0) {
+      u32_list_t rw = AINIT;
+
+      // Stage replays: [count, (out_net, nin|(ndepths<<8), in_net[nin], rank[nin])*]
+      const uint32_t nrep_pos = rw.count;
+      APUSH(rw, 0);
+      uint32_t nrep_emit = 0;
+      for (uint32_t i = 0; i < isl->nreplays; i++) {
+         const island_replay_t *r = &(isl->replays[i]);
+         const uint32_t out_d = m->nets[r->out_sig].desc;
+         if (out_d == SVSIM_NONE)
+            continue;
+         bool ok = true;
+         uint32_t in_d[6];
+         for (uint8_t k = 0; k < r->nin; k++) {
+            in_d[k] = m->nets[r->in_sig[k]].desc;
+            if (in_d[k] == SVSIM_NONE) {
+               ok = false;
+               break;
+            }
+         }
+         if (!ok)
+            continue;
+         APUSH(rw, out_d);
+         APUSH(rw, (uint32_t)r->nin | ((uint32_t)r->ndepths << 8));
+         for (uint8_t k = 0; k < r->nin; k++)
+            APUSH(rw, in_d[k]);
+         for (uint8_t k = 0; k < r->nin; k++)
+            APUSH(rw, r->in_rank[k]);
+         nrep_emit++;
+      }
+      rw.items[nrep_pos] = nrep_emit;
+
+      // Staged FF reads: [count, (ff_cone, read_net, mode|(nin<<8)|(le_mask<<16), in_net[mode?nin:0])*]
+      const uint32_t nff_pos = rw.count;
+      APUSH(rw, 0);
+      uint32_t nff_emit = 0;
+      for (uint32_t i = 0; i < isl->nff_staged; i++) {
+         const island_ff_staged_t *f = &(isl->ff_staged[i]);
+         const uint32_t read_d = m->nets[f->read_sig].desc;
+         if (read_d == SVSIM_NONE)
+            continue;
+         uint32_t ff_cone = SVSIM_NONE;
+         for (uint32_t ci = 0; ci < m->n_live; ci++) {
+            const scone_t *c = &(m->cones.items[m->order[ci]]);
+            if (c->kind == SVSIM_CONE_FF && c->members.count == 1
+                && c->members.items[0] == f->ff_proc) {
+               ff_cone = ci;
+               break;
+            }
+         }
+         if (ff_cone == SVSIM_NONE)
+            continue;
+         uint32_t in_d[6] = { 0 };
+         bool ok = true;
+         if (f->mode == 1) {
+            for (uint8_t k = 0; k < f->nin; k++) {
+               in_d[k] = m->nets[f->in_sig[k]].desc;
+               if (in_d[k] == SVSIM_NONE) {
+                  ok = false;
+                  break;
+               }
+            }
+         }
+         if (!ok)
+            continue;
+         APUSH(rw, ff_cone);
+         APUSH(rw, read_d);
+         APUSH(rw, (uint32_t)f->mode | ((uint32_t)f->nin << 8)
+               | ((uint32_t)f->le_mask << 16));
+         if (f->mode == 1) {
+            for (uint8_t k = 0; k < f->nin; k++)
+               APUSH(rw, in_d[k]);
+         }
+         nff_emit++;
+      }
+      rw.items[nff_pos] = nff_emit;
+
+      if (nrep_emit > 0 || nff_emit > 0)
+         svsim_desc_set_replays(b, rw.items, rw.count);
+      ACLEAR(rw);
+   }
+
    svsim_desc_set_shadow_words(b, m->shadow_words);
 
    void *blob = svsim_desc_finish(b, size);
@@ -3440,6 +3523,9 @@ static void print_summary(const svsim_model_t *m, const svsim_desc_t *d)
           m->n_conn_expr);
    if (m->n_conn_link > 0)
       printf(" link=%u", m->n_conn_link);
+   const uint64_t d0m = vlog_island_get_d0_mask(m->body);
+   if (d0m != 0 || m->isl->nreplays > 0)
+      printf(" d0=0x%llx rep=%u", (unsigned long long)d0m, m->isl->nreplays);
    printf(")");
 
    bool first = true;

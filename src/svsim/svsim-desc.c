@@ -53,6 +53,7 @@ struct _svsim_desc_builder {
    uint32_t       ndead_reports;
    uint32_t       ccone_helpers;
    uint32_t       nccone_helpers;
+   uint32_t       replay_off;
 };
 
 static inline size_t svsim_align8(size_t n)
@@ -295,6 +296,16 @@ void svsim_desc_set_cone_report_proc(svsim_desc_builder_t *b, uint32_t cone,
    b->cones.items[cone].report_proc_id = proc_id;
 }
 
+void svsim_desc_set_replays(svsim_desc_builder_t *b,
+                            const uint32_t *words, uint32_t n)
+{
+   if (n == 0)
+      return;
+   b->replay_off = b->list.count + 1;
+   for (uint32_t i = 0; i < n; i++)
+      APUSH(b->list, words[i]);
+}
+
 void svsim_desc_set_dead_reports(svsim_desc_builder_t *b,
                                  const uint32_t *proc_ids, uint32_t n)
 {
@@ -460,6 +471,7 @@ void *svsim_desc_finish(svsim_desc_builder_t *b, size_t *size)
    h->nccone_helpers = b->nccone_helpers;
    h->nsequdps       = b->sequdps.count;
    h->nseq_rows      = b->seq_rows.count;
+   h->replay_off     = b->replay_off;
    h->total_bytes    = total;
 
    char *p = blob + s_hdr;
