@@ -1,0 +1,9 @@
+** Error: 12ns+1: timing check violation: $hold(10ns, 12ns, 5ns)
+** Error: 12ns+1: timing check violation: $setuphold(10ns, 12ns, 5ns)
+** Error: 12ns+1: timing check violation: $hold(10ns, 12ns, 5ns)
+** Error: 12ns+1: timing check violation: $hold(10ns, 12ns, 5ns)
+** Error: 15ns+0: timing check violation: $setup(12ns, 15ns, 5ns)
+** Error: 15ns+0: timing check violation: $width(14ns, 15ns, 2ns)
+** Error: 15ns+0: timing check violation: $skew(10ns, 15ns, 500ps)
+** Error: 15ns+0: timing check violation: $setup(12ns, 15ns, 5ns)
+PASSED
