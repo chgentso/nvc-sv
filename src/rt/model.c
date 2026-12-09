@@ -67,6 +67,7 @@ typedef struct _rt_tcheck_hub rt_tcheck_hub_t;
 typedef struct _rt_s0_stats rt_s0_stats_t;
 
 static void path_stage_reset_all(rt_model_t *m, bool late);
+static void path_stage_sync_post_svsim_reset(rt_model_t *m);
 static void path_stage_free_all(rt_model_t *m);
 static void tcheck_stage_free_all(rt_model_t *m);
 static bool tcheck_watch_edge_match(rt_model_t *m, rt_watch_t *w);
@@ -4552,8 +4553,11 @@ void model_reset(rt_model_t *m)
       m->in_reset = false;
       if (m->islands != NULL)
          rt_island_mark_sv_reset_edges(m->islands);
-      if (unlikely(m->svsim != NULL))
+      if (unlikely(m->svsim != NULL)) {
          rt_svsim_mark_reset_edges(m->svsim);
+         if (m->path_stages.count > 0)
+            path_stage_sync_post_svsim_reset(m);
+      }
    }
 
    rorder_window_end();
@@ -15487,6 +15491,29 @@ static void path_stage_reset_all(rt_model_t *m, bool late)
    }
 }
 
+static void path_stage_sync_post_svsim_reset(rt_model_t *m)
+{
+   for (unsigned i = 0; i < m->path_stages.count; i++) {
+      rt_path_stage_t *st = m->path_stages.items[i];
+      if (st->hosted || st->shdr->kind != RT_PD_KIND_PORT)
+         continue;
+      const uint32_t width = st->shdr->width;
+      const bool packed = !!(st->port_sig->shared.flags & SIG_F_PACKED);
+      bool changed = false;
+      for (uint32_t b = 0; b < width; b++) {
+         const uint8_t v = packed
+            ? packed_read_sv_bit(st->port_sig, st->port_offset + b)
+            : (st->port_sig->shared.data[st->port_offset + b] & 3u);
+         if (v != st->prev[b]) {
+            changed = true;
+            break;
+         }
+      }
+      if (changed)
+         path_stage_port_cb(0, st->port_sig, NULL, st);
+   }
+}
+
 static void path_stage_free_all(rt_model_t *m)
 {
    for (unsigned i = 0; i < m->path_stages.count; i++) {
@@ -15826,6 +15853,52 @@ void model_path_stage_set_hosted(rt_model_t *m, uint32_t idx, bool hosted)
 void model_path_stage_attach_kernel(rt_model_t *m, uint32_t idx)
 {
    path_stage_attach_kernel_watches(m, m->path_stages.items[idx]);
+}
+
+void model_path_stage_replay_val(rt_model_t *m, uint32_t idx, uint64_t now,
+                                 uint8_t nv)
+{
+   rt_path_stage_t *st = m->path_stages.items[idx];
+   const rt_path_shape_hdr_t *shdr = st->shdr;
+   if (unlikely(shdr->width != 1 || st->hosted))
+      return;
+
+   const uint8_t ov = st->prev[0];
+   if (nv == ov)
+      return;
+   st->prev[0] = nv;
+
+   uint8_t en_stack[64];
+   uint8_t *enabled = NULL;
+   if (shdr->flags & (RT_PD_SHAPE_HAS_COND | RT_PD_SHAPE_HAS_IFNONE)) {
+      enabled = (shdr->npaths <= 64) ? en_stack : xmalloc(shdr->npaths);
+      pd_eval_conditions(m, st, enabled);
+   }
+
+   int64_t age_stack[64], st_stack[16];
+   int64_t *src_ages = NULL, *stamp_ages = NULL;
+   if (shdr->kind != RT_PD_KIND_NET) {
+      src_ages = (shdr->nsrcs <= 64)
+         ? age_stack : xmalloc_array(shdr->nsrcs, sizeof(int64_t));
+      for (uint32_t i = 0; i < shdr->nsrcs; i++)
+         src_ages[i] = pd_src_last_event(&(st->srcs[i]), now);
+
+      stamp_ages = (shdr->nstamps <= 16)
+         ? st_stack : xmalloc_array(shdr->nstamps, sizeof(int64_t));
+      for (uint32_t i = 0; i < shdr->nstamps; i++)
+         stamp_ages[i] = (st->stamps[i] < 0)
+            ? INT64_MAX : (int64_t)now - st->stamps[i];
+   }
+
+   const int tr = pd_trans_lut[ov][nv];
+   int64_t after = 0, reject = 0;
+   pd_select_delay(st, &(st->bits[0]), enabled, src_ages, stamp_ages,
+                   tr, now, &after, &reject);
+   pd_drive_bit(m, st, 0, nv, after, reject, m->s0_stats != NULL);
+
+   if (enabled != NULL && enabled != en_stack) free(enabled);
+   if (src_ages != NULL && src_ages != age_stack) free(src_ages);
+   if (stamp_ages != NULL && stamp_ages != st_stack) free(stamp_ages);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

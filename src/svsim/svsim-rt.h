@@ -175,6 +175,8 @@ void model_path_stage_src_info(const rt_model_t *m, uint32_t stage_idx,
                                uint64_t *last_event);
 void model_path_stage_set_hosted(rt_model_t *m, uint32_t idx, bool hosted);
 void model_path_stage_attach_kernel(rt_model_t *m, uint32_t idx);
+void model_path_stage_replay_val(rt_model_t *m, uint32_t idx, uint64_t now,
+                                 uint8_t nv);
 void rt_svsim_stage_stats(const rt_svsim_mgr_t *mgr,
                           uint32_t *hosted_path, uint32_t *hosted_net,
                           uint64_t *cbs_path, uint64_t *cbs_net,
