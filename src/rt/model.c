@@ -15024,62 +15024,6 @@ struct _rt_path_stage {
    rt_proc_t                   driver_id;
 };
 
-static inline int64_t pd_val_delay(const rt_path_val_entry_t *ve,
-                                   const int64_t *pool, int tr)
-{
-   const int64_t *v = pool + ve->val_off;
-   switch (ve->vclass) {
-   case RT_PD_CLASS_1:
-      return v[0];
-   case RT_PD_CLASS_2:
-      switch (tr) {
-      case RT_PD_01: case RT_PD_0Z: case RT_PD_Z1: case RT_PD_0X: case RT_PD_X1:
-         return v[0];
-      case RT_PD_10: case RT_PD_1Z: case RT_PD_Z0: case RT_PD_1X: case RT_PD_X0:
-         return v[1];
-      case RT_PD_XZ:
-         return MAX(v[0], v[1]);
-      case RT_PD_ZX:
-         return MIN(v[0], v[1]);
-      default:
-         return v[0];
-      }
-   case RT_PD_CLASS_3:
-      switch (tr) {
-      case RT_PD_01: case RT_PD_Z1: case RT_PD_X1: return v[0];
-      case RT_PD_10: case RT_PD_Z0: case RT_PD_X0: return v[1];
-      case RT_PD_0Z: case RT_PD_1Z: case RT_PD_XZ: return v[2];
-      case RT_PD_0X: return MIN(v[2], v[0]);
-      case RT_PD_1X: return MIN(v[2], v[1]);
-      case RT_PD_ZX: return MIN(v[0], v[1]);
-      default: return v[0];
-      }
-   case RT_PD_CLASS_6:
-      if (tr < RT_PD_0X)
-         return v[tr];
-      switch (tr) {
-      case RT_PD_0X: return MIN(v[RT_PD_0Z], v[RT_PD_01]);
-      case RT_PD_X1: return MAX(v[RT_PD_Z1], v[RT_PD_01]);
-      case RT_PD_1X: return MIN(v[RT_PD_1Z], v[RT_PD_10]);
-      case RT_PD_X0: return MAX(v[RT_PD_Z0], v[RT_PD_10]);
-      case RT_PD_XZ: return MAX(v[RT_PD_1Z], v[RT_PD_0Z]);
-      case RT_PD_ZX: return MIN(v[RT_PD_Z1], v[RT_PD_Z0]);
-      default: return v[0];
-      }
-   case RT_PD_CLASS_12:
-      return v[tr];
-   default:
-      should_not_reach_here();
-   }
-}
-
-static const int8_t pd_trans_lut[4][4] = {
-   { -1,       RT_PD_01, RT_PD_0Z, RT_PD_0X },
-   { RT_PD_10, -1,       RT_PD_1Z, RT_PD_1X },
-   { RT_PD_Z0, RT_PD_Z1, -1,       RT_PD_ZX },
-   { RT_PD_X0, RT_PD_X1, RT_PD_XZ, -1       },
-};
-
 static inline uint8_t pd_vhdl_to_4state(uint8_t v)
 {
    static const uint8_t map[9] = { 3, 3, 0, 1, 2, 3, 0, 1, 3 };
@@ -15130,14 +15074,6 @@ static inline int64_t pd_src_last_event(const rt_path_src_t *src, uint64_t now)
       rem -= n->width;
    }
    return last;
-}
-
-static inline bool pd_match_edge(bool posedge, uint8_t old_v, uint8_t cur_v)
-{
-   if (posedge)
-      return (old_v == 0 && cur_v != 0) || (cur_v == 1 && old_v != 1);
-   else
-      return (old_v == 1 && cur_v != 1) || (cur_v == 0 && old_v != 0);
 }
 
 static void pd_update_stamps(rt_path_stage_t *st, uint64_t now)
@@ -15232,17 +15168,7 @@ static void pd_eval_conditions(rt_model_t *m, rt_path_stage_t *st,
       }
    }
 
-   if (shdr->flags & RT_PD_SHAPE_HAS_IFNONE) {
-      for (uint32_t i = 0; i < shdr->npaths; i++) {
-         const rt_path_shape_path_t *p = &(st->paths[i]);
-         if (p->cond_kind != RT_PD_COND_IFNONE || p->ifnone_cnt == 0)
-            continue;
-         uint8_t other = 0;
-         for (uint32_t j = 0; j < p->ifnone_cnt; j++)
-            other |= enabled[st->peers[p->ifnone_lo + j]];
-         enabled[i] = !other;
-      }
-   }
+   pd_eval_ifnone(shdr, st->paths, st->peers, enabled);
 }
 
 static inline void pd_select_delay(const rt_path_stage_t *st,
@@ -15253,117 +15179,10 @@ static inline void pd_select_delay(const rt_path_stage_t *st,
                                    int tr, uint64_t now,
                                    int64_t *after_out, int64_t *reject_out)
 {
-   const rt_path_vals_hdr_t *vhdr = st->vhdr;
-   if (bd->count == 0 || (vhdr->flags & RT_PD_VALS_ALL_ZERO)) {
-      *after_out = 0;
-      *reject_out = 0;
-      return;
-   }
-
-   const rt_path_shape_hdr_t *shdr = st->shdr;
-   const rt_path_inst_t *insts = st->insts + bd->start;
-   const uint32_t ninst = bd->count;
-
-   // NET stage kind (R5): single direct delay from source == port_sig (age == 0)
-   if (unlikely(shdr->kind == RT_PD_KIND_NET)) {
-      const uint32_t vidx = (vhdr->flags & RT_PD_VALS_PER_INST)
-         ? bd->start : insts[0].path_idx;
-      const rt_path_val_entry_t *ve = &(st->ventries[vidx]);
-      const int64_t d = pd_val_delay(ve, st->vpool, tr);
-      const int64_t r = (ve->has_reject && ve->reject < d) ? ve->reject : d;
-      *after_out = d;
-      *reject_out = r;
-      return;
-   }
-
-   // Fast path: all entries share identical delay & reject (with or without conditions)
-   if (vhdr->flags & RT_PD_VALS_ALL_SAME_DLY) {
-      int64_t tmin = INT64_MAX;
-      bool anyen = false;
-      for (uint32_t i = 0; i < ninst; i++) {
-         if (enabled != NULL && !enabled[insts[i].path_idx])
-            continue;
-         anyen = true;
-         const int64_t a = insts[i].is_stamp
-            ? stamp_ages[insts[i].src_idx] : src_ages[insts[i].src_idx];
-         if (a < tmin) {
-            tmin = a;
-            if (tmin == 0)
-               break;
-         }
-      }
-      if (!anyen) {
-         *after_out = 0;
-         *reject_out = 0;
-         return;
-      }
-      const int64_t spent = (tmin == INT64_MAX) ? (int64_t)now : tmin;
-      const int64_t d = vhdr->uniform_d;
-      const int64_t after = (d > spent) ? (d - spent) : 0;
-      int64_t r = (vhdr->uniform_r >= 0 && vhdr->uniform_r < d)
-         ? vhdr->uniform_r : d;
-      if (after < r)
-         r = after;
-      *after_out = after;
-      *reject_out = r;
-      return;
-   }
-
-   int64_t tmin = INT64_MAX;
-   bool anyen = false;
-   const bool check_zero = !!(vhdr->flags & RT_PD_VALS_HAS_ZERO_DLY);
-   const bool per_inst = !!(vhdr->flags & RT_PD_VALS_PER_INST);
-
-   for (uint32_t i = 0; i < ninst; i++) {
-      const uint16_t pi = insts[i].path_idx;
-      if (enabled != NULL && !enabled[pi])
-         continue;
-      anyen = true;
-      const int64_t a = insts[i].is_stamp
-         ? stamp_ages[insts[i].src_idx] : src_ages[insts[i].src_idx];
-      if (a == 0 && check_zero) {
-         const uint32_t vidx = per_inst ? (bd->start + i) : pi;
-         const rt_path_val_entry_t *ve = &(st->ventries[vidx]);
-         if (ve->has_zero && pd_val_delay(ve, st->vpool, tr) == 0) {
-            // Active zero-delay path wins 30.5.3 tie-breaking immediately
-            *after_out = 0;
-            *reject_out = 0;
-            return;
-         }
-      }
-      if (a < tmin)
-         tmin = a;
-   }
-
-   if (!anyen) {
-      *after_out = 0;
-      *reject_out = 0;
-      return;
-   }
-
-   int64_t best_d = INT64_MAX, best_r = 0;
-   for (uint32_t i = 0; i < ninst; i++) {
-      const uint16_t pi = insts[i].path_idx;
-      if (enabled != NULL && !enabled[pi])
-         continue;
-      const int64_t a = insts[i].is_stamp
-         ? stamp_ages[insts[i].src_idx] : src_ages[insts[i].src_idx];
-      if (a != tmin)
-         continue;
-      const uint32_t vidx = per_inst ? (bd->start + i) : pi;
-      const rt_path_val_entry_t *ve = &(st->ventries[vidx]);
-      const int64_t d = pd_val_delay(ve, st->vpool, tr);
-      if (d < best_d) {
-         best_d = d;
-         best_r = (ve->has_reject && ve->reject < d) ? ve->reject : d;
-      }
-   }
-
-   const int64_t spent = (tmin == INT64_MAX) ? (int64_t)now : tmin;
-   const int64_t after = (best_d > spent) ? (best_d - spent) : 0;
-   const int64_t reject = (best_r < after) ? best_r : after;
-   *after_out = after;
-   *reject_out = reject;
+   pd_select_delay_impl(st->shdr, st->insts, bd, false,
+                        st->vhdr, st->ventries, st->vpool,
+                        NULL, 0, enabled, src_ages, stamp_ages,
+                        tr, now, after_out, reject_out);
 }
 
 static inline __attribute__((always_inline)) void
