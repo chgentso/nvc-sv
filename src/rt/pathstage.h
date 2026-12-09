@@ -500,6 +500,65 @@ static inline uint32_t pd_cval_pack(rt_pd_cval_pool_t *pool,
    return base;
 }
 
+static inline uint32_t pd_cval_copy_slice(rt_pd_cval_pool_t *dst,
+                                          const rt_pd_cval_pool_t *src,
+                                          uint32_t src_off)
+{
+   const uint32_t base = dst->u32_cnt;
+   const uint32_t *u = src->u32 + src_off;
+   const uint32_t h0 = u[0];
+
+   if (h0 & RT_PD_VALS_ALL_ZERO) {
+      pd_cval_push_u32(dst, h0);
+      return base;
+   }
+
+   if (h0 & RT_PD_CV_SINGLE) {
+      const uint8_t vc = pd_code_to_vclass((h0 >> RT_PD_CV_VCLASS_SHIFT)
+                                           & RT_PD_CV_VCLASS_MASK);
+      const uint32_t n = (uint32_t)vc + ((h0 & RT_PD_CV_E0_REJECT) ? 1u : 0u);
+      pd_cval_push_u32(dst, h0);
+      if (h0 & RT_PD_CV_E0_I64) {
+         const int64_t *iv = src->i64 + u[1];
+         const uint32_t ioff = dst->i64_cnt;
+         for (uint32_t k = 0; k < n; k++)
+            pd_cval_push_i64(dst, iv[k]);
+         pd_cval_push_u32(dst, ioff);
+      }
+      else {
+         for (uint32_t k = 0; k < n; k++)
+            pd_cval_push_u32(dst, u[1 + k]);
+      }
+      return base;
+   }
+
+   const uint32_t nent = h0 >> RT_PD_CV_NENT_SHIFT;
+   pd_cval_push_u32(dst, h0);
+   for (uint32_t i = 0; i < nent; i++)
+      pd_cval_push_u32(dst, 0u);
+
+   for (uint32_t i = 0; i < nent; i++) {
+      const uint32_t ed = u[1 + i];
+      const uint8_t vc = pd_code_to_vclass(ed & RT_PD_CVE_VCLASS_MASK);
+      const uint32_t n = (uint32_t)vc + ((ed & RT_PD_CVE_REJECT) ? 1u : 0u);
+      const uint32_t soff = ed >> RT_PD_CVE_OFF_SHIFT;
+      uint32_t doff;
+      if (ed & RT_PD_CVE_I64) {
+         const int64_t *iv = src->i64 + soff;
+         doff = dst->i64_cnt;
+         for (uint32_t k = 0; k < n; k++)
+            pd_cval_push_i64(dst, iv[k]);
+      }
+      else {
+         doff = dst->u32_cnt - base;
+         for (uint32_t k = 0; k < n; k++)
+            pd_cval_push_u32(dst, u[soff + k]);
+      }
+      dst->u32[base + 1 + i] = (ed & 0x3fu) | (doff << RT_PD_CVE_OFF_SHIFT);
+   }
+   return base;
+}
+
 static inline void pd_cval_entry_get(const rt_pd_cval_pool_t *pool,
                                      uint32_t val_off, uint32_t vidx, int tr,
                                      int64_t *d_out, int64_t *r_out)
@@ -727,6 +786,8 @@ typedef struct {
    const rt_path_vals_hdr_t   *vhdr;
    const rt_path_val_entry_t  *ventries;
    const int64_t              *vpool;
+   const rt_pd_cval_pool_t    *cval_pool;
+   uint32_t                    cval_off;
    rt_signal_t                *port_sig;
    uint32_t                    port_offset;
    rt_signal_t                *dst_sig;

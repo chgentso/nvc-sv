@@ -5074,8 +5074,10 @@ void rt_svsim_adopt_stages(rt_model_t *m, rt_svsim_mgr_t *mgr)
       }
 
       // Pack value slice into compact design value blob
-      const uint32_t val_off = pd_cval_pack(&(mgr->stage_vals), info.vhdr,
-                                            info.ventries, info.vpool);
+      const uint32_t val_off = info.cval_pool != NULL
+         ? pd_cval_copy_slice(&(mgr->stage_vals), info.cval_pool, info.cval_off)
+         : pd_cval_pack(&(mgr->stage_vals), info.vhdr,
+                        info.ventries, info.vpool);
 
       const uint32_t dly_base = (dst_g != SVSIM_NONE)
          ? svsim_dly_alloc_vec(mgr, dst_g, shdr->width)

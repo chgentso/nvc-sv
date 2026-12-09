@@ -1830,6 +1830,59 @@ bool mir_persist_write_file(const char *path, tree_t top, mir_context_t *mc,
       pb_wr_uint(&toc_buf, lp->link_idx);
    }
 
+   const uint32_t leaf_nsrcs   = lt != NULL ? lt->nstage_srcs     : 0u;
+   const uint32_t leaf_nblobs  = lt != NULL ? lt->shape_blobs_len : 0u;
+   const uint32_t leaf_nshapes = lt != NULL ? lt->nstage_shapes   : 0u;
+   const uint32_t leaf_nu32    = lt != NULL ? lt->cvals.u32_cnt   : 0u;
+   const uint32_t leaf_ni64    = lt != NULL ? lt->cvals.i64_cnt   : 0u;
+   const uint32_t leaf_ntchk   = lt != NULL ? lt->ntcheck_slots   : 0u;
+   const uint32_t leaf_nstages = lt != NULL ? lt->nstages         : 0u;
+
+   pb_wr_uint(&toc_buf, leaf_nsrcs);
+   for (uint32_t i = 0; i < leaf_nsrcs; i++) {
+      const leaf_stage_src_t *ls = &lt->stage_srcs[i];
+      pb_wr_u16(&toc_buf, ls->port_idx);
+      pb_wr_uint(&toc_buf, ls->off);
+      pb_wr_uint(&toc_buf, ls->cnt);
+   }
+
+   pb_wr_uint(&toc_buf, leaf_nblobs);
+   if (leaf_nblobs > 0)
+      pb_wr_bytes(&toc_buf, lt->shape_blobs, leaf_nblobs);
+
+   pb_wr_uint(&toc_buf, leaf_nshapes);
+   for (uint32_t i = 0; i < leaf_nshapes; i++) {
+      const leaf_stage_shape_t *sh = &lt->stage_shapes[i];
+      pb_wr_uint(&toc_buf, sh->blob_off);
+      pb_wr_uint(&toc_buf, sh->blob_size);
+      pb_wr_uint(&toc_buf, sh->src_base);
+      pb_wr_u16(&toc_buf, sh->nsrcs);
+   }
+
+   pb_wr_uint(&toc_buf, leaf_nu32);
+   if (leaf_nu32 > 0)
+      pb_wr_bytes(&toc_buf, lt->cvals.u32, leaf_nu32 * sizeof(uint32_t));
+
+   pb_wr_uint(&toc_buf, leaf_ni64);
+   if (leaf_ni64 > 0)
+      pb_wr_bytes(&toc_buf, lt->cvals.i64, leaf_ni64 * sizeof(int64_t));
+
+   pb_wr_uint(&toc_buf, leaf_ntchk);
+   if (leaf_ntchk > 0)
+      pb_wr_bytes(&toc_buf, lt->tcheck_slots, leaf_ntchk * sizeof(int64_t));
+
+   pb_wr_uint(&toc_buf, leaf_nstages);
+   for (uint32_t i = 0; i < leaf_nstages; i++) {
+      const leaf_stage_t *ls = &lt->stages[i];
+      pb_wr_u8(&toc_buf, ls->kind);
+      pb_wr_u8(&toc_buf, ls->dst_hops);
+      pb_wr_u16(&toc_buf, ls->port_idx);
+      pb_wr_u16(&toc_buf, ls->shape_idx);
+      pb_wr_u16(&toc_buf, ls->dst_slot);
+      pb_wr_int(&toc_buf, ls->dst_bit_offset);
+      pb_wr_uint(&toc_buf, ls->val_off);
+   }
+
    pb_wr_uint(&toc_buf, leaf_ndescs);
    for (uint32_t i = 0; i < leaf_ndescs; i++) {
       const leaf_desc_t *ld = &lt->descs[i];
@@ -1839,6 +1892,9 @@ bool mir_persist_write_file(const char *path, tree_t top, mir_context_t *mc,
       pb_wr_u16(&toc_buf, ld->nports);
       pb_wr_u16(&toc_buf, ld->flags);
       pb_wr_u32(&toc_buf, ld->param_vec2_mask);
+      pb_wr_uint(&toc_buf, ld->stage_base);
+      pb_wr_u16(&toc_buf, ld->nstages);
+      pb_wr_uint(&toc_buf, ld->tcheck_off);
    }
 
    // Lazy stubs directory
@@ -3052,6 +3108,104 @@ bool mir_persist_load_file(const char *path, mir_context_t *mc, tree_t top,
       }
    }
 
+   const uint32_t leaf_nsrcs = !tr.err ? (uint32_t)pb_rd_uint(&tr) : 0u;
+   if (!tr.err && leaf_nsrcs > 0) {
+      if (leaf_tab == NULL)
+         leaf_tab = xcalloc(sizeof(mir_leaf_table_t));
+      leaf_tab->nstage_srcs = leaf_nsrcs;
+      leaf_tab->max_stage_srcs = leaf_nsrcs;
+      leaf_tab->stage_srcs = xcalloc_array(leaf_nsrcs,
+                                           sizeof(leaf_stage_src_t));
+      for (uint32_t i = 0; i < leaf_nsrcs && !tr.err; i++) {
+         leaf_tab->stage_srcs[i].port_idx = pb_rd_u16(&tr);
+         leaf_tab->stage_srcs[i].off      = (uint32_t)pb_rd_uint(&tr);
+         leaf_tab->stage_srcs[i].cnt      = (uint32_t)pb_rd_uint(&tr);
+      }
+   }
+
+   const uint32_t leaf_nblobs = !tr.err ? (uint32_t)pb_rd_uint(&tr) : 0u;
+   if (!tr.err && leaf_nblobs > 0) {
+      if (leaf_tab == NULL)
+         leaf_tab = xcalloc(sizeof(mir_leaf_table_t));
+      leaf_tab->shape_blobs_len = leaf_nblobs;
+      leaf_tab->max_shape_blobs = leaf_nblobs;
+      leaf_tab->shape_blobs = xmalloc(leaf_nblobs);
+      pb_rd_bytes(&tr, leaf_tab->shape_blobs, leaf_nblobs);
+   }
+
+   const uint32_t leaf_nshapes = !tr.err ? (uint32_t)pb_rd_uint(&tr) : 0u;
+   if (!tr.err && leaf_nshapes > 0) {
+      if (leaf_tab == NULL)
+         leaf_tab = xcalloc(sizeof(mir_leaf_table_t));
+      leaf_tab->nstage_shapes = leaf_nshapes;
+      leaf_tab->max_stage_shapes = leaf_nshapes;
+      leaf_tab->stage_shapes = xcalloc_array(leaf_nshapes,
+                                             sizeof(leaf_stage_shape_t));
+      for (uint32_t i = 0; i < leaf_nshapes && !tr.err; i++) {
+         leaf_stage_shape_t *sh = &leaf_tab->stage_shapes[i];
+         sh->blob_off  = (uint32_t)pb_rd_uint(&tr);
+         sh->blob_size = (uint32_t)pb_rd_uint(&tr);
+         sh->src_base  = (uint32_t)pb_rd_uint(&tr);
+         sh->nsrcs     = pb_rd_u16(&tr);
+         if (!tr.err && ((uint64_t)sh->blob_off + sh->blob_size > leaf_nblobs
+                         || (sh->blob_off & 7u) != 0
+                         || (uint64_t)sh->src_base + sh->nsrcs > leaf_nsrcs))
+            tr.err = true;
+      }
+   }
+
+   const uint32_t leaf_nu32 = !tr.err ? (uint32_t)pb_rd_uint(&tr) : 0u;
+   if (!tr.err && leaf_nu32 > 0) {
+      if (leaf_tab == NULL)
+         leaf_tab = xcalloc(sizeof(mir_leaf_table_t));
+      leaf_tab->cvals.u32_cnt = leaf_nu32;
+      leaf_tab->cvals.u32_cap = leaf_nu32;
+      leaf_tab->cvals.u32 = xmalloc_array(leaf_nu32, sizeof(uint32_t));
+      pb_rd_bytes(&tr, leaf_tab->cvals.u32, leaf_nu32 * sizeof(uint32_t));
+   }
+
+   const uint32_t leaf_ni64 = !tr.err ? (uint32_t)pb_rd_uint(&tr) : 0u;
+   if (!tr.err && leaf_ni64 > 0) {
+      if (leaf_tab == NULL)
+         leaf_tab = xcalloc(sizeof(mir_leaf_table_t));
+      leaf_tab->cvals.i64_cnt = leaf_ni64;
+      leaf_tab->cvals.i64_cap = leaf_ni64;
+      leaf_tab->cvals.i64 = xmalloc_array(leaf_ni64, sizeof(int64_t));
+      pb_rd_bytes(&tr, leaf_tab->cvals.i64, leaf_ni64 * sizeof(int64_t));
+   }
+
+   const uint32_t leaf_ntchk = !tr.err ? (uint32_t)pb_rd_uint(&tr) : 0u;
+   if (!tr.err && leaf_ntchk > 0) {
+      if (leaf_tab == NULL)
+         leaf_tab = xcalloc(sizeof(mir_leaf_table_t));
+      leaf_tab->ntcheck_slots = leaf_ntchk;
+      leaf_tab->max_tcheck_slots = leaf_ntchk;
+      leaf_tab->tcheck_slots = xmalloc_array(leaf_ntchk, sizeof(int64_t));
+      pb_rd_bytes(&tr, leaf_tab->tcheck_slots, leaf_ntchk * sizeof(int64_t));
+   }
+
+   const uint32_t leaf_nstages = !tr.err ? (uint32_t)pb_rd_uint(&tr) : 0u;
+   if (!tr.err && leaf_nstages > 0) {
+      if (leaf_tab == NULL)
+         leaf_tab = xcalloc(sizeof(mir_leaf_table_t));
+      leaf_tab->nstages = leaf_nstages;
+      leaf_tab->max_stages = leaf_nstages;
+      leaf_tab->stages = xcalloc_array(leaf_nstages, sizeof(leaf_stage_t));
+      for (uint32_t i = 0; i < leaf_nstages && !tr.err; i++) {
+         leaf_stage_t *ls = &leaf_tab->stages[i];
+         ls->kind           = pb_rd_u8(&tr);
+         ls->dst_hops       = pb_rd_u8(&tr);
+         ls->port_idx       = pb_rd_u16(&tr);
+         ls->shape_idx      = pb_rd_u16(&tr);
+         ls->dst_slot       = pb_rd_u16(&tr);
+         ls->dst_bit_offset = (int32_t)pb_rd_int(&tr);
+         ls->val_off        = (uint32_t)pb_rd_uint(&tr);
+         if (!tr.err && (ls->shape_idx >= leaf_nshapes
+                         || ls->val_off >= leaf_nu32))
+            tr.err = true;
+      }
+   }
+
    const uint32_t leaf_ndescs = !tr.err ? (uint32_t)pb_rd_uint(&tr) : 0u;
    if (!tr.err && leaf_ndescs > 0) {
       if (leaf_tab == NULL)
@@ -3067,8 +3221,14 @@ bool mir_persist_load_file(const char *path, mir_context_t *mc, tree_t top,
          ld->nports          = pb_rd_u16(&tr);
          ld->flags           = pb_rd_u16(&tr);
          ld->param_vec2_mask = pb_rd_u32(&tr);
+         ld->stage_base      = (uint32_t)pb_rd_uint(&tr);
+         ld->nstages         = pb_rd_u16(&tr);
+         ld->tcheck_off      = (uint32_t)pb_rd_uint(&tr);
          if (!tr.err && (ld->qual == NULL || ld->body_name == NULL
-                         || (uint64_t)ld->port_base + ld->nports > leaf_nports))
+                         || (uint64_t)ld->port_base + ld->nports > leaf_nports
+                         || (uint64_t)ld->stage_base + ld->nstages > leaf_nstages
+                         || ((ld->flags & LEAF_F_SDF_TCHECK)
+                             && ld->tcheck_off >= leaf_ntchk)))
             tr.err = true;
       }
    }

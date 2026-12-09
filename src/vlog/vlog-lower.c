@@ -56922,7 +56922,7 @@ bool vlog_try_leaf_desc(mir_context_t *mc, ident_t parent, tree_t b)
          .flags           = 0,
          .param_vec2_mask = 0,
       };
-      mir_leaf_put_desc(mc, &desc, NULL, 0);
+      mir_leaf_put_desc(mc, &desc, NULL, 0, NULL, 0);
       return true;
    }
 
@@ -57288,7 +57288,7 @@ bool vlog_try_leaf_desc(mir_context_t *mc, ident_t parent, tree_t b)
          .flags           = flags,
          .param_vec2_mask = param_vec2_mask,
       };
-      mir_leaf_put_desc(mc, &desc, ports, (uint16_t)vlog_nports);
+      mir_leaf_put_desc(mc, &desc, ports, (uint16_t)vlog_nports, NULL, 0);
    }
 
    ACLEAR(pending_links);

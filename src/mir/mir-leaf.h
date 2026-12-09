@@ -19,12 +19,18 @@
 #define _MIR_LEAF_H
 
 #include "prim.h"
+#include "rt/pathstage.h"
 
 #include <stdbool.h>
 #include <stdint.h>
 
 #define LEAF_RES_NONE 0xffu
 #define LEAF_MAX_ARGS 62u
+
+#define LEAF_STAGE_NET          0u
+#define LEAF_STAGE_PORT         1u
+#define LEAF_STAGE_KIND_MASK    0x7fu
+#define LEAF_STAGE_F_ERR_NE_REJ 0x80u
 
 typedef enum {
    LEAF_PORT_ALIAS = 0,
@@ -35,6 +41,7 @@ typedef enum {
 typedef enum {
    LEAF_F_GEN_SHARED   = (1u << 0),
    LEAF_F_PARAM_SHARED = (1u << 1),
+   LEAF_F_SDF_TCHECK   = (1u << 2),
 } leaf_desc_flags_t;
 
 typedef struct {
@@ -75,38 +82,94 @@ typedef struct {
 } leaf_part_t;
 
 typedef struct {
+   uint16_t port_idx;
+   uint16_t pad;
+   uint32_t off;
+   uint32_t cnt;
+} leaf_stage_src_t;
+
+typedef struct {
+   uint32_t blob_off;        // 8-byte aligned byte offset in shape_blobs[]
+   uint32_t blob_size;       // raw byte size of rt_path_shape_hdr_t + arrays
+   uint32_t src_base;        // index into stage_srcs[]
+   uint16_t nsrcs;
+   uint16_t pad;
+} leaf_stage_shape_t;
+
+typedef struct {
+   uint8_t  kind;            // LEAF_STAGE_{NET,PORT} | LEAF_STAGE_F_ERR_NE_REJ
+   uint8_t  dst_hops;        // ancestor hops for watched (NET) or dst (PORT)
+   uint16_t port_idx;        // cell port index
+   uint16_t shape_idx;       // index into stage_shapes[]
+   uint16_t dst_slot;        // ancestor slot for watched (NET) or dst (PORT)
+   int32_t  dst_bit_offset;  // ancestor bit_offset
+   uint32_t val_off;         // offset into cvals.u32[]
+} leaf_stage_t;
+
+typedef struct {
    ident_t  qual;            // tree_ident(hier)
    ident_t  body_name;       // shared MIR_UNIT_INSTANCE name
    uint32_t port_base;       // index into leaf_port_t[]
    uint16_t nports;          // 0 for generate blocks
    uint16_t flags;           // leaf_desc_flags_t
    uint32_t param_vec2_mask; // bit i = 1 if runtime param i is MIR_TYPE_VEC2
+   uint32_t stage_base;      // index into leaf_stage_t[]
+   uint32_t tcheck_off;      // index into tcheck_slots[] (if LEAF_F_SDF_TCHECK)
+   uint16_t nstages;
+   uint16_t pad;
 } leaf_desc_t;
 
 typedef struct _mir_leaf_table {
-   leaf_desc_t   *descs;
-   uint32_t       ndescs;
-   uint32_t       max_descs;
+   leaf_desc_t        *descs;
+   uint32_t            ndescs;
+   uint32_t            max_descs;
 
-   leaf_port_t   *ports;
-   uint32_t       nports;
-   uint32_t       max_ports;
+   leaf_port_t        *ports;
+   uint32_t            nports;
+   uint32_t            max_ports;
 
-   leaf_link_t   *links;
-   uint32_t       nlinks;
-   uint32_t       max_links;
+   leaf_link_t        *links;
+   uint32_t            nlinks;
+   uint32_t            max_links;
 
-   leaf_part_t   *parts;
-   uint32_t       nparts;
-   uint32_t       max_parts;
+   leaf_part_t        *parts;
+   uint32_t            nparts;
+   uint32_t            max_parts;
 
-   leaf_res_fn_t *res_fns;
-   uint32_t       nres_fns;
-   uint32_t       max_res_fns;
+   leaf_res_fn_t      *res_fns;
+   uint32_t            nres_fns;
+   uint32_t            max_res_fns;
+
+   leaf_stage_t       *stages;
+   uint32_t            nstages;
+   uint32_t            max_stages;
+
+   leaf_stage_shape_t *stage_shapes;
+   uint32_t            nstage_shapes;
+   uint32_t            max_stage_shapes;
+
+   uint8_t            *shape_blobs;
+   uint32_t            shape_blobs_len;
+   uint32_t            max_shape_blobs;
+
+   leaf_stage_src_t   *stage_srcs;
+   uint32_t            nstage_srcs;
+   uint32_t            max_stage_srcs;
+
+   rt_pd_cval_pool_t   cvals;
+
+   int64_t            *tcheck_slots;
+   uint32_t            ntcheck_slots;
+   uint32_t            max_tcheck_slots;
+
+   // Direct-mapped dedup cache for tcheck_slots: (off + 1), parallel len
+   uint32_t           *tcheck_cache_off;
+   uint32_t           *tcheck_cache_len;
+   uint32_t            tcheck_cache_cap;
 
    // Open-addressed hash table: qual -> index + 1 in descs[] (0 = empty)
-   uint32_t      *htab;
-   uint32_t       htab_cap;
+   uint32_t           *htab;
+   uint32_t            htab_cap;
 } mir_leaf_table_t;
 
 bool mir_leaf_desc_enabled(void);
@@ -120,8 +183,19 @@ uint8_t mir_leaf_intern_res_fn(mir_context_t *mc, ident_t pkg_name,
                                ident_t var_name);
 uint32_t mir_leaf_add_link(mir_context_t *mc, const leaf_link_t *link,
                            const leaf_part_t *parts, uint16_t nparts);
+bool mir_leaf_intern_stage_shape(mir_context_t *mc, const void *blob,
+                                 uint32_t blob_size,
+                                 const leaf_stage_src_t *srcs, uint16_t nsrcs,
+                                 uint16_t *idx_out);
+uint32_t mir_leaf_add_cval(mir_context_t *mc,
+                           const rt_path_vals_hdr_t *vhdr,
+                           const rt_path_val_entry_t *ventries,
+                           const int64_t *vpool);
+uint32_t mir_leaf_intern_tcheck_slots(mir_context_t *mc,
+                                      const int64_t *slots, uint32_t nslots);
 void mir_leaf_put_desc(mir_context_t *mc, const leaf_desc_t *desc,
-                       const leaf_port_t *ports, uint16_t nports);
+                       const leaf_port_t *ports, uint16_t nports,
+                       const leaf_stage_t *stages, uint16_t nstages);
 void mir_leaf_table_rebuild_index(mir_leaf_table_t *lt);
 
 #endif  // _MIR_LEAF_H

@@ -1997,15 +1997,44 @@ START_TEST(test_persist_leaf_table)
         .elem_size = 1, .wrap_decl_idx = 6, .sig_flags = 0x456,
         .bit_offset = 4, .link_idx = link_idx },
    };
+   rt_path_shape_hdr_t shdr = { .width = 1, .npaths = 1, .ndsts = 1,
+                                .ninsts = 1, .kind = RT_PD_KIND_NET };
+   uint16_t shape_idx = 0;
+   ck_assert(mir_leaf_intern_stage_shape(src, &shdr, sizeof(shdr),
+                                         NULL, 0, &shape_idx));
+   ck_assert_uint_eq(shape_idx, 0);
+
+   rt_path_vals_hdr_t vhdr = {
+      .nentries = 1, .nvals = 1,
+      .flags = RT_PD_VALS_ALL_SAME_DLY | RT_PD_VALS_UNIFORM_TRANS,
+      .uniform_d = 250000, .uniform_r = -1, .uniform_e = -1,
+   };
+   rt_path_val_entry_t ve = { .val_off = 0, .vclass = RT_PD_CLASS_1,
+                              .reject = -1, .error = -1 };
+   int64_t vp[1] = { 250000 };
+   const uint32_t val_off = mir_leaf_add_cval(src, &vhdr, &ve, vp);
+
+   const int64_t tslots[2] = { 100000, 50000 };
+   const uint32_t tcheck_off = mir_leaf_intern_tcheck_slots(src, tslots, 2);
+   ck_assert_uint_eq(tcheck_off, 0);
+   ck_assert_uint_eq(mir_leaf_intern_tcheck_slots(src, tslots, 2), 0);
+
+   const leaf_stage_t stages[1] = {
+      { .kind = LEAF_STAGE_NET, .dst_hops = 1, .port_idx = 1,
+        .shape_idx = shape_idx, .dst_slot = 3, .dst_bit_offset = 0,
+        .val_off = val_off },
+   };
+
    ident_t q0 = ident_new("TOP.U0");
    ident_t b0 = ident_new("WORK.CELL0");
    const leaf_desc_t d0 = {
       .qual            = q0,
       .body_name       = b0,
-      .flags           = LEAF_F_PARAM_SHARED,
+      .flags           = LEAF_F_PARAM_SHARED | LEAF_F_SDF_TCHECK,
       .param_vec2_mask = 0x5,
+      .tcheck_off      = tcheck_off,
    };
-   mir_leaf_put_desc(src, &d0, ports, 3);
+   mir_leaf_put_desc(src, &d0, ports, 3, stages, 1);
 
    ident_t q1 = ident_new("TOP.U0.G0");
    ident_t b1 = ident_new("WORK.CELL0.G0");
@@ -2013,7 +2042,7 @@ START_TEST(test_persist_leaf_table)
       .qual      = q1,
       .body_name = b1,
    };
-   mir_leaf_put_desc(src, &d1, NULL, 0);
+   mir_leaf_put_desc(src, &d1, NULL, 0, NULL, 0);
 
    mir_persist_fp_t fp;
    uint8_t fp_digest[32];
@@ -2043,8 +2072,19 @@ START_TEST(test_persist_leaf_table)
    ck_assert_ptr_nonnull(rd0);
    ck_assert(rd0->body_name == b0);
    ck_assert_uint_eq(rd0->nports, 3);
-   ck_assert_uint_eq(rd0->flags, LEAF_F_PARAM_SHARED);
+   ck_assert_uint_eq(rd0->flags, LEAF_F_PARAM_SHARED | LEAF_F_SDF_TCHECK);
    ck_assert_uint_eq(rd0->param_vec2_mask, 0x5);
+   ck_assert_uint_eq(rd0->nstages, 1);
+   ck_assert_uint_eq(rd0->tcheck_off, 0);
+   ck_assert_uint_eq(lt->nstages, 1);
+   ck_assert_uint_eq(lt->nstage_shapes, 1);
+   ck_assert_uint_eq(lt->ntcheck_slots, 2);
+   ck_assert_int_eq(lt->tcheck_slots[0], 100000);
+   ck_assert_int_eq(lt->tcheck_slots[1], 50000);
+   int64_t cd = 0, cr = 0;
+   pd_cval_entry_get(&(lt->cvals), lt->stages[rd0->stage_base].val_off,
+                     0, 0, &cd, &cr);
+   ck_assert_int_eq(cd, 250000);
    ck_assert_uint_eq(lt->ports[rd0->port_base + 0].kind, LEAF_PORT_ALIAS);
    ck_assert_int_eq(lt->ports[rd0->port_base + 0].bit_offset, 7);
    ck_assert_uint_eq(lt->ports[rd0->port_base + 2].kind, LEAF_PORT_LINK);

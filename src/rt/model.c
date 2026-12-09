@@ -362,6 +362,11 @@ typedef struct _rt_model {
    A(rt_path_stage_t *) path_stages;
    A(void *)          path_blobs;
    hash_t            *path_blob_map;
+   rt_pd_cval_pool_t  pd_cvals;
+   uint8_t           *leaf_shape_blobs;
+   uint32_t           leaf_shape_blobs_len;
+   int64_t           *leaf_tcheck_slots;
+   uint32_t           leaf_tcheck_slots_cnt;
    unsigned           sampler_depth;
    cover_data_t      *cover;
    nvc_rusage_t       ready_rusage;
@@ -1040,10 +1045,16 @@ void model_finish_reheat(rt_model_t *m)
    mir_context_t *mc = jit_get_mir(m->jit);
    if (getenv("NVC_LEAF_DESC_STATS") != NULL && !m->leaf_stats_printed) {
       const mir_leaf_table_t *lt = mir_get_leaf_table(mc);
-      note_at(NULL, "leaf_desc: descs=%u ports=%u links=%u parts=%u res=%u hits=%u",
+      const size_t cval_bytes = lt != NULL
+         ? (size_t)lt->cvals.u32_cnt * sizeof(uint32_t)
+           + (size_t)lt->cvals.i64_cnt * sizeof(int64_t) : 0u;
+      note_at(NULL, "leaf_desc: descs=%u ports=%u links=%u parts=%u res=%u "
+              "stages=%u shapes=%u cval_bytes=%zu tcheck=%u hits=%u",
               lt ? lt->ndescs : 0u, lt ? lt->nports : 0u,
               lt ? lt->nlinks : 0u, lt ? lt->nparts : 0u,
-              lt ? lt->nres_fns : 0u, m->leaf_scope_hits);
+              lt ? lt->nres_fns : 0u, lt ? lt->nstages : 0u,
+              lt ? lt->nstage_shapes : 0u, cval_bytes,
+              lt ? lt->ntcheck_slots : 0u, m->leaf_scope_hits);
       m->leaf_stats_printed = true;
    }
 
@@ -1421,13 +1432,23 @@ void model_free(rt_model_t *m)
    }
    if (getenv("NVC_LEAF_DESC_STATS") != NULL && !m->leaf_stats_printed) {
       const mir_leaf_table_t *lt = mir_get_leaf_table(jit_get_mir(m->jit));
-      note_at(NULL, "leaf_desc: descs=%u ports=%u links=%u parts=%u res=%u hits=%u",
+      const size_t cval_bytes = lt != NULL
+         ? (size_t)lt->cvals.u32_cnt * sizeof(uint32_t)
+           + (size_t)lt->cvals.i64_cnt * sizeof(int64_t) : 0u;
+      note_at(NULL, "leaf_desc: descs=%u ports=%u links=%u parts=%u res=%u "
+              "stages=%u shapes=%u cval_bytes=%zu tcheck=%u hits=%u",
               lt ? lt->ndescs : 0u, lt ? lt->nports : 0u,
               lt ? lt->nlinks : 0u, lt ? lt->nparts : 0u,
-              lt ? lt->nres_fns : 0u, m->leaf_scope_hits);
+              lt ? lt->nres_fns : 0u, lt ? lt->nstages : 0u,
+              lt ? lt->nstage_shapes : 0u, cval_bytes,
+              lt ? lt->ntcheck_slots : 0u, m->leaf_scope_hits);
    }
 
    free(m->leaf_res_cache);
+   free(m->pd_cvals.u32);
+   free(m->pd_cvals.i64);
+   free(m->leaf_shape_blobs);
+   free(m->leaf_tcheck_slots);
    ihash_free(m->res_memo);
    ACLEAR(m->eventsigs);
    ACLEAR(m->init_events);
@@ -1566,6 +1587,40 @@ static void rt_leaf_resolve_signal(rt_model_t *m, const mir_leaf_table_t *lt,
    x_resolve_signal(ss, c->closure, c->nlits, c->flags);
 }
 
+static void *rt_path_stage_new_cval(rt_model_t *m, const void *shape,
+                                    uint32_t cval_off, bool err_ne_rej,
+                                    sig_shared_t *port_sig,
+                                    uint32_t port_offset);
+
+static void rt_leaf_ensure_pools(rt_model_t *m, const mir_leaf_table_t *lt)
+{
+   if (lt->shape_blobs_len > 0 && m->leaf_shape_blobs == NULL) {
+      m->leaf_shape_blobs = xmalloc(lt->shape_blobs_len);
+      memcpy(m->leaf_shape_blobs, lt->shape_blobs, lt->shape_blobs_len);
+      m->leaf_shape_blobs_len = lt->shape_blobs_len;
+   }
+   if (lt->cvals.u32_cnt > 0 && m->pd_cvals.u32 == NULL) {
+      m->pd_cvals.u32_cnt = lt->cvals.u32_cnt;
+      m->pd_cvals.u32_cap = lt->cvals.u32_cnt;
+      m->pd_cvals.u32 = xmalloc_array(lt->cvals.u32_cnt, sizeof(uint32_t));
+      memcpy(m->pd_cvals.u32, lt->cvals.u32,
+             lt->cvals.u32_cnt * sizeof(uint32_t));
+   }
+   if (lt->cvals.i64_cnt > 0 && m->pd_cvals.i64 == NULL) {
+      m->pd_cvals.i64_cnt = lt->cvals.i64_cnt;
+      m->pd_cvals.i64_cap = lt->cvals.i64_cnt;
+      m->pd_cvals.i64 = xmalloc_array(lt->cvals.i64_cnt, sizeof(int64_t));
+      memcpy(m->pd_cvals.i64, lt->cvals.i64,
+             lt->cvals.i64_cnt * sizeof(int64_t));
+   }
+   if (lt->ntcheck_slots > 0 && m->leaf_tcheck_slots == NULL) {
+      m->leaf_tcheck_slots = xmalloc_array(lt->ntcheck_slots, sizeof(int64_t));
+      memcpy(m->leaf_tcheck_slots, lt->tcheck_slots,
+             lt->ntcheck_slots * sizeof(int64_t));
+      m->leaf_tcheck_slots_cnt = lt->ntcheck_slots;
+   }
+}
+
 static void rt_init_leaf_scope(rt_model_t *m, rt_scope_t *s,
                                const mir_leaf_table_t *lt,
                                const leaf_desc_t *desc, void *parent_ctx)
@@ -1638,6 +1693,50 @@ static void rt_init_leaf_scope(rt_model_t *m, rt_scope_t *s,
       }
    }
 
+   if (desc->nstages > 0 || (desc->flags & LEAF_F_SDF_TCHECK))
+      rt_leaf_ensure_pools(m, lt);
+
+   for (uint16_t k = 0; k < desc->nstages; k++) {
+      const leaf_stage_t *ls = &lt->stages[desc->stage_base + k];
+      const leaf_stage_shape_t *sh = &lt->stage_shapes[ls->shape_idx];
+      const void *shape_ptr = m->leaf_shape_blobs + sh->blob_off;
+      const rt_path_shape_hdr_t *shdr = shape_ptr;
+      const uint8_t skind = ls->kind & LEAF_STAGE_KIND_MASK;
+      const bool err_ne_rej = !!(ls->kind & LEAF_STAGE_F_ERR_NE_REJ);
+
+      if (skind == LEAF_STAGE_NET) {
+         sig_shared_t *wss = NULL;
+         int32_t woff = 0;
+         resolve_ancestor_signal(m, s, ls->dst_hops, ls->dst_slot,
+                                 ls->dst_bit_offset, &wss, &woff);
+         void *stage = rt_path_stage_new_cval(m, shape_ptr, ls->val_off,
+                                              err_ne_rej, wss, (uint32_t)woff);
+         sig_shared_t *dss = args[1u + 2u * ls->port_idx].pointer;
+         x_path_stage_add_dst(stage, 0, dss, 0, shdr->width);
+         x_path_stage_finish(stage);
+      }
+      else {
+         sig_shared_t *pss = args[1u + 2u * ls->port_idx].pointer;
+         void *stage = rt_path_stage_new_cval(m, shape_ptr, ls->val_off,
+                                              err_ne_rej, pss, 0);
+         for (uint16_t si = 0; si < sh->nsrcs; si++) {
+            const leaf_stage_src_t *src = &lt->stage_srcs[sh->src_base + si];
+            sig_shared_t *sss = args[1u + 2u * src->port_idx].pointer;
+            const int32_t base_off =
+               (int32_t)args[1u + 2u * src->port_idx + 1u].integer;
+            x_path_stage_add_src(stage, si, sss,
+                                 (uint32_t)(base_off + (int32_t)src->off),
+                                 src->cnt);
+         }
+         sig_shared_t *dss = NULL;
+         int32_t doff = 0;
+         resolve_ancestor_signal(m, s, ls->dst_hops, ls->dst_slot,
+                                 ls->dst_bit_offset, &dss, &doff);
+         x_path_stage_add_dst(stage, 0, dss, (uint32_t)doff, shdr->width);
+         x_path_stage_finish(stage);
+      }
+   }
+
    if (desc->flags & LEAF_F_GEN_SHARED) {
       assert(tree_genmaps(s->where) == 1);
       const uint64_t index =
@@ -1661,6 +1760,9 @@ static void rt_init_leaf_scope(rt_model_t *m, rt_scope_t *s,
          }
       }
    }
+
+   if (desc->flags & LEAF_F_SDF_TCHECK)
+      args[nargs++].pointer = &m->leaf_tcheck_slots[desc->tcheck_off];
 
    assert(nargs <= LEAF_MAX_ARGS);
 
@@ -15020,11 +15122,14 @@ struct _rt_path_stage {
    const rt_path_vals_hdr_t   *vhdr;
    const rt_path_val_entry_t  *ventries;
    const int64_t              *vpool;
+   uint32_t                    cval_off;
    rt_signal_t                *port_sig;
    uint32_t                    port_offset;
    bool                        inited;
    bool                        hosted;
    bool                        watches_attached;
+   bool                        use_cval;
+   bool                        has_error_ne_reject;
    rt_path_src_t              *srcs;
    rt_path_dst_t              *dsts;
    int64_t                    *stamps;
@@ -15180,7 +15285,8 @@ static void pd_eval_conditions(rt_model_t *m, rt_path_stage_t *st,
    pd_eval_ifnone(shdr, st->paths, st->peers, enabled);
 }
 
-static inline void pd_select_delay(const rt_path_stage_t *st,
+static inline void pd_select_delay(const rt_model_t *m,
+                                   const rt_path_stage_t *st,
                                    const rt_path_bit_desc_t *bd,
                                    const uint8_t *enabled,
                                    const int64_t *src_ages,
@@ -15188,10 +15294,17 @@ static inline void pd_select_delay(const rt_path_stage_t *st,
                                    int tr, uint64_t now,
                                    int64_t *after_out, int64_t *reject_out)
 {
-   pd_select_delay_impl(st->shdr, st->insts, bd, false,
-                        st->vhdr, st->ventries, st->vpool,
-                        NULL, 0, enabled, src_ages, stamp_ages,
-                        tr, now, after_out, reject_out);
+   if (st->use_cval)
+      pd_select_delay_impl(st->shdr, st->insts, bd, true,
+                           NULL, NULL, NULL,
+                           &(m->pd_cvals), st->cval_off,
+                           enabled, src_ages, stamp_ages,
+                           tr, now, after_out, reject_out);
+   else
+      pd_select_delay_impl(st->shdr, st->insts, bd, false,
+                           st->vhdr, st->ventries, st->vpool,
+                           NULL, 0, enabled, src_ages, stamp_ages,
+                           tr, now, after_out, reject_out);
 }
 
 static inline __attribute__((always_inline)) void
@@ -15235,7 +15348,8 @@ path_stage_port_cb_impl(uint64_t now, rt_signal_t *signal,
 
    rt_model_t *m = get_model();
    const rt_path_shape_hdr_t *shdr = st->shdr;
-   const rt_path_vals_hdr_t *vhdr = st->vhdr;
+   const uint32_t vflags = st->use_cval
+      ? (m->pd_cvals.u32[st->cval_off] & RT_PD_CV_FLAGS_MASK) : st->vhdr->flags;
    const uint32_t width = shdr->width;
 
    if (shdr->flags & RT_PD_SHAPE_HAS_STAMPS)
@@ -15278,7 +15392,7 @@ path_stage_port_cb_impl(uint64_t now, rt_signal_t *signal,
 
       const int tr = pd_trans_lut[ov][nv];
       int64_t after = 0, reject = 0;
-      pd_select_delay(st, &(st->bits[0]), enabled, src_ages, stamp_ages,
+      pd_select_delay(m, st, &(st->bits[0]), enabled, src_ages, stamp_ages,
                       tr, now, &after, &reject);
       pd_drive_bit(m, st, 0, nv, after, reject, stats);
 
@@ -15376,12 +15490,12 @@ path_stage_port_cb_impl(uint64_t now, rt_signal_t *signal,
 
    const bool all_full = !!(shdr->flags & RT_PD_SHAPE_ALL_FULL);
    const bool hoist_delay = all_full
-      && !!(vhdr->flags & RT_PD_VALS_UNIFORM_TRANS)
-      && !(vhdr->flags & RT_PD_VALS_PER_INST);
+      && !!(vflags & RT_PD_VALS_UNIFORM_TRANS)
+      && !(vflags & RT_PD_VALS_PER_INST);
 
    if (hoist_delay) {
       int64_t after = 0, reject = 0;
-      pd_select_delay(st, &(st->bits[0]), enabled, src_ages, stamp_ages,
+      pd_select_delay(m, st, &(st->bits[0]), enabled, src_ages, stamp_ages,
                       0, now, &after, &reject);
       for (uint32_t k = 0; k < nchg; k++) {
          const uint32_t b = chg_bits[k];
@@ -15396,7 +15510,7 @@ path_stage_port_cb_impl(uint64_t now, rt_signal_t *signal,
          const int tr = pd_trans_lut[ov][nv];
          const rt_path_bit_desc_t *bd = all_full ? &(st->bits[0]) : &(st->bits[b]);
          int64_t after = 0, reject = 0;
-         pd_select_delay(st, bd, enabled, src_ages, stamp_ages,
+         pd_select_delay(m, st, bd, enabled, src_ages, stamp_ages,
                          tr, now, &after, &reject);
          pd_drive_bit(m, st, b, nv, after, reject, stats);
       }
@@ -15463,7 +15577,7 @@ static void path_stage_reset_all(rt_model_t *m, bool late)
                const rt_path_bit_desc_t *bd =
                   all_full ? &(st->bits[0]) : &(st->bits[b]);
                int64_t after = 0, reject = 0;
-               pd_select_delay(st, bd, NULL, NULL, NULL, tr, 0,
+               pd_select_delay(m, st, bd, NULL, NULL, NULL, tr, 0,
                                &after, &reject);
                pd_drive_bit(m, st, b, v, after, reject, m->s0_stats != NULL);
             }
@@ -15569,6 +15683,56 @@ static const void *path_blob_intern(rt_model_t *m, const void *src, size_t size)
    if (existing == NULL)
       hash_put(m->path_blob_map, (const void *)(uintptr_t)h, blob);
    return blob->data;
+}
+
+static void *rt_path_stage_new_cval(rt_model_t *m, const void *shape,
+                                    uint32_t cval_off, bool err_ne_rej,
+                                    sig_shared_t *port_sig,
+                                    uint32_t port_offset)
+{
+   const rt_path_shape_hdr_t *shdr = shape;
+   const uint32_t nbits_desc =
+      (shdr->flags & RT_PD_SHAPE_ALL_FULL) ? 1 : shdr->width;
+
+   const rt_path_shape_path_t *paths = (const rt_path_shape_path_t *)(shdr + 1);
+   const rt_path_stamp_desc_t *sdesc =
+      (const rt_path_stamp_desc_t *)(paths + shdr->npaths);
+   const rt_path_bit_desc_t *bits =
+      (const rt_path_bit_desc_t *)(sdesc + shdr->nstamps);
+   const rt_path_inst_t *insts =
+      (const rt_path_inst_t *)(bits + nbits_desc);
+   const uint16_t *peers = (const uint16_t *)(insts + shdr->ninsts);
+
+   rt_path_stage_t *st = xcalloc(sizeof(rt_path_stage_t));
+   st->shdr                = shdr;
+   st->paths               = paths;
+   st->stamps_desc         = sdesc;
+   st->bits                = bits;
+   st->insts               = insts;
+   st->peers               = peers;
+   st->cval_off            = cval_off;
+   st->use_cval            = true;
+   st->has_error_ne_reject = err_ne_rej;
+   st->port_sig            = container_of(port_sig, rt_signal_t, shared);
+   st->port_offset         = port_offset;
+   st->srcs                = shdr->nsrcs > 0
+      ? xcalloc_array(shdr->nsrcs, sizeof(rt_path_src_t)) : NULL;
+   st->dsts                = shdr->ndsts > 0
+      ? xcalloc_array(shdr->ndsts, sizeof(rt_path_dst_t)) : NULL;
+   st->prev                = xcalloc(shdr->width);
+
+   if (shdr->nstamps > 0) {
+      st->stamps = xmalloc_array(shdr->nstamps, sizeof(int64_t));
+      for (uint32_t i = 0; i < shdr->nstamps; i++)
+         st->stamps[i] = -1;
+   }
+
+   model_thread_t *thread = model_thread(m);
+   st->driver_id.scope = thread->active_scope;
+   st->driver_id.where = st->port_sig->where;
+   st->driver_id.name  = tree_ident(st->port_sig->where);
+
+   return st;
 }
 
 void *x_path_stage_new(const void *shape, size_t shape_size,
@@ -15768,12 +15932,14 @@ void model_path_stage_info(const rt_model_t *m, uint32_t idx,
                            rt_path_stage_info_t *out)
 {
    const rt_path_stage_t *st = m->path_stages.items[idx];
-   bool err_ne_rej = false;
-   for (uint32_t i = 0; i < st->vhdr->nentries; i++) {
-      const rt_path_val_entry_t *ve = &(st->ventries[i]);
-      if (ve->has_error && (!ve->has_reject || ve->error != ve->reject)) {
-         err_ne_rej = true;
-         break;
+   bool err_ne_rej = st->has_error_ne_reject;
+   if (!st->use_cval) {
+      for (uint32_t i = 0; i < st->vhdr->nentries; i++) {
+         const rt_path_val_entry_t *ve = &(st->ventries[i]);
+         if (ve->has_error && (!ve->has_reject || ve->error != ve->reject)) {
+            err_ne_rej = true;
+            break;
+         }
       }
    }
 
@@ -15811,6 +15977,8 @@ void model_path_stage_info(const rt_model_t *m, uint32_t idx,
       .vhdr                = st->vhdr,
       .ventries            = st->ventries,
       .vpool               = st->vpool,
+      .cval_pool           = st->use_cval ? &(m->pd_cvals) : NULL,
+      .cval_off            = st->cval_off,
       .port_sig            = st->port_sig,
       .port_offset         = st->port_offset,
       .dst_sig             = dsig,
@@ -15892,7 +16060,7 @@ void model_path_stage_replay_val(rt_model_t *m, uint32_t idx, uint64_t now,
 
    const int tr = pd_trans_lut[ov][nv];
    int64_t after = 0, reject = 0;
-   pd_select_delay(st, &(st->bits[0]), enabled, src_ages, stamp_ages,
+   pd_select_delay(m, st, &(st->bits[0]), enabled, src_ages, stamp_ages,
                    tr, now, &after, &reject);
    pd_drive_bit(m, st, 0, nv, after, reject, m->s0_stats != NULL);
 
@@ -17106,8 +17274,11 @@ static void s0_stats_report_and_free(rt_model_t *m)
          if (st->shdr->nstamps > 0) n_stamps++;
          if (st->shdr->ndsts > 1) n_multidst++;
          if (st->shdr->width > 1) n_wide++;
-         if (st->vhdr->flags & RT_PD_VALS_ALL_SAME_DLY) n_uniform++;
-         if (st->vhdr->flags & RT_PD_VALS_ALL_ZERO) n_allzero++;
+         const uint32_t vf = st->use_cval
+            ? (m->pd_cvals.u32[st->cval_off] & RT_PD_CV_FLAGS_MASK)
+            : st->vhdr->flags;
+         if (vf & RT_PD_VALS_ALL_SAME_DLY) n_uniform++;
+         if (vf & RT_PD_VALS_ALL_ZERO) n_allzero++;
          if (st->port_sig->shared.flags & SIG_F_ISLAND) n_port_island++;
       }
 
