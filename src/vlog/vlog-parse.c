@@ -27596,7 +27596,13 @@ static vlog_node_t p_setuphold_or_recrem_timing_check(void)
    vlog_node_t t_ref = tcheck_terminal(e_ref);
    vlog_node_t t_data = tcheck_terminal(e_data);
 
-   dly_note_check(t_ref, t_data, d_ref, d_data, setup, hold);
+   // $recrem has the recovery limit first, which applies after the reference
+   // event as a hold limit does, and the removal limit before it as a setup
+   // limit does
+   if (subkind == V_TCHECK_RECREM)
+      dly_note_check(t_ref, t_data, d_ref, d_data, hold, setup);
+   else
+      dly_note_check(t_ref, t_data, d_ref, d_data, setup, hold);
 
    if (d_ref == NULL)
       d_ref = vlog_copy(t_ref, path_copy_pred, NULL);
