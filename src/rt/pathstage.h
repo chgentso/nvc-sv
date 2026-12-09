@@ -506,6 +506,11 @@ static inline void pd_cval_entry_get(const rt_pd_cval_pool_t *pool,
 {
    const uint32_t *u = pool->u32 + val_off;
    const uint32_t h0 = u[0];
+   if (h0 & RT_PD_VALS_ALL_ZERO) {
+      *d_out = 0;
+      *r_out = 0;
+      return;
+   }
    if (h0 & RT_PD_CV_SINGLE) {
       const uint8_t vc = pd_code_to_vclass((h0 >> RT_PD_CV_VCLASS_SHIFT)
                                            & RT_PD_CV_VCLASS_MASK);

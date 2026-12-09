@@ -1085,6 +1085,7 @@ static void svsim_after_ingress(rt_svsim_mgr_t *mgr, bool blocking);
 static void svsim_finish(rt_svsim_mgr_t *mgr);
 static void svsim_delay_free(rt_svsim_mgr_t *mgr);
 static void svsim_stages_free(rt_svsim_mgr_t *mgr);
+static bool svsim_is_sequdp_out(const rt_svsim_mgr_t *mgr, uint32_t g);
 static void svsim_stages_reset(rt_svsim_mgr_t *mgr);
 static void svsim_flush_stages(rt_svsim_mgr_t *mgr, uint64_t now);
 static bool svsim_flush_stages_loop(rt_svsim_mgr_t *mgr, bool finishing);
@@ -4038,7 +4039,25 @@ static inline void svsim_mark_stage_net(rt_svsim_mgr_t *mgr, uint32_t g)
    if (unlikely(!mgr->stages_inited))
       return;
    svsim_hotrec_t *h = &(mgr->hot[g]);
-   if (!(h->aux & SVSIM_HAUX_STAGE_QUEUED)) {
+   if (h->aux & SVSIM_HAUX_STAGE_SRC) {
+      const uint64_t now = mgr->model != NULL ? model_now(mgr->model, NULL) : 0;
+      const uint32_t slot = mgr->stage_src_slot[g];
+      mgr->stage_src_last[slot] = now;
+      const uint32_t lo = mgr->stage_stamp_net_lo[slot];
+      const uint32_t hi = mgr->stage_stamp_net_lo[slot + 1];
+      if (lo < hi) {
+         const uint8_t cur = svsim_stage_read_bit0(mgr, g);
+         const uint8_t old = mgr->stage_src_prev[slot];
+         mgr->stage_src_prev[slot] = cur;
+         for (uint32_t k = lo; k < hi; k++) {
+            const svsim_stage_stamp_ref_t *sr = &(mgr->stage_stamp_net_list[k]);
+            if (pd_match_edge(sr->posedge != 0, old, cur))
+               mgr->stage_stamps[mgr->stage_stamp_lo[sr->stage_idx] + sr->stamp_idx]
+                  = (int64_t)now;
+         }
+      }
+   }
+   if ((h->aux & SVSIM_HAUX_STAGE_P) && !(h->aux & SVSIM_HAUX_STAGE_QUEUED)) {
       h->aux |= SVSIM_HAUX_STAGE_QUEUED;
       APUSH(mgr->stage_q, g);
    }
@@ -4269,30 +4288,8 @@ static void svsim_flush_stages(rt_svsim_mgr_t *mgr, uint64_t now)
    for (uint32_t i = 0; i < nq; i++)
       mgr->hot[q[i]].aux &= ~SVSIM_HAUX_STAGE_QUEUED;
 
-   // Step 1: update all source timestamps & edge-sensitive stamps first so
-   // simultaneous source + P changes in the same slot see age == 0.
-   for (uint32_t i = 0; i < nq; i++) {
-      const uint32_t g = q[i];
-      if (!(mgr->hot[g].aux & SVSIM_HAUX_STAGE_SRC))
-         continue;
-      const uint32_t slot = mgr->stage_src_slot[g];
-      mgr->stage_src_last[slot] = now;
-      const uint32_t lo = mgr->stage_stamp_net_lo[slot];
-      const uint32_t hi = mgr->stage_stamp_net_lo[slot + 1];
-      if (lo < hi) {
-         const uint8_t cur = svsim_stage_read_bit0(mgr, g);
-         const uint8_t old = mgr->stage_src_prev[slot];
-         mgr->stage_src_prev[slot] = cur;
-         for (uint32_t k = lo; k < hi; k++) {
-            const svsim_stage_stamp_ref_t *sr = &(mgr->stage_stamp_net_list[k]);
-            if (pd_match_edge(sr->posedge != 0, old, cur))
-               mgr->stage_stamps[mgr->stage_stamp_lo[sr->stage_idx] + sr->stamp_idx]
-                  = (int64_t)now;
-         }
-      }
-   }
-
-   // Step 2: evaluate all hosted stages whose P net changed in this slot.
+   // Evaluate all hosted stages whose P net changed in this slot (source
+   // timestamps and edge stamps were already updated on mark).
    for (uint32_t i = 0; i < nq; i++) {
       const uint32_t g = q[i];
       if (!(mgr->hot[g].aux & SVSIM_HAUX_STAGE_P))
@@ -4475,7 +4472,8 @@ void rt_svsim_adopt_stages(rt_model_t *m, rt_svsim_mgr_t *mgr)
          continue;
       const svsim_hotrec_t *dh = &(mgr->hot[dst_g]);
       if (dh->written || (dh->slink_in & (SVSIM_SLINK_IN_UP | SVSIM_SLINK_IN_DN))
-          || (dh->flags & (SVSIM_NET_TWO_STATE | SVSIM_NET_MEM | SVSIM_NET_FORCED))
+          || (dh->flags & (SVSIM_NET_TWO_STATE | SVSIM_NET_MEM
+                           | SVSIM_NET_FORCED | SVSIM_NET_GLITCH))
           || (dh->aux & SVSIM_HAUX_STAGE_DST))
          continue;
 
@@ -4896,17 +4894,36 @@ static void svsim_stages_reset(rt_svsim_mgr_t *mgr)
          }
       }
       else {
-         // PATH stage: copy initial P value to dst
-         uint64_t *da = net_a(mgr, dst_g), *db = net_b(mgr, dst_g);
-         const uint64_t *pa = net_a(mgr, st->p_net), *pb = net_b(mgr, st->p_net);
-         const uint32_t nw = mgr->hot[dst_g].nwords;
-         memcpy(da, pa, nw * sizeof(uint64_t));
-         memcpy(db, pb, nw * sizeof(uint64_t));
-         for (uint32_t b = 0; b < width; b++) {
-            const uint8_t v = svsim_stage_read_bit(mgr, st->p_net, b);
-            mgr->stage_prev[mgr->stage_prev_off[s] + b] = v;
-            mgr->dly[dly_base + b].flags |= SVSIM_DLY_DRIVEN;
-            mgr->dly[dly_base + b].drv_bits = v;
+         // PATH stage: copy initial P value to dst (except when P is a
+         // sequential UDP output whose kernel wire starts at z before the
+         // t0_published pass delivers its initial x value).
+         const bool xudp_p = !(mgr->hot[st->p_net].flags & SVSIM_NET_TWO_STATE)
+            && svsim_is_sequdp_out(mgr, st->p_net);
+         if (xudp_p) {
+            const uint32_t nw = mgr->hot[dst_g].nwords;
+            uint64_t *da = net_a(mgr, dst_g), *db = net_b(mgr, dst_g);
+            for (uint32_t w = 0; w < nw; w++) {
+               da[w] = 0;
+               db[w] = (w == nw - 1) ? top_mask(width) : ~UINT64_C(0);
+            }
+            for (uint32_t b = 0; b < width; b++) {
+               mgr->stage_prev[mgr->stage_prev_off[s] + b] = 2u;
+               mgr->dly[dly_base + b].flags |= SVSIM_DLY_DRIVEN;
+               mgr->dly[dly_base + b].drv_bits = 2u;
+            }
+         }
+         else {
+            uint64_t *da = net_a(mgr, dst_g), *db = net_b(mgr, dst_g);
+            const uint64_t *pa = net_a(mgr, st->p_net), *pb = net_b(mgr, st->p_net);
+            const uint32_t nw = mgr->hot[dst_g].nwords;
+            memcpy(da, pa, nw * sizeof(uint64_t));
+            memcpy(db, pb, nw * sizeof(uint64_t));
+            for (uint32_t b = 0; b < width; b++) {
+               const uint8_t v = svsim_stage_read_bit(mgr, st->p_net, b);
+               mgr->stage_prev[mgr->stage_prev_off[s] + b] = v;
+               mgr->dly[dly_base + b].flags |= SVSIM_DLY_DRIVEN;
+               mgr->dly[dly_base + b].drv_bits = v;
+            }
          }
       }
 
@@ -7310,7 +7327,8 @@ bool rt_svsim_has_dirty(rt_svsim_mgr_t *mgr)
    if (mgr == NULL || !mgr->finished)
       return false;
    return mgr->trig_cur->count > 0 || !bits_empty(&(mgr->l0))
-      || mgr->pubq.count > 0 || mgr->cc_dis_dirty.count > 0;
+      || mgr->pubq.count > 0 || mgr->cc_dis_dirty.count > 0
+      || mgr->stage_q.count > 0;
 }
 
 bool rt_svsim_has_commits(rt_svsim_mgr_t *mgr)
@@ -15077,10 +15095,13 @@ static bool svsim_eval_reset_inner(rt_model_t *m, rt_svsim_mgr_t *mgr,
          // its connected net starts at z
          const bool xudp = svsrc && !(h->flags & SVSIM_NET_TWO_STATE)
             && svsim_is_sequdp_out(mgr, g);
-         if (svsrc && ((h->flags & SVSIM_NET_TWO_STATE) || xudp)
-             && (h->flags & SVSIM_NET_PUB) && !(h->flags & SVSIM_NET_QUEUED)) {
-            h->flags |= SVSIM_NET_QUEUED;
-            APUSH(mgr->pubq, g);
+         if (svsrc && ((h->flags & SVSIM_NET_TWO_STATE) || xudp)) {
+            if ((h->flags & SVSIM_NET_PUB) && !(h->flags & SVSIM_NET_QUEUED)) {
+               h->flags |= SVSIM_NET_QUEUED;
+               APUSH(mgr->pubq, g);
+            }
+            if (unlikely(h->aux & (SVSIM_HAUX_STAGE_P | SVSIM_HAUX_STAGE_SRC)))
+               svsim_mark_stage_net(mgr, g);
          }
       }
    }
