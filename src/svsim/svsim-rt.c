@@ -43,6 +43,16 @@
 #include <sys/mman.h>
 #endif
 
+#ifdef __MINGW32__
+// The Windows C runtime has no aligned_alloc and cannot free its blocks with free
+#include <malloc.h>
+#define svsim_aligned_alloc(a, n) _aligned_malloc((n), (a))
+#define svsim_aligned_free(p) _aligned_free(p)
+#else
+#define svsim_aligned_alloc(a, n) aligned_alloc((a), (n))
+#define svsim_aligned_free(p) free(p)
+#endif
+
 // Run-time manager of --sv-engine=fast.
 //
 // Registration (x_svsim_module, x_svsim_instance) only records the
@@ -10085,14 +10095,14 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
    free(mgr->sequdps);
    free(mgr->ff_sequdp);
    ACLEAR(mgr->sequdp_chg);
-   free(mgr->luts);
+   svsim_aligned_free(mgr->luts);
    free(mgr->lut_raw_g);
    free(mgr->disp_lut);
    free(mgr->lut_mask);
    free(mgr->val1);
    free(mgr->v1_only_nets);
    free(mgr->v1_dirty_luts);
-   free(mgr->ffluts);
+   svsim_aligned_free(mgr->ffluts);
    free(mgr->ff_lut);
    free(mgr->fflut_k);
    ACLEAR(mgr->ff_chg);
@@ -10198,7 +10208,7 @@ void rt_svsim_mgr_free(rt_svsim_mgr_t *mgr)
    }
    else {
       free(mgr->mems);
-      free(mgr->hot);
+      svsim_aligned_free(mgr->hot);
       free(mgr->nets);
       free(mgr->slink_dn_lo);
       free(mgr->slink_dn);
@@ -10959,7 +10969,7 @@ static uint32_t svsim_unify_nets(rt_svsim_mgr_t *mgr)
    mgr->nnets = nglobal;
    mgr->nets  = xcalloc_array(MAX(nglobal, 1), sizeof(svsim_net_t));
    const size_t hot_bytes = (size_t)MAX(nglobal, 1u) * sizeof(svsim_hotrec_t);
-   mgr->hot = aligned_alloc(64, hot_bytes);
+   mgr->hot = svsim_aligned_alloc(64, hot_bytes);
    if (mgr->hot == NULL)
       fatal_trace("svsim: out of memory allocating hot records");
    memset(mgr->hot, 0, hot_bytes);
@@ -14634,12 +14644,12 @@ static void svsim_build_dclk(rt_svsim_mgr_t *mgr)
          mgr->dclk_new_efwd_groups = mgr->net_groups;
       }
 
-      free(mgr->luts);          mgr->luts = NULL;
+      svsim_aligned_free(mgr->luts);          mgr->luts = NULL;
       free(mgr->lut_raw_g);     mgr->lut_raw_g = NULL;
       free(mgr->disp_lut);      mgr->disp_lut = NULL;
       free(mgr->lut_mask);      mgr->lut_mask = NULL;
       mgr->nluts = 0;
-      free(mgr->ffluts);        mgr->ffluts = NULL;
+      svsim_aligned_free(mgr->ffluts);        mgr->ffluts = NULL;
       free(mgr->ff_lut);        mgr->ff_lut = NULL;
       free(mgr->fflut_k);       mgr->fflut_k = NULL;
       mgr->nffluts = 0;
@@ -15391,7 +15401,7 @@ static void svsim_build_luts(rt_svsim_mgr_t *mgr)
       return;
    }
 
-   mgr->luts = aligned_alloc(64, (size_t)n * sizeof(svsim_lut_t));
+   mgr->luts = svsim_aligned_alloc(64, (size_t)n * sizeof(svsim_lut_t));
    if (mgr->luts == NULL)
       fatal("out of memory");
    memcpy(mgr->luts, tmp, (size_t)n * sizeof(svsim_lut_t));
@@ -15591,7 +15601,7 @@ static void svsim_build_ffluts(rt_svsim_mgr_t *mgr)
       return;
    }
 
-   mgr->ffluts = aligned_alloc(64, (size_t)n * sizeof(svsim_fflut_t));
+   mgr->ffluts = svsim_aligned_alloc(64, (size_t)n * sizeof(svsim_fflut_t));
    if (mgr->ffluts == NULL)
       fatal("out of memory");
    memcpy(mgr->ffluts, tmp, (size_t)n * sizeof(svsim_fflut_t));
