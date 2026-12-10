@@ -385,6 +385,7 @@ _Static_assert(sizeof(svsim_fflut_t) == 64, "svsim_fflut_t must fit 1 cache line
 
 typedef struct {
    uint32_t net;
+   uint32_t bit;        // LSB-first bit index within net (0 for 1-bit)
    uint32_t edge;
    uint32_t mem_lo;     // FF cone ids in ffmem[mem_lo..mem_hi)
    uint32_t mem_hi;
@@ -396,6 +397,7 @@ typedef struct {
    uint32_t narmed;     // Armed members (svsim_arm)
    uint32_t pend_ticks; // Clock ticks queued for Observed phase
    uint64_t ticks;      // Committed Observed clock ticks
+   uint8_t  last_clk;   // Bit value at last edge test (for multi-bit nets)
 } svsim_egroup_t;
 
 typedef struct {
@@ -1564,6 +1566,23 @@ static bool svsim_store_words(uint64_t *dst_a, uint64_t *dst_b,
 }
 
 
+static inline uint8_t net_bit(rt_svsim_mgr_t *mgr, uint32_t g, uint32_t bit)
+{
+   const svsim_hotrec_t *h = &(mgr->hot[g]);
+   const uint32_t w = bit >> 6, sh = bit & 63u;
+   if (unlikely(h->flags & SVSIM_NET_MEM)) {
+      const uint32_t esz = net_mem(mgr, g)->esz;
+      const uint64_t a = (mem_plane_read_elem(mem_a(mgr, g), esz, 0, w) >> sh) & 1u;
+      const uint64_t b = (h->flags & SVSIM_NET_TWO_STATE)
+         ? 0 : ((mem_plane_read_elem(mem_b(mgr, g), esz, 0, w) >> sh) & 1u);
+      return (uint8_t)((b << 1) | a);
+   }
+   const uint64_t a = (net_a(mgr, g)[w] >> sh) & 1u;
+   const uint64_t b = (h->flags & SVSIM_NET_TWO_STATE)
+      ? 0 : ((net_b(mgr, g)[w] >> sh) & 1u);
+   return (uint8_t)((b << 1) | a);
+}
+
 static inline uint8_t net_bit0(rt_svsim_mgr_t *mgr, uint32_t g)
 {
    const svsim_hotrec_t *h = &(mgr->hot[g]);
@@ -1780,20 +1799,21 @@ static void svsim_trigger(rt_svsim_mgr_t *mgr, uint32_t group)
 
 // Bit 0 of the kernel signal of net g, its current or its last value
 // (b << 1 | a)
-static uint8_t svsim_sig_bit0(const rt_svsim_mgr_t *mgr, uint32_t g, bool last)
+static uint8_t svsim_sig_bit(const rt_svsim_mgr_t *mgr, uint32_t g,
+                             uint32_t bit, bool last)
 {
    const svsim_net_t *n = &(mgr->nets[g]);
    const rt_signal_t *sig = n->sig;
    const uint8_t *data = sig->shared.data + (last ? sig->shared.size : 0);
-   const uint32_t msb_off = n->sig_off + mgr->hot[g].width - 1;   // Bit 0, from the MSB
+   const uint32_t msb_off = n->sig_off + mgr->hot[g].width - 1 - bit;
    if (sig->shared.flags & SIG_F_PACKED) {
       const uint32_t sig_w = sig->bit_width;
       const uint32_t sig_nw = (sig_w + 63) / 64;
       const uint64_t *src_a = (const uint64_t *)data;
-      const uint32_t bit = sig_w - 1 - msb_off;
-      const uint64_t a = (src_a[bit / 64] >> (bit & 63)) & 1;
+      const uint32_t sbit = sig_w - 1 - msb_off;
+      const uint64_t a = (src_a[sbit / 64] >> (sbit & 63)) & 1;
       const uint64_t b = (sig->shared.flags & SIG_F_PACKED4)
-         ? (src_a[sig_nw + bit / 64] >> (bit & 63)) & 1 : 0;
+         ? (src_a[sig_nw + sbit / 64] >> (sbit & 63)) & 1 : 0;
       return (uint8_t)((b << 1) | a);
    }
 
@@ -1804,8 +1824,28 @@ static uint8_t svsim_sig_bit0(const rt_svsim_mgr_t *mgr, uint32_t g, bool last)
    return v & 3;
 }
 
+static inline uint8_t svsim_sig_bit0(const rt_svsim_mgr_t *mgr, uint32_t g,
+                                     bool last)
+{
+   return svsim_sig_bit(mgr, g, 0, last);
+}
+
 // The value whose changes are edges: an input that svsim holds as 2-state
 // (--2state) has edges from and to x and z in its kernel signal
+static inline uint8_t svsim_edge_bit(rt_svsim_mgr_t *mgr, uint32_t g,
+                                     uint32_t bit)
+{
+   const svsim_hotrec_t *h = &(mgr->hot[g]);
+   if (unlikely((h->flags & (SVSIM_NET_TWO_STATE | SVSIM_NET_MEM))
+                == SVSIM_NET_TWO_STATE
+                && !h->written
+                && !(h->slink_in & (SVSIM_SLINK_IN_DN | SVSIM_SLINK_IN_UP)))) {
+      if (mgr->nets[g].sig != NULL)
+         return svsim_sig_bit(mgr, g, bit, false);
+   }
+   return net_bit(mgr, g, bit);
+}
+
 static inline uint8_t svsim_edge_bit0(rt_svsim_mgr_t *mgr, uint32_t g)
 {
    const svsim_hotrec_t *h = &(mgr->hot[g]);
@@ -1819,23 +1859,61 @@ static inline uint8_t svsim_edge_bit0(rt_svsim_mgr_t *mgr, uint32_t g)
    return net_bit0(mgr, g);
 }
 
+static inline void svsim_sync_last_clk(rt_svsim_mgr_t *mgr, uint32_t g)
+{
+   svsim_hotrec_t *h = &(mgr->hot[g]);
+   h->last_clk = svsim_edge_bit0(mgr, g);
+   if (unlikely(h->width > 1 && (h->flags & SVSIM_NET_EDGES))) {
+      for (uint32_t i = h->eg_lo; i < h->eg_hi; i++) {
+         const uint32_t ent = mgr->net_groups[i];
+         if (SVSIM_NG_EDGE(ent) == SVSIM_EDGE_ANY)
+            continue;
+         svsim_egroup_t *eg = &(mgr->groups[SVSIM_NG_GROUP(ent)]);
+         eg->last_clk = svsim_edge_bit(mgr, g, eg->bit);
+      }
+   }
+}
+
 static void svsim_edge_test(rt_svsim_mgr_t *mgr, uint32_t g)
 {
    svsim_hotrec_t *h = &(mgr->hot[g]);
+   const bool suppress = mgr->in_reset
+      || (unlikely(mgr->t0_pending) && mgr->phase == PHASE_AFTER
+          && !h->written
+          && !(h->slink_in & (SVSIM_SLINK_IN_UP | SVSIM_SLINK_SVSRC))
+          && mgr->nets[g].sig != NULL && mgr->model != NULL
+          && !rt_model_has_init_event(mgr->model, mgr->nets[g].sig));
+
+   if (unlikely(h->width > 1)) {
+      h->last_clk = svsim_edge_bit0(mgr, g);
+      for (uint32_t i = h->eg_lo; i < h->eg_hi; i++) {
+         const uint32_t ent = mgr->net_groups[i];
+         const uint32_t group = SVSIM_NG_GROUP(ent);
+         const uint32_t ek = SVSIM_NG_EDGE(ent);
+         if (ek == SVSIM_EDGE_ANY) {
+            if (!suppress)
+               svsim_trigger(mgr, group);
+            continue;
+         }
+         svsim_egroup_t *eg = &(mgr->groups[group]);
+         const uint8_t old_v = eg->last_clk;
+         const uint8_t new_v = svsim_edge_bit(mgr, g, eg->bit);
+         eg->last_clk = new_v;
+         if (suppress)
+            continue;
+         if (ek == SVSIM_EDGE_POS ? svsim_is_posedge(old_v, new_v)
+                                  : svsim_is_negedge(old_v, new_v))
+            svsim_trigger(mgr, group);
+      }
+      return;
+   }
+
    const uint8_t old_v = h->last_clk;
    const uint8_t new_v = svsim_edge_bit0(mgr, g);
    h->last_clk = new_v;
 
-   if (mgr->in_reset)
-      return;   // Edges are armed after the reset passes
-   else if (unlikely(mgr->t0_pending) && mgr->phase == PHASE_AFTER
-            && !h->written
-            && !(h->slink_in & (SVSIM_SLINK_IN_UP | SVSIM_SLINK_SVSRC))
-            && mgr->nets[g].sig != NULL && mgr->model != NULL
-            && !rt_model_has_init_event(mgr->model, mgr->nets[g].sig))
-      return;   // A change in the update phase of 0+0 (a deposit from a
-                // start-of-simulation callback) is before the kernel's
-                // edge-triggered processes start waiting
+   if (suppress)
+      return;
 
    // A whole-net change of a wider net is an event for SVSIM_EDGE_ANY
    // even when bit 0 is unchanged
@@ -2556,11 +2634,11 @@ static void svsim_edge_fwd_off(rt_svsim_mgr_t *mgr)
       const uint32_t old = h->flags;
       h->eg_lo = mgr->own_eg[2 * g];
       h->eg_hi = mgr->own_eg[2 * g + 1];
-      if (old & SVSIM_NET_FWDQ)
-         h->last_clk = svsim_edge_bit0(mgr, g);
       h->flags &= ~(SVSIM_NET_FWDQ | SVSIM_NET_EDGES);
       if (h->eg_hi > h->eg_lo)
          h->flags |= SVSIM_NET_EDGES;
+      if (old & SVSIM_NET_FWDQ)
+         svsim_sync_last_clk(mgr, g);
       if (h->flags != old)
          svsim_mtab_update(mgr, g);
    }
@@ -2701,10 +2779,10 @@ static void svsim_fwdq_unquiet(rt_svsim_mgr_t *mgr, uint32_t g)
    mgr->n_quiet--;
 
    svsim_hotrec_t *h = &(mgr->hot[g]);
-   h->last_clk = svsim_edge_bit0(mgr, g);
    h->flags &= ~(SVSIM_NET_FWDQ | SVSIM_NET_EDGES);
    if (h->eg_hi > h->eg_lo)
       h->flags |= SVSIM_NET_EDGES;
+   svsim_sync_last_clk(mgr, g);
    svsim_mtab_update(mgr, g);
    svsim_refresh_sampled_ptrs(mgr);
 }
@@ -9122,40 +9200,75 @@ static void svsim_defer_slink_edges(rt_svsim_mgr_t *mgr, uint32_t g,
       }
       if (unlikely(dh->flags & SVSIM_NET_EDGES)) {
          const bool dst_two = !!(dh->flags & SVSIM_NET_TWO_STATE);
-         const uint8_t old_v = dh->last_clk;
-         const uint32_t w = bit >> 6, sh = bit & 63u;
-         uint8_t av = (uint8_t)((a[w] >> sh) & 1u);
-         uint8_t bv = b != NULL ? (uint8_t)((b[w] >> sh) & 1u) : 0;
-         if (dst_two) {
-            av &= (uint8_t)~bv;
-            bv = 0;
-         }
-         const uint8_t new_v = (uint8_t)((bv << 1) | av);
-         dh->last_clk = new_v;
-         const bool pos = svsim_is_posedge(old_v, new_v);
-         const bool neg = svsim_is_negedge(old_v, new_v);
-         bool any_checked = false, any_changed = false;
-         for (uint32_t j = dh->eg_lo; j < dh->eg_hi; j++) {
-            const uint32_t ent = mgr->net_groups[j];
-            const uint32_t group = SVSIM_NG_GROUP(ent);
-            switch (SVSIM_NG_EDGE(ent)) {
-            case SVSIM_EDGE_POS:
-               if (pos)
-                  svsim_trigger(mgr, group);
-               break;
-            case SVSIM_EDGE_NEG:
-               if (neg)
-                  svsim_trigger(mgr, group);
-               break;
-            default:
-               if (!any_checked) {
-                  any_checked = true;
-                  any_changed = svsim_slice_differs(mgr, dst, bit, a, b,
-                                                    e->width);
+         if (unlikely(dh->width > 1)) {
+            bool any_checked = false, any_changed = false;
+            for (uint32_t j = dh->eg_lo; j < dh->eg_hi; j++) {
+               const uint32_t ent = mgr->net_groups[j];
+               const uint32_t group = SVSIM_NG_GROUP(ent);
+               const uint32_t ek = SVSIM_NG_EDGE(ent);
+               if (ek == SVSIM_EDGE_ANY) {
+                  if (!any_checked) {
+                     any_checked = true;
+                     any_changed = svsim_slice_differs(mgr, dst, bit, a, b,
+                                                       e->width);
+                  }
+                  if (any_changed)
+                     svsim_trigger(mgr, group);
+                  continue;
                }
-               if (any_changed)
+               svsim_egroup_t *eg = &(mgr->groups[group]);
+               const uint8_t old_v = eg->last_clk;
+               const uint32_t eb = bit + eg->bit;
+               const uint32_t w = eb >> 6, sh = eb & 63u;
+               uint8_t av = (uint8_t)((a[w] >> sh) & 1u);
+               uint8_t bv = b != NULL ? (uint8_t)((b[w] >> sh) & 1u) : 0;
+               if (dst_two) {
+                  av &= (uint8_t)~bv;
+                  bv = 0;
+               }
+               const uint8_t new_v = (uint8_t)((bv << 1) | av);
+               eg->last_clk = new_v;
+               if (ek == SVSIM_EDGE_POS ? svsim_is_posedge(old_v, new_v)
+                                        : svsim_is_negedge(old_v, new_v))
                   svsim_trigger(mgr, group);
-               break;
+            }
+         }
+         else {
+            const uint8_t old_v = dh->last_clk;
+            const uint32_t w = bit >> 6, sh = bit & 63u;
+            uint8_t av = (uint8_t)((a[w] >> sh) & 1u);
+            uint8_t bv = b != NULL ? (uint8_t)((b[w] >> sh) & 1u) : 0;
+            if (dst_two) {
+               av &= (uint8_t)~bv;
+               bv = 0;
+            }
+            const uint8_t new_v = (uint8_t)((bv << 1) | av);
+            dh->last_clk = new_v;
+            const bool pos = svsim_is_posedge(old_v, new_v);
+            const bool neg = svsim_is_negedge(old_v, new_v);
+            bool any_checked = false, any_changed = false;
+            for (uint32_t j = dh->eg_lo; j < dh->eg_hi; j++) {
+               const uint32_t ent = mgr->net_groups[j];
+               const uint32_t group = SVSIM_NG_GROUP(ent);
+               switch (SVSIM_NG_EDGE(ent)) {
+               case SVSIM_EDGE_POS:
+                  if (pos)
+                     svsim_trigger(mgr, group);
+                  break;
+               case SVSIM_EDGE_NEG:
+                  if (neg)
+                     svsim_trigger(mgr, group);
+                  break;
+               default:
+                  if (!any_checked) {
+                     any_checked = true;
+                     any_changed = svsim_slice_differs(mgr, dst, bit, a, b,
+                                                       e->width);
+                  }
+                  if (any_changed)
+                     svsim_trigger(mgr, group);
+                  break;
+               }
             }
          }
       }
@@ -9184,33 +9297,60 @@ static void svsim_defer_ingress(rt_svsim_mgr_t *mgr, uint32_t g,
    // (e.g. an async reset) triggers its edge groups for the next delta cycle
    // (trig_next) even if a second blocking write in this delta restores it.
    if (unlikely(h->flags & SVSIM_NET_EDGES) && e_lo == 0) {
-      const uint8_t old_v = h->last_clk;
       const bool two = !!(h->flags & SVSIM_NET_TWO_STATE);
-      uint8_t av = (uint8_t)(a[0] & 1u);
-      uint8_t bv = b != NULL ? (uint8_t)(b[0] & 1u) : 0;
-      if (two) {
-         av &= (uint8_t)~bv;
-         bv = 0;
+      if (unlikely(h->width > 1)) {
+         for (uint32_t i = h->eg_lo; i < h->eg_hi; i++) {
+            const uint32_t ent = mgr->net_groups[i];
+            const uint32_t group = SVSIM_NG_GROUP(ent);
+            const uint32_t ek = SVSIM_NG_EDGE(ent);
+            if (ek == SVSIM_EDGE_ANY) {
+               svsim_trigger(mgr, group);
+               continue;
+            }
+            svsim_egroup_t *eg = &(mgr->groups[group]);
+            const uint8_t old_v = eg->last_clk;
+            const uint32_t w = eg->bit >> 6, sh = eg->bit & 63u;
+            uint8_t av = (uint8_t)((a[w] >> sh) & 1u);
+            uint8_t bv = b != NULL ? (uint8_t)((b[w] >> sh) & 1u) : 0;
+            if (two) {
+               av &= (uint8_t)~bv;
+               bv = 0;
+            }
+            const uint8_t new_v = (uint8_t)((bv << 1) | av);
+            eg->last_clk = new_v;
+            if (ek == SVSIM_EDGE_POS ? svsim_is_posedge(old_v, new_v)
+                                     : svsim_is_negedge(old_v, new_v))
+               svsim_trigger(mgr, group);
+         }
       }
-      const uint8_t new_v = (uint8_t)((bv << 1) | av);
-      h->last_clk = new_v;
-      const bool pos = svsim_is_posedge(old_v, new_v);
-      const bool neg = svsim_is_negedge(old_v, new_v);
-      for (uint32_t i = h->eg_lo; i < h->eg_hi; i++) {
-         const uint32_t ent = mgr->net_groups[i];
-         const uint32_t group = SVSIM_NG_GROUP(ent);
-         switch (SVSIM_NG_EDGE(ent)) {
-         case SVSIM_EDGE_POS:
-            if (pos)
+      else {
+         const uint8_t old_v = h->last_clk;
+         uint8_t av = (uint8_t)(a[0] & 1u);
+         uint8_t bv = b != NULL ? (uint8_t)(b[0] & 1u) : 0;
+         if (two) {
+            av &= (uint8_t)~bv;
+            bv = 0;
+         }
+         const uint8_t new_v = (uint8_t)((bv << 1) | av);
+         h->last_clk = new_v;
+         const bool pos = svsim_is_posedge(old_v, new_v);
+         const bool neg = svsim_is_negedge(old_v, new_v);
+         for (uint32_t i = h->eg_lo; i < h->eg_hi; i++) {
+            const uint32_t ent = mgr->net_groups[i];
+            const uint32_t group = SVSIM_NG_GROUP(ent);
+            switch (SVSIM_NG_EDGE(ent)) {
+            case SVSIM_EDGE_POS:
+               if (pos)
+                  svsim_trigger(mgr, group);
+               break;
+            case SVSIM_EDGE_NEG:
+               if (neg)
+                  svsim_trigger(mgr, group);
+               break;
+            default:
                svsim_trigger(mgr, group);
-            break;
-         case SVSIM_EDGE_NEG:
-            if (neg)
-               svsim_trigger(mgr, group);
-            break;
-         default:
-            svsim_trigger(mgr, group);
-            break;
+               break;
+            }
          }
       }
    }
@@ -13369,8 +13509,8 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
       }
    }
 
-   // Edge groups merged per (clock net, edge) over all instances (FF + C-cones)
-   typedef struct { uint32_t net, edge, id; uint8_t is_cc; } eg_ent_t;
+   // Edge groups merged per (clock net, bit, edge) over all instances (FF + C-cones)
+   typedef struct { uint32_t net, bit, edge, id; uint8_t is_cc; } eg_ent_t;
    A(eg_ent_t) ents = AINIT;
    for (uint32_t c = ncomb; c < ncones; c++) {
       const svsim_inst_t *inst = &(mgr->insts.items[cref[c].inst]);
@@ -13381,19 +13521,19 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
          for (uint32_t ei = 0; ei < sd->nedges; ei++) {
             const svsim_edge_desc_t *ed =
                &(d->edges[d->list[sd->edges + ei]]);
-            eg_ent_t ent = { inst->net_ids[ed->net], ed->edge, c, 0 };
+            eg_ent_t ent = { inst->net_ids[ed->net], ed->bit, ed->edge, c, 0 };
             APUSH(ents, ent);
          }
          continue;
       }
       const svsim_edge_desc_t *ed = &(d->edges[cd->edge]);
-      eg_ent_t ent = { inst->net_ids[ed->net], ed->edge, c, 0 };
+      eg_ent_t ent = { inst->net_ids[ed->net], ed->bit, ed->edge, c, 0 };
       APUSH(ents, ent);
       // An FF cone with an async set/reset is also a member of its async
       // group (svsim_cone_desc_t async_edge)
       if (cd->async_edge != SVSIM_NONE) {
          const svsim_edge_desc_t *ae = &(d->edges[cd->async_edge]);
-         eg_ent_t a = { inst->net_ids[ae->net], ae->edge, c, 0 };
+         eg_ent_t a = { inst->net_ids[ae->net], ae->bit, ae->edge, c, 0 };
          APUSH(ents, a);
       }
    }
@@ -13402,34 +13542,37 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
       const svsim_inst_t *inst = &(mgr->insts.items[cc->inst]);
       const svsim_desc_t *d = &(inst->mod->desc);
       const svsim_edge_desc_t *ed = &(d->edges[d->ccones[cc->local].edge]);
-      eg_ent_t ent = { inst->net_ids[ed->net], ed->edge, i, 1 };
+      eg_ent_t ent = { inst->net_ids[ed->net], ed->bit, ed->edge, i, 1 };
       APUSH(ents, ent);
    }
 
-   // Sort by (net, edge, is_cc, id)
+   // Sort by (net, bit, edge, is_cc, id)
    for (uint32_t i = 1; i < ents.count; i++) {
       const eg_ent_t v = ents.items[i];
       uint32_t j = i;
       for (; j > 0; j--) {
          const eg_ent_t *p = &(ents.items[j - 1]);
-         if (p->net < v.net || (p->net == v.net && p->edge < v.edge)
-             || (p->net == v.net && p->edge == v.edge && p->is_cc < v.is_cc)
-             || (p->net == v.net && p->edge == v.edge && p->is_cc == v.is_cc
-                 && p->id <= v.id))
+         if (p->net < v.net
+             || (p->net == v.net && p->bit < v.bit)
+             || (p->net == v.net && p->bit == v.bit && p->edge < v.edge)
+             || (p->net == v.net && p->bit == v.bit && p->edge == v.edge
+                 && p->is_cc < v.is_cc)
+             || (p->net == v.net && p->bit == v.bit && p->edge == v.edge
+                 && p->is_cc == v.is_cc && p->id <= v.id))
             break;
          ents.items[j] = *p;
       }
       ents.items[j] = v;
    }
 
-   // Deduplicate identical (net, edge, is_cc, id) entries (e.g. two ports
+   // Deduplicate identical (net, bit, edge, is_cc, id) entries (e.g. two ports
    // of a sequential UDP bound to the same parent net)
    if (ents.count > 1) {
       uint32_t out = 1;
       for (uint32_t i = 1; i < ents.count; i++) {
          const eg_ent_t *a = &(ents.items[out - 1]);
          const eg_ent_t *b = &(ents.items[i]);
-         if (a->net != b->net || a->edge != b->edge
+         if (a->net != b->net || a->bit != b->bit || a->edge != b->edge
              || a->is_cc != b->is_cc || a->id != b->id)
             ents.items[out++] = *b;
       }
@@ -13454,9 +13597,11 @@ static void svsim_finish(rt_svsim_mgr_t *mgr)
    uint32_t ng = 0, ff_pos = 0, cc_pos = 0;
    for (uint32_t i = 0; i < ents.count; i++) {
       if (i == 0 || ents.items[i].net != ents.items[i - 1].net
+          || ents.items[i].bit != ents.items[i - 1].bit
           || ents.items[i].edge != ents.items[i - 1].edge) {
          svsim_egroup_t *eg = &(mgr->groups[ng++]);
          eg->net    = ents.items[i].net;
+         eg->bit    = ents.items[i].bit;
          eg->edge   = ents.items[i].edge;
          eg->mem_lo = ff_pos;
          eg->mem_hi = ff_pos;
@@ -13982,6 +14127,7 @@ static void svsim_sync_all_next(rt_svsim_mgr_t *mgr)
 
 typedef struct {
    uint32_t net;
+   uint32_t bit;
    uint32_t edge;
    uint32_t id;
    uint8_t  is_cc;
@@ -13992,6 +14138,8 @@ static int svsim_dclk_eg_cmp(const void *pa, const void *pb)
    const svsim_dclk_eg_ent_t *a = pa, *b = pb;
    if (a->net != b->net)
       return a->net < b->net ? -1 : 1;
+   if (a->bit != b->bit)
+      return a->bit < b->bit ? -1 : 1;
    if (a->edge != b->edge)
       return a->edge < b->edge ? -1 : 1;
    if (a->is_cc != b->is_cc)
@@ -14133,7 +14281,8 @@ static void svsim_dclk_off(rt_svsim_mgr_t *mgr)
          const svsim_hotrec_t *rh = &(mgr->hot[rnet]);
          for (uint32_t k = rh->eg_lo; k < rh->eg_hi; k++) {
             const uint32_t mg = SVSIM_NG_GROUP(mgr->net_groups[k]);
-            if (mgr->groups[mg].edge == redge) {
+            if (mgr->groups[mg].edge == redge
+                && mgr->groups[mg].bit == oeg->bit) {
                if (mgr->groups[mg].serial == mgr->serial)
                   APUSH(saved_cur, og);
                else if (mgr->groups[mg].serial == mgr->serial + 1)
@@ -14235,8 +14384,11 @@ static void svsim_dclk_off(rt_svsim_mgr_t *mgr)
       h->eg_lo = mgr->dclk_orig_eg_range[2 * g];
       h->eg_hi = mgr->dclk_orig_eg_range[2 * g + 1];
       h->flags &= ~SVSIM_NET_EDGES;
-      if (h->eg_hi > h->eg_lo)
+      if (h->eg_hi > h->eg_lo) {
          h->flags |= SVSIM_NET_EDGES;
+         if (unlikely(h->width > 1))
+            svsim_sync_last_clk(mgr, g);
+      }
    }
    if (!mgr->dclk_slab_orig)
       free(mgr->fanw);
@@ -14422,14 +14574,15 @@ static void svsim_build_dclk(rt_svsim_mgr_t *mgr)
    mgr->dclk_orig_fan = xmalloc_array(MAX(mgr->nfan, 1u), sizeof(uint32_t));
    memcpy(mgr->dclk_orig_fan, mgr->fan, mgr->nfan * sizeof(uint32_t));
 
-   // Collect remapped (net, edge, is_cc, id) entries across all edge groups
+   // Collect remapped (net, bit, edge, is_cc, id) entries across all edge groups
    A(svsim_dclk_eg_ent_t) meg = AINIT;
    const uint32_t old_ng = mgr->dclk_orig_ngroups;
    uint32_t *old_rnet LOCAL = xmalloc_array(MAX(old_ng, 1u), sizeof(uint32_t));
+   uint32_t *old_rbit LOCAL = xmalloc_array(MAX(old_ng, 1u), sizeof(uint32_t));
    uint32_t *old_redge LOCAL = xmalloc_array(MAX(old_ng, 1u), sizeof(uint32_t));
    for (uint32_t og = 0; og < old_ng; og++) {
       const svsim_egroup_t *eg = &(mgr->dclk_orig_groups[og]);
-      uint32_t rnet = eg->net, redge = eg->edge;
+      uint32_t rnet = eg->net, rbit = eg->bit, redge = eg->edge;
       if (mgr->dclk_flag[rnet]) {
          const svsim_dclk_ent_t *de = &(mgr->dclk_ents[dclk_idx[rnet]]);
          rnet = de->root;
@@ -14441,13 +14594,14 @@ static void svsim_build_dclk(rt_svsim_mgr_t *mgr)
          }
       }
       old_rnet[og] = rnet;
+      old_rbit[og] = rbit;
       old_redge[og] = redge;
       for (uint32_t j = eg->mem_lo; j < eg->mem_hi; j++) {
-         svsim_dclk_eg_ent_t e = { rnet, redge, mgr->dclk_orig_ffmem[j], 0 };
+         svsim_dclk_eg_ent_t e = { rnet, rbit, redge, mgr->dclk_orig_ffmem[j], 0 };
          APUSH(meg, e);
       }
       for (uint32_t j = eg->cc_lo; j < eg->cc_hi; j++) {
-         svsim_dclk_eg_ent_t e = { rnet, redge, mgr->dclk_orig_ccmem[j], 1 };
+         svsim_dclk_eg_ent_t e = { rnet, rbit, redge, mgr->dclk_orig_ccmem[j], 1 };
          APUSH(meg, e);
       }
    }
@@ -14459,7 +14613,7 @@ static void svsim_build_dclk(rt_svsim_mgr_t *mgr)
       for (uint32_t i = 1; i < meg.count; i++) {
          const svsim_dclk_eg_ent_t *a = &(meg.items[out - 1]);
          const svsim_dclk_eg_ent_t *b = &(meg.items[i]);
-         if (a->net != b->net || a->edge != b->edge
+         if (a->net != b->net || a->bit != b->bit || a->edge != b->edge
              || a->is_cc != b->is_cc || a->id != b->id)
             meg.items[out++] = *b;
       }
@@ -14484,9 +14638,11 @@ static void svsim_build_dclk(rt_svsim_mgr_t *mgr)
    uint32_t ng = 0, ff_pos = 0, cc_pos = 0;
    for (uint32_t i = 0; i < meg.count; i++) {
       if (i == 0 || meg.items[i].net != meg.items[i - 1].net
+          || meg.items[i].bit != meg.items[i - 1].bit
           || meg.items[i].edge != meg.items[i - 1].edge) {
          svsim_egroup_t *eg = &(new_groups[ng++]);
          eg->net = meg.items[i].net;
+         eg->bit = meg.items[i].bit;
          eg->edge = meg.items[i].edge;
          eg->mem_lo = ff_pos;
          eg->mem_hi = ff_pos;
@@ -14541,7 +14697,8 @@ static void svsim_build_dclk(rt_svsim_mgr_t *mgr)
       uint32_t mapped = SVSIM_NONE;
       for (uint32_t k = h->eg_lo; k < h->eg_hi; k++) {
          const uint32_t gi = SVSIM_NG_GROUP(new_ng[k]);
-         if (new_groups[gi].edge == old_redge[og]) {
+         if (new_groups[gi].edge == old_redge[og]
+             && new_groups[gi].bit == old_rbit[og]) {
             mapped = gi;
             break;
          }
@@ -16036,7 +16193,7 @@ void rt_svsim_reset(rt_model_t *m, rt_svsim_mgr_t *mgr)
             b[w] = 0;
          }
       }
-      h->last_clk = svsim_edge_bit0(mgr, g);
+      svsim_sync_last_clk(mgr, g);
    }
 
    if (mgr->cen != NULL)
@@ -16290,13 +16447,14 @@ static bool svsim_is_sequdp_out(const rt_svsim_mgr_t *mgr, uint32_t g)
    return false;
 }
 
-static bool svsim_slink_bit0_initev(const rt_svsim_mgr_t *mgr, uint32_t g)
+static bool svsim_slink_bit_initev(const rt_svsim_mgr_t *mgr, uint32_t g,
+                                   uint32_t bit)
 {
    const svsim_net_t *n = &(mgr->nets[g]);
    const svsim_hotrec_t *h = &(mgr->hot[g]);
-   if (n->sig == NULL || n->sig_off < 0 || h->width == 0)
+   if (n->sig == NULL || n->sig_off < 0 || h->width == 0 || bit >= h->width)
       return false;
-   const int32_t b0 = n->sig_off + (int32_t)h->width - 1;
+   const int32_t b0 = n->sig_off + (int32_t)h->width - 1 - (int32_t)bit;
    FOR_SIG_NETS(mgr, n->sig, o) {
       const svsim_net_t *on = &(mgr->nets[o]);
       const svsim_hotrec_t *oh = &(mgr->hot[o]);
@@ -16312,6 +16470,12 @@ static bool svsim_slink_bit0_initev(const rt_svsim_mgr_t *mgr, uint32_t g)
       }
    }
    return true;
+}
+
+static inline bool svsim_slink_bit0_initev(const rt_svsim_mgr_t *mgr,
+                                           uint32_t g)
+{
+   return svsim_slink_bit_initev(mgr, g, 0);
 }
 
 static bool svsim_has_reset_run(const rt_svsim_mgr_t *mgr, uint32_t g);
@@ -16552,12 +16716,22 @@ void rt_svsim_mark_reset_edges(rt_svsim_mgr_t *mgr)
    for (uint32_t g = 0; g < mgr->nnets; g++) {
       const svsim_net_t *n = &(mgr->nets[g]);
       svsim_hotrec_t *h = &(mgr->hot[g]);
-      h->last_clk = svsim_edge_bit0(mgr, g);
-      if ((h->flags & SVSIM_NET_EDGES) && !h->written
-          && !(h->slink_in & (SVSIM_SLINK_IN_UP | SVSIM_SLINK_SVSRC))
-          && n->sig != NULL && n->nelems == 1 && mgr->model != NULL
-          && rt_model_has_init_event(mgr->model, n->sig))
-         h->last_clk = svsim_sig_bit0(mgr, g, true);
+      const bool has_initev = (h->flags & SVSIM_NET_EDGES) && !h->written
+         && !(h->slink_in & (SVSIM_SLINK_IN_UP | SVSIM_SLINK_SVSRC))
+         && n->sig != NULL && n->nelems == 1 && mgr->model != NULL
+         && rt_model_has_init_event(mgr->model, n->sig);
+      h->last_clk = has_initev ? svsim_sig_bit0(mgr, g, true)
+                               : svsim_edge_bit0(mgr, g);
+      if (unlikely(h->width > 1 && (h->flags & SVSIM_NET_EDGES))) {
+         for (uint32_t i = h->eg_lo; i < h->eg_hi; i++) {
+            const uint32_t ent = mgr->net_groups[i];
+            if (SVSIM_NG_EDGE(ent) == SVSIM_EDGE_ANY)
+               continue;
+            svsim_egroup_t *eg = &(mgr->groups[SVSIM_NG_GROUP(ent)]);
+            eg->last_clk = has_initev ? svsim_sig_bit(mgr, g, eg->bit, true)
+                                      : svsim_edge_bit(mgr, g, eg->bit);
+         }
+      }
    }
 
    // An always @(...) block starts waiting at time zero: its event bits
@@ -16608,16 +16782,38 @@ void rt_svsim_mark_reset_edges(rt_svsim_mgr_t *mgr)
          || (h->slink_in & (SVSIM_SLINK_IN_UP | SVSIM_SLINK_SVSRC));
       if ((f & SVSIM_NET_EDGES) && (f & SVSIM_NET_INITEV)
           && svsrc && !(f & SVSIM_NET_MEM)) {
-         if (!(h->slink_in & SVSIM_SLINK_IN_DN)
-             || svsim_slink_bit0_initev(mgr, g)) {
-            // A two-state net starts at 0, not x; one with a kernel
-            // signal is what that signal is (packed 2-state signals carry
-            // SIG_F_PACKED2 rather than SIG_F_TWO_STATE)
-            const rt_signal_t *sig = mgr->nets[g].sig;
-            const bool two = sig != NULL
-               ? !!(sig->shared.flags & (SIG_F_TWO_STATE | SIG_F_PACKED2))
-               : net_two_state(mgr, g);
-            h->last_clk = two ? 0 : 3;
+         // A two-state net starts at 0, not x; one with a kernel
+         // signal is what that signal is (packed 2-state signals carry
+         // SIG_F_PACKED2 rather than SIG_F_TWO_STATE)
+         const rt_signal_t *sig = mgr->nets[g].sig;
+         const bool two = sig != NULL
+            ? !!(sig->shared.flags & (SIG_F_TWO_STATE | SIG_F_PACKED2))
+            : net_two_state(mgr, g);
+         const uint8_t init_v = two ? 0 : 3;
+         if (unlikely(h->width > 1)) {
+            bool any_test = false;
+            for (uint32_t i = h->eg_lo; i < h->eg_hi; i++) {
+               const uint32_t ent = mgr->net_groups[i];
+               const uint32_t ek = SVSIM_NG_EDGE(ent);
+               if (ek == SVSIM_EDGE_ANY) {
+                  if (!(h->slink_in & SVSIM_SLINK_IN_DN)
+                      || svsim_slink_bit0_initev(mgr, g))
+                     any_test = true;
+                  continue;
+               }
+               svsim_egroup_t *eg = &(mgr->groups[SVSIM_NG_GROUP(ent)]);
+               if (!(h->slink_in & SVSIM_SLINK_IN_DN)
+                   || svsim_slink_bit_initev(mgr, g, eg->bit)) {
+                  eg->last_clk = init_v;
+                  any_test = true;
+               }
+            }
+            if (any_test)
+               svsim_edge_test(mgr, g);
+         }
+         else if (!(h->slink_in & SVSIM_SLINK_IN_DN)
+                  || svsim_slink_bit0_initev(mgr, g)) {
+            h->last_clk = init_v;
             svsim_edge_test(mgr, g);
          }
       }

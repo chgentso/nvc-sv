@@ -137,15 +137,27 @@ uint32_t svsim_desc_add_port_net(svsim_desc_builder_t *b, const char *name,
                               decl, offset);
 }
 
-uint32_t svsim_desc_add_edge(svsim_desc_builder_t *b, uint32_t net,
-                             svsim_edge_kind_t edge, bool async)
+uint32_t svsim_desc_add_edge_bit(svsim_desc_builder_t *b, uint32_t net,
+                                 uint32_t bit, svsim_edge_kind_t edge,
+                                 bool async)
 {
    assert(net < b->nets.count);
    b->nets.items[net].flags |= SVSIM_NET_CLOCK;
 
-   svsim_edge_desc_t e = { .net = net, .edge = edge, .async = async };
+   svsim_edge_desc_t e = {
+      .net   = net,
+      .bit   = bit,
+      .edge  = edge,
+      .async = async,
+   };
    APUSH(b->edges, e);
    return b->edges.count - 1;
+}
+
+uint32_t svsim_desc_add_edge(svsim_desc_builder_t *b, uint32_t net,
+                             svsim_edge_kind_t edge, bool async)
+{
+   return svsim_desc_add_edge_bit(b, net, 0, edge, async);
 }
 
 uint32_t svsim_desc_add_cone(svsim_desc_builder_t *b, svsim_cone_kind_t kind,
@@ -620,6 +632,8 @@ bool svsim_desc_parse(const void *blob, size_t size, svsim_desc_t *out,
       const svsim_edge_desc_t *e = &(out->edges[i]);
       if (e->net >= h->nnets || e->edge == 0 || e->edge > SVSIM_EDGE_ANY)
          DESC_FAIL("bad edge group");
+      else if (e->bit > 0 && e->bit >= out->nets[e->net].width)
+         DESC_FAIL("edge bit out of range");
       else if (!(out->nets[e->net].flags & SVSIM_NET_CLOCK))
          DESC_FAIL("edge group on a net without the clock flag");
    }

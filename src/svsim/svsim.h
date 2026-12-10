@@ -132,7 +132,7 @@
 #include <stdbool.h>
 
 #define SVSIM_DESC_MAGIC   0x4d535653u   // "SVSM"
-#define SVSIM_ABI_VERSION  17
+#define SVSIM_ABI_VERSION  18
 
 #define SVSIM_NONE         UINT32_MAX     // Absent index
 #define SVSIM_CHUNK_NONE   UINT16_MAX     // Native cone with no JIT chunk
@@ -290,6 +290,7 @@ typedef struct {
 
 typedef struct {
    uint32_t net;        // Local net index of the clock or async reset
+   uint32_t bit;        // LSB-first bit index within the net (0 for 1-bit)
    uint8_t  edge;       // svsim_edge_kind_t
    uint8_t  async;      // Async set/reset level group
    uint16_t pad;
@@ -613,6 +614,9 @@ uint32_t svsim_desc_add_port_net(svsim_desc_builder_t *b, const char *name,
                                  uint32_t flags, uint32_t decl);
 uint32_t svsim_desc_add_edge(svsim_desc_builder_t *b, uint32_t net,
                              svsim_edge_kind_t edge, bool async);
+uint32_t svsim_desc_add_edge_bit(svsim_desc_builder_t *b, uint32_t net,
+                                 uint32_t bit, svsim_edge_kind_t edge,
+                                 bool async);
 uint32_t svsim_desc_add_cone(svsim_desc_builder_t *b, svsim_cone_kind_t kind,
                              uint32_t flags, uint32_t chunk, uint32_t local,
                              const uint32_t *reads, uint32_t nreads,

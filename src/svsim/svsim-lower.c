@@ -128,6 +128,7 @@ typedef struct {
 
 typedef struct {
    uint32_t net;
+   uint32_t bit;
    uint8_t  edge;
    bool     async;
 } sedge_t;
@@ -1891,15 +1892,16 @@ static void build_nets(svsim_model_t *m, mir_context_t *mc)
 ////////////////////////////////////////////////////////////////////////////
 // Cones
 
-static uint32_t find_edge(svsim_model_t *m, uint32_t net, uint8_t edge,
-                          bool async)
+static uint32_t find_edge(svsim_model_t *m, uint32_t net, uint32_t bit,
+                          uint8_t edge, bool async)
 {
    for (uint32_t i = 0; i < m->edges.count; i++) {
       const sedge_t *e = &(m->edges.items[i]);
-      if (e->net == net && e->edge == edge && e->async == async)
+      if (e->net == net && e->bit == bit && e->edge == edge
+          && e->async == async)
          return i;
    }
-   sedge_t e = { .net = net, .edge = edge, .async = async };
+   sedge_t e = { .net = net, .bit = bit, .edge = edge, .async = async };
    APUSH(m->edges, e);
    return m->edges.count - 1;
 }
@@ -2203,7 +2205,7 @@ static void build_cones(svsim_model_t *m)
                      sig = ip->reads[r];
                }
                assert(sig != UINT32_MAX);
-               const uint32_t e = find_edge(m, sig, SVSIM_EDGE_ANY,
+               const uint32_t e = find_edge(m, sig, 0, SVSIM_EDGE_ANY,
                                             c.seq_edges.count > 0);
                APUSH(c.seq_edges, e);
             }
@@ -2214,11 +2216,11 @@ static void build_cones(svsim_model_t *m)
          {
             c.kind = SVSIM_CONE_FF;
             const island_domain_t *dom = &(isl->domains[ip->domain_id]);
-            c.edge = find_edge(m, dom->clk_sig,
+            c.edge = find_edge(m, dom->clk_sig, 0,
                                dom->clk_posedge
                                ? SVSIM_EDGE_POS : SVSIM_EDGE_NEG, false);
             if (dom->rst_sig >= 0)
-               c.async_edge = find_edge(m, dom->rst_sig,
+               c.async_edge = find_edge(m, dom->rst_sig, 0,
                                         dom->rst_posedge
                                         ? SVSIM_EDGE_POS : SVSIM_EDGE_NEG,
                                         true);
@@ -2230,11 +2232,11 @@ static void build_cones(svsim_model_t *m)
             c.flags |= SVSIM_CF_REPORT;
             c.report_proc_id = p + 1;
             const island_domain_t *dom = &(isl->domains[ip->domain_id]);
-            c.edge = find_edge(m, dom->clk_sig,
+            c.edge = find_edge(m, dom->clk_sig, 0,
                                dom->clk_posedge
                                ? SVSIM_EDGE_POS : SVSIM_EDGE_NEG, false);
             if (dom->rst_sig >= 0)
-               c.async_edge = find_edge(m, dom->rst_sig,
+               c.async_edge = find_edge(m, dom->rst_sig, 0,
                                         dom->rst_posedge
                                         ? SVSIM_EDGE_POS : SVSIM_EDGE_NEG,
                                         true);
@@ -2308,7 +2310,7 @@ static void build_cones(svsim_model_t *m)
    for (uint32_t i = 0; i < m->ccones.count; i++) {
       scc_t *sc = &(m->ccones.items[i]);
       const island_ccone_t *cc = &(isl->ccones[sc->cc_idx]);
-      sc->edge = find_edge(m, sc->clk_sig,
+      sc->edge = find_edge(m, sc->clk_sig, 0,
                            cc->clk_posedge ? SVSIM_EDGE_POS : SVSIM_EDGE_NEG,
                            false);
    }
@@ -3224,8 +3226,8 @@ static void *build_desc(svsim_model_t *m, size_t *size)
       xmalloc_array(MAX(1u, m->edges.count), sizeof(uint32_t));
    for (uint32_t i = 0; i < m->edges.count; i++) {
       const sedge_t *e = &(m->edges.items[i]);
-      edge_desc[i] = svsim_desc_add_edge(b, m->nets[e->net].desc, e->edge,
-                                         e->async);
+      edge_desc[i] = svsim_desc_add_edge_bit(b, m->nets[e->net].desc, e->bit,
+                                             e->edge, e->async);
    }
 
    hash_t *stmt_idx = hash_new(64);
@@ -3605,11 +3607,13 @@ static void dump_desc(const svsim_model_t *m, const svsim_desc_t *d)
 
    for (uint32_t i = 0; i < d->hdr->nedges; i++) {
       const svsim_edge_desc_t *e = &(d->edges[i]);
-      printf("  edge %u %s %s%s\n", i,
+      printf("  edge %u %s %s", i,
              e->edge == SVSIM_EDGE_POS ? "posedge"
              : e->edge == SVSIM_EDGE_NEG ? "negedge" : "anyedge",
-             svsim_desc_str(d, d->nets[e->net].name),
-             e->async ? " async" : "");
+             svsim_desc_str(d, d->nets[e->net].name));
+      if (e->bit != 0 || d->nets[e->net].width > 1)
+         printf("[%u]", e->bit);
+      printf("%s\n", e->async ? " async" : "");
    }
 
    for (uint32_t i = 0; i < d->hdr->ncones; i++) {
