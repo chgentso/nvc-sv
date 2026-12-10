@@ -66,6 +66,12 @@ bool svsim_plan_check_path(tree_t block, const char *path, bool write,
 bool svsim_plan_body_hidden(svsim_plan_t *p, vlog_node_t body,
                             vlog_node_t decl);
 
+// Whether DECL may be written from outside the cones of BODY (a force or
+// release by hierarchical name, a VPI put, an --access rw specification) in
+// some instance; true for a NULL plan, full access or an unknown decl
+bool svsim_plan_body_writable(svsim_plan_t *p, vlog_node_t body,
+                              vlog_node_t decl);
+
 // What svsim found when it lowered BODY: the nets of its cones
 // (MODELLED) and those of them that kernel processes of the body read or
 // write (KERNEL).  For those nets the kernel processes take the place of

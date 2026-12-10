@@ -23,6 +23,7 @@
 #include "svsim/svsim-auto.h"
 #include "svsim/svsim-census.h"
 #include "svsim/svsim-lower.h"
+#include "svsim/svsim-plan.h"
 #include "svsim/svsim.h"
 #include "thread.h"
 #include "mir/mir-node.h"
@@ -2483,9 +2484,15 @@ static bool accept_bit_cycles(svsim_model_t *m, u32_list_t *topo)
 static bool net_hidden(const svsim_model_t *m, uint32_t n)
 {
    const snet_t *net = &(m->nets[n]);
-   return !net->kernel_ref && net->nchild == 0
-      && !(net->flags & NET_OBSERVED)
-      && net->sig->nelems == 1;
+   if (net->kernel_ref || net->nchild > 0 || (net->flags & NET_OBSERVED)
+       || net->sig->nelems != 1)
+      return false;
+
+   // A net that is written from outside (force, release, put) must wake
+   // its readers: a reader merged into the cone that writes it is not in
+   // the net's fan-out, so such a net is not merged through
+   return !svsim_plan_body_writable(svsim_plan_current(), m->body,
+                                    net->sig->decl);
 }
 
 static bool mergeable(const scone_t *c)

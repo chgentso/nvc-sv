@@ -1487,6 +1487,33 @@ bool svsim_plan_body_hidden(svsim_plan_t *p, vlog_node_t body,
    return true;
 }
 
+bool svsim_plan_body_writable(svsim_plan_t *p, vlog_node_t body,
+                              vlog_node_t decl)
+{
+   // Whether a run-time tool or a hierarchical reference may write DECL in
+   // some instance of the body (a force or release of it, a VPI put):
+   // true when the plan does not know it
+   if (p == NULL || access_is_full(NULL))
+      return true;
+
+   if ((decl = plan_decl(decl)) == NULL)
+      return true;
+
+   const plan_block_t *pb = hash_get(p->body_first, body);
+   if (pb == NULL)
+      return true;
+
+   for (; pb != NULL; pb = pb->next_same_body) {
+      obs_kind_t kind;
+      const loc_t *loc;
+      const char *spec;
+      if (block_level_ex(p, pb, decl, false, &kind, &loc, &spec) == ACCESS_RW)
+         return true;
+   }
+
+   return false;
+}
+
 void svsim_plan_set_kernel(svsim_plan_t *p, vlog_node_t body,
                            vlog_node_t *modelled, unsigned nmodelled,
                            vlog_node_t *kernel, unsigned nkernel)
