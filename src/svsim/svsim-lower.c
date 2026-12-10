@@ -2216,14 +2216,19 @@ static void build_cones(svsim_model_t *m)
          {
             c.kind = SVSIM_CONE_FF;
             const island_domain_t *dom = &(isl->domains[ip->domain_id]);
-            c.edge = find_edge(m, dom->clk_sig, 0,
+            const uint32_t clk_bit =
+               isl->sigs[dom->clk_sig].width - 1u - dom->clk_bit;
+            c.edge = find_edge(m, dom->clk_sig, clk_bit,
                                dom->clk_posedge
                                ? SVSIM_EDGE_POS : SVSIM_EDGE_NEG, false);
-            if (dom->rst_sig >= 0)
-               c.async_edge = find_edge(m, dom->rst_sig, 0,
+            if (dom->rst_sig >= 0) {
+               const uint32_t rst_bit =
+                  isl->sigs[dom->rst_sig].width - 1u - dom->rst_bit;
+               c.async_edge = find_edge(m, dom->rst_sig, rst_bit,
                                         dom->rst_posedge
                                         ? SVSIM_EDGE_POS : SVSIM_EDGE_NEG,
                                         true);
+            }
          }
          break;
       case IPROC_REPORT:
@@ -2232,14 +2237,19 @@ static void build_cones(svsim_model_t *m)
             c.flags |= SVSIM_CF_REPORT;
             c.report_proc_id = p + 1;
             const island_domain_t *dom = &(isl->domains[ip->domain_id]);
-            c.edge = find_edge(m, dom->clk_sig, 0,
+            const uint32_t clk_bit =
+               isl->sigs[dom->clk_sig].width - 1u - dom->clk_bit;
+            c.edge = find_edge(m, dom->clk_sig, clk_bit,
                                dom->clk_posedge
                                ? SVSIM_EDGE_POS : SVSIM_EDGE_NEG, false);
-            if (dom->rst_sig >= 0)
-               c.async_edge = find_edge(m, dom->rst_sig, 0,
+            if (dom->rst_sig >= 0) {
+               const uint32_t rst_bit =
+                  isl->sigs[dom->rst_sig].width - 1u - dom->rst_bit;
+               c.async_edge = find_edge(m, dom->rst_sig, rst_bit,
                                         dom->rst_posedge
                                         ? SVSIM_EDGE_POS : SVSIM_EDGE_NEG,
                                         true);
+            }
          }
          break;
       }

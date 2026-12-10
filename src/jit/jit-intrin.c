@@ -5451,6 +5451,15 @@ static void sv_island_add_domain(jit_func_t *func, jit_anchor_t *caller,
    args[0].integer = 0;
 }
 
+static void sv_island_set_domain_bits(jit_func_t *func, jit_anchor_t *caller,
+                                      jit_scalar_t *args, tlab_t *tlab)
+{
+   x_sv_island_set_domain_bits(args[0].pointer, (uint32_t)args[1].integer,
+                               (uint32_t)args[2].integer,
+                               (uint32_t)args[3].integer);
+   args[0].integer = 0;
+}
+
 static void sv_island_add_domain_write(jit_func_t *func, jit_anchor_t *caller,
                                        jit_scalar_t *args, tlab_t *tlab)
 {
@@ -7604,7 +7613,7 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       tcheck_stage_new_i = NULL, tcheck_stage_add_sig_i = NULL,
       tcheck_stage_set_locus_i = NULL, tcheck_stage_finish_i = NULL,
       island_bind_gen_rec_i = NULL, island_add_mirror_i = NULL,
-      island_set_proc_i = NULL;
+      island_set_proc_i = NULL, island_set_dom_bits_i = NULL;
 
    INIT_ONCE({
          dispatch_func_i    = ident_new("__nvc_protected_dispatch_func");
@@ -7621,6 +7630,7 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
          island_attach_i    = ident_new("__sv_island_attach_sig");
          island_apply_f_i   = ident_new("__sv_island_apply_forces");
          island_add_dom_i   = ident_new("__sv_island_add_domain");
+         island_set_dom_bits_i = ident_new("__sv_island_set_domain_bits");
          island_add_dom_w_i = ident_new("__sv_island_add_domain_write");
          island_set_dom_rep_i = ident_new("__sv_island_set_domain_reports");
          island_add_dom_rep_i = ident_new("__sv_island_add_domain_report");
@@ -7790,6 +7800,8 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       return sv_island_apply_forces;
    else if (name == island_add_dom_i)
       return sv_island_add_domain;
+   else if (name == island_set_dom_bits_i)
+      return sv_island_set_domain_bits;
    else if (name == island_add_dom_w_i)
       return sv_island_add_domain_write;
    else if (name == island_set_dom_rep_i)

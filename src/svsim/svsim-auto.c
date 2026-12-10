@@ -77,6 +77,7 @@
 typedef struct {
    vlog_node_t decl;
    vlog_node_t port;
+   uint32_t    bit;
    bool        posedge;
 } auto_edge_t;
 
@@ -592,12 +593,12 @@ static void body_take_plan(vlog_node_t body, auto_body_t *info,
          const island_domain_t *d = &(isl->domains[j]);
          if (d->clk_sig >= 0) {
             const island_sig_t *s = &(isl->sigs[d->clk_sig]);
-            auto_edge_t e = { s->decl, s->port, d->clk_posedge };
+            auto_edge_t e = { s->decl, s->port, d->clk_bit, d->clk_posedge };
             APUSH(info->edges, e);
          }
          if (d->rst_sig >= 0) {
             const island_sig_t *s = &(isl->sigs[d->rst_sig]);
-            auto_edge_t e = { s->decl, s->port, d->rst_posedge };
+            auto_edge_t e = { s->decl, s->port, d->rst_bit, d->rst_posedge };
             APUSH(info->edges, e);
          }
       }
@@ -701,6 +702,7 @@ static uint64_t edge_key(level_list_t *stack, int level, auto_edge_t e)
    uint64_t key = (uintptr_t)stack->items[level].block;
    key *= UINT64_C(0x9e3779b97f4a7c15);
    key ^= (uintptr_t)net;
+   key ^= ((uint64_t)e.bit * UINT64_C(0x517cc1b727220a95));
    key = (key << 1) | e.posedge;
    return key;
 }

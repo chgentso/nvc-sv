@@ -287,8 +287,10 @@ typedef struct {
 
 typedef struct {
    int       clk_sig;
+   uint32_t  clk_bit;            // MSB-first bit index within clk_sig (0 for 1-bit)
    bool      clk_posedge;
    int       rst_sig;
+   uint32_t  rst_bit;            // MSB-first bit index within rst_sig (0 for 1-bit)
    bool      rst_posedge;
    uint32_t *ff_procs;
    uint32_t  nff_procs;

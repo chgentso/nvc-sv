@@ -13678,6 +13678,12 @@ void x_sv_island_add_domain(void *handle, uint32_t dom_idx,
                         rst_sig_idx, edge_flags, n_write_sigs);
 }
 
+void x_sv_island_set_domain_bits(void *handle, uint32_t dom_idx,
+                                 uint32_t clk_bit, uint32_t rst_bit)
+{
+   rt_island_set_domain_bits(handle, dom_idx, clk_bit, rst_bit);
+}
+
 void x_sv_island_add_domain_write(void *handle, uint32_t dom_idx,
                                   uint32_t sig_idx)
 {

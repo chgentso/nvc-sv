@@ -3295,6 +3295,21 @@ void vlog_island_lower_emit_init(vlog_island_lower_ctx_t *ctx,
                             d_args, ARRAY_LEN(d_args));
          mir_build_consume(inst_mu, add_res);
 
+         if (dom->clk_bit != 0 || dom->rst_bit != 0) {
+            mir_value_t b_args[] = {
+               handle,
+               mir_const(inst_mu, t_offset, rt_dom_idx),
+               mir_const(inst_mu, t_offset, dom->clk_bit),
+               mir_const(inst_mu, t_offset, dom->rst_bit),
+            };
+            mir_value_t b_res =
+               mir_build_fcall(inst_mu,
+                               ident_new("__sv_island_set_domain_bits"),
+                               t_offset, MIR_NULL_STAMP,
+                               b_args, ARRAY_LEN(b_args));
+            mir_build_consume(inst_mu, b_res);
+         }
+
          for (uint32_t j = 0; j < dm->n_write_sigs; j++) {
             mir_value_t w_args[] = {
                handle,

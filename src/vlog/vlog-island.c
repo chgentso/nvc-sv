@@ -122,8 +122,10 @@ typedef struct {
    A(uint32_t)                writes;
    A(sv_write_range_t)        write_ranges;
    int                        clk_sig_idx;   // Index into sig_metas[]
+   uint32_t                   clk_bit;       // MSB-first bit index in clk_sig
    bool                       clk_posedge;
    int                        rst_sig_idx;   // Index into sig_metas[] or -1
+   uint32_t                   rst_bit;       // MSB-first bit index in rst_sig
    bool                       rst_posedge;
    bool                       report_dead;
    bool                       report_comb;
@@ -3844,21 +3846,37 @@ static bool check_stmt(check_ctx_t *cc, vlog_node_t v)
    }
 }
 
-static bool expr_tests_sig(vlog_node_t expr, vlog_node_t decl)
+static bool expr_tests_sig_bit(const analyze_ctx_t *ctx, vlog_node_t expr,
+                               int sig_idx, uint32_t bit_idx)
 {
    if (expr == NULL)
       return false;
 
    switch (vlog_kind(expr)) {
    case V_REF:
-      return vlog_has_ref(expr) && unwrap_decl(vlog_ref(expr)) == decl;
+      return vlog_has_ref(expr)
+         && find_sig_idx(ctx, vlog_ref(expr)) == sig_idx
+         && ctx->sigs[sig_idx].width == 1 && bit_idx == 0;
+   case V_BIT_SELECT:
+   case V_PART_SELECT:
+   case V_MEMBER_REF:
+      {
+         uint32_t s = 0;
+         uint64_t lo = 0, hi = 0;
+         bool exact = false;
+         if (!sv_expr_bit_range(ctx, expr, &s, &lo, &hi, NULL, &exact))
+            return false;
+         if ((int)s != sig_idx)
+            return false;
+         return exact ? (lo <= bit_idx && bit_idx <= hi) : true;
+      }
    case V_UNARY:
-      return expr_tests_sig(vlog_value(expr), decl);
+      return expr_tests_sig_bit(ctx, vlog_value(expr), sig_idx, bit_idx);
    case V_BINARY:
-      return expr_tests_sig(vlog_left(expr), decl)
-          || expr_tests_sig(vlog_right(expr), decl);
+      return expr_tests_sig_bit(ctx, vlog_left(expr), sig_idx, bit_idx)
+          || expr_tests_sig_bit(ctx, vlog_right(expr), sig_idx, bit_idx);
    case V_COND_EXPR:
-      return expr_tests_sig(vlog_value(expr), decl);
+      return expr_tests_sig_bit(ctx, vlog_value(expr), sig_idx, bit_idx);
    default:
       return false;
    }
@@ -4279,7 +4297,7 @@ static void check_net_decl_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
 }
 
 static bool event_to_sig(analyze_ctx_t *ctx, vlog_node_t ev, int *sig_idx,
-                         bool *is_posedge)
+                         uint32_t *bit_idx, bool *is_posedge)
 {
    if (vlog_kind(ev) != V_EVENT || vlog_has_left(ev))
       return false;
@@ -4289,17 +4307,40 @@ static bool event_to_sig(analyze_ctx_t *ctx, vlog_node_t ev, int *sig_idx,
       return false;
 
    vlog_node_t val = vlog_value(ev);
-   if (vlog_kind(val) != V_REF || !vlog_has_ref(val))
-      return false;
+   const vlog_kind_t vk = vlog_kind(val);
+   if (vk == V_REF) {
+      if (!vlog_has_ref(val))
+         return false;
 
-   const int idx = find_sig_idx(ctx, vlog_ref(val));
-   if (idx < 0 || !ctx->sigs[idx].eligible || ctx->sigs[idx].width != 1
-       || ctx->sigs[idx].nelems != 1)
-      return false;
+      const int idx = find_sig_idx(ctx, vlog_ref(val));
+      if (idx < 0 || !ctx->sigs[idx].eligible || ctx->sigs[idx].width != 1
+          || ctx->sigs[idx].nelems != 1)
+         return false;
 
-   *sig_idx = idx;
-   *is_posedge = (ek == V_EVENT_POSEDGE);
-   return true;
+      *sig_idx = idx;
+      *bit_idx = 0;
+      *is_posedge = (ek == V_EVENT_POSEDGE);
+      return true;
+   }
+
+   if (vk == V_BIT_SELECT || vk == V_PART_SELECT || vk == V_MEMBER_REF) {
+      uint32_t sidx = 0;
+      uint64_t lo = 0, hi = 0;
+      bool exact = false;
+      if (!sv_expr_bit_range(ctx, val, &sidx, &lo, &hi, NULL, &exact)
+          || !exact || lo != hi)
+         return false;
+      const sig_meta_t *sm = &(ctx->sigs[sidx]);
+      if (!sm->eligible || sm->nelems != 1 || lo >= sm->width)
+         return false;
+
+      *sig_idx = (int)sidx;
+      *bit_idx = (uint32_t)lo;
+      *is_posedge = (ek == V_EVENT_POSEDGE);
+      return true;
+   }
+
+   return false;
 }
 
 // A variable read as its constant initial value is no read of a signal
@@ -5363,9 +5404,11 @@ static void check_always_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
    }
 
    int sig0 = -1, sig1 = -1;
+   uint32_t bit0 = 0, bit1 = 0;
    bool pos0 = false, pos1 = false;
-   if (!event_to_sig(ctx, vlog_param(ctrl, 0), &sig0, &pos0)
-       || (np == 2 && !event_to_sig(ctx, vlog_param(ctrl, 1), &sig1, &pos1))) {
+   if (!event_to_sig(ctx, vlog_param(ctrl, 0), &sig0, &bit0, &pos0)
+       || (np == 2 && !event_to_sig(ctx, vlog_param(ctrl, 1), &sig1, &bit1,
+                                    &pos1))) {
       pm->eject_reason = IPROC_EJ_NON_RTL_SENSITIVITY;
       ACLEAR(body_stmts);
       return;
@@ -5373,12 +5416,14 @@ static void check_always_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
 
    if (np == 1) {
       pm->clk_sig_idx = sig0;
+      pm->clk_bit = bit0;
       pm->clk_posedge = pos0;
       pm->rst_sig_idx = -1;
+      pm->rst_bit = 0;
       pm->rst_posedge = false;
    }
    else {
-      if (sig0 == sig1) {
+      if (sig0 == sig1 && bit0 == bit1) {
          pm->eject_reason = IPROC_EJ_MULTI_CLOCK;
          ACLEAR(body_stmts);
          return;
@@ -5394,8 +5439,8 @@ static void check_always_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
       }
 
       vlog_node_t cond0 = vlog_value(vlog_cond(first, 0));
-      const bool tests0 = expr_tests_sig(cond0, ctx->sigs[sig0].decl);
-      const bool tests1 = expr_tests_sig(cond0, ctx->sigs[sig1].decl);
+      const bool tests0 = expr_tests_sig_bit(ctx, cond0, sig0, bit0);
+      const bool tests1 = expr_tests_sig_bit(ctx, cond0, sig1, bit1);
       if (tests0 == tests1) {
          pm->eject_reason = IPROC_EJ_MULTI_CLOCK;
          ACLEAR(body_stmts);
@@ -5404,14 +5449,18 @@ static void check_always_proc(analyze_ctx_t *ctx, proc_meta_t *pm,
 
       if (tests1) {
          pm->clk_sig_idx = sig0;
+         pm->clk_bit = bit0;
          pm->clk_posedge = pos0;
          pm->rst_sig_idx = sig1;
+         pm->rst_bit = bit1;
          pm->rst_posedge = pos1;
       }
       else {
          pm->clk_sig_idx = sig1;
+         pm->clk_bit = bit1;
          pm->clk_posedge = pos1;
          pm->rst_sig_idx = sig0;
+         pm->rst_bit = bit0;
          pm->rst_posedge = pos0;
       }
    }
@@ -6558,9 +6607,11 @@ static bool sv_procs_write_conflict(const proc_meta_t *a, const proc_meta_t *b,
       // samples each flip-flop process on its own edge and commits the
       // nets it writes from the next values, whose other bits equal the
       // state outside the sample-commit window of their writers
-      if (a->clk_sig_idx != b->clk_sig_idx || a->clk_posedge != b->clk_posedge
+      if (a->clk_sig_idx != b->clk_sig_idx || a->clk_bit != b->clk_bit
+          || a->clk_posedge != b->clk_posedge
           || a->rst_sig_idx != b->rst_sig_idx
-          || (a->rst_sig_idx >= 0 && a->rst_posedge != b->rst_posedge))
+          || (a->rst_sig_idx >= 0
+              && (a->rst_bit != b->rst_bit || a->rst_posedge != b->rst_posedge)))
          return true;
    }
 
@@ -8410,9 +8461,11 @@ static vlog_island_t *build_island(analyze_ctx_t *ctx, uint32_t island_id)
             int found = -1;
             for (uint32_t d = 0; d < doms.count; d++) {
                if (doms.items[d].clk_sig == lclk
+                   && doms.items[d].clk_bit == pm->clk_bit
                    && doms.items[d].clk_posedge == pm->clk_posedge
                    && doms.items[d].rst_sig == lrst
-                   && (lrst < 0 || doms.items[d].rst_posedge == pm->rst_posedge)) {
+                   && (lrst < 0 || (doms.items[d].rst_bit == pm->rst_bit
+                                    && doms.items[d].rst_posedge == pm->rst_posedge))) {
                   found = (int)d;
                   break;
                }
@@ -8421,8 +8474,10 @@ static vlog_island_t *build_island(analyze_ctx_t *ctx, uint32_t island_id)
                found = (int)doms.count;
                island_domain_t nd = {
                   .clk_sig     = lclk,
+                  .clk_bit     = pm->clk_bit,
                   .clk_posedge = pm->clk_posedge,
                   .rst_sig     = lrst,
+                  .rst_bit     = pm->rst_bit,
                   .rst_posedge = pm->rst_posedge,
                };
                APUSH(doms, nd);
@@ -9628,9 +9683,11 @@ static void analyze_ccones(const analyze_ctx_t *ctx, vlog_island_plan_t *plan)
          continue;
 
       int clk_gsig = -1;
+      uint32_t clk_bit = 0;
       bool clk_posedge = false;
       if (!event_to_sig((analyze_ctx_t *)ctx, vlog_param(clk_ctrl, 0),
-                        &clk_gsig, &clk_posedge))
+                        &clk_gsig, &clk_bit, &clk_posedge)
+          || clk_bit != 0 || ctx->sigs[clk_gsig].width != 1)
          continue;
 
       vlog_node_t clock_decl = ctx->sigs[clk_gsig].decl;
@@ -10614,12 +10671,19 @@ void vlog_island_dump(const vlog_island_plan_t *plan)
          if (dom->rst_sig >= 0) {
             const char *rst_name = istr(isl->sigs[dom->rst_sig].name);
             const char *rst_edge = dom->rst_posedge ? "posedge" : "negedge";
-            printf("    DOMAIN %u: clk=%s(%s) rst=%s(%s) ff=%u",
-                   d, clk_name, clk_edge, rst_name, rst_edge, dom->nff_procs);
+            printf("    DOMAIN %u: clk=%s", d, clk_name);
+            if (dom->clk_bit != 0 || isl->sigs[dom->clk_sig].width > 1)
+               printf("[%u]", dom->clk_bit);
+            printf("(%s) rst=%s", clk_edge, rst_name);
+            if (dom->rst_bit != 0 || isl->sigs[dom->rst_sig].width > 1)
+               printf("[%u]", dom->rst_bit);
+            printf("(%s) ff=%u", rst_edge, dom->nff_procs);
          }
          else {
-            printf("    DOMAIN %u: clk=%s(%s) rst=none ff=%u",
-                   d, clk_name, clk_edge, dom->nff_procs);
+            printf("    DOMAIN %u: clk=%s", d, clk_name);
+            if (dom->clk_bit != 0 || isl->sigs[dom->clk_sig].width > 1)
+               printf("[%u]", dom->clk_bit);
+            printf("(%s) rst=none ff=%u", clk_edge, dom->nff_procs);
          }
          if (dom->nreport_procs > 0)
             printf(" report=%u", dom->nreport_procs);

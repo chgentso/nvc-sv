@@ -3834,6 +3834,7 @@ svsim_udp_seq1  shell
 svsim_carry1    shell
 svsim_netdecl1  shell
 svsim_dclk1     shell
+svsim_posedge_sel1 shell
 svsim_auto_nl1  shell
 svsim_paramshare1 shell
 svsim_lut1      shell

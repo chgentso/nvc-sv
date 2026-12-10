@@ -2123,6 +2123,18 @@ static void island_super_rst_watch_cb(uint64_t now, rt_signal_t *signal,
       island_sdom_hit(sdom->mgr, sdom);
 }
 
+static inline int32_t dom_clk_off(const rt_island_domain_t *dom,
+                                  const rt_island_sig_t *cs)
+{
+   return cs->sig_offset + (int32_t)dom->clk_bit;
+}
+
+static inline int32_t dom_rst_off(const rt_island_domain_t *dom,
+                                  const rt_island_sig_t *rs)
+{
+   return rs->sig_offset + (int32_t)dom->rst_bit;
+}
+
 static void island_clk_watch_cb(uint64_t now, rt_signal_t *signal,
                                 rt_watch_t *watch, void *user)
 {
@@ -2134,13 +2146,13 @@ static void island_clk_watch_cb(uint64_t now, rt_signal_t *signal,
                            & (RT_IEDGE_VHDL | RT_IEDGE_VHDL_EVENT));
    bool hit;
    if (is_vhdl) {
-      const uint8_t cur = island_read_raw_bit(cs->sig, cs->sig_offset);
+      const uint8_t cur = island_read_raw_bit(cs->sig, dom_clk_off(dom, cs));
       const bool is_std = island_sig_is_std(cs->sig, cs->flags);
       hit = island_vhdl_clk_match(dom->prev_clk, cur, dom->edge_flags, is_std);
       dom->prev_clk = cur;
    }
    else {
-      const uint8_t cur = island_read_sv_bit(cs->sig, cs->sig_offset);
+      const uint8_t cur = island_read_sv_bit(cs->sig, dom_clk_off(dom, cs));
       hit = island_sv_edge_armed(dom->isl->mgr, cs->sig, now,
                                  &dom->reset_clk_edge)
          && island_edge_match(dom->prev_clk, cur, dom->clk_posedge);
@@ -2159,7 +2171,7 @@ static void island_rst_watch_cb(uint64_t now, rt_signal_t *signal,
    const rt_island_sig_t *rs = &(dom->isl->sigs[dom->rst_sig_idx]);
    bool hit;
    if (dom->edge_flags & RT_IEDGE_RST_LEVEL) {
-      const uint8_t cur = island_read_raw_bit(rs->sig, rs->sig_offset);
+      const uint8_t cur = island_read_raw_bit(rs->sig, dom_rst_off(dom, rs));
       const bool is_std = island_sig_is_std(rs->sig, rs->flags);
       const bool two_state = (rs->flags & (RT_ISIG_TWO_STATE | RT_ISIG_SPEC_A))
          == RT_ISIG_TWO_STATE;
@@ -2167,7 +2179,7 @@ static void island_rst_watch_cb(uint64_t now, rt_signal_t *signal,
       dom->prev_rst = cur;
    }
    else {
-      const uint8_t cur = island_read_sv_bit(rs->sig, rs->sig_offset);
+      const uint8_t cur = island_read_sv_bit(rs->sig, dom_rst_off(dom, rs));
       hit = island_sv_edge_armed(dom->isl->mgr, rs->sig, now,
                                  &dom->reset_rst_edge)
          && island_edge_match(dom->prev_rst, cur, dom->rst_posedge);
@@ -2214,7 +2226,7 @@ bool rt_island_edge_watch_hit(rt_model_t *m, rt_watch_t *w)
          __atomic_fetch_add(&island_wstat_clk_cb, 1, __ATOMIC_RELAXED);
       rt_island_domain_t *dom = user;
       const rt_island_sig_t *cs = &(dom->isl->sigs[dom->clk_sig_idx]);
-      const uint8_t cur = island_read_sv_bit(cs->sig, cs->sig_offset);
+      const uint8_t cur = island_read_sv_bit(cs->sig, dom_clk_off(dom, cs));
       edge = island_edge_match(dom->prev_clk, cur, dom->clk_posedge);
       dom->prev_clk = cur;
    }
@@ -2223,7 +2235,7 @@ bool rt_island_edge_watch_hit(rt_model_t *m, rt_watch_t *w)
          __atomic_fetch_add(&island_wstat_rst_cb, 1, __ATOMIC_RELAXED);
       rt_island_domain_t *dom = user;
       const rt_island_sig_t *rs = &(dom->isl->sigs[dom->rst_sig_idx]);
-      const uint8_t cur = island_read_sv_bit(rs->sig, rs->sig_offset);
+      const uint8_t cur = island_read_sv_bit(rs->sig, dom_rst_off(dom, rs));
       edge = island_edge_match(dom->prev_rst, cur, dom->rst_posedge);
       dom->prev_rst = cur;
    }
@@ -2264,7 +2276,7 @@ void rt_island_edge_watch_fire(rt_model_t *m, rt_watch_t *w, bool edge)
    if (w->fn == island_clk_watch_cb) {
       rt_island_domain_t *dom = w->user_data;
       const rt_island_sig_t *cs = &(dom->isl->sigs[dom->clk_sig_idx]);
-      dom->prev_clk = island_read_sv_bit(cs->sig, cs->sig_offset);
+      dom->prev_clk = island_read_sv_bit(cs->sig, dom_clk_off(dom, cs));
       if (island_sv_edge_armed(dom->isl->mgr, cs->sig, now,
                                &dom->reset_clk_edge) && edge)
          island_dom_enqueue_sample(dom->isl->mgr, dom);
@@ -2272,7 +2284,7 @@ void rt_island_edge_watch_fire(rt_model_t *m, rt_watch_t *w, bool edge)
    else if (w->fn == island_rst_watch_cb) {
       rt_island_domain_t *dom = w->user_data;
       const rt_island_sig_t *rs = &(dom->isl->sigs[dom->rst_sig_idx]);
-      dom->prev_rst = island_read_sv_bit(rs->sig, rs->sig_offset);
+      dom->prev_rst = island_read_sv_bit(rs->sig, dom_rst_off(dom, rs));
       if (island_sv_edge_armed(dom->isl->mgr, rs->sig, now,
                                &dom->reset_rst_edge) && edge)
          island_dom_enqueue_sample(dom->isl->mgr, dom);
@@ -2842,6 +2854,18 @@ void rt_island_add_domain(void *handle, uint32_t dom_idx,
    dom->n_write_sigs = 0;
    if (n_write_sigs > 0)
       dom->write_sigs = xmalloc_array(n_write_sigs, sizeof(uint32_t));
+}
+
+void rt_island_set_domain_bits(void *handle, uint32_t dom_idx,
+                               uint32_t clk_bit, uint32_t rst_bit)
+{
+   rt_island_t *isl = handle;
+   assert(dom_idx < isl->ndomains);
+   rt_island_domain_t *dom = &(isl->domains[dom_idx]);
+   assert(clk_bit < isl->sigs[dom->clk_sig_idx].width);
+   assert(dom->rst_sig_idx < 0 || rst_bit < isl->sigs[dom->rst_sig_idx].width);
+   dom->clk_bit = clk_bit;
+   dom->rst_bit = rst_bit;
 }
 
 void rt_island_add_domain_write(void *handle, uint32_t dom_idx,
@@ -3580,7 +3604,7 @@ static void island_dom_add_watches(rt_model_t *m, rt_island_domain_t *dom)
    if (cs->sig->shared.flags & SIG_F_PACKED)
       model_set_event_cb(m, cs->sig, 0, 1, dom->clk_watch);
    else
-      model_set_event_cb(m, cs->sig, cs->sig_offset, 1, dom->clk_watch);
+      model_set_event_cb(m, cs->sig, dom_clk_off(dom, cs), 1, dom->clk_watch);
 
    if (dom->rst_sig_idx >= 0) {
       const rt_island_sig_t *rs = &(isl->sigs[dom->rst_sig_idx]);
@@ -3592,7 +3616,8 @@ static void island_dom_add_watches(rt_model_t *m, rt_island_domain_t *dom)
       if (rs->sig->shared.flags & SIG_F_PACKED)
          model_set_event_cb(m, rs->sig, 0, 1, dom->rst_watch);
       else
-         model_set_event_cb(m, rs->sig, rs->sig_offset, 1, dom->rst_watch);
+         model_set_event_cb(m, rs->sig, dom_rst_off(dom, rs), 1,
+                            dom->rst_watch);
    }
 }
 
@@ -9555,7 +9580,7 @@ static void island_build_clk_copies(rt_island_mgr_t *mgr)
          if (cs->sig == NULL)
             continue;
          island_clk_dom_tmp_t dt = { .dom = dom, .group = -1 };
-         island_bit_key_t key = { cs->sig, cs->sig_offset, 0 };
+         island_bit_key_t key = { cs->sig, dom_clk_off(dom, cs), 0 };
          const island_bit_key_t clk = key;
          for (unsigned depth = 0; depth < 64; depth++) {
             island_clk_cand_t *p = ghash_get(by_dst, &key);
@@ -9656,7 +9681,7 @@ static void island_build_clk_copies(rt_island_mgr_t *mgr)
          const island_clk_cand_t *lc =
             &(cands.items[grps.items[dt->group].leader]);
          const rt_island_sig_t *cs = &(dt->dom->isl->sigs[dt->dom->clk_sig_idx]);
-         const island_bit_key_t clk = { cs->sig, cs->sig_offset, 0 };
+         const island_bit_key_t clk = { cs->sig, dom_clk_off(dt->dom, cs), 0 };
          for (unsigned k = 0; k < dt->path.count; k++)
             island_clk_copy_get(mgr, &(dt->path.items[k]), g);
          island_clk_copy_t *e = island_clk_copy_get(mgr, &clk, g);
@@ -10369,9 +10394,9 @@ static void island_build_hier(rt_island_mgr_t *mgr)
             ? &(isl->sigs[dom->rst_sig_idx]) : NULL;
          sdom_key_t k = {
             .clk_sig        = cs->sig,
-            .clk_sig_offset = cs->sig_offset,
+            .clk_sig_offset = dom_clk_off(dom, cs),
             .rst_sig        = rs != NULL ? rs->sig : NULL,
-            .rst_sig_offset = rs != NULL ? rs->sig_offset : 0,
+            .rst_sig_offset = rs != NULL ? dom_rst_off(dom, rs) : 0,
             .clk_posedge    = dom->clk_posedge,
             .rst_posedge    = dom->rst_posedge,
             .edge_flags     = dom->edge_flags,
@@ -10380,7 +10405,8 @@ static void island_build_hier(rt_island_mgr_t *mgr)
          const island_clk_copy_t *cc = NULL;
          if (!(dom->edge_flags & (RT_IEDGE_VHDL | RT_IEDGE_VHDL_EVENT
                                   | RT_IEDGE_RST_LEVEL))
-             && (cc = island_clk_copy_find(mgr, cs->sig, cs->sig_offset))) {
+             && (cc = island_clk_copy_find(mgr, cs->sig,
+                                           dom_clk_off(dom, cs)))) {
             k.clk_sig = cc->canon;
             k.clk_sig_offset = cc->canon_off;
          }
@@ -11273,12 +11299,13 @@ static void island_start_prev_values(rt_island_mgr_t *mgr, hset_t *sigs)
             continue;
          const rt_island_sig_t *cs = &(isl->sigs[dom->clk_sig_idx]);
          if (cs->sig != NULL && hset_contains(sigs, cs->sig))
-            dom->prev_clk = island_read_sv_bit(cs->sig, cs->sig_offset);
+            dom->prev_clk = island_read_sv_bit(cs->sig, dom_clk_off(dom, cs));
          if (dom->rst_sig_idx >= 0
              && !(dom->edge_flags & RT_IEDGE_RST_LEVEL)) {
             const rt_island_sig_t *rs = &(isl->sigs[dom->rst_sig_idx]);
             if (rs->sig != NULL && hset_contains(sigs, rs->sig))
-               dom->prev_rst = island_read_sv_bit(rs->sig, rs->sig_offset);
+               dom->prev_rst = island_read_sv_bit(rs->sig,
+                                                  dom_rst_off(dom, rs));
          }
       }
    }
@@ -11585,12 +11612,12 @@ void rt_island_reset_all(rt_island_mgr_t *mgr)
          dom->ff_fn = NULL;
          const rt_island_sig_t *cs = &(isl->sigs[dom->clk_sig_idx]);
          dom->prev_clk = island_initial_prev_domain_bit(mgr->model, cs->sig,
-                                                        cs->sig_offset,
+                                                        dom_clk_off(dom, cs),
                                                         dom->edge_flags);
          if (dom->rst_sig_idx >= 0) {
             const rt_island_sig_t *rs = &(isl->sigs[dom->rst_sig_idx]);
             dom->prev_rst = island_initial_prev_domain_bit(mgr->model, rs->sig,
-                                                           rs->sig_offset,
+                                                           dom_rst_off(dom, rs),
                                                            dom->edge_flags);
          }
          else
@@ -12092,13 +12119,15 @@ void rt_island_mark_sv_reset_edges(rt_island_mgr_t *mgr)
          if (!(dom->edge_flags & (RT_IEDGE_VHDL | RT_IEDGE_VHDL_EVENT))) {
             const rt_island_sig_t *cs = &(isl->sigs[dom->clk_sig_idx]);
             if (cs->sig != NULL
-                && island_read_sv_bit(cs->sig, cs->sig_offset) != dom->prev_clk)
+                && island_read_sv_bit(cs->sig, dom_clk_off(dom, cs))
+                   != dom->prev_clk)
                dom->reset_clk_edge = true;
          }
          if (dom->rst_sig_idx >= 0 && !(dom->edge_flags & RT_IEDGE_RST_LEVEL)) {
             const rt_island_sig_t *rs = &(isl->sigs[dom->rst_sig_idx]);
             if (rs->sig != NULL
-                && island_read_sv_bit(rs->sig, rs->sig_offset) != dom->prev_rst)
+                && island_read_sv_bit(rs->sig, dom_rst_off(dom, rs))
+                   != dom->prev_rst)
                dom->reset_rst_edge = true;
          }
       }

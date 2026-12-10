@@ -382,7 +382,9 @@ typedef struct _rt_island_domain {
    // Fields used on every clock edge first
    struct _rt_island        *isl;
    uint32_t                  clk_sig_idx;
+   uint32_t                  clk_bit;         // MSB-first bit index in clk_sig
    int32_t                   rst_sig_idx;
+   uint32_t                  rst_bit;         // MSB-first bit index in rst_sig
    bool                      clk_posedge;
    bool                      rst_posedge;
    uint8_t                   edge_flags;
@@ -834,6 +836,8 @@ void rt_island_add_domain(void *handle, uint32_t dom_idx,
                           jit_handle_t ff_handle, void *inst_ctx,
                           uint32_t clk_sig_idx, int32_t rst_sig_idx,
                           uint32_t edge_flags, uint32_t n_write_sigs);
+void rt_island_set_domain_bits(void *handle, uint32_t dom_idx,
+                               uint32_t clk_bit, uint32_t rst_bit);
 void rt_island_add_domain_write(void *handle, uint32_t dom_idx,
                                 uint32_t sig_idx);
 void rt_island_set_domain_reports(void *handle, uint32_t dom_idx,

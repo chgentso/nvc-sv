@@ -190,6 +190,8 @@ void x_sv_island_add_domain(void *handle, uint32_t dom_idx,
                             struct _ffi_closure *ff_closure,
                             uint32_t clk_sig_idx, int32_t rst_sig_idx,
                             uint32_t edge_flags, uint32_t n_write_sigs);
+void x_sv_island_set_domain_bits(void *handle, uint32_t dom_idx,
+                                 uint32_t clk_bit, uint32_t rst_bit);
 void x_sv_island_add_domain_write(void *handle, uint32_t dom_idx,
                                   uint32_t sig_idx);
 void x_sv_island_set_domain_reports(void *handle, uint32_t dom_idx,
