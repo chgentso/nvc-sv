@@ -9573,9 +9573,13 @@ static bool vi_emit_entry_shadow(vi_lower_t *l, int *failed_proc_out)
       const vhdl_isl_sig_t *isig = &(isl->sigs[j]);
       const uint32_t bytes =
          vi_sig_state_bytes(l, &(l->ctx->sigs[isig->sig_id]));
-      mir_value_t copy = vi_modeb_alloc_vec(l, ALIGN_UP(bytes, 8u));
+      // Copy the whole 8-byte-aligned slot (whose padding bytes are zero in
+      // isl->state) so word-wide comparisons in vi_emit_guard_cmp never read
+      // uninitialised tail bytes from the stack/TLAB allocation
+      const uint32_t aligned = ALIGN_UP(bytes, 8u);
+      mir_value_t copy = vi_modeb_alloc_vec(l, aligned);
       mir_build_copy(mu, copy, vi_state_ptr_at(l, isig->a_off),
-                     vi_off(mu, bytes));
+                     vi_off(mu, aligned));
       l->entry_sig = xrealloc_array(l->entry_sig, l->n_entry + 1,
                                     sizeof(const vhdl_isl_sig_t *));
       l->entry_ptr = xrealloc_array(l->entry_ptr, l->n_entry + 1,
