@@ -1054,6 +1054,7 @@ struct _rt_svsim_mgr {
    uint32_t       *v1_dirty_luts;   // [nluts] LUTs with such an update
    uint32_t        nv1_dirty;
    uint32_t        nluts;
+   uint8_t         luts_fast_flags; // SVSIM_LUT_V1_ONLY | SVSIM_LUT_INLINE_MARK
    uint64_t        n_lut_evals;
 
    // Native 1-bit FF evaluators (svsim_build_ffluts / svsim_eval_fflut)
@@ -2450,19 +2451,22 @@ static void svsim_flush_val1_to_arena(rt_svsim_mgr_t *mgr)
 __attribute__((noinline))
 static void svsim_luts_drop_fast(rt_svsim_mgr_t *mgr, bool drop_inline)
 {
-   svsim_flush_val1_to_arena(mgr);
    const uint8_t mask = SVSIM_LUT_V1_ONLY
       | (drop_inline ? SVSIM_LUT_INLINE_MARK : 0);
+   if (!(mgr->luts_fast_flags & mask))
+      return;
+   svsim_flush_val1_to_arena(mgr);
    for (uint32_t i = 0; i < mgr->nluts; i++) {
       if ((mgr->luts[i].flags & SVSIM_LUT_INLINE_MARK) && drop_inline)
          mgr->luts[i].u.tab_b = 0;
       mgr->luts[i].flags &= ~mask;
    }
+   mgr->luts_fast_flags &= ~mask;
 }
 
 static void svsim_drop_v1_only_for_cone(rt_svsim_mgr_t *mgr, uint32_t id)
 {
-   if (mgr->nv1_only == 0)
+   if (mgr->nv1_only == 0 || !(mgr->luts_fast_flags & SVSIM_LUT_V1_ONLY))
       return;
    svsim_flush_val1_to_arena(mgr);
    const svsim_inst_t *inst = &(mgr->insts.items[mgr->cone_inst[id]]);
@@ -2696,7 +2700,7 @@ static uint32_t svsim_eg_run(rt_svsim_mgr_t *mgr, uint32_t a, uint32_t g)
 static void svsim_fwdq_unquiet(rt_svsim_mgr_t *mgr, uint32_t g)
 {
    assert(mgr->edge_fwd && (mgr->hot[g].flags & SVSIM_NET_FWDQ));
-   if (mgr->nluts > 0)
+   if (unlikely(mgr->luts_fast_flags))
       svsim_luts_drop_fast(mgr, true);
 
    uint32_t fi, src;
@@ -7022,6 +7026,7 @@ static bool svsim_probe_lut(rt_svsim_mgr_t *mgr, uint32_t id, svsim_lut_t *lut)
           && (oh->fw_hi == oh->fw_lo
               || mgr->fanw[oh->fw_lo].w <= UINT16_MAX)) {
          lut->flags |= SVSIM_LUT_INLINE_MARK;
+         mgr->luts_fast_flags |= SVSIM_LUT_INLINE_MARK;
          if (oh->fw_hi > oh->fw_lo) {
             lut->fw_w = (uint16_t)mgr->fanw[oh->fw_lo].w;
             lut->u.fw_mask = mgr->fanw[oh->fw_lo].mask;
@@ -14366,7 +14371,7 @@ static void svsim_dclk_off(rt_svsim_mgr_t *mgr)
    ACLEAR(saved_cur);
    ACLEAR(saved_next);
 
-   if (mgr->nluts > 0)
+   if (unlikely(mgr->luts_fast_flags))
       svsim_luts_drop_fast(mgr, true);
    if (mgr->ff_lut != NULL)
       memset(mgr->ff_lut, 0, mgr->nff * sizeof(uint32_t));
@@ -14806,6 +14811,7 @@ static void svsim_build_dclk(rt_svsim_mgr_t *mgr)
       free(mgr->disp_lut);      mgr->disp_lut = NULL;
       free(mgr->lut_mask);      mgr->lut_mask = NULL;
       mgr->nluts = 0;
+      mgr->luts_fast_flags = 0;
       svsim_aligned_free(mgr->ffluts);        mgr->ffluts = NULL;
       free(mgr->ff_lut);        mgr->ff_lut = NULL;
       free(mgr->fflut_k);       mgr->fflut_k = NULL;
@@ -15845,6 +15851,7 @@ static void svsim_build_val1(rt_svsim_mgr_t *mgr)
          if (!all_native)
             continue;
          lut->flags |= SVSIM_LUT_V1_ONLY;
+         mgr->luts_fast_flags |= SVSIM_LUT_V1_ONLY;
          uint32_t add[2] = { raw_g, og };
          const uint32_t nadd = fused ? 2u : 1u;
          for (uint32_t a = 0; a < nadd; a++) {
@@ -17027,7 +17034,7 @@ void rt_svsim_on_observer_attached(rt_model_t *m, rt_signal_t *sig)
          h->flags |= SVSIM_NET_PUB | SVSIM_NET_WATCHED;
          svsim_need_marks(mgr, g);
          svsim_mtab_update(mgr, g);
-         if (mgr->nluts > 0)
+         if (unlikely(mgr->luts_fast_flags))
             svsim_luts_drop_fast(mgr, true);
       }
    }
