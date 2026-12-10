@@ -170,6 +170,8 @@ class SvGen:
         self.clk2 = multi
         self.gclk = multi and sw.chance(60)
         self.cdiv = multi and sw.chance(60)
+        self.clkv_rng = Rng(seed).fork("clkv")
+        self.clkv = self.clkv_rng.chance(35)
         if self.clean or sw.chance(75):
             self.reset = ("rst", sw.choice(["1", "1", "0"]),
                           sw.choice(["sync", "async", "mixed"]))
@@ -799,7 +801,14 @@ class SvGen:
             rst = SReset(rn, lvl, reset == "async", rb)
             self.features.add("reset-" + reset)
         plain = self.sw["plain_ff"] and rng.chance(40)
-        m.items.append(SFF(label, clock, edge, rst, locs, body, plain))
+        clk_name = clock
+        clk_bit = None
+        if clock == "clk" and "clkv" in m.signals and self.clkv_rng.chance(40):
+            clk_name = "clkv"
+            clk_bit = self.clkv_rng.choice([0, 2])
+            self.features.add("clk-bsel")
+        m.items.append(SFF(label, clk_name, edge, rst, locs, body, plain,
+                           clk_bit))
         if edge == "neg":
             self.features.add("negedge")
         if clock != "clk":
@@ -1532,6 +1541,14 @@ class SvGen:
 
     def top_clocks(self, m):
         """Gated and divided clocks of the top module (from clk2)."""
+        if self.clkv:
+            t1 = SvT(1, False, False, True)
+            t4 = SvT(4, False, False, False)
+            self.add_sig(m, "clkv", t4, "gen", 0, True, [])
+            c_ref = SRef(t1, "clk")
+            nc_ref = SUn(t1, "~", c_ref)
+            m.items.append(SAssign("aclkv", SRef(t4, "clkv"),
+                                   SCat(t4, [nc_ref, c_ref, nc_ref, c_ref])))
         if self.gclk:
             reset_k = self.reset_kind(m, "clk2") if m.reset else None
             self.add_sig(m, "gen_l", SvT(1, False, False, True), "reg", 0,

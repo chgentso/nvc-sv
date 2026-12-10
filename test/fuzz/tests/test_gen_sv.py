@@ -71,7 +71,8 @@ class TestGenSv(unittest.TestCase):
         for seed in range(300):
             seen |= set(gen_sv.generate(seed).features)
         for f in ("star", "always_comb", "struct", "ram", "ram-init",
-                  "genfor", "genif", "hier", "gclk", "cdiv", "negedge",
+                  "genfor", "genif", "hier", "gclk", "cdiv", "clk-bsel",
+                  "negedge",
                   "reset-sync", "reset-async", "div", "shift", "ipsel-oor",
                   "bsel-dyn", "mem-oor", "write-oor", "xz-input", "xconst",
                   "case-casez", "case-unique", "case-priority", "locals",

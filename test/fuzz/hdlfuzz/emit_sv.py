@@ -191,7 +191,9 @@ def item(m, it, ind=2):
         return block("always @*" if it.star else "always_comb", it.label,
                      it.locals, it.body, ind)
     if isinstance(it, SFF):
-        sens = "%s %s" % (edge(it.edge), it.clock)
+        clk_expr = ("%s[%d]" % (it.clock, it.clock_bit)
+                    if it.clock_bit is not None else it.clock)
+        sens = "%s %s" % (edge(it.edge), clk_expr)
         body = it.body
         if it.reset:
             act = it.reset.level == "1"

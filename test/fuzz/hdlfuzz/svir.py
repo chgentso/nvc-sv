@@ -320,6 +320,7 @@ class SFF:
     locals: List[SLocal]
     body: List[Any]
     plain: bool = False
+    clock_bit: Optional[int] = None
 
 
 @node("sv_pmap")
@@ -993,6 +994,10 @@ class _Check:
             if cs is None or cs.kind not in ("clk", "gen"):
                 self.err(where, "%s: clock %s is not a clock" %
                          (it.label, it.clock))
+            elif it.clock_bit is not None:
+                if not isinstance(cs.t, SvT) or not (0 <= it.clock_bit < cs.t.w):
+                    self.err(where, "%s: clock bit %r out of range for %s" %
+                             (it.label, it.clock_bit, it.clock))
             locs = dict(env)
             for l in it.locals:
                 locs[l.name] = l.t
