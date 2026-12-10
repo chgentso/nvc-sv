@@ -4141,6 +4141,25 @@ static void calculate_driving_value(rt_model_t *m, rt_nexus_t *n)
 {
    // Algorithm for driving values is in LRM 08 section 14.7.3.2
 
+   // Fast path for a single unforced driver or non-inout port on an
+   // unresolved or identity-resolved nexus
+   if (likely(n->n_sources == 1 && !(n->flags & NET_F_FORCED))) {
+      if (likely((n->flags & NET_F_R_IDENT) || n->signal->resolution == NULL)) {
+         rt_source_t *s0 = &(n->sources);
+         if (likely(s0->tag == SOURCE_DRIVER && !s0->disconnected)) {
+            put_driving(m, n, value_ptr(n, &(s0->u.driver.waveforms.value)));
+            return;
+         }
+         else if (s0->tag == SOURCE_PORT
+                  && !(s0->u.port.input->flags & NET_F_INOUT)) {
+            rt_nexus_t *inp = s0->u.port.input;
+            put_driving(m, n, (inp->flags & NET_F_EFFECTIVE)
+                        ? nexus_driving(inp) : nexus_effective(inp));
+            return;
+         }
+      }
+   }
+
    // If S has no source, then the driving value of S is given by the
    // default value associated with S
    if (n->n_sources == 0) {
@@ -5849,6 +5868,28 @@ static void defer_driving_update(rt_model_t *m, rt_nexus_t *n)
    n->flags |= NET_F_PENDING;
 }
 
+static inline void update_driving_outputs(rt_model_t *m, rt_nexus_t *n)
+{
+   // Update output ports if the effective value must be calculated
+   // separately or there was an event on this signal
+   const bool update_output_ports = !!(n->flags & NET_F_EFFECTIVE)
+      || (n->event_delta == m->iteration && n->last_event == m->now);
+
+   for (rt_source_t *o = n->outputs; o; o = o->chain_output) {
+      switch (o->tag) {
+      case SOURCE_PORT:
+         if (update_output_ports)
+            update_driving(m, o->u.port.output, false);
+         break;
+      case SOURCE_ACTIVE:
+         wakeup_one(m, o->u.wakeable);
+         break;
+      default:
+         should_not_reach_here();
+      }
+   }
+}
+
 static void update_driving(rt_model_t *m, rt_nexus_t *n, bool safe)
 {
    if (n->n_sources == 1 || safe) {
@@ -5858,25 +5899,7 @@ static void update_driving(rt_model_t *m, rt_nexus_t *n, bool safe)
          mtp.nupd_drv++;
 
       calculate_driving_value(m, n);
-
-      // Update output ports if the effective value must be calculated
-      // separately or there was an event on this signal
-      const bool update_output_ports = !!(n->flags & NET_F_EFFECTIVE)
-         || (n->event_delta == m->iteration && n->last_event == m->now);
-
-      for (rt_source_t *o = n->outputs; o; o = o->chain_output) {
-         switch (o->tag) {
-         case SOURCE_PORT:
-            if (update_output_ports)
-               update_driving(m, o->u.port.output, false);
-            break;
-         case SOURCE_ACTIVE:
-            wakeup_one(m, o->u.wakeable);
-            break;
-         default:
-            should_not_reach_here();
-         }
-      }
+      update_driving_outputs(m, n);
    }
    else
       defer_driving_update(m, n);
@@ -5912,8 +5935,22 @@ static void fast_update_driver(rt_model_t *m, rt_nexus_t *nexus)
       assert(nexus->n_sources == 1);
       assert(src->tag == SOURCE_DRIVER);
       assert(src->u.driver.waveforms.next == NULL);
+      assert(!(nexus->flags & NET_F_FORCED));
+      assert(!src->disconnected);
 
-      update_driving(m, nexus, false);
+      if (likely((nexus->flags & NET_F_R_IDENT)
+                 || nexus->signal->resolution == NULL)) {
+         nexus->active_delta = m->iteration;
+         nexus->flags &= ~NET_F_PENDING;
+         if (unlikely(mtp.on))
+            mtp.nupd_drv++;
+
+         put_driving(m, nexus,
+                     value_ptr(nexus, &(src->u.driver.waveforms.value)));
+         update_driving_outputs(m, nexus);
+      }
+      else
+         update_driving(m, nexus, false);
    }
    else
       update_driver(m, nexus, src);

@@ -3964,3 +3964,4 @@ svsim_leafdesc_sdf1 shell
 vlog_sdf_devz1  shell
 vlog_tcheck_stage1 shell
 vlog_recmod1 shell
+vhdl_fast_driver_ident1 shell
