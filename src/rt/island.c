@@ -12750,8 +12750,8 @@ island_flush_ext_outs_act(rt_model_t *m, rt_island_t *isl, bool can_delta)
                rt_island_sig_t *os = &(isl->sigs[ed->sig_idx]);
                WSTAT_COUNT(os, 3);
                os->flags |= RT_ISIG_VHDL_SCHED;
-               sched_deposit(m, os->sig, ed->src, os->sig_offset,
-                             os->width * os->nelems, 0, false);
+               sched_island_publish(m, os->sig, ed->src, os->sig_offset,
+                                    os->width * os->nelems);
             }
          }
          else if (ed->word != NULL) {
@@ -12866,6 +12866,39 @@ static void island_flush_port_mirrors_vhdl(rt_model_t *m, rt_island_t *isl)
    }
 }
 
+static inline void island_flush_ext_outs_vhdl_full(rt_model_t *m,
+                                                   rt_island_t *isl)
+{
+   const uint32_t n_ext = isl->n_ext_out_descs;
+   if (n_ext == 0)
+      return;
+   const rt_island_ext_out_desc_t *ed = isl->ext_out_descs;
+   const bool can_delta = model_can_create_delta(m);
+   for (uint32_t j = 0; j < n_ext; j++, ed++) {
+      if (likely(ed->src != NULL && can_delta)) {
+         WSTAT_COUNT(&(isl->sigs[ed->sig_idx]), 2);
+         if (island_bytes_diff(ed->cur, ed->src, ed->nbytes)) {
+            rt_island_sig_t *os = &(isl->sigs[ed->sig_idx]);
+            WSTAT_COUNT(os, 3);
+            os->flags |= RT_ISIG_VHDL_SCHED;
+            sched_island_publish(m, os->sig, ed->src, os->sig_offset,
+                                 os->width * os->nelems);
+         }
+      }
+      else if (ed->word != NULL && can_delta) {
+         rt_island_sig_t *os = &(isl->sigs[ed->sig_idx]);
+         os->flags |= RT_ISIG_VHDL_SCHED;
+         if ((os->flags & RT_ISIG_LAST_OUT_VALID)
+             && os->last_out_a == *ed->word && os->last_out_b == 0
+             && !isl->has_forces && os->ext_write_watch == NULL)
+            continue;
+         island_sched_out_sig(m, isl, os);
+      }
+      else
+         island_flush_comb_out_sig(m, isl, &(isl->sigs[ed->sig_idx]));
+   }
+}
+
 static inline void island_flush_ext_outs_vhdl(rt_model_t *m, rt_island_t *isl)
 {
    if (unlikely(isl->ext_out_mask != NULL)
@@ -12874,7 +12907,7 @@ static inline void island_flush_ext_outs_vhdl(rt_model_t *m, rt_island_t *isl)
          island_flush_port_mirrors_vhdl(m, isl);
       return;
    }
-   island_flush_ext_outs(m, isl);
+   island_flush_ext_outs_vhdl_full(m, isl);
    if (unlikely(isl->has_active_port_mirrors))
       island_flush_port_mirrors_vhdl(m, isl);
 }
@@ -14392,7 +14425,7 @@ static void island_sched_out_sig(rt_model_t *m, rt_island_t *isl,
       const uint8_t *cur = sig->shared.data + (size_t)s->sig_offset * elem_sz;
       if (island_bytes_diff(cur, src, nbytes)) {
          WSTAT_COUNT(s, 3);
-         sched_deposit(m, sig, src, s->sig_offset, total, 0, false);
+         sched_island_publish(m, sig, src, s->sig_offset, total);
       }
       return;
    }
@@ -14456,7 +14489,7 @@ static void island_sched_out_sig(rt_model_t *m, rt_island_t *isl,
    const uint8_t *cur = sig->shared.data + s->sig_offset;
    if (memcmp(cur, out_bytes, total) != 0) {
       WSTAT_COUNT(s, 3);
-      sched_deposit(m, sig, out_bytes, s->sig_offset, total, 0, false);
+      sched_island_publish(m, sig, out_bytes, s->sig_offset, total);
    }
 
    free(heap_buf);
@@ -14495,7 +14528,7 @@ static void island_sched_out_slice(rt_model_t *m, rt_island_t *isl,
       const uint8_t *src = isl->state + s->a_off + (size_t)local_off * elem_sz;
       if (memcmp(sig->shared.data + (size_t)sig_off * elem_sz, src,
                  (size_t)local_cnt * elem_sz) != 0)
-         sched_deposit(m, sig, src, (int)sig_off, (int)local_cnt, 0, false);
+         sched_island_publish(m, sig, src, (int)sig_off, (int)local_cnt);
       return;
    }
 
@@ -14560,7 +14593,7 @@ static void island_sched_out_slice(rt_model_t *m, rt_island_t *isl,
 
    const uint32_t sig_off = (uint32_t)s->sig_offset + local_off;
    if (memcmp(sig->shared.data + sig_off, out_bytes, local_cnt) != 0)
-      sched_deposit(m, sig, out_bytes, (int)sig_off, (int)local_cnt, 0, false);
+      sched_island_publish(m, sig, out_bytes, (int)sig_off, (int)local_cnt);
 
    free(heap_buf);
 }

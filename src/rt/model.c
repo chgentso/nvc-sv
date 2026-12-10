@@ -287,6 +287,13 @@ typedef struct {
    int64_t  *data;
 } leaf_tcheck_chunk_t;
 
+typedef struct {
+   rt_nexus_t *nexus;
+   uint32_t    nbytes;
+   uint32_t    val_off;
+   uint8_t     inline_val[8];
+} rt_isl_pub_t;
+
 typedef struct _rt_model {
    tree_t             top;
    hash_t            *scopes;
@@ -406,6 +413,12 @@ typedef struct _rt_model {
    A(rt_tcheck_hub_t *)   tcheck_hubs;
    hash_t            *tcheck_hub_map;
    bool               postponed_delta;
+   rt_isl_pub_t      *isl_pub;
+   uint32_t           isl_pub_n;
+   uint32_t           isl_pub_cap;
+   uint8_t           *isl_pub_data;
+   uint32_t           isl_pub_data_len;
+   uint32_t           isl_pub_data_cap;
 } rt_model_t;
 
 #define FMT_VALUES_SZ   128
@@ -1401,6 +1414,8 @@ void model_free(rt_model_t *m)
    free(m->nb_packed_q.items);
    free(m->driverq.tasks);
    free(m->next_driverq.tasks);
+   free(m->isl_pub);
+   free(m->isl_pub_data);
 
    for (rt_watch_t *it = m->watches, *tmp; it; it = tmp) {
       tmp = it->chain_all;
@@ -8776,6 +8791,152 @@ void sched_deposit(rt_model_t *m, rt_signal_t *s, const void *values,
          deltaq_insert_pseudo_source(m, after, src, nonblock);
 
       vptr += n->width * n->size;
+   }
+}
+
+static inline bool nexus_direct_publish_ok(const rt_nexus_t *n)
+{
+   if (unlikely(n->n_sources != 0
+                || (n->flags & (NET_F_FORCED | NET_F_EFFECTIVE | NET_F_INOUT))))
+      return false;
+
+   for (const rt_source_t *o = n->outputs; o != NULL; o = o->chain_output) {
+      if (unlikely(o->tag == SOURCE_PORT
+                   && (o->u.port.output->flags & NET_F_INOUT)))
+         return false;
+   }
+
+   return true;
+}
+
+static void async_island_publish_all(rt_model_t *m, void *arg)
+{
+   (void)arg;
+   const uint32_t count = m->isl_pub_n;
+   const rt_isl_pub_t *pubs = m->isl_pub;
+   const uint8_t *data = m->isl_pub_data;
+
+   for (uint32_t i = 0; i < count; i++) {
+      rt_nexus_t *n = pubs[i].nexus;
+      const uint32_t nbytes = pubs[i].nbytes;
+      const uint8_t *val = (nbytes <= sizeof(pubs[i].inline_val))
+         ? pubs[i].inline_val : (data + pubs[i].val_off);
+
+      if (likely((uint32_t)n->width * n->size == nbytes
+                 && n->n_sources == 0
+                 && !(n->flags & (NET_F_FORCED | NET_F_EFFECTIVE)))) {
+         n->active_delta = m->iteration;
+         n->flags &= ~NET_F_PENDING;
+         if (unlikely(mtp.on))
+            mtp.nupd_drv++;
+
+         put_effective(m, n, val);
+
+         if (unlikely(n->outputs != NULL))
+            update_driving_outputs(m, n);
+      }
+      else {
+         // Nexus was split, forced, or gained a source after queueing
+         size_t left = nbytes;
+         const uint8_t *vp = val;
+         for (rt_nexus_t *it = n; left > 0 && it != NULL; it = it->chain) {
+            const size_t sz = (size_t)it->width * it->size;
+            if (!(it->flags & NET_F_FORCED)) {
+               it->active_delta = m->iteration;
+               it->flags &= ~NET_F_PENDING;
+               if (unlikely(mtp.on))
+                  mtp.nupd_drv++;
+
+               put_driving(m, it, vp);
+
+               if (it->outputs != NULL)
+                  update_driving_outputs(m, it);
+            }
+            vp += sz;
+            left -= sz;
+         }
+      }
+   }
+
+   assert(m->isl_pub_n == count);
+   m->isl_pub_n = 0;
+   m->isl_pub_data_len = 0;
+}
+
+static inline void isl_pub_enqueue(rt_model_t *m, rt_nexus_t *n,
+                                   const void *vptr, uint32_t nbytes)
+{
+   if (m->isl_pub_n == 0) {
+      deferq_do(&m->driverq, async_island_publish_all, m);
+      m->quiet.next_is_delta = true;
+   }
+
+   if (unlikely(m->isl_pub_n == m->isl_pub_cap)) {
+      m->isl_pub_cap = m->isl_pub_cap ? m->isl_pub_cap * 2 : 64;
+      m->isl_pub = xrealloc_array(m->isl_pub, m->isl_pub_cap,
+                                  sizeof(rt_isl_pub_t));
+   }
+
+   rt_isl_pub_t *e = &(m->isl_pub[m->isl_pub_n++]);
+   e->nexus = n;
+   e->nbytes = nbytes;
+
+   if (nbytes <= sizeof(e->inline_val)) {
+      e->val_off = 0;
+      memcpy(e->inline_val, vptr, nbytes);
+   }
+   else {
+      const uint32_t need = m->isl_pub_data_len + nbytes;
+      if (unlikely(need > m->isl_pub_data_cap)) {
+         uint32_t cap = m->isl_pub_data_cap ? m->isl_pub_data_cap * 2 : 1024;
+         while (cap < need)
+            cap *= 2;
+         m->isl_pub_data_cap = cap;
+         m->isl_pub_data = xrealloc(m->isl_pub_data, cap);
+      }
+      e->val_off = m->isl_pub_data_len;
+      memcpy(m->isl_pub_data + e->val_off, vptr, nbytes);
+      m->isl_pub_data_len = need;
+   }
+}
+
+void sched_island_publish(rt_model_t *m, rt_signal_t *s, const void *values,
+                          int offset, size_t count)
+{
+   RT_LOCK(s->lock);
+
+   if (unlikely(s->shared.flags & SIG_F_PACKED) || unlikely(count == 0)) {
+      sched_deposit(m, s, values, offset, count, 0, false);
+      return;
+   }
+
+   assert(m->can_create_delta);
+
+   // Fast path for a single unsplit nexus
+   if (likely(offset == 0 && s->nexus.width == count)) {
+      rt_nexus_t *n = &(s->nexus);
+      if (likely(nexus_direct_publish_ok(n))) {
+         isl_pub_enqueue(m, n, values, (uint32_t)n->width * n->size);
+         return;
+      }
+      sched_deposit(m, s, values, offset, count, 0, false);
+      return;
+   }
+
+   rt_nexus_t *n = split_nexus(m, s, offset, count);
+   const uint8_t *vptr = values;
+   for (; count > 0; n = n->chain) {
+      count -= n->width;
+      assert(count >= 0);
+
+      const uint32_t nbytes = (uint32_t)n->width * n->size;
+      if (likely(nexus_direct_publish_ok(n)))
+         isl_pub_enqueue(m, n, vptr, nbytes);
+      else
+         sched_deposit(m, s, vptr, (int)(n->offset / n->size), n->width,
+                       0, false);
+
+      vptr += nbytes;
    }
 }
 

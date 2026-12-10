@@ -198,6 +198,8 @@ void deposit_signal(rt_model_t *m, rt_signal_t *s, const void *values,
 void model_mark_sv_poll_mem_dirty(rt_model_t *m);
 void sched_deposit(rt_model_t *m, rt_signal_t *s, const void *values,
                    int offset, size_t count, int64_t after, bool nonblock);
+void sched_island_publish(rt_model_t *m, rt_signal_t *s, const void *values,
+                          int offset, size_t count);
 typedef enum {
    MIXED_BRIDGE_LOGIC,
    MIXED_BRIDGE_BIT,
