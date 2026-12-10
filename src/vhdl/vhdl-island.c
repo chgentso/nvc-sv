@@ -883,9 +883,44 @@ bool vhdl_island_sig_in_eval_scope(const vhdl_island_ctx_t *ctx,
    return false;
 }
 
+const vhdl_port_alias_t *vhdl_island_find_port_alias(const vhdl_island_ctx_t *ctx,
+                                                     tree_t decl)
+{
+   if (ctx == NULL || ctx->n_port_aliases == 0 || decl == NULL
+       || tree_kind(decl) != T_PORT_DECL)
+      return NULL;
+
+   tree_t cur = ctx->eval_block != NULL ? ctx->eval_block : ctx->block;
+   const tree_t *ancs = ctx->eval_block != NULL
+      ? ctx->eval_ancestors : ctx->ancestors;
+   const int n_ancs = ctx->eval_block != NULL
+      ? ctx->n_eval_ancestors : ctx->n_ancestors;
+
+   for (uint32_t i = 0; i < ctx->n_port_aliases; i++) {
+      const vhdl_port_alias_t *pa = &(ctx->port_aliases[i]);
+      if (pa->formal_decl != decl)
+         continue;
+      if (pa->child_block == cur)
+         return pa;
+      for (int a = 0; a < n_ancs; a++) {
+         if (ancs[a] == pa->child_block)
+            return pa;
+      }
+   }
+   return NULL;
+}
+
 int vhdl_island_lookup_leaf(const vhdl_island_ctx_t *ctx, tree_t decl,
                             const int *path, uint8_t path_len)
 {
+   if (path_len == 0 && ctx->n_port_aliases > 0) {
+      const vhdl_port_alias_t *pa = vhdl_island_find_port_alias(ctx, decl);
+      if (pa != NULL) {
+         if (ctx->sigs[pa->parent_sig_id].ineligible)
+            return -1;
+         return (int)pa->parent_sig_id;
+      }
+   }
    for (uint32_t i = 0; i < ctx->n_sigs; i++) {
       const vhdl_isig_t *s = &(ctx->sigs[i]);
       if (s->ineligible || s->decl != decl || s->path_len != path_len)
@@ -903,6 +938,15 @@ static bool collect_matching_prefix_leaves(const vhdl_island_ctx_t *ctx,
                                            uint8_t path_len,
                                            u32_list_t *out)
 {
+   if (path_len == 0 && ctx->n_port_aliases > 0) {
+      const vhdl_port_alias_t *pa = vhdl_island_find_port_alias(ctx, decl);
+      if (pa != NULL) {
+         if (ctx->sigs[pa->parent_sig_id].ineligible)
+            return false;
+         APUSH(*out, pa->parent_sig_id);
+         return true;
+      }
+   }
    bool found = false;
    for (uint32_t i = 0; i < ctx->n_sigs; i++) {
       const vhdl_isig_t *s = &(ctx->sigs[i]);
@@ -1766,6 +1810,30 @@ static bool vhdl_island_const_sig_range(const vhdl_island_ctx_t *ctx,
 {
    if (expr == NULL)
       return false;
+
+   if (ctx->n_port_aliases > 0 && tree_kind(expr) == T_REF
+       && tree_has_ref(expr)) {
+      const vhdl_port_alias_t *pa = vhdl_island_find_port_alias(ctx, tree_ref(expr));
+      if (pa != NULL && pa->kind != VPORT_WHOLE) {
+         if (ctx->sigs[pa->parent_sig_id].ineligible)
+            return false;
+         *sid_out = pa->parent_sig_id;
+         if (pa->kind == VPORT_ELEM_1D) {
+            *lo_out = pa->elem_off;
+            *hi_out = pa->elem_off;
+         }
+         else if (pa->kind == VPORT_SLICE_1D) {
+            *lo_out = pa->elem_off;
+            *hi_out = pa->elem_off + pa->width - 1;
+         }
+         else {   // VPORT_ROW_2D
+            *lo_out = pa->elem_off * pa->width;
+            *hi_out = (pa->elem_off + 1) * pa->width - 1;
+         }
+         return true;
+      }
+   }
+
    tree_t decl = NULL;
    int path[VHDL_ISIG_MAX_DEPTH];
    uint8_t plen = 0;
@@ -1784,6 +1852,27 @@ static bool vhdl_island_const_sig_range(const vhdl_island_ctx_t *ctx,
       int64_t sw = (sdir == RANGE_TO) ? (sr - sl + 1) : (sl - sr + 1);
       if (sw <= 0)
          return false;
+
+      if (ctx->n_port_aliases > 0 && tree_kind(base) == T_REF
+          && tree_has_ref(base)) {
+         const vhdl_port_alias_t *pa =
+            vhdl_island_find_port_alias(ctx, tree_ref(base));
+         if (pa != NULL && pa->kind != VPORT_ELEM_1D) {
+            if (ctx->sigs[pa->parent_sig_id].ineligible)
+               return false;
+            int64_t pos = (pa->formal_dir == RANGE_TO)
+               ? (sl - pa->formal_left) : (pa->formal_left - sl);
+            if (sdir == pa->formal_dir && pos >= 0 && pos + sw <= pa->width) {
+               uint32_t base_off = (pa->kind == VPORT_ROW_2D)
+                  ? (pa->elem_off * pa->width) : pa->elem_off;
+               *sid_out = pa->parent_sig_id;
+               *lo_out = base_off + (uint32_t)pos;
+               *hi_out = base_off + (uint32_t)(pos + sw - 1);
+               return true;
+            }
+            return false;
+         }
+      }
 
       if (vhdl_island_extract_path_ctx(ctx, base, &decl, path, &plen)) {
          int sid = vhdl_island_lookup_leaf(ctx, decl, path, plen);
@@ -1832,6 +1921,26 @@ static bool vhdl_island_const_sig_range(const vhdl_island_ctx_t *ctx,
                                       tree_value(tree_param(expr, 0)), &idx))
          return false;
       tree_t base = tree_value(expr);
+      if (ctx->n_port_aliases > 0 && tree_kind(base) == T_REF
+          && tree_has_ref(base)) {
+         const vhdl_port_alias_t *pa =
+            vhdl_island_find_port_alias(ctx, tree_ref(base));
+         if (pa != NULL && pa->kind != VPORT_ELEM_1D) {
+            if (ctx->sigs[pa->parent_sig_id].ineligible)
+               return false;
+            int64_t pos = (pa->formal_dir == RANGE_TO)
+               ? (idx - pa->formal_left) : (pa->formal_left - idx);
+            if (pos >= 0 && pos < pa->width) {
+               uint32_t base_off = (pa->kind == VPORT_ROW_2D)
+                  ? (pa->elem_off * pa->width) : pa->elem_off;
+               *sid_out = pa->parent_sig_id;
+               *lo_out = base_off + (uint32_t)pos;
+               *hi_out = base_off + (uint32_t)pos;
+               return true;
+            }
+            return false;
+         }
+      }
       if (vhdl_island_extract_path_ctx(ctx, base, &decl, path, &plen)) {
          int sid = vhdl_island_lookup_leaf(ctx, decl, path, plen);
          if (sid >= 0) {
@@ -1929,6 +2038,18 @@ static bool check_expr_inner(check_ctx_t *c, tree_t expr, bool is_target)
             {
                if (!c->allow_signals)
                   return false;
+               if (!is_target && c->ctx->n_port_aliases > 0
+                   && tree_kind(decl) == T_PORT_DECL) {
+                  uint32_t rsid = 0, rlo = 0, rhi = 0;
+                  if (vhdl_island_const_sig_range(c->ctx, expr,
+                                                  &rsid, &rlo, &rhi)) {
+                     push_unique_u32(&c->reads, rsid);
+                     APUSH(c->read_ranges, ((vhdl_write_range_t){
+                        .sig_id = rsid, .pos_lo = rlo, .pos_hi = rhi,
+                     }));
+                     return true;
+                  }
+               }
                u32_list_t *dst = is_target ? &c->writes : &c->reads;
                uint32_t *ids = NULL;
                uint32_t n = 0;
@@ -3171,6 +3292,14 @@ static bool wait_covers_sig(const vhdl_island_ctx_t *ctx, tree_t wait_stmt,
       uint8_t len = 0;
       if (!vhdl_island_extract_path_ctx(ctx, t, &decl, path, &len))
          continue;
+      if (len == 0 && ctx->n_port_aliases > 0) {
+         const vhdl_port_alias_t *pa = vhdl_island_find_port_alias(ctx, decl);
+         if (pa != NULL) {
+            if (pa->kind == VPORT_WHOLE && pa->parent_sig_id == sig_id)
+               return true;
+            continue;
+         }
+      }
       if (decl == target->decl && target->path_len >= len
           && (len == 0 || memcmp(target->field_path, path,
                                  len * sizeof(int)) == 0))
@@ -3300,6 +3429,34 @@ static const char *comb_report_events(vhdl_iproc_t *p,
       if (!vhdl_island_extract_path_ctx(ctx, t, &decl, path, &len)) {
          reason = "comb: report process sensitivity list not supported";
          break;
+      }
+      if (len == 0 && ctx->n_port_aliases > 0) {
+         const vhdl_port_alias_t *pa = vhdl_island_find_port_alias(ctx, decl);
+         if (pa != NULL) {
+            const vhdl_isig_t *s = &(ctx->sigs[pa->parent_sig_id]);
+            if (s->ineligible) {
+               reason = "comb: report process sensitivity list not supported";
+               break;
+            }
+            if (pa->kind == VPORT_WHOLE) {
+               APUSH(ids, pa->parent_sig_id);
+               APUSH(part_off, 0);
+               APUSH(part_bytes, 0);
+            }
+            else {
+               if (s->two_state) {
+                  reason = "comb: report process sensitive to a packed element";
+                  break;
+               }
+               uint32_t lo = (pa->kind == VPORT_ROW_2D)
+                  ? (pa->elem_off * pa->width) : pa->elem_off;
+               uint32_t cnt = (pa->kind == VPORT_ELEM_1D) ? 1u : pa->width;
+               APUSH(ids, pa->parent_sig_id);
+               APUSH(part_off, lo * s->byte_size);
+               APUSH(part_bytes, cnt * s->byte_size);
+            }
+            continue;
+         }
       }
       bool found = false;
       for (uint32_t k = 0; k < ctx->n_sigs; k++) {
@@ -4047,6 +4204,22 @@ static void scan_unfused_refs(const vhdl_island_ctx_t *ctx, tree_t t,
                int path[VHDL_ISIG_MAX_DEPTH];
                uint8_t plen = 0;
                if (vhdl_island_extract_path_ctx(ctx, t, &decl, path, &plen)) {
+                  if (plen == 0 && ctx->n_port_aliases > 0) {
+                     const vhdl_port_alias_t *pa =
+                        vhdl_island_find_port_alias(ctx, decl);
+                     if (pa != NULL) {
+                        uint32_t i = pa->parent_sig_id;
+                        if (is_target && mark_ext_drivers && sigs_mut != NULL)
+                           sigs_mut->items[i].has_ext_driver = true;
+                        else {
+                           push_unique_u32(ext_reads, i);
+                           if (sigs_mut != NULL)
+                              sigs_mut->items[i].ext_read = true;
+                        }
+                        free(ids);
+                        return;
+                     }
+                  }
                   for (uint32_t i = 0; i < ctx->n_sigs; i++) {
                      const vhdl_isig_t *s = &(ctx->sigs[i]);
                      if (s->decl == decl && vhdl_island_sig_in_eval_scope(ctx, s)
@@ -4427,6 +4600,14 @@ static void mark_9state_drivers(const vhdl_island_ctx_t *ctx, sig_list_t *sigs,
             int path[VHDL_ISIG_MAX_DEPTH];
             uint8_t plen = 0;
             if (vhdl_island_extract_path_ctx(ctx, tree_target(t), &decl, path, &plen)) {
+               if (plen == 0 && ctx->n_port_aliases > 0) {
+                  const vhdl_port_alias_t *pa =
+                     vhdl_island_find_port_alias(ctx, decl);
+                  if (pa != NULL) {
+                     sigs->items[pa->parent_sig_id].has_9state_driver = true;
+                     return;
+                  }
+               }
                for (uint32_t i = 0; i < ctx->n_sigs; i++) {
                   const vhdl_isig_t *s = &(ctx->sigs[i]);
                   if (s->decl == decl && vhdl_island_sig_in_eval_scope(ctx, s)
@@ -4902,6 +5083,929 @@ bool vhdl_island_gen_block_eligible(tree_t block)
          return true;
    }
    return false;
+}
+
+#define VHDL_ISLAND_INLINE_MAX_PROCS 8u
+
+static bool vi_inline_child_enabled(void)
+{
+   if (opt_get_int(OPT_RTL_ISLANDS) != RTL_ISLANDS_HIER)
+      return false;
+   static int cached = -1;
+   if (cached < 0) {
+      const char *e = getenv("NVC_VHDL_INLINE_CHILD");
+      cached = (e == NULL || *e == '\0' || atoi(e) != 0) ? 1 : 0;
+   }
+   return cached != 0;
+}
+
+static bool vi_is_const_port_actual(tree_t e, int depth)
+{
+   if (e == NULL || depth > 8)
+      return false;
+   switch (tree_kind(e)) {
+   case T_LITERAL:
+   case T_STRING:
+   case T_OPEN:
+      return true;
+   case T_REF:
+      if (!tree_has_ref(e))
+         return false;
+      {
+         tree_kind_t rk = tree_kind(tree_ref(e));
+         return rk == T_ENUM_LIT || rk == T_CONST_DECL || rk == T_GENERIC_DECL;
+      }
+   case T_AGGREGATE:
+      for (int i = 0; i < tree_assocs(e); i++) {
+         if (!vi_is_const_port_actual(tree_value(tree_assoc(e, i)), depth + 1))
+            return false;
+      }
+      return true;
+   case T_QUALIFIED:
+      return vi_is_const_port_actual(tree_value(e), depth + 1);
+   default:
+      return false;
+   }
+}
+
+static bool vi_unwrap_child_inst(tree_t child_blk, tree_t *ent_blk_out,
+                                 bool *is_comp_out)
+{
+   if (child_blk == NULL || tree_kind(child_blk) != T_BLOCK)
+      return false;
+   if (tree_decls(child_blk) == 0
+       || tree_kind(tree_decl(child_blk, 0)) != T_HIER)
+      return false;
+   tree_t hier = tree_decl(child_blk, 0);
+   if (tree_subkind(hier) == T_VERILOG)
+      return false;
+   tree_t unit = tree_ref(hier);
+   if (unit == NULL)
+      return false;
+
+   if (tree_kind(unit) == T_COMPONENT) {
+      if (tree_stmts(child_blk) != 1
+          || tree_kind(tree_stmt(child_blk, 0)) != T_BLOCK)
+         return false;
+      for (int i = 1; i < tree_decls(child_blk); i++) {
+         tree_kind_t dk = tree_kind(tree_decl(child_blk, i));
+         if (dk == T_SIGNAL_DECL || dk == T_VAR_DECL || dk == T_IMPLICIT_SIGNAL
+             || dk == T_FILE_DECL || dk == T_PROT_DECL || dk == T_PROT_BODY
+             || dk == T_PSL_DECL)
+            return false;
+      }
+      tree_t inner = tree_stmt(child_blk, 0);
+      if (tree_decls(inner) == 0 || tree_kind(tree_decl(inner, 0)) != T_HIER)
+         return false;
+      tree_t ih = tree_decl(inner, 0);
+      if (tree_subkind(ih) == T_VERILOG)
+         return false;
+      tree_t iu = tree_ref(ih);
+      if (iu == NULL || !is_design_unit(iu))
+         return false;
+      *ent_blk_out = inner;
+      *is_comp_out = true;
+      return true;
+   }
+
+   if (!is_design_unit(unit))
+      return false;
+
+   *ent_blk_out = child_blk;
+   *is_comp_out = false;
+   return true;
+}
+
+static bool vi_classify_port_type(tree_t blk, type_t type,
+                                  vhdl_isig_elem_t *elem_out,
+                                  bool *is_vec_out, uint32_t *width_out,
+                                  uint8_t *bytes_out, bool *signed_out,
+                                  range_kind_t *dir_out, int64_t *left_out,
+                                  int64_t *right_out)
+{
+   if (type_has_disallowed_resolution(type) || type_is_record(type))
+      return false;
+   if (!type_is_array(type)) {
+      if (!classify_scalar_elem_ex(type, elem_out, bytes_out, signed_out))
+         return false;
+      *is_vec_out = false;
+      *width_out = 1;
+      *dir_out = RANGE_TO;
+      *left_out = 0;
+      *right_out = 0;
+      return true;
+   }
+   if (dimension_of(type) != 1 || type_is_array(type_elem(type))
+       || type_is_record(type_elem(type)))
+      return false;
+   if (!classify_vector_type_blocks(blk, NULL, 0, type, elem_out, signed_out,
+                                    dir_out, left_out, right_out, width_out))
+      return false;
+   *is_vec_out = true;
+   *bytes_out = 1;
+   return true;
+}
+
+static bool vi_check_block_port_map_shape(tree_t blk)
+{
+   const int cp = tree_ports(blk);
+   const int cpm = tree_params(blk);
+   if (cp <= 0 || cpm != cp)
+      return false;
+
+   for (int i = 0; i < cp; i++) {
+      tree_t p = tree_port(blk, i);
+      if (tree_class(p) != C_SIGNAL)
+         return false;
+      port_mode_t pm = tree_subkind(p);
+      if (pm != PORT_IN && pm != PORT_OUT)
+         return false;
+      vhdl_isig_elem_t ek;
+      bool is_vec, is_signed;
+      uint32_t w;
+      uint8_t bs;
+      range_kind_t dir;
+      int64_t l, r;
+      if (!vi_classify_port_type(blk, tree_type(p), &ek, &is_vec, &w, &bs,
+                                 &is_signed, &dir, &l, &r))
+         return false;
+   }
+
+   for (int j = 0; j < cpm; j++) {
+      tree_t m = tree_param(blk, j);
+      if (tree_subkind(m) == P_NAMED) {
+         tree_t nm = tree_name(m);
+         if (tree_kind(nm) != T_REF)
+            return false;
+      }
+      tree_t act = tree_value(m);
+      tree_kind_t ak = tree_kind(act);
+      if (ak == T_TYPE_CONV || ak == T_CONV_FUNC || ak == T_PROT_FCALL)
+         return false;
+   }
+   return true;
+}
+
+static tree_t vi_find_param_for_port(tree_t blk, int port_idx)
+{
+   tree_t fp = tree_port(blk, port_idx);
+   const int cpm = tree_params(blk);
+   for (int j = 0; j < cpm; j++) {
+      tree_t m = tree_param(blk, j);
+      if (tree_subkind(m) == P_POS) {
+         if (tree_pos(m) == port_idx)
+            return tree_value(m);
+      }
+      else if (tree_subkind(m) == P_NAMED) {
+         tree_t nm = tree_name(m);
+         if (tree_kind(nm) == T_REF && tree_ref(nm) == fp)
+            return tree_value(m);
+      }
+   }
+   return NULL;
+}
+
+static bool vi_check_child_body_ast(tree_t t, tree_t *clk_decls,
+                                    bool *clk_falling, int *n_clks,
+                                    int depth)
+{
+   if (t == NULL || depth > 64)
+      return true;
+
+   switch (tree_kind(t)) {
+   case T_EXTERNAL_NAME:
+      return false;
+
+   case T_ATTR_REF:
+      {
+         attr_kind_t ak = tree_subkind(t);
+         tree_t nm = tree_name(t);
+         bool is_port = (nm != NULL && tree_kind(nm) == T_REF
+                         && tree_has_ref(nm)
+                         && tree_kind(tree_ref(nm)) == T_PORT_DECL);
+         if (is_port) {
+            if (ak == ATTR_ACTIVE || ak == ATTR_LAST_EVENT
+                || ak == ATTR_LAST_ACTIVE || ak == ATTR_LAST_VALUE
+                || ak == ATTR_DELAYED || ak == ATTR_STABLE
+                || ak == ATTR_QUIET || ak == ATTR_TRANSACTION)
+               return false;
+            if (ak == ATTR_EVENT) {
+               tree_t d = tree_ref(nm);
+               if (type_is_array(tree_type(d)))
+                  return false;
+               bool seen = false;
+               for (int k = 0; k < *n_clks; k++) {
+                  if (clk_decls[k] == d)
+                     seen = true;
+               }
+               if (!seen) {
+                  if (*n_clks >= 1)
+                     return false;
+                  clk_decls[*n_clks] = d;
+                  clk_falling[*n_clks] = false;
+                  (*n_clks)++;
+               }
+            }
+         }
+         return vi_check_child_body_ast(nm, clk_decls, clk_falling, n_clks,
+                                        depth + 1);
+      }
+
+   case T_FCALL:
+      if (tree_has_ref(t) && tree_params(t) == 1) {
+         ident_t fn = tree_ident2(tree_ref(t));
+         bool is_rise = ident_pkg_match(fn, "IEEE.STD_LOGIC_1164.", "RISING_EDGE")
+            || ident_pkg_match(fn, "STD.STANDARD.", "RISING_EDGE");
+         bool is_fall = ident_pkg_match(fn, "IEEE.STD_LOGIC_1164.", "FALLING_EDGE")
+            || ident_pkg_match(fn, "STD.STANDARD.", "FALLING_EDGE");
+         if (is_rise || is_fall) {
+            tree_t arg = tree_value(tree_param(t, 0));
+            if (tree_kind(arg) == T_REF && tree_has_ref(arg)) {
+               tree_t d = tree_ref(arg);
+               bool seen = false;
+               for (int k = 0; k < *n_clks; k++) {
+                  if (clk_decls[k] == d && clk_falling[k] == is_fall)
+                     seen = true;
+               }
+               if (!seen) {
+                  if (*n_clks >= 1)
+                     return false;
+                  clk_decls[*n_clks] = d;
+                  clk_falling[*n_clks] = is_fall;
+                  (*n_clks)++;
+               }
+            }
+         }
+      }
+      for (int i = 0; i < tree_params(t); i++) {
+         if (!vi_check_child_body_ast(tree_value(tree_param(t, i)),
+                                      clk_decls, clk_falling, n_clks,
+                                      depth + 1))
+            return false;
+      }
+      return true;
+
+   case T_PROCESS:
+   case T_BLOCK:
+      for (int i = 0; i < tree_stmts(t); i++) {
+         if (!vi_check_child_body_ast(tree_stmt(t, i), clk_decls, clk_falling,
+                                      n_clks, depth + 1))
+            return false;
+      }
+      return true;
+
+   case T_IF:
+      for (int i = 0; i < tree_conds(t); i++) {
+         tree_t c = tree_cond(t, i);
+         if (tree_has_value(c)
+             && !vi_check_child_body_ast(tree_value(c), clk_decls, clk_falling,
+                                         n_clks, depth + 1))
+            return false;
+         for (int j = 0; j < tree_stmts(c); j++) {
+            if (!vi_check_child_body_ast(tree_stmt(c, j), clk_decls, clk_falling,
+                                         n_clks, depth + 1))
+               return false;
+         }
+      }
+      return true;
+
+   case T_CASE:
+   case T_MATCH_CASE:
+      if (!vi_check_child_body_ast(tree_value(t), clk_decls, clk_falling,
+                                   n_clks, depth + 1))
+         return false;
+      for (int i = 0; i < tree_stmts(t); i++) {
+         tree_t alt = tree_stmt(t, i);
+         for (int j = 0; j < tree_stmts(alt); j++) {
+            if (!vi_check_child_body_ast(tree_stmt(alt, j), clk_decls,
+                                         clk_falling, n_clks, depth + 1))
+               return false;
+         }
+      }
+      return true;
+
+   case T_FOR:
+   case T_WHILE:
+   case T_LOOP:
+      for (int i = 0; i < tree_stmts(t); i++) {
+         if (!vi_check_child_body_ast(tree_stmt(t, i), clk_decls, clk_falling,
+                                      n_clks, depth + 1))
+            return false;
+      }
+      return true;
+
+   case T_WAIT:
+      if (tree_has_value(t)
+          && !vi_check_child_body_ast(tree_value(t), clk_decls, clk_falling,
+                                      n_clks, depth + 1))
+         return false;
+      return true;
+
+   case T_SIGNAL_ASSIGN:
+      if (!vi_check_child_body_ast(tree_target(t), clk_decls, clk_falling,
+                                   n_clks, depth + 1))
+         return false;
+      for (int i = 0; i < tree_waveforms(t); i++) {
+         tree_t w = tree_waveform(t, i);
+         if (tree_has_value(w)
+             && !vi_check_child_body_ast(tree_value(w), clk_decls, clk_falling,
+                                         n_clks, depth + 1))
+            return false;
+      }
+      return true;
+
+   case T_VAR_ASSIGN:
+      return vi_check_child_body_ast(tree_target(t), clk_decls, clk_falling,
+                                     n_clks, depth + 1)
+         && vi_check_child_body_ast(tree_value(t), clk_decls, clk_falling,
+                                    n_clks, depth + 1);
+
+   case T_ARRAY_REF:
+   case T_ARRAY_SLICE:
+   case T_RECORD_REF:
+   case T_QUALIFIED:
+   case T_TYPE_CONV:
+      return vi_check_child_body_ast(tree_value(t), clk_decls, clk_falling,
+                                     n_clks, depth + 1);
+
+   default:
+      return true;
+   }
+}
+
+static bool vi_check_child_body_struct(tree_t blk, uint32_t *n_procs,
+                                       tree_t *clk_decls, bool *clk_falling,
+                                       int *n_clks, int depth)
+{
+   if (depth > 8)
+      return false;
+
+   const int nd = tree_decls(blk);
+   for (int i = 0; i < nd; i++) {
+      tree_kind_t dk = tree_kind(tree_decl(blk, i));
+      switch (dk) {
+      case T_IMPLICIT_SIGNAL:
+      case T_FILE_DECL:
+      case T_PROT_DECL:
+      case T_PROT_BODY:
+      case T_VAR_DECL:
+      case T_ALIAS:
+      case T_PSL_DECL:
+         return false;
+      default:
+         break;
+      }
+   }
+
+   const int ns = tree_stmts(blk);
+   for (int i = 0; i < ns; i++) {
+      tree_t s = tree_stmt(blk, i);
+      switch (tree_kind(s)) {
+      case T_PROCESS:
+         (*n_procs)++;
+         if (*n_procs > VHDL_ISLAND_INLINE_MAX_PROCS)
+            return false;
+         if (!vi_check_child_body_ast(s, clk_decls, clk_falling, n_clks, 0))
+            return false;
+         break;
+      case T_PSL_DIRECT:
+         return false;
+      case T_BLOCK:
+         if (!vhdl_island_can_inline_gen_block(s))
+            return false;   // Non-leaf child
+         if (!vi_check_child_body_struct(s, n_procs, clk_decls, clk_falling,
+                                         n_clks, depth + 1))
+            return false;
+         break;
+      default:
+         break;
+      }
+   }
+   return true;
+}
+
+static bool vi_decl_in_parent_scope(tree_t decl, tree_t cur_blk,
+                                    const tree_t *ancs, int n_ancs,
+                                    tree_t *owner_blk_out)
+{
+   tree_t chain[VHDL_ISLAND_MAX_ANCESTORS + 1];
+   int nchain = 0;
+   chain[nchain++] = cur_blk;
+   for (int a = 0; a < n_ancs && nchain < VHDL_ISLAND_MAX_ANCESTORS + 1; a++) {
+      if (ancs[a] == NULL || tree_kind(ancs[a]) != T_BLOCK)
+         break;
+      chain[nchain++] = ancs[a];
+      if (!vhdl_island_can_inline_gen_block(ancs[a]))
+         break;
+   }
+
+   for (int c = 0; c < nchain; c++) {
+      tree_t b = chain[c];
+      bool found = false;
+      if (tree_kind(decl) == T_PORT_DECL) {
+         for (int i = 0; i < tree_ports(b); i++) {
+            if (tree_port(b, i) == decl) {
+               found = true;
+               break;
+            }
+         }
+      }
+      else if (tree_kind(decl) == T_SIGNAL_DECL) {
+         for (int i = 0; i < tree_decls(b); i++) {
+            if (tree_decl(b, i) == decl) {
+               found = true;
+               break;
+            }
+         }
+      }
+      if (found) {
+         for (int i = 0; i < tree_decls(b); i++) {
+            tree_t d = tree_decl(b, i);
+            if (tree_kind(d) == T_IMPLICIT_SIGNAL && tree_ident(decl) != NULL
+                && ident_starts_with(tree_ident(d), tree_ident(decl)))
+               return false;
+         }
+         if (owner_blk_out != NULL)
+            *owner_blk_out = b;
+         return true;
+      }
+   }
+   return false;
+}
+
+static bool vi_resolve_parent_actual(tree_t cur_blk, const tree_t *ancs,
+                                     int n_ancs, tree_t ent_blk, tree_t fp,
+                                     tree_t act, bool is_clk_port,
+                                     const vhdl_island_ctx_t *ctx,
+                                     bool *is_bound_out,
+                                     vhdl_port_alias_t *alias_out)
+{
+   *is_bound_out = false;
+   if (act == NULL)
+      return false;
+
+   if (tree_kind(act) == T_OPEN)
+      return true;
+   if (vi_is_const_port_actual(act, 0))
+      return tree_subkind(fp) == PORT_IN;
+
+   vhdl_isig_elem_t f_ek;
+   bool f_vec, f_signed;
+   uint32_t f_w;
+   uint8_t f_bs;
+   range_kind_t f_dir;
+   int64_t f_l, f_r;
+   if (!vi_classify_port_type(ent_blk, tree_type(fp), &f_ek, &f_vec, &f_w,
+                              &f_bs, &f_signed, &f_dir, &f_l, &f_r))
+      return false;
+
+   tree_t pdecl = NULL;
+   int ppath[VHDL_ISIG_MAX_DEPTH];
+   uint8_t pplen = 0;
+   vhdl_port_alias_kind_t akind = VPORT_WHOLE;
+   uint32_t elem_off = 0;
+
+   if (extract_path_blocks(cur_blk, ancs, n_ancs, act, &pdecl, ppath, &pplen)) {
+      akind = VPORT_WHOLE;
+      elem_off = 0;
+   }
+   else if (tree_kind(act) == T_ARRAY_REF && tree_params(act) == 1) {
+      if (is_clk_port)
+         return false;
+      int64_t idx;
+      if (!eval_const_int_blocks(cur_blk, ancs, n_ancs,
+                                 tree_value(tree_param(act, 0)), &idx, 0))
+         return false;
+      if (!extract_path_blocks(cur_blk, ancs, n_ancs, tree_value(act),
+                               &pdecl, ppath, &pplen))
+         return false;
+      type_t ptype = tree_type(pdecl);
+      for (uint8_t k = 0; k < pplen; k++) {
+         if (ppath[k] < 0)
+            ptype = type_elem(ptype);
+         else
+            ptype = tree_type(type_field(type_base_recur(ptype), ppath[k]));
+      }
+      if (!type_is_array(ptype) || dimension_of(ptype) != 1)
+         return false;
+      range_kind_t pdir;
+      int64_t pl, pr;
+      uint32_t plen_a;
+      if (!eval_array_bounds_blocks(cur_blk, ancs, n_ancs, ptype, 0,
+                                    &pdir, &pl, &pr, &plen_a))
+         return false;
+      int64_t pos = (pdir == RANGE_TO) ? (idx - pl) : (pl - idx);
+      if (pos < 0 || pos >= plen_a)
+         return false;
+      elem_off = (uint32_t)pos;
+      if (type_is_array(type_elem(ptype)))
+         akind = VPORT_ROW_2D;
+      else
+         akind = VPORT_ELEM_1D;
+   }
+   else if (tree_kind(act) == T_ARRAY_SLICE) {
+      if (is_clk_port || !f_vec)
+         return false;
+      tree_t rg = tree_range(act, 0);
+      range_kind_t sdir = tree_subkind(rg);
+      if (sdir != RANGE_TO && sdir != RANGE_DOWNTO)
+         return false;
+      int64_t sl, sr;
+      if (!eval_const_int_blocks(cur_blk, ancs, n_ancs, tree_left(rg), &sl, 0)
+          || !eval_const_int_blocks(cur_blk, ancs, n_ancs, tree_right(rg), &sr, 0))
+         return false;
+      int64_t sw = (sdir == RANGE_TO) ? (sr - sl + 1) : (sl - sr + 1);
+      if (sw != (int64_t)f_w)
+         return false;
+      if (!extract_path_blocks(cur_blk, ancs, n_ancs, tree_value(act),
+                               &pdecl, ppath, &pplen))
+         return false;
+      type_t ptype = tree_type(pdecl);
+      for (uint8_t k = 0; k < pplen; k++) {
+         if (ppath[k] < 0)
+            ptype = type_elem(ptype);
+         else
+            ptype = tree_type(type_field(type_base_recur(ptype), ppath[k]));
+      }
+      if (!type_is_array(ptype) || dimension_of(ptype) != 1
+          || type_is_array(type_elem(ptype)))
+         return false;
+      range_kind_t pdir;
+      int64_t pl, pr;
+      uint32_t plen_a;
+      if (!eval_array_bounds_blocks(cur_blk, ancs, n_ancs, ptype, 0,
+                                    &pdir, &pl, &pr, &plen_a))
+         return false;
+      if (sdir != pdir)
+         return false;
+      int64_t pos = (pdir == RANGE_TO) ? (sl - pl) : (pl - sl);
+      if (pos < 0 || pos + sw > plen_a)
+         return false;
+      akind = VPORT_SLICE_1D;
+      elem_off = (uint32_t)pos;
+   }
+   else
+      return false;
+
+   if (pdecl == NULL
+       || (tree_kind(pdecl) != T_SIGNAL_DECL && tree_kind(pdecl) != T_PORT_DECL))
+      return false;
+
+   if (tree_kind(pdecl) == T_PORT_DECL) {
+      port_mode_t ppm = tree_subkind(pdecl);
+      if (ppm != PORT_IN && ppm != PORT_OUT && ppm != PORT_BUFFER)
+         return false;
+   }
+
+   if (!vi_decl_in_parent_scope(pdecl, cur_blk, ancs, n_ancs, NULL))
+      return false;
+
+   type_t ltype = tree_type(pdecl);
+   for (uint8_t k = 0; k < pplen; k++) {
+      if (ppath[k] < 0)
+         ltype = type_elem(ltype);
+      else
+         ltype = tree_type(type_field(type_base_recur(ltype), ppath[k]));
+   }
+   if (type_has_disallowed_resolution(ltype) || type_is_record(ltype))
+      return false;
+
+   if (akind == VPORT_WHOLE) {
+      vhdl_isig_elem_t p_ek;
+      bool p_vec, p_signed;
+      uint32_t p_w;
+      uint8_t p_bs;
+      range_kind_t p_dir;
+      int64_t p_l, p_r;
+      if (!vi_classify_port_type(cur_blk, ltype, &p_ek, &p_vec, &p_w, &p_bs,
+                                 &p_signed, &p_dir, &p_l, &p_r))
+         return false;
+      if (p_ek != f_ek || p_vec != f_vec || p_w != f_w || p_bs != f_bs)
+         return false;
+   }
+   else if (akind == VPORT_ELEM_1D) {
+      if (f_vec)
+         return false;
+      vhdl_isig_elem_t p_ek;
+      bool p_signed;
+      uint32_t p_w;
+      range_kind_t p_dir;
+      int64_t p_l, p_r;
+      if (!classify_vector_type_blocks(cur_blk, ancs, n_ancs, ltype, &p_ek,
+                                       &p_signed, &p_dir, &p_l, &p_r, &p_w))
+         return false;
+      if (p_ek != f_ek || f_bs != 1)
+         return false;
+   }
+   else if (akind == VPORT_SLICE_1D) {
+      if (!f_vec)
+         return false;
+      vhdl_isig_elem_t p_ek;
+      bool p_signed;
+      uint32_t p_w;
+      range_kind_t p_dir;
+      int64_t p_l, p_r;
+      if (!classify_vector_type_blocks(cur_blk, ancs, n_ancs, ltype, &p_ek,
+                                       &p_signed, &p_dir, &p_l, &p_r, &p_w))
+         return false;
+      if (p_ek != f_ek)
+         return false;
+   }
+   else if (akind == VPORT_ROW_2D) {
+      if (!f_vec)
+         return false;
+      type_t inner_t = type_elem(ltype);
+      vhdl_isig_elem_t p_ek;
+      bool p_signed;
+      uint32_t p_w, p_ne;
+      range_kind_t p_odir, p_dir;
+      int64_t p_ol, p_or, p_l, p_r;
+      if (!eval_array_bounds_blocks(cur_blk, ancs, n_ancs, ltype, 0,
+                                    &p_odir, &p_ol, &p_or, &p_ne))
+         return false;
+      if (!classify_vector_type_blocks(cur_blk, ancs, n_ancs, inner_t, &p_ek,
+                                       &p_signed, &p_dir, &p_l, &p_r, &p_w))
+         return false;
+      if (p_ek != f_ek || p_w != f_w)
+         return false;
+      if ((uint64_t)p_w * p_ne > VHDL_ISLAND_MAX_ARRAY2D_BITS)
+         return false;
+   }
+
+   uint32_t parent_sid = 0;
+   if (ctx != NULL) {
+      int sid = vhdl_island_lookup_leaf(ctx, pdecl, ppath, pplen);
+      if (sid < 0)
+         return false;
+      const vhdl_isig_t *ps = &(ctx->sigs[sid]);
+      if (ps->ineligible || ps->is_sparse_ram)
+         return false;
+      parent_sid = (uint32_t)sid;
+   }
+
+   *is_bound_out = true;
+   if (alias_out != NULL) {
+      *alias_out = (vhdl_port_alias_t){
+         .child_block   = ent_blk,
+         .formal_decl   = fp,
+         .port_mode     = (port_mode_t)tree_subkind(fp),
+         .kind          = akind,
+         .parent_sig_id = parent_sid,
+         .elem_off      = elem_off,
+         .width         = f_w,
+         .formal_dir    = f_dir,
+         .formal_left   = f_l,
+         .formal_right  = f_r,
+      };
+   }
+   return true;
+}
+
+static bool vi_check_child_inline(tree_t child_blk, tree_t cur_blk,
+                                  const tree_t *ancs, int n_ancs,
+                                  const vhdl_island_ctx_t *ctx,
+                                  tree_t *ent_blk_out, bool *is_comp_out,
+                                  vhdl_port_alias_t *aliases_out,
+                                  uint32_t *n_aliases_out,
+                                  uint32_t max_aliases)
+{
+   if (!vi_inline_child_enabled())
+      return false;
+
+   tree_t ent_blk = NULL;
+   bool is_comp = false;
+   if (!vi_unwrap_child_inst(child_blk, &ent_blk, &is_comp))
+      return false;
+
+   if (!vi_check_block_port_map_shape(child_blk))
+      return false;
+   if (is_comp && !vi_check_block_port_map_shape(ent_blk))
+      return false;
+
+   uint32_t n_procs = 0;
+   tree_t clk_decls[2];
+   bool clk_falling[2];
+   int n_clks = 0;
+   if (!vi_check_child_body_struct(ent_blk, &n_procs, clk_decls, clk_falling,
+                                   &n_clks, 0))
+      return false;
+   if (n_procs == 0 || n_procs > VHDL_ISLAND_INLINE_MAX_PROCS || n_clks > 1)
+      return false;
+
+   const int nports = tree_ports(ent_blk);
+   if (nports > 64)
+      return false;
+   uint32_t n_bound = 0;
+   for (int i = 0; i < nports; i++) {
+      tree_t fp = tree_port(ent_blk, i);
+      tree_t act = vi_find_param_for_port(ent_blk, i);
+      if (is_comp) {
+         if (act == NULL)
+            return false;
+         if (tree_kind(act) == T_REF && tree_has_ref(act)
+             && tree_kind(tree_ref(act)) == T_PORT_DECL) {
+            tree_t cp = tree_ref(act);
+            int cidx = -1;
+            for (int k = 0; k < tree_ports(child_blk); k++) {
+               if (tree_port(child_blk, k) == cp) {
+                  cidx = k;
+                  break;
+               }
+            }
+            if (cidx < 0)
+               return false;
+            act = vi_find_param_for_port(child_blk, cidx);
+         }
+         else if (tree_kind(act) != T_OPEN && !vi_is_const_port_actual(act, 0))
+            return false;
+      }
+
+      bool is_clk = (n_clks == 1 && clk_decls[0] == fp);
+      bool is_bound = false;
+      vhdl_port_alias_t pa;
+      if (!vi_resolve_parent_actual(cur_blk, ancs, n_ancs, ent_blk, fp, act,
+                                    is_clk, ctx, &is_bound, &pa))
+         return false;
+      if (is_bound) {
+         if (aliases_out != NULL) {
+            if (n_bound >= max_aliases)
+               return false;
+            aliases_out[n_bound] = pa;
+         }
+         n_bound++;
+      }
+   }
+
+   if (n_bound == 0)
+      return false;
+
+   if (ent_blk_out != NULL)
+      *ent_blk_out = ent_blk;
+   if (is_comp_out != NULL)
+      *is_comp_out = is_comp;
+   if (n_aliases_out != NULL)
+      *n_aliases_out = n_bound;
+   return true;
+}
+
+bool vhdl_island_can_inline_child_inst(tree_t child_blk, tree_t cur_blk,
+                                       const tree_t *ancs, int n_ancs,
+                                       tree_t *ent_blk_out)
+{
+   return vi_check_child_inline(child_blk, cur_blk, ancs, n_ancs, NULL,
+                                ent_blk_out, NULL, NULL, NULL, 0);
+}
+
+static bool vi_stmt_has_report(tree_t t, int depth)
+{
+   if (t == NULL || depth > 32)
+      return false;
+   switch (tree_kind(t)) {
+   case T_REPORT:
+      return true;
+   case T_PROCESS:
+   case T_FOR:
+   case T_WHILE:
+   case T_LOOP:
+   case T_SEQUENCE:
+      for (int i = 0; i < tree_stmts(t); i++) {
+         if (vi_stmt_has_report(tree_stmt(t, i), depth + 1))
+            return true;
+      }
+      return false;
+   case T_IF:
+      for (int i = 0; i < tree_conds(t); i++) {
+         tree_t c = tree_cond(t, i);
+         for (int j = 0; j < tree_stmts(c); j++) {
+            if (vi_stmt_has_report(tree_stmt(c, j), depth + 1))
+               return true;
+         }
+      }
+      return false;
+   case T_CASE:
+   case T_MATCH_CASE:
+      for (int i = 0; i < tree_stmts(t); i++) {
+         tree_t alt = tree_stmt(t, i);
+         for (int j = 0; j < tree_stmts(alt); j++) {
+            if (vi_stmt_has_report(tree_stmt(alt, j), depth + 1))
+               return true;
+         }
+      }
+      return false;
+   default:
+      return false;
+   }
+}
+
+static void vi_scan_parent_worth(tree_t blk, uint32_t *n_procs,
+                                 uint32_t *n_children, bool *has_comb_report,
+                                 int depth)
+{
+   if (blk == NULL || depth > 16)
+      return;
+   const int ns = tree_stmts(blk);
+   for (int i = 0; i < ns; i++) {
+      tree_t s = tree_stmt(blk, i);
+      switch (tree_kind(s)) {
+      case T_PROCESS:
+         (*n_procs)++;
+         if (!*has_comb_report && vi_stmt_has_report(s, 0)) {
+            // Only comb processes with T_REPORT pin the parent island to Mode B
+            tree_t clk_d[2];
+            bool clk_f[2];
+            int n_c = 0;
+            if (vi_check_child_body_ast(s, clk_d, clk_f, &n_c, 0) && n_c == 0)
+               *has_comb_report = true;
+         }
+         break;
+      case T_BLOCK:
+         if (vhdl_island_can_inline_gen_block(s))
+            vi_scan_parent_worth(s, n_procs, n_children, has_comb_report,
+                                 depth + 1);
+         else
+            (*n_children)++;
+         break;
+      default:
+         break;
+      }
+   }
+}
+
+static bool vi_parent_worth_inlining(tree_t root)
+{
+   if (root == NULL || tree_ports(root) == 0)
+      return false;
+   uint32_t n_procs = 0, n_children = 0;
+   bool has_comb_report = false;
+   vi_scan_parent_worth(root, &n_procs, &n_children, &has_comb_report, 0);
+   if (has_comb_report)
+      return false;
+   return n_procs > 0 || n_children > 1;
+}
+
+bool vhdl_island_is_inlined_child(tree_t block, const tree_t *ancestors,
+                                  int n_ancestors)
+{
+   if (!vi_inline_child_enabled() || block == NULL || n_ancestors <= 0)
+      return false;
+   if (tree_kind(block) != T_BLOCK || tree_decls(block) == 0
+       || tree_kind(tree_decl(block, 0)) != T_HIER)
+      return false;
+   tree_t bh = tree_decl(block, 0);
+   if (tree_subkind(bh) == T_VERILOG)
+      return false;
+   tree_t bu = tree_ref(bh);
+   if (bu == NULL || !is_design_unit(bu))
+      return false;
+
+   tree_t child_blk = block;
+   int idx = 0;
+   if (ancestors[0] != NULL && tree_kind(ancestors[0]) == T_BLOCK
+       && tree_decls(ancestors[0]) > 0
+       && tree_kind(tree_decl(ancestors[0], 0)) == T_HIER) {
+      tree_t ah = tree_decl(ancestors[0], 0);
+      if (tree_subkind(ah) != T_VERILOG && tree_ref(ah) != NULL
+          && tree_kind(tree_ref(ah)) == T_COMPONENT) {
+         child_blk = ancestors[0];
+         idx = 1;
+      }
+   }
+
+   if (idx >= n_ancestors)
+      return false;
+
+   tree_t cur_blk = ancestors[idx];
+   const tree_t *cur_ancs = (idx + 1 < n_ancestors) ? ancestors + idx + 1 : NULL;
+   const int n_cur_ancs = n_ancestors - idx - 1;
+
+   tree_t root = cur_blk;
+   int r_idx = idx;
+   while (root != NULL && vhdl_island_can_inline_gen_block(root)) {
+      r_idx++;
+      if (r_idx >= n_ancestors)
+         return false;
+      root = ancestors[r_idx];
+   }
+   if (root == NULL || tree_kind(root) != T_BLOCK
+       || tree_decls(root) == 0 || tree_kind(tree_decl(root, 0)) != T_HIER)
+      return false;
+   tree_t rh = tree_decl(root, 0);
+   if (tree_subkind(rh) == T_VERILOG)
+      return false;
+   tree_t ru = tree_ref(rh);
+   if (ru == NULL || (!is_design_unit(ru) && !vhdl_island_gen_block_eligible(root)))
+      return false;
+   if (!vi_parent_worth_inlining(root))
+      return false;
+
+   if (is_design_unit(ru) && r_idx + 1 < n_ancestors) {
+      if (vhdl_island_is_inlined_child(root, ancestors + r_idx + 1,
+                                       n_ancestors - r_idx - 1))
+         return false;
+   }
+
+   return vi_check_child_inline(child_blk, cur_blk, cur_ancs, n_cur_ancs,
+                                NULL, NULL, NULL, NULL, NULL, 0);
 }
 
 static void scan_ancestor_outside(vhdl_island_ctx_t *ctx, tree_t cur_blk,
@@ -5382,7 +6486,80 @@ static void collect_block_contents(vhdl_island_ctx_t *ctx, tree_t cur_blk,
          }
          else {
             vhdl_island_set_eval_scope(ctx, cur_blk, ancs, n_ancs);
-            scan_child_block_uses(ctx, s, ext_reads, sigs, 0);
+            tree_t ent_blk = NULL;
+            bool is_comp = false;
+            vhdl_port_alias_t stack_aliases[64];
+            uint32_t n_aliases = 0;
+            const bool can_inline =
+               vi_parent_worth_inlining(ctx->block)
+               && (cur_blk == ctx->block || vhdl_island_can_inline_gen_block(cur_blk))
+               && vi_check_child_inline(s, cur_blk, ancs, n_ancs, ctx,
+                                        &ent_blk, &is_comp,
+                                        stack_aliases, &n_aliases,
+                                        ARRAY_LEN(stack_aliases));
+            if (can_inline) {
+               // Append port aliases for this inlined child instance
+               if (ctx->n_port_aliases + n_aliases > ctx->cap_port_aliases) {
+                  uint32_t ncap = MAX(ctx->cap_port_aliases * 2,
+                                      ctx->n_port_aliases + n_aliases);
+                  ctx->port_aliases = xrealloc_array(ctx->port_aliases, ncap,
+                                                     sizeof(vhdl_port_alias_t));
+                  ctx->cap_port_aliases = ncap;
+               }
+               memcpy(ctx->port_aliases + ctx->n_port_aliases, stack_aliases,
+                      n_aliases * sizeof(vhdl_port_alias_t));
+               ctx->n_port_aliases += n_aliases;
+
+               // Add any open/constant ports of ent_blk as local child signals
+               int lpath[VHDL_ISIG_MAX_DEPTH];
+               const int enports = tree_ports(ent_blk);
+               for (int pi = 0; pi < enports; pi++) {
+                  tree_t fp = tree_port(ent_blk, pi);
+                  bool aliased = false;
+                  for (uint32_t ai = 0; ai < n_aliases; ai++) {
+                     if (stack_aliases[ai].formal_decl == fp) {
+                        aliased = true;
+                        break;
+                     }
+                  }
+                  if (!aliased) {
+                     const uint32_t before_cnt = sigs->count;
+                     collect_decl_leaves(ent_blk, NULL, 0, fp, tree_type(fp),
+                                         lpath, 0, two_state, sigs);
+                     for (uint32_t k = before_cnt; k < sigs->count; k++) {
+                        sigs->items[k].owner_block = ent_blk;
+                        if (tree_subkind(fp) == PORT_IN)
+                           sigs->items[k].has_ext_driver = true;
+                     }
+                  }
+               }
+
+               // Add internal T_SIGNAL_DECLs of ent_blk with owner_block = ent_blk
+               const int end = tree_decls(ent_blk);
+               for (int d_i = 0; d_i < end; d_i++) {
+                  tree_t ld = tree_decl(ent_blk, d_i);
+                  if (tree_kind(ld) == T_SIGNAL_DECL) {
+                     const uint32_t before_cnt = sigs->count;
+                     collect_decl_leaves(ent_blk, NULL, 0, ld, tree_type(ld),
+                                         lpath, 0, two_state, sigs);
+                     for (uint32_t k = before_cnt; k < sigs->count; k++)
+                        sigs->items[k].owner_block = ent_blk;
+                  }
+               }
+               ctx->sigs = sigs->items;
+               ctx->n_sigs = sigs->count;
+
+               ident_t child_prefix = ident_prefix(cur_prefix, tree_ident(s), '.');
+               if (is_comp)
+                  child_prefix = ident_prefix(child_prefix, tree_ident(ent_blk), '.');
+
+               collect_block_contents(ctx, ent_blk, NULL, 0, child_prefix,
+                                      false, two_state, sigs, procs, psls,
+                                      ext_reads, total_procs, total_psls);
+               vhdl_island_set_eval_scope(ctx, cur_blk, ancs, n_ancs);
+            }
+            else
+               scan_child_block_uses(ctx, s, ext_reads, sigs, 0);
          }
          break;
 
@@ -6990,6 +8167,7 @@ void vhdl_island_ctx_free(vhdl_island_ctx_t *ctx)
 
    free_ctx_islands(ctx);
    free(ctx->sigs);
+   free(ctx->port_aliases);
    free(ctx->var_defs);
    free(ctx->ext_read_sigs);
    free(ctx->stmt_fused);

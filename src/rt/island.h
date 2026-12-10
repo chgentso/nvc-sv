@@ -469,6 +469,17 @@ typedef struct {
    uint32_t     verify_k_covers;
 } rt_island_psl_t;
 
+typedef struct _rt_island_port_mirror {
+   struct _rt_island *isl;
+   uint32_t      parent_sig_idx;
+   uint32_t      elem_off;
+   uint32_t      width;
+   rt_signal_t  *child_sig;
+   bool          is_out;
+   bool          active;
+   struct _rt_island_port_mirror *next_for_sig;
+} rt_island_port_mirror_t;
+
 typedef struct _rt_island {
    // Fields used by every evaluation first, in two cache lines
    struct _rt_island_mgr *mgr;
@@ -610,6 +621,10 @@ typedef struct _rt_island {
    bool                   ext_out_force_full;
    bool                   has_ext_write_watch;
    bool                   act_wbits_used;
+   rt_island_port_mirror_t *port_mirrors;
+   uint32_t               n_port_mirrors;
+   uint32_t               cap_port_mirrors;
+   bool                   has_active_port_mirrors;
 } rt_island_t;
 
 // Flags of rt_island_set_reset_comb
@@ -806,6 +821,9 @@ void rt_island_sparse_write(void *isl_ptr, uint32_t sig_idx,
 void rt_island_bind_sig(void *handle, uint32_t idx, sig_shared_t *ss,
                         int32_t sig_offset, uint32_t a_off, uint32_t b_off,
                         uint32_t width, uint32_t nelems, uint32_t flags);
+void rt_island_add_port_mirror(void *handle, uint32_t parent_sig_idx,
+                               rt_signal_t *child_sig, uint32_t elem_off,
+                               uint32_t width, bool is_out);
 void rt_island_set_gen_key(void *handle, uint32_t idx, uint64_t key_hash);
 void rt_island_set_copy(void *handle, uint32_t dst_idx, uint32_t src_idx,
                         bool exclusive);

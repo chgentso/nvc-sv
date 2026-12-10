@@ -5340,6 +5340,39 @@ static void sv_island_bind_gen_sig(jit_func_t *func, jit_anchor_t *caller,
    args[0].integer = 0;
 }
 
+static void sv_island_bind_gen_rec_sig(jit_func_t *func, jit_anchor_t *caller,
+                                       jit_scalar_t *args, tlab_t *tlab)
+{
+   x_sv_island_bind_gen_rec_sig(args[0].pointer, (uint32_t)args[1].integer,
+                                (void *)(uintptr_t)args[2].integer,
+                                (void *)(uintptr_t)args[3].integer,
+                                (uint64_t)args[4].integer,
+                                (uint32_t)args[5].integer,
+                                (uint32_t)args[6].integer,
+                                (uint32_t)args[7].integer,
+                                (uint32_t)args[8].integer,
+                                (uint32_t)args[9].integer);
+   args[0].integer = 0;
+}
+
+static void sv_island_add_port_mirror(jit_func_t *func, jit_anchor_t *caller,
+                                      jit_scalar_t *args, tlab_t *tlab)
+{
+   x_sv_island_add_port_mirror(args[0].pointer, (uint32_t)args[1].integer,
+                               (void *)(uintptr_t)args[2].integer,
+                               (void *)(uintptr_t)args[3].integer,
+                               (uint32_t)args[4].integer,
+                               (uint32_t)args[5].integer,
+                               args[6].integer != 0);
+   args[0].integer = 0;
+}
+
+static void sv_island_set_proc(jit_func_t *func, jit_anchor_t *caller,
+                               jit_scalar_t *args, tlab_t *tlab)
+{
+   jit_set_island_proc_suffix((const char *)args[1].pointer);
+}
+
 static void sv_island_set_gen_key(jit_func_t *func, jit_anchor_t *caller,
                                   jit_scalar_t *args, tlab_t *tlab)
 {
@@ -7527,7 +7560,9 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       path_stage_add_dst_i = NULL, path_stage_set_cond_i = NULL,
       path_stage_finish_i = NULL,
       tcheck_stage_new_i = NULL, tcheck_stage_add_sig_i = NULL,
-      tcheck_stage_set_locus_i = NULL, tcheck_stage_finish_i = NULL;
+      tcheck_stage_set_locus_i = NULL, tcheck_stage_finish_i = NULL,
+      island_bind_gen_rec_i = NULL, island_add_mirror_i = NULL,
+      island_set_proc_i = NULL;
 
    INIT_ONCE({
          dispatch_func_i    = ident_new("__nvc_protected_dispatch_func");
@@ -7536,6 +7571,9 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
          island_set_reset_i = ident_new("__sv_island_set_reset_comb");
          island_bind_i      = ident_new("__sv_island_bind_sig");
          island_bind_gen_i  = ident_new("__sv_island_bind_gen_sig");
+         island_bind_gen_rec_i = ident_new("__sv_island_bind_gen_rec_sig");
+         island_add_mirror_i = ident_new("__sv_island_add_port_mirror");
+         island_set_proc_i  = ident_new("__sv_island_set_proc");
          island_gen_key_i   = ident_new("__sv_island_set_gen_key");
          island_set_copy_i  = ident_new("__sv_island_set_copy");
          island_attach_i    = ident_new("__sv_island_attach_sig");
@@ -7694,6 +7732,12 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       return sv_island_bind_sig;
    else if (name == island_bind_gen_i)
       return sv_island_bind_gen_sig;
+   else if (name == island_bind_gen_rec_i)
+      return sv_island_bind_gen_rec_sig;
+   else if (name == island_add_mirror_i)
+      return sv_island_add_port_mirror;
+   else if (name == island_set_proc_i)
+      return sv_island_set_proc;
    else if (name == island_gen_key_i)
       return sv_island_set_gen_key;
    else if (name == island_set_copy_i)

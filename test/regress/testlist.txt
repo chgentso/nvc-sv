@@ -3951,6 +3951,7 @@ vhdl_island_ff_commit1 shell
 vhdl_island_shape_reason1 shell
 vhdl_island_const_proc1 shell
 vhdl_island_wait_until1 shell
+vhdl_island_inline1 shell
 vlog_sdf_a2     shell
 vlog_sdf_a3     shell
 vlog_modname_port verilog

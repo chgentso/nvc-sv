@@ -271,6 +271,26 @@ typedef struct vhdl_rej_note {
    const char *a_block;
 } vhdl_rej_note_t;
 
+typedef enum {
+   VPORT_WHOLE = 0,
+   VPORT_ELEM_1D,
+   VPORT_SLICE_1D,
+   VPORT_ROW_2D,
+} vhdl_port_alias_kind_t;
+
+typedef struct {
+   tree_t                 child_block;
+   tree_t                 formal_decl;
+   port_mode_t            port_mode;
+   vhdl_port_alias_kind_t kind;
+   uint32_t               parent_sig_id;
+   uint32_t               elem_off;
+   uint32_t               width;
+   range_kind_t           formal_dir;
+   int64_t                formal_left;
+   int64_t                formal_right;
+} vhdl_port_alias_t;
+
 typedef struct _vhdl_island_ctx {
    tree_t         block;
    tree_t         ancestors[VHDL_ISLAND_MAX_ANCESTORS];
@@ -284,6 +304,9 @@ typedef struct _vhdl_island_ctx {
    ident_t        scope_prefix;
    vhdl_isig_t   *sigs;
    uint32_t       n_sigs;
+   vhdl_port_alias_t *port_aliases;
+   uint32_t       n_port_aliases;
+   uint32_t       cap_port_aliases;
    vhdl_iproc_t  *procs;
    uint32_t       n_procs;
    vhdl_ipsl_t   *psls;
@@ -313,6 +336,13 @@ vhdl_island_ctx_t *vhdl_island_analyze_mode(tree_t block,
                                             bool two_state);
 bool vhdl_island_can_inline_gen_block(tree_t gb);
 bool vhdl_island_gen_block_eligible(tree_t block);
+bool vhdl_island_is_inlined_child(tree_t block, const tree_t *ancestors,
+                                  int n_ancestors);
+bool vhdl_island_can_inline_child_inst(tree_t child_blk, tree_t cur_blk,
+                                       const tree_t *ancs, int n_ancs,
+                                       tree_t *ent_blk_out);
+const vhdl_port_alias_t *vhdl_island_find_port_alias(const vhdl_island_ctx_t *ctx,
+                                                     tree_t decl);
 bool vhdl_island_psl_allowed(void);
 void vhdl_island_rebuild(vhdl_island_ctx_t *ctx);
 void vhdl_island_dump_summary(const vhdl_island_ctx_t *ctx);

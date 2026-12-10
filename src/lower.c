@@ -15156,6 +15156,9 @@ vcode_unit_t lower_vhdl_islands(unit_registry_t *ur, lower_unit_t *lu,
          ancestors[n_ancestors++] = p->container;
    }
 
+   if (vhdl_island_is_inlined_child(block, ancestors, n_ancestors))
+      return NULL;
+
    vhdl_island_ctx_t *ictx = vhdl_island_lower_prepare(
       unit_registry_mir(ur), block, ancestors, n_ancestors, lu->name,
       cover, lu->cscope);
@@ -15208,6 +15211,33 @@ vcode_unit_t lower_vhdl_islands(unit_registry_t *ur, lower_unit_t *lu,
             rc.items.items[n_usable_ext++] = rc.items.items[i];
       }
       rc.items.count = n_usable_ext;
+
+      if (ictx != NULL && ictx->n_port_aliases > 0) {
+         for (uint32_t k = 0; k < ictx->n_ext_read_sigs; k++) {
+            const vhdl_isig_t *es = &(ictx->sigs[ictx->ext_read_sigs[k]]);
+            if (es->owner_block != NULL) {
+               lower_ext_read_t item = {
+                  .decl        = es->decl,
+                  .owner_block = es->owner_block,
+                  .path_len    = 0,
+               };
+               APUSH(rc.items, item);
+               n_usable_ext++;
+            }
+            else if (lower_ext_read_accessible(lu, es->decl, false)) {
+               lower_ext_read_t item = {
+                  .decl        = es->decl,
+                  .owner_block = NULL,
+                  .path_len    = es->path_len,
+               };
+               if (es->path_len > 0)
+                  memcpy(item.field_path, es->field_path,
+                         es->path_len * sizeof(int));
+               APUSH(rc.items, item);
+               n_usable_ext++;
+            }
+         }
+      }
    }
 
    if (fused_procs != NULL)

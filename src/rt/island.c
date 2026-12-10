@@ -438,6 +438,7 @@ struct _rt_island_mgr {
    bool                    hier_built;
    bool                    reset_done;
    hash_t                 *memrel_map;    // Signal -> island_memrel_t
+   hash_t                 *port_mirror_map; // Child port sig -> rt_island_port_mirror_t*
    A(struct _island_big_state) big_states;   // Mapped island states
    A(struct _island_memrel *) memrel;
    uint32_t                memrel_live;   // Entries with released pages
@@ -2472,6 +2473,7 @@ void rt_island_mgr_free(rt_island_mgr_t *mgr)
       free(isl->ext_out_mask);
       free(isl->ext_out_always_mask);
       free(isl->ext_out_map);
+      free(isl->port_mirrors);
       island_afree(mgr, isl->ext_out_descs);
       free(isl->direct_comb_outs);
       island_afree(mgr, isl->direct_comb_descs);
@@ -3594,6 +3596,57 @@ static void island_dom_add_watches(rt_model_t *m, rt_island_domain_t *dom)
    }
 }
 
+void rt_island_add_port_mirror(void *handle, uint32_t parent_sig_idx,
+                               rt_signal_t *child_sig, uint32_t elem_off,
+                               uint32_t width, bool is_out)
+{
+   rt_island_t *isl = handle;
+   if (isl == NULL || child_sig == NULL || parent_sig_idx >= isl->nsigs)
+      return;
+
+   if (isl->n_port_mirrors == isl->cap_port_mirrors) {
+      uint32_t ncap = isl->cap_port_mirrors ? isl->cap_port_mirrors * 2u : 8u;
+      isl->port_mirrors = xrealloc_array(isl->port_mirrors, ncap,
+                                         sizeof(rt_island_port_mirror_t));
+      isl->cap_port_mirrors = ncap;
+   }
+
+   isl->port_mirrors[isl->n_port_mirrors++] = (rt_island_port_mirror_t){
+      .isl            = isl,
+      .parent_sig_idx = parent_sig_idx,
+      .elem_off       = elem_off,
+      .width          = width,
+      .child_sig      = child_sig,
+      .is_out         = is_out,
+      .active         = false,
+      .next_for_sig   = NULL,
+   };
+}
+
+static void island_register_port_mirrors(rt_island_t *isl)
+{
+   if (isl->n_port_mirrors == 0)
+      return;
+   rt_island_mgr_t *mgr = isl->mgr;
+   if (mgr->port_mirror_map == NULL)
+      mgr->port_mirror_map = hash_new(64);
+   for (uint32_t i = 0; i < isl->n_port_mirrors; i++) {
+      rt_island_port_mirror_t *pm = &(isl->port_mirrors[i]);
+      pm->child_sig->shared.flags |= SIG_F_ISLAND;
+      pm->next_for_sig = hash_get(mgr->port_mirror_map, pm->child_sig);
+      hash_put(mgr->port_mirror_map, pm->child_sig, pm);
+      if (pm->child_sig->shared.flags & SIG_F_OBSERVED) {
+         if (pm->is_out) {
+            pm->active = true;
+            isl->has_active_port_mirrors = true;
+         }
+         rt_island_sig_t *ps = &(isl->sigs[pm->parent_sig_idx]);
+         if (ps->sig != NULL)
+            rt_island_on_observer_attached(isl->model, ps->sig);
+      }
+   }
+}
+
 void rt_island_finish(void *handle)
 {
    rt_island_t *isl = handle;
@@ -3601,6 +3654,7 @@ void rt_island_finish(void *handle)
 
    island_spec_setup(isl);
    island_spec_rt_setup(isl);
+   island_register_port_mirrors(isl);
 
    uint32_t n_in = 0, n_out = 0, max_words = 1;
    for (uint32_t i = 0; i < isl->nsigs; i++) {
@@ -10941,6 +10995,9 @@ static void island_mem_free(rt_island_mgr_t *mgr)
    if (mgr->memrel_map != NULL)
       hash_free(mgr->memrel_map);
    mgr->memrel_map = NULL;
+   if (mgr->port_mirror_map != NULL)
+      hash_free(mgr->port_mirror_map);
+   mgr->port_mirror_map = NULL;
 }
 
 void rt_island_mem_unrelease(rt_model_t *m, rt_signal_t *sig)
@@ -12747,12 +12804,79 @@ static inline void island_flush_ext_outs(rt_model_t *m, rt_island_t *isl)
    }
 }
 
+static void island_flush_port_mirrors_vhdl(rt_model_t *m, rt_island_t *isl)
+{
+   for (uint32_t i = 0; i < isl->n_port_mirrors; i++) {
+      const rt_island_port_mirror_t *pm = &(isl->port_mirrors[i]);
+      if (!pm->active || !pm->is_out)
+         continue;
+      const rt_island_sig_t *s = &(isl->sigs[pm->parent_sig_idx]);
+      rt_signal_t *csig = pm->child_sig;
+      const uint32_t local_off = pm->elem_off;
+      const uint32_t local_cnt = pm->width;
+
+      if (s->flags & RT_ISIG_STD_LOGIC9) {
+         const size_t elem_sz = s->elem_size;
+         const size_t nbytes = (size_t)local_cnt * elem_sz;
+         const uint8_t *src = isl->state + s->a_off + (size_t)local_off * elem_sz;
+         if (memcmp(csig->shared.data, src, nbytes) != 0)
+            deposit_signal(m, csig, src, 0, (int)local_cnt);
+      }
+      else {
+         uint8_t stack_buf[256];
+         uint8_t *heap_buf = NULL;
+         uint8_t *out_bytes = stack_buf;
+         if (local_cnt > sizeof(stack_buf)) {
+            heap_buf = xmalloc(local_cnt);
+            out_bytes = heap_buf;
+         }
+         const uint32_t width = s->width;
+         const uint32_t nwords = s->nwords;
+         const bool is_std = island_sig_is_std(csig, s->flags);
+         const bool two_state = !!(s->flags & RT_ISIG_TWO_STATE);
+         const uint64_t *src_a = (const uint64_t *)(isl->state + s->a_off);
+         const uint64_t *src_b = two_state
+            ? NULL : (const uint64_t *)(isl->state + s->b_off);
+         const bool rowf = !!(s->flags & RT_ISIG_SPEC_ROWF);
+         const uint8_t *rf = rowf ? island_spec_rowf(isl, s) : NULL;
+         const uint8_t *rx = rowf ? island_spec_row_x(isl, s) : NULL;
+
+         for (uint32_t k = 0; k < local_cnt; k++) {
+            const uint32_t pos = local_off + k;
+            const uint32_t e = pos / width;
+            if (unlikely(rowf && rf[e])) {
+               out_bytes[k] = rx[pos];
+               continue;
+            }
+            const uint32_t bit = width - 1u - (pos % width);
+            const uint64_t *ea = src_a + e * nwords;
+            const uint64_t *eb = src_b != NULL ? src_b + e * nwords : NULL;
+            const uint8_t a = (ea[bit / 64u] >> (bit & 63u)) & 1u;
+            const uint8_t b = eb != NULL
+               ? ((eb[bit / 64u] >> (bit & 63u)) & 1u) : 0;
+            const uint8_t sv = (uint8_t)(a | (b << 1));
+            out_bytes[k] = is_std ? sv_to_std_logic(sv) : sv;
+         }
+
+         if (memcmp(csig->shared.data, out_bytes, local_cnt) != 0)
+            deposit_signal(m, csig, out_bytes, 0, (int)local_cnt);
+
+         free(heap_buf);
+      }
+   }
+}
+
 static inline void island_flush_ext_outs_vhdl(rt_model_t *m, rt_island_t *isl)
 {
    if (unlikely(isl->ext_out_mask != NULL)
-       && likely(island_flush_ext_outs_act(m, isl, model_can_create_delta(m))))
+       && likely(island_flush_ext_outs_act(m, isl, model_can_create_delta(m)))) {
+      if (unlikely(isl->has_active_port_mirrors))
+         island_flush_port_mirrors_vhdl(m, isl);
       return;
+   }
    island_flush_ext_outs(m, isl);
+   if (unlikely(isl->has_active_port_mirrors))
+      island_flush_port_mirrors_vhdl(m, isl);
 }
 
 static __attribute__((noinline)) bool
@@ -12803,6 +12927,8 @@ static inline bool island_eval_cluster_member(jit_t *jit, rt_model_t *m,
       island_comb_direct_outs(isl);
 
    island_flush_ext_outs(m, isl);
+   if (unlikely(isl->has_active_port_mirrors))
+      island_flush_port_mirrors_vhdl(m, isl);
    if (unlikely(isl->n_obs_sigs > 0)) {
       for (uint32_t j = 0; j < isl->n_obs_sigs; j++)
          island_flush_comb_out_sig(m, isl, &(isl->sigs[isl->obs_sigs[j]]));
@@ -14874,6 +15000,9 @@ static void island_commit_vhdl_domain_mask(rt_model_t *m,
       }
    }
 
+   if (unlikely(isl->has_active_port_mirrors))
+      island_flush_port_mirrors_vhdl(m, isl);
+
    if (comb_need_eval && isl->eval_handle != JIT_HANDLE_INVALID)
       island_mark_dirty(isl);
 }
@@ -16500,6 +16629,68 @@ bool rt_island_read_sig(rt_island_mgr_t *mgr, rt_signal_t *sig,
    return true;
 }
 
+static bool island_port_mirror_needs_sync(const rt_island_port_mirror_t *pm)
+{
+   if (pm->active)
+      return false;
+   if (pm->is_out)
+      return true;
+   const rt_island_sig_t *ps = &(pm->isl->sigs[pm->parent_sig_idx]);
+   return (ps->flags & (RT_ISIG_COMB_WRITTEN | RT_ISIG_FF_WRITTEN))
+      && !(ps->flags & (RT_ISIG_OUT | RT_ISIG_OBSERVED));
+}
+
+static void island_sync_port_mirror_raw(const rt_island_port_mirror_t *pm,
+                                        bool update_last)
+{
+   rt_island_t *isl = pm->isl;
+   const rt_island_sig_t *s = &(isl->sigs[pm->parent_sig_idx]);
+   rt_signal_t *csig = pm->child_sig;
+   const uint32_t local_off = pm->elem_off;
+   const uint32_t local_cnt = pm->width;
+
+   if (s->flags & RT_ISIG_STD_LOGIC9) {
+      const size_t elem_sz = s->elem_size;
+      const size_t nbytes = (size_t)local_cnt * elem_sz;
+      const uint8_t *src = isl->state + s->a_off + (size_t)local_off * elem_sz;
+      memcpy(csig->shared.data, src, nbytes);
+      if (update_last)
+         memcpy(csig->shared.data + csig->shared.size, src, nbytes);
+      return;
+   }
+
+   const uint32_t width = s->width;
+   const uint32_t nwords = s->nwords;
+   const bool is_std = island_sig_is_std(csig, s->flags);
+   const bool two_state = !!(s->flags & RT_ISIG_TWO_STATE);
+   const uint64_t *src_a = (const uint64_t *)(isl->state + s->a_off);
+   const uint64_t *src_b = two_state
+      ? NULL : (const uint64_t *)(isl->state + s->b_off);
+   const bool rowf = !!(s->flags & RT_ISIG_SPEC_ROWF);
+   const uint8_t *rf = rowf ? island_spec_rowf(isl, s) : NULL;
+   const uint8_t *rx = rowf ? island_spec_row_x(isl, s) : NULL;
+
+   uint8_t *dst = csig->shared.data;
+   for (uint32_t k = 0; k < local_cnt; k++) {
+      const uint32_t pos = local_off + k;
+      const uint32_t e = pos / width;
+      if (unlikely(rowf && rf[e])) {
+         dst[k] = rx[pos];
+         continue;
+      }
+      const uint32_t bit = width - 1u - (pos % width);
+      const uint64_t *ea = src_a + e * nwords;
+      const uint64_t *eb = src_b != NULL ? src_b + e * nwords : NULL;
+      const uint8_t a = (ea[bit / 64u] >> (bit & 63u)) & 1u;
+      const uint8_t b = eb != NULL
+         ? ((eb[bit / 64u] >> (bit & 63u)) & 1u) : 0;
+      const uint8_t sv = (uint8_t)(a | (b << 1));
+      dst[k] = is_std ? sv_to_std_logic(sv) : sv;
+   }
+   if (update_last)
+      memcpy(dst + csig->shared.size, dst, local_cnt);
+}
+
 void rt_island_sync_to_signal(rt_model_t *m, rt_signal_t *sig)
 {
    if (unlikely(rt_svsim_owns(sig))) {
@@ -16526,6 +16717,14 @@ void rt_island_sync_to_signal(rt_model_t *m, rt_signal_t *sig)
          island_sync_sig_raw_to(a->src_s->isl, a->src_s,
                                 a->sig, a->sig_offset, false);
    }
+
+   if (unlikely(mgr->port_mirror_map != NULL)) {
+      rt_island_port_mirror_t *pm = hash_get(mgr->port_mirror_map, sig);
+      for (; pm != NULL; pm = pm->next_for_sig) {
+         if (island_port_mirror_needs_sync(pm))
+            island_sync_port_mirror_raw(pm, false);
+      }
+   }
 }
 
 void rt_island_sync_if_unobserved(rt_model_t *m, rt_signal_t *sig)
@@ -16551,6 +16750,14 @@ void rt_island_sync_if_unobserved(rt_model_t *m, rt_signal_t *sig)
       if (a->src_s->flags & RT_ISIG_DIRECT_LINK)
          island_sync_sig_raw_to(a->src_s->isl, a->src_s,
                                 a->sig, a->sig_offset, false);
+   }
+
+   if (unlikely(mgr->port_mirror_map != NULL)) {
+      rt_island_port_mirror_t *pm = hash_get(mgr->port_mirror_map, sig);
+      for (; pm != NULL; pm = pm->next_for_sig) {
+         if (island_port_mirror_needs_sync(pm))
+            island_sync_port_mirror_raw(pm, false);
+      }
    }
 }
 
@@ -16597,6 +16804,14 @@ void rt_island_sync_slice_to_signal(rt_model_t *m, rt_signal_t *sig,
                                       a->sig, a->sig_offset,
                                       r_start - a_start, r_end - r_start,
                                       false);
+   }
+
+   if (unlikely(mgr->port_mirror_map != NULL)) {
+      rt_island_port_mirror_t *pm = hash_get(mgr->port_mirror_map, sig);
+      for (; pm != NULL; pm = pm->next_for_sig) {
+         if (island_port_mirror_needs_sync(pm))
+            island_sync_port_mirror_raw(pm, false);
+      }
    }
 }
 
@@ -16820,6 +17035,21 @@ void rt_island_on_observer_attached(rt_model_t *m, rt_signal_t *sig)
    sig->shared.flags &= ~(SIG_F_FAST_NOOP | SIG_F_FAST_DIRECT);
    island_wb_cur = WB_OBSERVER;
    island_break_aliases(m, mgr, sig);
+
+   if (unlikely(mgr->port_mirror_map != NULL)) {
+      rt_island_port_mirror_t *pm = hash_get(mgr->port_mirror_map, sig);
+      for (; pm != NULL; pm = pm->next_for_sig) {
+         if (mgr->reset_done && island_port_mirror_needs_sync(pm))
+            island_sync_port_mirror_raw(pm, true);
+         if (pm->is_out) {
+            pm->active = true;
+            pm->isl->has_active_port_mirrors = true;
+         }
+         rt_island_sig_t *ps = &(pm->isl->sigs[pm->parent_sig_idx]);
+         if (ps->sig != NULL && ps->sig != sig)
+            rt_island_on_observer_attached(m, ps->sig);
+      }
+   }
 
    rt_island_sig_t *s = hash_get(mgr->sig_map, sig);
    for (; s != NULL; s = s->next_owner) {

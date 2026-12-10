@@ -1039,10 +1039,16 @@ static bool find_island_proc_loc(tree_t blk, const loc_t *loc, text_buf_t *tb)
 
 // The process named by the last stack trace of an RTL island function
 static __thread ident_t last_island_proc = NULL;
+static __thread const char *active_island_proc_suffix = NULL;
 
 ident_t jit_last_island_proc(void)
 {
    return last_island_proc;
+}
+
+void jit_set_island_proc_suffix(const char *suffix)
+{
+   active_island_proc_suffix = suffix;
 }
 
 static void jit_emit_trace(diag_t *d, const loc_t *loc, object_t *enclosing,
@@ -1084,7 +1090,10 @@ static void jit_emit_trace(diag_t *d, const loc_t *loc, object_t *enclosing,
                LOCAL_TEXT_BUF tb = tb_new();
                for (const char *p = dot; p < tag; p++)
                   tb_append(tb, *p == '.' ? ':' : tolower_iso88591(*p));
-               find_island_proc_loc(tree, loc, tb);
+               if (active_island_proc_suffix != NULL)
+                  tb_cat(tb, active_island_proc_suffix);
+               else
+                  find_island_proc_loc(tree, loc, tb);
                diag_trace(d, loc, "Process$$ %s", tb_get(tb));
                last_island_proc = ident_new(tb_get(tb));
                break;

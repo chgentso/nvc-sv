@@ -13362,6 +13362,89 @@ void x_sv_island_bind_gen_sig(void *handle, uint32_t idx, void *owner_block,
                       a_off, b_off, width, nelems, flags);
 }
 
+void x_sv_island_bind_gen_rec_sig(void *handle, uint32_t idx, void *owner_block,
+                                  void *decl, uint64_t packed_path,
+                                  uint32_t a_off, uint32_t b_off,
+                                  uint32_t width, uint32_t nelems,
+                                  uint32_t flags)
+{
+   rt_model_t *m = get_model();
+   rt_scope_t *scope = find_scope(m, (tree_t)owner_block);
+   assert(scope != NULL);
+
+   const unsigned path_len = (unsigned)(packed_path & 0xfu);
+   assert(path_len > 0 && path_len <= 5);
+
+   rt_scope_t *cur = NULL;
+   for (int i = 0; i < scope->children.count; i++) {
+      if (scope->children.items[i]->where == (tree_t)decl) {
+         cur = scope->children.items[i];
+         break;
+      }
+   }
+   assert(cur != NULL);
+
+   type_t cur_type = tree_type((tree_t)decl);
+   rt_signal_t *sig = NULL;
+   uint32_t sig_off = 0;
+
+   for (unsigned k = 0; k < path_len; k++) {
+      int32_t step = (int32_t)((packed_path >> (4 + k * 12)) & 0xfffu);
+      if (step & 0x800)
+         step |= ~0xfff;
+      if (step < 0) {
+         const int aidx = -(step + 1);
+         cur_type = type_elem(cur_type);
+         if (k + 1 < path_len) {
+            assert(aidx >= 0 && aidx < cur->children.count);
+            cur = cur->children.items[aidx];
+         }
+         else {
+            assert(aidx >= 0 && aidx < cur->signals.count);
+            sig = cur->signals.items[aidx];
+         }
+      }
+      else {
+         tree_t fdecl = type_field(type_base_recur(cur_type), step);
+         cur_type = tree_type(fdecl);
+         if (k + 1 < path_len) {
+            rt_scope_t *next = NULL;
+            for (int i = 0; i < cur->children.count; i++) {
+               if (cur->children.items[i]->where == fdecl) {
+                  next = cur->children.items[i];
+                  break;
+               }
+            }
+            assert(next != NULL);
+            cur = next;
+         }
+         else
+            sig = find_signal(cur, fdecl, &sig_off);
+      }
+   }
+
+   assert(sig != NULL);
+   rt_island_bind_sig(handle, idx, &(sig->shared), (int32_t)sig_off,
+                      a_off, b_off, width, nelems, flags);
+}
+
+void x_sv_island_add_port_mirror(void *handle, uint32_t parent_sig_idx,
+                                 void *child_block, void *port_decl,
+                                 uint32_t elem_off, uint32_t width,
+                                 bool is_out)
+{
+   rt_model_t *m = get_model();
+   rt_scope_t *scope = find_scope(m, (tree_t)child_block);
+   if (scope == NULL)
+      return;
+   uint32_t sig_off = 0;
+   rt_signal_t *sig = find_signal(scope, (tree_t)port_decl, &sig_off);
+   if (sig == NULL)
+      return;
+   rt_island_add_port_mirror(handle, parent_sig_idx, sig, elem_off, width,
+                             is_out);
+}
+
 void x_sv_island_set_gen_key(void *handle, uint32_t idx, uint64_t key_hash)
 {
    rt_island_set_gen_key(handle, idx, key_hash);

@@ -171,6 +171,15 @@ void x_sv_island_bind_sig(void *handle, uint32_t idx, sig_shared_t *ss,
 void x_sv_island_bind_gen_sig(void *handle, uint32_t idx, void *owner_block,
                               void *decl, uint32_t a_off, uint32_t b_off,
                               uint32_t width, uint32_t nelems, uint32_t flags);
+void x_sv_island_bind_gen_rec_sig(void *handle, uint32_t idx, void *owner_block,
+                                  void *decl, uint64_t packed_path,
+                                  uint32_t a_off, uint32_t b_off,
+                                  uint32_t width, uint32_t nelems,
+                                  uint32_t flags);
+void x_sv_island_add_port_mirror(void *handle, uint32_t parent_sig_idx,
+                                 void *child_block, void *port_decl,
+                                 uint32_t elem_off, uint32_t width,
+                                 bool is_out);
 void x_sv_island_set_gen_key(void *handle, uint32_t idx, uint64_t key_hash);
 void x_sv_island_set_copy(void *handle, uint32_t dst_idx, uint32_t src_idx,
                           bool exclusive);

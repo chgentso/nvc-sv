@@ -4930,6 +4930,95 @@ static bool vi_lower_expr_inner(vi_lower_t *l, tree_t expr, vi_val_t *out)
          case T_PORT_DECL:
          case T_SIGNAL_DECL:
             {
+               if (tree_kind(d) == T_PORT_DECL) {
+                  const vhdl_port_alias_t *pa =
+                     vhdl_island_find_port_alias(l->ctx, d);
+                  if (pa != NULL) {
+                     const vhdl_isig_t *s = &(l->ctx->sigs[pa->parent_sig_id]);
+                     const vhdl_isl_sig_t *isig =
+                        vhdl_island_find_sig(l->isl, pa->parent_sig_id);
+                     if (isig == NULL)
+                        return false;
+                     if (pa->kind == VPORT_WHOLE) {
+                        if (s->is_array2d)
+                           return false;
+                        if (!vi_lower_sig_load(l, s, isig, vi_off(mu, 0), out))
+                           return false;
+                        if (out->kind == VIVAL_VEC) {
+                           out->dir = pa->formal_dir;
+                           out->left = pa->formal_left;
+                           out->right = pa->formal_right;
+                        }
+                        return true;
+                     }
+                     if (pa->kind == VPORT_ROW_2D) {
+                        if (!s->is_array2d)
+                           return false;
+                        if (!vi_lower_sig_load(l, s, isig,
+                                               vi_off(mu, pa->elem_off), out))
+                           return false;
+                        if (out->kind == VIVAL_VEC) {
+                           out->dir = pa->formal_dir;
+                           out->left = pa->formal_left;
+                           out->right = pa->formal_right;
+                        }
+                        return true;
+                     }
+                     if (pa->kind == VPORT_ELEM_1D) {
+                        if (s->is_array2d || !s->is_vector)
+                           return false;
+                        vi_val_t bv;
+                        if (!vi_lower_sig_load(l, s, isig, vi_off(mu, 0), &bv)
+                            || bv.kind != VIVAL_VEC)
+                           return false;
+                        mir_value_t pos = vi_off(mu, pa->elem_off);
+                        if (l->two_state) {
+                           mir_value_t bit =
+                              mir_build_extract(mu, mir_vec2_type(mu, 1, false),
+                                                bv.val, pos);
+                           *out = (vi_val_t){
+                              .kind = VIVAL_BIT, .val = bit, .width = 1,
+                              .is_std = bv.is_std,
+                           };
+                           return true;
+                        }
+                        mir_value_t b =
+                           mir_build_load(mu, mir_build_array_ref(mu, bv.val, pos));
+                        *out = (vi_val_t){
+                           .kind = VIVAL_BIT, .val = b, .width = 1,
+                           .is_std = bv.is_std,
+                        };
+                        return true;
+                     }
+                     if (pa->kind == VPORT_SLICE_1D) {
+                        if (s->is_array2d || !s->is_vector)
+                           return false;
+                        vi_val_t bv;
+                        if (!vi_lower_sig_load(l, s, isig, vi_off(mu, 0), &bv)
+                            || bv.kind != VIVAL_VEC)
+                           return false;
+                        mir_value_t pos = vi_off(mu, pa->elem_off);
+                        mir_value_t sv;
+                        if (l->two_state)
+                           sv = mir_build_extract(mu,
+                                                  mir_vec2_type(mu, pa->width, false),
+                                                  bv.val, pos);
+                        else
+                           sv = mir_build_array_ref(mu, bv.val, pos);
+                        *out = (vi_val_t){
+                           .kind      = VIVAL_VEC,
+                           .val       = sv,
+                           .width     = pa->width,
+                           .is_signed = bv.is_signed,
+                           .is_std    = bv.is_std,
+                           .dir       = pa->formal_dir,
+                           .left      = pa->formal_left,
+                           .right     = pa->formal_right,
+                        };
+                        return true;
+                     }
+                  }
+               }
                const vhdl_isl_sig_t *isig = NULL;
                const vhdl_isig_t *s = vi_resolve_expr_sig(l, expr, &isig);
                if (s == NULL || s->is_array2d)
@@ -5134,7 +5223,10 @@ static bool vi_lower_expr_inner(vi_lower_t *l, tree_t expr, vi_val_t *out)
          tree_t base_e = tree_value(expr);
          const vhdl_isl_sig_t *isig = NULL;
          const vhdl_isig_t *s = vi_resolve_expr_sig(l, base_e, &isig);
-         if (s != NULL && s->is_array2d) {
+         const bool base_is_port_alias =
+            (tree_kind(base_e) == T_REF && tree_has_ref(base_e)
+             && vhdl_island_find_port_alias(l->ctx, tree_ref(base_e)) != NULL);
+         if (s != NULL && s->is_array2d && !base_is_port_alias) {
             vi_val_t fake_outer = {
                .dir = s->outer_dir, .left = s->outer_left, .right = s->outer_right,
             };
@@ -7231,7 +7323,10 @@ static bool vi_lower_sig_assign(vi_lower_t *l, tree_t stmt)
    {
       const vhdl_isl_sig_t *t_isig = NULL;
       const vhdl_isig_t *t_sig = vi_resolve_expr_sig(l, target, &t_isig);
-      if (t_sig != NULL && t_sig->is_array2d)
+      const bool target_is_port_alias =
+         (tree_kind(target) == T_REF && tree_has_ref(target)
+          && vhdl_island_find_port_alias(l->ctx, tree_ref(target)) != NULL);
+      if (t_sig != NULL && t_sig->is_array2d && !target_is_port_alias)
          return vi_assign_array2d_sig(l, t_sig, t_isig, val_e);
    }
 
@@ -7259,10 +7354,30 @@ static bool vi_lower_sig_assign(vi_lower_t *l, tree_t stmt)
          return false;
 
       tree_t base = tree_value(target);
+      const vhdl_port_alias_t *pa =
+         (tree_kind(base) == T_REF && tree_has_ref(base))
+         ? vhdl_island_find_port_alias(l->ctx, tree_ref(base)) : NULL;
       const vhdl_isl_sig_t *isig = NULL;
       const vhdl_isig_t *s = vi_resolve_expr_sig(l, base, &isig);
       mir_value_t elem_idx = vi_off(mu, 0);
-      if (s == NULL && tree_kind(base) == T_ARRAY_REF && tree_params(base) == 1) {
+      uint32_t bit_base = 0;
+      range_kind_t tgt_dir = s != NULL ? s->dir : RANGE_TO;
+      int64_t tgt_left = s != NULL ? s->left : 0;
+      int64_t tgt_right = s != NULL ? s->right : 0;
+      uint32_t tgt_width = s != NULL ? s->width : 0;
+      if (pa != NULL && s != NULL) {
+         if (pa->kind == VPORT_ELEM_1D)
+            return false;
+         tgt_dir = pa->formal_dir;
+         tgt_left = pa->formal_left;
+         tgt_right = pa->formal_right;
+         tgt_width = pa->width;
+         if (pa->kind == VPORT_ROW_2D)
+            elem_idx = vi_off(mu, pa->elem_off);
+         else
+            bit_base = pa->elem_off;
+      }
+      else if (s == NULL && tree_kind(base) == T_ARRAY_REF && tree_params(base) == 1) {
          vi_val_t eiv;
          if (!vi_lower_expr(l, tree_value(tree_param(base, 0)), &eiv)
              || eiv.kind != VIVAL_INT)
@@ -7274,22 +7389,28 @@ static bool vi_lower_sig_assign(vi_lower_t *l, tree_t stmt)
             .dir = s->outer_dir, .left = s->outer_left, .right = s->outer_right,
          };
          elem_idx = vi_compute_elem_pos(l, fake_outer, eiv.val, s->nelems);
+         tgt_dir = s->dir;
+         tgt_left = s->left;
+         tgt_right = s->right;
+         tgt_width = s->width;
       }
       else if (s == NULL || s->is_array2d)
          return false;
-      if (sdir != s->dir || rv.kind != VIVAL_VEC || sw != rv.width || sw > s->width)
+      if (sdir != tgt_dir || rv.kind != VIVAL_VEC || sw != rv.width || sw > tgt_width)
          return false;
       if (const_bounds) {
-         int64_t pos = (s->dir == RANGE_TO) ? (sl - s->left) : (s->left - sl);
-         if (pos < 0 || pos + (int64_t)sw > s->width)
+         int64_t pos = (tgt_dir == RANGE_TO) ? (sl - tgt_left) : (tgt_left - sl);
+         if (pos < 0 || pos + (int64_t)sw > tgt_width)
             return false;
-         return vi_assign_leaf_sig(l, s, isig, elem_idx, pos, sw, false, rv);
+         return vi_assign_leaf_sig(l, s, isig, elem_idx, pos + bit_base, sw, false, rv);
       }
       vi_val_t lv;
       if (!vi_lower_expr(l, tree_left(rg), &lv) || lv.kind != VIVAL_INT)
          return false;
-      vi_val_t fake = { .dir = s->dir, .left = s->left, .right = s->right };
-      mir_value_t pos = vi_compute_elem_pos(l, fake, lv.val, s->width - sw + 1u);
+      vi_val_t fake = { .dir = tgt_dir, .left = tgt_left, .right = tgt_right };
+      mir_value_t pos = vi_compute_elem_pos(l, fake, lv.val, tgt_width - sw + 1u);
+      if (bit_base > 0)
+         pos = mir_build_add(mu, mir_offset_type(mu), pos, vi_off(mu, bit_base));
       return vi_assign_leaf_sig_dyn_slice(l, s, isig, elem_idx, pos, sw, rv);
    }
 
@@ -7301,8 +7422,26 @@ static bool vi_lower_sig_assign(vi_lower_t *l, tree_t stmt)
           || iv.kind != VIVAL_INT)
          return false;
       tree_t base = tree_value(target);
+      const vhdl_port_alias_t *pa =
+         (tree_kind(base) == T_REF && tree_has_ref(base))
+         ? vhdl_island_find_port_alias(l->ctx, tree_ref(base)) : NULL;
       const vhdl_isl_sig_t *isig = NULL;
       const vhdl_isig_t *s = vi_resolve_expr_sig(l, base, &isig);
+      if (pa != NULL && s != NULL) {
+         if (pa->kind == VPORT_ELEM_1D || rv.kind != VIVAL_BIT)
+            return false;
+         vi_val_t fake = {
+            .dir = pa->formal_dir, .left = pa->formal_left, .right = pa->formal_right,
+         };
+         mir_value_t pos = vi_compute_elem_pos(l, fake, iv.val, pa->width);
+         if (pa->kind == VPORT_ROW_2D)
+            return vi_assign_leaf_sig_dyn_pos(l, s, isig,
+                                              vi_off(mu, pa->elem_off), pos, rv);
+         if (pa->elem_off > 0)
+            pos = mir_build_add(mu, mir_offset_type(mu), pos,
+                                vi_off(mu, pa->elem_off));
+         return vi_assign_leaf_sig_dyn_pos(l, s, isig, vi_off(mu, 0), pos, rv);
+      }
       if (s == NULL && tree_kind(base) == T_ARRAY_REF && tree_params(base) == 1) {
          vi_val_t eiv;
          if (!vi_lower_expr(l, tree_value(tree_param(base, 0)), &eiv)
@@ -7339,7 +7478,34 @@ static bool vi_lower_sig_assign(vi_lower_t *l, tree_t stmt)
 
    const vhdl_isl_sig_t *isig = NULL;
    const vhdl_isig_t *s = vi_resolve_expr_sig(l, target, &isig);
-   if (s == NULL || s->is_array2d)
+   if (s == NULL)
+      return false;
+   if (tree_kind(target) == T_REF && tree_has_ref(target)) {
+      const vhdl_port_alias_t *pa =
+         vhdl_island_find_port_alias(l->ctx, tree_ref(target));
+      if (pa != NULL && pa->kind != VPORT_WHOLE) {
+         if (pa->kind == VPORT_ROW_2D) {
+            if (!s->is_array2d || rv.kind != VIVAL_VEC || rv.width != pa->width)
+               return false;
+            return vi_assign_leaf_sig(l, s, isig, vi_off(mu, pa->elem_off),
+                                      0, pa->width, true, rv);
+         }
+         if (pa->kind == VPORT_ELEM_1D) {
+            if (s->is_array2d || !s->is_vector || rv.kind != VIVAL_BIT)
+               return false;
+            return vi_assign_leaf_sig(l, s, isig, vi_off(mu, 0),
+                                      pa->elem_off, 1, false, rv);
+         }
+         if (pa->kind == VPORT_SLICE_1D) {
+            if (s->is_array2d || !s->is_vector || rv.kind != VIVAL_VEC
+                || rv.width != pa->width)
+               return false;
+            return vi_assign_leaf_sig(l, s, isig, vi_off(mu, 0),
+                                      pa->elem_off, pa->width, false, rv);
+         }
+      }
+   }
+   if (s->is_array2d)
       return false;
    if (s->is_vector && (rv.kind != VIVAL_VEC || rv.width != s->width))
       return false;
@@ -9785,6 +9951,47 @@ static bool vi_emit_report_guard(vi_lower_t *l, const vhdl_iproc_t *p,
    return true;
 }
 
+static void vi_emit_set_proc_suffix(vi_lower_t *l, const vhdl_island_ctx_t *ctx,
+                                    const vhdl_iproc_t *p, bool clear)
+{
+   if (l->spec || p->owner_block == ctx->block || p->fused_key == NULL
+       || (!p->has_warn && !p->has_report))
+      return;
+
+   mir_unit_t *mu = l->mu;
+   mir_type_t t_ptr = mir_pointer_type(mu, vi_u8_type(mu));
+   mir_value_t arg;
+   if (clear)
+      arg = mir_build_null(mu, t_ptr);
+   else {
+      const char *k = istr(p->fused_key);
+      if (ctx->scope_prefix != NULL) {
+         const char *sp = istr(ctx->scope_prefix);
+         const size_t splen = strlen(sp);
+         if (strncmp(k, sp, splen) == 0 && k[splen] == '.')
+            k += splen + 1;
+      }
+      const size_t klen = strlen(k);
+      const int slen = (int)klen + 2;   // leading ':' + trailing '\0'
+      mir_value_t *vals = xmalloc_array(slen, sizeof(mir_value_t));
+      unsigned pos;
+      mir_block_t bb = vi_const_begin(l, &pos);
+      vals[0] = vi_u8(mu, ':');
+      for (size_t i = 0; i < klen; i++) {
+         unsigned char ch = (unsigned char)k[i];
+         vals[i + 1] = vi_u8(mu, ch == '.' ? ':' : tolower_iso88591(ch));
+      }
+      vals[slen - 1] = vi_u8(mu, 0);
+      mir_value_t ca = mir_const_array(
+         mu, mir_carray_type(mu, slen, vi_u8_type(mu)), vals, slen);
+      arg = mir_build_address_of(mu, ca);
+      vi_const_end(l, bb, pos);
+      free(vals);
+   }
+   mir_build_fcall(mu, ident_new("__sv_island_set_proc"), MIR_NULL_TYPE,
+                   MIR_NULL_STAMP, &arg, 1);
+}
+
 // NAME, when not NULL, replaces the function name (vi_lazy_build)
 static mir_unit_t *vi_build_comb_unit(mir_context_t *mc,
                                       const vhdl_island_ctx_t *ctx,
@@ -9906,8 +10113,12 @@ static mir_unit_t *vi_build_comb_unit(mir_context_t *mc,
          && (!restore || vi_emit_restore_copies(&l, p))
          && vi_bind_process_locals(&l, p->stmt, &sc, false);
       const int ns = tree_stmts(p->stmt) - 1;
+      if (ok)
+         vi_emit_set_proc_suffix(&l, ctx, p, false);
       for (int i = 0; i < ns && ok; i++)
          ok = vi_lower_stmt(&l, tree_stmt(p->stmt, i));
+      if (ok)
+         vi_emit_set_proc_suffix(&l, ctx, p, true);
       l.n_restore = 0;
 
       if (ok && !l.failed && !guard && l.spec && p->has_warn) {
@@ -11211,8 +11422,12 @@ static mir_unit_t *vi_build_ff_unit(mir_context_t *mc,
          vi_scope_t sc = { .ret_bb = MIR_NULL_BLOCK };
          l.scope = &sc;
          bool ok = vi_bind_process_locals(&l, p->stmt, &sc, false);
+         if (ok)
+            vi_emit_set_proc_suffix(&l, ctx, p, false);
          for (int j = 0; j < tree_stmts(p->rst_branch) && ok; j++)
             ok = vi_lower_stmt(&l, tree_stmt(p->rst_branch, j));
+         if (ok)
+            vi_emit_set_proc_suffix(&l, ctx, p, true);
          vi_scope_clear(&sc);
          l.scope = NULL;
          vi_proc_done(&l, ctx, pi, ok && !l.failed);
@@ -11238,8 +11453,12 @@ static mir_unit_t *vi_build_ff_unit(mir_context_t *mc,
          vi_scope_t sc = { .ret_bb = MIR_NULL_BLOCK };
          l.scope = &sc;
          bool ok = vi_bind_process_locals(&l, p->stmt, &sc, false);
+         if (ok)
+            vi_emit_set_proc_suffix(&l, ctx, p, false);
          for (int j = p->clk_stmt_start; j < tree_stmts(p->clk_branch) && ok; j++)
             ok = vi_lower_stmt(&l, tree_stmt(p->clk_branch, j));
+         if (ok)
+            vi_emit_set_proc_suffix(&l, ctx, p, true);
          vi_scope_clear(&sc);
          l.scope = NULL;
          vi_proc_done(&l, ctx, pi, ok && !l.failed);
@@ -11265,8 +11484,12 @@ static mir_unit_t *vi_build_ff_unit(mir_context_t *mc,
          vi_scope_t sc = { .ret_bb = MIR_NULL_BLOCK };
          l.scope = &sc;
          bool ok = vi_bind_process_locals(&l, p->stmt, &sc, false);
+         if (ok)
+            vi_emit_set_proc_suffix(&l, ctx, p, false);
          for (int j = p->clk_stmt_start; j < tree_stmts(p->clk_branch) && ok; j++)
             ok = vi_lower_stmt(&l, tree_stmt(p->clk_branch, j));
+         if (ok)
+            vi_emit_set_proc_suffix(&l, ctx, p, true);
          vi_scope_clear(&sc);
          l.scope = NULL;
          vi_proc_done(&l, ctx, pi, ok && !l.failed);
@@ -11979,6 +12202,8 @@ void vhdl_island_lower_emit_vcode_init(const vhdl_island_ctx_t *ctx,
    ident_t begin_fn = ident_new("__sv_island_begin");
    ident_t bind_fn = ident_new("__sv_island_bind_sig");
    ident_t bind_gen_fn = ident_new("__sv_island_bind_gen_sig");
+   ident_t bind_gen_rec_fn = ident_new("__sv_island_bind_gen_rec_sig");
+   ident_t add_mirror_fn = ident_new("__sv_island_add_port_mirror");
    ident_t add_dom_fn = ident_new("__sv_island_add_domain");
    ident_t add_dom_w_fn = ident_new("__sv_island_add_domain_write");
    ident_t finish_fn = ident_new("__sv_island_finish");
@@ -12018,7 +12243,28 @@ void vhdl_island_lower_emit_vcode_init(const vhdl_island_ctx_t *ctx,
       for (uint32_t j = 0; j < isl->n_sigs; j++) {
          const vhdl_isl_sig_t *isig = &(isl->sigs[j]);
          const vhdl_isig_t *s = &(ctx->sigs[isig->sig_id]);
-         if (s->owner_block != NULL) {
+         if (s->owner_block != NULL && s->path_len > 0) {
+            uint64_t packed = (uint64_t)(s->path_len & 0xfu);
+            for (uint8_t k = 0; k < s->path_len && k < 5; k++) {
+               uint64_t v = (uint64_t)(s->field_path[k] & 0xfff);
+               packed |= (v << (4 + k * 12));
+            }
+            vcode_reg_t bind_rec_args[10] = {
+               handle,
+               emit_const(voffset, j),
+               emit_const(voffset, (int64_t)(intptr_t)s->owner_block),
+               emit_const(voffset, (int64_t)(intptr_t)s->decl),
+               emit_const(voffset, (int64_t)packed),
+               emit_const(voffset, isig->a_off),
+               emit_const(voffset, (int64_t)(uint32_t)isig->b_off),
+               emit_const(voffset, s->width),
+               emit_const(voffset, s->nelems),
+               emit_const(voffset, isig->rt_flags),
+            };
+            emit_fcall(bind_gen_rec_fn, voffset, VCODE_INVALID_STAMP,
+                       bind_rec_args, 10);
+         }
+         else if (s->owner_block != NULL) {
             vcode_reg_t bind_gen_args[9] = {
                handle,
                emit_const(voffset, j),
@@ -12046,6 +12292,34 @@ void vhdl_island_lower_emit_vcode_init(const vhdl_island_ctx_t *ctx,
                emit_const(voffset, isig->rt_flags),
             };
             emit_fcall(bind_fn, voffset, VCODE_INVALID_STAMP, bind_args, 8);
+         }
+      }
+
+      if (ctx->n_port_aliases > 0) {
+         for (uint32_t ai = 0; ai < ctx->n_port_aliases; ai++) {
+            const vhdl_port_alias_t *pa = &(ctx->port_aliases[ai]);
+            uint32_t isl_sig_idx = UINT32_MAX;
+            for (uint32_t j = 0; j < isl->n_sigs; j++) {
+               if (isl->sigs[j].sig_id == pa->parent_sig_id) {
+                  isl_sig_idx = j;
+                  break;
+               }
+            }
+            if (isl_sig_idx == UINT32_MAX)
+               continue;
+            uint32_t m_off = (pa->kind == VPORT_ROW_2D)
+               ? (pa->elem_off * pa->width) : pa->elem_off;
+            uint32_t m_len = (pa->kind == VPORT_ELEM_1D) ? 1u : pa->width;
+            vcode_reg_t m_args[7] = {
+               handle,
+               emit_const(voffset, isl_sig_idx),
+               emit_const(voffset, (int64_t)(intptr_t)pa->child_block),
+               emit_const(voffset, (int64_t)(intptr_t)pa->formal_decl),
+               emit_const(voffset, m_off),
+               emit_const(voffset, m_len),
+               emit_const(voffset, pa->port_mode == PORT_OUT ? 1 : 0),
+            };
+            emit_fcall(add_mirror_fn, voffset, VCODE_INVALID_STAMP, m_args, 7);
          }
       }
 
