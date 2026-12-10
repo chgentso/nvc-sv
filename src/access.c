@@ -382,7 +382,8 @@ bool access_has_non_cover_specs(void)
 {
    access_finalise();
    for (int i = 0; i < specs.count; i++) {
-      if (specs.items[i].group != GROUP_READ_ALL)
+      if (specs.items[i].group != GROUP_READ_ALL
+          && specs.items[i].group != GROUP_WAVE)
          return true;
    }
    return false;

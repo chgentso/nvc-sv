@@ -3747,12 +3747,11 @@ static inline rt_nexus_t *split_nexus(rt_model_t *m, rt_signal_t *s,
    return split_nexus_slow(m, s, offset, count);
 }
 
-static void setup_signal(rt_model_t *m, rt_signal_t *s, tree_t where,
-                         unsigned count, unsigned size, sig_flags_t flags,
-                         unsigned offset)
+static void setup_signal_in_scope(rt_model_t *m, rt_scope_t *parent,
+                                  rt_signal_t *s, tree_t where,
+                                  unsigned count, unsigned size,
+                                  sig_flags_t flags, unsigned offset)
 {
-   rt_scope_t *parent = model_thread(m)->active_scope;
-
    s->where   = where;
    s->n_nexus = 1;
    s->offset  = offset;
@@ -3778,6 +3777,14 @@ static void setup_signal(rt_model_t *m, rt_signal_t *s, tree_t where,
    m->nexus_tail = &(s->nexus.chain);
 
    m->n_signals++;
+}
+
+static void setup_signal(rt_model_t *m, rt_signal_t *s, tree_t where,
+                         unsigned count, unsigned size, sig_flags_t flags,
+                         unsigned offset)
+{
+   setup_signal_in_scope(m, model_thread(m)->active_scope, s, where,
+                         count, size, flags, offset);
 }
 
 static bool vlog_is_assertion_process(vlog_node_t v)
@@ -10359,16 +10366,12 @@ void get_verilog_path_name(rt_scope_t *s, text_buf_t *tb)
 ////////////////////////////////////////////////////////////////////////////////
 // Entry points from compiled code
 
-sig_shared_t *x_init_signal(int64_t count, uint32_t size, jit_scalar_t value,
-                            bool scalar, sig_flags_t flags, tree_t where,
-                            int32_t offset)
+static sig_shared_t *init_signal_in_scope(rt_model_t *m, rt_scope_t *scope,
+                                          int64_t count, uint32_t size,
+                                          jit_scalar_t value, bool scalar,
+                                          sig_flags_t flags, tree_t where,
+                                          int32_t offset)
 {
-   TRACE("init signal %s count=%"PRIi64" size=%d value=%s flags=%x offset=%d",
-         istr(tree_ident(where)), count, size,
-         fmt_jit_value(value, scalar, size * count), flags, offset);
-
-   rt_model_t *m = get_model();
-
    if (count > INT32_MAX)
       jit_msg(tree_loc(where), DIAG_FATAL, "signal %s has %"PRIi64
               " sub-elements which is greater than the maximum supported %d",
@@ -10376,7 +10379,7 @@ sig_shared_t *x_init_signal(int64_t count, uint32_t size, jit_scalar_t value,
 
    const size_t datasz = MAX(3 * count * size, 8);
    rt_signal_t *s = static_alloc(m, sizeof(rt_signal_t) + datasz);
-   setup_signal(m, s, where, count, size, flags, offset);
+   setup_signal_in_scope(m, scope, s, where, count, size, flags, offset);
 
    // The driving value area is also used to save the default value
    void *driving = s->shared.data + 2*s->shared.size;
@@ -10390,6 +10393,7 @@ sig_shared_t *x_init_signal(int64_t count, uint32_t size, jit_scalar_t value,
       } while (0)
 
       FOR_ALL_SIZES(size, COPY_SCALAR);
+#undef COPY_SCALAR
    }
    else {
       memcpy(s->shared.data, value.pointer, s->shared.size);
@@ -10409,6 +10413,28 @@ sig_shared_t *x_init_signal(int64_t count, uint32_t size, jit_scalar_t value,
    }
 
    return &(s->shared);
+}
+
+sig_shared_t *model_init_signal_in_scope(rt_model_t *m, rt_scope_t *scope,
+                                         int64_t count, uint32_t size,
+                                         jit_scalar_t value, bool scalar,
+                                         sig_flags_t flags, tree_t where)
+{
+   return init_signal_in_scope(m, scope, count, size, value, scalar,
+                               flags, where, 0);
+}
+
+sig_shared_t *x_init_signal(int64_t count, uint32_t size, jit_scalar_t value,
+                            bool scalar, sig_flags_t flags, tree_t where,
+                            int32_t offset)
+{
+   TRACE("init signal %s count=%"PRIi64" size=%d value=%s flags=%x offset=%d",
+         istr(tree_ident(where)), count, size,
+         fmt_jit_value(value, scalar, size * count), flags, offset);
+
+   rt_model_t *m = get_model();
+   return init_signal_in_scope(m, model_thread(m)->active_scope, count, size,
+                               value, scalar, flags, where, offset);
 }
 
 bool model_signal_init_fill(rt_model_t *m, const rt_signal_t *s,

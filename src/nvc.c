@@ -258,8 +258,6 @@ static bool run_args_override_elab(int start, int argc, char **argv,
           || strcmp(a, "--no-island-spec") == 0
           || strcmp(a, "--debug-stmts") == 0
           || strcmp(a, "-B") == 0
-          || strcmp(a, "--wave") == 0 || strncmp(a, "--wave=", 7) == 0
-          || strncmp(a, "-w", 2) == 0
           || strcmp(a, "--load") == 0 || strncmp(a, "--load=", 7) == 0
           || strncmp(a, "-l", 2) == 0
           || strcmp(a, "--access-file") == 0

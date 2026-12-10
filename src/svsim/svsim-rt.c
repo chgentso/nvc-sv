@@ -16,6 +16,7 @@
 //
 
 #include "util.h"
+#include "access.h"
 #include "array.h"
 #include "diag.h"
 #include "hash.h"
@@ -23,6 +24,7 @@
 #include "object.h"
 #include "tree.h"
 #include "vlog/vlog-node.h"
+#include "vlog/vlog-number.h"
 #include "vlog/vlog-util.h"
 #include "jit/jit.h"
 #include "jit/jit-ffi.h"
@@ -11156,6 +11158,8 @@ static uint32_t svsim_unify_nets(rt_svsim_mgr_t *mgr)
             n->nelems = nd->nelems;
             h->nwords = nd->nwords;
             h->flags  = nd->flags & ~SVSIM_NET_PORT;
+            if (n->sig != NULL)
+               h->flags &= ~(SVSIM_NET_HIDDEN | SVSIM_NET_ZINIT);
          }
          else if (h->width != nd->width || n->nelems != nd->nelems)
             fatal_trace("svsim net %s is connected to a net of another shape",
@@ -12685,10 +12689,108 @@ static void svsim_build_aug_readers(const rt_svsim_mgr_t *mgr, uint32_t ncomb,
    *aug_cones_out = out.items;   // Ownership moves
 }
 
+// Nets hidden by the elaboration-time access plan (SVSIM_NET_HIDDEN) have no
+// kernel signal in the persisted MIR.  When a run asks to observe them (e.g.
+// --wave), materialise their kernel signals in their owning scopes before
+// net unification so they behave identically to non-hidden signals.
+static void svsim_unhide_visible(rt_svsim_mgr_t *mgr)
+{
+   if (!access_has_specs() && !access_is_full(NULL))
+      return;
+
+   svsim_plan_t *plan = svsim_plan_current();
+
+   for (unsigned i = 0; i < mgr->insts.count; i++) {
+      svsim_inst_t *inst = &(mgr->insts.items[i]);
+      const svsim_desc_t *d = &(inst->mod->desc);
+      if (inst->scope == NULL || inst->scope->where == NULL)
+         continue;
+
+      bool any_hidden = false;
+      for (uint32_t k = 0; k < d->hdr->nnets; k++) {
+         if ((d->nets[k].flags & SVSIM_NET_HIDDEN)
+             && (inst->sigs == NULL || inst->sigs[k] == NULL)) {
+            any_hidden = true;
+            break;
+         }
+      }
+      if (!any_hidden)
+         continue;
+
+      tree_t block = inst->scope->where;
+      if (tree_kind(block) != T_BLOCK || tree_decls(block) == 0)
+         continue;
+      tree_t hier = tree_decl(block, 0);
+      if (tree_kind(hier) != T_HIER || tree_kind(tree_ref(hier)) != T_VERILOG)
+         continue;
+      vlog_node_t body = tree_vlog(tree_ref(hier));
+      const uint32_t ndecls = (uint32_t)vlog_decls(body);
+
+      hash_t *wraps = NULL;
+
+      for (uint32_t k = 0; k < d->hdr->nnets; k++) {
+         const svsim_net_desc_t *nd = &(d->nets[k]);
+         if (!(nd->flags & SVSIM_NET_HIDDEN)
+             || (inst->sigs != NULL && inst->sigs[k] != NULL))
+            continue;
+         if (nd->decl == SVSIM_NONE || nd->decl >= ndecls)
+            continue;
+
+         vlog_node_t decl = vlog_decl(body, nd->decl);
+         if (plan != NULL
+             && svsim_plan_level(plan, block, decl, NULL) == ACCESS_NONE)
+            continue;
+
+         if (wraps == NULL) {
+            const int bdecls = tree_decls(block);
+            wraps = hash_new(MAX(bdecls * 2, 16));
+            for (int j = 0; j < bdecls; j++) {
+               tree_t td = tree_decl(block, j);
+               if (tree_kind(td) == T_VERILOG)
+                  hash_put(wraps, tree_vlog(td), td);
+            }
+         }
+
+         tree_t wrap = hash_get(wraps, decl);
+         if (wrap == NULL)
+            continue;
+
+         const int64_t count = (int64_t)nd->width * MAX(nd->nelems, 1u);
+         jit_scalar_t val = { .integer = LOGIC_X };
+         sig_flags_t sflags = SIG_F_INIT_EVENT;
+         if (nd->flags & SVSIM_NET_ZINIT) {
+            const bool trireg = vlog_kind(decl) == V_NET_DECL
+               && vlog_subkind(decl) == V_NET_TRIREG;
+            val.integer = trireg
+               ? LOGIC_X | MAKE_STRENGTH(V_STRENGTH_MEDIUM, V_STRENGTH_MEDIUM)
+               : LOGIC_Z;
+            sflags |= NET_F_R_IDENT;
+         }
+         else if (nd->flags & SVSIM_NET_TWO_STATE) {
+            val.integer = LOGIC_0;
+            sflags |= SIG_F_TWO_STATE;
+         }
+
+         sig_shared_t *ss = model_init_signal_in_scope(
+            mgr->model, inst->scope, count, 1, val, true, sflags, wrap);
+
+         if (inst->sigs == NULL)
+            inst->sigs = xcalloc_array(MAX(d->hdr->nnets, 1u),
+                                       sizeof(sig_shared_t *));
+         inst->sigs[k] = ss;
+      }
+
+      if (wraps != NULL)
+         hash_free(wraps);
+   }
+}
+
 static void svsim_finish(rt_svsim_mgr_t *mgr)
 {
    assert(!mgr->finished);
    mgr->finished = true;
+
+   svsim_unhide_visible(mgr);
 
    const uint32_t block_words = svsim_unify_nets(mgr);
    const uint32_t nnets = mgr->nnets;

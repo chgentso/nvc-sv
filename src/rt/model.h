@@ -181,6 +181,10 @@ const void *signal_value(rt_signal_t *s);
 const void *signal_last_value(rt_signal_t *s);
 bool model_signal_init_fill(rt_model_t *m, const rt_signal_t *s,
                             uint32_t *esz, uint64_t *fill);
+sig_shared_t *model_init_signal_in_scope(rt_model_t *m, rt_scope_t *scope,
+                                         int64_t count, uint32_t size,
+                                         jit_scalar_t value, bool scalar,
+                                         sig_flags_t flags, tree_t where);
 uint8_t signal_size(rt_signal_t *s);
 uint32_t signal_width(rt_signal_t *s);
 size_t signal_expand(rt_signal_t *s, uint64_t *buf, size_t max);
