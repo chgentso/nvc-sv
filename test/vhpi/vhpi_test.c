@@ -71,6 +71,7 @@ static const vhpi_test_t tests[] = {
    { "issue1641", NULL },
    { "issue1579", issue1579_startup },
    { "vhpi23",    vhpi23_startup },
+   { "vhpi24",    vhpi24_startup },
    { "vhpi25",    vhpi25_startup },
    { "vhpi26",    vhpi26_startup },
    { "vhpi27",    vhpi27_startup },
@@ -85,6 +86,7 @@ static const vhpi_test_t tests[] = {
    { "vhpi35",    vhpi35_startup },
    { "vhpi36",    vhpi36_startup },
    { "vhpi37",    vhpi37_startup },
+   { "vhpi38",    vhpi38_startup },
    { "vhpi_rorder1", vhpi_rorder1_startup },
    { NULL,        NULL },
 };

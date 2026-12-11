@@ -1312,8 +1312,10 @@ void intern_strings(void)
       [W_DLR_BITS]        = "$bits",
       [W_DLR_RTOI]        = "$rtoi",
       [W_DLR_CEIL]        = "$ceil",
-      [W_DLR_FLOOR]        = "$floor",
+      [W_DLR_FLOOR]       = "$floor",
       [W_COUNTERS]        = "#counters",
+      [W_VITAL_LEVEL0]    = "VITAL_LEVEL0",
+      [W_VITAL_LEVEL1]    = "VITAL_LEVEL1",
 
       [W_IEEE_LOGIC_VECTOR]      = "IEEE.STD_LOGIC_1164.STD_LOGIC_VECTOR",
       [W_IEEE_ULOGIC_VECTOR]     = "IEEE.STD_LOGIC_1164.STD_ULOGIC_VECTOR",
@@ -2798,13 +2800,16 @@ void build_wait(tree_t expr, build_wait_fn_t fn, void *ctx)
 
    case T_PROCESS:
    case T_SEQUENCE:
-   case T_PROC_BODY:
    case T_FUNC_BODY:
+   case T_PROC_BODY:
+   case T_FUNC_INST:
+   case T_PROC_INST:
       {
          const int ndecls = tree_decls(expr);
          for (int i = 0; i < ndecls; i++) {
             tree_t d = tree_decl(expr, i);
-            if (tree_kind(d) == T_PROC_BODY || tree_kind(d) == T_FUNC_BODY)
+            const tree_kind_t dkind = tree_kind(d);
+            if (dkind == T_FUNC_BODY || dkind == T_PROC_BODY)
                build_wait(d, fn, ctx);
          }
 

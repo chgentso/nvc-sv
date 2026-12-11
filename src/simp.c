@@ -747,6 +747,33 @@ static tree_t simp_attr_ref(tree_t t, simp_ctx_t *ctx)
       }
       break;
 
+   case ATTR_SUCC:
+   case ATTR_PRED:
+   case ATTR_LEFTOF:
+   case ATTR_RIGHTOF:
+      {
+         type_t type = tree_type(tree_name(t));
+         if (!type_is_discrete(type) || type_is_generic(type))
+            break;
+
+         tree_t value = tree_value(tree_param(t, 0));
+         int64_t pos, low, high;
+         if (!folded_int(value, &pos)
+             || !folded_bounds(range_of(type, 0), &low, &high))
+            break;
+
+         const bool asc = direction_of(type, 0) == RANGE_TO;
+         const bool up = predef == ATTR_SUCC
+            || (predef == ATTR_RIGHTOF && asc)
+            || (predef == ATTR_LEFTOF && !asc);
+
+         if (pos < low || pos > high || pos == (up ? high : low))
+            break;
+
+         return get_discrete_lit(t, type, up ? pos + 1 : pos - 1);
+      }
+      break;
+
    case ATTR_LENGTH:
    case ATTR_LEFT:
    case ATTR_LOW:
@@ -1949,6 +1976,24 @@ static tree_t simp_aggregate(tree_t t)
    return t;
 }
 
+static tree_t simp_const_decl(tree_t t, simp_ctx_t *ctx)
+{
+   if (!(tree_flags(t) & TREE_F_LOCALLY_STATIC))
+      return t;
+
+   tree_t value = tree_value(t);
+   if (!type_is_scalar(tree_type(value)))
+      return t;
+   else if (!eval_possible(value, ctx->registry, ctx->mir))
+      return t;
+
+   tree_t new = eval_try_fold(ctx->jit, value, ctx->registry, NULL, NULL);
+   if (new != t)
+      tree_set_value(t, new);
+
+   return t;
+}
+
 static void simp_generic_map(tree_t t, tree_t unit)
 {
    switch (tree_kind(unit)) {
@@ -1972,8 +2017,6 @@ static void simp_generic_map(tree_t t, tree_t unit)
 
    if (last_pos == ngenmaps && ngenmaps == ngenerics)
       return;
-
-   const tree_kind_t kind = tree_kind(t);
 
    SCOPED_A(tree_t) values = AINIT;
 
@@ -2020,14 +2063,6 @@ static void simp_generic_map(tree_t t, tree_t unit)
                      "yet supported");
             break;
          }
-      }
-
-      if (value == NULL && kind != T_BINDING && tree_has_value(g)) {
-         // If the default value is a non-literal expression we may get
-         // the wrong result during elaboration of a recursive instantiation
-         tree_t def = tree_value(g);
-         if (is_literal(def))
-            value = def;
       }
 
       if (value == NULL) {
@@ -2153,6 +2188,8 @@ static tree_t simp_tree_local(tree_t t, void *_ctx)
       return t;
    case T_AGGREGATE:
       return simp_aggregate(t);
+   case T_CONST_DECL:
+      return simp_const_decl(t, ctx);
    default:
       return t;
    }

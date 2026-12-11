@@ -40,6 +40,7 @@ lib_vhpi_test_so_SOURCES = \
 	test/vhpi/vhpi19.c \
 	test/vhpi/vhpi21.c \
 	test/vhpi/vhpi23.c \
+	test/vhpi/vhpi24.c \
 	test/vhpi/issue1463.c \
 	test/vhpi/issue1473.c \
 	test/vhpi/issue1505.c \
@@ -61,6 +62,7 @@ lib_vhpi_test_so_SOURCES = \
 	test/vhpi/vhpi35.c \
 	test/vhpi/vhpi36.c \
 	test/vhpi/vhpi37.c \
+	test/vhpi/vhpi38.c \
 	test/vhpi/vhpi_probe.c
 
 lib_vhpi_test_so_CFLAGS  = $(SHLIB_CFLAGS) -I$(top_srcdir)/src/vhpi $(AM_CFLAGS)

@@ -759,6 +759,21 @@ static void gvn_load(mir_unit_t *mu, mir_value_t node, mir_block_t block,
       opt->gvn->nodevn[node.id] = gvn_new_value(node, opt->gvn);
 }
 
+static void gvn_fcall(mir_unit_t *mu, mir_value_t node, mir_block_t block,
+                      mir_optim_t *opt)
+{
+   const node_data_t *n = mir_node_data(mu, node);
+
+   // The function can write to a variable whose address is passed
+   const mir_value_t *args = mir_get_args(mu, n);
+   for (int i = 0; i < n->nargs; i++) {
+      if (args[i].tag == MIR_TAG_VAR)
+         opt->gvn->varvn[args[i].id] = VN_INVALID;
+   }
+
+   opt->gvn->nodevn[node.id] = gvn_new_value(node, opt->gvn);
+}
+
 static void gvn_uarray_left(mir_unit_t *mu, mir_value_t node, mir_block_t block,
                             mir_optim_t *opt)
 {
@@ -908,16 +923,7 @@ static void gvn_visit_block(mir_unit_t *mu, mir_block_t block,
          gvn_load(mu, node, block, opt);
          break;
       case MIR_OP_FCALL:
-         {
-            // The function can write to a variable whose address is passed
-            const int nargs = mir_count_args(mu, node);
-            for (int j = 0; j < nargs; j++) {
-               mir_value_t arg = mir_get_arg(mu, node, j);
-               if (arg.tag == MIR_TAG_VAR)
-                  opt->gvn->varvn[arg.id] = VN_INVALID;
-            }
-         }
-         opt->gvn->nodevn[node.id] = gvn_new_value(node, opt->gvn);
+         gvn_fcall(mu, node, block, opt);
          break;
       case MIR_OP_INIT_SIGNAL:
       case MIR_OP_PROTECTED_INIT:

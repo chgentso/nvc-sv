@@ -12,4 +12,5 @@ lib_libnvc_a_SOURCES += \
 	src/vhdl/vhdl-island.h \
 	src/vhdl/vhdl-island.c \
 	src/vhdl/vhdl-island-lower.h \
-	src/vhdl/vhdl-island-lower.c
+	src/vhdl/vhdl-island-lower.c \
+	src/vhdl/vhdl-vital.c

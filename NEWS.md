@@ -2,9 +2,10 @@ nvc-sv is a fork of [nvc](https://github.com/nickg/nvc).  This file lists the
 nvc-sv releases first, newest first, then the nvc-sv changes made before its
 first public release, then the history of upstream nvc from which nvc-sv was
 forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
-upstream releases up to 1.23.0.
+upstream releases up to 1.23.1.
 
 ## Unreleased
+- Upstream nvc changes up to 2026-12-07 are merged (listed under "Upstream nvc changes after 1.23.0" below): VITAL level 0 and level 1 compliance checks, and `--no-timing-checks` also sets the `TimingChecksOn` generic of VITAL models to false; `${VAR}` in `-f` command files; the VHPI `vhpiCompNameP` property and the `vhpiCbStartOfProcesses` callback; `'ACTIVE` is no longer true after a zero-delay assignment in a delta cycle with the same number at an earlier time; Cobertura reports count each branch outcome and give a branch line the hits of its branch; and several VHDL fixes (#1685, #1718, #1722, #1724, #1726, #1775, #1779, #1781, #1783). Libraries from earlier versions must be analysed again (library format change) and coverage databases from earlier versions cannot be read or merged (database version 15). Upstream's rework of signal force and release, its removal of the instance name cache (#1764) and its direct lowering of VHDL assertions are not taken: nvc-sv keeps its own code for these.
 
 ## nvc-sv 0.25.0 - 2026-12-11
 - SystemVerilog timing checks: `$setuphold` and `$recrem` with a negative limit (IEEE 1800-2017 31.9) now run on the delayed reference and data signals, with the limits adjusted so the window is the same: a violation is reported, the `timestamp_condition` and `timecheck_condition` are read and the notifier toggles at the time of the delayed events, not of the undelayed ones, so a flop on the delayed clock and data ends with `x` after the violation instead of having the clean delayed clock edge overwrite it. A delayed signal named in one check is used by every check on that signal, and a negative limit whose reference or data signal has none gets an implicit one (1800-2017 31.9.1 examples 1 to 3; one-bit signals and bit selects: for a vector the warning that the limits cannot be met remains). The violation window of a negative limit is exclusive of its end points (31.9.1): a data change exactly at the start of a window after the clock edge is no longer a violation.
@@ -365,24 +366,46 @@ upstream releases up to 1.23.0.
 - Verilog module instances are now resolved in any library on the
   library search path, not just the library of the enclosing unit.
 
-## Upstream nvc changes after 1.23.0 (merged into nvc-sv up to 2026-10-28)
+## Upstream nvc changes after 1.23.0 (merged into nvc-sv up to 2026-12-07)
+- Logical operators on arrays and IEEE vectors now emit a warning if
+  their operands differ in length (from @NikLeberg) (#1667).
+- Added basic support for Verilog `$setup`, `$hold`, `$recovery`, and
+  `$removal` timing checks (from @Blebowski).
+- Added a `pkg-config` configuration file to aid locating the VHPI
+  headers (from @gsmecher).
+- Environment variables with braces like `{ENV}` are now supported in
+  the analysis `-f` file list (from @mak-gitdev).
+- Array aggregates with a non-locally static choice and an `others`
+  choice are now accepted with `--relaxed` (#1637).
+- `process(all)` sensitivity list construction now correctly checks
+  all nested subprograms instead of only procedures (#1721).
+- Signed integral operands of Verilog expressions mixed with real
+  operands are now converted to real as signed values.
+- Fixed a JIT bug where sign extension of a Verilog vector could
+  corrupt the value used by later expressions.
+- Added support for Verilog `force` and `release` statements and partial
+  support for deprecated procedural `assign` and `deassign` (#1676).
+- Fixed a crash when a Verilog user function call or cast is used as a
+  system task argument.
+- New `--no-timing-checks` elaboration option disables VHDL VITAL and
+  Verilog timing checks (from @Blebowski, #804).
+- Various fixes and improvements to Cobertura coverage export (#1684).
+- Added some basic checks for VITAL compliant models.
+- Several other minor bugs were resolved (#1678, #1718, #1685, #1726,
+  #1730, #1722, #1724, #1764, #1770, #1779, #1780, #1783).
+
+## Version 1.23.1 - 2026-10-28
 - Fixed a crash after a severity `failure` assertion failure during
   elaboration.
 - Aliases of globally static names are now correctly treated as globally
   static themselves (#1683).
 - Fixed connecting VHDL `std_logic_vector` signals to System Verilog
   `input logic` ports in mixed language simulation (#1681).
-- Logical operators on arrays and IEEE vectors now emit a warning if
-  their operands differ in length (from @NikLeberg) (#1667).
-- Added basic support for Verilog `$setup`, `$hold`, `$recovery`, and
-  `$removal` timing checks (from @Blebowski).
 - Fixed a crash when a PSL directive has an inline clock expression
   (#1693).
 - PSL declarations are now accepted in generate blocks (#1694).
-- Added a `pkg-config` configuration file to aid locating the VHPI
-  headers (from @gsmecher).
 - Several other minor bugs were resolved (#1663, #1672, #1668, #1670,
-  #1678, #1686, #1687, #1692, #1695, #1700, #1707).
+  #1686, #1687, #1692, #1695, #1700, #1707).
 
 ## Version 1.23.0 - 2026-09-19
 - Added basic support for System Verilog assignment pattern expressions.

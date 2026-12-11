@@ -4913,6 +4913,30 @@ static void ieee_math_cos(jit_func_t *func, jit_anchor_t *anchor,
       ? 0.0 : cos(x);
 }
 
+static void ieee_math_atan(jit_func_t *func, jit_anchor_t *anchor,
+                           jit_scalar_t *args, tlab_t *tlab)
+{
+   args[0].real = atan(args[1].real);
+}
+
+static void ieee_math_sinh(jit_func_t *func, jit_anchor_t *anchor,
+                           jit_scalar_t *args, tlab_t *tlab)
+{
+   args[0].real = sinh(args[1].real);
+}
+
+static void ieee_math_tanh(jit_func_t *func, jit_anchor_t *anchor,
+                           jit_scalar_t *args, tlab_t *tlab)
+{
+   args[0].real = tanh(args[1].real);
+}
+
+static void ieee_math_asinh(jit_func_t *func, jit_anchor_t *anchor,
+                            jit_scalar_t *args, tlab_t *tlab)
+{
+   args[0].real = asinh(args[1].real);
+}
+
 static void ieee_math_log(jit_func_t *func, jit_anchor_t *anchor,
                           jit_scalar_t *args, tlab_t *tlab)
 {
@@ -4947,6 +4971,19 @@ static void ieee_math_floor(jit_func_t *func, jit_anchor_t *anchor,
                             jit_scalar_t *args, tlab_t *tlab)
 {
    args[0].real = floor(args[1].real);
+}
+
+static void ieee_math_sqrt(jit_func_t *func, jit_anchor_t *anchor,
+                           jit_scalar_t *args, tlab_t *tlab)
+{
+   if (unlikely(args[1].real < 0.0)) {
+      __ieee_msg(func, anchor, SEVERITY_ERROR, "X < 0.0 in SQRT(X)");
+      args[0].real = 0.0;
+   }
+   else if (args[1].real == 0.0)
+      args[0].real = 0.0;
+   else
+      args[0].real = sqrt(args[1].real);
 }
 
 static void ieee_math_pow_real(jit_func_t *func, jit_anchor_t *anchor,
@@ -7422,6 +7459,11 @@ static jit_intrinsic_t intrinsic_list[] = {
    { ST "\"=\"(SS)B$predef", byte_vector_equal },
    { MR "SIN(R)R", ieee_math_sin },
    { MR "COS(R)R", ieee_math_cos },
+   { MR "ARCTAN(R)R", ieee_math_atan },
+   { MR "SINH(R)R", ieee_math_sinh },
+   { MR "TANH(R)R", ieee_math_tanh },
+   { MR "ARCSINH(R)R", ieee_math_asinh },
+   { MR "SQRT(R)R", ieee_math_sqrt },
    { MR "LOG_LIBM(R)R", ieee_math_log },
    { MR "LOG2_LIBM(R)R", ieee_math_log2 },
    { MR "LOG10_LIBM(R)R", ieee_math_log10 },

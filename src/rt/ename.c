@@ -779,9 +779,25 @@ static void bind_external_name(tree_t name, jit_handle_t scope,
    assert(tree_kind(name) == T_EXTERNAL_NAME);
 
    jit_t *j = jit_for_thread();
-   tree_t where = tree_from_object(jit_get_object(j, scope));
+   tree_t where;
+   ident_t path;
+   if (scope == JIT_HANDLE_INVALID) {
+      rt_scope_t *active = get_active_scope(get_model());
+      assert(active != NULL);
+
+      while (is_signal_scope(active))
+         active = active->parent;
+
+      assert(active->kind == SCOPE_INSTANCE);
+      where = active->where;
+      path  = active->name;
+   }
+   else {
+      where = tree_from_object(jit_get_object(j, scope));
+      path  = jit_get_name(j, scope);
+   }
+
    tree_t container = NULL, next = NULL;
-   ident_t path = jit_get_name(j, scope);
    int next_arg = 2;
 
    // When a VHDL entity is instantiated inside a shared Verilog generate
@@ -921,9 +937,11 @@ static void bind_external_name(tree_t name, jit_handle_t scope,
          if (tree_stmts(where) == 0)
             jit_msg(tree_loc(pe), DIAG_FATAL, "component instance %s is not "
                     "bound", istr(tree_ident(where)));
-         where = tree_stmt(where, 0);
-         assert(tree_kind(where) == T_BLOCK);
-         path = ident_prefix(path, tree_ident(where), '.');
+         else {
+            where = tree_stmt(where, 0);
+            assert(tree_kind(where) == T_BLOCK);
+            path = ident_prefix(path, tree_ident(where), '.');
+         }
       }
 
       container = where;

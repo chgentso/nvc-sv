@@ -5210,6 +5210,7 @@ static void sched_driver(rt_model_t *m, rt_nexus_t *n, uint64_t after,
       assert(n->n_sources == 1);
 
       waveform_t *w = &d->u.driver.waveforms;
+      d->was_active = (w->when == m->now) && (n->active_delta == m->iteration);
       w->when = m->now;
       assert(w->next == NULL);
 
@@ -5224,7 +5225,6 @@ static void sched_driver(rt_model_t *m, rt_nexus_t *n, uint64_t after,
       }
       else if (!will_observe_active(n, value, w)) {
          m->quiet.next_is_delta = true;
-         d->was_active = (n->active_delta == m->iteration);
          n->active_delta = m->iteration + 1;
          return;
       }
@@ -10762,8 +10762,9 @@ static inline void quiet_transaction(rt_model_t *m, rt_nexus_t *n)
    // does not change the value of the driver: the driver is active in the
    // next delta cycle but there is nothing to update
    rt_source_t *d = &(n->sources);
+   d->was_active = (d->u.driver.waveforms.when == m->now)
+      && (n->active_delta == m->iteration);
    d->u.driver.waveforms.when = m->now;
-   d->was_active = (n->active_delta == m->iteration);
    n->active_delta = m->iteration + 1;
 }
 

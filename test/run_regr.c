@@ -121,6 +121,7 @@ static unsigned test_timeout(void)
 #define F_EXIT    (1 << 29)
 #define F_TIMESCALE (1 << 30)
 #define F_VPI     (1u << 31)
+#define F_NOTCHK  (UINT64_C(1) << 32)
 
 typedef struct _test test_t;
 typedef struct _param param_t;
@@ -142,7 +143,7 @@ typedef struct _param {
 typedef struct _test {
    char      *name;
    test_t    *next;
-   unsigned   flags;
+   uint64_t   flags;
    char      *stop;
    param_t   *params;
    char      *relax;
@@ -475,6 +476,8 @@ static bool parse_test_list(void)
             test->flags |= F_PERFILE;
          else if (strcmp(opt, "no-collapse") == 0)
             test->flags |= F_NOCOLL;
+         else if (strcmp(opt, "no-timing-checks") == 0)
+            test->flags |= F_NOTCHK;
          else if (strcmp(opt, "dump-arrays") == 0)
             test->flags |= F_ARRAYS;
          else if (strncmp(opt, "dump-arrays=", 12) == 0) {
@@ -1077,6 +1080,9 @@ static bool run_test(test_t *test)
       if (test->flags & F_NOCOLL)
          push_arg(&args, "--no-collapse");
 
+      if (test->flags & F_NOTCHK)
+         push_arg(&args, "--no-timing-checks");
+
       if (test->flags & F_COVER) {
          if (test->cover)
             push_arg(&args, "--cover=%s", test->cover);
@@ -1668,7 +1674,7 @@ int main(int argc, char **argv)
 
    free(newpath);
 
-   unsigned mask = 0;
+   uint64_t mask = 0;
    for (int i = optind; i < argc; i++) {
       if (strcmp(argv[i], "wave") == 0)
          mask |= F_WAVE;

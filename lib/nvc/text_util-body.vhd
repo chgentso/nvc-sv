@@ -197,7 +197,7 @@ package body text_util is
                 result(trimmed) := char;
                 trimmed := trimmed + 1;
                 next;
-            elsif isspace(char) then
+            elsif isspace(char) and upcase then
                 next;
             elsif char = ''' then
                 upcase := not upcase;

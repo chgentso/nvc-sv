@@ -708,6 +708,8 @@ Comments starting with
 .Ql #
 are ignored.  References to environment variables such as
 .Ql $FOO
+or
+.Ql ${FOO}
 are automatically expanded.  This argument may also be passed as
 .Ar @list
 for compatibility with other tools.
@@ -910,6 +912,11 @@ blocks
 .Pf ( Cm $setup , Cm $hold , Cm $recovery , Cm $removal ,
 Cm $setuphold , Cm $recrem , Cm $width , Cm $period , Cm $skew ) and the notifier updates they make, but
 keep the module path delays.
+The
+.Ql TimingChecksOn
+generics of VHDL VITAL models are set to false.
+See
+.Sx TIMING CHECKS .
 By default every check is evaluated and a violation is reported.
 The cell library of a functional netlist usually needs this option, because
 register inputs change at the clock edge in a zero-delay simulation.
@@ -2765,6 +2772,20 @@ as one integral value with the signing of the type, also as an element
 of an unpacked array or a member of an unpacked structure.
 An unpacked structure and a tagged union print their members.
 .El
+.\" Timing Checks
+.\" ------------------------------------------------------------
+.Sh TIMING CHECKS
+NVC partially supports Verilog timing checks and VHDL timing
+checks via built-in VITAL libraries.  The
+.Fl \-no\-timing\-checks
+elaboration option disables all Verilog timing checks and sets VHDL
+.Ql TimingChecksOn
+generics to false.  Violations of disabled timing checks are not
+reported and notifiers do not trigger.  A
+.Ql TimingChecksOn
+value given with
+.Fl g
+takes precedence.
 .\" ------------------------------------------------------------
 .\" Relaxed rules
 .\" ------------------------------------------------------------

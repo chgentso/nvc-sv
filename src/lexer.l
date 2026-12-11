@@ -1322,11 +1322,16 @@ static void strip_underscores(char *s, int base)
                   "contain multiple consecutive underscores");
          error = true;
       }
-      else if (((base == 10 && !isdigit((unsigned char)s[1]))
-                || (base == 16 && !isxdigit((unsigned char)s[1]))) && !error) {
-         error_at(&yylloc, "an underscore in a literal must be followed by "
-                  "a digit");
-         error = true;
+      else if (!error) {
+         const bool illegal_digit =
+            (base == 10 && !isdigit_iso88591(s[1]))
+            || (base == 16 && !isxdigit((unsigned char)s[1]));
+
+         if (illegal_digit) {
+            error_at(&yylloc, "an underscore in a literal must be followed by "
+                     "a digit");
+            error = true;
+         }
       }
    }
    *p = '\0';

@@ -417,7 +417,7 @@ typedef enum {
    TREE_F_GLOBALLY_STATIC = (1 << 1),
    TREE_F_CONTINUATION    = (1 << 2),
    TREE_F_IMPURE          = (1 << 3),
-   // Unused              = (1 << 4),
+   TREE_F_HIDDEN          = (1 << 4),
    TREE_F_POSTPONED       = (1 << 5),
    TREE_F_SHARED          = (1 << 6),
    TREE_F_BUS             = (1 << 7),
@@ -441,6 +441,7 @@ typedef enum {
    TREE_F_WRAP_OVERFLOW   = (1 << 25),
    TREE_F_BLACK_BOX       = (1 << 26),   // Port or generic inferred for a
                                          // missing unit
+   TREE_F_VITAL           = (1 << 27),
 } tree_flags_t;
 
 typedef enum {
@@ -448,6 +449,7 @@ typedef enum {
    TREE_GF_PATH_NAME     = (1 << 1),
    TREE_GF_DEFERRED_INST = (1 << 2),
    TREE_GF_EXTERNAL_NAME = (1 << 3),
+   TREE_GF_VITAL         = (1 << 4),
 } tree_global_flags_t;
 
 typedef enum {

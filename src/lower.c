@@ -134,6 +134,9 @@ static vcode_reg_t lower_default_value(lower_unit_t *lu, type_t type,
                                        vcode_reg_t hint_reg);
 static vcode_reg_t lower_array_total_len(lower_unit_t *lu, type_t type,
                                          vcode_reg_t reg);
+static vcode_reg_t lower_var_constraints(lower_unit_t *lu, type_t var_type,
+                                         type_t init_type, vcode_reg_t init_reg,
+                                         vcode_reg_t mem_reg);
 static vcode_var_t lower_temp_var(lower_unit_t *lu, const char *prefix,
                                   vcode_type_t vtype);
 static void lower_release_temp(lower_unit_t *lu, vcode_var_t tmp);
@@ -3971,13 +3974,17 @@ static vcode_reg_t lower_external_name(lower_unit_t *lu, tree_t ref)
       vtype = lower_type(base);
 
    ident_t scope;
+   vunit_kind_t scope_kind;
    for (vcode_unit_t vu = lu->vunit;; vu = vcode_unit_context(vu)) {
       scope = vcode_unit_name(vu);
 
-      const vunit_kind_t kind = vcode_unit_kind(vu);
-      if (kind == VCODE_UNIT_PACKAGE || kind == VCODE_UNIT_INSTANCE)
+      scope_kind = vcode_unit_kind(vu);
+      if (scope_kind == VCODE_UNIT_PACKAGE || scope_kind == VCODE_UNIT_INSTANCE)
          break;
    }
+
+   if (scope_kind == VCODE_UNIT_INSTANCE)
+      scope = NULL;   // Resolve from the active instance at runtime
 
    int hops = 0;
    vcode_var_t var = lower_search_vcode_obj(ref, lu, &hops);
@@ -4504,9 +4511,8 @@ static vcode_reg_t lower_record_aggregate(lower_unit_t *lu, tree_t expr,
          if (type_is_array(ftype)) {
             if (have_uarray_ptr(ptr_reg)) {
                type_t value_type = tree_type(map[i]);
-               vcode_reg_t wrap_reg =
-                  lower_wrap_with_new_bounds(lu, value_type, ftype,
-                                             vals[i], vals[i]);
+               vcode_reg_t data_reg = lower_array_data(vals[i]);
+               vcode_reg_t wrap_reg = VCODE_INVALID_REG;
 
                if ((cons = type_constraint_for_field(type, f))) {
                   // Element constraint may be OPEN for constants
@@ -4516,8 +4522,15 @@ static vcode_reg_t lower_record_aggregate(lower_unit_t *lu, tree_t expr,
                      lower_check_array_sizes(lu, ctype, value_type,
                                              VCODE_INVALID_REG,
                                              wrap_reg, locus);
+
+                     wrap_reg = lower_var_constraints(lu, ctype, value_type,
+                                                      wrap_reg, data_reg);
                   }
                }
+
+               if (wrap_reg == VCODE_INVALID_REG)
+                  wrap_reg = lower_wrap_with_new_bounds(lu, value_type, ftype,
+                                                        vals[i], data_reg);
 
                emit_store_indirect(wrap_reg, ptr_reg);
             }
@@ -6247,7 +6260,7 @@ static vcode_reg_t lower_attr_ref(lower_unit_t *lu, tree_t expr)
 
          type_t type = tree_type(expr);
          const int dir =
-            (type_is_enum(type) || direction_of(type, 0) == RANGE_TO) ? -1 : 1;
+            (direction_of(type, 0) == RANGE_TO) ? -1 : 1;
          vcode_reg_t res = emit_add(arg_reg, emit_const(vcode_reg_type(arg_reg), dir));
          if (standard() >= STD_19 && type_is_scalar(name_type))
             lower_check_scalar_bounds(lu, res, name_type, expr, NULL);
@@ -6264,7 +6277,7 @@ static vcode_reg_t lower_attr_ref(lower_unit_t *lu, tree_t expr)
 
          type_t type = tree_type(expr);
          const int dir =
-            (type_is_enum(type) || direction_of(type, 0) == RANGE_TO) ? 1 : -1;
+            (direction_of(type, 0) == RANGE_TO) ? 1 : -1;
          vcode_reg_t res = emit_add(arg_reg, emit_const(vcode_reg_type(arg_reg), dir));
          if (standard() >= STD_19 && type_is_scalar(name_type))
             lower_check_scalar_bounds(lu, res, name_type, expr, NULL);
@@ -13329,12 +13342,16 @@ static void lower_port_map(lower_unit_t *lu, tree_t block, tree_t map,
       assert(value_reg == VCODE_INVALID_REG);
 
       tree_t p0 = lower_conv_target(value);
-      value_reg = lower_lvalue(lu, p0);
+      if (lower_is_signal_ref(p0)) {
+         value_reg = lower_lvalue(lu, p0);
 
-      if (lower_is_trivial_conversion(value))
-         value = p0;
+         if (lower_is_trivial_conversion(value))
+            value = p0;
+         else
+            in_conv = value = p0;
+      }
       else
-         in_conv = value = p0;
+         value_reg = lower_rvalue(lu, value);
    }
 
    tree_t out_conv = NULL;

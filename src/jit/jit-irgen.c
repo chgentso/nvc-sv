@@ -191,7 +191,7 @@ static jit_value_t jit_value_from_exit(jit_exit_t exit)
 static jit_ir_t *irgen_append(jit_irgen_t *g)
 {
    if (g->func->nirs == g->bufsz) {
-      g->bufsz = MAX(g->bufsz * 2, 1024);
+      g->bufsz = MAX(g->bufsz * 2, 256);
       g->func->irbuf = xrealloc_array(g->func->irbuf, g->bufsz,
                                       sizeof(jit_ir_t));
    }
@@ -4946,7 +4946,11 @@ static void irgen_op_instance_name(jit_irgen_t *g, mir_value_t n)
 static void irgen_op_bind_external(jit_irgen_t *g, mir_value_t n)
 {
    jit_value_t locus = irgen_get_arg(g, n, 0);
-   jit_handle_t handle = irgen_get_handle(g, n, 1);
+   mir_value_t scope = mir_get_arg(g->mu, n, 1);
+
+   jit_handle_t handle = JIT_HANDLE_INVALID;
+   if (!mir_is_null(scope))
+      handle = irgen_get_handle(g, n, 1);
 
    j_send(g, 0, locus);
    j_send(g, 1, jit_value_from_handle(handle));
@@ -8457,11 +8461,8 @@ void jit_irgen(jit_func_t *f, mir_unit_t *mu)
       jit_delete_nops(f);
    }
 
-   if (f->nirs < g->bufsz) {
-      // Nothing is appended after this point and the buffer can be
-      // much larger than the code in a design with many small units
+   if (f->nirs < g->bufsz / 2)
       f->irbuf = xrealloc_array(f->irbuf, MAX(f->nirs, 1), sizeof(jit_ir_t));
-   }
 
    // Function can be executed immediately after this store
    store_release(&(f->state), JIT_FUNC_READY);
