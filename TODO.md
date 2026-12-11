@@ -64,14 +64,10 @@ with a small example.
 
 Own tests are in test/regress/svcrv* and test/regress/crv*.
 
-- Signed constants and unsigned operands in a constraint (IEEE 1800-2017 11.8.2): a negative constant compared
-  with a wider unsigned random variable is taken as a 32 bit value that is zero-extended, so `t == -1` on a
-  `rand bit [63:0] t` gives `64'h0000_0000_ffff_ffff` instead of all ones, and `t > -2` allows values below
-  `64'hffff_ffff_ffff_fffe`.  The same comparisons in procedural code are right, and the `dist` of a constraint is
-  converted correctly.
-- A constraint can look up a member of an element of a parameter array of packed structures with a random
-  index (the table is passed to the solver each time randomize() is called).  With unpacked structures in the
-  parameter array the solved values do not satisfy the constraint and no error is given; use packed structures.
+- The values of a `dist` known before solving are evaluated on their own and converted to the type of the
+  variable (`-1` in the dist of a 64 bit unsigned variable is `64'h0000_0000_ffff_ffff`), while the other
+  operators of a constraint evaluate an expression such as `-1` in the size and signedness of the context
+  (IEEE 1800-2017 11.8.2: all ones).  A dist whose weights or bounds depend on random variables uses the latter.
 - A class may have more than 64 rand properties, but only the first 64 have a rand_mode bit: the others are
   always random and rand_mode() on one of them is a sorry ("rand_mode of the property ... which is not among
   the first 64 rand properties of its class").
@@ -92,7 +88,7 @@ Own tests are in test/regress/svcrv* and test/regress/crv*.
 
 See GATE-LEVEL.md.
 
-- Module path delays in a Verilog module instantiated from VHDL are ignored.
+- Module path delays in a Verilog module instantiated from VHDL are ignored, with one warning for each module.
 - A module path delay to an `inout` port, or with a condition that reads anything other than input ports,
   constants and whole nets and variables of the module (for example an element of a memory), is ignored with a
   warning.
