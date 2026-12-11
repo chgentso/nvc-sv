@@ -1,287 +1,202 @@
 # nvc-sv
 
-nvc-sv is a fork of the [NVC](https://github.com/nickg/nvc) VHDL compiler
-and simulator that adds SystemVerilog support, including enough of the
-language and its libraries to run UVM test benches, next to the VHDL
-simulator.  It is based on nvc 1.24-devel; the version of the toolchain
-is 0.22.0 (the first line of `nvc-sv --version` starts with
-`nvc-sv 0.22.0 (based on nvc 1.24-devel)`).
+nvc-sv is a VHDL and SystemVerilog compiler and simulator that runs UVM
+test benches and mixed-language designs.  It is a fork of
+[nvc](https://github.com/nickg/nvc) by Nick Gasson and keeps all of its
+VHDL support; this README describes nvc-sv.
 
-What nvc-sv adds over nvc:
+nvc-sv uses [LLVM](https://llvm.org/) to compile designs to native code.
+It is not a synthesis tool: it implements the simulation behaviour of
+IEEE 1076 (VHDL) and IEEE 1800 (SystemVerilog).
 
-- SystemVerilog, including classes, interfaces, functional coverage
-  (`covergroup`), constrained random (with an exact uniform BDD/SAT
-  solver) and assertions, and UVM 1.2 (a precompiled library is bundled,
-  with UVM's DPI routines built in).
-- Mixed VHDL and Verilog designs, with one hierarchy and VHDL external
-  names into SystemVerilog.
-- Simulation speed-ups: compiled RTL islands (with speculative two-state
-  islands on by default), a fast SystemVerilog engine (`--sv-engine=auto`),
-  reduced signal visibility (`--access=auto`), opt-in two-state mode
-  (`--2state`) and multi-threading (`--threads`), parallel elaboration
-  lowering with persisted MIR, and a persistent AOT LLVM JIT cache.
-- DPI-C (including packed vectors of arbitrary width and arrays), an
-  extended VPI and several VHPI/VPI plugins.
-- SVA and PSL, VHDL-2019 additions (nested packages, generic protected
-  types, composite protected/file types, anonymous interface types),
-  code coverage for Verilog and mixed designs, lint, a schematic netlist
-  writer (Yosys JSON with `--evidence` for clock-domain analysis),
-  `--scan` (`--symbols`, `--fsm`, `--recover`) for editors, and hooks
-  for debuggers and the Surfer waveform viewer.
-- A Windows x64 port (MSYS2) and a container image
-  (`ghcr.io/chgentso/nvc-sv`).
+## Main features
 
-The full list is in [FORK.md](FORK.md).  Known limits are in
-[TODO.md](TODO.md) and the changes of each version in [NEWS.md](NEWS.md).
+- SystemVerilog and UVM 1.2 out of the box: precompiled UVM library, UVM's DPI routines built in.
+- Mixed VHDL and SystemVerilog in one hierarchy, instantiated in either direction.
+- Constrained random (`randomize()`, `rand`/`randc`, `soft`, `dist`) with an exact uniform solver.
+- SystemVerilog assertions (concurrent and immediate) and PSL.
+- Functional coverage (`covergroup`) and code coverage for VHDL, Verilog and mixed designs.
+- Fast simulation: compiled RTL islands and a fast SystemVerilog engine, chosen automatically.
+- Gate-level netlists with `specify` path delays, timing checks and SDF back-annotation.
+- VHDL-1993 to VHDL-2019, including VHDL-2019 interfaces, nested packages and generic protected types.
+- DPI-C, VPI and VHPI for C models and frameworks such as cocotb; VUnit, OSVVM and UVVM work too.
+- Live waveforms and debugging with the Surfer fork and the nvc-sv IDE for VS Code.
+- Lint (`--lint`) and JSON output of design units, symbols and netlists for editors.
 
-Naming, environment and folders:
+The full list is in [FORK.md](FORK.md), the changes of each release in
+[NEWS.md](NEWS.md) and the known limits in [TODO.md](TODO.md).
 
-- The program is called `nvc-sv`, so it can be installed next to an
-  upstream nvc, even in the same prefix.  Its files live in `lib/nvc-sv`,
-  `libexec/nvc-sv`, `share/nvc-sv` and `include/nvc-sv`, the manual page
-  is `nvc-sv(1)` and the pkg-config file is `nvc-sv.pc`.  An installed tree
-  can be moved: the program finds its libraries relative to itself.
-- Libraries installed with `nvc-sv --install` go to `~/.nvc-sv/lib`, not
-  `~/.nvc/lib`.
-- Every environment variable `NVC_<NAME>` may also be given as
-  `NVC_SV_<NAME>`, which takes precedence.
-- When the program is started through a link called `nvc`, `--version`
-  prints the upstream format (`nvc 1.24-devel (nvc-sv 0.22.0)`) so that
-  tools that parse it, such as VUnit and cocotb, keep working.  The build
-  tree contains such a link, `bin/nvc`.
+## Installing
 
-The folder table is in [FORK.md](FORK.md).
+Binary releases of the full toolchain (simulator, precompiled UVM,
+Surfer, language server and debugger) are on the
+[nvc-sv-packaging releases page](https://gitlab.com/cgentsos/nvc-sv-packaging/-/releases):
+a Linux AppImage and tarball, a Windows zip, and VS Code extension
+packages (`.vsix`) for Linux and Windows.  Simulator-only archives are
+on the [releases page of this repository](https://github.com/chgentso/nvc-sv/releases).
 
-The VS Code extension, language server and debug adapter are in
-[nvc-sv-ide](https://gitlab.com/cgentsos/nvc-sv-ide).  The waveform
-viewer is the [Surfer fork](https://gitlab.com/cgentsos/surfer).
-Downloads are published at
-[nvc-sv-packaging](https://gitlab.com/cgentsos/nvc-sv-packaging), not on
-the Releases page of this repository.  How upstream changes are merged
-is described in [MERGING.md](MERGING.md).
+A container image is published as `ghcr.io/chgentso/nvc-sv`:
 
-To build, follow the instructions under "Installing" below, using the
-branch `nvc-sv` of this repository; the executable is `bin/nvc-sv` in the
-build directory.  The upstream text below describes `nvc`: read it with
-`nvc-sv` for the program name and the library folder above.
+    docker run --rm -v "$PWD":/work ghcr.io/chgentso/nvc-sv nvc-sv -a tb.vhd -e tb -r
 
-## Upstream README
+### Building from source
 
-### Synopsis
+nvc-sv needs a C and C++ compiler, autotools, pkg-config, Flex, LLVM
+(8 or later; development uses LLVM 23), zlib, libffi and libzstd.
+libdw (stack traces), check (unit tests) and Tcl with readline
+(`--enable-tcl`) are optional.  SystemVerilog support is always built.
 
-NVC is a [VHDL](https://en.wikipedia.org/wiki/VHDL) compiler and
-simulator.
+On Debian or Ubuntu:
 
-NVC supports almost all of VHDL-2008 with the exception of PSL, and it
-has been successfully used to simulate several real-world designs.
-Experimental support for Verilog and VHDL-2019 is under development.
+    sudo apt-get install build-essential automake autoconf flex check \
+      llvm-dev pkg-config zlib1g-dev libdw-dev libffi-dev libzstd-dev
 
-NVC has a particular emphasis on simulation performance and uses
-[LLVM](https://llvm.org/) to compile VHDL to native machine code.
-
-NVC is not a synthesizer.  That is, it does not output something that
-could be used to program an FPGA or ASIC.  It implements only the
-simulation behaviour of the language as described by the [IEEE
-1076](https://standards.ieee.org/standard/1076-2019.html) standard.
-
-NVC supports popular verification frameworks including
-[OSVVM](https://osvvm.org/), [UVVM](https://www.uvvm.org/),
-[VUnit](https://vunit.github.io/) and [cocotb](https://www.cocotb.org/).
-See [below](#vendor-libraries) for installation instructions.
-
-### Usage
-
-Simulating a VHDL hardware design involves three steps: _analysing_ the
-source files; _elaborating_ the design; and _running_ the
-simulation.  This is analogous to compiling, linking, and executing a
-software program.  With NVC these steps are accomplished using the `-a`,
-`-e`, and `-r` commands:
-
-    $ nvc -a my_design.vhd my_tb.vhd
-    $ nvc -e my_tb
-    $ nvc -r my_tb
-
-Or more succinctly, as a single command:
-
-    $ nvc -a my_design.vhd my_tb.vhd -e my_tb -r
-
-Where `my_tb` is the name of the top-level test-bench entity.
-
-The full manual can be read after installation using `man nvc` or
-[online](https://www.nickg.me.uk/nvc/manual.html).
-
-### License
-
-This program is [free
-software](https://www.gnu.org/philosophy/free-sw.en.html) distributed
-under the terms of the GNU General Public License version 3 or later.
-You may use, modify, and redistribute the program as you wish but if you
-distribute modifications you must preserve the license text and
-copyright notices, and also make the modified source code available to
-your users.
-
-The source files for the IEEE standard libraries are included in the
-repository.  These were originally provided under a proprietary license
-that forbid distribution of modifications, but in 2019 were relicensed
-under Apache 2.0.  Freely redistributable versions of the 1993 libraries
-were made by editing and removing declarations from the 2019 libraries,
-and so are also licensed under Apache 2.0.  Certain VHDL libraries
-developed specifically for NVC under `lib/nvc` and `lib/std` are also
-licensed under Apache 2.0.  See the individual files for details.
-
-The VITAL libraries are distributed under `lib/vital`.  These were
-derived from draft copies of the packages freely available on the
-internet.  The license status of these is unclear as the final text is
-part of the VITAL standard which must be purchased from the IEEE.  If
-you are packaging this program for a distribution with strict free
-software requirements you should strip these files from the tarball and
-configure with `--disable-vital`.
-
-### Installing
-
-NVC is developed under GNU/Linux and is regularly tested on macOS and
-Windows under MSYS2.
-
-On macOS NVC can be installed with `brew install nvc`.  NVC is also
-packaged for [FreeBSD](https://www.freshports.org/cad/nvc),
-[Gentoo](https://packages.gentoo.org/packages/sci-electronics/nvc), Arch
-Linux [AUR](https://aur.archlinux.org/packages/nvc), and [several other
-distributions](https://repology.org/project/nvc/versions).  A Windows
-installer is available from the [releases
-page](https://github.com/nickg/nvc/releases/) and can be installed using
-[winget](https://learn.microsoft.com/en-us/windows/package-manager/winget/)
-with `winget install NickGasson.NVC`.  Users of systems without existing
-packages should build from source.
-
-For testing in GitHub Actions use
-[setup-nvc](https://github.com/marketplace/actions/setup-nvc).  There is
-also a Docker image
-[ghcr.io/nickg/nvc](https://github.com/nickg/nvc/pkgs/container/nvc) for
-other CI environments.
-
-NVC has both a release branch and a development master branch. The
-master branch should be stable enough for day-to-day use and has
-comprehensive regression tests, but the release branch is more suitable
-for third party packaging.  The latest released version is
-[1.23.0](https://github.com/nickg/nvc/releases/tag/r1.23.0).
-Significant changes since the last release are detailed in
-[NEWS.md](NEWS.md).
-
-If you are building from a Git clone rather than a released tarball you
-first need to generate the configure script using:
-
-    ./autogen.sh
-
-In-tree builds are not supported so create a separate build directory:
-
-    mkdir build && cd build
-
-Finally build and install using the standard autotools steps:
-
-    ../configure
-    make
-    sudo make install
-
-To use a specific version of LLVM add `--with-llvm=/path/to/llvm-config`
-to the configure command.  The minimum supported LLVM version is 8.0.
-Versions between 8 and 21 have all been tested.
-
-NVC also depends on Flex to generate the lexical analyser.
-
-On a Debian derivative the following should be sufficient to install all
-required dependencies:
-
-    sudo apt-get install build-essential automake autoconf \
-      flex check llvm-dev pkg-config zlib1g-dev libdw-dev \
-      libffi-dev libzstd-dev
-
-On `rpm` based distributions, the following can be installed to fulfill
-required dependencies:
+On Fedora or other `rpm` based distributions:
 
     sudo dnf install autoconf automake flex check llvm-devel libffi-devel \
       zlib-ng-compat-devel libzstd-devel elfutils-devel
 
-Only the MSYS2 environment on Windows is supported.  The "Clang x64"
-environment should be used because it supports native Windows
-thread-local storage unlike the GCC-based environments.  The required
-dependencies can be installed with:
+On Windows use the MSYS2 "Clang x64" environment:
 
-    pacman -S base-devel mingw-w64-clang-x86_64-{llvm,ncurses,libffi,check,pkgconf,zstd,autotools,clang,readline}
+    pacman -S base-devel mingw-w64-clang-x86_64-{llvm,ncurses,libffi,check,pkgconf,zstd,autotools,clang,readline,libsystre}
 
-[GTKWave](http://gtkwave.sourceforge.net/) or [Surfer](https://surfer-project.org/)
-can be used to view simulation waveforms.  For GTKWave, version 3.3.79 or later is
-required for the default FST format.
+Then build in a separate directory (in-tree builds are not supported):
 
-#### Testing
+    ./autogen.sh
+    mkdir build && cd build
+    ../configure
+    make
+    make install      # optional; bin/nvc-sv also runs from the build tree
 
-To run the regression tests:
+Use `--with-llvm=/path/to/llvm-config` to pick an LLVM version.
+`make check` runs the regression tests.  A source build does not include
+the precompiled UVM library; the release packages do.
 
-    make check
+### Names and folders
 
-The unit tests require the [check](https://libcheck.github.io/check/)
-library.
+The program is `nvc-sv`, so it can be installed next to upstream nvc.
+Its files are in `lib/nvc-sv`, `libexec/nvc-sv`, `share/nvc-sv` and
+`include/nvc-sv`; libraries installed with `nvc-sv --install` go to
+`~/.nvc-sv/lib`.  Every environment variable `NVC_<NAME>` can also be set
+as `NVC_SV_<NAME>`, which takes precedence.  For tools that look for a
+program called `nvc` (VUnit, cocotb), the build tree has a link
+`bin/nvc` and the release archives a link `compat/nvc`; started under
+that name, `--version` prints the upstream format.
 
-### Reporting bugs
+## Usage
 
-Report bugs to [nick@nickg.me.uk](mailto:nick+nvc@nickg.me.uk) or using
-the [GitHub issue tracker](https://github.com/nickg/nvc/issues).  Please
-include enough information to reproduce the problem, ideally with a
-small VHDL test case.  Issue
-[#412](https://github.com/nickg/nvc/issues/412) is a good example.
+Simulation has three steps: analyse (`-a`) the sources, elaborate (`-e`)
+the top-level unit and run (`-r`) it.  They can be given as one command:
 
-Please remember that this software is provided to you with NO WARRANTY
-and no expectation of support, but I will do my best to help with any
-issues you encounter.
+    nvc-sv -a counter.vhd counter_tb.vhd -e counter_tb -r
 
-### Contributing
+SystemVerilog and mixed designs work the same way; files ending in `.v`,
+`.sv` or `.svh` are read as Verilog:
 
-Patches can be sent as either pull requests on GitHub or by email using
-[git --send-email](https://git-send-email.io/).  Please note however
-that as this is purely a spare-time hobby project for me, I have limited
-time available to review patches.  All code submitted must follow the
-guidelines in [contrib/STYLE.md](contrib/STYLE.md).
+    nvc-sv -a alu.vhd alu_tb.sv -e alu_tb -r
 
-I will not accept patches that add new copyright owners under `src/`.
-This is to ensure there is clear legal ownership should, for example,
-the license need to be updated.  Significant contributors are instead
-listed in [THANKS.md](THANKS.md).
+The default VHDL standard is VHDL-2008; `--std=2019` (or `1993`, `2000`,
+`2002`) selects another.
 
-### Language Support
+A UVM test bench imports `uvm_pkg` from the precompiled library and only
+needs the include path of the UVM macros, which is
+`share/nvc-sv/uvm-src` in the release packages:
 
-VHDL standard revisions are commonly referred to by the year they were
-published.  For example IEEE 1076-2008 is known as VHDL-2008.  The
-default standard in NVC is currently VHDL-2008 but this can be changed
-with the `--std` argument.  For example `--std=1993` selects the
-VHDL-1993 standard.
+    nvc-sv -a -I<package>/share/nvc-sv/uvm-src my_uvm_tb.sv -e top -r +UVM_TESTNAME=my_test
 
-The 1993, 2000, and 2002 revisions of the standard are fully supported.
-Please raise bugs for any missing or incorrectly implemented features
-you encounter.  The current status of VHDL-2008 and VHDL-2019 support
-can be found on the [features](https://www.nickg.me.uk/nvc/features.html)
-page.
+`--wave` writes the waveforms of a run to an FST file (`--format=vcd`
+for VCD):
 
-##### VHPI
+    nvc-sv -a counter_tb.vhd -e counter_tb -r --wave
 
-The VHDL standard contains a comprehensive API called VHPI for
-interfacing with foreign code written in C or another language.  NVC
-implements a subset of VHPI sufficient for running
-[cocotb](https://www.cocotb.org/).  Refer to the
-[manual](https://www.nickg.me.uk/nvc/manual.html#VHPI) for more
-information.
+The manual is installed as `man nvc-sv`; `nvc-sv --help` lists the
+options.
 
-### Vendor Libraries
+### Libraries
 
-NVC provides scripts to compile popular verification frameworks and the
-simulation libraries of common FPGA vendors.
+`nvc-sv --install NAME` compiles verification frameworks and the
+simulation libraries of FPGA vendors into `~/.nvc-sv/lib`: `osvvm`,
+`uvvm`, `vunit`, `fmf` ([Free Model Foundry](https://freemodelfoundry.com/)),
+`vivado` and `xpm_vhdl` (Xilinx Vivado), `ise` (Xilinx ISE), `quartus`,
+`icecube2` and `libero`.
 
-* For [OSVVM](https://osvvm.org/) use `nvc --install osvvm`
-* For [UVVM](https://www.uvvm.org/) use `nvc --install uvvm`
-* For Xilinx ISE use `nvc --install ise`
-* For Xilinx Vivado use `nvc --install vivado` and additionally `nvc
-  --install xpm_vhdl` if you require simulation models of the XPM macros
-* For Altera Quartus use `nvc --install quartus`
-* For Lattice iCEcube2 use `nvc --install icecube2`
-* For [Free Model Foundry](https://freemodelfoundry.com/) common
-  packages use `nvc --install fmf`
+## Waveforms and the IDE
 
-The libraries will be installed under `~/.nvc/lib`.
+The [Surfer fork](https://gitlab.com/cgentsos/surfer) (branch `nvc-sv`)
+is the waveform viewer made for nvc-sv.  Besides FST and VCD files it can
+connect to a running simulation: `nvc-sv -r --surfer TOP` starts Surfer
+attached to the run.  From Surfer you can run, pause, step by time step
+or delta cycle, run until a time or condition, restart after a rebuild,
+set breakpoints, force and release signals, see the drivers and loads of
+a signal, and view transaction recordings next to the waves.
+
+The [nvc-sv IDE](https://gitlab.com/cgentsos/nvc-sv-ide) is a VS Code
+extension that bundles the simulator and Surfer with a language server,
+a debugger and a project runner: projects, tests, waves, lint, coverage
+and schematics inside VS Code.  Its `.vsix` packages are on the
+[releases page](https://gitlab.com/cgentsos/nvc-sv-packaging/-/releases).
+
+Any other FST or VCD viewer can read the files written by `--wave`.
+
+## Language support
+
+**VHDL.**  The 1993, 2000, 2002, 2008 and 2019 revisions are supported
+(`--std`; VHDL-2008 is the default).  VHDL-2019 support includes
+interfaces with mode views, conditional analysis, generic and composite
+protected types, nested packages, generic-mapped package headers,
+sequential block statements, extended ranges, 64-bit `integer`, and the
+`STD.ENV` additions (directories, date and time, call paths, assertion
+and PSL queries).  PSL is supported in VHDL-2008 and VHDL-2019, as
+verification units and as comments with `--psl`.
+
+**SystemVerilog.**  The front end follows IEEE 1800-2017: modules,
+interfaces and modports, programs, packages, classes with parameters and
+virtual methods, generate, `bind`, `config`, clocking blocks, `fork` and
+`join` variants, queues, dynamic and associative arrays, structures and
+unions, enumerations and constrained random.  Verilog-2001 sources,
+user-defined primitives, `specify` blocks and SDF annotation of
+gate-level netlists are supported ([GATE-LEVEL.md](GATE-LEVEL.md)).  UVM
+1.2 compiles and runs, and is shipped precompiled in the release
+packages.
+
+**Assertions.**  SystemVerilog concurrent and immediate assertions
+(sequences, properties, `assert`, `assume`, `cover`, `expect`) and PSL
+in VHDL.
+
+**Coverage.**  `--cover` collects statement, branch, toggle and other
+code coverage for VHDL, Verilog and mixed designs, plus assertion and
+functional coverage (`covergroup`, PSL and SVA `cover`).  Databases can
+be merged, reported as HTML or exported as XML, JSON or Cobertura.
+
+**Foreign interfaces.**  DPI-C (`--sv-lib`), a subset of VPI including
+the SystemVerilog class model, and a subset of VHPI.  Plugins are loaded
+with `--load`.
+
+SystemVerilog support is large but still evolving.  The known limits are
+listed in [TODO.md](TODO.md).
+
+## Reporting bugs
+
+Please report bugs on the
+[nvc-sv issue tracker](https://github.com/chgentso/nvc-sv/issues), with
+the output of `nvc-sv --version` and, ideally, a small test case that
+shows the problem.
+
+## Contributing
+
+Issues and pull requests on this repository are welcome.  Code follows
+[contrib/STYLE.md](contrib/STYLE.md).  The copyright headers of files
+under `src/` stay with Nick Gasson, so that upstream nvc can take any
+patch it wants; contributors are listed in [THANKS.md](THANKS.md).
+
+## Licence
+
+nvc-sv is free software under the GNU General Public License version 3
+or later (see [COPYING](COPYING)).
+
+The IEEE standard library sources are under the Apache 2.0 licence, as
+are the libraries under `lib/nvc` and `lib/std`; see the individual
+files.  The VITAL libraries under `lib/vital` were derived from draft
+copies of the packages and their licence status is unclear: packagers
+with strict free software requirements can remove them and configure
+with `--disable-vital`.
