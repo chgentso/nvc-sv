@@ -101,7 +101,11 @@ static PLI_INT32 at_10ns(p_cb_data cb)
    check_handle(actual);
    fail_unless(vpi_compare_objects(actual, ifs));
    vpiHandle p2 = vpi_test_lookup("vpi11.u_sub.p[2]");
-   check_string(vpi_get_str(vpiFullName, p2), "vpi11.ifs[2]");
+   check_int(vpi_get(vpiType, p2), vpiRefObj);
+   check_string(vpi_get_str(vpiFullName, p2), "vpi11.u_sub.p[2]");
+   vpiHandle p2a = vpi_handle(vpiActual, p2);
+   check_handle(p2a);
+   check_string(vpi_get_str(vpiFullName, p2a), "vpi11.ifs[2]");
 
    // The compilation-unit scope
    vpiHandle unit = vpi_handle_by_name("$unit::vpi11_unit_param", NULL);

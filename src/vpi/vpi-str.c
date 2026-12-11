@@ -66,6 +66,7 @@ const char *vpi_type_str(PLI_INT32 type)
    case vpiInterfaceArray: return "vpiInterfaceArray";
    case vpiModport: return "vpiModport";
    case vpiRefObj: return "vpiRefObj";
+   case vpiIODecl: return "vpiIODecl";
    case vpiLongIntVar: return "vpiLongIntVar";
    case vpiShortIntVar: return "vpiShortIntVar";
    case vpiIntVar: return "vpiIntVar";

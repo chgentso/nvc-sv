@@ -316,8 +316,13 @@ typedef struct {
    const char      *name;
    const char      *fullname;
    int64_t          index;     // First index of an array of interface ports
+   int64_t          right;     // Last index of an array of interface ports
+   int64_t          elem;      // Index of an element of such an array
    bool             is_array;
-} c_misc;    // vpiRefObj, vpiModport and vpiGate
+   bool             is_elem;   // A reference to one element of the array
+   c_vpiObject     *expr;      // The object an IO declaration declares
+   vpiObjectList    elems;     // References to elements created so far
+} c_misc;    // vpiRefObj, vpiModport, vpiGate and vpiIODecl
 
 typedef struct {
    c_vpiObject  object;
@@ -723,6 +728,7 @@ static c_misc *is_misc(c_vpiObject *obj)
    case vpiRefObj:
    case vpiModport:
    case vpiGate:
+   case vpiIODecl:
       return container_of(obj, c_misc, object);
    default:
       return NULL;
@@ -2215,6 +2221,21 @@ static void vpi_lazy_scopes(c_vpiObject *obj)
    }
 }
 
+static c_vpiObject *vpi_io_decl(c_abstractScope *s, vlog_node_t where,
+                                const char *name, c_vpiObject *expr)
+{
+   // The IO declaration of a port (IEEE 1800-2017 37.13), which holds the
+   // declared range of an array of interface ports
+
+   c_misc *m = new_object(sizeof(c_misc), vpiIODecl);
+   m->object.loc = *vlog_loc(where);
+   m->scope = s;
+   m->where = where;
+   m->name  = name;
+   m->expr  = expr;
+   return &(m->object);
+}
+
 static void vpi_lazy_misc(c_vpiObject *obj)
 {
    c_abstractScope *s = is_abstractScope(obj);
@@ -2247,6 +2268,7 @@ static void vpi_lazy_misc(c_vpiObject *obj)
             }
 
             vpi_list_push(&(s->misc.list), &(p->object));
+            vpi_list_push(&(s->misc.list), vpi_io_decl(s, d, p->name, p->low));
          }
          break;
       case V_IFACE_PORT:
@@ -2263,6 +2285,8 @@ static void vpi_lazy_misc(c_vpiObject *obj)
                m->name  = vpi_name_str(istr(vlog_ident(d)), false);
 
                vpi_list_push(&(s->misc.list), &(m->object));
+               vpi_list_push(&(s->misc.list),
+                             vpi_io_decl(s, d, m->name, &(m->object)));
                break;
             }
 
@@ -2274,9 +2298,12 @@ static void vpi_lazy_misc(c_vpiObject *obj)
             m->where   = d;
             m->is_array = true;
             m->index   = left;
+            m->right   = right;
             m->name    = vpi_name_str(istr(vlog_ident(d)), false);
 
             vpi_list_push(&(s->misc.list), &(m->object));
+            vpi_list_push(&(s->misc.list),
+                          vpi_io_decl(s, d, m->name, &(m->object)));
          }
          break;
       case V_MODPORT:
@@ -4187,7 +4214,9 @@ static c_vpiObject *vpi_actual_iface(c_misc *m)
       return NULL;
 
    ident_t id = NULL;
-   if (m->is_array)
+   if (m->is_elem)
+      id = ident_sprintf("%s[%"PRIi64"]", istr(vlog_ident(m->where)), m->elem);
+   else if (m->is_array)
       id = ident_sprintf("%s[%"PRIi64"]", istr(vlog_ident(m->where)), m->index);
 
    tree_t target = vlog_iface_port_target(s->rtscope->where, m->where, id);
@@ -4218,6 +4247,64 @@ static c_vpiObject *vpi_actual_iface(c_misc *m)
    }
 
    return NULL;
+}
+
+static c_misc *vpi_iface_port_array(c_vpiObject *obj)
+{
+   // An array of interface ports, also through its IO declaration
+
+   c_misc *m = is_misc(obj);
+   if (m != NULL && m->object.type == vpiIODecl && m->expr != NULL)
+      m = is_misc(m->expr);
+
+   return m != NULL && m->object.type == vpiRefObj && m->is_array ? m : NULL;
+}
+
+static int64_t vpi_iface_port_count(c_misc *m)
+{
+   int64_t count = 1;
+   const int nranges = vlog_ranges(m->where);
+   for (int i = 0; i < nranges; i++) {
+      int64_t left, right;
+      if (!vlog_bounds(vlog_range(m->where, i), &left, &right))
+         return 0;
+      count *= llabs(left - right) + 1;
+   }
+
+   return count;
+}
+
+static c_vpiObject *vpi_iface_port_elem(c_misc *m, int64_t index)
+{
+   // The reference to the element of an array of interface ports at its
+   // declared index, which may be connected to any element of the actual
+   // array as the elements are connected by position (IEEE 1800-2017
+   // 23.3.3.5)
+
+   assert(m->is_array);
+
+   if (index < MIN(m->index, m->right) || index > MAX(m->index, m->right))
+      return NULL;
+
+   for (int i = 0; i < m->elems.count; i++) {
+      c_misc *e = is_misc(m->elems.items[i]);
+      if (e->elem == index)
+         return &(e->object);
+   }
+
+   c_misc *e = new_object(sizeof(c_misc), vpiRefObj);
+   e->object.loc = m->object.loc;
+   e->scope   = m->scope;
+   e->where   = m->where;
+   e->is_elem = true;
+   e->elem    = index;
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   tb_printf(tb, "%s[%"PRIi64"]", m->name, index);
+   e->name = vpi_intern(tb_get(tb));
+
+   vpi_list_push(&(m->elems), &(e->object));
+   return &(e->object);
 }
 
 static int64_t vpi_scope_index(c_abstractScope *s)
@@ -7134,6 +7221,18 @@ vpiHandle vpi_handle(PLI_INT32 type, vpiHandle refHandle)
          if (r != NULL)
             return user_handle_for(type == vpiLeftRange ? r->left : r->right);
 
+         c_misc *pa = vpi_iface_port_array(obj);
+         if (pa != NULL) {
+            c_constant *con = build_int_constant(
+               type == vpiLeftRange ? pa->index : pa->right);
+            return user_handle_for(&(con->expr.object));
+         }
+
+         // Otherwise the range of an IO declaration is that of its object
+         c_misc *io = is_misc(obj);
+         if (io != NULL && io->object.type == vpiIODecl && io->expr != NULL)
+            obj = io->expr;
+
          c_scopeArray *sa = is_scopeArray(obj);
          int64_t sleft, sright;
          if (sa != NULL && vpi_scope_array_bounds(sa, &sleft, &sright)) {
@@ -7218,6 +7317,10 @@ vpiHandle vpi_handle(PLI_INT32 type, vpiHandle refHandle)
 
    case vpiExpr:
       {
+         c_misc *io = is_misc(obj);
+         if (io != NULL && io->object.type == vpiIODecl)
+            return io->expr != NULL ? user_handle_for(io->expr) : NULL;
+
          c_port *p = is_port(obj);
          return p != NULL && p->low != NULL ? user_handle_for(p->low) : NULL;
       }
@@ -7230,7 +7333,10 @@ vpiHandle vpi_handle(PLI_INT32 type, vpiHandle refHandle)
 static c_vpiObject *vpi_select_index(c_vpiObject *obj, int64_t index)
 {
    c_misc *ref = is_misc(obj);
-   if (ref != NULL && obj->type == vpiRefObj) {
+   if (ref != NULL && obj->type == vpiRefObj && ref->is_array
+       && vlog_ranges(ref->where) == 1)
+      return vpi_iface_port_elem(ref, index);
+   else if (ref != NULL && obj->type == vpiRefObj) {
       c_vpiObject *actual = vpi_actual_iface(ref);
       return actual != NULL && is_scopeArray(actual) != NULL
          ? vpi_select_index(actual, index) : NULL;
@@ -7375,7 +7481,9 @@ static c_vpiObject *vpi_find_child(c_vpiObject *parent, const char *path,
 
       vpiObjectList *misc = expand_lazy_list(parent, &(s->misc));
       for (int i = 0; i < misc->count; i++) {
-         if (best == NULL || is_port(misc->items[i]) == NULL)
+         if (misc->items[i]->type == vpiIODecl)
+            continue;   // Has the name of its port
+         else if (best == NULL || is_port(misc->items[i]) == NULL)
             vpi_consider(misc->items[i], path, &best, &bestlen);
       }
    }
@@ -7580,6 +7688,7 @@ static bool init_iterator(c_iterator *it, PLI_INT32 type, c_vpiObject *obj)
       case vpiRefObj:
       case vpiGate:
       case vpiPrimitive:
+      case vpiIODecl:
          {
             vpiObjectList *misc = expand_lazy_list(obj, &(s->misc));
             for (int i = 0; i < misc->count; i++) {
@@ -7604,6 +7713,20 @@ static bool init_iterator(c_iterator *it, PLI_INT32 type, c_vpiObject *obj)
          break;
       }
    }
+   else if (vpi_iface_port_array(obj) != NULL && type == vpiRange) {
+      c_misc *m = vpi_iface_port_array(obj);
+      const int nranges = vlog_ranges(m->where);
+      for (int i = 0; i < nranges; i++) {
+         int64_t left, right;
+         if (vlog_bounds(vlog_range(m->where, i), &left, &right))
+            vpi_list_push(&filtered, vpi_range_object(
+                             &(build_int_constant(left)->expr.object),
+                             &(build_int_constant(right)->expr.object)));
+      }
+   }
+   else if (is_misc(obj) != NULL && obj->type == vpiIODecl
+            && is_misc(obj)->expr != NULL && type == vpiRange)
+      return init_iterator(it, type, is_misc(obj)->expr);
    else if (is_scopeArray(obj) != NULL && type == vpiRange) {
       int64_t left, right;
       if (vpi_scope_array_bounds(is_scopeArray(obj), &left, &right))
@@ -8042,12 +8165,58 @@ PLI_INT32 vpi_get(PLI_INT32 property, vpiHandle object)
    }
 
    c_misc *m = is_misc(obj);
-   if (m != NULL) {
+   if (m != NULL && m->object.type == vpiIODecl) {
+      switch (property) {
+      case vpiDirection:
+         if (vlog_kind(m->where) != V_PORT_DECL)
+            return vpiNoDirection;
+
+         switch (vlog_subkind(m->where)) {
+         case V_PORT_INPUT:  return vpiInput;
+         case V_PORT_OUTPUT: return vpiOutput;
+         case V_PORT_INOUT:  return vpiInout;
+         default:            return vpiNoDirection;
+         }
+      case vpiSize:
+         if (vpi_iface_port_array(obj) != NULL)
+            return vpi_iface_port_count(vpi_iface_port_array(obj));
+         else if (m->expr != NULL && is_abstractDecl(m->expr) != NULL)
+            return vpi_get_decl(vpiSize, is_abstractDecl(m->expr));
+         else if (vlog_kind(m->where) == V_PORT_DECL)
+            return vlog_size(vlog_type(m->where));
+         else
+            return 1;
+      case vpiScalar:
+      case vpiVector:
+         if (m->expr != NULL && is_valueDecl(m->expr) != NULL) {
+            const PLI_INT32 r =
+               vpi_get_decl(property, is_abstractDecl(m->expr));
+            if (r != vpiUndefined - 1)
+               return r;
+         }
+         return 0;
+      case vpiArray:
+         return vpi_iface_port_array(obj) != NULL;
+      case vpiLineNo:
+         return m->object.loc.first_line;
+      }
+   }
+   else if (m != NULL) {
       switch (property) {
       case vpiPortType:
          return m->object.type == vpiRefObj ? vpiInterfacePort : vpiUndefined;
       case vpiDirection:
          return vpiNoDirection;
+      case vpiSize:
+         if (m->object.type == vpiRefObj && m->is_array)
+            return vpi_iface_port_count(m);
+         else if (m->object.type == vpiRefObj)
+            return 1;
+         break;
+      case vpiArray:
+         if (m->object.type == vpiRefObj)
+            return m->is_array;
+         break;
       case vpiHasActual:
          return m->object.type == vpiRefObj && vpi_actual_iface(m) != NULL;
       }
@@ -8577,7 +8746,8 @@ PLI_INT32 vpi_compare_objects(vpiHandle object1, vpiHandle object2)
 
    c_misc *ma = is_misc(a), *mb = is_misc(b);
    if (ma != NULL && mb != NULL)
-      return ma->where == mb->where && ma->scope == mb->scope;
+      return ma->where == mb->where && ma->scope == mb->scope
+         && ma->is_elem == mb->is_elem && ma->elem == mb->elem;
 
    c_port *pa = is_port(a), *pb = is_port(b);
    if (pa != NULL && pb != NULL)

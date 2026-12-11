@@ -57,6 +57,9 @@ with a small example.
   error and the assertion is not checked.
 - Conditional compilation with an expression (`` `ifdef (A && B) ``, IEEE 1800-2023 22.6) is a sorry.
 - randsequence: a recursive production and `rand join` of more than three productions are a sorry.
+- VPI: an element of an array of interface ports with more than one unpacked dimension (`sv_if p[2][3]`)
+  cannot be selected through the port (`vpi_handle_by_index`, `p[1][2]` in `vpi_handle_by_name`); the
+  port's `vpiActual` and its IO declaration's range (first dimension) are available.
 - Covergroups: a sized array of transition bins (`bins t[2] = (1 => 2), (3 => 4);`) and a few other rare bin
   forms are a sorry naming the form.
 
