@@ -293,8 +293,29 @@ static tree_t elab_pick_arch(tree_t entity, const loc_t *loc,
    return arch;
 }
 
+static tree_t elab_generic_actual(tree_t g, tree_t value)
+{
+   // An omitted constant generic takes its default value, which is what
+   // elab_fold_generics folds the instance with, so it is the same
+   // instance as one that maps the generic to that literal and different
+   // from one that maps it to an expression that cannot be folded
+   if (tree_kind(value) != T_OPEN || tree_class(g) != C_CONSTANT)
+      return value;
+
+   tree_t def = NULL;
+   if (tree_flags(g) & TREE_F_VITAL)
+      def = vital_override_generic(g);
+
+   if (def == NULL && tree_has_value(g))
+      def = tree_value(g);
+
+   return def != NULL && is_literal(def) ? def : value;
+}
+
 static uint32_t elab_hash_vhdl_generic(tree_t g, tree_t value)
 {
+   value = elab_generic_actual(g, value);
+
    uint32_t h = ident_hash(tree_ident(g));
 
    switch (tree_class(g)) {
@@ -429,6 +450,9 @@ static uint32_t elab_hash_inst(const void *key)
 
 static bool elab_cmp_vhdl_generic(tree_t g, tree_t a, tree_t b)
 {
+   a = elab_generic_actual(g, a);
+   b = elab_generic_actual(g, b);
+
    switch (tree_class(g)) {
    case C_CONSTANT:
       return (!is_literal(a) && !is_literal(b)) || same_tree(a, b);

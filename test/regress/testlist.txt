@@ -4025,3 +4025,4 @@ vhpi43          shell
 gendef3         normal,2008
 assert_en2      normal,2019
 nullrange1      normal,2008
+gendef4         normal,2008
