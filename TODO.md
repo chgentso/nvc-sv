@@ -64,10 +64,6 @@ with a small example.
 
 Own tests are in test/regress/svcrv* and test/regress/crv*.
 
-- The values of a `dist` known before solving are evaluated on their own and converted to the type of the
-  variable (`-1` in the dist of a 64 bit unsigned variable is `64'h0000_0000_ffff_ffff`), while the other
-  operators of a constraint evaluate an expression such as `-1` in the size and signedness of the context
-  (IEEE 1800-2017 11.8.2: all ones).  A dist whose weights or bounds depend on random variables uses the latter.
 - A class may have more than 64 rand properties, but only the first 64 have a rand_mode bit: the others are
   always random and rand_mode() on one of them is a sorry ("rand_mode of the property ... which is not among
   the first 64 rand properties of its class").

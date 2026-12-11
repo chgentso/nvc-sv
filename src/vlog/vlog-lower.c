@@ -31635,11 +31635,17 @@ static mir_value_t vlog_crv_inside(vlog_gen_t *g, vlog_node_t v)
 }
 
 static mir_value_t vlog_crv_dist_bound(vlog_gen_t *g, vlog_node_t e,
-                                       bool is_signed)
+                                       unsigned width, bool is_signed)
 {
-   // A value in a dist of an unsigned variable is converted to unsigned
-   // before it is extended (IEEE 1800-2017 11.8.2), so -1 is 32'hffffffff
-   // for a 64 bit variable and not all ones
+   // A value of a dist follows the rules of an expression compared with
+   // the variable (IEEE 1800-2017 11.8.2): an operator such as the minus
+   // of 2**W-1 is evaluated in the size and signedness of the variable,
+   // so it is all ones for a 64 bit unsigned variable, while a simple
+   // signed operand is converted to unsigned before it is extended
+
+   if (vlog_crv_state_in_context(g, e, width, is_signed))
+      return vlog_crv_to_offset(
+         g, vlog_crv_context_value(g, e, width, is_signed));
 
    mir_value_t value = vlog_lower_rvalue(g, e);
    if (!is_signed && mir_is_vector(g->mu, value)) {
@@ -31895,7 +31901,7 @@ static mir_value_t vlog_crv_dist(vlog_gen_t *g, vlog_node_t v)
          lo = vlog_crv_int(g, is_signed ? INT64_MIN >> (64 - MIN(width, 64))
                            : 0);
       else
-         lo = vlog_crv_dist_bound(g, vlog_left(item), is_signed);
+         lo = vlog_crv_dist_bound(g, vlog_left(item), width, is_signed);
 
       mir_value_t hi = lo;
       if (vlog_has_right(item) && vlog_kind(vlog_right(item)) == V_DOLLAR)
@@ -31903,7 +31909,8 @@ static mir_value_t vlog_crv_dist(vlog_gen_t *g, vlog_node_t v)
                            : width >= 63 ? INT64_MAX
                            : (INT64_C(1) << width) - 1);
       else if (vlog_has_right(item))
-         hi = vlog_crv_dist_bound(g, vlog_right(item), is_signed);
+         hi = vlog_crv_dist_bound(g, vlog_right(item), width,
+                                   is_signed);
       mir_value_t weight =
          vlog_crv_to_offset(g, vlog_lower_rvalue(g, vlog_delay(item)));
 

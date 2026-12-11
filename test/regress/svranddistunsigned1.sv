@@ -1,6 +1,7 @@
-// The values of a dist for an unsigned variable are converted to unsigned
-// before they are extended to its width (IEEE 1800-2017 11.6 and 11.8.2): the
-// signed 32 bit value -1 is 32'hffffffff for a 64 bit variable, not all ones.
+// The values of a dist for an unsigned variable follow the rules of an
+// expression compared with it (IEEE 1800-2017 11.6.1 and 11.8.2): the
+// operands of 2**W-1 take the size and signedness of the 64 bit variable
+// before it is evaluated, so the value is all ones.
 class svranddistunsigned1_c;
   localparam int W = 64;
   rand bit [63:0] z, r;
@@ -18,9 +19,9 @@ module svranddistunsigned1;
       if (!o.randomize()) begin errs++; $error("randomize failed"); end
       else begin
         if (o.z === 64'h0) zlow++;
-        else if (o.z === 64'h00000000ffffffff) zhigh++;
+        else if (o.z === 64'hffffffffffffffff) zhigh++;
         else begin errs++; $error("z = %h", o.z); end
-        if (o.r < 1 || o.r > 64'hfffffffe) begin errs++; $error("r = %h", o.r); end
+        if (o.r < 1 || o.r > 64'hfffffffffffffffe) begin errs++; $error("r = %h", o.r); end
       end
     end
     if (zlow == 0 || zhigh == 0) begin errs++; $error("z low %0d high %0d", zlow, zhigh); end
