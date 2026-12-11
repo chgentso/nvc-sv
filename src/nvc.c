@@ -61,6 +61,7 @@
 #include <getopt.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <ctype.h>
 #include <assert.h>
 #include <sys/types.h>
@@ -117,7 +118,13 @@ static bool started_as_nvc(const char *argv0)
          base = p + 1;
    }
 
+#ifdef __MINGW32__
+   // File names are not case sensitive on Windows: tools that search the
+   // PATH may report nvc.EXE or NVC.exe
+   return strcasecmp(base, "nvc") == 0 || strcasecmp(base, "nvc.exe") == 0;
+#else
    return strcmp(base, "nvc") == 0 || strcmp(base, "nvc.exe") == 0;
+#endif
 }
 
 static int process_command(int argc, char **argv, cmd_state_t *state);
