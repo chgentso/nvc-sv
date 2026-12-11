@@ -1,0 +1,8 @@
+0ms+0: :clone1(test):n0@clone1_name(rtl):
+1ns+0: :clone1:c0:b:r1
+1ns+0: :clone1:u0:b:r1
+1ns+0: :clone1:u1:b:r1
+1ns+0: :clone1:u2:b:r1
+1ns+0: :clone1:c1:b:r1
+1ns+0: :clone1:g(1):c:b:r1
+1ns+0: :clone1:g(2):c:b:r1

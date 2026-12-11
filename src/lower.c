@@ -14706,6 +14706,10 @@ static vcode_reg_t lower_get_island_leaf_sig(lower_unit_t *lu, tree_t decl,
    return reg;
 }
 
+static tree_global_flags_t unit_registry_global_flags(unit_registry_t *ur,
+                                                      tree_t unit,
+                                                      tree_t primary);
+
 lower_unit_t *lower_instance(unit_registry_t *ur, lower_unit_t *parent,
                              cover_data_t *cover, cover_obj_t cscope,
                              tree_t block)
@@ -14750,9 +14754,8 @@ lower_unit_t *lower_instance(unit_registry_t *ur, lower_unit_t *parent,
       lower_put_vcode_obj(name, counters, lu);
    }
 
-   tree_global_flags_t gflags = tree_global_flags(unit);
-   if (primary != NULL)
-      gflags |= tree_global_flags(primary);
+   const tree_global_flags_t gflags =
+      unit_registry_global_flags(ur, unit, primary);
 
    if (gflags & TREE_GF_INSTANCE_NAME)
       lower_cache_instance_name(lu, ATTR_INSTANCE_NAME);
@@ -15468,9 +15471,41 @@ typedef struct _unit_registry {
    hash_t        *map;
    hset_t        *visited;
    hset_t        *fused_procs;
+   hash_t        *gflags;       // Global flags of unfrozen instance units
    mir_context_t *mir;
    A(lower_unit_t *) adopted;   // Units never emitted, freed with the registry
 } unit_registry_t;
+
+static tree_global_flags_t unit_registry_global_flags(unit_registry_t *ur,
+                                                      tree_t unit,
+                                                      tree_t primary)
+{
+   tree_global_flags_t gflags = tree_global_flags(unit);
+   if (primary != NULL)
+      gflags |= tree_global_flags(primary);
+
+   if (tree_frozen(unit))
+      return gflags;
+
+   // A unit copied into the elaborated design shares the global flags
+   // of that arena, which grow during elaboration as each architecture
+   // copied into it adds its own: when an instance of an entity using
+   // 'INSTANCE_NAME is elaborated between a block and its clone, the
+   // clone would otherwise get extra cache variables and a layout
+   // different from the block whose processes and subprograms it
+   // reuses.  The first decision for a unit tree is kept for every
+   // later block made from it.
+   if (ur->gflags == NULL)
+      ur->gflags = hash_new(64);
+   else {
+      void *prev = hash_get(ur->gflags, unit);
+      if (prev != NULL)
+         return (uintptr_t)prev >> 1;
+   }
+
+   hash_put(ur->gflags, unit, (void *)(((uintptr_t)gflags << 1) | 1));
+   return gflags;
+}
 
 void unit_registry_adopt(unit_registry_t *ur, lower_unit_t *lu)
 {
@@ -15545,6 +15580,8 @@ void unit_registry_free(unit_registry_t *ur)
 
    if (ur->fused_procs != NULL)
       hset_free(ur->fused_procs);
+   if (ur->gflags != NULL)
+      hash_free(ur->gflags);
    hash_free(ur->map);
    free(ur);
 }

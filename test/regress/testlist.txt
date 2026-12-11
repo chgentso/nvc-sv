@@ -3985,6 +3985,7 @@ vlog75          verilog,gold
 udp3            verilog
 issue1730       verilog
 issue1724       normal,2008
+issue1764       normal,2008
 driver24        normal
 ename19         fail,gold,2008
 string5         verilog
@@ -3995,3 +3996,4 @@ attr32          normal
 specify10        verilog,no-timing-checks
 vital2          normal,2008,no-timing-checks
 issue1783       normal
+clone1          normal,gold
