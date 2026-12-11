@@ -29611,6 +29611,23 @@ static mir_value_t vlog_crv_index_expr(vlog_gen_t *g, vlog_node_t e)
    return CRV3(g, CRV_OP_CAST, g->crv_ctx, node, vlog_crv_flags(g, 32, true));
 }
 
+static vlog_node_t vlog_crv_fixed_dim(vlog_node_t decl, int i)
+{
+   // The bounds of a dimension of an array, also of an unpacked array of
+   // structures which is held as a dynamic array that keeps the bounds it
+   // was declared with, or NULL if the position is the index
+
+   if (i < vlog_ranges(decl))
+      return vlog_range(decl, i);
+   else if (i == 0 && vlog_crv_is_dynamic_array(decl)) {
+      vlog_node_t type = vlog_get_type(vlog_type(decl));
+      if (vlog_ranges(type) > 0)
+         return vlog_range(type, 0);
+   }
+
+   return NULL;
+}
+
 static mir_value_t vlog_crv_array_index(vlog_gen_t *g, vlog_node_t base,
                                         vlog_node_t v)
 {
@@ -29623,12 +29640,11 @@ static mir_value_t vlog_crv_array_index(vlog_gen_t *g, vlog_node_t base,
    for (int i = 0; i < nparams; i++) {
       mir_value_t idx = vlog_crv_index_expr(g, vlog_param(v, i));
 
-      if (vlog_crv_is_dynamic_array(decl) && !(vlog_ranges(decl) > i)) {
+      vlog_node_t dim = vlog_crv_fixed_dim(decl, i);
+      if (dim == NULL) {
          pos = idx;
          continue;
       }
-
-      vlog_node_t dim = vlog_range(decl, i);
 
       int64_t left = 0, right = 0;
       if (!vlog_get_const(vlog_left(dim), &left)
@@ -33668,13 +33684,25 @@ static void vlog_crv_foreach_dyn_unroll(vlog_gen_t *g, vlog_node_t v,
 
    mir_set_cursor(g->mu, body_bb, MIR_APPEND);
 
-   mir_build_store(g->mu, index, vlog_lower_cast(g, iti->type, i));
+   // The index of an array of unpacked structures held as a dynamic array
+   // counts from the bounds it was declared with
+   mir_value_t ival = i;
+   vlog_node_t dim = vlog_has_ref(arr) ? vlog_crv_fixed_dim(vlog_ref(arr), 0)
+      : NULL;
+   int64_t left = 0, right = 0;
+   if (dim != NULL && vlog_get_const(vlog_left(dim), &left)
+       && vlog_get_const(vlog_right(dim), &right))
+      ival = left <= right
+         ? mir_build_add(g->mu, t_offset, vlog_crv_int(g, left), i)
+         : mir_build_sub(g->mu, t_offset, vlog_crv_int(g, left), i);
+
+   mir_build_store(g->mu, index, vlog_lower_cast(g, iti->type, ival));
 
    mir_value_t flags32 = vlog_crv_flags(g, 32, true);
    const int saved_nindex = g->crv_nindex;
    g->crv_index[saved_nindex].decl = idecl;
    g->crv_index[saved_nindex].node =
-      CRV3(g, CRV_OP_CONST, g->crv_ctx, i, flags32);
+      CRV3(g, CRV_OP_CONST, g->crv_ctx, ival, flags32);
    g->crv_index[saved_nindex].assoc = NULL;
    g->crv_index[saved_nindex].key = MIR_NULL_VALUE;
    g->crv_index[saved_nindex].known = true;
@@ -34039,9 +34067,9 @@ static void vlog_crv_foreach(vlog_gen_t *g, vlog_node_t v, mir_value_t guard)
                   "deeply");
 
       mir_value_t node = flat;
-      if (i < vlog_ranges(decl)) {
+      vlog_node_t dim = vlog_crv_fixed_dim(decl, i);
+      if (dim != NULL) {
          // Flat position back to the index in this dimension
-         vlog_node_t dim = vlog_range(decl, i);
 
          int64_t left = 0, right = 0;
          if (!vlog_get_const(vlog_left(dim), &left)
@@ -34263,7 +34291,18 @@ static mir_value_t vlog_crv_inrange(vlog_gen_t *g, vlog_node_t e)
          continue;
 
       mir_value_t lo, hi;
-      if (vlog_crv_is_dynamic_array(decl)) {
+      vlog_node_t dim = vlog_crv_fixed_dim(decl, 0);
+      if (dim != NULL && vlog_crv_is_dynamic_array(decl)) {
+         // An array of unpacked structures which keeps its bounds
+         int64_t left, right;
+         if (!vlog_get_const(vlog_left(dim), &left)
+             || !vlog_get_const(vlog_right(dim), &right))
+            continue;
+
+         lo = vlog_crv_int(g, MIN(left, right));
+         hi = vlog_crv_int(g, MAX(left, right));
+      }
+      else if (vlog_crv_is_dynamic_array(decl)) {
          mir_value_t ua = vlog_lower_rvalue(g, base);
          lo = vlog_crv_int(g, 0);
          hi = mir_build_sub(g->mu, t_offset,
