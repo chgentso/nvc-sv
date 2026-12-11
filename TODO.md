@@ -119,3 +119,12 @@ See GATE-LEVEL.md.
 - VHDL-1987 (`--std=1987`) is not supported.
 - PSL support is partial: a property without a clock is a sorry (declare a `default clock`), and the built-in
   function `next()` cannot be used directly in a property.
+- A force with mode `in` acts on the driving value like a force with mode `out` (IEEE 1076-2008 10.5.2.1,
+  14.7.3): on a port of mode `out`, `inout` or `buffer` it is also seen by the signal connected to the port, where
+  only the effective value of the port should change. A `force out` through an external name on a port of mode
+  `in` is not reported as an error.
+- A port of mode `in` associated with a signal name shares the signal of its actual (`--no-collapse` keeps them
+  apart): a `force in` through an external name that elaboration finds only after the port (in an instance bound
+  by a configuration declaration or inside an `if` or `case` generate statement after the target, which gives a
+  warning) or not at all (in a subprogram of a package), and a force from VHPI or the simulator shell, also change
+  the actual.
