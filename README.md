@@ -1,27 +1,35 @@
 # nvc-sv
 
-nvc-sv is a VHDL and SystemVerilog compiler and simulator that runs UVM
-test benches and mixed-language designs.  It is a fork of
-[nvc](https://github.com/nickg/nvc) by Nick Gasson and keeps all of its
-VHDL support; this README describes nvc-sv.
-
-nvc-sv uses [LLVM](https://llvm.org/) to compile designs to native code.
-It is not a synthesis tool: it implements the simulation behaviour of
-IEEE 1076 (VHDL) and IEEE 1800 (SystemVerilog).
+nvc-sv is a UVM-capable mixed-language VHDL and SystemVerilog compiler
+and simulator. It is a fork of [nvc](https://github.com/nickg/nvc), and
+uses [LLVM](https://llvm.org/) to compile designs to native code. It is
+not a synthesis tool: it implements the simulation behaviour of IEEE
+1076 (VHDL) and IEEE 1800 (SystemVerilog).
 
 ## Main features
 
-- SystemVerilog and UVM 1.2 out of the box: precompiled UVM library, UVM's DPI routines built in.
-- Mixed VHDL and SystemVerilog in one hierarchy, instantiated in either direction.
-- Constrained random (`randomize()`, `rand`/`randc`, `soft`, `dist`) with an exact uniform solver.
-- SystemVerilog assertions (concurrent and immediate) and PSL.
-- Functional coverage (`covergroup`) and code coverage for VHDL, Verilog and mixed designs.
-- Fast simulation: compiled RTL islands and a fast SystemVerilog engine, chosen automatically.
-- Gate-level netlists with `specify` path delays, timing checks and SDF back-annotation.
-- VHDL-1993 to VHDL-2019, including VHDL-2019 interfaces, nested packages and generic protected types.
-- DPI-C, VPI and VHPI for C models and frameworks such as cocotb; VUnit, OSVVM and UVVM work too.
-- Live waveforms and debugging with the Surfer fork and the nvc-sv IDE for VS Code.
-- Lint (`--lint`) and JSON output of design units, symbols and netlists for editors.
+- Mixed VHDL and SystemVerilog in one hierarchy, instantiated in either
+  direction.
+- UVM 1.2 out of the box: precompiled UVM library, UVM's DPI routines
+  built in.
+- Constrained random (`randomize()`, `rand`/`randc`, `soft`, `dist`)
+  with an exact uniform solver.
+- PSL and SystemVerilog assertions (SVA)
+- Functional coverage (`covergroup`) and code coverage for VHDL, Verilog
+  and mixed designs.
+- Fast simulation: compiled RTL islands and a fast SystemVerilog engine,
+  chosen automatically.
+- Gate-level netlists with `specify` path delays, timing checks and SDF
+  back-annotation.
+- VHDL-1993 to VHDL-2019, including VHDL-2019 interfaces, nested
+  packages and generic protected types.
+- DPI-C, VPI and VHPI for C models and frameworks such as cocotb; VUnit,
+  OSVVM and UVVM work, too.
+- Live waveforms and debugging with a
+  [Surfer fork](https://gitlab.com/cgentsos/surfer) and a
+  [nvc-sv IDE for VS Code](https://gitlab.com/cgentsos/nvc-sv-ide).
+- Lint (`--lint`) and JSON output of design units, symbols and netlists
+  for editors.
 
 The full list is in [FORK.md](FORK.md), the changes of each release in
 [NEWS.md](NEWS.md) and the known limits in [TODO.md](TODO.md).
@@ -123,12 +131,12 @@ simulation libraries of FPGA vendors into `~/.nvc-sv/lib`: `osvvm`,
 ## Waveforms and the IDE
 
 The [Surfer fork](https://gitlab.com/cgentsos/surfer) (branch `nvc-sv`)
-is the waveform viewer made for nvc-sv.  Besides FST and VCD files it can
-connect to a running simulation: `nvc-sv -r --surfer TOP` starts Surfer
-attached to the run.  From Surfer you can run, pause, step by time step
-or delta cycle, run until a time or condition, restart after a rebuild,
-set breakpoints, force and release signals, see the drivers and loads of
-a signal, and view transaction recordings next to the waves.
+has been extensively adapted for nvc-sv. Besides FST and VCD files it
+can connect to a running simulation: `nvc-sv -r --surfer TOP` starts
+Surfer attached to the run. From Surfer you can run, pause, step by time
+step or delta cycle, run until a time or condition, restart after a
+rebuild, set breakpoints, force and release signals, see the drivers and
+loads of a signal, and view transaction recordings next to the waves.
 
 The [nvc-sv IDE](https://gitlab.com/cgentsos/nvc-sv-ide) is a VS Code
 extension that bundles the simulator and Surfer with a language server,
@@ -187,7 +195,7 @@ shows the problem.
 Issues and pull requests on this repository are welcome.  Code follows
 [contrib/STYLE.md](contrib/STYLE.md).  The copyright headers of files
 under `src/` stay with Nick Gasson, so that upstream nvc can take any
-patch it wants; contributors are listed in [THANKS.md](THANKS.md).
+patch it may choose; contributors are listed in [THANKS.md](THANKS.md).
 
 ## Licence
 
