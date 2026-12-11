@@ -261,6 +261,9 @@ details of each option.  Known limits are in [TODO.md](TODO.md).
   the size limits of `--dump-arrays-bits` (1M bits per array, 16M in total);
   an exact `--include` dumps one memory whatever its size.  Only the elements
   which changed are written.
+- `--status-file=PATH` writes periodic JSON snapshots of the simulation
+  time and wall time to PATH from a background thread while the
+  simulation runs, for progress displays in editors and scripts.
 
 ## Simulation speed
 
@@ -325,6 +328,10 @@ nvc-sv builds and runs on Windows x64 with MSYS2.
 - `NVC_SV_<NAME>` is read first and `NVC_<NAME>` as a fallback.
 - Libraries installed with `nvc-sv --install` are in `~/.nvc-sv/lib`.
   `~/.nvc/lib` is not read.
+- `nvc-sv --install libero` compiles the Microchip Libero simulation
+  libraries of every family for each configured VHDL standard, from the
+  vendor install found through `LIBERO` (or `ACTEL_SW_DIR`), so designs
+  that instantiate those cells can be simulated.
 - Started through a link called `nvc`, the program prints the upstream
   `--version` format, so VUnit and cocotb keep working.
 - An installed tree can be moved: the libraries are found relative to the
