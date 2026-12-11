@@ -1,77 +1,103 @@
 # TODO
 
+Known limits of nvc-sv 0.25.0.  In each section the limits that can give a wrong result come first, then the
+features that stop with a "sorry" message or are ignored with a warning.  Please report anything else you find
+with a small example.
+
+## SystemVerilog
+
 - always_comb event deferral: an `@(posedge v)` or `@(negedge v)` waiter misses a pulse (0 -> 1 -> 0) that an
   always_comb/always_latch process makes within one activation, because the edge trigger is evaluated against
-  the final value. Plain `@(v)` waiters do resume (IEEE 1800-2017 9.4.2). Pinned by test svcombposedge1.
-- fork ... join_none: a variable the parent assigns on the same source line as the fork, or in an earlier loop
-  iteration before the fork in the text (for example a loop variable the children use directly), is captured by
-  value; only assignments in the text after the fork are shared with children that just read the variable.
+  the final value.  Plain `@(v)` waiters do resume (IEEE 1800-2017 9.4.2).  Pinned by test svcombposedge1.
 - fork ... join_none capture is a heuristic, not the shared-lifetime model of IEEE 1800-2017 6.21/9.3.2 (an
   automatic variable referenced by a forked process is shared and lives while referenced).  A subroutine local
   is shared with the children only if some fork in the subroutine assigns it (by name, element, slice or
-  field) or the subroutine assigns it in the text after the fork; otherwise it is copied at spawn.  Still
-  wrong: a variable the parent assigns after the fork but outside the text order (loop back-edge), one written
-  through a task output/ref argument or by a method call (queue push_back, associative delete) and read by the
-  forked process, and forks directly in an initial/always block (no enclosing subroutine to scan), where a
-  variable written by a sibling fork is not shared.
+  field) or the subroutine assigns it in the text after the fork; otherwise the child gets a copy made at spawn
+  and does not see later changes.  Still wrong (the child sees the old value):
+  - a loop variable the children use directly (`for (int i ...) fork ... i ... join_none` gives each child
+    its own i instead of the final value), and a variable the parent assigns in a later loop iteration but
+    before the fork in the text;
+  - a variable the parent assigns on the same source line as the fork;
+  - a variable written through a task `output`/`ref` argument or by a method call (queue `push_back`,
+    associative `delete`) after the fork;
+  - in a fork directly in an `initial` or `always` block (no enclosing subroutine), a variable the parent
+    assigns after the fork (a write by a sibling forked process is shared).
 - Variable output port connected to a net (IEEE 1800-2017 23.3.3: a continuous driver of the net): the port is
-  aliased to the net unless the parent also drives that net (including via a sibling assign, gate, or instance/inout
-  connection).  A procedural write to the aliased variable is a deposit, so it is still lost when the net is
-  resolved again if the other driver is not visible in the parent text: a hierarchical assignment from
-  elsewhere (`top.w = ...` via assign), a force, or a tran/inout path.
-- A class may have more than 64 rand properties, but only the first 64 have a rand_mode bit: the others are
-  always random and rand_mode() on one of them is rejected at lowering ("sorry, rand_mode of the property ...").
-  The bits are held in one 64-bit hidden property; a wider mask needs more than one word.
-- $fatal (and a failed constant function) inside a function evaluated while elaborating, such as the value of a
-  parameter, is shown as a warning and evaluation carries on; 1800-2017 13.4.3 does not allow system tasks in a
-  constant function so a conforming program does not rely on either behaviour.  OpenTitan's lc_ctrl_dv_utils_pkg
-  calls $fatal on a path its own parameter initialisers take.
-- The key of a class specialisation is made from the folded constant value of the parameters.  `spec_eval` evaluates
-  unary, arithmetic, shift, bitwise, logical, comparison, cast, conditional (`?:`), `$clog2` and `$size` expressions
-  of other parameters; a parameter given by anything else (such as an arbitrary function call) still gets a key that
-  depends on where it is written.
-- vlog_get_const / vlog_is_const evaluate an element of a parameter array (positional '{...} patterns of one
-  dimension) and a member of a structure in one (named or positional); keyed '{0: ..}' items, default items
-  and multidimensional arrays are not evaluated, so an index taken from them is not a static prefix.
+  aliased to the net unless the parent also drives that net (including via a sibling assign, gate, or
+  instance/inout connection).  When the other driver is a continuous assignment through a hierarchical name from
+  another module (`assign top.w = ...`), a procedural write to the variable is lost as soon as that driver
+  changes: the net is resolved again without it.
+- The key of a class specialisation is made from the folded constant value of the parameters: unary,
+  arithmetic, shift, bitwise, logical, comparison, cast, conditional (`?:`), `$clog2` and `$size` expressions of
+  other parameters.  A parameter given by anything else, such as a function call (`localparam int A = f(2)`), gives
+  a specialisation that depends on where it is written: `C#(A)` is then not the same type as `C#(3)` and does
+  not share its static members.
+- SystemVerilog RTL islands (the default) follow IEEE 1800 per time step rather than per delta cycle: an
+  `always_comb` block with a `unique`/`unique0`/`priority` `case` can re-report a violation when none of its inputs
+  changed, an `always @*` whose only input event was a zero-width glitch can keep its initial X, and the time-0
+  order of `always_comb` blocks can differ from `--rtl-islands=off` (the exact reference mode).
+- `$fatal` (and a failed constant function) inside a function evaluated while elaborating, such as the value of a
+  parameter, is shown as a warning ("ignored $fatal during elaboration") and evaluation carries on; IEEE
+  1800-2017 13.4.3 does not allow system tasks in a constant function so a conforming program does not rely on
+  either behaviour.
+- A for-generate loop whose iterations share one compiled body: a parameter of the loop body that is read
+  from outside through a hierarchical name (`g[3].Q`) and is computed with anything other than arithmetic,
+  comparison and conditional expressions of the genvar (a function call, a concatenation, ...) is a sorry
+  ("the value of this parameter of a generate block shared by the iterations of a loop cannot be found from
+  outside the block").  `NVC_GEN_SHARE=off` compiles each iteration on its own and avoids it.
+- Bidirectional pass switches `tran`, `rtran`, `tranif0`, `tranif1`, `rtranif0` and `rtranif1` (IEEE 1800-2017
+  28.8) are a sorry ("switch primitives are not supported").  The MOS switches (`nmos`, `pmos`, `cmos` and the
+  resistive forms) and `pullup`/`pulldown` are supported.
+- A net alias of part of a net (`alias a[3:0] = b[7:4];`, IEEE 1800-2017 10.11) is a sorry; aliases of whole nets
+  of the same width are supported.
+- Separate rise, fall and turn-off delays (`assign #(1, 2, 3) y = d;`) on a net wider than one bit are a sorry.
+- An array of queues or dynamic arrays with more than one fixed-size unpacked dimension (`int q[2][2][$]`) is a
+  sorry.
+- Assertions with more than one clock (`@(posedge c1) a |=> @(posedge c2) b`, IEEE 1800-2017 16.13) are a sorry
+  error and the assertion is not checked.
+- Conditional compilation with an expression (`` `ifdef (A && B) ``, IEEE 1800-2023 22.6) is a sorry.
+- randsequence: a recursive production and `rand join` of more than three productions are a sorry.
+- Covergroups: a sized array of transition bins (`bins t[2] = (1 => 2), (3 => 4);`) and a few other rare bin
+  forms are a sorry naming the form.
+
+## Constrained random
+
+Own tests are in test/regress/svcrv* and test/regress/crv*.
+
+- Signed constants and unsigned operands in a constraint (IEEE 1800-2017 11.8.2): a negative constant compared
+  with a wider unsigned random variable is taken as a 32 bit value that is zero-extended, so `t == -1` on a
+  `rand bit [63:0] t` gives `64'h0000_0000_ffff_ffff` instead of all ones, and `t > -2` allows values below
+  `64'hffff_ffff_ffff_fffe`.  The same comparisons in procedural code are right, and the `dist` of a constraint is
+  converted correctly.
 - A constraint can look up a member of an element of a parameter array of packed structures with a random
-  index; the table is passed to the solver as an array each time randomize() is called.  Unpacked structures
-  in a parameter array have not been tried with a random index.
-- Signed constants and unsigned operands (IEEE 1800-2017 11.8.2): a comparison with a constant such as `t <= -1` where t is an
-  unsigned 64 bit variable is true although -1 is a 32 bit signed value that is converted to unsigned before it is extended,
-  and `u inside {s}` with a signed 32 bit s compares the sign extended value; the same comparison of two variables is
-  right.  The dist of a constraint is converted correctly since vlog_crv_dist_bound, the other constraint operators
-  are not checked for this.
-- A for-generate loop is compiled once for all iterations only when a whitelist allows it
-  (`NVC_GEN_SHARE_VERBOSE=1` prints the reason for each loop that is not): loops with assertions, sampled-value
-  functions, subprograms, classes, hierarchical names, defparams, coverage enabled, or the genvar in a width,
-  dimension, part-select bound, replication count, cast, instance parameter, instance array, inout port or
-  event control keep one body for each iteration and the memory of that.  Each iteration still has its own
-  scope and block function, about 7-11 kB at run time.  A parameter of a shared iteration read through a
-  hierarchical name is evaluated from the genvar values only for arithmetic, comparison and conditional
-  expressions; anything else is a "sorry" (NVC_GEN_SHARE=off avoids it).
-- Writing an X or Z value into an element of a fixed-size unpacked array of a 2-state type (`bit`, `int`, `byte`, ...)
-  keeps the X/Z instead of converting it to 0.  Queues and dynamic arrays are not affected.
-- `%t` formatting of values wider than 64 bits (`%0t` can be off by one, plain `%t` prints a negative number), and the
-  `%v` (net strength) format specifier (gives a warning and prints the value only).
-- SystemVerilog RTL islands (the default) follow IEEE 1800 per time step rather than per delta cycle: an `always_comb`
-  block with a `unique`/`unique0`/`priority` `case` can re-report a violation when none of its inputs changed, an
-  `always @*` whose only input event was a zero-width glitch can keep its initial X, and the time-0 order of
-  `always_comb` blocks can differ from `--rtl-islands=off` (the exact reference mode).
-- Constrained random, remaining limits (own tests in test/regress/svcrv* and test/regress/crv*; none of these
-  is a crash, each is a sorry, a warning or a diagnostic):
-  - `rand real` and real operands in a constraint (1800-2023): not supported; rejected with a diagnostic.
-  - `**` in a constraint: a constant exponent is expanded to multiplications (also a negative one), the power
-    of two with a variable exponent is a shift; any other variable exponent, and `**` on a value wider than 64
-    bits, is a sorry.
-  - A function called in a constraint with a random variable as an argument uses staged solving for up to 8 scalar
-    integral non-`randc` non-`static` arguments; other forms warn and evaluate the call before solving.
-  - A constraint over a queue of queues or a dynamic array of dynamic arrays that is not a `rand` property is a
-    sorry or a warning.
-  - Non-integral or array `static` `rand` variables warn and are not randomized (scalar integral `static` `rand`
-    properties are randomized and share `rand_mode()` across objects).
-  - A `local::` function call inside `randomize() with` is made on the object that called `randomize()` only when
-    the function is not also a method of the randomized class.
-- SDF back-annotation, remaining limits (see GATE-LEVEL.md; each is a warning or a message, not a crash):
+  index (the table is passed to the solver each time randomize() is called).  With unpacked structures in the
+  parameter array the solved values do not satisfy the constraint and no error is given; use packed structures.
+- A class may have more than 64 rand properties, but only the first 64 have a rand_mode bit: the others are
+  always random and rand_mode() on one of them is a sorry ("rand_mode of the property ... which is not among
+  the first 64 rand properties of its class").
+- `rand real` and real operands in a constraint (IEEE 1800-2023): not supported; rejected with a diagnostic.
+- `**` in a constraint: a constant exponent is expanded to multiplications (also a negative one), the power
+  of two with a variable exponent is a shift; any other variable exponent, and `**` on a value wider than 64
+  bits, is a sorry.
+- A function called in a constraint with a random variable as an argument uses staged solving for up to 8 scalar
+  integral non-`randc` non-`static` arguments; other forms (an array argument, for example) warn and evaluate
+  the call with the current values before solving.
+- A foreach constraint over a queue of queues or a dynamic array of dynamic arrays that is not a `rand` property
+  of the object is a sorry.
+- Non-integral or array `static` `rand` variables warn and are not randomized, so a constraint on them can make
+  randomize() fail (scalar integral `static` `rand` properties are randomized and share `rand_mode()` across
+  objects).
+
+## Gate level and SDF
+
+See GATE-LEVEL.md.
+
+- Module path delays in a Verilog module instantiated from VHDL are ignored.
+- A module path delay to an `inout` port, or with a condition that reads anything other than input ports,
+  constants and whole nets and variables of the module (for example an element of a memory), is ignored with a
+  warning.
+- A `PATHPULSE$` specparam with an error limit different from its reject limit is a sorry (use `--no-specify`).
+- SDF back-annotation, remaining limits (each is a warning or a message, not a crash):
   - `NOCHANGE` and `BIDIRECTSKEW` entries are not applied (a warning); `$timeskew`, `$fullskew` and `$nochange`
     checks are not modelled (a warning each), so there is nothing to annotate.
   - The two ports of an SDF check are taken as data event first, reference event second (for `SKEW` and
@@ -86,3 +112,18 @@
     own name is not taken from the top level.
   - SDF needs the paths and checks to exist in the cell library: it cannot create them, and it annotates
     SystemVerilog and Verilog instances only.
+
+## Mixed VHDL and SystemVerilog
+
+- A VHDL external name (`<< signal .top.u.x : ... >>`, `<< constant ... >>`) can refer to a Verilog net or
+  variable of an integral type and to a parameter; one that refers to a Verilog unpacked array, unpacked
+  structure or union, class or subprogram is a sorry.
+- A SystemVerilog hierarchical reference into VHDL can name a signal of type `std_logic`, `std_logic_vector` or
+  `integer`, or such an element of a record signal (`u.r.b`); a whole record signal or a signal of another type
+  is a sorry.
+
+## VHDL
+
+- VHDL-1987 (`--std=1987`) is not supported.
+- PSL support is partial: a property without a clock is a sorry (declare a `default clock`), and the built-in
+  function `next()` cannot be used directly in a property.
