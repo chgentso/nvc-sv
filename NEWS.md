@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- VHDL: a record aggregate whose array element has a constrained record element constraint, such as `arg2(W-1 downto 0)` with `W = 0`, and a value of an unconstrained type like a function result no longer crashes at initialisation (`variable STD.STANDARD.BIT_VECTOR not found`); this came from the merged upstream fix for #1779.
 - VHDL: `SetVhdlAssertEnable(ERROR, false)` (or any severity) silences the messages of the built-in `MATH_REAL.SQRT` and `NUMERIC_STD` division checks again, as it does the assertions of the package source; the merged upstream `SQRT` implementation reported its domain error regardless.
 - VHDL: an entity instantiated without a generic map entry for a generic that has a default value folds its architecture with that default again, as before the merged VITAL checks (upstream 52a861e0). Fixes a function parameter whose subtype depends on such a generic not being converted to the subtype's bounds (`index 2 outside of NATURAL range 11 downto 3`), and restores the removal of null slice assignments and other constant folding in instances that use a default generic (olo, 1.9% fewer instructions).
 - VHDL: `std.env.finish`, `std.env.stop` or any other subprogram implemented by a `foreign` attribute, called from a clocked process, is no longer fused into an RTL island as an empty procedure: the run now ends at the call with the default `--rtl-islands` as it does with `--rtl-islands=off`.
