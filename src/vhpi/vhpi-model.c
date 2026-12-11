@@ -33,6 +33,7 @@
 #include "svsim/svsim-plan.h"
 #include "tree.h"
 #include "type.h"
+#include "vlog/vlog-node.h"
 #include "vhpi/vhpi-macros.h"
 #include "vhpi/vhpi-model.h"
 #include "vhpi/vhpi-priv.h"
@@ -2888,6 +2889,44 @@ vhpiHandleT vhpi_handle(vhpiOneToOneT type, vhpiHandleT referenceHandle)
    return NULL;
 }
 
+static const char *vhpi_verilog_name_kind(tree_t block, const char *name)
+{
+   // What NAME is in the Verilog module of BLOCK, if anything: only the
+   // ports and generics of a component bound to the module and the VHDL
+   // instances below it are VHPI objects
+
+   tree_t h = tree_decl(block, 0);
+   if (tree_has_ref(h) && tree_kind(tree_ref(h)) == T_VERILOG) {
+      vlog_node_t body = tree_vlog(tree_ref(h));
+      const int ndecls = vlog_decls(body);
+      for (int i = 0; i < ndecls; i++) {
+         vlog_node_t d = vlog_decl(body, i);
+         const char *kind;
+         switch (vlog_kind(d)) {
+         case V_NET_DECL: kind = "net"; break;
+         case V_VAR_DECL: kind = "variable"; break;
+         case V_PORT_DECL: kind = "port"; break;
+         case V_PARAM_DECL:
+         case V_LOCALPARAM: kind = "parameter"; break;
+         default: continue;
+         }
+
+         if (strcasecmp(istr(vlog_ident(d)), name) == 0)
+            return kind;
+      }
+   }
+
+   const int nstmts = tree_stmts(block);
+   for (int i = 0; i < nstmts; i++) {
+      tree_t s = tree_stmt(block, i);
+      if (tree_kind(s) == T_BLOCK
+          && strcasecmp(istr(tree_ident(s)), name) == 0)
+         return "instance";
+   }
+
+   return NULL;
+}
+
 DLLEXPORT
 vhpiHandleT vhpi_handle_by_name(const char *name, vhpiHandleT scope)
 {
@@ -2986,6 +3025,14 @@ vhpiHandleT vhpi_handle_by_name(const char *name, vhpiHandleT scope)
                                        &msg)) {
                vhpi_error(vhpiError, obj_loc(where), "%s", msg);
                free(msg);
+               return NULL;
+            }
+
+            const char *kind = vhpi_verilog_name_kind(where->tree, elem);
+            if (kind != NULL) {
+               vhpi_error(vhpiError, obj_loc(where), "sorry, Verilog %s %s "
+                          "of %s is not accessible through VHPI", kind, elem,
+                          vhpi_get_full_name(where));
                return NULL;
             }
          }

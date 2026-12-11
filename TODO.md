@@ -117,8 +117,8 @@ See GATE-LEVEL.md.
   `integer`, or such an element of a record signal (`u.r.b`); a whole record signal or a signal of another type
   is a sorry.
 - Through VHPI, a Verilog module instantiated as a VHDL component shows only the ports and generics of the
-  component: the nets and variables declared in the module are not visible, nor are the Verilog instances inside
-  it that have no VHDL instance below them.
+  component: the nets and variables declared in the module, and the Verilog instances inside it that have no VHDL
+  instance below them, are not visible (looking one up with `vhpi_handle_by_name` is a sorry).
 
 ## VHDL
 
