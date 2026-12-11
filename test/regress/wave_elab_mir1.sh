@@ -61,24 +61,65 @@ nvc --work=wsv1 -a $TESTDIR/regress/wave_elab_mir1.sv \
     -e --sv-engine=fast wave_elab_mir1 -r --wave=one.fst > sv_one.log 2>&1
 cmp_fst one.fst fresh.fst
 
-# 2. VHDL: saved elab_mir with --wave
-cat > vhdl_w.vhd <<'EOF'
-entity vhdl_w is
+# 2. Mixed VHDL top over SV child: saved elab_mir with --wave
+cat > vhdl_sv_top.vhd <<'EOF'
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+
+entity vhdl_sv_top is
 end entity;
-architecture beh of vhdl_w is
-  signal s : integer := 0;
+
+architecture beh of vhdl_sv_top is
+  component wave_elab_mir_dut is
+    port (
+      clk : in  std_logic;
+      rst : in  std_logic;
+      a   : in  std_logic_vector(7 downto 0);
+      y   : out std_logic_vector(7 downto 0)
+    );
+  end component;
+
+  signal clk : std_logic := '0';
+  signal rst : std_logic := '1';
+  signal a   : std_logic_vector(7 downto 0) := x"11";
+  signal y   : std_logic_vector(7 downto 0);
 begin
+  dut: component wave_elab_mir_dut
+    port map (clk => clk, rst => rst, a => a, y => y);
+
   process
   begin
-    for i in 1 to 5 loop
-      s <= i;
-      wait for 10 ns;
+    for i in 1 to 10 loop
+      clk <= '0';
+      wait for 5 ns;
+      if i = 2 then
+        rst <= '0';
+      end if;
+      a <= std_logic_vector(unsigned(a) + 7);
+      clk <= '1';
+      wait for 5 ns;
     end loop;
     wait;
   end process;
 end architecture;
 EOF
-nvc --work=wvhdl -a vhdl_w.vhd -e vhdl_w
-nvc --work=wvhdl -r --stats --wave=vhdl_c.fst vhdl_w > vhdl_c.log 2>&1
-NVC_ELAB_MIR=0 nvc --work=wvhdl -r --stats --wave=vhdl_f.fst vhdl_w > vhdl_f.log 2>&1
-cmp_fst vhdl_c.fst vhdl_f.fst
+nvc --work=wmix -a $TESTDIR/regress/wave_elab_mir1.sv vhdl_sv_top.vhd \
+    -e --sv-engine=fast vhdl_sv_top
+
+# Mixed FST: saved elab_mir vs fresh lowering
+nvc --work=wmix -r --stats --wave=mix_c.fst vhdl_sv_top > mix_c.log 2>&1
+grep -q 'elab_mir:yes' mix_c.log
+NVC_ELAB_MIR=0 nvc --work=wmix -r --stats --wave=mix_f.fst vhdl_sv_top > mix_f.log 2>&1
+grep -q 'elab_mir:no' mix_f.log
+cmp_fst mix_c.fst mix_f.fst
+
+# Mixed VCD: saved elab_mir vs fresh lowering
+nvc --work=wmix -r --stats --format=vcd --wave=mix_c.vcd vhdl_sv_top > mix_cvcd.log 2>&1
+grep -q 'elab_mir:yes' mix_cvcd.log
+NVC_ELAB_MIR=0 nvc --work=wmix -r --stats --format=vcd --wave=mix_f.vcd vhdl_sv_top > mix_fvcd.log 2>&1
+grep -q 'elab_mir:no' mix_fvcd.log
+cmp_vcd mix_f.vcd mix_c.vcd
+grep -q 'hid_sum' mix_c.vcd
+grep -q 'hid_w' mix_c.vcd
+grep -q 'hid_2s' mix_c.vcd
