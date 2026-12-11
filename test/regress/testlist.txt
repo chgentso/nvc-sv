@@ -4022,3 +4022,4 @@ vhpi40          vhpi,gold
 vhpi41          shell
 vhpi42          shell
 vhpi43          shell
+gendef3         normal,2008

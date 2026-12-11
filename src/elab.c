@@ -1887,6 +1887,21 @@ static void elab_fold_generics(tree_t b, const elab_ctx_t *ctx)
 
       tree_t value = tree_value(m);
 
+      if (tree_kind(value) == T_OPEN && tree_class(g) == C_CONSTANT) {
+         // An omitted generic takes its default value which is substituted
+         // here like an explicit literal so the body folds with it: the
+         // value is the one elab_generics will put in the generic map
+         tree_t def = NULL;
+         if (tree_flags(g) & TREE_F_VITAL)
+            def = vital_override_generic(g);
+
+         if (def == NULL && tree_has_value(g))
+            def = tree_value(g);
+
+         if (def != NULL)
+            value = def;
+      }
+
       const class_t class = tree_class(g);
       if (fixup == NULL && class != C_CONSTANT)
          fixup = hash_new(ngenerics * 2);
