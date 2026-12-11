@@ -1578,6 +1578,36 @@ static bool type_ok_for_local(type_t t)
    return type_is_enum(elem) || type_is_integer(elem);
 }
 
+// A subprogram with a FOREIGN attribute specification has an empty VHDL
+// body: the real implementation (std.env.stop, say) is native code with
+// effects on the kernel that an island cannot reproduce
+static bool island_subprogram_foreign(tree_t sub)
+{
+   tree_t owner = tree_container(sub);
+   if (owner == NULL)
+      return false;
+
+   tree_t scopes[2] = { owner, NULL };
+   if (tree_kind(owner) == T_PACKAGE)
+      scopes[1] = body_of(owner);
+
+   ident_t id2 = tree_ident2(sub);
+   for (int s = 0; s < 2; s++) {
+      if (scopes[s] == NULL)
+         continue;
+      const int nd = tree_decls(scopes[s]);
+      for (int i = 0; i < nd; i++) {
+         tree_t d = tree_decl(scopes[s], i);
+         if (tree_kind(d) != T_ATTR_SPEC
+             || !ident_casecmp(tree_ident(d), well_known(W_FOREIGN)))
+            continue;
+         if (tree_has_ref(d) && tree_ident2(tree_ref(d)) == id2)
+            return true;
+      }
+   }
+   return false;
+}
+
 static bool check_pure_func_body(check_ctx_t *outer, tree_t func_decl)
 {
    if (outer->call_depth >= VHDL_ISLAND_MAX_CALL_DEPTH)
@@ -1586,6 +1616,8 @@ static bool check_pure_func_body(check_ctx_t *outer, tree_t func_decl)
    if (func_decl == NULL)
       return false;
    if (tree_flags(func_decl) & TREE_F_IMPURE)
+      return false;
+   if (island_subprogram_foreign(func_decl))
       return false;
 
    for (unsigned i = 0; i < outer->active_funcs.count; i++) {
@@ -1695,7 +1727,7 @@ static bool check_pure_proc_body(check_ctx_t *outer, tree_t proc_decl)
    if (outer->call_depth >= VHDL_ISLAND_MAX_CALL_DEPTH)
       return false;
    proc_decl = vhdl_island_resolve_proc_body(proc_decl);
-   if (proc_decl == NULL)
+   if (proc_decl == NULL || island_subprogram_foreign(proc_decl))
       return false;
 
    for (unsigned i = 0; i < outer->active_funcs.count; i++) {

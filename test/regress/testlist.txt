@@ -3913,6 +3913,7 @@ vlog_path_narrow1 shell
 vlog_path_zero1 shell
 vlog_path_t0    shell
 island_last_event1 shell
+island_finish1  shell
 vlog_tdly1      shell
 vlog_mtm1       shell
 vlog_pathloc1   shell
