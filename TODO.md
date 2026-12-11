@@ -116,9 +116,11 @@ See GATE-LEVEL.md.
 - A SystemVerilog hierarchical reference into VHDL can name a signal of type `std_logic`, `std_logic_vector` or
   `integer`, or such an element of a record signal (`u.r.b`); a whole record signal or a signal of another type
   is a sorry.
-- Through VHPI, a Verilog module instantiated as a VHDL component shows only the ports and generics of the
-  component: the nets and variables declared in the module, and the Verilog instances inside it that have no VHDL
-  instance below them, are not visible (looking one up with `vhpi_handle_by_name` is a sorry).
+- Through VHPI, a Verilog module instantiated as a VHDL component shows the ports and generics of the component
+  and the scalar, vector and integer nets and variables of the module (as `std_ulogic` / `std_ulogic_vector`
+  signals); real, string and array variables and the Verilog instances inside it that have no VHDL instance below
+  them are not visible (looking one up with `vhpi_handle_by_name` is a sorry), an element of such a vector has no
+  handle of its own, and only the propagating put modes (deposit, force, release) are supported.
 
 ## VHDL
 

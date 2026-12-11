@@ -89,6 +89,7 @@ static const vhpi_test_t tests[] = {
    { "vhpi38",    vhpi38_startup },
    { "vhpi39",    vhpi39_startup },
    { "vhpi40",    vhpi40_startup },
+   { "vhpi41",    vhpi41_startup },
    { "vhpi_rorder1", vhpi_rorder1_startup },
    { NULL,        NULL },
 };

@@ -100,6 +100,7 @@ void issue1579_startup(void);
 void vhpi38_startup(void);
 void vhpi39_startup(void);
 void vhpi40_startup(void);
+void vhpi41_startup(void);
 void issue1616_startup(void);
 void issue1621_startup(void);
 
