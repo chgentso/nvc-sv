@@ -369,6 +369,7 @@ typedef struct _rt_model {
    heap_t            *driving_heap;
    heap_t            *effective_heap;
    rt_callback_t     *phase_cbs[END_OF_SIMULATION + 1];
+   rt_callback_t     *free_phase_cbs;
    rt_sampler_t      *samplers;
    unsigned           nsamplers;
    rt_mixed_bridge_t *mixed_bridges;
@@ -968,7 +969,11 @@ static void run_callbacks(rt_model_t *m, model_phase_t phase)
       }
       else
          (*it->fn)(m, it->user);
-      free(it);
+
+      // Phase callbacks are often armed again each cycle: keep the
+      // record for the next one
+      it->next = m->free_phase_cbs;
+      m->free_phase_cbs = it;
    }
 }
 
@@ -1432,6 +1437,11 @@ void model_free(rt_model_t *m)
          tmp = it->next;
          free(it);
       }
+   }
+
+   for (rt_callback_t *it = m->free_phase_cbs, *tmp; it; it = tmp) {
+      tmp = it->next;
+      free(it);
    }
 
    for (memblock_t *mb = m->memblocks, *tmp; mb; mb = tmp) {
@@ -9053,7 +9063,12 @@ void model_set_phase_cb(rt_model_t *m, model_phase_t phase, rt_event_fn_t fn,
    rt_callback_t **p = &(m->phase_cbs[phase]);
    for (; *p; p = &(*p)->next);
 
-   rt_callback_t *cb = xcalloc(sizeof(rt_callback_t));
+   rt_callback_t *cb = m->free_phase_cbs;
+   if (cb != NULL)
+      m->free_phase_cbs = cb->next;
+   else
+      cb = xcalloc(sizeof(rt_callback_t));
+
    cb->next = NULL;
    cb->fn   = fn;
    cb->user = user;

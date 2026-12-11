@@ -1,0 +1,4 @@
+25ns+0: step 0: starts=0 ends=0 next_steps=0
+45ns+0: step 1: starts=4 ends=0 next_steps=1
+65ns+0: step 2: starts=0 ends=0 next_steps=1
+85ns+0: step 3: starts=4 ends=4 next_steps=1

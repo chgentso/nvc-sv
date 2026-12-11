@@ -4017,3 +4017,4 @@ vpi_ifarr1      verilog,vpi,gold
 vpi_handle_reuse1 verilog,vpi,gold
 vpi_access2     verilog,vpi,gold,$NVC_ACCESS=auto
 vhpi39          shell
+vhpi40          vhpi,gold

@@ -582,6 +582,7 @@ typedef struct _vhpi_context {
    mem_pool_t      *pool;
    vhpiObjectListT  recycle;
    vhpiPhaseT       phase;
+   uint32_t         armed;
 } vhpi_context_t;
 
 typedef enum {
@@ -624,6 +625,8 @@ static void vhpi_lazy_constraints(c_vhpiObject *obj);
 static const char *handle_pp(vhpiHandleT handle);
 static c_refcounted *is_refcounted(c_vhpiObject *obj);
 static c_tool *build_tool(int argc, char **argv);
+static void vhpi_arm_phase(vhpi_context_t *c, int32_t reason);
+static int32_t vhpi_repeat_reason(int32_t reason);
 
 static vhpi_context_t *global_context = NULL;   // TODO: thread local
 
@@ -2583,6 +2586,8 @@ vhpiHandleT vhpi_register_cb(vhpiCbDataT *cb_data_p, int32_t flags)
 
          cb->handle = internal_handle_for(&(cb->refcounted.object));
          APUSH(vhpi_context()->callbacks, cb->handle);
+
+         vhpi_arm_phase(vhpi_context(), cb_data_p->reason);
 
          if (flags & vhpiReturnCb)
             return user_handle_for(&(cb->refcounted.object));
@@ -5809,19 +5814,74 @@ static void vhpi_phase_cb(rt_model_t *m, void *arg)
 {
    const int32_t reason = (intptr_t)arg;
 
+   vhpi_context_t *c = vhpi_context();
+   c->armed &= ~(1u << vhpi_get_phase(reason));
+
    vhpi_run_callbacks(reason);
 
+   // A phase which repeats every cycle or delta stays armed while a
+   // callback for it is registered
+   if (vhpi_repeat_reason(reason) != 0) {
+      for (int i = 0; i < c->callbacks.count; i++) {
+         handle_slot_t *slot = decode_handle(c, c->callbacks.items[i]);
+         if (slot == NULL)
+            continue;
+
+         c_callback *cb = is_callback(slot->obj);
+         if (cb != NULL && (cb->Reason == reason
+                            || cb->Reason == vhpi_repeat_reason(reason))) {
+            vhpi_arm_phase(c, reason);
+            break;
+         }
+      }
+   }
+}
+
+static int32_t vhpi_repeat_reason(int32_t reason)
+{
+   // The repeating form of a phase which happens every cycle or delta
    switch (reason) {
-   case vhpiCbStartOfProcesses:
-   case vhpiCbEndOfProcesses:
-   case vhpiCbLastKnownDeltaCycle:
-   case vhpiCbNextTimeStep:
-   case vhpiCbEndOfTimeStep:
-   case vhpiCbStartOfNextCycle:
-      model_set_phase_cb(m, vhpi_get_phase(reason), vhpi_phase_cb,
-                          (void *)(intptr_t)reason);
+   case vhpiCbStartOfProcesses:    return vhpiCbRepStartOfProcesses;
+   case vhpiCbEndOfProcesses:      return vhpiCbRepEndOfProcesses;
+   case vhpiCbLastKnownDeltaCycle: return vhpiCbRepLastKnownDeltaCycle;
+   case vhpiCbNextTimeStep:        return vhpiCbRepNextTimeStep;
+   case vhpiCbEndOfTimeStep:       return vhpiCbRepEndOfTimeStep;
+   case vhpiCbStartOfNextCycle:    return vhpiCbRepStartOfNextCycle;
+   default:                        return 0;
+   }
+}
+
+static void vhpi_arm_phase(vhpi_context_t *c, int32_t reason)
+{
+   // Phase callbacks which happen every cycle or delta are only armed
+   // while a VHPI callback is registered for them: a dispatch with
+   // nothing to call costs as much as a small design's cycle
+
+   int32_t base;
+   switch (reason) {
+   case vhpiCbRepStartOfProcesses:    base = vhpiCbStartOfProcesses; break;
+   case vhpiCbRepEndOfProcesses:      base = vhpiCbEndOfProcesses; break;
+   case vhpiCbRepLastKnownDeltaCycle: base = vhpiCbLastKnownDeltaCycle; break;
+   case vhpiCbRepNextTimeStep:        base = vhpiCbNextTimeStep; break;
+   case vhpiCbRepEndOfTimeStep:       base = vhpiCbEndOfTimeStep; break;
+   case vhpiCbRepStartOfNextCycle:    base = vhpiCbStartOfNextCycle; break;
+   default:
+      if (vhpi_repeat_reason(reason) == 0)
+         return;   // Armed once by vhpi_context_initialise
+      base = reason;
       break;
    }
+
+   if (c->model == NULL)
+      return;   // Armed by vhpi_context_initialise
+
+   const uint32_t bit = 1u << vhpi_get_phase(base);
+   if (c->armed & bit)
+      return;
+
+   c->armed |= bit;
+   model_set_phase_cb(c->model, vhpi_get_phase(base), vhpi_phase_cb,
+                      (void *)(intptr_t)base);
 }
 
 vhpi_context_t *vhpi_context_new(void)
@@ -5856,17 +5916,20 @@ void vhpi_context_initialise(vhpi_context_t *c, tree_t top, rt_model_t *model,
    static const int32_t reasons[] = {
       vhpiCbStartOfSimulation,
       vhpiCbEndOfSimulation,
-      vhpiCbNextTimeStep,
-      vhpiCbEndOfTimeStep,
-      vhpiCbStartOfNextCycle,
-      vhpiCbLastKnownDeltaCycle,
-      vhpiCbStartOfProcesses,
-      vhpiCbEndOfProcesses
    };
 
    for (size_t i = 0; i < ARRAY_LEN(reasons); i++)
       model_set_phase_cb(model, vhpi_get_phase(reasons[i]),
                           vhpi_phase_cb, (void *)(uintptr_t)reasons[i]);
+
+   // The phases which repeat are armed when a callback is registered,
+   // here for those registered before the model existed
+   for (int i = 0; i < c->callbacks.count; i++) {
+      handle_slot_t *slot = decode_handle(c, c->callbacks.items[i]);
+      c_callback *cb = slot ? is_callback(slot->obj) : NULL;
+      if (cb != NULL)
+         vhpi_arm_phase(c, cb->Reason);
+   }
 }
 
 void vhpi_set_plusargs(vhpi_context_t *c, int argc, char **argv)
