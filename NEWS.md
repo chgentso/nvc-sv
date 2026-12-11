@@ -1,23 +1,33 @@
+nvc-sv is a fork of [nvc](https://github.com/nickg/nvc).  This file lists the
+nvc-sv releases first, newest first, then the nvc-sv changes made before its
+first public release, then the history of upstream nvc from which nvc-sv was
+forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
+upstream releases up to 1.23.0.
+
 ## Unreleased
+
+## nvc-sv 0.25.0 - 2026-12-11
 - SystemVerilog timing checks: `$setuphold` and `$recrem` with a negative limit (IEEE 1800-2017 31.9) now run on the delayed reference and data signals, with the limits adjusted so the window is the same: a violation is reported, the `timestamp_condition` and `timecheck_condition` are read and the notifier toggles at the time of the delayed events, not of the undelayed ones, so a flop on the delayed clock and data ends with `x` after the violation instead of having the clean delayed clock edge overwrite it. A delayed signal named in one check is used by every check on that signal, and a negative limit whose reference or data signal has none gets an implicit one (1800-2017 31.9.1 examples 1 to 3; one-bit signals and bit selects: for a vector the warning that the limits cannot be met remains). The violation window of a negative limit is exclusive of its end points (31.9.1): a data change exactly at the start of a window after the clock edge is no longer a violation.
-- Speed: SDF interconnect, port and module path delays of gate-level netlists run inside the fast SystemVerilog engine when the cells around them do, with one shared delayed-update queue, instead of in the kernel. On an open ice40 picorv32 netlist with full SDF and timing checks a run takes 8.6 s instead of 12.2 s. The combinational cells between flip-flops whose delays come from SDF also run in the fast engine, each step replayed in delay order, which makes the same run about 20% faster again.
-- Speed: timing checks (`$setup`, `$hold`, `$setuphold`, `$recovery`, `$removal`, `$recrem`, `$width`, `$period`, `$skew`) run in a table-driven stage of the kernel instead of one process per check, and wake only on the edges they test. On an open ice40 picorv32 netlist with full SDF the run with timing checks takes 1.1 times as long as with `--no-timing-checks`, down from about 9 times.
-- Speed: gate-level netlists without SDF run about 4.7 times faster in the fast SystemVerilog engine (an open ice40 picorv32 netlist: 4.2 s to 0.9 s): net declaration assignments such as `wire x = a & b;` run inside the engine instead of as kernel processes, and clocks derived through buffers and inverters inside cells are merged with their source clock. With `--sv-engine=islands` such netlists no longer run slower than the kernel.
+- Speed: SDF interconnect, port and module path delays of gate-level netlists run inside the fast SystemVerilog engine when the cells around them do, with one shared delayed-update queue, instead of in the kernel. The combinational cells between flip-flops whose delays come from SDF also run in the fast engine, each step replayed in delay order.
+- Speed: timing checks (`$setup`, `$hold`, `$setuphold`, `$recovery`, `$removal`, `$recrem`, `$width`, `$period`, `$skew`) run in a table-driven stage of the kernel instead of one process per check, and wake only on the edges they test. A run with timing checks takes about 1.16 times as long as with `--no-timing-checks`.
+- Speed: gate-level netlists without SDF run faster in the fast SystemVerilog engine: net declaration assignments such as `wire x = a & b;` run inside the engine instead of as kernel processes, and clocks derived through buffers and inverters inside cells are merged with their source clock. With `--sv-engine=islands` such netlists no longer run slower than the kernel.
 - SystemVerilog: an input of a sequential user-defined primitive that changes from `z` to `x` is no change (a `z` input is read as `x`, IEEE 1800-2017 29.6), so the table is not evaluated and the output keeps its value; before, both the kernel and the fast engine could drive `x`.
-- Speed: VHDL designs in RTL islands skip the feedback checks and output flushes of signals that no process of the island wrote in the cycle, and commit flip-flops per kind of storage. Processor designs with large combinational islands run up to 7% faster.
-- Speed: more VHDL processes run inside RTL islands: processes that only assign constants once at time zero, and flip-flop processes written with `wait until` on a clock edge as their first statement. Some processor designs run 1-3% faster again.
+- Speed: VHDL designs in RTL islands skip the feedback checks and output flushes of signals that no process of the island wrote in the cycle, and commit flip-flops per kind of storage.
+- Speed: more VHDL processes run inside RTL islands: processes that only assign constants once at time zero, and flip-flop processes written with `wait until` on a clock edge as their first statement.
 - Speed: small VHDL child instances, such as register and multiplexer entities, are placed into the RTL island of their parent, and an island output with a single unresolved driver is published to the kernel directly. Designs built from many small entities run up to 20% faster, the NEORV32 processor about 10%.
+- Speed: SystemVerilog RTL designs run faster: CoreMark on the XuanTie C906 takes 26.1 s instead of 31.9 s, the C906 hello test 1.35 s instead of 1.50 s and the C910 hello test 3.5 s instead of 3.8 s.
+- SystemVerilog: at time zero an `always_comb` or `always_latch` block runs after the `initial` and `always` procedures have started (IEEE 1800-2017 9.2.2.2), so the change of its outputs from x is an event for the processes that wait for them, in every engine; before, a waiter declared after the block missed it.
 - SystemVerilog timing checks: `$setuphold` and `$recrem` now check their limits (IEEE 1800-2017 31.4, 31.9: one window around the reference event, negative limits allowed, notifier toggled), and `$width`, `$period` and `$skew` are implemented (31.4.1, 31.4.4, 31.4.5: thresholds, `&&&` conditions, notifiers, `edge` events), in every engine; `--no-timing-checks` skips them all. A reference event of `$width` or `$period` that is not an edge is an error. `$timeskew`, `$fullskew` and `$nochange` are still not modelled and give one warning each. A select of a terminal (`d[3]`) now names just that bit for every check, not the whole vector. SDF `SETUPHOLD`, `RECREM`, `WIDTH`, `PERIOD` and `SKEW` entries annotate these checks (IEEE 1800-2017 Table 32-2); `BIDIRECTSKEW` and `NOCHANGE` still warn. The `timestamp_condition` and `timecheck_condition` of `$setuphold` and `$recrem` (31.9.2) are applied: a timestamp is only stored while the first event's condition holds and a check is only made when the second event's condition holds.
 - SDF back-annotation of gate-level and post-route netlists (IEEE 1497, IEEE 1800-2017 clause 32; guide in `GATE-LEVEL.md`): `--sdf=[SCOPE=]FILE` (repeatable) or a `$sdf_annotate` call in an `initial` block (constant file name, scope relative to the calling module, and the optional `config_file` (not supported), `log_file`, `mtm_spec`, `scale_factors` and `scale_type` of IEEE 1800-2017 32.9 in that order, empty arguments being the default) reads an SDF file at elaboration and applies it in every engine, also with the RTL islands and the fast engine; the values are saved with the elaborated design, so a separate run needs no option, and `--no-sdf` ignores `$sdf_annotate`. Entries are matched to instances by explicit paths (generate blocks, instance arrays, escaped identifiers), `INSTANCE *` and `CELLTYPE`, honouring `TIMESCALE`, `DIVIDER` and the `--delay` choice of `min:typ:max`. With `(DIVIDER /)` a `.` is an ordinary character of a name, so names such as `mem.0.0_RAM` written by place and route tools are read. The scope of `--sdf=SCOPE=FILE` is the instance the top cell of the file stands for, written from the top level (with or without the library) or relative to the top-level instance (`--sdf=dut=file` for `tb.dut`).
 - SDF back-annotation applies `IOPATH` (with `COND`, `CONDELSE`, edges and bit selects), `DEVICE`, `PATHPULSE`/`PATHPULSEPERCENT` and `INCREMENT`/`ABSOLUTE` entries as the module path delays of each instance; `INTERCONNECT`, `PORT` and `NETDELAY` entries as inertial delays (reject = delay) of the input ports of the loads, also where the destination is a pin of a leaf inside wrapper modules, reached through part selects or concatenations; and `SETUP`, `HOLD`, `SETUPHOLD`, `RECOVERY`, `REMOVAL`, `RECREM`, `WIDTH`, `PERIOD` and `SKEW` entries as the limits of the timing checks, with port conditions and edges compared with the `&&&` condition and the edge of the event (IEEE 1800-2017 32.4.2) and `SCOND`/`CCOND` with the `timestamp_condition`/`timecheck_condition` of `$setuphold`/`$recrem`, including negative `$setuphold`/`$recrem` limits with their delayed signals (a check whose limit is zero in the netlist runs when SDF gives it a limit). `NOCHANGE`, `BIDIRECTSKEW`, `RETAIN` and per-delay pulse limits are ignored with a message.
 - SDF diagnostics: an entry that matches nothing is a warning, the first ten of each kind on the console and all of them in `--sdf-log=FILE`, and a record that matched but could not be applied is counted apart; the end of elaboration prints `SDF: annotated N of M records, ...`. `--sdf-strict` makes these, a scope that is not in the design (one error naming it) and a file of which no entry could be annotated into errors. An SDF file that lacks only its last closing parentheses is read with one warning, and a reference to a module of the library that is not part of the design (such as `glbl`) gets a hint to add it as a top-level unit. `--dump-sdf-records` and `--sdf-records` are debugging aids. A 100k-cell, 50 MB file is read in under 2 seconds.
-- SystemVerilog: module path delays of `specify` blocks are applied (IEEE 1800-2017 30.4 to 30.7): simple, edge sensitive and state dependent paths with `ifnone`, delay lists of 1, 2, 3, 6 or 12 values with the rules for transitions to and from z and x, `min:typ:max` values and `specparam`s (new option `--delay=min|typ|max`, default `typ`), the delay of the source that changed last, the larger of a path delay and a distributed delay, and inertial pulse rejection with the `PATHPULSE$` reject limits. The delays of an instance are kept with its output port connection, not in the body shared by instances. A path to an inout port, or in a module instantiated from VHDL, is ignored with a warning, and an output port with paths may be connected to a net or a concatenation of nets and bits or parts of them, the delay applying to the bits of the port before they reach each element, while a connection to a variable or a member held in memory is reported as not supported (use `--no-specify`). Modules whose paths all have zero delay are connected as if they had none. The logic of a module with paths, of the modules beside it and the combinational processes above it run in the kernel rather than in the RTL islands or svsim so that every engine gives the same delays; a cell library whose cells have real path delays therefore simulates several times slower than with `--no-specify`. Designs without `specify` paths are not affected.
-- Speed: module path delays of `specify` blocks run in a table-driven stage of the kernel instead of one compiled process per output, and only the combinational logic that can produce zero-delay glitches seen by a path stays in the kernel; flip-flops and the rest of a netlist with path delays now run in the RTL islands and the fast engine. Gate-level netlists with real cell timing run several times faster and need much less memory for compiled code. A generate block inside a module with path delays no longer runs in the fast engine by mistake.
-- Gate-level and post-synthesis netlists simulate much faster with the default engine: variables that are never written are read as constants, and constant delays, `assign`/`deassign` holds, user-defined primitives, gate primitives, carry chains, non-blocking assignments with a constant delay and initial blocks that only set constants now run in the fast engine; instances that differ only in data parameters share one compiled body; `--sv-engine=auto` recognises subtrees of many small cells. RTL designs gain a little too.
-- Verilog cell libraries: a `specparam` declared inside a `specify` block, path data sources without an edge, `realtime` mixed with `real`, `deassign`/`release` in `always @*`, a net read in its own declaration assignment and `const` variables in old-style functions are accepted; the initial value of a sequential UDP is an event at time zero; sequential UDP edges are the changes since the UDP last ran (a toggle flop with feedback no longer hits the delta limit); timing checks with a zero limit are not elaborated; cells built from other small cells and UDP-based cells now run in the fast engine.
+- SystemVerilog: module path delays of `specify` blocks are applied (IEEE 1800-2017 30.4 to 30.7): simple, edge sensitive and state dependent paths with `ifnone`, delay lists of 1, 2, 3, 6 or 12 values with the rules for transitions to and from z and x, `min:typ:max` values and `specparam`s (new option `--delay=min|typ|max`, default `typ`), the delay of the source that changed last, the larger of a path delay and a distributed delay, and inertial pulse rejection with the `PATHPULSE$` reject limits. The delays of an instance are kept with its output port connection, not in the body shared by instances. A path to an inout port, or in a module instantiated from VHDL, is ignored with a warning, and an output port with paths may be connected to a net or a concatenation of nets and bits or parts of them, the delay applying to the bits of the port before they reach each element, while a connection to a variable or a member held in memory is reported as not supported (use `--no-specify`). Modules whose paths all have zero delay are connected as if they had none. The combinational logic that can produce zero-delay glitches seen by a path runs in the kernel rather than in the RTL islands or the fast engine, so that every engine gives the same delays; a cell library whose cells have real path delays therefore simulates slower than with `--no-specify`. Designs without `specify` paths are not affected.
+- Speed: module path delays of `specify` blocks run in a table-driven stage of the kernel instead of one compiled process per output, and only the combinational logic that can produce zero-delay glitches seen by a path stays in the kernel; flip-flops and the rest of a netlist with path delays now run in the RTL islands and the fast engine. A generate block inside a module with path delays no longer runs in the fast engine by mistake.
+- Gate-level and post-synthesis netlists without SDF simulate about five times faster with the default engine (a routed ice40 PicoRV32 netlist runs 100k cycles in 14.0 s instead of 74.3 s, a routed ice40 NEORV32 netlist 40k cycles in 3.5 s instead of 17.3 s): variables that are never written are read as constants, and constant delays, `assign`/`deassign` holds, user-defined primitives, gate primitives, carry chains, non-blocking assignments with a constant delay and initial blocks that only set constants now run in the fast engine; instances that differ only in data parameters share one compiled body; `--sv-engine=auto` recognises subtrees of many small cells. RTL designs gain a little too.
+- Verilog cell libraries: a `specparam` declared inside a `specify` block, path data sources without an edge, `realtime` mixed with `real`, `deassign`/`release` in `always @*`, a net read in its own declaration assignment and `const` variables in old-style functions are accepted; the initial value of a sequential UDP is an event at time zero; sequential UDP edges are the changes since the UDP last ran (a toggle flop with feedback no longer hits the delta limit); timing checks with a zero limit are not elaborated unless SDF gives them a limit; cells built from other small cells and UDP-based cells now run in the fast engine.
 - Gate-level netlists: sequential UDPs (the flip-flops and latches of cell libraries) without delays, single-driver `tri0`/`tri1` nets, an `initial` block with a constant `if` on a parameter, and non-blocking assignments in a combinational `always` now run in the fast SystemVerilog engine instead of the kernel.
 - Gate-level netlists built from flat cells of medium size (cells described with several `always` blocks and no sub-instances, such as arithmetic blocks) now run in the fast SystemVerilog engine with the default `--sv-engine=auto`. Branches of `if` and `case` statements in `always` blocks whose condition is a constant are removed at elaboration, and combinational processes that write a net read by level-sensitive logic can run in the fast engine.
-- Memory: instances of small leaf cells in gate-level netlists are described by a table instead of compiled code per instance, which lowers peak memory and elaboration time of large netlists. Elaboration of any large design keeps less memory (a block of the runtime model was never released), and repeated failing library lookups are cached. Designs elaborated by an earlier version are elaborated again. Cells with SDF delays and timing checks are described by the table too: a flat netlist of 100,000 annotated cells elaborates in 0.6 GB instead of 2.5 GB.
+- Memory: instances of small leaf cells in gate-level netlists are described by a table instead of compiled code per instance, which lowers peak memory and elaboration time of large netlists. Elaboration of any large design keeps less memory (a block of the runtime model was never released), and repeated failing library lookups are cached. Designs elaborated by an earlier version are elaborated again. Cells with SDF delays and timing checks are described by the table too: a flat netlist of 100,000 annotated cells elaborates in about 0.6 GB.
 - Fixed a `force` or `release` by hierarchical name of a net inside an instance which is read by a single process: with the fast SystemVerilog engine the logic behind that net kept its old value.
 - Fixed two use-after-free errors when the internal type table grows while a type is being built, and memory freed in the background is now released at once when nvc runs single-threaded.
 - The compiled library format changed: libraries built by an earlier version must be compiled again.
@@ -37,26 +47,49 @@
 - SystemVerilog: `instance` clauses of a `config` declaration apply to instances inside `generate` blocks (IEEE 1800-2017 33.4.1.6), including during RTL island and `--2state=islands` analysis.
 - SystemVerilog: `%p` now prints elements of unpacked arrays with negative index bounds (such as `[-1:0]`) properly instead of showing `x` for negative indices (IEEE 1800-2017 21.2.1.7).
 
-## nvc-sv 0.24.1
+## nvc-sv 0.24.1 - 2026-12-05
 - SystemVerilog: a failed `randomize()` or `std::randomize()` now says why without `NVC_CRV_DEBUG`. The message names the call, the class of the object and the constraints that cannot hold together, each with its source file, line and text (inline `with {}` constraints included; the first five are listed, and a call that fails repeatedly lists them only the first three times). It is a warning when the result is ignored, a note when the caller checks it or discards it with `void'()`; the variables keep their values (IEEE 1800 18.11). `NVC_CRV_DEBUG` still prints the solver detail.
 - Two-state runs (`--2state`, `--2state=all`, `--2state=islands`, `NVC_2STATE`) now run a plain `always @(...)` or `always @*` block that waits only on level events and has no other timing control once at time zero in every engine. In four-state such a block runs when its inputs change from x; with two-state they start at 0 and a block whose inputs never change (for example a decoder of flip-flops a reset keeps at 0) never ran. Mixed lists such as `@(posedge clk or a)` and blocks with delays or waits inside are not affected, and four-state simulation is unchanged. `--no-2state-time0` (or `NVC_2STATE_TIME0=0`) restores the old behaviour; `--2state-time0` is still accepted but an error without `--2state`.
-- `NVC_JIT_CACHE_DRAIN=<seconds>` (default off): at exit, wait up to that long for the background JIT threads to finish the functions still queued, so they are stored in the JIT cache. Without it the queued compiles are dropped when the run ends and a design with many hot functions (for example a large SystemVerilog CPU) warms its cache over several runs. Use it to prime a persistent cache or for benchmarking; it makes the exit of a cold run take as long as the remaining compiles.
+- Two-state runs give the same results in every engine: fixed the time-zero events of variables driven by continuous assignments, ports and flip-flops, `--2state=islands` with configurations, with generate blocks and with `--rtl-islands=off`, and selects of two-state concatenations, which are now two-state.
+- The delta cycle in which `$finish` is called is completed in the kernel, the RTL islands and the fast SystemVerilog engine alike; combinational processes woken in that step stay pending.
+- SystemVerilog: the `%v` (net strength) format is implemented, and `%t` formats values wider than 64 bits.
+- SystemVerilog: a hierarchical reference in an event control watches the net it names.
+- Waveform dump: ports connected to genvar-indexed or `+:` selects, more Verilog types and the members of interface ports are dumped.
 - Waveform dump: one note is printed when unpacked structures or unions are left out of the dump (they are kept in memory).
 - Waveform dump: one note lists the SystemVerilog unpacked arrays (memories) that are not dumped. With `--access=auto`, `--wave` no longer keeps these memories visible just for the dump.
 - Dumping a very large VHDL array with `--dump-arrays` no longer builds per-element temporaries on the stack (stack overflow at about a million elements with a small stack limit).
+- `examine` in the Tcl shell no longer crashes on Verilog signals, and a model is not reset twice when `-i` and `--do` are chained.
+- `NVC_JIT_CACHE_DRAIN=<seconds>` (default off): at exit, wait up to that long for the background JIT threads to finish the functions still queued, so they are stored in the JIT cache. Without it the queued compiles are dropped when the run ends and a design with many hot functions (for example a large SystemVerilog CPU) warms its cache over several runs. Use it to prime a persistent cache or for benchmarking; it makes the exit of a cold run take as long as the remaining compiles.
+- The build detects git checkouts where `.git` is a file.
+- nvc-sv IDE: `access` and `access_file` in the `[nvc]` section of `nvc-sv.toml` choose which signals the simulator keeps observable (`--access`).
 
-## nvc-sv 0.23.0
+## nvc-sv 0.24.0 - 2026-12-03
+- No simulator changes; the version follows the toolchain. This release adds lint rules to nvc-sv IDE and `nvc-sv-project lint`.
+
+## nvc-sv 0.23.1 - 2026-12-03
+- Cobertura export (`--cover-export --format=cobertura`) counts only statement and branch items: toggle, expression, FSM state, functional and assertion items no longer create line entries or change the `line-rate`.
+
+## nvc-sv 0.23.0 - 2026-12-03
 - Assertion coverage (`--cover=assertion`, included in `all`) across VHDL `assert`, PSL `assert`/`assume`, and SystemVerilog concurrent (`assert`/`assume`/`expect`) and immediate (`assert`/`assume`, including deferred `#0`/`final`) directives, tracking attempts, passes, vacuous passes, failures, and disabled counts across the kernel, RTL islands, and the fast SystemVerilog engine; SystemVerilog `cover property`/`cover sequence`/immediate `cover` directives are recorded under `--cover=functional` alongside PSL `cover`.
 - Coverage reporting and export: added an `Assertions` tab and summary column to HTML reports, support for assertion coverage in `--cover-merge` and exclude files, and JSON export via `--cover-export --format=json`.
-- Speed: SystemVerilog report/immediate-assert R-cones and concurrent SVA C-cones now run inside RTL islands and the fast SystemVerilog engine (including parked C-cones and generate-body assertions), and single-clock VHDL PSL directives fuse into RTL island flip-flop domains; `--cover=assertion,functional` keeps the fast engines active.
+- Speed: SystemVerilog `report` and immediate assertion blocks and concurrent assertions (also those in generate blocks) run inside the RTL islands and the fast SystemVerilog engine, and single-clock VHDL PSL directives are fused into the flip-flop domains of VHDL RTL islands; `--cover=assertion,functional` keeps these engines active.
+- Helper processes and signals created for assertions are no longer shown in waveform dumps or VPI iterations; `$sampled` values stay readable through VPI.
 - Coverage database format bumped to version 14 (regenerate `.ncdb` files created with earlier versions); compiled VHDL/SystemVerilog library format is unchanged from `0.22.x`.
 
-## nvc-sv 0.22.1
+## nvc-sv 0.22.2 - 2026-12-02
+- Compiled libraries are written deterministically, so rebuilding nvc-sv no longer causes spurious checksum mismatches with libraries compiled before. The library format is unchanged, but external libraries compiled with an earlier version may need to be installed again once.
+- `--install libero` installs the Microchip Libero simulation libraries of every family for each configured VHDL standard, from the `vtl/95` folder of the known install layouts (`ACTEL_SW_DIR` is used when `LIBERO` is not set).
+- The VUnit installer removes stale `vunit_lib` work libraries before compiling each standard, and install paths that contain spaces work.
+- SystemVerilog: a constant function that calls functions declared later or calls itself through another function is folded in constant expressions, and is not folded too early when it refers to parameters that are not yet bound.
+- SystemVerilog: compiler directives such as `` `timescale `` between leading `(* ... *)` attributes and a design unit are accepted.
+- PSL: `default clock is rose(...)` and `fell(...)` are parsed in VHDL.
+
+## nvc-sv 0.22.1 - 2026-12-02
 - Run option `--status-file=PATH` writes periodic JSON snapshots of simulation time and wall time from a background thread while running, without adding work on the simulation thread.
 - Fixed infinite recursion in `wave_value` when inspecting signals before steady state (e.g. pausing at time 0 with a live waveform viewer attached).
 - SystemVerilog: allow implicit `this` for `srandom`, `get_randstate` and `set_randstate`; infer input direction for non-drivable actuals on Verilog black-box ports; count SystemVerilog interface ports in `--scan` output.
 
-## nvc-sv 0.22.0
+## nvc-sv 0.22.0 - 2026-12-01
 - `--sv-engine=auto` is the default: for each part of a SystemVerilog design the elaboration chooses the fast engine (large synthesizable subtrees) or the RTL islands and keeps the choice for the run. `--sv-engine=fast` and `--sv-engine=islands` (or `NVC_SV_ENGINE`) force one of them. Waveforms, VPI/VHPI plug-ins, DPI, `force`/`release` and the debugger work with both.
 - `--access=auto` is the default: signals that no process, VPI/DPI call, waveform or debugger request needs are not kept as separate signals. `--access=full` (or `NVC_ACCESS=full`) keeps every signal observable; `--load`, `--debug-stmts` and Tcl imply it. Run-time hierarchical paths (`uvm_hdl_*`) work; an optimised-away signal gives an error that names `--access=full`.
 - SystemVerilog `force` and `release` take effect immediately (IEEE 1800 10.6.2) in the kernel, in islands and in the fast engine.
@@ -65,7 +98,7 @@
 - SystemVerilog fixes: `inside` wildcard equality for all integral items, wide vector equality, shifts by 64 or more, whole-array hierarchical references and initialisers, inout ports of hierarchical selects, output arguments of function calls, flip-flops and same-delta blocking writes, forward references with `--relaxed`, very large signals; BlackParrot and VeeR-EH2 run and NVDLA no longer crashes.
 - `--stats` and `NVC_SVSIM_STATS` report engine statistics, including the number of units rebuilt at run time.
 
-## nvc-sv 0.21.0
+## nvc-sv 0.21.0 - 2026-11-29
 - Library format changed: reinstall libraries compiled with an earlier version (OSVVM, VUnit, UVVM, vendor libraries).  Libraries analysed by 0.20.x now give the usual "should be reanalysed" error instead of crashing during elaboration.
 - Speed: speculative two-state RTL islands are on by default.  An island whose values are all `'0'`/`'1'` runs a packed two-state variant and returns to the four-state code as soon as another value appears; results are unchanged.  `--no-island-spec` (when elaborating or running) or `NVC_ISLAND_SPEC=0` turns them off.
 - Speed: copies of one clock share one leader that writes them all; island objects live in a huge-page arena; SystemVerilog island clusters keep a dirty bitmap and each clocked super-domain samples and commits through a flat program; cheaper run guards for VHDL processes that may print IEEE warnings; unchanged values on wires between two-state and four-state islands are skipped.
@@ -77,18 +110,18 @@
 - SystemVerilog additions: `extern module`, port expressions in non-ANSI headers, `cmos`/`rcmos` switches, UDP instance delays, remaining `specify` items, `$readmemh`/`$readmemb` into associative arrays, data types in `$bits` and array queries, selects of function call results, `let` in the compilation unit, user-defined nettypes on ports, virtual interfaces compared with interface instances, `process::status()` names, strings from values wider than 64 bits, and clean "not supported" diagnostics for real operands in constraints and `wreal` nets.
 - Testing: `test/fuzz` (hdlfuzz) is a differential fuzzer for VHDL and SystemVerilog designs that compares island modes with `--rtl-islands=off` and, optionally, GHDL, Icarus and Verilator; late-observer VPI/VHPI probes check that values read, forced or watched mid-run match the reference.
 
-## nvc-sv 0.20.1
+## nvc-sv 0.20.1 - 2026-11-26
 - Speed: per-thread lockless bump slabs (`mspace`) for small heap allocations (< 512 B), with safe multi-threaded GC pinning and a free-list hint cursor.
 - Speed: `wait until` statements keep their sensitivity triggers armed across non-matching wakeups instead of clearing and re-arming on every edge.
 
-## nvc-sv 0.20.0
+## nvc-sv 0.20.0 - 2026-11-26
 - Library format changed: reinstall libraries compiled with an earlier version (OSVVM, VUnit, UVVM, vendor libraries).
 - Compiled RTL islands are on by default (`--rtl-islands=hier`) for both VHDL and SystemVerilog, fusing combinational DAGs and clocked processes into compiled state functions with hierarchical super-islands, shared clock domains, direct island-to-island wires and full VPI/VHPI/waveform/`force`/`release` interoperability. `--rtl-islands=off` falls back to per-process scheduling.
 - Opt-in acceleration modes: `--2state=off|islands|all` (`NVC_2STATE`) for two-state SystemVerilog simulation, and `--threads=N|auto` (`NVC_THREADS`) for multi-threaded island and read-only SVA evaluation.
 - Speed: persistent relocatable AOT LLVM object cache (`--jit-cache`, `--jit-cache-dir`) with parallel cold LLVM compilation, SWAR/SSE4.1/AVX2 fast paths for IEEE `std_logic_1164`/`numeric_std` intrinsics, O(1) event-driven end-of-cycle polling, TLAB allocation for wide vector temporaries and adaptive soft-GC pacing.
 - SystemVerilog and VHDL fixes: deferred type-parameter resolution and `$bits` folding, `fork..join_none` heap capture across nested forks, implicit sensitivity list fixes, fatal diagnostic for external names traversing unbound components, and preserved `'last_value` across same-delta deposits.
 
-## nvc-sv 0.19.0
+## nvc-sv 0.19.0 - 2026-11-24
 - Library format changed: reinstall libraries compiled with an earlier version (OSVVM, VUnit, UVVM, vendor libraries).
 - Constrained random: new solver with exact uniform sampling (rejection sampler, BDD and SAT stages in front of a finite-domain search), per-component decomposition, incremental sums, `unique` propagation and soft-constraint relaxation; per-value `dist` weights, `dist` under `if`/`foreach` and over solver-sized arrays, `<->`, `disable soft` under conditions, `std::randomize` on arrays, associative arrays and members, `rand`/`randc` struct members, static `constraint_mode`/`rand_mode`, array reductions, values wider than 64 bits, staged solving for functions with random arguments, more than 64 constraint blocks. Each process has its own random stream (18.13-18.15); values for a given seed differ from 0.18.0. `--check-crv` lowers all constraint code at elaboration; `NVC_CRV_STATS=1` prints solver statistics.
 - Speed: watched polled waits on associative arrays (also string keys), cheaper process dispatch and level-only wakeups, word loops for 4-state packing and wide operations, direct `$readmemh`/`$readmemb`, fast code generation for huge functions; `for`-generate bodies are lowered once and shared across instances.
@@ -97,18 +130,29 @@
 - SystemVerilog: net aliases, `std::` built-in types, inherited nested classes, class and method specifiers (`:final`, `:initial`, `:extends`), extern methods with implicit return types, forward enum/struct/union typedefs, clocking block references, unsigned 64-bit `/` and `%`, initialisation events for continuously assigned variables, and many more IEEE 1800 checks (invalid named parameter overrides are now an error, pure virtual methods, static calls, `const` properties, casts, non-blocking assignments, DPI-C names and exports, package exports, covergroup bins, method call arguments).
 - VHDL: VHDL-2019 nested packages; generic-mapped package headers; PSL declarations in the concurrent statement part; `OPEN` inputs in primary bindings; TEXTIO `READ` of `real` checks overflow and accepts values without a decimal point; exact `MATH_REAL."**"` for integer exponents; PSL `next_e` and mixed `std_logic`/`boolean` operands fixed; no cascading errors after a missing design unit.
 
-## nvc-sv 0.18.0
-- SystemVerilog: bit-stream casts to dynamic arrays and queues, streaming of unpacked structs, equality (`==` / `!=`) on associative arrays, bounded queues (`[$:N]`), `const'(expr)` static casts, method calls and member selects chained on static casts, non-constant step arguments in enum `next()` and `prev()`, pure string methods and enum `first`/`last`/`num` in constant expressions, runtime dimensions and slices in array queries (`$size`, `$high`, `$low`, `$left`, `$right`, `$dimensions`), `force` and `release` of concatenations, input port defaults on blank positional connections, forwarded `extends` constructor arguments, member writes through `const` class and virtual interface handles, and arbitrary precision `%t` formatting.
-- VHDL-2019 and VHDL-2008: range record expressions in ranges, variable ports of composite types with protected subelements, discrete object attributes, array element mode views in drivers and port mapping, predefined attribute generic function actuals, array/slice/record disconnection specifications, open array constraints on access subtypes, loop and sequential block labels in `'PATH_NAME` and `'INSTANCE_NAME`, block configurations for default-bound components, file `seek`/`size`/`position`/`truncate` scaled by element size, and `std.textio` real write/read round-trip precision.
+## nvc-sv 0.18.0 - 2026-11-21
+- SystemVerilog: bit-stream casts to dynamic arrays and queues (with padded unpacking), and streaming (`{<<{...}}`, `{>>{...}}`) of unpacked structures.
+- SystemVerilog: `==` and `!=` on associative arrays.
+- SystemVerilog: the bound of a bounded queue (`[$:N]`) is enforced on assignment and push.
+- SystemVerilog: `const'(expr)` casts, and method calls and member selects chained on a static cast.
+- SystemVerilog: non-constant step arguments of the enumeration methods `next()` and `prev()`; enumeration `first`, `last` and `num` and pure string methods in constant expressions.
+- SystemVerilog: run-time dimensions, typedefs and slices in the array query functions (`$size`, `$high`, `$low`, `$left`, `$right`, `$dimensions`, `$bits`).
+- SystemVerilog: `force` and `release` of concatenations.
+- SystemVerilog: the default value of an input port applies to a blank positional connection; the arguments of `new` are passed to the base class when a derived class defines no constructor; members can be written through `const` class handles and virtual interface handles; `%t` formats time with any precision.
+- SystemVerilog: more IEEE 1800 checks reject invalid code, among them casts, assignment targets, virtual method overrides, constructor arguments, enumeration overflow, assignment pattern keys and counts, writes and `output`/`inout` connections to `const` variables, a `$` index on a dynamic array and edge controls on named events.
+- VHDL-2019: range record expressions in ranges, variable ports of composite types with protected subelements, discrete object attributes, and mode views of array elements in drivers and port maps.
+- VHDL: predefined attributes as actuals of generic functions, disconnection specifications of array elements, slices and record elements, and open array constraints on access subtypes that designate arrays.
+- VHDL: the labels of loops and sequential blocks are part of `'PATH_NAME` and `'INSTANCE_NAME`, and block configurations of default-bound component instances are resolved.
+- VHDL: file `seek`, `size`, `position` and `truncate` are scaled by the element size, and `std.textio` writes and reads `real` values without losing precision.
 
-## nvc-sv 0.17.1
+## nvc-sv 0.17.1 - 2026-11-20
 - `nvc-sv --scan` records virtual interfaces used in parameterised classes, so the files defining them are part of the build.
 
-## nvc-sv 0.17.0
+## nvc-sv 0.17.0 - 2026-11-20
 - `std.textio` `read` of an integer or time value out of range (for example `2147483648`) returns `good = false` (or the usual read error when there is no `good`) instead of stopping the simulation with an overflow.
 - VHPI names of array elements with an ascending range that does not start at 0 are right (`ram(16)`, not `ram(-16)`).
 
-## nvc-sv 0.16.6
+## nvc-sv 0.16.6 - 2026-11-19
 - Clocking-block outputs can drive nets, and a default clocking block applies its default input and output edge skews.
 - Named arguments in a call inside `always_comb`.
 - `export "DPI-C"` inside generate blocks.
@@ -118,26 +162,26 @@
 - `force` of a value that uses a subroutine argument.
 - nvc-sv implements all of UVM's DPI routines (HDL back door, regular expressions, command line), so UVM can be compiled without any `*_NO_DPI` define.
 
-## nvc-sv 0.16.5
+## nvc-sv 0.16.5 - 2026-11-19
 - An array variable initialised from another array, a slice or a function returning an array now gets every element; before, only the last element was copied and the rest stayed undefined (wrong results in 0.16.4 and earlier).
 - Constant `$sformatf` with `%p` of arrays, structs, enums, queues, dynamic arrays and associative arrays matches the runtime output.
 - `foreach` over hierarchical arrays (instances declared later, generate blocks, inner dynamic dimensions) and methods on selected elements of hierarchical arrays.
 - `new` assigned to a hierarchical name.
 
-## nvc-sv 0.16.4
+## nvc-sv 0.16.4 - 2026-11-19
 - `$sformatf` with constant arguments can be used in a constant expression, including `%m`, which gives the hierarchical name of each instance.
 - An `always_comb` or `always_latch` with no sensitivities runs once at time 0 without a warning.
 - A variable output port is no longer merged with its actual when the actual is forced, so a force outside the instance does not change the value inside.
 
-## nvc-sv 0.16.3
+## nvc-sv 0.16.3 - 2026-11-18
 - No simulator changes; toolchain release 0.16.3.
 
-## nvc-sv 0.16.2
+## nvc-sv 0.16.2 - 2026-11-18
 - A VHDL real generic can be set from a Verilog `real`, `realtime` or untyped real parameter, and an integer value given for a real generic (or a real one for an integer generic) is converted.
 - A generic of a component that cannot be mapped to the Verilog parameter is reported once for each generic of the component rather than at every instance.
 - A record generic with a default value no longer crashes the elaboration.
 
-## nvc-sv 0.16.1
+## nvc-sv 0.16.1 - 2026-11-18
 - A null waveform (`s <= null after 1 ns`) is accepted for a signal parameter of a subprogram, and a null transaction on a wide guarded signal no longer crashes the simulation.
 - A block configuration may contain `use` clauses.
 - A generate block can be written directly as a module item in Verilog without a surrounding `generate` region, and a duplicate generate block name in the same scope is now an error.
@@ -145,15 +189,17 @@
 - A VHDL component bound to a Verilog module may omit the outputs of the module.
 - A Verilog string parameter can set a VHDL generic of an enumeration type (including `boolean`).
 - Installing OSVVM with `--install` starts from a fresh build index, so it also works when no library was installed before.
+- The Linux archive includes `lib/pkgconfig/nvc-sv.pc` for building VHPI plugins.
+- A container image with the command-line toolchain, `ghcr.io/chgentso/nvc-sv:<version>` (also `latest`), is published with each release: `docker run --rm -v "$PWD:/work" -w /work ghcr.io/chgentso/nvc-sv:latest nvc-sv --version`.
 
-## nvc-sv 0.16.0
+## nvc-sv 0.16.0 - 2026-11-18
 - The program is now called `nvc-sv` and the toolchain has its own version, 0.16.0, reported first by `--version`: `nvc-sv 0.16.0 (based on nvc 1.24-devel)`.  When started through a link called `nvc` the first line is `nvc 1.24-devel (nvc-sv 0.16.0)`, as tools that parse the upstream format expect.
 - The installed files are in `lib/nvc-sv`, `libexec/nvc-sv`, `share/nvc-sv` and `include/nvc-sv` (with `nvc-sv.pc`, `nvc-sv.1` and the completion script `nvc-sv`), so nvc-sv does not share any file with an upstream nvc and both can be installed in one prefix.  The user libraries of `--install` are now in `~/.nvc-sv/lib`: libraries installed by an earlier version in `~/.nvc/lib` are not used and must be installed again.
 - An installed tree can be copied to another place: the libraries, scripts and data are found relative to the program (`../lib/nvc-sv`, `../lib64/nvc-sv`, `../libexec/nvc-sv`, `../share/nvc-sv`) before the directories chosen when it was configured.
 - Each variable `NVC_<NAME>` can also be set as `NVC_SV_<NAME>`, which wins when both are set.  Models reading the environment with `std.env.getenv` see the real variables.
 - Crash reports point to the issue tracker of this fork.
 
-## Unreleased changes
+## nvc-sv changes before 0.16.0 (internal builds, not released)
 - `--netlist` writes an unpacked array (or a VHDL array of arrays or records) of more than 65536 bits as a Yosys style memory in the `memories` section of its module (`width`, `start_offset`, `size` and, for several dimensions, the attribute `dims`) instead of a list of bit numbers.  It has no entry in `netnames`, the pins of cells that would carry its bits are left out, and the cell has the attributes `memories_read`, `memories_written` or `memory_ports` (`port=memory`) instead.
 - An error that `--relaxed` would accept or downgrade to a warning now has the hint that says so in every case, and the JSON messages of `--messages=json` carry `"relaxable":true` for it so that tools can offer the option.
 - With `--relaxed`, an unconstrained port may have a default value such as `(others => '0')` which has no index range of its own: this gives a warning and the port takes the range of its actual.  An unconnected port with such a default is still an error.
@@ -169,7 +215,7 @@
 - The new `--black-box-missing[=LIB,...]` option, given when analysing and when elaborating, elaborates an instance of a unit that cannot be found as an empty black box instead of failing: a VHDL component that nothing is bound to (its ports are those of the declaration), a VHDL `entity lib.unit` instance (its ports and generics are inferred from the port and generic maps) and a Verilog module (ports from the named connections, `p0`, `p1`, ... for positional ones, with the widths of the actuals).  A list restricts it to units of those libraries.  Each unit is reported once as a note, the design cannot be run with `-r`, and `--netlist` draws the boxes as cells of the missing unit's name with the attribute `blackbox` and, for inferred ports, `inferred_ports`.
 - The new `--scan` command prints, as one line of JSON for each source file, the design units the file provides and the units it requires, without needing any library, so that the order of analysis can be computed before anything is analysed.  It takes the same options as `-a`.
 - The new `--symbols` option of `--scan` adds to each file's line of JSON the declarations in the file (ports, generics and parameters, signals, nets and variables, constants, types and their fields and literals, subprograms with their parameters, components, classes, modports, processes, blocks and instances) with the line, column and length of their names and the unit or scope that contains them, and the references to names, with the position of the declaration they resolve to where the parser could resolve it, or the name of the design unit they refer to.  It is meant for editors and language servers.
-- The new `--netlist` command writes a block schematic of an elaborated VHDL, Verilog or SystemVerilog design as Yosys JSON for netlistsvg and the TerosHDL schematic viewer, with one module per instance, processes as cells, SystemVerilog interfaces as bundles of pins and record fields as nets.  Use `--top-only` or `--depth=N` to limit the levels written.  See the section NETLIST OUTPUT of the manual.
+- The new `--netlist` command writes a block schematic of an elaborated VHDL, Verilog or SystemVerilog design as Yosys JSON for netlistsvg and other schematic viewers, with one module per instance, processes as cells, SystemVerilog interfaces as bundles of pins and record fields as nets.  Use `--top-only` or `--depth=N` to limit the levels written.  See the section NETLIST OUTPUT of the manual.
 - The new `--evidence` option of `--netlist` adds what a clock domain analysis needs: an `evidence` object in each `$process` cell with the class of the process (`seq`, `comb`, `latch`, `mixed` or `other`), its clock pins and edges, asynchronous controls, and for each output the class, clock, the pins it depends on and whether it is a plain copy of one input, and the attributes of signals, ports, entities and architectures (`async_reg`, `keep`, `cdc_*`, ...) as strings.  It is filled in for VHDL processes and for Verilog and System Verilog processes (`always`, `always_ff`, `always_comb`, `always_latch`, continuous assignments and gates), and Verilog attribute instances such as `(* ASYNC_REG = "TRUE" *)` on modules, ports and declarations are kept and written as attributes.  A clock or asynchronous control also gives the netlist bits of the signal, so that one element or field of an array of records is told from the others in its pin, and a process or output that is approximate gives the `reasons`.  The output is unchanged without the option.
 - Each cell and module of the `--netlist` output has a `generics` array with the type, the elaborated value and whether the instantiation overrode the default for every generic or parameter, in addition to the textual `parameters` object.  The values of a VHDL entity instantiated from Verilog are included.
 - A VPI application can call `vpi_nvc_connections` (declared in `vpi_ext_nvc.h`) to find what drives a signal or a range of it, for VHDL and Verilog alike: the processes with their kind, instance and source location, the signals on the other side of port connections, and forces.  Direct-mapped VHDL input ports, which are merged with the signal they are connected to, are reported as port connections too.
@@ -213,19 +259,6 @@
 - Fixed comparing two-state Verilog values which gave an unknown result.
 - Fixed values of implicit enum names following an explicit value.
 - Fixed parsing of `if` generate with an instance and no `begin`.
-- Fixed a crash after a severity `failure` assertion failure during
-  elaboration.
-- Aliases of globally static names are now correctly treated as globally
-  static themselves (#1683).
-- Fixed connecting VHDL `std_logic_vector` signals to System Verilog
-  `input logic` ports in mixed language simulation (#1681).
-- Logical operators on arrays and IEEE vectors now emit a warning if
-  their operands differ in length (from @NikLeberg) (#1667).
-- Added basic support for Verilog `$setup`, `$hold`, `$recovery`, and
-  `$removal` timing checks (from @Blebowski).
-- Fixed a crash when a PSL directive has an inline clock expression
-  (#1693).
-- PSL declarations are now accepted in generate blocks (#1694).
 - Fixed lexing of the PSL `until!_` operator in PSL comments.
 - Fixed PSL `before` and `before!` properties which did not report a
   failure when the right hand operand held first.
@@ -297,8 +330,6 @@
   through block and generate statement labels and component instances.
 - Fixed crashes when a PSL property declaration contains HDL operators
   or a PSL fairness statement is simulated.
-- Added a `pkg-config` configuration file to aid locating the VHPI
-  headers (from @gsmecher).
 - The `'IMAGE` and `to_string` of an enumeration literal that is an
   extended identifier now preserve the case and double any reverse
   solidus inside the identifier, and `'VALUE` accepts that format.
@@ -333,6 +364,23 @@
   instance.
 - Verilog module instances are now resolved in any library on the
   library search path, not just the library of the enclosing unit.
+
+## Upstream nvc changes after 1.23.0 (merged into nvc-sv up to 2026-10-28)
+- Fixed a crash after a severity `failure` assertion failure during
+  elaboration.
+- Aliases of globally static names are now correctly treated as globally
+  static themselves (#1683).
+- Fixed connecting VHDL `std_logic_vector` signals to System Verilog
+  `input logic` ports in mixed language simulation (#1681).
+- Logical operators on arrays and IEEE vectors now emit a warning if
+  their operands differ in length (from @NikLeberg) (#1667).
+- Added basic support for Verilog `$setup`, `$hold`, `$recovery`, and
+  `$removal` timing checks (from @Blebowski).
+- Fixed a crash when a PSL directive has an inline clock expression
+  (#1693).
+- PSL declarations are now accepted in generate blocks (#1694).
+- Added a `pkg-config` configuration file to aid locating the VHPI
+  headers (from @gsmecher).
 - Several other minor bugs were resolved (#1663, #1672, #1668, #1670,
   #1678, #1686, #1687, #1692, #1695, #1700, #1707).
 
