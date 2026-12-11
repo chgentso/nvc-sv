@@ -1,0 +1,5 @@
+put k: vpi_access2.k cannot be written: the design never writes it and reads its initial value as a constant; an --access specification that names it makes it writable
+get u0.t1: signal vpi_access2.u0.t1 is not visible; rerun with --access=r:vpi_access2.u0.* (or --access=full)
+k=5 y=6 dout=101 r=101
+r=103
+PASSED

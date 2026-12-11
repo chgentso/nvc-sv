@@ -259,6 +259,8 @@ typedef struct {
    unsigned         npath;     // Steps to a value held in memory
    const vpi_step_t *path;
    bool             hidden_reported;
+   uint8_t          access_ok;     // Accesses allowed (vpi_check_access)
+   uint32_t         access_epoch;  // Plan of access_ok (vpi_check_access)
 } c_abstractDecl;
 
 typedef struct {
@@ -417,6 +419,8 @@ typedef struct _vpi_context {
    hash_t        *classdesc;   // Layout of each class
    vpiObjectList  pins;        // Objects kept alive for a debugger
    struct _vpi_put_event *puts; // Puts with a delay, by time (vpi_put_later)
+   svsim_plan_t  *access_plan; // Visibility plan of access_epoch
+   uint32_t       access_epoch;
 } vpi_context_t;
 
 // A put from VPI with a delay on a SystemVerilog object (vpi_put_later)
@@ -456,7 +460,7 @@ static c_abstractDecl *build_mem_array(c_abstractDecl *base, vlog_node_t rnode,
 static storage_t vpi_mem_layout(vlog_node_t type, unsigned *size);
 static const char *vpi_obj_name(c_vpiObject *obj);
 static const char *vpi_obj_fullname(c_vpiObject *obj);
-static bool vpi_check_access(c_abstractDecl *decl, bool write);
+static inline bool vpi_check_access(c_abstractDecl *decl, bool write);
 static c_abstractDecl *build_dyn_array(c_abstractDecl *base, vlog_node_t where,
                                        c_abstractScope *scope,
                                        vlog_node_t type, PLI_INT32 kind,
@@ -8337,12 +8341,56 @@ static char *const_var_write_msg(const char *name)
                     "specification that names it makes it writable", name);
 }
 
-static bool vpi_check_access(c_abstractDecl *decl, bool write)
+#define ACCESS_OK_READ  (1 << 0)
+#define ACCESS_OK_WRITE (1 << 1)
+
+static bool vpi_check_access_slow(c_abstractDecl *decl, c_abstractDecl *root,
+                                  bool write)
+   __attribute__((noinline));
+
+static bool vpi_check_access_slow(c_abstractDecl *decl, c_abstractDecl *root,
+                                  bool write)
+{
+   vpi_context_t *c = vpi_context();
+   svsim_plan_t *plan = svsim_plan_current();
+   if (plan != c->access_plan) {
+      c->access_plan = plan;
+      c->access_epoch++;
+   }
+
+   char *msg = NULL;
+   if (write && root->where != NULL && vlog_lower_is_const_var(root->where))
+      msg = const_var_write_msg(vpi_obj_fullname(&(root->object)));
+   else if (svsim_plan_check(root->scope->block, root->where,
+                             vpi_obj_fullname(&(root->object)), write, &msg)) {
+      if (root->access_epoch != c->access_epoch) {
+         root->access_epoch = c->access_epoch;
+         root->access_ok = 0;
+      }
+      root->access_ok |= write ? ACCESS_OK_WRITE : ACCESS_OK_READ;
+      return true;
+   }
+
+   vpi_error(vpiError, &(decl->object.loc), "%s", msg);
+
+   if (!root->hidden_reported && !opt_get_int(OPT_PLI_DEBUG)) {
+      root->hidden_reported = true;
+      diag_t *d = diag_new(DIAG_ERROR, NULL);
+      diag_printf(d, "%s", msg);
+      diag_emit(d);
+   }
+
+   free(msg);
+   return false;
+}
+
+static inline bool vpi_check_access(c_abstractDecl *decl, bool write)
 {
    // A signal the visibility plan hides (see --access) cannot be read,
    // written or watched, whether or not it still has storage
 
-   if (svsim_plan_current() == NULL)
+   svsim_plan_t *plan = svsim_plan_current();
+   if (plan == NULL)
       return true;
 
    c_abstractDecl *root = decl;
@@ -8356,24 +8404,17 @@ static bool vpi_check_access(c_abstractDecl *decl, bool write)
    if (root->scope == NULL || root->scope->block == NULL)
       return true;
 
-   char *msg = NULL;
-   if (write && root->where != NULL && vlog_lower_is_const_var(root->where))
-      msg = const_var_write_msg(vpi_obj_fullname(&(root->object)));
-   else if (svsim_plan_check(root->scope->block, root->where,
-                             vpi_obj_fullname(&(root->object)), write, &msg))
+   // The verdict depends only on the plan and the declaration: an allowed
+   // access is remembered for the plan in effect, so a get or put does
+   // not match the name against the --access globs each time.  A denied
+   // access is checked and reported again each time.
+   const vpi_context_t *c = vpi_context();
+   const uint8_t okbit = write ? ACCESS_OK_WRITE : ACCESS_OK_READ;
+   if (likely(plan == c->access_plan && root->access_epoch == c->access_epoch
+              && (root->access_ok & okbit)))
       return true;
 
-   vpi_error(vpiError, &(decl->object.loc), "%s", msg);
-
-   if (!root->hidden_reported && !opt_get_int(OPT_PLI_DEBUG)) {
-      root->hidden_reported = true;
-      diag_t *d = diag_new(DIAG_ERROR, NULL);
-      diag_printf(d, "%s", msg);
-      diag_emit(d);
-   }
-
-   free(msg);
-   return false;
+   return vpi_check_access_slow(decl, root, write);
 }
 
 DLLEXPORT
