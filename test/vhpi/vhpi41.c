@@ -6,7 +6,7 @@
 
 #include <string.h>
 
-static vhpiHandleT ur, us, uflag, uw, uasc, ui, top_q, flag_cb;
+static vhpiHandleT ur0, ur, us, uflag, uw, uasc, ui, top_q, flag_cb;
 static int step, r_changes, s_changes, flag_changes;
 
 static void check_value(vhpiHandleT h, const char *expect, int line)
@@ -78,6 +78,7 @@ static void next_step(const vhpiCbDataT *cb_data)
    switch (step++) {
    case 0:   // 10 ns
       CHECK_VALUE(ur, "0101");
+      CHECK_VALUE(ur0, "1");
       CHECK_VALUE(us, "0101");
       CHECK_VALUE(uflag, "X");
       CHECK_VALUE(uw, "X");
@@ -112,6 +113,8 @@ static void next_step(const vhpiCbDataT *cb_data)
       break;
    case 5:   // 60 ns
       CHECK_VALUE(ur, "1000");
+      CHECK_VALUE(ur0, "0");
+      put(ur0, "1", vhpiDepositPropagate);   // The force of r wins
       CHECK_VALUE(us, "1000");
       put(ur, "0000", vhpiDepositPropagate);   // The force wins
       break;
@@ -144,8 +147,12 @@ static void start_of_sim(const vhpiCbDataT *cb_data)
    ui = VHPI_CHECK(vhpi_handle_by_name(":vhpi41:u:i", NULL));
    top_q = VHPI_CHECK(vhpi_handle_by_name(":vhpi41:q", NULL));
 
-   // A real variable is not a std_ulogic object
-   fail_unless(vhpi_handle_by_name(":vhpi41:u:x", NULL) == NULL);
+   // A real variable has type real
+   vhpiHandleT ux = VHPI_CHECK(vhpi_handle_by_name(":vhpi41:u:x", NULL));
+   vhpiValueT xv = { .format = vhpiRealVal };
+   VHPI_CHECK(vhpi_get_value(ux, &xv));
+   fail_unless(xv.value.real == 1.5);
+   vhpi_release_handle(ux);
 
    fail_unless(vhpi_get(vhpiKindP, ur) == vhpiSigDeclK);
    check_string(vhpi_get_str(vhpiFullNameP, ur), ":VHPI41:U:R");
@@ -167,16 +174,10 @@ static void start_of_sim(const vhpiCbDataT *cb_data)
    for (vhpiHandleT d; (d = vhpi_scan(it)); vhpi_release_handle(d))
       vhpi_printf("decl %s", vhpi_get_str(vhpiNameP, d));
 
-   // An element has no value of its own yet
-   vhpiHandleT r0 = vhpi_handle_by_index(vhpiIndexedNames, ur, 0);
-   if (r0 != NULL) {
-      vhpiValueT value = { .format = vhpiLogicVal };
-      fail_unless(vhpi_get_value(r0, &value) != 0);
-      vhpiErrorInfoT info;
-      if (vhpi_check_error(&info))
-         vhpi_printf("r(0): %s", info.message);
-      vhpi_release_handle(r0);
-   }
+   // The elements of a vector: r is 3 downto 0
+   ur0 = VHPI_CHECK(vhpi_handle_by_index(vhpiIndexedNames, ur, 3));
+   check_string(vhpi_get_str(vhpiNameP, ur0), "r(0)");
+   fail_unless(vhpi_get(vhpiKindP, ur0) == vhpiIndexedNameK);
 
    vhpiHandleT ur2 = VHPI_CHECK(vhpi_handle_by_name("r", u));
    fail_unless(vhpi_compare_handles(ur, ur2));

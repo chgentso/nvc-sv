@@ -4020,3 +4020,5 @@ vpi_access2     verilog,vpi,gold,$NVC_ACCESS=auto
 vhpi39          shell
 vhpi40          vhpi,gold
 vhpi41          shell
+vhpi42          shell
+vhpi43          shell

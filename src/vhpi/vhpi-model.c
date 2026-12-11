@@ -262,10 +262,23 @@ typedef struct {
 
 DEF_CLASS(elemDecl, vhpiElemDeclK, decl.object);
 
+typedef enum {
+   VLOG_LOGIC,    // Net or variable of std_ulogic or std_ulogic_vector
+   VLOG_REAL,     // Real variable
+   VLOG_STRING,   // String variable
+   VLOG_ARRAY,    // Unpacked array
+} vhpi_vlog_kind_t;
+
 typedef struct {
-   vpiHandle  handle;   // The net or variable in the VPI model
-   uint32_t   width;
-   uint8_t   *buf;      // Its value as std_ulogic positions
+   vpiHandle         handle;   // The object in the VPI model
+   vhpi_vlog_kind_t  kind;
+   uint32_t          width;    // Bits, characters or array elements
+   int64_t           left;     // Index of the leftmost array element
+   int64_t           step;     // Index increment from left to right
+   bool              scalar;   // Array of std_ulogic elements
+   vpiHandle        *elems;    // Handles of the array elements
+   uint8_t          *buf;      // The value as VHDL stores it
+   size_t            bufsz;
 } vhpi_vlog_t;
 
 typedef struct {
@@ -421,6 +434,7 @@ typedef struct {
    c_prefixedName prefixedName;
    vhpiIntT       BaseIndex;
    vhpiIntT       offset;
+   vhpi_vlog_t   *vlog;      // An element of a Verilog object
    vhpi_sigcache_t cache;
 } c_indexedName;
 
@@ -484,6 +498,7 @@ typedef struct {
    c_designInstUnit designInstUnit;
    c_stmt           stmt;
    tree_t           outer;
+   bool             vlog_visible;   // Verilog instance inside a component
    vhpiCharT       *CompName;
    jit_handle_t     outer_handle;
    UNSAFE_MPTR      outer_privdata;
@@ -530,7 +545,8 @@ typedef struct {
    vhpiCbDataT   data;
    vhpiHandleT   handle;
    rt_watch_t   *watch;
-   vpiHandle     vpi_cb;   // Value change of a Verilog net or variable
+   vpiHandle    *vpi_cbs;   // Value change of a Verilog object
+   int           num_vpi_cbs;
    uint64_t      delay;
 } c_callback;
 
@@ -637,6 +653,12 @@ static c_refcounted *is_refcounted(c_vhpiObject *obj);
 static c_tool *build_tool(int argc, char **argv);
 static void vhpi_arm_phase(vhpi_context_t *c, int32_t reason);
 static vhpi_vlog_t *vhpi_vlog_of(c_vhpiObject *obj);
+static c_typeDecl *vhpi_vlog_string_type(c_vhpiObject *obj, c_objDecl *od);
+static vpiHandle *vhpi_vlog_elems(c_vhpiObject *obj, vhpi_vlog_t *vl);
+static bool vhpi_vlog_read(c_vhpiObject *obj, vhpi_vlog_t *vl);
+static vhpi_vlog_t *vhpi_vlog_new(vpiHandle vh, const char **what);
+static const char *vhpi_vlog_unsupported(c_vhpiObject *where,
+                                         const char *name);
 static PLI_INT32 vhpi_vlog_change_cb(p_cb_data cb_data_p);
 static int32_t vhpi_repeat_reason(int32_t reason);
 
@@ -1821,7 +1843,9 @@ static c_typeDecl *vhpi_get_type(c_vhpiObject *obj)
       return td;
 
    c_objDecl *od = is_objDecl(obj);
-   if (od != NULL && od->Type != NULL)
+   if (od != NULL && od->vlog != NULL && od->vlog->kind == VLOG_STRING)
+      return vhpi_vlog_string_type(obj, od);
+   else if (od != NULL && od->Type != NULL)
       return od->Type;
    else if (od != NULL) {
       c_abstractRegion *r = od->decl.ImmRegion;
@@ -1980,6 +2004,14 @@ static vhpiIntT vhpi_get_size(c_vhpiObject *obj)
       }
 
       return (std->Size = size);
+   }
+
+   vhpi_vlog_t *vl = vhpi_vlog_of(obj);
+   if (vl != NULL && vl->kind == VLOG_STRING)
+      return vhpi_vlog_read(obj, vl) ? vl->width : vhpiUndefined;
+   else if (vl != NULL) {
+      c_typeDecl *td = vhpi_get_type(obj);
+      return vhpi_get_size(&(td->decl.object));
    }
 
    c_objDecl *od = is_objDecl(obj);
@@ -2656,28 +2688,50 @@ vhpiHandleT vhpi_register_cb(vhpiCbDataT *cb_data_p, int32_t flags)
 
          vhpi_vlog_t *vl = vhpi_vlog_of(obj);
          if (vl != NULL) {
-            // A Verilog net or variable is watched by the VPI model
+            // A Verilog object is watched by the VPI model: an array
+            // through each of its elements
             cb->handle = internal_handle_for(&(cb->refcounted.object));
 
-            s_vpi_time t = { .type = vpiSuppressTime };
-            s_vpi_value v = { .format = vpiSuppressVal };
-            s_cb_data vcb = {
-               .reason    = cbValueChange,
-               .cb_rtn    = vhpi_vlog_change_cb,
-               .obj       = vl->handle,
-               .time      = &t,
-               .value     = &v,
-               .user_data = (PLI_BYTE8 *)cb->handle,
-            };
-            if ((cb->vpi_cb = vpi_register_cb(&vcb)) == NULL) {
-               s_vpi_error_info info = { .message = "unknown error" };
-               vpi_chk_error(&info);
-               vhpi_error(vhpiError, obj_loc(obj), "cannot watch %s: %s",
-                          vhpi_get_name(obj), info.message);
-               drop_handle(vhpi_context(), cb->handle);
-               drop_handle(vhpi_context(), cb->data.obj);
-               return NULL;
+            vpiHandle *objs = &(vl->handle);
+            int nobjs = 1;
+            if (vl->kind == VLOG_ARRAY) {
+               if ((objs = vhpi_vlog_elems(obj, vl)) == NULL) {
+                  drop_handle(vhpi_context(), cb->handle);
+                  drop_handle(vhpi_context(), cb->data.obj);
+                  return NULL;
+               }
+               nobjs = vl->width;
             }
+
+            cb->vpi_cbs = pool_malloc_array(vhpi_context()->pool, nobjs,
+                                            sizeof(vpiHandle));
+
+            for (int i = 0; i < nobjs; i++) {
+               s_vpi_time t = { .type = vpiSuppressTime };
+               s_vpi_value v = { .format = vpiSuppressVal };
+               s_cb_data vcb = {
+                  .reason    = cbValueChange,
+                  .cb_rtn    = vhpi_vlog_change_cb,
+                  .obj       = objs[i],
+                  .time      = &t,
+                  .value     = &v,
+                  .user_data = (PLI_BYTE8 *)cb->handle,
+               };
+               if ((cb->vpi_cbs[i] = vpi_register_cb(&vcb)) == NULL) {
+                  s_vpi_error_info info = { .message = "unknown error" };
+                  vpi_chk_error(&info);
+                  vhpi_error(vhpiError, obj_loc(obj), "cannot watch %s: %s",
+                             vhpi_get_name(obj), info.message);
+                  for (int j = 0; j < i; j++)
+                     vpi_remove_cb(cb->vpi_cbs[j]);
+                  cb->vpi_cbs = NULL;
+                  drop_handle(vhpi_context(), cb->handle);
+                  drop_handle(vhpi_context(), cb->data.obj);
+                  return NULL;
+               }
+            }
+
+            cb->num_vpi_cbs = nobjs;
 
             if (flags & vhpiReturnCb)
                return user_handle_for(&(cb->refcounted.object));
@@ -2732,9 +2786,11 @@ int vhpi_remove_cb(vhpiHandleT handle)
    vhpi_context_t *c = vhpi_context();
 
    if (cb->Reason == vhpiCbValueChange) {
-      if (cb->vpi_cb != NULL) {
-         vpi_remove_cb(cb->vpi_cb);
-         cb->vpi_cb = NULL;
+      if (cb->vpi_cbs != NULL) {
+         for (int i = 0; i < cb->num_vpi_cbs; i++)
+            vpi_remove_cb(cb->vpi_cbs[i]);
+         cb->vpi_cbs = NULL;
+         cb->num_vpi_cbs = 0;
       }
       else {
          watch_free(c->model, cb->watch);
@@ -2922,8 +2978,8 @@ vhpiHandleT vhpi_handle(vhpiOneToOneT type, vhpiHandleT referenceHandle)
    case vhpiParamDecl:
       {
          c_forGenerate *g = cast_forGenerate(obj);
-         if (g == NULL)
-            return NULL;
+         if (g == NULL || g->ParamDecl == NULL)
+            return NULL;   // No parameter for a Verilog generate scope
 
          return user_handle_for(&(g->ParamDecl->objDecl.decl.object));
       }
@@ -3031,6 +3087,7 @@ vhpiHandleT vhpi_handle_by_name(const char *name, vhpiHandleT scope)
       bool found = false;
       c_iterator it = {};
       c_abstractRegion *region = is_abstractRegion(where);
+
       if (region != NULL) {
          vhpiObjectListT *decls = expand_lazy_list(where, &(region->Decls));
          for (int i = 0; i < decls->count; i++) {
@@ -3066,6 +3123,61 @@ vhpiHandleT vhpi_handle_by_name(const char *name, vhpiHandleT scope)
          }
       }
 
+      char *index = found ? NULL : strchr(elem, '(');
+      if (index != NULL && index > elem) {
+         // An element named by its prefix and index: x(3) or x(1)(2)
+         *index = '\0';
+         c_vhpiObject *prefix = NULL;
+         if (region != NULL) {
+            vhpiObjectListT *decls = expand_lazy_list(where, &(region->Decls));
+            for (int i = 0; i < decls->count && prefix == NULL; i++) {
+               if (vhpi_name_cmp(decls->items[i], elem))
+                  prefix = decls->items[i];
+            }
+         }
+         *index = '(';
+
+         if (prefix != NULL) {
+            where = prefix;
+            found = true;
+         }
+
+         for (char *p = index; found && *p == '('; ) {
+            char *close = strchr(p, ')');
+            if (close == NULL) {
+               found = false;
+               break;
+            }
+
+            LOCAL_TEXT_BUF want = tb_new();
+            tb_printf(want, "%s%.*s", vhpi_get_name(where),
+                      (int)(close - p + 1), p);
+
+            found = false;
+            c_iterator iit = {};
+            if (init_iterator(&iit, vhpiIndexedNames, where)) {
+               for (int i = 0; i < iit.list->count; i++) {
+                  const char *n = (char *)vhpi_get_name(iit.list->items[i]);
+                  if (strcasecmp(n, tb_get(want)) == 0) {
+                     where = iit.list->items[i];
+                     found = true;
+                     break;
+                  }
+               }
+            }
+
+            p = close + 1;
+         }
+
+         if (!found && prefix != NULL) {
+            vhpi_error(vhpiError, obj_loc(where), "no element %s in %s",
+                       elem, vhpi_get_full_name(where));
+            return NULL;
+         }
+         else if (found)
+            continue;
+      }
+
       if (!found) {
          // A signal of a Verilog module is not a VHPI object, but one the
          // access plan hides (--access) gives the same error as in VPI
@@ -3084,7 +3196,8 @@ vhpiHandleT vhpi_handle_by_name(const char *name, vhpiHandleT scope)
                return NULL;
             }
 
-            const char *kind = vhpi_verilog_name_kind(where->tree, elem);
+            const char *kind = vhpi_vlog_unsupported(where, elem)
+               ?: vhpi_verilog_name_kind(where->tree, elem);
             if (kind != NULL) {
                vhpi_error(vhpiError, obj_loc(where), "sorry, Verilog %s %s "
                           "of %s is not accessible through VHPI", kind, elem,
@@ -3852,46 +3965,180 @@ static vhpi_sigcache_t *vhpi_sigcache(c_vhpiObject *obj)
 static vhpi_vlog_t *vhpi_vlog_of(c_vhpiObject *obj)
 {
    c_objDecl *od = is_objDecl(obj);
-   return od != NULL ? od->vlog : NULL;
+   if (od != NULL)
+      return od->vlog;
+
+   c_indexedName *in = is_indexedName(obj);
+   if (in != NULL)
+      return in->vlog;
+
+   return NULL;
+}
+
+static c_typeDecl *vhpi_vlog_string_type(c_vhpiObject *obj, c_objDecl *od)
+{
+   // The range of a Verilog string follows its current length
+
+   c_subTypeDecl *std = is_subTypeDecl(&(od->Type->decl.object));
+   assert(std != NULL && std->Constraints.list.count == 1);
+
+   if (vhpi_vlog_read(obj, od->vlog)) {
+      c_intRange *ir = is_intRange(std->Constraints.list.items[0]);
+      ir->RightBound = od->vlog->width;
+      ir->range.IsNull = od->vlog->width == 0;
+      std->Size = od->vlog->width;
+   }
+
+   return od->Type;
+}
+
+static bool vhpi_vlog_error(c_vhpiObject *obj, const char *what)
+{
+   s_vpi_error_info info = { .message = "no value" };
+   if (vpi_chk_error(&info)) {
+      vhpi_error(vhpiError, obj_loc(obj), "cannot %s %s: %s", what,
+                 vhpi_get_name(obj), info.message);
+      return true;
+   }
+
+   return false;
+}
+
+static void vhpi_vlog_reserve(vhpi_vlog_t *vl, size_t size)
+{
+   // The memory belongs to the context, like the VHPI objects
+   if (vl->bufsz < size) {
+      vl->bufsz = MAX(size, vl->bufsz * 2);
+      vl->buf = pool_malloc(vhpi_context()->pool, vl->bufsz);
+   }
+}
+
+static vpiHandle *vhpi_vlog_elems(c_vhpiObject *obj, vhpi_vlog_t *vl)
+{
+   // The elements of a Verilog array from left to right
+
+   if (vl->elems != NULL)
+      return vl->elems;
+
+   vpiHandle *elems = pool_malloc_array(vhpi_context()->pool, vl->width,
+                                        sizeof(vpiHandle));
+   for (uint32_t i = 0; i < vl->width; i++) {
+      const int64_t index = vl->left + i * vl->step;
+      if ((elems[i] = vpi_handle_by_index(vl->handle, index)) == NULL) {
+         vhpi_vlog_error(obj, "get the elements of");
+         for (uint32_t j = 0; j < i; j++)
+            vpi_release_handle(elems[j]);
+         return NULL;
+      }
+   }
+
+   return (vl->elems = elems);
+}
+
+static uint8_t vhpi_vlog_logic_pos(char ch)
+{
+   switch (ch) {
+   case '0': return 2;
+   case '1': return 3;
+   case 'z': case 'Z': return 4;
+   default: return 1;
+   }
 }
 
 static bool vhpi_vlog_read(c_vhpiObject *obj, vhpi_vlog_t *vl)
 {
-   // The value of a Verilog net or variable read through the VPI model
-   // as std_ulogic positions: '0', '1', 'Z' and 'X'
+   // The value of a Verilog object read through the VPI model as VHDL
+   // stores it: std_ulogic positions ('0', '1', 'Z' and 'X'), a real or
+   // the characters of a string
 
-   s_vpi_value value = { .format = vpiBinStrVal };
-   vpi_get_value(vl->handle, &value);
+   switch (vl->kind) {
+   case VLOG_LOGIC:
+      {
+         s_vpi_value value = { .format = vpiBinStrVal };
+         vpi_get_value(vl->handle, &value);
 
-   s_vpi_error_info info = { .message = "no value" };
-   if (vpi_chk_error(&info) || value.format != vpiBinStrVal) {
-      vhpi_error(vhpiError, obj_loc(obj), "cannot get value of %s: %s",
-                 vhpi_get_name(obj), info.message);
-      return false;
-   }
+         if (vhpi_vlog_error(obj, "get value of"))
+            return false;
 
-   const char *str = value.value.str;
-   const int64_t pad = (int64_t)vl->width - (int64_t)strlen(str);
-   for (uint32_t i = 0; i < vl->width; i++) {
-      // The string has one digit for each bit, most significant first
-      const char ch = (int64_t)i >= pad ? str[i - pad] : 'x';
-      switch (ch) {
-      case '0': vl->buf[i] = 2; break;
-      case '1': vl->buf[i] = 3; break;
-      case 'z': case 'Z': vl->buf[i] = 4; break;
-      default: vl->buf[i] = 1; break;
+         const char *str = value.value.str;
+         const int64_t pad = (int64_t)vl->width - (int64_t)strlen(str);
+         for (uint32_t i = 0; i < vl->width; i++) {
+            // One digit for each bit, most significant first
+            const char ch = (int64_t)i >= pad ? str[i - pad] : 'x';
+            vl->buf[i] = vhpi_vlog_logic_pos(ch);
+         }
       }
+      return true;
+
+   case VLOG_REAL:
+      {
+         s_vpi_value value = { .format = vpiRealVal };
+         vpi_get_value(vl->handle, &value);
+
+         if (vhpi_vlog_error(obj, "get value of"))
+            return false;
+
+         memcpy(vl->buf, &value.value.real, sizeof(double));
+      }
+      return true;
+
+   case VLOG_STRING:
+      {
+         s_vpi_value value = { .format = vpiStringVal };
+         vpi_get_value(vl->handle, &value);
+
+         if (vhpi_vlog_error(obj, "get value of"))
+            return false;
+
+         vl->width = strlen(value.value.str);
+         vhpi_vlog_reserve(vl, vl->width);
+         memcpy(vl->buf, value.value.str, vl->width);
+      }
+      return true;
+
+   case VLOG_ARRAY:
+      {
+         if (!vl->scalar) {
+            vhpi_error(vhpiError, obj_loc(obj), "sorry, the value of "
+                       "Verilog array %s can only be read through its "
+                       "elements", vhpi_get_name(obj));
+            return false;
+         }
+
+         vpiHandle *elems = vhpi_vlog_elems(obj, vl);
+         if (elems == NULL)
+            return false;
+
+         for (uint32_t i = 0; i < vl->width; i++) {
+            s_vpi_value value = { .format = vpiBinStrVal };
+            vpi_get_value(elems[i], &value);
+
+            if (vhpi_vlog_error(obj, "get value of"))
+               return false;
+
+            vl->buf[i] = vhpi_vlog_logic_pos(value.value.str[0]);
+         }
+      }
+      return true;
    }
 
-   return true;
+   return false;
+}
+
+static int vhpi_vlog_put_value(c_vhpiObject *obj, vpiHandle handle,
+                               s_vpi_value *value, PLI_INT32 flags)
+{
+   s_vpi_time t = { .type = vpiSimTime };
+   vpi_put_value(handle, value, &t, flags);
+   return vhpi_vlog_error(obj, "change value of");
 }
 
 static int vhpi_vlog_put(c_vhpiObject *obj, vhpi_vlog_t *vl,
-                         const uint8_t *src, int num_elems,
-                         vhpiPutValueModeT mode)
+                         const vhpiValueT *value_p, const uint8_t *src,
+                         int num_elems, vhpiPutValueModeT mode)
 {
-   // Write std_ulogic positions to a Verilog net or variable through
-   // the VPI model: the leftmost elements when there are fewer values
+   // Write a value to a Verilog object through the VPI model: the leftmost
+   // elements when there are fewer values than elements
 
    PLI_INT32 flags;
    switch (mode) {
@@ -3905,30 +4152,96 @@ static int vhpi_vlog_put(c_vhpiObject *obj, vhpi_vlog_t *vl,
       return 1;
    }
 
-   if (num_elems < (int)vl->width && !vhpi_vlog_read(obj, vl))
-      return 1;
-
    static const char map[] = "xx01zx01x";   // U X 0 1 Z W L H -
 
-   char *str LOCAL = xmalloc(vl->width + 1);
-   for (uint32_t i = 0; i < vl->width; i++) {
-      const uint8_t pos = i < num_elems ? src[i] : vl->buf[i];
-      str[i] = pos < ARRAY_LEN(map) - 1 ? map[pos] : 'x';
+   switch (vl->kind) {
+   case VLOG_LOGIC:
+      {
+         if (num_elems < (int)vl->width && !vhpi_vlog_read(obj, vl))
+            return 1;
+
+         char *str LOCAL = xmalloc(vl->width + 1);
+         for (uint32_t i = 0; i < vl->width; i++) {
+            const uint8_t pos = i < num_elems ? src[i] : vl->buf[i];
+            str[i] = pos < ARRAY_LEN(map) - 1 ? map[pos] : 'x';
+         }
+         str[vl->width] = '\0';
+
+         s_vpi_value value = { .format = vpiBinStrVal, .value.str = str };
+         return vhpi_vlog_put_value(obj, vl->handle, &value, flags);
+      }
+
+   case VLOG_REAL:
+      {
+         s_vpi_value value = { .format = vpiRealVal };
+         if (value_p != NULL && value_p->format == vhpiRealVal)
+            value.value.real = value_p->value.real;
+         else if (value_p != NULL && value_p->format == vhpiIntVal)
+            value.value.real = value_p->value.intg;
+         else if (value_p != NULL) {
+            vhpi_error(vhpiError, obj_loc(obj), "invalid format %s for "
+                       "object %s: expecting %s",
+                       vhpi_format_str(value_p->format),
+                       vhpi_get_name(obj), vhpi_format_str(vhpiRealVal));
+            return 1;
+         }
+         else if (!vhpi_vlog_read(obj, vl))
+            return 1;
+         else
+            memcpy(&value.value.real, vl->buf, sizeof(double));
+
+         return vhpi_vlog_put_value(obj, vl->handle, &value, flags);
+      }
+
+   case VLOG_STRING:
+      {
+         if (src == NULL && !vhpi_vlog_read(obj, vl))
+            return 1;
+         else if (src == NULL) {
+            src = vl->buf;
+            num_elems = vl->width;
+         }
+
+         char *str LOCAL = xmalloc(num_elems + 1);
+         memcpy(str, src, num_elems);
+         str[num_elems] = '\0';
+
+         s_vpi_value value = { .format = vpiStringVal, .value.str = str };
+         return vhpi_vlog_put_value(obj, vl->handle, &value, flags);
+      }
+
+   case VLOG_ARRAY:
+      {
+         if (!vl->scalar) {
+            vhpi_error(vhpiError, obj_loc(obj), "sorry, a value can only "
+                       "be put on an element of Verilog array %s",
+                       vhpi_get_name(obj));
+            return 1;
+         }
+
+         vpiHandle *elems = vhpi_vlog_elems(obj, vl);
+         if (elems == NULL)
+            return 1;
+
+         for (uint32_t i = 0; i < vl->width; i++) {
+            char str[2] = { 'x', '\0' };
+            if (src == NULL || i >= num_elems) {
+               if (src != NULL)
+                  break;   // Only the leftmost elements change
+            }
+            else if (src[i] < ARRAY_LEN(map) - 1)
+               str[0] = map[src[i]];
+
+            s_vpi_value value = { .format = vpiBinStrVal, .value.str = str };
+            if (vhpi_vlog_put_value(obj, elems[i], &value, flags))
+               return 1;
+         }
+
+         return 0;
+      }
    }
-   str[vl->width] = '\0';
 
-   s_vpi_value value = { .format = vpiBinStrVal, .value.str = str };
-   s_vpi_time t = { .type = vpiSimTime };
-   vpi_put_value(vl->handle, &value, &t, flags);
-
-   s_vpi_error_info info;
-   if (vpi_chk_error(&info)) {
-      vhpi_error(vhpiError, obj_loc(obj), "cannot change value of %s: %s",
-                 vhpi_get_name(obj), info.message);
-      return 1;
-   }
-
-   return 0;
+   return 1;
 }
 
 static PLI_INT32 vhpi_vlog_change_cb(p_cb_data cb_data_p)
@@ -4268,8 +4581,9 @@ int vhpi_put_value(vhpiHandleT handle,
       return 1;
 
    vhpi_vlog_t *vl = vhpi_vlog_of(obj);
-   if (vl != NULL && mode == vhpiRelease && value_p == NULL)
-      return vhpi_vlog_put(obj, vl, NULL, 0, mode);
+   if (vl != NULL && ((mode == vhpiRelease && value_p == NULL)
+                      || vl->kind == VLOG_REAL))
+      return vhpi_vlog_put(obj, vl, value_p, NULL, 0, mode);
 
    vhpi_ptr_t ptr = vl ? (vhpi_ptr_t){ .kind = PTR_RAW } : vhpi_get_ptr(obj);
    if (ptr.kind == PTR_NULL) {
@@ -4472,6 +4786,15 @@ int vhpi_put_value(vhpiHandleT handle,
       return 1;
    }
 
+   if (vl != NULL && vl->kind != VLOG_STRING && num_elems > vl->width) {
+      vhpi_error(vhpiError, obj_loc(obj), "too many values (%d) for "
+                 "%s object with %d elements", num_elems,
+                 vhpi_class_str(obj->kind), vl->width);
+      return 1;
+   }
+   else if (vl != NULL)
+      return vhpi_vlog_put(obj, vl, value_p, src, num_elems, mode);
+
    const vhpiIntT size = vhpi_get_size(obj);
    if (size == vhpiUndefined) {
       vhpi_error(vhpiError, obj_loc(obj), "cannot get size of %s object",
@@ -4484,9 +4807,6 @@ int vhpi_put_value(vhpiHandleT handle,
                  vhpi_class_str(obj->kind), size);
       return 1;
    }
-
-   if (vl != NULL)
-      return vhpi_vlog_put(obj, vl, src, num_elems, mode);
 
    if (ptr.kind == PTR_SIGNAL) {
       rt_model_t *model = vhpi_context()->model;
@@ -5396,6 +5716,10 @@ static void vhpi_lazy_indexed_names(c_vhpiObject *obj)
    assert(list != NULL);
    assert(list->count == 0);
 
+   vhpi_vlog_t *vl = vhpi_vlog_of(obj);
+   if (vl != NULL && vl->kind == VLOG_STRING)
+      return;   // The length of a Verilog string changes
+
    c_typeDecl *td = vhpi_get_type(obj);
    assert(td != NULL);
 
@@ -5450,6 +5774,19 @@ static void vhpi_lazy_indexed_names(c_vhpiObject *obj)
    do {
       c_indexedName *in = new_object(sizeof(c_indexedName), vhpiIndexedNameK);
       init_indexedName(in, et, obj, Constraints, indices);
+
+      if (vl != NULL && Constraints->count == 1) {
+         // The element of a Verilog object with the same index
+         c_intRange *ir = is_intRange(Constraints->items[0]);
+         const int64_t index = ir->range.IsUp ? ir->LeftBound + indices[0]
+            : ir->LeftBound - indices[0];
+
+         vpiHandle eh = vpi_handle_by_index(vl->handle, index);
+         if (eh == NULL)
+            vhpi_vlog_error(obj, "get the elements of");
+         else if ((in->vlog = vhpi_vlog_new(eh, NULL)) == NULL)
+            vpi_release_handle(eh);
+      }
 
       vhpi_list_add(list, &(in->prefixedName.name.expr.object));
 
@@ -5554,6 +5891,62 @@ static bool vhpi_has_vhdl_below(tree_t t)
    return false;
 }
 
+static bool vhpi_is_verilog_inside(c_abstractRegion *r)
+{
+   // A Verilog module instantiated as a component or a Verilog instance
+   // inside one: its Verilog instances, nets and variables are visible
+   switch (r->object.kind) {
+   case vhpiCompInstStmtK:
+      {
+         c_compInstStmt *ci = is_compInstStmt(&(r->object));
+         return vhpi_is_verilog_component(ci) || ci->vlog_visible;
+      }
+   case vhpiForGenerateK:
+   case vhpiIfGenerateK:
+      // Only built for a Verilog generate scope inside a component
+      return vhpi_is_verilog_block(r->object.tree);
+   default:
+      return false;
+   }
+}
+
+static void build_verilogGenerate(tree_t t, c_abstractRegion *region)
+{
+   // A generate scope of a Verilog module inside a component: a loop
+   // iteration g[2] is seen as the for generate g(2), a named block as an
+   // if generate
+
+   const char *name = istr(tree_ident(t));
+   const char *bracket = strchr(name, '[');
+
+   c_abstractRegion *r;
+   if (bracket != NULL) {
+      c_forGenerate *g = new_object(sizeof(c_forGenerate), vhpiForGenerateK);
+      init_stmt(&(g->stmt), t);
+      g->GenerateIndex = atoi(bracket + 1);
+      g->stmt.LabelName = new_stringf("%.*s", (int)(bracket - name), name);
+      r = &(g->region);
+      init_abstractRegion(r, region, t);
+      r->Name = new_stringf("%.*s(%d)", (int)(bracket - name), name,
+                            g->GenerateIndex);
+   }
+   else {
+      c_ifGenerate *g = new_object(sizeof(c_ifGenerate), vhpiIfGenerateK);
+      init_stmt(&(g->stmt), t);
+      r = &(g->region);
+      init_abstractRegion(r, region, t);
+   }
+
+   vhpi_list_add(&region->Stmts.list, &(r->object));
+}
+
+static bool vhpi_is_verilog_generate(tree_t t)
+{
+   tree_t h = tree_decl(t, 0);
+   return tree_has_ref(h) && tree_kind(tree_ref(h)) == T_VERILOG
+      && (vlog_flags(tree_vlog(tree_ref(h))) & VLOG_F_GEN_BODY);
+}
+
 static void build_verilogInstStmt(tree_t t, c_abstractRegion *region)
 {
    // A Verilog instance is only visible to reach the VHDL instances below
@@ -5568,6 +5961,7 @@ static void build_verilogInstStmt(tree_t t, c_abstractRegion *region)
                        cached_designUnit(unit));
    init_stmt(&(c->stmt), t);
    c->outer = t;
+   c->vlog_visible = inner == NULL && vhpi_is_verilog_inside(region);
 
    if (inner != NULL) {
       // Make sure all lookups happen in the VHDL block
@@ -5615,7 +6009,10 @@ static void vhpi_lazy_stmts(c_vhpiObject *obj)
                build_ifGenerate(s, r);
                break;
             case T_VERILOG:
-               if (vhpi_has_vhdl_below(s))
+               if (vhpi_is_verilog_inside(r) && vhpi_is_verilog_generate(s)
+                   && vhpi_vhdl_in_verilog(s) == NULL)
+                  build_verilogGenerate(s, r);
+               else if (vhpi_is_verilog_inside(r) || vhpi_has_vhdl_below(s))
                   build_verilogInstStmt(s, r);
                break;
             default:
@@ -5632,12 +6029,12 @@ static void vhpi_lazy_stmts(c_vhpiObject *obj)
    }
 }
 
-static c_typeDecl *vhpi_std_logic_type(const char *name)
+static c_typeDecl *vhpi_package_type(const char *package, const char *name)
 {
-   // A type declared in IEEE.STD_LOGIC_1164, which every design with a
-   // Verilog module instantiated from VHDL depends on
+   // A type declared in IEEE.STD_LOGIC_1164 or STD.STANDARD, which every
+   // design with a Verilog module instantiated from VHDL depends on
 
-   tree_t pack = lib_get_qualified(ident_new("IEEE.STD_LOGIC_1164"));
+   tree_t pack = lib_get_qualified(ident_new(package));
    if (pack == NULL)
       return NULL;
 
@@ -5652,11 +6049,310 @@ static c_typeDecl *vhpi_std_logic_type(const char *name)
    return NULL;
 }
 
+static bool vhpi_vlog_range(vpiHandle vh, int64_t count, int64_t *left,
+                            int64_t *right)
+{
+   // The declared range of a Verilog vector or array, else count - 1
+   // downto 0
+
+   *left = count - 1;
+   *right = 0;
+
+   vpiHandle lh = vpi_handle(vpiLeftRange, vh);
+   vpiHandle rh = vpi_handle(vpiRightRange, vh);
+   if (lh != NULL && rh != NULL) {
+      s_vpi_value lv = { .format = vpiIntVal };
+      s_vpi_value rv = { .format = vpiIntVal };
+      vpi_get_value(lh, &lv);
+      vpi_get_value(rh, &rv);
+      if (llabs((int64_t)lv.value.integer - rv.value.integer) + 1 == count) {
+         *left = lv.value.integer;
+         *right = rv.value.integer;
+      }
+   }
+
+   if (lh != NULL)
+      vpi_release_handle(lh);
+   if (rh != NULL)
+      vpi_release_handle(rh);
+
+   s_vpi_error_info info;
+   vpi_chk_error(&info);
+
+   return *left <= *right;
+}
+
+static vhpi_vlog_t *vhpi_vlog_new(vpiHandle vh, const char **what)
+{
+   // How VHPI shows a Verilog object, or NULL with a description of what
+   // it cannot show
+
+   const char *dummy;
+   if (what == NULL)
+      what = &dummy;
+
+   vhpi_vlog_t vl = { .handle = vh, .step = -1 };
+   switch (vpi_get(vpiType, vh)) {
+   case vpiNet:
+   case vpiNetBit:
+   case vpiReg:
+   case vpiRegBit:
+   case vpiIntegerVar:
+   case vpiIntVar:
+   case vpiShortIntVar:
+   case vpiLongIntVar:
+   case vpiByteVar:
+   case vpiBitVar:
+   case vpiTimeVar:
+   case vpiStructVar:
+   case vpiUnionVar:
+      if (!vpi_get(vpiPacked, vh)) {
+         s_vpi_error_info info;
+         vpi_chk_error(&info);
+         *what = vpi_get(vpiType, vh) == vpiStructVar
+            ? "unpacked structure variable" : "unpacked union variable";
+         return NULL;
+      }
+      // Fall-through
+   case vpiEnumVar:
+   case vpiPackedArrayVar:
+      {
+         const PLI_INT32 width = vpi_get(vpiSize, vh);
+         if (width < 1) {
+            *what = "net or variable";
+            return NULL;
+         }
+
+         int64_t right;
+         vl.kind = VLOG_LOGIC;
+         vl.width = width;
+         if (vhpi_vlog_range(vh, width, &vl.left, &right))
+            vl.step = 1;
+         vl.scalar = width == 1 && !vpi_get(vpiVector, vh);
+         vl.bufsz = width;
+      }
+      break;
+
+   case vpiRealVar:
+   case vpiShortRealVar:
+      vl.kind = VLOG_REAL;
+      vl.width = 1;
+      vl.bufsz = sizeof(double);
+      break;
+
+   case vpiStringVar:
+      vl.kind = VLOG_STRING;
+      vl.bufsz = 16;
+      break;
+
+   case vpiRegArray:
+   case vpiNetArray:
+      {
+         const PLI_INT32 count = vpi_get(vpiSize, vh);
+         if (count < 1) {
+            *what = "array";
+            return NULL;
+         }
+
+         int64_t right;
+         vl.kind = VLOG_ARRAY;
+         vl.width = count;
+         if (vhpi_vlog_range(vh, count, &vl.left, &right))
+            vl.step = 1;
+
+         // The elements must be objects VHPI can show
+         vpiHandle eh = vpi_handle_by_index(vh, vl.left);
+         if (eh == NULL) {
+            s_vpi_error_info info;
+            vpi_chk_error(&info);
+            *what = "array";
+            return NULL;
+         }
+
+         vhpi_vlog_t *elem = vhpi_vlog_new(eh, what);
+         vpi_release_handle(eh);
+         if (elem == NULL) {
+            *what = "array";
+            return NULL;
+         }
+
+         vl.scalar = elem->kind == VLOG_LOGIC && elem->scalar;
+         vl.bufsz = vl.scalar ? count : 0;
+      }
+      break;
+
+   case vpiClassVar:
+      *what = "class variable";
+      return NULL;
+   case vpiChandleVar:
+      *what = "chandle variable";
+      return NULL;
+   case vpiNamedEvent:
+      *what = "event";
+      return NULL;
+   default:
+      *what = "object";
+      return NULL;
+   }
+
+   vhpi_context_t *c = vhpi_context();
+   vhpi_vlog_t *new = pool_malloc(c->pool, sizeof(vhpi_vlog_t));
+   *new = vl;
+   if (vl.bufsz > 0)
+      new->buf = pool_calloc(c->pool, vl.bufsz);
+   return new;
+}
+
+static c_typeDecl *vhpi_vlog_subtype(c_typeDecl *base, c_typeDecl *elem,
+                                     int64_t left, int64_t count,
+                                     int64_t step, tree_t where,
+                                     c_abstractRegion *r)
+{
+   // An anonymous constrained subtype for a Verilog vector or array
+
+   c_subTypeDecl *std = new_object(sizeof(c_subTypeDecl), vhpiSubtypeDeclK);
+   c_typeDecl *td = &(std->typeDecl);
+   if (base->type != NULL)
+      init_typeDecl(td, where, base->type, r);
+   else {
+      init_abstractDecl(&(td->decl), where, r);
+      td->offset = PTRDIFF_MAX;
+      td->format = base->format;
+      td->map_str = base->map_str;
+      td->homogeneous = true;
+      td->IsComposite = true;
+      td->elem_bytes = base->elem_bytes;
+   }
+   td->IsUnconstrained = false;
+
+   std->BaseType = base;
+   std->ElemType = elem;
+   std->Size = count * vhpi_get_size(&(elem->decl.object));
+   std->IsAnonymous = true;
+
+   c_intRange *ir = new_object(sizeof(c_intRange), vhpiIntRangeK);
+   init_range(&(ir->range), step > 0, count == 0, true);
+   ir->LeftBound = left;
+   ir->RightBound = left + (count - 1) * step;
+   vhpi_list_reserve(&std->Constraints.list, 1);
+   vhpi_list_add(&std->Constraints.list, &(ir->range.object));
+
+   return td;
+}
+
+static c_typeDecl *vhpi_vlog_type(vhpi_vlog_t *vl, tree_t where,
+                                  c_abstractRegion *r)
+{
+   // The VHDL type of a Verilog object: std_ulogic, a std_ulogic_vector
+   // or an array type with the declared range, real or string
+
+   switch (vl->kind) {
+   case VLOG_LOGIC:
+      {
+         c_typeDecl *scalar = vhpi_package_type("IEEE.STD_LOGIC_1164",
+                                                "STD_ULOGIC");
+         if (vl->scalar)
+            return scalar;
+
+         c_typeDecl *vector = vhpi_package_type("IEEE.STD_LOGIC_1164",
+                                                "STD_ULOGIC_VECTOR");
+         if (scalar == NULL || vector == NULL)
+            return NULL;
+
+         return vhpi_vlog_subtype(vector, scalar, vl->left, vl->width,
+                                  vl->step, where, r);
+      }
+
+   case VLOG_REAL:
+      return vhpi_package_type("STD.STANDARD", "REAL");
+
+   case VLOG_STRING:
+      {
+         // A subtype string(1 to N) with the current length, which
+         // vhpi_get_type updates
+         c_typeDecl *string = vhpi_package_type("STD.STANDARD", "STRING");
+         if (string == NULL)
+            return NULL;
+
+         c_typeDecl *elem = vhpi_get_elem_type(&(string->decl.object));
+         return vhpi_vlog_subtype(string, elem, 1, 0, 1, where, r);
+      }
+
+   case VLOG_ARRAY:
+      {
+         vpiHandle eh = vpi_handle_by_index(vl->handle, vl->left);
+         if (eh == NULL)
+            return NULL;
+
+         vhpi_vlog_t *evl = vhpi_vlog_new(eh, NULL);
+         c_typeDecl *elem = evl ? vhpi_vlog_type(evl, where, r) : NULL;
+         vpi_release_handle(eh);
+         if (elem == NULL)
+            return NULL;
+
+         // An anonymous array type with this element type
+         c_arrayTypeDecl *atd =
+            new_object(sizeof(c_arrayTypeDecl), vhpiArrayTypeDeclK);
+         c_typeDecl *base = &(atd->composite.typeDecl);
+         init_abstractDecl(&(base->decl), where, r);
+         base->decl.Name = base->decl.FullName = new_string("");
+         base->offset = PTRDIFF_MAX;
+         base->homogeneous = true;
+         base->IsUnconstrained = true;
+         base->IsComposite = true;
+         atd->NumDimensions = 1;
+         atd->ElemType = elem;
+
+         if (vl->scalar) {
+            base->format = vhpiLogicVecVal;
+            base->map_str = elem->map_str;
+            base->elem_bytes = 1;
+         }
+         else
+            base->format = vhpiObjTypeVal;
+
+         return vhpi_vlog_subtype(base, elem, vl->left, vl->width, vl->step,
+                                  where, r);
+      }
+   }
+
+   return NULL;
+}
+
+static const char *vhpi_vlog_path(c_abstractRegion *r, text_buf_t *tb)
+{
+   // The VPI name of a region: the VHPI path with dots
+
+   if (r->UpperRegion != NULL && vhpi_is_verilog_inside(r->UpperRegion)) {
+      // Verilog instance or generate scope: g[2] rather than g(2)
+      vhpi_vlog_path(r->UpperRegion, tb);
+      tb_append(tb, '.');
+      tb_cat(tb, istr(tree_ident(r->object.tree)));
+   }
+   else {
+      tb_rewind(tb);
+      tb_cat(tb, (const char *)vhpi_get_full_name(&(r->object)) + 1);
+      tb_replace(tb, ':', '.');
+   }
+   return tb_get(tb);
+}
+
+static vhpiModeT vhpi_vlog_mode(vlog_node_t port)
+{
+   switch (vlog_subkind(port)) {
+   case V_PORT_INPUT: return vhpiInMode;
+   case V_PORT_OUTPUT: return vhpiOutMode;
+   default: return vhpiInoutMode;
+   }
+}
+
 static void vhpi_build_vlog_decls(c_abstractRegion *r, tree_t iface)
 {
    // The nets and variables of a Verilog module instantiated as a
-   // component are signals of type std_ulogic or std_ulogic_vector whose
-   // values are read, put and watched through the VPI model
+   // component, or of a Verilog instance inside one, whose values are
+   // read, put and watched through the VPI model.  The ports of a
+   // component are those of the component (iface), those of a Verilog
+   // instance inside it are Verilog objects too.
 
    vhpi_context_t *c = vhpi_context();
    if (c->model == NULL)
@@ -5666,40 +6362,45 @@ static void vhpi_build_vlog_decls(c_abstractRegion *r, tree_t iface)
    if (!tree_has_ref(h) || tree_kind(tree_ref(h)) != T_VERILOG)
       return;
 
-   c_typeDecl *scalar = vhpi_std_logic_type("STD_ULOGIC");
-   c_typeDecl *vector = vhpi_std_logic_type("STD_ULOGIC_VECTOR");
-   if (scalar == NULL || vector == NULL)
-      return;
-
-   // The VPI name of the instance: the VHPI path with dots
    LOCAL_TEXT_BUF prefix = tb_new();
-   tb_cat(prefix, (const char *)vhpi_get_full_name(&(r->object)) + 1);
-   tb_replace(prefix, ':', '.');
+   vhpi_vlog_path(r, prefix);
    tb_append(prefix, '.');
    const size_t plen = tb_len(prefix);
 
    vlog_node_t body = tree_vlog(tree_ref(h));
    const int ndecls = vlog_decls(body);
    for (int i = 0; i < ndecls; i++) {
-      vlog_node_t d = vlog_decl(body, i);
-      if (vlog_kind(d) != V_NET_DECL && vlog_kind(d) != V_VAR_DECL)
+      vlog_node_t d = vlog_decl(body, i), port = NULL;
+      switch (vlog_kind(d)) {
+      case V_PORT_DECL:
+         if (iface != NULL)
+            continue;   // The port of the component is visible
+         port = d;
+         break;
+      case V_NET_DECL:
+      case V_VAR_DECL:
+         break;
+      default:
          continue;
+      }
 
       const char *name = istr(vlog_ident(d));
 
-      bool is_port = false;
-      const int nports = tree_ports(iface);
-      for (int j = 0; j < nports && !is_port; j++)
-         is_port = !strcasecmp(istr(tree_ident(tree_port(iface, j))), name);
-      for (int j = 0; j < ndecls && !is_port; j++) {
-         // The net of a port declared in the old style
-         vlog_node_t pd = vlog_decl(body, j);
-         is_port = vlog_kind(pd) == V_PORT_DECL
-            && vlog_ident(pd) == vlog_ident(d);
-      }
+      if (port == NULL) {
+         bool is_port = false;
+         const int nports = iface ? tree_ports(iface) : 0;
+         for (int j = 0; j < nports && !is_port; j++)
+            is_port = !strcasecmp(istr(tree_ident(tree_port(iface, j))), name);
+         for (int j = 0; j < ndecls && !is_port; j++) {
+            // The net of a port declared in the old style
+            vlog_node_t pd = vlog_decl(body, j);
+            is_port = vlog_kind(pd) == V_PORT_DECL
+               && vlog_ident(pd) == vlog_ident(d);
+         }
 
-      if (is_port)
-         continue;   // The port of the component is visible
+         if (is_port)
+            continue;   // Seen as the port
+      }
 
       char *msg = NULL;
       if (!svsim_plan_check_path(r->object.tree, name, false, &msg)) {
@@ -5717,89 +6418,67 @@ static void vhpi_build_vlog_decls(c_abstractRegion *r, tree_t iface)
          continue;
       }
 
-      switch (vpi_get(vpiType, vh)) {
-      case vpiNet:
-      case vpiReg:
-      case vpiIntegerVar:
-      case vpiIntVar:
-      case vpiShortIntVar:
-      case vpiLongIntVar:
-      case vpiByteVar:
-      case vpiBitVar:
-         break;
-      default:
+      vhpi_vlog_t *vl = vhpi_vlog_new(vh, NULL);
+      c_typeDecl *type = vl ? vhpi_vlog_type(vl, h, r) : NULL;
+      if (type == NULL) {
          vpi_release_handle(vh);
-         continue;   // Real, array, string, etc.
+         continue;   // Looking it up gives a sorry
       }
 
-      const PLI_INT32 width = vpi_get(vpiSize, vh);
-      if (width < 1) {
-         vpi_release_handle(vh);
-         continue;
+      c_objDecl *od;
+      if (port != NULL) {
+         c_portDecl *pd = new_object(sizeof(c_portDecl), vhpiPortDeclK);
+         pd->Mode = vhpi_vlog_mode(port);
+         pd->interface.Position = i;
+         od = &(pd->interface.objDecl);
+      }
+      else {
+         c_sigDecl *sd = new_object(sizeof(c_sigDecl), vhpiSigDeclK);
+         od = &(sd->objDecl);
       }
 
-      c_sigDecl *sd = new_object(sizeof(c_sigDecl), vhpiSigDeclK);
-      c_objDecl *od = &(sd->objDecl);
       init_abstractDecl(&(od->decl), h, r);
       od->offset = PTRDIFF_MAX;
       od->Staticness = vhpiDynamic;
       od->decl.Name = new_string(name);
       od->decl.FullName = new_stringf("%s:%s", vhpi_get_full_name(&r->object),
                                       name);
-
-      vhpi_vlog_t *vl = pool_calloc(c->pool, sizeof(vhpi_vlog_t));
-      vl->handle = vh;
-      vl->width = width;
-      vl->buf = pool_calloc(c->pool, width);
+      od->IndexedNames.fn = vhpi_lazy_indexed_names;
       od->vlog = vl;
-
-      if (width == 1 && !vpi_get(vpiVector, vh))
-         od->Type = scalar;
-      else {
-         // Constrained like the Verilog declaration
-         int64_t left = width - 1, right = 0;
-         vpiHandle lh = vpi_handle(vpiLeftRange, vh);
-         vpiHandle rh = vpi_handle(vpiRightRange, vh);
-         if (lh != NULL && rh != NULL) {
-            s_vpi_value lv = { .format = vpiIntVal };
-            s_vpi_value rv = { .format = vpiIntVal };
-            vpi_get_value(lh, &lv);
-            vpi_get_value(rh, &rv);
-            if (llabs((int64_t)lv.value.integer - rv.value.integer) + 1
-                == width) {
-               left = lv.value.integer;
-               right = rv.value.integer;
-            }
-         }
-         if (lh != NULL)
-            vpi_release_handle(lh);
-         if (rh != NULL)
-            vpi_release_handle(rh);
-
-         s_vpi_error_info info;
-         vpi_chk_error(&info);
-
-         c_subTypeDecl *std = new_object(sizeof(c_subTypeDecl),
-                                         vhpiSubtypeDeclK);
-         init_typeDecl(&(std->typeDecl), h, vector->type, r);
-         std->typeDecl.IsUnconstrained = false;
-         std->BaseType = vector;
-         std->source = &(od->decl.object);
-         std->Size = width;
-         std->IsAnonymous = true;
-
-         c_intRange *ir = new_object(sizeof(c_intRange), vhpiIntRangeK);
-         init_range(&(ir->range), left <= right, false, true);
-         ir->LeftBound = left;
-         ir->RightBound = right;
-         vhpi_list_reserve(&std->Constraints.list, 1);
-         vhpi_list_add(&std->Constraints.list, &(ir->range.object));
-
-         od->Type = &(std->typeDecl);
-      }
+      od->Type = type;
 
       vhpi_list_add(&r->Decls.list, &(od->decl.object));
    }
+}
+
+static const char *vhpi_vlog_unsupported(c_vhpiObject *where,
+                                         const char *name)
+{
+   // What a Verilog name VHPI does not show is, when it is a net or
+   // variable
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   c_abstractRegion *r = is_abstractRegion(where);
+   if (r == NULL || vhpi_context()->model == NULL)
+      return NULL;
+
+   vhpi_vlog_path(r, tb);
+   tb_append(tb, '.');
+   tb_cat(tb, name);
+
+   vpiHandle vh = vpi_handle_by_name((PLI_BYTE8 *)tb_get(tb), NULL);
+   if (vh == NULL) {
+      s_vpi_error_info info;
+      vpi_chk_error(&info);
+      return NULL;
+   }
+
+   const char *what = NULL;
+   if (vhpi_vlog_new(vh, &what) != NULL)
+      what = NULL;
+
+   vpi_release_handle(vh);
+   return what;
 }
 
 static void vhpi_lazy_decls(c_vhpiObject *obj)
@@ -5814,14 +6493,20 @@ static void vhpi_lazy_decls(c_vhpiObject *obj)
    // nets with their internal representation
    tree_t iface = r->object.tree;
 
+   bool vlog = false;
    if (vhpi_is_verilog_block(r->object.tree)) {
       // A Verilog module which is only there to reach VHDL instances
-      // below it has no visible declarations
+      // below it has no visible declarations; one inside a component has
+      // its Verilog ports, nets and variables
       c_compInstStmt *ci = is_compInstStmt(obj);
-      if (!vhpi_is_verilog_component(ci))
+      if (vhpi_is_verilog_component(ci))
+         iface = ci->outer;
+      else if (vhpi_is_verilog_inside(r))
+         iface = NULL;
+      else
          return;
 
-      iface = ci->outer;
+      vlog = true;
    }
 
    switch (obj->kind) {
@@ -5829,11 +6514,11 @@ static void vhpi_lazy_decls(c_vhpiObject *obj)
    case vhpiCompInstStmtK:
    case vhpiEntityDeclK:
    case vhpiBlockStmtK:
-      nports = tree_ports(iface);
+      nports = iface ? tree_ports(iface) : 0;
       // Fall-through
    case vhpiPackDeclK:
    case vhpiPackInstK:
-      ngenerics = tree_generics(iface);
+      ngenerics = iface ? tree_generics(iface) : 0;
       ndecls = tree_decls(r->object.tree);
       break;
    case vhpiForGenerateK:
@@ -5845,7 +6530,7 @@ static void vhpi_lazy_decls(c_vhpiObject *obj)
    }
 
    int nvlog = 0;
-   if (iface != r->object.tree) {
+   if (vlog) {
       // Room for the nets and variables of the Verilog module
       tree_t h = tree_decl(r->object.tree, 0);
       if (tree_has_ref(h) && tree_kind(tree_ref(h)) == T_VERILOG)
@@ -5864,7 +6549,7 @@ static void vhpi_lazy_decls(c_vhpiObject *obj)
       build_portDecl(p, i, r);
    }
 
-   if (iface != r->object.tree)
+   if (vlog)
       vhpi_build_vlog_decls(r, iface);
 
    for (int i = 0; i < ndecls; i++) {

@@ -116,11 +116,14 @@ See GATE-LEVEL.md.
 - A SystemVerilog hierarchical reference into VHDL can name a signal of type `std_logic`, `std_logic_vector` or
   `integer`, or such an element of a record signal (`u.r.b`); a whole record signal or a signal of another type
   is a sorry.
-- Through VHPI, a Verilog module instantiated as a VHDL component shows the ports and generics of the component
-  and the scalar, vector and integer nets and variables of the module (as `std_ulogic` / `std_ulogic_vector`
-  signals); real, string and array variables and the Verilog instances inside it that have no VHDL instance below
-  them are not visible (looking one up with `vhpi_handle_by_name` is a sorry), an element of such a vector has no
-  handle of its own, and only the propagating put modes (deposit, force, release) are supported.
+- Through VHPI, inside a Verilog module instantiated as a VHDL component, unpacked structures and unions, events,
+  class and chandle variables and parameters are not visible (looking one up is a sorry), the value of a whole
+  unpacked array of vectors or reals is only read and put through its elements, only the propagating put modes
+  (deposit, force, release) are supported, and a cocotb write to a Verilog string cannot be longer than the
+  string was when the handle was made (cocotb sees a VHDL `string`, which has a fixed length).
+- Through VPI with a Verilog top level, a VHDL entity instantiated by a Verilog module is not a VPI object: VPI
+  does not list it as a module and its ports and signals are not found, although Verilog objects below it are
+  found by full name.
 
 ## VHDL
 
