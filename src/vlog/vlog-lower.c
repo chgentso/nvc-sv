@@ -28326,6 +28326,67 @@ static mir_value_t vlog_crv_state_node(vlog_gen_t *g, vlog_node_t v)
                vlog_crv_flags(g, width, vlog_crv_signed(g, v)));
 }
 
+static bool vlog_crv_state_in_context(vlog_gen_t *g, vlog_node_t v,
+                                      unsigned width, bool is_signed)
+{
+   // An operator whose operands take the size and signedness of the
+   // context (IEEE 1800-2017 11.6.1, 11.8.2): a value known before
+   // solving must be computed at that size, so -1 compared with a 64 bit
+   // unsigned variable is all ones and not 32'hffffffff zero-extended
+
+   const unsigned own = vlog_crv_width(g, v);
+   if (width < own || (width == own && is_signed == vlog_crv_signed(g, v)))
+      return false;
+
+   switch (vlog_kind(v)) {
+   case V_UNARY:
+      switch (vlog_subkind(v)) {
+      case V_UNARY_NEG:
+      case V_UNARY_BITNEG:
+      case V_UNARY_IDENTITY:
+         return true;
+      default:
+         return false;
+      }
+   case V_BINARY:
+      switch (vlog_subkind(v)) {
+      case V_BINARY_PLUS:
+      case V_BINARY_MINUS:
+      case V_BINARY_TIMES:
+      case V_BINARY_DIVIDE:
+      case V_BINARY_MOD:
+      case V_BINARY_AND:
+      case V_BINARY_OR:
+      case V_BINARY_XOR:
+      case V_BINARY_XNOR:
+      case V_BINARY_SHIFT_LL:
+      case V_BINARY_SHIFT_RL:
+      case V_BINARY_SHIFT_LA:
+      case V_BINARY_SHIFT_RA:
+      case V_BINARY_EXP:
+         return true;
+      default:
+         return false;
+      }
+   case V_COND_EXPR:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static mir_value_t vlog_crv_context_value(vlog_gen_t *g, vlog_node_t v,
+                                          unsigned width, bool is_signed)
+{
+   // The value of an expression known before solving, evaluated in the
+   // context of this size and signedness
+
+   vlog_crv_check_call_args(g, v);
+
+   mir_type_t context = mir_vec2_type(g->mu, width, is_signed);
+   return vlog_lower_with_context(g, v, context);
+}
+
 static mir_value_t vlog_crv_object(vlog_gen_t *g, vlog_node_t v)
 {
    // Object holding this property or zero for a variable
@@ -30845,7 +30906,13 @@ static void vlog_crv_wide_expr(vlog_gen_t *g, vlog_node_t v, unsigned width,
    g->crv_width = width;
    g->crv_signed = is_signed;
 
-   if (vlog_crv_is_state(g, v) && own > 64) {
+   if (vlog_crv_is_state(g, v)
+       && vlog_crv_state_in_context(g, v, width, is_signed)) {
+      vlog_crv_w_from_value(g, vlog_crv_context_value(g, v, width, is_signed),
+                            width, out);
+      goto done;
+   }
+   else if (vlog_crv_is_state(g, v) && own > 64) {
       vlog_crv_w_from_value(g, vlog_lower_rvalue(g, v), own, out);
       vlog_crv_w_resize(g, out, width, is_signed);
       goto done;
@@ -32363,8 +32430,17 @@ static mir_value_t vlog_crv_expr(vlog_gen_t *g, vlog_node_t v, unsigned width,
                   vlog_crv_std_key(g, std_arg),
                   vlog_crv_to_offset(g, vlog_lower_rvalue(g, v)), flags);
    }
-   else if (vlog_crv_is_state(g, v))
-      node = vlog_crv_state_node(g, v);
+   else if (vlog_crv_is_state(g, v)) {
+      if (width <= 64 && vlog_crv_state_in_context(g, v, width, is_signed)) {
+         mir_value_t value = vlog_crv_context_value(g, v, width, is_signed);
+         node = CRV3(g, CRV_OP_CONST, g->crv_ctx, vlog_crv_to_offset(g, value),
+                     vlog_crv_flags(g, width, is_signed));
+         from = width;
+         from_signed = is_signed;
+      }
+      else
+         node = vlog_crv_state_node(g, v);
+   }
    else {
       switch (vlog_kind(v)) {
       case V_REF:

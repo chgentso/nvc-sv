@@ -3997,3 +3997,4 @@ specify10        verilog,no-timing-checks
 vital2          normal,2008,no-timing-checks
 issue1783       normal
 clone1          normal,gold
+svcrvsignedconst1 verilog
