@@ -1,0 +1,2 @@
+module path delays are not applied to a module instantiated from VHDL: the paths of 'mixed68_cell' are ignored
+y1='1' y2='1'

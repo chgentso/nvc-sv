@@ -3839,9 +3839,22 @@ static void elab_port_paths(vlog_node_t map, vlog_node_t port, int port_idx,
    }
 }
 
-static void elab_warn_vhdl_paths(vlog_node_t port, vlog_node_t body)
+static hset_t *elab_vhdl_path_mods = NULL;
+
+static void elab_warn_vhdl_paths(vlog_node_t mod, vlog_node_t body)
 {
-   // A module with module paths which is instantiated from VHDL
+   // The module paths of a module instantiated from VHDL are not applied:
+   // this is reported once for each module
+
+   if (opt_get_int(OPT_NO_SPECIFY))
+      return;
+
+   if (elab_vhdl_path_mods == NULL)
+      elab_vhdl_path_mods = hset_new(16);
+   else if (hset_contains(elab_vhdl_path_mods, mod))
+      return;
+
+   hset_insert(elab_vhdl_path_mods, mod);
 
    const int nstmts = vlog_stmts(body);
    for (int i = 0; i < nstmts; i++) {
@@ -3852,18 +3865,11 @@ static void elab_warn_vhdl_paths(vlog_node_t port, vlog_node_t body)
       const int nspec = vlog_stmts(s);
       for (int j = 0; j < nspec; j++) {
          vlog_node_t p = vlog_stmt(s, j);
-         if (vlog_kind(p) != V_PATH || (vlog_subkind(p) & V_PATH_PULSE))
-            continue;
-
-         const int nout = vlog_decls(p);
-         for (int k = 0; k < nout; k++) {
-            vlog_node_t root = elab_path_root(vlog_decl(p, k));
-            if (vlog_ident(root) == vlog_ident(port)) {
-               warn_at(vlog_loc(p), "module path delays are not applied "
-                       "to a module instantiated from VHDL: the path is "
-                       "ignored");
-               return;
-            }
+         if (vlog_kind(p) == V_PATH && !(vlog_subkind(p) & V_PATH_PULSE)) {
+            warn_at(vlog_loc(p), "module path delays are not applied to a "
+                    "module instantiated from VHDL: the paths of %pQ are "
+                    "ignored", vlog_ident2(mod));
+            return;
          }
       }
    }
@@ -4178,9 +4184,6 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
 
       if (!nocase)
          elab_port_paths(map, port, i, ei->body, sdf_inst, ctx);
-      else if (!opt_get_int(OPT_NO_SPECIFY)
-               && vlog_subkind(port) == V_PORT_OUTPUT)
-         elab_warn_vhdl_paths(port, ei->body);
 
       tree_t wrap = tree_new(T_VERILOG);
       tree_set_ident(wrap, vlog_ident(port));
@@ -7009,6 +7012,8 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
       tree_t bind = elab_mixed_binding(comp, ei);
       if (bind != NULL)
          elab_ports(ei->block, bind, &new_ctx);
+
+      elab_warn_vhdl_paths(mod, ei->body);
    }
    else {
       if (entity != NULL) {
@@ -14100,6 +14105,10 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
    if (elab_path_seen != NULL) {
       hset_free(elab_path_seen);
       elab_path_seen = NULL;
+   }
+   if (elab_vhdl_path_mods != NULL) {
+      hset_free(elab_vhdl_path_mods);
+      elab_vhdl_path_mods = NULL;
    }
    if (elab_path_reach != NULL) {
       hash_free(elab_path_reach);
