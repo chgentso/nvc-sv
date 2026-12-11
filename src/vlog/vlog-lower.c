@@ -14609,11 +14609,12 @@ static mir_value_t vlog_poll_value_changed(vlog_gen_t *g, vlog_node_t expr,
                                            mir_value_t ptr, vlog_node_t type,
                                            mir_value_t var)
 {
+   // The snapshot is kept as it is: an unchanged value equals it and a
+   // change ends the wait, which takes a new snapshot when it runs again.
+   // Copying the value on every poll would allocate on the heap in each
+   // delta cycle of a polled operand.
    mir_value_t value = vlog_poll_read(g, expr, ptr);
-   mir_value_t changed = vlog_poll_differs(g, expr, type,
-                                           mir_build_load(g->mu, var), value);
-   mir_build_store(g->mu, var, vlog_poll_copy(g, type, value));
-   return changed;
+   return vlog_poll_differs(g, expr, type, mir_build_load(g->mu, var), value);
 }
 
 static void vlog_poll_watch_ptr(vlog_gen_t *g, mir_value_t ptr, int bytes);
