@@ -378,7 +378,10 @@ typedef enum {
 
 typedef struct {
    c_vpiObject  *obj;
-   handle_kind_t kind;
+   union {
+      handle_kind_t kind;        // While obj is not NULL
+      uint32_t      next_free;   // Next free slot plus one, else zero
+   };
    uint32_t      generation;
 } handle_slot_t;
 
@@ -393,7 +396,7 @@ typedef struct _vpi_context {
    jit_t         *jit;
    handle_slot_t *handles;
    unsigned       num_handles;
-   unsigned       free_hint;
+   unsigned       free_head;   // First free slot plus one, else zero
    vpiHandleList  systasks;
    vpiObjectList  syscalls;
    c_sysTfCall   *call;
@@ -499,35 +502,37 @@ static vpiHandle handle_for(c_vpiObject *obj, handle_kind_t kind)
 
    vpi_context_t *c = vpi_context();
 
-   uint32_t index = c->free_hint;
-   if (index >= c->num_handles || c->handles[index].obj != NULL) {
-      for (index = 0; index < c->num_handles; index++) {
-         if (c->handles[index].obj == NULL
-             && c->handles[index].generation < HANDLE_MAX_INDEX)
-            break;
+   if (c->free_head == 0) {
+      // No free slot: grow the table
+      if (unlikely(c->num_handles >= HANDLE_MAX_INDEX)) {
+         vpi_error(vpiSystem, NULL, "too many active handles");
+         return NULL;
       }
-   }
 
-   if (unlikely(index > HANDLE_MAX_INDEX)) {
-      vpi_error(vpiSystem, NULL, "too many active handles");
-      return NULL;
-   }
-   else if (index == c->num_handles) {
-      const int new_size = MAX(c->num_handles * 2, 128);
+      const unsigned old_size = c->num_handles;
+      const unsigned new_size =
+         MIN(MAX((uint64_t)old_size * 2, 128), HANDLE_MAX_INDEX);
       c->handles = xrealloc_array(c->handles, new_size, sizeof(handle_slot_t));
       c->num_handles = new_size;
 
-      for (int i = index; i < new_size; i++) {
+      // Chain the new slots so the lowest index is used first
+      for (unsigned i = old_size; i < new_size; i++) {
          c->handles[i].obj = NULL;
          c->handles[i].generation = 1;
+         c->handles[i].next_free = i + 1 < new_size ? i + 2 : 0;
       }
+      c->free_head = old_size + 1;
    }
 
+   const uint32_t index = c->free_head - 1;
    handle_slot_t *slot = &(c->handles[index]);
+   assert(slot->obj == NULL);
+   assert(slot->generation < HANDLE_MAX_INDEX);
+
+   c->free_head = slot->next_free;
+
    slot->obj  = obj;
    slot->kind = kind;
-
-   c->free_hint = index + 1;
 
    c_refcounted *rc = is_refcounted(obj);
    if (rc != NULL)
@@ -556,7 +561,12 @@ static void drop_handle(vpi_context_t *c, vpiHandle handle)
    slot->obj = NULL;
    slot->generation++;
 
-   c->free_hint = slot - c->handles;
+   // A slot is reused first while its generation can still tell a stale
+   // handle from a new one; after that it stays unused
+   if (slot->generation < HANDLE_MAX_INDEX) {
+      slot->next_free = c->free_head;
+      c->free_head = slot - c->handles + 1;
+   }
 
    c_refcounted *rc = is_refcounted(obj);
    if (rc != NULL) {

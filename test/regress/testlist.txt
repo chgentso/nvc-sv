@@ -4014,3 +4014,4 @@ wave_nullarr1   shell
 vpi_poll_mem1   verilog,vpi,$NVC_JIT_ASYNC=0
 svpollstr1      verilog
 vpi_ifarr1      verilog,vpi,gold
+vpi_handle_reuse1 verilog,vpi,gold

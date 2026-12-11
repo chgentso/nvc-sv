@@ -166,6 +166,7 @@ void vpi_svsim_dep2_startup(void);
 void vpi_putrand1_startup(void);
 void vpi_poll_mem1_startup(void);
 void vpi_ifarr1_startup(void);
+void vpi_handle_reuse1_startup(void);
 // The late-observer probe, for every test named vpi_probe*
 void vpi_probe_startup(void);
 
