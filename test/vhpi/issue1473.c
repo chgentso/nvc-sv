@@ -18,7 +18,7 @@ static void start_of_sim(const vhpiCbDataT *cb_data)
 
    const vhpiCharT *name = VHPI_CHECK(vhpi_get_str(vhpiNameP, i_type));
    vhpi_printf("i type name %s", name);
-   fail_unless(strcmp((const char *)name, "T_WIRE") == 0);
+   fail_unless(strcmp((const char *)name, "STD_LOGIC") == 0);
 
    vhpi_release_handle(comp_i);
    vhpi_release_handle(i_type);

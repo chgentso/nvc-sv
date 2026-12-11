@@ -475,6 +475,8 @@ typedef struct {
    c_stmt           stmt;
    tree_t           outer;
    vhpiCharT       *CompName;
+   jit_handle_t     outer_handle;
+   UNSAFE_MPTR      outer_privdata;
 } c_compInstStmt;
 
 DEF_CLASS(compInstStmt, vhpiCompInstStmtK, designInstUnit.region.object);
@@ -2096,6 +2098,45 @@ static rt_proc_t *vhpi_find_process(c_abstractRegion *r)
    return NULL;
 }
 
+static bool vhpi_is_verilog_block(tree_t t);
+
+static bool vhpi_is_verilog_component(c_compInstStmt *ci)
+{
+   // An instance of a component bound to a Verilog module: the ports and
+   // generics visible through VHPI are those of the component, with the
+   // VHDL types the instantiating design sees
+   return ci != NULL && ci->outer != ci->designInstUnit.region.object.tree
+      && vhpi_is_verilog_block(ci->designInstUnit.region.object.tree);
+}
+
+static vhpi_ptr_t vhpi_get_outer_frame(c_compInstStmt *ci,
+                                       jit_handle_t *handle)
+{
+   // The ports and generics of a component bound to a Verilog module
+   // live in the frame of the component block around the module
+   if (ci->outer_privdata == NULL) {
+      vhpi_context_t *c = vhpi_context();
+      if (c->phase != vhpiSimulationPhase)
+         return (vhpi_ptr_t){};
+
+      tree_t h = tree_decl(ci->outer, 0);
+      assert(tree_kind(h) == T_HIER);
+
+      rt_scope_t *s = find_scope(c->model, ci->outer);
+      if (s == NULL)
+         fatal_trace("missing scope for %s",
+                     vhpi_get_full_name(&(ci->designInstUnit.region.object)));
+
+      ci->outer_handle = jit_compile(c->jit, tree_ident2(h));
+      ci->outer_privdata = *mptr_get(s->privdata);
+      if (ci->outer_privdata == NULL)
+         return (vhpi_ptr_t){};
+   }
+
+   *handle = ci->outer_handle;
+   return (vhpi_ptr_t){ .kind = PTR_RAW, .data = ci->outer_privdata };
+}
+
 static vhpi_ptr_t vhpi_get_ptr(c_vhpiObject *obj)
 {
    c_paramDecl *pd = is_paramDecl(obj);
@@ -2129,7 +2170,18 @@ static vhpi_ptr_t vhpi_get_ptr(c_vhpiObject *obj)
 
    c_objDecl *od = is_objDecl(obj);
    if (od != NULL) {
-      vhpi_ptr_t ctx = vhpi_get_ptr(&(od->decl.ImmRegion->object));
+      jit_handle_t handle;
+      vhpi_ptr_t ctx;
+      c_compInstStmt *ci = is_compInstStmt(&(od->decl.ImmRegion->object));
+      const tree_kind_t kind = tree_kind(od->decl.object.tree);
+      if ((kind == T_PORT_DECL || kind == T_GENERIC_DECL)
+          && vhpi_is_verilog_component(ci))
+         ctx = vhpi_get_outer_frame(ci, &handle);
+      else {
+         ctx = vhpi_get_ptr(&(od->decl.ImmRegion->object));
+         handle = od->decl.ImmRegion->handle;
+      }
+
       if (ctx.kind == PTR_NULL)
          return (vhpi_ptr_t){};
 
@@ -2138,7 +2190,7 @@ static vhpi_ptr_t vhpi_get_ptr(c_vhpiObject *obj)
          vhpi_context_t *c = vhpi_context();
          assert(c->phase == vhpiSimulationPhase);
 
-         var = jit_get_frame_var(c->jit, od->decl.ImmRegion->handle, ctx.data,
+         var = jit_get_frame_var(c->jit, handle, ctx.data,
                                  tree_ident(od->decl.object.tree));
          if (var == NULL)
             fatal_trace("cannot get pointer to %s", vhpi_get_full_name(obj));
@@ -2835,8 +2887,6 @@ vhpiHandleT vhpi_handle(vhpiOneToOneT type, vhpiHandleT referenceHandle)
               vhpi_one_to_one_str(type), handle_pp(referenceHandle));
    return NULL;
 }
-
-static bool vhpi_is_verilog_block(tree_t t);
 
 DLLEXPORT
 vhpiHandleT vhpi_handle_by_name(const char *name, vhpiHandleT scope)
@@ -5382,14 +5432,19 @@ static void vhpi_lazy_decls(c_vhpiObject *obj)
 
    int ndecls = 0, nports = 0, ngenerics = 0;
 
+   // The generics and ports of a Verilog module instantiated as a
+   // component are those of the component rather than the Verilog
+   // nets with their internal representation
+   tree_t iface = r->object.tree;
+
    if (vhpi_is_verilog_block(r->object.tree)) {
       // A Verilog module which is only there to reach VHDL instances
-      // below it has no visible declarations, but the ports of a Verilog
-      // module instantiated as a component are visible
+      // below it has no visible declarations
       c_compInstStmt *ci = is_compInstStmt(obj);
-      if (obj->kind == vhpiRootInstK
-          || (ci != NULL && ci->outer == r->object.tree))
+      if (!vhpi_is_verilog_component(ci))
          return;
+
+      iface = ci->outer;
    }
 
    switch (obj->kind) {
@@ -5397,11 +5452,11 @@ static void vhpi_lazy_decls(c_vhpiObject *obj)
    case vhpiCompInstStmtK:
    case vhpiEntityDeclK:
    case vhpiBlockStmtK:
-      nports = tree_ports(r->object.tree);
+      nports = tree_ports(iface);
       // Fall-through
    case vhpiPackDeclK:
    case vhpiPackInstK:
-      ngenerics = tree_generics(r->object.tree);
+      ngenerics = tree_generics(iface);
       ndecls = tree_decls(r->object.tree);
       break;
    case vhpiForGenerateK:
@@ -5415,12 +5470,12 @@ static void vhpi_lazy_decls(c_vhpiObject *obj)
    vhpi_list_reserve(&r->Decls.list, ndecls + nports + ngenerics);
 
    for (int i = 0; i < ngenerics; i++) {
-      tree_t g = tree_generic(r->object.tree, i);
+      tree_t g = tree_generic(iface, i);
       build_genericDecl(g, i, r);
    }
 
    for (int i = 0; i < nports; i++) {
-      tree_t p = tree_port(r->object.tree, i);
+      tree_t p = tree_port(iface, i);
       build_portDecl(p, i, r);
    }
 

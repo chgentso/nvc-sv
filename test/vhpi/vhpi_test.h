@@ -98,6 +98,7 @@ void issue1473_startup(void);
 void issue1505_startup(void);
 void issue1579_startup(void);
 void vhpi38_startup(void);
+void vhpi39_startup(void);
 void issue1616_startup(void);
 void issue1621_startup(void);
 
