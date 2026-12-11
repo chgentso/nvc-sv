@@ -52,6 +52,7 @@ typedef struct _lower_unit {
    bool             finished;
    lower_mode_t     mode;
    unsigned         deferred;
+   struct _force_scan *force_scan;   // Ports forced with mode in
 } lower_unit_t;
 
 unit_registry_t *unit_registry_new(mir_context_t *mc);

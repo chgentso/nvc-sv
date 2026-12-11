@@ -1,0 +1,2 @@
+sorry, this force with mode in may also change the signal connected to port I
+port I of instance U shares its signal with the actual

@@ -13484,6 +13484,167 @@ static void lower_force_in_cb(tree_t t, void *ctx)
       hset_insert(ctx, tree_ref(ref));
 }
 
+// A force of mode in through an external name may be in any unit of the
+// design, often above or beside the instance whose port it targets, and
+// the port is lowered before the unit with the force is elaborated.  The
+// architectures below a root of the VHDL hierarchy are searched when the
+// root is lowered, following the default binding of each instance but
+// not into if and case generate statements (whose alternatives are often
+// never elaborated); such an architecture is searched when it is lowered
+// itself.  The targets are kept as the label of the instance and the name
+// of the port, or only the name of the port when the path does not end
+// with a label.  A port is kept apart from its actual if any search so
+// far found it: the order is that of the design, so the same ports are
+// kept apart when a saved design is lowered again.
+typedef struct _force_scan force_scan_t;
+
+typedef struct _force_scan {
+   hash_t *archs;   // Architectures searched
+   hash_t *keys;    // LABEL.PORT -> T_FORCE
+   hash_t *names;   // PORT of any instance -> T_FORCE
+} force_scan_t;
+
+typedef A(tree_t) tree_list_t;
+
+static void lower_force_scan_cb(tree_t t, void *ctx)
+{
+   force_scan_t *fs = ctx;
+
+   // The default force mode of an external name is in when it denotes a
+   // port of mode in (LRM 08 section 10.5.2.1) and only a port of mode in
+   // can share its signal with the actual
+   if (tree_subkind(t) == PORT_OUT)
+      return;
+
+   tree_t target = tree_target(t);
+   for (;;) {
+      const tree_kind_t kind = tree_kind(target);
+      if (kind == T_ARRAY_REF || kind == T_ARRAY_SLICE || kind == T_RECORD_REF)
+         target = tree_value(target);
+      else if (kind == T_REF && tree_has_ref(target)
+               && tree_kind(tree_ref(target)) == T_ALIAS
+               && tree_has_value(tree_ref(target)))
+         target = tree_value(tree_ref(target));
+      else if (kind == T_EXTERNAL_NAME)
+         break;
+      else
+         return;
+   }
+
+   const int nparts = tree_parts(target);
+   if (nparts == 0)
+      return;
+
+   tree_t last = tree_part(target, nparts - 1);
+   if (tree_subkind(last) != PE_SIMPLE)
+      return;
+
+   ident_t name = tree_ident(last);
+   tree_t prev = nparts > 1 ? tree_part(target, nparts - 2) : NULL;
+   if (prev != NULL && tree_subkind(prev) == PE_SIMPLE) {
+      ident_t key = ident_prefix(tree_ident(prev), name, '.');
+      if (hash_get(fs->keys, key) == NULL)
+         hash_put(fs->keys, key, t);
+   }
+   else if (hash_get(fs->names, name) == NULL)
+      hash_put(fs->names, name, t);
+}
+
+static tree_t lower_force_scan_entity_arch(tree_t entity, hash_t *cache)
+{
+   tree_t arch = hash_get(cache, entity);
+   if (arch == NULL) {
+      ident_t name = tree_ident(entity);
+      lib_t lib = lib_find(ident_until(name, '.'));
+      if (lib != NULL)
+         arch = find_default_arch(lib, name);
+      hash_put(cache, entity, arch ?: entity);
+   }
+
+   return arch == entity ? NULL : arch;
+}
+
+static tree_t lower_force_scan_component(tree_t comp, lib_t lib)
+{
+   // Default binding indication in LRM 08 section 7.3.3
+
+   ident_t full = tree_ident(comp);
+   ident_t lname = ident_until(full, '.');
+   if (lname != full && lname != well_known(W_WORK)) {
+      if ((lib = lib_find(lname)) == NULL)
+         return NULL;
+   }
+
+   ident_t qual = ident_prefix(lib_name(lib), ident_rfrom(full, '.') ?: full,
+                               '.');
+
+   tree_t entity = tree_from_object(lib_get_generic(lib, qual, NULL));
+   if (entity == NULL || tree_kind(entity) != T_ENTITY)
+      return NULL;
+
+   return entity;
+}
+
+static void lower_force_scan_stmts(tree_t container, lib_t lib, hash_t *cache,
+                                   tree_list_t *work)
+{
+   const int nstmts = tree_stmts(container);
+   for (int i = 0; i < nstmts; i++) {
+      tree_t s = tree_stmt(container, i);
+      switch (tree_kind(s)) {
+      case T_BLOCK:
+      case T_FOR_GENERATE:
+         lower_force_scan_stmts(s, lib, cache, work);
+         break;
+      case T_INSTANCE:
+         {
+            tree_t ref = tree_has_ref(s) ? tree_ref(s) : NULL;
+            if (tree_has_spec(s) && tree_has_value(tree_spec(s))) {
+               tree_t bind = tree_value(tree_spec(s));
+               if (tree_kind(bind) == T_BINDING && tree_has_ref(bind))
+                  ref = tree_ref(bind);
+            }
+
+            if (ref != NULL && tree_kind(ref) == T_COMPONENT)
+               ref = lower_force_scan_component(ref, lib);
+
+            if (ref == NULL)
+               break;
+            else if (tree_kind(ref) == T_ENTITY)
+               ref = lower_force_scan_entity_arch(ref, cache);
+
+            if (ref != NULL && tree_kind(ref) == T_ARCH)
+               APUSH(*work, ref);
+         }
+         break;
+      default:
+         break;
+      }
+   }
+}
+
+static void lower_force_scan_warn(tree_t force, tree_t port, ident_t key)
+{
+   diag_t *d = diag_new(DIAG_WARN, tree_loc(force));
+   diag_printf(d, "sorry, this force with mode in may also change the "
+               "signal connected to port %pI", tree_ident(port));
+   diag_hint(d, tree_loc(port), "port %pI of instance %pI shares its signal "
+             "with the actual: it was elaborated before the force was found",
+             tree_ident(port), ident_runtil(key, '.'));
+   diag_hint(d, NULL, "elaborate with $bold$--no-collapse$$ to keep the "
+             "port apart from its actual");
+   diag_emit(d);
+}
+
+static force_scan_t *lower_force_scan(unit_registry_t *ur,
+                                      lower_unit_t *parent, tree_t unit);
+
+static void lower_force_scan_record(unit_registry_t *ur, tree_t block,
+                                    tree_t port);
+
+static void lower_force_scan_ports(lower_unit_t *lu, tree_t block,
+                                   hset_t *forced);
+
 static void lower_direct_mapped_port(lower_unit_t *lu, tree_t block, tree_t map,
                                      hset_t *direct, hset_t **poison,
                                      hset_t *forced, vcode_reg_t src_reg)
@@ -13674,6 +13835,8 @@ static void lower_direct_mapped_port(lower_unit_t *lu, tree_t block, tree_t map,
 
    hset_insert(direct, map);
    hset_insert(direct, port);
+
+   lower_force_scan_record(lu->registry, block, port);
 }
 
 static void lower_port_signal(lower_unit_t *lu, tree_t port,
@@ -14011,6 +14174,9 @@ static void lower_ports(lower_unit_t *lu, tree_t block, tree_t src,
       hset_t *forced = no_collapse ? NULL : hset_new(16);
       if (forced != NULL)
          tree_visit_only(block, lower_force_in_cb, forced, T_FORCE);
+
+      if (forced != NULL)
+         lower_force_scan_ports(lu, block, forced);
 
       for (int i = 0; i < nparams; i++) {
          tree_t map = tree_param(block, i);
@@ -14769,6 +14935,8 @@ lower_unit_t *lower_instance(unit_registry_t *ur, lower_unit_t *parent,
    if (is_design_unit(unit))
       lower_dependencies(lu, unit);
 
+   lu->force_scan = lower_force_scan(ur, parent, unit);
+
    lower_generics(lu, block, primary);
    lower_ports(lu, block, primary, &gs);
    lower_decls(lu, block, &gs);
@@ -15474,6 +15642,12 @@ typedef struct _unit_registry {
    hash_t        *gflags;       // Global flags of unfrozen instance units
    mir_context_t *mir;
    A(lower_unit_t *) adopted;   // Units never emitted, freed with the registry
+   A(force_scan_t *) force_scans;
+   hash_t        *root_scans;    // Architecture -> force_scan_t
+   hash_t        *arch_cache;    // Entity -> default architecture
+   hash_t        *all_keys;      // Targets found by any search
+   hash_t        *all_names;
+   A(tree_t)      collapsed;     // Pairs of block and port merged
 } unit_registry_t;
 
 static tree_global_flags_t unit_registry_global_flags(unit_registry_t *ur,
@@ -15505,6 +15679,154 @@ static tree_global_flags_t unit_registry_global_flags(unit_registry_t *ur,
 
    hash_put(ur->gflags, unit, (void *)(((uintptr_t)gflags << 1) | 1));
    return gflags;
+}
+
+static bool lower_force_scan_empty(const force_scan_t *fs)
+{
+   return hash_members(fs->keys) == 0 && hash_members(fs->names) == 0;
+}
+
+static void lower_force_scan_record(unit_registry_t *ur, tree_t block,
+                                    tree_t port)
+{
+   // A port merged with its actual which a force found later may target
+   APUSH(ur->collapsed, block);
+   APUSH(ur->collapsed, port);
+}
+
+static void lower_force_scan_ports(lower_unit_t *lu, tree_t block,
+                                   hset_t *forced)
+{
+   // Ports that are the target of a force in through an external name
+   // found below this root of the hierarchy, or in an architecture that
+   // was lowered earlier (in the same order when a saved design is
+   // lowered again)
+
+   unit_registry_t *ur = lu->registry;
+   if (ur->all_keys == NULL)
+      return;
+
+   ident_t label = tree_ident(block);
+   const int nports = tree_ports(block);
+   for (int i = 0; i < nports; i++) {
+      tree_t port = tree_port(block, i);
+      if (tree_subkind(port) != PORT_IN)
+         continue;
+
+      ident_t name = tree_ident(port);
+      if (hash_get(ur->all_names, name) != NULL
+          || hash_get(ur->all_keys, ident_prefix(label, name, '.')))
+         hset_insert(forced, port);
+   }
+}
+
+static void lower_force_scan_free(force_scan_t *fs)
+{
+   hash_free(fs->archs);
+   hash_free(fs->keys);
+   hash_free(fs->names);
+   free(fs);
+}
+
+static force_scan_t *lower_force_scan_new(unit_registry_t *ur)
+{
+   force_scan_t *fs = xcalloc(sizeof(force_scan_t));
+   fs->archs = hash_new(64);
+   fs->keys  = hash_new(16);
+   fs->names = hash_new(16);
+
+   APUSH(ur->force_scans, fs);
+   return fs;
+}
+
+static void lower_force_scan_merge(hash_t *to, hash_t *from)
+{
+   const void *key;
+   void *value;
+   for (hash_iter_t it = HASH_BEGIN; hash_iter(from, &it, &key, &value); ) {
+      if (hash_get(to, key) == NULL)
+         hash_put(to, key, value);
+   }
+}
+
+static force_scan_t *lower_force_scan_root(unit_registry_t *ur, tree_t unit)
+{
+   if (ur->root_scans == NULL) {
+      ur->root_scans = hash_new(16);
+      ur->arch_cache = hash_new(64);
+   }
+
+   force_scan_t *fs = hash_get(ur->root_scans, unit);
+   if (fs != NULL)
+      return fs;
+
+   fs = lower_force_scan_new(ur);
+   hash_put(ur->root_scans, unit, fs);
+
+   tree_list_t work = AINIT;
+   APUSH(work, unit);
+
+   while (work.count > 0) {
+      tree_t arch = work.items[--work.count];
+      if (hash_get(fs->archs, arch) != NULL)
+         continue;
+
+      hash_put(fs->archs, arch, arch);
+
+      tree_t entity = primary_unit_of(arch);
+      if ((tree_global_flags(arch) | tree_global_flags(entity))
+          & TREE_GF_EXTERNAL_NAME)
+         tree_visit_only(arch, lower_force_scan_cb, fs, T_FORCE);
+
+      lib_t lib = lib_find(ident_until(tree_ident(arch), '.'));
+      if (lib != NULL)
+         lower_force_scan_stmts(arch, lib, ur->arch_cache, &work);
+   }
+
+   ACLEAR(work);
+
+   if (lower_force_scan_empty(fs))
+      return fs;
+
+   // Ports already merged with their actual
+   for (unsigned i = 0; i < ur->collapsed.count; i += 2) {
+      tree_t block = ur->collapsed.items[i];
+      tree_t port = ur->collapsed.items[i + 1];
+      ident_t name = tree_ident(port);
+      ident_t key = ident_prefix(tree_ident(block), name, '.');
+
+      tree_t force = hash_get(fs->keys, key) ?: hash_get(fs->names, name);
+      if (force != NULL)
+         lower_force_scan_warn(force, port, key);
+   }
+
+   if (ur->all_keys == NULL) {
+      ur->all_keys = hash_new(16);
+      ur->all_names = hash_new(16);
+   }
+
+   lower_force_scan_merge(ur->all_keys, fs->keys);
+   lower_force_scan_merge(ur->all_names, fs->names);
+
+   return fs;
+}
+
+static force_scan_t *lower_force_scan(unit_registry_t *ur,
+                                      lower_unit_t *parent, tree_t unit)
+{
+   force_scan_t *inherit = parent ? parent->force_scan : NULL;
+
+   if (unit == NULL || tree_kind(unit) != T_ARCH)
+      return inherit;   // Generate, block or component
+   else if (inherit != NULL && hash_get(inherit->archs, unit) != NULL)
+      return inherit;
+   else if (opt_get_int(OPT_NO_COLLAPSE))
+      return NULL;
+
+   // Not reached from the root above: a root of the VHDL hierarchy, an
+   // architecture below a Verilog instance, chosen by a configuration or
+   // instantiated in an if or case generate statement
+   return lower_force_scan_root(ur, unit);
 }
 
 void unit_registry_adopt(unit_registry_t *ur, lower_unit_t *lu)
@@ -15577,6 +15899,21 @@ void unit_registry_free(unit_registry_t *ur)
       lower_unit_free(ur->adopted.items[i]);
    }
    ACLEAR(ur->adopted);
+
+   for (unsigned i = 0; i < ur->force_scans.count; i++)
+      lower_force_scan_free(ur->force_scans.items[i]);
+   ACLEAR(ur->force_scans);
+   ACLEAR(ur->collapsed);
+
+   if (ur->root_scans != NULL) {
+      hash_free(ur->root_scans);
+      hash_free(ur->arch_cache);
+   }
+
+   if (ur->all_keys != NULL) {
+      hash_free(ur->all_keys);
+      hash_free(ur->all_names);
+   }
 
    if (ur->fused_procs != NULL)
       hset_free(ur->fused_procs);
