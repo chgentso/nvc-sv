@@ -87,6 +87,9 @@ bool access_has_specs(void);
 // Whether any access specification other than --cover read-all is active
 bool access_has_non_cover_specs(void);
 
+// Whether waveform (--wave) access specifications are active
+bool access_has_wave_specs(void);
+
 // Lower case dotted form of a hierarchical name or glob (':' and '.'
 // separate levels, a leading separator is dropped)
 void access_normalise(const char *name, text_buf_t *tb);

@@ -389,6 +389,16 @@ bool access_has_non_cover_specs(void)
    return false;
 }
 
+bool access_has_wave_specs(void)
+{
+   access_finalise();
+   for (int i = 0; i < specs.count; i++) {
+      if (specs.items[i].group == GROUP_WAVE)
+         return true;
+   }
+   return false;
+}
+
 static access_level_t match_path(const char *path, bool wave,
                                  const char **why)
 {

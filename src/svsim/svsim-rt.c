@@ -12690,12 +12690,12 @@ static void svsim_build_aug_readers(const rt_svsim_mgr_t *mgr, uint32_t ncomb,
 }
 
 // Nets hidden by the elaboration-time access plan (SVSIM_NET_HIDDEN) have no
-// kernel signal in the persisted MIR.  When a run asks to observe them (e.g.
-// --wave), materialise their kernel signals in their owning scopes before
-// net unification so they behave identically to non-hidden signals.
+// kernel signal in the persisted MIR.  When a run asks to observe them with
+// --wave, materialise their kernel signals in their owning scopes before net
+// unification so they behave identically to non-hidden signals.
 static void svsim_unhide_visible(rt_svsim_mgr_t *mgr)
 {
-   if (!access_has_specs() && !access_is_full(NULL))
+   if (!access_has_wave_specs())
       return;
 
    svsim_plan_t *plan = svsim_plan_current();

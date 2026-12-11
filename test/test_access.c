@@ -163,8 +163,10 @@ START_TEST(test_wave)
 {
    // The waveform dump reads what it writes
    setup();
+   ck_assert(!access_has_wave_specs());
    access_imply_wave_glob(NULL, true, "--wave");
    const char *why = NULL;
+   ck_assert(access_has_wave_specs());
    ck_assert_int_eq(access_match_path("top.dut.u.x", &why), ACCESS_READ);
    ck_assert_str_eq(why, "--wave");
    ck_assert(!access_is_full(NULL));   // Not full, the dump reads all
@@ -182,17 +184,22 @@ START_TEST(test_wave)
 
    // Explicit specifications and the dump are separate groups
    setup();
+   access_add_option("top.x,-top.y", "--access");
+   ck_assert(access_has_specs());
+   ck_assert(!access_has_wave_specs());
    access_imply_wave_glob(NULL, true, "--wave");
    access_imply_wave_glob("*:x", false, "--wave");
-   access_add_option("top.x,-top.y", "--access");
+   ck_assert(access_has_wave_specs());
    ck_assert_int_eq(access_match_path("top.x", NULL), ACCESS_RW);
    ck_assert_int_eq(access_match_path("top.y", NULL), ACCESS_READ);
    ck_assert_int_eq(access_match_path("a.x", NULL), ACCESS_NONE);
 
-   // --cover reads everything
+   // --cover reads everything, without activating wave specs
    setup();
    access_imply_read_all("--cover");
    access_add_option("auto", "--access");
+   ck_assert(access_has_specs());
+   ck_assert(!access_has_wave_specs());
    ck_assert_int_eq(access_match_path("top.y", &why), ACCESS_READ);
    ck_assert_str_eq(why, "--cover");
 }
