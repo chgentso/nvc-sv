@@ -1,6 +1,6 @@
 # TODO
 
-Known limits of nvc-sv 0.25.0.  In each section the limits that can give a wrong result come first, then the
+Known limits of nvc-sv 0.26.0.  In each section the limits that can give a wrong result come first, then the
 features that stop with a "sorry" message or are ignored with a warning.  Please report anything else you find
 with a small example.
 
