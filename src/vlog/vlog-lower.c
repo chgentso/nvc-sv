@@ -27621,8 +27621,12 @@ static bool vlog_crv_is_dynamic_array(vlog_node_t decl)
 static bool vlog_crv_is_array_decl(vlog_node_t decl)
 {
    const vlog_kind_t kind = vlog_kind(decl);
-   if (kind == V_PARAM_DECL || kind == V_LOCALPARAM)
-      return vlog_ranges(decl) > 0;   // A constant table
+   if (kind == V_PARAM_DECL || kind == V_LOCALPARAM) {
+      // A constant table: an array of unpacked structures is held as a
+      // dynamic array of fixed size
+      return vlog_ranges(decl) > 0
+         || (vlog_has_type(decl) && vlog_crv_is_dynamic_array(decl));
+   }
    else if (kind != V_VAR_DECL && kind != V_LOCAL_DECL
             && kind != V_TF_PORT_DECL)
       return false;
