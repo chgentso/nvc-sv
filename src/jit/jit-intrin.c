@@ -433,6 +433,10 @@ __attribute__((cold, noinline))
 static void ieee_msg_v(jit_func_t *func, jit_anchor_t *caller,
                        vhdl_severity_t severity, const char *fmt, va_list ap)
 {
+   // These are assertions in the VHDL source of the package they replace
+   if (!get_vhdl_assert_enable(severity))
+      return;
+
    jit_anchor_t frame = {
       .caller = caller,
       .func = func

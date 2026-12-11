@@ -4023,3 +4023,4 @@ vhpi41          shell
 vhpi42          shell
 vhpi43          shell
 gendef3         normal,2008
+assert_en2      normal,2019
