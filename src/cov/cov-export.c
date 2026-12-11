@@ -972,12 +972,6 @@ void cover_export_json(cover_data_t *data, FILE *f, const char *relative)
    ident_t work_name = NULL;
    if (!cover_is_null(root0))
       work_name = cover_get_ident(data, root0, COV_ATTR_LIB_NAME);
-   if (work_name == NULL) {
-      cover_obj_t root_scope =
-         cover_get_obj(data, COVER_NULL_OBJ, COV_ATTR_ROOT);
-      if (!cover_is_null(root_scope))
-         work_name = cover_get_ident(data, root_scope, COV_ATTR_NAME);
-   }
 
    fputs("{\n  \"schema\":1,\n  \"library\":", f);
    json_print_string(f, work_name ? istr(work_name) : "");

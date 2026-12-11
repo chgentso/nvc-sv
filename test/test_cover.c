@@ -1191,11 +1191,10 @@ START_TEST(test_assert_report_html)
    file_ref_t fref = loc_file_ref(TESTDIR "/cover/vlog1.sv", NULL);
    loc_t loc_top = get_loc(26, 0, 26, 10, fref);
 
-   cover_obj_t root_scope = cover_get_obj(db, COVER_NULL_OBJ, COV_ATTR_ROOT);
    cover_obj_t inst_top = cover_inst_new(db, ident_new("top"), COVER_NULL_OBJ,
                                          ident_new("top"), ident_new("WORK"),
                                          ident_new("WORK.top"));
-   cover_obj_t s_top = cover_scope_new(db, inst_top, root_scope, CSCOPE_MODULE,
+   cover_obj_t s_top = cover_scope_new(db, inst_top, COVER_NULL_OBJ, CSCOPE_MODULE,
                                        ident_new("top"), loc_top);
 
    const int32_t cov_c[5]  = { 5, 3, 2, 0, 0 };
@@ -1273,16 +1272,15 @@ START_TEST(test_assert_report_html)
    // Test --per-file merging of 5 assertion bins across two instances
    cover_data_t *pfdb =
       cover_data_init(COVER_MASK_ALL | COVER_MASK_PER_FILE_REPORT, 0, 1);
-   cover_obj_t pf_root = cover_get_obj(pfdb, COVER_NULL_OBJ, COV_ATTR_ROOT);
    cover_obj_t u1 = cover_inst_new(pfdb, ident_new("u1"), COVER_NULL_OBJ,
                                    ident_new("sub"), ident_new("WORK"),
                                    ident_new("WORK.u1"));
-   cover_obj_t s1 = cover_scope_new(pfdb, u1, pf_root, CSCOPE_MODULE,
+   cover_obj_t s1 = cover_scope_new(pfdb, u1, COVER_NULL_OBJ, CSCOPE_MODULE,
                                     ident_new("u1"), get_loc(1, 0, 1, 10, fref));
    cover_obj_t u2 = cover_inst_new(pfdb, ident_new("u2"), COVER_NULL_OBJ,
                                    ident_new("sub"), ident_new("WORK"),
                                    ident_new("WORK.u2"));
-   cover_obj_t s2 = cover_scope_new(pfdb, u2, pf_root, CSCOPE_MODULE,
+   cover_obj_t s2 = cover_scope_new(pfdb, u2, COVER_NULL_OBJ, CSCOPE_MODULE,
                                     ident_new("u2"), get_loc(1, 0, 1, 10, fref));
 
    loc_t shared_loc = get_loc(15, 6, 15, 15, fref);
@@ -1328,18 +1326,19 @@ START_TEST(test_assert_export_xml_json)
                                       | COVER_MASK_ASSERTION, 0, 1);
    file_ref_t fref = loc_file_ref(TESTDIR "/cover/vlog1.sv", NULL);
 
-   cover_obj_t root_scope = cover_get_obj(db, COVER_NULL_OBJ, COV_ATTR_ROOT);
    cover_obj_t top_inst = cover_inst_new(db, ident_new("top"), COVER_NULL_OBJ,
                                          ident_new("top"), ident_new("WORK"),
                                          ident_new("WORK.top"));
-   cover_obj_t top_s = cover_scope_new(db, top_inst, root_scope, CSCOPE_MODULE,
+   cover_obj_t top_s = cover_scope_new(db, top_inst, COVER_NULL_OBJ,
+                                       CSCOPE_MODULE,
                                        ident_new("top"),
                                        get_loc(26, 0, 26, 10, fref));
 
    cover_obj_t gen_inst = cover_inst_new(db, ident_new("g[0]"), top_inst,
                                          ident_new("g"), ident_new("WORK"),
                                          ident_new("WORK.top.g[0]"));
-   cover_obj_t gen_s = cover_scope_new(db, gen_inst, top_s, CSCOPE_INSTANCE,
+   cover_obj_t gen_s = cover_scope_new(db, gen_inst, COVER_NULL_OBJ,
+                                       CSCOPE_INSTANCE,
                                        ident_new("g[0]"),
                                        get_loc(33, 3, 33, 20, fref));
    cover_obj_t sub_s = cover_scope_new(db, gen_inst, gen_s, CSCOPE_NONE,
@@ -1471,11 +1470,11 @@ START_TEST(test_cobertura_export_kinds)
    cover_data_t *db = cover_data_init(COVER_MASK_ALL, 0, 1);
    file_ref_t fref = loc_file_ref(TESTDIR "/cover/vlog1.sv", NULL);
 
-   cover_obj_t root_scope = cover_get_obj(db, COVER_NULL_OBJ, COV_ATTR_ROOT);
    cover_obj_t top_inst = cover_inst_new(db, ident_new("top"), COVER_NULL_OBJ,
                                          ident_new("top"), ident_new("WORK"),
                                          ident_new("WORK.top"));
-   cover_obj_t top_s = cover_scope_new(db, top_inst, root_scope, CSCOPE_MODULE,
+   cover_obj_t top_s = cover_scope_new(db, top_inst, COVER_NULL_OBJ,
+                                       CSCOPE_MODULE,
                                        ident_new("top"),
                                        get_loc(1, 0, 1, 10, fref));
 
