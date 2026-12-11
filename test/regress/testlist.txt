@@ -4007,3 +4007,4 @@ vhdl_force_in1  normal,2008
 vhdl_force_in2  normal,2008,$NVC_RTL_ISLANDS=off
 vhdl_force_in3  normal,gold,2008
 vhdl_force_in4  normal,gold,2008
+vlog_crv_foreach_call_size1 verilog
