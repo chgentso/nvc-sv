@@ -14619,17 +14619,28 @@ static mir_value_t vlog_poll_value_changed(vlog_gen_t *g, vlog_node_t expr,
 
 static void vlog_poll_watch_ptr(vlog_gen_t *g, mir_value_t ptr, int bytes);
 static bool vlog_poll_watch_never(vlog_gen_t *g);
+static int vlog_poll_watch_bytes(vlog_gen_t *g, mir_type_t type,
+                                 bool allow_uarray);
 static bool vlog_poll_can_watch_record(vlog_gen_t *g, mir_type_t rec_type,
                                        int depth);
 static void vlog_poll_watch_record(vlog_gen_t *g, mir_value_t acc,
                                    mir_type_t rec_type, int depth);
 static bool vlog_poll_watch_expr(vlog_gen_t *g, vlog_node_t v);
 
+static bool vlog_is_string_type(vlog_node_t vtype)
+{
+   return vlog_kind(vtype) == V_DATA_TYPE && vlog_subkind(vtype) == DT_STRING;
+}
+
 static bool vlog_poll_can_watch_value_type(vlog_node_t vtype)
 {
+   // A string is never changed in place: every write stores a new array
+   // descriptor in the variable, so watching the descriptor finds each
+   // change.  Elements of a queue or dynamic array are written in place.
    return vlog_kind(vtype) == V_STRUCT_DECL
       || vlog_kind(vtype) == V_UNION_DECL
-      || vlog_kind(vtype) == V_CLASS_DECL;
+      || vlog_kind(vtype) == V_CLASS_DECL
+      || vlog_is_string_type(vtype);
 }
 
 static void vlog_lower_poll_value_wait(vlog_gen_t *g, vlog_node_t expr,
@@ -14657,6 +14668,9 @@ static void vlog_lower_poll_value_wait(vlog_gen_t *g, vlog_node_t expr,
       }
       else if (vlog_kind(type) == V_CLASS_DECL)
          vlog_poll_watch_ptr(g, ptr, sizeof(void *));
+      else if (vlog_is_string_type(type)
+               && mir_get_class(g->mu, ptype) == MIR_TYPE_UARRAY)
+         vlog_poll_watch_ptr(g, ptr, vlog_poll_watch_bytes(g, ptype, true));
       else
          vlog_poll_watch_never(g);
    }

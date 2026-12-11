@@ -4012,3 +4012,4 @@ svsim_lut_obs1  shell
 wave_elab_mir1  shell
 wave_nullarr1   shell
 vpi_poll_mem1   verilog,vpi,$NVC_JIT_ASYNC=0
+svpollstr1      verilog
