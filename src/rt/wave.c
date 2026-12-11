@@ -1173,6 +1173,8 @@ static void fst_create_array_var(wave_dumper_t *wd, tree_t d, rt_signal_t *s,
       if (wd->gtkw != NULL)
          fprintf(wd->gtkw->file, "%s.%s\n", tb_get(wd->gtkw->hier), tb_get(tb));
    }
+   else if (signal_width(s) == 0)
+      return;   // A null array, or an array of null arrays, has no elements
    else if (!should_dump_array(wd, s->parent, d, length,
                                (uint64_t)signal_width(s) * fst_scalar_bits(ft)))
       return;   // Dumping memories and nested arrays can be slow

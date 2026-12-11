@@ -4010,3 +4010,4 @@ vhdl_force_in4  normal,gold,2008
 vlog_crv_foreach_call_size1 verilog
 svsim_lut_obs1  shell
 wave_elab_mir1  shell
+wave_nullarr1   shell
