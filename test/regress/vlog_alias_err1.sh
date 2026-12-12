@@ -168,10 +168,34 @@ module ok_port_nettype;
 endmodule
 EOF
 
+# 17. Incompatible wand + wor merged through port connections
+cat > err_wand_wor.sv << 'EOF'
+module jmp_ww(.A(w), .B(w));
+  inout w;
+  wire w;
+endmodule
+module err_wand_wor;
+  wand x;
+  wor y;
+  jmp_ww u(.A(x), .B(y));
+endmodule
+EOF
+
+# 18. User-defined nettype partial alias diagnostic (should not say "must be a net")
+cat > err_udnt.sv << 'EOF'
+module err_udnt;
+  nettype logic [3:0] mynet_t;
+  mynet_t a;
+  wire [1:0] b;
+  alias a[1:0] = b;
+endmodule
+EOF
+
 # Analyse all syntax/sem-valid test modules in one invocation
 nvc -a err_width.sv err_nettype1.sv err_nettype2.sv err_self1.sv err_self2.sv \
     err_self3.sv err_pwidth.sv err_cwidth.sv err_ptype.sv err_pself1.sv \
-    err_pself2.sv err_pself3.sv ok_portexpr_same.sv ok_port_nettype.sv
+    err_pself2.sv err_pself3.sv ok_portexpr_same.sv ok_port_nettype.sv \
+    err_wand_wor.sv
 
 if nvc -e err_width 2> err1.txt; then exit 1; fi
 grep -q "different widths" err1.txt
@@ -217,3 +241,9 @@ grep -q "aliased to itself" err14.txt
 
 nvc -e ok_portexpr_same -r 2>&1 | grep -q "OK_SAME"
 nvc -e ok_port_nettype -r 2>&1 | grep -q "OK_NETTYPE"
+
+if nvc -e err_wand_wor -r 2> err15.txt; then exit 1; fi
+grep -q "incompatible wand and wor" err15.txt
+
+if nvc --work=w18 -a err_udnt.sv 2> err16.txt; then exit 1; fi
+grep -q "user-defined nettype" err16.txt

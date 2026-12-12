@@ -30935,6 +30935,7 @@ static void expand_port_exprs(vlog_node_t mod, unsigned first)
          // The port is the same net as the names in the expression
          vlog_node_t alias = vlog_new(V_GATE_INST);
          vlog_set_subkind(alias, V_GATE_ALIAS);
+         vlog_set_ref(alias, decl);
          vlog_set_ident(alias, ident_uniq("port_alias"));
          vlog_set_target(alias, ref);
          vlog_add_param(alias, expr);

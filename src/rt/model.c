@@ -11878,6 +11878,7 @@ void model_finalize_net_aliases(rt_model_t *m, bool wire_up)
    // Compress paths and compute equivalence class metadata
    uint32_t *class_size = xcalloc_array(nnodes, sizeof(uint32_t));
    res_memo_t **class_res = xcalloc_array(nnodes, sizeof(res_memo_t *));
+   int *class_kind = xmalloc_array(nnodes, sizeof(int));
    uint8_t *class_init = xmalloc_array(nnodes, sizeof(uint8_t));
    tree_t *class_where = xcalloc_array(nnodes, sizeof(tree_t));
    uint32_t *class_group = xmalloc_array(nnodes, sizeof(uint32_t));
@@ -11887,17 +11888,41 @@ void model_finalize_net_aliases(rt_model_t *m, bool wire_up)
       const uint32_t r = alias_uf_find(uf_parent, i);
       rt_signal_t *sig = nodes[i].sig;
       const uint8_t init_v = sig->shared.data[2 * sig->shared.size + nodes[i].bit];
+      const int k = rt_alias_canonical_net_kind(sig);
 
       if (class_size[r] == 0) {
          class_res[r]   = sig->resolution;
+         class_kind[r]  = k;
          class_init[r]  = init_v;
          class_where[r] = sig->where;
       }
       else {
-         const int k = rt_alias_canonical_net_kind(sig);
-         if ((k == V_NET_WAND || k == V_NET_WOR) && sig->resolution != NULL)
-            class_res[r] = sig->resolution;
-         if (init_v != 3 /* LOGIC_Z */)
+         // IEEE 1800-2017 23.3.3.7 Table 23-1 port net-type dominance
+         const int ck = class_kind[r];
+         if ((ck == V_NET_WAND && k == V_NET_WOR)
+             || (ck == V_NET_WOR && k == V_NET_WAND)) {
+            const loc_t *loc = sig->where != NULL ? tree_loc(sig->where) : NULL;
+            free(class_size);
+            free(class_res);
+            free(class_kind);
+            free(class_init);
+            free(class_where);
+            free(class_group);
+            free(class_slot);
+            free(nodes);
+            free(uf_parent);
+            fatal_at(loc, "cannot merge incompatible wand and wor nets");
+         }
+         else if (k == V_NET_SUPPLY0 || k == V_NET_SUPPLY1) {
+            class_kind[r] = k;
+         }
+         else if ((k == V_NET_WAND || k == V_NET_WOR)
+                  && ck != V_NET_SUPPLY0 && ck != V_NET_SUPPLY1
+                  && sig->resolution != NULL) {
+            class_kind[r] = k;
+            class_res[r]  = sig->resolution;
+         }
+         if (init_v != 0x02 /* ST_Z */ && class_init[r] == 0x02)
             class_init[r] = init_v;
       }
       class_size[r]++;
@@ -12011,6 +12036,7 @@ void model_finalize_net_aliases(rt_model_t *m, bool wire_up)
    ACLEAR(groups);
    free(class_size);
    free(class_res);
+   free(class_kind);
    free(class_init);
    free(class_where);
    free(class_group);

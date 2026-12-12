@@ -4046,10 +4046,22 @@ static void vlog_check_alias_operand(vlog_node_t expr)
          vlog_node_t d = vlog_ref(expr);
          if (vlog_kind(d) == V_PORT_DECL && vlog_has_ref(d))
             d = vlog_ref(d);
-         if (vlog_kind(d) == V_VAR_DECL)
+         if (vlog_kind(d) == V_VAR_DECL) {
+            if (vlog_flags(d) & VLOG_F_USERNET)
+               error_at(vlog_loc(expr),
+                        "sorry, net alias of user-defined nettype %pQ is "
+                        "not supported", vlog_ident(d));
+            else
+               error_at(vlog_loc(expr),
+                        "net alias operand %pQ must be a net",
+                        vlog_ident(d));
+         }
+         else if (vlog_kind(d) == V_NET_DECL && vlog_has_type(d)
+                  && vlog_kind(vlog_type(d)) == V_TYPE_DECL
+                  && (vlog_flags(vlog_type(d)) & VLOG_F_NETTYPE))
             error_at(vlog_loc(expr),
-                     "net alias operand %pQ must be a net",
-                     vlog_ident(d));
+                     "sorry, net alias of user-defined nettype %pQ is "
+                     "not supported", vlog_ident(d));
       }
       return;
    default:

@@ -49160,8 +49160,7 @@ static vlog_node_t alias_net_decl(vlog_node_t expr)
 
 static bool alias_is_port_expr(vlog_node_t s)
 {
-   return vlog_has_ident(s)
-      && strncmp(istr(vlog_ident(s)), "port_alias", 10) == 0;
+   return vlog_has_ref(s);
 }
 
 static void alias_collect_net_decls(vlog_node_t expr, hset_t *nets)
@@ -49254,6 +49253,10 @@ static void alias_check_operand_nets(vlog_node_t expr, const loc_t *loc,
             }
             return;
          }
+         if ((vlog_kind(d) == V_NET_DECL && vlog_nettype_of(d) != NULL)
+             || (vlog_kind(d) == V_VAR_DECL && (vlog_flags(d) & VLOG_F_USERNET)))
+            fatal_at(loc, "sorry, net alias of user-defined nettype %pQ is "
+                     "not supported", vlog_ident(d));
       }
       break;
    default:
