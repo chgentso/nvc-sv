@@ -436,6 +436,7 @@ typedef struct _rt_model {
    A(rt_net_alias_t)  net_aliases;
    hset_t            *alias_hubs;
    hash_t            *conv_pairs;
+   hset_t            *eff_conv_sigs;   // Signals of effective converters
    hash_t            *conv_excl;
    A(rt_conv_pair_t)  conv_pair_list;
    bool               net_aliases_finalized;
@@ -1494,6 +1495,8 @@ void model_free(rt_model_t *m)
       hset_free(m->alias_hubs);
    if (m->conv_pairs != NULL)
       hash_free(m->conv_pairs);
+   if (m->eff_conv_sigs != NULL)
+      hset_free(m->eff_conv_sigs);
    if (m->conv_excl != NULL) {
       const void *key;
       void *value;
@@ -3957,6 +3960,18 @@ static void setup_process(rt_model_t *m, rt_proc_t *p, const char *path)
    case T_PARAM:  // Conversion function
       p->name = jit_get_name(get_model()->jit, p->closure.handle);
       p->wakeable.reschedule = true;
+
+      const size_t len = ident_len(p->name);
+      if (len > 18 && strcmp(istr(p->name) + len - 18,
+                             ".convert_effective") == 0) {
+         // The port of a VHDL entity instantiated from Verilog takes the
+         // effective value of the Verilog net it is connected to
+         rt_model_t *m = get_model();
+         if (m->eff_conv_sigs == NULL)
+            m->eff_conv_sigs = hset_new(16);
+         for (unsigned i = 1; i < p->closure.nargs; i++)
+            hset_insert(m->eff_conv_sigs, p->closure.args[i].pointer);
+      }
       break;
    default:
       should_not_reach_here();
@@ -11913,6 +11928,24 @@ void model_finalize_net_aliases(rt_model_t *m, bool wire_up)
             uf_parent[rb] = ra;
             if (uf_rank[ra] == uf_rank[rb])
                uf_rank[ra]++;
+         }
+      }
+   }
+
+   if (wire_up && m->eff_conv_sigs != NULL) {
+      // The value of such a port is not its drivers so excluding the
+      // converter of the Verilog side cannot find what the net drives
+      for (unsigned i = 0; i < m->conv_pair_list.count; i++) {
+         const rt_conv_pair_t *cp = &(m->conv_pair_list.items[i]);
+         rt_signal_t *hs = cp->vhdl_sig;
+         uint32_t hb = cp->vhdl_off;
+         alias_canonicalize_bit(&hs, &hb);
+         if (hset_contains(m->eff_conv_sigs, &(hs->shared))) {
+            const loc_t *loc = cp->out_proc->where != NULL
+               ? tree_loc(cp->out_proc->where) : NULL;
+            fatal_at(loc, "sorry, aliasing two ports together is not "
+                     "supported when the ports are connected to an inout "
+                     "port of a VHDL entity instantiated from Verilog");
          }
       }
    }
