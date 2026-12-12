@@ -6437,12 +6437,32 @@ static void sv_poll_end_cycle(rt_model_t *m)
    m->sv_poll_susp_dirty = false;
 }
 
+static rt_nexus_t *alias_hub_for_nexus(rt_model_t *m, rt_nexus_t *n);
+
+static void notify_alias_init_events(rt_model_t *m, rt_nexus_t *n)
+{
+   if (n->n_sources == 0)
+      return;
+
+   for (rt_source_t *s = &(n->sources); s; s = s->chain_input) {
+      if (s->tag == SOURCE_PORT
+          && (s->u.port.input->flags & NET_F_INOUT)
+          && tree_kind(s->u.port.input->signal->where) == T_VERILOG) {
+         rt_nexus_t *inp = s->u.port.input;
+         notify_event(m, inp);
+         notify_alias_init_events(m, inp);
+      }
+   }
+}
+
 static void fire_init_events(rt_model_t *m)
 {
    // A net driven to 0 or 1 when the simulation starts has an event so
    // processes waiting for it run in the next delta cycle whatever order
    // they were started in.  A net which is still z has not changed from
    // its initial value, nor has a two-state variable which is still zero.
+
+   hset_t *seen_hubs = NULL;
 
    for (int i = 0; i < m->init_events.count; i++) {
       const init_event_t *ev = &(m->init_events.items[i]);
@@ -6489,6 +6509,26 @@ static void fire_init_events(rt_model_t *m)
       for (; remaining > 0; n = n->chain) {
          remaining -= n->width;
 
+         rt_nexus_t *hub = alias_hub_for_nexus(m, n);
+         if (hub != NULL) {
+            if (seen_hubs == NULL)
+               seen_hubs = hset_new(16);
+            if (hset_contains(seen_hubs, hub))
+               continue;
+            hset_insert(seen_hubs, hub);
+
+            const unsigned char *eff = nexus_effective(hub);
+            bool known = false;
+            for (int j = 0; j < hub->size * hub->width; j++)
+               known |= (eff[j] & 2) == 0;   // Neither x nor z
+
+            if (known) {
+               notify_alias_init_events(m, hub);
+               m->quiet.next_is_delta = true;
+            }
+            continue;
+         }
+
          if (n->flags & NET_F_EFFECTIVE)
             continue;
 
@@ -6509,6 +6549,9 @@ static void fire_init_events(rt_model_t *m)
          }
       }
    }
+
+   if (seen_hubs != NULL)
+      hset_free(seen_hubs);
 
    m->init_events.count = 0;
 }
