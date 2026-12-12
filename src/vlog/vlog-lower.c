@@ -59220,8 +59220,9 @@ static const mir_lower_fn_t persist_cb_table[] = {
    [29] = vlog_lower_packed_step_negedge_fn,
    [30] = vlog_lower_vhdl_step_posedge_fn,
    [31] = vlog_lower_vhdl_step_negedge_fn,
-   [32] = vlog_lower_convert_hub_in,
-   [33] = vlog_lower_convert_hub_out,
+   // IDs 32..34 are reserved in mir-persist.c for VHDL deferred callbacks.
+   [35] = vlog_lower_convert_hub_in,
+   [36] = vlog_lower_convert_hub_out,
 };
 
 int vlog_lower_persist_cb_id(mir_lower_fn_t fn)
