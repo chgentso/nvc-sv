@@ -1431,13 +1431,15 @@ static c_vpiObject *build_expr(vlog_node_t v, c_abstractScope *scope)
       }
    case V_BIT_SELECT:
       if (vlog_kind(vlog_value(v)) == V_REF && vlog_has_ref(vlog_value(v))
-          && vlog_params(v) == 1
-          && vlog_kind(vlog_ref(vlog_value(v))) == V_NET_DECL) {
-         // A constant select of a net is passed as a handle so that the
-         // drive strength can be shown by %v
+          && vlog_params(v) == 1) {
+         // A constant select of a net (or net port) is passed as a handle so
+         // that the drive strength can be shown by %v
          int64_t index;
          vlog_node_t d = vlog_ref(vlog_value(v));
-         if (vlog_get_const(vlog_param(v, 0), &index)) {
+         if (vlog_kind(d) == V_PORT_DECL && vlog_has_ref(d))
+            d = vlog_ref(d);
+         if (vlog_kind(d) == V_NET_DECL
+             && vlog_get_const(vlog_param(v, 0), &index)) {
             for (c_abstractScope *s = scope; s != NULL; s = parent_scope(s)) {
                vpiObjectList *list =
                   expand_lazy_list(&(s->object), &(s->decls));
