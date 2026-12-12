@@ -2867,19 +2867,57 @@ tree_t vlog_iface_port_target(tree_t b, vlog_node_t port, ident_t id)
    return NULL;
 }
 
-static bool vlog_block_has_child(tree_t b, ident_t id)
-{
-   if (tree_kind(b) != T_BLOCK)
-      return false;
+typedef struct {
+   unsigned  indexed;   // Statements of the block already entered
+   hash_t   *map;       // Lower case name to first child block
+} child_index_t;
 
-   const int nstmts = tree_stmts(b);
-   for (int i = 0; i < nstmts; i++) {
-      tree_t s = tree_stmt(b, i);
-      if (tree_kind(s) == T_BLOCK && ident_casecmp(tree_ident(s), id))
-         return true;
+static __thread hash_t *child_indexes = NULL;
+
+tree_t vlog_block_find_child(tree_t b, ident_t id)
+{
+   // The first child block with this name, ignoring case.  A block of a
+   // large generate loop has thousands of children and every hierarchical
+   // name from a descendant looks the same name up, so those blocks get a
+   // hash index which is extended as more children are added.
+
+   const unsigned nstmts = tree_stmts(b);
+   if (nstmts < 32) {
+      for (unsigned i = 0; i < nstmts; i++) {
+         tree_t s = tree_stmt(b, i);
+         if (tree_kind(s) == T_BLOCK && ident_casecmp(tree_ident(s), id))
+            return s;
+      }
+
+      return NULL;
    }
 
-   return false;
+   if (child_indexes == NULL)
+      child_indexes = hash_new(64);
+
+   child_index_t *ci = hash_get(child_indexes, b);
+   if (ci == NULL) {
+      ci = xcalloc(sizeof(child_index_t));
+      ci->map = hash_new(nstmts * 2);
+      hash_put(child_indexes, b, ci);
+   }
+
+   for (; ci->indexed < nstmts; ci->indexed++) {
+      tree_t s = tree_stmt(b, ci->indexed);
+      if (tree_kind(s) != T_BLOCK)
+         continue;
+
+      ident_t key = ident_downcase(tree_ident(s));
+      if (hash_get(ci->map, key) == NULL)
+         hash_put(ci->map, key, s);
+   }
+
+   return hash_get(ci->map, ident_downcase(id));
+}
+
+static bool vlog_block_has_child(tree_t b, ident_t id)
+{
+   return tree_kind(b) == T_BLOCK && vlog_block_find_child(b, id) != NULL;
 }
 
 static bool vlog_block_has_modport(tree_t b, ident_t id)
@@ -3043,24 +3081,20 @@ tree_t vlog_walk_mod_refs(vlog_node_t v, tree_t where)
          alt = ident_sprintf("%s(%"PRIi64")", istr(vlog_ident(v)), index);
    }
 
-   const int nstmts = tree_stmts(where);
-   for (int i = 0; i < nstmts; i++) {
-      tree_t s = tree_stmt(where, i);
-      if (tree_kind(s) == T_BLOCK && (ident_casecmp(tree_ident(s), id)
-                                      || ident_casecmp(tree_ident(s), alt)))
-         return vlog_unwrap_component(s);
-   }
+   tree_t child = vlog_block_find_child(where, id);
+   if (child == NULL && alt != id)
+      child = vlog_block_find_child(where, alt);
+   if (child != NULL)
+      return vlog_unwrap_component(child);
 
    // A VHDL entity instantiated from Verilog is one level down in the shim
-   if (nstmts == 1 && tree_kind(tree_stmt(where, 0)) == T_BLOCK) {
+   if (tree_stmts(where) == 1 && tree_kind(tree_stmt(where, 0)) == T_BLOCK) {
       tree_t inner = tree_stmt(where, 0);
-      const int ninner = tree_stmts(inner);
-      for (int i = 0; i < ninner; i++) {
-         tree_t s = tree_stmt(inner, i);
-         if (tree_kind(s) == T_BLOCK && (ident_casecmp(tree_ident(s), id)
-                                         || ident_casecmp(tree_ident(s), alt)))
-            return vlog_unwrap_component(s);
-      }
+      child = vlog_block_find_child(inner, id);
+      if (child == NULL && alt != id)
+         child = vlog_block_find_child(inner, alt);
+      if (child != NULL)
+         return vlog_unwrap_component(child);
    }
 
    if (tree_kind(where) == T_BLOCK) {

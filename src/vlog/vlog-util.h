@@ -76,6 +76,7 @@ bool vlog_class_derives(vlog_node_t c, vlog_node_t base);
 bool vlog_needs_polling(vlog_node_t v);
 vlog_node_t vlog_get_dim(vlog_node_t v, int n);
 tree_t vlog_walk_mod_refs(vlog_node_t v, tree_t where);
+tree_t vlog_block_find_child(tree_t b, ident_t id);
 void vlog_set_mod_ref_alias(ident_t id, tree_t block);
 bool vlog_block_is_named(tree_t b, ident_t name);
 ident_t vlog_mod_ref_name(vlog_node_t v);

@@ -224,6 +224,8 @@ typedef struct {
    vlog_node_t empty_list;
    uint64_t    rparam_mask;
    bool        rparams_checked;
+   bool        upward_checked;
+   bool        upward_real;
    unsigned    count;
    unsigned    unique;
 } mod_cache_t;
@@ -6761,6 +6763,41 @@ static uint64_t elab_compute_inst_d0_mask(vlog_node_t mod, vlog_node_t inst,
    return d0_mask;
 }
 
+static vlog_node_t elab_find_unit_subr(ident_t unit_prefix, ident_t name);
+
+static void elab_real_upward_cb(vlog_node_t v, void *ctx)
+{
+   bool *real = ctx;
+   if (*real || vlog_kind(v) != V_HIER_REF || !vlog_has_value(v))
+      return;
+
+   vlog_node_t mr = vlog_value(v);
+   if (vlog_kind(mr) != V_MOD_REF || vlog_has_ref(mr)
+       || !ident_starts_with(vlog_ident(mr), ident_new("$upward:")))
+      return;
+
+   // A name found in the compilation unit binds to the same declaration
+   // for every instance
+   ident_t unit_prefix = ident_new(istr(vlog_ident(mr)) + 8);
+   if (elab_find_unit_subr(unit_prefix, vlog_ident(v)) == NULL)
+      *real = true;
+}
+
+static bool elab_has_real_upward_call(vlog_node_t mod, mod_cache_t *mc)
+{
+   // The parser cannot tell a call of a subroutine of the compilation
+   // unit from one of an enclosing instance, so only the second kind
+   // prevents the instances sharing a body
+   if (!mc->upward_checked) {
+      bool real = false;
+      vlog_visit(mod, elab_real_upward_cb, &real);
+      mc->upward_real = real;
+      mc->upward_checked = true;
+   }
+
+   return mc->upward_real;
+}
+
 static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
                                 vlog_node_t list, vlog_node_t inst,
                                 tree_t entity, const elab_ctx_t *ctx)
@@ -6847,7 +6884,8 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
    // An upward subroutine call binds per instance to the nearest
    // enclosing scope declaring it (IEEE 1800-2017 23.8), so instances
    // cannot share a body
-   const bool has_upward = (vlog_global_flags(mod) & VLOG_GF_UPWARD_CALL) != 0;
+   const bool has_upward = (vlog_global_flags(mod) & VLOG_GF_UPWARD_CALL)
+      && elab_has_real_upward_call(mod, mc);
 
    uint64_t rparam_a[64], rparam_b[64];
    bool rparam_ov[64];
@@ -11936,14 +11974,7 @@ static vlog_node_t elab_hier_ref_decl(tree_t b, ident_t id)
 
 static bool elab_has_child_block(tree_t b, ident_t id)
 {
-   const int nstmts = tree_stmts(b);
-   for (int i = 0; i < nstmts; i++) {
-      tree_t s = tree_stmt(b, i);
-      if (tree_kind(s) == T_BLOCK && ident_casecmp(tree_ident(s), id))
-         return true;
-   }
-
-   return false;
+   return vlog_block_find_child(b, id) != NULL;
 }
 
 static tree_t elab_find_vhdl_signal(tree_t b, ident_t id)
