@@ -616,7 +616,10 @@ class Gen:
         t = {"sig": s["name"], "lo": lo, "hi": hi}
         pols = {f["pol"] for f in nodes}
         pol = pols.pop() if len(pols) == 1 else None
-        kinds = [("tri", 50), ("ptri", 15 if lab in ("P", "N") else 0),
+        # a jumper module has no clock for a clocked driver
+        kinds = [("tri", 50),
+                 ("ptri", 15 if lab in ("P", "N") and m["kind"] != "short"
+                  else 0),
                  ("weak", 20 if pol is not None and w == 1 else 0)]
         if sv:
             kinds += [("bufif", 12 if w == 1 else 0),

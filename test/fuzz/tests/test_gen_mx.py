@@ -52,6 +52,17 @@ class TestGenerator(unittest.TestCase):
             case = gen_mx.generate(seed)
             self.assertEqual(gen_mx.check(case), [], "seed %d" % seed)
 
+    def test_jumper_has_no_clocked_driver(self):
+        # a jumper module (.pa(w), .pb(w)) has no clk: seed 130 once gave
+        # it an always @(negedge clk) driver that could not be elaborated
+        for seed in list(range(300)) + [130]:
+            case = gen_mx.generate(seed)
+            for m in case["modules"]:
+                if m["kind"] == "short":
+                    self.assertFalse(
+                        [it for it in m["items"] if it["k"] == "ptri"],
+                        "seed %d" % seed)
+
     def test_languages_alternate(self):
         for seed in range(100):
             case = gen_mx.generate(seed)
