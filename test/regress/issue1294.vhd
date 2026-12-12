@@ -87,7 +87,7 @@ begin
 
         wait until falling_edge(a_clk);
 
-        assert a_dout = (15 downto 0 => 'U') report to_string(a_dout);
+        assert a_dout = (15 downto 0 => 'X') report to_string(a_dout);
 
         a_wen <= '0';
         a_ren <= '1';

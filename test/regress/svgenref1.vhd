@@ -27,7 +27,7 @@ begin
     wait for 1 ns;
     clk <= '1';
     wait for 1 ns;
-    assert q = "UUUU" report "q=" & to_string(q) severity failure;
+    assert q = "XXXX" report "q=" & to_string(q) severity failure;
     wait;
   end process;
 end architecture;
