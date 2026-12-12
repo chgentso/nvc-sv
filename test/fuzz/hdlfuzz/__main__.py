@@ -19,8 +19,14 @@ def cmd_gen(args):
     hi = int(hi) if hi else lo
     for k in range(lo, hi + 1):
         seed = case_seed(args.campaign, k) if args.campaign is not None else k
-        case = gen.generate(seed, args.tier, args.profile, sva=args.sva)
         out = os.path.join(args.out, "c%06d" % k) if hi > lo or args.subdirs else args.out
+        if args.tier == "M1":
+            from . import gen_mx
+            gen_mx.write_case(gen_mx.generate(seed), out)
+            if args.verbose:
+                print("%s seed=%d" % (out, seed))
+            continue
+        case = gen.generate(seed, args.tier, args.profile, sva=args.sva)
         casefile.write_case(case, out)
         if args.verbose:
             print("%s seed=%d profile=%s" % (out, seed, case.profile))

@@ -55,6 +55,10 @@ def find_cases(paths):
 def generate_case(seed, tier, dest, sva=False):
     """Write the case of a seed with the generator lane's modules (gen,
     casefile) and return its directory."""
+    if tier == "M1":
+        from . import gen_mx
+        gen_mx.write_case(gen_mx.generate(seed), dest)
+        return dest
     try:
         from . import casefile, gen
     except ImportError:
@@ -95,6 +99,16 @@ def make_tools(args, cache_root):
     tools.verilator = find_tool(args.verilator, "verilator")
     tools.verilator_every = args.verilator_every
     run.probe_build(b, run.worker_env(tools))
+    if getattr(args, "baseline", None):
+        bb = run.Build(args.baseline, "base")
+        base = run.Tools(bb, cache_root=os.path.join(cache_root, "base"),
+                         timeout=args.timeout,
+                         nvc_run_args=tuple(args.nvc_run_arg or ()))
+        base.iverilog = tools.iverilog
+        run.probe_build(bb, run.worker_env(base))
+        tools.baseline = base
+        tools.baseline_configs = tuple(
+            x for x in (args.baseline_configs or "").split(",") if x)
     return tools
 
 
@@ -118,6 +132,14 @@ def add_common(ap):
                     "e.g. --ieee-warnings=off); repeatable")
     ap.add_argument("--report-stable", action="store_true",
                     help="build orders reports itself: no N1 sort")
+    ap.add_argument("--baseline", default=None, metavar="BUILD",
+                    help="reference build: the same configurations run on "
+                    "it too and every difference is reported "
+                    "(<cfg>-vs-base.<cfg>)")
+    ap.add_argument("--baseline-configs", default=None, metavar="A,B",
+                    help="configurations run on the baseline build "
+                    "(default: the reference config; M1: mx_ref,"
+                    "mx_default,mx_fast)")
 
 
 def cmd_run(args):
@@ -127,16 +149,25 @@ def cmd_run(args):
     status = 0
     for d in find_cases(args.cases):
         case = caseio.load_case(d)
-        results = run.run_case(tools, case, names,
-                               os.path.join(work, "case-" + case.name))
+        if case.lang == "mixed":
+            from . import mxrun
+            results = mxrun.run_case(tools, case, names,
+                                     os.path.join(work, "case-" + case.name))
+        else:
+            results = run.run_case(tools, case, names,
+                                   os.path.join(work, "case-" + case.name))
         ld = os.path.join(work, "logs", case.name)
         os.makedirs(ld, exist_ok=True)
         for k, r in results.items():
             with open(os.path.join(ld, k + ".log"), "w") as f:
                 f.write("outcome=%s stage=%s rc=%d\n%s" % (
                     r.outcome, r.stage, r.rc, r.text))
-        v = compare.compare_case(results, report_stable=args.report_stable,
-                                 meta=dict(case.meta, lang=case.lang))
+        if case.lang == "mixed":
+            v = mxrun.compare_case(results, case.meta)
+        else:
+            v = compare.compare_case(results,
+                                     report_stable=args.report_stable,
+                                     meta=dict(case.meta, lang=case.lang))
         print("%s: %s" % (case.name, " ".join(
             "%s=%s" % (k, r.outcome) for k, r in results.items())))
         for n in v.notes:
@@ -173,6 +204,10 @@ def cmd_campaign(args):
             a += ["--configs", args.configs]
         if args.report_stable:
             a.append("--report-stable")
+        if args.baseline:
+            a += ["--baseline", args.baseline]
+        if args.baseline_configs:
+            a += ["--baseline-configs", args.baseline_configs]
         if args.sva:
             a.append("--sva")
         for x in args.nvc_run_arg or ():

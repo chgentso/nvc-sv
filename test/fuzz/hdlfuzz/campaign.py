@@ -107,6 +107,10 @@ def run_one(tools, case, config_names, out, worker_dir, tier="", seed=None,
             confirm=True, stats=True, report_stable=False):
     """Run and compare one case; returns the jsonl record.  A differing case
     is run a second time and keeps only the signatures seen twice."""
+    if case.lang == "mixed":
+        from . import mxrun
+        return mxrun.run_one(tools, case, config_names, out, worker_dir,
+                             tier, seed, confirm=confirm)
     t0 = time.time()
     wd = os.path.join(worker_dir, "case-" + case.name)
     results = run.run_case(tools, case, config_names, wd)

@@ -514,6 +514,13 @@ def compare_case(results, ref=None, levels=("L0", "L1", "L3"),
         if res.svsim_run:
             v.info["%s.svsim_bodies" % name] = res.svsim_bodies
     for name, res in results.items():
+        if name.startswith("base."):
+            # baseline build: compared with the same configuration of the
+            # build under test ("<cfg>-vs-base.<cfg>")
+            cur = results.get(name[5:])
+            if res.available and cur is not None and cur.available:
+                _nvc_pair(v, res, cur, levels, report_stable, meta)
+            continue
         if name == ref or not res.available:
             continue
         if res.config == "sdf_records":
@@ -827,6 +834,7 @@ def _blame(v, results, ref):
     if ref not in results:
         return
     isl = [d for d in v.diffs if d.ref == ref and
+           not d.cfg.startswith("base.") and
            d.cfg not in ("ghdl", "icarus", "verilator")
            and d.level in ("L1", "L0")]
     g = results.get("ghdl") or results.get("icarus")

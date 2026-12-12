@@ -278,3 +278,26 @@ INTERCONNECT; no INCREMENT, CONDELSE, wildcards, pulses, DEVICE, PORT,
 NETDELAY, vector paths).  The baked cells write each delay list as short as
 its expansion allows (1, 2, 3, 6 or 12 values).
 
+## Mixed-language cases (tier M1)
+
+`run.lang` is `mixed`.  `files` lists the mixed design (`m<k>.vhd` or
+`m<k>.sv`, children first), `oracle_files` the same design in
+SystemVerilog (`or_m<k>.sv`); `top` is `m0` in both.  `probes` is a list of
+`[module, [[signal, bit, role, language], ...]]`: the order of the values on
+that module's sampler line, `role` one of `in`, `out`, `inout` (ports),
+`bus`, `onet` (net of a child's out port), `reg`, `cmb`, `stim`.
+`end_ps` is the time of the last sample; `features` names what the
+generator used (`top:vhdl`, `depth:3`, `port:sv:inout`, `item:bufif`,
+`net:tri1`, `short`, `slice`, `vecfb`, ...).  `case.json` keeps the IR
+(`ir`), from which `gen_mx.render()` prints both designs again.
+
+Sampler lines, one per module and nanosecond from 500 ps:
+
+    FZS <time in ps> <module> <value> <value> ...
+
+Verilog values are `%v` (`St0`, `We1`, `HiZ`, `StX`, ...), VHDL values the
+`std_logic` character.  Comparison maps both to `0 1 X L H W Z U` (see the
+README); `Hi0` / `Hi1` (a net collapsed onto an initialised variable, an nvc
+`%v` quirk) count as `0` / `1` and are counted in the info key
+`<cfg>.hi_strength_tokens`.
+

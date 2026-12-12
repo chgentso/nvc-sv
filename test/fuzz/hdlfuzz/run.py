@@ -359,6 +359,10 @@ class Tools:
     cache_root: str = ""                  # worker-private scratch (JIT cache, tmp)
     timeout: int = TOOL_TIMEOUT
     nvc_run_args: tuple = ()              # extra args of every nvc -r (triage)
+    # --baseline: the same configurations also run with another build and
+    # every difference to it is reported ("<cfg>-vs-base.<cfg>")
+    baseline: Optional["Tools"] = None
+    baseline_configs: tuple = ()          # default: the reference config
 
 
 @dataclass
@@ -409,13 +413,30 @@ def _no_core():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
 
-def call(cmd, cwd, env, timeout):
+def parse_size(text):
+    """'4G', '512M', '1048576' -> bytes; '' or '0' -> None."""
+    text = (text or "").strip().upper()
+    if text in ("", "0"):
+        return None
+    mult = {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30}.get(text[-1], 1)
+    return int(float(text.rstrip("KMG")) * mult)
+
+
+def call(cmd, cwd, env, timeout, vmem=None):
     """Run cmd in its own process group; stderr merged into stdout.
-    Returns (rc, text, timed_out, wall).  A timeout kills only that group."""
+    Returns (rc, text, timed_out, wall).  A timeout kills only that group.
+    vmem (bytes) caps the address space of the stage, so a runaway build
+    fails that stage instead of taking the whole worker into the memory
+    limit of its slot."""
     t0 = time.monotonic()
+
+    def limits():
+        _no_core()
+        if vmem:
+            resource.setrlimit(resource.RLIMIT_AS, (vmem, vmem))
     p = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                         start_new_session=True, preexec_fn=_no_core)
+                         start_new_session=True, preexec_fn=limits)
     try:
         out, _ = p.communicate(timeout=timeout)
         timed_out = False
@@ -812,6 +833,39 @@ def run_case(tools: Tools, case, config_names=None, workdir=None,
             out[name] = run_verilator(tools, case, cfg, workdir)
         else:
             out[name] = run_nvc(tools, case, cfg, workdir, elab_done)
+    if tools.baseline is not None:
+        out.update(run_baseline(tools, case, config_names, workdir, configs))
+    return out
+
+
+def baseline_names(tools, config_names):
+    """Configurations that run on the baseline build: --baseline-configs,
+    else the reference configuration (HDLFUZZ_REF, default "ref")."""
+    want = tools.baseline_configs or \
+        (os.environ.get("HDLFUZZ_REF") or "ref",)
+    return [n for n in want if n in config_names]
+
+
+def run_baseline(tools: Tools, case, config_names, workdir, configs):
+    """Results "base.<cfg>" of the baseline build (nvc configurations)."""
+    out = {}
+    base = tools.baseline
+    elab_done: dict = {}
+    bdir = os.path.join(workdir, "base")
+    os.makedirs(bdir, exist_ok=True)
+    for name in baseline_names(tools, config_names):
+        cfg = configs[name]
+        if cfg.tool != "nvc":
+            continue
+        caps = probe_build(base.build, worker_env(base))
+        missing = [c for c in cfg.needs if not caps.get(c)]
+        if missing:
+            r = RunResult(name, outcome="unsupported", available=False,
+                          text="baseline build lacks " + ",".join(missing))
+        else:
+            r = run_nvc(base, case, cfg, bdir, elab_done)
+        r.config = "base." + name
+        out[r.config] = r
     return out
 
 

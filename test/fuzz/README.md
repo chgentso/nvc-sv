@@ -23,6 +23,8 @@ python3 -m hdlfuzz gen --tier S1R --cases 0..9 --out /tmp/svr      # SV, reduced
 python3 -m hdlfuzz gen --tier S1W --cases 0..9 --out /tmp/svw      # SV, whole-design optimisation targets
 python3 -m hdlfuzz gen --tier S1N --cases 0..9 --out /tmp/svn      # SV, netlists of small leaf cells
 python3 -m hdlfuzz gen --tier S1T --cases 0..9 --out /tmp/svt      # SV, clocks an always_comb drives at time zero
+python3 -m hdlfuzz gen --tier M1 --cases 0..9 --out /tmp/mx       # mixed VHDL + Verilog designs
+python3 -m hdlfuzz run --build <dir> --baseline <ref build> --work W CASEDIR...  # also compare with a reference build
 python3 -m hdlfuzz probe   CASE --build <dir> --work W --a ref --b icarus  # SV triage
 python3 -m hdlfuzz reduce  CASE --build <dir> --work W --a ref --b default --out DIR
 ```
@@ -361,6 +363,67 @@ island configurations (`default`, `nospec`, `nofast`, `spec`, `specA`) share one
 once and kept only if the difference reproduces; a bucket keeps its five
 smallest cases on disk. Results: `<out>/cases.jsonl`, `<out>/buckets.json`,
 `<out>/fail/<bucket>/<case>`.
+
+## Mixed-language tier M1
+
+`gen_mx.py` writes designs of two or three levels whose languages alternate
+(a VHDL top with Verilog children with VHDL grandchildren, or the reverse):
+`in`, `out` and `inout` ports of `std_logic` / `std_logic_vector` against
+`wire` / `logic`, scalars and vectors, whole and sliced actuals, buses with
+several tri-state drivers on both sides, continuous assigns of `z`, `pullup` /
+`pulldown`, `tri0` / `tri1` nets, `(pull1, pull0)` and `(weak1, weak0)`
+assigns, VHDL `'H'` / `'L'` drivers, `bufif0` / `bufif1`, drivers of mixed
+strength, VHDL resolved signals driven from processes, registers clocked on
+both edges across the boundary, and a short-circuit module
+(`module m(.a(w), .b(w))`).  Every module prints its probes every nanosecond
+(`FZS <ps> <module> <value>...`, `%v` in Verilog, `std_logic'image` in VHDL).
+
+The oracle does not ask the engines to agree with each other: the same IR is
+also printed as an all-SystemVerilog design (`or_m<k>.sv`), run by nvc with
+`--rtl-islands=off` (`or_ref`) and by Icarus (`or_icarus`).  `mx_ref`,
+`mx_default` and `mx_fast` run the mixed design and are compared with
+`or_ref` sample by sample after mapping both to one alphabet (St/Su 0/1/X ->
+`0 1 X`; Pu/La/We/Me/Sm 0/1/X -> `L H W`; HiZ -> `Z`).  A difference where
+Icarus shows the value of the mixed run is marked `disputed` (the oracle side
+is suspect).  The oracle prints vector ports as one scalar port per bit:
+nvc loses the weak strength of a net across vector ports.
+
+The generator only builds designs whose meaning is the same in both forms
+(`gen_mx.check()` recomputes the rules from the IR, `python3 -m hdlfuzz check`):
+
+- no `U`, `W` or `-` is driven; nets start at `Z`, registers at `0`;
+- all weak drivers of one net have one polarity (a pull and a weak driver of
+  opposite value resolve differently in VHDL and Verilog);
+- weak and mixed-strength drivers drive constants or clean (0/1) data;
+  enables, resets and clocks are clean; VHDL reads a net that may carry `Z`,
+  `X`, `H` or `L` through `to_x01z`, so a VHDL expression and its Verilog
+  print agree;
+- port modes: the mixed design passes an `in` port inward and an `out` port
+  outward only, the oracle has one net, so with that connection cut every
+  driver of the net is on the side the port reads from;
+- no zero-delay loop through the drivers;
+- a register clocked on one edge never reads, in another module, a register
+  clocked on the same edge (the order of two edge processes in different
+  modules is not defined); stimulus changes at 2, 3, 7, 8 ns of the 10 ns
+  period, edges at 0 and 5 ns, samples at +500 ps;
+- Verilog edge processes ignore time 0 (an edge from the initial `z` of a
+  net at time 0 is a race in Verilog).
+
+Known nvc bugs found by the tier are listed with their repros in
+`tools/fuzz-known-M1.txt` of the gate tools; cases where a Verilog module
+under a VHDL parent drives bits of an inout vector port from other bits of
+the same port carry the feature `vecfb`, and an outcome difference of theirs
+the hint `vecfb` (that construct hangs nvc 0.26.0).
+
+## Baseline mode (every tier)
+
+`--baseline <build>` (`run`, `campaign`, `worker`) also runs every case on a
+reference build, in the reference configuration of the tier (`ref`, or
+`mx_ref`, `mx_default`, `mx_fast` for M1; `--baseline-configs a,b` picks
+others).  Each result `base.<cfg>` is compared with the current build's
+`<cfg>` at the same levels as the engines (signature
+`.../<cfg>-vs-base.<cfg>/...`), so a behaviour change between two builds
+shows up even where all engines of the new build agree with each other.
 
 ## Campaigns and resources
 
