@@ -42744,6 +42744,9 @@ static bool vlog_lower_net_port_copy(vlog_gen_t *g, vlog_node_t v,
        || (!g->two_state && mir_get_class(g->mu, ti->type) != MIR_TYPE_VEC4))
       return false;
 
+   if (!is_input && vlog_subkind(v) == 0)
+      return false;
+
    if (vlog_kind(vlog_ref(vlog_ref(v))) != V_NET_DECL)
       return false;
 

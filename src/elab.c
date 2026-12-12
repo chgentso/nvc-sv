@@ -4331,7 +4331,9 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
       vlog_set_value(map, value);
       vlog_set_loc(map, where);
 
-      if (!nocase)
+      if (nocase)
+         vlog_set_subkind(map, 1);
+      else
          elab_port_paths(map, port, i, ei->body, sdf_inst, ctx);
 
       tree_t wrap = tree_new(T_VERILOG);
