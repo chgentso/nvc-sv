@@ -12231,13 +12231,23 @@ static void *resolve_excluding_proc(rt_model_t *m, rt_signal_t *s,
 
          res_memo_t *r = root->signal->resolution;
          if (vals.count == 0) {
-            const uint8_t *init = nexus_initial(root);
-            if (!(root->flags & NET_F_R_IDENT) && root->size == 1) {
-               for (size_t j = 0; j < valuesz; j++)
-                  p[j] = (init[j] == 0 /* 'U' */) ? 4 /* 'Z' */ : init[j];
+            if (root->flags & NET_F_HAS_INITIAL) {
+               const uint8_t *init = nexus_initial(root);
+               if (!(root->flags & NET_F_R_IDENT) && root->size == 1) {
+                  for (size_t j = 0; j < valuesz; j++)
+                     p[j] = (init[j] == 0 /* 'U' */) ? 4 /* 'Z' */ : init[j];
+               }
+               else
+                  memcpy(p, init, valuesz);
             }
+            else if (m->alias_hubs != NULL
+                     && hset_contains(m->alias_hubs, root->signal)) {
+               memset(p, 0x02 /* ST_Z */, valuesz);
+            }
+            else if (root->flags & NET_F_EFFECTIVE)
+               memcpy(p, nexus_driving(root), valuesz);
             else
-               memcpy(p, init, valuesz);
+               memcpy(p, nexus_effective(root), valuesz);
          }
          else if (vals.count == 1) {
             if ((root->flags & NET_F_R_IDENT) || r == NULL)
