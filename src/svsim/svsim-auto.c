@@ -171,6 +171,8 @@ typedef struct {
    double max_cut;      // Percent of the net bits that are root ports
    double min_wide;     // Bits in vectors of >= 256 bits for svsim
    double wide_per_proc;   // ... and per eligible process
+   double mid_wide;     // Bits in vectors of >= 256 bits with MID_WIDE_PROCS
+   double mid_wide_procs;  // Eligible processes with MID_WIDE
    double nl_cells;     // Leaf cell instances of a netlist for svsim
    double nl_pct;       // ... and percent of all instances
    double nl_proc_pct;  // ... and percent of the processes in the cells
@@ -189,11 +191,13 @@ static auto_limits_t auto_limits(void)
       .mid_procs  = auto_env_num("NVC_SV_AUTO_MID_PROCS", 5000),
       .many_ff    = auto_env_num("NVC_SV_AUTO_MANY_FF", 2000),
       .min_ff     = auto_env_num("NVC_SV_AUTO_MIN_FF", 1000),
-      .min_groups = auto_env_num("NVC_SV_AUTO_MIN_GROUPS", 0.1),
+      .min_groups = auto_env_num("NVC_SV_AUTO_MIN_GROUPS", 0.04),
       .max_kernel = auto_env_num("NVC_SV_AUTO_MAX_KERNEL", 2.5),
       .max_cut    = auto_env_num("NVC_SV_AUTO_MAX_CUT", 10.0),
       .min_wide   = auto_env_num("NVC_SV_AUTO_MIN_WIDE", 32768),
       .wide_per_proc = auto_env_num("NVC_SV_AUTO_WIDE_PER_PROC", 16),
+      .mid_wide   = auto_env_num("NVC_SV_AUTO_MID_WIDE", 16384),
+      .mid_wide_procs = auto_env_num("NVC_SV_AUTO_MID_WIDE_PROCS", 2000),
       .nl_cells   = auto_env_num("NVC_SV_AUTO_NL_CELLS", 200),
       .nl_pct     = auto_env_num("NVC_SV_AUTO_NL_PCT", 80),
       .nl_proc_pct = auto_env_num("NVC_SV_AUTO_NL_PROC_PCT", 50),
@@ -908,8 +912,12 @@ static bool decide_unit(level_list_t *stack, tree_t root, bool top_group,
    // process, such as the state of a hash function): svsim evaluates the
    // cones a change reaches rather than whole islands, which pays even
    // with fewer processes and more kernel processes
-   const bool wide = u.wide_bits >= lim.min_wide
-      && u.wide_bits >= lim.wide_per_proc * MAX(u.rtl_eligible, 1);
+   // ... or fewer wide bits in a larger design (a cipher core), where a
+   // change still reaches few cones
+   const bool wide = (u.wide_bits >= lim.min_wide
+                      && u.wide_bits >= lim.wide_per_proc
+                         * MAX(u.rtl_eligible, 1))
+      || (u.wide_bits >= lim.mid_wide && u.eligible >= lim.mid_wide_procs);
    const double max_kernel = wide ? 2 * lim.max_kernel : lim.max_kernel;
 
    // Many flip-flops: svsim skips the state that does not change

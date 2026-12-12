@@ -63,6 +63,10 @@ with a small example.
 - Assertions with more than one clock (`@(posedge c1) a |=> @(posedge c2) b`, IEEE 1800-2017 16.13) are a sorry
   error and the assertion is not checked.
 - Conditional compilation with an expression (`` `ifdef (A && B) ``, IEEE 1800-2023 22.6) is a sorry.
+- `--sv-engine=auto` keeps a design made of many small units (each below 500 statements, such as the SystemVerilog
+  cores under a VHDL top in the Mock Turtle bench) in the RTL islands although svsim would use 0.94 of the
+  instructions, and cv32e40p (1183 processes, 3 clock groups) stays in the islands because svsim needs 1.65x its
+  instructions there.
 - randsequence: a recursive production and `rand join` of more than three productions are a sorry.
 - VPI: an element of an array of interface ports with more than one unpacked dimension (`sv_if p[2][3]`)
   cannot be selected through the port (`vpi_handle_by_index`, `p[1][2]` in `vpi_handle_by_name`); the

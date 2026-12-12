@@ -12,6 +12,7 @@ unset NVC_SV_ENGINE NVC_ISLAND_FAST NVC_RTL_ISLANDS NVC_SVSIM_STATS
 unset NVC_SV_AUTO_MIN_PROCS NVC_SV_AUTO_MIN_FF NVC_SV_AUTO_MIN_GROUPS
 unset NVC_SV_AUTO_MAX_KERNEL NVC_SV_AUTO_MAX_CUT NVC_SV_AUTO_MIN_WIDE
 unset NVC_SV_AUTO_WIDE_PER_PROC NVC_SV_AUTO_MID_PROCS NVC_SV_AUTO_MANY_FF
+unset NVC_SV_AUTO_MID_WIDE NVC_SV_AUTO_MID_WIDE_PROCS
 
 # Debug builds report code sizes; delta numbers may differ between engines
 run() {
@@ -91,6 +92,19 @@ diff -u o.txt w.txt
 # --stats prints the choice too
 run t nvc --work=wa -r --stats svsim_auto1
 grep -q '^SVSIM-AUTO: 6 module bodies run in svsim' t.raw
+
+# Fewer wide bits in a larger design: MIN_WIDE keeps its default, the
+# lower MID_WIDE with MID_WIDE_PROCS selects u_big
+run me NVC_SVSIM_STATS=1 NVC_SV_AUTO_MIN_PROCS=60 NVC_SV_AUTO_MIN_FF=1e6 \
+    NVC_SV_AUTO_MID_WIDE=200 NVC_SV_AUTO_MID_WIDE_PROCS=20 \
+    nvc --work=wa -e --sv-engine=auto svsim_auto1
+grep -q '^SVSIM-AUTO: WA.svsim_auto1.u_big (WA.AUTO1_BIG#0) -> svsim: wide datapath;' me.raw
+run m nvc --work=wa -r svsim_auto1
+diff -u o.txt m.txt
+run me2 NVC_SVSIM_STATS=1 NVC_SV_AUTO_MIN_PROCS=60 NVC_SV_AUTO_MIN_FF=1e6 \
+    NVC_SV_AUTO_MID_WIDE=200 NVC_SV_AUTO_MID_WIDE_PROCS=1e6 \
+    nvc --work=wa -e --sv-engine=auto svsim_auto1
+! grep -q ' -> svsim' me2.raw
 
 # Elaboration and run in one command: the elaboration chooses the engines
 # first and lowers the design once after the choice
