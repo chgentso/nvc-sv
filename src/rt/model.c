@@ -7416,9 +7416,10 @@ static uint8_t vhdl_to_sv_byte(uint8_t b, bool sv_is_net, bool vhdl_is_bit)
       case 2: lv = 0; break;            // '0'
       case 3: lv = 1; break;            // '1'
       case 4: lv = 2; st = 0; break;    // 'Z'
+      case 5: lv = 3; st = 3; break;    // 'W' (We)
       case 6: lv = 0; st = 3; break;    // 'L' (We)
       case 7: lv = 1; st = 3; break;    // 'H' (We)
-      default: lv = 3; break;           // 'U','X','W','-'
+      default: lv = 3; break;           // 'U','X','-'
       }
    }
 

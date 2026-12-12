@@ -42713,11 +42713,11 @@ static void vlog_lower_real_array_port_map(vlog_gen_t *g, vlog_node_t v,
    mir_build_wait(g->mu, start_bb);
 }
 
-static bool vlog_lower_net_port_input(vlog_gen_t *g, vlog_node_t v,
-                                      mir_value_t signal,
-                                      const type_info_t *ti)
+static bool vlog_lower_net_port_copy(vlog_gen_t *g, vlog_node_t v,
+                                     mir_value_t signal,
+                                     const type_info_t *ti, bool is_input)
 {
-   // A net connected to an input port passes on its drive strength
+   // A net connected to an input or output net port passes on its drive strength
 
    vlog_node_t actual = vlog_value(v);
    switch (vlog_kind(actual)) {
@@ -42733,32 +42733,46 @@ static bool vlog_lower_net_port_input(vlog_gen_t *g, vlog_node_t v,
    while (vlog_kind(root) == V_BIT_SELECT || vlog_kind(root) == V_PART_SELECT)
       root = vlog_value(root);
 
-   if (vlog_kind(root) != V_REF || !vlog_has_ref(root)
-       || vlog_kind(vlog_ref(root)) != V_NET_DECL
+   if (vlog_kind(root) != V_REF || !vlog_has_ref(root))
+      return false;
+
+   vlog_node_t rdecl = vlog_ref(root);
+   if (vlog_kind(rdecl) == V_PORT_DECL && vlog_has_ref(rdecl))
+      rdecl = vlog_ref(rdecl);
+
+   if (vlog_kind(rdecl) != V_NET_DECL
        || (!g->two_state && mir_get_class(g->mu, ti->type) != MIR_TYPE_VEC4))
       return false;
 
-   mir_type_t t_offset = mir_offset_type(g->mu);
-
-   vlog_select_t src = vlog_lower_select(g, actual);
-   if (!mir_is_signal(g->mu, src.obj) || src.size != ti->size)
+   if (vlog_kind(vlog_ref(vlog_ref(v))) != V_NET_DECL)
       return false;
 
    mir_type_t t_net_value = mir_int_type(g->mu, 0, 255);
-   if (!mir_equals(mir_get_base(g->mu, mir_get_type(g->mu, src.obj)),
+   mir_type_t t_offset = mir_offset_type(g->mu);
+
+   vlog_select_t sel = vlog_lower_select(g, actual);
+   if (!mir_is_signal(g->mu, sel.obj) || sel.size != ti->size)
+      return false;
+
+   if (!mir_equals(mir_get_base(g->mu, mir_get_type(g->mu, sel.obj)),
                    t_net_value))
       return false;
 
    int64_t count_const;
-   if (!mir_get_const(g->mu, src.count, &count_const)
-       || count_const != src.size)
+   if (!mir_get_const(g->mu, sel.count, &count_const)
+       || count_const != sel.size)
       return false;
 
-   mir_value_t nets = mir_build_array_ref(g->mu, src.obj, src.dst_offset);
-   mir_value_t resolved = mir_build_resolved(g->mu, nets);
-
+   mir_value_t nets = mir_build_array_ref(g->mu, sel.obj, sel.dst_offset);
    mir_value_t count = mir_const(g->mu, t_offset, ti->size);
-   mir_build_put_driver(g->mu, signal, count, resolved);
+   if (is_input) {
+      mir_value_t resolved = mir_build_resolved(g->mu, nets);
+      mir_build_put_driver(g->mu, signal, count, resolved);
+   }
+   else {
+      mir_value_t resolved = mir_build_resolved(g->mu, signal);
+      mir_build_put_driver(g->mu, nets, count, resolved);
+   }
    return true;
 }
 
@@ -42982,6 +42996,11 @@ static void vlog_lower_port_map(vlog_gen_t *g, vlog_node_t v)
             return;
          }
 
+         if (vlog_lower_net_port_copy(g, v, signal, ti, false)) {
+            mir_build_wait(g->mu, start_bb);
+            return;
+         }
+
          if (vlog_kind(target) == V_CONCAT) {
             nlvalues = vlog_count_lvalues(target);
             lvalues = xmalloc_array(nlvalues, sizeof(vlog_select_t));
@@ -43029,7 +43048,7 @@ static void vlog_lower_port_map(vlog_gen_t *g, vlog_node_t v)
 
    case V_PORT_INPUT:
       {
-         if (!in_memory && vlog_lower_net_port_input(g, v, signal, ti)) {
+         if (!in_memory && vlog_lower_net_port_copy(g, v, signal, ti, true)) {
             mir_build_wait(g->mu, start_bb);
             return;
          }

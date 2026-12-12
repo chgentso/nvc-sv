@@ -345,6 +345,10 @@ package body verilog is
                 data := 'Z';
                 strength0 := HiZ;
                 strength1 := HiZ;
+            when 'W' =>
+                data := 'X';
+                strength0 := We;
+                strength1 := We;
             when others =>
                 data := 'X';
         end case;

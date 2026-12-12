@@ -72,6 +72,13 @@ details of each option.  Known limits are in [TODO.md](TODO.md).
 - Hierarchical names at the boundary have one level per instance:
   `'path_name`, `%m`, waveform scopes, coverage scopes and `--netlist`
   modules agree.
+- `std_ulogic` / `std_logic` ports connected to Verilog nets preserve
+  strength in both directions across `in`, `out`, and `inout` ports:
+  VHDL `'0'`, `'1'`, `'Z'` map to strong `0`, strong `1`, and `z`;
+  VHDL `'L'`, `'H'`, `'W'` map to weak `0`, weak `1`, and weak `x`;
+  VHDL `'U'`, `'X'`, `'-'` map to strong `x`; and Verilog net values
+  with strength below strong (`pull`, `weak`, etc.) map back to `'L'`,
+  `'H'`, `'W'` while strong and supply values map to `'0'`, `'1'`, `'X'`.
 
 ## Constrained random
 
