@@ -1393,6 +1393,12 @@ void model_free(rt_model_t *m)
    if (m->root != NULL)
       cleanup_scope(m, m->root);
 
+   if (m->alias_hubs != NULL) {
+      const void *key;
+      for (hash_iter_t it = HASH_BEGIN; hset_iter(m->alias_hubs, &it, &key); )
+         cleanup_signal(m, (rt_signal_t *)key);
+   }
+
    for (int i = 0; i < MAX_THREADS; i++) {
       model_thread_t *thread = m->threads[i];
       if (thread != NULL)
