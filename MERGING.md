@@ -33,3 +33,12 @@ expect conflicts only in these places.
 
 After a merge build in a fresh directory, run `make check`, and check that
 `make install DESTDIR=...` installs nothing outside `nvc-sv` names.
+
+Expected conflicts in test expectations:
+
+- `test/regress/issue1294` and `test/regress/svgenref1` (88b60f07), and
+  `mixed1`, `mixed2`, `mixed47` and `mixed49` (8a2cb5a7): the expected
+  values map Verilog `x` to VHDL `'X'` (weak `x` to `'W'`) instead of `'U'`
+  in `NVC.VERILOG.to_vhdl` (`lib/nvc/verilog-body.vhd`).  Keep ours when
+  upstream changes these files, and give any new upstream expectation that
+  prints a value converted from a Verilog net the same mapping.
