@@ -14,12 +14,34 @@ static void check_all(const char *expect)
 
 static PLI_INT32 check_cb(p_cb_data cb)
 {
+   s_vpi_value v = { .format = vpiIntVal };
    switch ((intptr_t)cb->user_data) {
    case 1: check_all("1010"); break;
    case 2: check_all("0101"); break;
    case 3: check_all("1111"); break;
    case 4: check_all("0101"); break;
    case 5: check_all("zzzz"); break;
+   case 6:
+      v.value.integer = 0xC;
+      vpi_put_value(h_b, &v, NULL, vpiNoDelay);
+      check_all("1100");
+      break;
+   case 7:
+      check_all("1100");
+      v.value.integer = 0x3;
+      vpi_put_value(h_a, &v, NULL, vpiForceFlag);
+      check_all("0011");
+      break;
+   case 8:
+      v.value.integer = 0xA;
+      vpi_put_value(h_c, &v, NULL, vpiNoDelay);
+      check_all("0011");
+      break;
+   case 9:
+      check_all("0011");
+      vpi_put_value(h_b, &v, NULL, vpiReleaseFlag);
+      check_all("zzzz");
+      break;
    }
    return 0;
 }
@@ -43,6 +65,10 @@ static PLI_INT32 start_of_sim(p_cb_data cb)
    vpi_test_cb(cbAfterDelay, check_cb, 6, (void *)3);
    vpi_test_cb(cbAfterDelay, check_cb, 8, (void *)4);
    vpi_test_cb(cbAfterDelay, check_cb, 10, (void *)5);
+   vpi_test_cb(cbAfterDelay, check_cb, 11, (void *)6);
+   vpi_test_cb(cbAfterDelay, check_cb, 12, (void *)7);
+   vpi_test_cb(cbAfterDelay, check_cb, 13, (void *)8);
+   vpi_test_cb(cbAfterDelay, check_cb, 14, (void *)9);
    return 0;
 }
 

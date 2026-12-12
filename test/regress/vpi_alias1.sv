@@ -25,7 +25,7 @@ module vpi_alias1;
     release c;
     #2;
     en_b = 0;
-    #2;
+    #8;
     $finish;
   end
 endmodule

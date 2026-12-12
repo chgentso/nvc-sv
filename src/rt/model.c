@@ -8384,10 +8384,20 @@ static rt_nexus_t *alias_hub_for_nexus(rt_model_t *m, rt_nexus_t *n)
    if (likely(m->alias_hubs == NULL) || !(n->flags & NET_F_INOUT))
       return NULL;
 
-   for (rt_source_t *o = n->outputs; o; o = o->chain_output) {
-      if (o->tag == SOURCE_PORT
-          && hset_contains(m->alias_hubs, o->u.port.output->signal))
-         return o->u.port.output;
+   rt_nexus_t *cur = n;
+   while (cur->flags & NET_F_INOUT) {
+      rt_nexus_t *up = NULL;
+      for (rt_source_t *o = cur->outputs; o; o = o->chain_output) {
+         if (o->tag == SOURCE_PORT) {
+            up = o->u.port.output;
+            if (hset_contains(m->alias_hubs, up->signal))
+               return up;
+            break;
+         }
+      }
+      if (up == NULL)
+         break;
+      cur = up;
    }
 
    return NULL;
@@ -8740,36 +8750,42 @@ void deposit_signal(rt_model_t *m, rt_signal_t *s, const void *values,
       count -= n->width;
       assert(count >= 0);
 
-      unsigned char *eff = nexus_effective(n);
-      unsigned char *last = nexus_last_value(n);
+      rt_nexus_t *hub = alias_hub_for_nexus(m, n);
+      rt_nexus_t *target = hub ?: n;
 
-      const size_t valuesz = n->size * n->width;
+      unsigned char *eff = nexus_effective(target);
+      unsigned char *last = nexus_last_value(target);
 
-      if (n->flags & NET_F_FORCED) {
-         // A procedural assignment does not change a forced variable
+      const size_t valuesz = target->size * target->width;
+
+      if (target->flags & NET_F_FORCED) {
+         // A procedural assignment does not change a forced variable or net
          vptr += valuesz;
          continue;
       }
 
       if (!cmp_bytes(eff, vptr, valuesz)) {
-         const bool defer = save_deferred(m, n, valuesz, eff);
+         const bool defer = save_deferred(m, target, valuesz, eff);
 
-         if ((n->flags & NET_F_EFFECTIVE)
-             && unlikely(n->signal->shared.flags & SIG_F_ISLAND)
-             && n->n_sources == 0)
-            memcpy(nexus_driving(n), vptr, valuesz);
+         if ((target->flags & NET_F_EFFECTIVE)
+             && unlikely(target->signal->shared.flags & SIG_F_ISLAND)
+             && target->n_sources == 0)
+            memcpy(nexus_driving(target), vptr, valuesz);
 
          copy2(last, eff, vptr, valuesz);
          m->trigger_epoch++;
 
          if (!defer)
-            deposit_notify(m, n);
+            deposit_notify(m, target);
+
+         if (hub != NULL)
+            propagate_inout_effective_now(m, hub);
       }
 
-      if (n->flags & NET_F_PENDING) {
+      if (target->flags & NET_F_PENDING) {
          // Cancel any deferred effective value update
-         heap_delete(m->effective_heap, heap_delete_ptr_cb, n);
-         n->flags &= ~NET_F_PENDING;
+         heap_delete(m->effective_heap, heap_delete_ptr_cb, target);
+         target->flags &= ~NET_F_PENDING;
       }
 
       vptr += valuesz;
@@ -8844,14 +8860,16 @@ void sched_deposit(rt_model_t *m, rt_signal_t *s, const void *values,
          continue;
       }
 
-      rt_source_t *src = get_pseudo_source(m, n, SOURCE_DEPOSIT);
+      rt_nexus_t *target = alias_hub_for_nexus(m, n) ?: n;
+
+      rt_source_t *src = get_pseudo_source(m, target, SOURCE_DEPOSIT);
 
       waveform_t *w = alloc_waveform(m);
       w->when  = m->now + after;
       w->next  = NULL;
-      w->value = alloc_value(m, n);
+      w->value = alloc_value(m, target);
 
-      copy_value_ptr(n, &w->value, vptr);
+      copy_value_ptr(target, &w->value, vptr);
 
       queue_waveform(m, &src->u.pseudo.waveforms, w);
 
