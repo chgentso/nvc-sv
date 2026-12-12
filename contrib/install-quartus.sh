@@ -120,19 +120,18 @@ $src/cycloneive_components.vhd
 EOF
     fi
 
-    # produces compilation error
-    #  analyse_list cycloneiv_pcie_hip$(std_suffix $STD) <<EOF
-    #$src/cycloneiv_pcie_hip_components.vhd
-    #$src/cycloneiv_pcie_hip_atoms.vhd
-    #EOF
-
     if [ -f "$src/cyclonev_atoms.vhd" ]; then
       analyse_list cyclonev$(std_suffix $STD) <<EOF
 $src/cyclonev_atoms.vhd
 $src/cyclonev_components.vhd
+EOF
+      # Older releases have no VHDL model of the transceivers
+      if [ -f "$src/cyclonev_hssi_components.vhd" ]; then
+        analyse_list cyclonev$(std_suffix $STD) <<EOF
 $src/cyclonev_hssi_components.vhd
 $src/cyclonev_hssi_atoms.vhd
 EOF
+      fi
     fi
 
     if [ -f "$src/cyclone10lp_atoms.vhd" ]; then
@@ -151,11 +150,35 @@ $src/arriaii_hssi_atoms.vhd
 EOF
     fi
 
-    # produces compilation error
-    #  analyse_list arriaii_pcie_hip$(std_suffix $STD) <<EOF
-    #$src/arriaii_pcie_hip_components.vhd
-    #$src/arriaii_pcie_hip_atoms.vhd
-    #EOF
+    if [ -f "$src/stratixgx_atoms.vhd" ]; then
+      analyse_list stratixgx$(std_suffix $STD) <<EOF
+$src/stratixgx_atoms.vhd
+$src/stratixgx_components.vhd
+EOF
+    fi
+
+    # The HSSI package and entities belong to their own library
+    if [ -f "$src/stratixgx_hssi_atoms.vhd" ]; then
+      analyse_list stratixgx_gxb$(std_suffix $STD) <<EOF
+$src/stratixgx_hssi_atoms.vhd
+$src/stratixgx_hssi_components.vhd
+EOF
+    fi
+
+    # The PCIe hard IP libraries use a string literal as the operand of
+    # "sll" passed to the overloaded To_StdLogicVector which is ambiguous
+    # in VHDL-2008 (BIT_VECTOR or STD_ULOGIC_VECTOR) so are VHDL-93 only
+    if [ "$STD" = 1993 ]; then
+      for fam in cycloneiv arriaii arriaiigz hardcopyiv stratixiv stratixv \
+                 arriavgz; do
+        if [ -f "$src/${fam}_pcie_hip_atoms.vhd" ]; then
+          analyse_list ${fam}_pcie_hip$(std_suffix $STD) <<EOF
+$src/${fam}_pcie_hip_components.vhd
+$src/${fam}_pcie_hip_atoms.vhd
+EOF
+        fi
+      done
+    fi
   done
 
 elif [ -d "$QUARTUS_ROOTDIR/questa_fse/intel/vhdl/src/altera" ]; then
@@ -238,12 +261,6 @@ $src/cycloneive/cycloneive_components.vhd
 EOF
     fi
 
-    # produces compilation error
-#    analyse_list cycloneiv_pcie_hip$(std_suffix $STD) <<EOF
-#$src/cycloneiv_pcie_hip/cycloneiv_pcie_hip_components.vhd
-#$src/cycloneiv_pcie_hip/cycloneiv_pcie_hip_atoms.vhd
-#EOF
-
     if [ -d "$src/cyclonev" ]; then
       analyse_list cyclonev$(std_suffix $STD) <<EOF
 $src/cyclonev/cyclonev_atoms.vhd
@@ -279,11 +296,17 @@ $src/arriaii_hssi/arriaii_hssi_atoms.vhd
 EOF
     fi
 
-    # produces compilation error
-#    analyse_list arriaii_pcie_hip$(std_suffix $STD) <<EOF
-#$src/arriaii_pcie_hip/arriaii_pcie_hip_components.vhd
-#$src/arriaii_pcie_hip/arriaii_pcie_hip_atoms.vhd
-#EOF
+    # The PCIe hard IP libraries are ambiguous in VHDL-2008 (see above)
+    if [ "$STD" = 1993 ]; then
+      for fam in cycloneiv arriaii; do
+        if [ -d "$src/${fam}_pcie_hip" ]; then
+          analyse_list ${fam}_pcie_hip$(std_suffix $STD) <<EOF
+$src/${fam}_pcie_hip/${fam}_pcie_hip_components.vhd
+$src/${fam}_pcie_hip/${fam}_pcie_hip_atoms.vhd
+EOF
+        fi
+      done
+    fi
 
   done
 
