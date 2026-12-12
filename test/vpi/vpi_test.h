@@ -169,6 +169,7 @@ void vpi_ifarr1_startup(void);
 void vpi_handle_reuse1_startup(void);
 void vpi_access2_startup(void);
 void vpi_alias1_startup(void);
+void vpi_alias2_startup(void);
 // The late-observer probe, for every test named vpi_probe*
 void vpi_probe_startup(void);
 

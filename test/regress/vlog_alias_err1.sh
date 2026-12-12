@@ -86,3 +86,73 @@ EOF
 nvc --work=w7 -a err_self3.sv
 if nvc --work=w7 -e err_self3 -r 2> err7.txt; then exit 1; fi
 grep -q "aliased to itself" err7.txt
+
+# 8. Partial width mismatch
+cat > err_pwidth.sv << 'EOF'
+module err_pwidth;
+  wire [7:0] a, b;
+  alias a[3:0] = b[2:0];
+endmodule
+EOF
+nvc --work=w8 -a err_pwidth.sv
+if nvc --work=w8 -e err_pwidth 2> err8.txt; then exit 1; fi
+grep -q "different widths" err8.txt
+
+# 9. Concat width mismatch
+cat > err_cwidth.sv << 'EOF'
+module err_cwidth;
+  wire [3:0] a, b;
+  wire [5:0] c;
+  alias {a, b} = c;
+endmodule
+EOF
+nvc --work=w9 -a err_cwidth.sv
+if nvc --work=w9 -e err_cwidth 2> err9.txt; then exit 1; fi
+grep -q "different widths" err9.txt
+
+# 10. Variable inside concat
+cat > err_cvar.sv << 'EOF'
+module err_cvar;
+  reg a;
+  wire b;
+  wire [1:0] c;
+  alias {a, b} = c;
+endmodule
+EOF
+if nvc --work=w10 -a err_cvar.sv 2> err10.txt; then exit 1; fi
+grep -q "must be a net" err10.txt
+
+# 11. Partial net type mismatch
+cat > err_ptype.sv << 'EOF'
+module err_ptype;
+  wire [3:0] a;
+  wand [3:0] b;
+  alias a[1:0] = b[1:0];
+endmodule
+EOF
+nvc --work=w11 -a err_ptype.sv
+if nvc --work=w11 -e err_ptype 2> err11.txt; then exit 1; fi
+grep -q "same net type" err11.txt
+
+# 12. Partial self-alias
+cat > err_pself1.sv << 'EOF'
+module err_pself1;
+  wire [3:0] a;
+  alias a[2:0] = a[2:0];
+endmodule
+EOF
+nvc --work=w12 -a err_pself1.sv
+if nvc --work=w12 -e err_pself1 -r 2> err12.txt; then exit 1; fi
+grep -q "aliased to itself" err12.txt
+
+# 13. Transitive partial self-alias
+cat > err_pself2.sv << 'EOF'
+module err_pself2;
+  wire [3:0] a, b;
+  alias a[3:0] = b[3:0];
+  alias b[2] = a[2];
+endmodule
+EOF
+nvc --work=w13 -a err_pself2.sv
+if nvc --work=w13 -e err_pself2 -r 2> err13.txt; then exit 1; fi
+grep -q "aliased to itself" err13.txt

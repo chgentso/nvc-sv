@@ -4035,3 +4035,5 @@ vlog_portexpr3  shell
 vlog_prop1      verilog,gold
 vlog_alias_err1 shell
 vpi_alias1      verilog,vpi
+vlog_alias2     shell
+vpi_alias2      verilog,vpi

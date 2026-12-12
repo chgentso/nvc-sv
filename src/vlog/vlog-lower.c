@@ -49120,6 +49120,105 @@ static bool alias_is_port_expr(vlog_node_t s)
       && strncmp(istr(vlog_ident(s)), "port_alias", 10) == 0;
 }
 
+static void alias_collect_net_decls(vlog_node_t expr, hset_t *nets)
+{
+   if (expr == NULL)
+      return;
+
+   switch (vlog_kind(expr)) {
+   case V_CONCAT:
+      {
+         const int nparams = vlog_params(expr);
+         for (int i = 0; i < nparams; i++)
+            alias_collect_net_decls(vlog_param(expr, i), nets);
+      }
+      break;
+   case V_BIT_SELECT:
+   case V_PART_SELECT:
+      alias_collect_net_decls(vlog_value(expr), nets);
+      break;
+   case V_REF:
+      if (vlog_has_ref(expr)) {
+         vlog_node_t d = vlog_ref(expr);
+         if (vlog_kind(d) == V_PORT_DECL && vlog_has_ref(d))
+            d = vlog_ref(d);
+         if (vlog_kind(d) == V_NET_DECL)
+            hset_insert(nets, d);
+      }
+      break;
+   default:
+      break;
+   }
+}
+
+static int vlog_canonical_net_kind(vlog_node_t d);
+
+static void alias_check_const_index_cb(vlog_node_t v, void *ctx)
+{
+   const loc_t *loc = ctx;
+   if (vlog_kind(v) == V_REF && vlog_has_ref(v)) {
+      vlog_node_t d = vlog_ref(v);
+      if (vlog_kind(d) == V_PORT_DECL && vlog_has_ref(d))
+         d = vlog_ref(d);
+      const vlog_kind_t dk = vlog_kind(d);
+      if (dk == V_NET_DECL || dk == V_VAR_DECL)
+         fatal_at(loc, "net alias select index must be a constant expression");
+   }
+}
+
+static void alias_check_operand_nets(vlog_node_t expr, const loc_t *loc,
+                                     bool check_kind, int *expected_kind)
+{
+   switch (vlog_kind(expr)) {
+   case V_CONCAT:
+      {
+         const int nparams = vlog_params(expr);
+         for (int i = 0; i < nparams; i++)
+            alias_check_operand_nets(vlog_param(expr, i), loc,
+                                     check_kind, expected_kind);
+      }
+      return;
+   case V_BIT_SELECT:
+      {
+         const int nparams = vlog_params(expr);
+         for (int i = 0; i < nparams; i++)
+            vlog_visit(vlog_param(expr, i), alias_check_const_index_cb,
+                       (void *)loc);
+         alias_check_operand_nets(vlog_value(expr), loc,
+                                  check_kind, expected_kind);
+      }
+      return;
+   case V_PART_SELECT:
+      vlog_visit(vlog_left(expr), alias_check_const_index_cb, (void *)loc);
+      vlog_visit(vlog_right(expr), alias_check_const_index_cb, (void *)loc);
+      alias_check_operand_nets(vlog_value(expr), loc,
+                               check_kind, expected_kind);
+      return;
+   case V_REF:
+      if (vlog_has_ref(expr)) {
+         vlog_node_t d = vlog_ref(expr);
+         if (vlog_kind(d) == V_PORT_DECL && vlog_has_ref(d))
+            d = vlog_ref(d);
+         if (vlog_kind(d) == V_NET_DECL && vlog_nettype_of(d) == NULL) {
+            if (check_kind) {
+               const int k = vlog_canonical_net_kind(d);
+               if (*expected_kind < 0)
+                  *expected_kind = k;
+               else if (*expected_kind != k)
+                  fatal_at(loc, "net alias operands must have the same net "
+                           "type");
+            }
+            return;
+         }
+      }
+      break;
+   default:
+      break;
+   }
+
+   fatal_at(loc, "net alias operand must be a net");
+}
+
 static int vlog_canonical_net_kind(vlog_node_t d)
 {
    if (d == NULL || vlog_kind(d) != V_NET_DECL)
@@ -49830,6 +49929,7 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
    hash_t *alias_rep = NULL;
    hset_t *alias_nets = NULL;
    A(rt_alias_pair_t) rt_aliases = AINIT;
+   A(tree_t) complex_aliases = AINIT;
    const int nstmts_init = tree_stmts(trans);
    for (int i = 0; i < nstmts_init; i++) {
       tree_t wrap = tree_stmt(trans, i);
@@ -49844,9 +49944,21 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
 
       vlog_node_t da = alias_net_decl(vlog_target(s));
       vlog_node_t db = alias_net_decl(vlog_param(s, 0));
-      if (da == NULL || db == NULL)
-         fatal_at(vlog_loc(s), "sorry, partial or complex net alias is not "
-                  "supported");
+      if (da == NULL || db == NULL) {
+         int expected_kind = -1;
+         alias_check_operand_nets(vlog_target(s), vlog_loc(s),
+                                  !is_port, &expected_kind);
+         alias_check_operand_nets(vlog_param(s, 0), vlog_loc(s),
+                                  !is_port, &expected_kind);
+
+         if (alias_nets == NULL)
+            alias_nets = hset_new(16);
+         alias_collect_net_decls(vlog_target(s), alias_nets);
+         alias_collect_net_decls(vlog_param(s, 0), alias_nets);
+
+         APUSH(complex_aliases, wrap);
+         continue;
+      }
 
       const int wa = vlog_type_info(&st->g, vlog_type(da))->size * vlog_size(da);
       const int wb = vlog_type_info(&st->g, vlog_type(db))->size * vlog_size(db);
@@ -49859,10 +49971,10 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
          fatal_at(vlog_loc(s), "net alias operands must have the same net "
                   "type");
 
-      if (alias_rep == NULL) {
+      if (alias_rep == NULL)
          alias_rep = hash_new(16);
+      if (alias_nets == NULL)
          alias_nets = hset_new(16);
-      }
 
       hset_insert(alias_nets, da);
       hset_insert(alias_nets, db);
@@ -50043,6 +50155,91 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
       }
    }
    ACLEAR(rt_aliases);
+
+   for (unsigned i = 0; i < complex_aliases.count; i++) {
+      tree_t wrap = complex_aliases.items[i];
+      vlog_node_t s = tree_vlog(wrap);
+      vlog_node_t lhs = vlog_target(s);
+      vlog_node_t rhs = vlog_param(s, 0);
+      const bool is_port = alias_is_port_expr(s);
+
+      const unsigned na = vlog_count_lvalues(lhs);
+      const unsigned nb = vlog_count_lvalues(rhs);
+      vlog_select_t *lvals_a = xmalloc_array(na, sizeof(vlog_select_t));
+      vlog_select_t *lvals_b = xmalloc_array(nb, sizeof(vlog_select_t));
+
+      unsigned ia = 0, ib = 0;
+      vlog_lower_lvalues(&st->g, lhs, lvals_a, NULL, &ia);
+      vlog_lower_lvalues(&st->g, rhs, lvals_b, NULL, &ib);
+      assert(ia == na && ib == nb);
+
+      int total_a = 0, total_b = 0;
+      for (unsigned j = 0; j < na; j++) {
+         int64_t cnt;
+         const bool ok = mir_is_signal(mu, lvals_a[j].obj)
+            && (!mir_get_const(mu, lvals_a[j].count, &cnt)
+                || cnt == lvals_a[j].size);
+         if (!ok) {
+            free(lvals_a);
+            free(lvals_b);
+            fatal_at(vlog_loc(s), "net alias operand must be a constant net "
+                     "select");
+         }
+         total_a += lvals_a[j].size;
+      }
+      for (unsigned j = 0; j < nb; j++) {
+         int64_t cnt;
+         const bool ok = mir_is_signal(mu, lvals_b[j].obj)
+            && (!mir_get_const(mu, lvals_b[j].count, &cnt)
+                || cnt == lvals_b[j].size);
+         if (!ok) {
+            free(lvals_a);
+            free(lvals_b);
+            fatal_at(vlog_loc(s), "net alias operand must be a constant net "
+                     "select");
+         }
+         total_b += lvals_b[j].size;
+      }
+
+      if (total_a != total_b) {
+         free(lvals_a);
+         free(lvals_b);
+         fatal_at(vlog_loc(s), "net alias operands have different widths "
+                  "(%d and %d)", total_a, total_b);
+      }
+
+      if (!sv_elab_only) {
+         mir_type_t t_offset = mir_offset_type(mu);
+         const unsigned flags = is_port ? NET_ALIAS_F_PORT_EXPR : 0;
+         unsigned pa = 0, pb = 0;
+         int ca = 0, cb = 0;
+         while (pa < na && pb < nb) {
+            const int rem_a = lvals_a[pa].size - ca;
+            const int rem_b = lvals_b[pb].size - cb;
+            const int chunk = MIN(rem_a, rem_b);
+
+            mir_value_t off_a = mir_build_add(
+               mu, t_offset, lvals_a[pa].dst_offset,
+               mir_const(mu, t_offset, ca));
+            mir_value_t off_b = mir_build_add(
+               mu, t_offset, lvals_b[pb].dst_offset,
+               mir_const(mu, t_offset, cb));
+            mir_value_t ref_a = mir_build_array_ref(mu, lvals_a[pa].obj, off_a);
+            mir_value_t ref_b = mir_build_array_ref(mu, lvals_b[pb].obj, off_b);
+
+            vlog_emit_alias_net(&st->g, ref_a, ref_b, chunk, flags, wrap);
+
+            ca += chunk;
+            cb += chunk;
+            if (ca == lvals_a[pa].size) { pa++; ca = 0; }
+            if (cb == lvals_b[pb].size) { pb++; cb = 0; }
+         }
+      }
+
+      free(lvals_a);
+      free(lvals_b);
+   }
+   ACLEAR(complex_aliases);
 
    st->self = mir_build_context_upref(mu, 0);
 
