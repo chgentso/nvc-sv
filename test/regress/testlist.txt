@@ -4049,3 +4049,4 @@ vlog_fmt_v_varport verilog
 vlog_vec_port_strength verilog
 mixed_vec_port_strength shell
 mixed_weak_strength shell
+mixed_inout_vecfb shell

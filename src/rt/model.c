@@ -12691,19 +12691,43 @@ static void put_driver_proc(rt_model_t *m, rt_proc_t *proc, rt_signal_t *s,
 
    rt_nexus_t *n = split_nexus(m, s, offset, count);
    const char *vptr = values;
-   for (; count > 0; n = n->chain) {
-      count -= n->width;
-      assert(count >= 0);
-
+   uint32_t cur_off = offset;
+   for (; count > 0; ) {
       rt_source_t *d = find_driver(n, proc);
       assert(d != NULL);
 
-      if (is_paired_conv && d->u.driver.waveforms.next == NULL
-          && cmp_bytes(value_ptr(n, &d->u.driver.waveforms.value),
-                       vptr, n->size * n->width)) {
-         vptr += n->size * n->width;
-         continue;
+      const uint32_t elemsz = n->size;
+      if ((is_paired_conv || (n->flags & NET_F_EFFECTIVE))
+          && !d->disconnected && d->u.driver.waveforms.next == NULL) {
+         const uint8_t *old = value_ptr(n, &d->u.driver.waveforms.value);
+         const bool eq0 = cmp_bytes(old, vptr, elemsz);
+         uint32_t run = 1;
+         while (run < n->width
+                && cmp_bytes(old + run * elemsz, vptr + run * elemsz,
+                             elemsz) == eq0)
+            run++;
+
+         if (run < n->width) {
+            n = split_nexus(m, s, cur_off, run);
+            d = find_driver(n, proc);
+            assert(d != NULL);
+         }
+
+         if (eq0) {
+            const uint32_t w = n->width;
+            count -= w;
+            assert(count >= 0);
+            cur_off += w;
+            vptr += elemsz * w;
+            n = n->chain;
+            continue;
+         }
       }
+
+      const uint32_t w = n->width;
+      count -= w;
+      assert(count >= 0);
+      cur_off += w;
 
       // Delete any pending transactions
       for (waveform_t *it = d->u.driver.waveforms.next, *tmp = it;
@@ -12739,7 +12763,8 @@ static void put_driver_proc(rt_model_t *m, rt_proc_t *proc, rt_signal_t *s,
          }
       }
 
-      vptr += n->size * n->width;
+      vptr += elemsz * w;
+      n = n->chain;
    }
 }
 
