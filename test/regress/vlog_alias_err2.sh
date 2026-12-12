@@ -123,3 +123,79 @@ grep -q "incompatible wand and wor" err5.txt
 
 if nvc --work=w8 -a err_udnt.sv 2> err6.txt; then exit 1; fi
 grep -q "user-defined nettype" err6.txt
+
+# 9. Two-level port-collapsed self-alias caught at -e
+cat > err_hier2.sv << 'EOF'
+module h2_sub(inout wire A, inout wire B);
+  alias A = B;
+endmodule
+module h2_mid(inout wire P, inout wire Q);
+  h2_sub s(P, Q);
+endmodule
+module err_hier2;
+  wire x;
+  h2_mid m(x, x);
+endmodule
+EOF
+
+# 10. Transitive self-alias closed across statements caught at -e
+cat > err_cycle.sv << 'EOF'
+module err_cycle;
+  wire [3:0] a, b, c;
+  alias a = b;
+  alias b[1:0] = c[1:0];
+  alias c[1:0] = a[1:0];
+endmodule
+EOF
+
+# 11. Self-alias inside a generate block caught at -e
+cat > err_gen.sv << 'EOF'
+module err_gen;
+  wire [3:0] a;
+  genvar i;
+  for (i = 0; i < 1; i++) begin : g
+    alias a[i] = a[i];
+  end
+endmodule
+EOF
+
+# 12. Bit-select port-collapsed self-alias caught at -e
+cat > err_bitsel.sv << 'EOF'
+module bs_sub(inout wire [1:0] A, inout wire B);
+  alias A[0] = B;
+endmodule
+module err_bitsel;
+  wire [1:0] x;
+  bs_sub u(x, x[0]);
+endmodule
+EOF
+
+# 13. Mixed VHDL -> Verilog explicit alias collapsed to same VHDL signal at -e
+cat > err_vhdl_sa.vhd << 'EOF'
+library ieee;
+use ieee.std_logic_1164.all;
+entity err_vhdl_sa is end entity;
+architecture a of err_vhdl_sa is
+  component h2_sub is port (A, B : inout std_logic); end component;
+  signal s : std_logic := 'Z';
+begin
+  u: h2_sub port map (A => s, B => s);
+end architecture;
+EOF
+
+nvc -a err_hier2.sv err_cycle.sv err_gen.sv err_bitsel.sv err_vhdl_sa.vhd
+
+if nvc -e err_hier2 2> err7.txt; then exit 1; fi
+grep -q "aliased to itself" err7.txt
+
+if nvc -e err_cycle 2> err8.txt; then exit 1; fi
+grep -q "aliased to itself" err8.txt
+
+if nvc -e err_gen 2> err9.txt; then exit 1; fi
+grep -q "aliased to itself" err9.txt
+
+if nvc -e err_bitsel 2> err10.txt; then exit 1; fi
+grep -q "aliased to itself" err10.txt
+
+if nvc -e err_vhdl_sa 2> err11.txt; then exit 1; fi
+grep -q "aliased to itself" err11.txt

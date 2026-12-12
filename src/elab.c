@@ -14114,6 +14114,674 @@ static void elab_print_stats(const elab_ctx_t *ctx)
    printf("\n");
 }
 
+typedef struct {
+   tree_t      owner;
+   const void *decl;
+   uint32_t    bit;
+} elab_alias_key_t;
+
+typedef struct {
+   elab_alias_key_t *keys;
+   uint32_t         *parent;
+   uint8_t          *rank;
+   uint32_t         *ht;
+   uint32_t          ht_mask;
+   uint32_t          count;
+   uint32_t          cap;
+} elab_alias_uf_t;
+
+static void elab_alias_uf_free(elab_alias_uf_t *uf)
+{
+   free(uf->keys);
+   free(uf->parent);
+   free(uf->rank);
+   free(uf->ht);
+}
+
+static uint32_t elab_alias_uf_find(elab_alias_uf_t *uf, uint32_t x)
+{
+   while (uf->parent[x] != x) {
+      uf->parent[x] = uf->parent[uf->parent[x]];
+      x = uf->parent[x];
+   }
+   return x;
+}
+
+static inline uint32_t elab_alias_key_hash(elab_alias_key_t k)
+{
+   uint64_t h = ((uint64_t)(uintptr_t)k.owner * 0x9e3779b97f4a7c15ULL)
+                ^ ((uint64_t)(uintptr_t)k.decl * 0xbf58476d1ce4e5b9ULL)
+                ^ ((uint64_t)k.bit * 0x94d049bb133111ebULL);
+   h ^= h >> 30;
+   h *= 0xbf58476d1ce4e5b9ULL;
+   h ^= h >> 27;
+   return (uint32_t)h;
+}
+
+static void elab_alias_uf_rehash(elab_alias_uf_t *uf, uint32_t new_cap)
+{
+   uint32_t ht_sz = 32;
+   while (ht_sz < 2 * new_cap)
+      ht_sz <<= 1;
+
+   uint32_t *nht = xcalloc_array(ht_sz, sizeof(uint32_t));
+   const uint32_t mask = ht_sz - 1;
+   for (uint32_t i = 0; i < uf->count; i++) {
+      uint32_t h = elab_alias_key_hash(uf->keys[i]) & mask;
+      while (nht[h] != 0)
+         h = (h + 1) & mask;
+      nht[h] = i + 1;
+   }
+   free(uf->ht);
+   uf->ht = nht;
+   uf->ht_mask = mask;
+}
+
+static uint32_t elab_alias_uf_get(elab_alias_uf_t *uf, elab_alias_key_t k)
+{
+   if (uf->ht == NULL || uf->count + 1 >= uf->cap) {
+      const uint32_t ncap = uf->cap == 0 ? 64 : uf->cap * 2;
+      uf->keys   = xrealloc_array(uf->keys, ncap, sizeof(elab_alias_key_t));
+      uf->parent = xrealloc_array(uf->parent, ncap, sizeof(uint32_t));
+      uf->rank   = xrealloc_array(uf->rank, ncap, sizeof(uint8_t));
+      uf->cap    = ncap;
+      elab_alias_uf_rehash(uf, ncap);
+   }
+
+   uint32_t h = elab_alias_key_hash(k) & uf->ht_mask;
+   while (uf->ht[h] != 0) {
+      const uint32_t id = uf->ht[h] - 1;
+      if (uf->keys[id].owner == k.owner && uf->keys[id].decl == k.decl
+          && uf->keys[id].bit == k.bit)
+         return id;
+      h = (h + 1) & uf->ht_mask;
+   }
+
+   const uint32_t id = uf->count++;
+   uf->keys[id]   = k;
+   uf->parent[id] = id;
+   uf->rank[id]   = 0;
+   uf->ht[h]      = id + 1;
+   return id;
+}
+
+static bool elab_alias_uf_union(elab_alias_uf_t *uf,
+                                elab_alias_key_t a, elab_alias_key_t b)
+{
+   const uint32_t na = elab_alias_uf_get(uf, a);
+   const uint32_t nb = elab_alias_uf_get(uf, b);
+   const uint32_t ra = elab_alias_uf_find(uf, na);
+   const uint32_t rb = elab_alias_uf_find(uf, nb);
+   if (ra == rb)
+      return false;
+
+   if (uf->rank[ra] < uf->rank[rb])
+      uf->parent[ra] = rb;
+   else {
+      uf->parent[rb] = ra;
+      if (uf->rank[ra] == uf->rank[rb])
+         uf->rank[ra]++;
+   }
+   return true;
+}
+
+static vlog_node_t elab_block_vlog_body(tree_t b)
+{
+   if (tree_decls(b) == 0)
+      return NULL;
+   tree_t hier = tree_decl(b, 0);
+   if (tree_kind(hier) != T_HIER || tree_subkind(hier) != T_VERILOG
+       || !tree_has_ref(hier))
+      return NULL;
+   tree_t wrap = tree_ref(hier);
+   if (tree_kind(wrap) != T_VERILOG)
+      return NULL;
+   vlog_node_t body = tree_vlog(wrap);
+   const vlog_kind_t k = vlog_kind(body);
+   if (k == V_INST_BODY || k == V_GEN_BLOCK || k == V_MODULE)
+      return body;
+   return NULL;
+}
+
+static bool elab_has_any_vlog_alias(tree_t b)
+{
+   vlog_node_t body = elab_block_vlog_body(b);
+   if (body != NULL) {
+      const int nstmts = vlog_stmts(body);
+      for (int i = 0; i < nstmts; i++) {
+         vlog_node_t s = vlog_stmt(body, i);
+         if (vlog_kind(s) == V_GATE_INST && vlog_subkind(s) == V_GATE_ALIAS)
+            return true;
+      }
+   }
+
+   const int nstmts = tree_stmts(b);
+   for (int i = 0; i < nstmts; i++) {
+      tree_t s = tree_stmt(b, i);
+      if (tree_kind(s) == T_BLOCK && elab_has_any_vlog_alias(s))
+         return true;
+   }
+   return false;
+}
+
+typedef A(tree_t) elab_block_list_t;
+
+static void elab_collect_blocks(tree_t b, tree_t parent, hash_t *parent_map,
+                                elab_block_list_t *blocks)
+{
+   if (parent != NULL)
+      hash_put(parent_map, b, parent);
+   APUSH(*blocks, b);
+
+   const int nstmts = tree_stmts(b);
+   for (int i = 0; i < nstmts; i++) {
+      tree_t s = tree_stmt(b, i);
+      if (tree_kind(s) == T_BLOCK)
+         elab_collect_blocks(s, b, parent_map, blocks);
+   }
+}
+
+static tree_t elab_vlog_decl_owner(hash_t *parent_map, tree_t cur_block,
+                                   vlog_node_t decl)
+{
+   for (tree_t tb = cur_block; tb != NULL; tb = hash_get(parent_map, tb)) {
+      vlog_node_t body = elab_block_vlog_body(tb);
+      if (body == NULL)
+         break;
+      const int ndecls = vlog_decls(body);
+      for (int i = 0; i < ndecls; i++) {
+         if (vlog_decl(body, i) == decl)
+            return tb;
+      }
+   }
+   return cur_block;
+}
+
+static bool elab_eval_vlog_int(hash_t *parent_map, tree_t cur_block,
+                               vlog_node_t v, int64_t *out)
+{
+   if (vlog_get_const(v, out))
+      return true;
+
+   switch (vlog_kind(v)) {
+   case V_REF:
+      if (vlog_has_ref(v)) {
+         vlog_node_t d = vlog_ref(v);
+         if (vlog_kind(d) == V_GENVAR_DECL) {
+            for (tree_t tb = cur_block; tb != NULL;
+                 tb = hash_get(parent_map, tb)) {
+               vlog_node_t body = elab_block_vlog_body(tb);
+               if (body == NULL)
+                  break;
+               if (vlog_kind(body) == V_INST_BODY
+                   && (vlog_flags(body) & VLOG_F_GEN_SHARED)
+                   && tree_genmaps(tb) == 1) {
+                  const int nd = vlog_decls(body);
+                  if (nd > 0 && vlog_decl(body, nd - 1) == d) {
+                     *out = tree_ival(tree_value(tree_genmap(tb, 0)));
+                     return true;
+                  }
+               }
+            }
+         }
+      }
+      return false;
+   case V_UNARY:
+      {
+         int64_t a;
+         if (!elab_eval_vlog_int(parent_map, cur_block, vlog_value(v), &a))
+            return false;
+         if (vlog_subkind(v) == V_UNARY_NEG) {
+            *out = -a;
+            return true;
+         }
+         return false;
+      }
+   case V_BINARY:
+      {
+         int64_t a, b;
+         if (!elab_eval_vlog_int(parent_map, cur_block, vlog_left(v), &a)
+             || !elab_eval_vlog_int(parent_map, cur_block, vlog_right(v), &b))
+            return false;
+         switch (vlog_subkind(v)) {
+         case V_BINARY_PLUS:  *out = a + b; return true;
+         case V_BINARY_MINUS: *out = a - b; return true;
+         case V_BINARY_TIMES: *out = a * b; return true;
+         default: return false;
+         }
+      }
+   default:
+      return false;
+   }
+}
+
+static bool elab_vlog_net_bounds(vlog_node_t d, int64_t *left, int64_t *right,
+                                 uint32_t *width)
+{
+   if (vlog_kind(d) == V_PORT_DECL && vlog_has_ref(d))
+      d = vlog_ref(d);
+   if (vlog_kind(d) != V_NET_DECL)
+      return false;
+   if (vlog_ranges(d) > 0)
+      return false;   // Unpacked net array
+
+   vlog_node_t dt = vlog_type(d);
+   if (vlog_ranges(dt) == 0) {
+      *left = 0;
+      *right = 0;
+      *width = 1;
+      return true;
+   }
+   if (vlog_ranges(dt) != 1)
+      return false;
+
+   vlog_node_t r = vlog_range(dt, 0);
+   int64_t l, ri;
+   if (!vlog_get_const(vlog_left(r), &l) || !vlog_get_const(vlog_right(r), &ri))
+      return false;
+
+   const int64_t w = (l >= ri ? l - ri : ri - l) + 1;
+   if (w <= 0 || w > 4096)
+      return false;
+
+   *left = l;
+   *right = ri;
+   *width = (uint32_t)w;
+   return true;
+}
+
+typedef A(elab_alias_key_t) elab_alias_bits_t;
+
+static bool elab_vlog_expr_bits(hash_t *parent_map, tree_t cur_block,
+                                vlog_node_t expr, elab_alias_bits_t *out)
+{
+   switch (vlog_kind(expr)) {
+   case V_REF:
+      {
+         if (!vlog_has_ref(expr))
+            return false;
+         vlog_node_t d = vlog_ref(expr);
+         if (vlog_kind(d) == V_PORT_DECL && vlog_has_ref(d))
+            d = vlog_ref(d);
+         int64_t left, right;
+         uint32_t w;
+         if (!elab_vlog_net_bounds(d, &left, &right, &w))
+            return false;
+         tree_t owner = elab_vlog_decl_owner(parent_map, cur_block, d);
+         // Emit bits in MSB-to-LSB order (normalized 0 = LSB, w-1 = MSB)
+         for (uint32_t k = 0; k < w; k++) {
+            const elab_alias_key_t key = { owner, d, w - 1 - k };
+            APUSH(*out, key);
+         }
+         return true;
+      }
+   case V_BIT_SELECT:
+      {
+         if (vlog_params(expr) != 1)
+            return false;
+         vlog_node_t base = vlog_value(expr);
+         if (vlog_kind(base) != V_REF || !vlog_has_ref(base))
+            return false;
+         vlog_node_t d = vlog_ref(base);
+         if (vlog_kind(d) == V_PORT_DECL && vlog_has_ref(d))
+            d = vlog_ref(d);
+         int64_t left, right, idx;
+         uint32_t w;
+         if (!elab_vlog_net_bounds(d, &left, &right, &w))
+            return false;
+         if (!elab_eval_vlog_int(parent_map, cur_block, vlog_param(expr, 0), &idx))
+            return false;
+         const int64_t off = left >= right ? (idx - right) : (right - idx);
+         if (off < 0 || off >= (int64_t)w)
+            return false;
+         tree_t owner = elab_vlog_decl_owner(parent_map, cur_block, d);
+         const elab_alias_key_t key = { owner, d, (uint32_t)off };
+         APUSH(*out, key);
+         return true;
+      }
+   case V_PART_SELECT:
+      {
+         vlog_node_t base = vlog_value(expr);
+         if (vlog_kind(base) != V_REF || !vlog_has_ref(base))
+            return false;
+         vlog_node_t d = vlog_ref(base);
+         if (vlog_kind(d) == V_PORT_DECL && vlog_has_ref(d))
+            d = vlog_ref(d);
+         int64_t left, right, pl, pr;
+         uint32_t w;
+         if (!elab_vlog_net_bounds(d, &left, &right, &w))
+            return false;
+         if (!elab_eval_vlog_int(parent_map, cur_block, vlog_left(expr), &pl)
+             || !elab_eval_vlog_int(parent_map, cur_block, vlog_right(expr), &pr))
+            return false;
+
+         int64_t msb_idx, lsb_idx;
+         switch (vlog_subkind(expr)) {
+         case V_RANGE_CONST:
+            msb_idx = pl;
+            lsb_idx = pr;
+            break;
+         case V_RANGE_POS:
+            if (pr <= 0) return false;
+            if (left >= right) { msb_idx = pl + pr - 1; lsb_idx = pl; }
+            else               { msb_idx = pl; lsb_idx = pl + pr - 1; }
+            break;
+         case V_RANGE_NEG:
+            if (pr <= 0) return false;
+            if (left >= right) { msb_idx = pl; lsb_idx = pl - pr + 1; }
+            else               { msb_idx = pl - pr + 1; lsb_idx = pl; }
+            break;
+         default:
+            return false;
+         }
+
+         const int64_t off_msb = left >= right ? (msb_idx - right) : (right - msb_idx);
+         const int64_t off_lsb = left >= right ? (lsb_idx - right) : (right - lsb_idx);
+         if (off_msb < 0 || off_msb >= (int64_t)w
+             || off_lsb < 0 || off_lsb >= (int64_t)w || off_msb < off_lsb)
+            return false;
+
+         tree_t owner = elab_vlog_decl_owner(parent_map, cur_block, d);
+         for (int64_t b = off_msb; b >= off_lsb; b--) {
+            const elab_alias_key_t key = { owner, d, (uint32_t)b };
+            APUSH(*out, key);
+         }
+         return true;
+      }
+   case V_CONCAT:
+      {
+         const int n = vlog_params(expr);
+         for (int i = 0; i < n; i++) {
+            if (!elab_vlog_expr_bits(parent_map, cur_block,
+                                     vlog_param(expr, i), out))
+               return false;
+         }
+         return true;
+      }
+   default:
+      return false;
+   }
+}
+
+static bool elab_vhdl_expr_bits(tree_t expr, elab_alias_bits_t *out)
+{
+   while (tree_kind(expr) == T_CONV_FUNC)
+      expr = tree_value(expr);
+
+   switch (tree_kind(expr)) {
+   case T_REF:
+      {
+         tree_t d = tree_ref(expr);
+         if (tree_kind(d) != T_SIGNAL_DECL && tree_kind(d) != T_PORT_DECL)
+            return false;
+         type_t t = tree_type(d);
+         if (type_is_scalar(t)) {
+            const elab_alias_key_t key = { NULL, d, 0 };
+            APUSH(*out, key);
+            return true;
+         }
+         if (type_is_array(t) && dimension_of(t) == 1) {
+            int64_t len;
+            if (!folded_length(range_of(t, 0), &len) || len <= 0 || len > 4096)
+               return false;
+            for (int64_t k = 0; k < len; k++) {
+               const elab_alias_key_t key = { NULL, d, (uint32_t)k };
+               APUSH(*out, key);
+            }
+            return true;
+         }
+         return false;
+      }
+   case T_ARRAY_REF:
+      {
+         tree_t base = tree_value(expr);
+         if (tree_kind(base) != T_REF || tree_params(expr) != 1)
+            return false;
+         tree_t d = tree_ref(base);
+         if (tree_kind(d) != T_SIGNAL_DECL && tree_kind(d) != T_PORT_DECL)
+            return false;
+         type_t t = tree_type(d);
+         if (!type_is_array(t) || dimension_of(t) != 1)
+            return false;
+         tree_t r = range_of(t, 0);
+         int64_t l, ri, idx;
+         if (!folded_int(tree_left(r), &l) || !folded_int(tree_right(r), &ri)
+             || !folded_int(tree_value(tree_param(expr, 0)), &idx))
+            return false;
+         const int64_t off = tree_subkind(r) == RANGE_TO ? (idx - l) : (l - idx);
+         const int64_t len = (tree_subkind(r) == RANGE_TO ? (ri - l) : (l - ri)) + 1;
+         if (off < 0 || off >= len)
+            return false;
+         const elab_alias_key_t key = { NULL, d, (uint32_t)off };
+         APUSH(*out, key);
+         return true;
+      }
+   case T_ARRAY_SLICE:
+      {
+         tree_t base = tree_value(expr);
+         if (tree_kind(base) != T_REF)
+            return false;
+         tree_t d = tree_ref(base);
+         if (tree_kind(d) != T_SIGNAL_DECL && tree_kind(d) != T_PORT_DECL)
+            return false;
+         type_t t = tree_type(d);
+         if (!type_is_array(t) || dimension_of(t) != 1)
+            return false;
+         tree_t r = range_of(t, 0);
+         tree_t sr = tree_range(expr, 0);
+         int64_t l, ri, sl, sri;
+         if (!folded_int(tree_left(r), &l) || !folded_int(tree_right(r), &ri)
+             || !folded_int(tree_left(sr), &sl) || !folded_int(tree_right(sr), &sri))
+            return false;
+         const int64_t len = (tree_subkind(r) == RANGE_TO ? (ri - l) : (l - ri)) + 1;
+         const int64_t slen = (tree_subkind(sr) == RANGE_TO ? (sri - sl) : (sl - sri)) + 1;
+         if (slen <= 0 || slen > 4096)
+            return false;
+         const int64_t step = tree_subkind(sr) == RANGE_TO ? 1 : -1;
+         for (int64_t k = 0; k < slen; k++) {
+            const int64_t idx = sl + k * step;
+            const int64_t off = tree_subkind(r) == RANGE_TO ? (idx - l) : (l - idx);
+            if (off < 0 || off >= len)
+               return false;
+            const elab_alias_key_t key = { NULL, d, (uint32_t)off };
+            APUSH(*out, key);
+         }
+         return true;
+      }
+   default:
+      return false;
+   }
+}
+
+static bool elab_vhdl_decl_bits(tree_t d, elab_alias_bits_t *out)
+{
+   type_t t = tree_type(d);
+   if (type_is_scalar(t)) {
+      const elab_alias_key_t key = { NULL, d, 0 };
+      APUSH(*out, key);
+      return true;
+   }
+   if (type_is_array(t) && dimension_of(t) == 1) {
+      int64_t len;
+      if (!folded_length(range_of(t, 0), &len) || len <= 0 || len > 4096)
+         return false;
+      for (int64_t k = 0; k < len; k++) {
+         const elab_alias_key_t key = { NULL, d, (uint32_t)k };
+         APUSH(*out, key);
+      }
+      return true;
+   }
+   return false;
+}
+
+static void elab_check_net_aliases(tree_t top)
+{
+   if (tree_stmts(top) == 0)
+      return;
+
+   tree_t root = tree_stmt(top, 0);
+   if (tree_kind(root) != T_BLOCK || !elab_has_any_vlog_alias(root))
+      return;
+
+   hash_t *parent_map = hash_new(64);
+   elab_block_list_t blocks = AINIT;
+   elab_collect_blocks(root, NULL, parent_map, &blocks);
+
+   elab_alias_uf_t uf = {};
+   elab_alias_bits_t ba = AINIT, bb = AINIT;
+
+   // Pass 1: union all inout port connections (VHDL->VHDL, VHDL->Verilog,
+   // and Verilog->Verilog) as legal port connections.
+   for (unsigned bi = 0; bi < blocks.count; bi++) {
+      tree_t b = blocks.items[bi];
+      vlog_node_t body = elab_block_vlog_body(b);
+
+      if (body == NULL) {
+         const int nparams = tree_params(b);
+         const int nports = tree_ports(b);
+         for (int i = 0; i < nparams && i < nports; i++) {
+            tree_t port = tree_port(b, i);
+            if (tree_subkind(port) != PORT_INOUT)
+               continue;
+            tree_t val = tree_value(tree_param(b, i));
+            if (tree_kind(val) == T_OPEN)
+               continue;
+            ba.count = 0;
+            bb.count = 0;
+            if (elab_vhdl_decl_bits(port, &ba)
+                && elab_vhdl_expr_bits(val, &bb)
+                && ba.count == bb.count) {
+               for (unsigned k = 0; k < ba.count; k++)
+                  elab_alias_uf_union(&uf, ba.items[k], bb.items[k]);
+            }
+         }
+         continue;
+      }
+
+      // Mixed VHDL->Verilog port maps (tree_params on Verilog block)
+      if (vlog_kind(body) == V_INST_BODY) {
+         const int vlog_nports = vlog_ports(body);
+         const int vhdl_nparams = tree_params(b);
+         for (int i = 0; i < vlog_nports && i < vhdl_nparams; i++) {
+            tree_t val = tree_value(tree_param(b, i));
+            if (tree_kind(val) == T_OPEN)
+               continue;
+            vlog_node_t pref = vlog_port(body, i);
+            vlog_node_t port = vlog_ref(pref);
+            if (vlog_kind(port) != V_PORT_DECL
+                || vlog_subkind(port) != V_PORT_INOUT)
+               continue;
+            ba.count = 0;
+            bb.count = 0;
+            if (elab_vlog_expr_bits(parent_map, b, pref, &ba)
+                && elab_vhdl_expr_bits(val, &bb)
+                && ba.count == bb.count) {
+               for (unsigned k = 0; k < ba.count; k++)
+                  elab_alias_uf_union(&uf, ba.items[k], bb.items[k]);
+            }
+         }
+      }
+
+      // Verilog->Verilog V_PORT_MAPs
+      tree_t parent_b = hash_get(parent_map, b);
+      if (parent_b != NULL) {
+         const int ndecls = tree_decls(b);
+         for (int j = 1; j < ndecls; j++) {
+            tree_t td = tree_decl(b, j);
+            if (tree_kind(td) != T_VERILOG)
+               continue;
+            vlog_node_t pm = tree_vlog(td);
+            if (vlog_kind(pm) != V_PORT_MAP || !vlog_has_ref(pm))
+               continue;
+            vlog_node_t port = vlog_ref(pm);
+            if (vlog_kind(port) != V_PORT_DECL
+                || vlog_subkind(port) != V_PORT_INOUT)
+               continue;
+            vlog_node_t pnet = vlog_has_ref(port) ? vlog_ref(port) : port;
+            int64_t left, right;
+            uint32_t pw;
+            if (!elab_vlog_net_bounds(pnet, &left, &right, &pw))
+               continue;
+            ba.count = 0;
+            for (uint32_t k = 0; k < pw; k++) {
+               const elab_alias_key_t key = { b, pnet, pw - 1 - k };
+               APUSH(ba, key);
+            }
+            bb.count = 0;
+            if (elab_vlog_expr_bits(parent_map, parent_b, vlog_value(pm), &bb)
+                && ba.count == bb.count) {
+               for (unsigned k = 0; k < ba.count; k++)
+                  elab_alias_uf_union(&uf, ba.items[k], bb.items[k]);
+            }
+         }
+      }
+   }
+
+   // Pass 2: union port-expression jumpers (.A(w), .B(w)) — legal to collapse
+   // to the same net per IEEE 1800-2017 23.2.2.1 / 23.3.3.
+   for (unsigned bi = 0; bi < blocks.count; bi++) {
+      tree_t b = blocks.items[bi];
+      vlog_node_t body = elab_block_vlog_body(b);
+      if (body == NULL)
+         continue;
+      const int nstmts = vlog_stmts(body);
+      for (int i = 0; i < nstmts; i++) {
+         vlog_node_t s = vlog_stmt(body, i);
+         if (vlog_kind(s) != V_GATE_INST || vlog_subkind(s) != V_GATE_ALIAS
+             || !vlog_has_ref(s))
+            continue;
+         ba.count = 0;
+         bb.count = 0;
+         if (elab_vlog_expr_bits(parent_map, b, vlog_target(s), &ba)
+             && elab_vlog_expr_bits(parent_map, b, vlog_param(s, 0), &bb)
+             && ba.count == bb.count) {
+            for (unsigned k = 0; k < ba.count; k++)
+               elab_alias_uf_union(&uf, ba.items[k], bb.items[k]);
+         }
+      }
+   }
+
+   // Pass 3: check explicit `alias` statements (IEEE 1800-2017 10.11) —
+   // reject any static, partial, transitive, generate-block, or port-collapsed
+   // self-alias at elaboration time (-e).
+   for (unsigned bi = 0; bi < blocks.count; bi++) {
+      tree_t b = blocks.items[bi];
+      vlog_node_t body = elab_block_vlog_body(b);
+      if (body == NULL)
+         continue;
+      const int nstmts = vlog_stmts(body);
+      for (int i = 0; i < nstmts; i++) {
+         vlog_node_t s = vlog_stmt(body, i);
+         if (vlog_kind(s) != V_GATE_INST || vlog_subkind(s) != V_GATE_ALIAS
+             || vlog_has_ref(s))
+            continue;
+         ba.count = 0;
+         bb.count = 0;
+         if (elab_vlog_expr_bits(parent_map, b, vlog_target(s), &ba)
+             && elab_vlog_expr_bits(parent_map, b, vlog_param(s, 0), &bb)
+             && ba.count == bb.count) {
+            for (unsigned k = 0; k < ba.count; k++) {
+               if (!elab_alias_uf_union(&uf, ba.items[k], bb.items[k])) {
+                  const loc_t *loc = vlog_loc(s);
+                  ACLEAR(ba);
+                  ACLEAR(bb);
+                  elab_alias_uf_free(&uf);
+                  ACLEAR(blocks);
+                  hash_free(parent_map);
+                  fatal_at(loc, "net bit cannot be aliased to itself");
+               }
+            }
+         }
+      }
+   }
+
+   ACLEAR(ba);
+   ACLEAR(bb);
+   elab_alias_uf_free(&uf);
+   ACLEAR(blocks);
+   hash_free(parent_map);
+}
+
 tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
             mir_context_t *mc, cover_data_t *cover, sdf_annot_t *sdf,
             rt_model_t *m)
@@ -14375,6 +15043,8 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
    if (opt_get_int(OPT_SV_ENGINE) == SV_ENGINE_AUTO
        && opt_get_int(OPT_RTL_ISLANDS) == RTL_ISLANDS_HIER)
       reheat_sv_auto(e, true);
+
+   elab_check_net_aliases(e);
 
    if (has_vlog_root) {
       model_finalize_net_aliases(elab_m, false);

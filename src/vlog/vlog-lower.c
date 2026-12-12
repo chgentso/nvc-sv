@@ -56804,63 +56804,6 @@ static bool vlog_block_has_aliases(tree_t b)
    return false;
 }
 
-static void vlog_check_block_self_alias(tree_t b)
-{
-   // Detect instance-level self-alias where an explicit `alias p = q` inside
-   // the child module aliases two ports connected to the same parent net
-   // (IEEE 1800-2017 10.11). Port-expression jumpers (.A(w), .B(w)) are legal
-   // under 23.2.2.1 / 23.3.3 when both ports connect to the same parent net.
-   if (tree_decls(b) == 0)
-      return;
-
-   tree_t hier = tree_decl(b, 0);
-   if (tree_kind(hier) != T_HIER || tree_subkind(hier) != T_VERILOG
-       || !tree_has_ref(hier))
-      return;
-
-   tree_t wrap = tree_ref(hier);
-   if (tree_kind(wrap) != T_VERILOG)
-      return;
-
-   vlog_node_t body = tree_vlog(wrap);
-   if (vlog_kind(body) != V_INST_BODY)
-      return;
-
-   const int nstmts_b = vlog_stmts(body);
-   const int vhdl_ndecls = tree_decls(b);
-   for (int i = 0; i < nstmts_b; i++) {
-      vlog_node_t s = vlog_stmt(body, i);
-      if (vlog_kind(s) != V_GATE_INST || vlog_subkind(s) != V_GATE_ALIAS
-          || alias_is_port_expr(s))
-         continue;
-
-      vlog_node_t da = alias_net_decl(vlog_target(s));
-      vlog_node_t db = alias_net_decl(vlog_param(s, 0));
-      if (da == NULL || db == NULL || da == db)
-         continue;
-
-      vlog_node_t va = NULL, vb = NULL;
-      for (int j = 1; j < vhdl_ndecls; j++) {
-         tree_t td = tree_decl(b, j);
-         if (tree_kind(td) != T_VERILOG)
-            continue;
-         vlog_node_t pm = tree_vlog(td);
-         if (vlog_kind(pm) != V_PORT_MAP || !vlog_has_ref(pm))
-            continue;
-         vlog_node_t pdecl = vlog_ref(vlog_ref(pm));
-         if (pdecl == da) va = vlog_value(pm);
-         if (pdecl == db) vb = vlog_value(pm);
-      }
-      if (va == NULL || vb == NULL)
-         continue;
-
-      vlog_node_t aa = alias_net_decl(va);
-      vlog_node_t ab = alias_net_decl(vb);
-      if (aa != NULL && aa == ab)
-         fatal_at(vlog_loc(s), "net bit cannot be aliased to itself");
-   }
-}
-
 void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
 {
    tree_t hier = tree_decl(b, 0);
@@ -57163,8 +57106,6 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
          APUSH(path_ports, pp);
       }
    }
-
-   vlog_check_block_self_alias(b);
 
    for (int i = 0; i < vlog_nports; i++) {
       vlog_node_t ref = vlog_port(body, i);
@@ -58551,8 +58492,6 @@ bool vlog_try_leaf_desc(mir_context_t *mc, ident_t parent, tree_t b)
    tree_t hier = tree_decl(b, 0);
    if (tree_kind(hier) != T_HIER || tree_subkind(hier) != T_VERILOG)
       return false;
-
-   vlog_check_block_self_alias(b);
 
    mir_shape_t *parent_shape = mir_get_shape(mc, parent);
    if (parent_shape == NULL)
