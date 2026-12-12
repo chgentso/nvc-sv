@@ -651,6 +651,23 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
             build_sensitivity(ctrl, vlog_param(v, i), set, is_comb);
       }
       break;
+   case V_EVENT_TRIGGER:
+      {
+         // An event has no value so triggering it reads nothing, but the
+         // index of an element of an array of events and a delay are read
+         // (1800-2017 sections 9.2.2.2 and 15.5.1)
+         vlog_node_t event = vlog_value(v);
+         while (vlog_kind(event) == V_BIT_SELECT) {
+            const int nparams = vlog_params(event);
+            for (int i = 0; i < nparams; i++)
+               build_sensitivity(ctrl, vlog_param(event, i), set, is_comb);
+            event = vlog_value(event);
+         }
+
+         if (vlog_has_delay(v))
+            build_sensitivity(ctrl, vlog_delay(v), set, is_comb);
+      }
+      break;
    default:
       fatal_at(vlog_loc(v), "sorry, %s in an expression or procedure with an "
                "implicit sensitivity list is not supported",

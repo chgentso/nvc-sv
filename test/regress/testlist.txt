@@ -4029,3 +4029,4 @@ gendef4         normal,2008
 mixed_bind1     shell
 vlog_upcall1    verilog,gold
 vlog_upcall2    shell
+vlog_evtrig1    verilog,gold
