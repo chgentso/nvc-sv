@@ -314,6 +314,11 @@ typedef struct {
    uint32_t     count;
 } rt_conv_pair_t;
 
+typedef struct {
+   rt_proc_t **procs;
+   uint32_t    count;
+} rt_conv_excl_t;
+
 typedef struct _rt_model {
    tree_t             top;
    hash_t            *scopes;
@@ -431,6 +436,7 @@ typedef struct _rt_model {
    A(rt_net_alias_t)  net_aliases;
    hset_t            *alias_hubs;
    hash_t            *conv_pairs;
+   hash_t            *conv_excl;
    A(rt_conv_pair_t)  conv_pair_list;
    bool               net_aliases_finalized;
    bool               checker_verify;
@@ -1488,6 +1494,17 @@ void model_free(rt_model_t *m)
       hset_free(m->alias_hubs);
    if (m->conv_pairs != NULL)
       hash_free(m->conv_pairs);
+   if (m->conv_excl != NULL) {
+      const void *key;
+      void *value;
+      for (hash_iter_t it = HASH_BEGIN;
+           hash_iter(m->conv_excl, &it, &key, &value); ) {
+         rt_conv_excl_t *ex = value;
+         free(ex->procs);
+         free(ex);
+      }
+      hash_free(m->conv_excl);
+   }
    ACLEAR(m->conv_pair_list);
    ename_free_cache(m);
    hash_free(m->ctx_scopes);
@@ -11731,6 +11748,25 @@ static inline uint32_t alias_ht_get_or_add(alias_ht_slot_t *ht, uint32_t mask,
    }
 }
 
+static inline uint32_t alias_ht_find(const alias_ht_slot_t *ht, uint32_t mask,
+                                     rt_signal_t *sig, uint32_t bit)
+{
+   uint64_t h = ((uint64_t)(uintptr_t)sig * 0x9e3779b97f4a7c15ULL)
+                ^ ((uint64_t)bit * 0xbf58476d1ce4e5b9ULL);
+   h ^= h >> 30;
+   h *= 0xbf58476d1ce4e5b9ULL;
+   h ^= h >> 27;
+
+   uint32_t idx = (uint32_t)h & mask;
+   for (;;) {
+      if (ht[idx].sig == NULL)
+         return UINT32_MAX;
+      if (ht[idx].sig == sig && ht[idx].bit == bit)
+         return ht[idx].id;
+      idx = (idx + 1) & mask;
+   }
+}
+
 static int alias_node_cmp(const void *pa, const void *pb)
 {
    const alias_node_t *a = pa, *b = pb;
@@ -11877,6 +11913,72 @@ void model_finalize_net_aliases(rt_model_t *m, bool wire_up)
             if (uf_rank[ra] == uf_rank[rb])
                uf_rank[ra]++;
          }
+      }
+   }
+
+   if (wire_up && m->conv_pair_list.count > 1) {
+      // Unify Verilog alias classes bridged through the same VHDL signal bit
+      // (e.g. a ring or chain of jumpers connected via VHDL signals) so each
+      // connected component collapses to a single hub with no delta cycles.
+      uint64_t conv_bits = 0;
+      for (unsigned i = 0; i < m->conv_pair_list.count; i++)
+         conv_bits += m->conv_pair_list.items[i].count;
+
+      if (conv_bits > 0) {
+         uint32_t vcap = 32;
+         while (vcap < 2 * conv_bits)
+            vcap <<= 1;
+         alias_ht_slot_t *vht = xcalloc_array(vcap, sizeof(alias_ht_slot_t));
+         const uint32_t vmask = vcap - 1;
+
+         for (unsigned i = 0; i < m->conv_pair_list.count; i++) {
+            const rt_conv_pair_t *cp = &(m->conv_pair_list.items[i]);
+            for (uint32_t k = 0; k < cp->count; k++) {
+               rt_signal_t *vs = cp->vlog_sig;
+               uint32_t vb = cp->vlog_off + k;
+               alias_canonicalize_bit(&vs, &vb);
+
+               const uint32_t na = alias_ht_find(ht, ht_cap - 1, vs, vb);
+               if (na == UINT32_MAX)
+                  continue;
+
+               rt_signal_t *hs = cp->vhdl_sig;
+               uint32_t hb = cp->vhdl_off + k;
+               alias_canonicalize_bit(&hs, &hb);
+
+               uint64_t h = ((uint64_t)(uintptr_t)hs * 0x9e3779b97f4a7c15ULL)
+                            ^ ((uint64_t)hb * 0xbf58476d1ce4e5b9ULL);
+               h ^= h >> 30;
+               h *= 0xbf58476d1ce4e5b9ULL;
+               h ^= h >> 27;
+
+               uint32_t idx = (uint32_t)h & vmask;
+               for (;;) {
+                  if (vht[idx].sig == NULL) {
+                     vht[idx].sig = hs;
+                     vht[idx].bit = hb;
+                     vht[idx].id  = na;
+                     break;
+                  }
+                  if (vht[idx].sig == hs && vht[idx].bit == hb) {
+                     const uint32_t ra = alias_uf_find(uf_parent, vht[idx].id);
+                     const uint32_t rb = alias_uf_find(uf_parent, na);
+                     if (ra != rb) {
+                        if (uf_rank[ra] < uf_rank[rb])
+                           uf_parent[ra] = rb;
+                        else {
+                           uf_parent[rb] = ra;
+                           if (uf_rank[ra] == uf_rank[rb])
+                              uf_rank[ra]++;
+                        }
+                     }
+                     break;
+                  }
+                  idx = (idx + 1) & vmask;
+               }
+            }
+         }
+         free(vht);
       }
    }
 
@@ -12059,6 +12161,68 @@ void model_finalize_net_aliases(rt_model_t *m, bool wire_up)
    free(uf_parent);
 
    m->net_aliases_finalized = true;
+
+   // Group mixed-language inout converter pairs that connect the same
+   // canonical (VHDL signal bit, Verilog hub bit) so each converter excludes
+   // all opposite-direction converters in its parallel group (handles e.g.
+   // jmp(A=>s, B=>s) and rings of jumpers unified onto one hub).
+   if (m->conv_pair_list.count > 1) {
+      const unsigned nc = m->conv_pair_list.count;
+      rt_signal_t **hsigs = xmalloc_array(nc, sizeof(rt_signal_t *));
+      uint32_t *hbits     = xmalloc_array(nc, sizeof(uint32_t));
+      rt_signal_t **vsigs = xmalloc_array(nc, sizeof(rt_signal_t *));
+      uint32_t *vbits     = xmalloc_array(nc, sizeof(uint32_t));
+
+      for (unsigned i = 0; i < nc; i++) {
+         const rt_conv_pair_t *cp = &(m->conv_pair_list.items[i]);
+         hsigs[i] = cp->vhdl_sig;
+         hbits[i] = cp->vhdl_off;
+         alias_canonicalize_bit(&hsigs[i], &hbits[i]);
+         vsigs[i] = cp->vlog_sig;
+         vbits[i] = cp->vlog_off;
+         alias_canonicalize_bit(&vsigs[i], &vbits[i]);
+      }
+
+      for (unsigned i = 0; i < nc; i++) {
+         unsigned cnt = 0;
+         for (unsigned j = 0; j < nc; j++) {
+            if (hsigs[j] == hsigs[i] && hbits[j] == hbits[i]
+                && vsigs[j] == vsigs[i] && vbits[j] == vbits[i])
+               cnt++;
+         }
+         if (cnt <= 1)
+            continue;
+
+         const rt_conv_pair_t *cpi = &(m->conv_pair_list.items[i]);
+         if (m->conv_excl == NULL)
+            m->conv_excl = hash_new(16);
+
+         rt_conv_excl_t *ex_in = xmalloc(sizeof(rt_conv_excl_t));
+         ex_in->procs = xmalloc_array(cnt, sizeof(rt_proc_t *));
+         ex_in->count = 0;
+
+         rt_conv_excl_t *ex_out = xmalloc(sizeof(rt_conv_excl_t));
+         ex_out->procs = xmalloc_array(cnt, sizeof(rt_proc_t *));
+         ex_out->count = 0;
+
+         for (unsigned j = 0; j < nc; j++) {
+            if (hsigs[j] == hsigs[i] && hbits[j] == hbits[i]
+                && vsigs[j] == vsigs[i] && vbits[j] == vbits[i]) {
+               const rt_conv_pair_t *cpj = &(m->conv_pair_list.items[j]);
+               ex_in->procs[ex_in->count++]   = cpj->out_proc;
+               ex_out->procs[ex_out->count++] = cpj->in_proc;
+            }
+         }
+
+         hash_put(m->conv_excl, cpi->in_proc, ex_in);
+         hash_put(m->conv_excl, cpi->out_proc, ex_out);
+      }
+
+      free(hsigs);
+      free(hbits);
+      free(vsigs);
+      free(vbits);
+   }
 }
 
 void x_map_const(sig_shared_t *ss, uint32_t offset,
@@ -12186,8 +12350,8 @@ bool x_driving(sig_shared_t *ss, uint32_t offset, int32_t count)
 
 typedef A(const uint8_t *) driver_vals_t;
 
-static void collect_drivers_excl(rt_nexus_t *n, rt_proc_t *exclude_proc,
-                                 driver_vals_t *vals)
+static void collect_drivers_excl(rt_nexus_t *n, rt_proc_t *const *excl,
+                                 uint32_t nexcl, driver_vals_t *vals)
 {
    if (n->n_sources == 0)
       return;
@@ -12195,12 +12359,23 @@ static void collect_drivers_excl(rt_nexus_t *n, rt_proc_t *exclude_proc,
    for (rt_source_t *s = &(n->sources); s; s = s->chain_input) {
       switch (s->tag) {
       case SOURCE_DRIVER:
-         if (s->u.driver.proc == exclude_proc || s->disconnected)
+         if (s->disconnected)
             continue;
+         else {
+            bool skip = false;
+            for (uint32_t k = 0; k < nexcl; k++) {
+               if (s->u.driver.proc == excl[k]) {
+                  skip = true;
+                  break;
+               }
+            }
+            if (skip)
+               continue;
+         }
          APUSH(*vals, value_ptr(n, &(s->u.driver.waveforms.value)));
          break;
       case SOURCE_PORT:
-         collect_drivers_excl(s->u.port.input, exclude_proc, vals);
+         collect_drivers_excl(s->u.port.input, excl, nexcl, vals);
          break;
       default:
          break;
@@ -12210,7 +12385,7 @@ static void collect_drivers_excl(rt_nexus_t *n, rt_proc_t *exclude_proc,
 
 static void *resolve_excluding_proc(rt_model_t *m, rt_signal_t *s,
                                     uint32_t offset, int32_t count,
-                                    rt_proc_t *exclude_proc)
+                                    rt_proc_t *const *excl, uint32_t nexcl)
 {
    rt_nexus_t *n = split_nexus(m, s, offset, count);
    uint8_t *result = tlab_alloc(model_thread(m)->tlab,
@@ -12241,11 +12416,21 @@ static void *resolve_excluding_proc(rt_model_t *m, rt_signal_t *s,
       }
       else {
          vals.count = 0;
-         collect_drivers_excl(root, exclude_proc, &vals);
+         collect_drivers_excl(root, excl, nexcl, &vals);
 
          res_memo_t *r = root->signal->resolution;
          if (vals.count == 0) {
-            if (root->flags & NET_F_HAS_INITIAL) {
+            if (m->alias_hubs != NULL
+                && hset_contains(m->alias_hubs, root->signal)) {
+               memset(p, 0x02 /* ST_Z */, valuesz);
+            }
+            else if (root->size == 1 && r != NULL && (r->flags & R_MEMO)) {
+               // Undriven VHDL std_logic/std_ulogic signal (e.g. open port):
+               // contribute 'Z' rather than reading back the excluded
+               // out-converter's own driving value.
+               memset(p, 4 /* 'Z' */, valuesz);
+            }
+            else if (root->flags & NET_F_HAS_INITIAL) {
                const uint8_t *init = nexus_initial(root);
                if (!(root->flags & NET_F_R_IDENT) && root->size == 1) {
                   for (size_t j = 0; j < valuesz; j++)
@@ -12254,10 +12439,8 @@ static void *resolve_excluding_proc(rt_model_t *m, rt_signal_t *s,
                else
                   memcpy(p, init, valuesz);
             }
-            else if (m->alias_hubs != NULL
-                     && hset_contains(m->alias_hubs, root->signal)) {
+            else if (root->size == 1 && r != NULL)
                memset(p, 0x02 /* ST_Z */, valuesz);
-            }
             else if (root->flags & NET_F_EFFECTIVE)
                memcpy(p, nexus_driving(root), valuesz);
             else
@@ -12329,10 +12512,16 @@ void *x_driving_value(sig_shared_t *ss, uint32_t offset, int32_t count)
 
    rt_proc_t *proc = get_active_proc();
    if (proc->wakeable.reschedule) {   // Called in output conversion
+      if (m->conv_excl != NULL) {
+         rt_conv_excl_t *ex = hash_get(m->conv_excl, proc);
+         if (ex != NULL)
+            return resolve_excluding_proc(m, s, offset, count,
+                                          ex->procs, ex->count);
+      }
       if (m->conv_pairs != NULL) {
          rt_proc_t *paired = hash_get(m->conv_pairs, proc);
          if (paired != NULL)
-            return resolve_excluding_proc(m, s, offset, count, paired);
+            return resolve_excluding_proc(m, s, offset, count, &paired, 1);
       }
       if (n->flags & NET_F_EFFECTIVE)
          return nexus_driving(n);
