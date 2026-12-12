@@ -84,6 +84,7 @@ typedef struct {
    bool            needs_context;
    bool            have_frame;   // The layout of the frame has been made
    bool            signal_only;
+   bool            no_mem_dirty;   // Chunk functions of --sv-engine=fast
    frame_layout_t *frame;
    uint8_t        *uses;        // Uses of each node as an argument (max 2)
    uint32_t       *def_block;   // Block of each node
@@ -7164,7 +7165,7 @@ static void irgen_block(jit_irgen_t *g, mir_block_t block)
       if (op == MIR_OP_COMMENT || op == MIR_OP_CONSUME)
          continue;
 
-      if (!g->signal_only && !block_dirty) {
+      if (!g->signal_only && !g->no_mem_dirty && !block_dirty) {
          bool is_jit_call = false;
          if (!mir_op_is_signal_only(g->mu, n, &is_jit_call) && !is_jit_call) {
             macro_mem_dirty(g);
@@ -8417,6 +8418,10 @@ void jit_irgen(jit_func_t *f, mir_unit_t *mu)
           || tree_kind(tree) == T_PROT_BODY);
 
    g->signal_only = vhdl_only || mir_unit_is_signal_only(mu);
+
+   // The runtime resets the TLAB after a svsim chunk function for what it
+   // allocates, not for what it writes
+   g->no_mem_dirty = f->name != NULL && strstr(istr(f->name), ".$svsim_");
 
    for (int i = 0; i < nblocks; i++)
       irgen_block(g, mir_get_block(mu, i));

@@ -2313,37 +2313,53 @@ static void cgen_op_csel(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
    cgen_sext_result(obj, cgb, ir, result);
 }
 
-static bool cgen_direct_call(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
+static bool cgen_is_svsim_mark(cgen_block_t *cgb, jit_ir_t *ir)
 {
-#ifndef LLVM_HAS_OPAQUE_POINTERS
-   return false;
-#else
-   // The mark exit of --sv-engine=fast generated code is called for most
-   // stores that change a net: call the runtime function directly instead
-   // of through the entry of the intrinsic (which cannot fail or unwind)
+   if (ir->op != J_CALL)
+      return false;
+
    static ident_t svsim_mark_i = NULL;
    if (svsim_mark_i == NULL)
       svsim_mark_i = ident_new("__svsim_mark");
 
    jit_func_t *callee = jit_get_func(cgb->func->source->jit, ir->arg1.handle);
-   if (callee->name != svsim_mark_i)
-      return false;
+   return callee->name == svsim_mark_i;
+}
 
+#ifdef LLVM_HAS_OPAQUE_POINTERS
+// The mark exit of --sv-engine=fast generated code is called for most
+// stores that change a net: call the runtime function directly instead
+// of through the entry of the intrinsic (which cannot fail or unwind)
+static void cgen_svsim_mark_call(llvm_obj_t *obj, cgen_block_t *cgb,
+                                 LLVMValueRef ctx, LLVMValueRef local)
+{
    // The relocation slot of the callee is still allocated in the order of
    // the calls (jit_cache_prepare_slots)
    if (cgb->func->use_relocs)
       cgb->func->reloc_cursor++;
+
+   LLVMValueRef args[] = { ctx, local };
+   llvm_call_fn(obj, LLVM_SVSIM_MARK_FAST, args, ARRAY_LEN(args));
+}
+#endif
+
+static bool cgen_direct_call(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
+{
+#ifndef LLVM_HAS_OPAQUE_POINTERS
+   return false;
+#else
+   if (!cgen_is_svsim_mark(cgb, ir))
+      return false;
 
    LLVMTypeRef int64_type = obj->types[LLVM_INT64];
    LLVMValueRef ctx = LLVMBuildLoad2(obj->builder, int64_type,
                                      cgb->func->argcache[0], "");
    LLVMValueRef local = LLVMBuildLoad2(obj->builder, int64_type,
                                        cgb->func->argcache[1], "");
-   LLVMValueRef args[] = {
+   cgen_svsim_mark_call(
+      obj, cgb,
       LLVMBuildIntToPtr(obj->builder, ctx, obj->types[LLVM_PTR], ""),
-      LLVMBuildTrunc(obj->builder, local, obj->types[LLVM_INT32], ""),
-   };
-   llvm_call_fn(obj, LLVM_SVSIM_MARK_FAST, args, ARRAY_LEN(args));
+      LLVMBuildTrunc(obj->builder, local, obj->types[LLVM_INT32], ""));
 
    // The intrinsic's result
    LLVMBuildStore(obj->builder, llvm_int64(obj, 0), cgb->func->argcache[0]);
@@ -3223,6 +3239,22 @@ static int cgen_fuse_ir(llvm_obj_t *obj, cgen_block_t *cgb, jit_ir_t *ir)
       if (exit->arg1.int64 != nsend)
          return 0;   // Arguments out of order
    }
+
+#ifdef LLVM_HAS_OPAQUE_POINTERS
+   if (nsend == 2 && cgen_is_svsim_mark(cgb, exit)) {
+      // A mark exit takes its arguments in registers: no store of them to
+      // the argument array and of the unused result (the one that a
+      // following recv reads is kept)
+      LLVMValueRef ctx = cgen_coerce_value(obj, cgb, ir[0].arg2, LLVM_PTR);
+      LLVMValueRef local = cgen_coerce_value(obj, cgb, ir[1].arg2, LLVM_INT32);
+      cgen_svsim_mark_call(obj, cgb, ctx, local);
+
+      if (exit[1].op == J_RECV)
+         LLVMBuildStore(obj->builder, llvm_int64(obj, 0),
+                        cgb->func->argcache[0]);
+      return nsend;
+   }
+#endif
 
    if (exit->op != MACRO_EXIT)
       return 0;
