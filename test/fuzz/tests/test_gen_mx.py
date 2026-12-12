@@ -275,6 +275,18 @@ class TestBaselineOtherTiers(unittest.TestCase):
         self.assertFalse(any(s.startswith("l1-report/default") or
                              "islands-vs" in s for s in v.signatures(True)))
 
+    def test_rebase_text(self):
+        def tools(path):
+            b = run.Build.__new__(run.Build)
+            b.path = path
+            return run.Tools(b)
+        cur, base = tools("/x/new"), tools("/x/old")
+        self.assertEqual(run.rebase_text(
+            "** Note: loading plugin /x/old/lib/vhpi_test.so\n", base, cur),
+            "** Note: loading plugin /x/new/lib/vhpi_test.so\n")
+        self.assertEqual(run.rebase_text("x /x/older/y", base, cur),
+                         "x /x/older/y")
+
     def test_baseline_names(self):
         t = run.Tools(run.Build.__new__(run.Build))
         self.assertEqual(run.baseline_names(t, ["ref", "default"]), ["ref"])

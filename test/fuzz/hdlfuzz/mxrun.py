@@ -262,6 +262,7 @@ def run_case(tools, case, names=None, workdir=None):
         for n in bnames:
             r = run_cfg(base, case, n, os.path.join(workdir, "base"))
             r.config = "base." + n
+            r.text = run.rebase_text(r.text, tools.baseline, tools)
             out["base." + n] = r
     return out
 

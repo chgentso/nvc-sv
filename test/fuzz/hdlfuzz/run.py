@@ -865,8 +865,19 @@ def run_baseline(tools: Tools, case, config_names, workdir, configs):
         else:
             r = run_nvc(base, case, cfg, bdir, elab_done)
         r.config = "base." + name
+        r.text = rebase_text(r.text, base, tools)
         out[r.config] = r
     return out
+
+
+def rebase_text(text, base, tools):
+    """Output of the baseline build with its build directory written as
+    the current build's ("loading plugin <build>/lib/vhpi_test.so" is not
+    a behaviour change)."""
+    if not text or base.build.path == tools.build.path:
+        return text
+    return text.replace(base.build.path + os.sep,
+                        tools.build.path + os.sep)
 
 
 def island_stats(tools: Tools, case, workdir):
