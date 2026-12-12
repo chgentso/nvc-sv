@@ -4037,3 +4037,5 @@ vlog_alias_err1 shell
 vpi_alias1      verilog,vpi
 vlog_alias2     shell
 vpi_alias2      verilog,vpi
+vlog_alias_href1 shell
+mixed_alias1    shell

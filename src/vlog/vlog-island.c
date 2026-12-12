@@ -1508,6 +1508,11 @@ static void prescan_external_and_drivers(analyze_ctx_t *ctx)
       sig_meta_t *s = &(ctx->sigs[i]);
       if (s->is_gen_local)
          continue;
+      if (vlog_kind(s->decl) == V_NET_DECL
+          && vlog_lower_is_href_inout(s->decl)) {
+         s->ext_written = true;
+         s->driver_count++;
+      }
       if (vlog_kind(s->decl) == V_NET_DECL && vlog_has_value(s->decl)) {
          if (!s->is_input_port)
             s->driver_count++;

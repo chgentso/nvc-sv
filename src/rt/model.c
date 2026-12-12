@@ -420,6 +420,7 @@ typedef struct _rt_model {
    A(sva_t *)         sva_verify_active;
    A(rt_net_alias_t)  net_aliases;
    hset_t            *alias_hubs;
+   hash_t            *conv_pairs;
    bool               net_aliases_finalized;
    bool               checker_verify;
    rt_s0_stats_t     *s0_stats;
@@ -1474,6 +1475,8 @@ void model_free(rt_model_t *m)
    ACLEAR(m->net_aliases);
    if (m->alias_hubs != NULL)
       hset_free(m->alias_hubs);
+   if (m->conv_pairs != NULL)
+      hash_free(m->conv_pairs);
    ename_free_cache(m);
    hash_free(m->ctx_scopes);
    hash_free(m->scopes);
@@ -4653,8 +4656,6 @@ void model_reset(rt_model_t *m)
    assert(!m->was_reset);
    m->was_reset = true;
 
-   model_finalize_net_aliases(m, true);
-
    // Re-read options as these may have changed
    m->stop_delta = opt_get_int(OPT_STOP_DELTA);
    m->shuffle    = opt_get_int(OPT_SHUFFLE_PROCS);
@@ -4692,6 +4693,8 @@ void model_reset(rt_model_t *m)
       rorder_window_end();
       return;   // Error in intialisation
    }
+
+   model_finalize_net_aliases(m, true);
 
    m->mt_sva_enabled = (opt_get_int(OPT_SIM_THREADS) > 1);
 
@@ -11207,16 +11210,35 @@ void x_sched_active(sig_shared_t *ss, uint32_t offset, int32_t count)
    if (obj->kind == W_PROC)
       proc_pin_forever(container_of(obj, rt_proc_t, wakeable));
 
+   const bool is_paired_conv = obj->kind == W_PROC && m->conv_pairs != NULL
+      && hash_get(m->conv_pairs, container_of(obj, rt_proc_t, wakeable)) != NULL;
+
    rt_nexus_t *n = split_nexus(m, s, offset, count);
    for (; count > 0; n = n->chain) {
+      rt_nexus_t *target = n;
+      if (is_paired_conv) {
+         while (target->flags & NET_F_INOUT) {
+            rt_nexus_t *up = NULL;
+            for (rt_source_t *o = target->outputs; o; o = o->chain_output) {
+               if (o->tag == SOURCE_PORT) {
+                  up = o->u.port.output;
+                  break;
+               }
+            }
+            if (up == NULL)
+               break;
+            target = up;
+         }
+      }
+
       // TODO: it would be better to use a separate pending list for this
       rt_source_t *src = static_alloc(m, sizeof(rt_source_t));
       src->tag          = SOURCE_ACTIVE;
-      src->chain_output = n->outputs;
+      src->chain_output = target->outputs;
       src->u.wakeable   = obj;
 
-      n->flags |= NET_F_EFFECTIVE;
-      n->outputs = src;
+      target->flags |= NET_F_EFFECTIVE;
+      target->outputs = src;
 
       count -= n->width;
       assert(count >= 0);
@@ -11681,6 +11703,33 @@ static rt_signal_t *create_alias_hub_signal(rt_model_t *m, uint32_t count,
    return s;
 }
 
+static void alias_canonicalize_bit(rt_signal_t **sig, uint32_t *bit)
+{
+   for (;;) {
+      rt_signal_t *s = *sig;
+      const uint32_t b = *bit;
+      rt_nexus_t *nx = &(s->nexus);
+      while (nx != NULL && b >= nx->offset + nx->width)
+         nx = nx->chain;
+
+      if (nx == NULL || !(nx->flags & NET_F_INOUT))
+         break;
+
+      rt_nexus_t *up = NULL;
+      for (rt_source_t *o = nx->outputs; o; o = o->chain_output) {
+         if (o->tag == SOURCE_PORT) {
+            up = o->u.port.output;
+            break;
+         }
+      }
+      if (up == NULL || up->size != nx->size)
+         break;
+
+      *sig = up->signal;
+      *bit = up->offset + (b - nx->offset);
+   }
+}
+
 void model_finalize_net_aliases(rt_model_t *m, bool wire_up)
 {
    if (m->net_aliases.count == 0 || m->net_aliases_finalized)
@@ -11728,12 +11777,18 @@ void model_finalize_net_aliases(rt_model_t *m, bool wire_up)
       assert(e->off_b + e->count <= e->sig_b->shared.size);
 
       for (uint32_t k = 0; k < e->count; k++) {
+         rt_signal_t *sa = e->sig_a;
+         uint32_t ba = e->off_a + k;
+         alias_canonicalize_bit(&sa, &ba);
+
+         rt_signal_t *sb = e->sig_b;
+         uint32_t bb = e->off_b + k;
+         alias_canonicalize_bit(&sb, &bb);
+
          const uint32_t na = alias_ht_get_or_add(
-            ht, ht_cap - 1, nodes, uf_parent, uf_rank, &nnodes,
-            e->sig_a, e->off_a + k);
+            ht, ht_cap - 1, nodes, uf_parent, uf_rank, &nnodes, sa, ba);
          const uint32_t nb = alias_ht_get_or_add(
-            ht, ht_cap - 1, nodes, uf_parent, uf_rank, &nnodes,
-            e->sig_b, e->off_b + k);
+            ht, ht_cap - 1, nodes, uf_parent, uf_rank, &nnodes, sb, bb);
 
          const uint32_t ra = alias_uf_find(uf_parent, na);
          const uint32_t rb = alias_uf_find(uf_parent, nb);
@@ -11879,6 +11934,25 @@ void model_finalize_net_aliases(rt_model_t *m, bool wire_up)
          x_map_signal(&sig->shared, start_bit, &hub->shared, start_slot,
                       run_len);
 
+         // Forward any SOURCE_ACTIVE listeners (e.g. mixed-language inout
+         // converters) from member nexuses onto the hub nexus
+         rt_nexus_t *sn = split_nexus(m, sig, start_bit, run_len);
+         rt_nexus_t *hn = split_nexus(m, hub, start_slot, run_len);
+         for (uint32_t rem = run_len; rem > 0; sn = sn->chain, hn = hn->chain) {
+            rt_source_t **pp = &(sn->outputs);
+            while (*pp != NULL) {
+               rt_source_t *o = *pp;
+               if (o->tag == SOURCE_ACTIVE) {
+                  *pp = o->chain_output;
+                  o->chain_output = hn->outputs;
+                  hn->outputs = o;
+               }
+               else
+                  pp = &(o->chain_output);
+            }
+            rem -= sn->width;
+         }
+
          i += run_len;
       }
    }
@@ -12019,6 +12093,106 @@ bool x_driving(sig_shared_t *ss, uint32_t offset, int32_t count)
    return ntotal == ndriving;
 }
 
+typedef A(const uint8_t *) driver_vals_t;
+
+static void collect_drivers_excl(rt_nexus_t *n, rt_proc_t *exclude_proc,
+                                 driver_vals_t *vals)
+{
+   if (n->n_sources == 0)
+      return;
+
+   for (rt_source_t *s = &(n->sources); s; s = s->chain_input) {
+      switch (s->tag) {
+      case SOURCE_DRIVER:
+         if (s->u.driver.proc == exclude_proc || s->disconnected)
+            continue;
+         APUSH(*vals, value_ptr(n, &(s->u.driver.waveforms.value)));
+         break;
+      case SOURCE_PORT:
+         collect_drivers_excl(s->u.port.input, exclude_proc, vals);
+         break;
+      default:
+         break;
+      }
+   }
+}
+
+static void *resolve_excluding_proc(rt_model_t *m, rt_signal_t *s,
+                                    uint32_t offset, int32_t count,
+                                    rt_proc_t *exclude_proc)
+{
+   rt_nexus_t *n = split_nexus(m, s, offset, count);
+   uint8_t *result = tlab_alloc(model_thread(m)->tlab,
+                                (size_t)count * n->size);
+   uint8_t *p = result;
+
+   driver_vals_t vals = AINIT;
+
+   for (; count > 0; n = n->chain) {
+      const size_t valuesz = (size_t)n->width * n->size;
+
+      rt_nexus_t *root = n;
+      while (root->flags & NET_F_INOUT) {
+         rt_nexus_t *up = NULL;
+         for (rt_source_t *o = root->outputs; o; o = o->chain_output) {
+            if (o->tag == SOURCE_PORT) {
+               up = o->u.port.output;
+               break;
+            }
+         }
+         if (up == NULL)
+            break;
+         root = up;
+      }
+
+      if (root->flags & NET_F_FORCED) {
+         memcpy(p, nexus_effective(root), valuesz);
+      }
+      else {
+         vals.count = 0;
+         collect_drivers_excl(root, exclude_proc, &vals);
+
+         res_memo_t *r = root->signal->resolution;
+         if (vals.count == 0) {
+            const uint8_t *init = nexus_initial(root);
+            if (!(root->flags & NET_F_R_IDENT) && root->size == 1) {
+               for (size_t j = 0; j < valuesz; j++)
+                  p[j] = (init[j] == 0 /* 'U' */) ? 4 /* 'Z' */ : init[j];
+            }
+            else
+               memcpy(p, init, valuesz);
+         }
+         else if (vals.count == 1) {
+            if ((root->flags & NET_F_R_IDENT) || r == NULL)
+               memcpy(p, vals.items[0], valuesz);
+            else if (r->flags & R_MEMO) {
+               for (int j = 0; j < root->width; j++)
+                  p[j] = r->tab1[vals.items[0][j]];
+            }
+            else
+               memcpy(p, vals.items[0], valuesz);
+         }
+         else if (r != NULL && (r->flags & R_MEMO)) {
+            for (int j = 0; j < root->width; j++) {
+               uint8_t acc = r->tab2[vals.items[0][j]][vals.items[1][j]];
+               for (unsigned k = 2; k < vals.count; k++)
+                  acc = r->tab2[acc][vals.items[k][j]];
+               p[j] = acc;
+            }
+         }
+         else
+            memcpy(p, nexus_effective(root), valuesz);
+      }
+
+      p += valuesz;
+      count -= n->width;
+      assert(count >= 0);
+   }
+
+   ACLEAR(vals);
+   return result;
+}
+
 void *x_driving_value(sig_shared_t *ss, uint32_t offset, int32_t count)
 {
    rt_signal_t *s = container_of(ss, rt_signal_t, shared);
@@ -12032,6 +12206,11 @@ void *x_driving_value(sig_shared_t *ss, uint32_t offset, int32_t count)
 
    rt_proc_t *proc = get_active_proc();
    if (proc->wakeable.reschedule) {   // Called in output conversion
+      if (m->conv_pairs != NULL) {
+         rt_proc_t *paired = hash_get(m->conv_pairs, proc);
+         if (paired != NULL)
+            return resolve_excluding_proc(m, s, offset, count, paired);
+      }
       if (n->flags & NET_F_EFFECTIVE)
          return nexus_driving(n);
       else
@@ -12194,6 +12373,9 @@ static void put_driver_proc(rt_model_t *m, rt_proc_t *proc, rt_signal_t *s,
       APUSH(m->init_events, ev);
    }
 
+   const bool is_paired_conv = proc != NULL && proc->wakeable.reschedule
+      && m->conv_pairs != NULL && hash_get(m->conv_pairs, proc) != NULL;
+
    rt_nexus_t *n = split_nexus(m, s, offset, count);
    const char *vptr = values;
    for (; count > 0; n = n->chain) {
@@ -12202,6 +12384,13 @@ static void put_driver_proc(rt_model_t *m, rt_proc_t *proc, rt_signal_t *s,
 
       rt_source_t *d = find_driver(n, proc);
       assert(d != NULL);
+
+      if (is_paired_conv && d->u.driver.waveforms.next == NULL
+          && cmp_bytes(value_ptr(n, &d->u.driver.waveforms.value),
+                       vptr, n->size * n->width)) {
+         vptr += n->size * n->width;
+         continue;
+      }
 
       // Delete any pending transactions
       for (waveform_t *it = d->u.driver.waveforms.next, *tmp = it;
@@ -12438,6 +12627,19 @@ void x_process_init(const ffi_closure_t *closure, tree_t where)
    p->wakeable.delayed   = false;
 
    setup_process(m, p, tb_get(tb));
+
+   if (p->wakeable.reschedule && tree_kind(p->where) == T_PARAM
+       && s->procs.count > 0
+       && strstr(istr(p->name), "$verilog_convert_") != NULL) {
+      rt_proc_t *prev = s->procs.items[s->procs.count - 1];
+      if (prev->wakeable.reschedule && prev->where == p->where
+          && strstr(istr(prev->name), "$verilog_convert_") != NULL) {
+         if (m->conv_pairs == NULL)
+            m->conv_pairs = hash_new(16);
+         hash_put(m->conv_pairs, prev, p);
+         hash_put(m->conv_pairs, p, prev);
+      }
+   }
 
    APUSH(s->procs, p);
 }

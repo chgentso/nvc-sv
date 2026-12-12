@@ -445,6 +445,9 @@ static mir_value_t vlog_lower_net_delay(vlog_gen_t *g, vlog_node_t ctrl,
 static vlog_node_t vlog_assign_delay(vlog_node_t v);
 static vlog_node_t vlog_decl_delay(vlog_node_t v);
 static void vlog_lower_deferred(mir_unit_t *mu, object_t *obj);
+static void vlog_emit_alias_net(vlog_gen_t *g, mir_value_t sig_a,
+                                mir_value_t sig_b, int count, unsigned flags,
+                                tree_t wrap);
 static void vlog_lower_port_paths(vlog_gen_t *g, vlog_node_t map);
 static void vlog_lower_port_xinit(vlog_gen_t *g, vlog_node_t v);
 static void vlog_lower_cleanup(vlog_gen_t *g);
@@ -635,6 +638,7 @@ static vlog_node_t vlog_struct_nettype_of(vlog_node_t decl);
 static bool vlog_lower_struct_net_driver(vlog_gen_t *g, vlog_node_t v);
 static void vlog_lower_struct_net_process(vlog_gen_t *g, vlog_node_t v);
 static hset_t *sv_multi_driver_nets = NULL;
+static hset_t *sv_href_inout_nets = NULL;
 static hset_t *sv_assigned_nets = NULL;   // Continuous assignment targets
 static hset_t *sv_forced_decls = NULL;
 static hset_t *sv_scanned_driver_bodies = NULL;
@@ -42927,8 +42931,8 @@ static void vlog_lower_port_map(vlog_gen_t *g, vlog_node_t v)
 
             mir_value_t dst = mir_build_array_ref(g->mu, lvalue.obj,
                                                   lvalue.dst_offset);
-            mir_value_t count = mir_const(g->mu, t_offset, lvalue.size);
-            mir_build_map_signal(g->mu, signal, dst, count);
+            vlog_emit_alias_net(g, signal, dst, lvalue.size,
+                                NET_ALIAS_F_PORT_EXPR, NULL);
             mir_build_return(g->mu, MIR_NULL_VALUE);
 
             mir_set_cursor(g->mu, start_bb, MIR_APPEND);
@@ -44846,6 +44850,10 @@ static void vlog_reset_driver_sets(void)
       hset_free(sv_multi_driver_nets);
       sv_multi_driver_nets = NULL;
    }
+   if (sv_href_inout_nets != NULL) {
+      hset_free(sv_href_inout_nets);
+      sv_href_inout_nets = NULL;
+   }
    if (sv_assigned_nets != NULL) {
       hset_free(sv_assigned_nets);
       sv_assigned_nets = NULL;
@@ -46480,8 +46488,37 @@ static void vlog_href_watch_conn(vlog_node_t value, vlog_node_t mod,
       vlog_visit(value, vlog_href_watched_cb, NULL);
 }
 
+static void vlog_href_inout_cb(vlog_node_t v, void *ctx)
+{
+   if (vlog_kind(v) == V_HIER_REF && vlog_has_ref(v)) {
+      vlog_node_t d = vlog_unwrap_port_decl(vlog_ref(v));
+      if (d != NULL && vlog_kind(d) == V_NET_DECL) {
+         if (sv_multi_driver_nets != NULL)
+            hset_insert(sv_multi_driver_nets, d);
+         if (sv_href_inout_nets != NULL)
+            hset_insert(sv_href_inout_nets, d);
+         if (sv_watched_nets != NULL)
+            hset_insert(sv_watched_nets, d);
+      }
+   }
+}
+
 static void vlog_href_watchers_walk(tree_t b, hset_t *seen)
 {
+   const int ndecls = tree_decls(b);
+   for (int i = 1; i < ndecls; i++) {
+      tree_t d = tree_decl(b, i);
+      if (tree_kind(d) != T_VERILOG)
+         continue;
+      vlog_node_t v = tree_vlog(d);
+      if (vlog_kind(v) == V_PORT_MAP && vlog_has_ref(v)) {
+         vlog_node_t port = vlog_ref(v);
+         if (vlog_kind(port) == V_PORT_DECL
+             && vlog_subkind(port) == V_PORT_INOUT)
+            vlog_visit(vlog_value(v), vlog_href_inout_cb, NULL);
+      }
+   }
+
    tree_t hier = tree_decl(b, 0);
    if (tree_kind(hier) == T_HIER && tree_subkind(hier) == T_VERILOG
        && tree_has_ref(hier) && tree_kind(tree_ref(hier)) == T_VERILOG) {
@@ -46522,6 +46559,10 @@ static void vlog_find_href_watched_nets(void)
 
    if (sv_watched_nets == NULL)
       sv_watched_nets = hset_new(64);
+   if (sv_multi_driver_nets == NULL)
+      sv_multi_driver_nets = hset_new(64);
+   if (sv_href_inout_nets == NULL)
+      sv_href_inout_nets = hset_new(64);
 
    hset_t *seen = hset_new(64);
    const int ntops = tree_stmts(top);
@@ -46805,6 +46846,14 @@ bool vlog_lower_is_const_var(vlog_node_t decl)
    return sv_const_vars != NULL && hset_contains(sv_const_vars, decl);
 }
 
+bool vlog_lower_is_href_inout(vlog_node_t decl)
+{
+   SCOPED_LOCK(sv_driver_lock);
+   vlog_find_href_watched_nets();
+   return sv_href_inout_nets != NULL
+      && hset_contains(sv_href_inout_nets, decl);
+}
+
 static vlog_select_t vlog_lower_const_var(vlog_gen_t *g, vlog_node_t decl)
 {
    // The value of a variable that is never written, see above
@@ -46918,6 +46967,8 @@ static void vlog_find_multi_driver_nets(mir_context_t *mc, vlog_node_t body)
       sv_driven_input_ports = hset_new(64);
    if (sv_watched_nets == NULL)
       sv_watched_nets = hset_new(64);
+
+   vlog_find_href_watched_nets();
 
    // vlog_lower_block runs with find_mod == NULL: skip re-scanning a body
    // already analysed in vlog_lower_instance with module directions bound
@@ -48983,8 +49034,7 @@ static void vlog_lower_converter(mir_unit_t *mu, tree_t cf,
          out_count = mir_build_uarray_len(mu, out, 0);
       }
 
-      if (mode != CONV_INOUT_IN)
-         mir_build_drive_signal(mu, out_nets, out_count);
+      mir_build_drive_signal(mu, out_nets, out_count);
 
       mir_value_t in_nets = in, in_count = mir_const(mu, t_offset, 1);
       if (mir_is(mu, in, MIR_TYPE_UARRAY)) {
@@ -48992,13 +49042,10 @@ static void vlog_lower_converter(mir_unit_t *mu, tree_t cf,
          in_count = mir_build_uarray_len(mu, in, 0);
       }
 
-      if (mode == CONV_INOUT_OUT)
+      if (mode == CONV_INOUT_OUT || mode == CONV_INOUT_IN)
          mir_build_sched_active(mu, in_nets, in_count);
       else
          mir_build_sched_event(mu, in_nets, in_count);
-
-      if (mode == CONV_INOUT_IN)
-         mir_build_sched_event(mu, out_nets, out_count);
 
       mir_build_return(mu, MIR_NULL_VALUE);
    }
@@ -49022,7 +49069,7 @@ static void vlog_lower_converter(mir_unit_t *mu, tree_t cf,
    }
 
    mir_value_t resolved;
-   if (mode == CONV_INOUT_OUT)
+   if (mode == CONV_INOUT_OUT || mode == CONV_INOUT_IN)
       resolved = mir_build_driving_value(mu, in, count);
    else
       resolved = mir_build_resolved(mu, in);
@@ -49051,10 +49098,7 @@ static void vlog_lower_converter(mir_unit_t *mu, tree_t cf,
    if (mir_is(mu, out, MIR_TYPE_UARRAY))
       out = mir_build_unwrap(mu, out);
 
-   if (mode == CONV_INOUT_IN)
-      mir_build_deposit_signal(mu, out, count, result);
-   else
-      mir_build_put_driver(mu, out, count, result);
+   mir_build_put_driver(mu, out, count, result);
 
    mir_build_wait(mu, start_bb);
 
