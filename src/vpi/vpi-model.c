@@ -4734,10 +4734,14 @@ static bool vpi_value_decl(c_abstractDecl *d, p_vpi_value value_p)
                const uint8_t v =
                   ((const uint8_t *)signal_value(s) + off)[d->size - 1];
                st.logic = lmap[v & 3];
-               st.s0 = smap[STRENGTH0(v)];
-               st.s1 = smap[STRENGTH1(v)];
                if (st.logic == vpiZ)
                   st.s0 = st.s1 = vpiHiZ;
+               else if ((v >> 2) == 0)
+                  st.s0 = st.s1 = vpiStrongDrive;
+               else {
+                  st.s0 = smap[STRENGTH0(v)];
+                  st.s1 = smap[STRENGTH1(v)];
+               }
                value_p->value.strength = &st;
                return true;
             }
