@@ -45,15 +45,9 @@ with a small example.
   comparison and conditional expressions of the genvar (a function call, a concatenation, ...) is a sorry
   ("the value of this parameter of a generate block shared by the iterations of a loop cannot be found from
   outside the block").  `NVC_GEN_SHARE=off` compiles each iteration on its own and avoids it.
-- A port expression naming an inout port (`module m(.P({a, b}), .Q(c[1:0]))`) is a sorry ("partial or complex net alias
-  is not supported") when it has a select or a concatenation, and a module whose two ports are the same net
-  (`module alias(.PLUS(w), .MINUS(w)); inout w;`) is a sorry ("aliasing two ports together is not supported"):
-  the two parent nets cannot be merged yet.
 - Bidirectional pass switches `tran`, `rtran`, `tranif0`, `tranif1`, `rtranif0` and `rtranif1` (IEEE 1800-2017
   28.8) are a sorry ("switch primitives are not supported").  The MOS switches (`nmos`, `pmos`, `cmos` and the
   resistive forms) and `pullup`/`pulldown` are supported.
-- A net alias of part of a net (`alias a[3:0] = b[7:4];`, IEEE 1800-2017 10.11) is a sorry; aliases of whole nets
-  of the same width are supported.
 - Separate rise, fall and turn-off delays (`assign #(1, 2, 3) y = d;`) on a net wider than one bit are a sorry.
 - An array of queues or dynamic arrays with more than one fixed-size unpacked dimension (`int q[2][2][$]`) is a
   sorry.
