@@ -4030,3 +4030,5 @@ mixed_bind1     shell
 vlog_upcall1    verilog,gold
 vlog_upcall2    shell
 vlog_evtrig1    verilog,gold
+vlog_portexpr2  verilog,gold
+vlog_portexpr3  shell

@@ -30746,12 +30746,12 @@ static bool bind_port_expr(vlog_node_t expr, vlog_node_t mod,
 
    vlog_set_ref(expr, d);
 
-   if (vlog_subkind(d) == V_PORT_INOUT || vlog_subkind(d) == V_PORT_REF) {
-      error_at(vlog_loc(expr), "sorry, %s ports in port expressions are not "
-               "supported", vlog_subkind(d) == V_PORT_REF ? "ref" : "inout");
+   if (vlog_subkind(d) == V_PORT_REF) {
+      error_at(vlog_loc(expr), "sorry, ref ports in port expressions are not "
+               "supported");
       return false;
    }
-   else if (*dir != V_PORT_INOUT && *dir != vlog_subkind(d)) {
+   else if (*dir != V_PORT_REF && *dir != vlog_subkind(d)) {
       error_at(vlog_loc(expr), "all the names in a port expression must "
                "have the same direction");
       return false;
@@ -30900,11 +30900,12 @@ static void expand_port_exprs(vlog_node_t mod, unsigned first)
       ident_t name = vlog_ident(port);
       const loc_t *loc = vlog_loc(port);
 
-      v_port_kind_t dir = V_PORT_INOUT;   // Not yet known
+      v_port_kind_t dir = V_PORT_REF;   // Not yet known
       const bool ok = expr != NULL && bind_port_expr(expr, mod, &dir);
 
       vlog_node_t decl = vlog_new(V_PORT_DECL);
-      vlog_set_subkind(decl, dir == V_PORT_OUTPUT ? dir : V_PORT_INPUT);
+      vlog_set_subkind(decl, dir == V_PORT_OUTPUT || dir == V_PORT_INOUT
+                       ? dir : V_PORT_INPUT);
       vlog_set_ident(decl, name);
       vlog_set_ident2(decl, name);
       vlog_set_type(decl, ok ? port_expr_type(expr, decl) : logic_type());
@@ -30929,6 +30930,20 @@ static void expand_port_exprs(vlog_node_t mod, unsigned first)
       vlog_set_ident(ref, name);
       vlog_set_ref(ref, decl);
       vlog_set_loc(ref, loc);
+
+      if (dir == V_PORT_INOUT) {
+         // The port is the same net as the names in the expression (the
+         // directions: this is a switch so the connection also works for
+         // gives a "sorry" when lowering)
+         vlog_node_t alias = vlog_new(V_GATE_INST);
+         vlog_set_subkind(alias, V_GATE_ALIAS);
+         vlog_set_ident(alias, ident_uniq("alias"));
+         vlog_set_target(alias, ref);
+         vlog_add_param(alias, expr);
+         vlog_set_loc(alias, loc);
+         vlog_add_stmt(mod, alias);
+         continue;
+      }
 
       vlog_node_t assign = vlog_new(V_ASSIGN);
       vlog_set_ident(assign, default_label("assign"));
