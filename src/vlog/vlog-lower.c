@@ -24543,6 +24543,11 @@ static mir_value_t vlog_lower_method_call(vlog_gen_t *g, vlog_node_t v)
 
       vlog_node_t decl = vlog_ref(prefix);
 
+      if (vlog_kind(vlog_value(prefix)) == V_MOD_REF
+          && !vlog_has_ref(vlog_value(prefix))
+          && vlog_ident(vlog_value(prefix)) == ident_new("$unit"))
+         return vlog_lower_subr_call(g, decl, v, MIR_NULL_VALUE, false);
+
       mir_type_t t_ctx = mir_context_type(g->mu, vlog_ident2(decl));
       mir_value_t ptr = vlog_bind_hier(g, prefix, t_ctx, MIR_NULL_STAMP);
       return vlog_lower_subr_call(g, decl, v, mir_build_load(g->mu, ptr), true);

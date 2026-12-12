@@ -13473,6 +13473,53 @@ static vlog_node_t elab_hier_ref_variable(vlog_node_t v,
    return NULL;
 }
 
+static vlog_node_t elab_find_unit_subr(ident_t unit_prefix, ident_t name)
+{
+   // IEEE 1800-2017 23.8.1: before searching enclosing instances, look in
+   // the complete compilation unit of the reference (including subroutines
+   // declared or explicitly imported after the module, 26.3).
+   ident_t lib_id = ident_until(unit_prefix, '.');
+   lib_t lib = lib_id != NULL ? lib_find(lib_id) : NULL;
+   if (lib == NULL)
+      return NULL;
+
+   for (int i = 1; ; i++) {
+      ident_t ns_name = ident_sprintf("%s$%d", istr(unit_prefix), i);
+      object_t *obj = lib_get_generic(lib, ns_name, NULL);
+      if (obj == NULL)
+         break;
+
+      vlog_node_t ns = vlog_from_object(obj);
+      if (ns == NULL || vlog_kind(ns) != V_NAMESPACE)
+         continue;
+
+      const int ndecls = vlog_decls(ns);
+      for (int j = 0; j < ndecls; j++) {
+         vlog_node_t d = vlog_decl(ns, j);
+         switch (vlog_kind(d)) {
+         case V_FUNC_DECL:
+         case V_TASK_DECL:
+            if (vlog_ident(d) == name)
+               return d;
+            break;
+         case V_IMPORT_DECL:
+            if (vlog_has_ident(d) && vlog_ident(d) == name
+                && vlog_has_ref(d)) {
+               vlog_node_t m = vlog_scope_member(vlog_ref(d), name);
+               if (m != NULL && (vlog_kind(m) == V_FUNC_DECL
+                                 || vlog_kind(m) == V_TASK_DECL))
+                  return m;
+            }
+            break;
+         default:
+            break;
+         }
+      }
+   }
+
+   return NULL;
+}
+
 static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
 {
    elab_href_ctx_t *hctx = arg;
@@ -13547,6 +13594,10 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
    else if (vlog_has_ref(v) && vlog_kind(vlog_ref(v)) == V_VAR_DECL
             && (vlog_flags(vlog_ref(v)) & VLOG_F_VHDL_PATH))
       return v;
+   else if (vlog_has_ref(v) && vlog_kind(vlog_value(v)) == V_MOD_REF
+            && !vlog_has_ref(vlog_value(v))
+            && vlog_ident(vlog_value(v)) == ident_new("$unit"))
+      return v;
 
    if (vlog_ident(v) == ident_new("$global_clock$v") && !vlog_has_ref(v)) {
       // The global clocking of this instance or the closest enclosing one
@@ -13572,9 +13623,23 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
    }
 
    if (vlog_kind(vlog_value(v)) == V_MOD_REF && !vlog_has_ref(vlog_value(v))
-       && vlog_ident(vlog_value(v)) == ident_new("$upward")) {
+       && ident_starts_with(vlog_ident(vlog_value(v)), ident_new("$upward:"))) {
+      // IEEE 1800-2017 23.8.1: search the complete compilation unit of the
+      // reference before searching enclosing instances
+      ident_t unit_prefix = ident_new(istr(vlog_ident(vlog_value(v))) + 8);
+      vlog_node_t ud = elab_find_unit_subr(unit_prefix, vlog_ident(v));
+      if (ud != NULL) {
+         vlog_node_t mr = vlog_new(V_MOD_REF);
+         vlog_set_ident(mr, ident_new("$unit"));
+         vlog_set_loc(mr, vlog_loc(v));
+         vlog_set_value(v, mr);
+         vlog_set_ref(v, ud);
+         return v;
+      }
+
       // A subroutine called by its simple name which is not declared in
-      // the module is looked for in the instances above (1800-2017 23.8)
+      // the module or its compilation unit is looked for in the instances
+      // above (1800-2017 23.8, 23.8.1)
       tree_t found = NULL;
       for (tree_t it = hash_get(hctx->parents, hctx->where);
            it != NULL && found == NULL; it = hash_get(hctx->parents, it)) {

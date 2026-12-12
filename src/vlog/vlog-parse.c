@@ -71,6 +71,7 @@ static A(pending_attr_t) pending_attrs = AINIT;
 static vlog_node_t      last_modport;
 static vlog_node_t      atom_types[DT_BIT + 1];
 static unsigned         next_namespace;
+static ident_t          unit_ns_prefix;
 static uint64_t         time_scale;
 static unsigned         time_precision_log10;
 static bool             time_unscaled;
@@ -30014,18 +30015,31 @@ static vlog_node_t sample_action_cb(vlog_node_t v, void *ctx)
    return v;
 }
 
+static ident_t current_unit_ns_prefix(const loc_t *loc)
+{
+   if (unit_ns_prefix == NULL) {
+      char hash[SHA_HEX_LEN];
+      get_hex_hash(loc_file_str(loc) ?: "", hash);
+      unit_ns_prefix = ident_prefix(lib_name(lib_work()), ident_new(hash), '.');
+   }
+   return unit_ns_prefix;
+}
+
 static vlog_node_t rewrite_upward_call_cb(vlog_node_t v, void *ctx)
 {
    // A call of a subroutine which is not declared in the module is a
-   // reference to one in an enclosing instance (1800-2017 section 23.8)
-   // which elaboration binds, in the same way as a hierarchical name
+   // reference to one in the compilation unit or an enclosing instance
+   // (1800-2017 sections 23.8, 23.8.1) which elaboration binds, in the
+   // same way as a hierarchical name
 
    if ((vlog_kind(v) != V_USER_FCALL && vlog_kind(v) != V_USER_TCALL)
        || !vlog_symtab_is_upward(symtab, v))
       return v;
 
+   ident_t prefix = current_unit_ns_prefix(vlog_loc(v));
+
    vlog_node_t mr = vlog_new(V_MOD_REF);
-   vlog_set_ident(mr, ident_new("$upward"));
+   vlog_set_ident(mr, ident_sprintf("$upward:%s", istr(prefix)));
    vlog_set_loc(mr, vlog_loc(v));
 
    vlog_node_t h = vlog_new(V_HIER_REF);
@@ -32853,11 +32867,9 @@ static vlog_node_t p_description(void)
          vlog_node_t v = vlog_new(V_NAMESPACE);
          current_namespace = v;
 
-         char hash[SHA_HEX_LEN];
-         get_hex_hash(loc_file_str(&state.last_loc), hash);
-
-         ident_t name = ident_sprintf("%s$%d", hash, next_namespace++);
-         vlog_set_ident(v, ident_prefix(lib_name(lib_work()), name, '.'));
+         ident_t prefix = current_unit_ns_prefix(&state.last_loc);
+         ident_t name = ident_sprintf("%s$%d", istr(prefix), next_namespace++);
+         vlog_set_ident(v, name);
 
          param_kind = V_LOCALPARAM;
 
@@ -33127,6 +33139,7 @@ static vlog_node_t end_of_file(void)
       scope_leave();
       vlog_symtab_free(symtab);
       symtab = NULL;
+      unit_ns_prefix = NULL;
    }
    return NULL;
 }
@@ -33317,8 +33330,10 @@ void reset_verilog_parser(void)
    implicit_kind = V_NET_WIRE;
    last_attr = NULL;
    ACLEAR(pending_attrs);
-   if (!keep_unit)
+   if (!keep_unit) {
       next_namespace = 1;
+      unit_ns_prefix = NULL;
+   }
    time_scale = default_time_scale;
    time_precision_log10 = default_precision_log10;
    time_unscaled = default_unscaled;
