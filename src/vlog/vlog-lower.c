@@ -42749,7 +42749,7 @@ static bool vlog_lower_net_port_copy(vlog_gen_t *g, vlog_node_t v,
        || (!g->two_state && mir_get_class(g->mu, ti->type) != MIR_TYPE_VEC4))
       return false;
 
-   if (!is_input && vlog_subkind(v) == 0)
+   if (!is_input && !(vlog_subkind(v) & VLOG_PM_FROM_VHDL))
       return false;
 
    if (vlog_kind(vlog_ref(vlog_ref(v))) != V_NET_DECL)
@@ -44085,7 +44085,7 @@ static void vlog_lower_port_paths(vlog_gen_t *g, vlog_node_t map)
    assert(vlog_kind(port) == V_PORT_DECL);
    assert(vlog_subkind(port) == V_PORT_OUTPUT);
 
-   const int sel = vlog_subkind(map);
+   const int sel = vlog_subkind(map) & VLOG_PM_DELAY_MASK;
 
    mir_type_t t_offset = mir_offset_type(g->mu);
    mir_type_t t_time = mir_time_type(g->mu);
@@ -55961,7 +55961,7 @@ static bool vlog_lower_path_stage(vlog_gen_t *g, const path_port_t *pp,
       }
    }
 
-   const int sel = vlog_subkind(map);
+   const int sel = vlog_subkind(map) & VLOG_PM_DELAY_MASK;
    const unsigned width = ti->size * vlog_size(port);
 
    A(vlog_node_t) path_nodes = AINIT;
@@ -58078,7 +58078,7 @@ static bool vlog_leaf_build_port_stage(vlog_node_t map, vlog_node_t port,
       return false;
 
    const int nparams = vlog_params(map);
-   const int delay_sel = vlog_subkind(map);
+   const int delay_sel = vlog_subkind(map) & VLOG_PM_DELAY_MASK;
 
    A(vlog_node_t) path_nodes = AINIT;
    for (int i = 0; i < nparams; i++) {

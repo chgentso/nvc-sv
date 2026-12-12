@@ -4334,7 +4334,7 @@ static void elab_verilog_ports(vlog_node_t inst, elab_instance_t *ei,
       vlog_set_loc(map, where);
 
       if (nocase)
-         vlog_set_subkind(map, 1);
+         vlog_set_subkind(map, VLOG_PM_FROM_VHDL);
       else
          elab_port_paths(map, port, i, ei->body, sdf_inst, ctx);
 

@@ -704,6 +704,11 @@ typedef enum {
    VLOG_GF_UPWARD_CALL = (1 << 1),
 } vlog_global_flags_t;
 
+// The subkind of a V_PORT_MAP: the --delay selection of its module paths
+// in the low bits and a flag for a port of a module instantiated from VHDL
+#define VLOG_PM_DELAY_MASK 3
+#define VLOG_PM_FROM_VHDL  4
+
 #define STRENGTH1(st) (((st) >> 5) & 7)
 #define STRENGTH0(st) (((st) >> 2) & 7)
 
