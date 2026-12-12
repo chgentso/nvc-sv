@@ -30032,13 +30032,13 @@ static vlog_node_t rewrite_upward_call_cb(vlog_node_t v, void *ctx)
    vlog_set_value(h, mr);
    vlog_set_ident(h, vlog_ident(v));
    vlog_set_loc(h, vlog_loc(v));
-   vlog_set_global_flags(h, VLOG_GF_HIER_REF);
+   vlog_set_global_flags(h, VLOG_GF_HIER_REF | VLOG_GF_UPWARD_CALL);
 
    vlog_node_t call = vlog_new(V_METHOD_CALL);
    vlog_set_value(call, h);
    vlog_set_ident(call, vlog_ident(v));
    vlog_set_loc(call, vlog_loc(v));
-   vlog_set_global_flags(call, VLOG_GF_HIER_REF);
+   vlog_set_global_flags(call, VLOG_GF_HIER_REF | VLOG_GF_UPWARD_CALL);
 
    const int nparams = vlog_params(v);
    for (int i = 0; i < nparams; i++)

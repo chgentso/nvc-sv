@@ -700,7 +700,8 @@ typedef enum {
 } vlog_modport_dir_t;
 
 typedef enum {
-   VLOG_GF_HIER_REF = (1 << 0),
+   VLOG_GF_HIER_REF    = (1 << 0),
+   VLOG_GF_UPWARD_CALL = (1 << 1),
 } vlog_global_flags_t;
 
 #define STRENGTH1(st) (((st) >> 5) & 7)

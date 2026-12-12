@@ -6844,6 +6844,10 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
    const bool has_ev_actuals = elab_has_event_actuals(mod, inst);
    const bool sel_bind = vlog_kind(mod) == V_MODULE
       && vlog_bind_is_selective(mod);
+   // An upward subroutine call binds per instance to the nearest
+   // enclosing scope declaring it (IEEE 1800-2017 23.8), so instances
+   // cannot share a body
+   const bool has_upward = (vlog_global_flags(mod) & VLOG_GF_UPWARD_CALL) != 0;
 
    uint64_t rparam_a[64], rparam_b[64];
    bool rparam_ov[64];
@@ -6852,7 +6856,8 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
    bool use_rparams = false;
 
    if (vlog_kind(mod) == V_MODULE && comp == NULL && entity == NULL
-       && !own_body && !has_iface_port && !has_ev_actuals && !sel_bind) {
+       && !own_body && !has_iface_port && !has_ev_actuals && !sel_bind
+       && !has_upward) {
       if (!mc->rparams_checked) {
          mc->rparam_mask = vlog_module_runtime_params(mod);
          mc->rparams_checked = true;
@@ -6868,7 +6873,7 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
 
    uint64_t want_d0_mask = 0;
    if (!sel_bind && !own_body && !has_ev_actuals && !has_iface_port
-       && comp == NULL && entity == NULL)
+       && !has_upward && comp == NULL && entity == NULL)
       want_d0_mask = elab_compute_inst_d0_mask(mod, inst, ndotted, ctx);
 
    ghash_t *inst_cache = use_rparams ? mc->shared_instances : mc->instances;
@@ -6887,7 +6892,7 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
       chain = cache_head;
       ei = NULL;
    }
-   else if (has_iface_port) {
+   else if (has_iface_port || has_upward) {
       chain = cache_head;
       ei = NULL;
    }
@@ -6975,7 +6980,7 @@ static void elab_verilog_module(tree_t comp, ident_t label, vlog_node_t mod,
          && (vlog_flags(mod) & VLOG_F_INTERFACE);
       ident_t key = NULL;
       elab_instance_t *shared = NULL;
-      if (is_iface) {
+      if (is_iface && !has_upward) {
          vlog_fold(body, ctx->mir, ctx->jit);
          folded = true;
 
@@ -13589,9 +13594,25 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
          return v;
       }
 
-      vlog_node_t mr = vlog_new(V_MOD_REF);
-      vlog_set_ident(mr, tree_ident(found));
-      vlog_set_loc(mr, vlog_loc(v));
+      // Build the full path from the root block down to found so that an
+      // intermediate scope with the same name cannot shadow it
+      tree_t path[64];
+      int npath = 0;
+      for (tree_t it = found; it != NULL && tree_kind(it) == T_BLOCK;
+           it = hash_get(hctx->parents, it)) {
+         assert(npath < ARRAY_LEN(path));
+         path[npath++] = it;
+      }
+
+      vlog_node_t mr = NULL;
+      for (int i = npath - 1; i >= 0; i--) {
+         vlog_node_t step = vlog_new(V_MOD_REF);
+         vlog_set_ident(step, tree_ident(path[i]));
+         vlog_set_loc(step, vlog_loc(v));
+         if (mr != NULL)
+            vlog_set_value(step, mr);
+         mr = step;
+      }
       vlog_set_value(v, mr);
    }
 
