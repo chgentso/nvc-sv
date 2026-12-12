@@ -13661,23 +13661,22 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
 
       // Build the full path from the root block down to found so that an
       // intermediate scope with the same name cannot shadow it
-      tree_t path[64];
-      int npath = 0;
+      A(tree_t) path = AINIT;
       for (tree_t it = found; it != NULL && tree_kind(it) == T_BLOCK;
-           it = hash_get(hctx->parents, it)) {
-         assert(npath < ARRAY_LEN(path));
-         path[npath++] = it;
-      }
+           it = hash_get(hctx->parents, it))
+         APUSH(path, it);
+      const int npath = path.count;
 
       vlog_node_t mr = NULL;
       for (int i = npath - 1; i >= 0; i--) {
          vlog_node_t step = vlog_new(V_MOD_REF);
-         vlog_set_ident(step, tree_ident(path[i]));
+         vlog_set_ident(step, tree_ident(path.items[i]));
          vlog_set_loc(step, vlog_loc(v));
          if (mr != NULL)
             vlog_set_value(step, mr);
          mr = step;
       }
+      ACLEAR(path);
       vlog_set_value(v, mr);
    }
 
