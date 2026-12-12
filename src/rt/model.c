@@ -11932,24 +11932,6 @@ void model_finalize_net_aliases(rt_model_t *m, bool wire_up)
       }
    }
 
-   if (wire_up && m->eff_conv_sigs != NULL) {
-      // The value of such a port is not its drivers so excluding the
-      // converter of the Verilog side cannot find what the net drives
-      for (unsigned i = 0; i < m->conv_pair_list.count; i++) {
-         const rt_conv_pair_t *cp = &(m->conv_pair_list.items[i]);
-         rt_signal_t *hs = cp->vhdl_sig;
-         uint32_t hb = cp->vhdl_off;
-         alias_canonicalize_bit(&hs, &hb);
-         if (hset_contains(m->eff_conv_sigs, &(hs->shared))) {
-            const loc_t *loc = cp->out_proc->where != NULL
-               ? tree_loc(cp->out_proc->where) : NULL;
-            fatal_at(loc, "sorry, aliasing two ports together is not "
-                     "supported when the ports are connected to an inout "
-                     "port of a VHDL entity instantiated from Verilog");
-         }
-      }
-   }
-
    if (wire_up && m->conv_pair_list.count > 1) {
       // Unify Verilog alias classes bridged through the same VHDL signal bit
       // (e.g. a ring or chain of jumpers connected via VHDL signals) so each
@@ -12014,6 +11996,55 @@ void model_finalize_net_aliases(rt_model_t *m, bool wire_up)
          }
          free(vht);
       }
+   }
+
+   if (wire_up && m->eff_conv_sigs != NULL && nnodes > 0) {
+      // The value of such a port is not its drivers so excluding the
+      // converter of the Verilog side cannot find what the net drives.
+      // This only matters when the Verilog bit is aliased to another
+      // converter pair, i.e. two Verilog bits jumpered through VHDL ports
+      uint32_t *pairs = xcalloc_array(nnodes, sizeof(uint32_t));
+      for (unsigned i = 0; i < m->conv_pair_list.count; i++) {
+         const rt_conv_pair_t *cp = &(m->conv_pair_list.items[i]);
+         for (uint32_t k = 0; k < cp->count; k++) {
+            rt_signal_t *vs = cp->vlog_sig;
+            uint32_t vb = cp->vlog_off + k;
+            alias_canonicalize_bit(&vs, &vb);
+            const uint32_t na = alias_ht_find(ht, ht_cap - 1, vs, vb);
+            if (na != UINT32_MAX)
+               pairs[alias_uf_find(uf_parent, na)]++;
+         }
+      }
+
+      for (unsigned i = 0; i < m->conv_pair_list.count; i++) {
+         const rt_conv_pair_t *cp = &(m->conv_pair_list.items[i]);
+         rt_signal_t *hs = cp->vhdl_sig;
+         uint32_t hb = cp->vhdl_off;
+         alias_canonicalize_bit(&hs, &hb);
+         if (!hset_contains(m->eff_conv_sigs, &(hs->shared)))
+            continue;
+
+         for (uint32_t k = 0; k < cp->count; k++) {
+            rt_signal_t *vs = cp->vlog_sig;
+            uint32_t vb = cp->vlog_off + k;
+            alias_canonicalize_bit(&vs, &vb);
+            const uint32_t na = alias_ht_find(ht, ht_cap - 1, vs, vb);
+            if (na == UINT32_MAX || pairs[alias_uf_find(uf_parent, na)] < 2)
+               continue;
+
+            const loc_t *loc = cp->out_proc->where != NULL
+               ? tree_loc(cp->out_proc->where) : NULL;
+            free(pairs);
+            free(ht);
+            free(nodes);
+            free(uf_parent);
+            free(uf_rank);
+            fatal_at(loc, "sorry, aliasing two ports together is not "
+                     "supported when the ports are connected to an inout "
+                     "port of a VHDL entity instantiated from Verilog");
+         }
+      }
+      free(pairs);
    }
 
    free(ht);

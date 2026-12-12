@@ -4047,6 +4047,8 @@ mixed_alias1    shell
 mixed_alias2    shell
 mixed_alias3    shell
 mixed_alias_err1 shell
+mixed_alias4    shell
+mixed_alias5    shell
 mixed_inout_md1 shell
 mixed_inout_conflict1 shell
 vlog_alias_init1 shell
