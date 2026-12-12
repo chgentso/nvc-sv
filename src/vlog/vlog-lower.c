@@ -42545,6 +42545,11 @@ static mir_value_t vlog_lower_gate_value(vlog_gen_t *g, vlog_node_t v,
 
          if (negate)
             cast = mir_build_unary(g->mu, MIR_VEC_BIT_NOT, t_logic, cast);
+         else {
+            // IEEE 1800-2017 Table 28-5: z data on an enabled bufif drives x
+            cast = mir_build_unary(g->mu, MIR_VEC_BIT_NOT, t_logic, cast);
+            cast = mir_build_unary(g->mu, MIR_VEC_BIT_NOT, t_logic, cast);
+         }
 
          mir_value_t enable =
             vlog_lower_rvalue(g, vlog_param(v, first_term + 1));

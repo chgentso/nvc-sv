@@ -4044,3 +4044,4 @@ mixed_alias2    shell
 mixed_inout_md1 shell
 mixed_inout_conflict1 shell
 vlog_alias_init1 shell
+vlog_bufif_z    verilog
