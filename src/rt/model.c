@@ -11818,20 +11818,10 @@ void model_finalize_net_aliases(rt_model_t *m, bool wire_up)
       const rt_net_alias_t *e = &(m->net_aliases.items[i]);
       const bool is_port = !!(e->flags & NET_ALIAS_F_PORT_EXPR);
 
-      if (!is_port) {
-         const int ka = rt_alias_canonical_net_kind(e->sig_a);
-         const int kb = rt_alias_canonical_net_kind(e->sig_b);
-         if ((ka >= 0 && kb >= 0 && ka != kb)
-             || e->sig_a->resolution != e->sig_b->resolution) {
-            const loc_t *loc = e->where != NULL
-               ? tree_loc(tree_from_object(e->where)) : NULL;
-            free(ht);
-            free(nodes);
-            free(uf_parent);
-            free(uf_rank);
-            fatal_at(loc, "net alias operands must have the same net type");
-         }
-      }
+      // Explicit `alias` operand net-type equality (IEEE 1800-2017 10.11) is
+      // checked statically at elaboration on the declared operands. When two
+      // aliased wire ports collapse to parent actuals of different net types,
+      // port connection rules (23.3.3.7 / Table 23-1) govern resolution below.
 
       assert(e->sig_a->nexus.size == 1 && e->sig_b->nexus.size == 1);
       assert(e->off_a + e->count <= e->sig_a->shared.size);

@@ -49284,6 +49284,130 @@ static int vlog_canonical_net_kind(vlog_node_t d)
    }
 }
 
+typedef struct {
+   uint32_t obj;
+   uint32_t bit;
+} static_alias_key_t;
+
+typedef struct {
+   static_alias_key_t *keys;
+   uint32_t           *parent;
+   uint8_t            *rank;
+   uint32_t           *ht;
+   uint32_t            ht_mask;
+   uint32_t            count;
+   uint32_t            cap;
+} static_alias_uf_t;
+
+static uint32_t static_alias_canon_obj(mir_unit_t *mu, mir_value_t obj,
+                                       int64_t *off_io)
+{
+   for (;;) {
+      if (obj.tag == MIR_TAG_NODE) {
+         const mir_op_t op = mir_get_op(mu, obj);
+         if (op == MIR_OP_LOAD) {
+            obj = mir_get_arg(mu, obj, 0);
+            continue;
+         }
+         if (op == MIR_OP_ARRAY_REF) {
+            int64_t delta;
+            if (mir_get_const(mu, mir_get_arg(mu, obj, 1), &delta)) {
+               *off_io += delta;
+               obj = mir_get_arg(mu, obj, 0);
+               continue;
+            }
+         }
+      }
+      return obj.bits;
+   }
+}
+
+static void static_alias_uf_free(static_alias_uf_t *uf)
+{
+   free(uf->keys);
+   free(uf->parent);
+   free(uf->rank);
+   free(uf->ht);
+}
+
+static uint32_t static_alias_uf_find(static_alias_uf_t *uf, uint32_t x)
+{
+   while (uf->parent[x] != x) {
+      uf->parent[x] = uf->parent[uf->parent[x]];
+      x = uf->parent[x];
+   }
+   return x;
+}
+
+static void static_alias_uf_rehash(static_alias_uf_t *uf, uint32_t new_cap)
+{
+   uint32_t ht_sz = 32;
+   while (ht_sz < 2 * new_cap)
+      ht_sz <<= 1;
+
+   uint32_t *nht = xcalloc_array(ht_sz, sizeof(uint32_t));
+   const uint32_t mask = ht_sz - 1;
+   for (uint32_t i = 0; i < uf->count; i++) {
+      uint32_t h = ((uf->keys[i].obj * 2654435761u) ^ (uf->keys[i].bit * 2246822519u)) & mask;
+      while (nht[h] != 0)
+         h = (h + 1) & mask;
+      nht[h] = i + 1;
+   }
+   free(uf->ht);
+   uf->ht = nht;
+   uf->ht_mask = mask;
+}
+
+static uint32_t static_alias_uf_get(static_alias_uf_t *uf, uint32_t obj,
+                                    uint32_t bit)
+{
+   if (uf->ht == NULL || uf->count + 1 >= uf->cap) {
+      const uint32_t ncap = uf->cap == 0 ? 64 : uf->cap * 2;
+      uf->keys   = xrealloc_array(uf->keys, ncap, sizeof(static_alias_key_t));
+      uf->parent = xrealloc_array(uf->parent, ncap, sizeof(uint32_t));
+      uf->rank   = xrealloc_array(uf->rank, ncap, sizeof(uint8_t));
+      uf->cap    = ncap;
+      static_alias_uf_rehash(uf, ncap);
+   }
+
+   uint32_t h = ((obj * 2654435761u) ^ (bit * 2246822519u)) & uf->ht_mask;
+   while (uf->ht[h] != 0) {
+      const uint32_t id = uf->ht[h] - 1;
+      if (uf->keys[id].obj == obj && uf->keys[id].bit == bit)
+         return id;
+      h = (h + 1) & uf->ht_mask;
+   }
+
+   const uint32_t id = uf->count++;
+   uf->keys[id].obj = obj;
+   uf->keys[id].bit = bit;
+   uf->parent[id]   = id;
+   uf->rank[id]     = 0;
+   uf->ht[h]        = id + 1;
+   return id;
+}
+
+static bool static_alias_uf_union(static_alias_uf_t *uf,
+                                  uint32_t obj_a, uint32_t bit_a,
+                                  uint32_t obj_b, uint32_t bit_b)
+{
+   const uint32_t na = static_alias_uf_get(uf, obj_a, bit_a);
+   const uint32_t nb = static_alias_uf_get(uf, obj_b, bit_b);
+   const uint32_t ra = static_alias_uf_find(uf, na);
+   const uint32_t rb = static_alias_uf_find(uf, nb);
+   if (ra == rb)
+      return false;
+
+   if (uf->rank[ra] < uf->rank[rb])
+      uf->parent[ra] = rb;
+   else {
+      uf->parent[rb] = ra;
+      if (uf->rank[ra] == uf->rank[rb])
+         uf->rank[ra]++;
+   }
+   return true;
+}
+
 static void vlog_emit_alias_net(vlog_gen_t *g, mir_value_t sig_a,
                                 mir_value_t sig_b, int count, unsigned flags,
                                 tree_t wrap)
@@ -50184,15 +50308,26 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
       hash_free(alias_rep);
    }
 
-   if (!sv_elab_only) {
-      for (unsigned i = 0; i < rt_aliases.count; i++) {
-         const rt_alias_pair_t *p = &(rt_aliases.items[i]);
-         int hops_a, hops_b;
-         mir_value_t var_a = mir_search_object(mu, p->da, &hops_a);
-         mir_value_t var_b = mir_search_object(mu, p->db, &hops_b);
-         assert(!mir_is_null(var_a) && !mir_is_null(var_b));
-         assert(hops_a == 0 && hops_b == 0);
+   static_alias_uf_t static_uf = {};
 
+   for (unsigned i = 0; i < rt_aliases.count; i++) {
+      const rt_alias_pair_t *p = &(rt_aliases.items[i]);
+      int hops_a, hops_b;
+      mir_value_t var_a = mir_search_object(mu, p->da, &hops_a);
+      mir_value_t var_b = mir_search_object(mu, p->db, &hops_b);
+      assert(!mir_is_null(var_a) && !mir_is_null(var_b));
+      assert(hops_a == 0 && hops_b == 0);
+
+      if (complex_aliases.count > 0) {
+         int64_t oa = 0, ob = 0;
+         const uint32_t ka = static_alias_canon_obj(mu, var_a, &oa);
+         const uint32_t kb = static_alias_canon_obj(mu, var_b, &ob);
+         for (int b = 0; b < p->width; b++)
+            static_alias_uf_union(&static_uf, ka, (uint32_t)(oa + b),
+                                  kb, (uint32_t)(ob + b));
+      }
+
+      if (!sv_elab_only) {
          mir_value_t sig_a = mir_build_load(mu, var_a);
          mir_value_t sig_b = mir_build_load(mu, var_b);
          vlog_emit_alias_net(&st->g, sig_a, sig_b, p->width, p->flags, p->wrap);
@@ -50224,6 +50359,7 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
             && (!mir_get_const(mu, lvals_a[j].count, &cnt)
                 || cnt == lvals_a[j].size);
          if (!ok) {
+            static_alias_uf_free(&static_uf);
             free(lvals_a);
             free(lvals_b);
             fatal_at(vlog_loc(s), "net alias operand must be a constant net "
@@ -50237,6 +50373,7 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
             && (!mir_get_const(mu, lvals_b[j].count, &cnt)
                 || cnt == lvals_b[j].size);
          if (!ok) {
+            static_alias_uf_free(&static_uf);
             free(lvals_a);
             free(lvals_b);
             fatal_at(vlog_loc(s), "net alias operand must be a constant net "
@@ -50246,10 +50383,46 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
       }
 
       if (total_a != total_b) {
+         static_alias_uf_free(&static_uf);
          free(lvals_a);
          free(lvals_b);
          fatal_at(vlog_loc(s), "net alias operands have different widths "
                   "(%d and %d)", total_a, total_b);
+      }
+
+      // Check for static self-aliases (including partial and transitive) at
+      // elaboration time, per IEEE 1800-2017 10.11.
+      {
+         unsigned pa = 0, pb = 0;
+         int ca = 0, cb = 0;
+         while (pa < na && pb < nb) {
+            const int rem_a = lvals_a[pa].size - ca;
+            const int rem_b = lvals_b[pb].size - cb;
+            const int chunk = MIN(rem_a, rem_b);
+
+            int64_t base_a, base_b;
+            if (mir_get_const(mu, lvals_a[pa].dst_offset, &base_a)
+                && mir_get_const(mu, lvals_b[pb].dst_offset, &base_b)) {
+               int64_t oa = base_a + ca, ob = base_b + cb;
+               const uint32_t ka = static_alias_canon_obj(mu, lvals_a[pa].obj, &oa);
+               const uint32_t kb = static_alias_canon_obj(mu, lvals_b[pb].obj, &ob);
+               for (int b = 0; b < chunk; b++) {
+                  if (!static_alias_uf_union(&static_uf, ka, (uint32_t)(oa + b),
+                                             kb, (uint32_t)(ob + b))
+                      && !is_port) {
+                     static_alias_uf_free(&static_uf);
+                     free(lvals_a);
+                     free(lvals_b);
+                     fatal_at(vlog_loc(s), "net bit cannot be aliased to itself");
+                  }
+               }
+            }
+
+            ca += chunk;
+            cb += chunk;
+            if (ca == lvals_a[pa].size) { pa++; ca = 0; }
+            if (cb == lvals_b[pb].size) { pb++; cb = 0; }
+         }
       }
 
       if (!sv_elab_only) {
@@ -50283,6 +50456,7 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
       free(lvals_a);
       free(lvals_b);
    }
+   static_alias_uf_free(&static_uf);
    ACLEAR(complex_aliases);
 
    st->self = mir_build_context_upref(mu, 0);
@@ -56546,6 +56720,63 @@ static void vlog_lower_net_stage(vlog_gen_t *g, const path_port_t *pp,
    ACLEAR(vpool);
 }
 
+static void vlog_check_block_self_alias(tree_t b)
+{
+   // Detect instance-level self-alias where an explicit `alias p = q` inside
+   // the child module aliases two ports connected to the same parent net
+   // (IEEE 1800-2017 10.11). Port-expression jumpers (.A(w), .B(w)) are legal
+   // under 23.2.2.1 / 23.3.3 when both ports connect to the same parent net.
+   if (tree_decls(b) == 0)
+      return;
+
+   tree_t hier = tree_decl(b, 0);
+   if (tree_kind(hier) != T_HIER || tree_subkind(hier) != T_VERILOG
+       || !tree_has_ref(hier))
+      return;
+
+   tree_t wrap = tree_ref(hier);
+   if (tree_kind(wrap) != T_VERILOG)
+      return;
+
+   vlog_node_t body = tree_vlog(wrap);
+   if (vlog_kind(body) != V_INST_BODY)
+      return;
+
+   const int nstmts_b = vlog_stmts(body);
+   const int vhdl_ndecls = tree_decls(b);
+   for (int i = 0; i < nstmts_b; i++) {
+      vlog_node_t s = vlog_stmt(body, i);
+      if (vlog_kind(s) != V_GATE_INST || vlog_subkind(s) != V_GATE_ALIAS
+          || alias_is_port_expr(s))
+         continue;
+
+      vlog_node_t da = alias_net_decl(vlog_target(s));
+      vlog_node_t db = alias_net_decl(vlog_param(s, 0));
+      if (da == NULL || db == NULL || da == db)
+         continue;
+
+      vlog_node_t va = NULL, vb = NULL;
+      for (int j = 1; j < vhdl_ndecls; j++) {
+         tree_t td = tree_decl(b, j);
+         if (tree_kind(td) != T_VERILOG)
+            continue;
+         vlog_node_t pm = tree_vlog(td);
+         if (vlog_kind(pm) != V_PORT_MAP || !vlog_has_ref(pm))
+            continue;
+         vlog_node_t pdecl = vlog_ref(vlog_ref(pm));
+         if (pdecl == da) va = vlog_value(pm);
+         if (pdecl == db) vb = vlog_value(pm);
+      }
+      if (va == NULL || vb == NULL)
+         continue;
+
+      vlog_node_t aa = alias_net_decl(va);
+      vlog_node_t ab = alias_net_decl(vb);
+      if (aa != NULL && aa == ab)
+         fatal_at(vlog_loc(s), "net bit cannot be aliased to itself");
+   }
+}
+
 void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
 {
    tree_t hier = tree_decl(b, 0);
@@ -56848,6 +57079,8 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
          APUSH(path_ports, pp);
       }
    }
+
+   vlog_check_block_self_alias(b);
 
    for (int i = 0; i < vlog_nports; i++) {
       vlog_node_t ref = vlog_port(body, i);
@@ -58219,6 +58452,8 @@ bool vlog_try_leaf_desc(mir_context_t *mc, ident_t parent, tree_t b)
    tree_t hier = tree_decl(b, 0);
    if (tree_kind(hier) != T_HIER || tree_subkind(hier) != T_VERILOG)
       return false;
+
+   vlog_check_block_self_alias(b);
 
    mir_shape_t *parent_shape = mir_get_shape(mc, parent);
    if (parent_shape == NULL)
