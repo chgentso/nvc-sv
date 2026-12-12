@@ -19,7 +19,7 @@ begin
     process is
     begin
         wait for 1 ns;
-        assert v = "0HUZ1LHLHL1Z" report to_string(v) severity failure;
+        assert v = "0HXZ1LHLHL1Z" report to_string(v) severity failure;
         wait;
     end process;
 

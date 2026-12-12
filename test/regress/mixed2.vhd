@@ -19,7 +19,7 @@ begin
     check: process is
     begin
         wait for 0 ns;
-        assert mux = 'U';
+        assert mux = 'X';
 
         dataA <= '1';
         dataB <= '0';

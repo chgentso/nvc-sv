@@ -18,7 +18,7 @@ begin
 
     test: process is
     begin
-        assert o = 'U';
+        assert o = 'X';
         i <= '1';
         wait for 1 ns;
         assert o = '1';
@@ -33,7 +33,7 @@ begin
         assert o = 'Z';
         i <= '-';
         wait for 1 ns;
-        assert o = 'U';
+        assert o = 'X';
         wait;
     end process;
 

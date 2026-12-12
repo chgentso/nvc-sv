@@ -4041,4 +4041,5 @@ vpi_alias2      verilog,vpi
 vlog_alias_href1 shell
 mixed_alias1    shell
 mixed_inout_md1 shell
+mixed_inout_conflict1 shell
 vlog_alias_init1 shell

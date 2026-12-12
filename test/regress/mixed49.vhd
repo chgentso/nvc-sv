@@ -18,10 +18,10 @@ begin
       & std_logic'image(p_e1) & std_logic'image(p_e0) & std_logic'image(p_u1)
       & std_logic'image(p_u0) & std_logic'image(p_v1) & std_logic'image(p_v0)
       & std_logic'image(p_s1) & std_logic'image(p_s0) & std_logic'image(p_w1)
-      & std_logic'image(p_w0) = "'0''H''U''Z''H''L''H''L''Z''0''1''Z''1''0''1''L'"
+      & std_logic'image(p_w0) = "'0''H''X''Z''H''L''H''L''Z''0''1''Z''1''0''1''L'"
       report "strength nets" severity failure;
     assert to_string(p_vec) = "Z1LH" and to_string(p_hi) = "Z1"
-      and p_bit = 'L' and p_plain = '1' and p_plainx = 'U'
+      and p_bit = 'L' and p_plain = '1' and p_plainx = 'X'
       report "vector nets" severity failure;
     wait;
   end process;

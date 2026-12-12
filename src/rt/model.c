@@ -7378,7 +7378,9 @@ static uint8_t sv_to_vhdl_byte(uint8_t b, bool sv_is_net, bool vhdl_is_bit)
       case 2:
          return 4;   // 'Z'
       default:
-         return 1;   // 'X'
+         if (s0 != 0 && s0 < 6 && s1 != 0 && s1 < 6)
+            return 5;   // 'W'
+         return 1;      // 'X'
       }
    }
 

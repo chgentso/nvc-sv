@@ -254,7 +254,7 @@ package body verilog is
             when '1' => return '1';
             when '0' => return '0';
             when 'Z' => return 'Z';
-            when 'X' => return 'U';
+            when 'X' => return 'X';
         end case;
     end function;
 
@@ -275,7 +275,13 @@ package body verilog is
         decode_net(value, data, strength0, strength1);
         case data is
             when 'X' =>
-                return 'U';
+                if strength0 /= HiZ and strength0 < St
+                    and strength1 /= HiZ and strength1 < St
+                then
+                    return 'W';
+                else
+                    return 'X';
+                end if;
             when '0' =>
                 if strength0 = HiZ and strength1 /= HiZ then
                     return 'Z';
