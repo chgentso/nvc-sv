@@ -56788,6 +56788,47 @@ static void vlog_lower_net_stage(vlog_gen_t *g, const path_port_t *pp,
    ACLEAR(vpool);
 }
 
+static bool vlog_inout_map_is_alias(vlog_node_t port, vlog_node_t value)
+{
+   // True if an inout port connected to this actual becomes a net of its
+   // own aliased to the nets of the actual (see vlog_lower_inout_nets and
+   // the deferred hierarchical case in vlog_lower_port_link): a
+   // concatenation, a select of a name bound after elaboration, or a
+   // connection of different widths.  A plain name or a select of the
+   // same width is collapsed onto the actual's nets and aliases nothing.
+   switch (vlog_kind(value)) {
+   case V_REF:
+   case V_BIT_SELECT:
+   case V_PART_SELECT:
+   case V_HIER_REF:
+      break;
+   default:
+      return true;
+   }
+
+   vlog_node_t root = value;
+   while (vlog_kind(root) == V_BIT_SELECT || vlog_kind(root) == V_PART_SELECT)
+      root = vlog_value(root);
+
+   if (vlog_kind(root) == V_HIER_REF && (root != value || !vlog_has_ref(root)))
+      return true;
+   else if (vlog_kind(root) != V_REF && vlog_kind(root) != V_HIER_REF)
+      return true;
+   else if (!vlog_has_ref(root) || vlog_size(port) != 1)
+      return true;   // Unpacked port or undeclared name: be conservative
+
+   vlog_node_t d = vlog_ref(root);
+   if (vlog_kind(d) == V_PORT_DECL && vlog_has_ref(d))
+      d = vlog_ref(d);
+   if (vlog_kind(d) != V_NET_DECL && vlog_kind(d) != V_PORT_DECL
+       && vlog_kind(d) != V_VAR_DECL)
+      return true;
+   else if (root != value && vlog_size(d) != 1)
+      return true;   // Select of an unpacked array
+
+   return vlog_width(value) != vlog_width(port);
+}
+
 static bool vlog_block_has_aliases(tree_t b)
 {
    if (tree_decls(b) > 0) {
@@ -56820,7 +56861,7 @@ static bool vlog_block_has_aliases(tree_t b)
             vlog_node_t p = vlog_ref(pm);
             if (vlog_kind(p) == V_PORT_DECL
                 && vlog_subkind(p) == V_PORT_INOUT
-                && vlog_kind(vlog_value(pm)) != V_REF)
+                && vlog_inout_map_is_alias(p, vlog_value(pm)))
                return true;
          }
       }

@@ -4053,3 +4053,4 @@ vlog_vec_port_strength verilog
 mixed_vec_port_strength shell
 mixed_weak_strength shell
 mixed_inout_vecfb shell
+mixed_inout_sel1 shell
