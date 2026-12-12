@@ -288,6 +288,9 @@ void rt_model_add_init_event(rt_model_t *m, rt_signal_t *s, uint32_t offset,
 void x_alias_net(sig_shared_t *ss_a, uint32_t off_a,
                  sig_shared_t *ss_b, uint32_t off_b,
                  uint32_t count, uint32_t flags, object_t *where);
+void x_pair_inout_conv(sig_shared_t *vhdl_ss, uint32_t vhdl_off,
+                       sig_shared_t *vlog_ss, uint32_t vlog_off,
+                       uint32_t count);
 void model_finalize_net_aliases(rt_model_t *m, bool wire_up);
 
 void _std_standard_init(void);

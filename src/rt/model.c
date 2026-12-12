@@ -304,6 +304,16 @@ typedef struct {
    object_t    *where;
 } rt_net_alias_t;
 
+typedef struct {
+   rt_proc_t   *in_proc;
+   rt_proc_t   *out_proc;
+   rt_signal_t *vhdl_sig;
+   uint32_t     vhdl_off;
+   rt_signal_t *vlog_sig;
+   uint32_t     vlog_off;
+   uint32_t     count;
+} rt_conv_pair_t;
+
 typedef struct _rt_model {
    tree_t             top;
    hash_t            *scopes;
@@ -421,6 +431,7 @@ typedef struct _rt_model {
    A(rt_net_alias_t)  net_aliases;
    hset_t            *alias_hubs;
    hash_t            *conv_pairs;
+   A(rt_conv_pair_t)  conv_pair_list;
    bool               net_aliases_finalized;
    bool               checker_verify;
    rt_s0_stats_t     *s0_stats;
@@ -1477,6 +1488,7 @@ void model_free(rt_model_t *m)
       hset_free(m->alias_hubs);
    if (m->conv_pairs != NULL)
       hash_free(m->conv_pairs);
+   ACLEAR(m->conv_pair_list);
    ename_free_cache(m);
    hash_free(m->ctx_scopes);
    hash_free(m->scopes);
@@ -12267,6 +12279,28 @@ static void *resolve_excluding_proc(rt_model_t *m, rt_signal_t *s,
                p[j] = acc;
             }
          }
+         else if (r != NULL && !(r->flags & (R_BLOB | R_COMPOSITE))) {
+            tlab_t res_tlab = jit_null_tlab(m->jit);
+            for (int j = 0; j < root->width; j++) {
+#define CALL_EXCL_RES_FN(type) do {                                     \
+                  type rvals[vals.count];                               \
+                  for (unsigned k = 0; k < vals.count; k++)             \
+                     rvals[k] = ((const type *)vals.items[k])[j];       \
+                  jit_scalar_t rres = { .integer = 0 };                 \
+                  if (!jit_try_call_tlab(m->jit, r->closure.handle,     \
+                                         &res_tlab, &rres,              \
+                                         r->closure.args[0], rvals,     \
+                                         vals.count))                   \
+                     m->force_stop = true;                              \
+                  ((type *)p)[j] = rres.integer;                        \
+               } while (0)
+
+               FOR_ALL_SIZES(root->size, CALL_EXCL_RES_FN);
+#undef CALL_EXCL_RES_FN
+            }
+            if (unlikely(res_tlab.mem_dirty))
+               m->sv_poll_mem_dirty = true;
+         }
          else
             memcpy(p, nexus_effective(root), valuesz);
       }
@@ -12715,20 +12749,36 @@ void x_process_init(const ffi_closure_t *closure, tree_t where)
 
    setup_process(m, p, tb_get(tb));
 
-   if (p->wakeable.reschedule && tree_kind(p->where) == T_PARAM
-       && s->procs.count > 0
-       && strstr(istr(p->name), "$verilog_convert_") != NULL) {
-      rt_proc_t *prev = s->procs.items[s->procs.count - 1];
-      if (prev->wakeable.reschedule && prev->where == p->where
-          && strstr(istr(prev->name), "$verilog_convert_") != NULL) {
-         if (m->conv_pairs == NULL)
-            m->conv_pairs = hash_new(16);
-         hash_put(m->conv_pairs, prev, p);
-         hash_put(m->conv_pairs, p, prev);
-      }
-   }
-
    APUSH(s->procs, p);
+}
+
+void x_pair_inout_conv(sig_shared_t *vhdl_ss, uint32_t vhdl_off,
+                       sig_shared_t *vlog_ss, uint32_t vlog_off,
+                       uint32_t count)
+{
+   rt_model_t *m = get_model();
+   rt_scope_t *s = model_thread(m)->active_scope;
+   assert(s != NULL && s->procs.count >= 2);
+
+   rt_proc_t *in_proc  = s->procs.items[s->procs.count - 2];
+   rt_proc_t *out_proc = s->procs.items[s->procs.count - 1];
+   assert(in_proc->wakeable.reschedule && out_proc->wakeable.reschedule);
+
+   if (m->conv_pairs == NULL)
+      m->conv_pairs = hash_new(16);
+   hash_put(m->conv_pairs, in_proc, out_proc);
+   hash_put(m->conv_pairs, out_proc, in_proc);
+
+   const rt_conv_pair_t cp = {
+      .in_proc  = in_proc,
+      .out_proc = out_proc,
+      .vhdl_sig = container_of(vhdl_ss, rt_signal_t, shared),
+      .vhdl_off = vhdl_off,
+      .vlog_sig = container_of(vlog_ss, rt_signal_t, shared),
+      .vlog_off = vlog_off,
+      .count    = count,
+   };
+   APUSH(m->conv_pair_list, cp);
 }
 
 typedef struct {
