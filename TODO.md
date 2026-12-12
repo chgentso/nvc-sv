@@ -27,9 +27,10 @@ with a small example.
   supported when ...".  The value of such a port is the effective value of the Verilog net, which includes what
   the module itself drives onto the net, and the hub converters cannot exclude that echo.  Under a VHDL top level
   it works.  Diverges from the plain pure-Verilog case only in this one topology.
-- A SystemVerilog `input logic p` (a net, IEEE 1800-2017 23.2.2.3) connected to a VHDL `std_logic` signal at `'H'`
-  shows strong 1 (`St1`) with `%v`; with a weak Verilog driver on the net it shows `We1` and in 0.26.0 the VHDL
-  case showed `Hi1`.  The port copy passes the strength only for nets with a 4-state net type connection.
+- A SystemVerilog input net port with an explicit data type (`input logic p`, `input wire logic p`, `input var logic p`)
+  connected to a VHDL `std_logic` signal at `'H'` or `'L'` shows strong drive (`St1`, `St0`) with `%v` and the
+  M1 fuzz tier reports it against the all-SystemVerilog oracle (`sv.in/h-1`, `l-0`); without a data type
+  (`input wire q`, `input p`) the weak drive is kept (`We1`), as in pure SystemVerilog.  0.26.0 showed `Hi1`.
 - Variable output port connected to a net (IEEE 1800-2017 23.3.3: a continuous driver of the net): the port is
   aliased to the net unless the parent also drives that net (including via a sibling assign, gate, or
   instance/inout connection).  When the other driver is a continuous assignment through a hierarchical name from
