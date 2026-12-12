@@ -7240,7 +7240,8 @@ static bool svsim_settle_l0(rt_svsim_mgr_t *mgr)
             bits = *wp;
          }
          else {
-            const uint32_t run_n = mgr->disp[id].run_n;
+            svsim_disp_t *const de = &(mgr->disp[id]);
+            const uint32_t run_n = de->run_n;
             if (run_n > 1) {
                // The run clears the bits of the cones it evaluates and wakes
                // only later ones: go on from the first dirty cone
@@ -7253,9 +7254,8 @@ static bool svsim_settle_l0(rt_svsim_mgr_t *mgr)
 
             // A cone with an event table runs only on an event; one with
             // self-read or held nets snapshots them before it runs
-            const bool self = mgr->disp[id].snap;
-            if (unlikely(mgr->disp[id].flags
-                         & (SVSIM_CF_ARM_WAIT | SVSIM_CF_REPORT))
+            const bool self = de->snap;
+            if (unlikely(de->flags & (SVSIM_CF_ARM_WAIT | SVSIM_CF_REPORT))
                 && mgr->sens_mode != NULL && mgr->sens_mode[id] != 0) {
                // An always @(...) block waiting on part of a net, or an
                // always_comb block that reports violations
@@ -7279,7 +7279,7 @@ static bool svsim_settle_l0(rt_svsim_mgr_t *mgr)
                return false;
 
             bits = *wp;
-            if (unlikely(mgr->disp[id].snap) && (bits & (UINT64_C(1) << bit))
+            if (unlikely(self) && (bits & (UINT64_C(1) << bit))
                 && svsim_self_same(mgr, id)) {
                // An always_comb block is woken by its own writes only when
                // a value it reads ends different from what it was
@@ -7288,7 +7288,7 @@ static bool svsim_settle_l0(rt_svsim_mgr_t *mgr)
                if (hdr->lo == w && !(bits & ((UINT64_C(2) << bit) - 1)))
                   hdr->lo = w + 1;
             }
-            if (unlikely(mgr->disp[id].flags & SVSIM_CF_ARM_WAIT)
+            if (unlikely(de->flags & SVSIM_CF_ARM_WAIT)
                 && (bits & (UINT64_C(1) << bit))) {
                // An always @(...) block waits for its event control again
                // only after it ran: its own stores do not wake it
