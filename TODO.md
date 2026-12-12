@@ -139,3 +139,4 @@ See GATE-LEVEL.md.
   by a configuration declaration or inside an `if` or `case` generate statement after the target, which gives a
   warning) or not at all (in a subprogram of a package), and a force from VHPI or the simulator shell, also change
   the actual.
+- The Quartus `*_pcie_hip` simulation libraries are installed for VHDL-93 only: their sources pass a bit string literal as the operand of `sll` to the overloaded `To_StdLogicVector`, which is ambiguous in VHDL-2008.
