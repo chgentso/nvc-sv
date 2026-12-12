@@ -283,6 +283,13 @@ bool rt_model_has_init_event(const rt_model_t *m, const rt_signal_t *s);
 void rt_model_add_init_event(rt_model_t *m, rt_signal_t *s, uint32_t offset,
                              uint32_t count);
 
+#define NET_ALIAS_F_PORT_EXPR  (1u << 0)
+
+void x_alias_net(sig_shared_t *ss_a, uint32_t off_a,
+                 sig_shared_t *ss_b, uint32_t off_b,
+                 uint32_t count, uint32_t flags, object_t *where);
+void model_finalize_net_aliases(rt_model_t *m, bool wire_up);
+
 void _std_standard_init(void);
 void _std_env_init(void);
 void _std_reflection_init(void);

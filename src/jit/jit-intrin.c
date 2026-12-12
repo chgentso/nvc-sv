@@ -5319,6 +5319,16 @@ static void tcheck_stage_finish(jit_func_t *func, jit_anchor_t *caller,
    args[0].integer = 0;
 }
 
+static void sv_alias_net(jit_func_t *func, jit_anchor_t *caller,
+                         jit_scalar_t *args, tlab_t *tlab)
+{
+   x_alias_net(args[0].pointer, (uint32_t)args[1].integer,
+               args[2].pointer, (uint32_t)args[3].integer,
+               (uint32_t)args[4].integer, (uint32_t)args[5].integer,
+               args[6].pointer);
+   args[0].integer = 0;
+}
+
 static void sv_island_begin(jit_func_t *func, jit_anchor_t *caller,
                             jit_scalar_t *args, tlab_t *tlab)
 {
@@ -7616,6 +7626,7 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       path_stage_finish_i = NULL,
       tcheck_stage_new_i = NULL, tcheck_stage_add_sig_i = NULL,
       tcheck_stage_set_locus_i = NULL, tcheck_stage_finish_i = NULL,
+      alias_net_i = NULL,
       island_bind_gen_rec_i = NULL, island_add_mirror_i = NULL,
       island_set_proc_i = NULL, island_set_dom_bits_i = NULL;
 
@@ -7692,6 +7703,7 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
          tcheck_stage_add_sig_i   = ident_new("__nvc_tcheck_stage_add_sig");
          tcheck_stage_set_locus_i = ident_new("__nvc_tcheck_stage_set_locus");
          tcheck_stage_finish_i    = ident_new("__nvc_tcheck_stage_finish");
+         alias_net_i              = ident_new("__nvc_alias_net");
 
          const bool want_intrinsics = !!opt_get_int(OPT_JIT_INTRINSICS);
 
@@ -7782,6 +7794,8 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       return tcheck_stage_set_locus;
    else if (name == tcheck_stage_finish_i)
       return tcheck_stage_finish;
+   else if (name == alias_net_i)
+      return sv_alias_net;
    else if (name == island_set_reset_i)
       return sv_island_set_reset_comb;
    else if (name == island_bind_i)

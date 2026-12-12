@@ -49114,6 +49114,66 @@ static vlog_node_t alias_net_decl(vlog_node_t expr)
    return d;
 }
 
+static bool alias_is_port_expr(vlog_node_t s)
+{
+   return vlog_has_ident(s)
+      && strncmp(istr(vlog_ident(s)), "port_alias", 10) == 0;
+}
+
+static int vlog_canonical_net_kind(vlog_node_t d)
+{
+   if (d == NULL || vlog_kind(d) != V_NET_DECL)
+      return -1;
+
+   switch (vlog_subkind(d)) {
+   case V_NET_NONE:
+   case V_NET_WIRE:
+   case V_NET_TRI:
+      return V_NET_WIRE;
+   case V_NET_WAND:
+   case V_NET_TRIAND:
+      return V_NET_WAND;
+   case V_NET_WOR:
+   case V_NET_TRIOR:
+      return V_NET_WOR;
+   default:
+      return vlog_subkind(d);
+   }
+}
+
+static void vlog_emit_alias_net(vlog_gen_t *g, mir_value_t sig_a,
+                                mir_value_t sig_b, int count, unsigned flags,
+                                tree_t wrap)
+{
+   if (count <= 0)
+      return;
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t locus = wrap != NULL
+      ? mir_build_debug_locus(g->mu, tree_to_object(wrap))
+      : mir_build_null(g->mu, mir_pointer_type(g->mu, mir_int_type(g->mu, 0, 255)));
+
+   mir_value_t args[] = {
+      sig_a,
+      sig_b,
+      mir_const(g->mu, t_offset, count),
+      mir_const(g->mu, t_offset, flags),
+      locus,
+   };
+   mir_value_t r = mir_build_fcall(g->mu, ident_new("__nvc_alias_net"),
+                                   t_offset, MIR_NULL_STAMP,
+                                   args, ARRAY_LEN(args));
+   mir_build_consume(g->mu, r);
+}
+
+typedef struct {
+   tree_t      wrap;
+   vlog_node_t da;
+   vlog_node_t db;
+   int         width;
+   unsigned    flags;
+} rt_alias_pair_t;
+
 typedef struct {
    hset_t         *seen_decls;
    hset_t         *seen_funcs;
@@ -49769,6 +49829,7 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
    // Collect whole-net aliases so aliased nets share a single runtime signal
    hash_t *alias_rep = NULL;
    hset_t *alias_nets = NULL;
+   A(rt_alias_pair_t) rt_aliases = AINIT;
    const int nstmts_init = tree_stmts(trans);
    for (int i = 0; i < nstmts_init; i++) {
       tree_t wrap = tree_stmt(trans, i);
@@ -49779,6 +49840,8 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
       if (vlog_kind(s) != V_GATE_INST || vlog_subkind(s) != V_GATE_ALIAS)
          continue;
 
+      const bool is_port = alias_is_port_expr(s);
+
       vlog_node_t da = alias_net_decl(vlog_target(s));
       vlog_node_t db = alias_net_decl(vlog_param(s, 0));
       if (da == NULL || db == NULL)
@@ -49788,8 +49851,13 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
       const int wa = vlog_type_info(&st->g, vlog_type(da))->size * vlog_size(da);
       const int wb = vlog_type_info(&st->g, vlog_type(db))->size * vlog_size(db);
       if (wa != wb)
-         fatal_at(vlog_loc(s), "sorry, net alias operands of different widths "
-                  "(%d and %d) are not supported", wa, wb);
+         fatal_at(vlog_loc(s), "net alias operands have different widths "
+                  "(%d and %d)", wa, wb);
+
+      if (!is_port
+          && vlog_canonical_net_kind(da) != vlog_canonical_net_kind(db))
+         fatal_at(vlog_loc(s), "net alias operands must have the same net "
+                  "type");
 
       if (alias_rep == NULL) {
          alias_rep = hash_new(16);
@@ -49801,15 +49869,25 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
 
       vlog_node_t ra = alias_find(alias_rep, da);
       vlog_node_t rb = alias_find(alias_rep, db);
-      if (ra == rb)
+      if (ra == rb) {
+         if (!is_port)
+            fatal_at(vlog_loc(s), "net bit cannot be aliased to itself");
          continue;
+      }
 
       int hops_a, hops_b;
       const bool pa = !mir_is_null(mir_search_object(mu, ra, &hops_a));
       const bool pb = !mir_is_null(mir_search_object(mu, rb, &hops_b));
-      if (pa && pb)
-         fatal_at(vlog_loc(s), "sorry, aliasing two ports together is not "
-                  "supported");
+      if (pa && pb) {
+         const rt_alias_pair_t pair = {
+            .wrap  = wrap,
+            .da    = ra,
+            .db    = rb,
+            .width = wa,
+            .flags = is_port ? NET_ALIAS_F_PORT_EXPR : 0,
+         };
+         APUSH(rt_aliases, pair);
+      }
       else if (pb)
          hash_put(alias_rep, ra, rb);
       else
@@ -49949,6 +50027,22 @@ vlog_inst_lower_t *vlog_lower_instance_prepare(mir_context_t *mc,
       }
       hash_free(alias_rep);
    }
+
+   if (!sv_elab_only) {
+      for (unsigned i = 0; i < rt_aliases.count; i++) {
+         const rt_alias_pair_t *p = &(rt_aliases.items[i]);
+         int hops_a, hops_b;
+         mir_value_t var_a = mir_search_object(mu, p->da, &hops_a);
+         mir_value_t var_b = mir_search_object(mu, p->db, &hops_b);
+         assert(!mir_is_null(var_a) && !mir_is_null(var_b));
+         assert(hops_a == 0 && hops_b == 0);
+
+         mir_value_t sig_a = mir_build_load(mu, var_a);
+         mir_value_t sig_b = mir_build_load(mu, var_b);
+         vlog_emit_alias_net(&st->g, sig_a, sig_b, p->width, p->flags, p->wrap);
+      }
+   }
+   ACLEAR(rt_aliases);
 
    st->self = mir_build_context_upref(mu, 0);
 
@@ -53280,7 +53374,7 @@ static void vlog_lower_inout_nets(vlog_gen_t *g, vlog_node_t port,
          mir_build_array_ref(g->mu, nets,
                              mir_const(g->mu, t_offset,
                                        base + pos + first - skip));
-      mir_build_map_signal(g->mu, src, dst, mir_const(g->mu, t_offset, count));
+      vlog_emit_alias_net(g, src, dst, count, NET_ALIAS_F_PORT_EXPR, wrap);
    }
 
    free(lvalues);

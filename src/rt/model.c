@@ -294,6 +294,16 @@ typedef struct {
    uint8_t     inline_val[8];
 } rt_isl_pub_t;
 
+typedef struct {
+   rt_signal_t *sig_a;
+   uint32_t     off_a;
+   rt_signal_t *sig_b;
+   uint32_t     off_b;
+   uint32_t     count;
+   uint32_t     flags;
+   object_t    *where;
+} rt_net_alias_t;
+
 typedef struct _rt_model {
    tree_t             top;
    hash_t            *scopes;
@@ -408,6 +418,9 @@ typedef struct _rt_model {
    A(rt_checker_key_t) checker_active;
    hash_t            *sva_verify;   // sva_t * -> rt_sva_verify_t *
    A(sva_t *)         sva_verify_active;
+   A(rt_net_alias_t)  net_aliases;
+   hset_t            *alias_hubs;
+   bool               net_aliases_finalized;
    bool               checker_verify;
    rt_s0_stats_t     *s0_stats;
    A(rt_tcheck_stage_t *) tcheck_stages;
@@ -1452,6 +1465,9 @@ void model_free(rt_model_t *m)
    heap_free(m->effective_heap);
    heap_free(m->driving_heap);
    heap_free(m->eventq_heap);
+   ACLEAR(m->net_aliases);
+   if (m->alias_hubs != NULL)
+      hset_free(m->alias_hubs);
    ename_free_cache(m);
    hash_free(m->ctx_scopes);
    hash_free(m->scopes);
@@ -4630,6 +4646,8 @@ void model_reset(rt_model_t *m)
    // thread TLAB are created here and not released until model_free
    assert(!m->was_reset);
    m->was_reset = true;
+
+   model_finalize_net_aliases(m, true);
 
    // Re-read options as these may have changed
    m->stop_delta = opt_get_int(OPT_STOP_DELTA);
@@ -8352,6 +8370,38 @@ static void clear_pseudo_waveforms(rt_model_t *m, rt_nexus_t *n,
    src->u.pseudo.waveforms.next = NULL;
 }
 
+static rt_nexus_t *alias_hub_for_nexus(rt_model_t *m, rt_nexus_t *n)
+{
+   if (likely(m->alias_hubs == NULL) || !(n->flags & NET_F_INOUT))
+      return NULL;
+
+   for (rt_source_t *o = n->outputs; o; o = o->chain_output) {
+      if (o->tag == SOURCE_PORT
+          && hset_contains(m->alias_hubs, o->u.port.output->signal))
+         return o->u.port.output;
+   }
+
+   return NULL;
+}
+
+static void propagate_inout_effective_now(rt_model_t *m, rt_nexus_t *n)
+{
+   if (n->n_sources == 0)
+      return;
+
+   for (rt_source_t *s = &(n->sources); s; s = s->chain_input) {
+      if (s->tag == SOURCE_PORT
+          && (s->u.port.input->flags & NET_F_INOUT)
+          && tree_kind(s->u.port.input->signal->where) == T_VERILOG) {
+         rt_nexus_t *inp = s->u.port.input;
+         if (inp->flags & NET_F_PENDING)
+            heap_delete(m->effective_heap, heap_delete_ptr_cb, inp);
+         update_effective(m, inp);
+         propagate_inout_effective_now(m, inp);
+      }
+   }
+}
+
 static void update_nexus_now(rt_model_t *m, rt_nexus_t *n)
 {
    if (n->flags & NET_F_PENDING) {
@@ -8377,18 +8427,7 @@ static void update_nexus_now(rt_model_t *m, rt_nexus_t *n)
       update_effective(m, n);
    }
 
-   if (n->n_sources > 0) {
-      for (rt_source_t *s = &(n->sources); s; s = s->chain_input) {
-         if (s->tag == SOURCE_PORT
-             && (s->u.port.input->flags & NET_F_INOUT)
-             && tree_kind(s->u.port.input->signal->where) == T_VERILOG) {
-            if (s->u.port.input->flags & NET_F_PENDING)
-               heap_delete(m->effective_heap, heap_delete_ptr_cb,
-                           s->u.port.input);
-            update_effective(m, s->u.port.input);
-         }
-      }
-   }
+   propagate_inout_effective_now(m, n);
 
    maybe_request_vpi_delta(m);
 }
@@ -8427,24 +8466,25 @@ static void force_signal_raw(rt_model_t *m, rt_signal_t *s, const void *values,
       count -= n->width;
       assert(count >= 0);
 
-      n->flags |= NET_F_FORCED;
+      rt_nexus_t *target = alias_hub_for_nexus(m, n) ?: n;
+      target->flags |= NET_F_FORCED;
 
-      rt_source_t *src = get_pseudo_source(m, n, SOURCE_FORCING);
-      copy_value_ptr(n, &(src->u.pseudo.waveforms.value), vptr);
+      rt_source_t *src = get_pseudo_source(m, target, SOURCE_FORCING);
+      copy_value_ptr(target, &(src->u.pseudo.waveforms.value), vptr);
       src->disconnected = 0;
 
       if (immediate) {
-         clear_pseudo_waveforms(m, n, src);
+         clear_pseudo_waveforms(m, target, src);
          src->u.pseudo.waveforms.when = m->now;
-         update_nexus_now(m, n);
+         update_nexus_now(m, target);
       }
       else {
          waveform_t *w = alloc_waveform(m);
          w->when  = m->now;
          w->next  = NULL;
-         w->value = alloc_value(m, n);
+         w->value = alloc_value(m, target);
 
-         copy_value_ptr(n, &w->value, vptr);
+         copy_value_ptr(target, &w->value, vptr);
 
          queue_waveform(m, &src->u.pseudo.waveforms, w);
 
@@ -8518,18 +8558,20 @@ void release_signal(rt_model_t *m, rt_signal_t *s, int offset, size_t count)
       count -= n->width;
       assert(count >= 0);
 
+      rt_nexus_t *target = alias_hub_for_nexus(m, n) ?: n;
+
       // Releasing a net which is not forced has no effect (IEEE 1800-2017
       // 10.6.2): it must not take the value of a source it never had
-      if (!(n->flags & NET_F_FORCED))
+      if (!(target->flags & NET_F_FORCED))
          continue;
 
-      n->flags &= ~NET_F_FORCED;
+      target->flags &= ~NET_F_FORCED;
 
-      rt_source_t *src = get_pseudo_source(m, n, SOURCE_FORCING);
+      rt_source_t *src = get_pseudo_source(m, target, SOURCE_FORCING);
       if (immediate) {
-         clear_pseudo_waveforms(m, n, src);
+         clear_pseudo_waveforms(m, target, src);
          src->disconnected = 1;
-         update_nexus_now(m, n);
+         update_nexus_now(m, target);
       }
       else
          deltaq_insert_pseudo_source(m, 0, src, false);
@@ -8565,16 +8607,18 @@ void release_signal_now(rt_model_t *m, rt_signal_t *s, int offset,
       count -= n->width;
       assert(count >= 0);
 
-      if (!(n->flags & NET_F_FORCED))
+      rt_nexus_t *target = alias_hub_for_nexus(m, n) ?: n;
+
+      if (!(target->flags & NET_F_FORCED))
          continue;
 
-      n->flags &= ~NET_F_FORCED;
+      target->flags &= ~NET_F_FORCED;
 
-      rt_source_t *src = get_pseudo_source(m, n, SOURCE_FORCING);
-      clear_pseudo_waveforms(m, n, src);
+      rt_source_t *src = get_pseudo_source(m, target, SOURCE_FORCING);
+      clear_pseudo_waveforms(m, target, src);
       src->disconnected = 1;
 
-      update_nexus_now(m, n);
+      update_nexus_now(m, target);
    }
 }
 
@@ -11464,6 +11508,386 @@ void x_map_signal(sig_shared_t *src_ss, uint32_t src_offset,
       src_n = src_n->chain;
       dst_n = dst_n->chain;
    }
+}
+
+void x_alias_net(sig_shared_t *ss_a, uint32_t off_a,
+                 sig_shared_t *ss_b, uint32_t off_b,
+                 uint32_t count, uint32_t flags, object_t *where)
+{
+   rt_model_t *m = get_model();
+   if (m == NULL || count == 0)
+      return;
+
+   rt_signal_t *sig_a = container_of(ss_a, rt_signal_t, shared);
+   rt_signal_t *sig_b = container_of(ss_b, rt_signal_t, shared);
+
+   const rt_net_alias_t entry = {
+      .sig_a = sig_a,
+      .off_a = off_a,
+      .sig_b = sig_b,
+      .off_b = off_b,
+      .count = count,
+      .flags = flags,
+      .where = where,
+   };
+   APUSH(m->net_aliases, entry);
+}
+
+static int rt_alias_canonical_net_kind(const rt_signal_t *s)
+{
+   if (s->where == NULL || tree_kind(s->where) != T_VERILOG)
+      return -1;
+
+   vlog_node_t v = tree_vlog(s->where);
+   if (v == NULL)
+      return -1;
+   if (vlog_kind(v) == V_PORT_DECL && vlog_has_ref(v))
+      v = vlog_ref(v);
+   if (vlog_kind(v) != V_NET_DECL)
+      return -1;
+
+   switch (vlog_subkind(v)) {
+   case V_NET_NONE:
+   case V_NET_WIRE:
+   case V_NET_TRI:
+      return V_NET_WIRE;
+   case V_NET_WAND:
+   case V_NET_TRIAND:
+      return V_NET_WAND;
+   case V_NET_WOR:
+   case V_NET_TRIOR:
+      return V_NET_WOR;
+   default:
+      return vlog_subkind(v);
+   }
+}
+
+typedef struct {
+   rt_signal_t *sig;
+   uint32_t     bit;
+   uint32_t     id;
+} alias_ht_slot_t;
+
+typedef struct {
+   rt_signal_t *sig;
+   uint32_t     bit;
+   uint32_t     id;
+} alias_node_t;
+
+typedef struct {
+   res_memo_t  *res;
+   uint8_t      init_val;
+   tree_t       where;
+   uint32_t     count;
+   rt_signal_t *hub;
+} alias_hub_group_t;
+
+static uint32_t alias_uf_find(uint32_t *parent, uint32_t x)
+{
+   uint32_t r = x;
+   while (parent[r] != r)
+      r = parent[r];
+   while (parent[x] != r) {
+      uint32_t next = parent[x];
+      parent[x] = r;
+      x = next;
+   }
+   return r;
+}
+
+static inline uint32_t alias_ht_get_or_add(alias_ht_slot_t *ht, uint32_t mask,
+                                           alias_node_t *nodes,
+                                           uint32_t *uf_parent,
+                                           uint8_t *uf_rank,
+                                           uint32_t *nnodes,
+                                           rt_signal_t *sig, uint32_t bit)
+{
+   uint64_t h = ((uint64_t)(uintptr_t)sig * 0x9e3779b97f4a7c15ULL)
+                ^ ((uint64_t)bit * 0xbf58476d1ce4e5b9ULL);
+   h ^= h >> 30;
+   h *= 0xbf58476d1ce4e5b9ULL;
+   h ^= h >> 27;
+
+   uint32_t idx = (uint32_t)h & mask;
+   for (;;) {
+      if (ht[idx].sig == NULL) {
+         const uint32_t id = (*nnodes)++;
+         ht[idx].sig = sig;
+         ht[idx].bit = bit;
+         ht[idx].id  = id;
+         nodes[id].sig = sig;
+         nodes[id].bit = bit;
+         nodes[id].id  = id;
+         uf_parent[id] = id;
+         uf_rank[id]   = 0;
+         return id;
+      }
+      if (ht[idx].sig == sig && ht[idx].bit == bit)
+         return ht[idx].id;
+      idx = (idx + 1) & mask;
+   }
+}
+
+static int alias_node_cmp(const void *pa, const void *pb)
+{
+   const alias_node_t *a = pa, *b = pb;
+   if (a->sig != b->sig)
+      return (uintptr_t)a->sig < (uintptr_t)b->sig ? -1 : 1;
+   if (a->bit != b->bit)
+      return a->bit < b->bit ? -1 : 1;
+   return 0;
+}
+
+static rt_signal_t *create_alias_hub_signal(rt_model_t *m, uint32_t count,
+                                            uint8_t init_val, res_memo_t *res,
+                                            tree_t where)
+{
+   const size_t datasz = MAX(3 * (size_t)count, 8);
+   rt_signal_t *s = static_alloc(m, sizeof(rt_signal_t) + datasz);
+
+   const sig_flags_t flags = NET_F_R_IDENT | SIG_F_INIT_EVENT;
+   s->where      = where;
+   s->n_nexus    = 1;
+   s->offset     = 0;
+   s->parent     = m->root;
+   s->resolution = res;
+
+   s->shared.flags = flags;
+   s->shared.size  = count;
+
+   s->nexus.width        = count;
+   s->nexus.size         = 1;
+   s->nexus.n_sources    = 0;
+   s->nexus.offset       = 0;
+   s->nexus.flags        = NET_F_R_IDENT | NET_F_FAST_DRIVER | NET_F_HAS_INITIAL;
+   s->nexus.signal       = s;
+   s->nexus.pending      = NULL;
+   s->nexus.active_delta = DELTA_CYCLE_MAX;
+   s->nexus.event_delta  = DELTA_CYCLE_MAX;
+   s->nexus.last_event   = TIME_HIGH;
+
+   *m->nexus_tail = &(s->nexus);
+   m->nexus_tail = &(s->nexus.chain);
+
+   memset(s->shared.data, init_val, count);
+   memset(s->shared.data + 2 * count, init_val, count);
+
+   return s;
+}
+
+void model_finalize_net_aliases(rt_model_t *m, bool wire_up)
+{
+   if (m->net_aliases.count == 0 || m->net_aliases_finalized)
+      return;
+
+   uint64_t total_bits = 0;
+   for (unsigned i = 0; i < m->net_aliases.count; i++)
+      total_bits += m->net_aliases.items[i].count;
+
+   if (total_bits == 0)
+      return;
+
+   const uint32_t max_nodes = (uint32_t)(2 * total_bits);
+   uint32_t ht_cap = 32;
+   while (ht_cap < 2 * max_nodes)
+      ht_cap <<= 1;
+
+   alias_ht_slot_t *ht = xcalloc_array(ht_cap, sizeof(alias_ht_slot_t));
+   alias_node_t *nodes = xmalloc_array(max_nodes, sizeof(alias_node_t));
+   uint32_t *uf_parent = xmalloc_array(max_nodes, sizeof(uint32_t));
+   uint8_t *uf_rank = xmalloc_array(max_nodes, sizeof(uint8_t));
+   uint32_t nnodes = 0;
+
+   for (unsigned i = 0; i < m->net_aliases.count; i++) {
+      const rt_net_alias_t *e = &(m->net_aliases.items[i]);
+      const bool is_port = !!(e->flags & NET_ALIAS_F_PORT_EXPR);
+
+      if (!is_port) {
+         const int ka = rt_alias_canonical_net_kind(e->sig_a);
+         const int kb = rt_alias_canonical_net_kind(e->sig_b);
+         if ((ka >= 0 && kb >= 0 && ka != kb)
+             || e->sig_a->resolution != e->sig_b->resolution) {
+            const loc_t *loc = e->where != NULL
+               ? tree_loc(tree_from_object(e->where)) : NULL;
+            free(ht);
+            free(nodes);
+            free(uf_parent);
+            free(uf_rank);
+            fatal_at(loc, "net alias operands must have the same net type");
+         }
+      }
+
+      assert(e->sig_a->nexus.size == 1 && e->sig_b->nexus.size == 1);
+      assert(e->off_a + e->count <= e->sig_a->shared.size);
+      assert(e->off_b + e->count <= e->sig_b->shared.size);
+
+      for (uint32_t k = 0; k < e->count; k++) {
+         const uint32_t na = alias_ht_get_or_add(
+            ht, ht_cap - 1, nodes, uf_parent, uf_rank, &nnodes,
+            e->sig_a, e->off_a + k);
+         const uint32_t nb = alias_ht_get_or_add(
+            ht, ht_cap - 1, nodes, uf_parent, uf_rank, &nnodes,
+            e->sig_b, e->off_b + k);
+
+         const uint32_t ra = alias_uf_find(uf_parent, na);
+         const uint32_t rb = alias_uf_find(uf_parent, nb);
+         if (ra == rb) {
+            if (!is_port) {
+               const loc_t *loc = e->where != NULL
+                  ? tree_loc(tree_from_object(e->where)) : NULL;
+               free(ht);
+               free(nodes);
+               free(uf_parent);
+               free(uf_rank);
+               fatal_at(loc, "net bit cannot be aliased to itself");
+            }
+            continue;
+         }
+
+         if (uf_rank[ra] < uf_rank[rb])
+            uf_parent[ra] = rb;
+         else {
+            uf_parent[rb] = ra;
+            if (uf_rank[ra] == uf_rank[rb])
+               uf_rank[ra]++;
+         }
+      }
+   }
+
+   free(ht);
+   free(uf_rank);
+
+   if (!wire_up) {
+      free(nodes);
+      free(uf_parent);
+      return;
+   }
+
+   // Compress paths and compute equivalence class metadata
+   uint32_t *class_size = xcalloc_array(nnodes, sizeof(uint32_t));
+   res_memo_t **class_res = xcalloc_array(nnodes, sizeof(res_memo_t *));
+   uint8_t *class_init = xmalloc_array(nnodes, sizeof(uint8_t));
+   tree_t *class_where = xcalloc_array(nnodes, sizeof(tree_t));
+   uint32_t *class_group = xmalloc_array(nnodes, sizeof(uint32_t));
+   uint32_t *class_slot = xmalloc_array(nnodes, sizeof(uint32_t));
+
+   for (uint32_t i = 0; i < nnodes; i++) {
+      const uint32_t r = alias_uf_find(uf_parent, i);
+      rt_signal_t *sig = nodes[i].sig;
+      const uint8_t init_v = sig->shared.data[2 * sig->shared.size + nodes[i].bit];
+
+      if (class_size[r] == 0) {
+         class_res[r]   = sig->resolution;
+         class_init[r]  = init_v;
+         class_where[r] = sig->where;
+      }
+      else {
+         const int k = rt_alias_canonical_net_kind(sig);
+         if ((k == V_NET_WAND || k == V_NET_WOR) && sig->resolution != NULL)
+            class_res[r] = sig->resolution;
+         if (init_v != 3 /* LOGIC_Z */)
+            class_init[r] = init_v;
+      }
+      class_size[r]++;
+   }
+
+   A(alias_hub_group_t) groups = AINIT;
+   for (uint32_t i = 0; i < nnodes; i++) {
+      if (uf_parent[i] != i || class_size[i] < 2)
+         continue;
+
+      uint32_t gidx = UINT32_MAX;
+      for (uint32_t g = 0; g < groups.count; g++) {
+         if (groups.items[g].res == class_res[i]
+             && groups.items[g].init_val == class_init[i]) {
+            gidx = g;
+            break;
+         }
+      }
+      if (gidx == UINT32_MAX) {
+         gidx = groups.count;
+         const alias_hub_group_t ng = {
+            .res      = class_res[i],
+            .init_val = class_init[i],
+            .where    = class_where[i],
+            .count    = 0,
+            .hub      = NULL,
+         };
+         APUSH(groups, ng);
+      }
+
+      class_group[i] = gidx;
+      class_slot[i]  = groups.items[gidx].count++;
+   }
+
+   if (groups.count > 0) {
+      if (m->alias_hubs == NULL)
+         m->alias_hubs = hset_new(16);
+
+      for (uint32_t g = 0; g < groups.count; g++) {
+         alias_hub_group_t *grp = &(groups.items[g]);
+         grp->hub = create_alias_hub_signal(m, grp->count, grp->init_val,
+                                            grp->res, grp->where);
+         hset_insert(m->alias_hubs, grp->hub);
+      }
+
+      qsort(nodes, nnodes, sizeof(alias_node_t), alias_node_cmp);
+
+      uint32_t i = 0;
+      while (i < nnodes) {
+         const uint32_t r0 = uf_parent[nodes[i].id];
+         if (class_size[r0] < 2) {
+            i++;
+            continue;
+         }
+
+         rt_signal_t *sig = nodes[i].sig;
+         const uint32_t start_bit = nodes[i].bit;
+         const uint32_t gidx = class_group[r0];
+         const uint32_t start_slot = class_slot[r0];
+         uint32_t run_len = 1;
+
+         while (i + run_len < nnodes) {
+            const alias_node_t *nxt = &(nodes[i + run_len]);
+            const uint32_t rn = uf_parent[nxt->id];
+            if (nxt->sig != sig
+                || nxt->bit != start_bit + run_len
+                || class_size[rn] < 2
+                || class_group[rn] != gidx
+                || class_slot[rn] != start_slot + run_len)
+               break;
+            run_len++;
+         }
+
+         {
+            RT_LOCK(sig->lock);
+            rt_nexus_t *nx = split_nexus(m, sig, start_bit, run_len);
+            for (uint32_t rem = run_len; rem > 0; nx = nx->chain) {
+               nx->flags |= NET_F_EFFECTIVE | NET_F_INOUT;
+               rem -= nx->width;
+            }
+            sig->shared.flags &= ~(SIG_F_FAST_NOOP | SIG_F_FAST_DIRECT);
+         }
+
+         rt_signal_t *hub = groups.items[gidx].hub;
+         x_map_signal(&sig->shared, start_bit, &hub->shared, start_slot,
+                      run_len);
+
+         i += run_len;
+      }
+   }
+
+   ACLEAR(groups);
+   free(class_size);
+   free(class_res);
+   free(class_init);
+   free(class_where);
+   free(class_group);
+   free(class_slot);
+   free(nodes);
+   free(uf_parent);
+
+   m->net_aliases_finalized = true;
 }
 
 void x_map_const(sig_shared_t *ss, uint32_t offset,

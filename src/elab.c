@@ -14377,6 +14377,7 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
       reheat_sv_auto(e, true);
 
    if (has_vlog_root) {
+      model_finalize_net_aliases(elab_m, false);
       model_free(elab_m);
       jit_free(elab_jit);
       unit_registry_free(elab_ur);

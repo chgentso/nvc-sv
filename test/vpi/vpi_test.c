@@ -68,6 +68,7 @@ static const vpi_test_t tests[] = {
    { "vpi_ifarr1", vpi_ifarr1_startup },
    { "vpi_handle_reuse1", vpi_handle_reuse1_startup },
    { "vpi_access2", vpi_access2_startup },
+   { "vpi_alias1", vpi_alias1_startup },
    { NULL,    NULL },
 };
 
