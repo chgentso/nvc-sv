@@ -651,6 +651,11 @@ static void build_sensitivity(vlog_node_t ctrl, vlog_node_t v, hset_t *set,
             build_sensitivity(ctrl, vlog_param(v, i), set, is_comb);
       }
       break;
+   case V_PROP_SPEC:
+      // A concurrent assertion in a procedure is evaluated with the values
+      // sampled at its own clocking event (1800-2017 16.14.6) so does not
+      // add to the implicit sensitivity
+      break;
    case V_EVENT_TRIGGER:
       {
          // An event has no value so triggering it reads nothing, but the
