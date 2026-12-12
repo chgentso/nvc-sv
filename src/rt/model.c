@@ -3969,8 +3969,13 @@ static void setup_process(rt_model_t *m, rt_proc_t *p, const char *path)
          rt_model_t *m = get_model();
          if (m->eff_conv_sigs == NULL)
             m->eff_conv_sigs = hset_new(16);
-         for (unsigned i = 1; i < p->closure.nargs; i++)
-            hset_insert(m->eff_conv_sigs, p->closure.args[i].pointer);
+         // The arguments also include the bounds of unconstrained arrays
+         // which may be zero and are never a signal
+         for (unsigned i = 1; i < p->closure.nargs; i++) {
+            void *arg = p->closure.args[i].pointer;
+            if (arg != NULL)
+               hset_insert(m->eff_conv_sigs, arg);
+         }
       }
       break;
    default:
