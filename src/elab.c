@@ -165,6 +165,7 @@ typedef struct _elab_ctx {
    ident_t           dotted;
    ident_t           cloned;
    lib_t             library;
+   tree_t            arch;     // Enclosing architecture
    jit_t            *jit;
    unit_registry_t  *registry;
    mir_context_t    *mir;
@@ -619,18 +620,129 @@ static mod_cache_t *elab_cached_module(object_t *obj, const elab_ctx_t *ctx)
    return mc;
 }
 
-static bool elab_synth_binding_cb(lib_t lib, void *__ctx)
+typedef struct {
+   lib_t   *libs;
+   unsigned count;
+   unsigned max;
+} elab_libset_t;
+
+static void elab_libset_add(elab_libset_t *set, lib_t lib)
 {
-   synth_binding_params_t *params = __ctx;
+   if (lib == NULL)
+      return;
 
-   ident_t name = ident_prefix(lib_name(lib), tree_ident(params->comp), '.');
-   object_t *obj = lib_get_generic(lib, name, NULL);
+   for (unsigned i = 0; i < set->count; i++) {
+      if (set->libs[i] == lib)
+         return;
+   }
 
-   // A Verilog module is bound by the caller
-   *(params->result) = tree_from_object(obj);
-   params->verilog = vlog_from_object(obj) != NULL;
+   if (set->count == set->max) {
+      set->max = MAX(8, set->max * 2);
+      set->libs = xrealloc_array(set->libs, set->max, sizeof(lib_t));
+   }
 
-   return *(params->result) == NULL && !params->verilog;
+   set->libs[set->count++] = lib;
+}
+
+static void elab_libset_context(elab_libset_t *set, tree_t unit,
+                                const elab_ctx_t *ctx)
+{
+   const int nctx = tree_contexts(unit);
+   for (int i = 0; i < nctx; i++) {
+      tree_t c = tree_context(unit, i);
+      switch (tree_kind(c)) {
+      case T_LIBRARY:
+      case T_USE:
+         {
+            ident_t name = ident_until(tree_ident(c), '.');
+            if (name == well_known(W_WORK))
+               elab_libset_add(set, ctx->library);
+            else
+               elab_libset_add(set, lib_find(name));
+         }
+         break;
+      default:
+         break;
+      }
+   }
+}
+
+static bool elab_all_libs_cb(lib_t lib, void *__ctx)
+{
+   elab_libset_add(__ctx, lib);
+   return true;
+}
+
+static int elab_libset_cmp(const void *a, const void *b)
+{
+   return strcmp(istr(lib_name(*(const lib_t *)a)),
+                 istr(lib_name(*(const lib_t *)b)));
+}
+
+static void elab_visible_libs(elab_libset_t *set, unsigned *nscope,
+                              const elab_ctx_t *ctx)
+{
+   // The libraries searched for a unit with the same name as a component
+   // without a binding indication: the work library and the libraries
+   // named in library and use clauses of the enclosing design units
+   // (IEEE 1076-2008 section 7.3.3) followed by all other loaded
+   // libraries in name order, which does not depend on the order in
+   // which libraries were loaded
+
+   elab_libset_add(set, ctx->library);
+
+   if (ctx->arch != NULL) {
+      elab_libset_context(set, ctx->arch, ctx);
+      elab_libset_context(set, tree_primary(ctx->arch), ctx);
+   }
+
+   *nscope = set->count;
+
+   elab_libset_t all = {};
+   lib_for_all(elab_all_libs_cb, &all);
+   qsort(all.libs, all.count, sizeof(lib_t), elab_libset_cmp);
+
+   for (unsigned i = 0; i < all.count; i++)
+      elab_libset_add(set, all.libs[i]);
+
+   free(all.libs);
+}
+
+static bool elab_is_vhdl_entity(object_t *obj)
+{
+   tree_t t = tree_from_object(obj);
+   return t != NULL && tree_kind(t) == T_ENTITY;
+}
+
+static tree_t elab_find_synth_entity(tree_t comp, const elab_ctx_t *ctx,
+                                     bool *verilog)
+{
+   // Find an entity with the same name as the component in a library
+   // visible at the instance or else in any other loaded library: a
+   // Verilog module is used only if there is no such entity
+
+   elab_libset_t set = {};
+   unsigned nscope;
+   elab_visible_libs(&set, &nscope, ctx);
+
+   tree_t entity = NULL;
+   *verilog = false;
+
+   for (unsigned i = 0; entity == NULL && i < set.count; i++) {
+      ident_t name = ident_prefix(lib_name(set.libs[i]), tree_ident(comp), '.');
+      object_t *obj = lib_get_generic(set.libs[i], name, NULL);
+      if (elab_is_vhdl_entity(obj))
+         entity = tree_from_object(obj);
+   }
+
+   for (unsigned i = 0; entity == NULL && !*verilog && i < nscope; i++) {
+      ident_t name = ident_prefix(lib_name(set.libs[i]), tree_ident(comp), '.');
+      object_t *obj = lib_get_generic(set.libs[i], name, NULL);
+      *verilog = vlog_from_object(obj) != NULL;
+   }
+
+   free(set.libs);
+   return entity;
 }
 
 static type_t elab_std_ulogic_equiv(type_t type)
@@ -1048,13 +1160,10 @@ static tree_t elab_default_binding(tree_t inst, const elab_ctx_t *ctx)
    if (entity == NULL && synth_binding) {
       // This is not correct according to the LRM but matches the
       // behaviour of many synthesis tools
-      synth_binding_params_t params = {
-         .comp     = comp,
-         .result   = &entity
-      };
-      lib_for_all(elab_synth_binding_cb, &params);
+      bool verilog;
+      entity = elab_find_synth_entity(comp, ctx, &verilog);
 
-      if (entity == NULL && params.verilog)
+      if (entity == NULL && verilog)
          return NULL;   // Verilog binding handled separately
    }
 
@@ -1995,6 +2104,7 @@ static void elab_inherit_context(elab_ctx_t *ctx, const elab_ctx_t *parent)
    ctx->nroots   = parent->nroots;
    ctx->dotted   = ctx->dotted ?: parent->dotted;
    ctx->library  = ctx->library ?: parent->library;
+   ctx->arch     = ctx->arch ?: parent->arch;
    ctx->out      = ctx->out ?: parent->out;
    ctx->cover    = parent->cover;
    ctx->sdf      = parent->sdf;
@@ -10622,6 +10732,7 @@ static void elab_architecture(tree_t inst, tree_t arch, const elab_ctx_t *ctx)
       .dotted      = ndotted,
       .inst        = ctx->parent != NULL ? inst : NULL,
       .gen_islands = &gen_islands,
+      .arch        = arch,
    };
    elab_inherit_context(&new_ctx, ctx);
 
@@ -10816,6 +10927,20 @@ static void elab_component(tree_t inst, tree_t comp, const elab_ctx_t *ctx)
          ident_t qual = ident_prefix(prefix, tree_ident2(inst), '.');
 
          object_t *obj = lib_get_generic(lib, qual, NULL);
+         if (obj == NULL && lib == ctx->library) {
+            // Libraries visible at the instance before any other
+            elab_libset_t set = {};
+            unsigned nscope;
+            elab_visible_libs(&set, &nscope, ctx);
+            for (unsigned i = 0; obj == NULL && i < nscope; i++) {
+               ident_t q = ident_prefix(lib_name(set.libs[i]),
+                                        tree_ident2(inst), '.');
+               object_t *o = lib_get_generic(set.libs[i], q, NULL);
+               if (vlog_from_object(o) != NULL)
+                  obj = o;
+            }
+            free(set.libs);
+         }
          if (obj == NULL) {
             // Any other library containing a module with this name
             lib_t other;

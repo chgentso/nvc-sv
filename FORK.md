@@ -57,6 +57,13 @@ details of each option.  Known limits are in [TODO.md](TODO.md).
 - Verilog modules can be instantiated from VHDL as `entity work.name`,
   bound to components, or bound through VHDL configurations.  SystemVerilog
   `bind` can target VHDL entities.
+- A component instantiated without a binding indication is bound to the
+  entity of the same name in the work library, else in a library named in a
+  library or use clause of the architecture or its entity, else in any other
+  loaded library in name order; a Verilog module of that name is used only
+  when there is no such entity (same search order, then every library). The
+  result does not depend on which other top-level units or libraries are
+  loaded.
 - Types of a VHDL package can be imported into SystemVerilog.  VHDL
   record ports can be connected from Verilog.  Hierarchical references
   from Verilog can read VHDL signals, and VHDL external names can traverse

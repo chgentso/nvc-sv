@@ -4,6 +4,9 @@ first public release, then the history of upstream nvc from which nvc-sv was
 forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
+## Unreleased
+- VHDL: the default binding of a component (IEEE 1076-2008 7.3.3) no longer depends on which other libraries are loaded. A component whose entity is in a library named in a library or use clause (such as `unisim.FDRE`) was bound to a Verilog module of the same name in another library, such as `unisims_ver.FDRE`, whenever that library was loaded by an extra top-level unit (`unisims_ver.glbl`). The entity of the work library, then of the libraries of the context clauses, then of any other loaded library in name order is used, and a Verilog module only if no entity is found.
+
 ## nvc-sv 0.26.0 - 2026-12-11
 - VHDL: a record aggregate whose array element has a constrained record element constraint, such as `arg2(W-1 downto 0)` with `W = 0`, and a value of an unconstrained type like a function result no longer crashes at initialisation (`variable STD.STANDARD.BIT_VECTOR not found`); this came from the merged upstream fix for #1779.
 - VHDL: `SetVhdlAssertEnable(ERROR, false)` (or any severity) silences the messages of the built-in `MATH_REAL.SQRT` and `NUMERIC_STD` division checks again, as it does the assertions of the package source; the merged upstream `SQRT` implementation reported its domain error regardless.
