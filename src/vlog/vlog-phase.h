@@ -290,6 +290,11 @@ typedef struct {
    unsigned                    ngen_parents;
 } vlog_persist_state_t;
 
+// Persisted callback IDs 32..34 belong to the VHDL deferred units
+// (mir-persist.c): no Verilog callback may use one of them
+#define VLOG_PERSIST_CB_VHDL_FIRST 32
+#define VLOG_PERSIST_CB_VHDL_LAST  34
+
 int vlog_lower_persist_cb_id(mir_lower_fn_t fn);
 mir_lower_fn_t vlog_lower_persist_cb_fn(int id);
 void vlog_lower_export_persist_state(mir_context_t *mc,

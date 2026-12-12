@@ -867,22 +867,22 @@ static int persist_cb_id(mir_lower_fn_t fn)
       return vid;
 
    if (fn == vhdl_lower_deferred)
-      return 32;
+      return VLOG_PERSIST_CB_VHDL_FIRST;
    if (fn == vhdl_lower_predef)
-      return 33;
+      return VLOG_PERSIST_CB_VHDL_FIRST + 1;
    if (fn == vhdl_lower_image_helper)
-      return 34;
+      return VLOG_PERSIST_CB_VHDL_FIRST + 2;
 
    return 0;
 }
 
 static mir_lower_fn_t persist_cb_fn(int id)
 {
-   if (id == 32)
+   if (id == VLOG_PERSIST_CB_VHDL_FIRST)
       return vhdl_lower_deferred;
-   if (id == 33)
+   if (id == VLOG_PERSIST_CB_VHDL_FIRST + 1)
       return vhdl_lower_predef;
-   if (id == 34)
+   if (id == VLOG_PERSIST_CB_VHDL_FIRST + 2)
       return vhdl_lower_image_helper;
 
    return vlog_lower_persist_cb_fn(id);
