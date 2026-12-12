@@ -13564,6 +13564,35 @@ static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg)
       vlog_set_value(v, mr);
    }
 
+   if (vlog_kind(vlog_value(v)) == V_MOD_REF && !vlog_has_ref(vlog_value(v))
+       && vlog_ident(vlog_value(v)) == ident_new("$upward")) {
+      // A subroutine called by its simple name which is not declared in
+      // the module is looked for in the instances above (1800-2017 23.8)
+      tree_t found = NULL;
+      for (tree_t it = hash_get(hctx->parents, hctx->where);
+           it != NULL && found == NULL; it = hash_get(hctx->parents, it)) {
+         if (tree_kind(it) != T_BLOCK)
+            break;
+
+         vlog_node_t d = elab_hier_ref_decl(it, vlog_ident(v));
+         if (d != NULL && (vlog_kind(d) == V_FUNC_DECL
+                           || vlog_kind(d) == V_TASK_DECL))
+            found = it;
+      }
+
+      if (found == NULL) {
+         error_at(vlog_loc(v), "no visible declaration for %pQ in this "
+                  "module or the modules which instantiate it",
+                  vlog_ident(v));
+         return v;
+      }
+
+      vlog_node_t mr = vlog_new(V_MOD_REF);
+      vlog_set_ident(mr, tree_ident(found));
+      vlog_set_loc(mr, vlog_loc(v));
+      vlog_set_value(v, mr);
+   }
+
    vlog_node_t prefix = vlog_value(v);
 
    // The whole of an instance array is selected by the elements of the

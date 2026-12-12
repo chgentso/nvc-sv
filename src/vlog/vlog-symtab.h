@@ -30,6 +30,9 @@ bool vlog_symtab_top_is(vlog_symtab_t *st, vlog_kind_t kind);
 void vlog_symtab_push_members(vlog_symtab_t *st, vlog_node_t class,
                               const ident_t *only, int nonly);
 void vlog_symtab_resolve_deferred(vlog_symtab_t *st);
+bool vlog_symtab_has_upward(vlog_symtab_t *st);
+bool vlog_symtab_is_upward(vlog_symtab_t *st, vlog_node_t call);
+void vlog_symtab_clear_upward(vlog_symtab_t *st);
 bool vlog_symtab_set_forward(vlog_symtab_t *st, bool forward);
 bool vlog_symtab_set_forward_net(vlog_symtab_t *st, bool forward);
 void vlog_symtab_set_implicit(vlog_symtab_t *st, vlog_net_kind_t kind);

@@ -8,7 +8,7 @@ module tfcall1;
   assign x1 = sum(1, 2);     // OK
 
   assign x4 = double(2);     // OK
-  assign x5 = not_here(1);   // Error
+  assign x5 = not_here(1);   // Looked for in the instances above
   assign x7 = no_args();     // OK
 
   function [3:0] double(input [3:0] x);

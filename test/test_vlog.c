@@ -1235,7 +1235,6 @@ START_TEST(test_tfcall1)
       { 36, "return statement can only be used in a subroutine" },
       { 39, "'bob' does not match task name 'task3'" },
       { 42, "'blah' does not match function name 'func2'" },
-      { 11, "no visible declaration for 'not_here'" },
       { -1, NULL }
    };
    expect_errors(expect);

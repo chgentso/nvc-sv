@@ -30014,6 +30014,39 @@ static vlog_node_t sample_action_cb(vlog_node_t v, void *ctx)
    return v;
 }
 
+static vlog_node_t rewrite_upward_call_cb(vlog_node_t v, void *ctx)
+{
+   // A call of a subroutine which is not declared in the module is a
+   // reference to one in an enclosing instance (1800-2017 section 23.8)
+   // which elaboration binds, in the same way as a hierarchical name
+
+   if ((vlog_kind(v) != V_USER_FCALL && vlog_kind(v) != V_USER_TCALL)
+       || !vlog_symtab_is_upward(symtab, v))
+      return v;
+
+   vlog_node_t mr = vlog_new(V_MOD_REF);
+   vlog_set_ident(mr, ident_new("$upward"));
+   vlog_set_loc(mr, vlog_loc(v));
+
+   vlog_node_t h = vlog_new(V_HIER_REF);
+   vlog_set_value(h, mr);
+   vlog_set_ident(h, vlog_ident(v));
+   vlog_set_loc(h, vlog_loc(v));
+   vlog_set_global_flags(h, VLOG_GF_HIER_REF);
+
+   vlog_node_t call = vlog_new(V_METHOD_CALL);
+   vlog_set_value(call, h);
+   vlog_set_ident(call, vlog_ident(v));
+   vlog_set_loc(call, vlog_loc(v));
+   vlog_set_global_flags(call, VLOG_GF_HIER_REF);
+
+   const int nparams = vlog_params(v);
+   for (int i = 0; i < nparams; i++)
+      vlog_add_param(call, vlog_param(v, i));
+
+   return call;
+}
+
 static vlog_node_t rewrite_forward_member_cb(vlog_node_t v, void *ctx)
 {
    if (vlog_kind(v) != V_HIER_REF || vlog_has_ref(v))
@@ -31087,6 +31120,11 @@ static vlog_node_t p_module_declaration(void)
    default_disable_scope = saved_disable_scope;
 
    scope_leave();
+
+   if (vlog_symtab_has_upward(symtab)) {
+      (void)vlog_rewrite(mod, NULL, rewrite_upward_call_cb, NULL);
+      vlog_symtab_clear_upward(symtab);
+   }
 
    (void)vlog_rewrite(mod, NULL, rewrite_forward_member_cb, NULL);
 

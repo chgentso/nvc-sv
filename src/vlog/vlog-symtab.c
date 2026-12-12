@@ -47,6 +47,7 @@ typedef struct _vlog_symtab {
    bool             lenient;        // A unit of this file was skipped
    bool             syntax_error;   // Seen in this file in recovery mode
    hset_t          *reported;      // Names missing since that happened
+   hset_t          *upward;        // Calls to look up in enclosing instances
 } vlog_symtab_t;
 
 typedef struct {
@@ -92,6 +93,8 @@ void vlog_symtab_free(vlog_symtab_t *st)
    ghash_free(st->builtins);
    if (st->reported != NULL)
       hset_free(st->reported);
+   if (st->upward != NULL)
+      hset_free(st->upward);
    free(st);
 }
 
@@ -376,6 +379,35 @@ static bool is_implicit_net(vlog_node_t d)
       && (vlog_flags(vlog_type(d)) & VLOG_F_IMPLICIT_NET);
 }
 
+static bool is_instance_container(vlog_node_t v)
+{
+   switch (vlog_kind(v)) {
+   case V_MODULE:
+   case V_PROGRAM:
+      return true;
+   default:
+      return false;
+   }
+}
+
+bool vlog_symtab_is_upward(vlog_symtab_t *st, vlog_node_t call)
+{
+   return st->upward != NULL && hset_contains(st->upward, call);
+}
+
+bool vlog_symtab_has_upward(vlog_symtab_t *st)
+{
+   return st->upward != NULL;
+}
+
+void vlog_symtab_clear_upward(vlog_symtab_t *st)
+{
+   if (st->upward != NULL) {
+      hset_free(st->upward);
+      st->upward = NULL;
+   }
+}
+
 void vlog_symtab_pop(vlog_symtab_t *st)
 {
    assert(st->top != NULL);
@@ -437,6 +469,17 @@ void vlog_symtab_pop(vlog_symtab_t *st)
               || (st->top->parent->parent != NULL
                   && st->top->parent->parent->container != NULL)))
          APUSH(st->top->parent->deferred, v);
+      else if ((vlog_kind(v) == V_USER_FCALL || vlog_kind(v) == V_USER_TCALL)
+               && st->top->container != NULL
+               && is_instance_container(st->top->container)) {
+         // A subroutine not declared in this module is looked for in the
+         // modules which instantiate it (1800-2017 section 23.8): this
+         // can only be known once the design is elaborated
+         if (st->upward == NULL)
+            st->upward = hset_new(16);
+
+         hset_insert(st->upward, v);
+      }
       else if (vlog_kind(v) != V_MOD_REF) {
          ident_t name = vlog_ident(v);
          report_missing(st, v, name);
