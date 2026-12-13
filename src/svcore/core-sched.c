@@ -144,6 +144,10 @@ void svcore_sched_free(core_sched_t *s)
       ACLEAR(s->arst_domains.items[i].ff_ids);
       ACLEAR(s->arst_domains.items[i].bank_ids);
       ACLEAR(s->arst_domains.items[i].mw_bank_ids);
+      ACLEAR(s->arst_domains.items[i].xedge_ff_bank_ids);
+      ACLEAR(s->arst_domains.items[i].xedge_mw_bank_ids);
+      ACLEAR(s->arst_domains.items[i].xedge_partial_ff_ids);
+      ACLEAR(s->arst_domains.items[i].xedge_partial_bank_ids);
    }
    ACLEAR(s->arst_domains);
 
@@ -496,6 +500,10 @@ static void canonicalize_region_nets(core_region_t *r)
          resolve_signal_bit(r, &ff->rst_net, &ff->rst_bit);
          r->nets.items[ff->rst_net].flags |= CORE_NET_ASYNC_RST;
       }
+      if (ff->xedge_rst_net >= 0) {
+         resolve_signal_bit(r, &ff->xedge_rst_net, &ff->xedge_rst_bit);
+         r->nets.items[ff->xedge_rst_net].flags |= CORE_NET_ASYNC_RST;
+      }
    }
    for (unsigned i = 0; i < r->latches.count; i++) {
       core_latch_t *lt = &(r->latches.items[i]);
@@ -509,6 +517,10 @@ static void canonicalize_region_nets(core_region_t *r)
       if (mw->rst_net >= 0) {
          resolve_signal_bit(r, &mw->rst_net, &mw->rst_bit);
          r->nets.items[mw->rst_net].flags |= CORE_NET_ASYNC_RST;
+      }
+      if (mw->xedge_rst_net >= 0) {
+         resolve_signal_bit(r, &mw->xedge_rst_net, &mw->xedge_rst_bit);
+         r->nets.items[mw->xedge_rst_net].flags |= CORE_NET_ASYNC_RST;
       }
    }
    for (unsigned i = 0; i < r->verts.count; i++) {
@@ -780,6 +792,10 @@ typedef struct {
    int32_t     fi;
    uint8_t     has_rst;
    int32_t     rst_net;
+   int32_t     xedge_rst_net;
+   uint32_t    xedge_rst_bit;
+   uint8_t     xedge_rst_edge;
+   uint8_t     rst_in_d;
    const char *hier;
    size_t      mod_len;
 } ff_sort_item_t;
@@ -799,6 +815,14 @@ static int cmp_ff_sort_item(const void *a, const void *b)
       return fa->has_rst < fb->has_rst ? -1 : 1;
    if (fa->rst_net != fb->rst_net)
       return fa->rst_net < fb->rst_net ? -1 : 1;
+   if (fa->xedge_rst_net != fb->xedge_rst_net)
+      return fa->xedge_rst_net < fb->xedge_rst_net ? -1 : 1;
+   if (fa->xedge_rst_bit != fb->xedge_rst_bit)
+      return fa->xedge_rst_bit < fb->xedge_rst_bit ? -1 : 1;
+   if (fa->xedge_rst_edge != fb->xedge_rst_edge)
+      return fa->xedge_rst_edge < fb->xedge_rst_edge ? -1 : 1;
+   if (fa->rst_in_d != fb->rst_in_d)
+      return fa->rst_in_d < fb->rst_in_d ? -1 : 1;
    if (fa->hier != fb->hier) {
       const int c = strcmp(fa->hier ? fa->hier : "", fb->hier ? fb->hier : "");
       if (c != 0)
@@ -1099,6 +1123,7 @@ bool svcore_schedule_region(core_region_t *r)
       if (ff->d_v >= 0)       APUSH(work, ff->d_v);
       if (ff->en_v >= 0)      APUSH(work, ff->en_v);
       if (ff->rst_val_v >= 0) APUSH(work, ff->rst_val_v);
+      if (ff->xedge_d_v >= 0) APUSH(work, ff->xedge_d_v);
    }
    for (unsigned i = 0; i < r->latches.count; i++)
       APUSH(work, r->latches.items[i].vert_id);
@@ -1529,6 +1554,8 @@ bool svcore_schedule_region(core_region_t *r)
             vert_aff[ff->en_v] = aid;
          if (ff->rst_val_v >= 0 && live[ff->rst_val_v] && vert_aff[ff->rst_val_v] == 0)
             vert_aff[ff->rst_val_v] = aid;
+         if (ff->xedge_d_v >= 0 && live[ff->xedge_d_v] && vert_aff[ff->xedge_d_v] == 0)
+            vert_aff[ff->xedge_d_v] = aid;
       }
       for (unsigned i = 0; i < r->latches.count; i++) {
          const core_latch_t *lt = &(r->latches.items[i]);
@@ -2045,6 +2072,30 @@ bool svcore_schedule_region(core_region_t *r)
          }
          APUSH(s->arst_domains.items[rdom_id].ff_ids, (int32_t)i);
       }
+      if (ff->xedge_rst_net >= 0) {
+         int32_t rdom_id = -1;
+         for (unsigned d = 0; d < s->arst_domains.count; d++) {
+            const core_arst_domain_t *ad = &(s->arst_domains.items[d]);
+            if (ad->rst_net == ff->xedge_rst_net && ad->rst_bit == ff->xedge_rst_bit
+                && ad->rst_edge == ff->xedge_rst_edge) {
+               rdom_id = (int32_t)d;
+               break;
+            }
+         }
+         if (rdom_id < 0) {
+            rdom_id = (int32_t)s->arst_domains.count;
+            core_arst_domain_t ad = {
+               .id         = (uint32_t)rdom_id,
+               .rst_net    = ff->xedge_rst_net,
+               .rst_bit    = ff->xedge_rst_bit,
+               .rst_edge   = ff->xedge_rst_edge,
+               .is_derived = !(r->nets.items[ff->xedge_rst_net].flags & CORE_NET_INPUT),
+            };
+            APUSH(s->arst_domains, ad);
+         }
+         if (ff->rst_in_d && ff->xedge_d_v >= 0)
+            APUSH(s->arst_domains.items[rdom_id].xedge_partial_ff_ids, (int32_t)i);
+      }
    }
 
    for (unsigned i = 0; i < r->memwrs.count; i++) {
@@ -2093,6 +2144,28 @@ bool svcore_schedule_region(core_region_t *r)
             APUSH(s->arst_domains, ad);
          }
       }
+      if (mw->xedge_rst_net >= 0) {
+         int32_t rdom_id = -1;
+         for (unsigned d = 0; d < s->arst_domains.count; d++) {
+            const core_arst_domain_t *ad = &(s->arst_domains.items[d]);
+            if (ad->rst_net == mw->xedge_rst_net && ad->rst_bit == mw->xedge_rst_bit
+                && ad->rst_edge == mw->xedge_rst_edge) {
+               rdom_id = (int32_t)d;
+               break;
+            }
+         }
+         if (rdom_id < 0) {
+            rdom_id = (int32_t)s->arst_domains.count;
+            core_arst_domain_t ad = {
+               .id         = (uint32_t)rdom_id,
+               .rst_net    = mw->xedge_rst_net,
+               .rst_bit    = mw->xedge_rst_bit,
+               .rst_edge   = mw->xedge_rst_edge,
+               .is_derived = !(r->nets.items[mw->xedge_rst_net].flags & CORE_NET_INPUT),
+            };
+            APUSH(s->arst_domains, ad);
+         }
+      }
    }
 
    // Chunk FFs and memwrs per clock domain into JIT-IR-budgeted banks
@@ -2108,11 +2181,15 @@ bool svcore_schedule_region(core_region_t *r)
             const int32_t fi = cd->ff_ids.items[i];
             const core_ff_t *ff = &(r->ffs.items[fi]);
             const char *hn = istr(r->nets.items[ff->net_id].hier_name);
-            items[i].fi      = fi;
-            items[i].has_rst = ff->rst_net >= 0 ? 0 : 1;
-            items[i].rst_net = ff->rst_net;
-            items[i].hier    = hn;
-            items[i].mod_len = ff_mod_prefix_len(hn);
+            items[i].fi             = fi;
+            items[i].has_rst        = ff->rst_net >= 0 ? 0 : 1;
+            items[i].rst_net        = ff->rst_net;
+            items[i].xedge_rst_net  = ff->xedge_rst_net;
+            items[i].xedge_rst_bit  = ff->xedge_rst_bit;
+            items[i].xedge_rst_edge = (uint8_t)ff->xedge_rst_edge;
+            items[i].rst_in_d       = ff->rst_in_d ? 1 : 0;
+            items[i].hier           = hn;
+            items[i].mod_len        = ff_mod_prefix_len(hn);
          }
          qsort(items, cd->ff_ids.count, sizeof(ff_sort_item_t), cmp_ff_sort_item);
          for (unsigned i = 0; i < cd->ff_ids.count; i++)
@@ -2123,6 +2200,10 @@ bool svcore_schedule_region(core_region_t *r)
       int32_t cur_bank = -1;
       bool cur_has_rst = false;
       int32_t cur_rst_net = -1;
+      int32_t cur_xrst_net = -1;
+      uint32_t cur_xrst_bit = 0;
+      core_edge_t cur_xrst_edge = CORE_EDGE_NONE;
+      bool cur_rst_in_d = false;
       const char *cur_hier = NULL;
       size_t cur_mod_len = 0;
       for (unsigned i = 0; i < cd->ff_ids.count; i++) {
@@ -2143,8 +2224,14 @@ bool svcore_schedule_region(core_region_t *r)
             const bool mod_changed = (mlen != cur_mod_len)
                || (mlen > 0 && cur_hier != NULL
                    && memcmp(hn, cur_hier, mlen) != 0);
+            const bool xrst_diff = (ff->xedge_rst_net != cur_xrst_net)
+               || (ff->xedge_rst_net >= 0
+                   && (ff->xedge_rst_bit != cur_xrst_bit
+                       || ff->xedge_rst_edge != cur_xrst_edge))
+               || (ff->rst_in_d != cur_rst_in_d);
             if (has_rst != cur_has_rst
                 || ff->rst_net != cur_rst_net
+                || xrst_diff
                 || bk->ff_ids.count >= max_ffs
                 || (mod_changed && bk->ff_ids.count >= mod_split_min)
                 || (bk->ff_ids.count > 0 && bk->est_irs + w > CORE_FF_BANK_MAX_IRS))
@@ -2152,25 +2239,43 @@ bool svcore_schedule_region(core_region_t *r)
          }
          if (cur_bank < 0) {
             cur_bank = (int32_t)s->ff_banks.count;
-            cur_has_rst = has_rst;
-            cur_rst_net = ff->rst_net;
-            cur_hier = hn;
-            cur_mod_len = mlen;
+            cur_has_rst   = has_rst;
+            cur_rst_net   = ff->rst_net;
+            cur_xrst_net  = ff->xedge_rst_net;
+            cur_xrst_bit  = ff->xedge_rst_bit;
+            cur_xrst_edge = ff->xedge_rst_edge;
+            cur_rst_in_d  = ff->rst_in_d;
+            cur_hier      = hn;
+            cur_mod_len   = mlen;
             core_ff_bank_t bk = { .id = (uint32_t)cur_bank, .clk_dom_id = d };
             APUSH(s->ff_banks, bk);
             APUSH(cd->ff_bank_ids, (uint32_t)cur_bank);
+            if (ff->xedge_rst_net >= 0 && !ff->rst_in_d) {
+               for (unsigned ad_i = 0; ad_i < s->arst_domains.count; ad_i++) {
+                  core_arst_domain_t *ad = &(s->arst_domains.items[ad_i]);
+                  if (ad->rst_net == ff->xedge_rst_net
+                      && ad->rst_bit == ff->xedge_rst_bit
+                      && ad->rst_edge == ff->xedge_rst_edge) {
+                     APUSH(ad->xedge_ff_bank_ids, (uint32_t)cur_bank);
+                     break;
+                  }
+               }
+            }
          }
          core_ff_bank_t *bk = &(s->ff_banks.items[cur_bank]);
          APUSH(bk->ff_ids, fi);
          bk->est_irs += w;
       }
 
-      // Memwr banks (keep async-reset-branch writes in separate banks so
-      // arst domains can invoke them directly on async reset edges)
+      // Memwr banks (keep async-reset-branch and x-edge-sensitive writes in
+      // separate banks so arst domains can invoke them directly)
       int32_t cur_mwb = -1;
       int32_t cur_mw_rst_net = -1;
       uint32_t cur_mw_rst_bit = 0;
       core_edge_t cur_mw_rst_edge = CORE_EDGE_NONE;
+      int32_t cur_mw_xrst_net = -1;
+      uint32_t cur_mw_xrst_bit = 0;
+      core_edge_t cur_mw_xrst_edge = CORE_EDGE_NONE;
       for (unsigned i = 0; i < cd->memwr_ids.count; i++) {
          const int32_t mi = cd->memwr_ids.items[i];
          const core_memwr_t *mw = &(r->memwrs.items[mi]);
@@ -2181,7 +2286,10 @@ bool svcore_schedule_region(core_region_t *r)
             const core_memwr_bank_t *mb = &(s->mw_banks.items[cur_mwb]);
             const bool rst_diff = (mw->rst_net != cur_mw_rst_net)
                || (mw->rst_net >= 0 && (mw->rst_bit != cur_mw_rst_bit
-                                        || mw->rst_edge != cur_mw_rst_edge));
+                                        || mw->rst_edge != cur_mw_rst_edge))
+               || (mw->xedge_rst_net != cur_mw_xrst_net)
+               || (mw->xedge_rst_net >= 0 && (mw->xedge_rst_bit != cur_mw_xrst_bit
+                                              || mw->xedge_rst_edge != cur_mw_xrst_edge));
             if (rst_diff
                 || mb->memwr_ids.count >= CORE_FF_BANK_MAX_FFS
                 || (mb->memwr_ids.count > 0 && mb->est_irs + w > CORE_FF_BANK_MAX_IRS))
@@ -2189,9 +2297,12 @@ bool svcore_schedule_region(core_region_t *r)
          }
          if (cur_mwb < 0) {
             cur_mwb = (int32_t)s->mw_banks.count;
-            cur_mw_rst_net  = mw->rst_net;
-            cur_mw_rst_bit  = mw->rst_bit;
-            cur_mw_rst_edge = mw->rst_edge;
+            cur_mw_rst_net   = mw->rst_net;
+            cur_mw_rst_bit   = mw->rst_bit;
+            cur_mw_rst_edge  = mw->rst_edge;
+            cur_mw_xrst_net  = mw->xedge_rst_net;
+            cur_mw_xrst_bit  = mw->xedge_rst_bit;
+            cur_mw_xrst_edge = mw->xedge_rst_edge;
             core_memwr_bank_t mb = { .id = (uint32_t)cur_mwb, .clk_dom_id = d };
             APUSH(s->mw_banks, mb);
             APUSH(cd->mw_bank_ids, (uint32_t)cur_mwb);
@@ -2201,6 +2312,17 @@ bool svcore_schedule_region(core_region_t *r)
                   if (ad->rst_net == mw->rst_net && ad->rst_bit == mw->rst_bit
                       && ad->rst_edge == mw->rst_edge) {
                      APUSH(ad->mw_bank_ids, (uint32_t)cur_mwb);
+                     break;
+                  }
+               }
+            }
+            if (mw->xedge_rst_net >= 0) {
+               for (unsigned ad_i = 0; ad_i < s->arst_domains.count; ad_i++) {
+                  core_arst_domain_t *ad = &(s->arst_domains.items[ad_i]);
+                  if (ad->rst_net == mw->xedge_rst_net
+                      && ad->rst_bit == mw->xedge_rst_bit
+                      && ad->rst_edge == mw->xedge_rst_edge) {
+                     APUSH(ad->xedge_mw_bank_ids, (uint32_t)cur_mwb);
                      break;
                   }
                }
@@ -2235,6 +2357,35 @@ bool svcore_schedule_region(core_region_t *r)
             APUSH(ad->bank_ids, (uint32_t)cur_ab);
          }
          core_arst_bank_t *ab = &(s->arst_banks.items[cur_ab]);
+         APUSH(ab->ff_ids, fi);
+         ab->est_irs += w;
+      }
+
+      // Partial-reset FFs also need an X/Z-edge bank (only emitted when rst_in_d)
+      int32_t cur_xb = -1;
+      for (unsigned i = 0; i < ad->xedge_partial_ff_ids.count; i++) {
+         const int32_t fi = ad->xedge_partial_ff_ids.items[i];
+         const core_ff_t *ff = &(r->ffs.items[fi]);
+         const uint32_t nw = core_nwords(r->nets.items[ff->net_id].width);
+         const uint32_t w = 24u * nw;
+
+         if (cur_xb >= 0) {
+            const core_arst_bank_t *ab = &(s->arst_banks.items[cur_xb]);
+            if (ab->ff_ids.count >= CORE_FF_BANK_MAX_FFS
+                || (ab->ff_ids.count > 0 && ab->est_irs + w > CORE_FF_BANK_MAX_IRS))
+               cur_xb = -1;
+         }
+         if (cur_xb < 0) {
+            cur_xb = (int32_t)s->arst_banks.count;
+            core_arst_bank_t ab = {
+               .id          = (uint32_t)cur_xb,
+               .arst_dom_id = d,
+               .is_xedge    = true,
+            };
+            APUSH(s->arst_banks, ab);
+            APUSH(ad->xedge_partial_bank_ids, (uint32_t)cur_xb);
+         }
+         core_arst_bank_t *ab = &(s->arst_banks.items[cur_xb]);
          APUSH(ab->ff_ids, fi);
          ab->est_irs += w;
       }
@@ -2429,8 +2580,8 @@ bool svcore_schedule_region(core_region_t *r)
    // Sinks: FFs, latches, memwrs
    for (unsigned i = 0; i < r->ffs.count; i++) {
       const core_ff_t *ff = &(r->ffs.items[i]);
-      const int32_t sinks[3] = { ff->d_v, ff->en_v, ff->rst_val_v };
-      for (int k = 0; k < 3; k++) {
+      const int32_t sinks[4] = { ff->d_v, ff->en_v, ff->rst_val_v, ff->xedge_d_v };
+      for (int k = 0; k < 4; k++) {
          const int32_t rv = resolve_comb_vert(r, s, sinks[k]);
          if (rv >= 0 && r->verts.items[rv].op != CORE_OP_CONST
              && r->verts.items[rv].op != CORE_OP_NET_RD
@@ -3393,7 +3544,8 @@ bool svcore_schedule_region(core_region_t *r)
       core_arst_bank_t *ab = &(s->arst_banks.items[a]);
       for (unsigned i = 0; i < ab->ff_ids.count; i++) {
          const core_ff_t *ff = &(r->ffs.items[ab->ff_ids.items[i]]);
-         add_vert_dep_xmask(r, s, ff->rst_val_v, ab->dep_mask);
+         add_vert_dep_xmask(r, s, ab->is_xedge ? ff->xedge_d_v : ff->rst_val_v,
+                            ab->dep_mask);
       }
    }
 

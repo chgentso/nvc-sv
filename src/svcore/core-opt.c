@@ -749,6 +749,10 @@ static void opt_canonicalize_nets(core_region_t *r)
          opt_resolve_signal_bit(r, &ff->rst_net, &ff->rst_bit);
          r->nets.items[ff->rst_net].flags |= CORE_NET_ASYNC_RST;
       }
+      if (ff->xedge_rst_net >= 0) {
+         opt_resolve_signal_bit(r, &ff->xedge_rst_net, &ff->xedge_rst_bit);
+         r->nets.items[ff->xedge_rst_net].flags |= CORE_NET_ASYNC_RST;
+      }
    }
    for (unsigned i = 0; i < r->latches.count; i++)
       r->latches.items[i].net_id = core_net_find(r, r->latches.items[i].net_id);
@@ -760,6 +764,10 @@ static void opt_canonicalize_nets(core_region_t *r)
       if (mw->rst_net >= 0) {
          opt_resolve_signal_bit(r, &mw->rst_net, &mw->rst_bit);
          r->nets.items[mw->rst_net].flags |= CORE_NET_ASYNC_RST;
+      }
+      if (mw->xedge_rst_net >= 0) {
+         opt_resolve_signal_bit(r, &mw->xedge_rst_net, &mw->xedge_rst_bit);
+         r->nets.items[mw->xedge_rst_net].flags |= CORE_NET_ASYNC_RST;
       }
    }
    for (unsigned i = 0; i < r->verts.count; i++) {
@@ -1049,6 +1057,7 @@ static void opt_compute_topo_and_sccs(opt_ctx_t *oc, i32_list_t *topo_out)
       if (ff->d_v >= 0)       APUSH(work, ff->d_v);
       if (ff->en_v >= 0)      APUSH(work, ff->en_v);
       if (ff->rst_val_v >= 0) APUSH(work, ff->rst_val_v);
+      if (ff->xedge_d_v >= 0) APUSH(work, ff->xedge_d_v);
    }
    for (unsigned i = 0; i < r->latches.count; i++) {
       const core_latch_t *lt = &(r->latches.items[i]);
@@ -3319,6 +3328,7 @@ static void opt_apply_replacements(opt_ctx_t *oc)
       if (ff->d_v >= 0)       ff->d_v = opt_resolve(oc, ff->d_v);
       if (ff->en_v >= 0)      ff->en_v = opt_resolve(oc, ff->en_v);
       if (ff->rst_val_v >= 0) ff->rst_val_v = opt_resolve(oc, ff->rst_val_v);
+      if (ff->xedge_d_v >= 0) ff->xedge_d_v = opt_resolve(oc, ff->xedge_d_v);
 
       // Simplify constant-1 FF enable to unconditional
       if (ff->en_v >= 0 && r->verts.items[ff->en_v].op == CORE_OP_CONST
@@ -3460,6 +3470,7 @@ static void opt_dce_and_compact(core_region_t *r)
       if (ff->d_v >= 0)       APUSH(work, ff->d_v);
       if (ff->en_v >= 0)      APUSH(work, ff->en_v);
       if (ff->rst_val_v >= 0) APUSH(work, ff->rst_val_v);
+      if (ff->xedge_d_v >= 0) APUSH(work, ff->xedge_d_v);
    }
    for (unsigned i = 0; i < r->latches.count; i++) {
       const core_latch_t *lt = &(r->latches.items[i]);
@@ -3648,6 +3659,7 @@ static void opt_dce_and_compact(core_region_t *r)
       if (ff->d_v >= 0)       ff->d_v = remap[ff->d_v];
       if (ff->en_v >= 0)      ff->en_v = remap[ff->en_v];
       if (ff->rst_val_v >= 0) ff->rst_val_v = remap[ff->rst_val_v];
+      if (ff->xedge_d_v >= 0) ff->xedge_d_v = remap[ff->xedge_d_v];
    }
    for (unsigned i = 0; i < r->latches.count; i++) {
       core_latch_t *lt = &(r->latches.items[i]);

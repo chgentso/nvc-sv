@@ -41,7 +41,7 @@
 // Serialized Binary Descriptor Format (persisted in .elab.mir const data)
 
 #define CORE_DESC_MAGIC    0x45524F43u   // "CORE"
-#define CORE_DESC_VERSION  12u
+#define CORE_DESC_VERSION  13u
 
 typedef enum {
    CORE_DOM_DERIVED   = (1u << 0),
@@ -264,6 +264,12 @@ typedef struct {
    uint32_t bank_count;
    uint32_t mw_bank_off;
    uint32_t mw_bank_count;
+   uint32_t xedge_ff_off;
+   uint32_t xedge_ff_count;
+   uint32_t xedge_mw_off;
+   uint32_t xedge_mw_count;
+   uint32_t xedge_p_off;
+   uint32_t xedge_p_count;
 } core_desc_arst_dom_t;
 
 typedef struct {
@@ -976,6 +982,15 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       const uint32_t mwb_off = u32_pool.count;
       for (unsigned i = 0; i < ad->mw_bank_ids.count; i++)
          APUSH(u32_pool, ad->mw_bank_ids.items[i]);
+      const uint32_t xff_off = u32_pool.count;
+      for (unsigned i = 0; i < ad->xedge_ff_bank_ids.count; i++)
+         APUSH(u32_pool, ad->xedge_ff_bank_ids.items[i]);
+      const uint32_t xmw_off = u32_pool.count;
+      for (unsigned i = 0; i < ad->xedge_mw_bank_ids.count; i++)
+         APUSH(u32_pool, ad->xedge_mw_bank_ids.items[i]);
+      const uint32_t xp_off = u32_pool.count;
+      for (unsigned i = 0; i < ad->xedge_partial_bank_ids.count; i++)
+         APUSH(u32_pool, ad->xedge_partial_bank_ids.items[i]);
       const core_net_t *rnet = &(r->nets.items[ad->rst_net]);
       uint32_t rflags = ad->is_derived ? CORE_DOM_DERIVED : 0u;
       if (ad->is_derived && (rnet->flags & (CORE_NET_FF | CORE_NET_LATCH)) == 0
@@ -984,14 +999,20 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       if (rnet->is_two_state)
          rflags |= CORE_DOM_TWO_STATE;
       core_desc_arst_dom_t da = {
-         .rst_slot      = s->net_slot[ad->rst_net],
-         .rst_bit       = ad->rst_bit,
-         .rst_edge      = (uint32_t)ad->rst_edge,
-         .is_derived    = rflags,
-         .bank_off      = bk_off,
-         .bank_count    = ad->bank_ids.count,
-         .mw_bank_off   = mwb_off,
-         .mw_bank_count = ad->mw_bank_ids.count,
+         .rst_slot       = s->net_slot[ad->rst_net],
+         .rst_bit        = ad->rst_bit,
+         .rst_edge       = (uint32_t)ad->rst_edge,
+         .is_derived     = rflags,
+         .bank_off       = bk_off,
+         .bank_count     = ad->bank_ids.count,
+         .mw_bank_off    = mwb_off,
+         .mw_bank_count  = ad->mw_bank_ids.count,
+         .xedge_ff_off   = xff_off,
+         .xedge_ff_count = ad->xedge_ff_bank_ids.count,
+         .xedge_mw_off   = xmw_off,
+         .xedge_mw_count = ad->xedge_mw_bank_ids.count,
+         .xedge_p_off    = xp_off,
+         .xedge_p_count  = ad->xedge_partial_bank_ids.count,
       };
       APUSH(arst_domains, da);
    }
@@ -1363,6 +1384,10 @@ struct _core_rt_region {
    A(uint32_t)       triggered_clks;
    uint8_t          *arst_pending;
    A(uint32_t)       pending_arsts;
+   uint8_t          *arst_x_triggered;
+   A(uint32_t)       triggered_arst_x;
+   uint8_t          *arst_xp_pending;
+   A(uint32_t)       pending_arst_xp;
    uint8_t          *ff_bank_dirty;
    uint8_t          *ff_bank_pending;
    A(uint32_t)       pending_ff_banks;
@@ -1587,6 +1612,19 @@ static inline bool is_arst_active_edge(uint8_t old_v, uint8_t cur_v,
       return cur_v == 0;
    if (edge == CORE_EDGE_POS)
       return cur_v == 1;
+   return false;
+}
+
+// IEEE 1800 Table 9-2: async reset edge into X/Z (1->X/Z for negedge, 0->X/Z for posedge)
+static inline bool is_arst_x_edge(uint8_t old_v, uint8_t cur_v,
+                                  core_edge_t edge)
+{
+   if (old_v == cur_v)
+      return false;
+   if (edge == CORE_EDGE_NEG)
+      return old_v == 1 && (cur_v == 2 || cur_v == 3);
+   if (edge == CORE_EDGE_POS)
+      return old_v == 0 && (cur_v == 2 || cur_v == 3);
    return false;
 }
 
@@ -2751,6 +2789,15 @@ static bool check_arst_domains(core_rt_region_t *reg, bool want_derived)
             }
             any = true;
          }
+         else if (is_arst_x_edge(old, cur, (core_edge_t)ad->rst_edge)) {
+            if (!reg->arst_x_triggered[i]) {
+               reg->arst_x_triggered[i] = 1;
+               APUSH(reg->triggered_arst_x, i);
+               reg->n_triggered_clks++;
+               mgr_enqueue_trig(reg);
+            }
+            any = true;
+         }
       }
    }
    return any;
@@ -2836,7 +2883,7 @@ static inline void sample_one_mw_bank(core_rt_region_t *reg, uint32_t mbid, bool
 
 static void sample_triggered_clks(core_rt_region_t *reg)
 {
-   if (reg->triggered_clks.count == 0)
+   if (reg->triggered_clks.count == 0 && reg->triggered_arst_x.count == 0)
       return;
 
    const core_desc_view_t *d = &(reg->d);
@@ -2908,6 +2955,31 @@ static void sample_triggered_clks(core_rt_region_t *reg)
    }
 
    reg->triggered_clks.count = 0;
+
+   // Async-reset edges into X/Z execute the else branch of processes sensitive
+   // to that async-reset domain (IEEE 1800 Table 9-2 / section 12.4).
+   for (unsigned ti = 0; ti < reg->triggered_arst_x.count; ti++) {
+      const uint32_t ad_i = reg->triggered_arst_x.items[ti];
+      reg->arst_x_triggered[ad_i] = 0;
+      const core_desc_arst_dom_t *ad = &(d->arst_domains[ad_i]);
+      for (uint32_t k = 0; k < ad->xedge_ff_count; k++) {
+         const uint32_t bkid = d->u32_pool[ad->xedge_ff_off + k];
+         if (!reg->ff_bank_pending[bkid])
+            sample_one_ff_bank(reg, bkid, true, args, tlab);
+      }
+      for (uint32_t k = 0; k < ad->xedge_mw_count; k++) {
+         const uint32_t mbid = d->u32_pool[ad->xedge_mw_off + k];
+         if (!reg->mw_bank_pending[mbid])
+            sample_one_mw_bank(reg, mbid, true, args, tlab);
+      }
+      if (ad->xedge_p_count > 0 && !reg->arst_xp_pending[ad_i]) {
+         reg->arst_xp_pending[ad_i] = 1;
+         APUSH(reg->pending_arst_xp, ad_i);
+         reg->n_pending_commits++;
+         mgr_enqueue_commit(reg);
+      }
+   }
+   reg->triggered_arst_x.count = 0;
    reg->n_triggered_clks = 0;
 }
 
@@ -3148,6 +3220,8 @@ void *x_svcore_register(const void *desc_blob, size_t size)
    reg->prev_rst        = xcalloc_array(MAX(1u, h->n_arst_domains), 1);
    reg->clk_triggered   = xcalloc_array(MAX(1u, h->n_clk_domains), 1);
    reg->arst_pending    = xcalloc_array(MAX(1u, h->n_arst_domains), 1);
+   reg->arst_x_triggered = xcalloc_array(MAX(1u, h->n_arst_domains), 1);
+   reg->arst_xp_pending  = xcalloc_array(MAX(1u, h->n_arst_domains), 1);
    reg->ff_bank_dirty   = xcalloc_array(MAX(1u, h->n_ff_banks), 1);
    reg->ff_bank_pending = xcalloc_array(MAX(1u, h->n_ff_banks), 1);
    reg->ff_bank_4s      = xcalloc_array(MAX(1u, h->n_ff_banks), 1);
@@ -3677,6 +3751,10 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
       reg->triggered_clks.count = 0;
       memset(reg->arst_pending, 0, MAX(1u, h->n_arst_domains));
       reg->pending_arsts.count = 0;
+      memset(reg->arst_x_triggered, 0, MAX(1u, h->n_arst_domains));
+      reg->triggered_arst_x.count = 0;
+      memset(reg->arst_xp_pending, 0, MAX(1u, h->n_arst_domains));
+      reg->pending_arst_xp.count = 0;
       memset(reg->ff_bank_dirty, 1, MAX(1u, h->n_ff_banks));
       memset(reg->ff_bank_pending, 0, MAX(1u, h->n_ff_banks));
       reg->pending_ff_banks.count = 0;
@@ -4024,13 +4102,22 @@ void rt_svcore_mark_reset_edges(rt_svcore_mgr_t *mgr)
                }
             }
          }
-         if (has_init_edge
-             && is_arst_active_edge(init_v, cur, (core_edge_t)ad->rst_edge)) {
-            if (!reg->arst_pending[i]) {
-               reg->arst_pending[i] = 1;
-               APUSH(reg->pending_arsts, i);
-               reg->n_pending_commits++;
-               mgr_enqueue_commit(reg);
+         if (has_init_edge) {
+            if (is_arst_active_edge(init_v, cur, (core_edge_t)ad->rst_edge)) {
+               if (!reg->arst_pending[i]) {
+                  reg->arst_pending[i] = 1;
+                  APUSH(reg->pending_arsts, i);
+                  reg->n_pending_commits++;
+                  mgr_enqueue_commit(reg);
+               }
+            }
+            else if (is_arst_x_edge(init_v, cur, (core_edge_t)ad->rst_edge)) {
+               if (!reg->arst_x_triggered[i]) {
+                  reg->arst_x_triggered[i] = 1;
+                  APUSH(reg->triggered_arst_x, i);
+                  reg->n_triggered_clks++;
+                  mgr_enqueue_trig(reg);
+               }
             }
          }
       }
@@ -4610,6 +4697,48 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
       }
       reg->pending_arsts.count = 0;
 
+      // 3d. Apply partial-reset FF X/Z-edge updates (rst_in_d merged vectors)
+      for (unsigned pi = 0; pi < reg->pending_arst_xp.count; pi++) {
+         const uint32_t ad_i = reg->pending_arst_xp.items[pi];
+         reg->arst_xp_pending[ad_i] = 0;
+
+         const core_desc_arst_dom_t *ad = &(d->arst_domains[ad_i]);
+         for (uint32_t k = 0; k < ad->xedge_p_count; k++) {
+            const uint32_t ab_i = d->u32_pool[ad->xedge_p_off + k];
+            const core_desc_arst_bank_t *ab = &(d->arst_banks[ab_i]);
+            (void)call_unit_4s(reg, &(reg->arst_4s[ab_i]));
+            reg->st_arst_calls++;
+            bump_b_epoch_any(reg);
+            any_state_changed = true;
+            if (h->step_gating_ok)
+               core_smask_or(reg->dirty_steps, ab->dirty_steps);
+
+            for (uint32_t j = 0; j < ab->aff_ff_count; j++) {
+               const uint32_t bkid = d->u32_pool[ab->aff_ff_off + j];
+               const core_desc_ff_bank_t *bk = &(d->ff_banks[bkid]);
+               uint64_t acc = 0;
+               const uint64_t *bp = reg->state_b + bk->state_off;
+               for (uint32_t w = 0; w < bk->nwords; w++)
+                  acc |= bp[w];
+               reg_unit_xbit_put(reg, reg->ff_cur_has_x, bkid, bk->x_bit, acc != 0);
+               bump_xbit_b_epoch(reg, bk->x_bit);
+               set_ff_bank_dirty(reg, bkid);
+               mark_dirty_banks(reg, bk->cons_ff_off, bk->cons_ff_count,
+                                bk->cons_mw_off, bk->cons_mw_count);
+               if (reg->ff_feeds_deriv_clk[bkid])
+                  reg->deriv_clk_ff_chg = true;
+               if (reg->ff_feeds_deriv_arst[bkid])
+                  reg->deriv_arst_ff_chg = true;
+               if (reg->ff_feeds_out[bkid] && !reg->ff_bank_changed[bkid]) {
+                  reg->ff_bank_changed[bkid] = 1;
+                  APUSH(reg->changed_ff_banks, bkid);
+                  reg->out_pub_dirty = true;
+               }
+            }
+         }
+      }
+      reg->pending_arst_xp.count = 0;
+
       // 4. Settle combinational logic & latches driven by newly committed state
       if (unlikely(reg->unfired_astars.count > 0))
          (void)check_unfired_astars(reg, reg->pending_ff_banks.items, n_clk_bks);
@@ -4641,7 +4770,8 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
              && (reg->deriv_arst_always || reg->deriv_arst_ff_chg
                  || reg->deriv_arst_step_chg)) {
             reg->deriv_arst_ff_chg = false;
-            (void)check_arst_domains(reg, true);
+            if (check_arst_domains(reg, true) && reg->n_triggered_clks > 0)
+               mgr_enqueue_dirty(reg);
          }
 
          // 6. Publish changed outputs & materialised nets
@@ -4919,6 +5049,10 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
       ACLEAR(reg->triggered_clks);
       free(reg->arst_pending);
       ACLEAR(reg->pending_arsts);
+      free(reg->arst_x_triggered);
+      ACLEAR(reg->triggered_arst_x);
+      free(reg->arst_xp_pending);
+      ACLEAR(reg->pending_arst_xp);
       free(reg->ff_bank_dirty);
       free(reg->ff_bank_pending);
       ACLEAR(reg->pending_ff_banks);

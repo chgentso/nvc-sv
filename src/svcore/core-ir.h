@@ -151,6 +151,10 @@ typedef struct {
    int32_t     en_v;
    int32_t     d_v;
    bool        rst_in_d;       // d_v already encodes clocked-edge reset behaviour
+   int32_t     xedge_rst_net;  // Async-reset net in sensitivity list (even else-only)
+   uint32_t    xedge_rst_bit;
+   core_edge_t xedge_rst_edge;
+   int32_t     xedge_d_v;      // Partial-reset X/Z-edge next-state (when rst_in_d)
 } core_ff_t;
 
 typedef struct {
@@ -169,6 +173,9 @@ typedef struct {
    int32_t     rst_net;
    uint32_t    rst_bit;
    core_edge_t rst_edge;
+   int32_t     xedge_rst_net;
+   uint32_t    xedge_rst_bit;
+   core_edge_t xedge_rst_edge;
    int32_t     en_v;
    int32_t     addr_v;
    int32_t     data_v;
@@ -440,6 +447,7 @@ typedef struct {
 typedef struct {
    uint32_t    id;
    uint32_t    arst_dom_id;
+   bool        is_xedge;
    A(int32_t)  ff_ids;
    uint32_t    est_irs;
    uint64_t    dep_mask[CORE_XMASK_WORDS];
@@ -457,6 +465,10 @@ typedef struct {
    A(int32_t)  ff_ids;
    A(uint32_t) bank_ids;
    A(uint32_t) mw_bank_ids;
+   A(uint32_t) xedge_ff_bank_ids;
+   A(uint32_t) xedge_mw_bank_ids;
+   A(int32_t)  xedge_partial_ff_ids;
+   A(uint32_t) xedge_partial_bank_ids;
 } core_arst_domain_t;
 
 typedef struct {

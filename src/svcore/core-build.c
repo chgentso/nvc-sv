@@ -6482,17 +6482,21 @@ static void lower_always_seq(flat_ctx_t *fc, blk_env_t *env,
                                      net->is_signed, net->is_two_state);
       const int32_t aux = (int32_t)fc->r->ffs.count;
       core_ff_t ff = {
-         .vert_id   = fid,
-         .net_id    = nid,
-         .clk_net   = clk_net,
-         .clk_bit   = clk_bit,
-         .clk_edge  = clk_edge,
-         .rst_net   = this_rst_net,
-         .rst_bit   = this_rst_bit,
-         .rst_edge  = this_rst_edge,
-         .rst_val_v = rst_val_v,
-         .en_v      = en_v,
-         .d_v       = d_v,
+         .vert_id        = fid,
+         .net_id         = nid,
+         .clk_net        = clk_net,
+         .clk_bit        = clk_bit,
+         .clk_edge       = clk_edge,
+         .rst_net        = this_rst_net,
+         .rst_bit        = this_rst_bit,
+         .rst_edge       = this_rst_edge,
+         .rst_val_v      = rst_val_v,
+         .en_v           = en_v,
+         .d_v            = d_v,
+         .xedge_rst_net  = rst_net,
+         .xedge_rst_bit  = rst_bit,
+         .xedge_rst_edge = rst_edge,
+         .xedge_d_v      = -1,
       };
       APUSH(fc->r->ffs, ff);
       fc->r->verts.items[fid].aux_id = aux;
@@ -6515,19 +6519,22 @@ static void lower_always_seq(flat_ctx_t *fc, blk_env_t *env,
                                      mem->is_signed, mem->is_two_state);
       const int32_t aux = (int32_t)fc->r->memwrs.count;
       core_memwr_t rec = {
-         .vert_id   = wid,
-         .mem_id    = mw->mem_id,
-         .clk_net   = clk_net,
-         .clk_bit   = clk_bit,
-         .clk_edge  = clk_edge,
-         .rst_net   = -1,
-         .rst_bit   = 0,
-         .rst_edge  = CORE_EDGE_NONE,
-         .en_v      = en_v,
-         .addr_v    = mw->addr_v,
-         .data_v    = mw->data_v,
-         .bit_lo    = mw->bit_lo,
-         .bit_width = mw->bit_width,
+         .vert_id        = wid,
+         .mem_id         = mw->mem_id,
+         .clk_net        = clk_net,
+         .clk_bit        = clk_bit,
+         .clk_edge       = clk_edge,
+         .rst_net        = -1,
+         .rst_bit        = 0,
+         .rst_edge       = CORE_EDGE_NONE,
+         .xedge_rst_net  = rst_net,
+         .xedge_rst_bit  = rst_bit,
+         .xedge_rst_edge = rst_edge,
+         .en_v           = en_v,
+         .addr_v         = mw->addr_v,
+         .data_v         = mw->data_v,
+         .bit_lo         = mw->bit_lo,
+         .bit_width      = mw->bit_width,
       };
       APUSH(fc->r->memwrs, rec);
       fc->r->verts.items[wid].aux_id = aux;
@@ -6548,19 +6555,22 @@ static void lower_always_seq(flat_ctx_t *fc, blk_env_t *env,
                                         mem->is_signed, mem->is_two_state);
          const int32_t aux = (int32_t)fc->r->memwrs.count;
          core_memwr_t rec = {
-            .vert_id   = wid,
-            .mem_id    = mw->mem_id,
-            .clk_net   = clk_net,
-            .clk_bit   = clk_bit,
-            .clk_edge  = clk_edge,
-            .rst_net   = rst_net,
-            .rst_bit   = rst_bit,
-            .rst_edge  = rst_edge,
-            .en_v      = en_v,
-            .addr_v    = mw->addr_v,
-            .data_v    = mw->data_v,
-            .bit_lo    = mw->bit_lo,
-            .bit_width = mw->bit_width,
+            .vert_id        = wid,
+            .mem_id         = mw->mem_id,
+            .clk_net        = clk_net,
+            .clk_bit        = clk_bit,
+            .clk_edge       = clk_edge,
+            .rst_net        = rst_net,
+            .rst_bit        = rst_bit,
+            .rst_edge       = rst_edge,
+            .xedge_rst_net  = -1,
+            .xedge_rst_bit  = 0,
+            .xedge_rst_edge = CORE_EDGE_NONE,
+            .en_v           = en_v,
+            .addr_v         = mw->addr_v,
+            .data_v         = mw->data_v,
+            .bit_lo         = mw->bit_lo,
+            .bit_width      = mw->bit_width,
          };
          APUSH(fc->r->memwrs, rec);
          fc->r->verts.items[wid].aux_id = aux;
@@ -7539,22 +7549,31 @@ static void merge_duplicate_ffs(flat_ctx_t *fc)
       const bool same_clk = (c1 == c2 && cb1 == cb2
                              && ef->clk_edge == ff.clk_edge);
 
-      bool compat_rst = (ef->rst_net < 0 || ff.rst_net < 0);
+      const int32_t er = (ef->xedge_rst_net >= 0) ? ef->xedge_rst_net : ef->rst_net;
+      const uint32_t erb = (ef->xedge_rst_net >= 0) ? ef->xedge_rst_bit : ef->rst_bit;
+      const core_edge_t ere = (ef->xedge_rst_net >= 0) ? ef->xedge_rst_edge : ef->rst_edge;
+      const int32_t fr = (ff.xedge_rst_net >= 0) ? ff.xedge_rst_net : ff.rst_net;
+      const uint32_t frb = (ff.xedge_rst_net >= 0) ? ff.xedge_rst_bit : ff.rst_bit;
+      const core_edge_t fre = (ff.xedge_rst_net >= 0) ? ff.xedge_rst_edge : ff.rst_edge;
+
+      bool compat_rst = (er < 0 || fr < 0);
       if (!compat_rst) {
-         int32_t r1 = ef->rst_net, r2 = ff.rst_net;
-         uint32_t rb1 = ef->rst_bit, rb2 = ff.rst_bit;
+         int32_t r1 = er, r2 = fr;
+         uint32_t rb1 = erb, rb2 = frb;
          resolve_wire_bit(r, &r1, &rb1);
          resolve_wire_bit(r, &r2, &rb2);
-         compat_rst = (r1 == r2 && rb1 == rb2 && ef->rst_edge == ff.rst_edge);
+         compat_rst = (r1 == r2 && rb1 == rb2 && ere == fre);
       }
 
       if (same_clk && compat_rst) {
          const int32_t rd_v = emit_net_rd(fc, nid);
          const bool mixed_rst = ((ef->rst_net >= 0) != (ff.rst_net >= 0))
+            || ((ef->xedge_rst_net >= 0) != (ff.xedge_rst_net >= 0))
             || ef->rst_in_d || ff.rst_in_d;
 
-         int32_t prev_full_d = (ef->en_v >= 0)
+         const int32_t ef_base_d = (ef->en_v >= 0)
             ? emit_mux_if(fc, ef->en_v, ef->d_v, rd_v) : ef->d_v;
+         int32_t prev_full_d = ef_base_d;
          if (mixed_rst && ef->rst_net >= 0 && ef->rst_val_v >= 0 && !ef->rst_in_d) {
             int32_t rbv = emit_extract(fc, emit_net_rd(fc, ef->rst_net),
                                        ef->rst_bit, 1);
@@ -7563,14 +7582,24 @@ static void merge_duplicate_ffs(flat_ctx_t *fc)
             prev_full_d = emit_mux_if(fc, rcond, ef->rst_val_v, prev_full_d);
          }
 
-         int32_t new_full_d = (ff.en_v >= 0)
+         const int32_t ff_base_d = (ff.en_v >= 0)
             ? emit_mux_if(fc, ff.en_v, ff.d_v, rd_v) : ff.d_v;
+         int32_t new_full_d = ff_base_d;
          if (mixed_rst && ff.rst_net >= 0 && ff.rst_val_v >= 0 && !ff.rst_in_d) {
             int32_t rbv = emit_extract(fc, emit_net_rd(fc, ff.rst_net),
                                        ff.rst_bit, 1);
             int32_t rcond = (ff.rst_edge == CORE_EDGE_NEG)
                ? emit_unary(fc, CORE_OP_LNOT, rbv, 1, false) : rbv;
             new_full_d = emit_mux_if(fc, rcond, ff.rst_val_v, new_full_d);
+         }
+
+         int32_t merged_xedge_d = -1;
+         if (mixed_rst && (er >= 0 || fr >= 0)) {
+            const int32_t prev_xd = (ef->xedge_d_v >= 0) ? ef->xedge_d_v
+               : ((ef->xedge_rst_net >= 0) ? ef_base_d : rd_v);
+            const int32_t new_xd = (ff.xedge_d_v >= 0) ? ff.xedge_d_v
+               : ((ff.xedge_rst_net >= 0) ? ff_base_d : rd_v);
+            merged_xedge_d = compose_ff_state(fc, new_xd, rd_v, prev_xd);
          }
 
          int32_t merged_d = compose_ff_state(fc, new_full_d, rd_v, prev_full_d);
@@ -7583,8 +7612,16 @@ static void merge_duplicate_ffs(flat_ctx_t *fc)
          ef = &(r->ffs.items[eidx]);
          ef->d_v  = merged_d;
          ef->en_v = merged_en;
-         if (mixed_rst)
+         if (mixed_rst) {
             ef->rst_in_d = true;
+            ef->xedge_d_v = merged_xedge_d;
+         }
+
+         if (ff.xedge_rst_net >= 0 && ef->xedge_rst_net < 0) {
+            ef->xedge_rst_net  = ff.xedge_rst_net;
+            ef->xedge_rst_bit  = ff.xedge_rst_bit;
+            ef->xedge_rst_edge = ff.xedge_rst_edge;
+         }
 
          if (ff.rst_net >= 0) {
             if (ef->rst_net < 0) {

@@ -3239,8 +3239,9 @@ static void emit_memwr_bank(emit_ctx_t *ec, core_memwr_bank_t *mb, bool is_4s)
 
 static void emit_arst_bank(emit_ctx_t *ec, core_arst_bank_t *ab)
 {
-   ident_t sym = ident_sprintf("%s.$svsim_core_arst_%u_4s",
-                               istr(ec->r->root_name), ab->id);
+   ident_t sym = ident_sprintf("%s.$svsim_core_arst_%s%u_4s",
+                               istr(ec->r->root_name),
+                               ab->is_xedge ? "x_" : "", ab->id);
    ab->sym_4s = sym;
 
    begin_unit(ec, sym, true, false);
@@ -3249,7 +3250,8 @@ static void emit_arst_bank(emit_ctx_t *ec, core_arst_bank_t *ab)
       const core_ff_t *ff = &(ec->r->ffs.items[ab->ff_ids.items[i]]);
       const core_net_t *net = &(ec->r->nets.items[ff->net_id]);
       const uint32_t slot = ec->s->net_slot[ff->net_id];
-      eval_t rv = get_vert_val(ec, ff->rst_val_v);
+      const int32_t val_v = ab->is_xedge ? ff->xedge_d_v : ff->rst_val_v;
+      eval_t rv = get_vert_val(ec, val_v);
       if (net->is_two_state)
          rv = coerce_eval_to_2s(ec, &rv);
       store_eval_to_state(ec, slot, &rv);

@@ -3189,6 +3189,153 @@ START_TEST(test_svcore_xbit_saturation_refcount)
 }
 END_TEST
 
+START_TEST(test_svcore_arst_xz_edges)
+{
+   const char *src =
+      "module arst_xz_dut (\n"
+      "  input  logic       clk,\n"
+      "  input  logic       rst_n,\n"
+      "  input  logic       rst_p,\n"
+      "  input  logic [7:0] d,\n"
+      "  input  logic       we,\n"
+      "  input  logic [1:0] wa,\n"
+      "  output reg   [7:0] a,\n"
+      "  output reg   [7:0] b,\n"
+      "  output reg   [7:0] p,\n"
+      "  output reg   [7:0] q,\n"
+      "  output reg   [7:0] other,\n"
+      "  output reg   [7:0] pv,\n"
+      "  output logic [7:0] m0\n"
+      ");\n"
+      "  reg [7:0] mem [0:3];\n"
+      "  always @(posedge clk or negedge rst_n)\n"
+      "    if (!rst_n) a <= 8'h00;\n"
+      "    else begin\n"
+      "      a <= d;\n"
+      "      b <= d + 8'h10;\n"
+      "      if (we) mem[wa] <= d + 8'h20;\n"
+      "    end\n"
+      "  always @(posedge clk or posedge rst_p)\n"
+      "    if (rst_p) p <= 8'hFF;\n"
+      "    else begin\n"
+      "      p <= d;\n"
+      "      q <= d + 8'h30;\n"
+      "    end\n"
+      "  always @(posedge clk) other <= d;\n"
+      "  always @(posedge clk or negedge rst_n) if (!rst_n) pv[3:0] <= 4'h0; else pv[3:0] <= d[3:0];\n"
+      "  always @(posedge clk)                              pv[7:4] <= d[7:4];\n"
+      "  assign m0 = mem[0];\n"
+      "endmodule\n"
+      "module top_arst_xz;\n"
+      "  logic clk = 0, rst_n = 1, rst_p = 0, we = 1;\n"
+      "  logic [7:0] d = 8'h01;\n"
+      "  logic [1:0] wa = 2'd0;\n"
+      "  wire  [7:0] a, b, p, q, other, pv, m0;\n"
+      "  logic done = 0;\n"
+      "  logic [7:0] err_cnt = 0;\n"
+      "  arst_xz_dut u(.*);\n"
+      "  initial begin\n"
+      "    // Active reset edges\n"
+      "    #1 rst_n = 0; rst_p = 1; #1;\n"
+      "    if (a !== 8'h00 || b !== 8'hxx || m0 !== 8'hxx) err_cnt = err_cnt + 1;\n"
+      "    if (p !== 8'hFF || q !== 8'hxx || other !== 8'hxx) err_cnt = err_cnt + 1;\n"
+      "    if (pv !== 8'hx0) err_cnt = err_cnt + 1;\n"
+      "    // Release reset (0->1 / 1->0: not active edges, no change)\n"
+      "    #1 rst_n = 1; rst_p = 0; #1;\n"
+      "    if (a !== 8'h00 || p !== 8'hFF) err_cnt = err_cnt + 1;\n"
+      "    // Clock once so pv[7:4] = 4'hA, other = 8'hA5\n"
+      "    d = 8'hA5; #1 clk = 1; #1 clk = 0;\n"
+      "    if (other !== 8'hA5 || pv !== 8'hA5) err_cnt = err_cnt + 1;\n"
+      "    // 1->X on negedge rst_n and 0->X on posedge rst_p: else branches MUST run!\n"
+      "    // other and pv[7:4] must NOT change!\n"
+      "    d = 8'h42;\n"
+      "    #1 rst_n = 1'bx; rst_p = 1'bx; #1;\n"
+      "    if (a !== 8'h42 || b !== 8'h52 || m0 !== 8'h62) err_cnt = err_cnt + 1;\n"
+      "    if (p !== 8'h42 || q !== 8'h72) err_cnt = err_cnt + 1;\n"
+      "    if (other !== 8'hA5) err_cnt = err_cnt + 1;\n"
+      "    if (pv !== 8'hA2) err_cnt = err_cnt + 1;\n"
+      "    // X->0 on rst_n and X->1 on rst_p: active reset edges!\n"
+      "    d = 8'h55;\n"
+      "    #1 rst_n = 1'b0; rst_p = 1'b1; #1;\n"
+      "    if (a !== 8'h00 || b !== 8'h52 || m0 !== 8'h62) err_cnt = err_cnt + 1;\n"
+      "    if (p !== 8'hFF || q !== 8'h72) err_cnt = err_cnt + 1;\n"
+      "    if (pv !== 8'hA0) err_cnt = err_cnt + 1;\n"
+      "    // Release, then 1->Z / 0->Z: else branches MUST run!\n"
+      "    #1 rst_n = 1'b1; rst_p = 1'b0; #1;\n"
+      "    d = 8'h66;\n"
+      "    #1 rst_n = 1'bz; rst_p = 1'bz; #1;\n"
+      "    if (a !== 8'h66 || b !== 8'h76 || m0 !== 8'h86) err_cnt = err_cnt + 1;\n"
+      "    if (p !== 8'h66 || q !== 8'h96) err_cnt = err_cnt + 1;\n"
+      "    if (other !== 8'hA5) err_cnt = err_cnt + 1;\n"
+      "    if (pv !== 8'hA6) err_cnt = err_cnt + 1;\n"
+      "    // Z->0 / Z->1: active reset edges!\n"
+      "    #1 rst_n = 1'b0; rst_p = 1'b1; #1;\n"
+      "    if (a !== 8'h00 || p !== 8'hFF || pv !== 8'hA0) err_cnt = err_cnt + 1;\n"
+      "    done = 1;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast = opt_get_int(OPT_ISLAND_FAST);
+
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+   opt_set_int(OPT_ISLAND_FAST, 1);
+
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, strlen(src), loc_file_ref("test_arst_xz.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t m;
+   while ((m = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), m);
+      vlog_check(m);
+      fail_if_errors();
+      vlog_simp(m);
+   }
+
+   ident_t qual = ident_prefix(lib_name(lib_work()), ident_new("top_arst_xz"), '.');
+   object_t *obj = lib_get_generic(lib_work(), qual, NULL);
+   ck_assert_ptr_nonnull(obj);
+
+   mir_context_t *mc = mir_context_new();
+   unit_registry_t *ur = unit_registry_new(mc);
+   jit_t *jit = jit_new(ur, mc);
+   rt_model_t *model = model_new(jit, NULL);
+   vpi_context_t *vpi = vpi_context_new();
+
+   object_t *tops[1] = { obj };
+   tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+   fail_if_errors();
+   ck_assert_ptr_nonnull(top);
+
+   core_design_t *cd = svcore_get_design();
+   ck_assert_ptr_nonnull(cd);
+   ck_assert_uint_eq(cd->regions.count, 1);
+   ck_assert(svcore_region_is_active(cd->regions.items[0]));
+
+   vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+   model_reset(model);
+   model_run(model, UINT64_MAX);
+   fail_if_errors();
+
+   tree_t top_blk = tree_stmt(top, 0);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "done"), 1);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "err_cnt"), 0);
+
+   model_free(model);
+   vpi_context_free(vpi);
+   jit_free(jit);
+   unit_registry_free(ur);
+   mir_context_free(mc);
+   svcore_reset();
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -3215,6 +3362,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_const_initial_blocks);
    tcase_add_test(tc, test_svcore_partial_reset_ff_merge);
    tcase_add_test(tc, test_svcore_xbit_saturation_refcount);
+   tcase_add_test(tc, test_svcore_arst_xz_edges);
    suite_add_tcase(s, tc);
 
    return s;
