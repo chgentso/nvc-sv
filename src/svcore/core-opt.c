@@ -66,7 +66,8 @@ static inline uint64_t word_mask(uint32_t width, uint32_t widx)
 static inline bool net_is_state_boundary(const core_net_t *net)
 {
    return net->is_mem
-      || (net->flags & (CORE_NET_INPUT | CORE_NET_FF | CORE_NET_LATCH)) != 0;
+      || (net->flags & (CORE_NET_INPUT | CORE_NET_FF | CORE_NET_LATCH
+                        | CORE_NET_ASTAR_UNFIRED)) != 0;
 }
 
 static inline bool net_is_pure_comb(const core_net_t *net)
@@ -1065,20 +1066,41 @@ static void opt_compute_topo_and_sccs(opt_ctx_t *oc, i32_list_t *topo_out)
 
    i32_list_t deps = AINIT;
    uint32_t n_live = 0;
-   while (work.count > 0) {
-      const int32_t u = APOP(work);
-      if (u < 0 || live[u])
-         continue;
-      live[u] = 1;
-      n_live++;
-      deps.count = 0;
-      opt_collect_deps(r, latch_of_net, latch_self_read, u, &deps);
-      for (unsigned k = 0; k < deps.count; k++) {
-         const int32_t d = deps.items[k];
-         if (d >= 0 && !live[d])
-            APUSH(work, d);
+   uint8_t *as_pushed LOCAL = r->astars.count > 0
+      ? xcalloc_array(r->astars.count, sizeof(uint8_t)) : NULL;
+   do {
+      while (work.count > 0) {
+         const int32_t u = APOP(work);
+         if (u < 0 || live[u])
+            continue;
+         live[u] = 1;
+         n_live++;
+         deps.count = 0;
+         opt_collect_deps(r, latch_of_net, latch_self_read, u, &deps);
+         for (unsigned k = 0; k < deps.count; k++) {
+            const int32_t d = deps.items[k];
+            if (d >= 0 && !live[d])
+               APUSH(work, d);
+         }
       }
-   }
+      for (unsigned ai = 0; ai < r->astars.count; ai++) {
+         if (as_pushed[ai])
+            continue;
+         const core_astar_t *as = &(r->astars.items[ai]);
+         if (as->unfired_nid < 0)
+            continue;
+         const int32_t rdv = r->nets.items[as->unfired_nid].rd_vert;
+         if (rdv >= 0 && live[rdv]) {
+            as_pushed[ai] = 1;
+            for (unsigned j = 0; j < as->sens_nets.count; j++) {
+               const int32_t snid = core_net_find(r, as->sens_nets.items[j]);
+               const core_net_t *sn = &(r->nets.items[snid]);
+               if (net_is_pure_comb(sn) && sn->driver_v >= 0 && !live[sn->driver_v])
+                  APUSH(work, sn->driver_v);
+            }
+         }
+      }
+   } while (work.count > 0);
    ACLEAR(work);
 
    // Build CSR adjacency over live vertices
@@ -2473,7 +2495,8 @@ static void simplify_vert(opt_ctx_t *oc, int32_t vid)
          case CORE_OP_MOD:
             if ((a_c && const_has_xz(r, av)) || (b_c && const_has_xz(r, bv))
                 || (b_c && const_is_def0(r, bv))) {
-               opt_redirect(oc, vid, opt_make_const_fill(oc, width, UINT64_MAX, UINT64_MAX));
+               const uint64_t f = r->two_state_mode ? 0u : UINT64_MAX;
+               opt_redirect(oc, vid, opt_make_const_fill(oc, width, f, f));
                r->opt.n_const_folds++;
                return;
             }
@@ -2509,7 +2532,8 @@ static void simplify_vert(opt_ctx_t *oc, int32_t vid)
          case CORE_OP_LE:
          case CORE_OP_GT:
          case CORE_OP_GE:
-            if ((a_c && const_has_xz(r, av)) || (b_c && const_has_xz(r, bv))) {
+            if ((op != CORE_OP_EQ && op != CORE_OP_NEQ)
+                && ((a_c && const_has_xz(r, av)) || (b_c && const_has_xz(r, bv)))) {
                opt_redirect(oc, vid, opt_make_const_u64(oc, 1, 1, 1));
                r->opt.n_const_folds++;
                return;
@@ -3319,6 +3343,71 @@ static void opt_apply_replacements(opt_ctx_t *oc)
       }
    }
 
+   // Statically eliminate always-@* time-0 guards whenever any sensitivity net
+   // has folded to a constant differing from its initial value (X/Z/0/init_v).
+   for (unsigned ai = 0; ai < r->astars.count; ai++) {
+      core_astar_t *as = &(r->astars.items[ai]);
+      if (as->unfired_nid < 0)
+         continue;
+      bool fires = false;
+      for (unsigned j = 0; j < as->sens_nets.count; j++) {
+         const int32_t snid = core_net_find(r, as->sens_nets.items[j]);
+         const core_net_t *sn = &(r->nets.items[snid]);
+         if (!net_is_pure_comb(sn) || sn->driver_v < 0)
+            continue;
+         const int32_t drv = opt_resolve(oc, sn->driver_v);
+         if (drv < 0 || r->verts.items[drv].op != CORE_OP_CONST)
+            continue;
+         const core_vert_t *dv = &(r->verts.items[drv]);
+         const uint64_t *ca = const_a_ptr(r, dv);
+         const uint64_t *cb = const_b_ptr(r, dv);
+         const uint32_t nw = core_nwords(sn->width);
+         const core_vert_t *iv = (sn->init_v >= 0
+                                  && r->verts.items[sn->init_v].op == CORE_OP_CONST)
+            ? &(r->verts.items[sn->init_v]) : NULL;
+         const uint64_t *ia = iv != NULL ? const_a_ptr(r, iv) : NULL;
+         const uint64_t *ib = iv != NULL ? const_b_ptr(r, iv) : NULL;
+         const bool is_wire = (sn->decl != NULL && vlog_kind(sn->decl) == V_NET_DECL);
+         for (uint32_t w = 0; w < nw; w++) {
+            const uint64_t wm = word_mask(sn->width, w);
+            const uint64_t da = (w < dv->const_nwords ? ca[w] : 0) & wm;
+            const uint64_t db = (w < dv->const_nwords ? cb[w] : 0) & wm;
+            uint64_t ea, eb;
+            if (r->two_state_mode || sn->is_two_state) {
+               ea = 0;
+               eb = 0;
+            }
+            else if (iv != NULL) {
+               ea = (w < iv->const_nwords ? ia[w] : 0) & wm;
+               eb = (w < iv->const_nwords ? ib[w] : 0) & wm;
+            }
+            else if (is_wire) {
+               ea = 0;
+               eb = wm;
+            }
+            else {
+               ea = wm;
+               eb = wm;
+            }
+            if (da != ea || db != eb) {
+               fires = true;
+               break;
+            }
+         }
+         if (fires)
+            break;
+      }
+      if (fires) {
+         const int32_t z0 = opt_make_const_u64(oc, 1, 0, 0);
+         core_net_t *unet = &(r->nets.items[as->unfired_nid]);
+         unet->flags &= ~CORE_NET_ASTAR_UNFIRED;
+         unet->driver_v = z0;
+         as->unfired_nid = -1;
+         oc->changed = true;
+         r->opt.n_alg_simps++;
+      }
+   }
+
    for (unsigned i = 0; i < r->memwrs.count; i++) {
       core_memwr_t *mw = &(r->memwrs.items[i]);
       if (mw->en_v >= 0)   mw->en_v = opt_resolve(oc, mw->en_v);
@@ -3387,19 +3476,40 @@ static void opt_dce_and_compact(core_region_t *r)
    }
 
    i32_list_t deps = AINIT;
-   while (work.count > 0) {
-      const int32_t u = APOP(work);
-      if (u < 0 || live[u])
-         continue;
-      live[u] = 1;
-      deps.count = 0;
-      opt_collect_deps(r, NULL, NULL, u, &deps);
-      for (unsigned k = 0; k < deps.count; k++) {
-         const int32_t d = deps.items[k];
-         if (d >= 0 && !live[d])
-            APUSH(work, d);
+   uint8_t *as_pushed LOCAL = r->astars.count > 0
+      ? xcalloc_array(r->astars.count, sizeof(uint8_t)) : NULL;
+   do {
+      while (work.count > 0) {
+         const int32_t u = APOP(work);
+         if (u < 0 || live[u])
+            continue;
+         live[u] = 1;
+         deps.count = 0;
+         opt_collect_deps(r, NULL, NULL, u, &deps);
+         for (unsigned k = 0; k < deps.count; k++) {
+            const int32_t d = deps.items[k];
+            if (d >= 0 && !live[d])
+               APUSH(work, d);
+         }
       }
-   }
+      for (unsigned ai = 0; ai < r->astars.count; ai++) {
+         if (as_pushed[ai])
+            continue;
+         const core_astar_t *as = &(r->astars.items[ai]);
+         if (as->unfired_nid < 0)
+            continue;
+         const int32_t rdv = r->nets.items[as->unfired_nid].rd_vert;
+         if (rdv >= 0 && live[rdv]) {
+            as_pushed[ai] = 1;
+            for (unsigned j = 0; j < as->sens_nets.count; j++) {
+               const int32_t snid = core_net_find(r, as->sens_nets.items[j]);
+               const core_net_t *sn = &(r->nets.items[snid]);
+               if (net_is_pure_comb(sn) && sn->driver_v >= 0 && !live[sn->driver_v])
+                  APUSH(work, sn->driver_v);
+            }
+         }
+      }
+   } while (work.count > 0);
    ACLEAR(work);
    ACLEAR(deps);
 

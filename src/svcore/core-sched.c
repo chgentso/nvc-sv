@@ -150,13 +150,22 @@ void svcore_sched_free(core_sched_t *s)
       ACLEAR(s->arst_banks.items[i].ff_ids);
    ACLEAR(s->arst_banks);
 
+   for (unsigned i = 0; i < s->astars.count; i++) {
+      ACLEAR(s->astars.items[i].sens_nets);
+      ACLEAR(s->astars.items[i].cons_ff);
+      ACLEAR(s->astars.items[i].cons_mw);
+   }
+   ACLEAR(s->astars);
+   free(s->net_is_astar_sens);
+
    free(s);
 }
 
 static inline bool net_is_state_boundary(const core_net_t *net)
 {
    return net->is_mem
-      || (net->flags & (CORE_NET_INPUT | CORE_NET_FF | CORE_NET_LATCH)) != 0;
+      || (net->flags & (CORE_NET_INPUT | CORE_NET_FF | CORE_NET_LATCH
+                        | CORE_NET_ASTAR_UNFIRED)) != 0;
 }
 
 static inline bool net_is_pure_comb(const core_net_t *net)
@@ -1020,6 +1029,7 @@ bool svcore_schedule_region(core_region_t *r)
    s->vert_slot = xmalloc_array(MAX(1u, nverts), sizeof(uint32_t));
    s->vert_part = xmalloc_array(MAX(1u, nverts), sizeof(int32_t));
    s->net_in_scc = xcalloc_array(MAX(1u, nnets), sizeof(uint8_t));
+   s->net_is_astar_sens = xcalloc_array(MAX(1u, nnets), sizeof(uint8_t));
    s->net_x_bit = xmalloc_array(MAX(1u, nnets), sizeof(uint32_t));
    s->vert_x_bit = xmalloc_array(MAX(1u, nverts), sizeof(uint32_t));
    s->mem_idx_of_net = xmalloc_array(MAX(1u, nnets), sizeof(uint32_t));
@@ -1096,31 +1106,76 @@ bool svcore_schedule_region(core_region_t *r)
    }
 
    i32_list_t deps = AINIT;
-   while (work.count > 0) {
-      const int32_t u = APOP(work);
-      if (u < 0 || live[u])
-         continue;
-      live[u] = 1;
-      s->n_live_verts++;
+   uint8_t *as_live LOCAL = r->astars.count > 0
+      ? xcalloc_array(r->astars.count, sizeof(uint8_t)) : NULL;
+   do {
+      while (work.count > 0) {
+         const int32_t u = APOP(work);
+         if (u < 0 || live[u])
+            continue;
+         live[u] = 1;
+         s->n_live_verts++;
 
-      if (r->verts.items[u].op == CORE_OP_OPAQUE) {
-         s->failed = true;
-         s->fail_reason = "live opaque vertex";
-         ACLEAR(work);
-         ACLEAR(deps);
-         s->sched_us = get_timestamp_us() - t0;
-         return false;
-      }
+         if (r->verts.items[u].op == CORE_OP_OPAQUE) {
+            s->failed = true;
+            s->fail_reason = "live opaque vertex";
+            ACLEAR(work);
+            ACLEAR(deps);
+            s->sched_us = get_timestamp_us() - t0;
+            return false;
+         }
 
-      deps.count = 0;
-      collect_vert_deps(r, latch_of_net, latch_self_read, u, &deps);
-      for (unsigned k = 0; k < deps.count; k++) {
-         const int32_t d = deps.items[k];
-         if (d >= 0 && !live[d])
-            APUSH(work, d);
+         deps.count = 0;
+         collect_vert_deps(r, latch_of_net, latch_self_read, u, &deps);
+         for (unsigned k = 0; k < deps.count; k++) {
+            const int32_t d = deps.items[k];
+            if (d >= 0 && !live[d])
+               APUSH(work, d);
+         }
       }
-   }
+      for (unsigned ai = 0; ai < r->astars.count; ai++) {
+         if (as_live[ai])
+            continue;
+         const core_astar_t *as = &(r->astars.items[ai]);
+         if (as->unfired_nid < 0)
+            continue;
+         const int32_t rdv = r->nets.items[as->unfired_nid].rd_vert;
+         if (rdv >= 0 && live[rdv]) {
+            as_live[ai] = 1;
+            for (unsigned j = 0; j < as->sens_nets.count; j++) {
+               const int32_t snid = core_net_find(r, as->sens_nets.items[j]);
+               const core_net_t *sn = &(r->nets.items[snid]);
+               if (!sn->is_mem)
+                  s->net_is_astar_sens[snid] = 1;
+               if (net_is_pure_comb(sn) && sn->driver_v >= 0 && !live[sn->driver_v])
+                  APUSH(work, sn->driver_v);
+            }
+         }
+      }
+   } while (work.count > 0);
    ACLEAR(work);
+
+   for (unsigned ai = 0; ai < r->astars.count; ai++) {
+      if (!as_live[ai])
+         continue;
+      const core_astar_t *as = &(r->astars.items[ai]);
+      core_sched_astar_t sa = {
+         .unfired_nid  = as->unfired_nid,
+         .unfired_slot = CORE_NO_SLOT,
+      };
+      for (unsigned j = 0; j < as->sens_nets.count; j++) {
+         const int32_t snid = core_net_find(r, as->sens_nets.items[j]);
+         if (r->nets.items[snid].is_mem)
+            continue;
+         bool dup = false;
+         for (unsigned k = 0; k < sa.sens_nets.count; k++) {
+            if (sa.sens_nets.items[k] == snid) { dup = true; break; }
+         }
+         if (!dup)
+            APUSH(sa.sens_nets, snid);
+      }
+      APUSH(s->astars, sa);
+   }
 
    // Build flat CSR adjacency list over live vertices for iterative Tarjan
    uint32_t *adj_off LOCAL = xcalloc_array(nverts + 1u, sizeof(uint32_t));
@@ -1397,6 +1452,16 @@ bool svcore_schedule_region(core_region_t *r)
                      }
                   }
                }
+            }
+            else if (uv->op == CORE_OP_MUX_IF && uv->a >= 0
+                     && r->verts.items[uv->a].op == CORE_OP_NET_RD
+                     && r->verts.items[uv->a].a >= 0
+                     && (r->nets.items[r->verts.items[uv->a].a].flags
+                         & CORE_NET_ASTAR_UNFIRED) != 0) {
+               // Synthetic always-@* unfired guard: steady-state value is v->c;
+               // ignore time-0 unfired X constant in v->b for xpot partitioning.
+               if (uv->c >= 0 && vert_xpot[uv->c])
+                  is_xp = true;
             }
             else {
                for (uint32_t ei = adj_off[u]; ei < adj_off[u + 1]; ei++) {
@@ -2176,8 +2241,10 @@ bool svcore_schedule_region(core_region_t *r)
          continue;
       const bool need =
          ((net->flags & (CORE_NET_OUTPUT | CORE_NET_MATERIALISED
-                         | CORE_NET_CLOCK | CORE_NET_ASYNC_RST)) != 0)
+                         | CORE_NET_CLOCK | CORE_NET_ASYNC_RST
+                         | CORE_NET_ASTAR_UNFIRED)) != 0)
          || s->net_in_scc[nid] != 0
+         || s->net_is_astar_sens[nid] != 0
          || (net->driver_v < 0 && net->rd_vert >= 0 && live[net->rd_vert]);
       if (need) {
          s->net_slot[nid] = s->n_state_words;
@@ -2418,6 +2485,7 @@ bool svcore_schedule_region(core_region_t *r)
    int32_t *latch_step_of_net LOCAL = xmalloc_array(MAX(1u, nnets), sizeof(int32_t));
    int32_t *comb_part_of_net LOCAL = xmalloc_array(MAX(1u, nnets), sizeof(int32_t));
    int32_t *in_head_of_net LOCAL = xmalloc_array(MAX(1u, nnets), sizeof(int32_t));
+   int32_t *astar_of_net LOCAL = xmalloc_array(MAX(1u, nnets), sizeof(int32_t));
    int32_t *in_next_same LOCAL = xmalloc_array(MAX(1u, r->inputs.count),
                                                sizeof(int32_t));
    for (uint32_t i = 0; i < nnets; i++) {
@@ -2426,6 +2494,12 @@ bool svcore_schedule_region(core_region_t *r)
       latch_step_of_net[i] = -1;
       comb_part_of_net[i] = -1;
       in_head_of_net[i] = -1;
+      astar_of_net[i] = -1;
+   }
+   for (unsigned ai = 0; ai < s->astars.count; ai++) {
+      core_sched_astar_t *sa = &(s->astars.items[ai]);
+      sa->unfired_slot = s->net_slot[sa->unfired_nid];
+      astar_of_net[sa->unfired_nid] = (int32_t)ai;
    }
    for (unsigned i = 0; i < r->inputs.count; i++) {
       const int32_t nid = r->inputs.items[i];
@@ -2526,6 +2600,8 @@ bool svcore_schedule_region(core_region_t *r)
    if (_nid >= 0) { \
       for (int32_t _ii = in_head_of_net[_nid]; _ii >= 0; _ii = in_next_same[_ii]) \
          core_smask_set(s->in_dirty_steps[_ii], (cstep)); \
+      if (astar_of_net[_nid] >= 0) \
+         core_smask_set(s->astars.items[astar_of_net[_nid]].dirty_steps, (cstep)); \
       if (ff_bank_of_net[_nid] >= 0) { \
          core_smask_set(s->ff_banks.items[ff_bank_of_net[_nid]].dirty_steps, (cstep)); \
          if (ff_id_of_net[_nid] >= 0) \
@@ -2646,6 +2722,8 @@ bool svcore_schedule_region(core_region_t *r)
    if (_nid >= 0) { \
       for (int32_t _ii = in_head_of_net[_nid]; _ii >= 0; _ii = in_next_same[_ii]) \
          PUSH_UNIQ_BANK((in_arr)[_ii], (bank_id)); \
+      if (astar_of_net[_nid] >= 0) \
+         PUSH_UNIQ_BANK(s->astars.items[astar_of_net[_nid]].item_field, (bank_id)); \
       if (ff_bank_of_net[_nid] >= 0) { \
          PUSH_UNIQ_BANK((ff_arr)[ff_bank_of_net[_nid]], (bank_id)); \
          if (ff_id_of_net[_nid] >= 0) \

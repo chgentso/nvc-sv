@@ -41,7 +41,7 @@
 // Serialized Binary Descriptor Format (persisted in .elab.mir const data)
 
 #define CORE_DESC_MAGIC    0x45524F43u   // "CORE"
-#define CORE_DESC_VERSION  10u
+#define CORE_DESC_VERSION  11u
 
 typedef enum {
    CORE_DOM_DERIVED   = (1u << 0),
@@ -99,6 +99,8 @@ typedef struct {
    uint32_t n_rd_grps;
    uint32_t n_chg_grps;
    uint32_t n_ff_subs;
+   uint32_t n_astars;
+   uint32_t n_astar_sens;
    uint32_t n_u32_pool;
    uint32_t n_u64_pool;
    uint32_t strtab_bytes;
@@ -278,28 +280,51 @@ typedef struct {
 } core_desc_rd_grp_t;
 
 typedef struct {
-   const core_desc_hdr_t       *hdr;
-   const core_desc_io_t        *inputs;
-   const core_desc_io_t        *outputs;
-   const core_desc_mat_t       *mats;
-   const core_desc_mem_t       *mems;
-   const core_desc_init_t      *inits;
-   const core_desc_step_t      *steps;
-   const core_desc_comb_t      *comb_parts;
-   const core_desc_latch_t     *latch_steps;
-   const core_desc_clk_dom_t   *clk_domains;
-   const core_desc_ff_bank_t   *ff_banks;
-   const core_desc_mw_bank_t   *mw_banks;
-   const core_desc_memwr_t     *memwrs;
-   const core_desc_arst_dom_t  *arst_domains;
-   const core_desc_arst_bank_t *arst_banks;
-   const core_slot_range_t     *slot_ranges;
-   const core_desc_rd_grp_t    *rd_grps;
-   const core_desc_chg_grp_t   *chg_grps;
-   const core_desc_ff_sub_t    *ff_subs;
-   const uint32_t              *u32_pool;
-   const uint64_t              *u64_pool;
-   const char                  *strtab;
+   uint32_t unfired_slot;
+   uint32_t sens_off;
+   uint32_t sens_count;
+   uint32_t cons_ff_off;
+   uint32_t cons_ff_count;
+   uint32_t cons_mw_off;
+   uint32_t cons_mw_count;
+   uint32_t flags;
+   uint64_t dirty_steps[CORE_STEP_MASK_WORDS];
+} core_desc_astar_t;
+
+typedef struct {
+   uint32_t slot;
+   uint32_t width;
+   uint32_t nwords;
+   uint32_t init_kind;
+   uint32_t u64_off;
+   uint32_t multi_nba_bank;
+} core_desc_astar_sens_t;
+
+typedef struct {
+   const core_desc_hdr_t        *hdr;
+   const core_desc_io_t         *inputs;
+   const core_desc_io_t         *outputs;
+   const core_desc_mat_t        *mats;
+   const core_desc_mem_t        *mems;
+   const core_desc_init_t       *inits;
+   const core_desc_step_t       *steps;
+   const core_desc_comb_t       *comb_parts;
+   const core_desc_latch_t      *latch_steps;
+   const core_desc_clk_dom_t    *clk_domains;
+   const core_desc_ff_bank_t    *ff_banks;
+   const core_desc_mw_bank_t    *mw_banks;
+   const core_desc_memwr_t      *memwrs;
+   const core_desc_arst_dom_t   *arst_domains;
+   const core_desc_arst_bank_t  *arst_banks;
+   const core_slot_range_t      *slot_ranges;
+   const core_desc_rd_grp_t     *rd_grps;
+   const core_desc_chg_grp_t    *chg_grps;
+   const core_desc_ff_sub_t     *ff_subs;
+   const core_desc_astar_t      *astars;
+   const core_desc_astar_sens_t *astar_sens;
+   const uint32_t               *u32_pool;
+   const uint64_t               *u64_pool;
+   const char                   *strtab;
 } core_desc_view_t;
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -454,6 +479,8 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
    rd_grp_list_t rd_grps = AINIT;
    A(core_desc_chg_grp_t) chg_grps = AINIT;
    A(core_desc_ff_sub_t) ff_subs = AINIT;
+   A(core_desc_astar_t) astars = AINIT;
+   A(core_desc_astar_sens_t) astar_sens = AINIT;
    A(uint32_t) u32_pool = AINIT;
    A(uint64_t) u64_pool = AINIT;
 
@@ -593,9 +620,12 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
          continue;
 
       const bool is_state = (net->flags & (CORE_NET_FF | CORE_NET_LATCH)) != 0;
-      const bool is_undriven = !is_state && net->driver_v < 0;
+      const bool is_undriven = !is_state && net->driver_v < 0
+         && !(net->flags & CORE_NET_ASTAR_UNFIRED);
       const bool is_scc = s->net_in_scc[nid] != 0;
-      if (!is_state && !is_undriven && !is_scc)
+      const bool is_asens = s->net_is_astar_sens != NULL
+         && s->net_is_astar_sens[nid] != 0;
+      if (!is_state && !is_undriven && !is_scc && !is_asens)
          continue;
 
       const uint32_t nw = core_nwords(net->width);
@@ -624,7 +654,7 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       else if (net->is_two_state) {
          kind = CORE_INIT_ZERO;
       }
-      else if (is_undriven && net->decl != NULL
+      else if ((is_undriven || is_asens) && net->decl != NULL
                && vlog_kind(net->decl) == V_NET_DECL) {
          kind = CORE_INIT_Z;
       }
@@ -959,6 +989,87 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       APUSH(arst_domains, da);
    }
 
+   // Level-sensitive always-@* time-0 fire guards
+   for (unsigned ai = 0; ai < s->astars.count; ai++) {
+      const core_sched_astar_t *sa = &(s->astars.items[ai]);
+      if (sa->unfired_slot == CORE_NO_SLOT)
+         continue;
+      const uint32_t s_off = astar_sens.count;
+      for (unsigned j = 0; j < sa->sens_nets.count; j++) {
+         const int32_t snid = sa->sens_nets.items[j];
+         const uint32_t sl = s->net_slot[snid];
+         if (sl == CORE_NO_SLOT)
+            continue;
+         const core_net_t *sn = &(r->nets.items[snid]);
+         const uint32_t nw = core_nwords(sn->width);
+         uint32_t kind = CORE_INIT_X;
+         uint32_t u64_off = 0;
+         if (sn->init_v >= 0 && r->verts.items[sn->init_v].op == CORE_OP_CONST) {
+            const core_vert_t *cv = &(r->verts.items[sn->init_v]);
+            kind = CORE_INIT_CONST;
+            u64_off = u64_pool.count;
+            for (uint32_t w = 0; w < nw; w++) {
+               uint64_t ca = w < cv->const_nwords ? r->const_a.items[cv->const_off + w] : 0;
+               if (sn->is_two_state) {
+                  uint64_t cb = w < cv->const_nwords ? r->const_b.items[cv->const_off + w] : 0;
+                  ca &= ~cb;
+               }
+               APUSH(u64_pool, ca);
+            }
+            for (uint32_t w = 0; w < nw; w++) {
+               uint64_t cb = (sn->is_two_state || w >= cv->const_nwords)
+                  ? 0 : r->const_b.items[cv->const_off + w];
+               APUSH(u64_pool, cb);
+            }
+         }
+         else if (sn->is_two_state) {
+            kind = CORE_INIT_ZERO;
+         }
+         else if (sn->decl != NULL && vlog_kind(sn->decl) == V_NET_DECL) {
+            kind = CORE_INIT_Z;
+         }
+         uint32_t mnba_bk = CORE_NO_SLOT;
+         if (sn->flags & CORE_NET_MULTI_NBA) {
+            for (unsigned b = 0; b < s->ff_banks.count && mnba_bk == CORE_NO_SLOT; b++) {
+               const core_ff_bank_t *bk = &(s->ff_banks.items[b]);
+               for (unsigned fi = 0; fi < bk->ff_ids.count; fi++) {
+                  if (r->ffs.items[bk->ff_ids.items[fi]].net_id == snid) {
+                     mnba_bk = b;
+                     break;
+                  }
+               }
+            }
+         }
+         core_desc_astar_sens_t dsn = {
+            .slot           = sl,
+            .width          = sn->width,
+            .nwords         = nw,
+            .init_kind      = kind,
+            .u64_off        = u64_off,
+            .multi_nba_bank = mnba_bk,
+         };
+         APUSH(astar_sens, dsn);
+      }
+      const uint32_t cff_off = u32_pool.count;
+      for (unsigned k = 0; k < sa->cons_ff.count; k++)
+         APUSH(u32_pool, sa->cons_ff.items[k]);
+      const uint32_t cmw_off = u32_pool.count;
+      for (unsigned k = 0; k < sa->cons_mw.count; k++)
+         APUSH(u32_pool, sa->cons_mw.items[k]);
+      core_desc_astar_t da = {
+         .unfired_slot  = sa->unfired_slot,
+         .sens_off      = s_off,
+         .sens_count    = astar_sens.count - s_off,
+         .cons_ff_off   = cff_off,
+         .cons_ff_count = sa->cons_ff.count,
+         .cons_mw_off   = cmw_off,
+         .cons_mw_count = sa->cons_mw.count,
+         .flags         = sa->flags,
+      };
+      memcpy(da.dirty_steps, sa->dirty_steps, sizeof(da.dirty_steps));
+      APUSH(astars, da);
+   }
+
    // Compute total aligned size
    size_t total = align8(sizeof(core_desc_hdr_t));
    total += align8(inputs.count       * sizeof(core_desc_io_t));
@@ -979,6 +1090,8 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
    total += align8(rd_grps.count      * sizeof(core_desc_rd_grp_t));
    total += align8(chg_grps.count     * sizeof(core_desc_chg_grp_t));
    total += align8(ff_subs.count      * sizeof(core_desc_ff_sub_t));
+   total += align8(astars.count       * sizeof(core_desc_astar_t));
+   total += align8(astar_sens.count   * sizeof(core_desc_astar_sens_t));
    total += align8(u32_pool.count     * sizeof(uint32_t));
    total += align8(u64_pool.count     * sizeof(uint64_t));
    total += align8(sb.strtab.count);
@@ -1011,6 +1124,8 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       .n_rd_grps      = rd_grps.count,
       .n_chg_grps     = chg_grps.count,
       .n_ff_subs      = ff_subs.count,
+      .n_astars       = astars.count,
+      .n_astar_sens   = astar_sens.count,
       .n_u32_pool     = u32_pool.count,
       .n_u64_pool     = u64_pool.count,
       .strtab_bytes   = sb.strtab.count,
@@ -1042,6 +1157,8 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
    APPEND_SEC(rd_grps.items,      rd_grps.count      * sizeof(core_desc_rd_grp_t));
    APPEND_SEC(chg_grps.items,     chg_grps.count     * sizeof(core_desc_chg_grp_t));
    APPEND_SEC(ff_subs.items,      ff_subs.count      * sizeof(core_desc_ff_sub_t));
+   APPEND_SEC(astars.items,       astars.count       * sizeof(core_desc_astar_t));
+   APPEND_SEC(astar_sens.items,   astar_sens.count   * sizeof(core_desc_astar_sens_t));
    APPEND_SEC(u32_pool.items,     u32_pool.count     * sizeof(uint32_t));
    APPEND_SEC(u64_pool.items,     u64_pool.count     * sizeof(uint64_t));
    APPEND_SEC(sb.strtab.items,    sb.strtab.count);
@@ -1066,6 +1183,8 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
    ACLEAR(rd_grps);
    ACLEAR(chg_grps);
    ACLEAR(ff_subs);
+   ACLEAR(astars);
+   ACLEAR(astar_sens);
    ACLEAR(u32_pool);
    ACLEAR(u64_pool);
    ACLEAR(sb.strtab);
@@ -1113,6 +1232,8 @@ static bool core_desc_parse(const void *blob, size_t size, core_desc_view_t *v)
    TAKE_SEC(rd_grps,      h->n_rd_grps,      core_desc_rd_grp_t);
    TAKE_SEC(chg_grps,     h->n_chg_grps,     core_desc_chg_grp_t);
    TAKE_SEC(ff_subs,      h->n_ff_subs,      core_desc_ff_sub_t);
+   TAKE_SEC(astars,       h->n_astars,       core_desc_astar_t);
+   TAKE_SEC(astar_sens,   h->n_astar_sens,   core_desc_astar_sens_t);
    TAKE_SEC(u32_pool,     h->n_u32_pool,     uint32_t);
    TAKE_SEC(u64_pool,     h->n_u64_pool,     uint64_t);
    TAKE_SEC(strtab,       h->strtab_bytes,   char);
@@ -1239,6 +1360,7 @@ struct _core_rt_region {
    uint8_t          *mw_bank_last_en;
    uint8_t          *mw_bank_pending;
    A(uint32_t)       pending_mw_banks;
+   A(uint32_t)       unfired_astars;
    uint8_t          *mw_bank_4s;
    uint64_t         *mw_bank_en_mask;
 
@@ -2366,7 +2488,6 @@ static bool eval_region_steps(core_rt_region_t *reg, bool force_4s_override,
       return false;
    }
 
-   memset(reg->ran_steps, 0, sizeof(reg->ran_steps));
    uint64_t todo[CORE_STEP_MASK_WORDS];
    memcpy(todo, reg->dirty_steps, sizeof(todo));
    memset(reg->dirty_steps, 0, sizeof(reg->dirty_steps));
@@ -3394,6 +3515,15 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
             xbit_set(reg->has_x, di->x_bit);
       }
 
+      // Initialise always-@* time-0 unfired guards to 1 (unfired)
+      reg->unfired_astars.count = 0;
+      for (uint32_t ai = 0; ai < h->n_astars; ai++) {
+         const uint32_t sl = d->astars[ai].unfired_slot;
+         reg->state_a[sl] = 1;
+         reg->state_b[sl] = 0;
+         APUSH(reg->unfired_astars, ai);
+      }
+
       // Initialise memories (4-state -> all X; 2-state / --2state -> all 0)
       for (uint32_t i = 0; i < h->n_mems; i++) {
          const core_desc_mem_t *dm = &(d->mems[i]);
@@ -3523,6 +3653,97 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
    mgr->any_commits = false;
 }
 
+static bool slot_differs_from_init(const core_rt_region_t *reg,
+                                   const core_desc_astar_sens_t *sn)
+{
+   const uint64_t *sa = reg->state_a + sn->slot;
+   const uint64_t *sb = reg->state_b + sn->slot;
+   const bool ts = reg->two_state_mode;
+   for (uint32_t w = 0; w < sn->nwords; w++) {
+      const uint64_t wm = word_mask(sn->width, w);
+      uint64_t ea = 0, eb = 0;
+      switch ((core_desc_init_kind_t)sn->init_kind) {
+      case CORE_INIT_X:
+         ea = ts ? 0 : wm;
+         eb = ts ? 0 : wm;
+         break;
+      case CORE_INIT_Z:
+         ea = 0;
+         eb = ts ? 0 : wm;
+         break;
+      case CORE_INIT_ZERO:
+         ea = 0;
+         eb = 0;
+         break;
+      case CORE_INIT_CONST:
+         ea = reg->d.u64_pool[sn->u64_off + w] & wm;
+         eb = reg->d.u64_pool[sn->u64_off + sn->nwords + w] & wm;
+         if (ts) {
+            ea &= ~eb;
+            eb = 0;
+         }
+         break;
+      }
+      if ((sa[w] & wm) != ea || (sb[w] & wm) != eb)
+         return true;
+   }
+   return false;
+}
+
+static bool check_unfired_astars(core_rt_region_t *reg,
+                                 const uint32_t *clocked_banks,
+                                 uint32_t n_clocked)
+{
+   if (likely(reg->unfired_astars.count == 0))
+      return false;
+
+   const core_desc_view_t *d = &(reg->d);
+   bool any = false;
+   unsigned i = 0;
+   while (i < reg->unfired_astars.count) {
+      const uint32_t ai = reg->unfired_astars.items[i];
+      const core_desc_astar_t *as = &(d->astars[ai]);
+      bool triggered = false;
+      for (uint32_t k = 0; k < as->sens_count; k++) {
+         const core_desc_astar_sens_t *sn = &(d->astar_sens[as->sens_off + k]);
+         if (slot_differs_from_init(reg, sn)) {
+            triggered = true;
+            break;
+         }
+         if (n_clocked > 0 && sn->multi_nba_bank != CORE_NO_SLOT) {
+            for (uint32_t cb = 0; cb < n_clocked; cb++) {
+               if (clocked_banks[cb] == sn->multi_nba_bank) {
+                  triggered = true;
+                  break;
+               }
+            }
+            if (triggered)
+               break;
+         }
+      }
+      if (triggered) {
+         reg->state_a[as->unfired_slot] = 0;
+         reg->unfired_astars.items[i] =
+            reg->unfired_astars.items[--reg->unfired_astars.count];
+         if (d->hdr->step_gating_ok)
+            core_smask_or(reg->dirty_steps, as->dirty_steps);
+         mark_dirty_banks(reg, as->cons_ff_off, as->cons_ff_count,
+                          as->cons_mw_off, as->cons_mw_count);
+         if (as->flags & CORE_CHG_FEEDS_OUT)
+            reg->out_pub_dirty = true;
+         if (as->flags & CORE_CHG_FEEDS_DCLK)
+            reg->deriv_clk_step_chg = true;
+         if (as->flags & CORE_CHG_FEEDS_DARST)
+            reg->deriv_arst_step_chg = true;
+         any = true;
+      }
+      else {
+         i++;
+      }
+   }
+   return any;
+}
+
 typedef struct {
    bool  first;
    bool *progress;
@@ -3549,7 +3770,12 @@ static bool core_eval_reset_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg
       if (ra->first || in_changed) {
          // Always evaluate reset passes in exact 4-state mode (unless --2state)
          // to establish exact state_b & has_x invariants for every step.
+         if (unlikely(reg->unfired_astars.count > 0))
+            (void)check_unfired_astars(reg, NULL, 0);
          eval_region_steps(reg, !reg->two_state_mode, true);
+         while (unlikely(reg->unfired_astars.count > 0)
+                && check_unfired_astars(reg, NULL, 0))
+            eval_region_steps(reg, !reg->two_state_mode, !h->step_gating_ok);
          if (publish_region_outputs(m, reg, true))
             *(ra->progress) = true;
       }
@@ -3809,7 +4035,22 @@ static bool core_eval_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
                reg->rst_in_changed = false;
                (void)check_arst_domains(reg, false);
             }
-            const bool ran_steps = eval_region_steps(reg, false, false);
+            if (unlikely(reg->unfired_astars.count > 0))
+               (void)check_unfired_astars(reg, NULL, 0);
+            bool ran_steps = eval_region_steps(reg, false, false);
+            if (unlikely(reg->unfired_astars.count > 0)) {
+               bool dclk = reg->deriv_clk_step_chg;
+               bool darst = reg->deriv_arst_step_chg;
+               while (reg->unfired_astars.count > 0
+                      && check_unfired_astars(reg, NULL, 0)) {
+                  ran_steps |= eval_region_steps(reg, false,
+                                                 !reg->d.hdr->step_gating_ok);
+                  dclk |= reg->deriv_clk_step_chg;
+                  darst |= reg->deriv_arst_step_chg;
+               }
+               reg->deriv_clk_step_chg = dclk;
+               reg->deriv_arst_step_chg = darst;
+            }
             if (ran_steps) {
                if (reg->deriv_clk_doms.count > 0
                    && (reg->deriv_clk_always || reg->deriv_clk_step_chg))
@@ -4118,6 +4359,7 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
          reg->ff_dirty_mask[2] = fd2; reg->ff_dirty_mask[3] = fd3;
          reg->mw_dirty_mask = mwd;
       }
+      const uint32_t n_clk_bks = reg->pending_ff_banks.count;
       reg->pending_ff_banks.count = 0;
 
       // 2. Commit pending memory write banks
@@ -4245,7 +4487,22 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
       reg->pending_arsts.count = 0;
 
       // 4. Settle combinational logic & latches driven by newly committed state
-      const bool ran_steps = eval_region_steps(reg, false, false);
+      if (unlikely(reg->unfired_astars.count > 0))
+         (void)check_unfired_astars(reg, reg->pending_ff_banks.items, n_clk_bks);
+      bool ran_steps = eval_region_steps(reg, false, false);
+      if (unlikely(reg->unfired_astars.count > 0)) {
+         bool dclk = reg->deriv_clk_step_chg;
+         bool darst = reg->deriv_arst_step_chg;
+         while (reg->unfired_astars.count > 0
+                && check_unfired_astars(reg, NULL, 0)) {
+            ran_steps |= eval_region_steps(reg, false,
+                                           !reg->d.hdr->step_gating_ok);
+            dclk |= reg->deriv_clk_step_chg;
+            darst |= reg->deriv_arst_step_chg;
+         }
+         reg->deriv_clk_step_chg = dclk;
+         reg->deriv_arst_step_chg = darst;
+      }
 
       if (any_state_changed || ran_steps) {
          // 5. Check derived clocks & derived async resets driven by committed FFs
@@ -4544,6 +4801,7 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
       free(reg->mw_bank_last_en);
       free(reg->mw_bank_pending);
       ACLEAR(reg->pending_mw_banks);
+      ACLEAR(reg->unfired_astars);
       free(reg->mw_bank_4s);
       free(reg->mw_bank_en_mask);
       free(reg->chg_ff_mask);

@@ -506,7 +506,8 @@ static eval_t load_eval_from_state(emit_ctx_t *ec, uint32_t slot, uint32_t width
 static inline bool net_is_pure_comb(const core_net_t *net)
 {
    return !net->is_mem
-      && (net->flags & (CORE_NET_INPUT | CORE_NET_FF | CORE_NET_LATCH)) == 0
+      && (net->flags & (CORE_NET_INPUT | CORE_NET_FF | CORE_NET_LATCH
+                        | CORE_NET_ASTAR_UNFIRED)) == 0
       && net->driver_v >= 0;
 }
 

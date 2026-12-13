@@ -35,6 +35,8 @@ typedef enum {
    CORE_NET_FF           = (1u << 6),
    CORE_NET_LATCH        = (1u << 7),
    CORE_NET_CONST        = (1u << 8),
+   CORE_NET_ASTAR_UNFIRED = (1u << 9),
+   CORE_NET_MULTI_NBA     = (1u << 10),
 } core_net_flags_t;
 
 typedef enum {
@@ -241,6 +243,11 @@ typedef struct {
 } core_opt_stats_t;
 
 typedef struct {
+   int32_t    unfired_nid;
+   A(int32_t) sens_nets;
+} core_astar_t;
+
+typedef struct {
    int32_t          id;
    tree_t           root_block;
    ident_t          root_name;
@@ -261,6 +268,7 @@ typedef struct {
    A(vlog_node_t)   input_ports;   // V_PORT_DECL parallel to inputs
    A(vlog_node_t)   output_ports;  // V_PORT_DECL parallel to outputs
    A(core_mat_t)    mat_nets;      // Materialised nets targeted by V_HIER_REF
+   A(core_astar_t)  astars;        // Level-sensitive always-@* time-0 fire guards
 
    // Stats populated during flattening
    uint32_t         n_collapsed_nets;
@@ -446,6 +454,16 @@ typedef struct {
    A(uint32_t) bank_ids;
 } core_arst_domain_t;
 
+typedef struct {
+   int32_t         unfired_nid;
+   uint32_t        unfired_slot;
+   A(int32_t)      sens_nets;
+   uint64_t        dirty_steps[CORE_STEP_MASK_WORDS];
+   core_u32_list_t cons_ff;
+   core_u32_list_t cons_mw;
+   uint32_t        flags;
+} core_sched_astar_t;
+
 typedef struct _core_sched {
    bool                  failed;
    const char           *fail_reason;
@@ -454,6 +472,7 @@ typedef struct _core_sched {
    uint32_t             *vert_slot;       // [r->verts.count] word off or CORE_NO_SLOT
    int32_t              *vert_part;       // [r->verts.count] comb_part id or -1
    uint8_t              *net_in_scc;      // [r->nets.count] 1 if comb net breaks an SCC
+   uint8_t              *net_is_astar_sens; // [r->nets.count] 1 if live astar sens net
    uint32_t             *net_x_bit;       // [r->nets.count]
    uint32_t             *vert_x_bit;      // [r->verts.count]
    uint32_t             *mem_idx_of_net;  // [r->nets.count]
@@ -496,6 +515,7 @@ typedef struct _core_sched {
    A(core_memwr_bank_t)  mw_banks;
    A(core_arst_domain_t) arst_domains;
    A(core_arst_bank_t)   arst_banks;
+   A(core_sched_astar_t) astars;
 
    uint32_t              n_live_verts;
    uint32_t              n_ssa_verts;
