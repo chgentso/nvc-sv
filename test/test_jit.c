@@ -2807,6 +2807,95 @@ START_TEST(test_shift_range)
 }
 END_TEST
 
+static jit_handle_t build_vec2_mask_unit(jit_t *j, const char *name)
+{
+   mir_context_t *mc = get_mir();
+   mir_unit_t *mu = mir_unit_new(mc, ident_new(name), NULL,
+                                 MIR_UNIT_FUNCTION, NULL);
+
+   mir_type_t t_i64 = mir_int_type(mu, INT64_MIN, INT64_MAX);
+   mir_type_t t_u8  = mir_int_type(mu, 0, 255);
+   mir_type_t t_v8  = mir_vec2_type(mu, 8, false);
+   mir_type_t t_v1  = mir_vec2_type(mu, 1, false);
+   mir_set_result(mu, t_i64);
+
+   mir_add_param(mu, mir_context_type(mu, ident_new("WORK")), MIR_NULL_STAMP,
+                 ident_new("context"));
+   mir_value_t x_u8 = mir_add_param(mu, t_u8, MIR_NULL_STAMP, ident_new("x"));
+   mir_value_t y_u8 = mir_add_param(mu, t_u8, MIR_NULL_STAMP, ident_new("y"));
+
+   // Overflowing U8 add leaves bit 8 set in the 64-bit JIT register (0x100)
+   mir_value_t sum = mir_build_add(mu, t_u8, x_u8, y_u8);
+   mir_value_t v_zero = mir_build_cast(mu, t_v8, sum);
+   mir_value_t c_zero = mir_const_vec(mu, t_v8, 0, 0);
+   mir_value_t c_one  = mir_const_vec(mu, t_v8, 1, 0);
+   mir_value_t c_ff   = mir_const_vec(mu, t_v8, 0xff, 0);
+
+   // Bit 0: LOG_EQ(0x100 masked to 8b, 0) == 1
+   mir_value_t b0 = mir_build_binary(mu, MIR_VEC_LOG_EQ, t_v1, v_zero, c_zero);
+   // Bit 1: LOG_NEQ(0x100 masked to 8b, 0) == 0
+   mir_value_t b1 = mir_build_binary(mu, MIR_VEC_LOG_NEQ, t_v1, v_zero, c_zero);
+   // Bit 2: LOG_OR(v_zero, 0) == 0
+   mir_value_t b2 = mir_build_binary(mu, MIR_VEC_LOG_OR, t_v1, v_zero, c_zero);
+   // Bit 3: LOG_AND(v_zero, 1) == 0
+   mir_value_t b3 = mir_build_binary(mu, MIR_VEC_LOG_AND, t_v1, v_zero, c_one);
+   // Bit 4: SRL(v_zero, 1) == 0 -> LOG_EQ(..., 0) == 1
+   mir_value_t srl = mir_build_binary(mu, MIR_VEC_SRL, t_v8, v_zero, c_one);
+   mir_value_t b4 = mir_build_binary(mu, MIR_VEC_LOG_EQ, t_v1, srl, c_zero);
+   // Bit 5: LT(v_zero, 1) == 1
+   mir_value_t b5 = mir_build_binary(mu, MIR_VEC_LT, t_v1, v_zero, c_one);
+   // Bit 6: unary LOG_NOT(v_zero) == 1
+   mir_value_t b6 = mir_build_unary(mu, MIR_VEC_LOG_NOT, t_v1, v_zero);
+   // Bit 7: unary BIT_OR(v_zero) == 0
+   mir_value_t b7 = mir_build_unary(mu, MIR_VEC_BIT_OR, t_v1, v_zero);
+   // Bit 8: unary BIT_AND(BIT_NOT(v_zero)) == 1 (all 8 bits 1)
+   mir_value_t inv = mir_build_unary(mu, MIR_VEC_BIT_NOT, t_v8, v_zero);
+   mir_value_t b8 = mir_build_unary(mu, MIR_VEC_BIT_AND, t_v1, inv);
+   // Bit 9: LOG_EQ(inv, 0xff) == 1
+   mir_value_t b9 = mir_build_binary(mu, MIR_VEC_LOG_EQ, t_v1, inv, c_ff);
+
+   mir_value_t bits[10] = { b0, b1, b2, b3, b4, b5, b6, b7, b8, b9 };
+   mir_value_t acc = mir_const(mu, t_i64, 0);
+   for (int i = 0; i < 10; i++) {
+      mir_value_t ci = mir_build_cast(mu, t_i64, bits[i]);
+      mir_value_t sh = mir_build_mul(mu, t_i64, ci,
+                                     mir_const(mu, t_i64, INT64_C(1) << i));
+      acc = mir_build_add(mu, t_i64, acc, sh);
+   }
+   mir_build_return(mu, acc);
+
+   mir_optimise(mu, MIR_PASS_O1);
+   mir_put_unit(mc, mu);
+   return jit_lazy_compile(j, ident_new(name));
+}
+
+START_TEST(test_vec2_high_bits_masking)
+{
+   opt_set_int(OPT_JIT_CACHE, 0);
+   opt_set_int(OPT_JIT_THRESHOLD, 1);
+   opt_set_int(OPT_JIT_ASYNC, 0);
+
+   // Expected bitmask: b0=1, b1=0, b2=0, b3=0, b4=1, b5=1, b6=1, b7=0, b8=1, b9=1
+   const int64_t expect = (1 << 0) | (1 << 4) | (1 << 5) | (1 << 6)
+      | (1 << 8) | (1 << 9);
+
+   jit_t *j = jit_new(get_registry(), get_mir());
+   jit_handle_t h = build_vec2_mask_unit(j, "VEC2_HIGH_MASK");
+   const int64_t r_int = jit_call(j, h, NULL, 255, 1).integer;
+   ck_assert_int_eq(r_int, expect);
+#ifdef ENABLE_LLVM
+   jit_free(j);
+   j = jit_new(get_registry(), get_mir());
+   jit_register_llvm_plugin(j);
+   h = jit_lazy_compile(j, ident_new("VEC2_HIGH_MASK"));
+   const int64_t r_llvm = jit_call(j, h, NULL, 255, 1).integer;
+   ck_assert_int_eq(r_llvm, expect);
+   ck_assert_ptr_ne(jit_get_func(j, h)->entry, jit_interp);
+#endif
+   jit_free(j);
+}
+END_TEST
+
 #ifdef ENABLE_LLVM
 START_TEST(test_llvm_no_slp)
 {
@@ -4187,6 +4276,7 @@ Suite *get_jit_tests(void)
    tcase_add_test(tc, test_cache_multi_instance);
    tcase_add_test(tc, test_cache_binary_id);
    tcase_add_test(tc, test_shift_range);
+   tcase_add_test(tc, test_vec2_high_bits_masking);
    tcase_add_test(tc, test_jit_workers_option);
    tcase_add_test(tc, test_jit_pool_workers);
    tcase_add_test(tc, test_mir_cache_hash);
