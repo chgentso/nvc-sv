@@ -277,11 +277,12 @@ typedef struct {
 #define CORE_NO_SLOT             UINT32_MAX
 #define CORE_XMASK_WORDS         8
 #define CORE_XMASK_BITS          (CORE_XMASK_WORDS * 64u)
-#define CORE_STEP_MASK_WORDS     8
+#define CORE_STEP_MASK_WORDS     4
 #define CORE_STEP_MASK_BITS      (CORE_STEP_MASK_WORDS * 64u)
+#define CORE_MAX_CHG_GROUPS      32
 #define CORE_SCC_MAX_SIZE        64
 #define CORE_SCC_MAX_ITERS       16
-#define CORE_PART_TARGET_IRS     6000
+#define CORE_PART_TARGET_IRS     9000
 #define CORE_PART_MAX_IRS        20000
 #define CORE_FF_BANK_MAX_IRS     16000
 #define CORE_FF_BANK_MAX_FFS     600
@@ -318,6 +319,19 @@ typedef enum {
    CORE_STEP_LATCH,
 } core_step_kind_t;
 
+typedef enum {
+   CORE_CHG_FEEDS_OUT   = (1u << 0),
+   CORE_CHG_FEEDS_DCLK  = (1u << 1),
+   CORE_CHG_FEEDS_DARST = (1u << 2),
+} core_chg_flags_t;
+
+typedef struct {
+   uint64_t        succ[CORE_STEP_MASK_WORDS];
+   core_u32_list_t cons_ff;
+   core_u32_list_t cons_mw;
+   uint32_t        flags;
+} core_chg_group_t;
+
 typedef struct {
    core_step_kind_t kind;
    uint32_t         idx;
@@ -337,6 +351,7 @@ typedef struct {
    ident_t     sym_4s;
    uint32_t    mir_nodes_2s;
    uint32_t    mir_nodes_4s;
+   uint32_t    n_chg_groups;
 } core_comb_part_t;
 
 typedef struct {
@@ -442,6 +457,10 @@ typedef struct _core_sched {
    uint32_t              n_in_cons;
    uint32_t              n_step_cons;
    uint32_t              n_ff_cons;
+   uint8_t              *slot_chg_grp;    // [n_state_words] group id 0..31 per written slot
+   A(core_chg_group_t)   chg_groups;      // Flat pool across all steps
+   uint32_t             *step_chg_off;    // [n_steps] offset into chg_groups
+   uint32_t             *step_chg_count;  // [n_steps] number of groups (0..32)
    uint8_t              *out_prod_kind;   // [r->outputs.count]
    uint32_t             *out_prod_idx;    // [r->outputs.count]
    uint8_t              *mat_prod_kind;   // [r->mat_nets.count]

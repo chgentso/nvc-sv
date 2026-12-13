@@ -90,6 +90,14 @@ void svcore_sched_free(core_sched_t *s)
    free(s->out_prod_idx);
    free(s->mat_prod_kind);
    free(s->mat_prod_idx);
+   free(s->slot_chg_grp);
+   for (unsigned i = 0; i < s->chg_groups.count; i++) {
+      ACLEAR(s->chg_groups.items[i].cons_ff);
+      ACLEAR(s->chg_groups.items[i].cons_mw);
+   }
+   ACLEAR(s->chg_groups);
+   free(s->step_chg_off);
+   free(s->step_chg_count);
 
    ACLEAR(s->steps);
 
@@ -869,6 +877,118 @@ typedef enum {
    SCC_KIND_DATA       = 5,
 } scc_kind_t;
 
+typedef struct {
+   uint32_t        step_idx;
+   uint32_t        slot;
+   uint32_t        nwords;
+   uint64_t        succ[CORE_STEP_MASK_WORDS];
+   core_u32_list_t cons_ff;
+   core_u32_list_t cons_mw;
+   uint32_t        flags;
+} slot_cons_item_t;
+
+typedef struct {
+   uint32_t rep_item;
+   uint64_t hash;
+   uint64_t sort_key;
+} chg_sig_t;
+
+static int cmp_u32_asc(const void *a, const void *b)
+{
+   const uint32_t ua = *(const uint32_t *)a;
+   const uint32_t ub = *(const uint32_t *)b;
+   return (ua > ub) - (ua < ub);
+}
+
+static void sort_dedup_u32_list(core_u32_list_t *lst)
+{
+   if (lst->count <= 1)
+      return;
+   qsort(lst->items, lst->count, sizeof(uint32_t), cmp_u32_asc);
+   uint32_t wr = 1;
+   for (uint32_t i = 1; i < lst->count; i++) {
+      if (lst->items[i] != lst->items[wr - 1])
+         lst->items[wr++] = lst->items[i];
+   }
+   lst->count = wr;
+}
+
+static uint64_t hash_slot_cons(const slot_cons_item_t *it)
+{
+   uint64_t h = UINT64_C(14695981039346656037);
+   h ^= it->flags;
+   h *= UINT64_C(1099511628211);
+   for (unsigned w = 0; w < CORE_STEP_MASK_WORDS; w++) {
+      h ^= it->succ[w];
+      h *= UINT64_C(1099511628211);
+   }
+   for (unsigned i = 0; i < it->cons_ff.count; i++) {
+      h ^= (uint64_t)it->cons_ff.items[i] + UINT64_C(0x9e3779b97f4a7c15);
+      h *= UINT64_C(1099511628211);
+   }
+   h ^= UINT64_C(0x5555555555555555);
+   for (unsigned i = 0; i < it->cons_mw.count; i++) {
+      h ^= (uint64_t)it->cons_mw.items[i] + UINT64_C(0xbf58476d1ce4e5b9);
+      h *= UINT64_C(1099511628211);
+   }
+   return h;
+}
+
+static bool slot_cons_equal(const slot_cons_item_t *a,
+                            const slot_cons_item_t *b)
+{
+   if (a->flags != b->flags
+       || a->cons_ff.count != b->cons_ff.count
+       || a->cons_mw.count != b->cons_mw.count)
+      return false;
+   if (memcmp(a->succ, b->succ, sizeof(a->succ)) != 0)
+      return false;
+   if (a->cons_ff.count > 0
+       && memcmp(a->cons_ff.items, b->cons_ff.items,
+                 a->cons_ff.count * sizeof(uint32_t)) != 0)
+      return false;
+   if (a->cons_mw.count > 0
+       && memcmp(a->cons_mw.items, b->cons_mw.items,
+                 a->cons_mw.count * sizeof(uint32_t)) != 0)
+      return false;
+   return true;
+}
+
+static uint64_t slot_cons_sort_key(const slot_cons_item_t *it)
+{
+   uint32_t primary = 0x300000u;
+   uint32_t fanout = it->cons_ff.count + it->cons_mw.count;
+   for (unsigned w = 0; w < CORE_STEP_MASK_WORDS; w++) {
+      if (it->succ[w] != 0) {
+         if (primary == 0x300000u)
+            primary = w * 64u + (uint32_t)__builtin_ctzll(it->succ[w]);
+         fanout += (uint32_t)__builtin_popcountll(it->succ[w]);
+      }
+   }
+   if (it->flags & (CORE_CHG_FEEDS_DCLK | CORE_CHG_FEEDS_DARST)) {
+      primary = 0x100000u | it->flags;
+   }
+   else if (primary == 0x300000u) {
+      if (it->cons_ff.count > 0)
+         primary = 0x1000u + it->cons_ff.items[0];
+      else if (it->cons_mw.count > 0)
+         primary = 0x10000u + it->cons_mw.items[0];
+      else if (it->flags & CORE_CHG_FEEDS_OUT)
+         primary = 0x200000u;
+   }
+   return ((uint64_t)primary << 32) | (uint64_t)fanout;
+}
+
+static int cmp_chg_sig(const void *a, const void *b)
+{
+   const chg_sig_t *sa = a, *sb = b;
+   if (sa->sort_key != sb->sort_key)
+      return sa->sort_key < sb->sort_key ? -1 : 1;
+   if (sa->hash != sb->hash)
+      return sa->hash < sb->hash ? -1 : 1;
+   return (sa->rep_item > sb->rep_item) - (sa->rep_item < sb->rep_item);
+}
+
 bool svcore_schedule_region(core_region_t *r)
 {
    assert(r != NULL);
@@ -1620,9 +1740,9 @@ bool svcore_schedule_region(core_region_t *r)
                   const bool diff_major = (aff_major[af] != aff_major[cur_aff]);
                   if (open_is_clk
                       || (diff_major
-                          && s->steps.count < CORE_STEP_MASK_BITS - 64u
-                          && cur->est_irs >= 1200u)
-                      || (!diff_major && cur->est_irs >= 5000u))
+                          && s->steps.count < CORE_STEP_MASK_BITS - 32u
+                          && cur->est_irs >= 2000u)
+                      || (!diff_major && cur->est_irs >= 7000u))
                      open_part_id = -1;
                }
                cur_aff = af;
@@ -2416,6 +2536,68 @@ bool svcore_schedule_region(core_region_t *r)
          comb_part_of_net[cp->out_nets.items[i]] = (int32_t)p;
    }
 
+   // Build per-written-slot consumer table for acyclic comb partitions
+   int32_t *slot_to_item LOCAL = xmalloc_array(MAX(1u, s->n_state_words),
+                                               sizeof(int32_t));
+   for (uint32_t i = 0; i < MAX(1u, s->n_state_words); i++)
+      slot_to_item[i] = -1;
+   A(slot_cons_item_t) slot_items = AINIT;
+   uint32_t *step_item_off LOCAL = xcalloc_array(MAX(1u, nsteps), sizeof(uint32_t));
+   uint32_t *step_item_cnt LOCAL = xcalloc_array(MAX(1u, nsteps), sizeof(uint32_t));
+
+   if (s->step_gating_ok) {
+      for (uint32_t si = 0; si < nsteps; si++) {
+         step_item_off[si] = slot_items.count;
+         const core_step_t st = s->steps.items[si];
+         if (st.kind != CORE_STEP_COMB)
+            continue;
+         const core_comb_part_t *cp = &(s->comb_parts.items[st.idx]);
+         if (cp->is_scc)
+            continue;
+         for (unsigned i = 0; i < cp->verts.count; i++) {
+            const int32_t vid = cp->verts.items[i];
+            const uint32_t vslot = s->vert_slot[vid];
+            if (vslot == CORE_NO_SLOT || r->verts.items[vid].op == CORE_OP_NET_RD)
+               continue;
+            if (slot_to_item[vslot] >= 0) {
+               assert(slot_items.items[slot_to_item[vslot]].step_idx == si);
+               continue;
+            }
+            const uint32_t nw = core_nwords(r->verts.items[vid].width);
+            const int32_t iid = (int32_t)slot_items.count;
+            slot_cons_item_t it = {
+               .step_idx = si,
+               .slot     = vslot,
+               .nwords   = nw,
+            };
+            APUSH(slot_items, it);
+            for (uint32_t w = 0; w < nw; w++)
+               slot_to_item[vslot + w] = iid;
+         }
+         for (unsigned i = 0; i < cp->out_nets.count; i++) {
+            const int32_t nid = cp->out_nets.items[i];
+            const uint32_t nslot = s->net_slot[nid];
+            if (nslot == CORE_NO_SLOT)
+               continue;
+            if (slot_to_item[nslot] >= 0) {
+               assert(slot_items.items[slot_to_item[nslot]].step_idx == si);
+               continue;
+            }
+            const uint32_t nw = core_nwords(r->nets.items[nid].width);
+            const int32_t iid = (int32_t)slot_items.count;
+            slot_cons_item_t it = {
+               .step_idx = si,
+               .slot     = nslot,
+               .nwords   = nw,
+            };
+            APUSH(slot_items, it);
+            for (uint32_t w = 0; w < nw; w++)
+               slot_to_item[nslot + w] = iid;
+         }
+         step_item_cnt[si] = slot_items.count - step_item_off[si];
+      }
+   }
+
    if (s->step_gating_ok && nsteps > 0) {
       uint64_t (*mem_direct)[CORE_STEP_MASK_WORDS] LOCAL =
          xcalloc_array(MAX(1u, nmems), sizeof(*mem_direct));
@@ -2434,8 +2616,12 @@ bool svcore_schedule_region(core_region_t *r)
       } \
       if (comb_part_of_net[_nid] >= 0) { \
          const int32_t _u = step_of_comb[comb_part_of_net[_nid]]; \
-         if (_u >= 0 && (uint32_t)_u != (cstep)) \
+         if (_u >= 0 && (uint32_t)_u != (cstep)) { \
             core_smask_set(s->step_succ[_u], (cstep)); \
+            const uint32_t _sl = s->net_slot[_nid]; \
+            if (_sl != CORE_NO_SLOT && slot_to_item[_sl] >= 0) \
+               core_smask_set(slot_items.items[slot_to_item[_sl]].succ, (cstep)); \
+         } \
       } \
    } \
 } while (0)
@@ -2453,8 +2639,12 @@ bool svcore_schedule_region(core_region_t *r)
       else if (_v->op != CORE_OP_CONST && s->vert_part[_rv] >= 0 \
                && s->vert_part[_rv] != (cur_cp)) { \
          const int32_t _u = step_of_comb[s->vert_part[_rv]]; \
-         if (_u >= 0 && (uint32_t)_u != (cstep)) \
+         if (_u >= 0 && (uint32_t)_u != (cstep)) { \
             core_smask_set(s->step_succ[_u], (cstep)); \
+            const uint32_t _sl = s->vert_slot[_rv]; \
+            if (_sl != CORE_NO_SLOT && slot_to_item[_sl] >= 0) \
+               core_smask_set(slot_items.items[slot_to_item[_sl]].succ, (cstep)); \
+         } \
       } \
    } \
 } while (0)
@@ -2529,7 +2719,7 @@ bool svcore_schedule_region(core_region_t *r)
       APUSH(*_lst, _bid); \
 } while (0)
 
-#define RECORD_BANK_NET(nid_expr, in_arr, step_arr, ff_arr, bank_id) do { \
+#define RECORD_BANK_NET(nid_expr, in_arr, step_arr, ff_arr, item_field, bank_id) do { \
    const int32_t _nid = (nid_expr); \
    if (_nid >= 0) { \
       for (int32_t _ii = in_head_of_net[_nid]; _ii >= 0; _ii = in_next_same[_ii]) \
@@ -2545,25 +2735,31 @@ bool svcore_schedule_region(core_region_t *r)
          const int32_t _u = step_of_comb[comb_part_of_net[_nid]]; \
          if (_u >= 0) \
             PUSH_UNIQ_BANK((step_arr)[_u], (bank_id)); \
+         const uint32_t _sl = s->net_slot[_nid]; \
+         if (_sl != CORE_NO_SLOT && slot_to_item[_sl] >= 0) \
+            PUSH_UNIQ_BANK(slot_items.items[slot_to_item[_sl]].item_field, (bank_id)); \
       } \
    } \
 } while (0)
 
-#define RECORD_BANK_VERT(vid_expr, in_arr, step_arr, ff_arr, bank_id) do { \
+#define RECORD_BANK_VERT(vid_expr, in_arr, step_arr, ff_arr, item_field, bank_id) do { \
    const int32_t _rv = resolve_comb_vert(r, s, (vid_expr)); \
    if (_rv >= 0) { \
       const core_vert_t *_v = &(r->verts.items[_rv]); \
       if (_v->op == CORE_OP_NET_RD && _v->a >= 0) { \
-         RECORD_BANK_NET(_v->a, in_arr, step_arr, ff_arr, bank_id); \
+         RECORD_BANK_NET(_v->a, in_arr, step_arr, ff_arr, item_field, bank_id); \
       } \
       else if (_v->op == CORE_OP_LATCH && _v->aux_id >= 0) { \
          RECORD_BANK_NET(r->latches.items[_v->aux_id].net_id, \
-                         in_arr, step_arr, ff_arr, bank_id); \
+                         in_arr, step_arr, ff_arr, item_field, bank_id); \
       } \
       else if (_v->op != CORE_OP_CONST && s->vert_part[_rv] >= 0) { \
          const int32_t _u = step_of_comb[s->vert_part[_rv]]; \
          if (_u >= 0) \
             PUSH_UNIQ_BANK((step_arr)[_u], (bank_id)); \
+         const uint32_t _sl = s->vert_slot[_rv]; \
+         if (_sl != CORE_NO_SLOT && slot_to_item[_sl] >= 0) \
+            PUSH_UNIQ_BANK(slot_items.items[slot_to_item[_sl]].item_field, (bank_id)); \
       } \
    } \
 } while (0)
@@ -2572,13 +2768,13 @@ bool svcore_schedule_region(core_region_t *r)
       const core_ff_bank_t *bk = &(s->ff_banks.items[b]);
       for (unsigned i = 0; i < bk->ff_ids.count; i++) {
          const core_ff_t *ff = &(r->ffs.items[bk->ff_ids.items[i]]);
-         RECORD_BANK_VERT(ff->d_v, s->in_cons_ff, s->step_cons_ff, s->ff_cons_ff, b);
+         RECORD_BANK_VERT(ff->d_v, s->in_cons_ff, s->step_cons_ff, s->ff_cons_ff, cons_ff, b);
          if (ff->en_v >= 0)
-            RECORD_BANK_VERT(ff->en_v, s->in_cons_ff, s->step_cons_ff, s->ff_cons_ff, b);
+            RECORD_BANK_VERT(ff->en_v, s->in_cons_ff, s->step_cons_ff, s->ff_cons_ff, cons_ff, b);
          if (ff->rst_net >= 0)
-            RECORD_BANK_NET(ff->rst_net, s->in_cons_ff, s->step_cons_ff, s->ff_cons_ff, b);
+            RECORD_BANK_NET(ff->rst_net, s->in_cons_ff, s->step_cons_ff, s->ff_cons_ff, cons_ff, b);
          if (ff->rst_val_v >= 0)
-            RECORD_BANK_VERT(ff->rst_val_v, s->in_cons_ff, s->step_cons_ff, s->ff_cons_ff, b);
+            RECORD_BANK_VERT(ff->rst_val_v, s->in_cons_ff, s->step_cons_ff, s->ff_cons_ff, cons_ff, b);
       }
    }
 
@@ -2587,9 +2783,9 @@ bool svcore_schedule_region(core_region_t *r)
       for (unsigned i = 0; i < mb->memwr_ids.count; i++) {
          const core_memwr_t *mw = &(r->memwrs.items[mb->memwr_ids.items[i]]);
          if (mw->en_v >= 0)
-            RECORD_BANK_VERT(mw->en_v, s->in_cons_mw, s->step_cons_mw, s->ff_cons_mw, m);
-         RECORD_BANK_VERT(mw->addr_v, s->in_cons_mw, s->step_cons_mw, s->ff_cons_mw, m);
-         RECORD_BANK_VERT(mw->data_v, s->in_cons_mw, s->step_cons_mw, s->ff_cons_mw, m);
+            RECORD_BANK_VERT(mw->en_v, s->in_cons_mw, s->step_cons_mw, s->ff_cons_mw, cons_mw, m);
+         RECORD_BANK_VERT(mw->addr_v, s->in_cons_mw, s->step_cons_mw, s->ff_cons_mw, cons_mw, m);
+         RECORD_BANK_VERT(mw->data_v, s->in_cons_mw, s->step_cons_mw, s->ff_cons_mw, cons_mw, m);
       }
    }
 #undef PUSH_UNIQ_BANK
@@ -2651,6 +2847,207 @@ bool svcore_schedule_region(core_region_t *r)
       }
    }
 #undef CLASSIFY_NET_PROD
+
+   // Build per-step output-change groups (up to CORE_MAX_CHG_GROUPS per comb part)
+   s->slot_chg_grp   = xmalloc_array(MAX(1u, s->n_state_words), sizeof(uint8_t));
+   memset(s->slot_chg_grp, UINT8_MAX, MAX(1u, s->n_state_words));
+   s->step_chg_off   = xcalloc_array(MAX(1u, nsteps), sizeof(uint32_t));
+   s->step_chg_count = xcalloc_array(MAX(1u, nsteps), sizeof(uint32_t));
+
+   uint32_t *step_flags LOCAL = xcalloc_array(MAX(1u, nsteps), sizeof(uint32_t));
+   if (s->step_gating_ok) {
+      for (unsigned i = 0; i < r->outputs.count; i++) {
+         const int32_t nid = r->outputs.items[i];
+         const uint32_t sl = s->net_slot[nid];
+         if (sl != CORE_NO_SLOT && slot_to_item[sl] >= 0)
+            slot_items.items[slot_to_item[sl]].flags |= CORE_CHG_FEEDS_OUT;
+         if (s->out_prod_kind[i] == CORE_PROD_STEP)
+            step_flags[s->out_prod_idx[i]] |= CORE_CHG_FEEDS_OUT;
+      }
+      for (unsigned i = 0; i < r->mat_nets.count; i++) {
+         const core_mat_t *m = &(r->mat_nets.items[i]);
+         if (m->is_mem)
+            continue;
+         if (m->is_scalarised) {
+            for (uint32_t k = 0; k < m->nelems; k++) {
+               const int32_t enid = core_net_find(r, m->raw_nid + (int32_t)k);
+               const uint32_t sl = s->net_slot[enid];
+               if (sl != CORE_NO_SLOT && slot_to_item[sl] >= 0)
+                  slot_items.items[slot_to_item[sl]].flags |= CORE_CHG_FEEDS_OUT;
+               if (latch_step_of_net[enid] >= 0)
+                  step_flags[step_of_latch[latch_step_of_net[enid]]] |= CORE_CHG_FEEDS_OUT;
+               if (comb_part_of_net[enid] >= 0)
+                  step_flags[step_of_comb[comb_part_of_net[enid]]] |= CORE_CHG_FEEDS_OUT;
+            }
+         }
+         else {
+            const int32_t cur_nid = core_net_find(r, m->raw_nid);
+            const uint32_t sl = s->net_slot[cur_nid];
+            if (sl != CORE_NO_SLOT && slot_to_item[sl] >= 0)
+               slot_items.items[slot_to_item[sl]].flags |= CORE_CHG_FEEDS_OUT;
+            if (s->mat_prod_kind[i] == CORE_PROD_STEP)
+               step_flags[s->mat_prod_idx[i]] |= CORE_CHG_FEEDS_OUT;
+         }
+      }
+      for (unsigned d = 0; d < s->clk_domains.count; d++) {
+         const core_clk_domain_t *cd = &(s->clk_domains.items[d]);
+         if (!cd->is_derived)
+            continue;
+         const uint32_t nsl = s->net_slot[cd->clk_net];
+         if (nsl != CORE_NO_SLOT) {
+            const uint32_t wsl = nsl + (cd->clk_bit >> 6);
+            if (wsl < s->n_state_words && slot_to_item[wsl] >= 0)
+               slot_items.items[slot_to_item[wsl]].flags |= CORE_CHG_FEEDS_DCLK;
+         }
+         if (latch_step_of_net[cd->clk_net] >= 0)
+            step_flags[step_of_latch[latch_step_of_net[cd->clk_net]]] |= CORE_CHG_FEEDS_DCLK;
+         if (comb_part_of_net[cd->clk_net] >= 0)
+            step_flags[step_of_comb[comb_part_of_net[cd->clk_net]]] |= CORE_CHG_FEEDS_DCLK;
+      }
+      for (unsigned d = 0; d < s->arst_domains.count; d++) {
+         const core_arst_domain_t *ad = &(s->arst_domains.items[d]);
+         if (!ad->is_derived)
+            continue;
+         const uint32_t nsl = s->net_slot[ad->rst_net];
+         if (nsl != CORE_NO_SLOT) {
+            const uint32_t wsl = nsl + (ad->rst_bit >> 6);
+            if (wsl < s->n_state_words && slot_to_item[wsl] >= 0)
+               slot_items.items[slot_to_item[wsl]].flags |= CORE_CHG_FEEDS_DARST;
+         }
+         if (latch_step_of_net[ad->rst_net] >= 0)
+            step_flags[step_of_latch[latch_step_of_net[ad->rst_net]]] |= CORE_CHG_FEEDS_DARST;
+         if (comb_part_of_net[ad->rst_net] >= 0)
+            step_flags[step_of_comb[comb_part_of_net[ad->rst_net]]] |= CORE_CHG_FEEDS_DARST;
+      }
+   }
+
+   A(chg_sig_t) sigs = AINIT;
+   A(uint32_t) item_sig = AINIT;
+   for (uint32_t si = 0; si < nsteps; si++) {
+      const core_step_t st = s->steps.items[si];
+      s->step_chg_off[si] = s->chg_groups.count;
+
+      if (s->step_gating_ok && st.kind == CORE_STEP_COMB
+          && !s->comb_parts.items[st.idx].is_scc) {
+         core_comb_part_t *cp = &(s->comb_parts.items[st.idx]);
+         const uint32_t off = step_item_off[si];
+         const uint32_t cnt = step_item_cnt[si];
+
+         sigs.count = 0;
+         item_sig.count = 0;
+         ARESERVE(item_sig, cnt);
+
+         for (uint32_t k = 0; k < cnt; k++) {
+            slot_cons_item_t *it = &(slot_items.items[off + k]);
+            if (!core_smask_any(it->succ) && it->cons_ff.count == 0
+                && it->cons_mw.count == 0 && it->flags == 0) {
+               APUSH(item_sig, UINT32_MAX);
+               continue;
+            }
+            const uint64_t h = hash_slot_cons(it);
+            uint32_t found = UINT32_MAX;
+            for (uint32_t u = 0; u < sigs.count; u++) {
+               if (sigs.items[u].hash == h
+                   && slot_cons_equal(it, &(slot_items.items[sigs.items[u].rep_item]))) {
+                  found = u;
+                  break;
+               }
+            }
+            if (found == UINT32_MAX) {
+               found = sigs.count;
+               chg_sig_t sg = {
+                  .rep_item = off + k,
+                  .hash     = h,
+                  .sort_key = slot_cons_sort_key(it),
+               };
+               APUSH(sigs, sg);
+            }
+            APUSH(item_sig, found);
+         }
+
+         const uint32_t n_uniq = sigs.count;
+         if (n_uniq == 0) {
+            cp->n_chg_groups = 0;
+            s->step_chg_count[si] = 0;
+            continue;
+         }
+
+         uint32_t *sig_to_grp LOCAL = xmalloc_array(n_uniq, sizeof(uint32_t));
+         uint32_t ng = n_uniq;
+         if (n_uniq <= CORE_MAX_CHG_GROUPS) {
+            for (uint32_t u = 0; u < n_uniq; u++)
+               sig_to_grp[u] = u;
+         }
+         else {
+            ng = CORE_MAX_CHG_GROUPS;
+            chg_sig_t *sorted LOCAL = xmalloc_array(n_uniq, sizeof(chg_sig_t));
+            for (uint32_t u = 0; u < n_uniq; u++) {
+               sorted[u] = sigs.items[u];
+               sorted[u].rep_item = u;   // temporarily store original sig idx
+            }
+            qsort(sorted, n_uniq, sizeof(chg_sig_t), cmp_chg_sig);
+            for (uint32_t pos = 0; pos < n_uniq; pos++) {
+               const uint32_t orig_u = sorted[pos].rep_item;
+               sig_to_grp[orig_u] = (pos * CORE_MAX_CHG_GROUPS) / n_uniq;
+            }
+         }
+
+         const uint32_t grp_base = s->chg_groups.count;
+         for (uint32_t g = 0; g < ng; g++) {
+            core_chg_group_t cg = {};
+            APUSH(s->chg_groups, cg);
+         }
+
+         for (uint32_t k = 0; k < cnt; k++) {
+            const uint32_t u = item_sig.items[k];
+            if (u == UINT32_MAX)
+               continue;
+            const uint32_t g = sig_to_grp[u];
+            const slot_cons_item_t *it = &(slot_items.items[off + k]);
+            for (uint32_t w = 0; w < it->nwords; w++)
+               s->slot_chg_grp[it->slot + w] = (uint8_t)g;
+            core_chg_group_t *cg = &(s->chg_groups.items[grp_base + g]);
+            core_smask_or(cg->succ, it->succ);
+            cg->flags |= it->flags;
+            for (unsigned j = 0; j < it->cons_ff.count; j++)
+               APUSH(cg->cons_ff, it->cons_ff.items[j]);
+            for (unsigned j = 0; j < it->cons_mw.count; j++)
+               APUSH(cg->cons_mw, it->cons_mw.items[j]);
+         }
+         for (uint32_t g = 0; g < ng; g++) {
+            core_chg_group_t *cg = &(s->chg_groups.items[grp_base + g]);
+            sort_dedup_u32_list(&(cg->cons_ff));
+            sort_dedup_u32_list(&(cg->cons_mw));
+         }
+         cp->n_chg_groups = ng;
+         s->step_chg_count[si] = ng;
+      }
+      else {
+         core_chg_group_t cg = {};
+         if (s->step_gating_ok) {
+            memcpy(cg.succ, s->step_succ[si], sizeof(cg.succ));
+            cg.flags = step_flags[si];
+         }
+         else {
+            cg.flags = CORE_CHG_FEEDS_OUT | CORE_CHG_FEEDS_DCLK | CORE_CHG_FEEDS_DARST;
+         }
+         for (unsigned j = 0; j < s->step_cons_ff[si].count; j++)
+            APUSH(cg.cons_ff, s->step_cons_ff[si].items[j]);
+         for (unsigned j = 0; j < s->step_cons_mw[si].count; j++)
+            APUSH(cg.cons_mw, s->step_cons_mw[si].items[j]);
+         APUSH(s->chg_groups, cg);
+         s->step_chg_count[si] = 1;
+         if (st.kind != CORE_STEP_LATCH)
+            s->comb_parts.items[st.idx].n_chg_groups = 0;
+      }
+   }
+   ACLEAR(sigs);
+   ACLEAR(item_sig);
+   for (unsigned i = 0; i < slot_items.count; i++) {
+      ACLEAR(slot_items.items[i].cons_ff);
+      ACLEAR(slot_items.items[i].cons_mw);
+   }
+   ACLEAR(slot_items);
 
    s->sched_us = get_timestamp_us() - t0;
    return true;

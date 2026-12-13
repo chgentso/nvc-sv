@@ -95,6 +95,8 @@ typedef struct {
    mir_value_t          any_out_b;     // Accumulated OR of written b words (_4s)
    mir_value_t          any_chg;       // Accumulated XOR of old vs new written words
    mir_value_t          any_b_chg;     // Accumulated XOR of old_b vs new_b (_4s)
+   uint32_t             n_chg_groups;  // 0 = scalar any_chg, 1..32 = per-group mask
+   mir_value_t          chg_grp[CORE_MAX_CHG_GROUPS];
 
    // Pool of mir_value_t slices allocated during one unit
    mv_pool_t           *pools;
@@ -428,8 +430,18 @@ static void store_eval_to_state(emit_ctx_t *ec, uint32_t slot, const eval_t *ev)
       emit_bail_if(ec, ev->is_x);
       for (uint32_t w = 0; w < ev->nwords; w++) {
          if (ec->track_changed) {
-            mir_value_t old_a = load_word(ec, ec->p_state_a, slot + w);
-            ec->any_chg = u64_or(ec, ec->any_chg, u64_xor(ec, old_a, ev->a[w]));
+            if (ec->n_chg_groups > 0) {
+               const uint32_t g = ec->s->slot_chg_grp[slot + w];
+               if (g < ec->n_chg_groups) {
+                  mir_value_t old_a = load_word(ec, ec->p_state_a, slot + w);
+                  ec->chg_grp[g] = u64_or(ec, ec->chg_grp[g],
+                                          u64_xor(ec, old_a, ev->a[w]));
+               }
+            }
+            else {
+               mir_value_t old_a = load_word(ec, ec->p_state_a, slot + w);
+               ec->any_chg = u64_or(ec, ec->any_chg, u64_xor(ec, old_a, ev->a[w]));
+            }
          }
          store_word(ec, ec->p_state_a, slot + w, ev->a[w]);
       }
@@ -437,12 +449,22 @@ static void store_eval_to_state(emit_ctx_t *ec, uint32_t slot, const eval_t *ev)
    else {
       for (uint32_t w = 0; w < ev->nwords; w++) {
          if (ec->track_changed) {
-            mir_value_t old_a = load_word(ec, ec->p_state_a, slot + w);
             mir_value_t old_b = load_word(ec, ec->p_state_b, slot + w);
             mir_value_t xb = u64_xor(ec, old_b, ev->b[w]);
             ec->any_b_chg = u64_or(ec, ec->any_b_chg, xb);
-            ec->any_chg = u64_or(ec, ec->any_chg,
-                                 u64_or(ec, u64_xor(ec, old_a, ev->a[w]), xb));
+            if (ec->n_chg_groups > 0) {
+               const uint32_t g = ec->s->slot_chg_grp[slot + w];
+               if (g < ec->n_chg_groups) {
+                  mir_value_t old_a = load_word(ec, ec->p_state_a, slot + w);
+                  ec->chg_grp[g] = u64_or(ec, ec->chg_grp[g],
+                                          u64_or(ec, u64_xor(ec, old_a, ev->a[w]), xb));
+               }
+            }
+            else {
+               mir_value_t old_a = load_word(ec, ec->p_state_a, slot + w);
+               ec->any_chg = u64_or(ec, ec->any_chg,
+                                    u64_or(ec, u64_xor(ec, old_a, ev->a[w]), xb));
+            }
          }
          store_word(ec, ec->p_state_a, slot + w, ev->a[w]);
          store_word(ec, ec->p_state_b, slot + w, ev->b[w]);
@@ -2454,10 +2476,31 @@ static void begin_unit(emit_ctx_t *ec, ident_t sym, bool is_4s, bool has_next)
    ec->c_false = mir_const(mu, ec->t_bool, 0);
    ec->c_true  = mir_const(mu, ec->t_bool, 1);
 
-   ec->bail_block = MIR_NULL_BLOCK;
-   ec->any_out_b  = ec->c_zero;
-   ec->any_chg    = ec->c_zero;
-   ec->any_b_chg  = ec->c_zero;
+   ec->bail_block   = MIR_NULL_BLOCK;
+   ec->any_out_b    = ec->c_zero;
+   ec->any_chg      = ec->c_zero;
+   ec->any_b_chg    = ec->c_zero;
+   ec->n_chg_groups = 0;
+   for (uint32_t g = 0; g < CORE_MAX_CHG_GROUPS; g++)
+      ec->chg_grp[g] = ec->c_zero;
+}
+
+static mir_value_t pack_chg_groups_u64(emit_ctx_t *ec)
+{
+   mir_value_t grp_mask = ec->c_zero;
+   for (uint32_t g = 0; g < ec->n_chg_groups; g++) {
+      if (mir_equals(ec->chg_grp[g], ec->c_zero))
+         continue;
+      mir_value_t nz = u64_nz(ec, ec->chg_grp[g]);
+      mir_value_t bit = mir_build_select(ec->mu, ec->t_u64, nz,
+                                         u64_const(ec, UINT64_C(1) << (3u + g)),
+                                         ec->c_zero);
+      grp_mask = u64_or(ec, grp_mask, bit);
+   }
+   mir_value_t any_g = u64_nz(ec, grp_mask);
+   mir_value_t bit1 = mir_build_select(ec->mu, ec->t_u64, any_g,
+                                       u64_const(ec, 2), ec->c_zero);
+   return u64_or(ec, grp_mask, bit1);
 }
 
 static uint32_t finish_unit(emit_ctx_t *ec)
@@ -2465,7 +2508,11 @@ static uint32_t finish_unit(emit_ctx_t *ec)
    mir_unit_t *mu = ec->mu;
 
    if (!ec->is_4s) {
-      if (ec->track_changed) {
+      if (ec->track_changed && ec->n_chg_groups > 0) {
+         mir_value_t ret_u64 = pack_chg_groups_u64(ec);
+         mir_build_return(mu, mir_build_cast(mu, ec->t_offset, ret_u64));
+      }
+      else if (ec->track_changed) {
          mir_value_t chg = u64_nz(ec, ec->any_chg);
          mir_value_t ret = mir_build_select(mu, ec->t_offset, chg,
                                             mir_const(mu, ec->t_offset, 2),
@@ -2481,23 +2528,37 @@ static uint32_t finish_unit(emit_ctx_t *ec)
       }
    }
    else {
-      mir_value_t has_x = u64_nz(ec, ec->any_out_b);
-      mir_value_t ret = mir_build_select(mu, ec->t_offset, has_x,
-                                         mir_const(mu, ec->t_offset, 1),
-                                         mir_const(mu, ec->t_offset, 0));
-      if (ec->track_changed) {
-         mir_value_t chg = u64_nz(ec, ec->any_chg);
-         mir_value_t cbit = mir_build_select(mu, ec->t_offset, chg,
-                                             mir_const(mu, ec->t_offset, 2),
-                                             mir_const(mu, ec->t_offset, 0));
-         ret = mir_build_add(mu, ec->t_offset, ret, cbit);
+      if (ec->track_changed && ec->n_chg_groups > 0) {
+         mir_value_t ret_u64 = pack_chg_groups_u64(ec);
+         mir_value_t has_x = u64_nz(ec, ec->any_out_b);
+         ret_u64 = u64_or(ec, ret_u64,
+                          mir_build_select(mu, ec->t_u64, has_x,
+                                           ec->c_one, ec->c_zero));
          mir_value_t bchg = u64_nz(ec, ec->any_b_chg);
-         mir_value_t bbit = mir_build_select(mu, ec->t_offset, bchg,
-                                             mir_const(mu, ec->t_offset, 4),
-                                             mir_const(mu, ec->t_offset, 0));
-         ret = mir_build_add(mu, ec->t_offset, ret, bbit);
+         ret_u64 = u64_or(ec, ret_u64,
+                          mir_build_select(mu, ec->t_u64, bchg,
+                                           u64_const(ec, 4), ec->c_zero));
+         mir_build_return(mu, mir_build_cast(mu, ec->t_offset, ret_u64));
       }
-      mir_build_return(mu, ret);
+      else {
+         mir_value_t has_x = u64_nz(ec, ec->any_out_b);
+         mir_value_t ret = mir_build_select(mu, ec->t_offset, has_x,
+                                            mir_const(mu, ec->t_offset, 1),
+                                            mir_const(mu, ec->t_offset, 0));
+         if (ec->track_changed) {
+            mir_value_t chg = u64_nz(ec, ec->any_chg);
+            mir_value_t cbit = mir_build_select(mu, ec->t_offset, chg,
+                                                mir_const(mu, ec->t_offset, 2),
+                                                mir_const(mu, ec->t_offset, 0));
+            ret = mir_build_add(mu, ec->t_offset, ret, cbit);
+            mir_value_t bchg = u64_nz(ec, ec->any_b_chg);
+            mir_value_t bbit = mir_build_select(mu, ec->t_offset, bchg,
+                                                mir_const(mu, ec->t_offset, 4),
+                                                mir_const(mu, ec->t_offset, 0));
+            ret = mir_build_add(mu, ec->t_offset, ret, bbit);
+         }
+         mir_build_return(mu, ret);
+      }
    }
 
    mir_optimise(mu, MIR_PASS_O1);
@@ -2529,6 +2590,10 @@ static void emit_comb_partition(emit_ctx_t *ec, core_comb_part_t *cp, bool is_4s
    ec->cur_part_id = (int32_t)cp->id;
 
    if (!cp->is_scc) {
+      if (cp->n_chg_groups > 0)
+         ec->n_chg_groups = cp->n_chg_groups;
+      else if (ec->s->step_gating_ok)
+         ec->track_changed = is_4s;   // still track any_b_chg for _4s
       // Straight-line acyclic combinational partition
       for (unsigned i = 0; i < cp->verts.count; i++) {
          const int32_t vid = cp->verts.items[i];

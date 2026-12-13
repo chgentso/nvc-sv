@@ -2077,6 +2077,143 @@ START_TEST(test_svcore_ff_mw_bank_dirty_skip)
 }
 END_TEST
 
+START_TEST(test_svcore_multi_group_change_mask)
+{
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+
+   const char *src =
+      "module sub_mgrp (\n"
+      "  input  logic       clk,\n"
+      "  input  logic       rst_n,\n"
+      "  input  logic [7:0] a,\n"
+      "  input  logic [7:0] b,\n"
+      "  output logic [7:0] qa,\n"
+      "  output logic [7:0] qb\n"
+      ");\n"
+      "  wire [7:0] ca = a ^ 8'h55;\n"
+      "  wire [7:0] cb = b + 8'd3;\n"
+      "  // Separate reset vs unreset FF banks -> distinct consumer signatures\n"
+      "  always @(posedge clk or negedge rst_n) begin\n"
+      "    if (!rst_n) qa <= 8'd0;\n"
+      "    else        qa <= ca;\n"
+      "  end\n"
+      "  always @(posedge clk) begin\n"
+      "    qb <= cb;\n"
+      "  end\n"
+      "endmodule\n"
+      "\n"
+      "module tb_mgrp;\n"
+      "  logic clk = 0, rst_n = 0, done = 0;\n"
+      "  logic [7:0] a = 8'h10, b = 8'h20, qa, qb, err_cnt = 0;\n"
+      "  sub_mgrp u(.clk(clk), .rst_n(rst_n), .a(a), .b(b), .qa(qa), .qb(qb));\n"
+      "  initial begin\n"
+      "    #5; rst_n = 1; #5;\n"
+      "    clk = 1; #5; clk = 0; #5;\n"
+      "    if (qa !== 8'h45 || qb !== 8'h23) err_cnt = err_cnt + 1;\n"
+      "    // Change only a -> qa updates, qb holds\n"
+      "    a = 8'h01; #5;\n"
+      "    clk = 1; #5; clk = 0; #5;\n"
+      "    if (qa !== 8'h54 || qb !== 8'h23) err_cnt = err_cnt + 1;\n"
+      "    // Change only b -> qb updates, qa holds\n"
+      "    b = 8'h30; #5;\n"
+      "    clk = 1; #5; clk = 0; #5;\n"
+      "    if (qa !== 8'h54 || qb !== 8'h33) err_cnt = err_cnt + 1;\n"
+      "    done = 1;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   svcore_reset();
+   input_from_buffer(src, strlen(src), loc_file_ref("test_mgrp.v", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t m;
+   while ((m = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), m);
+      vlog_check(m);
+      fail_if_errors();
+      vlog_simp(m);
+   }
+
+   ident_t qual = ident_prefix(lib_name(lib_work()), ident_new("TB_MGRP"), '.');
+   object_t *obj = lib_get_generic(lib_work(), qual, NULL);
+   ck_assert_ptr_nonnull(obj);
+
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+
+   mir_context_t *mc = mir_context_new();
+   unit_registry_t *ur = unit_registry_new(mc);
+   jit_t *jit = jit_new(ur, mc);
+   vpi_context_t *vpi = vpi_context_new();
+   rt_model_t *model = model_new(jit, NULL);
+
+   object_t *tops[1] = { obj };
+   tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+   fail_if_errors();
+   ck_assert_ptr_nonnull(top);
+
+   core_design_t *d = svcore_get_design();
+   ck_assert_ptr_nonnull(d);
+   ck_assert_uint_eq(d->regions.count, 1);
+   core_region_t *r = d->regions.items[0];
+   core_sched_t *s = r->sched;
+   ck_assert_ptr_nonnull(s);
+   ck_assert(!s->failed);
+   ck_assert_uint_eq(s->comb_parts.count, 1);
+   ck_assert_uint_eq(s->comb_parts.items[0].n_chg_groups, 2);
+
+   // Directly verify selective group bits in comb _2s return value
+   uint64_t *sa = xcalloc_array(MAX(1u, s->n_state_words), sizeof(uint64_t));
+   const uint32_t sl_a = s->net_slot[find_net_by_suffix(r, ".a")];
+   const uint32_t sl_b = s->net_slot[find_net_by_suffix(r, ".b")];
+   sa[sl_a] = 0x10;
+   sa[sl_b] = 0x20;
+   const int64_t r0 = call_core_2s_raw(jit, s->comb_parts.items[0].sym_2s,
+                                       sa, NULL, NULL);
+   ck_assert_uint_eq((uint32_t)((uint64_t)r0 >> 3), 0x3u);
+
+   // Mutating only `a` sets exactly ONE group bit
+   sa[sl_a] = 0x11;
+   const int64_t r1 = call_core_2s_raw(jit, s->comb_parts.items[0].sym_2s,
+                                       sa, NULL, NULL);
+   const uint32_t m1 = (uint32_t)((uint64_t)r1 >> 3);
+   ck_assert_uint_eq(__builtin_popcount(m1), 1);
+
+   // Mutating only `b` sets the OTHER group bit
+   sa[sl_b] = 0x21;
+   const int64_t r2 = call_core_2s_raw(jit, s->comb_parts.items[0].sym_2s,
+                                       sa, NULL, NULL);
+   const uint32_t m2 = (uint32_t)((uint64_t)r2 >> 3);
+   ck_assert_uint_eq(__builtin_popcount(m2), 1);
+   ck_assert_uint_eq(m1 | m2, 0x3u);
+
+   // Repeat with no input changes -> 0
+   const int64_t r3 = call_core_2s_raw(jit, s->comb_parts.items[0].sym_2s,
+                                       sa, NULL, NULL);
+   ck_assert_uint_eq(r3, 0);
+   free(sa);
+
+   vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+   model_reset(model);
+   model_run(model, UINT64_MAX);
+   fail_if_errors();
+
+   tree_t top_blk = tree_stmt(top, 0);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "done"), 1);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "err_cnt"), 0);
+
+   model_free(model);
+   vpi_context_free(vpi);
+   jit_free(jit);
+   unit_registry_free(ur);
+   mir_context_free(mc);
+   svcore_reset();
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -2095,6 +2232,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_net_level_rd_slots_rescue);
    tcase_add_test(tc, test_svcore_clk_cone_and_dynamic_changed);
    tcase_add_test(tc, test_svcore_ff_mw_bank_dirty_skip);
+   tcase_add_test(tc, test_svcore_multi_group_change_mask);
    suite_add_tcase(s, tc);
 
    return s;
