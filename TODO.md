@@ -67,6 +67,18 @@ with a small example.
   cores under a VHDL top in the Mock Turtle bench) in the RTL islands although svsim would use 0.94 of the
   instructions, and cv32e40p (1183 processes, 3 clock groups) stays in the islands because svsim needs 1.65x its
   instructions there.
+- `--sv-engine=core` (opt-in static-scheduled SystemVerilog engine, Stage 1) has the following follow-up items
+  planned for Stage 2:
+  - observability and coexistence: waveform dumping (`--wave`), `--access=full`, VPI/VHPI access and
+    hierarchical `force`/`release` on core-owned internal signals are not yet wired into the core state buffer
+    (subtrees fall back or require `--sv-engine=auto`/`fast`);
+  - gate-level / UDP coverage: combinational and sequential user-defined primitives (UDPs) are not yet lowered
+    into the static core;
+  - compile pipeline and portability: cold compilation still uses the existing per-unit MIR/LLVM pipeline and
+    has not yet been tuned for Windows targets;
+  - `--sv-engine=auto` promotion and wider RTL tuning: `--sv-engine=core` remains opt-in for now (designs such
+    as VeeR and cv32e40p currently run slower on the static core than on `--sv-engine=fast` or RTL islands and
+    need partition and scheduling tuning before `auto` promotion).
 - randsequence: a recursive production and `rand join` of more than three productions are a sorry.
 - VPI: an element of an array of interface ports with more than one unpacked dimension (`sv_if p[2][3]`)
   cannot be selected through the port (`vpi_handle_by_index`, `p[1][2]` in `vpi_handle_by_name`); the
