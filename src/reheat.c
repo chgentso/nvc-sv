@@ -179,8 +179,14 @@ static vlog_node_t reheat_find_cell(ident_t cell, void *arg)
 {
    const unsigned gen = relaxed_load(&reheat_cell_gen);
    if (reheat_cell_cache == NULL || reheat_cell_cache_gen != gen) {
-      if (reheat_cell_cache != NULL)
+      if (reheat_cell_cache != NULL) {
+         hash_iter_t it = HASH_BEGIN;
+         const void *key;
+         void *val;
+         while (hash_iter(reheat_cell_cache, &it, &key, &val))
+            free(val);
          hash_free(reheat_cell_cache);
+      }
       reheat_cell_cache = hash_new(256);
       reheat_cell_cache_gen = gen;
    }
