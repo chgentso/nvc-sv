@@ -108,6 +108,8 @@ Own tests are in test/regress/svcrv* and test/regress/crv*.
 
 ## Gate level and SDF
 
+- `--sv-engine=core` on netlists: a cell with a delayed assign (`assign #100`), procedural assign/deassign or force/release, a hierarchical read of another module (`glbl.GSR`), a `tri0` net or an `inout` pad stays outside a core region, and one such child keeps its parents out too, so a netlist is many tiny regions and slower than `--sv-engine=auto` (svsim).
+
 See GATE-LEVEL.md.
 
 - Module path delays in a Verilog module instantiated from VHDL are ignored, with one warning for each module.
