@@ -2552,6 +2552,144 @@ START_TEST(test_svcore_fuzz_regressions_and_astar_t0)
 }
 END_TEST
 
+START_TEST(test_svcore_multidesign_ranges_slices_and_pattern)
+{
+   const char *src =
+      "module child_range (\n"
+      "  input  logic        clk,\n"
+      "  input  logic [30:0] din,\n"
+      "  output logic [30:0] dout,\n"
+      "  output logic        msb_bit\n"
+      ");\n"
+      "  always @(posedge clk) dout[30:0] <= din[30:0];\n"
+      "  assign msb_bit = dout[30];\n"
+      "endmodule\n"
+      "module md_dut (\n"
+      "  input  logic        clk,\n"
+      "  input  logic [31:1] pc_in,\n"
+      "  input  logic [2:0]  sel,\n"
+      "  input  logic [2:0]  v_in,\n"
+      "  output logic [31:1] pc_out,\n"
+      "  output logic        pc_msb,\n"
+      "  output logic [2:0]  m_out\n"
+      ");\n"
+      "  child_range u_cr(.clk(clk), .din(pc_in), .dout(pc_out), .msb_bit(pc_msb));\n"
+      "  reg [2:0] m;\n"
+      "  always @* begin\n"
+      "    if (sel[0]) m[0] = v_in[0];\n"
+      "    else        m[0] = 1'b0;\n"
+      "  end\n"
+      "  always @* begin\n"
+      "    if (sel[1]) m[1] = v_in[1];\n"
+      "    else        m[1] = 1'b0;\n"
+      "  end\n"
+      "  always @* begin\n"
+      "    if (sel[2]) m[2] = v_in[2];\n"
+      "    else        m[2] = 1'b0;\n"
+      "  end\n"
+      "  assign m_out = m;\n"
+      "endmodule\n"
+      "module pat_sub (\n"
+      "  input  logic       en,\n"
+      "  output logic [3:0] q\n"
+      ");\n"
+      "  typedef struct packed { logic [1:0] hi; logic [1:0] lo; } pair_t;\n"
+      "  pair_t p;\n"
+      "  always_comb begin\n"
+      "    p = '{default: 1'b0};\n"
+      "    if (en) p.lo = 2'b11;\n"
+      "  end\n"
+      "  assign q = p;\n"
+      "endmodule\n"
+      "module top_md;\n"
+      "  logic        clk = 0;\n"
+      "  logic [31:1] pc_in = 31'h5a5a5a5a;\n"
+      "  logic [2:0]  sel = 3'b000, v_in = 3'b111;\n"
+      "  logic        en = 1'b1;\n"
+      "  wire  [31:1] pc_out;\n"
+      "  wire         pc_msb;\n"
+      "  wire  [2:0]  m_out;\n"
+      "  wire  [3:0]  pat_q;\n"
+      "  logic        done = 0;\n"
+      "  logic [7:0]  err_cnt = 0;\n"
+      "  md_dut  u_md(.clk(clk), .pc_in(pc_in), .sel(sel), .v_in(v_in),\n"
+      "               .pc_out(pc_out), .pc_msb(pc_msb), .m_out(m_out));\n"
+      "  pat_sub u_pat(.en(en), .q(pat_q));\n"
+      "  initial begin\n"
+      "    #2 sel = 3'b101;\n"
+      "    #2 clk = 1; #2 clk = 0;\n"
+      "    if (pc_out !== 31'h5a5a5a5a) err_cnt = err_cnt + 1;\n"
+      "    if (pc_msb !== 1'b1)         err_cnt = err_cnt + 1;\n"
+      "    if (m_out  !== 3'b101)       err_cnt = err_cnt + 1;\n"
+      "    if (pat_q  !== 4'b0011)      err_cnt = err_cnt + 1;\n"
+      "    #2 sel = 3'b111; v_in = 3'b011;\n"
+      "    #2;\n"
+      "    if (m_out  !== 3'b011)       err_cnt = err_cnt + 1;\n"
+      "    done = 1;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast = opt_get_int(OPT_ISLAND_FAST);
+
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+   opt_set_int(OPT_ISLAND_FAST, 1);
+
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, strlen(src), loc_file_ref("test_md.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t m;
+   while ((m = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), m);
+      vlog_check(m);
+      fail_if_errors();
+      vlog_simp(m);
+   }
+
+   ident_t qual = ident_prefix(lib_name(lib_work()), ident_new("top_md"), '.');
+   object_t *obj = lib_get_generic(lib_work(), qual, NULL);
+   ck_assert_ptr_nonnull(obj);
+
+   mir_context_t *mc = mir_context_new();
+   unit_registry_t *ur = unit_registry_new(mc);
+   jit_t *jit = jit_new(ur, mc);
+   rt_model_t *model = model_new(jit, NULL);
+   vpi_context_t *vpi = vpi_context_new();
+
+   object_t *tops[1] = { obj };
+   tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+   fail_if_errors();
+   ck_assert_ptr_nonnull(top);
+
+   core_design_t *cd = svcore_get_design();
+   ck_assert_ptr_nonnull(cd);
+   ck_assert_uint_eq(cd->regions.count, 1);
+   ck_assert(svcore_region_is_active(cd->regions.items[0]));
+
+   vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+   model_reset(model);
+   model_run(model, UINT64_MAX);
+   fail_if_errors();
+
+   tree_t top_blk = tree_stmt(top, 0);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "done"), 1);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "err_cnt"), 0);
+
+   model_free(model);
+   vpi_context_free(vpi);
+   jit_free(jit);
+   unit_registry_free(ur);
+   mir_context_free(mc);
+   svcore_reset();
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -2573,6 +2711,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_multi_group_change_mask);
    tcase_add_test(tc, test_svcore_t0_edges_2s_coerce_and_rbw);
    tcase_add_test(tc, test_svcore_fuzz_regressions_and_astar_t0);
+   tcase_add_test(tc, test_svcore_multidesign_ranges_slices_and_pattern);
    suite_add_tcase(s, tc);
 
    return s;

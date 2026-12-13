@@ -889,8 +889,14 @@ static void scan_hrefs_node(build_index_t *idx, blk_node_t *bn,
    case V_USER_FCALL:
    case V_SYS_FCALL:
    case V_USER_TCALL:
+   case V_PATTERN_EXPR:
       for (unsigned i = 0; i < vlog_params(v); i++)
          scan_hrefs_node(idx, bn, vlog_param(v, i), false);
+      return;
+
+   case V_PATTERN_ITEM:
+      if (vlog_has_right(v))
+         scan_hrefs_node(idx, bn, vlog_right(v), false);
       return;
 
    case V_BINARY:
@@ -1425,15 +1431,7 @@ static const char *check_rtl_expr(build_index_t *idx, blk_node_t *bn,
       return check_rtl_expr(idx, bn, vlog_target(e), locals);
 
    case V_PATTERN_EXPR:
-      for (unsigned i = 0; i < vlog_params(e); i++) {
-         vlog_node_t it = vlog_param(e, i);
-         if (vlog_has_value(it)) {
-            const char *r = check_rtl_expr(idx, bn, vlog_value(it), locals);
-            if (r != NULL)
-               return r;
-         }
-      }
-      return NULL;
+      return "assign pattern";
 
    default:
       return NULL;
@@ -3878,12 +3876,12 @@ static int32_t lower_select_read(flat_ctx_t *fc, blk_env_t *env,
             if (net->is_mem) {
                mem_id = c_nid;
                cur_w = net->width;
-               cur_type = unwrap_typedef(vlog_type(net->decl));
+               cur_type = unwrap_typedef(vlog_type(fc->r->nets.items[nid].decl));
             }
             else {
                base_v = ssa_read_expr(fc, ssa, c_nid);
                cur_w = net->width;
-               cur_type = unwrap_typedef(vlog_type(net->decl));
+               cur_type = unwrap_typedef(vlog_type(fc->r->nets.items[nid].decl));
             }
          }
       }
@@ -4855,7 +4853,7 @@ static void assign_ssa_lhs(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
          const core_net_t *net = &(fc->r->nets.items[tid]);
          is_mem = net->is_mem;
          cur_w = net->width;
-         cur_type = unwrap_typedef(vlog_type(net->decl));
+         cur_type = unwrap_typedef(vlog_type(fc->r->nets.items[nid].decl));
       }
    }
 
@@ -6005,6 +6003,53 @@ static int32_t net_init_const(flat_ctx_t *fc, const core_net_t *net,
    return emit_const_fill(fc, net->width, UINT64_MAX, UINT64_MAX);
 }
 
+static bool check_slice_write_tree(const core_region_t *r, int32_t rd_v,
+                                   int32_t v, uint32_t *lo, uint32_t *w,
+                                   bool *have, unsigned depth)
+{
+   if (v < 0 || depth > 64)
+      return false;
+   const core_vert_t *vv = &(r->verts.items[v]);
+   if (vv->op == CORE_OP_COERCE_2S)
+      return check_slice_write_tree(r, rd_v, vv->a, lo, w, have, depth + 1);
+   if (vv->op == CORE_OP_MUX_IF)
+      return check_slice_write_tree(r, rd_v, vv->b, lo, w, have, depth + 1)
+          && check_slice_write_tree(r, rd_v, vv->c, lo, w, have, depth + 1);
+   if (vv->op == CORE_OP_PART_INSERT) {
+      if (*have) {
+         if (vv->bit_lo != *lo || vv->ins_width != *w)
+            return false;
+      }
+      else {
+         *lo = vv->bit_lo;
+         *w = vv->ins_width;
+         *have = true;
+      }
+      if (vv->a == rd_v)
+         return true;
+      return check_slice_write_tree(r, rd_v, vv->a, lo, w, have, depth + 1);
+   }
+   return false;
+}
+
+static int32_t extract_slice_write_tree(flat_ctx_t *fc, int32_t rd_v,
+                                        int32_t v, uint32_t lo, uint32_t w)
+{
+   const core_op_t op = fc->r->verts.items[v].op;
+   const int32_t a = fc->r->verts.items[v].a;
+   const int32_t b = fc->r->verts.items[v].b;
+   const int32_t c = fc->r->verts.items[v].c;
+   if (op == CORE_OP_COERCE_2S)
+      return emit_coerce_2s(fc, extract_slice_write_tree(fc, rd_v, a, lo, w));
+   if (op == CORE_OP_MUX_IF) {
+      const int32_t tv = extract_slice_write_tree(fc, rd_v, b, lo, w);
+      const int32_t ev = extract_slice_write_tree(fc, rd_v, c, lo, w);
+      return emit_mux_if(fc, a, tv, ev);
+   }
+   assert(op == CORE_OP_PART_INSERT);
+   return emit_resize(fc, b, w, false);
+}
+
 static void emit_comb_always_results(flat_ctx_t *fc, blk_env_t *env,
                                      const ssa_state_t *ssa,
                                      bool is_always_star,
@@ -6017,8 +6062,11 @@ static void emit_comb_always_results(flat_ctx_t *fc, blk_env_t *env,
    // polled only while unfired. Steady-state value is 0 (matching zero-init
    // unit-test buffers), adding zero latches, zero CNEQs, and zero steady-state
    // runtime cost.
+   const bool astar_guard = is_always_star
+      && !(opt_get_int(OPT_TWO_STATE_TIME0)
+           && opt_get_int(OPT_TWO_STATE) != TWO_STATE_OFF);
    int32_t unfired_v = fc->v_const0_1;
-   if (is_always_star) {
+   if (astar_guard) {
       bool any_pure_comb = false;
       for (unsigned i = 0; i < ssa->binds.count; i++) {
          const ssa_bind_t *b = &(ssa->binds.items[i]);
@@ -6099,18 +6147,39 @@ static void emit_comb_always_results(flat_ctx_t *fc, blk_env_t *env,
 
       if (always_def) {
          // Pure combinational driver!
-         if (fc->r->nets.items[nid].driver_v < 0) {
-            if (is_always_star && unfired_v != fc->v_const0_1) {
+         // If this always block exclusively assigns a single static bit-slice
+         // [slo +: sw] on top of NET_RD(nid) (through MUX_IF / PART_INSERT),
+         // record it in slice_wrs so disjoint-slice always blocks compose
+         // cleanly without overwriting each other or creating NET_RD cycles.
+         uint32_t slo = 0, sw = 0;
+         bool have_slice = false;
+         const int32_t rd_v = fc->r->nets.items[nid].rd_vert;
+         if (rd_v >= 0
+             && check_slice_write_tree(fc->r, rd_v, val_v, &slo, &sw,
+                                       &have_slice, 0)
+             && have_slice) {
+            int32_t sv = extract_slice_write_tree(fc, rd_v, val_v, slo, sw);
+            if (astar_guard && unfired_v != fc->v_const0_1) {
+               const int32_t init_v = net_init_const(
+                  fc, &(fc->r->nets.items[nid]), false);
+               const int32_t init_s = emit_extract(fc, init_v, slo, sw);
+               sv = emit_mux_if(fc, unfired_v, init_s, sv);
+            }
+            core_slice_wr_t swr = { .lo = slo, .width = sw, .val_v = sv };
+            APUSH(fc->r->nets.items[nid].slice_wrs, swr);
+         }
+         else if (fc->r->nets.items[nid].driver_v < 0) {
+            if (astar_guard && unfired_v != fc->v_const0_1) {
                const int32_t init_v = net_init_const(
                   fc, &(fc->r->nets.items[nid]), false);
                val_v = emit_mux_if(fc, unfired_v, init_v, val_v);
             }
             fc->r->nets.items[nid].driver_v = val_v;
+            if (fc->r->verts.items[val_v].op == CORE_OP_CONST)
+               fc->r->nets.items[nid].flags |= CORE_NET_CONST;
          }
          else {
             // Multiple disjoint-slice always blocks? Handle PART_INSERT merge
-            // If val_v is a chain of PART_INSERTs on NET_RD(nid), record slice_wrs
-            // Otherwise overwrite driver_v (rare)
             const core_vert_t *vv = &(fc->r->verts.items[val_v]);
             if (vv->op == CORE_OP_PART_INSERT) {
                core_slice_wr_t swr = {
@@ -6118,11 +6187,12 @@ static void emit_comb_always_results(flat_ctx_t *fc, blk_env_t *env,
                };
                APUSH(fc->r->nets.items[nid].slice_wrs, swr);
             }
-            else
+            else {
                fc->r->nets.items[nid].driver_v = val_v;
+               if (fc->r->verts.items[val_v].op == CORE_OP_CONST)
+                  fc->r->nets.items[nid].flags |= CORE_NET_CONST;
+            }
          }
-         if (fc->r->verts.items[val_v].op == CORE_OP_CONST)
-            fc->r->nets.items[nid].flags |= CORE_NET_CONST;
       }
       else {
          // Incomplete assignment -> Latch!
@@ -7006,7 +7076,9 @@ static void assemble_slice_drivers(flat_ctx_t *fc)
          continue;
       }
 
-      // Build single CONCAT from MSB down to LSB (filling any undriven gaps with Z/0)
+      // Build single CONCAT from MSB down to LSB (filling any undriven gaps)
+      const bool is_var = (net->decl != NULL
+                           && vlog_kind(net->decl) != V_NET_DECL);
       A(int32_t) lsb_to_msb = AINIT;
       uint32_t pos = 0;
       for (unsigned j = 0; j < net->slice_wrs.count; j++) {
@@ -7015,7 +7087,7 @@ static void assemble_slice_drivers(flat_ctx_t *fc)
             const uint32_t gap = sw->lo - pos;
             const int32_t z = net->is_two_state
                ? emit_const_fill(fc, gap, 0, 0)
-               : emit_const_fill(fc, gap, 0, UINT64_MAX);
+               : emit_const_fill(fc, gap, is_var ? UINT64_MAX : 0, UINT64_MAX);
             APUSH(lsb_to_msb, z);
             pos = sw->lo;
          }
@@ -7034,7 +7106,7 @@ static void assemble_slice_drivers(flat_ctx_t *fc)
          const uint32_t gap = net->width - pos;
          const int32_t z = net->is_two_state
             ? emit_const_fill(fc, gap, 0, 0)
-            : emit_const_fill(fc, gap, 0, UINT64_MAX);
+            : emit_const_fill(fc, gap, is_var ? UINT64_MAX : 0, UINT64_MAX);
          APUSH(lsb_to_msb, z);
       }
 
