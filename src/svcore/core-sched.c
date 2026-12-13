@@ -1155,10 +1155,14 @@ bool svcore_schedule_region(core_region_t *r)
       for (unsigned i = 0; i < bk->ff_ids.count; i++) {
          const int32_t nid = r->ffs.items[bk->ff_ids.items[i]].net_id;
          const uint32_t nw = core_nwords(r->nets.items[nid].width);
-         if (s->net_slot[nid] == CORE_NO_SLOT) {
-            s->net_slot[nid] = s->n_state_words;
-            s->n_state_words += nw;
+         if (s->net_slot[nid] != CORE_NO_SLOT) {
+            s->failed = true;
+            s->fail_reason = "duplicate FF target net";
+            s->sched_us = get_timestamp_us() - t0;
+            return false;
          }
+         s->net_slot[nid] = s->n_state_words;
+         s->n_state_words += nw;
          s->n_next_words += nw;
       }
       bk->nwords = s->n_next_words - bk->next_off;

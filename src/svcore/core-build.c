@@ -125,6 +125,9 @@ static void core_region_free(core_region_t *r)
    ACLEAR(r->opaques);
    ACLEAR(r->inputs);
    ACLEAR(r->outputs);
+   ACLEAR(r->input_ports);
+   ACLEAR(r->output_ports);
+   ACLEAR(r->mat_nets);
    free(r);
 }
 
@@ -148,6 +151,57 @@ void svcore_reset(void)
 {
    core_design_free(current_design);
    current_design = NULL;
+}
+
+bool svcore_is_enabled(cover_data_t *cover)
+{
+   return opt_get_int(OPT_SV_ENGINE) == SV_ENGINE_CORE
+      && opt_get_int(OPT_RTL_ISLANDS) == RTL_ISLANDS_HIER
+      && cover == NULL
+      && !opt_get_int(OPT_DEBUG_STMTS)
+      && !access_is_full(NULL)
+      && !access_has_wave_specs()
+      && opt_get_int(OPT_SIM_THREADS) <= 1;
+}
+
+bool svcore_region_is_active(const core_region_t *r)
+{
+   return r != NULL && r->opaques.count == 0
+      && r->sched != NULL && !r->sched->failed;
+}
+
+core_region_t *svcore_find_region_by_root(tree_t block)
+{
+   if (current_design == NULL || block == NULL)
+      return NULL;
+   for (unsigned i = 0; i < current_design->regions.count; i++) {
+      core_region_t *r = current_design->regions.items[i];
+      if (r->root_block == block && svcore_region_is_active(r))
+         return r;
+   }
+   return NULL;
+}
+
+bool svcore_is_region_root(tree_t block)
+{
+   return svcore_find_region_by_root(block) != NULL;
+}
+
+void svcore_prepare_design(tree_t top, mir_context_t *mc, cover_data_t *cover)
+{
+   if (!svcore_is_enabled(cover)) {
+      if (current_design != NULL && current_design->top == top)
+         svcore_reset();
+      return;
+   }
+   if (current_design != NULL && current_design->top == top)
+      return;
+
+   core_design_t *cd = svcore_build_regions(top);
+   if (cd != NULL) {
+      svcore_schedule_design(cd);
+      svcore_emit_design(cd, mc);
+   }
 }
 
 static bool core_dump_enabled(void)
@@ -1749,6 +1803,11 @@ static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
       case V_PORT_DECL:
          if (vlog_subkind(d) == V_PORT_INOUT || vlog_subkind(d) == V_PORT_REF) {
             blk_disqualify(bn, "inout/ref port");
+            return;
+         }
+         if (vlog_ranges(d) > 0
+             || (vlog_has_ref(d) && vlog_ranges(vlog_ref(d)) > 0)) {
+            blk_disqualify(bn, "unpacked port");
             return;
          }
          break;
@@ -5689,6 +5748,73 @@ static vlog_node_t first_exec_stmt(vlog_node_t s)
    return s;
 }
 
+// Compose two disjoint-slice FF next-state expressions targeting the same net:
+// replaces only the "retain old net" spine (NET_RD(nid)) of `expr_v` with
+// `prev_v`, leaving slice RHS expressions reading pre-clock NET_RD(nid) intact.
+static int32_t compose_ff_state(flat_ctx_t *fc, int32_t expr_v,
+                                int32_t old_rd_v, int32_t prev_v)
+{
+   if (expr_v < 0 || old_rd_v < 0 || expr_v == old_rd_v)
+      return expr_v == old_rd_v ? prev_v : expr_v;
+
+   const core_vert_t v = fc->r->verts.items[expr_v];
+   switch (v.op) {
+   case CORE_OP_PART_INSERT:
+      {
+         const int32_t na = compose_ff_state(fc, v.a, old_rd_v, prev_v);
+         if (na == v.a)
+            return expr_v;
+         return emit_part_insert(fc, na, v.bit_lo, v.ins_width, v.b);
+      }
+   case CORE_OP_DYN_INSERT:
+      {
+         const int32_t base = fc->r->arg_pool.items[v.arg_off + 0];
+         const int32_t idx  = fc->r->arg_pool.items[v.arg_off + 1];
+         const int32_t val  = fc->r->arg_pool.items[v.arg_off + 2];
+         const int32_t nb   = compose_ff_state(fc, base, old_rd_v, prev_v);
+         if (nb == base)
+            return expr_v;
+         return emit_dyn_insert(fc, nb, idx, v.ins_width, val);
+      }
+   case CORE_OP_MUX_IF:
+      {
+         const int32_t nb = compose_ff_state(fc, v.b, old_rd_v, prev_v);
+         const int32_t nc = compose_ff_state(fc, v.c, old_rd_v, prev_v);
+         if (nb == v.b && nc == v.c)
+            return expr_v;
+         return emit_mux_if(fc, v.a, nb, nc);
+      }
+   case CORE_OP_CASE_SEL:
+      {
+         const uint32_t nargs = v.nargs;
+         if (nargs == 0)
+            return expr_v;
+         int32_t *nargs_buf LOCAL = xmalloc_array(nargs, sizeof(int32_t));
+         bool changed = false;
+         for (uint32_t k = 0; k < nargs; k++)
+            nargs_buf[k] = fc->r->arg_pool.items[v.arg_off + k];
+         const int32_t ndef = compose_ff_state(fc, nargs_buf[0], old_rd_v, prev_v);
+         if (ndef != nargs_buf[0]) { nargs_buf[0] = ndef; changed = true; }
+         for (uint32_t k = 1; k + 1 < nargs; k += 2) {
+            const int32_t nv = compose_ff_state(fc, nargs_buf[k + 1], old_rd_v, prev_v);
+            if (nv != nargs_buf[k + 1]) { nargs_buf[k + 1] = nv; changed = true; }
+         }
+         if (!changed)
+            return expr_v;
+         const int32_t cid = alloc_vert(fc, CORE_OP_CASE_SEL, v.width,
+                                        v.is_signed, v.is_two_state);
+         core_vert_t *cv = &(fc->r->verts.items[cid]);
+         cv->arg_off = fc->r->arg_pool.count;
+         cv->nargs = nargs;
+         for (uint32_t k = 0; k < nargs; k++)
+            APUSH(fc->r->arg_pool, nargs_buf[k]);
+         return cid;
+      }
+   default:
+      return expr_v;
+   }
+}
+
 static void emit_comb_always_results(flat_ctx_t *fc, const ssa_state_t *ssa)
 {
    for (unsigned i = 0; i < ssa->binds.count; i++) {
@@ -6207,6 +6333,17 @@ static void populate_block_nets(flat_ctx_t *fc, blk_node_t *bn,
             }
             APUSH(fc->r->nets, net);
          }
+         if (mat) {
+            core_mat_t cm = {
+               .raw_nid       = base_nid,
+               .nelems        = md,
+               .is_mem        = false,
+               .is_scalarised = true,
+               .block         = bn->block,
+               .decl          = d,
+            };
+            APUSH(fc->r->mat_nets, cm);
+         }
          unpacked_arr_t *ua = xcalloc(sizeof(unpacked_arr_t));
          ua->base_net_id = base_nid;
          ua->depth = md;
@@ -6243,6 +6380,15 @@ static void populate_block_nets(flat_ctx_t *fc, blk_node_t *bn,
       if (bn->mat_decls != NULL && hset_contains(bn->mat_decls, d)) {
          net.flags |= CORE_NET_MATERIALISED;
          fc->r->n_materialised++;
+         core_mat_t cm = {
+            .raw_nid       = nid,
+            .nelems        = im ? md : 1u,
+            .is_mem        = im,
+            .is_scalarised = false,
+            .block         = bn->block,
+            .decl          = d,
+         };
+         APUSH(fc->r->mat_nets, cm);
       }
       if (dk == V_NET_DECL) {
          if (vlog_subkind(d) == V_NET_SUPPLY0) {
@@ -6298,10 +6444,12 @@ static void populate_block_nets(flat_ctx_t *fc, blk_node_t *bn,
          if (vlog_subkind(d) == V_PORT_INPUT) {
             fc->r->nets.items[nid].flags |= CORE_NET_INPUT;
             APUSH(fc->r->inputs, nid);
+            APUSH(fc->r->input_ports, d);
          }
          else if (vlog_subkind(d) == V_PORT_OUTPUT) {
             fc->r->nets.items[nid].flags |= CORE_NET_OUTPUT;
             APUSH(fc->r->outputs, nid);
+            APUSH(fc->r->output_ports, d);
          }
       }
    }
@@ -6575,6 +6723,166 @@ static void assemble_slice_drivers(flat_ctx_t *fc)
    }
 }
 
+static void resolve_wire_bit(core_region_t *r, int32_t *net_id, uint32_t *bit)
+{
+   int32_t nid = core_net_find(r, *net_id);
+   uint32_t b = *bit;
+   for (unsigned depth = 0; depth < 64; depth++) {
+      const core_net_t *net = &(r->nets.items[nid]);
+      if ((net->flags & (CORE_NET_INPUT | CORE_NET_FF | CORE_NET_LATCH)) != 0
+          || net->is_mem || net->driver_v < 0)
+         break;
+      int32_t dv = net->driver_v;
+      bool advanced = false;
+      for (unsigned inner = 0; inner < 16 && dv >= 0; inner++) {
+         const core_vert_t *v = &(r->verts.items[dv]);
+         if (v->op == CORE_OP_NET_RD && v->a >= 0) {
+            const int32_t src_nid = core_net_find(r, v->a);
+            if (src_nid == nid || b >= r->nets.items[src_nid].width)
+               return;
+            nid = src_nid;
+            advanced = true;
+            break;
+         }
+         else if (v->op == CORE_OP_EXTRACT && v->a >= 0 && b < v->width) {
+            b += v->bit_lo;
+            dv = v->a;
+         }
+         else if (v->op == CORE_OP_ZEXT && v->a >= 0
+                  && b < r->verts.items[v->a].width) {
+            dv = v->a;
+         }
+         else if (v->op == CORE_OP_CONCAT) {
+            uint32_t pos = 0;
+            int32_t hit = -1;
+            uint32_t hit_b = 0;
+            for (int k = (int)v->nargs - 1; k >= 0; k--) {
+               const int32_t elem = r->arg_pool.items[v->arg_off + (uint32_t)k];
+               const uint32_t ew = r->verts.items[elem].width;
+               if (b >= pos && b < pos + ew) {
+                  hit = elem;
+                  hit_b = b - pos;
+                  break;
+               }
+               pos += ew;
+            }
+            if (hit < 0)
+               break;
+            dv = hit;
+            b = hit_b;
+         }
+         else if (v->op == CORE_OP_PART_INSERT) {
+            if (b >= v->bit_lo && b < v->bit_lo + v->ins_width && v->b >= 0) {
+               b -= v->bit_lo;
+               dv = v->b;
+            }
+            else if (v->a >= 0) {
+               dv = v->a;
+            }
+            else
+               break;
+         }
+         else
+            break;
+      }
+      if (!advanced)
+         break;
+   }
+   *net_id = nid;
+   *bit = b;
+}
+
+static void merge_duplicate_ffs(flat_ctx_t *fc)
+{
+   core_region_t *r = fc->r;
+   if (r->ffs.count <= 1)
+      return;
+
+   int32_t *first_ff = xmalloc_array(r->nets.count, sizeof(int32_t));
+   for (unsigned i = 0; i < r->nets.count; i++)
+      first_ff[i] = -1;
+
+   unsigned out_n = 0;
+   for (unsigned fi = 0; fi < r->ffs.count; fi++) {
+      core_ff_t ff = r->ffs.items[fi];
+      const int32_t nid = core_net_find(r, ff.net_id);
+      ff.net_id = nid;
+
+      if (first_ff[nid] < 0) {
+         first_ff[nid] = (int32_t)out_n;
+         r->ffs.items[out_n] = ff;
+         r->verts.items[ff.vert_id].aux_id = (int32_t)out_n;
+         out_n++;
+         continue;
+      }
+
+      const int32_t eidx = first_ff[nid];
+      core_ff_t *ef = &(r->ffs.items[eidx]);
+
+      int32_t c1 = ef->clk_net, c2 = ff.clk_net;
+      uint32_t cb1 = ef->clk_bit, cb2 = ff.clk_bit;
+      resolve_wire_bit(r, &c1, &cb1);
+      resolve_wire_bit(r, &c2, &cb2);
+      const bool same_clk = (c1 == c2 && cb1 == cb2
+                             && ef->clk_edge == ff.clk_edge);
+
+      bool compat_rst = (ef->rst_net < 0 || ff.rst_net < 0);
+      if (!compat_rst) {
+         int32_t r1 = ef->rst_net, r2 = ff.rst_net;
+         uint32_t rb1 = ef->rst_bit, rb2 = ff.rst_bit;
+         resolve_wire_bit(r, &r1, &rb1);
+         resolve_wire_bit(r, &r2, &rb2);
+         compat_rst = (r1 == r2 && rb1 == rb2 && ef->rst_edge == ff.rst_edge);
+      }
+
+      if (same_clk && compat_rst) {
+         const int32_t rd_v = emit_net_rd(fc, nid);
+         const int32_t prev_full_d = (ef->en_v >= 0)
+            ? emit_mux_if(fc, ef->en_v, ef->d_v, rd_v) : ef->d_v;
+         const int32_t new_full_d = (ff.en_v >= 0)
+            ? emit_mux_if(fc, ff.en_v, ff.d_v, rd_v) : ff.d_v;
+         int32_t merged_d = compose_ff_state(fc, new_full_d, rd_v, prev_full_d);
+         int32_t merged_en = -1;
+         const core_vert_t *mdv = &(r->verts.items[merged_d]);
+         if (mdv->op == CORE_OP_MUX_IF && mdv->c == rd_v) {
+            merged_en = mdv->a;
+            merged_d  = mdv->b;
+         }
+         ef = &(r->ffs.items[eidx]);
+         ef->d_v  = merged_d;
+         ef->en_v = merged_en;
+
+         if (ff.rst_net >= 0) {
+            if (ef->rst_net < 0) {
+               ef->rst_net   = ff.rst_net;
+               ef->rst_bit   = ff.rst_bit;
+               ef->rst_edge  = ff.rst_edge;
+               ef->rst_val_v = ff.rst_val_v;
+            }
+            else {
+               const int32_t mrst = compose_ff_state(fc, ff.rst_val_v, rd_v,
+                                                     ef->rst_val_v);
+               ef = &(r->ffs.items[eidx]);
+               ef->rst_val_v = mrst;
+            }
+         }
+         r->verts.items[ef->vert_id].a = ef->d_v;
+         r->verts.items[ef->vert_id].b = ef->en_v;
+         r->verts.items[ef->vert_id].c = ef->rst_val_v;
+         r->verts.items[ff.vert_id].aux_id = -1;
+      }
+      else {
+         const core_net_t *net = &(r->nets.items[nid]);
+         (void)emit_opaque(fc, net->width,
+                           "multi-clock/reset FF on same net",
+                           net->decl, net->block);
+      }
+   }
+
+   r->ffs.count = out_n;
+   free(first_ff);
+}
+
 static core_region_t *flatten_region(build_index_t *idx, blk_node_t *root_bn,
                                      int32_t region_id)
 {
@@ -6637,6 +6945,10 @@ static core_region_t *flatten_region(build_index_t *idx, blk_node_t *root_bn,
 
    // 5. Assemble multi-slice continuous assigns into CONCAT/PART_INSERT
    assemble_slice_drivers(&fc);
+
+   // 6. Merge multiple FFs targeting disjoint slices of the same net (resolving
+   //    pure wire/buffer clock & reset chains such as bypass clock-gate cells).
+   merge_duplicate_ffs(&fc);
 
    // Clean up transient flattening state
    for (unsigned i = 0; i < fc.envs.count; i++) {

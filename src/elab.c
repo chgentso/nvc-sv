@@ -15165,19 +15165,7 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
       reheat_sv_auto(e, true);
 
    // --sv-engine=core: flatten eligible Verilog subtrees into word-level DFG
-   if (opt_get_int(OPT_SV_ENGINE) == SV_ENGINE_CORE
-       && opt_get_int(OPT_RTL_ISLANDS) == RTL_ISLANDS_HIER
-       && cover == NULL
-       && !opt_get_int(OPT_DEBUG_STMTS)
-       && !access_is_full(NULL)
-       && !access_has_wave_specs()
-       && opt_get_int(OPT_SIM_THREADS) <= 1) {
-      core_design_t *cd = svcore_build_regions(e);
-      if (cd != NULL) {
-         svcore_schedule_design(cd);
-         svcore_emit_design(cd, mc);
-      }
-   }
+   svcore_prepare_design(e, mc, cover);
 
    elab_check_net_aliases(e);
 

@@ -46,6 +46,7 @@
 #include "rt/rorder.h"
 #include "rt/structs.h"
 #include "rt/sva.h"
+#include "svcore/core-rt.h"
 #include "svsim/svsim.h"
 #include "svsim/svsim-rt.h"
 #include "thread.h"
@@ -366,6 +367,7 @@ typedef struct _rt_model {
    rt_deferred_t     *deferred;
    rt_island_mgr_t   *islands;
    rt_svsim_mgr_t    *svsim;
+   rt_svcore_mgr_t   *svcore;
    rt_nexus_t        *wake_nexus;  // Nexus whose event is being notified
    hash_t            *sig_fills;   // Large signals: see model_signal_init_fill
    bool               has_fused;
@@ -1359,6 +1361,8 @@ void model_free(rt_model_t *m)
    m->islands = NULL;
    rt_svsim_mgr_free(m->svsim);
    m->svsim = NULL;
+   rt_svcore_mgr_free(m->svcore);
+   m->svcore = NULL;
 
    if (m->checker_verify) {
       rt_checker_verify_step_end(m);
@@ -4811,10 +4815,12 @@ void model_reset(rt_model_t *m)
    tlab_reset(thread->tlab);   // No allocations can be live past here
 
    rt_island_reset_all(m->islands);
+   if (unlikely(m->svcore != NULL))
+      rt_svcore_reset(m, m->svcore);
    if (unlikely(m->svsim != NULL))
       rt_svsim_reset(m, m->svsim);
 
-   if (m->islands != NULL || m->svsim != NULL) {
+   if (m->islands != NULL || m->svsim != NULL || m->svcore != NULL) {
       m->in_reset = true;
       for (unsigned pass = 0; pass < 16; pass++) {
          bool progress = false;
@@ -4826,6 +4832,11 @@ void model_reset(rt_model_t *m)
          }
          if (unlikely(m->svsim != NULL)
              && !rt_svsim_eval_reset(m, m->svsim, pass == 0, &progress)) {
+            m->force_stop = true;
+            break;
+         }
+         if (unlikely(m->svcore != NULL)
+             && !rt_svcore_eval_reset(m, m->svcore, pass == 0, &progress)) {
             m->force_stop = true;
             break;
          }
@@ -4859,6 +4870,8 @@ void model_reset(rt_model_t *m)
          if (m->path_stages.count > 0)
             path_stage_sync_post_svsim_reset(m);
       }
+      if (unlikely(m->svcore != NULL))
+         rt_svcore_mark_reset_edges(m->svcore);
    }
 
    rorder_window_end();
@@ -5672,6 +5685,10 @@ static void wakeup_one(rt_model_t *m, rt_wakeable_t *obj)
             // Input of the svsim engine: copied and marked at once, so
             // the continuous assignments it feeds settle in this delta
             rt_svsim_input_watch(m, w);
+            break;
+         }
+         else if (unlikely(w->inline_svcore_input)) {
+            rt_svcore_input_watch(m, w);
             break;
          }
          else if (unlikely(w->inline_edge)) {
@@ -6799,13 +6816,39 @@ static bool model_eval_comb(rt_model_t *m, bool finishing)
       rt_svsim_set_update_loop(m->svsim, false);
    }
 
+   if (unlikely(m->svcore != NULL && rt_svcore_has_dirty(m->svcore))) {
+      for (unsigned pass = 0; pass < 16; pass++) {
+         if (!rt_svcore_eval(m, m->svcore, SVCORE_SLOT_UPDATE)) {
+            m->force_stop = true;
+            return false;
+         }
+         if (m->reschedq.count > 0)
+            run_resched_procs(m);
+         if (m->svsim != NULL && rt_svsim_has_dirty(m->svsim)) {
+            rt_svsim_set_update_loop(m->svsim, true);
+            const bool ok = finishing
+               ? rt_svsim_eval_finish(m, m->svsim, SVSIM_SLOT_UPDATE)
+               : rt_svsim_eval(m, m->svsim, SVSIM_SLOT_UPDATE);
+            rt_svsim_set_update_loop(m->svsim, false);
+            if (!ok) {
+               m->force_stop = true;
+               return false;
+            }
+            if (m->reschedq.count > 0)
+               run_resched_procs(m);
+         }
+         if (!rt_svcore_has_dirty(m->svcore))
+            break;
+      }
+   }
+
    return true;
 }
 
 static bool model_finishing(rt_model_t *m)
 {
    return unlikely(m->force_stop) && m->finished
-      && (m->islands != NULL || m->svsim != NULL);
+      && (m->islands != NULL || m->svsim != NULL || m->svcore != NULL);
 }
 
 static void model_finish_settle(rt_model_t *m)
@@ -6843,6 +6886,8 @@ static void model_finish_settle(rt_model_t *m)
                                    || rt_island_has_ff_sample(m->islands)))
       m->quiet.next_is_delta = true;
    else if (m->svsim != NULL && rt_svsim_has_dirty(m->svsim))
+      m->quiet.next_is_delta = true;
+   else if (m->svcore != NULL && rt_svcore_has_dirty(m->svcore))
       m->quiet.next_is_delta = true;
 }
 
@@ -7080,6 +7125,18 @@ static void model_cycle_body(rt_model_t *m)
          model_finish_settle(m);   // $finish of a report cone svsim ran
    }
 
+   if (unlikely(m->svcore != NULL && rt_svcore_has_dirty(m->svcore))) {
+      if (!rt_svcore_eval(m, m->svcore, SVCORE_SLOT_PROCESS))
+         m->force_stop = true;
+      if (rt_svcore_has_dirty(m->svcore)
+          || (m->svsim != NULL && rt_svsim_has_dirty(m->svsim))
+          || heap_size(m->driving_heap) > 0
+          || heap_size(m->effective_heap) > 0 || m->procq.count > 0
+          || m->reschedq.count > 0
+          || (m->islands != NULL && rt_island_has_dirty(m->islands)))
+         m->quiet.next_is_delta = true;
+   }
+
    rorder_window_end();
 
    run_callbacks(m, END_OF_PROCESSES);
@@ -7108,7 +7165,8 @@ static void model_cycle_body(rt_model_t *m)
 
    if (unlikely(m->nonblockq.count > 0 || m->nb_packed_q.count > 0
                 || (m->islands != NULL && rt_island_has_ff_commits(m->islands))
-                || (m->svsim != NULL && rt_svsim_has_commits(m->svsim)))) {
+                || (m->svsim != NULL && rt_svsim_has_commits(m->svsim))
+                || (m->svcore != NULL && rt_svcore_has_commits(m->svcore)))) {
       TRACE("begin non-blocking assignment region");
       (void)mtp_enter(MTP_NBA);
       if (m->nb_packed_q.count > 0) {
@@ -7138,7 +7196,21 @@ static void model_cycle_body(rt_model_t *m)
             deferq_swap(&m->reschedq, &m->nonblockq);
             deferq_run(m, &m->nonblockq);
          }
-         if (rt_svsim_has_dirty(m->svsim) || rt_svsim_has_commits(m->svsim))
+         if (rt_svsim_has_dirty(m->svsim) || rt_svsim_has_commits(m->svsim)
+             || (m->svcore != NULL && rt_svcore_has_dirty(m->svcore)))
+            m->quiet.next_is_delta = true;
+      }
+      if (m->svcore != NULL && rt_svcore_has_commits(m->svcore)) {
+         if (!rt_svcore_commit(m, m->svcore))
+            m->force_stop = true;
+         if (m->reschedq.count > 0) {
+            deferq_swap(&m->reschedq, &m->nonblockq);
+            deferq_run(m, &m->nonblockq);
+         }
+         if (rt_svcore_has_dirty(m->svcore)
+             || rt_svcore_has_commits(m->svcore)
+             || (m->svsim != NULL && rt_svsim_has_dirty(m->svsim))
+             || (m->islands != NULL && rt_island_has_dirty(m->islands)))
             m->quiet.next_is_delta = true;
       }
       (void)mtp_enter(MTP_OTHER);
@@ -7227,7 +7299,10 @@ static void model_cycle_body(rt_model_t *m)
       if (unlikely(m->has_verilog) && !m->force_stop
           && (m->postponed_delta
               || (m->islands != NULL && rt_island_has_dirty(m->islands))
-              || (m->svsim != NULL && rt_svsim_has_dirty(m->svsim)))) {
+              || (m->svsim != NULL && rt_svsim_has_dirty(m->svsim))
+              || (m->svcore != NULL
+                  && (rt_svcore_has_dirty(m->svcore)
+                      || rt_svcore_has_commits(m->svcore))))) {
          m->postponed_delta = false;
          m->quiet.next_is_delta = true;
       }
@@ -7346,6 +7421,9 @@ void model_run(rt_model_t *m, uint64_t stop_time)
       check_liveness_properties(m, m->root);
    if (rt_island_has_psl_strong(m->islands))
       rt_island_check_psl_liveness(m, m->islands);
+
+   if (m->svcore != NULL)
+      rt_svcore_print_stats(m->svcore);
 
    mtp_stop();
 }
@@ -14401,6 +14479,11 @@ rt_svsim_mgr_t **rt_svsim_model_ref(rt_model_t *m)
    return &(m->svsim);
 }
 
+rt_svcore_mgr_t **rt_svcore_model_ref(rt_model_t *m)
+{
+   return &(m->svcore);
+}
+
 rt_island_mgr_t *rt_island_model_mgr(rt_model_t *m)
 {
    return m != NULL ? m->islands : NULL;
@@ -14421,6 +14504,12 @@ void watch_set_inline_svsim(rt_watch_t *w, bool enable)
 {
    if (w != NULL)
       w->inline_svsim_input = enable;
+}
+
+void watch_set_inline_svcore(rt_watch_t *w, bool enable)
+{
+   if (w != NULL)
+      w->inline_svcore_input = enable;
 }
 
 void model_svsim_init_event(rt_model_t *m, rt_signal_t *s, uint32_t offset,

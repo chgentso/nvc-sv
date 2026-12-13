@@ -1,0 +1,2463 @@
+//
+//  Copyright (C) 2026  Nick Gasson
+//
+//  This program is free software: you can redistribute it and/or modify
+//  it under the terms of the GNU General Public License as published by
+//  the Free Software Foundation, either version 3 of the License, or
+//  (at your option) any later version.
+//
+//  This program is distributed in the hope that it will be useful,
+//  but WITHOUT ANY WARRANTY; without even the implied warranty of
+//  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+//  GNU General Public License for more details.
+//
+//  You should have received a copy of the GNU General Public License
+//  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+//
+
+#include "util.h"
+#include "array.h"
+#include "hash.h"
+#include "ident.h"
+#include "jit/jit.h"
+#include "jit/jit-priv.h"
+#include "option.h"
+#include "rt/island.h"
+#include "rt/model.h"
+#include "rt/structs.h"
+#include "svcore/core-ir.h"
+#include "svcore/core-rt.h"
+#include "svsim/svsim-rt.h"
+#include "tree.h"
+#include "vlog/vlog-node.h"
+
+#include <assert.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+////////////////////////////////////////////////////////////////////////////////
+// Serialized Binary Descriptor Format (persisted in .elab.mir const data)
+
+#define CORE_DESC_MAGIC    0x45524F43u   // "CORE"
+#define CORE_DESC_VERSION  1u
+
+typedef enum {
+   CORE_IO_TWO_STATE = (1u << 0),
+   CORE_IO_CLOCK     = (1u << 1),
+   CORE_IO_ASYNC_RST = (1u << 2),
+} core_desc_io_flags_t;
+
+typedef enum {
+   CORE_MAT_TWO_STATE  = (1u << 0),
+   CORE_MAT_IS_MEM     = (1u << 1),
+   CORE_MAT_SCALARISED = (1u << 2),
+} core_desc_mat_flags_t;
+
+typedef enum {
+   CORE_INIT_X     = 0,
+   CORE_INIT_Z     = 1,
+   CORE_INIT_ZERO  = 2,
+   CORE_INIT_CONST = 3,
+} core_desc_init_kind_t;
+
+typedef struct {
+   uint32_t magic;
+   uint32_t version;
+   uint32_t total_bytes;
+   uint32_t root_name_str;
+
+   uint32_t n_state_words;
+   uint32_t n_next_words;
+   uint32_t n_x_bits;
+   uint32_t undriven_x_bit;
+
+   uint32_t n_inputs;
+   uint32_t n_outputs;
+   uint32_t n_mats;
+   uint32_t n_mems;
+   uint32_t n_inits;
+
+   uint32_t n_steps;
+   uint32_t n_comb_parts;
+   uint32_t n_latch_steps;
+   uint32_t n_clk_domains;
+   uint32_t n_ff_banks;
+   uint32_t n_mw_banks;
+   uint32_t n_memwrs;
+   uint32_t n_arst_domains;
+   uint32_t n_arst_banks;
+
+   uint32_t n_slot_ranges;
+   uint32_t n_u32_pool;
+   uint32_t n_u64_pool;
+   uint32_t strtab_bytes;
+} core_desc_hdr_t;
+
+typedef struct {
+   uint32_t slot;
+   uint32_t width;
+   uint32_t nwords;
+   uint32_t x_bit;
+   uint32_t flags;
+   uint32_t name_str;
+} core_desc_io_t;
+
+typedef struct {
+   uint32_t slot;
+   uint32_t width;
+   uint32_t nwords;
+   uint32_t nelems;
+   uint32_t flags;
+   uint32_t block_str;
+   uint32_t decl_str;
+   uint32_t slot_pool_off;
+} core_desc_mat_t;
+
+typedef struct {
+   uint32_t width;
+   uint32_t nwords;
+   uint32_t depth;
+   uint32_t x_bit;
+   uint32_t flags;
+   uint32_t pad;
+} core_desc_mem_t;
+
+typedef struct {
+   uint32_t slot;
+   uint32_t width;
+   uint32_t nwords;
+   uint32_t kind;
+   uint32_t u64_off;
+   uint32_t x_bit;
+} core_desc_init_t;
+
+typedef struct {
+   uint32_t kind;
+   uint32_t idx;
+} core_desc_step_t;
+
+typedef struct {
+   uint32_t sym_2s_str;
+   uint32_t sym_4s_str;
+   uint32_t x_bit;
+   uint32_t is_scc;
+   uint32_t wr_off;
+   uint32_t wr_count;
+   uint64_t dep_mask[CORE_XMASK_WORDS];
+} core_desc_comb_t;
+
+typedef struct {
+   uint32_t sym_2s_str;
+   uint32_t sym_4s_str;
+   uint32_t x_bit;
+   uint32_t wr_off;
+   uint32_t wr_count;
+   uint32_t pad;
+   uint64_t dep_mask[CORE_XMASK_WORDS];
+} core_desc_latch_t;
+
+typedef struct {
+   uint32_t clk_slot;
+   uint32_t clk_bit;
+   uint32_t clk_edge;
+   uint32_t is_derived;
+   uint32_t ff_bank_off;
+   uint32_t ff_bank_count;
+   uint32_t mw_bank_off;
+   uint32_t mw_bank_count;
+} core_desc_clk_dom_t;
+
+typedef struct {
+   uint32_t sym_2s_str;
+   uint32_t sym_4s_str;
+   uint32_t state_off;
+   uint32_t next_off;
+   uint32_t nwords;
+   uint32_t x_bit;
+   uint64_t dep_mask[CORE_XMASK_WORDS];
+} core_desc_ff_bank_t;
+
+typedef struct {
+   uint32_t sym_2s_str;
+   uint32_t sym_4s_str;
+   uint32_t mw_off;
+   uint32_t mw_count;
+   uint64_t dep_mask[CORE_XMASK_WORDS];
+} core_desc_mw_bank_t;
+
+typedef struct {
+   uint32_t mem_idx;
+   uint32_t next_off;
+   uint32_t bit_lo;
+   uint32_t bit_width;
+} core_desc_memwr_t;
+
+typedef struct {
+   uint32_t rst_slot;
+   uint32_t rst_bit;
+   uint32_t rst_edge;
+   uint32_t is_derived;
+   uint32_t bank_off;
+   uint32_t bank_count;
+} core_desc_arst_dom_t;
+
+typedef struct {
+   uint32_t sym_4s_str;
+   uint32_t aff_ff_off;
+   uint32_t aff_ff_count;
+   uint32_t pad;
+   uint64_t dep_mask[CORE_XMASK_WORDS];
+} core_desc_arst_bank_t;
+
+typedef struct {
+   uint32_t slot;
+   uint32_t nwords;
+} core_slot_range_t;
+
+typedef struct {
+   const core_desc_hdr_t       *hdr;
+   const core_desc_io_t        *inputs;
+   const core_desc_io_t        *outputs;
+   const core_desc_mat_t       *mats;
+   const core_desc_mem_t       *mems;
+   const core_desc_init_t      *inits;
+   const core_desc_step_t      *steps;
+   const core_desc_comb_t      *comb_parts;
+   const core_desc_latch_t     *latch_steps;
+   const core_desc_clk_dom_t   *clk_domains;
+   const core_desc_ff_bank_t   *ff_banks;
+   const core_desc_mw_bank_t   *mw_banks;
+   const core_desc_memwr_t     *memwrs;
+   const core_desc_arst_dom_t  *arst_domains;
+   const core_desc_arst_bank_t *arst_banks;
+   const core_slot_range_t     *slot_ranges;
+   const uint32_t              *u32_pool;
+   const uint64_t              *u64_pool;
+   const char                  *strtab;
+} core_desc_view_t;
+
+////////////////////////////////////////////////////////////////////////////////
+// Descriptor Builder
+
+typedef struct {
+   A(char)  strtab;
+   shash_t *str_dedup;
+} strtab_builder_t;
+
+static uint32_t strtab_add(strtab_builder_t *sb, const char *s)
+{
+   if (s == NULL)
+      s = "";
+   void *ex = shash_get(sb->str_dedup, s);
+   if (ex != NULL)
+      return (uint32_t)((uintptr_t)ex - 1u);
+
+   const uint32_t off = sb->strtab.count;
+   const size_t len = strlen(s) + 1;
+   ARESERVE(sb->strtab, off + len);
+   memcpy(sb->strtab.items + off, s, len);
+   sb->strtab.count = off + (uint32_t)len;
+   shash_put(sb->str_dedup, s, (void *)(uintptr_t)(off + 1u));
+   return off;
+}
+
+static int cmp_slot_range(const void *a, const void *b)
+{
+   const core_slot_range_t *ra = a, *rb = b;
+   if (ra->slot != rb->slot)
+      return ra->slot < rb->slot ? -1 : 1;
+   if (ra->nwords != rb->nwords)
+      return ra->nwords < rb->nwords ? -1 : 1;
+   return 0;
+}
+
+typedef A(core_slot_range_t) slot_range_list_t;
+
+static void coalesce_ranges(core_slot_range_t *tmp, uint32_t n,
+                            slot_range_list_t *out,
+                            uint32_t *wr_off, uint32_t *wr_count)
+{
+   *wr_off = out->count;
+   if (n == 0) {
+      *wr_count = 0;
+      return;
+   }
+   qsort(tmp, n, sizeof(core_slot_range_t), cmp_slot_range);
+   core_slot_range_t cur = tmp[0];
+   for (uint32_t i = 1; i < n; i++) {
+      const uint32_t cur_end = cur.slot + cur.nwords;
+      const uint32_t nxt_end = tmp[i].slot + tmp[i].nwords;
+      if (tmp[i].slot <= cur_end) {
+         if (nxt_end > cur_end)
+            cur.nwords = nxt_end - cur.slot;
+      }
+      else {
+         APUSH(*out, cur);
+         cur = tmp[i];
+      }
+   }
+   APUSH(*out, cur);
+   *wr_count = out->count - *wr_off;
+}
+
+static inline size_t align8(size_t n)
+{
+   return (n + 7u) & ~(size_t)7u;
+}
+
+void *svcore_build_desc(const core_region_t *r, size_t *out_size)
+{
+   assert(r != NULL && r->sched != NULL && !r->sched->failed);
+   const core_sched_t *s = r->sched;
+
+   strtab_builder_t sb = {
+      .strtab    = AINIT,
+      .str_dedup = shash_new(256),
+   };
+   (void)strtab_add(&sb, "");
+
+   A(core_desc_io_t) inputs = AINIT;
+   A(core_desc_io_t) outputs = AINIT;
+   A(core_desc_mat_t) mats = AINIT;
+   A(core_desc_mem_t) mems = AINIT;
+   A(core_desc_init_t) inits = AINIT;
+   A(core_desc_step_t) steps = AINIT;
+   A(core_desc_comb_t) comb_parts = AINIT;
+   A(core_desc_latch_t) latch_steps = AINIT;
+   A(core_desc_clk_dom_t) clk_domains = AINIT;
+   A(core_desc_ff_bank_t) ff_banks = AINIT;
+   A(core_desc_mw_bank_t) mw_banks = AINIT;
+   A(core_desc_memwr_t) memwrs = AINIT;
+   A(core_desc_arst_dom_t) arst_domains = AINIT;
+   A(core_desc_arst_bank_t) arst_banks = AINIT;
+   slot_range_list_t slot_ranges = AINIT;
+   A(uint32_t) u32_pool = AINIT;
+   A(uint64_t) u64_pool = AINIT;
+
+   const uint32_t root_name_str = strtab_add(&sb, istr(r->root_name));
+
+   // Inputs
+   for (unsigned i = 0; i < r->inputs.count; i++) {
+      const int32_t nid = r->inputs.items[i];
+      const core_net_t *net = &(r->nets.items[nid]);
+      uint32_t fl = 0;
+      if (net->is_two_state) fl |= CORE_IO_TWO_STATE;
+      if (net->flags & CORE_NET_CLOCK) fl |= CORE_IO_CLOCK;
+      if (net->flags & CORE_NET_ASYNC_RST) fl |= CORE_IO_ASYNC_RST;
+      core_desc_io_t io = {
+         .slot     = s->net_slot[nid],
+         .width    = net->width,
+         .nwords   = core_nwords(net->width),
+         .x_bit    = s->net_x_bit[nid],
+         .flags    = fl,
+         .name_str = strtab_add(&sb, istr(net->hier_name)),
+      };
+      APUSH(inputs, io);
+   }
+
+   // Outputs
+   for (unsigned i = 0; i < r->outputs.count; i++) {
+      const int32_t nid = r->outputs.items[i];
+      const core_net_t *net = &(r->nets.items[nid]);
+      uint32_t fl = 0;
+      if (net->is_two_state) fl |= CORE_IO_TWO_STATE;
+      core_desc_io_t io = {
+         .slot     = s->net_slot[nid],
+         .width    = net->width,
+         .nwords   = core_nwords(net->width),
+         .x_bit    = s->net_x_bit[nid],
+         .flags    = fl,
+         .name_str = strtab_add(&sb, istr(net->hier_name)),
+      };
+      APUSH(outputs, io);
+   }
+
+   // Materialised nets (targets of external V_HIER_REF reads)
+   for (unsigned i = 0; i < r->mat_nets.count; i++) {
+      const core_mat_t *m = &(r->mat_nets.items[i]);
+      tree_t hier = tree_decl(m->block, 0);
+      assert(tree_kind(hier) == T_HIER);
+      const uint32_t blk_s = strtab_add(&sb, istr(tree_ident(hier)));
+      const uint32_t dec_s = strtab_add(&sb, istr(vlog_ident(m->decl)));
+
+      int32_t cur_nid = m->raw_nid;
+      while (r->nets.items[cur_nid].alias_to >= 0)
+         cur_nid = r->nets.items[cur_nid].alias_to;
+      const core_net_t *net = &(r->nets.items[cur_nid]);
+
+      uint32_t fl = 0;
+      if (net->is_two_state) fl |= CORE_MAT_TWO_STATE;
+      uint32_t slot = CORE_NO_SLOT;
+      uint32_t pool_off = 0;
+
+      if (m->is_mem) {
+         fl |= CORE_MAT_IS_MEM;
+         slot = s->mem_idx_of_net[cur_nid];
+         assert(slot != CORE_NO_SLOT);
+      }
+      else if (m->is_scalarised) {
+         fl |= CORE_MAT_SCALARISED;
+         pool_off = u32_pool.count;
+         for (uint32_t k = 0; k < m->nelems; k++) {
+            int32_t enid = m->raw_nid + (int32_t)k;
+            while (r->nets.items[enid].alias_to >= 0)
+               enid = r->nets.items[enid].alias_to;
+            APUSH(u32_pool, s->net_slot[enid]);
+         }
+      }
+      else {
+         slot = s->net_slot[cur_nid];
+         assert(slot != CORE_NO_SLOT);
+      }
+
+      core_desc_mat_t dm = {
+         .slot          = slot,
+         .width         = net->width,
+         .nwords        = core_nwords(net->width),
+         .nelems        = m->nelems,
+         .flags         = fl,
+         .block_str     = blk_s,
+         .decl_str      = dec_s,
+         .slot_pool_off = pool_off,
+      };
+      APUSH(mats, dm);
+   }
+
+   // Memories
+   for (unsigned i = 0; i < r->memories.count; i++) {
+      const core_net_t *net = &(r->nets.items[r->memories.items[i]]);
+      core_desc_mem_t dm = {
+         .width  = net->width,
+         .nwords = core_nwords(net->width),
+         .depth  = net->mem_depth,
+         .x_bit  = s->mem_x_bit[i],
+         .flags  = net->is_two_state ? CORE_IO_TWO_STATE : 0,
+      };
+      APUSH(mems, dm);
+   }
+
+   // Initializers for all slotted non-input non-pure-comb nets (and SCC nets)
+   for (unsigned nid = 0; nid < r->nets.count; nid++) {
+      const core_net_t *net = &(r->nets.items[nid]);
+      if (net->alias_to >= 0 || net->is_mem)
+         continue;
+      const uint32_t slot = s->net_slot[nid];
+      if (slot == CORE_NO_SLOT)
+         continue;
+      if (net->flags & CORE_NET_INPUT)
+         continue;
+
+      const bool is_state = (net->flags & (CORE_NET_FF | CORE_NET_LATCH)) != 0;
+      const bool is_undriven = !is_state && net->driver_v < 0;
+      const bool is_scc = s->net_in_scc[nid] != 0;
+      if (!is_state && !is_undriven && !is_scc)
+         continue;
+
+      const uint32_t nw = core_nwords(net->width);
+      uint32_t kind = CORE_INIT_X;
+      uint32_t u64_off = 0;
+
+      if (net->init_v >= 0
+          && r->verts.items[net->init_v].op == CORE_OP_CONST) {
+         const core_vert_t *cv = &(r->verts.items[net->init_v]);
+         kind = CORE_INIT_CONST;
+         u64_off = u64_pool.count;
+         for (uint32_t w = 0; w < nw; w++) {
+            uint64_t ca = w < cv->const_nwords ? r->const_a.items[cv->const_off + w] : 0;
+            if (net->is_two_state) {
+               uint64_t cb = w < cv->const_nwords ? r->const_b.items[cv->const_off + w] : 0;
+               ca &= ~cb;
+            }
+            APUSH(u64_pool, ca);
+         }
+         for (uint32_t w = 0; w < nw; w++) {
+            uint64_t cb = (net->is_two_state || w >= cv->const_nwords)
+               ? 0 : r->const_b.items[cv->const_off + w];
+            APUSH(u64_pool, cb);
+         }
+      }
+      else if (net->is_two_state) {
+         kind = CORE_INIT_ZERO;
+      }
+      else if (is_undriven && net->decl != NULL
+               && vlog_kind(net->decl) == V_NET_DECL) {
+         kind = CORE_INIT_Z;
+      }
+      else {
+         kind = CORE_INIT_X;
+      }
+
+      core_desc_init_t di = {
+         .slot    = slot,
+         .width   = net->width,
+         .nwords  = nw,
+         .kind    = kind,
+         .u64_off = u64_off,
+         .x_bit   = s->net_x_bit[nid],
+      };
+      APUSH(inits, di);
+   }
+
+   // Steps
+   for (unsigned i = 0; i < s->steps.count; i++) {
+      core_desc_step_t st = {
+         .kind = (uint32_t)s->steps.items[i].kind,
+         .idx  = s->steps.items[i].idx,
+      };
+      APUSH(steps, st);
+   }
+
+   // Comb partitions + their written slot ranges
+   A(core_slot_range_t) tmp_ranges = AINIT;
+   for (unsigned p = 0; p < s->comb_parts.count; p++) {
+      const core_comb_part_t *cp = &(s->comb_parts.items[p]);
+      tmp_ranges.count = 0;
+      for (unsigned i = 0; i < cp->verts.count; i++) {
+         const int32_t vid = cp->verts.items[i];
+         const uint32_t vslot = s->vert_slot[vid];
+         if (vslot != CORE_NO_SLOT && r->verts.items[vid].op != CORE_OP_NET_RD) {
+            core_slot_range_t sr = {
+               .slot   = vslot,
+               .nwords = core_nwords(r->verts.items[vid].width),
+            };
+            APUSH(tmp_ranges, sr);
+         }
+      }
+      for (unsigned i = 0; i < cp->out_nets.count; i++) {
+         const int32_t nid = cp->out_nets.items[i];
+         const uint32_t nslot = s->net_slot[nid];
+         if (nslot != CORE_NO_SLOT) {
+            core_slot_range_t sr = {
+               .slot   = nslot,
+               .nwords = core_nwords(r->nets.items[nid].width),
+            };
+            APUSH(tmp_ranges, sr);
+         }
+      }
+
+      uint32_t wr_off = 0, wr_count = 0;
+      coalesce_ranges(tmp_ranges.items, tmp_ranges.count, &slot_ranges,
+                      &wr_off, &wr_count);
+
+      core_desc_comb_t dc = {
+         .sym_2s_str = strtab_add(&sb, istr(cp->sym_2s)),
+         .sym_4s_str = strtab_add(&sb, istr(cp->sym_4s)),
+         .x_bit      = cp->x_bit,
+         .is_scc     = cp->is_scc ? 1u : 0u,
+         .wr_off     = wr_off,
+         .wr_count   = wr_count,
+      };
+      memcpy(dc.dep_mask, cp->dep_mask, sizeof(dc.dep_mask));
+      APUSH(comb_parts, dc);
+   }
+
+   // Latch steps + their written slot ranges
+   for (unsigned l = 0; l < s->latch_steps.count; l++) {
+      const core_latch_step_t *ls = &(s->latch_steps.items[l]);
+      tmp_ranges.count = 0;
+      for (unsigned i = 0; i < ls->latch_ids.count; i++) {
+         const int32_t nid = r->latches.items[ls->latch_ids.items[i]].net_id;
+         core_slot_range_t sr = {
+            .slot   = s->net_slot[nid],
+            .nwords = core_nwords(r->nets.items[nid].width),
+         };
+         APUSH(tmp_ranges, sr);
+      }
+
+      uint32_t wr_off = 0, wr_count = 0;
+      coalesce_ranges(tmp_ranges.items, tmp_ranges.count, &slot_ranges,
+                      &wr_off, &wr_count);
+
+      core_desc_latch_t dl = {
+         .sym_2s_str = strtab_add(&sb, istr(ls->sym_2s)),
+         .sym_4s_str = strtab_add(&sb, istr(ls->sym_4s)),
+         .x_bit      = ls->x_bit,
+         .wr_off     = wr_off,
+         .wr_count   = wr_count,
+      };
+      memcpy(dl.dep_mask, ls->dep_mask, sizeof(dl.dep_mask));
+      APUSH(latch_steps, dl);
+   }
+   ACLEAR(tmp_ranges);
+
+   // Map ff_id -> ff_bank_id for async reset x_bit rescan
+   uint32_t *ff_to_bank LOCAL = xmalloc_array(MAX(1u, r->ffs.count), sizeof(uint32_t));
+   for (unsigned i = 0; i < r->ffs.count; i++)
+      ff_to_bank[i] = UINT32_MAX;
+
+   // FF banks
+   for (unsigned b = 0; b < s->ff_banks.count; b++) {
+      const core_ff_bank_t *bk = &(s->ff_banks.items[b]);
+      for (unsigned i = 0; i < bk->ff_ids.count; i++)
+         ff_to_bank[bk->ff_ids.items[i]] = b;
+      core_desc_ff_bank_t db = {
+         .sym_2s_str = strtab_add(&sb, istr(bk->sym_2s)),
+         .sym_4s_str = strtab_add(&sb, istr(bk->sym_4s)),
+         .state_off  = bk->state_off,
+         .next_off   = bk->next_off,
+         .nwords     = bk->nwords,
+         .x_bit      = bk->x_bit,
+      };
+      memcpy(db.dep_mask, bk->dep_mask, sizeof(db.dep_mask));
+      APUSH(ff_banks, db);
+   }
+
+   // Memwr entries
+   for (unsigned i = 0; i < r->memwrs.count; i++) {
+      const core_memwr_t *mw = &(r->memwrs.items[i]);
+      core_desc_memwr_t dm = {
+         .mem_idx   = s->mem_idx_of_net[mw->mem_id],
+         .next_off  = s->memwr_next_off[i],
+         .bit_lo    = mw->bit_lo,
+         .bit_width = mw->bit_width,
+      };
+      APUSH(memwrs, dm);
+   }
+
+   // Memwr banks
+   for (unsigned m = 0; m < s->mw_banks.count; m++) {
+      const core_memwr_bank_t *mb = &(s->mw_banks.items[m]);
+      const uint32_t mw_off = u32_pool.count;
+      for (unsigned i = 0; i < mb->memwr_ids.count; i++)
+         APUSH(u32_pool, (uint32_t)mb->memwr_ids.items[i]);
+      core_desc_mw_bank_t dm = {
+         .sym_2s_str = strtab_add(&sb, istr(mb->sym_2s)),
+         .sym_4s_str = strtab_add(&sb, istr(mb->sym_4s)),
+         .mw_off     = mw_off,
+         .mw_count   = mb->memwr_ids.count,
+      };
+      memcpy(dm.dep_mask, mb->dep_mask, sizeof(dm.dep_mask));
+      APUSH(mw_banks, dm);
+   }
+
+   // Clock domains
+   for (unsigned d = 0; d < s->clk_domains.count; d++) {
+      const core_clk_domain_t *cd = &(s->clk_domains.items[d]);
+      const uint32_t fb_off = u32_pool.count;
+      for (unsigned i = 0; i < cd->ff_bank_ids.count; i++)
+         APUSH(u32_pool, cd->ff_bank_ids.items[i]);
+      const uint32_t mb_off = u32_pool.count;
+      for (unsigned i = 0; i < cd->mw_bank_ids.count; i++)
+         APUSH(u32_pool, cd->mw_bank_ids.items[i]);
+      core_desc_clk_dom_t dc = {
+         .clk_slot      = s->net_slot[cd->clk_net],
+         .clk_bit       = cd->clk_bit,
+         .clk_edge      = (uint32_t)cd->clk_edge,
+         .is_derived    = cd->is_derived ? 1u : 0u,
+         .ff_bank_off   = fb_off,
+         .ff_bank_count = cd->ff_bank_ids.count,
+         .mw_bank_off   = mb_off,
+         .mw_bank_count = cd->mw_bank_ids.count,
+      };
+      APUSH(clk_domains, dc);
+   }
+
+   // Async-reset banks
+   uint8_t *bk_seen LOCAL = xcalloc_array(MAX(1u, s->ff_banks.count), 1);
+   for (unsigned a = 0; a < s->arst_banks.count; a++) {
+      const core_arst_bank_t *ab = &(s->arst_banks.items[a]);
+      const uint32_t aff_off = u32_pool.count;
+      for (unsigned i = 0; i < ab->ff_ids.count; i++) {
+         const uint32_t bkid = ff_to_bank[ab->ff_ids.items[i]];
+         if (bkid != UINT32_MAX && !bk_seen[bkid]) {
+            bk_seen[bkid] = 1;
+            APUSH(u32_pool, bkid);
+         }
+      }
+      const uint32_t aff_cnt = u32_pool.count - aff_off;
+      for (uint32_t k = 0; k < aff_cnt; k++)
+         bk_seen[u32_pool.items[aff_off + k]] = 0;
+
+      core_desc_arst_bank_t da = {
+         .sym_4s_str   = strtab_add(&sb, istr(ab->sym_4s)),
+         .aff_ff_off   = aff_off,
+         .aff_ff_count = aff_cnt,
+      };
+      memcpy(da.dep_mask, ab->dep_mask, sizeof(da.dep_mask));
+      APUSH(arst_banks, da);
+   }
+
+   // Async-reset domains
+   for (unsigned d = 0; d < s->arst_domains.count; d++) {
+      const core_arst_domain_t *ad = &(s->arst_domains.items[d]);
+      const uint32_t bk_off = u32_pool.count;
+      for (unsigned i = 0; i < ad->bank_ids.count; i++)
+         APUSH(u32_pool, ad->bank_ids.items[i]);
+      core_desc_arst_dom_t da = {
+         .rst_slot   = s->net_slot[ad->rst_net],
+         .rst_bit    = ad->rst_bit,
+         .rst_edge   = (uint32_t)ad->rst_edge,
+         .is_derived = ad->is_derived ? 1u : 0u,
+         .bank_off   = bk_off,
+         .bank_count = ad->bank_ids.count,
+      };
+      APUSH(arst_domains, da);
+   }
+
+   // Compute total aligned size
+   size_t total = align8(sizeof(core_desc_hdr_t));
+   total += align8(inputs.count       * sizeof(core_desc_io_t));
+   total += align8(outputs.count      * sizeof(core_desc_io_t));
+   total += align8(mats.count         * sizeof(core_desc_mat_t));
+   total += align8(mems.count         * sizeof(core_desc_mem_t));
+   total += align8(inits.count        * sizeof(core_desc_init_t));
+   total += align8(steps.count        * sizeof(core_desc_step_t));
+   total += align8(comb_parts.count   * sizeof(core_desc_comb_t));
+   total += align8(latch_steps.count  * sizeof(core_desc_latch_t));
+   total += align8(clk_domains.count  * sizeof(core_desc_clk_dom_t));
+   total += align8(ff_banks.count     * sizeof(core_desc_ff_bank_t));
+   total += align8(mw_banks.count     * sizeof(core_desc_mw_bank_t));
+   total += align8(memwrs.count       * sizeof(core_desc_memwr_t));
+   total += align8(arst_domains.count * sizeof(core_desc_arst_dom_t));
+   total += align8(arst_banks.count   * sizeof(core_desc_arst_bank_t));
+   total += align8(slot_ranges.count  * sizeof(core_slot_range_t));
+   total += align8(u32_pool.count     * sizeof(uint32_t));
+   total += align8(u64_pool.count     * sizeof(uint64_t));
+   total += align8(sb.strtab.count);
+
+   uint8_t *blob = xcalloc(total);
+   core_desc_hdr_t hdr = {
+      .magic          = CORE_DESC_MAGIC,
+      .version        = CORE_DESC_VERSION,
+      .total_bytes    = (uint32_t)total,
+      .root_name_str  = root_name_str,
+      .n_state_words  = s->n_state_words,
+      .n_next_words   = s->n_next_words,
+      .n_x_bits       = s->n_x_bits,
+      .undriven_x_bit = s->undriven_x_bit,
+      .n_inputs       = inputs.count,
+      .n_outputs      = outputs.count,
+      .n_mats         = mats.count,
+      .n_mems         = mems.count,
+      .n_inits        = inits.count,
+      .n_steps        = steps.count,
+      .n_comb_parts   = comb_parts.count,
+      .n_latch_steps  = latch_steps.count,
+      .n_clk_domains  = clk_domains.count,
+      .n_ff_banks     = ff_banks.count,
+      .n_mw_banks     = mw_banks.count,
+      .n_memwrs       = memwrs.count,
+      .n_arst_domains = arst_domains.count,
+      .n_arst_banks   = arst_banks.count,
+      .n_slot_ranges  = slot_ranges.count,
+      .n_u32_pool     = u32_pool.count,
+      .n_u64_pool     = u64_pool.count,
+      .strtab_bytes   = sb.strtab.count,
+   };
+
+   size_t off = 0;
+#define APPEND_SEC(ptr, sz) do { \
+   if ((sz) > 0) memcpy(blob + off, (ptr), (sz)); \
+   off += align8((sz)); \
+} while (0)
+
+   APPEND_SEC(&hdr, sizeof(hdr));
+   APPEND_SEC(inputs.items,       inputs.count       * sizeof(core_desc_io_t));
+   APPEND_SEC(outputs.items,      outputs.count      * sizeof(core_desc_io_t));
+   APPEND_SEC(mats.items,         mats.count         * sizeof(core_desc_mat_t));
+   APPEND_SEC(mems.items,         mems.count         * sizeof(core_desc_mem_t));
+   APPEND_SEC(inits.items,        inits.count        * sizeof(core_desc_init_t));
+   APPEND_SEC(steps.items,        steps.count        * sizeof(core_desc_step_t));
+   APPEND_SEC(comb_parts.items,   comb_parts.count   * sizeof(core_desc_comb_t));
+   APPEND_SEC(latch_steps.items,  latch_steps.count  * sizeof(core_desc_latch_t));
+   APPEND_SEC(clk_domains.items,  clk_domains.count  * sizeof(core_desc_clk_dom_t));
+   APPEND_SEC(ff_banks.items,     ff_banks.count     * sizeof(core_desc_ff_bank_t));
+   APPEND_SEC(mw_banks.items,     mw_banks.count     * sizeof(core_desc_mw_bank_t));
+   APPEND_SEC(memwrs.items,       memwrs.count       * sizeof(core_desc_memwr_t));
+   APPEND_SEC(arst_domains.items, arst_domains.count * sizeof(core_desc_arst_dom_t));
+   APPEND_SEC(arst_banks.items,   arst_banks.count   * sizeof(core_desc_arst_bank_t));
+   APPEND_SEC(slot_ranges.items,  slot_ranges.count  * sizeof(core_slot_range_t));
+   APPEND_SEC(u32_pool.items,     u32_pool.count     * sizeof(uint32_t));
+   APPEND_SEC(u64_pool.items,     u64_pool.count     * sizeof(uint64_t));
+   APPEND_SEC(sb.strtab.items,    sb.strtab.count);
+#undef APPEND_SEC
+   assert(off == total);
+
+   ACLEAR(inputs);
+   ACLEAR(outputs);
+   ACLEAR(mats);
+   ACLEAR(mems);
+   ACLEAR(inits);
+   ACLEAR(steps);
+   ACLEAR(comb_parts);
+   ACLEAR(latch_steps);
+   ACLEAR(clk_domains);
+   ACLEAR(ff_banks);
+   ACLEAR(mw_banks);
+   ACLEAR(memwrs);
+   ACLEAR(arst_domains);
+   ACLEAR(arst_banks);
+   ACLEAR(slot_ranges);
+   ACLEAR(u32_pool);
+   ACLEAR(u64_pool);
+   ACLEAR(sb.strtab);
+   shash_free(sb.str_dedup);
+
+   *out_size = total;
+   return blob;
+}
+
+static bool core_desc_parse(const void *blob, size_t size, core_desc_view_t *v)
+{
+   if (blob == NULL || size < sizeof(core_desc_hdr_t))
+      return false;
+
+   const uint8_t *p = blob;
+   const core_desc_hdr_t *h = (const core_desc_hdr_t *)p;
+   if (h->magic != CORE_DESC_MAGIC || h->version != CORE_DESC_VERSION
+       || h->total_bytes > size)
+      return false;
+
+   size_t off = align8(sizeof(core_desc_hdr_t));
+#define TAKE_SEC(field, cnt, type) do { \
+   const size_t sz = (size_t)(cnt) * sizeof(type); \
+   if (off + align8(sz) > size) return false; \
+   v->field = (cnt) > 0 ? (const type *)(p + off) : NULL; \
+   off += align8(sz); \
+} while (0)
+
+   v->hdr = h;
+   TAKE_SEC(inputs,       h->n_inputs,       core_desc_io_t);
+   TAKE_SEC(outputs,      h->n_outputs,      core_desc_io_t);
+   TAKE_SEC(mats,         h->n_mats,         core_desc_mat_t);
+   TAKE_SEC(mems,         h->n_mems,         core_desc_mem_t);
+   TAKE_SEC(inits,        h->n_inits,        core_desc_init_t);
+   TAKE_SEC(steps,        h->n_steps,        core_desc_step_t);
+   TAKE_SEC(comb_parts,   h->n_comb_parts,   core_desc_comb_t);
+   TAKE_SEC(latch_steps,  h->n_latch_steps,  core_desc_latch_t);
+   TAKE_SEC(clk_domains,  h->n_clk_domains,  core_desc_clk_dom_t);
+   TAKE_SEC(ff_banks,     h->n_ff_banks,     core_desc_ff_bank_t);
+   TAKE_SEC(mw_banks,     h->n_mw_banks,     core_desc_mw_bank_t);
+   TAKE_SEC(memwrs,       h->n_memwrs,       core_desc_memwr_t);
+   TAKE_SEC(arst_domains, h->n_arst_domains, core_desc_arst_dom_t);
+   TAKE_SEC(arst_banks,   h->n_arst_banks,   core_desc_arst_bank_t);
+   TAKE_SEC(slot_ranges,  h->n_slot_ranges,  core_slot_range_t);
+   TAKE_SEC(u32_pool,     h->n_u32_pool,     uint32_t);
+   TAKE_SEC(u64_pool,     h->n_u64_pool,     uint64_t);
+   TAKE_SEC(strtab,       h->strtab_bytes,   char);
+#undef TAKE_SEC
+   return true;
+}
+
+static inline const char *desc_str(const core_desc_view_t *v, uint32_t off)
+{
+   assert(off < v->hdr->strtab_bytes);
+   return v->strtab + off;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Runtime Structures
+
+typedef struct {
+   jit_handle_t        handle;
+   jit_fast_entry_fn_t native_fn;
+   void               *native_func;
+} core_jit_fn_t;
+
+typedef struct {
+   rt_signal_t *sig;
+   int32_t      offset;
+} core_sig_bind_t;
+
+// Matches MIR_TYPE_SIGNAL frame variable layout (jit-irgen.c:1897)
+typedef struct {
+   sig_shared_t *shared;
+   int32_t       offset;
+} core_sig_ref_t;
+
+typedef struct _core_rt_region core_rt_region_t;
+
+typedef struct {
+   core_rt_region_t *reg;
+   uint32_t          in_idx;
+} core_watch_ctx_t;
+
+struct _core_rt_region {
+   rt_svcore_mgr_t  *mgr;
+   rt_scope_t       *root_scope;
+   void             *desc_buf;
+   core_desc_view_t  d;
+
+   uint64_t         *state_a;
+   uint64_t         *state_b;
+   uint64_t         *next_a;
+   uint64_t         *next_b;
+   uint64_t        **mem_a;
+   uint64_t        **mem_b;
+   uint64_t          has_x[CORE_XMASK_WORDS];
+
+   uint8_t          *in_has_x;
+   uint32_t          in_x_bucket_cnt[CORE_XMASK_BITS];
+
+   core_jit_fn_t    *comb_2s;
+   core_jit_fn_t    *comb_4s;
+   core_jit_fn_t    *latch_2s;
+   core_jit_fn_t    *latch_4s;
+   core_jit_fn_t    *ff_2s;
+   core_jit_fn_t    *ff_4s;
+   core_jit_fn_t    *mw_2s;
+   core_jit_fn_t    *mw_4s;
+   core_jit_fn_t    *arst_4s;
+
+   core_sig_bind_t  *in_sigs;
+   core_sig_bind_t  *out_sigs;
+   core_sig_bind_t  *mat_sigs;
+   core_sig_ref_t   *mat_refs;
+   rt_watch_t      **in_watches;
+   core_watch_ctx_t *watch_ctxs;
+
+   uint8_t          *in_dirty;
+   A(uint32_t)       dirty_ins;
+
+   uint8_t          *prev_clk;
+   uint8_t          *prev_rst;
+   uint8_t          *clk_triggered;
+   uint8_t          *arst_pending;
+   uint8_t          *ff_bank_pending;
+   uint8_t          *ff_bank_4s;
+   uint8_t          *ff_bank_has_x;
+   uint8_t          *mw_bank_pending;
+   uint8_t          *mw_bank_4s;
+
+   uint32_t          n_triggered_clks;
+   uint32_t          n_pending_commits;
+   bool              dirty;
+   bool              force_4s;
+
+   // Stats
+   uint64_t          st_comb_2s;
+   uint64_t          st_comb_4s;
+   uint64_t          st_comb_bails;
+   uint64_t          st_latch_2s;
+   uint64_t          st_latch_4s;
+   uint64_t          st_latch_bails;
+   uint64_t          st_ff_2s;
+   uint64_t          st_ff_4s;
+   uint64_t          st_ff_bails;
+   uint64_t          st_mw_2s;
+   uint64_t          st_mw_4s;
+   uint64_t          st_mw_bails;
+   uint64_t          st_arst_calls;
+   uint64_t          st_memwr_commits;
+   uint64_t          st_active_steps;
+   uint64_t          st_nba_steps;
+   uint64_t          st_out_publishes;
+};
+
+struct _rt_svcore_mgr {
+   rt_model_t           *model;
+   A(core_rt_region_t *) regions;
+   hset_t               *root_scopes;
+   shash_t              *mat_map;      // "<block_hier>.<decl>" -> core_sig_ref_t *
+   bool                  any_dirty;
+   bool                  any_commits;
+   bool                  in_reset;
+   bool                  stats_printed;
+   bool                  force_4s;
+   bool                  trace;
+};
+
+////////////////////////////////////////////////////////////////////////////////
+// Bit Helpers & x_bit Tracking
+
+static inline uint64_t width_mask64(uint32_t w)
+{
+   return w >= 64 ? UINT64_MAX : (w == 0 ? 0 : ((UINT64_C(1) << w) - 1));
+}
+
+static inline uint64_t word_mask(uint32_t width, uint32_t widx)
+{
+   const uint32_t nw = core_nwords(width);
+   if (widx + 1u < nw)
+      return UINT64_MAX;
+   const uint32_t rem = width & 63u;
+   return rem == 0 ? UINT64_MAX : width_mask64(rem);
+}
+
+static inline bool xbit_test(const uint64_t m[CORE_XMASK_WORDS], uint32_t bit)
+{
+   if (bit >= CORE_XMASK_BITS)
+      bit = CORE_XMASK_BITS - 1;
+   return (m[bit / 64u] & (UINT64_C(1) << (bit & 63u))) != 0;
+}
+
+static inline void xbit_set(uint64_t m[CORE_XMASK_WORDS], uint32_t bit)
+{
+   if (bit >= CORE_XMASK_BITS)
+      bit = CORE_XMASK_BITS - 1;
+   m[bit / 64u] |= UINT64_C(1) << (bit & 63u);
+}
+
+static inline void xbit_clear(uint64_t m[CORE_XMASK_WORDS], uint32_t bit)
+{
+   if (bit >= CORE_XMASK_BITS)
+      bit = CORE_XMASK_BITS - 1;
+   m[bit / 64u] &= ~(UINT64_C(1) << (bit & 63u));
+}
+
+static inline void xbit_put(uint64_t m[CORE_XMASK_WORDS], uint32_t bit, bool v)
+{
+   if (v) xbit_set(m, bit);
+   else   xbit_clear(m, bit);
+}
+
+static inline uint8_t read_state_bit4(const core_rt_region_t *reg,
+                                      uint32_t slot, uint32_t bit)
+{
+   const uint32_t w = slot + (bit >> 6);
+   const uint32_t b = bit & 63u;
+   const uint8_t a = (uint8_t)((reg->state_a[w] >> b) & 1u);
+   const uint8_t bv = (uint8_t)((reg->state_b[w] >> b) & 1u);
+   return (uint8_t)((bv << 1) | a);
+}
+
+// IEEE 1800 Table 9-2 edge detection:
+// 0 = '0', 1 = '1', 2 = 'Z', 3 = 'X'
+static inline bool is_clk_edge(uint8_t old_v, uint8_t cur_v, core_edge_t edge)
+{
+   if (old_v == cur_v)
+      return false;
+   if (edge == CORE_EDGE_POS)
+      return (old_v == 0 && cur_v != 0) || (cur_v == 1 && old_v != 1);
+   if (edge == CORE_EDGE_NEG)
+      return (old_v == 1 && cur_v != 1) || (cur_v == 0 && old_v != 0);
+   return false;
+}
+
+// Async reset enters its active level (0 for negedge, 1 for posedge)
+static inline bool is_arst_active_edge(uint8_t old_v, uint8_t cur_v,
+                                       core_edge_t edge)
+{
+   if (old_v == cur_v)
+      return false;
+   if (edge == CORE_EDGE_NEG)
+      return cur_v == 0;
+   if (edge == CORE_EDGE_POS)
+      return cur_v == 1;
+   return false;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Direct Native JIT Dispatch (guarded batch)
+
+static __thread jit_scalar_t *core_batch_args = NULL;
+static __thread tlab_t       *core_tlab = NULL;
+static __thread jit_t        *core_jit = NULL;
+
+static inline int64_t core_call_jit(core_jit_fn_t *jf, jit_scalar_t *args)
+{
+   if (likely(jf->native_fn != NULL)) {
+      (*jf->native_fn)(jf->native_func, NULL, args, core_tlab);
+      return args[0].integer;
+   }
+   jit_call_args_guarded(core_jit, jf->handle, args, core_tlab);
+   const int64_t ret = args[0].integer;
+   jit_fast_entry_fn_t jfn = NULL;
+   void *func = jit_try_resolve_native(core_jit, jf->handle, &jfn);
+   if (func != NULL) {
+      jf->native_func = func;
+      jf->native_fn   = jfn;
+   }
+   return ret;
+}
+
+static inline int64_t call_unit_2s(core_rt_region_t *reg, core_jit_fn_t *jf)
+{
+   jit_scalar_t *args = core_batch_args;
+   args[0].pointer = reg->state_a;
+   args[1].pointer = reg->mem_a;
+   args[2].pointer = reg->mem_b;
+   return core_call_jit(jf, args);
+}
+
+static inline int64_t call_unit_4s(core_rt_region_t *reg, core_jit_fn_t *jf)
+{
+   jit_scalar_t *args = core_batch_args;
+   args[0].pointer = reg->state_a;
+   args[1].pointer = reg->state_b;
+   args[2].pointer = reg->mem_a;
+   args[3].pointer = reg->mem_b;
+   return core_call_jit(jf, args);
+}
+
+static inline int64_t call_ff_2s(core_rt_region_t *reg, core_jit_fn_t *jf)
+{
+   jit_scalar_t *args = core_batch_args;
+   args[0].pointer = reg->state_a;
+   args[1].pointer = reg->next_a;
+   args[2].pointer = reg->mem_a;
+   args[3].pointer = reg->mem_b;
+   return core_call_jit(jf, args);
+}
+
+static inline int64_t call_ff_4s(core_rt_region_t *reg, core_jit_fn_t *jf)
+{
+   jit_scalar_t *args = core_batch_args;
+   args[0].pointer = reg->state_a;
+   args[1].pointer = reg->state_b;
+   args[2].pointer = reg->next_a;
+   args[3].pointer = reg->next_b;
+   args[4].pointer = reg->mem_a;
+   args[5].pointer = reg->mem_b;
+   return core_call_jit(jf, args);
+}
+
+typedef struct {
+   bool (*fn)(rt_model_t *, rt_svcore_mgr_t *, void *);
+   rt_model_t      *m;
+   rt_svcore_mgr_t *mgr;
+   void            *arg;
+   bool             ok;
+} core_guard_t;
+
+static void core_guard_tramp(void *arg)
+{
+   core_guard_t *g = arg;
+   jit_t *jit = rt_island_model_jit(g->m);
+   jit_batch_ctx_t batch;
+   jit_batch_begin(jit, &batch);
+   core_batch_args = batch.args;
+   core_jit = jit;
+   g->ok = (*g->fn)(g->m, g->mgr, g->arg);
+   core_batch_args = NULL;
+   core_jit = NULL;
+   jit_batch_end(&batch);
+}
+
+static bool core_run_guarded(rt_model_t *m, rt_svcore_mgr_t *mgr,
+                             bool (*fn)(rt_model_t *, rt_svcore_mgr_t *, void *),
+                             void *arg)
+{
+   if (core_batch_args != NULL)
+      return (*fn)(m, mgr, arg);
+
+   tlab_t *tlab = rt_svsim_model_tlab(m), null_tlab;
+   if (tlab == NULL) {
+      null_tlab = jit_null_tlab(rt_island_model_jit(m));
+      tlab = &null_tlab;
+   }
+
+   core_guard_t g = { .fn = fn, .m = m, .mgr = mgr, .arg = arg, .ok = false };
+   core_tlab = tlab;
+   const bool ran = jit_run_guarded(rt_island_model_jit(m), core_guard_tramp, &g);
+   core_batch_args = NULL;
+   core_tlab = NULL;
+   core_jit = NULL;
+   if (tlab != &null_tlab && (tlab->alloc != 0 || tlab->mem_dirty != 0))
+      tlab_reset(tlab);
+   return ran && g.ok;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// 4-State Conversion: rt_signal_t <-> (a, b) uint64_t Planes
+
+static inline uint64_t get_packed_bits(const uint64_t *src, uint32_t nw,
+                                       uint32_t lo, uint32_t count)
+{
+   const uint32_t w = lo >> 6;
+   const uint32_t sh = lo & 63u;
+   uint64_t v = (w < nw) ? (src[w] >> sh) : 0;
+   if (sh != 0 && sh + count > 64u && w + 1u < nw)
+      v |= src[w + 1u] << (64u - sh);
+   return v & width_mask64(count);
+}
+
+static void read_signal_to_ab(const rt_signal_t *sig, int32_t sig_off,
+                              uint32_t width, uint32_t nwords, bool two_state,
+                              uint64_t *dst_a, uint64_t *dst_b)
+{
+   memset(dst_a, 0, nwords * sizeof(uint64_t));
+   memset(dst_b, 0, nwords * sizeof(uint64_t));
+
+   if (sig == NULL)
+      return;
+
+   if (sig->shared.flags & SIG_F_PACKED) {
+      const uint32_t sig_w = sig->bit_width;
+      const uint32_t sig_nw = (sig_w + 63u) / 64u;
+      const bool is4 = (sig->shared.flags & SIG_F_PACKED4) != 0;
+      const uint64_t *src_a = (const uint64_t *)sig->shared.data;
+      const uint64_t *src_b = is4 ? src_a + sig_nw : NULL;
+
+      if (sig_off == 0 && width == sig_w) {
+         for (uint32_t w = 0; w < nwords; w++) {
+            const uint64_t wm = word_mask(width, w);
+            uint64_t av = src_a[w] & wm;
+            uint64_t bv = src_b != NULL ? (src_b[w] & wm) : 0;
+            if (two_state) {
+               av &= ~bv;
+               bv = 0;
+            }
+            dst_a[w] = av;
+            dst_b[w] = bv;
+         }
+         return;
+      }
+
+      const uint32_t lo = sig_w - ((uint32_t)sig_off + width);
+      for (uint32_t w = 0; w < nwords; w++) {
+         const uint32_t cnt = MIN(64u, width - w * 64u);
+         uint64_t av = get_packed_bits(src_a, sig_nw, lo + w * 64u, cnt);
+         uint64_t bv = src_b != NULL
+            ? get_packed_bits(src_b, sig_nw, lo + w * 64u, cnt) : 0;
+         if (two_state) {
+            av &= ~bv;
+            bv = 0;
+         }
+         dst_a[w] = av;
+         dst_b[w] = bv;
+      }
+      return;
+   }
+
+   // Byte-per-bit, MSB-first
+   static const uint8_t std_map[9] = { 3, 3, 0, 1, 2, 3, 0, 1, 3 };
+   const bool is_std = (sig->shared.flags & SIG_F_STD_LOGIC) != 0;
+   const uint8_t *src = sig->shared.data + sig_off;
+
+   uint32_t i = 0;
+   if (!is_std) {
+      const uint64_t gather = UINT64_C(0x8040201008040201);
+      const uint64_t ones   = UINT64_C(0x0101010101010101);
+      for (; i + 8u <= width; i += 8u, src += 8) {
+         uint64_t x;
+         memcpy(&x, src, sizeof(x));
+         uint64_t ra = ((x & ones) * gather) >> 56;
+         uint64_t rb = (((x >> 1) & ones) * gather) >> 56;
+         if (two_state) {
+            ra &= ~rb;
+            rb = 0;
+         }
+         const uint32_t lo = width - 8u - i;
+         const uint32_t dw = lo >> 6, sh = lo & 63u;
+         dst_a[dw] |= ra << sh;
+         dst_b[dw] |= rb << sh;
+         if (sh > 56u) {
+            dst_a[dw + 1u] |= ra >> (64u - sh);
+            dst_b[dw + 1u] |= rb >> (64u - sh);
+         }
+      }
+   }
+   for (; i < width; i++) {
+      uint8_t v = *src++;
+      v = is_std ? (v < 9 ? std_map[v] : 3) : (v & 3u);
+      uint64_t av = v & 1u;
+      uint64_t bv = (v >> 1) & 1u;
+      if (two_state) {
+         av &= ~bv;
+         bv = 0;
+      }
+      const uint32_t dbit = width - 1u - i;
+      const uint32_t dw = dbit >> 6;
+      dst_a[dw] |= av << (dbit & 63u);
+      dst_b[dw] |= bv << (dbit & 63u);
+   }
+}
+
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+static inline uint64_t scatter_byte_msb(uint8_t v)
+{
+   const uint64_t rep = (uint64_t)v * UINT64_C(0x0101010101010101);
+   const uint64_t m = rep & UINT64_C(0x0102040810204080);
+   return ((m + UINT64_C(0x7f7f7f7f7f7f7f7f)) >> 7)
+      & UINT64_C(0x0101010101010101);
+}
+#endif
+
+static inline void encode_u64_msb(uint64_t aw, uint64_t bw, uint32_t width,
+                                  bool is_std, uint8_t *dst)
+{
+   static const uint8_t to_std[4] = { 2, 3, 4, 1 };
+   if (likely(!is_std)) {
+      uint32_t rem = width;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+      if (bw == 0) {
+         while (rem >= 8u) {
+            rem -= 8u;
+            const uint64_t out = scatter_byte_msb((uint8_t)(aw >> rem));
+            memcpy(dst, &out, 8);
+            dst += 8;
+         }
+         while (rem-- > 0)
+            *dst++ = (uint8_t)((aw >> rem) & 1u);
+         return;
+      }
+      while (rem >= 8u) {
+         rem -= 8u;
+         const uint64_t out = scatter_byte_msb((uint8_t)(aw >> rem))
+            | (scatter_byte_msb((uint8_t)(bw >> rem)) << 1);
+         memcpy(dst, &out, 8);
+         dst += 8;
+      }
+#endif
+      while (rem-- > 0)
+         *dst++ = (uint8_t)(((aw >> rem) & 1u) | (((bw >> rem) & 1u) << 1));
+   }
+   else {
+      for (uint32_t bit = width; bit-- > 0; ) {
+         const uint8_t v = (uint8_t)(((aw >> bit) & 1u)
+                                     | (((bw >> bit) & 1u) << 1));
+         *dst++ = to_std[v];
+      }
+   }
+}
+
+static void encode_ab_to_bytes(const uint64_t *a, const uint64_t *b,
+                               uint32_t width, uint32_t nwords,
+                               bool two_state, bool is_std, uint8_t *dst)
+{
+   for (uint32_t w = nwords; w-- > 0; ) {
+      const uint32_t bits = (w == nwords - 1u) ? ((width - 1u) % 64u) + 1u : 64u;
+      encode_u64_msb(a[w], two_state ? 0 : b[w], bits, is_std, dst);
+      dst += bits;
+   }
+}
+
+static bool publish_ab_to_signal(rt_model_t *m, rt_signal_t *sig,
+                                 int32_t sig_off, const uint64_t *a,
+                                 const uint64_t *b, uint32_t width,
+                                 uint32_t nwords, bool two_state)
+{
+   if (sig == NULL)
+      return false;
+
+   if (sig->shared.flags & SIG_F_PACKED) {
+      const uint32_t sig_w = sig->bit_width;
+      const uint32_t sig_nw = (sig_w + 63u) / 64u;
+      const bool is4 = (sig->shared.flags & SIG_F_PACKED4) != 0;
+      const uint64_t *cur_a = (const uint64_t *)sig->shared.data;
+      const uint64_t *cur_b = is4 ? cur_a + sig_nw : NULL;
+
+      if (sig_off == 0 && width == sig_w) {
+         bool same = true;
+         for (uint32_t w = 0; w < nwords; w++) {
+            const uint64_t wm = word_mask(width, w);
+            const uint64_t av = a[w] & wm;
+            const uint64_t bv = two_state ? 0 : (b[w] & wm);
+            if ((cur_a[w] & wm) != av
+                || (cur_b != NULL && (cur_b[w] & wm) != bv)) {
+               same = false;
+               break;
+            }
+         }
+         if (same)
+            return false;
+      }
+
+      const uint32_t flags = two_state ? PACK_SRC_VEC2 : 0;
+      if (nwords == 1)
+         rt_island_deposit_packed(m, sig, (uint32_t)sig_off, width,
+                                  a[0], two_state ? 0 : b[0],
+                                  flags | PACK_SRC_SCALAR);
+      else
+         rt_island_deposit_packed(m, sig, (uint32_t)sig_off, width,
+                                  (uint64_t)(uintptr_t)a,
+                                  two_state ? 0 : (uint64_t)(uintptr_t)b,
+                                  flags);
+      return true;
+   }
+
+   const bool is_std = (sig->shared.flags & SIG_F_STD_LOGIC) != 0;
+   uint8_t sbuf[256];
+   uint8_t *bytes = width <= sizeof(sbuf) ? sbuf : xmalloc(width);
+   encode_ab_to_bytes(a, b, width, nwords, two_state, is_std, bytes);
+
+   bool deposited = false;
+   if (memcmp(sig->shared.data + sig_off, bytes, width) != 0) {
+      deposit_signal(m, sig, bytes, sig_off, width);
+      deposited = true;
+   }
+
+   if (bytes != sbuf)
+      free(bytes);
+   return deposited;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Region State Operations
+
+static void update_input_xbit(core_rt_region_t *reg, uint32_t idx, bool now_x)
+{
+   const uint32_t xb = reg->d.inputs[idx].x_bit;
+   if (xb == CORE_NO_SLOT)
+      return;
+   const uint32_t bkt = xb < CORE_XMASK_BITS ? xb : (CORE_XMASK_BITS - 1u);
+   const bool was_x = reg->in_has_x[idx] != 0;
+   if (now_x == was_x)
+      return;
+   reg->in_has_x[idx] = now_x ? 1 : 0;
+   if (now_x) {
+      reg->in_x_bucket_cnt[bkt]++;
+      xbit_set(reg->has_x, bkt);
+   }
+   else {
+      assert(reg->in_x_bucket_cnt[bkt] > 0);
+      if (--reg->in_x_bucket_cnt[bkt] == 0)
+         xbit_clear(reg->has_x, bkt);
+   }
+}
+
+static bool ingest_one_input(core_rt_region_t *reg, uint32_t idx)
+{
+   const core_desc_io_t *io = &(reg->d.inputs[idx]);
+   if (io->slot == CORE_NO_SLOT)
+      return false;
+
+   const core_sig_bind_t *sb = &(reg->in_sigs[idx]);
+   if (sb->sig == NULL)
+      return false;
+
+   const uint32_t nw = io->nwords;
+   const bool ts = (io->flags & CORE_IO_TWO_STATE) != 0;
+   uint64_t ta_buf[4], tb_buf[4], *ta = ta_buf, *tb = tb_buf, *heap = NULL;
+   if (nw > 4) {
+      heap = xmalloc_array(nw * 2u, sizeof(uint64_t));
+      ta = heap;
+      tb = heap + nw;
+   }
+
+   read_signal_to_ab(sb->sig, sb->offset, io->width, nw, ts, ta, tb);
+
+   uint64_t *sa = reg->state_a + io->slot;
+   uint64_t *sb_p = reg->state_b + io->slot;
+   bool changed = false;
+   uint64_t any_b = 0;
+   for (uint32_t w = 0; w < nw; w++) {
+      if (sa[w] != ta[w] || sb_p[w] != tb[w]) {
+         sa[w] = ta[w];
+         sb_p[w] = tb[w];
+         changed = true;
+      }
+      any_b |= tb[w];
+   }
+
+   update_input_xbit(reg, idx, any_b != 0);
+
+   free(heap);
+   return changed;
+}
+
+static bool ingest_dirty_inputs(core_rt_region_t *reg)
+{
+   bool any_changed = false;
+   for (unsigned i = 0; i < reg->dirty_ins.count; i++) {
+      const uint32_t idx = reg->dirty_ins.items[i];
+      reg->in_dirty[idx] = 0;
+      if (ingest_one_input(reg, idx))
+         any_changed = true;
+   }
+   reg->dirty_ins.count = 0;
+   return any_changed;
+}
+
+static inline void zero_slot_ranges_b(core_rt_region_t *reg,
+                                      uint32_t wr_off, uint32_t wr_count)
+{
+   const core_slot_range_t *sr = reg->d.slot_ranges + wr_off;
+   for (uint32_t i = 0; i < wr_count; i++)
+      memset(reg->state_b + sr[i].slot, 0, sr[i].nwords * sizeof(uint64_t));
+}
+
+static void eval_region_steps(core_rt_region_t *reg, bool force_4s_override)
+{
+   const core_desc_view_t *d = &(reg->d);
+   const bool f4 = reg->force_4s || force_4s_override;
+
+   for (uint32_t i = 0; i < d->hdr->n_steps; i++) {
+      const core_desc_step_t st = d->steps[i];
+      if (st.kind == CORE_STEP_LATCH) {
+         const core_desc_latch_t *ls = &(d->latch_steps[st.idx]);
+         bool ran_2s = false;
+         if (!f4 && !core_xmask_overlaps(reg->has_x, ls->dep_mask)) {
+            const int64_t bailed = call_unit_2s(reg, &(reg->latch_2s[st.idx]));
+            if (likely(bailed == 0)) {
+               reg->st_latch_2s++;
+               ran_2s = true;
+               if (unlikely(xbit_test(reg->has_x, ls->x_bit))) {
+                  zero_slot_ranges_b(reg, ls->wr_off, ls->wr_count);
+                  xbit_clear(reg->has_x, ls->x_bit);
+               }
+            }
+            else {
+               reg->st_latch_bails++;
+            }
+         }
+         if (!ran_2s) {
+            const int64_t hx = call_unit_4s(reg, &(reg->latch_4s[st.idx]));
+            reg->st_latch_4s++;
+            xbit_put(reg->has_x, ls->x_bit, hx != 0);
+         }
+      }
+      else {
+         const core_desc_comb_t *cp = &(d->comb_parts[st.idx]);
+         bool ran_2s = false;
+         if (!f4 && !core_xmask_overlaps(reg->has_x, cp->dep_mask)) {
+            const int64_t bailed = call_unit_2s(reg, &(reg->comb_2s[st.idx]));
+            if (likely(bailed == 0)) {
+               reg->st_comb_2s++;
+               ran_2s = true;
+               if (unlikely(xbit_test(reg->has_x, cp->x_bit))) {
+                  zero_slot_ranges_b(reg, cp->wr_off, cp->wr_count);
+                  xbit_clear(reg->has_x, cp->x_bit);
+               }
+            }
+            else {
+               reg->st_comb_bails++;
+            }
+         }
+         if (!ran_2s) {
+            const int64_t hx = call_unit_4s(reg, &(reg->comb_4s[st.idx]));
+            reg->st_comb_4s++;
+            xbit_put(reg->has_x, cp->x_bit, hx != 0);
+         }
+      }
+   }
+}
+
+static bool check_clk_domains(core_rt_region_t *reg, bool want_derived)
+{
+   const core_desc_view_t *d = &(reg->d);
+   bool any = false;
+   for (uint32_t i = 0; i < d->hdr->n_clk_domains; i++) {
+      const core_desc_clk_dom_t *cd = &(d->clk_domains[i]);
+      if ((cd->is_derived != 0) != want_derived)
+         continue;
+      const uint8_t cur = read_state_bit4(reg, cd->clk_slot, cd->clk_bit);
+      const uint8_t old = reg->prev_clk[i];
+      if (cur != old) {
+         reg->prev_clk[i] = cur;
+         if (is_clk_edge(old, cur, (core_edge_t)cd->clk_edge)) {
+            if (!reg->clk_triggered[i]) {
+               reg->clk_triggered[i] = 1;
+               reg->n_triggered_clks++;
+            }
+            any = true;
+         }
+      }
+   }
+   return any;
+}
+
+static bool check_arst_domains(core_rt_region_t *reg, bool want_derived)
+{
+   const core_desc_view_t *d = &(reg->d);
+   bool any = false;
+   for (uint32_t i = 0; i < d->hdr->n_arst_domains; i++) {
+      const core_desc_arst_dom_t *ad = &(d->arst_domains[i]);
+      if ((ad->is_derived != 0) != want_derived)
+         continue;
+      const uint8_t cur = read_state_bit4(reg, ad->rst_slot, ad->rst_bit);
+      const uint8_t old = reg->prev_rst[i];
+      if (cur != old) {
+         reg->prev_rst[i] = cur;
+         if (is_arst_active_edge(old, cur, (core_edge_t)ad->rst_edge)) {
+            if (!reg->arst_pending[i]) {
+               reg->arst_pending[i] = 1;
+               reg->n_pending_commits++;
+               reg->mgr->any_commits = true;
+            }
+            any = true;
+         }
+      }
+   }
+   return any;
+}
+
+static void sample_triggered_clks(core_rt_region_t *reg)
+{
+   if (reg->n_triggered_clks == 0)
+      return;
+
+   const core_desc_view_t *d = &(reg->d);
+   const bool f4 = reg->force_4s;
+
+   for (uint32_t i = 0; i < d->hdr->n_clk_domains; i++) {
+      if (!reg->clk_triggered[i])
+         continue;
+      reg->clk_triggered[i] = 0;
+
+      const core_desc_clk_dom_t *cd = &(d->clk_domains[i]);
+
+      // Sample FF banks
+      for (uint32_t k = 0; k < cd->ff_bank_count; k++) {
+         const uint32_t bkid = d->u32_pool[cd->ff_bank_off + k];
+         const core_desc_ff_bank_t *bk = &(d->ff_banks[bkid]);
+         bool ran_2s = false;
+         if (!f4 && !core_xmask_overlaps(reg->has_x, bk->dep_mask)) {
+            const int64_t bailed = call_ff_2s(reg, &(reg->ff_2s[bkid]));
+            if (likely(bailed == 0)) {
+               reg->st_ff_2s++;
+               reg->ff_bank_4s[bkid] = 0;
+               reg->ff_bank_has_x[bkid] = 0;
+               ran_2s = true;
+            }
+            else {
+               reg->st_ff_bails++;
+            }
+         }
+         if (!ran_2s) {
+            const int64_t hx = call_ff_4s(reg, &(reg->ff_4s[bkid]));
+            reg->st_ff_4s++;
+            reg->ff_bank_4s[bkid] = 1;
+            reg->ff_bank_has_x[bkid] = (hx != 0) ? 1 : 0;
+         }
+         if (!reg->ff_bank_pending[bkid]) {
+            reg->ff_bank_pending[bkid] = 1;
+            reg->n_pending_commits++;
+            reg->mgr->any_commits = true;
+         }
+      }
+
+      // Sample Memwr banks
+      for (uint32_t k = 0; k < cd->mw_bank_count; k++) {
+         const uint32_t mbid = d->u32_pool[cd->mw_bank_off + k];
+         const core_desc_mw_bank_t *mb = &(d->mw_banks[mbid]);
+         bool ran_2s = false;
+         if (!f4 && !core_xmask_overlaps(reg->has_x, mb->dep_mask)) {
+            const int64_t bailed = call_ff_2s(reg, &(reg->mw_2s[mbid]));
+            if (likely(bailed == 0)) {
+               reg->st_mw_2s++;
+               reg->mw_bank_4s[mbid] = 0;
+               ran_2s = true;
+            }
+            else {
+               reg->st_mw_bails++;
+            }
+         }
+         if (!ran_2s) {
+            (void)call_ff_4s(reg, &(reg->mw_4s[mbid]));
+            reg->st_mw_4s++;
+            reg->mw_bank_4s[mbid] = 1;
+         }
+         if (!reg->mw_bank_pending[mbid]) {
+            reg->mw_bank_pending[mbid] = 1;
+            reg->n_pending_commits++;
+            reg->mgr->any_commits = true;
+         }
+      }
+   }
+
+   reg->n_triggered_clks = 0;
+}
+
+static void insert_bits_words(uint64_t *dst, uint32_t dst_nw,
+                              const uint64_t *src, uint32_t bit_lo,
+                              uint32_t bit_width)
+{
+   uint32_t rem = bit_width;
+   uint32_t src_bit = 0;
+   uint32_t dst_bit = bit_lo;
+   while (rem > 0) {
+      const uint32_t dw = dst_bit >> 6;
+      const uint32_t dsh = dst_bit & 63u;
+      const uint32_t take = MIN(rem, 64u - dsh);
+
+      const uint32_t sw = src_bit >> 6;
+      const uint32_t ssh = src_bit & 63u;
+      uint64_t val = src != NULL ? (src[sw] >> ssh) : 0;
+      if (src != NULL && ssh != 0 && ssh + take > 64u)
+         val |= src[sw + 1u] << (64u - ssh);
+
+      const uint64_t m = width_mask64(take);
+      if (dw < dst_nw)
+         dst[dw] = (dst[dw] & ~(m << dsh)) | ((val & m) << dsh);
+
+      rem -= take;
+      src_bit += take;
+      dst_bit += take;
+   }
+}
+
+static bool publish_region_outputs(rt_model_t *m, core_rt_region_t *reg)
+{
+   const core_desc_view_t *d = &(reg->d);
+   bool any = false;
+
+   for (uint32_t i = 0; i < d->hdr->n_outputs; i++) {
+      const core_desc_io_t *io = &(d->outputs[i]);
+      if (io->slot == CORE_NO_SLOT || reg->out_sigs[i].sig == NULL)
+         continue;
+      if (publish_ab_to_signal(m, reg->out_sigs[i].sig, reg->out_sigs[i].offset,
+                               reg->state_a + io->slot,
+                               reg->state_b + io->slot,
+                               io->width, io->nwords,
+                               (io->flags & CORE_IO_TWO_STATE) != 0)) {
+         reg->st_out_publishes++;
+         any = true;
+      }
+   }
+
+   for (uint32_t i = 0; i < d->hdr->n_mats; i++) {
+      const core_desc_mat_t *dm = &(d->mats[i]);
+      rt_signal_t *sig = reg->mat_sigs[i].sig;
+      if (sig == NULL)
+         continue;
+      const int32_t base_off = reg->mat_sigs[i].offset;
+      const bool ts = (dm->flags & CORE_MAT_TWO_STATE) != 0;
+
+      if (dm->nelems == 1 && !(dm->flags & CORE_MAT_IS_MEM)) {
+         if (publish_ab_to_signal(m, sig, base_off,
+                                  reg->state_a + dm->slot,
+                                  reg->state_b + dm->slot,
+                                  dm->width, dm->nwords, ts)) {
+            reg->st_out_publishes++;
+            any = true;
+         }
+      }
+      else if (dm->flags & CORE_MAT_IS_MEM) {
+         const uint32_t mi = dm->slot;
+         const uint32_t stride = dm->nwords;
+         for (uint32_t e = 0; e < dm->nelems; e++) {
+            const uint64_t *ea = reg->mem_a[mi] + (size_t)e * stride;
+            const uint64_t *eb = reg->mem_b[mi] + (size_t)e * stride;
+            if (publish_ab_to_signal(m, sig, base_off + (int32_t)(e * dm->width),
+                                     ea, eb, dm->width, stride, ts)) {
+               reg->st_out_publishes++;
+               any = true;
+            }
+         }
+      }
+      else if (dm->flags & CORE_MAT_SCALARISED) {
+         for (uint32_t e = 0; e < dm->nelems; e++) {
+            const uint32_t sl = d->u32_pool[dm->slot_pool_off + e];
+            if (sl == CORE_NO_SLOT)
+               continue;
+            if (publish_ab_to_signal(m, sig, base_off + (int32_t)(e * dm->width),
+                                     reg->state_a + sl, reg->state_b + sl,
+                                     dm->width, dm->nwords, ts)) {
+               reg->st_out_publishes++;
+               any = true;
+            }
+         }
+      }
+   }
+
+   return any;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Registration & Lifecycle
+
+static rt_svcore_mgr_t *get_or_create_mgr(rt_model_t *m)
+{
+   rt_svcore_mgr_t **ref = rt_svcore_model_ref(m);
+   if (*ref == NULL) {
+      rt_svcore_mgr_t *mgr = xcalloc(sizeof(rt_svcore_mgr_t));
+      mgr->model       = m;
+      mgr->root_scopes = hset_new(16);
+      mgr->mat_map     = shash_new(32);
+
+      const char *e4s = getenv("NVC_SV_CORE_4S");
+      mgr->force_4s = (e4s != NULL && *e4s != '\0' && atoi(e4s) > 0);
+      const char *etr = getenv("NVC_SV_CORE_TRACE");
+      mgr->trace = (etr != NULL && *etr != '\0' && atoi(etr) > 0);
+
+      *ref = mgr;
+   }
+   return *ref;
+}
+
+void *x_svcore_register(const void *desc_blob, size_t size)
+{
+   rt_model_t *m = get_model();
+   rt_svcore_mgr_t *mgr = get_or_create_mgr(m);
+
+   core_rt_region_t *reg = xcalloc(sizeof(core_rt_region_t));
+   reg->mgr        = mgr;
+   reg->root_scope = get_active_scope(m);
+   reg->force_4s   = mgr->force_4s;
+
+   reg->desc_buf = xmalloc(size);
+   memcpy(reg->desc_buf, desc_blob, size);
+
+   if (!core_desc_parse(reg->desc_buf, size, &(reg->d)))
+      fatal_trace("svcore: corrupt region descriptor (%zu bytes)", size);
+
+   const core_desc_hdr_t *h = reg->d.hdr;
+
+   reg->state_a = xcalloc_array(MAX(1u, h->n_state_words), sizeof(uint64_t));
+   reg->state_b = xcalloc_array(MAX(1u, h->n_state_words), sizeof(uint64_t));
+   reg->next_a  = xcalloc_array(MAX(1u, h->n_next_words), sizeof(uint64_t));
+   reg->next_b  = xcalloc_array(MAX(1u, h->n_next_words), sizeof(uint64_t));
+
+   if (h->n_mems > 0) {
+      reg->mem_a = xcalloc_array(h->n_mems, sizeof(uint64_t *));
+      reg->mem_b = xcalloc_array(h->n_mems, sizeof(uint64_t *));
+      for (uint32_t i = 0; i < h->n_mems; i++) {
+         const size_t words = (size_t)reg->d.mems[i].depth
+            * reg->d.mems[i].nwords;
+         reg->mem_a[i] = xcalloc_array(MAX((size_t)1, words), sizeof(uint64_t));
+         reg->mem_b[i] = xcalloc_array(MAX((size_t)1, words), sizeof(uint64_t));
+      }
+   }
+
+   reg->in_has_x  = xcalloc_array(MAX(1u, h->n_inputs), 1);
+   reg->in_dirty  = xcalloc_array(MAX(1u, h->n_inputs), 1);
+   reg->in_sigs   = xcalloc_array(MAX(1u, h->n_inputs), sizeof(core_sig_bind_t));
+   reg->in_watches = xcalloc_array(MAX(1u, h->n_inputs), sizeof(rt_watch_t *));
+   reg->watch_ctxs = xcalloc_array(MAX(1u, h->n_inputs), sizeof(core_watch_ctx_t));
+   reg->out_sigs  = xcalloc_array(MAX(1u, h->n_outputs), sizeof(core_sig_bind_t));
+   reg->mat_sigs  = xcalloc_array(MAX(1u, h->n_mats), sizeof(core_sig_bind_t));
+   reg->mat_refs  = xcalloc_array(MAX(1u, h->n_mats), sizeof(core_sig_ref_t));
+
+   reg->comb_2s   = xcalloc_array(MAX(1u, h->n_comb_parts), sizeof(core_jit_fn_t));
+   reg->comb_4s   = xcalloc_array(MAX(1u, h->n_comb_parts), sizeof(core_jit_fn_t));
+   reg->latch_2s  = xcalloc_array(MAX(1u, h->n_latch_steps), sizeof(core_jit_fn_t));
+   reg->latch_4s  = xcalloc_array(MAX(1u, h->n_latch_steps), sizeof(core_jit_fn_t));
+   reg->ff_2s     = xcalloc_array(MAX(1u, h->n_ff_banks), sizeof(core_jit_fn_t));
+   reg->ff_4s     = xcalloc_array(MAX(1u, h->n_ff_banks), sizeof(core_jit_fn_t));
+   reg->mw_2s     = xcalloc_array(MAX(1u, h->n_mw_banks), sizeof(core_jit_fn_t));
+   reg->mw_4s     = xcalloc_array(MAX(1u, h->n_mw_banks), sizeof(core_jit_fn_t));
+   reg->arst_4s   = xcalloc_array(MAX(1u, h->n_arst_banks), sizeof(core_jit_fn_t));
+
+   reg->prev_clk        = xcalloc_array(MAX(1u, h->n_clk_domains), 1);
+   reg->prev_rst        = xcalloc_array(MAX(1u, h->n_arst_domains), 1);
+   reg->clk_triggered   = xcalloc_array(MAX(1u, h->n_clk_domains), 1);
+   reg->arst_pending    = xcalloc_array(MAX(1u, h->n_arst_domains), 1);
+   reg->ff_bank_pending = xcalloc_array(MAX(1u, h->n_ff_banks), 1);
+   reg->ff_bank_4s      = xcalloc_array(MAX(1u, h->n_ff_banks), 1);
+   reg->ff_bank_has_x   = xcalloc_array(MAX(1u, h->n_ff_banks), 1);
+   reg->mw_bank_pending = xcalloc_array(MAX(1u, h->n_mw_banks), 1);
+   reg->mw_bank_4s      = xcalloc_array(MAX(1u, h->n_mw_banks), 1);
+
+   APUSH(mgr->regions, reg);
+   if (reg->root_scope != NULL)
+      hset_insert(mgr->root_scopes, reg->root_scope);
+
+   return reg;
+}
+
+void x_svcore_bind(void *reg_ptr, uint32_t kind, uint32_t idx,
+                   sig_shared_t *ss, int32_t offset)
+{
+   core_rt_region_t *reg = reg_ptr;
+   assert(reg != NULL);
+   rt_signal_t *sig = ss != NULL ? container_of(ss, rt_signal_t, shared) : NULL;
+
+   switch ((svcore_bind_kind_t)kind) {
+   case SVCORE_BIND_INPUT:
+      assert(idx < reg->d.hdr->n_inputs);
+      reg->in_sigs[idx].sig    = sig;
+      reg->in_sigs[idx].offset = offset;
+      break;
+
+   case SVCORE_BIND_OUTPUT:
+      assert(idx < reg->d.hdr->n_outputs);
+      reg->out_sigs[idx].sig    = sig;
+      reg->out_sigs[idx].offset = offset;
+      break;
+
+   case SVCORE_BIND_MAT:
+      {
+         assert(idx < reg->d.hdr->n_mats);
+         reg->mat_sigs[idx].sig    = sig;
+         reg->mat_sigs[idx].offset = offset;
+         reg->mat_refs[idx].shared = ss;
+         reg->mat_refs[idx].offset = offset;
+
+         const core_desc_mat_t *dm = &(reg->d.mats[idx]);
+         LOCAL_TEXT_BUF tb = tb_new();
+         tb_printf(tb, "%s.%s", desc_str(&(reg->d), dm->block_str),
+                   desc_str(&(reg->d), dm->decl_str));
+         shash_put(reg->mgr->mat_map, tb_get(tb), &(reg->mat_refs[idx]));
+      }
+      break;
+   }
+}
+
+bool rt_svcore_is_root_scope(rt_model_t *m, rt_scope_t *s)
+{
+   if (m == NULL || s == NULL)
+      return false;
+   rt_svcore_mgr_t *mgr = *rt_svcore_model_ref(m);
+   return mgr != NULL && hset_contains(mgr->root_scopes, s);
+}
+
+void *rt_svcore_hier_var(rt_model_t *m, tree_t block, ident_t name)
+{
+   if (m == NULL || block == NULL || name == NULL)
+      return NULL;
+   rt_svcore_mgr_t *mgr = *rt_svcore_model_ref(m);
+   if (mgr == NULL || mgr->mat_map == NULL)
+      return NULL;
+
+   if (tree_decls(block) == 0)
+      return NULL;
+   tree_t h = tree_decl(block, 0);
+   if (tree_kind(h) != T_HIER)
+      return NULL;
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   tb_printf(tb, "%s.%s", istr(tree_ident(h)), istr(name));
+   return shash_get(mgr->mat_map, tb_get(tb));
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Inline Input Watch
+
+void rt_svcore_input_watch(rt_model_t *m, rt_watch_t *w)
+{
+   (void)m;
+   core_watch_ctx_t *wc = w->user_data;
+   core_rt_region_t *reg = wc->reg;
+   const uint32_t idx = wc->in_idx;
+
+   if (!reg->in_dirty[idx]) {
+      reg->in_dirty[idx] = 1;
+      APUSH(reg->dirty_ins, idx);
+   }
+   reg->dirty = true;
+   reg->mgr->any_dirty = true;
+}
+
+static void svcore_input_watch_cb(uint64_t now, rt_signal_t *signal,
+                                  rt_watch_t *watch, void *user)
+{
+   (void)now;
+   (void)signal;
+   (void)user;
+   rt_svcore_input_watch(get_model(), watch);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Time-Zero Reset
+
+static void compile_region_units(jit_t *jit, core_rt_region_t *reg)
+{
+   const core_desc_view_t *d = &(reg->d);
+   const core_desc_hdr_t *h = d->hdr;
+
+   for (uint32_t i = 0; i < h->n_comb_parts; i++) {
+      reg->comb_2s[i].handle = jit_lazy_compile(
+         jit, ident_new(desc_str(d, d->comb_parts[i].sym_2s_str)));
+      reg->comb_4s[i].handle = jit_lazy_compile(
+         jit, ident_new(desc_str(d, d->comb_parts[i].sym_4s_str)));
+   }
+   for (uint32_t i = 0; i < h->n_latch_steps; i++) {
+      reg->latch_2s[i].handle = jit_lazy_compile(
+         jit, ident_new(desc_str(d, d->latch_steps[i].sym_2s_str)));
+      reg->latch_4s[i].handle = jit_lazy_compile(
+         jit, ident_new(desc_str(d, d->latch_steps[i].sym_4s_str)));
+   }
+   for (uint32_t i = 0; i < h->n_ff_banks; i++) {
+      reg->ff_2s[i].handle = jit_lazy_compile(
+         jit, ident_new(desc_str(d, d->ff_banks[i].sym_2s_str)));
+      reg->ff_4s[i].handle = jit_lazy_compile(
+         jit, ident_new(desc_str(d, d->ff_banks[i].sym_4s_str)));
+   }
+   for (uint32_t i = 0; i < h->n_mw_banks; i++) {
+      reg->mw_2s[i].handle = jit_lazy_compile(
+         jit, ident_new(desc_str(d, d->mw_banks[i].sym_2s_str)));
+      reg->mw_4s[i].handle = jit_lazy_compile(
+         jit, ident_new(desc_str(d, d->mw_banks[i].sym_4s_str)));
+   }
+   for (uint32_t i = 0; i < h->n_arst_banks; i++) {
+      reg->arst_4s[i].handle = jit_lazy_compile(
+         jit, ident_new(desc_str(d, d->arst_banks[i].sym_4s_str)));
+   }
+}
+
+void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
+{
+   if (mgr == NULL)
+      return;
+
+   jit_t *jit = rt_island_model_jit(m);
+
+   for (unsigned ri = 0; ri < mgr->regions.count; ri++) {
+      core_rt_region_t *reg = mgr->regions.items[ri];
+      const core_desc_view_t *d = &(reg->d);
+      const core_desc_hdr_t *h = d->hdr;
+
+      compile_region_units(jit, reg);
+
+      // Reset flat state & X bitmask
+      memset(reg->state_a, 0, MAX(1u, h->n_state_words) * sizeof(uint64_t));
+      memset(reg->state_b, 0, MAX(1u, h->n_state_words) * sizeof(uint64_t));
+      memset(reg->next_a, 0, MAX(1u, h->n_next_words) * sizeof(uint64_t));
+      memset(reg->next_b, 0, MAX(1u, h->n_next_words) * sizeof(uint64_t));
+      memset(reg->has_x, 0, sizeof(reg->has_x));
+      memset(reg->in_has_x, 0, MAX(1u, h->n_inputs));
+      memset(reg->in_x_bucket_cnt, 0, sizeof(reg->in_x_bucket_cnt));
+
+      // Apply state initialisers (X, Z, 0, or const init_v)
+      for (uint32_t i = 0; i < h->n_inits; i++) {
+         const core_desc_init_t *di = &(d->inits[i]);
+         uint64_t *sa = reg->state_a + di->slot;
+         uint64_t *sb = reg->state_b + di->slot;
+         uint64_t any_b = 0;
+         for (uint32_t w = 0; w < di->nwords; w++) {
+            const uint64_t wm = word_mask(di->width, w);
+            switch ((core_desc_init_kind_t)di->kind) {
+            case CORE_INIT_X:
+               sa[w] = wm;
+               sb[w] = wm;
+               break;
+            case CORE_INIT_Z:
+               sa[w] = 0;
+               sb[w] = wm;
+               break;
+            case CORE_INIT_ZERO:
+               sa[w] = 0;
+               sb[w] = 0;
+               break;
+            case CORE_INIT_CONST:
+               sa[w] = d->u64_pool[di->u64_off + w] & wm;
+               sb[w] = d->u64_pool[di->u64_off + di->nwords + w] & wm;
+               break;
+            }
+            any_b |= sb[w];
+         }
+         if (any_b != 0 && di->x_bit != CORE_NO_SLOT)
+            xbit_set(reg->has_x, di->x_bit);
+      }
+
+      // Initialise memories (4-state -> all X; 2-state -> all 0)
+      // Note: mem_x_bit stays 0 in has_x because _2s MEM_RD checks mem_b per row
+      // and bails lazily only when an unwritten/X row is actually read!
+      for (uint32_t i = 0; i < h->n_mems; i++) {
+         const core_desc_mem_t *dm = &(d->mems[i]);
+         const bool ts = (dm->flags & CORE_IO_TWO_STATE) != 0;
+         if (ts) {
+            const size_t words = (size_t)dm->depth * dm->nwords;
+            memset(reg->mem_a[i], 0, words * sizeof(uint64_t));
+            memset(reg->mem_b[i], 0, words * sizeof(uint64_t));
+         }
+         else {
+            for (uint32_t e = 0; e < dm->depth; e++) {
+               uint64_t *ma = reg->mem_a[i] + (size_t)e * dm->nwords;
+               uint64_t *mb = reg->mem_b[i] + (size_t)e * dm->nwords;
+               for (uint32_t w = 0; w < dm->nwords; w++) {
+                  const uint64_t wm = word_mask(dm->width, w);
+                  ma[w] = wm;
+                  mb[w] = wm;
+               }
+            }
+         }
+      }
+
+      // Attach inline kernel watches on all primary inputs (BEFORE rt_svsim_reset
+      // so svsim automatically marks parent nets driving core inputs as SVSIM_NET_PUB!)
+      for (uint32_t i = 0; i < h->n_inputs; i++) {
+         rt_signal_t *sig = reg->in_sigs[i].sig;
+         if (sig == NULL || reg->in_watches[i] != NULL)
+            continue;
+         sig->shared.flags |= SIG_F_EXT_READ;
+         reg->watch_ctxs[i].reg    = reg;
+         reg->watch_ctxs[i].in_idx = i;
+         rt_watch_t *w = watch_new(m, svcore_input_watch_cb,
+                                   &(reg->watch_ctxs[i]), WATCH_EVENT, 1);
+         watch_set_inline_svcore(w, true);
+         const bool packed = (sig->shared.flags & SIG_F_PACKED) != 0;
+         model_set_event_cb(m, sig, packed ? 0 : reg->in_sigs[i].offset,
+                            packed ? (int)sig->bit_width
+                                   : (int)d->inputs[i].width,
+                            w);
+         reg->in_watches[i] = w;
+      }
+
+      reg->dirty_ins.count = 0;
+      memset(reg->in_dirty, 0, MAX(1u, h->n_inputs));
+      memset(reg->clk_triggered, 0, MAX(1u, h->n_clk_domains));
+      memset(reg->arst_pending, 0, MAX(1u, h->n_arst_domains));
+      memset(reg->ff_bank_pending, 0, MAX(1u, h->n_ff_banks));
+      memset(reg->mw_bank_pending, 0, MAX(1u, h->n_mw_banks));
+      reg->n_triggered_clks = 0;
+      reg->n_pending_commits = 0;
+      reg->dirty = false;
+   }
+
+   mgr->any_dirty = false;
+   mgr->any_commits = false;
+}
+
+typedef struct {
+   bool  first;
+   bool *progress;
+} core_reset_arg_t;
+
+static bool core_eval_reset_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
+{
+   core_reset_arg_t *ra = arg;
+   mgr->in_reset = true;
+
+   for (unsigned ri = 0; ri < mgr->regions.count; ri++) {
+      core_rt_region_t *reg = mgr->regions.items[ri];
+      const core_desc_hdr_t *h = reg->d.hdr;
+
+      bool in_changed = false;
+      for (uint32_t i = 0; i < h->n_inputs; i++) {
+         if (ingest_one_input(reg, i))
+            in_changed = true;
+      }
+      reg->dirty_ins.count = 0;
+      memset(reg->in_dirty, 0, MAX(1u, h->n_inputs));
+      reg->dirty = false;
+
+      if (ra->first || in_changed) {
+         // Always evaluate reset passes in exact 4-state mode to establish
+         // exact state_b & has_x invariants for every partition and latch.
+         eval_region_steps(reg, true);
+         if (publish_region_outputs(m, reg))
+            *(ra->progress) = true;
+      }
+   }
+
+   mgr->any_dirty = false;
+   mgr->in_reset = false;
+   return true;
+}
+
+bool rt_svcore_eval_reset(rt_model_t *m, rt_svcore_mgr_t *mgr, bool first,
+                          bool *progress)
+{
+   if (mgr == NULL || mgr->regions.count == 0)
+      return true;
+   core_reset_arg_t ra = { .first = first, .progress = progress };
+   return core_run_guarded(m, mgr, core_eval_reset_inner, &ra);
+}
+
+void rt_svcore_mark_reset_edges(rt_svcore_mgr_t *mgr)
+{
+   if (mgr == NULL)
+      return;
+
+   for (unsigned ri = 0; ri < mgr->regions.count; ri++) {
+      core_rt_region_t *reg = mgr->regions.items[ri];
+      const core_desc_view_t *d = &(reg->d);
+      const core_desc_hdr_t *h = d->hdr;
+
+      for (uint32_t i = 0; i < h->n_clk_domains; i++) {
+         const core_desc_clk_dom_t *cd = &(d->clk_domains[i]);
+         reg->prev_clk[i] = read_state_bit4(reg, cd->clk_slot, cd->clk_bit);
+      }
+      for (uint32_t i = 0; i < h->n_arst_domains; i++) {
+         const core_desc_arst_dom_t *ad = &(d->arst_domains[i]);
+         reg->prev_rst[i] = read_state_bit4(reg, ad->rst_slot, ad->rst_bit);
+      }
+
+      reg->dirty_ins.count = 0;
+      memset(reg->in_dirty, 0, MAX(1u, h->n_inputs));
+      reg->dirty = false;
+   }
+   mgr->any_dirty = false;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Active & NBA Delta-Cycle Execution
+
+bool rt_svcore_has_dirty(const rt_svcore_mgr_t *mgr)
+{
+   return mgr != NULL && mgr->any_dirty;
+}
+
+bool rt_svcore_has_commits(const rt_svcore_mgr_t *mgr)
+{
+   return mgr != NULL && mgr->any_commits;
+}
+
+static bool core_eval_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
+{
+   const svcore_slot_t slot = (svcore_slot_t)(uintptr_t)arg;
+
+   // Phase A: settle all dirty regions (including core->core cascades such as
+   // clock generators feeding downstream core regions) before sampling FFs.
+   for (unsigned pass = 0; pass < 16; pass++) {
+      bool any_ran = false;
+      for (unsigned ri = 0; ri < mgr->regions.count; ri++) {
+         core_rt_region_t *reg = mgr->regions.items[ri];
+         if (!reg->dirty)
+            continue;
+
+         reg->dirty = false;
+         any_ran = true;
+         const bool in_chg = ingest_dirty_inputs(reg);
+         if (in_chg) {
+            reg->st_active_steps++;
+            (void)check_clk_domains(reg, false);
+            (void)check_arst_domains(reg, false);
+            eval_region_steps(reg, false);
+            (void)check_clk_domains(reg, true);
+            (void)check_arst_domains(reg, true);
+            (void)publish_region_outputs(m, reg);
+         }
+      }
+      if (!any_ran)
+         break;
+   }
+
+   // Phase B: sample triggered clock domains in the process slot.
+   if (slot == SVCORE_SLOT_PROCESS) {
+      for (unsigned ri = 0; ri < mgr->regions.count; ri++) {
+         core_rt_region_t *reg = mgr->regions.items[ri];
+         if (reg->n_triggered_clks > 0)
+            sample_triggered_clks(reg);
+      }
+   }
+
+   bool still_dirty = false;
+   for (unsigned ri = 0; ri < mgr->regions.count; ri++) {
+      const core_rt_region_t *reg = mgr->regions.items[ri];
+      if (reg->dirty || reg->n_triggered_clks > 0) {
+         still_dirty = true;
+         break;
+      }
+   }
+   mgr->any_dirty = still_dirty;
+   return true;
+}
+
+bool rt_svcore_eval(rt_model_t *m, rt_svcore_mgr_t *mgr, svcore_slot_t slot)
+{
+   if (mgr == NULL || !mgr->any_dirty)
+      return true;
+   return core_run_guarded(m, mgr, core_eval_inner, (void *)(uintptr_t)slot);
+}
+
+static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
+{
+   (void)arg;
+   bool more_commits = false;
+
+   for (unsigned ri = 0; ri < mgr->regions.count; ri++) {
+      core_rt_region_t *reg = mgr->regions.items[ri];
+      if (reg->n_pending_commits == 0)
+         continue;
+
+      const core_desc_view_t *d = &(reg->d);
+      const core_desc_hdr_t *h = d->hdr;
+      reg->st_nba_steps++;
+      reg->n_pending_commits = 0;
+
+      // 1. Commit pending FF banks
+      for (uint32_t b = 0; b < h->n_ff_banks; b++) {
+         if (!reg->ff_bank_pending[b])
+            continue;
+         reg->ff_bank_pending[b] = 0;
+
+         const core_desc_ff_bank_t *bk = &(d->ff_banks[b]);
+         memcpy(reg->state_a + bk->state_off, reg->next_a + bk->next_off,
+                bk->nwords * sizeof(uint64_t));
+         if (reg->ff_bank_4s[b]) {
+            memcpy(reg->state_b + bk->state_off, reg->next_b + bk->next_off,
+                   bk->nwords * sizeof(uint64_t));
+            xbit_put(reg->has_x, bk->x_bit, reg->ff_bank_has_x[b] != 0);
+         }
+         else if (unlikely(xbit_test(reg->has_x, bk->x_bit))) {
+            memset(reg->state_b + bk->state_off, 0,
+                   bk->nwords * sizeof(uint64_t));
+            xbit_clear(reg->has_x, bk->x_bit);
+         }
+      }
+
+      // 2. Commit pending memory write banks
+      for (uint32_t mb_i = 0; mb_i < h->n_mw_banks; mb_i++) {
+         if (!reg->mw_bank_pending[mb_i])
+            continue;
+         reg->mw_bank_pending[mb_i] = 0;
+
+         const core_desc_mw_bank_t *mb = &(d->mw_banks[mb_i]);
+         const bool was_4s = reg->mw_bank_4s[mb_i] != 0;
+
+         for (uint32_t k = 0; k < mb->mw_count; k++) {
+            const uint32_t mi = d->u32_pool[mb->mw_off + k];
+            const core_desc_memwr_t *mw = &(d->memwrs[mi]);
+            const uint32_t off = mw->next_off;
+            if (reg->next_a[off + 0] == 0)
+               continue;
+
+            const core_desc_mem_t *dm = &(d->mems[mw->mem_idx]);
+            const uint64_t addr = reg->next_a[off + 1];
+            assert(addr < dm->depth);
+
+            uint64_t *ma = reg->mem_a[mw->mem_idx] + (size_t)addr * dm->nwords;
+            uint64_t *mb_p = reg->mem_b[mw->mem_idx] + (size_t)addr * dm->nwords;
+            const uint64_t *da = reg->next_a + off + 2u;
+            const uint64_t *db = was_4s ? (reg->next_b + off + 2u) : NULL;
+            const bool ts = (dm->flags & CORE_IO_TWO_STATE) != 0;
+
+            if (mw->bit_lo == 0 && mw->bit_width == dm->width) {
+               memcpy(ma, da, dm->nwords * sizeof(uint64_t));
+               if (db != NULL && !ts)
+                  memcpy(mb_p, db, dm->nwords * sizeof(uint64_t));
+               else
+                  memset(mb_p, 0, dm->nwords * sizeof(uint64_t));
+            }
+            else {
+               insert_bits_words(ma, dm->nwords, da, mw->bit_lo, mw->bit_width);
+               insert_bits_words(mb_p, dm->nwords, ts ? NULL : db,
+                                 mw->bit_lo, mw->bit_width);
+            }
+            reg->st_memwr_commits++;
+         }
+      }
+
+      // 3. Apply pending async-reset domains (override FF commits if same step)
+      for (uint32_t ad_i = 0; ad_i < h->n_arst_domains; ad_i++) {
+         if (!reg->arst_pending[ad_i])
+            continue;
+         reg->arst_pending[ad_i] = 0;
+
+         const core_desc_arst_dom_t *ad = &(d->arst_domains[ad_i]);
+         for (uint32_t k = 0; k < ad->bank_count; k++) {
+            const uint32_t ab_i = d->u32_pool[ad->bank_off + k];
+            const core_desc_arst_bank_t *ab = &(d->arst_banks[ab_i]);
+            (void)call_unit_4s(reg, &(reg->arst_4s[ab_i]));
+            reg->st_arst_calls++;
+
+            // Recompute exact x_bit for every FF bank touched by this arst bank
+            for (uint32_t j = 0; j < ab->aff_ff_count; j++) {
+               const uint32_t bkid = d->u32_pool[ab->aff_ff_off + j];
+               const core_desc_ff_bank_t *bk = &(d->ff_banks[bkid]);
+               uint64_t acc = 0;
+               const uint64_t *bp = reg->state_b + bk->state_off;
+               for (uint32_t w = 0; w < bk->nwords; w++)
+                  acc |= bp[w];
+               xbit_put(reg->has_x, bk->x_bit, acc != 0);
+            }
+         }
+      }
+
+      // 4. Settle combinational logic & latches driven by newly committed state
+      eval_region_steps(reg, false);
+
+      // 5. Check derived clocks & derived async resets driven by committed FFs
+      if (check_clk_domains(reg, true)) {
+         reg->dirty = true;
+         mgr->any_dirty = true;
+      }
+      if (check_arst_domains(reg, true))
+         more_commits = true;
+
+      // 6. Publish changed outputs & materialised nets
+      (void)publish_region_outputs(m, reg);
+   }
+
+   mgr->any_commits = more_commits;
+   return true;
+}
+
+bool rt_svcore_commit(rt_model_t *m, rt_svcore_mgr_t *mgr)
+{
+   if (mgr == NULL || !mgr->any_commits)
+      return true;
+   return core_run_guarded(m, mgr, core_commit_inner, NULL);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Stats & Cleanup
+
+static bool core_rt_stats_enabled(void)
+{
+   const char *env = getenv("NVC_SV_CORE_STATS");
+   if (env != NULL && *env != '\0' && atoi(env) > 0)
+      return true;
+   return opt_get_int(OPT_RT_STATS) != 0;
+}
+
+void rt_svcore_print_stats(rt_svcore_mgr_t *mgr)
+{
+   if (mgr == NULL || mgr->stats_printed || !core_rt_stats_enabled())
+      return;
+   mgr->stats_printed = true;
+
+   uint64_t c2 = 0, c4 = 0, cb = 0;
+   uint64_t l2 = 0, l4 = 0, lb = 0;
+   uint64_t f2 = 0, f4 = 0, fb = 0;
+   uint64_t m2 = 0, m4 = 0, mb = 0;
+   uint64_t arst = 0, mwc = 0, act = 0, nba = 0, pub = 0;
+
+   for (unsigned i = 0; i < mgr->regions.count; i++) {
+      const core_rt_region_t *r = mgr->regions.items[i];
+      c2 += r->st_comb_2s;   c4 += r->st_comb_4s;   cb += r->st_comb_bails;
+      l2 += r->st_latch_2s;  l4 += r->st_latch_4s;  lb += r->st_latch_bails;
+      f2 += r->st_ff_2s;     f4 += r->st_ff_4s;     fb += r->st_ff_bails;
+      m2 += r->st_mw_2s;     m4 += r->st_mw_4s;     mb += r->st_mw_bails;
+      arst += r->st_arst_calls;
+      mwc  += r->st_memwr_commits;
+      act  += r->st_active_steps;
+      nba  += r->st_nba_steps;
+      pub  += r->st_out_publishes;
+   }
+
+   const uint64_t tot_2s = c2 + l2 + f2 + m2;
+   const uint64_t tot_4s = c4 + l4 + f4 + m4;
+   const double pct_2s = (tot_2s + tot_4s) > 0
+      ? 100.0 * (double)tot_2s / (double)(tot_2s + tot_4s) : 0.0;
+
+   printf("SVCORE-RT: regions=%u 2s_share=%.1f%% "
+          "comb=(2s=%"PRIu64" 4s=%"PRIu64" bails=%"PRIu64") "
+          "latch=(2s=%"PRIu64" 4s=%"PRIu64" bails=%"PRIu64") "
+          "ff=(2s=%"PRIu64" 4s=%"PRIu64" bails=%"PRIu64") "
+          "mw=(2s=%"PRIu64" 4s=%"PRIu64" bails=%"PRIu64" commits=%"PRIu64") "
+          "arst=%"PRIu64" active=%"PRIu64" nba=%"PRIu64" pub=%"PRIu64"\n",
+          mgr->regions.count, pct_2s,
+          c2, c4, cb, l2, l4, lb, f2, f4, fb, m2, m4, mb, mwc,
+          arst, act, nba, pub);
+   fflush(stdout);
+}
+
+void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
+{
+   if (mgr == NULL)
+      return;
+
+   for (unsigned i = 0; i < mgr->regions.count; i++) {
+      core_rt_region_t *reg = mgr->regions.items[i];
+      const core_desc_hdr_t *h = reg->d.hdr;
+      if (mgr->model != NULL) {
+         for (uint32_t k = 0; k < h->n_inputs; k++) {
+            if (reg->in_watches[k] != NULL)
+               watch_free(mgr->model, reg->in_watches[k]);
+         }
+      }
+      if (reg->mem_a != NULL) {
+         for (uint32_t k = 0; k < h->n_mems; k++) {
+            free(reg->mem_a[k]);
+            free(reg->mem_b[k]);
+         }
+         free(reg->mem_a);
+         free(reg->mem_b);
+      }
+      free(reg->desc_buf);
+      free(reg->state_a);
+      free(reg->state_b);
+      free(reg->next_a);
+      free(reg->next_b);
+      free(reg->in_has_x);
+      free(reg->in_dirty);
+      ACLEAR(reg->dirty_ins);
+      free(reg->in_sigs);
+      free(reg->in_watches);
+      free(reg->watch_ctxs);
+      free(reg->out_sigs);
+      free(reg->mat_sigs);
+      free(reg->mat_refs);
+      free(reg->comb_2s);
+      free(reg->comb_4s);
+      free(reg->latch_2s);
+      free(reg->latch_4s);
+      free(reg->ff_2s);
+      free(reg->ff_4s);
+      free(reg->mw_2s);
+      free(reg->mw_4s);
+      free(reg->arst_4s);
+      free(reg->prev_clk);
+      free(reg->prev_rst);
+      free(reg->clk_triggered);
+      free(reg->arst_pending);
+      free(reg->ff_bank_pending);
+      free(reg->ff_bank_4s);
+      free(reg->ff_bank_has_x);
+      free(reg->mw_bank_pending);
+      free(reg->mw_bank_4s);
+      free(reg);
+   }
+
+   ACLEAR(mgr->regions);
+   if (mgr->root_scopes != NULL) hset_free(mgr->root_scopes);
+   if (mgr->mat_map != NULL) shash_free(mgr->mat_map);
+   free(mgr);
+}

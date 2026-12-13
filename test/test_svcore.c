@@ -21,16 +21,21 @@
 #include "jit/jit-priv.h"
 #include "lib.h"
 #include "lower.h"
+#include "mir/mir-persist.h"
 #include "mir/mir-unit.h"
 #include "option.h"
 #include "phase.h"
 #include "rt/model.h"
+#include "rt/structs.h"
 #include "scan.h"
 #include "svcore/core-ir.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-phase.h"
+#include "vpi/vpi-model.h"
 
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static tree_t elab_vlog_src(const char *src, const char *top_name)
 {
@@ -836,6 +841,410 @@ START_TEST(test_svcore_emit_exec_seq_latch_mem_scc)
 }
 END_TEST
 
+static uint8_t read_u8_signal(rt_model_t *m, tree_t top_blk, const char *name)
+{
+   rt_scope_t *sc = find_scope(m, top_blk);
+   ck_assert_ptr_nonnull(sc);
+   rt_signal_t *sig = find_signal(sc, get_decl(top_blk, name), NULL);
+   ck_assert_ptr_nonnull(sig);
+   const uint8_t *p = signal_value(sig);
+   if (sig->shared.flags & SIG_F_PACKED2)
+      return p[0];
+   if (sig->shared.flags & SIG_F_PACKED4) {
+      ck_assert_uint_eq(p[sig->shared.size / 2], 0);
+      return p[0];
+   }
+   // 1-byte-per-bit MSB-first Verilog logic encoding (LOGIC_0=0, LOGIC_1=1)
+   uint8_t val = 0;
+   const uint32_t w = sig->shared.size;
+   for (uint32_t i = 0; i < w && i < 8; i++) {
+      ck_assert_uint_le(p[i], 1);
+      val = (uint8_t)((val << 1) | (p[i] & 1u));
+   }
+   return val;
+}
+
+START_TEST(test_svcore_rt_end_to_end)
+{
+   // End-to-end runtime test exercising:
+   // - comb logic, FF with enable, async reset
+   // - disjoint-slice FFs clocked through bypass clock-gate cells
+   // - BUFGCE-like latch + derived gated clock
+   // - write-first RAM
+   // - X -> 2-state recovery after reset
+   // - V_HIER_REF materialised internal net read from tb
+   const char *src =
+      "module clk_gate_bypass (\n"
+      "  input  logic clk_in,\n"
+      "  output logic clk_out\n"
+      ");\n"
+      "  assign clk_out = clk_in;\n"
+      "endmodule\n"
+      "\n"
+      "module bufgce_rt (\n"
+      "  input  logic I,\n"
+      "  input  logic CE,\n"
+      "  output logic O\n"
+      ");\n"
+      "  logic lat_en;\n"
+      "  always @(I or CE) begin\n"
+      "    if (!I) lat_en <= CE;\n"
+      "  end\n"
+      "  assign O = I && lat_en;\n"
+      "endmodule\n"
+      "\n"
+      "module wf_ram (\n"
+      "  input  logic       clk,\n"
+      "  input  logic [3:0] addr,\n"
+      "  input  logic [7:0] din,\n"
+      "  input  logic       we,\n"
+      "  output logic [7:0] dout\n"
+      ");\n"
+      "  logic [7:0] mem [15:0];\n"
+      "  always @(posedge clk) begin\n"
+      "    if (we) begin\n"
+      "      mem[addr] <= din;\n"
+      "      dout <= din;\n"
+      "    end else begin\n"
+      "      dout <= mem[addr];\n"
+      "    end\n"
+      "  end\n"
+      "endmodule\n"
+      "\n"
+      "module rt_dut (\n"
+      "  input  logic       clk,\n"
+      "  input  logic       rst_n,\n"
+      "  input  logic       ce,\n"
+      "  input  logic       we,\n"
+      "  input  logic [3:0] addr,\n"
+      "  input  logic [7:0] din,\n"
+      "  output logic [7:0] ram_out,\n"
+      "  output logic [7:0] pipe_out,\n"
+      "  output logic [7:0] split_out\n"
+      ");\n"
+      "  logic gclk, clk_lo, clk_hi;\n"
+      "  bufgce_rt u_bg (.I(clk), .CE(ce), .O(gclk));\n"
+      "  clk_gate_bypass u_cg0 (.clk_in(clk), .clk_out(clk_lo));\n"
+      "  clk_gate_bypass u_cg1 (.clk_in(clk), .clk_out(clk_hi));\n"
+      "\n"
+      "  wf_ram u_ram (.clk(gclk), .addr(addr), .din(din), .we(we), .dout(ram_out));\n"
+      "\n"
+      "  logic [7:0] pipe_q;\n"
+      "  always @(posedge clk or negedge rst_n) begin\n"
+      "    if (!rst_n)  pipe_q <= 8'h5a;\n"
+      "    else if (ce) pipe_q <= ram_out ^ 8'h0f;\n"
+      "  end\n"
+      "  assign pipe_out = pipe_q;\n"
+      "\n"
+      "  // Disjoint slices of one reg written in two processes via bypass clock gates\n"
+      "  logic [7:0] split_q;\n"
+      "  always @(posedge clk_lo or negedge rst_n) begin\n"
+      "    if (!rst_n) split_q[3:0] <= 4'h3;\n"
+      "    else        split_q[3:0] <= din[3:0];\n"
+      "  end\n"
+      "  always @(posedge clk_hi or negedge rst_n) begin\n"
+      "    if (!rst_n) split_q[7:4] <= 4'hc;\n"
+      "    else        split_q[7:4] <= din[7:4];\n"
+      "  end\n"
+      "  assign split_out = split_q;\n"
+      "endmodule\n"
+      "\n"
+      "module tb_rt;\n"
+      "  logic clk = 0, rst_n = 1, ce = 1, we = 0;\n"
+      "  logic [3:0] addr = 4'h0;\n"
+      "  logic [7:0] din = 8'hxx, ram_out, pipe_out, split_out;\n"
+      "  logic [7:0] err_cnt = 8'h00;\n"
+      "  logic       done = 1'b0;\n"
+      "\n"
+      "  rt_dut u_dut (\n"
+      "    .clk(clk), .rst_n(rst_n), .ce(ce), .we(we), .addr(addr), .din(din),\n"
+      "    .ram_out(ram_out), .pipe_out(pipe_out), .split_out(split_out)\n"
+      "  );\n"
+      "\n"
+      "  task automatic tick;\n"
+      "    begin #5 clk = 1; #5 clk = 0; end\n"
+      "  endtask\n"
+      "\n"
+      "  initial begin\n"
+      "    // 1. Before reset: pipe_out starts at X, din is X -> stays X\n"
+      "    #1;\n"
+      "    if (pipe_out !== 8'hxx) err_cnt = err_cnt + 1;\n"
+      "    if (tb_rt.u_dut.pipe_q !== 8'hxx) err_cnt = err_cnt + 1;\n"
+      "\n"
+      "    // 2. Assert async reset -> immediate known values (X -> 2s recovery)\n"
+      "    rst_n = 0; din = 8'h00;\n"
+      "    #2;\n"
+      "    if (pipe_out !== 8'h5a) err_cnt = err_cnt + 1;\n"
+      "    if (tb_rt.u_dut.pipe_q !== 8'h5a) err_cnt = err_cnt + 1;\n"
+      "    if (split_out !== 8'hc3) err_cnt = err_cnt + 1;\n"
+      "\n"
+      "    // 3. Release reset, write 0xa5 to addr 2 with ce=1 (write-first RAM)\n"
+      "    rst_n = 1; ce = 1; we = 1; addr = 4'h2; din = 8'ha5;\n"
+      "    tick();\n"
+      "    if (ram_out !== 8'ha5) err_cnt = err_cnt + 1;\n"
+      "    if (split_out !== 8'ha5) err_cnt = err_cnt + 1;\n"
+      "\n"
+      "    // 4. Write 0x3c to addr 5; pipe_q captures previous ram_out (0xa5 ^ 0x0f = 0xaa)\n"
+      "    we = 1; addr = 4'h5; din = 8'h3c;\n"
+      "    tick();\n"
+      "    if (ram_out !== 8'h3c) err_cnt = err_cnt + 1;\n"
+      "    if (pipe_out !== 8'haa) err_cnt = err_cnt + 1;\n"
+      "    if (tb_rt.u_dut.pipe_q !== 8'haa) err_cnt = err_cnt + 1;\n"
+      "    if (split_out !== 8'h3c) err_cnt = err_cnt + 1;\n"
+      "\n"
+      "    // 5. Gate clock off (ce=0): RAM and pipe_q hold despite addr/din change\n"
+      "    ce = 0; we = 0; addr = 4'h2; din = 8'h77;\n"
+      "    tick();\n"
+      "    if (ram_out !== 8'h3c) err_cnt = err_cnt + 1;\n"
+      "    if (pipe_out !== 8'haa) err_cnt = err_cnt + 1;\n"
+      "    if (split_out !== 8'h77) err_cnt = err_cnt + 1;\n"
+      "\n"
+      "    // 6. Re-enable clock (ce=1): read back addr 2 (0xa5), pipe_q gets 0x3c ^ 0x0f = 0x33\n"
+      "    ce = 1; we = 0; addr = 4'h2; din = 8'h91;\n"
+      "    tick();\n"
+      "    if (ram_out !== 8'ha5) err_cnt = err_cnt + 1;\n"
+      "    if (pipe_out !== 8'h33) err_cnt = err_cnt + 1;\n"
+      "    if (tb_rt.u_dut.pipe_q !== 8'h33) err_cnt = err_cnt + 1;\n"
+      "    if (split_out !== 8'h91) err_cnt = err_cnt + 1;\n"
+      "\n"
+      "    done = 1'b1;\n"
+      "    #1 $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, strlen(src), loc_file_ref("rt_e2e.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t m;
+   while ((m = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), m);
+      vlog_check(m);
+      fail_if_errors();
+      vlog_simp(m);
+   }
+
+   ident_t qual = ident_prefix(lib_name(lib_work()), ident_new("TB_RT"), '.');
+   object_t *obj = lib_get_generic(lib_work(), qual, NULL);
+   ck_assert_ptr_nonnull(obj);
+
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+
+   mir_context_t *mc = mir_context_new();
+   unit_registry_t *ur = unit_registry_new(mc);
+   jit_t *jit = jit_new(ur, mc);
+   vpi_context_t *vpi = vpi_context_new();
+   rt_model_t *model = model_new(jit, NULL);
+
+   object_t *tops[1] = { obj };
+   tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+   fail_if_errors();
+   ck_assert_ptr_nonnull(top);
+
+   core_design_t *d = svcore_get_design();
+   ck_assert_ptr_nonnull(d);
+   ck_assert_int_eq(d->regions.count, 1);
+   ck_assert(svcore_region_is_active(d->regions.items[0]));
+
+   vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+   model_reset(model);
+   model_run(model, UINT64_MAX);
+   fail_if_errors();
+
+   tree_t top_blk = tree_stmt(top, 0);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "done"), 1);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "err_cnt"), 0);
+
+   model_free(model);
+   vpi_context_free(vpi);
+   jit_free(jit);
+   unit_registry_free(ur);
+   mir_context_free(mc);
+   svcore_reset();
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+}
+END_TEST
+
+START_TEST(test_svcore_rt_multi_region_and_persist)
+{
+   // Tests:
+   // 1. Multi-region combinational/clock cascade (region B drives clock into region A)
+   // 2. Separate -e and -r via .elab.mir persistence (svcore_reset() + fresh mir_context + reheat)
+   // 3. Identical results in speculative 2-state and forced NVC_SV_CORE_4S=1 modes
+   const char *src =
+      "module clk_gen_reg (\n"
+      "  input  logic raw_clk,\n"
+      "  input  logic en,\n"
+      "  output logic div_clk\n"
+      ");\n"
+      "  logic q;\n"
+      "  always @(posedge raw_clk) begin\n"
+      "    if (!en) q <= 1'b0;\n"
+      "    else     q <= ~q;\n"
+      "  end\n"
+      "  assign div_clk = en ? raw_clk : q;\n"
+      "endmodule\n"
+      "\n"
+      "module counter_reg (\n"
+      "  input  logic       clk,\n"
+      "  input  logic       rst_n,\n"
+      "  output logic [7:0] cnt\n"
+      ");\n"
+      "  always @(posedge clk or negedge rst_n) begin\n"
+      "    if (!rst_n) cnt <= 8'h00;\n"
+      "    else        cnt <= cnt + 8'h01;\n"
+      "  end\n"
+      "endmodule\n"
+      "\n"
+      "module tb_persist;\n"
+      "  logic raw_clk = 0, rst_n = 1, en = 1;\n"
+      "  logic derived_clk;\n"
+      "  logic [7:0] cnt;\n"
+      "  logic [7:0] out_cnt = 8'h00;\n"
+      "  logic       done = 1'b0;\n"
+      "\n"
+      "  // Instantiate consumer BEFORE producer to test reverse-order region cascade\n"
+      "  counter_reg u_cnt (.clk(derived_clk), .rst_n(rst_n), .cnt(cnt));\n"
+      "  clk_gen_reg u_gen (.raw_clk(raw_clk), .en(en), .div_clk(derived_clk));\n"
+      "\n"
+      "  integer k;\n"
+      "  initial begin\n"
+      "    #2 rst_n = 0;\n"
+      "    #3 rst_n = 1;\n"
+      "    for (k = 0; k < 10; k = k + 1) begin\n"
+      "      #5 raw_clk = 1;\n"
+      "      #5 raw_clk = 0;\n"
+      "    end\n"
+      "    out_cnt = cnt;\n"
+      "    done = 1'b1;\n"
+      "    #1 $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const char *saved_elab_mir = getenv("NVC_ELAB_MIR");
+   char *saved_mir_copy LOCAL =
+      saved_elab_mir != NULL ? xstrdup(saved_elab_mir) : NULL;
+   const char *saved_4s = getenv("NVC_SV_CORE_4S");
+   char *saved_4s_copy LOCAL =
+      saved_4s != NULL ? xstrdup(saved_4s) : NULL;
+   unsetenv("NVC_ELAB_MIR");
+   unsetenv("NVC_SV_CORE_4S");
+
+   char workdir[128], libspec[160];
+   checked_sprintf(workdir, sizeof(workdir), "svcore_persist_%d", (int)getpid());
+   checked_sprintf(libspec, sizeof(libspec), "COREWORK:%s", workdir);
+
+   lib_t saved_work = lib_work();
+   lib_t wlib = lib_new(libspec);
+   lib_set_work(wlib);
+
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+
+   // Separate -e phase: elaborate and persist .elab.mir
+   mir_context_t *mc0 = mir_context_new();
+   unit_registry_t *ur0 = unit_registry_new(mc0);
+   jit_t *j0 = jit_new(ur0, mc0);
+   rt_model_t *m0 = model_new(j0, NULL);
+
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, strlen(src), loc_file_ref("persist.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t top_v = NULL;
+   for (;;) {
+      vlog_node_t vm = vlog_parse();
+      if (vm == NULL)
+         break;
+      lib_put_vlog(wlib, vm);
+      vlog_check(vm);
+      vlog_simp(vm);
+      top_v = vm;
+   }
+   ck_assert_ptr_nonnull(top_v);
+   fail_if_errors();
+   lib_save(wlib);
+
+   object_t *tops[1] = { vlog_to_object(top_v) };
+   tree_t e = elab(tops, 1, j0, ur0, mc0, NULL, NULL, m0);
+   ck_assert_ptr_nonnull(e);
+   fail_if_errors();
+
+   core_design_t *d0 = svcore_get_design();
+   ck_assert_ptr_nonnull(d0);
+   ck_assert_int_eq(d0->regions.count, 2);
+
+   lib_put(wlib, e);
+   lib_save(wlib);
+   ck_assert(mir_persist_write(wlib, e, mc0));
+
+   model_free(m0);
+   jit_free(j0);
+   unit_registry_free(ur0);
+   mir_context_free(mc0);
+   vlog_lower_forget_context();
+   svcore_reset();   // Simulate brand-new -r process with no AST/DFG state!
+
+   // Separate -r phase: run once in 2s speculative mode and once in 4s mode
+   for (int pass = 0; pass < 2; pass++) {
+      if (pass == 0)
+         unsetenv("NVC_SV_CORE_4S");
+      else
+         setenv("NVC_SV_CORE_4S", "1", 1);
+
+      mir_context_t *mc1 = mir_context_new();
+      unit_registry_t *ur1 = unit_registry_new(mc1);
+      jit_t *j1 = jit_new(ur1, mc1);
+      vpi_context_t *vpi1 = vpi_context_new();
+      rt_model_t *m1 = model_new(j1, NULL);
+
+      reheat(e, ur1, mc1, NULL, m1);
+      fail_if_errors();
+
+      mir_persist_stats_t pstats = {};
+      mir_persist_get_stats(mc1, &pstats);
+      ck_assert(pstats.loaded);
+
+      vpi_context_initialise(vpi1, e, m1, j1, 0, NULL);
+      model_reset(m1);
+      model_run(m1, UINT64_MAX);
+      fail_if_errors();
+
+      tree_t top_blk = tree_stmt(e, 0);
+      ck_assert_uint_eq(read_u8_signal(m1, top_blk, "done"), 1);
+      ck_assert_uint_eq(read_u8_signal(m1, top_blk, "out_cnt"), 10);
+
+      model_free(m1);
+      vpi_context_free(vpi1);
+      jit_free(j1);
+      unit_registry_free(ur1);
+      mir_context_free(mc1);
+      vlog_lower_forget_context();
+      svcore_reset();
+   }
+
+   lib_set_work(saved_work);
+   lib_destroy(wlib);
+   lib_free(wlib);
+
+   if (saved_mir_copy != NULL)
+      setenv("NVC_ELAB_MIR", saved_mir_copy, 1);
+   else
+      unsetenv("NVC_ELAB_MIR");
+   if (saved_4s_copy != NULL)
+      setenv("NVC_SV_CORE_4S", saved_4s_copy, 1);
+   else
+      unsetenv("NVC_SV_CORE_4S");
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -846,6 +1255,8 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_sched_scc_and_partition);
    tcase_add_test(tc, test_svcore_emit_exec_ops_and_4state);
    tcase_add_test(tc, test_svcore_emit_exec_seq_latch_mem_scc);
+   tcase_add_test(tc, test_svcore_rt_end_to_end);
+   tcase_add_test(tc, test_svcore_rt_multi_region_and_persist);
    suite_add_tcase(s, tc);
 
    return s;

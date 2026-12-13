@@ -1,5 +1,7 @@
 lib_libnvc_a_SOURCES += \
 	src/svcore/core-ir.h \
+	src/svcore/core-rt.h \
 	src/svcore/core-build.c \
 	src/svcore/core-sched.c \
-	src/svcore/core-emit.c
+	src/svcore/core-emit.c \
+	src/svcore/core-rt.c

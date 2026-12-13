@@ -28,6 +28,7 @@
 #include "rt/model.h"
 #include "rt/mspace.h"
 #include "rt/structs.h"
+#include "svcore/core-rt.h"
 #include "tree.h"
 #include "type.h"
 #include "vlog/vlog-node.h"
@@ -1419,6 +1420,20 @@ static void bind_hier_ref(vlog_node_t v, jit_handle_t scope,
    else if (!vlog_has_ref(v) || (vlog_kind(vlog_ref(v)) != V_FUNC_DECL
                                  && vlog_kind(vlog_ref(v)) != V_TASK_DECL))
       b = vlog_hier_target_block(b, vlog_ident(v));
+
+   void *core_ptr = rt_svcore_hier_var(m, b, vlog_ident(v));
+   if (core_ptr != NULL) {
+      args[0].pointer = core_ptr;
+      if (expect > 0) {
+         sig_shared_t *ss = *(sig_shared_t **)core_ptr;
+         rt_signal_t *sig = container_of(ss, rt_signal_t, shared);
+         if (signal_width(sig) != expect)
+            jit_msg(vlog_loc(v), DIAG_FATAL, "sorry, an inout port connected to "
+                    "a hierarchical name of a different width is not supported");
+      }
+      hier_cache_put(m, v, orig_s, is_net, core_ptr);
+      return;
+   }
 
    tree_t h = tree_decl(b, 0);
    assert(tree_kind(h) == T_HIER);

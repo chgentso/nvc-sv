@@ -1,0 +1,79 @@
+//
+//  Copyright (C) 2026  Nick Gasson
+//
+//  This program is free software: you can redistribute it and/or modify
+//  it under the terms of the GNU General Public License as published by
+//  the Free Software Foundation, either version 3 of the License, or
+//  (at your option) any later version.
+//
+//  This program is distributed in the hope that it will be useful,
+//  but WITHOUT ANY WARRANTY; without even the implied warranty of
+//  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+//  GNU General Public License for more details.
+//
+//  You should have received a copy of the GNU General Public License
+//  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+//
+
+#ifndef _SVCORE_CORE_RT_H
+#define _SVCORE_CORE_RT_H
+
+#include "prim.h"
+#include "ident.h"
+#include "rt/model.h"
+#include "rt/structs.h"
+#include "svcore/core-ir.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct _rt_svcore_mgr rt_svcore_mgr_t;
+
+typedef enum {
+   SVCORE_SLOT_UPDATE,
+   SVCORE_SLOT_PROCESS,
+} svcore_slot_t;
+
+typedef enum {
+   SVCORE_BIND_INPUT  = 0,
+   SVCORE_BIND_OUTPUT = 1,
+   SVCORE_BIND_MAT    = 2,
+} svcore_bind_kind_t;
+
+// Descriptor serialization (build time -> embedded MIR const array)
+void *svcore_build_desc(const core_region_t *r, size_t *out_size);
+
+// Model accessor & watch helper (model.c)
+rt_svcore_mgr_t **rt_svcore_model_ref(rt_model_t *m);
+void watch_set_inline_svcore(rt_watch_t *w, bool enable);
+
+// Lifecycle
+void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr);
+void rt_svcore_print_stats(rt_svcore_mgr_t *mgr);
+
+// Registration intrinsics (called from lowered root block MIR via jit-intrin.c)
+void *x_svcore_register(const void *desc_blob, size_t size);
+void x_svcore_bind(void *reg_ptr, uint32_t kind, uint32_t idx,
+                   sig_shared_t *ss, int32_t offset);
+
+// Scope & hierarchical reference queries (reheat.c, ename.c)
+bool rt_svcore_is_root_scope(rt_model_t *m, rt_scope_t *s);
+void *rt_svcore_hier_var(rt_model_t *m, tree_t block, ident_t name);
+
+// Inline input watch callback (model.c)
+void rt_svcore_input_watch(rt_model_t *m, rt_watch_t *w);
+
+// Time-zero reset hooks (model.c)
+void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr);
+bool rt_svcore_eval_reset(rt_model_t *m, rt_svcore_mgr_t *mgr, bool first,
+                          bool *progress);
+void rt_svcore_mark_reset_edges(rt_svcore_mgr_t *mgr);
+
+// Delta-cycle hooks (model.c)
+bool rt_svcore_has_dirty(const rt_svcore_mgr_t *mgr);
+bool rt_svcore_has_commits(const rt_svcore_mgr_t *mgr);
+bool rt_svcore_eval(rt_model_t *m, rt_svcore_mgr_t *mgr, svcore_slot_t slot);
+bool rt_svcore_commit(rt_model_t *m, rt_svcore_mgr_t *mgr);
+
+#endif  // _SVCORE_CORE_RT_H

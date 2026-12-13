@@ -30,6 +30,7 @@
 #include "rt/tcheckstage.h"
 #include "rt/structs.h"
 #include "rt/sva.h"
+#include "svcore/core-rt.h"
 #include "svsim/svsim-rt.h"
 #include "thirdparty/svrand.h"
 #include "vpi/vpi-model.h"
@@ -5244,6 +5245,22 @@ static void svsim_finish(jit_func_t *func, jit_anchor_t *caller,
    args[0].integer = 0;
 }
 
+static void svcore_register(jit_func_t *func, jit_anchor_t *caller,
+                            jit_scalar_t *args, tlab_t *tlab)
+{
+   args[0].pointer = x_svcore_register(args[0].pointer,
+                                       (size_t)args[1].integer);
+}
+
+static void svcore_bind(jit_func_t *func, jit_anchor_t *caller,
+                        jit_scalar_t *args, tlab_t *tlab)
+{
+   x_svcore_bind(args[0].pointer, (uint32_t)args[1].integer,
+                 (uint32_t)args[2].integer, args[3].pointer,
+                 (int32_t)args[4].integer);
+   args[0].integer = 0;
+}
+
 static void path_stage_new(jit_func_t *func, jit_anchor_t *caller,
                            jit_scalar_t *args, tlab_t *tlab)
 {
@@ -7630,6 +7647,7 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       svsim_chunk_i = NULL, svsim_touch_i = NULL, svsim_glitch_i = NULL,
       svsim_delay_i = NULL, svsim_link_i = NULL, svsim_link_const_i = NULL,
       svsim_nba_delay_i = NULL,
+      svcore_register_i = NULL, svcore_bind_i = NULL,
       path_stage_new_i = NULL, path_stage_add_src_i = NULL,
       path_stage_add_dst_i = NULL, path_stage_set_cond_i = NULL,
       path_stage_finish_i = NULL,
@@ -7704,6 +7722,8 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
          svsim_nba_delay_i  = ident_new("__svsim_nba_delay");
          svsim_link_i       = ident_new("__svsim_link");
          svsim_link_const_i = ident_new("__svsim_link_const");
+         svcore_register_i  = ident_new("__svcore_register");
+         svcore_bind_i      = ident_new("__svcore_bind");
          path_stage_new_i      = ident_new("__nvc_path_stage_new");
          path_stage_add_src_i  = ident_new("__nvc_path_stage_add_src");
          path_stage_add_dst_i  = ident_new("__nvc_path_stage_add_dst");
@@ -7787,6 +7807,10 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       return svsim_link;
    else if (name == svsim_link_const_i)
       return svsim_link_const;
+   else if (name == svcore_register_i)
+      return svcore_register;
+   else if (name == svcore_bind_i)
+      return svcore_bind;
    else if (name == path_stage_new_i)
       return path_stage_new;
    else if (name == path_stage_add_src_i)

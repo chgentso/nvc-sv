@@ -30,6 +30,8 @@
 #include "option.h"
 #include "phase.h"
 #include "rt/model.h"
+#include "svcore/core-ir.h"
+#include "svcore/core-rt.h"
 #include "svsim/svsim-auto.h"
 #include "svsim/svsim-lower.h"
 #include "svsim/svsim-plan.h"
@@ -308,6 +310,12 @@ static void reheat_lower_verilog(tree_t b, const reheat_ctx_t *parent,
 
    vlog_node_t body = tree_vlog(tree_ref(hier));
 
+   if (svcore_is_region_root(b)) {
+      vlog_lower_block(parent->mir, parent_cloned, b);
+      hset_insert(parent->lowered_blocks, b);
+      return;
+   }
+
    if (!hset_contains(parent->instances, body)) {
       reheat_lower_vlog_instance(parent, body, parent_cloned, b,
                                  tree_ident(hier));
@@ -363,6 +371,16 @@ static void reheat_collect_verilog(tree_t b, ident_t parent_cloned,
       return;
 
    vlog_node_t body = tree_vlog(tree_ref(hier));
+
+   if (svcore_is_region_root(b)) {
+      reheat_blk_t blk = {
+         .b             = b,
+         .parent_cloned = parent_cloned,
+         .inst_idx      = -1,
+      };
+      APUSH(col->blocks, blk);
+      return;
+   }
 
    int inst_idx = -1;
    if (!hset_contains(col->seen_bodies, body)) {
@@ -682,7 +700,8 @@ static void reheat_lower_verilog_all(tree_t top, int ntops,
             vlog_lower_instance_finish(item->lower, item->parent_cloned);
          hset_insert(ctx->instances, item->body);
       }
-      if (!vlog_try_leaf_desc(ctx->mir, blk->parent_cloned, blk->b))
+      if (svcore_is_region_root(blk->b)
+          || !vlog_try_leaf_desc(ctx->mir, blk->parent_cloned, blk->b))
          vlog_lower_block(ctx->mir, blk->parent_cloned, blk->b);
       hset_insert(ctx->lowered_blocks, blk->b);
    }
@@ -727,10 +746,12 @@ static void reheat_block(tree_t b, const reheat_ctx_t *parent)
          const bool have_blk = mir_contains_unit(ctx.mir, ctx.dotted)
             || mir_has_leaf_desc(ctx.mir, ctx.dotted);
 
-         if (!have_inst && !hset_contains(ctx.instances, body)) {
-            reheat_lower_vlog_instance(&ctx, body, parent->cloned, b,
-                                       ctx.dotted);
-            hset_insert(ctx.instances, body);
+         if (!have_inst && !have_blk && !hset_contains(ctx.instances, body)) {
+            if (!svcore_is_region_root(b)) {
+               reheat_lower_vlog_instance(&ctx, body, parent->cloned, b,
+                                          ctx.dotted);
+               hset_insert(ctx.instances, body);
+            }
          }
          else if (have_inst && !hset_contains(ctx.instances, body)) {
             // The analysis needs the direction of the ports of each child
@@ -753,7 +774,7 @@ static void reheat_block(tree_t b, const reheat_ctx_t *parent)
          }
 
          if (!have_blk) {
-            if (reheat_is_vhdl_shim(b)
+            if (reheat_is_vhdl_shim(b) || svcore_is_region_root(b)
                 || !vlog_try_leaf_desc(ctx.mir, parent->cloned, b))
                vlog_lower_block(ctx.mir, parent->cloned, b);
          }
@@ -776,6 +797,9 @@ static void reheat_block(tree_t b, const reheat_ctx_t *parent)
    }
 
    ctx.scope = create_scope(ctx.model, b, parent->scope);
+
+   if (rt_svcore_is_root_scope(ctx.model, ctx.scope))
+      return;
 
    const int nstmts = tree_stmts(b);
    for (int i = 0; i < nstmts; i++) {
@@ -1367,6 +1391,8 @@ void reheat(tree_t top, unit_registry_t *ur, mir_context_t *mc,
 
    vlog_island_lower_lazy_gen(true);
    vlog_island_lower_reset_thread_kept_arena();
+
+   svcore_prepare_design(top, mc, cover);
 
    reheat_lower_verilog_all(top, ntops, &ctx, opt_get_int(OPT_LOWER_THREADS));
 

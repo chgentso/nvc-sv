@@ -199,6 +199,15 @@ typedef struct {
 } core_vert_t;
 
 typedef struct {
+   int32_t     raw_nid;       // First net id (base_net_id if scalarised unpacked)
+   uint32_t    nelems;        // 1 for scalar/packed, depth for unpacked/mem
+   bool        is_mem;
+   bool        is_scalarised;
+   tree_t      block;
+   vlog_node_t decl;
+} core_mat_t;
+
+typedef struct {
    int32_t          id;
    tree_t           root_block;
    ident_t          root_name;
@@ -215,6 +224,9 @@ typedef struct {
    A(core_opaque_t) opaques;
    A(int32_t)       inputs;
    A(int32_t)       outputs;
+   A(vlog_node_t)   input_ports;   // V_PORT_DECL parallel to inputs
+   A(vlog_node_t)   output_ports;  // V_PORT_DECL parallel to outputs
+   A(core_mat_t)    mat_nets;      // Materialised nets targeted by V_HIER_REF
 
    // Stats populated during flattening
    uint32_t         n_collapsed_nets;
@@ -429,6 +441,12 @@ core_design_t *svcore_build_regions(tree_t top);
 core_design_t *svcore_get_design(void);
 void svcore_reset(void);
 const char *core_op_name(core_op_t op);
+
+bool svcore_is_enabled(cover_data_t *cover);
+bool svcore_region_is_active(const core_region_t *r);
+core_region_t *svcore_find_region_by_root(tree_t block);
+bool svcore_is_region_root(tree_t block);
+void svcore_prepare_design(tree_t top, mir_context_t *mc, cover_data_t *cover);
 
 // core-sched.c
 bool svcore_schedule_region(core_region_t *r);
