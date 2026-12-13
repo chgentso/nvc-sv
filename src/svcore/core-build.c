@@ -2787,22 +2787,30 @@ static int32_t emit_binary(flat_ctx_t *fc, core_op_t op, int32_t a_v,
          return both_def ? emit_const_u64(fc, width, (aa * ba) & m, 0, is_signed)
                          : emit_const_u64(fc, width, m, m, is_signed);
       case CORE_OP_DIV:
-         if (!both_def || ba == 0)
-            return emit_const_u64(fc, width, m, m, is_signed);
+         if (!both_def || ba == 0) {
+            const uint64_t f = fc->r->two_state_mode ? 0u : m;
+            return emit_const_u64(fc, width, f, f, is_signed);
+         }
          if (is_signed) {
             const int64_t sa = sext64(aa, aw), sb = sext64(ba, aw);
-            if (sb == 0 || (sa == INT64_MIN && sb == -1))
-               return emit_const_u64(fc, width, m, m, is_signed);
+            if (sb == 0 || (sa == INT64_MIN && sb == -1)) {
+               const uint64_t f = fc->r->two_state_mode ? 0u : m;
+               return emit_const_u64(fc, width, f, f, is_signed);
+            }
             return emit_const_u64(fc, width, (uint64_t)(sa / sb) & m, 0, true);
          }
          return emit_const_u64(fc, width, (aa / ba) & m, 0, false);
       case CORE_OP_MOD:
-         if (!both_def || ba == 0)
-            return emit_const_u64(fc, width, m, m, is_signed);
+         if (!both_def || ba == 0) {
+            const uint64_t f = fc->r->two_state_mode ? 0u : m;
+            return emit_const_u64(fc, width, f, f, is_signed);
+         }
          if (is_signed) {
             const int64_t sa = sext64(aa, aw), sb = sext64(ba, aw);
-            if (sb == 0 || (sa == INT64_MIN && sb == -1))
-               return emit_const_u64(fc, width, m, m, is_signed);
+            if (sb == 0 || (sa == INT64_MIN && sb == -1)) {
+               const uint64_t f = fc->r->two_state_mode ? 0u : m;
+               return emit_const_u64(fc, width, f, f, is_signed);
+            }
             return emit_const_u64(fc, width, (uint64_t)(sa % sb) & m, 0, true);
          }
          return emit_const_u64(fc, width, (aa % ba) & m, 0, false);
@@ -2828,12 +2836,16 @@ static int32_t emit_binary(flat_ctx_t *fc, core_op_t op, int32_t a_v,
          }
          break;
       case CORE_OP_EQ:
+         if (((aa ^ ba) & ~(ab | bb)) != 0)
+            return fc->v_const0_1;
          if (both_def)
-            return (aa == ba) ? fc->v_const1_1 : fc->v_const0_1;
+            return fc->v_const1_1;
          return emit_const_u64(fc, 1, 1, 1, false);
       case CORE_OP_NEQ:
+         if (((aa ^ ba) & ~(ab | bb)) != 0)
+            return fc->v_const1_1;
          if (both_def)
-            return (aa != ba) ? fc->v_const1_1 : fc->v_const0_1;
+            return fc->v_const0_1;
          return emit_const_u64(fc, 1, 1, 1, false);
       case CORE_OP_CEQ:
          return (aa == ba && ab == bb) ? fc->v_const1_1 : fc->v_const0_1;
@@ -4225,10 +4237,12 @@ static int32_t lower_expr(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
    case V_PART_SELECT:
    case V_MEMBER_REF:
       {
+         uint32_t sw = 0;
+         bool ssg = false;
+         expr_self_type(fc, env, e, &sw, &ssg);
          int32_t v = lower_select_read(fc, env, ssa, e);
          if (ctx_w > 0)
-            v = emit_resize(fc, v, ctx_w,
-                            ctx_signed && fc->r->verts.items[v].is_signed);
+            v = emit_resize(fc, v, ctx_w, ctx_signed && ssg);
          return v;
       }
 
