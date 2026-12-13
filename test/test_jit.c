@@ -2816,7 +2816,6 @@ static jit_handle_t build_vec2_mask_unit(jit_t *j, const char *name)
    mir_type_t t_i64 = mir_int_type(mu, INT64_MIN, INT64_MAX);
    mir_type_t t_u8  = mir_int_type(mu, 0, 255);
    mir_type_t t_v8  = mir_vec2_type(mu, 8, false);
-   mir_type_t t_v1  = mir_vec2_type(mu, 1, false);
    mir_set_result(mu, t_i64);
 
    mir_add_param(mu, mir_context_type(mu, ident_new("WORK")), MIR_NULL_STAMP,
@@ -2832,27 +2831,27 @@ static jit_handle_t build_vec2_mask_unit(jit_t *j, const char *name)
    mir_value_t c_ff   = mir_const_vec(mu, t_v8, 0xff, 0);
 
    // Bit 0: LOG_EQ(0x100 masked to 8b, 0) == 1
-   mir_value_t b0 = mir_build_binary(mu, MIR_VEC_LOG_EQ, t_v1, v_zero, c_zero);
+   mir_value_t b0 = mir_build_binary(mu, MIR_VEC_LOG_EQ, t_v8, v_zero, c_zero);
    // Bit 1: LOG_NEQ(0x100 masked to 8b, 0) == 0
-   mir_value_t b1 = mir_build_binary(mu, MIR_VEC_LOG_NEQ, t_v1, v_zero, c_zero);
+   mir_value_t b1 = mir_build_binary(mu, MIR_VEC_LOG_NEQ, t_v8, v_zero, c_zero);
    // Bit 2: LOG_OR(v_zero, 0) == 0
-   mir_value_t b2 = mir_build_binary(mu, MIR_VEC_LOG_OR, t_v1, v_zero, c_zero);
+   mir_value_t b2 = mir_build_binary(mu, MIR_VEC_LOG_OR, t_v8, v_zero, c_zero);
    // Bit 3: LOG_AND(v_zero, 1) == 0
-   mir_value_t b3 = mir_build_binary(mu, MIR_VEC_LOG_AND, t_v1, v_zero, c_one);
+   mir_value_t b3 = mir_build_binary(mu, MIR_VEC_LOG_AND, t_v8, v_zero, c_one);
    // Bit 4: SRL(v_zero, 1) == 0 -> LOG_EQ(..., 0) == 1
    mir_value_t srl = mir_build_binary(mu, MIR_VEC_SRL, t_v8, v_zero, c_one);
-   mir_value_t b4 = mir_build_binary(mu, MIR_VEC_LOG_EQ, t_v1, srl, c_zero);
+   mir_value_t b4 = mir_build_binary(mu, MIR_VEC_LOG_EQ, t_v8, srl, c_zero);
    // Bit 5: LT(v_zero, 1) == 1
-   mir_value_t b5 = mir_build_binary(mu, MIR_VEC_LT, t_v1, v_zero, c_one);
+   mir_value_t b5 = mir_build_binary(mu, MIR_VEC_LT, t_v8, v_zero, c_one);
    // Bit 6: unary LOG_NOT(v_zero) == 1
-   mir_value_t b6 = mir_build_unary(mu, MIR_VEC_LOG_NOT, t_v1, v_zero);
+   mir_value_t b6 = mir_build_unary(mu, MIR_VEC_LOG_NOT, t_v8, v_zero);
    // Bit 7: unary BIT_OR(v_zero) == 0
-   mir_value_t b7 = mir_build_unary(mu, MIR_VEC_BIT_OR, t_v1, v_zero);
+   mir_value_t b7 = mir_build_unary(mu, MIR_VEC_BIT_OR, t_v8, v_zero);
    // Bit 8: unary BIT_AND(BIT_NOT(v_zero)) == 1 (all 8 bits 1)
    mir_value_t inv = mir_build_unary(mu, MIR_VEC_BIT_NOT, t_v8, v_zero);
-   mir_value_t b8 = mir_build_unary(mu, MIR_VEC_BIT_AND, t_v1, inv);
+   mir_value_t b8 = mir_build_unary(mu, MIR_VEC_BIT_AND, t_v8, inv);
    // Bit 9: LOG_EQ(inv, 0xff) == 1
-   mir_value_t b9 = mir_build_binary(mu, MIR_VEC_LOG_EQ, t_v1, inv, c_ff);
+   mir_value_t b9 = mir_build_binary(mu, MIR_VEC_LOG_EQ, t_v8, inv, c_ff);
 
    mir_value_t bits[10] = { b0, b1, b2, b3, b4, b5, b6, b7, b8, b9 };
    mir_value_t acc = mir_const(mu, t_i64, 0);
