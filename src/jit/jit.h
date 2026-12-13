@@ -79,6 +79,8 @@ jit_t *jit_new(unit_registry_t *ur, mir_context_t *mc);
 void jit_free(jit_t *j);
 jit_handle_t jit_compile(jit_t *j, ident_t name);
 jit_handle_t jit_lazy_compile(jit_t *j, ident_t name);
+unsigned jit_precompile(jit_t *j, const ident_t *names, unsigned count,
+                        unsigned nworkers, bool hot_only, unsigned *hits);
 void jit_mark_run_once(jit_t *j, jit_handle_t handle);
 void jit_release_run_once(jit_t *j, jit_handle_t handle, bool free_mir);
 void jit_release_instance_inits(jit_t *j, bool free_mir);

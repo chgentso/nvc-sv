@@ -67,6 +67,7 @@ with a small example.
   cores under a VHDL top in the Mock Turtle bench) in the RTL islands although svsim would use 0.94 of the
   instructions, and cv32e40p (1183 processes, 3 clock groups) stays in the islands because svsim needs 1.65x its
   instructions there.
+- `--sv-engine=core` compile reuse: partition boundaries and state offsets are global, so a one-line edit in one module changes the cache key of about 40% of the units on C906 (583 of 917 keep their key) although 915 keep their shape; stable partitioning and a stable state layout are needed for incremental recompiles. Identical repeated subtrees (C910: 59% distinct by content, 46% by shape) would need a base-pointer argument per unit.
 - `--sv-engine=core` (opt-in static-scheduled SystemVerilog engine, Stage 1) has the following follow-up items
   planned for Stage 2:
   - observability and coexistence: waveform dumping (`--wave`), `--access=full`, VPI/VHPI access and

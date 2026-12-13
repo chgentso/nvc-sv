@@ -24,6 +24,7 @@
 #include "mir/mir-unit.h"
 #include "option.h"
 #include "svcore/core-ir.h"
+#include "thread.h"
 #include "tree.h"
 #include "vlog/vlog-node.h"
 
@@ -97,6 +98,15 @@ typedef struct {
    mir_value_t          any_b_chg;     // Accumulated XOR of old_b vs new_b (_4s)
    uint32_t             n_chg_groups;  // 0 = scalar any_chg, 1..32 = per-group mask
    mir_value_t          chg_grp[CORE_MAX_CHG_GROUPS];
+
+   // Census of shareable units (NVC_SV_CORE_CENSUS): the second pass over a
+   // unit numbers state accesses by first use instead of by offset
+   bool                 census;
+   bool                 norm;
+   uint64_t            *rank_key;
+   uint32_t            *rank_val;
+   uint32_t             rank_cap;
+   uint32_t             rank_n;
 
    // Pool of mir_value_t slices allocated during one unit
    mv_pool_t           *pools;
@@ -348,9 +358,47 @@ static inline mir_value_t or_bool(emit_ctx_t *ec, mir_value_t a, mir_value_t b)
    return mir_build_or(ec->mu, a, b);
 }
 
+static uint32_t census_rank(emit_ctx_t *ec, mir_value_t base, uint32_t off)
+{
+   if (ec->rank_n * 2 >= ec->rank_cap) {
+      const uint32_t ncap = MAX(1024u, ec->rank_cap * 2);
+      uint64_t *nk = xcalloc_array(ncap, sizeof(uint64_t));
+      uint32_t *nv = xcalloc_array(ncap, sizeof(uint32_t));
+      for (uint32_t i = 0; i < ec->rank_cap; i++) {
+         if (ec->rank_val[i] == 0)
+            continue;
+         uint32_t h = (uint32_t)(ec->rank_key[i] * UINT64_C(0x9e3779b97f4a7c15) >> 40)
+            & (ncap - 1);
+         while (nv[h] != 0)
+            h = (h + 1) & (ncap - 1);
+         nk[h] = ec->rank_key[i];
+         nv[h] = ec->rank_val[i];
+      }
+      free(ec->rank_key);
+      free(ec->rank_val);
+      ec->rank_key = nk;
+      ec->rank_val = nv;
+      ec->rank_cap = ncap;
+   }
+
+   const uint64_t key = ((uint64_t)base.bits << 32) | off;
+   uint32_t h = (uint32_t)(key * UINT64_C(0x9e3779b97f4a7c15) >> 40)
+      & (ec->rank_cap - 1);
+   while (ec->rank_val[h] != 0) {
+      if (ec->rank_key[h] == key)
+         return ec->rank_val[h];
+      h = (h + 1) & (ec->rank_cap - 1);
+   }
+   ec->rank_key[h] = key;
+   ec->rank_val[h] = ++ec->rank_n;
+   return ec->rank_n;
+}
+
 static inline mir_value_t ptr_at(emit_ctx_t *ec, mir_value_t base, uint32_t off)
 {
-   if (off == 0)
+   if (unlikely(ec->norm))
+      off = census_rank(ec, base, off);
+   else if (off == 0)
       return base;
    return mir_build_array_ref(ec->mu, base, mir_const(ec->mu, ec->t_offset, off));
 }
@@ -2707,6 +2755,52 @@ static mir_value_t pack_chg_groups_u64(emit_ctx_t *ec)
    return u64_or(ec, grp_mask, bit1);
 }
 
+
+typedef struct {
+   uint8_t  digest[32];
+   uint32_t nodes;
+} census_rec_t;
+
+static A(census_rec_t) census_exact = AINIT;
+static A(census_rec_t) census_norm = AINIT;
+
+static void census_note(emit_ctx_t *ec, uint32_t nnodes)
+{
+   census_rec_t r = { .nodes = nnodes };
+   bool has_loci;
+   if (!mir_unit_cache_hash_loci(ec->mu, r.digest, NULL, NULL, &has_loci))
+      return;
+   if (ec->norm)
+      APUSH(census_norm, r);
+   else
+      APUSH(census_exact, r);
+}
+
+static int census_cmp(const void *a, const void *b)
+{
+   return memcmp(((const census_rec_t *)a)->digest,
+                 ((const census_rec_t *)b)->digest, 32);
+}
+
+static unsigned census_report(const char *what, census_rec_t *v, unsigned n)
+{
+   qsort(v, n, sizeof(census_rec_t), census_cmp);
+   unsigned distinct = 0;
+   uint64_t nodes = 0, dnodes = 0;
+   for (unsigned i = 0; i < n; i++) {
+      nodes += v[i].nodes;
+      if (i == 0 || memcmp(v[i].digest, v[i - 1].digest, 32) != 0) {
+         distinct++;
+         dnodes += v[i].nodes;
+      }
+   }
+   printf("SVCORE-CENSUS: %s units=%u distinct=%u (%.1f%%) nodes=%"PRIu64
+          " distinct_nodes=%"PRIu64" (%.1f%%)\n", what, n, distinct,
+          n ? 100.0 * distinct / n : 0.0, nodes, dnodes,
+          nodes ? 100.0 * (double)dnodes / (double)nodes : 0.0);
+   return distinct;
+}
+
 static uint32_t finish_unit(emit_ctx_t *ec)
 {
    mir_unit_t *mu = ec->mu;
@@ -2772,7 +2866,15 @@ static uint32_t finish_unit(emit_ctx_t *ec)
    for (unsigned b = 0; b < nb; b++)
       nnodes += mir_count_nodes(mu, mir_get_block(mu, b));
 
-   mir_put_unit(ec->mc, mu);
+   if (ec->census)
+      census_note(ec, nnodes);
+   if (ec->norm) {
+      mir_unit_free(mu);
+      ec->rank_n = 0;
+      memset(ec->rank_val, 0, (size_t)ec->rank_cap * sizeof(uint32_t));
+   }
+   else
+      mir_put_unit(ec->mc, mu);
    ec->mu = NULL;
    pool_reset(ec);
    return nnodes;
@@ -2795,7 +2897,15 @@ static uint32_t finish_mw_unit(emit_ctx_t *ec, mir_value_t en_mask)
    for (unsigned b = 0; b < nb; b++)
       nnodes += mir_count_nodes(mu, mir_get_block(mu, b));
 
-   mir_put_unit(ec->mc, mu);
+   if (ec->census)
+      census_note(ec, nnodes);
+   if (ec->norm) {
+      mir_unit_free(mu);
+      ec->rank_n = 0;
+      memset(ec->rank_val, 0, (size_t)ec->rank_cap * sizeof(uint32_t));
+   }
+   else
+      mir_put_unit(ec->mc, mu);
    ec->mu = NULL;
    pool_reset(ec);
    return nnodes;
@@ -3263,6 +3373,19 @@ static void emit_arst_bank(emit_ctx_t *ec, core_arst_bank_t *ab)
 ////////////////////////////////////////////////////////////////////////////////
 // Public Entry Points
 
+// Emit a unit and, when the census is on, emit it again with numbered
+// state accesses (the descriptor fields the emitter fills in are restored)
+#define CENSUS_PASS(call, item) do {                            \
+      call;                                                     \
+      if (ec.census) {                                          \
+         __typeof__(item) save_ = (item);                       \
+         ec.norm = true;                                        \
+         call;                                                  \
+         ec.norm = false;                                       \
+         (item) = save_;                                        \
+      }                                                         \
+   } while (0)
+
 void svcore_emit_region(core_region_t *r, mir_context_t *mc)
 {
    assert(r != NULL && mc != NULL);
@@ -3272,7 +3395,9 @@ void svcore_emit_region(core_region_t *r, mir_context_t *mc)
 
    const uint64_t t0 = get_timestamp_us();
 
+   const char *cenv = getenv("NVC_SV_CORE_CENSUS");
    emit_ctx_t ec = {
+      .census = cenv != NULL && *cenv != '\0' && atoi(cenv) > 0,
       .r      = r,
       .s      = s,
       .mc     = mc,
@@ -3283,28 +3408,39 @@ void svcore_emit_region(core_region_t *r, mir_context_t *mc)
    };
 
    for (unsigned p = 0; p < s->comb_parts.count; p++) {
-      emit_comb_partition(&ec, &(s->comb_parts.items[p]), false);
-      emit_comb_partition(&ec, &(s->comb_parts.items[p]), true);
+      CENSUS_PASS(emit_comb_partition(&ec, &(s->comb_parts.items[p]), false),
+                  s->comb_parts.items[p]);
+      CENSUS_PASS(emit_comb_partition(&ec, &(s->comb_parts.items[p]), true),
+                  s->comb_parts.items[p]);
    }
 
    for (unsigned l = 0; l < s->latch_steps.count; l++) {
-      emit_latch_step(&ec, &(s->latch_steps.items[l]), false);
-      emit_latch_step(&ec, &(s->latch_steps.items[l]), true);
+      CENSUS_PASS(emit_latch_step(&ec, &(s->latch_steps.items[l]), false),
+                  s->latch_steps.items[l]);
+      CENSUS_PASS(emit_latch_step(&ec, &(s->latch_steps.items[l]), true),
+                  s->latch_steps.items[l]);
    }
 
    for (unsigned b = 0; b < s->ff_banks.count; b++) {
-      emit_ff_bank(&ec, &(s->ff_banks.items[b]), false);
-      emit_ff_bank(&ec, &(s->ff_banks.items[b]), true);
+      CENSUS_PASS(emit_ff_bank(&ec, &(s->ff_banks.items[b]), false),
+                  s->ff_banks.items[b]);
+      CENSUS_PASS(emit_ff_bank(&ec, &(s->ff_banks.items[b]), true),
+                  s->ff_banks.items[b]);
    }
 
    for (unsigned m = 0; m < s->mw_banks.count; m++) {
-      emit_memwr_bank(&ec, &(s->mw_banks.items[m]), false);
-      emit_memwr_bank(&ec, &(s->mw_banks.items[m]), true);
+      CENSUS_PASS(emit_memwr_bank(&ec, &(s->mw_banks.items[m]), false),
+                  s->mw_banks.items[m]);
+      CENSUS_PASS(emit_memwr_bank(&ec, &(s->mw_banks.items[m]), true),
+                  s->mw_banks.items[m]);
    }
 
    for (unsigned a = 0; a < s->arst_banks.count; a++)
-      emit_arst_bank(&ec, &(s->arst_banks.items[a]));
+      CENSUS_PASS(emit_arst_bank(&ec, &(s->arst_banks.items[a])),
+                  s->arst_banks.items[a]);
 
+   free(ec.rank_key);
+   free(ec.rank_val);
    free(ec.vcache);
    free(ec.vgen);
    free(ec.ncache);
@@ -3338,6 +3474,101 @@ static void check_unit_jit_irs(jit_t *jit, mir_context_t *mc, ident_t sym,
       printf("  SVCORE-JIT-WARN: %s has nirs=%u (> 32768)\n",
              istr(sym), f->nirs);
    }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Ahead-of-time compilation
+
+typedef struct {
+   ident_t  sym;
+   uint32_t nodes;
+} precompile_unit_t;
+
+static int precompile_cmp(const void *a, const void *b)
+{
+   const precompile_unit_t *ua = a, *ub = b;
+   return ua->nodes < ub->nodes ? 1 : ua->nodes > ub->nodes ? -1 : 0;
+}
+
+// 0: lazy compile at run time, 1: compile the units that were hot in an
+// earlier run ahead of the run, 2: compile every unit
+static int precompile_mode(void)
+{
+   // An explicit --sv-engine=core waits for the compile of what it knew was
+   // hot, so that the run starts warm; NVC_SV_CORE_PRECOMPILE=0|1|all
+   // overrides in either direction
+   const char *env = getenv("NVC_SV_CORE_PRECOMPILE");
+   if (env != NULL && *env != '\0')
+      return strcmp(env, "all") == 0 ? 2 : atoi(env) != 0 ? 1 : 0;
+   return opt_get_int(OPT_SV_ENGINE) == SV_ENGINE_CORE ? 1 : 0;
+}
+
+void svcore_precompile_design(core_design_t *d, mir_context_t *mc)
+{
+   const int mode = precompile_mode();
+   if (d == NULL || mc == NULL || !opt_get_int(OPT_JIT_CACHE) || mode == 0)
+      return;
+
+   A(precompile_unit_t) units = AINIT;
+   for (unsigned i = 0; i < d->regions.count; i++) {
+      const core_region_t *r = d->regions.items[i];
+      const core_sched_t *s = r->sched;
+      if (s == NULL || s->failed)
+         continue;
+#define ADD(list, field) \
+      for (unsigned k = 0; k < s->list.count; k++) { \
+         const typeof(s->list.items[0]) *u = &(s->list.items[k]); \
+         if (u->sym_2s != NULL) \
+            APUSH(units, ((precompile_unit_t){ u->sym_2s, u->mir_nodes_2s })); \
+         if (u->sym_4s != NULL) \
+            APUSH(units, ((precompile_unit_t){ u->sym_4s, u->mir_nodes_4s })); \
+      }
+      ADD(comb_parts, comb);
+      ADD(latch_steps, latch);
+      ADD(ff_banks, ff);
+      ADD(mw_banks, mw);
+#undef ADD
+      for (unsigned k = 0; k < s->arst_banks.count; k++) {
+         const core_arst_bank_t *a = &(s->arst_banks.items[k]);
+         if (a->sym_4s != NULL)
+            APUSH(units, ((precompile_unit_t){ a->sym_4s, a->mir_nodes_4s }));
+      }
+   }
+
+   if (units.count > 0) {
+      // Biggest first, so that the long units do not end up last
+      qsort(units.items, units.count, sizeof(precompile_unit_t),
+            precompile_cmp);
+
+      ident_t *names = xmalloc_array(units.count, sizeof(ident_t));
+      for (unsigned i = 0; i < units.count; i++)
+         names[i] = units.items[i].sym;
+
+      const uint64_t t0 = get_timestamp_us();
+      unsigned nworkers = MIN(8u, MAX(1u, thread_max_workers()));
+      const char *env = getenv("NVC_JIT_WORKERS");
+      if (env != NULL && *env != '\0' && atoi(env) > 0)
+         nworkers = (unsigned)atoi(env);
+
+      jit_t *jit = jit_new(NULL, mc);
+      jit_register_llvm_plugin(jit);
+      unsigned hits = 0;
+      const unsigned queued =
+         jit_precompile(jit, names, units.count, nworkers, mode == 1, &hits);
+      jit_free(jit);
+      free(names);
+
+      d->precompile_us = get_timestamp_us() - t0;
+      d->precompile_units = queued;
+      if (core_stats_enabled()) {
+         printf("SVCORE-PRECOMPILE: %u units, %u queued, %u cache hits, "
+                "%u threads, %.1fms\n", units.count, queued, hits, nworkers,
+                (double)d->precompile_us / 1000.0);
+         fflush(stdout);
+      }
+   }
+
+   ACLEAR(units);
 }
 
 void svcore_emit_design(core_design_t *d, mir_context_t *mc)
@@ -3393,6 +3624,30 @@ void svcore_emit_design(core_design_t *d, mir_context_t *mc)
    }
 
    d->emit_us = get_timestamp_us() - t0;
+
+   if (census_exact.count > 0) {
+      const char *dump = getenv("NVC_SV_CORE_CENSUS_DUMP");
+      FILE *df = dump != NULL && *dump != '\0' ? fopen(dump, "w") : NULL;
+      for (unsigned i = 0; df != NULL && i < census_exact.count
+              && i < census_norm.count; i++) {
+         for (int b = 0; b < 8; b++)
+            fprintf(df, "%02x", census_exact.items[i].digest[b]);
+         fputc(' ', df);
+         for (int b = 0; b < 8; b++)
+            fprintf(df, "%02x", census_norm.items[i].digest[b]);
+         fprintf(df, " %u\n", census_exact.items[i].nodes);
+      }
+      if (df != NULL)
+         fclose(df);
+      d->census_units = census_exact.count;
+      d->census_exact = census_report("exact", census_exact.items,
+                                      census_exact.count);
+      d->census_shape = census_report("shape", census_norm.items,
+                                      census_norm.count);
+      fflush(stdout);
+      ACLEAR(census_exact);
+      ACLEAR(census_norm);
+   }
 
    if (core_stats_enabled()) {
       printf("SVCORE-EMIT: %u MIR units emitted in %.1fms: "
