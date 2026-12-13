@@ -139,6 +139,11 @@ CONFIGS: Dict[str, Config] = {c.name: c for c in (
     Config("svsim_2s1", elab_args=("--sv-engine=fast",), waves=False,
            run_env=(("NVC_SVSIM_2S", "1"),), needs=("sv_engine",),
            svsim=True),
+    # Flat word-level SV core engine (--sv-engine=core), without waves
+    Config("core", elab_args=("--sv-engine=core",), waves=False,
+           needs=("sv_engine",)),
+    Config("core4s", elab_args=("--sv-engine=core",), waves=False,
+           run_env=(("NVC_SV_CORE_4S", "1"),), needs=("sv_engine",)),
     # --2state: the whole design 2-state (--2state=all) in the reference,
     # the islands and svsim, and the RTL islands' --2state against svsim's.
     # The 2-state results differ from those of "ref": campaigns of these
@@ -148,6 +153,8 @@ CONFIGS: Dict[str, Config] = {c.name: c for c in (
     Config("default2s", elab_args=("--2state=all",)),
     Config("svsim2s", elab_args=("--sv-engine=fast", "--2state=all"),
            waves=False, needs=("sv_engine",), svsim=True),
+    Config("core2s", elab_args=("--sv-engine=core", "--2state=all"),
+           waves=False, needs=("sv_engine",)),
     Config("isl2s", elab_args=("--2state",)),
     Config("svsimisl2s", elab_args=("--sv-engine=fast", "--2state"),
            waves=False, needs=("sv_engine",), svsim=True),
