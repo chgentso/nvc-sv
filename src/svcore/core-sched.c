@@ -1340,6 +1340,80 @@ bool svcore_schedule_region(core_region_t *r)
          }
       }
 
+      // 4a2. Identify X-potential combinational cones (const_b!=0, MEM_RD, unreset FFs, undriven nets)
+      uint8_t *net_xpot LOCAL = xcalloc_array(MAX(1u, nnets), sizeof(uint8_t));
+      for (unsigned i = 0; i < r->ffs.count; i++) {
+         const core_ff_t *ff = &(r->ffs.items[i]);
+         const core_net_t *net = &(r->nets.items[ff->net_id]);
+         if (!net->is_two_state && ff->rst_net < 0 && net->init_v < 0)
+            net_xpot[ff->net_id] = 1;
+      }
+      for (uint32_t nid = 0; nid < nnets; nid++) {
+         const core_net_t *net = &(r->nets.items[nid]);
+         if (net->alias_to < 0 && !net->is_mem && !net_is_pure_comb(net)
+             && !(net->flags & (CORE_NET_INPUT | CORE_NET_FF | CORE_NET_LATCH))
+             && !net->is_two_state)
+            net_xpot[nid] = 1;
+      }
+      uint8_t *vert_xpot LOCAL = xcalloc_array(MAX(1u, nverts), sizeof(uint8_t));
+      uint8_t *scc_xpot LOCAL = xcalloc_array(nsccs, sizeof(uint8_t));
+      for (uint32_t si = 0; si < nsccs; si++) {
+         bool is_xp = false;
+         for (uint32_t k = scc_off.items[si]; k < scc_off.items[si + 1]; k++) {
+            const int32_t u = scc_verts.items[k];
+            const core_vert_t *uv = &(r->verts.items[u]);
+            if (uv->is_two_state
+                || uv->op == CORE_OP_CEQ || uv->op == CORE_OP_CNEQ
+                || uv->op == CORE_OP_CASE_MATCH || uv->op == CORE_OP_CASE_ARM)
+               continue;
+            if (uv->op == CORE_OP_CONST) {
+               for (uint32_t w = 0; w < uv->const_nwords; w++) {
+                  if (r->const_b.items[uv->const_off + w] != 0) {
+                     is_xp = true;
+                     break;
+                  }
+               }
+            }
+            else if (uv->op == CORE_OP_CONST_LUT) {
+               if (!uv->is_two_state)
+                  is_xp = true;
+            }
+            else if (uv->op == CORE_OP_MEM_RD) {
+               if (uv->a >= 0 && !r->nets.items[uv->a].is_two_state)
+                  is_xp = true;
+            }
+            else if (uv->op == CORE_OP_NET_RD && uv->a >= 0) {
+               if (!net_is_pure_comb(&(r->nets.items[uv->a]))) {
+                  if (net_xpot[uv->a])
+                     is_xp = true;
+               }
+               else {
+                  for (uint32_t ei = adj_off[u]; ei < adj_off[u + 1]; ei++) {
+                     if (vert_xpot[adj_dst.items[ei]]) {
+                        is_xp = true;
+                        break;
+                     }
+                  }
+               }
+            }
+            else {
+               for (uint32_t ei = adj_off[u]; ei < adj_off[u + 1]; ei++) {
+                  if (vert_xpot[adj_dst.items[ei]]) {
+                     is_xp = true;
+                     break;
+                  }
+               }
+            }
+            if (is_xp)
+               break;
+         }
+         if (is_xp) {
+            scc_xpot[si] = 1;
+            for (uint32_t k = scc_off.items[si]; k < scc_off.items[si + 1]; k++)
+               vert_xpot[scc_verts.items[k]] = 1;
+         }
+      }
+
       // 4b. Assign module affinity ids (depth-6 hierarchy prefix) to vertices
       const char *root_str = istr(r->root_name);
       const size_t root_len = strlen(root_str);
@@ -1550,7 +1624,8 @@ bool svcore_schedule_region(core_region_t *r)
          }
       }
 
-      // 4d. Affinity-guided Kahn topological partitioner
+      // 4d. Affinity-guided Kahn topological partitioner (clean vs xpot isolated)
+      const uint32_t n_bkt = n_aff * 2u;
       A(uint32_t) ready_skip = AINIT;
       A(uint32_t) ready_clk = AINIT;
       A(uint32_t) ready_lclk = AINIT;
@@ -1558,8 +1633,8 @@ bool svcore_schedule_region(core_region_t *r)
       A(uint32_t) ready_nontriv = AINIT;
       A(uint32_t) ready_affs = AINIT;
       typedef A(uint32_t) u32_stack_t;
-      u32_stack_t *ready_by_aff LOCAL = xcalloc_array(n_aff, sizeof(u32_stack_t));
-      uint8_t *aff_queued LOCAL = xcalloc_array(n_aff, sizeof(uint8_t));
+      u32_stack_t *ready_by_aff LOCAL = xcalloc_array(n_bkt, sizeof(u32_stack_t));
+      uint8_t *aff_queued LOCAL = xcalloc_array(n_bkt, sizeof(uint8_t));
 
 #define ENQUEUE_SCC(id_expr) do { \
    const uint32_t _id = (id_expr); \
@@ -1570,7 +1645,7 @@ bool svcore_schedule_region(core_region_t *r)
    case SCC_KIND_LATCH_DATA: APUSH(ready_ldata, _id); break; \
    case SCC_KIND_NONTRIV:    APUSH(ready_nontriv, _id); break; \
    case SCC_KIND_DATA: { \
-      const uint32_t _af = scc_aff[_id]; \
+      const uint32_t _af = scc_aff[_id] + (scc_xpot[_id] ? n_aff : 0u); \
       APUSH(ready_by_aff[_af], _id); \
       if (!aff_queued[_af]) { \
          aff_queued[_af] = 1; \
@@ -1598,6 +1673,7 @@ bool svcore_schedule_region(core_region_t *r)
       uint32_t processed = 0;
       int32_t open_part_id = -1;
       bool open_is_clk = false;
+      bool open_is_xpot = false;
       uint32_t cur_aff = 0;
       uint32_t aff_q_head = 0;
       A(uint32_t) lbatch = AINIT;
@@ -1707,14 +1783,16 @@ bool svcore_schedule_region(core_region_t *r)
             continue;
          }
 
-         // 5. Continue active data partition with same subsystem affinity
+         // 5. Continue active data partition with same subsystem affinity & xpot polarity
          uint32_t pick_si = UINT32_MAX;
          if (open_part_id >= 0 && !open_is_clk
              && ready_by_aff[cur_aff].count > 0) {
             pick_si = APOP(ready_by_aff[cur_aff]);
          }
          else {
-            // Compact empty buckets and pick the closest-hierarchy ready affinity
+            // Compact empty buckets and pick closest ready affinity (prefer same xpot & major)
+            const uint32_t cur_base = cur_aff >= n_aff ? cur_aff - n_aff : cur_aff;
+            const bool cur_xp = (cur_aff >= n_aff);
             uint32_t wr = 0;
             int best_idx = -1;
             uint32_t best_dist = UINT32_MAX;
@@ -1725,10 +1803,14 @@ bool svcore_schedule_region(core_region_t *r)
                   continue;
                }
                ready_affs.items[wr] = af;
-               const uint32_t dist = af > cur_aff ? af - cur_aff : cur_aff - af;
-               // Strongly prefer same major subsystem
-               const uint32_t score = (aff_major[af] == aff_major[cur_aff])
-                  ? dist : (dist + n_aff);
+               const uint32_t base = af >= n_aff ? af - n_aff : af;
+               const bool xp = (af >= n_aff);
+               const uint32_t dist = base > cur_base ? base - cur_base : cur_base - base;
+               uint32_t score = dist;
+               if (aff_major[base] != aff_major[cur_base])
+                  score += n_aff;
+               if (xp != cur_xp)
+                  score += 4u * n_aff;
                if (best_idx < 0 || score < best_dist) {
                   best_idx = (int)wr;
                   best_dist = score;
@@ -1740,12 +1822,16 @@ bool svcore_schedule_region(core_region_t *r)
 
             if (best_idx >= 0) {
                const uint32_t af = ready_affs.items[best_idx];
+               const uint32_t base = af >= n_aff ? af - n_aff : af;
+               const bool xp = (af >= n_aff);
                if (open_part_id >= 0) {
                   const core_comb_part_t *cur = &(s->comb_parts.items[open_part_id]);
-                  const bool diff_major = (aff_major[af] != aff_major[cur_aff]);
+                  const bool diff_major = (aff_major[base] != aff_major[cur_base]);
+                  const bool diff_xp = (xp != open_is_xpot);
                   if (open_is_clk
+                      || (diff_xp && s->steps.count < CORE_STEP_MASK_BITS - 16u)
                       || (diff_major
-                          && s->steps.count < CORE_STEP_MASK_BITS - 32u
+                          && s->steps.count < CORE_STEP_MASK_BITS - 40u
                           && cur->est_irs >= 2000u)
                       || (!diff_major && cur->est_irs >= 7000u))
                      open_part_id = -1;
@@ -1758,15 +1844,19 @@ bool svcore_schedule_region(core_region_t *r)
          if (pick_si != UINT32_MAX) {
             const int32_t vid = scc_verts.items[scc_off.items[pick_si]];
             const uint32_t w = est_vert_irs(r, &(r->verts.items[vid]));
+            const bool pick_xp = (scc_xpot[pick_si] != 0);
             if (open_part_id >= 0) {
                const core_comb_part_t *cur = &(s->comb_parts.items[open_part_id]);
                if (open_is_clk
+                   || (pick_xp != open_is_xpot
+                       && s->steps.count < CORE_STEP_MASK_BITS - 16u)
                    || (cur->verts.count > 0 && cur->est_irs + w > CORE_PART_TARGET_IRS))
                   open_part_id = -1;
             }
             if (open_part_id < 0) {
                open_part_id = (int32_t)s->comb_parts.count;
                open_is_clk = false;
+               open_is_xpot = pick_xp;
                core_comb_part_t cp = { .id = (uint32_t)open_part_id, .is_scc = false };
                APUSH(s->comb_parts, cp);
                core_step_t st = { .kind = CORE_STEP_COMB, .idx = (uint32_t)open_part_id };
@@ -1818,10 +1908,10 @@ bool svcore_schedule_region(core_region_t *r)
       ACLEAR(ready_ldata);
       ACLEAR(ready_nontriv);
       ACLEAR(ready_affs);
-      for (uint32_t af = 0; af < n_aff; af++) {
+      for (uint32_t af = 0; af < n_bkt; af++)
          ACLEAR(ready_by_aff[af]);
+      for (uint32_t af = 0; af < n_aff; af++)
          free(aff_names.items[af]);
-      }
       ACLEAR(aff_names);
    }
 
