@@ -424,6 +424,20 @@ static mir_value_t eval_is_def0(emit_ctx_t *ec, const eval_t *ev)
    return b_not(ec, u64_nz(ec, acc));
 }
 
+static eval_t coerce_eval_to_2s(emit_ctx_t *ec, const eval_t *ev)
+{
+   if (!ec->is_4s || ev->is_2s)
+      return *ev;
+   eval_t res = alloc_eval(ec, ev->width);
+   res.is_2s = true;
+   res.is_x = MIR_NULL_VALUE;
+   for (uint32_t w = 0; w < ev->nwords; w++) {
+      res.a[w] = u64_and(ec, ev->a[w], u64_not(ec, ev->b[w]));
+      res.b[w] = ec->c_zero;
+   }
+   return res;
+}
+
 static void store_eval_to_state(emit_ctx_t *ec, uint32_t slot, const eval_t *ev)
 {
    if (!ec->is_4s) {
@@ -549,29 +563,51 @@ static eval_t get_net_val(emit_ctx_t *ec, int32_t nid)
 
 static eval_t get_vert_val(emit_ctx_t *ec, int32_t vid)
 {
-   const int32_t rv = resolve_comb_vert(ec->r, ec->s, vid);
+   bool coerce_2s = false;
+   int32_t cur = vid;
+   for (unsigned depth = 0; depth < 64 && cur >= 0; depth++) {
+      const core_vert_t *cv = &(ec->r->verts.items[cur]);
+      if (cv->op != CORE_OP_NET_RD || cv->a < 0)
+         break;
+      const int32_t nid = cv->a;
+      if (ec->s->net_in_scc[nid])
+         break;
+      const core_net_t *net = &(ec->r->nets.items[nid]);
+      if (net->is_two_state)
+         coerce_2s = true;
+      if (!net_is_pure_comb(net))
+         break;
+      cur = net->driver_v;
+   }
+   const int32_t rv = cur;
    assert(rv >= 0);
 
-   if (ec->vgen[rv] == ec->cur_gen)
-      return ec->vcache[rv];
-
-   const core_vert_t *v = &(ec->r->verts.items[rv]);
-   if (v->op == CORE_OP_CONST)
-      return emit_const_eval(ec, v);
-
-   if (v->op == CORE_OP_NET_RD && v->a >= 0) {
-      eval_t ev = get_net_val(ec, v->a);
-      ec->vcache[rv] = ev;
-      ec->vgen[rv] = ec->cur_gen;
-      return ev;
+   eval_t ev;
+   if (ec->vgen[rv] == ec->cur_gen) {
+      ev = ec->vcache[rv];
+   }
+   else {
+      const core_vert_t *v = &(ec->r->verts.items[rv]);
+      if (v->op == CORE_OP_CONST) {
+         ev = emit_const_eval(ec, v);
+      }
+      else if (v->op == CORE_OP_NET_RD && v->a >= 0) {
+         ev = get_net_val(ec, v->a);
+         ec->vcache[rv] = ev;
+         ec->vgen[rv] = ec->cur_gen;
+      }
+      else {
+         // Must be a slotted cross-partition / SCC-back-edge vertex
+         const uint32_t slot = ec->s->vert_slot[rv];
+         assert(slot != CORE_NO_SLOT);
+         ev = load_eval_from_state(ec, slot, v->width, v->is_two_state != 0);
+         ec->vcache[rv] = ev;
+         ec->vgen[rv] = ec->cur_gen;
+      }
    }
 
-   // Must be a slotted cross-partition / SCC-back-edge vertex
-   const uint32_t slot = ec->s->vert_slot[rv];
-   assert(slot != CORE_NO_SLOT);
-   eval_t ev = load_eval_from_state(ec, slot, v->width, v->is_two_state != 0);
-   ec->vcache[rv] = ev;
-   ec->vgen[rv] = ec->cur_gen;
+   if (coerce_2s && ec->is_4s)
+      ev = coerce_eval_to_2s(ec, &ev);
    return ev;
 }
 
@@ -2637,9 +2673,12 @@ static void emit_comb_partition(emit_ctx_t *ec, core_comb_part_t *cp, bool is_4s
          // Skip if driver vertex already wrote directly to this exact slot
          if (drv >= 0 && ec->s->vert_part[drv] == (int32_t)cp->id
              && ec->s->vert_slot[drv] == nslot
-             && ec->r->verts.items[drv].op != CORE_OP_NET_RD)
+             && ec->r->verts.items[drv].op != CORE_OP_NET_RD
+             && (!net->is_two_state || ec->r->verts.items[drv].is_two_state))
             continue;
          eval_t ev = get_vert_val(ec, net->driver_v);
+         if (net->is_two_state && is_4s)
+            ev = coerce_eval_to_2s(ec, &ev);
          store_eval_to_state(ec, nslot, &ev);
       }
    }
@@ -2730,9 +2769,12 @@ static void emit_comb_partition(emit_ctx_t *ec, core_comb_part_t *cp, bool is_4s
          const int32_t drv = resolve_comb_vert(ec->r, ec->s, net->driver_v);
          if (drv >= 0 && ec->s->vert_part[drv] == (int32_t)cp->id
              && ec->s->vert_slot[drv] == nslot
-             && ec->r->verts.items[drv].op != CORE_OP_NET_RD)
+             && ec->r->verts.items[drv].op != CORE_OP_NET_RD
+             && (!net->is_two_state || ec->r->verts.items[drv].is_two_state))
             continue;
          eval_t ev = get_vert_val(ec, net->driver_v);
+         if (net->is_two_state && is_4s)
+            ev = coerce_eval_to_2s(ec, &ev);
          for (uint32_t w = 0; w < ev.nwords; w++) {
             mir_value_t oa = load_word(ec, ec->p_state_a, nslot + w);
             iter_chg = u64_or(ec, iter_chg, u64_xor(ec, oa, ev.a[w]));
@@ -2821,6 +2863,8 @@ static void emit_latch_step(emit_ctx_t *ec, core_latch_step_t *ls, bool is_4s)
 
       eval_t en = get_vert_val(ec, lt->en_v);
       eval_t dv = get_vert_val(ec, lt->d_v);
+      if (net->is_two_state && is_4s)
+         dv = coerce_eval_to_2s(ec, &dv);
       mir_value_t en_true = eval_is_def1(ec, &en);
 
       if (!is_4s) {
@@ -2932,6 +2976,8 @@ static void emit_ff_bank(emit_ctx_t *ec, core_ff_bank_t *bk, bool is_4s)
 
       if (!is_4s)
          emit_bail_if(ec, cur.is_x);
+      else if (net->is_two_state)
+         cur = coerce_eval_to_2s(ec, &cur);
 
       for (uint32_t w = 0; w < nw; w++) {
          store_word(ec, ec->p_next_a, next_pos + w, cur.a[w]);
@@ -2980,6 +3026,8 @@ static void emit_memwr_bank(emit_ctx_t *ec, core_memwr_bank_t *mb, bool is_4s)
 
       eval_t addr = get_vert_val(ec, mw->addr_v);
       eval_t data = get_vert_val(ec, mw->data_v);
+      if (mem->is_two_state && is_4s)
+         data = coerce_eval_to_2s(ec, &data);
 
       mir_value_t hi_or = ec->c_zero;
       for (uint32_t k = 1; k < addr.nwords; k++)
@@ -3031,8 +3079,11 @@ static void emit_arst_bank(emit_ctx_t *ec, core_arst_bank_t *ab)
 
    for (unsigned i = 0; i < ab->ff_ids.count; i++) {
       const core_ff_t *ff = &(ec->r->ffs.items[ab->ff_ids.items[i]]);
+      const core_net_t *net = &(ec->r->nets.items[ff->net_id]);
       const uint32_t slot = ec->s->net_slot[ff->net_id];
       eval_t rv = get_vert_val(ec, ff->rst_val_v);
+      if (net->is_two_state)
+         rv = coerce_eval_to_2s(ec, &rv);
       store_eval_to_state(ec, slot, &rv);
    }
 

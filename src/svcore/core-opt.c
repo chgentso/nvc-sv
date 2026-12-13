@@ -2042,7 +2042,8 @@ static void simplify_vert(opt_ctx_t *oc, int32_t vid)
          if (net_is_pure_comb(net) && net->driver_v >= 0) {
             const int32_t drv = opt_resolve(oc, net->driver_v);
             if (drv >= 0 && drv != vid
-                && r->verts.items[drv].width == v->width) {
+                && r->verts.items[drv].width == v->width
+                && (!net->is_two_state || r->verts.items[drv].is_two_state)) {
                opt_redirect(oc, vid, drv);
                r->opt.n_wire_subs++;
                return;
