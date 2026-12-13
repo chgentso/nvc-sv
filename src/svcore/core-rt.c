@@ -41,7 +41,13 @@
 // Serialized Binary Descriptor Format (persisted in .elab.mir const data)
 
 #define CORE_DESC_MAGIC    0x45524F43u   // "CORE"
-#define CORE_DESC_VERSION  9u
+#define CORE_DESC_VERSION  10u
+
+typedef enum {
+   CORE_DOM_DERIVED   = (1u << 0),
+   CORE_DOM_COMB_INIT = (1u << 1),
+   CORE_DOM_TWO_STATE = (1u << 2),
+} core_desc_dom_flags_t;
 
 typedef enum {
    CORE_IO_TWO_STATE = (1u << 0),
@@ -883,11 +889,18 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       const uint32_t mb_off = u32_pool.count;
       for (unsigned i = 0; i < cd->mw_bank_ids.count; i++)
          APUSH(u32_pool, cd->mw_bank_ids.items[i]);
+      const core_net_t *cnet = &(r->nets.items[cd->clk_net]);
+      uint32_t dflags = cd->is_derived ? CORE_DOM_DERIVED : 0u;
+      if (cd->is_derived && (cnet->flags & (CORE_NET_FF | CORE_NET_LATCH)) == 0
+          && cnet->driver_v >= 0 && cnet->init_v < 0)
+         dflags |= CORE_DOM_COMB_INIT;
+      if (cnet->is_two_state)
+         dflags |= CORE_DOM_TWO_STATE;
       core_desc_clk_dom_t dc = {
          .clk_slot      = s->net_slot[cd->clk_net],
          .clk_bit       = cd->clk_bit,
          .clk_edge      = (uint32_t)cd->clk_edge,
-         .is_derived    = cd->is_derived ? 1u : 0u,
+         .is_derived    = dflags,
          .ff_bank_off   = fb_off,
          .ff_bank_count = cd->ff_bank_ids.count,
          .mw_bank_off   = mb_off,
@@ -928,11 +941,18 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       const uint32_t bk_off = u32_pool.count;
       for (unsigned i = 0; i < ad->bank_ids.count; i++)
          APUSH(u32_pool, ad->bank_ids.items[i]);
+      const core_net_t *rnet = &(r->nets.items[ad->rst_net]);
+      uint32_t rflags = ad->is_derived ? CORE_DOM_DERIVED : 0u;
+      if (ad->is_derived && (rnet->flags & (CORE_NET_FF | CORE_NET_LATCH)) == 0
+          && rnet->driver_v >= 0 && rnet->init_v < 0)
+         rflags |= CORE_DOM_COMB_INIT;
+      if (rnet->is_two_state)
+         rflags |= CORE_DOM_TWO_STATE;
       core_desc_arst_dom_t da = {
          .rst_slot   = s->net_slot[ad->rst_net],
          .rst_bit    = ad->rst_bit,
          .rst_edge   = (uint32_t)ad->rst_edge,
-         .is_derived = ad->is_derived ? 1u : 0u,
+         .is_derived = rflags,
          .bank_off   = bk_off,
          .bank_count = ad->bank_ids.count,
       };
@@ -2810,6 +2830,12 @@ static bool publish_region_outputs(rt_model_t *m, core_rt_region_t *reg,
                                reg->state_b + io->slot,
                                io->width, io->nwords,
                                (io->flags & CORE_IO_TWO_STATE) != 0)) {
+         if (unlikely(reg->mgr->in_reset)
+             && io->prod_kind != CORE_PROD_FF
+             && io->prod_kind != CORE_PROD_MEM)
+            model_svsim_init_event(m, reg->out_sigs[i].sig,
+                                   (uint32_t)reg->out_sigs[i].offset,
+                                   (int32_t)io->width);
          reg->st_out_publishes++;
          any = true;
       }
@@ -2976,7 +3002,7 @@ void *x_svcore_register(const void *desc_blob, size_t size)
    // Precompute primary vs derived clock/arst domain lists and producer masks
    for (uint32_t i = 0; i < h->n_clk_domains; i++) {
       const core_desc_clk_dom_t *cd = &(reg->d.clk_domains[i]);
-      if (cd->is_derived) {
+      if (cd->is_derived & CORE_DOM_DERIVED) {
          APUSH(reg->deriv_clk_doms, i);
          const uint32_t wslot = cd->clk_slot + (cd->clk_bit >> 6);
          bool found = false;
@@ -3040,7 +3066,7 @@ void *x_svcore_register(const void *desc_blob, size_t size)
    }
    for (uint32_t i = 0; i < h->n_arst_domains; i++) {
       const core_desc_arst_dom_t *ad = &(reg->d.arst_domains[i]);
-      if (ad->is_derived) {
+      if (ad->is_derived & CORE_DOM_DERIVED) {
          APUSH(reg->deriv_arst_doms, i);
          const uint32_t wslot = ad->rst_slot + (ad->rst_bit >> 6);
          bool found = false;
@@ -3541,6 +3567,54 @@ bool rt_svcore_eval_reset(rt_model_t *m, rt_svcore_mgr_t *mgr, bool first,
    return core_run_guarded(m, mgr, core_eval_reset_inner, &ra);
 }
 
+static uint8_t read_sig_last_bit4(const rt_signal_t *sig, int32_t sig_off,
+                                  uint32_t width, uint32_t bit, bool two_state)
+{
+   const uint8_t *data = sig->shared.data + sig->shared.size;
+   const uint32_t msb_off = (uint32_t)sig_off + width - 1u - bit;
+   uint64_t a, b;
+   if (sig->shared.flags & SIG_F_PACKED) {
+      const uint32_t sig_w = sig->bit_width;
+      const uint32_t sig_nw = (sig_w + 63u) / 64u;
+      const uint64_t *src_a = (const uint64_t *)data;
+      const uint32_t sbit = sig_w - 1u - msb_off;
+      a = (src_a[sbit >> 6] >> (sbit & 63u)) & 1u;
+      b = (sig->shared.flags & SIG_F_PACKED4)
+         ? (src_a[sig_nw + (sbit >> 6)] >> (sbit & 63u)) & 1u : 0;
+   }
+   else {
+      static const uint8_t std_map[9] = { 3, 3, 0, 1, 2, 3, 0, 1, 3 };
+      const uint8_t raw = data[msb_off];
+      const uint8_t v = (sig->shared.flags & SIG_F_STD_LOGIC)
+         ? (raw < 9 ? std_map[raw] : 3) : (raw & 3u);
+      a = v & 1u;
+      b = (v >> 1) & 1u;
+   }
+   if (two_state) {
+      a &= ~b;
+      b = 0;
+   }
+   return (uint8_t)((b << 1) | a);
+}
+
+static int32_t find_input_for_slot(const core_desc_view_t *d, uint32_t slot,
+                                   uint32_t bit, uint32_t *out_bit)
+{
+   for (uint32_t i = 0; i < d->hdr->n_inputs; i++) {
+      const core_desc_io_t *io = &(d->inputs[i]);
+      if (io->slot == CORE_NO_SLOT)
+         continue;
+      if (slot >= io->slot && slot < io->slot + io->nwords) {
+         const uint32_t ib = (slot - io->slot) * 64u + bit;
+         if (ib < io->width) {
+            *out_bit = ib;
+            return (int32_t)i;
+         }
+      }
+   }
+   return -1;
+}
+
 void rt_svcore_mark_reset_edges(rt_svcore_mgr_t *mgr)
 {
    if (mgr == NULL)
@@ -3553,7 +3627,43 @@ void rt_svcore_mark_reset_edges(rt_svcore_mgr_t *mgr)
 
       for (uint32_t i = 0; i < h->n_clk_domains; i++) {
          const core_desc_clk_dom_t *cd = &(d->clk_domains[i]);
-         reg->prev_clk[i] = read_state_bit4(reg, cd->clk_slot, cd->clk_bit);
+         const uint8_t cur = read_state_bit4(reg, cd->clk_slot, cd->clk_bit);
+         reg->prev_clk[i] = cur;
+
+         bool has_init_edge = false;
+         uint8_t init_v = cur;
+         if (cd->is_derived & CORE_DOM_DERIVED) {
+            if (cd->is_derived & CORE_DOM_COMB_INIT) {
+               init_v = (reg->two_state_mode
+                         || (cd->is_derived & CORE_DOM_TWO_STATE)) ? 0u : 3u;
+               has_init_edge = (cur != init_v);
+            }
+         }
+         else {
+            uint32_t ib = 0;
+            const int32_t in_idx = find_input_for_slot(d, cd->clk_slot,
+                                                       cd->clk_bit, &ib);
+            if (in_idx >= 0) {
+               const rt_signal_t *sig = reg->in_sigs[in_idx].sig;
+               if (sig != NULL && rt_model_has_init_event(mgr->model, sig)) {
+                  const core_desc_io_t *io = &(d->inputs[in_idx]);
+                  const bool ts = reg->two_state_mode
+                     || (io->flags & CORE_IO_TWO_STATE) != 0;
+                  init_v = read_sig_last_bit4(sig, reg->in_sigs[in_idx].offset,
+                                              io->width, ib, ts);
+                  has_init_edge = (cur != init_v);
+               }
+            }
+         }
+         if (has_init_edge
+             && is_clk_edge(init_v, cur, (core_edge_t)cd->clk_edge)) {
+            if (!reg->clk_triggered[i]) {
+               reg->clk_triggered[i] = 1;
+               APUSH(reg->triggered_clks, i);
+               reg->n_triggered_clks++;
+               mgr_enqueue_trig(reg);
+            }
+         }
       }
       for (unsigned gi = 0; gi < reg->deriv_clk_wgrps.count; gi++) {
          core_clk_wgrp_t *wg = &(reg->deriv_clk_wgrps.items[gi]);
@@ -3562,7 +3672,43 @@ void rt_svcore_mark_reset_edges(rt_svcore_mgr_t *mgr)
       }
       for (uint32_t i = 0; i < h->n_arst_domains; i++) {
          const core_desc_arst_dom_t *ad = &(d->arst_domains[i]);
-         reg->prev_rst[i] = read_state_bit4(reg, ad->rst_slot, ad->rst_bit);
+         const uint8_t cur = read_state_bit4(reg, ad->rst_slot, ad->rst_bit);
+         reg->prev_rst[i] = cur;
+
+         bool has_init_edge = false;
+         uint8_t init_v = cur;
+         if (ad->is_derived & CORE_DOM_DERIVED) {
+            if (ad->is_derived & CORE_DOM_COMB_INIT) {
+               init_v = (reg->two_state_mode
+                         || (ad->is_derived & CORE_DOM_TWO_STATE)) ? 0u : 3u;
+               has_init_edge = (cur != init_v);
+            }
+         }
+         else {
+            uint32_t ib = 0;
+            const int32_t in_idx = find_input_for_slot(d, ad->rst_slot,
+                                                       ad->rst_bit, &ib);
+            if (in_idx >= 0) {
+               const rt_signal_t *sig = reg->in_sigs[in_idx].sig;
+               if (sig != NULL && rt_model_has_init_event(mgr->model, sig)) {
+                  const core_desc_io_t *io = &(d->inputs[in_idx]);
+                  const bool ts = reg->two_state_mode
+                     || (io->flags & CORE_IO_TWO_STATE) != 0;
+                  init_v = read_sig_last_bit4(sig, reg->in_sigs[in_idx].offset,
+                                              io->width, ib, ts);
+                  has_init_edge = (cur != init_v);
+               }
+            }
+         }
+         if (has_init_edge
+             && is_arst_active_edge(init_v, cur, (core_edge_t)ad->rst_edge)) {
+            if (!reg->arst_pending[i]) {
+               reg->arst_pending[i] = 1;
+               APUSH(reg->pending_arsts, i);
+               reg->n_pending_commits++;
+               mgr_enqueue_commit(reg);
+            }
+         }
       }
 
       reg->dirty_ins.count = 0;
@@ -3575,7 +3721,8 @@ void rt_svcore_mark_reset_edges(rt_svcore_mgr_t *mgr)
       reg->dirty = false;
    }
    mgr->dirty_regs.count = 0;
-   mgr->any_dirty = false;
+   mgr->any_dirty = (mgr->trig_regs.count > 0);
+   mgr->any_commits = (mgr->commit_regs.count > 0);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
