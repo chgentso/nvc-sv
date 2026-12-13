@@ -42,7 +42,7 @@ from .svir import (SvT, SvField, SvStruct, SvMem, SRef, SConst, SGVar, SBsel,
                    SPsel, SIpsel, SFsel, SMsel, SCat, SRep, SUn, SBin, SCond,
                    SCast, SSvaFn, SAsg, SDisplay, SImmAssert, SIf, SItem,
                    SCase, SLocal, SSignal, SPort,
-                   SAssign, SComb, SReset, SFF, SPMap, SInst, SGenFor,
+                   SAssign, SComb, SReset, SFF, SInit, SPMap, SInst, SGenFor,
                    SLParam, SGenIf, SMonitor, SAssertProp, SModule, SDesign,
                    SClock, STbReset, SInput, STb, SvCase, bin_type, as_vec)
 from .ir import Observe
@@ -172,6 +172,7 @@ class SvGen:
         self.cdiv = multi and sw.chance(60)
         self.clkv_rng = Rng(seed).fork("clkv")
         self.clkv = self.clkv_rng.chance(35)
+        self.core_rng = Rng(seed).fork("core_shapes")
         if self.clean or sw.chance(75):
             self.reset = ("rst", sw.choice(["1", "1", "0"]),
                           sw.choice(["sync", "async", "mixed"]))
@@ -798,6 +799,10 @@ class SvGen:
             rn, lvl = m.reset
             rb = [SAsg(SRef(as_vec(t), n), self.const(as_vec(t), xz=False),
                        True) for n, t in regs]
+            if reset == "async" and len(rb) >= 2 and not self.clean \
+                    and self.core_rng.chance(30):
+                rb.pop(self.core_rng.below(len(rb)))
+                self.features.add("arst-else-only")
             rst = SReset(rn, lvl, reset == "async", rb)
             self.features.add("reset-" + reset)
         plain = self.sw["plain_ff"] and rng.chance(40)
@@ -839,8 +844,30 @@ class SvGen:
                   self.expr(m, wpl, self.mems(m, nodv=nodv), 2), True)
         m.signals[name] = s
         m.order.append(name)
-        m.items.append(SFF(m.fresh("p"), clock, "pos", None, [],
-                           [SIf(we, [wr], None)],
+        rs_wr = None
+        wr_body = [SIf(we, [wr], None)]
+        if m.reset is not None and self.reset[2] in ("async", "mixed") \
+                and self.core_rng.chance(40):
+            cr = self.core_rng
+            rn, lvl = m.reset
+            times = set(times) | {"off"}
+            s.times = sorted(times)
+            if depth <= 8 and cr.chance(55):
+                rb_val = cr.bits(w)
+                rb = [SAsg(SMsel(elem, name, idxc(j)), SConst(elem, rb_val),
+                           True) for j in range(depth)]
+                rs_wr = SReset(rn, lvl, True, rb)
+                self.features.add("ram-arst-rst")
+            else:
+                t1 = SvT(1, False, False, True)
+                rm = m.fresh("r")
+                self.add_sig(m, rm, t1, "reg", 0, True, sorted(times))
+                rs_wr = SReset(rn, lvl, True,
+                               [SAsg(SRef(t1, rm), SConst(t1, "0"), True)])
+                wr_body = [SAsg(SRef(t1, rm), we, True), SIf(we, [wr], None)]
+                self.features.add("ram-arst-else")
+        m.items.append(SFF(m.fresh("p"), clock, "pos", rs_wr, [],
+                           wr_body,
                            self.sw["plain_ff"] and rng.chance(40)))
         self.features.add("ram")
         if init is not None:
@@ -875,6 +902,69 @@ class SvGen:
                                       self.const(elem, xz=False), True)])
                 m.items.append(SFF(m.fresh("p"), rclk, "pos", rs, [], body,
                                    False))
+
+    def new_const_init(self, m):
+        """Constant initial block + clocked updater inside a module."""
+        cr = self.core_rng
+        w = cr.choice([4, 8, 12, 16])
+        t = SvT(w)
+        name = m.fresh("r")
+        rst = None
+        times = ["c0"]
+        if self.clean and m.reset is not None:
+            rn, lvl = m.reset
+            rst = SReset(rn, lvl, False,
+                         [SAsg(SRef(t, name), SConst(t, cr.bits(w)), True)])
+        self.add_sig(m, name, t, "reg", 0, False, times)
+        istmts = [SAsg(SRef(t, name), SConst(t, cr.bits(w)), False)]
+        if cr.chance(40):
+            bit_i = cr.below(w)
+            t1 = SvT(1)
+            istmts.append(SAsg(SBsel(t1, SRef(t, name), idxc(bit_i)),
+                               SConst(t1, cr.bits(1)), False))
+        m.items.append(SInit(m.fresh("ini"), istmts))
+        step = "0" * (w - 1) + "1"
+        m.items.append(SFF(m.fresh("p"), "clk", "pos", rst, [],
+                           [SAsg(SRef(t, name),
+                                 SBin(t, "+", SRef(t, name), SConst(t, step)),
+                                 True)], True))
+        self.features.add("const-init")
+
+    def new_partial_reset_vec(self, m):
+        """Mixed async-reset lower slice and non-reset upper slice of one reg."""
+        cr = self.core_rng
+        w = cr.choice([8, 12, 16])
+        mid = w // 2
+        t = SvT(w)
+        t_lo = SvT(mid)
+        t_hi = SvT(w - mid)
+        pl = self.pool(m)
+        def pick_src(tw):
+            cands = [(n, st) for n, st in pl if svir.width(st) >= tw]
+            if cands and cr.chance(85):
+                n, st = cr.choice(cands)
+                sw = svir.width(st)
+                ref = self.ref(n, st)
+                if sw == tw and not as_vec(st).signed and not as_vec(st).scalar:
+                    return ref
+                lo = cr.range(0, sw - tw)
+                return SPsel(SvT(tw, False, as_vec(st).bit), ref,
+                             lo + tw - 1, lo)
+            return SConst(SvT(tw), cr.bits(tw))
+        lo_e = pick_src(mid)
+        hi_e = pick_src(w - mid)
+        name = m.fresh("r")
+        self.add_sig(m, name, t, "reg", 0, True, ["c0", "off"])
+        rn, lvl = m.reset
+        lo_tgt = SPsel(t_lo, SRef(t, name), mid - 1, 0)
+        hi_tgt = SPsel(t_hi, SRef(t, name), w - 1, mid)
+        rst = SReset(rn, lvl, True,
+                     [SAsg(lo_tgt, SConst(t_lo, cr.bits(mid)), True)])
+        m.items.append(SFF(m.fresh("p"), "clk", "pos", rst, [],
+                           [SAsg(lo_tgt, lo_e, True)], True))
+        m.items.append(SFF(m.fresh("p"), "clk", "pos", None, [],
+                           [SAsg(hi_tgt, hi_e, True)], True))
+        self.features.add("partial-reset-slice")
 
     # ------------------------------------------- whole-design (wdo)
 
@@ -1060,6 +1150,13 @@ class SvGen:
             self.t0_clocks(m)
         for clock, edge, regs, reset_k in groups:
             self.make_ff(m, clock, edge, regs, reset_k)
+        if not self.deadmode:
+            if (depth > 0 and self.core_rng.chance(45)) \
+                    or (depth == 0 and self.core_rng.chance(25)):
+                self.new_const_init(m)
+            if m.reset is not None and self.reset[2] in ("async", "mixed") \
+                    and not self.clean and self.core_rng.chance(35):
+                self.new_partial_reset_vec(m)
         # outputs: a register or a continuous assignment
         outs = []
         for _ in range(n_out):
@@ -1645,7 +1742,27 @@ class SvGen:
         if self.reset:
             r = rng.range(1, 3)
             level = self.reset[1]
-            reset = STbReset("rst", level, 3, 3 + r * PERIOD)
+            rel_ns = 3 + r * PERIOD
+            xz_ns, xz_val, xz_end_ns, xz_end_val, xz_rel_ns = 0, "", 0, "", 0
+            if not self.clean and self.reset[2] in ("async", "mixed") \
+                    and cycles >= 6 and self.core_rng.chance(35):
+                cr = self.core_rng
+                inact = "0" if level == "1" else "1"
+                cand_xz = rel_ns + PERIOD
+                cand_end = cand_xz + 4
+                cand_rel = cand_xz + PERIOD
+                if cand_rel < cycles * PERIOD:
+                    xz_ns = cand_xz
+                    xz_val = cr.choice(["x", "z"])
+                    xz_end_ns = cand_end
+                    if cr.chance(50):
+                        xz_end_val = inact
+                    else:
+                        xz_end_val = level
+                        xz_rel_ns = cand_rel
+                    self.features.add("arst-xz-edge")
+            reset = STbReset("rst", level, 3, rel_ns, xz_ns, xz_val,
+                             xz_end_ns, xz_end_val, xz_rel_ns)
             clean_from = r + 1
         inputs = []
         for name, t, f, mode, off in ins:

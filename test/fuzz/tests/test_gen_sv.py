@@ -77,7 +77,9 @@ class TestGenSv(unittest.TestCase):
                   "bsel-dyn", "mem-oor", "write-oor", "xz-input", "xconst",
                   "case-casez", "case-unique", "case-priority", "locals",
                   "nba-comb", "in-fall", "in-rise", "in-offset", "wide",
-                  "clean", "obs:sparse", "obs:full"):
+                  "clean", "obs:sparse", "obs:full",
+                  "arst-else-only", "ram-arst-else", "ram-arst-rst",
+                  "const-init", "partial-reset-slice", "arst-xz-edge"):
             self.assertIn(f, seen)
 
     def test_clean_cases(self):

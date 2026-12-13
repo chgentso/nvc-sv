@@ -323,6 +323,13 @@ class SFF:
     clock_bit: Optional[int] = None
 
 
+@node("sv_init")
+class SInit:
+    """Constant initial block (module-level variable initialisation)."""
+    label: str
+    body: List[Any]
+
+
 @node("sv_pmap")
 class SPMap:
     formal: str
@@ -438,6 +445,11 @@ class STbReset:
     level: str              # active level
     assert_ns: int
     release_ns: int
+    xz_ns: int = 0
+    xz_val: str = ""
+    xz_end_ns: int = 0
+    xz_end_val: str = ""
+    xz_rel_ns: int = 0
 
 
 @node("sv_input")
@@ -651,6 +663,8 @@ def item_rw(it):
         expr_reads(it.conseq, reads)
         stmts_rw(it.pass_body or [], reads, writes)
         stmts_rw(it.fail_body or [], reads, writes)
+    elif isinstance(it, SInit):
+        stmts_rw(it.body, reads, writes)
     return reads, writes
 
 
@@ -917,14 +931,31 @@ class _Check:
                 self.err(where, "raw module with items")
             return
         drivers = {}
+        slice_drivers = {}
 
-        def drive(n, what):
+        def drive(n, what, slices=None):
             if n not in env:
                 self.err(where, "%s drives unknown %s" % (what, n))
                 return
-            if n in drivers:
+            if slices:
+                if n in drivers:
+                    self.err(where, "%s has two drivers (%s, %s)" %
+                             (n, drivers[n], what))
+                    return
+                prev = slice_drivers.setdefault(n, [])
+                for lo, hi in slices:
+                    for plo, phi, pwhat in prev:
+                        if not (hi < plo or lo > phi):
+                            self.err(where, "%s has two drivers (%s, %s)" %
+                                     (n, pwhat, what))
+                            return
+                for lo, hi in slices:
+                    prev.append((lo, hi, what))
+                return
+            if n in drivers or n in slice_drivers:
+                old = drivers.get(n) or slice_drivers[n][0][2]
                 self.err(where, "%s has two drivers (%s, %s)" %
-                         (n, drivers[n], what))
+                         (n, old, what))
             drivers[n] = what
 
         lpar = {lp.name for lp in m.lparams + m.params}
@@ -932,9 +963,9 @@ class _Check:
         for it in items:
             self.item(where, it, env, sig, drive, mods, lpar, ())
         for p in m.ports:
-            if p.dir == "out" and p.name not in drivers:
+            if p.dir == "out" and p.name not in drivers and p.name not in slice_drivers:
                 self.err(where, "output %s not driven" % p.name)
-            if p.dir == "in" and p.name in drivers:
+            if p.dir == "in" and (p.name in drivers or p.name in slice_drivers):
                 self.err(where, "input %s driven" % p.name)
 
     def _rank_rule(self, where, it, reads, writes, sig, star):
@@ -1009,7 +1040,8 @@ class _Check:
                         self.err(where, "reset value is not constant")
             r, w = item_rw(it)
             for n in w:
-                drive(n, it.label)
+                sl = self._const_slices_of(it, n)
+                drive(n, it.label, sl)
             dom = self.domain(it, sig)
             for n in w:
                 s = sig.get(n)
@@ -1139,8 +1171,58 @@ class _Check:
                     if s is not None and "c2p" in s.times:
                         self.err(where, "%s (derived clock) reads %s, which "
                                  "changes at the clk2 edge" % (it.label, n))
+        elif isinstance(it, SInit):
+            self.stmts(where, it.body, env, False, False)
+            for s in it.body:
+                if not isinstance(s, SAsg) or s.nba or expr_reads(s.value):
+                    self.err(where, "%s: initial statement must be const blocking assign"
+                             % it.label)
+                else:
+                    tn = target_name(s.target)
+                    sg = sig.get(tn)
+                    if sg is None or sg.kind != "reg":
+                        self.err(where, "%s: initial target %s is not a reg" %
+                                 (it.label, tn))
         else:
             self.err(where, "unknown item %r" % (it,))
+
+    @staticmethod
+    def _const_slices_of(it, name):
+        """Return list of (lo, hi) if every write to `name` in SFF `it` is a
+        constant part/bit select, else None."""
+        slices = []
+        whole = [False]
+
+        def walk(ss):
+            for s in ss:
+                if isinstance(s, SAsg):
+                    if target_name(s.target) != name:
+                        continue
+                    tg = s.target
+                    if isinstance(tg, SPsel) and isinstance(tg.base, SRef):
+                        slices.append((tg.lo, tg.hi))
+                    elif isinstance(tg, SBsel) and isinstance(tg.base, SRef) \
+                            and isinstance(tg.idx, SIdx):
+                        slices.append((tg.idx.value, tg.idx.value))
+                    else:
+                        whole[0] = True
+                elif isinstance(s, SIf):
+                    walk(s.then)
+                    walk(s.els or [])
+                elif isinstance(s, SCase):
+                    for ci in s.items:
+                        walk(ci.body)
+                    walk(s.default or [])
+                elif isinstance(s, SImmAssert):
+                    walk(s.pass_body or [])
+                    walk(s.fail_body or [])
+
+        walk(it.body)
+        if it.reset:
+            walk(it.reset.body)
+        if whole[0] or not slices:
+            return None
+        return slices
 
     def port_facts(self, where, it, p, outer, inner):
         """Rank, quiet flag and change times agree across a port: the
@@ -1201,7 +1283,19 @@ class _Check:
                          c.port)
         if tb.reset:
             seen.add(tb.reset.port)
-            for t in (tb.reset.assert_ns, tb.reset.release_ns):
+            ts = [tb.reset.assert_ns, tb.reset.release_ns]
+            if tb.reset.xz_ns:
+                if tb.reset.xz_val not in ("x", "z") \
+                        or tb.reset.xz_end_val not in ("0", "1") \
+                        or tb.reset.xz_ns <= tb.reset.release_ns \
+                        or tb.reset.xz_end_ns <= tb.reset.xz_ns:
+                    self.err("tb", "bad reset x/z schedule")
+                ts += [tb.reset.xz_ns, tb.reset.xz_end_ns]
+                if tb.reset.xz_rel_ns:
+                    if tb.reset.xz_rel_ns <= tb.reset.xz_end_ns:
+                        self.err("tb", "bad reset x/z release time")
+                    ts.append(tb.reset.xz_rel_ns)
+            for t in ts:
                 if t % 10 in (0, 5, 9):
                     self.err("tb", "reset edge on a clock or sampler time")
         for i in tb.inputs:
@@ -1248,6 +1342,8 @@ def errors(case):
         for i in case.tb.inputs:
             if any(ch in "xz" for v in i.values for ch in v):
                 c.err("tb", "clean case: x/z input")
+        if case.tb.reset and case.tb.reset.xz_ns:
+            c.err("tb", "clean case: x/z reset")
     return c.errs
 
 

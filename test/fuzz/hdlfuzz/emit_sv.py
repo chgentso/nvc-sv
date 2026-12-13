@@ -22,8 +22,8 @@ from .svir import (SvT, SvStruct, SvMem, SRef, SConst, SGVar, SIdx, SBsel,
                    SPsel,
                    SIpsel, SFsel, SMsel, SCat, SRep, SUn, SBin, SCond, SCast,
                    SSvaFn, SAsg, SDisplay, SImmAssert, SIf, SCase, SAssign,
-                   SComb, SFF, SInst, SGenFor, SGenIf, SMonitor, SAssertProp,
-                   TB_NAME, FIRST_NS, width)
+                   SComb, SFF, SInit, SInst, SGenFor, SGenIf, SMonitor,
+                   SAssertProp, TB_NAME, FIRST_NS, width)
 
 TIMESCALE = "`timescale 1ns/1ns\n"
 
@@ -205,6 +205,8 @@ def item(m, it, ind=2):
             body = [SIf(cond, it.reset.body, it.body)]
         head = "%s @(%s)" % ("always" if it.plain else "always_ff", sens)
         return block(head, it.label, it.locals, body, ind)
+    if isinstance(it, SInit):
+        return block("initial", it.label, [], it.body, ind)
     if isinstance(it, SInst):
         pm = ",\n".join("%s    .%s(%s)" % (p, x.formal, x.actual)
                         for x in it.ports)
@@ -355,9 +357,17 @@ def testbench(case):
     if tb.reset:
         r = tb.reset
         act = r.level
-        out.append("  initial begin #%d %s = 1'b%s; #%d %s = 1'b%s; end" %
-                   (r.assert_ns, r.port, act, r.release_ns - r.assert_ns,
-                    r.port, "0" if act == "1" else "1"))
+        inact = "0" if act == "1" else "1"
+        seq = "#%d %s = 1'b%s; #%d %s = 1'b%s;" % (
+            r.assert_ns, r.port, act, r.release_ns - r.assert_ns, r.port, inact)
+        if r.xz_ns:
+            seq += " #%d %s = 1'b%s; #%d %s = 1'b%s;" % (
+                r.xz_ns - r.release_ns, r.port, r.xz_val,
+                r.xz_end_ns - r.xz_ns, r.port, r.xz_end_val)
+            if r.xz_rel_ns:
+                seq += " #%d %s = 1'b%s;" % (
+                    r.xz_rel_ns - r.xz_end_ns, r.port, inact)
+        out.append("  initial begin %s end" % seq)
     for i in tb.inputs:
         out.append("  initial begin")
         out.append("    #%d %s = %s;" % (FIRST_NS, i.port,
