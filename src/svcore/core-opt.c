@@ -803,6 +803,7 @@ static void opt_collect_deps(const core_region_t *r,
    case CORE_OP_NOT:
    case CORE_OP_LNOT:
    case CORE_OP_NEG:
+   case CORE_OP_COERCE_2S:
    case CORE_OP_RED_AND:
    case CORE_OP_RED_OR:
    case CORE_OP_RED_XOR:
@@ -1204,6 +1205,14 @@ static int32_t fold_unary_const(opt_ctx_t *oc, const core_vert_t *v,
    }
 
    switch (v->op) {
+   case CORE_OP_COERCE_2S:
+      for (uint32_t i = 0; i < nw; i++) {
+         const uint64_t wm = word_mask(width, i);
+         ra[i] = (aa[i] & ~ab[i]) & wm;
+         rb[i] = 0u;
+      }
+      break;
+
    case CORE_OP_NOT:
       for (uint32_t i = 0; i < nw; i++) {
          const uint64_t wm = word_mask(width, i);
@@ -1886,6 +1895,11 @@ static void update_vert_flags(core_region_t *r, int32_t vid)
       }
       break;
 
+   case CORE_OP_COERCE_2S:
+      k2s = true;
+      nz = true;
+      break;
+
    case CORE_OP_NOT:
    case CORE_OP_LNOT:
    case CORE_OP_NEG:
@@ -2174,6 +2188,7 @@ static void simplify_vert(opt_ctx_t *oc, int32_t vid)
    case CORE_OP_NOT:
    case CORE_OP_LNOT:
    case CORE_OP_NEG:
+   case CORE_OP_COERCE_2S:
    case CORE_OP_RED_AND:
    case CORE_OP_RED_OR:
    case CORE_OP_RED_XOR:
@@ -2210,6 +2225,11 @@ static void simplify_vert(opt_ctx_t *oc, int32_t vid)
             const int32_t ext = opt_make_extract(oc, a, 0, width);
             opt_redirect(oc, vid, ext);
             r->opt.n_slice_simps++;
+            return;
+         }
+         if (op == CORE_OP_COERCE_2S && av->is_two_state) {
+            opt_redirect(oc, vid, a);
+            r->opt.n_alg_simps++;
             return;
          }
          if (op == CORE_OP_NOT && av->op == CORE_OP_NOT) {

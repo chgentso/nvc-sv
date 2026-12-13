@@ -182,6 +182,7 @@ static uint32_t est_vert_irs(const core_region_t *r, const core_vert_t *v)
    case CORE_OP_MEM_RD:
       return 30u + 12u * nw;
    case CORE_OP_NOT:
+   case CORE_OP_COERCE_2S:
    case CORE_OP_ZEXT:
    case CORE_OP_SEXT:
       est = 6u * nw;
@@ -317,6 +318,7 @@ static void collect_vert_deps(const core_region_t *r,
    case CORE_OP_NOT:
    case CORE_OP_LNOT:
    case CORE_OP_NEG:
+   case CORE_OP_COERCE_2S:
    case CORE_OP_RED_AND:
    case CORE_OP_RED_OR:
    case CORE_OP_RED_XOR:

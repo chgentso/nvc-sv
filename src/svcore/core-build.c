@@ -50,6 +50,7 @@ const char *core_op_name(core_op_t op)
       [CORE_OP_NOT]         = "NOT",
       [CORE_OP_LNOT]        = "LNOT",
       [CORE_OP_NEG]         = "NEG",
+      [CORE_OP_COERCE_2S]   = "COERCE_2S",
       [CORE_OP_RED_AND]     = "RED_AND",
       [CORE_OP_RED_OR]      = "RED_OR",
       [CORE_OP_RED_XOR]     = "RED_XOR",
@@ -2748,6 +2749,40 @@ static int32_t emit_unary(flat_ctx_t *fc, core_op_t op, int32_t a_v,
    return id;
 }
 
+static int32_t emit_coerce_2s(flat_ctx_t *fc, int32_t a_v)
+{
+   if (a_v < 0)
+      return a_v;
+   const core_vert_t *av = &(fc->r->verts.items[a_v]);
+   if (av->is_two_state || av->op == CORE_OP_COERCE_2S)
+      return a_v;
+
+   const uint32_t width = av->width;
+   const bool is_signed = av->is_signed != 0;
+   if (av->op == CORE_OP_CONST) {
+      const uint32_t nw = av->const_nwords;
+      if (nw == 1) {
+         const uint64_t ca = fc->r->const_a.items[av->const_off];
+         const uint64_t cb = fc->r->const_b.items[av->const_off];
+         return emit_const_u64(fc, width, ca & ~cb, 0, is_signed);
+      }
+      uint64_t *oa = xmalloc_array(nw, sizeof(uint64_t));
+      uint64_t *ob = xcalloc_array(nw, sizeof(uint64_t));
+      for (uint32_t i = 0; i < nw; i++)
+         oa[i] = fc->r->const_a.items[av->const_off + i]
+            & ~fc->r->const_b.items[av->const_off + i];
+      const int32_t cid = emit_const_words(fc, width, oa, ob, is_signed);
+      free(oa);
+      free(ob);
+      return cid;
+   }
+
+   const int32_t id = emit_unary(fc, CORE_OP_COERCE_2S, a_v, width, is_signed);
+   fc->r->verts.items[id].is_two_state = 1;
+   fc->r->verts.items[id].flags |= CORE_VERT_NO_Z;
+   return id;
+}
+
 static int64_t sext64(uint64_t v, uint32_t w)
 {
    if (w == 0 || w >= 64)
@@ -3210,6 +3245,11 @@ static void ssa_write(flat_ctx_t *fc, ssa_state_t *ssa, int32_t target_id,
    const uint32_t tw = target_width(fc, target_id);
    const bool vsg = fc->r->verts.items[val_v].is_signed != 0;
    val_v = emit_resize(fc, val_v, tw, vsg);
+   const bool t2s = (target_id < 0)
+      ? fc->locals.items[-target_id - 1].is_two_state
+      : fc->r->nets.items[target_id].is_two_state;
+   if (t2s)
+      val_v = emit_coerce_2s(fc, val_v);
 
    ssa_bind_list_t *list = (ssa->is_seq && is_nba && target_id >= 0)
       ? &ssa->nba_binds : &ssa->binds;
@@ -4641,6 +4681,9 @@ static int32_t lower_expr(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
          const uint32_t eval_w = (vlog_subkind(e) == V_CAST_SIGN) ? iw : MAX(iw, tw);
          int32_t v = lower_expr(fc, env, ssa, vlog_value(e), eval_w, isg);
          v = emit_resize(fc, v, tw, isg);
+         if ((vlog_subkind(e) == V_CAST_TYPE || vlog_subkind(e) == V_CAST_TYPEREF)
+             && vlog_has_type(e) && vlog_is_two_state(vlog_type(e)))
+            v = emit_coerce_2s(fc, v);
          if (ctx_w > 0)
             v = emit_resize(fc, v, ctx_w, ctx_signed && tsg);
          return v;
@@ -7095,6 +7138,48 @@ static core_region_t *flatten_region(build_index_t *idx, blk_node_t *root_bn,
    // 6. Merge multiple FFs targeting disjoint slices of the same net (resolving
    //    pure wire/buffer clock & reset chains such as bypass clock-gate cells).
    merge_duplicate_ffs(&fc);
+
+   // 7. Coerce 4-state expressions feeding any 2-state net/FF/latch/memwr so
+   //    downstream wire-substitution and slice-bypass passes stay sound.
+   for (unsigned i = 0; i < r->nets.count; i++) {
+      if (r->nets.items[i].alias_to < 0 && r->nets.items[i].is_two_state) {
+         if (r->nets.items[i].driver_v >= 0) {
+            const int32_t cv = emit_coerce_2s(&fc, r->nets.items[i].driver_v);
+            r->nets.items[i].driver_v = cv;
+         }
+         if (r->nets.items[i].init_v >= 0) {
+            const int32_t cv = emit_coerce_2s(&fc, r->nets.items[i].init_v);
+            r->nets.items[i].init_v = cv;
+         }
+      }
+   }
+   for (unsigned i = 0; i < r->ffs.count; i++) {
+      const int32_t qn = core_net_find(r, r->ffs.items[i].net_id);
+      if (r->nets.items[qn].is_two_state) {
+         const int32_t dv = emit_coerce_2s(&fc, r->ffs.items[i].d_v);
+         r->ffs.items[i].d_v = dv;
+         if (r->ffs.items[i].rst_val_v >= 0) {
+            const int32_t rv = emit_coerce_2s(&fc, r->ffs.items[i].rst_val_v);
+            r->ffs.items[i].rst_val_v = rv;
+         }
+      }
+   }
+   for (unsigned i = 0; i < r->latches.count; i++) {
+      const int32_t qn = core_net_find(r, r->latches.items[i].net_id);
+      if (r->nets.items[qn].is_two_state) {
+         const int32_t dv = emit_coerce_2s(&fc, r->latches.items[i].d_v);
+         r->latches.items[i].d_v = dv;
+         if (r->latches.items[i].vert_id >= 0)
+            r->verts.items[r->latches.items[i].vert_id].b = dv;
+      }
+   }
+   for (unsigned i = 0; i < r->memwrs.count; i++) {
+      const int32_t mn = core_net_find(r, r->memwrs.items[i].mem_id);
+      if (r->nets.items[mn].is_two_state) {
+         const int32_t dv = emit_coerce_2s(&fc, r->memwrs.items[i].data_v);
+         r->memwrs.items[i].data_v = dv;
+      }
+   }
 
    // Clean up transient flattening state
    for (unsigned i = 0; i < fc.envs.count; i++) {

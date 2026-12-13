@@ -52,6 +52,7 @@ typedef enum {
    CORE_OP_NOT,
    CORE_OP_LNOT,
    CORE_OP_NEG,
+   CORE_OP_COERCE_2S,
    CORE_OP_RED_AND,
    CORE_OP_RED_OR,
    CORE_OP_RED_XOR,

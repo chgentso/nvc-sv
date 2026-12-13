@@ -1160,6 +1160,25 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
          return res;
       }
 
+   case CORE_OP_COERCE_2S:
+      {
+         eval_t av = get_vert_val(ec, v->a);
+         if (!ec->is_4s) {
+            emit_bail_if(ec, av.is_x);
+            eval_t res = alloc_eval(ec, width);
+            for (uint32_t i = 0; i < nw; i++)
+               res.a[i] = u64_mask(ec, av.a[i], word_mask(width, i));
+            return res;
+         }
+         eval_t res = alloc_eval(ec, width);
+         for (uint32_t i = 0; i < nw; i++) {
+            const uint64_t wm = word_mask(width, i);
+            res.a[i] = u64_mask(ec, u64_and(ec, av.a[i], u64_not(ec, av.b[i])), wm);
+            res.b[i] = ec->c_zero;
+         }
+         return res;
+      }
+
    case CORE_OP_NOT:
       {
          eval_t av = get_vert_val(ec, v->a);
