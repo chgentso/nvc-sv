@@ -770,6 +770,17 @@ static void opt_canonicalize_nets(core_region_t *r)
          r->nets.items[mw->xedge_rst_net].flags |= CORE_NET_ASYNC_RST;
       }
    }
+   for (unsigned i = 0; i < r->viols.count; i++) {
+      core_viol_t *vl = &(r->viols.items[i]);
+      if (vl->clk_net >= 0) {
+         opt_resolve_signal_bit(r, &vl->clk_net, &vl->clk_bit);
+         r->nets.items[vl->clk_net].flags |= CORE_NET_CLOCK;
+      }
+      if (vl->rst_net >= 0) {
+         opt_resolve_signal_bit(r, &vl->rst_net, &vl->rst_bit);
+         r->nets.items[vl->rst_net].flags |= CORE_NET_ASYNC_RST;
+      }
+   }
    for (unsigned i = 0; i < r->verts.count; i++) {
       core_vert_t *v = &(r->verts.items[i]);
       if ((v->op == CORE_OP_NET_RD || v->op == CORE_OP_MEM_RD) && v->a >= 0)
@@ -1071,6 +1082,11 @@ static void opt_compute_topo_and_sccs(opt_ctx_t *oc, i32_list_t *topo_out)
       if (mw->en_v >= 0)    APUSH(work, mw->en_v);
       if (mw->addr_v >= 0)  APUSH(work, mw->addr_v);
       if (mw->data_v >= 0)  APUSH(work, mw->data_v);
+   }
+   for (unsigned i = 0; i < r->viols.count; i++) {
+      const core_viol_t *vl = &(r->viols.items[i]);
+      if (vl->cond_v >= 0)     APUSH(work, vl->cond_v);
+      if (vl->rst_cond_v >= 0) APUSH(work, vl->rst_cond_v);
    }
    for (unsigned i = 0; i < r->opaques.count; i++) {
       if (r->opaques.items[i].vert_id >= 0)
@@ -3440,6 +3456,26 @@ static void opt_apply_replacements(opt_ctx_t *oc)
          mv->c = mw->data_v;
       }
    }
+
+   unsigned v_keep = 0;
+   for (unsigned i = 0; i < r->viols.count; i++) {
+      core_viol_t vl = r->viols.items[i];
+      if (vl.cond_v >= 0)     vl.cond_v = opt_resolve(oc, vl.cond_v);
+      if (vl.rst_cond_v >= 0) vl.rst_cond_v = opt_resolve(oc, vl.rst_cond_v);
+      const bool cond_zero = (vl.cond_v < 0)
+         || (r->verts.items[vl.cond_v].op == CORE_OP_CONST
+             && !const_is_def1(r, &(r->verts.items[vl.cond_v])));
+      const bool rst_zero = (vl.rst_cond_v < 0)
+         || (r->verts.items[vl.rst_cond_v].op == CORE_OP_CONST
+             && !const_is_def1(r, &(r->verts.items[vl.rst_cond_v])));
+      if (cond_zero && rst_zero) {
+         oc->changed = true;
+         r->opt.n_alg_simps++;
+         continue;
+      }
+      r->viols.items[v_keep++] = vl;
+   }
+   r->viols.count = v_keep;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -3484,6 +3520,11 @@ static void opt_dce_and_compact(core_region_t *r)
       if (mw->en_v >= 0)    APUSH(work, mw->en_v);
       if (mw->addr_v >= 0)  APUSH(work, mw->addr_v);
       if (mw->data_v >= 0)  APUSH(work, mw->data_v);
+   }
+   for (unsigned i = 0; i < r->viols.count; i++) {
+      const core_viol_t *vl = &(r->viols.items[i]);
+      if (vl->cond_v >= 0)     APUSH(work, vl->cond_v);
+      if (vl->rst_cond_v >= 0) APUSH(work, vl->rst_cond_v);
    }
    for (unsigned i = 0; i < r->opaques.count; i++) {
       if (r->opaques.items[i].vert_id >= 0)
@@ -3673,6 +3714,11 @@ static void opt_dce_and_compact(core_region_t *r)
       if (mw->en_v >= 0)    mw->en_v = remap[mw->en_v];
       if (mw->addr_v >= 0)  mw->addr_v = remap[mw->addr_v];
       if (mw->data_v >= 0)  mw->data_v = remap[mw->data_v];
+   }
+   for (unsigned i = 0; i < r->viols.count; i++) {
+      core_viol_t *vl = &(r->viols.items[i]);
+      if (vl->cond_v >= 0)     vl->cond_v = remap[vl->cond_v];
+      if (vl->rst_cond_v >= 0) vl->rst_cond_v = remap[vl->rst_cond_v];
    }
    for (unsigned i = 0; i < r->opaques.count; i++) {
       if (r->opaques.items[i].vert_id >= 0)

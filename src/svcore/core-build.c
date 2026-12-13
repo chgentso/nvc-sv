@@ -126,6 +126,7 @@ static void core_region_free(core_region_t *r)
    ACLEAR(r->ffs);
    ACLEAR(r->latches);
    ACLEAR(r->memwrs);
+   ACLEAR(r->viols);
    ACLEAR(r->opaques);
    ACLEAR(r->inputs);
    ACLEAR(r->outputs);
@@ -2167,6 +2168,12 @@ typedef struct {
 } ssa_memwr_t;
 
 typedef struct {
+   uint8_t kind;        // core_viol_kind_t
+   bool    is_case;
+   int32_t cond_v;      // 1-bit 2s vertex (already gated by path_cond_v)
+} ssa_viol_t;
+
+typedef struct {
    vlog_node_t decl;
    uint32_t    width;
    bool        is_signed;
@@ -2179,6 +2186,7 @@ typedef struct {
    ssa_bind_list_t binds;
    ssa_bind_list_t nba_binds;   // Used in sequential always blocks
    A(ssa_memwr_t)  memwrs;
+   A(ssa_viol_t)   viols;
    bool            is_seq;
    bool            track_path_cond;
    bool            returned;
@@ -3345,6 +3353,7 @@ static void ssa_free(ssa_state_t *s)
    ACLEAR(s->binds);
    ACLEAR(s->nba_binds);
    ACLEAR(s->memwrs);
+   ACLEAR(s->viols);
 }
 
 static void ssa_merge_bind_list(flat_ctx_t *fc, int32_t cond_v,
@@ -4209,7 +4218,12 @@ static int32_t lower_user_fcall(flat_ctx_t *fc, blk_env_t *env,
    fc->local_map = hash_new(16);
    fc->active_funcs[fc->func_depth++] = fn;
 
-   ssa_state_t fssa = { .is_seq = false, .path_cond_v = -1 };
+   ssa_state_t fssa = {
+      .is_seq          = false,
+      .track_path_cond = (ssa != NULL && ssa->track_path_cond)
+                         || vlog_stmt_unique_kind(fn) != 0,
+      .path_cond_v     = (ssa != NULL) ? ssa->path_cond_v : -1,
+   };
 
    // Return variable bound to fn itself
    const int32_t ret_lid = add_local_var(fc, fn, ret_w, ret_sg, ret_2s);
@@ -4245,6 +4259,10 @@ static int32_t lower_user_fcall(flat_ctx_t *fc, blk_env_t *env,
       lower_stmt(fc, env, &fssa, vlog_stmt(fn, i));
 
    const int32_t res = ssa_read(fc, &fssa, ret_lid);
+   if (ssa != NULL) {
+      for (unsigned i = 0; i < fssa.viols.count; i++)
+         APUSH(ssa->viols, fssa.viols.items[i]);
+   }
    ssa_free(&fssa);
    hash_free(fc->local_map);
    fc->local_map = saved_local_map;
@@ -5183,12 +5201,86 @@ static int32_t and_path_cond(flat_ctx_t *fc, int32_t base_cond, int32_t extra)
    return emit_binary(fc, CORE_OP_LAND, base_cond, extra, 1, false);
 }
 
+static void record_unique_viol(flat_ctx_t *fc, ssa_state_t *ssa,
+                               vlog_flags_t flags, bool is_case,
+                               const int32_t *raw_preds, unsigned npreds,
+                               bool has_default)
+{
+   const vlog_flags_t uflags = flags & (VLOG_F_UNIQUE | VLOG_F_UNIQUE0 | VLOG_F_PRIORITY);
+   if (uflags == 0)
+      return;
+
+   int32_t seen_one = fc->v_const0_1;
+   int32_t seen_two = fc->v_const0_1;
+   for (unsigned i = 0; i < npreds; i++) {
+      // Exact 1-bit 2-state definite-1 boolean (IEEE 1800 §12.4 / §12.5)
+      const core_vert_t *pv = &(fc->r->verts.items[raw_preds[i]]);
+      int32_t ti = (pv->width == 1 && pv->is_two_state)
+         ? raw_preds[i]
+         : emit_mux_if(fc, raw_preds[i], fc->v_const1_1, fc->v_const0_1);
+      if (i == 0) {
+         seen_one = ti;
+      }
+      else {
+         const int32_t both = emit_binary(fc, CORE_OP_AND, seen_one, ti, 1, false);
+         seen_two = (i == 1) ? both
+            : emit_binary(fc, CORE_OP_OR, seen_two, both, 1, false);
+         seen_one = emit_binary(fc, CORE_OP_OR, seen_one, ti, 1, false);
+      }
+   }
+
+   if ((uflags & (VLOG_F_UNIQUE | VLOG_F_UNIQUE0)) && npreds >= 2) {
+      int32_t cond = (ssa->path_cond_v >= 0)
+         ? emit_mux_if(fc, ssa->path_cond_v, seen_two, fc->v_const0_1)
+         : seen_two;
+      ssa_viol_t v = {
+         .kind    = (uflags & VLOG_F_UNIQUE0)
+            ? CORE_VIOL_UNIQUE0_MULTI : CORE_VIOL_UNIQUE_MULTI,
+         .is_case = is_case,
+         .cond_v  = cond,
+      };
+      APUSH(ssa->viols, v);
+   }
+
+   if ((uflags & (VLOG_F_UNIQUE | VLOG_F_PRIORITY)) && !has_default) {
+      int32_t none = (npreds == 0) ? fc->v_const1_1
+         : emit_mux_if(fc, seen_one, fc->v_const0_1, fc->v_const1_1);
+      int32_t cond = (ssa->path_cond_v >= 0)
+         ? emit_mux_if(fc, ssa->path_cond_v, none, fc->v_const0_1)
+         : none;
+      ssa_viol_t v = {
+         .kind    = (uflags & VLOG_F_PRIORITY)
+            ? CORE_VIOL_PRIORITY_NONE : CORE_VIOL_UNIQUE_NONE,
+         .is_case = is_case,
+         .cond_v  = cond,
+      };
+      APUSH(ssa->viols, v);
+   }
+}
+
 static void lower_if_chain(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
                            vlog_node_t if_stmt, unsigned idx)
 {
    const unsigned nconds = vlog_conds(if_stmt);
    if (idx >= nconds)
       return;
+
+   if (idx == 0
+       && (vlog_flags(if_stmt) & (VLOG_F_UNIQUE | VLOG_F_UNIQUE0 | VLOG_F_PRIORITY))) {
+      A(int32_t) uconds = AINIT;
+      for (unsigned i = 0; i < nconds; i++) {
+         vlog_node_t ci = vlog_cond(if_stmt, i);
+         if (vlog_has_value(ci)) {
+            uint32_t uw;
+            bool usg;
+            expr_self_type(fc, env, vlog_value(ci), &uw, &usg);
+            APUSH(uconds, lower_expr(fc, env, ssa, vlog_value(ci), uw, usg));
+         }
+      }
+      record_unique_viol(fc, ssa, vlog_flags(if_stmt), false,
+                         uconds.items, uconds.count, uconds.count < nconds);
+      ACLEAR(uconds);
+   }
 
    vlog_node_t c = vlog_cond(if_stmt, idx);
    if (!vlog_has_value(c)) {
@@ -5241,6 +5333,10 @@ static void lower_if_chain(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
       APUSH(ssa->memwrs, t_ssa.memwrs.items[i]);
    for (unsigned i = 0; i < e_ssa.memwrs.count; i++)
       APUSH(ssa->memwrs, e_ssa.memwrs.items[i]);
+   for (unsigned i = 0; i < t_ssa.viols.count; i++)
+      APUSH(ssa->viols, t_ssa.viols.items[i]);
+   for (unsigned i = 0; i < e_ssa.viols.count; i++)
+      APUSH(ssa->viols, e_ssa.viols.items[i]);
 
    ssa->returned = t_ssa.returned && e_ssa.returned;
    ssa_free(&t_ssa);
@@ -5475,7 +5571,8 @@ static void lower_case_stmt(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
       if (ssa->track_path_cond) {
          item_pc = and_path_cond(fc, ssa->path_cond_v, pred);
          if (any_prev >= 0) {
-            const int32_t not_prev = emit_unary(fc, CORE_OP_LNOT, any_prev, 1, false);
+            const int32_t not_prev = emit_mux_if(fc, any_prev,
+                                                 fc->v_const0_1, fc->v_const1_1);
             item_pc = and_path_cond(fc, item_pc, not_prev);
          }
       }
@@ -5484,9 +5581,11 @@ static void lower_case_stmt(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
       for (unsigned j = 0; j < vlog_stmts(item) && !is.returned; j++)
          lower_stmt(fc, env, &is, vlog_stmt(item, j));
 
-      if (is.memwrs.count > 0) {
-         for (unsigned k = 0; k < is.memwrs.count; k++)
-            APUSH(ssa->memwrs, is.memwrs.items[k]);
+      for (unsigned k = 0; k < is.memwrs.count; k++)
+         APUSH(ssa->memwrs, is.memwrs.items[k]);
+      for (unsigned k = 0; k < is.viols.count; k++)
+         APUSH(ssa->viols, is.viols.items[k]);
+      if (ssa->track_path_cond) {
          any_prev = (any_prev < 0) ? pred
             : emit_binary(fc, CORE_OP_OR, any_prev, pred, 1, false);
       }
@@ -5495,21 +5594,32 @@ static void lower_case_stmt(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
       APUSH(item_states, is);
    }
 
+   if (vlog_flags(cs) & (VLOG_F_UNIQUE | VLOG_F_UNIQUE0 | VLOG_F_PRIORITY)) {
+      record_unique_viol(fc, ssa, vlog_flags(cs), true,
+                         preds.items, preds.count, def_item != NULL);
+   }
+
    int32_t def_pc = ssa->path_cond_v;
    if (def_item != NULL && preds.count > 0) {
-      // Only build negated-all-preds if default has memwrs
+      // Only build negated-all-preds if default has memwrs or violations
       ssa_state_t dtmp = ssa_fork(ssa, def_pc);
       for (unsigned j = 0; j < vlog_stmts(def_item) && !dtmp.returned; j++)
          lower_stmt(fc, env, &dtmp, vlog_stmt(def_item, j));
-      if (dtmp.memwrs.count > 0) {
+      if (dtmp.memwrs.count > 0 || dtmp.viols.count > 0) {
          int32_t any_m = preds.items[0];
          for (unsigned i = 1; i < preds.count; i++)
             any_m = emit_binary(fc, CORE_OP_OR, any_m, preds.items[i], 1, false);
-         const int32_t none_m = emit_unary(fc, CORE_OP_LNOT, any_m, 1, false);
+         const int32_t none_m = emit_mux_if(fc, any_m,
+                                            fc->v_const0_1, fc->v_const1_1);
          for (unsigned k = 0; k < dtmp.memwrs.count; k++) {
             dtmp.memwrs.items[k].en_v =
                and_path_cond(fc, dtmp.memwrs.items[k].en_v, none_m);
             APUSH(ssa->memwrs, dtmp.memwrs.items[k]);
+         }
+         for (unsigned k = 0; k < dtmp.viols.count; k++) {
+            dtmp.viols.items[k].cond_v =
+               emit_mux_if(fc, none_m, dtmp.viols.items[k].cond_v, fc->v_const0_1);
+            APUSH(ssa->viols, dtmp.viols.items[k]);
          }
       }
       merge_case_bind_list(fc, preds.items, preds.count, item_states.items,
@@ -5526,6 +5636,8 @@ static void lower_case_stmt(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
             lower_stmt(fc, env, &def_state, vlog_stmt(def_item, j));
          for (unsigned k = 0; k < def_state.memwrs.count; k++)
             APUSH(ssa->memwrs, def_state.memwrs.items[k]);
+         for (unsigned k = 0; k < def_state.viols.count; k++)
+            APUSH(ssa->viols, def_state.viols.items[k]);
       }
       merge_case_bind_list(fc, preds.items, preds.count, item_states.items,
                            &def_state, &ssa->binds, false);
@@ -6120,7 +6232,7 @@ static void emit_comb_always_results(flat_ctx_t *fc, blk_env_t *env,
          }
       }
 
-      if (any_pure_comb) {
+      if (any_pure_comb || ssa->viols.count > 0) {
          A(int32_t) filt = AINIT;
          for (unsigned i = 0; i < n_sens; i++) {
             const int32_t snid = core_net_find(fc->r, sens_nets[i]);
@@ -6268,13 +6380,43 @@ static void emit_comb_always_results(flat_ctx_t *fc, blk_env_t *env,
          fc->r->nets.items[nid].flags |= CORE_NET_LATCH;
       }
    }
+
+   for (unsigned i = 0; i < ssa->viols.count; i++) {
+      const ssa_viol_t *sv = &(ssa->viols.items[i]);
+      int32_t cv = sv->cond_v;
+      if (unfired_v >= 0)
+         cv = emit_mux_if(fc, unfired_v, fc->v_const0_1, cv);
+      core_viol_t v = {
+         .kind       = sv->kind,
+         .is_case    = sv->is_case,
+         .is_seq     = false,
+         .cond_v     = cv,
+         .rst_cond_v = -1,
+         .clk_net    = -1,
+         .rst_net    = -1,
+      };
+      APUSH(fc->r->viols, v);
+   }
+}
+
+static bool stmts_have_unique(const vlog_node_list_t *stmts)
+{
+   for (unsigned i = 0; i < stmts->count; i++) {
+      if (vlog_stmt_unique_kind(stmts->items[i]) != 0)
+         return true;
+   }
+   return false;
 }
 
 static void lower_always_comb(flat_ctx_t *fc, blk_env_t *env,
                               const vlog_node_list_t *stmts,
                               bool is_always_star, vlog_node_t ctrl)
 {
-   ssa_state_t ssa = { .is_seq = false, .path_cond_v = -1 };
+   ssa_state_t ssa = {
+      .is_seq          = false,
+      .track_path_cond = stmts_have_unique(stmts),
+      .path_cond_v     = -1,
+   };
    fc->in_comb_always = true;
    fc->comb_rbw_nets.count = 0;
    for (unsigned i = 0; i < stmts->count; i++)
@@ -6344,8 +6486,8 @@ static void lower_always_seq(flat_ctx_t *fc, blk_env_t *env,
                              int32_t rst_net, uint32_t rst_bit,
                              core_edge_t rst_edge)
 {
-   bool track_pc = false;
-   for (blk_env_t *ce = env; ce != NULL; ce = ce->parent) {
+   bool track_pc = stmts_have_unique(stmts);
+   for (blk_env_t *ce = env; ce != NULL && !track_pc; ce = ce->parent) {
       if (ce->has_mem) { track_pc = true; break; }
       if (!ce->bn->is_gen) break;
    }
@@ -6577,6 +6719,48 @@ static void lower_always_seq(flat_ctx_t *fc, blk_env_t *env,
          fc->r->verts.items[wid].a = mw->addr_v;
          fc->r->verts.items[wid].b = mw->data_v;
          fc->r->verts.items[wid].c = en_v;
+      }
+   }
+
+   // Emit unique/unique0/priority violation checks from clocked & reset branches
+   for (unsigned i = 0; i < clk_ssa.viols.count; i++) {
+      const ssa_viol_t *sv = &(clk_ssa.viols.items[i]);
+      int32_t cv = sv->cond_v;
+      if (rst_net >= 0)
+         cv = emit_mux_if(fc, rst_cond_v, fc->v_const0_1, cv);
+      core_viol_t v = {
+         .kind       = sv->kind,
+         .is_case    = sv->is_case,
+         .is_seq     = true,
+         .cond_v     = cv,
+         .rst_cond_v = -1,
+         .clk_net    = clk_net,
+         .clk_bit    = clk_bit,
+         .clk_edge   = clk_edge,
+         .rst_net    = rst_net,
+         .rst_bit    = rst_bit,
+         .rst_edge   = rst_edge,
+      };
+      APUSH(fc->r->viols, v);
+   }
+   if (rst_net >= 0) {
+      for (unsigned i = 0; i < rst_ssa.viols.count; i++) {
+         const ssa_viol_t *sv = &(rst_ssa.viols.items[i]);
+         const int32_t cv = emit_mux_if(fc, rst_cond_v, sv->cond_v, fc->v_const0_1);
+         core_viol_t v = {
+            .kind       = sv->kind,
+            .is_case    = sv->is_case,
+            .is_seq     = true,
+            .cond_v     = cv,
+            .rst_cond_v = sv->cond_v,
+            .clk_net    = clk_net,
+            .clk_bit    = clk_bit,
+            .clk_edge   = clk_edge,
+            .rst_net    = rst_net,
+            .rst_bit    = rst_bit,
+            .rst_edge   = rst_edge,
+         };
+         APUSH(fc->r->viols, v);
       }
    }
 

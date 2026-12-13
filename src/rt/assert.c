@@ -424,6 +424,25 @@ void emit_vhdl_diag(diag_t *d, vhdl_severity_t severity)
    emit_vhdl_diag_internal(d, severity, true);
 }
 
+void sv_report_warning(const char *msg)
+{
+   const int32_t msg_len = (int32_t)strlen(msg);
+   const diag_level_t level = get_diag_severity(SEVERITY_WARNING);
+   diag_t *d = diag_new(level, NULL);
+
+   if (format[SEVERITY_WARNING] != NULL) {
+      apply_format(d, format[SEVERITY_WARNING], SEVERITY_WARNING,
+                   (const uint8_t *)msg, msg_len);
+      diag_show_source(d, false);
+   }
+   else {
+      diag_write(d, msg, msg_len);
+      diag_show_source(d, false);
+   }
+
+   emit_vhdl_diag_internal(d, SEVERITY_WARNING, false);
+}
+
 void x_report(const uint8_t *msg, int32_t msg_len, int8_t severity,
               object_t *where)
 {

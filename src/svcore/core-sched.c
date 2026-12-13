@@ -161,6 +161,9 @@ void svcore_sched_free(core_sched_t *s)
       ACLEAR(s->astars.items[i].cons_mw);
    }
    ACLEAR(s->astars);
+   for (unsigned i = 0; i < s->viols.count; i++)
+      ACLEAR(s->viols.items[i].sens_slots);
+   ACLEAR(s->viols);
    free(s->net_is_astar_sens);
 
    free(s);
@@ -521,6 +524,17 @@ static void canonicalize_region_nets(core_region_t *r)
       if (mw->xedge_rst_net >= 0) {
          resolve_signal_bit(r, &mw->xedge_rst_net, &mw->xedge_rst_bit);
          r->nets.items[mw->xedge_rst_net].flags |= CORE_NET_ASYNC_RST;
+      }
+   }
+   for (unsigned i = 0; i < r->viols.count; i++) {
+      core_viol_t *vl = &(r->viols.items[i]);
+      if (vl->clk_net >= 0) {
+         resolve_signal_bit(r, &vl->clk_net, &vl->clk_bit);
+         r->nets.items[vl->clk_net].flags |= CORE_NET_CLOCK;
+      }
+      if (vl->rst_net >= 0) {
+         resolve_signal_bit(r, &vl->rst_net, &vl->rst_bit);
+         r->nets.items[vl->rst_net].flags |= CORE_NET_ASYNC_RST;
       }
    }
    for (unsigned i = 0; i < r->verts.count; i++) {
@@ -1132,6 +1146,11 @@ bool svcore_schedule_region(core_region_t *r)
       if (mw->en_v >= 0)   APUSH(work, mw->en_v);
       if (mw->addr_v >= 0) APUSH(work, mw->addr_v);
       if (mw->data_v >= 0) APUSH(work, mw->data_v);
+   }
+   for (unsigned i = 0; i < r->viols.count; i++) {
+      const core_viol_t *vl = &(r->viols.items[i]);
+      if (vl->cond_v >= 0)     APUSH(work, vl->cond_v);
+      if (vl->rst_cond_v >= 0) APUSH(work, vl->rst_cond_v);
    }
 
    i32_list_t deps = AINIT;
@@ -2168,6 +2187,56 @@ bool svcore_schedule_region(core_region_t *r)
       }
    }
 
+   for (unsigned i = 0; i < r->viols.count; i++) {
+      const core_viol_t *vl = &(r->viols.items[i]);
+      if (!vl->is_seq)
+         continue;
+      if (vl->clk_net >= 0) {
+         int32_t dom_id = -1;
+         for (unsigned d = 0; d < s->clk_domains.count; d++) {
+            const core_clk_domain_t *cd = &(s->clk_domains.items[d]);
+            if (cd->clk_net == vl->clk_net && cd->clk_bit == vl->clk_bit
+                && cd->clk_edge == vl->clk_edge) {
+               dom_id = (int32_t)d;
+               break;
+            }
+         }
+         if (dom_id < 0) {
+            dom_id = (int32_t)s->clk_domains.count;
+            core_clk_domain_t cd = {
+               .id         = (uint32_t)dom_id,
+               .clk_net    = vl->clk_net,
+               .clk_bit    = vl->clk_bit,
+               .clk_edge   = vl->clk_edge,
+               .is_derived = !(r->nets.items[vl->clk_net].flags & CORE_NET_INPUT),
+            };
+            APUSH(s->clk_domains, cd);
+         }
+      }
+      if (vl->rst_net >= 0) {
+         int32_t rdom_id = -1;
+         for (unsigned d = 0; d < s->arst_domains.count; d++) {
+            const core_arst_domain_t *ad = &(s->arst_domains.items[d]);
+            if (ad->rst_net == vl->rst_net && ad->rst_bit == vl->rst_bit
+                && ad->rst_edge == vl->rst_edge) {
+               rdom_id = (int32_t)d;
+               break;
+            }
+         }
+         if (rdom_id < 0) {
+            rdom_id = (int32_t)s->arst_domains.count;
+            core_arst_domain_t ad = {
+               .id         = (uint32_t)rdom_id,
+               .rst_net    = vl->rst_net,
+               .rst_bit    = vl->rst_bit,
+               .rst_edge   = vl->rst_edge,
+               .is_derived = !(r->nets.items[vl->rst_net].flags & CORE_NET_INPUT),
+            };
+            APUSH(s->arst_domains, ad);
+         }
+      }
+   }
+
    // Chunk FFs and memwrs per clock domain into JIT-IR-budgeted banks
    for (unsigned d = 0; d < s->clk_domains.count; d++) {
       core_clk_domain_t *cd = &(s->clk_domains.items[d]);
@@ -2604,6 +2673,17 @@ bool svcore_schedule_region(core_region_t *r)
       const core_memwr_t *mw = &(r->memwrs.items[i]);
       const int32_t sinks[3] = { mw->en_v, mw->addr_v, mw->data_v };
       for (int k = 0; k < 3; k++) {
+         const int32_t rv = resolve_comb_vert(r, s, sinks[k]);
+         if (rv >= 0 && r->verts.items[rv].op != CORE_OP_CONST
+             && r->verts.items[rv].op != CORE_OP_NET_RD
+             && r->verts.items[rv].op != CORE_OP_LATCH)
+            need_vslot[rv] = 1;
+      }
+   }
+   for (unsigned i = 0; i < r->viols.count; i++) {
+      const core_viol_t *vl = &(r->viols.items[i]);
+      const int32_t sinks[2] = { vl->cond_v, vl->rst_cond_v };
+      for (int k = 0; k < 2; k++) {
          const int32_t rv = resolve_comb_vert(r, s, sinks[k]);
          if (rv >= 0 && r->verts.items[rv].op != CORE_OP_CONST
              && r->verts.items[rv].op != CORE_OP_NET_RD
@@ -3547,6 +3627,119 @@ bool svcore_schedule_region(core_region_t *r)
          add_vert_dep_xmask(r, s, ab->is_xedge ? ff->xedge_d_v : ff->rst_val_v,
                             ab->dep_mask);
       }
+   }
+
+   // Build scheduled violation records (slots, clock/arst domain IDs, comb sensitivity slots)
+   if (r->viols.count > 0) {
+      uint32_t *vseen LOCAL = xcalloc_array(MAX(1u, nverts), sizeof(uint32_t));
+      uint32_t vstamp = 0;
+      i32_list_t vwork = AINIT;
+      i32_list_t vdeps = AINIT;
+      for (unsigned i = 0; i < r->viols.count; i++) {
+         const core_viol_t *vl = &(r->viols.items[i]);
+         core_sched_viol_t sv = {
+            .kind        = vl->kind,
+            .is_case     = vl->is_case,
+            .is_seq      = vl->is_seq,
+            .cond_slot   = CORE_NO_SLOT,
+            .rst_slot    = CORE_NO_SLOT,
+            .clk_dom_id  = UINT32_MAX,
+            .arst_dom_id = UINT32_MAX,
+            .sens_slots  = AINIT,
+         };
+
+         const int32_t crv = resolve_comb_vert(r, s, vl->cond_v);
+         if (crv >= 0) {
+            const core_vert_t *cv = &(r->verts.items[crv]);
+            if (cv->op == CORE_OP_CONST) {
+               const uint64_t ca = cv->const_nwords > 0 ? r->const_a.items[cv->const_off] : 0;
+               const uint64_t cb = cv->const_nwords > 0 ? r->const_b.items[cv->const_off] : 0;
+               sv.cond_const1 = ((ca & ~cb) & 1u) != 0;
+            }
+            else if (cv->op == CORE_OP_NET_RD && cv->a >= 0)
+               sv.cond_slot = s->net_slot[cv->a];
+            else
+               sv.cond_slot = s->vert_slot[crv];
+         }
+
+         const int32_t rrv = resolve_comb_vert(r, s, vl->rst_cond_v);
+         if (rrv >= 0) {
+            const core_vert_t *rv = &(r->verts.items[rrv]);
+            if (rv->op == CORE_OP_CONST) {
+               const uint64_t ca = rv->const_nwords > 0 ? r->const_a.items[rv->const_off] : 0;
+               const uint64_t cb = rv->const_nwords > 0 ? r->const_b.items[rv->const_off] : 0;
+               sv.rst_const1 = ((ca & ~cb) & 1u) != 0;
+            }
+            else if (rv->op == CORE_OP_NET_RD && rv->a >= 0)
+               sv.rst_slot = s->net_slot[rv->a];
+            else
+               sv.rst_slot = s->vert_slot[rrv];
+         }
+
+         if (vl->is_seq) {
+            if (vl->clk_net >= 0) {
+               for (unsigned d = 0; d < s->clk_domains.count; d++) {
+                  const core_clk_domain_t *cd = &(s->clk_domains.items[d]);
+                  if (cd->clk_net == vl->clk_net && cd->clk_bit == vl->clk_bit
+                      && cd->clk_edge == vl->clk_edge) {
+                     sv.clk_dom_id = d;
+                     break;
+                  }
+               }
+            }
+            if (vl->rst_net >= 0) {
+               for (unsigned d = 0; d < s->arst_domains.count; d++) {
+                  const core_arst_domain_t *ad = &(s->arst_domains.items[d]);
+                  if (ad->rst_net == vl->rst_net && ad->rst_bit == vl->rst_bit
+                      && ad->rst_edge == vl->rst_edge) {
+                     sv.arst_dom_id = d;
+                     break;
+                  }
+               }
+            }
+         }
+         else if (crv >= 0) {
+            // Collect state slots in cond_v's combinational cone for change detection
+            vstamp++;
+            vwork.count = 0;
+            APUSH(vwork, crv);
+            while (vwork.count > 0) {
+               const int32_t u = APOP(vwork);
+               if (u < 0 || vseen[u] == vstamp)
+                  continue;
+               vseen[u] = vstamp;
+               const core_vert_t *uv = &(r->verts.items[u]);
+               if (uv->op == CORE_OP_NET_RD && uv->a >= 0) {
+                  const core_net_t *net = &(r->nets.items[uv->a]);
+                  if (net_is_pure_comb(net) && !s->net_in_scc[uv->a]) {
+                     APUSH(vwork, net->driver_v);
+                  }
+                  else if (s->net_slot[uv->a] != CORE_NO_SLOT) {
+                     core_slot_range_t sr = {
+                        .slot   = s->net_slot[uv->a],
+                        .nwords = core_nwords(net->width),
+                     };
+                     APUSH(sv.sens_slots, sr);
+                  }
+                  continue;
+               }
+               if (uv->op == CORE_OP_MEM_RD && s->vert_slot[u] != CORE_NO_SLOT) {
+                  core_slot_range_t sr = {
+                     .slot   = s->vert_slot[u],
+                     .nwords = core_nwords(uv->width),
+                  };
+                  APUSH(sv.sens_slots, sr);
+               }
+               vdeps.count = 0;
+               collect_vert_deps(r, latch_of_net, latch_self_read, u, &vdeps);
+               for (unsigned k = 0; k < vdeps.count; k++)
+                  APUSH(vwork, vdeps.items[k]);
+            }
+         }
+         APUSH(s->viols, sv);
+      }
+      ACLEAR(vwork);
+      ACLEAR(vdeps);
    }
 
    s->sched_us = get_timestamp_us() - t0;

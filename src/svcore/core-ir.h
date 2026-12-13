@@ -183,6 +183,27 @@ typedef struct {
    uint32_t    bit_width;
 } core_memwr_t;
 
+typedef enum {
+   CORE_VIOL_UNIQUE_NONE   = 0,  // unique case/if: no match and no default/else
+   CORE_VIOL_UNIQUE_MULTI  = 1,  // unique case/if: more than one matches
+   CORE_VIOL_UNIQUE0_MULTI = 2,  // unique0 case/if: more than one matches
+   CORE_VIOL_PRIORITY_NONE = 3,  // priority case/if: no match and no default/else
+} core_viol_kind_t;
+
+typedef struct {
+   uint8_t     kind;        // core_viol_kind_t
+   bool        is_case;     // true = case, false = if
+   bool        is_seq;      // true = clocked/arst always, false = comb always
+   int32_t     cond_v;      // 1-bit 2s vertex: 1 iff violation occurs
+   int32_t     rst_cond_v;  // 1-bit 2s vertex for active async-reset edge (-1 if none)
+   int32_t     clk_net;     // Clock net (-1 if comb)
+   uint32_t    clk_bit;
+   core_edge_t clk_edge;
+   int32_t     rst_net;     // Async-reset net (-1 if none)
+   uint32_t    rst_bit;
+   core_edge_t rst_edge;
+} core_viol_t;
+
 typedef struct {
    int32_t     vert_id;
    const char *reason;
@@ -273,6 +294,7 @@ typedef struct {
    A(core_ff_t)     ffs;
    A(core_latch_t)  latches;
    A(core_memwr_t)  memwrs;
+   A(core_viol_t)   viols;
    A(core_opaque_t) opaques;
    A(int32_t)       inputs;
    A(int32_t)       outputs;
@@ -472,6 +494,19 @@ typedef struct {
 } core_arst_domain_t;
 
 typedef struct {
+   uint8_t               kind;
+   bool                  is_case;
+   bool                  is_seq;
+   bool                  cond_const1;
+   bool                  rst_const1;
+   uint32_t              cond_slot;
+   uint32_t              rst_slot;
+   uint32_t              clk_dom_id;
+   uint32_t              arst_dom_id;
+   core_slot_range_list_t sens_slots;
+} core_sched_viol_t;
+
+typedef struct {
    int32_t         unfired_nid;
    uint32_t        unfired_slot;
    A(int32_t)      sens_nets;
@@ -533,6 +568,7 @@ typedef struct _core_sched {
    A(core_arst_domain_t) arst_domains;
    A(core_arst_bank_t)   arst_banks;
    A(core_sched_astar_t) astars;
+   A(core_sched_viol_t)  viols;
 
    uint32_t              n_live_verts;
    uint32_t              n_ssa_verts;

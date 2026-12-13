@@ -23,6 +23,7 @@
 #include "jit/jit-priv.h"
 #include "option.h"
 #include "rt/island.h"
+#include "rt/assert.h"
 #include "rt/model.h"
 #include "rt/structs.h"
 #include "svcore/core-ir.h"
@@ -41,7 +42,7 @@
 // Serialized Binary Descriptor Format (persisted in .elab.mir const data)
 
 #define CORE_DESC_MAGIC    0x45524F43u   // "CORE"
-#define CORE_DESC_VERSION  13u
+#define CORE_DESC_VERSION  14u
 
 typedef enum {
    CORE_DOM_DERIVED   = (1u << 0),
@@ -101,6 +102,7 @@ typedef struct {
    uint32_t n_ff_subs;
    uint32_t n_astars;
    uint32_t n_astar_sens;
+   uint32_t n_viols;
    uint32_t n_u32_pool;
    uint32_t n_u64_pool;
    uint32_t strtab_bytes;
@@ -308,6 +310,24 @@ typedef struct {
    uint32_t multi_nba_bank;
 } core_desc_astar_sens_t;
 
+typedef enum {
+   CORE_VIOL_F_IS_CASE     = (1u << 0),
+   CORE_VIOL_F_IS_SEQ      = (1u << 1),
+   CORE_VIOL_F_COND_CONST1 = (1u << 2),
+   CORE_VIOL_F_RST_CONST1  = (1u << 3),
+} core_desc_viol_flags_t;
+
+typedef struct {
+   uint32_t kind;
+   uint32_t flags;
+   uint32_t cond_slot;
+   uint32_t rst_slot;
+   uint32_t clk_dom_id;
+   uint32_t arst_dom_id;
+   uint32_t sens_off;
+   uint32_t sens_count;
+} core_desc_viol_t;
+
 typedef struct {
    const core_desc_hdr_t        *hdr;
    const core_desc_io_t         *inputs;
@@ -330,6 +350,7 @@ typedef struct {
    const core_desc_ff_sub_t     *ff_subs;
    const core_desc_astar_t      *astars;
    const core_desc_astar_sens_t *astar_sens;
+   const core_desc_viol_t       *viols;
    const uint32_t               *u32_pool;
    const uint64_t               *u64_pool;
    const char                   *strtab;
@@ -489,6 +510,7 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
    A(core_desc_ff_sub_t) ff_subs = AINIT;
    A(core_desc_astar_t) astars = AINIT;
    A(core_desc_astar_sens_t) astar_sens = AINIT;
+   A(core_desc_viol_t) viols = AINIT;
    A(uint32_t) u32_pool = AINIT;
    A(uint64_t) u64_pool = AINIT;
 
@@ -915,7 +937,6 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       memcpy(dm.dirty_steps, mb->dirty_steps, sizeof(dm.dirty_steps));
       APUSH(mw_banks, dm);
    }
-   ACLEAR(tmp_ranges);
    ACLEAR(tmp_rd);
 
    // Clock domains
@@ -1098,6 +1119,36 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       APUSH(astars, da);
    }
 
+   // Unique/unique0/priority violation checks
+   for (unsigned i = 0; i < s->viols.count; i++) {
+      const core_sched_viol_t *sv = &(s->viols.items[i]);
+      uint32_t s_off = 0, s_cnt = 0;
+      if (sv->sens_slots.count > 0) {
+         tmp_ranges.count = 0;
+         for (unsigned k = 0; k < sv->sens_slots.count; k++)
+            APUSH(tmp_ranges, sv->sens_slots.items[k]);
+         coalesce_ranges(tmp_ranges.items, tmp_ranges.count,
+                         &slot_ranges, &s_off, &s_cnt);
+      }
+      uint32_t vflags = 0;
+      if (sv->is_case)     vflags |= CORE_VIOL_F_IS_CASE;
+      if (sv->is_seq)      vflags |= CORE_VIOL_F_IS_SEQ;
+      if (sv->cond_const1) vflags |= CORE_VIOL_F_COND_CONST1;
+      if (sv->rst_const1)  vflags |= CORE_VIOL_F_RST_CONST1;
+      core_desc_viol_t dv = {
+         .kind        = sv->kind,
+         .flags       = vflags,
+         .cond_slot   = sv->cond_slot,
+         .rst_slot    = sv->rst_slot,
+         .clk_dom_id  = sv->clk_dom_id,
+         .arst_dom_id = sv->arst_dom_id,
+         .sens_off    = s_off,
+         .sens_count  = s_cnt,
+      };
+      APUSH(viols, dv);
+   }
+   ACLEAR(tmp_ranges);
+
    // Compute total aligned size
    size_t total = align8(sizeof(core_desc_hdr_t));
    total += align8(inputs.count       * sizeof(core_desc_io_t));
@@ -1120,6 +1171,7 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
    total += align8(ff_subs.count      * sizeof(core_desc_ff_sub_t));
    total += align8(astars.count       * sizeof(core_desc_astar_t));
    total += align8(astar_sens.count   * sizeof(core_desc_astar_sens_t));
+   total += align8(viols.count        * sizeof(core_desc_viol_t));
    total += align8(u32_pool.count     * sizeof(uint32_t));
    total += align8(u64_pool.count     * sizeof(uint64_t));
    total += align8(sb.strtab.count);
@@ -1154,6 +1206,7 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       .n_ff_subs      = ff_subs.count,
       .n_astars       = astars.count,
       .n_astar_sens   = astar_sens.count,
+      .n_viols        = viols.count,
       .n_u32_pool     = u32_pool.count,
       .n_u64_pool     = u64_pool.count,
       .strtab_bytes   = sb.strtab.count,
@@ -1187,6 +1240,7 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
    APPEND_SEC(ff_subs.items,      ff_subs.count      * sizeof(core_desc_ff_sub_t));
    APPEND_SEC(astars.items,       astars.count       * sizeof(core_desc_astar_t));
    APPEND_SEC(astar_sens.items,   astar_sens.count   * sizeof(core_desc_astar_sens_t));
+   APPEND_SEC(viols.items,        viols.count        * sizeof(core_desc_viol_t));
    APPEND_SEC(u32_pool.items,     u32_pool.count     * sizeof(uint32_t));
    APPEND_SEC(u64_pool.items,     u64_pool.count     * sizeof(uint64_t));
    APPEND_SEC(sb.strtab.items,    sb.strtab.count);
@@ -1213,6 +1267,7 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
    ACLEAR(ff_subs);
    ACLEAR(astars);
    ACLEAR(astar_sens);
+   ACLEAR(viols);
    ACLEAR(u32_pool);
    ACLEAR(u64_pool);
    ACLEAR(sb.strtab);
@@ -1262,6 +1317,7 @@ static bool core_desc_parse(const void *blob, size_t size, core_desc_view_t *v)
    TAKE_SEC(ff_subs,      h->n_ff_subs,      core_desc_ff_sub_t);
    TAKE_SEC(astars,       h->n_astars,       core_desc_astar_t);
    TAKE_SEC(astar_sens,   h->n_astar_sens,   core_desc_astar_sens_t);
+   TAKE_SEC(viols,        h->n_viols,        core_desc_viol_t);
    TAKE_SEC(u32_pool,     h->n_u32_pool,     uint32_t);
    TAKE_SEC(u64_pool,     h->n_u64_pool,     uint64_t);
    TAKE_SEC(strtab,       h->strtab_bytes,   char);
@@ -1447,6 +1503,13 @@ struct _core_rt_region {
    bool              in_dirty_q;
    bool              in_trig_q;
    bool              in_commit_q;
+   bool              in_viol_q;
+   bool              has_comb_viols;
+   bool              has_seq_viols;
+   uint8_t          *comb_viol_active;
+   uint8_t          *comb_viol_saw_zero;
+   uint64_t         *comb_viol_hash;
+   uint8_t          *seq_viol_hit;
    bool              dirty;
    bool              force_4s;
    bool              two_state_mode;
@@ -1481,10 +1544,12 @@ struct _rt_svcore_mgr {
    A(core_rt_region_t *) dirty_regs;
    A(core_rt_region_t *) trig_regs;
    A(core_rt_region_t *) commit_regs;
+   A(core_rt_region_t *) viol_regs;
    hset_t               *root_scopes;
    shash_t              *mat_map;      // "<block_hier>.<decl>" -> core_sig_ref_t *
    bool                  any_dirty;
    bool                  any_commits;
+   bool                  any_viol_pending;
    bool                  in_reset;
    bool                  stats_printed;
    bool                  force_4s;
@@ -2143,6 +2208,81 @@ static inline void mgr_enqueue_commit(core_rt_region_t *reg)
       APUSH(mgr->commit_regs, reg);
    }
    mgr->any_commits = true;
+}
+
+static inline void mgr_enqueue_viol(core_rt_region_t *reg)
+{
+   rt_svcore_mgr_t *mgr = reg->mgr;
+   if (!reg->in_viol_q) {
+      reg->in_viol_q = true;
+      APUSH(mgr->viol_regs, reg);
+   }
+   mgr->any_viol_pending = true;
+}
+
+static inline bool viol_slot_def1(const core_rt_region_t *reg, uint32_t slot)
+{
+   return slot != CORE_NO_SLOT
+      && ((reg->state_a[slot] & ~reg->state_b[slot]) & 1u) != 0;
+}
+
+static inline void note_comb_viols_eval(core_rt_region_t *reg)
+{
+   if (likely(!reg->has_comb_viols))
+      return;
+   const core_desc_view_t *d = &(reg->d);
+   const uint32_t nv = d->hdr->n_viols;
+   for (uint32_t i = 0; i < nv; i++) {
+      const core_desc_viol_t *vl = &(d->viols[i]);
+      if (vl->flags & CORE_VIOL_F_IS_SEQ)
+         continue;
+      const bool cur = (vl->flags & CORE_VIOL_F_COND_CONST1)
+         || viol_slot_def1(reg, vl->cond_slot);
+      if (!cur)
+         reg->comb_viol_saw_zero[i] = 1;
+   }
+   mgr_enqueue_viol(reg);
+}
+
+static uint64_t hash_viol_sens(const core_rt_region_t *reg,
+                               const core_desc_viol_t *vl)
+{
+   const core_desc_view_t *d = &(reg->d);
+   uint64_t h = UINT64_C(14695981039346656037);
+   for (uint32_t k = 0; k < vl->sens_count; k++) {
+      const core_slot_range_t *sr = &(d->slot_ranges[vl->sens_off + k]);
+      for (uint32_t w = 0; w < sr->nwords; w++) {
+         h ^= reg->state_a[sr->slot + w];
+         h *= UINT64_C(1099511628211);
+         h ^= reg->state_b[sr->slot + w];
+         h *= UINT64_C(1099511628211);
+      }
+   }
+   return h;
+}
+
+static const char *viol_message(const core_desc_viol_t *vl)
+{
+   const bool is_case = (vl->flags & CORE_VIOL_F_IS_CASE) != 0;
+   switch ((core_viol_kind_t)vl->kind) {
+   case CORE_VIOL_UNIQUE_NONE:
+      return is_case
+         ? "unique case violation: no case item matches and there is no default"
+         : "unique if violation: no condition matches and there is no else";
+   case CORE_VIOL_UNIQUE_MULTI:
+      return is_case
+         ? "unique case violation: more than one case item matches"
+         : "unique if violation: more than one condition matches";
+   case CORE_VIOL_UNIQUE0_MULTI:
+      return is_case
+         ? "unique0 case violation: more than one case item matches"
+         : "unique0 if violation: more than one condition matches";
+   case CORE_VIOL_PRIORITY_NONE:
+      return is_case
+         ? "priority case violation: no case item matches and there is no default"
+         : "priority if violation: no condition matches and there is no else";
+   }
+   return "unique case violation";
 }
 
 static bool ingest_one_input(core_rt_region_t *reg, uint32_t idx)
@@ -2895,6 +3035,20 @@ static void sample_triggered_clks(core_rt_region_t *reg)
       const uint32_t i = reg->triggered_clks.items[ti];
       reg->clk_triggered[i] = 0;
 
+      if (unlikely(reg->has_seq_viols)) {
+         const uint32_t nv = d->hdr->n_viols;
+         for (uint32_t vi = 0; vi < nv; vi++) {
+            const core_desc_viol_t *vl = &(d->viols[vi]);
+            if (!(vl->flags & CORE_VIOL_F_IS_SEQ) || vl->clk_dom_id != i)
+               continue;
+            const bool hit = (vl->flags & CORE_VIOL_F_COND_CONST1)
+               || viol_slot_def1(reg, vl->cond_slot);
+            reg->seq_viol_hit[vi] = hit ? 1 : 0;
+            if (hit)
+               mgr_enqueue_viol(reg);
+         }
+      }
+
       if (likely(reg->bank_mask_ok)) {
          const uint64_t *cm = reg->cd_ff_mask[i];
          for (unsigned w = 0; w < 4; w++) {
@@ -2962,6 +3116,22 @@ static void sample_triggered_clks(core_rt_region_t *reg)
       const uint32_t ad_i = reg->triggered_arst_x.items[ti];
       reg->arst_x_triggered[ad_i] = 0;
       const core_desc_arst_dom_t *ad = &(d->arst_domains[ad_i]);
+      if (unlikely(reg->has_seq_viols)) {
+         const uint32_t nv = d->hdr->n_viols;
+         for (uint32_t vi = 0; vi < nv; vi++) {
+            const core_desc_viol_t *vl = &(d->viols[vi]);
+            if (!(vl->flags & CORE_VIOL_F_IS_SEQ) || vl->arst_dom_id != ad_i)
+               continue;
+            // Only else-branch violations (those without rst_slot/rst_const1) fire on X/Z edge
+            if (vl->rst_slot != CORE_NO_SLOT || (vl->flags & CORE_VIOL_F_RST_CONST1))
+               continue;
+            const bool hit = (vl->flags & CORE_VIOL_F_COND_CONST1)
+               || viol_slot_def1(reg, vl->cond_slot);
+            reg->seq_viol_hit[vi] = hit ? 1 : 0;
+            if (hit)
+               mgr_enqueue_viol(reg);
+         }
+      }
       for (uint32_t k = 0; k < ad->xedge_ff_count; k++) {
          const uint32_t bkid = d->u32_pool[ad->xedge_ff_off + k];
          if (!reg->ff_bank_pending[bkid])
@@ -3222,6 +3392,18 @@ void *x_svcore_register(const void *desc_blob, size_t size)
    reg->arst_pending    = xcalloc_array(MAX(1u, h->n_arst_domains), 1);
    reg->arst_x_triggered = xcalloc_array(MAX(1u, h->n_arst_domains), 1);
    reg->arst_xp_pending  = xcalloc_array(MAX(1u, h->n_arst_domains), 1);
+   if (h->n_viols > 0) {
+      reg->comb_viol_active   = xcalloc_array(h->n_viols, 1);
+      reg->comb_viol_saw_zero = xcalloc_array(h->n_viols, 1);
+      reg->comb_viol_hash     = xcalloc_array(h->n_viols, sizeof(uint64_t));
+      reg->seq_viol_hit       = xcalloc_array(h->n_viols, 1);
+      for (uint32_t vi = 0; vi < h->n_viols; vi++) {
+         if (reg->d.viols[vi].flags & CORE_VIOL_F_IS_SEQ)
+            reg->has_seq_viols = true;
+         else
+            reg->has_comb_viols = true;
+      }
+   }
    reg->ff_bank_dirty   = xcalloc_array(MAX(1u, h->n_ff_banks), 1);
    reg->ff_bank_pending = xcalloc_array(MAX(1u, h->n_ff_banks), 1);
    reg->ff_bank_4s      = xcalloc_array(MAX(1u, h->n_ff_banks), 1);
@@ -3787,6 +3969,13 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
       reg->in_dirty_q = false;
       reg->in_trig_q = false;
       reg->in_commit_q = false;
+      reg->in_viol_q = false;
+      if (h->n_viols > 0) {
+         memset(reg->comb_viol_active, 0, h->n_viols);
+         memset(reg->comb_viol_saw_zero, 0, h->n_viols);
+         memset(reg->comb_viol_hash, 0, h->n_viols * sizeof(uint64_t));
+         memset(reg->seq_viol_hit, 0, h->n_viols);
+      }
       reg->dirty = false;
 
       // Identify pure 1-bit clock inputs for idle-region fast-skip
@@ -3807,7 +3996,7 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
             continue;
          if (io->cons_ff_count != 0 || io->cons_mw_count != 0)
             continue;
-         if (reg->in_feeds_out[i] || reg->has_always_out)
+         if (reg->in_feeds_out[i] || reg->has_always_out || reg->has_seq_viols)
             continue;
          for (unsigned k = 0; k < reg->prim_clk_doms.count; k++) {
             const uint32_t di = reg->prim_clk_doms.items[k];
@@ -3823,8 +4012,10 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
    mgr->dirty_regs.count = 0;
    mgr->trig_regs.count = 0;
    mgr->commit_regs.count = 0;
+   mgr->viol_regs.count = 0;
    mgr->any_dirty = false;
    mgr->any_commits = false;
+   mgr->any_viol_pending = false;
 }
 
 static bool slot_differs_from_init(const core_rt_region_t *reg,
@@ -3950,6 +4141,7 @@ static bool core_eval_reset_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg
          while (unlikely(reg->unfired_astars.count > 0)
                 && check_unfired_astars(reg, NULL, 0))
             eval_region_steps(reg, !reg->two_state_mode, !h->step_gating_ok);
+         note_comb_viols_eval(reg);
          if (publish_region_outputs(m, reg, true))
             *(ra->progress) = true;
       }
@@ -4149,6 +4341,55 @@ bool rt_svcore_has_commits(const rt_svcore_mgr_t *mgr)
    return mgr != NULL && mgr->any_commits;
 }
 
+bool rt_svcore_has_viols(const rt_svcore_mgr_t *mgr)
+{
+   return mgr != NULL && mgr->any_viol_pending;
+}
+
+void rt_svcore_check_violations(rt_model_t *m, rt_svcore_mgr_t *mgr)
+{
+   (void)m;
+   if (mgr == NULL || !mgr->any_viol_pending)
+      return;
+
+   for (unsigned ri = 0; ri < mgr->viol_regs.count; ri++) {
+      core_rt_region_t *reg = mgr->viol_regs.items[ri];
+      reg->in_viol_q = false;
+      const core_desc_view_t *d = &(reg->d);
+      const uint32_t nv = d->hdr->n_viols;
+      for (uint32_t vi = 0; vi < nv; vi++) {
+         const core_desc_viol_t *vl = &(d->viols[vi]);
+         if (vl->flags & CORE_VIOL_F_IS_SEQ) {
+            if (reg->seq_viol_hit[vi]) {
+               reg->seq_viol_hit[vi] = 0;
+               sv_report_warning(viol_message(vl));
+            }
+         }
+         else {
+            const bool cur = (vl->flags & CORE_VIOL_F_COND_CONST1)
+               || viol_slot_def1(reg, vl->cond_slot);
+            if (!cur) {
+               reg->comb_viol_active[vi] = 0;
+               reg->comb_viol_saw_zero[vi] = 0;
+            }
+            else {
+               const uint64_t h = hash_viol_sens(reg, vl);
+               if (!reg->comb_viol_active[vi]
+                   || reg->comb_viol_saw_zero[vi]
+                   || h != reg->comb_viol_hash[vi]) {
+                  sv_report_warning(viol_message(vl));
+               }
+               reg->comb_viol_active[vi] = 1;
+               reg->comb_viol_saw_zero[vi] = 0;
+               reg->comb_viol_hash[vi] = h;
+            }
+         }
+      }
+   }
+   mgr->viol_regs.count = 0;
+   mgr->any_viol_pending = false;
+}
+
 static bool core_eval_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
 {
    const svcore_slot_t slot = (svcore_slot_t)(uintptr_t)arg;
@@ -4234,6 +4475,8 @@ static bool core_eval_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
                reg->deriv_clk_step_chg = dclk;
                reg->deriv_arst_step_chg = darst;
             }
+            if (unlikely(reg->has_comb_viols))
+               note_comb_viols_eval(reg);
             if (ran_steps) {
                if (reg->deriv_clk_doms.count > 0
                    && (reg->deriv_clk_always || reg->deriv_clk_step_chg))
@@ -4646,6 +4889,21 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
          reg->arst_pending[ad_i] = 0;
 
          const core_desc_arst_dom_t *ad = &(d->arst_domains[ad_i]);
+         if (unlikely(reg->has_seq_viols)) {
+            const uint32_t nv = d->hdr->n_viols;
+            for (uint32_t vi = 0; vi < nv; vi++) {
+               const core_desc_viol_t *vl = &(d->viols[vi]);
+               if (!(vl->flags & CORE_VIOL_F_IS_SEQ) || vl->arst_dom_id != ad_i)
+                  continue;
+               if (vl->rst_slot == CORE_NO_SLOT && !(vl->flags & CORE_VIOL_F_RST_CONST1))
+                  continue;
+               const bool hit = (vl->flags & CORE_VIOL_F_RST_CONST1)
+                  || viol_slot_def1(reg, vl->rst_slot);
+               reg->seq_viol_hit[vi] = hit ? 1 : 0;
+               if (hit)
+                  mgr_enqueue_viol(reg);
+            }
+         }
          // 3a. Sample reset-branch memory writes before FF state is overwritten
          for (uint32_t k = 0; k < ad->mw_bank_count; k++) {
             const uint32_t mb_i = d->u32_pool[ad->mw_bank_off + k];
@@ -4758,6 +5016,8 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
       }
 
       if (any_state_changed || ran_steps) {
+         if (unlikely(reg->has_comb_viols))
+            note_comb_viols_eval(reg);
          // 5. Check derived clocks & derived async resets driven by committed FFs
          if (reg->deriv_clk_doms.count > 0
              && (reg->deriv_clk_always || reg->deriv_clk_ff_chg
@@ -5053,6 +5313,10 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
       ACLEAR(reg->triggered_arst_x);
       free(reg->arst_xp_pending);
       ACLEAR(reg->pending_arst_xp);
+      free(reg->comb_viol_active);
+      free(reg->comb_viol_saw_zero);
+      free(reg->comb_viol_hash);
+      free(reg->seq_viol_hit);
       free(reg->ff_bank_dirty);
       free(reg->ff_bank_pending);
       ACLEAR(reg->pending_ff_banks);
@@ -5093,6 +5357,7 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
    ACLEAR(mgr->dirty_regs);
    ACLEAR(mgr->trig_regs);
    ACLEAR(mgr->commit_regs);
+   ACLEAR(mgr->viol_regs);
    if (mgr->root_scopes != NULL) hset_free(mgr->root_scopes);
    if (mgr->mat_map != NULL) shash_free(mgr->mat_map);
    free(mgr);

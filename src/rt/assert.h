@@ -54,5 +54,6 @@ void notify_assert_hook(diag_t *d, vhdl_severity_t severity);
 // (IEEE 1800-2017 12.4.2.1 & 12.5.3.1)
 extern unsigned sv_unique_pending;
 void sv_unique_flush_proc(void *proc);
+void sv_report_warning(const char *msg);
 
 #endif   // _RT_ASSERT_H

@@ -25,6 +25,7 @@
 #include "mir/mir-unit.h"
 #include "option.h"
 #include "phase.h"
+#include "rt/assert.h"
 #include "rt/model.h"
 #include "rt/structs.h"
 #include "scan.h"
@@ -3336,6 +3337,210 @@ START_TEST(test_svcore_arst_xz_edges)
 }
 END_TEST
 
+typedef struct {
+   int n_uniq_case_none;
+   int n_uniq_case_multi;
+   int n_uniq0_case_multi;
+   int n_prio_case_none;
+   int n_uniq_if_none;
+   int n_uniq_if_multi;
+   int n_prio_if_none;
+   int n_other;
+} viol_hook_cnt_t;
+
+static void svcore_viol_hook_cb(vhdl_severity_t sev, const char *text,
+                                const loc_t *loc, void *ctx)
+{
+   (void)loc;
+   if (sev != SEVERITY_WARNING || text == NULL)
+      return;
+   viol_hook_cnt_t *c = ctx;
+   if (strstr(text, "unique case violation: no case item matches") != NULL)
+      c->n_uniq_case_none++;
+   else if (strstr(text, "unique case violation: more than one case item") != NULL)
+      c->n_uniq_case_multi++;
+   else if (strstr(text, "unique0 case violation: more than one case item") != NULL)
+      c->n_uniq0_case_multi++;
+   else if (strstr(text, "priority case violation: no case item matches") != NULL)
+      c->n_prio_case_none++;
+   else if (strstr(text, "unique if violation: no condition matches") != NULL)
+      c->n_uniq_if_none++;
+   else if (strstr(text, "unique if violation: more than one condition") != NULL)
+      c->n_uniq_if_multi++;
+   else if (strstr(text, "priority if violation: no condition matches") != NULL)
+      c->n_prio_if_none++;
+   else
+      c->n_other++;
+}
+
+START_TEST(test_svcore_unique_priority_checks)
+{
+   const char *src =
+      "module uniq_dut (\n"
+      "  input  logic       clk,\n"
+      "  input  logic       rst_n,\n"
+      "  input  logic [1:0] sel,\n"
+      "  input  logic       a,\n"
+      "  input  logic       b,\n"
+      "  output logic [3:0] y_uc,\n"
+      "  output logic [3:0] y_u0,\n"
+      "  output logic [3:0] y_fn,\n"
+      "  output logic [3:0] y_ui,\n"
+      "  output logic [3:0] y_pi,\n"
+      "  output reg   [3:0] q_pc,\n"
+      "  output reg   [3:0] q_arst\n"
+      ");\n"
+      "  function automatic logic [3:0] f_prio(input logic [1:0] v);\n"
+      "    logic [3:0] r;\n"
+      "    r = 4'h0;\n"
+      "    priority case (1'b1)\n"
+      "      v[0]: r = 4'h1;\n"
+      "      v[1]: r = 4'h2;\n"
+      "    endcase\n"
+      "    return r;\n"
+      "  endfunction\n"
+      "  always_comb begin\n"
+      "    y_uc = 4'h0;\n"
+      "    unique case (1'b1)\n"
+      "      a: y_uc = 4'h1;\n"
+      "      b: y_uc = 4'h2;\n"
+      "    endcase\n"
+      "  end\n"
+      "  always_comb begin\n"
+      "    y_u0 = 4'h0;\n"
+      "    unique0 case (1'b1)\n"
+      "      a: y_u0 = 4'h1;\n"
+      "      b: y_u0 = 4'h2;\n"
+      "    endcase\n"
+      "  end\n"
+      "  always_comb y_fn = f_prio(sel);\n"
+      "  always_comb begin\n"
+      "    y_ui = 4'h0;\n"
+      "    unique if (a) y_ui = 4'h1;\n"
+      "    else if (b)   y_ui = 4'h2;\n"
+      "  end\n"
+      "  always_comb begin\n"
+      "    y_pi = 4'h0;\n"
+      "    priority if (a) y_pi = 4'h1;\n"
+      "    else if (b)     y_pi = 4'h2;\n"
+      "  end\n"
+      "  always_ff @(posedge clk) begin\n"
+      "    priority case (sel)\n"
+      "      2'd0: q_pc <= 4'h1;\n"
+      "      2'd1: q_pc <= 4'h2;\n"
+      "    endcase\n"
+      "  end\n"
+      "  always_ff @(posedge clk or negedge rst_n) begin\n"
+      "    if (!rst_n) q_arst <= 4'h0;\n"
+      "    else begin\n"
+      "      unique case (sel)\n"
+      "        2'd0: q_arst <= 4'hA;\n"
+      "        2'd1: q_arst <= 4'hB;\n"
+      "        2'd2: q_arst <= 4'hC;\n"
+      "      endcase\n"
+      "    end\n"
+      "  end\n"
+      "endmodule\n"
+      "module top_uniq;\n"
+      "  logic clk = 0, rst_n = 0;\n"
+      "  logic [1:0] sel = 2'd1;\n"
+      "  logic a = 1'b1, b = 1'b0;\n"
+      "  wire [3:0] y_uc, y_u0, y_fn, y_ui, y_pi, q_pc, q_arst;\n"
+      "  logic done = 0;\n"
+      "  uniq_dut u(.*);\n"
+      "  initial begin\n"
+      "    // Step 1 (t=10): transient glitch {a,b}=11 -> #0 01: MUST suppress all warnings!\n"
+      "    #10 b = 1'b1; #0 a = 1'b0;\n"
+      "    // Step 2 (t=20): persistent {a,b}=00 -> unique case none, unique if none, priority if none (unique0 silent!)\n"
+      "    #10 b = 1'b0;\n"
+      "    // Step 3 (t=30): persistent {a,b}=11 -> unique case multi, unique0 case multi, unique if multi (priority silent!)\n"
+      "    #10 a = 1'b1; b = 1'b1;\n"
+      "    // Step 4 (t=40): restore {a,b}=10, sel=0 -> f_prio (priority case none)\n"
+      "    #10 b = 1'b0; sel = 2'd0;\n"
+      "    // Step 5 (t=50): sel=3 while rst_n=0, clock twice -> q_pc warns twice (priority case none), q_arst silent during reset\n"
+      "    #10 sel = 2'd3;\n"
+      "    #1 clk = 1; #1 clk = 0;\n"
+      "    #1 clk = 1; #1 clk = 0;\n"
+      "    // Step 6 (t=60): release rst_n=1, clock once with sel=3 -> q_pc warns + q_arst warns (unique case none)\n"
+      "    #6 rst_n = 1; #1 clk = 1; #1 clk = 0;\n"
+      "    #2 done = 1;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast = opt_get_int(OPT_ISLAND_FAST);
+
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+   opt_set_int(OPT_ISLAND_FAST, 1);
+
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, strlen(src), loc_file_ref("test_uniq.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t m;
+   while ((m = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), m);
+      vlog_check(m);
+      fail_if_errors();
+      vlog_simp(m);
+   }
+
+   ident_t qual = ident_prefix(lib_name(lib_work()), ident_new("top_uniq"), '.');
+   object_t *obj = lib_get_generic(lib_work(), qual, NULL);
+   ck_assert_ptr_nonnull(obj);
+
+   mir_context_t *mc = mir_context_new();
+   unit_registry_t *ur = unit_registry_new(mc);
+   jit_t *jit = jit_new(ur, mc);
+   rt_model_t *model = model_new(jit, NULL);
+   vpi_context_t *vpi = vpi_context_new();
+
+   object_t *tops[1] = { obj };
+   tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+   fail_if_errors();
+   ck_assert_ptr_nonnull(top);
+
+   core_design_t *cd = svcore_get_design();
+   ck_assert_ptr_nonnull(cd);
+   ck_assert_uint_eq(cd->regions.count, 1);
+   ck_assert(svcore_region_is_active(cd->regions.items[0]));
+
+   viol_hook_cnt_t cnt = {};
+   set_assert_hook(svcore_viol_hook_cb, &cnt);
+
+   vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+   model_reset(model);
+   model_run(model, UINT64_MAX);
+   ck_assert_int_eq(error_count(), 0);
+   ck_assert_int_eq(diag_count(DIAG_WARN), 11);
+
+   set_assert_hook(NULL, NULL);
+
+   tree_t top_blk = tree_stmt(top, 0);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "done"), 1);
+   ck_assert_int_eq(cnt.n_uniq_case_none, 2);   // t=20 (y_uc) + t=61 (q_arst)
+   ck_assert_int_eq(cnt.n_uniq_case_multi, 1);  // t=30 (y_uc)
+   ck_assert_int_eq(cnt.n_uniq0_case_multi, 1); // t=30 (y_u0)
+   ck_assert_int_eq(cnt.n_prio_case_none, 4);   // t=40 (y_fn) + t=51,53,61 (q_pc)
+   ck_assert_int_eq(cnt.n_uniq_if_none, 1);     // t=20 (y_ui)
+   ck_assert_int_eq(cnt.n_uniq_if_multi, 1);    // t=30 (y_ui)
+   ck_assert_int_eq(cnt.n_prio_if_none, 1);     // t=20 (y_pi)
+   ck_assert_int_eq(cnt.n_other, 0);
+
+   model_free(model);
+   vpi_context_free(vpi);
+   jit_free(jit);
+   unit_registry_free(ur);
+   mir_context_free(mc);
+   svcore_reset();
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -3363,6 +3568,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_partial_reset_ff_merge);
    tcase_add_test(tc, test_svcore_xbit_saturation_refcount);
    tcase_add_test(tc, test_svcore_arst_xz_edges);
+   tcase_add_test(tc, test_svcore_unique_priority_checks);
    suite_add_tcase(s, tc);
 
    return s;

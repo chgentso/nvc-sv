@@ -73,7 +73,9 @@ void rt_svcore_mark_reset_edges(rt_svcore_mgr_t *mgr);
 // Delta-cycle hooks (model.c)
 bool rt_svcore_has_dirty(const rt_svcore_mgr_t *mgr);
 bool rt_svcore_has_commits(const rt_svcore_mgr_t *mgr);
+bool rt_svcore_has_viols(const rt_svcore_mgr_t *mgr);
 bool rt_svcore_eval(rt_model_t *m, rt_svcore_mgr_t *mgr, svcore_slot_t slot);
 bool rt_svcore_commit(rt_model_t *m, rt_svcore_mgr_t *mgr);
+void rt_svcore_check_violations(rt_model_t *m, rt_svcore_mgr_t *mgr);
 
 #endif  // _SVCORE_CORE_RT_H

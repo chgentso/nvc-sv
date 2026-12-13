@@ -7156,6 +7156,10 @@ static void model_cycle_body(rt_model_t *m)
       deferq_run_procs(m, &m->next_inactiveq);
       if (unlikely(m->sva_batch.count > 0))
          model_flush_sva_batch(m);
+      if (unlikely(m->svcore != NULL
+                   && (rt_svcore_has_dirty(m->svcore)
+                       || rt_svcore_has_commits(m->svcore))))
+         m->quiet.next_is_delta = true;
       (void)mtp_enter(MTP_OTHER);
       rorder_window_end();
    }
@@ -7269,6 +7273,8 @@ static void model_cycle_body(rt_model_t *m)
       }
 
       run_callbacks(m, LAST_KNOWN_DELTA_CYCLE);
+      if (unlikely(m->svcore != NULL && rt_svcore_has_viols(m->svcore)))
+         rt_svcore_check_violations(m, m->svcore);
    }
 
    if (!m->quiet.next_is_delta) {
