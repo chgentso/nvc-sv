@@ -277,12 +277,23 @@ typedef struct {
 #define CORE_NO_SLOT          UINT32_MAX
 #define CORE_XMASK_WORDS      4
 #define CORE_XMASK_BITS       (CORE_XMASK_WORDS * 64u)
+#define CORE_STEP_MASK_WORDS  4
+#define CORE_STEP_MASK_BITS   (CORE_STEP_MASK_WORDS * 64u)
 #define CORE_SCC_MAX_SIZE     64
 #define CORE_SCC_MAX_ITERS    16
 #define CORE_PART_TARGET_IRS  14000
 #define CORE_PART_MAX_IRS     20000
 #define CORE_FF_BANK_MAX_IRS  16000
 #define CORE_FF_BANK_MAX_FFS  600
+
+typedef enum {
+   CORE_PROD_ALWAYS = 0,
+   CORE_PROD_STEP   = 1,
+   CORE_PROD_FF     = 2,
+   CORE_PROD_INPUT  = 3,
+   CORE_PROD_MEM    = 4,
+   CORE_PROD_CONST  = 5,
+} core_prod_kind_t;
 
 typedef enum {
    CORE_STEP_COMB,
@@ -331,6 +342,7 @@ typedef struct {
    uint32_t    est_irs;
    uint32_t    x_bit;
    uint64_t    dep_mask[CORE_XMASK_WORDS];
+   uint64_t    dirty_steps[CORE_STEP_MASK_WORDS];
    ident_t     sym_2s;
    ident_t     sym_4s;
    uint32_t    mir_nodes_2s;
@@ -343,6 +355,7 @@ typedef struct {
    A(int32_t)  memwr_ids;      // Indices into r->memwrs
    uint32_t    est_irs;
    uint64_t    dep_mask[CORE_XMASK_WORDS];
+   uint64_t    dirty_steps[CORE_STEP_MASK_WORDS];
    ident_t     sym_2s;
    ident_t     sym_4s;
    uint32_t    mir_nodes_2s;
@@ -367,6 +380,7 @@ typedef struct {
    A(int32_t)  ff_ids;
    uint32_t    est_irs;
    uint64_t    dep_mask[CORE_XMASK_WORDS];
+   uint64_t    dirty_steps[CORE_STEP_MASK_WORDS];
    ident_t     sym_4s;
    uint32_t    mir_nodes_4s;
 } core_arst_bank_t;
@@ -394,6 +408,13 @@ typedef struct _core_sched {
    uint32_t             *mem_idx_of_net;  // [r->nets.count]
    uint32_t             *mem_x_bit;       // [r->memories.count]
    uint32_t             *memwr_next_off;  // [r->memwrs.count]
+
+   bool                  step_gating_ok;
+   uint64_t            (*in_dirty_steps)[CORE_STEP_MASK_WORDS];
+   uint8_t              *out_prod_kind;   // [r->outputs.count]
+   uint32_t             *out_prod_idx;    // [r->outputs.count]
+   uint8_t              *mat_prod_kind;   // [r->mat_nets.count]
+   uint32_t             *mat_prod_idx;    // [r->mat_nets.count]
 
    uint32_t              n_state_words;
    uint32_t              n_next_words;
@@ -470,6 +491,54 @@ static inline bool core_xmask_overlaps(const uint64_t a[CORE_XMASK_WORDS],
    for (unsigned i = 0; i < CORE_XMASK_WORDS; i++)
       acc |= (a[i] & b[i]);
    return acc != 0;
+}
+
+static inline void core_smask_set(uint64_t mask[CORE_STEP_MASK_WORDS],
+                                  uint32_t bit)
+{
+   if (bit < CORE_STEP_MASK_BITS)
+      mask[bit / 64u] |= UINT64_C(1) << (bit & 63u);
+}
+
+static inline void core_smask_or(uint64_t dst[CORE_STEP_MASK_WORDS],
+                                 const uint64_t src[CORE_STEP_MASK_WORDS])
+{
+   for (unsigned i = 0; i < CORE_STEP_MASK_WORDS; i++)
+      dst[i] |= src[i];
+}
+
+static inline bool core_smask_any(const uint64_t m[CORE_STEP_MASK_WORDS])
+{
+   uint64_t acc = 0;
+   for (unsigned i = 0; i < CORE_STEP_MASK_WORDS; i++)
+      acc |= m[i];
+   return acc != 0;
+}
+
+static inline bool core_smask_test(const uint64_t m[CORE_STEP_MASK_WORDS],
+                                   uint32_t bit)
+{
+   if (bit >= CORE_STEP_MASK_BITS)
+      return true;
+   return (m[bit / 64u] & (UINT64_C(1) << (bit & 63u))) != 0;
+}
+
+static inline void core_smask_set_all(uint64_t m[CORE_STEP_MASK_WORDS],
+                                      uint32_t n_steps)
+{
+   for (unsigned i = 0; i < CORE_STEP_MASK_WORDS; i++) {
+      if (n_steps == 0) {
+         m[i] = 0;
+      }
+      else if (n_steps >= 64u) {
+         m[i] = UINT64_MAX;
+         n_steps -= 64u;
+      }
+      else {
+         m[i] = (UINT64_C(1) << n_steps) - 1u;
+         n_steps = 0;
+      }
+   }
 }
 
 core_design_t *svcore_build_regions(tree_t top);

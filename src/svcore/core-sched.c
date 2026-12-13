@@ -59,6 +59,11 @@ void svcore_sched_free(core_sched_t *s)
    free(s->mem_idx_of_net);
    free(s->mem_x_bit);
    free(s->memwr_next_off);
+   free(s->in_dirty_steps);
+   free(s->out_prod_kind);
+   free(s->out_prod_idx);
+   free(s->mat_prod_kind);
+   free(s->mat_prod_idx);
 
    ACLEAR(s->steps);
 
@@ -1602,6 +1607,278 @@ bool svcore_schedule_region(core_region_t *r)
          add_vert_dep_xmask(r, s, ff->rst_val_v, ab->dep_mask);
       }
    }
+
+   // Step 8: Transitive dirty-step bitmasks & output/mat producer metadata
+   const uint32_t nsteps = s->steps.count;
+   s->step_gating_ok = (nsteps <= CORE_STEP_MASK_BITS);
+   s->in_dirty_steps = xcalloc_array(MAX(1u, r->inputs.count),
+                                     sizeof(*s->in_dirty_steps));
+   s->out_prod_kind  = xcalloc_array(MAX(1u, r->outputs.count), sizeof(uint8_t));
+   s->out_prod_idx   = xcalloc_array(MAX(1u, r->outputs.count), sizeof(uint32_t));
+   s->mat_prod_kind  = xcalloc_array(MAX(1u, r->mat_nets.count), sizeof(uint8_t));
+   s->mat_prod_idx   = xcalloc_array(MAX(1u, r->mat_nets.count), sizeof(uint32_t));
+
+   int32_t *step_of_comb LOCAL = xmalloc_array(MAX(1u, s->comb_parts.count),
+                                               sizeof(int32_t));
+   int32_t *step_of_latch LOCAL = xmalloc_array(MAX(1u, s->latch_steps.count),
+                                                sizeof(int32_t));
+   for (uint32_t i = 0; i < s->comb_parts.count; i++)
+      step_of_comb[i] = -1;
+   for (uint32_t i = 0; i < s->latch_steps.count; i++)
+      step_of_latch[i] = -1;
+   for (uint32_t si = 0; si < nsteps; si++) {
+      const core_step_t st = s->steps.items[si];
+      if (st.kind == CORE_STEP_LATCH)
+         step_of_latch[st.idx] = (int32_t)si;
+      else
+         step_of_comb[st.idx] = (int32_t)si;
+   }
+
+   int32_t *ff_bank_of_net LOCAL = xmalloc_array(MAX(1u, nnets), sizeof(int32_t));
+   int32_t *latch_step_of_net LOCAL = xmalloc_array(MAX(1u, nnets), sizeof(int32_t));
+   int32_t *comb_part_of_net LOCAL = xmalloc_array(MAX(1u, nnets), sizeof(int32_t));
+   int32_t *in_head_of_net LOCAL = xmalloc_array(MAX(1u, nnets), sizeof(int32_t));
+   int32_t *in_next_same LOCAL = xmalloc_array(MAX(1u, r->inputs.count),
+                                               sizeof(int32_t));
+   for (uint32_t i = 0; i < nnets; i++) {
+      ff_bank_of_net[i] = -1;
+      latch_step_of_net[i] = -1;
+      comb_part_of_net[i] = -1;
+      in_head_of_net[i] = -1;
+   }
+   for (unsigned i = 0; i < r->inputs.count; i++) {
+      const int32_t nid = r->inputs.items[i];
+      in_next_same[i] = in_head_of_net[nid];
+      in_head_of_net[nid] = (int32_t)i;
+   }
+   for (unsigned b = 0; b < s->ff_banks.count; b++) {
+      const core_ff_bank_t *bk = &(s->ff_banks.items[b]);
+      for (unsigned i = 0; i < bk->ff_ids.count; i++)
+         ff_bank_of_net[r->ffs.items[bk->ff_ids.items[i]].net_id] = (int32_t)b;
+   }
+   for (unsigned l = 0; l < s->latch_steps.count; l++) {
+      const core_latch_step_t *ls = &(s->latch_steps.items[l]);
+      for (unsigned i = 0; i < ls->latch_ids.count; i++)
+         latch_step_of_net[r->latches.items[ls->latch_ids.items[i]].net_id] = (int32_t)l;
+   }
+   for (unsigned p = 0; p < s->comb_parts.count; p++) {
+      const core_comb_part_t *cp = &(s->comb_parts.items[p]);
+      for (unsigned i = 0; i < cp->out_nets.count; i++)
+         comb_part_of_net[cp->out_nets.items[i]] = (int32_t)p;
+   }
+
+   if (s->step_gating_ok && nsteps > 0) {
+      uint64_t (*step_reach)[CORE_STEP_MASK_WORDS] LOCAL =
+         xcalloc_array(nsteps, sizeof(*step_reach));
+      uint64_t (*in_direct)[CORE_STEP_MASK_WORDS] LOCAL =
+         xcalloc_array(MAX(1u, r->inputs.count), sizeof(*in_direct));
+      uint64_t (*ff_direct)[CORE_STEP_MASK_WORDS] LOCAL =
+         xcalloc_array(MAX(1u, s->ff_banks.count), sizeof(*ff_direct));
+      uint64_t (*mem_direct)[CORE_STEP_MASK_WORDS] LOCAL =
+         xcalloc_array(MAX(1u, nmems), sizeof(*mem_direct));
+
+      for (uint32_t si = 0; si < nsteps; si++)
+         core_smask_set(step_reach[si], si);
+
+#define RECORD_NET_CONS(nid_expr, cstep) do { \
+   const int32_t _nid = (nid_expr); \
+   if (_nid >= 0) { \
+      for (int32_t _ii = in_head_of_net[_nid]; _ii >= 0; _ii = in_next_same[_ii]) \
+         core_smask_set(in_direct[_ii], (cstep)); \
+      if (ff_bank_of_net[_nid] >= 0) \
+         core_smask_set(ff_direct[ff_bank_of_net[_nid]], (cstep)); \
+      if (latch_step_of_net[_nid] >= 0) { \
+         const int32_t _u = step_of_latch[latch_step_of_net[_nid]]; \
+         if (_u >= 0 && (uint32_t)_u != (cstep)) \
+            core_smask_set(step_reach[_u], (cstep)); \
+      } \
+      if (comb_part_of_net[_nid] >= 0) { \
+         const int32_t _u = step_of_comb[comb_part_of_net[_nid]]; \
+         if (_u >= 0 && (uint32_t)_u != (cstep)) \
+            core_smask_set(step_reach[_u], (cstep)); \
+      } \
+   } \
+} while (0)
+
+#define RECORD_VERT_CONS(vid_expr, cstep, cur_cp) do { \
+   const int32_t _rv = resolve_comb_vert(r, s, (vid_expr)); \
+   if (_rv >= 0) { \
+      const core_vert_t *_v = &(r->verts.items[_rv]); \
+      if (_v->op == CORE_OP_NET_RD && _v->a >= 0) { \
+         RECORD_NET_CONS(_v->a, (cstep)); \
+      } \
+      else if (_v->op == CORE_OP_LATCH && _v->aux_id >= 0) { \
+         RECORD_NET_CONS(r->latches.items[_v->aux_id].net_id, (cstep)); \
+      } \
+      else if (_v->op != CORE_OP_CONST && s->vert_part[_rv] >= 0 \
+               && s->vert_part[_rv] != (cur_cp)) { \
+         const int32_t _u = step_of_comb[s->vert_part[_rv]]; \
+         if (_u >= 0 && (uint32_t)_u != (cstep)) \
+            core_smask_set(step_reach[_u], (cstep)); \
+      } \
+   } \
+} while (0)
+
+      i32_list_t sdeps = AINIT;
+      for (uint32_t si = 0; si < nsteps; si++) {
+         const core_step_t st = s->steps.items[si];
+         if (st.kind == CORE_STEP_LATCH) {
+            const core_latch_step_t *ls = &(s->latch_steps.items[st.idx]);
+            for (unsigned i = 0; i < ls->latch_ids.count; i++) {
+               const core_latch_t *lt = &(r->latches.items[ls->latch_ids.items[i]]);
+               RECORD_VERT_CONS(lt->en_v, si, -1);
+               RECORD_VERT_CONS(lt->d_v, si, -1);
+            }
+         }
+         else {
+            const core_comb_part_t *cp = &(s->comb_parts.items[st.idx]);
+            const int32_t cur_cp = (int32_t)cp->id;
+            for (unsigned i = 0; i < cp->verts.count; i++) {
+               const int32_t vid = cp->verts.items[i];
+               const core_vert_t *v = &(r->verts.items[vid]);
+               if (v->op == CORE_OP_NET_RD && v->a >= 0) {
+                  RECORD_NET_CONS(v->a, si);
+                  continue;
+               }
+               if (v->op == CORE_OP_MEM_RD && v->a >= 0) {
+                  const uint32_t mi = s->mem_idx_of_net[v->a];
+                  if (mi != CORE_NO_SLOT)
+                     core_smask_set(mem_direct[mi], si);
+               }
+               sdeps.count = 0;
+               collect_vert_deps(r, latch_of_net, latch_self_read, vid, &sdeps);
+               for (unsigned k = 0; k < sdeps.count; k++)
+                  RECORD_VERT_CONS(sdeps.items[k], si, cur_cp);
+            }
+            for (unsigned i = 0; i < cp->out_nets.count; i++) {
+               const int32_t drv = r->nets.items[cp->out_nets.items[i]].driver_v;
+               RECORD_VERT_CONS(drv, si, cur_cp);
+            }
+         }
+      }
+      ACLEAR(sdeps);
+#undef RECORD_NET_CONS
+#undef RECORD_VERT_CONS
+
+      // Transitive closure of step_reach
+      bool changed = true;
+      while (changed) {
+         changed = false;
+         for (int u = (int)nsteps - 1; u >= 0; u--) {
+            for (unsigned w = 0; w < CORE_STEP_MASK_WORDS; w++) {
+               uint64_t bits = step_reach[u][w];
+               while (bits != 0) {
+                  const uint32_t v = w * 64u + (uint32_t)__builtin_ctzll(bits);
+                  bits &= bits - 1u;
+                  for (unsigned k = 0; k < CORE_STEP_MASK_WORDS; k++) {
+                     const uint64_t before = step_reach[u][k];
+                     const uint64_t after = before | step_reach[v][k];
+                     if (after != before) {
+                        step_reach[u][k] = after;
+                        changed = true;
+                     }
+                  }
+               }
+            }
+         }
+      }
+
+#define EXPAND_DIRTY(src_mask, dst_mask) do { \
+   for (unsigned _w = 0; _w < CORE_STEP_MASK_WORDS; _w++) { \
+      uint64_t _bits = (src_mask)[_w]; \
+      while (_bits != 0) { \
+         const uint32_t _v = _w * 64u + (uint32_t)__builtin_ctzll(_bits); \
+         _bits &= _bits - 1u; \
+         core_smask_or((dst_mask), step_reach[_v]); \
+      } \
+   } \
+} while (0)
+
+      for (unsigned i = 0; i < r->inputs.count; i++)
+         EXPAND_DIRTY(in_direct[i], s->in_dirty_steps[i]);
+
+      for (unsigned b = 0; b < s->ff_banks.count; b++)
+         EXPAND_DIRTY(ff_direct[b], s->ff_banks.items[b].dirty_steps);
+
+      for (unsigned m = 0; m < s->mw_banks.count; m++) {
+         core_memwr_bank_t *mb = &(s->mw_banks.items[m]);
+         uint64_t mw_dir[CORE_STEP_MASK_WORDS] = { 0 };
+         for (unsigned i = 0; i < mb->memwr_ids.count; i++) {
+            const core_memwr_t *mw = &(r->memwrs.items[mb->memwr_ids.items[i]]);
+            const uint32_t mi = s->mem_idx_of_net[mw->mem_id];
+            if (mi != CORE_NO_SLOT)
+               core_smask_or(mw_dir, mem_direct[mi]);
+         }
+         EXPAND_DIRTY(mw_dir, mb->dirty_steps);
+      }
+
+      for (unsigned a = 0; a < s->arst_banks.count; a++) {
+         core_arst_bank_t *ab = &(s->arst_banks.items[a]);
+         for (unsigned i = 0; i < ab->ff_ids.count; i++) {
+            const int32_t nid = r->ffs.items[ab->ff_ids.items[i]].net_id;
+            const int32_t bkid = ff_bank_of_net[nid];
+            if (bkid >= 0)
+               core_smask_or(ab->dirty_steps, s->ff_banks.items[bkid].dirty_steps);
+         }
+      }
+#undef EXPAND_DIRTY
+   }
+
+   // Classify producer of every output and materialised net for selective publish
+#define CLASSIFY_NET_PROD(nid_expr, out_kind, out_idx) do { \
+   const int32_t _nid = (nid_expr); \
+   const core_net_t *_net = &(r->nets.items[_nid]); \
+   if (in_head_of_net[_nid] >= 0) { \
+      if (in_next_same[in_head_of_net[_nid]] < 0) { \
+         (out_kind) = CORE_PROD_INPUT; \
+         (out_idx)  = (uint32_t)in_head_of_net[_nid]; \
+      } \
+      else { \
+         (out_kind) = CORE_PROD_ALWAYS; \
+         (out_idx)  = 0; \
+      } \
+   } \
+   else if (ff_bank_of_net[_nid] >= 0) { \
+      (out_kind) = CORE_PROD_FF; \
+      (out_idx)  = (uint32_t)ff_bank_of_net[_nid]; \
+   } \
+   else if (latch_step_of_net[_nid] >= 0 && s->step_gating_ok) { \
+      (out_kind) = CORE_PROD_STEP; \
+      (out_idx)  = (uint32_t)step_of_latch[latch_step_of_net[_nid]]; \
+   } \
+   else if (comb_part_of_net[_nid] >= 0 && s->step_gating_ok) { \
+      (out_kind) = CORE_PROD_STEP; \
+      (out_idx)  = (uint32_t)step_of_comb[comb_part_of_net[_nid]]; \
+   } \
+   else if (!net_is_pure_comb(_net) && !(_net->flags & (CORE_NET_INPUT | CORE_NET_FF | CORE_NET_LATCH))) { \
+      (out_kind) = CORE_PROD_CONST; \
+      (out_idx)  = 0; \
+   } \
+   else { \
+      (out_kind) = CORE_PROD_ALWAYS; \
+      (out_idx)  = 0; \
+   } \
+} while (0)
+
+   for (unsigned i = 0; i < r->outputs.count; i++)
+      CLASSIFY_NET_PROD(r->outputs.items[i], s->out_prod_kind[i], s->out_prod_idx[i]);
+
+   for (unsigned i = 0; i < r->mat_nets.count; i++) {
+      const core_mat_t *m = &(r->mat_nets.items[i]);
+      const int32_t cur_nid = core_net_find(r, m->raw_nid);
+      if (m->is_mem) {
+         s->mat_prod_kind[i] = CORE_PROD_MEM;
+         s->mat_prod_idx[i]  = s->mem_idx_of_net[cur_nid];
+      }
+      else if (m->is_scalarised) {
+         s->mat_prod_kind[i] = CORE_PROD_ALWAYS;
+         s->mat_prod_idx[i]  = 0;
+      }
+      else {
+         CLASSIFY_NET_PROD(cur_nid, s->mat_prod_kind[i], s->mat_prod_idx[i]);
+      }
+   }
+#undef CLASSIFY_NET_PROD
 
    s->sched_us = get_timestamp_us() - t0;
    return true;

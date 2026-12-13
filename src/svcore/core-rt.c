@@ -41,7 +41,7 @@
 // Serialized Binary Descriptor Format (persisted in .elab.mir const data)
 
 #define CORE_DESC_MAGIC    0x45524F43u   // "CORE"
-#define CORE_DESC_VERSION  1u
+#define CORE_DESC_VERSION  2u
 
 typedef enum {
    CORE_IO_TWO_STATE = (1u << 0),
@@ -93,6 +93,7 @@ typedef struct {
    uint32_t n_u32_pool;
    uint32_t n_u64_pool;
    uint32_t strtab_bytes;
+   uint32_t step_gating_ok;
 } core_desc_hdr_t;
 
 typedef struct {
@@ -102,6 +103,9 @@ typedef struct {
    uint32_t x_bit;
    uint32_t flags;
    uint32_t name_str;
+   uint32_t prod_kind;
+   uint32_t prod_idx;
+   uint64_t dirty_steps[CORE_STEP_MASK_WORDS];
 } core_desc_io_t;
 
 typedef struct {
@@ -113,6 +117,8 @@ typedef struct {
    uint32_t block_str;
    uint32_t decl_str;
    uint32_t slot_pool_off;
+   uint32_t prod_kind;
+   uint32_t prod_idx;
 } core_desc_mat_t;
 
 typedef struct {
@@ -177,6 +183,7 @@ typedef struct {
    uint32_t nwords;
    uint32_t x_bit;
    uint64_t dep_mask[CORE_XMASK_WORDS];
+   uint64_t dirty_steps[CORE_STEP_MASK_WORDS];
 } core_desc_ff_bank_t;
 
 typedef struct {
@@ -185,6 +192,7 @@ typedef struct {
    uint32_t mw_off;
    uint32_t mw_count;
    uint64_t dep_mask[CORE_XMASK_WORDS];
+   uint64_t dirty_steps[CORE_STEP_MASK_WORDS];
 } core_desc_mw_bank_t;
 
 typedef struct {
@@ -209,6 +217,7 @@ typedef struct {
    uint32_t aff_ff_count;
    uint32_t pad;
    uint64_t dep_mask[CORE_XMASK_WORDS];
+   uint64_t dirty_steps[CORE_STEP_MASK_WORDS];
 } core_desc_arst_bank_t;
 
 typedef struct {
@@ -354,6 +363,8 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
          .flags    = fl,
          .name_str = strtab_add(&sb, istr(net->hier_name)),
       };
+      if (s->in_dirty_steps != NULL)
+         memcpy(io.dirty_steps, s->in_dirty_steps[i], sizeof(io.dirty_steps));
       APUSH(inputs, io);
    }
 
@@ -364,12 +375,14 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       uint32_t fl = 0;
       if (net->is_two_state) fl |= CORE_IO_TWO_STATE;
       core_desc_io_t io = {
-         .slot     = s->net_slot[nid],
-         .width    = net->width,
-         .nwords   = core_nwords(net->width),
-         .x_bit    = s->net_x_bit[nid],
-         .flags    = fl,
-         .name_str = strtab_add(&sb, istr(net->hier_name)),
+         .slot      = s->net_slot[nid],
+         .width     = net->width,
+         .nwords    = core_nwords(net->width),
+         .x_bit     = s->net_x_bit[nid],
+         .flags     = fl,
+         .name_str  = strtab_add(&sb, istr(net->hier_name)),
+         .prod_kind = s->out_prod_kind != NULL ? s->out_prod_kind[i] : CORE_PROD_ALWAYS,
+         .prod_idx  = s->out_prod_idx != NULL ? s->out_prod_idx[i] : 0,
       };
       APUSH(outputs, io);
    }
@@ -421,6 +434,8 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
          .block_str     = blk_s,
          .decl_str      = dec_s,
          .slot_pool_off = pool_off,
+         .prod_kind     = s->mat_prod_kind != NULL ? s->mat_prod_kind[i] : CORE_PROD_ALWAYS,
+         .prod_idx      = s->mat_prod_idx != NULL ? s->mat_prod_idx[i] : 0,
       };
       APUSH(mats, dm);
    }
@@ -601,6 +616,7 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
          .x_bit      = bk->x_bit,
       };
       memcpy(db.dep_mask, bk->dep_mask, sizeof(db.dep_mask));
+      memcpy(db.dirty_steps, bk->dirty_steps, sizeof(db.dirty_steps));
       APUSH(ff_banks, db);
    }
 
@@ -629,6 +645,7 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
          .mw_count   = mb->memwr_ids.count,
       };
       memcpy(dm.dep_mask, mb->dep_mask, sizeof(dm.dep_mask));
+      memcpy(dm.dirty_steps, mb->dirty_steps, sizeof(dm.dirty_steps));
       APUSH(mw_banks, dm);
    }
 
@@ -676,6 +693,7 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
          .aff_ff_count = aff_cnt,
       };
       memcpy(da.dep_mask, ab->dep_mask, sizeof(da.dep_mask));
+      memcpy(da.dirty_steps, ab->dirty_steps, sizeof(da.dirty_steps));
       APUSH(arst_banks, da);
    }
 
@@ -745,6 +763,7 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       .n_u32_pool     = u32_pool.count,
       .n_u64_pool     = u64_pool.count,
       .strtab_bytes   = sb.strtab.count,
+      .step_gating_ok = s->step_gating_ok ? 1u : 0u,
    };
 
    size_t off = 0;
@@ -910,6 +929,14 @@ struct _core_rt_region {
 
    uint8_t          *in_dirty;
    A(uint32_t)       dirty_ins;
+   uint64_t          dirty_steps[CORE_STEP_MASK_WORDS];
+   uint64_t          ran_steps[CORE_STEP_MASK_WORDS];
+   uint8_t          *in_changed;
+   A(uint32_t)       changed_ins;
+   uint8_t          *ff_bank_changed;
+   A(uint32_t)       changed_ff_banks;
+   uint8_t          *mem_changed;
+   A(uint32_t)       changed_mems;
 
    uint8_t          *prev_clk;
    uint8_t          *prev_rst;
@@ -944,6 +971,8 @@ struct _core_rt_region {
    uint64_t          st_active_steps;
    uint64_t          st_nba_steps;
    uint64_t          st_out_publishes;
+   uint64_t          st_comb_skipped;
+   uint64_t          st_ff_unchanged;
 };
 
 struct _rt_svcore_mgr {
@@ -1435,6 +1464,15 @@ static bool ingest_one_input(core_rt_region_t *reg, uint32_t idx)
 
    update_input_xbit(reg, idx, any_b != 0);
 
+   if (changed) {
+      if (reg->d.hdr->step_gating_ok)
+         core_smask_or(reg->dirty_steps, io->dirty_steps);
+      if (!reg->in_changed[idx]) {
+         reg->in_changed[idx] = 1;
+         APUSH(reg->changed_ins, idx);
+      }
+   }
+
    free(heap);
    return changed;
 }
@@ -1460,60 +1498,102 @@ static inline void zero_slot_ranges_b(core_rt_region_t *reg,
       memset(reg->state_b + sr[i].slot, 0, sr[i].nwords * sizeof(uint64_t));
 }
 
-static void eval_region_steps(core_rt_region_t *reg, bool force_4s_override)
+static inline void eval_one_step(core_rt_region_t *reg, uint32_t si, bool f4)
 {
    const core_desc_view_t *d = &(reg->d);
-   const bool f4 = reg->force_4s || force_4s_override;
-
-   for (uint32_t i = 0; i < d->hdr->n_steps; i++) {
-      const core_desc_step_t st = d->steps[i];
-      if (st.kind == CORE_STEP_LATCH) {
-         const core_desc_latch_t *ls = &(d->latch_steps[st.idx]);
-         bool ran_2s = false;
-         if (!f4 && !core_xmask_overlaps(reg->has_x, ls->dep_mask)) {
-            const int64_t bailed = call_unit_2s(reg, &(reg->latch_2s[st.idx]));
-            if (likely(bailed == 0)) {
-               reg->st_latch_2s++;
-               ran_2s = true;
-               if (unlikely(xbit_test(reg->has_x, ls->x_bit))) {
-                  zero_slot_ranges_b(reg, ls->wr_off, ls->wr_count);
-                  xbit_clear(reg->has_x, ls->x_bit);
-               }
-            }
-            else {
-               reg->st_latch_bails++;
+   const core_desc_step_t st = d->steps[si];
+   if (st.kind == CORE_STEP_LATCH) {
+      const core_desc_latch_t *ls = &(d->latch_steps[st.idx]);
+      bool ran_2s = false;
+      if (!f4 && !core_xmask_overlaps(reg->has_x, ls->dep_mask)) {
+         const int64_t bailed = call_unit_2s(reg, &(reg->latch_2s[st.idx]));
+         if (likely(bailed == 0)) {
+            reg->st_latch_2s++;
+            ran_2s = true;
+            if (unlikely(xbit_test(reg->has_x, ls->x_bit))) {
+               zero_slot_ranges_b(reg, ls->wr_off, ls->wr_count);
+               xbit_clear(reg->has_x, ls->x_bit);
             }
          }
-         if (!ran_2s) {
-            const int64_t hx = call_unit_4s(reg, &(reg->latch_4s[st.idx]));
-            reg->st_latch_4s++;
-            xbit_put(reg->has_x, ls->x_bit, hx != 0);
+         else {
+            reg->st_latch_bails++;
          }
       }
-      else {
-         const core_desc_comb_t *cp = &(d->comb_parts[st.idx]);
-         bool ran_2s = false;
-         if (!f4 && !core_xmask_overlaps(reg->has_x, cp->dep_mask)) {
-            const int64_t bailed = call_unit_2s(reg, &(reg->comb_2s[st.idx]));
-            if (likely(bailed == 0)) {
-               reg->st_comb_2s++;
-               ran_2s = true;
-               if (unlikely(xbit_test(reg->has_x, cp->x_bit))) {
-                  zero_slot_ranges_b(reg, cp->wr_off, cp->wr_count);
-                  xbit_clear(reg->has_x, cp->x_bit);
-               }
-            }
-            else {
-               reg->st_comb_bails++;
+      if (!ran_2s) {
+         const int64_t hx = call_unit_4s(reg, &(reg->latch_4s[st.idx]));
+         reg->st_latch_4s++;
+         xbit_put(reg->has_x, ls->x_bit, hx != 0);
+      }
+   }
+   else {
+      const core_desc_comb_t *cp = &(d->comb_parts[st.idx]);
+      bool ran_2s = false;
+      if (!f4 && !core_xmask_overlaps(reg->has_x, cp->dep_mask)) {
+         const int64_t bailed = call_unit_2s(reg, &(reg->comb_2s[st.idx]));
+         if (likely(bailed == 0)) {
+            reg->st_comb_2s++;
+            ran_2s = true;
+            if (unlikely(xbit_test(reg->has_x, cp->x_bit))) {
+               zero_slot_ranges_b(reg, cp->wr_off, cp->wr_count);
+               xbit_clear(reg->has_x, cp->x_bit);
             }
          }
-         if (!ran_2s) {
-            const int64_t hx = call_unit_4s(reg, &(reg->comb_4s[st.idx]));
-            reg->st_comb_4s++;
-            xbit_put(reg->has_x, cp->x_bit, hx != 0);
+         else {
+            reg->st_comb_bails++;
+         }
+      }
+      if (!ran_2s) {
+         const int64_t hx = call_unit_4s(reg, &(reg->comb_4s[st.idx]));
+         reg->st_comb_4s++;
+         xbit_put(reg->has_x, cp->x_bit, hx != 0);
+      }
+   }
+}
+
+static bool eval_region_steps(core_rt_region_t *reg, bool force_4s_override,
+                              bool force_all)
+{
+   const core_desc_view_t *d = &(reg->d);
+   const uint32_t nsteps = d->hdr->n_steps;
+   const bool f4 = reg->force_4s || force_4s_override;
+
+   memset(reg->ran_steps, 0, sizeof(reg->ran_steps));
+   if (nsteps == 0)
+      return false;
+
+   if (!d->hdr->step_gating_ok || force_all) {
+      memset(reg->dirty_steps, 0, sizeof(reg->dirty_steps));
+      for (uint32_t i = 0; i < nsteps; i++)
+         eval_one_step(reg, i, f4);
+      if (d->hdr->step_gating_ok)
+         core_smask_set_all(reg->ran_steps, nsteps);
+      return true;
+   }
+
+   if (!core_smask_any(reg->dirty_steps)) {
+      reg->st_comb_skipped += nsteps;
+      return false;
+   }
+
+   uint64_t todo[CORE_STEP_MASK_WORDS];
+   memcpy(todo, reg->dirty_steps, sizeof(todo));
+   memset(reg->dirty_steps, 0, sizeof(reg->dirty_steps));
+
+   uint32_t ran_cnt = 0;
+   for (unsigned w = 0; w < CORE_STEP_MASK_WORDS; w++) {
+      uint64_t bits = todo[w];
+      reg->ran_steps[w] = bits;
+      while (bits != 0) {
+         const uint32_t si = w * 64u + (uint32_t)__builtin_ctzll(bits);
+         bits &= bits - 1u;
+         if (si < nsteps) {
+            ran_cnt++;
+            eval_one_step(reg, si, f4);
          }
       }
    }
+   reg->st_comb_skipped += (nsteps - ran_cnt);
+   return ran_cnt > 0;
 }
 
 static bool check_clk_domains(core_rt_region_t *reg, bool want_derived)
@@ -1642,10 +1722,11 @@ static void sample_triggered_clks(core_rt_region_t *reg)
    reg->n_triggered_clks = 0;
 }
 
-static void insert_bits_words(uint64_t *dst, uint32_t dst_nw,
+static bool insert_bits_words(uint64_t *dst, uint32_t dst_nw,
                               const uint64_t *src, uint32_t bit_lo,
                               uint32_t bit_width)
 {
+   bool changed = false;
    uint32_t rem = bit_width;
    uint32_t src_bit = 0;
    uint32_t dst_bit = bit_lo;
@@ -1661,16 +1742,52 @@ static void insert_bits_words(uint64_t *dst, uint32_t dst_nw,
          val |= src[sw + 1u] << (64u - ssh);
 
       const uint64_t m = width_mask64(take);
-      if (dw < dst_nw)
-         dst[dw] = (dst[dw] & ~(m << dsh)) | ((val & m) << dsh);
+      if (dw < dst_nw) {
+         const uint64_t oldv = dst[dw];
+         const uint64_t newv = (oldv & ~(m << dsh)) | ((val & m) << dsh);
+         if (newv != oldv) {
+            dst[dw] = newv;
+            changed = true;
+         }
+      }
 
       rem -= take;
       src_bit += take;
       dst_bit += take;
    }
+   return changed;
 }
 
-static bool publish_region_outputs(rt_model_t *m, core_rt_region_t *reg)
+static inline bool prod_is_dirty(const core_rt_region_t *reg,
+                                 uint32_t kind, uint32_t idx)
+{
+   switch ((core_prod_kind_t)kind) {
+   case CORE_PROD_ALWAYS: return true;
+   case CORE_PROD_CONST:  return false;
+   case CORE_PROD_STEP:   return core_smask_test(reg->ran_steps, idx);
+   case CORE_PROD_FF:     return reg->ff_bank_changed[idx] != 0;
+   case CORE_PROD_INPUT:  return reg->in_changed[idx] != 0;
+   case CORE_PROD_MEM:    return reg->mem_changed[idx] != 0;
+   }
+   return true;
+}
+
+static void clear_change_trackers(core_rt_region_t *reg)
+{
+   memset(reg->ran_steps, 0, sizeof(reg->ran_steps));
+   for (unsigned i = 0; i < reg->changed_ins.count; i++)
+      reg->in_changed[reg->changed_ins.items[i]] = 0;
+   reg->changed_ins.count = 0;
+   for (unsigned i = 0; i < reg->changed_ff_banks.count; i++)
+      reg->ff_bank_changed[reg->changed_ff_banks.items[i]] = 0;
+   reg->changed_ff_banks.count = 0;
+   for (unsigned i = 0; i < reg->changed_mems.count; i++)
+      reg->mem_changed[reg->changed_mems.items[i]] = 0;
+   reg->changed_mems.count = 0;
+}
+
+static bool publish_region_outputs(rt_model_t *m, core_rt_region_t *reg,
+                                   bool publish_all)
 {
    const core_desc_view_t *d = &(reg->d);
    bool any = false;
@@ -1678,6 +1795,8 @@ static bool publish_region_outputs(rt_model_t *m, core_rt_region_t *reg)
    for (uint32_t i = 0; i < d->hdr->n_outputs; i++) {
       const core_desc_io_t *io = &(d->outputs[i]);
       if (io->slot == CORE_NO_SLOT || reg->out_sigs[i].sig == NULL)
+         continue;
+      if (!publish_all && !prod_is_dirty(reg, io->prod_kind, io->prod_idx))
          continue;
       if (publish_ab_to_signal(m, reg->out_sigs[i].sig, reg->out_sigs[i].offset,
                                reg->state_a + io->slot,
@@ -1693,6 +1812,8 @@ static bool publish_region_outputs(rt_model_t *m, core_rt_region_t *reg)
       const core_desc_mat_t *dm = &(d->mats[i]);
       rt_signal_t *sig = reg->mat_sigs[i].sig;
       if (sig == NULL)
+         continue;
+      if (!publish_all && !prod_is_dirty(reg, dm->prod_kind, dm->prod_idx))
          continue;
       const int32_t base_off = reg->mat_sigs[i].offset;
       const bool ts = (dm->flags & CORE_MAT_TWO_STATE) != 0;
@@ -1734,6 +1855,7 @@ static bool publish_region_outputs(rt_model_t *m, core_rt_region_t *reg)
       }
    }
 
+   clear_change_trackers(reg);
    return any;
 }
 
@@ -1795,6 +1917,7 @@ void *x_svcore_register(const void *desc_blob, size_t size)
 
    reg->in_has_x  = xcalloc_array(MAX(1u, h->n_inputs), 1);
    reg->in_dirty  = xcalloc_array(MAX(1u, h->n_inputs), 1);
+   reg->in_changed = xcalloc_array(MAX(1u, h->n_inputs), 1);
    reg->in_sigs   = xcalloc_array(MAX(1u, h->n_inputs), sizeof(core_sig_bind_t));
    reg->in_watches = xcalloc_array(MAX(1u, h->n_inputs), sizeof(rt_watch_t *));
    reg->watch_ctxs = xcalloc_array(MAX(1u, h->n_inputs), sizeof(core_watch_ctx_t));
@@ -1819,6 +1942,8 @@ void *x_svcore_register(const void *desc_blob, size_t size)
    reg->ff_bank_pending = xcalloc_array(MAX(1u, h->n_ff_banks), 1);
    reg->ff_bank_4s      = xcalloc_array(MAX(1u, h->n_ff_banks), 1);
    reg->ff_bank_has_x   = xcalloc_array(MAX(1u, h->n_ff_banks), 1);
+   reg->ff_bank_changed = xcalloc_array(MAX(1u, h->n_ff_banks), 1);
+   reg->mem_changed     = xcalloc_array(MAX(1u, h->n_mems), 1);
    reg->mw_bank_pending = xcalloc_array(MAX(1u, h->n_mw_banks), 1);
    reg->mw_bank_4s      = xcalloc_array(MAX(1u, h->n_mw_banks), 1);
 
@@ -2060,6 +2185,11 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
 
       reg->dirty_ins.count = 0;
       memset(reg->in_dirty, 0, MAX(1u, h->n_inputs));
+      clear_change_trackers(reg);
+      if (h->step_gating_ok)
+         core_smask_set_all(reg->dirty_steps, h->n_steps);
+      else
+         memset(reg->dirty_steps, 0, sizeof(reg->dirty_steps));
       memset(reg->clk_triggered, 0, MAX(1u, h->n_clk_domains));
       memset(reg->arst_pending, 0, MAX(1u, h->n_arst_domains));
       memset(reg->ff_bank_pending, 0, MAX(1u, h->n_ff_banks));
@@ -2099,8 +2229,8 @@ static bool core_eval_reset_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg
       if (ra->first || in_changed) {
          // Always evaluate reset passes in exact 4-state mode to establish
          // exact state_b & has_x invariants for every partition and latch.
-         eval_region_steps(reg, true);
-         if (publish_region_outputs(m, reg))
+         eval_region_steps(reg, true, true);
+         if (publish_region_outputs(m, reg, true))
             *(ra->progress) = true;
       }
    }
@@ -2178,10 +2308,12 @@ static bool core_eval_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
             reg->st_active_steps++;
             (void)check_clk_domains(reg, false);
             (void)check_arst_domains(reg, false);
-            eval_region_steps(reg, false);
-            (void)check_clk_domains(reg, true);
-            (void)check_arst_domains(reg, true);
-            (void)publish_region_outputs(m, reg);
+            const bool ran_steps = eval_region_steps(reg, false, false);
+            if (ran_steps) {
+               (void)check_clk_domains(reg, true);
+               (void)check_arst_domains(reg, true);
+            }
+            (void)publish_region_outputs(m, reg, false);
          }
       }
       if (!any_ran)
@@ -2230,25 +2362,61 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
       const core_desc_hdr_t *h = d->hdr;
       reg->st_nba_steps++;
       reg->n_pending_commits = 0;
+      bool any_state_changed = false;
 
-      // 1. Commit pending FF banks
+      // 1. Commit pending FF banks (skip dirtying & writes when unchanged)
       for (uint32_t b = 0; b < h->n_ff_banks; b++) {
          if (!reg->ff_bank_pending[b])
             continue;
          reg->ff_bank_pending[b] = 0;
 
          const core_desc_ff_bank_t *bk = &(d->ff_banks[b]);
-         memcpy(reg->state_a + bk->state_off, reg->next_a + bk->next_off,
-                bk->nwords * sizeof(uint64_t));
+         uint64_t *sa = reg->state_a + bk->state_off;
+         uint64_t *sb = reg->state_b + bk->state_off;
+         const uint64_t *na = reg->next_a + bk->next_off;
+         bool changed = false;
+
          if (reg->ff_bank_4s[b]) {
-            memcpy(reg->state_b + bk->state_off, reg->next_b + bk->next_off,
-                   bk->nwords * sizeof(uint64_t));
+            const uint64_t *nb = reg->next_b + bk->next_off;
+            for (uint32_t w = 0; w < bk->nwords; w++) {
+               if (sa[w] != na[w] || sb[w] != nb[w]) {
+                  sa[w] = na[w];
+                  sb[w] = nb[w];
+                  changed = true;
+               }
+            }
             xbit_put(reg->has_x, bk->x_bit, reg->ff_bank_has_x[b] != 0);
          }
          else if (unlikely(xbit_test(reg->has_x, bk->x_bit))) {
-            memset(reg->state_b + bk->state_off, 0,
-                   bk->nwords * sizeof(uint64_t));
+            for (uint32_t w = 0; w < bk->nwords; w++) {
+               if (sa[w] != na[w] || sb[w] != 0) {
+                  sa[w] = na[w];
+                  sb[w] = 0;
+                  changed = true;
+               }
+            }
             xbit_clear(reg->has_x, bk->x_bit);
+         }
+         else {
+            for (uint32_t w = 0; w < bk->nwords; w++) {
+               if (sa[w] != na[w]) {
+                  sa[w] = na[w];
+                  changed = true;
+               }
+            }
+         }
+
+         if (changed) {
+            any_state_changed = true;
+            if (h->step_gating_ok)
+               core_smask_or(reg->dirty_steps, bk->dirty_steps);
+            if (!reg->ff_bank_changed[b]) {
+               reg->ff_bank_changed[b] = 1;
+               APUSH(reg->changed_ff_banks, b);
+            }
+         }
+         else {
+            reg->st_ff_unchanged++;
          }
       }
 
@@ -2260,6 +2428,7 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
 
          const core_desc_mw_bank_t *mb = &(d->mw_banks[mb_i]);
          const bool was_4s = reg->mw_bank_4s[mb_i] != 0;
+         bool bank_changed = false;
 
          for (uint32_t k = 0; k < mb->mw_count; k++) {
             const uint32_t mi = d->u32_pool[mb->mw_off + k];
@@ -2277,21 +2446,47 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
             const uint64_t *da = reg->next_a + off + 2u;
             const uint64_t *db = was_4s ? (reg->next_b + off + 2u) : NULL;
             const bool ts = (dm->flags & CORE_IO_TWO_STATE) != 0;
+            bool wrote_chg = false;
 
             if (mw->bit_lo == 0 && mw->bit_width == dm->width) {
-               memcpy(ma, da, dm->nwords * sizeof(uint64_t));
-               if (db != NULL && !ts)
-                  memcpy(mb_p, db, dm->nwords * sizeof(uint64_t));
-               else
-                  memset(mb_p, 0, dm->nwords * sizeof(uint64_t));
+               if (db != NULL && !ts) {
+                  for (uint32_t w = 0; w < dm->nwords; w++) {
+                     if (ma[w] != da[w] || mb_p[w] != db[w]) {
+                        ma[w] = da[w];
+                        mb_p[w] = db[w];
+                        wrote_chg = true;
+                     }
+                  }
+               }
+               else {
+                  for (uint32_t w = 0; w < dm->nwords; w++) {
+                     if (ma[w] != da[w] || mb_p[w] != 0) {
+                        ma[w] = da[w];
+                        mb_p[w] = 0;
+                        wrote_chg = true;
+                     }
+                  }
+               }
             }
             else {
-               insert_bits_words(ma, dm->nwords, da, mw->bit_lo, mw->bit_width);
-               insert_bits_words(mb_p, dm->nwords, ts ? NULL : db,
-                                 mw->bit_lo, mw->bit_width);
+               if (insert_bits_words(ma, dm->nwords, da, mw->bit_lo, mw->bit_width))
+                  wrote_chg = true;
+               if (insert_bits_words(mb_p, dm->nwords, ts ? NULL : db,
+                                     mw->bit_lo, mw->bit_width))
+                  wrote_chg = true;
             }
             reg->st_memwr_commits++;
+            if (wrote_chg) {
+               bank_changed = true;
+               any_state_changed = true;
+               if (!reg->mem_changed[mw->mem_idx]) {
+                  reg->mem_changed[mw->mem_idx] = 1;
+                  APUSH(reg->changed_mems, mw->mem_idx);
+               }
+            }
          }
+         if (bank_changed && h->step_gating_ok)
+            core_smask_or(reg->dirty_steps, mb->dirty_steps);
       }
 
       // 3. Apply pending async-reset domains (override FF commits if same step)
@@ -2306,6 +2501,9 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
             const core_desc_arst_bank_t *ab = &(d->arst_banks[ab_i]);
             (void)call_unit_4s(reg, &(reg->arst_4s[ab_i]));
             reg->st_arst_calls++;
+            any_state_changed = true;
+            if (h->step_gating_ok)
+               core_smask_or(reg->dirty_steps, ab->dirty_steps);
 
             // Recompute exact x_bit for every FF bank touched by this arst bank
             for (uint32_t j = 0; j < ab->aff_ff_count; j++) {
@@ -2316,23 +2514,29 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
                for (uint32_t w = 0; w < bk->nwords; w++)
                   acc |= bp[w];
                xbit_put(reg->has_x, bk->x_bit, acc != 0);
+               if (!reg->ff_bank_changed[bkid]) {
+                  reg->ff_bank_changed[bkid] = 1;
+                  APUSH(reg->changed_ff_banks, bkid);
+               }
             }
          }
       }
 
       // 4. Settle combinational logic & latches driven by newly committed state
-      eval_region_steps(reg, false);
+      const bool ran_steps = eval_region_steps(reg, false, false);
 
-      // 5. Check derived clocks & derived async resets driven by committed FFs
-      if (check_clk_domains(reg, true)) {
-         reg->dirty = true;
-         mgr->any_dirty = true;
+      if (any_state_changed || ran_steps) {
+         // 5. Check derived clocks & derived async resets driven by committed FFs
+         if (check_clk_domains(reg, true)) {
+            reg->dirty = true;
+            mgr->any_dirty = true;
+         }
+         if (check_arst_domains(reg, true))
+            more_commits = true;
+
+         // 6. Publish changed outputs & materialised nets
+         (void)publish_region_outputs(m, reg, false);
       }
-      if (check_arst_domains(reg, true))
-         more_commits = true;
-
-      // 6. Publish changed outputs & materialised nets
-      (void)publish_region_outputs(m, reg);
    }
 
    mgr->any_commits = more_commits;
@@ -2368,6 +2572,7 @@ void rt_svcore_print_stats(rt_svcore_mgr_t *mgr)
    uint64_t f2 = 0, f4 = 0, fb = 0;
    uint64_t m2 = 0, m4 = 0, mb = 0;
    uint64_t arst = 0, mwc = 0, act = 0, nba = 0, pub = 0;
+   uint64_t cskip = 0, funchg = 0;
 
    for (unsigned i = 0; i < mgr->regions.count; i++) {
       const core_rt_region_t *r = mgr->regions.items[i];
@@ -2380,6 +2585,8 @@ void rt_svcore_print_stats(rt_svcore_mgr_t *mgr)
       act  += r->st_active_steps;
       nba  += r->st_nba_steps;
       pub  += r->st_out_publishes;
+      cskip  += r->st_comb_skipped;
+      funchg += r->st_ff_unchanged;
    }
 
    const uint64_t tot_2s = c2 + l2 + f2 + m2;
@@ -2388,13 +2595,13 @@ void rt_svcore_print_stats(rt_svcore_mgr_t *mgr)
       ? 100.0 * (double)tot_2s / (double)(tot_2s + tot_4s) : 0.0;
 
    printf("SVCORE-RT: regions=%u 2s_share=%.1f%% "
-          "comb=(2s=%"PRIu64" 4s=%"PRIu64" bails=%"PRIu64") "
+          "comb=(2s=%"PRIu64" 4s=%"PRIu64" bails=%"PRIu64" skip=%"PRIu64") "
           "latch=(2s=%"PRIu64" 4s=%"PRIu64" bails=%"PRIu64") "
-          "ff=(2s=%"PRIu64" 4s=%"PRIu64" bails=%"PRIu64") "
+          "ff=(2s=%"PRIu64" 4s=%"PRIu64" bails=%"PRIu64" unchg=%"PRIu64") "
           "mw=(2s=%"PRIu64" 4s=%"PRIu64" bails=%"PRIu64" commits=%"PRIu64") "
           "arst=%"PRIu64" active=%"PRIu64" nba=%"PRIu64" pub=%"PRIu64"\n",
           mgr->regions.count, pct_2s,
-          c2, c4, cb, l2, l4, lb, f2, f4, fb, m2, m4, mb, mwc,
+          c2, c4, cb, cskip, l2, l4, lb, f2, f4, fb, funchg, m2, m4, mb, mwc,
           arst, act, nba, pub);
    fflush(stdout);
 }
@@ -2429,6 +2636,12 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
       free(reg->in_has_x);
       free(reg->in_dirty);
       ACLEAR(reg->dirty_ins);
+      free(reg->in_changed);
+      ACLEAR(reg->changed_ins);
+      free(reg->ff_bank_changed);
+      ACLEAR(reg->changed_ff_banks);
+      free(reg->mem_changed);
+      ACLEAR(reg->changed_mems);
       free(reg->in_sigs);
       free(reg->in_watches);
       free(reg->watch_ctxs);
