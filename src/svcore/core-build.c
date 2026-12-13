@@ -199,6 +199,7 @@ void svcore_prepare_design(tree_t top, mir_context_t *mc, cover_data_t *cover)
 
    core_design_t *cd = svcore_build_regions(top);
    if (cd != NULL) {
+      svcore_opt_design(cd);
       svcore_schedule_design(cd);
       svcore_emit_design(cd, mc);
    }
@@ -2861,7 +2862,8 @@ static int32_t emit_binary(flat_ctx_t *fc, core_op_t op, int32_t a_v,
 static int32_t emit_mux_if(flat_ctx_t *fc, int32_t cond_v,
                            int32_t then_v, int32_t else_v)
 {
-   if (then_v == else_v)
+   if (then_v == else_v && (fc->r->verts.items[then_v].is_two_state
+                            || fc->r->verts.items[cond_v].is_two_state))
       return then_v;
 
    bool truth = false;
@@ -2897,7 +2899,8 @@ static int32_t emit_ternary(flat_ctx_t *fc, int32_t cond_v,
    then_v = emit_resize(fc, then_v, width, is_signed);
    else_v = emit_resize(fc, else_v, width, is_signed);
 
-   if (then_v == else_v)
+   if (then_v == else_v && (fc->r->verts.items[then_v].is_two_state
+                            || fc->r->verts.items[cond_v].is_two_state))
       return then_v;
 
    if (vert_const_is_defined(fc, cond_v)) {

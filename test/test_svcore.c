@@ -401,8 +401,8 @@ START_TEST(test_svcore_sched_scc_and_partition)
    const core_sched_t *s = r->sched;
    ck_assert_ptr_nonnull(s);
    ck_assert(!s->failed);
-   // Bit-slice false cycle bypassed cleanly
-   ck_assert_int_ge(s->n_bypassed_extracts, 1);
+   // Bit-slice false cycle bypassed cleanly (by core-opt or core-sched)
+   ck_assert_int_ge(s->n_bypassed_extracts + r->opt.n_slice_simps, 1);
    // True small SCC detected and marked as CORE_STEP_SCC
    ck_assert_int_eq(s->n_sccs, 1);
    ck_assert_int_le(s->max_scc_size, CORE_SCC_MAX_SIZE);
@@ -1245,6 +1245,151 @@ START_TEST(test_svcore_rt_multi_region_and_persist)
 }
 END_TEST
 
+START_TEST(test_svcore_opt_const_alg_slice)
+{
+   const char *src =
+      "module opt_dut (\n"
+      "  input  logic [7:0] a,\n"
+      "  input  logic [7:0] b,\n"
+      "  input  logic       sel,\n"
+      "  output logic [7:0] y_and_z1,\n"
+      "  output logic [7:0] y_or_z0,\n"
+      "  output logic [7:0] y_and_z0,\n"
+      "  output logic [7:0] y_or_z1,\n"
+      "  output logic [7:0] y_tern_xzz,\n"
+      "  output logic [7:0] y_if_x,\n"
+      "  output logic [7:0] y_const_fold,\n"
+      "  output logic [7:0] y_notnot,\n"
+      "  output logic [15:0] y_word_asm,\n"
+      "  output logic [3:0] y_slice\n"
+      ");\n"
+      "  // 4-state Z->X edge cases: must NOT drop Z->X conversion!\n"
+      "  assign y_and_z1   = a & 8'hff;\n"
+      "  assign y_or_z0    = a | 8'h00;\n"
+      "  assign y_and_z0   = a & 8'h00;\n"
+      "  assign y_or_z1    = a | 8'hff;\n"
+      "  assign y_tern_xzz = sel ? a : a;\n"
+      "  assign y_notnot   = ~~a;\n"
+      "\n"
+      "  always @* begin\n"
+      "    if (1'bx) y_if_x = a;\n"
+      "    else      y_if_x = b;\n"
+      "  end\n"
+      "\n"
+      "  // Pure constant folding\n"
+      "  wire [7:0] c1 = 8'h12 + 8'h34;\n"
+      "  wire [7:0] c2 = (c1 ^ 8'hff) & 8'hf0;\n"
+      "  assign y_const_fold = c2;\n"
+      "\n"
+      "  // PART_INSERT chain word assembly\n"
+      "  logic [15:0] w;\n"
+      "  always @* begin\n"
+      "    w = 16'h0000;\n"
+      "    w[3:0]   = a[3:0];\n"
+      "    w[7:4]   = b[3:0];\n"
+      "    w[11:8]  = a[7:4];\n"
+      "    w[15:12] = b[7:4];\n"
+      "  end\n"
+      "  assign y_word_asm = w;\n"
+      "  assign y_slice    = w[11:8];\n"
+      "endmodule\n"
+      "\n"
+      "module tb_opt1;\n"
+      "  logic [7:0] a = 0, b = 0;\n"
+      "  logic sel = 0;\n"
+      "  logic [7:0] y_and_z1, y_or_z0, y_and_z0, y_or_z1;\n"
+      "  logic [7:0] y_tern_xzz, y_if_x, y_const_fold, y_notnot;\n"
+      "  logic [15:0] y_word_asm;\n"
+      "  logic [3:0] y_slice;\n"
+      "  opt_dut u_dut (\n"
+      "    .a(a), .b(b), .sel(sel),\n"
+      "    .y_and_z1(y_and_z1), .y_or_z0(y_or_z0),\n"
+      "    .y_and_z0(y_and_z0), .y_or_z1(y_or_z1),\n"
+      "    .y_tern_xzz(y_tern_xzz), .y_if_x(y_if_x),\n"
+      "    .y_const_fold(y_const_fold), .y_notnot(y_notnot),\n"
+      "    .y_word_asm(y_word_asm), .y_slice(y_slice)\n"
+      "  );\n"
+      "  initial #10 $finish;\n"
+      "endmodule\n";
+
+   elab_vlog_src(src, "TB_OPT1");
+
+   core_design_t *d = svcore_get_design();
+   ck_assert_ptr_nonnull(d);
+   ck_assert_int_eq(d->regions.count, 1);
+
+   core_region_t *r = d->regions.items[0];
+   const core_sched_t *s = r->sched;
+   ck_assert_ptr_nonnull(s);
+   ck_assert(!s->failed);
+   ck_assert_int_ge(r->opt.n_const_folds, 2);
+   ck_assert_int_ge(r->opt.n_word_asm, 1);
+
+   jit_t *jit = get_jit();
+   uint64_t *sa = xcalloc_array(MAX(1u, s->n_state_words), sizeof(uint64_t));
+   uint64_t *sb = xcalloc_array(MAX(1u, s->n_state_words), sizeof(uint64_t));
+
+   const uint32_t sl_a    = s->net_slot[find_net_by_suffix(r, ".a")];
+   const uint32_t sl_b    = s->net_slot[find_net_by_suffix(r, ".b")];
+   const uint32_t sl_sel  = s->net_slot[find_net_by_suffix(r, ".sel")];
+   const uint32_t sl_az1  = s->net_slot[find_net_by_suffix(r, ".y_and_z1")];
+   const uint32_t sl_oz0  = s->net_slot[find_net_by_suffix(r, ".y_or_z0")];
+   const uint32_t sl_az0  = s->net_slot[find_net_by_suffix(r, ".y_and_z0")];
+   const uint32_t sl_oz1  = s->net_slot[find_net_by_suffix(r, ".y_or_z1")];
+   const uint32_t sl_txzz = s->net_slot[find_net_by_suffix(r, ".y_tern_xzz")];
+   const uint32_t sl_ifx  = s->net_slot[find_net_by_suffix(r, ".y_if_x")];
+   const uint32_t sl_cf   = s->net_slot[find_net_by_suffix(r, ".y_const_fold")];
+   const uint32_t sl_nn   = s->net_slot[find_net_by_suffix(r, ".y_notnot")];
+   const uint32_t sl_wa   = s->net_slot[find_net_by_suffix(r, ".y_word_asm")];
+   const uint32_t sl_sl   = s->net_slot[find_net_by_suffix(r, ".y_slice")];
+
+   // Drive a = 8'b10zz_01xz -> a_a = 1000_0110 (0x86), a_b = 0011_0011 (0x33)
+   // Drive b = 8'h5a (2-state), sel = 1'bx (a=1, b=1)
+   sa[sl_a] = 0x86; sb[sl_a] = 0x33;
+   sa[sl_b] = 0x5a; sb[sl_b] = 0x00;
+   sa[sl_sel] = 1;  sb[sl_sel] = 1;
+
+   for (unsigned p = 0; p < s->comb_parts.count; p++)
+      call_core_4s(jit, s->comb_parts.items[p].sym_4s, sa, sb, NULL, NULL);
+
+   // Z & 1 == X (a becomes 1 where b is 1): 10xx_01xx -> a=0xb7, b=0x33
+   ck_assert_uint_eq(sa[sl_az1], 0xb7);
+   ck_assert_uint_eq(sb[sl_az1], 0x33);
+   // Z | 0 == X: 10xx_01xx -> a=0xb7, b=0x33
+   ck_assert_uint_eq(sa[sl_oz0], 0xb7);
+   ck_assert_uint_eq(sb[sl_oz0], 0x33);
+   // Z & 0 == 0
+   ck_assert_uint_eq(sa[sl_az0], 0x00);
+   ck_assert_uint_eq(sb[sl_az0], 0x00);
+   // Z | 1 == 1
+   ck_assert_uint_eq(sa[sl_oz1], 0xff);
+   ck_assert_uint_eq(sb[sl_oz1], 0x00);
+   // TERNARY(X, Z, Z) == X: 10xx_01xx -> a=0xb7, b=0x33
+   ck_assert_uint_eq(sa[sl_txzz], 0xb7);
+   ck_assert_uint_eq(sb[sl_txzz], 0x33);
+   // ~~Z == X: a=0xb7, b=0x33
+   ck_assert_uint_eq(sa[sl_nn], 0xb7);
+   ck_assert_uint_eq(sb[sl_nn], 0x33);
+   // MUX_IF(1'bx, a, b) == b (0x5a, 0x00)
+   ck_assert_uint_eq(sa[sl_ifx], 0x5a);
+   ck_assert_uint_eq(sb[sl_ifx], 0x00);
+   // Constant fold: ((0x12 + 0x34) ^ 0xff) & 0xf0 = (0x46 ^ 0xff) & 0xf0 = 0xb0
+   ck_assert_uint_eq(sa[sl_cf], 0xb0);
+   ck_assert_uint_eq(sb[sl_cf], 0x00);
+   // Word assembly preserves Z verbatim: {b[7:4]=5, a[7:4]=10zz, b[3:0]=a, a[3:0]=01xz}
+   // a_a = 0x5_8_a_6, a_b = 0x0_3_0_3
+   ck_assert_uint_eq(sa[sl_wa], 0x58a6);
+   ck_assert_uint_eq(sb[sl_wa], 0x0303);
+   // Slice w[11:8] == a[7:4] (a=0x8, b=0x3)
+   ck_assert_uint_eq(sa[sl_sl], 0x8);
+   ck_assert_uint_eq(sb[sl_sl], 0x3);
+
+   free(sa);
+   free(sb);
+   svcore_reset();
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -1257,6 +1402,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_emit_exec_seq_latch_mem_scc);
    tcase_add_test(tc, test_svcore_rt_end_to_end);
    tcase_add_test(tc, test_svcore_rt_multi_region_and_persist);
+   tcase_add_test(tc, test_svcore_opt_const_alg_slice);
    suite_add_tcase(s, tc);
 
    return s;

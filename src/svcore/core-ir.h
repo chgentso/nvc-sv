@@ -207,6 +207,29 @@ typedef struct {
    vlog_node_t decl;
 } core_mat_t;
 
+typedef enum {
+   CORE_VERT_NO_Z = (1u << 0),
+} core_vert_flags_t;
+
+typedef struct {
+   uint32_t pre_verts;
+   uint32_t pre_expr_verts;
+   uint32_t post_verts;
+   uint32_t post_expr_verts;
+   uint32_t n_wire_subs;
+   uint32_t n_const_folds;
+   uint32_t n_alg_simps;
+   uint32_t n_slice_simps;
+   uint32_t n_word_asm;
+   uint32_t n_cse_hits;
+   uint32_t n_case_arm_groups;
+   uint32_t n_case_luts;
+   uint32_t n_case_roms;
+   uint32_t n_known_2s;
+   uint32_t n_iters;
+   uint64_t opt_us;
+} core_opt_stats_t;
+
 typedef struct {
    int32_t          id;
    tree_t           root_block;
@@ -235,6 +258,9 @@ typedef struct {
    uint32_t         n_net_rd_verts;
    uint32_t         n_mem_rd_verts;
    uint32_t         n_expr_verts;
+
+   // Stats populated during optimisation (core-opt.c)
+   core_opt_stats_t opt;
 
    // Populated by svcore_schedule_region (core-sched.c)
    struct _core_sched *sched;
@@ -391,6 +417,7 @@ typedef struct _core_design {
    tree_t           top;
    A(core_region_t *) regions;
    uint64_t         build_us;
+   uint64_t         opt_us;
    uint64_t         sched_us;
    uint64_t         emit_us;
 } core_design_t;
@@ -447,6 +474,10 @@ bool svcore_region_is_active(const core_region_t *r);
 core_region_t *svcore_find_region_by_root(tree_t block);
 bool svcore_is_region_root(tree_t block);
 void svcore_prepare_design(tree_t top, mir_context_t *mc, cover_data_t *cover);
+
+// core-opt.c
+void svcore_opt_region(core_region_t *r);
+void svcore_opt_design(core_design_t *d);
 
 // core-sched.c
 bool svcore_schedule_region(core_region_t *r);
