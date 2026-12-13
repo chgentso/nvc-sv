@@ -84,6 +84,8 @@ const char *core_op_name(core_op_t op)
       [CORE_OP_TERNARY]     = "TERNARY",
       [CORE_OP_CASE_MATCH]  = "CASE_MATCH",
       [CORE_OP_CASE_SEL]    = "CASE_SEL",
+      [CORE_OP_CASE_ARM]    = "CASE_ARM",
+      [CORE_OP_CONST_LUT]   = "CONST_LUT",
       [CORE_OP_EXTRACT]     = "EXTRACT",
       [CORE_OP_DYN_EXTRACT] = "DYN_EXTRACT",
       [CORE_OP_CONCAT]      = "CONCAT",

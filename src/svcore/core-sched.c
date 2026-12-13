@@ -116,20 +116,25 @@ static inline bool net_is_pure_comb(const core_net_t *net)
 static uint32_t est_vert_irs(const core_region_t *r, const core_vert_t *v)
 {
    const uint32_t nw = core_nwords(v->width);
+   uint32_t est = 16u * nw;
    switch (v->op) {
    case CORE_OP_CONST:
       return 0;
    case CORE_OP_NET_RD:
       {
          const core_net_t *net = &(r->nets.items[v->a]);
-         return net_is_pure_comb(net) ? 0 : 6u * nw;
+         if (net_is_pure_comb(net))
+            return 0;
+         est = 6u * nw;
+         break;
       }
    case CORE_OP_MEM_RD:
       return 30u + 12u * nw;
    case CORE_OP_NOT:
    case CORE_OP_ZEXT:
    case CORE_OP_SEXT:
-      return 6u * nw;
+      est = 6u * nw;
+      break;
    case CORE_OP_LNOT:
    case CORE_OP_NEG:
    case CORE_OP_RED_AND:
@@ -138,24 +143,30 @@ static uint32_t est_vert_irs(const core_region_t *r, const core_vert_t *v)
    case CORE_OP_RED_NAND:
    case CORE_OP_RED_NOR:
    case CORE_OP_RED_XNOR:
-      return 16u * nw;
+      est = 16u * nw;
+      break;
    case CORE_OP_AND:
    case CORE_OP_OR:
    case CORE_OP_XOR:
    case CORE_OP_XNOR:
-      return 14u * nw;
+      est = 14u * nw;
+      break;
    case CORE_OP_ADD:
    case CORE_OP_SUB:
-      return 20u * nw;
+      est = 20u * nw;
+      break;
    case CORE_OP_MUL:
-      return 24u * nw * nw;
+      est = 24u * nw * nw;
+      break;
    case CORE_OP_DIV:
    case CORE_OP_MOD:
-      return 64u * nw;
+      est = 64u * nw;
+      break;
    case CORE_OP_SHL:
    case CORE_OP_SHR:
    case CORE_OP_ASHR:
-      return nw == 1 ? 24u : 40u * nw * nw;
+      est = nw == 1 ? 24u : 40u * nw * nw;
+      break;
    case CORE_OP_EQ:
    case CORE_OP_NEQ:
    case CORE_OP_CEQ:
@@ -166,36 +177,52 @@ static uint32_t est_vert_irs(const core_region_t *r, const core_vert_t *v)
    case CORE_OP_GE:
    case CORE_OP_LAND:
    case CORE_OP_LOR:
-      return 18u * nw;
+      est = 18u * nw;
+      break;
    case CORE_OP_MUX_IF:
-      return 10u * nw;
+      est = 10u * nw;
+      break;
    case CORE_OP_TERNARY:
-      return 24u * nw;
+      est = 24u * nw;
+      break;
    case CORE_OP_CASE_MATCH:
       {
          const uint32_t anw = v->a >= 0
             ? core_nwords(r->verts.items[v->a].width) : 1u;
-         return 16u * anw;
+         est = 16u * anw;
+         break;
       }
    case CORE_OP_CASE_SEL:
-      return 12u * nw * ((v->nargs > 0 ? (v->nargs - 1u) / 2u : 0u) + 1u);
+      est = 12u * nw * ((v->nargs > 0 ? (v->nargs - 1u) / 2u : 0u) + 1u);
+      break;
+   case CORE_OP_CASE_ARM:
+      if (v->subkind == CORE_ARM_PREDS)
+         return 8u * (v->nargs + 1u);
+      return v->subkind == CORE_ARM_PAT_ROM ? 48u : 40u;
+   case CORE_OP_CONST_LUT:
+      return (v->is_two_state ? 6u : 12u) * nw;
    case CORE_OP_EXTRACT:
-      return 8u * nw;
+      est = 8u * nw;
+      break;
    case CORE_OP_DYN_EXTRACT:
-      return 32u * nw;
+      est = 32u * nw;
+      break;
    case CORE_OP_CONCAT:
-      return 8u * nw + 6u * v->nargs;
+      est = 8u * nw + 6u * v->nargs;
+      break;
    case CORE_OP_PART_INSERT:
-      return 14u * nw;
+      est = 14u * nw;
+      break;
    case CORE_OP_DYN_INSERT:
-      return 36u * nw;
+      est = 36u * nw;
+      break;
    case CORE_OP_LATCH:
    case CORE_OP_FF:
    case CORE_OP_MEM_WR:
    case CORE_OP_OPAQUE:
       return 0;
    }
-   return 16u * nw;
+   return v->is_two_state ? (est * 2u + 2u) / 3u : est;
 }
 
 typedef A(int32_t) i32_list_t;
@@ -248,8 +275,22 @@ static void collect_vert_deps(const core_region_t *r,
    case CORE_OP_ZEXT:
    case CORE_OP_SEXT:
    case CORE_OP_EXTRACT:
+   case CORE_OP_CONST_LUT:
       if (v->a >= 0)
          APUSH(*out, v->a);
+      break;
+
+   case CORE_OP_CASE_ARM:
+      if (v->subkind == CORE_ARM_PREDS) {
+         for (uint32_t k = 0; k < v->nargs; k++) {
+            const int32_t arg = r->arg_pool.items[v->arg_off + k];
+            if (arg >= 0)
+               APUSH(*out, arg);
+         }
+      }
+      else if (v->a >= 0) {
+         APUSH(*out, v->a);
+      }
       break;
 
    case CORE_OP_AND:
@@ -589,9 +630,11 @@ static void add_vert_dep_xmask(const core_region_t *r, const core_sched_t *s,
    if (rv < 0)
       return;
    const core_vert_t *v = &(r->verts.items[rv]);
-   if (v->op == CORE_OP_CONST)
+   if (v->op == CORE_OP_CONST || v->is_two_state)
       return;
    if (v->op == CORE_OP_NET_RD && v->a >= 0) {
+      if (r->nets.items[v->a].is_two_state)
+         return;
       const uint32_t xb = s->net_x_bit[v->a];
       if (xb != CORE_NO_SLOT)
          core_xmask_set(mask, xb);
@@ -1481,9 +1524,11 @@ bool svcore_schedule_region(core_region_t *r)
             if (rv < 0)
                continue;
             const core_op_t rop = r->verts.items[rv].op;
-            if (rop == CORE_OP_CONST)
+            if (rop == CORE_OP_CONST || r->verts.items[rv].is_two_state)
                continue;
             if (rop == CORE_OP_NET_RD) {
+               if (r->nets.items[r->verts.items[rv].a].is_two_state)
+                  continue;
                const uint32_t xb = s->net_x_bit[r->verts.items[rv].a];
                if (xb != CORE_NO_SLOT && (cp->is_scc || xb != cp->x_bit))
                   core_xmask_set(cp->dep_mask, xb);

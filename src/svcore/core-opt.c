@@ -785,7 +785,21 @@ static void opt_collect_deps(const core_region_t *r,
    case CORE_OP_ZEXT:
    case CORE_OP_SEXT:
    case CORE_OP_EXTRACT:
+   case CORE_OP_CONST_LUT:
       if (v->a >= 0) APUSH(*out, v->a);
+      break;
+
+   case CORE_OP_CASE_ARM:
+      if (v->subkind == CORE_ARM_PREDS) {
+         for (uint32_t k = 0; k < v->nargs; k++) {
+            const int32_t arg = r->arg_pool.items[v->arg_off + k];
+            if (arg >= 0)
+               APUSH(*out, arg);
+         }
+      }
+      else if (v->a >= 0) {
+         APUSH(*out, v->a);
+      }
       break;
 
    case CORE_OP_AND:
@@ -1900,8 +1914,20 @@ static void update_vert_flags(core_region_t *r, int32_t vid)
    case CORE_OP_CEQ:
    case CORE_OP_CNEQ:
    case CORE_OP_CASE_MATCH:
+   case CORE_OP_CASE_ARM:
       k2s = true;
       nz = true;
+      break;
+
+   case CORE_OP_CONST_LUT:
+      k2s = true;
+      nz = true;
+      for (uint32_t i = 0; i < v->const_nwords; i++) {
+         const uint64_t ca = r->const_a.items[v->const_off + i];
+         const uint64_t cb = r->const_b.items[v->const_off + i];
+         if (cb != 0) k2s = false;
+         if ((~ca & cb) != 0) nz = false;
+      }
       break;
 
    case CORE_OP_MUX_IF:
@@ -2044,6 +2070,41 @@ static void simplify_vert(opt_ctx_t *oc, int32_t vid)
          if (*ap >= 0) *ap = opt_resolve(oc, *ap);
       }
       break;
+
+   case CORE_OP_CASE_ARM:
+      if (v->subkind == CORE_ARM_PREDS) {
+         for (uint32_t k = 0; k < v->nargs; k++) {
+            int32_t *ap = &(r->arg_pool.items[v->arg_off + k]);
+            if (*ap >= 0) *ap = opt_resolve(oc, *ap);
+         }
+      }
+      else if (v->a >= 0) {
+         v->a = opt_resolve(oc, v->a);
+      }
+      update_vert_flags(r, vid);
+      return;
+
+   case CORE_OP_CONST_LUT:
+      if (v->a >= 0) v->a = opt_resolve(oc, v->a);
+      update_vert_flags(r, vid);
+      if (v->a >= 0 && r->verts.items[v->a].op == CORE_OP_CONST) {
+         uint64_t idx = 0;
+         if (const_is_u64(r, &(r->verts.items[v->a]), &idx) && idx < v->nargs) {
+            const uint32_t nw = core_nwords(v->width);
+            uint64_t buf_a[4] = {0}, buf_b[4] = {0};
+            uint64_t *oa = nw <= 4 ? buf_a : xcalloc_array(nw, sizeof(uint64_t));
+            uint64_t *ob = nw <= 4 ? buf_b : xcalloc_array(nw, sizeof(uint64_t));
+            for (uint32_t w = 0; w < nw; w++) {
+               oa[w] = r->const_a.items[v->const_off + w * v->nargs + (uint32_t)idx];
+               ob[w] = r->const_b.items[v->const_off + w * v->nargs + (uint32_t)idx];
+            }
+            const int32_t cid = opt_make_const(oc, v->width, false, oa, ob);
+            if (nw > 4) { free(oa); free(ob); }
+            opt_redirect(oc, vid, cid);
+            r->opt.n_const_folds++;
+         }
+      }
+      return;
 
    default:
       if (v->a >= 0) v->a = opt_resolve(oc, v->a);
@@ -2450,6 +2511,13 @@ static void simplify_vert(opt_ctx_t *oc, int32_t vid)
                r->opt.n_alg_simps++;
                return;
             }
+            if (av->width == 1 && bv->width == 1) {
+               // 1-bit && is 100% 4-state identical to 1-bit & across all 16 pairs!
+               v->op = CORE_OP_AND;
+               oc->changed = true;
+               r->opt.n_alg_simps++;
+               return;
+            }
             break;
 
          case CORE_OP_LOR:
@@ -2470,6 +2538,13 @@ static void simplify_vert(opt_ctx_t *oc, int32_t vid)
             }
             if (a == b) {
                opt_redirect(oc, vid, opt_make_red_or(oc, a));
+               r->opt.n_alg_simps++;
+               return;
+            }
+            if (av->width == 1 && bv->width == 1) {
+               // 1-bit || is 100% 4-state identical to 1-bit | across all 16 pairs!
+               v->op = CORE_OP_OR;
+               oc->changed = true;
                r->opt.n_alg_simps++;
                return;
             }
@@ -3076,6 +3151,20 @@ static void opt_apply_replacements(opt_ctx_t *oc)
             if (*ap >= 0) *ap = opt_resolve(oc, *ap);
          }
          break;
+      case CORE_OP_CASE_ARM:
+         if (v->subkind == CORE_ARM_PREDS) {
+            for (uint32_t k = 0; k < v->nargs; k++) {
+               int32_t *ap = &(r->arg_pool.items[v->arg_off + k]);
+               if (*ap >= 0) *ap = opt_resolve(oc, *ap);
+            }
+         }
+         else if (v->a >= 0) {
+            v->a = opt_resolve(oc, v->a);
+         }
+         break;
+      case CORE_OP_CONST_LUT:
+         if (v->a >= 0) v->a = opt_resolve(oc, v->a);
+         break;
       default:
          if (v->a >= 0) v->a = opt_resolve(oc, v->a);
          if (v->b >= 0) v->b = opt_resolve(oc, v->b);
@@ -3269,6 +3358,40 @@ static void opt_dce_and_compact(core_region_t *r)
          }
          break;
 
+      case CORE_OP_CASE_ARM:
+         if (v.subkind == CORE_ARM_PREDS) {
+            const uint32_t off = new_args.count;
+            for (uint32_t k = 0; k < v.nargs; k++) {
+               const int32_t arg = r->arg_pool.items[v.arg_off + k];
+               APUSH(new_args, arg >= 0 ? remap[arg] : -1);
+            }
+            v.arg_off = off;
+         }
+         else {
+            if (v.a >= 0) v.a = remap[v.a];
+            const uint32_t off = new_ca.count;
+            for (uint32_t w = 0; w < v.const_nwords; w++) {
+               APUSH(new_ca, r->const_a.items[v.const_off + w]);
+               APUSH(new_cb, r->const_b.items[v.const_off + w]);
+            }
+            v.const_off = off;
+         }
+         r->n_expr_verts++;
+         break;
+
+      case CORE_OP_CONST_LUT:
+         if (v.a >= 0) v.a = remap[v.a];
+         {
+            const uint32_t off = new_ca.count;
+            for (uint32_t w = 0; w < v.const_nwords; w++) {
+               APUSH(new_ca, r->const_a.items[v.const_off + w]);
+               APUSH(new_cb, r->const_b.items[v.const_off + w]);
+            }
+            v.const_off = off;
+         }
+         r->n_expr_verts++;
+         break;
+
       case CORE_OP_FF:
       case CORE_OP_LATCH:
       case CORE_OP_MEM_WR:
@@ -3346,7 +3469,660 @@ static void opt_dce_and_compact(core_region_t *r)
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// Global Hash-Consing CSE
+
+static inline uint64_t hash_mix64(uint64_t h, uint64_t x)
+{
+   h ^= x + UINT64_C(0x9e3779b97f4a7c15) + (h << 6) + (h >> 2);
+   return h;
+}
+
+static bool op_is_commutative(core_op_t op)
+{
+   switch (op) {
+   case CORE_OP_AND:
+   case CORE_OP_OR:
+   case CORE_OP_XOR:
+   case CORE_OP_XNOR:
+   case CORE_OP_ADD:
+   case CORE_OP_MUL:
+   case CORE_OP_EQ:
+   case CORE_OP_NEQ:
+   case CORE_OP_CEQ:
+   case CORE_OP_CNEQ:
+   case CORE_OP_LAND:
+   case CORE_OP_LOR:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool op_is_cse_eligible(core_op_t op)
+{
+   switch (op) {
+   case CORE_OP_FF:
+   case CORE_OP_LATCH:
+   case CORE_OP_MEM_WR:
+   case CORE_OP_OPAQUE:
+      return false;
+   default:
+      return true;
+   }
+}
+
+static void canonicalize_vert_for_cse(core_vert_t *v)
+{
+   if (op_is_commutative(v->op)) {
+      if (v->a > v->b) {
+         const int32_t tmp = v->a;
+         v->a = v->b;
+         v->b = tmp;
+      }
+   }
+   else if (v->op == CORE_OP_GT) {
+      v->op = CORE_OP_LT;
+      const int32_t tmp = v->a;
+      v->a = v->b;
+      v->b = tmp;
+   }
+   else if (v->op == CORE_OP_GE) {
+      v->op = CORE_OP_LE;
+      const int32_t tmp = v->a;
+      v->a = v->b;
+      v->b = tmp;
+   }
+}
+
+static uint64_t cse_hash_vert(const core_region_t *r, const core_vert_t *v)
+{
+   uint64_t h = hash_mix64((uint64_t)v->op, (uint64_t)v->width);
+   switch (v->op) {
+   case CORE_OP_CONST:
+      h = hash_mix64(h, v->const_nwords);
+      for (uint32_t i = 0; i < v->const_nwords; i++) {
+         h = hash_mix64(h, r->const_a.items[v->const_off + i]);
+         h = hash_mix64(h, r->const_b.items[v->const_off + i]);
+      }
+      return h;
+
+   case CORE_OP_NET_RD:
+      return hash_mix64(h, (uint64_t)(uint32_t)v->a);
+
+   case CORE_OP_MEM_RD:
+      h = hash_mix64(h, (uint64_t)(uint32_t)v->a);
+      return hash_mix64(h, (uint64_t)(uint32_t)v->b);
+
+   case CORE_OP_DIV:
+   case CORE_OP_MOD:
+   case CORE_OP_LT:
+   case CORE_OP_LE:
+   case CORE_OP_GT:
+   case CORE_OP_GE:
+      h = hash_mix64(h, v->is_signed);
+      h = hash_mix64(h, (uint64_t)(uint32_t)v->a);
+      return hash_mix64(h, (uint64_t)(uint32_t)v->b);
+
+   case CORE_OP_CASE_MATCH:
+      h = hash_mix64(h, v->subkind);
+      h = hash_mix64(h, (uint64_t)(uint32_t)v->a);
+      return hash_mix64(h, (uint64_t)(uint32_t)v->b);
+
+   case CORE_OP_EXTRACT:
+      h = hash_mix64(h, (uint64_t)(uint32_t)v->a);
+      return hash_mix64(h, v->bit_lo);
+
+   case CORE_OP_PART_INSERT:
+      h = hash_mix64(h, (uint64_t)(uint32_t)v->a);
+      h = hash_mix64(h, (uint64_t)(uint32_t)v->b);
+      h = hash_mix64(h, v->bit_lo);
+      return hash_mix64(h, v->ins_width);
+
+   case CORE_OP_CONCAT:
+   case CORE_OP_CASE_SEL:
+   case CORE_OP_DYN_INSERT:
+      h = hash_mix64(h, v->ins_width);
+      h = hash_mix64(h, v->nargs);
+      for (uint32_t k = 0; k < v->nargs; k++)
+         h = hash_mix64(h, (uint64_t)(uint32_t)r->arg_pool.items[v->arg_off + k]);
+      return h;
+
+   case CORE_OP_CASE_ARM:
+      h = hash_mix64(h, v->subkind);
+      h = hash_mix64(h, v->nargs);
+      if (v->subkind == CORE_ARM_PREDS) {
+         for (uint32_t k = 0; k < v->nargs; k++)
+            h = hash_mix64(h, (uint64_t)(uint32_t)r->arg_pool.items[v->arg_off + k]);
+      }
+      else {
+         h = hash_mix64(h, (uint64_t)(uint32_t)v->a);
+         h = hash_mix64(h, v->ins_width);
+         for (uint32_t i = 0; i < v->const_nwords; i++) {
+            h = hash_mix64(h, r->const_a.items[v->const_off + i]);
+            h = hash_mix64(h, r->const_b.items[v->const_off + i]);
+         }
+      }
+      return h;
+
+   case CORE_OP_CONST_LUT:
+      h = hash_mix64(h, (uint64_t)(uint32_t)v->a);
+      h = hash_mix64(h, v->nargs);
+      for (uint32_t i = 0; i < v->const_nwords; i++) {
+         h = hash_mix64(h, r->const_a.items[v->const_off + i]);
+         h = hash_mix64(h, r->const_b.items[v->const_off + i]);
+      }
+      return h;
+
+   default:
+      h = hash_mix64(h, (uint64_t)(uint32_t)v->a);
+      h = hash_mix64(h, (uint64_t)(uint32_t)v->b);
+      return hash_mix64(h, (uint64_t)(uint32_t)v->c);
+   }
+}
+
+static bool cse_verts_equal(const core_region_t *r, const core_vert_t *x,
+                            const core_vert_t *y)
+{
+   if (x->op != y->op || x->width != y->width)
+      return false;
+
+   switch (x->op) {
+   case CORE_OP_CONST:
+      if (x->const_nwords != y->const_nwords)
+         return false;
+      for (uint32_t i = 0; i < x->const_nwords; i++) {
+         if (r->const_a.items[x->const_off + i] != r->const_a.items[y->const_off + i]
+             || r->const_b.items[x->const_off + i] != r->const_b.items[y->const_off + i])
+            return false;
+      }
+      return true;
+
+   case CORE_OP_NET_RD:
+      return x->a == y->a;
+
+   case CORE_OP_MEM_RD:
+      return x->a == y->a && x->b == y->b;
+
+   case CORE_OP_DIV:
+   case CORE_OP_MOD:
+   case CORE_OP_LT:
+   case CORE_OP_LE:
+   case CORE_OP_GT:
+   case CORE_OP_GE:
+      return x->is_signed == y->is_signed && x->a == y->a && x->b == y->b;
+
+   case CORE_OP_CASE_MATCH:
+      return x->subkind == y->subkind && x->a == y->a && x->b == y->b;
+
+   case CORE_OP_EXTRACT:
+      return x->a == y->a && x->bit_lo == y->bit_lo;
+
+   case CORE_OP_PART_INSERT:
+      return x->a == y->a && x->b == y->b
+         && x->bit_lo == y->bit_lo && x->ins_width == y->ins_width;
+
+   case CORE_OP_CONCAT:
+   case CORE_OP_CASE_SEL:
+   case CORE_OP_DYN_INSERT:
+      if (x->nargs != y->nargs || x->ins_width != y->ins_width)
+         return false;
+      for (uint32_t k = 0; k < x->nargs; k++) {
+         if (r->arg_pool.items[x->arg_off + k] != r->arg_pool.items[y->arg_off + k])
+            return false;
+      }
+      return true;
+
+   case CORE_OP_CASE_ARM:
+      if (x->subkind != y->subkind || x->nargs != y->nargs)
+         return false;
+      if (x->subkind == CORE_ARM_PREDS) {
+         for (uint32_t k = 0; k < x->nargs; k++) {
+            if (r->arg_pool.items[x->arg_off + k] != r->arg_pool.items[y->arg_off + k])
+               return false;
+         }
+         return true;
+      }
+      if (x->a != y->a || x->ins_width != y->ins_width
+          || x->const_nwords != y->const_nwords)
+         return false;
+      for (uint32_t i = 0; i < x->const_nwords; i++) {
+         if (r->const_a.items[x->const_off + i] != r->const_a.items[y->const_off + i]
+             || r->const_b.items[x->const_off + i] != r->const_b.items[y->const_off + i])
+            return false;
+      }
+      return true;
+
+   case CORE_OP_CONST_LUT:
+      if (x->a != y->a || x->nargs != y->nargs
+          || x->const_nwords != y->const_nwords)
+         return false;
+      for (uint32_t i = 0; i < x->const_nwords; i++) {
+         if (r->const_a.items[x->const_off + i] != r->const_a.items[y->const_off + i]
+             || r->const_b.items[x->const_off + i] != r->const_b.items[y->const_off + i])
+            return false;
+      }
+      return true;
+
+   default:
+      return x->a == y->a && x->b == y->b && x->c == y->c;
+   }
+}
+
+typedef struct {
+   int32_t  *slots;
+   uint64_t *hashes;
+   uint32_t  mask;
+   uint32_t  used;
+} cse_table_t;
+
+static void cse_table_init(cse_table_t *ct, uint32_t hint)
+{
+   uint32_t sz = 64u;
+   while (sz < hint * 2u + 16u)
+      sz <<= 1u;
+   ct->slots = xmalloc_array(sz, sizeof(int32_t));
+   ct->hashes = xmalloc_array(sz, sizeof(uint64_t));
+   for (uint32_t i = 0; i < sz; i++)
+      ct->slots[i] = -1;
+   ct->mask = sz - 1u;
+   ct->used = 0;
+}
+
+static void cse_table_grow(cse_table_t *ct)
+{
+   const uint32_t old_sz = ct->mask + 1u;
+   const uint32_t new_sz = old_sz << 1u;
+   const uint32_t new_mask = new_sz - 1u;
+   int32_t *ns = xmalloc_array(new_sz, sizeof(int32_t));
+   uint64_t *nh = xmalloc_array(new_sz, sizeof(uint64_t));
+   for (uint32_t i = 0; i < new_sz; i++)
+      ns[i] = -1;
+   for (uint32_t i = 0; i < old_sz; i++) {
+      if (ct->slots[i] < 0)
+         continue;
+      uint32_t pos = (uint32_t)ct->hashes[i] & new_mask;
+      while (ns[pos] >= 0)
+         pos = (pos + 1u) & new_mask;
+      ns[pos] = ct->slots[i];
+      nh[pos] = ct->hashes[i];
+   }
+   free(ct->slots);
+   free(ct->hashes);
+   ct->slots = ns;
+   ct->hashes = nh;
+   ct->mask = new_mask;
+}
+
+static void cse_table_free(cse_table_t *ct)
+{
+   free(ct->slots);
+   free(ct->hashes);
+}
+
+static int32_t cse_intern(cse_table_t *ct, const core_region_t *r, int32_t vid)
+{
+   if (ct->used * 10u >= (ct->mask + 1u) * 7u)
+      cse_table_grow(ct);
+
+   const core_vert_t *v = &(r->verts.items[vid]);
+   const uint64_t h = cse_hash_vert(r, v);
+   uint32_t pos = (uint32_t)h & ct->mask;
+   while (ct->slots[pos] >= 0) {
+      if (ct->hashes[pos] == h) {
+         const int32_t ex = ct->slots[pos];
+         if (ex == vid || cse_verts_equal(r, v, &(r->verts.items[ex])))
+            return ex;
+      }
+      pos = (pos + 1u) & ct->mask;
+   }
+   ct->slots[pos] = vid;
+   ct->hashes[pos] = h;
+   ct->used++;
+   return vid;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// case / casez Shared arm_id & Constant LUT / Direct ROM Lowering
+
+typedef struct {
+   int32_t  vid;
+   int32_t  first_pred;
+   uint32_t narms;
+} case_item_t;
+
+static int cmp_case_item(const void *a, const void *b)
+{
+   const case_item_t *ca = a, *cb = b;
+   if (ca->first_pred != cb->first_pred)
+      return ca->first_pred < cb->first_pred ? -1 : 1;
+   if (ca->narms != cb->narms)
+      return ca->narms > cb->narms ? -1 : 1;   // Longest predicate list first!
+   return ca->vid < cb->vid ? -1 : (ca->vid > cb->vid ? 1 : 0);
+}
+
+typedef struct {
+   int32_t  leader_vid;
+   uint32_t max_arms;
+   i32_list_t members;
+} case_group_t;
+
+static bool case_preds_is_prefix(const core_region_t *r, int32_t sub_vid,
+                                 int32_t sup_vid)
+{
+   const core_vert_t *sv = &(r->verts.items[sub_vid]);
+   const core_vert_t *pv = &(r->verts.items[sup_vid]);
+   const uint32_t sn = (sv->nargs - 1u) / 2u;
+   const uint32_t pn = (pv->nargs - 1u) / 2u;
+   if (sn > pn)
+      return false;
+   for (uint32_t i = 0; i < sn; i++) {
+      if (r->arg_pool.items[sv->arg_off + 1u + 2u * i]
+          != r->arg_pool.items[pv->arg_off + 1u + 2u * i])
+         return false;
+   }
+   return true;
+}
+
+static bool case_sel_is_lut_eligible(const core_region_t *r, int32_t vid,
+                                     uint32_t group_max_arms,
+                                     uint32_t *non_const_out)
+{
+   const core_vert_t *v = &(r->verts.items[vid]);
+   const int32_t def_v = r->arg_pool.items[v->arg_off];
+   if (def_v < 0 || r->verts.items[def_v].op != CORE_OP_CONST)
+      return false;
+   const uint32_t narms = (v->nargs - 1u) / 2u;
+   uint32_t nc = 0;
+   for (uint32_t i = 0; i < narms; i++) {
+      const int32_t av = r->arg_pool.items[v->arg_off + 2u + 2u * i];
+      if (av < 0 || r->verts.items[av].op != CORE_OP_CONST) {
+         nc++;
+         if (nc > 4)
+            return false;
+      }
+   }
+   *non_const_out = nc;
+   return nc == 0 || (group_max_arms >= 6 && narms > nc);
+}
+
+static void opt_lower_cases(opt_ctx_t *oc, const i32_list_t *topo)
+{
+   core_region_t *r = oc->r;
+   A(case_item_t) items = AINIT;
+
+   for (uint32_t k = 0; k < topo->count; k++) {
+      const int32_t vid = topo->items[k];
+      if (oc->vert_in_scc[vid])
+         continue;
+      const core_vert_t *v = &(r->verts.items[vid]);
+      if (v->op != CORE_OP_CASE_SEL || v->nargs < 5)
+         continue;   // < 2 arms already simplified
+      const uint32_t narms = (v->nargs - 1u) / 2u;
+      case_item_t it = {
+         .vid        = vid,
+         .first_pred = r->arg_pool.items[v->arg_off + 1u],
+         .narms      = narms,
+      };
+      APUSH(items, it);
+   }
+
+   if (items.count == 0) {
+      ACLEAR(items);
+      return;
+   }
+
+   qsort(items.items, items.count, sizeof(case_item_t), cmp_case_item);
+
+   // Build prefix-sharing groups per first_pred bucket
+   A(case_group_t) groups = AINIT;
+   for (unsigned i = 0; i < items.count; ) {
+      const int32_t fp = items.items[i].first_pred;
+      const unsigned g_start = groups.count;
+      unsigned j = i;
+      while (j < items.count && items.items[j].first_pred == fp) {
+         const int32_t vid = items.items[j].vid;
+         bool placed = false;
+         for (unsigned g = g_start; g < groups.count; g++) {
+            if (case_preds_is_prefix(r, vid, groups.items[g].leader_vid)) {
+               APUSH(groups.items[g].members, vid);
+               placed = true;
+               break;
+            }
+         }
+         if (!placed) {
+            case_group_t ng = {
+               .leader_vid = vid,
+               .max_arms   = items.items[j].narms,
+               .members    = AINIT,
+            };
+            APUSH(ng.members, vid);
+            APUSH(groups, ng);
+         }
+         j++;
+      }
+      i = j;
+   }
+   ACLEAR(items);
+
+   // Lower eligible groups to shared CASE_ARM + CONST_LUT
+   for (unsigned g = 0; g < groups.count; g++) {
+      const case_group_t *gr = &(groups.items[g]);
+      const uint32_t M = gr->max_arms;
+      const int32_t lvid = gr->leader_vid;
+
+      // Count LUT-eligible members
+      uint32_t n_elig = 0;
+      for (unsigned m = 0; m < gr->members.count; m++) {
+         uint32_t nc = 0;
+         if (case_sel_is_lut_eligible(r, gr->members.items[m], M, &nc))
+            n_elig++;
+      }
+      if (n_elig == 0)
+         continue;
+
+      // Check whether all M leader predicates are CASE_MATCH(same_sel<=64, CONST)
+      bool all_pat = true;
+      int32_t sel_v = -1;
+      uint8_t ck = 0;
+      uint32_t sel_w = 0;
+      const uint32_t l_off = r->verts.items[lvid].arg_off;
+      for (uint32_t i = 0; i < M; i++) {
+         const int32_t pv_id = r->arg_pool.items[l_off + 1u + 2u * i];
+         const core_vert_t *pv = &(r->verts.items[pv_id]);
+         if (pv->op != CORE_OP_CASE_MATCH || pv->a < 0 || pv->b < 0
+             || r->verts.items[pv->b].op != CORE_OP_CONST) {
+            all_pat = false;
+            break;
+         }
+         if (i == 0) {
+            sel_v = pv->a;
+            ck = pv->subkind;
+            sel_w = r->verts.items[sel_v].width;
+            if (sel_w == 0 || sel_w > 64) {
+               all_pat = false;
+               break;
+            }
+         }
+         else if (pv->a != sel_v || pv->subkind != ck) {
+            all_pat = false;
+            break;
+         }
+      }
+
+      const bool use_rom = (all_pat && sel_w <= 10 && M >= 4 && n_elig >= 1);
+      const bool use_loop = (!use_rom && all_pat && M >= 6 && n_elig >= 1);
+      const bool use_preds = (!use_rom && !use_loop && n_elig >= 2 && M >= 3);
+      if (!use_rom && !use_loop && !use_preds)
+         continue;
+
+      // Emit shared CORE_OP_CASE_ARM vertex
+      int32_t arm_v = -1;
+      if (use_rom || use_loop) {
+         const uint32_t coff = r->const_a.count;
+         for (uint32_t i = 0; i < M; i++) {
+            const int32_t pv_id = r->arg_pool.items[l_off + 1u + 2u * i];
+            const int32_t pat_id = r->verts.items[pv_id].b;
+            const uint32_t poff = r->verts.items[pat_id].const_off;
+            APUSH(r->const_a, r->const_a.items[poff]);
+            APUSH(r->const_b, r->const_b.items[poff]);
+         }
+         arm_v = opt_alloc_vert(oc, CORE_OP_CASE_ARM, 32, false, true, true);
+         core_vert_t *av = &(r->verts.items[arm_v]);
+         av->subkind = use_rom ? CORE_ARM_PAT_ROM : CORE_ARM_PAT_LOOP;
+         av->a = sel_v;
+         av->nargs = M;
+         av->ins_width = ck;
+         av->const_off = coff;
+         av->const_nwords = M;
+         if (use_rom) r->opt.n_case_roms++;
+         else         r->opt.n_case_arm_groups++;
+      }
+      else {
+         const uint32_t aoff = r->arg_pool.count;
+         for (uint32_t i = 0; i < M; i++) {
+            const int32_t pid = r->arg_pool.items[l_off + 1u + 2u * i];
+            APUSH(r->arg_pool, pid);
+         }
+         arm_v = opt_alloc_vert(oc, CORE_OP_CASE_ARM, 32, false, true, true);
+         core_vert_t *av = &(r->verts.items[arm_v]);
+         av->subkind = CORE_ARM_PREDS;
+         av->arg_off = aoff;
+         av->nargs = M;
+         r->opt.n_case_arm_groups++;
+      }
+
+      // Lower every LUT-eligible member CASE_SEL in this group
+      const uint32_t nent = M + 1u;
+      for (unsigned m = 0; m < gr->members.count; m++) {
+         const int32_t mvid = gr->members.items[m];
+         uint32_t n_nc = 0;
+         if (!case_sel_is_lut_eligible(r, mvid, M, &n_nc))
+            continue;
+
+         const uint32_t width = r->verts.items[mvid].width;
+         const uint32_t nw = core_nwords(width);
+         const uint32_t m_off = r->verts.items[mvid].arg_off;
+         const uint32_t m_arms = (r->verts.items[mvid].nargs - 1u) / 2u;
+         const int32_t def_id = r->arg_pool.items[m_off];
+         const uint32_t def_coff = r->verts.items[def_id].const_off;
+
+         uint64_t *ta = xmalloc_array((size_t)nw * nent, sizeof(uint64_t));
+         uint64_t *tb = xmalloc_array((size_t)nw * nent, sizeof(uint64_t));
+         for (uint32_t w = 0; w < nw; w++) {
+            const uint64_t da = r->const_a.items[def_coff + w];
+            const uint64_t db = r->const_b.items[def_coff + w];
+            for (uint32_t e = 0; e < nent; e++) {
+               ta[w * nent + e] = da;
+               tb[w * nent + e] = db;
+            }
+         }
+
+         uint32_t ov_idx[4];
+         int32_t  ov_val[4];
+         uint32_t n_ov = 0;
+
+         for (uint32_t i = 0; i < m_arms; i++) {
+            const int32_t aval = r->arg_pool.items[m_off + 2u + 2u * i];
+            const core_vert_t *avp = &(r->verts.items[aval]);
+            if (avp->op == CORE_OP_CONST) {
+               const uint32_t acoff = avp->const_off;
+               for (uint32_t w = 0; w < nw; w++) {
+                  ta[w * nent + i] = r->const_a.items[acoff + w];
+                  tb[w * nent + i] = r->const_b.items[acoff + w];
+               }
+            }
+            else {
+               assert(n_ov < 4);
+               ov_idx[n_ov] = i;
+               ov_val[n_ov] = aval;
+               n_ov++;
+            }
+         }
+
+         bool lut_2s = true, lut_nz = true;
+         const uint32_t lut_coff = r->const_a.count;
+         const uint32_t tot_w = nw * nent;
+         for (uint32_t i = 0; i < tot_w; i++) {
+            if (tb[i] != 0) lut_2s = false;
+            if ((~ta[i] & tb[i]) != 0) lut_nz = false;
+            APUSH(r->const_a, ta[i]);
+            APUSH(r->const_b, tb[i]);
+         }
+         free(ta);
+         free(tb);
+
+         int32_t res_v = opt_alloc_vert(oc, CORE_OP_CONST_LUT, width, false,
+                                        lut_2s, lut_nz);
+         core_vert_t *lv = &(r->verts.items[res_v]);
+         lv->a = arm_v;
+         lv->nargs = nent;
+         lv->const_off = lut_coff;
+         lv->const_nwords = tot_w;
+
+         // Overlay any 1..4 non-constant arms via MUX_IF(arm_v == idx, expr, lut)
+         for (uint32_t k = 0; k < n_ov; k++) {
+            const int32_t ic = opt_make_const_u64(oc, 32, ov_idx[k], 0);
+            const int32_t eq = opt_alloc_vert(oc, CORE_OP_EQ, 1, false, true, true);
+            r->verts.items[eq].a = arm_v;
+            r->verts.items[eq].b = ic;
+            res_v = opt_make_mux_if(oc, eq, ov_val[k], res_v);
+         }
+
+         opt_redirect(oc, mvid, res_v);
+         r->opt.n_case_luts++;
+      }
+   }
+
+   for (unsigned g = 0; g < groups.count; g++)
+      ACLEAR(groups.items[g].members);
+   ACLEAR(groups);
+}
+
+////////////////////////////////////////////////////////////////////////////////
 // Public Entry Points
+
+static void opt_run_fixpoint(opt_ctx_t *oc, i32_list_t *topo, unsigned max_iters)
+{
+   core_region_t *r = oc->r;
+   for (unsigned iter = 0; iter < max_iters; iter++) {
+      r->opt.n_iters++;
+      oc->changed = false;
+
+      opt_ensure_cap(oc, r->verts.count);
+      for (uint32_t i = 0; i < r->verts.count; i++)
+         oc->repl[i] = (int32_t)i;
+
+      opt_compute_topo_and_sccs(oc, topo);
+
+      cse_table_t ct;
+      cse_table_init(&ct, topo->count);
+
+      for (uint32_t k = 0; k < topo->count; k++) {
+         const int32_t vid = topo->items[k];
+         simplify_vert(oc, vid);
+
+         const int32_t cv = opt_resolve(oc, vid);
+         if (cv >= 0 && !oc->vert_in_scc[cv]
+             && op_is_cse_eligible(r->verts.items[cv].op)) {
+            canonicalize_vert_for_cse(&(r->verts.items[cv]));
+            const int32_t ex = cse_intern(&ct, r, cv);
+            if (ex != cv) {
+               opt_redirect(oc, cv, ex);
+               if (vid != cv)
+                  opt_redirect(oc, vid, ex);
+               r->opt.n_cse_hits++;
+            }
+         }
+      }
+
+      cse_table_free(&ct);
+      opt_apply_replacements(oc);
+      opt_dce_and_compact(r);
+
+      if (!oc->changed)
+         break;
+   }
+}
 
 void svcore_opt_region(core_region_t *r)
 {
@@ -3378,30 +4154,30 @@ void svcore_opt_region(core_region_t *r)
    };
    i32_list_t topo = AINIT;
 
-   for (unsigned iter = 0; iter < CORE_OPT_MAX_ITERS; iter++) {
-      r->opt.n_iters = iter + 1u;
-      oc.changed = false;
+   // Stage 1: Fixpoint simplification + global hash-consing CSE + DCE
+   opt_run_fixpoint(&oc, &topo, CORE_OPT_MAX_ITERS);
 
-      opt_ensure_cap(&oc, r->verts.count);
-      for (uint32_t i = 0; i < r->verts.count; i++)
-         oc.repl[i] = (int32_t)i;
-
-      opt_compute_topo_and_sccs(&oc, &topo);
-
-      for (uint32_t k = 0; k < topo.count; k++)
-         simplify_vert(&oc, topo.items[k]);
-
+   // Stage 2: Shared case/casez arm_id + Constant LUT / Direct ROM lowering
+   oc.changed = false;
+   opt_ensure_cap(&oc, r->verts.count);
+   for (uint32_t i = 0; i < r->verts.count; i++)
+      oc.repl[i] = (int32_t)i;
+   opt_compute_topo_and_sccs(&oc, &topo);
+   opt_lower_cases(&oc, &topo);
+   if (oc.changed) {
       opt_apply_replacements(&oc);
       opt_dce_and_compact(r);
-
-      if (!oc.changed)
-         break;
+      opt_run_fixpoint(&oc, &topo, 2);
    }
 
-   // Count statically known 2-state vertices
+   // Stage 3: Final static known_2s & no_z dataflow inference in topological order
+   opt_ensure_cap(&oc, r->verts.count);
+   opt_compute_topo_and_sccs(&oc, &topo);
    uint32_t n_k2s = 0;
-   for (uint32_t i = 0; i < r->verts.count; i++) {
-      if (r->verts.items[i].is_two_state)
+   for (uint32_t k = 0; k < topo.count; k++) {
+      const int32_t vid = topo.items[k];
+      update_vert_flags(r, vid);
+      if (r->verts.items[vid].is_two_state)
          n_k2s++;
    }
 

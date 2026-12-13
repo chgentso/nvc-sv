@@ -90,6 +90,8 @@ typedef enum {
    CORE_OP_TERNARY,
    CORE_OP_CASE_MATCH,
    CORE_OP_CASE_SEL,
+   CORE_OP_CASE_ARM,
+   CORE_OP_CONST_LUT,
 
    // Bit manipulation
    CORE_OP_EXTRACT,
@@ -210,6 +212,12 @@ typedef struct {
 typedef enum {
    CORE_VERT_NO_Z = (1u << 0),
 } core_vert_flags_t;
+
+typedef enum {
+   CORE_ARM_PREDS    = 0,
+   CORE_ARM_PAT_LOOP = 1,
+   CORE_ARM_PAT_ROM  = 2,
+} core_case_arm_mode_t;
 
 typedef struct {
    uint32_t pre_verts;

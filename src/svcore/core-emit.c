@@ -39,6 +39,7 @@ typedef struct {
    mir_value_t *a;       // [nwords] of t_u64 (top word masked to width)
    mir_value_t *b;       // [nwords] of t_u64 (NULL in 2s mode)
    mir_value_t  is_x;    // t_bool in 2s mode (MIR_NULL_VALUE if guaranteed 2s)
+   bool         is_2s;   // Statically guaranteed B-plane == 0
 } eval_t;
 
 typedef struct {
@@ -67,6 +68,10 @@ typedef struct {
 
    mir_type_t           t_offset;
    mir_type_t           t_bool;
+   mir_type_t           t_u8;
+   mir_type_t           t_u16;
+   mir_type_t           t_u32;
+   mir_type_t           t_word;
    mir_type_t           t_u64;
    mir_type_t           t_s64;
    mir_type_t           t_u64p;
@@ -284,13 +289,42 @@ static inline mir_value_t u64_ult(emit_ctx_t *ec, mir_value_t l, mir_value_t r)
 static inline mir_value_t u64_sel(emit_ctx_t *ec, mir_value_t cond,
                                   mir_value_t t, mir_value_t f)
 {
-   if (mir_equals(t, f)) return t;
+   if (mir_equals(cond, ec->c_true))  return t;
+   if (mir_equals(cond, ec->c_false)) return f;
+   if (mir_equals(t, f))              return t;
    return mir_build_select(ec->mu, ec->t_u64, cond, t, f);
 }
 
 static inline mir_value_t bool_to_u64(emit_ctx_t *ec, mir_value_t b)
 {
+   if (mir_equals(b, ec->c_true))  return ec->c_one;
+   if (mir_equals(b, ec->c_false)) return ec->c_zero;
    return mir_build_select(ec->mu, ec->t_u64, b, ec->c_one, ec->c_zero);
+}
+
+static inline mir_value_t b_not(emit_ctx_t *ec, mir_value_t x)
+{
+   if (mir_equals(x, ec->c_true))  return ec->c_false;
+   if (mir_equals(x, ec->c_false)) return ec->c_true;
+   return mir_build_not(ec->mu, x);
+}
+
+static inline mir_value_t b_and(emit_ctx_t *ec, mir_value_t a, mir_value_t b)
+{
+   if (mir_equals(a, ec->c_false) || mir_equals(b, ec->c_false)) return ec->c_false;
+   if (mir_equals(a, ec->c_true)) return b;
+   if (mir_equals(b, ec->c_true)) return a;
+   if (mir_equals(a, b))          return a;
+   return mir_build_and(ec->mu, a, b);
+}
+
+static inline mir_value_t b_or(emit_ctx_t *ec, mir_value_t a, mir_value_t b)
+{
+   if (mir_equals(a, ec->c_true) || mir_equals(b, ec->c_true)) return ec->c_true;
+   if (mir_equals(a, ec->c_false)) return b;
+   if (mir_equals(b, ec->c_false)) return a;
+   if (mir_equals(a, b))           return a;
+   return mir_build_or(ec->mu, a, b);
 }
 
 static inline mir_value_t u64_sext_from(emit_ctx_t *ec, mir_value_t x, uint32_t w)
@@ -378,11 +412,11 @@ static mir_value_t eval_is_def1(emit_ctx_t *ec, const eval_t *ev)
 static mir_value_t eval_is_def0(emit_ctx_t *ec, const eval_t *ev)
 {
    if (!ec->is_4s)
-      return mir_build_not(ec->mu, u64_nz(ec, eval_or_a(ec, ev)));
+      return b_not(ec, u64_nz(ec, eval_or_a(ec, ev)));
    mir_value_t acc = u64_or(ec, ev->a[0], ev->b[0]);
    for (uint32_t i = 1; i < ev->nwords; i++)
       acc = u64_or(ec, acc, u64_or(ec, ev->a[i], ev->b[i]));
-   return mir_build_not(ec->mu, u64_nz(ec, acc));
+   return b_not(ec, u64_nz(ec, acc));
 }
 
 static void store_eval_to_state(emit_ctx_t *ec, uint32_t slot, const eval_t *ev)
@@ -401,13 +435,15 @@ static void store_eval_to_state(emit_ctx_t *ec, uint32_t slot, const eval_t *ev)
    }
 }
 
-static eval_t load_eval_from_state(emit_ctx_t *ec, uint32_t slot, uint32_t width)
+static eval_t load_eval_from_state(emit_ctx_t *ec, uint32_t slot, uint32_t width,
+                                   bool is_2s)
 {
    eval_t ev = alloc_eval(ec, width);
+   ev.is_2s = is_2s;
    for (uint32_t w = 0; w < ev.nwords; w++) {
       ev.a[w] = load_word(ec, ec->p_state_a, slot + w);
       if (ec->is_4s)
-         ev.b[w] = load_word(ec, ec->p_state_b, slot + w);
+         ev.b[w] = is_2s ? ec->c_zero : load_word(ec, ec->p_state_b, slot + w);
    }
    return ev;
 }
@@ -455,6 +491,7 @@ static eval_t emit_const_eval(emit_ctx_t *ec, const core_vert_t *v)
    }
    if (!ec->is_4s && any_b)
       ev.is_x = ec->c_true;
+   ev.is_2s = !any_b;
    return ev;
 }
 
@@ -465,7 +502,8 @@ static eval_t get_net_val(emit_ctx_t *ec, int32_t nid)
 
    const uint32_t slot = ec->s->net_slot[nid];
    assert(slot != CORE_NO_SLOT);
-   eval_t ev = load_eval_from_state(ec, slot, ec->r->nets.items[nid].width);
+   const core_net_t *net = &(ec->r->nets.items[nid]);
+   eval_t ev = load_eval_from_state(ec, slot, net->width, net->is_two_state);
    ec->ncache[nid] = ev;
    ec->ngen[nid] = ec->cur_gen;
    return ev;
@@ -493,7 +531,7 @@ static eval_t get_vert_val(emit_ctx_t *ec, int32_t vid)
    // Must be a slotted cross-partition / SCC-back-edge vertex
    const uint32_t slot = ec->s->vert_slot[rv];
    assert(slot != CORE_NO_SLOT);
-   eval_t ev = load_eval_from_state(ec, slot, v->width);
+   eval_t ev = load_eval_from_state(ec, slot, v->width, v->is_two_state != 0);
    ec->vcache[rv] = ev;
    ec->vgen[rv] = ec->cur_gen;
    return ev;
@@ -785,6 +823,15 @@ static mir_value_t emit_cmp_words(emit_ctx_t *ec, core_op_t op,
 static eval_t make_all_x_if(emit_ctx_t *ec, mir_value_t is_x, const eval_t *val)
 {
    eval_t res = alloc_eval(ec, val->width);
+   if (mir_equals(is_x, ec->c_false)) {
+      res.is_2s = true;
+      for (uint32_t i = 0; i < val->nwords; i++) {
+         res.a[i] = val->a[i];
+         if (ec->is_4s)
+            res.b[i] = ec->c_zero;
+      }
+      return res;
+   }
    for (uint32_t i = 0; i < val->nwords; i++) {
       mir_value_t wm = u64_const(ec, word_mask(val->width, i));
       res.a[i] = u64_sel(ec, is_x, wm, val->a[i]);
@@ -792,6 +839,145 @@ static eval_t make_all_x_if(emit_ctx_t *ec, mir_value_t is_x, const eval_t *val)
          res.b[i] = u64_sel(ec, is_x, wm, ec->c_zero);
    }
    return res;
+}
+
+typedef struct {
+   bool        is_const;
+   mir_value_t const_val;
+   mir_value_t base_ptr;
+} const_tbl_t;
+
+static const_tbl_t emit_const_table_addr(emit_ctx_t *ec, const uint64_t *vals,
+                                         uint32_t count)
+{
+   assert(count > 0);
+   const uint64_t first = vals[0];
+   bool all_same = true;
+   uint64_t max_val = first;
+   for (uint32_t i = 1; i < count; i++) {
+      if (vals[i] != first) all_same = false;
+      if (vals[i] > max_val) max_val = vals[i];
+   }
+   if (all_same)
+      return (const_tbl_t){ .is_const = true, .const_val = u64_const(ec, first) };
+
+   mir_type_t elem_t;
+   if (max_val <= UINT8_MAX)       elem_t = ec->t_u8;
+   else if (max_val <= UINT16_MAX) elem_t = ec->t_u16;
+   else if (max_val <= UINT32_MAX) elem_t = ec->t_u32;
+   else                            elem_t = ec->t_word;
+
+   mir_value_t *elems = pool_alloc(ec, count);
+   for (uint32_t i = 0; i < count; i++)
+      elems[i] = mir_const(ec->mu, elem_t, (int64_t)vals[i]);
+
+   mir_type_t t_arr = mir_carray_type(ec->mu, count, elem_t);
+   mir_value_t arr = mir_const_array(ec->mu, t_arr, elems, count);
+   return (const_tbl_t){
+      .is_const = false,
+      .base_ptr = mir_build_address_of(ec->mu, arr),
+   };
+}
+
+static inline mir_value_t const_tbl_load(emit_ctx_t *ec, const_tbl_t tbl,
+                                         mir_value_t idx_off)
+{
+   if (tbl.is_const)
+      return tbl.const_val;
+   mir_value_t ptr = mir_build_array_ref(ec->mu, tbl.base_ptr, idx_off);
+   return mir_build_cast(ec->mu, ec->t_u64, mir_build_load(ec->mu, ptr));
+}
+
+static mir_value_t emit_pat_match_loop_2s(emit_ctx_t *ec, int32_t vid,
+                                          mir_value_t sel_a,
+                                          const uint64_t *masks,
+                                          const uint64_t *vals,
+                                          uint32_t narms)
+{
+   const_tbl_t t_m = emit_const_table_addr(ec, masks, narms);
+   const_tbl_t t_v = emit_const_table_addr(ec, vals, narms);
+
+   mir_value_t k_var = mir_add_var(ec->mu, ec->t_offset, MIR_NULL_STAMP,
+                                   ident_sprintf("ca2_%d", vid), MIR_VAR_TEMP);
+   mir_build_store(ec->mu, k_var, mir_const(ec->mu, ec->t_offset, 0));
+
+   mir_block_t b_loop = mir_add_block(ec->mu);
+   mir_block_t b_next = mir_add_block(ec->mu);
+   mir_block_t b_done = mir_add_block(ec->mu);
+   mir_build_jump(ec->mu, b_loop);
+
+   mir_set_cursor(ec->mu, b_loop, MIR_APPEND);
+   mir_value_t k = mir_build_load(ec->mu, k_var);
+   mir_value_t m = const_tbl_load(ec, t_m, k);
+   mir_value_t v = const_tbl_load(ec, t_v, k);
+   mir_value_t hit = u64_eq(ec, u64_and(ec, sel_a, m), v);
+   mir_build_cond(ec->mu, hit, b_done, b_next);
+
+   mir_set_cursor(ec->mu, b_next, MIR_APPEND);
+   mir_value_t nk = mir_build_add(ec->mu, ec->t_offset, k,
+                                  mir_const(ec->mu, ec->t_offset, 1));
+   mir_build_store(ec->mu, k_var, nk);
+   mir_value_t cont = mir_build_cmp(ec->mu, MIR_CMP_LT, nk,
+                                    mir_const(ec->mu, ec->t_offset, narms));
+   mir_build_cond(ec->mu, cont, b_loop, b_done);
+
+   mir_set_cursor(ec->mu, b_done, MIR_APPEND);
+   return mir_build_cast(ec->mu, ec->t_u64, mir_build_load(ec->mu, k_var));
+}
+
+static mir_value_t emit_pat_match_loop_4s(emit_ctx_t *ec, int32_t vid,
+                                          mir_value_t sel_a, mir_value_t sel_b,
+                                          uint32_t sel_width,
+                                          vlog_case_kind_t ck,
+                                          const uint64_t *pat_a,
+                                          const uint64_t *pat_b,
+                                          uint32_t narms)
+{
+   const_tbl_t t_pa = emit_const_table_addr(ec, pat_a, narms);
+   const_tbl_t t_pb = emit_const_table_addr(ec, pat_b, narms);
+   const uint64_t wm = word_mask(sel_width, 0);
+
+   mir_value_t k_var = mir_add_var(ec->mu, ec->t_offset, MIR_NULL_STAMP,
+                                   ident_sprintf("ca4_%d", vid), MIR_VAR_TEMP);
+   mir_build_store(ec->mu, k_var, mir_const(ec->mu, ec->t_offset, 0));
+
+   mir_block_t b_loop = mir_add_block(ec->mu);
+   mir_block_t b_next = mir_add_block(ec->mu);
+   mir_block_t b_done = mir_add_block(ec->mu);
+   mir_build_jump(ec->mu, b_loop);
+
+   mir_set_cursor(ec->mu, b_loop, MIR_APPEND);
+   mir_value_t k = mir_build_load(ec->mu, k_var);
+   mir_value_t pa = const_tbl_load(ec, t_pa, k);
+   mir_value_t pb = const_tbl_load(ec, t_pb, k);
+   mir_value_t diff;
+   if (ck == V_CASE_NORMAL) {
+      diff = u64_or(ec, u64_xor(ec, sel_a, pa), u64_xor(ec, sel_b, pb));
+   }
+   else if (ck == V_CASE_Z) {
+      mir_value_t zs = u64_and(ec, u64_not(ec, sel_a), sel_b);
+      mir_value_t zp = u64_and(ec, u64_not(ec, pa), pb);
+      mir_value_t cmp = u64_mask(ec, u64_not(ec, u64_or(ec, zs, zp)), wm);
+      mir_value_t d = u64_or(ec, u64_xor(ec, sel_a, pa), u64_xor(ec, sel_b, pb));
+      diff = u64_and(ec, d, cmp);
+   }
+   else {
+      mir_value_t cmp = u64_mask(ec, u64_not(ec, u64_or(ec, sel_b, pb)), wm);
+      diff = u64_and(ec, u64_xor(ec, sel_a, pa), cmp);
+   }
+   mir_value_t hit = b_not(ec, u64_nz(ec, diff));
+   mir_build_cond(ec->mu, hit, b_done, b_next);
+
+   mir_set_cursor(ec->mu, b_next, MIR_APPEND);
+   mir_value_t nk = mir_build_add(ec->mu, ec->t_offset, k,
+                                  mir_const(ec->mu, ec->t_offset, 1));
+   mir_build_store(ec->mu, k_var, nk);
+   mir_value_t cont = mir_build_cmp(ec->mu, MIR_CMP_LT, nk,
+                                    mir_const(ec->mu, ec->t_offset, narms));
+   mir_build_cond(ec->mu, cont, b_loop, b_done);
+
+   mir_set_cursor(ec->mu, b_done, MIR_APPEND);
+   return mir_build_cast(ec->mu, ec->t_u64, mir_build_load(ec->mu, k_var));
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -911,11 +1097,11 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
          eval_t res = alloc_eval(ec, 1);
          res.is_x = av.is_x;
          mir_value_t any_d1 = eval_is_def1(ec, &av);
-         mir_value_t no_d1 = mir_build_not(ec->mu, any_d1);
+         mir_value_t no_d1 = b_not(ec, any_d1);
          res.a[0] = bool_to_u64(ec, no_d1);
          if (ec->is_4s) {
             mir_value_t any_u = u64_nz(ec, eval_or_b(ec, &av));
-            res.b[0] = bool_to_u64(ec, mir_build_and(ec->mu, no_d1, any_u));
+            res.b[0] = bool_to_u64(ec, b_and(ec, no_d1, any_u));
          }
          return res;
       }
@@ -931,10 +1117,8 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
          }
          else {
             mir_value_t any_u = u64_nz(ec, eval_or_b(ec, &av));
-            res.a[0] = bool_to_u64(ec, mir_build_or(ec->mu, any_d1, any_u));
-            res.b[0] = bool_to_u64(ec, mir_build_and(ec->mu,
-                                                     mir_build_not(ec->mu, any_d1),
-                                                     any_u));
+            res.a[0] = bool_to_u64(ec, b_or(ec, any_d1, any_u));
+            res.b[0] = bool_to_u64(ec, b_and(ec, b_not(ec, any_d1), any_u));
          }
          return res;
       }
@@ -955,17 +1139,17 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
             d0_acc = u64_or(ec, d0_acc, u64_mask(ec, z, wm));
          }
          mir_value_t any_d0 = u64_nz(ec, d0_acc);
-         mir_value_t no_d0 = mir_build_not(ec->mu, any_d0);
+         mir_value_t no_d0 = b_not(ec, any_d0);
          if (!ec->is_4s) {
             res.a[0] = bool_to_u64(ec, v->op == CORE_OP_RED_AND ? no_d0 : any_d0);
          }
          else {
             mir_value_t any_u = u64_nz(ec, eval_or_b(ec, &av));
-            res.b[0] = bool_to_u64(ec, mir_build_and(ec->mu, no_d0, any_u));
+            res.b[0] = bool_to_u64(ec, b_and(ec, no_d0, any_u));
             if (v->op == CORE_OP_RED_AND)
                res.a[0] = bool_to_u64(ec, no_d0);
             else
-               res.a[0] = bool_to_u64(ec, mir_build_or(ec->mu, any_d0, any_u));
+               res.a[0] = bool_to_u64(ec, b_or(ec, any_d0, any_u));
          }
          return res;
       }
@@ -1491,7 +1675,7 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
          }
          mir_value_t any_u = u64_nz(ec, u64_or(ec, eval_or_b(ec, &lv),
                                                eval_or_b(ec, &rv)));
-         res.a[0] = bool_to_u64(ec, mir_build_or(ec->mu, any_u, cmp));
+         res.a[0] = bool_to_u64(ec, b_or(ec, any_u, cmp));
          res.b[0] = bool_to_u64(ec, any_u);
          return res;
       }
@@ -1554,7 +1738,7 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
          }
          mir_value_t any_u = u64_nz(ec, u64_or(ec, eval_or_b(ec, &lv),
                                                eval_or_b(ec, &rv)));
-         res.a[0] = bool_to_u64(ec, mir_build_or(ec->mu, any_u, cmp));
+         res.a[0] = bool_to_u64(ec, b_or(ec, any_u, cmp));
          res.b[0] = bool_to_u64(ec, any_u);
          return res;
       }
@@ -1569,8 +1753,8 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
             mir_value_t lt = u64_nz(ec, eval_or_a(ec, &lv));
             mir_value_t rt = u64_nz(ec, eval_or_a(ec, &rv));
             res.a[0] = bool_to_u64(ec, v->op == CORE_OP_LAND
-                                   ? mir_build_and(ec->mu, lt, rt)
-                                   : mir_build_or(ec->mu, lt, rt));
+                                   ? b_and(ec, lt, rt)
+                                   : b_or(ec, lt, rt));
             res.is_x = or_bool(ec, lv.is_x, rv.is_x);
             return res;
          }
@@ -1579,13 +1763,13 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
          mir_value_t d0_l = eval_is_def0(ec, &lv);
          mir_value_t d0_r = eval_is_def0(ec, &rv);
          mir_value_t is_t = (v->op == CORE_OP_LAND)
-            ? mir_build_and(ec->mu, d1_l, d1_r)
-            : mir_build_or(ec->mu, d1_l, d1_r);
+            ? b_and(ec, d1_l, d1_r)
+            : b_or(ec, d1_l, d1_r);
          mir_value_t is_f = (v->op == CORE_OP_LAND)
-            ? mir_build_or(ec->mu, d0_l, d0_r)
-            : mir_build_and(ec->mu, d0_l, d0_r);
-         mir_value_t not_f = mir_build_not(ec->mu, is_f);
-         mir_value_t is_x = mir_build_not(ec->mu, mir_build_or(ec->mu, is_t, is_f));
+            ? b_or(ec, d0_l, d0_r)
+            : b_and(ec, d0_l, d0_r);
+         mir_value_t not_f = b_not(ec, is_f);
+         mir_value_t is_x = b_not(ec, b_or(ec, is_t, is_f));
          res.a[0] = bool_to_u64(ec, not_f);
          res.b[0] = bool_to_u64(ec, is_x);
          return res;
@@ -1756,6 +1940,161 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
                }
                res.is_x = or_bool(ec, pred.is_x, arm_x);
             }
+         }
+         return res;
+      }
+
+   case CORE_OP_CASE_ARM:
+      {
+         eval_t res = alloc_eval(ec, 32);
+         res.is_2s = true;
+         if (ec->is_4s)
+            res.b[0] = ec->c_zero;
+
+         if (v->subkind == CORE_ARM_PREDS) {
+            const int32_t *args = ec->r->arg_pool.items + v->arg_off;
+            mir_value_t idx = u64_const(ec, v->nargs);
+            for (int a = (int)v->nargs - 1; a >= 0; a--) {
+               eval_t pred = get_vert_val(ec, args[a]);
+               mir_value_t pt = eval_is_def1(ec, &pred);
+               idx = u64_sel(ec, pt, u64_const(ec, (uint64_t)a), idx);
+               if (!ec->is_4s)
+                  res.is_x = or_bool(ec, res.is_x, pred.is_x);
+            }
+            res.a[0] = idx;
+            return res;
+         }
+
+         // Constant-pattern priority encoder (LOOP or ROM), sel.width <= 64
+         eval_t sv = get_vert_val(ec, v->a);
+         const uint32_t narms = v->nargs;
+         const vlog_case_kind_t ck = (vlog_case_kind_t)v->ins_width;
+         const uint64_t *pa = ec->r->const_a.items + v->const_off;
+         const uint64_t *pb = ec->r->const_b.items + v->const_off;
+         const uint64_t wm = word_mask(sv.width, 0);
+
+         // Precompute 2-state (mask, val) pairs for each arm
+         uint64_t *masks = xmalloc_array(MAX(1u, narms), sizeof(uint64_t));
+         uint64_t *vals  = xmalloc_array(MAX(1u, narms), sizeof(uint64_t));
+         bool any_pat_b = false;
+         for (uint32_t k = 0; k < narms; k++) {
+            if (pb[k] != 0) any_pat_b = true;
+            if (ck == V_CASE_NORMAL) {
+               if (pb[k] != 0) { masks[k] = 0; vals[k] = 1; }
+               else            { masks[k] = wm; vals[k] = pa[k] & wm; }
+            }
+            else if (ck == V_CASE_Z) {
+               if ((pa[k] & pb[k]) != 0) { masks[k] = 0; vals[k] = 1; }
+               else {
+                  const uint64_t zm = ~pa[k] & pb[k];
+                  masks[k] = wm & ~zm;
+                  vals[k] = pa[k] & masks[k];
+               }
+            }
+            else {
+               masks[k] = wm & ~pb[k];
+               vals[k] = pa[k] & masks[k];
+            }
+         }
+
+         if (v->subkind == CORE_ARM_PAT_ROM && sv.width <= 10) {
+            const uint32_t rom_sz = 1u << sv.width;
+            uint64_t *rom = xmalloc_array(rom_sz, sizeof(uint64_t));
+            for (uint32_t s = 0; s < rom_sz; s++) {
+               uint32_t hit = narms;
+               for (uint32_t k = 0; k < narms; k++) {
+                  if ((s & masks[k]) == vals[k]) { hit = k; break; }
+               }
+               rom[s] = hit;
+            }
+            const_tbl_t t_rom = emit_const_table_addr(ec, rom, rom_sz);
+            free(rom);
+
+            mir_value_t sel_off = mir_build_cast(ec->mu, ec->t_offset,
+                                                 u64_mask(ec, sv.a[0], wm));
+            if (!ec->is_4s || mir_equals(sv.b[0], ec->c_zero)) {
+               res.a[0] = const_tbl_load(ec, t_rom, sel_off);
+               res.is_x = sv.is_x;
+            }
+            else if (ck == V_CASE_NORMAL && !any_pat_b) {
+               mir_value_t is_2s = b_not(ec, u64_nz(ec, sv.b[0]));
+               res.a[0] = u64_sel(ec, is_2s, const_tbl_load(ec, t_rom, sel_off),
+                                  u64_const(ec, narms));
+            }
+            else {
+               // Fast path if sel_b == 0: 1 ROM load; cold path if sel has X/Z: exact 4s loop
+               mir_value_t rv = mir_add_var(ec->mu, ec->t_u64, MIR_NULL_STAMP,
+                                            ident_sprintf("car_%d", vid), MIR_VAR_TEMP);
+               mir_block_t b_fast = mir_add_block(ec->mu);
+               mir_block_t b_slow = mir_add_block(ec->mu);
+               mir_block_t b_join = mir_add_block(ec->mu);
+               mir_build_cond(ec->mu, u64_nz(ec, sv.b[0]), b_slow, b_fast);
+
+               mir_set_cursor(ec->mu, b_fast, MIR_APPEND);
+               mir_build_store(ec->mu, rv, const_tbl_load(ec, t_rom, sel_off));
+               mir_build_jump(ec->mu, b_join);
+
+               mir_set_cursor(ec->mu, b_slow, MIR_APPEND);
+               mir_value_t slow_res = emit_pat_match_loop_4s(
+                  ec, vid, sv.a[0], sv.b[0], sv.width, ck, pa, pb, narms);
+               mir_build_store(ec->mu, rv, slow_res);
+               mir_build_jump(ec->mu, b_join);
+
+               mir_set_cursor(ec->mu, b_join, MIR_APPEND);
+               res.a[0] = mir_build_load(ec->mu, rv);
+            }
+         }
+         else {
+            // CORE_ARM_PAT_LOOP
+            if (!ec->is_4s || mir_equals(sv.b[0], ec->c_zero)) {
+               res.a[0] = emit_pat_match_loop_2s(ec, vid, sv.a[0],
+                                                 masks, vals, narms);
+               res.is_x = sv.is_x;
+            }
+            else {
+               res.a[0] = emit_pat_match_loop_4s(
+                  ec, vid, sv.a[0], sv.b[0], sv.width, ck, pa, pb, narms);
+            }
+         }
+
+         free(masks);
+         free(vals);
+         return res;
+      }
+
+   case CORE_OP_CONST_LUT:
+      {
+         eval_t iv = get_vert_val(ec, v->a);
+         const uint32_t nent = v->nargs;
+         mir_value_t idx_off = mir_build_cast(ec->mu, ec->t_offset, iv.a[0]);
+         eval_t res = alloc_eval(ec, width);
+         res.is_2s = (v->is_two_state != 0);
+
+         mir_value_t any_b = ec->c_zero;
+         for (uint32_t w = 0; w < nw; w++) {
+            const uint64_t *ta = ec->r->const_a.items + v->const_off + w * nent;
+            const_tbl_t tbl_a = emit_const_table_addr(ec, ta, nent);
+            res.a[w] = const_tbl_load(ec, tbl_a, idx_off);
+
+            if (v->is_two_state) {
+               if (ec->is_4s)
+                  res.b[w] = ec->c_zero;
+            }
+            else {
+               const uint64_t *tb = ec->r->const_b.items + v->const_off + w * nent;
+               const_tbl_t tbl_b = emit_const_table_addr(ec, tb, nent);
+               mir_value_t bv = const_tbl_load(ec, tbl_b, idx_off);
+               if (ec->is_4s)
+                  res.b[w] = bv;
+               else
+                  any_b = u64_or(ec, any_b, bv);
+            }
+         }
+
+         if (!ec->is_4s) {
+            mir_value_t lut_x = mir_equals(any_b, ec->c_zero)
+               ? MIR_NULL_VALUE : u64_nz(ec, any_b);
+            res.is_x = or_bool(ec, iv.is_x, lut_x);
          }
          return res;
       }
@@ -2050,6 +2389,10 @@ static void begin_unit(emit_ctx_t *ec, ident_t sym, bool is_4s, bool has_next)
 
    ec->t_offset = mir_offset_type(mu);
    ec->t_bool   = mir_bool_type(mu);
+   ec->t_u8     = mir_int_type(mu, 0, UINT8_MAX);
+   ec->t_u16    = mir_int_type(mu, 0, UINT16_MAX);
+   ec->t_u32    = mir_int_type(mu, 0, UINT32_MAX);
+   ec->t_word   = mir_int_type(mu, INT64_MIN, INT64_MAX);
    ec->t_u64    = mir_vec2_type(mu, 64, false);
    ec->t_s64    = mir_vec2_type(mu, 64, true);
    ec->t_u64p   = mir_pointer_type(mu, ec->t_u64);

@@ -1390,6 +1390,199 @@ START_TEST(test_svcore_opt_const_alg_slice)
 }
 END_TEST
 
+START_TEST(test_svcore_opt_cse_casez_and_2s)
+{
+   const char *src =
+      "module opt_cse_casez (\n"
+      "  input  logic [7:0]  a,\n"
+      "  input  logic [7:0]  b,\n"
+      "  input  bit   [7:0]  k2a,\n"
+      "  input  bit   [7:0]  k2b,\n"
+      "  input  logic [5:0]  op6,\n"
+      "  input  logic [15:0] op16,\n"
+      "  input  logic        dyn_flag,\n"
+      "  output logic [7:0]  y_cse_mux,\n"
+      "  output logic        y_cse_cmp,\n"
+      "  output logic [7:0]  rom_eu,\n"
+      "  output logic [7:0]  rom_fn,\n"
+      "  output logic [7:0]  loop_eu,\n"
+      "  output logic [7:0]  loop_fn,\n"
+      "  output logic        loop_near_const,\n"
+      "  output logic [7:0]  y_2s_sum\n"
+      ");\n"
+      "  // Commutative CSE exposes MUX_IF(c, x, x) -> x and (a>b) == (b<a)\n"
+      "  wire [7:0] t1 = (a + b) ^ (a & b);\n"
+      "  wire [7:0] t2 = (b & a) ^ (b + a);\n"
+      "  always @* begin\n"
+      "    if (dyn_flag) y_cse_mux = t1;\n"
+      "    else          y_cse_mux = t2;\n"
+      "  end\n"
+      "  assign y_cse_cmp = (a > b) && (b < a);\n"
+      "\n"
+      "  // Small-width (6-bit) casez -> Direct ROM + shared CONST_LUT\n"
+      "  always @* begin\n"
+      "    rom_eu = 8'hxx;\n"
+      "    rom_fn = 8'h00;\n"
+      "    casez (op6)\n"
+      "      6'b10_????: begin rom_eu = 8'h11; rom_fn = 8'ha1; end\n"
+      "      6'b01_1???: begin rom_eu = 8'h22; rom_fn = 8'ha2; end\n"
+      "      6'b01_0???: begin rom_eu = 8'h33; rom_fn = 8'ha3; end\n"
+      "      6'b00_11??: begin rom_eu = 8'h44; rom_fn = 8'ha4; end\n"
+      "      6'b00_10??: begin rom_eu = 8'h55; rom_fn = 8'ha5; end\n"
+      "      default:    begin rom_eu = 8'hxx; rom_fn = 8'hff; end\n"
+      "    endcase\n"
+      "  end\n"
+      "\n"
+      "  // Wide (16-bit) casez -> shared PAT_LOOP + CONST_LUT (incl. near-const)\n"
+      "  always @* begin\n"
+      "    loop_eu = 8'h00;\n"
+      "    loop_fn = 8'h00;\n"
+      "    loop_near_const = 1'b0;\n"
+      "    casez (op16)\n"
+      "      16'b1000_????_????_0001: begin loop_eu = 8'h01; loop_fn = 8'hb1; loop_near_const = 1'b1; end\n"
+      "      16'b0100_????_????_0010: begin loop_eu = 8'h02; loop_fn = 8'hb2; loop_near_const = dyn_flag; end\n"
+      "      16'b0010_????_????_0011: begin loop_eu = 8'h03; loop_fn = 8'hb3; loop_near_const = 1'b1; end\n"
+      "      16'b0001_????_????_0100: begin loop_eu = 8'h04; loop_fn = 8'hb4; end\n"
+      "      16'b0000_1???_????_0101: begin loop_eu = 8'h05; loop_fn = 8'hb5; end\n"
+      "      16'b0000_01??_????_0110: begin loop_eu = 8'h06; loop_fn = 8'hb6; end\n"
+      "      default:                 begin loop_eu = 8'hxx; loop_fn = 8'hee; end\n"
+      "    endcase\n"
+      "  end\n"
+      "\n"
+      "  // Pure known-2-state arithmetic cone from bit inputs\n"
+      "  assign y_2s_sum = (k2a + k2b) ^ (k2a & ~k2b);\n"
+      "endmodule\n"
+      "\n"
+      "module tb_opt2;\n"
+      "  logic [7:0] a = 0, b = 0, y_cse_mux, rom_eu, rom_fn, loop_eu, loop_fn, y_2s_sum;\n"
+      "  bit   [7:0] k2a = 0, k2b = 0;\n"
+      "  logic [5:0] op6 = 0;\n"
+      "  logic [15:0] op16 = 0;\n"
+      "  logic dyn_flag = 0, y_cse_cmp, loop_near_const;\n"
+      "  opt_cse_casez u_dut (\n"
+      "    .a(a), .b(b), .k2a(k2a), .k2b(k2b), .op6(op6), .op16(op16),\n"
+      "    .dyn_flag(dyn_flag), .y_cse_mux(y_cse_mux), .y_cse_cmp(y_cse_cmp),\n"
+      "    .rom_eu(rom_eu), .rom_fn(rom_fn), .loop_eu(loop_eu), .loop_fn(loop_fn),\n"
+      "    .loop_near_const(loop_near_const), .y_2s_sum(y_2s_sum)\n"
+      "  );\n"
+      "  initial #10 $finish;\n"
+      "endmodule\n";
+
+   elab_vlog_src(src, "TB_OPT2");
+
+   core_design_t *d = svcore_get_design();
+   ck_assert_ptr_nonnull(d);
+   ck_assert_int_eq(d->regions.count, 1);
+
+   core_region_t *r = d->regions.items[0];
+   const core_sched_t *s = r->sched;
+   ck_assert_ptr_nonnull(s);
+   ck_assert(!s->failed);
+
+   // Verify CSE, ROM, PAT_LOOP, LUT, and known_2s all fired!
+   ck_assert_int_ge(r->opt.n_cse_hits, 3);
+   ck_assert_int_ge(r->opt.n_case_roms, 1);
+   ck_assert_int_ge(r->opt.n_case_arm_groups, 1);
+   ck_assert_int_ge(r->opt.n_case_luts, 5);
+   ck_assert_int_ge(r->opt.n_known_2s, 4);
+
+   jit_t *jit = get_jit();
+   uint64_t *sa = xcalloc_array(MAX(1u, s->n_state_words), sizeof(uint64_t));
+   uint64_t *sb = xcalloc_array(MAX(1u, s->n_state_words), sizeof(uint64_t));
+
+   const uint32_t sl_a    = s->net_slot[find_net_by_suffix(r, ".a")];
+   const uint32_t sl_b    = s->net_slot[find_net_by_suffix(r, ".b")];
+   const uint32_t sl_k2a  = s->net_slot[find_net_by_suffix(r, ".k2a")];
+   const uint32_t sl_k2b  = s->net_slot[find_net_by_suffix(r, ".k2b")];
+   const uint32_t sl_op6  = s->net_slot[find_net_by_suffix(r, ".op6")];
+   const uint32_t sl_op16 = s->net_slot[find_net_by_suffix(r, ".op16")];
+   const uint32_t sl_df   = s->net_slot[find_net_by_suffix(r, ".dyn_flag")];
+   const uint32_t sl_cmux = s->net_slot[find_net_by_suffix(r, ".y_cse_mux")];
+   const uint32_t sl_ccmp = s->net_slot[find_net_by_suffix(r, ".y_cse_cmp")];
+   const uint32_t sl_reu  = s->net_slot[find_net_by_suffix(r, ".rom_eu")];
+   const uint32_t sl_rfn  = s->net_slot[find_net_by_suffix(r, ".rom_fn")];
+   const uint32_t sl_leu  = s->net_slot[find_net_by_suffix(r, ".loop_eu")];
+   const uint32_t sl_lfn  = s->net_slot[find_net_by_suffix(r, ".loop_fn")];
+   const uint32_t sl_lnc  = s->net_slot[find_net_by_suffix(r, ".loop_near_const")];
+   const uint32_t sl_2ss  = s->net_slot[find_net_by_suffix(r, ".y_2s_sum")];
+
+   // 1. Clean 2-state run hitting valid arms in both ROM and PAT_LOOP -> NO bail!
+   sa[sl_a] = 0x45; sa[sl_b] = 0x12;
+   sa[sl_k2a] = 0x37; sa[sl_k2b] = 0x29;
+   sa[sl_op6] = 0x1a;      // 6'b01_1010 -> arm 1 (0x22, 0xa2)
+   sa[sl_op16] = (0x4abc & ~0x000fu) | 0x0002u; // arm 1 (0x02, 0xb2, dyn_flag)
+   sa[sl_df] = 1;
+
+   int64_t bailed = 0;
+   for (unsigned p = 0; p < s->comb_parts.count; p++)
+      bailed |= call_core_2s(jit, s->comb_parts.items[p].sym_2s, sa, NULL, NULL);
+   ck_assert_int_eq(bailed, 0);
+   ck_assert_uint_eq(sa[sl_cmux], ((0x45 + 0x12) & 0xff) ^ (0x45 & 0x12));
+   ck_assert_uint_eq(sa[sl_ccmp], 1);
+   ck_assert_uint_eq(sa[sl_reu], 0x22);
+   ck_assert_uint_eq(sa[sl_rfn], 0xa2);
+   ck_assert_uint_eq(sa[sl_leu], 0x02);
+   ck_assert_uint_eq(sa[sl_lfn], 0xb2);
+   ck_assert_uint_eq(sa[sl_lnc], 1);
+   const uint64_t exp_2ss = (((0x37 + 0x29) & 0xff) ^ (0x37 & (~0x29 & 0xff)));
+   ck_assert_uint_eq(sa[sl_2ss], exp_2ss);
+
+   // 2. Parity check: _4s gives identical results on clean inputs
+   uint64_t *sa4 = xcalloc_array(MAX(1u, s->n_state_words), sizeof(uint64_t));
+   uint64_t *sb4 = xcalloc_array(MAX(1u, s->n_state_words), sizeof(uint64_t));
+   memcpy(sa4, sa, s->n_state_words * sizeof(uint64_t));
+   int64_t any_x = 0;
+   for (unsigned p = 0; p < s->comb_parts.count; p++)
+      any_x |= call_core_4s(jit, s->comb_parts.items[p].sym_4s, sa4, sb4, NULL, NULL);
+   ck_assert_int_eq(any_x, 0);
+   ck_assert_uint_eq(sa4[sl_reu], 0x22);
+   ck_assert_uint_eq(sa4[sl_rfn], 0xa2);
+   ck_assert_uint_eq(sa4[sl_leu], 0x02);
+   ck_assert_uint_eq(sa4[sl_lfn], 0xb2);
+   ck_assert_uint_eq(sa4[sl_lnc], 1);
+   ck_assert_uint_eq(sa4[sl_2ss], exp_2ss);
+   ck_assert_uint_eq(sb4[sl_2ss], 0);
+
+   // 3. Lazy bail in _2s when op6 hits default (rom_eu = 8'hxx)
+   sa[sl_op6] = 0x00;
+   bailed = 0;
+   for (unsigned p = 0; p < s->comb_parts.count; p++)
+      bailed |= call_core_2s(jit, s->comb_parts.items[p].sym_2s, sa, NULL, NULL);
+   ck_assert_int_eq(bailed, 1);
+
+   // 4. Exact 4-state ROM & PAT_LOOP with X and Z in selectors!
+   // op6 = 6'b10_xxxx -> matches 6'b10_???? -> arm 0 (0x11, 0xa1) even though low 4 bits are X!
+   // op16 = 16'b0000_0z00_0000_0110 -> Z at bit 10 matches 1 in 16'b0000_01??_????_0110 -> arm 5 (0x06, 0xb6)
+   sa4[sl_op6] = 0x2f; sb4[sl_op6] = 0x0f;       // 10_xxxx
+   sa4[sl_op16] = 0x0006; sb4[sl_op16] = 0x0400; // 0000_0z00_0000_0110
+   for (unsigned p = 0; p < s->comb_parts.count; p++)
+      call_core_4s(jit, s->comb_parts.items[p].sym_4s, sa4, sb4, NULL, NULL);
+   ck_assert_uint_eq(sa4[sl_reu], 0x11);
+   ck_assert_uint_eq(sb4[sl_reu], 0x00);
+   ck_assert_uint_eq(sa4[sl_rfn], 0xa1);
+   ck_assert_uint_eq(sb4[sl_rfn], 0x00);
+   ck_assert_uint_eq(sa4[sl_leu], 0x06);
+   ck_assert_uint_eq(sb4[sl_leu], 0x00);
+   ck_assert_uint_eq(sa4[sl_lfn], 0xb6);
+   ck_assert_uint_eq(sb4[sl_lfn], 0x00);
+
+   // op6 = 6'b1x_0000 -> X at bit 4 does NOT match 0 in 10_???? -> default (8'hxx, 8'hff)
+   sa4[sl_op6] = 0x30; sb4[sl_op6] = 0x10;
+   for (unsigned p = 0; p < s->comb_parts.count; p++)
+      call_core_4s(jit, s->comb_parts.items[p].sym_4s, sa4, sb4, NULL, NULL);
+   ck_assert_uint_eq(sa4[sl_reu], 0xff);
+   ck_assert_uint_eq(sb4[sl_reu], 0xff);
+   ck_assert_uint_eq(sa4[sl_rfn], 0xff);
+   ck_assert_uint_eq(sb4[sl_rfn], 0x00);
+
+   free(sa);
+   free(sb);
+   free(sa4);
+   free(sb4);
+   svcore_reset();
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -1403,6 +1596,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_rt_end_to_end);
    tcase_add_test(tc, test_svcore_rt_multi_region_and_persist);
    tcase_add_test(tc, test_svcore_opt_const_alg_slice);
+   tcase_add_test(tc, test_svcore_opt_cse_casez_and_2s);
    suite_add_tcase(s, tc);
 
    return s;
