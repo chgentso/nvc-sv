@@ -1,0 +1,1659 @@
+//
+//  Copyright (C) 2026  Nick Gasson
+//
+//  This program is free software: you can redistribute it and/or modify
+//  it under the terms of the GNU General Public License as published by
+//  the Free Software Foundation, either version 3 of the License, or
+//  (at your option) any later version.
+//
+//  This program is distributed in the hope that it will be useful,
+//  but WITHOUT ANY WARRANTY; without even the implied warranty of
+//  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+//  GNU General Public License for more details.
+//
+//  You should have received a copy of the GNU General Public License
+//  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+//
+
+#include "util.h"
+#include "array.h"
+#include "ident.h"
+#include "option.h"
+#include "svcore/core-ir.h"
+
+#include <assert.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static bool core_stats_enabled(void)
+{
+   const char *env = getenv("NVC_SV_CORE_STATS");
+   if (env != NULL && *env != '\0' && atoi(env) > 0)
+      return true;
+   env = getenv("NVC_SV_CORE_DUMP");
+   if (env != NULL && *env != '\0' && atoi(env) > 0)
+      return true;
+   return opt_get_int(OPT_ELAB_STATS) || opt_get_int(OPT_RT_STATS)
+      || opt_get_int(OPT_VERBOSE);
+}
+
+static bool core_dump_enabled(void)
+{
+   const char *env = getenv("NVC_SV_CORE_DUMP");
+   return env != NULL && *env != '\0' && atoi(env) > 0;
+}
+
+void svcore_sched_free(core_sched_t *s)
+{
+   if (s == NULL)
+      return;
+
+   free(s->net_slot);
+   free(s->vert_slot);
+   free(s->vert_part);
+   free(s->net_in_scc);
+   free(s->net_x_bit);
+   free(s->vert_x_bit);
+   free(s->mem_idx_of_net);
+   free(s->mem_x_bit);
+   free(s->memwr_next_off);
+
+   ACLEAR(s->steps);
+
+   for (unsigned i = 0; i < s->comb_parts.count; i++) {
+      ACLEAR(s->comb_parts.items[i].verts);
+      ACLEAR(s->comb_parts.items[i].out_nets);
+      ACLEAR(s->comb_parts.items[i].scc_slots);
+   }
+   ACLEAR(s->comb_parts);
+
+   for (unsigned i = 0; i < s->latch_steps.count; i++)
+      ACLEAR(s->latch_steps.items[i].latch_ids);
+   ACLEAR(s->latch_steps);
+
+   for (unsigned i = 0; i < s->clk_domains.count; i++) {
+      ACLEAR(s->clk_domains.items[i].ff_ids);
+      ACLEAR(s->clk_domains.items[i].memwr_ids);
+      ACLEAR(s->clk_domains.items[i].ff_bank_ids);
+      ACLEAR(s->clk_domains.items[i].mw_bank_ids);
+   }
+   ACLEAR(s->clk_domains);
+
+   for (unsigned i = 0; i < s->ff_banks.count; i++)
+      ACLEAR(s->ff_banks.items[i].ff_ids);
+   ACLEAR(s->ff_banks);
+
+   for (unsigned i = 0; i < s->mw_banks.count; i++)
+      ACLEAR(s->mw_banks.items[i].memwr_ids);
+   ACLEAR(s->mw_banks);
+
+   for (unsigned i = 0; i < s->arst_domains.count; i++) {
+      ACLEAR(s->arst_domains.items[i].ff_ids);
+      ACLEAR(s->arst_domains.items[i].bank_ids);
+   }
+   ACLEAR(s->arst_domains);
+
+   for (unsigned i = 0; i < s->arst_banks.count; i++)
+      ACLEAR(s->arst_banks.items[i].ff_ids);
+   ACLEAR(s->arst_banks);
+
+   free(s);
+}
+
+static inline bool net_is_state_boundary(const core_net_t *net)
+{
+   return net->is_mem
+      || (net->flags & (CORE_NET_INPUT | CORE_NET_FF | CORE_NET_LATCH)) != 0;
+}
+
+static inline bool net_is_pure_comb(const core_net_t *net)
+{
+   return !net_is_state_boundary(net) && net->driver_v >= 0;
+}
+
+static uint32_t est_vert_irs(const core_region_t *r, const core_vert_t *v)
+{
+   const uint32_t nw = core_nwords(v->width);
+   switch (v->op) {
+   case CORE_OP_CONST:
+      return 0;
+   case CORE_OP_NET_RD:
+      {
+         const core_net_t *net = &(r->nets.items[v->a]);
+         return net_is_pure_comb(net) ? 0 : 6u * nw;
+      }
+   case CORE_OP_MEM_RD:
+      return 30u + 12u * nw;
+   case CORE_OP_NOT:
+   case CORE_OP_ZEXT:
+   case CORE_OP_SEXT:
+      return 6u * nw;
+   case CORE_OP_LNOT:
+   case CORE_OP_NEG:
+   case CORE_OP_RED_AND:
+   case CORE_OP_RED_OR:
+   case CORE_OP_RED_XOR:
+   case CORE_OP_RED_NAND:
+   case CORE_OP_RED_NOR:
+   case CORE_OP_RED_XNOR:
+      return 16u * nw;
+   case CORE_OP_AND:
+   case CORE_OP_OR:
+   case CORE_OP_XOR:
+   case CORE_OP_XNOR:
+      return 14u * nw;
+   case CORE_OP_ADD:
+   case CORE_OP_SUB:
+      return 20u * nw;
+   case CORE_OP_MUL:
+      return 24u * nw * nw;
+   case CORE_OP_DIV:
+   case CORE_OP_MOD:
+      return 64u * nw;
+   case CORE_OP_SHL:
+   case CORE_OP_SHR:
+   case CORE_OP_ASHR:
+      return nw == 1 ? 24u : 40u * nw * nw;
+   case CORE_OP_EQ:
+   case CORE_OP_NEQ:
+   case CORE_OP_CEQ:
+   case CORE_OP_CNEQ:
+   case CORE_OP_LT:
+   case CORE_OP_LE:
+   case CORE_OP_GT:
+   case CORE_OP_GE:
+   case CORE_OP_LAND:
+   case CORE_OP_LOR:
+      return 18u * nw;
+   case CORE_OP_MUX_IF:
+      return 10u * nw;
+   case CORE_OP_TERNARY:
+      return 24u * nw;
+   case CORE_OP_CASE_MATCH:
+      {
+         const uint32_t anw = v->a >= 0
+            ? core_nwords(r->verts.items[v->a].width) : 1u;
+         return 16u * anw;
+      }
+   case CORE_OP_CASE_SEL:
+      return 12u * nw * ((v->nargs > 0 ? (v->nargs - 1u) / 2u : 0u) + 1u);
+   case CORE_OP_EXTRACT:
+      return 8u * nw;
+   case CORE_OP_DYN_EXTRACT:
+      return 32u * nw;
+   case CORE_OP_CONCAT:
+      return 8u * nw + 6u * v->nargs;
+   case CORE_OP_PART_INSERT:
+      return 14u * nw;
+   case CORE_OP_DYN_INSERT:
+      return 36u * nw;
+   case CORE_OP_LATCH:
+   case CORE_OP_FF:
+   case CORE_OP_MEM_WR:
+   case CORE_OP_OPAQUE:
+      return 0;
+   }
+   return 16u * nw;
+}
+
+typedef A(int32_t) i32_list_t;
+
+// Collect direct vertex dependencies of vertex `vid` into `out` (appends).
+static void collect_vert_deps(const core_region_t *r,
+                              const int32_t *latch_of_net,
+                              const uint8_t *latch_self_read,
+                              int32_t vid, i32_list_t *out)
+{
+   const core_vert_t *v = &(r->verts.items[vid]);
+   switch (v->op) {
+   case CORE_OP_CONST:
+   case CORE_OP_OPAQUE:
+   case CORE_OP_FF:
+   case CORE_OP_MEM_WR:
+      break;
+
+   case CORE_OP_NET_RD:
+      {
+         const int32_t nid = v->a;
+         if (nid >= 0) {
+            const core_net_t *net = &(r->nets.items[nid]);
+            if (net->flags & CORE_NET_LATCH) {
+               const int32_t lv = latch_of_net[nid];
+               if (lv >= 0 && !latch_self_read[nid])
+                  APUSH(*out, lv);
+            }
+            else if (net_is_pure_comb(net)) {
+               APUSH(*out, net->driver_v);
+            }
+         }
+      }
+      break;
+
+   case CORE_OP_MEM_RD:
+      if (v->b >= 0)
+         APUSH(*out, v->b);
+      break;
+
+   case CORE_OP_NOT:
+   case CORE_OP_LNOT:
+   case CORE_OP_NEG:
+   case CORE_OP_RED_AND:
+   case CORE_OP_RED_OR:
+   case CORE_OP_RED_XOR:
+   case CORE_OP_RED_NAND:
+   case CORE_OP_RED_NOR:
+   case CORE_OP_RED_XNOR:
+   case CORE_OP_ZEXT:
+   case CORE_OP_SEXT:
+   case CORE_OP_EXTRACT:
+      if (v->a >= 0)
+         APUSH(*out, v->a);
+      break;
+
+   case CORE_OP_AND:
+   case CORE_OP_OR:
+   case CORE_OP_XOR:
+   case CORE_OP_XNOR:
+   case CORE_OP_ADD:
+   case CORE_OP_SUB:
+   case CORE_OP_MUL:
+   case CORE_OP_DIV:
+   case CORE_OP_MOD:
+   case CORE_OP_SHL:
+   case CORE_OP_SHR:
+   case CORE_OP_ASHR:
+   case CORE_OP_EQ:
+   case CORE_OP_NEQ:
+   case CORE_OP_CEQ:
+   case CORE_OP_CNEQ:
+   case CORE_OP_LT:
+   case CORE_OP_LE:
+   case CORE_OP_GT:
+   case CORE_OP_GE:
+   case CORE_OP_LAND:
+   case CORE_OP_LOR:
+   case CORE_OP_CASE_MATCH:
+   case CORE_OP_DYN_EXTRACT:
+   case CORE_OP_PART_INSERT:
+   case CORE_OP_LATCH:
+      if (v->a >= 0) APUSH(*out, v->a);
+      if (v->b >= 0) APUSH(*out, v->b);
+      break;
+
+   case CORE_OP_MUX_IF:
+   case CORE_OP_TERNARY:
+      if (v->a >= 0) APUSH(*out, v->a);
+      if (v->b >= 0) APUSH(*out, v->b);
+      if (v->c >= 0) APUSH(*out, v->c);
+      break;
+
+   case CORE_OP_CONCAT:
+   case CORE_OP_CASE_SEL:
+   case CORE_OP_DYN_INSERT:
+      for (uint32_t k = 0; k < v->nargs; k++) {
+         const int32_t arg = r->arg_pool.items[v->arg_off + k];
+         if (arg >= 0)
+            APUSH(*out, arg);
+      }
+      break;
+   }
+}
+
+// Follow pure combinational buffer/extract chains (assign a = b; / a = b[lo+:])
+// to collapse identical clock and async-reset nets to their canonical source.
+static void resolve_signal_bit(core_region_t *r, int32_t *net_id, uint32_t *bit)
+{
+   int32_t nid = core_net_find(r, *net_id);
+   uint32_t b = *bit;
+   for (unsigned depth = 0; depth < 64; depth++) {
+      const core_net_t *net = &(r->nets.items[nid]);
+      if (!net_is_pure_comb(net))
+         break;
+      int32_t dv = net->driver_v;
+      bool advanced = false;
+      for (unsigned inner = 0; inner < 16 && dv >= 0; inner++) {
+         const core_vert_t *v = &(r->verts.items[dv]);
+         if (v->op == CORE_OP_NET_RD && v->a >= 0) {
+            const int32_t src_nid = core_net_find(r, v->a);
+            if (src_nid == nid || b >= r->nets.items[src_nid].width)
+               return;
+            nid = src_nid;
+            advanced = true;
+            break;
+         }
+         else if (v->op == CORE_OP_EXTRACT && v->a >= 0 && b < v->width) {
+            b += v->bit_lo;
+            dv = v->a;
+         }
+         else if (v->op == CORE_OP_ZEXT && v->a >= 0
+                  && b < r->verts.items[v->a].width) {
+            dv = v->a;
+         }
+         else if (v->op == CORE_OP_CONCAT) {
+            uint32_t pos = 0;
+            int32_t hit = -1;
+            uint32_t hit_b = 0;
+            for (int k = (int)v->nargs - 1; k >= 0; k--) {
+               const int32_t elem = r->arg_pool.items[v->arg_off + (uint32_t)k];
+               const uint32_t ew = r->verts.items[elem].width;
+               if (b >= pos && b < pos + ew) {
+                  hit = elem;
+                  hit_b = b - pos;
+                  break;
+               }
+               pos += ew;
+            }
+            if (hit < 0)
+               break;
+            dv = hit;
+            b = hit_b;
+         }
+         else if (v->op == CORE_OP_PART_INSERT) {
+            if (b >= v->bit_lo && b < v->bit_lo + v->ins_width && v->b >= 0) {
+               b -= v->bit_lo;
+               dv = v->b;
+            }
+            else if (v->a >= 0) {
+               dv = v->a;
+            }
+            else
+               break;
+         }
+         else
+            break;
+      }
+      if (!advanced)
+         break;
+   }
+   *net_id = nid;
+   *bit = b;
+}
+
+static void canonicalize_region_nets(core_region_t *r)
+{
+   for (unsigned i = 0; i < r->nets.count; i++)
+      r->nets.items[i].flags &= ~(CORE_NET_CLOCK | CORE_NET_ASYNC_RST);
+
+   for (unsigned i = 0; i < r->inputs.count; i++)
+      r->inputs.items[i] = core_net_find(r, r->inputs.items[i]);
+   for (unsigned i = 0; i < r->outputs.count; i++)
+      r->outputs.items[i] = core_net_find(r, r->outputs.items[i]);
+   for (unsigned i = 0; i < r->memories.count; i++)
+      r->memories.items[i] = core_net_find(r, r->memories.items[i]);
+
+   for (unsigned i = 0; i < r->ffs.count; i++) {
+      core_ff_t *ff = &(r->ffs.items[i]);
+      ff->net_id = core_net_find(r, ff->net_id);
+      resolve_signal_bit(r, &ff->clk_net, &ff->clk_bit);
+      r->nets.items[ff->clk_net].flags |= CORE_NET_CLOCK;
+      if (ff->rst_net >= 0) {
+         resolve_signal_bit(r, &ff->rst_net, &ff->rst_bit);
+         r->nets.items[ff->rst_net].flags |= CORE_NET_ASYNC_RST;
+      }
+   }
+   for (unsigned i = 0; i < r->latches.count; i++) {
+      core_latch_t *lt = &(r->latches.items[i]);
+      lt->net_id = core_net_find(r, lt->net_id);
+   }
+   for (unsigned i = 0; i < r->memwrs.count; i++) {
+      core_memwr_t *mw = &(r->memwrs.items[i]);
+      mw->mem_id = core_net_find(r, mw->mem_id);
+      resolve_signal_bit(r, &mw->clk_net, &mw->clk_bit);
+      r->nets.items[mw->clk_net].flags |= CORE_NET_CLOCK;
+   }
+   for (unsigned i = 0; i < r->verts.count; i++) {
+      core_vert_t *v = &(r->verts.items[i]);
+      if ((v->op == CORE_OP_NET_RD || v->op == CORE_OP_MEM_RD) && v->a >= 0)
+         v->a = core_net_find(r, v->a);
+   }
+}
+
+// Break static bit-slice false cycles on vector combinational nets:
+// If EXTRACT(src, lo, w) reads a pure combinational NET_RD whose driver is a
+// CONCAT, PART_INSERT, EXTRACT, or NET_RD and [lo, lo+w) lies completely within
+// one static slice, redirect EXTRACT directly to that slice.
+static uint32_t bypass_slice_extracts(core_region_t *r)
+{
+   uint32_t count = 0;
+   for (unsigned i = 0; i < r->verts.count; i++) {
+      core_vert_t *v = &(r->verts.items[i]);
+      if (v->op != CORE_OP_EXTRACT || v->a < 0)
+         continue;
+
+      int32_t src = v->a;
+      uint32_t lo = v->bit_lo;
+      const uint32_t w = v->width;
+      bool changed = false;
+
+      for (unsigned depth = 0; depth < 16; depth++) {
+         const core_vert_t *sv = &(r->verts.items[src]);
+         int32_t drv = src;
+         if (sv->op == CORE_OP_NET_RD && sv->a >= 0) {
+            const core_net_t *net = &(r->nets.items[sv->a]);
+            if (!net_is_pure_comb(net))
+               break;
+            drv = net->driver_v;
+            if (drv < 0 || drv == (int32_t)i)
+               break;
+         }
+
+         const core_vert_t *dv = &(r->verts.items[drv]);
+         if (dv->op == CORE_OP_CONCAT) {
+            // CONCAT args are MSB-first; scan from LSB (nargs-1) to MSB (0)
+            uint32_t pos = 0;
+            int32_t hit = -1;
+            uint32_t hit_lo = 0;
+            for (int k = (int)dv->nargs - 1; k >= 0; k--) {
+               const int32_t elem = r->arg_pool.items[dv->arg_off + (uint32_t)k];
+               const uint32_t ew = r->verts.items[elem].width;
+               if (lo >= pos && lo + w <= pos + ew) {
+                  hit = elem;
+                  hit_lo = lo - pos;
+                  break;
+               }
+               pos += ew;
+            }
+            if (hit >= 0 && hit != (int32_t)i) {
+               src = hit;
+               lo = hit_lo;
+               changed = true;
+               continue;
+            }
+            break;
+         }
+         else if (dv->op == CORE_OP_PART_INSERT) {
+            const uint32_t ins_lo = dv->bit_lo;
+            const uint32_t ins_hi = ins_lo + dv->ins_width;
+            if (lo >= ins_lo && lo + w <= ins_hi && dv->b >= 0 && dv->b != (int32_t)i) {
+               src = dv->b;
+               lo = lo - ins_lo;
+               changed = true;
+               continue;
+            }
+            else if ((lo + w <= ins_lo || lo >= ins_hi) && dv->a >= 0 && dv->a != (int32_t)i) {
+               src = dv->a;
+               changed = true;
+               continue;
+            }
+            break;
+         }
+         else if (dv->op == CORE_OP_EXTRACT && lo + w <= dv->width
+                  && dv->a >= 0 && dv->a != (int32_t)i) {
+            src = dv->a;
+            lo = dv->bit_lo + lo;
+            changed = true;
+            continue;
+         }
+         else if (dv->op == CORE_OP_NET_RD && drv != src && drv != (int32_t)i) {
+            src = drv;
+            changed = true;
+            continue;
+         }
+         break;
+      }
+
+      if (changed) {
+         v->a = src;
+         v->bit_lo = lo;
+         count++;
+      }
+   }
+   return count;
+}
+
+// Resolve pure combinational non-SCC NET_RD aliases to the producing vertex.
+static int32_t resolve_comb_vert(const core_region_t *r, const core_sched_t *s,
+                                 int32_t vid)
+{
+   for (unsigned depth = 0; depth < 64 && vid >= 0; depth++) {
+      const core_vert_t *v = &(r->verts.items[vid]);
+      if (v->op != CORE_OP_NET_RD || v->a < 0)
+         break;
+      const int32_t nid = v->a;
+      if (s->net_in_scc[nid])
+         break;
+      const core_net_t *net = &(r->nets.items[nid]);
+      if (!net_is_pure_comb(net))
+         break;
+      vid = net->driver_v;
+   }
+   return vid;
+}
+
+// Check if a latch's own en_v/d_v comb cone reads its own latch net (e.g.
+// partial-slice latch). If so, mark latch_self_read[nid] = 1 so Tarjan does
+// not treat it as a combinational cycle.
+static void detect_latch_self_reads(const core_region_t *r,
+                                    const int32_t *latch_of_net,
+                                    uint8_t *latch_self_read)
+{
+   if (r->latches.count == 0)
+      return;
+
+   const uint32_t nverts = r->verts.count;
+   uint32_t *seen = xcalloc_array(MAX(1u, nverts), sizeof(uint32_t));
+   uint32_t stamp = 0;
+   i32_list_t stack = AINIT;
+   i32_list_t deps = AINIT;
+
+   for (unsigned li = 0; li < r->latches.count; li++) {
+      const core_latch_t *lt = &(r->latches.items[li]);
+      const int32_t target_nid = lt->net_id;
+      stamp++;
+      ACLEAR(stack);
+      if (lt->en_v >= 0) APUSH(stack, lt->en_v);
+      if (lt->d_v >= 0)  APUSH(stack, lt->d_v);
+
+      while (stack.count > 0) {
+         const int32_t u = APOP(stack);
+         if (u < 0 || seen[u] == stamp)
+            continue;
+         seen[u] = stamp;
+
+         const core_vert_t *uv = &(r->verts.items[u]);
+         if (uv->op == CORE_OP_NET_RD && uv->a == target_nid) {
+            latch_self_read[target_nid] = 1;
+            break;
+         }
+         if (uv->op == CORE_OP_LATCH)
+            continue;
+
+         deps.count = 0;
+         collect_vert_deps(r, latch_of_net, latch_self_read, u, &deps);
+         for (unsigned k = 0; k < deps.count; k++) {
+            const int32_t d = deps.items[k];
+            if (d >= 0 && seen[d] != stamp)
+               APUSH(stack, d);
+         }
+      }
+   }
+
+   ACLEAR(stack);
+   ACLEAR(deps);
+   free(seen);
+}
+
+static uint32_t alloc_x_bit(core_sched_t *s)
+{
+   if (s->n_x_bits < CORE_XMASK_BITS)
+      return s->n_x_bits++;
+   return CORE_XMASK_BITS - 1;
+}
+
+static void add_vert_dep_xmask(const core_region_t *r, const core_sched_t *s,
+                               int32_t vid, uint64_t mask[CORE_XMASK_WORDS])
+{
+   const int32_t rv = resolve_comb_vert(r, s, vid);
+   if (rv < 0)
+      return;
+   const core_vert_t *v = &(r->verts.items[rv]);
+   if (v->op == CORE_OP_CONST)
+      return;
+   if (v->op == CORE_OP_NET_RD && v->a >= 0) {
+      const uint32_t xb = s->net_x_bit[v->a];
+      if (xb != CORE_NO_SLOT)
+         core_xmask_set(mask, xb);
+      else
+         core_xmask_set(mask, s->undriven_x_bit);
+      return;
+   }
+   const uint32_t xb = s->vert_x_bit[rv];
+   if (xb != CORE_NO_SLOT)
+      core_xmask_set(mask, xb);
+}
+
+typedef struct {
+   int32_t  v;
+   uint32_t edge_i;
+} tarjan_frame_t;
+
+bool svcore_schedule_region(core_region_t *r)
+{
+   assert(r != NULL);
+   if (r->sched != NULL) {
+      svcore_sched_free(r->sched);
+      r->sched = NULL;
+   }
+
+   const uint64_t t0 = get_timestamp_us();
+
+   core_sched_t *s = xcalloc(sizeof(core_sched_t));
+   r->sched = s;
+
+   canonicalize_region_nets(r);
+
+   const uint32_t nnets = r->nets.count;
+   const uint32_t nverts = r->verts.count;
+   const uint32_t nmems = r->memories.count;
+   const uint32_t nmemwrs = r->memwrs.count;
+
+   s->net_slot = xmalloc_array(MAX(1u, nnets), sizeof(uint32_t));
+   s->vert_slot = xmalloc_array(MAX(1u, nverts), sizeof(uint32_t));
+   s->vert_part = xmalloc_array(MAX(1u, nverts), sizeof(int32_t));
+   s->net_in_scc = xcalloc_array(MAX(1u, nnets), sizeof(uint8_t));
+   s->net_x_bit = xmalloc_array(MAX(1u, nnets), sizeof(uint32_t));
+   s->vert_x_bit = xmalloc_array(MAX(1u, nverts), sizeof(uint32_t));
+   s->mem_idx_of_net = xmalloc_array(MAX(1u, nnets), sizeof(uint32_t));
+   s->mem_x_bit = xmalloc_array(MAX(1u, nmems), sizeof(uint32_t));
+   s->memwr_next_off = xcalloc_array(MAX(1u, nmemwrs), sizeof(uint32_t));
+
+   for (uint32_t i = 0; i < nnets; i++) {
+      s->net_slot[i] = CORE_NO_SLOT;
+      s->net_x_bit[i] = CORE_NO_SLOT;
+      s->mem_idx_of_net[i] = CORE_NO_SLOT;
+   }
+   for (uint32_t i = 0; i < nverts; i++) {
+      s->vert_slot[i] = CORE_NO_SLOT;
+      s->vert_part[i] = -1;
+      s->vert_x_bit[i] = CORE_NO_SLOT;
+   }
+   for (uint32_t i = 0; i < nmems; i++) {
+      s->mem_idx_of_net[r->memories.items[i]] = i;
+      s->mem_x_bit[i] = CORE_NO_SLOT;
+   }
+
+   // Verify no canonical net has unmerged slice_wrs
+   for (uint32_t i = 0; i < nnets; i++) {
+      const core_net_t *net = &(r->nets.items[i]);
+      if (net->alias_to < 0 && net->slice_wrs.count > 0 && net->driver_v < 0) {
+         s->failed = true;
+         s->fail_reason = "unmerged slice_wrs on comb net";
+         s->sched_us = get_timestamp_us() - t0;
+         return false;
+      }
+   }
+
+   // Map latch net_id -> latch vert_id
+   int32_t *latch_of_net LOCAL = xmalloc_array(MAX(1u, nnets), sizeof(int32_t));
+   for (uint32_t i = 0; i < nnets; i++)
+      latch_of_net[i] = -1;
+   for (unsigned i = 0; i < r->latches.count; i++)
+      latch_of_net[r->latches.items[i].net_id] = r->latches.items[i].vert_id;
+
+   // Step 1: Break bit-slice false cycles on vector comb nets
+   s->n_bypassed_extracts = bypass_slice_extracts(r);
+
+   // Detect self-reading latches (rare partial-slice latch)
+   uint8_t *latch_self_read LOCAL = xcalloc_array(MAX(1u, nnets), sizeof(uint8_t));
+   detect_latch_self_reads(r, latch_of_net, latch_self_read);
+
+   // Step 2: Reachability / liveness DFS from all region roots
+   uint8_t *live LOCAL = xcalloc_array(MAX(1u, nverts), sizeof(uint8_t));
+   A(int32_t) work = AINIT;
+
+   for (uint32_t i = 0; i < nnets; i++) {
+      const core_net_t *net = &(r->nets.items[i]);
+      if (net->alias_to >= 0)
+         continue;
+      if ((net->flags & (CORE_NET_OUTPUT | CORE_NET_MATERIALISED
+                         | CORE_NET_CLOCK | CORE_NET_ASYNC_RST)) != 0
+          && net_is_pure_comb(net)) {
+         APUSH(work, net->driver_v);
+      }
+   }
+   for (unsigned i = 0; i < r->ffs.count; i++) {
+      const core_ff_t *ff = &(r->ffs.items[i]);
+      if (ff->d_v >= 0)       APUSH(work, ff->d_v);
+      if (ff->en_v >= 0)      APUSH(work, ff->en_v);
+      if (ff->rst_val_v >= 0) APUSH(work, ff->rst_val_v);
+   }
+   for (unsigned i = 0; i < r->latches.count; i++)
+      APUSH(work, r->latches.items[i].vert_id);
+   for (unsigned i = 0; i < r->memwrs.count; i++) {
+      const core_memwr_t *mw = &(r->memwrs.items[i]);
+      if (mw->en_v >= 0)   APUSH(work, mw->en_v);
+      if (mw->addr_v >= 0) APUSH(work, mw->addr_v);
+      if (mw->data_v >= 0) APUSH(work, mw->data_v);
+   }
+
+   i32_list_t deps = AINIT;
+   while (work.count > 0) {
+      const int32_t u = APOP(work);
+      if (u < 0 || live[u])
+         continue;
+      live[u] = 1;
+      s->n_live_verts++;
+
+      if (r->verts.items[u].op == CORE_OP_OPAQUE) {
+         s->failed = true;
+         s->fail_reason = "live opaque vertex";
+         ACLEAR(work);
+         ACLEAR(deps);
+         s->sched_us = get_timestamp_us() - t0;
+         return false;
+      }
+
+      deps.count = 0;
+      collect_vert_deps(r, latch_of_net, latch_self_read, u, &deps);
+      for (unsigned k = 0; k < deps.count; k++) {
+         const int32_t d = deps.items[k];
+         if (d >= 0 && !live[d])
+            APUSH(work, d);
+      }
+   }
+   ACLEAR(work);
+
+   // Build flat CSR adjacency list over live vertices for iterative Tarjan
+   uint32_t *adj_off LOCAL = xcalloc_array(nverts + 1u, sizeof(uint32_t));
+   A(int32_t) adj_dst = AINIT;
+   ARESERVE(adj_dst, s->n_live_verts * 2u + 16u);
+   for (uint32_t u = 0; u < nverts; u++) {
+      adj_off[u] = adj_dst.count;
+      if (!live[u])
+         continue;
+      deps.count = 0;
+      collect_vert_deps(r, latch_of_net, latch_self_read, (int32_t)u, &deps);
+      for (unsigned k = 0; k < deps.count; k++) {
+         const int32_t d = deps.items[k];
+         if (d >= 0 && live[d])
+            APUSH(adj_dst, d);
+      }
+   }
+   adj_off[nverts] = adj_dst.count;
+   ACLEAR(deps);
+
+   // Step 3: Iterative Tarjan's SCC algorithm
+   // Emits SCCs in valid execution order (dependencies BEFORE dependents).
+   int32_t *disc LOCAL = xmalloc_array(MAX(1u, nverts), sizeof(int32_t));
+   int32_t *low LOCAL = xmalloc_array(MAX(1u, nverts), sizeof(int32_t));
+   uint8_t *on_stack LOCAL = xcalloc_array(MAX(1u, nverts), sizeof(uint8_t));
+   for (uint32_t i = 0; i < nverts; i++)
+      disc[i] = -1;
+
+   A(int32_t) tstack = AINIT;
+   A(tarjan_frame_t) callstack = AINIT;
+   A(int32_t) scc_verts = AINIT;
+   A(uint32_t) scc_off = AINIT;
+   A(uint8_t) scc_nontrivial = AINIT;
+
+   int32_t timer = 0;
+   for (uint32_t root = 0; root < nverts; root++) {
+      if (!live[root] || disc[root] >= 0)
+         continue;
+
+      disc[root] = low[root] = timer++;
+      APUSH(tstack, (int32_t)root);
+      on_stack[root] = 1;
+      tarjan_frame_t f0 = { .v = (int32_t)root, .edge_i = adj_off[root] };
+      APUSH(callstack, f0);
+
+      while (callstack.count > 0) {
+         tarjan_frame_t *fr = &(callstack.items[callstack.count - 1]);
+         const int32_t v = fr->v;
+         const uint32_t end = adj_off[v + 1];
+
+         if (fr->edge_i < end) {
+            const int32_t w = adj_dst.items[fr->edge_i++];
+            if (disc[w] < 0) {
+               disc[w] = low[w] = timer++;
+               APUSH(tstack, w);
+               on_stack[w] = 1;
+               tarjan_frame_t fn = { .v = w, .edge_i = adj_off[w] };
+               APUSH(callstack, fn);
+            }
+            else if (on_stack[w] && disc[w] < low[v]) {
+               low[v] = disc[w];
+            }
+         }
+         else {
+            callstack.count--;
+            if (callstack.count > 0) {
+               const int32_t pv = callstack.items[callstack.count - 1].v;
+               if (low[v] < low[pv])
+                  low[pv] = low[v];
+            }
+
+            if (low[v] == disc[v]) {
+               const uint32_t start = scc_verts.count;
+               APUSH(scc_off, start);
+               while (true) {
+                  const int32_t w = APOP(tstack);
+                  on_stack[w] = 0;
+                  APUSH(scc_verts, w);
+                  if (w == v)
+                     break;
+               }
+               const uint32_t sz = scc_verts.count - start;
+               bool nontriv = (sz > 1);
+               if (!nontriv && sz == 1) {
+                  // Check self-loop
+                  for (uint32_t ei = adj_off[v]; ei < adj_off[v + 1]; ei++) {
+                     if (adj_dst.items[ei] == v) {
+                        nontriv = true;
+                        break;
+                     }
+                  }
+               }
+               APUSH(scc_nontrivial, nontriv ? 1 : 0);
+
+               if (nontriv) {
+                  s->n_sccs++;
+                  if (sz > s->max_scc_size)
+                     s->max_scc_size = sz;
+                  if (sz > CORE_SCC_MAX_SIZE) {
+                     s->failed = true;
+                     s->fail_reason = "large combinational SCC (>64 vertices)";
+                  }
+                  else {
+                     for (uint32_t k = start; k < scc_verts.count; k++) {
+                        const core_vert_t *sv = &(r->verts.items[scc_verts.items[k]]);
+                        if (sv->op == CORE_OP_NET_RD && sv->a >= 0)
+                           s->net_in_scc[sv->a] = 1;
+                     }
+                  }
+               }
+            }
+         }
+      }
+   }
+   APUSH(scc_off, scc_verts.count);
+
+   ACLEAR(tstack);
+   ACLEAR(callstack);
+   ACLEAR(adj_dst);
+
+   if (s->failed) {
+      ACLEAR(scc_verts);
+      ACLEAR(scc_off);
+      ACLEAR(scc_nontrivial);
+      s->sched_us = get_timestamp_us() - t0;
+      return false;
+   }
+
+   // Step 4: JIT-IR-budgeted partitioning of topological SCC stream
+   const uint32_t nsccs = scc_nontrivial.count;
+   int32_t open_part_id = -1;
+
+   for (uint32_t si = 0; si < nsccs; si++) {
+      const uint32_t lo_i = scc_off.items[si];
+      const uint32_t hi_i = scc_off.items[si + 1];
+      const uint32_t sz = hi_i - lo_i;
+      const bool is_scc = scc_nontrivial.items[si] != 0;
+
+      // Single latch vertex -> emit as latch step
+      if (!is_scc && sz == 1
+          && r->verts.items[scc_verts.items[lo_i]].op == CORE_OP_LATCH) {
+         open_part_id = -1;
+         const int32_t l_idx = r->verts.items[scc_verts.items[lo_i]].aux_id;
+         assert(l_idx >= 0);
+
+         // Batch consecutive independent latches at the same topological level
+         if (s->steps.count > 0
+             && s->steps.items[s->steps.count - 1].kind == CORE_STEP_LATCH) {
+            core_latch_step_t *ls =
+               &(s->latch_steps.items[s->steps.items[s->steps.count - 1].idx]);
+            APUSH(ls->latch_ids, l_idx);
+         }
+         else {
+            const uint32_t lid = s->latch_steps.count;
+            core_latch_step_t ls = { .id = lid };
+            APUSH(ls.latch_ids, l_idx);
+            APUSH(s->latch_steps, ls);
+            core_step_t st = { .kind = CORE_STEP_LATCH, .idx = lid };
+            APUSH(s->steps, st);
+         }
+         continue;
+      }
+
+      // Non-trivial small comb SCC -> dedicated fixpoint partition
+      if (is_scc) {
+         open_part_id = -1;
+         const uint32_t pid = s->comb_parts.count;
+         core_comb_part_t cp = { .id = pid, .is_scc = true };
+         // Place NET_RD vertices first, then all non-NET_RD expressions
+         for (uint32_t k = lo_i; k < hi_i; k++) {
+            const int32_t vid = scc_verts.items[k];
+            if (r->verts.items[vid].op == CORE_OP_NET_RD) {
+               APUSH(cp.verts, vid);
+               s->vert_part[vid] = (int32_t)pid;
+               cp.est_irs += est_vert_irs(r, &(r->verts.items[vid]));
+            }
+         }
+         for (uint32_t k = lo_i; k < hi_i; k++) {
+            const int32_t vid = scc_verts.items[k];
+            const core_op_t op = r->verts.items[vid].op;
+            if (op == CORE_OP_NET_RD || op == CORE_OP_CONST)
+               continue;
+            if (op == CORE_OP_LATCH) {
+               // Should not occur in comb SCC (self-reads were broken above),
+               // but handle safely by failing back to svsim if a multi-vert
+               // latch feedback loop appears.
+               s->failed = true;
+               s->fail_reason = "latch inside multi-vertex comb SCC";
+               ACLEAR(cp.verts);
+               ACLEAR(scc_verts);
+               ACLEAR(scc_off);
+               ACLEAR(scc_nontrivial);
+               s->sched_us = get_timestamp_us() - t0;
+               return false;
+            }
+            APUSH(cp.verts, vid);
+            s->vert_part[vid] = (int32_t)pid;
+            cp.est_irs += est_vert_irs(r, &(r->verts.items[vid]));
+         }
+         // Loop overhead for SCC
+         cp.est_irs += 64u + 16u * cp.verts.count;
+         APUSH(s->comb_parts, cp);
+         core_step_t st = { .kind = CORE_STEP_SCC, .idx = pid };
+         APUSH(s->steps, st);
+         continue;
+      }
+
+      // Acyclic singleton combinational vertex
+      const int32_t vid = scc_verts.items[lo_i];
+      const core_vert_t *v = &(r->verts.items[vid]);
+      if (v->op == CORE_OP_CONST)
+         continue;
+      if (v->op == CORE_OP_NET_RD && v->a >= 0
+          && net_is_pure_comb(&(r->nets.items[v->a]))
+          && !s->net_in_scc[v->a]) {
+         // Pure combinational alias wire — zero MIR instructions!
+         continue;
+      }
+
+      const uint32_t w = est_vert_irs(r, v);
+      if (open_part_id >= 0) {
+         const core_comb_part_t *cur = &(s->comb_parts.items[open_part_id]);
+         if (cur->verts.count > 0 && cur->est_irs + w > CORE_PART_TARGET_IRS)
+            open_part_id = -1;
+      }
+
+      if (open_part_id < 0) {
+         open_part_id = (int32_t)s->comb_parts.count;
+         core_comb_part_t cp = { .id = (uint32_t)open_part_id, .is_scc = false };
+         APUSH(s->comb_parts, cp);
+         core_step_t st = { .kind = CORE_STEP_COMB, .idx = (uint32_t)open_part_id };
+         APUSH(s->steps, st);
+      }
+
+      core_comb_part_t *cur = &(s->comb_parts.items[open_part_id]);
+      APUSH(cur->verts, vid);
+      s->vert_part[vid] = open_part_id;
+      cur->est_irs += w;
+   }
+
+   ACLEAR(scc_verts);
+   ACLEAR(scc_off);
+   ACLEAR(scc_nontrivial);
+
+   // Step 5: Clock & Async-Reset Domain Grouping + Bank Chunking
+   for (unsigned i = 0; i < r->ffs.count; i++) {
+      const core_ff_t *ff = &(r->ffs.items[i]);
+      int32_t dom_id = -1;
+      for (unsigned d = 0; d < s->clk_domains.count; d++) {
+         const core_clk_domain_t *cd = &(s->clk_domains.items[d]);
+         if (cd->clk_net == ff->clk_net && cd->clk_bit == ff->clk_bit
+             && cd->clk_edge == ff->clk_edge) {
+            dom_id = (int32_t)d;
+            break;
+         }
+      }
+      if (dom_id < 0) {
+         dom_id = (int32_t)s->clk_domains.count;
+         core_clk_domain_t cd = {
+            .id         = (uint32_t)dom_id,
+            .clk_net    = ff->clk_net,
+            .clk_bit    = ff->clk_bit,
+            .clk_edge   = ff->clk_edge,
+            .is_derived = !(r->nets.items[ff->clk_net].flags & CORE_NET_INPUT),
+         };
+         APUSH(s->clk_domains, cd);
+      }
+      APUSH(s->clk_domains.items[dom_id].ff_ids, (int32_t)i);
+
+      if (ff->rst_net >= 0) {
+         int32_t rdom_id = -1;
+         for (unsigned d = 0; d < s->arst_domains.count; d++) {
+            const core_arst_domain_t *ad = &(s->arst_domains.items[d]);
+            if (ad->rst_net == ff->rst_net && ad->rst_bit == ff->rst_bit
+                && ad->rst_edge == ff->rst_edge) {
+               rdom_id = (int32_t)d;
+               break;
+            }
+         }
+         if (rdom_id < 0) {
+            rdom_id = (int32_t)s->arst_domains.count;
+            core_arst_domain_t ad = {
+               .id         = (uint32_t)rdom_id,
+               .rst_net    = ff->rst_net,
+               .rst_bit    = ff->rst_bit,
+               .rst_edge   = ff->rst_edge,
+               .is_derived = !(r->nets.items[ff->rst_net].flags & CORE_NET_INPUT),
+            };
+            APUSH(s->arst_domains, ad);
+         }
+         APUSH(s->arst_domains.items[rdom_id].ff_ids, (int32_t)i);
+      }
+   }
+
+   for (unsigned i = 0; i < r->memwrs.count; i++) {
+      const core_memwr_t *mw = &(r->memwrs.items[i]);
+      int32_t dom_id = -1;
+      for (unsigned d = 0; d < s->clk_domains.count; d++) {
+         const core_clk_domain_t *cd = &(s->clk_domains.items[d]);
+         if (cd->clk_net == mw->clk_net && cd->clk_bit == mw->clk_bit
+             && cd->clk_edge == mw->clk_edge) {
+            dom_id = (int32_t)d;
+            break;
+         }
+      }
+      if (dom_id < 0) {
+         dom_id = (int32_t)s->clk_domains.count;
+         core_clk_domain_t cd = {
+            .id         = (uint32_t)dom_id,
+            .clk_net    = mw->clk_net,
+            .clk_bit    = mw->clk_bit,
+            .clk_edge   = mw->clk_edge,
+            .is_derived = !(r->nets.items[mw->clk_net].flags & CORE_NET_INPUT),
+         };
+         APUSH(s->clk_domains, cd);
+      }
+      APUSH(s->clk_domains.items[dom_id].memwr_ids, (int32_t)i);
+   }
+
+   // Chunk FFs and memwrs per clock domain into JIT-IR-budgeted banks
+   for (unsigned d = 0; d < s->clk_domains.count; d++) {
+      core_clk_domain_t *cd = &(s->clk_domains.items[d]);
+
+      // FF banks
+      int32_t cur_bank = -1;
+      for (unsigned i = 0; i < cd->ff_ids.count; i++) {
+         const int32_t fi = cd->ff_ids.items[i];
+         const core_ff_t *ff = &(r->ffs.items[fi]);
+         const uint32_t nw = core_nwords(r->nets.items[ff->net_id].width);
+         const uint32_t w = 24u * nw + (ff->en_v >= 0 ? 10u : 0u)
+            + (ff->rst_net >= 0 ? 12u : 0u);
+
+         if (cur_bank >= 0) {
+            const core_ff_bank_t *bk = &(s->ff_banks.items[cur_bank]);
+            if (bk->ff_ids.count >= CORE_FF_BANK_MAX_FFS
+                || (bk->ff_ids.count > 0 && bk->est_irs + w > CORE_FF_BANK_MAX_IRS))
+               cur_bank = -1;
+         }
+         if (cur_bank < 0) {
+            cur_bank = (int32_t)s->ff_banks.count;
+            core_ff_bank_t bk = { .id = (uint32_t)cur_bank, .clk_dom_id = d };
+            APUSH(s->ff_banks, bk);
+            APUSH(cd->ff_bank_ids, (uint32_t)cur_bank);
+         }
+         core_ff_bank_t *bk = &(s->ff_banks.items[cur_bank]);
+         APUSH(bk->ff_ids, fi);
+         bk->est_irs += w;
+      }
+
+      // Memwr banks
+      int32_t cur_mwb = -1;
+      for (unsigned i = 0; i < cd->memwr_ids.count; i++) {
+         const int32_t mi = cd->memwr_ids.items[i];
+         const core_memwr_t *mw = &(r->memwrs.items[mi]);
+         const uint32_t nw = core_nwords(mw->bit_width);
+         const uint32_t w = 36u + 12u * nw;
+
+         if (cur_mwb >= 0) {
+            const core_memwr_bank_t *mb = &(s->mw_banks.items[cur_mwb]);
+            if (mb->memwr_ids.count >= CORE_FF_BANK_MAX_FFS
+                || (mb->memwr_ids.count > 0 && mb->est_irs + w > CORE_FF_BANK_MAX_IRS))
+               cur_mwb = -1;
+         }
+         if (cur_mwb < 0) {
+            cur_mwb = (int32_t)s->mw_banks.count;
+            core_memwr_bank_t mb = { .id = (uint32_t)cur_mwb, .clk_dom_id = d };
+            APUSH(s->mw_banks, mb);
+            APUSH(cd->mw_bank_ids, (uint32_t)cur_mwb);
+         }
+         core_memwr_bank_t *mb = &(s->mw_banks.items[cur_mwb]);
+         APUSH(mb->memwr_ids, mi);
+         mb->est_irs += w;
+      }
+   }
+
+   // Chunk async-reset domains into JIT-IR-budgeted banks
+   for (unsigned d = 0; d < s->arst_domains.count; d++) {
+      core_arst_domain_t *ad = &(s->arst_domains.items[d]);
+      int32_t cur_ab = -1;
+      for (unsigned i = 0; i < ad->ff_ids.count; i++) {
+         const int32_t fi = ad->ff_ids.items[i];
+         const core_ff_t *ff = &(r->ffs.items[fi]);
+         const uint32_t nw = core_nwords(r->nets.items[ff->net_id].width);
+         const uint32_t w = 16u * nw;
+
+         if (cur_ab >= 0) {
+            const core_arst_bank_t *ab = &(s->arst_banks.items[cur_ab]);
+            if (ab->ff_ids.count >= CORE_FF_BANK_MAX_FFS
+                || (ab->ff_ids.count > 0 && ab->est_irs + w > CORE_FF_BANK_MAX_IRS))
+               cur_ab = -1;
+         }
+         if (cur_ab < 0) {
+            cur_ab = (int32_t)s->arst_banks.count;
+            core_arst_bank_t ab = { .id = (uint32_t)cur_ab, .arst_dom_id = d };
+            APUSH(s->arst_banks, ab);
+            APUSH(ad->bank_ids, (uint32_t)cur_ab);
+         }
+         core_arst_bank_t *ab = &(s->arst_banks.items[cur_ab]);
+         APUSH(ab->ff_ids, fi);
+         ab->est_irs += w;
+      }
+   }
+
+   // Step 6: Schedule-order flat state & next layout
+   // 6a. Primary inputs
+   for (unsigned i = 0; i < r->inputs.count; i++) {
+      const int32_t nid = r->inputs.items[i];
+      if (s->net_slot[nid] == CORE_NO_SLOT) {
+         s->net_slot[nid] = s->n_state_words;
+         s->n_state_words += core_nwords(r->nets.items[nid].width);
+      }
+   }
+
+   // 6b. FF banks (strictly contiguous per bank in state_a/b and next_a/b!)
+   for (unsigned b = 0; b < s->ff_banks.count; b++) {
+      core_ff_bank_t *bk = &(s->ff_banks.items[b]);
+      bk->state_off = s->n_state_words;
+      bk->next_off = s->n_next_words;
+      for (unsigned i = 0; i < bk->ff_ids.count; i++) {
+         const int32_t nid = r->ffs.items[bk->ff_ids.items[i]].net_id;
+         const uint32_t nw = core_nwords(r->nets.items[nid].width);
+         if (s->net_slot[nid] == CORE_NO_SLOT) {
+            s->net_slot[nid] = s->n_state_words;
+            s->n_state_words += nw;
+         }
+         s->n_next_words += nw;
+      }
+      bk->nwords = s->n_next_words - bk->next_off;
+   }
+
+   // 6c. Latches
+   for (unsigned i = 0; i < r->latches.count; i++) {
+      const int32_t nid = r->latches.items[i].net_id;
+      if (s->net_slot[nid] == CORE_NO_SLOT) {
+         s->net_slot[nid] = s->n_state_words;
+         s->n_state_words += core_nwords(r->nets.items[nid].width);
+      }
+   }
+
+   // 6d. Outputs, Materialised, Clocks, Async Resets, SCC-breaking nets,
+   //     and undriven non-mem nets read by live NET_RD vertices
+   for (uint32_t nid = 0; nid < nnets; nid++) {
+      const core_net_t *net = &(r->nets.items[nid]);
+      if (net->alias_to >= 0 || net->is_mem)
+         continue;
+      if (s->net_slot[nid] != CORE_NO_SLOT)
+         continue;
+      const bool need =
+         ((net->flags & (CORE_NET_OUTPUT | CORE_NET_MATERIALISED
+                         | CORE_NET_CLOCK | CORE_NET_ASYNC_RST)) != 0)
+         || s->net_in_scc[nid] != 0
+         || (net->driver_v < 0 && net->rd_vert >= 0 && live[net->rd_vert]);
+      if (need) {
+         s->net_slot[nid] = s->n_state_words;
+         s->n_state_words += core_nwords(net->width);
+      }
+   }
+
+   // Also check live NET_RD vertices referencing undriven nets whose rd_vert
+   // was not cached (defensive)
+   for (uint32_t vid = 0; vid < nverts; vid++) {
+      if (!live[vid])
+         continue;
+      const core_vert_t *v = &(r->verts.items[vid]);
+      if (v->op == CORE_OP_NET_RD && v->a >= 0) {
+         const int32_t nid = v->a;
+         const core_net_t *net = &(r->nets.items[nid]);
+         if (!net->is_mem && !net_is_pure_comb(net)
+             && s->net_slot[nid] == CORE_NO_SLOT) {
+            s->net_slot[nid] = s->n_state_words;
+            s->n_state_words += core_nwords(net->width);
+         }
+      }
+   }
+
+   // 6e. Memwr latch buffer slots in next_a[] / next_b[]
+   for (unsigned i = 0; i < r->memwrs.count; i++) {
+      s->memwr_next_off[i] = s->n_next_words;
+      s->n_next_words += 2u + core_nwords(r->memwrs.items[i].bit_width);
+   }
+
+   // 6f. Attach slotted combinational nets to the partition that writes them
+   for (uint32_t nid = 0; nid < nnets; nid++) {
+      const core_net_t *net = &(r->nets.items[nid]);
+      if (net->alias_to >= 0 || s->net_slot[nid] == CORE_NO_SLOT)
+         continue;
+      if (!net_is_pure_comb(net))
+         continue;
+
+      const int32_t drv = resolve_comb_vert(r, s, net->driver_v);
+      int32_t target_part = -1;
+      if (drv >= 0 && s->vert_part[drv] >= 0) {
+         target_part = s->vert_part[drv];
+      }
+      else {
+         // Driver is a CONST or state-boundary NET_RD not placed in a comb part.
+         // Ensure partition 0 exists (or a partition after the latch if latch).
+         if (s->comb_parts.count == 0) {
+            core_comb_part_t cp = { .id = 0, .is_scc = false };
+            APUSH(s->comb_parts, cp);
+            core_step_t st = { .kind = CORE_STEP_COMB, .idx = 0 };
+            APUSH(s->steps, st);
+         }
+         target_part = 0;
+         if (drv >= 0 && r->verts.items[drv].op == CORE_OP_NET_RD
+             && r->verts.items[drv].a >= 0
+             && (r->nets.items[r->verts.items[drv].a].flags & CORE_NET_LATCH)) {
+            // Must write after the latch step; use last comb part or create one
+            if (s->steps.count > 0
+                && s->steps.items[s->steps.count - 1].kind == CORE_STEP_COMB) {
+               target_part = (int32_t)s->steps.items[s->steps.count - 1].idx;
+            }
+            else {
+               const uint32_t pid = s->comb_parts.count;
+               core_comb_part_t cp = { .id = pid, .is_scc = false };
+               APUSH(s->comb_parts, cp);
+               core_step_t st = { .kind = CORE_STEP_COMB, .idx = pid };
+               APUSH(s->steps, st);
+               target_part = (int32_t)pid;
+            }
+         }
+      }
+
+      core_comb_part_t *cp = &(s->comb_parts.items[target_part]);
+      APUSH(cp->out_nets, (int32_t)nid);
+      cp->est_irs += 6u * core_nwords(net->width);
+
+      // Share slot with driver vertex if it has matching width & no slot yet
+      if (drv >= 0 && s->vert_part[drv] == target_part
+          && r->verts.items[drv].op != CORE_OP_CONST
+          && r->verts.items[drv].op != CORE_OP_NET_RD
+          && s->vert_slot[drv] == CORE_NO_SLOT
+          && r->verts.items[drv].width == net->width) {
+         s->vert_slot[drv] = s->net_slot[nid];
+      }
+
+      if (s->net_in_scc[nid] && cp->is_scc) {
+         const uint32_t nw = core_nwords(net->width);
+         for (uint32_t w = 0; w < nw; w++)
+            APUSH(cp->scc_slots, (int32_t)(s->net_slot[nid] + w));
+      }
+   }
+
+   // 6g. Identify cross-partition and sink-consumed vertices needing state slots
+   uint8_t *need_vslot LOCAL = xcalloc_array(MAX(1u, nverts), sizeof(uint8_t));
+   i32_list_t op_deps = AINIT;
+
+   // Map vertex -> index within its partition (for SCC back-edge detection)
+   int32_t *pos_in_part LOCAL = xmalloc_array(MAX(1u, nverts), sizeof(int32_t));
+   for (uint32_t i = 0; i < nverts; i++)
+      pos_in_part[i] = -1;
+   for (unsigned p = 0; p < s->comb_parts.count; p++) {
+      const core_comb_part_t *cp = &(s->comb_parts.items[p]);
+      for (unsigned i = 0; i < cp->verts.count; i++)
+         pos_in_part[cp->verts.items[i]] = (int32_t)i;
+   }
+
+   for (unsigned p = 0; p < s->comb_parts.count; p++) {
+      const core_comb_part_t *cp = &(s->comb_parts.items[p]);
+      for (unsigned i = 0; i < cp->verts.count; i++) {
+         const int32_t vid = cp->verts.items[i];
+         op_deps.count = 0;
+         collect_vert_deps(r, latch_of_net, latch_self_read, vid, &op_deps);
+         for (unsigned k = 0; k < op_deps.count; k++) {
+            const int32_t rv = resolve_comb_vert(r, s, op_deps.items[k]);
+            if (rv < 0)
+               continue;
+            const core_op_t rop = r->verts.items[rv].op;
+            if (rop == CORE_OP_CONST || rop == CORE_OP_NET_RD
+                || rop == CORE_OP_LATCH)
+               continue;
+            if (s->vert_part[rv] != (int32_t)p) {
+               need_vslot[rv] = 1;
+            }
+            else if (cp->is_scc && pos_in_part[rv] >= (int32_t)i) {
+               // Back-edge inside SCC not going through a NET_RD
+               need_vslot[rv] = 1;
+            }
+         }
+      }
+   }
+   ACLEAR(op_deps);
+
+   // Sinks: FFs, latches, memwrs
+   for (unsigned i = 0; i < r->ffs.count; i++) {
+      const core_ff_t *ff = &(r->ffs.items[i]);
+      const int32_t sinks[3] = { ff->d_v, ff->en_v, ff->rst_val_v };
+      for (int k = 0; k < 3; k++) {
+         const int32_t rv = resolve_comb_vert(r, s, sinks[k]);
+         if (rv >= 0 && r->verts.items[rv].op != CORE_OP_CONST
+             && r->verts.items[rv].op != CORE_OP_NET_RD
+             && r->verts.items[rv].op != CORE_OP_LATCH)
+            need_vslot[rv] = 1;
+      }
+   }
+   for (unsigned i = 0; i < r->latches.count; i++) {
+      const core_latch_t *lt = &(r->latches.items[i]);
+      const int32_t sinks[2] = { lt->en_v, lt->d_v };
+      for (int k = 0; k < 2; k++) {
+         const int32_t rv = resolve_comb_vert(r, s, sinks[k]);
+         if (rv >= 0 && r->verts.items[rv].op != CORE_OP_CONST
+             && r->verts.items[rv].op != CORE_OP_NET_RD
+             && r->verts.items[rv].op != CORE_OP_LATCH)
+            need_vslot[rv] = 1;
+      }
+   }
+   for (unsigned i = 0; i < r->memwrs.count; i++) {
+      const core_memwr_t *mw = &(r->memwrs.items[i]);
+      const int32_t sinks[3] = { mw->en_v, mw->addr_v, mw->data_v };
+      for (int k = 0; k < 3; k++) {
+         const int32_t rv = resolve_comb_vert(r, s, sinks[k]);
+         if (rv >= 0 && r->verts.items[rv].op != CORE_OP_CONST
+             && r->verts.items[rv].op != CORE_OP_NET_RD
+             && r->verts.items[rv].op != CORE_OP_LATCH)
+            need_vslot[rv] = 1;
+      }
+   }
+
+   // Allocate state slots for cross-partition/sink vertices in schedule order
+   for (unsigned p = 0; p < s->comb_parts.count; p++) {
+      core_comb_part_t *cp = &(s->comb_parts.items[p]);
+      for (unsigned i = 0; i < cp->verts.count; i++) {
+         const int32_t vid = cp->verts.items[i];
+         const core_vert_t *v = &(r->verts.items[vid]);
+         if (v->op == CORE_OP_NET_RD)
+            continue;
+         if (need_vslot[vid]) {
+            if (s->vert_slot[vid] == CORE_NO_SLOT) {
+               const uint32_t nw = core_nwords(v->width);
+               s->vert_slot[vid] = s->n_state_words;
+               s->n_state_words += nw;
+               cp->est_irs += 6u * nw;
+               if (cp->is_scc) {
+                  for (uint32_t w = 0; w < nw; w++)
+                     APUSH(cp->scc_slots, (int32_t)(s->vert_slot[vid] + w));
+               }
+            }
+            s->n_slot_verts++;
+         }
+         else if (s->vert_slot[vid] != CORE_NO_SLOT) {
+            s->n_slot_verts++;
+         }
+         else {
+            s->n_ssa_verts++;
+         }
+      }
+      if (cp->est_irs > s->max_part_est_irs)
+         s->max_part_est_irs = cp->est_irs;
+   }
+
+   // Step 7: Assign compact has_x bit indices & compute dep_mask[4]
+   s->undriven_x_bit = alloc_x_bit(s);
+
+   // Inputs (1 bit each if <= 32, else bucket into 32 bits)
+   if (r->inputs.count <= 32) {
+      for (unsigned i = 0; i < r->inputs.count; i++)
+         s->net_x_bit[r->inputs.items[i]] = alloc_x_bit(s);
+   }
+   else {
+      uint32_t ibits[32];
+      for (unsigned k = 0; k < 32; k++)
+         ibits[k] = alloc_x_bit(s);
+      for (unsigned i = 0; i < r->inputs.count; i++)
+         s->net_x_bit[r->inputs.items[i]] = ibits[i & 31u];
+   }
+
+   // FF banks
+   for (unsigned b = 0; b < s->ff_banks.count; b++) {
+      core_ff_bank_t *bk = &(s->ff_banks.items[b]);
+      bk->x_bit = alloc_x_bit(s);
+      for (unsigned i = 0; i < bk->ff_ids.count; i++)
+         s->net_x_bit[r->ffs.items[bk->ff_ids.items[i]].net_id] = bk->x_bit;
+   }
+
+   // Latch steps
+   for (unsigned l = 0; l < s->latch_steps.count; l++) {
+      core_latch_step_t *ls = &(s->latch_steps.items[l]);
+      ls->x_bit = alloc_x_bit(s);
+      for (unsigned i = 0; i < ls->latch_ids.count; i++)
+         s->net_x_bit[r->latches.items[ls->latch_ids.items[i]].net_id] = ls->x_bit;
+   }
+
+   // Comb / SCC partitions
+   for (unsigned p = 0; p < s->comb_parts.count; p++) {
+      core_comb_part_t *cp = &(s->comb_parts.items[p]);
+      cp->x_bit = alloc_x_bit(s);
+      for (unsigned i = 0; i < cp->verts.count; i++)
+         s->vert_x_bit[cp->verts.items[i]] = cp->x_bit;
+      for (unsigned i = 0; i < cp->out_nets.count; i++)
+         s->net_x_bit[cp->out_nets.items[i]] = cp->x_bit;
+   }
+
+   // Memories (1 bit each if <= 32, else bucket into 32 bits)
+   if (nmems > 0) {
+      if (nmems <= 32) {
+         for (uint32_t m = 0; m < nmems; m++)
+            s->mem_x_bit[m] = alloc_x_bit(s);
+      }
+      else {
+         uint32_t mbits[32];
+         for (unsigned k = 0; k < 32; k++)
+            mbits[k] = alloc_x_bit(s);
+         for (uint32_t m = 0; m < nmems; m++)
+            s->mem_x_bit[m] = mbits[m & 31u];
+      }
+   }
+
+   // Remaining undriven slotted nets -> undriven_x_bit
+   for (uint32_t nid = 0; nid < nnets; nid++) {
+      if (s->net_slot[nid] != CORE_NO_SLOT && s->net_x_bit[nid] == CORE_NO_SLOT)
+         s->net_x_bit[nid] = s->undriven_x_bit;
+   }
+
+   // Compute dep_mask for comb / SCC partitions
+   i32_list_t pdeps = AINIT;
+   for (unsigned p = 0; p < s->comb_parts.count; p++) {
+      core_comb_part_t *cp = &(s->comb_parts.items[p]);
+      if (cp->is_scc)
+         core_xmask_set(cp->dep_mask, cp->x_bit);
+
+      for (unsigned i = 0; i < cp->verts.count; i++) {
+         const int32_t vid = cp->verts.items[i];
+         const core_vert_t *v = &(r->verts.items[vid]);
+
+         if (v->op == CORE_OP_NET_RD && v->a >= 0) {
+            const uint32_t xb = s->net_x_bit[v->a];
+            if (xb != CORE_NO_SLOT && xb != cp->x_bit)
+               core_xmask_set(cp->dep_mask, xb);
+            continue;
+         }
+         if (v->op == CORE_OP_MEM_RD && v->a >= 0) {
+            const uint32_t mi = s->mem_idx_of_net[v->a];
+            if (mi != CORE_NO_SLOT)
+               core_xmask_set(cp->dep_mask, s->mem_x_bit[mi]);
+         }
+
+         pdeps.count = 0;
+         collect_vert_deps(r, latch_of_net, latch_self_read, vid, &pdeps);
+         for (unsigned k = 0; k < pdeps.count; k++) {
+            const int32_t rv = resolve_comb_vert(r, s, pdeps.items[k]);
+            if (rv < 0)
+               continue;
+            const core_op_t rop = r->verts.items[rv].op;
+            if (rop == CORE_OP_CONST)
+               continue;
+            if (rop == CORE_OP_NET_RD) {
+               const uint32_t xb = s->net_x_bit[r->verts.items[rv].a];
+               if (xb != CORE_NO_SLOT && (cp->is_scc || xb != cp->x_bit))
+                  core_xmask_set(cp->dep_mask, xb);
+            }
+            else if (s->vert_part[rv] != (int32_t)p) {
+               add_vert_dep_xmask(r, s, rv, cp->dep_mask);
+            }
+         }
+      }
+
+      // Also account for out_nets whose driver is external (CONST or state NET_RD)
+      for (unsigned i = 0; i < cp->out_nets.count; i++) {
+         const int32_t drv = r->nets.items[cp->out_nets.items[i]].driver_v;
+         const int32_t rv = resolve_comb_vert(r, s, drv);
+         if (rv >= 0 && s->vert_part[rv] != (int32_t)p)
+            add_vert_dep_xmask(r, s, rv, cp->dep_mask);
+      }
+   }
+   ACLEAR(pdeps);
+
+   // Compute dep_mask for latch steps
+   for (unsigned l = 0; l < s->latch_steps.count; l++) {
+      core_latch_step_t *ls = &(s->latch_steps.items[l]);
+      // Disabled latches retain previous state, so self x_bit is a dependency
+      core_xmask_set(ls->dep_mask, ls->x_bit);
+      for (unsigned i = 0; i < ls->latch_ids.count; i++) {
+         const core_latch_t *lt = &(r->latches.items[ls->latch_ids.items[i]]);
+         add_vert_dep_xmask(r, s, lt->en_v, ls->dep_mask);
+         add_vert_dep_xmask(r, s, lt->d_v, ls->dep_mask);
+      }
+   }
+
+   // Compute dep_mask for FF banks
+   for (unsigned b = 0; b < s->ff_banks.count; b++) {
+      core_ff_bank_t *bk = &(s->ff_banks.items[b]);
+      bool has_en = false;
+      for (unsigned i = 0; i < bk->ff_ids.count; i++) {
+         const core_ff_t *ff = &(r->ffs.items[bk->ff_ids.items[i]]);
+         add_vert_dep_xmask(r, s, ff->d_v, bk->dep_mask);
+         if (ff->en_v >= 0) {
+            has_en = true;
+            add_vert_dep_xmask(r, s, ff->en_v, bk->dep_mask);
+         }
+         if (ff->rst_net >= 0) {
+            if (s->net_x_bit[ff->rst_net] != CORE_NO_SLOT)
+               core_xmask_set(bk->dep_mask, s->net_x_bit[ff->rst_net]);
+            add_vert_dep_xmask(r, s, ff->rst_val_v, bk->dep_mask);
+         }
+      }
+      if (has_en)
+         core_xmask_set(bk->dep_mask, bk->x_bit);
+   }
+
+   // Compute dep_mask for memwr banks
+   for (unsigned m = 0; m < s->mw_banks.count; m++) {
+      core_memwr_bank_t *mb = &(s->mw_banks.items[m]);
+      for (unsigned i = 0; i < mb->memwr_ids.count; i++) {
+         const core_memwr_t *mw = &(r->memwrs.items[mb->memwr_ids.items[i]]);
+         if (mw->en_v >= 0)
+            add_vert_dep_xmask(r, s, mw->en_v, mb->dep_mask);
+         add_vert_dep_xmask(r, s, mw->addr_v, mb->dep_mask);
+         add_vert_dep_xmask(r, s, mw->data_v, mb->dep_mask);
+      }
+   }
+
+   // Compute dep_mask for async-reset banks
+   for (unsigned a = 0; a < s->arst_banks.count; a++) {
+      core_arst_bank_t *ab = &(s->arst_banks.items[a]);
+      for (unsigned i = 0; i < ab->ff_ids.count; i++) {
+         const core_ff_t *ff = &(r->ffs.items[ab->ff_ids.items[i]]);
+         add_vert_dep_xmask(r, s, ff->rst_val_v, ab->dep_mask);
+      }
+   }
+
+   s->sched_us = get_timestamp_us() - t0;
+   return true;
+}
+
+void svcore_schedule_design(core_design_t *d)
+{
+   if (d == NULL)
+      return;
+
+   const uint64_t t0 = get_timestamp_us();
+   uint32_t n_ok = 0, n_fail = 0;
+   uint32_t tot_parts = 0, tot_lsteps = 0, tot_clkdom = 0, tot_ffbanks = 0;
+   uint32_t tot_mwbanks = 0, tot_arstdom = 0, tot_sccs = 0, max_scc = 0;
+   uint32_t max_est_irs = 0, tot_bypass = 0;
+   uint64_t tot_state_w = 0, tot_next_w = 0, tot_ssa = 0, tot_slotv = 0;
+
+   for (unsigned i = 0; i < d->regions.count; i++) {
+      core_region_t *r = d->regions.items[i];
+      if (svcore_schedule_region(r))
+         n_ok++;
+      else
+         n_fail++;
+
+      const core_sched_t *s = r->sched;
+      tot_parts += s->comb_parts.count;
+      tot_lsteps += s->latch_steps.count;
+      tot_clkdom += s->clk_domains.count;
+      tot_ffbanks += s->ff_banks.count;
+      tot_mwbanks += s->mw_banks.count;
+      tot_arstdom += s->arst_domains.count;
+      tot_sccs += s->n_sccs;
+      if (s->max_scc_size > max_scc) max_scc = s->max_scc_size;
+      if (s->max_part_est_irs > max_est_irs) max_est_irs = s->max_part_est_irs;
+      tot_bypass += s->n_bypassed_extracts;
+      tot_state_w += s->n_state_words;
+      tot_next_w += s->n_next_words;
+      tot_ssa += s->n_ssa_verts;
+      tot_slotv += s->n_slot_verts;
+   }
+
+   d->sched_us = get_timestamp_us() - t0;
+
+   if (core_stats_enabled()) {
+      const double ssa_pct = (tot_ssa + tot_slotv) > 0
+         ? 100.0 * (double)tot_ssa / (double)(tot_ssa + tot_slotv) : 100.0;
+      printf("SVCORE-SCHED: %u/%u regions ok (%u failed) in %.1fms: "
+             "parts=%u (max_est_irs=%u) lsteps=%u clk_dom=%u ff_banks=%u "
+             "mw_banks=%u arst_dom=%u sccs=%u (max_scc=%u bypass=%u) "
+             "state_w=%"PRIu64" next_w=%"PRIu64" ssa_verts=%"PRIu64"/%"PRIu64" (%.1f%%)\n",
+             n_ok, d->regions.count, n_fail, (double)d->sched_us / 1000.0,
+             tot_parts, max_est_irs, tot_lsteps, tot_clkdom, tot_ffbanks,
+             tot_mwbanks, tot_arstdom, tot_sccs, max_scc, tot_bypass,
+             tot_state_w, tot_next_w, tot_ssa, tot_ssa + tot_slotv, ssa_pct);
+
+      if (core_dump_enabled()) {
+         for (unsigned i = 0; i < d->regions.count; i++) {
+            const core_region_t *r = d->regions.items[i];
+            const core_sched_t *s = r->sched;
+            printf("  sched[%u] %s: %s parts=%u lsteps=%u clk_dom=%u ff_banks=%u "
+                   "mw_banks=%u arst_dom=%u sccs=%u(max=%u) state_w=%u next_w=%u "
+                   "x_bits=%u ssa=%u slotv=%u max_irs=%u\n",
+                   i, istr(r->root_name),
+                   s->failed ? s->fail_reason : "OK",
+                   s->comb_parts.count, s->latch_steps.count,
+                   s->clk_domains.count, s->ff_banks.count,
+                   s->mw_banks.count, s->arst_domains.count,
+                   s->n_sccs, s->max_scc_size, s->n_state_words, s->n_next_words,
+                   s->n_x_bits, s->n_ssa_verts, s->n_slot_verts,
+                   s->max_part_est_irs);
+            if (i == 0) {
+               const unsigned show_clk = MIN(s->clk_domains.count, 15u);
+               for (unsigned d_i = 0; d_i < show_clk; d_i++) {
+                  const core_clk_domain_t *cd = &(s->clk_domains.items[d_i]);
+                  const core_net_t *cn = &(r->nets.items[cd->clk_net]);
+                  const char *dop = cn->driver_v >= 0
+                     ? core_op_name(r->verts.items[cn->driver_v].op) : "none";
+                  printf("    clk_dom[%u]: %s[%u] %s (%s drv=%s) ffs=%u memwrs=%u "
+                         "ff_banks=%u mw_banks=%u\n",
+                         d_i, istr(cn->hier_name),
+                         cd->clk_bit,
+                         cd->clk_edge == CORE_EDGE_POS ? "posedge" : "negedge",
+                         cd->is_derived ? "derived" : "input", dop,
+                         cd->ff_ids.count, cd->memwr_ids.count,
+                         cd->ff_bank_ids.count, cd->mw_bank_ids.count);
+               }
+               if (s->clk_domains.count > show_clk)
+                  printf("    ... (%u more clk_domains)\n",
+                         s->clk_domains.count - show_clk);
+               for (unsigned d_i = 0; d_i < s->arst_domains.count; d_i++) {
+                  const core_arst_domain_t *ad = &(s->arst_domains.items[d_i]);
+                  printf("    arst_dom[%u]: %s[%u] %s (%s) ffs=%u banks=%u\n",
+                         d_i, istr(r->nets.items[ad->rst_net].hier_name),
+                         ad->rst_bit,
+                         ad->rst_edge == CORE_EDGE_POS ? "posedge" : "negedge",
+                         ad->is_derived ? "derived" : "input",
+                         ad->ff_ids.count, ad->bank_ids.count);
+               }
+            }
+         }
+      }
+      fflush(stdout);
+   }
+}

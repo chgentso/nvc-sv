@@ -223,12 +223,164 @@ typedef struct {
    uint32_t         n_net_rd_verts;
    uint32_t         n_mem_rd_verts;
    uint32_t         n_expr_verts;
+
+   // Populated by svcore_schedule_region (core-sched.c)
+   struct _core_sched *sched;
 } core_region_t;
+
+#define CORE_NO_SLOT          UINT32_MAX
+#define CORE_XMASK_WORDS      4
+#define CORE_XMASK_BITS       (CORE_XMASK_WORDS * 64u)
+#define CORE_SCC_MAX_SIZE     64
+#define CORE_SCC_MAX_ITERS    16
+#define CORE_PART_TARGET_IRS  14000
+#define CORE_PART_MAX_IRS     20000
+#define CORE_FF_BANK_MAX_IRS  16000
+#define CORE_FF_BANK_MAX_FFS  600
+
+typedef enum {
+   CORE_STEP_COMB,
+   CORE_STEP_SCC,
+   CORE_STEP_LATCH,
+} core_step_kind_t;
+
+typedef struct {
+   core_step_kind_t kind;
+   uint32_t         idx;
+} core_step_t;
+
+typedef struct {
+   uint32_t    id;
+   bool        is_scc;
+   A(int32_t)  verts;
+   A(int32_t)  out_nets;       // Slotted comb nets written by this partition
+   A(int32_t)  scc_slots;      // State word offsets checked for convergence (SCC)
+   uint32_t    est_irs;
+   uint32_t    x_bit;
+   uint64_t    dep_mask[CORE_XMASK_WORDS];
+   ident_t     sym_2s;
+   ident_t     sym_4s;
+   uint32_t    mir_nodes_2s;
+   uint32_t    mir_nodes_4s;
+} core_comb_part_t;
+
+typedef struct {
+   uint32_t    id;
+   A(int32_t)  latch_ids;      // Indices into r->latches
+   uint32_t    x_bit;
+   uint64_t    dep_mask[CORE_XMASK_WORDS];
+   ident_t     sym_2s;
+   ident_t     sym_4s;
+   uint32_t    mir_nodes_2s;
+   uint32_t    mir_nodes_4s;
+} core_latch_step_t;
+
+typedef struct {
+   uint32_t    id;
+   uint32_t    clk_dom_id;
+   A(int32_t)  ff_ids;         // Indices into r->ffs (contiguous in state & next)
+   uint32_t    state_off;      // First word in state_a[] / state_b[]
+   uint32_t    next_off;       // First word in next_a[] / next_b[]
+   uint32_t    nwords;         // Total words across all FFs in bank
+   uint32_t    est_irs;
+   uint32_t    x_bit;
+   uint64_t    dep_mask[CORE_XMASK_WORDS];
+   ident_t     sym_2s;
+   ident_t     sym_4s;
+   uint32_t    mir_nodes_2s;
+   uint32_t    mir_nodes_4s;
+} core_ff_bank_t;
+
+typedef struct {
+   uint32_t    id;
+   uint32_t    clk_dom_id;
+   A(int32_t)  memwr_ids;      // Indices into r->memwrs
+   uint32_t    est_irs;
+   uint64_t    dep_mask[CORE_XMASK_WORDS];
+   ident_t     sym_2s;
+   ident_t     sym_4s;
+   uint32_t    mir_nodes_2s;
+   uint32_t    mir_nodes_4s;
+} core_memwr_bank_t;
+
+typedef struct {
+   uint32_t    id;
+   int32_t     clk_net;
+   uint32_t    clk_bit;
+   core_edge_t clk_edge;
+   bool        is_derived;
+   A(int32_t)  ff_ids;
+   A(int32_t)  memwr_ids;
+   A(uint32_t) ff_bank_ids;
+   A(uint32_t) mw_bank_ids;
+} core_clk_domain_t;
+
+typedef struct {
+   uint32_t    id;
+   uint32_t    arst_dom_id;
+   A(int32_t)  ff_ids;
+   uint32_t    est_irs;
+   uint64_t    dep_mask[CORE_XMASK_WORDS];
+   ident_t     sym_4s;
+   uint32_t    mir_nodes_4s;
+} core_arst_bank_t;
+
+typedef struct {
+   uint32_t    id;
+   int32_t     rst_net;
+   uint32_t    rst_bit;
+   core_edge_t rst_edge;
+   bool        is_derived;
+   A(int32_t)  ff_ids;
+   A(uint32_t) bank_ids;
+} core_arst_domain_t;
+
+typedef struct _core_sched {
+   bool                  failed;
+   const char           *fail_reason;
+
+   uint32_t             *net_slot;        // [r->nets.count] word off or CORE_NO_SLOT
+   uint32_t             *vert_slot;       // [r->verts.count] word off or CORE_NO_SLOT
+   int32_t              *vert_part;       // [r->verts.count] comb_part id or -1
+   uint8_t              *net_in_scc;      // [r->nets.count] 1 if comb net breaks an SCC
+   uint32_t             *net_x_bit;       // [r->nets.count]
+   uint32_t             *vert_x_bit;      // [r->verts.count]
+   uint32_t             *mem_idx_of_net;  // [r->nets.count]
+   uint32_t             *mem_x_bit;       // [r->memories.count]
+   uint32_t             *memwr_next_off;  // [r->memwrs.count]
+
+   uint32_t              n_state_words;
+   uint32_t              n_next_words;
+   uint32_t              n_x_bits;
+   uint32_t              undriven_x_bit;
+
+   A(core_step_t)        steps;
+   A(core_comb_part_t)   comb_parts;
+   A(core_latch_step_t)  latch_steps;
+
+   A(core_clk_domain_t)  clk_domains;
+   A(core_ff_bank_t)     ff_banks;
+   A(core_memwr_bank_t)  mw_banks;
+   A(core_arst_domain_t) arst_domains;
+   A(core_arst_bank_t)   arst_banks;
+
+   uint32_t              n_live_verts;
+   uint32_t              n_ssa_verts;
+   uint32_t              n_slot_verts;
+   uint32_t              n_sccs;
+   uint32_t              max_scc_size;
+   uint32_t              max_part_est_irs;
+   uint32_t              n_bypassed_extracts;
+   uint64_t              sched_us;
+   uint64_t              emit_us;
+} core_sched_t;
 
 typedef struct _core_design {
    tree_t           top;
    A(core_region_t *) regions;
    uint64_t         build_us;
+   uint64_t         sched_us;
+   uint64_t         emit_us;
 } core_design_t;
 
 static inline uint32_t core_nwords(uint32_t width)
@@ -250,9 +402,37 @@ static inline int32_t core_net_find(core_region_t *r, int32_t id)
    return cur;
 }
 
+static inline void core_xmask_set(uint64_t mask[CORE_XMASK_WORDS], uint32_t bit)
+{
+   if (bit >= CORE_XMASK_BITS)
+      bit = CORE_XMASK_BITS - 1;
+   mask[bit / 64u] |= UINT64_C(1) << (bit & 63u);
+}
+
+static inline void core_xmask_or(uint64_t dst[CORE_XMASK_WORDS],
+                                 const uint64_t src[CORE_XMASK_WORDS])
+{
+   for (unsigned i = 0; i < CORE_XMASK_WORDS; i++)
+      dst[i] |= src[i];
+}
+
+static inline bool core_xmask_overlaps(const uint64_t a[CORE_XMASK_WORDS],
+                                       const uint64_t b[CORE_XMASK_WORDS])
+{
+   uint64_t acc = 0;
+   for (unsigned i = 0; i < CORE_XMASK_WORDS; i++)
+      acc |= (a[i] & b[i]);
+   return acc != 0;
+}
+
 core_design_t *svcore_build_regions(tree_t top);
 core_design_t *svcore_get_design(void);
 void svcore_reset(void);
 const char *core_op_name(core_op_t op);
+
+// core-sched.c
+bool svcore_schedule_region(core_region_t *r);
+void svcore_schedule_design(core_design_t *d);
+void svcore_sched_free(core_sched_t *s);
 
 #endif  // _SVCORE_CORE_IR_H

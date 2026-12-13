@@ -107,6 +107,9 @@ static void core_region_free(core_region_t *r)
    if (r == NULL)
       return;
 
+   svcore_sched_free(r->sched);
+   r->sched = NULL;
+
    for (unsigned i = 0; i < r->nets.count; i++)
       ACLEAR(r->nets.items[i].slice_wrs);
    ACLEAR(r->blocks);

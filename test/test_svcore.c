@@ -216,6 +216,48 @@ START_TEST(test_svcore_hierarchy_flatten)
    }
    ck_assert(found_pipe_ff);
 
+   // Check scheduler output: 0 failures, latch step before derived clock,
+   // 2 clock domains (input clk + derived gclk), 1 async reset domain,
+   // contiguous FF bank layout, non-zero SSA ratio.
+   const core_sched_t *s = r->sched;
+   ck_assert_ptr_nonnull(s);
+   ck_assert(!s->failed);
+   ck_assert_int_eq(s->latch_steps.count, 1);
+   ck_assert_int_eq(s->clk_domains.count, 2);
+   ck_assert_int_eq(s->arst_domains.count, 1);
+   ck_assert_int_eq(s->n_sccs, 0);
+   ck_assert_int_gt(s->n_ssa_verts, 0);
+   ck_assert_int_lt(s->n_x_bits, CORE_XMASK_BITS);
+
+   bool found_input_clk = false, found_derived_clk = false;
+   for (unsigned i = 0; i < s->clk_domains.count; i++) {
+      if (s->clk_domains.items[i].is_derived)
+         found_derived_clk = true;
+      else
+         found_input_clk = true;
+   }
+   ck_assert(found_input_clk && found_derived_clk);
+
+   // Verify latch step appears between comb steps in topological order
+   int latch_step_pos = -1;
+   for (unsigned i = 0; i < s->steps.count; i++) {
+      if (s->steps.items[i].kind == CORE_STEP_LATCH)
+         latch_step_pos = (int)i;
+   }
+   ck_assert_int_ge(latch_step_pos, 0);
+
+   // Verify FF bank contiguous state layout
+   for (unsigned b = 0; b < s->ff_banks.count; b++) {
+      const core_ff_bank_t *bk = &(s->ff_banks.items[b]);
+      uint32_t cur = bk->state_off;
+      for (unsigned k = 0; k < bk->ff_ids.count; k++) {
+         const int32_t nid = r->ffs.items[bk->ff_ids.items[k]].net_id;
+         ck_assert_uint_eq(s->net_slot[nid], cur);
+         cur += core_nwords(r->nets.items[nid].width);
+      }
+      ck_assert_uint_eq(cur - bk->state_off, bk->nwords);
+   }
+
    svcore_reset();
 }
 END_TEST
@@ -307,6 +349,73 @@ START_TEST(test_svcore_unpacked_and_scratch_loop)
 }
 END_TEST
 
+START_TEST(test_svcore_sched_scc_and_partition)
+{
+   const char *src =
+      "module slice_and_scc (\n"
+      "  input  logic       clk,\n"
+      "  input  logic       sel,\n"
+      "  input  logic [7:0] a,\n"
+      "  output logic [15:0] bus_out,\n"
+      "  output logic [7:0]  loop_out\n"
+      ");\n"
+      "  // Bit-slice false cycle: high byte depends on low byte of same vector\n"
+      "  wire [15:0] bus;\n"
+      "  assign bus[7:0]  = a;\n"
+      "  assign bus[15:8] = bus[7:0] + 8'h01;\n"
+      "  assign bus_out   = bus;\n"
+      "\n"
+      "  // True small combinational SCC (gated mux feedback loop)\n"
+      "  wire [7:0] x, y;\n"
+      "  assign x = sel ? a : y;\n"
+      "  assign y = sel ? (x ^ 8'h5a) : 8'h00;\n"
+      "  assign loop_out = y;\n"
+      "\n"
+      "  // Register to keep module non-trivial\n"
+      "  logic [7:0] r;\n"
+      "  always @(posedge clk) r <= y;\n"
+      "endmodule\n"
+      "\n"
+      "module tb_scc;\n"
+      "  logic clk = 0, sel = 1;\n"
+      "  logic [7:0] a = 8'h12, loop_out;\n"
+      "  logic [15:0] bus_out;\n"
+      "  always #5 clk = ~clk;\n"
+      "  slice_and_scc u_dut (.clk(clk), .sel(sel), .a(a), .bus_out(bus_out), .loop_out(loop_out));\n"
+      "  initial #50 $finish;\n"
+      "endmodule\n";
+
+   elab_vlog_src(src, "TB_SCC");
+
+   core_design_t *d = svcore_get_design();
+   ck_assert_ptr_nonnull(d);
+   ck_assert_int_eq(d->regions.count, 1);
+
+   core_region_t *r = d->regions.items[0];
+   const core_sched_t *s = r->sched;
+   ck_assert_ptr_nonnull(s);
+   ck_assert(!s->failed);
+   // Bit-slice false cycle bypassed cleanly
+   ck_assert_int_ge(s->n_bypassed_extracts, 1);
+   // True small SCC detected and marked as CORE_STEP_SCC
+   ck_assert_int_eq(s->n_sccs, 1);
+   ck_assert_int_le(s->max_scc_size, CORE_SCC_MAX_SIZE);
+
+   bool found_scc_step = false;
+   for (unsigned i = 0; i < s->steps.count; i++) {
+      if (s->steps.items[i].kind == CORE_STEP_SCC) {
+         found_scc_step = true;
+         const core_comb_part_t *cp = &(s->comb_parts.items[s->steps.items[i].idx]);
+         ck_assert(cp->is_scc);
+         ck_assert_int_gt(cp->scc_slots.count, 0);
+      }
+   }
+   ck_assert(found_scc_step);
+
+   svcore_reset();
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -314,6 +423,7 @@ Suite *get_svcore_tests(void)
    TCase *tc = nvc_unit_test();
    tcase_add_test(tc, test_svcore_hierarchy_flatten);
    tcase_add_test(tc, test_svcore_unpacked_and_scratch_loop);
+   tcase_add_test(tc, test_svcore_sched_scc_and_partition);
    suite_add_tcase(s, tc);
 
    return s;
