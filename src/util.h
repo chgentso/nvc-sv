@@ -204,6 +204,13 @@ void *xmalloc_array(size_t nelems, size_t size) RETURNS_NONNULL;
 void *xmalloc_flex(size_t fixed, size_t nelems, size_t size) RETURNS_NONNULL;
 void *xcalloc(size_t size) RETURNS_NONNULL;
 void *xcalloc_array(size_t nelems, size_t size) RETURNS_NONNULL;
+void *xcalloc_aligned(size_t align, size_t size) RETURNS_NONNULL;
+void xfree_aligned(void *ptr);
+
+// Debug check that a pointer meets the alignment of its own type: catches
+// an over-aligned type allocated with malloc (16-byte alignment) on any host
+#define assert_type_aligned(p) \
+   assert(((uintptr_t)(p) & (_Alignof(__typeof__(*(p))) - 1)) == 0)
 void *xcalloc_flex(size_t fixed, size_t nelems, size_t size) RETURNS_NONNULL;
 void *xrealloc(void *ptr, size_t size) RETURNS_NONNULL;
 void *xrealloc_array(void *ptr, size_t nelems, size_t size) RETURNS_NONNULL;

@@ -35,6 +35,9 @@
 #include "thread.h"
 
 #include <stdlib.h>
+#ifdef __MINGW32__
+#include <malloc.h>
+#endif
 #include <stdio.h>
 #include <stdarg.h>
 #include <errno.h>
@@ -180,6 +183,30 @@ void *xcalloc(size_t size)
    if (p == NULL)
       fatal("memory exhausted (calloc %lu)", (long unsigned)size);
    return p;
+}
+
+void *xcalloc_aligned(size_t align, size_t size)
+{
+   assert(is_power_of_2(align));
+   size = ALIGN_UP(size, align);
+#ifdef __MINGW32__
+   void *p = _aligned_malloc(size, align);
+#else
+   void *p = aligned_alloc(align, size);
+#endif
+   if (p == NULL)
+      fatal("memory exhausted (aligned_alloc %lu)", (long unsigned)size);
+   memset(p, '\0', size);
+   return p;
+}
+
+void xfree_aligned(void *ptr)
+{
+#ifdef __MINGW32__
+   _aligned_free(ptr);
+#else
+   free(ptr);
+#endif
 }
 
 void *xcalloc_flex(size_t fixed, size_t nelems, size_t size)
