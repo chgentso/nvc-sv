@@ -15268,17 +15268,19 @@ static void svsim_pack_meta_slab(rt_svsim_mgr_t *mgr)
    uint8_t *base = (uint8_t *)ALIGN_UP((uintptr_t)slab, 64);
    size_t off = 0;
 
-#define MOVE_SLICE(ptr, sz) do {                                  \
+#define MOVE_SLICE_F(ptr, sz, freefn) do {                       \
       if ((sz) > 0) {                                             \
          void *dst_ = base + off;                                 \
          memcpy(dst_, (ptr), (sz));                               \
-         free(ptr);                                               \
+         freefn(ptr);                                             \
          (ptr) = dst_;                                            \
          off += ALIGN_UP((sz), 64);                               \
       }                                                           \
    } while (0)
+#define MOVE_SLICE(ptr, sz) MOVE_SLICE_F(ptr, sz, free)
 
-   MOVE_SLICE(mgr->hot, sz_hot);
+   // hot comes from svsim_aligned_alloc, which free cannot release on Windows
+   MOVE_SLICE_F(mgr->hot, sz_hot, svsim_aligned_free);
    MOVE_SLICE(mgr->nets, sz_nets);
    MOVE_SLICE(mgr->slink_dn_lo, sz_sdlo);
    MOVE_SLICE(mgr->slink_dn, sz_sd);
@@ -15316,6 +15318,7 @@ static void svsim_pack_meta_slab(rt_svsim_mgr_t *mgr)
    MOVE_SLICE(mgr->fwd_qhi, sz_fqhi);
    MOVE_SLICE(mgr->mems, sz_mems);
 #undef MOVE_SLICE
+#undef MOVE_SLICE_F
 
    svsim_mem_slot_t *imems = sz_imems > 0
       ? (svsim_mem_slot_t *)(base + off) : NULL;
