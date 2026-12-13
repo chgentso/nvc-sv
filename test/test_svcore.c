@@ -3541,6 +3541,129 @@ START_TEST(test_svcore_unique_priority_checks)
 }
 END_TEST
 
+START_TEST(test_vlog_shift_rhs_x_and_2s_signed_lit)
+{
+   const char *src4s =
+      "module sh_dut (\n"
+      "  input  logic [4:0] a,\n"
+      "  input  logic [5:0] sh,\n"
+      "  output logic       y1,\n"
+      "  output logic [3:0] y4\n"
+      ");\n"
+      "  assign y1 = (!a) >> sh;\n"
+      "  assign y4 = a[3:0] << sh;\n"
+      "endmodule\n"
+      "module top_sh;\n"
+      "  logic [4:0] a = 5'd1;\n"
+      "  logic [5:0] sh = 6'bx01110;\n"
+      "  logic y1;\n"
+      "  logic [3:0] y4;\n"
+      "  logic [7:0] err_cnt = 0;\n"
+      "  logic done = 0;\n"
+      "  sh_dut u(.*);\n"
+      "  initial begin\n"
+      "    #5;\n"
+      "    if (y1 !== 1'bx)    err_cnt = err_cnt + 1;\n"
+      "    if (y4 !== 4'bxxxx) err_cnt = err_cnt + 1;\n"
+      "    sh = 6'b000001;\n"
+      "    #5;\n"
+      "    if (y1 !== 1'b0)    err_cnt = err_cnt + 1;\n"
+      "    if (y4 !== 4'b0010) err_cnt = err_cnt + 1;\n"
+      "    done = 1;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   const char *src2s =
+      "module lit2s_dut (\n"
+      "  input  logic [7:0] a,\n"
+      "  input  logic       b,\n"
+      "  output logic       lt\n"
+      ");\n"
+      "  assign lt = (a < (b | 10'sb11xz1zxzx0));\n"
+      "endmodule\n"
+      "module top_lit2s;\n"
+      "  logic [7:0] a = 8'hff;\n"
+      "  logic b = 1'b0;\n"
+      "  logic lt;\n"
+      "  logic [7:0] err_cnt = 0;\n"
+      "  logic done = 0;\n"
+      "  lit2s_dut u(.*);\n"
+      "  initial begin\n"
+      "    #5;\n"
+      "    if (lt !== 1'b1) err_cnt = err_cnt + 1;\n"
+      "    done = 1;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast = opt_get_int(OPT_ISLAND_FAST);
+   const int saved_2s = opt_get_int(OPT_TWO_STATE);
+
+   for (int pass = 0; pass < 4; pass++) {
+      const bool is_2s = (pass >= 2);
+      const bool use_core = (pass & 1) != 0;
+      const char *src = is_2s ? src2s : src4s;
+      const char *top_name = is_2s ? "top_lit2s" : "top_sh";
+
+      opt_set_int(OPT_TWO_STATE, is_2s ? TWO_STATE_ALL : TWO_STATE_OFF);
+      opt_set_int(OPT_SV_ENGINE, use_core ? SV_ENGINE_CORE : SV_ENGINE_AUTO);
+      opt_set_int(OPT_RTL_ISLANDS, use_core ? RTL_ISLANDS_HIER : RTL_ISLANDS_OFF);
+      opt_set_int(OPT_ISLAND_FAST, use_core ? 1 : 0);
+
+      svcore_reset();
+      set_default_keywords(VLOG_1800_2023);
+      input_from_buffer(src, strlen(src), loc_file_ref("test_vlog_sh2s.sv", NULL),
+                        SOURCE_VERILOG);
+      vlog_node_t m;
+      while ((m = vlog_parse()) != NULL) {
+         lib_put_vlog(lib_work(), m);
+         vlog_check(m);
+         fail_if_errors();
+         vlog_simp(m);
+      }
+
+      ident_t qual = ident_prefix(lib_name(lib_work()), ident_new(top_name), '.');
+      object_t *obj = lib_get_generic(lib_work(), qual, NULL);
+      ck_assert_ptr_nonnull(obj);
+
+      mir_context_t *mc = mir_context_new();
+      unit_registry_t *ur = unit_registry_new(mc);
+      jit_t *jit = jit_new(ur, mc);
+      rt_model_t *model = model_new(jit, NULL);
+      vpi_context_t *vpi = vpi_context_new();
+
+      object_t *tops[1] = { obj };
+      tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+      fail_if_errors();
+      ck_assert_ptr_nonnull(top);
+
+      vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+      model_reset(model);
+      model_run(model, UINT64_MAX);
+      fail_if_errors();
+
+      tree_t top_blk = tree_stmt(top, 0);
+      ck_assert_uint_eq(read_u8_signal(model, top_blk, "done"), 1);
+      ck_assert_uint_eq(read_u8_signal(model, top_blk, "err_cnt"), 0);
+
+      model_free(model);
+      vpi_context_free(vpi);
+      jit_free(jit);
+      unit_registry_free(ur);
+      mir_context_free(mc);
+      svcore_reset();
+   }
+
+   opt_set_int(OPT_TWO_STATE, saved_2s);
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -3569,6 +3692,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_xbit_saturation_refcount);
    tcase_add_test(tc, test_svcore_arst_xz_edges);
    tcase_add_test(tc, test_svcore_unique_priority_checks);
+   tcase_add_test(tc, test_vlog_shift_rhs_x_and_2s_signed_lit);
    suite_add_tcase(s, tc);
 
    return s;

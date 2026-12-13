@@ -6848,6 +6848,14 @@ static mir_value_t vlog_lower_vector_shift(vlog_gen_t *g, vlog_binary_t binop,
 
    mir_value_t lcast = mir_build_cast(g->mu, type, left);
    mir_value_t rcast = mir_build_cast(g->mu, type, zext);
+   if (rsize > lsize && mir_get_class(g->mu, urtype) == MIR_TYPE_VEC4) {
+      // Truncating zext to lsize would drop X/Z in upper bits (>= lsize);
+      // preserve unknown shift amounts per IEEE 1800 11.4.10.
+      mir_value_t def = mir_build_defined(g->mu, zext);
+      mir_value_t one_x = mir_const_vec(g->mu, mir_vec4_type(g->mu, 1, false), 1, 1);
+      rcast = mir_build_select(g->mu, type, def, rcast,
+                               mir_build_cast(g->mu, type, one_x));
+   }
 
    mir_vec_op_t mop;
    switch (binop) {
@@ -12956,6 +12964,10 @@ static mir_value_t vlog_lower_with_context_1(vlog_gen_t *g, vlog_node_t v,
             // it is part of is signed (11.8.1)
             uint64_t a, b;
             number_word(num, 0, &a, &b);
+            if (want_vec2) {
+               a &= ~b;
+               b = 0;
+            }
             mir_class_t class = mir_get_class(g->mu, context);
             if (b == 0 && (class == MIR_TYPE_VEC2 || class == MIR_TYPE_VEC4)) {
                mir_type_t t_own = want_vec2
