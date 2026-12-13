@@ -2356,6 +2356,202 @@ START_TEST(test_svcore_t0_edges_2s_coerce_and_rbw)
 }
 END_TEST
 
+START_TEST(test_svcore_fuzz_regressions_and_astar_t0)
+{
+   // Regression test covering fuzz-discovered edge cases:
+   // 1) always @* time-0 no-reset-eval when all inputs stay X, firing on FF update
+   // 2) always @* firing at time-0 when a 4-state continuous-assign wire settles
+   // 3) always @* firing on a multi-NBA FF pulse (r[2] <= 0; r <= 4'bxxxx)
+   // 4) 4-state == and != definite known-bit mismatch (dynamic & const)
+   // 5) Procedural local variable bit-select shadowing a module net
+   // 6) 1-arm case + default preserving untargeted assignment fallback
+   // 7) Else-only FF enable taken when condition is X
+   // 8) 2-state bit OOB read -> 0 and partial-OOB negative -: part-select
+   // 9) IEEE 1800 RHS-determined signedness (unsigned LHS, signed RHS)
+   const char *src =
+      "module fuzz_dut (\n"
+      "  input  logic       clk,\n"
+      "  input  logic       load,\n"
+      "  input  logic       x_in,\n"
+      "  input  logic [3:0] d_in,\n"
+      "  input  logic [1:0] sel,\n"
+      "  output logic [7:0] y_astar_unfired,\n"
+      "  output logic [7:0] y_astar_const,\n"
+      "  output logic [7:0] y_astar_mnba,\n"
+      "  output logic [1:0] y_eq_neq,\n"
+      "  output logic       y_loc_bit,\n"
+      "  output logic [3:0] y_case1,\n"
+      "  output logic [7:0] y_else_ff,\n"
+      "  output logic [3:0] y_oob_2s,\n"
+      "  output logic [3:0] y_neg_ps,\n"
+      "  output logic [7:0] y_rhs_sgn\n"
+      ");\n"
+      "  logic [3:0] unrst_ff;\n"
+      "  always_ff @(posedge clk) begin\n"
+      "    if (load) unrst_ff <= d_in;\n"
+      "  end\n"
+      "  always @* begin\n"
+      "    y_astar_unfired = 8'h55;\n"
+      "    if (unrst_ff[0]) y_astar_unfired = 8'haa;\n"
+      "  end\n"
+      "\n"
+      "  logic [3:0] k_wire;\n"
+      "  assign k_wire = 4'b0000;\n"
+      "  always @* begin\n"
+      "    y_astar_const = 8'h33 ^ {4'b0, k_wire};\n"
+      "  end\n"
+      "\n"
+      "  logic [3:0] mnba_ff;\n"
+      "  always_ff @(posedge clk) begin\n"
+      "    mnba_ff[2] <= 1'b0;\n"
+      "    if (load) mnba_ff <= 4'bxxxx;\n"
+      "  end\n"
+      "  always @* begin\n"
+      "    y_astar_mnba = 8'h77;\n"
+      "    if (mnba_ff[0]) y_astar_mnba = 8'h88;\n"
+      "  end\n"
+      "\n"
+      "  logic [3:0] lhs_x, rhs_x;\n"
+      "  assign lhs_x = {1'b1, x_in, 2'b00};\n"
+      "  assign rhs_x = {1'b0, x_in, 2'b00};\n"
+      "  assign y_eq_neq = { (lhs_x != rhs_x), (lhs_x == rhs_x) };\n"
+      "\n"
+      "  logic [3:0] shadow;\n"
+      "  assign shadow = 4'b0000;\n"
+      "  always_comb begin\n"
+      "    logic [3:0] shadow;\n"
+      "    shadow = 4'b1111;\n"
+      "    y_loc_bit = shadow[2];\n"
+      "  end\n"
+      "\n"
+      "  logic [3:0] dummy_b;\n"
+      "  always_comb begin\n"
+      "    y_case1 = 4'h9;\n"
+      "    dummy_b = 4'h0;\n"
+      "    case (sel)\n"
+      "      2'b01:   y_case1 = 4'h5;\n"
+      "      default: dummy_b = 4'ha;\n"
+      "    endcase\n"
+      "  end\n"
+      "\n"
+      "  always_ff @(posedge clk) begin\n"
+      "    if (x_in) begin\n"
+      "    end else begin\n"
+      "      y_else_ff <= 8'h3c;\n"
+      "    end\n"
+      "  end\n"
+      "\n"
+      "  bit [3:0] bvec;\n"
+      "  assign bvec = 4'b1010;\n"
+      "  logic signed [3:0] neg_idx;\n"
+      "  assign neg_idx = 4'sd1;\n"
+      "  assign y_oob_2s = {3'b0, bvec[d_in]};\n"
+      "  assign y_neg_ps = d_in[neg_idx -: 4];\n"
+      "\n"
+      "  logic signed [3:0] s_neg;\n"
+      "  assign s_neg = -4'sd1;\n"
+      "  assign y_rhs_sgn = s_neg + 4'sd0;\n"
+      "endmodule\n"
+      "\n"
+      "module top_fuzz_reg;\n"
+      "  logic       clk = 0, load = 0, x_in;\n"
+      "  logic [3:0] d_in = 4'd7;\n"
+      "  logic [1:0] sel = 2'b00;\n"
+      "  wire  [7:0] y_astar_unfired, y_astar_const, y_astar_mnba, y_else_ff, y_rhs_sgn;\n"
+      "  wire  [1:0] y_eq_neq;\n"
+      "  wire        y_loc_bit;\n"
+      "  wire  [3:0] y_case1, y_oob_2s, y_neg_ps;\n"
+      "  logic       done = 0;\n"
+      "  logic [7:0] err_cnt = 0;\n"
+      "  fuzz_dut u0 (\n"
+      "    .clk(clk), .load(load), .x_in(x_in), .d_in(d_in), .sel(sel),\n"
+      "    .y_astar_unfired(y_astar_unfired), .y_astar_const(y_astar_const),\n"
+      "    .y_astar_mnba(y_astar_mnba), .y_eq_neq(y_eq_neq),\n"
+      "    .y_loc_bit(y_loc_bit), .y_case1(y_case1), .y_else_ff(y_else_ff),\n"
+      "    .y_oob_2s(y_oob_2s), .y_neg_ps(y_neg_ps), .y_rhs_sgn(y_rhs_sgn)\n"
+      "  );\n"
+      "  initial begin\n"
+      "    #2;\n"
+      "    if (y_astar_unfired !== 8'hxx) err_cnt = err_cnt + 1;\n"
+      "    if (y_astar_const   !== 8'h33) err_cnt = err_cnt + 1;\n"
+      "    if (y_astar_mnba    !== 8'hxx) err_cnt = err_cnt + 1;\n"
+      "    if (y_eq_neq        !== 2'b10) err_cnt = err_cnt + 1;\n"
+      "    if (y_loc_bit       !== 1'b1)  err_cnt = err_cnt + 1;\n"
+      "    if (y_case1         !== 4'h9)  err_cnt = err_cnt + 1;\n"
+      "    if (y_oob_2s        !== 4'h0)  err_cnt = err_cnt + 1;\n"
+      "    if (y_neg_ps        !== 4'b11xx) err_cnt = err_cnt + 1;\n"
+      "    if (y_rhs_sgn       !== 8'hff) err_cnt = err_cnt + 1;\n"
+      "    load = 1;\n"
+      "    #2 clk = 1;\n"
+      "    #2 clk = 0;\n"
+      "    if (y_astar_unfired !== 8'haa) err_cnt = err_cnt + 1;\n"
+      "    if (y_astar_mnba    !== 8'h77) err_cnt = err_cnt + 1;\n"
+      "    if (y_else_ff       !== 8'h3c) err_cnt = err_cnt + 1;\n"
+      "    done = 1;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast = opt_get_int(OPT_ISLAND_FAST);
+
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+   opt_set_int(OPT_ISLAND_FAST, 1);
+
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, strlen(src), loc_file_ref("test_fuzz_reg.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t m;
+   while ((m = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), m);
+      vlog_check(m);
+      fail_if_errors();
+      vlog_simp(m);
+   }
+
+   ident_t qual = ident_prefix(lib_name(lib_work()), ident_new("top_fuzz_reg"), '.');
+   object_t *obj = lib_get_generic(lib_work(), qual, NULL);
+   ck_assert_ptr_nonnull(obj);
+
+   mir_context_t *mc = mir_context_new();
+   unit_registry_t *ur = unit_registry_new(mc);
+   jit_t *jit = jit_new(ur, mc);
+   rt_model_t *model = model_new(jit, NULL);
+   vpi_context_t *vpi = vpi_context_new();
+
+   object_t *tops[1] = { obj };
+   tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+   fail_if_errors();
+   ck_assert_ptr_nonnull(top);
+
+   core_design_t *cd = svcore_get_design();
+   ck_assert_ptr_nonnull(cd);
+   ck_assert_uint_eq(cd->regions.count, 1);
+   ck_assert(svcore_region_is_active(cd->regions.items[0]));
+
+   vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+   model_reset(model);
+   model_run(model, UINT64_MAX);
+   fail_if_errors();
+
+   tree_t top_blk = tree_stmt(top, 0);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "done"), 1);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "err_cnt"), 0);
+
+   model_free(model);
+   vpi_context_free(vpi);
+   jit_free(jit);
+   unit_registry_free(ur);
+   mir_context_free(mc);
+   svcore_reset();
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -2376,6 +2572,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_ff_mw_bank_dirty_skip);
    tcase_add_test(tc, test_svcore_multi_group_change_mask);
    tcase_add_test(tc, test_svcore_t0_edges_2s_coerce_and_rbw);
+   tcase_add_test(tc, test_svcore_fuzz_regressions_and_astar_t0);
    suite_add_tcase(s, tc);
 
    return s;
