@@ -2170,6 +2170,10 @@ typedef struct {
    int32_t          override_net_id;
    uint32_t         override_bit;
    int32_t          override_val_v; // -1 if inactive
+
+   // Tracking explicit RHS reads before write in combinational always blocks
+   bool             in_comb_always;
+   A(int32_t)       comb_rbw_nets;
 } flat_ctx_t;
 
 // Vertex constructors
@@ -3106,6 +3110,20 @@ static int32_t ssa_read(flat_ctx_t *fc, ssa_state_t *ssa, int32_t target_id)
                            : emit_const_fill(fc, lv->width, UINT64_MAX, UINT64_MAX);
 }
 
+static int32_t ssa_read_expr(flat_ctx_t *fc, ssa_state_t *ssa, int32_t target_id)
+{
+   if (fc->in_comb_always && target_id >= 0
+       && (ssa == NULL || ssa_find_bind(&ssa->binds, target_id) == NULL)) {
+      bool dup = false;
+      for (unsigned i = 0; i < fc->comb_rbw_nets.count; i++) {
+         if (fc->comb_rbw_nets.items[i] == target_id) { dup = true; break; }
+      }
+      if (!dup)
+         APUSH(fc->comb_rbw_nets, target_id);
+   }
+   return ssa_read(fc, ssa, target_id);
+}
+
 static int32_t ssa_read_nba_base(flat_ctx_t *fc, ssa_state_t *ssa,
                                  int32_t target_id)
 {
@@ -3733,7 +3751,7 @@ static int32_t lower_select_read(flat_ctx_t *fc, blk_env_t *env,
                cur_type = unwrap_typedef(vlog_type(net->decl));
             }
             else {
-               base_v = ssa_read(fc, ssa, c_nid);
+               base_v = ssa_read_expr(fc, ssa, c_nid);
                cur_w = net->width;
                cur_type = unwrap_typedef(vlog_type(net->decl));
             }
@@ -3788,8 +3806,8 @@ static int32_t lower_select_read(flat_ctx_t *fc, blk_env_t *env,
                   if (ep < 0 || (uint64_t)ep >= ua->depth)
                      base_v = emit_const_fill(fc, ua->width, UINT64_MAX, UINT64_MAX);
                   else
-                     base_v = ssa_read(fc, ssa,
-                                       core_net_find(fc->r, ua->base_net_id + (int32_t)ep));
+                     base_v = ssa_read_expr(fc, ssa,
+                                            core_net_find(fc->r, ua->base_net_id + (int32_t)ep));
                }
                else {
                   // Dynamic read of scalarised unpacked array -> CASE_SEL
@@ -3806,8 +3824,8 @@ static int32_t lower_select_read(flat_ctx_t *fc, blk_env_t *env,
                                                        (uint64_t)(ua->lo + (int64_t)k),
                                                        0, isg);
                      APUSH(preds, emit_binary(fc, CORE_OP_EQ, idx_v, kv, 1, isg));
-                     APUSH(vals, ssa_read(fc, ssa,
-                                          core_net_find(fc->r, ua->base_net_id + (int32_t)k)));
+                     APUSH(vals, ssa_read_expr(fc, ssa,
+                                               core_net_find(fc->r, ua->base_net_id + (int32_t)k)));
                   }
                   const int32_t cid = alloc_vert(fc, CORE_OP_CASE_SEL,
                                                  ua->width, ua->is_signed, false);
@@ -4124,7 +4142,7 @@ static int32_t lower_expr(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
             else {
                const int32_t nid = env_lookup_net(env, d);
                if (nid >= 0)
-                  v = ssa_read(fc, ssa, core_net_find(fc->r, nid));
+                  v = ssa_read_expr(fc, ssa, core_net_find(fc->r, nid));
                else if ((vlog_kind(d) == V_LOCALPARAM
                          || vlog_kind(d) == V_PARAM_DECL
                          || vlog_kind(d) == V_ENUM_NAME)
@@ -4159,7 +4177,7 @@ static int32_t lower_expr(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
             if (tenv != NULL) {
                const int32_t nid = env_lookup_net(tenv, tdecl);
                if (nid >= 0) {
-                  int32_t v = ssa_read(fc, ssa, core_net_find(fc->r, nid));
+                  int32_t v = ssa_read_expr(fc, ssa, core_net_find(fc->r, nid));
                   if (ctx_w > 0)
                      v = emit_resize(fc, v, ctx_w,
                                      ctx_signed && fc->r->verts.items[v].is_signed);
@@ -5900,8 +5918,25 @@ static void lower_always_comb(flat_ctx_t *fc, blk_env_t *env,
                               const vlog_node_list_t *stmts)
 {
    ssa_state_t ssa = { .is_seq = false, .path_cond_v = -1 };
+   fc->in_comb_always = true;
+   fc->comb_rbw_nets.count = 0;
    for (unsigned i = 0; i < stmts->count; i++)
       lower_stmt(fc, env, &ssa, stmts->items[i]);
+   fc->in_comb_always = false;
+
+   for (unsigned i = 0; i < ssa.binds.count; i++) {
+      const ssa_bind_t *b = &(ssa.binds.items[i]);
+      if (!b->written || b->target_id < 0)
+         continue;
+      for (unsigned k = 0; k < fc->comb_rbw_nets.count; k++) {
+         if (fc->comb_rbw_nets.items[k] == b->target_id) {
+            emit_opaque(fc, 1, "comb read-before-write",
+                        stmts->count > 0 ? stmts->items[0] : NULL,
+                        env->bn->block);
+            break;
+         }
+      }
+   }
 
    emit_comb_always_results(fc, &ssa);
    ssa_free(&ssa);
@@ -6978,6 +7013,7 @@ static core_region_t *flatten_region(build_index_t *idx, blk_node_t *root_bn,
    ACLEAR(fc.const_vals);
    ACLEAR(fc.port_assigns);
    ACLEAR(fc.locals);
+   ACLEAR(fc.comb_rbw_nets);
    if (fc.local_map != NULL)
       hash_free(fc.local_map);
    hash_free(fc.bn_to_env);
