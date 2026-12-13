@@ -653,6 +653,37 @@ static void add_vert_dep_xmask(const core_region_t *r, const core_sched_t *s,
 }
 
 typedef struct {
+   int32_t     fi;
+   uint8_t     has_rst;
+   int32_t     rst_net;
+   const char *hier;
+   size_t      mod_len;
+} ff_sort_item_t;
+
+static size_t ff_mod_prefix_len(const char *hier)
+{
+   if (hier == NULL)
+      return 0;
+   const char *dot = strrchr(hier, '.');
+   return dot != NULL ? (size_t)(dot - hier) : 0;
+}
+
+static int cmp_ff_sort_item(const void *a, const void *b)
+{
+   const ff_sort_item_t *fa = a, *fb = b;
+   if (fa->has_rst != fb->has_rst)
+      return fa->has_rst < fb->has_rst ? -1 : 1;
+   if (fa->rst_net != fb->rst_net)
+      return fa->rst_net < fb->rst_net ? -1 : 1;
+   if (fa->hier != fb->hier) {
+      const int c = strcmp(fa->hier ? fa->hier : "", fb->hier ? fb->hier : "");
+      if (c != 0)
+         return c;
+   }
+   return fa->fi < fb->fi ? -1 : (fa->fi > fb->fi ? 1 : 0);
+}
+
+typedef struct {
    int32_t  v;
    uint32_t edge_i;
 } tarjan_frame_t;
@@ -1105,23 +1136,63 @@ bool svcore_schedule_region(core_region_t *r)
    for (unsigned d = 0; d < s->clk_domains.count; d++) {
       core_clk_domain_t *cd = &(s->clk_domains.items[d]);
 
-      // FF banks
+      // Sort FFs to isolate resettable vs unreset FFs, separate async-reset
+      // domains, and group FFs by module hierarchy prefix.
+      if (cd->ff_ids.count > 1) {
+         ff_sort_item_t *items LOCAL =
+            xmalloc_array(cd->ff_ids.count, sizeof(ff_sort_item_t));
+         for (unsigned i = 0; i < cd->ff_ids.count; i++) {
+            const int32_t fi = cd->ff_ids.items[i];
+            const core_ff_t *ff = &(r->ffs.items[fi]);
+            const char *hn = istr(r->nets.items[ff->net_id].hier_name);
+            items[i].fi      = fi;
+            items[i].has_rst = ff->rst_net >= 0 ? 0 : 1;
+            items[i].rst_net = ff->rst_net;
+            items[i].hier    = hn;
+            items[i].mod_len = ff_mod_prefix_len(hn);
+         }
+         qsort(items, cd->ff_ids.count, sizeof(ff_sort_item_t), cmp_ff_sort_item);
+         for (unsigned i = 0; i < cd->ff_ids.count; i++)
+            cd->ff_ids.items[i] = items[i].fi;
+      }
+
+      // FF banks (strict reset/unreset isolation + module-prefix splitting)
       int32_t cur_bank = -1;
+      bool cur_has_rst = false;
+      int32_t cur_rst_net = -1;
+      const char *cur_hier = NULL;
+      size_t cur_mod_len = 0;
       for (unsigned i = 0; i < cd->ff_ids.count; i++) {
          const int32_t fi = cd->ff_ids.items[i];
          const core_ff_t *ff = &(r->ffs.items[fi]);
          const uint32_t nw = core_nwords(r->nets.items[ff->net_id].width);
          const uint32_t w = 24u * nw + (ff->en_v >= 0 ? 10u : 0u)
             + (ff->rst_net >= 0 ? 12u : 0u);
+         const bool has_rst = (ff->rst_net >= 0);
+         const char *hn = istr(r->nets.items[ff->net_id].hier_name);
+         const size_t mlen = ff_mod_prefix_len(hn);
 
          if (cur_bank >= 0) {
             const core_ff_bank_t *bk = &(s->ff_banks.items[cur_bank]);
-            if (bk->ff_ids.count >= CORE_FF_BANK_MAX_FFS
+            const uint32_t max_ffs = has_rst
+               ? CORE_RST_FF_BANK_MAX_FFS : CORE_UNRST_FF_BANK_MAX_FFS;
+            const uint32_t mod_split_min = has_rst ? 16u : 8u;
+            const bool mod_changed = (mlen != cur_mod_len)
+               || (mlen > 0 && cur_hier != NULL
+                   && memcmp(hn, cur_hier, mlen) != 0);
+            if (has_rst != cur_has_rst
+                || ff->rst_net != cur_rst_net
+                || bk->ff_ids.count >= max_ffs
+                || (mod_changed && bk->ff_ids.count >= mod_split_min)
                 || (bk->ff_ids.count > 0 && bk->est_irs + w > CORE_FF_BANK_MAX_IRS))
                cur_bank = -1;
          }
          if (cur_bank < 0) {
             cur_bank = (int32_t)s->ff_banks.count;
+            cur_has_rst = has_rst;
+            cur_rst_net = ff->rst_net;
+            cur_hier = hn;
+            cur_mod_len = mlen;
             core_ff_bank_t bk = { .id = (uint32_t)cur_bank, .clk_dom_id = d };
             APUSH(s->ff_banks, bk);
             APUSH(cd->ff_bank_ids, (uint32_t)cur_bank);
@@ -1478,20 +1549,9 @@ bool svcore_schedule_region(core_region_t *r)
          s->net_x_bit[cp->out_nets.items[i]] = cp->x_bit;
    }
 
-   // Memories (1 bit each if <= 32, else bucket into 32 bits)
-   if (nmems > 0) {
-      if (nmems <= 32) {
-         for (uint32_t m = 0; m < nmems; m++)
-            s->mem_x_bit[m] = alloc_x_bit(s);
-      }
-      else {
-         uint32_t mbits[32];
-         for (unsigned k = 0; k < 32; k++)
-            mbits[k] = alloc_x_bit(s);
-         for (uint32_t m = 0; m < nmems; m++)
-            s->mem_x_bit[m] = mbits[m & 31u];
-      }
-   }
+   // Memories do not reserve x_bits or poison dep_mask: _2s MEM_RD checks
+   // bounds and mem_b != 0 lazily per accessed row and bails to _4s only
+   // when an actual X/Z or out-of-bounds entry is read.
 
    // Remaining undriven slotted nets -> undriven_x_bit
    for (uint32_t nid = 0; nid < nnets; nid++) {
@@ -1511,15 +1571,12 @@ bool svcore_schedule_region(core_region_t *r)
          const core_vert_t *v = &(r->verts.items[vid]);
 
          if (v->op == CORE_OP_NET_RD && v->a >= 0) {
-            const uint32_t xb = s->net_x_bit[v->a];
-            if (xb != CORE_NO_SLOT && xb != cp->x_bit)
-               core_xmask_set(cp->dep_mask, xb);
+            if (!r->nets.items[v->a].is_two_state) {
+               const uint32_t xb = s->net_x_bit[v->a];
+               if (xb != CORE_NO_SLOT && xb != cp->x_bit)
+                  core_xmask_set(cp->dep_mask, xb);
+            }
             continue;
-         }
-         if (v->op == CORE_OP_MEM_RD && v->a >= 0) {
-            const uint32_t mi = s->mem_idx_of_net[v->a];
-            if (mi != CORE_NO_SLOT)
-               core_xmask_set(cp->dep_mask, s->mem_x_bit[mi]);
          }
 
          pdeps.count = 0;

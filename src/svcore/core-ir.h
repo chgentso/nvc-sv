@@ -274,17 +274,19 @@ typedef struct {
    struct _core_sched *sched;
 } core_region_t;
 
-#define CORE_NO_SLOT          UINT32_MAX
-#define CORE_XMASK_WORDS      4
-#define CORE_XMASK_BITS       (CORE_XMASK_WORDS * 64u)
-#define CORE_STEP_MASK_WORDS  4
-#define CORE_STEP_MASK_BITS   (CORE_STEP_MASK_WORDS * 64u)
-#define CORE_SCC_MAX_SIZE     64
-#define CORE_SCC_MAX_ITERS    16
-#define CORE_PART_TARGET_IRS  14000
-#define CORE_PART_MAX_IRS     20000
-#define CORE_FF_BANK_MAX_IRS  16000
-#define CORE_FF_BANK_MAX_FFS  600
+#define CORE_NO_SLOT             UINT32_MAX
+#define CORE_XMASK_WORDS         8
+#define CORE_XMASK_BITS          (CORE_XMASK_WORDS * 64u)
+#define CORE_STEP_MASK_WORDS     4
+#define CORE_STEP_MASK_BITS      (CORE_STEP_MASK_WORDS * 64u)
+#define CORE_SCC_MAX_SIZE        64
+#define CORE_SCC_MAX_ITERS       16
+#define CORE_PART_TARGET_IRS     14000
+#define CORE_PART_MAX_IRS        20000
+#define CORE_FF_BANK_MAX_IRS     16000
+#define CORE_FF_BANK_MAX_FFS     600
+#define CORE_RST_FF_BANK_MAX_FFS 96
+#define CORE_UNRST_FF_BANK_MAX_FFS 48
 
 typedef enum {
    CORE_PROD_ALWAYS = 0,

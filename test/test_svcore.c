@@ -1583,6 +1583,106 @@ START_TEST(test_svcore_opt_cse_casez_and_2s)
 }
 END_TEST
 
+START_TEST(test_svcore_sram_lazy_2s_bail_and_x_isolation)
+{
+   const char *src =
+      "module sram_xiso_dut (\n"
+      "  input  logic        clk,\n"
+      "  input  logic        rst_n,\n"
+      "  input  logic        we,\n"
+      "  input  logic [2:0]  waddr,\n"
+      "  input  logic [15:0] wdata,\n"
+      "  input  logic [2:0]  raddr,\n"
+      "  output logic [15:0] rdata,\n"
+      "  output logic [7:0]  rst_q,\n"
+      "  output logic [7:0]  unrst_q\n"
+      ");\n"
+      "  logic [15:0] mem [0:7];\n"
+      "  always @(posedge clk) begin\n"
+      "    if (we) mem[waddr] <= wdata;\n"
+      "    unrst_q <= wdata[7:0];\n"
+      "  end\n"
+      "  always @(posedge clk or negedge rst_n) begin\n"
+      "    if (!rst_n) rst_q <= 8'h5a;\n"
+      "    else        rst_q <= rst_q + 8'h01;\n"
+      "  end\n"
+      "  assign rdata = mem[raddr];\n"
+      "endmodule\n"
+      "\n"
+      "module tb_sram_xiso;\n"
+      "  logic clk = 0, rst_n = 1, we = 0;\n"
+      "  logic [2:0] waddr = 0, raddr = 0;\n"
+      "  logic [15:0] wdata = 0, rdata;\n"
+      "  logic [7:0] rst_q, unrst_q;\n"
+      "  sram_xiso_dut u_dut (\n"
+      "    .clk(clk), .rst_n(rst_n), .we(we), .waddr(waddr), .wdata(wdata),\n"
+      "    .raddr(raddr), .rdata(rdata), .rst_q(rst_q), .unrst_q(unrst_q)\n"
+      "  );\n"
+      "  initial #10 $finish;\n"
+      "endmodule\n";
+
+   elab_vlog_src(src, "TB_SRAM_XISO");
+
+   core_design_t *d = svcore_get_design();
+   ck_assert_ptr_nonnull(d);
+   ck_assert_int_eq(d->regions.count, 1);
+
+   core_region_t *r = d->regions.items[0];
+   const core_sched_t *s = r->sched;
+   ck_assert_ptr_nonnull(s);
+   ck_assert(!s->failed);
+
+   jit_t *jit = get_jit();
+
+   // 1. Resettable and unreset FFs must be isolated into distinct FF banks
+   const int32_t n_rst_q   = find_net_by_suffix(r, ".rst_q");
+   const int32_t n_unrst_q = find_net_by_suffix(r, ".unrst_q");
+   ck_assert_int_ge(n_rst_q, 0);
+   ck_assert_int_ge(n_unrst_q, 0);
+   ck_assert_uint_ne(s->net_x_bit[n_rst_q], s->net_x_bit[n_unrst_q]);
+
+   // 2. Memory must not allocate an x_bit (lazy per-row bail in _2s instead)
+   ck_assert_uint_eq(r->memories.count, 1);
+   ck_assert_uint_eq(s->mem_x_bit[0], CORE_NO_SLOT);
+
+   // 3. Test _2s SRAM read: index 0 is X (bails), index 1 is 16'hBEEF (stays 2s)
+   const uint32_t sl_raddr = s->net_slot[find_net_by_suffix(r, ".raddr")];
+   const uint32_t sl_rdata = s->net_slot[find_net_by_suffix(r, ".rdata")];
+   uint64_t *sa = xcalloc_array(MAX(1u, s->n_state_words), sizeof(uint64_t));
+   uint64_t *sb = xcalloc_array(MAX(1u, s->n_state_words), sizeof(uint64_t));
+   uint64_t mem_a[8] = { 0xffff, 0xbeef, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff };
+   uint64_t mem_b[8] = { 0xffff, 0x0000, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff };
+   uint64_t *ma_ptrs[1] = { mem_a };
+   uint64_t *mb_ptrs[1] = { mem_b };
+
+   // Read clean index 1 -> _2s succeeds with no bail
+   sa[sl_raddr] = 1;
+   int64_t bailed = 0;
+   for (unsigned p = 0; p < s->comb_parts.count; p++)
+      bailed |= call_core_2s(jit, s->comb_parts.items[p].sym_2s, sa, ma_ptrs, mb_ptrs);
+   ck_assert_int_eq(bailed, 0);
+   ck_assert_uint_eq(sa[sl_rdata], 0xbeef);
+
+   // Read X index 0 -> _2s bails cleanly, _4s produces 16'hxxxx
+   sa[sl_raddr] = 0;
+   bailed = 0;
+   for (unsigned p = 0; p < s->comb_parts.count; p++)
+      bailed |= call_core_2s(jit, s->comb_parts.items[p].sym_2s, sa, ma_ptrs, mb_ptrs);
+   ck_assert_int_eq(bailed, 1);
+
+   int64_t any_x = 0;
+   for (unsigned p = 0; p < s->comb_parts.count; p++)
+      any_x |= call_core_4s(jit, s->comb_parts.items[p].sym_4s, sa, sb, ma_ptrs, mb_ptrs);
+   ck_assert_int_ne(any_x, 0);
+   ck_assert_uint_eq(sa[sl_rdata], 0xffff);
+   ck_assert_uint_eq(sb[sl_rdata], 0xffff);
+
+   free(sa);
+   free(sb);
+   svcore_reset();
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -1597,6 +1697,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_rt_multi_region_and_persist);
    tcase_add_test(tc, test_svcore_opt_const_alg_slice);
    tcase_add_test(tc, test_svcore_opt_cse_casez_and_2s);
+   tcase_add_test(tc, test_svcore_sram_lazy_2s_bail_and_x_isolation);
    suite_add_tcase(s, tc);
 
    return s;
