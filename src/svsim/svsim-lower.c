@@ -319,12 +319,14 @@ bool vlog_svsim_link_enabled(void)
       return !svsim_run_fallback;
 }
 
-// Whether svsim may run BODY: always with --sv-engine=fast, and with
-// --sv-engine=auto when it chose svsim for the subtrees of its instances
+// Whether svsim may run BODY: always with --sv-engine=fast or core
+// (for non-core fallback blocks), and with --sv-engine=auto when it
+// chose svsim for the subtrees of its instances
 bool vlog_svsim_body_selected(vlog_node_t body)
 {
-   return opt_get_int(OPT_SV_ENGINE) != SV_ENGINE_AUTO
-      || svsim_auto_selects(body);
+   const int engine = opt_get_int(OPT_SV_ENGINE);
+   return (engine == SV_ENGINE_FAST || engine == SV_ENGINE_CORE)
+      || (engine == SV_ENGINE_AUTO && svsim_auto_selects(body));
 }
 
 // NVC_SVSIM_EXCLUDE=GLOB[,GLOB...]: module bodies whose qualified name

@@ -39,6 +39,7 @@ typedef struct {
    bool     no_specify;    // Elaborated with --no-specify
    bool     no_timing_checks;   // Elaborated with --no-timing-checks
    uint8_t  delay_select;  // Elaborated with --delay=min (1) or max (2)
+   bool     sv_core;       // Elaborated with --sv-engine=core
 } unit_meta_t;
 
 lib_t lib_find(ident_t name);

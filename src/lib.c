@@ -1167,6 +1167,7 @@ static void lib_read_meta(fbuf_t *f, unit_meta_t *meta)
    meta->no_specify = (flags >> 11) & 1;
    meta->no_timing_checks = (flags >> 12) & 1;
    meta->delay_select = (flags >> 13) & 3;
+   meta->sv_core = (flags >> 15) & 1;
 }
 
 static lib_unit_t *lib_read_unit(lib_t lib, ident_t id)
@@ -1415,7 +1416,7 @@ static void lib_save_unit(lib_t lib, lib_unit_t *unit)
        || unit->meta.rtl_islands || unit->meta.two_state
        || unit->meta.island_spec || unit->meta.sv_auto
        || unit->meta.no_specify || unit->meta.no_timing_checks
-       || unit->meta.delay_select) {
+       || unit->meta.delay_select || unit->meta.sv_core) {
       write_u8('M', f);
 
       if (unit->meta.cover_file != NULL) {
@@ -1436,7 +1437,8 @@ static void lib_save_unit(lib_t lib, lib_unit_t *unit)
                    | ((uint64_t)unit->meta.two_state_time0 << 10)
                    | ((uint64_t)unit->meta.no_specify << 11)
                    | ((uint64_t)unit->meta.no_timing_checks << 12)
-                   | ((uint64_t)(unit->meta.delay_select & 3) << 13));
+                   | ((uint64_t)(unit->meta.delay_select & 3) << 13)
+                   | ((uint64_t)unit->meta.sv_core << 15));
    }
 
    write_u8('\0', f);

@@ -394,9 +394,11 @@ static void parse_sv_engine_option(const char *arg)
       opt_set_int(OPT_SV_ENGINE, SV_ENGINE_ISLANDS);
    else if (strcasecmp(arg, "auto") == 0)
       opt_set_int(OPT_SV_ENGINE, SV_ENGINE_AUTO);
+   else if (strcasecmp(arg, "core") == 0)
+      opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
    else
       fatal("invalid $bold$--sv-engine$$ option '%s' "
-            "(expected islands, fast, or auto)", arg);
+            "(expected islands, fast, auto, or core)", arg);
 }
 
 static void parse_two_state_option(const char *arg)
@@ -1504,6 +1506,8 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
    // version without it runs in the RTL islands
    meta.sv_auto = meta.rtl_islands == RTL_ISLANDS_HIER
       && opt_get_int(OPT_SV_ENGINE) == SV_ENGINE_AUTO;
+   meta.sv_core = meta.rtl_islands == RTL_ISLANDS_HIER
+      && opt_get_int(OPT_SV_ENGINE) == SV_ENGINE_CORE;
    if (meta.sv_auto) {
       // Chosen at the end of elab() from the analyses the elaboration
       // made, and kept in the design so that a run does not choose again
@@ -2045,8 +2049,8 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
    }
    else {
       opt_set_int(OPT_RTL_ISLANDS, meta->rtl_islands);
-      opt_set_int(OPT_SV_ENGINE, meta->sv_auto ? SV_ENGINE_AUTO
-                  : SV_ENGINE_ISLANDS);
+      opt_set_int(OPT_SV_ENGINE, meta->sv_core ? SV_ENGINE_CORE
+                  : meta->sv_auto ? SV_ENGINE_AUTO : SV_ENGINE_ISLANDS);
    }
    // --sv-engine=auto: the engines chosen when the design was elaborated
    if (meta->sv_auto && meta->sv_auto_kept)
@@ -3556,11 +3560,12 @@ static void usage(void)
            { "--no-save", "Do not save the elaborated design to disk" },
            { "--rtl-islands[={off,module,hier}]",
              "Enable compiled RTL island partitioning (default hier)" },
-           { "--sv-engine={islands,fast,auto}",
+           { "--sv-engine={islands,fast,auto,core}",
              "Run SystemVerilog RTL in compiled islands, in the "
-             "fine-grained engine (also with --wave and plug-ins), or "
-             "choose one of them for each top-level Verilog subtree "
-             "(default auto; override with NVC_SV_ENGINE)" },
+             "fine-grained engine (also with --wave and plug-ins), "
+             "choose one of them per subtree (auto), or use the "
+             "flat word-level core engine (default auto; override with "
+             "NVC_SV_ENGINE)" },
            { "--2state[={off,islands,all}]",
              "2-state SystemVerilog simulation (default off): islands makes "
              "the nets of the RTL islands and the SV engine 2-state, all "

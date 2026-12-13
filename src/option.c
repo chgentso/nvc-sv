@@ -174,9 +174,11 @@ static int get_sv_engine_env(void)
       return SV_ENGINE_ISLANDS;
    else if (strcasecmp(env, "fast") == 0)
       return SV_ENGINE_FAST;
+   else if (strcasecmp(env, "core") == 0)
+      return SV_ENGINE_CORE;
    else
       fatal("invalid value '%s' for NVC_SV_ENGINE "
-            "(expected islands, fast, or auto)", env);
+            "(expected islands, fast, auto, or core)", env);
 }
 
 static int get_report_order_env(void)

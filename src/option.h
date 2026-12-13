@@ -126,6 +126,7 @@ typedef enum {
    SV_ENGINE_ISLANDS = 0,
    SV_ENGINE_FAST = 1,
    SV_ENGINE_AUTO = 2,      // svsim or islands per Verilog subtree
+   SV_ENGINE_CORE = 3,      // flat word-level 4-state core engine
 } sv_engine_t;
 
 typedef enum {
