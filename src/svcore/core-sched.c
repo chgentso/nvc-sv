@@ -685,9 +685,8 @@ static void detect_latch_self_reads(const core_region_t *r,
 
 static uint32_t alloc_x_bit(core_sched_t *s)
 {
-   if (s->n_x_bits < CORE_XMASK_BITS)
-      return s->n_x_bits++;
-   return CORE_XMASK_BITS - 1;
+   const uint32_t id = s->n_x_bits++;
+   return id < CORE_XMASK_BITS ? id : (CORE_XMASK_BITS - 1u);
 }
 
 static void add_vert_dep_xmask(const core_region_t *r, const core_sched_t *s,
@@ -3285,7 +3284,8 @@ bool svcore_schedule_region(core_region_t *r)
          if (v->op == CORE_OP_NET_RD && v->a >= 0) {
             if (!r->nets.items[v->a].is_two_state) {
                const uint32_t xb = s->net_x_bit[v->a];
-               if (xb != CORE_NO_SLOT && xb != cp->x_bit)
+               const bool same_part = (comb_part_of_net[v->a] == (int32_t)p);
+               if (xb != CORE_NO_SLOT && (cp->is_scc || !same_part))
                   core_xmask_set(cp->dep_mask, xb);
                add_net_rd_slot(r, s, v->a, &(cp->rd_slots));
             }
@@ -3302,12 +3302,14 @@ bool svcore_schedule_region(core_region_t *r)
             if (rop == CORE_OP_CONST || r->verts.items[rv].is_two_state)
                continue;
             if (rop == CORE_OP_NET_RD) {
-               if (r->nets.items[r->verts.items[rv].a].is_two_state)
+               const int32_t rnid = r->verts.items[rv].a;
+               if (r->nets.items[rnid].is_two_state)
                   continue;
-               const uint32_t xb = s->net_x_bit[r->verts.items[rv].a];
-               if (xb != CORE_NO_SLOT && (cp->is_scc || xb != cp->x_bit))
+               const uint32_t xb = s->net_x_bit[rnid];
+               const bool same_part = (comb_part_of_net[rnid] == (int32_t)p);
+               if (xb != CORE_NO_SLOT && (cp->is_scc || !same_part))
                   core_xmask_set(cp->dep_mask, xb);
-               add_net_rd_slot(r, s, r->verts.items[rv].a, &(cp->rd_slots));
+               add_net_rd_slot(r, s, rnid, &(cp->rd_slots));
             }
             else if (s->vert_part[rv] != (int32_t)p) {
                add_vert_dep_xmask(r, s, rv, cp->dep_mask);
@@ -3409,6 +3411,7 @@ void svcore_schedule_design(core_design_t *d)
    uint32_t tot_parts = 0, tot_lsteps = 0, tot_clkdom = 0, tot_ffbanks = 0;
    uint32_t tot_mwbanks = 0, tot_arstdom = 0, tot_sccs = 0, max_scc = 0;
    uint32_t max_est_irs = 0, tot_bypass = 0;
+   uint32_t max_x_bits = 0, n_x_ovf = 0;
    uint64_t tot_state_w = 0, tot_next_w = 0, tot_ssa = 0, tot_slotv = 0;
 
    for (unsigned i = 0; i < d->regions.count; i++) {
@@ -3428,6 +3431,8 @@ void svcore_schedule_design(core_design_t *d)
       tot_sccs += s->n_sccs;
       if (s->max_scc_size > max_scc) max_scc = s->max_scc_size;
       if (s->max_part_est_irs > max_est_irs) max_est_irs = s->max_part_est_irs;
+      if (s->n_x_bits > max_x_bits) max_x_bits = s->n_x_bits;
+      if (s->n_x_bits > CORE_XMASK_BITS) n_x_ovf++;
       tot_bypass += s->n_bypassed_extracts;
       tot_state_w += s->n_state_words;
       tot_next_w += s->n_next_words;
@@ -3443,11 +3448,13 @@ void svcore_schedule_design(core_design_t *d)
       printf("SVCORE-SCHED: %u/%u regions ok (%u failed) in %.1fms: "
              "parts=%u (max_est_irs=%u) lsteps=%u clk_dom=%u ff_banks=%u "
              "mw_banks=%u arst_dom=%u sccs=%u (max_scc=%u bypass=%u) "
-             "state_w=%"PRIu64" next_w=%"PRIu64" ssa_verts=%"PRIu64"/%"PRIu64" (%.1f%%)\n",
+             "max_x_bits=%u (ovf=%u) state_w=%"PRIu64" next_w=%"PRIu64" "
+             "ssa_verts=%"PRIu64"/%"PRIu64" (%.1f%%)\n",
              n_ok, d->regions.count, n_fail, (double)d->sched_us / 1000.0,
              tot_parts, max_est_irs, tot_lsteps, tot_clkdom, tot_ffbanks,
              tot_mwbanks, tot_arstdom, tot_sccs, max_scc, tot_bypass,
-             tot_state_w, tot_next_w, tot_ssa, tot_ssa + tot_slotv, ssa_pct);
+             max_x_bits, n_x_ovf, tot_state_w, tot_next_w,
+             tot_ssa, tot_ssa + tot_slotv, ssa_pct);
 
       if (core_dump_enabled()) {
          for (unsigned i = 0; i < d->regions.count; i++) {

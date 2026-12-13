@@ -3072,6 +3072,123 @@ START_TEST(test_svcore_partial_reset_ff_merge)
 }
 END_TEST
 
+START_TEST(test_svcore_xbit_saturation_refcount)
+{
+   const char *src =
+      "module xsat_dut (\n"
+      "  input  logic [519:0] clks,\n"
+      "  input  logic [519:0] din,\n"
+      "  input  logic         obs_clk,\n"
+      "  output logic         obs_x,\n"
+      "  output logic         obs_clean\n"
+      ");\n"
+      "  wire [519:0] q;\n"
+      "  genvar i;\n"
+      "  generate\n"
+      "    for (i = 0; i < 520; i = i + 1) begin : g\n"
+      "      reg qi;\n"
+      "      always @(posedge clks[i]) qi <= din[i];\n"
+      "      assign q[i] = qi;\n"
+      "    end\n"
+      "  endgenerate\n"
+      "  always @(posedge obs_clk) begin\n"
+      "    obs_x     <= q[515] & 1'b1;\n"
+      "    obs_clean <= q[517] & 1'b1;\n"
+      "  end\n"
+      "endmodule\n"
+      "module top_xsat;\n"
+      "  logic [519:0] clks = 520'd0;\n"
+      "  logic [519:0] din  = 520'd0;\n"
+      "  logic         obs_clk = 0;\n"
+      "  wire          obs_x, obs_clean;\n"
+      "  logic         done = 0;\n"
+      "  logic [7:0]   err_cnt = 0;\n"
+      "  xsat_dut u(.*);\n"
+      "  initial begin\n"
+      "    // Drive units 516 and 517 (both in saturated bucket 511) clean while 515 stays X\n"
+      "    #2 din[516] = 1'b1; din[517] = 1'b1;\n"
+      "    #2 clks[516] = 1'b1; clks[517] = 1'b1;\n"
+      "    #2 clks[516] = 1'b0; clks[517] = 1'b0;\n"
+      "    // Sample observer: obs_x MUST stay X (not falsely run 2-state!)\n"
+      "    #2 obs_clk = 1'b1; #2 obs_clk = 1'b0;\n"
+      "    if (obs_x     !== 1'bx) err_cnt = err_cnt + 1;\n"
+      "    if (obs_clean !== 1'b1) err_cnt = err_cnt + 1;\n"
+      "    // Now clean unit 515 -> obs_x must become 0\n"
+      "    #2 din[515] = 1'b0; clks[515] = 1'b1; #2 clks[515] = 1'b0;\n"
+      "    #2 obs_clk = 1'b1; #2 obs_clk = 1'b0;\n"
+      "    if (obs_x     !== 1'b0) err_cnt = err_cnt + 1;\n"
+      "    if (obs_clean !== 1'b1) err_cnt = err_cnt + 1;\n"
+      "    // Re-inject X into 515, clean 516 again -> obs_x must return to X\n"
+      "    #2 din[515] = 1'bx; clks[515] = 1'b1; #2 clks[515] = 1'b0;\n"
+      "    #2 din[516] = 1'b0; clks[516] = 1'b1; #2 clks[516] = 1'b0;\n"
+      "    #2 obs_clk = 1'b1; #2 obs_clk = 1'b0;\n"
+      "    if (obs_x     !== 1'bx) err_cnt = err_cnt + 1;\n"
+      "    done = 1;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast = opt_get_int(OPT_ISLAND_FAST);
+
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+   opt_set_int(OPT_ISLAND_FAST, 1);
+
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, strlen(src), loc_file_ref("test_xsat.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t m;
+   while ((m = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), m);
+      vlog_check(m);
+      fail_if_errors();
+      vlog_simp(m);
+   }
+
+   ident_t qual = ident_prefix(lib_name(lib_work()), ident_new("top_xsat"), '.');
+   object_t *obj = lib_get_generic(lib_work(), qual, NULL);
+   ck_assert_ptr_nonnull(obj);
+
+   mir_context_t *mc = mir_context_new();
+   unit_registry_t *ur = unit_registry_new(mc);
+   jit_t *jit = jit_new(ur, mc);
+   rt_model_t *model = model_new(jit, NULL);
+   vpi_context_t *vpi = vpi_context_new();
+
+   object_t *tops[1] = { obj };
+   tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+   fail_if_errors();
+   ck_assert_ptr_nonnull(top);
+
+   core_design_t *cd = svcore_get_design();
+   ck_assert_ptr_nonnull(cd);
+   ck_assert_uint_eq(cd->regions.count, 1);
+   ck_assert(svcore_region_is_active(cd->regions.items[0]));
+   ck_assert_uint_gt(cd->regions.items[0]->sched->n_x_bits, CORE_XMASK_BITS);
+
+   vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+   model_reset(model);
+   model_run(model, UINT64_MAX);
+   fail_if_errors();
+
+   tree_t top_blk = tree_stmt(top, 0);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "done"), 1);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "err_cnt"), 0);
+
+   model_free(model);
+   vpi_context_free(vpi);
+   jit_free(jit);
+   unit_registry_free(ur);
+   mir_context_free(mc);
+   svcore_reset();
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -3097,6 +3214,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_arst_else_only_and_memwr_reset);
    tcase_add_test(tc, test_svcore_const_initial_blocks);
    tcase_add_test(tc, test_svcore_partial_reset_ff_merge);
+   tcase_add_test(tc, test_svcore_xbit_saturation_refcount);
    suite_add_tcase(s, tc);
 
    return s;

@@ -1314,6 +1314,11 @@ struct _core_rt_region {
 
    uint8_t          *in_has_x;
    uint32_t          in_x_bucket_cnt[CORE_XMASK_BITS];
+   bool              x_bit_overflow;
+   uint32_t          sat_x_cnt;
+   uint8_t          *comb_has_x;
+   uint8_t          *latch_has_x;
+   uint8_t          *ff_cur_has_x;
 
    core_jit_fn_t    *comb_2s;
    core_jit_fn_t    *comb_4s;
@@ -1514,6 +1519,39 @@ static inline void reg_xbit_put(core_rt_region_t *reg, uint32_t bit, bool v)
 {
    if (v) reg_xbit_set(reg, bit);
    else   xbit_clear(reg->has_x, bit);
+}
+
+static inline bool reg_unit_has_x(const core_rt_region_t *reg,
+                                  const uint8_t *prod_has_x,
+                                  uint32_t unit_idx, uint32_t bit)
+{
+   if (unlikely(reg->x_bit_overflow && bit >= CORE_XMASK_BITS - 1u))
+      return prod_has_x[unit_idx] != 0;
+   return xbit_test(reg->has_x, bit);
+}
+
+static inline void reg_unit_xbit_put(core_rt_region_t *reg,
+                                     uint8_t *prod_has_x,
+                                     uint32_t unit_idx, uint32_t bit, bool v)
+{
+   if (unlikely(reg->x_bit_overflow && bit >= CORE_XMASK_BITS - 1u)) {
+      const uint8_t old = prod_has_x[unit_idx];
+      const uint8_t nw  = v ? 1u : 0u;
+      if (old != nw) {
+         prod_has_x[unit_idx] = nw;
+         if (nw) {
+            if (reg->sat_x_cnt++ == 0)
+               reg_xbit_set(reg, CORE_XMASK_BITS - 1u);
+         }
+         else {
+            assert(reg->sat_x_cnt > 0);
+            if (--reg->sat_x_cnt == 0)
+               xbit_clear(reg->has_x, CORE_XMASK_BITS - 1u);
+         }
+      }
+      return;
+   }
+   reg_xbit_put(reg, bit, v);
 }
 
 static inline uint8_t read_state_bit4(const core_rt_region_t *reg,
@@ -2380,9 +2418,9 @@ static inline uint32_t eval_one_step(core_rt_region_t *reg, uint32_t si, bool f4
             reg->st_latch_2s++;
             ran_2s = true;
             changed = (ret & 2) != 0;
-            if (unlikely(xbit_test(reg->has_x, ls->x_bit))) {
+            if (unlikely(reg_unit_has_x(reg, reg->latch_has_x, st->idx, ls->x_bit))) {
                zero_slot_ranges_b(reg, ls->wr_off, ls->wr_count);
-               xbit_clear(reg->has_x, ls->x_bit);
+               reg_unit_xbit_put(reg, reg->latch_has_x, st->idx, ls->x_bit, false);
                bump_xbit_b_epoch(reg, ls->x_bit);
                changed = true;
             }
@@ -2396,7 +2434,7 @@ static inline uint32_t eval_one_step(core_rt_region_t *reg, uint32_t si, bool f4
       if (!ran_2s) {
          const int64_t ret = call_unit_4s_at(reg, &(reg->latch_4s[st->idx]), args, tlab);
          reg->st_latch_4s++;
-         reg_xbit_put(reg, ls->x_bit, (ret & 1) != 0);
+         reg_unit_xbit_put(reg, reg->latch_has_x, st->idx, ls->x_bit, (ret & 1) != 0);
          if (unlikely((ret & 4) != 0))
             bump_xbit_b_epoch(reg, ls->x_bit);
          changed = bailed_2s || ((ret & 2) != 0);
@@ -2419,9 +2457,9 @@ static inline uint32_t eval_one_step(core_rt_region_t *reg, uint32_t si, bool f4
             cmask = likely(multi_grp)
                ? (uint32_t)((uint64_t)ret >> 3)
                : ((ret & 2) != 0 ? all_grps_mask(st->chg_count) : 0u);
-            if (unlikely(xbit_test(reg->has_x, cp->x_bit))) {
+            if (unlikely(reg_unit_has_x(reg, reg->comb_has_x, st->idx, cp->x_bit))) {
                zero_slot_ranges_b(reg, cp->wr_off, cp->wr_count);
-               xbit_clear(reg->has_x, cp->x_bit);
+               reg_unit_xbit_put(reg, reg->comb_has_x, st->idx, cp->x_bit, false);
                bump_xbit_b_epoch(reg, cp->x_bit);
                cmask = all_grps_mask(st->chg_count);
             }
@@ -2436,7 +2474,7 @@ static inline uint32_t eval_one_step(core_rt_region_t *reg, uint32_t si, bool f4
          const int64_t ret = call_unit_4s_at(reg, &(reg->comb_4s[st->idx]), args, tlab);
          reg->st_comb_4s++;
          reg->comb_4s_cnt[st->idx]++;
-         reg_xbit_put(reg, cp->x_bit, (ret & 1) != 0);
+         reg_unit_xbit_put(reg, reg->comb_has_x, st->idx, cp->x_bit, (ret & 1) != 0);
          if (unlikely((ret & 4) != 0))
             bump_xbit_b_epoch(reg, cp->x_bit);
          if (unlikely(bailed_2s))
@@ -3114,6 +3152,12 @@ void *x_svcore_register(const void *desc_blob, size_t size)
    reg->ff_bank_pending = xcalloc_array(MAX(1u, h->n_ff_banks), 1);
    reg->ff_bank_4s      = xcalloc_array(MAX(1u, h->n_ff_banks), 1);
    reg->ff_bank_has_x   = xcalloc_array(MAX(1u, h->n_ff_banks), 1);
+   reg->x_bit_overflow  = (h->n_x_bits > CORE_XMASK_BITS);
+   if (reg->x_bit_overflow) {
+      reg->comb_has_x   = xcalloc_array(MAX(1u, h->n_comb_parts), 1);
+      reg->latch_has_x  = xcalloc_array(MAX(1u, h->n_latch_steps), 1);
+      reg->ff_cur_has_x = xcalloc_array(MAX(1u, h->n_ff_banks), 1);
+   }
    reg->ff_bank_changed = xcalloc_array(MAX(1u, h->n_ff_banks), 1);
    reg->mem_changed     = xcalloc_array(MAX(1u, h->n_mems), 1);
    reg->mw_bank_dirty   = xcalloc_array(MAX(1u, h->n_mw_banks), 1);
@@ -3487,6 +3531,12 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
       memset(reg->mw_bail, 0, MAX(1u, h->n_mw_banks) * sizeof(core_bail_state_t));
 
       // Apply state initialisers (X, Z, 0, or const init_v)
+      reg->sat_x_cnt = 0;
+      if (reg->x_bit_overflow) {
+         memset(reg->comb_has_x, 0, MAX(1u, h->n_comb_parts));
+         memset(reg->latch_has_x, 0, MAX(1u, h->n_latch_steps));
+         memset(reg->ff_cur_has_x, 0, MAX(1u, h->n_ff_banks));
+      }
       for (uint32_t i = 0; i < h->n_inits; i++) {
          const core_desc_init_t *di = &(d->inits[i]);
          uint64_t *sa = reg->state_a + di->slot;
@@ -3518,8 +3568,47 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
             }
             any_b |= sb[w];
          }
-         if (any_b != 0 && di->x_bit != CORE_NO_SLOT)
+         if (any_b != 0 && di->x_bit != CORE_NO_SLOT
+             && (!reg->x_bit_overflow || di->x_bit < CORE_XMASK_BITS - 1u))
             xbit_set(reg->has_x, di->x_bit);
+      }
+      if (reg->x_bit_overflow) {
+         for (uint32_t b = 0; b < h->n_ff_banks; b++) {
+            const core_desc_ff_bank_t *bk = &(d->ff_banks[b]);
+            if (bk->x_bit < CORE_XMASK_BITS - 1u)
+               continue;
+            uint64_t acc = 0;
+            for (uint32_t w = 0; w < bk->nwords; w++)
+               acc |= reg->state_b[bk->state_off + w];
+            if (acc != 0)
+               reg_unit_xbit_put(reg, reg->ff_cur_has_x, b, bk->x_bit, true);
+         }
+         for (uint32_t l = 0; l < h->n_latch_steps; l++) {
+            const core_desc_latch_t *ls = &(d->latch_steps[l]);
+            if (ls->x_bit < CORE_XMASK_BITS - 1u)
+               continue;
+            uint64_t acc = 0;
+            for (uint32_t r = 0; r < ls->wr_count; r++) {
+               const core_slot_range_t *sr = &(d->slot_ranges[ls->wr_off + r]);
+               for (uint32_t w = 0; w < sr->nwords; w++)
+                  acc |= reg->state_b[sr->slot + w];
+            }
+            if (acc != 0)
+               reg_unit_xbit_put(reg, reg->latch_has_x, l, ls->x_bit, true);
+         }
+         for (uint32_t p = 0; p < h->n_comb_parts; p++) {
+            const core_desc_comb_t *cp = &(d->comb_parts[p]);
+            if (cp->x_bit < CORE_XMASK_BITS - 1u)
+               continue;
+            uint64_t acc = 0;
+            for (uint32_t r = 0; r < cp->wr_count; r++) {
+               const core_slot_range_t *sr = &(d->slot_ranges[cp->wr_off + r]);
+               for (uint32_t w = 0; w < sr->nwords; w++)
+                  acc |= reg->state_b[sr->slot + w];
+            }
+            if (acc != 0)
+               reg_unit_xbit_put(reg, reg->comb_has_x, p, cp->x_bit, true);
+         }
       }
 
       // Initialise always-@* time-0 unfired guards to 1 (unfired)
@@ -4221,7 +4310,8 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
          const uint64_t *na = reg->next_a + bk->next_off;
          const size_t nbytes = (size_t)bk->nwords * sizeof(uint64_t);
          const bool is_4s = (reg->ff_bank_4s[b] != 0);
-         const bool clear_x = (!is_4s && unlikely(xbit_test(reg->has_x, bk->x_bit)));
+         const bool clear_x = (!is_4s && unlikely(
+            reg_unit_has_x(reg, reg->ff_cur_has_x, b, bk->x_bit)));
 
          // Fast whole-bank unchanged early-out (skip redundant check on tiny multi-sub banks)
          if (!(bk->sub_count > 1u && bk->nwords <= 4u && h->step_gating_ok)) {
@@ -4234,7 +4324,8 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
             else if (is_4s) {
                const uint64_t *nb = reg->next_b + bk->next_off;
                if (memcmp(sa, na, nbytes) == 0 && memcmp(sb, nb, nbytes) == 0) {
-                  reg_xbit_put(reg, bk->x_bit, reg->ff_bank_has_x[b] != 0);
+                  reg_unit_xbit_put(reg, reg->ff_cur_has_x, b, bk->x_bit,
+                                    reg->ff_bank_has_x[b] != 0);
                   reg->st_ff_unchanged++;
                   continue;
                }
@@ -4344,9 +4435,10 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
             }
 
             if (is_4s)
-               reg_xbit_put(reg, bk->x_bit, reg->ff_bank_has_x[b] != 0);
+               reg_unit_xbit_put(reg, reg->ff_cur_has_x, b, bk->x_bit,
+                                 reg->ff_bank_has_x[b] != 0);
             else if (clear_x)
-               xbit_clear(reg->has_x, bk->x_bit);
+               reg_unit_xbit_put(reg, reg->ff_cur_has_x, b, bk->x_bit, false);
 
             if (b_changed)
                bump_xbit_b_epoch(reg, bk->x_bit);
@@ -4383,7 +4475,8 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
                b_changed = true;
                changed = true;
             }
-            reg_xbit_put(reg, bk->x_bit, reg->ff_bank_has_x[b] != 0);
+            reg_unit_xbit_put(reg, reg->ff_cur_has_x, b, bk->x_bit,
+                              reg->ff_bank_has_x[b] != 0);
          }
          else if (clear_x) {
             if (memcmp(sa, na, nbytes) != 0) {
@@ -4393,7 +4486,7 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
             memset(sb, 0, nbytes);
             b_changed = true;
             changed = true;
-            xbit_clear(reg->has_x, bk->x_bit);
+            reg_unit_xbit_put(reg, reg->ff_cur_has_x, b, bk->x_bit, false);
          }
          else {
             memcpy(sa, na, nbytes);
@@ -4492,7 +4585,7 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
                const uint64_t *bp = reg->state_b + bk->state_off;
                for (uint32_t w = 0; w < bk->nwords; w++)
                   acc |= bp[w];
-               reg_xbit_put(reg, bk->x_bit, acc != 0);
+               reg_unit_xbit_put(reg, reg->ff_cur_has_x, bkid, bk->x_bit, acc != 0);
                bump_xbit_b_epoch(reg, bk->x_bit);
                set_ff_bank_dirty(reg, bkid);
                mark_dirty_banks(reg, bk->cons_ff_off, bk->cons_ff_count,
@@ -4787,6 +4880,9 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
       free(reg->next_a);
       free(reg->next_b);
       free(reg->in_has_x);
+      free(reg->comb_has_x);
+      free(reg->latch_has_x);
+      free(reg->ff_cur_has_x);
       free(reg->in_dirty);
       ACLEAR(reg->dirty_ins);
       free(reg->in_changed);
