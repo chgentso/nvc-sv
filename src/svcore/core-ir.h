@@ -294,6 +294,7 @@ typedef struct {
 } core_slot_range_t;
 
 typedef A(core_slot_range_t) core_slot_range_list_t;
+typedef A(uint32_t) core_u32_list_t;
 
 typedef enum {
    CORE_PROD_ALWAYS = 0,
@@ -425,6 +426,15 @@ typedef struct _core_sched {
    bool                  step_gating_ok;
    uint64_t            (*step_succ)[CORE_STEP_MASK_WORDS];
    uint64_t            (*in_dirty_steps)[CORE_STEP_MASK_WORDS];
+   core_u32_list_t      *in_cons_ff;      // [r->inputs.count] direct FF bank consumers
+   core_u32_list_t      *in_cons_mw;      // [r->inputs.count] direct MW bank consumers
+   core_u32_list_t      *step_cons_ff;    // [s->steps.count] direct FF bank consumers
+   core_u32_list_t      *step_cons_mw;    // [s->steps.count] direct MW bank consumers
+   core_u32_list_t      *ff_cons_ff;      // [s->ff_banks.count] direct FF bank consumers
+   core_u32_list_t      *ff_cons_mw;      // [s->ff_banks.count] direct MW bank consumers
+   uint32_t              n_in_cons;
+   uint32_t              n_step_cons;
+   uint32_t              n_ff_cons;
    uint8_t              *out_prod_kind;   // [r->outputs.count]
    uint32_t             *out_prod_idx;    // [r->outputs.count]
    uint8_t              *mat_prod_kind;   // [r->mat_nets.count]

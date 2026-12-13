@@ -62,6 +62,30 @@ void svcore_sched_free(core_sched_t *s)
    free(s->memwr_next_off);
    free(s->step_succ);
    free(s->in_dirty_steps);
+   if (s->in_cons_ff != NULL) {
+      for (uint32_t i = 0; i < s->n_in_cons; i++) {
+         ACLEAR(s->in_cons_ff[i]);
+         ACLEAR(s->in_cons_mw[i]);
+      }
+      free(s->in_cons_ff);
+      free(s->in_cons_mw);
+   }
+   if (s->step_cons_ff != NULL) {
+      for (uint32_t i = 0; i < s->n_step_cons; i++) {
+         ACLEAR(s->step_cons_ff[i]);
+         ACLEAR(s->step_cons_mw[i]);
+      }
+      free(s->step_cons_ff);
+      free(s->step_cons_mw);
+   }
+   if (s->ff_cons_ff != NULL) {
+      for (uint32_t i = 0; i < s->n_ff_cons; i++) {
+         ACLEAR(s->ff_cons_ff[i]);
+         ACLEAR(s->ff_cons_mw[i]);
+      }
+      free(s->ff_cons_ff);
+      free(s->ff_cons_mw);
+   }
    free(s->out_prod_kind);
    free(s->out_prod_idx);
    free(s->mat_prod_kind);
@@ -2220,6 +2244,15 @@ bool svcore_schedule_region(core_region_t *r)
    s->step_succ      = xcalloc_array(MAX(1u, nsteps), sizeof(*s->step_succ));
    s->in_dirty_steps = xcalloc_array(MAX(1u, r->inputs.count),
                                      sizeof(*s->in_dirty_steps));
+   s->n_in_cons      = r->inputs.count;
+   s->n_step_cons    = nsteps;
+   s->n_ff_cons      = s->ff_banks.count;
+   s->in_cons_ff     = xcalloc_array(MAX(1u, r->inputs.count), sizeof(core_u32_list_t));
+   s->in_cons_mw     = xcalloc_array(MAX(1u, r->inputs.count), sizeof(core_u32_list_t));
+   s->step_cons_ff   = xcalloc_array(MAX(1u, nsteps), sizeof(core_u32_list_t));
+   s->step_cons_mw   = xcalloc_array(MAX(1u, nsteps), sizeof(core_u32_list_t));
+   s->ff_cons_ff     = xcalloc_array(MAX(1u, s->ff_banks.count), sizeof(core_u32_list_t));
+   s->ff_cons_mw     = xcalloc_array(MAX(1u, s->ff_banks.count), sizeof(core_u32_list_t));
    s->out_prod_kind  = xcalloc_array(MAX(1u, r->outputs.count), sizeof(uint8_t));
    s->out_prod_idx   = xcalloc_array(MAX(1u, r->outputs.count), sizeof(uint32_t));
    s->mat_prod_kind  = xcalloc_array(MAX(1u, r->mat_nets.count), sizeof(uint8_t));
@@ -2378,6 +2411,81 @@ bool svcore_schedule_region(core_region_t *r)
          }
       }
    }
+
+   // Record direct FF-bank and memwr-bank consumers of every input, step, and FF bank
+#define PUSH_UNIQ_BANK(list_expr, bank_id) do { \
+   core_u32_list_t *_lst = &(list_expr); \
+   const uint32_t _bid = (bank_id); \
+   if (_lst->count == 0 || _lst->items[_lst->count - 1] != _bid) \
+      APUSH(*_lst, _bid); \
+} while (0)
+
+#define RECORD_BANK_NET(nid_expr, in_arr, step_arr, ff_arr, bank_id) do { \
+   const int32_t _nid = (nid_expr); \
+   if (_nid >= 0) { \
+      for (int32_t _ii = in_head_of_net[_nid]; _ii >= 0; _ii = in_next_same[_ii]) \
+         PUSH_UNIQ_BANK((in_arr)[_ii], (bank_id)); \
+      if (ff_bank_of_net[_nid] >= 0) \
+         PUSH_UNIQ_BANK((ff_arr)[ff_bank_of_net[_nid]], (bank_id)); \
+      if (latch_step_of_net[_nid] >= 0) { \
+         const int32_t _u = step_of_latch[latch_step_of_net[_nid]]; \
+         if (_u >= 0) \
+            PUSH_UNIQ_BANK((step_arr)[_u], (bank_id)); \
+      } \
+      if (comb_part_of_net[_nid] >= 0) { \
+         const int32_t _u = step_of_comb[comb_part_of_net[_nid]]; \
+         if (_u >= 0) \
+            PUSH_UNIQ_BANK((step_arr)[_u], (bank_id)); \
+      } \
+   } \
+} while (0)
+
+#define RECORD_BANK_VERT(vid_expr, in_arr, step_arr, ff_arr, bank_id) do { \
+   const int32_t _rv = resolve_comb_vert(r, s, (vid_expr)); \
+   if (_rv >= 0) { \
+      const core_vert_t *_v = &(r->verts.items[_rv]); \
+      if (_v->op == CORE_OP_NET_RD && _v->a >= 0) { \
+         RECORD_BANK_NET(_v->a, in_arr, step_arr, ff_arr, bank_id); \
+      } \
+      else if (_v->op == CORE_OP_LATCH && _v->aux_id >= 0) { \
+         RECORD_BANK_NET(r->latches.items[_v->aux_id].net_id, \
+                         in_arr, step_arr, ff_arr, bank_id); \
+      } \
+      else if (_v->op != CORE_OP_CONST && s->vert_part[_rv] >= 0) { \
+         const int32_t _u = step_of_comb[s->vert_part[_rv]]; \
+         if (_u >= 0) \
+            PUSH_UNIQ_BANK((step_arr)[_u], (bank_id)); \
+      } \
+   } \
+} while (0)
+
+   for (uint32_t b = 0; b < s->ff_banks.count; b++) {
+      const core_ff_bank_t *bk = &(s->ff_banks.items[b]);
+      for (unsigned i = 0; i < bk->ff_ids.count; i++) {
+         const core_ff_t *ff = &(r->ffs.items[bk->ff_ids.items[i]]);
+         RECORD_BANK_VERT(ff->d_v, s->in_cons_ff, s->step_cons_ff, s->ff_cons_ff, b);
+         if (ff->en_v >= 0)
+            RECORD_BANK_VERT(ff->en_v, s->in_cons_ff, s->step_cons_ff, s->ff_cons_ff, b);
+         if (ff->rst_net >= 0)
+            RECORD_BANK_NET(ff->rst_net, s->in_cons_ff, s->step_cons_ff, s->ff_cons_ff, b);
+         if (ff->rst_val_v >= 0)
+            RECORD_BANK_VERT(ff->rst_val_v, s->in_cons_ff, s->step_cons_ff, s->ff_cons_ff, b);
+      }
+   }
+
+   for (uint32_t m = 0; m < s->mw_banks.count; m++) {
+      const core_memwr_bank_t *mb = &(s->mw_banks.items[m]);
+      for (unsigned i = 0; i < mb->memwr_ids.count; i++) {
+         const core_memwr_t *mw = &(r->memwrs.items[mb->memwr_ids.items[i]]);
+         if (mw->en_v >= 0)
+            RECORD_BANK_VERT(mw->en_v, s->in_cons_mw, s->step_cons_mw, s->ff_cons_mw, m);
+         RECORD_BANK_VERT(mw->addr_v, s->in_cons_mw, s->step_cons_mw, s->ff_cons_mw, m);
+         RECORD_BANK_VERT(mw->data_v, s->in_cons_mw, s->step_cons_mw, s->ff_cons_mw, m);
+      }
+   }
+#undef PUSH_UNIQ_BANK
+#undef RECORD_BANK_NET
+#undef RECORD_BANK_VERT
 
    // Classify producer of every output and materialised net for selective publish
 #define CLASSIFY_NET_PROD(nid_expr, out_kind, out_idx) do { \
