@@ -63,6 +63,7 @@ typedef struct {
    // Current MIR unit state
    mir_unit_t          *mu;
    bool                 is_4s;
+   bool                 track_changed;
    int32_t              cur_part_id;   // >= 0 when inside a comb/SCC partition
    bool                 defer_stores;  // True inside SCC _2s before bail check
 
@@ -92,6 +93,7 @@ typedef struct {
 
    mir_block_t          bail_block;
    mir_value_t          any_out_b;     // Accumulated OR of written b words (_4s)
+   mir_value_t          any_chg;       // Accumulated XOR of old vs new written words
 
    // Pool of mir_value_t slices allocated during one unit
    mv_pool_t           *pools;
@@ -423,11 +425,23 @@ static void store_eval_to_state(emit_ctx_t *ec, uint32_t slot, const eval_t *ev)
 {
    if (!ec->is_4s) {
       emit_bail_if(ec, ev->is_x);
-      for (uint32_t w = 0; w < ev->nwords; w++)
+      for (uint32_t w = 0; w < ev->nwords; w++) {
+         if (ec->track_changed) {
+            mir_value_t old_a = load_word(ec, ec->p_state_a, slot + w);
+            ec->any_chg = u64_or(ec, ec->any_chg, u64_xor(ec, old_a, ev->a[w]));
+         }
          store_word(ec, ec->p_state_a, slot + w, ev->a[w]);
+      }
    }
    else {
       for (uint32_t w = 0; w < ev->nwords; w++) {
+         if (ec->track_changed) {
+            mir_value_t old_a = load_word(ec, ec->p_state_a, slot + w);
+            mir_value_t old_b = load_word(ec, ec->p_state_b, slot + w);
+            ec->any_chg = u64_or(ec, ec->any_chg,
+                                 u64_or(ec, u64_xor(ec, old_a, ev->a[w]),
+                                        u64_xor(ec, old_b, ev->b[w])));
+         }
          store_word(ec, ec->p_state_a, slot + w, ev->a[w]);
          store_word(ec, ec->p_state_b, slot + w, ev->b[w]);
          ec->any_out_b = u64_or(ec, ec->any_out_b, ev->b[w]);
@@ -2383,6 +2397,7 @@ static void begin_unit(emit_ctx_t *ec, ident_t sym, bool is_4s, bool has_next)
                                  MIR_UNIT_FUNCTION, NULL);
    ec->mu = mu;
    ec->is_4s = is_4s;
+   ec->track_changed = false;
    ec->cur_part_id = -1;
    ec->defer_stores = false;
    ec->cur_gen++;
@@ -2421,6 +2436,7 @@ static void begin_unit(emit_ctx_t *ec, ident_t sym, bool is_4s, bool has_next)
 
    ec->bail_block = MIR_NULL_BLOCK;
    ec->any_out_b  = ec->c_zero;
+   ec->any_chg    = ec->c_zero;
 }
 
 static uint32_t finish_unit(emit_ctx_t *ec)
@@ -2428,7 +2444,16 @@ static uint32_t finish_unit(emit_ctx_t *ec)
    mir_unit_t *mu = ec->mu;
 
    if (!ec->is_4s) {
-      mir_build_return(mu, mir_const(mu, ec->t_offset, 0));
+      if (ec->track_changed) {
+         mir_value_t chg = u64_nz(ec, ec->any_chg);
+         mir_value_t ret = mir_build_select(mu, ec->t_offset, chg,
+                                            mir_const(mu, ec->t_offset, 2),
+                                            mir_const(mu, ec->t_offset, 0));
+         mir_build_return(mu, ret);
+      }
+      else {
+         mir_build_return(mu, mir_const(mu, ec->t_offset, 0));
+      }
       if (!mir_is_null(ec->bail_block)) {
          mir_set_cursor(mu, ec->bail_block, MIR_APPEND);
          mir_build_return(mu, mir_const(mu, ec->t_offset, 1));
@@ -2439,6 +2464,13 @@ static uint32_t finish_unit(emit_ctx_t *ec)
       mir_value_t ret = mir_build_select(mu, ec->t_offset, has_x,
                                          mir_const(mu, ec->t_offset, 1),
                                          mir_const(mu, ec->t_offset, 0));
+      if (ec->track_changed) {
+         mir_value_t chg = u64_nz(ec, ec->any_chg);
+         mir_value_t cbit = mir_build_select(mu, ec->t_offset, chg,
+                                             mir_const(mu, ec->t_offset, 2),
+                                             mir_const(mu, ec->t_offset, 0));
+         ret = mir_build_add(mu, ec->t_offset, ret, cbit);
+      }
       mir_build_return(mu, ret);
    }
 
@@ -2467,6 +2499,7 @@ static void emit_comb_partition(emit_ctx_t *ec, core_comb_part_t *cp, bool is_4s
    else       cp->sym_2s = sym;
 
    begin_unit(ec, sym, is_4s, false);
+   ec->track_changed = true;
    ec->cur_part_id = (int32_t)cp->id;
 
    if (!cp->is_scc) {
@@ -2501,6 +2534,9 @@ static void emit_comb_partition(emit_ctx_t *ec, core_comb_part_t *cp, bool is_4s
       mir_value_t iter_var = mir_add_var(ec->mu, ec->t_offset, MIR_NULL_STAMP,
                                          ident_new("scc_iter"), MIR_VAR_TEMP);
       mir_build_store(ec->mu, iter_var, mir_const(ec->mu, ec->t_offset, 0));
+      mir_value_t chg_var = mir_add_var(ec->mu, ec->t_u64, MIR_NULL_STAMP,
+                                        ident_new("scc_chg"), MIR_VAR_TEMP);
+      mir_build_store(ec->mu, chg_var, ec->c_zero);
 
       mir_block_t b_loop = mir_add_block(ec->mu);
       mir_block_t b_done = mir_add_block(ec->mu);
@@ -2545,16 +2581,22 @@ static void emit_comb_partition(emit_ctx_t *ec, core_comb_part_t *cp, bool is_4s
          emit_bail_if(ec, any_x);
       }
 
-      // Store updated slots
+      // Store updated slots and accumulate any output change
+      mir_value_t iter_chg = ec->c_zero;
       for (unsigned i = 0; i < cp->verts.count; i++) {
          const int32_t vid = cp->verts.items[i];
          const uint32_t vslot = ec->s->vert_slot[vid];
          if (vslot != CORE_NO_SLOT && ec->r->verts.items[vid].op != CORE_OP_NET_RD) {
             eval_t ev = ec->vcache[vid];
             for (uint32_t w = 0; w < ev.nwords; w++) {
+               mir_value_t oa = load_word(ec, ec->p_state_a, vslot + w);
+               iter_chg = u64_or(ec, iter_chg, u64_xor(ec, oa, ev.a[w]));
                store_word(ec, ec->p_state_a, vslot + w, ev.a[w]);
-               if (is_4s)
+               if (is_4s) {
+                  mir_value_t ob = load_word(ec, ec->p_state_b, vslot + w);
+                  iter_chg = u64_or(ec, iter_chg, u64_xor(ec, ob, ev.b[w]));
                   store_word(ec, ec->p_state_b, vslot + w, ev.b[w]);
+               }
             }
          }
       }
@@ -2569,11 +2611,18 @@ static void emit_comb_partition(emit_ctx_t *ec, core_comb_part_t *cp, bool is_4s
             continue;
          eval_t ev = get_vert_val(ec, net->driver_v);
          for (uint32_t w = 0; w < ev.nwords; w++) {
+            mir_value_t oa = load_word(ec, ec->p_state_a, nslot + w);
+            iter_chg = u64_or(ec, iter_chg, u64_xor(ec, oa, ev.a[w]));
             store_word(ec, ec->p_state_a, nslot + w, ev.a[w]);
-            if (is_4s)
+            if (is_4s) {
+               mir_value_t ob = load_word(ec, ec->p_state_b, nslot + w);
+               iter_chg = u64_or(ec, iter_chg, u64_xor(ec, ob, ev.b[w]));
                store_word(ec, ec->p_state_b, nslot + w, ev.b[w]);
+            }
          }
       }
+      mir_build_store(ec->mu, chg_var,
+                      u64_or(ec, mir_build_load(ec->mu, chg_var), iter_chg));
 
       // Check convergence across scc_slots
       mir_value_t diff = ec->c_zero;
@@ -2595,6 +2644,7 @@ static void emit_comb_partition(emit_ctx_t *ec, core_comb_part_t *cp, bool is_4s
       mir_build_cond(ec->mu, keep, b_loop, b_done);
 
       mir_set_cursor(ec->mu, b_done, MIR_APPEND);
+      ec->any_chg = mir_build_load(ec->mu, chg_var);
       if (is_4s) {
          // Check final state_b of all written slots
          for (unsigned i = 0; i < cp->verts.count; i++) {
@@ -2632,6 +2682,7 @@ static void emit_latch_step(emit_ctx_t *ec, core_latch_step_t *ls, bool is_4s)
    else       ls->sym_2s = sym;
 
    begin_unit(ec, sym, is_4s, false);
+   ec->track_changed = true;
 
    for (unsigned i = 0; i < ls->latch_ids.count; i++) {
       const core_latch_t *lt = &(ec->r->latches.items[ls->latch_ids.items[i]]);
@@ -2652,10 +2703,12 @@ static void emit_latch_step(emit_ctx_t *ec, core_latch_step_t *ls, bool is_4s)
       for (uint32_t w = 0; w < nw; w++) {
          mir_value_t old_a = load_word(ec, ec->p_state_a, slot + w);
          mir_value_t new_a = u64_sel(ec, en_true, dv.a[w], old_a);
+         ec->any_chg = u64_or(ec, ec->any_chg, u64_xor(ec, old_a, new_a));
          store_word(ec, ec->p_state_a, slot + w, new_a);
          if (is_4s) {
             mir_value_t old_b = load_word(ec, ec->p_state_b, slot + w);
             mir_value_t new_b = u64_sel(ec, en_true, dv.b[w], old_b);
+            ec->any_chg = u64_or(ec, ec->any_chg, u64_xor(ec, old_b, new_b));
             store_word(ec, ec->p_state_b, slot + w, new_b);
             ec->any_out_b = u64_or(ec, ec->any_out_b, new_b);
          }

@@ -437,8 +437,8 @@ static int32_t find_net_by_suffix(const core_region_t *r, const char *suffix)
    return -1;
 }
 
-static int64_t call_core_2s(jit_t *jit, ident_t sym, uint64_t *sa,
-                            uint64_t **ma, uint64_t **mb)
+static int64_t call_core_2s_raw(jit_t *jit, ident_t sym, uint64_t *sa,
+                                uint64_t **ma, uint64_t **mb)
 {
    jit_handle_t h = jit_compile(jit, sym);
    jit_scalar_t res = {};
@@ -446,13 +446,25 @@ static int64_t call_core_2s(jit_t *jit, ident_t sym, uint64_t *sa,
    return res.integer;
 }
 
-static int64_t call_core_4s(jit_t *jit, ident_t sym, uint64_t *sa, uint64_t *sb,
+static int64_t call_core_2s(jit_t *jit, ident_t sym, uint64_t *sa,
                             uint64_t **ma, uint64_t **mb)
+{
+   return call_core_2s_raw(jit, sym, sa, ma, mb) & 1;
+}
+
+static int64_t call_core_4s_raw(jit_t *jit, ident_t sym, uint64_t *sa, uint64_t *sb,
+                                uint64_t **ma, uint64_t **mb)
 {
    jit_handle_t h = jit_compile(jit, sym);
    jit_scalar_t res = {};
    ck_assert(jit_try_call(jit, h, &res, sa, sb, ma, mb));
    return res.integer;
+}
+
+static int64_t call_core_4s(jit_t *jit, ident_t sym, uint64_t *sa, uint64_t *sb,
+                            uint64_t **ma, uint64_t **mb)
+{
+   return call_core_4s_raw(jit, sym, sa, sb, ma, mb) & 1;
 }
 
 static int64_t call_core_ff_2s(jit_t *jit, ident_t sym, uint64_t *sa,
@@ -1794,6 +1806,149 @@ START_TEST(test_svcore_net_level_rd_slots_rescue)
 }
 END_TEST
 
+START_TEST(test_svcore_clk_cone_and_dynamic_changed)
+{
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+
+   const char *src =
+      "module cg_cell (\n"
+      "  input  logic I,\n"
+      "  input  logic CE,\n"
+      "  output logic O\n"
+      ");\n"
+      "  logic en_l;\n"
+      "  always @(I or CE) if (!I) en_l <= CE;\n"
+      "  assign O = I && en_l;\n"
+      "endmodule\n"
+      "\n"
+      "module sub_dyn (\n"
+      "  input  logic       clk,\n"
+      "  input  logic       ce,\n"
+      "  input  logic       gate_en,\n"
+      "  input  logic [7:0] a,\n"
+      "  output logic [7:0] y,\n"
+      "  output logic [7:0] q\n"
+      ");\n"
+      "  logic gclk;\n"
+      "  cg_cell u_cg(.I(clk), .CE(ce), .O(gclk));\n"
+      "  always @(posedge gclk) q <= a;\n"
+      "  assign y = gate_en ? (q + 8'd5) : 8'd0;\n"
+      "endmodule\n"
+      "\n"
+      "module tb_dyn;\n"
+      "  logic clk = 0, ce = 1, gate_en = 0, done = 0;\n"
+      "  logic [7:0] a = 8'd10, y, q, err_cnt = 0;\n"
+      "  sub_dyn u(.clk(clk), .ce(ce), .gate_en(gate_en), .a(a), .y(y), .q(q));\n"
+      "  initial begin\n"
+      "    #5; clk = 1; #5; clk = 0;\n"
+      "    if (q !== 8'd10) err_cnt = err_cnt + 1;\n"
+      "    if (y !== 8'd0)  err_cnt = err_cnt + 1;\n"
+      "    #5; gate_en = 1; #5;\n"
+      "    if (y !== 8'd15) err_cnt = err_cnt + 1;\n"
+      "    #5; a = 8'd20; ce = 0; #5; clk = 1; #5; clk = 0;\n"
+      "    if (q !== 8'd10) err_cnt = err_cnt + 1;\n"
+      "    #5; ce = 1; #5; clk = 1; #5; clk = 0;\n"
+      "    if (q !== 8'd20) err_cnt = err_cnt + 1;\n"
+      "    if (y !== 8'd25) err_cnt = err_cnt + 1;\n"
+      "    done = 1;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   svcore_reset();
+   input_from_buffer(src, strlen(src), loc_file_ref("test_dyn.v", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t m;
+   while ((m = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), m);
+      vlog_check(m);
+      fail_if_errors();
+      vlog_simp(m);
+   }
+
+   ident_t qual = ident_prefix(lib_name(lib_work()), ident_new("TB_DYN"), '.');
+   object_t *obj = lib_get_generic(lib_work(), qual, NULL);
+   ck_assert_ptr_nonnull(obj);
+
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+
+   mir_context_t *mc = mir_context_new();
+   unit_registry_t *ur = unit_registry_new(mc);
+   jit_t *jit = jit_new(ur, mc);
+   vpi_context_t *vpi = vpi_context_new();
+   rt_model_t *model = model_new(jit, NULL);
+
+   object_t *tops[1] = { obj };
+   tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+   fail_if_errors();
+   ck_assert_ptr_nonnull(top);
+
+   core_design_t *d = svcore_get_design();
+   ck_assert_ptr_nonnull(d);
+   ck_assert_uint_eq(d->regions.count, 1);
+
+   core_region_t *r = d->regions.items[0];
+   core_sched_t *s = r->sched;
+   ck_assert_ptr_nonnull(s);
+   ck_assert(!s->failed);
+   ck_assert(s->step_gating_ok);
+
+   // Clock input must NOT directly dirty the data comb partition writing `y`
+   int32_t clk_in = -1;
+   for (unsigned i = 0; i < r->inputs.count; i++) {
+      const char *nm = istr(r->nets.items[r->inputs.items[i]].hier_name);
+      if (strlen(nm) >= 4 && strcmp(nm + strlen(nm) - 4, ".clk") == 0)
+         clk_in = (int32_t)i;
+   }
+   ck_assert_int_ge(clk_in, 0);
+   int32_t y_out = -1;
+   for (unsigned i = 0; i < r->outputs.count; i++) {
+      const char *nm = istr(r->nets.items[r->outputs.items[i]].hier_name);
+      if (strlen(nm) >= 2 && strcmp(nm + strlen(nm) - 2, ".y") == 0)
+         y_out = (int32_t)i;
+   }
+   ck_assert_int_ge(y_out, 0);
+   ck_assert_uint_eq(s->out_prod_kind[y_out], CORE_PROD_STEP);
+   const uint32_t y_step = s->out_prod_idx[y_out];
+   ck_assert(!core_smask_test(s->in_dirty_steps[clk_in], y_step));
+
+   // Verify dynamic changed bit (bit 1) on comb _2s: changes once, then 0 on repeat
+   uint64_t *sa = xcalloc_array(MAX(1u, s->n_state_words), sizeof(uint64_t));
+   const uint32_t y_cp = s->steps.items[y_step].idx;
+   sa[s->net_slot[find_net_by_suffix(r, ".gate_en")]] = 1;
+   sa[s->net_slot[find_net_by_suffix(r, ".q")]] = 10;
+   const int64_t r1 = call_core_2s_raw(jit, s->comb_parts.items[y_cp].sym_2s,
+                                       sa, NULL, NULL);
+   ck_assert_int_eq(r1 & 1, 0);
+   ck_assert_int_ne(r1 & 2, 0);
+   const int64_t r2 = call_core_2s_raw(jit, s->comb_parts.items[y_cp].sym_2s,
+                                       sa, NULL, NULL);
+   ck_assert_int_eq(r2 & 1, 0);
+   ck_assert_int_eq(r2 & 2, 0);
+   free(sa);
+
+   vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+   model_reset(model);
+   model_run(model, UINT64_MAX);
+   fail_if_errors();
+
+   tree_t top_blk = tree_stmt(top, 0);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "done"), 1);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "err_cnt"), 0);
+
+   model_free(model);
+   vpi_context_free(vpi);
+   jit_free(jit);
+   unit_registry_free(ur);
+   mir_context_free(mc);
+   svcore_reset();
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -1810,6 +1965,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_opt_cse_casez_and_2s);
    tcase_add_test(tc, test_svcore_sram_lazy_2s_bail_and_x_isolation);
    tcase_add_test(tc, test_svcore_net_level_rd_slots_rescue);
+   tcase_add_test(tc, test_svcore_clk_cone_and_dynamic_changed);
    suite_add_tcase(s, tc);
 
    return s;

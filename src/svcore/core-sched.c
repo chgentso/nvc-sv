@@ -17,6 +17,7 @@
 
 #include "util.h"
 #include "array.h"
+#include "hash.h"
 #include "ident.h"
 #include "option.h"
 #include "svcore/core-ir.h"
@@ -59,6 +60,7 @@ void svcore_sched_free(core_sched_t *s)
    free(s->mem_idx_of_net);
    free(s->mem_x_bit);
    free(s->memwr_next_off);
+   free(s->step_succ);
    free(s->in_dirty_steps);
    free(s->out_prod_kind);
    free(s->out_prod_idx);
@@ -737,6 +739,58 @@ typedef struct {
    uint32_t edge_i;
 } tarjan_frame_t;
 
+// Extract up to 3 hierarchy components below `root_name` (dropping leaf signal)
+// and map to a compact 1-based subsystem affinity id.
+static uint32_t subsys_prefix_id(shash_t *map, uint32_t *next_id,
+                                 const char *root_name, size_t root_len,
+                                 const char *hier)
+{
+   if (hier == NULL || *hier == '\0')
+      return 0;
+
+   const char *rel = hier;
+   if (root_len > 0 && strncmp(hier, root_name, root_len) == 0
+       && hier[root_len] == '.')
+      rel = hier + root_len + 1;
+
+   const char *last_dot = strrchr(rel, '.');
+   if (last_dot == NULL)
+      return 1;   // Top-level signal inside region
+
+   const char *p = rel;
+   int dots = 0;
+   while (p < last_dot) {
+      if (*p == '.') {
+         if (++dots == 3)
+            break;
+      }
+      p++;
+   }
+
+   const size_t len = (size_t)(p - rel);
+   char buf[256];
+   const size_t cp = len < sizeof(buf) - 1 ? len : sizeof(buf) - 1;
+   memcpy(buf, rel, cp);
+   buf[cp] = '\0';
+
+   void *ex = shash_get(map, buf);
+   if (ex != NULL)
+      return (uint32_t)(uintptr_t)ex;
+
+   const uint32_t id = ++(*next_id);
+   shash_put(map, buf, (void *)(uintptr_t)id);
+   return id;
+}
+
+typedef enum {
+   SCC_KIND_SKIP       = 0,
+   SCC_KIND_CLK        = 1,
+   SCC_KIND_LATCH_CLK  = 2,
+   SCC_KIND_LATCH_DATA = 3,
+   SCC_KIND_NONTRIV    = 4,
+   SCC_KIND_DATA       = 5,
+} scc_kind_t;
+
 bool svcore_schedule_region(core_region_t *r)
 {
    assert(r != NULL);
@@ -980,9 +1034,9 @@ bool svcore_schedule_region(core_region_t *r)
 
    ACLEAR(tstack);
    ACLEAR(callstack);
-   ACLEAR(adj_dst);
 
    if (s->failed) {
+      ACLEAR(adj_dst);
       ACLEAR(scc_verts);
       ACLEAR(scc_off);
       ACLEAR(scc_nontrivial);
@@ -990,121 +1044,539 @@ bool svcore_schedule_region(core_region_t *r)
       return false;
    }
 
-   // Step 4: JIT-IR-budgeted partitioning of topological SCC stream
+   // Step 4: Clock-cone isolation + subsystem-affine Kahn topological partitioning
    const uint32_t nsccs = scc_nontrivial.count;
-   int32_t open_part_id = -1;
+   if (nsccs > 0) {
+      int32_t *scc_of_vert LOCAL = xmalloc_array(MAX(1u, nverts), sizeof(int32_t));
+      for (uint32_t i = 0; i < nverts; i++)
+         scc_of_vert[i] = -1;
+      for (uint32_t si = 0; si < nsccs; si++) {
+         for (uint32_t k = scc_off.items[si]; k < scc_off.items[si + 1]; k++)
+            scc_of_vert[scc_verts.items[k]] = (int32_t)si;
+      }
 
-   for (uint32_t si = 0; si < nsccs; si++) {
-      const uint32_t lo_i = scc_off.items[si];
-      const uint32_t hi_i = scc_off.items[si + 1];
-      const uint32_t sz = hi_i - lo_i;
-      const bool is_scc = scc_nontrivial.items[si] != 0;
+      // 4a. Identify clock-driven cone (forward from CORE_NET_CLOCK NET_RD
+      //     and clock-gate latch enable sources feeding derived clocks)
+      uint8_t *vert_clk LOCAL = xcalloc_array(MAX(1u, nverts), sizeof(uint8_t));
+      uint8_t *scc_clk LOCAL = xcalloc_array(nsccs, sizeof(uint8_t));
+      {
+         // Mark any NET_RD in the enable cone of a latch feeding a derived clock
+         uint8_t *clk_vis LOCAL = xcalloc_array(MAX(1u, nverts), sizeof(uint8_t));
+         A(int32_t) cwork = AINIT;
+         A(int32_t) en_work = AINIT;
+         for (uint32_t nid = 0; nid < nnets; nid++) {
+            const core_net_t *net = &(r->nets.items[nid]);
+            if (net->alias_to < 0 && (net->flags & CORE_NET_CLOCK) != 0
+                && net_is_pure_comb(net) && net->driver_v >= 0 && live[net->driver_v])
+               APUSH(cwork, net->driver_v);
+         }
+         while (cwork.count > 0) {
+            const int32_t u = APOP(cwork);
+            if (u < 0 || clk_vis[u])
+               continue;
+            clk_vis[u] = 1;
+            const core_vert_t *uv = &(r->verts.items[u]);
+            if (uv->op == CORE_OP_LATCH) {
+               if (uv->a >= 0 && live[uv->a])
+                  APUSH(en_work, uv->a);
+               continue;
+            }
+            for (uint32_t ei = adj_off[u]; ei < adj_off[u + 1]; ei++) {
+               const int32_t d = adj_dst.items[ei];
+               if (d >= 0 && !clk_vis[d])
+                  APUSH(cwork, d);
+            }
+         }
+         memset(clk_vis, 0, MAX(1u, nverts));
+         while (en_work.count > 0) {
+            const int32_t u = APOP(en_work);
+            if (u < 0 || clk_vis[u])
+               continue;
+            clk_vis[u] = 1;
+            const core_vert_t *uv = &(r->verts.items[u]);
+            if (uv->op == CORE_OP_NET_RD && uv->a >= 0) {
+               const core_net_t *net = &(r->nets.items[uv->a]);
+               if (!net_is_pure_comb(net)) {
+                  vert_clk[u] = 1;
+                  continue;
+               }
+            }
+            for (uint32_t ei = adj_off[u]; ei < adj_off[u + 1]; ei++) {
+               const int32_t d = adj_dst.items[ei];
+               if (d >= 0 && !clk_vis[d])
+                  APUSH(en_work, d);
+            }
+         }
+         ACLEAR(cwork);
+         ACLEAR(en_work);
+      }
+      for (uint32_t si = 0; si < nsccs; si++) {
+         bool is_clk = false;
+         for (uint32_t k = scc_off.items[si]; k < scc_off.items[si + 1]; k++) {
+            const int32_t u = scc_verts.items[k];
+            const core_vert_t *uv = &(r->verts.items[u]);
+            if (vert_clk[u]
+                || (uv->op == CORE_OP_NET_RD && uv->a >= 0
+                    && (r->nets.items[uv->a].flags & CORE_NET_CLOCK) != 0)) {
+               is_clk = true;
+               break;
+            }
+            for (uint32_t ei = adj_off[u]; ei < adj_off[u + 1]; ei++) {
+               if (vert_clk[adj_dst.items[ei]]) {
+                  is_clk = true;
+                  break;
+               }
+            }
+            if (is_clk)
+               break;
+         }
+         if (is_clk) {
+            scc_clk[si] = 1;
+            for (uint32_t k = scc_off.items[si]; k < scc_off.items[si + 1]; k++)
+               vert_clk[scc_verts.items[k]] = 1;
+         }
+      }
 
-      // Single latch vertex -> emit as latch step
-      if (!is_scc && sz == 1
-          && r->verts.items[scc_verts.items[lo_i]].op == CORE_OP_LATCH) {
-         open_part_id = -1;
-         const int32_t l_idx = r->verts.items[scc_verts.items[lo_i]].aux_id;
-         assert(l_idx >= 0);
+      // 4b. Assign subsystem affinity ids (depth-3 hierarchy prefix) to vertices
+      const char *root_str = istr(r->root_name);
+      const size_t root_len = strlen(root_str);
+      shash_t *subsys_map = shash_new(64);
+      uint32_t next_subsys = 1;   // 0 = unknown, 1 = region root
+      uint32_t *vert_aff LOCAL = xcalloc_array(MAX(1u, nverts), sizeof(uint32_t));
 
-         // Batch consecutive independent latches at the same topological level
-         if (s->steps.count > 0
-             && s->steps.items[s->steps.count - 1].kind == CORE_STEP_LATCH) {
-            core_latch_step_t *ls =
-               &(s->latch_steps.items[s->steps.items[s->steps.count - 1].idx]);
-            APUSH(ls->latch_ids, l_idx);
+      for (uint32_t nid = 0; nid < nnets; nid++) {
+         const core_net_t *net = &(r->nets.items[nid]);
+         if (net->alias_to >= 0)
+            continue;
+         const uint32_t aid = subsys_prefix_id(subsys_map, &next_subsys,
+                                               root_str, root_len,
+                                               istr(net->hier_name));
+         if (aid == 0)
+            continue;
+         if (net->driver_v >= 0 && live[net->driver_v] && vert_aff[net->driver_v] == 0)
+            vert_aff[net->driver_v] = aid;
+         if (net->rd_vert >= 0 && live[net->rd_vert] && vert_aff[net->rd_vert] == 0)
+            vert_aff[net->rd_vert] = aid;
+      }
+      for (uint32_t u = 0; u < nverts; u++) {
+         if (!live[u] || vert_aff[u] != 0)
+            continue;
+         const core_vert_t *uv = &(r->verts.items[u]);
+         if (uv->op == CORE_OP_NET_RD && uv->a >= 0)
+            vert_aff[u] = subsys_prefix_id(subsys_map, &next_subsys,
+                                           root_str, root_len,
+                                           istr(r->nets.items[uv->a].hier_name));
+      }
+      for (unsigned i = 0; i < r->ffs.count; i++) {
+         const core_ff_t *ff = &(r->ffs.items[i]);
+         const uint32_t aid = subsys_prefix_id(
+            subsys_map, &next_subsys, root_str, root_len,
+            istr(r->nets.items[ff->net_id].hier_name));
+         if (ff->d_v >= 0 && live[ff->d_v] && vert_aff[ff->d_v] == 0)
+            vert_aff[ff->d_v] = aid;
+         if (ff->en_v >= 0 && live[ff->en_v] && vert_aff[ff->en_v] == 0)
+            vert_aff[ff->en_v] = aid;
+         if (ff->rst_val_v >= 0 && live[ff->rst_val_v] && vert_aff[ff->rst_val_v] == 0)
+            vert_aff[ff->rst_val_v] = aid;
+      }
+      for (unsigned i = 0; i < r->latches.count; i++) {
+         const core_latch_t *lt = &(r->latches.items[i]);
+         const uint32_t aid = subsys_prefix_id(
+            subsys_map, &next_subsys, root_str, root_len,
+            istr(r->nets.items[lt->net_id].hier_name));
+         if (lt->vert_id >= 0 && live[lt->vert_id] && vert_aff[lt->vert_id] == 0)
+            vert_aff[lt->vert_id] = aid;
+         if (lt->en_v >= 0 && live[lt->en_v] && vert_aff[lt->en_v] == 0)
+            vert_aff[lt->en_v] = aid;
+         if (lt->d_v >= 0 && live[lt->d_v] && vert_aff[lt->d_v] == 0)
+            vert_aff[lt->d_v] = aid;
+      }
+      for (unsigned i = 0; i < r->memwrs.count; i++) {
+         const core_memwr_t *mw = &(r->memwrs.items[i]);
+         const uint32_t aid = subsys_prefix_id(
+            subsys_map, &next_subsys, root_str, root_len,
+            istr(r->nets.items[mw->mem_id].hier_name));
+         if (mw->en_v >= 0 && live[mw->en_v] && vert_aff[mw->en_v] == 0)
+            vert_aff[mw->en_v] = aid;
+         if (mw->addr_v >= 0 && live[mw->addr_v] && vert_aff[mw->addr_v] == 0)
+            vert_aff[mw->addr_v] = aid;
+         if (mw->data_v >= 0 && live[mw->data_v] && vert_aff[mw->data_v] == 0)
+            vert_aff[mw->data_v] = aid;
+      }
+      shash_free(subsys_map);
+
+      // Propagate subsystem affinity backward (consumers -> operands) then forward
+      for (int si = (int)nsccs - 1; si >= 0; si--) {
+         for (uint32_t k = scc_off.items[si]; k < scc_off.items[si + 1]; k++) {
+            const int32_t u = scc_verts.items[k];
+            const uint32_t aid = vert_aff[u];
+            if (aid == 0)
+               continue;
+            for (uint32_t ei = adj_off[u]; ei < adj_off[u + 1]; ei++) {
+               const int32_t d = adj_dst.items[ei];
+               if (vert_aff[d] == 0)
+                  vert_aff[d] = aid;
+            }
+         }
+      }
+      for (uint32_t si = 0; si < nsccs; si++) {
+         for (uint32_t k = scc_off.items[si]; k < scc_off.items[si + 1]; k++) {
+            const int32_t u = scc_verts.items[k];
+            if (vert_aff[u] != 0)
+               continue;
+            for (uint32_t ei = adj_off[u]; ei < adj_off[u + 1]; ei++) {
+               const uint32_t da = vert_aff[adj_dst.items[ei]];
+               if (da != 0) {
+                  vert_aff[u] = da;
+                  break;
+               }
+            }
+         }
+      }
+
+      const uint32_t n_aff = next_subsys + 1u;
+      uint32_t *scc_aff LOCAL = xcalloc_array(nsccs, sizeof(uint32_t));
+      uint8_t *scc_kind LOCAL = xcalloc_array(nsccs, sizeof(uint8_t));
+      for (uint32_t si = 0; si < nsccs; si++) {
+         const uint32_t lo_i = scc_off.items[si];
+         const uint32_t hi_i = scc_off.items[si + 1];
+         const uint32_t sz = hi_i - lo_i;
+         const bool is_scc = scc_nontrivial.items[si] != 0;
+         for (uint32_t k = lo_i; k < hi_i; k++) {
+            if (vert_aff[scc_verts.items[k]] != 0) {
+               scc_aff[si] = vert_aff[scc_verts.items[k]];
+               break;
+            }
+         }
+         if (!is_scc && sz == 1
+             && r->verts.items[scc_verts.items[lo_i]].op == CORE_OP_LATCH) {
+            scc_kind[si] = scc_clk[si] ? SCC_KIND_LATCH_CLK : SCC_KIND_LATCH_DATA;
+         }
+         else if (is_scc) {
+            scc_kind[si] = SCC_KIND_NONTRIV;
          }
          else {
+            const core_vert_t *v = &(r->verts.items[scc_verts.items[lo_i]]);
+            if (v->op == CORE_OP_CONST
+                || (v->op == CORE_OP_NET_RD && v->a >= 0
+                    && net_is_pure_comb(&(r->nets.items[v->a]))
+                    && !s->net_in_scc[v->a]))
+               scc_kind[si] = SCC_KIND_SKIP;
+            else if (scc_clk[si])
+               scc_kind[si] = SCC_KIND_CLK;
+            else
+               scc_kind[si] = SCC_KIND_DATA;
+         }
+      }
+
+      // 4c. Build condensed SCC DAG forward CSR (src_scc -> dst_scc) & indeg
+      uint32_t *scc_indeg LOCAL = xcalloc_array(nsccs, sizeof(uint32_t));
+      uint32_t *scc_outdeg LOCAL = xcalloc_array(nsccs, sizeof(uint32_t));
+      uint32_t *seen_src LOCAL = xcalloc_array(nsccs, sizeof(uint32_t));
+
+      for (uint32_t si = 0; si < nsccs; si++) {
+         const uint32_t stamp = si + 1u;
+         for (uint32_t k = scc_off.items[si]; k < scc_off.items[si + 1]; k++) {
+            const int32_t u = scc_verts.items[k];
+            for (uint32_t ei = adj_off[u]; ei < adj_off[u + 1]; ei++) {
+               const int32_t src = scc_of_vert[adj_dst.items[ei]];
+               if (src >= 0 && (uint32_t)src != si && seen_src[src] != stamp) {
+                  seen_src[src] = stamp;
+                  scc_outdeg[src]++;
+                  scc_indeg[si]++;
+               }
+            }
+         }
+      }
+
+      uint32_t *fwd_off LOCAL = xmalloc_array(nsccs + 1u, sizeof(uint32_t));
+      uint32_t *fwd_cur LOCAL = xmalloc_array(nsccs, sizeof(uint32_t));
+      uint32_t tot_edges = 0;
+      for (uint32_t si = 0; si < nsccs; si++) {
+         fwd_off[si] = tot_edges;
+         fwd_cur[si] = tot_edges;
+         tot_edges += scc_outdeg[si];
+      }
+      fwd_off[nsccs] = tot_edges;
+      uint32_t *fwd_dst LOCAL = xmalloc_array(MAX(1u, tot_edges), sizeof(uint32_t));
+
+      memset(seen_src, 0, nsccs * sizeof(uint32_t));
+      for (uint32_t si = 0; si < nsccs; si++) {
+         const uint32_t stamp = si + 1u;
+         for (uint32_t k = scc_off.items[si]; k < scc_off.items[si + 1]; k++) {
+            const int32_t u = scc_verts.items[k];
+            for (uint32_t ei = adj_off[u]; ei < adj_off[u + 1]; ei++) {
+               const int32_t src = scc_of_vert[adj_dst.items[ei]];
+               if (src >= 0 && (uint32_t)src != si && seen_src[src] != stamp) {
+                  seen_src[src] = stamp;
+                  fwd_dst[fwd_cur[src]++] = si;
+               }
+            }
+         }
+      }
+
+      // 4d. Affinity-guided Kahn topological partitioner
+      A(uint32_t) ready_skip = AINIT;
+      A(uint32_t) ready_clk = AINIT;
+      A(uint32_t) ready_lclk = AINIT;
+      A(uint32_t) ready_ldata = AINIT;
+      A(uint32_t) ready_nontriv = AINIT;
+      A(uint32_t) ready_affs = AINIT;
+      typedef A(uint32_t) u32_stack_t;
+      u32_stack_t *ready_by_aff LOCAL = xcalloc_array(n_aff, sizeof(u32_stack_t));
+      uint8_t *aff_queued LOCAL = xcalloc_array(n_aff, sizeof(uint8_t));
+
+#define ENQUEUE_SCC(id_expr) do { \
+   const uint32_t _id = (id_expr); \
+   switch ((scc_kind_t)scc_kind[_id]) { \
+   case SCC_KIND_SKIP:       APUSH(ready_skip, _id); break; \
+   case SCC_KIND_CLK:        APUSH(ready_clk, _id); break; \
+   case SCC_KIND_LATCH_CLK:  APUSH(ready_lclk, _id); break; \
+   case SCC_KIND_LATCH_DATA: APUSH(ready_ldata, _id); break; \
+   case SCC_KIND_NONTRIV:    APUSH(ready_nontriv, _id); break; \
+   case SCC_KIND_DATA: { \
+      const uint32_t _af = scc_aff[_id]; \
+      APUSH(ready_by_aff[_af], _id); \
+      if (!aff_queued[_af]) { \
+         aff_queued[_af] = 1; \
+         APUSH(ready_affs, _af); \
+      } \
+      break; \
+   } \
+   } \
+} while (0)
+
+#define RELEASE_SUCCS(id_expr) do { \
+   const uint32_t _src = (id_expr); \
+   for (uint32_t _ei = fwd_off[_src]; _ei < fwd_off[_src + 1]; _ei++) { \
+      const uint32_t _dst = fwd_dst[_ei]; \
+      if (--scc_indeg[_dst] == 0) \
+         ENQUEUE_SCC(_dst); \
+   } \
+} while (0)
+
+      for (uint32_t si = 0; si < nsccs; si++) {
+         if (scc_indeg[si] == 0)
+            ENQUEUE_SCC(si);
+      }
+
+      uint32_t processed = 0;
+      int32_t open_part_id = -1;
+      bool open_is_clk = false;
+      uint32_t cur_aff = 0;
+      uint32_t aff_q_head = 0;
+      A(uint32_t) lbatch = AINIT;
+
+      while (processed < nsccs) {
+         // 1. Drain zero-IR skip vertices (CONST / pure-comb alias NET_RD)
+         if (ready_skip.count > 0) {
+            while (ready_skip.count > 0) {
+               const uint32_t si = APOP(ready_skip);
+               processed++;
+               RELEASE_SUCCS(si);
+            }
+            continue;
+         }
+
+         // 2. Isolate clock-cone combinational vertices into dedicated tiny parts
+         if (ready_clk.count > 0) {
+            if (open_part_id >= 0 && !open_is_clk)
+               open_part_id = -1;
+            const uint32_t si = APOP(ready_clk);
+            const int32_t vid = scc_verts.items[scc_off.items[si]];
+            const uint32_t w = est_vert_irs(r, &(r->verts.items[vid]));
+            if (open_part_id >= 0) {
+               const core_comb_part_t *cur = &(s->comb_parts.items[open_part_id]);
+               if (cur->verts.count > 0 && cur->est_irs + w > CORE_PART_TARGET_IRS)
+                  open_part_id = -1;
+            }
+            if (open_part_id < 0) {
+               open_part_id = (int32_t)s->comb_parts.count;
+               open_is_clk = true;
+               core_comb_part_t cp = { .id = (uint32_t)open_part_id, .is_scc = false };
+               APUSH(s->comb_parts, cp);
+               core_step_t st = { .kind = CORE_STEP_COMB, .idx = (uint32_t)open_part_id };
+               APUSH(s->steps, st);
+            }
+            core_comb_part_t *cur = &(s->comb_parts.items[open_part_id]);
+            APUSH(cur->verts, vid);
+            s->vert_part[vid] = open_part_id;
+            cur->est_irs += w;
+            processed++;
+            RELEASE_SUCCS(si);
+            continue;
+         }
+
+         // 3. Isolated clock-cone latches (e.g. BUFGCE)
+         if (ready_lclk.count > 0) {
+            open_part_id = -1;
+            lbatch.count = 0;
             const uint32_t lid = s->latch_steps.count;
             core_latch_step_t ls = { .id = lid };
-            APUSH(ls.latch_ids, l_idx);
+            while (ready_lclk.count > 0) {
+               const uint32_t si = APOP(ready_lclk);
+               const int32_t l_idx = r->verts.items[scc_verts.items[scc_off.items[si]]].aux_id;
+               assert(l_idx >= 0);
+               APUSH(ls.latch_ids, l_idx);
+               APUSH(lbatch, si);
+            }
             APUSH(s->latch_steps, ls);
             core_step_t st = { .kind = CORE_STEP_LATCH, .idx = lid };
             APUSH(s->steps, st);
+            for (unsigned i = 0; i < lbatch.count; i++) {
+               processed++;
+               RELEASE_SUCCS(lbatch.items[i]);
+            }
+            continue;
          }
-         continue;
-      }
 
-      // Non-trivial small comb SCC -> dedicated fixpoint partition
-      if (is_scc) {
-         open_part_id = -1;
-         const uint32_t pid = s->comb_parts.count;
-         core_comb_part_t cp = { .id = pid, .is_scc = true };
-         // Place NET_RD vertices first, then all non-NET_RD expressions
-         for (uint32_t k = lo_i; k < hi_i; k++) {
-            const int32_t vid = scc_verts.items[k];
-            if (r->verts.items[vid].op == CORE_OP_NET_RD) {
+         // 4. Non-trivial small comb SCCs -> dedicated fixpoint partitions
+         if (ready_nontriv.count > 0) {
+            open_part_id = -1;
+            const uint32_t si = APOP(ready_nontriv);
+            const uint32_t lo_i = scc_off.items[si];
+            const uint32_t hi_i = scc_off.items[si + 1];
+            const uint32_t pid = s->comb_parts.count;
+            core_comb_part_t cp = { .id = pid, .is_scc = true };
+            for (uint32_t k = lo_i; k < hi_i; k++) {
+               const int32_t vid = scc_verts.items[k];
+               if (r->verts.items[vid].op == CORE_OP_NET_RD) {
+                  APUSH(cp.verts, vid);
+                  s->vert_part[vid] = (int32_t)pid;
+                  cp.est_irs += est_vert_irs(r, &(r->verts.items[vid]));
+               }
+            }
+            for (uint32_t k = lo_i; k < hi_i; k++) {
+               const int32_t vid = scc_verts.items[k];
+               const core_op_t op = r->verts.items[vid].op;
+               if (op == CORE_OP_NET_RD || op == CORE_OP_CONST)
+                  continue;
+               if (op == CORE_OP_LATCH) {
+                  s->failed = true;
+                  s->fail_reason = "latch inside multi-vertex comb SCC";
+                  ACLEAR(cp.verts);
+                  break;
+               }
                APUSH(cp.verts, vid);
                s->vert_part[vid] = (int32_t)pid;
                cp.est_irs += est_vert_irs(r, &(r->verts.items[vid]));
             }
+            if (s->failed)
+               break;
+            cp.est_irs += 64u + 16u * cp.verts.count;
+            APUSH(s->comb_parts, cp);
+            core_step_t st = { .kind = CORE_STEP_SCC, .idx = pid };
+            APUSH(s->steps, st);
+            processed++;
+            RELEASE_SUCCS(si);
+            continue;
          }
-         for (uint32_t k = lo_i; k < hi_i; k++) {
-            const int32_t vid = scc_verts.items[k];
-            const core_op_t op = r->verts.items[vid].op;
-            if (op == CORE_OP_NET_RD || op == CORE_OP_CONST)
-               continue;
-            if (op == CORE_OP_LATCH) {
-               // Should not occur in comb SCC (self-reads were broken above),
-               // but handle safely by failing back to svsim if a multi-vert
-               // latch feedback loop appears.
-               s->failed = true;
-               s->fail_reason = "latch inside multi-vertex comb SCC";
-               ACLEAR(cp.verts);
-               ACLEAR(scc_verts);
-               ACLEAR(scc_off);
-               ACLEAR(scc_nontrivial);
-               s->sched_us = get_timestamp_us() - t0;
-               return false;
+
+         // 5. Continue active data partition with same subsystem affinity
+         uint32_t pick_si = UINT32_MAX;
+         if (open_part_id >= 0 && !open_is_clk
+             && ready_by_aff[cur_aff].count > 0) {
+            pick_si = APOP(ready_by_aff[cur_aff]);
+         }
+         else {
+            // Find next non-empty subsystem affinity bucket
+            while (aff_q_head < ready_affs.count) {
+               const uint32_t af = ready_affs.items[aff_q_head];
+               if (ready_by_aff[af].count > 0) {
+                  if (open_part_id >= 0) {
+                     const core_comb_part_t *cur = &(s->comb_parts.items[open_part_id]);
+                     if (open_is_clk || cur->est_irs >= 1500u)
+                        open_part_id = -1;
+                  }
+                  cur_aff = af;
+                  pick_si = APOP(ready_by_aff[af]);
+                  break;
+               }
+               aff_queued[af] = 0;
+               aff_q_head++;
             }
-            APUSH(cp.verts, vid);
-            s->vert_part[vid] = (int32_t)pid;
-            cp.est_irs += est_vert_irs(r, &(r->verts.items[vid]));
+            if (aff_q_head >= ready_affs.count) {
+               ready_affs.count = 0;
+               aff_q_head = 0;
+            }
          }
-         // Loop overhead for SCC
-         cp.est_irs += 64u + 16u * cp.verts.count;
-         APUSH(s->comb_parts, cp);
-         core_step_t st = { .kind = CORE_STEP_SCC, .idx = pid };
-         APUSH(s->steps, st);
-         continue;
-      }
 
-      // Acyclic singleton combinational vertex
-      const int32_t vid = scc_verts.items[lo_i];
-      const core_vert_t *v = &(r->verts.items[vid]);
-      if (v->op == CORE_OP_CONST)
-         continue;
-      if (v->op == CORE_OP_NET_RD && v->a >= 0
-          && net_is_pure_comb(&(r->nets.items[v->a]))
-          && !s->net_in_scc[v->a]) {
-         // Pure combinational alias wire — zero MIR instructions!
-         continue;
-      }
+         if (pick_si != UINT32_MAX) {
+            const int32_t vid = scc_verts.items[scc_off.items[pick_si]];
+            const uint32_t w = est_vert_irs(r, &(r->verts.items[vid]));
+            if (open_part_id >= 0) {
+               const core_comb_part_t *cur = &(s->comb_parts.items[open_part_id]);
+               if (open_is_clk
+                   || (cur->verts.count > 0 && cur->est_irs + w > CORE_PART_TARGET_IRS))
+                  open_part_id = -1;
+            }
+            if (open_part_id < 0) {
+               open_part_id = (int32_t)s->comb_parts.count;
+               open_is_clk = false;
+               core_comb_part_t cp = { .id = (uint32_t)open_part_id, .is_scc = false };
+               APUSH(s->comb_parts, cp);
+               core_step_t st = { .kind = CORE_STEP_COMB, .idx = (uint32_t)open_part_id };
+               APUSH(s->steps, st);
+            }
+            core_comb_part_t *cur = &(s->comb_parts.items[open_part_id]);
+            APUSH(cur->verts, vid);
+            s->vert_part[vid] = open_part_id;
+            cur->est_irs += w;
+            processed++;
+            RELEASE_SUCCS(pick_si);
+            continue;
+         }
 
-      const uint32_t w = est_vert_irs(r, v);
-      if (open_part_id >= 0) {
-         const core_comb_part_t *cur = &(s->comb_parts.items[open_part_id]);
-         if (cur->verts.count > 0 && cur->est_irs + w > CORE_PART_TARGET_IRS)
+         // 6. Data latches (when no comb vertices remain ready)
+         if (ready_ldata.count > 0) {
             open_part_id = -1;
+            lbatch.count = 0;
+            const uint32_t lid = s->latch_steps.count;
+            core_latch_step_t ls = { .id = lid };
+            while (ready_ldata.count > 0) {
+               const uint32_t si = APOP(ready_ldata);
+               const int32_t l_idx = r->verts.items[scc_verts.items[scc_off.items[si]]].aux_id;
+               assert(l_idx >= 0);
+               APUSH(ls.latch_ids, l_idx);
+               APUSH(lbatch, si);
+            }
+            APUSH(s->latch_steps, ls);
+            core_step_t st = { .kind = CORE_STEP_LATCH, .idx = lid };
+            APUSH(s->steps, st);
+            for (unsigned i = 0; i < lbatch.count; i++) {
+               processed++;
+               RELEASE_SUCCS(lbatch.items[i]);
+            }
+            continue;
+         }
+
+         assert(false && "Kahn partitioner stalled on condensed SCC DAG");
+         break;
       }
 
-      if (open_part_id < 0) {
-         open_part_id = (int32_t)s->comb_parts.count;
-         core_comb_part_t cp = { .id = (uint32_t)open_part_id, .is_scc = false };
-         APUSH(s->comb_parts, cp);
-         core_step_t st = { .kind = CORE_STEP_COMB, .idx = (uint32_t)open_part_id };
-         APUSH(s->steps, st);
-      }
+#undef ENQUEUE_SCC
+#undef RELEASE_SUCCS
 
-      core_comb_part_t *cur = &(s->comb_parts.items[open_part_id]);
-      APUSH(cur->verts, vid);
-      s->vert_part[vid] = open_part_id;
-      cur->est_irs += w;
+      ACLEAR(lbatch);
+      ACLEAR(ready_skip);
+      ACLEAR(ready_clk);
+      ACLEAR(ready_lclk);
+      ACLEAR(ready_ldata);
+      ACLEAR(ready_nontriv);
+      ACLEAR(ready_affs);
+      for (uint32_t af = 0; af < n_aff; af++)
+         ACLEAR(ready_by_aff[af]);
    }
 
+   ACLEAR(adj_dst);
    ACLEAR(scc_verts);
    ACLEAR(scc_off);
    ACLEAR(scc_nontrivial);
+
+   if (s->failed) {
+      s->sched_us = get_timestamp_us() - t0;
+      return false;
+   }
 
    // Step 5: Clock & Async-Reset Domain Grouping + Bank Chunking
    for (unsigned i = 0; i < r->ffs.count; i++) {
@@ -1742,9 +2214,10 @@ bool svcore_schedule_region(core_region_t *r)
       }
    }
 
-   // Step 8: Transitive dirty-step bitmasks & output/mat producer metadata
+   // Step 8: Direct dirty-step & step-successor bitmasks + output/mat producer metadata
    const uint32_t nsteps = s->steps.count;
    s->step_gating_ok = (nsteps <= CORE_STEP_MASK_BITS);
+   s->step_succ      = xcalloc_array(MAX(1u, nsteps), sizeof(*s->step_succ));
    s->in_dirty_steps = xcalloc_array(MAX(1u, r->inputs.count),
                                      sizeof(*s->in_dirty_steps));
    s->out_prod_kind  = xcalloc_array(MAX(1u, r->outputs.count), sizeof(uint8_t));
@@ -1802,34 +2275,25 @@ bool svcore_schedule_region(core_region_t *r)
    }
 
    if (s->step_gating_ok && nsteps > 0) {
-      uint64_t (*step_reach)[CORE_STEP_MASK_WORDS] LOCAL =
-         xcalloc_array(nsteps, sizeof(*step_reach));
-      uint64_t (*in_direct)[CORE_STEP_MASK_WORDS] LOCAL =
-         xcalloc_array(MAX(1u, r->inputs.count), sizeof(*in_direct));
-      uint64_t (*ff_direct)[CORE_STEP_MASK_WORDS] LOCAL =
-         xcalloc_array(MAX(1u, s->ff_banks.count), sizeof(*ff_direct));
       uint64_t (*mem_direct)[CORE_STEP_MASK_WORDS] LOCAL =
          xcalloc_array(MAX(1u, nmems), sizeof(*mem_direct));
-
-      for (uint32_t si = 0; si < nsteps; si++)
-         core_smask_set(step_reach[si], si);
 
 #define RECORD_NET_CONS(nid_expr, cstep) do { \
    const int32_t _nid = (nid_expr); \
    if (_nid >= 0) { \
       for (int32_t _ii = in_head_of_net[_nid]; _ii >= 0; _ii = in_next_same[_ii]) \
-         core_smask_set(in_direct[_ii], (cstep)); \
+         core_smask_set(s->in_dirty_steps[_ii], (cstep)); \
       if (ff_bank_of_net[_nid] >= 0) \
-         core_smask_set(ff_direct[ff_bank_of_net[_nid]], (cstep)); \
+         core_smask_set(s->ff_banks.items[ff_bank_of_net[_nid]].dirty_steps, (cstep)); \
       if (latch_step_of_net[_nid] >= 0) { \
          const int32_t _u = step_of_latch[latch_step_of_net[_nid]]; \
          if (_u >= 0 && (uint32_t)_u != (cstep)) \
-            core_smask_set(step_reach[_u], (cstep)); \
+            core_smask_set(s->step_succ[_u], (cstep)); \
       } \
       if (comb_part_of_net[_nid] >= 0) { \
          const int32_t _u = step_of_comb[comb_part_of_net[_nid]]; \
          if (_u >= 0 && (uint32_t)_u != (cstep)) \
-            core_smask_set(step_reach[_u], (cstep)); \
+            core_smask_set(s->step_succ[_u], (cstep)); \
       } \
    } \
 } while (0)
@@ -1848,7 +2312,7 @@ bool svcore_schedule_region(core_region_t *r)
                && s->vert_part[_rv] != (cur_cp)) { \
          const int32_t _u = step_of_comb[s->vert_part[_rv]]; \
          if (_u >= 0 && (uint32_t)_u != (cstep)) \
-            core_smask_set(step_reach[_u], (cstep)); \
+            core_smask_set(s->step_succ[_u], (cstep)); \
       } \
    } \
 } while (0)
@@ -1894,56 +2358,14 @@ bool svcore_schedule_region(core_region_t *r)
 #undef RECORD_NET_CONS
 #undef RECORD_VERT_CONS
 
-      // Transitive closure of step_reach
-      bool changed = true;
-      while (changed) {
-         changed = false;
-         for (int u = (int)nsteps - 1; u >= 0; u--) {
-            for (unsigned w = 0; w < CORE_STEP_MASK_WORDS; w++) {
-               uint64_t bits = step_reach[u][w];
-               while (bits != 0) {
-                  const uint32_t v = w * 64u + (uint32_t)__builtin_ctzll(bits);
-                  bits &= bits - 1u;
-                  for (unsigned k = 0; k < CORE_STEP_MASK_WORDS; k++) {
-                     const uint64_t before = step_reach[u][k];
-                     const uint64_t after = before | step_reach[v][k];
-                     if (after != before) {
-                        step_reach[u][k] = after;
-                        changed = true;
-                     }
-                  }
-               }
-            }
-         }
-      }
-
-#define EXPAND_DIRTY(src_mask, dst_mask) do { \
-   for (unsigned _w = 0; _w < CORE_STEP_MASK_WORDS; _w++) { \
-      uint64_t _bits = (src_mask)[_w]; \
-      while (_bits != 0) { \
-         const uint32_t _v = _w * 64u + (uint32_t)__builtin_ctzll(_bits); \
-         _bits &= _bits - 1u; \
-         core_smask_or((dst_mask), step_reach[_v]); \
-      } \
-   } \
-} while (0)
-
-      for (unsigned i = 0; i < r->inputs.count; i++)
-         EXPAND_DIRTY(in_direct[i], s->in_dirty_steps[i]);
-
-      for (unsigned b = 0; b < s->ff_banks.count; b++)
-         EXPAND_DIRTY(ff_direct[b], s->ff_banks.items[b].dirty_steps);
-
       for (unsigned m = 0; m < s->mw_banks.count; m++) {
          core_memwr_bank_t *mb = &(s->mw_banks.items[m]);
-         uint64_t mw_dir[CORE_STEP_MASK_WORDS] = { 0 };
          for (unsigned i = 0; i < mb->memwr_ids.count; i++) {
             const core_memwr_t *mw = &(r->memwrs.items[mb->memwr_ids.items[i]]);
             const uint32_t mi = s->mem_idx_of_net[mw->mem_id];
             if (mi != CORE_NO_SLOT)
-               core_smask_or(mw_dir, mem_direct[mi]);
+               core_smask_or(mb->dirty_steps, mem_direct[mi]);
          }
-         EXPAND_DIRTY(mw_dir, mb->dirty_steps);
       }
 
       for (unsigned a = 0; a < s->arst_banks.count; a++) {
@@ -1955,7 +2377,6 @@ bool svcore_schedule_region(core_region_t *r)
                core_smask_or(ab->dirty_steps, s->ff_banks.items[bkid].dirty_steps);
          }
       }
-#undef EXPAND_DIRTY
    }
 
    // Classify producer of every output and materialised net for selective publish

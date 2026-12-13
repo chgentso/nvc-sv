@@ -275,13 +275,13 @@ typedef struct {
 } core_region_t;
 
 #define CORE_NO_SLOT             UINT32_MAX
-#define CORE_XMASK_WORDS         8
+#define CORE_XMASK_WORDS         12
 #define CORE_XMASK_BITS          (CORE_XMASK_WORDS * 64u)
-#define CORE_STEP_MASK_WORDS     4
+#define CORE_STEP_MASK_WORDS     8
 #define CORE_STEP_MASK_BITS      (CORE_STEP_MASK_WORDS * 64u)
 #define CORE_SCC_MAX_SIZE        64
 #define CORE_SCC_MAX_ITERS       16
-#define CORE_PART_TARGET_IRS     14000
+#define CORE_PART_TARGET_IRS     8000
 #define CORE_PART_MAX_IRS        20000
 #define CORE_FF_BANK_MAX_IRS     16000
 #define CORE_FF_BANK_MAX_FFS     600
@@ -423,6 +423,7 @@ typedef struct _core_sched {
    uint32_t             *memwr_next_off;  // [r->memwrs.count]
 
    bool                  step_gating_ok;
+   uint64_t            (*step_succ)[CORE_STEP_MASK_WORDS];
    uint64_t            (*in_dirty_steps)[CORE_STEP_MASK_WORDS];
    uint8_t              *out_prod_kind;   // [r->outputs.count]
    uint32_t             *out_prod_idx;    // [r->outputs.count]

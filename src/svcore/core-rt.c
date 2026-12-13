@@ -41,7 +41,7 @@
 // Serialized Binary Descriptor Format (persisted in .elab.mir const data)
 
 #define CORE_DESC_MAGIC    0x45524F43u   // "CORE"
-#define CORE_DESC_VERSION  4u
+#define CORE_DESC_VERSION  5u
 
 typedef enum {
    CORE_IO_TWO_STATE = (1u << 0),
@@ -142,6 +142,7 @@ typedef struct {
 typedef struct {
    uint32_t kind;
    uint32_t idx;
+   uint64_t succ[CORE_STEP_MASK_WORDS];
 } core_desc_step_t;
 
 typedef struct {
@@ -524,6 +525,8 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
          .kind = (uint32_t)s->steps.items[i].kind,
          .idx  = s->steps.items[i].idx,
       };
+      if (s->step_succ != NULL)
+         memcpy(st.succ, s->step_succ[i], sizeof(st.succ));
       APUSH(steps, st);
    }
 
@@ -1638,7 +1641,7 @@ static inline bool unit_can_run_2s(const core_rt_region_t *reg,
    return bail_allow_2s(bs);
 }
 
-static inline void eval_one_step(core_rt_region_t *reg, uint32_t si, bool f4)
+static inline bool eval_one_step(core_rt_region_t *reg, uint32_t si, bool f4)
 {
    const core_desc_view_t *d = &(reg->d);
    const core_desc_step_t st = d->steps[si];
@@ -1646,54 +1649,68 @@ static inline void eval_one_step(core_rt_region_t *reg, uint32_t si, bool f4)
       const core_desc_latch_t *ls = &(d->latch_steps[st.idx]);
       core_bail_state_t *bs = &(reg->latch_bail[st.idx]);
       bool ran_2s = false;
+      bool bailed_2s = false;
+      bool changed = false;
       if (!f4 && unit_can_run_2s(reg, ls->dep_mask, ls->rd_off, ls->rd_count, bs)) {
-         const int64_t bailed = call_unit_2s(reg, &(reg->latch_2s[st.idx]));
-         if (likely(bailed == 0)) {
+         const int64_t ret = call_unit_2s(reg, &(reg->latch_2s[st.idx]));
+         if (likely((ret & 1) == 0)) {
             bail_on_ok(bs);
             reg->st_latch_2s++;
             ran_2s = true;
+            changed = (ret & 2) != 0;
             if (unlikely(xbit_test(reg->has_x, ls->x_bit))) {
                zero_slot_ranges_b(reg, ls->wr_off, ls->wr_count);
                xbit_clear(reg->has_x, ls->x_bit);
+               changed = true;
             }
          }
          else {
             bail_on_bail(bs);
             reg->st_latch_bails++;
+            bailed_2s = true;
          }
       }
       if (!ran_2s) {
-         const int64_t hx = call_unit_4s(reg, &(reg->latch_4s[st.idx]));
+         const int64_t ret = call_unit_4s(reg, &(reg->latch_4s[st.idx]));
          reg->st_latch_4s++;
-         xbit_put(reg->has_x, ls->x_bit, hx != 0);
+         xbit_put(reg->has_x, ls->x_bit, (ret & 1) != 0);
+         changed = bailed_2s || ((ret & 2) != 0);
       }
+      return changed;
    }
    else {
       const core_desc_comb_t *cp = &(d->comb_parts[st.idx]);
       core_bail_state_t *bs = &(reg->comb_bail[st.idx]);
       bool ran_2s = false;
+      bool bailed_2s = false;
+      bool changed = false;
       if (!f4 && unit_can_run_2s(reg, cp->dep_mask, cp->rd_off, cp->rd_count, bs)) {
-         const int64_t bailed = call_unit_2s(reg, &(reg->comb_2s[st.idx]));
-         if (likely(bailed == 0)) {
+         const int64_t ret = call_unit_2s(reg, &(reg->comb_2s[st.idx]));
+         if (likely((ret & 1) == 0)) {
             bail_on_ok(bs);
             reg->st_comb_2s++;
             ran_2s = true;
+            changed = (ret & 2) != 0;
             if (unlikely(xbit_test(reg->has_x, cp->x_bit))) {
                zero_slot_ranges_b(reg, cp->wr_off, cp->wr_count);
                xbit_clear(reg->has_x, cp->x_bit);
+               changed = true;
             }
          }
          else {
             bail_on_bail(bs);
             reg->st_comb_bails++;
+            bailed_2s = true;
          }
       }
       if (!ran_2s) {
-         const int64_t hx = call_unit_4s(reg, &(reg->comb_4s[st.idx]));
+         const int64_t ret = call_unit_4s(reg, &(reg->comb_4s[st.idx]));
          reg->st_comb_4s++;
          reg->comb_4s_cnt[st.idx]++;
-         xbit_put(reg->has_x, cp->x_bit, hx != 0);
+         xbit_put(reg->has_x, cp->x_bit, (ret & 1) != 0);
+         changed = bailed_2s || ((ret & 2) != 0);
       }
+      return changed;
    }
 }
 
@@ -1711,7 +1728,7 @@ static bool eval_region_steps(core_rt_region_t *reg, bool force_4s_override,
    if (!d->hdr->step_gating_ok || force_all) {
       memset(reg->dirty_steps, 0, sizeof(reg->dirty_steps));
       for (uint32_t i = 0; i < nsteps; i++)
-         eval_one_step(reg, i, f4);
+         (void)eval_one_step(reg, i, f4);
       if (d->hdr->step_gating_ok)
          core_smask_set_all(reg->ran_steps, nsteps);
       return true;
@@ -1727,20 +1744,40 @@ static bool eval_region_steps(core_rt_region_t *reg, bool force_4s_override,
    memset(reg->dirty_steps, 0, sizeof(reg->dirty_steps));
 
    uint32_t ran_cnt = 0;
-   for (unsigned w = 0; w < CORE_STEP_MASK_WORDS; w++) {
-      uint64_t bits = todo[w];
-      reg->ran_steps[w] = bits;
-      while (bits != 0) {
-         const uint32_t si = w * 64u + (uint32_t)__builtin_ctzll(bits);
-         bits &= bits - 1u;
-         if (si < nsteps) {
-            ran_cnt++;
-            eval_one_step(reg, si, f4);
+   bool any_changed = false;
+   bool any_backward = false;
+   do {
+      any_backward = false;
+      for (unsigned w = 0; w < CORE_STEP_MASK_WORDS; w++) {
+         while (todo[w] != 0) {
+            const uint32_t bit = (uint32_t)__builtin_ctzll(todo[w]);
+            todo[w] &= todo[w] - 1u;
+            const uint32_t si = w * 64u + bit;
+            if (si < nsteps) {
+               ran_cnt++;
+               if (eval_one_step(reg, si, f4)) {
+                  any_changed = true;
+                  core_smask_set(reg->ran_steps, si);
+                  const uint64_t *succ = d->steps[si].succ;
+                  for (unsigned k = 0; k < CORE_STEP_MASK_WORDS; k++) {
+                     const uint64_t add = succ[k];
+                     if (add != 0) {
+                        todo[k] |= add;
+                        if (unlikely(k < w
+                                     || (k == w
+                                         && (add & ((UINT64_C(1) << bit) - 1u)) != 0)))
+                           any_backward = true;
+                     }
+                  }
+               }
+            }
          }
       }
-   }
-   reg->st_comb_skipped += (nsteps - ran_cnt);
-   return ran_cnt > 0;
+   } while (unlikely(any_backward));
+
+   if (ran_cnt < nsteps)
+      reg->st_comb_skipped += (nsteps - ran_cnt);
+   return any_changed;
 }
 
 static bool check_clk_domains(core_rt_region_t *reg, bool want_derived)
