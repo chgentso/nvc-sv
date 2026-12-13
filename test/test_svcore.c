@@ -2218,6 +2218,144 @@ START_TEST(test_svcore_multi_group_change_mask)
 }
 END_TEST
 
+START_TEST(test_svcore_t0_edges_2s_coerce_and_rbw)
+{
+   // Regression test covering:
+   // 1) Time-0 primary async-reset edge (logic rst_n = 0 -> X->0 negedge)
+   // 2) Time-0 derived combinational clock edge (wire gclk = ~clk -> X->1 posedge)
+   // 3) 2-state register/output X/Z->0 coercion (bit/int assigned 4-state X)
+   // 4) Stateful read-before-write in always @* marked opaque (fallback)
+   // 5) --no-island-fast disables svcore_is_enabled()
+   const char *src =
+      "module t0_dut (\n"
+      "  input  logic       clk,\n"
+      "  input  logic       rst_n,\n"
+      "  input  logic [7:0] d,\n"
+      "  output logic [7:0] q_ar,\n"
+      "  output logic [7:0] q_dclk,\n"
+      "  output bit   [7:0] q_2s,\n"
+      "  output int         cnt_2s\n"
+      ");\n"
+      "  wire gclk = ~clk;\n"
+      "  always_ff @(posedge clk or negedge rst_n)\n"
+      "    if (!rst_n) q_ar <= 8'h00;\n"
+      "    else        q_ar <= d;\n"
+      "  always_ff @(posedge gclk)\n"
+      "    q_dclk <= d;\n"
+      "  always_ff @(posedge clk) begin\n"
+      "    q_2s   <= d;\n"
+      "    cnt_2s <= cnt_2s + d;\n"
+      "  end\n"
+      "endmodule\n"
+      "\n"
+      "module rbw_dut (\n"
+      "  input  logic [7:0] a,\n"
+      "  output logic [7:0] rx\n"
+      ");\n"
+      "  logic [7:0] rb;\n"
+      "  always @* begin\n"
+      "    rx = rb;\n"
+      "    rb = a;\n"
+      "  end\n"
+      "endmodule\n"
+      "\n"
+      "module top_t0;\n"
+      "  logic clk = 0, rst_n = 0;\n"
+      "  logic [7:0] d = 8'h05;\n"
+      "  wire  [7:0] q_ar, q_dclk, q_2s, rx;\n"
+      "  int         cnt_2s;\n"
+      "  logic       done = 0;\n"
+      "  logic [7:0] err_cnt = 0;\n"
+      "  t0_dut  u0 (.clk(clk), .rst_n(rst_n), .d(d), .q_ar(q_ar),\n"
+      "              .q_dclk(q_dclk), .q_2s(q_2s), .cnt_2s(cnt_2s));\n"
+      "  rbw_dut u1 (.a(d), .rx(rx));\n"
+      "  initial begin\n"
+      "    #2;\n"
+      "    if (q_ar !== 8'h00)   err_cnt = err_cnt + 1;\n"
+      "    if (q_dclk !== 8'h05) err_cnt = err_cnt + 1;\n"
+      "    rst_n = 1;\n"
+      "    d = 8'hx1;\n"
+      "    #2 clk = 1;\n"
+      "    #2 clk = 0;\n"
+      "    if (q_2s !== 8'h01)   err_cnt = err_cnt + 1;\n"
+      "    if (cnt_2s !== 0)     err_cnt = err_cnt + 1;\n"
+      "    done = 1;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast = opt_get_int(OPT_ISLAND_FAST);
+
+   // Verify --no-island-fast disables svcore
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+   opt_set_int(OPT_ISLAND_FAST, 0);
+   ck_assert(!svcore_is_enabled(NULL));
+   opt_set_int(OPT_ISLAND_FAST, 1);
+   ck_assert(svcore_is_enabled(NULL));
+
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, strlen(src), loc_file_ref("test_t0.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t m;
+   while ((m = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), m);
+      vlog_check(m);
+      fail_if_errors();
+      vlog_simp(m);
+   }
+
+   ident_t qual = ident_prefix(lib_name(lib_work()), ident_new("top_t0"), '.');
+   object_t *obj = lib_get_generic(lib_work(), qual, NULL);
+   ck_assert_ptr_nonnull(obj);
+
+   mir_context_t *mc = mir_context_new();
+   unit_registry_t *ur = unit_registry_new(mc);
+   jit_t *jit = jit_new(ur, mc);
+   rt_model_t *model = model_new(jit, NULL);
+   vpi_context_t *vpi = vpi_context_new();
+
+   object_t *tops[1] = { obj };
+   tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+   fail_if_errors();
+   ck_assert_ptr_nonnull(top);
+
+   core_design_t *cd = svcore_get_design();
+   ck_assert_ptr_nonnull(cd);
+   // u0 is active; u1 (read-before-write) is marked opaque and inactive
+   unsigned active_cnt = 0, opaque_cnt = 0;
+   for (unsigned i = 0; i < cd->regions.count; i++) {
+      if (svcore_region_is_active(cd->regions.items[i]))
+         active_cnt++;
+      else if (cd->regions.items[i]->opaques.count > 0)
+         opaque_cnt++;
+   }
+   ck_assert_uint_eq(active_cnt, 1);
+   ck_assert_uint_eq(opaque_cnt, 1);
+
+   vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+   model_reset(model);
+   model_run(model, UINT64_MAX);
+   fail_if_errors();
+
+   tree_t top_blk = tree_stmt(top, 0);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "done"), 1);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "err_cnt"), 0);
+
+   model_free(model);
+   vpi_context_free(vpi);
+   jit_free(jit);
+   unit_registry_free(ur);
+   mir_context_free(mc);
+   svcore_reset();
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -2237,6 +2375,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_clk_cone_and_dynamic_changed);
    tcase_add_test(tc, test_svcore_ff_mw_bank_dirty_skip);
    tcase_add_test(tc, test_svcore_multi_group_change_mask);
+   tcase_add_test(tc, test_svcore_t0_edges_2s_coerce_and_rbw);
    suite_add_tcase(s, tc);
 
    return s;
