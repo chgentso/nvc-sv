@@ -15532,6 +15532,22 @@ static void svsim_reset_ccones(rt_model_t *m, rt_svsim_mgr_t *mgr)
       svsim_copy_sampled(&(mgr->sampled_copies[i]));
 }
 
+// Grow a 64-byte aligned array: the element types are aligned(64) so the
+// compiler may use aligned vector moves on them, which malloc/realloc
+// (16-byte alignment) does not satisfy
+static void *svsim_aligned_grow(void *old, size_t old_n, size_t new_n,
+                                size_t size)
+{
+   void *p = svsim_aligned_alloc(64, new_n * size);
+   if (p == NULL)
+      fatal("out of memory");
+   if (old != NULL) {
+      memcpy(p, old, old_n * size);
+      svsim_aligned_free(old);
+   }
+   return p;
+}
+
 static void svsim_build_luts(rt_svsim_mgr_t *mgr)
 {
    const char *env = getenv("NVC_NO_SVSIM_LUT");
@@ -15622,10 +15638,11 @@ static void svsim_build_luts(rt_svsim_mgr_t *mgr)
       }
 
       if (n == cap) {
-         cap = cap == 0 ? 64 : cap * 2;
-         cids = xrealloc_array(cids, cap, sizeof(uint32_t));
-         raws = xrealloc_array(raws, cap, sizeof(uint32_t));
-         tmp = xrealloc_array(tmp, cap, sizeof(svsim_lut_t));
+         const uint32_t ncap = cap == 0 ? 64 : cap * 2;
+         cids = xrealloc_array(cids, ncap, sizeof(uint32_t));
+         raws = xrealloc_array(raws, ncap, sizeof(uint32_t));
+         tmp = svsim_aligned_grow(tmp, cap, ncap, sizeof(svsim_lut_t));
+         cap = ncap;
       }
 
       svsim_lut_t lut = {
@@ -15674,7 +15691,7 @@ static void svsim_build_luts(rt_svsim_mgr_t *mgr)
    if (n == 0) {
       free(cids);
       free(raws);
-      free(tmp);
+      svsim_aligned_free(tmp);
       return;
    }
 
@@ -15702,7 +15719,7 @@ static void svsim_build_luts(rt_svsim_mgr_t *mgr)
    }
    mgr->nluts = n;
    free(cids);
-   free(tmp);
+   svsim_aligned_free(tmp);
 }
 
 static void svsim_build_armed_bits(rt_svsim_mgr_t *mgr)
@@ -15844,9 +15861,10 @@ static void svsim_build_ffluts(rt_svsim_mgr_t *mgr)
       }
 
       if (n == cap) {
-         cap = cap == 0 ? 64 : cap * 2;
-         ks = xrealloc_array(ks, cap, sizeof(uint32_t));
-         tmp = xrealloc_array(tmp, cap, sizeof(svsim_fflut_t));
+         const uint32_t ncap = cap == 0 ? 64 : cap * 2;
+         ks = xrealloc_array(ks, ncap, sizeof(uint32_t));
+         tmp = svsim_aligned_grow(tmp, cap, ncap, sizeof(svsim_fflut_t));
+         cap = ncap;
       }
 
       svsim_fflut_t fl = {
@@ -15874,7 +15892,7 @@ static void svsim_build_ffluts(rt_svsim_mgr_t *mgr)
 
    if (n == 0) {
       free(ks);
-      free(tmp);
+      svsim_aligned_free(tmp);
       return;
    }
 
@@ -15887,7 +15905,7 @@ static void svsim_build_ffluts(rt_svsim_mgr_t *mgr)
    for (uint32_t i = 0; i < n; i++)
       mgr->ff_lut[ks[i]] = i + 1;
    mgr->nffluts = n;
-   free(tmp);
+   svsim_aligned_free(tmp);
 }
 
 static void svsim_build_val1(rt_svsim_mgr_t *mgr)
