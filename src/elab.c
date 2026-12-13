@@ -17,6 +17,7 @@
 
 #include "util.h"
 #include "array.h"
+#include "access.h"
 #include "common.h"
 #include "cov/cov-api.h"
 #include "diag.h"
@@ -37,6 +38,7 @@
 #include "rt/model.h"
 #include "rt/structs.h"
 #include "scan.h"
+#include "svcore/core-ir.h"
 #include "svsim/svsim-auto.h"
 #include "thread.h"
 #include "type.h"
@@ -15161,6 +15163,16 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
    if (opt_get_int(OPT_SV_ENGINE) == SV_ENGINE_AUTO
        && opt_get_int(OPT_RTL_ISLANDS) == RTL_ISLANDS_HIER)
       reheat_sv_auto(e, true);
+
+   // --sv-engine=core: flatten eligible Verilog subtrees into word-level DFG
+   if (opt_get_int(OPT_SV_ENGINE) == SV_ENGINE_CORE
+       && opt_get_int(OPT_RTL_ISLANDS) == RTL_ISLANDS_HIER
+       && cover == NULL
+       && !opt_get_int(OPT_DEBUG_STMTS)
+       && !access_is_full(NULL)
+       && !access_has_wave_specs()
+       && opt_get_int(OPT_SIM_THREADS) <= 1)
+      svcore_build_regions(e);
 
    elab_check_net_aliases(e);
 

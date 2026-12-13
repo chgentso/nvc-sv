@@ -16,9 +16,125 @@
 //
 
 #include "util.h"
+#include "access.h"
+#include "array.h"
+#include "common.h"
+#include "diag.h"
+#include "hash.h"
+#include "ident.h"
+#include "option.h"
 #include "svcore/core-ir.h"
+#include "tree.h"
+#include "vlog/vlog-node.h"
+#include "vlog/vlog-number.h"
+#include "vlog/vlog-util.h"
+
+#include <assert.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CORE_DEFAULT_MAX_UNROLL 256
+#define CORE_MAX_FUNC_DEPTH     8
 
 static core_design_t *current_design = NULL;
+
+const char *core_op_name(core_op_t op)
+{
+   static const char *names[] = {
+      [CORE_OP_CONST]       = "CONST",
+      [CORE_OP_NET_RD]      = "NET_RD",
+      [CORE_OP_MEM_RD]      = "MEM_RD",
+      [CORE_OP_NOT]         = "NOT",
+      [CORE_OP_LNOT]        = "LNOT",
+      [CORE_OP_NEG]         = "NEG",
+      [CORE_OP_RED_AND]     = "RED_AND",
+      [CORE_OP_RED_OR]      = "RED_OR",
+      [CORE_OP_RED_XOR]     = "RED_XOR",
+      [CORE_OP_RED_NAND]    = "RED_NAND",
+      [CORE_OP_RED_NOR]     = "RED_NOR",
+      [CORE_OP_RED_XNOR]    = "RED_XNOR",
+      [CORE_OP_ZEXT]        = "ZEXT",
+      [CORE_OP_SEXT]        = "SEXT",
+      [CORE_OP_AND]         = "AND",
+      [CORE_OP_OR]          = "OR",
+      [CORE_OP_XOR]         = "XOR",
+      [CORE_OP_XNOR]        = "XNOR",
+      [CORE_OP_ADD]         = "ADD",
+      [CORE_OP_SUB]         = "SUB",
+      [CORE_OP_MUL]         = "MUL",
+      [CORE_OP_DIV]         = "DIV",
+      [CORE_OP_MOD]         = "MOD",
+      [CORE_OP_SHL]         = "SHL",
+      [CORE_OP_SHR]         = "SHR",
+      [CORE_OP_ASHR]        = "ASHR",
+      [CORE_OP_EQ]          = "EQ",
+      [CORE_OP_NEQ]         = "NEQ",
+      [CORE_OP_CEQ]         = "CEQ",
+      [CORE_OP_CNEQ]        = "CNEQ",
+      [CORE_OP_LT]          = "LT",
+      [CORE_OP_LE]          = "LE",
+      [CORE_OP_GT]          = "GT",
+      [CORE_OP_GE]          = "GE",
+      [CORE_OP_LAND]        = "LAND",
+      [CORE_OP_LOR]         = "LOR",
+      [CORE_OP_MUX_IF]      = "MUX_IF",
+      [CORE_OP_TERNARY]     = "TERNARY",
+      [CORE_OP_CASE_MATCH]  = "CASE_MATCH",
+      [CORE_OP_CASE_SEL]    = "CASE_SEL",
+      [CORE_OP_EXTRACT]     = "EXTRACT",
+      [CORE_OP_DYN_EXTRACT] = "DYN_EXTRACT",
+      [CORE_OP_CONCAT]      = "CONCAT",
+      [CORE_OP_PART_INSERT] = "PART_INSERT",
+      [CORE_OP_DYN_INSERT]  = "DYN_INSERT",
+      [CORE_OP_FF]          = "FF",
+      [CORE_OP_LATCH]       = "LATCH",
+      [CORE_OP_MEM_WR]      = "MEM_WR",
+      [CORE_OP_OPAQUE]      = "OPAQUE",
+   };
+   return (unsigned)op < ARRAY_LEN(names) ? names[op] : "?";
+}
+
+static inline uint64_t width_mask64(uint32_t w)
+{
+   return w >= 64 ? UINT64_MAX : (w == 0 ? 0 : ((UINT64_C(1) << w) - 1));
+}
+
+static void core_region_free(core_region_t *r)
+{
+   if (r == NULL)
+      return;
+
+   for (unsigned i = 0; i < r->nets.count; i++)
+      ACLEAR(r->nets.items[i].slice_wrs);
+   ACLEAR(r->blocks);
+   ACLEAR(r->nets);
+   ACLEAR(r->verts);
+   ACLEAR(r->arg_pool);
+   ACLEAR(r->const_a);
+   ACLEAR(r->const_b);
+   ACLEAR(r->memories);
+   ACLEAR(r->ffs);
+   ACLEAR(r->latches);
+   ACLEAR(r->memwrs);
+   ACLEAR(r->opaques);
+   ACLEAR(r->inputs);
+   ACLEAR(r->outputs);
+   free(r);
+}
+
+static void core_design_free(core_design_t *d)
+{
+   if (d == NULL)
+      return;
+
+   for (unsigned i = 0; i < d->regions.count; i++)
+      core_region_free(d->regions.items[i]);
+   ACLEAR(d->regions);
+   free(d);
+}
 
 core_design_t *svcore_get_design(void)
 {
@@ -27,5 +143,6723 @@ core_design_t *svcore_get_design(void)
 
 void svcore_reset(void)
 {
+   core_design_free(current_design);
    current_design = NULL;
+}
+
+static bool core_dump_enabled(void)
+{
+   const char *env = getenv("NVC_SV_CORE_DUMP");
+   return env != NULL && *env != '\0' && atoi(env) > 0;
+}
+
+static unsigned core_max_unroll(void)
+{
+   const char *env = getenv("NVC_SV_CORE_MAX_UNROLL");
+   if (env != NULL && *env != '\0') {
+      int v = atoi(env);
+      if (v > 0)
+         return (unsigned)v;
+   }
+   return CORE_DEFAULT_MAX_UNROLL;
+}
+
+static bool core_block_excluded(const char *norm_path)
+{
+   const char *env = getenv("NVC_SV_CORE_EXCLUDE");
+   if (env == NULL || *env == '\0')
+      return false;
+
+   char *copy LOCAL = xstrdup(env);
+   for (char *p = copy; *p != '\0'; ) {
+      char *comma = strchr(p, ',');
+      if (comma != NULL)
+         *comma = '\0';
+      if (*p != '\0' && access_glob_match(p, norm_path))
+         return true;
+      p = comma != NULL ? comma + 1 : p + strlen(p);
+   }
+   return false;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// AST Helpers
+
+static vlog_node_t block_body(tree_t b)
+{
+   if (tree_decls(b) == 0)
+      return NULL;
+
+   tree_t hier = tree_decl(b, 0);
+   if (tree_kind(hier) != T_HIER || tree_subkind(hier) != T_VERILOG)
+      return NULL;
+
+   return tree_vlog(tree_ref(hier));
+}
+
+static ident_t block_hier_name(tree_t b)
+{
+   if (tree_decls(b) > 0 && tree_kind(tree_decl(b, 0)) == T_HIER)
+      return tree_ident(tree_decl(b, 0));
+   return tree_ident(b);
+}
+
+static vlog_node_t unwrap_typedef(vlog_node_t t)
+{
+   while (t != NULL && vlog_kind(t) == V_TYPE_DECL)
+      t = vlog_type(t);
+   return t;
+}
+
+static bool type_is_supported_packed(vlog_node_t t)
+{
+   t = unwrap_typedef(t);
+   if (t == NULL)
+      return false;
+
+   switch (vlog_kind(t)) {
+   case V_DATA_TYPE:
+      switch (vlog_subkind(t)) {
+      case DT_IMPLICIT:
+      case DT_LOGIC:
+      case DT_INTEGER:
+      case DT_BYTE:
+      case DT_SHORTINT:
+      case DT_INT:
+      case DT_LONGINT:
+      case DT_TIME:
+      case DT_BIT:
+         return true;
+      default:
+         return false;
+      }
+   case V_ENUM_DECL:
+      return true;
+   case V_STRUCT_DECL:
+   case V_UNION_DECL:
+      return !!(vlog_flags(t) & VLOG_F_PACKED);
+   default:
+      return false;
+   }
+}
+
+static bool decl_type_info(vlog_node_t d, uint32_t *width_out,
+                           bool *signed_out, bool *two_state_out,
+                           bool *is_mem_out, uint32_t *mem_depth_out,
+                           int64_t *mem_lo_out, bool *mem_up_out)
+{
+   if (!vlog_has_type(d))
+      return false;
+
+   vlog_node_t dt = unwrap_typedef(vlog_type(d));
+   if (!type_is_supported_packed(dt))
+      return false;
+
+   const unsigned nunpacked = vlog_ranges(d);
+   if (nunpacked > 1)
+      return false;
+
+   uint32_t elem_w = vlog_size(dt);
+   if (elem_w == 0)
+      elem_w = 1;
+
+   if (nunpacked == 1) {
+      vlog_node_t r = vlog_range(d, 0);
+      if (vlog_subkind(r) != V_DIM_UNPACKED)
+         return false;
+      int64_t l = 0, rr = 0;
+      if (!vlog_bounds(r, &l, &rr))
+         return false;
+      const uint64_t depth = (uint64_t)(l <= rr ? (rr - l + 1) : (l - rr + 1));
+      if (depth == 0 || depth > (UINT32_C(1) << 28))
+         return false;
+      *is_mem_out = true;
+      *mem_depth_out = (uint32_t)depth;
+      *mem_lo_out = MIN(l, rr);
+      *mem_up_out = (l <= rr);
+   }
+   else {
+      *is_mem_out = false;
+      *mem_depth_out = 0;
+      *mem_lo_out = 0;
+      *mem_up_out = true;
+   }
+
+   *width_out = elem_w;
+   *signed_out = vlog_is_signed(d);
+   *two_state_out = vlog_is_two_state(dt);
+   return true;
+}
+
+static vlog_node_t canonical_decl(vlog_node_t d)
+{
+   if (d != NULL && vlog_kind(d) == V_PORT_DECL && vlog_has_ref(d))
+      return vlog_ref(d);
+   return d;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Phase 1 & 2: Tree Index, V_HIER_REF Scan, Eligibility & Region Selection
+
+typedef struct {
+   uint64_t lo;
+   uint64_t hi;
+   void    *driver_id;   // Statement / decl / child-port pointer
+} drv_range_t;
+
+typedef struct {
+   A(drv_range_t) ranges;
+} drv_list_t;
+
+typedef struct _blk_node {
+   tree_t            block;
+   vlog_node_t       body;
+   struct _blk_node *parent;
+   A(struct _blk_node *) children;
+   ident_t           hier_name;
+   char             *norm_path;
+   bool              is_gen;
+   bool              eligible;
+   bool              subtree_eligible;
+   const char       *disq_reason;
+   uint32_t          proc_assign_count;
+   uint32_t          total_proc_assigns;
+   hset_t           *decl_set;       // Decls owned by this block
+   hash_t           *const_cache;    // Genvar / runtime-param / localparam int64
+   hash_t           *drv_map;        // decl -> drv_list_t *
+   hset_t           *dyn_wr_mems;    // 1D unpacked vars written with dynamic index
+   hset_t           *mat_decls;      // Hierarchically read from outside region
+   hset_t           *ext_wr_decls;   // Hierarchically written from outside
+   int32_t           region_id;      // -1 if not in any region
+} blk_node_t;
+
+typedef A(blk_node_t *) blk_list_t;
+typedef A(vlog_node_t) vlog_node_list_t;
+
+typedef struct {
+   blk_node_t *src_bn;
+   blk_node_t *target_bn;
+   vlog_node_t target_decl;
+   bool        is_write;
+} href_rec_t;
+
+typedef struct {
+   tree_t           top;
+   A(blk_node_t *)  all_blocks;
+   A(blk_node_t *)  roots;
+   hash_t          *block_map;     // tree_t -> blk_node_t *
+   shash_t         *path_map;      // norm_path -> blk_node_t *
+   A(href_rec_t)    hrefs;
+   A(drv_list_t *)  drv_pool;
+   A(int64_t *)     const_pool;
+} build_index_t;
+
+static void blk_disqualify(blk_node_t *bn, const char *reason)
+{
+   if (bn->eligible) {
+      bn->eligible = false;
+      bn->disq_reason = reason;
+   }
+}
+
+static bool blk_is_descendant(const blk_node_t *anc, const blk_node_t *desc)
+{
+   for (const blk_node_t *cur = desc; cur != NULL; cur = cur->parent) {
+      if (cur == anc)
+         return true;
+   }
+   return false;
+}
+
+static void blk_init_consts(build_index_t *idx, blk_node_t *bn)
+{
+   if (bn->body == NULL || vlog_kind(bn->body) != V_INST_BODY)
+      return;
+
+   const vlog_flags_t flags = vlog_flags(bn->body);
+   const unsigned ndecls = vlog_decls(bn->body);
+
+   if ((flags & VLOG_F_GEN_SHARED) && tree_genmaps(bn->block) == 1
+       && ndecls > 0) {
+      vlog_node_t gv = vlog_decl(bn->body, ndecls - 1);
+      if (vlog_kind(gv) == V_GENVAR_DECL) {
+         if (bn->const_cache == NULL)
+            bn->const_cache = hash_new(8);
+         int64_t *val = xmalloc(sizeof(int64_t));
+         *val = tree_ival(tree_value(tree_genmap(bn->block, 0)));
+         APUSH(idx->const_pool, val);
+         hash_put(bn->const_cache, gv, val);
+      }
+   }
+   else if ((flags & VLOG_F_PARAM_SHARED) && tree_genmaps(bn->block) >= 2) {
+      unsigned gp = 0;
+      const unsigned nmaps = tree_genmaps(bn->block);
+      for (unsigned i = 0; i < ndecls; i++) {
+         vlog_node_t p = vlog_decl(bn->body, i);
+         if (vlog_kind(p) != V_LOCALPARAM
+             || !(vlog_flags(p) & VLOG_F_RUNTIME_PARAM))
+            continue;
+         if (gp + 1 >= nmaps)
+            break;
+         jit_scalar_t a = {
+            .integer = tree_ival(tree_value(tree_genmap(bn->block, gp)))
+         };
+         jit_scalar_t b = {
+            .integer = tree_ival(tree_value(tree_genmap(bn->block, gp + 1)))
+         };
+         gp += 2;
+         number_t num = number_from_jit(vlog_width(p), vlog_is_signed(p), a, b);
+         if (number_is_defined(num)) {
+            if (bn->const_cache == NULL)
+               bn->const_cache = hash_new(8);
+            int64_t *val = xmalloc(sizeof(int64_t));
+            *val = number_integer(num);
+            APUSH(idx->const_pool, val);
+            hash_put(bn->const_cache, p, val);
+         }
+      }
+   }
+}
+
+static bool blk_eval_const_int(blk_node_t *bn, vlog_node_t expr, int64_t *out)
+{
+   if (expr == NULL)
+      return false;
+
+   switch (vlog_kind(expr)) {
+   case V_NUMBER:
+      {
+         number_t n = vlog_number(expr);
+         if (!number_is_defined(n))
+            return false;
+         *out = number_integer(n);
+         return true;
+      }
+   case V_REF:
+      if (!vlog_has_ref(expr))
+         return false;
+      {
+         vlog_node_t d = vlog_ref(expr);
+         // Walk up lexical gen scopes for genvars / runtime params
+         for (blk_node_t *cur = bn; cur != NULL; cur = cur->parent) {
+            if (cur->const_cache != NULL) {
+               int64_t *p = hash_get(cur->const_cache, d);
+               if (p != NULL) {
+                  *out = *p;
+                  return true;
+               }
+            }
+            if (!cur->is_gen)
+               break;
+         }
+         switch (vlog_kind(d)) {
+         case V_LOCALPARAM:
+         case V_PARAM_DECL:
+         case V_ENUM_NAME:
+            if (vlog_has_value(d))
+               return blk_eval_const_int(bn, vlog_value(d), out);
+            return false;
+         default:
+            return false;
+         }
+      }
+   case V_UNARY:
+      {
+         int64_t v;
+         if (!blk_eval_const_int(bn, vlog_value(expr), &v))
+            return false;
+         switch (vlog_subkind(expr)) {
+         case V_UNARY_IDENTITY: *out = v; return true;
+         case V_UNARY_NEG:      *out = -v; return true;
+         case V_UNARY_BITNEG:   *out = ~v; return true;
+         case V_UNARY_NOT:      *out = !v; return true;
+         default: return false;
+         }
+      }
+   case V_BINARY:
+      {
+         int64_t l, r;
+         if (!blk_eval_const_int(bn, vlog_left(expr), &l)
+             || !blk_eval_const_int(bn, vlog_right(expr), &r))
+            return false;
+         switch (vlog_subkind(expr)) {
+         case V_BINARY_PLUS:     *out = l + r; return true;
+         case V_BINARY_MINUS:    *out = l - r; return true;
+         case V_BINARY_TIMES:    *out = l * r; return true;
+         case V_BINARY_DIVIDE:   if (r == 0) return false; *out = l / r; return true;
+         case V_BINARY_MOD:      if (r == 0) return false; *out = l % r; return true;
+         case V_BINARY_AND:      *out = l & r; return true;
+         case V_BINARY_OR:       *out = l | r; return true;
+         case V_BINARY_XOR:      *out = l ^ r; return true;
+         case V_BINARY_SHIFT_LL:
+         case V_BINARY_SHIFT_LA: *out = (r >= 0 && r < 64) ? (int64_t)((uint64_t)l << r) : 0; return true;
+         case V_BINARY_SHIFT_RL: *out = (r >= 0 && r < 64) ? (int64_t)((uint64_t)l >> r) : 0; return true;
+         case V_BINARY_SHIFT_RA: *out = (r >= 0 && r < 64) ? (l >> r) : (l < 0 ? -1 : 0); return true;
+         case V_BINARY_LOG_EQ:
+         case V_BINARY_CASE_EQ:  *out = (l == r); return true;
+         case V_BINARY_LOG_NEQ:
+         case V_BINARY_CASE_NEQ: *out = (l != r); return true;
+         case V_BINARY_LT:       *out = (l < r); return true;
+         case V_BINARY_LEQ:      *out = (l <= r); return true;
+         case V_BINARY_GT:       *out = (l > r); return true;
+         case V_BINARY_GEQ:      *out = (l >= r); return true;
+         case V_BINARY_LOG_AND:  *out = (l && r); return true;
+         case V_BINARY_LOG_OR:   *out = (l || r); return true;
+         default: return false;
+         }
+      }
+   case V_COND_EXPR:
+      {
+         int64_t c;
+         if (!blk_eval_const_int(bn, vlog_value(expr), &c))
+            return false;
+         return blk_eval_const_int(bn, c ? vlog_left(expr) : vlog_right(expr),
+                                   out);
+      }
+   case V_SYS_FCALL:
+      if (vlog_subkind(expr) == V_SYSTF_CLOG2 && vlog_params(expr) == 1) {
+         int64_t v;
+         if (!blk_eval_const_int(bn, vlog_param(expr, 0), &v) || v <= 0)
+            return false;
+         uint64_t u = (uint64_t)(v - 1);
+         int64_t r = 0;
+         while (u > 0) { r++; u >>= 1; }
+         *out = r;
+         return true;
+      }
+      return vlog_get_const(expr, out);
+   default:
+      return vlog_get_const(expr, out);
+   }
+}
+
+static blk_node_t *index_build_walk(build_index_t *idx, tree_t b,
+                                    blk_node_t *parent)
+{
+   blk_node_t *bn = xcalloc(sizeof(blk_node_t));
+   bn->block = b;
+   bn->body = block_body(b);
+   bn->parent = parent;
+   bn->hier_name = block_hier_name(b);
+   bn->is_gen = bn->body != NULL && (vlog_flags(bn->body) & VLOG_F_GEN_BODY);
+   bn->eligible = true;
+   bn->region_id = -1;
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   access_normalise(istr(bn->hier_name), tb);
+   bn->norm_path = tb_claim(tb);
+
+   APUSH(idx->all_blocks, bn);
+   hash_put(idx->block_map, b, bn);
+   if (bn->norm_path[0] != '\0')
+      shash_put(idx->path_map, bn->norm_path, bn);
+
+   if (bn->body != NULL && vlog_kind(bn->body) == V_INST_BODY) {
+      const unsigned ndecls = vlog_decls(bn->body);
+      if (ndecls > 0) {
+         bn->decl_set = hset_new(MAX(16u, ndecls * 2));
+         for (unsigned i = 0; i < ndecls; i++)
+            hset_insert(bn->decl_set, vlog_decl(bn->body, i));
+      }
+      blk_init_consts(idx, bn);
+   }
+
+   const unsigned nstmts = tree_stmts(b);
+   for (unsigned i = 0; i < nstmts; i++) {
+      tree_t s = tree_stmt(b, i);
+      if (tree_kind(s) == T_BLOCK) {
+         blk_node_t *child = index_build_walk(idx, s, bn);
+         APUSH(bn->children, child);
+      }
+   }
+
+   return bn;
+}
+
+static blk_node_t *blk_find_decl_owner(blk_node_t *bn, vlog_node_t d)
+{
+   for (blk_node_t *cur = bn; cur != NULL; cur = cur->parent) {
+      if (cur->decl_set != NULL && hset_contains(cur->decl_set, d))
+         return cur;
+      if (!cur->is_gen)
+         break;
+   }
+   return NULL;
+}
+
+static bool mod_ref_path(blk_node_t *src_bn, vlog_node_t mr, text_buf_t *tb)
+{
+   if (vlog_kind(mr) != V_MOD_REF)
+      return false;
+   if (vlog_has_value(mr) && !mod_ref_path(src_bn, vlog_value(mr), tb))
+      return false;
+
+   if (tb_len(tb) > 0)
+      tb_append(tb, '.');
+   access_normalise(istr(vlog_ident(mr)), tb);
+
+   const unsigned nparams = vlog_params(mr);
+   for (unsigned i = 0; i < nparams; i++) {
+      int64_t iv;
+      if (!blk_eval_const_int(src_bn, vlog_param(mr, i), &iv))
+         return false;
+      tb_printf(tb, "[%"PRIi64"]", iv);
+   }
+   return true;
+}
+
+static blk_node_t *resolve_hier_target(build_index_t *idx, blk_node_t *src_bn,
+                                       vlog_node_t href)
+{
+   if (!vlog_has_value(href))
+      return NULL;
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   if (!mod_ref_path(src_bn, vlog_value(href), tb) || tb_len(tb) == 0)
+      return NULL;
+
+   const char *path = tb_get(tb);
+
+   // 1. Exact absolute path from top
+   blk_node_t *found = shash_get(idx->path_map, path);
+   if (found != NULL)
+      return found;
+
+   // 2. Relative path from src_bn or an ancestor scope
+   for (blk_node_t *anc = src_bn; anc != NULL; anc = anc->parent) {
+      LOCAL_TEXT_BUF full = tb_new();
+      tb_printf(full, "%s.%s", anc->norm_path, path);
+      found = shash_get(idx->path_map, tb_get(full));
+      if (found != NULL)
+         return found;
+   }
+
+   // 3. Suffix match (fallback)
+   const size_t slen = strlen(path);
+   for (unsigned i = 0; i < idx->all_blocks.count; i++) {
+      blk_node_t *cand = idx->all_blocks.items[i];
+      const size_t clen = strlen(cand->norm_path);
+      if (clen > slen && cand->norm_path[clen - slen - 1] == '.'
+          && strcmp(cand->norm_path + clen - slen, path) == 0)
+         return cand;
+   }
+   return NULL;
+}
+
+static void record_href(build_index_t *idx, blk_node_t *src_bn,
+                        vlog_node_t href, bool is_write)
+{
+   vlog_node_t decl = vlog_has_ref(href) ? canonical_decl(vlog_ref(href)) : NULL;
+   blk_node_t *target_bn = resolve_hier_target(idx, src_bn, href);
+
+   href_rec_t rec = {
+      .src_bn      = src_bn,
+      .target_bn   = target_bn,
+      .target_decl = decl,
+      .is_write    = is_write,
+   };
+   APUSH(idx->hrefs, rec);
+
+   if (is_write) {
+      if (target_bn != NULL) {
+         if (target_bn->ext_wr_decls == NULL)
+            target_bn->ext_wr_decls = hset_new(8);
+         if (decl != NULL)
+            hset_insert(target_bn->ext_wr_decls, decl);
+         blk_disqualify(target_bn, "external hier write");
+      }
+      blk_disqualify(src_bn, "hier write");
+   }
+   else if (target_bn == NULL || !blk_is_descendant(src_bn, target_bn)) {
+      blk_disqualify(src_bn, "external hier ref");
+   }
+}
+
+static void scan_hrefs_node(build_index_t *idx, blk_node_t *bn,
+                            vlog_node_t v, bool lhs_write)
+{
+   if (v == NULL)
+      return;
+
+   const vlog_kind_t k = vlog_kind(v);
+   switch (k) {
+   case V_INST_LIST:
+   case V_GEN_BLOCK:
+   case V_IF_GENERATE:
+   case V_FOR_GENERATE:
+   case V_DEFPARAM:
+      return;
+
+   case V_HIER_REF:
+      record_href(idx, bn, v, lhs_write);
+      return;
+
+   case V_BASSIGN:
+   case V_NBASSIGN:
+   case V_OP_ASSIGN:
+   case V_ASSIGN:
+      scan_hrefs_node(idx, bn, vlog_target(v), true);
+      scan_hrefs_node(idx, bn, vlog_value(v), false);
+      return;
+
+   case V_FORCE:
+   case V_RELEASE:
+      if (vlog_has_target(v))
+         scan_hrefs_node(idx, bn, vlog_target(v), true);
+      if (vlog_has_value(v))
+         scan_hrefs_node(idx, bn, vlog_value(v), false);
+      return;
+
+   case V_DEASSIGN:
+      if (vlog_has_target(v))
+         scan_hrefs_node(idx, bn, vlog_target(v), true);
+      return;
+
+   case V_PREFIX:
+   case V_POSTFIX:
+      scan_hrefs_node(idx, bn, vlog_target(v), true);
+      return;
+
+   case V_BIT_SELECT:
+      scan_hrefs_node(idx, bn, vlog_value(v), lhs_write);
+      for (unsigned i = 0; i < vlog_params(v); i++)
+         scan_hrefs_node(idx, bn, vlog_param(v, i), false);
+      return;
+
+   case V_PART_SELECT:
+      scan_hrefs_node(idx, bn, vlog_value(v), lhs_write);
+      scan_hrefs_node(idx, bn, vlog_left(v), false);
+      scan_hrefs_node(idx, bn, vlog_right(v), false);
+      return;
+
+   case V_CONCAT:
+      if (vlog_has_value(v))
+         scan_hrefs_node(idx, bn, vlog_value(v), false);
+      for (unsigned i = 0; i < vlog_params(v); i++)
+         scan_hrefs_node(idx, bn, vlog_param(v, i), lhs_write);
+      return;
+
+   case V_SYS_TCALL:
+      {
+         const char *name = istr(vlog_ident(v));
+         const bool is_readmem = (strcmp(name, "$readmemh") == 0
+                                  || strcmp(name, "$readmemb") == 0);
+         const bool is_deposit = (strcmp(name, "$deposit") == 0);
+         for (unsigned i = 0; i < vlog_params(v); i++) {
+            const bool arg_wr = (is_readmem && i == 1) || (is_deposit && i == 0);
+            scan_hrefs_node(idx, bn, vlog_param(v, i), arg_wr);
+         }
+      }
+      return;
+
+   case V_IF:
+      for (unsigned i = 0; i < vlog_conds(v); i++) {
+         vlog_node_t c = vlog_cond(v, i);
+         if (vlog_has_value(c))
+            scan_hrefs_node(idx, bn, vlog_value(c), false);
+         for (unsigned j = 0; j < vlog_stmts(c); j++)
+            scan_hrefs_node(idx, bn, vlog_stmt(c, j), false);
+      }
+      return;
+
+   case V_ASSERT:
+   case V_ASSUME:
+   case V_COVER:
+      if (vlog_has_value(v))
+         scan_hrefs_node(idx, bn, vlog_value(v), false);
+      for (unsigned i = 0; i < vlog_conds(v); i++) {
+         vlog_node_t c = vlog_cond(v, i);
+         for (unsigned j = 0; j < vlog_stmts(c); j++)
+            scan_hrefs_node(idx, bn, vlog_stmt(c, j), false);
+      }
+      return;
+
+   case V_CASE:
+      scan_hrefs_node(idx, bn, vlog_value(v), false);
+      for (unsigned i = 0; i < vlog_stmts(v); i++) {
+         vlog_node_t item = vlog_stmt(v, i);
+         for (unsigned j = 0; j < vlog_params(item); j++)
+            scan_hrefs_node(idx, bn, vlog_param(item, j), false);
+         for (unsigned j = 0; j < vlog_stmts(item); j++)
+            scan_hrefs_node(idx, bn, vlog_stmt(item, j), false);
+      }
+      return;
+
+   case V_FOR_LOOP:
+      if (vlog_has_left(v))
+         scan_hrefs_node(idx, bn, vlog_left(v), false);
+      if (vlog_has_value(v))
+         scan_hrefs_node(idx, bn, vlog_value(v), false);
+      if (vlog_has_right(v))
+         scan_hrefs_node(idx, bn, vlog_right(v), false);
+      for (unsigned i = 0; i < vlog_stmts(v); i++)
+         scan_hrefs_node(idx, bn, vlog_stmt(v, i), false);
+      return;
+
+   case V_FOR_INIT:
+   case V_FOR_STEP:
+   case V_SEQ_BLOCK:
+   case V_ALWAYS:
+   case V_INITIAL:
+   case V_FINAL:
+   case V_FOREVER:
+   case V_FORK:
+      for (unsigned i = 0; i < vlog_stmts(v); i++)
+         scan_hrefs_node(idx, bn, vlog_stmt(v, i), false);
+      return;
+
+   case V_TIMING:
+   case V_REPEAT:
+   case V_WHILE:
+   case V_DO_WHILE:
+   case V_WAIT:
+      if (vlog_has_value(v))
+         scan_hrefs_node(idx, bn, vlog_value(v), false);
+      for (unsigned i = 0; i < vlog_stmts(v); i++)
+         scan_hrefs_node(idx, bn, vlog_stmt(v, i), false);
+      return;
+
+   case V_EVENT_CONTROL:
+   case V_USER_FCALL:
+   case V_SYS_FCALL:
+   case V_USER_TCALL:
+      for (unsigned i = 0; i < vlog_params(v); i++)
+         scan_hrefs_node(idx, bn, vlog_param(v, i), false);
+      return;
+
+   case V_BINARY:
+      scan_hrefs_node(idx, bn, vlog_left(v), false);
+      scan_hrefs_node(idx, bn, vlog_right(v), false);
+      return;
+
+   case V_UNARY:
+   case V_EVENT:
+   case V_CAST:
+   case V_MEMBER_REF:
+   case V_RETURN:
+   case V_VOID_CALL:
+      if (vlog_has_value(v))
+         scan_hrefs_node(idx, bn, vlog_value(v), false);
+      return;
+
+   case V_COND_EXPR:
+      scan_hrefs_node(idx, bn, vlog_value(v), false);
+      scan_hrefs_node(idx, bn, vlog_left(v), false);
+      scan_hrefs_node(idx, bn, vlog_right(v), false);
+      return;
+
+   case V_GATE_INST:
+      if (vlog_has_target(v))
+         scan_hrefs_node(idx, bn, vlog_target(v), true);
+      for (unsigned i = 0; i < vlog_params(v); i++)
+         scan_hrefs_node(idx, bn, vlog_param(v, i), false);
+      return;
+
+   default:
+      return;
+   }
+}
+
+static void scan_all_hrefs(build_index_t *idx)
+{
+   for (unsigned i = 0; i < idx->all_blocks.count; i++) {
+      blk_node_t *bn = idx->all_blocks.items[i];
+      if (bn->body == NULL || vlog_kind(bn->body) != V_INST_BODY)
+         continue;
+
+      const unsigned ndecls = vlog_decls(bn->body);
+      for (unsigned j = 0; j < ndecls; j++) {
+         vlog_node_t d = vlog_decl(bn->body, j);
+         if ((vlog_kind(d) == V_NET_DECL || vlog_kind(d) == V_VAR_DECL)
+             && vlog_has_value(d))
+            scan_hrefs_node(idx, bn, vlog_value(d), false);
+         else if (vlog_kind(d) == V_FUNC_DECL || vlog_kind(d) == V_TASK_DECL) {
+            for (unsigned k = 0; k < vlog_stmts(d); k++)
+               scan_hrefs_node(idx, bn, vlog_stmt(d, k), false);
+         }
+      }
+
+      const unsigned nstmts = vlog_stmts(bn->body);
+      for (unsigned j = 0; j < nstmts; j++)
+         scan_hrefs_node(idx, bn, vlog_stmt(bn->body, j), false);
+
+      // Also scan V_PORT_MAPs on bn->block (evaluated in bn->parent)
+      if (bn->parent != NULL) {
+         const unsigned bdecls = tree_decls(bn->block);
+         for (unsigned j = 0; j < bdecls; j++) {
+            tree_t td = tree_decl(bn->block, j);
+            if (tree_kind(td) != T_VERILOG)
+               continue;
+            vlog_node_t pm = tree_vlog(td);
+            if (vlog_kind(pm) == V_PORT_MAP && vlog_has_value(pm)
+                && vlog_has_ref(pm)) {
+               const bool is_out = (vlog_subkind(vlog_ref(pm)) != V_PORT_INPUT);
+               scan_hrefs_node(idx, bn->parent, vlog_value(pm), is_out);
+            }
+         }
+      }
+   }
+}
+
+// Compute LSB-first static bit range [lo, hi] for a target expression during
+// eligibility multi-driver checking.  Returns false if not a local net/var.
+static bool target_static_range(blk_node_t *bn, vlog_node_t expr,
+                                blk_node_t **owner_out, vlog_node_t *decl_out,
+                                int64_t *elem_pos_out,
+                                uint64_t *lo_out, uint64_t *hi_out,
+                                bool mark_dyn_mem)
+{
+   vlog_node_t steps[16];
+   int nsteps = 0;
+   vlog_node_t cur = expr;
+   while (cur != NULL && vlog_kind(cur) != V_REF) {
+      const vlog_kind_t k = vlog_kind(cur);
+      if (k != V_BIT_SELECT && k != V_PART_SELECT && k != V_MEMBER_REF)
+         return false;
+      if (nsteps >= 16)
+         return false;
+      steps[nsteps++] = cur;
+      cur = vlog_value(cur);
+   }
+   if (cur == NULL || vlog_kind(cur) != V_REF || !vlog_has_ref(cur))
+      return false;
+
+   vlog_node_t d = canonical_decl(vlog_ref(cur));
+   if (d == NULL || (vlog_kind(d) != V_NET_DECL && vlog_kind(d) != V_VAR_DECL))
+      return false;
+
+   blk_node_t *owner = blk_find_decl_owner(bn, d);
+   if (owner == NULL)
+      return false;
+
+   uint32_t w = 0, mem_depth = 0;
+   int64_t mem_lo = 0;
+   bool is_signed = false, is_2s = false, is_mem = false, mem_up = true;
+   if (!decl_type_info(d, &w, &is_signed, &is_2s, &is_mem, &mem_depth,
+                       &mem_lo, &mem_up))
+      return false;
+
+   *owner_out = owner;
+   *decl_out = d;
+
+   int si = nsteps - 1;
+   int64_t elem_pos = -1;
+   unsigned bit_step_p_start = 0;
+
+   if (is_mem) {
+      if (si >= 0 && vlog_kind(steps[si]) == V_BIT_SELECT
+          && vlog_params(steps[si]) >= 1) {
+         int64_t iv;
+         if (blk_eval_const_int(bn, vlog_param(steps[si], 0), &iv)) {
+            const int64_t ep = iv - mem_lo;
+            if (ep >= 0 && (uint64_t)ep < mem_depth) {
+               elem_pos = ep;
+               if (vlog_params(steps[si]) == 1)
+                  si--;
+               else
+                  bit_step_p_start = 1;
+            }
+         }
+      }
+      if (elem_pos < 0) {
+         if (mark_dyn_mem) {
+            if (owner->dyn_wr_mems == NULL)
+               owner->dyn_wr_mems = hset_new(8);
+            hset_insert(owner->dyn_wr_mems, d);
+         }
+         if (elem_pos_out != NULL)
+            *elem_pos_out = -2;
+         *lo_out = 0;
+         *hi_out = (uint64_t)mem_depth * MAX(w, 1u) - 1;
+         return true;
+      }
+   }
+
+   if (elem_pos_out != NULL)
+      *elem_pos_out = elem_pos;
+
+   uint32_t bit_lo = 0;
+   uint32_t bit_w = w;
+   vlog_node_t cur_type = unwrap_typedef(vlog_type(d));
+   unsigned packed_dim = 0;
+   bool exact = true;
+
+   for (; si >= 0 && exact; si--) {
+      vlog_node_t step = steps[si];
+      cur_type = unwrap_typedef(cur_type);
+      if (cur_type == NULL) {
+         exact = false;
+         break;
+      }
+
+      const vlog_kind_t sk = vlog_kind(step);
+      if (sk == V_MEMBER_REF) {
+         if (vlog_kind(cur_type) != V_STRUCT_DECL
+             || !(vlog_flags(cur_type) & VLOG_F_PACKED)) {
+            exact = false;
+            break;
+         }
+         vlog_node_t mdecl = vlog_has_ref(step) ? vlog_ref(step) : NULL;
+         if (mdecl == NULL && vlog_has_ident(step)) {
+            ident_t mid = vlog_ident(step);
+            for (unsigned k = 0; k < vlog_decls(cur_type); k++) {
+               if (vlog_ident(vlog_decl(cur_type, k)) == mid) {
+                  mdecl = vlog_decl(cur_type, k);
+                  break;
+               }
+            }
+         }
+         if (mdecl == NULL || !vlog_has_type(mdecl)) {
+            exact = false;
+            break;
+         }
+         const uint32_t moff_msb = vlog_packed_offset(cur_type, mdecl);
+         const uint32_t mw = vlog_size(vlog_type(mdecl));
+         if (mw == 0 || moff_msb + mw > bit_w) {
+            exact = false;
+            break;
+         }
+         bit_lo += (bit_w - (moff_msb + mw));
+         bit_w = mw;
+         cur_type = vlog_type(mdecl);
+         packed_dim = 0;
+      }
+      else if (sk == V_BIT_SELECT) {
+         const unsigned p0 = bit_step_p_start;
+         bit_step_p_start = 0;
+         for (unsigned p = p0; p < vlog_params(step) && exact; p++) {
+            int64_t iv;
+            if (!blk_eval_const_int(bn, vlog_param(step, p), &iv)) {
+               exact = false;
+               break;
+            }
+            int64_t dl = (int64_t)bit_w - 1, dr = 0;
+            uint32_t dsz = bit_w;
+            if (vlog_kind(cur_type) == V_DATA_TYPE
+                && packed_dim < vlog_ranges(cur_type)) {
+               vlog_node_t r = vlog_range(cur_type, packed_dim);
+               dsz = vlog_size(r);
+               if (dsz == 0 || !vlog_bounds(r, &dl, &dr)) {
+                  exact = false;
+                  break;
+               }
+               packed_dim++;
+            }
+            else if (packed_dim == 0 && bit_w > 0) {
+               packed_dim++;
+            }
+            else {
+               exact = false;
+               break;
+            }
+            const int64_t pos_lsb = (dl >= dr) ? (iv - dr) : (dr - iv);
+            if (pos_lsb < 0 || (uint64_t)pos_lsb >= dsz || bit_w < dsz) {
+               exact = false;
+               break;
+            }
+            const uint32_t ew = bit_w / dsz;
+            bit_lo += (uint32_t)pos_lsb * ew;
+            bit_w = ew;
+         }
+      }
+      else if (sk == V_PART_SELECT) {
+         int64_t dl = (int64_t)bit_w - 1, dr = 0;
+         uint32_t dsz = bit_w;
+         if (vlog_kind(cur_type) == V_DATA_TYPE
+             && packed_dim < vlog_ranges(cur_type)) {
+            vlog_node_t r = vlog_range(cur_type, packed_dim);
+            dsz = vlog_size(r);
+            if (dsz == 0 || !vlog_bounds(r, &dl, &dr)) {
+               exact = false;
+               break;
+            }
+         }
+         else if (!(packed_dim == 0 && bit_w > 0)) {
+            exact = false;
+            break;
+         }
+
+         int64_t sl = 0, sr = 0;
+         const unsigned rk = vlog_subkind(step);
+         if (rk == V_RANGE_CONST) {
+            if (!blk_eval_const_int(bn, vlog_left(step), &sl)
+                || !blk_eval_const_int(bn, vlog_right(step), &sr)) {
+               exact = false;
+               break;
+            }
+         }
+         else if (rk == V_RANGE_POS || rk == V_RANGE_NEG) {
+            int64_t base, sw;
+            if (!blk_eval_const_int(bn, vlog_left(step), &base)
+                || !blk_eval_const_int(bn, vlog_right(step), &sw) || sw <= 0) {
+               exact = false;
+               break;
+            }
+            if (rk == V_RANGE_POS) {
+               sl = (dl >= dr) ? (base + sw - 1) : base;
+               sr = (dl >= dr) ? base : (base + sw - 1);
+            }
+            else {
+               sl = (dl >= dr) ? base : (base - sw + 1);
+               sr = (dl >= dr) ? (base - sw + 1) : base;
+            }
+         }
+         else {
+            exact = false;
+            break;
+         }
+
+         const int64_t p0 = (dl >= dr) ? (sl - dr) : (dr - sl);
+         const int64_t p1 = (dl >= dr) ? (sr - dr) : (dr - sr);
+         const int64_t plo = MIN(p0, p1), phi = MAX(p0, p1);
+         if (plo < 0 || (uint64_t)phi >= dsz || bit_w < dsz) {
+            exact = false;
+            break;
+         }
+         const uint32_t ew = bit_w / dsz;
+         bit_lo += (uint32_t)plo * ew;
+         bit_w = (uint32_t)(phi - plo + 1) * ew;
+         packed_dim++;
+      }
+   }
+
+   const uint64_t elem_base = (elem_pos >= 0) ? ((uint64_t)elem_pos * w) : 0;
+   if (exact && bit_w > 0) {
+      *lo_out = elem_base + bit_lo;
+      *hi_out = elem_base + bit_lo + bit_w - 1;
+   }
+   else {
+      *lo_out = elem_base;
+      *hi_out = elem_base + (w > 0 ? w - 1 : 0);
+   }
+   return true;
+}
+
+static void record_driver(build_index_t *idx, blk_node_t *owner,
+                          vlog_node_t decl, uint64_t lo, uint64_t hi,
+                          void *driver_id)
+{
+   if (owner->drv_map == NULL)
+      owner->drv_map = hash_new(32);
+
+   drv_list_t *dl = hash_get(owner->drv_map, decl);
+   if (dl == NULL) {
+      dl = xcalloc(sizeof(drv_list_t));
+      APUSH(idx->drv_pool, dl);
+      hash_put(owner->drv_map, decl, dl);
+   }
+
+   for (unsigned i = 0; i < dl->ranges.count; i++) {
+      const drv_range_t *r = &(dl->ranges.items[i]);
+      if (r->driver_id == driver_id) {
+         if (r->lo == lo && r->hi == hi)
+            return;
+         continue;
+      }
+      if (lo <= r->hi && r->lo <= hi) {
+         blk_disqualify(owner, "multi-driver net");
+         return;
+      }
+   }
+
+   drv_range_t nr = { .lo = lo, .hi = hi, .driver_id = driver_id };
+   APUSH(dl->ranges, nr);
+}
+
+static void record_lhs_drivers(build_index_t *idx, blk_node_t *bn,
+                               vlog_node_t lhs, void *driver_id,
+                               hset_t *locals)
+{
+   if (lhs == NULL)
+      return;
+   if (vlog_kind(lhs) == V_CONCAT) {
+      for (unsigned i = 0; i < vlog_params(lhs); i++)
+         record_lhs_drivers(idx, bn, vlog_param(lhs, i), driver_id, locals);
+      return;
+   }
+
+   blk_node_t *owner = NULL;
+   vlog_node_t decl = NULL;
+   uint64_t lo = 0, hi = 0;
+   if (target_static_range(bn, lhs, &owner, &decl, NULL, &lo, &hi, true)) {
+      if (locals != NULL && hset_contains(locals, decl))
+         return;
+      record_driver(idx, owner, decl, lo, hi, driver_id);
+   }
+}
+
+// Check whether a V_INITIAL statement is purely constant ROM initialisation
+static bool initial_is_pure_const(blk_node_t *bn, vlog_node_t s, hset_t *locals)
+{
+   if (s == NULL)
+      return true;
+
+   switch (vlog_kind(s)) {
+   case V_EMPTY:
+      return true;
+   case V_SEQ_BLOCK:
+      for (unsigned i = 0; i < vlog_decls(s); i++) {
+         vlog_node_t d = vlog_decl(s, i);
+         if (vlog_kind(d) == V_VAR_DECL) {
+            hset_insert(locals, d);
+            int64_t tmp;
+            if (vlog_has_value(d) && !blk_eval_const_int(bn, vlog_value(d), &tmp))
+               return false;
+         }
+      }
+      for (unsigned i = 0; i < vlog_stmts(s); i++) {
+         if (!initial_is_pure_const(bn, vlog_stmt(s, i), locals))
+            return false;
+      }
+      return true;
+   case V_BASSIGN:
+   case V_NBASSIGN:
+      {
+         if (vlog_has_delay(s))
+            return false;
+         int64_t tmp;
+         if (!blk_eval_const_int(bn, vlog_value(s), &tmp))
+            return false;
+         vlog_node_t tgt = vlog_target(s);
+         while (vlog_kind(tgt) == V_BIT_SELECT || vlog_kind(tgt) == V_PART_SELECT)
+            tgt = vlog_value(tgt);
+         return vlog_kind(tgt) == V_REF;
+      }
+   default:
+      return false;
+   }
+}
+
+static const char *check_rtl_stmt(build_index_t *idx, blk_node_t *bn,
+                                  vlog_node_t s, void *proc_id,
+                                  hset_t *locals, bool in_func);
+
+static const char *check_rtl_expr(build_index_t *idx, blk_node_t *bn,
+                                  vlog_node_t e, hset_t *locals)
+{
+   if (e == NULL)
+      return NULL;
+
+   const vlog_kind_t k = vlog_kind(e);
+   switch (k) {
+   case V_NUMBER:
+   case V_STRING:
+   case V_REF:
+   case V_EMPTY:
+      return NULL;
+
+   case V_HIER_REF:
+      return NULL;   // Already validated in scan_all_hrefs
+
+   case V_REAL:
+   case V_NULL:
+   case V_CLASS_NEW:
+   case V_DYNAMIC_NEW:
+   case V_METHOD_CALL:
+   case V_STD_RANDOMIZE:
+   case V_THIS:
+   case V_DOLLAR:
+      return "non-rtl expr";
+
+   case V_UNARY:
+   case V_CAST:
+   case V_MEMBER_REF:
+      return vlog_has_value(e) ? check_rtl_expr(idx, bn, vlog_value(e), locals)
+                               : NULL;
+
+   case V_BINARY:
+      {
+         const char *r = check_rtl_expr(idx, bn, vlog_left(e), locals);
+         if (r != NULL)
+            return r;
+         return check_rtl_expr(idx, bn, vlog_right(e), locals);
+      }
+
+   case V_COND_EXPR:
+      {
+         const char *r = check_rtl_expr(idx, bn, vlog_value(e), locals);
+         if (r == NULL)
+            r = check_rtl_expr(idx, bn, vlog_left(e), locals);
+         if (r == NULL)
+            r = check_rtl_expr(idx, bn, vlog_right(e), locals);
+         return r;
+      }
+
+   case V_BIT_SELECT:
+      {
+         const char *r = check_rtl_expr(idx, bn, vlog_value(e), locals);
+         for (unsigned i = 0; i < vlog_params(e) && r == NULL; i++)
+            r = check_rtl_expr(idx, bn, vlog_param(e, i), locals);
+         return r;
+      }
+
+   case V_PART_SELECT:
+      {
+         const char *r = check_rtl_expr(idx, bn, vlog_value(e), locals);
+         if (r == NULL)
+            r = check_rtl_expr(idx, bn, vlog_left(e), locals);
+         if (r == NULL)
+            r = check_rtl_expr(idx, bn, vlog_right(e), locals);
+         return r;
+      }
+
+   case V_CONCAT:
+      {
+         const char *r = vlog_has_value(e)
+            ? check_rtl_expr(idx, bn, vlog_value(e), locals) : NULL;
+         for (unsigned i = 0; i < vlog_params(e) && r == NULL; i++)
+            r = check_rtl_expr(idx, bn, vlog_param(e, i), locals);
+         return r;
+      }
+
+   case V_INSIDE:
+      {
+         const char *r = check_rtl_expr(idx, bn, vlog_value(e), locals);
+         for (unsigned i = 0; i < vlog_params(e) && r == NULL; i++) {
+            vlog_node_t p = vlog_param(e, i);
+            if (vlog_kind(p) == V_INSIDE_RANGE) {
+               r = check_rtl_expr(idx, bn, vlog_left(p), locals);
+               if (r == NULL)
+                  r = check_rtl_expr(idx, bn, vlog_right(p), locals);
+            }
+            else
+               r = check_rtl_expr(idx, bn, p, locals);
+         }
+         return r;
+      }
+
+   case V_SYS_FCALL:
+      switch (vlog_subkind(e)) {
+      case V_SYSTF_SIGNED:
+      case V_SYSTF_UNSIGNED:
+      case V_SYSTF_CLOG2:
+      case V_SYSTF_BITS:
+         for (unsigned i = 0; i < vlog_params(e); i++) {
+            const char *r = check_rtl_expr(idx, bn, vlog_param(e, i), locals);
+            if (r != NULL)
+               return r;
+         }
+         return NULL;
+      default:
+         return "sys fcall";
+      }
+
+   case V_USER_FCALL:
+      if (!vlog_has_ref(e) || vlog_kind(vlog_ref(e)) != V_FUNC_DECL)
+         return "unsupported fcall";
+      for (unsigned i = 0; i < vlog_params(e); i++) {
+         const char *r = check_rtl_expr(idx, bn, vlog_param(e, i), locals);
+         if (r != NULL)
+            return r;
+      }
+      return NULL;
+
+   case V_PREFIX:
+   case V_POSTFIX:
+      return check_rtl_expr(idx, bn, vlog_target(e), locals);
+
+   case V_PATTERN_EXPR:
+      for (unsigned i = 0; i < vlog_params(e); i++) {
+         vlog_node_t it = vlog_param(e, i);
+         if (vlog_has_value(it)) {
+            const char *r = check_rtl_expr(idx, bn, vlog_value(it), locals);
+            if (r != NULL)
+               return r;
+         }
+      }
+      return NULL;
+
+   default:
+      return NULL;
+   }
+}
+
+static const char *check_rtl_stmt(build_index_t *idx, blk_node_t *bn,
+                                  vlog_node_t s, void *proc_id,
+                                  hset_t *locals, bool in_func)
+{
+   if (s == NULL)
+      return NULL;
+
+   const vlog_kind_t k = vlog_kind(s);
+   switch (k) {
+   case V_EMPTY:
+      return NULL;
+
+   case V_SEQ_BLOCK:
+      for (unsigned i = 0; i < vlog_decls(s); i++) {
+         vlog_node_t d = vlog_decl(s, i);
+         if (vlog_kind(d) == V_VAR_DECL) {
+            hset_insert(locals, d);
+            if (vlog_has_value(d)) {
+               const char *r = check_rtl_expr(idx, bn, vlog_value(d), locals);
+               if (r != NULL)
+                  return r;
+            }
+         }
+      }
+      for (unsigned i = 0; i < vlog_stmts(s); i++) {
+         const char *r = check_rtl_stmt(idx, bn, vlog_stmt(s, i), proc_id,
+                                        locals, in_func);
+         if (r != NULL)
+            return r;
+      }
+      return NULL;
+
+   case V_BASSIGN:
+   case V_NBASSIGN:
+   case V_OP_ASSIGN:
+      {
+         if (k != V_OP_ASSIGN && vlog_has_delay(s))
+            return "intra-assign delay";
+         const char *r = check_rtl_expr(idx, bn, vlog_value(s), locals);
+         if (r != NULL)
+            return r;
+         r = check_rtl_expr(idx, bn, vlog_target(s), locals);
+         if (r != NULL)
+            return r;
+         if (!in_func)
+            record_lhs_drivers(idx, bn, vlog_target(s), proc_id, locals);
+         return NULL;
+      }
+
+   case V_PREFIX:
+   case V_POSTFIX:
+      {
+         const char *r = check_rtl_expr(idx, bn, vlog_target(s), locals);
+         if (r != NULL)
+            return r;
+         if (!in_func)
+            record_lhs_drivers(idx, bn, vlog_target(s), proc_id, locals);
+         return NULL;
+      }
+
+   case V_IF:
+      for (unsigned i = 0; i < vlog_conds(s); i++) {
+         vlog_node_t c = vlog_cond(s, i);
+         if (vlog_has_value(c)) {
+            const char *r = check_rtl_expr(idx, bn, vlog_value(c), locals);
+            if (r != NULL)
+               return r;
+         }
+         for (unsigned j = 0; j < vlog_stmts(c); j++) {
+            const char *r = check_rtl_stmt(idx, bn, vlog_stmt(c, j), proc_id,
+                                           locals, in_func);
+            if (r != NULL)
+               return r;
+         }
+      }
+      return NULL;
+
+   case V_CASE:
+      {
+         const char *r = check_rtl_expr(idx, bn, vlog_value(s), locals);
+         if (r != NULL)
+            return r;
+         for (unsigned i = 0; i < vlog_stmts(s); i++) {
+            vlog_node_t item = vlog_stmt(s, i);
+            for (unsigned j = 0; j < vlog_params(item); j++) {
+               r = check_rtl_expr(idx, bn, vlog_param(item, j), locals);
+               if (r != NULL)
+                  return r;
+            }
+            for (unsigned j = 0; j < vlog_stmts(item); j++) {
+               r = check_rtl_stmt(idx, bn, vlog_stmt(item, j), proc_id,
+                                  locals, in_func);
+               if (r != NULL)
+                  return r;
+            }
+         }
+         return NULL;
+      }
+
+   case V_FOR_LOOP:
+      if (vlog_has_left(s)) {
+         vlog_node_t init = vlog_left(s);
+         for (unsigned i = 0; i < vlog_decls(init); i++)
+            hset_insert(locals, vlog_decl(init, i));
+         for (unsigned i = 0; i < vlog_stmts(init); i++) {
+            vlog_node_t ist = vlog_stmt(init, i);
+            // Module-level scratch loop variable (e.g. `integer i; for (i=0;...)`)
+            if (vlog_kind(ist) == V_BASSIGN && vlog_kind(vlog_target(ist)) == V_REF
+                && vlog_has_ref(vlog_target(ist))) {
+               vlog_node_t ld = vlog_ref(vlog_target(ist));
+               if (vlog_kind(ld) == V_VAR_DECL && vlog_ranges(ld) == 0)
+                  hset_insert(locals, ld);
+            }
+            const char *r = check_rtl_stmt(idx, bn, ist, proc_id,
+                                           locals, in_func);
+            if (r != NULL)
+               return r;
+         }
+      }
+      if (vlog_has_value(s)) {
+         const char *r = check_rtl_expr(idx, bn, vlog_value(s), locals);
+         if (r != NULL)
+            return r;
+      }
+      if (vlog_has_right(s)) {
+         vlog_node_t step = vlog_right(s);
+         for (unsigned i = 0; i < vlog_stmts(step); i++) {
+            const char *r = check_rtl_stmt(idx, bn, vlog_stmt(step, i), proc_id,
+                                           locals, in_func);
+            if (r != NULL)
+               return r;
+         }
+      }
+      for (unsigned i = 0; i < vlog_stmts(s); i++) {
+         const char *r = check_rtl_stmt(idx, bn, vlog_stmt(s, i), proc_id,
+                                        locals, in_func);
+         if (r != NULL)
+            return r;
+      }
+      return NULL;
+
+   case V_REPEAT:
+      if (vlog_has_value(s)) {
+         const char *r = check_rtl_expr(idx, bn, vlog_value(s), locals);
+         if (r != NULL)
+            return r;
+      }
+      for (unsigned i = 0; i < vlog_stmts(s); i++) {
+         const char *r = check_rtl_stmt(idx, bn, vlog_stmt(s, i), proc_id,
+                                        locals, in_func);
+         if (r != NULL)
+            return r;
+      }
+      return NULL;
+
+   case V_RETURN:
+      return vlog_has_value(s) ? check_rtl_expr(idx, bn, vlog_value(s), locals)
+                               : NULL;
+
+   case V_DELAY_CONTROL:
+   case V_TIMING:
+      return "delay/timing inside always";
+   case V_SYS_TCALL:
+      return "system task";
+   case V_USER_TCALL:
+   case V_VOID_CALL:
+      return "task call";
+   case V_ASSERT:
+   case V_ASSUME:
+   case V_COVER:
+   case V_EXPECT:
+      return "assertion/cover";
+   case V_FORCE:
+   case V_RELEASE:
+   case V_DEASSIGN:
+      return "force/release";
+   case V_WAIT:
+   case V_FOREVER:
+   case V_WHILE:
+   case V_DO_WHILE:
+   case V_FORK:
+   case V_EVENT_TRIGGER:
+   case V_DISABLE:
+      return "non-rtl control stmt";
+   default:
+      return "unsupported stmt";
+   }
+}
+
+static const char *check_always_stmt(build_index_t *idx, blk_node_t *bn,
+                                     vlog_node_t s)
+{
+   const vlog_always_kind_t ak = vlog_subkind(s);
+   hset_t *locals = hset_new(16);
+   const char *err = NULL;
+
+   if (ak == V_ALWAYS_COMB || ak == V_ALWAYS_COMB_DONE
+       || ak == V_ALWAYS_LATCH || ak == V_ALWAYS_LATCH_DONE) {
+      if (vlog_stmts(s) == 0) {
+         hset_free(locals);
+         return NULL;
+      }
+      vlog_node_t top = vlog_stmt(s, 0);
+      if (vlog_kind(top) == V_SEQ_BLOCK) {
+         for (unsigned i = 0; i < vlog_decls(top); i++)
+            hset_insert(locals, vlog_decl(top, i));
+         const unsigned ns = vlog_stmts(top);
+         for (unsigned i = 0; i < ns && err == NULL; i++) {
+            vlog_node_t st = vlog_stmt(top, i);
+            if (i == ns - 1 && vlog_kind(st) == V_TIMING && vlog_stmts(st) == 0)
+               break;
+            err = check_rtl_stmt(idx, bn, st, s, locals, false);
+         }
+      }
+      else {
+         for (unsigned i = 0; i < vlog_stmts(s) && err == NULL; i++)
+            err = check_rtl_stmt(idx, bn, vlog_stmt(s, i), s, locals, false);
+      }
+      hset_free(locals);
+      return err;
+   }
+
+   if (vlog_stmts(s) == 0) {
+      hset_free(locals);
+      return "empty always";
+   }
+
+   vlog_node_t top = vlog_stmt(s, 0);
+   vlog_node_t timing = top;
+   vlog_node_t blk = NULL;
+   if (vlog_stmts(s) == 1 && vlog_kind(top) == V_SEQ_BLOCK
+       && vlog_stmts(top) > 0) {
+      blk = top;
+      for (unsigned i = 0; i < vlog_decls(blk); i++)
+         hset_insert(locals, vlog_decl(blk, i));
+      timing = vlog_stmt(blk, 0);
+   }
+
+   if (vlog_kind(timing) != V_TIMING) {
+      hset_free(locals);
+      return "always without timing";
+   }
+
+   vlog_node_t ctrl = vlog_value(timing);
+   if (vlog_kind(ctrl) == V_DELAY_CONTROL) {
+      hset_free(locals);
+      return "always delay";
+   }
+   if (vlog_kind(ctrl) != V_EVENT_CONTROL) {
+      hset_free(locals);
+      return "non-event timing";
+   }
+
+   const unsigned np = vlog_params(ctrl);
+   if (np == 0) {
+      hset_free(locals);
+      return "empty sensitivity";
+   }
+
+   bool all_level = true, all_edge = true;
+   for (unsigned i = 0; i < np; i++) {
+      vlog_node_t ev = vlog_param(ctrl, i);
+      if (vlog_kind(ev) != V_EVENT || vlog_has_left(ev)) {
+         all_level = all_edge = false;
+         break;
+      }
+      const v_event_kind_t ek = vlog_subkind(ev);
+      if (ek != V_EVENT_LEVEL)
+         all_level = false;
+      if (ek != V_EVENT_POSEDGE && ek != V_EVENT_NEGEDGE)
+         all_edge = false;
+   }
+
+   if (!all_level && (!all_edge || np > 2)) {
+      hset_free(locals);
+      return "non-rtl sensitivity";
+   }
+
+   for (unsigned i = 0; i < vlog_stmts(timing) && err == NULL; i++)
+      err = check_rtl_stmt(idx, bn, vlog_stmt(timing, i), s, locals, false);
+   if (blk != NULL) {
+      for (unsigned i = 1; i < vlog_stmts(blk) && err == NULL; i++)
+         err = check_rtl_stmt(idx, bn, vlog_stmt(blk, i), s, locals, false);
+   }
+
+   hset_free(locals);
+   return err;
+}
+
+static bool gate_inst_supported(vlog_node_t s)
+{
+   if (vlog_has_delay(s) || !vlog_has_target(s))
+      return false;
+
+   unsigned ninputs = 0;
+   for (unsigned i = 0; i < vlog_params(s); i++) {
+      vlog_node_t p = vlog_param(s, i);
+      if (vlog_kind(p) == V_STRENGTH) {
+         if (vlog_subkind(p) != ST_STRONG)
+            return false;
+         continue;
+      }
+      if (vlog_kind(p) == V_DIMENSION)
+         return false;
+      ninputs++;
+   }
+
+   switch (vlog_subkind(s)) {
+   case V_GATE_AND:
+   case V_GATE_NAND:
+   case V_GATE_OR:
+   case V_GATE_NOR:
+   case V_GATE_XOR:
+   case V_GATE_XNOR:
+      return ninputs >= 1;
+   case V_GATE_NOT:
+   case V_GATE_BUF:
+      return ninputs == 1;
+   default:
+      return false;
+   }
+}
+
+static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
+{
+   if (!bn->eligible)
+      return;
+
+   if (bn->body == NULL) {
+      blk_disqualify(bn, "non-verilog block");
+      return;
+   }
+   if (vlog_kind(bn->body) != V_INST_BODY) {
+      blk_disqualify(bn, "primitive/udp");
+      return;
+   }
+   if (tree_ports(bn->block) > 0) {
+      blk_disqualify(bn, "mixed vhdl shim");
+      return;
+   }
+   if (core_block_excluded(bn->norm_path)) {
+      blk_disqualify(bn, "excluded");
+      return;
+   }
+
+   const vlog_flags_t bflags = vlog_flags(bn->body);
+   if (bflags & VLOG_F_INTERFACE) {
+      blk_disqualify(bn, "interface");
+      return;
+   }
+   if (bflags & VLOG_F_BLACKBOX) {
+      blk_disqualify(bn, "blackbox");
+      return;
+   }
+   if (bflags & VLOG_F_CHECKER) {
+      blk_disqualify(bn, "checker");
+      return;
+   }
+   if (bflags & (VLOG_F_PATH_COMB | VLOG_F_PATH_ALL
+                 | VLOG_F_SDF_PATH | VLOG_F_SDF_TCHECK)) {
+      blk_disqualify(bn, "specify/sdf");
+      return;
+   }
+
+   // Check declarations
+   const unsigned ndecls = vlog_decls(bn->body);
+   for (unsigned i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(bn->body, i);
+      switch (vlog_kind(d)) {
+      case V_PORT_DECL:
+         if (vlog_subkind(d) == V_PORT_INOUT || vlog_subkind(d) == V_PORT_REF) {
+            blk_disqualify(bn, "inout/ref port");
+            return;
+         }
+         break;
+
+      case V_NET_DECL:
+         {
+            const vlog_net_kind_t nk = vlog_subkind(d);
+            if (nk != V_NET_NONE && nk != V_NET_WIRE && nk != V_NET_UWIRE
+                && nk != V_NET_SUPPLY0 && nk != V_NET_SUPPLY1) {
+               blk_disqualify(bn, "tri/resolved net");
+               return;
+            }
+            if (vlog_has_delay(d)) {
+               blk_disqualify(bn, "net delay");
+               return;
+            }
+            uint32_t w, md;
+            int64_t mlo;
+            bool sg, ts, im, mu;
+            if (!decl_type_info(d, &w, &sg, &ts, &im, &md, &mlo, &mu)
+                || (im && md > 512)) {
+               blk_disqualify(bn, "unsupported net type");
+               return;
+            }
+            if (vlog_has_value(d)) {
+               if (im) {
+                  blk_disqualify(bn, "unpacked net init");
+                  return;
+               }
+               const char *err = check_rtl_expr(idx, bn, vlog_value(d), NULL);
+               if (err != NULL) {
+                  blk_disqualify(bn, err);
+                  return;
+               }
+               record_driver(idx, bn, d, 0, w > 0 ? w - 1 : 0, d);
+               bn->proc_assign_count++;
+            }
+            else if (nk == V_NET_SUPPLY0 || nk == V_NET_SUPPLY1) {
+               record_driver(idx, bn, d, 0, w > 0 ? w - 1 : 0, d);
+            }
+         }
+         break;
+
+      case V_VAR_DECL:
+         {
+            if (vlog_flags(d) & (VLOG_F_USERNET | VLOG_F_STRUCT_NET)) {
+               blk_disqualify(bn, "user/struct net");
+               return;
+            }
+            uint32_t w, md;
+            int64_t mlo;
+            bool sg, ts, im, mu;
+            if (!decl_type_info(d, &w, &sg, &ts, &im, &md, &mlo, &mu)) {
+               blk_disqualify(bn, "unsupported var type");
+               return;
+            }
+            if (vlog_has_value(d)) {
+               int64_t tmp;
+               if (!blk_eval_const_int(bn, vlog_value(d), &tmp)) {
+                  blk_disqualify(bn, "non-const var init");
+                  return;
+               }
+            }
+         }
+         break;
+
+      case V_LOCALPARAM:
+      case V_PARAM_DECL:
+      case V_GENVAR_DECL:
+      case V_TYPE_DECL:
+      case V_ENUM_DECL:
+      case V_FUNC_DECL:
+      case V_IMPORT_DECL:
+      case V_SPECPARAM:
+      case V_ATTR_INST:
+         break;
+
+      case V_CLASS_DECL:
+      case V_SVA_DECL:
+      case V_DPI_EXPORT:
+      case V_IFACE_PORT:
+      case V_MODPORT:
+         blk_disqualify(bn, "non-rtl decl");
+         return;
+
+      case V_TASK_DECL:
+         // Unused tasks in RTL packages/headers don't hurt unless called
+         break;
+
+      default:
+         blk_disqualify(bn, "unsupported decl");
+         return;
+      }
+   }
+
+   // Record output port connections of child instances as drivers in bn
+   for (unsigned ci = 0; ci < bn->children.count; ci++) {
+      blk_node_t *ch = bn->children.items[ci];
+      if (ch->is_gen)
+         continue;
+      const unsigned bdecls = tree_decls(ch->block);
+      for (unsigned j = 0; j < bdecls; j++) {
+         tree_t td = tree_decl(ch->block, j);
+         if (tree_kind(td) != T_VERILOG)
+            continue;
+         vlog_node_t pm = tree_vlog(td);
+         if (vlog_kind(pm) != V_PORT_MAP || !vlog_has_ref(pm)
+             || !vlog_has_value(pm))
+            continue;
+         vlog_node_t formal = vlog_ref(pm);
+         const char *err = check_rtl_expr(idx, bn, vlog_value(pm), NULL);
+         if (err != NULL) {
+            blk_disqualify(bn, err);
+            return;
+         }
+         if (vlog_subkind(formal) == V_PORT_OUTPUT)
+            record_lhs_drivers(idx, bn, vlog_value(pm), pm, NULL);
+         else if (vlog_subkind(formal) != V_PORT_INPUT) {
+            blk_disqualify(bn, "inout/ref port map");
+            return;
+         }
+      }
+   }
+
+   // Check statements
+   const unsigned nstmts = vlog_stmts(bn->body);
+   for (unsigned i = 0; i < nstmts && bn->eligible; i++) {
+      vlog_node_t s = vlog_stmt(bn->body, i);
+      switch (vlog_kind(s)) {
+      case V_INST_LIST:
+      case V_GEN_BLOCK:
+      case V_IF_GENERATE:
+      case V_FOR_GENERATE:
+      case V_DEFPARAM:
+      case V_EMPTY:
+      case V_ATTR_INST:
+         break;
+
+      case V_ASSIGN:
+         {
+            if (vlog_has_delay(s)) {
+               blk_disqualify(bn, "assign delay");
+               return;
+            }
+            const char *err = check_rtl_expr(idx, bn, vlog_value(s), NULL);
+            if (err == NULL)
+               err = check_rtl_expr(idx, bn, vlog_target(s), NULL);
+            if (err != NULL) {
+               blk_disqualify(bn, err);
+               return;
+            }
+            record_lhs_drivers(idx, bn, vlog_target(s), s, NULL);
+            bn->proc_assign_count++;
+         }
+         break;
+
+      case V_GATE_INST:
+         if (!gate_inst_supported(s)) {
+            blk_disqualify(bn, "unsupported gate");
+            return;
+         }
+         record_lhs_drivers(idx, bn, vlog_target(s), s, NULL);
+         bn->proc_assign_count++;
+         break;
+
+      case V_ALWAYS:
+         {
+            const char *err = check_always_stmt(idx, bn, s);
+            if (err != NULL) {
+               blk_disqualify(bn, err);
+               return;
+            }
+            bn->proc_assign_count++;
+         }
+         break;
+
+      case V_INITIAL:
+         {
+            hset_t *locals = hset_new(8);
+            bool ok = true;
+            for (unsigned j = 0; j < vlog_stmts(s) && ok; j++)
+               ok = initial_is_pure_const(bn, vlog_stmt(s, j), locals);
+            hset_free(locals);
+            if (!ok) {
+               blk_disqualify(bn, "initial block");
+               return;
+            }
+         }
+         break;
+
+      case V_FINAL:
+         blk_disqualify(bn, "final block");
+         return;
+      case V_SPECIFY:
+      case V_TCHECK:
+      case V_PATH:
+         blk_disqualify(bn, "specify/tcheck");
+         return;
+      case V_UDP_TABLE:
+         blk_disqualify(bn, "udp table");
+         return;
+      case V_ASSERT:
+      case V_ASSUME:
+      case V_COVER:
+      case V_EXPECT:
+         blk_disqualify(bn, "assertion/cover");
+         return;
+      default:
+         blk_disqualify(bn, "unsupported top stmt");
+         return;
+      }
+   }
+}
+
+static void compute_subtree_eligibility(blk_node_t *bn)
+{
+   bool sub_ok = bn->eligible;
+   uint32_t total = bn->proc_assign_count;
+
+   for (unsigned i = 0; i < bn->children.count; i++) {
+      blk_node_t *ch = bn->children.items[i];
+      compute_subtree_eligibility(ch);
+      if (!ch->subtree_eligible) {
+         sub_ok = false;
+         if (bn->disq_reason == NULL)
+            bn->disq_reason = ch->disq_reason ?: "child disqualified";
+      }
+      total += ch->total_proc_assigns;
+   }
+
+   bn->subtree_eligible = sub_ok;
+   bn->total_proc_assigns = total;
+}
+
+static void mark_region_blocks(blk_node_t *bn, int32_t region_id)
+{
+   bn->region_id = region_id;
+   for (unsigned i = 0; i < bn->children.count; i++)
+      mark_region_blocks(bn->children.items[i], region_id);
+}
+
+static void select_regions_walk(blk_node_t *bn, blk_list_t *region_roots)
+{
+   if (bn->subtree_eligible && !bn->is_gen) {
+      if (bn->total_proc_assigns > 0) {
+         const int32_t rid = (int32_t)region_roots->count;
+         APUSH(*region_roots, bn);
+         mark_region_blocks(bn, rid);
+      }
+      return;
+   }
+
+   for (unsigned i = 0; i < bn->children.count; i++)
+      select_regions_walk(bn->children.items[i], region_roots);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Phase 3: Flattening into Word-Level 4-State DFG
+
+typedef struct {
+   uint32_t width;
+   bool     is_signed;
+   uint32_t nwords;
+   uint64_t a_inline;
+   uint64_t b_inline;
+   uint64_t *a_wide;
+   uint64_t *b_wide;
+} const_val_t;
+
+typedef struct {
+   int32_t  base_net_id;
+   uint32_t depth;
+   int64_t  lo;
+   bool     up;
+   uint32_t width;
+   bool     is_signed;
+   vlog_node_t decl;
+} unpacked_arr_t;
+
+typedef struct _blk_env {
+   blk_node_t      *bn;
+   struct _blk_env *parent;
+   hash_t          *net_map;      // vlog_node_t -> (intptr_t)(net_id + 1)
+   hash_t          *unpacked_map; // vlog_node_t -> unpacked_arr_t *
+   hash_t          *const_map;    // vlog_node_t -> const_val_t *
+   bool             has_mem;      // Block (or lexical ancestor) declares a memory
+} blk_env_t;
+
+typedef struct {
+   blk_env_t  *parent_env;
+   blk_env_t  *child_env;
+   vlog_node_t formal;
+   vlog_node_t actual;
+} port_assign_t;
+
+typedef struct {
+   int32_t target_id;   // >= 0: canonical net_id; < 0: local -(idx+1)
+   int32_t val_v;
+   int32_t def_v;       // 1-bit vertex: condition under which target was written
+   bool    written;
+} ssa_bind_t;
+
+typedef struct {
+   int32_t  mem_id;
+   int32_t  en_v;       // 1-bit path condition (-1 = always)
+   int32_t  addr_v;
+   int32_t  data_v;
+   uint32_t bit_lo;
+   uint32_t bit_width;
+} ssa_memwr_t;
+
+typedef struct {
+   vlog_node_t decl;
+   uint32_t    width;
+   bool        is_signed;
+   bool        is_two_state;
+} local_var_t;
+
+typedef A(ssa_bind_t) ssa_bind_list_t;
+
+typedef struct {
+   ssa_bind_list_t binds;
+   ssa_bind_list_t nba_binds;   // Used in sequential always blocks
+   A(ssa_memwr_t)  memwrs;
+   bool            is_seq;
+   bool            track_path_cond;
+   bool            returned;
+   int32_t         path_cond_v; // Current path condition (-1 = CONST_1)
+} ssa_state_t;
+
+typedef struct {
+   build_index_t   *idx;
+   core_region_t   *r;
+   hash_t          *bn_to_env;      // blk_node_t * -> blk_env_t *
+   A(blk_env_t *)     envs;
+   A(const_val_t *)   const_vals;
+   A(unpacked_arr_t *) unpacked_arrs;
+   A(port_assign_t)   port_assigns;
+
+   // Hash-consing maps for pure DAG sharing
+   ihash_t         *const1_map;     // hash -> vert_id + 1 (verified on hit)
+   ihash_t         *extract_map;    // hash(src, lo, w) -> vert_id + 1
+   ihash_t         *unary_map;      // hash(op, src, w, sg) -> vert_id + 1
+   int32_t          v_const0_1;     // Cached 1'b0
+   int32_t          v_const1_1;     // Cached 1'b1
+
+   // Local variables table during procedural lowering
+   A(local_var_t)   locals;
+   hash_t          *local_map;      // vlog_node_t -> (intptr_t)(local_idx + 1)
+   vlog_node_t      active_funcs[CORE_MAX_FUNC_DEPTH];
+   unsigned         func_depth;
+   int32_t          cur_func_ret_id;
+   unsigned         max_unroll;
+
+   // Temporary binding for async reset evaluation
+   int32_t          override_net_id;
+   uint32_t         override_bit;
+   int32_t          override_val_v; // -1 if inactive
+} flat_ctx_t;
+
+// Vertex constructors
+
+static int32_t alloc_vert(flat_ctx_t *fc, core_op_t op, uint32_t width,
+                          bool is_signed, bool is_two_state)
+{
+   core_region_t *r = fc->r;
+   const int32_t id = (int32_t)r->verts.count;
+   core_vert_t v = {
+      .id           = id,
+      .op           = op,
+      .width        = width > 0 ? width : 1,
+      .is_signed    = is_signed ? 1 : 0,
+      .is_two_state = is_two_state ? 1 : 0,
+      .a            = -1,
+      .b            = -1,
+      .c            = -1,
+      .aux_id       = -1,
+   };
+   APUSH(r->verts, v);
+
+   switch (op) {
+   case CORE_OP_CONST:  r->n_const_verts++; break;
+   case CORE_OP_NET_RD: r->n_net_rd_verts++; break;
+   case CORE_OP_MEM_RD: r->n_mem_rd_verts++; break;
+   case CORE_OP_FF:
+   case CORE_OP_LATCH:
+   case CORE_OP_MEM_WR:
+   case CORE_OP_OPAQUE:
+      break;
+   default:
+      r->n_expr_verts++;
+      break;
+   }
+   return id;
+}
+
+static uint64_t hash_const1(uint32_t w, uint64_t a, uint64_t b, bool sg)
+{
+   uint64_t h = ((uint64_t)w << 1) | (sg ? 1 : 0);
+   h ^= a * UINT64_C(0x9e3779b97f4a7c15);
+   h ^= (b + UINT64_C(0x517cc1b727220a95)) * UINT64_C(0xbf58476d1ce4e5b9);
+   h ^= h >> 30;
+   return h ? h : 1;
+}
+
+static int32_t emit_const_u64(flat_ctx_t *fc, uint32_t width, uint64_t a,
+                              uint64_t b, bool is_signed)
+{
+   if (width == 0)
+      width = 1;
+   const uint32_t nw = core_nwords(width);
+   if (nw == 1) {
+      const uint64_t m = width_mask64(width);
+      a &= m;
+      b &= m;
+      const uint64_t h = hash_const1(width, a, b, is_signed);
+      void *hit = ihash_get(fc->const1_map, h);
+      if (hit != NULL) {
+         const int32_t vid = (int32_t)((intptr_t)hit - 1);
+         const core_vert_t *cv = &(fc->r->verts.items[vid]);
+         if (cv->width == width && cv->is_signed == (is_signed ? 1 : 0)
+             && fc->r->const_a.items[cv->const_off] == a
+             && fc->r->const_b.items[cv->const_off] == b)
+            return vid;
+      }
+
+      const int32_t id = alloc_vert(fc, CORE_OP_CONST, width, is_signed, b == 0);
+      core_vert_t *v = &(fc->r->verts.items[id]);
+      v->const_off = fc->r->const_a.count;
+      v->const_nwords = 1;
+      APUSH(fc->r->const_a, a);
+      APUSH(fc->r->const_b, b);
+      ihash_put(fc->const1_map, h, (void *)(intptr_t)(id + 1));
+      return id;
+   }
+
+   const int32_t id = alloc_vert(fc, CORE_OP_CONST, width, is_signed, b == 0);
+   core_vert_t *v = &(fc->r->verts.items[id]);
+   v->const_off = fc->r->const_a.count;
+   v->const_nwords = nw;
+   APUSH(fc->r->const_a, a);
+   APUSH(fc->r->const_b, b);
+   for (uint32_t i = 1; i < nw; i++) {
+      APUSH(fc->r->const_a, 0);
+      APUSH(fc->r->const_b, 0);
+   }
+   return id;
+}
+
+static int32_t emit_const_words(flat_ctx_t *fc, uint32_t width,
+                                const uint64_t *a, const uint64_t *b,
+                                bool is_signed)
+{
+   if (width == 0)
+      width = 1;
+   const uint32_t nw = core_nwords(width);
+   if (nw == 1)
+      return emit_const_u64(fc, width, a[0], b[0], is_signed);
+
+   bool two_s = true;
+   const uint32_t top_bits = width & 63u;
+   const uint64_t top_mask = top_bits == 0 ? UINT64_MAX : width_mask64(top_bits);
+   for (uint32_t i = 0; i < nw; i++) {
+      const uint64_t bw = (i == nw - 1) ? (b[i] & top_mask) : b[i];
+      if (bw != 0)
+         two_s = false;
+   }
+
+   const int32_t id = alloc_vert(fc, CORE_OP_CONST, width, is_signed, two_s);
+   core_vert_t *v = &(fc->r->verts.items[id]);
+   v->const_off = fc->r->const_a.count;
+   v->const_nwords = nw;
+   for (uint32_t i = 0; i < nw; i++) {
+      const uint64_t m = (i == nw - 1) ? top_mask : UINT64_MAX;
+      APUSH(fc->r->const_a, a[i] & m);
+      APUSH(fc->r->const_b, b[i] & m);
+   }
+   return id;
+}
+
+static int32_t emit_const_fill(flat_ctx_t *fc, uint32_t width,
+                               uint64_t a_fill, uint64_t b_fill)
+{
+   if (width == 0)
+      width = 1;
+   const uint32_t nw = core_nwords(width);
+   if (nw == 1)
+      return emit_const_u64(fc, width, a_fill, b_fill, false);
+
+   const int32_t id = alloc_vert(fc, CORE_OP_CONST, width, false, b_fill == 0);
+   core_vert_t *v = &(fc->r->verts.items[id]);
+   v->const_off = fc->r->const_a.count;
+   v->const_nwords = nw;
+   const uint32_t top_bits = width & 63u;
+   const uint64_t top_mask = top_bits == 0 ? UINT64_MAX : width_mask64(top_bits);
+   for (uint32_t i = 0; i < nw; i++) {
+      const uint64_t m = (i == nw - 1) ? top_mask : UINT64_MAX;
+      APUSH(fc->r->const_a, a_fill & m);
+      APUSH(fc->r->const_b, b_fill & m);
+   }
+   return id;
+}
+
+static int32_t emit_const_number(flat_ctx_t *fc, number_t n)
+{
+   const uint32_t w = number_width(n);
+   const bool sg = number_signed(n);
+   const uint32_t nw = core_nwords(w);
+   if (nw == 1) {
+      uint64_t a = 0, b = 0;
+      number_word(n, 0, &a, &b);
+      return emit_const_u64(fc, w, a, b, sg);
+   }
+
+   uint64_t *aw = xmalloc_array(nw, sizeof(uint64_t));
+   uint64_t *bw = xmalloc_array(nw, sizeof(uint64_t));
+   for (uint32_t i = 0; i < nw; i++)
+      number_word(n, i, &aw[i], &bw[i]);
+   const int32_t id = emit_const_words(fc, w, aw, bw, sg);
+   free(aw);
+   free(bw);
+   return id;
+}
+
+static bool vert_is_const1(const flat_ctx_t *fc, int32_t vid,
+                           uint64_t *a_out, uint64_t *b_out)
+{
+   if (vid < 0)
+      return false;
+   const core_vert_t *v = &(fc->r->verts.items[vid]);
+   if (v->op != CORE_OP_CONST || v->const_nwords != 1)
+      return false;
+   if (a_out != NULL)
+      *a_out = fc->r->const_a.items[v->const_off];
+   if (b_out != NULL)
+      *b_out = fc->r->const_b.items[v->const_off];
+   return true;
+}
+
+static bool vert_const_truth(const flat_ctx_t *fc, int32_t vid, bool *truth_out)
+{
+   if (vid < 0)
+      return false;
+   const core_vert_t *v = &(fc->r->verts.items[vid]);
+   if (v->op != CORE_OP_CONST)
+      return false;
+   // Exact IEEE 1800 if/condition truth: (a & ~b) != 0
+   bool any_one = false;
+   for (uint32_t i = 0; i < v->const_nwords; i++) {
+      const uint64_t a = fc->r->const_a.items[v->const_off + i];
+      const uint64_t b = fc->r->const_b.items[v->const_off + i];
+      if ((a & ~b) != 0) {
+         any_one = true;
+         break;
+      }
+   }
+   *truth_out = any_one;
+   return true;
+}
+
+static bool vert_const_is_defined(const flat_ctx_t *fc, int32_t vid)
+{
+   const core_vert_t *v = &(fc->r->verts.items[vid]);
+   if (v->op != CORE_OP_CONST)
+      return false;
+   for (uint32_t i = 0; i < v->const_nwords; i++) {
+      if (fc->r->const_b.items[v->const_off + i] != 0)
+         return false;
+   }
+   return true;
+}
+
+static int32_t emit_opaque(flat_ctx_t *fc, uint32_t width, const char *reason,
+                           vlog_node_t node, tree_t block)
+{
+   const int32_t id = alloc_vert(fc, CORE_OP_OPAQUE, width > 0 ? width : 1,
+                                 false, false);
+   const int32_t aux = (int32_t)fc->r->opaques.count;
+   core_opaque_t opq = {
+      .vert_id = id,
+      .reason  = reason,
+      .node    = node,
+      .block   = block,
+   };
+   APUSH(fc->r->opaques, opq);
+   fc->r->verts.items[id].aux_id = aux;
+   return id;
+}
+
+static int32_t emit_net_rd(flat_ctx_t *fc, int32_t net_id)
+{
+   net_id = core_net_find(fc->r, net_id);
+   core_net_t *net = &(fc->r->nets.items[net_id]);
+
+   if (fc->override_net_id == net_id && fc->override_val_v >= 0) {
+      if (net->width == 1 && fc->override_bit == 0)
+         return fc->override_val_v;
+      // Multi-bit net with single-bit async reset override
+      int32_t base = net->rd_vert;
+      if (base < 0) {
+         base = alloc_vert(fc, CORE_OP_NET_RD, net->width, net->is_signed,
+                           net->is_two_state);
+         fc->r->verts.items[base].a = net_id;
+         fc->r->nets.items[net_id].rd_vert = base;
+      }
+      const int32_t pid = alloc_vert(fc, CORE_OP_PART_INSERT, net->width,
+                                     net->is_signed, false);
+      core_vert_t *pv = &(fc->r->verts.items[pid]);
+      pv->a = base;
+      pv->b = fc->override_val_v;
+      pv->bit_lo = fc->override_bit;
+      pv->ins_width = 1;
+      return pid;
+   }
+
+   if (net->rd_vert >= 0)
+      return net->rd_vert;
+
+   const int32_t id = alloc_vert(fc, CORE_OP_NET_RD, net->width, net->is_signed,
+                                 net->is_two_state);
+   fc->r->verts.items[id].a = net_id;
+   fc->r->nets.items[net_id].rd_vert = id;
+   return id;
+}
+
+static int32_t emit_mem_rd(flat_ctx_t *fc, int32_t mem_id, int32_t addr_v)
+{
+   const core_net_t *mem = &(fc->r->nets.items[mem_id]);
+   const int32_t id = alloc_vert(fc, CORE_OP_MEM_RD, mem->width, mem->is_signed,
+                                 mem->is_two_state);
+   core_vert_t *v = &(fc->r->verts.items[id]);
+   v->a = mem_id;
+   v->b = addr_v;
+   return id;
+}
+
+static int32_t emit_resize(flat_ctx_t *fc, int32_t src_v, uint32_t target_w,
+                           bool is_signed)
+{
+   if (target_w == 0)
+      target_w = 1;
+   const core_vert_t *sv = &(fc->r->verts.items[src_v]);
+   const uint32_t sw = sv->width;
+   if (sw == target_w)
+      return src_v;
+
+   if (sv->op == CORE_OP_CONST) {
+      const uint32_t snw = sv->const_nwords;
+      const uint32_t tnw = core_nwords(target_w);
+      uint64_t *aw = xcalloc_array(tnw, sizeof(uint64_t));
+      uint64_t *bw = xcalloc_array(tnw, sizeof(uint64_t));
+      const uint32_t copy_nw = MIN(snw, tnw);
+      for (uint32_t i = 0; i < copy_nw; i++) {
+         aw[i] = fc->r->const_a.items[sv->const_off + i];
+         bw[i] = fc->r->const_b.items[sv->const_off + i];
+      }
+      if (target_w > sw) {
+         // Sign extension or 4-state MSB X/Z extension if signed
+         const uint32_t msb_w = (sw - 1) / 64u;
+         const uint32_t msb_b = (sw - 1) & 63u;
+         const bool sign_a = (fc->r->const_a.items[sv->const_off + msb_w] >> msb_b) & 1;
+         const bool sign_b = (fc->r->const_b.items[sv->const_off + msb_w] >> msb_b) & 1;
+         if (is_signed && (sign_a || sign_b)) {
+            const uint64_t fa = sign_a ? UINT64_MAX : 0;
+            const uint64_t fb = sign_b ? UINT64_MAX : 0;
+            const uint32_t rem = sw & 63u;
+            if (rem != 0) {
+               const uint64_t hi_mask = ~width_mask64(rem);
+               aw[msb_w] |= fa & hi_mask;
+               bw[msb_w] |= fb & hi_mask;
+            }
+            for (uint32_t i = msb_w + 1; i < tnw; i++) {
+               aw[i] = fa;
+               bw[i] = fb;
+            }
+         }
+      }
+      const int32_t id = emit_const_words(fc, target_w, aw, bw, is_signed);
+      free(aw);
+      free(bw);
+      return id;
+   }
+
+   const core_op_t op = (is_signed && target_w > sw) ? CORE_OP_SEXT : CORE_OP_ZEXT;
+   uint64_t h = ((uint64_t)op << 48) ^ ((uint64_t)(uint32_t)src_v * UINT64_C(0x9e3779b97f4a7c15))
+      ^ ((uint64_t)target_w * UINT64_C(0x517cc1b727220a95)) ^ (is_signed ? 1u : 0u);
+   if (h == 0) h = 1;
+   void *hit = ihash_get(fc->unary_map, h);
+   if (hit != NULL) {
+      const int32_t vid = (int32_t)((intptr_t)hit - 1);
+      const core_vert_t *cv = &(fc->r->verts.items[vid]);
+      if (cv->op == op && cv->a == src_v && cv->width == target_w
+          && cv->is_signed == (is_signed ? 1 : 0))
+         return vid;
+   }
+   const int32_t id = alloc_vert(fc, op, target_w, is_signed, sv->is_two_state);
+   fc->r->verts.items[id].a = src_v;
+   ihash_put(fc->unary_map, h, (void *)(intptr_t)(id + 1));
+   return id;
+}
+
+static int32_t emit_extract(flat_ctx_t *fc, int32_t src_v, uint32_t lo,
+                            uint32_t width)
+{
+   if (width == 0)
+      width = 1;
+   const core_vert_t *sv = &(fc->r->verts.items[src_v]);
+   if (lo == 0 && width == sv->width)
+      return src_v;
+
+   if (sv->op == CORE_OP_CONST) {
+      const uint32_t tnw = core_nwords(width);
+      uint64_t *aw = xcalloc_array(tnw, sizeof(uint64_t));
+      uint64_t *bw = xcalloc_array(tnw, sizeof(uint64_t));
+      for (uint32_t bit = 0; bit < width; bit++) {
+         const uint32_t sb = lo + bit;
+         uint64_t ba = 0, bb = 1;   // Out-of-range bit is X (a=1, b=1)
+         if (sb < sv->width) {
+            const uint32_t swi = sb / 64u;
+            const uint32_t sbi = sb & 63u;
+            ba = (fc->r->const_a.items[sv->const_off + swi] >> sbi) & 1;
+            bb = (fc->r->const_b.items[sv->const_off + swi] >> sbi) & 1;
+         }
+         else {
+            ba = 1;
+            bb = 1;
+         }
+         aw[bit / 64u] |= ba << (bit & 63u);
+         bw[bit / 64u] |= bb << (bit & 63u);
+      }
+      const int32_t id = emit_const_words(fc, width, aw, bw, false);
+      free(aw);
+      free(bw);
+      return id;
+   }
+
+   uint64_t h = ((uint64_t)(uint32_t)src_v * UINT64_C(0x9e3779b97f4a7c15))
+      ^ ((uint64_t)lo * UINT64_C(0x517cc1b727220a95))
+      ^ ((uint64_t)width * UINT64_C(0xbf58476d1ce4e5b9));
+   if (h == 0) h = 1;
+   void *hit = ihash_get(fc->extract_map, h);
+   if (hit != NULL) {
+      const int32_t vid = (int32_t)((intptr_t)hit - 1);
+      const core_vert_t *cv = &(fc->r->verts.items[vid]);
+      if (cv->op == CORE_OP_EXTRACT && cv->a == src_v
+          && cv->bit_lo == lo && cv->width == width)
+         return vid;
+   }
+
+   const int32_t id = alloc_vert(fc, CORE_OP_EXTRACT, width, false,
+                                 sv->is_two_state && lo + width <= sv->width);
+   core_vert_t *v = &(fc->r->verts.items[id]);
+   v->a = src_v;
+   v->bit_lo = lo;
+   ihash_put(fc->extract_map, h, (void *)(intptr_t)(id + 1));
+   return id;
+}
+
+static int32_t emit_part_insert(flat_ctx_t *fc, int32_t base_v, uint32_t lo,
+                                uint32_t ins_w, int32_t val_v)
+{
+   const core_vert_t *bv = &(fc->r->verts.items[base_v]);
+   const uint32_t bw = bv->width;
+   val_v = emit_resize(fc, val_v, ins_w, false);
+
+   if (lo == 0 && ins_w == bw)
+      return val_v;
+
+   const core_vert_t *vv = &(fc->r->verts.items[val_v]);
+   const int32_t id = alloc_vert(fc, CORE_OP_PART_INSERT, bw, bv->is_signed,
+                                 bv->is_two_state && vv->is_two_state);
+   core_vert_t *v = &(fc->r->verts.items[id]);
+   v->a = base_v;
+   v->b = val_v;
+   v->bit_lo = lo;
+   v->ins_width = ins_w;
+   return id;
+}
+
+static int32_t emit_dyn_insert(flat_ctx_t *fc, int32_t base_v, int32_t idx_v,
+                               uint32_t ins_w, int32_t val_v)
+{
+   const core_vert_t *bv = &(fc->r->verts.items[base_v]);
+   const uint32_t bw = bv->width;
+   val_v = emit_resize(fc, val_v, ins_w, false);
+
+   const int32_t id = alloc_vert(fc, CORE_OP_DYN_INSERT, bw, bv->is_signed,
+                                 false);
+   core_vert_t *v = &(fc->r->verts.items[id]);
+   v->arg_off = fc->r->arg_pool.count;
+   v->nargs = 3;
+   v->ins_width = ins_w;
+   APUSH(fc->r->arg_pool, base_v);
+   APUSH(fc->r->arg_pool, idx_v);
+   APUSH(fc->r->arg_pool, val_v);
+   return id;
+}
+
+static int32_t emit_unary(flat_ctx_t *fc, core_op_t op, int32_t a_v,
+                          uint32_t width, bool is_signed)
+{
+   const core_vert_t *av = &(fc->r->verts.items[a_v]);
+   uint64_t ca, cb;
+   if (vert_is_const1(fc, a_v, &ca, &cb) && width <= 64) {
+      const uint64_t m = width_mask64(av->width);
+      switch (op) {
+      case CORE_OP_NOT:
+         // ~0 = 1, ~1 = 0, ~x = x, ~z = x -> a' = ~a | b, b' = b
+         return emit_const_u64(fc, width, (~ca | cb) & m, cb & m, is_signed);
+      case CORE_OP_LNOT:
+         if ((ca & ~cb) != 0)
+            return fc->v_const0_1;
+         if (cb == 0)
+            return fc->v_const1_1;
+         return emit_const_u64(fc, 1, 1, 1, false);
+      case CORE_OP_NEG:
+         if (cb != 0)
+            return emit_const_u64(fc, width, m, m, is_signed);
+         return emit_const_u64(fc, width, (0 - ca) & m, 0, is_signed);
+      case CORE_OP_RED_AND:
+         if ((~ca & ~cb & m) != 0)
+            return fc->v_const0_1;
+         if (cb == 0)
+            return fc->v_const1_1;
+         return emit_const_u64(fc, 1, 1, 1, false);
+      case CORE_OP_RED_OR:
+         if ((ca & ~cb & m) != 0)
+            return fc->v_const1_1;
+         if (cb == 0)
+            return fc->v_const0_1;
+         return emit_const_u64(fc, 1, 1, 1, false);
+      case CORE_OP_RED_XOR:
+         if (cb != 0)
+            return emit_const_u64(fc, 1, 1, 1, false);
+         return (__builtin_parityll(ca & m)) ? fc->v_const1_1 : fc->v_const0_1;
+      case CORE_OP_RED_NAND:
+         if ((~ca & ~cb & m) != 0)
+            return fc->v_const1_1;
+         if (cb == 0)
+            return fc->v_const0_1;
+         return emit_const_u64(fc, 1, 1, 1, false);
+      case CORE_OP_RED_NOR:
+         if ((ca & ~cb & m) != 0)
+            return fc->v_const0_1;
+         if (cb == 0)
+            return fc->v_const1_1;
+         return emit_const_u64(fc, 1, 1, 1, false);
+      case CORE_OP_RED_XNOR:
+         if (cb != 0)
+            return emit_const_u64(fc, 1, 1, 1, false);
+         return (__builtin_parityll(ca & m)) ? fc->v_const0_1 : fc->v_const1_1;
+      default:
+         break;
+      }
+   }
+
+   uint64_t h = ((uint64_t)op << 48) ^ ((uint64_t)(uint32_t)a_v * UINT64_C(0x9e3779b97f4a7c15))
+      ^ ((uint64_t)width * UINT64_C(0x517cc1b727220a95)) ^ (is_signed ? 1u : 0u);
+   if (h == 0) h = 1;
+   void *hit = ihash_get(fc->unary_map, h);
+   if (hit != NULL) {
+      const int32_t vid = (int32_t)((intptr_t)hit - 1);
+      const core_vert_t *cv = &(fc->r->verts.items[vid]);
+      if (cv->op == op && cv->a == a_v && cv->width == width
+          && cv->is_signed == (is_signed ? 1 : 0))
+         return vid;
+   }
+
+   const int32_t id = alloc_vert(fc, op, width, is_signed, av->is_two_state);
+   fc->r->verts.items[id].a = a_v;
+   ihash_put(fc->unary_map, h, (void *)(intptr_t)(id + 1));
+   return id;
+}
+
+static int64_t sext64(uint64_t v, uint32_t w)
+{
+   if (w == 0 || w >= 64)
+      return (int64_t)v;
+   const uint64_t sign = UINT64_C(1) << (w - 1);
+   return (int64_t)((v ^ sign) - sign);
+}
+
+static int32_t emit_binary(flat_ctx_t *fc, core_op_t op, int32_t a_v,
+                           int32_t b_v, uint32_t width, bool is_signed)
+{
+   // Constant short-circuits for logical AND / OR (critical for async reset pruning)
+   if (op == CORE_OP_LAND || op == CORE_OP_LOR) {
+      uint64_t a0, b0, a1, b1;
+      const bool c0 = vert_is_const1(fc, a_v, &a0, &b0);
+      const bool c1 = vert_is_const1(fc, b_v, &a1, &b1);
+      if (op == CORE_OP_LAND) {
+         if (c0 && b0 == 0 && a0 == 0) return fc->v_const0_1;
+         if (c1 && b1 == 0 && a1 == 0) return fc->v_const0_1;
+         if (c0 && (a0 & ~b0) != 0 && fc->r->verts.items[b_v].width == 1
+             && fc->r->verts.items[b_v].is_two_state)
+            return b_v;
+         if (c1 && (a1 & ~b1) != 0 && fc->r->verts.items[a_v].width == 1
+             && fc->r->verts.items[a_v].is_two_state)
+            return a_v;
+      }
+      else {
+         if (c0 && (a0 & ~b0) != 0) return fc->v_const1_1;
+         if (c1 && (a1 & ~b1) != 0) return fc->v_const1_1;
+         if (c0 && b0 == 0 && a0 == 0 && fc->r->verts.items[b_v].width == 1
+             && fc->r->verts.items[b_v].is_two_state)
+            return b_v;
+         if (c1 && b1 == 0 && a1 == 0 && fc->r->verts.items[a_v].width == 1
+             && fc->r->verts.items[a_v].is_two_state)
+            return a_v;
+      }
+   }
+
+   uint64_t aa, ab, ba, bb;
+   if (vert_is_const1(fc, a_v, &aa, &ab)
+       && vert_is_const1(fc, b_v, &ba, &bb) && width <= 64) {
+      const uint32_t aw = fc->r->verts.items[a_v].width;
+      const uint64_t m = width_mask64(width);
+      const bool both_def = (ab == 0 && bb == 0);
+      switch (op) {
+      case CORE_OP_AND:
+         {
+            // 4-state bitwise AND: 0 dominates
+            const uint64_t def0 = (~aa & ~ab) | (~ba & ~bb);
+            const uint64_t def1 = (aa & ~ab) & (ba & ~bb);
+            const uint64_t rb = (~def0 & ~def1) & m;
+            const uint64_t ra = (def1 | rb) & m;
+            return emit_const_u64(fc, width, ra, rb, is_signed);
+         }
+      case CORE_OP_OR:
+         {
+            const uint64_t def1 = (aa & ~ab) | (ba & ~bb);
+            const uint64_t def0 = (~aa & ~ab) & (~ba & ~bb);
+            const uint64_t rb = (~def0 & ~def1) & m;
+            const uint64_t ra = (def1 | rb) & m;
+            return emit_const_u64(fc, width, ra, rb, is_signed);
+         }
+      case CORE_OP_XOR:
+         {
+            const uint64_t rb = (ab | bb) & m;
+            const uint64_t ra = ((aa ^ ba) | rb) & m;
+            return emit_const_u64(fc, width, ra, rb, is_signed);
+         }
+      case CORE_OP_XNOR:
+         {
+            const uint64_t rb = (ab | bb) & m;
+            const uint64_t ra = (~(aa ^ ba) | rb) & m;
+            return emit_const_u64(fc, width, ra, rb, is_signed);
+         }
+      case CORE_OP_ADD:
+         return both_def ? emit_const_u64(fc, width, (aa + ba) & m, 0, is_signed)
+                         : emit_const_u64(fc, width, m, m, is_signed);
+      case CORE_OP_SUB:
+         return both_def ? emit_const_u64(fc, width, (aa - ba) & m, 0, is_signed)
+                         : emit_const_u64(fc, width, m, m, is_signed);
+      case CORE_OP_MUL:
+         return both_def ? emit_const_u64(fc, width, (aa * ba) & m, 0, is_signed)
+                         : emit_const_u64(fc, width, m, m, is_signed);
+      case CORE_OP_DIV:
+         if (!both_def || ba == 0)
+            return emit_const_u64(fc, width, m, m, is_signed);
+         if (is_signed) {
+            const int64_t sa = sext64(aa, aw), sb = sext64(ba, aw);
+            if (sb == 0 || (sa == INT64_MIN && sb == -1))
+               return emit_const_u64(fc, width, m, m, is_signed);
+            return emit_const_u64(fc, width, (uint64_t)(sa / sb) & m, 0, true);
+         }
+         return emit_const_u64(fc, width, (aa / ba) & m, 0, false);
+      case CORE_OP_MOD:
+         if (!both_def || ba == 0)
+            return emit_const_u64(fc, width, m, m, is_signed);
+         if (is_signed) {
+            const int64_t sa = sext64(aa, aw), sb = sext64(ba, aw);
+            if (sb == 0 || (sa == INT64_MIN && sb == -1))
+               return emit_const_u64(fc, width, m, m, is_signed);
+            return emit_const_u64(fc, width, (uint64_t)(sa % sb) & m, 0, true);
+         }
+         return emit_const_u64(fc, width, (aa % ba) & m, 0, false);
+      case CORE_OP_SHL:
+         if (bb != 0)
+            return emit_const_u64(fc, width, m, m, is_signed);
+         if (ba >= 64)
+            return emit_const_u64(fc, width, 0, 0, is_signed);
+         return emit_const_u64(fc, width, (aa << ba) & m, (ab << ba) & m, is_signed);
+      case CORE_OP_SHR:
+         if (bb != 0)
+            return emit_const_u64(fc, width, m, m, is_signed);
+         if (ba >= 64)
+            return emit_const_u64(fc, width, 0, 0, is_signed);
+         return emit_const_u64(fc, width, (aa >> ba) & m, (ab >> ba) & m, is_signed);
+      case CORE_OP_ASHR:
+         if (bb != 0)
+            return emit_const_u64(fc, width, m, m, is_signed);
+         if (ab == 0) {
+            const int64_t sa = sext64(aa, aw);
+            const uint64_t sh = ba >= 63 ? 63 : ba;
+            return emit_const_u64(fc, width, (uint64_t)(sa >> sh) & m, 0, is_signed);
+         }
+         break;
+      case CORE_OP_EQ:
+         if (both_def)
+            return (aa == ba) ? fc->v_const1_1 : fc->v_const0_1;
+         return emit_const_u64(fc, 1, 1, 1, false);
+      case CORE_OP_NEQ:
+         if (both_def)
+            return (aa != ba) ? fc->v_const1_1 : fc->v_const0_1;
+         return emit_const_u64(fc, 1, 1, 1, false);
+      case CORE_OP_CEQ:
+         return (aa == ba && ab == bb) ? fc->v_const1_1 : fc->v_const0_1;
+      case CORE_OP_CNEQ:
+         return (aa != ba || ab != bb) ? fc->v_const1_1 : fc->v_const0_1;
+      case CORE_OP_LT:
+         if (!both_def) return emit_const_u64(fc, 1, 1, 1, false);
+         return (is_signed ? (sext64(aa, aw) < sext64(ba, aw)) : (aa < ba))
+            ? fc->v_const1_1 : fc->v_const0_1;
+      case CORE_OP_LE:
+         if (!both_def) return emit_const_u64(fc, 1, 1, 1, false);
+         return (is_signed ? (sext64(aa, aw) <= sext64(ba, aw)) : (aa <= ba))
+            ? fc->v_const1_1 : fc->v_const0_1;
+      case CORE_OP_GT:
+         if (!both_def) return emit_const_u64(fc, 1, 1, 1, false);
+         return (is_signed ? (sext64(aa, aw) > sext64(ba, aw)) : (aa > ba))
+            ? fc->v_const1_1 : fc->v_const0_1;
+      case CORE_OP_GE:
+         if (!both_def) return emit_const_u64(fc, 1, 1, 1, false);
+         return (is_signed ? (sext64(aa, aw) >= sext64(ba, aw)) : (aa >= ba))
+            ? fc->v_const1_1 : fc->v_const0_1;
+      case CORE_OP_LAND:
+         if ((aa & ~ab) != 0 && (ba & ~bb) != 0) return fc->v_const1_1;
+         if ((ab == 0 && aa == 0) || (bb == 0 && ba == 0)) return fc->v_const0_1;
+         return emit_const_u64(fc, 1, 1, 1, false);
+      case CORE_OP_LOR:
+         if ((aa & ~ab) != 0 || (ba & ~bb) != 0) return fc->v_const1_1;
+         if (ab == 0 && aa == 0 && bb == 0 && ba == 0) return fc->v_const0_1;
+         return emit_const_u64(fc, 1, 1, 1, false);
+      default:
+         break;
+      }
+   }
+
+   const core_vert_t *av = &(fc->r->verts.items[a_v]);
+   const core_vert_t *bv = &(fc->r->verts.items[b_v]);
+   const bool two_s = av->is_two_state && bv->is_two_state
+      && op != CORE_OP_DIV && op != CORE_OP_MOD;
+   const int32_t id = alloc_vert(fc, op, width, is_signed, two_s);
+   core_vert_t *v = &(fc->r->verts.items[id]);
+   v->a = a_v;
+   v->b = b_v;
+   return id;
+}
+
+static int32_t emit_mux_if(flat_ctx_t *fc, int32_t cond_v,
+                           int32_t then_v, int32_t else_v)
+{
+   if (then_v == else_v)
+      return then_v;
+
+   bool truth = false;
+   if (vert_const_truth(fc, cond_v, &truth))
+      return truth ? then_v : else_v;
+
+   const core_vert_t *tv = &(fc->r->verts.items[then_v]);
+   const core_vert_t *ev = &(fc->r->verts.items[else_v]);
+   const uint32_t w = tv->width;
+   if (ev->width != w)
+      else_v = emit_resize(fc, else_v, w, tv->is_signed);
+
+   // MUX_IF(cond, 1'b1, 1'b0) for a 1-bit two-state cond is cond itself
+   if (then_v == fc->v_const1_1 && else_v == fc->v_const0_1
+       && fc->r->verts.items[cond_v].width == 1
+       && fc->r->verts.items[cond_v].is_two_state)
+      return cond_v;
+
+   const bool two_s = fc->r->verts.items[then_v].is_two_state
+      && fc->r->verts.items[else_v].is_two_state;
+   const int32_t id = alloc_vert(fc, CORE_OP_MUX_IF, w, tv->is_signed, two_s);
+   core_vert_t *v = &(fc->r->verts.items[id]);
+   v->a = cond_v;
+   v->b = then_v;
+   v->c = else_v;
+   return id;
+}
+
+static int32_t emit_ternary(flat_ctx_t *fc, int32_t cond_v,
+                            int32_t then_v, int32_t else_v,
+                            uint32_t width, bool is_signed)
+{
+   then_v = emit_resize(fc, then_v, width, is_signed);
+   else_v = emit_resize(fc, else_v, width, is_signed);
+
+   if (then_v == else_v)
+      return then_v;
+
+   if (vert_const_is_defined(fc, cond_v)) {
+      bool truth = false;
+      if (vert_const_truth(fc, cond_v, &truth))
+         return truth ? then_v : else_v;
+   }
+
+   const bool two_s = fc->r->verts.items[cond_v].is_two_state
+      && fc->r->verts.items[then_v].is_two_state
+      && fc->r->verts.items[else_v].is_two_state;
+   const int32_t id = alloc_vert(fc, CORE_OP_TERNARY, width, is_signed, two_s);
+   core_vert_t *v = &(fc->r->verts.items[id]);
+   v->a = cond_v;
+   v->b = then_v;
+   v->c = else_v;
+   return id;
+}
+
+static int32_t emit_case_match(flat_ctx_t *fc, int32_t sel_v, int32_t pat_v,
+                               vlog_case_kind_t ckind)
+{
+   // Constant folding for 1-word exact matches
+   uint64_t sa, sb, pa, pb;
+   if (ckind == V_CASE_NORMAL
+       && vert_is_const1(fc, sel_v, &sa, &sb)
+       && vert_is_const1(fc, pat_v, &pa, &pb))
+      return (sa == pa && sb == pb) ? fc->v_const1_1 : fc->v_const0_1;
+
+   // CASE_MATCH always returns 1-bit 2-state 0 or 1
+   const int32_t id = alloc_vert(fc, CORE_OP_CASE_MATCH, 1, false, true);
+   core_vert_t *v = &(fc->r->verts.items[id]);
+   v->subkind = (uint8_t)ckind;
+   v->a = sel_v;
+   v->b = pat_v;
+   return id;
+}
+
+static int32_t emit_concat(flat_ctx_t *fc, const int32_t *args, unsigned nargs)
+{
+   if (nargs == 0)
+      return fc->v_const0_1;
+   if (nargs == 1)
+      return args[0];
+
+   uint32_t total_w = 0;
+   bool all_const = true;
+   bool all_2s = true;
+   for (unsigned i = 0; i < nargs; i++) {
+      const core_vert_t *av = &(fc->r->verts.items[args[i]]);
+      total_w += av->width;
+      if (av->op != CORE_OP_CONST)
+         all_const = false;
+      if (!av->is_two_state)
+         all_2s = false;
+   }
+
+   if (all_const && total_w > 0 && total_w <= 1024) {
+      const uint32_t nw = core_nwords(total_w);
+      uint64_t *aw = xcalloc_array(nw, sizeof(uint64_t));
+      uint64_t *bw = xcalloc_array(nw, sizeof(uint64_t));
+      uint32_t bit_pos = 0;
+      for (int i = (int)nargs - 1; i >= 0; i--) {
+         const core_vert_t *av = &(fc->r->verts.items[args[i]]);
+         for (uint32_t b = 0; b < av->width; b++) {
+            const uint64_t ba = (fc->r->const_a.items[av->const_off + b / 64u]
+                                 >> (b & 63u)) & 1;
+            const uint64_t bb = (fc->r->const_b.items[av->const_off + b / 64u]
+                                 >> (b & 63u)) & 1;
+            aw[bit_pos / 64u] |= ba << (bit_pos & 63u);
+            bw[bit_pos / 64u] |= bb << (bit_pos & 63u);
+            bit_pos++;
+         }
+      }
+      const int32_t cid = emit_const_words(fc, total_w, aw, bw, false);
+      free(aw);
+      free(bw);
+      return cid;
+   }
+
+   const int32_t id = alloc_vert(fc, CORE_OP_CONCAT, total_w, false, all_2s);
+   core_vert_t *v = &(fc->r->verts.items[id]);
+   v->arg_off = fc->r->arg_pool.count;
+   v->nargs = nargs;
+   for (unsigned i = 0; i < nargs; i++)
+      APUSH(fc->r->arg_pool, args[i]);
+   return id;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Environment Lookup & SSA State
+
+static int32_t env_lookup_net(blk_env_t *env, vlog_node_t decl)
+{
+   for (blk_env_t *cur = env; cur != NULL; cur = cur->parent) {
+      if (cur->net_map != NULL) {
+         void *p = hash_get(cur->net_map, decl);
+         if (p != NULL)
+            return (int32_t)((intptr_t)p - 1);
+      }
+      if (!cur->bn->is_gen)
+         break;
+   }
+   return -1;
+}
+
+static unpacked_arr_t *env_lookup_unpacked(blk_env_t *env, vlog_node_t decl)
+{
+   for (blk_env_t *cur = env; cur != NULL; cur = cur->parent) {
+      if (cur->unpacked_map != NULL) {
+         unpacked_arr_t *ua = hash_get(cur->unpacked_map, decl);
+         if (ua != NULL)
+            return ua;
+      }
+      if (!cur->bn->is_gen)
+         break;
+   }
+   return NULL;
+}
+
+static const_val_t *env_lookup_const(blk_env_t *env, vlog_node_t decl)
+{
+   for (blk_env_t *cur = env; cur != NULL; cur = cur->parent) {
+      if (cur->const_map != NULL) {
+         const_val_t *cv = hash_get(cur->const_map, decl);
+         if (cv != NULL)
+            return cv;
+      }
+      if (!cur->bn->is_gen)
+         break;
+   }
+   return NULL;
+}
+
+static int32_t lookup_local_id(flat_ctx_t *fc, vlog_node_t decl)
+{
+   if (fc->local_map == NULL)
+      return 0;
+   void *p = hash_get(fc->local_map, decl);
+   if (p == NULL)
+      return 0;
+   return -((int32_t)(intptr_t)p);
+}
+
+static int32_t add_local_var(flat_ctx_t *fc, vlog_node_t decl, uint32_t width,
+                             bool is_signed, bool is_two_state)
+{
+   const int32_t existing = lookup_local_id(fc, decl);
+   if (existing < 0)
+      return existing;
+
+   const int32_t idx = (int32_t)fc->locals.count;
+   local_var_t lv = {
+      .decl         = decl,
+      .width        = width > 0 ? width : 1,
+      .is_signed    = is_signed,
+      .is_two_state = is_two_state,
+   };
+   APUSH(fc->locals, lv);
+   if (fc->local_map == NULL)
+      fc->local_map = hash_new(16);
+   hash_put(fc->local_map, decl, (void *)(intptr_t)(idx + 1));
+   return -(idx + 1);
+}
+
+static ssa_bind_t *ssa_find_bind(ssa_bind_list_t *list, int32_t target_id)
+{
+   for (unsigned i = 0; i < list->count; i++) {
+      if (list->items[i].target_id == target_id)
+         return &(list->items[i]);
+   }
+   return NULL;
+}
+
+static uint32_t target_width(const flat_ctx_t *fc, int32_t target_id)
+{
+   if (target_id >= 0)
+      return fc->r->nets.items[target_id].width;
+   return fc->locals.items[-target_id - 1].width;
+}
+
+static bool target_signed(const flat_ctx_t *fc, int32_t target_id)
+{
+   if (target_id >= 0)
+      return fc->r->nets.items[target_id].is_signed;
+   return fc->locals.items[-target_id - 1].is_signed;
+}
+
+static int32_t ssa_read(flat_ctx_t *fc, ssa_state_t *ssa, int32_t target_id)
+{
+   if (ssa != NULL) {
+      ssa_bind_t *b = ssa_find_bind(&ssa->binds, target_id);
+      if (b != NULL)
+         return b->val_v;
+   }
+   if (target_id >= 0)
+      return emit_net_rd(fc, target_id);
+   const local_var_t *lv = &(fc->locals.items[-target_id - 1]);
+   return lv->is_two_state ? emit_const_fill(fc, lv->width, 0, 0)
+                           : emit_const_fill(fc, lv->width, UINT64_MAX, UINT64_MAX);
+}
+
+static int32_t ssa_read_nba_base(flat_ctx_t *fc, ssa_state_t *ssa,
+                                 int32_t target_id)
+{
+   if (ssa != NULL && ssa->is_seq) {
+      ssa_bind_t *b = ssa_find_bind(&ssa->nba_binds, target_id);
+      if (b != NULL)
+         return b->val_v;
+   }
+   return ssa_read(fc, ssa, target_id);
+}
+
+static void ssa_write(flat_ctx_t *fc, ssa_state_t *ssa, int32_t target_id,
+                      int32_t val_v, bool is_nba)
+{
+   const uint32_t tw = target_width(fc, target_id);
+   const bool sg = target_signed(fc, target_id);
+   val_v = emit_resize(fc, val_v, tw, sg);
+
+   ssa_bind_list_t *list = (ssa->is_seq && is_nba && target_id >= 0)
+      ? &ssa->nba_binds : &ssa->binds;
+
+   ssa_bind_t *b = ssa_find_bind(list, target_id);
+   if (b != NULL) {
+      b->val_v = val_v;
+      b->def_v = fc->v_const1_1;
+      b->written = true;
+      return;
+   }
+
+   ssa_bind_t nb = {
+      .target_id = target_id,
+      .val_v     = val_v,
+      .def_v     = fc->v_const1_1,
+      .written   = true,
+   };
+   APUSH(*list, nb);
+}
+
+static ssa_state_t ssa_fork(const ssa_state_t *src, int32_t branch_cond_v)
+{
+   ssa_state_t dst = {
+      .is_seq          = src->is_seq,
+      .track_path_cond = src->track_path_cond,
+      .returned        = src->returned,
+      .path_cond_v     = branch_cond_v,
+   };
+   if (src->binds.count > 0) {
+      ARESERVE(dst.binds, src->binds.count);
+      memcpy(dst.binds.items, src->binds.items,
+             src->binds.count * sizeof(ssa_bind_t));
+      dst.binds.count = src->binds.count;
+   }
+   if (src->nba_binds.count > 0) {
+      ARESERVE(dst.nba_binds, src->nba_binds.count);
+      memcpy(dst.nba_binds.items, src->nba_binds.items,
+             src->nba_binds.count * sizeof(ssa_bind_t));
+      dst.nba_binds.count = src->nba_binds.count;
+   }
+   return dst;
+}
+
+static void ssa_free(ssa_state_t *s)
+{
+   ACLEAR(s->binds);
+   ACLEAR(s->nba_binds);
+   ACLEAR(s->memwrs);
+}
+
+static void ssa_merge_bind_list(flat_ctx_t *fc, int32_t cond_v,
+                                ssa_bind_list_t *dst,
+                                const ssa_bind_list_t *tlist,
+                                const ssa_bind_list_t *elist,
+                                bool is_nba_list)
+{
+   // Collect all target_ids written in either branch
+   A(int32_t) targets = AINIT;
+   for (unsigned i = 0; i < tlist->count; i++) {
+      if (tlist->items[i].written)
+         APUSH(targets, tlist->items[i].target_id);
+   }
+   for (unsigned i = 0; i < elist->count; i++) {
+      if (!elist->items[i].written)
+         continue;
+      const int32_t tid = elist->items[i].target_id;
+      bool dup = false;
+      for (unsigned j = 0; j < targets.count; j++) {
+         if (targets.items[j] == tid) { dup = true; break; }
+      }
+      if (!dup)
+         APUSH(targets, tid);
+   }
+
+   for (unsigned i = 0; i < targets.count; i++) {
+      const int32_t tid = targets.items[i];
+      const ssa_bind_t *tb = NULL, *eb = NULL;
+      for (unsigned j = 0; j < tlist->count; j++) {
+         if (tlist->items[j].target_id == tid) { tb = &tlist->items[j]; break; }
+      }
+      for (unsigned j = 0; j < elist->count; j++) {
+         if (elist->items[j].target_id == tid) { eb = &elist->items[j]; break; }
+      }
+
+      int32_t base_v = -1;
+      if (tb == NULL || eb == NULL) {
+         if (tid >= 0)
+            base_v = emit_net_rd(fc, tid);
+         else {
+            const local_var_t *lv = &(fc->locals.items[-tid - 1]);
+            base_v = lv->is_two_state
+               ? emit_const_fill(fc, lv->width, 0, 0)
+               : emit_const_fill(fc, lv->width, UINT64_MAX, UINT64_MAX);
+         }
+      }
+
+      const int32_t tval = tb != NULL ? tb->val_v : base_v;
+      const int32_t eval = eb != NULL ? eb->val_v : base_v;
+      const int32_t tdef = tb != NULL ? tb->def_v : fc->v_const0_1;
+      const int32_t edef = eb != NULL ? eb->def_v : fc->v_const0_1;
+
+      const int32_t mval = emit_mux_if(fc, cond_v, tval, eval);
+      const int32_t mdef = is_nba_list ? fc->v_const1_1
+                                       : emit_mux_if(fc, cond_v, tdef, edef);
+
+      ssa_bind_t *db = ssa_find_bind(dst, tid);
+      if (db != NULL) {
+         db->val_v = mval;
+         db->def_v = mdef;
+         db->written = true;
+      }
+      else {
+         ssa_bind_t nb = {
+            .target_id = tid,
+            .val_v     = mval,
+            .def_v     = mdef,
+            .written   = true,
+         };
+         APUSH(*dst, nb);
+      }
+   }
+
+   ACLEAR(targets);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Width / Signedness & Expression Lowering
+
+static int32_t lower_expr(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
+                          vlog_node_t e, uint32_t ctx_w, bool ctx_signed);
+static void lower_stmt(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
+                       vlog_node_t s);
+
+static vlog_node_t safe_expr_type(vlog_node_t v)
+{
+   if (v == NULL)
+      return NULL;
+   switch (vlog_kind(v)) {
+   case V_REF:
+   case V_HIER_REF:
+      if (vlog_has_ref(v)) {
+         vlog_node_t d = canonical_decl(vlog_ref(v));
+         if (d != NULL && vlog_kind_has_type(vlog_kind(d)) && vlog_has_type(d))
+            return vlog_type(d);
+      }
+      return NULL;
+   case V_BIT_SELECT:
+   case V_PART_SELECT:
+   case V_MEMBER_REF:
+      return vlog_select_type(v);
+   default:
+      return NULL;
+   }
+}
+
+static void expr_self_type(flat_ctx_t *fc, blk_env_t *env, vlog_node_t e,
+                           uint32_t *w_out, bool *sg_out)
+{
+   if (e == NULL) {
+      *w_out = 1;
+      *sg_out = false;
+      return;
+   }
+
+   switch (vlog_kind(e)) {
+   case V_NUMBER:
+      {
+         number_t n = vlog_number(e);
+         *w_out = number_width(n);
+         *sg_out = number_signed(n);
+      }
+      return;
+
+   case V_STRING:
+      *w_out = MAX(1u, number_width(vlog_number(e)));
+      *sg_out = false;
+      return;
+
+   case V_REF:
+      if (vlog_has_ref(e)) {
+         vlog_node_t d = vlog_ref(e);
+         const int32_t lid = lookup_local_id(fc, d);
+         if (lid < 0) {
+            *w_out = fc->locals.items[-lid - 1].width;
+            *sg_out = fc->locals.items[-lid - 1].is_signed;
+            return;
+         }
+         const_val_t *cv = env_lookup_const(env, d);
+         if (cv != NULL) {
+            *w_out = cv->width;
+            *sg_out = cv->is_signed;
+            return;
+         }
+         const int32_t nid = env_lookup_net(env, d);
+         if (nid >= 0) {
+            const core_net_t *net = &(fc->r->nets.items[core_net_find(fc->r, nid)]);
+            *w_out = net->width;
+            *sg_out = net->is_signed;
+            return;
+         }
+         if (vlog_kind(d) == V_LOCALPARAM || vlog_kind(d) == V_PARAM_DECL
+             || vlog_kind(d) == V_ENUM_NAME) {
+            if (vlog_has_type(d) && !is_implicit_data_type(vlog_type(d))) {
+               *w_out = MAX(1u, vlog_size(vlog_type(d)));
+               *sg_out = vlog_is_signed(d);
+               return;
+            }
+            if (vlog_has_value(d)) {
+               expr_self_type(fc, env, vlog_value(d), w_out, sg_out);
+               return;
+            }
+         }
+         if (vlog_has_type(d)) {
+            *w_out = MAX(1u, vlog_size(vlog_type(d)));
+            *sg_out = vlog_is_signed(d);
+            return;
+         }
+      }
+      *w_out = 1;
+      *sg_out = false;
+      return;
+
+   case V_HIER_REF:
+      if (vlog_has_ref(e)) {
+         vlog_node_t d = canonical_decl(vlog_ref(e));
+         if (d != NULL && vlog_has_type(d)) {
+            *w_out = MAX(1u, vlog_size(vlog_type(d)));
+            *sg_out = vlog_is_signed(d);
+            return;
+         }
+      }
+      *w_out = 1;
+      *sg_out = false;
+      return;
+
+   case V_BIT_SELECT:
+      {
+         vlog_node_t base = vlog_value(e);
+         if (vlog_kind(base) == V_REF && vlog_has_ref(base)) {
+            unpacked_arr_t *ua = env_lookup_unpacked(env, vlog_ref(base));
+            if (ua != NULL && vlog_params(e) == 1) {
+               *w_out = ua->width;
+               *sg_out = ua->is_signed;
+               return;
+            }
+            const int32_t nid = env_lookup_net(env, vlog_ref(base));
+            if (nid >= 0) {
+               const core_net_t *net = &(fc->r->nets.items[core_net_find(fc->r, nid)]);
+               if (net->is_mem) {
+                  if (vlog_params(e) == 1) {
+                     *w_out = net->width;
+                     *sg_out = net->is_signed;
+                     return;
+                  }
+               }
+            }
+         }
+         // Multi-dim packed select or single bit
+         uint32_t bw = 1;
+         bool bsg = false;
+         expr_self_type(fc, env, base, &bw, &bsg);
+         vlog_node_t btype = safe_expr_type(e);
+         if (btype != NULL) {
+            const uint32_t sz = vlog_size(btype);
+            *w_out = sz > 0 ? sz : 1;
+         }
+         else
+            *w_out = 1;
+         *sg_out = false;
+      }
+      return;
+
+   case V_PART_SELECT:
+      {
+         const unsigned rk = vlog_subkind(e);
+         int64_t l = 0, r = 0;
+         uint32_t sel_elems = 1;
+         if (rk == V_RANGE_CONST) {
+            if (blk_eval_const_int(env->bn, vlog_left(e), &l)
+                && blk_eval_const_int(env->bn, vlog_right(e), &r))
+               sel_elems = (uint32_t)(llabs(l - r) + 1);
+         }
+         else if (rk == V_RANGE_POS || rk == V_RANGE_NEG) {
+            if (blk_eval_const_int(env->bn, vlog_right(e), &r) && r > 0)
+               sel_elems = (uint32_t)r;
+         }
+         // Check if base is multi-dim packed (element width > 1)
+         vlog_node_t btype = safe_expr_type(vlog_value(e));
+         uint32_t ew = 1;
+         if (btype != NULL) {
+            btype = unwrap_typedef(btype);
+            if (vlog_kind(btype) == V_DATA_TYPE && vlog_ranges(btype) > 1) {
+               const uint32_t outer = vlog_size(vlog_range(btype, 0));
+               const uint32_t total = vlog_size(btype);
+               if (outer > 0 && total >= outer)
+                  ew = total / outer;
+            }
+         }
+         *w_out = MAX(1u, sel_elems * ew);
+         *sg_out = false;
+      }
+      return;
+
+   case V_MEMBER_REF:
+      {
+         vlog_node_t st = safe_expr_type(vlog_value(e));
+         if (st != NULL) {
+            st = unwrap_typedef(st);
+            if (vlog_kind(st) == V_STRUCT_DECL || vlog_kind(st) == V_UNION_DECL) {
+               vlog_node_t md = vlog_has_ref(e) ? vlog_ref(e) : NULL;
+               if (md == NULL && vlog_has_ident(e)) {
+                  for (unsigned i = 0; i < vlog_decls(st); i++) {
+                     if (vlog_ident(vlog_decl(st, i)) == vlog_ident(e)) {
+                        md = vlog_decl(st, i);
+                        break;
+                     }
+                  }
+               }
+               if (md != NULL && vlog_has_type(md)) {
+                  *w_out = MAX(1u, vlog_size(vlog_type(md)));
+                  *sg_out = vlog_is_signed(md);
+                  return;
+               }
+            }
+         }
+         *w_out = 1;
+         *sg_out = false;
+      }
+      return;
+
+   case V_CONCAT:
+      {
+         uint32_t sum = 0;
+         for (unsigned i = 0; i < vlog_params(e); i++) {
+            uint32_t pw;
+            bool psg;
+            expr_self_type(fc, env, vlog_param(e, i), &pw, &psg);
+            sum += pw;
+         }
+         int64_t rep = 1;
+         if (vlog_has_value(e) && !blk_eval_const_int(env->bn, vlog_value(e), &rep))
+            rep = 1;
+         *w_out = (rep > 0 && sum > 0) ? (uint32_t)(sum * rep) : 1;
+         *sg_out = false;
+      }
+      return;
+
+   case V_UNARY:
+      switch (vlog_subkind(e)) {
+      case V_UNARY_NOT:
+      case V_UNARY_AND:
+      case V_UNARY_OR:
+      case V_UNARY_XOR:
+      case V_UNARY_NAND:
+      case V_UNARY_NOR:
+      case V_UNARY_XNOR:
+         *w_out = 1;
+         *sg_out = false;
+         return;
+      default:
+         expr_self_type(fc, env, vlog_value(e), w_out, sg_out);
+         return;
+      }
+
+   case V_BINARY:
+      switch (vlog_subkind(e)) {
+      case V_BINARY_LOG_EQ:
+      case V_BINARY_LOG_NEQ:
+      case V_BINARY_CASE_EQ:
+      case V_BINARY_CASE_NEQ:
+      case V_BINARY_WILD_EQ:
+      case V_BINARY_WILD_NEQ:
+      case V_BINARY_LOG_OR:
+      case V_BINARY_LOG_AND:
+      case V_BINARY_LT:
+      case V_BINARY_LEQ:
+      case V_BINARY_GT:
+      case V_BINARY_GEQ:
+         *w_out = 1;
+         *sg_out = false;
+         return;
+      case V_BINARY_SHIFT_LL:
+      case V_BINARY_SHIFT_RL:
+      case V_BINARY_SHIFT_LA:
+      case V_BINARY_SHIFT_RA:
+      case V_BINARY_EXP:
+         expr_self_type(fc, env, vlog_left(e), w_out, sg_out);
+         return;
+      default:
+         {
+            uint32_t lw, rw;
+            bool lsg, rsg;
+            expr_self_type(fc, env, vlog_left(e), &lw, &lsg);
+            expr_self_type(fc, env, vlog_right(e), &rw, &rsg);
+            *w_out = MAX(lw, rw);
+            *sg_out = lsg && rsg;
+         }
+         return;
+      }
+
+   case V_COND_EXPR:
+      {
+         uint32_t lw, rw;
+         bool lsg, rsg;
+         expr_self_type(fc, env, vlog_left(e), &lw, &lsg);
+         expr_self_type(fc, env, vlog_right(e), &rw, &rsg);
+         *w_out = MAX(lw, rw);
+         *sg_out = lsg && rsg;
+      }
+      return;
+
+   case V_INSIDE:
+      *w_out = 1;
+      *sg_out = false;
+      return;
+
+   case V_SYS_FCALL:
+      switch (vlog_subkind(e)) {
+      case V_SYSTF_SIGNED:
+         if (vlog_params(e) > 0)
+            expr_self_type(fc, env, vlog_param(e, 0), w_out, sg_out);
+         else
+            *w_out = 1;
+         *sg_out = true;
+         return;
+      case V_SYSTF_UNSIGNED:
+         if (vlog_params(e) > 0)
+            expr_self_type(fc, env, vlog_param(e, 0), w_out, sg_out);
+         else
+            *w_out = 1;
+         *sg_out = false;
+         return;
+      case V_SYSTF_CLOG2:
+      case V_SYSTF_BITS:
+         *w_out = 32;
+         *sg_out = true;
+         return;
+      default:
+         *w_out = 32;
+         *sg_out = false;
+         return;
+      }
+
+   case V_CAST:
+      switch (vlog_subkind(e)) {
+      case V_CAST_SIGN:
+         expr_self_type(fc, env, vlog_value(e), w_out, sg_out);
+         *sg_out = !!(vlog_flags(e) & VLOG_F_SIGNED);
+         return;
+      case V_CAST_WIDTH:
+         {
+            int64_t cw = 1;
+            expr_self_type(fc, env, vlog_value(e), w_out, sg_out);
+            if (blk_eval_const_int(env->bn, vlog_left(e), &cw) && cw > 0)
+               *w_out = (uint32_t)cw;
+         }
+         return;
+      case V_CAST_TYPE:
+      case V_CAST_TYPEREF:
+         if (vlog_has_type(e)) {
+            *w_out = MAX(1u, vlog_size(vlog_type(e)));
+            *sg_out = vlog_is_signed(vlog_type(e));
+            return;
+         }
+         expr_self_type(fc, env, vlog_value(e), w_out, sg_out);
+         return;
+      default:
+         expr_self_type(fc, env, vlog_value(e), w_out, sg_out);
+         return;
+      }
+
+   case V_USER_FCALL:
+      if (vlog_has_ref(e) && vlog_kind(vlog_ref(e)) == V_FUNC_DECL) {
+         vlog_node_t fn = vlog_ref(e);
+         if (vlog_has_type(fn)) {
+            *w_out = MAX(1u, vlog_size(vlog_type(fn)));
+            *sg_out = vlog_is_signed(fn);
+            return;
+         }
+      }
+      *w_out = 32;
+      *sg_out = false;
+      return;
+
+   case V_PREFIX:
+   case V_POSTFIX:
+      expr_self_type(fc, env, vlog_target(e), w_out, sg_out);
+      return;
+
+   default:
+      *w_out = 1;
+      *sg_out = false;
+      return;
+   }
+}
+
+// Compute LSB bit offset (either static or dynamic vertex) for a packed select
+// step on a value of `cur_w` bits and type `cur_type`.
+static bool compute_packed_index(flat_ctx_t *fc, blk_env_t *env,
+                                 ssa_state_t *ssa, vlog_node_t idx_expr,
+                                 int64_t dl, int64_t dr, uint32_t dsz,
+                                 uint32_t elem_w,
+                                 bool *is_static, uint32_t *static_off,
+                                 int32_t *dyn_off_v)
+{
+   int64_t iv;
+   if (blk_eval_const_int(env->bn, idx_expr, &iv)) {
+      const int64_t pos = (dl >= dr) ? (iv - dr) : (dr - iv);
+      if (pos >= 0 && (uint64_t)pos < dsz) {
+         *is_static = true;
+         *static_off = (uint32_t)pos * elem_w;
+         *dyn_off_v = -1;
+         return true;
+      }
+      // Out-of-bounds static index -> dynamic/X path
+      *is_static = true;
+      *static_off = UINT32_MAX;
+      *dyn_off_v = -1;
+      return true;
+   }
+
+   // Try lowering idx_expr — might fold to const via SSA loop variable!
+   uint32_t iw;
+   bool isg;
+   expr_self_type(fc, env, idx_expr, &iw, &isg);
+   const int32_t iv_v = lower_expr(fc, env, ssa, idx_expr, iw, isg);
+   uint64_t ca, cb;
+   if (vert_is_const1(fc, iv_v, &ca, &cb) && cb == 0) {
+      const int64_t civ = isg ? sext64(ca, iw) : (int64_t)ca;
+      const int64_t pos = (dl >= dr) ? (civ - dr) : (dr - civ);
+      if (pos >= 0 && (uint64_t)pos < dsz) {
+         *is_static = true;
+         *static_off = (uint32_t)pos * elem_w;
+         *dyn_off_v = -1;
+         return true;
+      }
+      *is_static = true;
+      *static_off = UINT32_MAX;
+      *dyn_off_v = -1;
+      return true;
+   }
+
+   // Dynamic bit offset: pos = (dl >= dr) ? (idx - dr) : (dr - idx); off = pos * elem_w
+   const uint32_t calc_w = MAX(iw, 32u);
+   int32_t idx32 = emit_resize(fc, iv_v, calc_w, isg);
+   int32_t pos_v;
+   if (dl >= dr) {
+      if (dr == 0)
+         pos_v = idx32;
+      else
+         pos_v = emit_binary(fc, CORE_OP_SUB, idx32,
+                             emit_const_u64(fc, calc_w, (uint64_t)dr, 0, true),
+                             calc_w, true);
+   }
+   else {
+      pos_v = emit_binary(fc, CORE_OP_SUB,
+                          emit_const_u64(fc, calc_w, (uint64_t)dr, 0, true),
+                          idx32, calc_w, true);
+   }
+   if (elem_w > 1)
+      pos_v = emit_binary(fc, CORE_OP_MUL, pos_v,
+                          emit_const_u64(fc, calc_w, elem_w, 0, false),
+                          calc_w, false);
+   *is_static = false;
+   *static_off = 0;
+   *dyn_off_v = pos_v;
+   return true;
+}
+
+static int32_t lower_select_read(flat_ctx_t *fc, blk_env_t *env,
+                                 ssa_state_t *ssa, vlog_node_t e)
+{
+   vlog_node_t steps[16];
+   int nsteps = 0;
+   vlog_node_t cur = e;
+   while (cur != NULL && (vlog_kind(cur) == V_BIT_SELECT
+                          || vlog_kind(cur) == V_PART_SELECT
+                          || vlog_kind(cur) == V_MEMBER_REF)) {
+      if (nsteps >= 16)
+         return emit_opaque(fc, 1, "deep select", e, env->bn->block);
+      steps[nsteps++] = cur;
+      cur = vlog_value(cur);
+   }
+
+   int32_t base_v = -1;
+   uint32_t cur_w = 1;
+   vlog_node_t cur_type = NULL;
+   int32_t mem_id = -1;
+   unpacked_arr_t *ua = NULL;
+   unsigned packed_dim = 0;
+
+   // Check if base is an unpacked 1D memory or scalarised unpacked array
+   if (cur != NULL && vlog_kind(cur) == V_REF && vlog_has_ref(cur)) {
+      ua = env_lookup_unpacked(env, vlog_ref(cur));
+      if (ua != NULL) {
+         cur_w = ua->width;
+         cur_type = unwrap_typedef(vlog_type(ua->decl));
+      }
+      else {
+         const int32_t nid = env_lookup_net(env, vlog_ref(cur));
+         if (nid >= 0) {
+            const int32_t c_nid = core_net_find(fc->r, nid);
+            const core_net_t *net = &(fc->r->nets.items[c_nid]);
+            if (net->is_mem) {
+               mem_id = c_nid;
+               cur_w = net->width;
+               cur_type = unwrap_typedef(vlog_type(net->decl));
+            }
+            else {
+               base_v = ssa_read(fc, ssa, c_nid);
+               cur_w = net->width;
+               cur_type = unwrap_typedef(vlog_type(net->decl));
+            }
+         }
+         else {
+            const int32_t lid = lookup_local_id(fc, vlog_ref(cur));
+            if (lid < 0) {
+               base_v = ssa_read(fc, ssa, lid);
+               cur_w = fc->locals.items[-lid - 1].width;
+               vlog_node_t ldecl = fc->locals.items[-lid - 1].decl;
+               if (vlog_has_type(ldecl))
+                  cur_type = unwrap_typedef(vlog_type(ldecl));
+            }
+         }
+      }
+   }
+
+   if (base_v < 0 && mem_id < 0 && ua == NULL) {
+      uint32_t bw;
+      bool bsg;
+      expr_self_type(fc, env, cur, &bw, &bsg);
+      base_v = lower_expr(fc, env, ssa, cur, bw, bsg);
+      cur_w = fc->r->verts.items[base_v].width;
+      cur_type = safe_expr_type(cur);
+   }
+
+   for (int si = nsteps - 1; si >= 0; si--) {
+      vlog_node_t step = steps[si];
+      cur_type = unwrap_typedef(cur_type);
+      const vlog_kind_t sk = vlog_kind(step);
+
+      if (sk == V_BIT_SELECT) {
+         for (unsigned p = 0; p < vlog_params(step); p++) {
+            vlog_node_t idx_e = vlog_param(step, p);
+            if (ua != NULL) {
+               int64_t iv;
+               bool is_st = blk_eval_const_int(env->bn, idx_e, &iv);
+               int32_t idx_v = -1;
+               if (!is_st) {
+                  uint32_t iw;
+                  bool isg;
+                  expr_self_type(fc, env, idx_e, &iw, &isg);
+                  idx_v = lower_expr(fc, env, ssa, idx_e, iw, isg);
+                  uint64_t ca, cb;
+                  if (vert_is_const1(fc, idx_v, &ca, &cb) && cb == 0) {
+                     iv = isg ? sext64(ca, iw) : (int64_t)ca;
+                     is_st = true;
+                  }
+               }
+               if (is_st) {
+                  const int64_t ep = iv - ua->lo;
+                  if (ep < 0 || (uint64_t)ep >= ua->depth)
+                     base_v = emit_const_fill(fc, ua->width, UINT64_MAX, UINT64_MAX);
+                  else
+                     base_v = ssa_read(fc, ssa,
+                                       core_net_find(fc->r, ua->base_net_id + (int32_t)ep));
+               }
+               else {
+                  // Dynamic read of scalarised unpacked array -> CASE_SEL
+                  const uint32_t iw = fc->r->verts.items[idx_v].width;
+                  const bool isg = fc->r->verts.items[idx_v].is_signed;
+                  const int32_t def_x = emit_const_fill(fc, ua->width,
+                                                        UINT64_MAX, UINT64_MAX);
+                  A(int32_t) preds = AINIT;
+                  A(int32_t) vals = AINIT;
+                  ARESERVE(preds, ua->depth);
+                  ARESERVE(vals, ua->depth);
+                  for (uint32_t k = 0; k < ua->depth; k++) {
+                     const int32_t kv = emit_const_u64(fc, iw,
+                                                       (uint64_t)(ua->lo + (int64_t)k),
+                                                       0, isg);
+                     APUSH(preds, emit_binary(fc, CORE_OP_EQ, idx_v, kv, 1, isg));
+                     APUSH(vals, ssa_read(fc, ssa,
+                                          core_net_find(fc->r, ua->base_net_id + (int32_t)k)));
+                  }
+                  const int32_t cid = alloc_vert(fc, CORE_OP_CASE_SEL,
+                                                 ua->width, ua->is_signed, false);
+                  core_vert_t *cv = &(fc->r->verts.items[cid]);
+                  cv->arg_off = fc->r->arg_pool.count;
+                  cv->nargs = 1 + 2 * ua->depth;
+                  APUSH(fc->r->arg_pool, def_x);
+                  for (uint32_t k = 0; k < ua->depth; k++) {
+                     APUSH(fc->r->arg_pool, preds.items[k]);
+                     APUSH(fc->r->arg_pool, vals.items[k]);
+                  }
+                  ACLEAR(preds);
+                  ACLEAR(vals);
+                  base_v = cid;
+               }
+               ua = NULL;
+               continue;
+            }
+            if (mem_id >= 0) {
+               const core_net_t *mem = &(fc->r->nets.items[mem_id]);
+               uint32_t iw;
+               bool isg;
+               expr_self_type(fc, env, idx_e, &iw, &isg);
+               int32_t addr_v = lower_expr(fc, env, ssa, idx_e, iw, isg);
+               if (mem->mem_lo != 0) {
+                  const uint32_t aw = MAX(iw, 32u);
+                  addr_v = emit_binary(fc, CORE_OP_SUB,
+                                       emit_resize(fc, addr_v, aw, isg),
+                                       emit_const_u64(fc, aw, (uint64_t)mem->mem_lo, 0, true),
+                                       aw, true);
+               }
+               base_v = emit_mem_rd(fc, mem_id, addr_v);
+               mem_id = -1;
+               continue;
+            }
+
+            int64_t dl = (int64_t)cur_w - 1, dr = 0;
+            uint32_t dsz = cur_w;
+            if (cur_type != NULL && vlog_kind(cur_type) == V_DATA_TYPE
+                && packed_dim < vlog_ranges(cur_type)) {
+               vlog_node_t r = vlog_range(cur_type, packed_dim);
+               dsz = vlog_size(r);
+               vlog_bounds(r, &dl, &dr);
+               packed_dim++;
+            }
+            else
+               packed_dim++;
+
+            const uint32_t ew = (dsz > 0 && cur_w >= dsz) ? (cur_w / dsz) : 1;
+            bool is_st = false;
+            uint32_t st_off = 0;
+            int32_t dyn_off = -1;
+            compute_packed_index(fc, env, ssa, idx_e, dl, dr, dsz, ew,
+                                 &is_st, &st_off, &dyn_off);
+            if (is_st) {
+               if (st_off == UINT32_MAX)
+                  base_v = emit_const_fill(fc, ew, UINT64_MAX, UINT64_MAX);
+               else
+                  base_v = emit_extract(fc, base_v, st_off, ew);
+            }
+            else {
+               const int32_t id = alloc_vert(fc, CORE_OP_DYN_EXTRACT, ew,
+                                             false, false);
+               fc->r->verts.items[id].a = base_v;
+               fc->r->verts.items[id].b = dyn_off;
+               base_v = id;
+            }
+            cur_w = ew;
+         }
+      }
+      else if (sk == V_PART_SELECT) {
+         if (mem_id >= 0)
+            return emit_opaque(fc, 1, "unpacked part select", step, env->bn->block);
+
+         int64_t dl = (int64_t)cur_w - 1, dr = 0;
+         uint32_t dsz = cur_w;
+         if (cur_type != NULL && vlog_kind(cur_type) == V_DATA_TYPE
+             && packed_dim < vlog_ranges(cur_type)) {
+            vlog_node_t r = vlog_range(cur_type, packed_dim);
+            dsz = vlog_size(r);
+            vlog_bounds(r, &dl, &dr);
+         }
+         const uint32_t ew = (dsz > 0 && cur_w >= dsz) ? (cur_w / dsz) : 1;
+         const unsigned rk = vlog_subkind(step);
+
+         if (rk == V_RANGE_CONST) {
+            int64_t sl = 0, sr = 0;
+            if (!blk_eval_const_int(env->bn, vlog_left(step), &sl)
+                || !blk_eval_const_int(env->bn, vlog_right(step), &sr))
+               return emit_opaque(fc, 1, "non-const range", step, env->bn->block);
+            const int64_t p0 = (dl >= dr) ? (sl - dr) : (dr - sl);
+            const int64_t p1 = (dl >= dr) ? (sr - dr) : (dr - sr);
+            const int64_t plo = MIN(p0, p1), phi = MAX(p0, p1);
+            const uint32_t sw = (uint32_t)(phi - plo + 1) * ew;
+            if (plo < 0 || (uint64_t)phi >= dsz)
+               base_v = emit_const_fill(fc, sw, UINT64_MAX, UINT64_MAX);
+            else
+               base_v = emit_extract(fc, base_v, (uint32_t)plo * ew, sw);
+            cur_w = sw;
+         }
+         else if (rk == V_RANGE_POS || rk == V_RANGE_NEG) {
+            int64_t sw_elems = 1;
+            if (!blk_eval_const_int(env->bn, vlog_right(step), &sw_elems)
+                || sw_elems <= 0)
+               return emit_opaque(fc, 1, "non-const indexed width", step,
+                                  env->bn->block);
+            const uint32_t sw = (uint32_t)sw_elems * ew;
+            bool is_st = false;
+            uint32_t st_off = 0;
+            int32_t dyn_off = -1;
+            compute_packed_index(fc, env, ssa, vlog_left(step), dl, dr, dsz, ew,
+                                 &is_st, &st_off, &dyn_off);
+            // Adjust for ascending/descending +: / -:
+            const bool need_sub = (rk == V_RANGE_NEG && dl >= dr)
+               || (rk == V_RANGE_POS && dl < dr);
+            if (is_st) {
+               if (st_off == UINT32_MAX)
+                  base_v = emit_const_fill(fc, sw, UINT64_MAX, UINT64_MAX);
+               else {
+                  const int64_t lo = need_sub
+                     ? ((int64_t)st_off - (int64_t)(sw_elems - 1) * ew)
+                     : (int64_t)st_off;
+                  if (lo < 0 || (uint64_t)lo + sw > cur_w)
+                     base_v = emit_const_fill(fc, sw, UINT64_MAX, UINT64_MAX);
+                  else
+                     base_v = emit_extract(fc, base_v, (uint32_t)lo, sw);
+               }
+            }
+            else {
+               if (need_sub && sw_elems > 1) {
+                  const uint32_t ow = fc->r->verts.items[dyn_off].width;
+                  dyn_off = emit_binary(fc, CORE_OP_SUB, dyn_off,
+                                        emit_const_u64(fc, ow,
+                                                       (uint64_t)(sw_elems - 1) * ew,
+                                                       0, true),
+                                        ow, true);
+               }
+               const int32_t id = alloc_vert(fc, CORE_OP_DYN_EXTRACT, sw,
+                                             false, false);
+               fc->r->verts.items[id].a = base_v;
+               fc->r->verts.items[id].b = dyn_off;
+               base_v = id;
+            }
+            cur_w = sw;
+         }
+         else
+            return emit_opaque(fc, 1, "unknown part select", step, env->bn->block);
+         packed_dim++;
+      }
+      else if (sk == V_MEMBER_REF) {
+         if (cur_type == NULL || (vlog_kind(cur_type) != V_STRUCT_DECL
+                                  && vlog_kind(cur_type) != V_UNION_DECL))
+            return emit_opaque(fc, 1, "non-struct member", step, env->bn->block);
+         vlog_node_t md = vlog_has_ref(step) ? vlog_ref(step) : NULL;
+         if (md == NULL && vlog_has_ident(step)) {
+            for (unsigned i = 0; i < vlog_decls(cur_type); i++) {
+               if (vlog_ident(vlog_decl(cur_type, i)) == vlog_ident(step)) {
+                  md = vlog_decl(cur_type, i);
+                  break;
+               }
+            }
+         }
+         if (md == NULL || !vlog_has_type(md))
+            return emit_opaque(fc, 1, "missing struct member", step, env->bn->block);
+         const uint32_t mw = MAX(1u, vlog_size(vlog_type(md)));
+         const uint32_t moff_msb = vlog_kind(cur_type) == V_UNION_DECL
+            ? 0 : vlog_packed_offset(cur_type, md);
+         const uint32_t moff_lsb = cur_w >= moff_msb + mw
+            ? (cur_w - (moff_msb + mw)) : 0;
+         base_v = emit_extract(fc, base_v, moff_lsb, mw);
+         cur_w = mw;
+         cur_type = vlog_type(md);
+         packed_dim = 0;
+      }
+   }
+
+   if (base_v < 0)
+      return emit_opaque(fc, cur_w, "incomplete mem select", e, env->bn->block);
+   return base_v;
+}
+
+static int32_t lower_user_fcall(flat_ctx_t *fc, blk_env_t *env,
+                                ssa_state_t *ssa, vlog_node_t call)
+{
+   if (!vlog_has_ref(call) || vlog_kind(vlog_ref(call)) != V_FUNC_DECL)
+      return emit_opaque(fc, 32, "unknown fcall", call, env->bn->block);
+
+   vlog_node_t fn = vlog_ref(call);
+   if (fc->func_depth >= CORE_MAX_FUNC_DEPTH)
+      return emit_opaque(fc, 32, "func depth limit", call, env->bn->block);
+
+   for (unsigned i = 0; i < fc->func_depth; i++) {
+      if (fc->active_funcs[i] == fn)
+         return emit_opaque(fc, 32, "recursive func", call, env->bn->block);
+   }
+
+   // Check ports are pure input
+   const unsigned nports = vlog_ports(fn);
+   for (unsigned i = 0; i < nports; i++) {
+      vlog_node_t p = vlog_port(fn, i);
+      if (vlog_kind(p) == V_TF_PORT_DECL && vlog_subkind(p) != V_PORT_INPUT)
+         return emit_opaque(fc, 32, "non-input func port", call, env->bn->block);
+   }
+
+   const uint32_t ret_w = vlog_has_type(fn) ? MAX(1u, vlog_size(vlog_type(fn))) : 32;
+   const bool ret_sg = vlog_is_signed(fn);
+   const bool ret_2s = vlog_has_type(fn) ? vlog_is_two_state(vlog_type(fn)) : false;
+
+   // Evaluate arguments in caller SSA state before switching local scope
+   A(int32_t) arg_vals = AINIT;
+   const unsigned nargs = vlog_params(call);
+   for (unsigned i = 0; i < nports; i++) {
+      vlog_node_t p = vlog_port(fn, i);
+      const uint32_t pw = vlog_has_type(p) ? MAX(1u, vlog_size(vlog_type(p))) : 32;
+      const bool psg = vlog_is_signed(p);
+      int32_t av;
+      if (i < nargs && vlog_kind(vlog_param(call, i)) != V_EMPTY)
+         av = lower_expr(fc, env, ssa, vlog_param(call, i), pw, psg);
+      else if (vlog_has_value(p))
+         av = lower_expr(fc, env, ssa, vlog_value(p), pw, psg);
+      else
+         av = emit_const_fill(fc, pw, UINT64_MAX, UINT64_MAX);
+      av = emit_resize(fc, av, pw, psg);
+      APUSH(arg_vals, av);
+   }
+
+   // Save caller local map & create fresh local scope for function
+   hash_t *saved_local_map = fc->local_map;
+   const int32_t saved_ret_id = fc->cur_func_ret_id;
+   fc->local_map = hash_new(16);
+   fc->active_funcs[fc->func_depth++] = fn;
+
+   ssa_state_t fssa = { .is_seq = false, .path_cond_v = -1 };
+
+   // Return variable bound to fn itself
+   const int32_t ret_lid = add_local_var(fc, fn, ret_w, ret_sg, ret_2s);
+   fc->cur_func_ret_id = ret_lid;
+
+   // Bind ports
+   for (unsigned i = 0; i < nports; i++) {
+      vlog_node_t p = vlog_port(fn, i);
+      const uint32_t pw = vlog_has_type(p) ? MAX(1u, vlog_size(vlog_type(p))) : 32;
+      const bool psg = vlog_is_signed(p);
+      const bool p2s = vlog_has_type(p) ? vlog_is_two_state(vlog_type(p)) : false;
+      const int32_t plid = add_local_var(fc, p, pw, psg, p2s);
+      ssa_write(fc, &fssa, plid, arg_vals.items[i], false);
+   }
+   ACLEAR(arg_vals);
+
+   // Bind local decls
+   for (unsigned i = 0; i < vlog_decls(fn); i++) {
+      vlog_node_t d = vlog_decl(fn, i);
+      if (vlog_kind(d) == V_VAR_DECL) {
+         const uint32_t dw = vlog_has_type(d) ? MAX(1u, vlog_size(vlog_type(d))) : 32;
+         const bool dsg = vlog_is_signed(d);
+         const bool d2s = vlog_has_type(d) ? vlog_is_two_state(vlog_type(d)) : false;
+         const int32_t dlid = add_local_var(fc, d, dw, dsg, d2s);
+         if (vlog_has_value(d)) {
+            int32_t iv = lower_expr(fc, env, &fssa, vlog_value(d), dw, dsg);
+            ssa_write(fc, &fssa, dlid, iv, false);
+         }
+      }
+   }
+
+   for (unsigned i = 0; i < vlog_stmts(fn) && !fssa.returned; i++)
+      lower_stmt(fc, env, &fssa, vlog_stmt(fn, i));
+
+   const int32_t res = ssa_read(fc, &fssa, ret_lid);
+   ssa_free(&fssa);
+   hash_free(fc->local_map);
+   fc->local_map = saved_local_map;
+   fc->cur_func_ret_id = saved_ret_id;
+   fc->func_depth--;
+   return emit_resize(fc, res, ret_w, ret_sg);
+}
+
+static int32_t lower_expr(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
+                          vlog_node_t e, uint32_t ctx_w, bool ctx_signed)
+{
+   if (e == NULL)
+      return emit_const_fill(fc, MAX(1u, ctx_w), 0, 0);
+
+   const vlog_kind_t k = vlog_kind(e);
+   switch (k) {
+   case V_NUMBER:
+   case V_STRING:
+      {
+         int32_t v = emit_const_number(fc, vlog_number(e));
+         if (ctx_w > 0)
+            v = emit_resize(fc, v, ctx_w,
+                            ctx_signed && fc->r->verts.items[v].is_signed);
+         return v;
+      }
+
+   case V_REF:
+      if (!vlog_has_ref(e))
+         return emit_opaque(fc, MAX(1u, ctx_w), "unresolved ref", e, env->bn->block);
+      {
+         vlog_node_t d = vlog_ref(e);
+         int32_t v = -1;
+         const int32_t lid = lookup_local_id(fc, d);
+         if (lid < 0)
+            v = ssa_read(fc, ssa, lid);
+         else {
+            const_val_t *cv = env_lookup_const(env, d);
+            if (cv != NULL) {
+               if (cv->nwords == 1)
+                  v = emit_const_u64(fc, cv->width, cv->a_inline, cv->b_inline,
+                                     cv->is_signed);
+               else
+                  v = emit_const_words(fc, cv->width, cv->a_wide, cv->b_wide,
+                                       cv->is_signed);
+            }
+            else {
+               const int32_t nid = env_lookup_net(env, d);
+               if (nid >= 0)
+                  v = ssa_read(fc, ssa, core_net_find(fc->r, nid));
+               else if ((vlog_kind(d) == V_LOCALPARAM
+                         || vlog_kind(d) == V_PARAM_DECL
+                         || vlog_kind(d) == V_ENUM_NAME)
+                        && vlog_has_value(d)) {
+                  uint32_t pw;
+                  bool psg;
+                  expr_self_type(fc, env, e, &pw, &psg);
+                  v = lower_expr(fc, env, ssa, vlog_value(d), pw, psg);
+               }
+               else {
+                  int64_t iv;
+                  if (blk_eval_const_int(env->bn, e, &iv))
+                     v = emit_const_u64(fc, 32, (uint64_t)iv, 0, true);
+                  else
+                     return emit_opaque(fc, MAX(1u, ctx_w), "unknown ref", e,
+                                        env->bn->block);
+               }
+            }
+         }
+         if (ctx_w > 0)
+            v = emit_resize(fc, v, ctx_w,
+                            ctx_signed && fc->r->verts.items[v].is_signed);
+         return v;
+      }
+
+   case V_HIER_REF:
+      {
+         blk_node_t *tbn = resolve_hier_target(fc->idx, env->bn, e);
+         vlog_node_t tdecl = vlog_has_ref(e) ? canonical_decl(vlog_ref(e)) : NULL;
+         if (tbn != NULL && tdecl != NULL) {
+            blk_env_t *tenv = hash_get(fc->bn_to_env, tbn);
+            if (tenv != NULL) {
+               const int32_t nid = env_lookup_net(tenv, tdecl);
+               if (nid >= 0) {
+                  int32_t v = ssa_read(fc, ssa, core_net_find(fc->r, nid));
+                  if (ctx_w > 0)
+                     v = emit_resize(fc, v, ctx_w,
+                                     ctx_signed && fc->r->verts.items[v].is_signed);
+                  return v;
+               }
+            }
+         }
+         return emit_opaque(fc, MAX(1u, ctx_w), "hier ref", e, env->bn->block);
+      }
+
+   case V_BIT_SELECT:
+   case V_PART_SELECT:
+   case V_MEMBER_REF:
+      {
+         int32_t v = lower_select_read(fc, env, ssa, e);
+         if (ctx_w > 0)
+            v = emit_resize(fc, v, ctx_w,
+                            ctx_signed && fc->r->verts.items[v].is_signed);
+         return v;
+      }
+
+   case V_CONCAT:
+      {
+         int64_t rep = 1;
+         if (vlog_has_value(e)) {
+            if (!blk_eval_const_int(env->bn, vlog_value(e), &rep) || rep < 0)
+               return emit_opaque(fc, MAX(1u, ctx_w), "non-const replication", e,
+                                  env->bn->block);
+            if (rep == 0)
+               return emit_const_u64(fc, MAX(1u, ctx_w), 0, 0, false);
+         }
+
+         const unsigned np = vlog_params(e);
+         A(int32_t) elems = AINIT;
+         for (unsigned i = 0; i < np; i++) {
+            vlog_node_t p = vlog_param(e, i);
+            // Skip zero-replication nested concats
+            if (vlog_kind(p) == V_CONCAT && vlog_has_value(p)) {
+               int64_t inner_rep = 1;
+               if (blk_eval_const_int(env->bn, vlog_value(p), &inner_rep)
+                   && inner_rep == 0)
+                  continue;
+            }
+            uint32_t pw;
+            bool psg;
+            expr_self_type(fc, env, p, &pw, &psg);
+            int32_t pv = lower_expr(fc, env, ssa, p, pw, psg);
+            APUSH(elems, pv);
+         }
+
+         int32_t v;
+         if (elems.count == 0) {
+            v = fc->v_const0_1;
+         }
+         else if (rep == 1) {
+            v = emit_concat(fc, elems.items, elems.count);
+         }
+         else if (elems.count == 1 && fc->r->verts.items[elems.items[0]].width == 1) {
+            // {N{1-bit x}} is exact 4-state SEXT(x, N)!
+            v = emit_resize(fc, elems.items[0], (uint32_t)rep, true);
+         }
+         else {
+            const int32_t inner = emit_concat(fc, elems.items, elems.count);
+            A(int32_t) rep_args = AINIT;
+            ARESERVE(rep_args, (unsigned)rep);
+            for (int64_t r = 0; r < rep; r++)
+               APUSH(rep_args, inner);
+            v = emit_concat(fc, rep_args.items, rep_args.count);
+            ACLEAR(rep_args);
+         }
+         ACLEAR(elems);
+
+         if (ctx_w > 0)
+            v = emit_resize(fc, v, ctx_w, false);
+         return v;
+      }
+
+   case V_UNARY:
+      {
+         const vlog_unary_t uop = vlog_subkind(e);
+         uint32_t sw;
+         bool ssg;
+         expr_self_type(fc, env, vlog_value(e), &sw, &ssg);
+
+         switch (uop) {
+         case V_UNARY_NOT:
+         case V_UNARY_AND:
+         case V_UNARY_OR:
+         case V_UNARY_XOR:
+         case V_UNARY_NAND:
+         case V_UNARY_NOR:
+         case V_UNARY_XNOR:
+            {
+               const int32_t av = lower_expr(fc, env, ssa, vlog_value(e), sw, ssg);
+               core_op_t op;
+               switch (uop) {
+               case V_UNARY_NOT:  op = CORE_OP_LNOT; break;
+               case V_UNARY_AND:  op = CORE_OP_RED_AND; break;
+               case V_UNARY_OR:   op = CORE_OP_RED_OR; break;
+               case V_UNARY_XOR:  op = CORE_OP_RED_XOR; break;
+               case V_UNARY_NAND: op = CORE_OP_RED_NAND; break;
+               case V_UNARY_NOR:  op = CORE_OP_RED_NOR; break;
+               default:           op = CORE_OP_RED_XNOR; break;
+               }
+               int32_t v = emit_unary(fc, op, av, 1, false);
+               if (ctx_w > 1)
+                  v = emit_resize(fc, v, ctx_w, false);
+               return v;
+            }
+         case V_UNARY_IDENTITY:
+            {
+               const uint32_t tw = MAX(sw, ctx_w);
+               const bool sg = ctx_w > 0 ? ctx_signed : ssg;
+               return lower_expr(fc, env, ssa, vlog_value(e), tw, sg);
+            }
+         case V_UNARY_BITNEG:
+         case V_UNARY_NEG:
+            {
+               const uint32_t tw = MAX(sw, ctx_w);
+               const bool sg = ctx_w > 0 ? ctx_signed : ssg;
+               const int32_t av = lower_expr(fc, env, ssa, vlog_value(e), tw, sg);
+               return emit_unary(fc, uop == V_UNARY_BITNEG ? CORE_OP_NOT
+                                                           : CORE_OP_NEG,
+                                 av, tw, sg);
+            }
+         default:
+            return emit_opaque(fc, MAX(1u, ctx_w), "unknown unary", e,
+                               env->bn->block);
+         }
+      }
+
+   case V_BINARY:
+      {
+         const vlog_binary_t bop = vlog_subkind(e);
+         uint32_t lw, rw;
+         bool lsg, rsg;
+         expr_self_type(fc, env, vlog_left(e), &lw, &lsg);
+         expr_self_type(fc, env, vlog_right(e), &rw, &rsg);
+
+         // Logical operators: both operands self-determined
+         if (bop == V_BINARY_LOG_AND || bop == V_BINARY_LOG_OR) {
+            const int32_t lv = lower_expr(fc, env, ssa, vlog_left(e), lw, lsg);
+            const int32_t rv = lower_expr(fc, env, ssa, vlog_right(e), rw, rsg);
+            int32_t v = emit_binary(fc, bop == V_BINARY_LOG_AND
+                                    ? CORE_OP_LAND : CORE_OP_LOR,
+                                    lv, rv, 1, false);
+            if (ctx_w > 1)
+               v = emit_resize(fc, v, ctx_w, false);
+            return v;
+         }
+
+         // Comparison operators: operands sized to MAX(lw, rw), result 1-bit
+         switch (bop) {
+         case V_BINARY_LOG_EQ:
+         case V_BINARY_LOG_NEQ:
+         case V_BINARY_CASE_EQ:
+         case V_BINARY_CASE_NEQ:
+         case V_BINARY_WILD_EQ:
+         case V_BINARY_WILD_NEQ:
+         case V_BINARY_LT:
+         case V_BINARY_LEQ:
+         case V_BINARY_GT:
+         case V_BINARY_GEQ:
+            {
+               const uint32_t cw = MAX(lw, rw);
+               const bool csg = lsg && rsg;
+               const int32_t lv = lower_expr(fc, env, ssa, vlog_left(e), cw, csg);
+               const int32_t rv = lower_expr(fc, env, ssa, vlog_right(e), cw, csg);
+               int32_t v;
+               if (bop == V_BINARY_WILD_EQ || bop == V_BINARY_WILD_NEQ) {
+                  v = emit_case_match(fc, lv, rv, V_CASE_Z);
+                  if (bop == V_BINARY_WILD_NEQ)
+                     v = emit_unary(fc, CORE_OP_LNOT, v, 1, false);
+               }
+               else {
+                  core_op_t op;
+                  switch (bop) {
+                  case V_BINARY_LOG_EQ:   op = CORE_OP_EQ; break;
+                  case V_BINARY_LOG_NEQ:  op = CORE_OP_NEQ; break;
+                  case V_BINARY_CASE_EQ:  op = CORE_OP_CEQ; break;
+                  case V_BINARY_CASE_NEQ: op = CORE_OP_CNEQ; break;
+                  case V_BINARY_LT:       op = CORE_OP_LT; break;
+                  case V_BINARY_LEQ:      op = CORE_OP_LE; break;
+                  case V_BINARY_GT:       op = CORE_OP_GT; break;
+                  default:                op = CORE_OP_GE; break;
+                  }
+                  v = emit_binary(fc, op, lv, rv, 1, csg);
+               }
+               if (ctx_w > 1)
+                  v = emit_resize(fc, v, ctx_w, false);
+               return v;
+            }
+         default:
+            break;
+         }
+
+         // Shifts: left context-determined, right self-determined unsigned
+         if (bop == V_BINARY_SHIFT_LL || bop == V_BINARY_SHIFT_RL
+             || bop == V_BINARY_SHIFT_LA || bop == V_BINARY_SHIFT_RA) {
+            const uint32_t tw = MAX(lw, ctx_w);
+            const bool sg = (bop == V_BINARY_SHIFT_RA)
+               ? (ctx_w > 0 ? ctx_signed : lsg) : false;
+            const int32_t lv = lower_expr(fc, env, ssa, vlog_left(e), tw, sg);
+            const int32_t rv = lower_expr(fc, env, ssa, vlog_right(e), rw, false);
+            core_op_t op;
+            if (bop == V_BINARY_SHIFT_LL || bop == V_BINARY_SHIFT_LA)
+               op = CORE_OP_SHL;
+            else if (bop == V_BINARY_SHIFT_RA && sg)
+               op = CORE_OP_ASHR;
+            else
+               op = CORE_OP_SHR;
+            return emit_binary(fc, op, lv, rv, tw, sg);
+         }
+
+         // Power
+         if (bop == V_BINARY_EXP) {
+            const uint32_t tw = MAX(lw, ctx_w);
+            const int32_t lv = lower_expr(fc, env, ssa, vlog_left(e), tw, lsg);
+            const int32_t rv = lower_expr(fc, env, ssa, vlog_right(e), rw, rsg);
+            uint64_t la, lb, ra, rb;
+            if (vert_is_const1(fc, lv, &la, &lb) && lb == 0 && la == 2) {
+               const int32_t one = emit_const_u64(fc, tw, 1, 0, false);
+               return emit_binary(fc, CORE_OP_SHL, one, rv, tw, false);
+            }
+            if (vert_is_const1(fc, lv, &la, &lb)
+                && vert_is_const1(fc, rv, &ra, &rb)
+                && lb == 0 && rb == 0 && tw <= 64) {
+               uint64_t res = 1, base = la, exp = ra;
+               while (exp > 0) {
+                  if (exp & 1) res *= base;
+                  base *= base;
+                  exp >>= 1;
+               }
+               return emit_const_u64(fc, tw, res, 0, lsg);
+            }
+            return emit_opaque(fc, tw, "dynamic exp", e, env->bn->block);
+         }
+
+         // Arithmetic & Bitwise: context-determined
+         const uint32_t tw = MAX(MAX(lw, rw), ctx_w);
+         const bool sg = ctx_w > 0 ? ctx_signed : (lsg && rsg);
+         const int32_t lv = lower_expr(fc, env, ssa, vlog_left(e), tw, sg);
+         const int32_t rv = lower_expr(fc, env, ssa, vlog_right(e), tw, sg);
+
+         core_op_t op;
+         switch (bop) {
+         case V_BINARY_AND:    op = CORE_OP_AND; break;
+         case V_BINARY_OR:     op = CORE_OP_OR; break;
+         case V_BINARY_XOR:    op = CORE_OP_XOR; break;
+         case V_BINARY_XNOR:   op = CORE_OP_XNOR; break;
+         case V_BINARY_NAND:
+            return emit_unary(fc, CORE_OP_NOT,
+                              emit_binary(fc, CORE_OP_AND, lv, rv, tw, sg),
+                              tw, sg);
+         case V_BINARY_NOR:
+            return emit_unary(fc, CORE_OP_NOT,
+                              emit_binary(fc, CORE_OP_OR, lv, rv, tw, sg),
+                              tw, sg);
+         case V_BINARY_PLUS:   op = CORE_OP_ADD; break;
+         case V_BINARY_MINUS:  op = CORE_OP_SUB; break;
+         case V_BINARY_TIMES:  op = CORE_OP_MUL; break;
+         case V_BINARY_DIVIDE: op = CORE_OP_DIV; break;
+         case V_BINARY_MOD:    op = CORE_OP_MOD; break;
+         default:
+            return emit_opaque(fc, tw, "unknown binary", e, env->bn->block);
+         }
+         return emit_binary(fc, op, lv, rv, tw, sg);
+      }
+
+   case V_COND_EXPR:
+      {
+         uint32_t cw, lw, rw;
+         bool csg, lsg, rsg;
+         expr_self_type(fc, env, vlog_value(e), &cw, &csg);
+         expr_self_type(fc, env, vlog_left(e), &lw, &lsg);
+         expr_self_type(fc, env, vlog_right(e), &rw, &rsg);
+         const uint32_t tw = MAX(MAX(lw, rw), ctx_w);
+         const bool sg = ctx_w > 0 ? ctx_signed : (lsg && rsg);
+
+         const int32_t cond_v = lower_expr(fc, env, ssa, vlog_value(e), cw, csg);
+         if (vert_const_is_defined(fc, cond_v)) {
+            bool truth = false;
+            if (vert_const_truth(fc, cond_v, &truth))
+               return lower_expr(fc, env, ssa,
+                                 truth ? vlog_left(e) : vlog_right(e), tw, sg);
+         }
+         const int32_t tv = lower_expr(fc, env, ssa, vlog_left(e), tw, sg);
+         const int32_t ev = lower_expr(fc, env, ssa, vlog_right(e), tw, sg);
+         return emit_ternary(fc, cond_v, tv, ev, tw, sg);
+      }
+
+   case V_INSIDE:
+      {
+         uint32_t sw;
+         bool ssg;
+         expr_self_type(fc, env, vlog_value(e), &sw, &ssg);
+         const int32_t sv = lower_expr(fc, env, ssa, vlog_value(e), sw, ssg);
+         int32_t acc = fc->v_const0_1;
+         for (unsigned i = 0; i < vlog_params(e); i++) {
+            vlog_node_t p = vlog_param(e, i);
+            int32_t cmp;
+            if (vlog_kind(p) == V_INSIDE_RANGE) {
+               uint32_t lw, rw;
+               bool lsg, rsg;
+               expr_self_type(fc, env, vlog_left(p), &lw, &lsg);
+               expr_self_type(fc, env, vlog_right(p), &rw, &rsg);
+               const uint32_t cw = MAX(sw, MAX(lw, rw));
+               const bool csg = ssg && lsg && rsg;
+               const int32_t s_r = emit_resize(fc, sv, cw, csg);
+               const int32_t lv = lower_expr(fc, env, ssa, vlog_left(p), cw, csg);
+               const int32_t rv = lower_expr(fc, env, ssa, vlog_right(p), cw, csg);
+               const int32_t ge = emit_binary(fc, CORE_OP_GE, s_r, lv, 1, csg);
+               const int32_t le = emit_binary(fc, CORE_OP_LE, s_r, rv, 1, csg);
+               cmp = emit_binary(fc, CORE_OP_LAND, ge, le, 1, false);
+            }
+            else {
+               uint32_t pw;
+               bool psg;
+               expr_self_type(fc, env, p, &pw, &psg);
+               const uint32_t cw = MAX(sw, pw);
+               const int32_t pv = lower_expr(fc, env, ssa, p, cw, false);
+               cmp = emit_case_match(fc, emit_resize(fc, sv, cw, false), pv,
+                                     V_CASE_Z);
+            }
+            acc = (i == 0) ? cmp : emit_binary(fc, CORE_OP_LOR, acc, cmp, 1, false);
+         }
+         if (ctx_w > 1)
+            acc = emit_resize(fc, acc, ctx_w, false);
+         return acc;
+      }
+
+   case V_SYS_FCALL:
+      switch (vlog_subkind(e)) {
+      case V_SYSTF_SIGNED:
+      case V_SYSTF_UNSIGNED:
+         if (vlog_params(e) == 1) {
+            const bool sg = (vlog_subkind(e) == V_SYSTF_SIGNED);
+            uint32_t aw;
+            bool asg;
+            expr_self_type(fc, env, vlog_param(e, 0), &aw, &asg);
+            int32_t v = lower_expr(fc, env, ssa, vlog_param(e, 0), aw, asg);
+            if (ctx_w > 0)
+               v = emit_resize(fc, v, ctx_w, sg);
+            return v;
+         }
+         return emit_opaque(fc, MAX(1u, ctx_w), "bad sign systf", e, env->bn->block);
+      case V_SYSTF_CLOG2:
+         {
+            int64_t val = 0;
+            if (blk_eval_const_int(env->bn, e, &val))
+               return emit_const_u64(fc, ctx_w > 0 ? ctx_w : 32, (uint64_t)val,
+                                     0, true);
+            return emit_opaque(fc, MAX(1u, ctx_w), "non-const clog2", e,
+                               env->bn->block);
+         }
+      case V_SYSTF_BITS:
+         if (vlog_params(e) == 1) {
+            uint32_t bw = 1;
+            bool bsg = false;
+            expr_self_type(fc, env, vlog_param(e, 0), &bw, &bsg);
+            return emit_const_u64(fc, ctx_w > 0 ? ctx_w : 32, bw, 0, true);
+         }
+         return emit_opaque(fc, MAX(1u, ctx_w), "bad $bits", e, env->bn->block);
+      default:
+         return emit_opaque(fc, MAX(1u, ctx_w), "sys fcall", e, env->bn->block);
+      }
+
+   case V_CAST:
+      {
+         uint32_t tw;
+         bool tsg;
+         expr_self_type(fc, env, e, &tw, &tsg);
+         uint32_t iw;
+         bool isg;
+         expr_self_type(fc, env, vlog_value(e), &iw, &isg);
+         int32_t v = lower_expr(fc, env, ssa, vlog_value(e), iw, isg);
+         v = emit_resize(fc, v, tw, isg);
+         if (ctx_w > 0)
+            v = emit_resize(fc, v, ctx_w, ctx_signed && tsg);
+         return v;
+      }
+
+   case V_USER_FCALL:
+      {
+         int32_t v = lower_user_fcall(fc, env, ssa, e);
+         if (ctx_w > 0)
+            v = emit_resize(fc, v, ctx_w,
+                            ctx_signed && fc->r->verts.items[v].is_signed);
+         return v;
+      }
+
+   case V_PREFIX:
+   case V_POSTFIX:
+      {
+         uint32_t tw;
+         bool tsg;
+         expr_self_type(fc, env, vlog_target(e), &tw, &tsg);
+         const int32_t old_v = lower_expr(fc, env, ssa, vlog_target(e), tw, tsg);
+         const int32_t one = emit_const_u64(fc, tw, 1, 0, tsg);
+         const int32_t new_v = emit_binary(fc, vlog_subkind(e) == V_INCDEC_PLUS
+                                           ? CORE_OP_ADD : CORE_OP_SUB,
+                                           old_v, one, tw, tsg);
+         if (ssa != NULL && vlog_kind(vlog_target(e)) == V_REF
+             && vlog_has_ref(vlog_target(e))) {
+            vlog_node_t d = vlog_ref(vlog_target(e));
+            int32_t tid = lookup_local_id(fc, d);
+            if (tid == 0) {
+               tid = env_lookup_net(env, d);
+               if (tid >= 0)
+                  tid = core_net_find(fc->r, tid);
+            }
+            if (tid != 0 || env_lookup_net(env, d) >= 0)
+               ssa_write(fc, ssa, tid, new_v, false);
+         }
+         int32_t res = (k == V_PREFIX) ? new_v : old_v;
+         if (ctx_w > 0)
+            res = emit_resize(fc, res, ctx_w, ctx_signed && tsg);
+         return res;
+      }
+
+   default:
+      return emit_opaque(fc, MAX(1u, ctx_w), "unsupported expr", e,
+                         env->bn->block);
+   }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Procedural LHS Assignment & Statement Lowering
+
+static void assign_ssa_lhs(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
+                           vlog_node_t lhs, int32_t rhs_v, bool is_nba)
+{
+   if (lhs == NULL)
+      return;
+
+   if (vlog_kind(lhs) == V_CONCAT) {
+      const unsigned np = vlog_params(lhs);
+      uint32_t *widths = xmalloc_array(np, sizeof(uint32_t));
+      uint32_t total_w = 0;
+      for (unsigned i = 0; i < np; i++) {
+         bool psg;
+         expr_self_type(fc, env, vlog_param(lhs, i), &widths[i], &psg);
+         total_w += widths[i];
+      }
+      rhs_v = emit_resize(fc, rhs_v, total_w, false);
+      uint32_t hi = total_w;
+      for (unsigned i = 0; i < np; i++) {
+         const uint32_t w = widths[i];
+         hi -= w;
+         const int32_t slice = emit_extract(fc, rhs_v, hi, w);
+         assign_ssa_lhs(fc, env, ssa, vlog_param(lhs, i), slice, is_nba);
+      }
+      free(widths);
+      return;
+   }
+
+   // Peel select chain
+   vlog_node_t steps[16];
+   int nsteps = 0;
+   vlog_node_t cur = lhs;
+   while (cur != NULL && (vlog_kind(cur) == V_BIT_SELECT
+                          || vlog_kind(cur) == V_PART_SELECT
+                          || vlog_kind(cur) == V_MEMBER_REF)) {
+      if (nsteps >= 16) {
+         emit_opaque(fc, 1, "deep lhs select", lhs, env->bn->block);
+         return;
+      }
+      steps[nsteps++] = cur;
+      cur = vlog_value(cur);
+   }
+
+   if (cur == NULL || vlog_kind(cur) != V_REF || !vlog_has_ref(cur)) {
+      emit_opaque(fc, 1, "unsupported lhs", lhs, env->bn->block);
+      return;
+   }
+
+   vlog_node_t d = vlog_ref(cur);
+   int32_t tid = lookup_local_id(fc, d);
+   bool is_mem = false;
+   vlog_node_t cur_type = NULL;
+   uint32_t cur_w = 1;
+   int si = nsteps - 1;
+   unsigned bit_step_p_start = 0;
+
+   if (tid < 0) {
+      const local_var_t *lv = &(fc->locals.items[-tid - 1]);
+      cur_w = lv->width;
+      if (vlog_has_type(lv->decl))
+         cur_type = unwrap_typedef(vlog_type(lv->decl));
+   }
+   else {
+      unpacked_arr_t *ua = env_lookup_unpacked(env, d);
+      if (ua != NULL) {
+         if (si < 0 || vlog_kind(steps[si]) != V_BIT_SELECT
+             || vlog_params(steps[si]) == 0) {
+            emit_opaque(fc, 1, "whole-array lhs assign", lhs, env->bn->block);
+            return;
+         }
+         vlog_node_t idx_e = vlog_param(steps[si], 0);
+         int64_t iv;
+         bool is_st = blk_eval_const_int(env->bn, idx_e, &iv);
+         if (!is_st) {
+            uint32_t iw;
+            bool isg;
+            expr_self_type(fc, env, idx_e, &iw, &isg);
+            int32_t idx_v = lower_expr(fc, env, ssa, idx_e, iw, isg);
+            uint64_t ca, cb;
+            if (vert_is_const1(fc, idx_v, &ca, &cb) && cb == 0) {
+               iv = isg ? sext64(ca, iw) : (int64_t)ca;
+               is_st = true;
+            }
+         }
+         if (!is_st) {
+            emit_opaque(fc, ua->width, "dyn write to scalarised arr", lhs,
+                        env->bn->block);
+            return;
+         }
+         const int64_t ep = iv - ua->lo;
+         if (ep < 0 || (uint64_t)ep >= ua->depth)
+            return;
+         tid = core_net_find(fc->r, ua->base_net_id + (int32_t)ep);
+         cur_w = ua->width;
+         cur_type = unwrap_typedef(vlog_type(ua->decl));
+         if (vlog_params(steps[si]) == 1)
+            si--;
+         else
+            bit_step_p_start = 1;
+      }
+      else {
+         const int32_t nid = env_lookup_net(env, d);
+         if (nid < 0) {
+            emit_opaque(fc, 1, "unknown lhs decl", lhs, env->bn->block);
+            return;
+         }
+         tid = core_net_find(fc->r, nid);
+         const core_net_t *net = &(fc->r->nets.items[tid]);
+         is_mem = net->is_mem;
+         cur_w = net->width;
+         cur_type = unwrap_typedef(vlog_type(net->decl));
+      }
+   }
+
+   if (si < 0 && !is_mem) {
+      ssa_write(fc, ssa, tid, rhs_v, is_nba);
+      return;
+   }
+
+   // Handle memory element write: mem[addr] <= data (with optional inner slice)
+   int32_t mem_addr_v = -1;
+   if (is_mem) {
+      if (si < 0 || vlog_kind(steps[si]) != V_BIT_SELECT
+          || vlog_params(steps[si]) == 0) {
+         emit_opaque(fc, 1, "whole-mem assign", lhs, env->bn->block);
+         return;
+      }
+      const core_net_t *mem = &(fc->r->nets.items[tid]);
+      vlog_node_t idx_e = vlog_param(steps[si], 0);
+      uint32_t iw;
+      bool isg;
+      expr_self_type(fc, env, idx_e, &iw, &isg);
+      mem_addr_v = lower_expr(fc, env, ssa, idx_e, iw, isg);
+      if (mem->mem_lo != 0) {
+         const uint32_t aw = MAX(iw, 32u);
+         mem_addr_v = emit_binary(fc, CORE_OP_SUB,
+                                  emit_resize(fc, mem_addr_v, aw, isg),
+                                  emit_const_u64(fc, aw, (uint64_t)mem->mem_lo, 0, true),
+                                  aw, true);
+      }
+      if (vlog_params(steps[si]) == 1)
+         si--;
+      else {
+         emit_opaque(fc, 1, "multi-idx mem lhs", lhs, env->bn->block);
+         return;
+      }
+   }
+
+   // Compute packed bit slice offset/width from remaining steps
+   bool is_static = true;
+   uint32_t static_lo = 0;
+   int32_t dyn_lo_v = -1;
+   uint32_t slice_w = cur_w;
+   unsigned packed_dim = 0;
+
+   for (; si >= 0; si--) {
+      vlog_node_t step = steps[si];
+      cur_type = unwrap_typedef(cur_type);
+      const vlog_kind_t sk = vlog_kind(step);
+
+      if (sk == V_BIT_SELECT) {
+         const unsigned p0 = bit_step_p_start;
+         bit_step_p_start = 0;
+         for (unsigned p = p0; p < vlog_params(step); p++) {
+            int64_t dl = (int64_t)slice_w - 1, dr = 0;
+            uint32_t dsz = slice_w;
+            if (cur_type != NULL && vlog_kind(cur_type) == V_DATA_TYPE
+                && packed_dim < vlog_ranges(cur_type)) {
+               vlog_node_t r = vlog_range(cur_type, packed_dim);
+               dsz = vlog_size(r);
+               vlog_bounds(r, &dl, &dr);
+            }
+            packed_dim++;
+            const uint32_t ew = (dsz > 0 && slice_w >= dsz) ? (slice_w / dsz) : 1;
+            bool step_st = false;
+            uint32_t step_off = 0;
+            int32_t step_dyn = -1;
+            compute_packed_index(fc, env, ssa, vlog_param(step, p), dl, dr,
+                                 dsz, ew, &step_st, &step_off, &step_dyn);
+            if (step_st) {
+               if (step_off == UINT32_MAX)
+                  return;   // Out-of-range write is a no-op in Verilog
+               if (is_static)
+                  static_lo += step_off;
+               else if (step_off > 0) {
+                  const uint32_t dw = fc->r->verts.items[dyn_lo_v].width;
+                  dyn_lo_v = emit_binary(fc, CORE_OP_ADD, dyn_lo_v,
+                                         emit_const_u64(fc, dw, step_off, 0, true),
+                                         dw, true);
+               }
+            }
+            else {
+               if (is_static) {
+                  is_static = false;
+                  if (static_lo > 0) {
+                     const uint32_t dw = fc->r->verts.items[step_dyn].width;
+                     dyn_lo_v = emit_binary(fc, CORE_OP_ADD, step_dyn,
+                                            emit_const_u64(fc, dw, static_lo, 0, true),
+                                            dw, true);
+                  }
+                  else
+                     dyn_lo_v = step_dyn;
+               }
+               else {
+                  const uint32_t dw = MAX(fc->r->verts.items[dyn_lo_v].width,
+                                          fc->r->verts.items[step_dyn].width);
+                  dyn_lo_v = emit_binary(fc, CORE_OP_ADD,
+                                         emit_resize(fc, dyn_lo_v, dw, true),
+                                         emit_resize(fc, step_dyn, dw, true),
+                                         dw, true);
+               }
+            }
+            slice_w = ew;
+         }
+      }
+      else if (sk == V_PART_SELECT) {
+         int64_t dl = (int64_t)slice_w - 1, dr = 0;
+         uint32_t dsz = slice_w;
+         if (cur_type != NULL && vlog_kind(cur_type) == V_DATA_TYPE
+             && packed_dim < vlog_ranges(cur_type)) {
+            vlog_node_t r = vlog_range(cur_type, packed_dim);
+            dsz = vlog_size(r);
+            vlog_bounds(r, &dl, &dr);
+         }
+         const uint32_t ew = (dsz > 0 && slice_w >= dsz) ? (slice_w / dsz) : 1;
+         const unsigned rk = vlog_subkind(step);
+
+         if (rk == V_RANGE_CONST) {
+            int64_t sl = 0, sr = 0;
+            if (!blk_eval_const_int(env->bn, vlog_left(step), &sl)
+                || !blk_eval_const_int(env->bn, vlog_right(step), &sr)) {
+               emit_opaque(fc, 1, "non-const lhs part select", step, env->bn->block);
+               return;
+            }
+            const int64_t p0 = (dl >= dr) ? (sl - dr) : (dr - sl);
+            const int64_t p1 = (dl >= dr) ? (sr - dr) : (dr - sr);
+            const int64_t plo = MIN(p0, p1), phi = MAX(p0, p1);
+            if (plo < 0 || (uint64_t)phi >= dsz)
+               return;
+            const uint32_t off = (uint32_t)plo * ew;
+            if (is_static)
+               static_lo += off;
+            else if (off > 0) {
+               const uint32_t dw = fc->r->verts.items[dyn_lo_v].width;
+               dyn_lo_v = emit_binary(fc, CORE_OP_ADD, dyn_lo_v,
+                                      emit_const_u64(fc, dw, off, 0, true),
+                                      dw, true);
+            }
+            slice_w = (uint32_t)(phi - plo + 1) * ew;
+         }
+         else if (rk == V_RANGE_POS || rk == V_RANGE_NEG) {
+            int64_t sw_elems = 1;
+            if (!blk_eval_const_int(env->bn, vlog_right(step), &sw_elems)
+                || sw_elems <= 0) {
+               emit_opaque(fc, 1, "non-const lhs indexed width", step, env->bn->block);
+               return;
+            }
+            bool step_st = false;
+            uint32_t step_off = 0;
+            int32_t step_dyn = -1;
+            compute_packed_index(fc, env, ssa, vlog_left(step), dl, dr, dsz, ew,
+                                 &step_st, &step_off, &step_dyn);
+            const bool need_sub = (rk == V_RANGE_NEG && dl >= dr)
+               || (rk == V_RANGE_POS && dl < dr);
+            if (step_st) {
+               if (step_off == UINT32_MAX)
+                  return;
+               const int64_t lo = need_sub
+                  ? ((int64_t)step_off - (int64_t)(sw_elems - 1) * ew)
+                  : (int64_t)step_off;
+               if (lo < 0)
+                  return;
+               if (is_static)
+                  static_lo += (uint32_t)lo;
+               else if (lo > 0) {
+                  const uint32_t dw = fc->r->verts.items[dyn_lo_v].width;
+                  dyn_lo_v = emit_binary(fc, CORE_OP_ADD, dyn_lo_v,
+                                         emit_const_u64(fc, dw, (uint64_t)lo, 0, true),
+                                         dw, true);
+               }
+            }
+            else {
+               if (need_sub && sw_elems > 1) {
+                  const uint32_t ow = fc->r->verts.items[step_dyn].width;
+                  step_dyn = emit_binary(fc, CORE_OP_SUB, step_dyn,
+                                         emit_const_u64(fc, ow,
+                                                        (uint64_t)(sw_elems - 1) * ew,
+                                                        0, true),
+                                         ow, true);
+               }
+               if (is_static) {
+                  is_static = false;
+                  dyn_lo_v = step_dyn;
+                  if (static_lo > 0) {
+                     const uint32_t dw = fc->r->verts.items[dyn_lo_v].width;
+                     dyn_lo_v = emit_binary(fc, CORE_OP_ADD, dyn_lo_v,
+                                            emit_const_u64(fc, dw, static_lo, 0, true),
+                                            dw, true);
+                  }
+               }
+               else {
+                  const uint32_t dw = MAX(fc->r->verts.items[dyn_lo_v].width,
+                                          fc->r->verts.items[step_dyn].width);
+                  dyn_lo_v = emit_binary(fc, CORE_OP_ADD,
+                                         emit_resize(fc, dyn_lo_v, dw, true),
+                                         emit_resize(fc, step_dyn, dw, true),
+                                         dw, true);
+               }
+            }
+            slice_w = (uint32_t)sw_elems * ew;
+         }
+         packed_dim++;
+      }
+      else if (sk == V_MEMBER_REF) {
+         if (cur_type == NULL || (vlog_kind(cur_type) != V_STRUCT_DECL
+                                  && vlog_kind(cur_type) != V_UNION_DECL)) {
+            emit_opaque(fc, 1, "non-struct lhs member", step, env->bn->block);
+            return;
+         }
+         vlog_node_t md = vlog_has_ref(step) ? vlog_ref(step) : NULL;
+         if (md == NULL && vlog_has_ident(step)) {
+            for (unsigned i = 0; i < vlog_decls(cur_type); i++) {
+               if (vlog_ident(vlog_decl(cur_type, i)) == vlog_ident(step)) {
+                  md = vlog_decl(cur_type, i);
+                  break;
+               }
+            }
+         }
+         if (md == NULL || !vlog_has_type(md)) {
+            emit_opaque(fc, 1, "missing struct lhs member", step, env->bn->block);
+            return;
+         }
+         const uint32_t mw = MAX(1u, vlog_size(vlog_type(md)));
+         const uint32_t moff_msb = vlog_kind(cur_type) == V_UNION_DECL
+            ? 0 : vlog_packed_offset(cur_type, md);
+         const uint32_t moff_lsb = slice_w >= moff_msb + mw
+            ? (slice_w - (moff_msb + mw)) : 0;
+         if (is_static)
+            static_lo += moff_lsb;
+         else if (moff_lsb > 0) {
+            const uint32_t dw = fc->r->verts.items[dyn_lo_v].width;
+            dyn_lo_v = emit_binary(fc, CORE_OP_ADD, dyn_lo_v,
+                                   emit_const_u64(fc, dw, moff_lsb, 0, true),
+                                   dw, true);
+         }
+         slice_w = mw;
+         cur_type = vlog_type(md);
+         packed_dim = 0;
+      }
+   }
+
+   if (is_mem) {
+      if (!is_static) {
+         emit_opaque(fc, cur_w, "dyn bit slice in mem wr", lhs, env->bn->block);
+         return;
+      }
+      ssa_memwr_t mw = {
+         .mem_id    = tid,
+         .en_v      = ssa->path_cond_v,
+         .addr_v    = mem_addr_v,
+         .data_v    = emit_resize(fc, rhs_v, slice_w, false),
+         .bit_lo    = static_lo,
+         .bit_width = slice_w,
+      };
+      APUSH(ssa->memwrs, mw);
+      return;
+   }
+
+   // Scalar/vector sliced write
+   if (is_static && static_lo == 0 && slice_w == cur_w) {
+      ssa_write(fc, ssa, tid, rhs_v, is_nba);
+      return;
+   }
+
+   const int32_t base_v = is_nba ? ssa_read_nba_base(fc, ssa, tid)
+                                 : ssa_read(fc, ssa, tid);
+   int32_t updated;
+   if (is_static)
+      updated = emit_part_insert(fc, base_v, static_lo, slice_w, rhs_v);
+   else
+      updated = emit_dyn_insert(fc, base_v, dyn_lo_v, slice_w, rhs_v);
+   ssa_write(fc, ssa, tid, updated, is_nba);
+}
+
+static int32_t and_path_cond(flat_ctx_t *fc, int32_t base_cond, int32_t extra)
+{
+   if (base_cond < 0)
+      return extra;
+   if (extra < 0)
+      return base_cond;
+   return emit_binary(fc, CORE_OP_LAND, base_cond, extra, 1, false);
+}
+
+static void lower_if_chain(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
+                           vlog_node_t if_stmt, unsigned idx)
+{
+   const unsigned nconds = vlog_conds(if_stmt);
+   if (idx >= nconds)
+      return;
+
+   vlog_node_t c = vlog_cond(if_stmt, idx);
+   if (!vlog_has_value(c)) {
+      // Unconditional else branch
+      for (unsigned j = 0; j < vlog_stmts(c); j++)
+         lower_stmt(fc, env, ssa, vlog_stmt(c, j));
+      return;
+   }
+
+   uint32_t cw;
+   bool csg;
+   expr_self_type(fc, env, vlog_value(c), &cw, &csg);
+   const int32_t cond_v = lower_expr(fc, env, ssa, vlog_value(c), cw, csg);
+
+   // Constant-fold condition! (Critical for async reset split & loop ifs)
+   bool truth = false;
+   if (vert_const_truth(fc, cond_v, &truth)) {
+      if (truth) {
+         for (unsigned j = 0; j < vlog_stmts(c); j++)
+            lower_stmt(fc, env, ssa, vlog_stmt(c, j));
+      }
+      else {
+         lower_if_chain(fc, env, ssa, if_stmt, idx + 1);
+      }
+      return;
+   }
+
+   int32_t then_pc = -1, else_pc = -1;
+   if (ssa->track_path_cond) {
+      then_pc = and_path_cond(fc, ssa->path_cond_v, cond_v);
+      const int32_t not_cond = emit_unary(fc, CORE_OP_LNOT, cond_v, 1, false);
+      else_pc = and_path_cond(fc, ssa->path_cond_v, not_cond);
+   }
+
+   ssa_state_t t_ssa = ssa_fork(ssa, then_pc);
+   for (unsigned j = 0; j < vlog_stmts(c) && !t_ssa.returned; j++)
+      lower_stmt(fc, env, &t_ssa, vlog_stmt(c, j));
+
+   ssa_state_t e_ssa = ssa_fork(ssa, else_pc);
+   lower_if_chain(fc, env, &e_ssa, if_stmt, idx + 1);
+
+   ssa_merge_bind_list(fc, cond_v, &ssa->binds, &t_ssa.binds, &e_ssa.binds,
+                       false);
+   if (ssa->is_seq)
+      ssa_merge_bind_list(fc, cond_v, &ssa->nba_binds, &t_ssa.nba_binds,
+                          &e_ssa.nba_binds, true);
+
+   for (unsigned i = 0; i < t_ssa.memwrs.count; i++)
+      APUSH(ssa->memwrs, t_ssa.memwrs.items[i]);
+   for (unsigned i = 0; i < e_ssa.memwrs.count; i++)
+      APUSH(ssa->memwrs, e_ssa.memwrs.items[i]);
+
+   ssa->returned = t_ssa.returned && e_ssa.returned;
+   ssa_free(&t_ssa);
+   ssa_free(&e_ssa);
+}
+
+static void merge_case_bind_list(flat_ctx_t *fc,
+                                 const int32_t *preds, unsigned nitems,
+                                 const ssa_state_t *item_states,
+                                 const ssa_state_t *def_state,
+                                 ssa_bind_list_t *dst, bool is_nba_list)
+{
+   // Collect union of written targets across all items and default
+   A(int32_t) targets = AINIT;
+   const ssa_bind_list_t *dlist = is_nba_list ? &def_state->nba_binds
+                                              : &def_state->binds;
+   for (unsigned j = 0; j < dlist->count; j++) {
+      if (dlist->items[j].written)
+         APUSH(targets, dlist->items[j].target_id);
+   }
+   for (unsigned i = 0; i < nitems; i++) {
+      const ssa_bind_list_t *ilist = is_nba_list ? &item_states[i].nba_binds
+                                                 : &item_states[i].binds;
+      for (unsigned j = 0; j < ilist->count; j++) {
+         if (!ilist->items[j].written)
+            continue;
+         const int32_t tid = ilist->items[j].target_id;
+         bool dup = false;
+         for (unsigned k = 0; k < targets.count; k++) {
+            if (targets.items[k] == tid) { dup = true; break; }
+         }
+         if (!dup)
+            APUSH(targets, tid);
+      }
+   }
+
+   for (unsigned ti = 0; ti < targets.count; ti++) {
+      const int32_t tid = targets.items[ti];
+      const uint32_t tw = target_width(fc, tid);
+      const bool tsg = target_signed(fc, tid);
+
+      int32_t fallback_v = -1;
+      const ssa_bind_t *db = ssa_find_bind((ssa_bind_list_t *)dlist, tid);
+      if (db == NULL) {
+         if (tid >= 0)
+            fallback_v = emit_net_rd(fc, tid);
+         else {
+            const local_var_t *lv = &(fc->locals.items[-tid - 1]);
+            fallback_v = lv->is_two_state
+               ? emit_const_fill(fc, lv->width, 0, 0)
+               : emit_const_fill(fc, lv->width, UINT64_MAX, UINT64_MAX);
+         }
+      }
+
+      const int32_t def_val = db != NULL ? db->val_v : fallback_v;
+      const int32_t def_def = db != NULL ? db->def_v : fc->v_const0_1;
+
+      // Trim trailing items whose value equals def_val
+      int last_val = -1;
+      bool all_def_one = (def_def == fc->v_const1_1);
+      for (unsigned i = 0; i < nitems; i++) {
+         const ssa_bind_list_t *ilist = is_nba_list ? &item_states[i].nba_binds
+                                                    : &item_states[i].binds;
+         const ssa_bind_t *ib = ssa_find_bind((ssa_bind_list_t *)ilist, tid);
+         const int32_t ival = ib != NULL ? ib->val_v
+            : (fallback_v >= 0 ? fallback_v : emit_net_rd(fc, tid));
+         const int32_t idef = ib != NULL ? ib->def_v : fc->v_const0_1;
+         if (ival != def_val)
+            last_val = (int)i;
+         if (idef != fc->v_const1_1)
+            all_def_one = false;
+      }
+
+      int32_t merged_val;
+      if (last_val < 0) {
+         merged_val = def_val;
+      }
+      else if (last_val == 0) {
+         const ssa_bind_list_t *ilist = is_nba_list ? &item_states[0].nba_binds
+                                                    : &item_states[0].binds;
+         const ssa_bind_t *ib = ssa_find_bind((ssa_bind_list_t *)ilist, tid);
+         const int32_t ival = ib != NULL ? ib->val_v : def_val;
+         merged_val = emit_mux_if(fc, preds[0], ival, def_val);
+      }
+      else {
+         const unsigned kept = (unsigned)last_val + 1;
+         bool all_2s = fc->r->verts.items[def_val].is_two_state;
+         const int32_t cid = alloc_vert(fc, CORE_OP_CASE_SEL, tw, tsg, false);
+         core_vert_t *cv = &(fc->r->verts.items[cid]);
+         cv->arg_off = fc->r->arg_pool.count;
+         cv->nargs = 1 + 2 * kept;
+         APUSH(fc->r->arg_pool, def_val);
+         for (unsigned i = 0; i < kept; i++) {
+            const ssa_bind_list_t *ilist = is_nba_list ? &item_states[i].nba_binds
+                                                       : &item_states[i].binds;
+            const ssa_bind_t *ib = ssa_find_bind((ssa_bind_list_t *)ilist, tid);
+            int32_t ival = ib != NULL ? ib->val_v
+               : (fallback_v >= 0 ? fallback_v : emit_net_rd(fc, tid));
+            if (fc->r->verts.items[ival].width != tw)
+               ival = emit_resize(fc, ival, tw, tsg);
+            if (!fc->r->verts.items[ival].is_two_state)
+               all_2s = false;
+            APUSH(fc->r->arg_pool, preds[i]);
+            APUSH(fc->r->arg_pool, ival);
+         }
+         fc->r->verts.items[cid].is_two_state = all_2s ? 1 : 0;
+         merged_val = cid;
+      }
+
+      int32_t merged_def;
+      if (is_nba_list || all_def_one) {
+         merged_def = fc->v_const1_1;
+      }
+      else {
+         int last_def = -1;
+         for (unsigned i = 0; i < nitems; i++) {
+            const ssa_bind_list_t *ilist = &item_states[i].binds;
+            const ssa_bind_t *ib = ssa_find_bind((ssa_bind_list_t *)ilist, tid);
+            const int32_t idef = ib != NULL ? ib->def_v : fc->v_const0_1;
+            if (idef != def_def)
+               last_def = (int)i;
+         }
+         if (last_def < 0)
+            merged_def = def_def;
+         else if (last_def == 0) {
+            const ssa_bind_t *ib = ssa_find_bind(
+               (ssa_bind_list_t *)&item_states[0].binds, tid);
+            merged_def = emit_mux_if(fc, preds[0],
+                                     ib != NULL ? ib->def_v : fc->v_const0_1,
+                                     def_def);
+         }
+         else {
+            const unsigned kept = (unsigned)last_def + 1;
+            const int32_t did = alloc_vert(fc, CORE_OP_CASE_SEL, 1, false, true);
+            core_vert_t *dv = &(fc->r->verts.items[did]);
+            dv->arg_off = fc->r->arg_pool.count;
+            dv->nargs = 1 + 2 * kept;
+            APUSH(fc->r->arg_pool, def_def);
+            for (unsigned i = 0; i < kept; i++) {
+               const ssa_bind_t *ib = ssa_find_bind(
+                  (ssa_bind_list_t *)&item_states[i].binds, tid);
+               APUSH(fc->r->arg_pool, preds[i]);
+               APUSH(fc->r->arg_pool, ib != NULL ? ib->def_v : fc->v_const0_1);
+            }
+            merged_def = did;
+         }
+      }
+
+      ssa_bind_t *b = ssa_find_bind(dst, tid);
+      if (b != NULL) {
+         b->val_v = merged_val;
+         b->def_v = merged_def;
+         b->written = true;
+      }
+      else {
+         ssa_bind_t nb = {
+            .target_id = tid,
+            .val_v     = merged_val,
+            .def_v     = merged_def,
+            .written   = true,
+         };
+         APUSH(*dst, nb);
+      }
+   }
+
+   ACLEAR(targets);
+}
+
+static void lower_case_stmt(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
+                            vlog_node_t cs)
+{
+   const vlog_case_kind_t ckind = vlog_subkind(cs);
+   const unsigned nstmts = vlog_stmts(cs);
+
+   // IEEE 1800 §12.5: comparison width is MAX of selector and all case item exprs
+   uint32_t cmp_w = 1;
+   bool sel_sg = false;
+   expr_self_type(fc, env, vlog_value(cs), &cmp_w, &sel_sg);
+   for (unsigned i = 0; i < nstmts; i++) {
+      vlog_node_t item = vlog_stmt(cs, i);
+      for (unsigned j = 0; j < vlog_params(item); j++) {
+         uint32_t pw;
+         bool psg;
+         expr_self_type(fc, env, vlog_param(item, j), &pw, &psg);
+         if (pw > cmp_w)
+            cmp_w = pw;
+      }
+   }
+
+   const int32_t sel_v = lower_expr(fc, env, ssa, vlog_value(cs), cmp_w, false);
+
+   A(int32_t) preds = AINIT;
+   A(ssa_state_t) item_states = AINIT;
+   vlog_node_t def_item = NULL;
+
+   // Track running "none of earlier items matched" ONLY if needed for memwrs
+   int32_t any_prev = -1;
+
+   for (unsigned i = 0; i < nstmts; i++) {
+      vlog_node_t item = vlog_stmt(cs, i);
+      const unsigned np = vlog_params(item);
+      if (np == 0) {
+         def_item = item;
+         continue;
+      }
+
+      int32_t pred = fc->v_const0_1;
+      for (unsigned j = 0; j < np; j++) {
+         vlog_node_t pat = vlog_param(item, j);
+         int32_t m;
+         if (ckind == V_CASE_INSIDE && vlog_kind(pat) == V_INSIDE_RANGE) {
+            const int32_t lv = lower_expr(fc, env, ssa, vlog_left(pat), cmp_w, sel_sg);
+            const int32_t rv = lower_expr(fc, env, ssa, vlog_right(pat), cmp_w, sel_sg);
+            const int32_t ge = emit_binary(fc, CORE_OP_GE, sel_v, lv, 1, sel_sg);
+            const int32_t le = emit_binary(fc, CORE_OP_LE, sel_v, rv, 1, sel_sg);
+            m = emit_binary(fc, CORE_OP_LAND, ge, le, 1, false);
+         }
+         else {
+            const int32_t pv = lower_expr(fc, env, ssa, pat, cmp_w, false);
+            const vlog_case_kind_t mk = (ckind == V_CASE_INSIDE) ? V_CASE_Z : ckind;
+            m = emit_case_match(fc, sel_v, pv, mk);
+         }
+         pred = (j == 0) ? m : emit_binary(fc, CORE_OP_OR, pred, m, 1, false);
+      }
+
+      int32_t item_pc = -1;
+      if (ssa->track_path_cond) {
+         item_pc = and_path_cond(fc, ssa->path_cond_v, pred);
+         if (any_prev >= 0) {
+            const int32_t not_prev = emit_unary(fc, CORE_OP_LNOT, any_prev, 1, false);
+            item_pc = and_path_cond(fc, item_pc, not_prev);
+         }
+      }
+
+      ssa_state_t is = ssa_fork(ssa, item_pc);
+      for (unsigned j = 0; j < vlog_stmts(item) && !is.returned; j++)
+         lower_stmt(fc, env, &is, vlog_stmt(item, j));
+
+      if (is.memwrs.count > 0) {
+         for (unsigned k = 0; k < is.memwrs.count; k++)
+            APUSH(ssa->memwrs, is.memwrs.items[k]);
+         any_prev = (any_prev < 0) ? pred
+            : emit_binary(fc, CORE_OP_OR, any_prev, pred, 1, false);
+      }
+
+      APUSH(preds, pred);
+      APUSH(item_states, is);
+   }
+
+   int32_t def_pc = ssa->path_cond_v;
+   if (def_item != NULL && preds.count > 0) {
+      // Only build negated-all-preds if default has memwrs
+      ssa_state_t dtmp = ssa_fork(ssa, def_pc);
+      for (unsigned j = 0; j < vlog_stmts(def_item) && !dtmp.returned; j++)
+         lower_stmt(fc, env, &dtmp, vlog_stmt(def_item, j));
+      if (dtmp.memwrs.count > 0) {
+         int32_t any_m = preds.items[0];
+         for (unsigned i = 1; i < preds.count; i++)
+            any_m = emit_binary(fc, CORE_OP_OR, any_m, preds.items[i], 1, false);
+         const int32_t none_m = emit_unary(fc, CORE_OP_LNOT, any_m, 1, false);
+         for (unsigned k = 0; k < dtmp.memwrs.count; k++) {
+            dtmp.memwrs.items[k].en_v =
+               and_path_cond(fc, dtmp.memwrs.items[k].en_v, none_m);
+            APUSH(ssa->memwrs, dtmp.memwrs.items[k]);
+         }
+      }
+      merge_case_bind_list(fc, preds.items, preds.count, item_states.items,
+                           &dtmp, &ssa->binds, false);
+      if (ssa->is_seq)
+         merge_case_bind_list(fc, preds.items, preds.count, item_states.items,
+                              &dtmp, &ssa->nba_binds, true);
+      ssa_free(&dtmp);
+   }
+   else {
+      ssa_state_t def_state = ssa_fork(ssa, def_pc);
+      if (def_item != NULL) {
+         for (unsigned j = 0; j < vlog_stmts(def_item) && !def_state.returned; j++)
+            lower_stmt(fc, env, &def_state, vlog_stmt(def_item, j));
+         for (unsigned k = 0; k < def_state.memwrs.count; k++)
+            APUSH(ssa->memwrs, def_state.memwrs.items[k]);
+      }
+      merge_case_bind_list(fc, preds.items, preds.count, item_states.items,
+                           &def_state, &ssa->binds, false);
+      if (ssa->is_seq)
+         merge_case_bind_list(fc, preds.items, preds.count, item_states.items,
+                              &def_state, &ssa->nba_binds, true);
+      ssa_free(&def_state);
+   }
+
+   for (unsigned i = 0; i < item_states.count; i++)
+      ssa_free(&item_states.items[i]);
+   ACLEAR(item_states);
+   ACLEAR(preds);
+}
+
+static void lower_for_loop(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
+                           vlog_node_t fl)
+{
+   if (vlog_has_left(fl)) {
+      vlog_node_t init = vlog_left(fl);
+      for (unsigned i = 0; i < vlog_decls(init); i++) {
+         vlog_node_t d = vlog_decl(init, i);
+         if (vlog_kind(d) == V_VAR_DECL) {
+            const uint32_t dw = vlog_has_type(d) ? MAX(1u, vlog_size(vlog_type(d))) : 32;
+            const bool dsg = vlog_is_signed(d);
+            const bool d2s = vlog_has_type(d) ? vlog_is_two_state(vlog_type(d)) : false;
+            const int32_t lid = add_local_var(fc, d, dw, dsg, d2s);
+            if (vlog_has_value(d)) {
+               const int32_t iv = lower_expr(fc, env, ssa, vlog_value(d), dw, dsg);
+               ssa_write(fc, ssa, lid, iv, false);
+            }
+         }
+      }
+      for (unsigned i = 0; i < vlog_stmts(init); i++) {
+         vlog_node_t ist = vlog_stmt(init, i);
+         if (vlog_kind(ist) == V_BASSIGN && vlog_kind(vlog_target(ist)) == V_REF
+             && vlog_has_ref(vlog_target(ist))) {
+            vlog_node_t ld = vlog_ref(vlog_target(ist));
+            if (vlog_kind(ld) == V_VAR_DECL && vlog_ranges(ld) == 0
+                && lookup_local_id(fc, ld) == 0) {
+               const uint32_t dw = vlog_has_type(ld)
+                  ? MAX(1u, vlog_size(vlog_type(ld))) : 32;
+               add_local_var(fc, ld, dw, vlog_is_signed(ld),
+                             vlog_has_type(ld) && vlog_is_two_state(vlog_type(ld)));
+            }
+         }
+         lower_stmt(fc, env, ssa, ist);
+      }
+   }
+
+   const unsigned limit = fc->max_unroll;
+   unsigned iter = 0;
+   for (; iter < limit; iter++) {
+      if (vlog_has_value(fl)) {
+         uint32_t cw;
+         bool csg;
+         expr_self_type(fc, env, vlog_value(fl), &cw, &csg);
+         const int32_t cv = lower_expr(fc, env, ssa, vlog_value(fl), cw, csg);
+         bool truth = false;
+         if (!vert_const_truth(fc, cv, &truth)) {
+            emit_opaque(fc, 1, "non-const for cond", fl, env->bn->block);
+            return;
+         }
+         if (!truth)
+            return;
+      }
+
+      for (unsigned i = 0; i < vlog_stmts(fl) && !ssa->returned; i++)
+         lower_stmt(fc, env, ssa, vlog_stmt(fl, i));
+
+      if (ssa->returned)
+         return;
+
+      if (vlog_has_right(fl)) {
+         vlog_node_t step = vlog_right(fl);
+         for (unsigned i = 0; i < vlog_stmts(step); i++)
+            lower_stmt(fc, env, ssa, vlog_stmt(step, i));
+      }
+   }
+
+   emit_opaque(fc, 1, "for loop unroll limit", fl, env->bn->block);
+}
+
+static void lower_stmt(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
+                       vlog_node_t s)
+{
+   if (s == NULL || ssa->returned)
+      return;
+
+   switch (vlog_kind(s)) {
+   case V_EMPTY:
+      return;
+
+   case V_SEQ_BLOCK:
+      for (unsigned i = 0; i < vlog_decls(s); i++) {
+         vlog_node_t d = vlog_decl(s, i);
+         if (vlog_kind(d) == V_VAR_DECL) {
+            const uint32_t dw = vlog_has_type(d) ? MAX(1u, vlog_size(vlog_type(d))) : 32;
+            const bool dsg = vlog_is_signed(d);
+            const bool d2s = vlog_has_type(d) ? vlog_is_two_state(vlog_type(d)) : false;
+            const int32_t lid = add_local_var(fc, d, dw, dsg, d2s);
+            if (vlog_has_value(d)) {
+               const int32_t iv = lower_expr(fc, env, ssa, vlog_value(d), dw, dsg);
+               ssa_write(fc, ssa, lid, iv, false);
+            }
+         }
+      }
+      for (unsigned i = 0; i < vlog_stmts(s) && !ssa->returned; i++)
+         lower_stmt(fc, env, ssa, vlog_stmt(s, i));
+      return;
+
+   case V_BASSIGN:
+   case V_NBASSIGN:
+      {
+         const bool is_nba = (vlog_kind(s) == V_NBASSIGN);
+         uint32_t lw;
+         bool lsg;
+         expr_self_type(fc, env, vlog_target(s), &lw, &lsg);
+         const int32_t rv = lower_expr(fc, env, ssa, vlog_value(s), lw, lsg);
+         assign_ssa_lhs(fc, env, ssa, vlog_target(s), rv, is_nba);
+      }
+      return;
+
+   case V_OP_ASSIGN:
+      {
+         uint32_t lw;
+         bool lsg;
+         expr_self_type(fc, env, vlog_target(s), &lw, &lsg);
+         const int32_t cur_v = lower_expr(fc, env, ssa, vlog_target(s), lw, lsg);
+         const vlog_assign_t aop = vlog_subkind(s);
+         if (aop == V_ASSIGN_EQUALS) {
+            const int32_t rv = lower_expr(fc, env, ssa, vlog_value(s), lw, lsg);
+            assign_ssa_lhs(fc, env, ssa, vlog_target(s), rv, false);
+            return;
+         }
+         uint32_t rw;
+         bool rsg;
+         expr_self_type(fc, env, vlog_value(s), &rw, &rsg);
+         const bool is_shift = (aop == V_ASSIGN_SHIFT_LL || aop == V_ASSIGN_SHIFT_RL
+                                || aop == V_ASSIGN_SHIFT_LA || aop == V_ASSIGN_SHIFT_RA);
+         const int32_t rv = lower_expr(fc, env, ssa, vlog_value(s),
+                                       is_shift ? rw : lw, is_shift ? false : lsg);
+         core_op_t op;
+         switch (aop) {
+         case V_ASSIGN_PLUS:     op = CORE_OP_ADD; break;
+         case V_ASSIGN_MINUS:    op = CORE_OP_SUB; break;
+         case V_ASSIGN_TIMES:    op = CORE_OP_MUL; break;
+         case V_ASSIGN_DIVIDE:   op = CORE_OP_DIV; break;
+         case V_ASSIGN_MOD:      op = CORE_OP_MOD; break;
+         case V_ASSIGN_AND:      op = CORE_OP_AND; break;
+         case V_ASSIGN_OR:       op = CORE_OP_OR; break;
+         case V_ASSIGN_XOR:      op = CORE_OP_XOR; break;
+         case V_ASSIGN_SHIFT_LL:
+         case V_ASSIGN_SHIFT_LA: op = CORE_OP_SHL; break;
+         case V_ASSIGN_SHIFT_RL: op = CORE_OP_SHR; break;
+         case V_ASSIGN_SHIFT_RA: op = lsg ? CORE_OP_ASHR : CORE_OP_SHR; break;
+         default:
+            emit_opaque(fc, lw, "unknown op_assign", s, env->bn->block);
+            return;
+         }
+         const int32_t res = emit_binary(fc, op, cur_v, rv, lw, lsg);
+         assign_ssa_lhs(fc, env, ssa, vlog_target(s), res, false);
+      }
+      return;
+
+   case V_PREFIX:
+   case V_POSTFIX:
+      (void)lower_expr(fc, env, ssa, s, 0, false);
+      return;
+
+   case V_IF:
+      lower_if_chain(fc, env, ssa, s, 0);
+      return;
+
+   case V_CASE:
+      lower_case_stmt(fc, env, ssa, s);
+      return;
+
+   case V_FOR_LOOP:
+      lower_for_loop(fc, env, ssa, s);
+      return;
+
+   case V_REPEAT:
+      {
+         int64_t cnt = 0;
+         if (!blk_eval_const_int(env->bn, vlog_value(s), &cnt) || cnt < 0
+             || (uint64_t)cnt > fc->max_unroll) {
+            emit_opaque(fc, 1, "non-const repeat", s, env->bn->block);
+            return;
+         }
+         for (int64_t i = 0; i < cnt && !ssa->returned; i++) {
+            for (unsigned j = 0; j < vlog_stmts(s) && !ssa->returned; j++)
+               lower_stmt(fc, env, ssa, vlog_stmt(s, j));
+         }
+      }
+      return;
+
+   case V_RETURN:
+      if (fc->cur_func_ret_id < 0) {
+         if (vlog_has_value(s)) {
+            const uint32_t rw = target_width(fc, fc->cur_func_ret_id);
+            const bool rsg = target_signed(fc, fc->cur_func_ret_id);
+            const int32_t rv = lower_expr(fc, env, ssa, vlog_value(s), rw, rsg);
+            ssa_write(fc, ssa, fc->cur_func_ret_id, rv, false);
+         }
+         ssa->returned = true;
+      }
+      return;
+
+   default:
+      emit_opaque(fc, 1, "unsupported stmt", s, env->bn->block);
+      return;
+   }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Continuous Assigns, Gates, Port Maps, Always (Comb/Latch & Seq)
+
+static void record_cont_assign_lhs(flat_ctx_t *fc, blk_env_t *env,
+                                   vlog_node_t lhs, int32_t rhs_v)
+{
+   if (lhs == NULL)
+      return;
+
+   if (vlog_kind(lhs) == V_CONCAT) {
+      const unsigned np = vlog_params(lhs);
+      uint32_t *widths = xmalloc_array(np, sizeof(uint32_t));
+      uint32_t total_w = 0;
+      for (unsigned i = 0; i < np; i++) {
+         bool psg;
+         expr_self_type(fc, env, vlog_param(lhs, i), &widths[i], &psg);
+         total_w += widths[i];
+      }
+      rhs_v = emit_resize(fc, rhs_v, total_w, false);
+      uint32_t hi = total_w;
+      for (unsigned i = 0; i < np; i++) {
+         const uint32_t w = widths[i];
+         hi -= w;
+         const int32_t slice = emit_extract(fc, rhs_v, hi, w);
+         record_cont_assign_lhs(fc, env, vlog_param(lhs, i), slice);
+      }
+      free(widths);
+      return;
+   }
+
+   // Compute target net + static bit range
+   blk_node_t *owner = NULL;
+   vlog_node_t decl = NULL;
+   int64_t elem_pos = -1;
+   uint64_t lo64 = 0, hi64 = 0;
+   if (!target_static_range(env->bn, lhs, &owner, &decl, &elem_pos,
+                            &lo64, &hi64, false)) {
+      emit_opaque(fc, 1, "non-static cont assign lhs", lhs, env->bn->block);
+      return;
+   }
+
+   blk_env_t *oenv = hash_get(fc->bn_to_env, owner);
+   if (oenv == NULL) {
+      emit_opaque(fc, 1, "cont assign owner missing", lhs, env->bn->block);
+      return;
+   }
+
+   int32_t raw_nid = -1;
+   uint32_t lo = (uint32_t)lo64, hi = (uint32_t)hi64;
+   unpacked_arr_t *ua = env_lookup_unpacked(oenv, decl);
+   if (ua != NULL) {
+      if (elem_pos < 0 || (uint64_t)elem_pos >= ua->depth) {
+         emit_opaque(fc, 1, "unpacked cont assign bad idx", lhs, env->bn->block);
+         return;
+      }
+      raw_nid = ua->base_net_id + (int32_t)elem_pos;
+      const uint64_t ebase = (uint64_t)elem_pos * ua->width;
+      lo = (uint32_t)(lo64 - ebase);
+      hi = (uint32_t)(hi64 - ebase);
+   }
+   else {
+      raw_nid = env_lookup_net(oenv, decl);
+   }
+   if (raw_nid < 0) {
+      emit_opaque(fc, 1, "cont assign net missing", lhs, env->bn->block);
+      return;
+   }
+   const int32_t nid = core_net_find(fc->r, raw_nid);
+   core_net_t *net = &(fc->r->nets.items[nid]);
+   const uint32_t sw = hi - lo + 1;
+   rhs_v = emit_resize(fc, rhs_v, sw, net->is_signed && sw == net->width);
+
+   if (lo == 0 && sw == net->width) {
+      net->driver_v = rhs_v;
+      if (fc->r->verts.items[rhs_v].op == CORE_OP_CONST)
+         net->flags |= CORE_NET_CONST;
+   }
+   else {
+      core_slice_wr_t swr = { .lo = lo, .width = sw, .val_v = rhs_v };
+      APUSH(net->slice_wrs, swr);
+   }
+}
+
+static void lower_gate_inst(flat_ctx_t *fc, blk_env_t *env, vlog_node_t g)
+{
+   A(int32_t) in_vs = AINIT;
+   for (unsigned i = 0; i < vlog_params(g); i++) {
+      vlog_node_t p = vlog_param(g, i);
+      if (vlog_kind(p) == V_STRENGTH || vlog_kind(p) == V_DIMENSION)
+         continue;
+      int32_t pv = lower_expr(fc, env, NULL, p, 1, false);
+      APUSH(in_vs, pv);
+   }
+
+   if (in_vs.count == 0) {
+      ACLEAR(in_vs);
+      return;
+   }
+
+   int32_t res = in_vs.items[0];
+   const vlog_gate_kind_t gk = vlog_subkind(g);
+   switch (gk) {
+   case V_GATE_BUF:
+      break;
+   case V_GATE_NOT:
+      res = emit_unary(fc, CORE_OP_NOT, res, 1, false);
+      break;
+   case V_GATE_AND:
+   case V_GATE_NAND:
+      for (unsigned i = 1; i < in_vs.count; i++)
+         res = emit_binary(fc, CORE_OP_AND, res, in_vs.items[i], 1, false);
+      if (gk == V_GATE_NAND)
+         res = emit_unary(fc, CORE_OP_NOT, res, 1, false);
+      break;
+   case V_GATE_OR:
+   case V_GATE_NOR:
+      for (unsigned i = 1; i < in_vs.count; i++)
+         res = emit_binary(fc, CORE_OP_OR, res, in_vs.items[i], 1, false);
+      if (gk == V_GATE_NOR)
+         res = emit_unary(fc, CORE_OP_NOT, res, 1, false);
+      break;
+   case V_GATE_XOR:
+   case V_GATE_XNOR:
+      for (unsigned i = 1; i < in_vs.count; i++)
+         res = emit_binary(fc, CORE_OP_XOR, res, in_vs.items[i], 1, false);
+      if (gk == V_GATE_XNOR)
+         res = emit_unary(fc, CORE_OP_NOT, res, 1, false);
+      break;
+   default:
+      res = emit_opaque(fc, 1, "unsupported gate", g, env->bn->block);
+      break;
+   }
+   ACLEAR(in_vs);
+
+   record_cont_assign_lhs(fc, env, vlog_target(g), res);
+}
+
+static bool event_to_net_bit(flat_ctx_t *fc, blk_env_t *env, vlog_node_t ev,
+                             int32_t *net_out, uint32_t *bit_out,
+                             core_edge_t *edge_out)
+{
+   if (vlog_kind(ev) != V_EVENT)
+      return false;
+
+   const v_event_kind_t ek = vlog_subkind(ev);
+   if (ek == V_EVENT_POSEDGE)
+      *edge_out = CORE_EDGE_POS;
+   else if (ek == V_EVENT_NEGEDGE)
+      *edge_out = CORE_EDGE_NEG;
+   else
+      return false;
+
+   vlog_node_t val = vlog_value(ev);
+   blk_node_t *owner = NULL;
+   vlog_node_t decl = NULL;
+   int64_t elem_pos = -1;
+   uint64_t lo64 = 0, hi64 = 0;
+   if (!target_static_range(env->bn, val, &owner, &decl, &elem_pos,
+                            &lo64, &hi64, false))
+      return false;
+
+   blk_env_t *oenv = hash_get(fc->bn_to_env, owner);
+   if (oenv == NULL)
+      return false;
+   int32_t raw_nid = -1;
+   uint32_t bit_lo = (uint32_t)lo64;
+   unpacked_arr_t *ua = env_lookup_unpacked(oenv, decl);
+   if (ua != NULL && elem_pos >= 0 && (uint64_t)elem_pos < ua->depth) {
+      raw_nid = ua->base_net_id + (int32_t)elem_pos;
+      bit_lo = (uint32_t)(lo64 - (uint64_t)elem_pos * ua->width);
+   }
+   else
+      raw_nid = env_lookup_net(oenv, decl);
+   if (raw_nid < 0)
+      return false;
+
+   *net_out = core_net_find(fc->r, raw_nid);
+   *bit_out = bit_lo;
+   return true;
+}
+
+static bool expr_mentions_net(flat_ctx_t *fc, blk_env_t *env, vlog_node_t e,
+                              int32_t target_net)
+{
+   if (e == NULL)
+      return false;
+
+   switch (vlog_kind(e)) {
+   case V_REF:
+      if (vlog_has_ref(e)) {
+         const int32_t nid = env_lookup_net(env, vlog_ref(e));
+         if (nid >= 0 && core_net_find(fc->r, nid) == target_net)
+            return true;
+      }
+      return false;
+   case V_BIT_SELECT:
+   case V_PART_SELECT:
+   case V_UNARY:
+   case V_CAST:
+   case V_MEMBER_REF:
+      return vlog_has_value(e)
+         && expr_mentions_net(fc, env, vlog_value(e), target_net);
+   case V_BINARY:
+      return expr_mentions_net(fc, env, vlog_left(e), target_net)
+         || expr_mentions_net(fc, env, vlog_right(e), target_net);
+   case V_COND_EXPR:
+      return expr_mentions_net(fc, env, vlog_value(e), target_net)
+         || expr_mentions_net(fc, env, vlog_left(e), target_net)
+         || expr_mentions_net(fc, env, vlog_right(e), target_net);
+   default:
+      return false;
+   }
+}
+
+static vlog_node_t first_exec_stmt(vlog_node_t s)
+{
+   while (s != NULL && vlog_kind(s) == V_SEQ_BLOCK && vlog_stmts(s) > 0)
+      s = vlog_stmt(s, 0);
+   return s;
+}
+
+static void emit_comb_always_results(flat_ctx_t *fc, const ssa_state_t *ssa)
+{
+   for (unsigned i = 0; i < ssa->binds.count; i++) {
+      const ssa_bind_t *b = &(ssa->binds.items[i]);
+      if (!b->written || b->target_id < 0)
+         continue;
+
+      const int32_t nid = b->target_id;
+      core_net_t *net = &(fc->r->nets.items[nid]);
+      const int32_t val_v = b->val_v;
+
+      // Check whether unconditionally assigned on all paths (def_v == CONST_1)
+      bool always_def = false;
+      if (b->def_v == fc->v_const1_1)
+         always_def = true;
+      else if (vert_const_truth(fc, b->def_v, &always_def) && always_def)
+         always_def = true;
+
+      if (always_def) {
+         // Pure combinational driver!
+         if (net->driver_v < 0)
+            net->driver_v = val_v;
+         else {
+            // Multiple disjoint-slice always blocks? Handle PART_INSERT merge
+            // If val_v is a chain of PART_INSERTs on NET_RD(nid), record slice_wrs
+            // Otherwise overwrite driver_v (rare)
+            const core_vert_t *vv = &(fc->r->verts.items[val_v]);
+            if (vv->op == CORE_OP_PART_INSERT) {
+               core_slice_wr_t swr = {
+                  .lo = vv->bit_lo, .width = vv->ins_width, .val_v = vv->b
+               };
+               APUSH(net->slice_wrs, swr);
+            }
+            else
+               net->driver_v = val_v;
+         }
+         if (fc->r->verts.items[val_v].op == CORE_OP_CONST)
+            net->flags |= CORE_NET_CONST;
+      }
+      else {
+         // Incomplete assignment -> Latch!
+         // Strip top-level self-hold MUX_IF(en, new_d, NET_RD(nid)) if present
+         int32_t en_v = b->def_v;
+         int32_t d_v = val_v;
+         const core_vert_t *vv = &(fc->r->verts.items[val_v]);
+         if (vv->op == CORE_OP_MUX_IF) {
+            const int32_t rd_v = net->rd_vert;
+            if (rd_v >= 0 && vv->c == rd_v) {
+               en_v = vv->a;
+               d_v = vv->b;
+            }
+            else if (rd_v >= 0 && vv->b == rd_v) {
+               en_v = emit_unary(fc, CORE_OP_LNOT, vv->a, 1, false);
+               d_v = vv->c;
+            }
+         }
+
+         const int32_t lid = alloc_vert(fc, CORE_OP_LATCH, net->width,
+                                        net->is_signed, net->is_two_state);
+         const int32_t aux = (int32_t)fc->r->latches.count;
+         core_latch_t lt = {
+            .vert_id = lid,
+            .net_id  = nid,
+            .en_v    = en_v,
+            .d_v     = d_v,
+         };
+         APUSH(fc->r->latches, lt);
+         fc->r->verts.items[lid].aux_id = aux;
+         fc->r->verts.items[lid].a = en_v;
+         fc->r->verts.items[lid].b = d_v;
+         fc->r->nets.items[nid].flags |= CORE_NET_LATCH;
+      }
+   }
+}
+
+static void lower_always_comb(flat_ctx_t *fc, blk_env_t *env,
+                              const vlog_node_list_t *stmts)
+{
+   ssa_state_t ssa = { .is_seq = false, .path_cond_v = -1 };
+   for (unsigned i = 0; i < stmts->count; i++)
+      lower_stmt(fc, env, &ssa, stmts->items[i]);
+
+   emit_comb_always_results(fc, &ssa);
+   ssa_free(&ssa);
+}
+
+static void lower_always_seq(flat_ctx_t *fc, blk_env_t *env,
+                             const vlog_node_list_t *stmts,
+                             int32_t clk_net, uint32_t clk_bit,
+                             core_edge_t clk_edge,
+                             int32_t rst_net, uint32_t rst_bit,
+                             core_edge_t rst_edge)
+{
+   ssa_state_t rst_ssa = { .is_seq = true, .path_cond_v = -1 };
+   if (rst_net >= 0) {
+      // Evaluate reset branch with rst_net[rst_bit] bound to its active edge level
+      fc->override_net_id = rst_net;
+      fc->override_bit = rst_bit;
+      fc->override_val_v = (rst_edge == CORE_EDGE_NEG)
+         ? fc->v_const0_1 : fc->v_const1_1;
+      for (unsigned i = 0; i < stmts->count; i++)
+         lower_stmt(fc, env, &rst_ssa, stmts->items[i]);
+      fc->override_net_id = -1;
+      fc->override_val_v = -1;
+   }
+
+   // Evaluate clocked branch (with rst_net bound to inactive level if async reset)
+   bool track_pc = false;
+   for (blk_env_t *ce = env; ce != NULL; ce = ce->parent) {
+      if (ce->has_mem) { track_pc = true; break; }
+      if (!ce->bn->is_gen) break;
+   }
+   ssa_state_t clk_ssa = {
+      .is_seq = true, .track_path_cond = track_pc, .path_cond_v = -1
+   };
+   if (rst_net >= 0) {
+      fc->override_net_id = rst_net;
+      fc->override_bit = rst_bit;
+      fc->override_val_v = (rst_edge == CORE_EDGE_NEG)
+         ? fc->v_const1_1 : fc->v_const0_1;
+   }
+   for (unsigned i = 0; i < stmts->count; i++)
+      lower_stmt(fc, env, &clk_ssa, stmts->items[i]);
+   fc->override_net_id = -1;
+   fc->override_val_v = -1;
+
+   fc->r->nets.items[clk_net].flags |= CORE_NET_CLOCK;
+   if (rst_net >= 0)
+      fc->r->nets.items[rst_net].flags |= CORE_NET_ASYNC_RST;
+
+   // Collect all module nets written via NBA (or blocking if no NBA for that net)
+   A(int32_t) written_nets = AINIT;
+   for (unsigned i = 0; i < clk_ssa.nba_binds.count; i++) {
+      const ssa_bind_t *b = &(clk_ssa.nba_binds.items[i]);
+      if (b->written && b->target_id >= 0)
+         APUSH(written_nets, b->target_id);
+   }
+   for (unsigned i = 0; i < rst_ssa.nba_binds.count; i++) {
+      const ssa_bind_t *b = &(rst_ssa.nba_binds.items[i]);
+      if (!b->written || b->target_id < 0)
+         continue;
+      bool dup = false;
+      for (unsigned j = 0; j < written_nets.count; j++) {
+         if (written_nets.items[j] == b->target_id) { dup = true; break; }
+      }
+      if (!dup)
+         APUSH(written_nets, b->target_id);
+   }
+   // Module vars written ONLY by blocking assign (rare, e.g. non-local reg)
+   for (unsigned i = 0; i < clk_ssa.binds.count; i++) {
+      const ssa_bind_t *b = &(clk_ssa.binds.items[i]);
+      if (!b->written || b->target_id < 0)
+         continue;
+      bool dup = false;
+      for (unsigned j = 0; j < written_nets.count; j++) {
+         if (written_nets.items[j] == b->target_id) { dup = true; break; }
+      }
+      if (!dup)
+         APUSH(written_nets, b->target_id);
+   }
+
+   for (unsigned i = 0; i < written_nets.count; i++) {
+      const int32_t nid = written_nets.items[i];
+      core_net_t *net = &(fc->r->nets.items[nid]);
+
+      const ssa_bind_t *cb = ssa_find_bind(&clk_ssa.nba_binds, nid);
+      if (cb == NULL)
+         cb = ssa_find_bind(&clk_ssa.binds, nid);
+      const ssa_bind_t *rb = ssa_find_bind(&rst_ssa.nba_binds, nid);
+      if (rb == NULL)
+         rb = ssa_find_bind(&rst_ssa.binds, nid);
+
+      int32_t d_v = (cb != NULL) ? cb->val_v : emit_net_rd(fc, nid);
+      int32_t en_v = -1;
+
+      // Extract top-level FF clock enable: MUX_IF(en, new_d, NET_RD(nid))
+      const core_vert_t *dv = &(fc->r->verts.items[d_v]);
+      const int32_t rd_v = net->rd_vert;
+      if (dv->op == CORE_OP_MUX_IF && rd_v >= 0) {
+         if (dv->c == rd_v) {
+            en_v = dv->a;
+            d_v = dv->b;
+         }
+         else if (dv->b == rd_v) {
+            en_v = emit_unary(fc, CORE_OP_LNOT, dv->a, 1, false);
+            d_v = dv->c;
+         }
+      }
+
+      int32_t this_rst_net = -1;
+      uint32_t this_rst_bit = 0;
+      core_edge_t this_rst_edge = CORE_EDGE_NONE;
+      int32_t rst_val_v = -1;
+      if (rb != NULL && rb->written) {
+         this_rst_net = rst_net;
+         this_rst_bit = rst_bit;
+         this_rst_edge = rst_edge;
+         rst_val_v = rb->val_v;
+      }
+
+      const int32_t fid = alloc_vert(fc, CORE_OP_FF, net->width,
+                                     net->is_signed, net->is_two_state);
+      const int32_t aux = (int32_t)fc->r->ffs.count;
+      core_ff_t ff = {
+         .vert_id   = fid,
+         .net_id    = nid,
+         .clk_net   = clk_net,
+         .clk_bit   = clk_bit,
+         .clk_edge  = clk_edge,
+         .rst_net   = this_rst_net,
+         .rst_bit   = this_rst_bit,
+         .rst_edge  = this_rst_edge,
+         .rst_val_v = rst_val_v,
+         .en_v      = en_v,
+         .d_v       = d_v,
+      };
+      APUSH(fc->r->ffs, ff);
+      fc->r->verts.items[fid].aux_id = aux;
+      fc->r->verts.items[fid].a = d_v;
+      fc->r->verts.items[fid].b = en_v;
+      fc->r->verts.items[fid].c = rst_val_v;
+      fc->r->nets.items[nid].flags |= CORE_NET_FF;
+   }
+
+   // Emit memory writes
+   for (unsigned i = 0; i < clk_ssa.memwrs.count; i++) {
+      const ssa_memwr_t *mw = &(clk_ssa.memwrs.items[i]);
+      const core_net_t *mem = &(fc->r->nets.items[mw->mem_id]);
+      const int32_t wid = alloc_vert(fc, CORE_OP_MEM_WR, mw->bit_width,
+                                     mem->is_signed, mem->is_two_state);
+      const int32_t aux = (int32_t)fc->r->memwrs.count;
+      core_memwr_t rec = {
+         .vert_id   = wid,
+         .mem_id    = mw->mem_id,
+         .clk_net   = clk_net,
+         .clk_bit   = clk_bit,
+         .clk_edge  = clk_edge,
+         .en_v      = mw->en_v,
+         .addr_v    = mw->addr_v,
+         .data_v    = mw->data_v,
+         .bit_lo    = mw->bit_lo,
+         .bit_width = mw->bit_width,
+      };
+      APUSH(fc->r->memwrs, rec);
+      fc->r->verts.items[wid].aux_id = aux;
+      fc->r->verts.items[wid].a = mw->addr_v;
+      fc->r->verts.items[wid].b = mw->data_v;
+      fc->r->verts.items[wid].c = mw->en_v;
+   }
+
+   ACLEAR(written_nets);
+   ssa_free(&rst_ssa);
+   ssa_free(&clk_ssa);
+}
+
+static void lower_always_stmt(flat_ctx_t *fc, blk_env_t *env, vlog_node_t s)
+{
+   // Fresh local map per always block
+   if (fc->local_map != NULL) {
+      hash_free(fc->local_map);
+      fc->local_map = NULL;
+   }
+   ACLEAR(fc->locals);
+
+   const vlog_always_kind_t ak = vlog_subkind(s);
+   vlog_node_list_t body_stmts = AINIT;
+
+   if (ak == V_ALWAYS_COMB || ak == V_ALWAYS_COMB_DONE
+       || ak == V_ALWAYS_LATCH || ak == V_ALWAYS_LATCH_DONE) {
+      if (vlog_stmts(s) > 0) {
+         vlog_node_t top = vlog_stmt(s, 0);
+         if (vlog_kind(top) == V_SEQ_BLOCK) {
+            for (unsigned i = 0; i < vlog_decls(top); i++) {
+               vlog_node_t d = vlog_decl(top, i);
+               if (vlog_kind(d) == V_VAR_DECL) {
+                  const uint32_t dw = vlog_has_type(d)
+                     ? MAX(1u, vlog_size(vlog_type(d))) : 32;
+                  add_local_var(fc, d, dw, vlog_is_signed(d),
+                                vlog_has_type(d) && vlog_is_two_state(vlog_type(d)));
+               }
+            }
+            const unsigned ns = vlog_stmts(top);
+            for (unsigned i = 0; i < ns; i++) {
+               vlog_node_t st = vlog_stmt(top, i);
+               if (i == ns - 1 && vlog_kind(st) == V_TIMING && vlog_stmts(st) == 0)
+                  break;
+               APUSH(body_stmts, st);
+            }
+         }
+         else {
+            for (unsigned i = 0; i < vlog_stmts(s); i++)
+               APUSH(body_stmts, vlog_stmt(s, i));
+         }
+      }
+      lower_always_comb(fc, env, &body_stmts);
+      ACLEAR(body_stmts);
+      return;
+   }
+
+   if (vlog_stmts(s) == 0) {
+      ACLEAR(body_stmts);
+      return;
+   }
+
+   vlog_node_t top = vlog_stmt(s, 0);
+   vlog_node_t timing = top;
+   vlog_node_t blk = NULL;
+   if (vlog_stmts(s) == 1 && vlog_kind(top) == V_SEQ_BLOCK
+       && vlog_stmts(top) > 0) {
+      blk = top;
+      for (unsigned i = 0; i < vlog_decls(blk); i++) {
+         vlog_node_t d = vlog_decl(blk, i);
+         if (vlog_kind(d) == V_VAR_DECL) {
+            const uint32_t dw = vlog_has_type(d)
+               ? MAX(1u, vlog_size(vlog_type(d))) : 32;
+            add_local_var(fc, d, dw, vlog_is_signed(d),
+                          vlog_has_type(d) && vlog_is_two_state(vlog_type(d)));
+         }
+      }
+      timing = vlog_stmt(blk, 0);
+   }
+
+   if (vlog_kind(timing) != V_TIMING) {
+      emit_opaque(fc, 1, "always missing timing", s, env->bn->block);
+      ACLEAR(body_stmts);
+      return;
+   }
+
+   vlog_node_t ctrl = vlog_value(timing);
+   if (vlog_kind(ctrl) != V_EVENT_CONTROL) {
+      emit_opaque(fc, 1, "always non-event timing", s, env->bn->block);
+      ACLEAR(body_stmts);
+      return;
+   }
+
+   for (unsigned i = 0; i < vlog_stmts(timing); i++)
+      APUSH(body_stmts, vlog_stmt(timing, i));
+   if (blk != NULL) {
+      for (unsigned i = 1; i < vlog_stmts(blk); i++)
+         APUSH(body_stmts, vlog_stmt(blk, i));
+   }
+
+   const unsigned np = vlog_params(ctrl);
+   bool all_level = true;
+   for (unsigned i = 0; i < np; i++) {
+      vlog_node_t ev = vlog_param(ctrl, i);
+      if (vlog_kind(ev) != V_EVENT || vlog_subkind(ev) != V_EVENT_LEVEL) {
+         all_level = false;
+         break;
+      }
+   }
+
+   if (all_level) {
+      lower_always_comb(fc, env, &body_stmts);
+      ACLEAR(body_stmts);
+      return;
+   }
+
+   // Sequential FF / MEM_WR
+   int32_t n0 = -1, n1 = -1;
+   uint32_t b0 = 0, b1 = 0;
+   core_edge_t e0 = CORE_EDGE_NONE, e1 = CORE_EDGE_NONE;
+   if (np == 0 || np > 2
+       || !event_to_net_bit(fc, env, vlog_param(ctrl, 0), &n0, &b0, &e0)
+       || (np == 2 && !event_to_net_bit(fc, env, vlog_param(ctrl, 1),
+                                        &n1, &b1, &e1))) {
+      emit_opaque(fc, 1, "unrecognised seq edge", s, env->bn->block);
+      ACLEAR(body_stmts);
+      return;
+   }
+
+   if (np == 1) {
+      lower_always_seq(fc, env, &body_stmts, n0, b0, e0, -1, 0, CORE_EDGE_NONE);
+   }
+   else {
+      vlog_node_t first = body_stmts.count > 0
+         ? first_exec_stmt(body_stmts.items[0]) : NULL;
+      if (first == NULL || vlog_kind(first) != V_IF || vlog_conds(first) == 0
+          || !vlog_has_value(vlog_cond(first, 0))) {
+         emit_opaque(fc, 1, "two-edge always without if", s, env->bn->block);
+         ACLEAR(body_stmts);
+         return;
+      }
+      vlog_node_t cond0 = vlog_value(vlog_cond(first, 0));
+      const bool t0 = expr_mentions_net(fc, env, cond0, n0);
+      const bool t1 = expr_mentions_net(fc, env, cond0, n1);
+      if (t0 == t1) {
+         emit_opaque(fc, 1, "ambiguous async reset", s, env->bn->block);
+         ACLEAR(body_stmts);
+         return;
+      }
+      if (t1)
+         lower_always_seq(fc, env, &body_stmts, n0, b0, e0, n1, b1, e1);
+      else
+         lower_always_seq(fc, env, &body_stmts, n1, b1, e1, n0, b0, e0);
+   }
+
+   ACLEAR(body_stmts);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Region Flattening Driver
+
+static void populate_block_nets(flat_ctx_t *fc, blk_node_t *bn,
+                                blk_env_t *parent_env, bool is_root)
+{
+   blk_env_t *env = xcalloc(sizeof(blk_env_t));
+   env->bn = bn;
+   env->parent = parent_env;
+   APUSH(fc->envs, env);
+   hash_put(fc->bn_to_env, bn, env);
+   APUSH(fc->r->blocks, bn->block);
+
+   vlog_node_t body = bn->body;
+   const unsigned ndecls = vlog_decls(body);
+   env->net_map = hash_new(MAX(16u, ndecls * 2));
+
+   // Populate genvar / runtime params into env->const_map
+   const vlog_flags_t bflags = vlog_flags(body);
+   if ((bflags & VLOG_F_GEN_SHARED) && tree_genmaps(bn->block) == 1
+       && ndecls > 0) {
+      vlog_node_t gv = vlog_decl(body, ndecls - 1);
+      if (vlog_kind(gv) == V_GENVAR_DECL) {
+         if (env->const_map == NULL)
+            env->const_map = hash_new(8);
+         const_val_t *cv = xcalloc(sizeof(const_val_t));
+         cv->width = 32;
+         cv->is_signed = true;
+         cv->nwords = 1;
+         cv->a_inline = (uint64_t)(uint32_t)tree_ival(
+            tree_value(tree_genmap(bn->block, 0)));
+         APUSH(fc->const_vals, cv);
+         hash_put(env->const_map, gv, cv);
+      }
+   }
+   else if ((bflags & VLOG_F_PARAM_SHARED) && tree_genmaps(bn->block) >= 2) {
+      unsigned gp = 0;
+      const unsigned nmaps = tree_genmaps(bn->block);
+      for (unsigned i = 0; i < ndecls; i++) {
+         vlog_node_t p = vlog_decl(body, i);
+         if (vlog_kind(p) != V_LOCALPARAM
+             || !(vlog_flags(p) & VLOG_F_RUNTIME_PARAM))
+            continue;
+         if (gp + 1 >= nmaps)
+            break;
+         jit_scalar_t a = {
+            .integer = tree_ival(tree_value(tree_genmap(bn->block, gp)))
+         };
+         jit_scalar_t b = {
+            .integer = tree_ival(tree_value(tree_genmap(bn->block, gp + 1)))
+         };
+         gp += 2;
+         number_t num = number_from_jit(vlog_width(p), vlog_is_signed(p), a, b);
+         const_val_t *cv = xcalloc(sizeof(const_val_t));
+         cv->width = number_width(num);
+         cv->is_signed = number_signed(num);
+         cv->nwords = core_nwords(cv->width);
+         if (cv->nwords == 1)
+            number_word(num, 0, &cv->a_inline, &cv->b_inline);
+         else {
+            cv->a_wide = xmalloc_array(cv->nwords, sizeof(uint64_t));
+            cv->b_wide = xmalloc_array(cv->nwords, sizeof(uint64_t));
+            for (uint32_t w = 0; w < cv->nwords; w++)
+               number_word(num, w, &cv->a_wide[w], &cv->b_wide[w]);
+         }
+         if (env->const_map == NULL)
+            env->const_map = hash_new(8);
+         APUSH(fc->const_vals, cv);
+         hash_put(env->const_map, p, cv);
+      }
+   }
+
+   // Pass 1: create nets/memories for V_NET_DECL and V_VAR_DECL
+   for (unsigned i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(body, i);
+      const vlog_kind_t dk = vlog_kind(d);
+      if (dk != V_NET_DECL && dk != V_VAR_DECL)
+         continue;
+
+      uint32_t w = 1, md = 0;
+      int64_t mlo = 0;
+      bool sg = false, ts = false, im = false, mu = true;
+      if (!decl_type_info(d, &w, &sg, &ts, &im, &md, &mlo, &mu))
+         continue;
+
+      const bool scalarise_unpacked = im && (
+         dk == V_NET_DECL
+         || (md <= 64 && (bn->dyn_wr_mems == NULL
+                          || !hset_contains(bn->dyn_wr_mems, d))));
+
+      if (scalarise_unpacked) {
+         const int32_t base_nid = (int32_t)fc->r->nets.count;
+         const bool mat = bn->mat_decls != NULL && hset_contains(bn->mat_decls, d);
+         for (uint32_t k = 0; k < md; k++) {
+            const int32_t nid = (int32_t)fc->r->nets.count;
+            core_net_t net = {
+               .id           = nid,
+               .width        = w,
+               .is_signed    = sg,
+               .is_two_state = ts,
+               .is_mem       = false,
+               .block        = bn->block,
+               .decl         = d,
+               .hier_name    = ident_sprintf("%s.%s[%"PRIi64"]",
+                                             istr(bn->hier_name),
+                                             istr(vlog_ident(d)),
+                                             mlo + (int64_t)k),
+               .alias_to     = -1,
+               .driver_v     = -1,
+               .init_v       = -1,
+               .rd_vert      = -1,
+            };
+            if (mat) {
+               net.flags |= CORE_NET_MATERIALISED;
+               fc->r->n_materialised++;
+            }
+            APUSH(fc->r->nets, net);
+         }
+         unpacked_arr_t *ua = xcalloc(sizeof(unpacked_arr_t));
+         ua->base_net_id = base_nid;
+         ua->depth = md;
+         ua->lo = mlo;
+         ua->up = mu;
+         ua->width = w;
+         ua->is_signed = sg;
+         ua->decl = d;
+         APUSH(fc->unpacked_arrs, ua);
+         if (env->unpacked_map == NULL)
+            env->unpacked_map = hash_new(16);
+         hash_put(env->unpacked_map, d, ua);
+         continue;
+      }
+
+      const int32_t nid = (int32_t)fc->r->nets.count;
+      core_net_t net = {
+         .id           = nid,
+         .width        = w,
+         .is_signed    = sg,
+         .is_two_state = ts,
+         .is_mem       = im,
+         .mem_depth    = md,
+         .mem_lo       = mlo,
+         .mem_up       = mu,
+         .block        = bn->block,
+         .decl         = d,
+         .hier_name    = ident_prefix(bn->hier_name, vlog_ident(d), '.'),
+         .alias_to     = -1,
+         .driver_v     = -1,
+         .init_v       = -1,
+         .rd_vert      = -1,
+      };
+      if (bn->mat_decls != NULL && hset_contains(bn->mat_decls, d)) {
+         net.flags |= CORE_NET_MATERIALISED;
+         fc->r->n_materialised++;
+      }
+      if (dk == V_NET_DECL) {
+         if (vlog_subkind(d) == V_NET_SUPPLY0) {
+            net.flags |= CORE_NET_CONST;
+            net.driver_v = emit_const_fill(fc, w, 0, 0);
+         }
+         else if (vlog_subkind(d) == V_NET_SUPPLY1) {
+            net.flags |= CORE_NET_CONST;
+            net.driver_v = emit_const_fill(fc, w, UINT64_MAX, 0);
+         }
+      }
+      APUSH(fc->r->nets, net);
+      if (im) {
+         APUSH(fc->r->memories, nid);
+         env->has_mem = true;
+      }
+      hash_put(env->net_map, d, (void *)(intptr_t)(nid + 1));
+   }
+
+   // Pass 2: map V_PORT_DECL to its backing net (or create one if missing)
+   for (unsigned i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(body, i);
+      if (vlog_kind(d) != V_PORT_DECL)
+         continue;
+
+      int32_t nid = -1;
+      if (vlog_has_ref(d))
+         nid = env_lookup_net(env, vlog_ref(d));
+      if (nid < 0) {
+         uint32_t w = 1, md = 0;
+         int64_t mlo = 0;
+         bool sg = false, ts = false, im = false, mu = true;
+         decl_type_info(d, &w, &sg, &ts, &im, &md, &mlo, &mu);
+         nid = (int32_t)fc->r->nets.count;
+         core_net_t net = {
+            .id           = nid,
+            .width        = w,
+            .is_signed    = sg,
+            .is_two_state = ts,
+            .block        = bn->block,
+            .decl         = d,
+            .hier_name    = ident_prefix(bn->hier_name, vlog_ident(d), '.'),
+            .alias_to     = -1,
+            .driver_v     = -1,
+            .init_v       = -1,
+            .rd_vert      = -1,
+         };
+         APUSH(fc->r->nets, net);
+      }
+      hash_put(env->net_map, d, (void *)(intptr_t)(nid + 1));
+
+      if (is_root) {
+         if (vlog_subkind(d) == V_PORT_INPUT) {
+            fc->r->nets.items[nid].flags |= CORE_NET_INPUT;
+            APUSH(fc->r->inputs, nid);
+         }
+         else if (vlog_subkind(d) == V_PORT_OUTPUT) {
+            fc->r->nets.items[nid].flags |= CORE_NET_OUTPUT;
+            APUSH(fc->r->outputs, nid);
+         }
+      }
+   }
+
+   for (unsigned i = 0; i < bn->children.count; i++)
+      populate_block_nets(fc, bn->children.items[i], env, false);
+}
+
+// Returns canonical whole-net ID if `expr` refers to the entire net (either
+// plain V_REF or full-width V_PART_SELECT like sig[31:0] on a 32-bit net).
+static int32_t whole_net_ref(flat_ctx_t *fc, blk_env_t *env, vlog_node_t expr)
+{
+   if (expr == NULL)
+      return -1;
+
+   if (vlog_kind(expr) == V_REF && vlog_has_ref(expr)) {
+      const int32_t nid = env_lookup_net(env, vlog_ref(expr));
+      return nid >= 0 ? core_net_find(fc->r, nid) : -1;
+   }
+
+   if (vlog_kind(expr) == V_PART_SELECT || vlog_kind(expr) == V_BIT_SELECT) {
+      blk_node_t *owner = NULL;
+      vlog_node_t decl = NULL;
+      int64_t elem_pos = -1;
+      uint64_t lo64 = 0, hi64 = 0;
+      if (target_static_range(env->bn, expr, &owner, &decl, &elem_pos,
+                              &lo64, &hi64, false)) {
+         blk_env_t *oenv = hash_get(fc->bn_to_env, owner);
+         if (oenv != NULL) {
+            unpacked_arr_t *ua = env_lookup_unpacked(oenv, decl);
+            if (ua != NULL && elem_pos >= 0 && (uint64_t)elem_pos < ua->depth) {
+               const uint64_t ebase = (uint64_t)elem_pos * ua->width;
+               if (lo64 == ebase && hi64 + 1 == ebase + ua->width)
+                  return core_net_find(fc->r, ua->base_net_id + (int32_t)elem_pos);
+            }
+            else if (ua == NULL) {
+               const int32_t raw_nid = env_lookup_net(oenv, decl);
+               if (raw_nid >= 0) {
+                  const int32_t nid = core_net_find(fc->r, raw_nid);
+                  const core_net_t *net = &(fc->r->nets.items[nid]);
+                  if (!net->is_mem && lo64 == 0 && hi64 + 1 == net->width)
+                     return nid;
+               }
+            }
+         }
+      }
+   }
+
+   return -1;
+}
+
+static void collapse_port_maps(flat_ctx_t *fc, blk_node_t *bn, bool is_root)
+{
+   if (!is_root && !bn->is_gen && bn->parent != NULL) {
+      blk_env_t *cenv = hash_get(fc->bn_to_env, bn);
+      blk_env_t *penv = hash_get(fc->bn_to_env, bn->parent);
+      const unsigned bdecls = tree_decls(bn->block);
+      for (unsigned i = 0; i < bdecls; i++) {
+         tree_t td = tree_decl(bn->block, i);
+         if (tree_kind(td) != T_VERILOG)
+            continue;
+         vlog_node_t pm = tree_vlog(td);
+         if (vlog_kind(pm) != V_PORT_MAP || !vlog_has_ref(pm))
+            continue;
+
+         vlog_node_t formal = vlog_ref(pm);
+         vlog_node_t actual = vlog_has_value(pm) ? vlog_value(pm) : NULL;
+         if (actual == NULL)
+            continue;
+
+         const int32_t raw_cnid = env_lookup_net(cenv, formal);
+         if (raw_cnid < 0)
+            continue;
+         const int32_t cnid = core_net_find(fc->r, raw_cnid);
+         const int32_t pnid = whole_net_ref(fc, penv, actual);
+
+         bool collapsed = false;
+         if (pnid >= 0 && pnid != cnid) {
+            core_net_t *pnet = &(fc->r->nets.items[pnid]);
+            core_net_t *cnet = &(fc->r->nets.items[cnid]);
+            const bool both_root_io =
+               ((pnet->flags & (CORE_NET_INPUT | CORE_NET_OUTPUT)) != 0)
+               && ((cnet->flags & (CORE_NET_INPUT | CORE_NET_OUTPUT)) != 0);
+            if (!pnet->is_mem && !cnet->is_mem
+                && pnet->width == cnet->width
+                && pnet->is_two_state == cnet->is_two_state
+                && !both_root_io) {
+               // Always merge child into parent (or root IO stays representative)
+               int32_t rep = pnid, sub = cnid;
+               if ((cnet->flags & (CORE_NET_INPUT | CORE_NET_OUTPUT)) != 0) {
+                  rep = cnid;
+                  sub = pnid;
+               }
+               fc->r->nets.items[sub].alias_to = rep;
+               fc->r->nets.items[rep].flags |=
+                  (fc->r->nets.items[sub].flags & CORE_NET_MATERIALISED);
+               if (fc->r->nets.items[rep].driver_v < 0
+                   && fc->r->nets.items[sub].driver_v >= 0)
+                  fc->r->nets.items[rep].driver_v = fc->r->nets.items[sub].driver_v;
+               fc->r->n_collapsed_nets++;
+               collapsed = true;
+            }
+         }
+
+         if (!collapsed) {
+            port_assign_t pa = {
+               .parent_env = penv,
+               .child_env  = cenv,
+               .formal     = formal,
+               .actual     = actual,
+            };
+            APUSH(fc->port_assigns, pa);
+         }
+      }
+   }
+
+   for (unsigned i = 0; i < bn->children.count; i++)
+      collapse_port_maps(fc, bn->children.items[i], false);
+}
+
+static void lower_block_body(flat_ctx_t *fc, blk_node_t *bn)
+{
+   blk_env_t *env = hash_get(fc->bn_to_env, bn);
+   vlog_node_t body = bn->body;
+
+   // Inline V_NET_DECL continuous assignments & V_VAR_DECL constant initialisers
+   const unsigned ndecls = vlog_decls(body);
+   for (unsigned i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(body, i);
+      if (vlog_kind(d) == V_NET_DECL && vlog_has_value(d)) {
+         const int32_t raw_nid = env_lookup_net(env, d);
+         if (raw_nid < 0)
+            continue;
+         const int32_t nid = core_net_find(fc->r, raw_nid);
+         const core_net_t *net = &(fc->r->nets.items[nid]);
+         const int32_t rhs_v = lower_expr(fc, env, NULL, vlog_value(d),
+                                          net->width, net->is_signed);
+         fc->r->nets.items[nid].driver_v = rhs_v;
+         if (fc->r->verts.items[rhs_v].op == CORE_OP_CONST)
+            fc->r->nets.items[nid].flags |= CORE_NET_CONST;
+      }
+      else if (vlog_kind(d) == V_VAR_DECL && vlog_has_value(d)) {
+         const int32_t raw_nid = env_lookup_net(env, d);
+         if (raw_nid >= 0) {
+            const int32_t nid = core_net_find(fc->r, raw_nid);
+            const core_net_t *net = &(fc->r->nets.items[nid]);
+            fc->r->nets.items[nid].init_v =
+               lower_expr(fc, env, NULL, vlog_value(d), net->width,
+                          net->is_signed);
+         }
+      }
+   }
+
+   // Statements
+   const unsigned nstmts = vlog_stmts(body);
+   for (unsigned i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(body, i);
+      switch (vlog_kind(s)) {
+      case V_INST_LIST:
+      case V_GEN_BLOCK:
+      case V_IF_GENERATE:
+      case V_FOR_GENERATE:
+      case V_DEFPARAM:
+      case V_EMPTY:
+      case V_ATTR_INST:
+      case V_INITIAL:
+         break;
+
+      case V_ASSIGN:
+         {
+            uint32_t lw;
+            bool lsg;
+            expr_self_type(fc, env, vlog_target(s), &lw, &lsg);
+            const int32_t rv = lower_expr(fc, env, NULL, vlog_value(s), lw, lsg);
+            record_cont_assign_lhs(fc, env, vlog_target(s), rv);
+         }
+         break;
+
+      case V_GATE_INST:
+         lower_gate_inst(fc, env, s);
+         break;
+
+      case V_ALWAYS:
+         lower_always_stmt(fc, env, s);
+         break;
+
+      default:
+         emit_opaque(fc, 1, "unsupported top stmt", s, bn->block);
+         break;
+      }
+   }
+
+   for (unsigned i = 0; i < bn->children.count; i++)
+      lower_block_body(fc, bn->children.items[i]);
+}
+
+static int cmp_slice_wr(const void *a, const void *b)
+{
+   const core_slice_wr_t *sa = a;
+   const core_slice_wr_t *sb = b;
+   if (sa->lo < sb->lo) return -1;
+   if (sa->lo > sb->lo) return 1;
+   return 0;
+}
+
+static void assemble_slice_drivers(flat_ctx_t *fc)
+{
+   core_region_t *r = fc->r;
+   for (unsigned i = 0; i < r->nets.count; i++) {
+      core_net_t *net = &(r->nets.items[i]);
+      if (net->alias_to >= 0 || net->slice_wrs.count == 0)
+         continue;
+
+      qsort(net->slice_wrs.items, net->slice_wrs.count,
+            sizeof(core_slice_wr_t), cmp_slice_wr);
+
+      if (net->driver_v >= 0) {
+         // Patch onto existing base driver
+         int32_t cur = net->driver_v;
+         for (unsigned j = 0; j < net->slice_wrs.count; j++) {
+            const core_slice_wr_t *sw = &(net->slice_wrs.items[j]);
+            cur = emit_part_insert(fc, cur, sw->lo, sw->width, sw->val_v);
+         }
+         net->driver_v = cur;
+         continue;
+      }
+
+      // Build single CONCAT from MSB down to LSB (filling any undriven gaps with Z/0)
+      A(int32_t) lsb_to_msb = AINIT;
+      uint32_t pos = 0;
+      for (unsigned j = 0; j < net->slice_wrs.count; j++) {
+         const core_slice_wr_t *sw = &(net->slice_wrs.items[j]);
+         if (sw->lo > pos) {
+            const uint32_t gap = sw->lo - pos;
+            const int32_t z = net->is_two_state
+               ? emit_const_fill(fc, gap, 0, 0)
+               : emit_const_fill(fc, gap, 0, UINT64_MAX);
+            APUSH(lsb_to_msb, z);
+            pos = sw->lo;
+         }
+         if (sw->lo == pos) {
+            APUSH(lsb_to_msb, sw->val_v);
+            pos += sw->width;
+         }
+         else if (sw->lo + sw->width > pos) {
+            const uint32_t skip = pos - sw->lo;
+            const uint32_t rem = sw->width - skip;
+            APUSH(lsb_to_msb, emit_extract(fc, sw->val_v, skip, rem));
+            pos += rem;
+         }
+      }
+      if (pos < net->width) {
+         const uint32_t gap = net->width - pos;
+         const int32_t z = net->is_two_state
+            ? emit_const_fill(fc, gap, 0, 0)
+            : emit_const_fill(fc, gap, 0, UINT64_MAX);
+         APUSH(lsb_to_msb, z);
+      }
+
+      // Reverse to MSB-first for CORE_OP_CONCAT
+      A(int32_t) msb_to_lsb = AINIT;
+      ARESERVE(msb_to_lsb, lsb_to_msb.count);
+      for (int j = (int)lsb_to_msb.count - 1; j >= 0; j--)
+         APUSH(msb_to_lsb, lsb_to_msb.items[j]);
+
+      net->driver_v = emit_concat(fc, msb_to_lsb.items, msb_to_lsb.count);
+      if (fc->r->verts.items[net->driver_v].op == CORE_OP_CONST)
+         net->flags |= CORE_NET_CONST;
+      ACLEAR(lsb_to_msb);
+      ACLEAR(msb_to_lsb);
+   }
+}
+
+static core_region_t *flatten_region(build_index_t *idx, blk_node_t *root_bn,
+                                     int32_t region_id)
+{
+   core_region_t *r = xcalloc(sizeof(core_region_t));
+   r->id = region_id;
+   r->root_block = root_bn->block;
+   r->root_name = root_bn->hier_name;
+
+   flat_ctx_t fc = {
+      .idx             = idx,
+      .r               = r,
+      .bn_to_env       = hash_new(64),
+      .const1_map      = ihash_new(256),
+      .extract_map     = ihash_new(1024),
+      .unary_map       = ihash_new(1024),
+      .max_unroll      = core_max_unroll(),
+      .override_net_id = -1,
+      .override_val_v  = -1,
+   };
+
+   fc.v_const0_1 = emit_const_u64(&fc, 1, 0, 0, false);
+   fc.v_const1_1 = emit_const_u64(&fc, 1, 1, 0, false);
+
+   // 1. Create nets & parameter/genvar environments across the region
+   populate_block_nets(&fc, root_bn, NULL, true);
+
+   // 2. Collapse whole-net V_PORT_MAP connections via union-find
+   collapse_port_maps(&fc, root_bn, true);
+
+   // Canonicalise region->inputs / region->outputs through union-find
+   for (unsigned i = 0; i < r->inputs.count; i++)
+      r->inputs.items[i] = core_net_find(r, r->inputs.items[i]);
+   for (unsigned i = 0; i < r->outputs.count; i++)
+      r->outputs.items[i] = core_net_find(r, r->outputs.items[i]);
+
+   // 3. Lower non-collapsed V_PORT_MAPs as continuous assignments
+   for (unsigned i = 0; i < fc.port_assigns.count; i++) {
+      const port_assign_t *pa = &(fc.port_assigns.items[i]);
+      const int32_t raw_cnid = env_lookup_net(pa->child_env, pa->formal);
+      if (raw_cnid < 0)
+         continue;
+      const int32_t cnid = core_net_find(r, raw_cnid);
+      const core_net_t *cnet = &(r->nets.items[cnid]);
+
+      if (vlog_subkind(pa->formal) == V_PORT_INPUT) {
+         const int32_t rhs_v = lower_expr(&fc, pa->parent_env, NULL, pa->actual,
+                                          cnet->width, cnet->is_signed);
+         r->nets.items[cnid].driver_v = rhs_v;
+         if (r->verts.items[rhs_v].op == CORE_OP_CONST)
+            r->nets.items[cnid].flags |= CORE_NET_CONST;
+      }
+      else if (vlog_subkind(pa->formal) == V_PORT_OUTPUT) {
+         const int32_t rhs_v = emit_net_rd(&fc, cnid);
+         record_cont_assign_lhs(&fc, pa->parent_env, pa->actual, rhs_v);
+      }
+   }
+
+   // 4. Lower all continuous assigns, gates, and always blocks
+   lower_block_body(&fc, root_bn);
+
+   // 5. Assemble multi-slice continuous assigns into CONCAT/PART_INSERT
+   assemble_slice_drivers(&fc);
+
+   // Clean up transient flattening state
+   for (unsigned i = 0; i < fc.envs.count; i++) {
+      if (fc.envs.items[i]->net_map != NULL)
+         hash_free(fc.envs.items[i]->net_map);
+      if (fc.envs.items[i]->unpacked_map != NULL)
+         hash_free(fc.envs.items[i]->unpacked_map);
+      if (fc.envs.items[i]->const_map != NULL)
+         hash_free(fc.envs.items[i]->const_map);
+      free(fc.envs.items[i]);
+   }
+   ACLEAR(fc.envs);
+   for (unsigned i = 0; i < fc.unpacked_arrs.count; i++)
+      free(fc.unpacked_arrs.items[i]);
+   ACLEAR(fc.unpacked_arrs);
+   for (unsigned i = 0; i < fc.const_vals.count; i++) {
+      free(fc.const_vals.items[i]->a_wide);
+      free(fc.const_vals.items[i]->b_wide);
+      free(fc.const_vals.items[i]);
+   }
+   ACLEAR(fc.const_vals);
+   ACLEAR(fc.port_assigns);
+   ACLEAR(fc.locals);
+   if (fc.local_map != NULL)
+      hash_free(fc.local_map);
+   hash_free(fc.bn_to_env);
+   ihash_free(fc.const1_map);
+   ihash_free(fc.extract_map);
+   ihash_free(fc.unary_map);
+
+   return r;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Reporting & Public Entry Point
+
+static void print_core_report(const core_design_t *d, const build_index_t *idx,
+                              bool dump_detail)
+{
+   uint64_t tot_verts = 0, tot_expr = 0, tot_const = 0, tot_rd = 0, tot_memrd = 0;
+   uint64_t tot_ff = 0, tot_latch = 0, tot_mem = 0, tot_memwr = 0, tot_opq = 0;
+   uint64_t tot_nets = 0, tot_coll = 0, tot_in = 0, tot_out = 0, tot_mat = 0;
+   uint64_t tot_blocks = 0;
+
+   for (unsigned i = 0; i < d->regions.count; i++) {
+      const core_region_t *r = d->regions.items[i];
+      tot_blocks += r->blocks.count;
+      tot_verts  += r->verts.count;
+      tot_expr   += r->n_expr_verts;
+      tot_const  += r->n_const_verts;
+      tot_rd     += r->n_net_rd_verts;
+      tot_memrd  += r->n_mem_rd_verts;
+      tot_ff     += r->ffs.count;
+      tot_latch  += r->latches.count;
+      tot_mem    += r->memories.count;
+      tot_memwr  += r->memwrs.count;
+      tot_opq    += r->opaques.count;
+      tot_nets   += r->nets.count;
+      tot_coll   += r->n_collapsed_nets;
+      tot_in     += r->inputs.count;
+      tot_out    += r->outputs.count;
+      tot_mat    += r->n_materialised;
+   }
+
+   printf("SVCORE: %u regions (%"PRIu64" blocks) built in %.1fms: "
+          "verts=%"PRIu64" (expr=%"PRIu64" const=%"PRIu64" rd=%"PRIu64
+          " memrd=%"PRIu64" ff=%"PRIu64" latch=%"PRIu64" memwr=%"PRIu64
+          " opaque=%"PRIu64") mems=%"PRIu64" nets=%"PRIu64" (collapsed=%"PRIu64
+          " in=%"PRIu64" out=%"PRIu64" mat=%"PRIu64")\n",
+          d->regions.count, tot_blocks, (double)d->build_us / 1000.0,
+          tot_verts, tot_expr, tot_const, tot_rd, tot_memrd,
+          tot_ff, tot_latch, tot_memwr, tot_opq,
+          tot_mem, tot_nets, tot_coll, tot_in, tot_out, tot_mat);
+
+   if (dump_detail) {
+      for (unsigned i = 0; i < d->regions.count; i++) {
+         const core_region_t *r = d->regions.items[i];
+         printf("  region[%u] %s: blocks=%u verts=%u (expr=%u const=%u rd=%u "
+                "memrd=%u ff=%u latch=%u memwr=%u opaque=%u) mems=%u "
+                "nets=%u (collapsed=%u in=%u out=%u mat=%u)\n",
+                i, istr(r->root_name), r->blocks.count, r->verts.count,
+                r->n_expr_verts, r->n_const_verts, r->n_net_rd_verts,
+                r->n_mem_rd_verts, r->ffs.count, r->latches.count,
+                r->memwrs.count, r->opaques.count, r->memories.count,
+                r->nets.count, r->n_collapsed_nets, r->inputs.count,
+                r->outputs.count, r->n_materialised);
+
+         if (r->opaques.count > 0) {
+            const unsigned show = MIN(r->opaques.count, 10u);
+            for (unsigned j = 0; j < show; j++) {
+               const core_opaque_t *op = &(r->opaques.items[j]);
+               printf("    opaque[%u]: %s (%s in %s)\n", j, op->reason,
+                      op->node != NULL ? vlog_kind_str(vlog_kind(op->node)) : "?",
+                      op->block != NULL ? istr(block_hier_name(op->block)) : "?");
+            }
+         }
+
+         if (i == 0) {
+            uint32_t op_cnt[CORE_OP_OPAQUE + 1] = {};
+            for (unsigned v = 0; v < r->verts.count; v++)
+               op_cnt[r->verts.items[v].op]++;
+            printf("    region[0] op histogram:");
+            for (unsigned o = 0; o <= CORE_OP_OPAQUE; o++) {
+               if (op_cnt[o] > 0)
+                  printf(" %s=%u", core_op_name((core_op_t)o), op_cnt[o]);
+            }
+            printf("\n");
+            for (unsigned n = 0; n < r->nets.count; n++) {
+               if (r->nets.items[n].flags & CORE_NET_MATERIALISED)
+                  printf("    mat net[%u]: %s (alias_to=%d)\n", n,
+                         istr(r->nets.items[n].hier_name),
+                         r->nets.items[n].alias_to);
+            }
+         }
+      }
+
+      unsigned shown = 0;
+      for (unsigned i = 0; i < idx->all_blocks.count && shown < 25; i++) {
+         const blk_node_t *bn = idx->all_blocks.items[i];
+         if (!bn->eligible && bn->disq_reason != NULL) {
+            printf("  disqualified %s: %s\n", istr(bn->hier_name),
+                   bn->disq_reason);
+            shown++;
+         }
+      }
+   }
+
+   fflush(stdout);
+}
+
+core_design_t *svcore_build_regions(tree_t top)
+{
+   assert(tree_kind(top) == T_ELAB);
+
+   svcore_reset();
+
+   const uint64_t t0 = get_timestamp_us();
+
+   build_index_t idx = {
+      .top       = top,
+      .block_map = hash_new(256),
+      .path_map  = shash_new(256),
+   };
+
+   // Phase 1: Build block tree index
+   const unsigned ntops = tree_stmts(top);
+   for (unsigned i = 0; i < ntops; i++) {
+      tree_t s = tree_stmt(top, i);
+      if (tree_kind(s) == T_BLOCK) {
+         blk_node_t *root = index_build_walk(&idx, s, NULL);
+         APUSH(idx.roots, root);
+      }
+   }
+
+   // Scan all V_HIER_REF reads and writes
+   scan_all_hrefs(&idx);
+
+   // Phase 2: Local eligibility check + bottom-up subtree eligibility
+   for (unsigned i = 0; i < idx.all_blocks.count; i++)
+      check_block_local_eligibility(&idx, idx.all_blocks.items[i]);
+
+   for (unsigned i = 0; i < idx.roots.count; i++)
+      compute_subtree_eligibility(idx.roots.items[i]);
+
+   // Select maximal eligible subtrees
+   blk_list_t region_roots = AINIT;
+   for (unsigned i = 0; i < idx.roots.count; i++)
+      select_regions_walk(idx.roots.items[i], &region_roots);
+
+   // Mark nets read via V_HIER_REF from outside their region as MATERIALISED
+   for (unsigned i = 0; i < idx.hrefs.count; i++) {
+      const href_rec_t *hr = &(idx.hrefs.items[i]);
+      if (hr->is_write || hr->target_bn == NULL || hr->target_decl == NULL)
+         continue;
+      if (hr->target_bn->region_id >= 0
+          && hr->src_bn->region_id != hr->target_bn->region_id) {
+         if (hr->target_bn->mat_decls == NULL)
+            hr->target_bn->mat_decls = hset_new(8);
+         hset_insert(hr->target_bn->mat_decls, hr->target_decl);
+      }
+   }
+
+   // Phase 3: Flatten each region into a word-level 4-state DFG
+   core_design_t *design = xcalloc(sizeof(core_design_t));
+   design->top = top;
+
+   for (unsigned i = 0; i < region_roots.count; i++) {
+      core_region_t *r = flatten_region(&idx, region_roots.items[i], (int32_t)i);
+      APUSH(design->regions, r);
+   }
+
+   design->build_us = get_timestamp_us() - t0;
+   current_design = design;
+
+   const bool dump_detail = core_dump_enabled();
+   if (dump_detail || opt_get_int(OPT_ELAB_STATS) || opt_get_int(OPT_RT_STATS)
+       || opt_get_int(OPT_VERBOSE))
+      print_core_report(design, &idx, dump_detail);
+
+   // Free index structures
+   ACLEAR(region_roots);
+   for (unsigned i = 0; i < idx.drv_pool.count; i++) {
+      ACLEAR(idx.drv_pool.items[i]->ranges);
+      free(idx.drv_pool.items[i]);
+   }
+   ACLEAR(idx.drv_pool);
+   for (unsigned i = 0; i < idx.const_pool.count; i++)
+      free(idx.const_pool.items[i]);
+   ACLEAR(idx.const_pool);
+   for (unsigned i = 0; i < idx.all_blocks.count; i++) {
+      blk_node_t *bn = idx.all_blocks.items[i];
+      ACLEAR(bn->children);
+      free(bn->norm_path);
+      if (bn->decl_set != NULL) hset_free(bn->decl_set);
+      if (bn->const_cache != NULL) hash_free(bn->const_cache);
+      if (bn->drv_map != NULL) hash_free(bn->drv_map);
+      if (bn->dyn_wr_mems != NULL) hset_free(bn->dyn_wr_mems);
+      if (bn->mat_decls != NULL) hset_free(bn->mat_decls);
+      if (bn->ext_wr_decls != NULL) hset_free(bn->ext_wr_decls);
+      free(bn);
+   }
+   ACLEAR(idx.all_blocks);
+   ACLEAR(idx.roots);
+   ACLEAR(idx.hrefs);
+   hash_free(idx.block_map);
+   shash_free(idx.path_map);
+
+   return design;
 }

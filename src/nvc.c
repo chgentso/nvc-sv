@@ -42,6 +42,7 @@
 #include "rt/rorder.h"
 #include "rt/status.h"
 #include "rt/wave.h"
+#include "svcore/core-ir.h"
 #include "svsim/svsim-plan.h"
 #include "scan.h"
 #include "scandeps.h"
@@ -1441,6 +1442,7 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
    vhpi_run_callbacks(vhpiCbStartOfElaboration);
 
    svsim_auto_reset();
+   svcore_reset();
 
    const bool chain_run = next_cmd < argc && argv[next_cmd][1] == 'r';
    const bool defer_lower = !check_crv && chain_run
