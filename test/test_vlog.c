@@ -5881,12 +5881,12 @@ START_TEST(test_reheat_missing_recovery)
       LOCAL_TEXT_BUF path = tb_new();
       ck_assert(lib_mir_path(wlib, tree_ident(e), path));
 
-      int fd = open(tb_get(path), O_RDWR);
+      int fd = open(tb_get(path), O_RDWR | O_BINARY);
       ck_assert_int_ge(fd, 0);
       uint8_t byte = 0;
-      ck_assert_int_eq(pread(fd, &byte, 1, (off_t)lazy_off), 1);
+      ck_assert_int_eq(test_pread(fd, &byte, 1, (off_t)lazy_off), 1);
       byte ^= 0xff;
-      ck_assert_int_eq(pwrite(fd, &byte, 1, (off_t)lazy_off), 1);
+      ck_assert_int_eq(test_pwrite(fd, &byte, 1, (off_t)lazy_off), 1);
       close(fd);
 
       mir_context_t *mc2 = mir_context_new();

@@ -1631,10 +1631,10 @@ START_TEST(test_persist1)
                                  true, true));
    mir_context_free(rej2);
 
-   int cfd = open(tmp_path, O_RDWR);
+   int cfd = open(tmp_path, O_RDWR | O_BINARY);
    ck_assert_int_ge(cfd, 0);
    uint8_t zero_byte = 0;
-   ck_assert_int_eq(pwrite(cfd, &zero_byte, 1, 2), 1);
+   ck_assert_int_eq(test_pwrite(cfd, &zero_byte, 1, 2), 1);
    close(cfd);
 
    mir_context_t *rej3 = mir_context_new();
@@ -1902,12 +1902,12 @@ START_TEST(test_persist_missing_recovery)
    const mir_lazy_stub_t *stub = untag_pointer(stub_ptr, mir_lazy_stub_t);
    ck_assert_int_gt(stub->comp_len, 0);
 
-   int fd = open(tmp_path, O_RDWR);
+   int fd = open(tmp_path, O_RDWR | O_BINARY);
    ck_assert_int_ge(fd, 0);
    uint8_t byte = 0;
-   ck_assert_int_eq(pread(fd, &byte, 1, (off_t)stub->off), 1);
+   ck_assert_int_eq(test_pread(fd, &byte, 1, (off_t)stub->off), 1);
    byte ^= 0xff;
-   ck_assert_int_eq(pwrite(fd, &byte, 1, (off_t)stub->off), 1);
+   ck_assert_int_eq(test_pwrite(fd, &byte, 1, (off_t)stub->off), 1);
    close(fd);
 
    test_missing_ctx_t rctx = {
