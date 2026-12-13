@@ -498,7 +498,7 @@ static bool blk_eval_const_int(blk_node_t *bn, vlog_node_t expr, int64_t *out)
    case V_NUMBER:
       {
          number_t n = vlog_number(expr);
-         if (!number_is_defined(n))
+         if (!number_is_defined(n) || number_width(n) > 64)
             return false;
          *out = number_integer(n);
          return true;
@@ -1901,8 +1901,10 @@ static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
                return;
             }
             if (vlog_has_value(d)) {
+               vlog_node_t iv = vlog_value(d);
                int64_t tmp;
-               if (!blk_eval_const_int(bn, vlog_value(d), &tmp)) {
+               if (vlog_kind(iv) != V_NUMBER
+                   && !blk_eval_const_int(bn, iv, &tmp)) {
                   blk_disqualify(bn, "non-const var init");
                   return;
                }

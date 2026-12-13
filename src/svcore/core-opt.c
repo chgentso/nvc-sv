@@ -547,7 +547,7 @@ static int32_t opt_make_const_fill(opt_ctx_t *oc, uint32_t width,
                                    uint64_t a_fill, uint64_t b_fill)
 {
    const uint32_t nw = core_nwords(width);
-   uint64_t buf_a[4], buf_b[4];
+   uint64_t buf_a[4] = {}, buf_b[4] = {};
    uint64_t *pa = buf_a, *pb = buf_b;
    if (nw > 4) {
       pa = xmalloc_array(nw, sizeof(uint64_t));
