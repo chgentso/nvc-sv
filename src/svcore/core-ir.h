@@ -211,6 +211,7 @@ typedef struct {
 
 typedef enum {
    CORE_VERT_NO_Z = (1u << 0),
+   CORE_VERT_OOB_ZERO = (1u << 1),
 } core_vert_flags_t;
 
 typedef enum {

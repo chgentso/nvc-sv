@@ -187,6 +187,33 @@ static bool const_is_u64(const core_region_t *r, const core_vert_t *v,
    return true;
 }
 
+static bool const_is_i64(const core_region_t *r, const core_vert_t *v,
+                         int64_t *out)
+{
+   assert(v->op == CORE_OP_CONST);
+   const uint64_t *ca = const_a_ptr(r, v);
+   const uint64_t *cb = const_b_ptr(r, v);
+   for (uint32_t i = 0; i < v->const_nwords; i++) {
+      if (cb[i] != 0)
+         return false;
+   }
+   if (v->const_nwords == 1) {
+      uint64_t val = ca[0];
+      if (v->width < 64u && (val & (UINT64_C(1) << (v->width - 1u))))
+         val |= ~width_mask64(v->width);
+      *out = (int64_t)val;
+      return true;
+   }
+   const bool neg = (ca[0] & (UINT64_C(1) << 63)) != 0;
+   for (uint32_t i = 1; i < v->const_nwords; i++) {
+      const uint64_t exp = neg ? word_mask(v->width, i) : 0u;
+      if (ca[i] != exp)
+         return false;
+   }
+   *out = (int64_t)ca[0];
+   return true;
+}
+
 static void mw_add(const uint64_t *a, const uint64_t *b, uint32_t width,
                    uint32_t nw, uint64_t *out)
 {
@@ -1854,7 +1881,7 @@ static void update_vert_flags(core_region_t *r, int32_t vid)
    case CORE_OP_MEM_RD:
       if (v->a >= 0 && r->nets.items[v->a].is_two_state) {
          nz = true;
-         if (r->two_state_mode)
+         if (r->two_state_mode || (v->flags & CORE_VERT_OOB_ZERO))
             k2s = true;
       }
       break;
@@ -1993,7 +2020,8 @@ static void update_vert_flags(core_region_t *r, int32_t vid)
    case CORE_OP_DYN_EXTRACT:
       if (v->a >= 0) {
          nz = (r->verts.items[v->a].flags & CORE_VERT_NO_Z) != 0;
-         if (r->two_state_mode && r->verts.items[v->a].is_two_state
+         if ((r->two_state_mode || (v->flags & CORE_VERT_OOB_ZERO))
+             && r->verts.items[v->a].is_two_state
              && (v->b < 0 || r->verts.items[v->b].is_two_state))
             k2s = true;
       }
@@ -2928,25 +2956,57 @@ static void simplify_vert(opt_ctx_t *oc, int32_t vid)
 
    case CORE_OP_DYN_EXTRACT:
       {
+         const int32_t src = v->a;
          const int32_t iv = v->b;
+         const bool oob_zero = r->two_state_mode
+            || (v->flags & CORE_VERT_OOB_ZERO) != 0;
+         const uint64_t f = oob_zero ? 0u : UINT64_MAX;
          const core_vert_t *idx_v = &(r->verts.items[iv]);
          if (idx_v->op == CORE_OP_CONST) {
             if (const_has_xz(r, idx_v)) {
-               opt_redirect(oc, vid, opt_make_const_fill(oc, width, UINT64_MAX, UINT64_MAX));
+               opt_redirect(oc, vid, opt_make_const_fill(oc, width, f, f));
                r->opt.n_const_folds++;
                return;
             }
-            uint64_t idx_val = 0;
-            if (const_is_u64(r, idx_v, &idx_val)
-                && idx_val < r->verts.items[v->a].width) {
-               const int32_t ext = opt_make_extract(oc, v->a, (uint32_t)idx_val,
-                                                    width);
-               opt_redirect(oc, vid, ext);
+            int64_t sidx = 0;
+            const uint32_t sw = r->verts.items[src].width;
+            if (const_is_i64(r, idx_v, &sidx)
+                && sidx < (int64_t)sw && sidx + (int64_t)width > 0) {
+               int32_t repl;
+               if (sidx >= 0) {
+                  if ((uint64_t)sidx + width <= sw) {
+                     repl = opt_make_extract(oc, src, (uint32_t)sidx, width);
+                  }
+                  else {
+                     const uint32_t vw = sw - (uint32_t)sidx;
+                     const int32_t lp = opt_make_extract(oc, src, (uint32_t)sidx, vw);
+                     const int32_t hp = opt_make_const_fill(oc, width - vw, f, f);
+                     const int32_t parts[2] = { hp, lp };
+                     repl = opt_make_concat(oc, parts, 2, width);
+                  }
+               }
+               else {
+                  const uint32_t lpw = (uint32_t)(-sidx);
+                  const uint32_t rem = width - lpw;
+                  const int32_t lp = opt_make_const_fill(oc, lpw, f, f);
+                  if (rem <= sw) {
+                     const int32_t hp = opt_make_extract(oc, src, 0, rem);
+                     const int32_t parts[2] = { hp, lp };
+                     repl = opt_make_concat(oc, parts, 2, width);
+                  }
+                  else {
+                     const int32_t mid = opt_make_extract(oc, src, 0, sw);
+                     const int32_t hp = opt_make_const_fill(oc, rem - sw, f, f);
+                     const int32_t parts[3] = { hp, mid, lp };
+                     repl = opt_make_concat(oc, parts, 3, width);
+                  }
+               }
+               opt_redirect(oc, vid, repl);
                r->opt.n_slice_simps++;
                return;
             }
-            // Out of bounds constant index -> all X
-            opt_redirect(oc, vid, opt_make_const_fill(oc, width, UINT64_MAX, UINT64_MAX));
+            // Out of bounds constant index
+            opt_redirect(oc, vid, opt_make_const_fill(oc, width, f, f));
             r->opt.n_const_folds++;
             return;
          }

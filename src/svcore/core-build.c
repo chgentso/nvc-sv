@@ -2588,6 +2588,51 @@ static int32_t emit_extract(flat_ctx_t *fc, int32_t src_v, uint32_t lo,
    return id;
 }
 
+static int32_t emit_oob_fill(flat_ctx_t *fc, uint32_t width, bool oob_zero)
+{
+   const uint64_t f = oob_zero ? 0u : UINT64_MAX;
+   return emit_const_fill(fc, width, f, f);
+}
+
+static int32_t emit_extract_oob(flat_ctx_t *fc, int32_t src_v, int64_t lo,
+                                uint32_t width, bool oob_zero)
+{
+   const uint32_t sw = fc->r->verts.items[src_v].width;
+   if (lo >= (int64_t)sw || lo + (int64_t)width <= 0)
+      return emit_oob_fill(fc, width, oob_zero);
+
+   if (lo >= 0) {
+      if ((uint64_t)lo + width <= sw)
+         return emit_extract(fc, src_v, (uint32_t)lo, width);
+      const uint32_t valid_w = sw - (uint32_t)lo;
+      const int32_t lo_part = emit_extract(fc, src_v, (uint32_t)lo, valid_w);
+      const int32_t hi_pad = emit_oob_fill(fc, width - valid_w, oob_zero);
+      const bool two_s = fc->r->verts.items[lo_part].is_two_state
+         && fc->r->verts.items[hi_pad].is_two_state;
+      const int32_t cid = alloc_vert(fc, CORE_OP_CONCAT, width, false, two_s);
+      core_vert_t *cv = &(fc->r->verts.items[cid]);
+      cv->arg_off = fc->r->arg_pool.count;
+      cv->nargs = 2;
+      APUSH(fc->r->arg_pool, hi_pad);
+      APUSH(fc->r->arg_pool, lo_part);
+      return cid;
+   }
+
+   const uint32_t lo_pad_w = (uint32_t)(-lo);
+   const uint32_t rem_w = width - lo_pad_w;
+   const int32_t hi_part = emit_extract_oob(fc, src_v, 0, rem_w, oob_zero);
+   const int32_t lo_pad = emit_oob_fill(fc, lo_pad_w, oob_zero);
+   const bool two_s = fc->r->verts.items[hi_part].is_two_state
+      && fc->r->verts.items[lo_pad].is_two_state;
+   const int32_t cid = alloc_vert(fc, CORE_OP_CONCAT, width, false, two_s);
+   core_vert_t *cv = &(fc->r->verts.items[cid]);
+   cv->arg_off = fc->r->arg_pool.count;
+   cv->nargs = 2;
+   APUSH(fc->r->arg_pool, hi_part);
+   APUSH(fc->r->arg_pool, lo_pad);
+   return cid;
+}
+
 static int32_t emit_part_insert(flat_ctx_t *fc, int32_t base_v, uint32_t lo,
                                 uint32_t ins_w, int32_t val_v)
 {
@@ -3673,27 +3718,21 @@ static void expr_self_type(flat_ctx_t *fc, blk_env_t *env, vlog_node_t e,
    }
 }
 
-// Compute LSB bit offset (either static or dynamic vertex) for a packed select
-// step on a value of `cur_w` bits and type `cur_type`.
+// Compute LSB bit offset (either static signed offset or dynamic signed vertex)
+// for a packed select step on a value of `cur_w` bits and type `cur_type`.
 static bool compute_packed_index(flat_ctx_t *fc, blk_env_t *env,
                                  ssa_state_t *ssa, vlog_node_t idx_expr,
                                  int64_t dl, int64_t dr, uint32_t dsz,
                                  uint32_t elem_w,
-                                 bool *is_static, uint32_t *static_off,
+                                 bool *is_static, int64_t *static_off,
                                  int32_t *dyn_off_v)
 {
+   (void)dsz;
    int64_t iv;
    if (blk_eval_const_int(env->bn, idx_expr, &iv)) {
       const int64_t pos = (dl >= dr) ? (iv - dr) : (dr - iv);
-      if (pos >= 0 && (uint64_t)pos < dsz) {
-         *is_static = true;
-         *static_off = (uint32_t)pos * elem_w;
-         *dyn_off_v = -1;
-         return true;
-      }
-      // Out-of-bounds static index -> dynamic/X path
       *is_static = true;
-      *static_off = UINT32_MAX;
+      *static_off = pos * (int64_t)elem_w;
       *dyn_off_v = -1;
       return true;
    }
@@ -3707,20 +3746,15 @@ static bool compute_packed_index(flat_ctx_t *fc, blk_env_t *env,
    if (vert_is_const1(fc, iv_v, &ca, &cb) && cb == 0) {
       const int64_t civ = isg ? sext64(ca, iw) : (int64_t)ca;
       const int64_t pos = (dl >= dr) ? (civ - dr) : (dr - civ);
-      if (pos >= 0 && (uint64_t)pos < dsz) {
-         *is_static = true;
-         *static_off = (uint32_t)pos * elem_w;
-         *dyn_off_v = -1;
-         return true;
-      }
       *is_static = true;
-      *static_off = UINT32_MAX;
+      *static_off = pos * (int64_t)elem_w;
       *dyn_off_v = -1;
       return true;
    }
 
-   // Dynamic bit offset: pos = (dl >= dr) ? (idx - dr) : (dr - idx); off = pos * elem_w
-   const uint32_t calc_w = MAX(iw, 32u);
+   // Dynamic signed bit offset: pos = (dl >= dr) ? (idx - dr) : (dr - idx); off = pos * elem_w
+   // Widen unsigned indices by 1 bit so the sign bit is always 0 before any subtraction.
+   const uint32_t calc_w = isg ? MAX(iw, 32u) : MAX(iw + 1u, 32u);
    int32_t idx32 = emit_resize(fc, iv_v, calc_w, isg);
    int32_t pos_v;
    if (dl >= dr) {
@@ -3738,8 +3772,8 @@ static bool compute_packed_index(flat_ctx_t *fc, blk_env_t *env,
    }
    if (elem_w > 1)
       pos_v = emit_binary(fc, CORE_OP_MUL, pos_v,
-                          emit_const_u64(fc, calc_w, elem_w, 0, false),
-                          calc_w, false);
+                          emit_const_u64(fc, calc_w, elem_w, 0, true),
+                          calc_w, true);
    *is_static = false;
    *static_off = 0;
    *dyn_off_v = pos_v;
@@ -3767,6 +3801,7 @@ static int32_t lower_select_read(flat_ctx_t *fc, blk_env_t *env,
    int32_t mem_id = -1;
    unpacked_arr_t *ua = NULL;
    unsigned packed_dim = 0;
+   bool base_2s = fc->r->two_state_mode;
 
    // Check if base is a procedural local var, unpacked 1D memory, or module net
    if (cur != NULL && vlog_kind(cur) == V_REF && vlog_has_ref(cur)) {
@@ -3774,6 +3809,7 @@ static int32_t lower_select_read(flat_ctx_t *fc, blk_env_t *env,
       if (lid < 0) {
          base_v = ssa_read(fc, ssa, lid);
          cur_w = fc->locals.items[-lid - 1].width;
+         base_2s |= fc->locals.items[-lid - 1].is_two_state;
          vlog_node_t ldecl = fc->locals.items[-lid - 1].decl;
          if (vlog_has_type(ldecl))
             cur_type = unwrap_typedef(vlog_type(ldecl));
@@ -3781,12 +3817,15 @@ static int32_t lower_select_read(flat_ctx_t *fc, blk_env_t *env,
       else if ((ua = env_lookup_unpacked(env, vlog_ref(cur))) != NULL) {
          cur_w = ua->width;
          cur_type = unwrap_typedef(vlog_type(ua->decl));
+         if (cur_type != NULL)
+            base_2s |= vlog_is_two_state(cur_type);
       }
       else {
          const int32_t nid = env_lookup_net(env, vlog_ref(cur));
          if (nid >= 0) {
             const int32_t c_nid = core_net_find(fc->r, nid);
             const core_net_t *net = &(fc->r->nets.items[c_nid]);
+            base_2s |= net->is_two_state;
             if (net->is_mem) {
                mem_id = c_nid;
                cur_w = net->width;
@@ -3808,6 +3847,8 @@ static int32_t lower_select_read(flat_ctx_t *fc, blk_env_t *env,
       base_v = lower_expr(fc, env, ssa, cur, bw, bsg);
       cur_w = fc->r->verts.items[base_v].width;
       cur_type = safe_expr_type(cur);
+      if (cur_type != NULL)
+         base_2s |= vlog_is_two_state(cur_type);
    }
 
    for (int si = nsteps - 1; si >= 0; si--) {
@@ -3836,7 +3877,7 @@ static int32_t lower_select_read(flat_ctx_t *fc, blk_env_t *env,
                if (is_st) {
                   const int64_t ep = iv - ua->lo;
                   if (ep < 0 || (uint64_t)ep >= ua->depth)
-                     base_v = emit_const_fill(fc, ua->width, UINT64_MAX, UINT64_MAX);
+                     base_v = emit_oob_fill(fc, ua->width, base_2s);
                   else
                      base_v = ssa_read_expr(fc, ssa,
                                             core_net_find(fc->r, ua->base_net_id + (int32_t)ep));
@@ -3845,8 +3886,7 @@ static int32_t lower_select_read(flat_ctx_t *fc, blk_env_t *env,
                   // Dynamic read of scalarised unpacked array -> CASE_SEL
                   const uint32_t iw = fc->r->verts.items[idx_v].width;
                   const bool isg = fc->r->verts.items[idx_v].is_signed;
-                  const int32_t def_x = emit_const_fill(fc, ua->width,
-                                                        UINT64_MAX, UINT64_MAX);
+                  const int32_t def_x = emit_oob_fill(fc, ua->width, base_2s);
                   A(int32_t) preds = AINIT;
                   A(int32_t) vals = AINIT;
                   ARESERVE(preds, ua->depth);
@@ -3890,6 +3930,8 @@ static int32_t lower_select_read(flat_ctx_t *fc, blk_env_t *env,
                                        aw, true);
                }
                base_v = emit_mem_rd(fc, mem_id, addr_v);
+               if (base_2s)
+                  fc->r->verts.items[base_v].flags |= CORE_VERT_OOB_ZERO;
                mem_id = -1;
                continue;
             }
@@ -3908,21 +3950,20 @@ static int32_t lower_select_read(flat_ctx_t *fc, blk_env_t *env,
 
             const uint32_t ew = (dsz > 0 && cur_w >= dsz) ? (cur_w / dsz) : 1;
             bool is_st = false;
-            uint32_t st_off = 0;
+            int64_t st_off = 0;
             int32_t dyn_off = -1;
             compute_packed_index(fc, env, ssa, idx_e, dl, dr, dsz, ew,
                                  &is_st, &st_off, &dyn_off);
             if (is_st) {
-               if (st_off == UINT32_MAX)
-                  base_v = emit_const_fill(fc, ew, UINT64_MAX, UINT64_MAX);
-               else
-                  base_v = emit_extract(fc, base_v, st_off, ew);
+               base_v = emit_extract_oob(fc, base_v, st_off, ew, base_2s);
             }
             else {
                const int32_t id = alloc_vert(fc, CORE_OP_DYN_EXTRACT, ew,
                                              false, false);
                fc->r->verts.items[id].a = base_v;
                fc->r->verts.items[id].b = dyn_off;
+               if (base_2s)
+                  fc->r->verts.items[id].flags |= CORE_VERT_OOB_ZERO;
                base_v = id;
             }
             cur_w = ew;
@@ -3952,10 +3993,7 @@ static int32_t lower_select_read(flat_ctx_t *fc, blk_env_t *env,
             const int64_t p1 = (dl >= dr) ? (sr - dr) : (dr - sr);
             const int64_t plo = MIN(p0, p1), phi = MAX(p0, p1);
             const uint32_t sw = (uint32_t)(phi - plo + 1) * ew;
-            if (plo < 0 || (uint64_t)phi >= dsz)
-               base_v = emit_const_fill(fc, sw, UINT64_MAX, UINT64_MAX);
-            else
-               base_v = emit_extract(fc, base_v, (uint32_t)plo * ew, sw);
+            base_v = emit_extract_oob(fc, base_v, plo * (int64_t)ew, sw, base_2s);
             cur_w = sw;
          }
          else if (rk == V_RANGE_POS || rk == V_RANGE_NEG) {
@@ -3966,7 +4004,7 @@ static int32_t lower_select_read(flat_ctx_t *fc, blk_env_t *env,
                                   env->bn->block);
             const uint32_t sw = (uint32_t)sw_elems * ew;
             bool is_st = false;
-            uint32_t st_off = 0;
+            int64_t st_off = 0;
             int32_t dyn_off = -1;
             compute_packed_index(fc, env, ssa, vlog_left(step), dl, dr, dsz, ew,
                                  &is_st, &st_off, &dyn_off);
@@ -3974,17 +4012,9 @@ static int32_t lower_select_read(flat_ctx_t *fc, blk_env_t *env,
             const bool need_sub = (rk == V_RANGE_NEG && dl >= dr)
                || (rk == V_RANGE_POS && dl < dr);
             if (is_st) {
-               if (st_off == UINT32_MAX)
-                  base_v = emit_const_fill(fc, sw, UINT64_MAX, UINT64_MAX);
-               else {
-                  const int64_t lo = need_sub
-                     ? ((int64_t)st_off - (int64_t)(sw_elems - 1) * ew)
-                     : (int64_t)st_off;
-                  if (lo < 0 || (uint64_t)lo + sw > cur_w)
-                     base_v = emit_const_fill(fc, sw, UINT64_MAX, UINT64_MAX);
-                  else
-                     base_v = emit_extract(fc, base_v, (uint32_t)lo, sw);
-               }
+               const int64_t lo = need_sub
+                  ? (st_off - (int64_t)(sw_elems - 1) * ew) : st_off;
+               base_v = emit_extract_oob(fc, base_v, lo, sw, base_2s);
             }
             else {
                if (need_sub && sw_elems > 1) {
@@ -3999,6 +4029,8 @@ static int32_t lower_select_read(flat_ctx_t *fc, blk_env_t *env,
                                              false, false);
                fc->r->verts.items[id].a = base_v;
                fc->r->verts.items[id].b = dyn_off;
+               if (base_2s)
+                  fc->r->verts.items[id].flags |= CORE_VERT_OOB_ZERO;
                base_v = id;
             }
             cur_w = sw;
@@ -4030,6 +4062,7 @@ static int32_t lower_select_read(flat_ctx_t *fc, blk_env_t *env,
          base_v = emit_extract(fc, base_v, moff_lsb, mw);
          cur_w = mw;
          cur_type = vlog_type(md);
+         base_2s = fc->r->two_state_mode || vlog_is_two_state(cur_type);
          packed_dim = 0;
       }
    }
@@ -4810,7 +4843,7 @@ static void assign_ssa_lhs(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
 
    // Compute packed bit slice offset/width from remaining steps
    bool is_static = true;
-   uint32_t static_lo = 0;
+   int64_t static_lo = 0;
    int32_t dyn_lo_v = -1;
    uint32_t slice_w = cur_w;
    unsigned packed_dim = 0;
@@ -4835,29 +4868,29 @@ static void assign_ssa_lhs(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
             packed_dim++;
             const uint32_t ew = (dsz > 0 && slice_w >= dsz) ? (slice_w / dsz) : 1;
             bool step_st = false;
-            uint32_t step_off = 0;
+            int64_t step_off = 0;
             int32_t step_dyn = -1;
             compute_packed_index(fc, env, ssa, vlog_param(step, p), dl, dr,
                                  dsz, ew, &step_st, &step_off, &step_dyn);
             if (step_st) {
-               if (step_off == UINT32_MAX)
+               if (step_off < 0 || (uint64_t)step_off >= slice_w)
                   return;   // Out-of-range write is a no-op in Verilog
                if (is_static)
                   static_lo += step_off;
-               else if (step_off > 0) {
+               else if (step_off != 0) {
                   const uint32_t dw = fc->r->verts.items[dyn_lo_v].width;
                   dyn_lo_v = emit_binary(fc, CORE_OP_ADD, dyn_lo_v,
-                                         emit_const_u64(fc, dw, step_off, 0, true),
+                                         emit_const_u64(fc, dw, (uint64_t)step_off, 0, true),
                                          dw, true);
                }
             }
             else {
                if (is_static) {
                   is_static = false;
-                  if (static_lo > 0) {
+                  if (static_lo != 0) {
                      const uint32_t dw = fc->r->verts.items[step_dyn].width;
                      dyn_lo_v = emit_binary(fc, CORE_OP_ADD, step_dyn,
-                                            emit_const_u64(fc, dw, static_lo, 0, true),
+                                            emit_const_u64(fc, dw, (uint64_t)static_lo, 0, true),
                                             dw, true);
                   }
                   else
@@ -4897,15 +4930,13 @@ static void assign_ssa_lhs(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
             const int64_t p0 = (dl >= dr) ? (sl - dr) : (dr - sl);
             const int64_t p1 = (dl >= dr) ? (sr - dr) : (dr - sr);
             const int64_t plo = MIN(p0, p1), phi = MAX(p0, p1);
-            if (plo < 0 || (uint64_t)phi >= dsz)
-               return;
-            const uint32_t off = (uint32_t)plo * ew;
+            const int64_t off = plo * (int64_t)ew;
             if (is_static)
                static_lo += off;
-            else if (off > 0) {
+            else if (off != 0) {
                const uint32_t dw = fc->r->verts.items[dyn_lo_v].width;
                dyn_lo_v = emit_binary(fc, CORE_OP_ADD, dyn_lo_v,
-                                      emit_const_u64(fc, dw, off, 0, true),
+                                      emit_const_u64(fc, dw, (uint64_t)off, 0, true),
                                       dw, true);
             }
             slice_w = (uint32_t)(phi - plo + 1) * ew;
@@ -4918,23 +4949,18 @@ static void assign_ssa_lhs(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
                return;
             }
             bool step_st = false;
-            uint32_t step_off = 0;
+            int64_t step_off = 0;
             int32_t step_dyn = -1;
             compute_packed_index(fc, env, ssa, vlog_left(step), dl, dr, dsz, ew,
                                  &step_st, &step_off, &step_dyn);
             const bool need_sub = (rk == V_RANGE_NEG && dl >= dr)
                || (rk == V_RANGE_POS && dl < dr);
             if (step_st) {
-               if (step_off == UINT32_MAX)
-                  return;
                const int64_t lo = need_sub
-                  ? ((int64_t)step_off - (int64_t)(sw_elems - 1) * ew)
-                  : (int64_t)step_off;
-               if (lo < 0)
-                  return;
+                  ? (step_off - (int64_t)(sw_elems - 1) * ew) : step_off;
                if (is_static)
-                  static_lo += (uint32_t)lo;
-               else if (lo > 0) {
+                  static_lo += lo;
+               else if (lo != 0) {
                   const uint32_t dw = fc->r->verts.items[dyn_lo_v].width;
                   dyn_lo_v = emit_binary(fc, CORE_OP_ADD, dyn_lo_v,
                                          emit_const_u64(fc, dw, (uint64_t)lo, 0, true),
@@ -4953,10 +4979,10 @@ static void assign_ssa_lhs(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
                if (is_static) {
                   is_static = false;
                   dyn_lo_v = step_dyn;
-                  if (static_lo > 0) {
+                  if (static_lo != 0) {
                      const uint32_t dw = fc->r->verts.items[dyn_lo_v].width;
                      dyn_lo_v = emit_binary(fc, CORE_OP_ADD, dyn_lo_v,
-                                            emit_const_u64(fc, dw, static_lo, 0, true),
+                                            emit_const_u64(fc, dw, (uint64_t)static_lo, 0, true),
                                             dw, true);
                   }
                }
@@ -5011,6 +5037,21 @@ static void assign_ssa_lhs(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
       }
    }
 
+   if (is_static) {
+      if (static_lo >= (int64_t)cur_w || static_lo + (int64_t)slice_w <= 0)
+         return;   // Completely out-of-range write is a no-op
+      if (static_lo < 0) {
+         const uint32_t drop = (uint32_t)(-static_lo);
+         rhs_v = emit_resize(fc, rhs_v, slice_w, false);
+         rhs_v = emit_extract(fc, rhs_v, drop, slice_w - drop);
+         slice_w -= drop;
+         static_lo = 0;
+      }
+      if ((uint64_t)static_lo + slice_w > cur_w) {
+         slice_w = cur_w - (uint32_t)static_lo;
+      }
+   }
+
    if (is_mem) {
       if (!is_static) {
          emit_opaque(fc, cur_w, "dyn bit slice in mem wr", lhs, env->bn->block);
@@ -5021,7 +5062,7 @@ static void assign_ssa_lhs(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
          .en_v      = ssa->path_cond_v,
          .addr_v    = mem_addr_v,
          .data_v    = emit_resize(fc, rhs_v, slice_w, false),
-         .bit_lo    = static_lo,
+         .bit_lo    = (uint32_t)static_lo,
          .bit_width = slice_w,
       };
       APUSH(ssa->memwrs, mw);
@@ -5038,7 +5079,7 @@ static void assign_ssa_lhs(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
                                  : ssa_read(fc, ssa, tid);
    int32_t updated;
    if (is_static)
-      updated = emit_part_insert(fc, base_v, static_lo, slice_w, rhs_v);
+      updated = emit_part_insert(fc, base_v, (uint32_t)static_lo, slice_w, rhs_v);
    else
       updated = emit_dyn_insert(fc, base_v, dyn_lo_v, slice_w, rhs_v);
    ssa_write(fc, ssa, tid, updated, is_nba);

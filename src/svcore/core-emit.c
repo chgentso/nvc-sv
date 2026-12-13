@@ -1077,6 +1077,8 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
          const uint32_t mem_idx = ec->s->mem_idx_of_net[mem_nid];
          assert(mem_idx != CORE_NO_SLOT);
          const uint32_t stride = core_nwords(mem->width);
+         const bool oob_zero = ec->r->two_state_mode
+            || (v->flags & CORE_VERT_OOB_ZERO) != 0;
          eval_t addr = get_vert_val(ec, v->b);
 
          // Bounds check: addr_hi == 0 && addr_a < mem_depth (and addr_b == 0 in 4s)
@@ -1098,7 +1100,7 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
             ec->mu, ptr_at(ec, ec->p_mem_b, mem_idx));
 
          if (!ec->is_4s) {
-            if (ec->r->two_state_mode) {
+            if (oob_zero) {
                emit_bail_if(ec, addr.is_x);
             }
             else {
@@ -1107,7 +1109,7 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
             }
          }
 
-         mir_value_t safe_idx = (ec->is_4s || ec->r->two_state_mode)
+         mir_value_t safe_idx = (ec->is_4s || oob_zero)
             ? u64_sel(ec, in_b, addr.a[0], ec->c_zero) : addr.a[0];
          mir_value_t idx_off = mir_build_cast(ec->mu, ec->t_offset, safe_idx);
          if (stride > 1)
@@ -1121,7 +1123,7 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
                mir_value_t woff = w == 0 ? idx_off
                   : mir_build_add(ec->mu, ec->t_offset, idx_off,
                                   mir_const(ec->mu, ec->t_offset, w));
-               if (!ec->r->two_state_mode) {
+               if (!oob_zero) {
                   mir_value_t mb = mir_build_load(
                      ec->mu, mir_build_array_ref(ec->mu, mb_ptr, woff));
                   any_mb = u64_or(ec, any_mb, mb);
@@ -1130,10 +1132,10 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
                   ec,
                   mir_build_load(ec->mu, mir_build_array_ref(ec->mu, ma_ptr, woff)),
                   word_mask(mem->width, w));
-               res.a[w] = ec->r->two_state_mode
+               res.a[w] = oob_zero
                   ? u64_sel(ec, in_b, la, ec->c_zero) : la;
             }
-            if (!ec->r->two_state_mode)
+            if (!oob_zero)
                emit_bail_if(ec, u64_nz(ec, any_mb));
          }
          else {
@@ -1149,7 +1151,7 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
                   ec,
                   mir_build_load(ec->mu, mir_build_array_ref(ec->mu, mb_ptr, woff)),
                   word_mask(mem->width, w));
-               mir_value_t oob_v = ec->r->two_state_mode
+               mir_value_t oob_v = oob_zero
                   ? ec->c_zero : u64_const(ec, word_mask(mem->width, w));
                res.a[w] = u64_sel(ec, in_b, la, oob_v);
                res.b[w] = u64_sel(ec, in_b, lb, oob_v);
@@ -2285,74 +2287,142 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
       {
          eval_t sv = get_vert_val(ec, v->a);
          eval_t iv = get_vert_val(ec, v->b);
+         const bool oob_zero = ec->r->two_state_mode
+            || (v->flags & CORE_VERT_OOB_ZERO) != 0;
 
-         // idx is LSB bit offset; check 0 <= idx and idx + width <= sv.width
-         mir_value_t hi_or = ec->c_zero;
-         for (uint32_t i = 1; i < iv.nwords; i++)
-            hi_or = u64_or(ec, hi_or, iv.a[i]);
-         mir_value_t hi_nz = u64_nz(ec, hi_or);
-         mir_value_t idx_ok = mir_build_and(
+         // Decode signed two's-complement bit offset s_idx (may be negative from -:)
+         mir_value_t s_idx = (iv.width < 64u)
+            ? u64_sext_from(ec, iv.a[0], iv.width) : iv.a[0];
+         mir_value_t is_neg = u64_nz(ec, u64_and(ec, s_idx,
+                                                 u64_const(ec, UINT64_C(1) << 63)));
+         mir_value_t hi_ok = ec->c_true;
+         if (iv.nwords > 1) {
+            mir_value_t hi_diff = ec->c_zero;
+            for (uint32_t i = 1; i < iv.nwords; i++) {
+               mir_value_t exp = u64_sel(
+                  ec, is_neg, u64_const(ec, word_mask(iv.width, i)), ec->c_zero);
+               hi_diff = u64_or(ec, hi_diff, u64_xor(ec, iv.a[i], exp));
+            }
+            hi_ok = mir_build_not(ec->mu, u64_nz(ec, hi_diff));
+         }
+         mir_value_t neg_idx = u64_sub(ec, ec->c_zero, s_idx);
+         mir_value_t pos_ok = mir_build_and(
             ec->mu,
-            mir_build_not(ec->mu, hi_nz),
-            u64_ult(ec, iv.a[0], u64_const(ec, sv.width)));
+            mir_build_and(ec->mu, hi_ok, mir_build_not(ec->mu, is_neg)),
+            u64_ult(ec, s_idx, u64_const(ec, sv.width)));
+         mir_value_t neg_ok = mir_build_and(
+            ec->mu,
+            mir_build_and(ec->mu, hi_ok, is_neg),
+            u64_ult(ec, neg_idx, u64_const(ec, width)));
 
          if (!ec->is_4s) {
-            if (ec->r->two_state_mode) {
-               emit_bail_if(ec, or_bool(ec, sv.is_x, iv.is_x));
-            }
-            else {
+            if (!oob_zero) {
                mir_value_t full_ok = mir_build_and(
                   ec->mu,
-                  mir_build_not(ec->mu, hi_nz),
+                  mir_build_and(ec->mu, hi_ok, mir_build_not(ec->mu, is_neg)),
                   (sv.width >= width)
-                     ? u64_ult(ec, iv.a[0], u64_const(ec, sv.width - width + 1u))
+                     ? u64_ult(ec, s_idx, u64_const(ec, sv.width - width + 1u))
                      : ec->c_false);
                emit_bail_if(ec, or_bool(ec, or_bool(ec, sv.is_x, iv.is_x),
                                         mir_build_not(ec->mu, full_ok)));
+               eval_t sh = emit_shift_plane(ec, sv.a, sv.width, sv.nwords,
+                                            s_idx, ec->c_false, CORE_OP_SHR, ec->c_zero);
+               eval_t res = alloc_eval(ec, width);
+               for (uint32_t w = 0; w < nw; w++)
+                  res.a[w] = u64_mask(ec, w < sv.nwords ? sh.a[w] : ec->c_zero,
+                                      word_mask(width, w));
+               return res;
             }
-            eval_t sh = emit_shift_plane(ec, sv.a, sv.width, sv.nwords,
-                                         iv.a[0], hi_nz, CORE_OP_SHR, ec->c_zero);
-            eval_t res = alloc_eval(ec, width);
+
+            emit_bail_if(ec, or_bool(ec, sv.is_x, iv.is_x));
+            eval_t psh = emit_shift_plane(ec, sv.a, sv.width, sv.nwords,
+                                          s_idx, ec->c_false, CORE_OP_SHR, ec->c_zero);
+            mir_value_t *src_a = pool_alloc(ec, nw);
             for (uint32_t w = 0; w < nw; w++)
-               res.a[w] = u64_mask(ec, w < sv.nwords ? sh.a[w] : ec->c_zero,
-                                   word_mask(width, w));
+               src_a[w] = w < sv.nwords ? sv.a[w] : ec->c_zero;
+            eval_t nsh = emit_shift_plane(ec, src_a, width, nw,
+                                          neg_idx, ec->c_false, CORE_OP_SHL, ec->c_zero);
+            eval_t res = alloc_eval(ec, width);
+            for (uint32_t w = 0; w < nw; w++) {
+               const uint64_t wm = word_mask(width, w);
+               mir_value_t pv = u64_mask(ec, w < sv.nwords ? psh.a[w] : ec->c_zero, wm);
+               mir_value_t nv = u64_mask(ec, nsh.a[w], wm);
+               res.a[w] = u64_sel(ec, pos_ok, pv, u64_sel(ec, neg_ok, nv, ec->c_zero));
+            }
             return res;
          }
 
-         mir_value_t idx_u = u64_nz(ec, eval_or_b(ec, &iv));
-         mir_value_t valid = mir_build_and(ec->mu, idx_ok,
-                                           mir_build_not(ec->mu, idx_u));
-         eval_t sa = emit_shift_plane(ec, sv.a, sv.width, sv.nwords,
-                                      iv.a[0], hi_nz, CORE_OP_SHR, ec->c_zero);
-         eval_t sb = emit_shift_plane(ec, sv.b, sv.width, sv.nwords,
-                                      iv.a[0], hi_nz, CORE_OP_SHR, ec->c_zero);
+         mir_value_t idx_def = mir_build_not(ec->mu, u64_nz(ec, eval_or_b(ec, &iv)));
+         mir_value_t pos_valid = mir_build_and(ec->mu, pos_ok, idx_def);
+         mir_value_t neg_valid = mir_build_and(ec->mu, neg_ok, idx_def);
 
-         // For partial OOB (idx < sv.width < idx + width), bits >= sv.width - idx are X
-         mir_value_t rem_bits = u64_sub(ec, u64_const(ec, sv.width), iv.a[0]);
+         eval_t psa = emit_shift_plane(ec, sv.a, sv.width, sv.nwords,
+                                       s_idx, ec->c_false, CORE_OP_SHR, ec->c_zero);
+         eval_t psb = emit_shift_plane(ec, sv.b, sv.width, sv.nwords,
+                                       s_idx, ec->c_false, CORE_OP_SHR, ec->c_zero);
+
+         mir_value_t *nsrc_a = pool_alloc(ec, nw);
+         mir_value_t *nsrc_b = pool_alloc(ec, nw);
+         for (uint32_t w = 0; w < nw; w++) {
+            nsrc_a[w] = w < sv.nwords ? sv.a[w] : ec->c_zero;
+            nsrc_b[w] = w < sv.nwords ? sv.b[w] : ec->c_zero;
+         }
+         eval_t nsa = emit_shift_plane(ec, nsrc_a, width, nw,
+                                       neg_idx, ec->c_false, CORE_OP_SHL, ec->c_zero);
+         eval_t nsb = emit_shift_plane(ec, nsrc_b, width, nw,
+                                       neg_idx, ec->c_false, CORE_OP_SHL, ec->c_zero);
+
+         mir_value_t rem_bits = u64_sub(ec, u64_const(ec, sv.width), s_idx);
+         mir_value_t hi_lim = u64_add(ec, neg_idx, u64_const(ec, sv.width));
          eval_t res = alloc_eval(ec, width);
          for (uint32_t w = 0; w < nw; w++) {
             const uint64_t wm = word_mask(width, w);
             mir_value_t wm_v = u64_const(ec, wm);
-            mir_value_t va = u64_mask(ec, w < sv.nwords ? sa.a[w] : ec->c_zero, wm);
-            mir_value_t vb = u64_mask(ec, w < sv.nwords ? sb.a[w] : ec->c_zero, wm);
+            mir_value_t pva = u64_mask(ec, w < sv.nwords ? psa.a[w] : ec->c_zero, wm);
+            mir_value_t pvb = u64_mask(ec, w < sv.nwords ? psb.a[w] : ec->c_zero, wm);
+            mir_value_t nva = u64_mask(ec, nsa.a[w], wm);
+            mir_value_t nvb = u64_mask(ec, nsb.a[w], wm);
 
-            if (!ec->r->two_state_mode) {
-               // Compute mask of OOB bits within word w (bit positions >= rem_bits)
+            if (!oob_zero) {
                const uint32_t base_b = w * 64u;
-               mir_value_t all_in = u64_ult(ec, u64_const(ec, base_b + 63u), rem_bits);
-               mir_value_t all_oob = mir_build_not(
+               // Positive branch high OOB: bits >= rem_bits
+               mir_value_t p_all_in = u64_ult(ec, u64_const(ec, base_b + 63u), rem_bits);
+               mir_value_t p_all_oob = mir_build_not(
                   ec->mu, u64_ult(ec, u64_const(ec, base_b), rem_bits));
-               mir_value_t in_w = u64_sub(ec, rem_bits, u64_const(ec, base_b));
-               mir_value_t part_oob = u64_mask(ec, u64_shl(ec, ec->c_all1, in_w), wm);
-               mir_value_t oob_m = u64_sel(ec, all_in, ec->c_zero,
-                                           u64_sel(ec, all_oob, wm_v, part_oob));
+               mir_value_t p_in_w = u64_sub(ec, rem_bits, u64_const(ec, base_b));
+               mir_value_t p_part = u64_mask(ec, u64_shl(ec, ec->c_all1, p_in_w), wm);
+               mir_value_t p_oob = u64_sel(ec, p_all_in, ec->c_zero,
+                                           u64_sel(ec, p_all_oob, wm_v, p_part));
+               pva = u64_or(ec, pva, p_oob);
+               pvb = u64_or(ec, pvb, p_oob);
 
-               va = u64_or(ec, va, oob_m);
-               vb = u64_or(ec, vb, oob_m);
+               // Negative branch low OOB (bits < neg_idx) + high OOB (bits >= hi_lim)
+               mir_value_t lo_none = mir_build_not(
+                  ec->mu, u64_ult(ec, u64_const(ec, base_b), neg_idx));
+               mir_value_t lo_all = u64_ult(ec, u64_const(ec, base_b + 63u), neg_idx);
+               mir_value_t lo_k = u64_sub(ec, neg_idx, u64_const(ec, base_b));
+               mir_value_t lo_part = u64_mask(
+                  ec, u64_sub(ec, u64_shl(ec, ec->c_one, lo_k), ec->c_one), wm);
+               mir_value_t lo_oob = u64_sel(ec, lo_none, ec->c_zero,
+                                            u64_sel(ec, lo_all, wm_v, lo_part));
+
+               mir_value_t hi_in = u64_ult(ec, u64_const(ec, base_b + 63u), hi_lim);
+               mir_value_t hi_all = mir_build_not(
+                  ec->mu, u64_ult(ec, u64_const(ec, base_b), hi_lim));
+               mir_value_t hi_k = u64_sub(ec, hi_lim, u64_const(ec, base_b));
+               mir_value_t hi_part = u64_mask(ec, u64_shl(ec, ec->c_all1, hi_k), wm);
+               mir_value_t hi_oob = u64_sel(ec, hi_in, ec->c_zero,
+                                            u64_sel(ec, hi_all, wm_v, hi_part));
+
+               mir_value_t n_oob = u64_or(ec, lo_oob, hi_oob);
+               nva = u64_or(ec, nva, n_oob);
+               nvb = u64_or(ec, nvb, n_oob);
             }
-            mir_value_t inv_v = ec->r->two_state_mode ? ec->c_zero : wm_v;
-            res.a[w] = u64_sel(ec, valid, va, inv_v);
-            res.b[w] = u64_sel(ec, valid, vb, inv_v);
+            mir_value_t inv_v = oob_zero ? ec->c_zero : wm_v;
+            res.a[w] = u64_sel(ec, pos_valid, pva,
+                               u64_sel(ec, neg_valid, nva, inv_v));
+            res.b[w] = u64_sel(ec, pos_valid, pvb,
+                               u64_sel(ec, neg_valid, nvb, inv_v));
          }
          return res;
       }
@@ -2455,23 +2525,41 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
          eval_t vv = get_vert_val(ec, args[2]);
          const uint32_t ins_w = v->ins_width;
 
-         mir_value_t hi_or = ec->c_zero;
-         for (uint32_t i = 1; i < iv.nwords; i++)
-            hi_or = u64_or(ec, hi_or, iv.a[i]);
-         mir_value_t hi_nz = u64_nz(ec, hi_or);
-         mir_value_t idx_ok = mir_build_and(
-            ec->mu,
-            mir_build_not(ec->mu, hi_nz),
-            u64_ult(ec, iv.a[0], u64_const(ec, width)));
-         if (ec->is_4s)
-            idx_ok = mir_build_and(ec->mu, idx_ok,
-                                   mir_build_not(ec->mu, u64_nz(ec, eval_or_b(ec, &iv))));
+         mir_value_t s_idx = (iv.width < 64u)
+            ? u64_sext_from(ec, iv.a[0], iv.width) : iv.a[0];
+         mir_value_t is_neg = u64_nz(ec, u64_and(ec, s_idx,
+                                                 u64_const(ec, UINT64_C(1) << 63)));
+         mir_value_t hi_ok = ec->c_true;
+         if (iv.nwords > 1) {
+            mir_value_t hi_diff = ec->c_zero;
+            for (uint32_t i = 1; i < iv.nwords; i++) {
+               mir_value_t exp = u64_sel(
+                  ec, is_neg, u64_const(ec, word_mask(iv.width, i)), ec->c_zero);
+               hi_diff = u64_or(ec, hi_diff, u64_xor(ec, iv.a[i], exp));
+            }
+            hi_ok = mir_build_not(ec->mu, u64_nz(ec, hi_diff));
+         }
+         mir_value_t neg_idx = u64_sub(ec, ec->c_zero, s_idx);
+         mir_value_t idx_def = ec->is_4s
+            ? mir_build_not(ec->mu, u64_nz(ec, eval_or_b(ec, &iv))) : ec->c_true;
+         mir_value_t pos_ok = mir_build_and(
+            ec->mu, idx_def,
+            mir_build_and(ec->mu,
+                          mir_build_and(ec->mu, hi_ok, mir_build_not(ec->mu, is_neg)),
+                          u64_ult(ec, s_idx, u64_const(ec, width))));
+         mir_value_t neg_ok = mir_build_and(
+            ec->mu, idx_def,
+            mir_build_and(ec->mu,
+                          mir_build_and(ec->mu, hi_ok, is_neg),
+                          u64_ult(ec, neg_idx, u64_const(ec, ins_w))));
 
-         // Build width-wide mask of `ins_w` 1s and zero-extended val, shift both left by idx
-         mir_value_t *m_src = pool_alloc(ec, nw);
-         mir_value_t *va_src = pool_alloc(ec, nw);
-         mir_value_t *vb_src = ec->is_4s ? pool_alloc(ec, nw) : NULL;
-         for (uint32_t i = 0; i < nw; i++) {
+         // Build max(width, ins_w)-wide mask and val so right-shift by neg_idx retains high ins bits
+         const uint32_t sw = MAX(width, ins_w);
+         const uint32_t snw = core_nwords(sw);
+         mir_value_t *m_src = pool_alloc(ec, snw);
+         mir_value_t *va_src = pool_alloc(ec, snw);
+         mir_value_t *vb_src = ec->is_4s ? pool_alloc(ec, snw) : NULL;
+         for (uint32_t i = 0; i < snw; i++) {
             const uint32_t lo_b = i * 64u;
             uint64_t im = 0;
             if (lo_b < ins_w)
@@ -2482,27 +2570,40 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
                vb_src[i] = i < vv.nwords ? u64_mask(ec, vv.b[i], im) : ec->c_zero;
          }
 
-         eval_t m_sh = emit_shift_plane(ec, m_src, width, nw, iv.a[0], hi_nz,
-                                        CORE_OP_SHL, ec->c_zero);
-         eval_t va_sh = emit_shift_plane(ec, va_src, width, nw, iv.a[0], hi_nz,
+         eval_t pm_sh = emit_shift_plane(ec, m_src, width, nw, s_idx, ec->c_false,
                                          CORE_OP_SHL, ec->c_zero);
-         eval_t vb_sh = ec->is_4s
-            ? emit_shift_plane(ec, vb_src, width, nw, iv.a[0], hi_nz,
+         eval_t pva_sh = emit_shift_plane(ec, va_src, width, nw, s_idx, ec->c_false,
+                                          CORE_OP_SHL, ec->c_zero);
+         eval_t pvb_sh = ec->is_4s
+            ? emit_shift_plane(ec, vb_src, width, nw, s_idx, ec->c_false,
                                CORE_OP_SHL, ec->c_zero)
+            : (eval_t){};
+
+         eval_t nm_sh = emit_shift_plane(ec, m_src, sw, snw, neg_idx, ec->c_false,
+                                         CORE_OP_SHR, ec->c_zero);
+         eval_t nva_sh = emit_shift_plane(ec, va_src, sw, snw, neg_idx, ec->c_false,
+                                          CORE_OP_SHR, ec->c_zero);
+         eval_t nvb_sh = ec->is_4s
+            ? emit_shift_plane(ec, vb_src, sw, snw, neg_idx, ec->c_false,
+                               CORE_OP_SHR, ec->c_zero)
             : (eval_t){};
 
          eval_t res = alloc_eval(ec, width);
          if (!ec->is_4s)
             res.is_x = or_bool(ec, or_bool(ec, bv.is_x, vv.is_x), iv.is_x);
          for (uint32_t i = 0; i < nw; i++) {
-            mir_value_t keep = u64_not(ec, m_sh.a[i]);
-            mir_value_t up_a = u64_or(ec, u64_and(ec, bv.a[i], keep),
-                                      u64_and(ec, va_sh.a[i], m_sh.a[i]));
-            res.a[i] = u64_sel(ec, idx_ok, up_a, bv.a[i]);
+            const uint64_t wm = word_mask(width, i);
+            mir_value_t pm = u64_mask(ec, pm_sh.a[i], wm);
+            mir_value_t nm = u64_mask(ec, nm_sh.a[i], wm);
+            mir_value_t m = u64_sel(ec, pos_ok, pm, u64_sel(ec, neg_ok, nm, ec->c_zero));
+            mir_value_t keep = u64_not(ec, m);
+            mir_value_t va = u64_sel(ec, pos_ok, pva_sh.a[i], nva_sh.a[i]);
+            res.a[i] = u64_mask(ec, u64_or(ec, u64_and(ec, bv.a[i], keep),
+                                           u64_and(ec, va, m)), wm);
             if (ec->is_4s) {
-               mir_value_t up_b = u64_or(ec, u64_and(ec, bv.b[i], keep),
-                                         u64_and(ec, vb_sh.a[i], m_sh.a[i]));
-               res.b[i] = u64_sel(ec, idx_ok, up_b, bv.b[i]);
+               mir_value_t vb = u64_sel(ec, pos_ok, pvb_sh.a[i], nvb_sh.a[i]);
+               res.b[i] = u64_mask(ec, u64_or(ec, u64_and(ec, bv.b[i], keep),
+                                              u64_and(ec, vb, m)), wm);
             }
          }
          return res;
