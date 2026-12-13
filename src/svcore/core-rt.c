@@ -1237,6 +1237,7 @@ struct _core_rt_region {
    uint64_t        (*cd_ff_mask)[4];
    uint64_t         *cd_mw_mask;
    uint64_t          b_epoch;
+   uint64_t          has_x_set_epoch;
    uint64_t          xbit_b_epoch[CORE_XMASK_BITS];
    uint16_t          b_chg_ring[64];
    A(uint32_t)       prim_clk_doms;
@@ -1349,10 +1350,21 @@ static inline void xbit_clear(uint64_t m[CORE_XMASK_WORDS], uint32_t bit)
    m[bit / 64u] &= ~(UINT64_C(1) << (bit & 63u));
 }
 
-static inline void xbit_put(uint64_t m[CORE_XMASK_WORDS], uint32_t bit, bool v)
+static inline void reg_xbit_set(core_rt_region_t *reg, uint32_t bit)
 {
-   if (v) xbit_set(m, bit);
-   else   xbit_clear(m, bit);
+   if (bit >= CORE_XMASK_BITS)
+      bit = CORE_XMASK_BITS - 1;
+   const uint64_t mask = UINT64_C(1) << (bit & 63u);
+   if (unlikely((reg->has_x[bit >> 6] & mask) == 0)) {
+      reg->has_x[bit >> 6] |= mask;
+      reg->has_x_set_epoch++;
+   }
+}
+
+static inline void reg_xbit_put(core_rt_region_t *reg, uint32_t bit, bool v)
+{
+   if (v) reg_xbit_set(reg, bit);
+   else   xbit_clear(reg->has_x, bit);
 }
 
 static inline uint8_t read_state_bit4(const core_rt_region_t *reg,
@@ -1768,7 +1780,7 @@ static void update_input_xbit(core_rt_region_t *reg, uint32_t idx, bool now_x)
    reg->in_has_x[idx] = now_x ? 1 : 0;
    if (now_x) {
       reg->in_x_bucket_cnt[bkt]++;
-      xbit_set(reg->has_x, bkt);
+      reg_xbit_set(reg, bkt);
    }
    else {
       assert(reg->in_x_bucket_cnt[bkt] > 0);
@@ -2054,13 +2066,13 @@ static __attribute__((noinline)) bool unit_can_run_2s_slow(
    const core_slot_range_t *srs = reg->d.slot_ranges;
 
    if (likely(bs->clean_epoch != 0)) {
-      if (!bs->clean_val) {
+      if (bs->clean_val == 0) {
          // Fast O(1) reject: check previously-tainted state_b word directly
          if (likely(sb[bs->x_hint] != 0))
             return false;
       }
-      else {
-         // Previously clean: check recent state_b ring first to avoid scanning groups
+      else if (bs->clean_val == 1) {
+         // Previously clean (with dep_mask overlapping has_x): check state_b ring first
          const uint64_t cur = reg->b_epoch;
          const uint64_t ce = bs->clean_epoch;
          if (likely(cur - ce <= 64u)) {
@@ -2107,12 +2119,21 @@ static __attribute__((noinline)) bool unit_can_run_2s_slow(
                      break;
                   }
                }
+               else if (!core_xmask_overlaps(reg->has_x, dep_mask)) {
+                  bs->clean_val = 2;
+                  bs->clean_epoch = reg->has_x_set_epoch;
+                  return bail_allow_2s(bs);
+               }
                bs->clean_epoch = cur;
                return bail_allow_2s(bs);
             }
          }
-         // Multiple producers changed state_b: scan only groups with x_bit in has_x
-         // and xbit_b_epoch > ce.
+         // Multiple producers changed state_b: check if overlap cleared first
+         if (!core_xmask_overlaps(reg->has_x, dep_mask)) {
+            bs->clean_val = 2;
+            bs->clean_epoch = reg->has_x_set_epoch;
+            return bail_allow_2s(bs);
+         }
          for (uint32_t g = 0; g < grp_count; g++) {
             const uint32_t xb = grps[g].x_bit;
             if (!xbit_test(reg->has_x, xb) || reg->xbit_b_epoch[xb] <= ce)
@@ -2165,19 +2186,25 @@ static inline bool unit_can_run_2s(const core_rt_region_t *reg,
                                    uint32_t grp_off, uint32_t grp_count,
                                    core_bail_state_t *bs)
 {
-   if (likely(bs->clean_epoch != 0)) {
-      if (!bs->clean_val) {
+   if (likely(bs->clean_val == 2)) {
+      if (likely(bs->clean_epoch == reg->has_x_set_epoch))
+         return bail_allow_2s(bs);
+   }
+   else if (likely(bs->clean_epoch != 0)) {
+      if (bs->clean_val == 0) {
          if (likely(reg->state_b[bs->x_hint] != 0))
             return false;
       }
-      else if (likely(bs->clean_epoch == reg->b_epoch)) {
-         return bail_allow_2s(bs);
+      else {
+         if (likely(bs->clean_epoch == reg->b_epoch))
+            return bail_allow_2s(bs);
+         return unit_can_run_2s_slow(reg, dep_mask, grp_off, grp_count, bs);
       }
    }
    if (unlikely(core_xmask_overlaps(reg->has_x, dep_mask)))
       return unit_can_run_2s_slow(reg, dep_mask, grp_off, grp_count, bs);
-   bs->clean_val = 1;
-   bs->clean_epoch = reg->b_epoch;
+   bs->clean_val = 2;
+   bs->clean_epoch = reg->has_x_set_epoch;
    return bail_allow_2s(bs);
 }
 
@@ -2220,7 +2247,7 @@ static inline uint32_t eval_one_step(core_rt_region_t *reg, uint32_t si, bool f4
       if (!ran_2s) {
          const int64_t ret = call_unit_4s_at(reg, &(reg->latch_4s[st->idx]), args, tlab);
          reg->st_latch_4s++;
-         xbit_put(reg->has_x, ls->x_bit, (ret & 1) != 0);
+         reg_xbit_put(reg, ls->x_bit, (ret & 1) != 0);
          if (unlikely((ret & 4) != 0))
             bump_xbit_b_epoch(reg, ls->x_bit);
          changed = bailed_2s || ((ret & 2) != 0);
@@ -2260,7 +2287,7 @@ static inline uint32_t eval_one_step(core_rt_region_t *reg, uint32_t si, bool f4
          const int64_t ret = call_unit_4s_at(reg, &(reg->comb_4s[st->idx]), args, tlab);
          reg->st_comb_4s++;
          reg->comb_4s_cnt[st->idx]++;
-         xbit_put(reg->has_x, cp->x_bit, (ret & 1) != 0);
+         reg_xbit_put(reg, cp->x_bit, (ret & 1) != 0);
          if (unlikely((ret & 4) != 0))
             bump_xbit_b_epoch(reg, cp->x_bit);
          if (unlikely(bailed_2s))
@@ -3295,6 +3322,7 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
       memset(reg->next_a, 0, MAX(1u, h->n_next_words) * sizeof(uint64_t));
       memset(reg->next_b, 0, MAX(1u, h->n_next_words) * sizeof(uint64_t));
       memset(reg->has_x, 0, sizeof(reg->has_x));
+      reg->has_x_set_epoch = 1;
       memset(reg->in_has_x, 0, MAX(1u, h->n_inputs));
       memset(reg->in_x_bucket_cnt, 0, sizeof(reg->in_x_bucket_cnt));
       memset(reg->comb_bail, 0, MAX(1u, h->n_comb_parts) * sizeof(core_bail_state_t));
@@ -3730,7 +3758,7 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
             else if (is_4s) {
                const uint64_t *nb = reg->next_b + bk->next_off;
                if (memcmp(sa, na, nbytes) == 0 && memcmp(sb, nb, nbytes) == 0) {
-                  xbit_put(reg->has_x, bk->x_bit, reg->ff_bank_has_x[b] != 0);
+                  reg_xbit_put(reg, bk->x_bit, reg->ff_bank_has_x[b] != 0);
                   reg->st_ff_unchanged++;
                   continue;
                }
@@ -3840,7 +3868,7 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
             }
 
             if (is_4s)
-               xbit_put(reg->has_x, bk->x_bit, reg->ff_bank_has_x[b] != 0);
+               reg_xbit_put(reg, bk->x_bit, reg->ff_bank_has_x[b] != 0);
             else if (clear_x)
                xbit_clear(reg->has_x, bk->x_bit);
 
@@ -3879,7 +3907,7 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
                b_changed = true;
                changed = true;
             }
-            xbit_put(reg->has_x, bk->x_bit, reg->ff_bank_has_x[b] != 0);
+            reg_xbit_put(reg, bk->x_bit, reg->ff_bank_has_x[b] != 0);
          }
          else if (clear_x) {
             if (memcmp(sa, na, nbytes) != 0) {
@@ -4047,7 +4075,7 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
                const uint64_t *bp = reg->state_b + bk->state_off;
                for (uint32_t w = 0; w < bk->nwords; w++)
                   acc |= bp[w];
-               xbit_put(reg->has_x, bk->x_bit, acc != 0);
+               reg_xbit_put(reg, bk->x_bit, acc != 0);
                bump_xbit_b_epoch(reg, bk->x_bit);
                set_ff_bank_dirty(reg, bkid);
                mark_dirty_banks(reg, bk->cons_ff_off, bk->cons_ff_count,
