@@ -143,6 +143,7 @@ void svcore_sched_free(core_sched_t *s)
    for (unsigned i = 0; i < s->arst_domains.count; i++) {
       ACLEAR(s->arst_domains.items[i].ff_ids);
       ACLEAR(s->arst_domains.items[i].bank_ids);
+      ACLEAR(s->arst_domains.items[i].mw_bank_ids);
    }
    ACLEAR(s->arst_domains);
 
@@ -505,6 +506,10 @@ static void canonicalize_region_nets(core_region_t *r)
       mw->mem_id = core_net_find(r, mw->mem_id);
       resolve_signal_bit(r, &mw->clk_net, &mw->clk_bit);
       r->nets.items[mw->clk_net].flags |= CORE_NET_CLOCK;
+      if (mw->rst_net >= 0) {
+         resolve_signal_bit(r, &mw->rst_net, &mw->rst_bit);
+         r->nets.items[mw->rst_net].flags |= CORE_NET_ASYNC_RST;
+      }
    }
    for (unsigned i = 0; i < r->verts.count; i++) {
       core_vert_t *v = &(r->verts.items[i]);
@@ -2065,6 +2070,29 @@ bool svcore_schedule_region(core_region_t *r)
          APUSH(s->clk_domains, cd);
       }
       APUSH(s->clk_domains.items[dom_id].memwr_ids, (int32_t)i);
+
+      if (mw->rst_net >= 0) {
+         int32_t rdom_id = -1;
+         for (unsigned d = 0; d < s->arst_domains.count; d++) {
+            const core_arst_domain_t *ad = &(s->arst_domains.items[d]);
+            if (ad->rst_net == mw->rst_net && ad->rst_bit == mw->rst_bit
+                && ad->rst_edge == mw->rst_edge) {
+               rdom_id = (int32_t)d;
+               break;
+            }
+         }
+         if (rdom_id < 0) {
+            rdom_id = (int32_t)s->arst_domains.count;
+            core_arst_domain_t ad = {
+               .id         = (uint32_t)rdom_id,
+               .rst_net    = mw->rst_net,
+               .rst_bit    = mw->rst_bit,
+               .rst_edge   = mw->rst_edge,
+               .is_derived = !(r->nets.items[mw->rst_net].flags & CORE_NET_INPUT),
+            };
+            APUSH(s->arst_domains, ad);
+         }
+      }
    }
 
    // Chunk FFs and memwrs per clock domain into JIT-IR-budgeted banks
@@ -2137,8 +2165,12 @@ bool svcore_schedule_region(core_region_t *r)
          bk->est_irs += w;
       }
 
-      // Memwr banks
+      // Memwr banks (keep async-reset-branch writes in separate banks so
+      // arst domains can invoke them directly on async reset edges)
       int32_t cur_mwb = -1;
+      int32_t cur_mw_rst_net = -1;
+      uint32_t cur_mw_rst_bit = 0;
+      core_edge_t cur_mw_rst_edge = CORE_EDGE_NONE;
       for (unsigned i = 0; i < cd->memwr_ids.count; i++) {
          const int32_t mi = cd->memwr_ids.items[i];
          const core_memwr_t *mw = &(r->memwrs.items[mi]);
@@ -2147,15 +2179,32 @@ bool svcore_schedule_region(core_region_t *r)
 
          if (cur_mwb >= 0) {
             const core_memwr_bank_t *mb = &(s->mw_banks.items[cur_mwb]);
-            if (mb->memwr_ids.count >= CORE_FF_BANK_MAX_FFS
+            const bool rst_diff = (mw->rst_net != cur_mw_rst_net)
+               || (mw->rst_net >= 0 && (mw->rst_bit != cur_mw_rst_bit
+                                        || mw->rst_edge != cur_mw_rst_edge));
+            if (rst_diff
+                || mb->memwr_ids.count >= CORE_FF_BANK_MAX_FFS
                 || (mb->memwr_ids.count > 0 && mb->est_irs + w > CORE_FF_BANK_MAX_IRS))
                cur_mwb = -1;
          }
          if (cur_mwb < 0) {
             cur_mwb = (int32_t)s->mw_banks.count;
+            cur_mw_rst_net  = mw->rst_net;
+            cur_mw_rst_bit  = mw->rst_bit;
+            cur_mw_rst_edge = mw->rst_edge;
             core_memwr_bank_t mb = { .id = (uint32_t)cur_mwb, .clk_dom_id = d };
             APUSH(s->mw_banks, mb);
             APUSH(cd->mw_bank_ids, (uint32_t)cur_mwb);
+            if (mw->rst_net >= 0) {
+               for (unsigned ad_i = 0; ad_i < s->arst_domains.count; ad_i++) {
+                  core_arst_domain_t *ad = &(s->arst_domains.items[ad_i]);
+                  if (ad->rst_net == mw->rst_net && ad->rst_bit == mw->rst_bit
+                      && ad->rst_edge == mw->rst_edge) {
+                     APUSH(ad->mw_bank_ids, (uint32_t)cur_mwb);
+                     break;
+                  }
+               }
+            }
          }
          core_memwr_bank_t *mb = &(s->mw_banks.items[cur_mwb]);
          APUSH(mb->memwr_ids, mi);

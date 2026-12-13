@@ -757,6 +757,10 @@ static void opt_canonicalize_nets(core_region_t *r)
       mw->mem_id = core_net_find(r, mw->mem_id);
       opt_resolve_signal_bit(r, &mw->clk_net, &mw->clk_bit);
       r->nets.items[mw->clk_net].flags |= CORE_NET_CLOCK;
+      if (mw->rst_net >= 0) {
+         opt_resolve_signal_bit(r, &mw->rst_net, &mw->rst_bit);
+         r->nets.items[mw->rst_net].flags |= CORE_NET_ASYNC_RST;
+      }
    }
    for (unsigned i = 0; i < r->verts.count; i++) {
       core_vert_t *v = &(r->verts.items[i]);

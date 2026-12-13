@@ -41,7 +41,7 @@
 // Serialized Binary Descriptor Format (persisted in .elab.mir const data)
 
 #define CORE_DESC_MAGIC    0x45524F43u   // "CORE"
-#define CORE_DESC_VERSION  11u
+#define CORE_DESC_VERSION  12u
 
 typedef enum {
    CORE_DOM_DERIVED   = (1u << 0),
@@ -262,6 +262,8 @@ typedef struct {
    uint32_t is_derived;
    uint32_t bank_off;
    uint32_t bank_count;
+   uint32_t mw_bank_off;
+   uint32_t mw_bank_count;
 } core_desc_arst_dom_t;
 
 typedef struct {
@@ -971,6 +973,9 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       const uint32_t bk_off = u32_pool.count;
       for (unsigned i = 0; i < ad->bank_ids.count; i++)
          APUSH(u32_pool, ad->bank_ids.items[i]);
+      const uint32_t mwb_off = u32_pool.count;
+      for (unsigned i = 0; i < ad->mw_bank_ids.count; i++)
+         APUSH(u32_pool, ad->mw_bank_ids.items[i]);
       const core_net_t *rnet = &(r->nets.items[ad->rst_net]);
       uint32_t rflags = ad->is_derived ? CORE_DOM_DERIVED : 0u;
       if (ad->is_derived && (rnet->flags & (CORE_NET_FF | CORE_NET_LATCH)) == 0
@@ -979,12 +984,14 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       if (rnet->is_two_state)
          rflags |= CORE_DOM_TWO_STATE;
       core_desc_arst_dom_t da = {
-         .rst_slot   = s->net_slot[ad->rst_net],
-         .rst_bit    = ad->rst_bit,
-         .rst_edge   = (uint32_t)ad->rst_edge,
-         .is_derived = rflags,
-         .bank_off   = bk_off,
-         .bank_count = ad->bank_ids.count,
+         .rst_slot      = s->net_slot[ad->rst_net],
+         .rst_bit       = ad->rst_bit,
+         .rst_edge      = (uint32_t)ad->rst_edge,
+         .is_derived    = rflags,
+         .bank_off      = bk_off,
+         .bank_count    = ad->bank_ids.count,
+         .mw_bank_off   = mwb_off,
+         .mw_bank_count = ad->mw_bank_ids.count,
       };
       APUSH(arst_domains, da);
    }
@@ -4090,6 +4097,85 @@ bool rt_svcore_eval(rt_model_t *m, rt_svcore_mgr_t *mgr, svcore_slot_t slot)
    return core_run_guarded(m, mgr, core_eval_inner, (void *)(uintptr_t)slot);
 }
 
+static bool commit_mw_bank(core_rt_region_t *reg, uint32_t mb_i, bool was_4s,
+                           uint64_t en_mask, bool update_last_en)
+{
+   const core_desc_view_t *d = &(reg->d);
+   const core_desc_hdr_t *h = d->hdr;
+   const core_desc_mw_bank_t *mb = &(d->mw_banks[mb_i]);
+   bool bank_changed = false;
+   const bool any_valid = (en_mask != 0);
+   const uint32_t stride = mb->mw_count > 0 ? ((mb->mw_count + 59u) / 60u) : 1u;
+
+   while (en_mask != 0) {
+      const uint32_t chunk = (uint32_t)__builtin_ctzll(en_mask);
+      en_mask &= en_mask - 1u;
+      const uint32_t k0 = chunk * stride;
+      const uint32_t k1 = MIN(mb->mw_count, k0 + stride);
+      for (uint32_t k = k0; k < k1; k++) {
+         const uint32_t mi = d->u32_pool[mb->mw_off + k];
+         const core_desc_memwr_t *mw = &(d->memwrs[mi]);
+         const uint32_t off = mw->next_off;
+         if (reg->next_a[off + 0] == 0)
+            continue;
+
+         const core_desc_mem_t *dm = &(d->mems[mw->mem_idx]);
+         const uint64_t addr = reg->next_a[off + 1];
+         assert(addr < dm->depth);
+
+         uint64_t *ma = reg->mem_a[mw->mem_idx] + (size_t)addr * dm->nwords;
+         uint64_t *mb_p = reg->mem_b[mw->mem_idx] + (size_t)addr * dm->nwords;
+         const uint64_t *da = reg->next_a + off + 2u;
+         const uint64_t *db = was_4s ? (reg->next_b + off + 2u) : NULL;
+         const bool ts = reg->two_state_mode
+            || (dm->flags & CORE_IO_TWO_STATE) != 0;
+         bool wrote_chg = false;
+
+         if (mw->bit_lo == 0 && mw->bit_width == dm->width) {
+            if (db != NULL && !ts) {
+               for (uint32_t w = 0; w < dm->nwords; w++) {
+                  if (ma[w] != da[w] || mb_p[w] != db[w]) {
+                     ma[w] = da[w];
+                     mb_p[w] = db[w];
+                     wrote_chg = true;
+                  }
+               }
+            }
+            else {
+               for (uint32_t w = 0; w < dm->nwords; w++) {
+                  if (ma[w] != da[w] || mb_p[w] != 0) {
+                     ma[w] = da[w];
+                     mb_p[w] = 0;
+                     wrote_chg = true;
+                  }
+               }
+            }
+         }
+         else {
+            if (insert_bits_words(ma, dm->nwords, da, mw->bit_lo, mw->bit_width))
+               wrote_chg = true;
+            if (insert_bits_words(mb_p, dm->nwords, ts ? NULL : db,
+                                  mw->bit_lo, mw->bit_width))
+               wrote_chg = true;
+         }
+         reg->st_memwr_commits++;
+         if (wrote_chg) {
+            bank_changed = true;
+            if (reg->has_mem_out && !reg->mem_changed[mw->mem_idx]) {
+               reg->mem_changed[mw->mem_idx] = 1;
+               APUSH(reg->changed_mems, mw->mem_idx);
+               reg->out_pub_dirty = true;
+            }
+         }
+      }
+   }
+   if (update_last_en)
+      set_mw_bank_last_en(reg, mb_i, any_valid ? 1 : 0);
+   if (bank_changed && h->step_gating_ok)
+      core_smask_or(reg->dirty_steps, mb->dirty_steps);
+   return bank_changed;
+}
+
 static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
 {
    (void)arg;
@@ -4367,88 +4453,27 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
          const uint32_t mb_i = reg->pending_mw_banks.items[pi];
          reg->mw_bank_pending[mb_i] = 0;
 
-         const core_desc_mw_bank_t *mb = &(d->mw_banks[mb_i]);
          const bool was_4s = reg->mw_bank_4s[mb_i] != 0;
-         bool bank_changed = false;
-         uint64_t en_mask = reg->mw_bank_en_mask[mb_i];
-         const bool any_valid = (en_mask != 0);
-         const uint32_t stride = mb->mw_count > 0 ? ((mb->mw_count + 59u) / 60u) : 1u;
-
-         while (en_mask != 0) {
-            const uint32_t chunk = (uint32_t)__builtin_ctzll(en_mask);
-            en_mask &= en_mask - 1u;
-            const uint32_t k0 = chunk * stride;
-            const uint32_t k1 = MIN(mb->mw_count, k0 + stride);
-            for (uint32_t k = k0; k < k1; k++) {
-               const uint32_t mi = d->u32_pool[mb->mw_off + k];
-               const core_desc_memwr_t *mw = &(d->memwrs[mi]);
-               const uint32_t off = mw->next_off;
-               if (reg->next_a[off + 0] == 0)
-                  continue;
-
-               const core_desc_mem_t *dm = &(d->mems[mw->mem_idx]);
-               const uint64_t addr = reg->next_a[off + 1];
-               assert(addr < dm->depth);
-
-               uint64_t *ma = reg->mem_a[mw->mem_idx] + (size_t)addr * dm->nwords;
-               uint64_t *mb_p = reg->mem_b[mw->mem_idx] + (size_t)addr * dm->nwords;
-               const uint64_t *da = reg->next_a + off + 2u;
-               const uint64_t *db = was_4s ? (reg->next_b + off + 2u) : NULL;
-               const bool ts = reg->two_state_mode
-                  || (dm->flags & CORE_IO_TWO_STATE) != 0;
-               bool wrote_chg = false;
-
-               if (mw->bit_lo == 0 && mw->bit_width == dm->width) {
-                  if (db != NULL && !ts) {
-                     for (uint32_t w = 0; w < dm->nwords; w++) {
-                        if (ma[w] != da[w] || mb_p[w] != db[w]) {
-                           ma[w] = da[w];
-                           mb_p[w] = db[w];
-                           wrote_chg = true;
-                        }
-                     }
-                  }
-                  else {
-                     for (uint32_t w = 0; w < dm->nwords; w++) {
-                        if (ma[w] != da[w] || mb_p[w] != 0) {
-                           ma[w] = da[w];
-                           mb_p[w] = 0;
-                           wrote_chg = true;
-                        }
-                     }
-                  }
-               }
-               else {
-                  if (insert_bits_words(ma, dm->nwords, da, mw->bit_lo, mw->bit_width))
-                     wrote_chg = true;
-                  if (insert_bits_words(mb_p, dm->nwords, ts ? NULL : db,
-                                        mw->bit_lo, mw->bit_width))
-                     wrote_chg = true;
-               }
-               reg->st_memwr_commits++;
-               if (wrote_chg) {
-                  bank_changed = true;
-                  any_state_changed = true;
-                  if (reg->has_mem_out && !reg->mem_changed[mw->mem_idx]) {
-                     reg->mem_changed[mw->mem_idx] = 1;
-                     APUSH(reg->changed_mems, mw->mem_idx);
-                     reg->out_pub_dirty = true;
-                  }
-               }
-            }
-         }
-         set_mw_bank_last_en(reg, mb_i, any_valid ? 1 : 0);
-         if (bank_changed && h->step_gating_ok)
-            core_smask_or(reg->dirty_steps, mb->dirty_steps);
+         const uint64_t en_mask = reg->mw_bank_en_mask[mb_i];
+         if (commit_mw_bank(reg, mb_i, was_4s, en_mask, true))
+            any_state_changed = true;
       }
       reg->pending_mw_banks.count = 0;
 
-      // 3. Apply pending async-reset domains (override FF commits if same step)
+      // 3. Apply pending async-reset domains (override FF/mem commits if same step)
       for (unsigned pi = 0; pi < reg->pending_arsts.count; pi++) {
          const uint32_t ad_i = reg->pending_arsts.items[pi];
          reg->arst_pending[ad_i] = 0;
 
          const core_desc_arst_dom_t *ad = &(d->arst_domains[ad_i]);
+         // 3a. Sample reset-branch memory writes before FF state is overwritten
+         for (uint32_t k = 0; k < ad->mw_bank_count; k++) {
+            const uint32_t mb_i = d->u32_pool[ad->mw_bank_off + k];
+            const int64_t ret = call_ff_4s(reg, &(reg->mw_4s[mb_i]));
+            reg->st_mw_4s++;
+            reg->mw_bank_en_mask[mb_i] = (uint64_t)ret >> 1;
+         }
+         // 3b. Apply reset-branch FF writes
          for (uint32_t k = 0; k < ad->bank_count; k++) {
             const uint32_t ab_i = d->u32_pool[ad->bank_off + k];
             const core_desc_arst_bank_t *ab = &(d->arst_banks[ab_i]);
@@ -4482,6 +4507,12 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
                   reg->out_pub_dirty = true;
                }
             }
+         }
+         // 3c. Commit reset-branch memory writes
+         for (uint32_t k = 0; k < ad->mw_bank_count; k++) {
+            const uint32_t mb_i = d->u32_pool[ad->mw_bank_off + k];
+            if (commit_mw_bank(reg, mb_i, true, reg->mw_bank_en_mask[mb_i], false))
+               any_state_changed = true;
          }
       }
       reg->pending_arsts.count = 0;

@@ -165,6 +165,9 @@ typedef struct {
    int32_t     clk_net;
    uint32_t    clk_bit;
    core_edge_t clk_edge;
+   int32_t     rst_net;
+   uint32_t    rst_bit;
+   core_edge_t rst_edge;
    int32_t     en_v;
    int32_t     addr_v;
    int32_t     data_v;
@@ -452,6 +455,7 @@ typedef struct {
    bool        is_derived;
    A(int32_t)  ff_ids;
    A(uint32_t) bank_ids;
+   A(uint32_t) mw_bank_ids;
 } core_arst_domain_t;
 
 typedef struct {

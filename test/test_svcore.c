@@ -2690,6 +2690,155 @@ START_TEST(test_svcore_multidesign_ranges_slices_and_pattern)
 }
 END_TEST
 
+START_TEST(test_svcore_arst_else_only_and_memwr_reset)
+{
+   const char *src =
+      "module arst_dut (\n"
+      "  input  logic       clk,\n"
+      "  input  logic       rst_n,\n"
+      "  input  logic       rst_hi,\n"
+      "  input  logic [7:0] x,\n"
+      "  input  logic [7:0] y,\n"
+      "  input  logic [7:0] d,\n"
+      "  input  logic       we,\n"
+      "  input  logic [1:0] wa,\n"
+      "  output logic [7:0] a,\n"
+      "  output logic [7:0] b,\n"
+      "  output logic [7:0] m0,\n"
+      "  output logic [7:0] rf0,\n"
+      "  output logic [7:0] rf3,\n"
+      "  output logic [7:0] ph_a,\n"
+      "  output logic [7:0] ph_b\n"
+      ");\n"
+      "  reg [7:0] mem [0:3];\n"
+      "  reg [7:0] rf  [0:3];\n"
+      "  always @(posedge clk or negedge rst_n)\n"
+      "    if (!rst_n) a <= 8'h00;\n"
+      "    else begin\n"
+      "      a <= x;\n"
+      "      b <= y;\n"
+      "      if (we) mem[wa] <= d;\n"
+      "    end\n"
+      "  always @(posedge clk or negedge rst_n) begin\n"
+      "    if (!rst_n) begin\n"
+      "      for (int i = 0; i < 4; i = i + 1)\n"
+      "        rf[i] <= 8'hA0 + i[7:0];\n"
+      "    end else if (we) begin\n"
+      "      rf[wa] <= d;\n"
+      "    end\n"
+      "  end\n"
+      "  always @(posedge clk or posedge rst_hi)\n"
+      "    if (rst_hi) ph_a <= 8'h55;\n"
+      "    else begin ph_a <= x; ph_b <= y; end\n"
+      "  assign m0  = mem[0];\n"
+      "  assign rf0 = rf[0];\n"
+      "  assign rf3 = rf[3];\n"
+      "endmodule\n"
+      "module top_arst_else;\n"
+      "  logic clk = 0, rst_n = 1, rst_hi = 0, we = 0;\n"
+      "  logic [7:0] x = 8'h11, y = 8'h22, d = 8'h33;\n"
+      "  logic [1:0] wa = 2'd0;\n"
+      "  wire  [7:0] a, b, m0, rf0, rf3, ph_a, ph_b;\n"
+      "  logic       done = 0;\n"
+      "  logic [7:0] err_cnt = 0;\n"
+      "  arst_dut u(.*);\n"
+      "  always #5 clk = ~clk;\n"
+      "  initial begin\n"
+      "    #2 rst_n = 0; rst_hi = 1; we = 1; y = 8'h77; d = 8'h99;\n"
+      "    // Before first posedge clk, async reset loop must already reset rf\n"
+      "    #1;\n"
+      "    if (a    !== 8'h00) err_cnt = err_cnt + 1;\n"
+      "    if (rf0  !== 8'hA0) err_cnt = err_cnt + 1;\n"
+      "    if (rf3  !== 8'hA3) err_cnt = err_cnt + 1;\n"
+      "    if (ph_a !== 8'h55) err_cnt = err_cnt + 1;\n"
+      "    // Across clock edges while reset is held, else-only b/mem/ph_b must stay X\n"
+      "    #20;\n"
+      "    if (a    !== 8'h00) err_cnt = err_cnt + 1;\n"
+      "    if (b    !== 8'hxx) err_cnt = err_cnt + 1;\n"
+      "    if (m0   !== 8'hxx) err_cnt = err_cnt + 1;\n"
+      "    if (rf0  !== 8'hA0) err_cnt = err_cnt + 1;\n"
+      "    if (rf3  !== 8'hA3) err_cnt = err_cnt + 1;\n"
+      "    if (ph_a !== 8'h55) err_cnt = err_cnt + 1;\n"
+      "    if (ph_b !== 8'hxx) err_cnt = err_cnt + 1;\n"
+      "    // Release reset and clock: else branch and mem writes must now take effect\n"
+      "    rst_n = 1; rst_hi = 0; #20;\n"
+      "    if (a    !== 8'h11) err_cnt = err_cnt + 1;\n"
+      "    if (b    !== 8'h77) err_cnt = err_cnt + 1;\n"
+      "    if (m0   !== 8'h99) err_cnt = err_cnt + 1;\n"
+      "    if (rf0  !== 8'h99) err_cnt = err_cnt + 1;\n"
+      "    if (rf3  !== 8'hA3) err_cnt = err_cnt + 1;\n"
+      "    if (ph_a !== 8'h11) err_cnt = err_cnt + 1;\n"
+      "    if (ph_b !== 8'h77) err_cnt = err_cnt + 1;\n"
+      "    // Re-assert async reset: rf0 must return to A0 while b/m0 hold\n"
+      "    #1 rst_n = 0; #1;\n"
+      "    if (rf0  !== 8'hA0) err_cnt = err_cnt + 1;\n"
+      "    if (b    !== 8'h77) err_cnt = err_cnt + 1;\n"
+      "    if (m0   !== 8'h99) err_cnt = err_cnt + 1;\n"
+      "    done = 1;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast = opt_get_int(OPT_ISLAND_FAST);
+
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+   opt_set_int(OPT_ISLAND_FAST, 1);
+
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, strlen(src), loc_file_ref("test_arst_else.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t m;
+   while ((m = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), m);
+      vlog_check(m);
+      fail_if_errors();
+      vlog_simp(m);
+   }
+
+   ident_t qual = ident_prefix(lib_name(lib_work()), ident_new("top_arst_else"), '.');
+   object_t *obj = lib_get_generic(lib_work(), qual, NULL);
+   ck_assert_ptr_nonnull(obj);
+
+   mir_context_t *mc = mir_context_new();
+   unit_registry_t *ur = unit_registry_new(mc);
+   jit_t *jit = jit_new(ur, mc);
+   rt_model_t *model = model_new(jit, NULL);
+   vpi_context_t *vpi = vpi_context_new();
+
+   object_t *tops[1] = { obj };
+   tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+   fail_if_errors();
+   ck_assert_ptr_nonnull(top);
+
+   core_design_t *cd = svcore_get_design();
+   ck_assert_ptr_nonnull(cd);
+   ck_assert_uint_eq(cd->regions.count, 1);
+   ck_assert(svcore_region_is_active(cd->regions.items[0]));
+
+   vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+   model_reset(model);
+   model_run(model, UINT64_MAX);
+   fail_if_errors();
+
+   tree_t top_blk = tree_stmt(top, 0);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "done"), 1);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "err_cnt"), 0);
+
+   model_free(model);
+   vpi_context_free(vpi);
+   jit_free(jit);
+   unit_registry_free(ur);
+   mir_context_free(mc);
+   svcore_reset();
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -2712,6 +2861,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_t0_edges_2s_coerce_and_rbw);
    tcase_add_test(tc, test_svcore_fuzz_regressions_and_astar_t0);
    tcase_add_test(tc, test_svcore_multidesign_ranges_slices_and_pattern);
+   tcase_add_test(tc, test_svcore_arst_else_only_and_memwr_reset);
    suite_add_tcase(s, tc);
 
    return s;

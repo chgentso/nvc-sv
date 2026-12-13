@@ -1273,7 +1273,7 @@ static bool initial_is_pure_const(blk_node_t *bn, vlog_node_t s, hset_t *locals)
    case V_SEQ_BLOCK:
       for (unsigned i = 0; i < vlog_decls(s); i++) {
          vlog_node_t d = vlog_decl(s, i);
-         if (vlog_kind(d) == V_VAR_DECL) {
+         if (vlog_kind(d) == V_VAR_DECL || vlog_kind(d) == V_LOCAL_DECL) {
             hset_insert(locals, d);
             int64_t tmp;
             if (vlog_has_value(d) && !blk_eval_const_int(bn, vlog_value(d), &tmp))
@@ -1454,7 +1454,7 @@ static const char *check_rtl_stmt(build_index_t *idx, blk_node_t *bn,
    case V_SEQ_BLOCK:
       for (unsigned i = 0; i < vlog_decls(s); i++) {
          vlog_node_t d = vlog_decl(s, i);
-         if (vlog_kind(d) == V_VAR_DECL) {
+         if (vlog_kind(d) == V_VAR_DECL || vlog_kind(d) == V_LOCAL_DECL) {
             hset_insert(locals, d);
             if (vlog_has_value(d)) {
                const char *r = check_rtl_expr(idx, bn, vlog_value(d), locals);
@@ -4202,7 +4202,7 @@ static int32_t lower_user_fcall(flat_ctx_t *fc, blk_env_t *env,
    // Bind local decls
    for (unsigned i = 0; i < vlog_decls(fn); i++) {
       vlog_node_t d = vlog_decl(fn, i);
-      if (vlog_kind(d) == V_VAR_DECL) {
+      if (vlog_kind(d) == V_VAR_DECL || vlog_kind(d) == V_LOCAL_DECL) {
          const uint32_t dw = vlog_has_type(d) ? MAX(1u, vlog_size(vlog_type(d))) : 32;
          const bool dsg = vlog_is_signed(d);
          const bool d2s = vlog_has_type(d) ? vlog_is_two_state(vlog_type(d)) : false;
@@ -5521,7 +5521,7 @@ static void lower_for_loop(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
       vlog_node_t init = vlog_left(fl);
       for (unsigned i = 0; i < vlog_decls(init); i++) {
          vlog_node_t d = vlog_decl(init, i);
-         if (vlog_kind(d) == V_VAR_DECL) {
+         if (vlog_kind(d) == V_VAR_DECL || vlog_kind(d) == V_LOCAL_DECL) {
             const uint32_t dw = vlog_has_type(d) ? MAX(1u, vlog_size(vlog_type(d))) : 32;
             const bool dsg = vlog_is_signed(d);
             const bool d2s = vlog_has_type(d) ? vlog_is_two_state(vlog_type(d)) : false;
@@ -5595,7 +5595,7 @@ static void lower_stmt(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
    case V_SEQ_BLOCK:
       for (unsigned i = 0; i < vlog_decls(s); i++) {
          vlog_node_t d = vlog_decl(s, i);
-         if (vlog_kind(d) == V_VAR_DECL) {
+         if (vlog_kind(d) == V_VAR_DECL || vlog_kind(d) == V_LOCAL_DECL) {
             const uint32_t dw = vlog_has_type(d) ? MAX(1u, vlog_size(vlog_type(d))) : 32;
             const bool dsg = vlog_is_signed(d);
             const bool d2s = vlog_has_type(d) ? vlog_is_two_state(vlog_type(d)) : false;
@@ -6317,7 +6317,15 @@ static void lower_always_seq(flat_ctx_t *fc, blk_env_t *env,
                              int32_t rst_net, uint32_t rst_bit,
                              core_edge_t rst_edge)
 {
-   ssa_state_t rst_ssa = { .is_seq = true, .path_cond_v = -1 };
+   bool track_pc = false;
+   for (blk_env_t *ce = env; ce != NULL; ce = ce->parent) {
+      if (ce->has_mem) { track_pc = true; break; }
+      if (!ce->bn->is_gen) break;
+   }
+
+   ssa_state_t rst_ssa = {
+      .is_seq = true, .track_path_cond = track_pc, .path_cond_v = -1
+   };
    if (rst_net >= 0) {
       // Evaluate reset branch with rst_net[rst_bit] bound to its active edge level
       fc->override_net_id = rst_net;
@@ -6331,11 +6339,6 @@ static void lower_always_seq(flat_ctx_t *fc, blk_env_t *env,
    }
 
    // Evaluate clocked branch (with rst_net bound to inactive level if async reset)
-   bool track_pc = false;
-   for (blk_env_t *ce = env; ce != NULL; ce = ce->parent) {
-      if (ce->has_mem) { track_pc = true; break; }
-      if (!ce->bn->is_gen) break;
-   }
    ssa_state_t clk_ssa = {
       .is_seq = true, .track_path_cond = track_pc, .path_cond_v = -1
    };
@@ -6351,8 +6354,15 @@ static void lower_always_seq(flat_ctx_t *fc, blk_env_t *env,
    fc->override_val_v = -1;
 
    fc->r->nets.items[clk_net].flags |= CORE_NET_CLOCK;
-   if (rst_net >= 0)
+   int32_t rst_cond_v = -1;
+   if (rst_net >= 0) {
       fc->r->nets.items[rst_net].flags |= CORE_NET_ASYNC_RST;
+      // Definite-1 iff async reset is currently at its active level (IEEE 1800 §12.4:
+      // 0/X/Z for posedge or 1/X/Z for negedge evaluates rst_cond_v to false/X -> else runs)
+      int32_t rbv = emit_extract(fc, emit_net_rd(fc, rst_net), rst_bit, 1);
+      rst_cond_v = (rst_edge == CORE_EDGE_NEG)
+         ? emit_unary(fc, CORE_OP_LNOT, rbv, 1, false) : rbv;
+   }
 
    // Collect all module nets written via NBA (or blocking if no NBA for that net)
    A(int32_t) written_nets = AINIT;
@@ -6375,6 +6385,17 @@ static void lower_always_seq(flat_ctx_t *fc, blk_env_t *env,
    // Module vars written ONLY by blocking assign (rare, e.g. non-local reg)
    for (unsigned i = 0; i < clk_ssa.binds.count; i++) {
       const ssa_bind_t *b = &(clk_ssa.binds.items[i]);
+      if (!b->written || b->target_id < 0)
+         continue;
+      bool dup = false;
+      for (unsigned j = 0; j < written_nets.count; j++) {
+         if (written_nets.items[j] == b->target_id) { dup = true; break; }
+      }
+      if (!dup)
+         APUSH(written_nets, b->target_id);
+   }
+   for (unsigned i = 0; i < rst_ssa.binds.count; i++) {
+      const ssa_bind_t *b = &(rst_ssa.binds.items[i]);
       if (!b->written || b->target_id < 0)
          continue;
       bool dup = false;
@@ -6423,6 +6444,12 @@ static void lower_always_seq(flat_ctx_t *fc, blk_env_t *env,
          this_rst_edge = rst_edge;
          rst_val_v = rb->val_v;
       }
+      else if (rst_net >= 0) {
+         // FF written only in the else branch of an async-reset always:
+         // hold current value while reset is active on clock edges.
+         const int32_t orig_en = (en_v >= 0) ? en_v : fc->v_const1_1;
+         en_v = emit_mux_if(fc, rst_cond_v, fc->v_const0_1, orig_en);
+      }
 
       const int32_t fid = alloc_vert(fc, CORE_OP_FF, net->width,
                                      net->is_signed, net->is_two_state);
@@ -6448,10 +6475,15 @@ static void lower_always_seq(flat_ctx_t *fc, blk_env_t *env,
       fc->r->nets.items[nid].flags |= CORE_NET_FF;
    }
 
-   // Emit memory writes
+   // Emit clocked-branch memory writes (gated off while async reset is active)
    for (unsigned i = 0; i < clk_ssa.memwrs.count; i++) {
       const ssa_memwr_t *mw = &(clk_ssa.memwrs.items[i]);
       const core_net_t *mem = &(fc->r->nets.items[mw->mem_id]);
+      int32_t en_v = mw->en_v;
+      if (rst_net >= 0) {
+         const int32_t orig_en = (en_v >= 0) ? en_v : fc->v_const1_1;
+         en_v = emit_mux_if(fc, rst_cond_v, fc->v_const0_1, orig_en);
+      }
       const int32_t wid = alloc_vert(fc, CORE_OP_MEM_WR, mw->bit_width,
                                      mem->is_signed, mem->is_two_state);
       const int32_t aux = (int32_t)fc->r->memwrs.count;
@@ -6461,7 +6493,10 @@ static void lower_always_seq(flat_ctx_t *fc, blk_env_t *env,
          .clk_net   = clk_net,
          .clk_bit   = clk_bit,
          .clk_edge  = clk_edge,
-         .en_v      = mw->en_v,
+         .rst_net   = -1,
+         .rst_bit   = 0,
+         .rst_edge  = CORE_EDGE_NONE,
+         .en_v      = en_v,
          .addr_v    = mw->addr_v,
          .data_v    = mw->data_v,
          .bit_lo    = mw->bit_lo,
@@ -6471,7 +6506,41 @@ static void lower_always_seq(flat_ctx_t *fc, blk_env_t *env,
       fc->r->verts.items[wid].aux_id = aux;
       fc->r->verts.items[wid].a = mw->addr_v;
       fc->r->verts.items[wid].b = mw->data_v;
-      fc->r->verts.items[wid].c = mw->en_v;
+      fc->r->verts.items[wid].c = en_v;
+   }
+
+   // Emit reset-branch memory writes (active on async-reset edge AND on clock
+   // edges while async reset is held active)
+   if (rst_net >= 0) {
+      for (unsigned i = 0; i < rst_ssa.memwrs.count; i++) {
+         const ssa_memwr_t *mw = &(rst_ssa.memwrs.items[i]);
+         const core_net_t *mem = &(fc->r->nets.items[mw->mem_id]);
+         const int32_t orig_en = (mw->en_v >= 0) ? mw->en_v : fc->v_const1_1;
+         const int32_t en_v = emit_mux_if(fc, rst_cond_v, orig_en, fc->v_const0_1);
+         const int32_t wid = alloc_vert(fc, CORE_OP_MEM_WR, mw->bit_width,
+                                        mem->is_signed, mem->is_two_state);
+         const int32_t aux = (int32_t)fc->r->memwrs.count;
+         core_memwr_t rec = {
+            .vert_id   = wid,
+            .mem_id    = mw->mem_id,
+            .clk_net   = clk_net,
+            .clk_bit   = clk_bit,
+            .clk_edge  = clk_edge,
+            .rst_net   = rst_net,
+            .rst_bit   = rst_bit,
+            .rst_edge  = rst_edge,
+            .en_v      = en_v,
+            .addr_v    = mw->addr_v,
+            .data_v    = mw->data_v,
+            .bit_lo    = mw->bit_lo,
+            .bit_width = mw->bit_width,
+         };
+         APUSH(fc->r->memwrs, rec);
+         fc->r->verts.items[wid].aux_id = aux;
+         fc->r->verts.items[wid].a = mw->addr_v;
+         fc->r->verts.items[wid].b = mw->data_v;
+         fc->r->verts.items[wid].c = en_v;
+      }
    }
 
    ACLEAR(written_nets);
@@ -6498,7 +6567,7 @@ static void lower_always_stmt(flat_ctx_t *fc, blk_env_t *env, vlog_node_t s)
          if (vlog_kind(top) == V_SEQ_BLOCK) {
             for (unsigned i = 0; i < vlog_decls(top); i++) {
                vlog_node_t d = vlog_decl(top, i);
-               if (vlog_kind(d) == V_VAR_DECL) {
+               if (vlog_kind(d) == V_VAR_DECL || vlog_kind(d) == V_LOCAL_DECL) {
                   const uint32_t dw = vlog_has_type(d)
                      ? MAX(1u, vlog_size(vlog_type(d))) : 32;
                   add_local_var(fc, d, dw, vlog_is_signed(d),
@@ -6536,7 +6605,7 @@ static void lower_always_stmt(flat_ctx_t *fc, blk_env_t *env, vlog_node_t s)
       blk = top;
       for (unsigned i = 0; i < vlog_decls(blk); i++) {
          vlog_node_t d = vlog_decl(blk, i);
-         if (vlog_kind(d) == V_VAR_DECL) {
+         if (vlog_kind(d) == V_VAR_DECL || vlog_kind(d) == V_LOCAL_DECL) {
             const uint32_t dw = vlog_has_type(d)
                ? MAX(1u, vlog_size(vlog_type(d))) : 32;
             add_local_var(fc, d, dw, vlog_is_signed(d),
