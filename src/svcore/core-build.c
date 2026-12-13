@@ -5130,7 +5130,8 @@ static void lower_if_chain(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
    int32_t then_pc = -1, else_pc = -1;
    if (ssa->track_path_cond) {
       then_pc = and_path_cond(fc, ssa->path_cond_v, cond_v);
-      const int32_t not_cond = emit_unary(fc, CORE_OP_LNOT, cond_v, 1, false);
+      const int32_t not_cond = emit_mux_if(fc, cond_v,
+                                           fc->v_const0_1, fc->v_const1_1);
       else_pc = and_path_cond(fc, ssa->path_cond_v, not_cond);
    }
 
@@ -5990,7 +5991,7 @@ static void emit_comb_always_results(flat_ctx_t *fc, const ssa_state_t *ssa)
                d_v = vv->b;
             }
             else if (rd_v >= 0 && vv->b == rd_v) {
-               en_v = emit_unary(fc, CORE_OP_LNOT, vv->a, 1, false);
+               en_v = emit_mux_if(fc, vv->a, fc->v_const0_1, fc->v_const1_1);
                d_v = vv->c;
             }
          }
@@ -6139,7 +6140,7 @@ static void lower_always_seq(flat_ctx_t *fc, blk_env_t *env,
             d_v = dv->b;
          }
          else if (dv->b == rd_v) {
-            en_v = emit_unary(fc, CORE_OP_LNOT, dv->a, 1, false);
+            en_v = emit_mux_if(fc, dv->a, fc->v_const0_1, fc->v_const1_1);
             d_v = dv->c;
          }
       }
