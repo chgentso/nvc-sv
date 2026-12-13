@@ -2154,9 +2154,21 @@ typedef struct {
    int32_t target_id;   // >= 0: canonical net_id; < 0: local -(idx+1)
    int32_t val_v;
    int32_t def_v;       // 1-bit vertex: condition under which target was written
+   int32_t pulse_v;     // 1-bit vertex: earlier NBA differed from cur net value (-1 = none)
    bool    written;
    bool    wrote_nba;
 } ssa_bind_t;
+
+typedef struct {
+   int32_t     net_id;
+   int32_t     pulse_v;
+   int32_t     clk_net;
+   uint32_t    clk_bit;
+   core_edge_t clk_edge;
+   int32_t     rst_net;
+   int32_t     rst_cond_v;
+   int32_t     ff_nid;      // Lazily created 1-bit sticky pulse FF (-1 until needed)
+} multi_nba_pulse_t;
 
 typedef struct {
    int32_t  mem_id;
@@ -2171,6 +2183,7 @@ typedef struct {
    uint8_t kind;        // core_viol_kind_t
    bool    is_case;
    int32_t cond_v;      // 1-bit 2s vertex (already gated by path_cond_v)
+   int32_t sel_v;       // Case selector vertex for comb change detection (-1 if none)
 } ssa_viol_t;
 
 typedef struct {
@@ -2225,6 +2238,9 @@ typedef struct {
    // Tracking explicit RHS reads before write in combinational always blocks
    bool             in_comb_always;
    A(int32_t)       comb_rbw_nets;
+
+   // Multi-NBA pulse expressions (materialized only if feeding an always-@*)
+   A(multi_nba_pulse_t) multi_nba_pulses;
 
    // Preserve X/Z bits in literals for ===, !==, ==?, !=?, and case patterns
    bool             preserve_xz;
@@ -3305,8 +3321,14 @@ static void ssa_write(flat_ctx_t *fc, ssa_state_t *ssa, int32_t target_id,
 
    ssa_bind_t *b = ssa_find_bind(list, target_id);
    if (b != NULL) {
-      if (ssa->is_seq && is_nba && target_id >= 0 && b->written)
-         fc->r->nets.items[target_id].flags |= CORE_NET_MULTI_NBA;
+      if (ssa->is_seq && is_nba && target_id >= 0 && b->written) {
+         const int32_t cur_v = emit_net_rd(fc, target_id);
+         const int32_t diff_v = emit_binary(fc, CORE_OP_CNEQ, b->val_v, cur_v,
+                                            1, false);
+         b->pulse_v = (b->pulse_v >= 0)
+            ? emit_binary(fc, CORE_OP_OR, b->pulse_v, diff_v, 1, false)
+            : diff_v;
+      }
       b->val_v = val_v;
       b->def_v = fc->v_const1_1;
       b->written = true;
@@ -3319,6 +3341,7 @@ static void ssa_write(flat_ctx_t *fc, ssa_state_t *ssa, int32_t target_id,
       .target_id = target_id,
       .val_v     = val_v,
       .def_v     = fc->v_const1_1,
+      .pulse_v   = -1,
       .written   = true,
       .wrote_nba = is_nba,
    };
@@ -3410,11 +3433,22 @@ static void ssa_merge_bind_list(flat_ctx_t *fc, int32_t cond_v,
       const int32_t mval = emit_mux_if(fc, cond_v, tval, eval);
       const int32_t mdef = is_nba_list ? fc->v_const1_1
                                        : emit_mux_if(fc, cond_v, tdef, edef);
+      int32_t mpulse = -1;
+      if (is_nba_list
+          && ((tb != NULL && tb->pulse_v >= 0)
+              || (eb != NULL && eb->pulse_v >= 0))) {
+         const int32_t tp = (tb != NULL && tb->pulse_v >= 0)
+            ? tb->pulse_v : fc->v_const0_1;
+         const int32_t ep = (eb != NULL && eb->pulse_v >= 0)
+            ? eb->pulse_v : fc->v_const0_1;
+         mpulse = emit_mux_if(fc, cond_v, tp, ep);
+      }
 
       ssa_bind_t *db = ssa_find_bind(dst, tid);
       if (db != NULL) {
          db->val_v = mval;
          db->def_v = mdef;
+         db->pulse_v = mpulse;
          db->written = true;
       }
       else {
@@ -3422,6 +3456,7 @@ static void ssa_merge_bind_list(flat_ctx_t *fc, int32_t cond_v,
             .target_id = tid,
             .val_v     = mval,
             .def_v     = mdef,
+            .pulse_v   = mpulse,
             .written   = true,
          };
          APUSH(*dst, nb);
@@ -5203,6 +5238,7 @@ static int32_t and_path_cond(flat_ctx_t *fc, int32_t base_cond, int32_t extra)
 
 static void record_unique_viol(flat_ctx_t *fc, ssa_state_t *ssa,
                                vlog_flags_t flags, bool is_case,
+                               int32_t sel_v,
                                const int32_t *raw_preds, unsigned npreds,
                                bool has_default)
 {
@@ -5238,6 +5274,7 @@ static void record_unique_viol(flat_ctx_t *fc, ssa_state_t *ssa,
             ? CORE_VIOL_UNIQUE0_MULTI : CORE_VIOL_UNIQUE_MULTI,
          .is_case = is_case,
          .cond_v  = cond,
+         .sel_v   = sel_v,
       };
       APUSH(ssa->viols, v);
    }
@@ -5253,6 +5290,7 @@ static void record_unique_viol(flat_ctx_t *fc, ssa_state_t *ssa,
             ? CORE_VIOL_PRIORITY_NONE : CORE_VIOL_UNIQUE_NONE,
          .is_case = is_case,
          .cond_v  = cond,
+         .sel_v   = sel_v,
       };
       APUSH(ssa->viols, v);
    }
@@ -5277,7 +5315,7 @@ static void lower_if_chain(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
             APUSH(uconds, lower_expr(fc, env, ssa, vlog_value(ci), uw, usg));
          }
       }
-      record_unique_viol(fc, ssa, vlog_flags(if_stmt), false,
+      record_unique_viol(fc, ssa, vlog_flags(if_stmt), false, -1,
                          uconds.items, uconds.count, uconds.count < nconds);
       ACLEAR(uconds);
    }
@@ -5595,7 +5633,7 @@ static void lower_case_stmt(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
    }
 
    if (vlog_flags(cs) & (VLOG_F_UNIQUE | VLOG_F_UNIQUE0 | VLOG_F_PRIORITY)) {
-      record_unique_viol(fc, ssa, vlog_flags(cs), true,
+      record_unique_viol(fc, ssa, vlog_flags(cs), true, sel_v,
                          preds.items, preds.count, def_item != NULL);
    }
 
@@ -6392,6 +6430,7 @@ static void emit_comb_always_results(flat_ctx_t *fc, blk_env_t *env,
          .is_seq     = false,
          .cond_v     = cv,
          .rst_cond_v = -1,
+         .sel_v      = sv->sel_v,
          .clk_net    = -1,
          .rst_net    = -1,
       };
@@ -6616,7 +6655,11 @@ static void lower_always_seq(flat_ctx_t *fc, blk_env_t *env,
       else if (rst_net >= 0) {
          // FF written only in the else branch of an async-reset always:
          // hold current value while reset is active on clock edges.
-         const int32_t orig_en = (en_v >= 0) ? en_v : fc->v_const1_1;
+         // Normalize orig_en to 1-bit boolean before MUX_IF so multi-bit
+         // conditions (e.g. if (a + b)) are not truncated to bit 0!
+         const int32_t orig_en = (en_v >= 0)
+            ? emit_mux_if(fc, en_v, fc->v_const1_1, fc->v_const0_1)
+            : fc->v_const1_1;
          en_v = emit_mux_if(fc, rst_cond_v, fc->v_const0_1, orig_en);
       }
 
@@ -6646,6 +6689,19 @@ static void lower_always_seq(flat_ctx_t *fc, blk_env_t *env,
       fc->r->verts.items[fid].b = en_v;
       fc->r->verts.items[fid].c = rst_val_v;
       fc->r->nets.items[nid].flags |= CORE_NET_FF;
+      if (cb != NULL && cb->pulse_v >= 0) {
+         multi_nba_pulse_t mp = {
+            .net_id     = nid,
+            .pulse_v    = cb->pulse_v,
+            .clk_net    = clk_net,
+            .clk_bit    = clk_bit,
+            .clk_edge   = clk_edge,
+            .rst_net    = rst_net,
+            .rst_cond_v = rst_cond_v,
+            .ff_nid     = -1,
+         };
+         APUSH(fc->multi_nba_pulses, mp);
+      }
    }
 
    // Emit clocked-branch memory writes (gated off while async reset is active)
@@ -6654,7 +6710,9 @@ static void lower_always_seq(flat_ctx_t *fc, blk_env_t *env,
       const core_net_t *mem = &(fc->r->nets.items[mw->mem_id]);
       int32_t en_v = mw->en_v;
       if (rst_net >= 0) {
-         const int32_t orig_en = (en_v >= 0) ? en_v : fc->v_const1_1;
+         const int32_t orig_en = (en_v >= 0)
+            ? emit_mux_if(fc, en_v, fc->v_const1_1, fc->v_const0_1)
+            : fc->v_const1_1;
          en_v = emit_mux_if(fc, rst_cond_v, fc->v_const0_1, orig_en);
       }
       const int32_t wid = alloc_vert(fc, CORE_OP_MEM_WR, mw->bit_width,
@@ -6691,7 +6749,9 @@ static void lower_always_seq(flat_ctx_t *fc, blk_env_t *env,
       for (unsigned i = 0; i < rst_ssa.memwrs.count; i++) {
          const ssa_memwr_t *mw = &(rst_ssa.memwrs.items[i]);
          const core_net_t *mem = &(fc->r->nets.items[mw->mem_id]);
-         const int32_t orig_en = (mw->en_v >= 0) ? mw->en_v : fc->v_const1_1;
+         const int32_t orig_en = (mw->en_v >= 0)
+            ? emit_mux_if(fc, mw->en_v, fc->v_const1_1, fc->v_const0_1)
+            : fc->v_const1_1;
          const int32_t en_v = emit_mux_if(fc, rst_cond_v, orig_en, fc->v_const0_1);
          const int32_t wid = alloc_vert(fc, CORE_OP_MEM_WR, mw->bit_width,
                                         mem->is_signed, mem->is_two_state);
@@ -6734,6 +6794,7 @@ static void lower_always_seq(flat_ctx_t *fc, blk_env_t *env,
          .is_seq     = true,
          .cond_v     = cv,
          .rst_cond_v = -1,
+         .sel_v      = -1,
          .clk_net    = clk_net,
          .clk_bit    = clk_bit,
          .clk_edge   = clk_edge,
@@ -6753,6 +6814,7 @@ static void lower_always_seq(flat_ctx_t *fc, blk_env_t *env,
             .is_seq     = true,
             .cond_v     = cv,
             .rst_cond_v = sv->cond_v,
+            .sel_v      = -1,
             .clk_net    = clk_net,
             .clk_bit    = clk_bit,
             .clk_edge   = clk_edge,
@@ -7838,6 +7900,148 @@ static void merge_duplicate_ffs(flat_ctx_t *fc)
    free(first_ff);
 }
 
+static void emit_multi_nba_pulse_ffs(flat_ctx_t *fc)
+{
+   core_region_t *r = fc->r;
+   if (r->astars.count == 0 || fc->multi_nba_pulses.count == 0)
+      return;
+
+   const uint32_t orig_nets = r->nets.count;
+   const uint32_t orig_verts = r->verts.count;
+   uint32_t *seen_net = xcalloc_array(MAX(1u, orig_nets), sizeof(uint32_t));
+   uint32_t *seen_vert = xcalloc_array(MAX(1u, orig_verts), sizeof(uint32_t));
+   A(int32_t) work = AINIT;
+   uint32_t stamp = 0;
+
+   for (unsigned ai = 0; ai < r->astars.count; ai++) {
+      stamp++;
+      work.count = 0;
+      const unsigned orig_sens = r->astars.items[ai].sens_nets.count;
+      for (unsigned k = 0; k < orig_sens; k++) {
+         const int32_t snid = core_net_find(
+            r, r->astars.items[ai].sens_nets.items[k]);
+         if (snid < 0 || (uint32_t)snid >= orig_nets)
+            continue;
+         if (seen_net[snid] == stamp)
+            continue;
+         seen_net[snid] = stamp;
+         const core_net_t *sn = &(r->nets.items[snid]);
+         if (!(sn->flags & (CORE_NET_FF | CORE_NET_LATCH | CORE_NET_INPUT
+                            | CORE_NET_ASTAR_UNFIRED))
+             && !sn->is_mem && sn->driver_v >= 0)
+            APUSH(work, sn->driver_v);
+      }
+
+      while (work.count > 0) {
+         const int32_t vid = APOP(work);
+         if (vid < 0 || (uint32_t)vid >= orig_verts || seen_vert[vid] == stamp)
+            continue;
+         seen_vert[vid] = stamp;
+         const core_vert_t *v = &(r->verts.items[vid]);
+         if (v->op == CORE_OP_NET_RD) {
+            if (v->a >= 0) {
+               const int32_t nid = core_net_find(r, v->a);
+               if (nid >= 0 && (uint32_t)nid < orig_nets
+                   && seen_net[nid] != stamp) {
+                  seen_net[nid] = stamp;
+                  const core_net_t *nn = &(r->nets.items[nid]);
+                  if (!(nn->flags & (CORE_NET_FF | CORE_NET_LATCH | CORE_NET_INPUT
+                                     | CORE_NET_ASTAR_UNFIRED))
+                      && !nn->is_mem && nn->driver_v >= 0)
+                     APUSH(work, nn->driver_v);
+               }
+            }
+            continue;
+         }
+         if (v->op == CORE_OP_MEM_RD) {
+            if (v->b >= 0) APUSH(work, v->b);
+            continue;
+         }
+         if (v->op == CORE_OP_CONST || v->op == CORE_OP_FF
+             || v->op == CORE_OP_LATCH || v->op == CORE_OP_MEM_WR
+             || v->op == CORE_OP_OPAQUE)
+            continue;
+         if (v->a >= 0) APUSH(work, v->a);
+         if (v->b >= 0) APUSH(work, v->b);
+         if (v->c >= 0) APUSH(work, v->c);
+         for (uint32_t j = 0; j < v->nargs; j++) {
+            const int32_t av = r->arg_pool.items[v->arg_off + j];
+            if (av >= 0) APUSH(work, av);
+         }
+      }
+
+      for (unsigned pi = 0; pi < fc->multi_nba_pulses.count; pi++) {
+         multi_nba_pulse_t *mp = &(fc->multi_nba_pulses.items[pi]);
+         const int32_t nid = core_net_find(r, mp->net_id);
+         if (nid < 0 || (uint32_t)nid >= orig_nets || seen_net[nid] != stamp)
+            continue;
+         if (mp->ff_nid < 0) {
+            const int32_t pnid = (int32_t)r->nets.count;
+            char sname[32];
+            snprintf(sname, sizeof(sname), "$mnba_pulse_%d", pnid);
+            core_net_t pnet = {
+               .id           = pnid,
+               .width        = 1,
+               .is_signed    = false,
+               .is_two_state = true,
+               .flags        = CORE_NET_FF,
+               .block        = r->root_block,
+               .hier_name    = ident_prefix(r->root_name, ident_new(sname), '.'),
+               .alias_to     = -1,
+               .driver_v     = -1,
+               .init_v       = fc->v_const0_1,
+               .rd_vert      = -1,
+            };
+            APUSH(r->nets, pnet);
+            const int32_t prd = emit_net_rd(fc, pnid);
+            const int32_t d_v = emit_binary(fc, CORE_OP_OR, prd, mp->pulse_v,
+                                            1, false);
+            const int32_t en_v = (mp->rst_net >= 0)
+               ? emit_mux_if(fc, mp->rst_cond_v, fc->v_const0_1, fc->v_const1_1)
+               : -1;
+            const int32_t fid = alloc_vert(fc, CORE_OP_FF, 1, false, true);
+            const int32_t aux = (int32_t)r->ffs.count;
+            core_ff_t ff = {
+               .vert_id        = fid,
+               .net_id         = pnid,
+               .clk_net        = mp->clk_net,
+               .clk_bit        = mp->clk_bit,
+               .clk_edge       = mp->clk_edge,
+               .rst_net        = -1,
+               .rst_bit        = 0,
+               .rst_edge       = CORE_EDGE_NONE,
+               .rst_val_v      = -1,
+               .en_v           = en_v,
+               .d_v            = d_v,
+               .xedge_rst_net  = -1,
+               .xedge_rst_bit  = 0,
+               .xedge_rst_edge = CORE_EDGE_NONE,
+               .xedge_d_v      = -1,
+            };
+            APUSH(r->ffs, ff);
+            r->verts.items[fid].aux_id = aux;
+            r->verts.items[fid].a = d_v;
+            r->verts.items[fid].b = en_v;
+            r->verts.items[fid].c = -1;
+            mp->ff_nid = pnid;
+         }
+         bool dup = false;
+         for (unsigned k = 0; k < r->astars.items[ai].sens_nets.count; k++) {
+            if (r->astars.items[ai].sens_nets.items[k] == mp->ff_nid) {
+               dup = true;
+               break;
+            }
+         }
+         if (!dup)
+            APUSH(r->astars.items[ai].sens_nets, mp->ff_nid);
+      }
+   }
+
+   ACLEAR(work);
+   free(seen_net);
+   free(seen_vert);
+}
+
 static core_region_t *flatten_region(build_index_t *idx, blk_node_t *root_bn,
                                      int32_t region_id)
 {
@@ -7903,6 +8107,9 @@ static core_region_t *flatten_region(build_index_t *idx, blk_node_t *root_bn,
 
    // 5. Assemble multi-slice continuous assigns into CONCAT/PART_INSERT
    assemble_slice_drivers(&fc);
+
+   // 5b. Materialize exact 4-state multi-NBA pulse FFs feeding any always-@*
+   emit_multi_nba_pulse_ffs(&fc);
 
    // 6. Merge multiple FFs targeting disjoint slices of the same net (resolving
    //    pure wire/buffer clock & reset chains such as bypass clock-gate cells).
@@ -7973,6 +8180,7 @@ static core_region_t *flatten_region(build_index_t *idx, blk_node_t *root_bn,
    ACLEAR(fc.port_assigns);
    ACLEAR(fc.locals);
    ACLEAR(fc.comb_rbw_nets);
+   ACLEAR(fc.multi_nba_pulses);
    if (fc.local_map != NULL)
       hash_free(fc.local_map);
    hash_free(fc.bn_to_env);

@@ -1151,6 +1151,7 @@ bool svcore_schedule_region(core_region_t *r)
       const core_viol_t *vl = &(r->viols.items[i]);
       if (vl->cond_v >= 0)     APUSH(work, vl->cond_v);
       if (vl->rst_cond_v >= 0) APUSH(work, vl->rst_cond_v);
+      if (vl->sel_v >= 0)      APUSH(work, vl->sel_v);
    }
 
    i32_list_t deps = AINIT;
@@ -2682,8 +2683,8 @@ bool svcore_schedule_region(core_region_t *r)
    }
    for (unsigned i = 0; i < r->viols.count; i++) {
       const core_viol_t *vl = &(r->viols.items[i]);
-      const int32_t sinks[2] = { vl->cond_v, vl->rst_cond_v };
-      for (int k = 0; k < 2; k++) {
+      const int32_t sinks[3] = { vl->cond_v, vl->rst_cond_v, vl->sel_v };
+      for (int k = 0; k < 3; k++) {
          const int32_t rv = resolve_comb_vert(r, s, sinks[k]);
          if (rv >= 0 && r->verts.items[rv].op != CORE_OP_CONST
              && r->verts.items[rv].op != CORE_OP_NET_RD
@@ -3629,12 +3630,8 @@ bool svcore_schedule_region(core_region_t *r)
       }
    }
 
-   // Build scheduled violation records (slots, clock/arst domain IDs, comb sensitivity slots)
+   // Build scheduled violation records (slots, clock/arst domain IDs, comb selector slot)
    if (r->viols.count > 0) {
-      uint32_t *vseen LOCAL = xcalloc_array(MAX(1u, nverts), sizeof(uint32_t));
-      uint32_t vstamp = 0;
-      i32_list_t vwork = AINIT;
-      i32_list_t vdeps = AINIT;
       for (unsigned i = 0; i < r->viols.count; i++) {
          const core_viol_t *vl = &(r->viols.items[i]);
          core_sched_viol_t sv = {
@@ -3698,48 +3695,35 @@ bool svcore_schedule_region(core_region_t *r)
                }
             }
          }
-         else if (crv >= 0) {
-            // Collect state slots in cond_v's combinational cone for change detection
-            vstamp++;
-            vwork.count = 0;
-            APUSH(vwork, crv);
-            while (vwork.count > 0) {
-               const int32_t u = APOP(vwork);
-               if (u < 0 || vseen[u] == vstamp)
-                  continue;
-               vseen[u] = vstamp;
-               const core_vert_t *uv = &(r->verts.items[u]);
-               if (uv->op == CORE_OP_NET_RD && uv->a >= 0) {
-                  const core_net_t *net = &(r->nets.items[uv->a]);
-                  if (net_is_pure_comb(net) && !s->net_in_scc[uv->a]) {
-                     APUSH(vwork, net->driver_v);
-                  }
-                  else if (s->net_slot[uv->a] != CORE_NO_SLOT) {
+         else if (vl->sel_v >= 0) {
+            // Hash the exact case selector value (not transitive upstream FFs)
+            // so repeat violations fire when the selector changes while avoiding
+            // spurious re-reports when upstream changes are masked by X/don't-care.
+            const int32_t srv = resolve_comb_vert(r, s, vl->sel_v);
+            if (srv >= 0) {
+               const core_vert_t *svv = &(r->verts.items[srv]);
+               if (svv->op == CORE_OP_NET_RD && svv->a >= 0) {
+                  const core_net_t *net = &(r->nets.items[svv->a]);
+                  if (s->net_slot[svv->a] != CORE_NO_SLOT) {
                      core_slot_range_t sr = {
-                        .slot   = s->net_slot[uv->a],
+                        .slot   = s->net_slot[svv->a],
                         .nwords = core_nwords(net->width),
                      };
                      APUSH(sv.sens_slots, sr);
                   }
-                  continue;
                }
-               if (uv->op == CORE_OP_MEM_RD && s->vert_slot[u] != CORE_NO_SLOT) {
+               else if (svv->op != CORE_OP_CONST
+                        && s->vert_slot[srv] != CORE_NO_SLOT) {
                   core_slot_range_t sr = {
-                     .slot   = s->vert_slot[u],
-                     .nwords = core_nwords(uv->width),
+                     .slot   = s->vert_slot[srv],
+                     .nwords = core_nwords(svv->width),
                   };
                   APUSH(sv.sens_slots, sr);
                }
-               vdeps.count = 0;
-               collect_vert_deps(r, latch_of_net, latch_self_read, u, &vdeps);
-               for (unsigned k = 0; k < vdeps.count; k++)
-                  APUSH(vwork, vdeps.items[k]);
             }
          }
          APUSH(s->viols, sv);
       }
-      ACLEAR(vwork);
-      ACLEAR(vdeps);
    }
 
    s->sched_us = get_timestamp_us() - t0;

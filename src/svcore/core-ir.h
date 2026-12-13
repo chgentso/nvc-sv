@@ -196,6 +196,7 @@ typedef struct {
    bool        is_seq;      // true = clocked/arst always, false = comb always
    int32_t     cond_v;      // 1-bit 2s vertex: 1 iff violation occurs
    int32_t     rst_cond_v;  // 1-bit 2s vertex for active async-reset edge (-1 if none)
+   int32_t     sel_v;       // Comb case selector vertex for repeat-check (-1 if none/seq)
    int32_t     clk_net;     // Clock net (-1 if comb)
    uint32_t    clk_bit;
    core_edge_t clk_edge;

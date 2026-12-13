@@ -1087,6 +1087,7 @@ static void opt_compute_topo_and_sccs(opt_ctx_t *oc, i32_list_t *topo_out)
       const core_viol_t *vl = &(r->viols.items[i]);
       if (vl->cond_v >= 0)     APUSH(work, vl->cond_v);
       if (vl->rst_cond_v >= 0) APUSH(work, vl->rst_cond_v);
+      if (vl->sel_v >= 0)      APUSH(work, vl->sel_v);
    }
    for (unsigned i = 0; i < r->opaques.count; i++) {
       if (r->opaques.items[i].vert_id >= 0)
@@ -3462,6 +3463,7 @@ static void opt_apply_replacements(opt_ctx_t *oc)
       core_viol_t vl = r->viols.items[i];
       if (vl.cond_v >= 0)     vl.cond_v = opt_resolve(oc, vl.cond_v);
       if (vl.rst_cond_v >= 0) vl.rst_cond_v = opt_resolve(oc, vl.rst_cond_v);
+      if (vl.sel_v >= 0)      vl.sel_v = opt_resolve(oc, vl.sel_v);
       const bool cond_zero = (vl.cond_v < 0)
          || (r->verts.items[vl.cond_v].op == CORE_OP_CONST
              && !const_is_def1(r, &(r->verts.items[vl.cond_v])));
@@ -3525,6 +3527,7 @@ static void opt_dce_and_compact(core_region_t *r)
       const core_viol_t *vl = &(r->viols.items[i]);
       if (vl->cond_v >= 0)     APUSH(work, vl->cond_v);
       if (vl->rst_cond_v >= 0) APUSH(work, vl->rst_cond_v);
+      if (vl->sel_v >= 0)      APUSH(work, vl->sel_v);
    }
    for (unsigned i = 0; i < r->opaques.count; i++) {
       if (r->opaques.items[i].vert_id >= 0)
@@ -3719,6 +3722,7 @@ static void opt_dce_and_compact(core_region_t *r)
       core_viol_t *vl = &(r->viols.items[i]);
       if (vl->cond_v >= 0)     vl->cond_v = remap[vl->cond_v];
       if (vl->rst_cond_v >= 0) vl->rst_cond_v = remap[vl->rst_cond_v];
+      if (vl->sel_v >= 0)      vl->sel_v = remap[vl->sel_v];
    }
    for (unsigned i = 0; i < r->opaques.count; i++) {
       if (r->opaques.items[i].vert_id >= 0)

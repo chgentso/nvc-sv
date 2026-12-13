@@ -3664,6 +3664,169 @@ START_TEST(test_vlog_shift_rhs_x_and_2s_signed_lit)
 }
 END_TEST
 
+START_TEST(test_svcore_fuzz_s2_multi_en_pulse_and_sel_viol)
+{
+   const char *src =
+      "module fuzz_s2_dut (\n"
+      "  input  logic       clk,\n"
+      "  input  logic       rst_n,\n"
+      "  input  logic [3:0] en_val,\n"
+      "  input  logic [7:0] x_in,\n"
+      "  input  logic [1:0] sel_c,\n"
+      "  output logic [7:0] q_rst,\n"
+      "  output logic [7:0] q_else,\n"
+      "  output logic [7:0] m0,\n"
+      "  output logic [7:0] o_same,\n"
+      "  output logic [7:0] o_pulse,\n"
+      "  output logic [3:0] y_ux,\n"
+      "  output logic [3:0] y_uc\n"
+      ");\n"
+      "  logic [7:0] mem [0:3];\n"
+      "  logic [7:0] r_same, r_pulse;\n"
+      "  logic [3:0] up_ff;\n"
+      "  // 1. Multi-bit even non-zero condition in async-reset else-only FF + memwr\n"
+      "  always @(posedge clk or negedge rst_n) begin\n"
+      "    if (!rst_n) begin\n"
+      "      q_rst <= 8'h00;\n"
+      "      up_ff <= 4'd0;\n"
+      "    end else begin\n"
+      "      q_rst <= q_rst + 8'd1;\n"
+      "      up_ff <= up_ff + 4'd1;\n"
+      "      if (en_val + en_val) begin\n"
+      "        q_else <= 8'h5a;\n"
+      "        mem[0] <= 8'ha5;\n"
+      "      end\n"
+      "    end\n"
+      "  end\n"
+      "  assign m0 = mem[0];\n"
+      "  // 2. Multi-NBA FFs feeding always @*: x->x->x must not fire, x->0->x must fire\n"
+      "  always @(posedge clk) begin\n"
+      "    r_same <= x_in;\n"
+      "    r_same <= x_in;\n"
+      "    r_pulse <= 8'd0;\n"
+      "    r_pulse <= x_in;\n"
+      "  end\n"
+      "  always @* begin\n"
+      "    o_same = (r_same === 8'hxx) ? 8'h22 : 8'h11;\n"
+      "  end\n"
+      "  always @* begin\n"
+      "    o_pulse = (r_pulse === 8'hxx) ? 8'h33 : 8'h44;\n"
+      "  end\n"
+      "  // 3. Comb unique case selector repeat-check: masked X upstream must not re-warn\n"
+      "  wire [3:0] sel_x = up_ff ^ 4'bxxxx;\n"
+      "  always_comb begin\n"
+      "    y_ux = 4'd0;\n"
+      "    unique case (sel_x)\n"
+      "      4'd1: y_ux = 4'd1;\n"
+      "    endcase\n"
+      "  end\n"
+      "  always_comb begin\n"
+      "    y_uc = 4'd0;\n"
+      "    unique case (sel_c)\n"
+      "      2'd1: y_uc = 4'd1;\n"
+      "      2'd2: y_uc = 4'd2;\n"
+      "    endcase\n"
+      "  end\n"
+      "endmodule\n"
+      "module top_fs2;\n"
+      "  logic clk = 0, rst_n = 0;\n"
+      "  logic [3:0] en_val = 4'd2;\n"
+      "  logic [7:0] x_in = 8'hxx;\n"
+      "  logic [1:0] sel_c = 2'd1;\n"
+      "  logic [7:0] q_rst, q_else, m0, o_same, o_pulse;\n"
+      "  logic [3:0] y_ux, y_uc;\n"
+      "  logic [7:0] err_cnt = 0;\n"
+      "  logic done = 0;\n"
+      "  fuzz_s2_dut u(.*);\n"
+      "  initial begin\n"
+      "    #5; clk = 1; #5; clk = 0;\n"
+      "    if (q_else !== 8'hxx)  err_cnt = err_cnt + 1;\n"
+      "    if (m0 !== 8'hxx)      err_cnt = err_cnt + 1;\n"
+      "    if (o_same !== 8'hxx)  err_cnt = err_cnt + 1;\n"
+      "    if (o_pulse !== 8'h33) err_cnt = err_cnt + 1;\n"
+      "    rst_n = 1;\n"
+      "    #5; clk = 1; #5; clk = 0;\n"
+      "    if (q_else !== 8'h5a)  err_cnt = err_cnt + 1;\n"
+      "    if (m0 !== 8'ha5)      err_cnt = err_cnt + 1;\n"
+      "    // Two more clocks while sel_x stays xxxx -> must NOT re-warn\n"
+      "    #5; clk = 1; #5; clk = 0;\n"
+      "    #5; clk = 1; #5; clk = 0;\n"
+      "    // Two distinct unmatched values on sel_c -> MUST warn twice\n"
+      "    #5; sel_c = 2'd0;\n"
+      "    #5; sel_c = 2'd3;\n"
+      "    #5; done = 1;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast = opt_get_int(OPT_ISLAND_FAST);
+
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+   opt_set_int(OPT_ISLAND_FAST, 1);
+
+   svcore_reset();
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, strlen(src), loc_file_ref("test_fs2.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t m;
+   while ((m = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), m);
+      vlog_check(m);
+      fail_if_errors();
+      vlog_simp(m);
+   }
+
+   ident_t qual = ident_prefix(lib_name(lib_work()), ident_new("top_fs2"), '.');
+   object_t *obj = lib_get_generic(lib_work(), qual, NULL);
+   ck_assert_ptr_nonnull(obj);
+
+   mir_context_t *mc = mir_context_new();
+   unit_registry_t *ur = unit_registry_new(mc);
+   jit_t *jit = jit_new(ur, mc);
+   rt_model_t *model = model_new(jit, NULL);
+   vpi_context_t *vpi = vpi_context_new();
+
+   object_t *tops[1] = { obj };
+   tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+   fail_if_errors();
+   ck_assert_ptr_nonnull(top);
+
+   core_design_t *cd = svcore_get_design();
+   ck_assert_ptr_nonnull(cd);
+   ck_assert_uint_eq(cd->regions.count, 1);
+   ck_assert(svcore_region_is_active(cd->regions.items[0]));
+
+   viol_hook_cnt_t cnt = {};
+   set_assert_hook(svcore_viol_hook_cb, &cnt);
+
+   vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+   model_reset(model);
+   model_run(model, UINT64_MAX);
+   ck_assert_int_eq(error_count(), 0);
+   ck_assert_int_eq(diag_count(DIAG_WARN), 3);
+
+   set_assert_hook(NULL, NULL);
+
+   tree_t top_blk = tree_stmt(top, 0);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "done"), 1);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "err_cnt"), 0);
+   ck_assert_int_eq(cnt.n_uniq_case_none, 3); // 1 at t=0 (sel_x) + 2 on sel_c (0, 3)
+
+   model_free(model);
+   vpi_context_free(vpi);
+   jit_free(jit);
+   unit_registry_free(ur);
+   mir_context_free(mc);
+   svcore_reset();
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -3693,6 +3856,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_arst_xz_edges);
    tcase_add_test(tc, test_svcore_unique_priority_checks);
    tcase_add_test(tc, test_vlog_shift_rhs_x_and_2s_signed_lit);
+   tcase_add_test(tc, test_svcore_fuzz_s2_multi_en_pulse_and_sel_viol);
    suite_add_tcase(s, tc);
 
    return s;
