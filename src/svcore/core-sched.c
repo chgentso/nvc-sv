@@ -1407,7 +1407,8 @@ bool svcore_schedule_region(core_region_t *r)
       for (unsigned i = 0; i < r->ffs.count; i++) {
          const core_ff_t *ff = &(r->ffs.items[i]);
          const core_net_t *net = &(r->nets.items[ff->net_id]);
-         if (!net->is_two_state && ff->rst_net < 0 && net->init_v < 0)
+         if (!net->is_two_state && (ff->rst_net < 0 || ff->rst_in_d)
+             && net->init_v < 0)
             net_xpot[ff->net_id] = 1;
       }
       for (uint32_t nid = 0; nid < nnets; nid++) {

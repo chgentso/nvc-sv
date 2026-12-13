@@ -7550,10 +7550,29 @@ static void merge_duplicate_ffs(flat_ctx_t *fc)
 
       if (same_clk && compat_rst) {
          const int32_t rd_v = emit_net_rd(fc, nid);
-         const int32_t prev_full_d = (ef->en_v >= 0)
+         const bool mixed_rst = ((ef->rst_net >= 0) != (ff.rst_net >= 0))
+            || ef->rst_in_d || ff.rst_in_d;
+
+         int32_t prev_full_d = (ef->en_v >= 0)
             ? emit_mux_if(fc, ef->en_v, ef->d_v, rd_v) : ef->d_v;
-         const int32_t new_full_d = (ff.en_v >= 0)
+         if (mixed_rst && ef->rst_net >= 0 && ef->rst_val_v >= 0 && !ef->rst_in_d) {
+            int32_t rbv = emit_extract(fc, emit_net_rd(fc, ef->rst_net),
+                                       ef->rst_bit, 1);
+            int32_t rcond = (ef->rst_edge == CORE_EDGE_NEG)
+               ? emit_unary(fc, CORE_OP_LNOT, rbv, 1, false) : rbv;
+            prev_full_d = emit_mux_if(fc, rcond, ef->rst_val_v, prev_full_d);
+         }
+
+         int32_t new_full_d = (ff.en_v >= 0)
             ? emit_mux_if(fc, ff.en_v, ff.d_v, rd_v) : ff.d_v;
+         if (mixed_rst && ff.rst_net >= 0 && ff.rst_val_v >= 0 && !ff.rst_in_d) {
+            int32_t rbv = emit_extract(fc, emit_net_rd(fc, ff.rst_net),
+                                       ff.rst_bit, 1);
+            int32_t rcond = (ff.rst_edge == CORE_EDGE_NEG)
+               ? emit_unary(fc, CORE_OP_LNOT, rbv, 1, false) : rbv;
+            new_full_d = emit_mux_if(fc, rcond, ff.rst_val_v, new_full_d);
+         }
+
          int32_t merged_d = compose_ff_state(fc, new_full_d, rd_v, prev_full_d);
          int32_t merged_en = -1;
          const core_vert_t *mdv = &(r->verts.items[merged_d]);
@@ -7564,6 +7583,8 @@ static void merge_duplicate_ffs(flat_ctx_t *fc)
          ef = &(r->ffs.items[eidx]);
          ef->d_v  = merged_d;
          ef->en_v = merged_en;
+         if (mixed_rst)
+            ef->rst_in_d = true;
 
          if (ff.rst_net >= 0) {
             if (ef->rst_net < 0) {

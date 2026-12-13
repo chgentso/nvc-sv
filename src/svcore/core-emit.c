@@ -3124,7 +3124,7 @@ static void emit_ff_bank(emit_ctx_t *ec, core_ff_bank_t *bk, bool is_4s)
          cur = dv;
       }
 
-      if (ff->rst_net >= 0 && ff->rst_val_v >= 0) {
+      if (ff->rst_net >= 0 && ff->rst_val_v >= 0 && !ff->rst_in_d) {
          mir_value_t rst_act = emit_rst_active(ec, ff->rst_net, ff->rst_bit,
                                                ff->rst_edge);
          eval_t rv = get_vert_val(ec, ff->rst_val_v);

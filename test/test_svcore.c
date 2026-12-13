@@ -2954,6 +2954,124 @@ START_TEST(test_svcore_const_initial_blocks)
 }
 END_TEST
 
+START_TEST(test_svcore_partial_reset_ff_merge)
+{
+   const char *src =
+      "module prst_dut (\n"
+      "  input  logic        clk,\n"
+      "  input  logic        rst_n,\n"
+      "  input  logic [3:0]  a,\n"
+      "  input  logic [3:0]  b,\n"
+      "  input  logic [3:0]  c,\n"
+      "  output reg   [7:0]  q,\n"
+      "  output reg   [7:0]  r,\n"
+      "  output reg   [11:0] s\n"
+      ");\n"
+      "  // Order 1 (t4.sv): reset slice first, sync-only slice second\n"
+      "  always @(posedge clk or negedge rst_n) if (!rst_n) q[3:0] <= 4'h0; else q[3:0] <= a;\n"
+      "  always @(posedge clk) q[7:4] <= b;\n"
+      "  // Order 2: sync-only slice first, reset slice second\n"
+      "  always @(posedge clk) r[7:4] <= b;\n"
+      "  always @(posedge clk or negedge rst_n) if (!rst_n) r[3:0] <= 4'h5; else r[3:0] <= a;\n"
+      "  // Order 3: 3-way split (reset + sync-only + reset)\n"
+      "  always @(posedge clk or negedge rst_n) if (!rst_n) s[3:0]  <= 4'h3; else s[3:0]  <= a;\n"
+      "  always @(posedge clk)                              s[7:4]  <= b;\n"
+      "  always @(posedge clk or negedge rst_n) if (!rst_n) s[11:8] <= 4'hC; else s[11:8] <= c;\n"
+      "endmodule\n"
+      "module top_prst;\n"
+      "  logic clk = 0, rst_n = 1;\n"
+      "  logic [3:0] a = 4'h1, b = 4'h2, c = 4'h7;\n"
+      "  wire  [7:0] q, r;\n"
+      "  wire  [11:0] s;\n"
+      "  logic done = 0;\n"
+      "  logic [7:0] err_cnt = 0;\n"
+      "  prst_dut u(.*);\n"
+      "  always #5 clk = ~clk;\n"
+      "  initial begin\n"
+      "    #12;\n"
+      "    if (q !== 8'h21)  err_cnt = err_cnt + 1;\n"
+      "    if (r !== 8'h21)  err_cnt = err_cnt + 1;\n"
+      "    if (s !== 12'h721) err_cnt = err_cnt + 1;\n"
+      "    // Assert async reset: only reset slices reset immediately\n"
+      "    rst_n = 0; b = 4'h9; a = 4'hE; c = 4'hD; #1;\n"
+      "    if (q !== 8'h20)  err_cnt = err_cnt + 1;\n"
+      "    if (r !== 8'h25)  err_cnt = err_cnt + 1;\n"
+      "    if (s !== 12'hC23) err_cnt = err_cnt + 1;\n"
+      "    // Clock while reset is held: non-reset slices MUST update to b=9!\n"
+      "    #19;\n"
+      "    if (q !== 8'h90)  err_cnt = err_cnt + 1;\n"
+      "    if (r !== 8'h95)  err_cnt = err_cnt + 1;\n"
+      "    if (s !== 12'hC93) err_cnt = err_cnt + 1;\n"
+      "    // Release reset and clock: all slices update\n"
+      "    rst_n = 1; #10;\n"
+      "    if (q !== 8'h9E)  err_cnt = err_cnt + 1;\n"
+      "    if (r !== 8'h9E)  err_cnt = err_cnt + 1;\n"
+      "    if (s !== 12'hD9E) err_cnt = err_cnt + 1;\n"
+      "    done = 1;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast = opt_get_int(OPT_ISLAND_FAST);
+
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+   opt_set_int(OPT_ISLAND_FAST, 1);
+
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, strlen(src), loc_file_ref("test_prst.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t m;
+   while ((m = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), m);
+      vlog_check(m);
+      fail_if_errors();
+      vlog_simp(m);
+   }
+
+   ident_t qual = ident_prefix(lib_name(lib_work()), ident_new("top_prst"), '.');
+   object_t *obj = lib_get_generic(lib_work(), qual, NULL);
+   ck_assert_ptr_nonnull(obj);
+
+   mir_context_t *mc = mir_context_new();
+   unit_registry_t *ur = unit_registry_new(mc);
+   jit_t *jit = jit_new(ur, mc);
+   rt_model_t *model = model_new(jit, NULL);
+   vpi_context_t *vpi = vpi_context_new();
+
+   object_t *tops[1] = { obj };
+   tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+   fail_if_errors();
+   ck_assert_ptr_nonnull(top);
+
+   core_design_t *cd = svcore_get_design();
+   ck_assert_ptr_nonnull(cd);
+   ck_assert_uint_eq(cd->regions.count, 1);
+   ck_assert(svcore_region_is_active(cd->regions.items[0]));
+
+   vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+   model_reset(model);
+   model_run(model, UINT64_MAX);
+   fail_if_errors();
+
+   tree_t top_blk = tree_stmt(top, 0);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "done"), 1);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "err_cnt"), 0);
+
+   model_free(model);
+   vpi_context_free(vpi);
+   jit_free(jit);
+   unit_registry_free(ur);
+   mir_context_free(mc);
+   svcore_reset();
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -2978,6 +3096,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_multidesign_ranges_slices_and_pattern);
    tcase_add_test(tc, test_svcore_arst_else_only_and_memwr_reset);
    tcase_add_test(tc, test_svcore_const_initial_blocks);
+   tcase_add_test(tc, test_svcore_partial_reset_ff_merge);
    suite_add_tcase(s, tc);
 
    return s;

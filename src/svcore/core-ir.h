@@ -150,6 +150,7 @@ typedef struct {
    int32_t     rst_val_v;
    int32_t     en_v;
    int32_t     d_v;
+   bool        rst_in_d;       // d_v already encodes clocked-edge reset behaviour
 } core_ff_t;
 
 typedef struct {
