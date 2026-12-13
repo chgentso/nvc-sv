@@ -5192,19 +5192,17 @@ static void merge_case_bind_list(flat_ctx_t *fc,
       const uint32_t tw = target_width(fc, tid);
       const bool tsg = target_signed(fc, tid);
 
-      int32_t fallback_v = -1;
-      const ssa_bind_t *db = ssa_find_bind((ssa_bind_list_t *)dlist, tid);
-      if (db == NULL) {
-         if (tid >= 0)
-            fallback_v = emit_net_rd(fc, tid);
-         else {
-            const local_var_t *lv = &(fc->locals.items[-tid - 1]);
-            fallback_v = lv->is_two_state
-               ? emit_const_fill(fc, lv->width, 0, 0)
-               : emit_const_fill(fc, lv->width, UINT64_MAX, UINT64_MAX);
-         }
+      int32_t fallback_v;
+      if (tid >= 0)
+         fallback_v = emit_net_rd(fc, tid);
+      else {
+         const local_var_t *lv = &(fc->locals.items[-tid - 1]);
+         fallback_v = lv->is_two_state
+            ? emit_const_fill(fc, lv->width, 0, 0)
+            : emit_const_fill(fc, lv->width, UINT64_MAX, UINT64_MAX);
       }
 
+      const ssa_bind_t *db = ssa_find_bind((ssa_bind_list_t *)dlist, tid);
       const int32_t def_val = db != NULL ? db->val_v : fallback_v;
       const int32_t def_def = db != NULL ? db->def_v : fc->v_const0_1;
 
@@ -5215,8 +5213,7 @@ static void merge_case_bind_list(flat_ctx_t *fc,
          const ssa_bind_list_t *ilist = is_nba_list ? &item_states[i].nba_binds
                                                     : &item_states[i].binds;
          const ssa_bind_t *ib = ssa_find_bind((ssa_bind_list_t *)ilist, tid);
-         const int32_t ival = ib != NULL ? ib->val_v
-            : (fallback_v >= 0 ? fallback_v : emit_net_rd(fc, tid));
+         const int32_t ival = ib != NULL ? ib->val_v : fallback_v;
          const int32_t idef = ib != NULL ? ib->def_v : fc->v_const0_1;
          if (ival != def_val)
             last_val = (int)i;
@@ -5232,7 +5229,7 @@ static void merge_case_bind_list(flat_ctx_t *fc,
          const ssa_bind_list_t *ilist = is_nba_list ? &item_states[0].nba_binds
                                                     : &item_states[0].binds;
          const ssa_bind_t *ib = ssa_find_bind((ssa_bind_list_t *)ilist, tid);
-         const int32_t ival = ib != NULL ? ib->val_v : def_val;
+         const int32_t ival = ib != NULL ? ib->val_v : fallback_v;
          merged_val = emit_mux_if(fc, preds[0], ival, def_val);
       }
       else {
@@ -5247,8 +5244,7 @@ static void merge_case_bind_list(flat_ctx_t *fc,
             const ssa_bind_list_t *ilist = is_nba_list ? &item_states[i].nba_binds
                                                        : &item_states[i].binds;
             const ssa_bind_t *ib = ssa_find_bind((ssa_bind_list_t *)ilist, tid);
-            int32_t ival = ib != NULL ? ib->val_v
-               : (fallback_v >= 0 ? fallback_v : emit_net_rd(fc, tid));
+            int32_t ival = ib != NULL ? ib->val_v : fallback_v;
             if (fc->r->verts.items[ival].width != tw)
                ival = emit_resize(fc, ival, tw, tsg);
             if (!fc->r->verts.items[ival].is_two_state)
@@ -5549,6 +5545,10 @@ static void lower_stmt(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
    case V_NBASSIGN:
       {
          const bool is_nba = (vlog_kind(s) == V_NBASSIGN);
+         if (is_nba && !ssa->is_seq) {
+            emit_opaque(fc, 1, "nba in comb always", s, env->bn->block);
+            return;
+         }
          uint32_t lw;
          bool lsg;
          expr_self_type(fc, env, vlog_target(s), &lw, &lsg);
