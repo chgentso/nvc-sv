@@ -1795,6 +1795,29 @@ static bool gate_inst_supported(vlog_node_t s)
 // vlog_udp_svsim_value computes: the first entry whose columns match the
 // inputs with case equality gives the output, x when none does.
 
+// A specify block is no part of the simulation when nothing in it can act:
+// elaboration sets the VLOG_F_PATH_ and SDF flags (checked by the caller)
+// for the module paths with a delay or an annotation, and drops the timing
+// checks with a zero limit that no SDF file raises, --no-specify and
+// --no-timing-checks (see vlog_trans_instance_body)
+static bool specify_is_inert(const blk_node_t *bn, vlog_node_t spec)
+{
+   if (opt_get_int(OPT_NO_SPECIFY) || opt_get_int(OPT_NO_TIMING_CHECKS))
+      return true;
+
+   if (vlog_flags(bn->body) & VLOG_F_SDF_TCHECK)
+      return false;
+
+   const unsigned n = vlog_stmts(spec);
+   for (unsigned i = 0; i < n; i++) {
+      vlog_node_t st = vlog_stmt(spec, i);
+      if (vlog_kind(st) == V_TCHECK && !vlog_tcheck_inert(st))
+         return false;
+   }
+
+   return true;
+}
+
 static const char *check_udp_table(const blk_node_t *bn, vlog_node_t table)
 {
    if (vlog_subkind(table) != V_UDP_COMB)
@@ -2098,6 +2121,11 @@ static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
          blk_disqualify(bn, "final block");
          return;
       case V_SPECIFY:
+         if (!specify_is_inert(bn, s)) {
+            blk_disqualify(bn, "specify/tcheck");
+            return;
+         }
+         break;
       case V_TCHECK:
       case V_PATH:
          blk_disqualify(bn, "specify/tcheck");
@@ -7664,6 +7692,7 @@ static void lower_block_body(flat_ctx_t *fc, blk_node_t *bn)
       case V_EMPTY:
       case V_ATTR_INST:
       case V_INITIAL:
+      case V_SPECIFY:    // Inert, see specify_is_inert
          break;
 
       case V_ASSIGN:
