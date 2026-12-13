@@ -41,7 +41,7 @@
 // Serialized Binary Descriptor Format (persisted in .elab.mir const data)
 
 #define CORE_DESC_MAGIC    0x45524F43u   // "CORE"
-#define CORE_DESC_VERSION  8u
+#define CORE_DESC_VERSION  9u
 
 typedef enum {
    CORE_IO_TWO_STATE = (1u << 0),
@@ -92,6 +92,7 @@ typedef struct {
    uint32_t n_slot_ranges;
    uint32_t n_rd_grps;
    uint32_t n_chg_grps;
+   uint32_t n_ff_subs;
    uint32_t n_u32_pool;
    uint32_t n_u64_pool;
    uint32_t strtab_bytes;
@@ -198,6 +199,18 @@ typedef struct {
 } core_desc_clk_dom_t;
 
 typedef struct {
+   uint32_t rel_off;
+   uint32_t nwords;
+   uint32_t cons_ff_off;
+   uint32_t cons_ff_count;
+   uint32_t cons_mw_off;
+   uint32_t cons_mw_count;
+   uint32_t flags;
+   uint32_t pad;
+   uint64_t dirty_steps[CORE_STEP_MASK_WORDS];
+} core_desc_ff_sub_t;
+
+typedef struct {
    uint32_t sym_2s_str;
    uint32_t sym_4s_str;
    uint32_t state_off;
@@ -210,6 +223,8 @@ typedef struct {
    uint32_t cons_ff_count;
    uint32_t cons_mw_off;
    uint32_t cons_mw_count;
+   uint32_t sub_off;
+   uint32_t sub_count;
    uint64_t dep_mask[CORE_XMASK_WORDS];
    uint64_t dirty_steps[CORE_STEP_MASK_WORDS];
 } core_desc_ff_bank_t;
@@ -275,6 +290,7 @@ typedef struct {
    const core_slot_range_t     *slot_ranges;
    const core_desc_rd_grp_t    *rd_grps;
    const core_desc_chg_grp_t   *chg_grps;
+   const core_desc_ff_sub_t    *ff_subs;
    const uint32_t              *u32_pool;
    const uint64_t              *u64_pool;
    const char                  *strtab;
@@ -431,6 +447,7 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
    slot_range_list_t slot_ranges = AINIT;
    rd_grp_list_t rd_grps = AINIT;
    A(core_desc_chg_grp_t) chg_grps = AINIT;
+   A(core_desc_ff_sub_t) ff_subs = AINIT;
    A(uint32_t) u32_pool = AINIT;
    A(uint64_t) u64_pool = AINIT;
 
@@ -773,6 +790,30 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
             APUSH(u32_pool, s->ff_cons_mw[b].items[k]);
       }
       const uint32_t cmw_cnt = u32_pool.count - cmw_off;
+      const uint32_t sub_off = ff_subs.count;
+      for (uint32_t si = 0; si < bk->sub_count; si++) {
+         const core_ff_sub_t *sub = &(s->ff_subs.items[bk->sub_off + si]);
+         const uint32_t sff_off = u32_pool.count;
+         for (unsigned k = 0; k < sub->cons_ff.count; k++)
+            APUSH(u32_pool, sub->cons_ff.items[k]);
+         const uint32_t sff_cnt = u32_pool.count - sff_off;
+         const uint32_t smw_off = u32_pool.count;
+         for (unsigned k = 0; k < sub->cons_mw.count; k++)
+            APUSH(u32_pool, sub->cons_mw.items[k]);
+         const uint32_t smw_cnt = u32_pool.count - smw_off;
+         core_desc_ff_sub_t dsub = {
+            .rel_off       = sub->rel_off,
+            .nwords        = sub->nwords,
+            .cons_ff_off   = sff_off,
+            .cons_ff_count = sff_cnt,
+            .cons_mw_off   = smw_off,
+            .cons_mw_count = smw_cnt,
+            .flags         = sub->flags,
+         };
+         memcpy(dsub.dirty_steps, sub->dirty_steps, sizeof(dsub.dirty_steps));
+         APUSH(ff_subs, dsub);
+      }
+      const uint32_t sub_cnt = ff_subs.count - sub_off;
       core_desc_ff_bank_t db = {
          .sym_2s_str    = strtab_add(&sb, istr(bk->sym_2s)),
          .sym_4s_str    = strtab_add(&sb, istr(bk->sym_4s)),
@@ -786,6 +827,8 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
          .cons_ff_count = cff_cnt,
          .cons_mw_off   = cmw_off,
          .cons_mw_count = cmw_cnt,
+         .sub_off       = sub_off,
+         .sub_count     = sub_cnt,
       };
       memcpy(db.dep_mask, bk->dep_mask, sizeof(db.dep_mask));
       memcpy(db.dirty_steps, bk->dirty_steps, sizeof(db.dirty_steps));
@@ -915,6 +958,7 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
    total += align8(slot_ranges.count  * sizeof(core_slot_range_t));
    total += align8(rd_grps.count      * sizeof(core_desc_rd_grp_t));
    total += align8(chg_grps.count     * sizeof(core_desc_chg_grp_t));
+   total += align8(ff_subs.count      * sizeof(core_desc_ff_sub_t));
    total += align8(u32_pool.count     * sizeof(uint32_t));
    total += align8(u64_pool.count     * sizeof(uint64_t));
    total += align8(sb.strtab.count);
@@ -946,6 +990,7 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       .n_slot_ranges  = slot_ranges.count,
       .n_rd_grps      = rd_grps.count,
       .n_chg_grps     = chg_grps.count,
+      .n_ff_subs      = ff_subs.count,
       .n_u32_pool     = u32_pool.count,
       .n_u64_pool     = u64_pool.count,
       .strtab_bytes   = sb.strtab.count,
@@ -976,6 +1021,7 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
    APPEND_SEC(slot_ranges.items,  slot_ranges.count  * sizeof(core_slot_range_t));
    APPEND_SEC(rd_grps.items,      rd_grps.count      * sizeof(core_desc_rd_grp_t));
    APPEND_SEC(chg_grps.items,     chg_grps.count     * sizeof(core_desc_chg_grp_t));
+   APPEND_SEC(ff_subs.items,      ff_subs.count      * sizeof(core_desc_ff_sub_t));
    APPEND_SEC(u32_pool.items,     u32_pool.count     * sizeof(uint32_t));
    APPEND_SEC(u64_pool.items,     u64_pool.count     * sizeof(uint64_t));
    APPEND_SEC(sb.strtab.items,    sb.strtab.count);
@@ -999,6 +1045,7 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
    ACLEAR(slot_ranges);
    ACLEAR(rd_grps);
    ACLEAR(chg_grps);
+   ACLEAR(ff_subs);
    ACLEAR(u32_pool);
    ACLEAR(u64_pool);
    ACLEAR(sb.strtab);
@@ -1045,6 +1092,7 @@ static bool core_desc_parse(const void *blob, size_t size, core_desc_view_t *v)
    TAKE_SEC(slot_ranges,  h->n_slot_ranges,  core_slot_range_t);
    TAKE_SEC(rd_grps,      h->n_rd_grps,      core_desc_rd_grp_t);
    TAKE_SEC(chg_grps,     h->n_chg_grps,     core_desc_chg_grp_t);
+   TAKE_SEC(ff_subs,      h->n_ff_subs,      core_desc_ff_sub_t);
    TAKE_SEC(u32_pool,     h->n_u32_pool,     uint32_t);
    TAKE_SEC(u64_pool,     h->n_u64_pool,     uint64_t);
    TAKE_SEC(strtab,       h->strtab_bytes,   char);
@@ -3096,7 +3144,7 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
       reg->n_pending_commits = 0;
       bool any_state_changed = false;
 
-      // 1. Commit pending FF banks (skip dirtying & writes when unchanged)
+      // 1. Commit pending FF banks (skip unchanged banks; sub-range wake on change)
       for (unsigned pi = 0; pi < reg->pending_ff_banks.count; pi++) {
          const uint32_t b = reg->pending_ff_banks.items[pi];
          reg->ff_bank_pending[b] = 0;
@@ -3106,10 +3154,100 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
          uint64_t *sb = reg->state_b + bk->state_off;
          const uint64_t *na = reg->next_a + bk->next_off;
          const size_t nbytes = (size_t)bk->nwords * sizeof(uint64_t);
+         const bool is_4s = (reg->ff_bank_4s[b] != 0);
+         const bool clear_x = (!is_4s && unlikely(xbit_test(reg->has_x, bk->x_bit)));
+
+         // Fast whole-bank unchanged early-out (1 AVX2 memcmp)
+         if (!is_4s && !clear_x) {
+            if (memcmp(sa, na, nbytes) == 0) {
+               reg->st_ff_unchanged++;
+               continue;
+            }
+         }
+         else if (is_4s) {
+            const uint64_t *nb = reg->next_b + bk->next_off;
+            if (memcmp(sa, na, nbytes) == 0 && memcmp(sb, nb, nbytes) == 0) {
+               xbit_put(reg->has_x, bk->x_bit, reg->ff_bank_has_x[b] != 0);
+               reg->st_ff_unchanged++;
+               continue;
+            }
+         }
+
+         if (bk->sub_count > 1u && h->step_gating_ok) {
+            const core_desc_ff_sub_t *subs = d->ff_subs + bk->sub_off;
+            const uint64_t *nb = is_4s ? (reg->next_b + bk->next_off) : NULL;
+            bool changed = false;
+            bool b_changed = false;
+            uint32_t cflags = 0;
+
+            for (uint32_t si = 0; si < bk->sub_count; si++) {
+               const core_desc_ff_sub_t *sub = &(subs[si]);
+               const uint32_t rel = sub->rel_off;
+               const uint32_t snw = sub->nwords;
+               const size_t sbytes = (size_t)snw * sizeof(uint64_t);
+               bool sub_chg = false;
+
+               if (memcmp(sa + rel, na + rel, sbytes) != 0) {
+                  memcpy(sa + rel, na + rel, sbytes);
+                  sub_chg = true;
+               }
+               if (is_4s) {
+                  if (memcmp(sb + rel, nb + rel, sbytes) != 0) {
+                     memcpy(sb + rel, nb + rel, sbytes);
+                     b_changed = true;
+                     sub_chg = true;
+                  }
+               }
+               else if (clear_x) {
+                  uint64_t acc = 0;
+                  for (uint32_t w = 0; w < snw; w++)
+                     acc |= sb[rel + w];
+                  if (acc != 0) {
+                     memset(sb + rel, 0, sbytes);
+                     b_changed = true;
+                     sub_chg = true;
+                  }
+               }
+
+               if (sub_chg) {
+                  changed = true;
+                  core_smask_or(reg->dirty_steps, sub->dirty_steps);
+                  mark_dirty_banks(reg, sub->cons_ff_off, sub->cons_ff_count,
+                                   sub->cons_mw_off, sub->cons_mw_count);
+                  cflags |= sub->flags;
+               }
+            }
+
+            if (is_4s)
+               xbit_put(reg->has_x, bk->x_bit, reg->ff_bank_has_x[b] != 0);
+            else if (clear_x)
+               xbit_clear(reg->has_x, bk->x_bit);
+
+            if (b_changed)
+               bump_xbit_b_epoch(reg, bk->x_bit);
+
+            if (changed) {
+               any_state_changed = true;
+               if (cflags & CORE_CHG_FEEDS_DCLK)
+                  reg->deriv_clk_ff_chg = true;
+               if (cflags & CORE_CHG_FEEDS_DARST)
+                  reg->deriv_arst_ff_chg = true;
+               if ((cflags & CORE_CHG_FEEDS_OUT) && !reg->ff_bank_changed[b]) {
+                  reg->ff_bank_changed[b] = 1;
+                  APUSH(reg->changed_ff_banks, b);
+                  reg->out_pub_dirty = true;
+               }
+            }
+            else {
+               reg->st_ff_unchanged++;
+            }
+            continue;
+         }
+
          bool changed = false;
          bool b_changed = false;
 
-         if (reg->ff_bank_4s[b]) {
+         if (is_4s) {
             const uint64_t *nb = reg->next_b + bk->next_off;
             if (memcmp(sa, na, nbytes) != 0) {
                memcpy(sa, na, nbytes);
@@ -3122,7 +3260,7 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
             }
             xbit_put(reg->has_x, bk->x_bit, reg->ff_bank_has_x[b] != 0);
          }
-         else if (unlikely(xbit_test(reg->has_x, bk->x_bit))) {
+         else if (clear_x) {
             if (memcmp(sa, na, nbytes) != 0) {
                memcpy(sa, na, nbytes);
                changed = true;
@@ -3133,10 +3271,8 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
             xbit_clear(reg->has_x, bk->x_bit);
          }
          else {
-            if (memcmp(sa, na, nbytes) != 0) {
-               memcpy(sa, na, nbytes);
-               changed = true;
-            }
+            memcpy(sa, na, nbytes);
+            changed = true;
          }
 
          if (b_changed)

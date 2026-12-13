@@ -280,6 +280,7 @@ typedef struct {
 #define CORE_STEP_MASK_WORDS     4
 #define CORE_STEP_MASK_BITS      (CORE_STEP_MASK_WORDS * 64u)
 #define CORE_MAX_CHG_GROUPS      32
+#define CORE_MAX_FF_SUBS         32
 #define CORE_SCC_MAX_SIZE        64
 #define CORE_SCC_MAX_ITERS       16
 #define CORE_PART_TARGET_IRS     9000
@@ -367,6 +368,15 @@ typedef struct {
 } core_latch_step_t;
 
 typedef struct {
+   uint32_t        rel_off;
+   uint32_t        nwords;
+   uint64_t        dirty_steps[CORE_STEP_MASK_WORDS];
+   core_u32_list_t cons_ff;
+   core_u32_list_t cons_mw;
+   uint32_t        flags;
+} core_ff_sub_t;
+
+typedef struct {
    uint32_t    id;
    uint32_t    clk_dom_id;
    A(int32_t)  ff_ids;         // Indices into r->ffs (contiguous in state & next)
@@ -375,6 +385,8 @@ typedef struct {
    uint32_t    nwords;         // Total words across all FFs in bank
    uint32_t    est_irs;
    uint32_t    x_bit;
+   uint32_t    sub_off;        // First sub-range in s->ff_subs
+   uint32_t    sub_count;      // Number of contiguous sub-ranges
    uint64_t    dep_mask[CORE_XMASK_WORDS];
    uint64_t    dirty_steps[CORE_STEP_MASK_WORDS];
    core_rd_slot_list_t rd_slots;
@@ -461,6 +473,7 @@ typedef struct _core_sched {
    A(core_chg_group_t)   chg_groups;      // Flat pool across all steps
    uint32_t             *step_chg_off;    // [n_steps] offset into chg_groups
    uint32_t             *step_chg_count;  // [n_steps] number of groups (0..32)
+   A(core_ff_sub_t)      ff_subs;         // Flat pool of contiguous FF bank sub-ranges
    uint8_t              *out_prod_kind;   // [r->outputs.count]
    uint32_t             *out_prod_idx;    // [r->outputs.count]
    uint8_t              *mat_prod_kind;   // [r->mat_nets.count]
