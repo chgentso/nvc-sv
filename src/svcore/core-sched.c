@@ -763,9 +763,22 @@ typedef struct {
    uint32_t edge_i;
 } tarjan_frame_t;
 
-// Extract up to 3 hierarchy components below `root_name` (dropping leaf signal)
-// and map to a compact 1-based subsystem affinity id.
-static uint32_t subsys_prefix_id(shash_t *map, uint32_t *next_id,
+typedef struct {
+   uint32_t old_id;
+   char    *name;
+} aff_name_item_t;
+
+static int cmp_aff_name(const void *a, const void *b)
+{
+   const aff_name_item_t *ia = a, *ib = b;
+   return strcmp(ia->name, ib->name);
+}
+
+typedef A(char *) str_list_t;
+
+// Extract up to 6 hierarchy components below `root_name` (dropping leaf signal)
+// and map to a compact 1-based module affinity id.
+static uint32_t subsys_prefix_id(shash_t *map, str_list_t *names,
                                  const char *root_name, size_t root_len,
                                  const char *hier)
 {
@@ -785,7 +798,7 @@ static uint32_t subsys_prefix_id(shash_t *map, uint32_t *next_id,
    int dots = 0;
    while (p < last_dot) {
       if (*p == '.') {
-         if (++dots == 3)
+         if (++dots == 6)
             break;
       }
       p++;
@@ -801,9 +814,29 @@ static uint32_t subsys_prefix_id(shash_t *map, uint32_t *next_id,
    if (ex != NULL)
       return (uint32_t)(uintptr_t)ex;
 
-   const uint32_t id = ++(*next_id);
+   const uint32_t id = names->count;
+   APUSH(*names, xstrdup(buf));
    shash_put(map, buf, (void *)(uintptr_t)id);
    return id;
+}
+
+static bool same_major_subsys(const char *a, const char *b)
+{
+   if (a == NULL || b == NULL)
+      return a == b;
+   // Compare up to 5th '.' component (e.g. wrap.cpu.aq_top.aq_core.aq_ifu_top)
+   int dots = 0;
+   while (*a != '\0' && *b != '\0') {
+      if (*a != *b)
+         return false;
+      if (*a == '.') {
+         if (++dots == 5)
+            return true;
+      }
+      a++;
+      b++;
+   }
+   return (*a == '\0' && *b == '\0');
 }
 
 typedef enum {
@@ -1161,18 +1194,20 @@ bool svcore_schedule_region(core_region_t *r)
          }
       }
 
-      // 4b. Assign subsystem affinity ids (depth-3 hierarchy prefix) to vertices
+      // 4b. Assign module affinity ids (depth-6 hierarchy prefix) to vertices
       const char *root_str = istr(r->root_name);
       const size_t root_len = strlen(root_str);
       shash_t *subsys_map = shash_new(64);
-      uint32_t next_subsys = 1;   // 0 = unknown, 1 = region root
+      str_list_t aff_names = AINIT;
+      APUSH(aff_names, xstrdup(""));    // 0 = unknown
+      APUSH(aff_names, xstrdup("."));   // 1 = region root
       uint32_t *vert_aff LOCAL = xcalloc_array(MAX(1u, nverts), sizeof(uint32_t));
 
       for (uint32_t nid = 0; nid < nnets; nid++) {
          const core_net_t *net = &(r->nets.items[nid]);
          if (net->alias_to >= 0)
             continue;
-         const uint32_t aid = subsys_prefix_id(subsys_map, &next_subsys,
+         const uint32_t aid = subsys_prefix_id(subsys_map, &aff_names,
                                                root_str, root_len,
                                                istr(net->hier_name));
          if (aid == 0)
@@ -1187,14 +1222,14 @@ bool svcore_schedule_region(core_region_t *r)
             continue;
          const core_vert_t *uv = &(r->verts.items[u]);
          if (uv->op == CORE_OP_NET_RD && uv->a >= 0)
-            vert_aff[u] = subsys_prefix_id(subsys_map, &next_subsys,
+            vert_aff[u] = subsys_prefix_id(subsys_map, &aff_names,
                                            root_str, root_len,
                                            istr(r->nets.items[uv->a].hier_name));
       }
       for (unsigned i = 0; i < r->ffs.count; i++) {
          const core_ff_t *ff = &(r->ffs.items[i]);
          const uint32_t aid = subsys_prefix_id(
-            subsys_map, &next_subsys, root_str, root_len,
+            subsys_map, &aff_names, root_str, root_len,
             istr(r->nets.items[ff->net_id].hier_name));
          if (ff->d_v >= 0 && live[ff->d_v] && vert_aff[ff->d_v] == 0)
             vert_aff[ff->d_v] = aid;
@@ -1206,7 +1241,7 @@ bool svcore_schedule_region(core_region_t *r)
       for (unsigned i = 0; i < r->latches.count; i++) {
          const core_latch_t *lt = &(r->latches.items[i]);
          const uint32_t aid = subsys_prefix_id(
-            subsys_map, &next_subsys, root_str, root_len,
+            subsys_map, &aff_names, root_str, root_len,
             istr(r->nets.items[lt->net_id].hier_name));
          if (lt->vert_id >= 0 && live[lt->vert_id] && vert_aff[lt->vert_id] == 0)
             vert_aff[lt->vert_id] = aid;
@@ -1218,7 +1253,7 @@ bool svcore_schedule_region(core_region_t *r)
       for (unsigned i = 0; i < r->memwrs.count; i++) {
          const core_memwr_t *mw = &(r->memwrs.items[i]);
          const uint32_t aid = subsys_prefix_id(
-            subsys_map, &next_subsys, root_str, root_len,
+            subsys_map, &aff_names, root_str, root_len,
             istr(r->nets.items[mw->mem_id].hier_name));
          if (mw->en_v >= 0 && live[mw->en_v] && vert_aff[mw->en_v] == 0)
             vert_aff[mw->en_v] = aid;
@@ -1228,6 +1263,37 @@ bool svcore_schedule_region(core_region_t *r)
             vert_aff[mw->data_v] = aid;
       }
       shash_free(subsys_map);
+
+      // Sort affinity IDs lexicographically so sibling submodules are adjacent
+      const uint32_t n_aff = aff_names.count;
+      uint32_t *aff_remap LOCAL = xmalloc_array(n_aff, sizeof(uint32_t));
+      char **sorted_names LOCAL = xmalloc_array(n_aff, sizeof(char *));
+      {
+         aff_name_item_t *items LOCAL = xmalloc_array(n_aff, sizeof(aff_name_item_t));
+         for (uint32_t i = 0; i < n_aff; i++) {
+            items[i].old_id = i;
+            items[i].name = aff_names.items[i];
+         }
+         if (n_aff > 2)
+            qsort(items + 2, n_aff - 2, sizeof(aff_name_item_t), cmp_aff_name);
+         for (uint32_t i = 0; i < n_aff; i++) {
+            aff_remap[items[i].old_id] = i;
+            sorted_names[i] = items[i].name;
+         }
+      }
+      for (uint32_t u = 0; u < nverts; u++) {
+         if (vert_aff[u] != 0)
+            vert_aff[u] = aff_remap[vert_aff[u]];
+      }
+
+      // Assign major subsystem group id (depth-5 prefix)
+      uint32_t *aff_major LOCAL = xcalloc_array(n_aff, sizeof(uint32_t));
+      for (uint32_t i = 1; i < n_aff; i++) {
+         if (i > 1 && same_major_subsys(sorted_names[i - 1], sorted_names[i]))
+            aff_major[i] = aff_major[i - 1];
+         else
+            aff_major[i] = i;
+      }
 
       // Propagate subsystem affinity backward (consumers -> operands) then forward
       for (int si = (int)nsccs - 1; si >= 0; si--) {
@@ -1258,7 +1324,6 @@ bool svcore_schedule_region(core_region_t *r)
          }
       }
 
-      const uint32_t n_aff = next_subsys + 1u;
       uint32_t *scc_aff LOCAL = xcalloc_array(nsccs, sizeof(uint32_t));
       uint8_t *scc_kind LOCAL = xcalloc_array(nsccs, sizeof(uint8_t));
       for (uint32_t si = 0; si < nsccs; si++) {
@@ -1503,25 +1568,44 @@ bool svcore_schedule_region(core_region_t *r)
             pick_si = APOP(ready_by_aff[cur_aff]);
          }
          else {
-            // Find next non-empty subsystem affinity bucket
-            while (aff_q_head < ready_affs.count) {
-               const uint32_t af = ready_affs.items[aff_q_head];
-               if (ready_by_aff[af].count > 0) {
-                  if (open_part_id >= 0) {
-                     const core_comb_part_t *cur = &(s->comb_parts.items[open_part_id]);
-                     if (open_is_clk || cur->est_irs >= 1500u)
-                        open_part_id = -1;
-                  }
-                  cur_aff = af;
-                  pick_si = APOP(ready_by_aff[af]);
-                  break;
+            // Compact empty buckets and pick the closest-hierarchy ready affinity
+            uint32_t wr = 0;
+            int best_idx = -1;
+            uint32_t best_dist = UINT32_MAX;
+            for (uint32_t ri = aff_q_head; ri < ready_affs.count; ri++) {
+               const uint32_t af = ready_affs.items[ri];
+               if (ready_by_aff[af].count == 0) {
+                  aff_queued[af] = 0;
+                  continue;
                }
-               aff_queued[af] = 0;
-               aff_q_head++;
+               ready_affs.items[wr] = af;
+               const uint32_t dist = af > cur_aff ? af - cur_aff : cur_aff - af;
+               // Strongly prefer same major subsystem
+               const uint32_t score = (aff_major[af] == aff_major[cur_aff])
+                  ? dist : (dist + n_aff);
+               if (best_idx < 0 || score < best_dist) {
+                  best_idx = (int)wr;
+                  best_dist = score;
+               }
+               wr++;
             }
-            if (aff_q_head >= ready_affs.count) {
-               ready_affs.count = 0;
-               aff_q_head = 0;
+            ready_affs.count = wr;
+            aff_q_head = 0;
+
+            if (best_idx >= 0) {
+               const uint32_t af = ready_affs.items[best_idx];
+               if (open_part_id >= 0) {
+                  const core_comb_part_t *cur = &(s->comb_parts.items[open_part_id]);
+                  const bool diff_major = (aff_major[af] != aff_major[cur_aff]);
+                  if (open_is_clk
+                      || (diff_major
+                          && s->steps.count < CORE_STEP_MASK_BITS - 64u
+                          && cur->est_irs >= 1200u)
+                      || (!diff_major && cur->est_irs >= 5000u))
+                     open_part_id = -1;
+               }
+               cur_aff = af;
+               pick_si = APOP(ready_by_aff[af]);
             }
          }
 
@@ -1588,8 +1672,11 @@ bool svcore_schedule_region(core_region_t *r)
       ACLEAR(ready_ldata);
       ACLEAR(ready_nontriv);
       ACLEAR(ready_affs);
-      for (uint32_t af = 0; af < n_aff; af++)
+      for (uint32_t af = 0; af < n_aff; af++) {
          ACLEAR(ready_by_aff[af]);
+         free(aff_names.items[af]);
+      }
+      ACLEAR(aff_names);
    }
 
    ACLEAR(adj_dst);
