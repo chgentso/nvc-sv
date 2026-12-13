@@ -9,6 +9,7 @@ upstream releases up to 1.23.1.
 
 - SystemVerilog: `--sv-engine=fast` chunk functions call the mark exit with its arguments in registers, without the stores of the arguments to the argument array, of the unused result and of the TLAB dirty flag (C906 CoreMark -1.1% instructions).
 - SystemVerilog: the `--sv-engine=fast` settle loop reads the dispatch entry of a cone once (C906 CoreMark -0.5% instructions).
+- SystemVerilog: a `--sv-engine=fast` flip-flop cone whose sample changes none of the nets it writes reports so, and the runtime skips its commit call (72% of the commits on C906 CoreMark changed nothing; C906 CoreMark -2.4% cycles, -0.8% instructions). svsim ABI 19.
 
 ## nvc-sv 0.26.1 - 2026-12-12
 - Testing: the differential fuzzer `test/fuzz` has a mixed-language tier M1 (VHDL and Verilog modules alternating over two or three levels, inout buses with several drivers, pulls and weak drivers on both sides) whose oracle is the same design written all in SystemVerilog, compared per time step; and a baseline mode (`--baseline <build>`) for every tier that reports any difference against a reference build.

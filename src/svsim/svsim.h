@@ -132,7 +132,7 @@
 #include <stdbool.h>
 
 #define SVSIM_DESC_MAGIC   0x4d535653u   // "SVSM"
-#define SVSIM_ABI_VERSION  18
+#define SVSIM_ABI_VERSION  19
 
 #define SVSIM_NONE         UINT32_MAX     // Absent index
 #define SVSIM_CHUNK_NONE   UINT16_MAX     // Native cone with no JIT chunk
@@ -597,6 +597,11 @@ typedef enum {
                               // range): computed again by the exact variant
    SVSIM_DEOPT_COUNT,
    SVSIM_REPORT_HIT    = SVSIM_DEOPT_COUNT, // R-cone dry-run predicate hit
+   SVSIM_SAMPLE_QUIET  = SVSIM_DEOPT_COUNT + 1,
+                              // FF sample (SVSIM_MODE_SAMPLE[_FAST]) of a
+                              // cone that writes whole non-memory nets
+                              // only: none of them differs from its next
+                              // value, so a commit would change nothing
    SVSIM_ERROR         = -1,  // Run-time error, already reported
 } svsim_result_t;
 

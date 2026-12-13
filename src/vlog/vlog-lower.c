@@ -53353,6 +53353,50 @@ static void vlog_svsim_commit_net(vlog_gen_t *g, uint32_t sig)
    mir_set_cursor(mu, cont_bb, MIR_APPEND);
 }
 
+// Result of the sample of an FF cone: when none of the nets its commit
+// would copy differs from its next value there is nothing to commit and
+// the runtime skips the second call (SVSIM_SAMPLE_QUIET).  Only for cones
+// whose commit is the comparison of whole nets: memories (logged
+// elements), delayed writes and registers written more than once (a
+// glitch is an event of its own) are committed by other means
+static mir_value_t vlog_svsim_sample_result(vlog_gen_t *g,
+                                            const island_proc_t *ip)
+{
+   const vlog_svsim_chunk_t *ch = g->svsim;
+   mir_unit_t *mu = g->mu;
+   mir_type_t t_offset = mir_offset_type(mu);
+   mir_value_t ok = mir_const(mu, t_offset, SVSIM_OK);
+
+   if (ip->nwrites == 0)
+      return ok;
+
+   for (uint32_t j = 0; j < ip->nwrites; j++) {
+      if (ch->isl->sigs[ip->writes[j]].nelems > 1
+          || proc_dly_write(ip, ip->writes[j])
+          || (ch->sig_multi != NULL && ch->sig_multi[ip->writes[j]]))
+         return ok;   // Memory, delayed or glitching write
+   }
+
+   mir_value_t zero = mir_const(mu, t_offset, 0);
+   mir_value_t any = MIR_NULL_VALUE;
+   for (uint32_t j = 0; j < ip->nwrites; j++) {
+      const island_sig_t *s = &(ch->isl->sigs[ip->writes[j]]);
+      mir_value_t offs[4];
+      mir_type_t type = vlog_svsim_net_offs(g, ip->writes[j], true, offs);
+      mir_value_t next = mir_build_island_load(mu, type, g->island_state,
+                                               offs[2], offs[3], zero);
+      mir_value_t cur = mir_build_island_load(mu, type, g->island_state,
+                                              offs[0], offs[1], zero);
+      mir_value_t neq = mir_build_test(
+         mu, mir_build_binary(mu, s->two_state ? MIR_VEC_LOG_NEQ
+                              : MIR_VEC_CASE_NEQ, type, cur, next));
+      any = mir_is_null(any) ? neq : mir_build_or(mu, any, neq);
+   }
+
+   return mir_build_select(mu, t_offset, any, ok,
+                           mir_const(mu, t_offset, SVSIM_SAMPLE_QUIET));
+}
+
 static void vlog_svsim_load_slot(vlog_gen_t *g, uint32_t sig, bool next)
 {
    const vlog_svsim_chunk_t *ch = g->svsim;
@@ -53679,7 +53723,9 @@ void vlog_lower_svsim_chunk(mir_context_t *mc, vlog_node_t body, ident_t qual,
          vlog_svsim_fast_entry(&g, i);
          for (uint32_t k = ch->cone_first[i]; k < ch->cone_first[i + 1]; k++)
             vlog_lower_svsim_proc(&g, &(isl->procs[ch->procs[k]]));
-         mir_build_return(mu, mir_const(mu, t_offset, 0));
+         mir_build_return(mu, ip0->kind == IPROC_FF
+                          ? vlog_svsim_sample_result(&g, ip0)
+                          : mir_const(mu, t_offset, 0));
 
          g.island_spec = VLOG_ISLAND_SPEC_NONE;
          g.svsim_nrestore = 0;
@@ -53690,7 +53736,9 @@ void vlog_lower_svsim_chunk(mir_context_t *mc, vlog_node_t body, ident_t qual,
       for (uint32_t k = ch->cone_first[i]; k < ch->cone_first[i + 1]; k++)
          vlog_lower_svsim_proc(&g, &(isl->procs[ch->procs[k]]));
 
-      if (ip0->kind == IPROC_FF || i + 1 == ch->ncones
+      if (ip0->kind == IPROC_FF)
+         mir_build_return(mu, vlog_svsim_sample_result(&g, ip0));
+      else if (i + 1 == ch->ncones
           || isl->procs[ch->procs[ch->cone_first[i + 1]]].kind == IPROC_FF)
          mir_build_return(mu, mir_const(mu, t_offset, 0));
       else {

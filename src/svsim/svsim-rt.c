@@ -901,6 +901,7 @@ struct _rt_svsim_mgr {
    bool            hold_on;      // Held marks of cones on a cycle of
                                  // several cones (NVC_SVSIM_HOLD)
    uint32_t        cur_ff;       // FF being sampled, or SVSIM_NONE
+   bool            sample_quiet; // Last SVSIM_MODE_SAMPLE changed no next value
 
    // Clocked R-cone report processes
    bool            report_own;      // Claim and wake R-cone kernel procs
@@ -6296,6 +6297,10 @@ static inline bool svsim_call_impl(rt_svsim_mgr_t *mgr, uint32_t id,
    int32_t rc = svsim_invoke_disp(e, ctx, mode);
    if (likely(rc == SVSIM_OK))
       return true;
+   else if (rc == SVSIM_SAMPLE_QUIET) {
+      mgr->sample_quiet = true;
+      return true;
+   }
    else if (rc > 0) {
       // Deopt: run the exact variant
       if (rc < SVSIM_DEOPT_COUNT)
@@ -6306,6 +6311,10 @@ static inline bool svsim_call_impl(rt_svsim_mgr_t *mgr, uint32_t id,
          rc = svsim_invoke_disp(e, ctx, exact);
          if (rc == SVSIM_OK)
             return true;
+         else if (rc == SVSIM_SAMPLE_QUIET) {
+            mgr->sample_quiet = true;
+            return true;
+         }
       }
       if (rc > 0)
          fatal_trace("svsim cone %u returned deopt code %d from its exact "
@@ -8201,10 +8210,13 @@ bool svsim_sample_ffs_body(rt_svsim_mgr_t *mgr, bool has_staged)
                   continue;
                }
                mgr->cur_ff = k;
+               mgr->sample_quiet = false;
                const bool ok = svsim_call(mgr, id, SVSIM_MODE_SAMPLE);
                mgr->cur_ff = SVSIM_NONE;
                if (!ok)
                   return false;
+               if (mgr->sample_quiet)
+                  continue;   // Nothing for the commit to copy
                if (!fs->in_commit) {
                   fs->in_commit = 1;
                   APUSH(mgr->commits, id);
