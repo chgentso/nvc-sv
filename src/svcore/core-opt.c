@@ -2902,6 +2902,7 @@ static void simplify_vert(opt_ctx_t *oc, int32_t vid)
                return;
             }
             ACLEAR(lsb_slices);
+            return;
          }
          if (av->op == CORE_OP_PART_INSERT && lo + width <= av->width) {
             const uint32_t ilo = av->bit_lo;

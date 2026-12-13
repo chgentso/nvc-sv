@@ -2591,13 +2591,13 @@ static int32_t emit_extract(flat_ctx_t *fc, int32_t src_v, uint32_t lo,
 static int32_t emit_part_insert(flat_ctx_t *fc, int32_t base_v, uint32_t lo,
                                 uint32_t ins_w, int32_t val_v)
 {
-   const core_vert_t *bv = &(fc->r->verts.items[base_v]);
-   const uint32_t bw = bv->width;
+   const uint32_t bw = fc->r->verts.items[base_v].width;
    val_v = emit_resize(fc, val_v, ins_w, false);
 
    if (lo == 0 && ins_w == bw)
       return val_v;
 
+   const core_vert_t *bv = &(fc->r->verts.items[base_v]);
    const core_vert_t *vv = &(fc->r->verts.items[val_v]);
    const int32_t id = alloc_vert(fc, CORE_OP_PART_INSERT, bw, bv->is_signed,
                                  bv->is_two_state && vv->is_two_state);
@@ -2612,12 +2612,11 @@ static int32_t emit_part_insert(flat_ctx_t *fc, int32_t base_v, uint32_t lo,
 static int32_t emit_dyn_insert(flat_ctx_t *fc, int32_t base_v, int32_t idx_v,
                                uint32_t ins_w, int32_t val_v)
 {
-   const core_vert_t *bv = &(fc->r->verts.items[base_v]);
-   const uint32_t bw = bv->width;
+   const uint32_t bw = fc->r->verts.items[base_v].width;
    val_v = emit_resize(fc, val_v, ins_w, false);
 
-   const int32_t id = alloc_vert(fc, CORE_OP_DYN_INSERT, bw, bv->is_signed,
-                                 false);
+   const bool bsg = fc->r->verts.items[base_v].is_signed;
+   const int32_t id = alloc_vert(fc, CORE_OP_DYN_INSERT, bw, bsg, false);
    core_vert_t *v = &(fc->r->verts.items[id]);
    v->arg_off = fc->r->arg_pool.count;
    v->nargs = 3;
@@ -2891,11 +2890,10 @@ static int32_t emit_mux_if(flat_ctx_t *fc, int32_t cond_v,
    if (vert_const_truth(fc, cond_v, &truth))
       return truth ? then_v : else_v;
 
-   const core_vert_t *tv = &(fc->r->verts.items[then_v]);
-   const core_vert_t *ev = &(fc->r->verts.items[else_v]);
-   const uint32_t w = tv->width;
-   if (ev->width != w)
-      else_v = emit_resize(fc, else_v, w, tv->is_signed);
+   const uint32_t w = fc->r->verts.items[then_v].width;
+   const bool tsg = fc->r->verts.items[then_v].is_signed;
+   if (fc->r->verts.items[else_v].width != w)
+      else_v = emit_resize(fc, else_v, w, tsg);
 
    // MUX_IF(cond, 1'b1, 1'b0) for a 1-bit two-state cond is cond itself
    if (then_v == fc->v_const1_1 && else_v == fc->v_const0_1
@@ -2905,7 +2903,7 @@ static int32_t emit_mux_if(flat_ctx_t *fc, int32_t cond_v,
 
    const bool two_s = fc->r->verts.items[then_v].is_two_state
       && fc->r->verts.items[else_v].is_two_state;
-   const int32_t id = alloc_vert(fc, CORE_OP_MUX_IF, w, tv->is_signed, two_s);
+   const int32_t id = alloc_vert(fc, CORE_OP_MUX_IF, w, tsg, two_s);
    core_vert_t *v = &(fc->r->verts.items[id]);
    v->a = cond_v;
    v->b = then_v;
