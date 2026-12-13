@@ -285,8 +285,15 @@ typedef struct {
 #define CORE_PART_MAX_IRS        20000
 #define CORE_FF_BANK_MAX_IRS     16000
 #define CORE_FF_BANK_MAX_FFS     600
-#define CORE_RST_FF_BANK_MAX_FFS 96
-#define CORE_UNRST_FF_BANK_MAX_FFS 48
+#define CORE_RST_FF_BANK_MAX_FFS 256
+#define CORE_UNRST_FF_BANK_MAX_FFS 128
+
+typedef struct {
+   uint32_t slot;
+   uint32_t nwords;
+} core_slot_range_t;
+
+typedef A(core_slot_range_t) core_slot_range_list_t;
 
 typedef enum {
    CORE_PROD_ALWAYS = 0,
@@ -317,6 +324,7 @@ typedef struct {
    uint32_t    est_irs;
    uint32_t    x_bit;
    uint64_t    dep_mask[CORE_XMASK_WORDS];
+   core_slot_range_list_t rd_slots;
    ident_t     sym_2s;
    ident_t     sym_4s;
    uint32_t    mir_nodes_2s;
@@ -328,6 +336,7 @@ typedef struct {
    A(int32_t)  latch_ids;      // Indices into r->latches
    uint32_t    x_bit;
    uint64_t    dep_mask[CORE_XMASK_WORDS];
+   core_slot_range_list_t rd_slots;
    ident_t     sym_2s;
    ident_t     sym_4s;
    uint32_t    mir_nodes_2s;
@@ -345,6 +354,7 @@ typedef struct {
    uint32_t    x_bit;
    uint64_t    dep_mask[CORE_XMASK_WORDS];
    uint64_t    dirty_steps[CORE_STEP_MASK_WORDS];
+   core_slot_range_list_t rd_slots;
    ident_t     sym_2s;
    ident_t     sym_4s;
    uint32_t    mir_nodes_2s;
@@ -358,6 +368,7 @@ typedef struct {
    uint32_t    est_irs;
    uint64_t    dep_mask[CORE_XMASK_WORDS];
    uint64_t    dirty_steps[CORE_STEP_MASK_WORDS];
+   core_slot_range_list_t rd_slots;
    ident_t     sym_2s;
    ident_t     sym_4s;
    uint32_t    mir_nodes_2s;

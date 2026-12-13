@@ -41,7 +41,7 @@
 // Serialized Binary Descriptor Format (persisted in .elab.mir const data)
 
 #define CORE_DESC_MAGIC    0x45524F43u   // "CORE"
-#define CORE_DESC_VERSION  3u
+#define CORE_DESC_VERSION  4u
 
 typedef enum {
    CORE_IO_TWO_STATE = (1u << 0),
@@ -151,6 +151,8 @@ typedef struct {
    uint32_t is_scc;
    uint32_t wr_off;
    uint32_t wr_count;
+   uint32_t rd_off;
+   uint32_t rd_count;
    uint64_t dep_mask[CORE_XMASK_WORDS];
 } core_desc_comb_t;
 
@@ -160,6 +162,8 @@ typedef struct {
    uint32_t x_bit;
    uint32_t wr_off;
    uint32_t wr_count;
+   uint32_t rd_off;
+   uint32_t rd_count;
    uint32_t pad;
    uint64_t dep_mask[CORE_XMASK_WORDS];
 } core_desc_latch_t;
@@ -182,6 +186,8 @@ typedef struct {
    uint32_t next_off;
    uint32_t nwords;
    uint32_t x_bit;
+   uint32_t rd_off;
+   uint32_t rd_count;
    uint64_t dep_mask[CORE_XMASK_WORDS];
    uint64_t dirty_steps[CORE_STEP_MASK_WORDS];
 } core_desc_ff_bank_t;
@@ -191,6 +197,8 @@ typedef struct {
    uint32_t sym_4s_str;
    uint32_t mw_off;
    uint32_t mw_count;
+   uint32_t rd_off;
+   uint32_t rd_count;
    uint64_t dep_mask[CORE_XMASK_WORDS];
    uint64_t dirty_steps[CORE_STEP_MASK_WORDS];
 } core_desc_mw_bank_t;
@@ -219,11 +227,6 @@ typedef struct {
    uint64_t dep_mask[CORE_XMASK_WORDS];
    uint64_t dirty_steps[CORE_STEP_MASK_WORDS];
 } core_desc_arst_bank_t;
-
-typedef struct {
-   uint32_t slot;
-   uint32_t nwords;
-} core_slot_range_t;
 
 typedef struct {
    const core_desc_hdr_t       *hdr;
@@ -556,6 +559,13 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       coalesce_ranges(tmp_ranges.items, tmp_ranges.count, &slot_ranges,
                       &wr_off, &wr_count);
 
+      tmp_ranges.count = 0;
+      for (unsigned i = 0; i < cp->rd_slots.count; i++)
+         APUSH(tmp_ranges, cp->rd_slots.items[i]);
+      uint32_t rd_off = 0, rd_count = 0;
+      coalesce_ranges(tmp_ranges.items, tmp_ranges.count, &slot_ranges,
+                      &rd_off, &rd_count);
+
       core_desc_comb_t dc = {
          .sym_2s_str = strtab_add(&sb, istr(cp->sym_2s)),
          .sym_4s_str = strtab_add(&sb, istr(cp->sym_4s)),
@@ -563,12 +573,14 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
          .is_scc     = cp->is_scc ? 1u : 0u,
          .wr_off     = wr_off,
          .wr_count   = wr_count,
+         .rd_off     = rd_off,
+         .rd_count   = rd_count,
       };
       memcpy(dc.dep_mask, cp->dep_mask, sizeof(dc.dep_mask));
       APUSH(comb_parts, dc);
    }
 
-   // Latch steps + their written slot ranges
+   // Latch steps + their written & read slot ranges
    for (unsigned l = 0; l < s->latch_steps.count; l++) {
       const core_latch_step_t *ls = &(s->latch_steps.items[l]);
       tmp_ranges.count = 0;
@@ -585,17 +597,25 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       coalesce_ranges(tmp_ranges.items, tmp_ranges.count, &slot_ranges,
                       &wr_off, &wr_count);
 
+      tmp_ranges.count = 0;
+      for (unsigned i = 0; i < ls->rd_slots.count; i++)
+         APUSH(tmp_ranges, ls->rd_slots.items[i]);
+      uint32_t rd_off = 0, rd_count = 0;
+      coalesce_ranges(tmp_ranges.items, tmp_ranges.count, &slot_ranges,
+                      &rd_off, &rd_count);
+
       core_desc_latch_t dl = {
          .sym_2s_str = strtab_add(&sb, istr(ls->sym_2s)),
          .sym_4s_str = strtab_add(&sb, istr(ls->sym_4s)),
          .x_bit      = ls->x_bit,
          .wr_off     = wr_off,
          .wr_count   = wr_count,
+         .rd_off     = rd_off,
+         .rd_count   = rd_count,
       };
       memcpy(dl.dep_mask, ls->dep_mask, sizeof(dl.dep_mask));
       APUSH(latch_steps, dl);
    }
-   ACLEAR(tmp_ranges);
 
    // Map ff_id -> ff_bank_id for async reset x_bit rescan
    uint32_t *ff_to_bank LOCAL = xmalloc_array(MAX(1u, r->ffs.count), sizeof(uint32_t));
@@ -607,6 +627,12 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       const core_ff_bank_t *bk = &(s->ff_banks.items[b]);
       for (unsigned i = 0; i < bk->ff_ids.count; i++)
          ff_to_bank[bk->ff_ids.items[i]] = b;
+      tmp_ranges.count = 0;
+      for (unsigned i = 0; i < bk->rd_slots.count; i++)
+         APUSH(tmp_ranges, bk->rd_slots.items[i]);
+      uint32_t rd_off = 0, rd_count = 0;
+      coalesce_ranges(tmp_ranges.items, tmp_ranges.count, &slot_ranges,
+                      &rd_off, &rd_count);
       core_desc_ff_bank_t db = {
          .sym_2s_str = strtab_add(&sb, istr(bk->sym_2s)),
          .sym_4s_str = strtab_add(&sb, istr(bk->sym_4s)),
@@ -614,6 +640,8 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
          .next_off   = bk->next_off,
          .nwords     = bk->nwords,
          .x_bit      = bk->x_bit,
+         .rd_off     = rd_off,
+         .rd_count   = rd_count,
       };
       memcpy(db.dep_mask, bk->dep_mask, sizeof(db.dep_mask));
       memcpy(db.dirty_steps, bk->dirty_steps, sizeof(db.dirty_steps));
@@ -638,16 +666,25 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       const uint32_t mw_off = u32_pool.count;
       for (unsigned i = 0; i < mb->memwr_ids.count; i++)
          APUSH(u32_pool, (uint32_t)mb->memwr_ids.items[i]);
+      tmp_ranges.count = 0;
+      for (unsigned i = 0; i < mb->rd_slots.count; i++)
+         APUSH(tmp_ranges, mb->rd_slots.items[i]);
+      uint32_t rd_off = 0, rd_count = 0;
+      coalesce_ranges(tmp_ranges.items, tmp_ranges.count, &slot_ranges,
+                      &rd_off, &rd_count);
       core_desc_mw_bank_t dm = {
          .sym_2s_str = strtab_add(&sb, istr(mb->sym_2s)),
          .sym_4s_str = strtab_add(&sb, istr(mb->sym_4s)),
          .mw_off     = mw_off,
          .mw_count   = mb->memwr_ids.count,
+         .rd_off     = rd_off,
+         .rd_count   = rd_count,
       };
       memcpy(dm.dep_mask, mb->dep_mask, sizeof(dm.dep_mask));
       memcpy(dm.dirty_steps, mb->dirty_steps, sizeof(dm.dirty_steps));
       APUSH(mw_banks, dm);
    }
+   ACLEAR(tmp_ranges);
 
    // Clock domains
    for (unsigned d = 0; d < s->clk_domains.count; d++) {
@@ -890,6 +927,7 @@ typedef struct {
    uint8_t  streak;
    uint8_t  backoff;
    uint16_t skip;
+   uint32_t x_hint;
 } core_bail_state_t;
 
 typedef struct _core_rt_region core_rt_region_t;
@@ -1533,10 +1571,71 @@ static inline void bail_on_bail(core_bail_state_t *bs)
 {
    if (++bs->streak >= 4u) {
       bs->streak = 0;
-      if (bs->backoff < 3u)
+      if (bs->backoff < 6u)
          bs->backoff++;
       bs->skip = (uint16_t)(32u << bs->backoff);
    }
+}
+
+static inline bool slot_ranges_clean_b(const core_rt_region_t *reg,
+                                       uint32_t rd_off, uint32_t rd_count,
+                                       uint32_t *hint)
+{
+   if (rd_count == 0)
+      return true;
+
+   const core_slot_range_t *sr = reg->d.slot_ranges + rd_off;
+   const uint64_t *sb = reg->state_b;
+
+   const uint32_t h = *hint;
+   if (h < rd_count) {
+      const uint32_t base = sr[h].slot;
+      const uint32_t nw = sr[h].nwords;
+      if (nw == 1) {
+         if (sb[base] != 0)
+            return false;
+      }
+      else {
+         uint64_t acc = 0;
+         for (uint32_t w = 0; w < nw; w++)
+            acc |= sb[base + w];
+         if (acc != 0)
+            return false;
+      }
+   }
+
+   for (uint32_t i = 0; i < rd_count; i++) {
+      const uint32_t base = sr[i].slot;
+      const uint32_t nw = sr[i].nwords;
+      if (nw == 1) {
+         if (unlikely(sb[base] != 0)) {
+            *hint = i;
+            return false;
+         }
+      }
+      else {
+         uint64_t acc = 0;
+         for (uint32_t w = 0; w < nw; w++)
+            acc |= sb[base + w];
+         if (unlikely(acc != 0)) {
+            *hint = i;
+            return false;
+         }
+      }
+   }
+   return true;
+}
+
+static inline bool unit_can_run_2s(const core_rt_region_t *reg,
+                                   const uint64_t dep_mask[CORE_XMASK_WORDS],
+                                   uint32_t rd_off, uint32_t rd_count,
+                                   core_bail_state_t *bs)
+{
+   if (core_xmask_overlaps(reg->has_x, dep_mask)) {
+      if (!slot_ranges_clean_b(reg, rd_off, rd_count, &(bs->x_hint)))
+         return false;
+   }
+   return bail_allow_2s(bs);
 }
 
 static inline void eval_one_step(core_rt_region_t *reg, uint32_t si, bool f4)
@@ -1547,8 +1646,7 @@ static inline void eval_one_step(core_rt_region_t *reg, uint32_t si, bool f4)
       const core_desc_latch_t *ls = &(d->latch_steps[st.idx]);
       core_bail_state_t *bs = &(reg->latch_bail[st.idx]);
       bool ran_2s = false;
-      if (!f4 && !core_xmask_overlaps(reg->has_x, ls->dep_mask)
-          && bail_allow_2s(bs)) {
+      if (!f4 && unit_can_run_2s(reg, ls->dep_mask, ls->rd_off, ls->rd_count, bs)) {
          const int64_t bailed = call_unit_2s(reg, &(reg->latch_2s[st.idx]));
          if (likely(bailed == 0)) {
             bail_on_ok(bs);
@@ -1567,8 +1665,6 @@ static inline void eval_one_step(core_rt_region_t *reg, uint32_t si, bool f4)
       if (!ran_2s) {
          const int64_t hx = call_unit_4s(reg, &(reg->latch_4s[st.idx]));
          reg->st_latch_4s++;
-         if (hx == 0)
-            bail_on_ok(bs);
          xbit_put(reg->has_x, ls->x_bit, hx != 0);
       }
    }
@@ -1576,8 +1672,7 @@ static inline void eval_one_step(core_rt_region_t *reg, uint32_t si, bool f4)
       const core_desc_comb_t *cp = &(d->comb_parts[st.idx]);
       core_bail_state_t *bs = &(reg->comb_bail[st.idx]);
       bool ran_2s = false;
-      if (!f4 && !core_xmask_overlaps(reg->has_x, cp->dep_mask)
-          && bail_allow_2s(bs)) {
+      if (!f4 && unit_can_run_2s(reg, cp->dep_mask, cp->rd_off, cp->rd_count, bs)) {
          const int64_t bailed = call_unit_2s(reg, &(reg->comb_2s[st.idx]));
          if (likely(bailed == 0)) {
             bail_on_ok(bs);
@@ -1597,8 +1692,6 @@ static inline void eval_one_step(core_rt_region_t *reg, uint32_t si, bool f4)
          const int64_t hx = call_unit_4s(reg, &(reg->comb_4s[st.idx]));
          reg->st_comb_4s++;
          reg->comb_4s_cnt[st.idx]++;
-         if (hx == 0)
-            bail_on_ok(bs);
          xbit_put(reg->has_x, cp->x_bit, hx != 0);
       }
    }
@@ -1720,8 +1813,7 @@ static void sample_triggered_clks(core_rt_region_t *reg)
          const core_desc_ff_bank_t *bk = &(d->ff_banks[bkid]);
          core_bail_state_t *bs = &(reg->ff_bail[bkid]);
          bool ran_2s = false;
-         if (!f4 && !core_xmask_overlaps(reg->has_x, bk->dep_mask)
-             && bail_allow_2s(bs)) {
+         if (!f4 && unit_can_run_2s(reg, bk->dep_mask, bk->rd_off, bk->rd_count, bs)) {
             const int64_t bailed = call_ff_2s(reg, &(reg->ff_2s[bkid]));
             if (likely(bailed == 0)) {
                bail_on_ok(bs);
@@ -1739,8 +1831,6 @@ static void sample_triggered_clks(core_rt_region_t *reg)
             const int64_t hx = call_ff_4s(reg, &(reg->ff_4s[bkid]));
             reg->st_ff_4s++;
             reg->ff_4s_cnt[bkid]++;
-            if (hx == 0)
-               bail_on_ok(bs);
             reg->ff_bank_4s[bkid] = 1;
             reg->ff_bank_has_x[bkid] = (hx != 0) ? 1 : 0;
          }
@@ -1757,8 +1847,7 @@ static void sample_triggered_clks(core_rt_region_t *reg)
          const core_desc_mw_bank_t *mb = &(d->mw_banks[mbid]);
          core_bail_state_t *bs = &(reg->mw_bail[mbid]);
          bool ran_2s = false;
-         if (!f4 && !core_xmask_overlaps(reg->has_x, mb->dep_mask)
-             && bail_allow_2s(bs)) {
+         if (!f4 && unit_can_run_2s(reg, mb->dep_mask, mb->rd_off, mb->rd_count, bs)) {
             const int64_t bailed = call_ff_2s(reg, &(reg->mw_2s[mbid]));
             if (likely(bailed == 0)) {
                bail_on_ok(bs);

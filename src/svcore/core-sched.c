@@ -71,11 +71,14 @@ void svcore_sched_free(core_sched_t *s)
       ACLEAR(s->comb_parts.items[i].verts);
       ACLEAR(s->comb_parts.items[i].out_nets);
       ACLEAR(s->comb_parts.items[i].scc_slots);
+      ACLEAR(s->comb_parts.items[i].rd_slots);
    }
    ACLEAR(s->comb_parts);
 
-   for (unsigned i = 0; i < s->latch_steps.count; i++)
+   for (unsigned i = 0; i < s->latch_steps.count; i++) {
       ACLEAR(s->latch_steps.items[i].latch_ids);
+      ACLEAR(s->latch_steps.items[i].rd_slots);
+   }
    ACLEAR(s->latch_steps);
 
    for (unsigned i = 0; i < s->clk_domains.count; i++) {
@@ -86,12 +89,16 @@ void svcore_sched_free(core_sched_t *s)
    }
    ACLEAR(s->clk_domains);
 
-   for (unsigned i = 0; i < s->ff_banks.count; i++)
+   for (unsigned i = 0; i < s->ff_banks.count; i++) {
       ACLEAR(s->ff_banks.items[i].ff_ids);
+      ACLEAR(s->ff_banks.items[i].rd_slots);
+   }
    ACLEAR(s->ff_banks);
 
-   for (unsigned i = 0; i < s->mw_banks.count; i++)
+   for (unsigned i = 0; i < s->mw_banks.count; i++) {
       ACLEAR(s->mw_banks.items[i].memwr_ids);
+      ACLEAR(s->mw_banks.items[i].rd_slots);
+   }
    ACLEAR(s->mw_banks);
 
    for (unsigned i = 0; i < s->arst_domains.count; i++) {
@@ -652,6 +659,48 @@ static void add_vert_dep_xmask(const core_region_t *r, const core_sched_t *s,
       core_xmask_set(mask, xb);
 }
 
+static void add_net_rd_slot(const core_region_t *r, const core_sched_t *s,
+                            int32_t nid, core_slot_range_list_t *out)
+{
+   if (nid < 0)
+      return;
+   const core_net_t *net = &(r->nets.items[nid]);
+   if (net->is_two_state || net->is_mem)
+      return;
+   const uint32_t sl = s->net_slot[nid];
+   if (sl != CORE_NO_SLOT) {
+      core_slot_range_t sr = { .slot = sl, .nwords = core_nwords(net->width) };
+      APUSH(*out, sr);
+   }
+}
+
+static void add_vert_rd_slot(const core_region_t *r, const core_sched_t *s,
+                             int32_t vid, int32_t cur_cp, bool is_scc,
+                             core_slot_range_list_t *out)
+{
+   const int32_t rv = resolve_comb_vert(r, s, vid);
+   if (rv < 0)
+      return;
+   const core_vert_t *v = &(r->verts.items[rv]);
+   if (v->op == CORE_OP_CONST || v->is_two_state)
+      return;
+   if (v->op == CORE_OP_NET_RD && v->a >= 0) {
+      add_net_rd_slot(r, s, v->a, out);
+      return;
+   }
+   if (v->op == CORE_OP_LATCH && v->aux_id >= 0) {
+      add_net_rd_slot(r, s, r->latches.items[v->aux_id].net_id, out);
+      return;
+   }
+   if (s->vert_part[rv] != cur_cp || is_scc) {
+      const uint32_t sl = s->vert_slot[rv];
+      if (sl != CORE_NO_SLOT) {
+         core_slot_range_t sr = { .slot = sl, .nwords = core_nwords(v->width) };
+         APUSH(*out, sr);
+      }
+   }
+}
+
 typedef struct {
    int32_t     fi;
    uint8_t     has_rst;
@@ -1176,7 +1225,7 @@ bool svcore_schedule_region(core_region_t *r)
             const core_ff_bank_t *bk = &(s->ff_banks.items[cur_bank]);
             const uint32_t max_ffs = has_rst
                ? CORE_RST_FF_BANK_MAX_FFS : CORE_UNRST_FF_BANK_MAX_FFS;
-            const uint32_t mod_split_min = has_rst ? 16u : 8u;
+            const uint32_t mod_split_min = has_rst ? 48u : 24u;
             const bool mod_changed = (mlen != cur_mod_len)
                || (mlen > 0 && cur_hier != NULL
                    && memcmp(hn, cur_hier, mlen) != 0);
@@ -1559,12 +1608,20 @@ bool svcore_schedule_region(core_region_t *r)
          s->net_x_bit[nid] = s->undriven_x_bit;
    }
 
-   // Compute dep_mask for comb / SCC partitions
+   // Compute dep_mask & exact rd_slots for comb / SCC partitions
    i32_list_t pdeps = AINIT;
    for (unsigned p = 0; p < s->comb_parts.count; p++) {
       core_comb_part_t *cp = &(s->comb_parts.items[p]);
-      if (cp->is_scc)
+      if (cp->is_scc) {
          core_xmask_set(cp->dep_mask, cp->x_bit);
+         for (unsigned k = 0; k < cp->scc_slots.count; k++) {
+            core_slot_range_t sr = {
+               .slot   = (uint32_t)cp->scc_slots.items[k],
+               .nwords = 1,
+            };
+            APUSH(cp->rd_slots, sr);
+         }
+      }
 
       for (unsigned i = 0; i < cp->verts.count; i++) {
          const int32_t vid = cp->verts.items[i];
@@ -1575,6 +1632,7 @@ bool svcore_schedule_region(core_region_t *r)
                const uint32_t xb = s->net_x_bit[v->a];
                if (xb != CORE_NO_SLOT && xb != cp->x_bit)
                   core_xmask_set(cp->dep_mask, xb);
+               add_net_rd_slot(r, s, v->a, &(cp->rd_slots));
             }
             continue;
          }
@@ -1594,9 +1652,14 @@ bool svcore_schedule_region(core_region_t *r)
                const uint32_t xb = s->net_x_bit[r->verts.items[rv].a];
                if (xb != CORE_NO_SLOT && (cp->is_scc || xb != cp->x_bit))
                   core_xmask_set(cp->dep_mask, xb);
+               add_net_rd_slot(r, s, r->verts.items[rv].a, &(cp->rd_slots));
             }
             else if (s->vert_part[rv] != (int32_t)p) {
                add_vert_dep_xmask(r, s, rv, cp->dep_mask);
+               add_vert_rd_slot(r, s, rv, (int32_t)p, cp->is_scc, &(cp->rd_slots));
+            }
+            else if (cp->is_scc) {
+               add_vert_rd_slot(r, s, rv, (int32_t)p, true, &(cp->rd_slots));
             }
          }
       }
@@ -1605,54 +1668,68 @@ bool svcore_schedule_region(core_region_t *r)
       for (unsigned i = 0; i < cp->out_nets.count; i++) {
          const int32_t drv = r->nets.items[cp->out_nets.items[i]].driver_v;
          const int32_t rv = resolve_comb_vert(r, s, drv);
-         if (rv >= 0 && s->vert_part[rv] != (int32_t)p)
+         if (rv >= 0 && s->vert_part[rv] != (int32_t)p) {
             add_vert_dep_xmask(r, s, rv, cp->dep_mask);
+            add_vert_rd_slot(r, s, rv, (int32_t)p, cp->is_scc, &(cp->rd_slots));
+         }
       }
    }
    ACLEAR(pdeps);
 
-   // Compute dep_mask for latch steps
+   // Compute dep_mask & exact rd_slots for latch steps
    for (unsigned l = 0; l < s->latch_steps.count; l++) {
       core_latch_step_t *ls = &(s->latch_steps.items[l]);
       // Disabled latches retain previous state, so self x_bit is a dependency
       core_xmask_set(ls->dep_mask, ls->x_bit);
       for (unsigned i = 0; i < ls->latch_ids.count; i++) {
          const core_latch_t *lt = &(r->latches.items[ls->latch_ids.items[i]]);
+         add_net_rd_slot(r, s, lt->net_id, &(ls->rd_slots));
          add_vert_dep_xmask(r, s, lt->en_v, ls->dep_mask);
+         add_vert_rd_slot(r, s, lt->en_v, -1, false, &(ls->rd_slots));
          add_vert_dep_xmask(r, s, lt->d_v, ls->dep_mask);
+         add_vert_rd_slot(r, s, lt->d_v, -1, false, &(ls->rd_slots));
       }
    }
 
-   // Compute dep_mask for FF banks
+   // Compute dep_mask & exact rd_slots for FF banks
    for (unsigned b = 0; b < s->ff_banks.count; b++) {
       core_ff_bank_t *bk = &(s->ff_banks.items[b]);
       bool has_en = false;
       for (unsigned i = 0; i < bk->ff_ids.count; i++) {
          const core_ff_t *ff = &(r->ffs.items[bk->ff_ids.items[i]]);
          add_vert_dep_xmask(r, s, ff->d_v, bk->dep_mask);
+         add_vert_rd_slot(r, s, ff->d_v, -1, false, &(bk->rd_slots));
          if (ff->en_v >= 0) {
             has_en = true;
             add_vert_dep_xmask(r, s, ff->en_v, bk->dep_mask);
+            add_vert_rd_slot(r, s, ff->en_v, -1, false, &(bk->rd_slots));
+            add_net_rd_slot(r, s, ff->net_id, &(bk->rd_slots));
          }
          if (ff->rst_net >= 0) {
             if (s->net_x_bit[ff->rst_net] != CORE_NO_SLOT)
                core_xmask_set(bk->dep_mask, s->net_x_bit[ff->rst_net]);
+            add_net_rd_slot(r, s, ff->rst_net, &(bk->rd_slots));
             add_vert_dep_xmask(r, s, ff->rst_val_v, bk->dep_mask);
+            add_vert_rd_slot(r, s, ff->rst_val_v, -1, false, &(bk->rd_slots));
          }
       }
       if (has_en)
          core_xmask_set(bk->dep_mask, bk->x_bit);
    }
 
-   // Compute dep_mask for memwr banks
+   // Compute dep_mask & exact rd_slots for memwr banks
    for (unsigned m = 0; m < s->mw_banks.count; m++) {
       core_memwr_bank_t *mb = &(s->mw_banks.items[m]);
       for (unsigned i = 0; i < mb->memwr_ids.count; i++) {
          const core_memwr_t *mw = &(r->memwrs.items[mb->memwr_ids.items[i]]);
-         if (mw->en_v >= 0)
+         if (mw->en_v >= 0) {
             add_vert_dep_xmask(r, s, mw->en_v, mb->dep_mask);
+            add_vert_rd_slot(r, s, mw->en_v, -1, false, &(mb->rd_slots));
+         }
          add_vert_dep_xmask(r, s, mw->addr_v, mb->dep_mask);
+         add_vert_rd_slot(r, s, mw->addr_v, -1, false, &(mb->rd_slots));
          add_vert_dep_xmask(r, s, mw->data_v, mb->dep_mask);
+         add_vert_rd_slot(r, s, mw->data_v, -1, false, &(mb->rd_slots));
       }
    }
 

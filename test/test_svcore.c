@@ -1683,6 +1683,117 @@ START_TEST(test_svcore_sram_lazy_2s_bail_and_x_isolation)
 }
 END_TEST
 
+START_TEST(test_svcore_net_level_rd_slots_rescue)
+{
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+
+   const char *src =
+      "module sub_rd (\n"
+      "  input  logic       clk,\n"
+      "  input  logic       en_clean,\n"
+      "  input  logic [7:0] d_clean,\n"
+      "  input  logic [7:0] d_x,\n"
+      "  output logic [7:0] y_clean,\n"
+      "  output logic [7:0] y_x\n"
+      ");\n"
+      "  logic [7:0] q_clean;\n"
+      "  logic [7:0] q_x;\n"
+      "  always @(posedge clk) begin\n"
+      "    if (en_clean) q_clean <= d_clean;\n"
+      "    q_x <= d_x;\n"
+      "  end\n"
+      "  assign y_clean = q_clean + 8'd1;\n"
+      "  assign y_x     = q_x ^ 8'h5a;\n"
+      "endmodule\n"
+      "\n"
+      "module tb_rd;\n"
+      "  logic clk = 0, en_clean = 0, done = 0;\n"
+      "  logic [7:0] d_clean = 8'd10, d_x = 8'hxx;\n"
+      "  logic [7:0] y_clean, y_x;\n"
+      "  logic [7:0] err_cnt = 0;\n"
+      "  sub_rd u(.clk(clk), .en_clean(en_clean), .d_clean(d_clean),\n"
+      "           .d_x(d_x), .y_clean(y_clean), .y_x(y_x));\n"
+      "  initial begin\n"
+      "    #5; en_clean = 1; d_clean = 8'd41; #5; clk = 1; #5; clk = 0;\n"
+      "    if (y_clean !== 8'd42) err_cnt = err_cnt + 1;\n"
+      "    if (y_x !== 8'hxx)     err_cnt = err_cnt + 1;\n"
+      "    #5; d_clean = 8'h5x; #5; clk = 1; #5; clk = 0;\n"
+      "    if (y_clean !== 8'hxx) err_cnt = err_cnt + 1;\n"
+      "    #5; d_clean = 8'd99; #5; clk = 1; #5; clk = 0;\n"
+      "    if (y_clean !== 8'd100) err_cnt = err_cnt + 1;\n"
+      "    done = 1;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   svcore_reset();
+   input_from_buffer(src, strlen(src), loc_file_ref("test_rd_slots.v", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t m;
+   while ((m = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), m);
+      vlog_check(m);
+      fail_if_errors();
+      vlog_simp(m);
+   }
+
+   ident_t qual = ident_prefix(lib_name(lib_work()), ident_new("TB_RD"), '.');
+   object_t *obj = lib_get_generic(lib_work(), qual, NULL);
+   ck_assert_ptr_nonnull(obj);
+
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+
+   mir_context_t *mc = mir_context_new();
+   unit_registry_t *ur = unit_registry_new(mc);
+   jit_t *jit = jit_new(ur, mc);
+   vpi_context_t *vpi = vpi_context_new();
+   rt_model_t *model = model_new(jit, NULL);
+
+   object_t *tops[1] = { obj };
+   tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+   fail_if_errors();
+   ck_assert_ptr_nonnull(top);
+
+   core_design_t *d = svcore_get_design();
+   ck_assert_ptr_nonnull(d);
+   ck_assert_uint_eq(d->regions.count, 1);
+
+   core_region_t *r = d->regions.items[0];
+   core_sched_t *s = r->sched;
+   ck_assert_ptr_nonnull(s);
+   ck_assert(!s->failed);
+
+   // Both q_clean and q_x share the same unreset FF bank & x_bit, and comb has rd_slots
+   const int32_t n_qc = find_net_by_suffix(r, ".q_clean");
+   const int32_t n_qx = find_net_by_suffix(r, ".q_x");
+   ck_assert_int_ge(n_qc, 0);
+   ck_assert_int_ge(n_qx, 0);
+   ck_assert_uint_eq(s->net_x_bit[n_qc], s->net_x_bit[n_qx]);
+   ck_assert_uint_gt(s->comb_parts.count, 0);
+   ck_assert_uint_gt(s->comb_parts.items[0].rd_slots.count, 0);
+
+   vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+   model_reset(model);
+   model_run(model, UINT64_MAX);
+   fail_if_errors();
+
+   tree_t top_blk = tree_stmt(top, 0);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "done"), 1);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "err_cnt"), 0);
+
+   model_free(model);
+   vpi_context_free(vpi);
+   jit_free(jit);
+   unit_registry_free(ur);
+   mir_context_free(mc);
+   svcore_reset();
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -1698,6 +1809,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_opt_const_alg_slice);
    tcase_add_test(tc, test_svcore_opt_cse_casez_and_2s);
    tcase_add_test(tc, test_svcore_sram_lazy_2s_bail_and_x_isolation);
+   tcase_add_test(tc, test_svcore_net_level_rd_slots_rescue);
    suite_add_tcase(s, tc);
 
    return s;
