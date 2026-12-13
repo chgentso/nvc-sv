@@ -1790,6 +1790,66 @@ static bool gate_inst_supported(vlog_node_t s)
    }
 }
 
+// A combinational primitive table (IEEE 1800-2017 29.3) becomes a chain of
+// first-match selects over the inputs, exactly the value that
+// vlog_udp_svsim_value computes: the first entry whose columns match the
+// inputs with case equality gives the output, x when none does.
+
+static const char *check_udp_table(const blk_node_t *bn, vlog_node_t table)
+{
+   if (vlog_subkind(table) != V_UDP_COMB)
+      return "sequential udp";
+
+   vlog_node_t body = bn->body;
+   if (vlog_stmts(body) != 1)
+      return "udp body";
+   if (vlog_stmts(table) > 0)
+      return "udp delay";
+
+   const int nports = vlog_ports(body);
+   if (nports < 2)
+      return "udp ports";
+
+   for (int i = 0; i < nports; i++) {
+      vlog_node_t pd = vlog_ref(vlog_port(body, i));
+      if (vlog_kind(pd) != V_PORT_DECL
+          || vlog_subkind(pd) != (i == 0 ? V_PORT_OUTPUT : V_PORT_INPUT))
+         return "udp port kind";
+   }
+
+   const int nentries = vlog_params(table);
+   for (int i = 0; i < nentries; i++) {
+      vlog_node_t entry = vlog_param(table, i);
+      if (vlog_kind(entry) != V_UDP_ENTRY || vlog_params(entry) != nports)
+         return "udp entry";
+      for (int j = 0; j < nports; j++) {
+         vlog_node_t sym = vlog_param(entry, j);
+         if (vlog_kind(sym) != V_UDP_LEVEL)
+            return "udp edge";
+         switch (vlog_ival(sym)) {
+         case '0': case '1': case 'x': case 'X':
+            break;
+         case '?': case 'b': case 'B':
+            if (j == nports - 1)
+               return "udp output symbol";
+            break;
+         default:
+            return "udp symbol";
+         }
+      }
+   }
+
+   return NULL;
+}
+
+static void record_udp_driver(build_index_t *idx, blk_node_t *bn,
+                              vlog_node_t table)
+{
+   vlog_node_t d = canonical_decl(vlog_ref(vlog_port(bn->body, 0)));
+   if (vlog_kind(d) == V_NET_DECL || vlog_kind(d) == V_VAR_DECL)
+      record_driver(idx, bn, d, 0, 0, table);
+}
+
 static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
 {
    if (!bn->eligible)
@@ -2043,8 +2103,16 @@ static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
          blk_disqualify(bn, "specify/tcheck");
          return;
       case V_UDP_TABLE:
-         blk_disqualify(bn, "udp table");
-         return;
+         {
+            const char *err = check_udp_table(bn, s);
+            if (err != NULL) {
+               blk_disqualify(bn, err);
+               return;
+            }
+            record_udp_driver(idx, bn, s);
+            bn->proc_assign_count++;
+         }
+         break;
       case V_ASSERT:
       case V_ASSUME:
       case V_COVER:
@@ -7458,6 +7526,81 @@ static void lower_initial_stmt(flat_ctx_t *fc, blk_env_t *env, vlog_node_t s,
    }
 }
 
+static int32_t udp_level_const(flat_ctx_t *fc, unsigned sym)
+{
+   switch (sym) {
+   case '0': return emit_const_u64(fc, 1, 0, 0, false);
+   case '1': return emit_const_u64(fc, 1, 1, 0, false);
+   default:  return emit_const_u64(fc, 1, 1, 1, false);   // x
+   }
+}
+
+static void lower_comb_udp(flat_ctx_t *fc, blk_env_t *env, vlog_node_t body,
+                           vlog_node_t table)
+{
+   const int nins = vlog_ports(body) - 1;
+   int32_t *in_v LOCAL = xmalloc_array(nins, sizeof(int32_t));
+   for (int j = 0; j < nins; j++) {
+      const int32_t raw = env_lookup_net(env, vlog_ref(vlog_port(body, j + 1)));
+      if (raw < 0) {
+         emit_opaque(fc, 1, "udp input net missing", table, env->bn->block);
+         return;
+      }
+      in_v[j] = emit_net_rd(fc, raw);
+   }
+
+   const int32_t out_raw = env_lookup_net(env, vlog_ref(vlog_port(body, 0)));
+   if (out_raw < 0) {
+      emit_opaque(fc, 1, "udp output net missing", table, env->bn->block);
+      return;
+   }
+
+   // Conditions in table order up to the first entry with no condition
+   const int nentries = vlog_params(table);
+   A(int32_t) conds = AINIT;
+   A(int32_t) vals = AINIT;
+   for (int i = 0; i < nentries; i++) {
+      vlog_node_t entry = vlog_param(table, i);
+      int32_t cond = -1;
+      for (int j = 0; j < nins; j++) {
+         const unsigned sym = vlog_ival(vlog_param(entry, j));
+         int32_t m;
+         if (sym == '?')
+            continue;
+         else if (sym == 'b' || sym == 'B') {
+            const int32_t m0 = emit_case_match(
+               fc, in_v[j], udp_level_const(fc, '0'), V_CASE_NORMAL);
+            const int32_t m1 = emit_case_match(
+               fc, in_v[j], udp_level_const(fc, '1'), V_CASE_NORMAL);
+            m = emit_binary(fc, CORE_OP_OR, m0, m1, 1, false);
+         }
+         else
+            m = emit_case_match(fc, in_v[j], udp_level_const(fc, sym),
+                                V_CASE_NORMAL);
+         cond = cond < 0 ? m : emit_binary(fc, CORE_OP_AND, cond, m, 1, false);
+      }
+      APUSH(conds, cond);
+      APUSH(vals, udp_level_const(fc, vlog_ival(vlog_param(entry, nins))));
+      if (cond < 0)
+         break;
+   }
+
+   int32_t res = udp_level_const(fc, 'x');
+   for (unsigned i = conds.count; i-- > 0;) {
+      if (conds.items[i] < 0)
+         res = vals.items[i];
+      else
+         res = emit_mux_if(fc, conds.items[i], vals.items[i], res);
+   }
+   ACLEAR(conds);
+   ACLEAR(vals);
+
+   const int32_t nid = core_net_find(fc->r, out_raw);
+   fc->r->nets.items[nid].driver_v = res;
+   if (fc->r->verts.items[res].op == CORE_OP_CONST)
+      fc->r->nets.items[nid].flags |= CORE_NET_CONST;
+}
+
 static void lower_block_body(flat_ctx_t *fc, blk_node_t *bn)
 {
    blk_env_t *env = hash_get(fc->bn_to_env, bn);
@@ -7535,6 +7678,10 @@ static void lower_block_body(flat_ctx_t *fc, blk_node_t *bn)
 
       case V_GATE_INST:
          lower_gate_inst(fc, env, s);
+         break;
+
+      case V_UDP_TABLE:
+         lower_comb_udp(fc, env, body, s);
          break;
 
       case V_ALWAYS:
@@ -8064,6 +8211,44 @@ static void print_core_report(const core_design_t *d, const build_index_t *idx,
                          r->nets.items[n].alias_to);
             }
          }
+      }
+
+      // Histogram of the first disqualification reason of each block,
+      // by reason and module
+      {
+         char (*key)[96] = xcalloc(512 * sizeof(*key));
+         unsigned *cnt = xcalloc(512 * sizeof(unsigned)), nk = 0;
+         for (unsigned i = 0; i < idx->all_blocks.count; i++) {
+            const blk_node_t *bn = idx->all_blocks.items[i];
+            if (bn->eligible || bn->disq_reason == NULL)
+               continue;
+            char buf[96];
+            checked_sprintf(buf, sizeof(buf), "%s (%s)", bn->disq_reason,
+                            bn->body != NULL && vlog_has_ident(bn->body)
+                            ? istr(vlog_ident(bn->body)) : "?");
+            unsigned k = 0;
+            while (k < nk && strcmp(key[k], buf) != 0)
+               k++;
+            if (k == nk && nk < 512) {
+               strcpy(key[nk], buf);
+               nk++;
+            }
+            if (k < nk)
+               cnt[k]++;
+         }
+         for (unsigned shown_k = 0; shown_k < 40; shown_k++) {
+            unsigned best = nk;
+            for (unsigned k = 0; k < nk; k++) {
+               if (cnt[k] > 0 && (best == nk || cnt[k] > cnt[best]))
+                  best = k;
+            }
+            if (best == nk)
+               break;
+            printf("  disqualified-by-reason: %u x %s\n", cnt[best], key[best]);
+            cnt[best] = 0;
+         }
+         free(key);
+         free(cnt);
       }
 
       unsigned shown = 0;
