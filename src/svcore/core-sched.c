@@ -685,8 +685,13 @@ static void add_vert_dep_xmask(const core_region_t *r, const core_sched_t *s,
       core_xmask_set(mask, xb);
 }
 
+static inline uint16_t clamp_xbit16(uint32_t xb)
+{
+   return (uint16_t)(xb < CORE_XMASK_BITS ? xb : (CORE_XMASK_BITS - 1u));
+}
+
 static void add_net_rd_slot(const core_region_t *r, const core_sched_t *s,
-                            int32_t nid, core_slot_range_list_t *out)
+                            int32_t nid, core_rd_slot_list_t *out)
 {
    if (nid < 0)
       return;
@@ -695,14 +700,22 @@ static void add_net_rd_slot(const core_region_t *r, const core_sched_t *s,
       return;
    const uint32_t sl = s->net_slot[nid];
    if (sl != CORE_NO_SLOT) {
-      core_slot_range_t sr = { .slot = sl, .nwords = core_nwords(net->width) };
+      const uint32_t nw = core_nwords(net->width);
+      const uint32_t xb = s->net_x_bit[nid] != CORE_NO_SLOT
+         ? s->net_x_bit[nid] : s->undriven_x_bit;
+      core_rd_slot_t sr = {
+         .slot   = sl,
+         .nwords = (uint16_t)nw,
+         .x_bit  = clamp_xbit16(xb),
+      };
+      assert(nw <= UINT16_MAX);
       APUSH(*out, sr);
    }
 }
 
 static void add_vert_rd_slot(const core_region_t *r, const core_sched_t *s,
                              int32_t vid, int32_t cur_cp, bool is_scc,
-                             core_slot_range_list_t *out)
+                             core_rd_slot_list_t *out)
 {
    const int32_t rv = resolve_comb_vert(r, s, vid);
    if (rv < 0)
@@ -721,7 +734,15 @@ static void add_vert_rd_slot(const core_region_t *r, const core_sched_t *s,
    if (s->vert_part[rv] != cur_cp || is_scc) {
       const uint32_t sl = s->vert_slot[rv];
       if (sl != CORE_NO_SLOT) {
-         core_slot_range_t sr = { .slot = sl, .nwords = core_nwords(v->width) };
+         const uint32_t nw = core_nwords(v->width);
+         const uint32_t xb = s->vert_x_bit[rv] != CORE_NO_SLOT
+            ? s->vert_x_bit[rv] : s->undriven_x_bit;
+         core_rd_slot_t sr = {
+            .slot   = sl,
+            .nwords = (uint16_t)nw,
+            .x_bit  = clamp_xbit16(xb),
+         };
+         assert(nw <= UINT16_MAX);
          APUSH(*out, sr);
       }
    }
@@ -2198,9 +2219,10 @@ bool svcore_schedule_region(core_region_t *r)
       if (cp->is_scc) {
          core_xmask_set(cp->dep_mask, cp->x_bit);
          for (unsigned k = 0; k < cp->scc_slots.count; k++) {
-            core_slot_range_t sr = {
+            core_rd_slot_t sr = {
                .slot   = (uint32_t)cp->scc_slots.items[k],
                .nwords = 1,
+               .x_bit  = clamp_xbit16(cp->x_bit),
             };
             APUSH(cp->rd_slots, sr);
          }

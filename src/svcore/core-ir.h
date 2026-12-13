@@ -275,7 +275,7 @@ typedef struct {
 } core_region_t;
 
 #define CORE_NO_SLOT             UINT32_MAX
-#define CORE_XMASK_WORDS         12
+#define CORE_XMASK_WORDS         8
 #define CORE_XMASK_BITS          (CORE_XMASK_WORDS * 64u)
 #define CORE_STEP_MASK_WORDS     8
 #define CORE_STEP_MASK_BITS      (CORE_STEP_MASK_WORDS * 64u)
@@ -293,7 +293,14 @@ typedef struct {
    uint32_t nwords;
 } core_slot_range_t;
 
+typedef struct {
+   uint32_t slot;
+   uint16_t nwords;
+   uint16_t x_bit;
+} core_rd_slot_t;
+
 typedef A(core_slot_range_t) core_slot_range_list_t;
+typedef A(core_rd_slot_t) core_rd_slot_list_t;
 typedef A(uint32_t) core_u32_list_t;
 
 typedef enum {
@@ -325,7 +332,7 @@ typedef struct {
    uint32_t    est_irs;
    uint32_t    x_bit;
    uint64_t    dep_mask[CORE_XMASK_WORDS];
-   core_slot_range_list_t rd_slots;
+   core_rd_slot_list_t rd_slots;
    ident_t     sym_2s;
    ident_t     sym_4s;
    uint32_t    mir_nodes_2s;
@@ -337,7 +344,7 @@ typedef struct {
    A(int32_t)  latch_ids;      // Indices into r->latches
    uint32_t    x_bit;
    uint64_t    dep_mask[CORE_XMASK_WORDS];
-   core_slot_range_list_t rd_slots;
+   core_rd_slot_list_t rd_slots;
    ident_t     sym_2s;
    ident_t     sym_4s;
    uint32_t    mir_nodes_2s;
@@ -355,7 +362,7 @@ typedef struct {
    uint32_t    x_bit;
    uint64_t    dep_mask[CORE_XMASK_WORDS];
    uint64_t    dirty_steps[CORE_STEP_MASK_WORDS];
-   core_slot_range_list_t rd_slots;
+   core_rd_slot_list_t rd_slots;
    ident_t     sym_2s;
    ident_t     sym_4s;
    uint32_t    mir_nodes_2s;
@@ -369,7 +376,7 @@ typedef struct {
    uint32_t    est_irs;
    uint64_t    dep_mask[CORE_XMASK_WORDS];
    uint64_t    dirty_steps[CORE_STEP_MASK_WORDS];
-   core_slot_range_list_t rd_slots;
+   core_rd_slot_list_t rd_slots;
    ident_t     sym_2s;
    ident_t     sym_4s;
    uint32_t    mir_nodes_2s;
@@ -536,6 +543,15 @@ static inline bool core_smask_any(const uint64_t m[CORE_STEP_MASK_WORDS])
    uint64_t acc = 0;
    for (unsigned i = 0; i < CORE_STEP_MASK_WORDS; i++)
       acc |= m[i];
+   return acc != 0;
+}
+
+static inline bool core_smask_overlaps(const uint64_t a[CORE_STEP_MASK_WORDS],
+                                       const uint64_t b[CORE_STEP_MASK_WORDS])
+{
+   uint64_t acc = 0;
+   for (unsigned i = 0; i < CORE_STEP_MASK_WORDS; i++)
+      acc |= (a[i] & b[i]);
    return acc != 0;
 }
 

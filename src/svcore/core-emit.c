@@ -1282,10 +1282,12 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
          eval_t lv = get_vert_val(ec, v->a);
          eval_t rv = get_vert_val(ec, v->b);
          eval_t res = alloc_eval(ec, width);
+         res.is_2s = (lv.is_2s && rv.is_2s) || (v->is_two_state != 0);
          res.is_x = or_bool(ec, lv.is_x, rv.is_x);
          for (uint32_t i = 0; i < nw; i++) {
-            if (!ec->is_4s) {
+            if (!ec->is_4s || (lv.is_2s && rv.is_2s)) {
                res.a[i] = u64_and(ec, lv.a[i], rv.a[i]);
+               if (ec->is_4s) res.b[i] = ec->c_zero;
             }
             else {
                mir_value_t rb = u64_or(
@@ -1304,10 +1306,12 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
          eval_t lv = get_vert_val(ec, v->a);
          eval_t rv = get_vert_val(ec, v->b);
          eval_t res = alloc_eval(ec, width);
+         res.is_2s = (lv.is_2s && rv.is_2s) || (v->is_two_state != 0);
          res.is_x = or_bool(ec, lv.is_x, rv.is_x);
          for (uint32_t i = 0; i < nw; i++) {
-            if (!ec->is_4s) {
+            if (!ec->is_4s || (lv.is_2s && rv.is_2s)) {
                res.a[i] = u64_or(ec, lv.a[i], rv.a[i]);
+               if (ec->is_4s) res.b[i] = ec->c_zero;
             }
             else {
                mir_value_t d1_l = u64_and(ec, lv.a[i], u64_not(ec, lv.b[i]));
@@ -1329,14 +1333,16 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
          eval_t lv = get_vert_val(ec, v->a);
          eval_t rv = get_vert_val(ec, v->b);
          eval_t res = alloc_eval(ec, width);
+         res.is_2s = (lv.is_2s && rv.is_2s) || (v->is_two_state != 0);
          res.is_x = or_bool(ec, lv.is_x, rv.is_x);
          for (uint32_t i = 0; i < nw; i++) {
             const uint64_t wm = word_mask(width, i);
             mir_value_t x = u64_xor(ec, lv.a[i], rv.a[i]);
             if (v->op == CORE_OP_XNOR)
                x = u64_not(ec, x);
-            if (!ec->is_4s) {
+            if (!ec->is_4s || (lv.is_2s && rv.is_2s)) {
                res.a[i] = u64_mask(ec, x, wm);
+               if (ec->is_4s) res.b[i] = ec->c_zero;
             }
             else {
                mir_value_t rb = u64_or(ec, lv.b[i], rv.b[i]);
@@ -1798,10 +1804,11 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
          eval_t fv = get_vert_val(ec, v->c);
          mir_value_t cond = eval_is_def1(ec, &cv);
          eval_t res = alloc_eval(ec, width);
+         res.is_2s = (tv.is_2s && fv.is_2s) || (v->is_two_state != 0);
          for (uint32_t i = 0; i < nw; i++) {
             res.a[i] = u64_sel(ec, cond, tv.a[i], fv.a[i]);
             if (ec->is_4s)
-               res.b[i] = u64_sel(ec, cond, tv.b[i], fv.b[i]);
+               res.b[i] = res.is_2s ? ec->c_zero : u64_sel(ec, cond, tv.b[i], fv.b[i]);
          }
          if (!ec->is_4s) {
             mir_value_t arm_x = MIR_NULL_VALUE;
@@ -1832,6 +1839,16 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
                arm_x = mir_build_select(ec->mu, ec->t_bool, cond, tx, fx);
             }
             res.is_x = or_bool(ec, cv.is_x, arm_x);
+            return res;
+         }
+
+         if (cv.is_2s) {
+            mir_value_t cond = u64_nz(ec, eval_or_a(ec, &cv));
+            res.is_2s = (tv.is_2s && fv.is_2s) || (v->is_two_state != 0);
+            for (uint32_t i = 0; i < nw; i++) {
+               res.a[i] = u64_sel(ec, cond, tv.a[i], fv.a[i]);
+               res.b[i] = res.is_2s ? ec->c_zero : u64_sel(ec, cond, tv.b[i], fv.b[i]);
+            }
             return res;
          }
 
@@ -1922,6 +1939,7 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
          }
          res.a[0] = bool_to_u64(ec, mir_build_not(ec->mu, u64_nz(ec, diff)));
          res.b[0] = ec->c_zero;
+         res.is_2s = true;
          return res;
       }
 
