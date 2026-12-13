@@ -2574,6 +2574,29 @@ static uint32_t finish_unit(emit_ctx_t *ec)
    return nnodes;
 }
 
+static uint32_t finish_mw_unit(emit_ctx_t *ec, mir_value_t en_mask)
+{
+   mir_unit_t *mu = ec->mu;
+
+   mir_build_return(mu, mir_build_cast(mu, ec->t_offset, en_mask));
+   if (!ec->is_4s && !mir_is_null(ec->bail_block)) {
+      mir_set_cursor(mu, ec->bail_block, MIR_APPEND);
+      mir_build_return(mu, mir_const(mu, ec->t_offset, 1));
+   }
+
+   mir_optimise(mu, MIR_PASS_O1);
+
+   uint32_t nnodes = 0;
+   const unsigned nb = mir_count_blocks(mu);
+   for (unsigned b = 0; b < nb; b++)
+      nnodes += mir_count_nodes(mu, mir_get_block(mu, b));
+
+   mir_put_unit(ec->mc, mu);
+   ec->mu = NULL;
+   pool_reset(ec);
+   return nnodes;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 // Partition, Latch, FF Bank, Memwr Bank, Async-Reset Emitters
 
@@ -2936,7 +2959,11 @@ static void emit_memwr_bank(emit_ctx_t *ec, core_memwr_bank_t *mb, bool is_4s)
 
    begin_unit(ec, sym, is_4s, true);
 
-   for (unsigned i = 0; i < mb->memwr_ids.count; i++) {
+   const uint32_t nmw = mb->memwr_ids.count;
+   const uint32_t stride = nmw > 0 ? ((nmw + 59u) / 60u) : 1u;
+   mir_value_t en_mask = ec->c_zero;
+
+   for (unsigned i = 0; i < nmw; i++) {
       const int32_t mi = mb->memwr_ids.items[i];
       const core_memwr_t *mw = &(ec->r->memwrs.items[mi]);
       const core_net_t *mem = &(ec->r->nets.items[mw->mem_id]);
@@ -2975,7 +3002,12 @@ static void emit_memwr_bank(emit_ctx_t *ec, core_memwr_bank_t *mb, bool is_4s)
          emit_bail_if(ec, or_bool(ec, en_x, or_bool(ec, ax, dx)));
       }
 
-      store_word(ec, ec->p_next_a, off + 0, bool_to_u64(ec, valid));
+      mir_value_t valid_u64 = bool_to_u64(ec, valid);
+      const uint32_t chunk_bit = 1u + (i / stride);
+      en_mask = u64_or(ec, en_mask,
+                       u64_shl(ec, valid_u64, u64_const(ec, chunk_bit)));
+
+      store_word(ec, ec->p_next_a, off + 0, valid_u64);
       store_word(ec, ec->p_next_a, off + 1, addr.a[0]);
       for (uint32_t w = 0; w < dnw; w++) {
          store_word(ec, ec->p_next_a, off + 2 + w, data.a[w]);
@@ -2984,7 +3016,7 @@ static void emit_memwr_bank(emit_ctx_t *ec, core_memwr_bank_t *mb, bool is_4s)
       }
    }
 
-   const uint32_t nn = finish_unit(ec);
+   const uint32_t nn = finish_mw_unit(ec, en_mask);
    if (is_4s) mb->mir_nodes_4s = nn;
    else       mb->mir_nodes_2s = nn;
 }

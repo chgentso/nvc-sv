@@ -823,13 +823,17 @@ START_TEST(test_svcore_emit_exec_seq_latch_mem_scc)
           s->ff_banks.items[0].nwords * sizeof(uint64_t));
    ck_assert_uint_eq(sa[sl_qff], 0x42);
 
-   // 6. Memwr sample latches valid=1, addr=3, data=0x77
+   // 6. Memwr sample latches valid=1, addr=3, data=0x77 and returns chunk bitmask
    ck_assert_int_eq(call_core_ff_2s(jit, s->mw_banks.items[0].sym_2s,
-                                    sa, na, mem_a, mem_b), 0);
+                                    sa, na, mem_a, mem_b), 2);
    const uint32_t moff = s->memwr_next_off[0];
    ck_assert_uint_eq(na[moff + 0], 1);
    ck_assert_uint_eq(na[moff + 1], 3);
    ck_assert_uint_eq(na[moff + 2], 0x77);
+   sa[sl_we] = 0;
+   ck_assert_int_eq(call_core_ff_2s(jit, s->mw_banks.items[0].sym_2s,
+                                    sa, na, mem_a, mem_b), 0);
+   sa[sl_we] = 1;
 
    // 7. Reading memory word with b != 0 (addr=5) bails in _2s and succeeds in _4s!
    sa[sl_addr] = 5;
