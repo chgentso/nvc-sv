@@ -980,7 +980,7 @@ static bool target_static_range(blk_node_t *bn, vlog_node_t expr,
                                 blk_node_t **owner_out, vlog_node_t *decl_out,
                                 int64_t *elem_pos_out,
                                 uint64_t *lo_out, uint64_t *hi_out,
-                                bool mark_dyn_mem)
+                                bool mark_dyn_mem, bool *exact_out)
 {
    vlog_node_t steps[16];
    int nsteps = 0;
@@ -1042,6 +1042,8 @@ static bool target_static_range(blk_node_t *bn, vlog_node_t expr,
          }
          if (elem_pos_out != NULL)
             *elem_pos_out = -2;
+         if (exact_out != NULL)
+            *exact_out = false;
          *lo_out = 0;
          *hi_out = (uint64_t)mem_depth * MAX(w, 1u) - 1;
          return true;
@@ -1196,6 +1198,8 @@ static bool target_static_range(blk_node_t *bn, vlog_node_t expr,
       }
    }
 
+   if (exact_out != NULL)
+      *exact_out = exact && bit_w > 0;
    const uint64_t elem_base = (elem_pos >= 0) ? ((uint64_t)elem_pos * w) : 0;
    if (exact && bit_w > 0) {
       *lo_out = elem_base + bit_lo;
@@ -1254,14 +1258,15 @@ static void record_lhs_drivers(build_index_t *idx, blk_node_t *bn,
    blk_node_t *owner = NULL;
    vlog_node_t decl = NULL;
    uint64_t lo = 0, hi = 0;
-   if (target_static_range(bn, lhs, &owner, &decl, NULL, &lo, &hi, true)) {
+   if (target_static_range(bn, lhs, &owner, &decl, NULL, &lo, &hi, true, NULL)) {
       if (locals != NULL && hset_contains(locals, decl))
          return;
       record_driver(idx, owner, decl, lo, hi, driver_id);
    }
 }
 
-// Check whether a V_INITIAL statement is purely constant ROM initialisation
+// Check whether a V_INITIAL statement is purely constant initialisation that
+// lower_initial_stmt can fold into net->init_v.
 static bool initial_is_pure_const(blk_node_t *bn, vlog_node_t s, hset_t *locals)
 {
    if (s == NULL)
@@ -1276,7 +1281,9 @@ static bool initial_is_pure_const(blk_node_t *bn, vlog_node_t s, hset_t *locals)
          if (vlog_kind(d) == V_VAR_DECL || vlog_kind(d) == V_LOCAL_DECL) {
             hset_insert(locals, d);
             int64_t tmp;
-            if (vlog_has_value(d) && !blk_eval_const_int(bn, vlog_value(d), &tmp))
+            if (vlog_has_value(d)
+                && vlog_kind(vlog_value(d)) != V_NUMBER
+                && !blk_eval_const_int(bn, vlog_value(d), &tmp))
                return false;
          }
       }
@@ -1290,13 +1297,33 @@ static bool initial_is_pure_const(blk_node_t *bn, vlog_node_t s, hset_t *locals)
       {
          if (vlog_has_delay(s))
             return false;
+         vlog_node_t rhs = vlog_value(s);
          int64_t tmp;
-         if (!blk_eval_const_int(bn, vlog_value(s), &tmp))
+         if (vlog_kind(rhs) != V_NUMBER && !blk_eval_const_int(bn, rhs, &tmp))
             return false;
          vlog_node_t tgt = vlog_target(s);
-         while (vlog_kind(tgt) == V_BIT_SELECT || vlog_kind(tgt) == V_PART_SELECT)
-            tgt = vlog_value(tgt);
-         return vlog_kind(tgt) == V_REF;
+         vlog_node_t base = tgt;
+         while (base != NULL
+                && (vlog_kind(base) == V_BIT_SELECT
+                    || vlog_kind(base) == V_PART_SELECT
+                    || vlog_kind(base) == V_MEMBER_REF))
+            base = vlog_value(base);
+         if (base != NULL && vlog_kind(base) == V_REF && vlog_has_ref(base)
+             && locals != NULL && hset_contains(locals, vlog_ref(base)))
+            return true;
+
+         blk_node_t *owner = NULL;
+         vlog_node_t decl = NULL;
+         int64_t elem_pos = -1;
+         uint64_t lo = 0, hi = 0;
+         bool exact = false;
+         if (!target_static_range(bn, tgt, &owner, &decl, &elem_pos,
+                                  &lo, &hi, false, &exact))
+            return false;
+         if (!exact || owner != bn || elem_pos == -2
+             || vlog_kind(decl) != V_VAR_DECL)
+            return false;
+         return true;
       }
    default:
       return false;
@@ -5751,7 +5778,7 @@ static void record_cont_assign_lhs(flat_ctx_t *fc, blk_env_t *env,
    int64_t elem_pos = -1;
    uint64_t lo64 = 0, hi64 = 0;
    if (!target_static_range(env->bn, lhs, &owner, &decl, &elem_pos,
-                            &lo64, &hi64, false)) {
+                            &lo64, &hi64, false, NULL)) {
       emit_opaque(fc, 1, "non-static cont assign lhs", lhs, env->bn->block);
       return;
    }
@@ -5873,7 +5900,7 @@ static bool event_to_net_bit(flat_ctx_t *fc, blk_env_t *env, vlog_node_t ev,
    int64_t elem_pos = -1;
    uint64_t lo64 = 0, hi64 = 0;
    if (!target_static_range(env->bn, val, &owner, &decl, &elem_pos,
-                            &lo64, &hi64, false))
+                            &lo64, &hi64, false, NULL))
       return false;
 
    blk_env_t *oenv = hash_get(fc->bn_to_env, owner);
@@ -6954,7 +6981,7 @@ static int32_t whole_net_ref(flat_ctx_t *fc, blk_env_t *env, vlog_node_t expr)
       int64_t elem_pos = -1;
       uint64_t lo64 = 0, hi64 = 0;
       if (target_static_range(env->bn, expr, &owner, &decl, &elem_pos,
-                              &lo64, &hi64, false)) {
+                              &lo64, &hi64, false, NULL)) {
          blk_env_t *oenv = hash_get(fc->bn_to_env, owner);
          if (oenv != NULL) {
             unpacked_arr_t *ua = env_lookup_unpacked(oenv, decl);
@@ -7048,6 +7075,195 @@ static void collapse_port_maps(flat_ctx_t *fc, blk_node_t *bn, bool is_root)
       collapse_port_maps(fc, bn->children.items[i], false);
 }
 
+static int32_t emit_const_init_vert(flat_ctx_t *fc, blk_env_t *env,
+                                    vlog_node_t rhs, uint32_t target_w)
+{
+   if (target_w == 0)
+      target_w = 1;
+   const uint32_t dst_nw = core_nwords(target_w);
+
+   if (vlog_kind(rhs) == V_NUMBER) {
+      const int32_t nv = emit_const_number(fc, vlog_number(rhs));
+      const core_vert_t *cv = &(fc->r->verts.items[nv]);
+      if (cv->width == target_w)
+         return nv;
+      uint64_t *a LOCAL = xcalloc_array(dst_nw, sizeof(uint64_t));
+      uint64_t *b LOCAL = xcalloc_array(dst_nw, sizeof(uint64_t));
+      const uint32_t copy_bits = MIN(cv->width, target_w);
+      for (uint32_t i = 0; i < copy_bits; i++) {
+         const uint32_t w = i >> 6, bit = i & 63u;
+         if ((fc->r->const_a.items[cv->const_off + w] >> bit) & 1u)
+            a[w] |= (UINT64_C(1) << bit);
+         if ((fc->r->const_b.items[cv->const_off + w] >> bit) & 1u)
+            b[w] |= (UINT64_C(1) << bit);
+      }
+      if (target_w > cv->width && cv->is_signed && cv->width > 0) {
+         const uint32_t msb = cv->width - 1;
+         const uint64_t sa = (fc->r->const_a.items[cv->const_off + (msb >> 6)]
+                              >> (msb & 63u)) & 1u;
+         const uint64_t sb = (fc->r->const_b.items[cv->const_off + (msb >> 6)]
+                              >> (msb & 63u)) & 1u;
+         for (uint32_t i = cv->width; i < target_w; i++) {
+            const uint32_t w = i >> 6, bit = i & 63u;
+            if (sa) a[w] |= (UINT64_C(1) << bit);
+            if (sb) b[w] |= (UINT64_C(1) << bit);
+         }
+      }
+      return emit_const_words(fc, target_w, a, b, false);
+   }
+
+   int64_t ival = 0;
+   if (blk_eval_const_int(env->bn, rhs, &ival)) {
+      if (dst_nw == 1)
+         return emit_const_u64(fc, target_w, (uint64_t)ival, 0, false);
+      uint32_t rw = 0;
+      bool rsg = false;
+      expr_self_type(fc, env, rhs, &rw, &rsg);
+      uint64_t *a LOCAL = xcalloc_array(dst_nw, sizeof(uint64_t));
+      uint64_t *b LOCAL = xcalloc_array(dst_nw, sizeof(uint64_t));
+      a[0] = (uint64_t)ival;
+      if (rsg && ival < 0) {
+         for (uint32_t w = 1; w < dst_nw; w++)
+            a[w] = UINT64_MAX;
+      }
+      return emit_const_words(fc, target_w, a, b, false);
+   }
+
+   return -1;
+}
+
+static void patch_net_init_const(flat_ctx_t *fc, int32_t nid,
+                                 uint32_t slice_lo, uint32_t slice_w,
+                                 int32_t rv)
+{
+   core_net_t *net = &(fc->r->nets.items[nid]);
+   if (slice_lo == 0 && slice_w == net->width) {
+      net->init_v = rv;
+      return;
+   }
+
+   const uint32_t nw = core_nwords(net->width);
+   uint64_t *a LOCAL = xcalloc_array(nw, sizeof(uint64_t));
+   uint64_t *b LOCAL = xcalloc_array(nw, sizeof(uint64_t));
+
+   if (net->init_v >= 0 && fc->r->verts.items[net->init_v].op == CORE_OP_CONST) {
+      const core_vert_t *bv = &(fc->r->verts.items[net->init_v]);
+      for (uint32_t w = 0; w < nw && w < bv->const_nwords; w++) {
+         a[w] = fc->r->const_a.items[bv->const_off + w];
+         b[w] = fc->r->const_b.items[bv->const_off + w];
+      }
+   }
+   else if (!net->is_two_state && !fc->r->two_state_mode) {
+      for (uint32_t w = 0; w < nw; w++) {
+         a[w] = UINT64_MAX;
+         b[w] = UINT64_MAX;
+      }
+   }
+
+   const core_vert_t *src = &(fc->r->verts.items[rv]);
+   for (uint32_t i = 0; i < slice_w && slice_lo + i < net->width; i++) {
+      const uint32_t sw = i >> 6, sb = i & 63u;
+      const uint32_t dw = (slice_lo + i) >> 6, db = (slice_lo + i) & 63u;
+      const uint64_t dm = UINT64_C(1) << db;
+      const uint64_t sa = (sw < src->const_nwords)
+         ? ((fc->r->const_a.items[src->const_off + sw] >> sb) & 1u) : 0u;
+      const uint64_t sbv = (sw < src->const_nwords)
+         ? ((fc->r->const_b.items[src->const_off + sw] >> sb) & 1u) : 0u;
+      if (sa) a[dw] |= dm; else a[dw] &= ~dm;
+      if (sbv) b[dw] |= dm; else b[dw] &= ~dm;
+   }
+
+   const int32_t nv = emit_const_words(fc, net->width, a, b, net->is_signed);
+   fc->r->nets.items[nid].init_v = nv;
+}
+
+static void lower_initial_stmt(flat_ctx_t *fc, blk_env_t *env, vlog_node_t s,
+                               hset_t *locals)
+{
+   if (s == NULL)
+      return;
+
+   switch (vlog_kind(s)) {
+   case V_EMPTY:
+      return;
+   case V_SEQ_BLOCK:
+      for (unsigned i = 0; i < vlog_decls(s); i++) {
+         vlog_node_t d = vlog_decl(s, i);
+         if (vlog_kind(d) == V_VAR_DECL || vlog_kind(d) == V_LOCAL_DECL)
+            hset_insert(locals, d);
+      }
+      for (unsigned i = 0; i < vlog_stmts(s); i++)
+         lower_initial_stmt(fc, env, vlog_stmt(s, i), locals);
+      return;
+   case V_BASSIGN:
+   case V_NBASSIGN:
+      {
+         vlog_node_t tgt = vlog_target(s);
+         vlog_node_t base = tgt;
+         while (base != NULL
+                && (vlog_kind(base) == V_BIT_SELECT
+                    || vlog_kind(base) == V_PART_SELECT
+                    || vlog_kind(base) == V_MEMBER_REF))
+            base = vlog_value(base);
+         if (base != NULL && vlog_kind(base) == V_REF && vlog_has_ref(base)
+             && locals != NULL && hset_contains(locals, vlog_ref(base)))
+            return;
+
+         blk_node_t *owner = NULL;
+         vlog_node_t decl = NULL;
+         int64_t elem_pos = -1;
+         uint64_t lo = 0, hi = 0;
+         bool exact = false;
+         if (!target_static_range(env->bn, tgt, &owner, &decl, &elem_pos,
+                                  &lo, &hi, false, &exact)
+             || !exact || owner != env->bn || elem_pos == -2) {
+            emit_opaque(fc, 1, "unsupported initial lhs", s, env->bn->block);
+            return;
+         }
+
+         int32_t raw_nid = -1;
+         if (elem_pos >= 0) {
+            unpacked_arr_t *ua = env_lookup_unpacked(env, decl);
+            if (ua == NULL || (uint64_t)elem_pos >= ua->depth) {
+               emit_opaque(fc, 1, "initial on unscalarised memory",
+                           s, env->bn->block);
+               return;
+            }
+            raw_nid = ua->base_net_id + (int32_t)elem_pos;
+            const uint64_t elem_base = (uint64_t)elem_pos * ua->width;
+            lo -= elem_base;
+            hi -= elem_base;
+         }
+         else {
+            raw_nid = env_lookup_net(env, decl);
+         }
+         if (raw_nid < 0) {
+            emit_opaque(fc, 1, "unknown initial net", s, env->bn->block);
+            return;
+         }
+
+         const int32_t nid = core_net_find(fc->r, raw_nid);
+         if (fc->r->nets.items[nid].is_mem) {
+            emit_opaque(fc, 1, "initial on memory", s, env->bn->block);
+            return;
+         }
+
+         const uint32_t slice_lo = (uint32_t)lo;
+         const uint32_t slice_w  = (uint32_t)(hi - lo + 1);
+         const int32_t rv = emit_const_init_vert(fc, env, vlog_value(s), slice_w);
+         if (rv < 0) {
+            emit_opaque(fc, 1, "non-const initial rhs", s, env->bn->block);
+            return;
+         }
+         patch_net_init_const(fc, nid, slice_lo, slice_w, rv);
+      }
+      return;
+   default:
+      emit_opaque(fc, 1, "unsupported initial stmt", s, env->bn->block);
+      return;
+   }
+}
+
 static void lower_block_body(flat_ctx_t *fc, blk_node_t *bn)
 {
    blk_env_t *env = hash_get(fc->bn_to_env, bn);
@@ -7075,16 +7291,31 @@ static void lower_block_body(flat_ctx_t *fc, blk_node_t *bn)
          if (raw_nid >= 0) {
             const int32_t nid = core_net_find(fc->r, raw_nid);
             const core_net_t *net = &(fc->r->nets.items[nid]);
-            int32_t iv = lower_rhs_expr(fc, env, NULL, vlog_value(d), net->width);
-            iv = emit_resize(fc, iv, net->width,
-                             fc->r->verts.items[iv].is_signed != 0);
+            int32_t iv = emit_const_init_vert(fc, env, vlog_value(d), net->width);
+            if (iv < 0) {
+               iv = lower_rhs_expr(fc, env, NULL, vlog_value(d), net->width);
+               iv = emit_resize(fc, iv, net->width,
+                                fc->r->verts.items[iv].is_signed != 0);
+            }
             fc->r->nets.items[nid].init_v = iv;
          }
       }
    }
 
-   // Statements
+   // Lower accepted constant V_INITIAL blocks before V_ALWAYS/V_ASSIGN so
+   // net_init_const sees their initial values (and overwrites decl init in order)
    const unsigned nstmts = vlog_stmts(body);
+   for (unsigned i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(body, i);
+      if (vlog_kind(s) == V_INITIAL) {
+         hset_t *locals = hset_new(8);
+         for (unsigned j = 0; j < vlog_stmts(s); j++)
+            lower_initial_stmt(fc, env, vlog_stmt(s, j), locals);
+         hset_free(locals);
+      }
+   }
+
+   // Statements
    for (unsigned i = 0; i < nstmts; i++) {
       vlog_node_t s = vlog_stmt(body, i);
       switch (vlog_kind(s)) {

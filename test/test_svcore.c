@@ -2839,6 +2839,121 @@ START_TEST(test_svcore_arst_else_only_and_memwr_reset)
 }
 END_TEST
 
+START_TEST(test_svcore_const_initial_blocks)
+{
+   const char *src =
+      "module init_dut (\n"
+      "  input  logic       clk,\n"
+      "  input  logic       sel,\n"
+      "  output reg   [7:0] c,\n"
+      "  output logic [7:0] p_out,\n"
+      "  output logic [7:0] s_out,\n"
+      "  output logic [7:0] k_out,\n"
+      "  output logic [7:0] rom_out\n"
+      ");\n"
+      "  reg [7:0] p = 8'h12;\n"
+      "  reg [7:0] s;\n"
+      "  reg [7:0] k;\n"
+      "  reg [7:0] rom [0:1];\n"
+      "  initial c = 8'd5;\n"
+      "  initial begin\n"
+      "    p[3:0] = 4'h5;\n"
+      "    s[3:0] = 4'hA;\n"
+      "    s[7:4] = 4'hB;\n"
+      "    k = 8'h42;\n"
+      "    rom[0] = 8'h11;\n"
+      "    rom[1] = 8'h22;\n"
+      "  end\n"
+      "  always @(posedge clk) c <= c + 8'd1;\n"
+      "  assign p_out   = p;\n"
+      "  assign s_out   = s;\n"
+      "  assign k_out   = k;\n"
+      "  assign rom_out = sel ? rom[1] : rom[0];\n"
+      "endmodule\n"
+      "module top_const_init;\n"
+      "  logic clk = 0, sel = 0;\n"
+      "  wire  [7:0] c, p_out, s_out, k_out, rom_out;\n"
+      "  logic       done = 0;\n"
+      "  logic [7:0] err_cnt = 0;\n"
+      "  init_dut u(.*);\n"
+      "  always #5 clk = ~clk;\n"
+      "  initial begin\n"
+      "    #1;\n"
+      "    if (c       !== 8'd5)  err_cnt = err_cnt + 1;\n"
+      "    if (p_out   !== 8'h15) err_cnt = err_cnt + 1;\n"
+      "    if (s_out   !== 8'hBA) err_cnt = err_cnt + 1;\n"
+      "    if (k_out   !== 8'h42) err_cnt = err_cnt + 1;\n"
+      "    if (rom_out !== 8'h11) err_cnt = err_cnt + 1;\n"
+      "    sel = 1; #21;\n"
+      "    if (c       !== 8'd7)  err_cnt = err_cnt + 1;\n"
+      "    if (rom_out !== 8'h22) err_cnt = err_cnt + 1;\n"
+      "    #20;\n"
+      "    if (c       !== 8'd9)  err_cnt = err_cnt + 1;\n"
+      "    done = 1;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast = opt_get_int(OPT_ISLAND_FAST);
+
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+   opt_set_int(OPT_ISLAND_FAST, 1);
+
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, strlen(src), loc_file_ref("test_const_init.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t m;
+   while ((m = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), m);
+      vlog_check(m);
+      fail_if_errors();
+      vlog_simp(m);
+   }
+
+   ident_t qual = ident_prefix(lib_name(lib_work()), ident_new("top_const_init"), '.');
+   object_t *obj = lib_get_generic(lib_work(), qual, NULL);
+   ck_assert_ptr_nonnull(obj);
+
+   mir_context_t *mc = mir_context_new();
+   unit_registry_t *ur = unit_registry_new(mc);
+   jit_t *jit = jit_new(ur, mc);
+   rt_model_t *model = model_new(jit, NULL);
+   vpi_context_t *vpi = vpi_context_new();
+
+   object_t *tops[1] = { obj };
+   tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+   fail_if_errors();
+   ck_assert_ptr_nonnull(top);
+
+   core_design_t *cd = svcore_get_design();
+   ck_assert_ptr_nonnull(cd);
+   ck_assert_uint_eq(cd->regions.count, 1);
+   ck_assert(svcore_region_is_active(cd->regions.items[0]));
+
+   vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+   model_reset(model);
+   model_run(model, UINT64_MAX);
+   fail_if_errors();
+
+   tree_t top_blk = tree_stmt(top, 0);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "done"), 1);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "err_cnt"), 0);
+
+   model_free(model);
+   vpi_context_free(vpi);
+   jit_free(jit);
+   unit_registry_free(ur);
+   mir_context_free(mc);
+   svcore_reset();
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -2862,6 +2977,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_fuzz_regressions_and_astar_t0);
    tcase_add_test(tc, test_svcore_multidesign_ranges_slices_and_pattern);
    tcase_add_test(tc, test_svcore_arst_else_only_and_memwr_reset);
+   tcase_add_test(tc, test_svcore_const_initial_blocks);
    suite_add_tcase(s, tc);
 
    return s;
