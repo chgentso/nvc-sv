@@ -3602,10 +3602,28 @@ START_TEST(test_vlog_shift_rhs_x_and_2s_signed_lit)
    const int saved_fast = opt_get_int(OPT_ISLAND_FAST);
    const int saved_2s = opt_get_int(OPT_TWO_STATE);
 
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src4s, strlen(src4s), loc_file_ref("test_vlog_sh4s.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t m;
+   while ((m = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), m);
+      vlog_check(m);
+      fail_if_errors();
+      vlog_simp(m);
+   }
+   input_from_buffer(src2s, strlen(src2s), loc_file_ref("test_vlog_sh2s.sv", NULL),
+                     SOURCE_VERILOG);
+   while ((m = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), m);
+      vlog_check(m);
+      fail_if_errors();
+      vlog_simp(m);
+   }
+
    for (int pass = 0; pass < 4; pass++) {
       const bool is_2s = (pass >= 2);
       const bool use_core = (pass & 1) != 0;
-      const char *src = is_2s ? src2s : src4s;
       const char *top_name = is_2s ? "top_lit2s" : "top_sh";
 
       opt_set_int(OPT_TWO_STATE, is_2s ? TWO_STATE_ALL : TWO_STATE_OFF);
@@ -3614,17 +3632,6 @@ START_TEST(test_vlog_shift_rhs_x_and_2s_signed_lit)
       opt_set_int(OPT_ISLAND_FAST, use_core ? 1 : 0);
 
       svcore_reset();
-      set_default_keywords(VLOG_1800_2023);
-      input_from_buffer(src, strlen(src), loc_file_ref("test_vlog_sh2s.sv", NULL),
-                        SOURCE_VERILOG);
-      vlog_node_t m;
-      while ((m = vlog_parse()) != NULL) {
-         lib_put_vlog(lib_work(), m);
-         vlog_check(m);
-         fail_if_errors();
-         vlog_simp(m);
-      }
-
       ident_t qual = ident_prefix(lib_name(lib_work()), ident_new(top_name), '.');
       object_t *obj = lib_get_generic(lib_work(), qual, NULL);
       ck_assert_ptr_nonnull(obj);
@@ -3827,6 +3834,122 @@ START_TEST(test_svcore_fuzz_s2_multi_en_pulse_and_sel_viol)
 }
 END_TEST
 
+START_TEST(test_svcore_astar_explicit_sens_and_reset_init)
+{
+   const char *src =
+      "module lut2_sens #(parameter [3:0] INIT = 4'b0101) (\n"
+      "  output reg o,\n"
+      "  input wire i0,\n"
+      "  input wire i1\n"
+      ");\n"
+      "  reg [3:0] init_r = INIT;\n"
+      "  always @(i0 or i1) begin\n"
+      "    o = init_r[{i1, i0}];\n"
+      "  end\n"
+      "endmodule\n"
+      "module dut_wrap (\n"
+      "  input logic rst,\n"
+      "  output wire o_var\n"
+      ");\n"
+      "  lut2_sens u_inner (.o(o_var), .i0(rst), .i1(rst));\n"
+      "endmodule\n"
+      "module top_astar_s1n;\n"
+      "  logic rst = 1'b0;\n"
+      "  reg r_uninit;\n"
+      "  wire w_z2x = r_uninit;\n"
+      "  wire w_z20 = 1'b0;\n"
+      "  wire o_var, o_decl, o_z2x, o_z20;\n"
+      "  logic [7:0] err_cnt = 0;\n"
+      "  logic done = 0;\n"
+      "  dut_wrap  u_var  (.rst(rst), .o_var(o_var));\n"
+      "  lut2_sens u_decl (.o(o_decl), .i0(rst),   .i1(rst));\n"
+      "  lut2_sens u_z2x  (.o(o_z2x),  .i0(w_z2x), .i1(w_z2x));\n"
+      "  lut2_sens u_z20  (.o(o_z20),  .i0(w_z20), .i1(w_z20));\n"
+      "  initial begin\n"
+      "    #1;\n"
+      "    if (o_var  !== 1'bx) err_cnt = err_cnt + 1;\n"
+      "    if (o_decl !== 1'b1) err_cnt = err_cnt + 1;\n"
+      "    if (o_z2x  !== 1'bx) err_cnt = err_cnt + 1;\n"
+      "    if (o_z20  !== 1'b1) err_cnt = err_cnt + 1;\n"
+      "    #2; rst = 1'b1; r_uninit = 1'b0;\n"
+      "    #1;\n"
+      "    if (o_var  !== 1'b0) err_cnt = err_cnt + 1;\n"
+      "    if (o_decl !== 1'b0) err_cnt = err_cnt + 1;\n"
+      "    if (o_z2x  !== 1'b1) err_cnt = err_cnt + 1;\n"
+      "    done = 1;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast = opt_get_int(OPT_ISLAND_FAST);
+
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, strlen(src), loc_file_ref("test_s1n_sens.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t m;
+   while ((m = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), m);
+      vlog_check(m);
+      fail_if_errors();
+      vlog_simp(m);
+   }
+
+   for (int pass = 0; pass < 2; pass++) {
+      const bool use_core = (pass == 1);
+      opt_set_int(OPT_SV_ENGINE, use_core ? SV_ENGINE_CORE : SV_ENGINE_AUTO);
+      opt_set_int(OPT_RTL_ISLANDS, use_core ? RTL_ISLANDS_HIER : RTL_ISLANDS_OFF);
+      opt_set_int(OPT_ISLAND_FAST, use_core ? 1 : 0);
+
+      svcore_reset();
+      ident_t qual = ident_prefix(lib_name(lib_work()),
+                                  ident_new("top_astar_s1n"), '.');
+      object_t *obj = lib_get_generic(lib_work(), qual, NULL);
+      ck_assert_ptr_nonnull(obj);
+
+      mir_context_t *mc = mir_context_new();
+      unit_registry_t *ur = unit_registry_new(mc);
+      jit_t *jit = jit_new(ur, mc);
+      rt_model_t *model = model_new(jit, NULL);
+      vpi_context_t *vpi = vpi_context_new();
+
+      object_t *tops[1] = { obj };
+      tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+      fail_if_errors();
+      ck_assert_ptr_nonnull(top);
+
+      if (use_core) {
+         core_design_t *cd = svcore_get_design();
+         ck_assert_ptr_nonnull(cd);
+         ck_assert_uint_eq(cd->regions.count, 4);
+         for (unsigned i = 0; i < cd->regions.count; i++)
+            ck_assert(svcore_region_is_active(cd->regions.items[i]));
+      }
+
+      vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+      model_reset(model);
+      model_run(model, UINT64_MAX);
+      fail_if_errors();
+
+      tree_t top_blk = tree_stmt(top, 0);
+      ck_assert_uint_eq(read_u8_signal(model, top_blk, "done"), 1);
+      ck_assert_uint_eq(read_u8_signal(model, top_blk, "err_cnt"), 0);
+
+      model_free(model);
+      vpi_context_free(vpi);
+      jit_free(jit);
+      unit_registry_free(ur);
+      mir_context_free(mc);
+      svcore_reset();
+   }
+
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -3857,6 +3980,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_unique_priority_checks);
    tcase_add_test(tc, test_vlog_shift_rhs_x_and_2s_signed_lit);
    tcase_add_test(tc, test_svcore_fuzz_s2_multi_en_pulse_and_sel_viol);
+   tcase_add_test(tc, test_svcore_astar_explicit_sens_and_reset_init);
    suite_add_tcase(s, tc);
 
    return s;

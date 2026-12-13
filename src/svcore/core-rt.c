@@ -1454,6 +1454,10 @@ struct _core_rt_region {
    uint8_t          *mw_bank_pending;
    A(uint32_t)       pending_mw_banks;
    A(uint32_t)       unfired_astars;
+   uint32_t         *astar_in_idx;
+   uint32_t         *astar_init_off;
+   uint64_t         *astar_init_a;
+   uint64_t         *astar_init_b;
    uint8_t          *mw_bank_4s;
    uint64_t         *mw_bank_en_mask;
 
@@ -3619,6 +3623,32 @@ void *x_svcore_register(const void *desc_blob, size_t size)
       }
    }
 
+   if (h->n_astar_sens > 0) {
+      reg->astar_in_idx = xmalloc_array(h->n_astar_sens, sizeof(uint32_t));
+      reg->astar_init_off = xcalloc_array(h->n_astar_sens, sizeof(uint32_t));
+      uint32_t tot_words = 0;
+      for (uint32_t s = 0; s < h->n_astar_sens; s++) {
+         const core_desc_astar_sens_t *sn = &(reg->d.astar_sens[s]);
+         uint32_t match_in = CORE_NO_SLOT;
+         for (uint32_t ii = 0; ii < h->n_inputs; ii++) {
+            if (reg->d.inputs[ii].slot == sn->slot
+                && reg->d.inputs[ii].width == sn->width) {
+               match_in = ii;
+               break;
+            }
+         }
+         reg->astar_in_idx[s] = match_in;
+         if (match_in != CORE_NO_SLOT) {
+            reg->astar_init_off[s] = tot_words;
+            tot_words += sn->nwords;
+         }
+      }
+      if (tot_words > 0) {
+         reg->astar_init_a = xcalloc_array(tot_words, sizeof(uint64_t));
+         reg->astar_init_b = xcalloc_array(tot_words, sizeof(uint64_t));
+      }
+   }
+
    APUSH(mgr->regions, reg);
    if (reg->root_scope != NULL)
       hset_insert(mgr->root_scopes, reg->root_scope);
@@ -4018,11 +4048,39 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
    mgr->any_viol_pending = false;
 }
 
-static bool slot_differs_from_init(const core_rt_region_t *reg,
-                                   const core_desc_astar_sens_t *sn)
+static bool slot_differs_from_init(const core_rt_region_t *reg, uint32_t sn_idx)
 {
+   const core_desc_astar_sens_t *sn = &(reg->d.astar_sens[sn_idx]);
    const uint64_t *sa = reg->state_a + sn->slot;
    const uint64_t *sb = reg->state_b + sn->slot;
+   if (reg->astar_init_a != NULL) {
+      const uint32_t ii = reg->astar_in_idx[sn_idx];
+      if (ii != CORE_NO_SLOT && reg->in_sigs[ii].sig != NULL) {
+         if (reg->mgr->in_reset) {
+            const rt_signal_t *sig = reg->in_sigs[ii].sig;
+            if (!rt_model_has_init_event(reg->mgr->model, sig))
+               return false;
+            const core_desc_io_t *io = &(reg->d.inputs[ii]);
+            const bool is_2s = reg->two_state_mode
+               || (io->flags & CORE_IO_TWO_STATE) != 0
+               || (sig->shared.flags & (SIG_F_TWO_STATE | SIG_F_PACKED2)) != 0;
+            for (uint32_t w = 0; w < sn->nwords; w++) {
+               const uint64_t wm = word_mask(sn->width, w);
+               if (is_2s ? ((sa[w] & wm) != 0) : ((~sb[w] & wm) != 0))
+                  return true;
+            }
+            return false;
+         }
+         const uint32_t off = reg->astar_init_off[sn_idx];
+         for (uint32_t w = 0; w < sn->nwords; w++) {
+            const uint64_t wm = word_mask(sn->width, w);
+            if ((sa[w] & wm) != reg->astar_init_a[off + w]
+                || (sb[w] & wm) != reg->astar_init_b[off + w])
+               return true;
+         }
+         return false;
+      }
+   }
    const bool ts = reg->two_state_mode;
    for (uint32_t w = 0; w < sn->nwords; w++) {
       const uint64_t wm = word_mask(sn->width, w);
@@ -4070,8 +4128,9 @@ static bool check_unfired_astars(core_rt_region_t *reg,
       const core_desc_astar_t *as = &(d->astars[ai]);
       bool triggered = false;
       for (uint32_t k = 0; k < as->sens_count; k++) {
-         const core_desc_astar_sens_t *sn = &(d->astar_sens[as->sens_off + k]);
-         if (slot_differs_from_init(reg, sn)) {
+         const uint32_t sn_idx = as->sens_off + k;
+         const core_desc_astar_sens_t *sn = &(d->astar_sens[sn_idx]);
+         if (slot_differs_from_init(reg, sn_idx)) {
             triggered = true;
             break;
          }
@@ -4218,6 +4277,20 @@ void rt_svcore_mark_reset_edges(rt_svcore_mgr_t *mgr)
       core_rt_region_t *reg = mgr->regions.items[ri];
       const core_desc_view_t *d = &(reg->d);
       const core_desc_hdr_t *h = d->hdr;
+
+      if (reg->astar_init_a != NULL) {
+         for (uint32_t s = 0; s < h->n_astar_sens; s++) {
+            if (reg->astar_in_idx[s] == CORE_NO_SLOT)
+               continue;
+            const core_desc_astar_sens_t *sn = &(d->astar_sens[s]);
+            const uint32_t off = reg->astar_init_off[s];
+            for (uint32_t w = 0; w < sn->nwords; w++) {
+               const uint64_t wm = word_mask(sn->width, w);
+               reg->astar_init_a[off + w] = reg->state_a[sn->slot + w] & wm;
+               reg->astar_init_b[off + w] = reg->state_b[sn->slot + w] & wm;
+            }
+         }
+      }
 
       for (uint32_t i = 0; i < h->n_clk_domains; i++) {
          const core_desc_clk_dom_t *cd = &(d->clk_domains[i]);
@@ -5327,6 +5400,10 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
       free(reg->mw_bank_pending);
       ACLEAR(reg->pending_mw_banks);
       ACLEAR(reg->unfired_astars);
+      free(reg->astar_in_idx);
+      free(reg->astar_init_off);
+      free(reg->astar_init_a);
+      free(reg->astar_init_b);
       free(reg->mw_bank_4s);
       free(reg->mw_bank_en_mask);
       free(reg->chg_ff_mask);

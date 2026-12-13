@@ -6477,7 +6477,33 @@ static void lower_always_comb(flat_ctx_t *fc, blk_env_t *env,
    }
 
    A(int32_t) sens = AINIT;
-   if (is_always_star) {
+   const bool explicit_sens = is_always_star && ctrl != NULL
+      && vlog_params(ctrl) > 0;
+   if (explicit_sens) {
+      const unsigned np = vlog_params(ctrl);
+      for (unsigned i = 0; i < np; i++) {
+         vlog_node_t ev = vlog_param(ctrl, i);
+         if (vlog_kind(ev) == V_EVENT && vlog_has_value(ev)) {
+            vlog_node_t v = vlog_value(ev);
+            while (vlog_kind(v) == V_BIT_SELECT
+                   || vlog_kind(v) == V_PART_SELECT
+                   || vlog_kind(v) == V_MEMBER_REF)
+               v = vlog_value(v);
+            if (vlog_kind(v) == V_REF && vlog_has_ref(v)) {
+               const int32_t nid = env_lookup_net(env, vlog_ref(v));
+               if (nid >= 0) {
+                  bool dup = false;
+                  for (unsigned j = 0; j < sens.count; j++) {
+                     if (sens.items[j] == nid) { dup = true; break; }
+                  }
+                  if (!dup)
+                     APUSH(sens, nid);
+               }
+            }
+         }
+      }
+   }
+   else if (is_always_star) {
       for (unsigned k = 0; k < fc->comb_rbw_nets.count; k++) {
          const int32_t snid = fc->comb_rbw_nets.items[k];
          bool written = false;
@@ -6489,26 +6515,6 @@ static void lower_always_comb(flat_ctx_t *fc, blk_env_t *env,
          }
          if (!written)
             APUSH(sens, snid);
-      }
-      if (ctrl != NULL) {
-         const unsigned np = vlog_params(ctrl);
-         for (unsigned i = 0; i < np; i++) {
-            vlog_node_t ev = vlog_param(ctrl, i);
-            if (vlog_kind(ev) == V_EVENT && vlog_has_value(ev)) {
-               vlog_node_t v = vlog_value(ev);
-               if (vlog_kind(v) == V_REF && vlog_has_ref(v)) {
-                  const int32_t nid = env_lookup_net(env, vlog_ref(v));
-                  if (nid >= 0) {
-                     bool dup = false;
-                     for (unsigned j = 0; j < sens.count; j++) {
-                        if (sens.items[j] == nid) { dup = true; break; }
-                     }
-                     if (!dup)
-                        APUSH(sens, nid);
-                  }
-               }
-            }
-         }
       }
    }
 
