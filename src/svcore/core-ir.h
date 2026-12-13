@@ -242,6 +242,7 @@ typedef struct {
    int32_t          id;
    tree_t           root_block;
    ident_t          root_name;
+   bool             two_state_mode;
    A(tree_t)        blocks;
    A(core_net_t)    nets;
    A(core_vert_t)   verts;

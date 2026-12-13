@@ -2829,7 +2829,8 @@ static bool publish_region_outputs(rt_model_t *m, core_rt_region_t *reg,
                                reg->state_a + io->slot,
                                reg->state_b + io->slot,
                                io->width, io->nwords,
-                               (io->flags & CORE_IO_TWO_STATE) != 0)) {
+                               reg->two_state_mode
+                                  || (io->flags & CORE_IO_TWO_STATE) != 0)) {
          if (unlikely(reg->mgr->in_reset)
              && io->prod_kind != CORE_PROD_FF
              && io->prod_kind != CORE_PROD_MEM)
@@ -2849,7 +2850,8 @@ static bool publish_region_outputs(rt_model_t *m, core_rt_region_t *reg,
       if (!publish_all && !prod_is_dirty(reg, dm->prod_kind, dm->prod_idx))
          continue;
       const int32_t base_off = reg->mat_sigs[i].offset;
-      const bool ts = (dm->flags & CORE_MAT_TWO_STATE) != 0;
+      const bool ts = reg->two_state_mode
+         || (dm->flags & CORE_MAT_TWO_STATE) != 0;
 
       if (dm->nelems == 1 && !(dm->flags & CORE_MAT_IS_MEM)) {
          if (publish_ab_to_signal(m, sig, base_off,
@@ -4150,7 +4152,8 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
                uint64_t *mb_p = reg->mem_b[mw->mem_idx] + (size_t)addr * dm->nwords;
                const uint64_t *da = reg->next_a + off + 2u;
                const uint64_t *db = was_4s ? (reg->next_b + off + 2u) : NULL;
-               const bool ts = (dm->flags & CORE_IO_TWO_STATE) != 0;
+               const bool ts = reg->two_state_mode
+                  || (dm->flags & CORE_IO_TWO_STATE) != 0;
                bool wrote_chg = false;
 
                if (mw->bit_lo == 0 && mw->bit_width == dm->width) {

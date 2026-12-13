@@ -1388,8 +1388,10 @@ static int32_t fold_binary_const(opt_ctx_t *oc, const core_vert_t *v,
             if (ra[i] != 0) { r_zero = false; break; }
          }
          if (r_zero || const_has_xz(r, lv) || const_has_xz(r, rv)) {
-            for (uint32_t i = 0; i < nw; i++)
-               oa[i] = ob[i] = word_mask(width, i);
+            if (!r->two_state_mode) {
+               for (uint32_t i = 0; i < nw; i++)
+                  oa[i] = ob[i] = word_mask(width, i);
+            }
          }
          else {
             mw_divmod(la, ra, width, nw, v->is_signed != 0,
@@ -1561,7 +1563,7 @@ static int32_t fold_extract_const(opt_ctx_t *oc, const core_vert_t *sv,
             vb |= (sb[sw + 1u] << (64u - bo));
          }
       }
-      if (sbit + 64u > sv->width) {
+      if (!r->two_state_mode && sbit + 64u > sv->width) {
          uint64_t oob_m = wm;
          if (sbit < sv->width)
             oob_m = wm & ~width_mask64(sv->width - sbit);
@@ -1850,9 +1852,11 @@ static void update_vert_flags(core_region_t *r, int32_t vid)
       break;
 
    case CORE_OP_MEM_RD:
-      // Can be OOB -> X, never Z if 2s mem; conservatively false for k2s
-      if (v->a >= 0 && r->nets.items[v->a].is_two_state)
+      if (v->a >= 0 && r->nets.items[v->a].is_two_state) {
          nz = true;
+         if (r->two_state_mode)
+            k2s = true;
+      }
       break;
 
    case CORE_OP_NOT:
@@ -1903,8 +1907,11 @@ static void update_vert_flags(core_region_t *r, int32_t vid)
       nz = true;
       if (v->a >= 0 && v->b >= 0) {
          const core_vert_t *rv = &(r->verts.items[v->b]);
-         if (r->verts.items[v->a].is_two_state && rv->op == CORE_OP_CONST
-             && !const_has_xz(r, rv) && !const_is_def0(r, rv))
+         if (r->two_state_mode && r->verts.items[v->a].is_two_state
+             && rv->is_two_state)
+            k2s = true;
+         else if (r->verts.items[v->a].is_two_state && rv->op == CORE_OP_CONST
+                  && !const_has_xz(r, rv) && !const_is_def0(r, rv))
             k2s = true;
       }
       break;
@@ -1977,14 +1984,19 @@ static void update_vert_flags(core_region_t *r, int32_t vid)
    case CORE_OP_EXTRACT:
       if (v->a >= 0) {
          const core_vert_t *sv = &(r->verts.items[v->a]);
-         k2s = (v->bit_lo + v->width <= sv->width) && (sv->is_two_state != 0);
+         k2s = (r->two_state_mode || v->bit_lo + v->width <= sv->width)
+            && (sv->is_two_state != 0);
          nz  = (sv->flags & CORE_VERT_NO_Z) != 0;
       }
       break;
 
    case CORE_OP_DYN_EXTRACT:
-      if (v->a >= 0)
+      if (v->a >= 0) {
          nz = (r->verts.items[v->a].flags & CORE_VERT_NO_Z) != 0;
+         if (r->two_state_mode && r->verts.items[v->a].is_two_state
+             && (v->b < 0 || r->verts.items[v->b].is_two_state))
+            k2s = true;
+      }
       break;
 
    case CORE_OP_CONCAT:
@@ -2800,7 +2812,8 @@ static void simplify_vert(opt_ctx_t *oc, int32_t vid)
             return;
          }
          if (lo >= av->width) {
-            opt_redirect(oc, vid, opt_make_const_fill(oc, width, UINT64_MAX, UINT64_MAX));
+            const uint64_t f = r->two_state_mode ? 0u : UINT64_MAX;
+            opt_redirect(oc, vid, opt_make_const_fill(oc, width, f, f));
             r->opt.n_const_folds++;
             return;
          }

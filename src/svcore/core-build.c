@@ -348,7 +348,8 @@ static bool decl_type_info(vlog_node_t d, uint32_t *width_out,
 
    *width_out = elem_w;
    *signed_out = vlog_is_signed(d);
-   *two_state_out = vlog_is_two_state(dt);
+   *two_state_out = vlog_is_two_state(dt)
+      || (opt_get_int(OPT_TWO_STATE) >= TWO_STATE_ISLANDS);
    return true;
 }
 
@@ -2174,6 +2175,9 @@ typedef struct {
    // Tracking explicit RHS reads before write in combinational always blocks
    bool             in_comb_always;
    A(int32_t)       comb_rbw_nets;
+
+   // Preserve X/Z bits in literals for ===, !==, ==?, !=?, and case patterns
+   bool             preserve_xz;
 } flat_ctx_t;
 
 // Vertex constructors
@@ -2323,17 +2327,27 @@ static int32_t emit_const_number(flat_ctx_t *fc, number_t n)
 {
    const uint32_t w = number_width(n);
    const bool sg = number_signed(n);
+   const bool coerce_2s = fc->r->two_state_mode && !fc->preserve_xz;
    const uint32_t nw = core_nwords(w);
    if (nw == 1) {
       uint64_t a = 0, b = 0;
       number_word(n, 0, &a, &b);
+      if (coerce_2s) {
+         a &= ~b;
+         b = 0;
+      }
       return emit_const_u64(fc, w, a, b, sg);
    }
 
    uint64_t *aw = xmalloc_array(nw, sizeof(uint64_t));
    uint64_t *bw = xmalloc_array(nw, sizeof(uint64_t));
-   for (uint32_t i = 0; i < nw; i++)
+   for (uint32_t i = 0; i < nw; i++) {
       number_word(n, i, &aw[i], &bw[i]);
+      if (coerce_2s) {
+         aw[i] &= ~bw[i];
+         bw[i] = 0;
+      }
+   }
    const int32_t id = emit_const_words(fc, w, aw, bw, sg);
    free(aw);
    free(bw);
@@ -3064,7 +3078,7 @@ static int32_t add_local_var(flat_ctx_t *fc, vlog_node_t decl, uint32_t width,
       .decl         = decl,
       .width        = width > 0 ? width : 1,
       .is_signed    = is_signed,
-      .is_two_state = is_two_state,
+      .is_two_state = is_two_state || fc->r->two_state_mode,
    };
    APUSH(fc->locals, lv);
    if (fc->local_map == NULL)
@@ -3270,6 +3284,8 @@ static void ssa_merge_bind_list(flat_ctx_t *fc, int32_t cond_v,
 ////////////////////////////////////////////////////////////////////////////////
 // Width / Signedness & Expression Lowering
 
+static void expr_self_type(flat_ctx_t *fc, blk_env_t *env, vlog_node_t e,
+                           uint32_t *w_out, bool *sg_out);
 static int32_t lower_expr(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
                           vlog_node_t e, uint32_t ctx_w, bool ctx_signed);
 
@@ -4138,12 +4154,25 @@ static int32_t lower_expr(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
          else {
             const_val_t *cv = env_lookup_const(env, d);
             if (cv != NULL) {
-               if (cv->nwords == 1)
-                  v = emit_const_u64(fc, cv->width, cv->a_inline, cv->b_inline,
-                                     cv->is_signed);
-               else
+               const bool coerce_2s = fc->r->two_state_mode && !fc->preserve_xz;
+               if (cv->nwords == 1) {
+                  uint64_t ca = cv->a_inline, cb = cv->b_inline;
+                  if (coerce_2s) { ca &= ~cb; cb = 0; }
+                  v = emit_const_u64(fc, cv->width, ca, cb, cv->is_signed);
+               }
+               else if (!coerce_2s) {
                   v = emit_const_words(fc, cv->width, cv->a_wide, cv->b_wide,
                                        cv->is_signed);
+               }
+               else {
+                  uint64_t *aw = xmalloc_array(cv->nwords, sizeof(uint64_t));
+                  uint64_t *bw = xcalloc_array(cv->nwords, sizeof(uint64_t));
+                  for (uint32_t i = 0; i < cv->nwords; i++)
+                     aw[i] = cv->a_wide[i] & ~cv->b_wide[i];
+                  v = emit_const_words(fc, cv->width, aw, bw, cv->is_signed);
+                  free(aw);
+                  free(bw);
+               }
             }
             else {
                const int32_t nid = env_lookup_net(env, d);
@@ -4350,8 +4379,14 @@ static int32_t lower_expr(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
             {
                const uint32_t cw = MAX(lw, rw);
                const bool csg = lsg && rsg;
+               const bool saved_pxz = fc->preserve_xz;
+               if (bop == V_BINARY_CASE_EQ || bop == V_BINARY_CASE_NEQ)
+                  fc->preserve_xz = true;
                const int32_t lv = lower_expr(fc, env, ssa, vlog_left(e), cw, csg);
+               if (bop == V_BINARY_WILD_EQ || bop == V_BINARY_WILD_NEQ)
+                  fc->preserve_xz = true;
                const int32_t rv = lower_expr(fc, env, ssa, vlog_right(e), cw, csg);
+               fc->preserve_xz = saved_pxz;
                int32_t v;
                if (bop == V_BINARY_WILD_EQ || bop == V_BINARY_WILD_NEQ) {
                   v = emit_case_match(fc, lv, rv, V_CASE_Z);
@@ -5281,7 +5316,10 @@ static void lower_case_stmt(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
             m = emit_binary(fc, CORE_OP_LAND, ge, le, 1, false);
          }
          else {
+            const bool saved_pxz = fc->preserve_xz;
+            fc->preserve_xz = true;
             const int32_t pv = lower_expr(fc, env, ssa, pat, cmp_w, false);
+            fc->preserve_xz = saved_pxz;
             const vlog_case_kind_t mk = (ckind == V_CASE_INSIDE) ? V_CASE_Z : ckind;
             m = emit_case_match(fc, sel_v, pv, mk);
          }
@@ -6941,6 +6979,7 @@ static core_region_t *flatten_region(build_index_t *idx, blk_node_t *root_bn,
    r->id = region_id;
    r->root_block = root_bn->block;
    r->root_name = root_bn->hier_name;
+   r->two_state_mode = (opt_get_int(OPT_TWO_STATE) >= TWO_STATE_ISLANDS);
 
    flat_ctx_t fc = {
       .idx             = idx,

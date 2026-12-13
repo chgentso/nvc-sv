@@ -1098,11 +1098,16 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
             ec->mu, ptr_at(ec, ec->p_mem_b, mem_idx));
 
          if (!ec->is_4s) {
-            mir_value_t oob = mir_build_not(ec->mu, in_b);
-            emit_bail_if(ec, or_bool(ec, addr.is_x, oob));
+            if (ec->r->two_state_mode) {
+               emit_bail_if(ec, addr.is_x);
+            }
+            else {
+               mir_value_t oob = mir_build_not(ec->mu, in_b);
+               emit_bail_if(ec, or_bool(ec, addr.is_x, oob));
+            }
          }
 
-         mir_value_t safe_idx = ec->is_4s
+         mir_value_t safe_idx = (ec->is_4s || ec->r->two_state_mode)
             ? u64_sel(ec, in_b, addr.a[0], ec->c_zero) : addr.a[0];
          mir_value_t idx_off = mir_build_cast(ec->mu, ec->t_offset, safe_idx);
          if (stride > 1)
@@ -1116,15 +1121,20 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
                mir_value_t woff = w == 0 ? idx_off
                   : mir_build_add(ec->mu, ec->t_offset, idx_off,
                                   mir_const(ec->mu, ec->t_offset, w));
-               mir_value_t mb = mir_build_load(ec->mu,
-                                               mir_build_array_ref(ec->mu, mb_ptr, woff));
-               any_mb = u64_or(ec, any_mb, mb);
-               res.a[w] = u64_mask(
+               if (!ec->r->two_state_mode) {
+                  mir_value_t mb = mir_build_load(
+                     ec->mu, mir_build_array_ref(ec->mu, mb_ptr, woff));
+                  any_mb = u64_or(ec, any_mb, mb);
+               }
+               mir_value_t la = u64_mask(
                   ec,
                   mir_build_load(ec->mu, mir_build_array_ref(ec->mu, ma_ptr, woff)),
                   word_mask(mem->width, w));
+               res.a[w] = ec->r->two_state_mode
+                  ? u64_sel(ec, in_b, la, ec->c_zero) : la;
             }
-            emit_bail_if(ec, u64_nz(ec, any_mb));
+            if (!ec->r->two_state_mode)
+               emit_bail_if(ec, u64_nz(ec, any_mb));
          }
          else {
             for (uint32_t w = 0; w < stride; w++) {
@@ -1139,9 +1149,10 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
                   ec,
                   mir_build_load(ec->mu, mir_build_array_ref(ec->mu, mb_ptr, woff)),
                   word_mask(mem->width, w));
-               mir_value_t wm = u64_const(ec, word_mask(mem->width, w));
-               res.a[w] = u64_sel(ec, in_b, la, wm);
-               res.b[w] = u64_sel(ec, in_b, lb, wm);
+               mir_value_t oob_v = ec->r->two_state_mode
+                  ? ec->c_zero : u64_const(ec, word_mask(mem->width, w));
+               res.a[w] = u64_sel(ec, in_b, la, oob_v);
+               res.b[w] = u64_sel(ec, in_b, lb, oob_v);
             }
          }
          return res;
@@ -1443,7 +1454,7 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
          mir_value_t div_zero = mir_build_not(ec->mu, u64_nz(ec, eval_or_a(ec, &rv)));
 
          if (nw == 1) {
-            if (!ec->is_4s) {
+            if (!ec->is_4s && !ec->r->two_state_mode) {
                mir_value_t bail = or_bool(ec, or_bool(ec, lv.is_x, rv.is_x),
                                           div_zero);
                if (v->is_signed && width == 64) {
@@ -1482,8 +1493,11 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
                return res;
             }
 
-            // 4-state safe division/mod: guard against 0 and INT64_MIN / -1
-            mir_value_t any_u = u64_nz(ec, u64_or(ec, lv.b[0], rv.b[0]));
+            // Safe division/mod: guard against 0 and INT64_MIN / -1
+            if (!ec->is_4s)
+               emit_bail_if(ec, or_bool(ec, lv.is_x, rv.is_x));
+            mir_value_t any_u = ec->is_4s
+               ? u64_nz(ec, u64_or(ec, lv.b[0], rv.b[0])) : ec->c_false;
             mir_value_t bad = mir_build_or(ec->mu, any_u, div_zero);
             mir_value_t safe_r = u64_sel(ec, bad, ec->c_one, rv.a[0]);
             mir_value_t safe_l = u64_sel(ec, bad, ec->c_zero, lv.a[0]);
@@ -1527,15 +1541,21 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
                   ec->t_u64, safe_l, safe_r);
             }
             eval_t res = alloc_eval(ec, width);
-            mir_value_t wm = u64_const(ec, word_mask(width, 0));
-            res.a[0] = u64_sel(ec, bad, wm, q_u64);
-            res.b[0] = u64_sel(ec, bad, wm, ec->c_zero);
+            mir_value_t bad_v = ec->r->two_state_mode
+               ? ec->c_zero : u64_const(ec, word_mask(width, 0));
+            res.a[0] = u64_sel(ec, bad, bad_v, q_u64);
+            if (ec->is_4s)
+               res.b[0] = u64_sel(ec, bad, bad_v, ec->c_zero);
             return res;
          }
 
          // Wide (>64-bit) div/mod: restoring binary long division via MIR loop
-         if (!ec->is_4s)
-            emit_bail_if(ec, or_bool(ec, or_bool(ec, lv.is_x, rv.is_x), div_zero));
+         if (!ec->is_4s) {
+            if (ec->r->two_state_mode)
+               emit_bail_if(ec, or_bool(ec, lv.is_x, rv.is_x));
+            else
+               emit_bail_if(ec, or_bool(ec, or_bool(ec, lv.is_x, rv.is_x), div_zero));
+         }
 
          mir_value_t any_u = ec->is_4s
             ? u64_nz(ec, u64_or(ec, eval_or_b(ec, &lv), eval_or_b(ec, &rv)))
@@ -1644,6 +1664,11 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
          }
          if (!ec->is_4s)
             return raw;
+         if (ec->r->two_state_mode) {
+            for (uint32_t i = 0; i < nw; i++)
+               raw.b[i] = ec->c_zero;
+            return raw;
+         }
          return make_all_x_if(ec, bad, &raw);
       }
 
@@ -2213,7 +2238,8 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
 
          eval_t res = alloc_eval(ec, width);
          const bool oob = (lo + width > sv.width);
-         res.is_x = (!ec->is_4s && oob) ? ec->c_true : sv.is_x;
+         res.is_x = (!ec->is_4s && !ec->r->two_state_mode && oob)
+            ? ec->c_true : sv.is_x;
 
          for (uint32_t w = 0; w < nw; w++) {
             const uint32_t sb = lo + w * 64u;
@@ -2235,7 +2261,7 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
                }
             }
 
-            if (ec->is_4s && sb + 64u > sv.width) {
+            if (ec->is_4s && !ec->r->two_state_mode && sb + 64u > sv.width) {
                // Out-of-range bits in this word become X (a=1, b=1)
                uint64_t oob_m = wm;
                if (sb < sv.width) {
@@ -2271,14 +2297,19 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
             u64_ult(ec, iv.a[0], u64_const(ec, sv.width)));
 
          if (!ec->is_4s) {
-            mir_value_t full_ok = mir_build_and(
-               ec->mu,
-               mir_build_not(ec->mu, hi_nz),
-               (sv.width >= width)
-                  ? u64_ult(ec, iv.a[0], u64_const(ec, sv.width - width + 1u))
-                  : ec->c_false);
-            emit_bail_if(ec, or_bool(ec, or_bool(ec, sv.is_x, iv.is_x),
-                                     mir_build_not(ec->mu, full_ok)));
+            if (ec->r->two_state_mode) {
+               emit_bail_if(ec, or_bool(ec, sv.is_x, iv.is_x));
+            }
+            else {
+               mir_value_t full_ok = mir_build_and(
+                  ec->mu,
+                  mir_build_not(ec->mu, hi_nz),
+                  (sv.width >= width)
+                     ? u64_ult(ec, iv.a[0], u64_const(ec, sv.width - width + 1u))
+                     : ec->c_false);
+               emit_bail_if(ec, or_bool(ec, or_bool(ec, sv.is_x, iv.is_x),
+                                        mir_build_not(ec->mu, full_ok)));
+            }
             eval_t sh = emit_shift_plane(ec, sv.a, sv.width, sv.nwords,
                                          iv.a[0], hi_nz, CORE_OP_SHR, ec->c_zero);
             eval_t res = alloc_eval(ec, width);
@@ -2305,20 +2336,23 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
             mir_value_t va = u64_mask(ec, w < sv.nwords ? sa.a[w] : ec->c_zero, wm);
             mir_value_t vb = u64_mask(ec, w < sv.nwords ? sb.a[w] : ec->c_zero, wm);
 
-            // Compute mask of OOB bits within word w (bit positions >= rem_bits)
-            const uint32_t base_b = w * 64u;
-            mir_value_t all_in = u64_ult(ec, u64_const(ec, base_b + 63u), rem_bits);
-            mir_value_t all_oob = mir_build_not(
-               ec->mu, u64_ult(ec, u64_const(ec, base_b), rem_bits));
-            mir_value_t in_w = u64_sub(ec, rem_bits, u64_const(ec, base_b));
-            mir_value_t part_oob = u64_mask(ec, u64_shl(ec, ec->c_all1, in_w), wm);
-            mir_value_t oob_m = u64_sel(ec, all_in, ec->c_zero,
-                                        u64_sel(ec, all_oob, wm_v, part_oob));
+            if (!ec->r->two_state_mode) {
+               // Compute mask of OOB bits within word w (bit positions >= rem_bits)
+               const uint32_t base_b = w * 64u;
+               mir_value_t all_in = u64_ult(ec, u64_const(ec, base_b + 63u), rem_bits);
+               mir_value_t all_oob = mir_build_not(
+                  ec->mu, u64_ult(ec, u64_const(ec, base_b), rem_bits));
+               mir_value_t in_w = u64_sub(ec, rem_bits, u64_const(ec, base_b));
+               mir_value_t part_oob = u64_mask(ec, u64_shl(ec, ec->c_all1, in_w), wm);
+               mir_value_t oob_m = u64_sel(ec, all_in, ec->c_zero,
+                                           u64_sel(ec, all_oob, wm_v, part_oob));
 
-            va = u64_or(ec, va, oob_m);
-            vb = u64_or(ec, vb, oob_m);
-            res.a[w] = u64_sel(ec, valid, va, wm_v);
-            res.b[w] = u64_sel(ec, valid, vb, wm_v);
+               va = u64_or(ec, va, oob_m);
+               vb = u64_or(ec, vb, oob_m);
+            }
+            mir_value_t inv_v = ec->r->two_state_mode ? ec->c_zero : wm_v;
+            res.a[w] = u64_sel(ec, valid, va, inv_v);
+            res.b[w] = u64_sel(ec, valid, vb, inv_v);
          }
          return res;
       }
