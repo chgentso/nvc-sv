@@ -24,9 +24,11 @@
 #include "ident.h"
 #include "option.h"
 #include "svcore/core-ir.h"
+#include "svsim/svsim.h"
 #include "tree.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
+#include "vlog/vlog-phase.h"
 #include "vlog/vlog-util.h"
 
 #include <assert.h>
@@ -1820,10 +1822,17 @@ static bool specify_is_inert(const blk_node_t *bn, vlog_node_t spec)
 
 static const char *check_udp_table(const blk_node_t *bn, vlog_node_t table)
 {
-   if (vlog_subkind(table) != V_UDP_COMB)
-      return "sequential udp";
-
    vlog_node_t body = bn->body;
+   if (vlog_subkind(table) == V_UDP_SEQ) {
+      // The tables svsim runs natively: no delay, a constant initial value,
+      // at most one edge column per row
+      if (vlog_stmts(body) != 1 || !vlog_udp_svsim_ok(body))
+         return "sequential udp";
+      return NULL;
+   }
+   if (vlog_subkind(table) != V_UDP_COMB)
+      return "udp kind";
+
    if (vlog_stmts(body) != 1)
       return "udp body";
    if (vlog_stmts(table) > 0)
@@ -7629,6 +7638,212 @@ static void lower_comb_udp(flat_ctx_t *fc, blk_env_t *env, vlog_node_t body,
       fc->r->nets.items[nid].flags |= CORE_NET_CONST;
 }
 
+// A sequential primitive (IEEE 1800-2017 29.5, 29.6) is a state machine
+// with the semantics of svsim_eval_sequdp: the output q and the previous
+// value of every used input are flip-flops of a derived clock that rises
+// when an input changes (z is x for the table, so a z to x change is none)
+// and, once, at time zero.  At that first run the previous values are the
+// current ones (no edge) and only the level rows run, as the time zero pass
+// of svsim does.  The next value is the first row that matches (x when none
+// does, no change for '-').
+
+static int32_t udp_new_net(flat_ctx_t *fc, blk_node_t *bn, const char *name,
+                           uint32_t width, bool two_state, unsigned flags)
+{
+   const int32_t nid = (int32_t)fc->r->nets.count;
+   core_net_t net = {
+      .id           = nid,
+      .width        = width,
+      .is_two_state = two_state,
+      .flags        = flags,
+      .block        = bn->block,
+      .hier_name    = ident_prefix(bn->hier_name, ident_new(name), '.'),
+      .alias_to     = -1,
+      .driver_v     = -1,
+      .init_v       = -1,
+      .rd_vert      = -1,
+   };
+   APUSH(fc->r->nets, net);
+   return nid;
+}
+
+static int32_t udp_match_set(flat_ctx_t *fc, int32_t v, unsigned allow)
+{
+   // allow: bit 0 = 0, bit 1 = 1, bit 3 = x; true when v is one of them
+   allow &= 0xb;
+   if (allow == 0xb)
+      return fc->v_const1_1;
+   if (allow == 0)
+      return fc->v_const0_1;
+
+   int32_t res = -1;
+   for (unsigned val = 0; val < 4; val++) {
+      if (!(allow & (1u << val)))
+         continue;
+      const int32_t m = emit_case_match(
+         fc, v, udp_level_const(fc, val == 0 ? '0' : val == 1 ? '1' : 'x'),
+         V_CASE_NORMAL);
+      res = res < 0 ? m : emit_binary(fc, CORE_OP_OR, res, m, 1, false);
+   }
+   return res;
+}
+
+static int32_t udp_and(flat_ctx_t *fc, int32_t a, int32_t b)
+{
+   return a < 0 ? b : emit_binary(fc, CORE_OP_AND, a, b, 1, false);
+}
+
+static void lower_seq_udp(flat_ctx_t *fc, blk_env_t *env, vlog_node_t body,
+                          vlog_node_t table)
+{
+   blk_node_t *bn = env->bn;
+   const int nins = vlog_ports(body) - 1;
+   const uint32_t used = vlog_udp_svsim_seq_inputs_used(body);
+
+   const int32_t out_raw = env_lookup_net(env, vlog_ref(vlog_port(body, 0)));
+   if (out_raw < 0) {
+      emit_opaque(fc, 1, "udp output net missing", table, bn->block);
+      return;
+   }
+   const int32_t q_nid = core_net_find(fc->r, out_raw);
+
+   int32_t n_v[SVSIM_SEQUDP_MAX_INPUTS], p_nid[SVSIM_SEQUDP_MAX_INPUTS];
+   int32_t p_v[SVSIM_SEQUDP_MAX_INPUTS], de_v[SVSIM_SEQUDP_MAX_INPUTS];
+   int32_t pe_v[SVSIM_SEQUDP_MAX_INPUTS];
+   for (int j = 0; j < nins; j++) {
+      n_v[j] = p_nid[j] = p_v[j] = de_v[j] = pe_v[j] = -1;
+      if (!(used & (UINT32_C(1) << j)))
+         continue;
+      const int32_t raw = env_lookup_net(env, vlog_ref(vlog_port(body, j + 1)));
+      if (raw < 0) {
+         emit_opaque(fc, 1, "udp input net missing", table, bn->block);
+         return;
+      }
+      // z is x for the table
+      n_v[j] = emit_binary(fc, CORE_OP_OR, emit_net_rd(fc, raw),
+                           fc->v_const0_1, 1, false);
+   }
+
+   const uint32_t nrows = vlog_udp_svsim_seq_encode(body, NULL, NULL, NULL, NULL);
+   svsim_seq_row_t *rows LOCAL = xmalloc_array(nrows, sizeof(svsim_seq_row_t));
+   bool has_init = false, has_level = false;
+   uint8_t init_val = 0;
+   vlog_udp_svsim_seq_encode(body, rows, &has_init, &init_val, &has_level);
+
+   // One state word U = {prev inputs, armed, q}, a latch that is always
+   // enabled and reads itself: it is a combinational step, so the output
+   // changes in the active region as the output of a primitive does
+   unsigned nu = 0;
+   for (int j = 0; j < nins; j++)
+      nu += n_v[j] >= 0;
+   const uint32_t uw = 2 + nu;
+   const int32_t u_nid = udp_new_net(fc, bn, "$udp_state", uw, false,
+                                     CORE_NET_LATCH);
+   const int32_t u_rd = emit_net_rd(fc, u_nid);
+   const int32_t q_rd = emit_extract(fc, u_rd, 0, 1);
+   const int32_t a_v = emit_extract(fc, u_rd, 1, 1);
+
+   int32_t any_diff = -1;
+   unsigned k = 0;
+   for (int j = 0; j < nins; j++) {
+      if (n_v[j] < 0)
+         continue;
+      p_v[j] = emit_extract(fc, u_rd, 2 + k++, 1);
+      const int32_t diff = emit_binary(fc, CORE_OP_CNEQ, n_v[j], p_v[j], 1,
+                                       false);
+      de_v[j] = emit_binary(fc, CORE_OP_AND, a_v, diff, 1, false);
+      pe_v[j] = emit_mux_if(fc, a_v, p_v[j], n_v[j]);
+      any_diff = any_diff < 0 ? diff
+         : emit_binary(fc, CORE_OP_OR, any_diff, diff, 1, false);
+   }
+   const int32_t act = emit_binary(
+      fc, CORE_OP_OR, emit_unary(fc, CORE_OP_NOT, a_v, 1, false),
+      any_diff >= 0 ? any_diff : fc->v_const0_1, 1, false);
+
+   const int32_t q_n = emit_binary(fc, CORE_OP_OR, q_rd, fc->v_const0_1, 1,
+                                   false);
+
+   int32_t cond[nrows > 0 ? nrows : 1];
+   for (uint32_t i = 0; i < nrows; i++) {
+      const svsim_seq_row_t *r = &(rows[i]);
+      int32_t c = udp_match_set(fc, q_n, r->q_allow);
+      for (int j = 0; j < nins && c != fc->v_const0_1; j++) {
+         if (n_v[j] < 0)
+            continue;
+         const unsigned cur_allow = ~(unsigned)(r->cur_reject >> (4 * j));
+         const unsigned prev_allow = ~(unsigned)(r->prev_reject >> (4 * j));
+         const int32_t mc = udp_match_set(fc, n_v[j], cur_allow);
+         c = mc == fc->v_const1_1 ? c : udp_and(fc, c, mc);
+         if ((r->edge_col_mask >> (4 * j)) & 0xf) {
+            const int32_t mp = udp_match_set(fc, pe_v[j], prev_allow);
+            c = mp == fc->v_const1_1 ? c : udp_and(fc, c, mp);
+            c = udp_and(fc, c, de_v[j]);
+         }
+      }
+      cond[i] = c;
+   }
+
+   // The armed run with no matching row gives x; the time zero run holds
+   int32_t res = emit_mux_if(fc, a_v, udp_level_const(fc, 'x'), q_rd);
+   for (uint32_t i = nrows; i-- > 0;) {
+      const svsim_seq_row_t *r = &(rows[i]);
+      int32_t val;
+      switch (r->next_val) {
+      case SVSIM_SEQ_VAL_0:    val = udp_level_const(fc, '0'); break;
+      case SVSIM_SEQ_VAL_1:    val = udp_level_const(fc, '1'); break;
+      case SVSIM_SEQ_VAL_X:    val = udp_level_const(fc, 'x'); break;
+      default:                 val = q_rd; break;
+      }
+      res = emit_mux_if(fc, cond[i], val, res);
+   }
+
+   // Without an initial statement the time zero run evaluates the level rows
+   if (has_init || !has_level)
+      res = emit_mux_if(fc, a_v, res, q_rd);
+   // No change of an input, no evaluation
+   res = emit_mux_if(fc, act, res, q_rd);
+
+   int32_t parts[SVSIM_SEQUDP_MAX_INPUTS + 2];
+   unsigned np = 0;
+   for (int j = nins; j-- > 0;)
+      if (n_v[j] >= 0)
+         parts[np++] = n_v[j];
+   parts[np++] = fc->v_const1_1;
+   parts[np++] = res;
+   const int32_t d_v = emit_concat(fc, parts, np);
+
+   core_net_t *un = &(fc->r->nets.items[u_nid]);
+   const int32_t lid = alloc_vert(fc, CORE_OP_LATCH, uw, false, false);
+   const int32_t aux = (int32_t)fc->r->latches.count;
+   core_latch_t lt = {
+      .vert_id = lid,
+      .net_id  = u_nid,
+      .en_v    = fc->v_const1_1,
+      .d_v     = d_v,
+   };
+   APUSH(fc->r->latches, lt);
+   fc->r->verts.items[lid].aux_id = aux;
+   fc->r->verts.items[lid].a = fc->v_const1_1;
+   fc->r->verts.items[lid].b = d_v;
+   un = &(fc->r->nets.items[u_nid]);
+   un->flags |= CORE_NET_LATCH;
+
+   // The reg of the primitive starts at its initial value, else at x
+   int32_t ip[SVSIM_SEQUDP_MAX_INPUTS + 2];
+   unsigned ni = 0;
+   for (unsigned m = 0; m < nu; m++)
+      ip[ni++] = fc->v_const0_1;
+   ip[ni++] = fc->v_const0_1;
+   ip[ni++] = udp_level_const(
+      fc, has_init ? (init_val == SVSIM_SEQ_VAL_0 ? '0'
+                      : init_val == SVSIM_SEQ_VAL_1 ? '1' : 'x') : 'x');
+   un->init_v = emit_concat(fc, ip, ni);
+
+   // The output of the primitive is the next value itself: evaluating it
+   // again on the updated state gives the same value (no input changed)
+   fc->r->nets.items[q_nid].driver_v = res;
+}
+
 static void lower_block_body(flat_ctx_t *fc, blk_node_t *bn)
 {
    blk_env_t *env = hash_get(fc->bn_to_env, bn);
@@ -7710,7 +7925,10 @@ static void lower_block_body(flat_ctx_t *fc, blk_node_t *bn)
          break;
 
       case V_UDP_TABLE:
-         lower_comb_udp(fc, env, body, s);
+         if (vlog_subkind(s) == V_UDP_SEQ)
+            lower_seq_udp(fc, env, body, s);
+         else
+            lower_comb_udp(fc, env, body, s);
          break;
 
       case V_ALWAYS:
