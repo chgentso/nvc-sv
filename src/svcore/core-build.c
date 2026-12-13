@@ -3733,10 +3733,17 @@ static int32_t lower_select_read(flat_ctx_t *fc, blk_env_t *env,
    unpacked_arr_t *ua = NULL;
    unsigned packed_dim = 0;
 
-   // Check if base is an unpacked 1D memory or scalarised unpacked array
+   // Check if base is a procedural local var, unpacked 1D memory, or module net
    if (cur != NULL && vlog_kind(cur) == V_REF && vlog_has_ref(cur)) {
-      ua = env_lookup_unpacked(env, vlog_ref(cur));
-      if (ua != NULL) {
+      const int32_t lid = lookup_local_id(fc, vlog_ref(cur));
+      if (lid < 0) {
+         base_v = ssa_read(fc, ssa, lid);
+         cur_w = fc->locals.items[-lid - 1].width;
+         vlog_node_t ldecl = fc->locals.items[-lid - 1].decl;
+         if (vlog_has_type(ldecl))
+            cur_type = unwrap_typedef(vlog_type(ldecl));
+      }
+      else if ((ua = env_lookup_unpacked(env, vlog_ref(cur))) != NULL) {
          cur_w = ua->width;
          cur_type = unwrap_typedef(vlog_type(ua->decl));
       }
@@ -3754,16 +3761,6 @@ static int32_t lower_select_read(flat_ctx_t *fc, blk_env_t *env,
                base_v = ssa_read_expr(fc, ssa, c_nid);
                cur_w = net->width;
                cur_type = unwrap_typedef(vlog_type(net->decl));
-            }
-         }
-         else {
-            const int32_t lid = lookup_local_id(fc, vlog_ref(cur));
-            if (lid < 0) {
-               base_v = ssa_read(fc, ssa, lid);
-               cur_w = fc->locals.items[-lid - 1].width;
-               vlog_node_t ldecl = fc->locals.items[-lid - 1].decl;
-               if (vlog_has_type(ldecl))
-                  cur_type = unwrap_typedef(vlog_type(ldecl));
             }
          }
       }
