@@ -3139,8 +3139,8 @@ static void ssa_write(flat_ctx_t *fc, ssa_state_t *ssa, int32_t target_id,
                       int32_t val_v, bool is_nba)
 {
    const uint32_t tw = target_width(fc, target_id);
-   const bool sg = target_signed(fc, target_id);
-   val_v = emit_resize(fc, val_v, tw, sg);
+   const bool vsg = fc->r->verts.items[val_v].is_signed != 0;
+   val_v = emit_resize(fc, val_v, tw, vsg);
 
    ssa_bind_list_t *list = (ssa->is_seq && is_nba && target_id >= 0)
       ? &ssa->nba_binds : &ssa->binds;
@@ -3272,6 +3272,15 @@ static void ssa_merge_bind_list(flat_ctx_t *fc, int32_t cond_v,
 
 static int32_t lower_expr(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
                           vlog_node_t e, uint32_t ctx_w, bool ctx_signed);
+
+static int32_t lower_rhs_expr(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
+                              vlog_node_t rhs, uint32_t lhs_w)
+{
+   uint32_t rw = 0;
+   bool rsg = false;
+   expr_self_type(fc, env, rhs, &rw, &rsg);
+   return lower_expr(fc, env, ssa, rhs, MAX(lhs_w, rw), rsg);
+}
 static void lower_stmt(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
                        vlog_node_t s);
 
@@ -4081,7 +4090,7 @@ static int32_t lower_user_fcall(flat_ctx_t *fc, blk_env_t *env,
          const bool d2s = vlog_has_type(d) ? vlog_is_two_state(vlog_type(d)) : false;
          const int32_t dlid = add_local_var(fc, d, dw, dsg, d2s);
          if (vlog_has_value(d)) {
-            int32_t iv = lower_expr(fc, env, &fssa, vlog_value(d), dw, dsg);
+            int32_t iv = lower_rhs_expr(fc, env, &fssa, vlog_value(d), dw);
             ssa_write(fc, &fssa, dlid, iv, false);
          }
       }
@@ -4375,8 +4384,7 @@ static int32_t lower_expr(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
          if (bop == V_BINARY_SHIFT_LL || bop == V_BINARY_SHIFT_RL
              || bop == V_BINARY_SHIFT_LA || bop == V_BINARY_SHIFT_RA) {
             const uint32_t tw = MAX(lw, ctx_w);
-            const bool sg = (bop == V_BINARY_SHIFT_RA)
-               ? (ctx_w > 0 ? ctx_signed : lsg) : false;
+            const bool sg = ctx_w > 0 ? ctx_signed : lsg;
             const int32_t lv = lower_expr(fc, env, ssa, vlog_left(e), tw, sg);
             const int32_t rv = lower_expr(fc, env, ssa, vlog_right(e), rw, false);
             core_op_t op;
@@ -4517,7 +4525,7 @@ static int32_t lower_expr(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
             expr_self_type(fc, env, vlog_param(e, 0), &aw, &asg);
             int32_t v = lower_expr(fc, env, ssa, vlog_param(e, 0), aw, asg);
             if (ctx_w > 0)
-               v = emit_resize(fc, v, ctx_w, sg);
+               v = emit_resize(fc, v, ctx_w, ctx_signed && sg);
             return v;
          }
          return emit_opaque(fc, MAX(1u, ctx_w), "bad sign systf", e, env->bn->block);
@@ -4550,7 +4558,8 @@ static int32_t lower_expr(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
          uint32_t iw;
          bool isg;
          expr_self_type(fc, env, vlog_value(e), &iw, &isg);
-         int32_t v = lower_expr(fc, env, ssa, vlog_value(e), iw, isg);
+         const uint32_t eval_w = (vlog_subkind(e) == V_CAST_SIGN) ? iw : MAX(iw, tw);
+         int32_t v = lower_expr(fc, env, ssa, vlog_value(e), eval_w, isg);
          v = emit_resize(fc, v, tw, isg);
          if (ctx_w > 0)
             v = emit_resize(fc, v, ctx_w, ctx_signed && tsg);
@@ -4619,7 +4628,8 @@ static void assign_ssa_lhs(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
          expr_self_type(fc, env, vlog_param(lhs, i), &widths[i], &psg);
          total_w += widths[i];
       }
-      rhs_v = emit_resize(fc, rhs_v, total_w, false);
+      rhs_v = emit_resize(fc, rhs_v, total_w,
+                          fc->r->verts.items[rhs_v].is_signed != 0);
       uint32_t hi = total_w;
       for (unsigned i = 0; i < np; i++) {
          const uint32_t w = widths[i];
@@ -5361,7 +5371,7 @@ static void lower_for_loop(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
             const bool d2s = vlog_has_type(d) ? vlog_is_two_state(vlog_type(d)) : false;
             const int32_t lid = add_local_var(fc, d, dw, dsg, d2s);
             if (vlog_has_value(d)) {
-               const int32_t iv = lower_expr(fc, env, ssa, vlog_value(d), dw, dsg);
+               const int32_t iv = lower_rhs_expr(fc, env, ssa, vlog_value(d), dw);
                ssa_write(fc, ssa, lid, iv, false);
             }
          }
@@ -5435,7 +5445,7 @@ static void lower_stmt(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
             const bool d2s = vlog_has_type(d) ? vlog_is_two_state(vlog_type(d)) : false;
             const int32_t lid = add_local_var(fc, d, dw, dsg, d2s);
             if (vlog_has_value(d)) {
-               const int32_t iv = lower_expr(fc, env, ssa, vlog_value(d), dw, dsg);
+               const int32_t iv = lower_rhs_expr(fc, env, ssa, vlog_value(d), dw);
                ssa_write(fc, ssa, lid, iv, false);
             }
          }
@@ -5451,7 +5461,7 @@ static void lower_stmt(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
          uint32_t lw;
          bool lsg;
          expr_self_type(fc, env, vlog_target(s), &lw, &lsg);
-         const int32_t rv = lower_expr(fc, env, ssa, vlog_value(s), lw, lsg);
+         const int32_t rv = lower_rhs_expr(fc, env, ssa, vlog_value(s), lw);
          assign_ssa_lhs(fc, env, ssa, vlog_target(s), rv, is_nba);
       }
       return;
@@ -5464,7 +5474,7 @@ static void lower_stmt(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
          const int32_t cur_v = lower_expr(fc, env, ssa, vlog_target(s), lw, lsg);
          const vlog_assign_t aop = vlog_subkind(s);
          if (aop == V_ASSIGN_EQUALS) {
-            const int32_t rv = lower_expr(fc, env, ssa, vlog_value(s), lw, lsg);
+            const int32_t rv = lower_rhs_expr(fc, env, ssa, vlog_value(s), lw);
             assign_ssa_lhs(fc, env, ssa, vlog_target(s), rv, false);
             return;
          }
@@ -5566,7 +5576,8 @@ static void record_cont_assign_lhs(flat_ctx_t *fc, blk_env_t *env,
          expr_self_type(fc, env, vlog_param(lhs, i), &widths[i], &psg);
          total_w += widths[i];
       }
-      rhs_v = emit_resize(fc, rhs_v, total_w, false);
+      rhs_v = emit_resize(fc, rhs_v, total_w,
+                          fc->r->verts.items[rhs_v].is_signed != 0);
       uint32_t hi = total_w;
       for (unsigned i = 0; i < np; i++) {
          const uint32_t w = widths[i];
@@ -5618,7 +5629,7 @@ static void record_cont_assign_lhs(flat_ctx_t *fc, blk_env_t *env,
    const int32_t nid = core_net_find(fc->r, raw_nid);
    core_net_t *net = &(fc->r->nets.items[nid]);
    const uint32_t sw = hi - lo + 1;
-   rhs_v = emit_resize(fc, rhs_v, sw, net->is_signed && sw == net->width);
+   rhs_v = emit_resize(fc, rhs_v, sw, fc->r->verts.items[rhs_v].is_signed != 0);
 
    if (lo == 0 && sw == net->width) {
       net->driver_v = rhs_v;
@@ -6623,8 +6634,9 @@ static void lower_block_body(flat_ctx_t *fc, blk_node_t *bn)
             continue;
          const int32_t nid = core_net_find(fc->r, raw_nid);
          const core_net_t *net = &(fc->r->nets.items[nid]);
-         const int32_t rhs_v = lower_expr(fc, env, NULL, vlog_value(d),
-                                          net->width, net->is_signed);
+         int32_t rhs_v = lower_rhs_expr(fc, env, NULL, vlog_value(d), net->width);
+         rhs_v = emit_resize(fc, rhs_v, net->width,
+                             fc->r->verts.items[rhs_v].is_signed != 0);
          fc->r->nets.items[nid].driver_v = rhs_v;
          if (fc->r->verts.items[rhs_v].op == CORE_OP_CONST)
             fc->r->nets.items[nid].flags |= CORE_NET_CONST;
@@ -6634,9 +6646,10 @@ static void lower_block_body(flat_ctx_t *fc, blk_node_t *bn)
          if (raw_nid >= 0) {
             const int32_t nid = core_net_find(fc->r, raw_nid);
             const core_net_t *net = &(fc->r->nets.items[nid]);
-            fc->r->nets.items[nid].init_v =
-               lower_expr(fc, env, NULL, vlog_value(d), net->width,
-                          net->is_signed);
+            int32_t iv = lower_rhs_expr(fc, env, NULL, vlog_value(d), net->width);
+            iv = emit_resize(fc, iv, net->width,
+                             fc->r->verts.items[iv].is_signed != 0);
+            fc->r->nets.items[nid].init_v = iv;
          }
       }
    }
@@ -6661,7 +6674,7 @@ static void lower_block_body(flat_ctx_t *fc, blk_node_t *bn)
             uint32_t lw;
             bool lsg;
             expr_self_type(fc, env, vlog_target(s), &lw, &lsg);
-            const int32_t rv = lower_expr(fc, env, NULL, vlog_value(s), lw, lsg);
+            const int32_t rv = lower_rhs_expr(fc, env, NULL, vlog_value(s), lw);
             record_cont_assign_lhs(fc, env, vlog_target(s), rv);
          }
          break;
@@ -6966,8 +6979,10 @@ static core_region_t *flatten_region(build_index_t *idx, blk_node_t *root_bn,
       const core_net_t *cnet = &(r->nets.items[cnid]);
 
       if (vlog_subkind(pa->formal) == V_PORT_INPUT) {
-         const int32_t rhs_v = lower_expr(&fc, pa->parent_env, NULL, pa->actual,
-                                          cnet->width, cnet->is_signed);
+         int32_t rhs_v = lower_rhs_expr(&fc, pa->parent_env, NULL, pa->actual,
+                                        cnet->width);
+         rhs_v = emit_resize(&fc, rhs_v, cnet->width,
+                             r->verts.items[rhs_v].is_signed != 0);
          r->nets.items[cnid].driver_v = rhs_v;
          if (r->verts.items[rhs_v].op == CORE_OP_CONST)
             r->nets.items[cnid].flags |= CORE_NET_CONST;
