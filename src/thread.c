@@ -961,7 +961,8 @@ workq_t *workq_new(void *context)
    if (my_thread->kind != MAIN_THREAD)
       fatal_trace("work queues can only be created by the main thread");
 
-   workq_t *wq = xcalloc(sizeof(workq_t));
+   workq_t *wq = xcalloc_aligned(_Alignof(workq_t), sizeof(workq_t));
+   assert_type_aligned(wq);
    wq->state    = IDLE;
    wq->context  = context;
    wq->parallel = max_workers > 1;
@@ -985,7 +986,7 @@ void workq_free(workq_t *wq)
    for (int i = 0; i < MAX_THREADS; i++)
       free(wq->entryqs[i].tasks);
 
-   free(wq);
+   xfree_aligned(wq);
 }
 
 void workq_do(workq_t *wq, task_fn_t fn, void *arg)
@@ -1496,14 +1497,15 @@ void thread_wx_mode(wx_mode_t mode)
 
 barrier_t *barrier_new(int count)
 {
-   barrier_t *b = xcalloc(sizeof(barrier_t));
+   barrier_t *b = xcalloc_aligned(_Alignof(barrier_t), sizeof(barrier_t));
+   assert_type_aligned(b);
    b->count = count;
    return b;
 }
 
 void barrier_free(barrier_t *b)
 {
-   free(b);
+   xfree_aligned(b);
 }
 
 void barrier_wait(barrier_t *b)

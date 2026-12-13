@@ -120,7 +120,8 @@ static bool is_mspace_ptr(mspace_t *m, char *p);
 
 mspace_t *mspace_new(size_t size, const mspace_handler_t *h)
 {
-   mspace_t *m = xcalloc(sizeof(mspace_t));
+   mspace_t *m = xcalloc_aligned(_Alignof(mspace_t), sizeof(mspace_t));
+   assert_type_aligned(m);
    m->maxsize  = ALIGN_UP(size, LINE_SIZE);
    m->maxlines = (m->maxsize - OVERRUN_MARGIN) / LINE_SIZE;
    m->gc_limit = MIN(m->maxsize, 16 * 1024 * 1024);
@@ -185,7 +186,7 @@ void mspace_destroy(mspace_t *m)
 
    mask_free(&(m->headmask));
    nvc_munmap(m->space, m->maxsize);
-   free(m);
+   xfree_aligned(m);
 }
 
 void mspace_stack_limit(void *limit)
