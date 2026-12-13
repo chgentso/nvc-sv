@@ -159,6 +159,7 @@ bool svcore_is_enabled(cover_data_t *cover)
 {
    return opt_get_int(OPT_SV_ENGINE) == SV_ENGINE_CORE
       && opt_get_int(OPT_RTL_ISLANDS) == RTL_ISLANDS_HIER
+      && opt_get_int(OPT_ISLAND_FAST)
       && cover == NULL
       && !opt_get_int(OPT_DEBUG_STMTS)
       && !access_is_full(NULL)

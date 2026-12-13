@@ -272,6 +272,11 @@ static bool run_args_override_elab(int start, int argc, char **argv,
           || strncmp(a, "--access-file=", 14) == 0)
          return true;
 
+      if (opt_get_int(OPT_SV_ENGINE) == SV_ENGINE_CORE
+          && (strcmp(a, "-w") == 0 || strncmp(a, "-w", 2) == 0
+              || strcmp(a, "--wave") == 0 || strncmp(a, "--wave=", 7) == 0))
+         return true;
+
       if (strncmp(a, "--access=", 9) == 0) {
          if (strcmp(a + 9, "auto") != 0)
             return true;
