@@ -1742,21 +1742,34 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
          eval_t lv = get_vert_val(ec, v->a);
          eval_t rv = get_vert_val(ec, v->b);
          eval_t res = alloc_eval(ec, 1);
-         mir_value_t diff = ec->c_zero;
-         for (uint32_t i = 0; i < lv.nwords; i++)
-            diff = u64_or(ec, diff, u64_xor(ec, lv.a[i], rv.a[i]));
-         mir_value_t neq = u64_nz(ec, diff);
-         mir_value_t cmp = (v->op == CORE_OP_EQ)
-            ? mir_build_not(ec->mu, neq) : neq;
          if (!ec->is_4s) {
+            mir_value_t diff = ec->c_zero;
+            for (uint32_t i = 0; i < lv.nwords; i++)
+               diff = u64_or(ec, diff, u64_xor(ec, lv.a[i], rv.a[i]));
+            mir_value_t neq = u64_nz(ec, diff);
+            mir_value_t cmp = (v->op == CORE_OP_EQ)
+               ? mir_build_not(ec->mu, neq) : neq;
             res.a[0] = bool_to_u64(ec, cmp);
             res.is_x = or_bool(ec, lv.is_x, rv.is_x);
             return res;
          }
-         mir_value_t any_u = u64_nz(ec, u64_or(ec, eval_or_b(ec, &lv),
-                                               eval_or_b(ec, &rv)));
-         res.a[0] = bool_to_u64(ec, b_or(ec, any_u, cmp));
-         res.b[0] = bool_to_u64(ec, any_u);
+         mir_value_t unk = ec->c_zero;
+         mir_value_t kdiff = ec->c_zero;
+         for (uint32_t i = 0; i < lv.nwords; i++) {
+            mir_value_t uw = u64_or(ec, lv.b[i], rv.b[i]);
+            unk = u64_or(ec, unk, uw);
+            kdiff = u64_or(ec, kdiff,
+                           u64_and(ec, u64_xor(ec, lv.a[i], rv.a[i]),
+                                   u64_not(ec, uw)));
+         }
+         mir_value_t has_diff = u64_nz(ec, kdiff);
+         mir_value_t has_unk = u64_nz(ec, unk);
+         mir_value_t no_diff = mir_build_not(ec->mu, has_diff);
+         mir_value_t rb = mir_build_and(ec->mu, no_diff, has_unk);
+         mir_value_t ra = (v->op == CORE_OP_EQ)
+            ? no_diff : b_or(ec, has_diff, has_unk);
+         res.a[0] = bool_to_u64(ec, ra);
+         res.b[0] = bool_to_u64(ec, rb);
          return res;
       }
 

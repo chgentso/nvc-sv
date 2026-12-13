@@ -1423,17 +1423,25 @@ static int32_t fold_binary_const(opt_ctx_t *oc, const core_vert_t *v,
 
    case CORE_OP_EQ:
    case CORE_OP_NEQ:
-      if (const_has_xz(r, lv) || const_has_xz(r, rv)) {
-         oa[0] = 1u;
-         ob[0] = 1u;
-      }
-      else {
-         bool eq = true;
+      {
+         bool has_diff = false, has_unk = false;
          for (uint32_t i = 0; i < lv->const_nwords; i++) {
-            if (la[i] != ra[i]) { eq = false; break; }
+            const uint64_t uw = lb[i] | rb[i];
+            if (uw != 0) has_unk = true;
+            if (((la[i] ^ ra[i]) & ~uw) != 0) { has_diff = true; break; }
          }
-         oa[0] = (v->op == CORE_OP_EQ ? eq : !eq) ? 1u : 0u;
-         ob[0] = 0u;
+         if (has_diff) {
+            oa[0] = (v->op == CORE_OP_NEQ) ? 1u : 0u;
+            ob[0] = 0u;
+         }
+         else if (has_unk) {
+            oa[0] = 1u;
+            ob[0] = 1u;
+         }
+         else {
+            oa[0] = (v->op == CORE_OP_EQ) ? 1u : 0u;
+            ob[0] = 0u;
+         }
       }
       break;
 
