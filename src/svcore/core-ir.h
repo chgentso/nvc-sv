@@ -435,4 +435,8 @@ bool svcore_schedule_region(core_region_t *r);
 void svcore_schedule_design(core_design_t *d);
 void svcore_sched_free(core_sched_t *s);
 
+// core-emit.c
+void svcore_emit_region(core_region_t *r, mir_context_t *mc);
+void svcore_emit_design(core_design_t *d, mir_context_t *mc);
+
 #endif  // _SVCORE_CORE_IR_H

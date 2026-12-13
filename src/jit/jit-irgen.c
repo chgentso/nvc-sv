@@ -6033,6 +6033,84 @@ static void irgen_binary_body(jit_irgen_t *g, mir_value_t n)
 
    jit_value_t mask = irgen_vector_mask(size);
 
+   if (!is_vec4 && op != MIR_VEC_DIV && op != MIR_VEC_MOD) {
+      jit_value_t res = irgen_get_slot(g, n, 0);
+      switch (op) {
+      case MIR_VEC_BIT_AND:
+         j_and(g, res, aleft, aright);
+         return;
+      case MIR_VEC_BIT_OR:
+         j_or(g, res, aleft, aright);
+         return;
+      case MIR_VEC_BIT_XOR:
+         j_xor(g, res, aleft, aright);
+         return;
+      case MIR_VEC_ADD:
+         j_add(g, res, aleft, aright);
+         if (size < 64) j_and(g, res, res, mask);
+         return;
+      case MIR_VEC_SUB:
+         j_sub(g, res, aleft, aright);
+         if (size < 64) j_and(g, res, res, mask);
+         return;
+      case MIR_VEC_MUL:
+         j_mul(g, res, aleft, aright);
+         if (size < 64) j_and(g, res, res, mask);
+         return;
+      case MIR_VEC_SLL:
+         j_shl(g, res, aleft, aright);
+         if (size < 64) j_and(g, res, res, mask);
+         return;
+      case MIR_VEC_SRL:
+         j_shr(g, res, aleft, aright);
+         return;
+      case MIR_VEC_SRA:
+         if (issigned)
+            aleft = irgen_sign_extend(g, aleft, size);
+         j_asr(g, res, aleft, aright);
+         if (size < 64) j_and(g, res, res, mask);
+         return;
+      case MIR_VEC_CASE_EQ:
+      case MIR_VEC_CASEX_EQ:
+      case MIR_VEC_CASEZ_EQ:
+      case MIR_VEC_LOG_EQ:
+         j_cmp(g, JIT_CC_EQ, aleft, aright);
+         j_cset(g, res);
+         return;
+      case MIR_VEC_CASE_NEQ:
+      case MIR_VEC_LOG_NEQ:
+         j_cmp(g, JIT_CC_NE, aleft, aright);
+         j_cset(g, res);
+         return;
+      case MIR_VEC_LT:
+      case MIR_VEC_LEQ:
+      case MIR_VEC_GT:
+      case MIR_VEC_GEQ:
+         if (issigned) {
+            aleft = irgen_sign_extend(g, aleft, size);
+            aright = irgen_sign_extend(g, aright, size);
+         }
+         j_cmp(g, irgen_vector_cmp(op, issigned), aleft, aright);
+         j_cset(g, res);
+         return;
+      case MIR_VEC_LOG_AND:
+         j_cmp(g, JIT_CC_NE, aleft, jit_value_from_int64(0));
+         j_ccmp(g, JIT_CC_NE, aright, jit_value_from_int64(0));
+         j_cset(g, res);
+         return;
+      case MIR_VEC_LOG_OR:
+         {
+            jit_value_t comb = irgen_alloc_temp(g);
+            j_or(g, comb, aleft, aright);
+            j_cmp(g, JIT_CC_NE, comb, jit_value_from_int64(0));
+            j_cset(g, res);
+            return;
+         }
+      default:
+         break;
+      }
+   }
+
    jit_value_t abits = irgen_alloc_temp(g), tmp = irgen_alloc_temp(g);
    switch (op) {
    case MIR_VEC_LOG_AND:
@@ -6563,6 +6641,32 @@ static void irgen_op_unary(jit_irgen_t *g, mir_value_t n)
    }
 
    jit_value_t imask = irgen_vector_mask(isize);
+   if (!mir_is(g->mu, arg1, MIR_TYPE_VEC4) && bbits.kind == JIT_VALUE_INVALID) {
+      switch (op) {
+      case MIR_VEC_BIT_NOT:
+         j_xor(g, abits, input, imask);
+         return;
+      case MIR_VEC_LOG_NOT:
+         j_cmp(g, JIT_CC_EQ, input, jit_value_from_int64(0));
+         j_cset(g, abits);
+         return;
+      case MIR_VEC_SUB:
+         j_neg(g, abits, input);
+         if (isize < 64) j_and(g, abits, abits, imask);
+         return;
+      case MIR_VEC_BIT_OR:
+         j_cmp(g, JIT_CC_NE, input, jit_value_from_int64(0));
+         j_cset(g, abits);
+         return;
+      case MIR_VEC_BIT_AND:
+         j_cmp(g, JIT_CC_EQ, input, imask);
+         j_cset(g, abits);
+         return;
+      default:
+         break;
+      }
+   }
+
    jit_value_t tmp = irgen_alloc_temp(g);
 
    switch (op) {

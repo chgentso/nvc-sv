@@ -15173,8 +15173,10 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
        && !access_has_wave_specs()
        && opt_get_int(OPT_SIM_THREADS) <= 1) {
       core_design_t *cd = svcore_build_regions(e);
-      if (cd != NULL)
+      if (cd != NULL) {
          svcore_schedule_design(cd);
+         svcore_emit_design(cd, mc);
+      }
    }
 
    elab_check_net_aliases(e);
