@@ -231,6 +231,7 @@ static void ensure_model_for_run(cmd_state_t *state, tree_t top,
 
       vlog_lower_forget_context();
       vhdl_island_lower_forget();
+      svcore_reset();
       if (state->vpi != NULL)
          vpi_context_forget_design(state->vpi);
       dpi_forget_design();
@@ -1499,6 +1500,7 @@ static int elaborate(int argc, char **argv, cmd_state_t *state)
       mir_context_free(state->mir);
       vlog_lower_forget_context();
       vhdl_island_lower_forget();
+      svcore_reset();
       dpi_forget_design();
 
       state->mir      = mir_context_new();

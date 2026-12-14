@@ -905,6 +905,8 @@ void reheat_lower_at_elab(tree_t top, unit_registry_t *ur, mir_context_t *mc,
    vlog_island_lower_reset_thread_kept_arena();
    vhdl_island_lower_eager_variants(true);
 
+   svcore_prepare_design(top, mc, cover);
+
    reheat_lower_verilog_all(top, ntops, &ctx, opt_get_int(OPT_LOWER_THREADS));
 
    model_set_preserve_mir(m, true);

@@ -2065,7 +2065,8 @@ static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
       blk_disqualify(bn, "primitive/udp");
       return;
    }
-   if (tree_ports(bn->block) > 0) {
+   if (tree_ports(bn->block) > 0
+       || (bn->parent != NULL && bn->parent->body == NULL)) {
       blk_disqualify(bn, "mixed vhdl shim");
       return;
    }
@@ -2473,6 +2474,8 @@ static void check_boundary_output_drivers(build_index_t *idx, blk_node_t *p)
                 || !vlog_has_value(pm))
                continue;
             if (vlog_subkind(vlog_ref(pm)) != V_PORT_INPUT
+                && ch->drv_map != NULL
+                && hash_get(ch->drv_map, canonical_decl(vlog_ref(pm))) != NULL
                 && lhs_overlaps_other_driver(p, vlog_value(pm), pm)) {
                blk_disqualify(ch, "multi-driver boundary output");
                ch->subtree_eligible = false;
