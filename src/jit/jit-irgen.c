@@ -8588,8 +8588,12 @@ void jit_irgen(jit_func_t *f, mir_unit_t *mu)
    g->labels = NULL;
 
    if (mir_get_kind(mu) != MIR_UNIT_THUNK) {
-      jit_do_mem2reg(f);
-      jit_do_lvn(f);
+      const bool is_svcore = (f->name != NULL
+                              && strstr(istr(f->name), ".$svsim_core_") != NULL);
+      if (!is_svcore) {
+         jit_do_mem2reg(f);
+         jit_do_lvn(f);
+      }
       jit_do_cprop(f);
       jit_do_dce(f);
       jit_delete_nops(f);

@@ -365,6 +365,9 @@ static jit_handle_t jit_lazy_compile_locked(jit_t *j, ident_t name)
    f->handle    = j->next_handle++;
    f->next_tier = j->tiers;
    f->hotness   = f->next_tier ? f->next_tier->threshold : 0;
+   if (f->hotness > 10 && entry == jit_interp && name != NULL
+       && strstr(istr(name), ".$svsim_core_") != NULL)
+      f->hotness = 10;
    f->entry     = entry;
    f->c_entry   = entry != jit_interp;
 
