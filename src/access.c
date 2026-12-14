@@ -347,6 +347,11 @@ bool access_is_explicit(void)
    return explicit_given;
 }
 
+bool access_has_implied_full(void)
+{
+   return implied_full_why != NULL;
+}
+
 bool access_is_full(const char **why)
 {
    access_finalise();

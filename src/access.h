@@ -69,6 +69,10 @@ void access_defer_env(bool defer);
 // Whether every signal is visible, and why
 bool access_is_full(const char **why);
 
+// Whether a run option (--load, --debug-stmts, --do, -i) implied full access,
+// even when overridden by an explicit --access=auto
+bool access_has_implied_full(void);
+
 // Whether visibility was given by --access, --access-file or NVC_ACCESS
 bool access_is_explicit(void);
 

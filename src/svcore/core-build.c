@@ -171,6 +171,8 @@ bool svcore_is_enabled(cover_data_t *cover)
       && cover == NULL
       && !opt_get_int(OPT_DEBUG_STMTS)
       && !access_is_full(NULL)
+      && !access_has_implied_full()
+      && !access_has_non_cover_specs()
       && !access_has_wave_specs()
       && opt_get_int(OPT_SIM_THREADS) <= 1;
 }
@@ -423,6 +425,7 @@ typedef struct {
    A(href_rec_t)    hrefs;
    A(drv_list_t *)  drv_pool;
    A(int64_t *)     const_pool;
+   bool             has_uvm_hdl;
 } build_index_t;
 
 static void blk_disqualify(blk_node_t *bn, const char *reason)
@@ -791,6 +794,19 @@ static void record_href(build_index_t *idx, blk_node_t *src_bn,
    }
 }
 
+static bool is_uvm_hdl_dpi(vlog_node_t subr)
+{
+   if (subr == NULL)
+      return false;
+   if (vlog_kind(subr) != V_FUNC_DECL && vlog_kind(subr) != V_TASK_DECL)
+      return false;
+   if (!(vlog_flags(subr) & VLOG_F_DPI))
+      return false;
+   const char *cname = istr(vlog_has_ident3(subr) ? vlog_ident3(subr)
+                            : vlog_ident(subr));
+   return strncmp(cname, "uvm_hdl_", 8) == 0;
+}
+
 static void scan_hrefs_node(build_index_t *idx, blk_node_t *bn,
                             vlog_node_t v, bool lhs_write)
 {
@@ -936,16 +952,24 @@ static void scan_hrefs_node(build_index_t *idx, blk_node_t *bn,
       return;
 
    case V_METHOD_CALL:
+      if (vlog_has_ref(v) && is_uvm_hdl_dpi(vlog_ref(v)))
+         idx->has_uvm_hdl = true;
       if (vlog_has_value(v))
          scan_hrefs_node(idx, bn, vlog_value(v), false);
       for (unsigned i = 0; i < vlog_params(v); i++)
          scan_hrefs_node(idx, bn, vlog_param(v, i), false);
       return;
 
-   case V_EVENT_CONTROL:
    case V_USER_FCALL:
-   case V_SYS_FCALL:
    case V_USER_TCALL:
+      if (vlog_has_ref(v) && is_uvm_hdl_dpi(vlog_ref(v)))
+         idx->has_uvm_hdl = true;
+      for (unsigned i = 0; i < vlog_params(v); i++)
+         scan_hrefs_node(idx, bn, vlog_param(v, i), false);
+      return;
+
+   case V_EVENT_CONTROL:
+   case V_SYS_FCALL:
    case V_PATTERN_EXPR:
       for (unsigned i = 0; i < vlog_params(v); i++)
          scan_hrefs_node(idx, bn, vlog_param(v, i), false);
@@ -1003,6 +1027,8 @@ static void scan_all_hrefs(build_index_t *idx)
              && vlog_has_value(d))
             scan_hrefs_node(idx, bn, vlog_value(d), false);
          else if (vlog_kind(d) == V_FUNC_DECL || vlog_kind(d) == V_TASK_DECL) {
+            if (is_uvm_hdl_dpi(d))
+               idx->has_uvm_hdl = true;
             for (unsigned k = 0; k < vlog_stmts(d); k++)
                scan_hrefs_node(idx, bn, vlog_stmt(d, k), false);
          }
@@ -8957,6 +8983,14 @@ core_design_t *svcore_build_regions(tree_t top)
    // Scan all V_HIER_REF reads and writes
    scan_all_hrefs(&idx);
 
+   core_design_t *design = NULL;
+   blk_list_t region_roots = AINIT;
+
+   // Runtime string-based HDL backdoor (uvm_hdl_*) needs full VPI/svsim_plan
+   // visibility across all scopes; fall back to svsim/islands.
+   if (idx.has_uvm_hdl)
+      goto cleanup;
+
    // Phase 2: Local eligibility check + bottom-up subtree eligibility
    for (unsigned i = 0; i < idx.all_blocks.count; i++)
       check_block_local_eligibility(&idx, idx.all_blocks.items[i]);
@@ -8965,7 +8999,6 @@ core_design_t *svcore_build_regions(tree_t top)
       compute_subtree_eligibility(idx.roots.items[i]);
 
    // Select maximal eligible subtrees
-   blk_list_t region_roots = AINIT;
    for (unsigned i = 0; i < idx.roots.count; i++)
       select_regions_walk(idx.roots.items[i], &region_roots);
 
@@ -8983,7 +9016,7 @@ core_design_t *svcore_build_regions(tree_t top)
    }
 
    // Phase 3: Flatten each region into a word-level 4-state DFG
-   core_design_t *design = xcalloc(sizeof(core_design_t));
+   design = xcalloc(sizeof(core_design_t));
    design->top = top;
 
    for (unsigned i = 0; i < region_roots.count; i++) {
@@ -8999,6 +9032,7 @@ core_design_t *svcore_build_regions(tree_t top)
        || opt_get_int(OPT_VERBOSE))
       print_core_report(design, &idx, dump_detail);
 
+ cleanup:
    // Free index structures
    ACLEAR(region_roots);
    for (unsigned i = 0; i < idx.drv_pool.count; i++) {
