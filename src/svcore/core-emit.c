@@ -2869,7 +2869,7 @@ static uint32_t finish_unit(emit_ctx_t *ec)
    if (ec->census)
       census_note(ec, nnodes);
    if (ec->norm) {
-      mir_unit_free(mu);
+      mir_unit_discard(mu);
       ec->rank_n = 0;
       memset(ec->rank_val, 0, (size_t)ec->rank_cap * sizeof(uint32_t));
    }
@@ -2900,7 +2900,7 @@ static uint32_t finish_mw_unit(emit_ctx_t *ec, mir_value_t en_mask)
    if (ec->census)
       census_note(ec, nnodes);
    if (ec->norm) {
-      mir_unit_free(mu);
+      mir_unit_discard(mu);
       ec->rank_n = 0;
       memset(ec->rank_val, 0, (size_t)ec->rank_cap * sizeof(uint32_t));
    }
