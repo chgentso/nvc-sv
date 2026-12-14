@@ -2162,6 +2162,12 @@ typedef struct {
 } ssa_bind_t;
 
 typedef struct {
+   int32_t  net_id;
+   uint32_t bit_lo;
+   uint32_t bit_width;
+} comb_sens_slice_t;
+
+typedef struct {
    int32_t     net_id;
    int32_t     pulse_v;
    int32_t     clk_net;
@@ -2238,8 +2244,9 @@ typedef struct {
    int32_t          override_val_v; // -1 if inactive
 
    // Tracking explicit RHS reads before write in combinational always blocks
-   bool             in_comb_always;
-   A(int32_t)       comb_rbw_nets;
+   bool                 in_comb_always;
+   A(int32_t)           comb_rbw_nets;
+   A(comb_sens_slice_t) comb_sens_slices;
 
    // Multi-NBA pulse expressions (materialized only if feeding an always-@*)
    A(multi_nba_pulse_t) multi_nba_pulses;
@@ -3281,16 +3288,34 @@ static int32_t ssa_read(flat_ctx_t *fc, ssa_state_t *ssa, int32_t target_id)
                            : emit_const_fill(fc, lv->width, UINT64_MAX, UINT64_MAX);
 }
 
+static void record_comb_rbw(flat_ctx_t *fc, int32_t target_id,
+                            uint32_t lo, uint32_t width)
+{
+   bool dup = false;
+   for (unsigned i = 0; i < fc->comb_rbw_nets.count; i++) {
+      if (fc->comb_rbw_nets.items[i] == target_id) { dup = true; break; }
+   }
+   if (!dup)
+      APUSH(fc->comb_rbw_nets, target_id);
+
+   for (unsigned i = 0; i < fc->comb_sens_slices.count; i++) {
+      const comb_sens_slice_t *s = &(fc->comb_sens_slices.items[i]);
+      if (s->net_id == target_id && s->bit_lo == lo && s->bit_width == width)
+         return;
+   }
+   comb_sens_slice_t sl = {
+      .net_id    = target_id,
+      .bit_lo    = lo,
+      .bit_width = width,
+   };
+   APUSH(fc->comb_sens_slices, sl);
+}
+
 static int32_t ssa_read_expr(flat_ctx_t *fc, ssa_state_t *ssa, int32_t target_id)
 {
    if (fc->in_comb_always && target_id >= 0
        && (ssa == NULL || ssa_find_bind(&ssa->binds, target_id) == NULL)) {
-      bool dup = false;
-      for (unsigned i = 0; i < fc->comb_rbw_nets.count; i++) {
-         if (fc->comb_rbw_nets.items[i] == target_id) { dup = true; break; }
-      }
-      if (!dup)
-         APUSH(fc->comb_rbw_nets, target_id);
+      record_comb_rbw(fc, target_id, 0, fc->r->nets.items[target_id].width);
    }
    return ssa_read(fc, ssa, target_id);
 }
@@ -3928,6 +3953,7 @@ static int32_t lower_select_read(flat_ctx_t *fc, blk_env_t *env,
    }
 
    int32_t base_v = -1;
+   int32_t sel_net_id = -1;
    uint32_t cur_w = 1;
    vlog_node_t cur_type = NULL;
    int32_t mem_id = -1;
@@ -3964,7 +3990,8 @@ static int32_t lower_select_read(flat_ctx_t *fc, blk_env_t *env,
                cur_type = unwrap_typedef(vlog_type(fc->r->nets.items[nid].decl));
             }
             else {
-               base_v = ssa_read_expr(fc, ssa, c_nid);
+               sel_net_id = c_nid;
+               base_v = ssa_read(fc, ssa, c_nid);
                cur_w = net->width;
                cur_type = unwrap_typedef(vlog_type(fc->r->nets.items[nid].decl));
             }
@@ -4201,6 +4228,21 @@ static int32_t lower_select_read(flat_ctx_t *fc, blk_env_t *env,
 
    if (base_v < 0)
       return emit_opaque(fc, cur_w, "incomplete mem select", e, env->bn->block);
+
+   if (sel_net_id >= 0 && fc->in_comb_always
+       && (ssa == NULL || ssa_find_bind(&ssa->binds, sel_net_id) == NULL)) {
+      const core_net_t *snet = &(fc->r->nets.items[sel_net_id]);
+      const core_vert_t *bv = &(fc->r->verts.items[base_v]);
+      if (bv->op == CORE_OP_EXTRACT && bv->a >= 0
+          && fc->r->verts.items[bv->a].op == CORE_OP_NET_RD
+          && fc->r->verts.items[bv->a].a == sel_net_id
+          && bv->bit_lo + bv->width <= snet->width) {
+         record_comb_rbw(fc, sel_net_id, bv->bit_lo, bv->width);
+      }
+      else {
+         record_comb_rbw(fc, sel_net_id, 0, snet->width);
+      }
+   }
    return base_v;
 }
 
@@ -6460,6 +6502,7 @@ static void lower_always_comb(flat_ctx_t *fc, blk_env_t *env,
    };
    fc->in_comb_always = true;
    fc->comb_rbw_nets.count = 0;
+   fc->comb_sens_slices.count = 0;
    for (unsigned i = 0; i < stmts->count; i++)
       lower_stmt(fc, env, &ssa, stmts->items[i]);
    fc->in_comb_always = false;
@@ -6481,33 +6524,77 @@ static void lower_always_comb(flat_ctx_t *fc, blk_env_t *env,
    A(int32_t) sens = AINIT;
    const bool explicit_sens = is_always_star && ctrl != NULL
       && vlog_params(ctrl) > 0;
+   A(comb_sens_slice_t) sens_slices = AINIT;
    if (explicit_sens) {
       const unsigned np = vlog_params(ctrl);
       for (unsigned i = 0; i < np; i++) {
          vlog_node_t ev = vlog_param(ctrl, i);
          if (vlog_kind(ev) == V_EVENT && vlog_has_value(ev)) {
-            vlog_node_t v = vlog_value(ev);
+            vlog_node_t orig_v = vlog_value(ev);
+            vlog_node_t v = orig_v;
+            bool all_static = true;
             while (vlog_kind(v) == V_BIT_SELECT
                    || vlog_kind(v) == V_PART_SELECT
-                   || vlog_kind(v) == V_MEMBER_REF)
+                   || vlog_kind(v) == V_MEMBER_REF) {
+               const vlog_kind_t vk = vlog_kind(v);
+               if (vk == V_BIT_SELECT) {
+                  int64_t tmp = 0;
+                  if (vlog_params(v) != 1
+                      || !blk_eval_const_int(env->bn, vlog_param(v, 0), &tmp))
+                     all_static = false;
+               }
+               else if (vk == V_PART_SELECT) {
+                  int64_t t1 = 0, t2 = 0;
+                  if (!blk_eval_const_int(env->bn, vlog_left(v), &t1)
+                      || !blk_eval_const_int(env->bn, vlog_right(v), &t2))
+                     all_static = false;
+               }
                v = vlog_value(v);
+            }
             if (vlog_kind(v) == V_REF && vlog_has_ref(v)) {
                const int32_t nid = env_lookup_net(env, vlog_ref(v));
                if (nid >= 0) {
+                  const int32_t c_nid = core_net_find(fc->r, nid);
+                  const core_net_t *snet = &(fc->r->nets.items[c_nid]);
+                  comb_sens_slice_t sl = {
+                     .net_id    = c_nid,
+                     .bit_lo    = 0,
+                     .bit_width = snet->width,
+                  };
+                  if (orig_v != v && all_static && !snet->is_mem
+                      && !(snet->flags & CORE_NET_INPUT)) {
+                     const int32_t ev_v = lower_select_read(fc, env, NULL, orig_v);
+                     if (ev_v >= 0) {
+                        const core_vert_t *bv = &(fc->r->verts.items[ev_v]);
+                        if (bv->op == CORE_OP_EXTRACT && bv->a >= 0
+                            && fc->r->verts.items[bv->a].op == CORE_OP_NET_RD
+                            && fc->r->verts.items[bv->a].a == c_nid
+                            && bv->bit_lo + bv->width <= snet->width) {
+                           sl.bit_lo = bv->bit_lo;
+                           sl.bit_width = bv->width;
+                        }
+                     }
+                  }
                   bool dup = false;
-                  for (unsigned j = 0; j < sens.count; j++) {
-                     if (sens.items[j] == nid) { dup = true; break; }
+                  for (unsigned j = 0; j < sens_slices.count; j++) {
+                     const comb_sens_slice_t *o = &(sens_slices.items[j]);
+                     if (o->net_id == sl.net_id && o->bit_lo == sl.bit_lo
+                         && o->bit_width == sl.bit_width) {
+                        dup = true;
+                        break;
+                     }
                   }
                   if (!dup)
-                     APUSH(sens, nid);
+                     APUSH(sens_slices, sl);
                }
             }
          }
       }
    }
    else if (is_always_star) {
-      for (unsigned k = 0; k < fc->comb_rbw_nets.count; k++) {
-         const int32_t snid = fc->comb_rbw_nets.items[k];
+      for (unsigned k = 0; k < fc->comb_sens_slices.count; k++) {
+         const comb_sens_slice_t sl = fc->comb_sens_slices.items[k];
+         const int32_t snid = sl.net_id;
          bool written = false;
          for (unsigned i = 0; i < ssa.binds.count; i++) {
             if (ssa.binds.items[i].written && ssa.binds.items[i].target_id == snid) {
@@ -6516,9 +6603,66 @@ static void lower_always_comb(flat_ctx_t *fc, blk_env_t *env,
             }
          }
          if (!written)
-            APUSH(sens, snid);
+            APUSH(sens_slices, sl);
       }
    }
+
+   for (unsigned k = 0; k < sens_slices.count; k++) {
+      const comb_sens_slice_t sl = sens_slices.items[k];
+      const int32_t snid = sl.net_id;
+      const core_net_t *snet = &(fc->r->nets.items[snid]);
+      bool has_full = (sl.bit_lo == 0 && sl.bit_width == snet->width)
+         || snet->is_mem
+         || (snet->flags & CORE_NET_INPUT) != 0;
+      if (!has_full) {
+         for (unsigned j = 0; j < sens_slices.count; j++) {
+            const comb_sens_slice_t *o = &(sens_slices.items[j]);
+            if (o->net_id == snid && o->bit_lo == 0
+                && o->bit_width == snet->width) {
+               has_full = true;
+               break;
+            }
+         }
+      }
+      if (has_full) {
+         bool dup = false;
+         for (unsigned j = 0; j < sens.count; j++) {
+            if (sens.items[j] == snid) { dup = true; break; }
+         }
+         if (!dup)
+            APUSH(sens, snid);
+      }
+      else {
+         // Longest static prefix slice (IEEE 1800 §9.2.2.2): monitor only
+         // the read slice [bit_lo +: bit_width] so unrelated writes to
+         // other bits of the same vector do not falsely trigger at t=0.
+         const int32_t sl_nid = (int32_t)fc->r->nets.count;
+         char sname[32];
+         snprintf(sname, sizeof(sname), "$astar_sl_%d", sl_nid);
+         const int32_t base_init = net_init_const(fc, snet, true);
+         const int32_t sl_init = emit_extract(fc, base_init, sl.bit_lo,
+                                              sl.bit_width);
+         const int32_t sl_drv = emit_extract(fc, emit_net_rd(fc, snid),
+                                             sl.bit_lo, sl.bit_width);
+         const bool sl_2s = fc->r->nets.items[snid].is_two_state;
+         core_net_t slnet = {
+            .id           = sl_nid,
+            .width        = sl.bit_width,
+            .is_signed    = false,
+            .is_two_state = sl_2s,
+            .block        = env->bn->block,
+            .hier_name    = ident_prefix(env->bn->hier_name,
+                                         ident_new(sname), '.'),
+            .alias_to     = -1,
+            .driver_v     = sl_drv,
+            .init_v       = sl_init,
+            .rd_vert      = -1,
+         };
+         APUSH(fc->r->nets, slnet);
+         APUSH(sens, sl_nid);
+      }
+   }
+   ACLEAR(sens_slices);
 
    emit_comb_always_results(fc, env, &ssa, is_always_star,
                             sens.items, sens.count);
@@ -8188,6 +8332,7 @@ static core_region_t *flatten_region(build_index_t *idx, blk_node_t *root_bn,
    ACLEAR(fc.port_assigns);
    ACLEAR(fc.locals);
    ACLEAR(fc.comb_rbw_nets);
+   ACLEAR(fc.comb_sens_slices);
    ACLEAR(fc.multi_nba_pulses);
    if (fc.local_map != NULL)
       hash_free(fc.local_map);

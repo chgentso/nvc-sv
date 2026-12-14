@@ -3950,6 +3950,131 @@ START_TEST(test_svcore_astar_explicit_sens_and_reset_init)
 }
 END_TEST
 
+START_TEST(test_svcore_astar_static_slice_sens)
+{
+   // Verify IEEE 1800 §9.2.2.2 longest-static-prefix sensitivity for always @*
+   // and explicit bit-slice sensitivity lists: writing to unrelated bits of a
+   // vector register must not wake up an unfired always-@* block at time-0.
+   const char *src =
+      "module slice_sens_dut (\n"
+      "  input  logic       clk,\n"
+      "  input  logic       wr_hi,\n"
+      "  input  logic       wr_lo,\n"
+      "  output logic [7:0] o_star,\n"
+      "  output logic [7:0] o_expl\n"
+      ");\n"
+      "  logic [39:0] r;\n"
+      "  logic [7:0]  s_star;\n"
+      "  logic [7:0]  s_expl;\n"
+      "  always @* begin\n"
+      "    s_star = 8'hA0;\n"
+      "    s_star[r[14:9]] = 1'b1;\n"
+      "  end\n"
+      "  always @(r[7:4]) begin\n"
+      "    s_expl = {4'h5, r[7:4]};\n"
+      "  end\n"
+      "  always_ff @(posedge clk) begin\n"
+      "    if (wr_hi) r[35:26] <= 10'd0;\n"
+      "    if (wr_lo) begin\n"
+      "      r[14:9] <= 6'd2;\n"
+      "      r[7:4]  <= 4'hC;\n"
+      "    end\n"
+      "  end\n"
+      "  assign o_star = s_star;\n"
+      "  assign o_expl = s_expl;\n"
+      "endmodule\n"
+      "module top_slice_sens;\n"
+      "  logic       clk = 0;\n"
+      "  logic       wr_hi = 0, wr_lo = 0;\n"
+      "  wire [7:0]  o_star, o_expl;\n"
+      "  logic       done = 0;\n"
+      "  logic [7:0] err_cnt = 0;\n"
+      "  slice_sens_dut u(.*);\n"
+      "  initial begin\n"
+      "    #5;\n"
+      "    if (o_star !== 8'hxx) err_cnt = err_cnt + 1;\n"
+      "    if (o_expl !== 8'hxx) err_cnt = err_cnt + 1;\n"
+      "    // Edge 1: update only r[35:26]; r[14:9] and r[7:4] remain X.\n"
+      "    wr_hi = 1; #5; clk = 1; #5; clk = 0; wr_hi = 0;\n"
+      "    if (o_star !== 8'hxx) err_cnt = err_cnt + 1;\n"
+      "    if (o_expl !== 8'hxx) err_cnt = err_cnt + 1;\n"
+      "    // Edge 2: now update r[14:9] and r[7:4] -> both blocks must fire.\n"
+      "    wr_lo = 1; #5; clk = 1; #5; clk = 0; wr_lo = 0;\n"
+      "    if (o_star !== 8'hA4) err_cnt = err_cnt + 1;\n"
+      "    if (o_expl !== 8'h5C) err_cnt = err_cnt + 1;\n"
+      "    done = 1;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast = opt_get_int(OPT_ISLAND_FAST);
+
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, strlen(src), loc_file_ref("test_slice_sens.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t m;
+   while ((m = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), m);
+      vlog_check(m);
+      fail_if_errors();
+      vlog_simp(m);
+   }
+
+   for (int pass = 0; pass < 2; pass++) {
+      const bool use_core = (pass == 1);
+      opt_set_int(OPT_SV_ENGINE, use_core ? SV_ENGINE_CORE : SV_ENGINE_AUTO);
+      opt_set_int(OPT_RTL_ISLANDS, use_core ? RTL_ISLANDS_HIER : RTL_ISLANDS_OFF);
+      opt_set_int(OPT_ISLAND_FAST, use_core ? 1 : 0);
+
+      svcore_reset();
+      ident_t qual = ident_prefix(lib_name(lib_work()),
+                                  ident_new("top_slice_sens"), '.');
+      object_t *obj = lib_get_generic(lib_work(), qual, NULL);
+      ck_assert_ptr_nonnull(obj);
+
+      mir_context_t *mc = mir_context_new();
+      unit_registry_t *ur = unit_registry_new(mc);
+      jit_t *jit = jit_new(ur, mc);
+      rt_model_t *model = model_new(jit, NULL);
+      vpi_context_t *vpi = vpi_context_new();
+
+      object_t *tops[1] = { obj };
+      tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+      fail_if_errors();
+      ck_assert_ptr_nonnull(top);
+
+      if (use_core) {
+         core_design_t *cd = svcore_get_design();
+         ck_assert_ptr_nonnull(cd);
+         ck_assert_uint_eq(cd->regions.count, 1);
+         ck_assert(svcore_region_is_active(cd->regions.items[0]));
+      }
+
+      vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+      model_reset(model);
+      model_run(model, UINT64_MAX);
+      fail_if_errors();
+
+      tree_t top_blk = tree_stmt(top, 0);
+      ck_assert_uint_eq(read_u8_signal(model, top_blk, "done"), 1);
+      ck_assert_uint_eq(read_u8_signal(model, top_blk, "err_cnt"), 0);
+
+      model_free(model);
+      vpi_context_free(vpi);
+      jit_free(jit);
+      unit_registry_free(ur);
+      mir_context_free(mc);
+      svcore_reset();
+   }
+
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -3981,6 +4106,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_vlog_shift_rhs_x_and_2s_signed_lit);
    tcase_add_test(tc, test_svcore_fuzz_s2_multi_en_pulse_and_sel_viol);
    tcase_add_test(tc, test_svcore_astar_explicit_sens_and_reset_init);
+   tcase_add_test(tc, test_svcore_astar_static_slice_sens);
    suite_add_tcase(s, tc);
 
    return s;
