@@ -12132,17 +12132,17 @@ static void emit_multi_nba_pulse_ffs(flat_ctx_t *fc)
    free(seen_vert);
 }
 
-static void add_cutout_shell(core_region_t *r, tree_t block)
+static bool add_cutout_shell(core_region_t *r, hset_t *shell_set, tree_t block)
 {
-   for (unsigned i = 0; i < r->cutout_shells.count; i++) {
-      if (r->cutout_shells.items[i] == block)
-         return;
-   }
+   if (hset_contains(shell_set, block))
+      return false;
+   hset_insert(shell_set, block);
    APUSH(r->cutout_shells, block);
+   return true;
 }
 
 static void wire_cutout_children(flat_ctx_t *fc, blk_node_t *root_bn,
-                                 blk_node_t *bn)
+                                 blk_node_t *bn, hset_t *shell_set)
 {
    core_region_t *r = fc->r;
    blk_env_t *penv = hash_get(fc->bn_to_env, bn);
@@ -12150,13 +12150,15 @@ static void wire_cutout_children(flat_ctx_t *fc, blk_node_t *root_bn,
    for (unsigned ci = 0; ci < bn->children.count; ci++) {
       blk_node_t *ch = bn->children.items[ci];
       if (ch->region_id == r->id) {
-         wire_cutout_children(fc, root_bn, ch);
+         wire_cutout_children(fc, root_bn, ch, shell_set);
          continue;
       }
 
       // Cut-out child boundary: record ancestor shells up to root_bn
-      for (blk_node_t *anc = bn; anc != NULL && anc != root_bn; anc = anc->parent)
-         add_cutout_shell(r, anc->block);
+      for (blk_node_t *anc = bn; anc != NULL && anc != root_bn; anc = anc->parent) {
+         if (!add_cutout_shell(r, shell_set, anc->block))
+            break;
+      }
 
       core_cutout_t co = {
          .block     = ch->block,
@@ -12360,16 +12362,20 @@ static void collect_obs_blocks_walk(core_region_t *r, blk_node_t *bn,
 }
 
 static void emit_obs_blocks_walk(core_region_t *r, blk_node_t *root_bn,
-                                 blk_node_t *bn, hset_t *need_obs)
+                                 blk_node_t *bn, hset_t *need_obs,
+                                 hset_t *shell_set)
 {
    if (bn->region_id != r->id)
       return;
    if (hset_contains(need_obs, bn)) {
       if (bn != root_bn) {
-         add_cutout_shell(r, bn->block);
-         for (blk_node_t *anc = bn->parent;
-              anc != NULL && anc != root_bn; anc = anc->parent)
-            add_cutout_shell(r, anc->block);
+         if (add_cutout_shell(r, shell_set, bn->block)) {
+            for (blk_node_t *anc = bn->parent;
+                 anc != NULL && anc != root_bn; anc = anc->parent) {
+               if (!add_cutout_shell(r, shell_set, anc->block))
+                  break;
+            }
+         }
       }
       core_obs_block_t ob = {
          .block     = bn->block,
@@ -12392,29 +12398,35 @@ static void emit_obs_blocks_walk(core_region_t *r, blk_node_t *root_bn,
       APUSH(r->obs_blocks, ob);
    }
    for (unsigned i = 0; i < bn->children.count; i++)
-      emit_obs_blocks_walk(r, root_bn, bn->children.items[i], need_obs);
+      emit_obs_blocks_walk(r, root_bn, bn->children.items[i], need_obs,
+                           shell_set);
 }
 
-static void wire_observer_blocks(core_region_t *r, blk_node_t *root_bn)
+static void wire_observer_blocks(core_region_t *r, blk_node_t *root_bn,
+                                 hset_t *shell_set)
 {
    hset_t *need_obs = hset_new(16);
    collect_obs_blocks_walk(r, root_bn, need_obs);
-   emit_obs_blocks_walk(r, root_bn, root_bn, need_obs);
+   emit_obs_blocks_walk(r, root_bn, root_bn, need_obs, shell_set);
    hset_free(need_obs);
 }
 
 static void wire_mat_shells(build_index_t *idx, core_region_t *r,
-                            blk_node_t *root_bn)
+                            blk_node_t *root_bn, hset_t *shell_set)
 {
    for (unsigned i = 0; i < r->mat_nets.count; i++) {
       tree_t mb = r->mat_nets.items[i].block;
       if (mb == NULL || mb == root_bn->block)
          continue;
+      if (hset_contains(shell_set, mb))
+         continue;
       blk_node_t *mbn = hash_get(idx->block_map, mb);
       if (mbn == NULL)
          continue;
-      for (blk_node_t *anc = mbn; anc != NULL && anc != root_bn; anc = anc->parent)
-         add_cutout_shell(r, anc->block);
+      for (blk_node_t *anc = mbn; anc != NULL && anc != root_bn; anc = anc->parent) {
+         if (!add_cutout_shell(r, shell_set, anc->block))
+            break;
+      }
    }
 }
 
@@ -12454,14 +12466,12 @@ static core_region_t *flatten_region(build_index_t *idx, blk_node_t *root_bn,
    for (unsigned i = 0; i < r->outputs.count; i++)
       r->outputs.items[i] = core_net_find(r, r->outputs.items[i]);
 
-   // 2b. Wire ineligible cut-out child instances as boundary I/O / passthroughs
-   wire_cutout_children(&fc, root_bn, root_bn);
-
-   // 2c. Wire coexisting read-only observer blocks & their ancestor shells
-   wire_observer_blocks(r, root_bn);
-
-   // 2d. Ensure ancestor rt_scope_t shells exist for all materialised child nets
-   wire_mat_shells(idx, r, root_bn);
+   // 2b-2d. Wire cut-outs, observer blocks, and materialised ancestor shells
+   hset_t *shell_set = hset_new(64);
+   wire_cutout_children(&fc, root_bn, root_bn, shell_set);
+   wire_observer_blocks(r, root_bn, shell_set);
+   wire_mat_shells(idx, r, root_bn, shell_set);
+   hset_free(shell_set);
 
    // 3. Lower non-collapsed V_PORT_MAPs as continuous assignments
    for (unsigned i = 0; i < fc.port_assigns.count; i++) {

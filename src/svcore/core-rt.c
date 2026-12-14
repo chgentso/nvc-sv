@@ -1622,7 +1622,23 @@ struct _core_rt_region {
    uint8_t          *ff_bank_changed;
    A(uint32_t)       changed_ff_banks;
    uint8_t          *mem_changed;
+   uint8_t          *mem_dirty_all;
    A(uint32_t)       changed_mems;
+   A(uint64_t)       dirty_mem_elems;  // (mem_idx << 32) | addr
+
+   // Producer-indexed CSR lists for O(dirty_producers) output/mat publishing
+   bool              pub_index_ready;
+   uint32_t         *pub_pool;         // (idx << 1) | is_mat
+   uint32_t         *pub_step_off;
+   uint32_t         *pub_step_cnt;
+   uint32_t         *pub_ff_off;
+   uint32_t         *pub_ff_cnt;
+   uint32_t         *pub_in_off;
+   uint32_t         *pub_in_cnt;
+   uint32_t         *pub_mem_off;
+   uint32_t         *pub_mem_cnt;
+   uint32_t          pub_always_off;
+   uint32_t          pub_always_cnt;
 
    uint8_t          *prev_clk;
    uint8_t          *prev_rst;
@@ -3544,20 +3560,6 @@ static bool insert_bits_words(uint64_t *dst, uint32_t dst_nw,
    return changed;
 }
 
-static inline bool prod_is_dirty(const core_rt_region_t *reg,
-                                 uint32_t kind, uint32_t idx)
-{
-   switch ((core_prod_kind_t)kind) {
-   case CORE_PROD_ALWAYS: return true;
-   case CORE_PROD_CONST:  return false;
-   case CORE_PROD_STEP:   return core_smask_test(reg->ran_steps, idx, reg->smw);
-   case CORE_PROD_FF:     return reg->ff_bank_changed[idx] != 0;
-   case CORE_PROD_INPUT:  return reg->in_changed[idx] != 0;
-   case CORE_PROD_MEM:    return reg->mem_changed[idx] != 0;
-   }
-   return true;
-}
-
 static void clear_change_trackers(core_rt_region_t *reg)
 {
    reg->out_pub_dirty = false;
@@ -3569,9 +3571,367 @@ static void clear_change_trackers(core_rt_region_t *reg)
    for (unsigned i = 0; i < reg->changed_ff_banks.count; i++)
       reg->ff_bank_changed[reg->changed_ff_banks.items[i]] = 0;
    reg->changed_ff_banks.count = 0;
-   for (unsigned i = 0; i < reg->changed_mems.count; i++)
-      reg->mem_changed[reg->changed_mems.items[i]] = 0;
+   for (unsigned i = 0; i < reg->changed_mems.count; i++) {
+      const uint32_t mi = reg->changed_mems.items[i];
+      reg->mem_changed[mi] = 0;
+      reg->mem_dirty_all[mi] = 0;
+   }
    reg->changed_mems.count = 0;
+   reg->dirty_mem_elems.count = 0;
+}
+
+static inline bool publish_one_output(rt_model_t *m, core_rt_region_t *reg,
+                                      uint32_t i)
+{
+   const core_desc_view_t *d = &(reg->d);
+   const core_desc_io_t *io = &(d->outputs[i]);
+   if (io->slot == CORE_NO_SLOT || reg->out_sigs[i].sig == NULL)
+      return false;
+   const bool ts = reg->two_state_mode
+      || (io->flags & CORE_IO_TWO_STATE) != 0;
+   bool pub = false;
+   if (unlikely((io->flags & CORE_IO_WRITABLE) != 0)) {
+      const bool is_proc = (io->flags & CORE_IO_WR_PROC) != 0;
+      bool blocked = false;
+      pub = publish_ab_to_writable_signal(
+         m, reg->out_sigs[i].sig, reg->out_sigs[i].offset,
+         reg->state_a + io->slot, reg->state_b + io->slot,
+         io->width, io->nwords, ts, is_proc, &blocked);
+      if (unlikely(blocked && is_proc)) {
+         read_signal_to_ab(reg->out_sigs[i].sig, reg->out_sigs[i].offset,
+                           io->width, io->nwords, ts,
+                           reg->state_a + io->slot,
+                           reg->state_b + io->slot);
+         if (io->prod_kind == CORE_PROD_FF) {
+            const uint32_t bi = io->prod_idx;
+            set_ff_bank_dirty(reg, bi);
+            uint64_t any_b = 0;
+            for (uint32_t w = 0; w < io->nwords; w++)
+               any_b |= reg->state_b[io->slot + w];
+            if (any_b != 0) {
+               const core_desc_ff_bank_t *bk = &(d->ff_banks[bi]);
+               reg_unit_xbit_put(reg, reg->ff_cur_has_x, bi, bk->x_bit, true);
+               bump_xbit_b_epoch(reg, bk->x_bit);
+            }
+         }
+         else if (io->prod_kind == CORE_PROD_STEP && d->hdr->step_gating_ok)
+            core_smask_set(reg->dirty_steps, io->prod_idx, reg->smw);
+      }
+   }
+   else {
+      pub = publish_ab_to_signal(m, reg->out_sigs[i].sig,
+                                 reg->out_sigs[i].offset,
+                                 reg->state_a + io->slot,
+                                 reg->state_b + io->slot,
+                                 io->width, io->nwords, ts);
+   }
+   if (pub) {
+      if (unlikely(reg->mgr->in_reset)
+          && io->prod_kind != CORE_PROD_FF
+          && io->prod_kind != CORE_PROD_MEM)
+         model_svsim_init_event(m, reg->out_sigs[i].sig,
+                                (uint32_t)reg->out_sigs[i].offset,
+                                (int32_t)io->width);
+      reg->st_out_publishes++;
+      return true;
+   }
+   return false;
+}
+
+static inline bool publish_one_mat(rt_model_t *m, core_rt_region_t *reg,
+                                   uint32_t i, bool publish_all)
+{
+   const core_desc_view_t *d = &(reg->d);
+   const core_desc_mat_t *dm = &(d->mats[i]);
+   if ((dm->flags & CORE_MAT_WRITABLE) || reg->mat_is_alias[i])
+      return false;
+   rt_signal_t *sig = reg->mat_sigs[i].sig;
+   if (sig == NULL)
+      return false;
+   const int32_t base_off = reg->mat_sigs[i].offset;
+   const bool ts = reg->two_state_mode
+      || (dm->flags & CORE_MAT_TWO_STATE) != 0;
+
+   if (!(dm->flags & (CORE_MAT_IS_MEM | CORE_MAT_SCALARISED))) {
+      if (dm->slot == CORE_NO_SLOT)
+         return false;
+      if (dm->prod_kind == CORE_PROD_INPUT
+          && dm->prod_idx < d->hdr->n_inputs
+          && sig == reg->in_sigs[dm->prod_idx].sig
+          && base_off == reg->in_sigs[dm->prod_idx].offset)
+         return false;
+      if (publish_ab_to_signal(m, sig, base_off,
+                               reg->state_a + dm->slot,
+                               reg->state_b + dm->slot,
+                               dm->width, dm->nwords, ts)) {
+         if (unlikely(reg->mgr->in_reset)
+             && dm->prod_kind != CORE_PROD_FF
+             && dm->prod_kind != CORE_PROD_MEM)
+            model_svsim_init_event(m, sig, (uint32_t)base_off,
+                                   (int32_t)dm->width);
+         reg->st_out_publishes++;
+         return true;
+      }
+      return false;
+   }
+   else if (dm->flags & CORE_MAT_IS_MEM) {
+      const uint32_t mi = dm->slot;
+      const uint32_t stride = dm->nwords;
+      const bool down = (dm->flags & CORE_MAT_MEM_DOWN) != 0;
+      bool any = false;
+      if (!publish_all && !reg->mem_dirty_all[mi]) {
+         for (unsigned k = 0; k < reg->dirty_mem_elems.count; k++) {
+            const uint64_t de = reg->dirty_mem_elems.items[k];
+            if ((uint32_t)(de >> 32) != mi)
+               continue;
+            const uint32_t e = (uint32_t)de;
+            if (e >= dm->nelems)
+               continue;
+            const uint32_t sig_e = down ? (dm->nelems - 1u - e) : e;
+            const uint64_t *ea = reg->mem_a[mi] + (size_t)e * stride;
+            const uint64_t *eb = reg->mem_b[mi] + (size_t)e * stride;
+            if (publish_ab_to_signal(m, sig, base_off + (int32_t)(sig_e * dm->width),
+                                     ea, eb, dm->width, stride, ts)) {
+               reg->st_out_publishes++;
+               any = true;
+            }
+         }
+         return any;
+      }
+      for (uint32_t e = 0; e < dm->nelems; e++) {
+         const uint32_t sig_e = down ? (dm->nelems - 1u - e) : e;
+         const uint64_t *ea = reg->mem_a[mi] + (size_t)e * stride;
+         const uint64_t *eb = reg->mem_b[mi] + (size_t)e * stride;
+         if (publish_ab_to_signal(m, sig, base_off + (int32_t)(sig_e * dm->width),
+                                  ea, eb, dm->width, stride, ts)) {
+            reg->st_out_publishes++;
+            any = true;
+         }
+      }
+      return any;
+   }
+   else if (dm->flags & CORE_MAT_SCALARISED) {
+      const bool down = (dm->flags & CORE_MAT_MEM_DOWN) != 0;
+      bool any = false;
+      for (uint32_t e = 0; e < dm->nelems; e++) {
+         const uint32_t sl = d->u32_pool[dm->slot_pool_off + e];
+         if (sl == CORE_NO_SLOT)
+            continue;
+         const uint32_t sig_e = down ? (dm->nelems - 1u - e) : e;
+         if (publish_ab_to_signal(m, sig, base_off + (int32_t)(sig_e * dm->width),
+                                  reg->state_a + sl, reg->state_b + sl,
+                                  dm->width, dm->nwords, ts)) {
+            reg->st_out_publishes++;
+            any = true;
+         }
+      }
+      return any;
+   }
+   return false;
+}
+
+static inline bool publish_pub_slice(rt_model_t *m, core_rt_region_t *reg,
+                                     uint32_t off, uint32_t cnt)
+{
+   bool any = false;
+   const uint32_t *pool = reg->pub_pool + off;
+   for (uint32_t k = 0; k < cnt; k++) {
+      const uint32_t code = pool[k];
+      if (code & 1u)
+         any |= publish_one_mat(m, reg, code >> 1, false);
+      else
+         any |= publish_one_output(m, reg, code >> 1);
+   }
+   return any;
+}
+
+static void build_pub_index(core_rt_region_t *reg)
+{
+   const core_desc_view_t *d = &(reg->d);
+   const core_desc_hdr_t *h = d->hdr;
+
+   free(reg->pub_pool);
+   free(reg->pub_step_off);
+   free(reg->pub_step_cnt);
+   free(reg->pub_ff_off);
+   free(reg->pub_ff_cnt);
+   free(reg->pub_in_off);
+   free(reg->pub_in_cnt);
+   free(reg->pub_mem_off);
+   free(reg->pub_mem_cnt);
+
+   reg->pub_step_off = xcalloc_array(MAX(1u, h->n_steps), sizeof(uint32_t));
+   reg->pub_step_cnt = xcalloc_array(MAX(1u, h->n_steps), sizeof(uint32_t));
+   reg->pub_ff_off   = xcalloc_array(MAX(1u, h->n_ff_banks), sizeof(uint32_t));
+   reg->pub_ff_cnt   = xcalloc_array(MAX(1u, h->n_ff_banks), sizeof(uint32_t));
+   reg->pub_in_off   = xcalloc_array(MAX(1u, h->n_inputs), sizeof(uint32_t));
+   reg->pub_in_cnt   = xcalloc_array(MAX(1u, h->n_inputs), sizeof(uint32_t));
+   reg->pub_mem_off  = xcalloc_array(MAX(1u, h->n_mems), sizeof(uint32_t));
+   reg->pub_mem_cnt  = xcalloc_array(MAX(1u, h->n_mems), sizeof(uint32_t));
+   reg->pub_always_off = 0;
+   reg->pub_always_cnt = 0;
+
+   uint32_t total = 0;
+
+   // Pass 1: count active publishable items per producer
+   for (uint32_t i = 0; i < h->n_outputs; i++) {
+      const core_desc_io_t *io = &(d->outputs[i]);
+      if (io->slot == CORE_NO_SLOT || reg->out_sigs[i].sig == NULL)
+         continue;
+      switch ((core_prod_kind_t)io->prod_kind) {
+      case CORE_PROD_CONST:  break;
+      case CORE_PROD_STEP:
+         if (io->prod_idx < h->n_steps) { reg->pub_step_cnt[io->prod_idx]++; total++; }
+         break;
+      case CORE_PROD_FF:
+         if (io->prod_idx < h->n_ff_banks) { reg->pub_ff_cnt[io->prod_idx]++; total++; }
+         break;
+      case CORE_PROD_INPUT:
+         if (io->prod_idx < h->n_inputs) { reg->pub_in_cnt[io->prod_idx]++; total++; }
+         break;
+      case CORE_PROD_MEM:
+         if (io->prod_idx < h->n_mems) { reg->pub_mem_cnt[io->prod_idx]++; total++; }
+         break;
+      case CORE_PROD_ALWAYS:
+         reg->pub_always_cnt++; total++;
+         break;
+      }
+   }
+
+   for (uint32_t i = 0; i < h->n_mats; i++) {
+      const core_desc_mat_t *dm = &(d->mats[i]);
+      if ((dm->flags & CORE_MAT_WRITABLE) || reg->mat_is_alias[i])
+         continue;
+      rt_signal_t *sig = reg->mat_sigs[i].sig;
+      if (sig == NULL)
+         continue;
+      if (!(dm->flags & (CORE_MAT_IS_MEM | CORE_MAT_SCALARISED))) {
+         if (dm->slot == CORE_NO_SLOT)
+            continue;
+         if (dm->prod_kind == CORE_PROD_INPUT
+             && dm->prod_idx < h->n_inputs
+             && sig == reg->in_sigs[dm->prod_idx].sig
+             && reg->mat_sigs[i].offset == reg->in_sigs[dm->prod_idx].offset)
+            continue;
+      }
+      switch ((core_prod_kind_t)dm->prod_kind) {
+      case CORE_PROD_CONST:  break;
+      case CORE_PROD_STEP:
+         if (dm->prod_idx < h->n_steps) { reg->pub_step_cnt[dm->prod_idx]++; total++; }
+         break;
+      case CORE_PROD_FF:
+         if (dm->prod_idx < h->n_ff_banks) { reg->pub_ff_cnt[dm->prod_idx]++; total++; }
+         break;
+      case CORE_PROD_INPUT:
+         if (dm->prod_idx < h->n_inputs) { reg->pub_in_cnt[dm->prod_idx]++; total++; }
+         break;
+      case CORE_PROD_MEM:
+         if (dm->prod_idx < h->n_mems) { reg->pub_mem_cnt[dm->prod_idx]++; total++; }
+         break;
+      case CORE_PROD_ALWAYS:
+         reg->pub_always_cnt++; total++;
+         break;
+      }
+   }
+
+   reg->pub_pool = xmalloc_array(MAX(1u, total), sizeof(uint32_t));
+   uint32_t cur = 0;
+   for (uint32_t i = 0; i < h->n_steps; i++) {
+      reg->pub_step_off[i] = cur;
+      cur += reg->pub_step_cnt[i];
+      reg->pub_step_cnt[i] = 0;
+   }
+   for (uint32_t i = 0; i < h->n_ff_banks; i++) {
+      reg->pub_ff_off[i] = cur;
+      cur += reg->pub_ff_cnt[i];
+      reg->pub_ff_cnt[i] = 0;
+   }
+   for (uint32_t i = 0; i < h->n_inputs; i++) {
+      reg->pub_in_off[i] = cur;
+      cur += reg->pub_in_cnt[i];
+      reg->pub_in_cnt[i] = 0;
+   }
+   for (uint32_t i = 0; i < h->n_mems; i++) {
+      reg->pub_mem_off[i] = cur;
+      cur += reg->pub_mem_cnt[i];
+      reg->pub_mem_cnt[i] = 0;
+   }
+   reg->pub_always_off = cur;
+   reg->pub_always_cnt = 0;
+
+   // Pass 2: populate CSR pool
+   for (uint32_t i = 0; i < h->n_outputs; i++) {
+      const core_desc_io_t *io = &(d->outputs[i]);
+      if (io->slot == CORE_NO_SLOT || reg->out_sigs[i].sig == NULL)
+         continue;
+      const uint32_t code = (i << 1);
+      switch ((core_prod_kind_t)io->prod_kind) {
+      case CORE_PROD_CONST:  break;
+      case CORE_PROD_STEP:
+         if (io->prod_idx < h->n_steps)
+            reg->pub_pool[reg->pub_step_off[io->prod_idx] + reg->pub_step_cnt[io->prod_idx]++] = code;
+         break;
+      case CORE_PROD_FF:
+         if (io->prod_idx < h->n_ff_banks)
+            reg->pub_pool[reg->pub_ff_off[io->prod_idx] + reg->pub_ff_cnt[io->prod_idx]++] = code;
+         break;
+      case CORE_PROD_INPUT:
+         if (io->prod_idx < h->n_inputs)
+            reg->pub_pool[reg->pub_in_off[io->prod_idx] + reg->pub_in_cnt[io->prod_idx]++] = code;
+         break;
+      case CORE_PROD_MEM:
+         if (io->prod_idx < h->n_mems)
+            reg->pub_pool[reg->pub_mem_off[io->prod_idx] + reg->pub_mem_cnt[io->prod_idx]++] = code;
+         break;
+      case CORE_PROD_ALWAYS:
+         reg->pub_pool[reg->pub_always_off + reg->pub_always_cnt++] = code;
+         break;
+      }
+   }
+
+   for (uint32_t i = 0; i < h->n_mats; i++) {
+      const core_desc_mat_t *dm = &(d->mats[i]);
+      if ((dm->flags & CORE_MAT_WRITABLE) || reg->mat_is_alias[i])
+         continue;
+      rt_signal_t *sig = reg->mat_sigs[i].sig;
+      if (sig == NULL)
+         continue;
+      if (!(dm->flags & (CORE_MAT_IS_MEM | CORE_MAT_SCALARISED))) {
+         if (dm->slot == CORE_NO_SLOT)
+            continue;
+         if (dm->prod_kind == CORE_PROD_INPUT
+             && dm->prod_idx < h->n_inputs
+             && sig == reg->in_sigs[dm->prod_idx].sig
+             && reg->mat_sigs[i].offset == reg->in_sigs[dm->prod_idx].offset)
+            continue;
+      }
+      const uint32_t code = (i << 1) | 1u;
+      switch ((core_prod_kind_t)dm->prod_kind) {
+      case CORE_PROD_CONST:  break;
+      case CORE_PROD_STEP:
+         if (dm->prod_idx < h->n_steps)
+            reg->pub_pool[reg->pub_step_off[dm->prod_idx] + reg->pub_step_cnt[dm->prod_idx]++] = code;
+         break;
+      case CORE_PROD_FF:
+         if (dm->prod_idx < h->n_ff_banks)
+            reg->pub_pool[reg->pub_ff_off[dm->prod_idx] + reg->pub_ff_cnt[dm->prod_idx]++] = code;
+         break;
+      case CORE_PROD_INPUT:
+         if (dm->prod_idx < h->n_inputs)
+            reg->pub_pool[reg->pub_in_off[dm->prod_idx] + reg->pub_in_cnt[dm->prod_idx]++] = code;
+         break;
+      case CORE_PROD_MEM:
+         if (dm->prod_idx < h->n_mems)
+            reg->pub_pool[reg->pub_mem_off[dm->prod_idx] + reg->pub_mem_cnt[dm->prod_idx]++] = code;
+         break;
+      case CORE_PROD_ALWAYS:
+         reg->pub_pool[reg->pub_always_off + reg->pub_always_cnt++] = code;
+         break;
+      }
+   }
+
+   reg->has_always_out = (reg->pub_always_cnt > 0);
+   reg->pub_index_ready = true;
 }
 
 static bool publish_region_outputs(rt_model_t *m, core_rt_region_t *reg,
@@ -3583,127 +3943,50 @@ static bool publish_region_outputs(rt_model_t *m, core_rt_region_t *reg,
    const core_desc_view_t *d = &(reg->d);
    bool any = false;
 
-   for (uint32_t i = 0; i < d->hdr->n_outputs; i++) {
-      const core_desc_io_t *io = &(d->outputs[i]);
-      if (io->slot == CORE_NO_SLOT || reg->out_sigs[i].sig == NULL)
-         continue;
-      if (!publish_all && !prod_is_dirty(reg, io->prod_kind, io->prod_idx))
-         continue;
-      const bool ts = reg->two_state_mode
-         || (io->flags & CORE_IO_TWO_STATE) != 0;
-      bool pub = false;
-      if (unlikely((io->flags & CORE_IO_WRITABLE) != 0)) {
-         const bool is_proc = (io->flags & CORE_IO_WR_PROC) != 0;
-         bool blocked = false;
-         pub = publish_ab_to_writable_signal(
-            m, reg->out_sigs[i].sig, reg->out_sigs[i].offset,
-            reg->state_a + io->slot, reg->state_b + io->slot,
-            io->width, io->nwords, ts, is_proc, &blocked);
-         if (unlikely(blocked && is_proc)) {
-            read_signal_to_ab(reg->out_sigs[i].sig, reg->out_sigs[i].offset,
-                              io->width, io->nwords, ts,
-                              reg->state_a + io->slot,
-                              reg->state_b + io->slot);
-            if (io->prod_kind == CORE_PROD_FF) {
-               const uint32_t bi = io->prod_idx;
-               set_ff_bank_dirty(reg, bi);
-               uint64_t any_b = 0;
-               for (uint32_t w = 0; w < io->nwords; w++)
-                  any_b |= reg->state_b[io->slot + w];
-               if (any_b != 0) {
-                  const core_desc_ff_bank_t *bk = &(d->ff_banks[bi]);
-                  reg_unit_xbit_put(reg, reg->ff_cur_has_x, bi, bk->x_bit, true);
-                  bump_xbit_b_epoch(reg, bk->x_bit);
-               }
-            }
-            else if (io->prod_kind == CORE_PROD_STEP && d->hdr->step_gating_ok)
-               core_smask_set(reg->dirty_steps, io->prod_idx, reg->smw);
+   if (likely(!publish_all && reg->pub_index_ready)) {
+      const uint32_t smw = reg->smw;
+      const uint32_t nsteps = d->hdr->n_steps;
+      for (uint32_t w = 0; w < smw; w++) {
+         uint64_t bits = reg->ran_steps[w];
+         while (bits != 0) {
+            const uint32_t si = w * 64u + (uint32_t)__builtin_ctzll(bits);
+            bits &= bits - 1u;
+            if (likely(si < nsteps) && reg->pub_step_cnt[si] > 0)
+               any |= publish_pub_slice(m, reg, reg->pub_step_off[si],
+                                        reg->pub_step_cnt[si]);
          }
       }
-      else {
-         pub = publish_ab_to_signal(m, reg->out_sigs[i].sig,
-                                    reg->out_sigs[i].offset,
-                                    reg->state_a + io->slot,
-                                    reg->state_b + io->slot,
-                                    io->width, io->nwords, ts);
+      for (unsigned k = 0; k < reg->changed_ff_banks.count; k++) {
+         const uint32_t b = reg->changed_ff_banks.items[k];
+         if (reg->pub_ff_cnt[b] > 0)
+            any |= publish_pub_slice(m, reg, reg->pub_ff_off[b],
+                                     reg->pub_ff_cnt[b]);
       }
-      if (pub) {
-         if (unlikely(reg->mgr->in_reset)
-             && io->prod_kind != CORE_PROD_FF
-             && io->prod_kind != CORE_PROD_MEM)
-            model_svsim_init_event(m, reg->out_sigs[i].sig,
-                                   (uint32_t)reg->out_sigs[i].offset,
-                                   (int32_t)io->width);
-         reg->st_out_publishes++;
-         any = true;
+      for (unsigned k = 0; k < reg->changed_ins.count; k++) {
+         const uint32_t ii = reg->changed_ins.items[k];
+         if (reg->pub_in_cnt[ii] > 0)
+            any |= publish_pub_slice(m, reg, reg->pub_in_off[ii],
+                                     reg->pub_in_cnt[ii]);
       }
+      for (unsigned k = 0; k < reg->changed_mems.count; k++) {
+         const uint32_t mi = reg->changed_mems.items[k];
+         if (reg->pub_mem_cnt[mi] > 0)
+            any |= publish_pub_slice(m, reg, reg->pub_mem_off[mi],
+                                     reg->pub_mem_cnt[mi]);
+      }
+      if (unlikely(reg->pub_always_cnt > 0))
+         any |= publish_pub_slice(m, reg, reg->pub_always_off,
+                                  reg->pub_always_cnt);
+
+      clear_change_trackers(reg);
+      return any;
    }
 
-   for (uint32_t i = 0; i < d->hdr->n_mats; i++) {
-      const core_desc_mat_t *dm = &(d->mats[i]);
-      if ((dm->flags & CORE_MAT_WRITABLE) || reg->mat_is_alias[i])
-         continue;
-      rt_signal_t *sig = reg->mat_sigs[i].sig;
-      if (sig == NULL)
-         continue;
-      if (!publish_all && !prod_is_dirty(reg, dm->prod_kind, dm->prod_idx))
-         continue;
-      const int32_t base_off = reg->mat_sigs[i].offset;
-      const bool ts = reg->two_state_mode
-         || (dm->flags & CORE_MAT_TWO_STATE) != 0;
+   for (uint32_t i = 0; i < d->hdr->n_outputs; i++)
+      any |= publish_one_output(m, reg, i);
 
-      if (!(dm->flags & (CORE_MAT_IS_MEM | CORE_MAT_SCALARISED))) {
-         if (dm->slot == CORE_NO_SLOT)
-            continue;
-         if (dm->prod_kind == CORE_PROD_INPUT
-             && dm->prod_idx < d->hdr->n_inputs
-             && sig == reg->in_sigs[dm->prod_idx].sig
-             && base_off == reg->in_sigs[dm->prod_idx].offset)
-            continue;
-         if (publish_ab_to_signal(m, sig, base_off,
-                                  reg->state_a + dm->slot,
-                                  reg->state_b + dm->slot,
-                                  dm->width, dm->nwords, ts)) {
-            if (unlikely(reg->mgr->in_reset)
-                && dm->prod_kind != CORE_PROD_FF
-                && dm->prod_kind != CORE_PROD_MEM)
-               model_svsim_init_event(m, sig, (uint32_t)base_off,
-                                      (int32_t)dm->width);
-            reg->st_out_publishes++;
-            any = true;
-         }
-      }
-      else if (dm->flags & CORE_MAT_IS_MEM) {
-         const uint32_t mi = dm->slot;
-         const uint32_t stride = dm->nwords;
-         const bool down = (dm->flags & CORE_MAT_MEM_DOWN) != 0;
-         for (uint32_t e = 0; e < dm->nelems; e++) {
-            const uint32_t sig_e = down ? (dm->nelems - 1u - e) : e;
-            const uint64_t *ea = reg->mem_a[mi] + (size_t)e * stride;
-            const uint64_t *eb = reg->mem_b[mi] + (size_t)e * stride;
-            if (publish_ab_to_signal(m, sig, base_off + (int32_t)(sig_e * dm->width),
-                                     ea, eb, dm->width, stride, ts)) {
-               reg->st_out_publishes++;
-               any = true;
-            }
-         }
-      }
-      else if (dm->flags & CORE_MAT_SCALARISED) {
-         const bool down = (dm->flags & CORE_MAT_MEM_DOWN) != 0;
-         for (uint32_t e = 0; e < dm->nelems; e++) {
-            const uint32_t sl = d->u32_pool[dm->slot_pool_off + e];
-            if (sl == CORE_NO_SLOT)
-               continue;
-            const uint32_t sig_e = down ? (dm->nelems - 1u - e) : e;
-            if (publish_ab_to_signal(m, sig, base_off + (int32_t)(sig_e * dm->width),
-                                     reg->state_a + sl, reg->state_b + sl,
-                                     dm->width, dm->nwords, ts)) {
-               reg->st_out_publishes++;
-               any = true;
-            }
-         }
-      }
-   }
+   for (uint32_t i = 0; i < d->hdr->n_mats; i++)
+      any |= publish_one_mat(m, reg, i, true);
 
    clear_change_trackers(reg);
    return any;
@@ -3852,6 +4135,7 @@ void *x_svcore_register(const void *desc_blob, size_t size)
    }
    reg->ff_bank_changed = xcalloc_array(MAX(1u, h->n_ff_banks), 1);
    reg->mem_changed     = xcalloc_array(MAX(1u, h->n_mems), 1);
+   reg->mem_dirty_all   = xcalloc_array(MAX(1u, h->n_mems), 1);
    reg->mw_bank_dirty   = xcalloc_array(MAX(1u, h->n_mw_banks), 1);
    reg->mw_bank_last_en = xcalloc_array(MAX(1u, h->n_mw_banks), 1);
    reg->mw_bank_pending = xcalloc_array(MAX(1u, h->n_mw_banks), 1);
@@ -4615,6 +4899,8 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
          hset_free(pub_sigs);
       }
 
+      build_pub_index(reg);
+
       // Identify pure 1-bit clock inputs for idle-region fast-skip
       reg->in_clk_dom_pool.count = 0;
       memset(reg->in_pure_clk, 0, MAX(1u, h->n_inputs));
@@ -5246,10 +5532,22 @@ static bool commit_mw_bank(core_rt_region_t *reg, uint32_t mb_i, bool was_4s,
          reg->st_memwr_commits++;
          if (wrote_chg) {
             bank_changed = true;
-            if (reg->has_mem_out && !reg->mem_changed[mw->mem_idx]) {
-               reg->mem_changed[mw->mem_idx] = 1;
-               APUSH(reg->changed_mems, mw->mem_idx);
-               reg->out_pub_dirty = true;
+            if (reg->has_mem_out) {
+               if (!reg->mem_changed[mw->mem_idx]) {
+                  reg->mem_changed[mw->mem_idx] = 1;
+                  APUSH(reg->changed_mems, mw->mem_idx);
+                  reg->out_pub_dirty = true;
+               }
+               if (!reg->mem_dirty_all[mw->mem_idx]) {
+                  if (reg->dirty_mem_elems.count < 256u) {
+                     const uint64_t de = ((uint64_t)mw->mem_idx << 32)
+                        | (uint32_t)addr;
+                     APUSH(reg->dirty_mem_elems, de);
+                  }
+                  else {
+                     reg->mem_dirty_all[mw->mem_idx] = 1;
+                  }
+               }
             }
          }
       }
@@ -5942,7 +6240,18 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
       free(reg->ff_bank_changed);
       ACLEAR(reg->changed_ff_banks);
       free(reg->mem_changed);
+      free(reg->mem_dirty_all);
       ACLEAR(reg->changed_mems);
+      ACLEAR(reg->dirty_mem_elems);
+      free(reg->pub_pool);
+      free(reg->pub_step_off);
+      free(reg->pub_step_cnt);
+      free(reg->pub_ff_off);
+      free(reg->pub_ff_cnt);
+      free(reg->pub_in_off);
+      free(reg->pub_in_cnt);
+      free(reg->pub_mem_off);
+      free(reg->pub_mem_cnt);
       free(reg->in_sigs);
       free(reg->in_refs);
       free(reg->in_watches);
