@@ -403,6 +403,7 @@ typedef struct _blk_node {
    hset_t           *dyn_wr_mems;    // 1D unpacked vars written with dynamic index
    hset_t           *mat_decls;      // Hierarchically read from outside region
    hset_t           *ext_wr_decls;   // Hierarchically written from outside
+   hset_t           *forced_decls;   // Local decls targeted by force/release
    int32_t           region_id;      // -1 if not in any region
 } blk_node_t;
 
@@ -807,6 +808,91 @@ static bool is_uvm_hdl_dpi(vlog_node_t subr)
    return strncmp(cname, "uvm_hdl_", 8) == 0;
 }
 
+static void record_forced_target(blk_node_t *bn, vlog_node_t expr)
+{
+   if (expr == NULL)
+      return;
+   switch (vlog_kind(expr)) {
+   case V_REF:
+      if (vlog_has_ref(expr)) {
+         vlog_node_t d = canonical_decl(vlog_ref(expr));
+         blk_node_t *owner = blk_find_decl_owner(bn, d);
+         if (owner != NULL) {
+            if (owner->forced_decls == NULL)
+               owner->forced_decls = hset_new(8);
+            hset_insert(owner->forced_decls, d);
+         }
+      }
+      return;
+   case V_BIT_SELECT:
+   case V_PART_SELECT:
+   case V_MEMBER_REF:
+      record_forced_target(bn, vlog_value(expr));
+      return;
+   case V_CONCAT:
+      for (unsigned i = 0; i < vlog_params(expr); i++)
+         record_forced_target(bn, vlog_param(expr, i));
+      return;
+   default:
+      return;
+   }
+}
+
+static bool expr_touches_forced(blk_node_t *bn, vlog_node_t expr)
+{
+   if (expr == NULL)
+      return false;
+   switch (vlog_kind(expr)) {
+   case V_REF:
+      if (vlog_has_ref(expr)) {
+         vlog_node_t d = canonical_decl(vlog_ref(expr));
+         blk_node_t *owner = blk_find_decl_owner(bn, d);
+         return owner != NULL && owner->forced_decls != NULL
+            && hset_contains(owner->forced_decls, d);
+      }
+      return false;
+   case V_BIT_SELECT:
+   case V_PART_SELECT:
+   case V_MEMBER_REF:
+      return expr_touches_forced(bn, vlog_value(expr));
+   case V_CONCAT:
+      for (unsigned i = 0; i < vlog_params(expr); i++) {
+         if (expr_touches_forced(bn, vlog_param(expr, i)))
+            return true;
+      }
+      return false;
+   default:
+      return false;
+   }
+}
+
+static void propagate_forced_ports(blk_node_t *bn)
+{
+   for (unsigned ci = 0; ci < bn->children.count; ci++) {
+      blk_node_t *ch = bn->children.items[ci];
+      if (!ch->is_gen) {
+         const unsigned bdecls = tree_decls(ch->block);
+         for (unsigned j = 0; j < bdecls; j++) {
+            tree_t td = tree_decl(ch->block, j);
+            if (tree_kind(td) != T_VERILOG)
+               continue;
+            vlog_node_t pm = tree_vlog(td);
+            if (vlog_kind(pm) != V_PORT_MAP || !vlog_has_value(pm)
+                || !vlog_has_ref(pm))
+               continue;
+            if (expr_touches_forced(bn, vlog_value(pm))) {
+               blk_disqualify(ch, "forced port net");
+               vlog_node_t fd = canonical_decl(vlog_ref(pm));
+               if (ch->forced_decls == NULL)
+                  ch->forced_decls = hset_new(8);
+               hset_insert(ch->forced_decls, fd);
+            }
+         }
+      }
+      propagate_forced_ports(ch);
+   }
+}
+
 static void scan_hrefs_node(build_index_t *idx, blk_node_t *bn,
                             vlog_node_t v, bool lhs_write)
 {
@@ -836,8 +922,10 @@ static void scan_hrefs_node(build_index_t *idx, blk_node_t *bn,
 
    case V_FORCE:
    case V_RELEASE:
-      if (vlog_has_target(v))
+      if (vlog_has_target(v)) {
+         record_forced_target(bn, vlog_target(v));
          scan_hrefs_node(idx, bn, vlog_target(v), true);
+      }
       if (vlog_has_value(v))
          scan_hrefs_node(idx, bn, vlog_value(v), false);
       return;
@@ -9003,6 +9091,10 @@ core_design_t *svcore_build_regions(tree_t top)
    if (idx.has_uvm_hdl)
       goto cleanup;
 
+   // Propagate local force/release targets across child port boundaries
+   for (unsigned i = 0; i < idx.roots.count; i++)
+      propagate_forced_ports(idx.roots.items[i]);
+
    // Phase 2: Local eligibility check + bottom-up subtree eligibility
    for (unsigned i = 0; i < idx.all_blocks.count; i++)
       check_block_local_eligibility(&idx, idx.all_blocks.items[i]);
@@ -9065,6 +9157,7 @@ core_design_t *svcore_build_regions(tree_t top)
       if (bn->dyn_wr_mems != NULL) hset_free(bn->dyn_wr_mems);
       if (bn->mat_decls != NULL) hset_free(bn->mat_decls);
       if (bn->ext_wr_decls != NULL) hset_free(bn->ext_wr_decls);
+      if (bn->forced_decls != NULL) hset_free(bn->forced_decls);
       free(bn);
    }
    ACLEAR(idx.all_blocks);
