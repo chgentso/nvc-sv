@@ -2617,6 +2617,12 @@ typedef struct {
 } ssa_state_t;
 
 typedef struct {
+   int32_t     net_id;
+   vlog_node_t stmt;
+   tree_t      block;
+} explicit_sens_uncov_t;
+
+typedef struct {
    build_index_t   *idx;
    core_region_t   *r;
    hash_t          *bn_to_env;      // blk_node_t * -> blk_env_t *
@@ -2646,9 +2652,10 @@ typedef struct {
    int32_t          override_val_v; // -1 if inactive
 
    // Tracking explicit RHS reads before write in combinational always blocks
-   bool                 in_comb_always;
-   A(int32_t)           comb_rbw_nets;
-   A(comb_sens_slice_t) comb_sens_slices;
+   bool                     in_comb_always;
+   A(int32_t)               comb_rbw_nets;
+   A(comb_sens_slice_t)     comb_sens_slices;
+   A(explicit_sens_uncov_t) explicit_sens_uncov;
 
    // Multi-NBA pulse expressions (materialized only if feeding an always-@*)
    A(multi_nba_pulse_t) multi_nba_pulses;
@@ -7009,8 +7016,7 @@ static void lower_always_comb(flat_ctx_t *fc, blk_env_t *env,
                      .bit_lo    = 0,
                      .bit_width = snet->width,
                   };
-                  if (orig_v != v && all_static && !snet->is_mem
-                      && !(snet->flags & CORE_NET_INPUT)) {
+                  if (orig_v != v && all_static && !snet->is_mem) {
                      const int32_t ev_v = lower_select_read(fc, env, NULL, orig_v);
                      if (ev_v >= 0) {
                         const core_vert_t *bv = &(fc->r->verts.items[ev_v]);
@@ -7036,6 +7042,40 @@ static void lower_always_comb(flat_ctx_t *fc, blk_env_t *env,
                      APUSH(sens_slices, sl);
                }
             }
+         }
+      }
+
+      // An explicit always @(sens_list) whose body reads a net/slice outside
+      // its sensitivity list is not a pure combinational function (e.g.
+      // always @(a[1]) y = a[0]): eject cleanly to islands/svsim.
+      for (unsigned k = 0; k < fc->comb_sens_slices.count; k++) {
+         const comb_sens_slice_t rsl = fc->comb_sens_slices.items[k];
+         bool written = false;
+         for (unsigned i = 0; i < ssa.binds.count; i++) {
+            if (ssa.binds.items[i].written
+                && ssa.binds.items[i].target_id == rsl.net_id) {
+               written = true;
+               break;
+            }
+         }
+         if (written)
+            continue;
+         bool covered = false;
+         for (unsigned j = 0; j < sens_slices.count; j++) {
+            const comb_sens_slice_t *o = &(sens_slices.items[j]);
+            if (o->net_id == rsl.net_id && o->bit_lo <= rsl.bit_lo
+                && o->bit_lo + o->bit_width >= rsl.bit_lo + rsl.bit_width) {
+               covered = true;
+               break;
+            }
+         }
+         if (!covered) {
+            explicit_sens_uncov_t u = {
+               .net_id = rsl.net_id,
+               .stmt   = stmts->count > 0 ? stmts->items[0] : NULL,
+               .block  = env->bn->block,
+            };
+            APUSH(fc->explicit_sens_uncov, u);
          }
       }
    }
@@ -9076,6 +9116,29 @@ static core_region_t *flatten_region(build_index_t *idx, blk_node_t *root_bn,
    //     so the combinational slices remain live on top of the state net.
    split_mixed_state_comb_nets(&fc);
 
+   // 6c. Reject explicit always @(sens_list) blocks that read mutable nets
+   //     outside their sensitivity list (constant/unwritten ROM regs are OK).
+   for (unsigned i = 0; i < fc.explicit_sens_uncov.count; i++) {
+      const explicit_sens_uncov_t u = fc.explicit_sens_uncov.items[i];
+      const int32_t nid = core_net_find(r, u.net_id);
+      const core_net_t *net = &(r->nets.items[nid]);
+      bool is_mutable =
+         (net->flags & (CORE_NET_INPUT | CORE_NET_FF | CORE_NET_LATCH)) != 0
+         || (net->driver_v >= 0 && !(net->flags & CORE_NET_CONST));
+      if (!is_mutable && net->is_mem) {
+         for (unsigned m = 0; m < r->memwrs.count; m++) {
+            if (core_net_find(r, r->memwrs.items[m].mem_id) == nid) {
+               is_mutable = true;
+               break;
+            }
+         }
+      }
+      if (is_mutable) {
+         emit_opaque(&fc, 1, "incomplete explicit sensitivity", u.stmt, u.block);
+         break;
+      }
+   }
+
    // 7. Coerce 4-state expressions feeding any 2-state net/FF/latch/memwr so
    //    downstream wire-substitution and slice-bypass passes stay sound.
    for (unsigned i = 0; i < r->nets.count; i++) {
@@ -9142,6 +9205,7 @@ static core_region_t *flatten_region(build_index_t *idx, blk_node_t *root_bn,
    ACLEAR(fc.locals);
    ACLEAR(fc.comb_rbw_nets);
    ACLEAR(fc.comb_sens_slices);
+   ACLEAR(fc.explicit_sens_uncov);
    ACLEAR(fc.multi_nba_pulses);
    if (fc.local_map != NULL)
       hash_free(fc.local_map);
