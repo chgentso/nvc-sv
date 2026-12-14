@@ -197,7 +197,10 @@ typedef struct _wave_dumper {
    bool             steady;       // Initial values written
    jit_t           *jit;
    hash_t          *typecache;
-   hash_t          *vlog_data;    // Net declaration to the dumped data
+   hash_t          *vlog_data;    // Block to the net declarations dumped
+   tree_t          *blocks;       // Instances being walked, innermost last
+   unsigned         nblocks;
+   unsigned         maxblocks;
    fst_type_t      *datatypes[DT_STRING + 1];
    data_array_t     dumped;
    mem_root_array_t mem_roots;    // Unpacked structs/unions and their arrays
@@ -1644,6 +1647,42 @@ static bool fst_const_expr(rt_scope_t *scope, vlog_node_t v, int64_t *value)
    }
 }
 
+static void fst_vlog_data_put(wave_dumper_t *wd, tree_t block,
+                              vlog_node_t decl, fst_data_t *data)
+{
+   // The same declaration is shared by all instances of a module so the
+   // data is recorded per instance
+
+   if (wd->vlog_data == NULL)
+      wd->vlog_data = hash_new(64);
+
+   hash_t *h = hash_get(wd->vlog_data, block);
+   if (h == NULL)
+      hash_put(wd->vlog_data, block, (h = hash_new(32)));
+
+   hash_put(h, decl, data);
+}
+
+static fst_data_t *fst_vlog_data_get(wave_dumper_t *wd, tree_t block,
+                                     vlog_node_t decl)
+{
+   hash_t *h = wd->vlog_data != NULL ? hash_get(wd->vlog_data, block) : NULL;
+   return h != NULL ? hash_get(h, decl) : NULL;
+}
+
+static fst_data_t *fst_vlog_data_enclosing(wave_dumper_t *wd, vlog_node_t decl)
+{
+   // The data of a net declared in an instance enclosing the current one
+
+   for (int i = (int)wd->nblocks - 2; i >= 0; i--) {
+      fst_data_t *d = fst_vlog_data_get(wd, wd->blocks[i], decl);
+      if (d != NULL)
+         return d;
+   }
+
+   return NULL;
+}
+
 static rt_signal_t *fst_find_decl_signal(wave_dumper_t *wd, rt_scope_t *scope,
                                          vlog_node_t decl)
 {
@@ -1714,7 +1753,7 @@ static fst_data_t *fst_port_source(wave_dumper_t *wd, rt_scope_t *scope,
       if (vlog_kind(decl) == V_PORT_DECL && vlog_has_ref(decl))
          decl = vlog_ref(decl);
 
-      fst_data_t *pd = hash_get(wd->vlog_data, decl);
+      fst_data_t *pd = fst_vlog_data_enclosing(wd, decl);
       if (sel != NULL && vlog_ranges(decl) > 0) {
          if (vlog_kind(sel) != V_BIT_SELECT || vlog_params(sel) != 1
              || vlog_ranges(decl) != 1 || vlog_kind(decl) == V_PORT_DECL)
@@ -1748,12 +1787,30 @@ static fst_data_t *fst_port_source(wave_dumper_t *wd, rt_scope_t *scope,
 
       // The bits are numbered from the left of the declared range
       vlog_node_t type = vlog_type(decl);
-      if (vlog_kind(type) != V_DATA_TYPE || vlog_ranges(type) != 1)
+      if (vlog_kind(type) != V_DATA_TYPE || vlog_ranges(type) == 0)
          return NULL;
 
       int64_t dleft, dright, sleft, sright;
       if (!vlog_bounds(vlog_range(type, 0), &dleft, &dright))
          return NULL;
+
+      if (vlog_ranges(type) > 1) {
+         // One index of a multi-dimensional packed array selects a slice
+         if (vlog_kind(sel) != V_BIT_SELECT || vlog_params(sel) != 1
+             || !fst_const_expr(scope, vlog_param(sel, 0), &sleft))
+            return NULL;
+
+         const int64_t n = llabs(dleft - dright) + 1;
+         const int64_t pos = dleft >= dright ? dleft - sleft : sleft - dleft;
+         const unsigned total = vlog_size(type);
+         if (pos < 0 || pos >= n || total == 0 || total % n != 0
+             || (unsigned)total != pd->size)
+            return NULL;
+
+         *offset = pos * (total / n);
+         *width = total / n;
+         return pd;
+      }
 
       // The range of the indices selected: lo to hi
       int64_t lo, hi;
@@ -2112,8 +2169,7 @@ static void fst_process_vlog_memory(wave_dumper_t *wd, rt_scope_t *scope,
       if (pd->count != count || pd->size != esize)
          return;
 
-      if (wd->vlog_data != NULL)
-         hash_put(wd->vlog_data, v, (void *)pd);
+      fst_vlog_data_put(wd, block, v, (fst_data_t *)pd);
 
       fst_create_vlog_memory(wd, pd, NULL, pd->handle, v, d0, tb);
       return;
@@ -2144,9 +2200,7 @@ static void fst_process_vlog_memory(wave_dumper_t *wd, rt_scope_t *scope,
 
    APUSH(wd->dumped, data);
 
-   if (wd->vlog_data == NULL)
-      wd->vlog_data = hash_new(64);
-   hash_put(wd->vlog_data, v, data);
+   fst_vlog_data_put(wd, block, v, data);
 }
 
 static vlog_node_t fst_mem_unwrap(vlog_node_t type)
@@ -2962,8 +3016,7 @@ static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
       if (pd->count != 1 || pd->size != size)
          return;
 
-      if (wd->vlog_data != NULL)
-         hash_put(wd->vlog_data, v, pd);
+      fst_vlog_data_put(wd, block, v, pd);
 
       fstWriterCreateVar2(wd->fst_ctx, pd->type->vartype, FST_VD_IMPLICIT,
                           size, tb_get(tb), pd->handle[0], NULL,
@@ -3018,9 +3071,7 @@ static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
 
    APUSH(wd->dumped, data);
 
-   if (wd->vlog_data == NULL)
-      wd->vlog_data = hash_new(64);
-   hash_put(wd->vlog_data, v, data);
+   fst_vlog_data_put(wd, block, v, data);
 
    gtkw_end_of_signal(wd->gtkw, tb_get(tb));
 }
@@ -3146,7 +3197,7 @@ static void fst_process_iface_port(wave_dumper_t *wd, tree_t port,
       if (kind != V_NET_DECL && kind != V_VAR_DECL)
          continue;
 
-      fst_data_t *pd = hash_get(wd->vlog_data, m);
+      fst_data_t *pd = fst_vlog_data_get(wd, target, m);
       if (pd == NULL || pd->count != 1)
          continue;
 
@@ -3189,6 +3240,13 @@ static void fst_walk_design(wave_dumper_t *wd, tree_t block)
          block = inner;
          scope = find_scope(wd->model, block);
       }
+
+      if (wd->nblocks == wd->maxblocks) {
+         wd->maxblocks = MAX(16, wd->maxblocks * 2);
+         wd->blocks = xrealloc_array(wd->blocks, wd->maxblocks,
+                                     sizeof(tree_t));
+      }
+      wd->blocks[wd->nblocks++] = block;
 
       const int nports = tree_ports(block);
       for (int i = 0; i < nports; i++) {
@@ -3250,6 +3308,9 @@ static void fst_walk_design(wave_dumper_t *wd, tree_t block)
          }
       }
    }
+
+   if (scope != NULL)
+      wd->nblocks--;
 
    fst_leave_scope(wd);
 }
@@ -3481,8 +3542,15 @@ void wave_dumper_free(wave_dumper_t *wd)
          fst_type_free(wd->datatypes[i]);
    }
 
-   if (wd->vlog_data != NULL)
+   if (wd->vlog_data != NULL) {
+      const void *key;
+      void *value;
+      for (hash_iter_t it = HASH_BEGIN;
+           hash_iter(wd->vlog_data, &it, &key, &value); )
+         hash_free(value);
       hash_free(wd->vlog_data);
+   }
+   free(wd->blocks);
    free(wd->scratch);
 
    for (unsigned i = 0; i < wd->tap_blocks.count; i++)

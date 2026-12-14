@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: a waveform (FST, VCD) of several instances of one module whose output port is connected to a select of a net (`.dout(outs[j])`, `.dout({o[2:0]})`) shows each instance's own values; the ports and the nets below them were folded onto the data of the first instance (131 names on one handle in VeeR, present since at least 0.24.1). A port connected to one index of a multi-dimensional packed array is dumped as the slice of the array it is connected to.
 - SystemVerilog: `--sv-engine=core` drives x from a `buf` gate whose input is z (IEEE 1800-2017 table 28-5); it passed the z through.
 - SystemVerilog: an array of gate instances (`buf b[3:0] (y, a);`, IEEE 1800-2017 28.3.5) no longer keeps its module out of a `--sv-engine=core` region as an "unsupported gate".
 - SystemVerilog: `--sv-engine=core` folds the reads of a variable that only its initialiser writes (the `INIT_REG` table of a vendor LUT cell model) to the constant; on the picorv32 netlist with LUT cells the region shrinks from 849k to 294k vertices and its memory from 1.7 GB to 0.57 GB.

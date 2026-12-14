@@ -4069,3 +4069,4 @@ svcore_buf1     shell
 svcore_cell1    shell
 svcore_clkpol1  shell
 svcore_clkpol2  shell
+vlog_wave_alias1 shell
