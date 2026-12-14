@@ -1480,8 +1480,8 @@ static void bind_hier_ref(vlog_node_t v, jit_handle_t scope,
              && name != ident_new("$self")) {
             sig_shared_t *ss = *(sig_shared_t **)ptr;
             if (ss != NULL && unlikely(ss->flags & SIG_F_ISLAND))
-               rt_island_on_observer_attached(m, container_of(ss, rt_signal_t,
-                                                              shared));
+               rt_island_on_hier_bound(m, container_of(ss, rt_signal_t,
+                                                       shared));
          }
       }
    }

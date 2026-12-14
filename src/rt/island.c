@@ -17083,6 +17083,15 @@ void rt_island_on_ext_deposit(rt_model_t *m, rt_signal_t *sig)
    }
 }
 
+void rt_island_on_hier_bound(rt_model_t *m, rt_signal_t *sig)
+{
+   if (unlikely(rt_svsim_owns(sig))) {
+      rt_svsim_on_hier_bound(m, sig);
+      return;
+   }
+   rt_island_on_observer_attached(m, sig);
+}
+
 void rt_island_on_observer_attached(rt_model_t *m, rt_signal_t *sig)
 {
    if (unlikely(rt_svsim_owns(sig))) {

@@ -205,6 +205,7 @@ void rt_svsim_sync_slice_to_signal(rt_model_t *m, rt_signal_t *sig,
                                    uint32_t offset, uint32_t count);
 void rt_svsim_on_ext_deposit(rt_model_t *m, rt_signal_t *sig);
 void rt_svsim_on_observer_attached(rt_model_t *m, rt_signal_t *sig);
+void rt_svsim_on_hier_bound(rt_model_t *m, rt_signal_t *sig);
 // By-name access from a run-time tool to a net DECL of the instance
 // SCOPE that the access plan hides: KERNEL if its kernel signal holds the
 // value (as it does for every signal svsim does not own, after a sync),

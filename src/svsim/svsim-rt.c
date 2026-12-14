@@ -17176,6 +17176,56 @@ void rt_svsim_on_observer_attached(rt_model_t *m, rt_signal_t *sig)
    sig->shared.flags |= SIG_F_OBSERVED;
 }
 
+void rt_svsim_on_hier_bound(rt_model_t *m, rt_signal_t *sig)
+{
+   // A hierarchical reference bound to SIG may read or deposit elements
+   // without attaching a kernel event wait.  Keep multi-element unpacked
+   // memories eligible for svsim_silent_mem (SVSIM_NET_PUB without
+   // SVSIM_NET_WATCHED or SIG_F_OBSERVED), so element-by-element deposits
+   // update sig->shared.data directly instead of splitting nexuses; if a
+   // kernel process or observer later waits on SIG, x_sched_event or
+   // model_set_event_cb calls rt_svsim_on_observer_attached to upgrade it.
+   rt_svsim_mgr_t *mgr = *rt_svsim_model_ref(m);
+   if (mgr == NULL || mgr->sig_map == NULL)
+      return;
+
+   bool any_net = false;
+   bool all_unpacked_mem = true;
+   FOR_SIG_NETS(mgr, sig, g) {
+      any_net = true;
+      const svsim_net_t *n = &(mgr->nets[g]);
+      if (n->nelems <= 1 || n->sig == NULL
+          || (n->sig->shared.flags & SIG_F_PACKED)) {
+         all_unpacked_mem = false;
+         break;
+      }
+   }
+
+   if (!any_net || !all_unpacked_mem) {
+      rt_svsim_on_observer_attached(m, sig);
+      return;
+   }
+
+   FOR_SIG_NETS(mgr, sig, g) {
+      if (unlikely(mgr->dclk_active && mgr->dclk_flag[g]))
+         svsim_dclk_off(mgr);
+      if (unlikely(mgr->hot[g].flags & SVSIM_NET_FWDQ) && mgr->edge_fwd)
+         svsim_fwdq_unquiet(mgr, g);
+      svsim_mem_unrelease(mgr, g);
+      svsim_hotrec_t *h = &(mgr->hot[g]);
+      const bool driven = h->written || (h->slink_in & SVSIM_SLINK_IN_UP);
+      if (driven && !svsim_has_slink_up(mgr, g)
+          && !(h->flags & SVSIM_NET_PUB)) {
+         svsim_sync_silent(mgr, g);
+         h->flags |= SVSIM_NET_PUB;
+         svsim_need_marks(mgr, g);
+         svsim_mtab_update(mgr, g);
+         if (unlikely(mgr->luts_fast_flags))
+            svsim_luts_drop_fast(mgr, true);
+      }
+   }
+}
+
 
 svsim_hdl_t rt_svsim_hdl_net(rt_model_t *m, rt_scope_t *scope,
                              vlog_node_t decl, uint32_t *g)
