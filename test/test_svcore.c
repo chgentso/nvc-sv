@@ -7493,9 +7493,11 @@ START_TEST(test_svcore_s22b_fuzz_fixes)
    // 2. Signed negative memory index (1'sb1 = -1) is out-of-bounds.
    // 3. Multi-NBA FF glitch does not spuriously fire downstream always_comb
    //    priority-case violation when the intermediate comb net is unchanged.
-   // 4. signed'(a) >>> k in a same-width unsigned ternary context uses
+   // 4. Multi-NBA overwrite inside a case statement propagates its pulse to a
+   //    comb violation observer, while >2 NBAs on unrelated slices do not.
+   // 5. signed'(a) >>> k in a same-width unsigned ternary context uses
    //    unsigned (logical) right shift per IEEE 1800 11.4.10 / 11.8.2.
-   // 5. Ambiguous ternary x ? z : z produces x per IEEE 1800 Table 11-20.
+   // 6. Ambiguous ternary x ? z : z produces x per IEEE 1800 Table 11-20.
    const char *src =
       "module s22b_dut (\n"
       "  input  logic               clk,\n"
@@ -7513,16 +7515,30 @@ START_TEST(test_svcore_s22b_fuzz_fixes)
       ");\n"
       "  bit [3:0] mem0 [0:1];\n"
       "  logic [3:0] r_glitch;\n"
+      "  logic [7:0] r_case_gl;\n"
+      "  logic [7:0] r_multi_sl;\n"
       "  logic [3:0] c_mid;\n"
       "  logic [3:0] c_down;\n"
+      "  logic [3:0] c_case_obs;\n"
+      "  logic [3:0] c_sl_obs;\n"
       "  always_ff @(posedge clk) begin\n"
       "    if (rst) begin\n"
       "      mem0[0] <= 4'h5;\n"
       "      mem0[1] <= 4'hA;\n"
       "      r_glitch <= 4'h3;\n"
+      "      r_case_gl <= 8'h12;\n"
+      "      r_multi_sl <= 8'h34;\n"
       "    end else begin\n"
       "      r_glitch <= 4'hC;\n"
       "      r_glitch <= 4'h3;\n"
+      "      r_case_gl <= 8'hff;\n"
+      "      case (r_glitch[1:0])\n"
+      "        2'b00: r_case_gl <= 8'h00;\n"
+      "        default: r_case_gl <= 8'h12;\n"
+      "      endcase\n"
+      "      r_multi_sl[1:0] <= 2'b01;\n"
+      "      r_multi_sl[2:1] <= 2'b11;\n"
+      "      r_multi_sl[3:0] <= 4'h4;\n"
       "    end\n"
       "  end\n"
       "  always_comb begin\n"
@@ -7545,6 +7561,18 @@ START_TEST(test_svcore_s22b_fuzz_fixes)
       "    c_down = c_mid;\n"
       "    priority case (c_mid[1:0])\n"
       "      2'b01: c_down = 4'h1;\n"
+      "    endcase\n"
+      "  end\n"
+      "  always_comb begin\n"
+      "    c_case_obs = r_case_gl[3:0];\n"
+      "    unique case (r_case_gl[1:0])\n"
+      "      2'b01: c_case_obs = 4'h1;\n"
+      "    endcase\n"
+      "  end\n"
+      "  always_comb begin\n"
+      "    c_sl_obs = r_multi_sl[7:4];\n"
+      "    priority case (r_multi_sl[7:6])\n"
+      "      2'b11: c_sl_obs = 4'h1;\n"
       "    endcase\n"
       "  end\n"
       "endmodule\n"
@@ -7633,9 +7661,11 @@ START_TEST(test_svcore_s22b_fuzz_fixes)
       model_reset(model);
       model_run(model, UINT64_MAX);
       ck_assert_int_eq(error_count(), 0);
-      // Exactly 1 priority-case warning (at t=0); the post-reset multi-NBA
-      // glitch on r_glitch leaves c_mid == 0 and must NOT fire a 2nd warning.
-      ck_assert_int_eq(diag_count(DIAG_WARN) - warn_before, 1);
+      // Warnings must match identically between ref and svcore:
+      // c_down fires once (t=0, NOT at post-reset glitch), c_case_obs fires at
+      // t=0, t=5 (reset), and t=17 (multi-NBA glitch inside case), and c_sl_obs
+      // fires at t=0 and t=5 (reset) only (NOT at t=17 for unrelated [3:0] NBAs).
+      ck_assert_int_eq(diag_count(DIAG_WARN) - warn_before, 6);
 
       tree_t top_blk = tree_stmt(top, 0);
       ck_assert_uint_eq(read_u8_signal(model, top_blk, "done"), 1);
