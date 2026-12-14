@@ -8136,6 +8136,155 @@ START_TEST(test_svcore_const_init_table)
 }
 END_TEST
 
+START_TEST(test_svcore_s25_publish_shadow_and_writable_release)
+{
+   // Verify publish-shadow never skips time-0 initial publishes or 4-state
+   // changes, and never masks writable cut-point force/release restoration
+   // (even when the internally driven value is unchanged across force/release),
+   // with full VCD parity against reference and inverted-clock (core4-m8) FFs.
+   const char *src =
+      "module ps_dut(\n"
+      "  input  logic       clk,\n"
+      "  input  logic       sel,\n"
+      "  input  logic [7:0] din,\n"
+      "  output logic [7:0] dout,\n"
+      "  output logic [7:0] stable_out,\n"
+      "  output logic [7:0] xz_out\n"
+      ");\n"
+      "  wire clk_n = ~clk;\n"
+      "  wire [7:0] mid_w = din ^ 8'h5a;\n"
+      "  wire [7:0] unchanged_w = (din & 8'h00) | 8'h33;\n"
+      "  logic [7:0] q_ff = 8'h11;\n"
+      "  always @(posedge clk_n) q_ff <= mid_w + 8'h01;\n"
+      "  assign dout = q_ff ^ mid_w;\n"
+      "  assign stable_out = unchanged_w;\n"
+      "  assign xz_out = sel ? din : 8'bxxxx_zzzz;\n"
+      "endmodule\n"
+      "module top_ps;\n"
+      "  logic       clk = 0;\n"
+      "  logic       sel = 0;\n"
+      "  logic [7:0] din = 8'h20;\n"
+      "  wire  [7:0] dout, stable_out, xz_out;\n"
+      "  ps_dut dut(.clk(clk), .sel(sel), .din(din),\n"
+      "             .dout(dout), .stable_out(stable_out), .xz_out(xz_out));\n"
+      "  initial begin\n"
+      "    // Clock toggles with constant din -> shadow hits on stable_out/mid_w\n"
+      "    #5 clk = 1; #5 clk = 0;\n"
+      "    #5 clk = 1; #5 clk = 0;\n"
+      "    // 4-state X/Z -> known -> X/Z transitions\n"
+      "    sel = 1; #5 clk = 1; #5 clk = 0;\n"
+      "    sel = 0; #5 clk = 1; #5 clk = 0;\n"
+      "    // Force/release writable wire while din is unchanged: must restore\n"
+      "    force dut.mid_w = 8'hee;\n"
+      "    #5 clk = 1; #5 clk = 0;\n"
+      "    release dut.mid_w;\n"
+      "    #5 clk = 1; #5 clk = 0;\n"
+      "    // Force/release writable FF and advance clock\n"
+      "    force dut.q_ff = 8'h77;\n"
+      "    #5 clk = 1; #5 clk = 0;\n"
+      "    release dut.q_ff;\n"
+      "    #5 din = 8'h45; sel = 1;\n"
+      "    #5 clk = 1; #5 clk = 0;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast = opt_get_int(OPT_ISLAND_FAST);
+
+   char tmpdir[] = "/tmp/nvc-svcore-ps-XXXXXX";
+   ck_assert_ptr_nonnull(mkdtemp(tmpdir));
+   char vcd_off[256], vcd_core[256];
+   checked_sprintf(vcd_off, sizeof(vcd_off), "%s/off.vcd", tmpdir);
+   checked_sprintf(vcd_core, sizeof(vcd_core), "%s/core.vcd", tmpdir);
+
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, strlen(src), loc_file_ref("test_ps.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t vm;
+   while ((vm = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), vm);
+      vlog_check(vm);
+      fail_if_errors();
+      vlog_simp(vm);
+   }
+
+   ident_t qual = ident_prefix(lib_name(lib_work()), ident_new("top_ps"), '.');
+   object_t *obj = lib_get_generic(lib_work(), qual, NULL);
+   ck_assert_ptr_nonnull(obj);
+
+   for (int mode = 0; mode < 2; mode++) {
+      access_reset();
+      access_imply_wave_glob(NULL, true, "--wave");
+      access_finalise();
+
+      if (mode == 0) {
+         opt_set_int(OPT_SV_ENGINE, SV_ENGINE_AUTO);
+         opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_OFF);
+         opt_set_int(OPT_ISLAND_FAST, 0);
+      }
+      else {
+         opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+         opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+         opt_set_int(OPT_ISLAND_FAST, 1);
+      }
+
+      svcore_reset();
+      mir_context_t *mc = mir_context_new();
+      unit_registry_t *ur = unit_registry_new(mc);
+      jit_t *jit = jit_new(ur, mc);
+      rt_model_t *model = model_new(jit, NULL);
+      vpi_context_t *vpi = vpi_context_new();
+
+      object_t *tops[1] = { obj };
+      tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+      fail_if_errors();
+
+      if (mode == 1) {
+         core_design_t *d = svcore_get_design();
+         ck_assert_ptr_nonnull(d);
+         ck_assert_uint_eq(d->regions.count, 1);
+         core_region_t *r = d->regions.items[0];
+         ck_assert(svcore_region_is_active(r));
+         ck_assert_uint_ge(r->writables.count, 2);
+      }
+
+      wave_dumper_t *wd = wave_dumper_new(mode == 0 ? vcd_off : vcd_core,
+                                          NULL, top, WAVE_FORMAT_VCD);
+      vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+      model_reset(model);
+      wave_dumper_restart(wd, model, jit);
+      model_run(model, UINT64_MAX);
+      fail_if_errors();
+
+      wave_dumper_free(wd);
+      model_free(model);
+      vpi_context_free(vpi);
+      jit_free(jit);
+      unit_registry_free(ur);
+      mir_context_free(mc);
+      vlog_lower_forget_context();
+      svcore_reset();
+   }
+
+   char *s_off LOCAL = read_vcd_no_date(vcd_off);
+   char *s_core LOCAL = read_vcd_no_date(vcd_core);
+   ck_assert_str_eq(s_off, s_core);
+   ck_assert_ptr_nonnull(strstr(s_core, "stable_out"));
+   ck_assert_ptr_nonnull(strstr(s_core, "mid_w"));
+   ck_assert_ptr_nonnull(strstr(s_core, "q_ff"));
+
+   remove(vcd_off);
+   remove(vcd_core);
+   rmdir(tmpdir);
+   access_reset();
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -8196,6 +8345,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_s25_shape_sharing);
    tcase_add_test(tc, test_svcore_s25_dyn_banks_over256_and_astar);
    tcase_add_test(tc, test_svcore_const_init_table);
+   tcase_add_test(tc, test_svcore_s25_publish_shadow_and_writable_release);
    suite_add_tcase(s, tc);
 
    return s;

@@ -1640,6 +1640,11 @@ typedef struct {
    uint32_t          in_idx;
 } core_watch_ctx_t;
 
+typedef struct {
+   uint64_t a;
+   uint64_t b;
+} core_pub_shadow_t;
+
 struct _core_rt_region {
    rt_svcore_mgr_t  *mgr;
    rt_scope_t       *root_scope;
@@ -1727,6 +1732,8 @@ struct _core_rt_region {
    uint32_t         *pub_mem_cnt;
    uint32_t          pub_always_off;
    uint32_t          pub_always_cnt;
+   uint64_t         *pub_sh_ok;        // [(n_outputs + n_mats + 63) / 64]
+   core_pub_shadow_t *pub_sh;          // [n_outputs + n_mats] last published 1-word (a, b)
 
    uint8_t          *prev_clk;
    uint8_t          *prev_rst;
@@ -3927,6 +3934,25 @@ static void clear_change_trackers(core_rt_region_t *reg)
    reg->dirty_mem_elems.count = 0;
 }
 
+// Last published value for a single-word non-writable output/mat entry:
+// skips chasing rt_signal_t and encoding/comparing when the slot is unchanged.
+// pub_sh_ok is cleared on every publish_all (including time-0 reset).
+static inline bool pub_shadow_same(core_rt_region_t *reg, uint32_t e,
+                                   uint32_t slot, uint32_t width, bool ts)
+{
+   const uint64_t wm = word_mask(width, 0);
+   const uint64_t a = reg->state_a[slot] & wm;
+   const uint64_t b = ts ? 0 : (reg->state_b[slot] & wm);
+   const uint64_t bit = UINT64_C(1) << (e & 63u);
+   core_pub_shadow_t *sh = &(reg->pub_sh[e]);
+   if ((reg->pub_sh_ok[e >> 6] & bit) && sh->a == a && sh->b == b)
+      return true;
+   sh->a = a;
+   sh->b = b;
+   reg->pub_sh_ok[e >> 6] |= bit;
+   return false;
+}
+
 static inline bool publish_one_output(rt_model_t *m, core_rt_region_t *reg,
                                       uint32_t i)
 {
@@ -3966,6 +3992,8 @@ static inline bool publish_one_output(rt_model_t *m, core_rt_region_t *reg,
       }
    }
    else {
+      if (io->nwords == 1 && pub_shadow_same(reg, i, io->slot, io->width, ts))
+         return false;
       pub = publish_ab_to_signal(m, reg->out_sigs[i].sig,
                                  reg->out_sigs[i].offset,
                                  reg->state_a + io->slot,
@@ -4006,6 +4034,10 @@ static inline bool publish_one_mat(rt_model_t *m, core_rt_region_t *reg,
           && dm->prod_idx < d->hdr->n_inputs
           && sig == reg->in_sigs[dm->prod_idx].sig
           && base_off == reg->in_sigs[dm->prod_idx].offset)
+         return false;
+      if (dm->nwords == 1
+          && pub_shadow_same(reg, d->hdr->n_outputs + i, dm->slot,
+                             dm->width, ts))
          return false;
       if (publish_ab_to_signal(m, sig, base_off,
                                reg->state_a + dm->slot,
@@ -4106,7 +4138,12 @@ static void build_pub_index(core_rt_region_t *reg)
    free(reg->pub_in_cnt);
    free(reg->pub_mem_off);
    free(reg->pub_mem_cnt);
+   free(reg->pub_sh_ok);
+   free(reg->pub_sh);
 
+   const uint32_t nent = h->n_outputs + h->n_mats;
+   reg->pub_sh_ok    = xcalloc_array(MAX(1u, (nent + 63u) / 64u), sizeof(uint64_t));
+   reg->pub_sh       = xcalloc_array(MAX(1u, nent), sizeof(core_pub_shadow_t));
    reg->pub_step_off = xcalloc_array(MAX(1u, h->n_steps), sizeof(uint32_t));
    reg->pub_step_cnt = xcalloc_array(MAX(1u, h->n_steps), sizeof(uint32_t));
    reg->pub_ff_off   = xcalloc_array(MAX(1u, h->n_ff_banks), sizeof(uint32_t));
@@ -4328,6 +4365,10 @@ static bool publish_region_outputs(rt_model_t *m, core_rt_region_t *reg,
       clear_change_trackers(reg);
       return any;
    }
+
+   const uint32_t nent = d->hdr->n_outputs + d->hdr->n_mats;
+   if (reg->pub_sh_ok != NULL)
+      memset(reg->pub_sh_ok, 0, MAX(1u, (nent + 63u) / 64u) * sizeof(uint64_t));
 
    for (uint32_t i = 0; i < d->hdr->n_outputs; i++)
       any |= publish_one_output(m, reg, i);
@@ -6948,6 +6989,8 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
       free(reg->pub_in_cnt);
       free(reg->pub_mem_off);
       free(reg->pub_mem_cnt);
+      free(reg->pub_sh_ok);
+      free(reg->pub_sh);
       free(reg->in_sigs);
       free(reg->in_refs);
       free(reg->in_watches);
