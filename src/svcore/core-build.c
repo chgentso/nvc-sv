@@ -691,18 +691,44 @@ static blk_node_t *resolve_hier_target(build_index_t *idx, blk_node_t *src_bn,
 
    const char *path = tb_get(tb);
 
+   // 0. Strip leading "$root." if present
+   if (strncmp(path, "$root.", 6) == 0) {
+      blk_node_t *found = shash_get(idx->path_map, path + 6);
+      if (found != NULL)
+         return found;
+   }
+
    // 1. Exact absolute path from top
    blk_node_t *found = shash_get(idx->path_map, path);
    if (found != NULL)
       return found;
 
-   // 2. Relative path from src_bn or an ancestor scope
+   // 2. Relative path from src_bn or an ancestor scope (instance or upward
+   //    module-definition name, IEEE 1800 23.8)
+   vlog_node_t root_mr = vlog_value(href);
+   while (vlog_has_value(root_mr))
+      root_mr = vlog_value(root_mr);
+   ident_t root_name = vlog_kind(root_mr) == V_MOD_REF
+      ? vlog_mod_ref_name(root_mr) : NULL;
+   const char *dot = strchr(path, '.');
+
    for (blk_node_t *anc = src_bn; anc != NULL; anc = anc->parent) {
       LOCAL_TEXT_BUF full = tb_new();
       tb_printf(full, "%s.%s", anc->norm_path, path);
       found = shash_get(idx->path_map, tb_get(full));
       if (found != NULL)
          return found;
+
+      if (root_name != NULL && anc->block != NULL
+          && vlog_block_is_named(anc->block, root_name)) {
+         if (dot == NULL)
+            return anc;
+         LOCAL_TEXT_BUF up = tb_new();
+         tb_printf(up, "%s.%s", anc->norm_path, dot + 1);
+         found = shash_get(idx->path_map, tb_get(up));
+         if (found != NULL)
+            return found;
+      }
    }
 
    // 3. Suffix match (fallback)
@@ -717,29 +743,48 @@ static blk_node_t *resolve_hier_target(build_index_t *idx, blk_node_t *src_bn,
    return NULL;
 }
 
+static vlog_node_t find_target_decl(blk_node_t *target_bn, vlog_node_t href)
+{
+   if (target_bn != NULL && target_bn->body != NULL && vlog_has_ident(href)) {
+      ident_t id = vlog_ident(href);
+      const unsigned ndecls = vlog_decls(target_bn->body);
+      for (unsigned i = 0; i < ndecls; i++) {
+         vlog_node_t d = vlog_decl(target_bn->body, i);
+         if (vlog_has_ident(d) && vlog_ident(d) == id)
+            return canonical_decl(d);
+      }
+   }
+   return vlog_has_ref(href) ? canonical_decl(vlog_ref(href)) : NULL;
+}
+
 static void record_href(build_index_t *idx, blk_node_t *src_bn,
                         vlog_node_t href, bool is_write)
 {
-   vlog_node_t decl = vlog_has_ref(href) ? canonical_decl(vlog_ref(href)) : NULL;
    blk_node_t *target_bn = resolve_hier_target(idx, src_bn, href);
+   vlog_node_t decl = find_target_decl(target_bn, href);
+   const bool is_subr = decl != NULL
+      && (vlog_kind(decl) == V_FUNC_DECL || vlog_kind(decl) == V_TASK_DECL);
 
    href_rec_t rec = {
       .src_bn      = src_bn,
       .target_bn   = target_bn,
       .target_decl = decl,
-      .is_write    = is_write,
+      .is_write    = is_write || is_subr,
    };
    APUSH(idx->hrefs, rec);
 
-   if (is_write) {
+   if (is_write || is_subr) {
       if (target_bn != NULL) {
-         if (target_bn->ext_wr_decls == NULL)
-            target_bn->ext_wr_decls = hset_new(8);
-         if (decl != NULL)
-            hset_insert(target_bn->ext_wr_decls, decl);
-         blk_disqualify(target_bn, "external hier write");
+         if (is_write) {
+            if (target_bn->ext_wr_decls == NULL)
+               target_bn->ext_wr_decls = hset_new(8);
+            if (decl != NULL)
+               hset_insert(target_bn->ext_wr_decls, decl);
+         }
+         blk_disqualify(target_bn, is_subr ? "external hier call"
+                                           : "external hier write");
       }
-      blk_disqualify(src_bn, "hier write");
+      blk_disqualify(src_bn, is_subr ? "hier call" : "hier write");
    }
    else if (target_bn == NULL || !blk_is_descendant(src_bn, target_bn)) {
       blk_disqualify(src_bn, "external hier ref");
@@ -888,6 +933,13 @@ static void scan_hrefs_node(build_index_t *idx, blk_node_t *bn,
          scan_hrefs_node(idx, bn, vlog_value(v), false);
       for (unsigned i = 0; i < vlog_stmts(v); i++)
          scan_hrefs_node(idx, bn, vlog_stmt(v, i), false);
+      return;
+
+   case V_METHOD_CALL:
+      if (vlog_has_value(v))
+         scan_hrefs_node(idx, bn, vlog_value(v), false);
+      for (unsigned i = 0; i < vlog_params(v); i++)
+         scan_hrefs_node(idx, bn, vlog_param(v, i), false);
       return;
 
    case V_EVENT_CONTROL:
