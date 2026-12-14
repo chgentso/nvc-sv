@@ -1585,10 +1585,31 @@ bool jit_cache_lookup(jit_cache_t *cache, const jit_cache_key_t *key,
    char hex[65];
    jit_cache_hex(key, hex);
 
-   char *path LOCAL = xasprintf("%s/%c%c/%s.o", dir, hex[0], hex[1], hex);
+   char path_buf[1024];
+   char *heap_path = NULL;
+   const size_t dlen = strlen(dir);
+   const char *path;
+   if (dlen + 72 < sizeof(path_buf)) {
+      memcpy(path_buf, dir, dlen);
+      path_buf[dlen] = '/';
+      path_buf[dlen + 1] = hex[0];
+      path_buf[dlen + 2] = hex[1];
+      path_buf[dlen + 3] = '/';
+      memcpy(path_buf + dlen + 4, hex, 64);
+      path_buf[dlen + 68] = '.';
+      path_buf[dlen + 69] = 'o';
+      path_buf[dlen + 70] = '\0';
+      path = path_buf;
+   }
+   else {
+      heap_path = xasprintf("%s/%c%c/%s.o", dir, hex[0], hex[1], hex);
+      path = heap_path;
+   }
    int fd = open(path, O_RDONLY | O_BINARY);
-   if (fd < 0)
+   if (fd < 0) {
+      free(heap_path);
       return false;
+   }
 
    struct stat st;
    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)
@@ -1596,6 +1617,7 @@ bool jit_cache_lookup(jit_cache_t *cache, const jit_cache_key_t *key,
        || (uint64_t)st.st_size > sizeof(jit_cache_hdr_t) + JIT_CACHE_MAX_SIZE) {
       close(fd);
       (void)unlink(path);
+      free(heap_path);
       return false;
    }
 
@@ -1603,6 +1625,7 @@ bool jit_cache_lookup(jit_cache_t *cache, const jit_cache_key_t *key,
    if (!read_all(fd, &hdr, sizeof(hdr))) {
       close(fd);
       (void)unlink(path);
+      free(heap_path);
       return false;
    }
 
@@ -1615,6 +1638,7 @@ bool jit_cache_lookup(jit_cache_t *cache, const jit_cache_key_t *key,
        || memcmp(hdr.key_hash, key->bytes, 32) != 0) {
       close(fd);
       (void)unlink(path);
+      free(heap_path);
       return false;
    }
 
@@ -1623,6 +1647,7 @@ bool jit_cache_lookup(jit_cache_t *cache, const jit_cache_key_t *key,
       free(buf);
       close(fd);
       (void)unlink(path);
+      free(heap_path);
       return false;
    }
 
@@ -1633,14 +1658,16 @@ bool jit_cache_lookup(jit_cache_t *cache, const jit_cache_key_t *key,
    if (memcmp(digest, hdr.payload_hash, 32) != 0) {
       free(buf);
       (void)unlink(path);
+      free(heap_path);
       return false;
    }
 
 #ifndef __MINGW32__
    const time_t now = time(NULL);
-   if (now > st.st_mtime && (now - st.st_mtime) > 60)
+   if (now > st.st_mtime && (now - st.st_mtime) > 3600)
       (void)utimensat(AT_FDCWD, path, NULL, 0);
 #endif
+   free(heap_path);
 
    *data_out = buf;
    *size_out = (size_t)hdr.payload_size;

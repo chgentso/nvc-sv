@@ -468,30 +468,46 @@ static inline void pb_rd_bytes(pb_rd_t *r, void *dst, size_t n)
 
 static inline uint8_t pb_rd_u8(pb_rd_t *r)
 {
-   uint8_t v = 0;
-   pb_rd_bytes(r, &v, 1);
-   return v;
+   if (likely(!r->err && r->pos < r->len))
+      return r->data[r->pos++];
+   r->err = true;
+   return 0;
 }
 
 static inline uint16_t pb_rd_u16(pb_rd_t *r)
 {
-   uint16_t v = 0;
-   pb_rd_bytes(r, &v, sizeof(v));
-   return v;
+   if (likely(!r->err && r->len - r->pos >= 2)) {
+      uint16_t v;
+      memcpy(&v, r->data + r->pos, 2);
+      r->pos += 2;
+      return v;
+   }
+   r->err = true;
+   return 0;
 }
 
 static inline uint32_t pb_rd_u32(pb_rd_t *r)
 {
-   uint32_t v = 0;
-   pb_rd_bytes(r, &v, sizeof(v));
-   return v;
+   if (likely(!r->err && r->len - r->pos >= 4)) {
+      uint32_t v;
+      memcpy(&v, r->data + r->pos, 4);
+      r->pos += 4;
+      return v;
+   }
+   r->err = true;
+   return 0;
 }
 
 static inline uint64_t pb_rd_u64(pb_rd_t *r)
 {
-   uint64_t v = 0;
-   pb_rd_bytes(r, &v, sizeof(v));
-   return v;
+   if (likely(!r->err && r->len - r->pos >= 8)) {
+      uint64_t v;
+      memcpy(&v, r->data + r->pos, 8);
+      r->pos += 8;
+      return v;
+   }
+   r->err = true;
+   return 0;
 }
 
 static uint64_t pb_rd_uint_slow(pb_rd_t *r, uint64_t v, unsigned shift)
@@ -2394,13 +2410,15 @@ static mir_unit_t *rd_unit_payload(mir_context_t *mc, const mir_persist_t *p,
    if (!r->err && nnodes > 0) {
       mu->num_nodes = nnodes;
       mu->max_nodes = nnodes;
-      mu->nodes = xcalloc_array(nnodes, sizeof(node_data_t));
+      mu->nodes = xmalloc_array(nnodes, sizeof(node_data_t));
 
       for (unsigned i = 0; i < nnodes && !r->err; i++) {
          node_data_t *nd = &(mu->nodes[i]);
          nd->op = (mir_op_t)pb_rd_uint(r);
-         if (nd->op == _MIR_DELETED_OP)
+         if (unlikely(nd->op == _MIR_DELETED_OP)) {
+            memset(nd, '\0', sizeof(*nd));
             continue;
+         }
 
          nd->type  = rd_type(p, r);
          nd->stamp.bits = (uint32_t)pb_rd_uint(r);
@@ -2447,6 +2465,8 @@ static mir_unit_t *rd_unit_payload(mir_context_t *mc, const mir_persist_t *p,
                nd->locus = rd_obj(p, r);
                break;
             default:
+               nd->bits[0] = 0;
+               nd->bits[1] = 0;
                break;
             }
          }
@@ -2457,10 +2477,7 @@ static mir_unit_t *rd_unit_payload(mir_context_t *mc, const mir_persist_t *p,
       mu->num_vregs = (unsigned)pb_rd_uint(r);
       if (!r->err && nnodes > 0) {
          mu->vregs = xmalloc_array(nnodes, sizeof(mir_vreg_t));
-         for (unsigned i = 0; i < nnodes && !r->err; i++) {
-            mu->vregs[i].first = pb_rd_u16(r);
-            mu->vregs[i].width = pb_rd_u16(r);
-         }
+         pb_rd_bytes(r, mu->vregs, (size_t)nnodes * sizeof(mir_vreg_t));
       }
    }
 

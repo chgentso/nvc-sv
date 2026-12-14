@@ -1793,6 +1793,23 @@ bool mir_eval_svcore(mir_unit_t *mu, mir_eval_scratch_t *scratch,
    unsigned cur_bb = 0;
    unsigned prev_bb = UINT32_MAX;
 
+   // Cache the canonical svcore u64 / u64* type IDs so hot ops skip mir_type_data()
+   mir_type_t fast_u64 = MIR_NULL_TYPE, fast_u64p = MIR_NULL_TYPE;
+   if (mu->params.count > 0) {
+      const mir_type_t p0 = mu->params.items[0].type;
+      const type_data_t *p0td = mir_type_data(mu, p0);
+      if (p0td->class == MIR_TYPE_POINTER) {
+         const type_data_t *etd = mir_type_data(mu, p0td->u.pointer);
+         if (etd->class == MIR_TYPE_VEC2 && etd->u.vec.size == 64
+             && !etd->u.vec.issigned) {
+            fast_u64p = p0;
+            fast_u64 = p0td->u.pointer;
+         }
+      }
+   }
+   const node_data_t *const nodes = mu->nodes;
+   const mir_value_t *const argspill = mu->argspill;
+
    for (;;) {
       const block_data_t *bd = &mu->blocks.items[cur_bb];
       unsigned i = 0;
@@ -1823,8 +1840,9 @@ bool mir_eval_svcore(mir_unit_t *mu, mir_eval_scratch_t *scratch,
 
       for (; i < bd->num_nodes; i++) {
          const node_id_t nid = bd->nodes[i];
-         const node_data_t *n = &mu->nodes[nid];
-         const mir_value_t *na = mir_get_args(mu, n);
+         const node_data_t *n = &nodes[nid];
+         const mir_value_t *na = (n->nargs <= MIR_INLINE_ARGS)
+            ? n->args : (argspill + n->spilloff);
 
          switch (n->op) {
          case MIR_OP_COMMENT:
@@ -1842,6 +1860,13 @@ bool mir_eval_svcore(mir_unit_t *mu, mir_eval_scratch_t *scratch,
             {
                const void *ptr = (const void *)(uintptr_t)
                   svcore_eval_val(vals, vars, args, na[0]);
+               if (likely(n->type.bits == fast_u64.bits
+                          || n->type.bits == fast_u64p.bits)) {
+                  uint64_t v;
+                  memcpy(&v, ptr, 8);
+                  vals[nid] = v;
+                  break;
+               }
                const type_data_t *td = mir_type_data(mu, n->type);
                if (td->class == MIR_TYPE_INT || td->class == MIR_TYPE_OFFSET) {
                   switch (td->repr) {
@@ -1881,6 +1906,11 @@ bool mir_eval_svcore(mir_unit_t *mu, mir_eval_scratch_t *scratch,
                void *ptr = (void *)(uintptr_t)
                   svcore_eval_val(vals, vars, args, na[0]);
                const uint64_t v = svcore_eval_val(vals, vars, args, na[1]);
+               if (likely(na[0].tag == MIR_TAG_NODE
+                          && nodes[na[0].id].type.bits == fast_u64p.bits)) {
+                  memcpy(ptr, &v, 8);
+                  break;
+               }
                const type_data_t *ptd = mir_type_data(mu, mir_get_type(mu, na[0]));
                const type_data_t *etd = mir_type_data(mu, ptd->u.pointer);
                unsigned sz = 8;
@@ -1895,6 +1925,10 @@ bool mir_eval_svcore(mir_unit_t *mu, mir_eval_scratch_t *scratch,
                   svcore_eval_val(vals, vars, args, na[0]);
                const int64_t idx = (int64_t)
                   svcore_eval_val(vals, vars, args, na[1]);
+               if (likely(n->type.bits == fast_u64p.bits)) {
+                  vals[nid] = (uint64_t)(base + (intptr_t)idx * 8);
+                  break;
+               }
                const type_data_t *td = mir_type_data(mu, n->type);
                unsigned esz = 8;
                svcore_scalar_type_ok(mu, td->u.pointer, &esz);
@@ -2021,12 +2055,41 @@ bool mir_eval_svcore(mir_unit_t *mu, mir_eval_scratch_t *scratch,
          case MIR_OP_BINARY:
             {
                const mir_vec_op_t vop = (mir_vec_op_t)na[0].id;
+               const uint64_t l = svcore_eval_val(vals, vars, args, na[1]);
+               const uint64_t r = svcore_eval_val(vals, vars, args, na[2]);
+               if (likely(na[1].tag == MIR_TAG_NODE
+                          && nodes[na[1].id].type.bits == fast_u64.bits)) {
+                  uint64_t res = 0;
+                  switch (vop) {
+                  case MIR_VEC_BIT_AND: res = l & r; break;
+                  case MIR_VEC_BIT_OR:  res = l | r; break;
+                  case MIR_VEC_BIT_XOR: res = l ^ r; break;
+                  case MIR_VEC_ADD:     res = l + r; break;
+                  case MIR_VEC_SUB:     res = l - r; break;
+                  case MIR_VEC_MUL:     res = l * r; break;
+                  case MIR_VEC_SLL:     res = r < 64 ? (l << r) : 0; break;
+                  case MIR_VEC_SRL:     res = r < 64 ? (l >> r) : 0; break;
+                  case MIR_VEC_SRA:
+                     res = r < 64 ? (uint64_t)((int64_t)l >> r)
+                        : ((int64_t)l < 0 ? ~UINT64_C(0) : 0);
+                     break;
+                  case MIR_VEC_LT:      res = (l < r); break;
+                  case MIR_VEC_LEQ:     res = (l <= r); break;
+                  case MIR_VEC_GT:      res = (l > r); break;
+                  case MIR_VEC_GEQ:     res = (l >= r); break;
+                  case MIR_VEC_LOG_EQ:
+                  case MIR_VEC_CASE_EQ: res = (l == r); break;
+                  case MIR_VEC_LOG_NEQ:
+                  case MIR_VEC_CASE_NEQ: res = (l != r); break;
+                  default:              should_not_reach_here();
+                  }
+                  vals[nid] = res;
+                  break;
+               }
                const type_data_t *ltd = mir_type_data(mu, mir_get_type(mu, na[1]));
                const unsigned sz = ltd->u.vec.size;
                const bool issigned = ltd->u.vec.issigned;
                const uint64_t mask = svcore_u64_mask(sz);
-               const uint64_t l = svcore_eval_val(vals, vars, args, na[1]);
-               const uint64_t r = svcore_eval_val(vals, vars, args, na[2]);
                uint64_t res = 0;
                switch (vop) {
                case MIR_VEC_BIT_AND: res = (l & r) & mask; break;
@@ -2077,6 +2140,20 @@ bool mir_eval_svcore(mir_unit_t *mu, mir_eval_scratch_t *scratch,
          case MIR_OP_UNARY:
             {
                const mir_vec_op_t vop = (mir_vec_op_t)na[0].id;
+               if (likely(na[1].tag == MIR_TAG_NODE
+                          && nodes[na[1].id].type.bits == fast_u64.bits)) {
+                  const uint64_t a = svcore_eval_val(vals, vars, args, na[1]);
+                  switch (vop) {
+                  case MIR_VEC_BIT_NOT: vals[nid] = ~a; break;
+                  case MIR_VEC_LOG_NOT: vals[nid] = (a == 0); break;
+                  case MIR_VEC_SUB:     vals[nid] = (uint64_t)(-(int64_t)a); break;
+                  case MIR_VEC_BIT_AND: vals[nid] = (a == ~UINT64_C(0)); break;
+                  case MIR_VEC_BIT_OR:  vals[nid] = (a != 0); break;
+                  case MIR_VEC_BIT_XOR: vals[nid] = (uint64_t)__builtin_parityll(a); break;
+                  default:              should_not_reach_here();
+                  }
+                  break;
+               }
                const type_data_t *ltd = mir_type_data(mu, mir_get_type(mu, na[1]));
                const unsigned sz = ltd->u.vec.size;
                const uint64_t mask = svcore_u64_mask(sz);

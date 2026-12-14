@@ -4956,7 +4956,30 @@ static bool jit_llvm_cached_mir(llvm_jit_state_t *state, jit_func_t *f,
    jit_cache_key_t mkey;
    jit_cache_mir_key(state->cache, is_island, f->mir_digest, &mkey);
 
-   if (is_island && opt_get_int(OPT_JIT_REOPT_THRESHOLD) > 0) {
+   void *obj = NULL;
+   size_t sz = 0;
+   if (jit_cache_lookup(state->cache, &mkey, &obj, &sz)) {
+      if (is_island && opt_get_int(OPT_JIT_REOPT_THRESHOLD) > 0) {
+         jit_cache_mir_hdr_t mhdr;
+         if (jit_cache_unpack_mir(obj, sz, &mhdr, NULL, NULL, NULL, NULL)
+             && (mhdr.flags & JIT_MIR_F_ARM_REOPT)) {
+            jit_cache_key_t rkey;
+            jit_llvm_reopt_key(&mkey, &rkey);
+            void *robj = NULL;
+            size_t rsz = 0;
+            if (jit_cache_lookup(state->cache, &rkey, &robj, &rsz)) {
+               if (unpack_and_install_mir(state, f, robj, rsz, start_us,
+                                          note, true)) {
+                  free(obj);
+                  return true;
+               }
+            }
+         }
+      }
+      if (unpack_and_install_mir(state, f, obj, sz, start_us, note, false))
+         return true;
+   }
+   else if (is_island && opt_get_int(OPT_JIT_REOPT_THRESHOLD) > 0) {
       jit_cache_key_t rkey;
       jit_llvm_reopt_key(&mkey, &rkey);
 
@@ -4967,13 +4990,6 @@ static bool jit_llvm_cached_mir(llvm_jit_state_t *state, jit_func_t *f,
                                     note, true))
          return true;
    }
-
-   void *obj = NULL;
-   size_t sz = 0;
-   if (jit_cache_lookup(state->cache, &mkey, &obj, &sz)
-       && unpack_and_install_mir(state, f, obj, sz, start_us,
-                                 note, false))
-      return true;
 
    f->mir_cache_missed = 1;
    return false;
