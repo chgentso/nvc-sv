@@ -8563,6 +8563,31 @@ static void lower_case_stmt(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
    ACLEAR(preds);
 }
 
+static bool is_materialised_static_decl(flat_ctx_t *fc, blk_env_t *env,
+                                        vlog_node_t d)
+{
+   if (fc->func_depth > 0
+       || vlog_kind(d) != V_VAR_DECL
+       || !(vlog_flags(d) & VLOG_F_SIGNAL_STATIC))
+      return false;
+
+   const int32_t raw_nid = env_lookup_net(env, d);
+   if (raw_nid >= 0) {
+      const int32_t nid = core_net_find(fc->r, raw_nid);
+      return (fc->r->nets.items[nid].flags
+              & (CORE_NET_MATERIALISED | CORE_NET_WRITABLE)) != 0;
+   }
+
+   unpacked_arr_t *ua = env_lookup_unpacked(env, d);
+   if (ua != NULL && ua->depth > 0) {
+      const int32_t nid = core_net_find(fc->r, ua->base_net_id);
+      return (fc->r->nets.items[nid].flags
+              & (CORE_NET_MATERIALISED | CORE_NET_WRITABLE)) != 0;
+   }
+
+   return false;
+}
+
 static void lower_for_loop(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
                            vlog_node_t fl)
 {
@@ -8571,6 +8596,8 @@ static void lower_for_loop(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
       for (unsigned i = 0; i < vlog_decls(init); i++) {
          vlog_node_t d = vlog_decl(init, i);
          if (vlog_kind(d) == V_VAR_DECL || vlog_kind(d) == V_LOCAL_DECL) {
+            if (is_materialised_static_decl(fc, env, d))
+               continue;
             const uint32_t dw = vlog_has_type(d) ? MAX(1u, vlog_size(vlog_type(d))) : 32;
             const bool dsg = vlog_is_signed(d);
             const bool d2s = vlog_has_type(d) ? vlog_is_two_state(vlog_type(d)) : false;
@@ -8646,6 +8673,8 @@ static void lower_stmt(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
       for (unsigned i = 0; i < vlog_decls(s); i++) {
          vlog_node_t d = vlog_decl(s, i);
          if (vlog_kind(d) == V_VAR_DECL || vlog_kind(d) == V_LOCAL_DECL) {
+            if (is_materialised_static_decl(fc, env, d))
+               continue;
             const uint32_t dw = vlog_has_type(d) ? MAX(1u, vlog_size(vlog_type(d))) : 32;
             const bool dsg = vlog_is_signed(d);
             const bool d2s = vlog_has_type(d) ? vlog_is_two_state(vlog_type(d)) : false;
@@ -10172,6 +10201,8 @@ static void lower_always_stmt(flat_ctx_t *fc, blk_env_t *env, vlog_node_t s)
             for (unsigned i = 0; i < vlog_decls(top); i++) {
                vlog_node_t d = vlog_decl(top, i);
                if (vlog_kind(d) == V_VAR_DECL || vlog_kind(d) == V_LOCAL_DECL) {
+                  if (is_materialised_static_decl(fc, env, d))
+                     continue;
                   const uint32_t dw = vlog_has_type(d)
                      ? MAX(1u, vlog_size(vlog_type(d))) : 32;
                   add_local_var(fc, d, dw, vlog_is_signed(d),
@@ -10210,6 +10241,8 @@ static void lower_always_stmt(flat_ctx_t *fc, blk_env_t *env, vlog_node_t s)
       for (unsigned i = 0; i < vlog_decls(blk); i++) {
          vlog_node_t d = vlog_decl(blk, i);
          if (vlog_kind(d) == V_VAR_DECL || vlog_kind(d) == V_LOCAL_DECL) {
+            if (is_materialised_static_decl(fc, env, d))
+               continue;
             const uint32_t dw = vlog_has_type(d)
                ? MAX(1u, vlog_size(vlog_type(d))) : 32;
             add_local_var(fc, d, dw, vlog_is_signed(d),

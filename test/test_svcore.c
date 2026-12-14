@@ -9105,6 +9105,137 @@ START_TEST(test_svcore_auto_admits_sync_region_and_rejects_tiny)
 }
 END_TEST
 
+START_TEST(test_svcore_static_block_local_wave)
+{
+   // Hoisted static block-local variables (VLOG_F_SIGNAL_STATIC) in
+   // always_comb and always_ff must drive their module-level core_net_t when
+   // materialised (e.g. --wave) rather than being shadowed by local temps.
+   const char *src =
+      "module sbl_dut(\n"
+      "  input  logic        clk,\n"
+      "  input  logic        rst,\n"
+      "  input  logic [15:0] din,\n"
+      "  output logic [15:0] dout,\n"
+      "  output logic [15:0] c_out\n"
+      ");\n"
+      "  logic [15:0] r0;\n"
+      "  always_comb begin : p_comb\n"
+      "    logic [7:0]  v_narrow;\n"
+      "    logic [98:0] v_wide;\n"
+      "    v_narrow = din[7:0] ^ 8'h5a;\n"
+      "    v_wide   = {67'b0, din, v_narrow, 8'b11001011};\n"
+      "    c_out    = v_wide[23:8] ^ {8'h00, v_narrow};\n"
+      "  end\n"
+      "  always_ff @(posedge clk or posedge rst) begin : p_seq\n"
+      "    logic [15:0] v_seq;\n"
+      "    if (rst) begin\n"
+      "      r0 <= 16'h0001;\n"
+      "    end else begin\n"
+      "      v_seq = (din + r0) ^ 16'ha55a;\n"
+      "      r0 <= v_seq + 16'd3;\n"
+      "    end\n"
+      "  end\n"
+      "  assign dout = r0;\n"
+      "endmodule\n"
+      "module top_sbl;\n"
+      "  logic        clk = 0, rst = 1;\n"
+      "  logic [15:0] din = 16'h1234;\n"
+      "  wire  [15:0] dout, c_out;\n"
+      "  sbl_dut dut(.clk(clk), .rst(rst), .din(din), .dout(dout), .c_out(c_out));\n"
+      "  initial begin\n"
+      "    #5 clk = 1; #5 clk = 0; rst = 0;\n"
+      "    din = 16'h2345; #5 clk = 1; #5 clk = 0;\n"
+      "    din = 16'h3456; #5 clk = 1; #5 clk = 0;\n"
+      "    din = 16'h4567; #5 clk = 1; #5 clk = 0;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   const int saved_engine  = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast    = opt_get_int(OPT_ISLAND_FAST);
+
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, strlen(src), loc_file_ref("test_sbl_wave.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t vm;
+   while ((vm = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), vm);
+      vlog_check(vm);
+      fail_if_errors();
+      vlog_simp(vm);
+   }
+
+   char tmpdir[] = "/tmp/nvc-svcore-sbl-XXXXXX";
+   ck_assert_ptr_nonnull(mkdtemp(tmpdir));
+   char vcd_off[256], vcd_core[256];
+   checked_sprintf(vcd_off, sizeof(vcd_off), "%s/off.vcd", tmpdir);
+   checked_sprintf(vcd_core, sizeof(vcd_core), "%s/core.vcd", tmpdir);
+
+   ident_t qual = ident_prefix(lib_name(lib_work()),
+                               ident_new("top_sbl"), '.');
+   object_t *obj = lib_get_generic(lib_work(), qual, NULL);
+   ck_assert_ptr_nonnull(obj);
+
+   for (int mode = 0; mode < 2; mode++) {
+      access_reset();
+      access_imply_wave_glob(NULL, true, "--wave");
+      access_finalise();
+      opt_set_int(OPT_SV_ENGINE, mode == 0 ? SV_ENGINE_ISLANDS : SV_ENGINE_CORE);
+      opt_set_int(OPT_RTL_ISLANDS, mode == 0 ? RTL_ISLANDS_OFF : RTL_ISLANDS_HIER);
+      opt_set_int(OPT_ISLAND_FAST, mode == 0 ? 0 : 1);
+
+      svcore_reset();
+      mir_context_t *mc = mir_context_new();
+      unit_registry_t *ur = unit_registry_new(mc);
+      jit_t *jit = jit_new(ur, mc);
+      rt_model_t *model = model_new(jit, NULL);
+      vpi_context_t *vpi = vpi_context_new();
+
+      object_t *tops[1] = { obj };
+      tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+      fail_if_errors();
+
+      if (mode == 1) {
+         core_design_t *d = svcore_get_design();
+         ck_assert_ptr_nonnull(d);
+         ck_assert_uint_eq(d->regions.count, 1);
+      }
+
+      wave_dumper_t *wd = wave_dumper_new(mode == 0 ? vcd_off : vcd_core,
+                                          NULL, top, WAVE_FORMAT_VCD);
+      vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+      model_reset(model);
+      wave_dumper_restart(wd, model, jit);
+      model_run(model, UINT64_MAX);
+      fail_if_errors();
+
+      wave_dumper_free(wd);
+      model_free(model);
+      vpi_context_free(vpi);
+      jit_free(jit);
+      unit_registry_free(ur);
+      mir_context_free(mc);
+      vlog_lower_forget_context();
+      svcore_reset();
+   }
+
+   char *s_off LOCAL = read_vcd_no_date(vcd_off);
+   char *s_core LOCAL = read_vcd_no_date(vcd_core);
+   ck_assert_str_eq(s_off, s_core);
+   ck_assert_ptr_nonnull(strstr(s_core, "v_wide$static"));
+   ck_assert_ptr_nonnull(strstr(s_core, "v_seq$static"));
+
+   remove(vcd_off);
+   remove(vcd_core);
+   rmdir(tmpdir);
+   access_reset();
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -9171,6 +9302,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_s25c_hier_mem_silent_and_lazy_driving);
    tcase_add_test(tc, test_svcore_cond_dumpvars_wave_guard);
    tcase_add_test(tc, test_svcore_auto_admits_sync_region_and_rejects_tiny);
+   tcase_add_test(tc, test_svcore_static_block_local_wave);
    suite_add_tcase(s, tc);
 
    return s;
