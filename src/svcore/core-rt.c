@@ -684,7 +684,7 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       else if (net->is_two_state) {
          kind = CORE_INIT_ZERO;
       }
-      else if ((is_undriven || is_asens) && net->decl != NULL
+      else if (is_undriven && net->decl != NULL
                && vlog_kind(net->decl) == V_NET_DECL) {
          kind = CORE_INIT_Z;
       }
@@ -1074,9 +1074,14 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
          else if (sn->is_two_state) {
             kind = CORE_INIT_ZERO;
          }
-         else if (sn->decl != NULL && vlog_kind(sn->decl) == V_NET_DECL) {
+         else if (!(sn->flags & (CORE_NET_FF | CORE_NET_LATCH | CORE_NET_INPUT))
+                  && sn->driver_v < 0 && sn->decl != NULL
+                  && vlog_kind(sn->decl) == V_NET_DECL) {
             kind = CORE_INIT_Z;
          }
+         // Note: in NVC's kernel, driven Verilog nets (wire) start at X (0x03)
+         // at time 0, so a continuous assign driving X does not generate a t=0
+         // event for always @(wire), while driving 0/1/Z does (island_arm1).
          uint32_t mnba_bk = CORE_NO_SLOT;
          if (sn->flags & CORE_NET_MULTI_NBA) {
             for (unsigned b = 0; b < s->ff_banks.count && mnba_bk == CORE_NO_SLOT; b++) {
@@ -1424,6 +1429,7 @@ struct _core_rt_region {
    core_watch_ctx_t *watch_ctxs;
 
    uint8_t          *in_dirty;
+   uint8_t          *in_event_seen;
    A(uint32_t)       dirty_ins;
    uint64_t          dirty_steps[CORE_STEP_MASK_WORDS];
    uint64_t          ran_steps[CORE_STEP_MASK_WORDS];
@@ -2318,6 +2324,8 @@ static bool ingest_one_input(core_rt_region_t *reg, uint32_t idx)
          bv = 0;
       }
       if (*sa == av && *sb_p == bv) {
+         if (unlikely(reg->unfired_astars.count > 0 && reg->in_event_seen[idx]))
+            return true;
          if (unlikely(reg->two_state_mode
                       && (io->flags & (CORE_IO_CLOCK | CORE_IO_ASYNC_RST)) != 0)) {
             if (io->flags & CORE_IO_CLOCK)
@@ -2363,6 +2371,9 @@ static bool ingest_one_input(core_rt_region_t *reg, uint32_t idx)
          update_input_xbit(reg, idx, any_b != 0);
 
       free(heap);
+      if (!changed
+          && unlikely(reg->unfired_astars.count > 0 && reg->in_event_seen[idx]))
+         return true;
       if (!changed
           && unlikely(reg->two_state_mode
                       && (io->flags & (CORE_IO_CLOCK | CORE_IO_ASYNC_RST)) != 0)) {
@@ -3447,6 +3458,7 @@ void *x_svcore_register(const void *desc_blob, size_t size)
 
    reg->in_has_x  = xcalloc_array(MAX(1u, h->n_inputs), 1);
    reg->in_dirty  = xcalloc_array(MAX(1u, h->n_inputs), 1);
+   reg->in_event_seen = xcalloc_array(MAX(1u, h->n_inputs), 1);
    reg->in_changed = xcalloc_array(MAX(1u, h->n_inputs), 1);
    reg->in_sigs   = xcalloc_array(MAX(1u, h->n_inputs), sizeof(core_sig_bind_t));
    reg->in_watches = xcalloc_array(MAX(1u, h->n_inputs), sizeof(rt_watch_t *));
@@ -3818,6 +3830,8 @@ void rt_svcore_input_watch(rt_model_t *m, rt_watch_t *w)
       reg->in_dirty[idx] = 1;
       APUSH(reg->dirty_ins, idx);
    }
+   if (unlikely(reg->unfired_astars.count > 0 && !reg->mgr->in_reset))
+      reg->in_event_seen[idx] = 1;
    mgr_enqueue_dirty(reg);
 }
 
@@ -4033,6 +4047,7 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
 
       reg->dirty_ins.count = 0;
       memset(reg->in_dirty, 0, MAX(1u, h->n_inputs));
+      memset(reg->in_event_seen, 0, MAX(1u, h->n_inputs));
       memset(reg->comb_bail, 0, MAX(1u, h->n_comb_parts) * sizeof(core_bail_state_t));
       memset(reg->latch_bail, 0, MAX(1u, h->n_latch_steps) * sizeof(core_bail_state_t));
       memset(reg->ff_bail, 0, MAX(1u, h->n_ff_banks) * sizeof(core_bail_state_t));
@@ -4155,6 +4170,8 @@ static bool slot_differs_from_init(const core_rt_region_t *reg, uint32_t sn_idx)
             }
             return false;
          }
+         if (reg->in_event_seen[ii])
+            return true;
          const uint32_t off = reg->astar_init_off[sn_idx];
          for (uint32_t w = 0; w < sn->nwords; w++) {
             const uint64_t wm = word_mask(sn->width, w);
@@ -4273,6 +4290,7 @@ static bool core_eval_reset_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg
       }
       reg->dirty_ins.count = 0;
       memset(reg->in_dirty, 0, MAX(1u, h->n_inputs));
+      memset(reg->in_event_seen, 0, MAX(1u, h->n_inputs));
       reg->dirty = false;
 
       if (ra->first || in_changed) {
@@ -4437,6 +4455,7 @@ void rt_svcore_mark_reset_edges(rt_svcore_mgr_t *mgr)
 
       reg->dirty_ins.count = 0;
       memset(reg->in_dirty, 0, MAX(1u, h->n_inputs));
+      memset(reg->in_event_seen, 0, MAX(1u, h->n_inputs));
       reg->clk_in_changed = false;
       reg->rst_in_changed = false;
       reg->deriv_clk_ff_chg = false;
@@ -5410,6 +5429,7 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
       free(reg->latch_has_x);
       free(reg->ff_cur_has_x);
       free(reg->in_dirty);
+      free(reg->in_event_seen);
       ACLEAR(reg->dirty_ins);
       free(reg->in_changed);
       ACLEAR(reg->changed_ins);

@@ -6206,7 +6206,8 @@ static void lower_for_loop(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
              && vlog_has_ref(vlog_target(ist))) {
             vlog_node_t ld = vlog_ref(vlog_target(ist));
             if (vlog_kind(ld) == V_VAR_DECL && vlog_ranges(ld) == 0
-                && lookup_local_id(fc, ld) == 0) {
+                && lookup_local_id(fc, ld) == 0
+                && (ssa->is_seq || env_lookup_net(env, ld) < 0)) {
                const uint32_t dw = vlog_has_type(ld)
                   ? MAX(1u, vlog_size(vlog_type(ld))) : 32;
                add_local_var(fc, ld, dw, vlog_is_signed(ld),
