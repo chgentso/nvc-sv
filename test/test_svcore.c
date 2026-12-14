@@ -8849,7 +8849,10 @@ START_TEST(test_svcore_auto_admits_sync_region_and_rejects_tiny)
       "module top_auto_big;\n"
       "  logic       clk = 0, rst = 1;\n"
       "  logic [7:0] din = 8'h3c;\n"
-      "  logic [7:0] dout, res;\n"
+      "  logic [7:0] dout, tiny_o, res;\n"
+      "  // Tiny sibling elaborated before the big hierarchical DUT ensures\n"
+      "  // rejecting an earlier region does not break child region_id matching.\n"
+      "  auto_tiny_dut u_skip(.clk(clk), .din(din), .dout(tiny_o));\n"
       "  auto_big_dut dut(.clk(clk), .rst(rst), .din(din), .dout(dout));\n"
       "  initial begin\n"
       "    #5 clk = 1; #5 clk = 0; rst = 0;\n"
@@ -8857,7 +8860,7 @@ START_TEST(test_svcore_auto_admits_sync_region_and_rejects_tiny)
       "      din = din + 8'h11;\n"
       "      #5 clk = 1; #5 clk = 0;\n"
       "    end\n"
-      "    res = dout;\n"
+      "    res = dout ^ tiny_o;\n"
       "    $finish;\n"
       "  end\n"
       "endmodule\n"
@@ -8960,9 +8963,13 @@ START_TEST(test_svcore_auto_admits_sync_region_and_rejects_tiny)
       core_design_t *d = svcore_get_design();
       if (pass == 1 || pass == 2) {
          // auto (plain AND with --wave) admits the 36-FF sync DUT to core
+         // while rejecting u_skip and keeping all child generate blocks inside
+         // dut (0 spurious cutouts).
          ck_assert_ptr_nonnull(d);
          ck_assert_uint_eq(d->regions.count, 1);
          ck_assert(svcore_region_is_active(d->regions.items[0]));
+         ck_assert_uint_eq(d->regions.items[0]->cutouts.count, 0);
+         ck_assert_uint_gt(d->regions.items[0]->blocks.count, 1);
       }
       else if (pass == 3) {
          // Non-wave mass external read materialisation rejects core under auto

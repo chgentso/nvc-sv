@@ -13021,7 +13021,7 @@ core_design_t *svcore_build_regions(tree_t top)
                    istr(rb->hier_name));
          continue;
       }
-      core_region_t *r = flatten_region(&idx, rb, (int32_t)design->regions.count);
+      core_region_t *r = flatten_region(&idx, rb, rb->region_id);
       if (is_auto) {
          const char *why = NULL;
          if (!core_auto_pre_opt_ok(r, &why)) {
@@ -13035,6 +13035,7 @@ core_design_t *svcore_build_regions(tree_t top)
             continue;
          }
       }
+      r->id = (int32_t)design->regions.count;
       APUSH(design->regions, r);
    }
 
