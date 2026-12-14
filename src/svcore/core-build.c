@@ -6946,6 +6946,20 @@ static bool stmts_have_unique(const vlog_node_list_t *stmts)
    return false;
 }
 
+typedef A(comb_sens_slice_t) comb_sens_slice_list_t;
+
+static void add_comb_sens_slice(comb_sens_slice_list_t *list,
+                                comb_sens_slice_t sl)
+{
+   for (unsigned j = 0; j < list->count; j++) {
+      const comb_sens_slice_t *o = &(list->items[j]);
+      if (o->net_id == sl.net_id && o->bit_lo == sl.bit_lo
+          && o->bit_width == sl.bit_width)
+         return;
+   }
+   APUSH(*list, sl);
+}
+
 static void lower_always_comb(flat_ctx_t *fc, blk_env_t *env,
                               const vlog_node_list_t *stmts,
                               bool is_always_star, vlog_node_t ctrl)
@@ -6979,7 +6993,7 @@ static void lower_always_comb(flat_ctx_t *fc, blk_env_t *env,
    A(int32_t) sens = AINIT;
    const bool explicit_sens = is_always_star && ctrl != NULL
       && vlog_params(ctrl) > 0;
-   A(comb_sens_slice_t) sens_slices = AINIT;
+   comb_sens_slice_list_t sens_slices = AINIT;
    if (explicit_sens) {
       const unsigned np = vlog_params(ctrl);
       for (unsigned i = 0; i < np; i++) {
@@ -6987,6 +7001,8 @@ static void lower_always_comb(flat_ctx_t *fc, blk_env_t *env,
          if (vlog_kind(ev) == V_EVENT && vlog_has_value(ev)) {
             vlog_node_t orig_v = vlog_value(ev);
             vlog_node_t v = orig_v;
+            vlog_node_t steps[16];
+            int nsteps = 0;
             bool all_static = true;
             while (vlog_kind(v) == V_BIT_SELECT
                    || vlog_kind(v) == V_PART_SELECT
@@ -7004,9 +7020,91 @@ static void lower_always_comb(flat_ctx_t *fc, blk_env_t *env,
                       || !blk_eval_const_int(env->bn, vlog_right(v), &t2))
                      all_static = false;
                }
+               if (nsteps < 16)
+                  steps[nsteps++] = v;
+               else
+                  all_static = false;
                v = vlog_value(v);
             }
             if (vlog_kind(v) == V_REF && vlog_has_ref(v)) {
+               unpacked_arr_t *ua = env_lookup_unpacked(env, vlog_ref(v));
+               if (ua != NULL) {
+                  if (nsteps == 0) {
+                     for (uint32_t k = 0; k < ua->depth; k++) {
+                        const int32_t c_nid =
+                           core_net_find(fc->r, ua->base_net_id + (int32_t)k);
+                        add_comb_sens_slice(&sens_slices, (comb_sens_slice_t){
+                           .net_id    = c_nid,
+                           .bit_lo    = 0,
+                           .bit_width = ua->width,
+                        });
+                     }
+                  }
+                  else if (vlog_kind(steps[nsteps - 1]) == V_BIT_SELECT
+                           && vlog_params(steps[nsteps - 1]) >= 1) {
+                     int64_t iv = 0;
+                     if (blk_eval_const_int(env->bn,
+                                            vlog_param(steps[nsteps - 1], 0),
+                                            &iv)) {
+                        const int64_t ep = iv - ua->lo;
+                        if (ep >= 0 && (uint64_t)ep < ua->depth) {
+                           const int32_t c_nid =
+                              core_net_find(fc->r,
+                                            ua->base_net_id + (int32_t)ep);
+                           comb_sens_slice_t sl = {
+                              .net_id    = c_nid,
+                              .bit_lo    = 0,
+                              .bit_width = ua->width,
+                           };
+                           if ((nsteps > 1
+                                || vlog_params(steps[nsteps - 1]) > 1)
+                               && all_static) {
+                              const int32_t ev_v =
+                                 lower_select_read(fc, env, NULL, orig_v);
+                              if (ev_v >= 0) {
+                                 const core_vert_t *bv =
+                                    &(fc->r->verts.items[ev_v]);
+                                 if (bv->op == CORE_OP_EXTRACT && bv->a >= 0
+                                     && fc->r->verts.items[bv->a].op == CORE_OP_NET_RD
+                                     && fc->r->verts.items[bv->a].a == c_nid
+                                     && bv->bit_lo + bv->width <= ua->width) {
+                                    sl.bit_lo = bv->bit_lo;
+                                    sl.bit_width = bv->width;
+                                 }
+                              }
+                           }
+                           add_comb_sens_slice(&sens_slices, sl);
+                        }
+                     }
+                  }
+                  else if (vlog_kind(steps[nsteps - 1]) == V_PART_SELECT
+                           && vlog_subkind(steps[nsteps - 1]) == V_RANGE_CONST) {
+                     int64_t sl_v = 0, sr_v = 0;
+                     if (blk_eval_const_int(env->bn,
+                                            vlog_left(steps[nsteps - 1]),
+                                            &sl_v)
+                         && blk_eval_const_int(env->bn,
+                                               vlog_right(steps[nsteps - 1]),
+                                               &sr_v)) {
+                        const int64_t ilo = MIN(sl_v, sr_v);
+                        const int64_t ihi = MAX(sl_v, sr_v);
+                        for (int64_t iv = ilo; iv <= ihi; iv++) {
+                           const int64_t ep = iv - ua->lo;
+                           if (ep >= 0 && (uint64_t)ep < ua->depth) {
+                              const int32_t c_nid =
+                                 core_net_find(fc->r,
+                                               ua->base_net_id + (int32_t)ep);
+                              add_comb_sens_slice(&sens_slices, (comb_sens_slice_t){
+                                 .net_id    = c_nid,
+                                 .bit_lo    = 0,
+                                 .bit_width = ua->width,
+                              });
+                           }
+                        }
+                     }
+                  }
+                  continue;
+               }
                const int32_t nid = env_lookup_net(env, vlog_ref(v));
                if (nid >= 0) {
                   const int32_t c_nid = core_net_find(fc->r, nid);
@@ -7029,17 +7127,7 @@ static void lower_always_comb(flat_ctx_t *fc, blk_env_t *env,
                         }
                      }
                   }
-                  bool dup = false;
-                  for (unsigned j = 0; j < sens_slices.count; j++) {
-                     const comb_sens_slice_t *o = &(sens_slices.items[j]);
-                     if (o->net_id == sl.net_id && o->bit_lo == sl.bit_lo
-                         && o->bit_width == sl.bit_width) {
-                        dup = true;
-                        break;
-                     }
-                  }
-                  if (!dup)
-                     APUSH(sens_slices, sl);
+                  add_comb_sens_slice(&sens_slices, sl);
                }
             }
          }
@@ -7050,28 +7138,35 @@ static void lower_always_comb(flat_ctx_t *fc, blk_env_t *env,
       // always @(a[1]) y = a[0]): eject cleanly to islands/svsim.
       for (unsigned k = 0; k < fc->comb_sens_slices.count; k++) {
          const comb_sens_slice_t rsl = fc->comb_sens_slices.items[k];
+         const int32_t rnid = core_net_find(fc->r, rsl.net_id);
          bool written = false;
          for (unsigned i = 0; i < ssa.binds.count; i++) {
             if (ssa.binds.items[i].written
-                && ssa.binds.items[i].target_id == rsl.net_id) {
+                && ssa.binds.items[i].target_id >= 0
+                && core_net_find(fc->r, ssa.binds.items[i].target_id) == rnid) {
                written = true;
                break;
             }
          }
          if (written)
             continue;
-         bool covered = false;
-         for (unsigned j = 0; j < sens_slices.count; j++) {
-            const comb_sens_slice_t *o = &(sens_slices.items[j]);
-            if (o->net_id == rsl.net_id && o->bit_lo <= rsl.bit_lo
-                && o->bit_lo + o->bit_width >= rsl.bit_lo + rsl.bit_width) {
-               covered = true;
-               break;
+         uint32_t cur_lo = rsl.bit_lo;
+         const uint32_t rsl_hi = rsl.bit_lo + rsl.bit_width;
+         bool progress = true;
+         while (cur_lo < rsl_hi && progress) {
+            progress = false;
+            for (unsigned j = 0; j < sens_slices.count; j++) {
+               const comb_sens_slice_t *o = &(sens_slices.items[j]);
+               if (o->net_id == rnid && o->bit_lo <= cur_lo
+                   && o->bit_lo + o->bit_width > cur_lo) {
+                  cur_lo = o->bit_lo + o->bit_width;
+                  progress = true;
+               }
             }
          }
-         if (!covered) {
+         if (cur_lo < rsl_hi) {
             explicit_sens_uncov_t u = {
-               .net_id = rsl.net_id,
+               .net_id = rnid,
                .stmt   = stmts->count > 0 ? stmts->items[0] : NULL,
                .block  = env->bn->block,
             };

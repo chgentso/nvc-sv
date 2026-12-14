@@ -4540,6 +4540,155 @@ START_TEST(test_svcore_mixed_slices_glitch_and_blocking_clk)
 }
 END_TEST
 
+START_TEST(test_svcore_explicit_sens_unpacked_and_skip_opaque)
+{
+   // Verify:
+   // 1. Explicit always @(...) naming scalarized unpacked array elements
+   //    (arr[0], arr[1]), unpacked ranges (wbuf[1:0]), and split packed slices
+   //    (x[3:0] or x[7:4]) stays active in svcore (no false-positive opaque).
+   // 2. Regions with opaques are skipped in svcore_schedule_design() and
+   //    svcore_emit_design() (r->sched == NULL).
+   const char *src =
+      "module dut_unpacked_sens (\n"
+      "  input  logic       clk,\n"
+      "  input  logic [1:0] sel,\n"
+      "  input  logic [7:0] d0,\n"
+      "  input  logic [7:0] d1,\n"
+      "  input  logic [7:0] x,\n"
+      "  output logic [7:0] y,\n"
+      "  output logic [7:0] z\n"
+      ");\n"
+      "  reg [7:0] arr [1:0];\n"
+      "  wire [7:0] wbuf [0:1];\n"
+      "  assign wbuf[0] = d0;\n"
+      "  assign wbuf[1] = d1;\n"
+      "  always @(posedge clk) begin\n"
+      "    arr[0] <= d0;\n"
+      "    arr[1] <= d1;\n"
+      "  end\n"
+      "  always @(sel or arr[0] or arr[1] or wbuf[0:1]) begin\n"
+      "    case (sel)\n"
+      "      2'd0: y = arr[0];\n"
+      "      2'd1: y = arr[1];\n"
+      "      2'd2: y = wbuf[0];\n"
+      "      default: y = wbuf[1];\n"
+      "    endcase\n"
+      "  end\n"
+      "  always @(x[3:0] or x[7:4]) begin\n"
+      "    z = x ^ 8'h5a;\n"
+      "  end\n"
+      "endmodule\n"
+      "module dut_opaque_sens (\n"
+      "  input  logic [1:0] a,\n"
+      "  output logic       y\n"
+      ");\n"
+      "  always @(a[1]) y = a[0];\n"
+      "endmodule\n"
+      "module top_unpacked_sens;\n"
+      "  logic clk = 0;\n"
+      "  logic [1:0] sel = 0;\n"
+      "  logic [7:0] d0 = 8'h11, d1 = 8'h22, x = 8'h00;\n"
+      "  logic [1:0] ia = 2'b00;\n"
+      "  wire [7:0] y, z;\n"
+      "  wire iy;\n"
+      "  logic [7:0] err_cnt = 0;\n"
+      "  logic done = 0;\n"
+      "  dut_unpacked_sens u_ok (.clk(clk), .sel(sel), .d0(d0), .d1(d1), .x(x), .y(y), .z(z));\n"
+      "  dut_opaque_sens u_bad (.a(ia), .y(iy));\n"
+      "  initial begin\n"
+      "    #1 clk = 1; #1 clk = 0; #1;\n"
+      "    if (y !== 8'h11) err_cnt = err_cnt + 1;\n"
+      "    sel = 2'd1; #1;\n"
+      "    if (y !== 8'h22) err_cnt = err_cnt + 1;\n"
+      "    sel = 2'd2; d0 = 8'h33; #1;\n"
+      "    if (y !== 8'h33) err_cnt = err_cnt + 1;\n"
+      "    sel = 2'd3; d1 = 8'h44; #1;\n"
+      "    if (y !== 8'h44) err_cnt = err_cnt + 1;\n"
+      "    x = 8'ha5; #1;\n"
+      "    if (z !== 8'hff) err_cnt = err_cnt + 1;\n"
+      "    ia = 2'b10; #1;\n"
+      "    if (iy !== 1'b0) err_cnt = err_cnt + 1;\n"
+      "    ia = 2'b11; #1;\n"
+      "    if (iy !== 1'b0) err_cnt = err_cnt + 1;\n"
+      "    ia = 2'b01; #1;\n"
+      "    if (iy !== 1'b1) err_cnt = err_cnt + 1;\n"
+      "    done = 1;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast = opt_get_int(OPT_ISLAND_FAST);
+
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, strlen(src), loc_file_ref("test_unp_sens.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t m;
+   while ((m = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), m);
+      vlog_check(m);
+      fail_if_errors();
+      vlog_simp(m);
+   }
+
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+   opt_set_int(OPT_ISLAND_FAST, 1);
+
+   svcore_reset();
+   ident_t qual = ident_prefix(lib_name(lib_work()),
+                               ident_new("top_unpacked_sens"), '.');
+   object_t *obj = lib_get_generic(lib_work(), qual, NULL);
+   ck_assert_ptr_nonnull(obj);
+
+   mir_context_t *mc = mir_context_new();
+   unit_registry_t *ur = unit_registry_new(mc);
+   jit_t *jit = jit_new(ur, mc);
+   rt_model_t *model = model_new(jit, NULL);
+   vpi_context_t *vpi = vpi_context_new();
+
+   object_t *tops[1] = { obj };
+   tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+   fail_if_errors();
+   ck_assert_ptr_nonnull(top);
+
+   core_design_t *cd = svcore_get_design();
+   ck_assert_ptr_nonnull(cd);
+   unsigned n_active = 0, n_skipped = 0;
+   for (unsigned i = 0; i < cd->regions.count; i++) {
+      core_region_t *r = cd->regions.items[i];
+      if (svcore_region_is_active(r))
+         n_active++;
+      else if (r->opaques.count > 0) {
+         ck_assert_ptr_null(r->sched);
+         n_skipped++;
+      }
+   }
+   ck_assert_uint_eq(n_active, 1);
+   ck_assert_uint_eq(n_skipped, 1);
+
+   vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+   model_reset(model);
+   model_run(model, UINT64_MAX);
+   fail_if_errors();
+
+   tree_t top_blk = tree_stmt(top, 0);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "done"), 1);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "err_cnt"), 0);
+
+   model_free(model);
+   vpi_context_free(vpi);
+   jit_free(jit);
+   unit_registry_free(ur);
+   mir_context_free(mc);
+   svcore_reset();
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -4578,6 +4727,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_udp_comb);
    tcase_add_test(tc, test_svcore_udp_seq);
    tcase_add_test(tc, test_svcore_mixed_slices_glitch_and_blocking_clk);
+   tcase_add_test(tc, test_svcore_explicit_sens_unpacked_and_skip_opaque);
    suite_add_tcase(s, tc);
 
    return s;

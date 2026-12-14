@@ -3513,7 +3513,7 @@ void svcore_precompile_design(core_design_t *d, mir_context_t *mc)
    for (unsigned i = 0; i < d->regions.count; i++) {
       const core_region_t *r = d->regions.items[i];
       const core_sched_t *s = r->sched;
-      if (s == NULL || s->failed)
+      if (r->opaques.count > 0 || s == NULL || s->failed)
          continue;
 #define ADD(list, field) \
       for (unsigned k = 0; k < s->list.count; k++) { \
@@ -3582,7 +3582,7 @@ void svcore_emit_design(core_design_t *d, mir_context_t *mc)
 
    for (unsigned i = 0; i < d->regions.count; i++) {
       core_region_t *r = d->regions.items[i];
-      if (r->sched == NULL || r->sched->failed)
+      if (r->opaques.count > 0 || r->sched == NULL || r->sched->failed)
          continue;
       svcore_emit_region(r, mc);
 
@@ -3665,7 +3665,7 @@ void svcore_emit_design(core_design_t *d, mir_context_t *mc)
       for (unsigned i = 0; i < d->regions.count; i++) {
          const core_region_t *r = d->regions.items[i];
          const core_sched_t *s = r->sched;
-         if (s == NULL || s->failed)
+         if (r->opaques.count > 0 || s == NULL || s->failed)
             continue;
          for (unsigned p = 0; p < s->comb_parts.count; p++) {
             check_unit_jit_irs(jit, mc, s->comb_parts.items[p].sym_2s, false,

@@ -3745,6 +3745,8 @@ void svcore_schedule_design(core_design_t *d)
 
    for (unsigned i = 0; i < d->regions.count; i++) {
       core_region_t *r = d->regions.items[i];
+      if (r->opaques.count > 0)
+         continue;
       if (svcore_schedule_region(r))
          n_ok++;
       else
@@ -3789,6 +3791,11 @@ void svcore_schedule_design(core_design_t *d)
          for (unsigned i = 0; i < d->regions.count; i++) {
             const core_region_t *r = d->regions.items[i];
             const core_sched_t *s = r->sched;
+            if (s == NULL) {
+               printf("  sched[%u] %s: SKIP (opaque=%u)\n",
+                      i, istr(r->root_name), r->opaques.count);
+               continue;
+            }
             printf("  sched[%u] %s: %s parts=%u lsteps=%u clk_dom=%u ff_banks=%u "
                    "mw_banks=%u arst_dom=%u sccs=%u(max=%u) state_w=%u next_w=%u "
                    "x_bits=%u ssa=%u slotv=%u max_irs=%u\n",
