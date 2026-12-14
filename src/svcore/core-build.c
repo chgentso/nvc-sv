@@ -7542,15 +7542,27 @@ static void populate_block_nets(flat_ctx_t *fc, blk_node_t *bn,
       hash_put(env->net_map, d, (void *)(intptr_t)(nid + 1));
 
       if (is_root) {
-         if (vlog_subkind(d) == V_PORT_INPUT) {
-            fc->r->nets.items[nid].flags |= CORE_NET_INPUT;
-            APUSH(fc->r->inputs, nid);
-            APUSH(fc->r->input_ports, d);
+         bool is_ext_port = false;
+         const int nports = vlog_ports(body);
+         for (int p = 0; p < nports; p++) {
+            vlog_node_t pref = vlog_port(body, p);
+            if (vlog_kind(pref) == V_REF && vlog_has_ref(pref)
+                && vlog_ref(pref) == d) {
+               is_ext_port = true;
+               break;
+            }
          }
-         else if (vlog_subkind(d) == V_PORT_OUTPUT) {
-            fc->r->nets.items[nid].flags |= CORE_NET_OUTPUT;
-            APUSH(fc->r->outputs, nid);
-            APUSH(fc->r->output_ports, d);
+         if (is_ext_port) {
+            if (vlog_subkind(d) == V_PORT_INPUT) {
+               fc->r->nets.items[nid].flags |= CORE_NET_INPUT;
+               APUSH(fc->r->inputs, nid);
+               APUSH(fc->r->input_ports, d);
+            }
+            else if (vlog_subkind(d) == V_PORT_OUTPUT) {
+               fc->r->nets.items[nid].flags |= CORE_NET_OUTPUT;
+               APUSH(fc->r->outputs, nid);
+               APUSH(fc->r->output_ports, d);
+            }
          }
       }
    }
