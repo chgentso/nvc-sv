@@ -356,8 +356,8 @@ typedef struct {
 } core_region_t;
 
 #define CORE_NO_SLOT             UINT32_MAX
-#define CORE_XMASK_WORDS         8
-#define CORE_XMASK_BITS          (CORE_XMASK_WORDS * 64u)
+#define CORE_XMASK_INLINE_WORDS  8u
+#define CORE_XMASK_MAX_BITS      65534u
 #define CORE_STEP_MASK_INLINE_WORDS 4u
 #define CORE_MAX_CHG_GROUPS      32
 #define CORE_MAX_FF_SUBS         32
@@ -426,7 +426,7 @@ typedef struct {
    A(int32_t)  scc_slots;      // State word offsets checked for convergence (SCC)
    uint32_t    est_irs;
    uint32_t    x_bit;
-   uint64_t    dep_mask[CORE_XMASK_WORDS];
+   uint32_t    dep_mask_off;
    core_rd_slot_list_t rd_slots;
    ident_t     sym_2s;
    ident_t     sym_4s;
@@ -439,7 +439,7 @@ typedef struct {
    uint32_t    id;
    A(int32_t)  latch_ids;      // Indices into r->latches
    uint32_t    x_bit;
-   uint64_t    dep_mask[CORE_XMASK_WORDS];
+   uint32_t    dep_mask_off;
    core_rd_slot_list_t rd_slots;
    ident_t     sym_2s;
    ident_t     sym_4s;
@@ -468,7 +468,7 @@ typedef struct {
    uint32_t    sub_off;        // First sub-range in s->ff_subs
    uint32_t    sub_count;      // Number of contiguous sub-ranges
    uint32_t    dirty_steps_off;
-   uint64_t    dep_mask[CORE_XMASK_WORDS];
+   uint32_t    dep_mask_off;
    core_rd_slot_list_t rd_slots;
    ident_t     sym_2s;
    ident_t     sym_4s;
@@ -482,7 +482,7 @@ typedef struct {
    A(int32_t)  memwr_ids;      // Indices into r->memwrs
    uint32_t    est_irs;
    uint32_t    dirty_steps_off;
-   uint64_t    dep_mask[CORE_XMASK_WORDS];
+   uint32_t    dep_mask_off;
    core_rd_slot_list_t rd_slots;
    ident_t     sym_2s;
    ident_t     sym_4s;
@@ -509,7 +509,7 @@ typedef struct {
    A(int32_t)  ff_ids;
    uint32_t    est_irs;
    uint32_t    dirty_steps_off;
-   uint64_t    dep_mask[CORE_XMASK_WORDS];
+   uint32_t    dep_mask_off;
    ident_t     sym_4s;
    uint32_t    mir_nodes_4s;
 } core_arst_bank_t;
@@ -570,6 +570,8 @@ typedef struct _core_sched {
    bool                  step_gating_ok;
    uint32_t              step_mask_words;
    A(uint64_t)           smask_pool;      // Flat pool for step bitmasks
+   uint32_t              xmask_words;
+   A(uint64_t)           xmask_pool;      // Flat pool for x_bit dep_masks
    uint64_t             *step_succ;       // [nsteps * step_mask_words]
    uint64_t             *in_dirty_steps;  // [r->inputs.count * step_mask_words]
    core_u32_list_t      *in_cons_ff;      // [r->inputs.count] direct FF bank consumers
@@ -661,27 +663,15 @@ static inline int32_t core_net_find(core_region_t *r, int32_t id)
    return cur;
 }
 
-static inline void core_xmask_set(uint64_t mask[CORE_XMASK_WORDS], uint32_t bit)
+static inline void core_xmask_set(uint64_t *mask, uint32_t bit, uint32_t xmw)
 {
-   if (bit >= CORE_XMASK_BITS)
-      bit = CORE_XMASK_BITS - 1;
-   mask[bit / 64u] |= UINT64_C(1) << (bit & 63u);
-}
-
-static inline void core_xmask_or(uint64_t dst[CORE_XMASK_WORDS],
-                                 const uint64_t src[CORE_XMASK_WORDS])
-{
-   for (unsigned i = 0; i < CORE_XMASK_WORDS; i++)
-      dst[i] |= src[i];
-}
-
-static inline bool core_xmask_overlaps(const uint64_t a[CORE_XMASK_WORDS],
-                                       const uint64_t b[CORE_XMASK_WORDS])
-{
-   uint64_t acc = 0;
-   for (unsigned i = 0; i < CORE_XMASK_WORDS; i++)
-      acc |= (a[i] & b[i]);
-   return acc != 0;
+   if (xmw == 0)
+      return;
+   if (bit >= CORE_XMASK_MAX_BITS)
+      bit = CORE_XMASK_MAX_BITS - 1u;
+   const uint32_t w = bit >> 6;
+   if (w < xmw)
+      mask[w] |= UINT64_C(1) << (bit & 63u);
 }
 
 static inline void core_smask_set(uint64_t *mask, uint32_t bit, uint32_t nwords)

@@ -236,7 +236,7 @@ START_TEST(test_svcore_hierarchy_flatten)
    ck_assert_int_eq(s->arst_domains.count, 1);
    ck_assert_int_eq(s->n_sccs, 0);
    ck_assert_int_gt(s->n_ssa_verts, 0);
-   ck_assert_int_lt(s->n_x_bits, CORE_XMASK_BITS);
+   ck_assert_int_lt(s->n_x_bits, CORE_XMASK_INLINE_WORDS * 64u);
 
    bool found_input_clk = false, found_derived_clk = false;
    for (unsigned i = 0; i < s->clk_domains.count; i++) {
@@ -3171,7 +3171,12 @@ START_TEST(test_svcore_xbit_saturation_refcount)
    ck_assert_ptr_nonnull(cd);
    ck_assert_uint_eq(cd->regions.count, 1);
    ck_assert(svcore_region_is_active(cd->regions.items[0]));
-   ck_assert_uint_gt(cd->regions.items[0]->sched->n_x_bits, CORE_XMASK_BITS);
+   ck_assert_uint_gt(cd->regions.items[0]->sched->n_x_bits,
+                     CORE_XMASK_INLINE_WORDS * 64u);
+   ck_assert_uint_gt(cd->regions.items[0]->sched->xmask_words,
+                     CORE_XMASK_INLINE_WORDS);
+   ck_assert_uint_lt(cd->regions.items[0]->sched->n_x_bits,
+                     CORE_XMASK_MAX_BITS);
 
    vpi_context_initialise(vpi, top, model, jit, 0, NULL);
    model_reset(model);

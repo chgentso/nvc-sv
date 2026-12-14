@@ -63,6 +63,7 @@ void svcore_sched_free(core_sched_t *s)
    free(s->step_succ);
    free(s->in_dirty_steps);
    ACLEAR(s->smask_pool);
+   ACLEAR(s->xmask_pool);
    if (s->in_cons_ff != NULL) {
       for (uint32_t i = 0; i < s->n_in_cons; i++) {
          ACLEAR(s->in_cons_ff[i]);
@@ -717,11 +718,21 @@ static void detect_latch_self_reads(const core_region_t *r,
 static uint32_t alloc_x_bit(core_sched_t *s)
 {
    const uint32_t id = s->n_x_bits++;
-   return id < CORE_XMASK_BITS ? id : (CORE_XMASK_BITS - 1u);
+   return id < CORE_XMASK_MAX_BITS ? id : (CORE_XMASK_MAX_BITS - 1u);
+}
+
+static uint32_t sched_alloc_xmask(core_sched_t *s)
+{
+   if (s->xmask_words == 0)
+      return UINT32_MAX;
+   const uint32_t off = s->xmask_pool.count;
+   for (uint32_t w = 0; w < s->xmask_words; w++)
+      APUSH(s->xmask_pool, 0);
+   return off;
 }
 
 static void add_vert_dep_xmask(const core_region_t *r, const core_sched_t *s,
-                               int32_t vid, uint64_t mask[CORE_XMASK_WORDS])
+                               int32_t vid, uint64_t *mask)
 {
    const int32_t rv = resolve_comb_vert(r, s, vid);
    if (rv < 0)
@@ -734,19 +745,19 @@ static void add_vert_dep_xmask(const core_region_t *r, const core_sched_t *s,
          return;
       const uint32_t xb = s->net_x_bit[v->a];
       if (xb != CORE_NO_SLOT)
-         core_xmask_set(mask, xb);
+         core_xmask_set(mask, xb, s->xmask_words);
       else
-         core_xmask_set(mask, s->undriven_x_bit);
+         core_xmask_set(mask, s->undriven_x_bit, s->xmask_words);
       return;
    }
    const uint32_t xb = s->vert_x_bit[rv];
    if (xb != CORE_NO_SLOT)
-      core_xmask_set(mask, xb);
+      core_xmask_set(mask, xb, s->xmask_words);
 }
 
 static inline uint16_t clamp_xbit16(uint32_t xb)
 {
-   return (uint16_t)(xb < CORE_XMASK_BITS ? xb : (CORE_XMASK_BITS - 1u));
+   return (uint16_t)(xb < CORE_XMASK_MAX_BITS ? xb : (CORE_XMASK_MAX_BITS - 1u));
 }
 
 static void add_net_rd_slot(const core_region_t *r, const core_sched_t *s,
@@ -3560,12 +3571,28 @@ bool svcore_schedule_region(core_region_t *r)
          s->net_x_bit[nid] = s->undriven_x_bit;
    }
 
+   // Allocate dynamic per-region xmask words for all unit dep_masks
+   const uint32_t n_xb_clamped = MIN(s->n_x_bits, (uint32_t)CORE_XMASK_MAX_BITS);
+   const uint32_t xmw = (n_xb_clamped + 63u) / 64u;
+   s->xmask_words = xmw;
+   for (unsigned p = 0; p < s->comb_parts.count; p++)
+      s->comb_parts.items[p].dep_mask_off = sched_alloc_xmask(s);
+   for (unsigned l = 0; l < s->latch_steps.count; l++)
+      s->latch_steps.items[l].dep_mask_off = sched_alloc_xmask(s);
+   for (unsigned b = 0; b < s->ff_banks.count; b++)
+      s->ff_banks.items[b].dep_mask_off = sched_alloc_xmask(s);
+   for (unsigned m = 0; m < s->mw_banks.count; m++)
+      s->mw_banks.items[m].dep_mask_off = sched_alloc_xmask(s);
+   for (unsigned a = 0; a < s->arst_banks.count; a++)
+      s->arst_banks.items[a].dep_mask_off = sched_alloc_xmask(s);
+
    // Compute dep_mask & exact rd_slots for comb / SCC partitions
    i32_list_t pdeps = AINIT;
    for (unsigned p = 0; p < s->comb_parts.count; p++) {
       core_comb_part_t *cp = &(s->comb_parts.items[p]);
+      uint64_t *cp_dm = xmw > 0 ? (s->xmask_pool.items + cp->dep_mask_off) : NULL;
       if (cp->is_scc) {
-         core_xmask_set(cp->dep_mask, cp->x_bit);
+         core_xmask_set(cp_dm, cp->x_bit, xmw);
          for (unsigned k = 0; k < cp->scc_slots.count; k++) {
             core_rd_slot_t sr = {
                .slot   = (uint32_t)cp->scc_slots.items[k],
@@ -3585,7 +3612,7 @@ bool svcore_schedule_region(core_region_t *r)
                const uint32_t xb = s->net_x_bit[v->a];
                const bool same_part = (comb_part_of_net[v->a] == (int32_t)p);
                if (xb != CORE_NO_SLOT && (cp->is_scc || !same_part))
-                  core_xmask_set(cp->dep_mask, xb);
+                  core_xmask_set(cp_dm, xb, xmw);
                add_net_rd_slot(r, s, v->a, &(cp->rd_slots));
             }
             continue;
@@ -3607,11 +3634,11 @@ bool svcore_schedule_region(core_region_t *r)
                const uint32_t xb = s->net_x_bit[rnid];
                const bool same_part = (comb_part_of_net[rnid] == (int32_t)p);
                if (xb != CORE_NO_SLOT && (cp->is_scc || !same_part))
-                  core_xmask_set(cp->dep_mask, xb);
+                  core_xmask_set(cp_dm, xb, xmw);
                add_net_rd_slot(r, s, rnid, &(cp->rd_slots));
             }
             else if (s->vert_part[rv] != (int32_t)p) {
-               add_vert_dep_xmask(r, s, rv, cp->dep_mask);
+               add_vert_dep_xmask(r, s, rv, cp_dm);
                add_vert_rd_slot(r, s, rv, (int32_t)p, cp->is_scc, &(cp->rd_slots));
             }
             else if (cp->is_scc) {
@@ -3624,7 +3651,7 @@ bool svcore_schedule_region(core_region_t *r)
          const int32_t drv = r->nets.items[cp->out_nets.items[i]].driver_v;
          const int32_t rv = resolve_comb_vert(r, s, drv);
          if (rv >= 0 && s->vert_part[rv] != (int32_t)p) {
-            add_vert_dep_xmask(r, s, rv, cp->dep_mask);
+            add_vert_dep_xmask(r, s, rv, cp_dm);
             add_vert_rd_slot(r, s, rv, (int32_t)p, cp->is_scc, &(cp->rd_slots));
          }
       }
@@ -3634,13 +3661,14 @@ bool svcore_schedule_region(core_region_t *r)
    // Compute dep_mask & exact rd_slots for latch steps
    for (unsigned l = 0; l < s->latch_steps.count; l++) {
       core_latch_step_t *ls = &(s->latch_steps.items[l]);
-      core_xmask_set(ls->dep_mask, ls->x_bit);
+      uint64_t *ls_dm = xmw > 0 ? (s->xmask_pool.items + ls->dep_mask_off) : NULL;
+      core_xmask_set(ls_dm, ls->x_bit, xmw);
       for (unsigned i = 0; i < ls->latch_ids.count; i++) {
          const core_latch_t *lt = &(r->latches.items[ls->latch_ids.items[i]]);
          add_net_rd_slot(r, s, lt->net_id, &(ls->rd_slots));
-         add_vert_dep_xmask(r, s, lt->en_v, ls->dep_mask);
+         add_vert_dep_xmask(r, s, lt->en_v, ls_dm);
          add_vert_rd_slot(r, s, lt->en_v, -1, false, &(ls->rd_slots));
-         add_vert_dep_xmask(r, s, lt->d_v, ls->dep_mask);
+         add_vert_dep_xmask(r, s, lt->d_v, ls_dm);
          add_vert_rd_slot(r, s, lt->d_v, -1, false, &(ls->rd_slots));
       }
    }
@@ -3648,41 +3676,43 @@ bool svcore_schedule_region(core_region_t *r)
    // Compute dep_mask & exact rd_slots for FF banks
    for (unsigned b = 0; b < s->ff_banks.count; b++) {
       core_ff_bank_t *bk = &(s->ff_banks.items[b]);
+      uint64_t *bk_dm = xmw > 0 ? (s->xmask_pool.items + bk->dep_mask_off) : NULL;
       bool has_en = false;
       for (unsigned i = 0; i < bk->ff_ids.count; i++) {
          const core_ff_t *ff = &(r->ffs.items[bk->ff_ids.items[i]]);
-         add_vert_dep_xmask(r, s, ff->d_v, bk->dep_mask);
+         add_vert_dep_xmask(r, s, ff->d_v, bk_dm);
          add_vert_rd_slot(r, s, ff->d_v, -1, false, &(bk->rd_slots));
          if (ff->en_v >= 0) {
             has_en = true;
-            add_vert_dep_xmask(r, s, ff->en_v, bk->dep_mask);
+            add_vert_dep_xmask(r, s, ff->en_v, bk_dm);
             add_vert_rd_slot(r, s, ff->en_v, -1, false, &(bk->rd_slots));
             add_net_rd_slot(r, s, ff->net_id, &(bk->rd_slots));
          }
          if (ff->rst_net >= 0) {
             if (s->net_x_bit[ff->rst_net] != CORE_NO_SLOT)
-               core_xmask_set(bk->dep_mask, s->net_x_bit[ff->rst_net]);
+               core_xmask_set(bk_dm, s->net_x_bit[ff->rst_net], xmw);
             add_net_rd_slot(r, s, ff->rst_net, &(bk->rd_slots));
-            add_vert_dep_xmask(r, s, ff->rst_val_v, bk->dep_mask);
+            add_vert_dep_xmask(r, s, ff->rst_val_v, bk_dm);
             add_vert_rd_slot(r, s, ff->rst_val_v, -1, false, &(bk->rd_slots));
          }
       }
       if (has_en)
-         core_xmask_set(bk->dep_mask, bk->x_bit);
+         core_xmask_set(bk_dm, bk->x_bit, xmw);
    }
 
    // Compute dep_mask & exact rd_slots for memwr banks
    for (unsigned m = 0; m < s->mw_banks.count; m++) {
       core_memwr_bank_t *mb = &(s->mw_banks.items[m]);
+      uint64_t *mb_dm = xmw > 0 ? (s->xmask_pool.items + mb->dep_mask_off) : NULL;
       for (unsigned i = 0; i < mb->memwr_ids.count; i++) {
          const core_memwr_t *mw = &(r->memwrs.items[mb->memwr_ids.items[i]]);
          if (mw->en_v >= 0) {
-            add_vert_dep_xmask(r, s, mw->en_v, mb->dep_mask);
+            add_vert_dep_xmask(r, s, mw->en_v, mb_dm);
             add_vert_rd_slot(r, s, mw->en_v, -1, false, &(mb->rd_slots));
          }
-         add_vert_dep_xmask(r, s, mw->addr_v, mb->dep_mask);
+         add_vert_dep_xmask(r, s, mw->addr_v, mb_dm);
          add_vert_rd_slot(r, s, mw->addr_v, -1, false, &(mb->rd_slots));
-         add_vert_dep_xmask(r, s, mw->data_v, mb->dep_mask);
+         add_vert_dep_xmask(r, s, mw->data_v, mb_dm);
          add_vert_rd_slot(r, s, mw->data_v, -1, false, &(mb->rd_slots));
       }
    }
@@ -3690,10 +3720,11 @@ bool svcore_schedule_region(core_region_t *r)
    // Compute dep_mask for async-reset banks
    for (unsigned a = 0; a < s->arst_banks.count; a++) {
       core_arst_bank_t *ab = &(s->arst_banks.items[a]);
+      uint64_t *ab_dm = xmw > 0 ? (s->xmask_pool.items + ab->dep_mask_off) : NULL;
       for (unsigned i = 0; i < ab->ff_ids.count; i++) {
          const core_ff_t *ff = &(r->ffs.items[ab->ff_ids.items[i]]);
          add_vert_dep_xmask(r, s, ab->is_xedge ? ff->xedge_d_v : ff->rst_val_v,
-                            ab->dep_mask);
+                            ab_dm);
       }
    }
 
@@ -3830,7 +3861,7 @@ void svcore_schedule_design(core_design_t *d)
       if (s->max_scc_size > max_scc) max_scc = s->max_scc_size;
       if (s->max_part_est_irs > max_est_irs) max_est_irs = s->max_part_est_irs;
       if (s->n_x_bits > max_x_bits) max_x_bits = s->n_x_bits;
-      if (s->n_x_bits > CORE_XMASK_BITS) n_x_ovf++;
+      if (s->n_x_bits > CORE_XMASK_MAX_BITS) n_x_ovf++;
       tot_bypass += s->n_bypassed_extracts;
       tot_state_w += s->n_state_words;
       tot_next_w += s->n_next_words;

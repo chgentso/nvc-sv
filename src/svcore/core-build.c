@@ -40,7 +40,6 @@
 
 #define CORE_DEFAULT_MAX_UNROLL 256
 #define CORE_MAX_FUNC_DEPTH     8
-#define CORE_MAX_REGION_ASSIGNS 40000u
 
 static core_design_t *current_design = NULL;
 
@@ -3053,18 +3052,6 @@ static void check_boundary_output_drivers(build_index_t *idx, blk_node_t *p)
 static void select_regions_walk(blk_node_t *bn, blk_list_t *region_roots)
 {
    if (bn->subtree_eligible && !bn->is_gen) {
-      // Split giant structural wrappers whose subtree would overflow the
-      // per-region step-gating mask (CORE_STEP_MASK_BITS), so each major
-      // subsystem becomes its own step-gated region.
-      if (bn->children.count > 0 && !bn->must_be_root
-          && bn->total_proc_assigns > CORE_MAX_REGION_ASSIGNS
-          && bn->total_proc_assigns / bn->children.count >= 256
-          && bn->total_proc_assigns - bn->proc_assign_count
-             > bn->proc_assign_count) {
-         for (unsigned i = 0; i < bn->children.count; i++)
-            select_regions_walk(bn->children.items[i], region_roots);
-         return;
-      }
       if (bn->total_proc_assigns > 0) {
          const int32_t rid = (int32_t)region_roots->count;
          APUSH(*region_roots, bn);

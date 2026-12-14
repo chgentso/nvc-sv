@@ -42,7 +42,7 @@
 // Serialized Binary Descriptor Format (persisted in .elab.mir const data)
 
 #define CORE_DESC_MAGIC    0x45524F43u   // "CORE"
-#define CORE_DESC_VERSION  17u
+#define CORE_DESC_VERSION  18u
 
 typedef struct {
    uint32_t off;     // Offset into u64_pool
@@ -114,6 +114,7 @@ typedef struct {
    uint32_t strtab_bytes;
    uint32_t step_gating_ok;
    uint32_t step_mask_words;
+   uint32_t xmask_words;
    uint32_t n_passthroughs;
    uint32_t has_cutouts;
    uint32_t n_ext_inputs;
@@ -192,7 +193,7 @@ typedef struct {
    uint32_t wr_count;
    uint32_t rd_off;
    uint32_t rd_count;
-   uint64_t dep_mask[CORE_XMASK_WORDS];
+   core_desc_smask_t dep_mask;
 } core_desc_comb_t;
 
 typedef struct {
@@ -204,7 +205,7 @@ typedef struct {
    uint32_t rd_off;
    uint32_t rd_count;
    uint32_t pad;
-   uint64_t dep_mask[CORE_XMASK_WORDS];
+   core_desc_smask_t dep_mask;
 } core_desc_latch_t;
 
 typedef struct {
@@ -245,7 +246,7 @@ typedef struct {
    uint32_t cons_mw_count;
    uint32_t sub_off;
    uint32_t sub_count;
-   uint64_t dep_mask[CORE_XMASK_WORDS];
+   core_desc_smask_t dep_mask;
    core_desc_smask_t dirty_steps;
 } core_desc_ff_bank_t;
 
@@ -256,7 +257,7 @@ typedef struct {
    uint32_t mw_count;
    uint32_t rd_off;
    uint32_t rd_count;
-   uint64_t dep_mask[CORE_XMASK_WORDS];
+   core_desc_smask_t dep_mask;
    core_desc_smask_t dirty_steps;
 } core_desc_mw_bank_t;
 
@@ -289,7 +290,7 @@ typedef struct {
    uint32_t aff_ff_off;
    uint32_t aff_ff_count;
    uint32_t pad;
-   uint64_t dep_mask[CORE_XMASK_WORDS];
+   core_desc_smask_t dep_mask;
    core_desc_smask_t dirty_steps;
 } core_desc_arst_bank_t;
 
@@ -531,11 +532,35 @@ static inline void desc_smask_or(uint64_t *dst, const uint64_t *u64_pool,
       d[k] |= src[k];
 }
 
+static inline bool desc_xmask_overlaps(const uint64_t *has_x,
+                                       const uint64_t *u64_pool,
+                                       core_desc_smask_t m)
+{
+   if (m.n_w == 0)
+      return false;
+   const uint64_t *src = u64_pool + m.off;
+   const uint64_t *hx = has_x + m.lo_w;
+   uint64_t acc = 0;
+   for (uint32_t k = 0; k < m.n_w; k++)
+      acc |= (hx[k] & src[k]);
+   return acc != 0;
+}
+
+static inline bool desc_xmask_test(const uint64_t *u64_pool,
+                                   core_desc_smask_t m, uint32_t bit)
+{
+   const uint32_t w = bit >> 6;
+   if (w < m.lo_w || w >= (uint32_t)m.lo_w + m.n_w)
+      return false;
+   return (u64_pool[m.off + (w - m.lo_w)] & (UINT64_C(1) << (bit & 63u))) != 0;
+}
+
 void *svcore_build_desc(const core_region_t *r, size_t *out_size)
 {
    assert(r != NULL && r->sched != NULL && !r->sched->failed);
    const core_sched_t *s = r->sched;
    const uint32_t smw = s->step_mask_words;
+   const uint32_t xmw = s->xmask_words;
 
    strtab_builder_t sb = {
       .strtab    = AINIT,
@@ -854,7 +879,9 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
          .rd_off     = rd_off,
          .rd_count   = rd_count,
       };
-      memcpy(dc.dep_mask, cp->dep_mask, sizeof(dc.dep_mask));
+      if (cp->dep_mask_off != UINT32_MAX && xmw > 0)
+         dc.dep_mask = pack_smask(&u64_pool,
+                                  s->xmask_pool.items + cp->dep_mask_off, xmw);
       APUSH(comb_parts, dc);
    }
 
@@ -891,7 +918,9 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
          .rd_off     = rd_off,
          .rd_count   = rd_count,
       };
-      memcpy(dl.dep_mask, ls->dep_mask, sizeof(dl.dep_mask));
+      if (ls->dep_mask_off != UINT32_MAX && xmw > 0)
+         dl.dep_mask = pack_smask(&u64_pool,
+                                  s->xmask_pool.items + ls->dep_mask_off, xmw);
       APUSH(latch_steps, dl);
    }
 
@@ -966,7 +995,9 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
          .sub_off       = sub_off,
          .sub_count     = sub_cnt,
       };
-      memcpy(db.dep_mask, bk->dep_mask, sizeof(db.dep_mask));
+      if (bk->dep_mask_off != UINT32_MAX && xmw > 0)
+         db.dep_mask = pack_smask(&u64_pool,
+                                  s->xmask_pool.items + bk->dep_mask_off, xmw);
       if (bk->dirty_steps_off != UINT32_MAX && smw > 0)
          db.dirty_steps = pack_smask(&u64_pool,
                                      s->smask_pool.items + bk->dirty_steps_off,
@@ -1006,7 +1037,9 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
          .rd_off     = rd_off,
          .rd_count   = rd_count,
       };
-      memcpy(dm.dep_mask, mb->dep_mask, sizeof(dm.dep_mask));
+      if (mb->dep_mask_off != UINT32_MAX && xmw > 0)
+         dm.dep_mask = pack_smask(&u64_pool,
+                                  s->xmask_pool.items + mb->dep_mask_off, xmw);
       if (mb->dirty_steps_off != UINT32_MAX && smw > 0)
          dm.dirty_steps = pack_smask(&u64_pool,
                                      s->smask_pool.items + mb->dirty_steps_off,
@@ -1065,7 +1098,9 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
          .aff_ff_off   = aff_off,
          .aff_ff_count = aff_cnt,
       };
-      memcpy(da.dep_mask, ab->dep_mask, sizeof(da.dep_mask));
+      if (ab->dep_mask_off != UINT32_MAX && xmw > 0)
+         da.dep_mask = pack_smask(&u64_pool,
+                                  s->xmask_pool.items + ab->dep_mask_off, xmw);
       if (ab->dirty_steps_off != UINT32_MAX && smw > 0)
          da.dirty_steps = pack_smask(&u64_pool,
                                      s->smask_pool.items + ab->dirty_steps_off,
@@ -1300,6 +1335,7 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       .strtab_bytes   = sb.strtab.count,
       .step_gating_ok  = s->step_gating_ok ? 1u : 0u,
       .step_mask_words = smw,
+      .xmask_words     = xmw,
       .n_passthroughs  = r->passthroughs.count,
       .has_cutouts    = r->cutouts.count > 0 ? 1u : 0u,
       .n_ext_inputs   = ext_inputs.count,
@@ -1482,10 +1518,13 @@ struct _core_rt_region {
    uint64_t         *next_b;
    uint64_t        **mem_a;
    uint64_t        **mem_b;
-   uint64_t          has_x[CORE_XMASK_WORDS];
+   uint32_t          xmw;
+   uint32_t          n_x_slots;
+   uint64_t          has_x_inline[CORE_XMASK_INLINE_WORDS];
+   uint64_t         *has_x;
 
    uint8_t          *in_has_x;
-   uint32_t          in_x_bucket_cnt[CORE_XMASK_BITS];
+   uint32_t          in_x_bucket_cnt[64];
    bool              x_bit_overflow;
    uint32_t          sat_x_cnt;
    uint8_t          *comb_has_x;
@@ -1579,7 +1618,7 @@ struct _core_rt_region {
    uint64_t         *cd_mw_mask;
    uint64_t          b_epoch;
    uint64_t          has_x_set_epoch;
-   uint64_t          xbit_b_epoch[CORE_XMASK_BITS];
+   uint64_t         *xbit_b_epoch;
    uint16_t          b_chg_ring[64];
    A(uint32_t)       prim_clk_doms;
    A(uint32_t)       deriv_clk_doms;
@@ -1684,31 +1723,39 @@ static inline uint64_t word_mask(uint32_t width, uint32_t widx)
    return rem == 0 ? UINT64_MAX : width_mask64(rem);
 }
 
-static inline bool xbit_test(const uint64_t m[CORE_XMASK_WORDS], uint32_t bit)
+static inline bool xbit_test(const core_rt_region_t *reg, uint32_t bit)
 {
-   if (bit >= CORE_XMASK_BITS)
-      bit = CORE_XMASK_BITS - 1;
-   return (m[bit / 64u] & (UINT64_C(1) << (bit & 63u))) != 0;
+   if (reg->n_x_slots == 0)
+      return false;
+   if (bit >= reg->n_x_slots)
+      bit = reg->n_x_slots - 1u;
+   return (reg->has_x[bit >> 6] & (UINT64_C(1) << (bit & 63u))) != 0;
 }
 
-static inline void xbit_set(uint64_t m[CORE_XMASK_WORDS], uint32_t bit)
+static inline void xbit_set(core_rt_region_t *reg, uint32_t bit)
 {
-   if (bit >= CORE_XMASK_BITS)
-      bit = CORE_XMASK_BITS - 1;
-   m[bit / 64u] |= UINT64_C(1) << (bit & 63u);
+   if (reg->n_x_slots == 0)
+      return;
+   if (bit >= reg->n_x_slots)
+      bit = reg->n_x_slots - 1u;
+   reg->has_x[bit >> 6] |= UINT64_C(1) << (bit & 63u);
 }
 
-static inline void xbit_clear(uint64_t m[CORE_XMASK_WORDS], uint32_t bit)
+static inline void xbit_clear(core_rt_region_t *reg, uint32_t bit)
 {
-   if (bit >= CORE_XMASK_BITS)
-      bit = CORE_XMASK_BITS - 1;
-   m[bit / 64u] &= ~(UINT64_C(1) << (bit & 63u));
+   if (reg->n_x_slots == 0)
+      return;
+   if (bit >= reg->n_x_slots)
+      bit = reg->n_x_slots - 1u;
+   reg->has_x[bit >> 6] &= ~(UINT64_C(1) << (bit & 63u));
 }
 
 static inline void reg_xbit_set(core_rt_region_t *reg, uint32_t bit)
 {
-   if (bit >= CORE_XMASK_BITS)
-      bit = CORE_XMASK_BITS - 1;
+   if (reg->n_x_slots == 0)
+      return;
+   if (bit >= reg->n_x_slots)
+      bit = reg->n_x_slots - 1u;
    const uint64_t mask = UINT64_C(1) << (bit & 63u);
    if (unlikely((reg->has_x[bit >> 6] & mask) == 0)) {
       reg->has_x[bit >> 6] |= mask;
@@ -1719,35 +1766,35 @@ static inline void reg_xbit_set(core_rt_region_t *reg, uint32_t bit)
 static inline void reg_xbit_put(core_rt_region_t *reg, uint32_t bit, bool v)
 {
    if (v) reg_xbit_set(reg, bit);
-   else   xbit_clear(reg->has_x, bit);
+   else   xbit_clear(reg, bit);
 }
 
 static inline bool reg_unit_has_x(const core_rt_region_t *reg,
                                   const uint8_t *prod_has_x,
                                   uint32_t unit_idx, uint32_t bit)
 {
-   if (unlikely(reg->x_bit_overflow && bit >= CORE_XMASK_BITS - 1u))
+   if (unlikely(reg->x_bit_overflow && bit >= CORE_XMASK_MAX_BITS - 1u))
       return prod_has_x[unit_idx] != 0;
-   return xbit_test(reg->has_x, bit);
+   return xbit_test(reg, bit);
 }
 
 static inline void reg_unit_xbit_put(core_rt_region_t *reg,
                                      uint8_t *prod_has_x,
                                      uint32_t unit_idx, uint32_t bit, bool v)
 {
-   if (unlikely(reg->x_bit_overflow && bit >= CORE_XMASK_BITS - 1u)) {
+   if (unlikely(reg->x_bit_overflow && bit >= CORE_XMASK_MAX_BITS - 1u)) {
       const uint8_t old = prod_has_x[unit_idx];
       const uint8_t nw  = v ? 1u : 0u;
       if (old != nw) {
          prod_has_x[unit_idx] = nw;
          if (nw) {
             if (reg->sat_x_cnt++ == 0)
-               reg_xbit_set(reg, CORE_XMASK_BITS - 1u);
+               reg_xbit_set(reg, CORE_XMASK_MAX_BITS - 1u);
          }
          else {
             assert(reg->sat_x_cnt > 0);
             if (--reg->sat_x_cnt == 0)
-               xbit_clear(reg->has_x, CORE_XMASK_BITS - 1u);
+               xbit_clear(reg, CORE_XMASK_MAX_BITS - 1u);
          }
       }
       return;
@@ -2174,7 +2221,7 @@ static void update_input_xbit(core_rt_region_t *reg, uint32_t idx, bool now_x)
    const uint32_t xb = reg->d.inputs[idx].x_bit;
    if (xb == CORE_NO_SLOT)
       return;
-   const uint32_t bkt = xb < CORE_XMASK_BITS ? xb : (CORE_XMASK_BITS - 1u);
+   const uint32_t bkt = xb < 64u ? xb : 63u;
    const bool was_x = reg->in_has_x[idx] != 0;
    if (now_x == was_x)
       return;
@@ -2186,7 +2233,7 @@ static void update_input_xbit(core_rt_region_t *reg, uint32_t idx, bool now_x)
    else {
       assert(reg->in_x_bucket_cnt[bkt] > 0);
       if (--reg->in_x_bucket_cnt[bkt] == 0)
-         xbit_clear(reg->has_x, bkt);
+         xbit_clear(reg, bkt);
    }
 }
 
@@ -2285,7 +2332,9 @@ static inline void bump_b_epoch_any(core_rt_region_t *reg)
 
 static inline void bump_xbit_b_epoch(core_rt_region_t *reg, uint32_t xb)
 {
-   const uint32_t bkt = xb < CORE_XMASK_BITS ? xb : (CORE_XMASK_BITS - 1u);
+   if (reg->n_x_slots == 0)
+      return;
+   const uint32_t bkt = xb < reg->n_x_slots ? xb : (reg->n_x_slots - 1u);
    const uint64_t e = ++reg->b_epoch;
    reg->xbit_b_epoch[bkt] = e;
    reg->b_chg_ring[e & 63u] = (uint16_t)bkt;
@@ -2558,10 +2607,11 @@ static inline void bail_on_bail(core_bail_state_t *bs)
 }
 
 static __attribute__((noinline)) bool unit_can_run_2s_slow(
-   const core_rt_region_t *reg, const uint64_t dep_mask[CORE_XMASK_WORDS],
+   const core_rt_region_t *reg, core_desc_smask_t dep_mask,
    uint32_t grp_off, uint32_t grp_count, core_bail_state_t *bs)
 {
    const uint64_t *sb = reg->state_b;
+   const uint64_t *u64_pool = reg->d.u64_pool;
    const core_desc_rd_grp_t *grps = reg->d.rd_grps + grp_off;
    const core_slot_range_t *srs = reg->d.slot_ranges;
 
@@ -2584,7 +2634,7 @@ static __attribute__((noinline)) bool unit_can_run_2s_slow(
                   multi_hit = true;
                   break;
                }
-               if (xbit_test(dep_mask, xb)) {
+               if (desc_xmask_test(u64_pool, dep_mask, xb)) {
                   if (only_xb == UINT32_MAX)
                      only_xb = xb;
                   else if (only_xb != xb) {
@@ -2598,7 +2648,7 @@ static __attribute__((noinline)) bool unit_can_run_2s_slow(
                return bail_allow_2s(bs);
             }
             if (!multi_hit && only_xb != UINT32_MAX) {
-               if (xbit_test(reg->has_x, only_xb)) {
+               if (xbit_test(reg, only_xb)) {
                   for (uint32_t g = 0; g < grp_count; g++) {
                      if (grps[g].x_bit != only_xb)
                         continue;
@@ -2619,7 +2669,7 @@ static __attribute__((noinline)) bool unit_can_run_2s_slow(
                      break;
                   }
                }
-               else if (!core_xmask_overlaps(reg->has_x, dep_mask)) {
+               else if (!desc_xmask_overlaps(reg->has_x, u64_pool, dep_mask)) {
                   bs->clean_val = 2;
                   bs->clean_epoch = reg->has_x_set_epoch;
                   return bail_allow_2s(bs);
@@ -2629,14 +2679,14 @@ static __attribute__((noinline)) bool unit_can_run_2s_slow(
             }
          }
          // Multiple producers changed state_b: check if overlap cleared first
-         if (!core_xmask_overlaps(reg->has_x, dep_mask)) {
+         if (!desc_xmask_overlaps(reg->has_x, u64_pool, dep_mask)) {
             bs->clean_val = 2;
             bs->clean_epoch = reg->has_x_set_epoch;
             return bail_allow_2s(bs);
          }
          for (uint32_t g = 0; g < grp_count; g++) {
             const uint32_t xb = grps[g].x_bit;
-            if (!xbit_test(reg->has_x, xb) || reg->xbit_b_epoch[xb] <= ce)
+            if (!xbit_test(reg, xb) || reg->xbit_b_epoch[xb] <= ce)
                continue;
             const core_slot_range_t *sr = srs + grps[g].sr_off;
             const uint32_t sc = grps[g].sr_count;
@@ -2659,7 +2709,7 @@ static __attribute__((noinline)) bool unit_can_run_2s_slow(
    }
 
    for (uint32_t g = 0; g < grp_count; g++) {
-      if (!xbit_test(reg->has_x, grps[g].x_bit))
+      if (!xbit_test(reg, grps[g].x_bit))
          continue;
       const core_slot_range_t *sr = srs + grps[g].sr_off;
       const uint32_t sc = grps[g].sr_count;
@@ -2682,7 +2732,7 @@ static __attribute__((noinline)) bool unit_can_run_2s_slow(
 }
 
 static inline bool unit_can_run_2s(const core_rt_region_t *reg,
-                                   const uint64_t dep_mask[CORE_XMASK_WORDS],
+                                   core_desc_smask_t dep_mask,
                                    uint32_t grp_off, uint32_t grp_count,
                                    core_bail_state_t *bs)
 {
@@ -2701,7 +2751,7 @@ static inline bool unit_can_run_2s(const core_rt_region_t *reg,
          return unit_can_run_2s_slow(reg, dep_mask, grp_off, grp_count, bs);
       }
    }
-   if (unlikely(core_xmask_overlaps(reg->has_x, dep_mask)))
+   if (unlikely(desc_xmask_overlaps(reg->has_x, reg->d.u64_pool, dep_mask)))
       return unit_can_run_2s_slow(reg, dep_mask, grp_off, grp_count, bs);
    bs->clean_val = 2;
    bs->clean_epoch = reg->has_x_set_epoch;
@@ -3628,7 +3678,15 @@ void *x_svcore_register(const void *desc_blob, size_t size)
    reg->ff_bank_pending = xcalloc_array(MAX(1u, h->n_ff_banks), 1);
    reg->ff_bank_4s      = xcalloc_array(MAX(1u, h->n_ff_banks), 1);
    reg->ff_bank_has_x   = xcalloc_array(MAX(1u, h->n_ff_banks), 1);
-   reg->x_bit_overflow  = (h->n_x_bits > CORE_XMASK_BITS);
+   reg->xmw = h->xmask_words;
+   reg->n_x_slots = MIN(h->n_x_bits, (uint32_t)CORE_XMASK_MAX_BITS);
+   if (reg->xmw <= CORE_XMASK_INLINE_WORDS)
+      reg->has_x = reg->has_x_inline;
+   else
+      reg->has_x = xcalloc_array(reg->xmw, sizeof(uint64_t));
+   reg->xbit_b_epoch = xcalloc_array(MAX(1u, reg->n_x_slots), sizeof(uint64_t));
+
+   reg->x_bit_overflow  = (h->n_x_bits > CORE_XMASK_MAX_BITS);
    if (reg->x_bit_overflow) {
       reg->comb_has_x   = xcalloc_array(MAX(1u, h->n_comb_parts), 1);
       reg->latch_has_x  = xcalloc_array(MAX(1u, h->n_latch_steps), 1);
@@ -4091,7 +4149,8 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
       memset(reg->state_b, 0, MAX(1u, h->n_state_words) * sizeof(uint64_t));
       memset(reg->next_a, 0, MAX(1u, h->n_next_words) * sizeof(uint64_t));
       memset(reg->next_b, 0, MAX(1u, h->n_next_words) * sizeof(uint64_t));
-      memset(reg->has_x, 0, sizeof(reg->has_x));
+      if (reg->xmw > 0)
+         memset(reg->has_x, 0, (size_t)reg->xmw * sizeof(uint64_t));
       reg->has_x_set_epoch = 1;
       memset(reg->in_has_x, 0, MAX(1u, h->n_inputs));
       memset(reg->in_x_bucket_cnt, 0, sizeof(reg->in_x_bucket_cnt));
@@ -4139,13 +4198,13 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
             any_b |= sb[w];
          }
          if (any_b != 0 && di->x_bit != CORE_NO_SLOT
-             && (!reg->x_bit_overflow || di->x_bit < CORE_XMASK_BITS - 1u))
-            xbit_set(reg->has_x, di->x_bit);
+             && (!reg->x_bit_overflow || di->x_bit < CORE_XMASK_MAX_BITS - 1u))
+            xbit_set(reg, di->x_bit);
       }
       if (reg->x_bit_overflow) {
          for (uint32_t b = 0; b < h->n_ff_banks; b++) {
             const core_desc_ff_bank_t *bk = &(d->ff_banks[b]);
-            if (bk->x_bit < CORE_XMASK_BITS - 1u)
+            if (bk->x_bit < CORE_XMASK_MAX_BITS - 1u)
                continue;
             uint64_t acc = 0;
             for (uint32_t w = 0; w < bk->nwords; w++)
@@ -4155,7 +4214,7 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
          }
          for (uint32_t l = 0; l < h->n_latch_steps; l++) {
             const core_desc_latch_t *ls = &(d->latch_steps[l]);
-            if (ls->x_bit < CORE_XMASK_BITS - 1u)
+            if (ls->x_bit < CORE_XMASK_MAX_BITS - 1u)
                continue;
             uint64_t acc = 0;
             for (uint32_t r = 0; r < ls->wr_count; r++) {
@@ -4168,7 +4227,7 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
          }
          for (uint32_t p = 0; p < h->n_comb_parts; p++) {
             const core_desc_comb_t *cp = &(d->comb_parts[p]);
-            if (cp->x_bit < CORE_XMASK_BITS - 1u)
+            if (cp->x_bit < CORE_XMASK_MAX_BITS - 1u)
                continue;
             uint64_t acc = 0;
             for (uint32_t r = 0; r < cp->wr_count; r++) {
@@ -4301,7 +4360,7 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
       reg->n_triggered_clks = 0;
       reg->n_pending_commits = 0;
       reg->b_epoch = 1;
-      memset(reg->xbit_b_epoch, 0, sizeof(reg->xbit_b_epoch));
+      memset(reg->xbit_b_epoch, 0, MAX(1u, reg->n_x_slots) * sizeof(uint64_t));
       for (unsigned k = 0; k < 64; k++)
          reg->b_chg_ring[k] = UINT16_MAX;
       reg->clk_in_changed = false;
@@ -5468,11 +5527,13 @@ static void describe_xbit(const core_rt_region_t *reg, uint32_t xb,
 }
 
 static void print_xmask_overlap(const core_rt_region_t *reg,
-                                const uint64_t dep_mask[CORE_XMASK_WORDS])
+                                core_desc_smask_t dep_mask)
 {
    int shown = 0;
-   for (unsigned w = 0; w < CORE_XMASK_WORDS; w++) {
-      uint64_t bits = reg->has_x[w] & dep_mask[w];
+   const uint64_t *src = reg->d.u64_pool + dep_mask.off;
+   for (uint32_t k = 0; k < dep_mask.n_w; k++) {
+      const uint32_t w = (uint32_t)dep_mask.lo_w + k;
+      uint64_t bits = reg->has_x[w] & src[k];
       while (bits != 0) {
          const uint32_t xb = w * 64u + (uint32_t)__builtin_ctzll(bits);
          bits &= bits - 1u;
@@ -5559,7 +5620,7 @@ void rt_svcore_print_stats(rt_svcore_mgr_t *mgr)
             used[best] = 1;
             printf("  comb[%d] 4s=%"PRIu64" x_bit=%u(now=%d) dep_has_x:",
                    best, r->comb_4s_cnt[best], d->comb_parts[best].x_bit,
-                   xbit_test(r->has_x, d->comb_parts[best].x_bit) ? 1 : 0);
+                   xbit_test(r, d->comb_parts[best].x_bit) ? 1 : 0);
             print_xmask_overlap(r, d->comb_parts[best].dep_mask);
             printf("\n");
          }
@@ -5578,7 +5639,7 @@ void rt_svcore_print_stats(rt_svcore_mgr_t *mgr)
             printf("  ff_bank[%d] 4s=%"PRIu64" nwords=%u x_bit=%u(now=%d) dep_has_x:",
                    best, r->ff_4s_cnt[best], d->ff_banks[best].nwords,
                    d->ff_banks[best].x_bit,
-                   xbit_test(r->has_x, d->ff_banks[best].x_bit) ? 1 : 0);
+                   xbit_test(r, d->ff_banks[best].x_bit) ? 1 : 0);
             print_xmask_overlap(r, d->ff_banks[best].dep_mask);
             printf("\n");
          }
@@ -5723,6 +5784,9 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
          free(reg->ran_steps);
          free(reg->todo_steps);
       }
+      if (reg->xmw > CORE_XMASK_INLINE_WORDS)
+         free(reg->has_x);
+      free(reg->xbit_b_epoch);
       free(reg);
    }
 
