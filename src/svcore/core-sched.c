@@ -113,12 +113,16 @@ void svcore_sched_free(core_sched_t *s)
       ACLEAR(s->comb_parts.items[i].out_nets);
       ACLEAR(s->comb_parts.items[i].scc_slots);
       ACLEAR(s->comb_parts.items[i].rd_slots);
+      ACLEAR(s->comb_parts.items[i].smap_2s);
+      ACLEAR(s->comb_parts.items[i].smap_4s);
    }
    ACLEAR(s->comb_parts);
 
    for (unsigned i = 0; i < s->latch_steps.count; i++) {
       ACLEAR(s->latch_steps.items[i].latch_ids);
       ACLEAR(s->latch_steps.items[i].rd_slots);
+      ACLEAR(s->latch_steps.items[i].smap_2s);
+      ACLEAR(s->latch_steps.items[i].smap_4s);
    }
    ACLEAR(s->latch_steps);
 
@@ -133,12 +137,16 @@ void svcore_sched_free(core_sched_t *s)
    for (unsigned i = 0; i < s->ff_banks.count; i++) {
       ACLEAR(s->ff_banks.items[i].ff_ids);
       ACLEAR(s->ff_banks.items[i].rd_slots);
+      ACLEAR(s->ff_banks.items[i].smap_2s);
+      ACLEAR(s->ff_banks.items[i].smap_4s);
    }
    ACLEAR(s->ff_banks);
 
    for (unsigned i = 0; i < s->mw_banks.count; i++) {
       ACLEAR(s->mw_banks.items[i].memwr_ids);
       ACLEAR(s->mw_banks.items[i].rd_slots);
+      ACLEAR(s->mw_banks.items[i].smap_2s);
+      ACLEAR(s->mw_banks.items[i].smap_4s);
    }
    ACLEAR(s->mw_banks);
 
@@ -153,8 +161,10 @@ void svcore_sched_free(core_sched_t *s)
    }
    ACLEAR(s->arst_domains);
 
-   for (unsigned i = 0; i < s->arst_banks.count; i++)
+   for (unsigned i = 0; i < s->arst_banks.count; i++) {
       ACLEAR(s->arst_banks.items[i].ff_ids);
+      ACLEAR(s->arst_banks.items[i].smap_4s);
+   }
    ACLEAR(s->arst_banks);
 
    for (unsigned i = 0; i < s->astars.count; i++) {

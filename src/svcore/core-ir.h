@@ -451,6 +451,8 @@ typedef struct {
    core_rd_slot_list_t rd_slots;
    ident_t     sym_2s;
    ident_t     sym_4s;
+   core_u32_list_t smap_2s;
+   core_u32_list_t smap_4s;
    uint32_t    mir_nodes_2s;
    uint32_t    mir_nodes_4s;
    uint32_t    n_chg_groups;
@@ -464,6 +466,8 @@ typedef struct {
    core_rd_slot_list_t rd_slots;
    ident_t     sym_2s;
    ident_t     sym_4s;
+   core_u32_list_t smap_2s;
+   core_u32_list_t smap_4s;
    uint32_t    mir_nodes_2s;
    uint32_t    mir_nodes_4s;
 } core_latch_step_t;
@@ -493,6 +497,8 @@ typedef struct {
    core_rd_slot_list_t rd_slots;
    ident_t     sym_2s;
    ident_t     sym_4s;
+   core_u32_list_t smap_2s;
+   core_u32_list_t smap_4s;
    uint32_t    mir_nodes_2s;
    uint32_t    mir_nodes_4s;
 } core_ff_bank_t;
@@ -507,6 +513,8 @@ typedef struct {
    core_rd_slot_list_t rd_slots;
    ident_t     sym_2s;
    ident_t     sym_4s;
+   core_u32_list_t smap_2s;
+   core_u32_list_t smap_4s;
    uint32_t    mir_nodes_2s;
    uint32_t    mir_nodes_4s;
 } core_memwr_bank_t;
@@ -532,6 +540,7 @@ typedef struct {
    uint32_t    dirty_steps_off;
    uint32_t    dep_mask_off;
    ident_t     sym_4s;
+   core_u32_list_t smap_4s;
    uint32_t    mir_nodes_4s;
 } core_arst_bank_t;
 
@@ -669,6 +678,8 @@ typedef struct _core_design {
    uint32_t         census_units;     // NVC_SV_CORE_CENSUS: units emitted,
    uint32_t         census_exact;     // distinct by content,
    uint32_t         census_shape;     // distinct with state offsets renumbered
+   uint32_t         shared_units;     // duplicate units deduplicated by shape
+   uint32_t         emitted_units;    // distinct MIR units emitted into mc
    uint32_t         precompile_units; // units queued by svcore_precompile_design
 } core_design_t;
 

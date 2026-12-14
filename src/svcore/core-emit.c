@@ -17,6 +17,7 @@
 
 #include "util.h"
 #include "array.h"
+#include "hash.h"
 #include "ident.h"
 #include "jit/jit.h"
 #include "jit/jit-priv.h"
@@ -48,6 +49,8 @@ typedef struct {
    size_t       used;
    size_t       cap;
 } mv_pool_t;
+
+typedef struct _shape_dedup shape_dedup_t;
 
 typedef struct {
    const core_region_t *r;
@@ -85,6 +88,7 @@ typedef struct {
    mir_value_t          p_next_b;
    mir_value_t          p_mem_a;
    mir_value_t          p_mem_b;
+   mir_value_t          p_smap;
 
    mir_value_t          c_zero;
    mir_value_t          c_one;
@@ -92,6 +96,7 @@ typedef struct {
    mir_value_t          c_false;
    mir_value_t          c_true;
 
+   mir_block_t          entry_bb;
    mir_block_t          bail_block;
    mir_value_t          any_out_b;     // Accumulated OR of written b words (_4s)
    mir_value_t          any_chg;       // Accumulated XOR of old vs new written words
@@ -99,14 +104,25 @@ typedef struct {
    uint32_t             n_chg_groups;  // 0 = scalar any_chg, 1..32 = per-group mask
    mir_value_t          chg_grp[CORE_MAX_CHG_GROUPS];
 
-   // Census of shareable units (NVC_SV_CORE_CENSUS): the second pass over a
-   // unit numbers state accesses by first use instead of by offset
+   // Census of shareable units (NVC_SV_CORE_CENSUS) and runtime shape-sharing
    bool                 census;
    bool                 norm;
+   bool                 use_smap;
+   uint8_t              cur_kind;
    uint64_t            *rank_key;
    uint32_t            *rank_val;
    uint32_t             rank_cap;
    uint32_t             rank_n;
+   uint32_t             in_branch_depth;
+   A(uint32_t)          smap_vals;
+   A(mir_value_t)       smap_off_val;
+   A(mir_block_t)       smap_off_bb;
+   A(uint8_t)           smap_off_dom;
+   ident_t             *cur_sym_out;
+   core_u32_list_t     *cur_smap_out;
+   shape_dedup_t       *dedup;
+   uint32_t             shared_units;
+   uint32_t             emitted_units;
 
    // Pool of mir_value_t slices allocated during one unit
    mv_pool_t           *pools;
@@ -394,11 +410,89 @@ static uint32_t census_rank(emit_ctx_t *ec, mir_value_t base, uint32_t off)
    return ec->rank_n;
 }
 
+static uint32_t smap_rank(emit_ctx_t *ec, mir_value_t base, uint32_t off)
+{
+   if (ec->rank_n * 2 >= ec->rank_cap) {
+      const uint32_t ncap = MAX(1024u, ec->rank_cap * 2);
+      uint64_t *nk = xcalloc_array(ncap, sizeof(uint64_t));
+      uint32_t *nv = xcalloc_array(ncap, sizeof(uint32_t));
+      for (uint32_t i = 0; i < ec->rank_cap; i++) {
+         if (ec->rank_val[i] == 0)
+            continue;
+         uint32_t h = (uint32_t)(ec->rank_key[i] * UINT64_C(0x9e3779b97f4a7c15) >> 40)
+            & (ncap - 1);
+         while (nv[h] != 0)
+            h = (h + 1) & (ncap - 1);
+         nk[h] = ec->rank_key[i];
+         nv[h] = ec->rank_val[i];
+      }
+      free(ec->rank_key);
+      free(ec->rank_val);
+      ec->rank_key = nk;
+      ec->rank_val = nv;
+      ec->rank_cap = ncap;
+   }
+
+   uint32_t bk = 0;
+   if (mir_equals(base, ec->p_next_a) || mir_equals(base, ec->p_next_b))
+      bk = 1;
+   else if (mir_equals(base, ec->p_mem_a) || mir_equals(base, ec->p_mem_b))
+      bk = 2;
+
+   const uint64_t key = ((uint64_t)bk << 32) | off;
+   uint32_t h = (uint32_t)(key * UINT64_C(0x9e3779b97f4a7c15) >> 40)
+      & (ec->rank_cap - 1);
+   while (ec->rank_val[h] != 0) {
+      if (ec->rank_key[h] == key)
+         return ec->rank_val[h] - 1u;
+      h = (h + 1) & (ec->rank_cap - 1);
+   }
+   const uint32_t r = ec->rank_n++;
+   ec->rank_key[h] = key;
+   ec->rank_val[h] = r + 1u;
+   APUSH(ec->smap_vals, off);
+   APUSH(ec->smap_off_val, MIR_NULL_VALUE);
+   APUSH(ec->smap_off_bb, MIR_NULL_BLOCK);
+   APUSH(ec->smap_off_dom, 0);
+   return r;
+}
+
 static inline mir_value_t ptr_at(emit_ctx_t *ec, mir_value_t base, uint32_t off)
 {
-   if (unlikely(ec->norm))
+   if (unlikely(ec->norm)) {
       off = census_rank(ec, base, off);
-   else if (off == 0)
+      return mir_build_array_ref(ec->mu, base, mir_const(ec->mu, ec->t_offset, off));
+   }
+   if (unlikely(ec->use_smap)) {
+      const uint32_t r = smap_rank(ec, base, off);
+      unsigned pos;
+      const mir_block_t cur_bb = mir_get_cursor(ec->mu, &pos);
+      const mir_block_t prev_bb = ec->smap_off_bb.items[r];
+      mir_value_t idx_off;
+      if (!mir_is_null(ec->smap_off_val.items[r])
+          && (ec->smap_off_dom.items[r] != 0 || mir_equals(prev_bb, cur_bb))) {
+         idx_off = ec->smap_off_val.items[r];
+      }
+      else {
+         mir_value_t sp = (r == 0)
+            ? ec->p_smap
+            : mir_build_array_ref(ec->mu, ec->p_smap, mir_const(ec->mu, ec->t_offset, r));
+         mir_value_t idx_u32 = mir_build_load(ec->mu, sp);
+         idx_off = mir_build_cast(ec->mu, ec->t_offset, idx_u32);
+         if (ec->in_branch_depth == 0) {
+            ec->smap_off_val.items[r] = idx_off;
+            ec->smap_off_bb.items[r] = cur_bb;
+            ec->smap_off_dom.items[r] = 1;
+         }
+         else if (mir_is_null(ec->smap_off_val.items[r])) {
+            ec->smap_off_val.items[r] = idx_off;
+            ec->smap_off_bb.items[r] = cur_bb;
+            ec->smap_off_dom.items[r] = 0;
+         }
+      }
+      return mir_build_array_ref(ec->mu, base, idx_off);
+   }
+   if (off == 0)
       return base;
    return mir_build_array_ref(ec->mu, base, mir_const(ec->mu, ec->t_offset, off));
 }
@@ -2252,6 +2346,7 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
                mir_block_t b_join = mir_add_block(ec->mu);
                mir_build_cond(ec->mu, u64_nz(ec, sv.b[0]), b_slow, b_fast);
 
+               ec->in_branch_depth++;
                mir_set_cursor(ec->mu, b_fast, MIR_APPEND);
                mir_build_store(ec->mu, rv, const_tbl_load(ec, t_rom, sel_off));
                mir_build_jump(ec->mu, b_join);
@@ -2261,6 +2356,7 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
                   ec, vid, sv.a[0], sv.b[0], sv.width, ck, pa, pb, narms);
                mir_build_store(ec->mu, rv, slow_res);
                mir_build_jump(ec->mu, b_join);
+               ec->in_branch_depth--;
 
                mir_set_cursor(ec->mu, b_join, MIR_APPEND);
                res.a[0] = mir_build_load(ec->mu, rv);
@@ -2743,6 +2839,10 @@ static void begin_unit(emit_ctx_t *ec, ident_t sym, bool is_4s, bool has_next)
       : MIR_NULL_VALUE;
    ec->p_mem_a = mir_add_param(mu, ec->t_u64pp, MIR_NULL_STAMP, ident_new("mem_a"));
    ec->p_mem_b = mir_add_param(mu, ec->t_u64pp, MIR_NULL_STAMP, ident_new("mem_b"));
+   ec->p_smap  = (!ec->norm && ec->use_smap)
+      ? mir_add_param(mu, mir_pointer_type(mu, ec->t_u32),
+                      MIR_NULL_STAMP, ident_new("smap"))
+      : MIR_NULL_VALUE;
 
    ec->c_zero  = mir_const_vec(mu, ec->t_u64, 0, 0);
    ec->c_one   = mir_const_vec(mu, ec->t_u64, 1, 0);
@@ -2750,7 +2850,9 @@ static void begin_unit(emit_ctx_t *ec, ident_t sym, bool is_4s, bool has_next)
    ec->c_false = mir_const(mu, ec->t_bool, 0);
    ec->c_true  = mir_const(mu, ec->t_bool, 1);
 
-   ec->bail_block   = MIR_NULL_BLOCK;
+   ec->entry_bb        = mir_get_block(mu, 0);
+   ec->bail_block      = MIR_NULL_BLOCK;
+   ec->in_branch_depth = 0;
    ec->any_out_b    = ec->c_zero;
    ec->any_chg      = ec->c_zero;
    ec->any_b_chg    = ec->c_zero;
@@ -2823,6 +2925,132 @@ static unsigned census_report(const char *what, census_rec_t *v, unsigned n)
    return distinct;
 }
 
+typedef enum {
+   SHAPE_COMB  = 0,
+   SHAPE_LATCH = 1,
+   SHAPE_FF    = 2,
+   SHAPE_MW    = 3,
+   SHAPE_ARST  = 4,
+} emit_shape_kind_t;
+
+typedef struct {
+   uint8_t  digest[32];
+   uint8_t  kind;
+   uint8_t  is_4s;
+   ident_t  sym;
+} shape_dedup_entry_t;
+
+struct _shape_dedup {
+   shape_dedup_entry_t *slots;
+   uint32_t             cap;
+   uint32_t             count;
+};
+
+static uint32_t shape_dedup_hash(uint8_t kind, uint8_t is_4s, const uint8_t d[32])
+{
+   uint64_t h;
+   memcpy(&h, d, sizeof(h));
+   h ^= ((uint64_t)kind << 56) ^ ((uint64_t)is_4s << 48);
+   h *= UINT64_C(0x9e3779b97f4a7c15);
+   return (uint32_t)(h ^ (h >> 32));
+}
+
+static ident_t shape_dedup_lookup_or_insert(shape_dedup_t *sd, uint8_t kind,
+                                            uint8_t is_4s, const uint8_t d[32],
+                                            ident_t cand_sym, bool *was_hit)
+{
+   if (sd->count * 2u >= sd->cap) {
+      const uint32_t ncap = MAX(256u, sd->cap * 2u);
+      shape_dedup_entry_t *ns = xcalloc_array(ncap, sizeof(shape_dedup_entry_t));
+      for (uint32_t i = 0; i < sd->cap; i++) {
+         if (sd->slots[i].sym == NULL)
+            continue;
+         uint32_t h = shape_dedup_hash(sd->slots[i].kind, sd->slots[i].is_4s,
+                                       sd->slots[i].digest) & (ncap - 1u);
+         while (ns[h].sym != NULL)
+            h = (h + 1u) & (ncap - 1u);
+         ns[h] = sd->slots[i];
+      }
+      free(sd->slots);
+      sd->slots = ns;
+      sd->cap = ncap;
+   }
+   uint32_t h = shape_dedup_hash(kind, is_4s, d) & (sd->cap - 1u);
+   while (sd->slots[h].sym != NULL) {
+      if (sd->slots[h].kind == kind && sd->slots[h].is_4s == is_4s
+          && memcmp(sd->slots[h].digest, d, 32) == 0) {
+         *was_hit = true;
+         return sd->slots[h].sym;
+      }
+      h = (h + 1u) & (sd->cap - 1u);
+   }
+   memcpy(sd->slots[h].digest, d, 32);
+   sd->slots[h].kind = kind;
+   sd->slots[h].is_4s = is_4s;
+   sd->slots[h].sym = cand_sym;
+   sd->count++;
+   *was_hit = false;
+   return cand_sym;
+}
+
+static void commit_or_share_unit(emit_ctx_t *ec, mir_unit_t *mu, uint32_t nnodes)
+{
+   if (ec->census)
+      census_note(ec, nnodes);
+   if (ec->norm) {
+      mir_unit_discard(mu);
+      if (ec->rank_n > 0) {
+         ec->rank_n = 0;
+         memset(ec->rank_val, 0, (size_t)ec->rank_cap * sizeof(uint32_t));
+      }
+      ec->smap_vals.count = 0;
+      ec->smap_off_val.count = 0;
+      ec->smap_off_bb.count = 0;
+      ec->smap_off_dom.count = 0;
+      return;
+   }
+   if (ec->use_smap && ec->dedup != NULL && ec->cur_sym_out != NULL) {
+      uint8_t digest[32];
+      bool has_loci = false;
+      bool shared = false;
+      if (mir_unit_cache_hash_loci(mu, digest, NULL, NULL, &has_loci)) {
+         ident_t canon = shape_dedup_lookup_or_insert(
+            ec->dedup, ec->cur_kind, ec->is_4s ? 1u : 0u, digest,
+            *(ec->cur_sym_out), &shared);
+         if (shared) {
+            mir_unit_discard(mu);
+            *(ec->cur_sym_out) = canon;
+            ec->shared_units++;
+         }
+         else {
+            mir_put_unit(ec->mc, mu);
+            ec->emitted_units++;
+         }
+      }
+      else {
+         mir_put_unit(ec->mc, mu);
+         ec->emitted_units++;
+      }
+      if (ec->cur_smap_out != NULL && ec->smap_vals.count > 0) {
+         ec->cur_smap_out->count = 0;
+         for (unsigned i = 0; i < ec->smap_vals.count; i++)
+            APUSH(*(ec->cur_smap_out), ec->smap_vals.items[i]);
+      }
+      if (ec->rank_n > 0) {
+         ec->rank_n = 0;
+         memset(ec->rank_val, 0, (size_t)ec->rank_cap * sizeof(uint32_t));
+      }
+      ec->smap_vals.count = 0;
+      ec->smap_off_val.count = 0;
+      ec->smap_off_bb.count = 0;
+      ec->smap_off_dom.count = 0;
+   }
+   else {
+      mir_put_unit(ec->mc, mu);
+      ec->emitted_units++;
+   }
+}
+
 static uint32_t finish_unit(emit_ctx_t *ec)
 {
    mir_unit_t *mu = ec->mu;
@@ -2888,15 +3116,7 @@ static uint32_t finish_unit(emit_ctx_t *ec)
    for (unsigned b = 0; b < nb; b++)
       nnodes += mir_count_nodes(mu, mir_get_block(mu, b));
 
-   if (ec->census)
-      census_note(ec, nnodes);
-   if (ec->norm) {
-      mir_unit_discard(mu);
-      ec->rank_n = 0;
-      memset(ec->rank_val, 0, (size_t)ec->rank_cap * sizeof(uint32_t));
-   }
-   else
-      mir_put_unit(ec->mc, mu);
+   commit_or_share_unit(ec, mu, nnodes);
    ec->mu = NULL;
    pool_reset(ec);
    return nnodes;
@@ -2919,15 +3139,7 @@ static uint32_t finish_mw_unit(emit_ctx_t *ec, mir_value_t en_mask)
    for (unsigned b = 0; b < nb; b++)
       nnodes += mir_count_nodes(mu, mir_get_block(mu, b));
 
-   if (ec->census)
-      census_note(ec, nnodes);
-   if (ec->norm) {
-      mir_unit_discard(mu);
-      ec->rank_n = 0;
-      memset(ec->rank_val, 0, (size_t)ec->rank_cap * sizeof(uint32_t));
-   }
-   else
-      mir_put_unit(ec->mc, mu);
+   commit_or_share_unit(ec, mu, nnodes);
    ec->mu = NULL;
    pool_reset(ec);
    return nnodes;
@@ -2941,8 +3153,17 @@ static void emit_comb_partition(emit_ctx_t *ec, core_comb_part_t *cp, bool is_4s
    ident_t sym = ident_sprintf("%s.$svsim_core_comb_%u_%s",
                                istr(ec->r->root_name), cp->id,
                                is_4s ? "4s" : "2s");
-   if (is_4s) cp->sym_4s = sym;
-   else       cp->sym_2s = sym;
+   if (is_4s) {
+      cp->sym_4s = sym;
+      ec->cur_sym_out = &(cp->sym_4s);
+      ec->cur_smap_out = &(cp->smap_4s);
+   }
+   else {
+      cp->sym_2s = sym;
+      ec->cur_sym_out = &(cp->sym_2s);
+      ec->cur_smap_out = &(cp->smap_2s);
+   }
+   ec->cur_kind = SHAPE_COMB;
 
    begin_unit(ec, sym, is_4s, false);
    ec->track_changed = true;
@@ -3000,6 +3221,7 @@ static void emit_comb_partition(emit_ctx_t *ec, core_comb_part_t *cp, bool is_4s
       mir_block_t b_loop = mir_add_block(ec->mu);
       mir_block_t b_done = mir_add_block(ec->mu);
       mir_build_jump(ec->mu, b_loop);
+      ec->in_branch_depth++;
       mir_set_cursor(ec->mu, b_loop, MIR_APPEND);
 
       // Fresh generation inside loop so feedback loads happen every iteration
@@ -3112,6 +3334,7 @@ static void emit_comb_partition(emit_ctx_t *ec, core_comb_part_t *cp, bool is_4s
          mir_build_cmp(ec->mu, MIR_CMP_LT, next_it,
                        mir_const(ec->mu, ec->t_offset, CORE_SCC_MAX_ITERS)));
       mir_build_cond(ec->mu, keep, b_loop, b_done);
+      ec->in_branch_depth--;
 
       mir_set_cursor(ec->mu, b_done, MIR_APPEND);
       ec->any_chg = mir_build_load(ec->mu, chg_var);
@@ -3149,8 +3372,17 @@ static void emit_latch_step(emit_ctx_t *ec, core_latch_step_t *ls, bool is_4s)
    ident_t sym = ident_sprintf("%s.$svsim_core_latch_%u_%s",
                                istr(ec->r->root_name), ls->id,
                                is_4s ? "4s" : "2s");
-   if (is_4s) ls->sym_4s = sym;
-   else       ls->sym_2s = sym;
+   if (is_4s) {
+      ls->sym_4s = sym;
+      ec->cur_sym_out = &(ls->sym_4s);
+      ec->cur_smap_out = &(ls->smap_4s);
+   }
+   else {
+      ls->sym_2s = sym;
+      ec->cur_sym_out = &(ls->sym_2s);
+      ec->cur_smap_out = &(ls->smap_2s);
+   }
+   ec->cur_kind = SHAPE_LATCH;
 
    begin_unit(ec, sym, is_4s, false);
    ec->track_changed = true;
@@ -3220,8 +3452,17 @@ static void emit_ff_bank(emit_ctx_t *ec, core_ff_bank_t *bk, bool is_4s)
    ident_t sym = ident_sprintf("%s.$svsim_core_ffs_%u_%s",
                                istr(ec->r->root_name), bk->id,
                                is_4s ? "4s" : "2s");
-   if (is_4s) bk->sym_4s = sym;
-   else       bk->sym_2s = sym;
+   if (is_4s) {
+      bk->sym_4s = sym;
+      ec->cur_sym_out = &(bk->sym_4s);
+      ec->cur_smap_out = &(bk->smap_4s);
+   }
+   else {
+      bk->sym_2s = sym;
+      ec->cur_sym_out = &(bk->sym_2s);
+      ec->cur_smap_out = &(bk->smap_2s);
+   }
+   ec->cur_kind = SHAPE_FF;
 
    begin_unit(ec, sym, is_4s, true);
 
@@ -3300,8 +3541,17 @@ static void emit_memwr_bank(emit_ctx_t *ec, core_memwr_bank_t *mb, bool is_4s)
    ident_t sym = ident_sprintf("%s.$svsim_core_mws_%u_%s",
                                istr(ec->r->root_name), mb->id,
                                is_4s ? "4s" : "2s");
-   if (is_4s) mb->sym_4s = sym;
-   else       mb->sym_2s = sym;
+   if (is_4s) {
+      mb->sym_4s = sym;
+      ec->cur_sym_out = &(mb->sym_4s);
+      ec->cur_smap_out = &(mb->smap_4s);
+   }
+   else {
+      mb->sym_2s = sym;
+      ec->cur_sym_out = &(mb->sym_2s);
+      ec->cur_smap_out = &(mb->smap_2s);
+   }
+   ec->cur_kind = SHAPE_MW;
 
    begin_unit(ec, sym, is_4s, true);
 
@@ -3375,6 +3625,9 @@ static void emit_arst_bank(emit_ctx_t *ec, core_arst_bank_t *ab)
                                istr(ec->r->root_name),
                                ab->is_xedge ? "x_" : "", ab->id);
    ab->sym_4s = sym;
+   ec->cur_sym_out = &(ab->sym_4s);
+   ec->cur_smap_out = &(ab->smap_4s);
+   ec->cur_kind = SHAPE_ARST;
 
    begin_unit(ec, sym, true, false);
 
@@ -3395,20 +3648,204 @@ static void emit_arst_bank(emit_ctx_t *ec, core_arst_bank_t *ab)
 ////////////////////////////////////////////////////////////////////////////////
 // Public Entry Points
 
+static inline uint64_t sh_mix(uint64_t h, uint64_t v)
+{
+   h ^= v + UINT64_C(0x9e3779b97f4a7c15) + (h << 6) + (h >> 2);
+   return h;
+}
+
+static uint64_t prehash_vert_shallow(const core_region_t *r, int32_t vid)
+{
+   if (vid < 0)
+      return UINT64_C(0x55aa55aa);
+   const core_vert_t *v = &(r->verts.items[vid]);
+   uint64_t h = sh_mix(0, ((uint64_t)v->op << 32) | v->width);
+   h = sh_mix(h, ((uint64_t)v->is_signed << 24) | ((uint64_t)v->is_two_state << 16)
+                 | ((uint64_t)v->subkind << 8) | v->flags);
+   h = sh_mix(h, ((uint64_t)v->bit_lo << 32) | v->ins_width);
+   h = sh_mix(h, v->nargs);
+   if (v->op == CORE_OP_CONST) {
+      for (uint32_t w = 0; w < v->const_nwords; w++) {
+         h = sh_mix(h, r->const_a.items[v->const_off + w]);
+         h = sh_mix(h, r->const_b.items[v->const_off + w]);
+      }
+   }
+   return h;
+}
+
+static uint64_t prehash_vert_d2(const core_region_t *r, int32_t vid)
+{
+   if (vid < 0)
+      return UINT64_C(0x55aa55aa);
+   const core_vert_t *v = &(r->verts.items[vid]);
+   uint64_t h = prehash_vert_shallow(r, vid);
+   if (v->op != CORE_OP_NET_RD && v->op != CORE_OP_CONST) {
+      h = sh_mix(h, prehash_vert_shallow(r, v->a));
+      h = sh_mix(h, prehash_vert_shallow(r, v->b));
+      h = sh_mix(h, prehash_vert_shallow(r, v->c));
+   }
+   return h;
+}
+
+static uint64_t prehash_comb(const core_region_t *r, const core_sched_t *s,
+                             const core_comb_part_t *cp)
+{
+   uint64_t h = sh_mix(UINT64_C(0x1111), cp->is_scc ? 1u : 0u);
+   h = sh_mix(h, cp->verts.count);
+   h = sh_mix(h, cp->out_nets.count);
+   h = sh_mix(h, cp->n_chg_groups);
+   for (unsigned i = 0; i < cp->verts.count; i++)
+      h = sh_mix(h, prehash_vert_shallow(r, cp->verts.items[i]));
+   for (unsigned i = 0; i < cp->out_nets.count; i++) {
+      const int32_t nid = cp->out_nets.items[i];
+      const core_net_t *net = &(r->nets.items[nid]);
+      h = sh_mix(h, ((uint64_t)net->width << 1) | (net->is_two_state ? 1u : 0u));
+      if (cp->n_chg_groups > 0 && s->net_slot[nid] != CORE_NO_SLOT)
+         h = sh_mix(h, s->slot_chg_grp[s->net_slot[nid]]);
+   }
+   return h;
+}
+
+static uint64_t prehash_latch(const core_region_t *r, const core_latch_step_t *ls)
+{
+   uint64_t h = sh_mix(UINT64_C(0x2222), ls->latch_ids.count);
+   for (unsigned i = 0; i < ls->latch_ids.count; i++) {
+      const core_latch_t *lt = &(r->latches.items[ls->latch_ids.items[i]]);
+      const core_net_t *net = &(r->nets.items[lt->net_id]);
+      h = sh_mix(h, ((uint64_t)net->width << 1) | (net->is_two_state ? 1u : 0u));
+      h = sh_mix(h, prehash_vert_d2(r, lt->en_v));
+      h = sh_mix(h, prehash_vert_d2(r, lt->d_v));
+   }
+   return h;
+}
+
+static uint64_t prehash_ff(const core_region_t *r, const core_ff_bank_t *bk)
+{
+   uint64_t h = sh_mix(UINT64_C(0x3333), ((uint64_t)bk->ff_ids.count << 32) | bk->nwords);
+   for (unsigned i = 0; i < bk->ff_ids.count; i++) {
+      const core_ff_t *ff = &(r->ffs.items[bk->ff_ids.items[i]]);
+      const core_net_t *net = &(r->nets.items[ff->net_id]);
+      h = sh_mix(h, ((uint64_t)net->width << 8)
+                    | ((uint64_t)(net->is_two_state ? 1u : 0u) << 4)
+                    | ((uint64_t)(ff->rst_net >= 0 ? 1u : 0u) << 3)
+                    | ((uint64_t)(ff->rst_in_d ? 1u : 0u) << 2)
+                    | (uint64_t)(ff->rst_edge & 3u));
+      h = sh_mix(h, prehash_vert_d2(r, ff->d_v));
+      h = sh_mix(h, prehash_vert_d2(r, ff->en_v));
+      h = sh_mix(h, prehash_vert_d2(r, ff->rst_val_v));
+   }
+   return h;
+}
+
+static uint64_t prehash_mw(const core_region_t *r, const core_memwr_bank_t *mb)
+{
+   uint64_t h = sh_mix(UINT64_C(0x4444), mb->memwr_ids.count);
+   for (unsigned i = 0; i < mb->memwr_ids.count; i++) {
+      const core_memwr_t *mw = &(r->memwrs.items[mb->memwr_ids.items[i]]);
+      const core_net_t *dm = &(r->nets.items[mw->mem_id]);
+      h = sh_mix(h, ((uint64_t)mw->bit_lo << 32) | mw->bit_width);
+      h = sh_mix(h, ((uint64_t)dm->mem_depth << 32) | dm->width);
+      h = sh_mix(h, dm->is_two_state ? 1u : 0u);
+      h = sh_mix(h, prehash_vert_d2(r, mw->en_v));
+      h = sh_mix(h, prehash_vert_d2(r, mw->addr_v));
+      h = sh_mix(h, prehash_vert_d2(r, mw->data_v));
+   }
+   return h;
+}
+
+static uint64_t prehash_arst(const core_region_t *r, const core_arst_bank_t *ab)
+{
+   uint64_t h = sh_mix(UINT64_C(0x5555), ((uint64_t)ab->ff_ids.count << 1)
+                                         | (ab->is_xedge ? 1u : 0u));
+   for (unsigned i = 0; i < ab->ff_ids.count; i++) {
+      const core_ff_t *ff = &(r->ffs.items[ab->ff_ids.items[i]]);
+      const core_net_t *net = &(r->nets.items[ff->net_id]);
+      h = sh_mix(h, ((uint64_t)net->width << 4)
+                    | ((uint64_t)(net->is_two_state ? 1u : 0u) << 1)
+                    | (ff->rst_in_d ? 1u : 0u));
+      h = sh_mix(h, prehash_vert_d2(r, ff->rst_val_v));
+      h = sh_mix(h, prehash_vert_d2(r, ff->xedge_d_v));
+   }
+   return h;
+}
+
+typedef struct {
+   uint64_t *keys;
+   uint32_t *counts;
+   uint32_t  cap;
+   uint32_t  used;
+} prehash_tbl_t;
+
+static void prehash_add(prehash_tbl_t *t, uint8_t kind, uint64_t h)
+{
+   if (t->used * 2u >= t->cap) {
+      const uint32_t ncap = MAX(256u, t->cap * 2u);
+      uint64_t *nk = xcalloc_array(ncap, sizeof(uint64_t));
+      uint32_t *nc = xcalloc_array(ncap, sizeof(uint32_t));
+      for (uint32_t i = 0; i < t->cap; i++) {
+         if (t->counts[i] == 0)
+            continue;
+         uint32_t pos = (uint32_t)(t->keys[i] ^ (t->keys[i] >> 32)) & (ncap - 1u);
+         while (nc[pos] != 0)
+            pos = (pos + 1u) & (ncap - 1u);
+         nk[pos] = t->keys[i];
+         nc[pos] = t->counts[i];
+      }
+      free(t->keys);
+      free(t->counts);
+      t->keys = nk;
+      t->counts = nc;
+      t->cap = ncap;
+   }
+   const uint64_t key = (((uint64_t)kind + 1u) << 60) ^ (h & ((UINT64_C(1) << 60) - 1u));
+   uint32_t pos = (uint32_t)(key ^ (key >> 32)) & (t->cap - 1u);
+   while (t->counts[pos] != 0) {
+      if (t->keys[pos] == key) {
+         t->counts[pos]++;
+         return;
+      }
+      pos = (pos + 1u) & (t->cap - 1u);
+   }
+   t->keys[pos] = key;
+   t->counts[pos] = 1u;
+   t->used++;
+}
+
+static uint32_t prehash_get(const prehash_tbl_t *t, uint8_t kind, uint64_t h)
+{
+   if (t == NULL || t->cap == 0)
+      return 0;
+   const uint64_t key = (((uint64_t)kind + 1u) << 60) ^ (h & ((UINT64_C(1) << 60) - 1u));
+   uint32_t pos = (uint32_t)(key ^ (key >> 32)) & (t->cap - 1u);
+   while (t->counts[pos] != 0) {
+      if (t->keys[pos] == key)
+         return t->counts[pos];
+      pos = (pos + 1u) & (t->cap - 1u);
+   }
+   return 0;
+}
+
 // Emit a unit and, when the census is on, emit it again with numbered
 // state accesses (the descriptor fields the emitter fills in are restored)
 #define CENSUS_PASS(call, item) do {                            \
       call;                                                     \
       if (ec.census) {                                          \
          __typeof__(item) save_ = (item);                       \
+         const bool save_smap_ = ec.use_smap;                   \
+         ec.use_smap = false;                                   \
          ec.norm = true;                                        \
          call;                                                  \
          ec.norm = false;                                       \
+         ec.use_smap = save_smap_;                              \
          (item) = save_;                                        \
       }                                                         \
    } while (0)
 
-void svcore_emit_region(core_region_t *r, mir_context_t *mc)
+static void svcore_emit_region_ex(core_region_t *r, mir_context_t *mc,
+                                  const prehash_tbl_t *ptbl,
+                                  shape_dedup_t *dedup,
+                                  uint32_t *shared_out,
+                                  uint32_t *emitted_out)
 {
    assert(r != NULL && mc != NULL);
    core_sched_t *s = r->sched;
@@ -3423,6 +3860,7 @@ void svcore_emit_region(core_region_t *r, mir_context_t *mc)
       .r      = r,
       .s      = s,
       .mc     = mc,
+      .dedup  = dedup,
       .vcache = xcalloc_array(MAX(1u, r->verts.count), sizeof(eval_t)),
       .vgen   = xcalloc_array(MAX(1u, r->verts.count), sizeof(uint32_t)),
       .ncache = xcalloc_array(MAX(1u, r->nets.count), sizeof(eval_t)),
@@ -3430,6 +3868,9 @@ void svcore_emit_region(core_region_t *r, mir_context_t *mc)
    };
 
    for (unsigned p = 0; p < s->comb_parts.count; p++) {
+      ec.use_smap = (dedup != NULL
+                     && prehash_get(ptbl, SHAPE_COMB,
+                                    prehash_comb(r, s, &(s->comb_parts.items[p]))) >= 2u);
       CENSUS_PASS(emit_comb_partition(&ec, &(s->comb_parts.items[p]), false),
                   s->comb_parts.items[p]);
       CENSUS_PASS(emit_comb_partition(&ec, &(s->comb_parts.items[p]), true),
@@ -3437,6 +3878,9 @@ void svcore_emit_region(core_region_t *r, mir_context_t *mc)
    }
 
    for (unsigned l = 0; l < s->latch_steps.count; l++) {
+      ec.use_smap = (dedup != NULL
+                     && prehash_get(ptbl, SHAPE_LATCH,
+                                    prehash_latch(r, &(s->latch_steps.items[l]))) >= 2u);
       CENSUS_PASS(emit_latch_step(&ec, &(s->latch_steps.items[l]), false),
                   s->latch_steps.items[l]);
       CENSUS_PASS(emit_latch_step(&ec, &(s->latch_steps.items[l]), true),
@@ -3444,6 +3888,9 @@ void svcore_emit_region(core_region_t *r, mir_context_t *mc)
    }
 
    for (unsigned b = 0; b < s->ff_banks.count; b++) {
+      ec.use_smap = (dedup != NULL
+                     && prehash_get(ptbl, SHAPE_FF,
+                                    prehash_ff(r, &(s->ff_banks.items[b]))) >= 2u);
       CENSUS_PASS(emit_ff_bank(&ec, &(s->ff_banks.items[b]), false),
                   s->ff_banks.items[b]);
       CENSUS_PASS(emit_ff_bank(&ec, &(s->ff_banks.items[b]), true),
@@ -3451,16 +3898,30 @@ void svcore_emit_region(core_region_t *r, mir_context_t *mc)
    }
 
    for (unsigned m = 0; m < s->mw_banks.count; m++) {
+      ec.use_smap = (dedup != NULL
+                     && prehash_get(ptbl, SHAPE_MW,
+                                    prehash_mw(r, &(s->mw_banks.items[m]))) >= 2u);
       CENSUS_PASS(emit_memwr_bank(&ec, &(s->mw_banks.items[m]), false),
                   s->mw_banks.items[m]);
       CENSUS_PASS(emit_memwr_bank(&ec, &(s->mw_banks.items[m]), true),
                   s->mw_banks.items[m]);
    }
 
-   for (unsigned a = 0; a < s->arst_banks.count; a++)
+   for (unsigned a = 0; a < s->arst_banks.count; a++) {
+      ec.use_smap = (dedup != NULL
+                     && prehash_get(ptbl, SHAPE_ARST,
+                                    prehash_arst(r, &(s->arst_banks.items[a]))) >= 2u);
       CENSUS_PASS(emit_arst_bank(&ec, &(s->arst_banks.items[a])),
                   s->arst_banks.items[a]);
+   }
 
+   if (shared_out != NULL)  *shared_out  += ec.shared_units;
+   if (emitted_out != NULL) *emitted_out += ec.emitted_units;
+
+   ACLEAR(ec.smap_vals);
+   ACLEAR(ec.smap_off_val);
+   ACLEAR(ec.smap_off_bb);
+   ACLEAR(ec.smap_off_dom);
    free(ec.rank_key);
    free(ec.rank_val);
    free(ec.vcache);
@@ -3469,6 +3930,11 @@ void svcore_emit_region(core_region_t *r, mir_context_t *mc)
    free(ec.ngen);
 
    s->emit_us = get_timestamp_us() - t0;
+}
+
+void svcore_emit_region(core_region_t *r, mir_context_t *mc)
+{
+   svcore_emit_region_ex(r, mc, NULL, NULL, NULL, NULL);
 }
 
 static void check_unit_jit_irs(jit_t *jit, mir_context_t *mc, ident_t sym,
@@ -3532,6 +3998,7 @@ void svcore_precompile_design(core_design_t *d, mir_context_t *mc)
       return;
 
    A(precompile_unit_t) units = AINIT;
+   hset_t *seen_syms = hset_new(64);
    for (unsigned i = 0; i < d->regions.count; i++) {
       const core_region_t *r = d->regions.items[i];
       const core_sched_t *s = r->sched;
@@ -3540,10 +4007,14 @@ void svcore_precompile_design(core_design_t *d, mir_context_t *mc)
 #define ADD(list, field) \
       for (unsigned k = 0; k < s->list.count; k++) { \
          const typeof(s->list.items[0]) *u = &(s->list.items[k]); \
-         if (u->sym_2s != NULL) \
+         if (u->sym_2s != NULL && !hset_contains(seen_syms, u->sym_2s)) { \
+            hset_insert(seen_syms, u->sym_2s); \
             APUSH(units, ((precompile_unit_t){ u->sym_2s, u->mir_nodes_2s })); \
-         if (u->sym_4s != NULL) \
+         } \
+         if (u->sym_4s != NULL && !hset_contains(seen_syms, u->sym_4s)) { \
+            hset_insert(seen_syms, u->sym_4s); \
             APUSH(units, ((precompile_unit_t){ u->sym_4s, u->mir_nodes_4s })); \
+         } \
       }
       ADD(comb_parts, comb);
       ADD(latch_steps, latch);
@@ -3552,10 +4023,13 @@ void svcore_precompile_design(core_design_t *d, mir_context_t *mc)
 #undef ADD
       for (unsigned k = 0; k < s->arst_banks.count; k++) {
          const core_arst_bank_t *a = &(s->arst_banks.items[k]);
-         if (a->sym_4s != NULL)
+         if (a->sym_4s != NULL && !hset_contains(seen_syms, a->sym_4s)) {
+            hset_insert(seen_syms, a->sym_4s);
             APUSH(units, ((precompile_unit_t){ a->sym_4s, a->mir_nodes_4s }));
+         }
       }
    }
+   hset_free(seen_syms);
 
    if (units.count > 0) {
       // Biggest first, so that the long units do not end up last
@@ -3602,11 +4076,39 @@ void svcore_emit_design(core_design_t *d, mir_context_t *mc)
    uint32_t n_units = 0, max_2s = 0, max_4s = 0;
    uint64_t tot_nodes = 0;
 
+   const char *senv = getenv("NVC_SV_CORE_SHARE");
+   const bool share_en = (senv == NULL || *senv == '\0' || atoi(senv) != 0);
+   prehash_tbl_t ptbl = { 0 };
+   shape_dedup_t dedup = { 0 };
+   if (share_en) {
+      for (unsigned i = 0; i < d->regions.count; i++) {
+         const core_region_t *r = d->regions.items[i];
+         const core_sched_t *s = r->sched;
+         if (r->opaques.count > 0 || s == NULL || s->failed)
+            continue;
+         for (unsigned p = 0; p < s->comb_parts.count; p++)
+            prehash_add(&ptbl, SHAPE_COMB, prehash_comb(r, s, &(s->comb_parts.items[p])));
+         for (unsigned l = 0; l < s->latch_steps.count; l++)
+            prehash_add(&ptbl, SHAPE_LATCH, prehash_latch(r, &(s->latch_steps.items[l])));
+         for (unsigned b = 0; b < s->ff_banks.count; b++)
+            prehash_add(&ptbl, SHAPE_FF, prehash_ff(r, &(s->ff_banks.items[b])));
+         for (unsigned m = 0; m < s->mw_banks.count; m++)
+            prehash_add(&ptbl, SHAPE_MW, prehash_mw(r, &(s->mw_banks.items[m])));
+         for (unsigned a = 0; a < s->arst_banks.count; a++)
+            prehash_add(&ptbl, SHAPE_ARST, prehash_arst(r, &(s->arst_banks.items[a])));
+      }
+   }
+
+   d->shared_units = 0;
+   d->emitted_units = 0;
+
    for (unsigned i = 0; i < d->regions.count; i++) {
       core_region_t *r = d->regions.items[i];
       if (r->opaques.count > 0 || r->sched == NULL || r->sched->failed)
          continue;
-      svcore_emit_region(r, mc);
+      svcore_emit_region_ex(r, mc, share_en ? &ptbl : NULL,
+                            share_en ? &dedup : NULL,
+                            &(d->shared_units), &(d->emitted_units));
 
       const core_sched_t *s = r->sched;
       for (unsigned p = 0; p < s->comb_parts.count; p++) {
@@ -3645,6 +4147,10 @@ void svcore_emit_design(core_design_t *d, mir_context_t *mc)
       }
    }
 
+   free(ptbl.keys);
+   free(ptbl.counts);
+   free(dedup.slots);
+
    d->emit_us = get_timestamp_us() - t0;
 
    if (census_exact.count > 0) {
@@ -3672,9 +4178,10 @@ void svcore_emit_design(core_design_t *d, mir_context_t *mc)
    }
 
    if (core_stats_enabled()) {
-      printf("SVCORE-EMIT: %u MIR units emitted in %.1fms: "
+      printf("SVCORE-EMIT: %u units (%u emitted, %u shared) in %.1fms: "
              "tot_mir_nodes=%"PRIu64" max_2s_nodes=%u max_4s_nodes=%u\n",
-             n_units, (double)d->emit_us / 1000.0, tot_nodes, max_2s, max_4s);
+             n_units, d->emitted_units, d->shared_units,
+             (double)d->emit_us / 1000.0, tot_nodes, max_2s, max_4s);
       fflush(stdout);
    }
 

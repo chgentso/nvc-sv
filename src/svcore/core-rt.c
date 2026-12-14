@@ -43,7 +43,7 @@
 // Serialized Binary Descriptor Format (persisted in .elab.mir const data)
 
 #define CORE_DESC_MAGIC    0x45524F43u   // "CORE"
-#define CORE_DESC_VERSION  18u
+#define CORE_DESC_VERSION  19u
 
 typedef struct {
    uint32_t off;     // Offset into u64_pool
@@ -192,6 +192,8 @@ typedef struct {
 typedef struct {
    uint32_t sym_2s_str;
    uint32_t sym_4s_str;
+   uint32_t smap_2s_off;
+   uint32_t smap_4s_off;
    uint32_t x_bit;
    uint32_t is_scc;
    uint32_t wr_off;
@@ -204,6 +206,8 @@ typedef struct {
 typedef struct {
    uint32_t sym_2s_str;
    uint32_t sym_4s_str;
+   uint32_t smap_2s_off;
+   uint32_t smap_4s_off;
    uint32_t x_bit;
    uint32_t wr_off;
    uint32_t wr_count;
@@ -239,6 +243,8 @@ typedef struct {
 typedef struct {
    uint32_t sym_2s_str;
    uint32_t sym_4s_str;
+   uint32_t smap_2s_off;
+   uint32_t smap_4s_off;
    uint32_t state_off;
    uint32_t next_off;
    uint32_t nwords;
@@ -258,6 +264,8 @@ typedef struct {
 typedef struct {
    uint32_t sym_2s_str;
    uint32_t sym_4s_str;
+   uint32_t smap_2s_off;
+   uint32_t smap_4s_off;
    uint32_t mw_off;
    uint32_t mw_count;
    uint32_t rd_off;
@@ -292,9 +300,9 @@ typedef struct {
 
 typedef struct {
    uint32_t sym_4s_str;
+   uint32_t smap_4s_off;
    uint32_t aff_ff_off;
    uint32_t aff_ff_count;
-   uint32_t pad;
    core_desc_smask_t dep_mask;
    core_desc_smask_t dirty_steps;
 } core_desc_arst_bank_t;
@@ -914,15 +922,30 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       build_rd_grps(tmp_rd.items, tmp_rd.count, &slot_ranges, &rd_grps,
                     &rd_off, &rd_count);
 
+      uint32_t smap_2s_off = CORE_NO_SLOT;
+      if (cp->smap_2s.count > 0) {
+         smap_2s_off = u32_pool.count;
+         for (unsigned k = 0; k < cp->smap_2s.count; k++)
+            APUSH(u32_pool, cp->smap_2s.items[k]);
+      }
+      uint32_t smap_4s_off = CORE_NO_SLOT;
+      if (cp->smap_4s.count > 0) {
+         smap_4s_off = u32_pool.count;
+         for (unsigned k = 0; k < cp->smap_4s.count; k++)
+            APUSH(u32_pool, cp->smap_4s.items[k]);
+      }
+
       core_desc_comb_t dc = {
-         .sym_2s_str = strtab_add(&sb, istr(cp->sym_2s)),
-         .sym_4s_str = strtab_add(&sb, istr(cp->sym_4s)),
-         .x_bit      = cp->x_bit,
-         .is_scc     = cp->is_scc ? 1u : 0u,
-         .wr_off     = wr_off,
-         .wr_count   = wr_count,
-         .rd_off     = rd_off,
-         .rd_count   = rd_count,
+         .sym_2s_str  = strtab_add(&sb, istr(cp->sym_2s)),
+         .sym_4s_str  = strtab_add(&sb, istr(cp->sym_4s)),
+         .smap_2s_off = smap_2s_off,
+         .smap_4s_off = smap_4s_off,
+         .x_bit       = cp->x_bit,
+         .is_scc      = cp->is_scc ? 1u : 0u,
+         .wr_off      = wr_off,
+         .wr_count    = wr_count,
+         .rd_off      = rd_off,
+         .rd_count    = rd_count,
       };
       if (cp->dep_mask_off != UINT32_MAX && xmw > 0)
          dc.dep_mask = pack_smask(&u64_pool,
@@ -954,14 +977,29 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       build_rd_grps(tmp_rd.items, tmp_rd.count, &slot_ranges, &rd_grps,
                     &rd_off, &rd_count);
 
+      uint32_t smap_2s_off = CORE_NO_SLOT;
+      if (ls->smap_2s.count > 0) {
+         smap_2s_off = u32_pool.count;
+         for (unsigned k = 0; k < ls->smap_2s.count; k++)
+            APUSH(u32_pool, ls->smap_2s.items[k]);
+      }
+      uint32_t smap_4s_off = CORE_NO_SLOT;
+      if (ls->smap_4s.count > 0) {
+         smap_4s_off = u32_pool.count;
+         for (unsigned k = 0; k < ls->smap_4s.count; k++)
+            APUSH(u32_pool, ls->smap_4s.items[k]);
+      }
+
       core_desc_latch_t dl = {
-         .sym_2s_str = strtab_add(&sb, istr(ls->sym_2s)),
-         .sym_4s_str = strtab_add(&sb, istr(ls->sym_4s)),
-         .x_bit      = ls->x_bit,
-         .wr_off     = wr_off,
-         .wr_count   = wr_count,
-         .rd_off     = rd_off,
-         .rd_count   = rd_count,
+         .sym_2s_str  = strtab_add(&sb, istr(ls->sym_2s)),
+         .sym_4s_str  = strtab_add(&sb, istr(ls->sym_4s)),
+         .smap_2s_off = smap_2s_off,
+         .smap_4s_off = smap_4s_off,
+         .x_bit       = ls->x_bit,
+         .wr_off      = wr_off,
+         .wr_count    = wr_count,
+         .rd_off      = rd_off,
+         .rd_count    = rd_count,
       };
       if (ls->dep_mask_off != UINT32_MAX && xmw > 0)
          dl.dep_mask = pack_smask(&u64_pool,
@@ -1024,9 +1062,23 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
          APUSH(ff_subs, dsub);
       }
       const uint32_t sub_cnt = ff_subs.count - sub_off;
+      uint32_t smap_2s_off = CORE_NO_SLOT;
+      if (bk->smap_2s.count > 0) {
+         smap_2s_off = u32_pool.count;
+         for (unsigned k = 0; k < bk->smap_2s.count; k++)
+            APUSH(u32_pool, bk->smap_2s.items[k]);
+      }
+      uint32_t smap_4s_off = CORE_NO_SLOT;
+      if (bk->smap_4s.count > 0) {
+         smap_4s_off = u32_pool.count;
+         for (unsigned k = 0; k < bk->smap_4s.count; k++)
+            APUSH(u32_pool, bk->smap_4s.items[k]);
+      }
       core_desc_ff_bank_t db = {
          .sym_2s_str    = strtab_add(&sb, istr(bk->sym_2s)),
          .sym_4s_str    = strtab_add(&sb, istr(bk->sym_4s)),
+         .smap_2s_off   = smap_2s_off,
+         .smap_4s_off   = smap_4s_off,
          .state_off     = bk->state_off,
          .next_off      = bk->next_off,
          .nwords        = bk->nwords,
@@ -1074,10 +1126,24 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       uint32_t rd_off = 0, rd_count = 0;
       build_rd_grps(tmp_rd.items, tmp_rd.count, &slot_ranges, &rd_grps,
                     &rd_off, &rd_count);
+      uint32_t smap_2s_off = CORE_NO_SLOT;
+      if (mb->smap_2s.count > 0) {
+         smap_2s_off = u32_pool.count;
+         for (unsigned k = 0; k < mb->smap_2s.count; k++)
+            APUSH(u32_pool, mb->smap_2s.items[k]);
+      }
+      uint32_t smap_4s_off = CORE_NO_SLOT;
+      if (mb->smap_4s.count > 0) {
+         smap_4s_off = u32_pool.count;
+         for (unsigned k = 0; k < mb->smap_4s.count; k++)
+            APUSH(u32_pool, mb->smap_4s.items[k]);
+      }
       core_desc_mw_bank_t dm = {
-         .sym_2s_str = strtab_add(&sb, istr(mb->sym_2s)),
-         .sym_4s_str = strtab_add(&sb, istr(mb->sym_4s)),
-         .mw_off     = mw_off,
+         .sym_2s_str  = strtab_add(&sb, istr(mb->sym_2s)),
+         .sym_4s_str  = strtab_add(&sb, istr(mb->sym_4s)),
+         .smap_2s_off = smap_2s_off,
+         .smap_4s_off = smap_4s_off,
+         .mw_off      = mw_off,
          .mw_count   = mb->memwr_ids.count,
          .rd_off     = rd_off,
          .rd_count   = rd_count,
@@ -1138,8 +1204,16 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       for (uint32_t k = 0; k < aff_cnt; k++)
          bk_seen[u32_pool.items[aff_off + k]] = 0;
 
+      uint32_t smap_4s_off = CORE_NO_SLOT;
+      if (ab->smap_4s.count > 0) {
+         smap_4s_off = u32_pool.count;
+         for (unsigned k = 0; k < ab->smap_4s.count; k++)
+            APUSH(u32_pool, ab->smap_4s.items[k]);
+      }
+
       core_desc_arst_bank_t da = {
          .sym_4s_str   = strtab_add(&sb, istr(ab->sym_4s)),
+         .smap_4s_off  = smap_4s_off,
          .aff_ff_off   = aff_off,
          .aff_ff_count = aff_cnt,
       };
@@ -1515,6 +1589,7 @@ typedef struct {
    jit_handle_t        handle;
    jit_fast_entry_fn_t native_fn;
    void               *native_func;
+   const uint32_t     *smap;
 } core_jit_fn_t;
 
 typedef struct {
@@ -1975,6 +2050,7 @@ static inline int64_t call_unit_2s_at(core_rt_region_t *reg, core_jit_fn_t *jf,
    args[0].pointer = reg->state_a;
    args[1].pointer = reg->mem_a;
    args[2].pointer = reg->mem_b;
+   args[3].pointer = (void *)jf->smap;
    return core_call_jit_at(jf, args, tlab);
 }
 
@@ -1985,6 +2061,7 @@ static inline int64_t call_unit_4s_at(core_rt_region_t *reg, core_jit_fn_t *jf,
    args[1].pointer = reg->state_b;
    args[2].pointer = reg->mem_a;
    args[3].pointer = reg->mem_b;
+   args[4].pointer = (void *)jf->smap;
    return core_call_jit_at(jf, args, tlab);
 }
 
@@ -2005,6 +2082,7 @@ static inline int64_t call_ff_2s_at(core_rt_region_t *reg, core_jit_fn_t *jf,
    args[1].pointer = reg->next_a;
    args[2].pointer = reg->mem_a;
    args[3].pointer = reg->mem_b;
+   args[4].pointer = (void *)jf->smap;
    return core_call_jit_at(jf, args, tlab);
 }
 
@@ -2017,6 +2095,7 @@ static inline int64_t call_ff_4s_at(core_rt_region_t *reg, core_jit_fn_t *jf,
    args[3].pointer = reg->next_b;
    args[4].pointer = reg->mem_a;
    args[5].pointer = reg->mem_b;
+   args[6].pointer = (void *)jf->smap;
    return core_call_jit_at(jf, args, tlab);
 }
 
@@ -5116,30 +5195,48 @@ static void compile_region_units(jit_t *jit, core_rt_region_t *reg)
    for (uint32_t i = 0; i < h->n_comb_parts; i++) {
       reg->comb_2s[i].handle = jit_lazy_compile(
          jit, ident_new(desc_str(d, d->comb_parts[i].sym_2s_str)));
+      reg->comb_2s[i].smap = (d->comb_parts[i].smap_2s_off != CORE_NO_SLOT)
+         ? (d->u32_pool + d->comb_parts[i].smap_2s_off) : NULL;
       reg->comb_4s[i].handle = jit_lazy_compile(
          jit, ident_new(desc_str(d, d->comb_parts[i].sym_4s_str)));
+      reg->comb_4s[i].smap = (d->comb_parts[i].smap_4s_off != CORE_NO_SLOT)
+         ? (d->u32_pool + d->comb_parts[i].smap_4s_off) : NULL;
    }
    for (uint32_t i = 0; i < h->n_latch_steps; i++) {
       reg->latch_2s[i].handle = jit_lazy_compile(
          jit, ident_new(desc_str(d, d->latch_steps[i].sym_2s_str)));
+      reg->latch_2s[i].smap = (d->latch_steps[i].smap_2s_off != CORE_NO_SLOT)
+         ? (d->u32_pool + d->latch_steps[i].smap_2s_off) : NULL;
       reg->latch_4s[i].handle = jit_lazy_compile(
          jit, ident_new(desc_str(d, d->latch_steps[i].sym_4s_str)));
+      reg->latch_4s[i].smap = (d->latch_steps[i].smap_4s_off != CORE_NO_SLOT)
+         ? (d->u32_pool + d->latch_steps[i].smap_4s_off) : NULL;
    }
    for (uint32_t i = 0; i < h->n_ff_banks; i++) {
       reg->ff_2s[i].handle = jit_lazy_compile(
          jit, ident_new(desc_str(d, d->ff_banks[i].sym_2s_str)));
+      reg->ff_2s[i].smap = (d->ff_banks[i].smap_2s_off != CORE_NO_SLOT)
+         ? (d->u32_pool + d->ff_banks[i].smap_2s_off) : NULL;
       reg->ff_4s[i].handle = jit_lazy_compile(
          jit, ident_new(desc_str(d, d->ff_banks[i].sym_4s_str)));
+      reg->ff_4s[i].smap = (d->ff_banks[i].smap_4s_off != CORE_NO_SLOT)
+         ? (d->u32_pool + d->ff_banks[i].smap_4s_off) : NULL;
    }
    for (uint32_t i = 0; i < h->n_mw_banks; i++) {
       reg->mw_2s[i].handle = jit_lazy_compile(
          jit, ident_new(desc_str(d, d->mw_banks[i].sym_2s_str)));
+      reg->mw_2s[i].smap = (d->mw_banks[i].smap_2s_off != CORE_NO_SLOT)
+         ? (d->u32_pool + d->mw_banks[i].smap_2s_off) : NULL;
       reg->mw_4s[i].handle = jit_lazy_compile(
          jit, ident_new(desc_str(d, d->mw_banks[i].sym_4s_str)));
+      reg->mw_4s[i].smap = (d->mw_banks[i].smap_4s_off != CORE_NO_SLOT)
+         ? (d->u32_pool + d->mw_banks[i].smap_4s_off) : NULL;
    }
    for (uint32_t i = 0; i < h->n_arst_banks; i++) {
       reg->arst_4s[i].handle = jit_lazy_compile(
          jit, ident_new(desc_str(d, d->arst_banks[i].sym_4s_str)));
+      reg->arst_4s[i].smap = (d->arst_banks[i].smap_4s_off != CORE_NO_SLOT)
+         ? (d->u32_pool + d->arst_banks[i].smap_4s_off) : NULL;
    }
 }
 
