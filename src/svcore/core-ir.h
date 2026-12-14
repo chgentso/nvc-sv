@@ -338,6 +338,7 @@ typedef struct {
    A(tree_t)        cutout_shells; // Absorbed intermediate blocks above any cut-out
    A(core_passthrough_t) passthroughs; // Root port slices aliased into cut-out children
    A(core_ext_input_t)   ext_inputs;   // External V_HIER_REF read inputs
+   A(ident_t)            init_pkgs;    // Packages requiring $__init:<pkg> at t=0
 
    // Stats populated during flattening
    uint32_t         n_collapsed_nets;

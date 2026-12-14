@@ -57005,6 +57005,16 @@ static void vlog_lower_core_region_root(vlog_gen_t *g, const core_region_t *r,
    mir_type_t t_ptr = mir_pointer_type(mu, mir_int_type(mu, 0, 255));
    mir_type_t t_word = mir_int_type(mu, INT64_MIN, INT64_MAX);
 
+   // Initialise any packages imported by modules absorbed into this region
+   for (unsigned i = 0; i < r->init_pkgs.count; i++) {
+      ident_t pname = r->init_pkgs.items[i];
+      if (vlog_find_scope(pname) != NULL) {
+         vlog_defer_scope(g->mir, pname);
+         mir_value_t pkg = mir_build_package_init(mu, pname, MIR_NULL_VALUE);
+         mir_build_consume(mu, pkg);
+      }
+   }
+
    size_t desc_size = 0;
    void *desc_blob = svcore_build_desc(r, &desc_size);
 

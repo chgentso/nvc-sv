@@ -146,6 +146,7 @@ static void core_region_free(core_region_t *r)
    ACLEAR(r->cutout_shells);
    ACLEAR(r->passthroughs);
    ACLEAR(r->ext_inputs);
+   ACLEAR(r->init_pkgs);
    free(r);
 }
 
@@ -1522,6 +1523,21 @@ static void record_lhs_drivers(build_index_t *idx, blk_node_t *bn,
    }
 }
 
+static bool is_scope_init_initial(vlog_node_t s, ident_t *pkg_name_out)
+{
+   if (vlog_kind(s) != V_INITIAL || vlog_stmts(s) != 1)
+      return false;
+   vlog_node_t call = vlog_stmt(s, 0);
+   if (vlog_kind(call) != V_SYS_TCALL)
+      return false;
+   const char *name = istr(vlog_ident(call));
+   if (strncmp(name, "$__init:", 8) != 0)
+      return false;
+   if (pkg_name_out != NULL)
+      *pkg_name_out = ident_new(name + 8);
+   return true;
+}
+
 // Check whether a V_INITIAL statement is purely constant initialisation that
 // lower_initial_stmt can fold into net->init_v.
 static bool initial_is_pure_const(blk_node_t *bn, vlog_node_t s, hset_t *locals)
@@ -2504,6 +2520,8 @@ static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
          break;
 
       case V_INITIAL:
+         if (is_scope_init_initial(s, NULL))
+            break;
          {
             hset_t *locals = hset_new(8);
             bool ok = true;
@@ -8979,6 +8997,19 @@ static void lower_block_body(flat_ctx_t *fc, blk_node_t *bn)
    for (unsigned i = 0; i < nstmts; i++) {
       vlog_node_t s = vlog_stmt(body, i);
       if (vlog_kind(s) == V_INITIAL) {
+         ident_t pkg_name = NULL;
+         if (is_scope_init_initial(s, &pkg_name)) {
+            bool dup = false;
+            for (unsigned k = 0; k < fc->r->init_pkgs.count; k++) {
+               if (fc->r->init_pkgs.items[k] == pkg_name) {
+                  dup = true;
+                  break;
+               }
+            }
+            if (!dup)
+               APUSH(fc->r->init_pkgs, pkg_name);
+            continue;
+         }
          hset_t *locals = hset_new(8);
          for (unsigned j = 0; j < vlog_stmts(s); j++)
             lower_initial_stmt(fc, env, vlog_stmt(s, j), locals);
