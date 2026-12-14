@@ -5949,6 +5949,129 @@ START_TEST(test_svcore_dynamic_step_mask_over256)
 }
 END_TEST
 
+START_TEST(test_svcore_disqualify_unpacked_param_fcall_nettype)
+{
+   // Regression guard: unpacked array parameters, functions with unpacked array
+   // ports, and user-defined nettypes must be disqualified (or cut out) rather
+   // than miscompiled as packed vectors or plain wires.
+   const char *src =
+      "package upfn_pkg;\n"
+      "  function automatic int res_sum(input int d[]);\n"
+      "    int s = 0;\n"
+      "    foreach (d[i]) s += d[i];\n"
+      "    return s * 100 + d.size();\n"
+      "  endfunction\n"
+      "  nettype int sumnet with res_sum;\n"
+      "  function automatic logic [7:0] xor_tbl(logic [7:0] x, logic [7:0] t[0:3]);\n"
+      "    logic [7:0] acc = x;\n"
+      "    for (int i = 0; i < 4; i++) acc ^= t[i];\n"
+      "    return acc;\n"
+      "  endfunction\n"
+      "endpackage\n"
+      "module up_param_leaf #(parameter int P[0:2] = '{10, 20, 30}, parameter int N = 2) (\n"
+      "  output int y\n"
+      ");\n"
+      "  assign y = P[N];\n"
+      "endmodule\n"
+      "module up_fcall_leaf (input logic [7:0] a, output logic [7:0] y);\n"
+      "  import upfn_pkg::*;\n"
+      "  localparam logic [7:0] T[0:3] = '{8'h11, 8'h22, 8'h44, 8'h88};\n"
+      "  always_comb y = xor_tbl(a, T);\n"
+      "endmodule\n"
+      "module nt_drv_leaf import upfn_pkg::*; (input int v, output sumnet o);\n"
+      "  assign o = v;\n"
+      "endmodule\n"
+      "module core_ok_leaf (input logic [7:0] a, output logic [7:0] y);\n"
+      "  assign y = a ^ 8'h5a;\n"
+      "endmodule\n"
+      "module top_upfn;\n"
+      "  import upfn_pkg::*;\n"
+      "  int py1, py2;\n"
+      "  logic [7:0] a = 8'h0f, fy, cy;\n"
+      "  sumnet bus;\n"
+      "  logic done = 0;\n"
+      "  logic [7:0] err_cnt = 0;\n"
+      "  up_param_leaf #(.P('{3, 7, 11}), .N(2)) u_p1 (.y(py1));\n"
+      "  up_param_leaf #(.P('{3, 7, 11}), .N(1)) u_p2 (.y(py2));\n"
+      "  up_fcall_leaf u_f (.a(a), .y(fy));\n"
+      "  nt_drv_leaf u_n0 (.v(4), .o(bus));\n"
+      "  nt_drv_leaf u_n1 (.v(5), .o(bus));\n"
+      "  core_ok_leaf u_c (.a(a), .y(cy));\n"
+      "  initial begin\n"
+      "    #5;\n"
+      "    if (py1 !== 11) err_cnt = err_cnt + 1;\n"
+      "    if (py2 !== 7) err_cnt = err_cnt + 1;\n"
+      "    if (fy !== 8'hf0) err_cnt = err_cnt + 1;\n"
+      "    if (bus !== 902) err_cnt = err_cnt + 1;\n"
+      "    if (cy !== 8'h55) err_cnt = err_cnt + 1;\n"
+      "    a = 8'hff; #5;\n"
+      "    if (fy !== 8'h00) err_cnt = err_cnt + 1;\n"
+      "    if (cy !== 8'ha5) err_cnt = err_cnt + 1;\n"
+      "    done = 1;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast = opt_get_int(OPT_ISLAND_FAST);
+
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+   opt_set_int(OPT_ISLAND_FAST, 1);
+
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, strlen(src), loc_file_ref("test_upfn.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t m;
+   while ((m = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), m);
+      vlog_check(m);
+      fail_if_errors();
+      vlog_simp(m);
+   }
+
+   ident_t qual = ident_prefix(lib_name(lib_work()), ident_new("top_upfn"), '.');
+   object_t *obj = lib_get_generic(lib_work(), qual, NULL);
+   ck_assert_ptr_nonnull(obj);
+
+   mir_context_t *mc = mir_context_new();
+   unit_registry_t *ur = unit_registry_new(mc);
+   jit_t *jit = jit_new(ur, mc);
+   rt_model_t *model = model_new(jit, NULL);
+   vpi_context_t *vpi = vpi_context_new();
+
+   object_t *tops[1] = { obj };
+   tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+   fail_if_errors();
+   ck_assert_ptr_nonnull(top);
+
+   core_design_t *cd = svcore_get_design();
+   ck_assert_ptr_nonnull(cd);
+   ck_assert_uint_eq(cd->regions.count, 1);   // Only u_c is a core region
+   ck_assert(svcore_region_is_active(cd->regions.items[0]));
+
+   vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+   model_reset(model);
+   model_run(model, UINT64_MAX);
+   fail_if_errors();
+
+   tree_t top_blk = tree_stmt(top, 0);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "done"), 1);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "err_cnt"), 0);
+
+   model_free(model);
+   vpi_context_free(vpi);
+   jit_free(jit);
+   unit_registry_free(ur);
+   mir_context_free(mc);
+   svcore_reset();
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -5996,6 +6119,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_const_exp_and_array_queries);
    tcase_add_test(tc, test_svcore_assign_patterns);
    tcase_add_test(tc, test_svcore_dynamic_step_mask_over256);
+   tcase_add_test(tc, test_svcore_disqualify_unpacked_param_fcall_nettype);
    suite_add_tcase(s, tc);
 
    return s;

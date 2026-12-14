@@ -352,12 +352,32 @@ static vlog_node_t unwrap_typedef(vlog_node_t t)
       if (vlog_kind(t) == V_TYPE_DECL)
          t = vlog_type(t);
       else if (vlog_kind(t) == V_DATA_TYPE && vlog_ranges(t) == 0
-               && vlog_has_type(t))
+               && vlog_has_type(t)
+               && (vlog_subkind(t) == DT_IMPLICIT
+                   || vlog_subkind(t) == DT_LOGIC
+                   || vlog_subkind(t) == DT_BIT))
          t = vlog_type(t);
       else
          break;
    }
    return t;
+}
+
+static bool decl_is_user_nettype(vlog_node_t d)
+{
+   if (d == NULL)
+      return false;
+   if (vlog_kind(d) == V_VAR_DECL
+       && (vlog_flags(d) & (VLOG_F_USERNET | VLOG_F_STRUCT_NET)))
+      return true;
+   if (vlog_has_type(d)) {
+      vlog_node_t t = vlog_type(d);
+      if (vlog_kind(t) == V_TYPE_DECL && (vlog_flags(t) & VLOG_F_NETTYPE))
+         return true;
+   }
+   if (vlog_kind(d) == V_PORT_DECL && vlog_has_ref(d))
+      return decl_is_user_nettype(vlog_ref(d));
+   return false;
 }
 
 static void advance_packed_dim(vlog_node_t *cur_type, unsigned *packed_dim)
@@ -379,8 +399,16 @@ static bool type_is_supported_packed(vlog_node_t t)
 
    switch (vlog_kind(t)) {
    case V_DATA_TYPE:
-      if (vlog_has_type(t))
+      for (unsigned i = 0; i < vlog_ranges(t); i++) {
+         if (vlog_subkind(vlog_range(t, i)) != V_DIM_PACKED)
+            return false;
+      }
+      if (vlog_has_type(t)) {
+         const data_type_t sk = vlog_subkind(t);
+         if (sk != DT_IMPLICIT && sk != DT_LOGIC && sk != DT_BIT)
+            return false;
          return type_is_supported_packed(vlog_type(t));
+      }
       switch (vlog_subkind(t)) {
       case DT_IMPLICIT:
       case DT_LOGIC:
@@ -1839,8 +1867,19 @@ static const char *check_rtl_expr(build_index_t *idx, blk_node_t *bn,
    switch (k) {
    case V_NUMBER:
    case V_STRING:
-   case V_REF:
    case V_EMPTY:
+      return NULL;
+
+   case V_REF:
+      if (vlog_has_ref(e)) {
+         vlog_node_t d = vlog_ref(e);
+         if (vlog_kind(d) == V_PARAM_DECL || vlog_kind(d) == V_LOCALPARAM) {
+            if (vlog_ranges(d) > 0)
+               return "unpacked param";
+            if (vlog_has_type(d) && !type_is_supported_packed(vlog_type(d)))
+               return "unpacked param";
+         }
+      }
       return NULL;
 
    case V_HIER_REF:
@@ -1947,6 +1986,27 @@ static const char *check_rtl_expr(build_index_t *idx, blk_node_t *bn,
    case V_USER_FCALL:
       if (!vlog_has_ref(e) || vlog_kind(vlog_ref(e)) != V_FUNC_DECL)
          return "unsupported fcall";
+      {
+         vlog_node_t fn = vlog_ref(e);
+         if (vlog_has_type(fn) && !type_is_supported_packed(vlog_type(fn)))
+            return "unsupported fcall return";
+         for (unsigned i = 0; i < vlog_ports(fn); i++) {
+            vlog_node_t fp = vlog_port(fn, i);
+            if (vlog_ranges(fp) > 0)
+               return "unpacked fcall port";
+            if (vlog_has_type(fp) && !type_is_supported_packed(vlog_type(fp)))
+               return "unsupported fcall port";
+         }
+         for (unsigned i = 0; i < vlog_decls(fn); i++) {
+            vlog_node_t fd = vlog_decl(fn, i);
+            if (vlog_kind(fd) == V_VAR_DECL || vlog_kind(fd) == V_LOCAL_DECL) {
+               if (vlog_ranges(fd) > 0)
+                  return "unpacked fcall local";
+               if (vlog_has_type(fd) && !type_is_supported_packed(vlog_type(fd)))
+                  return "unsupported fcall local";
+            }
+         }
+      }
       for (unsigned i = 0; i < vlog_params(e); i++) {
          const char *r = check_rtl_expr(idx, bn, vlog_param(e, i), locals);
          if (r != NULL)
@@ -2584,6 +2644,10 @@ static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
             blk_disqualify(bn, "inout/ref port");
             return;
          }
+         if (decl_is_user_nettype(d)) {
+            blk_disqualify(bn, "user/struct net");
+            return;
+         }
          if (vlog_ranges(d) > 0
              || (vlog_has_ref(d) && vlog_ranges(vlog_ref(d)) > 0)) {
             blk_disqualify(bn, "unpacked port");
@@ -2593,6 +2657,10 @@ static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
 
       case V_NET_DECL:
          {
+            if (decl_is_user_nettype(d)) {
+               blk_disqualify(bn, "user/struct net");
+               return;
+            }
             const vlog_net_kind_t nk = vlog_subkind(d);
             if (nk != V_NET_NONE && nk != V_NET_WIRE && nk != V_NET_UWIRE
                 && nk != V_NET_SUPPLY0 && nk != V_NET_SUPPLY1
@@ -2633,7 +2701,7 @@ static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
 
       case V_VAR_DECL:
          {
-            if (vlog_flags(d) & (VLOG_F_USERNET | VLOG_F_STRUCT_NET)) {
+            if (decl_is_user_nettype(d)) {
                blk_disqualify(bn, "user/struct net");
                return;
             }
@@ -5349,12 +5417,17 @@ static int32_t lower_user_fcall(flat_ctx_t *fc, blk_env_t *env,
          return emit_opaque(fc, 32, "recursive func", call, env->bn->block);
    }
 
-   // Check ports are pure input
+   // Check ports and return type are pure packed inputs
+   if (vlog_has_type(fn) && !type_is_supported_packed(vlog_type(fn)))
+      return emit_opaque(fc, 32, "unsupported fcall return", call, env->bn->block);
    const unsigned nports = vlog_ports(fn);
    for (unsigned i = 0; i < nports; i++) {
       vlog_node_t p = vlog_port(fn, i);
       if (vlog_kind(p) == V_TF_PORT_DECL && vlog_subkind(p) != V_PORT_INPUT)
          return emit_opaque(fc, 32, "non-input func port", call, env->bn->block);
+      if (vlog_ranges(p) > 0
+          || (vlog_has_type(p) && !type_is_supported_packed(vlog_type(p))))
+         return emit_opaque(fc, 32, "unpacked func port", call, env->bn->block);
    }
 
    const uint32_t ret_w = vlog_has_type(fn) ? MAX(1u, vlog_size(vlog_type(fn))) : 32;
@@ -5745,6 +5818,13 @@ static int32_t lower_expr(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
                          || vlog_kind(d) == V_PARAM_DECL
                          || vlog_kind(d) == V_ENUM_NAME)
                         && vlog_has_value(d)) {
+                  if ((vlog_kind(d) == V_LOCALPARAM
+                       || vlog_kind(d) == V_PARAM_DECL)
+                      && (vlog_ranges(d) > 0
+                          || (vlog_has_type(d)
+                              && !type_is_supported_packed(vlog_type(d)))))
+                     return emit_opaque(fc, MAX(1u, ctx_w), "unpacked param",
+                                        e, env->bn->block);
                   uint32_t pw;
                   bool psg;
                   expr_self_type(fc, env, e, &pw, &psg);
