@@ -1259,22 +1259,29 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
             idx_off = mir_build_mul(ec->mu, ec->t_offset, idx_off,
                                     mir_const(ec->mu, ec->t_offset, stride));
 
+         // 4-state memories are stored bit-inverted (stored = logical ^ wm)
+         // so zero-backed OS pages represent all-X without faulting untouched
+         // memory at reset.
+         const bool inv = !mem->is_two_state;
          eval_t res = alloc_eval(ec, mem->width);
          if (!ec->is_4s) {
             mir_value_t any_mb = ec->c_zero;
             for (uint32_t w = 0; w < stride; w++) {
+               const uint64_t wm = word_mask(mem->width, w);
                mir_value_t woff = w == 0 ? idx_off
                   : mir_build_add(ec->mu, ec->t_offset, idx_off,
                                   mir_const(ec->mu, ec->t_offset, w));
                if (!oob_zero) {
                   mir_value_t mb = mir_build_load(
                      ec->mu, mir_build_array_ref(ec->mu, mb_ptr, woff));
+                  if (inv)
+                     mb = u64_mask(ec, u64_xor(ec, mb, u64_const(ec, wm)), wm);
                   any_mb = u64_or(ec, any_mb, mb);
                }
+               mir_value_t raw_a = mir_build_load(
+                  ec->mu, mir_build_array_ref(ec->mu, ma_ptr, woff));
                mir_value_t la = u64_mask(
-                  ec,
-                  mir_build_load(ec->mu, mir_build_array_ref(ec->mu, ma_ptr, woff)),
-                  word_mask(mem->width, w));
+                  ec, inv ? u64_xor(ec, raw_a, u64_const(ec, wm)) : raw_a, wm);
                res.a[w] = oob_zero
                   ? u64_sel(ec, in_b, la, ec->c_zero) : la;
             }
@@ -1283,19 +1290,20 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
          }
          else {
             for (uint32_t w = 0; w < stride; w++) {
+               const uint64_t wm = word_mask(mem->width, w);
                mir_value_t woff = w == 0 ? idx_off
                   : mir_build_add(ec->mu, ec->t_offset, idx_off,
                                   mir_const(ec->mu, ec->t_offset, w));
+               mir_value_t raw_a = mir_build_load(
+                  ec->mu, mir_build_array_ref(ec->mu, ma_ptr, woff));
+               mir_value_t raw_b = mir_build_load(
+                  ec->mu, mir_build_array_ref(ec->mu, mb_ptr, woff));
                mir_value_t la = u64_mask(
-                  ec,
-                  mir_build_load(ec->mu, mir_build_array_ref(ec->mu, ma_ptr, woff)),
-                  word_mask(mem->width, w));
+                  ec, inv ? u64_xor(ec, raw_a, u64_const(ec, wm)) : raw_a, wm);
                mir_value_t lb = u64_mask(
-                  ec,
-                  mir_build_load(ec->mu, mir_build_array_ref(ec->mu, mb_ptr, woff)),
-                  word_mask(mem->width, w));
+                  ec, inv ? u64_xor(ec, raw_b, u64_const(ec, wm)) : raw_b, wm);
                mir_value_t oob_v = oob_zero
-                  ? ec->c_zero : u64_const(ec, word_mask(mem->width, w));
+                  ? ec->c_zero : u64_const(ec, wm);
                res.a[w] = u64_sel(ec, in_b, la, oob_v);
                res.b[w] = u64_sel(ec, in_b, lb, oob_v);
             }

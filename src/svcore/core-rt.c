@@ -1657,6 +1657,7 @@ struct _core_rt_region {
    uint64_t         *next_b;
    uint64_t        **mem_a;
    uint64_t        **mem_b;
+   bool              mem_touched;
    uint32_t          xmw;
    uint32_t          n_x_slots;
    uint64_t          has_x_inline[CORE_XMASK_INLINE_WORDS];
@@ -4057,6 +4058,10 @@ static inline bool publish_one_mat(rt_model_t *m, core_rt_region_t *reg,
       const uint32_t mi = dm->slot;
       const uint32_t stride = dm->nwords;
       const bool down = (dm->flags & CORE_MAT_MEM_DOWN) != 0;
+      const bool inv = (d->mems[mi].flags & CORE_IO_TWO_STATE) == 0;
+      uint64_t stack_a[8], stack_b[8];
+      uint64_t *tmp_a = stride <= 8 ? stack_a : xmalloc_array(stride, sizeof(uint64_t));
+      uint64_t *tmp_b = stride <= 8 ? stack_b : xmalloc_array(stride, sizeof(uint64_t));
       bool any = false;
       if (!publish_all && !reg->mem_dirty_all[mi]) {
          for (unsigned k = 0; k < reg->dirty_mem_elems.count; k++) {
@@ -4069,11 +4074,24 @@ static inline bool publish_one_mat(rt_model_t *m, core_rt_region_t *reg,
             const uint32_t sig_e = down ? (dm->nelems - 1u - e) : e;
             const uint64_t *ea = reg->mem_a[mi] + (size_t)e * stride;
             const uint64_t *eb = reg->mem_b[mi] + (size_t)e * stride;
+            if (inv) {
+               for (uint32_t w = 0; w < stride; w++) {
+                  const uint64_t wm = word_mask(dm->width, w);
+                  tmp_a[w] = (ea[w] ^ wm) & wm;
+                  tmp_b[w] = (eb[w] ^ wm) & wm;
+               }
+               ea = tmp_a;
+               eb = tmp_b;
+            }
             if (publish_ab_to_signal(m, sig, base_off + (int32_t)(sig_e * dm->width),
                                      ea, eb, dm->width, stride, ts)) {
                reg->st_out_publishes++;
                any = true;
             }
+         }
+         if (tmp_a != stack_a) {
+            free(tmp_a);
+            free(tmp_b);
          }
          return any;
       }
@@ -4081,11 +4099,24 @@ static inline bool publish_one_mat(rt_model_t *m, core_rt_region_t *reg,
          const uint32_t sig_e = down ? (dm->nelems - 1u - e) : e;
          const uint64_t *ea = reg->mem_a[mi] + (size_t)e * stride;
          const uint64_t *eb = reg->mem_b[mi] + (size_t)e * stride;
+         if (inv) {
+            for (uint32_t w = 0; w < stride; w++) {
+               const uint64_t wm = word_mask(dm->width, w);
+               tmp_a[w] = (ea[w] ^ wm) & wm;
+               tmp_b[w] = (eb[w] ^ wm) & wm;
+            }
+            ea = tmp_a;
+            eb = tmp_b;
+         }
          if (publish_ab_to_signal(m, sig, base_off + (int32_t)(sig_e * dm->width),
                                   ea, eb, dm->width, stride, ts)) {
             reg->st_out_publishes++;
             any = true;
          }
+      }
+      if (tmp_a != stack_a) {
+         free(tmp_a);
+         free(tmp_b);
       }
       return any;
    }
@@ -5419,27 +5450,43 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
          APUSH(reg->dirty_astars, ai);
       }
 
-      // Initialise memories (4-state -> all X; 2-state / --2state -> all 0)
+      // Initialise memories: 4-state memories use inverted storage
+      // (stored = logical ^ wm) so zero-backed pages from xcalloc_array
+      // already represent all-X in 4-state mode without faulting untouched
+      // memory at reset.  2-state memories store logical values directly
+      // (zero-backed pages = all 0).
+      bool any_mem_written = false;
       for (uint32_t i = 0; i < h->n_mems; i++) {
          const core_desc_mem_t *dm = &(d->mems[i]);
-         const bool ts = two_state || (dm->flags & CORE_IO_TWO_STATE) != 0;
-         if (ts) {
+         const bool inv = (dm->flags & CORE_IO_TWO_STATE) == 0;
+         const bool ts = two_state || !inv;
+         if (inv && ts) {
+            // 4-state memory running under --2state: logical 0 => stored wm
+            const size_t words = (size_t)dm->depth * dm->nwords;
+            if (dm->width == dm->nwords * 64u) {
+               memset(reg->mem_a[i], 0xff, words * sizeof(uint64_t));
+               memset(reg->mem_b[i], 0xff, words * sizeof(uint64_t));
+            }
+            else {
+               for (uint32_t e = 0; e < dm->depth; e++) {
+                  uint64_t *ma = reg->mem_a[i] + (size_t)e * dm->nwords;
+                  uint64_t *mb = reg->mem_b[i] + (size_t)e * dm->nwords;
+                  for (uint32_t w = 0; w < dm->nwords; w++) {
+                     const uint64_t wm = word_mask(dm->width, w);
+                     ma[w] = wm;
+                     mb[w] = wm;
+                  }
+               }
+            }
+            any_mem_written = true;
+         }
+         else if (reg->mem_touched) {
             const size_t words = (size_t)dm->depth * dm->nwords;
             memset(reg->mem_a[i], 0, words * sizeof(uint64_t));
             memset(reg->mem_b[i], 0, words * sizeof(uint64_t));
          }
-         else {
-            for (uint32_t e = 0; e < dm->depth; e++) {
-               uint64_t *ma = reg->mem_a[i] + (size_t)e * dm->nwords;
-               uint64_t *mb = reg->mem_b[i] + (size_t)e * dm->nwords;
-               for (uint32_t w = 0; w < dm->nwords; w++) {
-                  const uint64_t wm = word_mask(dm->width, w);
-                  ma[w] = wm;
-                  mb[w] = wm;
-               }
-            }
-         }
       }
+      reg->mem_touched = any_mem_written;
 
       // Resolve external V_HIER_REF read inputs (e.g. glbl.GSR) now that all
       // scopes across all top-level units have been elaborated
@@ -6206,36 +6253,64 @@ static bool commit_mw_bank(core_rt_region_t *reg, uint32_t mb_i, bool was_4s,
          uint64_t *mb_p = reg->mem_b[mw->mem_idx] + (size_t)addr * dm->nwords;
          const uint64_t *da = reg->next_a + off + 2u;
          const uint64_t *db = was_4s ? (reg->next_b + off + 2u) : NULL;
-         const bool ts = reg->two_state_mode
-            || (dm->flags & CORE_IO_TWO_STATE) != 0;
+         const bool inv = (dm->flags & CORE_IO_TWO_STATE) == 0;
+         const bool ts = reg->two_state_mode || !inv;
          bool wrote_chg = false;
+         reg->mem_touched = true;
 
          if (mw->bit_lo == 0 && mw->bit_width == dm->width) {
             if (db != NULL && !ts) {
                for (uint32_t w = 0; w < dm->nwords; w++) {
-                  if (ma[w] != da[w] || mb_p[w] != db[w]) {
-                     ma[w] = da[w];
-                     mb_p[w] = db[w];
+                  const uint64_t wm = word_mask(dm->width, w);
+                  const uint64_t xm = inv ? wm : 0;
+                  const uint64_t sa = (da[w] & wm) ^ xm;
+                  const uint64_t sb = (db[w] & wm) ^ xm;
+                  if (ma[w] != sa || mb_p[w] != sb) {
+                     ma[w] = sa;
+                     mb_p[w] = sb;
                      wrote_chg = true;
                   }
                }
             }
             else {
                for (uint32_t w = 0; w < dm->nwords; w++) {
-                  if (ma[w] != da[w] || mb_p[w] != 0) {
-                     ma[w] = da[w];
-                     mb_p[w] = 0;
+                  const uint64_t wm = word_mask(dm->width, w);
+                  const uint64_t xm = inv ? wm : 0;
+                  const uint64_t sa = (da[w] & wm) ^ xm;
+                  const uint64_t sb = xm;
+                  if (ma[w] != sa || mb_p[w] != sb) {
+                     ma[w] = sa;
+                     mb_p[w] = sb;
                      wrote_chg = true;
                   }
                }
             }
          }
-         else {
+         else if (!inv) {
             if (insert_bits_words(ma, dm->nwords, da, mw->bit_lo, mw->bit_width))
                wrote_chg = true;
             if (insert_bits_words(mb_p, dm->nwords, ts ? NULL : db,
                                   mw->bit_lo, mw->bit_width))
                wrote_chg = true;
+         }
+         else {
+            const uint32_t sw = core_nwords(mw->bit_width);
+            uint64_t stack_a[8], stack_b[8];
+            uint64_t *ia = sw <= 8 ? stack_a : xmalloc_array(sw, sizeof(uint64_t));
+            uint64_t *ib = sw <= 8 ? stack_b : xmalloc_array(sw, sizeof(uint64_t));
+            for (uint32_t w = 0; w < sw; w++) {
+               const uint64_t wm = word_mask(mw->bit_width, w);
+               ia[w] = (da[w] & wm) ^ wm;
+               ib[w] = ((db != NULL && !ts) ? (db[w] & wm) : 0) ^ wm;
+            }
+            if (insert_bits_words(ma, dm->nwords, ia, mw->bit_lo, mw->bit_width))
+               wrote_chg = true;
+            if (insert_bits_words(mb_p, dm->nwords, ib, mw->bit_lo, mw->bit_width))
+               wrote_chg = true;
+            if (ia != stack_a) {
+               free(ia);
+               free(ib);
+            }
          }
          reg->st_memwr_commits++;
          if (wrote_chg) {
