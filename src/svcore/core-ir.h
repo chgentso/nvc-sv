@@ -37,6 +37,7 @@ typedef enum {
    CORE_NET_CONST        = (1u << 8),
    CORE_NET_ASTAR_UNFIRED = (1u << 9),
    CORE_NET_MULTI_NBA     = (1u << 10),
+   CORE_NET_PROC_COMB     = (1u << 11),
 } core_net_flags_t;
 
 typedef enum {

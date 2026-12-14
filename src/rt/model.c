@@ -9026,7 +9026,7 @@ void sched_deposit(rt_model_t *m, rt_signal_t *s, const void *values,
 
       if (keep) {
          // A variable with a continuous assignment returns to its value
-         bool driven = false;
+         bool driven = (s->shared.flags & SIG_F_PACKED_DRIVEN) != 0;
          for (rt_source_t *src = &(n->sources); src != NULL && !driven;
               src = src->chain_input)
             driven = src->tag == SOURCE_DRIVER || src->tag == SOURCE_PORT;
@@ -14639,6 +14639,7 @@ bool rt_svcore_publish_writable_signal(rt_model_t *m, rt_signal_t *sig,
    if (!is_proc_var) {
       assert(sig->nexus.size == 1);
       memcpy(sig->shared.data + 2 * sig->shared.size + sig_off, bytes, width);
+      sig->shared.flags |= SIG_F_PACKED_DRIVEN;
       sig->shared.flags &= ~SIG_F_REGISTER;
    }
 

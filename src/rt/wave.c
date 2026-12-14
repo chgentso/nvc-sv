@@ -1644,7 +1644,8 @@ static bool fst_const_expr(rt_scope_t *scope, vlog_node_t v, int64_t *value)
    }
 }
 
-static rt_signal_t *fst_find_decl_signal(rt_scope_t *scope, vlog_node_t decl)
+static rt_signal_t *fst_find_decl_signal(wave_dumper_t *wd, rt_scope_t *scope,
+                                         vlog_node_t decl)
 {
    // The signal of a net declared in the scope or one enclosing it
 
@@ -1656,8 +1657,17 @@ static rt_signal_t *fst_find_decl_signal(rt_scope_t *scope, vlog_node_t decl)
       const int ndecls = tree_decls(b);
       for (int i = 0; i < ndecls; i++) {
          tree_t d = tree_decl(b, i);
-         if (tree_kind(d) == T_VERILOG && tree_vlog(d) == decl)
-            return find_signal(it, d, NULL);
+         if (tree_kind(d) == T_VERILOG && tree_vlog(d) == decl) {
+            rt_signal_t *s = find_signal(it, d, NULL);
+            if (s != NULL)
+               return s;
+            rt_signal_t *csig = NULL;
+            int32_t coff = 0;
+            if (rt_svcore_lookup_block_sig(wd->model, b, vlog_ident(decl),
+                                           &csig, &coff) && coff == 0)
+               return csig;
+            return NULL;
+         }
       }
    }
 
@@ -1722,7 +1732,8 @@ static fst_data_t *fst_port_source(wave_dumper_t *wd, rt_scope_t *scope,
          if (pos < 0 || pos >= count)
             return NULL;
 
-         rt_signal_t *as = fst_find_decl_signal(scope->parent, decl);
+         rt_signal_t *as = scope != NULL
+            ? fst_find_decl_signal(wd, scope->parent, decl) : NULL;
          if (as == NULL || signal_width(as) != count * esize)
             return NULL;
 
@@ -2069,13 +2080,6 @@ static void fst_process_vlog_memory(wave_dumper_t *wd, rt_scope_t *scope,
    const unsigned count = bits / vlog_size(type);
 
    rt_signal_t *s = find_signal(scope, wrap, NULL);
-   if (s == NULL) {
-      rt_signal_t *csig = NULL;
-      int32_t coff = 0;
-      if (rt_svcore_lookup_block_sig(wd->model, block, vlog_ident(v),
-                                     &csig, &coff) && coff == 0)
-         s = csig;
-   }
 
    // A port shares the memory connected to it in the parent and is shown
    // as an alias of the same elements
@@ -2091,6 +2095,17 @@ static void fst_process_vlog_memory(wave_dumper_t *wd, rt_scope_t *scope,
       pd = fst_port_source(wd, scope, block, v, &soff, &swidth, &ssig);
       if (pd != NULL && swidth > 0)
          return;
+      if (pd == NULL) {
+         rt_signal_t *csig = NULL;
+         int32_t coff = 0;
+         if (rt_svcore_lookup_block_sig(wd->model, block, vlog_ident(v),
+                                        &csig, &coff) && coff == 0) {
+            s = csig;
+            rt_watch_t *w = find_watch(&(s->nexus), fst_event_cb);
+            if (w != NULL)
+               pd = w->user_data;
+         }
+      }
    }
 
    if (pd != NULL) {
@@ -2873,24 +2888,24 @@ static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
    rt_signal_t *ssig = NULL;
    unsigned soff = 0, swidth = 0;
    if (s == NULL) {
-      rt_signal_t *csig = NULL;
-      int32_t coff = 0;
-      if (rt_svcore_lookup_block_sig(wd->model, block, vlog_ident(v),
-                                     &csig, &coff)) {
-         const unsigned dw = vlog_has_type(v) ? vlog_size(vlog_type(v)) : 0;
-         if (coff == 0 && (dw == 0 || signal_width(csig) == dw))
-            s = csig;
-         else if (dw > 0) {
-            ssig   = csig;
-            soff   = (unsigned)coff;
-            swidth = dw;
+      source = fst_port_source(wd, scope, block, v, &soff, &swidth, &ssig);
+      if (source == NULL && ssig == NULL) {
+         rt_signal_t *csig = NULL;
+         int32_t coff = 0;
+         if (rt_svcore_lookup_block_sig(wd->model, block, vlog_ident(v),
+                                        &csig, &coff)) {
+            const unsigned dw = vlog_has_type(v) ? vlog_size(vlog_type(v)) : 0;
+            if (coff == 0 && (dw == 0 || signal_width(csig) == dw))
+               s = csig;
+            else if (dw > 0) {
+               ssig   = csig;
+               soff   = (unsigned)coff;
+               swidth = dw;
+            }
          }
       }
    }
-   if (s == NULL && ssig == NULL
-       && (source = fst_port_source(wd, scope, block, v, &soff, &swidth,
-                                    &ssig)) == NULL
-       && ssig == NULL) {
+   if (s == NULL && source == NULL && ssig == NULL) {
       static bool warned = false;
       if (!warned
           && fst_port_has_map(block, v)) {
