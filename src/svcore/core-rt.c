@@ -1659,7 +1659,16 @@ struct _core_rt_region {
    uint8_t          *mw_bank_last_en;
    uint8_t          *mw_bank_pending;
    A(uint32_t)       pending_mw_banks;
-   A(uint32_t)       unfired_astars;
+   uint32_t          n_unfired_astars;
+   uint8_t          *astar_unfired;
+   uint8_t          *astar_queued;
+   A(uint32_t)       dirty_astars;
+   uint32_t         *in_astar_off;
+   uint32_t         *in_astar_pool;
+   uint32_t         *ff_astar_off;
+   uint32_t         *ff_astar_pool;
+   uint32_t         *step_astar_off;
+   uint32_t         *step_astar_pool;
    uint32_t         *astar_in_idx;
    uint32_t         *astar_init_off;
    uint64_t         *astar_init_a;
@@ -2547,6 +2556,19 @@ static const char *viol_message(const core_desc_viol_t *vl)
    return "unique case violation";
 }
 
+static inline void queue_prod_astars(core_rt_region_t *reg,
+                                     const uint32_t *pool,
+                                     uint32_t lo, uint32_t hi)
+{
+   for (uint32_t k = lo; k < hi; k++) {
+      const uint32_t ai = pool[k];
+      if (reg->astar_unfired[ai] && !reg->astar_queued[ai]) {
+         reg->astar_queued[ai] = 1;
+         APUSH(reg->dirty_astars, ai);
+      }
+   }
+}
+
 static bool ingest_one_input(core_rt_region_t *reg, uint32_t idx)
 {
    const core_desc_io_t *io = &(reg->d.inputs[idx]);
@@ -2574,8 +2596,15 @@ static bool ingest_one_input(core_rt_region_t *reg, uint32_t idx)
          bv = 0;
       }
       if (*sa == av && *sb_p == bv) {
-         if (unlikely(reg->unfired_astars.count > 0 && reg->in_event_seen[idx]))
-            return true;
+         if (unlikely(reg->n_unfired_astars > 0 && reg->in_event_seen[idx]
+                      && reg->in_astar_off != NULL)) {
+            const uint32_t lo = reg->in_astar_off[idx];
+            const uint32_t hi = reg->in_astar_off[idx + 1];
+            if (lo < hi) {
+               queue_prod_astars(reg, reg->in_astar_pool, lo, hi);
+               return true;
+            }
+         }
          if (unlikely(reg->two_state_mode
                       && (io->flags & (CORE_IO_CLOCK | CORE_IO_ASYNC_RST)) != 0)) {
             if (io->flags & CORE_IO_CLOCK)
@@ -2622,8 +2651,15 @@ static bool ingest_one_input(core_rt_region_t *reg, uint32_t idx)
 
       free(heap);
       if (!changed
-          && unlikely(reg->unfired_astars.count > 0 && reg->in_event_seen[idx]))
-         return true;
+          && unlikely(reg->n_unfired_astars > 0 && reg->in_event_seen[idx]
+                      && reg->in_astar_off != NULL)) {
+         const uint32_t lo = reg->in_astar_off[idx];
+         const uint32_t hi = reg->in_astar_off[idx + 1];
+         if (lo < hi) {
+            queue_prod_astars(reg, reg->in_astar_pool, lo, hi);
+            return true;
+         }
+      }
       if (!changed
           && unlikely(reg->two_state_mode
                       && (io->flags & (CORE_IO_CLOCK | CORE_IO_ASYNC_RST)) != 0)) {
@@ -2677,6 +2713,12 @@ static bool ingest_one_input(core_rt_region_t *reg, uint32_t idx)
          desc_smask_or(reg->dirty_steps, reg->d.u64_pool, io->dirty_steps);
       mark_dirty_banks(reg, io->cons_ff_off, io->cons_ff_count,
                        io->cons_mw_off, io->cons_mw_count);
+      if (unlikely(reg->n_unfired_astars > 0 && reg->in_astar_off != NULL)) {
+         const uint32_t lo = reg->in_astar_off[idx];
+         const uint32_t hi = reg->in_astar_off[idx + 1];
+         if (unlikely(lo < hi))
+            queue_prod_astars(reg, reg->in_astar_pool, lo, hi);
+      }
       if (reg->in_feeds_out[idx] && !reg->in_changed[idx]) {
          reg->in_changed[idx] = 1;
          APUSH(reg->changed_ins, idx);
@@ -2895,6 +2937,12 @@ static inline uint32_t eval_one_step(core_rt_region_t *reg, uint32_t si, bool f4
 {
    const core_desc_view_t *d = &(reg->d);
    const core_desc_step_t *st = &(d->steps[si]);
+   if (unlikely(reg->n_unfired_astars > 0 && reg->step_astar_off != NULL)) {
+      const uint32_t lo = reg->step_astar_off[si];
+      const uint32_t hi = reg->step_astar_off[si + 1];
+      if (unlikely(lo < hi))
+         queue_prod_astars(reg, reg->step_astar_pool, lo, hi);
+   }
    if (unlikely(st->kind == CORE_STEP_LATCH)) {
       const core_desc_latch_t *ls = &(d->latch_steps[st->idx]);
       core_bail_state_t *bs = &(reg->latch_bail[st->idx]);
@@ -4349,24 +4397,174 @@ void *x_svcore_register(const void *desc_blob, size_t size)
       }
    }
 
+   if (h->n_astars > 0) {
+      reg->astar_unfired = xcalloc_array(h->n_astars, 1);
+      reg->astar_queued = xcalloc_array(h->n_astars, 1);
+   }
+
    if (h->n_astar_sens > 0) {
       reg->astar_in_idx = xmalloc_array(h->n_astar_sens, sizeof(uint32_t));
       reg->astar_init_off = xcalloc_array(h->n_astar_sens, sizeof(uint32_t));
-      uint32_t tot_words = 0;
-      for (uint32_t s = 0; s < h->n_astar_sens; s++) {
-         const core_desc_astar_sens_t *sn = &(reg->d.astar_sens[s]);
-         uint32_t match_in = CORE_NO_SLOT;
-         for (uint32_t ii = 0; ii < h->n_inputs; ii++) {
-            if (reg->d.inputs[ii].slot == sn->slot
-                && reg->d.inputs[ii].width == sn->width) {
-               match_in = ii;
-               break;
+      for (uint32_t s = 0; s < h->n_astar_sens; s++)
+         reg->astar_in_idx[s] = CORE_NO_SLOT;
+
+      typedef struct { uint32_t ai; uint32_t sn_idx; int32_t next; } as_node_t;
+      const uint32_t nsw = MAX(1u, h->n_state_words);
+      int32_t *slot_head = xmalloc_array(nsw, sizeof(int32_t));
+      memset(slot_head, 0xff, nsw * sizeof(int32_t));
+      A(as_node_t) nodes = AINIT;
+      int32_t *mnba_head = NULL;
+      if (h->n_ff_banks > 0) {
+         mnba_head = xmalloc_array(h->n_ff_banks, sizeof(int32_t));
+         memset(mnba_head, 0xff, h->n_ff_banks * sizeof(int32_t));
+      }
+      A(as_node_t) mnba_nodes = AINIT;
+
+      for (uint32_t ai = 0; ai < h->n_astars; ai++) {
+         const core_desc_astar_t *as = &(reg->d.astars[ai]);
+         for (uint32_t k = 0; k < as->sens_count; k++) {
+            const uint32_t sn_idx = as->sens_off + k;
+            const core_desc_astar_sens_t *sn = &(reg->d.astar_sens[sn_idx]);
+            for (uint32_t w = 0; w < sn->nwords; w++) {
+               const uint32_t sl = sn->slot + w;
+               if (sl < nsw) {
+                  const int32_t nid = (int32_t)nodes.count;
+                  as_node_t nd = { .ai = ai, .sn_idx = sn_idx, .next = slot_head[sl] };
+                  APUSH(nodes, nd);
+                  slot_head[sl] = nid;
+               }
+            }
+            if (mnba_head != NULL && sn->multi_nba_bank < h->n_ff_banks) {
+               const int32_t nid = (int32_t)mnba_nodes.count;
+               as_node_t nd = { .ai = ai, .sn_idx = sn_idx,
+                                .next = mnba_head[sn->multi_nba_bank] };
+               APUSH(mnba_nodes, nd);
+               mnba_head[sn->multi_nba_bank] = nid;
             }
          }
-         reg->astar_in_idx[s] = match_in;
-         if (match_in != CORE_NO_SLOT) {
+      }
+
+      uint32_t *seen = xcalloc_array(MAX(1u, h->n_astars), sizeof(uint32_t));
+      uint32_t stamp = 0;
+
+      // Inputs -> astars + O(1) astar_in_idx match
+      reg->in_astar_off = xcalloc_array(h->n_inputs + 1u, sizeof(uint32_t));
+      A(uint32_t) in_pool = AINIT;
+      for (uint32_t ii = 0; ii < h->n_inputs; ii++) {
+         reg->in_astar_off[ii] = in_pool.count;
+         const core_desc_io_t *io = &(reg->d.inputs[ii]);
+         if (io->slot == CORE_NO_SLOT)
+            continue;
+         stamp++;
+         for (uint32_t w = 0; w < io->nwords; w++) {
+            const uint32_t sl = io->slot + w;
+            if (sl >= nsw)
+               break;
+            for (int32_t nid = slot_head[sl]; nid >= 0; nid = nodes.items[nid].next) {
+               const uint32_t ai = nodes.items[nid].ai;
+               const uint32_t sn_idx = nodes.items[nid].sn_idx;
+               if (w == 0 && reg->astar_in_idx[sn_idx] == CORE_NO_SLOT) {
+                  const core_desc_astar_sens_t *sn = &(reg->d.astar_sens[sn_idx]);
+                  if (sn->slot == io->slot && sn->width == io->width)
+                     reg->astar_in_idx[sn_idx] = ii;
+               }
+               if (seen[ai] != stamp) {
+                  seen[ai] = stamp;
+                  APUSH(in_pool, ai);
+               }
+            }
+         }
+      }
+      reg->in_astar_off[h->n_inputs] = in_pool.count;
+      if (in_pool.count > 0) {
+         reg->in_astar_pool = xmalloc_array(in_pool.count, sizeof(uint32_t));
+         memcpy(reg->in_astar_pool, in_pool.items, in_pool.count * sizeof(uint32_t));
+      }
+      ACLEAR(in_pool);
+
+      // FF banks -> astars (slot overlap + multi_nba_bank)
+      reg->ff_astar_off = xcalloc_array(h->n_ff_banks + 1u, sizeof(uint32_t));
+      A(uint32_t) ff_pool = AINIT;
+      for (uint32_t b = 0; b < h->n_ff_banks; b++) {
+         reg->ff_astar_off[b] = ff_pool.count;
+         const core_desc_ff_bank_t *bk = &(reg->d.ff_banks[b]);
+         stamp++;
+         for (uint32_t w = 0; w < bk->nwords; w++) {
+            const uint32_t sl = bk->state_off + w;
+            if (sl >= nsw)
+               break;
+            for (int32_t nid = slot_head[sl]; nid >= 0; nid = nodes.items[nid].next) {
+               const uint32_t ai = nodes.items[nid].ai;
+               if (seen[ai] != stamp) {
+                  seen[ai] = stamp;
+                  APUSH(ff_pool, ai);
+               }
+            }
+         }
+         if (mnba_head != NULL) {
+            for (int32_t nid = mnba_head[b]; nid >= 0; nid = mnba_nodes.items[nid].next) {
+               const uint32_t ai = mnba_nodes.items[nid].ai;
+               if (seen[ai] != stamp) {
+                  seen[ai] = stamp;
+                  APUSH(ff_pool, ai);
+               }
+            }
+         }
+      }
+      reg->ff_astar_off[h->n_ff_banks] = ff_pool.count;
+      if (ff_pool.count > 0) {
+         reg->ff_astar_pool = xmalloc_array(ff_pool.count, sizeof(uint32_t));
+         memcpy(reg->ff_astar_pool, ff_pool.items, ff_pool.count * sizeof(uint32_t));
+      }
+      ACLEAR(ff_pool);
+
+      // Steps (comb + latch) -> astars
+      reg->step_astar_off = xcalloc_array(h->n_steps + 1u, sizeof(uint32_t));
+      A(uint32_t) st_pool = AINIT;
+      for (uint32_t si = 0; si < h->n_steps; si++) {
+         reg->step_astar_off[si] = st_pool.count;
+         const core_desc_step_t *st = &(reg->d.steps[si]);
+         const uint32_t woff = (st->kind == CORE_STEP_LATCH)
+            ? reg->d.latch_steps[st->idx].wr_off
+            : reg->d.comb_parts[st->idx].wr_off;
+         const uint32_t wcnt = (st->kind == CORE_STEP_LATCH)
+            ? reg->d.latch_steps[st->idx].wr_count
+            : reg->d.comb_parts[st->idx].wr_count;
+         stamp++;
+         for (uint32_t k = 0; k < wcnt; k++) {
+            const core_slot_range_t *sr = &(reg->d.slot_ranges[woff + k]);
+            for (uint32_t w = 0; w < sr->nwords; w++) {
+               const uint32_t sl = sr->slot + w;
+               if (sl >= nsw)
+                  break;
+               for (int32_t nid = slot_head[sl]; nid >= 0; nid = nodes.items[nid].next) {
+                  const uint32_t ai = nodes.items[nid].ai;
+                  if (seen[ai] != stamp) {
+                     seen[ai] = stamp;
+                     APUSH(st_pool, ai);
+                  }
+               }
+            }
+         }
+      }
+      reg->step_astar_off[h->n_steps] = st_pool.count;
+      if (st_pool.count > 0) {
+         reg->step_astar_pool = xmalloc_array(st_pool.count, sizeof(uint32_t));
+         memcpy(reg->step_astar_pool, st_pool.items, st_pool.count * sizeof(uint32_t));
+      }
+      ACLEAR(st_pool);
+
+      free(seen);
+      free(mnba_head);
+      ACLEAR(mnba_nodes);
+      ACLEAR(nodes);
+      free(slot_head);
+
+      uint32_t tot_words = 0;
+      for (uint32_t s = 0; s < h->n_astar_sens; s++) {
+         if (reg->astar_in_idx[s] != CORE_NO_SLOT) {
             reg->astar_init_off[s] = tot_words;
-            tot_words += sn->nwords;
+            tot_words += reg->d.astar_sens[s].nwords;
          }
       }
       if (tot_words > 0) {
@@ -4570,7 +4768,7 @@ void rt_svcore_input_watch(rt_model_t *m, rt_watch_t *w)
       reg->in_dirty[idx] = 1;
       APUSH(reg->dirty_ins, idx);
    }
-   if (unlikely(reg->unfired_astars.count > 0 && !reg->mgr->in_reset))
+   if (unlikely(reg->n_unfired_astars > 0 && !reg->mgr->in_reset))
       reg->in_event_seen[idx] = 1;
    mgr_enqueue_dirty(reg);
 }
@@ -4736,12 +4934,15 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
       }
 
       // Initialise always-@* time-0 unfired guards to 1 (unfired)
-      reg->unfired_astars.count = 0;
+      reg->dirty_astars.count = 0;
+      reg->n_unfired_astars = h->n_astars;
       for (uint32_t ai = 0; ai < h->n_astars; ai++) {
          const uint32_t sl = d->astars[ai].unfired_slot;
          reg->state_a[sl] = 1;
          reg->state_b[sl] = 0;
-         APUSH(reg->unfired_astars, ai);
+         reg->astar_unfired[ai] = 1;
+         reg->astar_queued[ai] = 1;
+         APUSH(reg->dirty_astars, ai);
       }
 
       // Initialise memories (4-state -> all X; 2-state / --2state -> all 0)
@@ -5018,18 +5219,33 @@ static bool slot_differs_from_init(const core_rt_region_t *reg, uint32_t sn_idx)
    return false;
 }
 
+static void queue_all_unfired_astars(core_rt_region_t *reg)
+{
+   const uint32_t n = reg->d.hdr->n_astars;
+   for (uint32_t ai = 0; ai < n; ai++) {
+      if (reg->astar_unfired[ai] && !reg->astar_queued[ai]) {
+         reg->astar_queued[ai] = 1;
+         APUSH(reg->dirty_astars, ai);
+      }
+   }
+}
+
 static bool check_unfired_astars(core_rt_region_t *reg,
                                  const uint32_t *clocked_banks,
                                  uint32_t n_clocked)
 {
-   if (likely(reg->unfired_astars.count == 0))
+   const unsigned n = reg->dirty_astars.count;
+   if (likely(n == 0))
       return false;
+   reg->dirty_astars.count = 0;
 
    const core_desc_view_t *d = &(reg->d);
    bool any = false;
-   unsigned i = 0;
-   while (i < reg->unfired_astars.count) {
-      const uint32_t ai = reg->unfired_astars.items[i];
+   for (unsigned i = 0; i < n; i++) {
+      const uint32_t ai = reg->dirty_astars.items[i];
+      reg->astar_queued[ai] = 0;
+      if (!reg->astar_unfired[ai])
+         continue;
       const core_desc_astar_t *as = &(d->astars[ai]);
       bool triggered = false;
       for (uint32_t k = 0; k < as->sens_count; k++) {
@@ -5052,8 +5268,8 @@ static bool check_unfired_astars(core_rt_region_t *reg,
       }
       if (triggered) {
          reg->state_a[as->unfired_slot] = 0;
-         reg->unfired_astars.items[i] =
-            reg->unfired_astars.items[--reg->unfired_astars.count];
+         reg->astar_unfired[ai] = 0;
+         reg->n_unfired_astars--;
          if (d->hdr->step_gating_ok)
             desc_smask_or(reg->dirty_steps, d->u64_pool, as->dirty_steps);
          mark_dirty_banks(reg, as->cons_ff_off, as->cons_ff_count,
@@ -5065,9 +5281,6 @@ static bool check_unfired_astars(core_rt_region_t *reg,
          if (as->flags & CORE_CHG_FEEDS_DARST)
             reg->deriv_arst_step_chg = true;
          any = true;
-      }
-      else {
-         i++;
       }
    }
    return any;
@@ -5100,10 +5313,12 @@ static bool core_eval_reset_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg
       if (ra->first || in_changed) {
          // Always evaluate reset passes in exact 4-state mode (unless --2state)
          // to establish exact state_b & has_x invariants for every step.
-         if (unlikely(reg->unfired_astars.count > 0))
+         if (unlikely(reg->n_unfired_astars > 0)) {
+            queue_all_unfired_astars(reg);
             (void)check_unfired_astars(reg, NULL, 0);
+         }
          eval_region_steps(reg, !reg->two_state_mode, true);
-         while (unlikely(reg->unfired_astars.count > 0)
+         while (unlikely(reg->dirty_astars.count > 0)
                 && check_unfired_astars(reg, NULL, 0))
             eval_region_steps(reg, !reg->two_state_mode, !h->step_gating_ok);
          note_comb_viols_eval(reg);
@@ -5425,13 +5640,13 @@ static bool core_eval_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
                reg->rst_in_changed = false;
                (void)check_arst_domains(reg, false);
             }
-            if (unlikely(reg->unfired_astars.count > 0))
+            if (unlikely(reg->dirty_astars.count > 0))
                (void)check_unfired_astars(reg, NULL, 0);
             bool ran_steps = eval_region_steps(reg, false, false);
-            if (unlikely(reg->unfired_astars.count > 0)) {
+            if (unlikely(reg->dirty_astars.count > 0)) {
                bool dclk = reg->deriv_clk_step_chg;
                bool darst = reg->deriv_arst_step_chg;
-               while (reg->unfired_astars.count > 0
+               while (reg->dirty_astars.count > 0
                       && check_unfired_astars(reg, NULL, 0)) {
                   ran_steps |= eval_region_steps(reg, false,
                                                  !reg->d.hdr->step_gating_ok);
@@ -5602,6 +5817,12 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
       for (unsigned pi = 0; pi < reg->pending_ff_banks.count; pi++) {
          const uint32_t b = reg->pending_ff_banks.items[pi];
          reg->ff_bank_pending[b] = 0;
+         if (unlikely(reg->n_unfired_astars > 0 && reg->ff_astar_off != NULL)) {
+            const uint32_t lo = reg->ff_astar_off[b];
+            const uint32_t hi = reg->ff_astar_off[b + 1];
+            if (unlikely(lo < hi))
+               queue_prod_astars(reg, reg->ff_astar_pool, lo, hi);
+         }
 
          const core_desc_ff_bank_t *bk = &(d->ff_banks[b]);
          uint64_t *sa = reg->state_a + bk->state_off;
@@ -5903,6 +6124,12 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
                   reg->deriv_clk_ff_chg = true;
                if (reg->ff_feeds_deriv_arst[bkid])
                   reg->deriv_arst_ff_chg = true;
+               if (unlikely(reg->n_unfired_astars > 0 && reg->ff_astar_off != NULL)) {
+                  const uint32_t lo = reg->ff_astar_off[bkid];
+                  const uint32_t hi = reg->ff_astar_off[bkid + 1];
+                  if (unlikely(lo < hi))
+                     queue_prod_astars(reg, reg->ff_astar_pool, lo, hi);
+               }
                if (reg->ff_feeds_out[bkid] && !reg->ff_bank_changed[bkid]) {
                   reg->ff_bank_changed[bkid] = 1;
                   APUSH(reg->changed_ff_banks, bkid);
@@ -5951,6 +6178,12 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
                   reg->deriv_clk_ff_chg = true;
                if (reg->ff_feeds_deriv_arst[bkid])
                   reg->deriv_arst_ff_chg = true;
+               if (unlikely(reg->n_unfired_astars > 0 && reg->ff_astar_off != NULL)) {
+                  const uint32_t lo = reg->ff_astar_off[bkid];
+                  const uint32_t hi = reg->ff_astar_off[bkid + 1];
+                  if (unlikely(lo < hi))
+                     queue_prod_astars(reg, reg->ff_astar_pool, lo, hi);
+               }
                if (reg->ff_feeds_out[bkid] && !reg->ff_bank_changed[bkid]) {
                   reg->ff_bank_changed[bkid] = 1;
                   APUSH(reg->changed_ff_banks, bkid);
@@ -5962,13 +6195,13 @@ static bool core_commit_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
       reg->pending_arst_xp.count = 0;
 
       // 4. Settle combinational logic & latches driven by newly committed state
-      if (unlikely(reg->unfired_astars.count > 0))
+      if (unlikely(reg->dirty_astars.count > 0))
          (void)check_unfired_astars(reg, reg->pending_ff_banks.items, n_clk_bks);
       bool ran_steps = eval_region_steps(reg, false, false);
-      if (unlikely(reg->unfired_astars.count > 0)) {
+      if (unlikely(reg->dirty_astars.count > 0)) {
          bool dclk = reg->deriv_clk_step_chg;
          bool darst = reg->deriv_arst_step_chg;
-         while (reg->unfired_astars.count > 0
+         while (reg->dirty_astars.count > 0
                 && check_unfired_astars(reg, NULL, 0)) {
             ran_steps |= eval_region_steps(reg, false,
                                            !reg->d.hdr->step_gating_ok);
@@ -6308,7 +6541,15 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
       free(reg->mw_bank_last_en);
       free(reg->mw_bank_pending);
       ACLEAR(reg->pending_mw_banks);
-      ACLEAR(reg->unfired_astars);
+      ACLEAR(reg->dirty_astars);
+      free(reg->astar_unfired);
+      free(reg->astar_queued);
+      free(reg->in_astar_off);
+      free(reg->in_astar_pool);
+      free(reg->ff_astar_off);
+      free(reg->ff_astar_pool);
+      free(reg->step_astar_off);
+      free(reg->step_astar_pool);
       free(reg->astar_in_idx);
       free(reg->astar_init_off);
       free(reg->astar_init_a);
