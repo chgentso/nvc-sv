@@ -43,6 +43,7 @@
 #include "rt/mtprof.h"
 #include "rt/mspace.h"
 #include "rt/structs.h"
+#include "svcore/core-rt.h"
 #include "svsim/svsim-plan.h"
 #include "svsim/svsim-rt.h"
 #include "tree.h"
@@ -1808,6 +1809,8 @@ static void *vpi_get_ptr(c_abstractDecl *decl)
    c_abstractScope *s = storage_scope(decl->scope);
    void *ctx = NULL;
 
+   ident_t name = vlog_ident(decl->where);
+
    if (s != NULL && s->object.type == vpiPackage) {
       if (s->handle == JIT_HANDLE_INVALID)
          s->handle = jit_lazy_compile(jit, vlog_ident(s->where));
@@ -1816,18 +1819,30 @@ static void *vpi_get_ptr(c_abstractDecl *decl)
       ctx = s->frame;
    }
    else if (s != NULL && s->rtscope != NULL) {
+      rt_model_t *m = vpi_get_model(vpi_context());
+      void *core_ptr = rt_svcore_hier_var(m, s->rtscope->where, name);
+      if (core_ptr != NULL)
+         return (decl->mptr = core_ptr);
+
       if (s->handle == JIT_HANDLE_INVALID) {
          tree_t hier = tree_decl(s->rtscope->where, 0);
          assert(tree_kind(hier) == T_HIER);
 
-         s->handle = jit_lazy_compile(jit, tree_ident2(hier));
+         ident_t unit_name = tree_ident2(hier);
+         if (rt_svcore_is_root_scope(m, s->rtscope)
+             || rt_svcore_is_shell_scope(m, s->rtscope)) {
+            ident_t obs_name = ident_prefix(tree_ident(hier),
+                                            ident_new("$core_obs"), '$');
+            if (mir_contains_unit(jit_get_mir(jit), obs_name))
+               unit_name = obs_name;
+         }
+
+         s->handle = jit_lazy_compile(jit, unit_name);
       }
 
       if (s->rtscope->privdata != MPTR_INVALID)
          ctx = *mptr_get(s->rtscope->privdata);
    }
-
-   ident_t name = vlog_ident(decl->where);
 
    if (s == NULL || s->handle == JIT_HANDLE_INVALID || ctx == NULL) {
       vpi_error(vpiError, &(decl->object.loc), "cannot get the storage of "

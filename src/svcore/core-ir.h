@@ -312,6 +312,17 @@ typedef struct {
 } core_ext_input_t;
 
 typedef struct {
+   tree_t           block;
+   ident_t          hier_name;
+   ident_t          parent_obs_unit; // Parent $core_obs unit if is_gen, else NULL
+   bool             is_gen;
+   A(vlog_node_t)   stmts;       // Coexisting read-only observer processes
+   A(vlog_node_t)   sva_decls;   // Synthetic SVA helper vars declared in block
+   A(vlog_node_t)   funcs;       // Pure local V_FUNC_DECLs called by observers
+   A(uint32_t)      mat_indices; // Indices into r->mat_nets owned by this block
+} core_obs_block_t;
+
+typedef struct {
    int32_t          id;
    tree_t           root_block;
    ident_t          root_name;
@@ -339,6 +350,7 @@ typedef struct {
    A(core_passthrough_t) passthroughs; // Root port slices aliased into cut-out children
    A(core_ext_input_t)   ext_inputs;   // External V_HIER_REF read inputs
    A(ident_t)            init_pkgs;    // Packages requiring $__init:<pkg> at t=0
+   A(core_obs_block_t)   obs_blocks;   // Absorbed blocks with coexisting observer procs
 
    // Stats populated during flattening
    uint32_t         n_collapsed_nets;
@@ -626,13 +638,20 @@ typedef struct {
    uint32_t       cutout_idx;
 } core_cutout_entry_t;
 
+typedef struct {
+   core_region_t *region;
+   uint32_t       obs_idx;
+} core_obs_entry_t;
+
 typedef struct _core_design {
    tree_t           top;
    A(core_region_t *) regions;
    hash_t          *root_map;          // active root tree_t -> core_region_t *
    hash_t          *shell_map;         // active shell tree_t -> core_region_t *
    hash_t          *cutout_map;        // active cutout tree_t -> core_cutout_entry_t *
+   hash_t          *obs_map;           // active obs block tree_t -> core_obs_entry_t *
    A(core_cutout_entry_t) cutout_entries;
+   A(core_obs_entry_t)    obs_entries;
    uint64_t         build_us;
    uint64_t         opt_us;
    uint64_t         sched_us;
@@ -736,6 +755,8 @@ bool svcore_region_has_cutouts(tree_t block);
 bool svcore_is_cutout_shell(tree_t block);
 bool svcore_is_cutout_root(tree_t block);
 const core_cutout_t *svcore_find_cutout(tree_t block, ident_t *root_name_out);
+const core_obs_block_t *svcore_find_obs_block(tree_t block,
+                                              core_region_t **reg_out);
 void svcore_prepare_design(tree_t top, mir_context_t *mc, cover_data_t *cover);
 
 // core-opt.c

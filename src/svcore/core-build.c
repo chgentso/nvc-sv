@@ -146,6 +146,13 @@ static void core_region_free(core_region_t *r)
    ACLEAR(r->passthroughs);
    ACLEAR(r->ext_inputs);
    ACLEAR(r->init_pkgs);
+   for (unsigned i = 0; i < r->obs_blocks.count; i++) {
+      ACLEAR(r->obs_blocks.items[i].stmts);
+      ACLEAR(r->obs_blocks.items[i].sva_decls);
+      ACLEAR(r->obs_blocks.items[i].funcs);
+      ACLEAR(r->obs_blocks.items[i].mat_indices);
+   }
+   ACLEAR(r->obs_blocks);
    free(r);
 }
 
@@ -157,7 +164,9 @@ static void core_design_free(core_design_t *d)
    if (d->root_map != NULL) hash_free(d->root_map);
    if (d->shell_map != NULL) hash_free(d->shell_map);
    if (d->cutout_map != NULL) hash_free(d->cutout_map);
+   if (d->obs_map != NULL) hash_free(d->obs_map);
    ACLEAR(d->cutout_entries);
+   ACLEAR(d->obs_entries);
    for (unsigned i = 0; i < d->regions.count; i++)
       core_region_free(d->regions.items[i]);
    ACLEAR(d->regions);
@@ -203,6 +212,7 @@ static void svcore_ensure_active_maps(core_design_t *d)
    d->root_map   = hash_new(MAX(16u, d->regions.count * 2));
    d->shell_map  = hash_new(16);
    d->cutout_map = hash_new(16);
+   d->obs_map    = hash_new(16);
 
    for (unsigned i = 0; i < d->regions.count; i++) {
       core_region_t *r = d->regions.items[i];
@@ -215,10 +225,18 @@ static void svcore_ensure_active_maps(core_design_t *d)
          core_cutout_entry_t e = { .region = r, .cutout_idx = j };
          APUSH(d->cutout_entries, e);
       }
+      for (unsigned j = 0; j < r->obs_blocks.count; j++) {
+         core_obs_entry_t e = { .region = r, .obs_idx = j };
+         APUSH(d->obs_entries, e);
+      }
    }
    for (unsigned i = 0; i < d->cutout_entries.count; i++) {
       core_cutout_entry_t *e = &(d->cutout_entries.items[i]);
       hash_put(d->cutout_map, e->region->cutouts.items[e->cutout_idx].block, e);
+   }
+   for (unsigned i = 0; i < d->obs_entries.count; i++) {
+      core_obs_entry_t *e = &(d->obs_entries.items[i]);
+      hash_put(d->obs_map, e->region->obs_blocks.items[e->obs_idx].block, e);
    }
 }
 
@@ -238,7 +256,7 @@ bool svcore_is_region_root(tree_t block)
 bool svcore_region_has_cutouts(tree_t block)
 {
    core_region_t *r = svcore_find_region_by_root(block);
-   return r != NULL && r->cutouts.count > 0;
+   return r != NULL && (r->cutouts.count > 0 || r->cutout_shells.count > 0);
 }
 
 bool svcore_is_cutout_shell(tree_t block)
@@ -268,6 +286,20 @@ const core_cutout_t *svcore_find_cutout(tree_t block, ident_t *root_name_out)
    if (root_name_out != NULL)
       *root_name_out = e->region->root_name;
    return &(e->region->cutouts.items[e->cutout_idx]);
+}
+
+const core_obs_block_t *svcore_find_obs_block(tree_t block,
+                                              core_region_t **reg_out)
+{
+   if (current_design == NULL || block == NULL)
+      return NULL;
+   svcore_ensure_active_maps(current_design);
+   core_obs_entry_t *e = hash_get(current_design->obs_map, block);
+   if (e == NULL)
+      return NULL;
+   if (reg_out != NULL)
+      *reg_out = e->region;
+   return &(e->region->obs_blocks.items[e->obs_idx]);
 }
 
 void svcore_prepare_design(tree_t top, mir_context_t *mc, cover_data_t *cover)
@@ -503,7 +535,14 @@ typedef struct {
    A(drv_range_t) ranges;
 } drv_list_t;
 
-typedef struct _blk_node {
+typedef struct _blk_node blk_node_t;
+
+typedef struct {
+   blk_node_t *owner;
+   vlog_node_t decl;
+} obs_ref_t;
+
+struct _blk_node {
    tree_t            block;
    vlog_node_t       body;
    struct _blk_node *parent;
@@ -525,8 +564,13 @@ typedef struct _blk_node {
    hset_t           *ext_wr_decls;   // Hierarchically written from outside
    hset_t           *forced_decls;   // Local decls targeted by force/release
    hset_t           *inout_passthru_ports; // Ports of bn aliased to cut-out inout children
+   A(vlog_node_t)    obs_stmts;      // Coexisting read-only observer processes
+   hset_t           *obs_stmt_set;   // Fast membership set for obs_stmts
+   A(vlog_node_t)    obs_sva_decls;  // Synthetic SVA helper vars in bn->body
+   A(obs_ref_t)      obs_refs;       // Module nets/vars read by obs_stmts
+   A(vlog_node_t)    obs_funcs;      // Pure local V_FUNC_DECLs called by obs_stmts
    int32_t           region_id;      // -1 if not in any region
-} blk_node_t;
+};
 
 typedef A(blk_node_t *) blk_list_t;
 typedef A(vlog_node_t) vlog_node_list_t;
@@ -1853,6 +1897,608 @@ static bool initial_is_pure_const(blk_node_t *bn, vlog_node_t s, hset_t *locals)
    }
 }
 
+static bool is_synth_sva_decl(vlog_node_t d)
+{
+   if (d == NULL || vlog_kind(d) != V_VAR_DECL || !vlog_has_ident(d))
+      return false;
+   const char *s = istr(vlog_ident(d));
+   if (s[0] != '$')
+      return false;
+   if (strncmp(s, "$sampled.", 9) == 0)
+      return true;
+   if (strncmp(s, "$smp", 4) == 0 && s[4] >= '0' && s[4] <= '9')
+      return true;
+   const char *p = NULL;
+   if (strncmp(s, "$tick", 5) == 0)
+      p = s + 5;
+   else if (strncmp(s, "$disable", 8) == 0)
+      p = s + 8;
+   if (p != NULL && *p >= '0' && *p <= '9') {
+      while (*p >= '0' && *p <= '9')
+         p++;
+      return *p == '\0';
+   }
+   return false;
+}
+
+static bool is_synth_sva_proc(vlog_node_t s)
+{
+   if (s == NULL || vlog_kind(s) != V_ALWAYS || !vlog_has_ident(s))
+      return false;
+   const char *p = istr(vlog_ident(s));
+   if (p[0] != '$')
+      return false;
+   return strncmp(p, "$postponed_a", 12) == 0
+      || strncmp(p, "$tick_sync", 10) == 0
+      || strncmp(p, "$disable_watch", 14) == 0
+      || (strncmp(p, "$smp", 4) == 0 && p[4] >= '0' && p[4] <= '9');
+}
+
+static bool is_readonly_observer_systask(ident_t id)
+{
+   static const char *const allowed[] = {
+      "$display", "$displayb", "$displayo", "$displayh",
+      "$write", "$writeb", "$writeo", "$writeh",
+      "$strobe", "$strobeb", "$strobeo", "$strobeh",
+      "$monitor", "$monitorb", "$monitoro", "$monitorh",
+      "$monitoron", "$monitoroff",
+      "$info", "$warning", "$error", "$fatal",
+      "$finish", "$stop",
+      "$fdisplay", "$fwrite", "$fstrobe", "$fmonitor",
+      "$printtimescale", "$timeformat",
+      "$asserton", "$assertoff", "$assertkill",
+      "$assertpasson", "$assertpassoff",
+      "$assertfailon", "$assertfailoff",
+      "$assertnonvacuouson", "$assertvacuousoff",
+   };
+   const char *name = istr(id);
+   for (unsigned i = 0; i < ARRAY_LEN(allowed); i++) {
+      if (strcmp(name, allowed[i]) == 0)
+         return true;
+   }
+   return false;
+}
+
+static bool is_readonly_observer_sysfunc(ident_t id)
+{
+   static const char *const forbidden[] = {
+      "$value$plusargs", "$fscanf", "$sscanf", "$fgets", "$fread",
+      "$fopen", "$fgetc", "$ungetc", "$ferror", "$ftell", "$fseek",
+      "$rewind", "$feof", "$cast", "$random", "$urandom", "$urandom_range",
+   };
+   const char *name = istr(id);
+   if (strncmp(name, "$dist_", 6) == 0)
+      return false;
+   for (unsigned i = 0; i < ARRAY_LEN(forbidden); i++) {
+      if (strcmp(name, forbidden[i]) == 0)
+         return false;
+   }
+   return true;
+}
+
+typedef struct {
+   build_index_t  *idx;
+   blk_node_t     *bn;
+   hset_t         *locals;
+   hset_t         *seen_funcs;
+   A(obs_ref_t)    refs;
+   A(vlog_node_t)  funcs;
+   bool            in_func;
+   bool            ok;
+} obs_check_ctx_t;
+
+static bool obs_owner_in_same_module(const blk_node_t *bn,
+                                     const blk_node_t *owner)
+{
+   for (const blk_node_t *cur = bn; cur != NULL; cur = cur->parent) {
+      if (cur == owner)
+         return true;
+      if (!cur->is_gen)
+         break;
+   }
+   return false;
+}
+
+static void obs_add_ref(obs_check_ctx_t *oc, blk_node_t *owner,
+                        vlog_node_t decl)
+{
+   for (unsigned i = 0; i < oc->refs.count; i++) {
+      if (oc->refs.items[i].owner == owner && oc->refs.items[i].decl == decl)
+         return;
+   }
+   obs_ref_t r = { .owner = owner, .decl = decl };
+   APUSH(oc->refs, r);
+}
+
+static bool obs_check_node(obs_check_ctx_t *oc, vlog_node_t v, bool is_lhs)
+{
+   if (v == NULL || !oc->ok)
+      return oc->ok;
+
+   const vlog_kind_t k = vlog_kind(v);
+   if (is_lhs) {
+      switch (k) {
+      case V_REF:
+         if (!vlog_has_ref(v)) {
+            oc->ok = false;
+            return false;
+         }
+         {
+            vlog_node_t d = canonical_decl(vlog_ref(v));
+            if (hset_contains(oc->locals, d))
+               return true;
+            if (!oc->in_func && is_synth_sva_decl(d)) {
+               blk_node_t *owner = blk_find_decl_owner(oc->bn, d);
+               if (owner != NULL && obs_owner_in_same_module(oc->bn, owner))
+                  return true;
+            }
+            oc->ok = false;
+            return false;
+         }
+      case V_BIT_SELECT:
+         if (!obs_check_node(oc, vlog_value(v), true))
+            return false;
+         for (unsigned i = 0; i < vlog_params(v); i++) {
+            if (!obs_check_node(oc, vlog_param(v, i), false))
+               return false;
+         }
+         return true;
+      case V_PART_SELECT:
+         return obs_check_node(oc, vlog_value(v), true)
+            && obs_check_node(oc, vlog_left(v), false)
+            && obs_check_node(oc, vlog_right(v), false);
+      case V_MEMBER_REF:
+         return vlog_has_value(v) && obs_check_node(oc, vlog_value(v), true);
+      case V_CONCAT:
+         for (unsigned i = 0; i < vlog_params(v); i++) {
+            if (!obs_check_node(oc, vlog_param(v, i), true))
+               return false;
+         }
+         return true;
+      default:
+         oc->ok = false;
+         return false;
+      }
+   }
+
+   switch (k) {
+   case V_EMPTY:
+   case V_NUMBER:
+   case V_STRING:
+   case V_REAL:
+   case V_NULL:
+   case V_DOLLAR:
+   case V_TYPE_DECL:
+   case V_ATTR_INST:
+   case V_LOOP_JUMP:
+      return true;
+
+   case V_REF:
+      if (vlog_has_ref(v)) {
+         vlog_node_t raw = vlog_ref(v);
+         vlog_node_t d = canonical_decl(raw);
+         if (hset_contains(oc->locals, d) || hset_contains(oc->locals, raw))
+            return true;
+         const vlog_kind_t dk = vlog_kind(d);
+         if (dk == V_NET_DECL || dk == V_VAR_DECL) {
+            if (is_synth_sva_decl(d)) {
+               blk_node_t *owner = blk_find_decl_owner(oc->bn, d);
+               if (owner != NULL && obs_owner_in_same_module(oc->bn, owner))
+                  return true;
+               oc->ok = false;
+               return false;
+            }
+            blk_node_t *owner = blk_find_decl_owner(oc->bn, d);
+            if (owner != NULL) {
+               if (oc->in_func) {
+                  // Local function touching module signal cannot be deferred
+                  // cleanly across shared bodies
+                  oc->ok = false;
+                  return false;
+               }
+               obs_add_ref(oc, owner, d);
+            }
+         }
+      }
+      return true;
+
+   case V_HIER_REF:
+      if (oc->in_func) {
+         oc->ok = false;
+         return false;
+      }
+      {
+         blk_node_t *target_bn = resolve_hier_target(oc->idx, oc->bn, v);
+         vlog_node_t decl = find_target_decl(target_bn, v);
+         if (target_bn != NULL && decl != NULL
+             && (vlog_kind(decl) == V_NET_DECL || vlog_kind(decl) == V_VAR_DECL))
+            obs_add_ref(oc, target_bn, decl);
+      }
+      return true;
+
+   case V_SEQ_BLOCK:
+      for (unsigned i = 0; i < vlog_decls(v); i++) {
+         vlog_node_t ld = vlog_decl(v, i);
+         if (vlog_kind(ld) == V_VAR_DECL || vlog_kind(ld) == V_LOCAL_DECL) {
+            hset_insert(oc->locals, ld);
+            if (vlog_has_value(ld) && !obs_check_node(oc, vlog_value(ld), false))
+               return false;
+         }
+      }
+      for (unsigned i = 0; i < vlog_stmts(v); i++) {
+         if (!obs_check_node(oc, vlog_stmt(v, i), false))
+            return false;
+      }
+      return true;
+
+   case V_IF:
+      for (unsigned i = 0; i < vlog_conds(v); i++) {
+         vlog_node_t c = vlog_cond(v, i);
+         if (vlog_has_value(c) && !obs_check_node(oc, vlog_value(c), false))
+            return false;
+         for (unsigned j = 0; j < vlog_stmts(c); j++) {
+            if (!obs_check_node(oc, vlog_stmt(c, j), false))
+               return false;
+         }
+      }
+      return true;
+
+   case V_CASE:
+      if (!obs_check_node(oc, vlog_value(v), false))
+         return false;
+      for (unsigned i = 0; i < vlog_stmts(v); i++) {
+         vlog_node_t item = vlog_stmt(v, i);
+         for (unsigned j = 0; j < vlog_params(item); j++) {
+            if (!obs_check_node(oc, vlog_param(item, j), false))
+               return false;
+         }
+         for (unsigned j = 0; j < vlog_stmts(item); j++) {
+            if (!obs_check_node(oc, vlog_stmt(item, j), false))
+               return false;
+         }
+      }
+      return true;
+
+   case V_FOR_LOOP:
+      if (vlog_has_left(v)) {
+         vlog_node_t fi = vlog_left(v);
+         for (unsigned i = 0; i < vlog_decls(fi); i++) {
+            vlog_node_t ld = vlog_decl(fi, i);
+            hset_insert(oc->locals, ld);
+            if (vlog_has_value(ld) && !obs_check_node(oc, vlog_value(ld), false))
+               return false;
+         }
+         for (unsigned i = 0; i < vlog_stmts(fi); i++) {
+            if (!obs_check_node(oc, vlog_stmt(fi, i), false))
+               return false;
+         }
+      }
+      if (vlog_has_value(v) && !obs_check_node(oc, vlog_value(v), false))
+         return false;
+      if (vlog_has_right(v)) {
+         vlog_node_t fs = vlog_right(v);
+         for (unsigned i = 0; i < vlog_stmts(fs); i++) {
+            if (!obs_check_node(oc, vlog_stmt(fs, i), false))
+               return false;
+         }
+      }
+      for (unsigned i = 0; i < vlog_stmts(v); i++) {
+         if (!obs_check_node(oc, vlog_stmt(v, i), false))
+            return false;
+      }
+      return true;
+
+   case V_REPEAT:
+   case V_WHILE:
+   case V_DO_WHILE:
+      if (vlog_has_value(v) && !obs_check_node(oc, vlog_value(v), false))
+         return false;
+      for (unsigned i = 0; i < vlog_stmts(v); i++) {
+         if (!obs_check_node(oc, vlog_stmt(v, i), false))
+            return false;
+      }
+      return true;
+
+   case V_BASSIGN:
+   case V_NBASSIGN:
+   case V_OP_ASSIGN:
+      if (vlog_has_delay(v)) {
+         oc->ok = false;
+         return false;
+      }
+      return obs_check_node(oc, vlog_target(v), true)
+         && obs_check_node(oc, vlog_value(v), false);
+
+   case V_PREFIX:
+   case V_POSTFIX:
+      return obs_check_node(oc, vlog_target(v), true);
+
+   case V_RETURN:
+      return !vlog_has_value(v) || obs_check_node(oc, vlog_value(v), false);
+
+   case V_ASSERT:
+   case V_ASSUME:
+   case V_COVER:
+      if (vlog_has_value(v) && !obs_check_node(oc, vlog_value(v), false))
+         return false;
+      for (unsigned i = 0; i < vlog_conds(v); i++) {
+         vlog_node_t c = vlog_cond(v, i);
+         if (vlog_has_value(c) && !obs_check_node(oc, vlog_value(c), false))
+            return false;
+         for (unsigned j = 0; j < vlog_stmts(c); j++) {
+            if (!obs_check_node(oc, vlog_stmt(c, j), false))
+               return false;
+         }
+      }
+      return true;
+
+   case V_PROP_SPEC:
+      if (vlog_has_target(v) && !obs_check_node(oc, vlog_target(v), false))
+         return false;
+      if (vlog_has_left(v) && !obs_check_node(oc, vlog_left(v), false))
+         return false;
+      if (vlog_has_value(v) && !obs_check_node(oc, vlog_value(v), false))
+         return false;
+      return true;
+
+   case V_SVA_OP:
+      if (vlog_has_left(v) && !obs_check_node(oc, vlog_left(v), false))
+         return false;
+      if (vlog_has_right(v) && !obs_check_node(oc, vlog_right(v), false))
+         return false;
+      if (vlog_has_value(v) && !obs_check_node(oc, vlog_value(v), false))
+         return false;
+      for (unsigned i = 0; i < vlog_params(v); i++) {
+         if (!obs_check_node(oc, vlog_param(v, i), false))
+            return false;
+      }
+      return true;
+
+   case V_EVENT_CONTROL:
+      for (unsigned i = 0; i < vlog_params(v); i++) {
+         if (!obs_check_node(oc, vlog_param(v, i), false))
+            return false;
+      }
+      return true;
+
+   case V_EVENT:
+      if (vlog_has_value(v) && !obs_check_node(oc, vlog_value(v), false))
+         return false;
+      if (vlog_has_left(v) && !obs_check_node(oc, vlog_left(v), false))
+         return false;
+      return true;
+
+   case V_SYS_TCALL:
+      if (!is_readonly_observer_systask(vlog_ident(v))) {
+         oc->ok = false;
+         return false;
+      }
+      for (unsigned i = 0; i < vlog_params(v); i++) {
+         if (!obs_check_node(oc, vlog_param(v, i), false))
+            return false;
+      }
+      return true;
+
+   case V_SYS_FCALL:
+      if (!is_readonly_observer_sysfunc(vlog_ident(v))) {
+         oc->ok = false;
+         return false;
+      }
+      for (unsigned i = 0; i < vlog_params(v); i++) {
+         if (!obs_check_node(oc, vlog_param(v, i), false))
+            return false;
+      }
+      return true;
+
+   case V_USER_FCALL:
+      if (!vlog_has_ref(v)) {
+         oc->ok = false;
+         return false;
+      }
+      {
+         vlog_node_t f = vlog_ref(v);
+         if (vlog_kind(f) != V_FUNC_DECL || (vlog_flags(f) & VLOG_F_DPI)) {
+            oc->ok = false;
+            return false;
+         }
+         for (unsigned i = 0; i < vlog_params(v); i++) {
+            if (!obs_check_node(oc, vlog_param(v, i), false))
+               return false;
+         }
+         if (!hset_contains(oc->seen_funcs, f)) {
+            hset_insert(oc->seen_funcs, f);
+            const bool is_local = (oc->bn->decl_set != NULL
+                                   && hset_contains(oc->bn->decl_set, f));
+            const bool saved_in_func = oc->in_func;
+            oc->in_func = true;
+            hset_insert(oc->locals, f);
+            for (unsigned i = 0; i < vlog_ports(f); i++) {
+               vlog_node_t p = vlog_port(f, i);
+               hset_insert(oc->locals, p);
+               if (vlog_has_ref(p))
+                  hset_insert(oc->locals, vlog_ref(p));
+            }
+            for (unsigned i = 0; i < vlog_decls(f); i++) {
+               vlog_node_t ld = vlog_decl(f, i);
+               hset_insert(oc->locals, ld);
+               if ((vlog_kind(ld) == V_VAR_DECL || vlog_kind(ld) == V_LOCAL_DECL)
+                   && vlog_has_value(ld)
+                   && !obs_check_node(oc, vlog_value(ld), false)) {
+                  oc->in_func = saved_in_func;
+                  return false;
+               }
+            }
+            for (unsigned i = 0; i < vlog_stmts(f); i++) {
+               if (!obs_check_node(oc, vlog_stmt(f, i), false)) {
+                  oc->in_func = saved_in_func;
+                  return false;
+               }
+            }
+            oc->in_func = saved_in_func;
+            if (is_local)
+               APUSH(oc->funcs, f);
+         }
+      }
+      return true;
+
+   case V_BINARY:
+      return obs_check_node(oc, vlog_left(v), false)
+         && obs_check_node(oc, vlog_right(v), false);
+
+   case V_UNARY:
+   case V_CAST:
+   case V_MEMBER_REF:
+      return !vlog_has_value(v) || obs_check_node(oc, vlog_value(v), false);
+
+   case V_COND_EXPR:
+      return obs_check_node(oc, vlog_value(v), false)
+         && obs_check_node(oc, vlog_left(v), false)
+         && obs_check_node(oc, vlog_right(v), false);
+
+   case V_BIT_SELECT:
+      if (!obs_check_node(oc, vlog_value(v), false))
+         return false;
+      for (unsigned i = 0; i < vlog_params(v); i++) {
+         if (!obs_check_node(oc, vlog_param(v, i), false))
+            return false;
+      }
+      return true;
+
+   case V_PART_SELECT:
+      return obs_check_node(oc, vlog_value(v), false)
+         && obs_check_node(oc, vlog_left(v), false)
+         && obs_check_node(oc, vlog_right(v), false);
+
+   case V_CONCAT:
+      if (vlog_has_value(v) && !obs_check_node(oc, vlog_value(v), false))
+         return false;
+      for (unsigned i = 0; i < vlog_params(v); i++) {
+         if (!obs_check_node(oc, vlog_param(v, i), false))
+            return false;
+      }
+      return true;
+
+   case V_PATTERN_EXPR:
+      for (unsigned i = 0; i < vlog_params(v); i++) {
+         if (!obs_check_node(oc, vlog_param(v, i), false))
+            return false;
+      }
+      return true;
+
+   case V_PATTERN_ITEM:
+      return !vlog_has_right(v) || obs_check_node(oc, vlog_right(v), false);
+
+   case V_INSIDE:
+      if (vlog_has_value(v) && !obs_check_node(oc, vlog_value(v), false))
+         return false;
+      for (unsigned i = 0; i < vlog_params(v); i++) {
+         if (!obs_check_node(oc, vlog_param(v, i), false))
+            return false;
+      }
+      return true;
+
+   case V_INSIDE_RANGE:
+      return (!vlog_has_left(v) || obs_check_node(oc, vlog_left(v), false))
+         && (!vlog_has_right(v) || obs_check_node(oc, vlog_right(v), false));
+
+   default:
+      oc->ok = false;
+      return false;
+   }
+}
+
+static bool stmt_is_coexisting_observer(build_index_t *idx, blk_node_t *bn,
+                                        vlog_node_t s)
+{
+   obs_check_ctx_t oc = {
+      .idx        = idx,
+      .bn         = bn,
+      .locals     = hset_new(16),
+      .seen_funcs = hset_new(8),
+      .refs       = AINIT,
+      .funcs      = AINIT,
+      .ok         = true,
+   };
+
+   const vlog_kind_t sk = vlog_kind(s);
+   if (sk == V_ALWAYS) {
+      const unsigned nst = vlog_stmts(s);
+      if (nst == 1 && vlog_kind(vlog_stmt(s, 0)) == V_TIMING) {
+         vlog_node_t t = vlog_stmt(s, 0);
+         if (!vlog_has_value(t) || vlog_kind(vlog_value(t)) != V_EVENT_CONTROL)
+            oc.ok = false;
+         else {
+            obs_check_node(&oc, vlog_value(t), false);
+            for (unsigned i = 0; i < vlog_stmts(t) && oc.ok; i++)
+               obs_check_node(&oc, vlog_stmt(t, i), false);
+         }
+      }
+      else if (vlog_subkind(s) == V_ALWAYS_COMB
+               || vlog_subkind(s) == V_ALWAYS_LATCH) {
+         for (unsigned i = 0; i < nst && oc.ok; i++)
+            obs_check_node(&oc, vlog_stmt(s, i), false);
+      }
+      else if ((vlog_subkind(s) == V_ALWAYS_COMB_DONE
+                || vlog_subkind(s) == V_ALWAYS_LATCH_DONE)
+               && nst == 1 && vlog_kind(vlog_stmt(s, 0)) == V_SEQ_BLOCK) {
+         vlog_node_t sb = vlog_stmt(s, 0);
+         for (unsigned i = 0; i < vlog_decls(sb) && oc.ok; i++) {
+            vlog_node_t ld = vlog_decl(sb, i);
+            if (vlog_kind(ld) == V_VAR_DECL || vlog_kind(ld) == V_LOCAL_DECL) {
+               hset_insert(oc.locals, ld);
+               if (vlog_has_value(ld))
+                  obs_check_node(&oc, vlog_value(ld), false);
+            }
+         }
+         const unsigned sbn = vlog_stmts(sb);
+         for (unsigned i = 0; i < sbn && oc.ok; i++) {
+            vlog_node_t st = vlog_stmt(sb, i);
+            if (i + 1 == sbn && vlog_kind(st) == V_TIMING
+                && vlog_stmts(st) == 0 && vlog_has_value(st)
+                && vlog_kind(vlog_value(st)) == V_EVENT_CONTROL)
+               obs_check_node(&oc, vlog_value(st), false);
+            else
+               obs_check_node(&oc, st, false);
+         }
+      }
+      else
+         oc.ok = false;
+   }
+   else if (sk == V_INITIAL || sk == V_FINAL) {
+      for (unsigned i = 0; i < vlog_stmts(s) && oc.ok; i++)
+         obs_check_node(&oc, vlog_stmt(s, i), false);
+   }
+   else
+      oc.ok = false;
+
+   const bool ok = oc.ok;
+   if (ok) {
+      for (unsigned i = 0; i < oc.refs.count; i++)
+         APUSH(bn->obs_refs, oc.refs.items[i]);
+      for (unsigned i = 0; i < oc.funcs.count; i++) {
+         bool dup = false;
+         for (unsigned j = 0; j < bn->obs_funcs.count; j++) {
+            if (bn->obs_funcs.items[j] == oc.funcs.items[i]) {
+               dup = true;
+               break;
+            }
+         }
+         if (!dup)
+            APUSH(bn->obs_funcs, oc.funcs.items[i]);
+      }
+      APUSH(bn->obs_stmts, s);
+      if (bn->obs_stmt_set == NULL)
+         bn->obs_stmt_set = hset_new(8);
+      hset_insert(bn->obs_stmt_set, s);
+   }
+
+   ACLEAR(oc.refs);
+   ACLEAR(oc.funcs);
+   hset_free(oc.locals);
+   hset_free(oc.seen_funcs);
+   return ok;
+}
+
 static const char *check_rtl_stmt(build_index_t *idx, blk_node_t *bn,
                                   vlog_node_t s, void *proc_id,
                                   hset_t *locals, bool in_func);
@@ -1873,6 +2519,8 @@ static const char *check_rtl_expr(build_index_t *idx, blk_node_t *bn,
    case V_REF:
       if (vlog_has_ref(e)) {
          vlog_node_t d = vlog_ref(e);
+         if (is_synth_sva_decl(canonical_decl(d)))
+            return "sva helper ref";
          if (vlog_kind(d) == V_PARAM_DECL || vlog_kind(d) == V_LOCALPARAM) {
             if (vlog_ranges(d) > 0)
                return "unpacked param";
@@ -2700,6 +3348,35 @@ static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
          break;
 
       case V_VAR_DECL:
+         if (is_synth_sva_decl(d)) {
+            if (vlog_has_value(d)) {
+               obs_check_ctx_t oc = {
+                  .idx        = idx,
+                  .bn         = bn,
+                  .locals     = hset_new(8),
+                  .seen_funcs = hset_new(4),
+                  .refs       = AINIT,
+                  .funcs      = AINIT,
+                  .ok         = true,
+               };
+               obs_check_node(&oc, vlog_value(d), false);
+               const bool ok = oc.ok;
+               if (ok) {
+                  for (unsigned k = 0; k < oc.refs.count; k++)
+                     APUSH(bn->obs_refs, oc.refs.items[k]);
+               }
+               ACLEAR(oc.refs);
+               ACLEAR(oc.funcs);
+               hset_free(oc.locals);
+               hset_free(oc.seen_funcs);
+               if (!ok) {
+                  blk_disqualify(bn, "unsupported sva var init");
+                  return;
+               }
+            }
+            APUSH(bn->obs_sva_decls, d);
+            break;
+         }
          {
             if (decl_is_user_nettype(d)) {
                blk_disqualify(bn, "user/struct net");
@@ -2733,10 +3410,10 @@ static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
       case V_IMPORT_DECL:
       case V_SPECPARAM:
       case V_ATTR_INST:
+      case V_SVA_DECL:
          break;
 
       case V_CLASS_DECL:
-      case V_SVA_DECL:
       case V_DPI_EXPORT:
       case V_IFACE_PORT:
       case V_MODPORT:
@@ -2849,9 +3526,18 @@ static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
          break;
 
       case V_ALWAYS:
+         if (is_synth_sva_proc(s)) {
+            if (!stmt_is_coexisting_observer(idx, bn, s)) {
+               blk_disqualify(bn, "sva helper");
+               return;
+            }
+            break;
+         }
          {
             const char *err = check_always_stmt(idx, bn, s);
             if (err != NULL) {
+               if (stmt_is_coexisting_observer(idx, bn, s))
+                  break;
                blk_disqualify(bn, err);
                return;
             }
@@ -2869,6 +3555,8 @@ static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
                ok = initial_is_pure_const(bn, vlog_stmt(s, j), locals);
             hset_free(locals);
             if (!ok) {
+               if (stmt_is_coexisting_observer(idx, bn, s))
+                  break;
                blk_disqualify(bn, "initial block");
                return;
             }
@@ -2876,6 +3564,8 @@ static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
          break;
 
       case V_FINAL:
+         if (stmt_is_coexisting_observer(idx, bn, s))
+            break;
          blk_disqualify(bn, "final block");
          return;
       case V_SPECIFY:
@@ -9014,6 +9704,8 @@ static void populate_block_nets(flat_ctx_t *fc, blk_node_t *bn,
       const vlog_kind_t dk = vlog_kind(d);
       if (dk != V_NET_DECL && dk != V_VAR_DECL)
          continue;
+      if (is_synth_sva_decl(d))
+         continue;
 
       uint32_t w = 1, md = 0;
       int64_t mlo = 0;
@@ -9831,6 +10523,8 @@ static void lower_block_body(flat_ctx_t *fc, blk_node_t *bn)
    const unsigned nstmts = vlog_stmts(body);
    for (unsigned i = 0; i < nstmts; i++) {
       vlog_node_t s = vlog_stmt(body, i);
+      if (bn->obs_stmt_set != NULL && hset_contains(bn->obs_stmt_set, s))
+         continue;
       if (vlog_kind(s) == V_INITIAL) {
          ident_t pkg_name = NULL;
          if (is_scope_init_initial(s, &pkg_name)) {
@@ -9855,6 +10549,8 @@ static void lower_block_body(flat_ctx_t *fc, blk_node_t *bn)
    // Statements
    for (unsigned i = 0; i < nstmts; i++) {
       vlog_node_t s = vlog_stmt(body, i);
+      if (bn->obs_stmt_set != NULL && hset_contains(bn->obs_stmt_set, s))
+         continue;
       switch (vlog_kind(s)) {
       case V_INST_LIST:
       case V_GEN_BLOCK:
@@ -10598,6 +11294,70 @@ static void wire_cutout_children(flat_ctx_t *fc, blk_node_t *root_bn,
    }
 }
 
+static void collect_obs_blocks_walk(core_region_t *r, blk_node_t *bn,
+                                    hset_t *need_obs)
+{
+   if (bn->region_id != r->id)
+      return;
+   if (bn->obs_stmts.count > 0 || bn->obs_sva_decls.count > 0) {
+      hset_insert(need_obs, bn);
+      if (bn->is_gen) {
+         for (blk_node_t *anc = bn->parent;
+              anc != NULL && anc->region_id == r->id; anc = anc->parent) {
+            hset_insert(need_obs, anc);
+            if (!anc->is_gen)
+               break;
+         }
+      }
+   }
+   for (unsigned i = 0; i < bn->children.count; i++)
+      collect_obs_blocks_walk(r, bn->children.items[i], need_obs);
+}
+
+static void emit_obs_blocks_walk(core_region_t *r, blk_node_t *root_bn,
+                                 blk_node_t *bn, hset_t *need_obs)
+{
+   if (bn->region_id != r->id)
+      return;
+   if (hset_contains(need_obs, bn)) {
+      if (bn != root_bn) {
+         add_cutout_shell(r, bn->block);
+         for (blk_node_t *anc = bn->parent;
+              anc != NULL && anc != root_bn; anc = anc->parent)
+            add_cutout_shell(r, anc->block);
+      }
+      core_obs_block_t ob = {
+         .block     = bn->block,
+         .hier_name = bn->hier_name,
+         .is_gen    = bn->is_gen,
+      };
+      if (bn->is_gen && bn->parent != NULL)
+         ob.parent_obs_unit = ident_prefix(bn->parent->hier_name,
+                                           ident_new("$core_obs"), '$');
+      for (unsigned i = 0; i < bn->obs_stmts.count; i++)
+         APUSH(ob.stmts, bn->obs_stmts.items[i]);
+      for (unsigned i = 0; i < bn->obs_sva_decls.count; i++)
+         APUSH(ob.sva_decls, bn->obs_sva_decls.items[i]);
+      for (unsigned i = 0; i < bn->obs_funcs.count; i++)
+         APUSH(ob.funcs, bn->obs_funcs.items[i]);
+      for (unsigned mi = 0; mi < r->mat_nets.count; mi++) {
+         if (r->mat_nets.items[mi].block == bn->block)
+            APUSH(ob.mat_indices, mi);
+      }
+      APUSH(r->obs_blocks, ob);
+   }
+   for (unsigned i = 0; i < bn->children.count; i++)
+      emit_obs_blocks_walk(r, root_bn, bn->children.items[i], need_obs);
+}
+
+static void wire_observer_blocks(core_region_t *r, blk_node_t *root_bn)
+{
+   hset_t *need_obs = hset_new(16);
+   collect_obs_blocks_walk(r, root_bn, need_obs);
+   emit_obs_blocks_walk(r, root_bn, root_bn, need_obs);
+   hset_free(need_obs);
+}
+
 static core_region_t *flatten_region(build_index_t *idx, blk_node_t *root_bn,
                                      int32_t region_id)
 {
@@ -10636,6 +11396,9 @@ static core_region_t *flatten_region(build_index_t *idx, blk_node_t *root_bn,
 
    // 2b. Wire ineligible cut-out child instances as boundary I/O / passthroughs
    wire_cutout_children(&fc, root_bn, root_bn);
+
+   // 2c. Wire coexisting read-only observer blocks & their ancestor shells
+   wire_observer_blocks(r, root_bn);
 
    // 3. Lower non-collapsed V_PORT_MAPs as continuous assignments
    for (unsigned i = 0; i < fc.port_assigns.count; i++) {
@@ -11004,6 +11767,22 @@ core_design_t *svcore_build_regions(tree_t top)
       }
    }
 
+   // Mark nets read by coexisting read-only observer processes as MATERIALISED
+   for (unsigned i = 0; i < idx.all_blocks.count; i++) {
+      const blk_node_t *bn = idx.all_blocks.items[i];
+      if (bn->region_id < 0 || bn->obs_refs.count == 0)
+         continue;
+      for (unsigned j = 0; j < bn->obs_refs.count; j++) {
+         const obs_ref_t ref = bn->obs_refs.items[j];
+         if (ref.owner != NULL && ref.owner->region_id >= 0
+             && ref.decl != NULL) {
+            if (ref.owner->mat_decls == NULL)
+               ref.owner->mat_decls = hset_new(8);
+            hset_insert(ref.owner->mat_decls, ref.decl);
+         }
+      }
+   }
+
    // Phase 3: Flatten each region into a word-level 4-state DFG
    design = xcalloc(sizeof(core_design_t));
    design->top = top;
@@ -11044,6 +11823,11 @@ core_design_t *svcore_build_regions(tree_t top)
       if (bn->ext_wr_decls != NULL) hset_free(bn->ext_wr_decls);
       if (bn->forced_decls != NULL) hset_free(bn->forced_decls);
       if (bn->inout_passthru_ports != NULL) hset_free(bn->inout_passthru_ports);
+      ACLEAR(bn->obs_stmts);
+      if (bn->obs_stmt_set != NULL) hset_free(bn->obs_stmt_set);
+      ACLEAR(bn->obs_sva_decls);
+      ACLEAR(bn->obs_refs);
+      ACLEAR(bn->obs_funcs);
       free(bn);
    }
    ACLEAR(idx.all_blocks);

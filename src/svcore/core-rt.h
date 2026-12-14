@@ -64,6 +64,8 @@ void *x_svcore_find_region(const char *root_name, size_t len);
 void *x_svcore_register_shell(void);
 void x_svcore_get_passthrough(void *reg_ptr, uint32_t idx,
                               sig_shared_t **ss_out, int32_t *off_out);
+void x_svcore_get_mat(void *reg_ptr, uint32_t idx,
+                      sig_shared_t **ss_out, int32_t *off_out);
 
 // Scope & hierarchical reference queries (reheat.c, ename.c)
 bool rt_svcore_is_root_scope(rt_model_t *m, rt_scope_t *s);

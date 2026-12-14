@@ -56996,9 +56996,207 @@ static mir_value_t vlog_lower_core_mat_signal(vlog_gen_t *g, tree_t block,
    return sig;
 }
 
+static ident_t vlog_lower_core_obs_instance(mir_context_t *mc, tree_t b,
+                                            vlog_node_t body, ident_t qual,
+                                            const core_obs_block_t *obs,
+                                            const core_region_t *r)
+{
+   ident_t inst_name = ident_prefix(qual, ident_new("$core_obs"), '$');
+   if (mir_contains_unit(mc, inst_name))
+      return inst_name;
+
+   mir_shape_t *pshape = obs->parent_obs_unit != NULL
+      ? mir_get_shape(mc, obs->parent_obs_unit) : NULL;
+   mir_unit_t *imu = mir_unit_new(mc, inst_name, vlog_to_object(body),
+                                  MIR_UNIT_INSTANCE, pshape);
+
+   vlog_gen_t og = {
+      .mu        = imu,
+      .mir       = mc,
+      .two_state = opt_get_int(OPT_TWO_STATE) == TWO_STATE_ALL,
+   };
+
+   mir_type_t t_offset = mir_offset_type(imu);
+   mir_type_t t_byte = mir_int_type(imu, 0, 255);
+   mir_type_t t_ptr = mir_pointer_type(imu, t_byte);
+
+   mir_value_t reg_p = mir_add_param(imu, t_ptr, MIR_NULL_STAMP,
+                                     ident_new("$reg"));
+
+   const int vlog_ndecls = vlog_decls(body);
+   if (vlog_kind(body) == V_INST_BODY && (vlog_flags(body) & VLOG_F_GEN_SHARED)) {
+      vlog_node_t d = vlog_decl(body, vlog_ndecls - 1);
+      assert(vlog_kind(d) == V_GENVAR_DECL);
+      const type_info_t *ti = vlog_type_info(&og, vlog_type(d));
+      mir_value_t p = mir_add_param(imu, ti->type, MIR_NULL_STAMP,
+                                    vlog_ident(d));
+      mir_value_t var = mir_add_var(imu, ti->type, MIR_NULL_STAMP,
+                                    vlog_ident(d), 0);
+      mir_build_store(imu, var, p);
+      mir_put_object(imu, d, var);
+   }
+   else if (vlog_kind(body) == V_INST_BODY
+            && (vlog_flags(body) & VLOG_F_PARAM_SHARED)) {
+      for (int i = 0; i < vlog_ndecls; i++) {
+         vlog_node_t d = vlog_decl(body, i);
+         if (vlog_kind(d) != V_LOCALPARAM
+             || !(vlog_flags(d) & VLOG_F_RUNTIME_PARAM))
+            continue;
+         const type_info_t *ti = vlog_type_info(&og, vlog_type(d));
+         mir_value_t p = mir_add_param(imu, ti->type, MIR_NULL_STAMP,
+                                       vlog_ident(d));
+         mir_value_t var = mir_add_var(imu, ti->type, MIR_NULL_STAMP,
+                                       vlog_ident(d), 0);
+         mir_build_store(imu, var, p);
+         mir_put_object(imu, d, var);
+      }
+   }
+
+   hash_t *port_map = hash_new(16);
+   const int nports = vlog_kind(body) == V_INST_BODY ? vlog_ports(body) : 0;
+   for (int i = 0; i < nports; i++) {
+      vlog_node_t p = vlog_ref(vlog_port(body, i));
+      if (vlog_kind(p) == V_PORT_DECL && vlog_has_ref(p))
+         hash_put(port_map, vlog_ref(p), p);
+   }
+
+   for (unsigned i = 0; i < obs->mat_indices.count; i++) {
+      const uint32_t mi = obs->mat_indices.items[i];
+      const core_mat_t *cm = &(r->mat_nets.items[mi]);
+      const type_info_t *ti = vlog_type_info(&og, vlog_type(cm->decl));
+      mir_type_t t_sig = vlog_signal_type(&og, cm->decl, ti);
+      mir_value_t gm_args[] = {
+         reg_p,
+         mir_const(imu, t_offset, (int64_t)mi),
+      };
+      mir_value_t sig = mir_build_fcall(imu, ident_new("__svcore_get_mat"),
+                                        t_sig, MIR_NULL_STAMP,
+                                        gm_args, ARRAY_LEN(gm_args));
+      mir_value_t var = mir_add_var(imu, t_sig, MIR_NULL_STAMP,
+                                    vlog_ident(cm->decl), MIR_VAR_SIGNAL);
+      mir_build_store(imu, var, sig);
+      mir_put_object(imu, cm->decl, var);
+      vlog_node_t port = hash_get(port_map, cm->decl);
+      if (port != NULL)
+         mir_put_object(imu, port, var);
+   }
+   hash_free(port_map);
+
+   if (obs->sva_decls.count > 0) {
+      hash_t *wrap_map = hash_new(16);
+      const int bdecls = tree_decls(b);
+      for (int i = 1; i < bdecls; i++) {
+         tree_t td = tree_decl(b, i);
+         if (tree_kind(td) == T_VERILOG)
+            hash_put(wrap_map, tree_vlog(td), td);
+      }
+      for (unsigned i = 0; i < obs->sva_decls.count; i++) {
+         vlog_node_t d = obs->sva_decls.items[i];
+         tree_t wrap = hash_get(wrap_map, d) ?: b;
+         vlog_lower_var_decl_ex(&og, d, wrap, SIG_F_INIT_EVENT, false);
+      }
+      hash_free(wrap_map);
+   }
+
+   for (unsigned i = 0; i < obs->funcs.count; i++) {
+      vlog_node_t f = obs->funcs.items[i];
+      ident_t fsym = ident_prefix(vlog_ident2(f), vlog_ident(f), '.');
+      if (!mir_contains_unit(mc, fsym))
+         mir_defer(mc, fsym, inst_name, MIR_UNIT_FUNCTION,
+                   vlog_lower_func_decl, vlog_to_object(f));
+   }
+
+   if (obs->stmts.count > 0) {
+      mir_value_t self = mir_build_context_upref(imu, 0);
+      hset_t *obs_set = hset_new(MAX(8u, obs->stmts.count * 2));
+      for (unsigned i = 0; i < obs->stmts.count; i++)
+         hset_insert(obs_set, obs->stmts.items[i]);
+
+      const int nstmts = tree_stmts(b);
+      for (int i = 0; i < nstmts; i++) {
+         tree_t wrap = tree_stmt(b, i);
+         if (tree_kind(wrap) != T_VERILOG)
+            continue;
+         vlog_node_t s = tree_vlog(wrap);
+         if (!hset_contains(obs_set, s))
+            continue;
+         ident_t sym = ident_prefix(inst_name, vlog_ident(s), '.');
+         mir_defer(mc, sym, inst_name, MIR_UNIT_PROCESS,
+                   vlog_lower_deferred, vlog_to_object(s));
+         mir_value_t cargs[] = { self };
+         mir_value_t closure = mir_build_closure(imu, sym, t_offset, cargs, 1);
+         mir_value_t locus = mir_build_debug_locus(imu, tree_to_object(wrap));
+         mir_build_process_init(imu, closure, locus);
+      }
+      hset_free(obs_set);
+   }
+
+   mir_build_return(imu, MIR_NULL_VALUE);
+   vlog_lower_cleanup(&og);
+   mir_optimise(imu, MIR_PASS_O1);
+   mir_put_unit(mc, imu);
+   return inst_name;
+}
+
+static mir_value_t vlog_emit_core_obs_init(vlog_gen_t *g, tree_t b,
+                                           vlog_node_t body, ident_t qual,
+                                           const core_obs_block_t *obs,
+                                           const core_region_t *r,
+                                           mir_value_t reg,
+                                           mir_value_t parent_ctx)
+{
+   mir_unit_t *mu = g->mu;
+   ident_t inst_name = vlog_lower_core_obs_instance(g->mir, b, body, qual,
+                                                    obs, r);
+
+   const int extra = (vlog_kind(body) == V_INST_BODY
+                      && (vlog_flags(body) & VLOG_F_PARAM_SHARED))
+      ? tree_genmaps(b) / 2 : 1;
+   mir_value_t *args LOCAL = xmalloc_array(extra + 4, sizeof(mir_value_t));
+   int nargs = 0;
+
+   if (mir_is_null(parent_ctx))
+      args[nargs++] = mir_build_null(mu, mir_context_type(mu, inst_name));
+   else
+      args[nargs++] = parent_ctx;
+
+   args[nargs++] = reg;
+
+   const int vlog_ndecls = vlog_decls(body);
+   if (vlog_kind(body) == V_INST_BODY && (vlog_flags(body) & VLOG_F_GEN_SHARED)) {
+      assert(tree_genmaps(b) == 1);
+      const int64_t index = tree_ival(tree_value(tree_genmap(b, 0)));
+      vlog_node_t d = vlog_decl(body, vlog_ndecls - 1);
+      const type_info_t *ti = vlog_type_info(g, vlog_type(d));
+      args[nargs++] = mir_const_vec(mu, ti->type, (uint32_t)index, 0);
+   }
+   else if (vlog_kind(body) == V_INST_BODY
+            && (vlog_flags(body) & VLOG_F_PARAM_SHARED)) {
+      int gp = 0;
+      for (int i = 0; i < vlog_ndecls; i++) {
+         vlog_node_t d = vlog_decl(body, i);
+         if (vlog_kind(d) != V_LOCALPARAM
+             || !(vlog_flags(d) & VLOG_F_RUNTIME_PARAM))
+            continue;
+         assert(gp + 1 < tree_genmaps(b));
+         uint64_t abits = (uint64_t)tree_ival(tree_value(tree_genmap(b, gp)));
+         uint64_t bbits = (uint64_t)tree_ival(tree_value(tree_genmap(b, gp + 1)));
+         gp += 2;
+         const type_info_t *ti = vlog_type_info(g, vlog_type(d));
+         if (mir_get_class(mu, ti->type) == MIR_TYPE_VEC2) {
+            abits &= ~bbits;
+            bbits = 0;
+         }
+         args[nargs++] = mir_const_vec(mu, ti->type, abits, bbits);
+      }
+   }
+
+   return mir_build_instance_init(mu, inst_name, args, nargs);
+}
+
 static void vlog_lower_core_region_root(vlog_gen_t *g, const core_region_t *r,
                                         tree_t root_block, vlog_node_t body,
-                                        mir_value_t resfn)
+                                        ident_t qual, mir_value_t resfn)
 {
    mir_unit_t *mu = g->mu;
    mir_type_t t_offset = mir_offset_type(mu);
@@ -57118,6 +57316,32 @@ static void vlog_lower_core_region_root(vlog_gen_t *g, const core_region_t *r,
          }
       }
 
+      if (mir_is_null(sig) && !cm->is_mem && !cm->is_scalarised) {
+         // Reuse a root primary input port directly when aliased with matching
+         // type (e.g. clk_i read by child SVA/observer processes)
+         int32_t cur_nid = cm->raw_nid;
+         while (r->nets.items[cur_nid].alias_to >= 0)
+            cur_nid = r->nets.items[cur_nid].alias_to;
+         const core_net_t *cnet = &(r->nets.items[cur_nid]);
+         if ((cnet->flags & CORE_NET_INPUT) && !(cnet->flags & CORE_NET_WRITABLE)) {
+            for (unsigned k = 0; k < r->inputs.count; k++) {
+               if (r->inputs.items[k] == cur_nid
+                   && r->input_ports.items[k] != NULL) {
+                  int hops = 0;
+                  mir_value_t psig = mir_search_object(mu, r->input_ports.items[k],
+                                                       &hops);
+                  if (!mir_is_null(psig) && hops == 0) {
+                     const type_info_t *ti = vlog_type_info(g, vlog_type(cm->decl));
+                     mir_type_t want = vlog_signal_type(g, cm->decl, ti);
+                     if (mir_equals(mir_get_type(mu, psig), want))
+                        sig = psig;
+                  }
+                  break;
+               }
+            }
+         }
+      }
+
       if (mir_is_null(sig))
          sig = vlog_lower_core_mat_signal(g, cm->block, cm->decl, resfn);
 
@@ -57133,6 +57357,16 @@ static void vlog_lower_core_region_root(vlog_gen_t *g, const core_region_t *r,
       mir_build_consume(mu, res);
    }
 
+   const core_obs_block_t *root_obs = svcore_find_obs_block(root_block, NULL);
+   if (root_obs != NULL) {
+      mir_value_t inst = vlog_emit_core_obs_init(g, root_block, body, qual,
+                                                 root_obs, r, reg,
+                                                 MIR_NULL_VALUE);
+      mir_set_result(mu, mir_get_type(mu, inst));
+      mir_build_return(mu, inst);
+      return;
+   }
+
    mir_set_result(mu, t_ptr);
    mir_build_return(mu, reg);
 }
@@ -57145,13 +57379,57 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
    ident_t qual = tree_ident(hier);
 
    if (!sv_elab_only && svcore_is_cutout_shell(b)) {
+      core_region_t *obs_r = NULL;
+      const core_obs_block_t *obs = svcore_find_obs_block(b, &obs_r);
+      if (obs == NULL) {
+         mir_unit_t *mu = mir_unit_new(mc, qual, tree_to_object(b),
+                                       MIR_UNIT_FUNCTION, NULL);
+         mir_type_t t_ptr = mir_pointer_type(mu, mir_int_type(mu, 0, 255));
+         mir_value_t res = mir_build_fcall(mu, ident_new("__svcore_register_shell"),
+                                           t_ptr, MIR_NULL_STAMP, NULL, 0);
+         mir_set_result(mu, t_ptr);
+         mir_build_return(mu, res);
+         mir_optimise(mu, MIR_PASS_O1);
+         mir_put_unit(mc, mu);
+         return;
+      }
+
+      mir_shape_t *pshape = obs->parent_obs_unit != NULL
+         ? mir_get_shape(mc, obs->parent_obs_unit) : NULL;
       mir_unit_t *mu = mir_unit_new(mc, qual, tree_to_object(b),
-                                    MIR_UNIT_FUNCTION, NULL);
+                                    MIR_UNIT_FUNCTION, pshape);
+      mir_value_t pctx = MIR_NULL_VALUE;
+      if (pshape != NULL)
+         pctx = mir_add_param(mu, mir_context_type(mu, obs->parent_obs_unit),
+                              MIR_NULL_STAMP, ident_new("context"));
+
+      mir_type_t t_offset = mir_offset_type(mu);
       mir_type_t t_ptr = mir_pointer_type(mu, mir_int_type(mu, 0, 255));
-      mir_value_t res = mir_build_fcall(mu, ident_new("__svcore_register_shell"),
-                                        t_ptr, MIR_NULL_STAMP, NULL, 0);
-      mir_set_result(mu, t_ptr);
-      mir_build_return(mu, res);
+      mir_value_t sh = mir_build_fcall(mu, ident_new("__svcore_register_shell"),
+                                       t_ptr, MIR_NULL_STAMP, NULL, 0);
+      mir_build_consume(mu, sh);
+
+      mir_value_t rstr = mir_build_address_of(
+         mu, mir_const_string(mu, istr(obs_r->root_name)));
+      mir_value_t f_args[] = {
+         rstr,
+         mir_const(mu, t_offset, (int64_t)ident_len(obs_r->root_name)),
+      };
+      mir_value_t reg = mir_build_fcall(mu, ident_new("__svcore_find_region"),
+                                        t_ptr, MIR_NULL_STAMP,
+                                        f_args, ARRAY_LEN(f_args));
+
+      vlog_gen_t sg = {
+         .mu        = mu,
+         .mir       = mc,
+         .two_state = opt_get_int(OPT_TWO_STATE) == TWO_STATE_ALL,
+      };
+      vlog_node_t sbody = tree_vlog(tree_ref(hier));
+      mir_value_t inst = vlog_emit_core_obs_init(&sg, b, sbody, qual,
+                                                 obs, obs_r, reg, pctx);
+      mir_set_result(mu, mir_get_type(mu, inst));
+      mir_build_return(mu, inst);
+      vlog_lower_cleanup(&sg);
       mir_optimise(mu, MIR_PASS_O1);
       mir_put_unit(mc, mu);
       return;
@@ -57603,7 +57881,7 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
 
    core_region_t *core_r = sv_elab_only ? NULL : svcore_find_region_by_root(b);
    if (core_r != NULL) {
-      vlog_lower_core_region_root(&g, core_r, b, body, resfn);
+      vlog_lower_core_region_root(&g, core_r, b, body, qual, resfn);
       ACLEAR(path_ports);
       vlog_lower_cleanup(&g);
       hash_free(map);

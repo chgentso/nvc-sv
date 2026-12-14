@@ -6329,6 +6329,232 @@ START_TEST(test_svcore_cutout_under_vhdl_parent)
 }
 END_TEST
 
+START_TEST(test_svcore_coexisting_observers_and_sva)
+{
+   const char *src =
+      "module obs_leaf #(parameter int W = 8) (\n"
+      "  input  logic         clk,\n"
+      "  input  logic         rst_n,\n"
+      "  input  logic         req,\n"
+      "  input  logic [W-1:0] din,\n"
+      "  output logic         ack,\n"
+      "  output logic [W-1:0] q\n"
+      ");\n"
+      "  initial assert (W == 8) else $fatal(1, \"bad W\");\n"
+      "  logic [W-1:0] comb_v;\n"
+      "  assign comb_v = din + 8'd1;\n"
+      "  always_ff @(posedge clk or negedge rst_n) begin\n"
+      "    if (!rst_n) begin\n"
+      "      ack <= 1'b0;\n"
+      "      q   <= '0;\n"
+      "    end else begin\n"
+      "      ack <= req;\n"
+      "      q   <= comb_v;\n"
+      "    end\n"
+      "  end\n"
+      "  // Coexisting read-only $warning observer reading FF + comb\n"
+      "  always @(posedge clk) begin\n"
+      "    if (rst_n && comb_v == 8'h21)\n"
+      "      $warning(\"obs_leaf saw comb_v=0x21 q=%0h\", q);\n"
+      "  end\n"
+      "  // Coexisting concurrent SVA assertion with disable iff + |=>\n"
+      "  property p_req_ack;\n"
+      "    @(posedge clk) disable iff (!rst_n)\n"
+      "    req |=> ack;\n"
+      "  endproperty\n"
+      "  a_req_ack: assert property (p_req_ack);\n"
+      "  c_req_ack: cover property (p_req_ack);\n"
+      "  // Coexisting $past assertion (triggers once when din == 8'h55)\n"
+      "  a_not_55: assert property (@(posedge clk) disable iff (!rst_n)\n"
+      "                             (din != 8'h55)) else $warning(\"sva_hit_55\");\n"
+      "endmodule\n"
+      "module obs_dut (\n"
+      "  input  logic       clk,\n"
+      "  input  logic       rst_n,\n"
+      "  input  logic       req,\n"
+      "  input  logic [7:0] din,\n"
+      "  output logic       ack,\n"
+      "  output logic [7:0] dout\n"
+      ");\n"
+      "  logic [7:0] leaf_q;\n"
+      "  obs_leaf #(.W(8)) u_leaf (\n"
+      "    .clk(clk), .rst_n(rst_n), .req(req), .din(din),\n"
+      "    .ack(ack), .q(leaf_q)\n"
+      "  );\n"
+      "  logic [7:0] stage2;\n"
+      "  always_ff @(posedge clk or negedge rst_n) begin\n"
+      "    if (!rst_n) stage2 <= 8'd0;\n"
+      "    else        stage2 <= leaf_q ^ 8'h0f;\n"
+      "  end\n"
+      "  assign dout = stage2;\n"
+      "  // Generate-block observer reading enclosing module signal\n"
+      "  genvar g;\n"
+      "  generate\n"
+      "    for (g = 0; g < 2; g = g + 1) begin : gen_chk\n"
+      "      always @(posedge clk) begin\n"
+      "        if (rst_n && g == 1 && stage2 == 8'h2e)\n"
+      "          $warning(\"gen_chk[%0d] saw stage2=0x2e\", g);\n"
+      "      end\n"
+      "    end\n"
+      "  endgenerate\n"
+      "  // Immediate assert in always_comb observer\n"
+      "  always_comb begin\n"
+      "    if (rst_n)\n"
+      "      assert (din !== 8'hfe) else $warning(\"comb_imm_fe\");\n"
+      "  end\n"
+      "endmodule\n"
+      "module top_obs_sva;\n"
+      "  logic clk = 0, rst_n = 0, req = 0;\n"
+      "  logic [7:0] din = 8'h00;\n"
+      "  logic ack;\n"
+      "  logic [7:0] dout;\n"
+      "  logic [7:0] err_cnt = 0;\n"
+      "  logic done = 0;\n"
+      "  obs_dut u_dut(.*);\n"
+      "  initial begin\n"
+      "    #5; clk = 1; #5; clk = 0;\n"
+      "    rst_n = 1; req = 1; din = 8'h20; // comb_v=0x21 -> obs_leaf warn #1\n"
+      "    #5; clk = 1; #5; clk = 0;\n"
+      "    if (ack !== 1'b1) err_cnt = err_cnt + 1;\n"
+      "    req = 0; din = 8'h10;\n"
+      "    #5; clk = 1; #5; clk = 0;\n"
+      "    // stage2 = 0x21 ^ 0x0f = 0x2e -> gen_chk[1] warns on next posedge\n"
+      "    if (dout !== 8'h2e) err_cnt = err_cnt + 1;\n"
+      "    din = 8'h55; // triggers SVA a_not_55 fail action warning #3\n"
+      "    #5; clk = 1; #5; clk = 0;\n"
+      "    din = 8'hfe; // triggers comb_imm_fe warning #4\n"
+      "    #2; din = 8'h01;\n"
+      "    #5; clk = 1; #5; clk = 0;\n"
+      "    done = 1;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast = opt_get_int(OPT_ISLAND_FAST);
+   const char *saved_mir = getenv("NVC_ELAB_MIR");
+   char *saved_mir_copy LOCAL = saved_mir ? xstrdup(saved_mir) : NULL;
+
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+   opt_set_int(OPT_ISLAND_FAST, 1);
+   unsetenv("NVC_ELAB_MIR");
+
+   char workdir[128], libspec[160];
+   checked_sprintf(workdir, sizeof(workdir), "svcore_obs_sva_%d", (int)getpid());
+   checked_sprintf(libspec, sizeof(libspec), "OBSWORK:%s", workdir);
+
+   lib_t saved_work = lib_work();
+   lib_t wlib = lib_new(libspec);
+   lib_set_work(wlib);
+
+   svcore_reset();
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, strlen(src), loc_file_ref("test_obs_sva.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t m;
+   while ((m = vlog_parse()) != NULL) {
+      lib_put_vlog(wlib, m);
+      vlog_check(m);
+      fail_if_errors();
+      vlog_simp(m);
+   }
+   lib_save(wlib);
+
+   ident_t qual = ident_prefix(lib_name(wlib), ident_new("top_obs_sva"), '.');
+   object_t *top_obj = lib_get_generic(wlib, qual, NULL);
+   ck_assert_ptr_nonnull(top_obj);
+
+   mir_context_t *mc0 = mir_context_new();
+   unit_registry_t *ur0 = unit_registry_new(mc0);
+   jit_t *j0 = jit_new(ur0, mc0);
+   rt_model_t *m0 = model_new(j0, NULL);
+
+   object_t *tops[1] = { top_obj };
+   tree_t e = elab(tops, 1, j0, ur0, mc0, NULL, NULL, m0);
+   ck_assert_ptr_nonnull(e);
+   fail_if_errors();
+
+   // Entire obs_dut + obs_leaf + gen_chk absorbed into 1 active core region!
+   core_design_t *d0 = svcore_get_design();
+   ck_assert_ptr_nonnull(d0);
+   ck_assert_uint_eq(d0->regions.count, 1);
+   core_region_t *r0 = d0->regions.items[0];
+   ck_assert(svcore_region_is_active(r0));
+   ck_assert_uint_eq(r0->cutouts.count, 0);
+   ck_assert_uint_ge(r0->obs_blocks.count, 3);
+
+   lib_put(wlib, e);
+   lib_save(wlib);
+   ck_assert(mir_persist_write(wlib, e, mc0));
+
+   model_free(m0);
+   jit_free(j0);
+   unit_registry_free(ur0);
+   mir_context_free(mc0);
+   vlog_lower_forget_context();
+   svcore_reset();
+
+   for (int pass = 0; pass < 2; pass++) {
+      if (pass == 0)
+         unsetenv("NVC_ELAB_MIR");
+      else
+         setenv("NVC_ELAB_MIR", "0", 1);
+
+      reset_error_count();
+
+      mir_context_t *mc1 = mir_context_new();
+      unit_registry_t *ur1 = unit_registry_new(mc1);
+      jit_t *j1 = jit_new(ur1, mc1);
+      vpi_context_t *vpi1 = vpi_context_new();
+      rt_model_t *m1 = model_new(j1, NULL);
+
+      reheat(e, ur1, mc1, NULL, m1);
+      fail_if_errors();
+
+      mir_persist_stats_t pstats = {};
+      mir_persist_get_stats(mc1, &pstats);
+      if (pass == 0)
+         ck_assert(pstats.loaded);
+      else
+         ck_assert(!pstats.loaded);
+
+      vpi_context_initialise(vpi1, e, m1, j1, 0, NULL);
+      model_reset(m1);
+      model_run(m1, UINT64_MAX);
+      ck_assert_int_eq(error_count(), 0);
+      // 4 exact warnings: obs_leaf comb_v=0x21, gen_chk[1] stage2=0x2e,
+      // SVA a_not_55 on din=0x55, and comb_imm_fe on din=0xfe
+      ck_assert_int_eq(diag_count(DIAG_WARN), 4);
+
+      tree_t top_blk = tree_stmt(e, 0);
+      ck_assert_uint_eq(read_u8_signal(m1, top_blk, "done"), 1);
+      ck_assert_uint_eq(read_u8_signal(m1, top_blk, "err_cnt"), 0);
+
+      model_free(m1);
+      vpi_context_free(vpi1);
+      jit_free(j1);
+      unit_registry_free(ur1);
+      mir_context_free(mc1);
+      vlog_lower_forget_context();
+      svcore_reset();
+   }
+
+   lib_set_work(saved_work);
+   lib_destroy(wlib);
+   lib_free(wlib);
+
+   if (saved_mir_copy != NULL)
+      setenv("NVC_ELAB_MIR", saved_mir_copy, 1);
+   else
+      unsetenv("NVC_ELAB_MIR");
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -6378,6 +6604,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_dynamic_step_mask_over256);
    tcase_add_test(tc, test_svcore_disqualify_unpacked_param_fcall_nettype);
    tcase_add_test(tc, test_svcore_cutout_under_vhdl_parent);
+   tcase_add_test(tc, test_svcore_coexisting_observers_and_sva);
    suite_add_tcase(s, tc);
 
    return s;

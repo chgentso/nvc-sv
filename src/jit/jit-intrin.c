@@ -5285,6 +5285,16 @@ static void svcore_get_passthrough(jit_func_t *func, jit_anchor_t *caller,
    args[1].integer = off;
 }
 
+static void svcore_get_mat(jit_func_t *func, jit_anchor_t *caller,
+                           jit_scalar_t *args, tlab_t *tlab)
+{
+   sig_shared_t *ss = NULL;
+   int32_t off = 0;
+   x_svcore_get_mat(args[0].pointer, (uint32_t)args[1].integer, &ss, &off);
+   args[0].pointer = ss;
+   args[1].integer = off;
+}
+
 static void path_stage_new(jit_func_t *func, jit_anchor_t *caller,
                            jit_scalar_t *args, tlab_t *tlab)
 {
@@ -7673,7 +7683,7 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       svsim_nba_delay_i = NULL,
       svcore_register_i = NULL, svcore_bind_i = NULL,
       svcore_find_region_i = NULL, svcore_register_shell_i = NULL,
-      svcore_get_passthrough_i = NULL,
+      svcore_get_passthrough_i = NULL, svcore_get_mat_i = NULL,
       path_stage_new_i = NULL, path_stage_add_src_i = NULL,
       path_stage_add_dst_i = NULL, path_stage_set_cond_i = NULL,
       path_stage_finish_i = NULL,
@@ -7753,6 +7763,7 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
          svcore_find_region_i     = ident_new("__svcore_find_region");
          svcore_register_shell_i  = ident_new("__svcore_register_shell");
          svcore_get_passthrough_i = ident_new("__svcore_get_passthrough");
+         svcore_get_mat_i         = ident_new("__svcore_get_mat");
          path_stage_new_i      = ident_new("__nvc_path_stage_new");
          path_stage_add_src_i  = ident_new("__nvc_path_stage_add_src");
          path_stage_add_dst_i  = ident_new("__nvc_path_stage_add_dst");
@@ -7846,6 +7857,8 @@ jit_entry_fn_t jit_bind_intrinsic(ident_t name)
       return svcore_register_shell;
    else if (name == svcore_get_passthrough_i)
       return svcore_get_passthrough;
+   else if (name == svcore_get_mat_i)
+      return svcore_get_mat;
    else if (name == path_stage_new_i)
       return path_stage_new;
    else if (name == path_stage_add_src_i)

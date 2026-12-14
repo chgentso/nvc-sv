@@ -1337,7 +1337,8 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       .step_mask_words = smw,
       .xmask_words     = xmw,
       .n_passthroughs  = r->passthroughs.count,
-      .has_cutouts    = r->cutouts.count > 0 ? 1u : 0u,
+      .has_cutouts    = (r->cutouts.count > 0 || r->cutout_shells.count > 0)
+                           ? 1u : 0u,
       .n_ext_inputs   = ext_inputs.count,
    };
 
@@ -3514,10 +3515,20 @@ static bool publish_region_outputs(rt_model_t *m, core_rt_region_t *reg,
          || (dm->flags & CORE_MAT_TWO_STATE) != 0;
 
       if (dm->nelems == 1 && !(dm->flags & CORE_MAT_IS_MEM)) {
+         if (dm->prod_kind == CORE_PROD_INPUT
+             && dm->prod_idx < d->hdr->n_inputs
+             && sig == reg->in_sigs[dm->prod_idx].sig
+             && base_off == reg->in_sigs[dm->prod_idx].offset)
+            continue;
          if (publish_ab_to_signal(m, sig, base_off,
                                   reg->state_a + dm->slot,
                                   reg->state_b + dm->slot,
                                   dm->width, dm->nwords, ts)) {
+            if (unlikely(reg->mgr->in_reset)
+                && dm->prod_kind != CORE_PROD_FF
+                && dm->prod_kind != CORE_PROD_MEM)
+               model_svsim_init_event(m, sig, (uint32_t)base_off,
+                                      (int32_t)dm->width);
             reg->st_out_publishes++;
             any = true;
          }
@@ -4016,6 +4027,16 @@ void x_svcore_get_passthrough(void *reg_ptr, uint32_t idx,
    assert(idx < reg->d.hdr->n_passthroughs);
    *ss_out  = reg->pt_refs[idx].shared;
    *off_out = reg->pt_refs[idx].offset;
+}
+
+void x_svcore_get_mat(void *reg_ptr, uint32_t idx,
+                      sig_shared_t **ss_out, int32_t *off_out)
+{
+   core_rt_region_t *reg = reg_ptr;
+   assert(reg != NULL);
+   assert(idx < reg->d.hdr->n_mats);
+   *ss_out  = reg->mat_refs[idx].shared;
+   *off_out = reg->mat_refs[idx].offset;
 }
 
 bool rt_svcore_is_root_scope(rt_model_t *m, rt_scope_t *s)
