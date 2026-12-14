@@ -56939,6 +56939,28 @@ static bool vlog_block_has_aliases(tree_t b)
    return false;
 }
 
+static bool vlog_decl_is_block_port(tree_t block, vlog_node_t decl)
+{
+   if (block == NULL || decl == NULL || tree_decls(block) == 0)
+      return false;
+   tree_t h = tree_decl(block, 0);
+   if (tree_kind(h) != T_HIER || tree_subkind(h) != T_VERILOG)
+      return false;
+   vlog_node_t body = tree_vlog(tree_ref(h));
+   if (body == NULL || vlog_kind(body) != V_INST_BODY)
+      return false;
+   const int nports = vlog_ports(body);
+   for (int p = 0; p < nports; p++) {
+      vlog_node_t pref = vlog_port(body, p);
+      if (vlog_kind(pref) == V_REF && vlog_has_ref(pref)) {
+         vlog_node_t pd = vlog_ref(pref);
+         if (pd == decl || (vlog_has_ref(pd) && vlog_ref(pd) == decl))
+            return true;
+      }
+   }
+   return false;
+}
+
 static mir_value_t vlog_lower_core_mat_signal(vlog_gen_t *g, tree_t block,
                                               vlog_node_t decl,
                                               mir_value_t resfn)
@@ -56960,7 +56982,8 @@ static mir_value_t vlog_lower_core_mat_signal(vlog_gen_t *g, tree_t block,
    const type_info_t *ti = vlog_type_info(g, vlog_type(decl));
    mir_value_t locus = mir_build_debug_locus(mu, tree_to_object(wrap));
 
-   if (vlog_kind(decl) == V_VAR_DECL && vlog_var_can_pack(g, decl)) {
+   if (vlog_kind(decl) == V_VAR_DECL && !vlog_decl_is_block_port(block, decl)
+       && vlog_var_can_pack(g, decl)) {
       const bool is_vec2 = mir_get_class(mu, ti->type) == MIR_TYPE_VEC2;
       mir_value_t value = is_vec2
          ? vlog_lower_zero(g, ti->type) : vlog_lower_x(g, ti->type);
@@ -57329,12 +57352,16 @@ static void vlog_lower_core_region_root(vlog_gen_t *g, const core_region_t *r,
          cur_nid = r->nets.items[cur_nid].alias_to;
 
       if (mir_is_null(sig) && !cm->is_mem && !cm->is_scalarised) {
+         const bool has_obs = (svcore_find_obs_block(cm->block, NULL) != NULL);
          const type_info_t *ti = vlog_type_info(g, vlog_type(cm->decl));
-         mir_type_t want = vlog_signal_type(g, cm->decl, ti);
+         mir_type_t want = vlog_decl_is_block_port(cm->block, cm->decl)
+            ? mir_signal_type(mu, mir_int_type(mu, 0, 255))
+            : vlog_signal_type(g, cm->decl, ti);
          const core_net_t *cnet = &(r->nets.items[cur_nid]);
 
          if (!mir_is_null(canon_mat_sig[cur_nid])
-             && mir_equals(mir_get_type(mu, canon_mat_sig[cur_nid]), want)) {
+             && (!has_obs
+                 || mir_equals(mir_get_type(mu, canon_mat_sig[cur_nid]), want))) {
             sig = canon_mat_sig[cur_nid];
          }
          else if (cnet->flags & CORE_NET_INPUT) {
@@ -57345,7 +57372,8 @@ static void vlog_lower_core_region_root(vlog_gen_t *g, const core_region_t *r,
                   mir_value_t psig = mir_search_object(mu, r->input_ports.items[k],
                                                        &hops);
                   if (!mir_is_null(psig) && hops == 0
-                      && mir_equals(mir_get_type(mu, psig), want))
+                      && (!has_obs
+                          || mir_equals(mir_get_type(mu, psig), want)))
                      sig = psig;
                   break;
                }
@@ -57359,7 +57387,8 @@ static void vlog_lower_core_region_root(vlog_gen_t *g, const core_region_t *r,
                   mir_value_t psig = mir_search_object(mu, r->output_ports.items[k],
                                                        &hops);
                   if (!mir_is_null(psig) && hops == 0
-                      && mir_equals(mir_get_type(mu, psig), want))
+                      && (!has_obs
+                          || mir_equals(mir_get_type(mu, psig), want)))
                      sig = psig;
                   break;
                }

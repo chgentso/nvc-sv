@@ -31,6 +31,7 @@
 #include "svsim/svsim-rt.h"
 #include "tree.h"
 #include "vlog/vlog-node.h"
+#include "vlog/vlog-util.h"
 
 #include <assert.h>
 #include <inttypes.h>
@@ -69,6 +70,7 @@ typedef enum {
    CORE_MAT_IS_MEM     = (1u << 1),
    CORE_MAT_SCALARISED = (1u << 2),
    CORE_MAT_WRITABLE   = (1u << 3),
+   CORE_MAT_MEM_DOWN   = (1u << 4),
 } core_desc_mat_flags_t;
 
 typedef enum {
@@ -708,11 +710,18 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
 
       if (m->is_mem) {
          fl |= CORE_MAT_IS_MEM;
+         if (!net->mem_up)
+            fl |= CORE_MAT_MEM_DOWN;
          slot = s->mem_idx_of_net[cur_nid];
          assert(slot != CORE_NO_SLOT);
       }
       else if (m->is_scalarised) {
          fl |= CORE_MAT_SCALARISED;
+         if (m->decl != NULL && vlog_ranges(m->decl) == 1) {
+            int64_t l = 0, rr = 0;
+            if (vlog_bounds(vlog_range(m->decl, 0), &l, &rr) && l > rr)
+               fl |= CORE_MAT_MEM_DOWN;
+         }
          pool_off = u32_pool.count;
          for (uint32_t k = 0; k < m->nelems; k++) {
             int32_t enid = m->raw_nid + (int32_t)k;
@@ -1590,6 +1599,7 @@ struct _core_rt_region {
    core_sig_bind_t  *in_sigs;
    core_sig_bind_t  *out_sigs;
    core_sig_bind_t  *mat_sigs;
+   uint8_t          *mat_is_alias;
    core_sig_ref_t   *in_refs;
    core_sig_ref_t   *out_refs;
    core_sig_ref_t   *mat_refs;
@@ -3631,7 +3641,7 @@ static bool publish_region_outputs(rt_model_t *m, core_rt_region_t *reg,
 
    for (uint32_t i = 0; i < d->hdr->n_mats; i++) {
       const core_desc_mat_t *dm = &(d->mats[i]);
-      if (dm->flags & CORE_MAT_WRITABLE)
+      if ((dm->flags & CORE_MAT_WRITABLE) || reg->mat_is_alias[i])
          continue;
       rt_signal_t *sig = reg->mat_sigs[i].sig;
       if (sig == NULL)
@@ -3642,7 +3652,9 @@ static bool publish_region_outputs(rt_model_t *m, core_rt_region_t *reg,
       const bool ts = reg->two_state_mode
          || (dm->flags & CORE_MAT_TWO_STATE) != 0;
 
-      if (dm->nelems == 1 && !(dm->flags & CORE_MAT_IS_MEM)) {
+      if (!(dm->flags & (CORE_MAT_IS_MEM | CORE_MAT_SCALARISED))) {
+         if (dm->slot == CORE_NO_SLOT)
+            continue;
          if (dm->prod_kind == CORE_PROD_INPUT
              && dm->prod_idx < d->hdr->n_inputs
              && sig == reg->in_sigs[dm->prod_idx].sig
@@ -3664,10 +3676,12 @@ static bool publish_region_outputs(rt_model_t *m, core_rt_region_t *reg,
       else if (dm->flags & CORE_MAT_IS_MEM) {
          const uint32_t mi = dm->slot;
          const uint32_t stride = dm->nwords;
+         const bool down = (dm->flags & CORE_MAT_MEM_DOWN) != 0;
          for (uint32_t e = 0; e < dm->nelems; e++) {
+            const uint32_t sig_e = down ? (dm->nelems - 1u - e) : e;
             const uint64_t *ea = reg->mem_a[mi] + (size_t)e * stride;
             const uint64_t *eb = reg->mem_b[mi] + (size_t)e * stride;
-            if (publish_ab_to_signal(m, sig, base_off + (int32_t)(e * dm->width),
+            if (publish_ab_to_signal(m, sig, base_off + (int32_t)(sig_e * dm->width),
                                      ea, eb, dm->width, stride, ts)) {
                reg->st_out_publishes++;
                any = true;
@@ -3675,11 +3689,13 @@ static bool publish_region_outputs(rt_model_t *m, core_rt_region_t *reg,
          }
       }
       else if (dm->flags & CORE_MAT_SCALARISED) {
+         const bool down = (dm->flags & CORE_MAT_MEM_DOWN) != 0;
          for (uint32_t e = 0; e < dm->nelems; e++) {
             const uint32_t sl = d->u32_pool[dm->slot_pool_off + e];
             if (sl == CORE_NO_SLOT)
                continue;
-            if (publish_ab_to_signal(m, sig, base_off + (int32_t)(e * dm->width),
+            const uint32_t sig_e = down ? (dm->nelems - 1u - e) : e;
+            if (publish_ab_to_signal(m, sig, base_off + (int32_t)(sig_e * dm->width),
                                      reg->state_a + sl, reg->state_b + sl,
                                      dm->width, dm->nwords, ts)) {
                reg->st_out_publishes++;
@@ -3763,6 +3779,7 @@ void *x_svcore_register(const void *desc_blob, size_t size)
    reg->out_sigs  = xcalloc_array(MAX(1u, h->n_outputs), sizeof(core_sig_bind_t));
    reg->out_refs  = xcalloc_array(MAX(1u, h->n_outputs), sizeof(core_sig_ref_t));
    reg->mat_sigs  = xcalloc_array(MAX(1u, h->n_mats), sizeof(core_sig_bind_t));
+   reg->mat_is_alias = xcalloc_array(MAX(1u, h->n_mats), 1);
    reg->mat_refs  = xcalloc_array(MAX(1u, h->n_mats), sizeof(core_sig_ref_t));
    if (h->n_passthroughs > 0)
       reg->pt_refs = xcalloc_array(h->n_passthroughs, sizeof(core_sig_ref_t));
@@ -4183,6 +4200,27 @@ void x_svcore_get_mat(void *reg_ptr, uint32_t idx,
    *off_out = reg->mat_refs[idx].offset;
 }
 
+bool rt_svcore_is_active_model(rt_model_t *m)
+{
+   if (m == NULL)
+      return false;
+   rt_svcore_mgr_t *mgr = *rt_svcore_model_ref(m);
+   return mgr != NULL && mgr->regions.count > 0;
+}
+
+bool rt_svcore_lookup_block_sig(rt_model_t *m, tree_t block, ident_t decl_name,
+                                rt_signal_t **sig_out, int32_t *off_out)
+{
+   core_sig_ref_t *ref = rt_svcore_hier_var(m, block, decl_name);
+   if (ref == NULL || ref->shared == NULL)
+      return false;
+   if (sig_out != NULL)
+      *sig_out = container_of(ref->shared, rt_signal_t, shared);
+   if (off_out != NULL)
+      *off_out = ref->offset;
+   return true;
+}
+
 bool rt_svcore_is_root_scope(rt_model_t *m, rt_scope_t *s)
 {
    if (m == NULL || s == NULL)
@@ -4550,6 +4588,30 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
          if ((io->flags & CORE_IO_WRITABLE) && reg->out_sigs[i].sig != NULL)
             rt_svcore_set_signal_register(reg->out_sigs[i].sig,
                                           (io->flags & CORE_IO_WR_PROC) != 0);
+      }
+
+      // Deduplicate aliased materialised signals sharing an already-published
+      // output or earlier materialised rt_signal_t
+      memset(reg->mat_is_alias, 0, MAX(1u, h->n_mats));
+      if (h->n_mats > 0) {
+         hset_t *pub_sigs = hset_new(MAX(16u, (h->n_outputs + h->n_mats) * 2));
+         for (uint32_t i = 0; i < h->n_outputs; i++) {
+            if (reg->out_sigs[i].sig != NULL && reg->out_sigs[i].offset == 0)
+               hset_insert(pub_sigs, reg->out_sigs[i].sig);
+         }
+         for (uint32_t i = 0; i < h->n_mats; i++) {
+            const core_desc_mat_t *dm = &(d->mats[i]);
+            if (dm->flags & (CORE_MAT_WRITABLE | CORE_MAT_IS_MEM | CORE_MAT_SCALARISED))
+               continue;
+            rt_signal_t *sig = reg->mat_sigs[i].sig;
+            if (sig == NULL || reg->mat_sigs[i].offset != 0)
+               continue;
+            if (hset_contains(pub_sigs, sig))
+               reg->mat_is_alias[i] = 1;
+            else
+               hset_insert(pub_sigs, sig);
+         }
+         hset_free(pub_sigs);
       }
 
       // Identify pure 1-bit clock inputs for idle-region fast-skip
@@ -5887,6 +5949,7 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
       free(reg->out_sigs);
       free(reg->out_refs);
       free(reg->mat_sigs);
+      free(reg->mat_is_alias);
       free(reg->mat_refs);
       free(reg->pt_refs);
       free(reg->comb_2s);

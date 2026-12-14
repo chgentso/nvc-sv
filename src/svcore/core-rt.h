@@ -75,6 +75,9 @@ void x_svcore_get_mat(void *reg_ptr, uint32_t idx,
                       sig_shared_t **ss_out, int32_t *off_out);
 
 // Scope & hierarchical reference queries (reheat.c, ename.c)
+bool rt_svcore_is_active_model(rt_model_t *m);
+bool rt_svcore_lookup_block_sig(rt_model_t *m, tree_t block, ident_t decl_name,
+                                rt_signal_t **sig_out, int32_t *off_out);
 bool rt_svcore_is_root_scope(rt_model_t *m, rt_scope_t *s);
 bool rt_svcore_scope_has_cutouts(rt_model_t *m, rt_scope_t *s);
 bool rt_svcore_is_shell_scope(rt_model_t *m, rt_scope_t *s);

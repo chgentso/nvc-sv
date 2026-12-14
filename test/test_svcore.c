@@ -30,6 +30,7 @@
 #include "rt/assert.h"
 #include "rt/model.h"
 #include "rt/structs.h"
+#include "rt/wave.h"
 #include "scan.h"
 #include "svcore/core-ir.h"
 #include "vlog/vlog-node.h"
@@ -7063,6 +7064,440 @@ START_TEST(test_svcore_vhdl_external_name_read_and_force)
 }
 END_TEST
 
+static char *read_vcd_no_date(const char *path)
+{
+   FILE *f = fopen(path, "r");
+   ck_assert_ptr_nonnull(f);
+   text_buf_t *tb = tb_new();
+   char line[1024];
+   bool in_date = false;
+   while (fgets(line, sizeof(line), f) != NULL) {
+      if (strncmp(line, "$date", 5) == 0) {
+         in_date = true;
+         if (strstr(line, "$end") != NULL)
+            in_date = false;
+         continue;
+      }
+      if (in_date) {
+         if (strstr(line, "$end") != NULL)
+            in_date = false;
+         continue;
+      }
+      tb_cat(tb, line);
+   }
+   fclose(f);
+   return tb_claim(tb);
+}
+
+START_TEST(test_svcore_wave_dumpvars_and_selective_vcd)
+{
+   const char *src =
+      "module wv_leaf(\n"
+      "  input  logic       clk,\n"
+      "  input  logic [7:0] a,\n"
+      "  output logic [7:0] q\n"
+      ");\n"
+      "  logic [3:0] ones;\n"
+      "  always_comb ones = '1;\n"
+      "  wire [7:0] hidden_t = (a ^ {4'h0, ones}) + 8'd1;\n"
+      "  always_ff @(posedge clk) q <= hidden_t;\n"
+      "endmodule\n"
+      "module wv_dut(\n"
+      "  input  logic       clk,\n"
+      "  input  logic [7:0] din,\n"
+      "  output logic [7:0] dout\n"
+      ");\n"
+      "  wire [7:0] mid_w;\n"
+      "  wv_leaf u_leaf(.clk(clk), .a(din), .q(mid_w));\n"
+      "  assign dout = mid_w + 8'd2;\n"
+      "endmodule\n"
+      "module top_wv_sel;\n"
+      "  logic       clk = 0;\n"
+      "  logic [7:0] din = 8'h10;\n"
+      "  wire  [7:0] dout;\n"
+      "  wv_dut dut(.clk(clk), .din(din), .dout(dout));\n"
+      "  initial begin\n"
+      "    $dumpvars(1, top_wv_sel.dut);\n"
+      "    #5 clk = 1; #5 clk = 0;\n"
+      "    din = 8'h25;\n"
+      "    #5 clk = 1; #5 clk = 0;\n"
+      "    din = 8'h7c;\n"
+      "    #5 clk = 1; #5 clk = 0;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast = opt_get_int(OPT_ISLAND_FAST);
+
+   char tmpdir[] = "/tmp/nvc-svcore-wv1-XXXXXX";
+   ck_assert_ptr_nonnull(mkdtemp(tmpdir));
+   char vcd_off[256], vcd_core[256];
+   checked_sprintf(vcd_off, sizeof(vcd_off), "%s/off.vcd", tmpdir);
+   checked_sprintf(vcd_core, sizeof(vcd_core), "%s/core.vcd", tmpdir);
+
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, strlen(src), loc_file_ref("test_wv_sel.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t vm;
+   while ((vm = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), vm);
+      vlog_check(vm);
+      fail_if_errors();
+      vlog_simp(vm);
+   }
+
+   ident_t qual = ident_prefix(lib_name(lib_work()), ident_new("top_wv_sel"), '.');
+   object_t *obj = lib_get_generic(lib_work(), qual, NULL);
+   ck_assert_ptr_nonnull(obj);
+
+   wave_include_glob(":top_wv_sel:dut:mid_w");
+   wave_include_glob(":top_wv_sel:dout");
+
+   for (int mode = 0; mode < 2; mode++) {
+      access_reset();
+      access_imply_wave_glob(":top_wv_sel:dut:mid_w", true, "--wave");
+      access_imply_wave_glob(":top_wv_sel:dout", true, "--wave");
+      access_finalise();
+
+      if (mode == 0) {
+         opt_set_int(OPT_SV_ENGINE, SV_ENGINE_AUTO);
+         opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_OFF);
+         opt_set_int(OPT_ISLAND_FAST, 0);
+      }
+      else {
+         opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+         opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+         opt_set_int(OPT_ISLAND_FAST, 1);
+      }
+
+      svcore_reset();
+      mir_context_t *mc = mir_context_new();
+      unit_registry_t *ur = unit_registry_new(mc);
+      jit_t *jit = jit_new(ur, mc);
+      rt_model_t *model = model_new(jit, NULL);
+      vpi_context_t *vpi = vpi_context_new();
+
+      object_t *tops[1] = { obj };
+      tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+      fail_if_errors();
+
+      if (mode == 1) {
+         core_design_t *d = svcore_get_design();
+         ck_assert_ptr_nonnull(d);
+         ck_assert_uint_eq(d->regions.count, 1);
+         core_region_t *r = d->regions.items[0];
+         ck_assert(svcore_region_is_active(r));
+         ck_assert_uint_eq(r->cutouts.count, 0);
+         // Selective dumping: leaf's hidden_t / ones stay unmaterialised
+         ck_assert_uint_lt(r->n_materialised, r->nets.count);
+      }
+
+      wave_dumper_t *wd = wave_dumper_new(mode == 0 ? vcd_off : vcd_core,
+                                          NULL, top, WAVE_FORMAT_VCD);
+      vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+      model_reset(model);
+      wave_dumper_restart(wd, model, jit);
+      model_run(model, UINT64_MAX);
+      fail_if_errors();
+
+      wave_dumper_free(wd);
+      model_free(model);
+      vpi_context_free(vpi);
+      jit_free(jit);
+      unit_registry_free(ur);
+      mir_context_free(mc);
+      vlog_lower_forget_context();
+      svcore_reset();
+   }
+
+   char *s_off LOCAL = read_vcd_no_date(vcd_off);
+   char *s_core LOCAL = read_vcd_no_date(vcd_core);
+   ck_assert_str_eq(s_off, s_core);
+   ck_assert_ptr_nonnull(strstr(s_core, "mid_w"));
+   ck_assert_ptr_null(strstr(s_core, "hidden_t"));
+
+   remove(vcd_off);
+   remove(vcd_core);
+   rmdir(tmpdir);
+   access_reset();
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
+START_TEST(test_svcore_wave_full_dump_and_elab_mir_parity)
+{
+   const char *src =
+      "module wv2_sub(\n"
+      "  input  logic       clk,\n"
+      "  input  logic       we,\n"
+      "  input  logic [1:0] addr,\n"
+      "  input  logic [7:0] din,\n"
+      "  output logic [7:0] dout\n"
+      ");\n"
+      "  logic [7:0] mem [3:0];\n"
+      "  logic [7:0] mask;\n"
+      "  always_comb mask = '1;\n"
+      "  wire [7:0] inv_din = din ^ mask;\n"
+      "  always_ff @(posedge clk) begin\n"
+      "    if (we) mem[addr] <= inv_din;\n"
+      "    dout <= mem[addr];\n"
+      "  end\n"
+      "endmodule\n"
+      "module wv2_dut(\n"
+      "  input  logic       clk,\n"
+      "  input  logic       we,\n"
+      "  input  logic [1:0] addr,\n"
+      "  input  logic [7:0] din,\n"
+      "  output logic [7:0] dout\n"
+      ");\n"
+      "  wv2_sub u_sub(.clk(clk), .we(we), .addr(addr), .din(din), .dout(dout));\n"
+      "endmodule\n"
+      "module top_wv_full;\n"
+      "  logic       clk = 0, we = 0;\n"
+      "  logic [1:0] addr = 0;\n"
+      "  logic [7:0] din = 8'h11;\n"
+      "  wire  [7:0] dout;\n"
+      "  wv2_dut dut(.clk(clk), .we(we), .addr(addr), .din(din), .dout(dout));\n"
+      "  initial begin\n"
+      "    we = 1; addr = 2'd0; din = 8'h11; #5 clk = 1; #5 clk = 0;\n"
+      "    we = 1; addr = 2'd3; din = 8'h22; #5 clk = 1; #5 clk = 0;\n"
+      "    we = 0; addr = 2'd0;              #5 clk = 1; #5 clk = 0;\n"
+      "    we = 0; addr = 2'd3;              #5 clk = 1; #5 clk = 0;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast = opt_get_int(OPT_ISLAND_FAST);
+   const int saved_arrays = opt_get_int(OPT_DUMP_ARRAYS);
+   const char *saved_mir = getenv("NVC_ELAB_MIR");
+   char *saved_mir_copy LOCAL = saved_mir ? xstrdup(saved_mir) : NULL;
+
+   char tmpdir[] = "/tmp/nvc-svcore-wv2-XXXXXX";
+   ck_assert_ptr_nonnull(mkdtemp(tmpdir));
+   char vcd_off[256], vcd_reheat[256], vcd_direct[256], fst_core[256];
+   checked_sprintf(vcd_off, sizeof(vcd_off), "%s/off.vcd", tmpdir);
+   checked_sprintf(vcd_reheat, sizeof(vcd_reheat), "%s/reheat.vcd", tmpdir);
+   checked_sprintf(vcd_direct, sizeof(vcd_direct), "%s/direct.vcd", tmpdir);
+   checked_sprintf(fst_core, sizeof(fst_core), "%s/core.fst", tmpdir);
+
+   char workdir[128], libspec[160];
+   checked_sprintf(workdir, sizeof(workdir), "svcore_wv2_%d", (int)getpid());
+   checked_sprintf(libspec, sizeof(libspec), "WV2WORK:%s", workdir);
+
+   lib_t saved_work = lib_work();
+   lib_t wlib = lib_new(libspec);
+   lib_set_work(wlib);
+
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, strlen(src), loc_file_ref("test_wv_full.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t vm;
+   while ((vm = vlog_parse()) != NULL) {
+      lib_put_vlog(wlib, vm);
+      vlog_check(vm);
+      fail_if_errors();
+      vlog_simp(vm);
+   }
+   lib_save(wlib);
+
+   ident_t qual = ident_prefix(lib_name(wlib), ident_new("top_wv_full"), '.');
+   object_t *top_obj = lib_get_generic(wlib, qual, NULL);
+   ck_assert_ptr_nonnull(top_obj);
+
+   // 1. Reference: --rtl-islands=off with full VCD + --dump-arrays
+   access_reset();
+   access_imply_wave_glob(NULL, true, "--wave");
+   access_finalise();
+   opt_set_int(OPT_DUMP_ARRAYS, 64);
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_AUTO);
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_OFF);
+   opt_set_int(OPT_ISLAND_FAST, 0);
+
+   {
+      mir_context_t *mc = mir_context_new();
+      unit_registry_t *ur = unit_registry_new(mc);
+      jit_t *jit = jit_new(ur, mc);
+      vpi_context_t *vpi = vpi_context_new();
+      rt_model_t *m = model_new(jit, NULL);
+      object_t *tops[1] = { top_obj };
+      tree_t e_off = elab(tops, 1, jit, ur, mc, NULL, NULL, m);
+      fail_if_errors();
+      wave_dumper_t *wd = wave_dumper_new(vcd_off, NULL, e_off, WAVE_FORMAT_VCD);
+      vpi_context_initialise(vpi, e_off, m, jit, 0, NULL);
+      model_reset(m);
+      wave_dumper_restart(wd, m, jit);
+      model_run(m, UINT64_MAX);
+      fail_if_errors();
+      wave_dumper_free(wd);
+      model_free(m);
+      vpi_context_free(vpi);
+      jit_free(jit);
+      unit_registry_free(ur);
+      mir_context_free(mc);
+      vlog_lower_forget_context();
+      svcore_reset();
+   }
+
+   // 2. -e WITHOUT --wave -> persists .elab.mir with 0 materialised nets (zero overhead)
+   access_reset();
+   unsetenv("NVC_ELAB_MIR");
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+   opt_set_int(OPT_ISLAND_FAST, 1);
+
+   tree_t e_pers = NULL;
+   {
+      mir_context_t *mc0 = mir_context_new();
+      unit_registry_t *ur0 = unit_registry_new(mc0);
+      jit_t *j0 = jit_new(ur0, mc0);
+      rt_model_t *m0 = model_new(j0, NULL);
+      object_t *tops[1] = { top_obj };
+      e_pers = elab(tops, 1, j0, ur0, mc0, NULL, NULL, m0);
+      ck_assert_ptr_nonnull(e_pers);
+      fail_if_errors();
+
+      core_design_t *d0 = svcore_get_design();
+      ck_assert_ptr_nonnull(d0);
+      ck_assert_uint_eq(d0->regions.count, 1);
+      ck_assert_uint_eq(d0->regions.items[0]->n_materialised, 0);
+
+      lib_put(wlib, e_pers);
+      lib_save(wlib);
+      ck_assert(mir_persist_write(wlib, e_pers, mc0));
+
+      model_free(m0);
+      jit_free(j0);
+      unit_registry_free(ur0);
+      mir_context_free(mc0);
+      vlog_lower_forget_context();
+      svcore_reset();
+   }
+
+   // 3. -r WITH --wave on saved .elab.mir -> re-lowers with wave materialisation
+   access_reset();
+   access_imply_wave_glob(NULL, true, "--wave");
+   access_finalise();
+   {
+      mir_context_t *mc1 = mir_context_new();
+      unit_registry_t *ur1 = unit_registry_new(mc1);
+      jit_t *j1 = jit_new(ur1, mc1);
+      vpi_context_t *vpi1 = vpi_context_new();
+      rt_model_t *m1 = model_new(j1, NULL);
+
+      reheat(e_pers, ur1, mc1, NULL, m1);
+      fail_if_errors();
+
+      core_design_t *d1 = svcore_get_design();
+      ck_assert_ptr_nonnull(d1);
+      ck_assert_uint_eq(d1->regions.count, 1);
+      ck_assert(svcore_region_is_active(d1->regions.items[0]));
+      ck_assert_uint_gt(d1->regions.items[0]->n_materialised, 0);
+
+      wave_dumper_t *wd = wave_dumper_new(vcd_reheat, NULL, e_pers,
+                                          WAVE_FORMAT_VCD);
+      vpi_context_initialise(vpi1, e_pers, m1, j1, 0, NULL);
+      model_reset(m1);
+      wave_dumper_restart(wd, m1, j1);
+      model_run(m1, UINT64_MAX);
+      fail_if_errors();
+
+      wave_dumper_free(wd);
+      model_free(m1);
+      vpi_context_free(vpi1);
+      jit_free(j1);
+      unit_registry_free(ur1);
+      mir_context_free(mc1);
+      vlog_lower_forget_context();
+      svcore_reset();
+   }
+
+   // 4. Direct -e + -r with --wave (both VCD & FST)
+   {
+      mir_context_t *mc2 = mir_context_new();
+      unit_registry_t *ur2 = unit_registry_new(mc2);
+      jit_t *j2 = jit_new(ur2, mc2);
+      vpi_context_t *vpi2 = vpi_context_new();
+      rt_model_t *m2 = model_new(j2, NULL);
+      object_t *tops[1] = { top_obj };
+      tree_t e2 = elab(tops, 1, j2, ur2, mc2, NULL, NULL, m2);
+      fail_if_errors();
+
+      wave_dumper_t *wd = wave_dumper_new(vcd_direct, NULL, e2, WAVE_FORMAT_VCD);
+      vpi_context_initialise(vpi2, e2, m2, j2, 0, NULL);
+      model_reset(m2);
+      wave_dumper_restart(wd, m2, j2);
+      model_run(m2, UINT64_MAX);
+      fail_if_errors();
+      wave_dumper_free(wd);
+
+      model_free(m2);
+      vpi_context_free(vpi2);
+      jit_free(j2);
+      unit_registry_free(ur2);
+      mir_context_free(mc2);
+      vlog_lower_forget_context();
+      svcore_reset();
+   }
+
+   {
+      mir_context_t *mc3 = mir_context_new();
+      unit_registry_t *ur3 = unit_registry_new(mc3);
+      jit_t *j3 = jit_new(ur3, mc3);
+      vpi_context_t *vpi3 = vpi_context_new();
+      rt_model_t *m3 = model_new(j3, NULL);
+      reheat(e_pers, ur3, mc3, NULL, m3);
+      fail_if_errors();
+      wave_dumper_t *wd = wave_dumper_new(fst_core, NULL, e_pers, WAVE_FORMAT_FST);
+      vpi_context_initialise(vpi3, e_pers, m3, j3, 0, NULL);
+      model_reset(m3);
+      wave_dumper_restart(wd, m3, j3);
+      model_run(m3, UINT64_MAX);
+      fail_if_errors();
+      wave_dumper_free(wd);
+      model_free(m3);
+      vpi_context_free(vpi3);
+      jit_free(j3);
+      unit_registry_free(ur3);
+      mir_context_free(mc3);
+      vlog_lower_forget_context();
+      svcore_reset();
+   }
+
+   char *s_off LOCAL = read_vcd_no_date(vcd_off);
+   char *s_reheat LOCAL = read_vcd_no_date(vcd_reheat);
+   char *s_direct LOCAL = read_vcd_no_date(vcd_direct);
+   ck_assert_str_eq(s_off, s_reheat);
+   ck_assert_str_eq(s_off, s_direct);
+   ck_assert_ptr_nonnull(strstr(s_reheat, "inv_din"));
+   ck_assert_ptr_nonnull(strstr(s_reheat, "mem[3][7:0]"));
+
+   remove(vcd_off);
+   remove(vcd_reheat);
+   remove(vcd_direct);
+   remove(fst_core);
+   rmdir(tmpdir);
+
+   lib_set_work(saved_work);
+   lib_destroy(wlib);
+   lib_free(wlib);
+   access_reset();
+   if (saved_mir_copy != NULL)
+      setenv("NVC_ELAB_MIR", saved_mir_copy, 1);
+   else
+      unsetenv("NVC_ELAB_MIR");
+   opt_set_int(OPT_DUMP_ARRAYS, saved_arrays);
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -7116,6 +7551,8 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_writable_force_release_interior);
    tcase_add_test(tc, test_svcore_uvm_hdl_and_access_specs);
    tcase_add_test(tc, test_svcore_vhdl_external_name_read_and_force);
+   tcase_add_test(tc, test_svcore_wave_dumpvars_and_selective_vcd);
+   tcase_add_test(tc, test_svcore_wave_full_dump_and_elab_mir_parity);
    suite_add_tcase(s, tc);
 
    return s;

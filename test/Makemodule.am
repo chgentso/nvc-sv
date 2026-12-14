@@ -67,6 +67,7 @@ bin_unit_test_LDADD = \
 	$(capstone_LIBS) \
 	$(libzstd_LIBS) \
 	$(jansson_LIBS) \
+	$(zlib_LIBS) \
 	$(TCL_LIBS) \
 	$(libdwarf_LIBS)
 

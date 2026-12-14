@@ -28,6 +28,7 @@
 #include "rt/mtprof.h"
 #include "rt/structs.h"
 #include "rt/wave.h"
+#include "svcore/core-rt.h"
 #include "printf.h"
 #include "tree.h"
 #include "type.h"
@@ -2068,6 +2069,13 @@ static void fst_process_vlog_memory(wave_dumper_t *wd, rt_scope_t *scope,
    const unsigned count = bits / vlog_size(type);
 
    rt_signal_t *s = find_signal(scope, wrap, NULL);
+   if (s == NULL) {
+      rt_signal_t *csig = NULL;
+      int32_t coff = 0;
+      if (rt_svcore_lookup_block_sig(wd->model, block, vlog_ident(v),
+                                     &csig, &coff) && coff == 0)
+         s = csig;
+   }
 
    // A port shares the memory connected to it in the parent and is shown
    // as an alias of the same elements
@@ -2814,6 +2822,10 @@ static void fst_process_vlog_struct(wave_dumper_t *wd, rt_scope_t *scope,
        || scope->privdata == NULL)
       return;
 
+   if (rt_svcore_is_root_scope(wd->model, scope)
+       || rt_svcore_is_shell_scope(wd->model, scope))
+      return;
+
    tree_t hier = tree_decl(scope->where, 0);
    if (tree_kind(hier) != T_HIER)
       return;
@@ -2860,7 +2872,22 @@ static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
    fst_data_t *source = NULL;
    rt_signal_t *ssig = NULL;
    unsigned soff = 0, swidth = 0;
-   if (s == NULL
+   if (s == NULL) {
+      rt_signal_t *csig = NULL;
+      int32_t coff = 0;
+      if (rt_svcore_lookup_block_sig(wd->model, block, vlog_ident(v),
+                                     &csig, &coff)) {
+         const unsigned dw = vlog_has_type(v) ? vlog_size(vlog_type(v)) : 0;
+         if (coff == 0 && (dw == 0 || signal_width(csig) == dw))
+            s = csig;
+         else if (dw > 0) {
+            ssig   = csig;
+            soff   = (unsigned)coff;
+            swidth = dw;
+         }
+      }
+   }
+   if (s == NULL && ssig == NULL
        && (source = fst_port_source(wd, scope, block, v, &soff, &swidth,
                                     &ssig)) == NULL
        && ssig == NULL) {
@@ -2983,8 +3010,8 @@ static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
    gtkw_end_of_signal(wd->gtkw, tb_get(tb));
 }
 
-static void fst_enter_scope(wave_dumper_t *wd, tree_t unit, rt_scope_t *scope,
-                            text_buf_t *tb)
+static void fst_enter_scope(wave_dumper_t *wd, tree_t unit, tree_t where,
+                            rt_scope_t *scope, text_buf_t *tb)
 {
    enum fstScopeType st;
    switch (tree_kind(unit)) {
@@ -3006,18 +3033,20 @@ static void fst_enter_scope(wave_dumper_t *wd, tree_t unit, rt_scope_t *scope,
    fstWriterSetSourceStem(wd->fst_ctx, loc_file_str(loc), loc->first_line, 1);
 
    tb_rewind(tb);
-   tb_istr(tb, tree_ident(scope->where));
+   tb_istr(tb, tree_ident(where));
    tb_downcase(tb);
 
    // TODO: store the component name in T_HIER somehow?
    fstWriterSetScope(wd->fst_ctx, st, tb_get(tb), "");
 
    if (wd->gtkw != NULL) {
-      if (scope->kind == SCOPE_INSTANCE && tb_len(wd->gtkw->hier) > 0)
+      if ((scope == NULL || scope->kind == SCOPE_INSTANCE)
+          && tb_len(wd->gtkw->hier) > 0)
          tb_append(wd->gtkw->hier, '.');
       tb_cat(wd->gtkw->hier, tb_get(tb));
 
-      gtkw_print_scope_comment(wd->gtkw, scope, scope->kind, tb, true);
+      if (scope != NULL)
+         gtkw_print_scope_comment(wd->gtkw, scope, scope->kind, tb, true);
 
       wd->gtkw->colour = (wd->gtkw->colour % 7) + 1;
    }
@@ -3120,65 +3149,67 @@ static void fst_walk_design(wave_dumper_t *wd, tree_t block)
    assert(tree_kind(h) == T_HIER);
 
    rt_scope_t *scope = find_scope(wd->model, block);
-   if (scope == NULL)
+   if (scope == NULL && !rt_svcore_is_active_model(wd->model))
       fatal_trace("missing scope for %s", istr(tree_ident(block)));
 
    // The generated shim for a VHDL entity instantiated from Verilog is
    // shown as the entity
-   tree_t inner = find_vhdl_shim_entity(block);
+   tree_t inner = scope != NULL ? find_vhdl_shim_entity(block) : NULL;
 
    LOCAL_TEXT_BUF tb = tb_new();
    fst_enter_scope(wd, inner ? tree_ref(tree_decl(inner, 0)) : tree_ref(h),
-                   scope, tb);
+                   scope != NULL ? scope->where : block, scope, tb);
 
-   if (tree_subkind(h) == T_COMPONENT && tree_stmts(block) > 0) {
-      // Skip over implicit block statement created for component
-      // instantiation
-      block = tree_stmt(block, 0);
-      assert(tree_kind(block) == T_BLOCK);
+   if (scope != NULL) {
+      if (tree_subkind(h) == T_COMPONENT && tree_stmts(block) > 0) {
+         // Skip over implicit block statement created for component
+         // instantiation
+         block = tree_stmt(block, 0);
+         assert(tree_kind(block) == T_BLOCK);
 
-      scope = find_scope(wd->model, block);
-   }
-   else if (inner != NULL) {
-      // The signals of the shim are the ports of the entity
-      block = inner;
-      scope = find_scope(wd->model, block);
-   }
+         scope = find_scope(wd->model, block);
+      }
+      else if (inner != NULL) {
+         // The signals of the shim are the ports of the entity
+         block = inner;
+         scope = find_scope(wd->model, block);
+      }
 
-   const int nports = tree_ports(block);
-   for (int i = 0; i < nports; i++) {
-      tree_t p = tree_port(block, i);
-      if (wave_should_dump(scope, tree_ident(p)))
-         fst_process_signal(wd, scope, p, tree_type(p), tb);
-   }
+      const int nports = tree_ports(block);
+      for (int i = 0; i < nports; i++) {
+         tree_t p = tree_port(block, i);
+         if (wave_should_dump(scope, tree_ident(p)))
+            fst_process_signal(wd, scope, p, tree_type(p), tb);
+      }
 
-   const int ndecls = tree_decls(block);
-   for (int i = 0; i < ndecls; i++) {
-      tree_t d = tree_decl(block, i);
-      switch (tree_kind(d)) {
-      case T_SIGNAL_DECL:
-         if (wave_should_dump(scope, tree_ident(d)))
-            fst_process_signal(wd, scope, d, tree_type(d), tb);
-         break;
-      case T_VERILOG:
-         {
-            vlog_node_t v = tree_vlog(d);
-            const vlog_kind_t kind = vlog_kind(v);
-            if (kind == V_IFACE_PORT) {
-               if (wave_should_dump(scope, tree_ident(d)))
-                  fst_process_iface_port(wd, d, tb);
-               continue;
+      const int ndecls = tree_decls(block);
+      for (int i = 0; i < ndecls; i++) {
+         tree_t d = tree_decl(block, i);
+         switch (tree_kind(d)) {
+         case T_SIGNAL_DECL:
+            if (wave_should_dump(scope, tree_ident(d)))
+               fst_process_signal(wd, scope, d, tree_type(d), tb);
+            break;
+         case T_VERILOG:
+            {
+               vlog_node_t v = tree_vlog(d);
+               const vlog_kind_t kind = vlog_kind(v);
+               if (kind == V_IFACE_PORT) {
+                  if (wave_should_dump(scope, tree_ident(d)))
+                     fst_process_iface_port(wd, d, tb);
+                  continue;
+               }
+               else if (kind != V_NET_DECL && kind != V_VAR_DECL)
+                  continue;
+               else if (is_synth_sva_var(vlog_ident(v)))
+                  continue;
+               else if (wave_should_dump(scope, vlog_ident(v)))
+                  fst_process_verilog(wd, scope, block, d, v, tb);
             }
-            else if (kind != V_NET_DECL && kind != V_VAR_DECL)
-               continue;
-            else if (is_synth_sva_var(vlog_ident(v)))
-               continue;
-            else if (wave_should_dump(scope, vlog_ident(v)))
-               fst_process_verilog(wd, scope, block, d, v, tb);
+            break;
+         default:
+            break;
          }
-         break;
-      default:
-         break;
       }
    }
 
@@ -3224,7 +3255,7 @@ static void fst_walk_packages(wave_dumper_t *wd)
       if (s->kind != SCOPE_PACKAGE)
          continue;
 
-      fst_enter_scope(wd, s->where, s, tb);
+      fst_enter_scope(wd, s->where, s->where, s, tb);
 
       const int ndecls = tree_decls(s->where);
       for (int j = 0; j < ndecls; j++) {

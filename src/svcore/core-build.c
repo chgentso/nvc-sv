@@ -194,7 +194,6 @@ bool svcore_is_enabled(cover_data_t *cover)
       && cover == NULL
       && !opt_get_int(OPT_DEBUG_STMTS)
       && !access_is_full(NULL)
-      && !access_has_wave_specs()
       && opt_get_int(OPT_SIM_THREADS) <= 1;
 }
 
@@ -2567,7 +2566,7 @@ static bool obs_check_node(obs_check_ctx_t *oc, vlog_node_t v, bool is_lhs)
    case V_BASSIGN:
    case V_NBASSIGN:
    case V_OP_ASSIGN:
-      if (vlog_has_delay(v)) {
+      if (k != V_OP_ASSIGN && vlog_has_delay(v)) {
          oc->ok = false;
          return false;
       }
@@ -6871,6 +6870,13 @@ static int32_t lower_expr(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
    const vlog_kind_t k = vlog_kind(e);
    switch (k) {
    case V_NUMBER:
+      if ((vlog_flags(e) & VLOG_F_FILL) && ctx_w > 0) {
+         const vlog_logic_t b = number_bit(vlog_number(e), 0);
+         const uint64_t af = (b & 1u) ? UINT64_MAX : 0;
+         const uint64_t bf = (b & 2u) ? UINT64_MAX : 0;
+         return emit_const_fill(fc, ctx_w, af, bf);
+      }
+      // Fallthrough
    case V_STRING:
       {
          int32_t v = emit_const_number(fc, vlog_number(e));
@@ -10440,6 +10446,12 @@ static int32_t emit_const_init_vert(flat_ctx_t *fc, blk_env_t *env,
    const uint32_t dst_nw = core_nwords(target_w);
 
    if (vlog_kind(rhs) == V_NUMBER) {
+      if (vlog_flags(rhs) & VLOG_F_FILL) {
+         const vlog_logic_t b = number_bit(vlog_number(rhs), 0);
+         const uint64_t af = (b & 1u) ? UINT64_MAX : 0;
+         const uint64_t bf = (b & 2u) ? UINT64_MAX : 0;
+         return emit_const_fill(fc, target_w, af, bf);
+      }
       const int32_t nv = emit_const_number(fc, vlog_number(rhs));
       const core_vert_t *cv = &(fc->r->verts.items[nv]);
       if (cv->width == target_w)
@@ -12351,8 +12363,8 @@ core_design_t *svcore_build_regions(tree_t top)
    // Scan VHDL external names referencing Verilog signals (read & force/write)
    scan_vhdl_enames(&idx);
 
-   // Scan svsim_plan external/tool visibility (--access, uvm_hdl_*, etc.)
-   scan_plan_observability(&idx, false);
+   // Scan svsim_plan external/tool visibility (--access, uvm_hdl_*, --wave, $dumpvars)
+   scan_plan_observability(&idx, true);
 
    core_design_t *design = NULL;
    blk_list_t region_roots = AINIT;
