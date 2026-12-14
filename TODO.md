@@ -63,23 +63,14 @@ with a small example.
 - Assertions with more than one clock (`@(posedge c1) a |=> @(posedge c2) b`, IEEE 1800-2017 16.13) are a sorry
   error and the assertion is not checked.
 - Conditional compilation with an expression (`` `ifdef (A && B) ``, IEEE 1800-2023 22.6) is a sorry.
-- `--sv-engine=auto` keeps a design made of many small units (each below 500 statements, such as the SystemVerilog
-  cores under a VHDL top in the Mock Turtle bench) in the RTL islands although svsim would use 0.94 of the
-  instructions, and cv32e40p (1183 processes, 3 clock groups) stays in the islands because svsim needs 1.65x its
-  instructions there.
 - `--sv-engine=core` compile reuse: partition boundaries and state offsets are global, so a one-line edit in one module changes the cache key of about 40% of the units on C906 (583 of 917 keep their key) although 915 keep their shape; stable partitioning and a stable state layout are needed for incremental recompiles. Identical repeated subtrees (C910: 59% distinct by content, 46% by shape) would need a base-pointer argument per unit.
-- `--sv-engine=core` (opt-in static-scheduled SystemVerilog engine, Stage 1) has the following follow-up items
-  planned for Stage 2:
-  - observability and coexistence: waveform dumping (`--wave`), `--access=full`, VPI/VHPI access and
-    hierarchical `force`/`release` on core-owned internal signals are not yet wired into the core state buffer
-    (subtrees fall back or require `--sv-engine=auto`/`fast`);
-  - gate-level / UDP coverage: combinational and sequential user-defined primitives (UDPs) are not yet lowered
-    into the static core;
+- `--sv-engine=core` remaining follow-ups:
   - compile pipeline and portability: cold compilation still uses the existing per-unit MIR/LLVM pipeline and
     has not yet been tuned for Windows targets;
-  - `--sv-engine=auto` promotion and wider RTL tuning: `--sv-engine=core` remains opt-in for now (designs such
-    as VeeR and cv32e40p currently run slower on the static core than on `--sv-engine=fast` or RTL islands and
-    need partition and scheduling tuning before `auto` promotion).
+  - statement-level cut points for `#delay` / `assign`/`deassign` GSR blocks inside vendor netlist FF and DSP
+    cells (see Gate level and SDF below);
+  - waveform dumping of ports connected to expression actuals (such as concatenations or slices): core regions
+    currently dump extra expression-port names compared with the common dumper path.
 - randsequence: a recursive production and `rand join` of more than three productions are a sorry.
 - VPI: an element of an array of interface ports with more than one unpacked dimension (`sv_if p[2][3]`)
   cannot be selected through the port (`vpi_handle_by_index`, `p[1][2]` in `vpi_handle_by_name`); the
@@ -111,7 +102,7 @@ Own tests are in test/regress/svcrv* and test/regress/crv*.
 ## Gate level and SDF
 
 - `--sv-engine=core` on netlists: a cell with a delayed assign (`assign #100`), procedural assign/deassign or force/release (the `glblGSR` blocks of the vendor FF, SRL and DSP models), an intra-assignment delay (RAM64M), a `tri0` net or an `inout` pad is cut out of its core region as a whole, so the flip-flops of a vendor netlist stay in svsim and a netlist made only of such cells (nl-dsp) has no region at all. Keeping those cells in a region needs statement-level cut points: the `assign`/`deassign` process as a writable cut point on the FF variable and the delayed assign as a kernel driver of the port.
-- `--sv-engine=core` on the picorv32 netlist with vendor LUT cells is still about 16x the instructions of svsim (30k cycles: 127 G against 7.7 G): every FF is a cut-out cell, so each clock edge crosses the region boundary for about 2,500 LUT outputs, a third of the partition runs are 4-state because x from the register file RAM cells reaches large partitions, and every materialised net (all 34k with `$dumpvars`) is published when its partition runs.
+- Forced `--sv-engine=core` on a vendor-cell netlist where every FF is a cut-out cell (such as the picorv32 LUT netlist) still crosses the region boundary on every clock edge for thousands of LUT outputs; under default `--sv-engine=auto` such 0-FF combinational-only regions are skipped so the netlist stays in `--sv-engine=fast`.
 
 See GATE-LEVEL.md.
 

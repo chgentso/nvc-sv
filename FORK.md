@@ -281,15 +281,17 @@ details of each option.  Known limits are in [TODO.md](TODO.md).
 
 ## Simulation speed
 
-- Fast SystemVerilog engine (`--sv-engine=auto`, default): for each
-  top-level SystemVerilog subtree, elaboration chooses either the fast
-  engine (compiled chunks over flat state, skipping unchanged flip-flops,
-  for large synthesisable designs) or RTL islands, and stores the choice
-  with the elaborated design.  `--sv-engine=fast` and
-  `--sv-engine=islands` (or `NVC_SV_ENGINE`) force one of them.
-  Waveforms, VPI/VHPI plugins, DPI, `force`/`release` and the debugger
-  work with both.  `--stats` and `NVC_SVSIM_STATS` print engine
-  statistics.
+- SystemVerilog simulation engines (`--sv-engine=auto`, default): for
+  each SystemVerilog subtree, elaboration chooses among the static
+  whole-design core engine (`core`, flattening qualifying synchronous
+  subtrees into word-level 4-state/speculative-2-state dataflow
+  partitions), the fast cone engine (`fast`, compiled chunks over flat
+  state, skipping unchanged flip-flops), and RTL islands (`islands`),
+  storing the choice with the elaborated design.  `--sv-engine=core`,
+  `--sv-engine=fast` and `--sv-engine=islands` (or `NVC_SV_ENGINE`)
+  force one of them.  Waveforms, VPI/VHPI plugins, DPI, `force`/`release`
+  and the debugger work with all three.  `--stats` and `NVC_SVSIM_STATS`
+  print engine statistics.
 - Reduced signal visibility (`--access=auto`, default): signals that no
   process, VPI/DPI call, waveform or debugger request needs are not kept
   as separate kernel signals.  `--access=full` (or `NVC_ACCESS=full`)
