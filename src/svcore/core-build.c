@@ -12817,8 +12817,11 @@ core_design_t *svcore_build_regions(tree_t top)
    // Scan VHDL external names referencing Verilog signals (read & force/write)
    scan_vhdl_enames(&idx);
 
-   // Scan svsim_plan external/tool visibility (--access, uvm_hdl_*, --wave, $dumpvars)
-   scan_plan_observability(&idx, true);
+   // Scan svsim_plan external/tool visibility (--access, uvm_hdl_*, --wave).
+   // Only include wave/$dumpvars observability when a waveform dump is active
+   // (--wave), so dormant or conditional $dumpvars calls do not pin internal
+   // nets when no dumper is running.
+   scan_plan_observability(&idx, access_has_wave_specs());
 
    core_design_t *design = NULL;
    blk_list_t region_roots = AINIT;
