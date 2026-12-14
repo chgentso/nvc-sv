@@ -2409,7 +2409,7 @@ START_TEST(test_svcore_fuzz_regressions_and_astar_t0)
       "\n"
       "  logic [3:0] mnba_ff;\n"
       "  always_ff @(posedge clk) begin\n"
-      "    mnba_ff[2] <= 1'b0;\n"
+      "    mnba_ff[0] <= 1'b0;\n"
       "    if (load) mnba_ff <= 4'bxxxx;\n"
       "  end\n"
       "  always @* begin\n"
@@ -7068,7 +7068,7 @@ static char *read_vcd_no_date(const char *path)
 {
    FILE *f = fopen(path, "r");
    ck_assert_ptr_nonnull(f);
-   text_buf_t *tb = tb_new();
+   LOCAL_TEXT_BUF tb = tb_new();
    char line[1024];
    bool in_date = false;
    while (fgets(line, sizeof(line), f) != NULL) {

@@ -4141,7 +4141,8 @@ void x_svcore_bind(void *reg_ptr, uint32_t kind, uint32_t idx,
          LOCAL_TEXT_BUF tb = tb_new();
          tb_printf(tb, "%s.%s", desc_str(&(reg->d), dm->block_str),
                    desc_str(&(reg->d), dm->decl_str));
-         shash_put(reg->mgr->mat_map, tb_get(tb), &(reg->mat_refs[idx]));
+         if (shash_get(reg->mgr->mat_map, tb_get(tb)) == NULL)
+            shash_put(reg->mgr->mat_map, tb_get(tb), &(reg->mat_refs[idx]));
       }
       break;
 
