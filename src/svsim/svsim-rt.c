@@ -15068,7 +15068,7 @@ static void svsim_build_edge_fwd(rt_svsim_mgr_t *mgr)
       svsim_mtab_update(mgr, g);
 }
 
-static bool svsim_mem_plan_visible(const rt_svsim_mgr_t *mgr, uint32_t g)
+static bool svsim_mem_plan_hier_write(const rt_svsim_mgr_t *mgr, uint32_t g)
 {
    svsim_plan_t *plan = svsim_plan_current();
    if (plan == NULL)
@@ -15098,7 +15098,7 @@ static bool svsim_mem_plan_visible(const rt_svsim_mgr_t *mgr, uint32_t g)
    if (di == SVSIM_NONE || di >= (uint32_t)vlog_decls(body))
       return false;
 
-   return svsim_plan_level(plan, block, vlog_decl(body, di), NULL) > ACCESS_NONE;
+   return svsim_plan_has_hier_write(plan, block, vlog_decl(body, di));
 }
 
 // Check whether a large memory's kernel signal still holds its uniform
@@ -15144,18 +15144,16 @@ static bool svsim_mem_init_and_release(rt_svsim_mgr_t *mgr, uint32_t g,
    *fill_out = fb;
 
 #ifdef __linux__
-   // Skip releasing pages when the access plan already knows an external
-   // observer (e.g. a testbench hierarchical reference) will immediately
+   // Skip releasing pages when the access plan already knows a procedural
+   // hierarchical assignment (e.g. a testbench RAM loader) will immediately
    // bind and re-fault the entire memory at time zero.
-   if (!svsim_mem_plan_visible(mgr, g)
+   if (!svsim_mem_plan_hier_write(mgr, g)
        && (pristine || (sig->shared.flags & SIG_F_LAZY_DRIVING)
            || memcmp(sig->shared.data, sig->shared.data + 1,
                      3 * size - 1) == 0)) {
       const size_t pagesz = 4096;
       const uintptr_t lo = (uintptr_t)sig->shared.data;
-      const size_t rel_span = (sig->shared.flags & SIG_F_LAZY_DRIVING)
-         ? size : 3 * size;
-      const uintptr_t hi = lo + rel_span;
+      const uintptr_t hi = lo + 3 * size;
       uint8_t *start =
          (uint8_t *)((lo + pagesz - 1) & ~(uintptr_t)(pagesz - 1));
       uint8_t *end = (uint8_t *)(hi & ~(uintptr_t)(pagesz - 1));
@@ -15180,10 +15178,22 @@ static void svsim_mem_unrelease(rt_svsim_mgr_t *mgr, uint32_t g)
    if (likely(!(mgr->hot[g].flags & SVSIM_NET_MEMREL)))
       return;
    mgr->hot[g].flags &= ~SVSIM_NET_MEMREL;
+   rt_signal_t *sig = mgr->nets[g].sig;
+   const bool lazy_drv = sig != NULL
+      && (sig->shared.flags & SIG_F_LAZY_DRIVING) != 0;
    for (unsigned i = 0; i < mgr->memrel.count; i++) {
       svsim_memrel_t *r = &(mgr->memrel.items[i]);
       if (r->net == g && r->base != NULL) {
-         memset(r->base, r->fill, r->len);
+         size_t len = r->len;
+         if (lazy_drv) {
+            uint8_t *eff_end = sig->shared.data + sig->shared.size;
+            if (r->base >= eff_end)
+               len = 0;
+            else if (r->base + len > eff_end)
+               len = (size_t)(eff_end - r->base);
+         }
+         if (len > 0)
+            memset(r->base, r->fill, len);
          r->base = NULL;
       }
    }

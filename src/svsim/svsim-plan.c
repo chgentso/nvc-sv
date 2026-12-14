@@ -1760,6 +1760,21 @@ access_level_t svsim_plan_level(svsim_plan_t *p, tree_t block,
    return level;
 }
 
+bool svsim_plan_has_hier_write(svsim_plan_t *p, tree_t block,
+                               vlog_node_t decl)
+{
+   const plan_block_t *pb = hash_get(p->block_map, block);
+   vlog_node_t d = plan_decl(decl);
+   if (pb == NULL || d == NULL)
+      return false;
+
+   obs_kind_t kind = OBS_NONE;
+   const loc_t *loc = NULL;
+   const char *spec = NULL;
+   const access_level_t level = block_level(p, pb, d, &kind, &loc, &spec);
+   return level != ACCESS_NONE && kind == OBS_HIER_WRITE;
+}
+
 bool svsim_plan_check(tree_t block, vlog_node_t decl, const char *name,
                       bool write, char **msg)
 {

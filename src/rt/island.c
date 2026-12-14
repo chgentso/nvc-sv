@@ -10820,13 +10820,24 @@ static void island_memrel_fill(uint8_t *p, size_t n, uint32_t esz,
    }
 }
 
-static bool island_memrel_matches(const uint8_t *data, size_t size,
+static bool island_memrel_matches(const rt_signal_t *sig,
                                   uint32_t esz, uint64_t fill)
 {
    // Every element of the three thirds must hold the initial value as
-   // island_mem_restore refills all of them with it: the first element
-   // is the pattern and every byte equals the one ESZ bytes before it
-   const size_t total = 3 * size;
+   // island_mem_restore refills all of them with it.  When SIG_F_LAZY_DRIVING
+   // is still set (or the signal is a pristine large Verilog memory whose
+   // unused 'LAST_VALUE copy was skipped), only the effective third was
+   // populated and the untouched thirds remain zero-backed.
+   const uint8_t *data = sig->shared.data;
+   const size_t size = sig->shared.size;
+   const bool effective_only =
+      (sig->shared.flags & SIG_F_LAZY_DRIVING) != 0
+      || (size >= 65536
+          && sig->n_nexus == 1
+          && sig->nexus.n_sources == 0
+          && sig->nexus.last_event == TIME_HIGH
+          && !(sig->nexus.flags & (NET_F_FORCED | NET_F_EFFECTIVE)));
+   const size_t total = effective_only ? size : 3 * size;
    if (total < esz || total % esz != 0)
       return false;
    else if (memcmp(data, &fill, esz) != 0)
@@ -10882,15 +10893,13 @@ static void island_mem_release_one(rt_island_mgr_t *mgr, rt_island_sig_t *s,
    uint64_t fill;
    if (!model_signal_init_fill(mgr->model, sig, &esz, &fill)
        || esz != s->elem_size
-       || !island_memrel_matches(sig->shared.data, sig->shared.size, esz, fill))
+       || !island_memrel_matches(sig, esz, fill))
       return;
 
 #ifdef __linux__
    const size_t pagesz = 4096;
    const uintptr_t lo = (uintptr_t)sig->shared.data;
-   const size_t rel_span = (sig->shared.flags & SIG_F_LAZY_DRIVING)
-      ? (size_t)sig->shared.size : 3 * (size_t)sig->shared.size;
-   const uintptr_t hi = lo + rel_span;
+   const uintptr_t hi = lo + 3 * (size_t)sig->shared.size;
    uint8_t *start = (uint8_t *)((lo + pagesz - 1) & ~(uintptr_t)(pagesz - 1));
    uint8_t *end = (uint8_t *)(hi & ~(uintptr_t)(pagesz - 1));
    if (end <= start + pagesz)
@@ -10986,6 +10995,7 @@ static void island_mem_restore(island_memrel_t *r)
 
    island_memrel_fill(r->sig->shared.data, 3 * (size_t)r->sig->shared.size,
                       r->esz, r->fill);
+   r->sig->shared.flags &= ~SIG_F_LAZY_DRIVING;
 }
 
 static void island_mem_unrelease_slow(rt_island_mgr_t *mgr, rt_signal_t *sig)

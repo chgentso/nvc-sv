@@ -51,6 +51,11 @@ bool svsim_plan_has_uvm_hdl(const svsim_plan_t *p);
 access_level_t svsim_plan_level(svsim_plan_t *p, tree_t block,
                                 vlog_node_t decl, text_buf_t *why);
 
+// Whether DECL in BLOCK has a planned procedural hierarchical assignment
+// (OBS_HIER_WRITE), which will bind and write its storage from outside
+bool svsim_plan_has_hier_write(svsim_plan_t *p, tree_t block,
+                               vlog_node_t decl);
+
 // External/tool visibility of DECL in BLOCK (uvm_hdl_*, --access /
 // --access-file, $deposit, force/release, and optionally --wave / $dumpvars),
 // excluding internal procedural / port / resolved-net observers.
