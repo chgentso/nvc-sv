@@ -75,6 +75,23 @@ static inline bool net_is_pure_comb(const core_net_t *net)
    return !net_is_state_boundary(net) && net->driver_v >= 0;
 }
 
+// A net that nothing drives or writes keeps its constant initial value for
+// the whole run (e.g. reg [63:0] INIT_REG = INIT; in a cell model): the
+// constant init vertex, or -1.  A materialised net is only read from
+// outside the region; writable cut points carry CORE_NET_WRITABLE.
+static int32_t net_const_init_v(const core_region_t *r, const core_net_t *net)
+{
+   if (net->driver_v >= 0 || net->init_v < 0 || net->is_mem
+       || net->alias_to >= 0 || net->slice_wrs.count > 0
+       || (net->flags & ~(uint32_t)(CORE_NET_CONST
+                                    | CORE_NET_MATERIALISED)) != 0)
+      return -1;
+   const core_vert_t *iv = &(r->verts.items[net->init_v]);
+   if (iv->op != CORE_OP_CONST || iv->width != net->width)
+      return -1;
+   return net->init_v;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 // 4-State Constant Inspection & Multi-Word Arithmetic Helpers
 
@@ -2187,6 +2204,14 @@ static void simplify_vert(opt_ctx_t *oc, int32_t vid)
                r->opt.n_wire_subs++;
                return;
             }
+         }
+      }
+      if (v->a >= 0) {
+         const int32_t iv = net_const_init_v(r, &(r->nets.items[v->a]));
+         if (iv >= 0 && iv != vid && r->verts.items[iv].width == v->width) {
+            opt_redirect(oc, vid, iv);
+            r->opt.n_wire_subs++;
+            return;
          }
       }
       update_vert_flags(r, vid);
