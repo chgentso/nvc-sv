@@ -223,6 +223,8 @@ typedef struct _mir_unit {
    param_tab_t      params;
    var_tab_t        vars;
    stamp_tab_t      stamps;
+   uint32_t        *stamp_hash;
+   uint32_t         stamp_hash_cap;
    link_tab_t       linkage;
    link_tab_t       extvars;
    unsigned         num_nodes;

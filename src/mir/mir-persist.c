@@ -2455,6 +2455,9 @@ static mir_unit_t *rd_unit_payload(mir_context_t *mc, const mir_persist_t *p,
       ACLEAR(mu->params);
       ACLEAR(mu->vars);
       ACLEAR(mu->stamps);
+      free(mu->stamp_hash);
+      mu->stamp_hash = NULL;
+      mu->stamp_hash_cap = 0;
       ACLEAR(mu->linkage);
       ACLEAR(mu->extvars);
       if (mu->shape != NULL)

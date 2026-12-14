@@ -976,17 +976,66 @@ static bool mir_compare_stamps(const stamp_data_t *a, const stamp_data_t *b)
    should_not_reach_here();
 }
 
+static void mir_stamp_hash_rehash(mir_unit_t *mu, uint32_t min_cap)
+{
+   uint32_t cap = mu->stamp_hash_cap ? mu->stamp_hash_cap * 2u : 128u;
+   while (cap < min_cap)
+      cap *= 2u;
+
+   uint32_t *tab = xcalloc_array(cap, sizeof(uint32_t));
+   const uint32_t mask = cap - 1u;
+   for (uint32_t i = 0; i < mu->stamps.count; i++) {
+      uint32_t slot = mu->stamps.items[i].hash & mask;
+      while (tab[slot] != 0)
+         slot = (slot + 1u) & mask;
+      tab[slot] = i + 1u;
+   }
+
+   free(mu->stamp_hash);
+   mu->stamp_hash = tab;
+   mu->stamp_hash_cap = cap;
+}
+
 static mir_stamp_t mir_build_stamp(mir_unit_t *mu, const stamp_data_t *sd)
 {
    const uint32_t hash = mir_hash_stamp(mu, sd);
 
-   for (int i = 0; i < mu->stamps.count; i++) {
-      const stamp_data_t *other = &(mu->stamps.items[i]);
-      if (other->hash == hash && mir_compare_stamps(other, sd))
-         return (mir_stamp_t){ .tag = MIR_TAG_STAMP, .id = i };
+   if (mu->stamp_hash == NULL && mu->stamps.count < 32u) {
+      for (unsigned i = 0; i < mu->stamps.count; i++) {
+         const stamp_data_t *other = &(mu->stamps.items[i]);
+         if (other->hash == hash && mir_compare_stamps(other, sd))
+            return (mir_stamp_t){ .tag = MIR_TAG_STAMP, .id = i };
+      }
+
+      mir_stamp_t s = { .tag = MIR_TAG_STAMP, .id = mu->stamps.count };
+
+      stamp_data_t new = {
+         .kind = sd->kind,
+         .hash = hash,
+         .u    = sd->u,
+      };
+      APUSH(mu->stamps, new);
+
+      return s;
    }
 
-   mir_stamp_t s = { .tag = MIR_TAG_STAMP, .id  = mu->stamps.count };
+   if (mu->stamp_hash == NULL || (mu->stamps.count + 1u) * 2u > mu->stamp_hash_cap)
+      mir_stamp_hash_rehash(mu, (mu->stamps.count + 1u) * 2u);
+
+   const uint32_t mask = mu->stamp_hash_cap - 1u;
+   uint32_t slot = hash & mask;
+   for (;;) {
+      const uint32_t entry = mu->stamp_hash[slot];
+      if (entry == 0)
+         break;
+      const uint32_t id = entry - 1u;
+      const stamp_data_t *other = &(mu->stamps.items[id]);
+      if (other->hash == hash && mir_compare_stamps(other, sd))
+         return (mir_stamp_t){ .tag = MIR_TAG_STAMP, .id = id };
+      slot = (slot + 1u) & mask;
+   }
+
+   mir_stamp_t s = { .tag = MIR_TAG_STAMP, .id = mu->stamps.count };
 
    stamp_data_t new = {
       .kind = sd->kind,
@@ -994,6 +1043,7 @@ static mir_stamp_t mir_build_stamp(mir_unit_t *mu, const stamp_data_t *sd)
       .u    = sd->u,
    };
    APUSH(mu->stamps, new);
+   mu->stamp_hash[slot] = s.id + 1u;
 
    return s;
 }

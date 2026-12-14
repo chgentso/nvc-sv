@@ -1183,15 +1183,6 @@ static int live_range_cmp(const void *a, const void *b)
       return 0;
 }
 
-static inline void ra_shift_active(live_range_t **active, unsigned to,
-                                   unsigned from, unsigned count)
-{
-   if (to != from && count == 1)
-      active[to] = active[from];
-   else if (to != from && count > 1)
-      memmove(active + to, active + from, count * sizeof(live_range_t *));
-}
-
 static void mir_do_ra(mir_unit_t *mu, mir_optim_t *opt)
 {
    opt->ra = xmalloc_flex(sizeof(ra_state_t), mu->num_nodes,
@@ -1252,24 +1243,41 @@ static void mir_do_ra(mir_unit_t *mu, mir_optim_t *opt)
    live_range_t **active LOCAL =
       xmalloc_array(mu->num_nodes, sizeof(live_range_t *));
 
-   SCOPED_A(mir_vreg_t) freeregs = AINIT;
+   A(mir_vreg_t) free_small[9] = {};
+   SCOPED_A(mir_vreg_t) free_large = AINIT;
 
-   // Linear scan algorithm modified to remove spilling
+   // Linear scan algorithm modified to remove spilling (min-heap on active->last)
    for (int i = 0, nactive = 0; i < mu->num_nodes; i++) {
-      // Expire old intervals
-      int expire = 0;
-      for (; expire < nactive; expire++) {
-         const live_range_t *next = active[expire];
-         if (next->last >= opt->ra->lrg[i].first)
-            break;
-         else {
-            assert(next->value.tag == MIR_TAG_NODE);
-            APUSH(freeregs, mu->vregs[next->value.id]);
+      const unsigned cur_first = opt->ra->lrg[i].first;
+      // Expire all active intervals ending strictly before cur_first
+      while (nactive > 0 && active[0]->last < cur_first) {
+         const live_range_t *next = active[0];
+         assert(next->value.tag == MIR_TAG_NODE);
+         const mir_vreg_t vr = mu->vregs[next->value.id];
+         if (vr.width <= 8u)
+            APUSH(free_small[vr.width], vr);
+         else
+            APUSH(free_large, vr);
+
+         nactive--;
+         if (nactive > 0) {
+            live_range_t *last_item = active[nactive];
+            int idx = 0;
+            for (;;) {
+               int l = idx * 2 + 1;
+               if (l >= nactive)
+                  break;
+               int r = l + 1;
+               int sm = (r < nactive && active[r]->last < active[l]->last)
+                  ? r : l;
+               if (last_item->last <= active[sm]->last)
+                  break;
+               active[idx] = active[sm];
+               idx = sm;
+            }
+            active[idx] = last_item;
          }
       }
-
-      ra_shift_active(active, 0, expire, nactive - expire);
-      nactive -= expire;
 
       const live_range_t *this = &opt->ra->lrg[i];
       if (mir_is_null(this->value))
@@ -1280,16 +1288,22 @@ static void mir_do_ra(mir_unit_t *mu, mir_optim_t *opt)
       const int width = mir_get_slots(mu, mir_get_type(mu, this->value));
 
       bool reused = false;
-      for (int j = freeregs.count - 1; j >= 0; j--) {
-         if (freeregs.items[j].width == width) {
-            mu->vregs[this->value.id] = freeregs.items[j];
-
-            if (freeregs.count > j + 1)
-               freeregs.items[j] = freeregs.items[freeregs.count - 1];
-            freeregs.count--;
-
+      if (width >= 0 && width <= 8) {
+         if (free_small[width].count > 0) {
+            mu->vregs[this->value.id] = APOP(free_small[width]);
             reused = true;
-            break;
+         }
+      }
+      else {
+         for (int j = free_large.count - 1; j >= 0; j--) {
+            if (free_large.items[j].width == width) {
+               mu->vregs[this->value.id] = free_large.items[j];
+               if (free_large.count > j + 1)
+                  free_large.items[j] = free_large.items[free_large.count - 1];
+               free_large.count--;
+               reused = true;
+               break;
+            }
          }
       }
 
@@ -1298,17 +1312,22 @@ static void mir_do_ra(mir_unit_t *mu, mir_optim_t *opt)
          mu->vregs[this->value.id] = vreg;
       }
 
-      // Add to active list, sorted by increasing end point
-      int pos = 0;
-      for (; pos < nactive && active[pos]->last <= opt->ra->lrg[i].last;
-           pos++)
-         assert(active[pos] != &opt->ra->lrg[i]);
-      assert(pos < mu->num_nodes);
-      if (pos < nactive)
-         ra_shift_active(active, pos + 1, pos, nactive - pos);
-      active[pos] = &opt->ra->lrg[i];
-      nactive++;
+      // Push onto active min-heap ordered by last
+      assert(nactive < mu->num_nodes);
+      int pos = nactive++;
+      live_range_t *item = &opt->ra->lrg[i];
+      while (pos > 0) {
+         int parent = (pos - 1) >> 1;
+         if (active[parent]->last <= item->last)
+            break;
+         active[pos] = active[parent];
+         pos = parent;
+      }
+      active[pos] = item;
    }
+
+   for (int w = 0; w <= 8; w++)
+      ACLEAR(free_small[w]);
 
    if (opt_get_verbose(OPT_RA_VERBOSE, istr(mu->name)))
       mir_dump_optim(mu, opt);

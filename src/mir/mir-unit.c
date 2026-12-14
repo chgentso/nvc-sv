@@ -67,6 +67,9 @@ static void mir_unit_free_memory(mir_unit_t *mu)
    ACLEAR(mu->params);
    ACLEAR(mu->vars);
    ACLEAR(mu->stamps);
+   free(mu->stamp_hash);
+   mu->stamp_hash = NULL;
+   mu->stamp_hash_cap = 0;
    ACLEAR(mu->linkage);
    ACLEAR(mu->extvars);
 
