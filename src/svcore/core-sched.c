@@ -2549,7 +2549,10 @@ bool svcore_schedule_region(core_region_t *r)
    }
 
    // 6d. Outputs, Materialised, Clocks, Async Resets, SCC-breaking nets,
-   //     and undriven non-mem nets read by live NET_RD vertices
+   //     and undriven non-mem nets read by live NET_RD vertices.
+   //     Defer slot allocation for pure-comb nets to Step 6g so every
+   //     partition's written slots are packed contiguously in schedule order.
+   uint8_t *need_comb_nslot LOCAL = xcalloc_array(MAX(1u, nnets), 1);
    for (uint32_t nid = 0; nid < nnets; nid++) {
       const core_net_t *net = &(r->nets.items[nid]);
       if (net->alias_to >= 0 || net->is_mem)
@@ -2564,8 +2567,13 @@ bool svcore_schedule_region(core_region_t *r)
          || s->net_is_astar_sens[nid] != 0
          || (net->driver_v < 0 && net->rd_vert >= 0 && live[net->rd_vert]);
       if (need) {
-         s->net_slot[nid] = s->n_state_words;
-         s->n_state_words += core_nwords(net->width);
+         if (net_is_pure_comb(net)) {
+            need_comb_nslot[nid] = 1;
+         }
+         else {
+            s->net_slot[nid] = s->n_state_words;
+            s->n_state_words += core_nwords(net->width);
+         }
       }
    }
 
@@ -2595,7 +2603,7 @@ bool svcore_schedule_region(core_region_t *r)
    // 6f. Attach slotted combinational nets to the partition that writes them
    for (uint32_t nid = 0; nid < nnets; nid++) {
       const core_net_t *net = &(r->nets.items[nid]);
-      if (net->alias_to >= 0 || s->net_slot[nid] == CORE_NO_SLOT)
+      if (net->alias_to >= 0 || !need_comb_nslot[nid])
          continue;
       if (!net_is_pure_comb(net))
          continue;
@@ -2637,21 +2645,6 @@ bool svcore_schedule_region(core_region_t *r)
       core_comb_part_t *cp = &(s->comb_parts.items[target_part]);
       APUSH(cp->out_nets, (int32_t)nid);
       cp->est_irs += 6u * core_nwords(net->width);
-
-      // Share slot with driver vertex if it has matching width & no slot yet
-      if (drv >= 0 && s->vert_part[drv] == target_part
-          && r->verts.items[drv].op != CORE_OP_CONST
-          && r->verts.items[drv].op != CORE_OP_NET_RD
-          && s->vert_slot[drv] == CORE_NO_SLOT
-          && r->verts.items[drv].width == net->width) {
-         s->vert_slot[drv] = s->net_slot[nid];
-      }
-
-      if (s->net_in_scc[nid] && cp->is_scc) {
-         const uint32_t nw = core_nwords(net->width);
-         for (uint32_t w = 0; w < nw; w++)
-            APUSH(cp->scc_slots, (int32_t)(s->net_slot[nid] + w));
-      }
    }
 
    // 6g. Identify cross-partition and sink-consumed vertices needing state slots
@@ -2740,9 +2733,31 @@ bool svcore_schedule_region(core_region_t *r)
       }
    }
 
-   // Allocate state slots for cross-partition/sink vertices in schedule order
+   // Allocate state slots for each partition's out_nets and cross-partition/sink
+   // vertices contiguously in schedule order (maximises cache-line & slot-range locality).
    for (unsigned p = 0; p < s->comb_parts.count; p++) {
       core_comb_part_t *cp = &(s->comb_parts.items[p]);
+      for (unsigned i = 0; i < cp->out_nets.count; i++) {
+         const int32_t nid = cp->out_nets.items[i];
+         const core_net_t *net = &(r->nets.items[nid]);
+         const uint32_t nw = core_nwords(net->width);
+         if (s->net_slot[nid] == CORE_NO_SLOT) {
+            s->net_slot[nid] = s->n_state_words;
+            s->n_state_words += nw;
+         }
+         const int32_t drv = resolve_comb_vert(r, s, net->driver_v);
+         if (drv >= 0 && s->vert_part[drv] == (int32_t)p
+             && r->verts.items[drv].op != CORE_OP_CONST
+             && r->verts.items[drv].op != CORE_OP_NET_RD
+             && s->vert_slot[drv] == CORE_NO_SLOT
+             && r->verts.items[drv].width == net->width) {
+            s->vert_slot[drv] = s->net_slot[nid];
+         }
+         if (s->net_in_scc[nid] && cp->is_scc) {
+            for (uint32_t w = 0; w < nw; w++)
+               APUSH(cp->scc_slots, (int32_t)(s->net_slot[nid] + w));
+         }
+      }
       for (unsigned i = 0; i < cp->verts.count; i++) {
          const int32_t vid = cp->verts.items[i];
          const core_vert_t *v = &(r->verts.items[vid]);
