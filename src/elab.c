@@ -4419,12 +4419,9 @@ static void elab_early_iface_conns(const elab_ctx_t *ctx, int first);
 static void elab_rewrite_hier_ref_pre_cb(vlog_node_t v, void *arg);
 static vlog_node_t elab_rewrite_hier_ref_cb(vlog_node_t v, void *arg);
 
-static vlog_node_t elab_find_href_cb(vlog_node_t v, void *arg)
+static void elab_find_href_cb(vlog_node_t v, void *arg)
 {
-   if (vlog_kind(v) == V_HIER_REF)
-      *(bool *)arg = true;
-
-   return v;
+   *(bool *)arg = true;
 }
 
 static bool elab_copy_param_pred(vlog_node_t v, void *ctx)
@@ -4460,7 +4457,7 @@ static vlog_node_t elab_resolve_param_hrefs(vlog_node_t list,
    for (int i = 0; i < nparams && !found; i++) {
       vlog_node_t p = vlog_param(list, i);
       if (vlog_has_value(p))
-         vlog_rewrite(vlog_value(p), NULL, elab_find_href_cb, &found);
+         vlog_visit_only(vlog_value(p), elab_find_href_cb, &found, V_HIER_REF);
    }
 
    if (!found)
@@ -14119,7 +14116,7 @@ static void elab_fold_port_maps(tree_t block, const elab_ctx_t *ctx)
             vlog_node_t map = tree_vlog(d);
             if (vlog_kind(map) == V_PORT_MAP) {
                bool has_href = false;
-               vlog_rewrite(map, NULL, elab_find_href_cb, &has_href);
+               vlog_visit_only(map, elab_find_href_cb, &has_href, V_HIER_REF);
                if (has_href)
                   vlog_rewrite(map, elab_rewrite_hier_ref_pre_cb,
                                elab_rewrite_hier_ref_cb, &hctx);
