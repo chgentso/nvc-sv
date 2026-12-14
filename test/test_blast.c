@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 // Tests of the bit-blaster.  Random graphs are built through the API of the
 // solver and every node is compared with the value that crv_eval gives on
@@ -453,6 +454,32 @@ static uint64_t exhaustive_seeds(unsigned n)
 {
    const char *e = getenv("NVC_CRV_LONG");
    return e != NULL && *e && strcmp(e, "0") != 0 ? n * 20 : n;
+}
+
+// Scratch stream read back as a string (open_memstream is not on MinGW and
+// tmpfile needs a writable root there)
+static char scratch_path[64];
+
+static FILE *open_scratch(void)
+{
+   checked_sprintf(scratch_path, sizeof(scratch_path), "blast-dump-%d.tmp",
+                   (int)getpid());
+   FILE *f = fopen(scratch_path, "w+b");
+   ck_assert_ptr_nonnull(f);
+   return f;
+}
+
+static char *slurp_close(FILE *f)
+{
+   fflush(f);
+   const long len = ftell(f);
+   rewind(f);
+   char *buf = xmalloc((size_t)len + 1);
+   const size_t n = fread(buf, 1, (size_t)len, f);
+   buf[n] = '\0';
+   fclose(f);
+   remove(scratch_path);
+   return buf;
 }
 
 START_TEST(test_exhaustive)
@@ -1061,10 +1088,9 @@ START_TEST(test_dump_smt2)
    (void)blast_holds(b, q);
 
    char *buf = NULL;
-   size_t len = 0;
-   FILE *f = open_memstream(&buf, &len);
+   FILE *f = open_scratch();
    blast_dump_smt2(b, f, &q, 1);
-   fclose(f);
+   buf = slurp_close(f);
 
    ck_assert_ptr_nonnull(strstr(buf, "(declare-const v0 (_ BitVec 6))"));
    ck_assert_ptr_nonnull(strstr(buf, "bvsdiv"));
@@ -1073,9 +1099,9 @@ START_TEST(test_dump_smt2)
    free(buf);
 
    // The problem itself
-   f = open_memstream(&buf, &len);
+   f = open_scratch();
    blast_dump_problem_smt2(b, f, &q, 1, NULL, 0, "(assert false)\n");
-   fclose(f);
+   buf = slurp_close(f);
    ck_assert_ptr_nonnull(strstr(buf, "(assert (and (not f2)"));
    ck_assert_ptr_nonnull(strstr(buf, "(assert false)"));
    free(buf);
@@ -1100,9 +1126,9 @@ START_TEST(test_dump_smt2)
                             .value = value };
    b = blast_new(c, &shape2);
    (void)blast_holds(b, e);
-   f = open_memstream(&buf, &len);
+   f = open_scratch();
    blast_dump_smt2(b, f, &e, 1);
-   fclose(f);
+   buf = slurp_close(f);
    ck_assert_ptr_nonnull(strstr(buf, "(ite (= ((_ zero_extend 1) n0)"));
    free(buf);
 

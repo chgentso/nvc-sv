@@ -589,6 +589,11 @@ typedef struct _core_design {
    uint64_t         opt_us;
    uint64_t         sched_us;
    uint64_t         emit_us;
+   uint64_t         precompile_us;
+   uint32_t         census_units;     // NVC_SV_CORE_CENSUS: units emitted,
+   uint32_t         census_exact;     // distinct by content,
+   uint32_t         census_shape;     // distinct with state offsets renumbered
+   uint32_t         precompile_units; // units queued by svcore_precompile_design
 } core_design_t;
 
 static inline uint32_t core_nwords(uint32_t width)
@@ -713,5 +718,6 @@ void svcore_sched_free(core_sched_t *s);
 // core-emit.c
 void svcore_emit_region(core_region_t *r, mir_context_t *mc);
 void svcore_emit_design(core_design_t *d, mir_context_t *mc);
+void svcore_precompile_design(core_design_t *d, mir_context_t *mc);
 
 #endif  // _SVCORE_CORE_IR_H

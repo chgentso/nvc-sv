@@ -211,6 +211,7 @@ void svcore_prepare_design(tree_t top, mir_context_t *mc, cover_data_t *cover)
       svcore_opt_design(cd);
       svcore_schedule_design(cd);
       svcore_emit_design(cd, mc);
+      svcore_precompile_design(cd, mc);
    }
 }
 

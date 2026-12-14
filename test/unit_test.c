@@ -50,10 +50,13 @@ static int run_suite(Suite *s, const char *name, int argc, char **argv)
 
    SRunner *sr = srunner_create(s);
 
-   if (srunner_fork_status(sr) == CK_NOFORK) {
+   // Without fork (MinGW) a failing test cannot be isolated, so the whole
+   // run is skipped; suites named on the command line still run in process
+   if (srunner_fork_status(sr) == CK_NOFORK && argc == 1) {
       static bool warned_fork = false;
       if (!warned_fork) {
-         printf("WARNING: skipping unit tests due to CK_FORK=no\n");
+         printf("WARNING: skipping unit tests due to CK_FORK=no "
+                "(name suites to run them in process)\n");
          warned_fork = true;
       }
       return 0;

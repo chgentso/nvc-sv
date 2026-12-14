@@ -18,6 +18,7 @@
 #include "test_util.h"
 #include "ident.h"
 #include "jit/jit.h"
+#include "jit/jit-cache.h"
 #include "jit/jit-priv.h"
 #include "lib.h"
 #include "lower.h"
@@ -34,6 +35,7 @@
 #include "vlog/vlog-phase.h"
 #include "vpi/vpi-model.h"
 
+#include <dirent.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -4075,6 +4077,101 @@ START_TEST(test_svcore_astar_static_slice_sens)
 }
 END_TEST
 
+static const char *census_src =
+   "module leaf (input logic clk, input logic [7:0] a, output logic [7:0] q);\n"
+   "  logic [7:0] r;\n"
+   "  always @(posedge clk) r <= a + 8'd3;\n"
+   "  assign q = r ^ a;\n"
+   "endmodule\n"
+   "\n"
+   "module tb_census;\n"
+   "  logic clk = 0;\n"
+   "  logic [7:0] a0 = 1, a1 = 2, q0, q1;\n"
+   "  always #5 clk = ~clk;\n"
+   "  leaf u0 (.clk(clk), .a(a0), .q(q0));\n"
+   "  leaf u1 (.clk(clk), .a(a1), .q(q1));\n"
+   "  initial #50 $finish;\n"
+   "endmodule\n";
+
+START_TEST(test_svcore_census_counts_shapes)
+{
+   // The census emits every unit twice and counts distinct digests; the
+   // shape count (state offsets numbered by first use) never exceeds the
+   // exact count
+   setenv("NVC_SV_CORE_CENSUS", "1", 1);
+   elab_vlog_src(census_src, "TB_CENSUS");
+   unsetenv("NVC_SV_CORE_CENSUS");
+
+   core_design_t *d = svcore_get_design();
+   ck_assert_ptr_nonnull(d);
+   ck_assert_int_gt(d->census_units, 0);
+   ck_assert_int_ge(d->census_exact, 1);
+   ck_assert_int_le(d->census_exact, d->census_units);
+   ck_assert_int_ge(d->census_shape, 1);
+   ck_assert_int_le(d->census_shape, d->census_exact);
+
+   // The second pass leaves the units themselves as the first emitted them
+   const core_region_t *r = d->regions.items[0];
+   ck_assert_ptr_nonnull(r->sched);
+   ck_assert(!r->sched->failed);
+   svcore_reset();
+}
+END_TEST
+
+static unsigned count_dir_entries(const char *dir)
+{
+   unsigned n = 0;
+   DIR *dp = opendir(dir);
+   ck_assert_ptr_nonnull(dp);
+   struct dirent *de;
+   while ((de = readdir(dp)) != NULL) {
+      if (de->d_name[0] != '.')
+         n++;
+   }
+   closedir(dp);
+   return n;
+}
+
+static unsigned precompile_run(const char *mode)
+{
+   char tmpl[] = "/tmp/nvc-svcore-pre-XXXXXX";
+   char *dir = mkdtemp(tmpl);
+   ck_assert_ptr_nonnull(dir);
+
+   opt_set_int(OPT_JIT_CACHE, 1);
+   opt_set_str(OPT_JIT_CACHE_DIR, dir);
+   setenv("NVC_SV_CORE_PRECOMPILE", mode, 1);
+
+   elab_vlog_src(census_src, "TB_CENSUS");
+   core_design_t *d = svcore_get_design();
+   ck_assert_ptr_nonnull(d);
+   const unsigned queued = d->precompile_units;
+   const unsigned files = count_dir_entries(dir);
+   if (queued == 0)
+      ck_assert_int_eq(files, 0);
+   else
+      ck_assert_int_gt(files, 0);
+
+   svcore_reset();
+   unsetenv("NVC_SV_CORE_PRECOMPILE");
+   jit_cache_clear();
+   return queued;
+}
+
+START_TEST(test_svcore_precompile_off)
+{
+   ck_assert_int_eq(precompile_run("0"), 0);
+}
+END_TEST
+
+START_TEST(test_svcore_precompile_all)
+{
+   // Every unit is compiled on the worker threads during elaboration, so the
+   // code cache is warm when the run starts
+   ck_assert_int_gt(precompile_run("all"), 0);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -4107,6 +4204,9 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_fuzz_s2_multi_en_pulse_and_sel_viol);
    tcase_add_test(tc, test_svcore_astar_explicit_sens_and_reset_init);
    tcase_add_test(tc, test_svcore_astar_static_slice_sens);
+   tcase_add_test(tc, test_svcore_census_counts_shapes);
+   tcase_add_test(tc, test_svcore_precompile_off);
+   tcase_add_test(tc, test_svcore_precompile_all);
    suite_add_tcase(s, tc);
 
    return s;

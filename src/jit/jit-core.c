@@ -98,6 +98,7 @@ typedef struct _jit_pool    jit_pool_t;
 typedef struct {
    jit_func_t *func;
    jit_tier_t *tier;
+   uint8_t     prep;   // 1: compile ahead of use, 2: only if hot in an earlier run
 } jit_job_t;
 
 struct _jit_pool {
@@ -126,6 +127,7 @@ typedef struct _jit_tier {
    int            threshold;
    jit_plugin_t   plugin;
    void          *context;
+   unsigned       precompile_hits;
 } jit_tier_t;
 
 typedef struct {
@@ -1920,9 +1922,35 @@ static void *jit_pool_worker(void *arg)
       pool->in_flight++;
       jit_mutex_unlock(&pool->mtx);
 
-      if (!jit_is_shutdown(job.func->jit))
+      if (job.prep && !jit_is_shutdown(job.func->jit)) {
+         // Ahead-of-time compile (jit_precompile): the main thread has not
+         // generated IR, so ask the code cache by MIR key first
+         jit_func_t *f = job.func;
+         if (job.prep == 2 && job.tier->plugin.was_hot != NULL
+             && !(*job.tier->plugin.was_hot)(f->jit, f->handle,
+                                             job.tier->context)) {
+            // Left for the run: compiled when it turns out hot there
+            store_release(&f->next_tier, job.tier);
+            goto done;
+         }
+         const bool hit = job.tier->plugin.cached != NULL
+            && (*job.tier->plugin.cached)(f->jit, f->handle,
+                                          job.tier->context);
+         if (hit) {
+            f->hotness = 0;
+            relaxed_add(&job.tier->precompile_hits, 1);
+         }
+         else {
+            jit_fill_irbuf(f);
+            f->hotness = 0;
+            (*job.tier->plugin.cgen)(f->jit, f->handle, job.tier->context);
+         }
+      }
+      else if (!jit_is_shutdown(job.func->jit))
          (*job.tier->plugin.cgen)(job.func->jit, job.func->handle,
                                   job.tier->context);
+
+   done:
 
       jit_mutex_lock(&pool->mtx);
       pool->in_flight--;
@@ -1976,7 +2004,7 @@ static jit_pool_t *jit_pool_ensure(jit_t *j)
    return pool;
 }
 
-static void jit_pool_enqueue(jit_pool_t *pool, jit_func_t *f, jit_tier_t *tier)
+static void jit_pool_enqueue_job(jit_pool_t *pool, jit_job_t job)
 {
    jit_mutex_lock(&pool->mtx);
    if (pool->stop || jit_is_shutdown(pool->jit)) {
@@ -1998,11 +2026,16 @@ static void jit_pool_enqueue(jit_pool_t *pool, jit_func_t *f, jit_tier_t *tier)
       pool->cap   = newcap;
    }
 
-   pool->queue[pool->tail] = (jit_job_t){ .func = f, .tier = tier };
+   pool->queue[pool->tail] = job;
    pool->tail = (pool->tail + 1u) & (pool->cap - 1u);
    pool->count++;
    jit_cond_signal(&pool->cv);
    jit_mutex_unlock(&pool->mtx);
+}
+
+static void jit_pool_enqueue(jit_pool_t *pool, jit_func_t *f, jit_tier_t *tier)
+{
+   jit_pool_enqueue_job(pool, (jit_job_t){ .func = f, .tier = tier });
 }
 
 static void jit_pool_enqueue_spec(jit_pool_t *pool, jit_func_t *f)
@@ -2145,6 +2178,51 @@ void jit_tier_up(jit_func_t *f)
 
    if (!jit_is_shutdown(f->jit))
       (*tier->plugin.cgen)(f->jit, f->handle, tier->context);
+}
+
+unsigned jit_precompile(jit_t *j, const ident_t *names, unsigned count,
+                        unsigned nworkers, bool hot_only, unsigned *hits)
+{
+   // Compile the named functions on nworkers threads and wait for them, so
+   // that they are in the code cache when the simulation starts.  A function
+   // already in the cache is only looked up.  Returns the number queued.
+   if (hits != NULL)
+      *hits = 0;
+
+   jit_tier_t *tier = j->tiers;
+   if (tier == NULL || count == 0 || nworkers == 0
+       || !opt_get_int(OPT_JIT_CACHE) || jit_is_shutdown(j))
+      return 0;
+
+   const int saved = opt_get_int(OPT_JIT_WORKERS);
+   opt_set_int(OPT_JIT_WORKERS, (int)nworkers);
+   jit_pool_t *pool = jit_pool_ensure(j);
+   opt_set_int(OPT_JIT_WORKERS, saved);
+   if (pool == NULL)
+      return 0;
+
+   unsigned queued = 0;
+   for (unsigned i = 0; i < count; i++) {
+      jit_func_t *f = jit_get_func(j, jit_lazy_compile(j, names[i]));
+      if (atomic_xchg(&f->next_tier, NULL) == NULL)
+         continue;   // Already compiled, queued or not eligible
+      jit_pool_enqueue_job(pool, (jit_job_t){
+            .func = f, .tier = tier, .prep = hot_only ? 2 : 1 });
+      queued++;
+   }
+
+   for (;;) {
+      jit_mutex_lock(&pool->mtx);
+      const bool idle = pool->count == 0 && pool->in_flight == 0;
+      jit_mutex_unlock(&pool->mtx);
+      if (idle)
+         break;
+      usleep(1000);
+   }
+
+   if (hits != NULL)
+      *hits = relaxed_load(&tier->precompile_hits);
+   return queued;
 }
 
 void jit_tier_recompile(jit_func_t *f,

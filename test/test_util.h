@@ -24,6 +24,24 @@
 
 #include <check.h>
 
+// Positioned file access that also builds on MinGW (no pread/pwrite there)
+#include <fcntl.h>
+#include <unistd.h>
+
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
+
+static inline ssize_t test_pread(int fd, void *buf, size_t n, off_t off)
+{
+   return lseek(fd, off, SEEK_SET) == off ? read(fd, buf, n) : -1;
+}
+
+static inline ssize_t test_pwrite(int fd, const void *buf, size_t n, off_t off)
+{
+   return lseek(fd, off, SEEK_SET) == off ? write(fd, buf, n) : -1;
+}
+
 #ifndef ck_assert_ptr_nonnull
 #define ck_assert_ptr_nonnull(p) ck_assert_ptr_ne(p, NULL)
 #endif
