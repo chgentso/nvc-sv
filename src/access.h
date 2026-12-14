@@ -79,6 +79,8 @@ bool access_is_explicit(void);
 // The level the access specifications and implied sets give PATH (a
 // dotted path in lower case) and the specification which gave it
 access_level_t access_match_path(const char *path, const char **why);
+access_level_t access_match_path_ex(const char *path, bool include_wave,
+                                    const char **why);
 
 // As above for a Verilog unpacked array, which --wave makes visible only
 // if the waveform dump writes it (--dump-arrays or an exact include)

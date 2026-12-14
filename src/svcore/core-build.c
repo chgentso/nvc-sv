@@ -25,6 +25,7 @@
 #include "option.h"
 #include "svcore/core-ir.h"
 #include "svsim/svsim.h"
+#include "svsim/svsim-plan.h"
 #include "tree.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
@@ -139,6 +140,7 @@ static void core_region_free(core_region_t *r)
       ACLEAR(r->astars.items[i].sens_nets);
    ACLEAR(r->astars);
    ACLEAR(r->mat_nets);
+   ACLEAR(r->writables);
    for (unsigned i = 0; i < r->cutouts.count; i++)
       ACLEAR(r->cutouts.items[i].ports);
    ACLEAR(r->cutouts);
@@ -192,8 +194,6 @@ bool svcore_is_enabled(cover_data_t *cover)
       && cover == NULL
       && !opt_get_int(OPT_DEBUG_STMTS)
       && !access_is_full(NULL)
-      && !access_has_implied_full()
-      && !access_has_non_cover_specs()
       && !access_has_wave_specs()
       && opt_get_int(OPT_SIM_THREADS) <= 1;
 }
@@ -561,6 +561,7 @@ struct _blk_node {
    hash_t           *drv_map;        // decl -> drv_list_t *
    hset_t           *dyn_wr_mems;    // 1D unpacked vars written with dynamic index
    hset_t           *mat_decls;      // Hierarchically read from outside region
+   hset_t           *wr_decls;       // Writable cut-point decls (force/uvm_hdl/access/VHDL)
    hset_t           *ext_wr_decls;   // Hierarchically written from outside
    hset_t           *forced_decls;   // Local decls targeted by force/release
    hset_t           *inout_passthru_ports; // Ports of bn aliased to cut-out inout children
@@ -589,6 +590,7 @@ typedef struct {
    hash_t          *block_map;     // tree_t -> blk_node_t *
    shash_t         *path_map;      // norm_path -> blk_node_t *
    A(href_rec_t)    hrefs;
+   A(obs_ref_t)     ext_rd_refs;
    A(drv_list_t *)  drv_pool;
    A(int64_t *)     const_pool;
    bool             has_uvm_hdl;
@@ -1127,6 +1129,29 @@ static vlog_node_t find_target_decl(blk_node_t *target_bn, vlog_node_t href)
    return vlog_has_ref(href) ? canonical_decl(vlog_ref(href)) : NULL;
 }
 
+static bool blk_add_wr_decl(blk_node_t *bn, vlog_node_t d)
+{
+   if (bn == NULL || d == NULL)
+      return false;
+   d = canonical_decl(d);
+   if (d == NULL)
+      return false;
+   const vlog_kind_t dk = vlog_kind(d);
+   if (dk != V_NET_DECL && dk != V_VAR_DECL)
+      return false;
+   if (decl_is_user_nettype(d))
+      return false;
+   uint32_t w = 1, md = 0;
+   int64_t mlo = 0;
+   bool sg = false, ts = false, im = false, mu = true;
+   if (!decl_type_info(d, &w, &sg, &ts, &im, &md, &mlo, &mu) || im)
+      return false;
+   if (bn->wr_decls == NULL)
+      bn->wr_decls = hset_new(8);
+   hset_insert(bn->wr_decls, d);
+   return true;
+}
+
 static void record_href(build_index_t *idx, blk_node_t *src_bn,
                         vlog_node_t href, bool is_write)
 {
@@ -1145,14 +1170,18 @@ static void record_href(build_index_t *idx, blk_node_t *src_bn,
 
    if (is_write || is_subr) {
       if (target_bn != NULL) {
-         if (is_write) {
+         if (is_write && !is_subr) {
             if (target_bn->ext_wr_decls == NULL)
                target_bn->ext_wr_decls = hset_new(8);
             if (decl != NULL)
                hset_insert(target_bn->ext_wr_decls, decl);
+            if (!blk_add_wr_decl(target_bn, decl))
+               blk_disqualify(target_bn, "external hier write");
          }
-         blk_disqualify(target_bn, is_subr ? "external hier call"
-                                           : "external hier write");
+         else {
+            blk_disqualify(target_bn, is_subr ? "external hier call"
+                                              : "external hier write");
+         }
       }
       blk_disqualify(src_bn, is_subr ? "hier call" : "hier write");
    }
@@ -1259,16 +1288,333 @@ static void propagate_forced_ports(blk_node_t *bn)
                 || !vlog_has_ref(pm))
                continue;
             if (expr_touches_forced(bn, vlog_value(pm))) {
+               vlog_node_t formal = vlog_ref(pm);
+               vlog_node_t fd = canonical_decl(formal);
+               if (vlog_kind(formal) == V_PORT_DECL) {
+                  const v_port_kind_t pk = vlog_subkind(formal);
+                  if (pk == V_PORT_INPUT)
+                     continue;
+                  if (pk == V_PORT_OUTPUT && fd != NULL
+                      && vlog_kind(fd) == V_VAR_DECL)
+                     continue;
+                  if (pk == V_PORT_OUTPUT && fd != NULL
+                      && vlog_kind(fd) == V_NET_DECL) {
+                     if (ch->forced_decls == NULL)
+                        ch->forced_decls = hset_new(8);
+                     hset_insert(ch->forced_decls, fd);
+                     if (!blk_add_wr_decl(ch, fd))
+                        blk_disqualify(ch, "forced port net");
+                     continue;
+                  }
+               }
                blk_disqualify(ch, "forced port net");
-               vlog_node_t fd = canonical_decl(vlog_ref(pm));
-               if (ch->forced_decls == NULL)
-                  ch->forced_decls = hset_new(8);
-               hset_insert(ch->forced_decls, fd);
+               if (fd != NULL) {
+                  if (ch->forced_decls == NULL)
+                     ch->forced_decls = hset_new(8);
+                  hset_insert(ch->forced_decls, fd);
+               }
             }
          }
       }
       propagate_forced_ports(ch);
    }
+}
+
+static bool blk_is_vhdl_component_wrapper(const blk_node_t *bn)
+{
+   if (bn == NULL || bn->block == NULL || tree_decls(bn->block) == 0)
+      return false;
+   tree_t h = tree_decl(bn->block, 0);
+   return tree_kind(h) == T_HIER && tree_subkind(h) == T_COMPONENT;
+}
+
+static ident_t strip_vhdl_ext_ident(ident_t id)
+{
+   const char *s = istr(id);
+   const size_t len = ident_len(id);
+   if (len > 2 && s[0] == '\\' && s[len - 1] == '\\') {
+      LOCAL_TEXT_BUF tb = tb_new();
+      for (size_t k = 1; k + 1 < len; k++) {
+         tb_append(tb, s[k]);
+         if (s[k] == '\\' && k + 2 < len && s[k + 1] == '\\')
+            k++;
+      }
+      return ident_new(tb_get(tb));
+   }
+   return id;
+}
+
+static blk_node_t *find_child_block_ci(blk_node_t *bn, ident_t name)
+{
+   ident_t stripped = strip_vhdl_ext_ident(name);
+   for (unsigned i = 0; i < bn->children.count; i++) {
+      blk_node_t *ch = bn->children.items[i];
+      if (ident_casecmp(tree_ident(ch->block), name)
+          || (stripped != name && ident_casecmp(tree_ident(ch->block), stripped)))
+         return ch;
+   }
+   return NULL;
+}
+
+static vlog_node_t find_vlog_decl_ci(vlog_node_t body, ident_t name)
+{
+   if (body == NULL || vlog_kind(body) != V_INST_BODY)
+      return NULL;
+   ident_t stripped = strip_vhdl_ext_ident(name);
+   const unsigned ndecls = vlog_decls(body);
+   for (unsigned i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(body, i);
+      if (vlog_has_ident(d)
+          && (ident_casecmp(vlog_ident(d), name)
+              || (stripped != name && ident_casecmp(vlog_ident(d), stripped))))
+         return canonical_decl(d);
+   }
+   return NULL;
+}
+
+static void mark_vhdl_ename_target(build_index_t *idx, blk_node_t *bn,
+                                   tree_t ename, bool is_write)
+{
+   if (ename == NULL || tree_kind(ename) != T_EXTERNAL_NAME)
+      return;
+   if (tree_class(ename) != C_SIGNAL)
+      return;
+
+   const int nparts = tree_parts(ename);
+   if (nparts < 2)
+      return;
+
+   blk_node_t *cur = NULL;
+   int start = 0;
+   tree_t p0 = tree_part(ename, 0);
+   switch (tree_subkind(p0)) {
+   case PE_ABSOLUTE:
+      {
+         tree_t p1 = tree_part(ename, 1);
+         if (tree_subkind(p1) != PE_SIMPLE)
+            return;
+         ident_t rname = tree_ident(p1);
+         for (unsigned i = 0; i < idx->roots.count; i++) {
+            if (ident_casecmp(tree_ident(idx->roots.items[i]->block), rname)) {
+               cur = idx->roots.items[i];
+               break;
+            }
+         }
+         start = 2;
+      }
+      break;
+   case PE_RELATIVE:
+      cur = bn;
+      start = 1;
+      break;
+   default:
+      return;
+   }
+
+   for (int i = start; i < nparts - 1 && cur != NULL; i++) {
+      while (cur != NULL && blk_is_vhdl_component_wrapper(cur)
+             && cur->children.count > 0)
+         cur = cur->children.items[0];
+      if (cur == NULL)
+         break;
+
+      tree_t pe = tree_part(ename, i);
+      switch (tree_subkind(pe)) {
+      case PE_CARET:
+         do {
+            cur = cur->parent;
+         } while (cur != NULL && blk_is_vhdl_component_wrapper(cur));
+         break;
+      case PE_SIMPLE:
+         cur = find_child_block_ci(cur, tree_ident(pe));
+         break;
+      case PE_GENERATE:
+         {
+            int64_t gidx = 0;
+            if (tree_has_value(pe) && folded_int(tree_value(pe), &gidx)) {
+               ident_t g1 = ident_sprintf("%s(%"PRIi64")",
+                                          istr(tree_ident(pe)), gidx);
+               ident_t g2 = ident_sprintf("%s[%"PRIi64"]",
+                                          istr(tree_ident(pe)), gidx);
+               blk_node_t *next = find_child_block_ci(cur, g1);
+               if (next == NULL)
+                  next = find_child_block_ci(cur, g2);
+               cur = next;
+            }
+            else {
+               // Dynamic generate index: conservatively match all matching children
+               const char *prefix = istr(tree_ident(pe));
+               const size_t plen = strlen(prefix);
+               ident_t obj_name = tree_ident(tree_part(ename, nparts - 1));
+               for (unsigned ci = 0; ci < cur->children.count; ci++) {
+                  blk_node_t *ch = cur->children.items[ci];
+                  const char *cname = istr(tree_ident(ch->block));
+                  if (strncasecmp(cname, prefix, plen) == 0
+                      && (cname[plen] == '(' || cname[plen] == '[')) {
+                     vlog_node_t d = find_vlog_decl_ci(ch->body, obj_name);
+                     if (d != NULL) {
+                        if (is_write) {
+                           if (!blk_add_wr_decl(ch, d))
+                              blk_disqualify(ch, "vhdl external write");
+                        }
+                        else {
+                           obs_ref_t ref = { .owner = ch, .decl = d };
+                           APUSH(idx->ext_rd_refs, ref);
+                        }
+                     }
+                  }
+               }
+               return;
+            }
+         }
+         break;
+      default:
+         return;
+      }
+   }
+
+   while (cur != NULL && blk_is_vhdl_component_wrapper(cur)
+          && cur->children.count > 0)
+      cur = cur->children.items[0];
+
+   if (cur == NULL || cur->body == NULL)
+      return;
+
+   tree_t last = tree_part(ename, nparts - 1);
+   if (tree_subkind(last) != PE_SIMPLE)
+      return;
+   vlog_node_t d = find_vlog_decl_ci(cur->body, tree_ident(last));
+   if (d == NULL)
+      return;
+
+   if (is_write) {
+      if (!blk_add_wr_decl(cur, d))
+         blk_disqualify(cur, "vhdl external write");
+   }
+   else {
+      obs_ref_t ref = { .owner = cur, .decl = d };
+      APUSH(idx->ext_rd_refs, ref);
+   }
+}
+
+static tree_t unwrap_vhdl_ename_target(tree_t t)
+{
+   for (int depth = 0; t != NULL && depth < 16; depth++) {
+      switch (tree_kind(t)) {
+      case T_EXTERNAL_NAME:
+         return t;
+      case T_ARRAY_REF:
+      case T_ARRAY_SLICE:
+      case T_RECORD_REF:
+      case T_ALL:
+         t = tree_value(t);
+         break;
+      case T_REF:
+         if (tree_has_ref(t) && tree_kind(tree_ref(t)) == T_ALIAS)
+            t = tree_value(tree_ref(t));
+         else
+            return NULL;
+         break;
+      default:
+         return NULL;
+      }
+   }
+   return NULL;
+}
+
+typedef struct {
+   build_index_t *idx;
+   blk_node_t    *bn;
+} vhdl_ename_ctx_t;
+
+static void vhdl_ename_visit_cb(tree_t t, void *context)
+{
+   vhdl_ename_ctx_t *vc = context;
+   switch (tree_kind(t)) {
+   case T_FORCE:
+   case T_RELEASE:
+   case T_SIGNAL_ASSIGN:
+      {
+         tree_t en = unwrap_vhdl_ename_target(tree_target(t));
+         if (en != NULL)
+            mark_vhdl_ename_target(vc->idx, vc->bn, en, true);
+      }
+      break;
+   case T_PARAM:
+      {
+         tree_t en = unwrap_vhdl_ename_target(tree_value(t));
+         if (en != NULL)
+            mark_vhdl_ename_target(vc->idx, vc->bn, en, true);
+      }
+      break;
+   case T_EXTERNAL_NAME:
+      mark_vhdl_ename_target(vc->idx, vc->bn, t, false);
+      break;
+   default:
+      break;
+   }
+}
+
+static void scan_vhdl_enames(build_index_t *idx)
+{
+   for (unsigned i = 0; i < idx->all_blocks.count; i++) {
+      blk_node_t *bn = idx->all_blocks.items[i];
+      if (bn->body != NULL)
+         continue;   // Verilog block
+      vhdl_ename_ctx_t vc = { .idx = idx, .bn = bn };
+      const unsigned ndecls = tree_decls(bn->block);
+      for (unsigned d = 0; d < ndecls; d++)
+         tree_visit(tree_decl(bn->block, d), vhdl_ename_visit_cb, &vc);
+      const unsigned nstmts = tree_stmts(bn->block);
+      for (unsigned s = 0; s < nstmts; s++) {
+         tree_t st = tree_stmt(bn->block, s);
+         if (tree_kind(st) != T_BLOCK)
+            tree_visit(st, vhdl_ename_visit_cb, &vc);
+      }
+   }
+}
+
+static bool is_synth_sva_decl(vlog_node_t d);
+
+static void scan_plan_observability(build_index_t *idx, bool include_wave)
+{
+   svsim_plan_t *plan = svsim_plan_current();
+   bool owned = false;
+   if (plan == NULL) {
+      plan = svsim_plan_build(idx->top);
+      owned = true;
+   }
+
+   const bool rt_hdl_read = svsim_plan_needs_runtime(plan)
+      && !access_is_explicit();
+
+   for (unsigned i = 0; i < idx->all_blocks.count; i++) {
+      blk_node_t *bn = idx->all_blocks.items[i];
+      if (bn->body == NULL || vlog_kind(bn->body) != V_INST_BODY)
+         continue;
+      const unsigned ndecls = vlog_decls(bn->body);
+      for (unsigned j = 0; j < ndecls; j++) {
+         vlog_node_t d = vlog_decl(bn->body, j);
+         const vlog_kind_t dk = vlog_kind(d);
+         if (dk != V_NET_DECL && dk != V_VAR_DECL)
+            continue;
+         if (is_synth_sva_decl(d))
+            continue;
+         const access_level_t lvl =
+            svsim_plan_ext_level(plan, bn->block, d, include_wave);
+         if (lvl == ACCESS_RW) {
+            if (!blk_add_wr_decl(bn, d))
+               blk_disqualify(bn, "writable memory");
+         }
+         else if (lvl == ACCESS_READ || rt_hdl_read) {
+            obs_ref_t ref = { .owner = bn, .decl = d };
+            APUSH(idx->ext_rd_refs, ref);
+         }
+      }
+   }
+
+   if (owned)
+      svsim_plan_free(plan);
 }
 
 static void scan_hrefs_node(build_index_t *idx, blk_node_t *bn,
@@ -1976,6 +2322,24 @@ static bool is_readonly_observer_sysfunc(ident_t id)
    return true;
 }
 
+static bool is_readonly_observer_pkg_call(const blk_node_t *bn, vlog_node_t subr)
+{
+   if (subr == NULL)
+      return false;
+   if (vlog_kind(subr) != V_FUNC_DECL && vlog_kind(subr) != V_TASK_DECL)
+      return false;
+   if (bn->decl_set != NULL && hset_contains(bn->decl_set, subr))
+      return false;
+   if (!vlog_has_ident(subr))
+      return false;
+   const char *name = istr(vlog_ident(subr));
+   return strcmp(name, "uvm_report_error") == 0
+      || strcmp(name, "uvm_report_warning") == 0
+      || strcmp(name, "uvm_report_info") == 0
+      || strcmp(name, "uvm_report_fatal") == 0
+      || strcmp(name, "uvm_report") == 0;
+}
+
 typedef struct {
    build_index_t  *idx;
    blk_node_t     *bn;
@@ -1984,6 +2348,7 @@ typedef struct {
    A(obs_ref_t)    refs;
    A(vlog_node_t)  funcs;
    bool            in_func;
+   bool            allow_delay;
    bool            ok;
 } obs_check_ctx_t;
 
@@ -2268,10 +2633,51 @@ static bool obs_check_node(obs_check_ctx_t *oc, vlog_node_t v, bool is_lhs)
          return false;
       return true;
 
+   case V_DELAY_CONTROL:
+      if (!oc->allow_delay) {
+         oc->ok = false;
+         return false;
+      }
+      return !vlog_has_value(v) || obs_check_node(oc, vlog_value(v), false);
+
+   case V_TIMING:
+      if (!oc->allow_delay || vlog_kind(vlog_value(v)) != V_DELAY_CONTROL) {
+         oc->ok = false;
+         return false;
+      }
+      if (!obs_check_node(oc, vlog_value(v), false))
+         return false;
+      for (unsigned i = 0; i < vlog_stmts(v); i++) {
+         if (!obs_check_node(oc, vlog_stmt(v, i), false))
+            return false;
+      }
+      return true;
+
+   case V_VOID_CALL:
+      return vlog_has_value(v) && obs_check_node(oc, vlog_value(v), false);
+
+   case V_USER_TCALL:
+      if (!vlog_has_ref(v) || !is_readonly_observer_pkg_call(oc->bn, vlog_ref(v))) {
+         oc->ok = false;
+         return false;
+      }
+      for (unsigned i = 0; i < vlog_params(v); i++) {
+         if (!obs_check_node(oc, vlog_param(v, i), false))
+            return false;
+      }
+      return true;
+
    case V_SYS_TCALL:
       if (!is_readonly_observer_systask(vlog_ident(v))) {
          oc->ok = false;
          return false;
+      }
+      if (oc->allow_delay) {
+         const char *sn = istr(vlog_ident(v));
+         if (strcmp(sn, "$finish") == 0 || strcmp(sn, "$stop") == 0) {
+            oc->ok = false;
+            return false;
+         }
       }
       for (unsigned i = 0; i < vlog_params(v); i++) {
          if (!obs_check_node(oc, vlog_param(v, i), false))
@@ -2297,6 +2703,13 @@ static bool obs_check_node(obs_check_ctx_t *oc, vlog_node_t v, bool is_lhs)
       }
       {
          vlog_node_t f = vlog_ref(v);
+         if (is_readonly_observer_pkg_call(oc->bn, f)) {
+            for (unsigned i = 0; i < vlog_params(v); i++) {
+               if (!obs_check_node(oc, vlog_param(v, i), false))
+                  return false;
+            }
+            return true;
+         }
          if (vlog_kind(f) != V_FUNC_DECL || (vlog_flags(f) & VLOG_F_DPI)) {
             oc->ok = false;
             return false;
@@ -2307,8 +2720,7 @@ static bool obs_check_node(obs_check_ctx_t *oc, vlog_node_t v, bool is_lhs)
          }
          if (!hset_contains(oc->seen_funcs, f)) {
             hset_insert(oc->seen_funcs, f);
-            const bool is_local = (oc->bn->decl_set != NULL
-                                   && hset_contains(oc->bn->decl_set, f));
+            const bool is_local = (blk_find_decl_owner(oc->bn, f) != NULL);
             const bool saved_in_func = oc->in_func;
             oc->in_func = true;
             hset_insert(oc->locals, f);
@@ -2410,17 +2822,17 @@ static bool obs_check_node(obs_check_ctx_t *oc, vlog_node_t v, bool is_lhs)
 static bool stmt_is_coexisting_observer(build_index_t *idx, blk_node_t *bn,
                                         vlog_node_t s)
 {
-   obs_check_ctx_t oc = {
-      .idx        = idx,
-      .bn         = bn,
-      .locals     = hset_new(16),
-      .seen_funcs = hset_new(8),
-      .refs       = AINIT,
-      .funcs      = AINIT,
-      .ok         = true,
-   };
-
    const vlog_kind_t sk = vlog_kind(s);
+   obs_check_ctx_t oc = {
+      .idx         = idx,
+      .bn          = bn,
+      .locals      = hset_new(16),
+      .seen_funcs  = hset_new(8),
+      .refs        = AINIT,
+      .funcs       = AINIT,
+      .allow_delay = (sk == V_INITIAL && bn->parent != NULL),
+      .ok          = true,
+   };
    if (sk == V_ALWAYS) {
       const unsigned nst = vlog_stmts(s);
       if (nst == 1 && vlog_kind(vlog_stmt(s, 0)) == V_TIMING) {
@@ -9790,6 +10202,8 @@ static void populate_block_nets(flat_ctx_t *fc, blk_node_t *bn,
          .init_v       = -1,
          .rd_vert      = -1,
       };
+      if (bn->wr_decls != NULL && hset_contains(bn->wr_decls, d))
+         net.flags |= CORE_NET_WRITABLE;
       if (bn->mat_decls != NULL && hset_contains(bn->mat_decls, d)) {
          net.flags |= CORE_NET_MATERIALISED;
          fc->r->n_materialised++;
@@ -9970,10 +10384,17 @@ static void collapse_port_maps(flat_ctx_t *fc, blk_node_t *bn, bool is_root)
                || (cnet->decl != NULL && vlog_kind(cnet->decl) == V_NET_DECL
                    && (vlog_subkind(cnet->decl) == V_NET_TRI0
                        || vlog_subkind(cnet->decl) == V_NET_TRI1));
+            const bool wr_no_collapse =
+               (vlog_subkind(formal) == V_PORT_OUTPUT
+                && cnet->decl != NULL && vlog_kind(cnet->decl) == V_VAR_DECL
+                && ((pnet->flags | cnet->flags) & CORE_NET_WRITABLE) != 0)
+               || (vlog_subkind(formal) == V_PORT_INPUT
+                   && (cnet->flags & CORE_NET_WRITABLE) != 0
+                   && !(pnet->flags & CORE_NET_WRITABLE));
             if (!pnet->is_mem && !cnet->is_mem
                 && pnet->width == cnet->width
                 && pnet->is_two_state == cnet->is_two_state
-                && !both_root_io && !either_tri_pull) {
+                && !both_root_io && !either_tri_pull && !wr_no_collapse) {
                // Always merge child into parent (or root IO stays representative)
                int32_t rep = pnid, sub = cnid;
                if ((cnet->flags & (CORE_NET_INPUT | CORE_NET_OUTPUT)) != 0) {
@@ -9982,7 +10403,8 @@ static void collapse_port_maps(flat_ctx_t *fc, blk_node_t *bn, bool is_root)
                }
                fc->r->nets.items[sub].alias_to = rep;
                fc->r->nets.items[rep].flags |=
-                  (fc->r->nets.items[sub].flags & CORE_NET_MATERIALISED);
+                  (fc->r->nets.items[sub].flags
+                   & (CORE_NET_MATERIALISED | CORE_NET_WRITABLE));
                if (fc->r->nets.items[rep].driver_v < 0
                    && fc->r->nets.items[sub].driver_v >= 0)
                   fc->r->nets.items[rep].driver_v = fc->r->nets.items[sub].driver_v;
@@ -10945,6 +11367,183 @@ static void split_mixed_state_comb_nets(flat_ctx_t *fc)
    }
 }
 
+static void split_writable_nets(flat_ctx_t *fc)
+{
+   core_region_t *r = fc->r;
+   const unsigned orig_nets = r->nets.count;
+
+   bool any = false;
+   for (unsigned i = 0; i < orig_nets; i++) {
+      const core_net_t *net = &(r->nets.items[i]);
+      if (net->alias_to < 0 && !net->is_mem
+          && (net->flags & CORE_NET_WRITABLE) != 0
+          && (net->flags & CORE_NET_INPUT) == 0) {
+         any = true;
+         break;
+      }
+   }
+   if (!any)
+      return;
+
+   int32_t *wr_in_nid LOCAL = xmalloc_array(orig_nets, sizeof(int32_t));
+   for (unsigned i = 0; i < orig_nets; i++)
+      wr_in_nid[i] = -1;
+
+   for (unsigned i = 0; i < orig_nets; i++) {
+      if (r->nets.items[i].alias_to >= 0 || r->nets.items[i].is_mem)
+         continue;
+      if ((r->nets.items[i].flags & CORE_NET_WRITABLE) == 0
+          || (r->nets.items[i].flags & CORE_NET_INPUT) != 0)
+         continue;
+
+      uint32_t mat_idx = UINT32_MAX;
+      for (unsigned m = 0; m < r->mat_nets.count; m++) {
+         const core_mat_t *cm = &(r->mat_nets.items[m]);
+         if (!cm->is_mem && !cm->is_scalarised
+             && core_net_find(r, cm->raw_nid) == (int32_t)i) {
+            mat_idx = m;
+            break;
+         }
+      }
+      if (mat_idx == UINT32_MAX)
+         continue;
+
+      const uint32_t fl = r->nets.items[i].flags;
+      const bool has_int_driver = (fl & (CORE_NET_FF | CORE_NET_LATCH)) != 0
+         || r->nets.items[i].driver_v >= 0 || r->nets.items[i].init_v >= 0;
+
+      uint32_t out_idx = UINT32_MAX;
+      for (unsigned k = 0; k < r->outputs.count; k++) {
+         if (core_net_find(r, r->outputs.items[k]) == (int32_t)i) {
+            out_idx = k;
+            break;
+         }
+      }
+      if (out_idx == UINT32_MAX && has_int_driver) {
+         out_idx = r->outputs.count;
+         r->nets.items[i].flags |= CORE_NET_OUTPUT;
+         APUSH(r->outputs, (int32_t)i);
+         APUSH(r->output_ports, NULL);
+      }
+
+      const bool is_undriven_var = r->nets.items[i].driver_v < 0
+         && r->nets.items[i].decl != NULL
+         && vlog_kind(r->nets.items[i].decl) == V_VAR_DECL;
+      const bool is_proc_var = has_int_driver
+         && (((fl & (CORE_NET_FF | CORE_NET_LATCH)) != 0) || is_undriven_var);
+
+      const int32_t in_nid = (int32_t)r->nets.count;
+      const core_net_t orig = r->nets.items[i];
+      core_net_t inet = {
+         .id           = in_nid,
+         .width        = orig.width,
+         .is_signed    = orig.is_signed,
+         .is_two_state = orig.is_two_state,
+         .flags        = CORE_NET_INPUT | CORE_NET_WRITABLE
+                         | (orig.flags & (CORE_NET_CLOCK | CORE_NET_ASYNC_RST)),
+         .block        = orig.block,
+         .decl         = orig.decl,
+         .hier_name    = ident_sprintf("%s$wr_in", istr(orig.hier_name)),
+         .alias_to     = -1,
+         .driver_v     = -1,
+         .init_v       = -1,
+         .rd_vert      = -1,
+      };
+      APUSH(r->nets, inet);
+
+      const uint32_t in_idx = r->inputs.count;
+      APUSH(r->inputs, in_nid);
+      APUSH(r->input_ports, NULL);
+
+      r->nets.items[i].rd_vert = -1;
+      wr_in_nid[i] = in_nid;
+
+      core_writable_t cw = {
+         .out_idx     = out_idx,
+         .in_idx      = in_idx,
+         .mat_idx     = mat_idx,
+         .is_proc_var = is_proc_var,
+      };
+      APUSH(r->writables, cw);
+   }
+
+   // Rewrite all internal consumers to read the cut-point input net
+   for (unsigned vi = 0; vi < r->verts.count; vi++) {
+      core_vert_t *v = &(r->verts.items[vi]);
+      if (v->op == CORE_OP_NET_RD && v->a >= 0) {
+         const int32_t cn = core_net_find(r, v->a);
+         if (cn >= 0 && (uint32_t)cn < orig_nets && wr_in_nid[cn] >= 0)
+            v->a = wr_in_nid[cn];
+      }
+   }
+   for (unsigned fi = 0; fi < r->ffs.count; fi++) {
+      core_ff_t *ff = &(r->ffs.items[fi]);
+      if (ff->clk_net >= 0) {
+         const int32_t cn = core_net_find(r, ff->clk_net);
+         if (cn >= 0 && (uint32_t)cn < orig_nets && wr_in_nid[cn] >= 0) {
+            ff->clk_net = wr_in_nid[cn];
+            r->nets.items[ff->clk_net].flags |= CORE_NET_CLOCK;
+         }
+      }
+      if (ff->rst_net >= 0) {
+         const int32_t cn = core_net_find(r, ff->rst_net);
+         if (cn >= 0 && (uint32_t)cn < orig_nets && wr_in_nid[cn] >= 0) {
+            ff->rst_net = wr_in_nid[cn];
+            r->nets.items[ff->rst_net].flags |= CORE_NET_ASYNC_RST;
+         }
+      }
+      if (ff->xedge_rst_net >= 0) {
+         const int32_t cn = core_net_find(r, ff->xedge_rst_net);
+         if (cn >= 0 && (uint32_t)cn < orig_nets && wr_in_nid[cn] >= 0) {
+            ff->xedge_rst_net = wr_in_nid[cn];
+            r->nets.items[ff->xedge_rst_net].flags |= CORE_NET_ASYNC_RST;
+         }
+      }
+   }
+   for (unsigned mi = 0; mi < r->memwrs.count; mi++) {
+      core_memwr_t *mw = &(r->memwrs.items[mi]);
+      if (mw->clk_net >= 0) {
+         const int32_t cn = core_net_find(r, mw->clk_net);
+         if (cn >= 0 && (uint32_t)cn < orig_nets && wr_in_nid[cn] >= 0) {
+            mw->clk_net = wr_in_nid[cn];
+            r->nets.items[mw->clk_net].flags |= CORE_NET_CLOCK;
+         }
+      }
+      if (mw->rst_net >= 0) {
+         const int32_t cn = core_net_find(r, mw->rst_net);
+         if (cn >= 0 && (uint32_t)cn < orig_nets && wr_in_nid[cn] >= 0) {
+            mw->rst_net = wr_in_nid[cn];
+            r->nets.items[mw->rst_net].flags |= CORE_NET_ASYNC_RST;
+         }
+      }
+      if (mw->xedge_rst_net >= 0) {
+         const int32_t cn = core_net_find(r, mw->xedge_rst_net);
+         if (cn >= 0 && (uint32_t)cn < orig_nets && wr_in_nid[cn] >= 0) {
+            mw->xedge_rst_net = wr_in_nid[cn];
+            r->nets.items[mw->xedge_rst_net].flags |= CORE_NET_ASYNC_RST;
+         }
+      }
+   }
+   for (unsigned vi = 0; vi < r->viols.count; vi++) {
+      core_viol_t *vl = &(r->viols.items[vi]);
+      if (vl->clk_net >= 0) {
+         const int32_t cn = core_net_find(r, vl->clk_net);
+         if (cn >= 0 && (uint32_t)cn < orig_nets && wr_in_nid[cn] >= 0) {
+            vl->clk_net = wr_in_nid[cn];
+            r->nets.items[vl->clk_net].flags |= CORE_NET_CLOCK;
+         }
+      }
+   }
+   for (unsigned ai = 0; ai < r->astars.count; ai++) {
+      core_astar_t *as = &(r->astars.items[ai]);
+      for (unsigned k = 0; k < as->sens_nets.count; k++) {
+         const int32_t cn = core_net_find(r, as->sens_nets.items[k]);
+         if (cn >= 0 && (uint32_t)cn < orig_nets && wr_in_nid[cn] >= 0)
+            as->sens_nets.items[k] = wr_in_nid[cn];
+      }
+   }
+}
+
 static void emit_multi_nba_pulse_ffs(flat_ctx_t *fc)
 {
    core_region_t *r = fc->r;
@@ -11358,6 +11957,21 @@ static void wire_observer_blocks(core_region_t *r, blk_node_t *root_bn)
    hset_free(need_obs);
 }
 
+static void wire_mat_shells(build_index_t *idx, core_region_t *r,
+                            blk_node_t *root_bn)
+{
+   for (unsigned i = 0; i < r->mat_nets.count; i++) {
+      tree_t mb = r->mat_nets.items[i].block;
+      if (mb == NULL || mb == root_bn->block)
+         continue;
+      blk_node_t *mbn = hash_get(idx->block_map, mb);
+      if (mbn == NULL)
+         continue;
+      for (blk_node_t *anc = mbn; anc != NULL && anc != root_bn; anc = anc->parent)
+         add_cutout_shell(r, anc->block);
+   }
+}
+
 static core_region_t *flatten_region(build_index_t *idx, blk_node_t *root_bn,
                                      int32_t region_id)
 {
@@ -11399,6 +12013,9 @@ static core_region_t *flatten_region(build_index_t *idx, blk_node_t *root_bn,
 
    // 2c. Wire coexisting read-only observer blocks & their ancestor shells
    wire_observer_blocks(r, root_bn);
+
+   // 2d. Ensure ancestor rt_scope_t shells exist for all materialised child nets
+   wire_mat_shells(idx, r, root_bn);
 
    // 3. Lower non-collapsed V_PORT_MAPs as continuous assignments
    for (unsigned i = 0; i < fc.port_assigns.count; i++) {
@@ -11464,6 +12081,9 @@ static core_region_t *flatten_region(build_index_t *idx, blk_node_t *root_bn,
    // 6b. Split nets that mix FF/latch slices with combinational slice drivers
    //     so the combinational slices remain live on top of the state net.
    split_mixed_state_comb_nets(&fc);
+
+   // 6b2. Split writable cut-point nets into (output driver -> rt_signal_t -> input watch)
+   split_writable_nets(&fc);
 
    // 6c. Reject explicit always @(sens_list) blocks that read mutable nets
    //     outside their sensitivity list (constant/unwritten ROM regs are OK).
@@ -11728,13 +12348,14 @@ core_design_t *svcore_build_regions(tree_t top)
    // Scan all V_HIER_REF reads and writes
    scan_all_hrefs(&idx);
 
+   // Scan VHDL external names referencing Verilog signals (read & force/write)
+   scan_vhdl_enames(&idx);
+
+   // Scan svsim_plan external/tool visibility (--access, uvm_hdl_*, etc.)
+   scan_plan_observability(&idx, false);
+
    core_design_t *design = NULL;
    blk_list_t region_roots = AINIT;
-
-   // Runtime string-based HDL backdoor (uvm_hdl_*) needs full VPI/svsim_plan
-   // visibility across all scopes; fall back to svsim/islands.
-   if (idx.has_uvm_hdl)
-      goto cleanup;
 
    // Propagate local force/release targets across child port boundaries
    for (unsigned i = 0; i < idx.roots.count; i++)
@@ -11783,6 +12404,32 @@ core_design_t *svcore_build_regions(tree_t top)
       }
    }
 
+   // Mark externally observed (VHDL external names, --access, uvm_hdl_*) as MATERIALISED
+   for (unsigned i = 0; i < idx.ext_rd_refs.count; i++) {
+      const obs_ref_t ref = idx.ext_rd_refs.items[i];
+      if (ref.owner != NULL && ref.owner->region_id >= 0 && ref.decl != NULL) {
+         if (ref.owner->mat_decls == NULL)
+            ref.owner->mat_decls = hset_new(8);
+         hset_insert(ref.owner->mat_decls, ref.decl);
+      }
+   }
+
+   // Every writable cut-point decl must also be MATERIALISED
+   for (unsigned i = 0; i < idx.all_blocks.count; i++) {
+      blk_node_t *bn = idx.all_blocks.items[i];
+      if (bn->region_id < 0 || bn->wr_decls == NULL || bn->body == NULL)
+         continue;
+      const unsigned ndecls = vlog_decls(bn->body);
+      for (unsigned j = 0; j < ndecls; j++) {
+         vlog_node_t d = vlog_decl(bn->body, j);
+         if (hset_contains(bn->wr_decls, d)) {
+            if (bn->mat_decls == NULL)
+               bn->mat_decls = hset_new(8);
+            hset_insert(bn->mat_decls, d);
+         }
+      }
+   }
+
    // Phase 3: Flatten each region into a word-level 4-state DFG
    design = xcalloc(sizeof(core_design_t));
    design->top = top;
@@ -11800,7 +12447,6 @@ core_design_t *svcore_build_regions(tree_t top)
        || opt_get_int(OPT_VERBOSE))
       print_core_report(design, &idx, dump_detail);
 
- cleanup:
    // Free index structures
    ACLEAR(region_roots);
    for (unsigned i = 0; i < idx.drv_pool.count; i++) {
@@ -11820,6 +12466,7 @@ core_design_t *svcore_build_regions(tree_t top)
       if (bn->drv_map != NULL) hash_free(bn->drv_map);
       if (bn->dyn_wr_mems != NULL) hset_free(bn->dyn_wr_mems);
       if (bn->mat_decls != NULL) hset_free(bn->mat_decls);
+      if (bn->wr_decls != NULL) hset_free(bn->wr_decls);
       if (bn->ext_wr_decls != NULL) hset_free(bn->ext_wr_decls);
       if (bn->forced_decls != NULL) hset_free(bn->forced_decls);
       if (bn->inout_passthru_ports != NULL) hset_free(bn->inout_passthru_ports);
@@ -11833,6 +12480,7 @@ core_design_t *svcore_build_regions(tree_t top)
    ACLEAR(idx.all_blocks);
    ACLEAR(idx.roots);
    ACLEAR(idx.hrefs);
+   ACLEAR(idx.ext_rd_refs);
    hash_free(idx.block_map);
    shash_free(idx.path_map);
 

@@ -1514,6 +1514,77 @@ bool svsim_plan_body_writable(svsim_plan_t *p, vlog_node_t body,
    return false;
 }
 
+access_level_t svsim_plan_ext_level(svsim_plan_t *p, tree_t block,
+                                    vlog_node_t decl, bool include_wave)
+{
+   if (p == NULL || (decl = plan_decl(decl)) == NULL)
+      return ACCESS_NONE;
+
+   const plan_block_t *pb = hash_get(p->block_map, block);
+   if (pb == NULL)
+      return ACCESS_NONE;
+
+   access_level_t level = ACCESS_NONE;
+
+   const obs_t *o = hash_get(p->obs, decl);
+   if (o != NULL) {
+      switch (o->kind) {
+      case OBS_FORCE:
+      case OBS_DEPOSIT:
+      case OBS_HDL_PATH:
+         if (o->level > level)
+            level = o->level;
+         break;
+      case OBS_DUMPVARS:
+         if (include_wave && o->level > level)
+            level = o->level;
+         break;
+      default:
+         break;
+      }
+   }
+
+   if (pb->marks != NULL && (o = hash_get(pb->marks, decl)) != NULL) {
+      switch (o->kind) {
+      case OBS_FORCE:
+      case OBS_DEPOSIT:
+      case OBS_HDL_PATH:
+         if (o->level > level)
+            level = o->level;
+         break;
+      case OBS_DUMPVARS:
+         if (include_wave && o->level > level)
+            level = o->level;
+         break;
+      default:
+         break;
+      }
+   }
+
+   if (include_wave
+       && (p->dumpvars || (p->dumpscopes.count > 0 && dumpvars_scope(p, pb)))) {
+      if (ACCESS_READ > level)
+         level = ACCESS_READ;
+   }
+
+   if (level < ACCESS_RW && access_has_specs()) {
+      LOCAL_TEXT_BUF tb = tb_new();
+      decl_path(pb, decl, tb);
+
+      const vlog_kind_t dk = vlog_kind(decl);
+      const bool memory = (dk == V_VAR_DECL || dk == V_NET_DECL)
+         && vlog_ranges(decl) > 0;
+      const access_level_t ol = memory
+         ? (include_wave ? access_match_memory(tb_get(tb), decl, NULL)
+                         : access_match_path_ex(tb_get(tb), false, NULL))
+         : access_match_path_ex(tb_get(tb), include_wave, NULL);
+      if (ol > level)
+         level = ol;
+   }
+
+   return level;
+}
+
 void svsim_plan_set_kernel(svsim_plan_t *p, vlog_node_t body,
                            vlog_node_t *modelled, unsigned nmodelled,
                            vlog_node_t *kernel, unsigned nkernel)

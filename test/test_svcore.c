@@ -16,6 +16,7 @@
 //
 
 #include "test_util.h"
+#include "access.h"
 #include "ident.h"
 #include "jit/jit.h"
 #include "jit/jit-cache.h"
@@ -6555,6 +6556,513 @@ START_TEST(test_svcore_coexisting_observers_and_sva)
 }
 END_TEST
 
+START_TEST(test_svcore_writable_force_release_interior)
+{
+   const char *src =
+      "module wr_leaf(\n"
+      "  input  logic       clk,\n"
+      "  input  logic [7:0] din,\n"
+      "  output logic [7:0] dout\n"
+      ");\n"
+      "  wire  [7:0] comb_w = din ^ 8'h0f;\n"
+      "  logic [7:0] ff_q = 8'h00;\n"
+      "  always_ff @(posedge clk) ff_q <= comb_w;\n"
+      "  assign dout = ff_q + 8'd1;\n"
+      "endmodule\n"
+      "module wr_dut(\n"
+      "  input  logic       clk,\n"
+      "  input  logic [7:0] din,\n"
+      "  output logic [7:0] dout\n"
+      ");\n"
+      "  wr_leaf u_leaf(.clk(clk), .din(din), .dout(dout));\n"
+      "endmodule\n"
+      "module top_wr_force;\n"
+      "  logic       clk = 0;\n"
+      "  logic [7:0] din = 8'h10;\n"
+      "  wire  [7:0] dout;\n"
+      "  logic       done = 0;\n"
+      "  logic [7:0] err_cnt = 0;\n"
+      "  wr_dut dut(.clk(clk), .din(din), .dout(dout));\n"
+      "  initial begin\n"
+      "    // Cycle 1: comb_w = 0x10 ^ 0x0f = 0x1f -> ff_q = 0x1f, dout = 0x20\n"
+      "    #5 clk = 1; #5 clk = 0;\n"
+      "    if (dout !== 8'h20) err_cnt = err_cnt + 1;\n"
+      "    // Force interior comb net to 0xaa and verify FF captures forced value\n"
+      "    force dut.u_leaf.comb_w = 8'haa;\n"
+      "    #5 clk = 1; #5 clk = 0;\n"
+      "    if (dout !== 8'hab) err_cnt = err_cnt + 1;\n"
+      "    // Partial bit-slice force on comb net while driver changes\n"
+      "    release dut.u_leaf.comb_w;\n"
+      "    #1;\n"
+      "    if (dut.u_leaf.comb_w !== 8'h1f) err_cnt = err_cnt + 1;\n"
+      "    force dut.u_leaf.comb_w[3:0] = 4'h5;\n"
+      "    din = 8'h40; // live comb_w = 0x4f, forced low nibble -> 0x45\n"
+      "    #1;\n"
+      "    if (dut.u_leaf.comb_w !== 8'h45) err_cnt = err_cnt + 1;\n"
+      "    release dut.u_leaf.comb_w;\n"
+      "    #1;\n"
+      "    if (dut.u_leaf.comb_w !== 8'h4f) err_cnt = err_cnt + 1;\n"
+      "    // Force interior FF net to 0x55: clock must not overwrite while forced\n"
+      "    force dut.u_leaf.ff_q = 8'h55;\n"
+      "    #1;\n"
+      "    if (dout !== 8'h56) err_cnt = err_cnt + 1;\n"
+      "    #5 clk = 1; #5 clk = 0;\n"
+      "    if (dout !== 8'h56) err_cnt = err_cnt + 1;\n"
+      "    // Release FF: keeps 0x55 until next clock edge (IEEE 1800 10.6.2)\n"
+      "    release dut.u_leaf.ff_q;\n"
+      "    #1;\n"
+      "    if (dout !== 8'h56) err_cnt = err_cnt + 1;\n"
+      "    // Next clock edge captures live comb_w (0x4f) -> dout = 0x50\n"
+      "    #5 clk = 1; #5 clk = 0;\n"
+      "    if (dout !== 8'h50) err_cnt = err_cnt + 1;\n"
+      "    done = 1;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast = opt_get_int(OPT_ISLAND_FAST);
+   const char *saved_mir = getenv("NVC_ELAB_MIR");
+   char *saved_mir_copy LOCAL = saved_mir ? xstrdup(saved_mir) : NULL;
+
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+   opt_set_int(OPT_ISLAND_FAST, 1);
+   unsetenv("NVC_ELAB_MIR");
+
+   char workdir[128], libspec[160];
+   checked_sprintf(workdir, sizeof(workdir), "svcore_wr_force_%d", (int)getpid());
+   checked_sprintf(libspec, sizeof(libspec), "WRWORK:%s", workdir);
+
+   lib_t saved_work = lib_work();
+   lib_t wlib = lib_new(libspec);
+   lib_set_work(wlib);
+
+   svcore_reset();
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, strlen(src), loc_file_ref("test_wr_force.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t m;
+   while ((m = vlog_parse()) != NULL) {
+      lib_put_vlog(wlib, m);
+      vlog_check(m);
+      fail_if_errors();
+      vlog_simp(m);
+   }
+   lib_save(wlib);
+
+   ident_t qual = ident_prefix(lib_name(wlib), ident_new("top_wr_force"), '.');
+   object_t *top_obj = lib_get_generic(wlib, qual, NULL);
+   ck_assert_ptr_nonnull(top_obj);
+
+   mir_context_t *mc0 = mir_context_new();
+   unit_registry_t *ur0 = unit_registry_new(mc0);
+   jit_t *j0 = jit_new(ur0, mc0);
+   rt_model_t *m0 = model_new(j0, NULL);
+
+   object_t *tops[1] = { top_obj };
+   tree_t e = elab(tops, 1, j0, ur0, mc0, NULL, NULL, m0);
+   ck_assert_ptr_nonnull(e);
+   fail_if_errors();
+
+   core_design_t *d0 = svcore_get_design();
+   ck_assert_ptr_nonnull(d0);
+   ck_assert_uint_eq(d0->regions.count, 1);
+   core_region_t *r0 = d0->regions.items[0];
+   ck_assert(svcore_region_is_active(r0));
+   ck_assert_uint_eq(r0->cutouts.count, 0);
+   ck_assert_uint_ge(r0->writables.count, 2);
+
+   lib_put(wlib, e);
+   lib_save(wlib);
+   ck_assert(mir_persist_write(wlib, e, mc0));
+
+   model_free(m0);
+   jit_free(j0);
+   unit_registry_free(ur0);
+   mir_context_free(mc0);
+   vlog_lower_forget_context();
+   svcore_reset();
+
+   for (int pass = 0; pass < 2; pass++) {
+      if (pass == 0)
+         unsetenv("NVC_ELAB_MIR");
+      else
+         setenv("NVC_ELAB_MIR", "0", 1);
+
+      mir_context_t *mc1 = mir_context_new();
+      unit_registry_t *ur1 = unit_registry_new(mc1);
+      jit_t *j1 = jit_new(ur1, mc1);
+      vpi_context_t *vpi1 = vpi_context_new();
+      rt_model_t *m1 = model_new(j1, NULL);
+
+      reheat(e, ur1, mc1, NULL, m1);
+      fail_if_errors();
+
+      mir_persist_stats_t pstats = {};
+      mir_persist_get_stats(mc1, &pstats);
+      if (pass == 0)
+         ck_assert(pstats.loaded);
+      else
+         ck_assert(!pstats.loaded);
+
+      vpi_context_initialise(vpi1, e, m1, j1, 0, NULL);
+      model_reset(m1);
+      model_run(m1, UINT64_MAX);
+      fail_if_errors();
+
+      tree_t top_blk = tree_stmt(e, 0);
+      ck_assert_uint_eq(read_u8_signal(m1, top_blk, "done"), 1);
+      ck_assert_uint_eq(read_u8_signal(m1, top_blk, "err_cnt"), 0);
+
+      model_free(m1);
+      vpi_context_free(vpi1);
+      jit_free(j1);
+      unit_registry_free(ur1);
+      mir_context_free(mc1);
+      vlog_lower_forget_context();
+      svcore_reset();
+   }
+
+   lib_set_work(saved_work);
+   lib_destroy(wlib);
+   lib_free(wlib);
+
+   if (saved_mir_copy != NULL)
+      setenv("NVC_ELAB_MIR", saved_mir_copy, 1);
+   else
+      unsetenv("NVC_ELAB_MIR");
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
+START_TEST(test_svcore_uvm_hdl_and_access_specs)
+{
+   const char *src =
+      "typedef logic [1023:0] uvm_hdl_data_t;\n"
+      "import \"DPI-C\" context function int uvm_hdl_check_path(string path);\n"
+      "import \"DPI-C\" context function int uvm_hdl_read(string path, output uvm_hdl_data_t value);\n"
+      "import \"DPI-C\" context function int uvm_hdl_deposit(string path, uvm_hdl_data_t value);\n"
+      "import \"DPI-C\" context function int uvm_hdl_force(string path, uvm_hdl_data_t value);\n"
+      "import \"DPI-C\" context function int uvm_hdl_release(string path);\n"
+      "module hdl_sub(\n"
+      "  input  logic       clk,\n"
+      "  input  logic [7:0] din,\n"
+      "  output logic [7:0] dout\n"
+      ");\n"
+      "  wire  [7:0] obs_w = din + 8'd3;\n"
+      "  logic [7:0] ff_q  = 8'h00;\n"
+      "  always_ff @(posedge clk) ff_q <= obs_w;\n"
+      "  assign dout = ff_q ^ 8'hff;\n"
+      "endmodule\n"
+      "module hdl_dut(\n"
+      "  input  logic       clk,\n"
+      "  input  logic [7:0] din,\n"
+      "  output logic [7:0] dout\n"
+      ");\n"
+      "  hdl_sub u_sub(.clk(clk), .din(din), .dout(dout));\n"
+      "endmodule\n"
+      "module top_hdl_acc;\n"
+      "  logic       clk = 0;\n"
+      "  logic [7:0] din = 8'h10;\n"
+      "  wire  [7:0] dout;\n"
+      "  logic       done = 0;\n"
+      "  logic [7:0] err_cnt = 0;\n"
+      "  hdl_dut dut(.clk(clk), .din(din), .dout(dout));\n"
+      "  initial begin\n"
+      "    uvm_hdl_data_t v;\n"
+      "    string dyn_obs;\n"
+      "    #5 clk = 1; #5 clk = 0;\n"
+      "    // obs_w = 0x13, ff_q = 0x13, dout = 0xec\n"
+      "    dyn_obs = \"top_hdl_acc.dut.u_sub.obs_w\";\n"
+      "    if (!uvm_hdl_check_path(dyn_obs)) err_cnt = err_cnt + 1;\n"
+      "    if (!uvm_hdl_read(dyn_obs, v) || v[7:0] !== 8'h13) err_cnt = err_cnt + 1;\n"
+      "    // uvm_hdl_deposit on FF updates ff_q and propagates to dout\n"
+      "    if (!uvm_hdl_deposit(\"top_hdl_acc.dut.u_sub.ff_q\", 8'h2a)) err_cnt = err_cnt + 1;\n"
+      "    #1;\n"
+      "    if (dout !== 8'hd5) err_cnt = err_cnt + 1;\n"
+      "    // Next clock must capture live obs_w (0x13) again even though din did not change\n"
+      "    #5 clk = 1; #5 clk = 0;\n"
+      "    if (dout !== 8'hec) err_cnt = err_cnt + 1;\n"
+      "    // uvm_hdl_force & uvm_hdl_release on FF\n"
+      "    if (!uvm_hdl_force(\"top_hdl_acc.dut.u_sub.ff_q\", 8'h77)) err_cnt = err_cnt + 1;\n"
+      "    #5 clk = 1; #5 clk = 0;\n"
+      "    if (dout !== 8'h88) err_cnt = err_cnt + 1;\n"
+      "    if (!uvm_hdl_release(\"top_hdl_acc.dut.u_sub.ff_q\")) err_cnt = err_cnt + 1;\n"
+      "    #1;\n"
+      "    if (dout !== 8'h88) err_cnt = err_cnt + 1;\n"
+      "    #5 clk = 1; #5 clk = 0;\n"
+      "    if (dout !== 8'hec) err_cnt = err_cnt + 1;\n"
+      "    done = 1;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast = opt_get_int(OPT_ISLAND_FAST);
+
+   access_reset();
+   access_add_option("r:top_hdl_acc.dut.u_sub.obs_w,rw:top_hdl_acc.dut.u_sub.ff_q",
+                     "unit_test");
+
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+   opt_set_int(OPT_ISLAND_FAST, 1);
+
+   svcore_reset();
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, strlen(src), loc_file_ref("test_hdl_acc.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t m;
+   while ((m = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), m);
+      vlog_check(m);
+      fail_if_errors();
+      vlog_simp(m);
+   }
+
+   ident_t qual = ident_prefix(lib_name(lib_work()), ident_new("top_hdl_acc"), '.');
+   object_t *obj = lib_get_generic(lib_work(), qual, NULL);
+   ck_assert_ptr_nonnull(obj);
+
+   mir_context_t *mc = mir_context_new();
+   unit_registry_t *ur = unit_registry_new(mc);
+   jit_t *jit = jit_new(ur, mc);
+   rt_model_t *model = model_new(jit, NULL);
+   vpi_context_t *vpi = vpi_context_new();
+
+   object_t *tops[1] = { obj };
+   tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+   fail_if_errors();
+
+   core_design_t *d = svcore_get_design();
+   ck_assert_ptr_nonnull(d);
+   ck_assert_uint_eq(d->regions.count, 1);
+   ck_assert(svcore_region_is_active(d->regions.items[0]));
+   ck_assert_uint_ge(d->regions.items[0]->writables.count, 1);
+
+   vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+   model_reset(model);
+   model_run(model, UINT64_MAX);
+   fail_if_errors();
+
+   tree_t top_blk = tree_stmt(top, 0);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "done"), 1);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "err_cnt"), 0);
+
+   model_free(model);
+   vpi_context_free(vpi);
+   jit_free(jit);
+   unit_registry_free(ur);
+   mir_context_free(mc);
+   vlog_lower_forget_context();
+   svcore_reset();
+   access_reset();
+
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
+START_TEST(test_svcore_vhdl_external_name_read_and_force)
+{
+   const char *sv_src =
+      "module sv_en_leaf(\n"
+      "  input  logic       clk,\n"
+      "  input  logic [7:0] din,\n"
+      "  output logic [7:0] dout\n"
+      ");\n"
+      "  wire  [7:0] comb_mid = din ^ 8'h33;\n"
+      "  logic [7:0] ff_q = 8'h00;\n"
+      "  always_ff @(posedge clk) ff_q <= comb_mid;\n"
+      "  assign dout = ff_q + 8'd1;\n"
+      "endmodule\n"
+      "module sv_en_dut(\n"
+      "  input  logic       clk,\n"
+      "  input  logic [7:0] din,\n"
+      "  output logic [7:0] dout\n"
+      ");\n"
+      "  sv_en_leaf u_leaf(.clk(clk), .din(din), .dout(dout));\n"
+      "endmodule\n";
+
+   const char *vhdl_src =
+      "library ieee;\n"
+      "use ieee.std_logic_1164.all;\n"
+      "entity vhdl_en_top is end entity;\n"
+      "architecture beh of vhdl_en_top is\n"
+      "  component sv_en_dut is\n"
+      "    port (\n"
+      "      clk  : in  std_logic;\n"
+      "      din  : in  std_logic_vector(7 downto 0);\n"
+      "      dout : out std_logic_vector(7 downto 0)\n"
+      "    );\n"
+      "  end component;\n"
+      "  signal clk  : std_logic := '0';\n"
+      "  signal din  : std_logic_vector(7 downto 0) := x\"10\";\n"
+      "  signal dout : std_logic_vector(7 downto 0);\n"
+      "begin\n"
+      "  dut: sv_en_dut port map (clk => clk, din => din, dout => dout);\n"
+      "  process is\n"
+      "    alias ext_comb is << signal .vhdl_en_top.dut.u_leaf.comb_mid : std_logic_vector(7 downto 0) >>;\n"
+      "    alias ext_ff   is << signal .vhdl_en_top.dut.u_leaf.ff_q     : std_logic_vector(7 downto 0) >>;\n"
+      "  begin\n"
+      "    wait for 5 ns; clk <= '1'; wait for 5 ns; clk <= '0';\n"
+      "    -- comb_mid = 0x10 ^ 0x33 = 0x23, ff_q = 0x23, dout = 0x24\n"
+      "    assert ext_comb = x\"23\" report \"init comb mismatch\" severity failure;\n"
+      "    assert ext_ff = x\"23\" report \"init ff mismatch\" severity failure;\n"
+      "    assert dout = x\"24\" report \"init dout mismatch\" severity failure;\n"
+      "    -- Force internal SV comb wire from VHDL\n"
+      "    ext_comb <= force x\"a5\";\n"
+      "    wait for 5 ns; clk <= '1'; wait for 5 ns; clk <= '0';\n"
+      "    assert ext_ff = x\"a5\" report \"forced comb->ff mismatch\" severity failure;\n"
+      "    assert dout = x\"a6\" report \"forced comb->dout mismatch\" severity failure;\n"
+      "    -- Release internal SV comb wire: restores live 0x23\n"
+      "    ext_comb <= release;\n"
+      "    wait for 1 ns;\n"
+      "    assert ext_comb = x\"23\" report \"released comb mismatch\" severity failure;\n"
+      "    -- Force internal SV FF from VHDL\n"
+      "    ext_ff <= force x\"7e\";\n"
+      "    wait for 1 ns;\n"
+      "    assert dout = x\"7f\" report \"forced ff->dout mismatch\" severity failure;\n"
+      "    wait for 5 ns; clk <= '1'; wait for 5 ns; clk <= '0';\n"
+      "    assert dout = x\"7f\" report \"forced ff clobbered by clk\" severity failure;\n"
+      "    ext_ff <= release;\n"
+      "    wait for 5 ns; clk <= '1'; wait for 5 ns; clk <= '0';\n"
+      "    assert ext_ff = x\"23\" report \"post-release ff mismatch\" severity failure;\n"
+      "    assert dout = x\"24\" report \"post-release dout mismatch\" severity failure;\n"
+      "    wait;\n"
+      "  end process;\n"
+      "end architecture;\n";
+
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast = opt_get_int(OPT_ISLAND_FAST);
+   const vhdl_standard_t saved_std = standard();
+   const char *saved_mir = getenv("NVC_ELAB_MIR");
+   char *saved_mir_copy LOCAL = saved_mir ? xstrdup(saved_mir) : NULL;
+
+   set_standard(STD_08);
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+   opt_set_int(OPT_ISLAND_FAST, 1);
+   unsetenv("NVC_ELAB_MIR");
+
+   char workdir[128], libspec[160];
+   checked_sprintf(workdir, sizeof(workdir), "svcore_vhdl_en_%d", (int)getpid());
+   checked_sprintf(libspec, sizeof(libspec), "ENWORK:%s", workdir);
+
+   lib_t saved_work = lib_work();
+   lib_t wlib = lib_new(libspec);
+   lib_set_work(wlib);
+
+   svcore_reset();
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(sv_src, strlen(sv_src), loc_file_ref("sv_en_dut.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t vm;
+   while ((vm = vlog_parse()) != NULL) {
+      lib_put_vlog(wlib, vm);
+      vlog_check(vm);
+      fail_if_errors();
+      vlog_simp(vm);
+   }
+
+   input_from_buffer(vhdl_src, strlen(vhdl_src),
+                     loc_file_ref("vhdl_en_top.vhd", NULL), SOURCE_VHDL);
+   parse_check_and_simplify(T_ENTITY, T_ARCH);
+   fail_if_errors();
+   lib_save(wlib);
+
+   ident_t qual = ident_prefix(lib_name(wlib), ident_new("VHDL_EN_TOP"), '.');
+   tree_t top_t = lib_get(wlib, qual);
+   ck_assert_ptr_nonnull(top_t);
+
+   mir_context_t *mc0 = mir_context_new();
+   unit_registry_t *ur0 = unit_registry_new(mc0);
+   jit_t *j0 = jit_new(ur0, mc0);
+   rt_model_t *m0 = model_new(j0, NULL);
+
+   object_t *tops[1] = { tree_to_object(top_t) };
+   tree_t e = elab(tops, 1, j0, ur0, mc0, NULL, NULL, m0);
+   ck_assert_ptr_nonnull(e);
+   fail_if_errors();
+
+   core_design_t *d0 = svcore_get_design();
+   ck_assert_ptr_nonnull(d0);
+   ck_assert_uint_eq(d0->regions.count, 1);
+   core_region_t *r0 = d0->regions.items[0];
+   ck_assert(svcore_region_is_active(r0));
+   ck_assert_uint_eq(r0->cutouts.count, 0);
+   ck_assert_uint_ge(r0->writables.count, 2);
+
+   lib_put(wlib, e);
+   lib_save(wlib);
+   const bool persisted = mir_persist_write(wlib, e, mc0);
+
+   model_reset(m0);
+   model_run(m0, UINT64_MAX);
+   fail_if_errors();
+
+   model_free(m0);
+   jit_free(j0);
+   unit_registry_free(ur0);
+   mir_context_free(mc0);
+   vlog_lower_forget_context();
+   svcore_reset();
+
+   for (int pass = 0; pass < 2; pass++) {
+      if (pass == 0)
+         unsetenv("NVC_ELAB_MIR");
+      else
+         setenv("NVC_ELAB_MIR", "0", 1);
+
+      mir_context_t *mc1 = mir_context_new();
+      unit_registry_t *ur1 = unit_registry_new(mc1);
+      jit_t *j1 = jit_new(ur1, mc1);
+      rt_model_t *m1 = model_new(j1, NULL);
+
+      reheat(e, ur1, mc1, NULL, m1);
+      fail_if_errors();
+
+      mir_persist_stats_t pstats = {};
+      mir_persist_get_stats(mc1, &pstats);
+      if (pass == 0 && persisted)
+         ck_assert(pstats.loaded);
+      else
+         ck_assert(!pstats.loaded);
+
+      model_reset(m1);
+      model_run(m1, UINT64_MAX);
+      fail_if_errors();
+
+      model_free(m1);
+      jit_free(j1);
+      unit_registry_free(ur1);
+      mir_context_free(mc1);
+      vlog_lower_forget_context();
+      svcore_reset();
+   }
+
+   lib_set_work(saved_work);
+   lib_destroy(wlib);
+   lib_free(wlib);
+
+   if (saved_mir_copy != NULL)
+      setenv("NVC_ELAB_MIR", saved_mir_copy, 1);
+   else
+      unsetenv("NVC_ELAB_MIR");
+   set_standard(saved_std);
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -6605,6 +7113,9 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_disqualify_unpacked_param_fcall_nettype);
    tcase_add_test(tc, test_svcore_cutout_under_vhdl_parent);
    tcase_add_test(tc, test_svcore_coexisting_observers_and_sva);
+   tcase_add_test(tc, test_svcore_writable_force_release_interior);
+   tcase_add_test(tc, test_svcore_uvm_hdl_and_access_specs);
+   tcase_add_test(tc, test_svcore_vhdl_external_name_read_and_force);
    suite_add_tcase(s, tc);
 
    return s;

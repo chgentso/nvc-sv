@@ -447,6 +447,12 @@ access_level_t access_match_path(const char *path, const char **why)
    return match_path(path, true, why);
 }
 
+access_level_t access_match_path_ex(const char *path, bool include_wave,
+                                    const char **why)
+{
+   return match_path(path, include_wave, why);
+}
+
 access_level_t access_match_memory(const char *path, vlog_node_t decl,
                                    const char **why)
 {

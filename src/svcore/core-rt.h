@@ -51,6 +51,13 @@ void watch_set_inline_svcore(rt_watch_t *w, bool enable);
 bool rt_svcore_lookup_hier_sig(rt_model_t *m, const char *block_hier,
                                const char *decl_name,
                                rt_signal_t **sig_out, int32_t *off_out);
+void rt_svcore_set_signal_register(rt_signal_t *sig, bool is_reg);
+bool rt_svcore_publish_writable_signal(rt_model_t *m, rt_signal_t *sig,
+                                       int32_t sig_off, const uint64_t *a,
+                                       const uint64_t *b, const uint8_t *bytes,
+                                       uint32_t width, uint32_t nwords,
+                                       bool two_state, bool is_proc_var,
+                                       bool *blocked_by_force_out);
 
 // Lifecycle
 void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr);

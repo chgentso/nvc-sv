@@ -312,6 +312,13 @@ typedef struct {
 } core_ext_input_t;
 
 typedef struct {
+   uint32_t    out_idx;      // Index into r->outputs
+   uint32_t    in_idx;       // Index into r->inputs (watches the same rt_signal_t)
+   uint32_t    mat_idx;      // Index into r->mat_nets (owns rt_signal_t + hier map)
+   bool        is_proc_var;  // true = FF/latch/undriven var; false = comb/net
+} core_writable_t;
+
+typedef struct {
    tree_t           block;
    ident_t          hier_name;
    ident_t          parent_obs_unit; // Parent $core_obs unit if is_gen, else NULL
@@ -351,6 +358,7 @@ typedef struct {
    A(core_ext_input_t)   ext_inputs;   // External V_HIER_REF read inputs
    A(ident_t)            init_pkgs;    // Packages requiring $__init:<pkg> at t=0
    A(core_obs_block_t)   obs_blocks;   // Absorbed blocks with coexisting observer procs
+   A(core_writable_t)    writables;    // Writable cut points (force/release/uvm_hdl/VHDL)
 
    // Stats populated during flattening
    uint32_t         n_collapsed_nets;

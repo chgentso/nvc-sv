@@ -47,6 +47,12 @@ bool svsim_plan_needs_runtime(const svsim_plan_t *p);
 access_level_t svsim_plan_level(svsim_plan_t *p, tree_t block,
                                 vlog_node_t decl, text_buf_t *why);
 
+// External/tool visibility of DECL in BLOCK (uvm_hdl_*, --access /
+// --access-file, $deposit, force/release, and optionally --wave / $dumpvars),
+// excluding internal procedural / port / resolved-net observers.
+access_level_t svsim_plan_ext_level(svsim_plan_t *p, tree_t block,
+                                    vlog_node_t decl, bool include_wave);
+
 // Whether a run-time tool may read (or with WRITE also write) DECL in
 // BLOCK; if not MSG is set to the diagnostic text, which names NAME, or
 // with NAME NULL the path of the signal in the plan

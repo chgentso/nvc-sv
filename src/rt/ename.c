@@ -625,8 +625,6 @@ static void bind_verilog_external_name(tree_t name, tree_t where,
               istr(tree_ident(where)));
    }
 
-   jit_handle_t handle = jit_compile(j, tree_ident2(h));
-
    // Guard non-signal Verilog representations before dereferencing the
    // instance frame slot as a sig_shared_t *.
    vlog_node_t vtype = vlog_has_type(vd) ? vlog_type(vd) : NULL;
@@ -649,7 +647,11 @@ static void bind_verilog_external_name(tree_t name, tree_t where,
               vlog_kind(utype) == V_STRUCT_DECL ? "struct" : "union",
               istr(var_name));
 
-   void *ptr = jit_get_frame_var(j, handle, ctx, var_name);
+   void *ptr = rt_svcore_hier_var(get_model(), container, var_name);
+   if (ptr == NULL) {
+      jit_handle_t handle = jit_compile(j, tree_ident2(h));
+      ptr = jit_get_frame_var(j, handle, ctx, var_name);
+   }
    sig_shared_t *sv_ss = *(sig_shared_t **)ptr;
    rt_signal_t *sv_sig = container_of(sv_ss, rt_signal_t, shared);
 

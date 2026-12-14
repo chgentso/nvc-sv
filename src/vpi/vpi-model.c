@@ -1824,23 +1824,28 @@ static void *vpi_get_ptr(c_abstractDecl *decl)
       if (core_ptr != NULL)
          return (decl->mptr = core_ptr);
 
+      const bool is_core = rt_svcore_is_root_scope(m, s->rtscope)
+         || rt_svcore_is_shell_scope(m, s->rtscope);
+
       if (s->handle == JIT_HANDLE_INVALID) {
          tree_t hier = tree_decl(s->rtscope->where, 0);
          assert(tree_kind(hier) == T_HIER);
 
          ident_t unit_name = tree_ident2(hier);
-         if (rt_svcore_is_root_scope(m, s->rtscope)
-             || rt_svcore_is_shell_scope(m, s->rtscope)) {
+         if (is_core) {
             ident_t obs_name = ident_prefix(tree_ident(hier),
                                             ident_new("$core_obs"), '$');
             if (mir_contains_unit(jit_get_mir(jit), obs_name))
                unit_name = obs_name;
+            else
+               unit_name = NULL;
          }
 
-         s->handle = jit_lazy_compile(jit, unit_name);
+         if (unit_name != NULL)
+            s->handle = jit_lazy_compile(jit, unit_name);
       }
 
-      if (s->rtscope->privdata != MPTR_INVALID)
+      if (s->handle != JIT_HANDLE_INVALID && s->rtscope->privdata != MPTR_INVALID)
          ctx = *mptr_get(s->rtscope->privdata);
    }
 
@@ -9538,6 +9543,12 @@ static hdl_access_t hdl_check_access(c_abstractScope *scope,
       return HDL_SIGNAL;
 
    rt_model_t *model = vpi_get_model(vpi_context());
+   if (!write && scope->rtscope != NULL && decl->where != NULL
+       && rt_svcore_hier_var(model, scope->rtscope->where,
+                             vlog_ident(decl->where)) != NULL) {
+      free(msg);
+      return HDL_SIGNAL;
+   }
    switch (rt_svsim_hdl_net(model, scope->rtscope, decl->where, g)) {
    case SVSIM_HDL_KERNEL:
       free(msg);

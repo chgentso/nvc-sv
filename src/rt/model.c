@@ -14584,6 +14584,93 @@ bool rt_svcore_lookup_hier_sig(rt_model_t *m, const char *block_hier,
    return true;
 }
 
+void rt_svcore_set_signal_register(rt_signal_t *sig, bool is_reg)
+{
+   if (sig == NULL)
+      return;
+   if (is_reg)
+      sig->shared.flags |= SIG_F_REGISTER;
+   else
+      sig->shared.flags &= ~SIG_F_REGISTER;
+}
+
+bool rt_svcore_publish_writable_signal(rt_model_t *m, rt_signal_t *sig,
+                                       int32_t sig_off, const uint64_t *a,
+                                       const uint64_t *b, const uint8_t *bytes,
+                                       uint32_t width, uint32_t nwords,
+                                       bool two_state, bool is_proc_var,
+                                       bool *blocked_by_force_out)
+{
+   if (blocked_by_force_out != NULL)
+      *blocked_by_force_out = false;
+   if (sig == NULL || width == 0)
+      return false;
+
+   if (sig->shared.flags & SIG_F_PACKED) {
+      const bool is4 = (sig->shared.flags & SIG_F_PACKED4) != 0;
+      const uint32_t sig_w = sig->bit_width;
+      const uint32_t sig_nw = (sig_w + 63u) / 64u;
+      const bool forced = (sig->nexus.flags & NET_F_FORCED) != 0;
+      if (forced && blocked_by_force_out != NULL)
+         *blocked_by_force_out = true;
+
+      if (!is_proc_var) {
+         uint64_t *drv_a = (uint64_t *)(sig->shared.data + 2 * sig->shared.size);
+         uint64_t *drv_b = is4 ? drv_a + sig_nw : NULL;
+         packed_rmw_range(drv_a, drv_b, sig_w, (uint32_t)sig_off, width,
+                          a, two_state ? NULL : b, NULL);
+         sig->shared.flags |= SIG_F_PACKED_DRIVEN;
+         sig->shared.flags &= ~SIG_F_REGISTER;
+      }
+
+      const uint32_t flags = two_state ? PACK_SRC_VEC2 : 0;
+      if (nwords == 1)
+         deposit_packed_apply(m, sig, (uint32_t)sig_off, width,
+                              a[0], two_state ? 0 : b[0],
+                              flags | PACK_SRC_SCALAR, true, false);
+      else
+         deposit_packed_apply(m, sig, (uint32_t)sig_off, width,
+                              (uint64_t)(uintptr_t)a,
+                              two_state ? 0 : (uint64_t)(uintptr_t)b,
+                              flags, true, false);
+      return true;
+   }
+
+   if (!is_proc_var) {
+      assert(sig->nexus.size == 1);
+      memcpy(sig->shared.data + 2 * sig->shared.size + sig_off, bytes, width);
+      sig->shared.flags &= ~SIG_F_REGISTER;
+   }
+
+   bool any_forced = false;
+   uint32_t pos = 0;
+   for (rt_nexus_t *n = &(sig->nexus); n != NULL; n = n->chain) {
+      const uint32_t n_lo = pos;
+      const uint32_t n_hi = pos + n->width;
+      pos = n_hi;
+      if ((int32_t)n_hi <= sig_off || (int32_t)n_lo >= sig_off + (int32_t)width)
+         continue;
+      rt_nexus_t *target = alias_hub_for_nexus(m, n) ?: n;
+      if (target->flags & NET_F_FORCED)
+         any_forced = true;
+      if (!is_proc_var && target != n) {
+         const uint32_t ov_lo = MAX((uint32_t)sig_off, n_lo);
+         const uint32_t ov_hi = MIN((uint32_t)sig_off + width, n_hi);
+         memcpy((uint8_t *)nexus_initial(target) + (ov_lo - n_lo),
+                bytes + (ov_lo - (uint32_t)sig_off), ov_hi - ov_lo);
+      }
+   }
+
+   if (any_forced && blocked_by_force_out != NULL)
+      *blocked_by_force_out = true;
+
+   if (memcmp(sig->shared.data + sig_off, bytes, width) != 0) {
+      deposit_signal(m, sig, bytes, sig_off, width);
+      return !any_forced;
+   }
+   return false;
+}
+
 void model_svsim_init_event(rt_model_t *m, rt_signal_t *s, uint32_t offset,
                             int32_t count)
 {

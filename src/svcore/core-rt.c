@@ -60,12 +60,15 @@ typedef enum {
    CORE_IO_TWO_STATE = (1u << 0),
    CORE_IO_CLOCK     = (1u << 1),
    CORE_IO_ASYNC_RST = (1u << 2),
+   CORE_IO_WRITABLE  = (1u << 3),
+   CORE_IO_WR_PROC   = (1u << 4),
 } core_desc_io_flags_t;
 
 typedef enum {
    CORE_MAT_TWO_STATE  = (1u << 0),
    CORE_MAT_IS_MEM     = (1u << 1),
    CORE_MAT_SCALARISED = (1u << 2),
+   CORE_MAT_WRITABLE   = (1u << 3),
 } core_desc_mat_flags_t;
 
 typedef enum {
@@ -595,6 +598,30 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
 
    const uint32_t root_name_str = strtab_add(&sb, istr(r->root_name));
 
+   // Map writable input/output/mat indices from r->writables
+   uint32_t *wr_in_to_out LOCAL = xmalloc_array(MAX(1u, r->inputs.count),
+                                                sizeof(uint32_t));
+   uint8_t *wr_in_proc LOCAL = xcalloc_array(MAX(1u, r->inputs.count), 1);
+   uint8_t *wr_out_flags LOCAL = xcalloc_array(MAX(1u, r->outputs.count), 1);
+   uint8_t *wr_mat_flag LOCAL = xcalloc_array(MAX(1u, r->mat_nets.count), 1);
+   for (unsigned i = 0; i < r->inputs.count; i++)
+      wr_in_to_out[i] = CORE_NO_SLOT;
+   for (unsigned i = 0; i < r->writables.count; i++) {
+      const core_writable_t *cw = &(r->writables.items[i]);
+      if (cw->in_idx < r->inputs.count) {
+         wr_in_to_out[cw->in_idx] = cw->out_idx;
+         if (cw->is_proc_var)
+            wr_in_proc[cw->in_idx] = 1;
+      }
+      if (cw->out_idx < r->outputs.count) {
+         wr_out_flags[cw->out_idx] |= CORE_IO_WRITABLE;
+         if (cw->is_proc_var)
+            wr_out_flags[cw->out_idx] |= CORE_IO_WR_PROC;
+      }
+      if (cw->mat_idx < r->mat_nets.count)
+         wr_mat_flag[cw->mat_idx] = 1;
+   }
+
    // Inputs
    for (unsigned i = 0; i < r->inputs.count; i++) {
       const int32_t nid = r->inputs.items[i];
@@ -603,6 +630,11 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       if (net->is_two_state) fl |= CORE_IO_TWO_STATE;
       if (net->flags & CORE_NET_CLOCK) fl |= CORE_IO_CLOCK;
       if (net->flags & CORE_NET_ASYNC_RST) fl |= CORE_IO_ASYNC_RST;
+      if (wr_in_to_out[i] != CORE_NO_SLOT) {
+         fl |= CORE_IO_WRITABLE;
+         if (wr_in_proc[i])
+            fl |= CORE_IO_WR_PROC;
+      }
       const uint32_t cff_off = u32_pool.count;
       if (s->in_cons_ff != NULL) {
          for (unsigned k = 0; k < s->in_cons_ff[i].count; k++)
@@ -622,6 +654,7 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
          .x_bit         = s->net_x_bit[nid],
          .flags         = fl,
          .name_str      = strtab_add(&sb, istr(net->hier_name)),
+         .prod_idx      = wr_in_to_out[i],
          .cons_ff_off   = cff_off,
          .cons_ff_count = cff_cnt,
          .cons_mw_off   = cmw_off,
@@ -637,7 +670,7 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
    for (unsigned i = 0; i < r->outputs.count; i++) {
       const int32_t nid = r->outputs.items[i];
       const core_net_t *net = &(r->nets.items[nid]);
-      uint32_t fl = 0;
+      uint32_t fl = wr_out_flags[i];
       if (net->is_two_state) fl |= CORE_IO_TWO_STATE;
       core_desc_io_t io = {
          .slot      = s->net_slot[nid],
@@ -667,6 +700,9 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
 
       uint32_t fl = 0;
       if (net->is_two_state) fl |= CORE_MAT_TWO_STATE;
+      if (wr_mat_flag[i]
+          || ((net->flags & CORE_NET_WRITABLE) && !(net->flags & CORE_NET_INPUT)))
+         fl |= CORE_MAT_WRITABLE;
       uint32_t slot = CORE_NO_SLOT;
       uint32_t pool_off = 0;
 
@@ -1554,6 +1590,8 @@ struct _core_rt_region {
    core_sig_bind_t  *in_sigs;
    core_sig_bind_t  *out_sigs;
    core_sig_bind_t  *mat_sigs;
+   core_sig_ref_t   *in_refs;
+   core_sig_ref_t   *out_refs;
    core_sig_ref_t   *mat_refs;
    core_sig_ref_t   *pt_refs;
    rt_watch_t      **in_watches;
@@ -2214,6 +2252,35 @@ static bool publish_ab_to_signal(rt_model_t *m, rt_signal_t *sig,
    return deposited;
 }
 
+static bool publish_ab_to_writable_signal(rt_model_t *m, rt_signal_t *sig,
+                                          int32_t sig_off, const uint64_t *a,
+                                          const uint64_t *b, uint32_t width,
+                                          uint32_t nwords, bool two_state,
+                                          bool is_proc_var,
+                                          bool *blocked_by_force_out)
+{
+   if (sig == NULL)
+      return false;
+
+   if (sig->shared.flags & SIG_F_PACKED)
+      return rt_svcore_publish_writable_signal(
+         m, sig, sig_off, a, b, NULL, width, nwords, two_state, is_proc_var,
+         blocked_by_force_out);
+
+   const bool is_std = (sig->shared.flags & SIG_F_STD_LOGIC) != 0;
+   uint8_t sbuf[256];
+   uint8_t *bytes = width <= sizeof(sbuf) ? sbuf : xmalloc(width);
+   encode_ab_to_bytes(a, b, width, nwords, two_state, is_std, bytes);
+
+   const bool pub = rt_svcore_publish_writable_signal(
+      m, sig, sig_off, a, b, bytes, width, nwords, two_state, is_proc_var,
+      blocked_by_force_out);
+
+   if (bytes != sbuf)
+      free(bytes);
+   return pub;
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 // Region State Operations
 
@@ -2543,6 +2610,32 @@ static bool ingest_one_input(core_rt_region_t *reg, uint32_t idx)
    }
 
    if (changed) {
+      if (unlikely((io->flags & CORE_IO_WR_PROC) != 0)
+          && !reg->mgr->in_reset
+          && io->prod_idx < reg->d.hdr->n_outputs) {
+         const core_desc_io_t *oio = &(reg->d.outputs[io->prod_idx]);
+         if (oio->slot != CORE_NO_SLOT) {
+            const uint32_t nw = io->nwords;
+            memcpy(reg->state_a + oio->slot, sa, nw * sizeof(uint64_t));
+            memcpy(reg->state_b + oio->slot, sb_p, nw * sizeof(uint64_t));
+            uint64_t any_b = 0;
+            for (uint32_t w = 0; w < nw; w++)
+               any_b |= sb_p[w];
+            if (oio->prod_kind == CORE_PROD_FF) {
+               const uint32_t bi = oio->prod_idx;
+               set_ff_bank_dirty(reg, bi);
+               if (any_b != 0) {
+                  const core_desc_ff_bank_t *bk = &(reg->d.ff_banks[bi]);
+                  reg_unit_xbit_put(reg, reg->ff_cur_has_x, bi, bk->x_bit, true);
+                  bump_xbit_b_epoch(reg, bk->x_bit);
+               }
+            }
+            else if (oio->prod_kind == CORE_PROD_STEP
+                     && reg->d.hdr->step_gating_ok) {
+               core_smask_set(reg->dirty_steps, oio->prod_idx, reg->smw);
+            }
+         }
+      }
       if (io->flags & CORE_IO_CLOCK)
          reg->clk_in_changed = true;
       if (io->flags & CORE_IO_ASYNC_RST)
@@ -3486,12 +3579,45 @@ static bool publish_region_outputs(rt_model_t *m, core_rt_region_t *reg,
          continue;
       if (!publish_all && !prod_is_dirty(reg, io->prod_kind, io->prod_idx))
          continue;
-      if (publish_ab_to_signal(m, reg->out_sigs[i].sig, reg->out_sigs[i].offset,
-                               reg->state_a + io->slot,
-                               reg->state_b + io->slot,
-                               io->width, io->nwords,
-                               reg->two_state_mode
-                                  || (io->flags & CORE_IO_TWO_STATE) != 0)) {
+      const bool ts = reg->two_state_mode
+         || (io->flags & CORE_IO_TWO_STATE) != 0;
+      bool pub = false;
+      if (unlikely((io->flags & CORE_IO_WRITABLE) != 0)) {
+         const bool is_proc = (io->flags & CORE_IO_WR_PROC) != 0;
+         bool blocked = false;
+         pub = publish_ab_to_writable_signal(
+            m, reg->out_sigs[i].sig, reg->out_sigs[i].offset,
+            reg->state_a + io->slot, reg->state_b + io->slot,
+            io->width, io->nwords, ts, is_proc, &blocked);
+         if (unlikely(blocked && is_proc)) {
+            read_signal_to_ab(reg->out_sigs[i].sig, reg->out_sigs[i].offset,
+                              io->width, io->nwords, ts,
+                              reg->state_a + io->slot,
+                              reg->state_b + io->slot);
+            if (io->prod_kind == CORE_PROD_FF) {
+               const uint32_t bi = io->prod_idx;
+               set_ff_bank_dirty(reg, bi);
+               uint64_t any_b = 0;
+               for (uint32_t w = 0; w < io->nwords; w++)
+                  any_b |= reg->state_b[io->slot + w];
+               if (any_b != 0) {
+                  const core_desc_ff_bank_t *bk = &(d->ff_banks[bi]);
+                  reg_unit_xbit_put(reg, reg->ff_cur_has_x, bi, bk->x_bit, true);
+                  bump_xbit_b_epoch(reg, bk->x_bit);
+               }
+            }
+            else if (io->prod_kind == CORE_PROD_STEP && d->hdr->step_gating_ok)
+               core_smask_set(reg->dirty_steps, io->prod_idx, reg->smw);
+         }
+      }
+      else {
+         pub = publish_ab_to_signal(m, reg->out_sigs[i].sig,
+                                    reg->out_sigs[i].offset,
+                                    reg->state_a + io->slot,
+                                    reg->state_b + io->slot,
+                                    io->width, io->nwords, ts);
+      }
+      if (pub) {
          if (unlikely(reg->mgr->in_reset)
              && io->prod_kind != CORE_PROD_FF
              && io->prod_kind != CORE_PROD_MEM)
@@ -3505,6 +3631,8 @@ static bool publish_region_outputs(rt_model_t *m, core_rt_region_t *reg,
 
    for (uint32_t i = 0; i < d->hdr->n_mats; i++) {
       const core_desc_mat_t *dm = &(d->mats[i]);
+      if (dm->flags & CORE_MAT_WRITABLE)
+         continue;
       rt_signal_t *sig = reg->mat_sigs[i].sig;
       if (sig == NULL)
          continue;
@@ -3629,9 +3757,11 @@ void *x_svcore_register(const void *desc_blob, size_t size)
    reg->in_event_seen = xcalloc_array(MAX(1u, h->n_inputs), 1);
    reg->in_changed = xcalloc_array(MAX(1u, h->n_inputs), 1);
    reg->in_sigs   = xcalloc_array(MAX(1u, h->n_inputs), sizeof(core_sig_bind_t));
+   reg->in_refs   = xcalloc_array(MAX(1u, h->n_inputs), sizeof(core_sig_ref_t));
    reg->in_watches = xcalloc_array(MAX(1u, h->n_inputs), sizeof(rt_watch_t *));
    reg->watch_ctxs = xcalloc_array(MAX(1u, h->n_inputs), sizeof(core_watch_ctx_t));
    reg->out_sigs  = xcalloc_array(MAX(1u, h->n_outputs), sizeof(core_sig_bind_t));
+   reg->out_refs  = xcalloc_array(MAX(1u, h->n_outputs), sizeof(core_sig_ref_t));
    reg->mat_sigs  = xcalloc_array(MAX(1u, h->n_mats), sizeof(core_sig_bind_t));
    reg->mat_refs  = xcalloc_array(MAX(1u, h->n_mats), sizeof(core_sig_ref_t));
    if (h->n_passthroughs > 0)
@@ -3960,12 +4090,26 @@ void x_svcore_bind(void *reg_ptr, uint32_t kind, uint32_t idx,
       assert(idx < reg->d.hdr->n_inputs);
       reg->in_sigs[idx].sig    = sig;
       reg->in_sigs[idx].offset = offset;
+      reg->in_refs[idx].shared = ss;
+      reg->in_refs[idx].offset = offset;
+      if (ss != NULL && !(reg->d.inputs[idx].flags & CORE_IO_WRITABLE)) {
+         const char *nm = desc_str(&(reg->d), reg->d.inputs[idx].name_str);
+         if (nm[0] != '\0' && shash_get(reg->mgr->mat_map, nm) == NULL)
+            shash_put(reg->mgr->mat_map, nm, &(reg->in_refs[idx]));
+      }
       break;
 
    case SVCORE_BIND_OUTPUT:
       assert(idx < reg->d.hdr->n_outputs);
       reg->out_sigs[idx].sig    = sig;
       reg->out_sigs[idx].offset = offset;
+      reg->out_refs[idx].shared = ss;
+      reg->out_refs[idx].offset = offset;
+      if (ss != NULL) {
+         const char *nm = desc_str(&(reg->d), reg->d.outputs[idx].name_str);
+         if (nm[0] != '\0' && shash_get(reg->mgr->mat_map, nm) == NULL)
+            shash_put(reg->mgr->mat_map, nm, &(reg->out_refs[idx]));
+      }
       break;
 
    case SVCORE_BIND_MAT:
@@ -4400,6 +4544,14 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
       }
       reg->dirty = false;
 
+      // Mark writable output signals with SIG_F_REGISTER iff procedural variable
+      for (uint32_t i = 0; i < h->n_outputs; i++) {
+         const core_desc_io_t *io = &(d->outputs[i]);
+         if ((io->flags & CORE_IO_WRITABLE) && reg->out_sigs[i].sig != NULL)
+            rt_svcore_set_signal_register(reg->out_sigs[i].sig,
+                                          (io->flags & CORE_IO_WR_PROC) != 0);
+      }
+
       // Identify pure 1-bit clock inputs for idle-region fast-skip
       reg->in_clk_dom_pool.count = 0;
       memset(reg->in_pure_clk, 0, MAX(1u, h->n_inputs));
@@ -4409,6 +4561,8 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
          reg->in_clk_dom_off[i] = reg->in_clk_dom_pool.count;
          reg->in_clk_dom_cnt[i] = 0;
          if (sig == NULL || io->slot == CORE_NO_SLOT || io->width != 1)
+            continue;
+         if (io->flags & CORE_IO_WRITABLE)
             continue;
          if (!(io->flags & CORE_IO_CLOCK) || (io->flags & CORE_IO_ASYNC_RST))
             continue;
@@ -5727,9 +5881,11 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
       free(reg->mem_changed);
       ACLEAR(reg->changed_mems);
       free(reg->in_sigs);
+      free(reg->in_refs);
       free(reg->in_watches);
       free(reg->watch_ctxs);
       free(reg->out_sigs);
+      free(reg->out_refs);
       free(reg->mat_sigs);
       free(reg->mat_refs);
       free(reg->pt_refs);
