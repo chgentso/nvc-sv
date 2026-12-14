@@ -4393,6 +4393,153 @@ START_TEST(test_svcore_udp_seq)
 }
 END_TEST
 
+START_TEST(test_svcore_mixed_slices_glitch_and_blocking_clk)
+{
+   const char *src =
+      "module dut_mixed_clk (\n"
+      "  input  logic            clk,\n"
+      "  input  logic [7:0]      din,\n"
+      "  input  logic [3:0]      a,\n"
+      "  input  logic [1:0]      gx,\n"
+      "  output logic [1:0][7:0] arr_out,\n"
+      "  output logic [7:0]      q_blk,\n"
+      "  output reg              y_wire,\n"
+      "  output reg   [1:0]      gy\n"
+      ");\n"
+      "  logic [1:0][7:0] mix;\n"
+      "  always_ff @(posedge clk) begin\n"
+      "    mix[0] <= din;\n"
+      "    q_blk  <= din;\n"
+      "  end\n"
+      "  assign mix[1] = mix[0] ^ 8'hff;\n"
+      "  assign arr_out = mix;\n"
+      "  wire s0 = (a >= 4'd2);\n"
+      "  always @(s0) y_wire = s0;\n"
+      "  always @(gx) gy = (gx === 2'bxx) ? 2'b00 : gx;\n"
+      "endmodule\n"
+      "module dut_incomp_sens (\n"
+      "  input  logic [1:0] a,\n"
+      "  output reg         y\n"
+      ");\n"
+      "  always @(a[1]) y = a[0];\n"
+      "endmodule\n"
+      "module top_s20b_fixes;\n"
+      "  logic clk = 1'b0;\n"
+      "  logic [7:0] din = 8'h00;\n"
+      "  logic [3:0] a;\n"
+      "  logic [1:0] gx;\n"
+      "  logic [1:0] ia = 2'b00;\n"
+      "  wire [1:0][7:0] arr_out;\n"
+      "  wire [7:0] q_blk;\n"
+      "  wire y_wire;\n"
+      "  wire [1:0] gy;\n"
+      "  wire iy;\n"
+      "  logic [7:0] err_cnt = 0;\n"
+      "  logic done = 0;\n"
+      "  dut_mixed_clk u_mix (\n"
+      "    .clk(clk), .din(din), .a(a), .gx(gx),\n"
+      "    .arr_out(arr_out), .q_blk(q_blk), .y_wire(y_wire), .gy(gy)\n"
+      "  );\n"
+      "  dut_incomp_sens u_inc (.a(ia), .y(iy));\n"
+      "  initial begin\n"
+      "    #1;\n"
+      "    if (y_wire !== 1'bx) err_cnt = err_cnt + 1;\n"
+      "    gx = 2'b00;\n"
+      "    gx = 2'bxx;\n"
+      "    #1;\n"
+      "    if (gy !== 2'b00) err_cnt = err_cnt + 1;\n"
+      "    a = 4'd3;\n"
+      "    #1;\n"
+      "    if (y_wire !== 1'b1) err_cnt = err_cnt + 1;\n"
+      "    // Blocking clk=1 followed immediately by din=8'h5a in same delta\n"
+      "    clk = 1'b1;\n"
+      "    din = 8'h5a;\n"
+      "    #1;\n"
+      "    if (q_blk !== 8'h5a) err_cnt = err_cnt + 1;\n"
+      "    if (arr_out[0] !== 8'h5a) err_cnt = err_cnt + 1;\n"
+      "    if (arr_out[1] !== 8'ha5) err_cnt = err_cnt + 1;\n"
+      "    // Incomplete explicit sensitivity: changing ia[0] alone must not update iy\n"
+      "    ia = 2'b10;\n"
+      "    #1;\n"
+      "    if (iy !== 1'b0) err_cnt = err_cnt + 1;\n"
+      "    ia = 2'b11;\n"
+      "    #1;\n"
+      "    if (iy !== 1'b0) err_cnt = err_cnt + 1;\n"
+      "    ia = 2'b01;\n"
+      "    #1;\n"
+      "    if (iy !== 1'b1) err_cnt = err_cnt + 1;\n"
+      "    done = 1;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast = opt_get_int(OPT_ISLAND_FAST);
+
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, strlen(src), loc_file_ref("test_s20b_fixes.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t m;
+   while ((m = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), m);
+      vlog_check(m);
+      fail_if_errors();
+      vlog_simp(m);
+   }
+
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+   opt_set_int(OPT_ISLAND_FAST, 1);
+
+   svcore_reset();
+   ident_t qual = ident_prefix(lib_name(lib_work()),
+                               ident_new("top_s20b_fixes"), '.');
+   object_t *obj = lib_get_generic(lib_work(), qual, NULL);
+   ck_assert_ptr_nonnull(obj);
+
+   mir_context_t *mc = mir_context_new();
+   unit_registry_t *ur = unit_registry_new(mc);
+   jit_t *jit = jit_new(ur, mc);
+   rt_model_t *model = model_new(jit, NULL);
+   vpi_context_t *vpi = vpi_context_new();
+
+   object_t *tops[1] = { obj };
+   tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+   fail_if_errors();
+   ck_assert_ptr_nonnull(top);
+
+   core_design_t *cd = svcore_get_design();
+   ck_assert_ptr_nonnull(cd);
+   unsigned n_active = 0;
+   for (unsigned i = 0; i < cd->regions.count; i++) {
+      if (svcore_region_is_active(cd->regions.items[i]))
+         n_active++;
+   }
+   // u_mix stays active in svcore; u_inc is ejected due to incomplete sens
+   ck_assert_uint_eq(n_active, 1);
+
+   vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+   model_reset(model);
+   model_run(model, UINT64_MAX);
+   fail_if_errors();
+
+   tree_t top_blk = tree_stmt(top, 0);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "done"), 1);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "err_cnt"), 0);
+
+   model_free(model);
+   vpi_context_free(vpi);
+   jit_free(jit);
+   unit_registry_free(ur);
+   mir_context_free(mc);
+   svcore_reset();
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -4430,6 +4577,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_precompile_all);
    tcase_add_test(tc, test_svcore_udp_comb);
    tcase_add_test(tc, test_svcore_udp_seq);
+   tcase_add_test(tc, test_svcore_mixed_slices_glitch_and_blocking_clk);
    suite_add_tcase(s, tc);
 
    return s;
