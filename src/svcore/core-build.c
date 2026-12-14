@@ -5218,7 +5218,10 @@ static int32_t lower_expr(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
                bool psg;
                expr_self_type(fc, env, p, &pw, &psg);
                const uint32_t cw = MAX(sw, pw);
+               const bool saved_pxz = fc->preserve_xz;
+               fc->preserve_xz = true;
                const int32_t pv = lower_expr(fc, env, ssa, p, cw, false);
+               fc->preserve_xz = saved_pxz;
                cmp = emit_case_match(fc, emit_resize(fc, sv, cw, false), pv,
                                      V_CASE_Z);
             }
