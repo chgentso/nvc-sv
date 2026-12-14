@@ -845,7 +845,8 @@ static void reheat_block(tree_t b, const reheat_ctx_t *parent)
          if (ctx.in_core_cutout_walk) {
             tree_t ch = tree_decl(s, 0);
             ident_t cdotted = tree_ident(ch);
-            if (!mir_contains_unit(ctx.mir, cdotted)
+            if (!svcore_is_cutout_shell(s) && !svcore_is_cutout_root(s)
+                && !mir_contains_unit(ctx.mir, cdotted)
                 && !mir_has_leaf_desc(ctx.mir, cdotted))
                continue;
          }

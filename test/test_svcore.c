@@ -6072,6 +6072,263 @@ START_TEST(test_svcore_disqualify_unpacked_param_fcall_nettype)
 }
 END_TEST
 
+START_TEST(test_svcore_cutout_under_vhdl_parent)
+{
+   // Regression test for mixed VHDL -> SV shim -> svcore region with cut-out
+   // children (direct and nested under a generate shell): reheat_lower_verilog
+   // stops at VHDL/shim boundaries, so reheat_block must still descend into
+   // svcore cut-out shells and roots on the fly and persist them into elab MIR.
+   const char *sv_sub =
+      "module vhdl_co_mem (\n"
+      "  input  logic       clk_i,\n"
+      "  input  logic       en_i,\n"
+      "  input  logic       we_i,\n"
+      "  input  logic [7:0] d_i,\n"
+      "  output logic [7:0] q_o\n"
+      ");\n"
+      "  logic [7:0] mem;\n"
+      "  initial begin\n"
+      "    #0 mem = 8'h00;\n"
+      "    q_o = 8'h00;\n"
+      "  end\n"
+      "  always @(posedge clk_i) begin\n"
+      "    if (we_i) mem <= d_i;\n"
+      "    if (en_i) q_o <= mem;\n"
+      "  end\n"
+      "endmodule\n"
+      "\n"
+      "module vhdl_co_core (\n"
+      "  input  logic       clk_i,\n"
+      "  input  logic       stall_i,\n"
+      "  input  logic       we_i,\n"
+      "  input  logic [7:0] d_i,\n"
+      "  output logic [7:0] q_direct_o,\n"
+      "  output logic [7:0] q_nested_o\n"
+      ");\n"
+      "  wire [7:0] q1, q2;\n"
+      "  vhdl_co_mem u_direct (\n"
+      "    .clk_i(clk_i), .en_i(!stall_i), .we_i(we_i),\n"
+      "    .d_i(d_i), .q_o(q1)\n"
+      "  );\n"
+      "  generate\n"
+      "    if (1) begin : g_nest\n"
+      "      vhdl_co_mem u_nested (\n"
+      "        .clk_i(clk_i), .en_i(!stall_i), .we_i(we_i),\n"
+      "        .d_i(d_i ^ 8'hff), .q_o(q2)\n"
+      "      );\n"
+      "    end\n"
+      "  endgenerate\n"
+      "  assign q_direct_o = q1;\n"
+      "  assign q_nested_o = q2;\n"
+      "endmodule\n"
+      "\n"
+      "module vhdl_co_shim (\n"
+      "  input  logic       clk_i,\n"
+      "  input  logic       stall_i,\n"
+      "  input  logic       we_i,\n"
+      "  input  logic [7:0] d_i,\n"
+      "  output logic [7:0] q_direct_o,\n"
+      "  output logic [7:0] q_nested_o\n"
+      ");\n"
+      "  vhdl_co_core u_core (\n"
+      "    .clk_i(clk_i), .stall_i(stall_i), .we_i(we_i),\n"
+      "    .d_i(d_i), .q_direct_o(q_direct_o), .q_nested_o(q_nested_o)\n"
+      "  );\n"
+      "endmodule\n";
+
+   const char *vhdl_wrap =
+      "library ieee;\n"
+      "use ieee.std_logic_1164.all;\n"
+      "entity vhdl_co_wrap is\n"
+      "  port (\n"
+      "    clk_i      : in  std_logic;\n"
+      "    stall_i    : in  std_logic;\n"
+      "    we_i       : in  std_logic;\n"
+      "    d_i        : in  std_logic_vector(7 downto 0);\n"
+      "    q_direct_o : out std_logic_vector(7 downto 0);\n"
+      "    q_nested_o : out std_logic_vector(7 downto 0)\n"
+      "  );\n"
+      "end entity;\n"
+      "architecture rtl of vhdl_co_wrap is\n"
+      "  component vhdl_co_shim is\n"
+      "    port (\n"
+      "      clk_i      : in  std_logic;\n"
+      "      stall_i    : in  std_logic;\n"
+      "      we_i       : in  std_logic;\n"
+      "      d_i        : in  std_logic_vector(7 downto 0);\n"
+      "      q_direct_o : out std_logic_vector(7 downto 0);\n"
+      "      q_nested_o : out std_logic_vector(7 downto 0)\n"
+      "    );\n"
+      "  end component;\n"
+      "begin\n"
+      "  u_shim : component vhdl_co_shim\n"
+      "    port map (\n"
+      "      clk_i      => clk_i,\n"
+      "      stall_i    => stall_i,\n"
+      "      we_i       => we_i,\n"
+      "      d_i        => d_i,\n"
+      "      q_direct_o => q_direct_o,\n"
+      "      q_nested_o => q_nested_o\n"
+      "    );\n"
+      "end architecture;\n";
+
+   const char *sv_top =
+      "module tb_vhdl_cutout;\n"
+      "  logic clk = 1'b0, stall = 1'b0, we = 1'b0;\n"
+      "  logic [7:0] d = 8'h00;\n"
+      "  wire  [7:0] q_direct, q_nested;\n"
+      "  logic [7:0] err_cnt = 8'h00;\n"
+      "  logic       done = 1'b0;\n"
+      "  vhdl_co_wrap u_wrap (\n"
+      "    .clk_i(clk), .stall_i(stall), .we_i(we), .d_i(d),\n"
+      "    .q_direct_o(q_direct), .q_nested_o(q_nested)\n"
+      "  );\n"
+      "  always #5 clk = ~clk;\n"
+      "  initial begin\n"
+      "    @(negedge clk); d = 8'h3c; we = 1'b1;\n"
+      "    @(negedge clk); we = 1'b0;\n"
+      "    @(negedge clk);\n"
+      "    if (q_direct !== 8'h3c) err_cnt = err_cnt + 1;\n"
+      "    if (q_nested !== 8'hc3) err_cnt = err_cnt + 1;\n"
+      "    done = 1'b1;\n"
+      "    #1 $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast = opt_get_int(OPT_ISLAND_FAST);
+   const char *saved_elab_mir = getenv("NVC_ELAB_MIR");
+   char *saved_mir_copy LOCAL =
+      saved_elab_mir != NULL ? xstrdup(saved_elab_mir) : NULL;
+   unsetenv("NVC_ELAB_MIR");
+
+   char workdir[128], libspec[160];
+   checked_sprintf(workdir, sizeof(workdir), "svcore_vhdl_co_%d", (int)getpid());
+   checked_sprintf(libspec, sizeof(libspec), "COREWORK:%s", workdir);
+
+   lib_t saved_work = lib_work();
+   lib_t wlib = lib_new(libspec);
+   lib_set_work(wlib);
+
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+   opt_set_int(OPT_ISLAND_FAST, 1);
+
+   mir_context_t *mc0 = mir_context_new();
+   unit_registry_t *ur0 = unit_registry_new(mc0);
+   jit_t *j0 = jit_new(ur0, mc0);
+   rt_model_t *m0 = model_new(j0, NULL);
+
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(sv_sub, strlen(sv_sub), loc_file_ref("vhdl_co_sub.sv", NULL),
+                     SOURCE_VERILOG);
+   for (;;) {
+      vlog_node_t vm = vlog_parse();
+      if (vm == NULL)
+         break;
+      lib_put_vlog(wlib, vm);
+      vlog_check(vm);
+      vlog_simp(vm);
+   }
+   fail_if_errors();
+
+   input_from_buffer(vhdl_wrap, strlen(vhdl_wrap),
+                     loc_file_ref("vhdl_co_wrap.vhd", NULL), SOURCE_VHDL);
+   parse_check_and_simplify(T_ENTITY, T_ARCH);
+   fail_if_errors();
+
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(sv_top, strlen(sv_top), loc_file_ref("vhdl_co_top.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t top_v = vlog_parse();
+   ck_assert_ptr_nonnull(top_v);
+   ck_assert_ptr_null(vlog_parse());
+   lib_put_vlog(wlib, top_v);
+   vlog_check(top_v);
+   vlog_simp(top_v);
+   fail_if_errors();
+   lib_save(wlib);
+
+   object_t *tops[1] = { vlog_to_object(top_v) };
+   tree_t e = elab(tops, 1, j0, ur0, mc0, NULL, NULL, m0);
+   ck_assert_ptr_nonnull(e);
+   fail_if_errors();
+
+   core_design_t *d0 = svcore_get_design();
+   ck_assert_ptr_nonnull(d0);
+   ck_assert_uint_eq(d0->regions.count, 1);
+   core_region_t *r0 = d0->regions.items[0];
+   ck_assert(svcore_region_is_active(r0));
+   ck_assert_uint_eq(r0->cutouts.count, 2);
+   ck_assert_uint_ge(r0->cutout_shells.count, 1);
+
+   lib_put(wlib, e);
+   lib_save(wlib);
+   ck_assert(mir_persist_write(wlib, e, mc0));
+
+   model_free(m0);
+   jit_free(j0);
+   unit_registry_free(ur0);
+   mir_context_free(mc0);
+   vlog_lower_forget_context();
+   svcore_reset();
+
+   // Pass 0: persisted .elab.mir load; Pass 1: runtime lowering (NVC_ELAB_MIR=0)
+   for (int pass = 0; pass < 2; pass++) {
+      if (pass == 0)
+         unsetenv("NVC_ELAB_MIR");
+      else
+         setenv("NVC_ELAB_MIR", "0", 1);
+
+      mir_context_t *mc1 = mir_context_new();
+      unit_registry_t *ur1 = unit_registry_new(mc1);
+      jit_t *j1 = jit_new(ur1, mc1);
+      vpi_context_t *vpi1 = vpi_context_new();
+      rt_model_t *m1 = model_new(j1, NULL);
+
+      reheat(e, ur1, mc1, NULL, m1);
+      fail_if_errors();
+
+      mir_persist_stats_t pstats = {};
+      mir_persist_get_stats(mc1, &pstats);
+      if (pass == 0)
+         ck_assert(pstats.loaded);
+      else
+         ck_assert(!pstats.loaded);
+
+      vpi_context_initialise(vpi1, e, m1, j1, 0, NULL);
+      model_reset(m1);
+      model_run(m1, UINT64_MAX);
+      fail_if_errors();
+
+      tree_t top_blk = tree_stmt(e, 0);
+      ck_assert_uint_eq(read_u8_signal(m1, top_blk, "done"), 1);
+      ck_assert_uint_eq(read_u8_signal(m1, top_blk, "err_cnt"), 0);
+
+      model_free(m1);
+      vpi_context_free(vpi1);
+      jit_free(j1);
+      unit_registry_free(ur1);
+      mir_context_free(mc1);
+      vlog_lower_forget_context();
+      svcore_reset();
+   }
+
+   lib_set_work(saved_work);
+   lib_destroy(wlib);
+   lib_free(wlib);
+
+   if (saved_mir_copy != NULL)
+      setenv("NVC_ELAB_MIR", saved_mir_copy, 1);
+   else
+      unsetenv("NVC_ELAB_MIR");
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -6120,6 +6377,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_assign_patterns);
    tcase_add_test(tc, test_svcore_dynamic_step_mask_over256);
    tcase_add_test(tc, test_svcore_disqualify_unpacked_param_fcall_nettype);
+   tcase_add_test(tc, test_svcore_cutout_under_vhdl_parent);
    suite_add_tcase(s, tc);
 
    return s;
