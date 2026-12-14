@@ -5252,6 +5252,286 @@ START_TEST(test_svcore_pkg_import_scope_init)
 }
 END_TEST
 
+START_TEST(test_svcore_packed_struct_array)
+{
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast = opt_get_int(OPT_ISLAND_FAST);
+
+   const char *src =
+      "typedef struct packed {\n"
+      "  logic       en;\n"
+      "  logic [7:0] data;\n"
+      "} psa_pkt_t;\n"
+      "\n"
+      "module psa_sub (\n"
+      "  input  logic       clk,\n"
+      "  input  logic [1:0] ridx,\n"
+      "  input  logic [7:0] d0,\n"
+      "  input  logic [7:0] d1,\n"
+      "  input  logic [7:0] d2,\n"
+      "  input  logic [7:0] d3,\n"
+      "  input  logic       g_r,\n"
+      "  input  logic       g_c,\n"
+      "  output logic       out_en,\n"
+      "  output logic [7:0] out_data,\n"
+      "  output logic [7:0] out_grid,\n"
+      "  output logic [17:0] out_slice\n"
+      ");\n"
+      "  psa_pkt_t [3:0] pkts;\n"
+      "  assign pkts[0].en   = 1'b1;\n"
+      "  assign pkts[0].data = d0;\n"
+      "  assign pkts[1].en   = 1'b0;\n"
+      "  assign pkts[1].data = d1;\n"
+      "  assign pkts[2].en   = 1'b1;\n"
+      "  assign pkts[2].data = d2;\n"
+      "  assign pkts[3].en   = 1'b0;\n"
+      "  assign pkts[3].data = d3;\n"
+      "\n"
+      "  assign out_en    = pkts[ridx].en;\n"
+      "  assign out_data  = pkts[ridx].data;\n"
+      "  assign out_slice = pkts[2:1];\n"
+      "\n"
+      "  psa_pkt_t [1:0][1:0] grid;\n"
+      "  always @(posedge clk) begin\n"
+      "    grid[0][0].en   <= 1'b1;\n"
+      "    grid[0][0].data <= d0 ^ 8'h11;\n"
+      "    grid[0][1].en   <= 1'b0;\n"
+      "    grid[0][1].data <= d1 ^ 8'h22;\n"
+      "    grid[1][0].en   <= 1'b1;\n"
+      "    grid[1][0].data <= d2 ^ 8'h33;\n"
+      "    grid[1][1].en   <= 1'b0;\n"
+      "    grid[1][1].data <= d3 ^ 8'h44;\n"
+      "  end\n"
+      "  assign out_grid = grid[g_r][g_c].data;\n"
+      "endmodule\n"
+      "\n"
+      "module tb_psa;\n"
+      "  logic clk = 0, g_r = 0, g_c = 0;\n"
+      "  logic [1:0] ridx = 0;\n"
+      "  logic [7:0] d0 = 8'hA0, d1 = 8'hB1, d2 = 8'hC2, d3 = 8'hD3;\n"
+      "  logic out_en;\n"
+      "  logic [7:0] out_data, out_grid;\n"
+      "  logic [17:0] out_slice;\n"
+      "  logic [7:0] done = 0, err_cnt = 0;\n"
+      "  psa_sub dut(.clk(clk), .ridx(ridx), .d0(d0), .d1(d1), .d2(d2), .d3(d3),\n"
+      "              .g_r(g_r), .g_c(g_c), .out_en(out_en), .out_data(out_data),\n"
+      "              .out_grid(out_grid), .out_slice(out_slice));\n"
+      "  initial begin\n"
+      "    #5; clk = 1; #5; clk = 0;\n"
+      "    ridx = 2'd0; #1;\n"
+      "    if (out_en !== 1'b1 || out_data !== 8'hA0) err_cnt = err_cnt + 1;\n"
+      "    ridx = 2'd1; #1;\n"
+      "    if (out_en !== 1'b0 || out_data !== 8'hB1) err_cnt = err_cnt + 1;\n"
+      "    ridx = 2'd2; #1;\n"
+      "    if (out_en !== 1'b1 || out_data !== 8'hC2) err_cnt = err_cnt + 1;\n"
+      "    ridx = 2'd3; #1;\n"
+      "    if (out_en !== 1'b0 || out_data !== 8'hD3) err_cnt = err_cnt + 1;\n"
+      "    if (out_slice !== {1'b1, 8'hC2, 1'b0, 8'hB1}) err_cnt = err_cnt + 1;\n"
+      "    g_r = 1'b0; g_c = 1'b1; #1;\n"
+      "    if (out_grid !== (8'hB1 ^ 8'h22)) err_cnt = err_cnt + 1;\n"
+      "    g_r = 1'b1; g_c = 1'b0; #1;\n"
+      "    if (out_grid !== (8'hC2 ^ 8'h33)) err_cnt = err_cnt + 1;\n"
+      "    g_r = 1'b1; g_c = 1'b1; #1;\n"
+      "    if (out_grid !== (8'hD3 ^ 8'h44)) err_cnt = err_cnt + 1;\n"
+      "    done = 1;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   input_from_buffer(src, strlen(src), loc_file_ref("test_psa.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t m;
+   while ((m = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), m);
+      vlog_check(m);
+      fail_if_errors();
+      vlog_simp(m);
+   }
+
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+   opt_set_int(OPT_ISLAND_FAST, 1);
+
+   svcore_reset();
+   ident_t qual = ident_prefix(lib_name(lib_work()),
+                               ident_new("tb_psa"), '.');
+   object_t *obj = lib_get_generic(lib_work(), qual, NULL);
+   ck_assert_ptr_nonnull(obj);
+
+   mir_context_t *mc = mir_context_new();
+   unit_registry_t *ur = unit_registry_new(mc);
+   jit_t *jit = jit_new(ur, mc);
+   rt_model_t *model = model_new(jit, NULL);
+   vpi_context_t *vpi = vpi_context_new();
+
+   object_t *tops[1] = { obj };
+   tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+   fail_if_errors();
+   ck_assert_ptr_nonnull(top);
+
+   core_design_t *cd = svcore_get_design();
+   ck_assert_ptr_nonnull(cd);
+   ck_assert_uint_eq(cd->regions.count, 1);
+   ck_assert(svcore_region_is_active(cd->regions.items[0]));
+   ck_assert_uint_eq(cd->regions.items[0]->opaques.count, 0);
+
+   vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+   model_reset(model);
+   model_run(model, UINT64_MAX);
+   fail_if_errors();
+
+   tree_t top_blk = tree_stmt(top, 0);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "done"), 1);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "err_cnt"), 0);
+
+   model_free(model);
+   vpi_context_free(vpi);
+   jit_free(jit);
+   unit_registry_free(ur);
+   mir_context_free(mc);
+   svcore_reset();
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
+START_TEST(test_svcore_comb_slice_write_trees)
+{
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast = opt_get_int(OPT_ISLAND_FAST);
+
+   const char *src =
+      "typedef struct packed {\n"
+      "  logic       valid;\n"
+      "  logic [3:0] tag;\n"
+      "} csw_entry_t;\n"
+      "\n"
+      "module csw_dut (\n"
+      "  input  logic [1:0]  en,\n"
+      "  input  logic [1:0]  sel0,\n"
+      "  input  logic [1:0]  sel1,\n"
+      "  input  logic [3:0]  t0,\n"
+      "  input  logic [3:0]  t1,\n"
+      "  output logic [9:0]  cam_flat,\n"
+      "  output logic [5:0]  nxt_flat\n"
+      ");\n"
+      "  csw_entry_t [1:0] cam;\n"
+      "  logic [1:0][2:0] nxt;\n"
+      "  logic [1:0][1:0] sel;\n"
+      "  logic [1:0][3:0] tags;\n"
+      "  assign sel[0] = sel0;\n"
+      "  assign sel[1] = sel1;\n"
+      "  assign tags[0] = t0;\n"
+      "  assign tags[1] = t1;\n"
+      "\n"
+      "  genvar i;\n"
+      "  generate\n"
+      "    for (i = 0; i < 2; i = i + 1) begin : g\n"
+      "      always_comb begin\n"
+      "        cam[i] = '0;\n"
+      "        if (en[i]) begin\n"
+      "          cam[i].valid = 1'b1;\n"
+      "          cam[i].tag   = tags[i];\n"
+      "        end\n"
+      "      end\n"
+      "      always_comb begin\n"
+      "        nxt[i] = 3'd0;\n"
+      "        case (sel[i])\n"
+      "          2'd0: nxt[i] = 3'd1;\n"
+      "          2'd1: nxt[i] = 3'd3;\n"
+      "          2'd2: nxt[i] = 3'd5;\n"
+      "          default: nxt[i] = 3'd7;\n"
+      "        endcase\n"
+      "      end\n"
+      "    end\n"
+      "  endgenerate\n"
+      "  assign cam_flat = cam;\n"
+      "  assign nxt_flat = nxt;\n"
+      "endmodule\n"
+      "\n"
+      "module tb_csw;\n"
+      "  logic [1:0] en = 2'b00, sel0 = 2'd0, sel1 = 2'd1;\n"
+      "  logic [3:0] t0 = 4'hA, t1 = 4'h5;\n"
+      "  logic [9:0] cam_flat;\n"
+      "  logic [5:0] nxt_flat;\n"
+      "  logic [7:0] done = 0, err_cnt = 0;\n"
+      "  csw_dut dut(.en(en), .sel0(sel0), .sel1(sel1), .t0(t0), .t1(t1),\n"
+      "              .cam_flat(cam_flat), .nxt_flat(nxt_flat));\n"
+      "  initial begin\n"
+      "    #5;\n"
+      "    if (cam_flat !== 10'b0) err_cnt = err_cnt + 1;\n"
+      "    if (nxt_flat !== {3'd3, 3'd1}) err_cnt = err_cnt + 1;\n"
+      "    en = 2'b01; sel0 = 2'd2; sel1 = 2'd3; #5;\n"
+      "    if (cam_flat !== {5'b0, 1'b1, 4'hA}) err_cnt = err_cnt + 1;\n"
+      "    if (nxt_flat !== {3'd7, 3'd5}) err_cnt = err_cnt + 1;\n"
+      "    en = 2'b11; #5;\n"
+      "    if (cam_flat !== {1'b1, 4'h5, 1'b1, 4'hA}) err_cnt = err_cnt + 1;\n"
+      "    done = 1;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   input_from_buffer(src, strlen(src), loc_file_ref("test_csw.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t m;
+   while ((m = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), m);
+      vlog_check(m);
+      fail_if_errors();
+      vlog_simp(m);
+   }
+
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+   opt_set_int(OPT_ISLAND_FAST, 1);
+
+   svcore_reset();
+   ident_t qual = ident_prefix(lib_name(lib_work()),
+                               ident_new("tb_csw"), '.');
+   object_t *obj = lib_get_generic(lib_work(), qual, NULL);
+   ck_assert_ptr_nonnull(obj);
+
+   mir_context_t *mc = mir_context_new();
+   unit_registry_t *ur = unit_registry_new(mc);
+   jit_t *jit = jit_new(ur, mc);
+   rt_model_t *model = model_new(jit, NULL);
+   vpi_context_t *vpi = vpi_context_new();
+
+   object_t *tops[1] = { obj };
+   tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+   fail_if_errors();
+   ck_assert_ptr_nonnull(top);
+
+   core_design_t *cd = svcore_get_design();
+   ck_assert_ptr_nonnull(cd);
+   ck_assert_uint_eq(cd->regions.count, 1);
+   ck_assert(svcore_region_is_active(cd->regions.items[0]));
+   ck_assert_uint_eq(cd->regions.items[0]->opaques.count, 0);
+
+   vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+   model_reset(model);
+   model_run(model, UINT64_MAX);
+   fail_if_errors();
+
+   tree_t top_blk = tree_stmt(top, 0);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "done"), 1);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "err_cnt"), 0);
+
+   model_free(model);
+   vpi_context_free(vpi);
+   jit_free(jit);
+   unit_registry_free(ur);
+   mir_context_free(mc);
+   svcore_reset();
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -5294,6 +5574,8 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_cutout_child_and_persist);
    tcase_add_test(tc, test_svcore_ext_hier_read_and_tri_pull);
    tcase_add_test(tc, test_svcore_pkg_import_scope_init);
+   tcase_add_test(tc, test_svcore_packed_struct_array);
+   tcase_add_test(tc, test_svcore_comb_slice_write_trees);
    suite_add_tcase(s, tc);
 
    return s;

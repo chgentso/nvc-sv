@@ -349,9 +349,27 @@ static ident_t block_hier_name(tree_t b)
 
 static vlog_node_t unwrap_typedef(vlog_node_t t)
 {
-   while (t != NULL && vlog_kind(t) == V_TYPE_DECL)
-      t = vlog_type(t);
+   while (t != NULL) {
+      if (vlog_kind(t) == V_TYPE_DECL)
+         t = vlog_type(t);
+      else if (vlog_kind(t) == V_DATA_TYPE && vlog_ranges(t) == 0
+               && vlog_has_type(t))
+         t = vlog_type(t);
+      else
+         break;
+   }
    return t;
+}
+
+static void advance_packed_dim(vlog_node_t *cur_type, unsigned *packed_dim)
+{
+   (*packed_dim)++;
+   while (*cur_type != NULL && vlog_kind(*cur_type) == V_DATA_TYPE
+          && *packed_dim >= vlog_ranges(*cur_type)
+          && vlog_has_type(*cur_type)) {
+      *cur_type = unwrap_typedef(vlog_type(*cur_type));
+      *packed_dim = 0;
+   }
 }
 
 static bool type_is_supported_packed(vlog_node_t t)
@@ -362,6 +380,8 @@ static bool type_is_supported_packed(vlog_node_t t)
 
    switch (vlog_kind(t)) {
    case V_DATA_TYPE:
+      if (vlog_has_type(t))
+         return type_is_supported_packed(vlog_type(t));
       switch (vlog_subkind(t)) {
       case DT_IMPLICIT:
       case DT_LOGIC:
@@ -1325,7 +1345,8 @@ static bool target_static_range(blk_node_t *bn, vlog_node_t expr,
 
       const vlog_kind_t sk = vlog_kind(step);
       if (sk == V_MEMBER_REF) {
-         if (vlog_kind(cur_type) != V_STRUCT_DECL
+         if ((vlog_kind(cur_type) != V_STRUCT_DECL
+              && vlog_kind(cur_type) != V_UNION_DECL)
              || !(vlog_flags(cur_type) & VLOG_F_PACKED)) {
             exact = false;
             break;
@@ -1344,7 +1365,8 @@ static bool target_static_range(blk_node_t *bn, vlog_node_t expr,
             exact = false;
             break;
          }
-         const uint32_t moff_msb = vlog_packed_offset(cur_type, mdecl);
+         const uint32_t moff_msb = vlog_kind(cur_type) == V_UNION_DECL
+            ? 0 : vlog_packed_offset(cur_type, mdecl);
          const uint32_t mw = vlog_size(vlog_type(mdecl));
          if (mw == 0 || moff_msb + mw > bit_w) {
             exact = false;
@@ -1374,10 +1396,10 @@ static bool target_static_range(blk_node_t *bn, vlog_node_t expr,
                   exact = false;
                   break;
                }
-               packed_dim++;
+               advance_packed_dim(&cur_type, &packed_dim);
             }
             else if (packed_dim == 0 && bit_w > 0) {
-               packed_dim++;
+               advance_packed_dim(&cur_type, &packed_dim);
             }
             else {
                exact = false;
@@ -4239,7 +4261,51 @@ static vlog_node_t safe_expr_type(vlog_node_t v)
       }
       return NULL;
    case V_BIT_SELECT:
-      return vlog_select_type(v);
+      {
+         vlog_node_t st = vlog_select_type(v);
+         if (st != NULL)
+            return st;
+         // Handle nested packed V_BIT_SELECT chains (e.g. struct_t [1:0][3:0] a[i][j])
+         unsigned total_p = 0;
+         vlog_node_t base = v;
+         while (base != NULL && vlog_kind(base) == V_BIT_SELECT) {
+            total_p += vlog_params(base);
+            base = vlog_value(base);
+         }
+         if (base != NULL && vlog_kind(base) == V_REF && vlog_has_ref(base)) {
+            vlog_node_t d = canonical_decl(vlog_ref(base));
+            if (d != NULL) {
+               switch (vlog_kind(d)) {
+               case V_VAR_DECL:
+               case V_LOCAL_DECL:
+               case V_NET_DECL:
+               case V_PORT_DECL:
+               case V_TF_PORT_DECL:
+               case V_PARAM_DECL:
+               case V_LOCALPARAM:
+                  {
+                     const unsigned nunp = vlog_ranges(d);
+                     if (total_p >= nunp)
+                        total_p -= nunp;
+                     else
+                        return NULL;
+                  }
+                  break;
+               default:
+                  break;
+               }
+            }
+         }
+         vlog_node_t cur_t = unwrap_typedef(safe_expr_type(base));
+         unsigned pdim = 0;
+         for (unsigned i = 0; i < total_p && cur_t != NULL; i++) {
+            if (vlog_kind(cur_t) == V_DATA_TYPE && pdim < vlog_ranges(cur_t))
+               advance_packed_dim(&cur_t, &pdim);
+            else
+               return NULL;
+         }
+         return (pdim == 0) ? cur_t : NULL;
+      }
    case V_PART_SELECT:
       return NULL;
    case V_MEMBER_REF:
@@ -4445,7 +4511,9 @@ static void expr_self_type(flat_ctx_t *fc, blk_env_t *env, vlog_node_t e,
          uint32_t ew = 1;
          if (btype != NULL) {
             btype = unwrap_typedef(btype);
-            if (vlog_kind(btype) == V_DATA_TYPE && vlog_ranges(btype) > 1) {
+            if (vlog_kind(btype) == V_DATA_TYPE
+                && (vlog_ranges(btype) > 1
+                    || (vlog_ranges(btype) == 1 && vlog_has_type(btype)))) {
                const uint32_t outer = vlog_size(vlog_range(btype, 0));
                const uint32_t total = vlog_size(btype);
                if (outer > 0 && total >= outer)
@@ -4869,10 +4937,10 @@ static int32_t lower_select_read(flat_ctx_t *fc, blk_env_t *env,
                vlog_node_t r = vlog_range(cur_type, packed_dim);
                dsz = vlog_size(r);
                vlog_bounds(r, &dl, &dr);
-               packed_dim++;
+               advance_packed_dim(&cur_type, &packed_dim);
             }
             else
-               packed_dim++;
+               advance_packed_dim(&cur_type, &packed_dim);
 
             const uint32_t ew = (dsz > 0 && cur_w >= dsz) ? (cur_w / dsz) : 1;
             bool is_st = false;
@@ -4893,6 +4961,8 @@ static int32_t lower_select_read(flat_ctx_t *fc, blk_env_t *env,
                base_v = id;
             }
             cur_w = ew;
+            if (cur_type != NULL && packed_dim == 0)
+               base_2s = fc->r->two_state_mode || vlog_is_two_state(cur_type);
          }
       }
       else if (sk == V_PART_SELECT) {
@@ -5867,7 +5937,7 @@ static void assign_ssa_lhs(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
                dsz = vlog_size(r);
                vlog_bounds(r, &dl, &dr);
             }
-            packed_dim++;
+            advance_packed_dim(&cur_type, &packed_dim);
             const uint32_t ew = (dsz > 0 && slice_w >= dsz) ? (slice_w / dsz) : 1;
             bool step_st = false;
             int64_t step_off = 0;
@@ -7045,51 +7115,209 @@ static int32_t net_init_const(flat_ctx_t *fc, const core_net_t *net,
    return emit_const_fill(fc, net->width, UINT64_MAX, UINT64_MAX);
 }
 
-static bool check_slice_write_tree(const core_region_t *r, int32_t rd_v,
-                                   int32_t v, uint32_t *lo, uint32_t *w,
-                                   bool *have, unsigned depth)
+static bool slice_write_bounds(const core_region_t *r, int32_t rd_v,
+                               int32_t v, uint32_t *min_lo, uint32_t *max_hi,
+                               bool *have, hset_t *seen)
 {
-   if (v < 0 || depth > 64)
+   if (v < 0)
       return false;
+   if (v == rd_v)
+      return true;
+   void *key = (void *)(uintptr_t)(v + 1);
+   if (hset_contains(seen, key))
+      return true;
+   hset_insert(seen, key);
+
    const core_vert_t *vv = &(r->verts.items[v]);
    if (vv->op == CORE_OP_COERCE_2S)
-      return check_slice_write_tree(r, rd_v, vv->a, lo, w, have, depth + 1);
+      return slice_write_bounds(r, rd_v, vv->a, min_lo, max_hi, have, seen);
    if (vv->op == CORE_OP_MUX_IF)
-      return check_slice_write_tree(r, rd_v, vv->b, lo, w, have, depth + 1)
-          && check_slice_write_tree(r, rd_v, vv->c, lo, w, have, depth + 1);
-   if (vv->op == CORE_OP_PART_INSERT) {
-      if (*have) {
-         if (vv->bit_lo != *lo || vv->ins_width != *w)
+      return slice_write_bounds(r, rd_v, vv->b, min_lo, max_hi, have, seen)
+          && slice_write_bounds(r, rd_v, vv->c, min_lo, max_hi, have, seen);
+   if (vv->op == CORE_OP_CASE_SEL) {
+      if (vv->nargs == 0)
+         return false;
+      if (!slice_write_bounds(r, rd_v, r->arg_pool.items[vv->arg_off],
+                              min_lo, max_hi, have, seen))
+         return false;
+      for (uint32_t k = 1; k + 1 < vv->nargs; k += 2) {
+         if (!slice_write_bounds(r, rd_v,
+                                 r->arg_pool.items[vv->arg_off + k + 1],
+                                 min_lo, max_hi, have, seen))
             return false;
       }
+      return true;
+   }
+   if (vv->op == CORE_OP_PART_INSERT) {
+      const uint32_t lo = vv->bit_lo;
+      const uint32_t hi = vv->bit_lo + vv->ins_width;
+      if (*have) {
+         if (lo < *min_lo) *min_lo = lo;
+         if (hi > *max_hi) *max_hi = hi;
+      }
       else {
-         *lo = vv->bit_lo;
-         *w = vv->ins_width;
+         *min_lo = lo;
+         *max_hi = hi;
          *have = true;
       }
-      if (vv->a == rd_v)
-         return true;
-      return check_slice_write_tree(r, rd_v, vv->a, lo, w, have, depth + 1);
+      return slice_write_bounds(r, rd_v, vv->a, min_lo, max_hi, have, seen);
    }
    return false;
 }
 
-static int32_t extract_slice_write_tree(flat_ctx_t *fc, int32_t rd_v,
-                                        int32_t v, uint32_t lo, uint32_t w)
+static bool slice_write_covered(const core_region_t *r, int32_t rd_v,
+                                int32_t v, uint32_t slo, uint32_t shi,
+                                hset_t *cov_full, uint32_t full_lo,
+                                uint32_t full_hi, unsigned depth)
 {
-   const core_op_t op = fc->r->verts.items[v].op;
-   const int32_t a = fc->r->verts.items[v].a;
-   const int32_t b = fc->r->verts.items[v].b;
-   const int32_t c = fc->r->verts.items[v].c;
-   if (op == CORE_OP_COERCE_2S)
-      return emit_coerce_2s(fc, extract_slice_write_tree(fc, rd_v, a, lo, w));
-   if (op == CORE_OP_MUX_IF) {
-      const int32_t tv = extract_slice_write_tree(fc, rd_v, b, lo, w);
-      const int32_t ev = extract_slice_write_tree(fc, rd_v, c, lo, w);
-      return emit_mux_if(fc, a, tv, ev);
+   if (slo >= shi)
+      return true;
+   if (v < 0 || v == rd_v || depth > 256)
+      return false;
+
+   const bool is_full = (slo == full_lo && shi == full_hi);
+   void *key = (void *)(uintptr_t)(v + 1);
+   if (is_full && hset_contains(cov_full, key))
+      return true;
+
+   const core_vert_t *vv = &(r->verts.items[v]);
+   bool ok = false;
+   if (vv->op == CORE_OP_COERCE_2S)
+      ok = slice_write_covered(r, rd_v, vv->a, slo, shi, cov_full,
+                               full_lo, full_hi, depth + 1);
+   else if (vv->op == CORE_OP_MUX_IF)
+      ok = slice_write_covered(r, rd_v, vv->b, slo, shi, cov_full,
+                               full_lo, full_hi, depth + 1)
+        && slice_write_covered(r, rd_v, vv->c, slo, shi, cov_full,
+                               full_lo, full_hi, depth + 1);
+   else if (vv->op == CORE_OP_CASE_SEL) {
+      ok = (vv->nargs > 0)
+        && slice_write_covered(r, rd_v, r->arg_pool.items[vv->arg_off],
+                               slo, shi, cov_full, full_lo, full_hi, depth + 1);
+      for (uint32_t k = 1; ok && k + 1 < vv->nargs; k += 2) {
+         ok = slice_write_covered(r, rd_v,
+                                  r->arg_pool.items[vv->arg_off + k + 1],
+                                  slo, shi, cov_full, full_lo, full_hi,
+                                  depth + 1);
+      }
    }
-   assert(op == CORE_OP_PART_INSERT);
-   return emit_resize(fc, b, w, false);
+   else if (vv->op == CORE_OP_PART_INSERT) {
+      const uint32_t ilo = vv->bit_lo;
+      const uint32_t ihi = vv->bit_lo + vv->ins_width;
+      if (ilo <= slo && ihi >= shi)
+         ok = true;
+      else if (ihi <= slo || ilo >= shi)
+         ok = slice_write_covered(r, rd_v, vv->a, slo, shi, cov_full,
+                                  full_lo, full_hi, depth + 1);
+      else {
+         ok = true;
+         if (ilo > slo)
+            ok = slice_write_covered(r, rd_v, vv->a, slo, ilo, cov_full,
+                                     full_lo, full_hi, depth + 1);
+         if (ok && ihi < shi)
+            ok = slice_write_covered(r, rd_v, vv->a, ihi, shi, cov_full,
+                                     full_lo, full_hi, depth + 1);
+      }
+   }
+
+   if (ok && is_full)
+      hset_insert(cov_full, key);
+   return ok;
+}
+
+static bool check_slice_write_tree(const core_region_t *r, int32_t rd_v,
+                                   int32_t v, uint32_t *lo, uint32_t *w,
+                                   bool *have)
+{
+   uint32_t min_lo = 0, max_hi = 0;
+   hset_t *seen = hset_new(16);
+   bool ok = slice_write_bounds(r, rd_v, v, &min_lo, &max_hi, have, seen);
+   hset_free(seen);
+   if (!ok || !*have || max_hi <= min_lo)
+      return false;
+
+   hset_t *cov = hset_new(16);
+   ok = slice_write_covered(r, rd_v, v, min_lo, max_hi, cov, min_lo, max_hi, 0);
+   hset_free(cov);
+   if (!ok)
+      return false;
+
+   *lo = min_lo;
+   *w = max_hi - min_lo;
+   return true;
+}
+
+static int32_t extract_slice_write_tree(flat_ctx_t *fc, int32_t rd_v,
+                                        int32_t v, uint32_t lo, uint32_t w,
+                                        hash_t *memo)
+{
+   if (v == rd_v)
+      return emit_const_fill(fc, w, 0, 0);
+
+   void *key = (void *)(uintptr_t)(v + 1);
+   void *cached = hash_get(memo, key);
+   if (cached != NULL)
+      return (int32_t)((uintptr_t)cached - 1);
+
+   const core_vert_t vv = fc->r->verts.items[v];
+   int32_t res = -1;
+   if (vv.op == CORE_OP_COERCE_2S) {
+      res = emit_coerce_2s(fc, extract_slice_write_tree(fc, rd_v, vv.a,
+                                                        lo, w, memo));
+   }
+   else if (vv.op == CORE_OP_MUX_IF) {
+      const int32_t tv = extract_slice_write_tree(fc, rd_v, vv.b, lo, w, memo);
+      const int32_t ev = extract_slice_write_tree(fc, rd_v, vv.c, lo, w, memo);
+      res = emit_mux_if(fc, vv.a, tv, ev);
+   }
+   else if (vv.op == CORE_OP_CASE_SEL) {
+      const uint32_t nargs = vv.nargs;
+      int32_t *nbuf LOCAL = xmalloc_array(nargs, sizeof(int32_t));
+      for (uint32_t k = 0; k < nargs; k++)
+         nbuf[k] = fc->r->arg_pool.items[vv.arg_off + k];
+      nbuf[0] = extract_slice_write_tree(fc, rd_v, nbuf[0], lo, w, memo);
+      for (uint32_t k = 1; k + 1 < nargs; k += 2)
+         nbuf[k + 1] = extract_slice_write_tree(fc, rd_v, nbuf[k + 1],
+                                                lo, w, memo);
+      const int32_t cid = alloc_vert(fc, CORE_OP_CASE_SEL, w, false,
+                                     vv.is_two_state);
+      core_vert_t *cv = &(fc->r->verts.items[cid]);
+      cv->arg_off = fc->r->arg_pool.count;
+      cv->nargs = nargs;
+      for (uint32_t k = 0; k < nargs; k++)
+         APUSH(fc->r->arg_pool, nbuf[k]);
+      res = cid;
+   }
+   else {
+      assert(vv.op == CORE_OP_PART_INSERT);
+      const uint32_t ilo = vv.bit_lo;
+      const uint32_t ihi = vv.bit_lo + vv.ins_width;
+      const uint32_t shi = lo + w;
+      if (ilo <= lo && ihi >= shi) {
+         int32_t rv = emit_resize(fc, vv.b, vv.ins_width, false);
+         if (ilo == lo && vv.ins_width == w)
+            res = rv;
+         else
+            res = emit_extract(fc, rv, lo - ilo, w);
+      }
+      else if (ihi <= lo || ilo >= shi) {
+         res = extract_slice_write_tree(fc, rd_v, vv.a, lo, w, memo);
+      }
+      else {
+         const int32_t base_s =
+            extract_slice_write_tree(fc, rd_v, vv.a, lo, w, memo);
+         const uint32_t clo = MAX(ilo, lo);
+         const uint32_t chi = MIN(ihi, shi);
+         const uint32_t cw = chi - clo;
+         int32_t rv = emit_resize(fc, vv.b, vv.ins_width, false);
+         if (clo != ilo || cw != vv.ins_width)
+            rv = emit_extract(fc, rv, clo - ilo, cw);
+         res = emit_part_insert(fc, base_s, clo - lo, cw, rv);
+      }
+   }
+
+   hash_put(memo, key, (void *)(uintptr_t)(res + 1));
+   return res;
 }
 
 static void emit_comb_always_results(flat_ctx_t *fc, blk_env_t *env,
@@ -7198,9 +7426,12 @@ static void emit_comb_always_results(flat_ctx_t *fc, blk_env_t *env,
          const int32_t rd_v = fc->r->nets.items[nid].rd_vert;
          if (rd_v >= 0
              && check_slice_write_tree(fc->r, rd_v, val_v, &slo, &sw,
-                                       &have_slice, 0)
+                                       &have_slice)
              && have_slice) {
-            int32_t sv = extract_slice_write_tree(fc, rd_v, val_v, slo, sw);
+            hash_t *memo = hash_new(16);
+            int32_t sv = extract_slice_write_tree(fc, rd_v, val_v, slo, sw,
+                                                  memo);
+            hash_free(memo);
             if (astar_guard && unfired_v != fc->v_const0_1) {
                const int32_t init_v = net_init_const(
                   fc, &(fc->r->nets.items[nid]), false);
