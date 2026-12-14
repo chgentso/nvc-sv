@@ -551,14 +551,14 @@ static void fbuf_maybe_flush(fbuf_t *f, size_t more, bool end)
    }
 }
 
-void fbuf_close(fbuf_t *f, uint32_t *checksum)
+static void fbuf_close_aux(fbuf_t *f, uint32_t *checksum, bool verify)
 {
    if (f->wbuf != NULL)
       fbuf_maybe_flush(f, BLOCK_SIZE, true);
 
    const uint32_t cs = checksum_finish(&(f->checksum));
 
-   if (f->mode == FBUF_IN && cs != f->checksum.expect)
+   if (verify && f->mode == FBUF_IN && cs != f->checksum.expect)
       fatal("%s: incorrect checksum %08x, expected %08x",
             f->fname, cs, f->checksum.expect);
 
@@ -597,6 +597,18 @@ void fbuf_close(fbuf_t *f, uint32_t *checksum)
 
    free(f->fname);
    free(f);
+}
+
+void fbuf_close(fbuf_t *f, uint32_t *checksum)
+{
+   fbuf_close_aux(f, checksum, true);
+}
+
+void fbuf_abandon(fbuf_t *f)
+{
+   // Close a file that was only partially read
+   assert(f->mode == FBUF_IN);
+   fbuf_close_aux(f, NULL, false);
 }
 
 void fbuf_put_uint(fbuf_t *f, uint64_t val)

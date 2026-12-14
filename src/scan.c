@@ -123,21 +123,39 @@ void input_from_buffer(const char *buf, size_t len, file_ref_t file_ref,
    }
 }
 
+static bool is_verilog_ext(const char *file, vlog_version_t *keywords)
+{
+   const size_t len = strlen(file);
+   if (len > 2 && file[len - 2] == '.' && file[len - 1] == 'v') {
+      *keywords = VLOG_1364_2001;
+      return true;
+   }
+   else if ((len > 3 && strcmp(file + len - 3, ".sv") == 0)
+            || (len > 4 && strcmp(file + len - 4, ".svh") == 0)) {
+      *keywords = VLOG_1800_2023;
+      return true;
+   }
+   else
+      return false;
+}
+
+bool is_verilog_file(const char *file)
+{
+   vlog_version_t unused;
+   return is_verilog_ext(file, &unused);
+}
+
 static void input_from_file_kind(const char *file, bool force_sdf)
 {
    // TODO: need a more sophisticated mechanism to determine HDL type
    hdl_kind_t kind = SOURCE_VHDL;
    size_t len = strlen(file);
+   vlog_version_t keywords;
    if (force_sdf)
       kind = SOURCE_SDF;
-   else if (len > 2 && file[len - 2] == '.' && file[len - 1] == 'v') {
+   else if (is_verilog_ext(file, &keywords)) {
       kind = SOURCE_VERILOG;
-      set_default_keywords(VLOG_1364_2001);
-   }
-   else if ((len > 3 && strcmp(file + len - 3, ".sv") == 0)
-            || (len > 4 && strcmp(file + len - 4, ".svh") == 0)) {
-      kind = SOURCE_VERILOG;
-      set_default_keywords(VLOG_1800_2023);
+      set_default_keywords(keywords);
    }
    else if (len > 4 && !strcmp(&(file[len - 4]), ".sdf")) {
       kind = SOURCE_SDF;

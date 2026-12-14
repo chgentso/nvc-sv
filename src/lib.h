@@ -55,6 +55,7 @@ lib_t lib_new_memory(const char *spec);
 void lib_scan_note(ident_t qual);
 const ident_t *lib_scan_refs(unsigned *count);
 void lib_scan_clear(void);
+void lib_supersede_file(const char *file);
 void lib_free(lib_t lib);
 FILE *lib_fopen(lib_t lib, const char *name, const char *mode);
 fbuf_t *lib_fbuf_open(lib_t lib, const char *name,

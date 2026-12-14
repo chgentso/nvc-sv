@@ -4061,3 +4061,4 @@ mixed_weak_strength shell
 mixed_inout_vecfb shell
 mixed_inout_sel1 shell
 svsim_ffq1      shell
+svreana1        shell

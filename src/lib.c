@@ -1170,7 +1170,47 @@ static void lib_read_meta(fbuf_t *f, unit_meta_t *meta)
    meta->sv_core = (flags >> 15) & 1;
 }
 
-static lib_unit_t *lib_read_unit(lib_t lib, ident_t id)
+static A(char *) superseded_files = AINIT;
+
+static char *lib_file_key(const char *file)
+{
+   char *real = realpath(file, NULL);
+   return real != NULL ? real : xstrdup(file);
+}
+
+void lib_supersede_file(const char *file)
+{
+   // Design units from this source file are about to be analysed again
+   // so ignore any copy of them left in the library by an earlier run
+   char *key = lib_file_key(file);
+   for (unsigned i = 0; i < superseded_files.count; i++) {
+      if (strcmp(superseded_files.items[i], key) == 0) {
+         free(key);
+         return;
+      }
+   }
+
+   APUSH(superseded_files, key);
+}
+
+static bool lib_is_superseded(object_t *obj)
+{
+   if (superseded_files.count == 0)
+      return false;
+
+   const char *file = loc_file_str(&(obj->loc));
+   if (file == NULL)
+      return false;
+
+   char *key = lib_file_key(file);
+   bool found = false;
+   for (unsigned i = 0; !found && i < superseded_files.count; i++)
+      found = strcmp(superseded_files.items[i], key) == 0;
+   free(key);
+   return found;
+}
+
+static lib_unit_t *lib_read_unit(lib_t lib, ident_t id, bool *stale)
 {
    LOCAL_TEXT_BUF tb = tb_new();
    lib_encode_file_name(id, tb);
@@ -1194,6 +1234,11 @@ static lib_unit_t *lib_read_unit(lib_t lib, ident_t id)
       switch (tag) {
       case 'T':
          obj = object_read(f, lib_load_handler, ident_ctx, loc_ctx);
+         if (obj == NULL) {
+            // Depends on a newer version of a unit analysed in this run
+            *stale = true;
+            goto out_stale;
+         }
          break;
       case 'M':
          lib_read_meta(f, &meta);
@@ -1217,7 +1262,18 @@ static lib_unit_t *lib_read_unit(lib_t lib, ident_t id)
 
    arena_set_checksum(object_arena(obj), checksum);
 
+   if (lib_is_superseded(obj)) {
+      *stale = true;
+      return NULL;
+   }
+
    return lib_put_aux(lib, obj, false, false, info.mtime, &meta);
+
+ out_stale:
+   loc_read_end(loc_ctx);
+   ident_read_end(ident_ctx);
+   fbuf_abandon(f);
+   return NULL;
 }
 
 static lib_unit_t *lib_get_aux(lib_t lib, ident_t ident)
@@ -1237,12 +1293,13 @@ static lib_unit_t *lib_get_aux(lib_t lib, ident_t ident)
    file_read_lock(lib->lock_fd);
 
    // Otherwise search in the filesystem if not in the cache
-   lu = lib_read_unit(lib, ident);
+   bool stale = false;
+   lu = lib_read_unit(lib, ident, &stale);
 
    file_unlock(lib->lock_fd);
 
    if (lu == NULL) {
-      if (lib_find_in_index(lib, ident) != NULL)
+      if (!stale && lib_find_in_index(lib, ident) != NULL)
          fatal("library %s corrupt: unit %s present in index but missing "
                "on disk", istr(lib->name), istr(ident));
 
