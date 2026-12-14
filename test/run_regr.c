@@ -761,7 +761,6 @@ static void chomp(char *str)
       str[len - 1] = '\0';
 }
 
-#ifndef __MINGW32__
 static bool remove_dir(const char *path)
 {
    DIR *d = opendir(path);
@@ -776,9 +775,16 @@ static bool remove_dir(const char *path)
          continue;
 
       snprintf(buf, sizeof(buf), "%s" DIR_SEP "%s", path, e->d_name);
-      if (e->d_type == DT_DIR && !remove_dir(buf))
+      struct stat st;
+#ifdef __MINGW32__
+      if (stat(buf, &st) < 0)
+#else
+      if (lstat(buf, &st) < 0)
+#endif
          goto out_close;
-      else if (e->d_type == DT_REG && unlink(buf) < 0)
+      else if (S_ISDIR(st.st_mode) && !remove_dir(buf))
+         goto out_close;
+      else if (!S_ISDIR(st.st_mode) && unlink(buf) < 0)
          goto out_close;
    }
 
@@ -791,7 +797,6 @@ static bool remove_dir(const char *path)
    closedir(d);
    return result;
 }
-#endif
 
 __attribute__((unused))
 static bool make_dir(const char *name)
@@ -836,6 +841,13 @@ static bool enter_test_directory(test_t *test, char *dir)
    }
 
    snprintf(dir, PATH_MAX, "logs/%s", test->name);
+
+   // Start from an empty directory as on other platforms: files left by an
+   // earlier run must not change the result
+   if (dir_exists(dir) && !remove_dir(dir)) {
+      printf("remove %s failed\n", dir);
+      return false;
+   }
 
    if (!dir_exists(dir) && !make_dir(dir)) {
       printf("make_dir %s failed\n", dir);
