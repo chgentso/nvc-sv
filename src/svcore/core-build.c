@@ -6310,14 +6310,14 @@ static int32_t lower_select_read(flat_ctx_t *fc, blk_env_t *env,
                int64_t iv;
                bool is_st = blk_eval_const_int(env->bn, idx_e, &iv);
                int32_t idx_v = -1;
+               uint32_t idx_w = 1;
+               bool idx_sg = false;
                if (!is_st) {
-                  uint32_t iw;
-                  bool isg;
-                  expr_self_type(fc, env, idx_e, &iw, &isg);
-                  idx_v = lower_expr(fc, env, ssa, idx_e, iw, isg);
+                  expr_self_type(fc, env, idx_e, &idx_w, &idx_sg);
+                  idx_v = lower_expr(fc, env, ssa, idx_e, idx_w, idx_sg);
                   uint64_t ca, cb;
                   if (vert_is_const1(fc, idx_v, &ca, &cb) && cb == 0) {
-                     iv = isg ? sext64(ca, iw) : (int64_t)ca;
+                     iv = idx_sg ? sext64(ca, idx_w) : (int64_t)ca;
                      is_st = true;
                   }
                }
@@ -6331,18 +6331,18 @@ static int32_t lower_select_read(flat_ctx_t *fc, blk_env_t *env,
                }
                else {
                   // Dynamic read of scalarised unpacked array -> CASE_SEL
-                  const uint32_t iw = fc->r->verts.items[idx_v].width;
-                  const bool isg = fc->r->verts.items[idx_v].is_signed;
+                  const uint32_t cw = MAX(idx_w, 64u);
+                  const int32_t cidx = emit_resize(fc, idx_v, cw, idx_sg);
                   const int32_t def_x = emit_oob_fill(fc, ua->width, base_2s);
                   A(int32_t) preds = AINIT;
                   A(int32_t) vals = AINIT;
                   ARESERVE(preds, ua->depth);
                   ARESERVE(vals, ua->depth);
                   for (uint32_t k = 0; k < ua->depth; k++) {
-                     const int32_t kv = emit_const_u64(fc, iw,
+                     const int32_t kv = emit_const_u64(fc, cw,
                                                        (uint64_t)(ua->lo + (int64_t)k),
-                                                       0, isg);
-                     APUSH(preds, emit_binary(fc, CORE_OP_EQ, idx_v, kv, 1, isg));
+                                                       0, true);
+                     APUSH(preds, emit_binary(fc, CORE_OP_EQ, cidx, kv, 1, true));
                      APUSH(vals, ssa_read_expr(fc, ssa,
                                                core_net_find(fc->r, ua->base_net_id + (int32_t)k)));
                   }
@@ -6370,11 +6370,14 @@ static int32_t lower_select_read(flat_ctx_t *fc, blk_env_t *env,
                expr_self_type(fc, env, idx_e, &iw, &isg);
                int32_t addr_v = lower_expr(fc, env, ssa, idx_e, iw, isg);
                if (mem->mem_lo != 0) {
-                  const uint32_t aw = MAX(iw, 32u);
+                  const uint32_t aw = MAX(iw, 64u);
                   addr_v = emit_binary(fc, CORE_OP_SUB,
                                        emit_resize(fc, addr_v, aw, isg),
                                        emit_const_u64(fc, aw, (uint64_t)mem->mem_lo, 0, true),
                                        aw, true);
+               }
+               else if (isg && iw < 64u) {
+                  addr_v = emit_resize(fc, addr_v, 64u, true);
                }
                base_v = emit_mem_rd(fc, mem_id, addr_v);
                if (base_2s)
@@ -6917,12 +6920,16 @@ static int32_t lower_expr(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
       {
          vlog_node_t d = vlog_ref(e);
          int32_t v = -1;
+         bool ref_sg = false;
          const int32_t lid = lookup_local_id(fc, d);
-         if (lid < 0)
+         if (lid < 0) {
             v = ssa_read(fc, ssa, lid);
+            ref_sg = fc->locals.items[-lid - 1].is_signed;
+         }
          else {
             const_val_t *cv = env_lookup_const(env, d);
             if (cv != NULL) {
+               ref_sg = cv->is_signed;
                const bool coerce_2s = fc->r->two_state_mode && !fc->preserve_xz;
                if (cv->nwords == 1) {
                   uint64_t ca = cv->a_inline, cb = cv->b_inline;
@@ -6945,8 +6952,11 @@ static int32_t lower_expr(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
             }
             else {
                const int32_t nid = env_lookup_net(env, d);
-               if (nid >= 0)
-                  v = ssa_read_expr(fc, ssa, core_net_find(fc->r, nid));
+               if (nid >= 0) {
+                  const int32_t cnid = core_net_find(fc->r, nid);
+                  v = ssa_read_expr(fc, ssa, cnid);
+                  ref_sg = fc->r->nets.items[nid].is_signed;
+               }
                else if ((vlog_kind(d) == V_LOCALPARAM
                          || vlog_kind(d) == V_PARAM_DECL
                          || vlog_kind(d) == V_ENUM_NAME)
@@ -6962,11 +6972,14 @@ static int32_t lower_expr(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
                   bool psg;
                   expr_self_type(fc, env, e, &pw, &psg);
                   v = lower_expr(fc, env, ssa, vlog_value(d), pw, psg);
+                  ref_sg = psg;
                }
                else {
                   int64_t iv;
-                  if (blk_eval_const_int(env->bn, e, &iv))
+                  if (blk_eval_const_int(env->bn, e, &iv)) {
                      v = emit_const_u64(fc, 32, (uint64_t)iv, 0, true);
+                     ref_sg = true;
+                  }
                   else
                      return emit_opaque(fc, MAX(1u, ctx_w), "unknown ref", e,
                                         env->bn->block);
@@ -6974,8 +6987,7 @@ static int32_t lower_expr(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
             }
          }
          if (ctx_w > 0)
-            v = emit_resize(fc, v, ctx_w,
-                            ctx_signed && fc->r->verts.items[v].is_signed);
+            v = emit_resize(fc, v, ctx_w, ctx_signed && ref_sg);
          return v;
       }
 
@@ -6991,7 +7003,7 @@ static int32_t lower_expr(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
                   int32_t v = ssa_read_expr(fc, ssa, core_net_find(fc->r, nid));
                   if (ctx_w > 0)
                      v = emit_resize(fc, v, ctx_w,
-                                     ctx_signed && fc->r->verts.items[v].is_signed);
+                                     ctx_signed && fc->r->nets.items[nid].is_signed);
                   return v;
                }
             }
@@ -7636,11 +7648,14 @@ static void assign_ssa_lhs(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
       expr_self_type(fc, env, idx_e, &iw, &isg);
       mem_addr_v = lower_expr(fc, env, ssa, idx_e, iw, isg);
       if (mem->mem_lo != 0) {
-         const uint32_t aw = MAX(iw, 32u);
+         const uint32_t aw = MAX(iw, 64u);
          mem_addr_v = emit_binary(fc, CORE_OP_SUB,
                                   emit_resize(fc, mem_addr_v, aw, isg),
                                   emit_const_u64(fc, aw, (uint64_t)mem->mem_lo, 0, true),
                                   aw, true);
+      }
+      else if (isg && iw < 64u) {
+         mem_addr_v = emit_resize(fc, mem_addr_v, 64u, true);
       }
       if (vlog_params(steps[si]) == 1)
          si--;
@@ -11653,15 +11668,8 @@ static void emit_multi_nba_pulse_ffs(flat_ctx_t *fc)
          if (v->op == CORE_OP_NET_RD) {
             if (v->a >= 0) {
                const int32_t nid = core_net_find(r, v->a);
-               if (nid >= 0 && (uint32_t)nid < orig_nets
-                   && seen_net[nid] != stamp) {
+               if (nid >= 0 && (uint32_t)nid < orig_nets)
                   seen_net[nid] = stamp;
-                  const core_net_t *nn = &(r->nets.items[nid]);
-                  if (!(nn->flags & (CORE_NET_FF | CORE_NET_LATCH | CORE_NET_INPUT
-                                     | CORE_NET_ASTAR_UNFIRED))
-                      && !nn->is_mem && nn->driver_v >= 0)
-                     APUSH(work, nn->driver_v);
-               }
             }
             continue;
          }
@@ -11863,15 +11871,8 @@ static void emit_multi_nba_pulse_ffs(flat_ctx_t *fc)
          if (v->op == CORE_OP_NET_RD) {
             if (v->a >= 0) {
                const int32_t nid = core_net_find(r, v->a);
-               if (nid >= 0 && (uint32_t)nid < orig_nets
-                   && seen_net[nid] != stamp) {
+               if (nid >= 0 && (uint32_t)nid < orig_nets)
                   seen_net[nid] = stamp;
-                  const core_net_t *nn = &(r->nets.items[nid]);
-                  if (!(nn->flags & (CORE_NET_FF | CORE_NET_LATCH | CORE_NET_INPUT
-                                     | CORE_NET_ASTAR_UNFIRED))
-                      && !nn->is_mem && nn->driver_v >= 0)
-                     APUSH(work, nn->driver_v);
-               }
             }
             continue;
          }

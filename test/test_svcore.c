@@ -1245,7 +1245,6 @@ START_TEST(test_svcore_rt_multi_region_and_persist)
       jit_free(j1);
       unit_registry_free(ur1);
       mir_context_free(mc1);
-      vlog_lower_forget_context();
       svcore_reset();
    }
 
@@ -4908,7 +4907,6 @@ START_TEST(test_svcore_cutout_child_and_persist)
       jit_free(j1);
       unit_registry_free(ur1);
       mir_context_free(mc1);
-      vlog_lower_forget_context();
       svcore_reset();
    }
 
@@ -5138,7 +5136,6 @@ START_TEST(test_svcore_ext_hier_read_and_tri_pull)
       jit_free(j1);
       unit_registry_free(ur1);
       mir_context_free(mc1);
-      vlog_lower_forget_context();
       svcore_reset();
    }
 
@@ -6313,7 +6310,6 @@ START_TEST(test_svcore_cutout_under_vhdl_parent)
       jit_free(j1);
       unit_registry_free(ur1);
       mir_context_free(mc1);
-      vlog_lower_forget_context();
       svcore_reset();
    }
 
@@ -6539,7 +6535,6 @@ START_TEST(test_svcore_coexisting_observers_and_sva)
       jit_free(j1);
       unit_registry_free(ur1);
       mir_context_free(mc1);
-      vlog_lower_forget_context();
       svcore_reset();
    }
 
@@ -6722,7 +6717,6 @@ START_TEST(test_svcore_writable_force_release_interior)
       jit_free(j1);
       unit_registry_free(ur1);
       mir_context_free(mc1);
-      vlog_lower_forget_context();
       svcore_reset();
    }
 
@@ -7045,7 +7039,6 @@ START_TEST(test_svcore_vhdl_external_name_read_and_force)
       jit_free(j1);
       unit_registry_free(ur1);
       mir_context_free(mc1);
-      vlog_lower_forget_context();
       svcore_reset();
    }
 
@@ -7208,7 +7201,6 @@ START_TEST(test_svcore_wave_dumpvars_and_selective_vcd)
       jit_free(jit);
       unit_registry_free(ur);
       mir_context_free(mc);
-      vlog_lower_forget_context();
       svcore_reset();
    }
 
@@ -7340,7 +7332,6 @@ START_TEST(test_svcore_wave_full_dump_and_elab_mir_parity)
       jit_free(jit);
       unit_registry_free(ur);
       mir_context_free(mc);
-      vlog_lower_forget_context();
       svcore_reset();
    }
 
@@ -7375,7 +7366,6 @@ START_TEST(test_svcore_wave_full_dump_and_elab_mir_parity)
       jit_free(j0);
       unit_registry_free(ur0);
       mir_context_free(mc0);
-      vlog_lower_forget_context();
       svcore_reset();
    }
 
@@ -7413,7 +7403,6 @@ START_TEST(test_svcore_wave_full_dump_and_elab_mir_parity)
       jit_free(j1);
       unit_registry_free(ur1);
       mir_context_free(mc1);
-      vlog_lower_forget_context();
       svcore_reset();
    }
 
@@ -7441,7 +7430,6 @@ START_TEST(test_svcore_wave_full_dump_and_elab_mir_parity)
       jit_free(j2);
       unit_registry_free(ur2);
       mir_context_free(mc2);
-      vlog_lower_forget_context();
       svcore_reset();
    }
 
@@ -7465,7 +7453,6 @@ START_TEST(test_svcore_wave_full_dump_and_elab_mir_parity)
       jit_free(j3);
       unit_registry_free(ur3);
       mir_context_free(mc3);
-      vlog_lower_forget_context();
       svcore_reset();
    }
 
@@ -7492,6 +7479,177 @@ START_TEST(test_svcore_wave_full_dump_and_elab_mir_parity)
    else
       unsetenv("NVC_ELAB_MIR");
    opt_set_int(OPT_DUMP_ARRAYS, saved_arrays);
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
+START_TEST(test_svcore_s22b_fuzz_fixes)
+{
+   // Regression test for S2.2b forced-core fuzz catches:
+   // 1. SSA read of signed local var preserves declared signedness after an
+   //    unsigned RHS assignment (assign, width cast, and part-select LHS).
+   // 2. Signed negative memory index (1'sb1 = -1) is out-of-bounds.
+   // 3. Multi-NBA FF glitch does not spuriously fire downstream always_comb
+   //    priority-case violation when the intermediate comb net is unchanged.
+   // 4. signed'(a) >>> k in a same-width unsigned ternary context uses
+   //    unsigned (logical) right shift per IEEE 1800 11.4.10 / 11.8.2.
+   // 5. Ambiguous ternary x ? z : z produces x per IEEE 1800 Table 11-20.
+   const char *src =
+      "module s22b_dut (\n"
+      "  input  logic               clk,\n"
+      "  input  logic               rst,\n"
+      "  input  logic signed        sidx,\n"
+      "  input  logic [7:0]         zvec,\n"
+      "  input  logic               cond_x,\n"
+      "  input  logic [14:0]        sh_in,\n"
+      "  output logic signed [15:0] out_sign_var,\n"
+      "  output logic [15:0]        out_cast,\n"
+      "  output logic [15:0]        out_psel,\n"
+      "  output logic [3:0]         out_mem,\n"
+      "  output logic [3:0]         out_sh,\n"
+      "  output logic [7:0]         out_tz\n"
+      ");\n"
+      "  bit [3:0] mem0 [0:1];\n"
+      "  logic [3:0] r_glitch;\n"
+      "  logic [3:0] c_mid;\n"
+      "  logic [3:0] c_down;\n"
+      "  always_ff @(posedge clk) begin\n"
+      "    if (rst) begin\n"
+      "      mem0[0] <= 4'h5;\n"
+      "      mem0[1] <= 4'hA;\n"
+      "      r_glitch <= 4'h3;\n"
+      "    end else begin\n"
+      "      r_glitch <= 4'hC;\n"
+      "      r_glitch <= 4'h3;\n"
+      "    end\n"
+      "  end\n"
+      "  always_comb begin\n"
+      "    logic signed v1;\n"
+      "    bit signed [4:0] v5;\n"
+      "    v1 = unsigned'(1'b1);\n"
+      "    out_sign_var = v1;\n"
+      "    v5 = unsigned'(5'h1f);\n"
+      "    out_cast = 16'(v5);\n"
+      "    out_psel = 16'h0;\n"
+      "    out_psel[2 +: 10] = v5;\n"
+      "    out_mem = mem0[sidx];\n"
+      "  end\n"
+      "  assign out_sh = (1'b1 ? (signed'(sh_in) >>> 20) : 15'h0);\n"
+      "  assign out_tz = (cond_x ? zvec : zvec);\n"
+      "  always_comb begin\n"
+      "    c_mid = r_glitch & 4'h0;\n"
+      "  end\n"
+      "  always_comb begin\n"
+      "    c_down = c_mid;\n"
+      "    priority case (c_mid[1:0])\n"
+      "      2'b01: c_down = 4'h1;\n"
+      "    endcase\n"
+      "  end\n"
+      "endmodule\n"
+      "module top_s22b_fuzz;\n"
+      "  logic clk = 0, rst = 1, cond_x = 1'bx;\n"
+      "  logic signed sidx = 1'sb0;\n"
+      "  logic [7:0] zvec = 8'bz;\n"
+      "  logic [14:0] sh_in = 15'bx;\n"
+      "  wire signed [15:0] out_sign_var;\n"
+      "  wire [15:0] out_cast, out_psel;\n"
+      "  wire [3:0] out_mem, out_sh;\n"
+      "  wire [7:0] out_tz;\n"
+      "  logic [7:0] err_cnt = 0;\n"
+      "  logic done = 0;\n"
+      "  s22b_dut u (.*);\n"
+      "  initial begin\n"
+      "    #5 clk = 1; #5 clk = 0;\n"
+      "    rst = 0; #1;\n"
+      "    if (out_sign_var !== 16'hffff) err_cnt = err_cnt + 1;\n"
+      "    if (out_cast !== 16'hffff) err_cnt = err_cnt + 1;\n"
+      "    if (out_psel !== 16'h0ffc) err_cnt = err_cnt + 1;\n"
+      "    if (out_mem !== 4'h5) err_cnt = err_cnt + 1;\n"
+      "    if (out_sh !== 4'h0) err_cnt = err_cnt + 1;\n"
+      "    if (out_tz !== 8'bx) err_cnt = err_cnt + 1;\n"
+      "    sidx = 1'sb1; #1;\n"
+      "    if (out_mem !== 4'h0) err_cnt = err_cnt + 1;\n"
+      "    #5 clk = 1; #5 clk = 0;\n"
+      "    done = 1;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast = opt_get_int(OPT_ISLAND_FAST);
+
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, strlen(src), loc_file_ref("test_s22b_fuzz.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t m;
+   while ((m = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), m);
+      vlog_check(m);
+      fail_if_errors();
+      vlog_simp(m);
+   }
+
+   for (int pass = 0; pass < 2; pass++) {
+      if (pass == 0) {
+         opt_set_int(OPT_SV_ENGINE, SV_ENGINE_ISLANDS);
+         opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_OFF);
+         opt_set_int(OPT_ISLAND_FAST, 0);
+      }
+      else {
+         opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+         opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+         opt_set_int(OPT_ISLAND_FAST, 1);
+      }
+
+      svcore_reset();
+      ident_t qual = ident_prefix(lib_name(lib_work()),
+                                  ident_new("top_s22b_fuzz"), '.');
+      object_t *obj = lib_get_generic(lib_work(), qual, NULL);
+      ck_assert_ptr_nonnull(obj);
+
+      mir_context_t *mc = mir_context_new();
+      unit_registry_t *ur = unit_registry_new(mc);
+      jit_t *jit = jit_new(ur, mc);
+      rt_model_t *model = model_new(jit, NULL);
+      vpi_context_t *vpi = vpi_context_new();
+
+      const int warn_before = diag_count(DIAG_WARN);
+      object_t *tops[1] = { obj };
+      tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+      ck_assert_int_eq(error_count(), 0);
+      ck_assert_ptr_nonnull(top);
+
+      if (pass == 1) {
+         core_design_t *cd = svcore_get_design();
+         ck_assert_ptr_nonnull(cd);
+         ck_assert_uint_ge(cd->regions.count, 1);
+         ck_assert(svcore_region_is_active(cd->regions.items[0]));
+      }
+
+      vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+      model_reset(model);
+      model_run(model, UINT64_MAX);
+      ck_assert_int_eq(error_count(), 0);
+      // Exactly 1 priority-case warning (at t=0); the post-reset multi-NBA
+      // glitch on r_glitch leaves c_mid == 0 and must NOT fire a 2nd warning.
+      ck_assert_int_eq(diag_count(DIAG_WARN) - warn_before, 1);
+
+      tree_t top_blk = tree_stmt(top, 0);
+      ck_assert_uint_eq(read_u8_signal(model, top_blk, "done"), 1);
+      ck_assert_uint_eq(read_u8_signal(model, top_blk, "err_cnt"), 0);
+
+      model_free(model);
+      vpi_context_free(vpi);
+      jit_free(jit);
+      unit_registry_free(ur);
+      mir_context_free(mc);
+      vlog_lower_forget_context();
+      svcore_reset();
+   }
+
    opt_set_int(OPT_SV_ENGINE, saved_engine);
    opt_set_int(OPT_RTL_ISLANDS, saved_islands);
    opt_set_int(OPT_ISLAND_FAST, saved_fast);
@@ -7553,6 +7711,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_vhdl_external_name_read_and_force);
    tcase_add_test(tc, test_svcore_wave_dumpvars_and_selective_vcd);
    tcase_add_test(tc, test_svcore_wave_full_dump_and_elab_mir_parity);
+   tcase_add_test(tc, test_svcore_s22b_fuzz_fixes);
    suite_add_tcase(s, tc);
 
    return s;
