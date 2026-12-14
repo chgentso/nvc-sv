@@ -2669,8 +2669,9 @@ START_TEST(test_svcore_multidesign_ranges_slices_and_pattern)
 
    core_design_t *cd = svcore_get_design();
    ck_assert_ptr_nonnull(cd);
-   ck_assert_uint_eq(cd->regions.count, 1);
+   ck_assert_uint_eq(cd->regions.count, 2);
    ck_assert(svcore_region_is_active(cd->regions.items[0]));
+   ck_assert(svcore_region_is_active(cd->regions.items[1]));
 
    vpi_context_initialise(vpi, top, model, jit, 0, NULL);
    model_reset(model);
@@ -5660,6 +5661,125 @@ START_TEST(test_svcore_const_exp_and_array_queries)
 }
 END_TEST
 
+START_TEST(test_svcore_assign_patterns)
+{
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast = opt_get_int(OPT_ISLAND_FAST);
+
+   const char *src =
+      "typedef struct packed {\n"
+      "  logic [3:0] tag;\n"
+      "  logic       en;\n"
+      "  logic [2:0] mode;\n"
+      "} pat_csr_t;\n"
+      "\n"
+      "module pat_dut (\n"
+      "  input  logic       clk,\n"
+      "  input  logic       rst_n,\n"
+      "  input  logic [7:0] wdata,\n"
+      "  output logic [7:0] csr_out,\n"
+      "  output logic [15:0] arr_out\n"
+      ");\n"
+      "  pat_csr_t csr_q, csr_n;\n"
+      "  logic [3:0][3:0] arr;\n"
+      "  always_comb begin\n"
+      "    csr_n = '{\n"
+      "      tag:  wdata[7:4],\n"
+      "      mode: wdata[2:0],\n"
+      "      default: 1'b1\n"
+      "    };\n"
+      "  end\n"
+      "  always_ff @(posedge clk or negedge rst_n) begin\n"
+      "    if (!rst_n) begin\n"
+      "      csr_q <= '{ tag: 4'hA, default: '0 };\n"
+      "    end else begin\n"
+      "      csr_q <= csr_n;\n"
+      "    end\n"
+      "  end\n"
+      "  assign csr_out = csr_q;\n"
+      "  assign arr = '{ 3: wdata[3:0], 0: 4'h5, default: 4'hC };\n"
+      "  assign arr_out = arr;\n"
+      "endmodule\n"
+      "\n"
+      "module tb_pat;\n"
+      "  logic clk = 0, rst_n = 0;\n"
+      "  logic [7:0] wdata = 8'h35;\n"
+      "  logic [7:0] csr_out;\n"
+      "  logic [15:0] arr_out;\n"
+      "  logic [7:0] done = 0, err_cnt = 0;\n"
+      "  pat_dut dut(.clk(clk), .rst_n(rst_n), .wdata(wdata),\n"
+      "              .csr_out(csr_out), .arr_out(arr_out));\n"
+      "  initial begin\n"
+      "    #5;\n"
+      "    if (csr_out !== 8'hA0) err_cnt = err_cnt + 1;\n"
+      "    if (arr_out !== 16'h5CC5) err_cnt = err_cnt + 1;\n"
+      "    rst_n = 1; wdata = 8'h92; #5; clk = 1; #5; clk = 0;\n"
+      "    if (csr_out !== {4'h9, 1'b1, 3'd2}) err_cnt = err_cnt + 1;\n"
+      "    if (arr_out !== 16'h2CC5) err_cnt = err_cnt + 1;\n"
+      "    done = 1;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   input_from_buffer(src, strlen(src), loc_file_ref("test_pat.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t m;
+   while ((m = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), m);
+      vlog_check(m);
+      fail_if_errors();
+      vlog_simp(m);
+   }
+
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+   opt_set_int(OPT_ISLAND_FAST, 1);
+
+   svcore_reset();
+   ident_t qual = ident_prefix(lib_name(lib_work()),
+                               ident_new("tb_pat"), '.');
+   object_t *obj = lib_get_generic(lib_work(), qual, NULL);
+   ck_assert_ptr_nonnull(obj);
+
+   mir_context_t *mc = mir_context_new();
+   unit_registry_t *ur = unit_registry_new(mc);
+   jit_t *jit = jit_new(ur, mc);
+   rt_model_t *model = model_new(jit, NULL);
+   vpi_context_t *vpi = vpi_context_new();
+
+   object_t *tops[1] = { obj };
+   tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+   fail_if_errors();
+   ck_assert_ptr_nonnull(top);
+
+   core_design_t *cd = svcore_get_design();
+   ck_assert_ptr_nonnull(cd);
+   ck_assert_uint_eq(cd->regions.count, 1);
+   ck_assert(svcore_region_is_active(cd->regions.items[0]));
+   ck_assert_uint_eq(cd->regions.items[0]->opaques.count, 0);
+
+   vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+   model_reset(model);
+   model_run(model, UINT64_MAX);
+   fail_if_errors();
+
+   tree_t top_blk = tree_stmt(top, 0);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "done"), 1);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "err_cnt"), 0);
+
+   model_free(model);
+   vpi_context_free(vpi);
+   jit_free(jit);
+   unit_registry_free(ur);
+   mir_context_free(mc);
+   svcore_reset();
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -5705,6 +5825,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_packed_struct_array);
    tcase_add_test(tc, test_svcore_comb_slice_write_trees);
    tcase_add_test(tc, test_svcore_const_exp_and_array_queries);
+   tcase_add_test(tc, test_svcore_assign_patterns);
    suite_add_tcase(s, tc);
 
    return s;

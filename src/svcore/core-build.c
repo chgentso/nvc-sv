@@ -1960,7 +1960,52 @@ static const char *check_rtl_expr(build_index_t *idx, blk_node_t *bn,
       return check_rtl_expr(idx, bn, vlog_target(e), locals);
 
    case V_PATTERN_EXPR:
-      return "assign pattern";
+      {
+         if (!vlog_has_type(e))
+            return "assign pattern";
+         vlog_node_t pt = unwrap_typedef(vlog_type(e));
+         if (!type_is_supported_packed(pt))
+            return "assign pattern";
+         if (vlog_kind(pt) == V_UNION_DECL && (vlog_flags(pt) & VLOG_F_TAGGED))
+            return "assign pattern";
+         if (vlog_kind(pt) == V_DATA_TYPE && vlog_ranges(pt) == 0)
+            return "assign pattern";
+         for (unsigned i = 0; i < vlog_params(e); i++) {
+            vlog_node_t item = vlog_param(e, i);
+            if (vlog_kind(item) != V_PATTERN_ITEM)
+               return "assign pattern";
+            if (vlog_subkind(item) == 2) {
+               int64_t reps = 0;
+               if (!vlog_has_left(item) || !vlog_has_right(item)
+                   || !blk_eval_const_int(bn, vlog_left(item), &reps)
+                   || reps < 0 || reps > 4096)
+                  return "assign pattern";
+               vlog_node_t list = vlog_right(item);
+               for (unsigned k = 0; k < vlog_params(list); k++) {
+                  vlog_node_t sub = vlog_param(list, k);
+                  if (vlog_kind(sub) != V_PATTERN_ITEM || !vlog_has_right(sub))
+                     return "assign pattern";
+                  const char *r = check_rtl_expr(idx, bn, vlog_right(sub),
+                                                 locals);
+                  if (r != NULL)
+                     return r;
+               }
+            }
+            else {
+               if (!vlog_has_right(item))
+                  return "assign pattern";
+               if (vlog_has_left(item) && vlog_kind(pt) == V_DATA_TYPE) {
+                  int64_t ki = 0;
+                  if (!blk_eval_const_int(bn, vlog_left(item), &ki))
+                     return "assign pattern";
+               }
+               const char *r = check_rtl_expr(idx, bn, vlog_right(item), locals);
+               if (r != NULL)
+                  return r;
+            }
+         }
+         return NULL;
+      }
 
    default:
       return NULL;
@@ -4527,6 +4572,8 @@ static vlog_node_t safe_expr_type(vlog_node_t v)
          }
          return NULL;
       }
+   case V_PATTERN_EXPR:
+      return vlog_has_type(v) ? vlog_type(v) : NULL;
    default:
       return NULL;
    }
@@ -4915,6 +4962,17 @@ static void expr_self_type(flat_ctx_t *fc, blk_env_t *env, vlog_node_t e,
    case V_PREFIX:
    case V_POSTFIX:
       expr_self_type(fc, env, vlog_target(e), w_out, sg_out);
+      return;
+
+   case V_PATTERN_EXPR:
+      if (vlog_has_type(e)) {
+         *w_out = MAX(1u, vlog_size(vlog_type(e)));
+         *sg_out = vlog_is_signed(vlog_type(e));
+      }
+      else {
+         *w_out = 1;
+         *sg_out = false;
+      }
       return;
 
    default:
@@ -5391,6 +5449,255 @@ static int32_t lower_user_fcall(flat_ctx_t *fc, blk_env_t *env,
    fc->cur_func_ret_id = saved_ret_id;
    fc->func_depth--;
    return emit_resize(fc, res, ret_w, ret_sg);
+}
+
+static int32_t lower_packed_default(flat_ctx_t *fc, blk_env_t *env,
+                                    ssa_state_t *ssa, vlog_node_t dt,
+                                    vlog_node_t def_expr)
+{
+   dt = unwrap_typedef(dt);
+   if (dt == NULL)
+      return lower_rhs_expr(fc, env, ssa, def_expr, 1);
+
+   const bool is_2s = fc->r->two_state_mode || vlog_is_two_state(dt);
+
+   if (vlog_kind(dt) == V_STRUCT_DECL) {
+      const unsigned ndecls = vlog_decls(dt);
+      if (ndecls == 0)
+         return fc->v_const0_1;
+      int32_t *parts LOCAL = xmalloc_array(ndecls, sizeof(int32_t));
+      for (unsigned i = 0; i < ndecls; i++) {
+         vlog_node_t f = vlog_decl(dt, i);
+         parts[i] = lower_packed_default(fc, env, ssa, vlog_type(f), def_expr);
+      }
+      int32_t res = emit_concat(fc, parts, ndecls);
+      return is_2s ? emit_coerce_2s(fc, res) : res;
+   }
+
+   if (vlog_kind(dt) == V_DATA_TYPE && vlog_ranges(dt) > 0) {
+      const unsigned nr = vlog_ranges(dt);
+      vlog_node_t inner =
+         vlog_has_type(dt) ? unwrap_typedef(vlog_type(dt)) : NULL;
+      const bool inner_compound = inner != NULL
+         && (vlog_kind(inner) == V_STRUCT_DECL
+             || (vlog_kind(inner) == V_DATA_TYPE && vlog_ranges(inner) > 0));
+      if (nr > 1 || inner_compound) {
+         const unsigned outer = inner_compound ? nr : nr - 1;
+         uint32_t count = 1;
+         for (unsigned i = 0; i < outer; i++)
+            count *= MAX(1u, vlog_size(vlog_range(dt, i)));
+         const uint32_t total_w = MAX(1u, vlog_size(dt));
+         const uint32_t leaf_w = MAX(1u, total_w / count);
+         int32_t leaf_v = inner_compound
+            ? lower_packed_default(fc, env, ssa, inner, def_expr)
+            : emit_resize(fc, lower_rhs_expr(fc, env, ssa, def_expr, leaf_w),
+                          leaf_w, false);
+         int32_t *parts LOCAL = xmalloc_array(count, sizeof(int32_t));
+         for (uint32_t i = 0; i < count; i++)
+            parts[i] = leaf_v;
+         int32_t res = emit_concat(fc, parts, count);
+         return is_2s ? emit_coerce_2s(fc, res) : res;
+      }
+   }
+
+   const uint32_t w = MAX(1u, vlog_size(dt));
+   int32_t v = emit_resize(fc, lower_rhs_expr(fc, env, ssa, def_expr, w),
+                           w, false);
+   return is_2s ? emit_coerce_2s(fc, v) : v;
+}
+
+static int32_t lower_pattern_expr(flat_ctx_t *fc, blk_env_t *env,
+                                  ssa_state_t *ssa, vlog_node_t e)
+{
+   if (!vlog_has_type(e))
+      return emit_opaque(fc, 1, "untyped assign pattern", e, env->bn->block);
+
+   vlog_node_t dt = unwrap_typedef(vlog_type(e));
+   if (dt == NULL || !type_is_supported_packed(dt))
+      return emit_opaque(fc, 1, "unsupported assign pattern type", e,
+                         env->bn->block);
+
+   const uint32_t total_w = MAX(1u, vlog_size(dt));
+   const bool is_2s = fc->r->two_state_mode || vlog_is_two_state(dt);
+
+   // Expand replication items (subkind == 2)
+   A(vlog_node_t) items = AINIT;
+   const unsigned np = vlog_params(e);
+   for (unsigned i = 0; i < np; i++) {
+      vlog_node_t item = vlog_param(e, i);
+      if (vlog_subkind(item) == 2) {
+         int64_t reps = 0;
+         if (!blk_eval_const_int(env->bn, vlog_left(item), &reps) || reps < 0) {
+            ACLEAR(items);
+            return emit_opaque(fc, total_w, "bad pattern replication", item,
+                               env->bn->block);
+         }
+         vlog_node_t list = vlog_right(item);
+         for (int64_t r = 0; r < reps; r++) {
+            for (unsigned k = 0; k < vlog_params(list); k++)
+               APUSH(items, vlog_param(list, k));
+         }
+      }
+      else
+         APUSH(items, item);
+   }
+
+   vlog_node_t def_expr = NULL;
+   for (unsigned i = 0; i < items.count; i++) {
+      vlog_node_t item = items.items[i];
+      if (!vlog_has_left(item) && vlog_subkind(item) != 0)
+         def_expr = vlog_right(item);
+   }
+
+   int32_t res = -1;
+   if (vlog_kind(dt) == V_STRUCT_DECL) {
+      const unsigned ndecls = vlog_decls(dt);
+      int32_t *parts LOCAL = xmalloc_array(MAX(1u, ndecls), sizeof(int32_t));
+      for (unsigned f = 0; f < ndecls; f++) {
+         vlog_node_t fd = vlog_decl(dt, f);
+         vlog_node_t fdt = vlog_type(fd);
+         const uint32_t fw = MAX(1u, vlog_size(fdt));
+         vlog_node_t matched = NULL;
+         for (unsigned i = 0; i < items.count; i++) {
+            vlog_node_t item = items.items[i];
+            if (!vlog_has_left(item) && vlog_subkind(item) == 0) {
+               if (i == f) { matched = vlog_right(item); break; }
+            }
+            else if (vlog_has_left(item)) {
+               vlog_node_t key = vlog_left(item);
+               if (vlog_has_ref(key) ? fd == vlog_ref(key)
+                   : (vlog_has_ident(key) && vlog_ident(fd) == vlog_ident(key))) {
+                  matched = vlog_right(item);
+                  break;
+               }
+            }
+         }
+         if (matched != NULL) {
+            parts[f] = emit_resize(fc, lower_rhs_expr(fc, env, ssa, matched, fw),
+                                   fw, false);
+            if (vlog_is_two_state(fdt))
+               parts[f] = emit_coerce_2s(fc, parts[f]);
+         }
+         else if (def_expr != NULL)
+            parts[f] = lower_packed_default(fc, env, ssa, fdt, def_expr);
+         else
+            parts[f] = is_2s ? emit_const_fill(fc, fw, 0, 0)
+                             : emit_const_fill(fc, fw, UINT64_MAX, UINT64_MAX);
+      }
+      res = emit_concat(fc, parts, ndecls);
+   }
+   else if (vlog_kind(dt) == V_UNION_DECL) {
+      const unsigned ndecls = vlog_decls(dt);
+      res = is_2s ? emit_const_fill(fc, total_w, 0, 0)
+                  : emit_const_fill(fc, total_w, UINT64_MAX, UINT64_MAX);
+      for (unsigned f = 0; f < ndecls; f++) {
+         vlog_node_t fd = vlog_decl(dt, f);
+         vlog_node_t fdt = vlog_type(fd);
+         const uint32_t fw = MAX(1u, vlog_size(fdt));
+         vlog_node_t matched = NULL;
+         for (unsigned i = 0; i < items.count; i++) {
+            vlog_node_t item = items.items[i];
+            if (!vlog_has_left(item) && vlog_subkind(item) == 0) {
+               if (i == f) { matched = vlog_right(item); break; }
+            }
+            else if (vlog_has_left(item)) {
+               vlog_node_t key = vlog_left(item);
+               if (vlog_has_ref(key) ? fd == vlog_ref(key)
+                   : (vlog_has_ident(key) && vlog_ident(fd) == vlog_ident(key))) {
+                  matched = vlog_right(item);
+                  break;
+               }
+            }
+         }
+         if (matched != NULL) {
+            int32_t fv = lower_rhs_expr(fc, env, ssa, matched, fw);
+            res = emit_part_insert(fc, res, total_w - fw, fw, fv);
+            break;
+         }
+      }
+   }
+   else if (vlog_kind(dt) == V_DATA_TYPE && vlog_ranges(dt) > 0) {
+      vlog_node_t dim = vlog_range(dt, 0);
+      int64_t dl = 0, dr = 0;
+      const uint32_t nelems = vlog_size(dim);
+      if (nelems == 0 || !vlog_bounds(dim, &dl, &dr) || total_w < nelems) {
+         ACLEAR(items);
+         return emit_opaque(fc, total_w, "bad packed array pattern", e,
+                            env->bn->block);
+      }
+      const uint32_t ew = total_w / nelems;
+      const unsigned nr = vlog_ranges(dt);
+      vlog_node_t inner =
+         vlog_has_type(dt) ? unwrap_typedef(vlog_type(dt)) : NULL;
+      const bool inner_compound = inner != NULL
+         && (vlog_kind(inner) == V_STRUCT_DECL
+             || (vlog_kind(inner) == V_DATA_TYPE && vlog_ranges(inner) > 0));
+
+      unsigned *keys LOCAL = xmalloc_array(MAX(1u, items.count),
+                                           sizeof(unsigned));
+      for (unsigned j = 0; j < items.count; j++) {
+         vlog_node_t item = items.items[j];
+         keys[j] = UINT_MAX;
+         if (!vlog_has_left(item) && vlog_subkind(item) == 0)
+            keys[j] = j;
+         else if (vlog_has_left(item)) {
+            int64_t iv = 0;
+            if (blk_eval_const_int(env->bn, vlog_left(item), &iv)) {
+               const int64_t pos = (dl >= dr) ? (dl - iv) : (iv - dl);
+               if (pos >= 0 && (uint64_t)pos < nelems)
+                  keys[j] = (unsigned)pos;
+            }
+         }
+      }
+
+      int32_t *parts LOCAL = xmalloc_array(nelems, sizeof(int32_t));
+      for (uint32_t i = 0; i < nelems; i++) {
+         vlog_node_t matched = NULL;
+         for (unsigned j = 0; j < items.count; j++) {
+            if (keys[j] == i) {
+               matched = vlog_right(items.items[j]);
+               break;
+            }
+         }
+         if (matched != NULL)
+            parts[i] = emit_resize(fc, lower_rhs_expr(fc, env, ssa, matched, ew),
+                                   ew, false);
+         else if (def_expr != NULL) {
+            if (nr > 2 || inner_compound) {
+               const unsigned outer = inner_compound ? nr - 1 : nr - 2;
+               uint32_t sub = 1;
+               for (unsigned k = 1; k <= outer; k++)
+                  sub *= MAX(1u, vlog_size(vlog_range(dt, k)));
+               const uint32_t sw = MAX(1u, ew / sub);
+               int32_t sv = inner_compound
+                  ? lower_packed_default(fc, env, ssa, inner, def_expr)
+                  : emit_resize(fc, lower_rhs_expr(fc, env, ssa, def_expr, sw),
+                                sw, false);
+               int32_t *sp LOCAL = xmalloc_array(sub, sizeof(int32_t));
+               for (uint32_t k = 0; k < sub; k++)
+                  sp[k] = sv;
+               parts[i] = emit_concat(fc, sp, sub);
+            }
+            else
+               parts[i] = emit_resize(fc, lower_rhs_expr(fc, env, ssa, def_expr, ew),
+                                      ew, false);
+         }
+         else
+            parts[i] = is_2s ? emit_const_fill(fc, ew, 0, 0)
+                             : emit_const_fill(fc, ew, UINT64_MAX, UINT64_MAX);
+      }
+      res = emit_concat(fc, parts, nelems);
+   }
+   else {
+      ACLEAR(items);
+      return emit_opaque(fc, total_w, "unsupported assign pattern", e,
+                         env->bn->block);
+   }
+
+   ACLEAR(items);
+   if (is_2s)
+      res = emit_coerce_2s(fc, res);
+   return res;
 }
 
 static int32_t lower_expr(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
@@ -5974,6 +6281,16 @@ static int32_t lower_expr(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
          if (ctx_w > 0)
             res = emit_resize(fc, res, ctx_w, ctx_signed && tsg);
          return res;
+      }
+
+   case V_PATTERN_EXPR:
+      {
+         int32_t v = lower_pattern_expr(fc, env, ssa, e);
+         if (ctx_w > 0)
+            v = emit_resize(fc, v, ctx_w,
+                            ctx_signed && vlog_has_type(e)
+                            && vlog_is_signed(vlog_type(e)));
+         return v;
       }
 
    default:
