@@ -15068,18 +15068,47 @@ static void svsim_build_edge_fwd(rt_svsim_mgr_t *mgr)
       svsim_mtab_update(mgr, g);
 }
 
-// The kernel signal of a large memory that nothing in the kernel reads is
-// read only at reset, and never again until an observer attaches or a
-// value is synced into it: when it still holds the initial value of the
-// signal (x_init_signal: one byte, repeated), svsim takes its first value
-// from that byte and gives the pages of the three thirds (value, last
-// value, default) back to the system, as the islands do with their
-// memories (NVC_ISLAND_MEM_RELEASE, NVC_ISLAND_MEM_RELEASE_MIN).  Every
-// path to the kernel copy calls svsim_mem_unrelease first, which fills it
-// with the initial value again.
-static bool svsim_mem_release(rt_svsim_mgr_t *mgr, uint32_t g)
+static bool svsim_mem_plan_visible(const rt_svsim_mgr_t *mgr, uint32_t g)
 {
-#ifdef __linux__
+   svsim_plan_t *plan = svsim_plan_current();
+   if (plan == NULL)
+      return false;
+
+   const svsim_net_t *n = &(mgr->nets[g]);
+   if (n->inst >= mgr->insts.count)
+      return false;
+
+   const svsim_inst_t *inst = &(mgr->insts.items[n->inst]);
+   if (inst->scope == NULL || inst->scope->where == NULL)
+      return false;
+
+   tree_t block = inst->scope->where;
+   if (tree_kind(block) != T_BLOCK || tree_decls(block) == 0)
+      return false;
+   tree_t hier = tree_decl(block, 0);
+   if (tree_kind(hier) != T_HIER || tree_kind(tree_ref(hier)) != T_VERILOG)
+      return false;
+
+   vlog_node_t body = tree_vlog(tree_ref(hier));
+   const svsim_desc_t *d = &(inst->mod->desc);
+   if (n->local >= d->hdr->nnets)
+      return false;
+
+   const uint32_t di = d->nets[n->local].decl;
+   if (di == SVSIM_NONE || di >= (uint32_t)vlog_decls(body))
+      return false;
+
+   return svsim_plan_level(plan, block, vlog_decl(body, di), NULL) > ACCESS_NONE;
+}
+
+// Check whether a large memory's kernel signal still holds its uniform
+// single-byte initial fill value (x_init_signal).  When it does, return
+// true with *fill_out set so rt_svsim_reset can fill svsim's own arena
+// directly; and on Linux, when nothing outside svsim is planned to observe
+// the signal, release its kernel pages back to the OS with MADV_DONTNEED.
+static bool svsim_mem_init_and_release(rt_svsim_mgr_t *mgr, uint32_t g,
+                                       uint8_t *fill_out)
+{
    const svsim_net_t *n = &(mgr->nets[g]);
    const svsim_hotrec_t *h = &(mgr->hot[g]);
    rt_signal_t *sig = n->sig;
@@ -15100,38 +15129,48 @@ static bool svsim_mem_release(rt_svsim_mgr_t *mgr, uint32_t g)
    if (!model_signal_init_fill(mgr->model, sig, &esz, &fill) || esz != 1)
       return false;
 
-   // Still the initial value in every byte of the three thirds: svsim
-   // takes its value from the fill byte and svsim_mem_unrelease refills
-   // all of them with it
+   const uint8_t fb = (uint8_t)(fill & 0xff);
    const size_t size = sig->shared.size;
-   if (sig->shared.data[0] != (fill & 0xff)
-       || memcmp(sig->shared.data, sig->shared.data + 1, 3 * size - 1) != 0)
+   const bool pristine = sig->n_nexus == 1
+      && sig->nexus.n_sources == 0
+      && sig->nexus.last_event == TIME_HIGH
+      && !(sig->nexus.flags & (NET_F_FORCED | NET_F_EFFECTIVE));
+   if (sig->shared.data[0] != fb)
+      return false;
+   if (!pristine
+       && memcmp(sig->shared.data, sig->shared.data + 1, size - 1) != 0)
       return false;
 
-   const size_t pagesz = 4096;
-   const uintptr_t lo = (uintptr_t)sig->shared.data;
-   const uintptr_t hi = lo + 3 * size;
-   uint8_t *start = (uint8_t *)((lo + pagesz - 1) & ~(uintptr_t)(pagesz - 1));
-   uint8_t *end = (uint8_t *)(hi & ~(uintptr_t)(pagesz - 1));
-   if (end <= start + pagesz)
-      return false;
+   *fill_out = fb;
 
-   // The bytes outside the released pages still hold the initial value
-   if (madvise(start, end - start, MADV_DONTNEED) != 0)
-      return false;
-
-   const svsim_memrel_t r = {
-      .net  = g,
-      .base = start,
-      .len  = end - start,
-      .fill = fill & 0xff,
-   };
-   APUSH(mgr->memrel, r);
-   mgr->hot[g].flags |= SVSIM_NET_MEMREL;
-   return true;
-#else
-   return false;
+#ifdef __linux__
+   // Skip releasing pages when the access plan already knows an external
+   // observer (e.g. a testbench hierarchical reference) will immediately
+   // bind and re-fault the entire memory at time zero.
+   if (!svsim_mem_plan_visible(mgr, g)
+       && (pristine
+           || memcmp(sig->shared.data, sig->shared.data + 1,
+                     3 * size - 1) == 0)) {
+      const size_t pagesz = 4096;
+      const uintptr_t lo = (uintptr_t)sig->shared.data;
+      const uintptr_t hi = lo + 3 * size;
+      uint8_t *start =
+         (uint8_t *)((lo + pagesz - 1) & ~(uintptr_t)(pagesz - 1));
+      uint8_t *end = (uint8_t *)(hi & ~(uintptr_t)(pagesz - 1));
+      if (end > start + pagesz
+          && madvise(start, end - start, MADV_DONTNEED) == 0) {
+         const svsim_memrel_t r = {
+            .net  = g,
+            .base = start,
+            .len  = end - start,
+            .fill = fb,
+         };
+         APUSH(mgr->memrel, r);
+         mgr->hot[g].flags |= SVSIM_NET_MEMREL;
+      }
+   }
 #endif
+   return true;
 }
 
 static void svsim_mem_unrelease(rt_svsim_mgr_t *mgr, uint32_t g)
@@ -16221,9 +16260,9 @@ void rt_svsim_reset(rt_model_t *m, rt_svsim_mgr_t *mgr)
          const svsim_mem_t *mm = net_mem(mgr, g);
          uint8_t *ma = mem_a(mgr, g);
          uint8_t *mb = two_state ? NULL : mem_b(mgr, g);
-         if (n->sig != NULL && svsim_mem_release(mgr, g))
-            svsim_mem_fill(mgr, g,
-                           mgr->memrel.items[mgr->memrel.count - 1].fill);
+         uint8_t init_fb = 0;
+         if (n->sig != NULL && svsim_mem_init_and_release(mgr, g, &init_fb))
+            svsim_mem_fill(mgr, g, init_fb);
          else if (n->sig != NULL
                   && !(n->sig->shared.flags & (SIG_F_PACKED | SIG_F_STD_LOGIC))
                   && h->width == 8) {

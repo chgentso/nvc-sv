@@ -4417,11 +4417,36 @@ static void calculate_effective_value(rt_model_t *m, rt_nexus_t *n)
    // is given by the default value associated with S.
 }
 
+static inline bool scope_is_verilog_block(const rt_scope_t *scope)
+{
+   if (scope == NULL || scope->where == NULL
+       || tree_kind(scope->where) != T_BLOCK
+       || tree_decls(scope->where) == 0)
+      return false;
+
+   tree_t h = tree_decl(scope->where, 0);
+   return tree_kind(h) == T_HIER && tree_kind(tree_ref(h)) == T_VERILOG;
+}
+
 static void calculate_initial_value(rt_model_t *m, rt_nexus_t *n)
 {
    if (unlikely(n->signal->shared.flags & SIG_F_PACKED)) {
       rt_signal_t *s = n->signal;
       memcpy(s->shared.data + s->shared.size, s->shared.data, s->shared.size);
+      return;
+   }
+
+   if (n->n_sources == 0 && n->outputs == NULL && n->pending == NULL
+       && !(n->flags & (NET_F_EFFECTIVE | NET_F_FORCED))
+       && (n->flags & NET_F_HAS_INITIAL)
+       && n->last_event == TIME_HIGH) {
+      // Effective and initial values were initialised identically in
+      // init_signal_in_scope; skip the redundant comparison and avoid
+      // faulting the unused VHDL 'LAST_VALUE copy for large Verilog memories.
+      n->active_delta = m->iteration;
+      const size_t valuesz = (size_t)n->size * n->width;
+      if (valuesz < 65536 || !scope_is_verilog_block(n->signal->parent))
+         memcpy(nexus_last_value(n), nexus_effective(n), valuesz);
       return;
    }
 
@@ -10656,6 +10681,11 @@ static sig_shared_t *init_signal_in_scope(rt_model_t *m, rt_scope_t *scope,
    void *driving = s->shared.data + 2*s->shared.size;
 
    if (scalar) {
+      if (size == 1) {
+         memset(s->shared.data, value.integer, count);
+         memset(driving, value.integer, count);
+      }
+      else {
 #define COPY_SCALAR(type) do {                  \
          type *pi = (type *)s->shared.data;     \
          type *pd = (type *)driving;            \
@@ -10663,8 +10693,9 @@ static sig_shared_t *init_signal_in_scope(rt_model_t *m, rt_scope_t *scope,
             pi[i] = pd[i] = value.integer;      \
       } while (0)
 
-      FOR_ALL_SIZES(size, COPY_SCALAR);
+         FOR_ALL_SIZES(size, COPY_SCALAR);
 #undef COPY_SCALAR
+      }
    }
    else {
       memcpy(s->shared.data, value.pointer, s->shared.size);
