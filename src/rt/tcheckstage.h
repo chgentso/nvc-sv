@@ -111,5 +111,7 @@ void x_tcheck_stage_add_sig(void *stage, uint32_t idx, sig_shared_t *sig,
                             uint32_t offset, uint32_t count);
 void x_tcheck_stage_set_locus(void *stage, uint32_t idx, object_t *where);
 void x_tcheck_stage_finish(void *stage);
+bool x_tcheck_initial_bit(const sig_shared_t *ss, uint32_t offset,
+                          bool is_vhdl);
 
 #endif  // _RT_TCHECKSTAGE_H

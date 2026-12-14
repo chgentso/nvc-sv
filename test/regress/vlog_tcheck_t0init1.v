@@ -17,16 +17,18 @@ module tccell (input r, d, c, en);
     $hold(posedge q[1] &&& (en ^ 1'b0), negedge d, 5, n_p);
     $setup(d &&& (en ^ 1'b0), posedge c, 5, n_l);
   endspecify
+  // Notifier changes after time zero: with --2state each of these blocks
+  // also runs once at time zero
   integer nviol = 0;
-  always @(n_h) nviol++;
-  always @(n_sh) nviol++;
-  always @(n_s) nviol++;
-  always @(n_rr) nviol++;
-  always @(n_w) nviol++;
-  always @(n_sk) nviol++;
-  always @(n_c) nviol++;
-  always @(n_p) nviol++;
-  always @(n_l) nviol++;
+  always @(n_h) if ($time > 0) nviol++;
+  always @(n_sh) if ($time > 0) nviol++;
+  always @(n_s) if ($time > 0) nviol++;
+  always @(n_rr) if ($time > 0) nviol++;
+  always @(n_w) if ($time > 0) nviol++;
+  always @(n_sk) if ($time > 0) nviol++;
+  always @(n_c) if ($time > 0) nviol++;
+  always @(n_p) if ($time > 0) nviol++;
+  always @(n_l) if ($time > 0) nviol++;
 endmodule
 
 module vlog_tcheck_t0init1;

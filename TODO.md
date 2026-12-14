@@ -76,6 +76,13 @@
   its value after time zero and that change is an edge.  A rule of "the first known value of a bit is not an event"
   would cover it, at the cost of a flag per watched signal.  For a level event on a part of a packed variable the
   table-driven stage looks at every bit of the variable and the process fallback at the bits of the part.
+- A two-state variable starts at zero, so at time zero a timing check cannot tell its first value from a real edge:
+  a change away from zero at time zero is never an event, which also hides real ones, such as `r = 0` followed by
+  `r = 1` at time zero or the second rise of 1, 0, 1.  A variable that only RTL processes write starts at zero with
+  `--2state=islands` without being two-state, and its first change at time zero is still an event.  So is that of
+  a four-state net that copies a two-state variable, such as `wire w = b;` or the delayed signals of `$setuphold`
+  and `$recrem`, when the net takes the starting zero first and then follows the variable to 1 at time zero, which
+  depends on the order of the processes and differs between the engines.
 - SDF back-annotation, remaining limits (see GATE-LEVEL.md; each is a warning or a message, not a crash):
   - `NOCHANGE` and `BIDIRECTSKEW` entries are not applied (a warning); `$timeskew`, `$fullskew` and `$nochange`
     checks are not modelled (a warning each), so there is nothing to annotate.

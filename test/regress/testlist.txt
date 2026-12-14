@@ -3961,3 +3961,5 @@ vlog_sdf_devz1  shell
 vlog_tcheck_stage1 shell
 vlog_recmod1 shell
 vlog_tcheck_t0init1 verilog,fail,gold
+vlog_tcheck_t0init2 verilog,fail
+vlog_tcheck_t0init3 shell
