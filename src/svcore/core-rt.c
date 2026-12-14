@@ -2317,8 +2317,17 @@ static bool ingest_one_input(core_rt_region_t *reg, uint32_t idx)
          av &= ~bv;
          bv = 0;
       }
-      if (*sa == av && *sb_p == bv)
+      if (*sa == av && *sb_p == bv) {
+         if (unlikely(reg->two_state_mode
+                      && (io->flags & (CORE_IO_CLOCK | CORE_IO_ASYNC_RST)) != 0)) {
+            if (io->flags & CORE_IO_CLOCK)
+               reg->clk_in_changed = true;
+            if (io->flags & CORE_IO_ASYNC_RST)
+               reg->rst_in_changed = true;
+            return true;
+         }
          return false;
+      }
       changed = true;
       if (*sb_p != bv) {
          b_changed = true;
@@ -2354,6 +2363,15 @@ static bool ingest_one_input(core_rt_region_t *reg, uint32_t idx)
          update_input_xbit(reg, idx, any_b != 0);
 
       free(heap);
+      if (!changed
+          && unlikely(reg->two_state_mode
+                      && (io->flags & (CORE_IO_CLOCK | CORE_IO_ASYNC_RST)) != 0)) {
+         if (io->flags & CORE_IO_CLOCK)
+            reg->clk_in_changed = true;
+         if (io->flags & CORE_IO_ASYNC_RST)
+            reg->rst_in_changed = true;
+         return true;
+      }
    }
 
    if (b_changed) {
@@ -2849,6 +2867,67 @@ static bool eval_region_steps(core_rt_region_t *reg, bool force_4s_override,
    return any_changed;
 }
 
+static uint8_t read_raw_sig_bit4(const rt_signal_t *sig, int32_t sig_off,
+                                 uint32_t width, uint32_t bit, bool use_last)
+{
+   const uint8_t *data = sig->shared.data + (use_last ? sig->shared.size : 0);
+   const uint32_t msb_off = (uint32_t)sig_off + width - 1u - bit;
+   uint64_t a, b;
+   if (sig->shared.flags & SIG_F_PACKED) {
+      const uint32_t sig_w = sig->bit_width;
+      const uint32_t sig_nw = (sig_w + 63u) / 64u;
+      const uint64_t *src_a = (const uint64_t *)data;
+      const uint32_t sbit = sig_w - 1u - msb_off;
+      a = (src_a[sbit >> 6] >> (sbit & 63u)) & 1u;
+      b = (sig->shared.flags & SIG_F_PACKED4)
+         ? (src_a[sig_nw + (sbit >> 6)] >> (sbit & 63u)) & 1u : 0;
+   }
+   else {
+      static const uint8_t std_map[9] = { 3, 3, 0, 1, 2, 3, 0, 1, 3 };
+      const uint8_t raw = data[msb_off];
+      const uint8_t v = (sig->shared.flags & SIG_F_STD_LOGIC)
+         ? (raw < 9 ? std_map[raw] : 3) : (raw & 3u);
+      a = v & 1u;
+      b = (v >> 1) & 1u;
+   }
+   return (uint8_t)((b << 1) | a);
+}
+
+static int32_t find_input_for_slot(const core_desc_view_t *d, uint32_t slot,
+                                   uint32_t bit, uint32_t *out_bit)
+{
+   for (uint32_t i = 0; i < d->hdr->n_inputs; i++) {
+      const core_desc_io_t *io = &(d->inputs[i]);
+      if (io->slot == CORE_NO_SLOT)
+         continue;
+      if (slot >= io->slot && slot < io->slot + io->nwords) {
+         const uint32_t ib = (slot - io->slot) * 64u + bit;
+         if (ib < io->width) {
+            *out_bit = ib;
+            return (int32_t)i;
+         }
+      }
+   }
+   return -1;
+}
+
+static uint8_t read_prim_dom_bit4(const core_rt_region_t *reg,
+                                  uint32_t slot, uint32_t bit)
+{
+   if (unlikely(reg->two_state_mode)) {
+      uint32_t ib = 0;
+      const int32_t in_idx = find_input_for_slot(&(reg->d), slot, bit, &ib);
+      if (in_idx >= 0) {
+         const core_desc_io_t *io = &(reg->d.inputs[in_idx]);
+         const rt_signal_t *sig = reg->in_sigs[in_idx].sig;
+         if (sig != NULL)
+            return read_raw_sig_bit4(sig, reg->in_sigs[in_idx].offset,
+                                     io->width, ib, false);
+      }
+   }
+   return read_state_bit4(reg, slot, bit);
+}
+
 static bool check_clk_domains(core_rt_region_t *reg, bool want_derived)
 {
    const core_desc_view_t *d = &(reg->d);
@@ -2893,7 +2972,7 @@ static bool check_clk_domains(core_rt_region_t *reg, bool want_derived)
    for (unsigned k = 0; k < count; k++) {
       const uint32_t i = list[k];
       const core_desc_clk_dom_t *cd = &(d->clk_domains[i]);
-      const uint8_t cur = read_state_bit4(reg, cd->clk_slot, cd->clk_bit);
+      const uint8_t cur = read_prim_dom_bit4(reg, cd->clk_slot, cd->clk_bit);
       const uint8_t old = reg->prev_clk[i];
       if (cur != old) {
          reg->prev_clk[i] = cur;
@@ -2922,7 +3001,9 @@ static bool check_arst_domains(core_rt_region_t *reg, bool want_derived)
    for (unsigned k = 0; k < count; k++) {
       const uint32_t i = list[k];
       const core_desc_arst_dom_t *ad = &(d->arst_domains[i]);
-      const uint8_t cur = read_state_bit4(reg, ad->rst_slot, ad->rst_bit);
+      const uint8_t cur = want_derived
+         ? read_state_bit4(reg, ad->rst_slot, ad->rst_bit)
+         : read_prim_dom_bit4(reg, ad->rst_slot, ad->rst_bit);
       const uint8_t old = reg->prev_rst[i];
       if (cur != old) {
          reg->prev_rst[i] = cur;
@@ -4226,49 +4307,13 @@ bool rt_svcore_eval_reset(rt_model_t *m, rt_svcore_mgr_t *mgr, bool first,
 static uint8_t read_sig_last_bit4(const rt_signal_t *sig, int32_t sig_off,
                                   uint32_t width, uint32_t bit, bool two_state)
 {
-   const uint8_t *data = sig->shared.data + sig->shared.size;
-   const uint32_t msb_off = (uint32_t)sig_off + width - 1u - bit;
-   uint64_t a, b;
-   if (sig->shared.flags & SIG_F_PACKED) {
-      const uint32_t sig_w = sig->bit_width;
-      const uint32_t sig_nw = (sig_w + 63u) / 64u;
-      const uint64_t *src_a = (const uint64_t *)data;
-      const uint32_t sbit = sig_w - 1u - msb_off;
-      a = (src_a[sbit >> 6] >> (sbit & 63u)) & 1u;
-      b = (sig->shared.flags & SIG_F_PACKED4)
-         ? (src_a[sig_nw + (sbit >> 6)] >> (sbit & 63u)) & 1u : 0;
-   }
-   else {
-      static const uint8_t std_map[9] = { 3, 3, 0, 1, 2, 3, 0, 1, 3 };
-      const uint8_t raw = data[msb_off];
-      const uint8_t v = (sig->shared.flags & SIG_F_STD_LOGIC)
-         ? (raw < 9 ? std_map[raw] : 3) : (raw & 3u);
-      a = v & 1u;
-      b = (v >> 1) & 1u;
-   }
+   uint8_t v = read_raw_sig_bit4(sig, sig_off, width, bit, true);
    if (two_state) {
+      uint8_t a = v & 1u, b = (v >> 1) & 1u;
       a &= ~b;
-      b = 0;
+      v = a;
    }
-   return (uint8_t)((b << 1) | a);
-}
-
-static int32_t find_input_for_slot(const core_desc_view_t *d, uint32_t slot,
-                                   uint32_t bit, uint32_t *out_bit)
-{
-   for (uint32_t i = 0; i < d->hdr->n_inputs; i++) {
-      const core_desc_io_t *io = &(d->inputs[i]);
-      if (io->slot == CORE_NO_SLOT)
-         continue;
-      if (slot >= io->slot && slot < io->slot + io->nwords) {
-         const uint32_t ib = (slot - io->slot) * 64u + bit;
-         if (ib < io->width) {
-            *out_bit = ib;
-            return (int32_t)i;
-         }
-      }
-   }
-   return -1;
+   return v;
 }
 
 void rt_svcore_mark_reset_edges(rt_svcore_mgr_t *mgr)
@@ -4297,7 +4342,9 @@ void rt_svcore_mark_reset_edges(rt_svcore_mgr_t *mgr)
 
       for (uint32_t i = 0; i < h->n_clk_domains; i++) {
          const core_desc_clk_dom_t *cd = &(d->clk_domains[i]);
-         const uint8_t cur = read_state_bit4(reg, cd->clk_slot, cd->clk_bit);
+         const uint8_t cur = (cd->is_derived & CORE_DOM_DERIVED)
+            ? read_state_bit4(reg, cd->clk_slot, cd->clk_bit)
+            : read_prim_dom_bit4(reg, cd->clk_slot, cd->clk_bit);
          reg->prev_clk[i] = cur;
 
          bool has_init_edge = false;
@@ -4317,10 +4364,8 @@ void rt_svcore_mark_reset_edges(rt_svcore_mgr_t *mgr)
                const rt_signal_t *sig = reg->in_sigs[in_idx].sig;
                if (sig != NULL && rt_model_has_init_event(mgr->model, sig)) {
                   const core_desc_io_t *io = &(d->inputs[in_idx]);
-                  const bool ts = reg->two_state_mode
-                     || (io->flags & CORE_IO_TWO_STATE) != 0;
                   init_v = read_sig_last_bit4(sig, reg->in_sigs[in_idx].offset,
-                                              io->width, ib, ts);
+                                              io->width, ib, false);
                   has_init_edge = (cur != init_v);
                }
             }
@@ -4342,7 +4387,9 @@ void rt_svcore_mark_reset_edges(rt_svcore_mgr_t *mgr)
       }
       for (uint32_t i = 0; i < h->n_arst_domains; i++) {
          const core_desc_arst_dom_t *ad = &(d->arst_domains[i]);
-         const uint8_t cur = read_state_bit4(reg, ad->rst_slot, ad->rst_bit);
+         const uint8_t cur = (ad->is_derived & CORE_DOM_DERIVED)
+            ? read_state_bit4(reg, ad->rst_slot, ad->rst_bit)
+            : read_prim_dom_bit4(reg, ad->rst_slot, ad->rst_bit);
          reg->prev_rst[i] = cur;
 
          bool has_init_edge = false;
@@ -4362,10 +4409,8 @@ void rt_svcore_mark_reset_edges(rt_svcore_mgr_t *mgr)
                const rt_signal_t *sig = reg->in_sigs[in_idx].sig;
                if (sig != NULL && rt_model_has_init_event(mgr->model, sig)) {
                   const core_desc_io_t *io = &(d->inputs[in_idx]);
-                  const bool ts = reg->two_state_mode
-                     || (io->flags & CORE_IO_TWO_STATE) != 0;
                   init_v = read_sig_last_bit4(sig, reg->in_sigs[in_idx].offset,
-                                              io->width, ib, ts);
+                                              io->width, ib, false);
                   has_init_edge = (cur != init_v);
                }
             }
