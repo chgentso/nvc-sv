@@ -929,6 +929,7 @@ class SvGen:
                                  SBin(t, "+", SRef(t, name), SConst(t, step)),
                                  True)], True))
         self.features.add("const-init")
+        return name, t
 
     def new_partial_reset_vec(self, m):
         """Mixed async-reset lower slice and non-reset upper slice of one reg."""
@@ -965,6 +966,7 @@ class SvGen:
         m.items.append(SFF(m.fresh("p"), "clk", "pos", None, [],
                            [SAsg(hi_tgt, hi_e, True)], True))
         self.features.add("partial-reset-slice")
+        return name, t
 
     # ------------------------------------------- whole-design (wdo)
 
@@ -1150,13 +1152,6 @@ class SvGen:
             self.t0_clocks(m)
         for clock, edge, regs, reset_k in groups:
             self.make_ff(m, clock, edge, regs, reset_k)
-        if not self.deadmode:
-            if (depth > 0 and self.core_rng.chance(45)) \
-                    or (depth == 0 and self.core_rng.chance(25)):
-                self.new_const_init(m)
-            if m.reset is not None and self.reset[2] in ("async", "mixed") \
-                    and not self.clean and self.core_rng.chance(35):
-                self.new_partial_reset_vec(m)
         # outputs: a register or a continuous assignment
         outs = []
         for _ in range(n_out):
@@ -1187,6 +1182,27 @@ class SvGen:
                 m.items.append(SMonitor(m.fresh("mon"), n))
         if self.srng is not None:
             self.add_assertions(m)
+        if not self.deadmode:
+            extra_regs = []
+            if (depth > 0 and self.core_rng.chance(45)) \
+                    or (depth == 0 and self.core_rng.chance(25)):
+                extra_regs.append(self.new_const_init(m))
+            if m.reset is not None and self.reset[2] in ("async", "mixed") \
+                    and not self.clean and self.core_rng.chance(35):
+                extra_regs.append(self.new_partial_reset_vec(m))
+            # Fold into the last output assign so submodule regs stay live
+            # without perturbing existing port lists or self.rng draws.
+            if extra_regs and outs:
+                for idx in range(len(m.items) - 1, -1, -1):
+                    it = m.items[idx]
+                    if isinstance(it, SAssign) and isinstance(it.target, SRef) \
+                            and it.target.name == outs[-1][0]:
+                        rhs = it.value
+                        for rn, rt in extra_regs:
+                            bt = svir.bin_type("^", svir.as_vec(rhs.t), rt)
+                            rhs = SBin(bt, "^", rhs, SRef(rt, rn))
+                        m.items[idx] = SAssign(it.label, it.target, rhs)
+                        break
         mod = SModule(name, m.ports, m.typedefs, m.lparams,
                       [m.signals[n] for n in [x.name for x in m.ports]] +
                       [m.signals[n] for n in m.order], m.items, m.params)
