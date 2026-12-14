@@ -4067,3 +4067,5 @@ svsim_ffq1      shell
 svreana1        shell
 svcore_buf1     shell
 svcore_cell1    shell
+svcore_clkpol1  shell
+svcore_clkpol2  shell

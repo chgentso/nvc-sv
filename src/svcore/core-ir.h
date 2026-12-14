@@ -46,6 +46,16 @@ typedef enum {
    CORE_EDGE_NEG  = 2,
 } core_edge_t;
 
+// Time-zero rule of a clock resolved through a combinational chain (an
+// inverter, a polarity select): the original clock net starts at x (0 in
+// two-state) and its continuous assignment makes an edge at time zero even
+// when the source net has no event then
+typedef enum {
+   CORE_CLK_T0_COMB = (1u << 0),   // Original clock was a derived comb net
+   CORE_CLK_T0_INV  = (1u << 1),   // Odd number of inversions to the source
+   CORE_CLK_T0_2S   = (1u << 2),   // Original clock net is two-state
+} core_clk_t0_t;
+
 typedef enum {
    CORE_OP_CONST,
    CORE_OP_NET_RD,
@@ -147,6 +157,7 @@ typedef struct {
    int32_t     clk_net;
    uint32_t    clk_bit;
    core_edge_t clk_edge;
+   uint8_t     clk_t0;      // core_clk_t0_t flags (0 = the clock net itself)
    int32_t     rst_net;
    uint32_t    rst_bit;
    core_edge_t rst_edge;
@@ -173,6 +184,7 @@ typedef struct {
    int32_t     clk_net;
    uint32_t    clk_bit;
    core_edge_t clk_edge;
+   uint8_t     clk_t0;      // core_clk_t0_t flags (0 = the clock net itself)
    int32_t     rst_net;
    uint32_t    rst_bit;
    core_edge_t rst_edge;
@@ -516,6 +528,7 @@ typedef struct {
    int32_t     clk_net;
    uint32_t    clk_bit;
    core_edge_t clk_edge;
+   uint8_t     clk_t0;      // core_clk_t0_t flags of the processes
    bool        is_derived;
    A(int32_t)  ff_ids;
    A(int32_t)  memwr_ids;

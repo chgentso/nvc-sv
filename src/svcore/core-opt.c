@@ -745,6 +745,117 @@ static void opt_resolve_signal_bit(core_region_t *r, int32_t *net_id,
    *bit = b;
 }
 
+// Bit b of a constant operand when it is 0 or 1, else -1
+static int opt_const_bit(const core_region_t *r, int32_t vid, uint32_t b)
+{
+   if (vid < 0)
+      return -1;
+   const core_vert_t *v = &(r->verts.items[vid]);
+   if (v->op != CORE_OP_CONST || b >= v->width)
+      return -1;
+   const uint32_t w = b / 64, k = b % 64;
+   if ((r->const_b.items[v->const_off + w] >> k) & 1)
+      return -1;
+   return (int)((r->const_a.items[v->const_off + w] >> k) & 1);
+}
+
+// The clock of an edge-triggered process through a zero-delay inverter or
+// XOR with a constant (the polarity select CLK ^ NEG_CLK of a cell model):
+// posedge (c ^ 0) is posedge c and posedge (c ^ 1) or posedge ~c is negedge
+// c, x and z included (IEEE 1800-2017 9.4.2), so the process belongs to the
+// clock domain of c instead of a derived one per cell
+static void opt_resolve_clock(core_region_t *r, int32_t *net_id,
+                              uint32_t *bit, core_edge_t *edge, uint8_t *t0)
+{
+   opt_resolve_signal_bit(r, net_id, bit);
+   if (*edge != CORE_EDGE_POS && *edge != CORE_EDGE_NEG)
+      return;
+
+   for (unsigned depth = 0; depth < 16; depth++) {
+      const core_net_t *net = &(r->nets.items[*net_id]);
+      if (!net_is_pure_comb(net))
+         return;
+      // The domain of the original net has the time-zero edge of a
+      // derived comb clock (x to its first value); keep that rule
+      if (!(*t0 & CORE_CLK_T0_COMB)
+          && ((net->flags & (CORE_NET_FF | CORE_NET_LATCH)) != 0
+              || net->init_v >= 0))
+         return;
+      int32_t vid = net->driver_v;
+      uint32_t b = *bit;
+      bool flip = false, through = false;
+      int32_t nid = -1;
+      for (unsigned steps = 0; steps < 16 && vid >= 0 && nid < 0; steps++) {
+         const core_vert_t *v = &(r->verts.items[vid]);
+         if (b >= v->width)
+            return;
+         switch (v->op) {
+         case CORE_OP_NET_RD:
+            if (v->a < 0)
+               return;
+            nid = v->a;
+            break;
+         case CORE_OP_EXTRACT:
+            b += v->bit_lo;
+            vid = v->a;
+            break;
+         case CORE_OP_ZEXT:
+         case CORE_OP_SEXT:
+            if (v->a < 0 || b >= r->verts.items[v->a].width)
+               return;
+            vid = v->a;
+            break;
+         case CORE_OP_NOT:
+            flip = !flip;
+            through = true;
+            vid = v->a;
+            break;
+         case CORE_OP_XOR:
+            {
+               int c;
+               if ((c = opt_const_bit(r, v->b, b)) >= 0)
+                  vid = v->a;
+               else if ((c = opt_const_bit(r, v->a, b)) >= 0)
+                  vid = v->b;
+               else
+                  return;
+               flip = flip ^ (c == 1);
+               through = true;
+            }
+            break;
+         default:
+            return;
+         }
+      }
+      if (nid < 0 || !through)
+         return;
+
+      nid = core_net_find(r, nid);
+      if (nid == *net_id || b >= r->nets.items[nid].width)
+         return;
+      if (!(*t0 & CORE_CLK_T0_COMB))
+         *t0 = CORE_CLK_T0_COMB | (net->is_two_state ? CORE_CLK_T0_2S : 0);
+      *net_id = nid;
+      *bit = b;
+      if (flip) {
+         *edge = (*edge == CORE_EDGE_POS) ? CORE_EDGE_NEG : CORE_EDGE_POS;
+         *t0 ^= CORE_CLK_T0_INV;
+      }
+      opt_resolve_signal_bit(r, net_id, bit);
+   }
+}
+
+// A net that nothing drives, writes or initialises (an unconnected clock
+// pin of a cell) never changes: no edge of it ever triggers a process
+static bool opt_net_never_changes(const core_region_t *r, int32_t nid)
+{
+   const core_net_t *net = &(r->nets.items[nid]);
+   return net->driver_v < 0 && net->init_v < 0 && !net->is_mem
+      && net->alias_to < 0 && net->slice_wrs.count == 0
+      && (net->flags & ~(uint32_t)(CORE_NET_MATERIALISED | CORE_NET_CLOCK
+                                   | CORE_NET_ASYNC_RST)) == 0;
+}
+
 static void opt_canonicalize_nets(core_region_t *r)
 {
    for (unsigned i = 0; i < r->nets.count; i++)
@@ -757,10 +868,24 @@ static void opt_canonicalize_nets(core_region_t *r)
    for (unsigned i = 0; i < r->memories.count; i++)
       r->memories.items[i] = core_net_find(r, r->memories.items[i]);
 
+   // The processes clocked by nets that never change share one clock
+   // domain instead of one each
+   int32_t never_net = -1;
    for (unsigned i = 0; i < r->ffs.count; i++) {
       core_ff_t *ff = &(r->ffs.items[i]);
       ff->net_id = core_net_find(r, ff->net_id);
-      opt_resolve_signal_bit(r, &ff->clk_net, &ff->clk_bit);
+      opt_resolve_clock(r, &ff->clk_net, &ff->clk_bit, &ff->clk_edge,
+                        &ff->clk_t0);
+      if (opt_net_never_changes(r, ff->clk_net)) {
+         // Only the time-zero edge of a derived clock (which depends on
+         // the edge and the inversion in two-state) can trigger these
+         if (never_net < 0)
+            never_net = ff->clk_net;
+         ff->clk_net = never_net;
+         ff->clk_bit = 0;
+         if (ff->clk_t0 == 0)
+            ff->clk_edge = CORE_EDGE_POS;
+      }
       r->nets.items[ff->clk_net].flags |= CORE_NET_CLOCK;
       if (ff->rst_net >= 0) {
          opt_resolve_signal_bit(r, &ff->rst_net, &ff->rst_bit);
@@ -776,7 +901,8 @@ static void opt_canonicalize_nets(core_region_t *r)
    for (unsigned i = 0; i < r->memwrs.count; i++) {
       core_memwr_t *mw = &(r->memwrs.items[i]);
       mw->mem_id = core_net_find(r, mw->mem_id);
-      opt_resolve_signal_bit(r, &mw->clk_net, &mw->clk_bit);
+      opt_resolve_clock(r, &mw->clk_net, &mw->clk_bit, &mw->clk_edge,
+                        &mw->clk_t0);
       r->nets.items[mw->clk_net].flags |= CORE_NET_CLOCK;
       if (mw->rst_net >= 0) {
          opt_resolve_signal_bit(r, &mw->rst_net, &mw->rst_bit);
