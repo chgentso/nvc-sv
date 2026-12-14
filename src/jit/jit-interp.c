@@ -1193,6 +1193,10 @@ void jit_interp(jit_func_t *f, jit_anchor_t *caller, jit_scalar_t *args,
          backedges = INTERP_LOOP_WEIGHT;
    }
 
+   if (unlikely(f->is_svcore && f->irbuf == NULL)
+       && jit_interp_svcore_mir(f, args))
+      return;
+
    jit_fill_irbuf(f);
 
    jit_anchor_t anchor = {

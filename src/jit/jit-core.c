@@ -27,6 +27,7 @@
 #include "lib.h"
 #include "lower.h"
 #include "mir/mir-node.h"
+#include "mir/mir-persist.h"
 #include "mir/mir-unit.h"
 #include "object.h"
 #include "option.h"
@@ -91,6 +92,7 @@ static inline void jit_cond_wait(jit_cond_t *c, jit_mutex_t *m) {
 #define FUNC_HASH_SZ         1024
 #define FUNC_LIST_SZ         512
 #define COMPILE_TIMEOUT      10000
+#define SVCORE_COLD_MIR_RING 2048
 
 typedef struct _linked_tlab linked_tlab_t;
 typedef struct _jit_pool    jit_pool_t;
@@ -161,6 +163,9 @@ typedef struct _jit {
    linked_tlab_t    *live_tlabs;
    linked_tlab_t    *free_tlabs;
    jit_pool_t       *pool;
+   jit_func_t       *cold_mir_ring[SVCORE_COLD_MIR_RING];
+   unsigned          cold_mir_pos;
+   mir_eval_scratch_t mir_eval;
 } jit_t;
 
 static void jit_transition(jit_thread_local_t *thread, jit_t *j,
@@ -302,6 +307,7 @@ void jit_free(jit_t *j)
    mspace_destroy(j->mspace);
    chash_free(j->index);
    jit_mutex_destroy(&j->mir_lock);
+   mir_eval_scratch_free(&j->mir_eval);
    free(j);
 }
 
@@ -365,8 +371,10 @@ static jit_handle_t jit_lazy_compile_locked(jit_t *j, ident_t name)
    f->handle    = j->next_handle++;
    f->next_tier = j->tiers;
    f->hotness   = f->next_tier ? f->next_tier->threshold : 0;
-   if (f->hotness > 10 && entry == jit_interp && name != NULL
-       && strstr(istr(name), ".$svsim_core_") != NULL)
+   const bool is_svcore = entry == jit_interp && name != NULL
+      && strstr(istr(name), ".$svsim_core_") != NULL;
+   f->is_svcore = is_svcore ? 1 : 0;
+   if (f->hotness > 10 && is_svcore)
       f->hotness = 10;
    f->entry     = entry;
    f->c_entry   = entry != jit_interp;
@@ -670,6 +678,60 @@ void jit_func_finish_cache(jit_func_t *f, bool ok)
    store_release(&f->state, JIT_FUNC_PLACEHOLDER);
 }
 
+static void jit_cold_mir_untrack_locked(jit_t *j, jit_func_t *f)
+{
+   if (!f->in_cold_ring)
+      return;
+   for (unsigned i = 0; i < SVCORE_COLD_MIR_RING; i++) {
+      if (j->cold_mir_ring[i] == f)
+         j->cold_mir_ring[i] = NULL;
+   }
+   f->in_cold_ring = 0;
+}
+
+static void jit_cold_mir_track_locked(jit_t *j, jit_func_t *f)
+{
+   if (f->in_cold_ring)
+      return;
+
+   jit_func_t *old = j->cold_mir_ring[j->cold_mir_pos];
+   if (old != NULL) {
+      old->in_cold_ring = 0;
+      mir_persist_evict_unit(j->mir, old->name);
+   }
+
+   j->cold_mir_ring[j->cold_mir_pos] = f;
+   f->in_cold_ring = 1;
+   j->cold_mir_pos = (j->cold_mir_pos + 1) % SVCORE_COLD_MIR_RING;
+}
+
+bool jit_interp_svcore_mir(jit_func_t *f, jit_scalar_t *args)
+{
+   STATIC_ASSERT(sizeof(jit_scalar_t) == sizeof(int64_t));
+
+   if (f->mir_eval_state == 3
+       || load_acquire(&f->state) != JIT_FUNC_PLACEHOLDER)
+      return false;
+
+   jit_t *j = f->jit;
+   jit_mutex_lock(&j->mir_lock);
+
+   bool ok = false;
+   if (load_acquire(&f->state) == JIT_FUNC_PLACEHOLDER) {
+      mir_unit_t *mu = jit_resolve_mir_unit_locked(j, f->name);
+      if (mu != NULL) {
+         uint8_t st = f->mir_eval_state;
+         ok = mir_eval_svcore(mu, &j->mir_eval, &args[0].integer, &st);
+         f->mir_eval_state = st;
+         if (ok && load_acquire(&f->state) == JIT_FUNC_PLACEHOLDER)
+            jit_cold_mir_track_locked(j, f);
+      }
+   }
+
+   jit_mutex_unlock(&j->mir_lock);
+   return ok;
+}
+
 void jit_fill_irbuf(jit_func_t *f)
 {
  again:
@@ -728,6 +790,8 @@ void jit_fill_irbuf(jit_func_t *f)
             f->mir_hash_state = 1;
          }
       }
+      if (f->is_svcore)
+         jit_cold_mir_untrack_locked(f->jit, f);
       mu = jit_resolve_mir_unit_locked(f->jit, f->name);
       if (mu != NULL && opt_get_int(OPT_JIT_CACHE)
           && (f->mir_hash_state == 0
@@ -759,6 +823,13 @@ void jit_fill_irbuf(jit_func_t *f)
       // only the shape is kept for units nested inside it
       jit_mutex_lock(&f->jit->mir_lock);
       mir_unit_free(mu);
+      jit_mutex_unlock(&f->jit->mir_lock);
+   }
+   else if (f->is_svcore && mir_get_kind(mu) == MIR_UNIT_FUNCTION) {
+      // Release the materialized MIR body back to its persisted lazy stub
+      // (a no-op during elaboration before mir_persist_write).
+      jit_mutex_lock(&f->jit->mir_lock);
+      mir_persist_evict_unit(f->jit->mir, f->name);
       jit_mutex_unlock(&f->jit->mir_lock);
    }
 

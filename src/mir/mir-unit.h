@@ -119,6 +119,17 @@ typedef enum {
 void mir_optimise(mir_unit_t *mu, mir_pass_t passes);
 
 typedef struct {
+   uint64_t      *vals;
+   unsigned       val_cap;
+   unsigned char *cpool;
+   size_t         cpool_cap;
+} mir_eval_scratch_t;
+
+bool mir_eval_svcore(mir_unit_t *mu, mir_eval_scratch_t *scratch,
+                     int64_t *args, uint8_t *state_io);
+void mir_eval_scratch_free(mir_eval_scratch_t *scratch);
+
+typedef struct {
    object_t *locus;
    uint32_t  node_id;
 } mir_locus_map_t;

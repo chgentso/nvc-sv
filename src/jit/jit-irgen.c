@@ -8475,6 +8475,11 @@ void jit_irgen(jit_func_t *f, mir_unit_t *mu)
    g->map  = xcalloc_array(num_nodes, sizeof(jit_value_t));
    g->mu   = mu;
 
+   // Pre-size irbuf to avoid repeated reallocs on large units
+   const unsigned init_bufsz = MAX(256u, (unsigned)num_nodes * 2u);
+   f->irbuf = xmalloc_array(init_bufsz, sizeof(jit_ir_t));
+   g->bufsz = init_bufsz;
+
    const int nblocks = mir_count_blocks(g->mu);
    g->blocks = xmalloc_array(nblocks, sizeof(irgen_label_t *));
 
@@ -8599,7 +8604,7 @@ void jit_irgen(jit_func_t *f, mir_unit_t *mu)
       jit_delete_nops(f);
    }
 
-   if (f->nirs < g->bufsz / 2)
+   if (f->nirs < g->bufsz - 64 && f->nirs < (g->bufsz * 3u) / 4u)
       f->irbuf = xrealloc_array(f->irbuf, MAX(f->nirs, 1), sizeof(jit_ir_t));
 
    // Function can be executed immediately after this store

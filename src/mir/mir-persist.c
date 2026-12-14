@@ -2109,8 +2109,12 @@ bool mir_persist_write(lib_t work, tree_t top, mir_context_t *mc)
 ////////////////////////////////////////////////////////////////////////////////
 // Reader & lazy materialization
 
-static loc_t rd_loc(const mir_persist_t *p, pb_rd_t *r)
+static inline loc_t rd_loc(const mir_persist_t *p, pb_rd_t *r)
 {
+   if (likely(r->pos < r->len && r->data[r->pos] == 0)) {
+      r->pos++;
+      return LOC_INVALID;
+   }
    const uint32_t fidx = (uint32_t)pb_rd_uint(r);
    if (fidx == 0)
       return LOC_INVALID;
@@ -2165,16 +2169,19 @@ static inline mir_type_t rd_type(const mir_persist_t *p, pb_rd_t *r)
    return p->type_remap[idx];
 }
 
-static mir_value_t rd_value(const mir_persist_t *p, pb_rd_t *r)
+static inline mir_value_t rd_value(const mir_persist_t *p, pb_rd_t *r)
 {
-   const uint8_t tag = pb_rd_u8(r);
-   if (tag == MIR_TAG_NULL)
-      return MIR_NULL_VALUE;
-   if (tag == MIR_TAG_TYPE)
-      return (mir_value_t){ .bits = rd_type(p, r).bits };
-
-   const uint32_t id = (uint32_t)pb_rd_uint(r);
-   return (mir_value_t){ .tag = tag, .id = id };
+   if (likely(r->pos < r->len)) {
+      const uint8_t tag = r->data[r->pos++];
+      if (tag == MIR_TAG_NULL)
+         return MIR_NULL_VALUE;
+      if (unlikely(tag == MIR_TAG_TYPE))
+         return (mir_value_t){ .bits = rd_type(p, r).bits };
+      const uint32_t id = (uint32_t)pb_rd_uint(r);
+      return (mir_value_t){ .tag = tag, .id = id };
+   }
+   r->err = true;
+   return MIR_NULL_VALUE;
 }
 
 static hash_t *rd_objmap(const mir_persist_t *p, pb_rd_t *r)

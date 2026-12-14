@@ -380,6 +380,9 @@ typedef struct _jit_func {
    unsigned        mir_has_loci : 1;
    unsigned        mir_cache_missed : 1;
    unsigned        ir_released : 1;
+   unsigned        is_svcore : 1;
+   unsigned        mir_eval_state : 2;
+   unsigned        in_cold_ring : 1;
    uint8_t         mir_hash_state;   // 0 = uncomputed, 1 = eligible, 2 = ineligible
    uint8_t         mir_digest[32];
    mir_locus_map_t *loci_map;
@@ -450,6 +453,7 @@ bool jit_func_claim_for_cache(jit_func_t *f);
 void jit_func_finish_cache(jit_func_t *f, bool ok);
 jit_thread_local_t *jit_thread_local(void);
 void jit_fill_irbuf(jit_func_t *f);
+bool jit_interp_svcore_mir(jit_func_t *f, jit_scalar_t *args);
 jit_entry_fn_t jit_call_entry(jit_func_t *f);
 bool jit_force_interp(jit_func_t *f, jit_entry_fn_t entry);
 jit_entry_fn_t jit_bind_intrinsic(ident_t name);
