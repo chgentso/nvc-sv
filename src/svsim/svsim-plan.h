@@ -41,6 +41,10 @@ svsim_plan_t *svsim_plan_current(void);
 // during simulation and therefore needs the plan to stay alive after reset
 bool svsim_plan_needs_runtime(const svsim_plan_t *p);
 
+// Whether the design actually declares, imports, or calls a uvm_hdl_* DPI
+// routine (distinguishes real UVM backdoors from plain SV testbench classes)
+bool svsim_plan_has_uvm_hdl(const svsim_plan_t *p);
+
 // Visibility of DECL (a Verilog net, variable or port declaration) in
 // the instance BLOCK, with the reason; ACCESS_RW for an object the plan
 // does not know

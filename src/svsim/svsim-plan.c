@@ -149,6 +149,7 @@ struct _svsim_plan {
    A(hdl_path_t)     hdl_paths;
    hset_t           *hdl_seen;     // Packages / external subrs checked for uvm_hdl_*
    bool              has_runtime_hdl;
+   bool              has_uvm_hdl;
    bool              finalised;
 };
 
@@ -388,17 +389,19 @@ static bool hdl_mark_seen(svsim_plan_t *p, vlog_node_t v)
 
 static void scan_pkg_for_hdl(svsim_plan_t *p, vlog_node_t pkg)
 {
-   if (pkg == NULL || p->has_runtime_hdl || !hdl_mark_seen(p, pkg))
+   if (pkg == NULL || p->has_uvm_hdl || !hdl_mark_seen(p, pkg))
       return;
 
    const int ndecls = vlog_decls(pkg);
-   for (int i = 0; i < ndecls && !p->has_runtime_hdl; i++) {
+   for (int i = 0; i < ndecls && !p->has_uvm_hdl; i++) {
       vlog_node_t d = vlog_decl(pkg, i);
       switch (vlog_kind(d)) {
       case V_FUNC_DECL:
       case V_TASK_DECL:
-         if (is_uvm_hdl_dpi(d))
+         if (is_uvm_hdl_dpi(d)) {
             p->has_runtime_hdl = true;
+            p->has_uvm_hdl = true;
+         }
          break;
       case V_IMPORT_DECL:
          if (vlog_has_ref(d) && vlog_kind(vlog_ref(d)) == V_PACKAGE)
@@ -415,14 +418,16 @@ static void scan_subr_for_hdl(svsim_plan_t *p, vlog_node_t subr);
 static void hdl_subr_cb(vlog_node_t v, void *arg)
 {
    svsim_plan_t *p = arg;
-   if (p->has_runtime_hdl)
+   if (p->has_uvm_hdl)
       return;
 
    if ((vlog_kind(v) == V_USER_FCALL || vlog_kind(v) == V_USER_TCALL)
        && vlog_has_ref(v)) {
       vlog_node_t subr = vlog_ref(v);
-      if (is_uvm_hdl_dpi(subr))
+      if (is_uvm_hdl_dpi(subr)) {
          p->has_runtime_hdl = true;
+         p->has_uvm_hdl = true;
+      }
       else if (vlog_kind(subr) == V_FUNC_DECL || vlog_kind(subr) == V_TASK_DECL)
          scan_subr_for_hdl(p, subr);
    }
@@ -430,11 +435,12 @@ static void hdl_subr_cb(vlog_node_t v, void *arg)
 
 static void scan_subr_for_hdl(svsim_plan_t *p, vlog_node_t subr)
 {
-   if (subr == NULL || p->has_runtime_hdl || !hdl_mark_seen(p, subr))
+   if (subr == NULL || p->has_uvm_hdl || !hdl_mark_seen(p, subr))
       return;
 
    if (is_uvm_hdl_dpi(subr)) {
       p->has_runtime_hdl = true;
+      p->has_uvm_hdl = true;
       return;
    }
 
@@ -459,6 +465,7 @@ static void mark_hdl_path(mark_ctx_t *mc, vlog_node_t v)
    }
 
    mc->plan->has_runtime_hdl = true;
+   mc->plan->has_uvm_hdl = true;
 
    if (vlog_params(v) == 0)
       return;
@@ -888,8 +895,10 @@ static void scan_body(svsim_plan_t *p, vlog_node_t body)
          break;
       case V_TASK_DECL:
       case V_FUNC_DECL:
-         if (is_uvm_hdl_dpi(d))
+         if (is_uvm_hdl_dpi(d)) {
             p->has_runtime_hdl = true;
+            p->has_uvm_hdl = true;
+         }
          // Called from procedural code, or may be
          scan_tree(p, d, d, true);
          break;
@@ -1206,6 +1215,11 @@ svsim_plan_t *svsim_plan_current(void)
 bool svsim_plan_needs_runtime(const svsim_plan_t *p)
 {
    return p != NULL && p->has_runtime_hdl;
+}
+
+bool svsim_plan_has_uvm_hdl(const svsim_plan_t *p)
+{
+   return p != NULL && p->has_uvm_hdl;
 }
 
 static void decl_path(const plan_block_t *pb, vlog_node_t decl,

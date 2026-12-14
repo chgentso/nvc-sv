@@ -1584,7 +1584,7 @@ static void scan_plan_observability(build_index_t *idx, bool include_wave)
       owned = true;
    }
 
-   const bool rt_hdl_read = svsim_plan_needs_runtime(plan)
+   const bool rt_hdl_read = (idx->has_uvm_hdl || svsim_plan_has_uvm_hdl(plan))
       && !access_is_explicit();
 
    for (unsigned i = 0; i < idx->all_blocks.count; i++) {
