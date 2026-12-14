@@ -2098,7 +2098,7 @@ bool svcore_schedule_region(core_region_t *r)
       for (unsigned d = 0; d < s->clk_domains.count; d++) {
          const core_clk_domain_t *cd = &(s->clk_domains.items[d]);
          if (cd->clk_net == ff->clk_net && cd->clk_bit == ff->clk_bit
-             && cd->clk_edge == ff->clk_edge) {
+             && cd->clk_edge == ff->clk_edge && cd->clk_t0 == ff->clk_t0) {
             dom_id = (int32_t)d;
             break;
          }
@@ -2110,6 +2110,7 @@ bool svcore_schedule_region(core_region_t *r)
             .clk_net    = ff->clk_net,
             .clk_bit    = ff->clk_bit,
             .clk_edge   = ff->clk_edge,
+            .clk_t0     = ff->clk_t0,
             .is_derived = !(r->nets.items[ff->clk_net].flags & CORE_NET_INPUT),
          };
          APUSH(s->clk_domains, cd);
@@ -2171,7 +2172,7 @@ bool svcore_schedule_region(core_region_t *r)
       for (unsigned d = 0; d < s->clk_domains.count; d++) {
          const core_clk_domain_t *cd = &(s->clk_domains.items[d]);
          if (cd->clk_net == mw->clk_net && cd->clk_bit == mw->clk_bit
-             && cd->clk_edge == mw->clk_edge) {
+             && cd->clk_edge == mw->clk_edge && cd->clk_t0 == mw->clk_t0) {
             dom_id = (int32_t)d;
             break;
          }
@@ -2183,6 +2184,7 @@ bool svcore_schedule_region(core_region_t *r)
             .clk_net    = mw->clk_net,
             .clk_bit    = mw->clk_bit,
             .clk_edge   = mw->clk_edge,
+            .clk_t0     = mw->clk_t0,
             .is_derived = !(r->nets.items[mw->clk_net].flags & CORE_NET_INPUT),
          };
          APUSH(s->clk_domains, cd);
@@ -2244,7 +2246,7 @@ bool svcore_schedule_region(core_region_t *r)
          for (unsigned d = 0; d < s->clk_domains.count; d++) {
             const core_clk_domain_t *cd = &(s->clk_domains.items[d]);
             if (cd->clk_net == vl->clk_net && cd->clk_bit == vl->clk_bit
-                && cd->clk_edge == vl->clk_edge) {
+                && cd->clk_edge == vl->clk_edge && cd->clk_t0 == 0) {
                dom_id = (int32_t)d;
                break;
             }
@@ -3801,7 +3803,7 @@ bool svcore_schedule_region(core_region_t *r)
                for (unsigned d = 0; d < s->clk_domains.count; d++) {
                   const core_clk_domain_t *cd = &(s->clk_domains.items[d]);
                   if (cd->clk_net == vl->clk_net && cd->clk_bit == vl->clk_bit
-                      && cd->clk_edge == vl->clk_edge) {
+                      && cd->clk_edge == vl->clk_edge && cd->clk_t0 == 0) {
                      sv.clk_dom_id = d;
                      break;
                   }

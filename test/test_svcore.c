@@ -8093,6 +8093,49 @@ START_TEST(test_svcore_s25_dyn_banks_over256_and_astar)
 }
 END_TEST
 
+START_TEST(test_svcore_const_init_table)
+{
+   // A table variable that only its initialiser writes (a cell model's
+   // reg [7:0] INIT_REG = INIT) is a constant: no read of it is left
+   const char *src =
+      "module cit_lut #(parameter [7:0] INIT = 8'h00)\n"
+      "  (input I0, I1, I2, output O);\n"
+      "  reg [7:0] tab = INIT;\n"
+      "  reg o_r;\n"
+      "  assign O = o_r;\n"
+      "  always @(I0 or I1 or I2)\n"
+      "    if (~(|tab) || &tab) o_r = tab[0];\n"
+      "    else o_r = tab[{I2, I1, I0}];\n"
+      "endmodule\n"
+      "\n"
+      "module tb_cit;\n"
+      "  logic [2:0] v = 0;\n"
+      "  wire o1, o2;\n"
+      "  cit_lut #(8'hca) u1 (v[0], v[1], v[2], o1);\n"
+      "  cit_lut #(8'hff) u2 (v[0], v[1], v[2], o2);\n"
+      "  initial #10 $finish;\n"
+      "endmodule\n";
+
+   elab_vlog_src(src, "TB_CIT");
+
+   core_design_t *d = svcore_get_design();
+   ck_assert_ptr_nonnull(d);
+   ck_assert_int_eq(d->regions.count, 2);   // One per cell under the tb
+
+   for (unsigned ri = 0; ri < d->regions.count; ri++) {
+      const core_region_t *r = d->regions.items[ri];
+      const int32_t t = find_net_by_suffix(r, ".tab");
+      for (unsigned i = 0; i < r->verts.count; i++) {
+         const core_vert_t *v = &(r->verts.items[i]);
+         if (v->op == CORE_OP_NET_RD)
+            ck_assert(v->a != t);
+      }
+   }
+
+   svcore_reset();
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -8152,6 +8195,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_s25_class_no_uvm_hdl);
    tcase_add_test(tc, test_svcore_s25_shape_sharing);
    tcase_add_test(tc, test_svcore_s25_dyn_banks_over256_and_astar);
+   tcase_add_test(tc, test_svcore_const_init_table);
    suite_add_tcase(s, tc);
 
    return s;

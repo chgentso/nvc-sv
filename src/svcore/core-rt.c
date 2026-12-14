@@ -55,6 +55,7 @@ typedef enum {
    CORE_DOM_DERIVED   = (1u << 0),
    CORE_DOM_COMB_INIT = (1u << 1),
    CORE_DOM_TWO_STATE = (1u << 2),
+   CORE_DOM_INIT_INV  = (1u << 3),   // COMB_INIT through an inversion
 } core_desc_dom_flags_t;
 
 typedef enum {
@@ -1170,11 +1171,23 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
          APUSH(u32_pool, cd->mw_bank_ids.items[i]);
       const core_net_t *cnet = &(r->nets.items[cd->clk_net]);
       uint32_t dflags = cd->is_derived ? CORE_DOM_DERIVED : 0u;
-      if (cd->is_derived && (cnet->flags & (CORE_NET_FF | CORE_NET_LATCH)) == 0
-          && cnet->driver_v >= 0 && cnet->init_v < 0)
+      if (cd->clk_t0 & CORE_CLK_T0_COMB) {
+         // Resolved from a derived comb clock: its time-zero edge, seen
+         // through the polarity of the source
          dflags |= CORE_DOM_COMB_INIT;
-      if (cnet->is_two_state)
-         dflags |= CORE_DOM_TWO_STATE;
+         if (cd->clk_t0 & CORE_CLK_T0_INV)
+            dflags |= CORE_DOM_INIT_INV;
+         if (cd->clk_t0 & CORE_CLK_T0_2S)
+            dflags |= CORE_DOM_TWO_STATE;
+      }
+      else {
+         if (cd->is_derived
+             && (cnet->flags & (CORE_NET_FF | CORE_NET_LATCH)) == 0
+             && cnet->driver_v >= 0 && cnet->init_v < 0)
+            dflags |= CORE_DOM_COMB_INIT;
+         if (cnet->is_two_state)
+            dflags |= CORE_DOM_TWO_STATE;
+      }
       core_desc_clk_dom_t dc = {
          .clk_slot      = s->net_slot[cd->clk_net],
          .clk_bit       = cd->clk_bit,
@@ -5815,13 +5828,16 @@ void rt_svcore_mark_reset_edges(rt_svcore_mgr_t *mgr)
 
          bool has_init_edge = false;
          uint8_t init_v = cur;
-         if (cd->is_derived & CORE_DOM_DERIVED) {
-            if (cd->is_derived & CORE_DOM_COMB_INIT) {
-               init_v = (reg->two_state_mode
-                         || (cd->is_derived & CORE_DOM_TWO_STATE)) ? 0u : 3u;
-               has_init_edge = (cur != init_v);
-            }
+         if (cd->is_derived & CORE_DOM_COMB_INIT) {
+            // x (0 in two-state) to the first value of the derived net;
+            // through an inversion its two-state start is 1 at the source
+            init_v = (reg->two_state_mode
+                      || (cd->is_derived & CORE_DOM_TWO_STATE))
+               ? ((cd->is_derived & CORE_DOM_INIT_INV) ? 1u : 0u) : 3u;
+            has_init_edge = (cur != init_v);
          }
+         else if (cd->is_derived & CORE_DOM_DERIVED)
+            ;
          else {
             uint32_t ib = 0;
             const int32_t in_idx = find_input_for_slot(d, cd->clk_slot,
