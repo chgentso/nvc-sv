@@ -5079,7 +5079,7 @@ START_TEST(test_svcore_ext_hier_read_and_tri_pull)
    fail_if_errors();
    lib_save(wlib);
 
-   // Elaborate tb BEFORE glbl_src (matching Vivado `testbench glbl` order!)
+   // Elaborate tb BEFORE glbl_src (matching multi-top `testbench glbl` order)
    object_t *tops[2] = { vlog_to_object(top_v), vlog_to_object(glbl_v) };
    tree_t e = elab(tops, 2, j0, ur0, mc0, NULL, NULL, m0);
    ck_assert_ptr_nonnull(e);
