@@ -3996,7 +3996,8 @@ static int precompile_mode(void)
    const char *env = getenv("NVC_SV_CORE_PRECOMPILE");
    if (env != NULL && *env != '\0')
       return strcmp(env, "all") == 0 ? 2 : atoi(env) != 0 ? 1 : 0;
-   return opt_get_int(OPT_SV_ENGINE) == SV_ENGINE_CORE ? 1 : 0;
+   const int eng = opt_get_int(OPT_SV_ENGINE);
+   return (eng == SV_ENGINE_CORE || eng == SV_ENGINE_AUTO) ? 1 : 0;
 }
 
 void svcore_precompile_design(core_design_t *d, mir_context_t *mc)

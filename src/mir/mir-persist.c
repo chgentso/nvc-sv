@@ -207,7 +207,8 @@ void mir_persist_fp_collect(mir_persist_fp_t *fp, uint8_t digest[32],
       if (access_is_full(NULL))
          flags |= MIR_FP_ACCESS_FULL;
       if (access_has_non_cover_specs()
-          || (fp->sv_engine == SV_ENGINE_CORE
+          || ((fp->sv_engine == SV_ENGINE_CORE
+               || fp->sv_engine == SV_ENGINE_AUTO)
               && (access_has_wave_specs() || access_has_implied_full())))
          flags |= MIR_FP_ACCESS_SPECS;
       if (opt_get_str(OPT_LOWER_VERBOSE) != NULL)
@@ -239,6 +240,11 @@ void mir_persist_fp_collect(mir_persist_fp_t *fp, uint8_t digest[32],
    sha256_env(&ectx, "NVC_SV_CORE_EXCLUDE");
    sha256_env(&ectx, "NVC_SV_CORE_STRICT");
    sha256_env(&ectx, "NVC_SV_CORE_MAX_UNROLL");
+   sha256_env(&ectx, "NVC_SV_CORE_AUTO_MIN_FFS");
+   sha256_env(&ectx, "NVC_SV_CORE_AUTO_MIN_VERTS");
+   sha256_env(&ectx, "NVC_SV_CORE_AUTO_MAX_MAT_PCT");
+   sha256_env(&ectx, "NVC_SV_CORE_AUTO_MAX_IO_PER_FF");
+   sha256_env(&ectx, "NVC_SV_CORE_AUTO_MAX_CUT_PCT");
    if (!elab_default) {
       const char *lv = opt_get_str(OPT_LOWER_VERBOSE);
       sha256_u8(&ectx, lv != NULL ? 1 : 0);

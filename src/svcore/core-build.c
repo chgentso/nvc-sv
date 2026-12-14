@@ -188,7 +188,8 @@ void svcore_reset(void)
 
 bool svcore_is_enabled(cover_data_t *cover)
 {
-   return opt_get_int(OPT_SV_ENGINE) == SV_ENGINE_CORE
+   const int engine = opt_get_int(OPT_SV_ENGINE);
+   return (engine == SV_ENGINE_CORE || engine == SV_ENGINE_AUTO)
       && opt_get_int(OPT_RTL_ISLANDS) == RTL_ISLANDS_HIER
       && opt_get_int(OPT_ISLAND_FAST)
       && cover == NULL
@@ -301,6 +302,67 @@ const core_obs_block_t *svcore_find_obs_block(tree_t block,
    return &(e->region->obs_blocks.items[e->obs_idx]);
 }
 
+static unsigned core_auto_env_u(const char *name, unsigned def)
+{
+   const char *env = getenv(name);
+   if (env != NULL && *env != '\0') {
+      char *end = NULL;
+      unsigned long v = strtoul(env, &end, 10);
+      if (end != env && *end == '\0')
+         return (unsigned)v;
+   }
+   return def;
+}
+
+static bool core_auto_pre_opt_ok(const core_region_t *r, const char **why)
+{
+   if (r->opaques.count > 0) {
+      *why = "opaque operations";
+      return false;
+   }
+
+   const unsigned min_ffs = core_auto_env_u("NVC_SV_CORE_AUTO_MIN_FFS", 32);
+   const unsigned max_mat_pct =
+      core_auto_env_u("NVC_SV_CORE_AUTO_MAX_MAT_PCT", 50);
+   const unsigned max_io_per_ff =
+      core_auto_env_u("NVC_SV_CORE_AUTO_MAX_IO_PER_FF", 8);
+   const unsigned max_cut_pct =
+      core_auto_env_u("NVC_SV_CORE_AUTO_MAX_CUT_PCT", 50);
+
+   const uint64_t seq = (uint64_t)r->ffs.count + (uint64_t)r->latches.count;
+   if (seq < min_ffs) {
+      *why = "below min sequential state";
+      return false;
+   }
+   if (!access_has_wave_specs() && r->nets.count > 0
+       && (uint64_t)r->n_materialised * 100u
+          > (uint64_t)max_mat_pct * r->nets.count) {
+      *why = "high external materialisation";
+      return false;
+   }
+   if ((uint64_t)r->inputs.count + r->outputs.count
+       > (uint64_t)max_io_per_ff * seq) {
+      *why = "high boundary I/O per FF";
+      return false;
+   }
+   if ((uint64_t)r->cutouts.count * 100u > (uint64_t)max_cut_pct * seq) {
+      *why = "high cutout density";
+      return false;
+   }
+   return true;
+}
+
+static bool core_auto_post_opt_ok(const core_region_t *r, const char **why)
+{
+   const unsigned min_verts =
+      core_auto_env_u("NVC_SV_CORE_AUTO_MIN_VERTS", 200);
+   if (r->opt.post_verts < min_verts) {
+      *why = "below min post-opt vertices";
+      return false;
+   }
+   return true;
+}
+
 void svcore_prepare_design(tree_t top, mir_context_t *mc, cover_data_t *cover)
 {
    if (!svcore_is_enabled(cover)) {
@@ -314,6 +376,34 @@ void svcore_prepare_design(tree_t top, mir_context_t *mc, cover_data_t *cover)
    core_design_t *cd = svcore_build_regions(top);
    if (cd != NULL) {
       svcore_opt_design(cd);
+
+      if (opt_get_int(OPT_SV_ENGINE) == SV_ENGINE_AUTO) {
+         const bool dump = opt_get_int(OPT_ELAB_STATS)
+            || opt_get_int(OPT_RT_STATS) || opt_get_int(OPT_VERBOSE)
+            || (getenv("NVC_SV_CORE_DUMP") != NULL
+                && atoi(getenv("NVC_SV_CORE_DUMP")) > 0);
+         unsigned kept = 0;
+         for (unsigned i = 0; i < cd->regions.count; i++) {
+            core_region_t *r = cd->regions.items[i];
+            const char *why = NULL;
+            if (!core_auto_post_opt_ok(r, &why)) {
+               if (dump)
+                  printf("SVCORE-AUTO: reject %s (%s: post_verts=%u)\n",
+                         istr(r->root_name), why, r->opt.post_verts);
+               core_region_free(r);
+            }
+            else {
+               r->id = (int32_t)kept;
+               cd->regions.items[kept++] = r;
+            }
+         }
+         cd->regions.count = kept;
+         if (kept == 0) {
+            svcore_reset();
+            return;
+         }
+      }
+
       svcore_schedule_design(cd);
       svcore_emit_design(cd, mc);
       svcore_precompile_design(cd, mc);
@@ -551,6 +641,8 @@ struct _blk_node {
    bool              is_gen;
    bool              eligible;
    bool              subtree_eligible;
+   bool              has_seq;
+   bool              subtree_has_seq;
    bool              must_be_root;
    const char       *disq_reason;
    uint32_t          proc_assign_count;
@@ -592,6 +684,7 @@ typedef struct {
    A(obs_ref_t)     ext_rd_refs;
    A(drv_list_t *)  drv_pool;
    A(int64_t *)     const_pool;
+   unsigned         n_vlog_blocks;
    bool             has_uvm_hdl;
 } build_index_t;
 
@@ -997,6 +1090,7 @@ static blk_node_t *index_build_walk(build_index_t *idx, tree_t b,
       shash_put(idx->path_map, bn->norm_path, bn);
 
    if (bn->body != NULL && vlog_kind(bn->body) == V_INST_BODY) {
+      idx->n_vlog_blocks++;
       const unsigned ndecls = vlog_decls(bn->body);
       if (ndecls > 0) {
          bn->decl_set = hset_new(MAX(16u, ndecls * 2));
@@ -3349,6 +3443,9 @@ static const char *check_always_stmt(build_index_t *idx, blk_node_t *bn,
             err = check_rtl_stmt(idx, bn, vlog_stmt(s, i), s, locals, false);
       }
       hset_free(locals);
+      if (err == NULL
+          && (ak == V_ALWAYS_LATCH || ak == V_ALWAYS_LATCH_DONE))
+         bn->has_seq = true;
       return err;
    }
 
@@ -3416,6 +3513,8 @@ static const char *check_always_stmt(build_index_t *idx, blk_node_t *bn,
    }
 
    hset_free(locals);
+   if (err == NULL && all_edge)
+      bn->has_seq = true;
    return err;
 }
 
@@ -4004,6 +4103,8 @@ static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
                return;
             }
             record_udp_driver(idx, bn, s);
+            if (vlog_subkind(s) == V_UDP_SEQ)
+               bn->has_seq = true;
             bn->proc_assign_count++;
          }
          break;
@@ -4041,6 +4142,7 @@ static void compute_subtree_eligibility(build_index_t *idx, blk_node_t *bn)
    }
 
    bool sub_ok = bn->eligible;
+   bool sub_seq = bn->has_seq;
    uint32_t total = bn->proc_assign_count;
 
    for (unsigned i = 0; i < bn->children.count; i++) {
@@ -4048,6 +4150,7 @@ static void compute_subtree_eligibility(build_index_t *idx, blk_node_t *bn)
       compute_subtree_eligibility(idx, ch);
       if (ch->subtree_eligible && !ch->must_be_root) {
          total += ch->total_proc_assigns;
+         sub_seq |= ch->subtree_has_seq;
       }
       else if (bn->eligible && !ch->subtree_eligible) {
          bool uses_inout = false;
@@ -4069,6 +4172,7 @@ static void compute_subtree_eligibility(build_index_t *idx, blk_node_t *bn)
    }
 
    bn->subtree_eligible = sub_ok;
+   bn->subtree_has_seq = sub_ok && sub_seq;
    bn->total_proc_assigns = total;
 }
 
@@ -12811,6 +12915,13 @@ core_design_t *svcore_build_regions(tree_t top)
       }
    }
 
+   core_design_t *design = NULL;
+   blk_list_t region_roots = AINIT;
+
+   // Pure VHDL designs have no Verilog blocks: skip all core analysis
+   if (idx.n_vlog_blocks == 0)
+      goto cleanup;
+
    // Scan all V_HIER_REF reads and writes
    scan_all_hrefs(&idx);
 
@@ -12822,9 +12933,6 @@ core_design_t *svcore_build_regions(tree_t top)
    // (--wave), so dormant or conditional $dumpvars calls do not pin internal
    // nets when no dumper is running.
    scan_plan_observability(&idx, access_has_wave_specs());
-
-   core_design_t *design = NULL;
-   blk_list_t region_roots = AINIT;
 
    // Propagate local force/release targets across child port boundaries
    for (unsigned i = 0; i < idx.roots.count; i++)
@@ -12900,22 +13008,50 @@ core_design_t *svcore_build_regions(tree_t top)
    }
 
    // Phase 3: Flatten each region into a word-level 4-state DFG
+   const bool is_auto = (opt_get_int(OPT_SV_ENGINE) == SV_ENGINE_AUTO);
+   const bool dump_detail = core_dump_enabled();
    design = xcalloc(sizeof(core_design_t));
    design->top = top;
 
    for (unsigned i = 0; i < region_roots.count; i++) {
-      core_region_t *r = flatten_region(&idx, region_roots.items[i], (int32_t)i);
+      blk_node_t *rb = region_roots.items[i];
+      if (is_auto && !rb->subtree_has_seq) {
+         if (dump_detail)
+            printf("SVCORE-AUTO: skip %s (no sequential state)\n",
+                   istr(rb->hier_name));
+         continue;
+      }
+      core_region_t *r = flatten_region(&idx, rb, (int32_t)design->regions.count);
+      if (is_auto) {
+         const char *why = NULL;
+         if (!core_auto_pre_opt_ok(r, &why)) {
+            if (dump_detail)
+               printf("SVCORE-AUTO: reject %s (%s: ff=%u latch=%u nets=%u "
+                      "in=%u out=%u mat=%u cut=%u)\n",
+                      istr(r->root_name), why, r->ffs.count, r->latches.count,
+                      r->nets.count, r->inputs.count, r->outputs.count,
+                      r->n_materialised, r->cutouts.count);
+            core_region_free(r);
+            continue;
+         }
+      }
       APUSH(design->regions, r);
+   }
+
+   if (is_auto && design->regions.count == 0) {
+      core_design_free(design);
+      design = NULL;
+      goto cleanup;
    }
 
    design->build_us = get_timestamp_us() - t0;
    current_design = design;
 
-   const bool dump_detail = core_dump_enabled();
    if (dump_detail || opt_get_int(OPT_ELAB_STATS) || opt_get_int(OPT_RT_STATS)
        || opt_get_int(OPT_VERBOSE))
       print_core_report(design, &idx, dump_detail);
 
+ cleanup:
    // Free index structures
    ACLEAR(region_roots);
    for (unsigned i = 0; i < idx.drv_pool.count; i++) {

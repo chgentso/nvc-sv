@@ -8819,6 +8819,285 @@ START_TEST(test_svcore_cond_dumpvars_wave_guard)
 }
 END_TEST
 
+START_TEST(test_svcore_auto_admits_sync_region_and_rejects_tiny)
+{
+   // 1. Multi-FF synchronous DUT (36 FFs, >200 post-opt verts) -> admitted under auto
+   // 2. Tiny 4-FF DUT -> rejected under auto, forced under --sv-engine=core
+   // 3. Pure combinational 0-FF DUT -> rejected under auto
+   const char *src =
+      "module auto_big_dut(\n"
+      "  input  logic       clk,\n"
+      "  input  logic       rst,\n"
+      "  input  logic [7:0] din,\n"
+      "  output logic [7:0] dout\n"
+      ");\n"
+      "  logic [7:0] st [0:35];\n"
+      "  genvar i;\n"
+      "  generate\n"
+      "    for (i = 0; i < 36; i++) begin : g\n"
+      "      wire [7:0] prev = (i == 0) ? din : st[i-1];\n"
+      "      wire [7:0] mix  = ((prev ^ 8'(i * 13 + 5)) + {prev[6:0], prev[7]})\n"
+      "                        ^ ((prev >> 1) + 8'(i * 7 + 3));\n"
+      "      always_ff @(posedge clk) begin\n"
+      "        if (rst) st[i] <= 8'(i);\n"
+      "        else     st[i] <= mix;\n"
+      "      end\n"
+      "    end\n"
+      "  endgenerate\n"
+      "  assign dout = st[35] ^ st[17] ^ st[0];\n"
+      "endmodule\n"
+      "module top_auto_big;\n"
+      "  logic       clk = 0, rst = 1;\n"
+      "  logic [7:0] din = 8'h3c;\n"
+      "  logic [7:0] dout, res;\n"
+      "  auto_big_dut dut(.clk(clk), .rst(rst), .din(din), .dout(dout));\n"
+      "  initial begin\n"
+      "    #5 clk = 1; #5 clk = 0; rst = 0;\n"
+      "    repeat (10) begin\n"
+      "      din = din + 8'h11;\n"
+      "      #5 clk = 1; #5 clk = 0;\n"
+      "    end\n"
+      "    res = dout;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n"
+      "module auto_tiny_dut(\n"
+      "  input  logic       clk,\n"
+      "  input  logic [7:0] din,\n"
+      "  output logic [7:0] dout\n"
+      ");\n"
+      "  logic [7:0] r0, r1, r2, r3;\n"
+      "  always_ff @(posedge clk) begin\n"
+      "    r0 <= din ^ 8'h11; r1 <= r0 + 8'd1;\n"
+      "    r2 <= r1 ^ 8'h22;  r3 <= r2 + 8'd2;\n"
+      "  end\n"
+      "  assign dout = r3;\n"
+      "endmodule\n"
+      "module top_auto_tiny;\n"
+      "  logic       clk = 0;\n"
+      "  logic [7:0] din = 8'h05;\n"
+      "  logic [7:0] dout, res;\n"
+      "  auto_tiny_dut dut(.clk(clk), .din(din), .dout(dout));\n"
+      "  initial begin\n"
+      "    repeat (5) begin\n"
+      "      din = din + 8'h03;\n"
+      "      #5 clk = 1; #5 clk = 0;\n"
+      "    end\n"
+      "    res = dout;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n"
+      "module auto_comb_dut(\n"
+      "  input  logic [7:0] din,\n"
+      "  output logic [7:0] dout\n"
+      ");\n"
+      "  wire [7:0] a = din ^ 8'ha5;\n"
+      "  wire [7:0] b = a + 8'h17;\n"
+      "  assign dout = b ^ {a[3:0], a[7:4]};\n"
+      "endmodule\n"
+      "module top_auto_comb;\n"
+      "  logic [7:0] din = 8'h42;\n"
+      "  logic [7:0] dout, res;\n"
+      "  auto_comb_dut dut(.din(din), .dout(dout));\n"
+      "  initial begin\n"
+      "    #5 din = 8'h99; #5;\n"
+      "    res = dout;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   const int saved_engine  = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast    = opt_get_int(OPT_ISLAND_FAST);
+
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, strlen(src), loc_file_ref("test_auto_rule.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t vm;
+   while ((vm = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), vm);
+      vlog_check(vm);
+      fail_if_errors();
+      vlog_simp(vm);
+   }
+
+   // Helper lambda-style block: run top_auto_big under off, auto, auto+wave, auto+access=r
+   ident_t q_big = ident_prefix(lib_name(lib_work()), ident_new("top_auto_big"), '.');
+   object_t *o_big = lib_get_generic(lib_work(), q_big, NULL);
+   ck_assert_ptr_nonnull(o_big);
+
+   uint8_t ref_big = 0;
+   for (int pass = 0; pass < 4; pass++) {
+      access_reset();
+      if (pass == 2)
+         access_imply_wave_glob(NULL, true, "--wave");
+      else if (pass == 3)
+         access_add_option("r:top_auto_big.**", "--access");
+      access_finalise();
+
+      if (pass == 0) {
+         opt_set_int(OPT_SV_ENGINE, SV_ENGINE_ISLANDS);
+         opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_OFF);
+         opt_set_int(OPT_ISLAND_FAST, 0);
+      }
+      else {
+         opt_set_int(OPT_SV_ENGINE, SV_ENGINE_AUTO);
+         opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+         opt_set_int(OPT_ISLAND_FAST, 1);
+      }
+
+      svcore_reset();
+      mir_context_t *mc = mir_context_new();
+      unit_registry_t *ur = unit_registry_new(mc);
+      jit_t *jit = jit_new(ur, mc);
+      rt_model_t *model = model_new(jit, NULL);
+      vpi_context_t *vpi = vpi_context_new();
+
+      object_t *tops[1] = { o_big };
+      tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+      fail_if_errors();
+
+      core_design_t *d = svcore_get_design();
+      if (pass == 1 || pass == 2) {
+         // auto (plain AND with --wave) admits the 36-FF sync DUT to core
+         ck_assert_ptr_nonnull(d);
+         ck_assert_uint_eq(d->regions.count, 1);
+         ck_assert(svcore_region_is_active(d->regions.items[0]));
+      }
+      else if (pass == 3) {
+         // Non-wave mass external read materialisation rejects core under auto
+         ck_assert_ptr_null(d);
+      }
+
+      vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+      model_reset(model);
+      model_run(model, UINT64_MAX);
+      fail_if_errors();
+
+      const uint8_t got = read_u8_signal(model, tree_stmt(top, 0), "res");
+      if (pass == 0)
+         ref_big = got;
+      else
+         ck_assert_uint_eq(got, ref_big);
+
+      model_free(model);
+      vpi_context_free(vpi);
+      jit_free(jit);
+      unit_registry_free(ur);
+      mir_context_free(mc);
+      vlog_lower_forget_context();
+      svcore_reset();
+   }
+
+   // Tiny 4-FF DUT: rejected under auto, forced under --sv-engine=core
+   ident_t q_tiny = ident_prefix(lib_name(lib_work()), ident_new("top_auto_tiny"), '.');
+   object_t *o_tiny = lib_get_generic(lib_work(), q_tiny, NULL);
+   ck_assert_ptr_nonnull(o_tiny);
+
+   uint8_t ref_tiny = 0;
+   for (int pass = 0; pass < 3; pass++) {
+      access_reset();
+      access_finalise();
+      opt_set_int(OPT_SV_ENGINE,
+                  pass == 0 ? SV_ENGINE_ISLANDS
+                  : pass == 1 ? SV_ENGINE_AUTO : SV_ENGINE_CORE);
+      opt_set_int(OPT_RTL_ISLANDS, pass == 0 ? RTL_ISLANDS_OFF : RTL_ISLANDS_HIER);
+      opt_set_int(OPT_ISLAND_FAST, pass == 0 ? 0 : 1);
+
+      svcore_reset();
+      mir_context_t *mc = mir_context_new();
+      unit_registry_t *ur = unit_registry_new(mc);
+      jit_t *jit = jit_new(ur, mc);
+      rt_model_t *model = model_new(jit, NULL);
+      vpi_context_t *vpi = vpi_context_new();
+
+      object_t *tops[1] = { o_tiny };
+      tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+      fail_if_errors();
+
+      core_design_t *d = svcore_get_design();
+      if (pass == 1)
+         ck_assert_ptr_null(d);
+      else if (pass == 2) {
+         ck_assert_ptr_nonnull(d);
+         ck_assert_uint_eq(d->regions.count, 1);
+         ck_assert(svcore_region_is_active(d->regions.items[0]));
+      }
+
+      vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+      model_reset(model);
+      model_run(model, UINT64_MAX);
+      fail_if_errors();
+
+      const uint8_t got = read_u8_signal(model, tree_stmt(top, 0), "res");
+      if (pass == 0)
+         ref_tiny = got;
+      else
+         ck_assert_uint_eq(got, ref_tiny);
+
+      model_free(model);
+      vpi_context_free(vpi);
+      jit_free(jit);
+      unit_registry_free(ur);
+      mir_context_free(mc);
+      vlog_lower_forget_context();
+      svcore_reset();
+   }
+
+   // Pure combinational 0-FF DUT: skipped under auto, exact fallback output
+   ident_t q_comb = ident_prefix(lib_name(lib_work()), ident_new("top_auto_comb"), '.');
+   object_t *o_comb = lib_get_generic(lib_work(), q_comb, NULL);
+   ck_assert_ptr_nonnull(o_comb);
+
+   uint8_t ref_comb = 0;
+   for (int pass = 0; pass < 2; pass++) {
+      access_reset();
+      access_finalise();
+      opt_set_int(OPT_SV_ENGINE, pass == 0 ? SV_ENGINE_ISLANDS : SV_ENGINE_AUTO);
+      opt_set_int(OPT_RTL_ISLANDS, pass == 0 ? RTL_ISLANDS_OFF : RTL_ISLANDS_HIER);
+      opt_set_int(OPT_ISLAND_FAST, pass == 0 ? 0 : 1);
+
+      svcore_reset();
+      mir_context_t *mc = mir_context_new();
+      unit_registry_t *ur = unit_registry_new(mc);
+      jit_t *jit = jit_new(ur, mc);
+      rt_model_t *model = model_new(jit, NULL);
+      vpi_context_t *vpi = vpi_context_new();
+
+      object_t *tops[1] = { o_comb };
+      tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+      fail_if_errors();
+
+      if (pass == 1)
+         ck_assert_ptr_null(svcore_get_design());
+
+      vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+      model_reset(model);
+      model_run(model, UINT64_MAX);
+      fail_if_errors();
+
+      const uint8_t got = read_u8_signal(model, tree_stmt(top, 0), "res");
+      if (pass == 0)
+         ref_comb = got;
+      else
+         ck_assert_uint_eq(got, ref_comb);
+
+      model_free(model);
+      vpi_context_free(vpi);
+      jit_free(jit);
+      unit_registry_free(ur);
+      mir_context_free(mc);
+      vlog_lower_forget_context();
+      svcore_reset();
+   }
+
+   access_reset();
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -8884,6 +9163,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_s25c_cold_mir_eval_and_evict);
    tcase_add_test(tc, test_svcore_s25c_hier_mem_silent_and_lazy_driving);
    tcase_add_test(tc, test_svcore_cond_dumpvars_wave_guard);
+   tcase_add_test(tc, test_svcore_auto_admits_sync_region_and_rejects_tiny);
    suite_add_tcase(s, tc);
 
    return s;
