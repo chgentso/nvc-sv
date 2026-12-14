@@ -967,17 +967,29 @@ static void *static_alloc(rt_model_t *m, size_t size)
    memblock_t *mb = m->memblocks;
 
    if (mb == NULL || mb->alloc + total_bytes > mb->limit) {
-      const size_t pagesz =
-         MAX(MEMBLOCK_PAGE_SZ, total_bytes + 2 * MEMBLOCK_ALIGN);
+      const bool oversize = (total_bytes + 2 * MEMBLOCK_ALIGN > MEMBLOCK_PAGE_SZ);
+      const size_t pagesz = oversize
+         ? ALIGN_UP(total_bytes + 2 * MEMBLOCK_ALIGN, 4096) : MEMBLOCK_PAGE_SZ;
 
-      mb = map_huge_pages(MEMBLOCK_ALIGN, pagesz);
-      mb->chain = m->memblocks;
-      mb->alloc = MEMBLOCK_ALIGN;
-      mb->limit = pagesz - MEMBLOCK_ALIGN;   // Allow overreading in intrinsics
+      memblock_t *new_mb = oversize
+         ? nvc_memalign(MEMBLOCK_ALIGN, pagesz)
+         : map_huge_pages(MEMBLOCK_ALIGN, pagesz);
+      new_mb->alloc = MEMBLOCK_ALIGN;
+      new_mb->limit = pagesz - MEMBLOCK_ALIGN;   // Allow overreading in intrinsics
 
-      ASAN_POISON(mb->data, pagesz - sizeof(memblock_t));
+      ASAN_POISON(new_mb->data, pagesz - sizeof(memblock_t));
 
-      m->memblocks = mb;
+      if (oversize && mb != NULL) {
+         // Preserve the current regular slab at the head so small allocations
+         // continue packing into it without abandoning remaining space.
+         new_mb->chain = mb->chain;
+         mb->chain = new_mb;
+      }
+      else {
+         new_mb->chain = m->memblocks;
+         m->memblocks = new_mb;
+      }
+      mb = new_mb;
    }
 
    assert((mb->alloc & (MEMBLOCK_ALIGN - 1)) == 0);
@@ -3154,15 +3166,34 @@ static inline void *nexus_last_value(rt_nexus_t *n)
    return n->signal->shared.data + n->offset + n->signal->shared.size;
 }
 
+__attribute__((cold, noinline))
+static void materialize_signal_driving(rt_signal_t *s)
+{
+   rt_model_t *m = get_model();
+   uint32_t esz = 0;
+   uint64_t fill = 0;
+   if (m != NULL && model_signal_init_fill(m, s, &esz, &fill) && esz == 1)
+      memset(s->shared.data + 2 * s->shared.size, (uint8_t)fill, s->shared.size);
+   s->shared.flags &= ~SIG_F_LAZY_DRIVING;
+}
+
+static inline void ensure_signal_driving(rt_signal_t *s)
+{
+   if (unlikely(s->shared.flags & SIG_F_LAZY_DRIVING))
+      materialize_signal_driving(s);
+}
+
 static inline void *nexus_driving(rt_nexus_t *n)
 {
    assert(n->flags & NET_F_EFFECTIVE);
+   ensure_signal_driving(n->signal);
    return n->signal->shared.data + n->offset + 2*n->signal->shared.size;
 }
 
 static inline void *nexus_initial(rt_nexus_t *n)
 {
    assert(n->flags & NET_F_HAS_INITIAL);
+   ensure_signal_driving(n->signal);
    return n->signal->shared.data + n->offset + 2*n->signal->shared.size;
 }
 
@@ -7694,6 +7725,7 @@ static void mixed_bridge_release(rt_model_t *m, rt_signal_t *s,
       if (b->vhdl_sig != s)
          continue;
 
+      ensure_signal_driving(b->vhdl_sig);
       uint8_t *driving = b->vhdl_sig->shared.data + 2 * b->vhdl_sig->shared.size;
       if (b->kind == MIXED_BRIDGE_INT) {
          const uint32_t sv_width = signal_width(b->sv_sig);
@@ -10680,10 +10712,16 @@ static sig_shared_t *init_signal_in_scope(rt_model_t *m, rt_scope_t *scope,
    // The driving value area is also used to save the default value
    void *driving = s->shared.data + 2*s->shared.size;
 
+   const bool large_scalar_b =
+      scalar && size == 1 && datasz >= rt_island_mem_release_min();
+
    if (scalar) {
       if (size == 1) {
          memset(s->shared.data, value.integer, count);
-         memset(driving, value.integer, count);
+         if (large_scalar_b)
+            s->shared.flags |= SIG_F_LAZY_DRIVING;
+         else
+            memset(driving, value.integer, count);
       }
       else {
 #define COPY_SCALAR(type) do {                  \
@@ -12194,6 +12232,7 @@ void model_finalize_net_aliases(rt_model_t *m, bool wire_up)
    for (uint32_t i = 0; i < nnodes; i++) {
       const uint32_t r = alias_uf_find(uf_parent, i);
       rt_signal_t *sig = nodes[i].sig;
+      ensure_signal_driving(sig);
       const uint8_t init_v = sig->shared.data[2 * sig->shared.size + nodes[i].bit];
       const int k = rt_alias_canonical_net_kind(sig);
 
@@ -14669,6 +14708,7 @@ bool rt_svcore_publish_writable_signal(rt_model_t *m, rt_signal_t *sig,
 
    if (!is_proc_var) {
       assert(sig->nexus.size == 1);
+      ensure_signal_driving(sig);
       memcpy(sig->shared.data + 2 * sig->shared.size + sig_off, bytes, width);
       sig->shared.flags |= SIG_F_PACKED_DRIVEN;
       sig->shared.flags &= ~SIG_F_REGISTER;

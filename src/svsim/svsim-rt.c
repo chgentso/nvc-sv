@@ -15148,12 +15148,14 @@ static bool svsim_mem_init_and_release(rt_svsim_mgr_t *mgr, uint32_t g,
    // observer (e.g. a testbench hierarchical reference) will immediately
    // bind and re-fault the entire memory at time zero.
    if (!svsim_mem_plan_visible(mgr, g)
-       && (pristine
+       && (pristine || (sig->shared.flags & SIG_F_LAZY_DRIVING)
            || memcmp(sig->shared.data, sig->shared.data + 1,
                      3 * size - 1) == 0)) {
       const size_t pagesz = 4096;
       const uintptr_t lo = (uintptr_t)sig->shared.data;
-      const uintptr_t hi = lo + 3 * size;
+      const size_t rel_span = (sig->shared.flags & SIG_F_LAZY_DRIVING)
+         ? size : 3 * size;
+      const uintptr_t hi = lo + rel_span;
       uint8_t *start =
          (uint8_t *)((lo + pagesz - 1) & ~(uintptr_t)(pagesz - 1));
       uint8_t *end = (uint8_t *)(hi & ~(uintptr_t)(pagesz - 1));

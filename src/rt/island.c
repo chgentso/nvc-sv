@@ -10888,7 +10888,9 @@ static void island_mem_release_one(rt_island_mgr_t *mgr, rt_island_sig_t *s,
 #ifdef __linux__
    const size_t pagesz = 4096;
    const uintptr_t lo = (uintptr_t)sig->shared.data;
-   const uintptr_t hi = lo + 3 * (size_t)sig->shared.size;
+   const size_t rel_span = (sig->shared.flags & SIG_F_LAZY_DRIVING)
+      ? (size_t)sig->shared.size : 3 * (size_t)sig->shared.size;
+   const uintptr_t hi = lo + rel_span;
    uint8_t *start = (uint8_t *)((lo + pagesz - 1) & ~(uintptr_t)(pagesz - 1));
    uint8_t *end = (uint8_t *)(hi & ~(uintptr_t)(pagesz - 1));
    if (end <= start + pagesz)
