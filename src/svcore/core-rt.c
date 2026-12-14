@@ -1552,6 +1552,7 @@ struct _rt_svcore_mgr {
    hset_t               *root_scopes;
    shash_t              *mat_map;      // "<block_hier>.<decl>" -> core_sig_ref_t *
    bool                  any_dirty;
+   bool                  any_trigs;
    bool                  any_commits;
    bool                  any_viol_pending;
    bool                  in_reset;
@@ -2202,6 +2203,7 @@ static inline void mgr_enqueue_trig(core_rt_region_t *reg)
       reg->in_trig_q = true;
       APUSH(mgr->trig_regs, reg);
    }
+   mgr->any_trigs = true;
 }
 
 static inline void mgr_enqueue_commit(core_rt_region_t *reg)
@@ -4044,6 +4046,7 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
    mgr->commit_regs.count = 0;
    mgr->viol_regs.count = 0;
    mgr->any_dirty = false;
+   mgr->any_trigs = false;
    mgr->any_commits = false;
    mgr->any_viol_pending = false;
 }
@@ -4397,7 +4400,8 @@ void rt_svcore_mark_reset_edges(rt_svcore_mgr_t *mgr)
       reg->dirty = false;
    }
    mgr->dirty_regs.count = 0;
-   mgr->any_dirty = (mgr->trig_regs.count > 0);
+   mgr->any_dirty = false;
+   mgr->any_trigs = (mgr->trig_regs.count > 0);
    mgr->any_commits = (mgr->commit_regs.count > 0);
 }
 
@@ -4407,6 +4411,11 @@ void rt_svcore_mark_reset_edges(rt_svcore_mgr_t *mgr)
 bool rt_svcore_has_dirty(const rt_svcore_mgr_t *mgr)
 {
    return mgr != NULL && mgr->any_dirty;
+}
+
+bool rt_svcore_has_pending(const rt_svcore_mgr_t *mgr)
+{
+   return mgr != NULL && (mgr->any_dirty || mgr->any_trigs);
 }
 
 bool rt_svcore_has_commits(const rt_svcore_mgr_t *mgr)
@@ -4467,8 +4476,24 @@ static bool core_eval_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
 {
    const svcore_slot_t slot = (svcore_slot_t)(uintptr_t)arg;
 
+   // In the process slot, sample clock domains triggered during this delta's
+   // update phase (or deferred from the previous delta's process slot) BEFORE
+   // ingesting blocking-assignment changes made during this delta's processes.
+   // Any new clock edges detected in Phase A below stay in trig_regs and will
+   // be sampled in the next delta cycle, matching kernel always @(posedge),
+   // svsim (trig_cur/trig_next), and dynamic SV pollers.
+   if (slot == SVCORE_SLOT_PROCESS && mgr->trig_regs.count > 0) {
+      for (unsigned ti = 0; ti < mgr->trig_regs.count; ti++) {
+         core_rt_region_t *reg = mgr->trig_regs.items[ti];
+         reg->in_trig_q = false;
+         if (reg->n_triggered_clks > 0)
+            sample_triggered_clks(reg);
+      }
+      mgr->trig_regs.count = 0;
+   }
+
    // Phase A: settle all dirty regions (including core->core cascades such as
-   // clock generators feeding downstream core regions) before sampling FFs.
+   // clock generators feeding downstream core regions).
    for (unsigned pass = 0; pass < 16 && mgr->dirty_regs.count > 0; pass++) {
       const unsigned n = mgr->dirty_regs.count;
       core_rt_region_t *sbuf[32];
@@ -4567,24 +4592,17 @@ static bool core_eval_inner(rt_model_t *m, rt_svcore_mgr_t *mgr, void *arg)
          free(batch);
    }
 
-   // Phase B: sample triggered clock domains in the process slot.
-   if (slot == SVCORE_SLOT_PROCESS && mgr->trig_regs.count > 0) {
-      for (unsigned ti = 0; ti < mgr->trig_regs.count; ti++) {
-         core_rt_region_t *reg = mgr->trig_regs.items[ti];
-         reg->in_trig_q = false;
-         if (reg->n_triggered_clks > 0)
-            sample_triggered_clks(reg);
-      }
-      mgr->trig_regs.count = 0;
-   }
-
-   mgr->any_dirty = (mgr->dirty_regs.count > 0) || (mgr->trig_regs.count > 0);
+   mgr->any_dirty = (mgr->dirty_regs.count > 0);
+   mgr->any_trigs = (mgr->trig_regs.count > 0);
    return true;
 }
 
 bool rt_svcore_eval(rt_model_t *m, rt_svcore_mgr_t *mgr, svcore_slot_t slot)
 {
-   if (mgr == NULL || !mgr->any_dirty)
+   if (mgr == NULL)
+      return true;
+   if (slot == SVCORE_SLOT_UPDATE ? !mgr->any_dirty
+                                  : !(mgr->any_dirty || mgr->any_trigs))
       return true;
    return core_run_guarded(m, mgr, core_eval_inner, (void *)(uintptr_t)slot);
 }

@@ -6893,7 +6893,7 @@ static void model_finish_settle(rt_model_t *m)
       m->quiet.next_is_delta = true;
    else if (m->svsim != NULL && rt_svsim_has_dirty(m->svsim))
       m->quiet.next_is_delta = true;
-   else if (m->svcore != NULL && rt_svcore_has_dirty(m->svcore))
+   else if (m->svcore != NULL && rt_svcore_has_pending(m->svcore))
       m->quiet.next_is_delta = true;
 }
 
@@ -7131,10 +7131,10 @@ static void model_cycle_body(rt_model_t *m)
          model_finish_settle(m);   // $finish of a report cone svsim ran
    }
 
-   if (unlikely(m->svcore != NULL && rt_svcore_has_dirty(m->svcore))) {
+   if (unlikely(m->svcore != NULL && rt_svcore_has_pending(m->svcore))) {
       if (!rt_svcore_eval(m, m->svcore, SVCORE_SLOT_PROCESS))
          m->force_stop = true;
-      if (rt_svcore_has_dirty(m->svcore)
+      if (rt_svcore_has_pending(m->svcore)
           || (m->svsim != NULL && rt_svsim_has_dirty(m->svsim))
           || heap_size(m->driving_heap) > 0
           || heap_size(m->effective_heap) > 0 || m->procq.count > 0
@@ -7163,7 +7163,7 @@ static void model_cycle_body(rt_model_t *m)
       if (unlikely(m->sva_batch.count > 0))
          model_flush_sva_batch(m);
       if (unlikely(m->svcore != NULL
-                   && (rt_svcore_has_dirty(m->svcore)
+                   && (rt_svcore_has_pending(m->svcore)
                        || rt_svcore_has_commits(m->svcore))))
          m->quiet.next_is_delta = true;
       (void)mtp_enter(MTP_OTHER);
@@ -7207,7 +7207,7 @@ static void model_cycle_body(rt_model_t *m)
             deferq_run(m, &m->nonblockq);
          }
          if (rt_svsim_has_dirty(m->svsim) || rt_svsim_has_commits(m->svsim)
-             || (m->svcore != NULL && rt_svcore_has_dirty(m->svcore)))
+             || (m->svcore != NULL && rt_svcore_has_pending(m->svcore)))
             m->quiet.next_is_delta = true;
       }
       if (m->svcore != NULL && rt_svcore_has_commits(m->svcore)) {
@@ -7217,7 +7217,7 @@ static void model_cycle_body(rt_model_t *m)
             deferq_swap(&m->reschedq, &m->nonblockq);
             deferq_run(m, &m->nonblockq);
          }
-         if (rt_svcore_has_dirty(m->svcore)
+         if (rt_svcore_has_pending(m->svcore)
              || rt_svcore_has_commits(m->svcore)
              || (m->svsim != NULL && rt_svsim_has_dirty(m->svsim))
              || (m->islands != NULL && rt_island_has_dirty(m->islands)))
@@ -7313,7 +7313,7 @@ static void model_cycle_body(rt_model_t *m)
               || (m->islands != NULL && rt_island_has_dirty(m->islands))
               || (m->svsim != NULL && rt_svsim_has_dirty(m->svsim))
               || (m->svcore != NULL
-                  && (rt_svcore_has_dirty(m->svcore)
+                  && (rt_svcore_has_pending(m->svcore)
                       || rt_svcore_has_commits(m->svcore))))) {
          m->postponed_delta = false;
          m->quiet.next_is_delta = true;
