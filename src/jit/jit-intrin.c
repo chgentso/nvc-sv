@@ -5389,6 +5389,17 @@ static void sv_pair_inout_conv(jit_func_t *func, jit_anchor_t *caller,
    args[0].integer = 0;
 }
 
+static void sv_tcheck_initial(jit_func_t *func, jit_anchor_t *caller,
+                              jit_scalar_t *args, tlab_t *tlab)
+{
+   // The last value of a bit is the one it started with, at time zero
+   const sig_shared_t *ss = args[0].pointer;
+   const uint32_t offset = args[1].integer;
+   const bool is_vhdl = args[2].integer;
+
+   args[0].integer = x_tcheck_initial_bit(ss, offset, is_vhdl);
+}
+
 static void sv_island_begin(jit_func_t *func, jit_anchor_t *caller,
                             jit_scalar_t *args, tlab_t *tlab)
 {
@@ -6804,12 +6815,6 @@ static void sv_packed_edge(jit_func_t *func, jit_anchor_t *caller,
       last_cmp = (last_a[w] >> sh) & 1;
    }
 
-   if (edge == 3) {
-      // Not an edge: the last value is x or z
-      args[0].integer = last_cmp >= 2;
-      return;
-   }
-
    static const uint8_t table_entries[16] = {
       0, 1, 1, 1,
       2, 0, 2, 2,
@@ -7170,6 +7175,7 @@ static jit_intrinsic_t intrinsic_list[] = {
    { "__sv_logic_to_std", sv_logic_to_std },
    { "__sv_std_to_logic", sv_std_to_logic },
    { "__sv_packed_edge", sv_packed_edge },
+   { "__sv_tcheck_initial", sv_tcheck_initial },
    { "__sv_cstr_len", sv_cstr_len },
    { "__sv_fread", sv_fread },
    { "__sv_fread_count", sv_fread_count },

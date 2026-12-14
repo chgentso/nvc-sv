@@ -4072,3 +4072,5 @@ svcore_clkpol2  shell
 vlog_wave_alias1 shell
 vlog_sel_sens1 shell
 vlog_tcheck_t0init1 verilog,fail,gold
+vlog_tcheck_t0init2 verilog,fail
+vlog_tcheck_t0init3 shell
