@@ -375,9 +375,10 @@ static vlog_node_t canonical_decl(vlog_node_t d)
 // Phase 1 & 2: Tree Index, V_HIER_REF Scan, Eligibility & Region Selection
 
 typedef struct {
-   uint64_t lo;
-   uint64_t hi;
-   void    *driver_id;   // Statement / decl / child-port pointer
+   uint64_t          lo;
+   uint64_t          hi;
+   void             *driver_bn;   // Block instance (distinguishes gen-shared)
+   void             *driver_id;   // Statement / decl / child-port pointer
 } drv_range_t;
 
 typedef struct {
@@ -1384,7 +1385,7 @@ static bool target_static_range(blk_node_t *bn, vlog_node_t expr,
 
 static void record_driver(build_index_t *idx, blk_node_t *owner,
                           vlog_node_t decl, uint64_t lo, uint64_t hi,
-                          void *driver_id)
+                          blk_node_t *driver_bn, void *driver_id)
 {
    if (owner->drv_map == NULL)
       owner->drv_map = hash_new(32);
@@ -1398,7 +1399,7 @@ static void record_driver(build_index_t *idx, blk_node_t *owner,
 
    for (unsigned i = 0; i < dl->ranges.count; i++) {
       const drv_range_t *r = &(dl->ranges.items[i]);
-      if (r->driver_id == driver_id) {
+      if (r->driver_bn == driver_bn && r->driver_id == driver_id) {
          if (r->lo == lo && r->hi == hi)
             return;
          continue;
@@ -1409,7 +1410,9 @@ static void record_driver(build_index_t *idx, blk_node_t *owner,
       }
    }
 
-   drv_range_t nr = { .lo = lo, .hi = hi, .driver_id = driver_id };
+   drv_range_t nr = {
+      .lo = lo, .hi = hi, .driver_bn = driver_bn, .driver_id = driver_id
+   };
    APUSH(dl->ranges, nr);
 }
 
@@ -1431,7 +1434,7 @@ static void record_lhs_drivers(build_index_t *idx, blk_node_t *bn,
    if (target_static_range(bn, lhs, &owner, &decl, NULL, &lo, &hi, true, NULL)) {
       if (locals != NULL && hset_contains(locals, decl))
          return;
-      record_driver(idx, owner, decl, lo, hi, driver_id);
+      record_driver(idx, owner, decl, lo, hi, bn, driver_id);
    }
 }
 
@@ -2046,7 +2049,7 @@ static void record_udp_driver(build_index_t *idx, blk_node_t *bn,
 {
    vlog_node_t d = canonical_decl(vlog_ref(vlog_port(bn->body, 0)));
    if (vlog_kind(d) == V_NET_DECL || vlog_kind(d) == V_VAR_DECL)
-      record_driver(idx, bn, d, 0, 0, table);
+      record_driver(idx, bn, d, 0, 0, bn, table);
 }
 
 static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
@@ -2137,11 +2140,11 @@ static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
                   blk_disqualify(bn, err);
                   return;
                }
-               record_driver(idx, bn, d, 0, w > 0 ? w - 1 : 0, d);
+               record_driver(idx, bn, d, 0, w > 0 ? w - 1 : 0, bn, d);
                bn->proc_assign_count++;
             }
             else if (nk == V_NET_SUPPLY0 || nk == V_NET_SUPPLY1) {
-               record_driver(idx, bn, d, 0, w > 0 ? w - 1 : 0, d);
+               record_driver(idx, bn, d, 0, w > 0 ? w - 1 : 0, bn, d);
             }
          }
          break;
@@ -2403,7 +2406,7 @@ static void record_parent_boundary_drivers(build_index_t *idx, blk_node_t *p)
          int64_t mlo = 0;
          bool sg = false, ts = false, im = false, mu = true;
          if (decl_type_info(d, &w, &sg, &ts, &im, &md, &mlo, &mu) && !im)
-            record_driver(idx, p, d, 0, w > 0 ? w - 1 : 0, d);
+            record_driver(idx, p, d, 0, w > 0 ? w - 1 : 0, p, d);
       }
    }
 
