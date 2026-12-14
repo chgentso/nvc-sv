@@ -8753,6 +8753,62 @@ static void merge_duplicate_ffs(flat_ctx_t *fc)
    free(first_ff);
 }
 
+// Split any net that has BOTH sequential state (FF/latch) AND combinational
+// partial-slice drivers (assign / always_comb on disjoint slices) into a
+// companion state net for the FF/latch slices plus a pure combinational net
+// that overlays the combinational slice writes onto the state net.
+static void split_mixed_state_comb_nets(flat_ctx_t *fc)
+{
+   core_region_t *r = fc->r;
+   const unsigned orig_nets = r->nets.count;
+   for (unsigned i = 0; i < orig_nets; i++) {
+      core_net_t *net = &(r->nets.items[i]);
+      if (net->alias_to >= 0 || net->is_mem || net->slice_wrs.count == 0)
+         continue;
+      const uint32_t state_flags = net->flags & (CORE_NET_FF | CORE_NET_LATCH);
+      if (state_flags == 0)
+         continue;
+
+      const int32_t snid = (int32_t)r->nets.count;
+      core_net_t snet = {
+         .id           = snid,
+         .width        = net->width,
+         .is_signed    = net->is_signed,
+         .is_two_state = net->is_two_state,
+         .flags        = state_flags,
+         .block        = net->block,
+         .decl         = net->decl,
+         .hier_name    = ident_sprintf("%s$state", istr(net->hier_name)),
+         .alias_to     = -1,
+         .driver_v     = -1,
+         .init_v       = net->init_v,
+         .rd_vert      = -1,
+      };
+      APUSH(r->nets, snet);
+      net = &(r->nets.items[i]);
+
+      net->flags &= ~(CORE_NET_FF | CORE_NET_LATCH | CORE_NET_CONST);
+      net->init_v = -1;
+
+      for (unsigned fi = 0; fi < r->ffs.count; fi++) {
+         if (core_net_find(r, r->ffs.items[fi].net_id) == (int32_t)i)
+            r->ffs.items[fi].net_id = snid;
+      }
+      for (unsigned li = 0; li < r->latches.count; li++) {
+         if (core_net_find(r, r->latches.items[li].net_id) == (int32_t)i)
+            r->latches.items[li].net_id = snid;
+      }
+
+      int32_t cur = emit_net_rd(fc, snid);
+      const unsigned nsw = r->nets.items[i].slice_wrs.count;
+      for (unsigned j = 0; j < nsw; j++) {
+         const core_slice_wr_t sw = r->nets.items[i].slice_wrs.items[j];
+         cur = emit_part_insert(fc, cur, sw.lo, sw.width, sw.val_v);
+      }
+      r->nets.items[i].driver_v = cur;
+   }
+}
+
 static void emit_multi_nba_pulse_ffs(flat_ctx_t *fc)
 {
    core_region_t *r = fc->r;
@@ -8967,6 +9023,10 @@ static core_region_t *flatten_region(build_index_t *idx, blk_node_t *root_bn,
    // 6. Merge multiple FFs targeting disjoint slices of the same net (resolving
    //    pure wire/buffer clock & reset chains such as bypass clock-gate cells).
    merge_duplicate_ffs(&fc);
+
+   // 6b. Split nets that mix FF/latch slices with combinational slice drivers
+   //     so the combinational slices remain live on top of the state net.
+   split_mixed_state_comb_nets(&fc);
 
    // 7. Coerce 4-state expressions feeding any 2-state net/FF/latch/memwr so
    //    downstream wire-substitution and slice-bypass passes stay sound.
