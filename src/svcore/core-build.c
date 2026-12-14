@@ -8757,6 +8757,9 @@ static void lower_gate_inst(flat_ctx_t *fc, blk_env_t *env, vlog_node_t g)
    const vlog_gate_kind_t gk = vlog_subkind(g);
    switch (gk) {
    case V_GATE_BUF:
+      // A z input gives x (IEEE 1800-2017 table 28-5): a | a, which the
+      // optimiser folds to a when a cannot be z
+      res = emit_binary(fc, CORE_OP_OR, res, res, 1, false);
       break;
    case V_GATE_NOT:
       res = emit_unary(fc, CORE_OP_NOT, res, 1, false);

@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: `--sv-engine=core` drives x from a `buf` gate whose input is z (IEEE 1800-2017 table 28-5); it passed the z through.
 - SystemVerilog: fixed an intermittent crash (SIGSEGV) of `--sv-engine=fast` at model reset on hosts whose malloc returns blocks that are only 16-byte aligned: the temporary tables of the native LUT and FF evaluators are 64-byte aligned types and are now allocated with 64-byte alignment.
 - Fixed latent misaligned allocations of 64-byte aligned runtime structures (island worker pool, work queues, barriers, memory space, model threads) that could crash with compilers emitting aligned vector moves; such allocations now use an aligned allocator and debug builds assert the alignment.
 - Windows: `--relative` (coverage report and Cobertura export, VCD/wave file names) names a file that does not exist as written, as on Linux, instead of making it relative to the current directory; the export of an included Verilog file no longer changes with the directory the test ran in.
