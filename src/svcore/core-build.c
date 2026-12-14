@@ -3618,6 +3618,21 @@ static int32_t lower_rhs_expr(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
 static void lower_stmt(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
                        vlog_node_t s);
 
+static vlog_node_t lookup_struct_member(vlog_node_t st, vlog_node_t mref)
+{
+   if (st == NULL)
+      return NULL;
+   if (vlog_has_ident(mref)) {
+      ident_t mid = vlog_ident(mref);
+      for (unsigned i = 0; i < vlog_decls(st); i++) {
+         vlog_node_t d = vlog_decl(st, i);
+         if (vlog_has_ident(d) && vlog_ident(d) == mid)
+            return d;
+      }
+   }
+   return vlog_has_ref(mref) ? vlog_ref(mref) : NULL;
+}
+
 static vlog_node_t safe_expr_type(vlog_node_t v)
 {
    if (v == NULL)
@@ -3632,9 +3647,22 @@ static vlog_node_t safe_expr_type(vlog_node_t v)
       }
       return NULL;
    case V_BIT_SELECT:
-   case V_PART_SELECT:
-   case V_MEMBER_REF:
       return vlog_select_type(v);
+   case V_PART_SELECT:
+      return NULL;
+   case V_MEMBER_REF:
+      {
+         vlog_node_t st = safe_expr_type(vlog_value(v));
+         if (st != NULL) {
+            st = unwrap_typedef(st);
+            if (vlog_kind(st) == V_STRUCT_DECL || vlog_kind(st) == V_UNION_DECL) {
+               vlog_node_t md = lookup_struct_member(st, v);
+               if (md != NULL && vlog_kind_has_type(vlog_kind(md)) && vlog_has_type(md))
+                  return vlog_type(md);
+            }
+         }
+         return NULL;
+      }
    default:
       return NULL;
    }
@@ -3794,15 +3822,7 @@ static void expr_self_type(flat_ctx_t *fc, blk_env_t *env, vlog_node_t e,
          if (st != NULL) {
             st = unwrap_typedef(st);
             if (vlog_kind(st) == V_STRUCT_DECL || vlog_kind(st) == V_UNION_DECL) {
-               vlog_node_t md = vlog_has_ref(e) ? vlog_ref(e) : NULL;
-               if (md == NULL && vlog_has_ident(e)) {
-                  for (unsigned i = 0; i < vlog_decls(st); i++) {
-                     if (vlog_ident(vlog_decl(st, i)) == vlog_ident(e)) {
-                        md = vlog_decl(st, i);
-                        break;
-                     }
-                  }
-               }
+               vlog_node_t md = lookup_struct_member(st, e);
                if (md != NULL && vlog_has_type(md)) {
                   *w_out = MAX(1u, vlog_size(vlog_type(md)));
                   *sg_out = vlog_is_signed(md);
@@ -4308,15 +4328,7 @@ static int32_t lower_select_read(flat_ctx_t *fc, blk_env_t *env,
          if (cur_type == NULL || (vlog_kind(cur_type) != V_STRUCT_DECL
                                   && vlog_kind(cur_type) != V_UNION_DECL))
             return emit_opaque(fc, 1, "non-struct member", step, env->bn->block);
-         vlog_node_t md = vlog_has_ref(step) ? vlog_ref(step) : NULL;
-         if (md == NULL && vlog_has_ident(step)) {
-            for (unsigned i = 0; i < vlog_decls(cur_type); i++) {
-               if (vlog_ident(vlog_decl(cur_type, i)) == vlog_ident(step)) {
-                  md = vlog_decl(cur_type, i);
-                  break;
-               }
-            }
-         }
+         vlog_node_t md = lookup_struct_member(cur_type, step);
          if (md == NULL || !vlog_has_type(md))
             return emit_opaque(fc, 1, "missing struct member", step, env->bn->block);
          const uint32_t mw = MAX(1u, vlog_size(vlog_type(md)));
@@ -5297,15 +5309,7 @@ static void assign_ssa_lhs(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
             emit_opaque(fc, 1, "non-struct lhs member", step, env->bn->block);
             return;
          }
-         vlog_node_t md = vlog_has_ref(step) ? vlog_ref(step) : NULL;
-         if (md == NULL && vlog_has_ident(step)) {
-            for (unsigned i = 0; i < vlog_decls(cur_type); i++) {
-               if (vlog_ident(vlog_decl(cur_type, i)) == vlog_ident(step)) {
-                  md = vlog_decl(cur_type, i);
-                  break;
-               }
-            }
-         }
+         vlog_node_t md = lookup_struct_member(cur_type, step);
          if (md == NULL || !vlog_has_type(md)) {
             emit_opaque(fc, 1, "missing struct lhs member", step, env->bn->block);
             return;
