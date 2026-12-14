@@ -24,9 +24,11 @@
 #include "ident.h"
 #include "option.h"
 #include "svcore/core-ir.h"
+#include "svsim/svsim.h"
 #include "tree.h"
 #include "vlog/vlog-node.h"
 #include "vlog/vlog-number.h"
+#include "vlog/vlog-phase.h"
 #include "vlog/vlog-util.h"
 
 #include <assert.h>
@@ -1791,6 +1793,96 @@ static bool gate_inst_supported(vlog_node_t s)
    }
 }
 
+// A combinational primitive table (IEEE 1800-2017 29.3) becomes a chain of
+// first-match selects over the inputs, exactly the value that
+// vlog_udp_svsim_value computes: the first entry whose columns match the
+// inputs with case equality gives the output, x when none does.
+
+// A specify block is no part of the simulation when nothing in it can act:
+// elaboration sets the VLOG_F_PATH_ and SDF flags (checked by the caller)
+// for the module paths with a delay or an annotation, and drops the timing
+// checks with a zero limit that no SDF file raises, --no-specify and
+// --no-timing-checks (see vlog_trans_instance_body)
+static bool specify_is_inert(const blk_node_t *bn, vlog_node_t spec)
+{
+   if (opt_get_int(OPT_NO_SPECIFY) || opt_get_int(OPT_NO_TIMING_CHECKS))
+      return true;
+
+   if (vlog_flags(bn->body) & VLOG_F_SDF_TCHECK)
+      return false;
+
+   const unsigned n = vlog_stmts(spec);
+   for (unsigned i = 0; i < n; i++) {
+      vlog_node_t st = vlog_stmt(spec, i);
+      if (vlog_kind(st) == V_TCHECK && !vlog_tcheck_inert(st))
+         return false;
+   }
+
+   return true;
+}
+
+static const char *check_udp_table(const blk_node_t *bn, vlog_node_t table)
+{
+   vlog_node_t body = bn->body;
+   if (vlog_subkind(table) == V_UDP_SEQ) {
+      // The tables svsim runs natively: no delay, a constant initial value,
+      // at most one edge column per row
+      if (vlog_stmts(body) != 1 || !vlog_udp_svsim_ok(body))
+         return "sequential udp";
+      return NULL;
+   }
+   if (vlog_subkind(table) != V_UDP_COMB)
+      return "udp kind";
+
+   if (vlog_stmts(body) != 1)
+      return "udp body";
+   if (vlog_stmts(table) > 0)
+      return "udp delay";
+
+   const int nports = vlog_ports(body);
+   if (nports < 2)
+      return "udp ports";
+
+   for (int i = 0; i < nports; i++) {
+      vlog_node_t pd = vlog_ref(vlog_port(body, i));
+      if (vlog_kind(pd) != V_PORT_DECL
+          || vlog_subkind(pd) != (i == 0 ? V_PORT_OUTPUT : V_PORT_INPUT))
+         return "udp port kind";
+   }
+
+   const int nentries = vlog_params(table);
+   for (int i = 0; i < nentries; i++) {
+      vlog_node_t entry = vlog_param(table, i);
+      if (vlog_kind(entry) != V_UDP_ENTRY || vlog_params(entry) != nports)
+         return "udp entry";
+      for (int j = 0; j < nports; j++) {
+         vlog_node_t sym = vlog_param(entry, j);
+         if (vlog_kind(sym) != V_UDP_LEVEL)
+            return "udp edge";
+         switch (vlog_ival(sym)) {
+         case '0': case '1': case 'x': case 'X':
+            break;
+         case '?': case 'b': case 'B':
+            if (j == nports - 1)
+               return "udp output symbol";
+            break;
+         default:
+            return "udp symbol";
+         }
+      }
+   }
+
+   return NULL;
+}
+
+static void record_udp_driver(build_index_t *idx, blk_node_t *bn,
+                              vlog_node_t table)
+{
+   vlog_node_t d = canonical_decl(vlog_ref(vlog_port(bn->body, 0)));
+   if (vlog_kind(d) == V_NET_DECL || vlog_kind(d) == V_VAR_DECL)
+      record_driver(idx, bn, d, 0, 0, table);
+}
+
 static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
 {
    if (!bn->eligible)
@@ -2041,13 +2133,26 @@ static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
          blk_disqualify(bn, "final block");
          return;
       case V_SPECIFY:
+         if (!specify_is_inert(bn, s)) {
+            blk_disqualify(bn, "specify/tcheck");
+            return;
+         }
+         break;
       case V_TCHECK:
       case V_PATH:
          blk_disqualify(bn, "specify/tcheck");
          return;
       case V_UDP_TABLE:
-         blk_disqualify(bn, "udp table");
-         return;
+         {
+            const char *err = check_udp_table(bn, s);
+            if (err != NULL) {
+               blk_disqualify(bn, err);
+               return;
+            }
+            record_udp_driver(idx, bn, s);
+            bn->proc_assign_count++;
+         }
+         break;
       case V_ASSERT:
       case V_ASSUME:
       case V_COVER:
@@ -7673,6 +7778,287 @@ static void lower_initial_stmt(flat_ctx_t *fc, blk_env_t *env, vlog_node_t s,
    }
 }
 
+static int32_t udp_level_const(flat_ctx_t *fc, unsigned sym)
+{
+   switch (sym) {
+   case '0': return emit_const_u64(fc, 1, 0, 0, false);
+   case '1': return emit_const_u64(fc, 1, 1, 0, false);
+   default:  return emit_const_u64(fc, 1, 1, 1, false);   // x
+   }
+}
+
+static void lower_comb_udp(flat_ctx_t *fc, blk_env_t *env, vlog_node_t body,
+                           vlog_node_t table)
+{
+   const int nins = vlog_ports(body) - 1;
+   int32_t *in_v LOCAL = xmalloc_array(nins, sizeof(int32_t));
+   for (int j = 0; j < nins; j++) {
+      const int32_t raw = env_lookup_net(env, vlog_ref(vlog_port(body, j + 1)));
+      if (raw < 0) {
+         emit_opaque(fc, 1, "udp input net missing", table, env->bn->block);
+         return;
+      }
+      in_v[j] = emit_net_rd(fc, raw);
+   }
+
+   const int32_t out_raw = env_lookup_net(env, vlog_ref(vlog_port(body, 0)));
+   if (out_raw < 0) {
+      emit_opaque(fc, 1, "udp output net missing", table, env->bn->block);
+      return;
+   }
+
+   // Conditions in table order up to the first entry with no condition
+   const int nentries = vlog_params(table);
+   A(int32_t) conds = AINIT;
+   A(int32_t) vals = AINIT;
+   for (int i = 0; i < nentries; i++) {
+      vlog_node_t entry = vlog_param(table, i);
+      int32_t cond = -1;
+      for (int j = 0; j < nins; j++) {
+         const unsigned sym = vlog_ival(vlog_param(entry, j));
+         int32_t m;
+         if (sym == '?')
+            continue;
+         else if (sym == 'b' || sym == 'B') {
+            const int32_t m0 = emit_case_match(
+               fc, in_v[j], udp_level_const(fc, '0'), V_CASE_NORMAL);
+            const int32_t m1 = emit_case_match(
+               fc, in_v[j], udp_level_const(fc, '1'), V_CASE_NORMAL);
+            m = emit_binary(fc, CORE_OP_OR, m0, m1, 1, false);
+         }
+         else
+            m = emit_case_match(fc, in_v[j], udp_level_const(fc, sym),
+                                V_CASE_NORMAL);
+         cond = cond < 0 ? m : emit_binary(fc, CORE_OP_AND, cond, m, 1, false);
+      }
+      APUSH(conds, cond);
+      APUSH(vals, udp_level_const(fc, vlog_ival(vlog_param(entry, nins))));
+      if (cond < 0)
+         break;
+   }
+
+   int32_t res = udp_level_const(fc, 'x');
+   for (unsigned i = conds.count; i-- > 0;) {
+      if (conds.items[i] < 0)
+         res = vals.items[i];
+      else
+         res = emit_mux_if(fc, conds.items[i], vals.items[i], res);
+   }
+   ACLEAR(conds);
+   ACLEAR(vals);
+
+   const int32_t nid = core_net_find(fc->r, out_raw);
+   fc->r->nets.items[nid].driver_v = res;
+   if (fc->r->verts.items[res].op == CORE_OP_CONST)
+      fc->r->nets.items[nid].flags |= CORE_NET_CONST;
+}
+
+// A sequential primitive (IEEE 1800-2017 29.5, 29.6) is a state machine
+// with the semantics of svsim_eval_sequdp: the output q and the previous
+// value of every used input are flip-flops of a derived clock that rises
+// when an input changes (z is x for the table, so a z to x change is none)
+// and, once, at time zero.  At that first run the previous values are the
+// current ones (no edge) and only the level rows run, as the time zero pass
+// of svsim does.  The next value is the first row that matches (x when none
+// does, no change for '-').
+
+static int32_t udp_new_net(flat_ctx_t *fc, blk_node_t *bn, const char *name,
+                           uint32_t width, bool two_state, unsigned flags)
+{
+   const int32_t nid = (int32_t)fc->r->nets.count;
+   core_net_t net = {
+      .id           = nid,
+      .width        = width,
+      .is_two_state = two_state,
+      .flags        = flags,
+      .block        = bn->block,
+      .hier_name    = ident_prefix(bn->hier_name, ident_new(name), '.'),
+      .alias_to     = -1,
+      .driver_v     = -1,
+      .init_v       = -1,
+      .rd_vert      = -1,
+   };
+   APUSH(fc->r->nets, net);
+   return nid;
+}
+
+static int32_t udp_match_set(flat_ctx_t *fc, int32_t v, unsigned allow)
+{
+   // allow: bit 0 = 0, bit 1 = 1, bit 3 = x; true when v is one of them
+   allow &= 0xb;
+   if (allow == 0xb)
+      return fc->v_const1_1;
+   if (allow == 0)
+      return fc->v_const0_1;
+
+   int32_t res = -1;
+   for (unsigned val = 0; val < 4; val++) {
+      if (!(allow & (1u << val)))
+         continue;
+      const int32_t m = emit_case_match(
+         fc, v, udp_level_const(fc, val == 0 ? '0' : val == 1 ? '1' : 'x'),
+         V_CASE_NORMAL);
+      res = res < 0 ? m : emit_binary(fc, CORE_OP_OR, res, m, 1, false);
+   }
+   return res;
+}
+
+static int32_t udp_and(flat_ctx_t *fc, int32_t a, int32_t b)
+{
+   return a < 0 ? b : emit_binary(fc, CORE_OP_AND, a, b, 1, false);
+}
+
+static void lower_seq_udp(flat_ctx_t *fc, blk_env_t *env, vlog_node_t body,
+                          vlog_node_t table)
+{
+   blk_node_t *bn = env->bn;
+   const int nins = vlog_ports(body) - 1;
+   const uint32_t used = vlog_udp_svsim_seq_inputs_used(body);
+
+   const int32_t out_raw = env_lookup_net(env, vlog_ref(vlog_port(body, 0)));
+   if (out_raw < 0) {
+      emit_opaque(fc, 1, "udp output net missing", table, bn->block);
+      return;
+   }
+   const int32_t q_nid = core_net_find(fc->r, out_raw);
+
+   int32_t n_v[SVSIM_SEQUDP_MAX_INPUTS], p_nid[SVSIM_SEQUDP_MAX_INPUTS];
+   int32_t p_v[SVSIM_SEQUDP_MAX_INPUTS], de_v[SVSIM_SEQUDP_MAX_INPUTS];
+   int32_t pe_v[SVSIM_SEQUDP_MAX_INPUTS];
+   for (int j = 0; j < nins; j++) {
+      n_v[j] = p_nid[j] = p_v[j] = de_v[j] = pe_v[j] = -1;
+      if (!(used & (UINT32_C(1) << j)))
+         continue;
+      const int32_t raw = env_lookup_net(env, vlog_ref(vlog_port(body, j + 1)));
+      if (raw < 0) {
+         emit_opaque(fc, 1, "udp input net missing", table, bn->block);
+         return;
+      }
+      // z is x for the table
+      n_v[j] = emit_binary(fc, CORE_OP_OR, emit_net_rd(fc, raw),
+                           fc->v_const0_1, 1, false);
+   }
+
+   const uint32_t nrows = vlog_udp_svsim_seq_encode(body, NULL, NULL, NULL, NULL);
+   svsim_seq_row_t *rows LOCAL = xmalloc_array(nrows, sizeof(svsim_seq_row_t));
+   bool has_init = false, has_level = false;
+   uint8_t init_val = 0;
+   vlog_udp_svsim_seq_encode(body, rows, &has_init, &init_val, &has_level);
+
+   // One state word U = {prev inputs, armed, q}, a latch that is always
+   // enabled and reads itself: it is a combinational step, so the output
+   // changes in the active region as the output of a primitive does
+   unsigned nu = 0;
+   for (int j = 0; j < nins; j++)
+      nu += n_v[j] >= 0;
+   const uint32_t uw = 2 + nu;
+   const int32_t u_nid = udp_new_net(fc, bn, "$udp_state", uw, false,
+                                     CORE_NET_LATCH);
+   const int32_t u_rd = emit_net_rd(fc, u_nid);
+   const int32_t q_rd = emit_extract(fc, u_rd, 0, 1);
+   const int32_t a_v = emit_extract(fc, u_rd, 1, 1);
+
+   int32_t any_diff = -1;
+   unsigned k = 0;
+   for (int j = 0; j < nins; j++) {
+      if (n_v[j] < 0)
+         continue;
+      p_v[j] = emit_extract(fc, u_rd, 2 + k++, 1);
+      const int32_t diff = emit_binary(fc, CORE_OP_CNEQ, n_v[j], p_v[j], 1,
+                                       false);
+      de_v[j] = emit_binary(fc, CORE_OP_AND, a_v, diff, 1, false);
+      pe_v[j] = emit_mux_if(fc, a_v, p_v[j], n_v[j]);
+      any_diff = any_diff < 0 ? diff
+         : emit_binary(fc, CORE_OP_OR, any_diff, diff, 1, false);
+   }
+   const int32_t act = emit_binary(
+      fc, CORE_OP_OR, emit_unary(fc, CORE_OP_NOT, a_v, 1, false),
+      any_diff >= 0 ? any_diff : fc->v_const0_1, 1, false);
+
+   const int32_t q_n = emit_binary(fc, CORE_OP_OR, q_rd, fc->v_const0_1, 1,
+                                   false);
+
+   int32_t cond[nrows > 0 ? nrows : 1];
+   for (uint32_t i = 0; i < nrows; i++) {
+      const svsim_seq_row_t *r = &(rows[i]);
+      int32_t c = udp_match_set(fc, q_n, r->q_allow);
+      for (int j = 0; j < nins && c != fc->v_const0_1; j++) {
+         if (n_v[j] < 0)
+            continue;
+         const unsigned cur_allow = ~(unsigned)(r->cur_reject >> (4 * j));
+         const unsigned prev_allow = ~(unsigned)(r->prev_reject >> (4 * j));
+         const int32_t mc = udp_match_set(fc, n_v[j], cur_allow);
+         c = mc == fc->v_const1_1 ? c : udp_and(fc, c, mc);
+         if ((r->edge_col_mask >> (4 * j)) & 0xf) {
+            const int32_t mp = udp_match_set(fc, pe_v[j], prev_allow);
+            c = mp == fc->v_const1_1 ? c : udp_and(fc, c, mp);
+            c = udp_and(fc, c, de_v[j]);
+         }
+      }
+      cond[i] = c;
+   }
+
+   // The armed run with no matching row gives x; the time zero run holds
+   int32_t res = emit_mux_if(fc, a_v, udp_level_const(fc, 'x'), q_rd);
+   for (uint32_t i = nrows; i-- > 0;) {
+      const svsim_seq_row_t *r = &(rows[i]);
+      int32_t val;
+      switch (r->next_val) {
+      case SVSIM_SEQ_VAL_0:    val = udp_level_const(fc, '0'); break;
+      case SVSIM_SEQ_VAL_1:    val = udp_level_const(fc, '1'); break;
+      case SVSIM_SEQ_VAL_X:    val = udp_level_const(fc, 'x'); break;
+      default:                 val = q_rd; break;
+      }
+      res = emit_mux_if(fc, cond[i], val, res);
+   }
+
+   // Without an initial statement the time zero run evaluates the level rows
+   if (has_init || !has_level)
+      res = emit_mux_if(fc, a_v, res, q_rd);
+   // No change of an input, no evaluation
+   res = emit_mux_if(fc, act, res, q_rd);
+
+   int32_t parts[SVSIM_SEQUDP_MAX_INPUTS + 2];
+   unsigned np = 0;
+   for (int j = nins; j-- > 0;)
+      if (n_v[j] >= 0)
+         parts[np++] = n_v[j];
+   parts[np++] = fc->v_const1_1;
+   parts[np++] = res;
+   const int32_t d_v = emit_concat(fc, parts, np);
+
+   core_net_t *un = &(fc->r->nets.items[u_nid]);
+   const int32_t lid = alloc_vert(fc, CORE_OP_LATCH, uw, false, false);
+   const int32_t aux = (int32_t)fc->r->latches.count;
+   core_latch_t lt = {
+      .vert_id = lid,
+      .net_id  = u_nid,
+      .en_v    = fc->v_const1_1,
+      .d_v     = d_v,
+   };
+   APUSH(fc->r->latches, lt);
+   fc->r->verts.items[lid].aux_id = aux;
+   fc->r->verts.items[lid].a = fc->v_const1_1;
+   fc->r->verts.items[lid].b = d_v;
+   un = &(fc->r->nets.items[u_nid]);
+   un->flags |= CORE_NET_LATCH;
+
+   // The reg of the primitive starts at its initial value, else at x
+   int32_t ip[SVSIM_SEQUDP_MAX_INPUTS + 2];
+   unsigned ni = 0;
+   for (unsigned m = 0; m < nu; m++)
+      ip[ni++] = fc->v_const0_1;
+   ip[ni++] = fc->v_const0_1;
+   ip[ni++] = udp_level_const(
+      fc, has_init ? (init_val == SVSIM_SEQ_VAL_0 ? '0'
+                      : init_val == SVSIM_SEQ_VAL_1 ? '1' : 'x') : 'x');
+   un->init_v = emit_concat(fc, ip, ni);
+
+   // The output of the primitive is the next value itself: evaluating it
+   // again on the updated state gives the same value (no input changed)
+   fc->r->nets.items[q_nid].driver_v = res;
+}
+
 static void lower_block_body(flat_ctx_t *fc, blk_node_t *bn)
 {
    blk_env_t *env = hash_get(fc->bn_to_env, bn);
@@ -7736,6 +8122,7 @@ static void lower_block_body(flat_ctx_t *fc, blk_node_t *bn)
       case V_EMPTY:
       case V_ATTR_INST:
       case V_INITIAL:
+      case V_SPECIFY:    // Inert, see specify_is_inert
          break;
 
       case V_ASSIGN:
@@ -7750,6 +8137,13 @@ static void lower_block_body(flat_ctx_t *fc, blk_node_t *bn)
 
       case V_GATE_INST:
          lower_gate_inst(fc, env, s);
+         break;
+
+      case V_UDP_TABLE:
+         if (vlog_subkind(s) == V_UDP_SEQ)
+            lower_seq_udp(fc, env, body, s);
+         else
+            lower_comb_udp(fc, env, body, s);
          break;
 
       case V_ALWAYS:
@@ -8426,6 +8820,44 @@ static void print_core_report(const core_design_t *d, const build_index_t *idx,
                          r->nets.items[n].alias_to);
             }
          }
+      }
+
+      // Histogram of the first disqualification reason of each block,
+      // by reason and module
+      {
+         char (*key)[96] = xcalloc(512 * sizeof(*key));
+         unsigned *cnt = xcalloc(512 * sizeof(unsigned)), nk = 0;
+         for (unsigned i = 0; i < idx->all_blocks.count; i++) {
+            const blk_node_t *bn = idx->all_blocks.items[i];
+            if (bn->eligible || bn->disq_reason == NULL)
+               continue;
+            char buf[96];
+            checked_sprintf(buf, sizeof(buf), "%s (%s)", bn->disq_reason,
+                            bn->body != NULL && vlog_has_ident(bn->body)
+                            ? istr(vlog_ident(bn->body)) : "?");
+            unsigned k = 0;
+            while (k < nk && strcmp(key[k], buf) != 0)
+               k++;
+            if (k == nk && nk < 512) {
+               strcpy(key[nk], buf);
+               nk++;
+            }
+            if (k < nk)
+               cnt[k]++;
+         }
+         for (unsigned shown_k = 0; shown_k < 40; shown_k++) {
+            unsigned best = nk;
+            for (unsigned k = 0; k < nk; k++) {
+               if (cnt[k] > 0 && (best == nk || cnt[k] > cnt[best]))
+                  best = k;
+            }
+            if (best == nk)
+               break;
+            printf("  disqualified-by-reason: %u x %s\n", cnt[best], key[best]);
+            cnt[best] = 0;
+         }
+         free(key);
+         free(cnt);
       }
 
       unsigned shown = 0;

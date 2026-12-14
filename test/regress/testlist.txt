@@ -3825,6 +3825,9 @@ svsim_hold1     shell
 svsim_delay1    shell
 vlog_zsel1       shell
 svsim_udp1      shell
+svcore_udp1     shell
+svcore_udp2     shell
+svcore_specify1 shell
 svsim_comb_nba1 shell
 svsim_const_init1 shell
 svsim_const_branch1 shell
