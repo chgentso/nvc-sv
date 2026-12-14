@@ -1228,6 +1228,28 @@ static eval_t emit_vert(emit_ctx_t *ec, int32_t vid)
          return res;
       }
 
+   case CORE_OP_TRI0:
+   case CORE_OP_TRI1:
+      {
+         eval_t av = get_vert_val(ec, v->a);
+         eval_t res = alloc_eval(ec, width);
+         if (!ec->is_4s) {
+            res.is_x = av.is_x;
+            for (uint32_t i = 0; i < nw; i++)
+               res.a[i] = u64_mask(ec, av.a[i], word_mask(width, i));
+            return res;
+         }
+         const bool is_tri1 = (v->op == CORE_OP_TRI1);
+         for (uint32_t i = 0; i < nw; i++) {
+            const uint64_t wm = word_mask(width, i);
+            res.a[i] = is_tri1
+               ? u64_mask(ec, u64_or(ec, av.a[i], av.b[i]), wm)
+               : u64_mask(ec, av.a[i], wm);
+            res.b[i] = u64_mask(ec, u64_and(ec, av.a[i], av.b[i]), wm);
+         }
+         return res;
+      }
+
    case CORE_OP_NOT:
       {
          eval_t av = get_vert_val(ec, v->a);

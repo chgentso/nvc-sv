@@ -828,6 +828,8 @@ static void opt_collect_deps(const core_region_t *r,
    case CORE_OP_LNOT:
    case CORE_OP_NEG:
    case CORE_OP_COERCE_2S:
+   case CORE_OP_TRI0:
+   case CORE_OP_TRI1:
    case CORE_OP_RED_AND:
    case CORE_OP_RED_OR:
    case CORE_OP_RED_XOR:
@@ -1262,6 +1264,22 @@ static int32_t fold_unary_const(opt_ctx_t *oc, const core_vert_t *v,
          const uint64_t wm = word_mask(width, i);
          ra[i] = (aa[i] & ~ab[i]) & wm;
          rb[i] = 0u;
+      }
+      break;
+
+   case CORE_OP_TRI0:
+      for (uint32_t i = 0; i < nw; i++) {
+         const uint64_t wm = word_mask(width, i);
+         ra[i] = aa[i] & wm;
+         rb[i] = (aa[i] & ab[i]) & wm;
+      }
+      break;
+
+   case CORE_OP_TRI1:
+      for (uint32_t i = 0; i < nw; i++) {
+         const uint64_t wm = word_mask(width, i);
+         ra[i] = (aa[i] | ab[i]) & wm;
+         rb[i] = (aa[i] & ab[i]) & wm;
       }
       break;
 
@@ -1952,6 +1970,13 @@ static void update_vert_flags(core_region_t *r, int32_t vid)
       nz = true;
       break;
 
+   case CORE_OP_TRI0:
+   case CORE_OP_TRI1:
+      nz = true;
+      if (v->a >= 0)
+         k2s = (r->verts.items[v->a].is_two_state != 0);
+      break;
+
    case CORE_OP_NOT:
    case CORE_OP_LNOT:
    case CORE_OP_NEG:
@@ -2241,6 +2266,8 @@ static void simplify_vert(opt_ctx_t *oc, int32_t vid)
    case CORE_OP_LNOT:
    case CORE_OP_NEG:
    case CORE_OP_COERCE_2S:
+   case CORE_OP_TRI0:
+   case CORE_OP_TRI1:
    case CORE_OP_RED_AND:
    case CORE_OP_RED_OR:
    case CORE_OP_RED_XOR:
@@ -2277,6 +2304,12 @@ static void simplify_vert(opt_ctx_t *oc, int32_t vid)
             const int32_t ext = opt_make_extract(oc, a, 0, width);
             opt_redirect(oc, vid, ext);
             r->opt.n_slice_simps++;
+            return;
+         }
+         if ((op == CORE_OP_TRI0 || op == CORE_OP_TRI1)
+             && (av->is_two_state || (av->flags & CORE_VERT_NO_Z))) {
+            opt_redirect(oc, vid, a);
+            r->opt.n_alg_simps++;
             return;
          }
          if (op == CORE_OP_COERCE_2S && av->is_two_state) {

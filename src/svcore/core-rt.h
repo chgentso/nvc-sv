@@ -48,6 +48,9 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size);
 // Model accessor & watch helper (model.c)
 rt_svcore_mgr_t **rt_svcore_model_ref(rt_model_t *m);
 void watch_set_inline_svcore(rt_watch_t *w, bool enable);
+bool rt_svcore_lookup_hier_sig(rt_model_t *m, const char *block_hier,
+                               const char *decl_name,
+                               rt_signal_t **sig_out, int32_t *off_out);
 
 // Lifecycle
 void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr);

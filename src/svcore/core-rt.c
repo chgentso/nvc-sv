@@ -42,7 +42,7 @@
 // Serialized Binary Descriptor Format (persisted in .elab.mir const data)
 
 #define CORE_DESC_MAGIC    0x45524F43u   // "CORE"
-#define CORE_DESC_VERSION  15u
+#define CORE_DESC_VERSION  16u
 
 typedef enum {
    CORE_DOM_DERIVED   = (1u << 0),
@@ -109,6 +109,7 @@ typedef struct {
    uint32_t step_gating_ok;
    uint32_t n_passthroughs;
    uint32_t has_cutouts;
+   uint32_t n_ext_inputs;
 } core_desc_hdr_t;
 
 typedef struct {
@@ -331,10 +332,17 @@ typedef struct {
 } core_desc_viol_t;
 
 typedef struct {
+   uint32_t in_idx;
+   uint32_t block_str;
+   uint32_t decl_str;
+} core_desc_ext_in_t;
+
+typedef struct {
    const core_desc_hdr_t        *hdr;
    const core_desc_io_t         *inputs;
    const core_desc_io_t         *outputs;
    const core_desc_mat_t        *mats;
+   const core_desc_ext_in_t     *ext_inputs;
    const core_desc_mem_t        *mems;
    const core_desc_init_t       *inits;
    const core_desc_step_t       *steps;
@@ -495,6 +503,7 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
    A(core_desc_io_t) inputs = AINIT;
    A(core_desc_io_t) outputs = AINIT;
    A(core_desc_mat_t) mats = AINIT;
+   A(core_desc_ext_in_t) ext_inputs = AINIT;
    A(core_desc_mem_t) mems = AINIT;
    A(core_desc_init_t) inits = AINIT;
    A(core_desc_step_t) steps = AINIT;
@@ -625,6 +634,16 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
          .prod_idx      = s->mat_prod_idx != NULL ? s->mat_prod_idx[i] : 0,
       };
       APUSH(mats, dm);
+   }
+
+   for (unsigned i = 0; i < r->ext_inputs.count; i++) {
+      const core_ext_input_t *ei = &(r->ext_inputs.items[i]);
+      core_desc_ext_in_t dei = {
+         .in_idx    = ei->in_idx,
+         .block_str = strtab_add(&sb, istr(ei->target_hier)),
+         .decl_str  = strtab_add(&sb, istr(ei->target_decl)),
+      };
+      APUSH(ext_inputs, dei);
    }
 
    // Memories
@@ -1161,6 +1180,7 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
    total += align8(inputs.count       * sizeof(core_desc_io_t));
    total += align8(outputs.count      * sizeof(core_desc_io_t));
    total += align8(mats.count         * sizeof(core_desc_mat_t));
+   total += align8(ext_inputs.count   * sizeof(core_desc_ext_in_t));
    total += align8(mems.count         * sizeof(core_desc_mem_t));
    total += align8(inits.count        * sizeof(core_desc_init_t));
    total += align8(steps.count        * sizeof(core_desc_step_t));
@@ -1220,6 +1240,7 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       .step_gating_ok = s->step_gating_ok ? 1u : 0u,
       .n_passthroughs = r->passthroughs.count,
       .has_cutouts    = r->cutouts.count > 0 ? 1u : 0u,
+      .n_ext_inputs   = ext_inputs.count,
    };
 
    size_t off = 0;
@@ -1232,6 +1253,7 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
    APPEND_SEC(inputs.items,       inputs.count       * sizeof(core_desc_io_t));
    APPEND_SEC(outputs.items,      outputs.count      * sizeof(core_desc_io_t));
    APPEND_SEC(mats.items,         mats.count         * sizeof(core_desc_mat_t));
+   APPEND_SEC(ext_inputs.items,   ext_inputs.count   * sizeof(core_desc_ext_in_t));
    APPEND_SEC(mems.items,         mems.count         * sizeof(core_desc_mem_t));
    APPEND_SEC(inits.items,        inits.count        * sizeof(core_desc_init_t));
    APPEND_SEC(steps.items,        steps.count        * sizeof(core_desc_step_t));
@@ -1259,6 +1281,7 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
    ACLEAR(inputs);
    ACLEAR(outputs);
    ACLEAR(mats);
+   ACLEAR(ext_inputs);
    ACLEAR(mems);
    ACLEAR(inits);
    ACLEAR(steps);
@@ -1309,6 +1332,7 @@ static bool core_desc_parse(const void *blob, size_t size, core_desc_view_t *v)
    TAKE_SEC(inputs,       h->n_inputs,       core_desc_io_t);
    TAKE_SEC(outputs,      h->n_outputs,      core_desc_io_t);
    TAKE_SEC(mats,         h->n_mats,         core_desc_mat_t);
+   TAKE_SEC(ext_inputs,   h->n_ext_inputs,   core_desc_ext_in_t);
    TAKE_SEC(mems,         h->n_mems,         core_desc_mem_t);
    TAKE_SEC(inits,        h->n_inits,        core_desc_init_t);
    TAKE_SEC(steps,        h->n_steps,        core_desc_step_t);
@@ -4098,6 +4122,33 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
                   ma[w] = wm;
                   mb[w] = wm;
                }
+            }
+         }
+      }
+
+      // Resolve external V_HIER_REF read inputs (e.g. glbl.GSR) now that all
+      // scopes across all top-level units have been elaborated
+      for (uint32_t ei = 0; ei < h->n_ext_inputs; ei++) {
+         const core_desc_ext_in_t *de = &(d->ext_inputs[ei]);
+         assert(de->in_idx < h->n_inputs);
+         if (reg->in_sigs[de->in_idx].sig != NULL)
+            continue;
+         const char *bname = desc_str(d, de->block_str);
+         const char *dname = desc_str(d, de->decl_str);
+         LOCAL_TEXT_BUF tb = tb_new();
+         tb_printf(tb, "%s.%s", bname, dname);
+         core_sig_ref_t *mref = shash_get(mgr->mat_map, tb_get(tb));
+         if (mref != NULL && mref->shared != NULL) {
+            reg->in_sigs[de->in_idx].sig =
+               container_of(mref->shared, rt_signal_t, shared);
+            reg->in_sigs[de->in_idx].offset = mref->offset;
+         }
+         else {
+            rt_signal_t *sig = NULL;
+            int32_t off = 0;
+            if (rt_svcore_lookup_hier_sig(m, bname, dname, &sig, &off)) {
+               reg->in_sigs[de->in_idx].sig    = sig;
+               reg->in_sigs[de->in_idx].offset = off;
             }
          }
       }

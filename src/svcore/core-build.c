@@ -54,6 +54,8 @@ const char *core_op_name(core_op_t op)
       [CORE_OP_LNOT]        = "LNOT",
       [CORE_OP_NEG]         = "NEG",
       [CORE_OP_COERCE_2S]   = "COERCE_2S",
+      [CORE_OP_TRI0]        = "TRI0",
+      [CORE_OP_TRI1]        = "TRI1",
       [CORE_OP_RED_AND]     = "RED_AND",
       [CORE_OP_RED_OR]      = "RED_OR",
       [CORE_OP_RED_XOR]     = "RED_XOR",
@@ -143,6 +145,7 @@ static void core_region_free(core_region_t *r)
    ACLEAR(r->cutouts);
    ACLEAR(r->cutout_shells);
    ACLEAR(r->passthroughs);
+   ACLEAR(r->ext_inputs);
    free(r);
 }
 
@@ -861,7 +864,19 @@ static void record_href(build_index_t *idx, blk_node_t *src_bn,
       blk_disqualify(src_bn, is_subr ? "hier call" : "hier write");
    }
    else if (target_bn == NULL || !blk_is_descendant(src_bn, target_bn)) {
-      blk_disqualify(src_bn, "external hier ref");
+      bool ok_ext_rd = false;
+      if (target_bn != NULL && decl != NULL
+          && (vlog_kind(decl) == V_NET_DECL || vlog_kind(decl) == V_VAR_DECL)
+          && !(vlog_kind(decl) == V_VAR_DECL
+               && (vlog_flags(decl) & (VLOG_F_USERNET | VLOG_F_STRUCT_NET)))) {
+         uint32_t w = 1, md = 0;
+         int64_t mlo = 0;
+         bool sg = false, ts = false, im = false, mu = true;
+         if (decl_type_info(decl, &w, &sg, &ts, &im, &md, &mlo, &mu) && !im)
+            ok_ext_rd = true;
+      }
+      if (!ok_ext_rd)
+         blk_disqualify(src_bn, "external hier ref");
    }
 }
 
@@ -1997,6 +2012,26 @@ static const char *check_always_stmt(build_index_t *idx, blk_node_t *bn,
    return err;
 }
 
+static bool is_implicit_net_pull_gate(vlog_node_t s)
+{
+   if (vlog_kind(s) != V_GATE_INST || vlog_has_delay(s) || !vlog_has_target(s))
+      return false;
+   const vlog_gate_kind_t gk = vlog_subkind(s);
+   if (gk != V_GATE_PULLDOWN && gk != V_GATE_PULLUP)
+      return false;
+   if (vlog_params(s) != 1 || vlog_kind(vlog_param(s, 0)) != V_STRENGTH)
+      return false;
+   vlog_node_t tgt = vlog_target(s);
+   if (vlog_kind(tgt) != V_REF || !vlog_has_ref(tgt))
+      return false;
+   vlog_node_t d = canonical_decl(vlog_ref(tgt));
+   if (d == NULL || vlog_kind(d) != V_NET_DECL)
+      return false;
+   const vlog_net_kind_t nk = vlog_subkind(d);
+   return (gk == V_GATE_PULLDOWN && (nk == V_NET_TRI0 || nk == V_NET_SUPPLY0))
+      || (gk == V_GATE_PULLUP && (nk == V_NET_TRI1 || nk == V_NET_SUPPLY1));
+}
+
 static bool gate_inst_supported(vlog_node_t s)
 {
    if (vlog_has_delay(s) || !vlog_has_target(s))
@@ -2272,7 +2307,8 @@ static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
          {
             const vlog_net_kind_t nk = vlog_subkind(d);
             if (nk != V_NET_NONE && nk != V_NET_WIRE && nk != V_NET_UWIRE
-                && nk != V_NET_SUPPLY0 && nk != V_NET_SUPPLY1) {
+                && nk != V_NET_SUPPLY0 && nk != V_NET_SUPPLY1
+                && nk != V_NET_TRI0 && nk != V_NET_TRI1) {
                blk_disqualify(bn, "tri/resolved net");
                return;
             }
@@ -2446,6 +2482,8 @@ static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
          break;
 
       case V_GATE_INST:
+         if (is_implicit_net_pull_gate(s))
+            break;
          if (!gate_inst_supported(s)) {
             blk_disqualify(bn, "unsupported gate");
             return;
@@ -2641,6 +2679,8 @@ static void record_parent_boundary_drivers(build_index_t *idx, blk_node_t *p)
       switch (vlog_kind(s)) {
       case V_ASSIGN:
       case V_GATE_INST:
+         if (is_implicit_net_pull_gate(s))
+            break;
          if (vlog_has_target(s))
             record_lhs_drivers(idx, p, vlog_target(s), s, NULL);
          break;
@@ -4270,16 +4310,27 @@ static void expr_self_type(flat_ctx_t *fc, blk_env_t *env, vlog_node_t e,
       return;
 
    case V_HIER_REF:
-      if (vlog_has_ref(e)) {
-         vlog_node_t d = canonical_decl(vlog_ref(e));
-         if (d != NULL && vlog_has_type(d)) {
-            *w_out = MAX(1u, vlog_size(vlog_type(d)));
-            *sg_out = vlog_is_signed(d);
-            return;
+      {
+         blk_node_t *tbn = resolve_hier_target(fc->idx, env->bn, e);
+         vlog_node_t d = find_target_decl(tbn, e);
+         if (d != NULL) {
+            uint32_t w = 1, md = 0;
+            int64_t mlo = 0;
+            bool sg = false, ts = false, im = false, mu = true;
+            if (decl_type_info(d, &w, &sg, &ts, &im, &md, &mlo, &mu) && !im) {
+               *w_out = w;
+               *sg_out = sg;
+               return;
+            }
+            if (vlog_has_type(d)) {
+               *w_out = MAX(1u, vlog_size(vlog_type(d)));
+               *sg_out = vlog_is_signed(d);
+               return;
+            }
          }
+         *w_out = 1;
+         *sg_out = false;
       }
-      *w_out = 1;
-      *sg_out = false;
       return;
 
    case V_BIT_SELECT:
@@ -5122,13 +5173,67 @@ static int32_t lower_expr(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
    case V_HIER_REF:
       {
          blk_node_t *tbn = resolve_hier_target(fc->idx, env->bn, e);
-         vlog_node_t tdecl = vlog_has_ref(e) ? canonical_decl(vlog_ref(e)) : NULL;
+         vlog_node_t tdecl = find_target_decl(tbn, e);
          if (tbn != NULL && tdecl != NULL) {
             blk_env_t *tenv = hash_get(fc->bn_to_env, tbn);
             if (tenv != NULL) {
                const int32_t nid = env_lookup_net(tenv, tdecl);
                if (nid >= 0) {
                   int32_t v = ssa_read_expr(fc, ssa, core_net_find(fc->r, nid));
+                  if (ctx_w > 0)
+                     v = emit_resize(fc, v, ctx_w,
+                                     ctx_signed && fc->r->verts.items[v].is_signed);
+                  return v;
+               }
+            }
+            else if (vlog_kind(tdecl) == V_NET_DECL
+                     || vlog_kind(tdecl) == V_VAR_DECL) {
+               // External read-only V_HIER_REF (e.g. glbl.GSR): deduplicate
+               // per (target_hier, target_decl) into a synthetic region input
+               ident_t decl_id = vlog_ident(tdecl);
+               int32_t syn_nid = -1;
+               for (unsigned i = 0; i < fc->r->ext_inputs.count; i++) {
+                  const core_ext_input_t *ei = &(fc->r->ext_inputs.items[i]);
+                  if (ei->target_hier == tbn->hier_name
+                      && ei->target_decl == decl_id) {
+                     syn_nid = fc->r->inputs.items[ei->in_idx];
+                     break;
+                  }
+               }
+               if (syn_nid < 0) {
+                  uint32_t w = 1, md = 0;
+                  int64_t mlo = 0;
+                  bool sg = false, ts = false, im = false, mu = true;
+                  if (decl_type_info(tdecl, &w, &sg, &ts, &im, &md, &mlo, &mu)
+                      && !im) {
+                     syn_nid = (int32_t)fc->r->nets.count;
+                     core_net_t snet = {
+                        .id           = syn_nid,
+                        .width        = w,
+                        .is_signed    = sg,
+                        .is_two_state = ts,
+                        .flags        = CORE_NET_INPUT,
+                        .block        = tbn->block,
+                        .decl         = tdecl,
+                        .hier_name    = ident_prefix(tbn->hier_name, decl_id, '.'),
+                        .alias_to     = -1,
+                        .driver_v     = -1,
+                        .init_v       = -1,
+                        .rd_vert      = -1,
+                     };
+                     APUSH(fc->r->nets, snet);
+                     const uint32_t in_idx = fc->r->inputs.count;
+                     APUSH(fc->r->inputs, syn_nid);
+                     APUSH(fc->r->input_ports, NULL);
+                     APUSH(fc->r->ext_inputs, ((core_ext_input_t){
+                        .in_idx      = in_idx,
+                        .target_hier = tbn->hier_name,
+                        .target_decl = decl_id,
+                     }));
+                  }
+               }
+               if (syn_nid >= 0) {
+                  int32_t v = ssa_read_expr(fc, ssa, syn_nid);
                   if (ctx_w > 0)
                      v = emit_resize(fc, v, ctx_w,
                                      ctx_signed && fc->r->verts.items[v].is_signed);
@@ -8313,10 +8418,17 @@ static void collapse_port_maps(flat_ctx_t *fc, blk_node_t *bn, bool is_root)
             const bool both_root_io =
                ((pnet->flags & (CORE_NET_INPUT | CORE_NET_OUTPUT)) != 0)
                && ((cnet->flags & (CORE_NET_INPUT | CORE_NET_OUTPUT)) != 0);
+            const bool either_tri_pull =
+               (pnet->decl != NULL && vlog_kind(pnet->decl) == V_NET_DECL
+                && (vlog_subkind(pnet->decl) == V_NET_TRI0
+                    || vlog_subkind(pnet->decl) == V_NET_TRI1))
+               || (cnet->decl != NULL && vlog_kind(cnet->decl) == V_NET_DECL
+                   && (vlog_subkind(cnet->decl) == V_NET_TRI0
+                       || vlog_subkind(cnet->decl) == V_NET_TRI1));
             if (!pnet->is_mem && !cnet->is_mem
                 && pnet->width == cnet->width
                 && pnet->is_two_state == cnet->is_two_state
-                && !both_root_io) {
+                && !both_root_io && !either_tri_pull) {
                // Always merge child into parent (or root IO stays representative)
                int32_t rep = pnid, sub = cnid;
                if ((cnet->flags & (CORE_NET_INPUT | CORE_NET_OUTPUT)) != 0) {
@@ -8900,7 +9012,8 @@ static void lower_block_body(flat_ctx_t *fc, blk_node_t *bn)
          break;
 
       case V_GATE_INST:
-         lower_gate_inst(fc, env, s);
+         if (!is_implicit_net_pull_gate(s))
+            lower_gate_inst(fc, env, s);
          break;
 
       case V_UDP_TABLE:
@@ -9687,6 +9800,30 @@ static core_region_t *flatten_region(build_index_t *idx, blk_node_t *root_bn,
 
    // 5. Assemble multi-slice continuous assigns into CONCAT/PART_INSERT
    assemble_slice_drivers(&fc);
+
+   // 5a. Apply IEEE 1800 pull-0/pull-1 semantics to single/zero-driver tri0/tri1
+   for (unsigned i = 0; i < r->nets.count; i++) {
+      core_net_t *net = &(r->nets.items[i]);
+      if (net->alias_to >= 0 || net->is_mem || net->decl == NULL
+          || vlog_kind(net->decl) != V_NET_DECL)
+         continue;
+      const vlog_net_kind_t nk = vlog_subkind(net->decl);
+      if (nk != V_NET_TRI0 && nk != V_NET_TRI1)
+         continue;
+      if (net->driver_v < 0) {
+         if (!(net->flags & CORE_NET_INPUT)) {
+            net->driver_v = (nk == V_NET_TRI0)
+               ? emit_const_fill(&fc, net->width, 0, 0)
+               : emit_const_fill(&fc, net->width, UINT64_MAX, 0);
+            net->flags |= CORE_NET_CONST;
+         }
+      }
+      else {
+         const core_op_t op = (nk == V_NET_TRI0) ? CORE_OP_TRI0 : CORE_OP_TRI1;
+         net->driver_v = emit_unary(&fc, op, net->driver_v, net->width,
+                                    net->is_signed);
+      }
+   }
 
    // 5b. Materialize exact 4-state multi-NBA pulse FFs feeding any always-@*
    emit_multi_nba_pulse_ffs(&fc);

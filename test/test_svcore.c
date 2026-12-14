@@ -4921,6 +4921,236 @@ START_TEST(test_svcore_cutout_child_and_persist)
 }
 END_TEST
 
+START_TEST(test_svcore_ext_hier_read_and_tri_pull)
+{
+   // Verify:
+   // 1. Read-only external V_HIER_REF (e.g. glbl_src.gsr) in an independent
+   //    top module is pulled into a core region as a deduplicated synthetic
+   //    input, working across separate -e / -r (.elab.mir) in 2s and 4s modes.
+   // 2. Single-driver and undriven tri0/tri1 nets resolve Z->0 / Z->1 while
+   //    preserving 0/1/X bit-for-bit across multi-bit vectors.
+   const char *src =
+      "module glbl_src;\n"
+      "  reg gsr;\n"
+      "  initial begin\n"
+      "    gsr = 1'b1;\n"
+      "    #4 gsr = 1'b0;\n"
+      "    #4 gsr = 1'bz;\n"
+      "    #4 gsr = 1'bx;\n"
+      "  end\n"
+      "endmodule\n"
+      "\n"
+      "module cell_with_gsr (\n"
+      "  input  logic [3:0] din,\n"
+      "  output logic [3:0] t0_out,\n"
+      "  output logic [3:0] t1_out,\n"
+      "  output logic       gsr_t0,\n"
+      "  output logic       gsr_t1,\n"
+      "  output logic       undrv_t0,\n"
+      "  output logic       undrv_t1\n"
+      ");\n"
+      "  tri0 [3:0] w0 = din;\n"
+      "  tri1 [3:0] w1 = din;\n"
+      "  tri0 g0 = glbl_src.gsr;\n"
+      "  tri1 g1 = glbl_src.gsr;\n"
+      "  tri0 u0;\n"
+      "  tri1 u1;\n"
+      "  assign t0_out   = w0;\n"
+      "  assign t1_out   = w1;\n"
+      "  assign gsr_t0   = g0;\n"
+      "  assign gsr_t1   = g1;\n"
+      "  assign undrv_t0 = u0;\n"
+      "  assign undrv_t1 = u1;\n"
+      "endmodule\n"
+      "\n"
+      "module dut_ext_tri (\n"
+      "  input  logic [3:0] din,\n"
+      "  output logic [3:0] t0_out,\n"
+      "  output logic [3:0] t1_out,\n"
+      "  output logic       gsr_t0,\n"
+      "  output logic       gsr_t1,\n"
+      "  output logic       gsr_t0_b,\n"
+      "  output logic       undrv_t0,\n"
+      "  output logic       undrv_t1\n"
+      ");\n"
+      "  wire [3:0] unused_t0, unused_t1;\n"
+      "  wire unused_g1, unused_u0, unused_u1;\n"
+      "  cell_with_gsr u_a (\n"
+      "    .din(din), .t0_out(t0_out), .t1_out(t1_out),\n"
+      "    .gsr_t0(gsr_t0), .gsr_t1(gsr_t1),\n"
+      "    .undrv_t0(undrv_t0), .undrv_t1(undrv_t1)\n"
+      "  );\n"
+      "  // Second cell referencing the same glbl_src.gsr tests deduplication\n"
+      "  cell_with_gsr u_b (\n"
+      "    .din(din), .t0_out(unused_t0), .t1_out(unused_t1),\n"
+      "    .gsr_t0(gsr_t0_b), .gsr_t1(unused_g1),\n"
+      "    .undrv_t0(unused_u0), .undrv_t1(unused_u1)\n"
+      "  );\n"
+      "endmodule\n"
+      "\n"
+      "module tb_ext_tri;\n"
+      "  logic [3:0] din = 4'b01xz;\n"
+      "  wire  [3:0] t0_out, t1_out;\n"
+      "  wire        gsr_t0, gsr_t1, gsr_t0_b, undrv_t0, undrv_t1;\n"
+      "  logic [7:0] err_cnt = 8'h00;\n"
+      "  logic       done = 1'b0;\n"
+      "\n"
+      "  dut_ext_tri u_dut (\n"
+      "    .din(din), .t0_out(t0_out), .t1_out(t1_out),\n"
+      "    .gsr_t0(gsr_t0), .gsr_t1(gsr_t1), .gsr_t0_b(gsr_t0_b),\n"
+      "    .undrv_t0(undrv_t0), .undrv_t1(undrv_t1)\n"
+      "  );\n"
+      "\n"
+      "  initial begin\n"
+      "    #2;\n"
+      "    // din = 4'b01xz -> tri0 = 4'b01x0, tri1 = 4'b01x1; gsr = 1'b1\n"
+      "    if (t0_out !== 4'b01x0) err_cnt = err_cnt + 1;\n"
+      "    if (t1_out !== 4'b01x1) err_cnt = err_cnt + 1;\n"
+      "    if (gsr_t0 !== 1'b1 || gsr_t1 !== 1'b1 || gsr_t0_b !== 1'b1) err_cnt = err_cnt + 1;\n"
+      "    if (undrv_t0 !== 1'b0 || undrv_t1 !== 1'b1) err_cnt = err_cnt + 1;\n"
+      "    #4; // t=6: gsr = 1'b0\n"
+      "    din = 4'bzx10;\n"
+      "    #1;\n"
+      "    if (t0_out !== 4'b0x10) err_cnt = err_cnt + 1;\n"
+      "    if (t1_out !== 4'b1x10) err_cnt = err_cnt + 1;\n"
+      "    if (gsr_t0 !== 1'b0 || gsr_t1 !== 1'b0 || gsr_t0_b !== 1'b0) err_cnt = err_cnt + 1;\n"
+      "    #3; // t=10: gsr = 1'bz -> tri0=0, tri1=1\n"
+      "    if (gsr_t0 !== 1'b0 || gsr_t1 !== 1'b1 || gsr_t0_b !== 1'b0) err_cnt = err_cnt + 1;\n"
+      "    #4; // t=14: gsr = 1'bx -> tri0=x, tri1=x\n"
+      "    if (gsr_t0 !== 1'bx || gsr_t1 !== 1'bx || gsr_t0_b !== 1'bx) err_cnt = err_cnt + 1;\n"
+      "    done = 1'b1;\n"
+      "    #1 $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast = opt_get_int(OPT_ISLAND_FAST);
+   const char *saved_elab_mir = getenv("NVC_ELAB_MIR");
+   char *saved_mir_copy LOCAL =
+      saved_elab_mir != NULL ? xstrdup(saved_elab_mir) : NULL;
+   const char *saved_4s = getenv("NVC_SV_CORE_4S");
+   char *saved_4s_copy LOCAL =
+      saved_4s != NULL ? xstrdup(saved_4s) : NULL;
+   unsetenv("NVC_ELAB_MIR");
+   unsetenv("NVC_SV_CORE_4S");
+
+   char workdir[128], libspec[160];
+   checked_sprintf(workdir, sizeof(workdir), "svcore_ext_tri_%d", (int)getpid());
+   checked_sprintf(libspec, sizeof(libspec), "COREWORK:%s", workdir);
+
+   lib_t saved_work = lib_work();
+   lib_t wlib = lib_new(libspec);
+   lib_set_work(wlib);
+
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+   opt_set_int(OPT_ISLAND_FAST, 1);
+
+   mir_context_t *mc0 = mir_context_new();
+   unit_registry_t *ur0 = unit_registry_new(mc0);
+   jit_t *j0 = jit_new(ur0, mc0);
+   rt_model_t *m0 = model_new(j0, NULL);
+
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, strlen(src), loc_file_ref("test_ext_tri.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t glbl_v = NULL, top_v = NULL;
+   for (;;) {
+      vlog_node_t vm = vlog_parse();
+      if (vm == NULL)
+         break;
+      lib_put_vlog(wlib, vm);
+      vlog_check(vm);
+      vlog_simp(vm);
+      if (glbl_v == NULL)
+         glbl_v = vm;
+      top_v = vm;
+   }
+   ck_assert_ptr_nonnull(glbl_v);
+   ck_assert_ptr_nonnull(top_v);
+   fail_if_errors();
+   lib_save(wlib);
+
+   // Elaborate tb BEFORE glbl_src (matching Vivado `testbench glbl` order!)
+   object_t *tops[2] = { vlog_to_object(top_v), vlog_to_object(glbl_v) };
+   tree_t e = elab(tops, 2, j0, ur0, mc0, NULL, NULL, m0);
+   ck_assert_ptr_nonnull(e);
+   fail_if_errors();
+
+   core_design_t *d0 = svcore_get_design();
+   ck_assert_ptr_nonnull(d0);
+   ck_assert_uint_eq(d0->regions.count, 1);
+   core_region_t *r0 = d0->regions.items[0];
+   ck_assert(svcore_region_is_active(r0));
+   ck_assert_uint_eq(r0->ext_inputs.count, 1);   // Deduplicated glbl_src.gsr
+
+   lib_put(wlib, e);
+   lib_save(wlib);
+   ck_assert(mir_persist_write(wlib, e, mc0));
+
+   model_free(m0);
+   jit_free(j0);
+   unit_registry_free(ur0);
+   mir_context_free(mc0);
+   vlog_lower_forget_context();
+   svcore_reset();
+
+   for (int pass = 0; pass < 2; pass++) {
+      if (pass == 0)
+         unsetenv("NVC_SV_CORE_4S");
+      else
+         setenv("NVC_SV_CORE_4S", "1", 1);
+
+      mir_context_t *mc1 = mir_context_new();
+      unit_registry_t *ur1 = unit_registry_new(mc1);
+      jit_t *j1 = jit_new(ur1, mc1);
+      vpi_context_t *vpi1 = vpi_context_new();
+      rt_model_t *m1 = model_new(j1, NULL);
+
+      reheat(e, ur1, mc1, NULL, m1);
+      fail_if_errors();
+
+      mir_persist_stats_t pstats = {};
+      mir_persist_get_stats(mc1, &pstats);
+      ck_assert(pstats.loaded);
+
+      vpi_context_initialise(vpi1, e, m1, j1, 0, NULL);
+      model_reset(m1);
+      model_run(m1, UINT64_MAX);
+      fail_if_errors();
+
+      tree_t top_blk = tree_stmt(e, 0);
+      ck_assert_uint_eq(read_u8_signal(m1, top_blk, "done"), 1);
+      ck_assert_uint_eq(read_u8_signal(m1, top_blk, "err_cnt"), 0);
+
+      model_free(m1);
+      vpi_context_free(vpi1);
+      jit_free(j1);
+      unit_registry_free(ur1);
+      mir_context_free(mc1);
+      vlog_lower_forget_context();
+      svcore_reset();
+   }
+
+   lib_set_work(saved_work);
+   lib_destroy(wlib);
+   lib_free(wlib);
+
+   if (saved_mir_copy != NULL)
+      setenv("NVC_ELAB_MIR", saved_mir_copy, 1);
+   else
+      unsetenv("NVC_ELAB_MIR");
+   if (saved_4s_copy != NULL)
+      setenv("NVC_SV_CORE_4S", saved_4s_copy, 1);
+   else
+      unsetenv("NVC_SV_CORE_4S");
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -4961,6 +5191,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_mixed_slices_glitch_and_blocking_clk);
    tcase_add_test(tc, test_svcore_explicit_sens_unpacked_and_skip_opaque);
    tcase_add_test(tc, test_svcore_cutout_child_and_persist);
+   tcase_add_test(tc, test_svcore_ext_hier_read_and_tri_pull);
    suite_add_tcase(s, tc);
 
    return s;

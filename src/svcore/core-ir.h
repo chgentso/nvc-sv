@@ -55,6 +55,8 @@ typedef enum {
    CORE_OP_LNOT,
    CORE_OP_NEG,
    CORE_OP_COERCE_2S,
+   CORE_OP_TRI0,
+   CORE_OP_TRI1,
    CORE_OP_RED_AND,
    CORE_OP_RED_OR,
    CORE_OP_RED_XOR,
@@ -304,6 +306,12 @@ typedef struct {
 } core_passthrough_t;
 
 typedef struct {
+   uint32_t    in_idx;       // Index into r->inputs
+   ident_t     target_hier;  // Target block hier name (e.g. LIB.glbl)
+   ident_t     target_decl;  // Target signal/var decl name (e.g. GSR)
+} core_ext_input_t;
+
+typedef struct {
    int32_t          id;
    tree_t           root_block;
    ident_t          root_name;
@@ -329,6 +337,7 @@ typedef struct {
    A(core_cutout_t) cutouts;       // Ineligible child instances cut out as boundaries
    A(tree_t)        cutout_shells; // Absorbed intermediate blocks above any cut-out
    A(core_passthrough_t) passthroughs; // Root port slices aliased into cut-out children
+   A(core_ext_input_t)   ext_inputs;   // External V_HIER_REF read inputs
 
    // Stats populated during flattening
    uint32_t         n_collapsed_nets;

@@ -14524,6 +14524,66 @@ void watch_set_inline_svcore(rt_watch_t *w, bool enable)
       w->inline_svcore_input = enable;
 }
 
+static rt_scope_t *find_scope_by_hier_ident(rt_scope_t *s, ident_t target)
+{
+   if (s == NULL)
+      return NULL;
+   if (s->where != NULL && tree_kind(s->where) == T_BLOCK
+       && tree_decls(s->where) > 0) {
+      tree_t h = tree_decl(s->where, 0);
+      if (tree_kind(h) == T_HIER && tree_ident(h) == target)
+         return s;
+   }
+   for (unsigned i = 0; i < s->children.count; i++) {
+      rt_scope_t *found = find_scope_by_hier_ident(s->children.items[i], target);
+      if (found != NULL)
+         return found;
+   }
+   return NULL;
+}
+
+bool rt_svcore_lookup_hier_sig(rt_model_t *m, const char *block_hier,
+                               const char *decl_name,
+                               rt_signal_t **sig_out, int32_t *off_out)
+{
+   if (m == NULL || m->root == NULL || block_hier == NULL || decl_name == NULL)
+      return false;
+
+   rt_scope_t *s = find_scope_by_hier_ident(m->root, ident_new(block_hier));
+   if (s == NULL || s->where == NULL)
+      return false;
+
+   void *ctx = *mptr_get(s->privdata);
+   if (ctx == NULL)
+      return false;
+
+   tree_t h = tree_decl(s->where, 0);
+   jit_handle_t handle = jit_compile(m->jit, tree_ident2(h));
+   if (handle == JIT_HANDLE_INVALID)
+      return false;
+
+   void *ptr = jit_get_frame_var(m->jit, handle, ctx, ident_new(decl_name));
+   if (ptr == NULL)
+      return false;
+
+   typedef struct {
+      sig_shared_t *shared;
+      int32_t       offset;
+   } sig_slot_t;
+
+   const sig_slot_t *slot = ptr;
+   if (slot->shared == NULL)
+      return false;
+
+   rt_signal_t *sig = container_of(slot->shared, rt_signal_t, shared);
+   if (unlikely(sig->shared.flags & SIG_F_ISLAND))
+      rt_island_on_observer_attached(m, sig);
+
+   *sig_out = sig;
+   *off_out = slot->offset;
+   return true;
+}
+
 void model_svsim_init_event(rt_model_t *m, rt_signal_t *s, uint32_t offset,
                             int32_t count)
 {
