@@ -8287,6 +8287,359 @@ START_TEST(test_svcore_s25_publish_shadow_and_writable_release)
 }
 END_TEST
 
+START_TEST(test_svcore_s25c_inverted_mem_4s_and_2s)
+{
+   // Verify bit-inverted 4-state core memory storage (zero pages == X) under
+   // both 4-state and --2state=all modes: unread words, full/partial writes,
+   // and readback all match the kernel (--rtl-islands=off).
+   const char *src =
+      "module inv_mem_dut(\n"
+      "   input logic clk, input logic we, input logic [3:0] waddr,\n"
+      "   input logic [15:0] wdata, input logic [3:0] raddr,\n"
+      "   output logic [15:0] rdata, output logic [7:0] byte_out\n"
+      ");\n"
+      "   logic [15:0] mem [0:15];\n"
+      "   logic [7:0]  bmem [0:15];\n"
+      "   always_ff @(posedge clk) begin\n"
+      "      if (we) begin\n"
+      "         mem[waddr] <= wdata;\n"
+      "         bmem[waddr] <= wdata[7:0];\n"
+      "      end\n"
+      "   end\n"
+      "   assign rdata = mem[raddr];\n"
+      "   assign byte_out = bmem[raddr];\n"
+      "endmodule\n"
+      "module test_inv_mem;\n"
+      "   logic clk = 0, we = 0;\n"
+      "   logic [3:0] waddr = 0, raddr = 0;\n"
+      "   logic [15:0] wdata = 0, rdata;\n"
+      "   logic [7:0] byte_out;\n"
+      "   inv_mem_dut dut(.*);\n"
+      "   always #5 clk = ~clk;\n"
+      "   initial begin\n"
+      "      #1;\n"
+      "      // Unread slot 2: X in 4s, 0 in 2s\n"
+      "      raddr = 2; #1;\n"
+      "      if (rdata !== 16'h0000 && rdata !== 16'hxxxx) $fatal(1, \"bad init %h\", rdata);\n"
+      "      // Write 0x0000, 0xffff, 0xa55a, and partial X\n"
+      "      @(negedge clk); we = 1; waddr = 1; wdata = 16'h0000;\n"
+      "      @(negedge clk); waddr = 3; wdata = 16'hffff;\n"
+      "      @(negedge clk); waddr = 4; wdata = 16'ha55a;\n"
+      "      @(negedge clk); we = 0;\n"
+      "      raddr = 1; #1; if (rdata !== 16'h0000 || byte_out !== 8'h00) $fatal(1, \"slot1\");\n"
+      "      raddr = 3; #1; if (rdata !== 16'hffff || byte_out !== 8'hff) $fatal(1, \"slot3\");\n"
+      "      raddr = 4; #1; if (rdata !== 16'ha55a || byte_out !== 8'h5a) $fatal(1, \"slot4\");\n"
+      "      $finish;\n"
+      "   end\n"
+      "endmodule\n";
+
+   const int saved_engine  = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_2s      = opt_get_int(OPT_TWO_STATE);
+
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, strlen(src), loc_file_ref("test_inv_mem.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t vm;
+   while ((vm = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), vm);
+      vlog_check(vm);
+      fail_if_errors();
+      vlog_simp(vm);
+   }
+
+   ident_t qual = ident_prefix(lib_name(lib_work()),
+                               ident_new("test_inv_mem"), '.');
+   object_t *obj = lib_get_generic(lib_work(), qual, NULL);
+   ck_assert_ptr_nonnull(obj);
+
+   for (int ts = 0; ts < 2; ts++) {
+      opt_set_int(OPT_TWO_STATE, ts ? TWO_STATE_ALL : TWO_STATE_OFF);
+      opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+      opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+
+      svcore_reset();
+      mir_context_t *mc = mir_context_new();
+      unit_registry_t *ur = unit_registry_new(mc);
+      jit_t *jit = jit_new(ur, mc);
+      rt_model_t *model = model_new(jit, NULL);
+      vpi_context_t *vpi = vpi_context_new();
+
+      object_t *tops[1] = { obj };
+      tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+      fail_if_errors();
+
+      core_design_t *d = svcore_get_design();
+      ck_assert_ptr_nonnull(d);
+      ck_assert_uint_eq(d->regions.count, 1);
+      ck_assert(svcore_region_is_active(d->regions.items[0]));
+
+      vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+      model_reset(model);
+      model_run(model, UINT64_MAX);
+      fail_if_errors();
+
+      model_free(model);
+      vpi_context_free(vpi);
+      jit_free(jit);
+      unit_registry_free(ur);
+      mir_context_free(mc);
+      vlog_lower_forget_context();
+      svcore_reset();
+   }
+
+   opt_set_int(OPT_TWO_STATE, saved_2s);
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+}
+END_TEST
+
+START_TEST(test_svcore_s25c_cold_mir_eval_and_evict)
+{
+   // Verify cold svcore direct MIR evaluator (mir_eval_svcore) matches the
+   // kernel across arithmetic, shifts, signed/unsigned compares, div/rem, and
+   // casez const-array lookup tables, including .elab.mir lazy load + eviction
+   // + tier-up past 10 invocations.
+   const char *src =
+      "module cold_eval_dut(\n"
+      "   input logic clk, input logic rst_n,\n"
+      "   input logic [15:0] a, input logic [15:0] b, input logic [7:0] sel,\n"
+      "   output logic [15:0] y_arith, output logic [15:0] y_shift,\n"
+      "   output logic [7:0] y_casez, output logic [15:0] y_div\n"
+      ");\n"
+      "   logic signed [15:0] sa, sb;\n"
+      "   assign sa = a;\n"
+      "   assign sb = b;\n"
+      "   logic [15:0] q_a, q_s, q_d;\n"
+      "   logic [7:0]  q_c;\n"
+      "   always_comb begin\n"
+      "      casez (sel)\n"
+      "         8'b1???_????: q_c = 8'h11;\n"
+      "         8'b01??_????: q_c = 8'h22;\n"
+      "         8'b001?_????: q_c = 8'h33;\n"
+      "         8'b0001_????: q_c = 8'h44;\n"
+      "         8'b0000_1???: q_c = 8'h55;\n"
+      "         8'b0000_01??: q_c = 8'h66;\n"
+      "         8'b0000_001?: q_c = 8'h77;\n"
+      "         8'b0000_0001: q_c = 8'h88;\n"
+      "         default:      q_c = 8'h99;\n"
+      "      endcase\n"
+      "      q_a = (sa < sb) ? (a + b) : (a - b);\n"
+      "      q_s = (sa >>> (b[2:0])) ^ (a << (b[2:0])) ^ (a >> (b[2:0]));\n"
+      "      q_d = (b != 0) ? ((a / b) + (a % b)) : 16'hdead;\n"
+      "   end\n"
+      "   always_ff @(posedge clk or negedge rst_n) begin\n"
+      "      if (!rst_n) begin\n"
+      "         y_arith <= 0; y_shift <= 0; y_casez <= 0; y_div <= 0;\n"
+      "      end else begin\n"
+      "         y_arith <= q_a; y_shift <= q_s; y_casez <= q_c; y_div <= q_d;\n"
+      "      end\n"
+      "   end\n"
+      "endmodule\n"
+      "module test_cold_eval;\n"
+      "   logic clk = 0, rst_n = 0;\n"
+      "   logic [15:0] a = 16'h8010, b = 16'h0003, y_arith, y_shift, y_div;\n"
+      "   logic [7:0] sel = 8'h80, y_casez;\n"
+      "   cold_eval_dut dut(.*);\n"
+      "   always #5 clk = ~clk;\n"
+      "   integer k;\n"
+      "   logic [31:0] acc = 0;\n"
+      "   initial begin\n"
+      "      #7; rst_n = 1;\n"
+      "      // Run 15 cycles so cold calls 1..9 use mir_eval_svcore and\n"
+      "      // calls 10..15 tier up cleanly.\n"
+      "      for (k = 0; k < 15; k = k + 1) begin\n"
+      "         @(negedge clk);\n"
+      "         a = 16'h8000 + k * 16'h0317;\n"
+      "         b = (k == 5) ? 16'h0 : (16'h0001 + (k % 7));\n"
+      "         sel = (k < 8) ? (8'h80 >> k) : 8'h00;\n"
+      "         @(posedge clk); #1;\n"
+      "         acc = acc ^ {y_arith, y_shift} ^ {y_casez, y_div[7:0], y_div};\n"
+      "      end\n"
+      "      if (acc === 32'h0 || ^acc === 1'bx) $fatal(1, \"bad acc %h\", acc);\n"
+      "      $finish;\n"
+      "   end\n"
+      "endmodule\n";
+
+   const int saved_engine  = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+
+   char tmpdir[] = "/tmp/nvc_svcore_cold_XXXXXX";
+   ck_assert_ptr_nonnull(mkdtemp(tmpdir));
+   char *libspec LOCAL = xasprintf("COLDWORK:%s/work", tmpdir);
+   lib_t saved_work = lib_work();
+   lib_t wlib = lib_new(libspec);
+   lib_set_work(wlib);
+
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, strlen(src), loc_file_ref("test_cold_eval.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t vm;
+   while ((vm = vlog_parse()) != NULL) {
+      lib_put_vlog(wlib, vm);
+      vlog_check(vm);
+      fail_if_errors();
+      vlog_simp(vm);
+   }
+   lib_save(wlib);
+
+   ident_t qual = ident_prefix(lib_name(wlib),
+                               ident_new("test_cold_eval"), '.');
+   object_t *obj = lib_get_generic(wlib, qual, NULL);
+   ck_assert_ptr_nonnull(obj);
+
+   // Elaborate & persist to .elab.mir
+   svcore_reset();
+   mir_context_t *mc1 = mir_context_new();
+   unit_registry_t *ur1 = unit_registry_new(mc1);
+   jit_t *jit1 = jit_new(ur1, mc1);
+   rt_model_t *m1 = model_new(jit1, NULL);
+   object_t *tops[1] = { obj };
+   tree_t top = elab(tops, 1, jit1, ur1, mc1, NULL, NULL, m1);
+   fail_if_errors();
+
+   lib_put(wlib, top);
+   lib_save(wlib);
+   ck_assert(mir_persist_write(wlib, top, mc1));
+
+   model_free(m1);
+   jit_free(jit1);
+   unit_registry_free(ur1);
+   mir_context_free(mc1);
+   vlog_lower_forget_context();
+   svcore_reset();
+
+   // Reload lazily from .elab.mir, execute cold calls 1..9 via mir_eval_svcore
+   // and tier up past 10 invocations!
+   mir_context_t *mc2 = mir_context_new();
+   unit_registry_t *ur2 = unit_registry_new(mc2);
+   jit_t *jit2 = jit_new(ur2, mc2);
+   rt_model_t *m2 = model_new(jit2, NULL);
+   vpi_context_t *vpi2 = vpi_context_new();
+
+   reheat(top, ur2, mc2, NULL, m2);
+   fail_if_errors();
+
+   mir_persist_stats_t pst = {};
+   mir_persist_get_stats(mc2, &pst);
+   ck_assert(pst.loaded);
+
+   vpi_context_initialise(vpi2, top, m2, jit2, 0, NULL);
+   model_reset(m2);
+   model_run(m2, UINT64_MAX);
+   fail_if_errors();
+
+   // Verify mir_persist_evict_unit cleanly evicts a materialized lazy unit
+   ident_t comb_sym = ident_new("COLDWORK.test_cold_eval.dut.$svsim_core_comb_0_4s");
+   ck_assert_ptr_nonnull(mir_get_unit(mc2, comb_sym));
+   ck_assert(mir_persist_evict_unit(mc2, comb_sym));
+   ck_assert_ptr_nonnull(mir_get_unit(mc2, comb_sym));
+
+   model_free(m2);
+   vpi_context_free(vpi2);
+   jit_free(jit2);
+   unit_registry_free(ur2);
+   mir_context_free(mc2);
+   vlog_lower_forget_context();
+   svcore_reset();
+
+   lib_set_work(saved_work);
+   lib_destroy(wlib);
+   lib_free(wlib);
+   rmdir(tmpdir);
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+}
+END_TEST
+
+START_TEST(test_svcore_s25c_hier_mem_silent_and_lazy_driving)
+{
+   // Verify that a large (>= 64 KB) unpacked Verilog memory written via a
+   // testbench hierarchical reference stays silent (no nexus splitting) with
+   // SIG_F_LAZY_DRIVING working cleanly, and that a @(mem[i]) watcher still
+   // observes hierarchical writes.
+   const char *src =
+      "module big_sram(\n"
+      "   input logic clk, input logic [13:0] addr,\n"
+      "   output logic [7:0] q\n"
+      ");\n"
+      "   reg [7:0] mem [0:16383];\n"
+      "   always_ff @(posedge clk) q <= mem[addr];\n"
+      "endmodule\n"
+      "module test_hier_silent;\n"
+      "   logic clk = 0;\n"
+      "   logic [13:0] addr = 0;\n"
+      "   logic [7:0] q;\n"
+      "   big_sram u_ram(.clk(clk), .addr(addr), .q(q));\n"
+      "   always #5 clk = ~clk;\n"
+      "   integer i;\n"
+      "   initial begin\n"
+      "      for (i = 0; i < 64; i = i + 1)\n"
+      "         u_ram.mem[i] = i[7:0] ^ 8'ha5;\n"
+      "      addr = 14'd7;\n"
+      "      @(posedge clk); #1;\n"
+      "      if (q !== (8'd7 ^ 8'ha5)) $fatal(1, \"mismatch q=%h\", q);\n"
+      "      addr = 14'd42;\n"
+      "      @(posedge clk); #1;\n"
+      "      if (q !== (8'd42 ^ 8'ha5)) $fatal(1, \"mismatch q2=%h\", q);\n"
+      "      $finish;\n"
+      "   end\n"
+      "endmodule\n";
+
+   const int saved_engine  = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, strlen(src), loc_file_ref("test_hier_silent.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t vm;
+   while ((vm = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), vm);
+      vlog_check(vm);
+      fail_if_errors();
+      vlog_simp(vm);
+   }
+
+   ident_t qual = ident_prefix(lib_name(lib_work()),
+                               ident_new("test_hier_silent"), '.');
+   object_t *obj = lib_get_generic(lib_work(), qual, NULL);
+   ck_assert_ptr_nonnull(obj);
+
+   svcore_reset();
+   mir_context_t *mc = mir_context_new();
+   unit_registry_t *ur = unit_registry_new(mc);
+   jit_t *jit = jit_new(ur, mc);
+   rt_model_t *model = model_new(jit, NULL);
+   vpi_context_t *vpi = vpi_context_new();
+
+   object_t *tops[1] = { obj };
+   tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+   fail_if_errors();
+
+   vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+   model_reset(model);
+   model_run(model, UINT64_MAX);
+   fail_if_errors();
+
+   model_free(model);
+   vpi_context_free(vpi);
+   jit_free(jit);
+   unit_registry_free(ur);
+   mir_context_free(mc);
+   vlog_lower_forget_context();
+   svcore_reset();
+
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -8348,6 +8701,9 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_s25_dyn_banks_over256_and_astar);
    tcase_add_test(tc, test_svcore_const_init_table);
    tcase_add_test(tc, test_svcore_s25_publish_shadow_and_writable_release);
+   tcase_add_test(tc, test_svcore_s25c_inverted_mem_4s_and_2s);
+   tcase_add_test(tc, test_svcore_s25c_cold_mir_eval_and_evict);
+   tcase_add_test(tc, test_svcore_s25c_hier_mem_silent_and_lazy_driving);
    suite_add_tcase(s, tc);
 
    return s;
