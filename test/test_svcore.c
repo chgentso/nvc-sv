@@ -1919,7 +1919,8 @@ START_TEST(test_svcore_clk_cone_and_dynamic_changed)
    ck_assert_int_ge(y_out, 0);
    ck_assert_uint_eq(s->out_prod_kind[y_out], CORE_PROD_STEP);
    const uint32_t y_step = s->out_prod_idx[y_out];
-   ck_assert(!core_smask_test(s->in_dirty_steps[clk_in], y_step));
+   ck_assert(!core_smask_test(s->in_dirty_steps + (size_t)clk_in * s->step_mask_words,
+                              y_step, s->step_mask_words));
 
    // Verify dynamic changed bit (bit 1) on comb _2s: changes once, then 0 on repeat
    uint64_t *sa = xcalloc_array(MAX(1u, s->n_state_words), sizeof(uint64_t));
@@ -5780,6 +5781,169 @@ START_TEST(test_svcore_assign_patterns)
 }
 END_TEST
 
+START_TEST(test_svcore_dynamic_step_mask_over256)
+{
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast = opt_get_int(OPT_ISLAND_FAST);
+
+   // 270 chained latch stages force >= 270 topological steps (step_mask_words >= 5 > 4)
+   const char *src =
+      "module lstage (input logic en, input logic d, output logic q);\n"
+      "  always_latch if (en) q = d;\n"
+      "endmodule\n"
+      "module big_step_dut (\n"
+      "  input  logic en,\n"
+      "  input  logic din,\n"
+      "  output logic dout\n"
+      ");\n"
+      "  logic [270:0] w;\n"
+      "  assign w[0] = din;\n"
+      "  genvar i;\n"
+      "  generate\n"
+      "    for (i = 0; i < 270; i = i + 1) begin : st\n"
+      "      lstage u(.en(en), .d(w[i]), .q(w[i+1]));\n"
+      "    end\n"
+      "  endgenerate\n"
+      "  assign dout = w[270];\n"
+      "endmodule\n"
+      "module tb_big_step;\n"
+      "  logic en = 0, din = 0;\n"
+      "  logic dout;\n"
+      "  logic [7:0] done = 0, err_cnt = 0;\n"
+      "  big_step_dut dut(.en(en), .din(din), .dout(dout));\n"
+      "  initial begin\n"
+      "    #5; en = 1; din = 1; #5;\n"
+      "    if (dout !== 1'b1) err_cnt = err_cnt + 1;\n"
+      "    en = 0; din = 0; #5;\n"
+      "    if (dout !== 1'b1) err_cnt = err_cnt + 1;\n"
+      "    en = 1; #5;\n"
+      "    if (dout !== 1'b0) err_cnt = err_cnt + 1;\n"
+      "    done = 1;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   const char *saved_mir = getenv("NVC_ELAB_MIR");
+   char *saved_mir_copy LOCAL = saved_mir ? xstrdup(saved_mir) : NULL;
+   setenv("NVC_ELAB_MIR", "1", 1);
+
+   char workdir[128], libspec[160];
+   checked_sprintf(workdir, sizeof(workdir), "svcore_big_step_%d", (int)getpid());
+   checked_sprintf(libspec, sizeof(libspec), "COREWORK:%s", workdir);
+
+   lib_t saved_work = lib_work();
+   lib_t wlib = lib_new(libspec);
+   lib_set_work(wlib);
+
+   input_from_buffer(src, strlen(src), loc_file_ref("test_big_step.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t top_v = NULL;
+   for (;;) {
+      vlog_node_t vm = vlog_parse();
+      if (vm == NULL)
+         break;
+      lib_put_vlog(wlib, vm);
+      vlog_check(vm);
+      fail_if_errors();
+      vlog_simp(vm);
+      top_v = vm;
+   }
+   ck_assert_ptr_nonnull(top_v);
+   lib_save(wlib);
+
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+   opt_set_int(OPT_ISLAND_FAST, 1);
+
+   svcore_reset();
+   mir_context_t *mc = mir_context_new();
+   unit_registry_t *ur = unit_registry_new(mc);
+   jit_t *jit = jit_new(ur, mc);
+   rt_model_t *model = model_new(jit, NULL);
+   vpi_context_t *vpi = vpi_context_new();
+
+   object_t *tops[1] = { vlog_to_object(top_v) };
+   tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+   fail_if_errors();
+   ck_assert_ptr_nonnull(top);
+
+   core_design_t *cd = svcore_get_design();
+   ck_assert_ptr_nonnull(cd);
+   ck_assert_uint_eq(cd->regions.count, 1);
+   core_region_t *r = cd->regions.items[0];
+   ck_assert(svcore_region_is_active(r));
+   ck_assert(r->sched->step_gating_ok);
+   ck_assert_uint_ge(r->sched->steps.count, 270);
+   ck_assert_uint_gt(r->sched->step_mask_words, CORE_STEP_MASK_INLINE_WORDS);
+
+   // Persist elaborated unit + MIR right after elab (before JIT frees MIR units)
+   lib_put(wlib, top);
+   lib_save(wlib);
+   ck_assert(mir_persist_write(wlib, top, mc));
+
+   vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+   model_reset(model);
+   model_run(model, UINT64_MAX);
+   fail_if_errors();
+
+   tree_t top_blk = tree_stmt(top, 0);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "done"), 1);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "err_cnt"), 0);
+
+   model_free(model);
+   vpi_context_free(vpi);
+   jit_free(jit);
+   unit_registry_free(ur);
+   mir_context_free(mc);
+   vlog_lower_forget_context();
+   svcore_reset();
+
+   // Pass 2: reload persisted .elab.mir with >256 step-mask descriptor
+   mir_context_t *mc2 = mir_context_new();
+   unit_registry_t *ur2 = unit_registry_new(mc2);
+   jit_t *jit2 = jit_new(ur2, mc2);
+   rt_model_t *model2 = model_new(jit2, NULL);
+   vpi_context_t *vpi2 = vpi_context_new();
+
+   reheat(top, ur2, mc2, NULL, model2);
+   fail_if_errors();
+
+   mir_persist_stats_t pstats = {};
+   mir_persist_get_stats(mc2, &pstats);
+   ck_assert(pstats.loaded);
+
+   vpi_context_initialise(vpi2, top, model2, jit2, 0, NULL);
+   model_reset(model2);
+   model_run(model2, UINT64_MAX);
+   fail_if_errors();
+
+   tree_t top_blk2 = tree_stmt(top, 0);
+   ck_assert_uint_eq(read_u8_signal(model2, top_blk2, "done"), 1);
+   ck_assert_uint_eq(read_u8_signal(model2, top_blk2, "err_cnt"), 0);
+
+   model_free(model2);
+   vpi_context_free(vpi2);
+   jit_free(jit2);
+   unit_registry_free(ur2);
+   mir_context_free(mc2);
+   vlog_lower_forget_context();
+   svcore_reset();
+
+   lib_set_work(saved_work);
+   lib_destroy(wlib);
+   lib_free(wlib);
+
+   if (saved_mir_copy != NULL)
+      setenv("NVC_ELAB_MIR", saved_mir_copy, 1);
+   else
+      unsetenv("NVC_ELAB_MIR");
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -5826,6 +5990,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_comb_slice_write_trees);
    tcase_add_test(tc, test_svcore_const_exp_and_array_queries);
    tcase_add_test(tc, test_svcore_assign_patterns);
+   tcase_add_test(tc, test_svcore_dynamic_step_mask_over256);
    suite_add_tcase(s, tc);
 
    return s;
