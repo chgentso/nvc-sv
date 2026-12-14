@@ -13063,9 +13063,11 @@ static mir_value_t vlog_lower_with_context_1(vlog_gen_t *g, vlog_node_t v,
          mir_value_t res = vlog_lower_sys_fcall(g, v);
          if (!mir_is_null(context) && mir_is_vector(g->mu, res)) {
             mir_class_t c = mir_get_class(g->mu, context);
+            mir_type_t rt = mir_get_type(g->mu, res);
             if ((c == MIR_TYPE_VEC2 || c == MIR_TYPE_VEC4)
-                && mir_get_size(g->mu, context)
-                   > mir_get_size(g->mu, mir_get_type(g->mu, res)))
+                && (mir_get_size(g->mu, context) > mir_get_size(g->mu, rt)
+                    || (!mir_get_signed(g->mu, context)
+                        && mir_get_signed(g->mu, rt))))
                return vlog_widen_vector(g, res, context);
          }
          return res;

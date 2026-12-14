@@ -1802,8 +1802,8 @@ void __nvc_vec4op(jit_vec_op_t op, jit_anchor_t *anchor, jit_scalar_t *args,
             for (int i = 0; i < nwords; i++) {
                const uint64_t diff =
                   (atrue[i] ^ afalse[i]) | (btrue[i] ^ bfalse[i]);
-               aresult[i] = atrue[i] | diff;
                bresult[i] = btrue[i] | bfalse[i] | diff;
+               aresult[i] = atrue[i] | bresult[i];
             }
          }
 

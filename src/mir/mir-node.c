@@ -2193,8 +2193,13 @@ mir_value_t mir_build_ternary(mir_unit_t *mu, mir_type_t type,
                               mir_value_t test, mir_value_t vtrue,
                               mir_value_t vfalse)
 {
-   if (mir_equals(vtrue, vfalse))
-      return vtrue;
+   if (mir_equals(vtrue, vfalse) && vtrue.tag == MIR_TAG_NODE
+       && mir_node_data(mu, vtrue)->op == MIR_OP_CONST_VEC) {
+      uint64_t ca, cb;
+      mir_get_bits(mu, vtrue, &ca, &cb);
+      if ((cb & ~ca) == 0)
+         return vtrue;
+   }
 
    mir_stamp_t s_true = mir_get_stamp(mu, vtrue);
    mir_stamp_t s_false = mir_get_stamp(mu, vfalse);

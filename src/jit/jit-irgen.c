@@ -3072,19 +3072,21 @@ static void irgen_op_ternary(jit_irgen_t *g, mir_value_t n)
 
          jit_value_t ra = irgen_alloc_temp(g), rb = irgen_alloc_temp(g);
          jit_value_t x = irgen_alloc_temp(g), y = irgen_alloc_temp(g);
+         jit_value_t mb = irgen_alloc_temp(g);
+         j_or(g, mb, wbt, wbf);
+         j_or(g, mb, mb, diff);
+
          j_and(g, ra, wat, selt);
          j_and(g, x, waf, self);
          j_or(g, ra, ra, x);
-         j_or(g, y, wat, diff);
+         j_or(g, y, wat, mb);
          j_and(g, y, y, mix);
          j_or(g, ra, ra, y);
 
          j_and(g, rb, wbt, selt);
          j_and(g, x, wbf, self);
          j_or(g, rb, rb, x);
-         j_or(g, y, wbt, wbf);
-         j_or(g, y, y, diff);
-         j_and(g, y, y, mix);
+         j_and(g, y, mb, mix);
          j_or(g, rb, rb, y);
 
          j_store(g, JIT_SZ_64, ra, jit_addr_from_value(ares, i * 8));
@@ -3133,11 +3135,11 @@ static void irgen_op_ternary(jit_irgen_t *g, mir_value_t n)
    j_xor(g, bdiff, btrue, bfalse);
    j_or(g, diff, diff, bdiff);
    j_and(g, diff, diff, result_mask);
-   j_or(g, merged_a, atrue, diff);
-
    jit_value_t merged_b = irgen_alloc_temp(g);
    j_or(g, merged_b, btrue, bfalse);
    j_or(g, merged_b, merged_b, diff);
+
+   j_or(g, merged_a, atrue, merged_b);
 
    jit_value_t a_false_or_x = irgen_alloc_temp(g);
    jit_value_t b_false_or_x = irgen_alloc_temp(g);
