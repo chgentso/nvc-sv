@@ -3439,6 +3439,13 @@ static bool is_implicit_net_pull_gate(vlog_node_t s)
       || (gk == V_GATE_PULLUP && (nk == V_NET_TRI1 || nk == V_NET_SUPPLY1));
 }
 
+// The template of an array of gate instances (IEEE 1800-2017 28.3.5) is
+// not a driver: vlog_trans added one gate per element beside it
+static bool is_gate_array_template(vlog_node_t s)
+{
+   return vlog_kind(s) == V_GATE_INST && vlog_gate_dimension(s) != NULL;
+}
+
 static bool gate_inst_supported(vlog_node_t s)
 {
    if (vlog_has_delay(s) || !vlog_has_target(s))
@@ -3926,7 +3933,7 @@ static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
          break;
 
       case V_GATE_INST:
-         if (is_implicit_net_pull_gate(s))
+         if (is_implicit_net_pull_gate(s) || is_gate_array_template(s))
             break;
          if (!gate_inst_supported(s)) {
             blk_disqualify(bn, "unsupported gate");
@@ -4138,7 +4145,7 @@ static void record_parent_boundary_drivers(build_index_t *idx, blk_node_t *p)
       switch (vlog_kind(s)) {
       case V_ASSIGN:
       case V_GATE_INST:
-         if (is_implicit_net_pull_gate(s))
+         if (is_implicit_net_pull_gate(s) || is_gate_array_template(s))
             break;
          if (vlog_has_target(s))
             record_lhs_drivers(idx, p, vlog_target(s), s, NULL);
@@ -11150,7 +11157,7 @@ static void lower_block_body(flat_ctx_t *fc, blk_node_t *bn)
          break;
 
       case V_GATE_INST:
-         if (!is_implicit_net_pull_gate(s))
+         if (!is_implicit_net_pull_gate(s) && !is_gate_array_template(s))
             lower_gate_inst(fc, env, s);
          break;
 
