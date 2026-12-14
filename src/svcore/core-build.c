@@ -1405,7 +1405,7 @@ static void record_driver(build_index_t *idx, blk_node_t *owner,
       }
       if (lo <= r->hi && r->lo <= hi) {
          blk_disqualify(owner, "multi-driver net");
-         return;
+         break;
       }
    }
 
@@ -2357,6 +2357,130 @@ static void mark_region_blocks(blk_node_t *bn, int32_t region_id)
    bn->region_id = region_id;
    for (unsigned i = 0; i < bn->children.count; i++)
       mark_region_blocks(bn->children.items[i], region_id);
+}
+
+static bool lhs_overlaps_other_driver(blk_node_t *bn, vlog_node_t lhs,
+                                      void *driver_id)
+{
+   if (lhs == NULL)
+      return false;
+   if (vlog_kind(lhs) == V_CONCAT) {
+      for (unsigned i = 0; i < vlog_params(lhs); i++) {
+         if (lhs_overlaps_other_driver(bn, vlog_param(lhs, i), driver_id))
+            return true;
+      }
+      return false;
+   }
+
+   blk_node_t *owner = NULL;
+   vlog_node_t decl = NULL;
+   uint64_t lo = 0, hi = 0;
+   if (!target_static_range(bn, lhs, &owner, &decl, NULL, &lo, &hi, false, NULL))
+      return false;
+   if (owner->drv_map == NULL)
+      return false;
+   drv_list_t *dl = hash_get(owner->drv_map, decl);
+   if (dl == NULL)
+      return false;
+   for (unsigned i = 0; i < dl->ranges.count; i++) {
+      const drv_range_t *r = &(dl->ranges.items[i]);
+      if (r->driver_id != driver_id && lo <= r->hi && r->lo <= hi)
+         return true;
+   }
+   return false;
+}
+
+static void record_parent_boundary_drivers(build_index_t *idx, blk_node_t *p)
+{
+   if (p->body == NULL || vlog_kind(p->body) != V_INST_BODY)
+      return;
+
+   const unsigned ndecls = vlog_decls(p->body);
+   for (unsigned i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(p->body, i);
+      if (vlog_kind(d) == V_NET_DECL && vlog_has_value(d)) {
+         uint32_t w = 1, md = 0;
+         int64_t mlo = 0;
+         bool sg = false, ts = false, im = false, mu = true;
+         if (decl_type_info(d, &w, &sg, &ts, &im, &md, &mlo, &mu) && !im)
+            record_driver(idx, p, d, 0, w > 0 ? w - 1 : 0, d);
+      }
+   }
+
+   const unsigned nstmts = vlog_stmts(p->body);
+   for (unsigned i = 0; i < nstmts; i++) {
+      vlog_node_t s = vlog_stmt(p->body, i);
+      switch (vlog_kind(s)) {
+      case V_ASSIGN:
+      case V_GATE_INST:
+         if (vlog_has_target(s))
+            record_lhs_drivers(idx, p, vlog_target(s), s, NULL);
+         break;
+      default:
+         break;
+      }
+   }
+
+   for (unsigned ci = 0; ci < p->children.count; ci++) {
+      blk_node_t *ch = p->children.items[ci];
+      if (ch->is_gen)
+         continue;
+      const unsigned bdecls = tree_decls(ch->block);
+      for (unsigned j = 0; j < bdecls; j++) {
+         tree_t td = tree_decl(ch->block, j);
+         if (tree_kind(td) != T_VERILOG)
+            continue;
+         vlog_node_t pm = tree_vlog(td);
+         if (vlog_kind(pm) != V_PORT_MAP || !vlog_has_ref(pm)
+             || !vlog_has_value(pm))
+            continue;
+         if (vlog_subkind(vlog_ref(pm)) != V_PORT_INPUT)
+            record_lhs_drivers(idx, p, vlog_value(pm), pm, NULL);
+      }
+   }
+}
+
+static void check_boundary_output_drivers(build_index_t *idx, blk_node_t *p)
+{
+   if (p->subtree_eligible)
+      return;
+
+   bool has_elig_child = false;
+   for (unsigned ci = 0; ci < p->children.count; ci++) {
+      if (p->children.items[ci]->subtree_eligible
+          && !p->children.items[ci]->is_gen) {
+         has_elig_child = true;
+         break;
+      }
+   }
+
+   if (has_elig_child) {
+      record_parent_boundary_drivers(idx, p);
+      for (unsigned ci = 0; ci < p->children.count; ci++) {
+         blk_node_t *ch = p->children.items[ci];
+         if (!ch->subtree_eligible || ch->is_gen)
+            continue;
+         const unsigned bdecls = tree_decls(ch->block);
+         for (unsigned j = 0; j < bdecls; j++) {
+            tree_t td = tree_decl(ch->block, j);
+            if (tree_kind(td) != T_VERILOG)
+               continue;
+            vlog_node_t pm = tree_vlog(td);
+            if (vlog_kind(pm) != V_PORT_MAP || !vlog_has_ref(pm)
+                || !vlog_has_value(pm))
+               continue;
+            if (vlog_subkind(vlog_ref(pm)) != V_PORT_INPUT
+                && lhs_overlaps_other_driver(p, vlog_value(pm), pm)) {
+               blk_disqualify(ch, "multi-driver boundary output");
+               ch->subtree_eligible = false;
+               break;
+            }
+         }
+      }
+   }
+
+   for (unsigned ci = 0; ci < p->children.count; ci++)
+      check_boundary_output_drivers(idx, p->children.items[ci]);
 }
 
 static void select_regions_walk(blk_node_t *bn, blk_list_t *region_roots)
@@ -9101,6 +9225,9 @@ core_design_t *svcore_build_regions(tree_t top)
 
    for (unsigned i = 0; i < idx.roots.count; i++)
       compute_subtree_eligibility(idx.roots.items[i]);
+
+   for (unsigned i = 0; i < idx.roots.count; i++)
+      check_boundary_output_drivers(&idx, idx.roots.items[i]);
 
    // Select maximal eligible subtrees
    for (unsigned i = 0; i < idx.roots.count; i++)
