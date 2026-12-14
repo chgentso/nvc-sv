@@ -110,7 +110,8 @@ Own tests are in test/regress/svcrv* and test/regress/crv*.
 
 ## Gate level and SDF
 
-- `--sv-engine=core` on netlists: a cell with a delayed assign (`assign #100`), procedural assign/deassign or force/release, a hierarchical read of another module (`glbl.GSR`), a `tri0` net or an `inout` pad stays outside a core region, and one such child keeps its parents out too, so a netlist is many tiny regions and slower than `--sv-engine=auto` (svsim).
+- `--sv-engine=core` on netlists: a cell with a delayed assign (`assign #100`), procedural assign/deassign or force/release (the `glblGSR` blocks of the vendor FF, SRL and DSP models), an intra-assignment delay (RAM64M), a `tri0` net or an `inout` pad is cut out of its core region as a whole, so the flip-flops of a vendor netlist stay in svsim and a netlist made only of such cells (nl-dsp) has no region at all. Keeping those cells in a region needs statement-level cut points: the `assign`/`deassign` process as a writable cut point on the FF variable and the delayed assign as a kernel driver of the port.
+- `--sv-engine=core` on the picorv32 netlist with vendor LUT cells is still about 16x the instructions of svsim (30k cycles: 127 G against 7.7 G): every FF is a cut-out cell, so each clock edge crosses the region boundary for about 2,500 LUT outputs, a third of the partition runs are 4-state because x from the register file RAM cells reaches large partitions, and every materialised net (all 34k with `$dumpvars`) is published when its partition runs.
 
 See GATE-LEVEL.md.
 
