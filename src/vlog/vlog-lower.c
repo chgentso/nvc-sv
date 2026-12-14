@@ -41627,6 +41627,36 @@ static void vlog_sensitivity_event(vlog_gen_t *g, mir_value_t on,
       mir_build_sched_event(g->mu, on, count);
 }
 
+static void vlog_lower_sensitivity_indices(vlog_gen_t *g, vlog_node_t v)
+{
+   // The indices of a chain of selects and member references, the nets
+   // being selected from are not read
+
+   for (;;) {
+      switch (vlog_kind(v)) {
+      case V_BIT_SELECT:
+         {
+            const int nparams = vlog_params(v);
+            for (int i = 0; i < nparams; i++)
+               vlog_lower_sensitivity(g, vlog_param(v, i));
+         }
+         break;
+      case V_PART_SELECT:
+         vlog_lower_sensitivity(g, vlog_left(v));
+         break;
+      case V_MEMBER_REF:
+         break;
+      default:
+         return;
+      }
+
+      if (!vlog_has_value(v))
+         return;
+
+      v = vlog_value(v);
+   }
+}
+
 static void vlog_lower_sensitivity(vlog_gen_t *g, vlog_node_t v)
 {
    const bool prev_unsample = g->sens_unsample;
@@ -41717,19 +41747,10 @@ static void vlog_lower_sensitivity(vlog_gen_t *g, vlog_node_t v)
          else if (prefix != NULL) {
             vlog_lower_sensitivity(g, prefix);
 
-            // The indices of the selects in front of a member are also read
-            if (kind == V_MEMBER_REF) {
-               vlog_node_t base = vlog_value(v);
-               switch (vlog_kind(base)) {
-               case V_BIT_SELECT:
-               case V_PART_SELECT:
-               case V_MEMBER_REF:
-                  vlog_lower_sensitivity(g, base);
-                  break;
-               default:
-                  break;
-               }
-            }
+            // The indices of the selects in front of the last one or of a
+            // member are also read
+            if (vlog_has_value(v))
+               vlog_lower_sensitivity_indices(g, vlog_value(v));
          }
          else if (kind != V_MEMBER_REF || vlog_is_param_select(v))
             vlog_lower_sensitivity(g, vlog_value(v));   // An expression

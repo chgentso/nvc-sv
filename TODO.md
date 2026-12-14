@@ -136,6 +136,8 @@ See GATE-LEVEL.md.
   - SDF needs the paths and checks to exist in the cell library: it cannot create them, and it annotates
     SystemVerilog and Verilog instances only.
 
+- A port connected to a concatenation or another expression which is not a net or a constant select of one is not dumped to the waveform (a note is printed once); its nets are dumped where they are declared.
+
 ## Mixed VHDL and SystemVerilog
 
 - A VHDL external name (`<< signal .top.u.x : ... >>`, `<< constant ... >>`) can refer to a Verilog net or
