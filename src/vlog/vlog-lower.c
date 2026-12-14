@@ -43086,6 +43086,7 @@ static mir_value_t vlog_lower_tcheck_event_as(vlog_gen_t *g, vlog_node_t v,
       sig = vlog_value(sig);
    }
 
+   vlog_node_t orig = sig;
    if (dsig != NULL)
       sig = dsig;
 
@@ -43126,7 +43127,9 @@ static mir_value_t vlog_lower_tcheck_event_as(vlog_gen_t *g, vlog_node_t v,
    }
 
    // A signal takes its first value at time zero: that change is not an
-   // event, as in the timing-check stage
+   // event, as in the timing-check stage.  A delayed signal can only
+   // change at time zero as a copy with a zero delay, for which the stage
+   // watches the original: the rule is tested on that.
    {
       mir_type_t t_time = mir_time_type(g->mu);
       mir_type_t t_bool = mir_bool_type(g->mu);
@@ -43145,7 +43148,7 @@ static mir_value_t vlog_lower_tcheck_event_as(vlog_gen_t *g, vlog_node_t v,
       mir_set_cursor(g->mu, zero_bb, MIR_APPEND);
       const bool level = kind != V_EVENT_POSEDGE && kind != V_EVENT_NEGEDGE
          && kind != V_EVENT_EDGE;
-      mir_value_t initial = vlog_lower_tcheck_initial(g, sig, level);
+      mir_value_t initial = vlog_lower_tcheck_initial(g, orig, level);
       mir_build_store(g->mu, event, mir_build_not(g->mu, initial));
       mir_build_jump(g->mu, done_bb);
 

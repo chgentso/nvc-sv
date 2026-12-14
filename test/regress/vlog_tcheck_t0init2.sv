@@ -41,6 +41,20 @@ module cneg (input r, d, en);
   always @(n2) if ($time > 0) c2++;
 endmodule
 
+// Delayed signals: with a zero delay the stage watches the original
+module csh (input clk, d, en);
+  wire dclk, dd;
+  reg n1, n2;
+  integer c1 = 0, c2 = 0;
+  specify
+    $setuphold(posedge clk, negedge d, 1, 5, n1,,, dclk, dd);
+    $setuphold(posedge clk &&& (en ^ 1'b0), negedge d, 1, 5, n2,,,
+               dclk, dd);  // Process
+  endspecify
+  always @(n1) if ($time > 0) c1++;
+  always @(n2) if ($time > 0) c2++;
+endmodule
+
 // A packed two-state variable a process assigns at time zero
 module cpk (input a, d, c, en);
   bit [1:0] q;
@@ -61,7 +75,7 @@ endmodule
 
 module vlog_tcheck_t0init2;
   reg d = 1, c = 0, a = 1;
-  bit b1, b2;
+  bit b1, b2, bs;
   reg r1, r2;   // Two-state with --2state=all
 
   // Changes at time zero that are edges: from a known value of a
@@ -79,18 +93,19 @@ module vlog_tcheck_t0init2;
   cpk  pk (.a(a), .d(d), .c(c), .en(1'b1));
   cpos pkn (.r(k), .d(d), .en(1'b1));
   cneg nb (.r(bn), .d(d), .en(1'b1));
+  csh  sb (.clk(bs), .d(d), .en(1'b1));
 
   integer kexp;
 
   initial begin
-    {b1, b2, r1, r2, k, bn} = 6'b111110;
+    {b1, b2, r1, r2, k, bn, bs} = 7'b1111101;
     #2 d = 0;                   // Within the limits of time zero
     #1 c = 1;
     kexp = (probe === 1'bx) ? 2 : 1;   // Hidden in two-state (TODO.md)
-    #7 {b1, b2, r1, r2, a, k, bn} = 7'b0000001;  // 10
+    #7 {b1, b2, r1, r2, a, k, bn, bs} = 8'b00000010;  // 10
     d = 1;
     c = 0;
-    #10 {b1, b2, r1, r2, a, k, bn} = 7'b1111110;  // 20: real edges
+    #10 {b1, b2, r1, r2, a, k, bn, bs} = 8'b11111101;  // 20: real edges
     #2 d = 0;                   // 22: every $hold
     #1 c = 1;                   // 23: every $setup
     #10;
@@ -98,13 +113,15 @@ module vlog_tcheck_t0init2;
         && {pr.c1, pr.c2, lr.c1, lr.c2} === {4{32'd1}}
         && {pk.c1, pk.c2, pk.c3, pk.c4} === {4{32'd1}}
         && pkn.c1 == kexp && pkn.c2 == kexp
-        && nb.c1 == 2 && nb.c2 == 2)
+        && nb.c1 == 2 && nb.c2 == 2
+        && sb.c1 == 1 && sb.c2 == 1)
       $display("PASSED");
     else
-      $display("FAILED %0d%0d%0d%0d %0d%0d%0d%0d %0d%0d%0d%0d %0d%0d/%0d %0d%0d",
+      $display({"FAILED %0d%0d%0d%0d %0d%0d%0d%0d %0d%0d%0d%0d",
+                " %0d%0d/%0d %0d%0d %0d%0d"},
                pb.c1, pb.c2, lb.c1, lb.c2, pr.c1, pr.c2, lr.c1, lr.c2,
                pk.c1, pk.c2, pk.c3, pk.c4, pkn.c1, pkn.c2, kexp,
-               nb.c1, nb.c2);
+               nb.c1, nb.c2, sb.c1, sb.c2);
     $finish;
   end
 endmodule
