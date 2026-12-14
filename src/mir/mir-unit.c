@@ -53,7 +53,7 @@ mir_context_t *mir_context_new(void)
    return mc;
 }
 
-static void mir_unit_free_memory(mir_unit_t *mu)
+void mir_unit_free_memory(mir_unit_t *mu)
 {
 #ifdef DEBUG
    if (mu->comments != NULL)

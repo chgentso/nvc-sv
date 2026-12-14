@@ -120,4 +120,8 @@ typedef struct {
 
 void mir_persist_get_stats(mir_context_t *mc, mir_persist_stats_t *out);
 
+// Evict a lazily materialized persisted unit back to its on-disk stub so
+// cold units do not accumulate in RAM; returns true if evicted.
+bool mir_persist_evict_unit(mir_context_t *mc, ident_t name);
+
 #endif  // _MIR_PERSIST_H

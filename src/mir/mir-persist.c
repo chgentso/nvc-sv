@@ -82,6 +82,12 @@ struct _mir_persist {
    uint32_t                ntypes;
    mir_lazy_stub_t        *stubs;
    uint32_t                nstubs;
+   hash_t                 *stub_map;
+   ZSTD_DCtx              *dctx;
+   void                   *comp_buf;
+   size_t                  comp_cap;
+   void                   *raw_buf;
+   size_t                  raw_cap;
    unsigned                total_units;
    unsigned                eager_units;
    unsigned                lazy_materialized;
@@ -488,10 +494,8 @@ static inline uint64_t pb_rd_u64(pb_rd_t *r)
    return v;
 }
 
-static uint64_t pb_rd_uint(pb_rd_t *r)
+static uint64_t pb_rd_uint_slow(pb_rd_t *r, uint64_t v, unsigned shift)
 {
-   uint64_t v = 0;
-   unsigned shift = 0;
    for (;;) {
       if (r->err || r->pos >= r->len || shift >= 64) {
          r->err = true;
@@ -505,7 +509,25 @@ static uint64_t pb_rd_uint(pb_rd_t *r)
    }
 }
 
-static int64_t pb_rd_int(pb_rd_t *r)
+static inline uint64_t pb_rd_uint(pb_rd_t *r)
+{
+   if (likely(!r->err && r->pos < r->len)) {
+      const uint8_t b0 = r->data[r->pos++];
+      if (likely(!(b0 & 0x80u)))
+         return b0;
+      if (likely(r->pos < r->len)) {
+         const uint8_t b1 = r->data[r->pos++];
+         const uint64_t v = (uint64_t)(b0 & 0x7fu)
+            | ((uint64_t)(b1 & 0x7fu) << 7);
+         if (likely(!(b1 & 0x80u)))
+            return v;
+         return pb_rd_uint_slow(r, v, 14);
+      }
+   }
+   return pb_rd_uint_slow(r, 0, 0);
+}
+
+static int64_t pb_rd_int_slow(pb_rd_t *r)
 {
    uint64_t v = 0;
    unsigned shift = 0;
@@ -524,6 +546,18 @@ static int64_t pb_rd_int(pb_rd_t *r)
    if (shift < 64 && (b & 0x40u))
       v |= (~UINT64_C(0)) << shift;
    return (int64_t)v;
+}
+
+static inline int64_t pb_rd_int(pb_rd_t *r)
+{
+   if (likely(!r->err && r->pos < r->len)) {
+      const uint8_t b0 = r->data[r->pos];
+      if (likely(!(b0 & 0x80u))) {
+         r->pos++;
+         return (int64_t)((int8_t)(b0 << 1)) >> 1;
+      }
+   }
+   return pb_rd_int_slow(r);
 }
 
 static bool persist_pread_all(int fd, void *buf, size_t len, uint64_t off)
@@ -2502,25 +2536,37 @@ mir_unit_t *mir_persist_materialize_stub(mir_context_t *mc,
    }
 
    const char *fail_msg = NULL;
-   void *comp = xmalloc(MAX(stub->comp_len, 1u));
-   void *raw = NULL;
+   const size_t need_comp = MAX(stub->comp_len, 1u);
+   if (need_comp > p->comp_cap) {
+      p->comp_cap = MAX(need_comp, p->comp_cap * 2u);
+      p->comp_buf = xrealloc(p->comp_buf, p->comp_cap);
+   }
+   const size_t need_raw = MAX(stub->raw_len, 1u);
+   if (need_raw > p->raw_cap) {
+      p->raw_cap = MAX(need_raw, p->raw_cap * 2u);
+      p->raw_buf = xrealloc(p->raw_buf, p->raw_cap);
+   }
+   if (p->dctx == NULL)
+      p->dctx = ZSTD_createDCtx();
+
    mir_unit_t *mu = NULL;
 
-   if (!persist_pread_all(p->fd, comp, stub->comp_len, stub->off))
+   if (!persist_pread_all(p->fd, p->comp_buf, stub->comp_len, stub->off))
       fail_msg = "failed to read lazy MIR payload";
-   else if (!zstd_decompress_buf(comp, stub->comp_len, stub->raw_len, &raw))
-      fail_msg = "failed to decompress lazy MIR payload";
-   else if (fbuf_adler32(raw, stub->raw_len) != stub->adler32)
-      fail_msg = "checksum mismatch in lazy MIR payload";
    else {
-      pb_rd_t r = { .data = raw, .len = stub->raw_len };
-      mu = rd_unit_payload(mc, p, &r, NULL, false, NULL);
-      if (mu == NULL)
-         fail_msg = "corrupt lazy MIR payload";
+      const size_t rc = ZSTD_decompressDCtx(p->dctx, p->raw_buf, stub->raw_len,
+                                            p->comp_buf, stub->comp_len);
+      if (ZSTD_isError(rc) || rc != stub->raw_len)
+         fail_msg = "failed to decompress lazy MIR payload";
+      else if (fbuf_adler32(p->raw_buf, stub->raw_len) != stub->adler32)
+         fail_msg = "checksum mismatch in lazy MIR payload";
+      else {
+         pb_rd_t r = { .data = p->raw_buf, .len = stub->raw_len };
+         mu = rd_unit_payload(mc, p, &r, NULL, false, NULL);
+         if (mu == NULL)
+            fail_msg = "corrupt lazy MIR payload";
+      }
    }
-
-   free(comp);
-   free(raw);
 
    if (fail_msg != NULL) {
       if (mc->missing_fn != NULL) {
@@ -2542,6 +2588,31 @@ mir_unit_t *mir_persist_materialize_stub(mir_context_t *mc,
    return mu;
 }
 
+bool mir_persist_evict_unit(mir_context_t *mc, ident_t name)
+{
+   if (mc == NULL || mc->persist == NULL || name == NULL)
+      return false;
+
+   mir_persist_t *p = mc->persist;
+   if (p->stub_map == NULL)
+      return false;
+
+   SCOPED_LOCK(p->mtx);
+
+   mir_lazy_stub_t *stub = hash_get(p->stub_map, name);
+   if (stub == NULL)
+      return false;
+
+   void *cur = chash_get(mc->map, name);
+   if (cur == NULL || pointer_tag(cur) != UNIT_GENERATED)
+      return false;
+
+   mir_unit_t *mu = untag_pointer(cur, mir_unit_t);
+   chash_put(mc->map, name, tag_pointer(stub, UNIT_LAZY_PERSIST));
+   mir_unit_free_memory(mu);
+   return true;
+}
+
 void mir_persist_free(mir_persist_t *p)
 {
    if (p == NULL)
@@ -2549,6 +2620,11 @@ void mir_persist_free(mir_persist_t *p)
 
    if (p->fd >= 0)
       close(p->fd);
+   if (p->dctx != NULL)
+      ZSTD_freeDCtx(p->dctx);
+   free(p->comp_buf);
+   free(p->raw_buf);
+   hash_free(p->stub_map);
    free(p->idents);
    free(p->file_remap);
    free(p->objects);
@@ -3257,6 +3333,7 @@ bool mir_persist_load_file(const char *path, mir_context_t *mc, tree_t top,
    p->nstubs = nlazy;
    if (nlazy > 0) {
       p->stubs = xcalloc_array(nlazy, sizeof(mir_lazy_stub_t));
+      p->stub_map = hash_new(MAX(64u, nlazy * 2u));
       for (uint32_t i = 0; i < nlazy && !tr.err; i++) {
          mir_lazy_stub_t *s = &(p->stubs[i]);
          s->name     = rd_str(p, &tr);
@@ -3271,6 +3348,8 @@ bool mir_persist_load_file(const char *path, mir_context_t *mc, tree_t top,
 
          if (!tr.err && (s->off + s->comp_len > hdr.file_size))
             tr.err = true;
+         else if (!tr.err && s->name != NULL)
+            hash_put(p->stub_map, s->name, s);
       }
    }
 
