@@ -280,6 +280,29 @@ typedef struct {
    A(int32_t) sens_nets;
 } core_astar_t;
 
+typedef enum {
+   CORE_CUTOUT_INPUT,       // Cut-out child input port (driven by R -> R's CORE_NET_OUTPUT)
+   CORE_CUTOUT_OUTPUT,      // Cut-out child output port (drives R -> R's CORE_NET_INPUT)
+   CORE_CUTOUT_PASSTHROUGH, // Aliased directly to a root port slice of R
+} core_cutout_port_kind_t;
+
+typedef struct {
+   vlog_node_t             formal;  // Child V_PORT_DECL
+   core_cutout_port_kind_t kind;
+   uint32_t                io_idx;  // Index into r->outputs, r->inputs, or r->passthroughs
+} core_cutout_port_t;
+
+typedef struct {
+   tree_t                block;     // Cut-out child T_BLOCK
+   ident_t               hier_name;
+   A(core_cutout_port_t) ports;
+} core_cutout_t;
+
+typedef struct {
+   vlog_node_t root_port;   // Root block V_PORT_DECL
+   uint32_t    sig_offset;  // Element offset in MSB-first root port signal
+} core_passthrough_t;
+
 typedef struct {
    int32_t          id;
    tree_t           root_block;
@@ -299,10 +322,13 @@ typedef struct {
    A(core_opaque_t) opaques;
    A(int32_t)       inputs;
    A(int32_t)       outputs;
-   A(vlog_node_t)   input_ports;   // V_PORT_DECL parallel to inputs
-   A(vlog_node_t)   output_ports;  // V_PORT_DECL parallel to outputs
+   A(vlog_node_t)   input_ports;   // V_PORT_DECL parallel to inputs (NULL for cut-outs)
+   A(vlog_node_t)   output_ports;  // V_PORT_DECL parallel to outputs (NULL for cut-outs)
    A(core_mat_t)    mat_nets;      // Materialised nets targeted by V_HIER_REF
    A(core_astar_t)  astars;        // Level-sensitive always-@* time-0 fire guards
+   A(core_cutout_t) cutouts;       // Ineligible child instances cut out as boundaries
+   A(tree_t)        cutout_shells; // Absorbed intermediate blocks above any cut-out
+   A(core_passthrough_t) passthroughs; // Root port slices aliased into cut-out children
 
    // Stats populated during flattening
    uint32_t         n_collapsed_nets;
@@ -582,9 +608,18 @@ typedef struct _core_sched {
    uint64_t              emit_us;
 } core_sched_t;
 
+typedef struct {
+   core_region_t *region;
+   uint32_t       cutout_idx;
+} core_cutout_entry_t;
+
 typedef struct _core_design {
    tree_t           top;
    A(core_region_t *) regions;
+   hash_t          *root_map;          // active root tree_t -> core_region_t *
+   hash_t          *shell_map;         // active shell tree_t -> core_region_t *
+   hash_t          *cutout_map;        // active cutout tree_t -> core_cutout_entry_t *
+   A(core_cutout_entry_t) cutout_entries;
    uint64_t         build_us;
    uint64_t         opt_us;
    uint64_t         sched_us;
@@ -704,6 +739,10 @@ bool svcore_is_enabled(cover_data_t *cover);
 bool svcore_region_is_active(const core_region_t *r);
 core_region_t *svcore_find_region_by_root(tree_t block);
 bool svcore_is_region_root(tree_t block);
+bool svcore_region_has_cutouts(tree_t block);
+bool svcore_is_cutout_shell(tree_t block);
+bool svcore_is_cutout_root(tree_t block);
+const core_cutout_t *svcore_find_cutout(tree_t block, ident_t *root_name_out);
 void svcore_prepare_design(tree_t top, mir_context_t *mc, cover_data_t *cover);
 
 // core-opt.c

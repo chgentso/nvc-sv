@@ -138,6 +138,11 @@ static void core_region_free(core_region_t *r)
       ACLEAR(r->astars.items[i].sens_nets);
    ACLEAR(r->astars);
    ACLEAR(r->mat_nets);
+   for (unsigned i = 0; i < r->cutouts.count; i++)
+      ACLEAR(r->cutouts.items[i].ports);
+   ACLEAR(r->cutouts);
+   ACLEAR(r->cutout_shells);
+   ACLEAR(r->passthroughs);
    free(r);
 }
 
@@ -146,6 +151,10 @@ static void core_design_free(core_design_t *d)
    if (d == NULL)
       return;
 
+   if (d->root_map != NULL) hash_free(d->root_map);
+   if (d->shell_map != NULL) hash_free(d->shell_map);
+   if (d->cutout_map != NULL) hash_free(d->cutout_map);
+   ACLEAR(d->cutout_entries);
    for (unsigned i = 0; i < d->regions.count; i++)
       core_region_free(d->regions.items[i]);
    ACLEAR(d->regions);
@@ -183,21 +192,79 @@ bool svcore_region_is_active(const core_region_t *r)
       && r->sched != NULL && !r->sched->failed;
 }
 
+static void svcore_ensure_active_maps(core_design_t *d)
+{
+   if (d == NULL || d->root_map != NULL)
+      return;
+
+   d->root_map   = hash_new(MAX(16u, d->regions.count * 2));
+   d->shell_map  = hash_new(16);
+   d->cutout_map = hash_new(16);
+
+   for (unsigned i = 0; i < d->regions.count; i++) {
+      core_region_t *r = d->regions.items[i];
+      if (!svcore_region_is_active(r))
+         continue;
+      hash_put(d->root_map, r->root_block, r);
+      for (unsigned j = 0; j < r->cutout_shells.count; j++)
+         hash_put(d->shell_map, r->cutout_shells.items[j], r);
+      for (unsigned j = 0; j < r->cutouts.count; j++) {
+         core_cutout_entry_t e = { .region = r, .cutout_idx = j };
+         APUSH(d->cutout_entries, e);
+      }
+   }
+   for (unsigned i = 0; i < d->cutout_entries.count; i++) {
+      core_cutout_entry_t *e = &(d->cutout_entries.items[i]);
+      hash_put(d->cutout_map, e->region->cutouts.items[e->cutout_idx].block, e);
+   }
+}
+
 core_region_t *svcore_find_region_by_root(tree_t block)
 {
    if (current_design == NULL || block == NULL)
       return NULL;
-   for (unsigned i = 0; i < current_design->regions.count; i++) {
-      core_region_t *r = current_design->regions.items[i];
-      if (r->root_block == block && svcore_region_is_active(r))
-         return r;
-   }
-   return NULL;
+   svcore_ensure_active_maps(current_design);
+   return hash_get(current_design->root_map, block);
 }
 
 bool svcore_is_region_root(tree_t block)
 {
    return svcore_find_region_by_root(block) != NULL;
+}
+
+bool svcore_region_has_cutouts(tree_t block)
+{
+   core_region_t *r = svcore_find_region_by_root(block);
+   return r != NULL && r->cutouts.count > 0;
+}
+
+bool svcore_is_cutout_shell(tree_t block)
+{
+   if (current_design == NULL || block == NULL)
+      return false;
+   svcore_ensure_active_maps(current_design);
+   return hash_get(current_design->shell_map, block) != NULL;
+}
+
+bool svcore_is_cutout_root(tree_t block)
+{
+   if (current_design == NULL || block == NULL)
+      return false;
+   svcore_ensure_active_maps(current_design);
+   return hash_get(current_design->cutout_map, block) != NULL;
+}
+
+const core_cutout_t *svcore_find_cutout(tree_t block, ident_t *root_name_out)
+{
+   if (current_design == NULL || block == NULL)
+      return NULL;
+   svcore_ensure_active_maps(current_design);
+   core_cutout_entry_t *e = hash_get(current_design->cutout_map, block);
+   if (e == NULL)
+      return NULL;
+   if (root_name_out != NULL)
+      *root_name_out = e->region->root_name;
+   return &(e->region->cutouts.items[e->cutout_idx]);
 }
 
 void svcore_prepare_design(tree_t top, mir_context_t *mc, cover_data_t *cover)
@@ -395,6 +462,7 @@ typedef struct _blk_node {
    bool              is_gen;
    bool              eligible;
    bool              subtree_eligible;
+   bool              must_be_root;
    const char       *disq_reason;
    uint32_t          proc_assign_count;
    uint32_t          total_proc_assigns;
@@ -405,6 +473,7 @@ typedef struct _blk_node {
    hset_t           *mat_decls;      // Hierarchically read from outside region
    hset_t           *ext_wr_decls;   // Hierarchically written from outside
    hset_t           *forced_decls;   // Local decls targeted by force/release
+   hset_t           *inout_passthru_ports; // Ports of bn aliased to cut-out inout children
    int32_t           region_id;      // -1 if not in any region
 } blk_node_t;
 
@@ -2044,6 +2113,94 @@ static const char *check_udp_table(const blk_node_t *bn, vlog_node_t table)
    return NULL;
 }
 
+static vlog_node_t find_block_port_for_decl(const blk_node_t *bn,
+                                            vlog_node_t decl)
+{
+   if (bn == NULL || bn->body == NULL || vlog_kind(bn->body) != V_INST_BODY
+       || decl == NULL)
+      return NULL;
+   const unsigned ndecls = vlog_decls(bn->body);
+   for (unsigned i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(bn->body, i);
+      if (vlog_kind(d) != V_PORT_DECL)
+         continue;
+      if (d == decl || canonical_decl(d) == decl)
+         return d;
+   }
+   return NULL;
+}
+
+static bool child_can_cutout(build_index_t *idx, blk_node_t *bn,
+                             blk_node_t *ch, bool *uses_inout_out)
+{
+   if (uses_inout_out != NULL)
+      *uses_inout_out = false;
+   if (ch == NULL || ch->is_gen || ch->body == NULL
+       || vlog_kind(ch->body) != V_INST_BODY || tree_ports(ch->block) > 0)
+      return false;
+
+   const vlog_flags_t cflags = vlog_flags(ch->body);
+   if (cflags & (VLOG_F_INTERFACE | VLOG_F_PATH_COMB | VLOG_F_PATH_ALL
+                 | VLOG_F_SDF_PATH | VLOG_F_SDF_TCHECK))
+      return false;
+
+   const unsigned bdecls = tree_decls(ch->block);
+   for (unsigned j = 0; j < bdecls; j++) {
+      tree_t td = tree_decl(ch->block, j);
+      if (tree_kind(td) != T_VERILOG)
+         continue;
+      vlog_node_t pm = tree_vlog(td);
+      if (vlog_kind(pm) != V_PORT_MAP || !vlog_has_ref(pm))
+         continue;
+      vlog_node_t formal = vlog_ref(pm);
+      if (vlog_kind(formal) != V_PORT_DECL || vlog_ranges(formal) > 0
+          || (vlog_has_ref(formal)
+              && (vlog_ranges(vlog_ref(formal)) > 0
+                  || (vlog_kind(vlog_ref(formal)) == V_VAR_DECL
+                      && (vlog_flags(vlog_ref(formal))
+                          & (VLOG_F_USERNET | VLOG_F_STRUCT_NET))))))
+         return false;
+
+      uint32_t fw = 1, fmd = 0;
+      int64_t fmlo = 0;
+      bool fsg = false, fts = false, fim = false, fmu = true;
+      if (!decl_type_info(formal, &fw, &fsg, &fts, &fim, &fmd, &fmlo, &fmu)
+          || fim)
+         return false;
+
+      if (!vlog_has_value(pm))
+         continue;
+      vlog_node_t actual = vlog_value(pm);
+      const unsigned pk = vlog_subkind(formal);
+      if (pk == V_PORT_INPUT || pk == V_PORT_OUTPUT) {
+         if (check_rtl_expr(idx, bn, actual, NULL) != NULL)
+            return false;
+      }
+      else if (pk == V_PORT_INOUT) {
+         blk_node_t *owner = NULL;
+         vlog_node_t decl = NULL;
+         uint64_t lo64 = 0, hi64 = 0;
+         bool exact = false;
+         if (!target_static_range(bn, actual, &owner, &decl, NULL,
+                                  &lo64, &hi64, false, &exact)
+             || !exact || owner != bn)
+            return false;
+         vlog_node_t rp = find_block_port_for_decl(bn, decl);
+         if (rp == NULL
+             || (vlog_subkind(rp) != V_PORT_INPUT
+                 && vlog_subkind(rp) != V_PORT_OUTPUT))
+            return false;
+         if (hi64 - lo64 + 1 != fw)
+            return false;
+         if (uses_inout_out != NULL)
+            *uses_inout_out = true;
+      }
+      else
+         return false;
+   }
+   return true;
+}
+
 static void record_udp_driver(build_index_t *idx, blk_node_t *bn,
                               vlog_node_t table)
 {
@@ -2226,6 +2383,29 @@ static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
          }
          if (vlog_subkind(formal) == V_PORT_OUTPUT)
             record_lhs_drivers(idx, bn, vlog_value(pm), pm, NULL);
+         else if (vlog_subkind(formal) == V_PORT_INOUT) {
+            blk_node_t *owner = NULL;
+            vlog_node_t decl = NULL;
+            uint64_t lo64 = 0, hi64 = 0;
+            bool exact = false;
+            vlog_node_t rp = NULL;
+            if (target_static_range(bn, vlog_value(pm), &owner, &decl, NULL,
+                                    &lo64, &hi64, false, &exact)
+                && exact && owner == bn)
+               rp = find_block_port_for_decl(bn, decl);
+            if (rp != NULL
+                && (vlog_subkind(rp) == V_PORT_INPUT
+                    || vlog_subkind(rp) == V_PORT_OUTPUT)) {
+               if (bn->inout_passthru_ports == NULL)
+                  bn->inout_passthru_ports = hset_new(8);
+               hset_insert(bn->inout_passthru_ports, rp);
+               bn->must_be_root = true;
+            }
+            else {
+               blk_disqualify(bn, "inout/ref port map");
+               return;
+            }
+         }
          else if (vlog_subkind(formal) != V_PORT_INPUT) {
             blk_disqualify(bn, "inout/ref port map");
             return;
@@ -2336,31 +2516,75 @@ static void check_block_local_eligibility(build_index_t *idx, blk_node_t *bn)
    }
 }
 
-static void compute_subtree_eligibility(blk_node_t *bn)
+static void compute_subtree_eligibility(build_index_t *idx, blk_node_t *bn)
 {
+   // If bn has any V_PORT_OUTPUT aliased directly to an inout cut-out child,
+   // verify bn has no other drivers on that port (no multi-driver contention).
+   if (bn->eligible && bn->inout_passthru_ports != NULL && bn->body != NULL
+       && vlog_kind(bn->body) == V_INST_BODY) {
+      const unsigned ndecls = vlog_decls(bn->body);
+      for (unsigned i = 0; i < ndecls; i++) {
+         vlog_node_t d = vlog_decl(bn->body, i);
+         if (vlog_kind(d) == V_PORT_DECL && vlog_subkind(d) == V_PORT_OUTPUT
+             && hset_contains(bn->inout_passthru_ports, d)) {
+            if (bn->drv_map != NULL
+                && hash_get(bn->drv_map, canonical_decl(d)) != NULL) {
+               blk_disqualify(bn, "inout/ref port map");
+               break;
+            }
+         }
+      }
+   }
+
    bool sub_ok = bn->eligible;
    uint32_t total = bn->proc_assign_count;
 
    for (unsigned i = 0; i < bn->children.count; i++) {
       blk_node_t *ch = bn->children.items[i];
-      compute_subtree_eligibility(ch);
-      if (!ch->subtree_eligible) {
+      compute_subtree_eligibility(idx, ch);
+      if (ch->subtree_eligible && !ch->must_be_root) {
+         total += ch->total_proc_assigns;
+      }
+      else if (bn->eligible && !ch->subtree_eligible) {
+         bool uses_inout = false;
+         if (child_can_cutout(idx, bn, ch, &uses_inout)) {
+            if (uses_inout)
+               bn->must_be_root = true;
+         }
+         else {
+            sub_ok = false;
+            if (bn->disq_reason == NULL)
+               bn->disq_reason = ch->disq_reason ?: "child disqualified";
+         }
+      }
+      else {
          sub_ok = false;
          if (bn->disq_reason == NULL)
             bn->disq_reason = ch->disq_reason ?: "child disqualified";
       }
-      total += ch->total_proc_assigns;
    }
 
    bn->subtree_eligible = sub_ok;
    bn->total_proc_assigns = total;
 }
 
-static void mark_region_blocks(blk_node_t *bn, int32_t region_id)
+static void select_regions_walk(blk_node_t *bn, blk_list_t *region_roots);
+
+static void mark_region_blocks(blk_node_t *bn, int32_t region_id,
+                               blk_list_t *region_roots)
 {
    bn->region_id = region_id;
-   for (unsigned i = 0; i < bn->children.count; i++)
-      mark_region_blocks(bn->children.items[i], region_id);
+   for (unsigned i = 0; i < bn->children.count; i++) {
+      blk_node_t *ch = bn->children.items[i];
+      if (ch->subtree_eligible && !ch->must_be_root)
+         mark_region_blocks(ch, region_id, region_roots);
+      else {
+         // Cut-out child: stays outside this region; eligible grandchildren
+         // inside the cut-out can still be considered for their own regions.
+         for (unsigned j = 0; j < ch->children.count; j++)
+            select_regions_walk(ch->children.items[j], region_roots);
+      }
+   }
 }
 
 static bool lhs_overlaps_other_driver(blk_node_t *bn, vlog_node_t lhs,
@@ -2446,8 +2670,14 @@ static void record_parent_boundary_drivers(build_index_t *idx, blk_node_t *p)
 
 static void check_boundary_output_drivers(build_index_t *idx, blk_node_t *p)
 {
-   if (p->subtree_eligible)
+   if (p->subtree_eligible) {
+      for (unsigned ci = 0; ci < p->children.count; ci++) {
+         blk_node_t *ch = p->children.items[ci];
+         if (!ch->subtree_eligible)
+            check_boundary_output_drivers(idx, ch);
+      }
       return;
+   }
 
    bool has_elig_child = false;
    for (unsigned ci = 0; ci < p->children.count; ci++) {
@@ -2495,8 +2725,9 @@ static void select_regions_walk(blk_node_t *bn, blk_list_t *region_roots)
       // Split giant structural wrappers whose subtree would overflow the
       // per-region step-gating mask (CORE_STEP_MASK_BITS), so each major
       // subsystem becomes its own step-gated region.
-      if (bn->children.count > 0
+      if (bn->children.count > 0 && !bn->must_be_root
           && bn->total_proc_assigns > CORE_MAX_REGION_ASSIGNS
+          && bn->total_proc_assigns / bn->children.count >= 256
           && bn->total_proc_assigns - bn->proc_assign_count
              > bn->proc_assign_count) {
          for (unsigned i = 0; i < bn->children.count; i++)
@@ -2506,7 +2737,7 @@ static void select_regions_walk(blk_node_t *bn, blk_list_t *region_roots)
       if (bn->total_proc_assigns > 0) {
          const int32_t rid = (int32_t)region_roots->count;
          APUSH(*region_roots, bn);
-         mark_region_blocks(bn, rid);
+         mark_region_blocks(bn, rid, region_roots);
       }
       return;
    }
@@ -7989,7 +8220,9 @@ static void populate_block_nets(flat_ctx_t *fc, blk_node_t *bn,
                APUSH(fc->r->inputs, nid);
                APUSH(fc->r->input_ports, d);
             }
-            else if (vlog_subkind(d) == V_PORT_OUTPUT) {
+            else if (vlog_subkind(d) == V_PORT_OUTPUT
+                     && (bn->inout_passthru_ports == NULL
+                         || !hset_contains(bn->inout_passthru_ports, d))) {
                fc->r->nets.items[nid].flags |= CORE_NET_OUTPUT;
                APUSH(fc->r->outputs, nid);
                APUSH(fc->r->output_ports, d);
@@ -7998,8 +8231,11 @@ static void populate_block_nets(flat_ctx_t *fc, blk_node_t *bn,
       }
    }
 
-   for (unsigned i = 0; i < bn->children.count; i++)
-      populate_block_nets(fc, bn->children.items[i], env, false);
+   for (unsigned i = 0; i < bn->children.count; i++) {
+      blk_node_t *ch = bn->children.items[i];
+      if (ch->region_id == fc->r->id)
+         populate_block_nets(fc, ch, env, false);
+   }
 }
 
 // Returns canonical whole-net ID if `expr` refers to the entire net (either
@@ -8110,8 +8346,11 @@ static void collapse_port_maps(flat_ctx_t *fc, blk_node_t *bn, bool is_root)
       }
    }
 
-   for (unsigned i = 0; i < bn->children.count; i++)
-      collapse_port_maps(fc, bn->children.items[i], false);
+   for (unsigned i = 0; i < bn->children.count; i++) {
+      blk_node_t *ch = bn->children.items[i];
+      if (ch->region_id == fc->r->id)
+         collapse_port_maps(fc, ch, false);
+   }
 }
 
 static int32_t emit_const_init_vert(flat_ctx_t *fc, blk_env_t *env,
@@ -8681,8 +8920,11 @@ static void lower_block_body(flat_ctx_t *fc, blk_node_t *bn)
       }
    }
 
-   for (unsigned i = 0; i < bn->children.count; i++)
-      lower_block_body(fc, bn->children.items[i]);
+   for (unsigned i = 0; i < bn->children.count; i++) {
+      blk_node_t *ch = bn->children.items[i];
+      if (ch->region_id == fc->r->id)
+         lower_block_body(fc, ch);
+   }
 }
 
 static int cmp_slice_wr(const void *a, const void *b)
@@ -9170,6 +9412,213 @@ static void emit_multi_nba_pulse_ffs(flat_ctx_t *fc)
    free(seen_vert);
 }
 
+static void add_cutout_shell(core_region_t *r, tree_t block)
+{
+   for (unsigned i = 0; i < r->cutout_shells.count; i++) {
+      if (r->cutout_shells.items[i] == block)
+         return;
+   }
+   APUSH(r->cutout_shells, block);
+}
+
+static void wire_cutout_children(flat_ctx_t *fc, blk_node_t *root_bn,
+                                 blk_node_t *bn)
+{
+   core_region_t *r = fc->r;
+   blk_env_t *penv = hash_get(fc->bn_to_env, bn);
+
+   for (unsigned ci = 0; ci < bn->children.count; ci++) {
+      blk_node_t *ch = bn->children.items[ci];
+      if (ch->region_id == r->id) {
+         wire_cutout_children(fc, root_bn, ch);
+         continue;
+      }
+
+      // Cut-out child boundary: record ancestor shells up to root_bn
+      for (blk_node_t *anc = bn; anc != NULL && anc != root_bn; anc = anc->parent)
+         add_cutout_shell(r, anc->block);
+
+      core_cutout_t co = {
+         .block     = ch->block,
+         .hier_name = ch->hier_name,
+      };
+
+      const unsigned bdecls = tree_decls(ch->block);
+      for (unsigned j = 0; j < bdecls; j++) {
+         tree_t td = tree_decl(ch->block, j);
+         if (tree_kind(td) != T_VERILOG)
+            continue;
+         vlog_node_t pm = tree_vlog(td);
+         if (vlog_kind(pm) != V_PORT_MAP || !vlog_has_ref(pm)
+             || !vlog_has_value(pm))
+            continue;
+
+         vlog_node_t formal = vlog_ref(pm);
+         vlog_node_t actual = vlog_value(pm);
+         const unsigned pk = vlog_subkind(formal);
+
+         uint32_t fw = 1, fmd = 0;
+         int64_t fmlo = 0;
+         bool fsg = false, fts = false, fim = false, fmu = true;
+         if (!decl_type_info(formal, &fw, &fsg, &fts, &fim, &fmd, &fmlo, &fmu)
+             || fim)
+            continue;
+
+         if (pk == V_PORT_INPUT) {
+            // Check for zero-delta passthrough to a root V_PORT_INPUT port
+            vlog_node_t pt_port = NULL;
+            uint32_t pt_off = 0;
+
+            const int32_t pnid = whole_net_ref(fc, penv, actual);
+            if (pnid >= 0) {
+               const core_net_t *pnet = &(r->nets.items[pnid]);
+               if ((pnet->flags & CORE_NET_INPUT) && pnet->width == fw
+                   && pnet->is_two_state == fts) {
+                  for (unsigned k = 0; k < r->inputs.count; k++) {
+                     if (r->input_ports.items[k] != NULL
+                         && core_net_find(r, r->inputs.items[k]) == pnid) {
+                        pt_port = r->input_ports.items[k];
+                        pt_off = 0;
+                        break;
+                     }
+                  }
+               }
+            }
+            if (pt_port == NULL) {
+               blk_node_t *owner = NULL;
+               vlog_node_t decl = NULL;
+               uint64_t lo64 = 0, hi64 = 0;
+               bool exact = false;
+               if (target_static_range(bn, actual, &owner, &decl, NULL,
+                                       &lo64, &hi64, false, &exact)
+                   && exact && owner == root_bn && hi64 - lo64 + 1 == fw) {
+                  vlog_node_t rp = find_block_port_for_decl(root_bn, decl);
+                  if (rp != NULL && vlog_subkind(rp) == V_PORT_INPUT) {
+                     uint32_t rw = 1, rmd = 0;
+                     int64_t rmlo = 0;
+                     bool rsg = false, rts = false, rim = false, rmu = true;
+                     if (decl_type_info(rp, &rw, &rsg, &rts, &rim, &rmd,
+                                        &rmlo, &rmu)
+                         && !rim && rts == fts && hi64 < rw) {
+                        pt_port = rp;
+                        pt_off = (uint32_t)(rw - (hi64 + 1));
+                     }
+                  }
+               }
+            }
+
+            if (pt_port != NULL) {
+               const uint32_t pt_idx = r->passthroughs.count;
+               APUSH(r->passthroughs, ((core_passthrough_t){
+                  .root_port  = pt_port,
+                  .sig_offset = pt_off,
+               }));
+               APUSH(co.ports, ((core_cutout_port_t){
+                  .formal = formal,
+                  .kind   = CORE_CUTOUT_PASSTHROUGH,
+                  .io_idx = pt_idx,
+               }));
+            }
+            else {
+               const int32_t syn_nid = (int32_t)r->nets.count;
+               core_net_t snet = {
+                  .id           = syn_nid,
+                  .width        = fw,
+                  .is_signed    = fsg,
+                  .is_two_state = fts,
+                  .flags        = CORE_NET_OUTPUT,
+                  .block        = ch->block,
+                  .decl         = formal,
+                  .hier_name    = ident_prefix(ch->hier_name, vlog_ident(formal), '.'),
+                  .alias_to     = -1,
+                  .driver_v     = -1,
+                  .init_v       = -1,
+                  .rd_vert      = -1,
+               };
+               APUSH(r->nets, snet);
+               const uint32_t out_idx = r->outputs.count;
+               APUSH(r->outputs, syn_nid);
+               APUSH(r->output_ports, NULL);
+               APUSH(co.ports, ((core_cutout_port_t){
+                  .formal = formal,
+                  .kind   = CORE_CUTOUT_INPUT,
+                  .io_idx = out_idx,
+               }));
+
+               int32_t rhs_v = lower_rhs_expr(fc, penv, NULL, actual, fw);
+               rhs_v = emit_resize(fc, rhs_v, fw,
+                                   r->verts.items[rhs_v].is_signed != 0);
+               r->nets.items[syn_nid].driver_v = rhs_v;
+               if (r->verts.items[rhs_v].op == CORE_OP_CONST)
+                  r->nets.items[syn_nid].flags |= CORE_NET_CONST;
+            }
+         }
+         else if (pk == V_PORT_OUTPUT) {
+            const int32_t syn_nid = (int32_t)r->nets.count;
+            core_net_t snet = {
+               .id           = syn_nid,
+               .width        = fw,
+               .is_signed    = fsg,
+               .is_two_state = fts,
+               .flags        = CORE_NET_INPUT,
+               .block        = ch->block,
+               .decl         = formal,
+               .hier_name    = ident_prefix(ch->hier_name, vlog_ident(formal), '.'),
+               .alias_to     = -1,
+               .driver_v     = -1,
+               .init_v       = -1,
+               .rd_vert      = -1,
+            };
+            APUSH(r->nets, snet);
+            const uint32_t in_idx = r->inputs.count;
+            APUSH(r->inputs, syn_nid);
+            APUSH(r->input_ports, NULL);
+            APUSH(co.ports, ((core_cutout_port_t){
+               .formal = formal,
+               .kind   = CORE_CUTOUT_OUTPUT,
+               .io_idx = in_idx,
+            }));
+
+            const int32_t rhs_v = emit_net_rd(fc, syn_nid);
+            record_cont_assign_lhs(fc, penv, actual, rhs_v);
+         }
+         else if (pk == V_PORT_INOUT) {
+            blk_node_t *owner = NULL;
+            vlog_node_t decl = NULL;
+            uint64_t lo64 = 0, hi64 = 0;
+            bool exact = false;
+            if (!target_static_range(bn, actual, &owner, &decl, NULL,
+                                     &lo64, &hi64, false, &exact)
+                || !exact || owner != root_bn) {
+               emit_opaque(fc, 1, "cutout inout non-root", pm, ch->block);
+               continue;
+            }
+            vlog_node_t rp = find_block_port_for_decl(root_bn, decl);
+            if (rp == NULL) {
+               emit_opaque(fc, 1, "cutout inout missing root port", pm, ch->block);
+               continue;
+            }
+            uint32_t rw = 1, rmd = 0;
+            int64_t rmlo = 0;
+            bool rsg = false, rts = false, rim = false, rmu = true;
+            decl_type_info(rp, &rw, &rsg, &rts, &rim, &rmd, &rmlo, &rmu);
+            const uint32_t pt_idx = r->passthroughs.count;
+            APUSH(r->passthroughs, ((core_passthrough_t){
+               .root_port  = rp,
+               .sig_offset = (uint32_t)(rw - (hi64 + 1)),
+            }));
+            APUSH(co.ports, ((core_cutout_port_t){
+               .formal = formal,
+               .kind   = CORE_CUTOUT_PASSTHROUGH,
+               .io_idx = pt_idx,
+            }));
+         }
+      }
+
+      APUSH(r->cutouts, co);
+   }
+}
+
 static core_region_t *flatten_region(build_index_t *idx, blk_node_t *root_bn,
                                      int32_t region_id)
 {
@@ -9205,6 +9654,9 @@ static core_region_t *flatten_region(build_index_t *idx, blk_node_t *root_bn,
       r->inputs.items[i] = core_net_find(r, r->inputs.items[i]);
    for (unsigned i = 0; i < r->outputs.count; i++)
       r->outputs.items[i] = core_net_find(r, r->outputs.items[i]);
+
+   // 2b. Wire ineligible cut-out child instances as boundary I/O / passthroughs
+   wire_cutout_children(&fc, root_bn, root_bn);
 
    // 3. Lower non-collapsed V_PORT_MAPs as continuous assignments
    for (unsigned i = 0; i < fc.port_assigns.count; i++) {
@@ -9394,13 +9846,13 @@ static void print_core_report(const core_design_t *d, const build_index_t *idx,
          const core_region_t *r = d->regions.items[i];
          printf("  region[%u] %s: blocks=%u verts=%u (expr=%u const=%u rd=%u "
                 "memrd=%u ff=%u latch=%u memwr=%u opaque=%u) mems=%u "
-                "nets=%u (collapsed=%u in=%u out=%u mat=%u)\n",
+                "nets=%u (collapsed=%u in=%u out=%u mat=%u cut=%u)\n",
                 i, istr(r->root_name), r->blocks.count, r->verts.count,
                 r->n_expr_verts, r->n_const_verts, r->n_net_rd_verts,
                 r->n_mem_rd_verts, r->ffs.count, r->latches.count,
                 r->memwrs.count, r->opaques.count, r->memories.count,
                 r->nets.count, r->n_collapsed_nets, r->inputs.count,
-                r->outputs.count, r->n_materialised);
+                r->outputs.count, r->n_materialised, r->cutouts.count);
 
          if (r->opaques.count > 0) {
             const unsigned show = MIN(r->opaques.count, 10u);
@@ -9434,16 +9886,16 @@ static void print_core_report(const core_design_t *d, const build_index_t *idx,
       // Histogram of the first disqualification reason of each block,
       // by reason and module
       {
-         char (*key)[96] = xcalloc(512 * sizeof(*key));
+         char (*key)[256] = xcalloc(512 * sizeof(*key));
          unsigned *cnt = xcalloc(512 * sizeof(unsigned)), nk = 0;
          for (unsigned i = 0; i < idx->all_blocks.count; i++) {
             const blk_node_t *bn = idx->all_blocks.items[i];
             if (bn->eligible || bn->disq_reason == NULL)
                continue;
-            char buf[96];
-            checked_sprintf(buf, sizeof(buf), "%s (%s)", bn->disq_reason,
-                            bn->body != NULL && vlog_has_ident(bn->body)
-                            ? istr(vlog_ident(bn->body)) : "?");
+            char buf[256];
+            snprintf(buf, sizeof(buf), "%s (%s)", bn->disq_reason,
+                     bn->body != NULL && vlog_has_ident(bn->body)
+                     ? istr(vlog_ident(bn->body)) : "?");
             unsigned k = 0;
             while (k < nk && strcmp(key[k], buf) != 0)
                k++;
@@ -9527,7 +9979,7 @@ core_design_t *svcore_build_regions(tree_t top)
       check_block_local_eligibility(&idx, idx.all_blocks.items[i]);
 
    for (unsigned i = 0; i < idx.roots.count; i++)
-      compute_subtree_eligibility(idx.roots.items[i]);
+      compute_subtree_eligibility(&idx, idx.roots.items[i]);
 
    for (unsigned i = 0; i < idx.roots.count; i++)
       check_boundary_output_drivers(&idx, idx.roots.items[i]);
@@ -9588,6 +10040,7 @@ core_design_t *svcore_build_regions(tree_t top)
       if (bn->mat_decls != NULL) hset_free(bn->mat_decls);
       if (bn->ext_wr_decls != NULL) hset_free(bn->ext_wr_decls);
       if (bn->forced_decls != NULL) hset_free(bn->forced_decls);
+      if (bn->inout_passthru_ports != NULL) hset_free(bn->inout_passthru_ports);
       free(bn);
    }
    ACLEAR(idx.all_blocks);

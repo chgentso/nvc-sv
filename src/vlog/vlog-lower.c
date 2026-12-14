@@ -57030,9 +57030,11 @@ static void vlog_lower_core_region_root(vlog_gen_t *g, const core_region_t *r,
                                      t_ptr, MIR_NULL_STAMP,
                                      reg_args, ARRAY_LEN(reg_args));
 
-   // Bind primary input ports
+   // Bind primary input ports (NULL entries are cut-out outputs bound by the child)
    for (unsigned i = 0; i < r->inputs.count; i++) {
       vlog_node_t port = r->input_ports.items[i];
+      if (port == NULL)
+         continue;
       int hops = 0;
       mir_value_t sig = mir_search_object(mu, port, &hops);
       assert(!mir_is_null(sig) && hops == 0);
@@ -57048,15 +57050,38 @@ static void vlog_lower_core_region_root(vlog_gen_t *g, const core_region_t *r,
       mir_build_consume(mu, res);
    }
 
-   // Bind primary output ports
+   // Bind primary output ports (NULL entries are cut-out inputs bound by the child)
    for (unsigned i = 0; i < r->outputs.count; i++) {
       vlog_node_t port = r->output_ports.items[i];
+      if (port == NULL)
+         continue;
       int hops = 0;
       mir_value_t sig = mir_search_object(mu, port, &hops);
       assert(!mir_is_null(sig) && hops == 0);
       mir_value_t b_args[] = {
          reg,
          mir_const(mu, t_offset, SVCORE_BIND_OUTPUT),
+         mir_const(mu, t_offset, i),
+         sig,
+      };
+      mir_value_t res = mir_build_fcall(mu, ident_new("__svcore_bind"),
+                                        t_offset, MIR_NULL_STAMP,
+                                        b_args, ARRAY_LEN(b_args));
+      mir_build_consume(mu, res);
+   }
+
+   // Bind root port passthrough slices aliased into cut-out children
+   for (unsigned i = 0; i < r->passthroughs.count; i++) {
+      const core_passthrough_t *pt = &(r->passthroughs.items[i]);
+      int hops = 0;
+      mir_value_t sig = mir_search_object(mu, pt->root_port, &hops);
+      assert(!mir_is_null(sig) && hops == 0);
+      if (pt->sig_offset > 0)
+         sig = mir_build_array_ref(mu, sig,
+                                   mir_const(mu, t_offset, pt->sig_offset));
+      mir_value_t b_args[] = {
+         reg,
+         mir_const(mu, t_offset, SVCORE_BIND_PASSTHROUGH),
          mir_const(mu, t_offset, i),
          sig,
       };
@@ -57107,11 +57132,29 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
    tree_t hier = tree_decl(b, 0);
    assert(tree_kind(hier) == T_HIER);
 
+   ident_t qual = tree_ident(hier);
+
+   if (!sv_elab_only && svcore_is_cutout_shell(b)) {
+      mir_unit_t *mu = mir_unit_new(mc, qual, tree_to_object(b),
+                                    MIR_UNIT_FUNCTION, NULL);
+      mir_type_t t_ptr = mir_pointer_type(mu, mir_int_type(mu, 0, 255));
+      mir_value_t res = mir_build_fcall(mu, ident_new("__svcore_register_shell"),
+                                        t_ptr, MIR_NULL_STAMP, NULL, 0);
+      mir_set_result(mu, t_ptr);
+      mir_build_return(mu, res);
+      mir_optimise(mu, MIR_PASS_O1);
+      mir_put_unit(mc, mu);
+      return;
+   }
+
+   ident_t co_root_name = NULL;
+   const core_cutout_t *co = sv_elab_only
+      ? NULL : svcore_find_cutout(b, &co_root_name);
+
    mir_shape_t *shape = NULL;
-   if (parent != NULL)
+   if (parent != NULL && co == NULL)
       shape = mir_get_shape(mc, parent);
 
-   ident_t qual = tree_ident(hier);
    mir_unit_t *mu = mir_unit_new(mc, qual, tree_to_object(b),
                                  MIR_UNIT_FUNCTION, shape);
 
@@ -57189,6 +57232,20 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
    ident_t var_name = ident_new("NVC.VERILOG.T_WIRE$resolution");
    mir_value_t resfn = mir_build_link_var(mu, pkg, var_name, t_resolution);
 
+   mir_value_t co_reg = MIR_NULL_VALUE;
+   if (co != NULL && co->ports.count > 0) {
+      mir_type_t t_ptr = mir_pointer_type(mu, t_net_value);
+      mir_value_t rstr = mir_build_address_of(
+         mu, mir_const_string(mu, istr(co_root_name)));
+      mir_value_t f_args[] = {
+         rstr,
+         mir_const(mu, t_offset, (int64_t)ident_len(co_root_name)),
+      };
+      co_reg = mir_build_fcall(mu, ident_new("__svcore_find_region"),
+                               t_ptr, MIR_NULL_STAMP,
+                               f_args, ARRAY_LEN(f_args));
+   }
+
    for (int i = 1; i < vhdl_ndecls; i++) {
       tree_t t = tree_decl(b, i);
       assert(tree_kind(t) == T_VERILOG);
@@ -57199,6 +57256,61 @@ void vlog_lower_block(mir_context_t *mc, ident_t parent, tree_t b)
 
       vlog_node_t port = vlog_ref(v);
       assert(vlog_kind(port) == V_PORT_DECL);
+
+      if (co != NULL) {
+         const core_cutout_port_t *cp = NULL;
+         for (unsigned k = 0; k < co->ports.count; k++) {
+            if (co->ports.items[k].formal == port) {
+               cp = &(co->ports.items[k]);
+               break;
+            }
+         }
+         if (cp == NULL)
+            continue;
+         if (cp->kind == CORE_CUTOUT_PASSTHROUGH) {
+            mir_type_t t_sig = mir_signal_type(mu, t_net_value);
+            mir_value_t pt_args[] = {
+               co_reg,
+               mir_const(mu, t_offset, (int64_t)cp->io_idx),
+            };
+            mir_value_t nets = mir_build_fcall(
+               mu, ident_new("__svcore_get_passthrough"),
+               t_sig, MIR_NULL_STAMP, pt_args, ARRAY_LEN(pt_args));
+            mir_put_object(mu, port, nets);
+         }
+         else {
+            vlog_node_t d = vlog_ref(port);
+            switch (vlog_kind(d)) {
+            case V_NET_DECL:
+               vlog_lower_net_signal(&g, d, hash_get(map, d), resfn, 0);
+               break;
+            case V_VAR_DECL:
+               vlog_lower_port_var(&g, body, port, hash_get(map, d));
+               break;
+            default:
+               should_not_reach_here();
+            }
+            int hops;
+            mir_value_t var = mir_search_object(mu, d, &hops);
+            assert(!mir_is_null(var) && hops == 0);
+            mir_value_t nets = mir_build_load(mu, var);
+            mir_put_object(mu, port, nets);
+
+            const svcore_bind_kind_t bk = (cp->kind == CORE_CUTOUT_INPUT)
+               ? SVCORE_BIND_OUTPUT : SVCORE_BIND_INPUT;
+            mir_value_t b_args[] = {
+               co_reg,
+               mir_const(mu, t_offset, bk),
+               mir_const(mu, t_offset, (int64_t)cp->io_idx),
+               nets,
+            };
+            mir_value_t res = mir_build_fcall(mu, ident_new("__svcore_bind"),
+                                              t_offset, MIR_NULL_STAMP,
+                                              b_args, ARRAY_LEN(b_args));
+            mir_build_consume(mu, res);
+         }
+         continue;
+      }
 
       if (vlog_nettype_of(port) != NULL) {
          vlog_lower_nettype_port(&g, v, vhdl_nports > 0);

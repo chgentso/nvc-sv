@@ -36,9 +36,10 @@ typedef enum {
 } svcore_slot_t;
 
 typedef enum {
-   SVCORE_BIND_INPUT  = 0,
-   SVCORE_BIND_OUTPUT = 1,
-   SVCORE_BIND_MAT    = 2,
+   SVCORE_BIND_INPUT       = 0,
+   SVCORE_BIND_OUTPUT      = 1,
+   SVCORE_BIND_MAT         = 2,
+   SVCORE_BIND_PASSTHROUGH = 3,
 } svcore_bind_kind_t;
 
 // Descriptor serialization (build time -> embedded MIR const array)
@@ -52,13 +53,19 @@ void watch_set_inline_svcore(rt_watch_t *w, bool enable);
 void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr);
 void rt_svcore_print_stats(rt_svcore_mgr_t *mgr);
 
-// Registration intrinsics (called from lowered root block MIR via jit-intrin.c)
+// Registration intrinsics (called from lowered block MIR via jit-intrin.c)
 void *x_svcore_register(const void *desc_blob, size_t size);
 void x_svcore_bind(void *reg_ptr, uint32_t kind, uint32_t idx,
                    sig_shared_t *ss, int32_t offset);
+void *x_svcore_find_region(const char *root_name, size_t len);
+void *x_svcore_register_shell(void);
+void x_svcore_get_passthrough(void *reg_ptr, uint32_t idx,
+                              sig_shared_t **ss_out, int32_t *off_out);
 
 // Scope & hierarchical reference queries (reheat.c, ename.c)
 bool rt_svcore_is_root_scope(rt_model_t *m, rt_scope_t *s);
+bool rt_svcore_scope_has_cutouts(rt_model_t *m, rt_scope_t *s);
+bool rt_svcore_is_shell_scope(rt_model_t *m, rt_scope_t *s);
 void *rt_svcore_hier_var(rt_model_t *m, tree_t block, ident_t name);
 
 // Inline input watch callback (model.c)

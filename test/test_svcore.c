@@ -4689,6 +4689,238 @@ START_TEST(test_svcore_explicit_sens_unpacked_and_skip_opaque)
 }
 END_TEST
 
+START_TEST(test_svcore_cutout_child_and_persist)
+{
+   // Verify ineligible child cut-out boundaries inside a core region:
+   // 1. Direct cut-out child (ineligible due to #1 delay) communicating
+   //    bidirectionally with core logic, with root-input clk passthrough.
+   // 2. Deeply nested cut-out child inside an eligible submodule + generate
+   //    block (exercises thin scope shells).
+   // 3. Cut-out inout pad child connected directly to a root output port
+   //    (exercises SVCORE_BIND_PASSTHROUGH on V_PORT_INOUT).
+   // 4. Separate -e / -r via .elab.mir persistence (both 2s and 4s modes).
+   const char *src =
+      "module cutout_delay_cell (\n"
+      "  input  logic       clk,\n"
+      "  input  logic [7:0] din,\n"
+      "  output logic [7:0] dout\n"
+      ");\n"
+      "  always @(posedge clk) begin\n"
+      "    dout <= #1 (din ^ 8'h5a);\n"
+      "  end\n"
+      "endmodule\n"
+      "\n"
+      "module cutout_comb_cell (\n"
+      "  input  logic [7:0] a,\n"
+      "  output logic [7:0] y\n"
+      ");\n"
+      "  always @(a) begin\n"
+      "    #0 y = a + 8'h03;\n"
+      "  end\n"
+      "endmodule\n"
+      "\n"
+      "module cutout_io_pad (\n"
+      "  input  logic din,\n"
+      "  inout  wire  pad\n"
+      ");\n"
+      "  assign pad = din;\n"
+      "endmodule\n"
+      "\n"
+      "module eligible_sub (\n"
+      "  input  logic [7:0] x,\n"
+      "  output logic [7:0] z\n"
+      ");\n"
+      "  wire [7:0] mid;\n"
+      "  assign mid = x + 8'h01;\n"
+      "  generate\n"
+      "    if (1) begin : gen_wrap\n"
+      "      cutout_comb_cell u_nested (.a(mid), .y(z));\n"
+      "    end\n"
+      "  endgenerate\n"
+      "endmodule\n"
+      "\n"
+      "module dut_with_cutouts (\n"
+      "  input  logic       clk,\n"
+      "  input  logic       rst_n,\n"
+      "  input  logic [7:0] in_val,\n"
+      "  output logic [7:0] out_seq,\n"
+      "  output logic [7:0] out_nested,\n"
+      "  output wire  [1:0] pad_out\n"
+      ");\n"
+      "  logic [7:0] reg_q;\n"
+      "  wire  [7:0] delay_q;\n"
+      "  always @(posedge clk or negedge rst_n) begin\n"
+      "    if (!rst_n) reg_q <= 8'h00;\n"
+      "    else        reg_q <= in_val + 8'h10;\n"
+      "  end\n"
+      "  cutout_delay_cell u_delay (.clk(clk), .din(reg_q), .dout(delay_q));\n"
+      "  assign out_seq = delay_q + 8'h01;\n"
+      "  eligible_sub u_sub (.x(reg_q), .z(out_nested));\n"
+      "  cutout_io_pad u_pad0 (.din(reg_q[0]), .pad(pad_out[0]));\n"
+      "  cutout_io_pad u_pad1 (.din(reg_q[4]), .pad(pad_out[1]));\n"
+      "endmodule\n"
+      "\n"
+      "module tb_cutout_persist;\n"
+      "  logic clk = 0, rst_n = 0;\n"
+      "  logic [7:0] in_val = 8'h00;\n"
+      "  wire  [7:0] out_seq, out_nested;\n"
+      "  wire  [1:0] pad_out;\n"
+      "  logic [7:0] err_cnt = 8'h00;\n"
+      "  logic       done = 1'b0;\n"
+      "\n"
+      "  dut_with_cutouts u_dut (\n"
+      "    .clk(clk), .rst_n(rst_n), .in_val(in_val),\n"
+      "    .out_seq(out_seq), .out_nested(out_nested), .pad_out(pad_out)\n"
+      "  );\n"
+      "\n"
+      "  initial begin\n"
+      "    #2 rst_n = 1;\n"
+      "    in_val = 8'h05;\n"
+      "    #5 clk = 1; #5 clk = 0;\n"
+      "    // After cycle 1: reg_q = 0x15, delay_q sampled old 0x00 -> 0x5a, out_seq = 0x5b\n"
+      "    if (out_seq !== 8'h5b) err_cnt = err_cnt + 1;\n"
+      "    // out_nested = reg_q + 1 + 3 = 0x19\n"
+      "    if (out_nested !== 8'h19) err_cnt = err_cnt + 1;\n"
+      "    // pad_out = {reg_q[4], reg_q[0]} = {1, 1} = 2'b11\n"
+      "    if (pad_out !== 2'b11) err_cnt = err_cnt + 1;\n"
+      "    in_val = 8'h02;\n"
+      "    #5 clk = 1; #5 clk = 0;\n"
+      "    // After cycle 2: reg_q = 0x12, delay_q sampled old 0x15 -> 0x4f, out_seq = 0x50\n"
+      "    if (out_seq !== 8'h50) err_cnt = err_cnt + 1;\n"
+      "    // out_nested = 0x12 + 4 = 0x16\n"
+      "    if (out_nested !== 8'h16) err_cnt = err_cnt + 1;\n"
+      "    // pad_out = {reg_q[4], reg_q[0]} = {1, 0} = 2'b10\n"
+      "    if (pad_out !== 2'b10) err_cnt = err_cnt + 1;\n"
+      "    done = 1'b1;\n"
+      "    #1 $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast = opt_get_int(OPT_ISLAND_FAST);
+   const char *saved_elab_mir = getenv("NVC_ELAB_MIR");
+   char *saved_mir_copy LOCAL =
+      saved_elab_mir != NULL ? xstrdup(saved_elab_mir) : NULL;
+   const char *saved_4s = getenv("NVC_SV_CORE_4S");
+   char *saved_4s_copy LOCAL =
+      saved_4s != NULL ? xstrdup(saved_4s) : NULL;
+   unsetenv("NVC_ELAB_MIR");
+   unsetenv("NVC_SV_CORE_4S");
+
+   char workdir[128], libspec[160];
+   checked_sprintf(workdir, sizeof(workdir), "svcore_cutout_%d", (int)getpid());
+   checked_sprintf(libspec, sizeof(libspec), "COREWORK:%s", workdir);
+
+   lib_t saved_work = lib_work();
+   lib_t wlib = lib_new(libspec);
+   lib_set_work(wlib);
+
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+   opt_set_int(OPT_ISLAND_FAST, 1);
+
+   mir_context_t *mc0 = mir_context_new();
+   unit_registry_t *ur0 = unit_registry_new(mc0);
+   jit_t *j0 = jit_new(ur0, mc0);
+   rt_model_t *m0 = model_new(j0, NULL);
+
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, strlen(src), loc_file_ref("test_cutout.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t top_v = NULL;
+   for (;;) {
+      vlog_node_t vm = vlog_parse();
+      if (vm == NULL)
+         break;
+      lib_put_vlog(wlib, vm);
+      vlog_check(vm);
+      vlog_simp(vm);
+      top_v = vm;
+   }
+   ck_assert_ptr_nonnull(top_v);
+   fail_if_errors();
+   lib_save(wlib);
+
+   object_t *tops[1] = { vlog_to_object(top_v) };
+   tree_t e = elab(tops, 1, j0, ur0, mc0, NULL, NULL, m0);
+   ck_assert_ptr_nonnull(e);
+   fail_if_errors();
+
+   core_design_t *d0 = svcore_get_design();
+   ck_assert_ptr_nonnull(d0);
+   ck_assert_uint_eq(d0->regions.count, 1);
+   core_region_t *r0 = d0->regions.items[0];
+   ck_assert(svcore_region_is_active(r0));
+   ck_assert_uint_eq(r0->cutouts.count, 4);
+   ck_assert_uint_ge(r0->cutout_shells.count, 1);
+
+   lib_put(wlib, e);
+   lib_save(wlib);
+   ck_assert(mir_persist_write(wlib, e, mc0));
+
+   model_free(m0);
+   jit_free(j0);
+   unit_registry_free(ur0);
+   mir_context_free(mc0);
+   vlog_lower_forget_context();
+   svcore_reset();
+
+   for (int pass = 0; pass < 2; pass++) {
+      if (pass == 0)
+         unsetenv("NVC_SV_CORE_4S");
+      else
+         setenv("NVC_SV_CORE_4S", "1", 1);
+
+      mir_context_t *mc1 = mir_context_new();
+      unit_registry_t *ur1 = unit_registry_new(mc1);
+      jit_t *j1 = jit_new(ur1, mc1);
+      vpi_context_t *vpi1 = vpi_context_new();
+      rt_model_t *m1 = model_new(j1, NULL);
+
+      reheat(e, ur1, mc1, NULL, m1);
+      fail_if_errors();
+
+      mir_persist_stats_t pstats = {};
+      mir_persist_get_stats(mc1, &pstats);
+      ck_assert(pstats.loaded);
+
+      vpi_context_initialise(vpi1, e, m1, j1, 0, NULL);
+      model_reset(m1);
+      model_run(m1, UINT64_MAX);
+      fail_if_errors();
+
+      tree_t top_blk = tree_stmt(e, 0);
+      ck_assert_uint_eq(read_u8_signal(m1, top_blk, "done"), 1);
+      ck_assert_uint_eq(read_u8_signal(m1, top_blk, "err_cnt"), 0);
+
+      model_free(m1);
+      vpi_context_free(vpi1);
+      jit_free(j1);
+      unit_registry_free(ur1);
+      mir_context_free(mc1);
+      vlog_lower_forget_context();
+      svcore_reset();
+   }
+
+   lib_set_work(saved_work);
+   lib_destroy(wlib);
+   lib_free(wlib);
+
+   if (saved_mir_copy != NULL)
+      setenv("NVC_ELAB_MIR", saved_mir_copy, 1);
+   else
+      unsetenv("NVC_ELAB_MIR");
+   if (saved_4s_copy != NULL)
+      setenv("NVC_SV_CORE_4S", saved_4s_copy, 1);
+   else
+      unsetenv("NVC_SV_CORE_4S");
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -4728,6 +4960,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_udp_seq);
    tcase_add_test(tc, test_svcore_mixed_slices_glitch_and_blocking_clk);
    tcase_add_test(tc, test_svcore_explicit_sens_unpacked_and_skip_opaque);
+   tcase_add_test(tc, test_svcore_cutout_child_and_persist);
    suite_add_tcase(s, tc);
 
    return s;

@@ -42,7 +42,7 @@
 // Serialized Binary Descriptor Format (persisted in .elab.mir const data)
 
 #define CORE_DESC_MAGIC    0x45524F43u   // "CORE"
-#define CORE_DESC_VERSION  14u
+#define CORE_DESC_VERSION  15u
 
 typedef enum {
    CORE_DOM_DERIVED   = (1u << 0),
@@ -107,6 +107,8 @@ typedef struct {
    uint32_t n_u64_pool;
    uint32_t strtab_bytes;
    uint32_t step_gating_ok;
+   uint32_t n_passthroughs;
+   uint32_t has_cutouts;
 } core_desc_hdr_t;
 
 typedef struct {
@@ -1216,6 +1218,8 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       .n_u64_pool     = u64_pool.count,
       .strtab_bytes   = sb.strtab.count,
       .step_gating_ok = s->step_gating_ok ? 1u : 0u,
+      .n_passthroughs = r->passthroughs.count,
+      .has_cutouts    = r->cutouts.count > 0 ? 1u : 0u,
    };
 
    size_t off = 0;
@@ -1425,6 +1429,7 @@ struct _core_rt_region {
    core_sig_bind_t  *out_sigs;
    core_sig_bind_t  *mat_sigs;
    core_sig_ref_t   *mat_refs;
+   core_sig_ref_t   *pt_refs;
    rt_watch_t      **in_watches;
    core_watch_ctx_t *watch_ctxs;
 
@@ -1556,6 +1561,10 @@ struct _rt_svcore_mgr {
    A(core_rt_region_t *) commit_regs;
    A(core_rt_region_t *) viol_regs;
    hset_t               *root_scopes;
+   hset_t               *cutout_root_scopes;
+   hset_t               *shell_scopes;
+   A(void *)             shell_dummies;
+   shash_t              *region_map;   // "<root_hier>" -> core_rt_region_t *
    shash_t              *mat_map;      // "<block_hier>.<decl>" -> core_sig_ref_t *
    bool                  any_dirty;
    bool                  any_trigs;
@@ -3408,9 +3417,12 @@ static rt_svcore_mgr_t *get_or_create_mgr(rt_model_t *m)
    rt_svcore_mgr_t **ref = rt_svcore_model_ref(m);
    if (*ref == NULL) {
       rt_svcore_mgr_t *mgr = xcalloc(sizeof(rt_svcore_mgr_t));
-      mgr->model       = m;
-      mgr->root_scopes = hset_new(16);
-      mgr->mat_map     = shash_new(32);
+      mgr->model              = m;
+      mgr->root_scopes        = hset_new(16);
+      mgr->cutout_root_scopes = hset_new(16);
+      mgr->shell_scopes       = hset_new(16);
+      mgr->region_map         = shash_new(32);
+      mgr->mat_map            = shash_new(32);
 
       const char *e4s = getenv("NVC_SV_CORE_4S");
       mgr->force_4s = (e4s != NULL && *e4s != '\0' && atoi(e4s) > 0);
@@ -3466,6 +3478,8 @@ void *x_svcore_register(const void *desc_blob, size_t size)
    reg->out_sigs  = xcalloc_array(MAX(1u, h->n_outputs), sizeof(core_sig_bind_t));
    reg->mat_sigs  = xcalloc_array(MAX(1u, h->n_mats), sizeof(core_sig_bind_t));
    reg->mat_refs  = xcalloc_array(MAX(1u, h->n_mats), sizeof(core_sig_ref_t));
+   if (h->n_passthroughs > 0)
+      reg->pt_refs = xcalloc_array(h->n_passthroughs, sizeof(core_sig_ref_t));
 
    reg->comb_2s   = xcalloc_array(MAX(1u, h->n_comb_parts), sizeof(core_jit_fn_t));
    reg->comb_4s   = xcalloc_array(MAX(1u, h->n_comb_parts), sizeof(core_jit_fn_t));
@@ -3745,8 +3759,12 @@ void *x_svcore_register(const void *desc_blob, size_t size)
    }
 
    APUSH(mgr->regions, reg);
-   if (reg->root_scope != NULL)
+   if (reg->root_scope != NULL) {
       hset_insert(mgr->root_scopes, reg->root_scope);
+      if (h->has_cutouts)
+         hset_insert(mgr->cutout_root_scopes, reg->root_scope);
+   }
+   shash_put(mgr->region_map, desc_str(&(reg->d), h->root_name_str), reg);
 
    return reg;
 }
@@ -3786,7 +3804,50 @@ void x_svcore_bind(void *reg_ptr, uint32_t kind, uint32_t idx,
          shash_put(reg->mgr->mat_map, tb_get(tb), &(reg->mat_refs[idx]));
       }
       break;
+
+   case SVCORE_BIND_PASSTHROUGH:
+      assert(idx < reg->d.hdr->n_passthroughs);
+      reg->pt_refs[idx].shared = ss;
+      reg->pt_refs[idx].offset = offset;
+      break;
    }
+}
+
+void *x_svcore_find_region(const char *root_name, size_t len)
+{
+   rt_model_t *m = get_model();
+   rt_svcore_mgr_t *mgr = *rt_svcore_model_ref(m);
+   assert(mgr != NULL);
+
+   char *buf LOCAL = xmalloc(len + 1);
+   memcpy(buf, root_name, len);
+   buf[len] = '\0';
+
+   core_rt_region_t *reg = shash_get(mgr->region_map, buf);
+   assert(reg != NULL);
+   return reg;
+}
+
+void *x_svcore_register_shell(void)
+{
+   rt_model_t *m = get_model();
+   rt_svcore_mgr_t *mgr = get_or_create_mgr(m);
+   rt_scope_t *s = get_active_scope(m);
+   if (s != NULL)
+      hset_insert(mgr->shell_scopes, s);
+   void *dummy = xcalloc(sizeof(uint64_t));
+   APUSH(mgr->shell_dummies, dummy);
+   return dummy;
+}
+
+void x_svcore_get_passthrough(void *reg_ptr, uint32_t idx,
+                              sig_shared_t **ss_out, int32_t *off_out)
+{
+   core_rt_region_t *reg = reg_ptr;
+   assert(reg != NULL);
+   assert(idx < reg->d.hdr->n_passthroughs);
+   *ss_out  = reg->pt_refs[idx].shared;
+   *off_out = reg->pt_refs[idx].offset;
 }
 
 bool rt_svcore_is_root_scope(rt_model_t *m, rt_scope_t *s)
@@ -3795,6 +3856,22 @@ bool rt_svcore_is_root_scope(rt_model_t *m, rt_scope_t *s)
       return false;
    rt_svcore_mgr_t *mgr = *rt_svcore_model_ref(m);
    return mgr != NULL && hset_contains(mgr->root_scopes, s);
+}
+
+bool rt_svcore_scope_has_cutouts(rt_model_t *m, rt_scope_t *s)
+{
+   if (m == NULL || s == NULL)
+      return false;
+   rt_svcore_mgr_t *mgr = *rt_svcore_model_ref(m);
+   return mgr != NULL && hset_contains(mgr->cutout_root_scopes, s);
+}
+
+bool rt_svcore_is_shell_scope(rt_model_t *m, rt_scope_t *s)
+{
+   if (m == NULL || s == NULL)
+      return false;
+   rt_svcore_mgr_t *mgr = *rt_svcore_model_ref(m);
+   return mgr != NULL && hset_contains(mgr->shell_scopes, s);
 }
 
 void *rt_svcore_hier_var(rt_model_t *m, tree_t block, ident_t name)
@@ -5443,6 +5520,7 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
       free(reg->out_sigs);
       free(reg->mat_sigs);
       free(reg->mat_refs);
+      free(reg->pt_refs);
       free(reg->comb_2s);
       free(reg->comb_4s);
       free(reg->latch_2s);
@@ -5519,6 +5597,12 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
    ACLEAR(mgr->commit_regs);
    ACLEAR(mgr->viol_regs);
    if (mgr->root_scopes != NULL) hset_free(mgr->root_scopes);
+   if (mgr->cutout_root_scopes != NULL) hset_free(mgr->cutout_root_scopes);
+   if (mgr->shell_scopes != NULL) hset_free(mgr->shell_scopes);
+   for (unsigned i = 0; i < mgr->shell_dummies.count; i++)
+      free(mgr->shell_dummies.items[i]);
+   ACLEAR(mgr->shell_dummies);
+   if (mgr->region_map != NULL) shash_free(mgr->region_map);
    if (mgr->mat_map != NULL) shash_free(mgr->mat_map);
    free(mgr);
 }

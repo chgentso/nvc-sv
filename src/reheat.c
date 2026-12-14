@@ -67,6 +67,7 @@ typedef struct _reheat_ctx {
    hset_t             *instances;
    hset_t             *lowered_blocks;
    bool                has_config;
+   bool                in_core_cutout_walk;
 } reheat_ctx_t;
 
 static void reheat_inherit(reheat_ctx_t *ctx, const reheat_ctx_t *parent)
@@ -316,9 +317,18 @@ static void reheat_lower_verilog(tree_t b, const reheat_ctx_t *parent,
 
    vlog_node_t body = tree_vlog(tree_ref(hier));
 
-   if (svcore_is_region_root(b)) {
+   if (svcore_is_region_root(b) || svcore_is_cutout_shell(b)) {
       vlog_lower_block(parent->mir, parent_cloned, b);
       hset_insert(parent->lowered_blocks, b);
+      if (svcore_is_cutout_shell(b) || svcore_region_has_cutouts(b)) {
+         const int nstmts = tree_stmts(b);
+         for (int i = 0; i < nstmts; i++) {
+            tree_t s = tree_stmt(b, i);
+            if (tree_kind(s) == T_BLOCK
+                && (svcore_is_cutout_shell(s) || svcore_is_cutout_root(s)))
+               reheat_lower_verilog(s, parent, tree_ident2(hier));
+         }
+      }
       return;
    }
 
@@ -328,7 +338,8 @@ static void reheat_lower_verilog(tree_t b, const reheat_ctx_t *parent,
       hset_insert(parent->instances, body);
    }
 
-   if (!vlog_try_leaf_desc(parent->mir, parent_cloned, b))
+   if (svcore_is_cutout_root(b)
+       || !vlog_try_leaf_desc(parent->mir, parent_cloned, b))
       vlog_lower_block(parent->mir, parent_cloned, b);
    hset_insert(parent->lowered_blocks, b);
 
@@ -378,13 +389,22 @@ static void reheat_collect_verilog(tree_t b, ident_t parent_cloned,
 
    vlog_node_t body = tree_vlog(tree_ref(hier));
 
-   if (svcore_is_region_root(b)) {
+   if (svcore_is_region_root(b) || svcore_is_cutout_shell(b)) {
       reheat_blk_t blk = {
          .b             = b,
          .parent_cloned = parent_cloned,
          .inst_idx      = -1,
       };
       APUSH(col->blocks, blk);
+      if (svcore_is_cutout_shell(b) || svcore_region_has_cutouts(b)) {
+         const int nstmts = tree_stmts(b);
+         for (int i = 0; i < nstmts; i++) {
+            tree_t s = tree_stmt(b, i);
+            if (tree_kind(s) == T_BLOCK
+                && (svcore_is_cutout_shell(s) || svcore_is_cutout_root(s)))
+               reheat_collect_verilog(s, tree_ident2(hier), col);
+         }
+      }
       return;
    }
 
@@ -706,7 +726,8 @@ static void reheat_lower_verilog_all(tree_t top, int ntops,
             vlog_lower_instance_finish(item->lower, item->parent_cloned);
          hset_insert(ctx->instances, item->body);
       }
-      if (svcore_is_region_root(blk->b)
+      if (svcore_is_region_root(blk->b) || svcore_is_cutout_shell(blk->b)
+          || svcore_is_cutout_root(blk->b)
           || !vlog_try_leaf_desc(ctx->mir, blk->parent_cloned, blk->b))
          vlog_lower_block(ctx->mir, blk->parent_cloned, blk->b);
       hset_insert(ctx->lowered_blocks, blk->b);
@@ -753,7 +774,7 @@ static void reheat_block(tree_t b, const reheat_ctx_t *parent)
             || mir_has_leaf_desc(ctx.mir, ctx.dotted);
 
          if (!have_inst && !have_blk && !hset_contains(ctx.instances, body)) {
-            if (!svcore_is_region_root(b)) {
+            if (!svcore_is_region_root(b) && !svcore_is_cutout_shell(b)) {
                reheat_lower_vlog_instance(&ctx, body, parent->cloned, b,
                                           ctx.dotted);
                hset_insert(ctx.instances, body);
@@ -781,6 +802,7 @@ static void reheat_block(tree_t b, const reheat_ctx_t *parent)
 
          if (!have_blk) {
             if (reheat_is_vhdl_shim(b) || svcore_is_region_root(b)
+                || svcore_is_cutout_shell(b) || svcore_is_cutout_root(b)
                 || !vlog_try_leaf_desc(ctx.mir, parent->cloned, b))
                vlog_lower_block(ctx.mir, parent->cloned, b);
          }
@@ -804,14 +826,31 @@ static void reheat_block(tree_t b, const reheat_ctx_t *parent)
 
    ctx.scope = create_scope(ctx.model, b, parent->scope);
 
-   if (rt_svcore_is_root_scope(ctx.model, ctx.scope))
-      return;
+   if (rt_svcore_is_root_scope(ctx.model, ctx.scope)) {
+      if (!rt_svcore_scope_has_cutouts(ctx.model, ctx.scope))
+         return;
+      ctx.in_core_cutout_walk = true;
+   }
+   else if (rt_svcore_is_shell_scope(ctx.model, ctx.scope)) {
+      ctx.in_core_cutout_walk = true;
+   }
+   else {
+      ctx.in_core_cutout_walk = false;
+   }
 
    const int nstmts = tree_stmts(b);
    for (int i = 0; i < nstmts; i++) {
       tree_t s = tree_stmt(b, i);
-      if (tree_kind(s) == T_BLOCK)
+      if (tree_kind(s) == T_BLOCK) {
+         if (ctx.in_core_cutout_walk) {
+            tree_t ch = tree_decl(s, 0);
+            ident_t cdotted = tree_ident(ch);
+            if (!mir_contains_unit(ctx.mir, cdotted)
+                && !mir_has_leaf_desc(ctx.mir, cdotted))
+               continue;
+         }
          reheat_block(s, &ctx);
+      }
    }
 
    if (ctx.lowered != NULL && ctx.scope != NULL && tree_subkind(hier) != T_VERILOG) {
