@@ -137,8 +137,10 @@
 #define CODE_PAGE_ALIGN   4096
 #define CODE_PAGE_SIZE    0x400000
 #define THREAD_CACHE_SIZE 0x10000
-#define CODE_BLOB_ALIGN   256
+#define CODE_BLOB_ALIGN   64
 #define MIN_BLOB_SIZE     0x4000
+#define CODE_MAX_HOLES    64
+#define CODE_MIN_HOLE     0x1000
 
 #define __IMM64(x) __IMM32(x), __IMM32((x) >> 32)
 #define __IMM32(x) __IMM16(x), __IMM16((x) >> 16)
@@ -187,12 +189,19 @@ typedef struct _code_page {
    size_t        size;
 } code_page_t;
 
+typedef struct {
+   uint8_t *base;
+   size_t   size;
+} code_hole_t;
+
 typedef struct _code_cache {
    nvc_lock_t   lock;
    code_page_t *pages;
    code_span_t *spans;
    code_span_t *freelist[MAX_THREADS];
    code_span_t *globalfree;
+   code_hole_t  holes[CODE_MAX_HOLES];
+   unsigned     nholes;
    shash_t     *symbols;
    FILE        *perfmap;
 #ifdef HAVE_CAPSTONE
@@ -596,6 +605,48 @@ static void code_write_perf_map(code_span_t *span)
    fflush(span->owner->perfmap);
 }
 
+static void code_hole_put_locked(code_cache_t *code, uint8_t *base, size_t size)
+{
+   assert_lock_held(&code->lock);
+   assert(((uintptr_t)base & (CODE_BLOB_ALIGN - 1)) == 0);
+
+   if (size < CODE_MIN_HOLE)
+      return;
+
+   if (code->nholes < CODE_MAX_HOLES) {
+      code->holes[code->nholes++] = (code_hole_t){ base, size };
+      return;
+   }
+
+   unsigned min_i = 0;
+   for (unsigned i = 1; i < CODE_MAX_HOLES; i++) {
+      if (code->holes[i].size < code->holes[min_i].size)
+         min_i = i;
+   }
+   if (size > code->holes[min_i].size)
+      code->holes[min_i] = (code_hole_t){ base, size };
+}
+
+static bool code_hole_take_locked(code_cache_t *code, size_t reqsz,
+                                  uint8_t **base_out, size_t *size_out)
+{
+   assert_lock_held(&code->lock);
+
+   int best = -1;
+   for (unsigned i = 0; i < code->nholes; i++) {
+      if (code->holes[i].size >= reqsz
+          && (best < 0 || code->holes[i].size < code->holes[best].size))
+         best = (int)i;
+   }
+   if (best < 0)
+      return false;
+
+   *base_out = code->holes[best].base;
+   *size_out = code->holes[best].size;
+   code->holes[best] = code->holes[--code->nholes];
+   return true;
+}
+
 code_blob_t *code_blob_new(code_cache_t *code, ident_t name, size_t hint)
 {
    const int tid = thread_id();
@@ -612,30 +663,52 @@ code_blob_t *code_blob_new(code_cache_t *code, ident_t name, size_t hint)
       }
 
       if (free->size < reqsz) {
+         uint8_t *old_base = free->base;
+         const size_t old_size = free->size;
+         free->size = 0;
+
+         uint8_t *hbase = NULL;
+         size_t hsize = 0;
+         if (code_hole_take_locked(code, reqsz, &hbase, &hsize)) {
+            code_hole_put_locked(code, old_base, old_size);
+            free->base = hbase;
+            free->size = hsize;
+         }
+         else {
+            code_hole_put_locked(code, old_base, old_size);
 #ifdef DEBUG
-         if (free->size > 0)
-            debugf("thread %d needs new code cache from global free list "
-                   "(requested %zu bytes, wasted %zu bytes)",
-                   tid, reqsz, free->size);
+            if (old_size > 0 && old_size < CODE_MIN_HOLE)
+               debugf("thread %d needs new code cache from global free list "
+                      "(requested %zu bytes, wasted %zu bytes)",
+                      tid, reqsz, old_size);
 #endif
 
-         const size_t chunksz = MAX(reqsz, THREAD_CACHE_SIZE);
-         const size_t alignedsz = ALIGN_UP(chunksz, CODE_BLOB_ALIGN);
+            const size_t chunksz = MAX(reqsz, THREAD_CACHE_SIZE);
+            const size_t alignedsz = ALIGN_UP(chunksz, CODE_BLOB_ALIGN);
 
-         if (alignedsz > code->globalfree->size) {
-            DEBUG_ONLY(debugf("requesting new %zu byte code page",
-                              MAX(alignedsz, (size_t)CODE_PAGE_SIZE)));
-            code_page_new(code, alignedsz);
-            assert(code->globalfree->size >= alignedsz);
+            if (alignedsz > code->globalfree->size) {
+               if (code->globalfree->size >= CODE_MIN_HOLE) {
+                  uint8_t *gbase = ALIGN_UP(code->globalfree->base,
+                                            CODE_BLOB_ALIGN);
+                  uint8_t *gend = code->globalfree->base + code->globalfree->size;
+                  if (gend > gbase)
+                     code_hole_put_locked(code, gbase, (size_t)(gend - gbase));
+               }
+               code->globalfree->size = 0;
+               DEBUG_ONLY(debugf("requesting new %zu byte code page",
+                                 MAX(alignedsz, (size_t)CODE_PAGE_SIZE)));
+               code_page_new(code, alignedsz);
+               assert(code->globalfree->size >= alignedsz);
+            }
+
+            const size_t take = MIN(code->globalfree->size, alignedsz);
+
+            free->size = take;
+            free->base = code->globalfree->base;
+
+            code->globalfree->base += take;
+            code->globalfree->size -= take;
          }
-
-         const size_t take = MIN(code->globalfree->size, alignedsz);
-
-         free->size = take;
-         free->base = code->globalfree->base;
-
-         code->globalfree->base += take;
-         code->globalfree->size -= take;
       }
 
       assert(reqsz <= free->size);
