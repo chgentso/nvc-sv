@@ -762,8 +762,9 @@ START_TEST(test_svcore_emit_exec_seq_latch_mem_scc)
    uint64_t mem0_b[16] = {};
    uint64_t *mem_a[1] = { mem0_a };
    uint64_t *mem_b[1] = { mem0_b };
-   mem0_a[3] = 0xab; mem0_b[3] = 0x00;
-   mem0_a[5] = 0xff; mem0_b[5] = 0x0f;   // 4-state word in memory!
+   // 4-state core memories store bit-inverted words (0 == X, logical ^ mask)
+   mem0_a[3] = 0xab ^ 0xff; mem0_b[3] = 0x00 ^ 0xff;
+   mem0_a[5] = 0xff ^ 0xff; mem0_b[5] = 0x0f ^ 0xff;   // 4-state word in memory!
 
    const uint32_t sl_rst   = s->net_slot[find_net_by_suffix(r, ".rst_n")];
    const uint32_t sl_en    = s->net_slot[find_net_by_suffix(r, ".en")];
@@ -1670,8 +1671,9 @@ START_TEST(test_svcore_sram_lazy_2s_bail_and_x_isolation)
    const uint32_t sl_rdata = s->net_slot[find_net_by_suffix(r, ".rdata")];
    uint64_t *sa = xcalloc_array(MAX(1u, s->n_state_words), sizeof(uint64_t));
    uint64_t *sb = xcalloc_array(MAX(1u, s->n_state_words), sizeof(uint64_t));
-   uint64_t mem_a[8] = { 0xffff, 0xbeef, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff };
-   uint64_t mem_b[8] = { 0xffff, 0x0000, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff };
+   // 4-state core memories store bit-inverted words (0 == X, logical ^ 0xffff)
+   uint64_t mem_a[8] = { 0, 0xbeef ^ 0xffff, 0, 0, 0, 0, 0, 0 };
+   uint64_t mem_b[8] = { 0, 0x0000 ^ 0xffff, 0, 0, 0, 0, 0, 0 };
    uint64_t *ma_ptrs[1] = { mem_a };
    uint64_t *mb_ptrs[1] = { mem_b };
 
