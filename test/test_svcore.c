@@ -5532,6 +5532,134 @@ START_TEST(test_svcore_comb_slice_write_trees)
 }
 END_TEST
 
+START_TEST(test_svcore_const_exp_and_array_queries)
+{
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast = opt_get_int(OPT_ISLAND_FAST);
+
+   const char *src =
+      "module exp_aq_dut #(\n"
+      "  parameter int LEN = 8\n"
+      ") (\n"
+      "  input  logic [LEN-1:0]     in_v,\n"
+      "  input  logic [3:0][7:0]    mat,\n"
+      "  output logic               msb_bit,\n"
+      "  output logic [7:0]         tree_or,\n"
+      "  output logic [31:0]        q_high,\n"
+      "  output logic [31:0]        q_low,\n"
+      "  output logic [31:0]        q_size2,\n"
+      "  output logic [31:0]        q_dims\n"
+      ");\n"
+      "  localparam int LEVELS = $clog2(LEN);\n"
+      "  logic [2**LEVELS-1:0] nodes;\n"
+      "  assign nodes[2**LEVELS-1] = 1'b0;\n"
+      "  genvar lvl, k;\n"
+      "  generate\n"
+      "    for (lvl = 0; lvl < LEVELS; lvl = lvl + 1) begin : g_lvl\n"
+      "      if (lvl < LEVELS - 1) begin : g_inner\n"
+      "        for (k = 0; k < 2**lvl; k = k + 1) begin : g_n\n"
+      "          assign nodes[2**lvl - 1 + k] =\n"
+      "            nodes[2**(lvl+1) - 1 + k*2] | nodes[2**(lvl+1) - 1 + k*2 + 1];\n"
+      "        end\n"
+      "      end\n"
+      "      else begin : g_leaf\n"
+      "        for (k = 0; k < 2**lvl; k = k + 1) begin : g_l\n"
+      "          assign nodes[2**lvl - 1 + k] = in_v[k*2] | in_v[k*2 + 1];\n"
+      "        end\n"
+      "      end\n"
+      "    end\n"
+      "  endgenerate\n"
+      "  assign msb_bit = in_v[$high(in_v)];\n"
+      "  assign tree_or = {7'd0, nodes[0]};\n"
+      "  assign q_high  = $high(mat, 1);\n"
+      "  assign q_low   = $low(mat, 2);\n"
+      "  assign q_size2 = $size(mat, 2);\n"
+      "  assign q_dims  = $dimensions(mat);\n"
+      "endmodule\n"
+      "\n"
+      "module tb_exp_aq;\n"
+      "  logic [7:0] in_v = 8'h00;\n"
+      "  logic [3:0][7:0] mat = 32'h0;\n"
+      "  logic msb_bit;\n"
+      "  logic [7:0] tree_or;\n"
+      "  logic [31:0] q_high, q_low, q_size2, q_dims;\n"
+      "  logic [7:0] done = 0, err_cnt = 0;\n"
+      "  exp_aq_dut dut(.in_v(in_v), .mat(mat), .msb_bit(msb_bit),\n"
+      "                 .tree_or(tree_or), .q_high(q_high), .q_low(q_low),\n"
+      "                 .q_size2(q_size2), .q_dims(q_dims));\n"
+      "  initial begin\n"
+      "    #5;\n"
+      "    if (msb_bit !== 1'b0 || tree_or !== 8'd0) err_cnt = err_cnt + 1;\n"
+      "    if (q_high !== 32'd3 || q_low !== 32'd0)  err_cnt = err_cnt + 1;\n"
+      "    if (q_size2 !== 32'd8 || q_dims !== 32'd2) err_cnt = err_cnt + 1;\n"
+      "    in_v = 8'h80; #5;\n"
+      "    if (msb_bit !== 1'b1 || tree_or !== 8'd1) err_cnt = err_cnt + 1;\n"
+      "    in_v = 8'h04; #5;\n"
+      "    if (msb_bit !== 1'b0 || tree_or !== 8'd1) err_cnt = err_cnt + 1;\n"
+      "    done = 1;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   input_from_buffer(src, strlen(src), loc_file_ref("test_exp_aq.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t m;
+   while ((m = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), m);
+      vlog_check(m);
+      fail_if_errors();
+      vlog_simp(m);
+   }
+
+   opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+   opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+   opt_set_int(OPT_ISLAND_FAST, 1);
+
+   svcore_reset();
+   ident_t qual = ident_prefix(lib_name(lib_work()),
+                               ident_new("tb_exp_aq"), '.');
+   object_t *obj = lib_get_generic(lib_work(), qual, NULL);
+   ck_assert_ptr_nonnull(obj);
+
+   mir_context_t *mc = mir_context_new();
+   unit_registry_t *ur = unit_registry_new(mc);
+   jit_t *jit = jit_new(ur, mc);
+   rt_model_t *model = model_new(jit, NULL);
+   vpi_context_t *vpi = vpi_context_new();
+
+   object_t *tops[1] = { obj };
+   tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+   fail_if_errors();
+   ck_assert_ptr_nonnull(top);
+
+   core_design_t *cd = svcore_get_design();
+   ck_assert_ptr_nonnull(cd);
+   ck_assert_uint_eq(cd->regions.count, 1);
+   ck_assert(svcore_region_is_active(cd->regions.items[0]));
+   ck_assert_uint_eq(cd->regions.items[0]->opaques.count, 0);
+
+   vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+   model_reset(model);
+   model_run(model, UINT64_MAX);
+   fail_if_errors();
+
+   tree_t top_blk = tree_stmt(top, 0);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "done"), 1);
+   ck_assert_uint_eq(read_u8_signal(model, top_blk, "err_cnt"), 0);
+
+   model_free(model);
+   vpi_context_free(vpi);
+   jit_free(jit);
+   unit_registry_free(ur);
+   mir_context_free(mc);
+   svcore_reset();
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -5576,6 +5704,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_pkg_import_scope_init);
    tcase_add_test(tc, test_svcore_packed_struct_array);
    tcase_add_test(tc, test_svcore_comb_slice_write_trees);
+   tcase_add_test(tc, test_svcore_const_exp_and_array_queries);
    suite_add_tcase(s, tc);
 
    return s;

@@ -590,6 +590,171 @@ static void blk_init_consts(build_index_t *idx, blk_node_t *bn)
    }
 }
 
+static int core_query_dims(vlog_node_t v, vlog_node_t *dims, int max_dims,
+                           int *unpacked_out)
+{
+   switch (vlog_kind(v)) {
+   case V_REF:
+   case V_MEMBER_REF:
+   case V_HIER_REF:
+      {
+         vlog_node_t decl = NULL;
+         if (vlog_kind(v) == V_MEMBER_REF)
+            decl = vlog_member_decl(v);
+         else if (vlog_has_ref(v))
+            decl = canonical_decl(vlog_ref(v));
+         if (decl == NULL)
+            return -1;
+
+         switch (vlog_kind(decl)) {
+         case V_VAR_DECL:
+         case V_NET_DECL:
+         case V_PORT_DECL:
+         case V_LOCAL_DECL:
+         case V_TF_PORT_DECL:
+         case V_PARAM_DECL:
+         case V_LOCALPARAM:
+         case V_TYPE_DECL:
+            break;
+         default:
+            return -1;
+         }
+
+         int n = 0;
+         int nunp = 0;
+         if (vlog_kind(decl) != V_TYPE_DECL) {
+            const int nr = vlog_ranges(decl);
+            for (int i = 0; i < nr && n < max_dims; i++) {
+               vlog_node_t r = vlog_range(decl, i);
+               dims[n++] = r;
+               if (vlog_kind(r) == V_DIMENSION
+                   && vlog_subkind(r) == V_DIM_UNPACKED)
+                  nunp++;
+            }
+         }
+
+         vlog_node_t t = vlog_has_type(decl) ? unwrap_typedef(vlog_type(decl)) : NULL;
+         if (t != NULL && vlog_kind(t) == V_DATA_TYPE
+             && (vlog_subkind(t) == DT_QUEUE || vlog_subkind(t) == DT_DYNARRAY
+                 || vlog_subkind(t) == DT_ASSOC))
+            return -1;
+         if (t != NULL && vlog_kind(t) == V_ENUM_DECL && vlog_has_type(t))
+            t = unwrap_typedef(vlog_type(t));
+         while (t != NULL && vlog_kind(t) == V_DATA_TYPE) {
+            const int nr = vlog_ranges(t);
+            for (int i = 0; i < nr && n < max_dims; i++)
+               dims[n++] = vlog_range(t, i);
+            t = vlog_has_type(t) ? unwrap_typedef(vlog_type(t)) : NULL;
+         }
+         if (unpacked_out != NULL)
+            *unpacked_out = nunp;
+         return n;
+      }
+   case V_BIT_SELECT:
+      {
+         vlog_node_t tmp[16];
+         int tmp_unp = 0;
+         const int n = core_query_dims(vlog_value(v), tmp, 16, &tmp_unp);
+         const int skip = vlog_params(v);
+         if (n < 0 || skip > n)
+            return -1;
+         for (int i = skip; i < n && (i - skip) < max_dims; i++)
+            dims[i - skip] = tmp[i];
+         if (unpacked_out != NULL)
+            *unpacked_out = (tmp_unp > skip) ? (tmp_unp - skip) : 0;
+         return n - skip;
+      }
+   case V_PART_SELECT:
+      if (vlog_subkind(v) == V_RANGE_CONST) {
+         vlog_node_t tmp[16];
+         int tmp_unp = 0;
+         const int n = core_query_dims(vlog_value(v), tmp, 16, &tmp_unp);
+         if (n <= 0)
+            return -1;
+         dims[0] = v;
+         for (int i = 1; i < n && i < max_dims; i++)
+            dims[i] = tmp[i];
+         if (unpacked_out != NULL)
+            *unpacked_out = tmp_unp;
+         return n;
+      }
+      return -1;
+   default:
+      return -1;
+   }
+}
+
+static bool blk_eval_const_int(blk_node_t *bn, vlog_node_t expr, int64_t *out);
+
+static bool eval_const_array_query(blk_node_t *bn, vlog_node_t expr,
+                                   int64_t *out)
+{
+   if (expr == NULL || vlog_kind(expr) != V_SYS_FCALL
+       || vlog_subkind(expr) != V_SYSTF_NONE)
+      return false;
+
+   const unsigned np = vlog_params(expr);
+   if (np < 1 || np > 2)
+      return false;
+
+   ident_t id = vlog_ident(expr);
+   const bool is_dims = (id == ident_new("$dimensions"));
+   const bool is_unp  = (id == ident_new("$unpacked_dimensions"));
+   const bool is_left = (id == ident_new("$left"));
+   const bool is_right = (id == ident_new("$right"));
+   const bool is_low  = (id == ident_new("$low"));
+   const bool is_high = (id == ident_new("$high"));
+   const bool is_inc  = (id == ident_new("$increment"));
+   const bool is_size = (id == ident_new("$size"));
+   if (!is_dims && !is_unp && !is_left && !is_right && !is_low
+       && !is_high && !is_inc && !is_size)
+      return false;
+
+   vlog_node_t dims[16];
+   int nunp = 0;
+   const int n = core_query_dims(vlog_param(expr, 0), dims, 16, &nunp);
+   if (n < 0)
+      return false;
+
+   if (is_dims) {
+      if (np != 1) return false;
+      *out = n;
+      return true;
+   }
+   if (is_unp) {
+      if (np != 1) return false;
+      *out = nunp;
+      return true;
+   }
+
+   int64_t which = 1;
+   if (np == 2 && !blk_eval_const_int(bn, vlog_param(expr, 1), &which))
+      return false;
+   if (which < 1 || which > n)
+      return false;
+
+   vlog_node_t d = dims[which - 1];
+   if (d == NULL)
+      return false;
+
+   int64_t left = 0, right = 0;
+   if (vlog_kind(d) == V_PART_SELECT) {
+      if (!blk_eval_const_int(bn, vlog_left(d), &left)
+          || !blk_eval_const_int(bn, vlog_right(d), &right))
+         return false;
+   }
+   else if (!vlog_bounds(d, &left, &right))
+      return false;
+
+   if (is_left)       *out = left;
+   else if (is_right) *out = right;
+   else if (is_low)   *out = MIN(left, right);
+   else if (is_high)  *out = MAX(left, right);
+   else if (is_inc)   *out = (left < right) ? -1 : 1;
+   else               *out = llabs(left - right) + 1;
+   return true;
+}
+
 static bool blk_eval_const_int(blk_node_t *bn, vlog_node_t expr, int64_t *out)
 {
    if (expr == NULL)
@@ -657,6 +822,36 @@ static bool blk_eval_const_int(blk_node_t *bn, vlog_node_t expr, int64_t *out)
          case V_BINARY_TIMES:    *out = l * r; return true;
          case V_BINARY_DIVIDE:   if (r == 0) return false; *out = l / r; return true;
          case V_BINARY_MOD:      if (r == 0) return false; *out = l % r; return true;
+         case V_BINARY_EXP:
+            if (r < 0) {
+               if (l == 0) return false;
+               if (l == 1) { *out = 1; return true; }
+               if (l == -1) { *out = (r & 1) ? -1 : 1; return true; }
+               *out = 0;
+               return true;
+            }
+            if (r == 0) { *out = 1; return true; }
+            if (l == 0) { *out = 0; return true; }
+            if (l == 1) { *out = 1; return true; }
+            if (l == -1) { *out = (r & 1) ? -1 : 1; return true; }
+            if (r > 62) return false;
+            {
+               int64_t acc = 1, base = l;
+               uint64_t e = (uint64_t)r;
+               while (e > 0) {
+                  if (e & 1) {
+                     if (__builtin_mul_overflow(acc, base, &acc))
+                        return false;
+                  }
+                  e >>= 1;
+                  if (e > 0) {
+                     if (__builtin_mul_overflow(base, base, &base))
+                        return false;
+                  }
+               }
+               *out = acc;
+               return true;
+            }
          case V_BINARY_AND:      *out = l & r; return true;
          case V_BINARY_OR:       *out = l | r; return true;
          case V_BINARY_XOR:      *out = l ^ r; return true;
@@ -696,6 +891,12 @@ static bool blk_eval_const_int(blk_node_t *bn, vlog_node_t expr, int64_t *out)
          *out = r;
          return true;
       }
+      if ((vlog_subkind(expr) == V_SYSTF_SIGNED
+           || vlog_subkind(expr) == V_SYSTF_UNSIGNED)
+          && vlog_params(expr) == 1)
+         return blk_eval_const_int(bn, vlog_param(expr, 0), out);
+      if (eval_const_array_query(bn, expr, out))
+         return true;
       return vlog_get_const(expr, out);
    default:
       return vlog_get_const(expr, out);
@@ -1736,6 +1937,11 @@ static const char *check_rtl_expr(build_index_t *idx, blk_node_t *bn,
          }
          return NULL;
       default:
+         {
+            int64_t dummy = 0;
+            if (eval_const_array_query(bn, e, &dummy))
+               return NULL;
+         }
          return "sys fcall";
       }
 
@@ -4652,6 +4858,14 @@ static void expr_self_type(flat_ctx_t *fc, blk_env_t *env, vlog_node_t e,
          *sg_out = true;
          return;
       default:
+         {
+            int64_t qv = 0;
+            if (eval_const_array_query(env->bn, e, &qv)) {
+               *w_out = 32;
+               *sg_out = true;
+               return;
+            }
+         }
          *w_out = 32;
          *sg_out = false;
          return;
@@ -5696,6 +5910,12 @@ static int32_t lower_expr(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
          }
          return emit_opaque(fc, MAX(1u, ctx_w), "bad $bits", e, env->bn->block);
       default:
+         {
+            int64_t qv = 0;
+            if (eval_const_array_query(env->bn, e, &qv))
+               return emit_const_u64(fc, ctx_w > 0 ? ctx_w : 32, (uint64_t)qv,
+                                     0, true);
+         }
          return emit_opaque(fc, MAX(1u, ctx_w), "sys fcall", e, env->bn->block);
       }
 
