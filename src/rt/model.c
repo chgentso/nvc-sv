@@ -755,7 +755,12 @@ static model_thread_t *model_thread(rt_model_t *m)
    const int my_id = thread_id();
 
    if (unlikely(m->threads[my_id] == NULL))
-      return (m->threads[my_id] = xcalloc(sizeof(model_thread_t)));
+      {
+      model_thread_t *t =
+         xcalloc_aligned(_Alignof(model_thread_t), sizeof(model_thread_t));
+      assert_type_aligned(t);
+      return (m->threads[my_id] = t);
+   }
 
    return m->threads[my_id];
 #else
@@ -1079,6 +1084,7 @@ rt_model_t *model_new(jit_t *jit, cover_data_t *cover)
    }
 
    m->threads[thread_id()] = static_alloc(m, sizeof(model_thread_t));
+   assert_type_aligned(m->threads[thread_id()]);
 
    __trace_on = opt_get_int(OPT_RT_TRACE);
    sync_quiet(m);

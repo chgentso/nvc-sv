@@ -2382,7 +2382,7 @@ static void island_pool_free(rt_island_pool_t *pool)
 
    island_cond_destroy(&pool->park_cv);
    island_mutex_destroy(&pool->park_mtx);
-   free(pool->workers);
+   xfree_aligned(pool->workers);
    free(pool);
 }
 
@@ -13395,7 +13395,9 @@ static rt_island_pool_t *island_pool_ensure(rt_island_mgr_t *mgr, jit_t *jit)
    pool->mgr = mgr;
    pool->nthreads = nthreads;
    pool->nworkers = nthreads - 1u;
-   pool->workers = xcalloc_array(pool->nworkers, sizeof(rt_island_worker_t));
+   pool->workers = xcalloc_aligned(_Alignof(rt_island_worker_t),
+                                   pool->nworkers * sizeof(rt_island_worker_t));
+   assert_type_aligned(pool->workers);
    island_mutex_init(&pool->park_mtx);
    island_cond_init(&pool->park_cv);
 
