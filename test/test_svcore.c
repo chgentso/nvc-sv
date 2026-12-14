@@ -7686,6 +7686,413 @@ START_TEST(test_svcore_s22b_fuzz_fixes)
 }
 END_TEST
 
+START_TEST(test_svcore_s25_class_no_uvm_hdl)
+{
+   // A TB containing a SystemVerilog class (without any uvm_hdl_* DPI calls)
+   // must NOT trigger runtime uvm_hdl interior materialisation.
+   const char *src =
+      "class Helper;\n"
+      "  int acc;\n"
+      "  function new(); acc = 0; endfunction\n"
+      "  function void add(int v); acc = acc + v; endfunction\n"
+      "endclass\n"
+      "module dut_cls(input logic clk, input logic rst_n,\n"
+      "               input logic [7:0] din, output logic [7:0] dout);\n"
+      "  logic [7:0] s1, s2, s3;\n"
+      "  always_ff @(posedge clk or negedge rst_n) begin\n"
+      "    if (!rst_n) begin s1 <= 0; s2 <= 0; s3 <= 0; end\n"
+      "    else begin s1 <= din ^ 8'h5a; s2 <= s1 + 8'h11; s3 <= s2 ^ s1; end\n"
+      "  end\n"
+      "  assign dout = s3;\n"
+      "endmodule\n"
+      "module top_s25_cls;\n"
+      "  logic clk = 0, rst_n = 0;\n"
+      "  logic [7:0] din = 0;\n"
+      "  wire [7:0] dout;\n"
+      "  logic [7:0] res_dout = 0;\n"
+      "  logic done = 0;\n"
+      "  logic [7:0] err_cnt = 0;\n"
+      "  dut_cls u(.clk(clk), .rst_n(rst_n), .din(din), .dout(dout));\n"
+      "  Helper h;\n"
+      "  always #5 clk = ~clk;\n"
+      "  initial begin\n"
+      "    h = new();\n"
+      "    #7 rst_n = 1;\n"
+      "    for (int i = 1; i <= 8; i++) begin\n"
+      "      @(negedge clk); din = i * 8'h07;\n"
+      "      @(posedge clk); #1; h.add(dout);\n"
+      "    end\n"
+      "    res_dout = dout;\n"
+      "    if (h.acc == 0) err_cnt = 1;\n"
+      "    done = 1;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast = opt_get_int(OPT_ISLAND_FAST);
+
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, strlen(src), loc_file_ref("test_s25_cls.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t m;
+   while ((m = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), m);
+      vlog_check(m);
+      fail_if_errors();
+      vlog_simp(m);
+   }
+
+   uint8_t ref_dout = 0;
+   for (int pass = 0; pass < 2; pass++) {
+      if (pass == 0) {
+         opt_set_int(OPT_SV_ENGINE, SV_ENGINE_ISLANDS);
+         opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_OFF);
+         opt_set_int(OPT_ISLAND_FAST, 0);
+      }
+      else {
+         opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+         opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+         opt_set_int(OPT_ISLAND_FAST, 1);
+      }
+      svcore_reset();
+      ident_t qual = ident_prefix(lib_name(lib_work()),
+                                  ident_new("top_s25_cls"), '.');
+      object_t *obj = lib_get_generic(lib_work(), qual, NULL);
+      ck_assert_ptr_nonnull(obj);
+
+      mir_context_t *mc = mir_context_new();
+      unit_registry_t *ur = unit_registry_new(mc);
+      jit_t *jit = jit_new(ur, mc);
+      rt_model_t *model = model_new(jit, NULL);
+      vpi_context_t *vpi = vpi_context_new();
+
+      object_t *tops[1] = { obj };
+      tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+      ck_assert_int_eq(error_count(), 0);
+      ck_assert_ptr_nonnull(top);
+
+      if (pass == 1) {
+         core_design_t *cd = svcore_get_design();
+         ck_assert_ptr_nonnull(cd);
+         ck_assert_uint_ge(cd->regions.count, 1);
+         core_region_t *r = cd->regions.items[0];
+         ck_assert(svcore_region_is_active(r));
+         ck_assert_uint_eq(r->mat_nets.count, 0);
+      }
+
+      vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+      model_reset(model);
+      model_run(model, UINT64_MAX);
+      ck_assert_int_eq(error_count(), 0);
+
+      tree_t top_blk = tree_stmt(top, 0);
+      ck_assert_uint_eq(read_u8_signal(model, top_blk, "done"), 1);
+      ck_assert_uint_eq(read_u8_signal(model, top_blk, "err_cnt"), 0);
+      const uint8_t dval = read_u8_signal(model, top_blk, "res_dout");
+      if (pass == 0)
+         ref_dout = dval;
+      else
+         ck_assert_uint_eq(dval, ref_dout);
+
+      model_free(model);
+      vpi_context_free(vpi);
+      jit_free(jit);
+      unit_registry_free(ur);
+      mir_context_free(mc);
+      vlog_lower_forget_context();
+      svcore_reset();
+   }
+
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
+START_TEST(test_svcore_s25_shape_sharing)
+{
+   // 4 identical submodule instances with comb + sync FF + async reset must
+   // deduplicate via shape-sharing (smap) and match reference bit-for-bit.
+   const char *src =
+      "module lane_s25(input logic clk, input logic rst_n,\n"
+      "                input logic [7:0] a, input logic [7:0] b,\n"
+      "                output logic [7:0] y);\n"
+      "  logic [7:0] p, q;\n"
+      "  always_comb p = (a + b) ^ 8'h3c;\n"
+      "  always_ff @(posedge clk or negedge rst_n) begin\n"
+      "    if (!rst_n) q <= 8'h05;\n"
+      "    else q <= p + q;\n"
+      "  end\n"
+      "  assign y = q ^ (a & 8'h0f);\n"
+      "endmodule\n"
+      "module top_s25_share;\n"
+      "  logic clk = 0, rst_n = 0;\n"
+      "  logic [7:0] a0 = 1, a1 = 2, a2 = 3, a3 = 4;\n"
+      "  logic [7:0] b0 = 5, b1 = 6, b2 = 7, b3 = 8;\n"
+      "  wire [7:0] y0, y1, y2, y3, sum_y;\n"
+      "  logic [7:0] r0 = 0, r1 = 0, r2 = 0, r3 = 0, rsum = 0;\n"
+      "  logic done = 0;\n"
+      "  lane_s25 u0(.clk(clk), .rst_n(rst_n), .a(a0), .b(b0), .y(y0));\n"
+      "  lane_s25 u1(.clk(clk), .rst_n(rst_n), .a(a1), .b(b1), .y(y1));\n"
+      "  lane_s25 u2(.clk(clk), .rst_n(rst_n), .a(a2), .b(b2), .y(y2));\n"
+      "  lane_s25 u3(.clk(clk), .rst_n(rst_n), .a(a3), .b(b3), .y(y3));\n"
+      "  assign sum_y = y0 ^ y1 ^ y2 ^ y3;\n"
+      "  always #5 clk = ~clk;\n"
+      "  initial begin\n"
+      "    #7 rst_n = 1;\n"
+      "    for (int i = 0; i < 12; i++) begin\n"
+      "      @(negedge clk);\n"
+      "      a0 = a0 + 8'h03; a1 = a1 + 8'h05;\n"
+      "      a2 = a2 + 8'h07; a3 = a3 + 8'h0b;\n"
+      "      b0 = b0 ^ 8'h11; b1 = b1 ^ 8'h22;\n"
+      "      b2 = b2 ^ 8'h33; b3 = b3 ^ 8'h44;\n"
+      "    end\n"
+      "    @(posedge clk); #1;\n"
+      "    r0 = y0; r1 = y1; r2 = y2; r3 = y3; rsum = sum_y;\n"
+      "    done = 1;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast = opt_get_int(OPT_ISLAND_FAST);
+
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, strlen(src), loc_file_ref("test_s25_share.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t m;
+   while ((m = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), m);
+      vlog_check(m);
+      fail_if_errors();
+      vlog_simp(m);
+   }
+
+   uint8_t ref_y[5] = { 0 };
+   for (int pass = 0; pass < 3; pass++) {
+      if (pass == 0) {
+         opt_set_int(OPT_SV_ENGINE, SV_ENGINE_ISLANDS);
+         opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_OFF);
+         opt_set_int(OPT_ISLAND_FAST, 0);
+      }
+      else {
+         opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+         opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+         opt_set_int(OPT_ISLAND_FAST, 1);
+      }
+      if (pass == 1)
+         setenv("NVC_SV_CORE_SHARE", "1", 1);
+      else if (pass == 2)
+         setenv("NVC_SV_CORE_SHARE", "0", 1);
+      else
+         unsetenv("NVC_SV_CORE_SHARE");
+
+      svcore_reset();
+      ident_t qual = ident_prefix(lib_name(lib_work()),
+                                  ident_new("top_s25_share"), '.');
+      object_t *obj = lib_get_generic(lib_work(), qual, NULL);
+      ck_assert_ptr_nonnull(obj);
+
+      mir_context_t *mc = mir_context_new();
+      unit_registry_t *ur = unit_registry_new(mc);
+      jit_t *jit = jit_new(ur, mc);
+      rt_model_t *model = model_new(jit, NULL);
+      vpi_context_t *vpi = vpi_context_new();
+
+      object_t *tops[1] = { obj };
+      tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+      ck_assert_int_eq(error_count(), 0);
+      ck_assert_ptr_nonnull(top);
+
+      if (pass == 1) {
+         core_design_t *cd = svcore_get_design();
+         ck_assert_ptr_nonnull(cd);
+         ck_assert_uint_gt(cd->shared_units, 0);
+         ck_assert_uint_gt(cd->emitted_units, 0);
+      }
+      else if (pass == 2) {
+         core_design_t *cd = svcore_get_design();
+         ck_assert_ptr_nonnull(cd);
+         ck_assert_uint_eq(cd->shared_units, 0);
+      }
+
+      vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+      model_reset(model);
+      model_run(model, UINT64_MAX);
+      ck_assert_int_eq(error_count(), 0);
+
+      tree_t top_blk = tree_stmt(top, 0);
+      ck_assert_uint_eq(read_u8_signal(model, top_blk, "done"), 1);
+      const uint8_t got[5] = {
+         read_u8_signal(model, top_blk, "r0"),
+         read_u8_signal(model, top_blk, "r1"),
+         read_u8_signal(model, top_blk, "r2"),
+         read_u8_signal(model, top_blk, "r3"),
+         read_u8_signal(model, top_blk, "rsum"),
+      };
+      if (pass == 0) {
+         memcpy(ref_y, got, sizeof(ref_y));
+      }
+      else {
+         for (int k = 0; k < 5; k++)
+            ck_assert_uint_eq(got[k], ref_y[k]);
+      }
+
+      model_free(model);
+      vpi_context_free(vpi);
+      jit_free(jit);
+      unit_registry_free(ur);
+      mir_context_free(mc);
+      vlog_lower_forget_context();
+      svcore_reset();
+   }
+
+   unsetenv("NVC_SV_CORE_SHARE");
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
+START_TEST(test_svcore_s25_dyn_banks_over256_and_astar)
+{
+   // Exercise dynamic >256 FF-bank sparse bitmasks (bank_dyn_mask_ok) and
+   // producer-indexed dirty_astars CSR on a region with >256 FF banks.
+   const int NB = 270;
+   size_t cap = 65536;
+   char *src = xmalloc(cap);
+   size_t pos = 0;
+   pos += snprintf(src + pos, cap - pos,
+      "module dut_s25_big(input logic clk, input logic [7:0] din,\n"
+      "                   input logic [269:0] rst_vec, output logic [7:0] dout);\n");
+   for (int g = 0; g < NB; g++) {
+      if (g == 0)
+         pos += snprintf(src + pos, cap - pos,
+            "  logic [7:0] q0;\n"
+            "  always_ff @(posedge clk or negedge rst_vec[0]) begin\n"
+            "    if (!rst_vec[0]) q0 <= 8'h00;\n"
+            "    else q0 <= din;\n"
+            "  end\n");
+      else
+         pos += snprintf(src + pos, cap - pos,
+            "  logic [7:0] q%d;\n"
+            "  always_ff @(posedge clk or negedge rst_vec[%d]) begin\n"
+            "    if (!rst_vec[%d]) q%d <= 8'h00;\n"
+            "    else q%d <= q%d ^ 8'h01;\n"
+            "  end\n", g, g, g, g, g, g - 1);
+   }
+   pos += snprintf(src + pos, cap - pos,
+      "  logic [7:0] astar_out;\n"
+      "  always @* astar_out = q269 ^ 8'h55;\n"
+      "  assign dout = astar_out ^ q0 ^ q135 ^ q269;\n"
+      "endmodule\n"
+      "module top_s25_big;\n"
+      "  logic clk = 0;\n"
+      "  logic [7:0] din = 8'ha5;\n"
+      "  wire [7:0] dout;\n"
+      "  logic [7:0] res_dout = 0;\n"
+      "  logic [269:0] rst_vec = '0;\n"
+      "  logic done = 0;\n"
+      "  dut_s25_big u(.clk(clk), .din(din), .rst_vec(rst_vec), .dout(dout));\n"
+      "  always #5 clk = ~clk;\n"
+      "  initial begin\n"
+      "    #7 rst_vec = ~270'b0;\n"
+      "    for (int i = 0; i < 16; i++) begin\n"
+      "      @(negedge clk); din = din + 8'h13;\n"
+      "    end\n"
+      "    @(posedge clk); #1;\n"
+      "    res_dout = dout;\n"
+      "    done = 1;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n");
+   ck_assert_uint_lt(pos, cap);
+
+   const int saved_engine = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast = opt_get_int(OPT_ISLAND_FAST);
+
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, pos, loc_file_ref("test_s25_big.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t m;
+   while ((m = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), m);
+      vlog_check(m);
+      fail_if_errors();
+      vlog_simp(m);
+   }
+   free(src);
+
+   uint8_t ref_dout = 0;
+   for (int pass = 0; pass < 2; pass++) {
+      if (pass == 0) {
+         opt_set_int(OPT_SV_ENGINE, SV_ENGINE_ISLANDS);
+         opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_OFF);
+         opt_set_int(OPT_ISLAND_FAST, 0);
+      }
+      else {
+         opt_set_int(OPT_SV_ENGINE, SV_ENGINE_CORE);
+         opt_set_int(OPT_RTL_ISLANDS, RTL_ISLANDS_HIER);
+         opt_set_int(OPT_ISLAND_FAST, 1);
+      }
+      svcore_reset();
+      ident_t qual = ident_prefix(lib_name(lib_work()),
+                                  ident_new("top_s25_big"), '.');
+      object_t *obj = lib_get_generic(lib_work(), qual, NULL);
+      ck_assert_ptr_nonnull(obj);
+
+      mir_context_t *mc = mir_context_new();
+      unit_registry_t *ur = unit_registry_new(mc);
+      jit_t *jit = jit_new(ur, mc);
+      rt_model_t *model = model_new(jit, NULL);
+      vpi_context_t *vpi = vpi_context_new();
+
+      object_t *tops[1] = { obj };
+      tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+      ck_assert_int_eq(error_count(), 0);
+      ck_assert_ptr_nonnull(top);
+
+      if (pass == 1) {
+         core_design_t *cd = svcore_get_design();
+         ck_assert_ptr_nonnull(cd);
+         ck_assert_uint_ge(cd->regions.count, 1);
+         core_region_t *r = cd->regions.items[0];
+         ck_assert(svcore_region_is_active(r));
+         ck_assert_uint_gt(r->sched->ff_banks.count, 256);
+      }
+
+      vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+      model_reset(model);
+      model_run(model, UINT64_MAX);
+      ck_assert_int_eq(error_count(), 0);
+
+      tree_t top_blk = tree_stmt(top, 0);
+      ck_assert_uint_eq(read_u8_signal(model, top_blk, "done"), 1);
+      const uint8_t dval = read_u8_signal(model, top_blk, "res_dout");
+      if (pass == 0)
+         ref_dout = dval;
+      else
+         ck_assert_uint_eq(dval, ref_dout);
+
+      model_free(model);
+      vpi_context_free(vpi);
+      jit_free(jit);
+      unit_registry_free(ur);
+      mir_context_free(mc);
+      vlog_lower_forget_context();
+      svcore_reset();
+   }
+
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -7742,6 +8149,9 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_wave_dumpvars_and_selective_vcd);
    tcase_add_test(tc, test_svcore_wave_full_dump_and_elab_mir_parity);
    tcase_add_test(tc, test_svcore_s22b_fuzz_fixes);
+   tcase_add_test(tc, test_svcore_s25_class_no_uvm_hdl);
+   tcase_add_test(tc, test_svcore_s25_shape_sharing);
+   tcase_add_test(tc, test_svcore_s25_dyn_banks_over256_and_astar);
    suite_add_tcase(s, tc);
 
    return s;
