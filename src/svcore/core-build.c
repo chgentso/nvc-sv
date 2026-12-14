@@ -4044,36 +4044,74 @@ static void expr_self_type(flat_ctx_t *fc, blk_env_t *env, vlog_node_t e,
    case V_BIT_SELECT:
       {
          vlog_node_t base = vlog_value(e);
+         unsigned nparams = vlog_params(e);
+         uint32_t bw = 1;
+         bool bsg = false;
+         bool got_base = false;
          if (vlog_kind(base) == V_REF && vlog_has_ref(base)) {
             unpacked_arr_t *ua = env_lookup_unpacked(env, vlog_ref(base));
-            if (ua != NULL && vlog_params(e) == 1) {
-               *w_out = ua->width;
-               *sg_out = ua->is_signed;
-               return;
+            if (ua != NULL && nparams >= 1) {
+               if (nparams == 1) {
+                  *w_out = ua->width;
+                  *sg_out = ua->is_signed;
+                  return;
+               }
+               bw = ua->width;
+               nparams--;
+               got_base = true;
             }
-            const int32_t nid = env_lookup_net(env, vlog_ref(base));
-            if (nid >= 0) {
-               const core_net_t *net = &(fc->r->nets.items[core_net_find(fc->r, nid)]);
-               if (net->is_mem) {
-                  if (vlog_params(e) == 1) {
-                     *w_out = net->width;
-                     *sg_out = net->is_signed;
-                     return;
+            if (!got_base) {
+               const int32_t nid = env_lookup_net(env, vlog_ref(base));
+               if (nid >= 0) {
+                  const core_net_t *net = &(fc->r->nets.items[core_net_find(fc->r, nid)]);
+                  if (net->is_mem && nparams >= 1) {
+                     if (nparams == 1) {
+                        *w_out = net->width;
+                        *sg_out = net->is_signed;
+                        return;
+                     }
+                     bw = net->width;
+                     nparams--;
+                     got_base = true;
                   }
                }
             }
          }
          // Multi-dim packed select or single bit
-         uint32_t bw = 1;
-         bool bsg = false;
-         expr_self_type(fc, env, base, &bw, &bsg);
+         if (!got_base)
+            expr_self_type(fc, env, base, &bw, &bsg);
          vlog_node_t btype = safe_expr_type(e);
          if (btype != NULL) {
             const uint32_t sz = vlog_size(btype);
             *w_out = sz > 0 ? sz : 1;
+            *sg_out = false;
+            return;
          }
-         else
-            *w_out = 1;
+         // vlog_select_type() returns NULL for multi-dim packed vectors;
+         // peel selected packed dimensions from the base type directly.
+         vlog_node_t cur_t = safe_expr_type(base);
+         unsigned peeled = 0;
+         while (peeled < nparams && cur_t != NULL) {
+            cur_t = unwrap_typedef(cur_t);
+            if (vlog_kind(cur_t) == V_DATA_TYPE && vlog_ranges(cur_t) > 0) {
+               const unsigned nr = vlog_ranges(cur_t);
+               for (unsigned ri = 0; ri < nr && peeled < nparams; ri++, peeled++) {
+                  const uint32_t dsz = vlog_size(vlog_range(cur_t, ri));
+                  bw = (dsz > 0 && bw >= dsz) ? (bw / dsz) : 1;
+               }
+               if (peeled < nparams && vlog_has_type(cur_t))
+                  cur_t = vlog_type(cur_t);
+               else
+                  break;
+            }
+            else {
+               bw = 1;
+               break;
+            }
+         }
+         if (peeled < nparams)
+            bw = 1;
+         *w_out = MAX(1u, bw);
          *sg_out = false;
       }
       return;
