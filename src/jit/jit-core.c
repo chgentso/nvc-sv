@@ -712,6 +712,19 @@ void jit_fill_irbuf(jit_func_t *f)
       // recursive mutex because lazy MIR lowering may fold constants via
       // jit_call_thunk2 -> jit_lazy_compile (j->lock) or nested mir_get_unit.
       jit_mutex_lock(&f->jit->mir_lock);
+      if (opt_get_int(OPT_JIT_CACHE) && f->mir_hash_state == 0) {
+         uint8_t digest[32];
+         object_t *pre_obj = NULL;
+         bool has_loci = false;
+         if (mir_get_precomputed_hash(f->jit->mir, f->name, digest, &pre_obj,
+                                      &has_loci)) {
+            memcpy(f->mir_digest, digest, sizeof(f->mir_digest));
+            if (f->object == NULL)
+               f->object = pre_obj;
+            f->mir_has_loci = has_loci ? 1 : 0;
+            f->mir_hash_state = 1;
+         }
+      }
       mu = jit_resolve_mir_unit_locked(f->jit, f->name);
       if (mu != NULL && opt_get_int(OPT_JIT_CACHE)
           && (f->mir_hash_state == 0

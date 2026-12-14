@@ -1930,10 +1930,17 @@ static inline int64_t core_call_jit_at(core_jit_fn_t *jf, jit_scalar_t *args,
       (*jf->native_fn)(jf->native_func, NULL, args, tlab);
       return args[0].integer;
    }
-   jit_call_args_guarded(core_jit, jf->handle, args, tlab);
-   const int64_t ret = args[0].integer;
    jit_fast_entry_fn_t jfn = NULL;
    void *func = jit_try_resolve_native(core_jit, jf->handle, &jfn);
+   if (func != NULL) {
+      jf->native_func = func;
+      jf->native_fn   = jfn;
+      (*jfn)(func, NULL, args, tlab);
+      return args[0].integer;
+   }
+   jit_call_args_guarded(core_jit, jf->handle, args, tlab);
+   const int64_t ret = args[0].integer;
+   func = jit_try_resolve_native(core_jit, jf->handle, &jfn);
    if (func != NULL) {
       jf->native_func = func;
       jf->native_fn   = jfn;
