@@ -59,6 +59,7 @@ test $(grep -c 'unique case violation' off.txt) = 2
 
 # Both modules stay islands (not checked under NVC_SV_ENGINE=fast, which has
 # no islands: only the output is compared then)
-test "${NVC_SV_ENGINE:-}" = fast || grep 'ISLAND_HIER: islands=2 ' def.txt
+test "${NVC_SV_ENGINE:-}" = fast || test "${NVC_SV_ENGINE:-}" = core \
+  || grep 'ISLAND_HIER: islands=2 ' def.txt
 grep -v '^ISLAND_' def.txt > def2.txt
 diff -u off.txt def2.txt

@@ -7152,6 +7152,42 @@ static void lower_always_comb(flat_ctx_t *fc, blk_env_t *env,
    }
    ACLEAR(sens_slices);
 
+   // For combinational always blocks with unique/priority violations, track
+   // all implicit read slices (longest static prefix) in viol.sel_v so
+   // re-evaluating the block on any read input re-triggers the violation while
+   // ignoring unrelated bits (e.g. vlog_island_guard3).
+   if (ssa.viols.count > 0 && fc->comb_sens_slices.count > 0) {
+      A(int32_t) vparts = AINIT;
+      uint32_t tot_w = 0;
+      for (unsigned k = 0; k < fc->comb_sens_slices.count; k++) {
+         const comb_sens_slice_t rsl = fc->comb_sens_slices.items[k];
+         bool written = false;
+         for (unsigned i = 0; i < ssa.binds.count; i++) {
+            if (ssa.binds.items[i].written
+                && ssa.binds.items[i].target_id == rsl.net_id) {
+               written = true;
+               break;
+            }
+         }
+         if (written)
+            continue;
+         const core_net_t *rnet = &(fc->r->nets.items[rsl.net_id]);
+         if (rnet->is_mem || tot_w + rsl.bit_width > 512)
+            continue;
+         int32_t rv = emit_net_rd(fc, rsl.net_id);
+         if (rsl.bit_lo != 0 || rsl.bit_width != rnet->width)
+            rv = emit_extract(fc, rv, rsl.bit_lo, rsl.bit_width);
+         APUSH(vparts, rv);
+         tot_w += rsl.bit_width;
+      }
+      if (vparts.count > 0) {
+         const int32_t bsens_v = emit_concat(fc, vparts.items, vparts.count);
+         for (unsigned i = 0; i < ssa.viols.count; i++)
+            ssa.viols.items[i].sel_v = bsens_v;
+      }
+      ACLEAR(vparts);
+   }
+
    emit_comb_always_results(fc, env, &ssa, is_always_star,
                             sens.items, sens.count);
    ACLEAR(sens);
