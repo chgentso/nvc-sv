@@ -1228,6 +1228,15 @@ object_t *object_read(fbuf_t *f, object_load_fn_t loader_fn,
          fatal("%s: design unit depends on %s version of %s but conflicting "
                "%s version has been loaded", fbuf_file_name(f),
                standard_text(dstd), istr(dep), standard_text(a->std));
+      else if (a->checksum != checksum
+               && a->source == OBJ_FRESH
+               && arena_root(a)->tag == OBJECT_TAG_VLOG) {
+         // The Verilog parser may look up a design unit that is declared
+         // later in the files being analysed: the copy on disk is from a
+         // previous analysis and is about to be replaced so ignore it
+         object_arena_discard(arena);
+         return NULL;
+      }
       else if (a->checksum != checksum) {
          diag_t *d = diag_new(DIAG_FATAL, NULL);
          diag_suppress(d, false);

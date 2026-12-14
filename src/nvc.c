@@ -497,6 +497,9 @@ static void analyse_file(const char *file, cmd_state_t *state)
    if (opt_get_int(OPT_LINT))
       lint_errors_reset();
 
+   if (is_verilog_file(file))
+      lib_supersede_file(file);
+
    input_from_file(file);
 
    switch (source_kind()) {
@@ -961,6 +964,14 @@ static int analyse_files(int argc, char **argv, cmd_state_t *state,
    if (scan && scan_recover) {
       parse_set_recovery(true);
       lint_set_regions(true);
+   }
+
+   if (!scan) {
+      // Units declared later in these files may be referenced earlier
+      for (int i = optind; i < next_cmd; i++) {
+         if (argv[i][0] != '@' && is_verilog_file(argv[i]))
+            lib_supersede_file(argv[i]);
+      }
    }
 
    for (int i = optind; i < next_cmd; i++) {

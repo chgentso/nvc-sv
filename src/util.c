@@ -2157,6 +2157,11 @@ void get_relative_path(text_buf_t *tb, const char *from, const char *to)
     if (!_fullpath(abs_to, to, MAX_PATH))
        goto fallback;
 
+    // As realpath below both paths must exist
+    if (GetFileAttributesA(abs_from) == INVALID_FILE_ATTRIBUTES
+        || GetFileAttributesA(abs_to) == INVALID_FILE_ATTRIBUTES)
+       goto fallback;
+
     char buffer[MAX_PATH];
     if (!PathRelativePathToA(buffer, abs_from, FILE_ATTRIBUTE_DIRECTORY,
                              abs_to, 0))
