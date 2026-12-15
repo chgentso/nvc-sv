@@ -1652,6 +1652,21 @@ typedef struct {
    uint64_t b;
 } core_pub_shadow_t;
 
+// Pre-filter for a publish entry (parallel to pub_pool): the one-word entries
+// whose publish is decided by the shadow compare alone are checked in a tight
+// loop without touching the descriptors or the signal
+typedef struct {
+   uint32_t slot;
+   uint32_t e;      // Entry number in pub_sh, with CORE_PUB_TWO_STATE set
+                    // for a two-state entry
+   uint64_t wm;     // Mask of the value bits, zero if not a fast entry
+} core_pub_fast_t;
+
+#define CORE_PUB_TWO_STATE UINT32_C(0x80000000)
+
+// Regions with fewer materialised entries (no waveform) keep the plain loop
+#define CORE_PUB_FAST_MIN_MATS 256
+
 struct _core_rt_region {
    rt_svcore_mgr_t  *mgr;
    rt_scope_t       *root_scope;
@@ -1730,6 +1745,7 @@ struct _core_rt_region {
    // Producer-indexed CSR lists for O(dirty_producers) output/mat publishing
    bool              pub_index_ready;
    uint32_t         *pub_pool;         // (idx << 1) | is_mat
+   core_pub_fast_t  *pub_fast;         // [pool size], NULL for the plain loop
    uint32_t         *pub_step_off;
    uint32_t         *pub_step_cnt;
    uint32_t         *pub_ff_off;
@@ -4155,6 +4171,31 @@ static inline bool publish_pub_slice(rt_model_t *m, core_rt_region_t *reg,
 {
    bool any = false;
    const uint32_t *pool = reg->pub_pool + off;
+   if (reg->pub_fast != NULL) {
+      const core_pub_fast_t *fast = reg->pub_fast + off;
+      const uint64_t *sa = reg->state_a, *sb = reg->state_b;
+      const uint64_t bmode = reg->two_state_mode ? 0 : UINT64_MAX;
+      const core_pub_shadow_t *sh = reg->pub_sh;
+      const uint64_t *ok = reg->pub_sh_ok;
+      for (uint32_t k = 0; k < cnt; k++) {
+         const core_pub_fast_t *f = &(fast[k]);
+         if (likely(f->wm != 0)) {
+            const uint32_t e = f->e & ~CORE_PUB_TWO_STATE;
+            const uint64_t bm = f->wm
+               & ~(uint64_t)(int64_t)((int32_t)f->e >> 31);
+            if (((ok[e >> 6] >> (e & 63u)) & 1u)
+                && sh[e].a == (sa[f->slot] & f->wm)
+                && sh[e].b == (sb[f->slot] & bm & bmode))
+               continue;
+         }
+         const uint32_t code = pool[k];
+         if (code & 1u)
+            any |= publish_one_mat(m, reg, code >> 1, false);
+         else
+            any |= publish_one_output(m, reg, code >> 1);
+      }
+      return any;
+   }
    for (uint32_t k = 0; k < cnt; k++) {
       const uint32_t code = pool[k];
       if (code & 1u)
@@ -4171,6 +4212,8 @@ static void build_pub_index(core_rt_region_t *reg)
    const core_desc_hdr_t *h = d->hdr;
 
    free(reg->pub_pool);
+   free(reg->pub_fast);
+   reg->pub_fast = NULL;
    free(reg->pub_step_off);
    free(reg->pub_step_cnt);
    free(reg->pub_ff_off);
@@ -4352,6 +4395,47 @@ static void build_pub_index(core_rt_region_t *reg)
       case CORE_PROD_ALWAYS:
          reg->pub_pool[reg->pub_always_off + reg->pub_always_cnt++] = code;
          break;
+      }
+   }
+
+   // Pre-filter entries, for regions with many materialised nets (a waveform)
+   uint32_t n_pub_mats = 0;
+   for (uint32_t k = 0; k < total; k++)
+      n_pub_mats += reg->pub_pool[k] & 1u;
+   if (n_pub_mats >= CORE_PUB_FAST_MIN_MATS) {
+      reg->pub_fast = xmalloc_array(MAX(1u, total), sizeof(core_pub_fast_t));
+      for (uint32_t k = 0; k < total; k++) {
+         const uint32_t code = reg->pub_pool[k], i = code >> 1;
+         core_pub_fast_t *f = &(reg->pub_fast[k]);
+         f->e = 0;
+         f->slot = 0;
+         f->wm = 0;
+         uint32_t slot, width, nwords, e;
+         bool two_state, simple;
+         if (code & 1u) {
+            const core_desc_mat_t *dm = &(d->mats[i]);
+            slot = dm->slot;
+            width = dm->width;
+            nwords = dm->nwords;
+            e = h->n_outputs + i;
+            two_state = (dm->flags & CORE_MAT_TWO_STATE) != 0;
+            simple = !(dm->flags & (CORE_MAT_IS_MEM | CORE_MAT_SCALARISED
+                                    | CORE_MAT_WRITABLE));
+         }
+         else {
+            const core_desc_io_t *io = &(d->outputs[i]);
+            slot = io->slot;
+            width = io->width;
+            nwords = io->nwords;
+            e = i;
+            two_state = (io->flags & CORE_IO_TWO_STATE) != 0;
+            simple = !(io->flags & CORE_IO_WRITABLE);
+         }
+         if (!simple || nwords != 1 || slot == CORE_NO_SLOT)
+            continue;
+         f->slot = slot;
+         f->e = e | (two_state ? CORE_PUB_TWO_STATE : 0);
+         f->wm = word_mask(width, 0);
       }
    }
 
@@ -7110,6 +7194,7 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
       ACLEAR(reg->changed_mems);
       ACLEAR(reg->dirty_mem_elems);
       free(reg->pub_pool);
+      free(reg->pub_fast);
       free(reg->pub_step_off);
       free(reg->pub_step_cnt);
       free(reg->pub_ff_off);
