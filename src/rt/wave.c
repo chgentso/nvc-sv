@@ -1713,6 +1713,50 @@ static rt_signal_t *fst_find_decl_signal(wave_dumper_t *wd, rt_scope_t *scope,
    return NULL;
 }
 
+static bool fst_select_bits(rt_scope_t *scope, vlog_node_t sel, int pi,
+                            int64_t dleft, int64_t dright, unsigned width,
+                            int64_t *first, int64_t *count)
+{
+   // The bit select or part select of a packed vector declared with the
+   // range dleft:dright as the offset of its first bit from the left and
+   // the number of bits.  The index of a bit select is parameter pi.
+
+   int64_t lo, hi, sleft, sright;
+   if (vlog_kind(sel) == V_BIT_SELECT) {
+      if (vlog_params(sel) != pi + 1
+          || !fst_const_expr(scope, vlog_param(sel, pi), &sleft))
+         return false;
+      lo = hi = sleft;
+   }
+   else if (vlog_subkind(sel) == V_RANGE_CONST) {
+      if (!fst_const_expr(scope, vlog_left(sel), &sleft)
+          || !fst_const_expr(scope, vlog_right(sel), &sright))
+         return false;
+      lo = MIN(sleft, sright);
+      hi = MAX(sleft, sright);
+   }
+   else {
+      // base +: width and base -: width
+      int64_t base, w;
+      if (!fst_const_expr(scope, vlog_left(sel), &base)
+          || !fst_const_expr(scope, vlog_right(sel), &w) || w <= 0)
+         return false;
+      if (vlog_subkind(sel) == V_RANGE_POS) {
+         lo = base;
+         hi = base + w - 1;
+      }
+      else {
+         lo = base - w + 1;
+         hi = base;
+      }
+   }
+
+   const bool down = dleft >= dright;
+   *first = down ? dleft - hi : lo - dleft;
+   *count = hi - lo + 1;
+   return *first >= 0 && *first + *count <= width;
+}
+
 static fst_data_t *fst_port_source(wave_dumper_t *wd, rt_scope_t *scope,
                                    tree_t block, vlog_node_t v,
                                    unsigned *offset, unsigned *width,
@@ -1740,8 +1784,15 @@ static fst_data_t *fst_port_source(wave_dumper_t *wd, rt_scope_t *scope,
       if (vlog_kind(m) != V_PORT_MAP || vlog_ident(m) != vlog_ident(v))
          continue;
 
-      vlog_node_t value = vlog_value(m), sel = NULL;
+      vlog_node_t value = vlog_value(m), sel = NULL, inner = NULL;
       if (vlog_kind(value) == V_BIT_SELECT || vlog_kind(value) == V_PART_SELECT) {
+         sel = value;
+         value = vlog_value(sel);
+      }
+
+      if (sel != NULL && vlog_kind(value) == V_BIT_SELECT) {
+         // Bits of an element of an unpacked array: a[i][j]
+         inner = sel;
          sel = value;
          value = vlog_value(sel);
       }
@@ -1755,21 +1806,36 @@ static fst_data_t *fst_port_source(wave_dumper_t *wd, rt_scope_t *scope,
 
       fst_data_t *pd = fst_vlog_data_enclosing(wd, decl);
       if (sel != NULL && vlog_ranges(decl) > 0) {
-         if (vlog_kind(sel) != V_BIT_SELECT || vlog_params(sel) != 1
-             || vlog_ranges(decl) != 1 || vlog_kind(decl) == V_PORT_DECL)
+         // Element of an unpacked array a[i]...[k] with one index for each
+         // dimension, with a further bit select a[i]...[k][j] or part
+         // select a[i]...[k][j:l] of it
+         const int ndims = vlog_ranges(decl);
+         if (vlog_kind(sel) != V_BIT_SELECT || vlog_kind(decl) == V_PORT_DECL
+             || (vlog_params(sel) != ndims && vlog_params(sel) != ndims + 1))
             return NULL;
 
-         // Element of an unpacked array
-         int64_t dleft, dright, index;
          const unsigned esize = vlog_size(vlog_type(decl));
-         if (esize == 0 || !vlog_bounds(vlog_range(decl, 0), &dleft, &dright)
-             || !fst_const_expr(scope, vlog_param(sel, 0), &index))
+         if (esize == 0)
             return NULL;
 
-         const int64_t pos = dleft >= dright ? dleft - index : index - dleft;
-         const int64_t count = llabs(dleft - dright) + 1;
-         if (pos < 0 || pos >= count)
-            return NULL;
+         int64_t pos = 0, count = 1;
+         for (int d = 0; d < ndims; d++) {
+            int64_t dleft, dright, index;
+            if (!vlog_bounds(vlog_range(decl, d), &dleft, &dright)
+                || !fst_const_expr(scope, vlog_param(sel, d), &index))
+               return NULL;
+
+            // The first element is the leftmost, the last dimension varies
+            // fastest
+            const int64_t dpos = dleft >= dright ? dleft - index
+               : index - dleft;
+            const int64_t dcount = llabs(dleft - dright) + 1;
+            if (dpos < 0 || dpos >= dcount)
+               return NULL;
+
+            pos = pos * dcount + dpos;
+            count *= dcount;
+         }
 
          rt_signal_t *as = scope != NULL
             ? fst_find_decl_signal(wd, scope->parent, decl) : NULL;
@@ -1779,24 +1845,67 @@ static fst_data_t *fst_port_source(wave_dumper_t *wd, rt_scope_t *scope,
          *signal = as;
          *offset = pos * esize;
          *width = esize;
+
+         vlog_node_t esel = inner;
+         int epi = 0;
+         if (vlog_params(sel) == ndims + 1) {
+            if (inner != NULL)
+               return NULL;
+            esel = sel;
+            epi = ndims;
+         }
+
+         if (esel != NULL) {
+            vlog_node_t etype = vlog_type(decl);
+            while (vlog_kind(etype) == V_TYPE_DECL
+                   || vlog_kind(etype) == V_ENUM_DECL)
+               etype = vlog_type(etype);
+
+            int64_t eleft, eright, first, ecount;
+            if (vlog_kind(etype) != V_DATA_TYPE || vlog_has_type(etype)
+                || vlog_ranges(etype) != 1
+                || !vlog_bounds(vlog_range(etype, 0), &eleft, &eright)
+                || !fst_select_bits(scope, esel, epi, eleft, eright, esize,
+                                    &first, &ecount))
+               return NULL;
+
+            *offset += first;
+            *width = ecount;
+         }
+
          return NULL;
       }
 
       if (pd == NULL || sel == NULL)
-         return pd;
+         return inner == NULL ? pd : NULL;
 
       // The bits are numbered from the left of the declared range
       vlog_node_t type = vlog_type(decl);
-      if (vlog_kind(type) != V_DATA_TYPE || vlog_ranges(type) == 0)
+      while (vlog_kind(type) == V_TYPE_DECL || vlog_kind(type) == V_ENUM_DECL)
+         type = vlog_type(type);
+
+      int64_t dleft, dright, sleft;
+      const vlog_kind_t tkind = vlog_kind(type);
+      if (tkind == V_DATA_TYPE && !vlog_has_type(type)
+          && vlog_ranges(type) > 0) {
+         if (!vlog_bounds(vlog_range(type, 0), &dleft, &dright))
+            return NULL;
+      }
+      else if ((tkind == V_STRUCT_DECL || tkind == V_UNION_DECL)
+               && (vlog_flags(type) & VLOG_F_PACKED) && vlog_size(type) > 1) {
+         // Packed structure and union: the bits are numbered from zero
+         dleft = vlog_size(type) - 1;
+         dright = 0;
+      }
+      else
          return NULL;
 
-      int64_t dleft, dright, sleft, sright;
-      if (!vlog_bounds(vlog_range(type, 0), &dleft, &dright))
-         return NULL;
-
-      if (vlog_ranges(type) > 1) {
-         // One index of a multi-dimensional packed array selects a slice
-         if (vlog_kind(sel) != V_BIT_SELECT || vlog_params(sel) != 1
+      if (tkind == V_DATA_TYPE && vlog_ranges(type) > 1) {
+         // One index of a multi-dimensional packed array selects a slice,
+         // which a second index or a part select may select bits of
+         const int nparams = vlog_kind(sel) == V_BIT_SELECT
+            ? vlog_params(sel) : 0;
+         if (nparams < 1 || nparams > 2 || (nparams == 2 && inner != NULL)
              || !fst_const_expr(scope, vlog_param(sel, 0), &sleft))
             return NULL;
 
@@ -1809,44 +1918,29 @@ static fst_data_t *fst_port_source(wave_dumper_t *wd, rt_scope_t *scope,
 
          *offset = pos * (total / n);
          *width = total / n;
+
+         vlog_node_t esel = nparams == 2 ? sel : inner;
+         if (esel != NULL) {
+            int64_t eleft, eright, first, ecount;
+            if (vlog_ranges(type) != 2
+                || !vlog_bounds(vlog_range(type, 1), &eleft, &eright)
+                || !fst_select_bits(scope, esel, nparams == 2 ? 1 : 0, eleft,
+                                    eright, total / n, &first, &ecount))
+               return NULL;
+
+            *offset += first;
+            *width = ecount;
+         }
+
          return pd;
       }
 
-      // The range of the indices selected: lo to hi
-      int64_t lo, hi;
-      if (vlog_kind(sel) == V_BIT_SELECT) {
-         if (vlog_params(sel) != 1
-             || !fst_const_expr(scope, vlog_param(sel, 0), &sleft))
-            return NULL;
-         lo = hi = sleft;
-      }
-      else if (vlog_subkind(sel) == V_RANGE_CONST) {
-         if (!fst_const_expr(scope, vlog_left(sel), &sleft)
-             || !fst_const_expr(scope, vlog_right(sel), &sright))
-            return NULL;
-         lo = MIN(sleft, sright);
-         hi = MAX(sleft, sright);
-      }
-      else {
-         // base +: width and base -: width
-         int64_t base, w;
-         if (!fst_const_expr(scope, vlog_left(sel), &base)
-             || !fst_const_expr(scope, vlog_right(sel), &w) || w <= 0)
-            return NULL;
-         if (vlog_subkind(sel) == V_RANGE_POS) {
-            lo = base;
-            hi = base + w - 1;
-         }
-         else {
-            lo = base - w + 1;
-            hi = base;
-         }
-      }
+      if (inner != NULL)
+         return NULL;   // A select of a bit of a vector
 
-      const bool down = dleft >= dright;
-      const int64_t first = down ? dleft - hi : lo - dleft;
-      const int64_t count = hi - lo + 1;
-      if (first < 0 || first + count > pd->size)
+      int64_t first, count;
+      if (!fst_select_bits(scope, sel, 0, dleft, dright, pd->size, &first,
+                           &count))
          return NULL;
 
       *offset = first;
