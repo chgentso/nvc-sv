@@ -4,7 +4,7 @@ first public release, then the history of upstream nvc from which nvc-sv was
 forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
-## Unreleased
+## nvc-sv 0.27.0 - 2026-12-15
 - SystemVerilog: `--sv-engine=core` evaluates a case selector and its items at their own width and sign and extends them to the common width afterwards (IEEE 1800 12.5); a signed selector expression such as `s - 4'sb0001` with a one bit signed `s` was zero-extended in the operands and a match was missed.
 - SystemVerilog: a signed sized literal with x or z bits (`3'sb1xx & 8'hff`) is no longer sign-extended in an unsigned expression (IEEE 1800-2017 11.8.1); it was filled with ones.
 - SystemVerilog: `--sv-engine=auto` (the default) now selects the statically-scheduled whole-design core engine (`--sv-engine=core`) for qualifying synchronous Verilog subtrees, applying per-region profitability checks (sequential state floor, post-optimisation vertex floor, non-wave external materialisation ceiling, and boundary I/O and cutout density limits; tunable with `NVC_SV_CORE_AUTO_*`) while preserving `--sv-engine=fast` and RTL islands fallback for non-admitted blocks, UVM/backdoor-heavy regions, and pure-VHDL designs.
@@ -26,7 +26,6 @@ upstream releases up to 1.23.1.
 - SystemVerilog: `--sv-engine=core` now compiles the units that were hot in an earlier run on the JIT worker threads during elaboration (`NVC_SV_CORE_PRECOMPILE=0|1|all`, default 1 = hot-only), so a warm code cache needs no compile work in the run. `NVC_SV_CORE_CENSUS=1` reports how many units are identical by content or by shape.
 - Windows: the svsim hot record slab is released with the aligned free (heap corruption on every fast or core run since 0.22.0); the unit tests build and run on Windows.
 - SystemVerilog: `--sv-engine=auto` chooses svsim for more designs: a subtree with 1000 or more flip-flops and at least 0.04 clock groups per flip-flop (was 0.10), and a subtree with 2000 or more eligible processes and 16384 or more bits in vectors of 256 bits or more (a cipher core). On the VeeR and AES benches this takes 0.64 / 0.58 and 0.85 of the instructions of the RTL islands; small cores such as cv32e40p stay in the islands. Thresholds: `NVC_SV_AUTO_MIN_GROUPS`, `NVC_SV_AUTO_MID_WIDE`, `NVC_SV_AUTO_MID_WIDE_PROCS`.
-
 - SystemVerilog: `--sv-engine=fast` chunk functions call the mark exit with its arguments in registers, without the stores of the arguments to the argument array, of the unused result and of the TLAB dirty flag (C906 CoreMark -1.1% instructions).
 - SystemVerilog: the `--sv-engine=fast` settle loop reads the dispatch entry of a cone once (C906 CoreMark -0.5% instructions).
 - SystemVerilog: a `--sv-engine=fast` flip-flop cone whose sample changes none of the nets it writes reports so, and the runtime skips its commit call (72% of the commits on C906 CoreMark changed nothing; C906 CoreMark -2.4% cycles, -0.8% instructions). svsim ABI 19.
