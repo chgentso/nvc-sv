@@ -12969,7 +12969,11 @@ static mir_value_t vlog_lower_with_context_1(vlog_gen_t *g, vlog_node_t v,
                b = 0;
             }
             mir_class_t class = mir_get_class(g->mu, context);
-            if (b == 0 && (class == MIR_TYPE_VEC2 || class == MIR_TYPE_VEC4)) {
+            // An unsized x or z number is marked signed so that its x or
+            // z extends to the width of the expression (5.7.1)
+            if ((class == MIR_TYPE_VEC4
+                 && (b == 0 || !(vlog_flags(v) & VLOG_F_UNSIZED)))
+                || (b == 0 && class == MIR_TYPE_VEC2)) {
                mir_type_t t_own = want_vec2
                   ? mir_vec2_type(g->mu, width, true)
                   : mir_vec4_type(g->mu, width, true);
