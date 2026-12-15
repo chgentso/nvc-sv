@@ -9801,6 +9801,7 @@ static void lower_always_comb(flat_ctx_t *fc, blk_env_t *env,
             .width        = sl.bit_width,
             .is_signed    = false,
             .is_two_state = sl_2s,
+            .flags        = CORE_NET_DIRECT_SLICE,
             .block        = env->bn->block,
             .hier_name    = ident_prefix(env->bn->hier_name,
                                          ident_new(sname), '.'),
@@ -11871,58 +11872,52 @@ static void emit_multi_nba_pulse_ffs(flat_ctx_t *fc)
          if (seen_net[snid] == stamp)
             continue;
          seen_net[snid] = stamp;
-         const core_net_t *sn = &(r->nets.items[snid]);
-         if (!(sn->flags & (CORE_NET_FF | CORE_NET_LATCH | CORE_NET_INPUT
-                            | CORE_NET_ASTAR_UNFIRED))
-             && !sn->is_mem && sn->driver_v >= 0) {
-            const core_vert_t *dv = &(r->verts.items[sn->driver_v]);
+         // Same-delta multi-NBA pulses commit in the NBA region before any
+         // continuous assign or combinational always block runs in the next
+         // Active region, so combinational nets never propagate a transient
+         // NBA glitch when their final value is unchanged.  Only direct FF
+         // sensitivities (or chains of synthetic $astar_sl_* / direct signal-
+         // slice input port connections onto an FF) can observe the pulse.
+         int32_t cur_nid = snid;
+         uint32_t acc_lo = 0;
+         uint32_t acc_w = r->nets.items[snid].width;
+         unsigned hops = 0;
+         while (cur_nid >= 0 && (uint32_t)cur_nid < orig_nets && hops++ < 64) {
+            const core_net_t *cn = &(r->nets.items[cur_nid]);
+            if (!(cn->flags & CORE_NET_DIRECT_SLICE) || cn->is_mem
+                || cn->driver_v < 0)
+               break;
+            const core_vert_t *dv = &(r->verts.items[cn->driver_v]);
+            int32_t next_nid = -1;
             if (dv->op == CORE_OP_EXTRACT && dv->a >= 0
                 && r->verts.items[dv->a].op == CORE_OP_NET_RD
                 && r->verts.items[dv->a].a >= 0) {
-               const int32_t bnid = core_net_find(r, r->verts.items[dv->a].a);
-               if (bnid >= 0 && (uint32_t)bnid < orig_nets
-                   && (r->nets.items[bnid].flags & CORE_NET_FF) != 0) {
+               acc_lo += dv->bit_lo;
+               if (dv->width < acc_w)
+                  acc_w = dv->width;
+               next_nid = core_net_find(r, r->verts.items[dv->a].a);
+            }
+            else if (dv->op == CORE_OP_NET_RD && dv->a >= 0) {
+               next_nid = core_net_find(r, dv->a);
+            }
+            else
+               break;
+            if (next_nid < 0 || (uint32_t)next_nid >= orig_nets)
+               break;
+            if (r->nets.items[next_nid].flags & CORE_NET_FF) {
+               if (acc_lo == 0 && acc_w >= r->nets.items[next_nid].width)
+                  seen_net[next_nid] = stamp;
+               else {
                   comb_sens_slice_t sl = {
-                     .net_id    = bnid,
-                     .bit_lo    = dv->bit_lo,
-                     .bit_width = dv->width,
+                     .net_id    = next_nid,
+                     .bit_lo    = acc_lo,
+                     .bit_width = acc_w,
                   };
                   APUSH(direct_slices, sl);
-                  continue;
                }
+               break;
             }
-            APUSH(work, sn->driver_v);
-         }
-      }
-
-      while (work.count > 0) {
-         const int32_t vid = APOP(work);
-         if (vid < 0 || (uint32_t)vid >= orig_verts || seen_vert[vid] == stamp)
-            continue;
-         seen_vert[vid] = stamp;
-         const core_vert_t *v = &(r->verts.items[vid]);
-         if (v->op == CORE_OP_NET_RD) {
-            if (v->a >= 0) {
-               const int32_t nid = core_net_find(r, v->a);
-               if (nid >= 0 && (uint32_t)nid < orig_nets)
-                  seen_net[nid] = stamp;
-            }
-            continue;
-         }
-         if (v->op == CORE_OP_MEM_RD) {
-            if (v->b >= 0) APUSH(work, v->b);
-            continue;
-         }
-         if (v->op == CORE_OP_CONST || v->op == CORE_OP_FF
-             || v->op == CORE_OP_LATCH || v->op == CORE_OP_MEM_WR
-             || v->op == CORE_OP_OPAQUE)
-            continue;
-         if (v->a >= 0) APUSH(work, v->a);
-         if (v->b >= 0) APUSH(work, v->b);
-         if (v->c >= 0) APUSH(work, v->c);
-         for (uint32_t j = 0; j < v->nargs; j++) {
-            const int32_t av = r->arg_pool.items[v->arg_off + j];
-            if (av >= 0) APUSH(work, av);
+            cur_nid = next_nid;
          }
       }
 
@@ -12637,6 +12632,21 @@ static core_region_t *flatten_region(build_index_t *idx, blk_node_t *root_bn,
          r->nets.items[cnid].driver_v = rhs_v;
          if (r->verts.items[rhs_v].op == CORE_OP_CONST)
             r->nets.items[cnid].flags |= CORE_NET_CONST;
+         // Direct signal or constant-slice port connection aliases the parent
+         // signal bits in IEEE 1800 (unlike an operator expression or assign).
+         vlog_node_t base = pa->actual;
+         while (base != NULL
+                && (vlog_kind(base) == V_BIT_SELECT
+                    || vlog_kind(base) == V_PART_SELECT))
+            base = vlog_value(base);
+         if (base != NULL
+             && (vlog_kind(base) == V_REF || vlog_kind(base) == V_HIER_REF)) {
+            const core_vert_t *rv = &(r->verts.items[rhs_v]);
+            if (rv->op == CORE_OP_NET_RD
+                || (rv->op == CORE_OP_EXTRACT && rv->a >= 0
+                    && r->verts.items[rv->a].op == CORE_OP_NET_RD))
+               r->nets.items[cnid].flags |= CORE_NET_DIRECT_SLICE;
+         }
       }
       else if (vlog_subkind(pa->formal) == V_PORT_OUTPUT) {
          const int32_t rhs_v = emit_net_rd(&fc, cnid);

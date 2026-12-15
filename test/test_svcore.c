@@ -9236,6 +9236,153 @@ START_TEST(test_svcore_static_block_local_wave)
 }
 END_TEST
 
+START_TEST(test_svcore_astar_multi_nba_no_comb_prop)
+{
+   // Regression test (S1T s53): a same-delta multi-NBA pulse on an FF
+   // (r1 <= 8'b1xxxxxxx; r1 <= 8'bxxxxxxxx) fires always-@* blocks directly
+   // sensitive to r1, a pulsed bit/slice of r1, or a direct port/slice alias
+   // of r1, but must NOT fire always-@* blocks sensitive to a combinational
+   // net (assign / always_comb / always-@*) whose final value is unchanged.
+   const char *src =
+      "module mnba_sub (\n"
+      "  input  logic [3:0] pin,\n"
+      "  output logic [3:0] o_sub,\n"
+      "  output logic [3:0] o_sub3,\n"
+      "  output logic [3:0] o_sub0\n"
+      ");\n"
+      "  always @* o_sub  = (pin    === 4'h0) ? 4'h1 : 4'h2;\n"
+      "  always @* o_sub3 = (pin[3] === 1'b0) ? 4'h1 : 4'h2;\n"
+      "  always @* o_sub0 = (pin[0] === 1'b0) ? 4'h1 : 4'h2;\n"
+      "endmodule\n"
+      "module mnba_dut (\n"
+      "  input  logic       clk,\n"
+      "  output logic [3:0] o_dir,\n"
+      "  output logic [3:0] o_bit7,\n"
+      "  output logic [3:0] o_bit0,\n"
+      "  output logic [3:0] o_wpass,\n"
+      "  output logic [3:0] o_wslice,\n"
+      "  output logic [3:0] o_comb,\n"
+      "  output logic [3:0] o_astar,\n"
+      "  output logic [3:0] o_sub,\n"
+      "  output logic [3:0] o_sub3,\n"
+      "  output logic [3:0] o_sub0\n"
+      ");\n"
+      "  logic [7:0] r1;\n"
+      "  wire  [7:0] w_pass  = r1;\n"
+      "  wire  [3:0] w_slice = r1[7:4];\n"
+      "  logic [7:0] c_comb, c_astar;\n"
+      "  always_ff @(negedge clk) begin\n"
+      "    r1 <= 8'b1xxxxxxx;\n"
+      "    r1 <= 8'bxxxxxxxx;\n"
+      "  end\n"
+      "  always_comb c_comb = r1;\n"
+      "  always @*   c_astar = (r1 ? (~r1) : 8'h7f);\n"
+      "  always @* o_dir    = (r1      === 8'h00) ? 4'h1 : 4'h2;\n"
+      "  always @* o_bit7   = (r1[7]   === 1'b0)  ? 4'h1 : 4'h2;\n"
+      "  always @* o_bit0   = (r1[0]   === 1'b0)  ? 4'h1 : 4'h2;\n"
+      "  always @* o_wpass  = (w_pass  === 8'h00) ? 4'h1 : 4'h2;\n"
+      "  always @* o_wslice = (w_slice === 4'h0)  ? 4'h1 : 4'h2;\n"
+      "  always @* o_comb   = (c_comb  === 8'h00) ? 4'h1 : 4'h2;\n"
+      "  always @* o_astar  = (c_astar === 8'h00) ? 4'h1 : 4'h2;\n"
+      "  mnba_sub u(.pin(r1[7:4]), .o_sub(o_sub), .o_sub3(o_sub3), .o_sub0(o_sub0));\n"
+      "endmodule\n"
+      "module top_mnba_astar;\n"
+      "  logic clk;\n"
+      "  wire [3:0] o_dir, o_bit7, o_bit0, o_wpass, o_wslice, o_comb, o_astar;\n"
+      "  wire [3:0] o_sub, o_sub3, o_sub0;\n"
+      "  mnba_dut dut(.clk(clk), .o_dir(o_dir), .o_bit7(o_bit7), .o_bit0(o_bit0),\n"
+      "               .o_wpass(o_wpass), .o_wslice(o_wslice), .o_comb(o_comb),\n"
+      "               .o_astar(o_astar), .o_sub(o_sub), .o_sub3(o_sub3), .o_sub0(o_sub0));\n"
+      "  initial begin\n"
+      "    #1 clk = 1'b0;\n"
+      "    #5 clk = 1'b1;\n"
+      "    #5 $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+   const int saved_engine  = opt_get_int(OPT_SV_ENGINE);
+   const int saved_islands = opt_get_int(OPT_RTL_ISLANDS);
+   const int saved_fast    = opt_get_int(OPT_ISLAND_FAST);
+
+   set_default_keywords(VLOG_1800_2023);
+   input_from_buffer(src, strlen(src), loc_file_ref("test_mnba_astar.sv", NULL),
+                     SOURCE_VERILOG);
+   vlog_node_t vm;
+   while ((vm = vlog_parse()) != NULL) {
+      lib_put_vlog(lib_work(), vm);
+      vlog_check(vm);
+      fail_if_errors();
+      vlog_simp(vm);
+   }
+
+   char tmpdir[] = "/tmp/nvc-svcore-mnba-XXXXXX";
+   ck_assert_ptr_nonnull(mkdtemp(tmpdir));
+   char vcd_off[256], vcd_core[256];
+   checked_sprintf(vcd_off, sizeof(vcd_off), "%s/off.vcd", tmpdir);
+   checked_sprintf(vcd_core, sizeof(vcd_core), "%s/core.vcd", tmpdir);
+
+   ident_t qual = ident_prefix(lib_name(lib_work()),
+                               ident_new("top_mnba_astar"), '.');
+   object_t *obj = lib_get_generic(lib_work(), qual, NULL);
+   ck_assert_ptr_nonnull(obj);
+
+   for (int mode = 0; mode < 2; mode++) {
+      access_reset();
+      access_imply_wave_glob(NULL, true, "--wave");
+      access_finalise();
+      opt_set_int(OPT_SV_ENGINE, mode == 0 ? SV_ENGINE_ISLANDS : SV_ENGINE_CORE);
+      opt_set_int(OPT_RTL_ISLANDS, mode == 0 ? RTL_ISLANDS_OFF : RTL_ISLANDS_HIER);
+      opt_set_int(OPT_ISLAND_FAST, mode == 0 ? 0 : 1);
+
+      svcore_reset();
+      mir_context_t *mc = mir_context_new();
+      unit_registry_t *ur = unit_registry_new(mc);
+      jit_t *jit = jit_new(ur, mc);
+      rt_model_t *model = model_new(jit, NULL);
+      vpi_context_t *vpi = vpi_context_new();
+
+      object_t *tops[1] = { obj };
+      tree_t top = elab(tops, 1, jit, ur, mc, NULL, NULL, model);
+      fail_if_errors();
+
+      if (mode == 1) {
+         core_design_t *d = svcore_get_design();
+         ck_assert_ptr_nonnull(d);
+         ck_assert_uint_eq(d->regions.count, 1);
+      }
+
+      wave_dumper_t *wd = wave_dumper_new(mode == 0 ? vcd_off : vcd_core,
+                                          NULL, top, WAVE_FORMAT_VCD);
+      vpi_context_initialise(vpi, top, model, jit, 0, NULL);
+      model_reset(model);
+      wave_dumper_restart(wd, model, jit);
+      model_run(model, UINT64_MAX);
+      fail_if_errors();
+
+      wave_dumper_free(wd);
+      model_free(model);
+      vpi_context_free(vpi);
+      jit_free(jit);
+      unit_registry_free(ur);
+      mir_context_free(mc);
+      vlog_lower_forget_context();
+      svcore_reset();
+   }
+
+   char *s_off LOCAL = read_vcd_no_date(vcd_off);
+   char *s_core LOCAL = read_vcd_no_date(vcd_core);
+   ck_assert_str_eq(s_off, s_core);
+
+   remove(vcd_off);
+   remove(vcd_core);
+   rmdir(tmpdir);
+   access_reset();
+   opt_set_int(OPT_SV_ENGINE, saved_engine);
+   opt_set_int(OPT_RTL_ISLANDS, saved_islands);
+   opt_set_int(OPT_ISLAND_FAST, saved_fast);
+}
+END_TEST
+
 Suite *get_svcore_tests(void)
 {
    Suite *s = suite_create("svcore");
@@ -9303,6 +9450,7 @@ Suite *get_svcore_tests(void)
    tcase_add_test(tc, test_svcore_cond_dumpvars_wave_guard);
    tcase_add_test(tc, test_svcore_auto_admits_sync_region_and_rejects_tiny);
    tcase_add_test(tc, test_svcore_static_block_local_wave);
+   tcase_add_test(tc, test_svcore_astar_multi_nba_no_comb_prop);
    suite_add_tcase(s, tc);
 
    return s;
