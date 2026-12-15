@@ -77,6 +77,9 @@ with a small example.
   port's `vpiActual` and its IO declaration's range (first dimension) are available.
 - Covergroups: a sized array of transition bins (`bins t[2] = (1 => 2), (3 => 4);`) and a few other rare bin
   forms are a sorry naming the form.
+- `--2state=all` with RTL islands: a fused island can publish a value at time zero that the kernel does not (an
+  extra time-zero event and a different `$display` of the net); differential fuzz S1T under `--2state=all`, seed
+  332, present since at least 2026-12-09.
 - Analysing Verilog files again over an existing work library: the files named on the command line (not those read from an `@file` list or `--files`) are registered before the first is parsed, so a forward reference from an earlier file to a unit of a later file in a list can still find the copy of the previous run and report `depends on an obsolete version`.
 
 ## Constrained random
