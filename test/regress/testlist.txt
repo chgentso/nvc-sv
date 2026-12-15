@@ -4078,3 +4078,4 @@ vlog_tcheck_t0init4 shell
 vlog_tcheck_t0init5 shell
 vlog_signx1     verilog,gold
 svcore_obsparam1 shell
+svcore_casesign1 shell

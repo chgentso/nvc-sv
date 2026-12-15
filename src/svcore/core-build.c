@@ -8426,9 +8426,14 @@ static void lower_case_stmt(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
    const unsigned nstmts = vlog_stmts(cs);
 
    // IEEE 1800 §12.5: comparison width is MAX of selector and all case item exprs
+   // The selector and every item are evaluated at their own self-determined
+   // width and signedness and only then extended to the common width, sign
+   // extending only if all of them are signed (the same rule as vlog-lower).
    uint32_t cmp_w = 1;
    bool sel_sg = false;
    expr_self_type(fc, env, vlog_value(cs), &cmp_w, &sel_sg);
+   const uint32_t sel_w = cmp_w;
+   bool all_sg = sel_sg;
    for (unsigned i = 0; i < nstmts; i++) {
       vlog_node_t item = vlog_stmt(cs, i);
       for (unsigned j = 0; j < vlog_params(item); j++) {
@@ -8437,10 +8442,14 @@ static void lower_case_stmt(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
          expr_self_type(fc, env, vlog_param(item, j), &pw, &psg);
          if (pw > cmp_w)
             cmp_w = pw;
+         if (!psg)
+            all_sg = false;
       }
    }
 
-   const int32_t sel_v = lower_expr(fc, env, ssa, vlog_value(cs), cmp_w, false);
+   int32_t sel_v = lower_expr(fc, env, ssa, vlog_value(cs), sel_w, sel_sg);
+   if (sel_w < cmp_w)
+      sel_v = emit_resize(fc, sel_v, cmp_w, all_sg);
 
    A(int32_t) preds = AINIT;
    A(ssa_state_t) item_states = AINIT;
@@ -8471,7 +8480,17 @@ static void lower_case_stmt(flat_ctx_t *fc, blk_env_t *env, ssa_state_t *ssa,
          else {
             const bool saved_pxz = fc->preserve_xz;
             fc->preserve_xz = true;
-            const int32_t pv = lower_expr(fc, env, ssa, pat, cmp_w, false);
+            int32_t pv;
+            if (vlog_kind(pat) == V_NUMBER)
+               pv = lower_expr(fc, env, ssa, pat, cmp_w, all_sg);
+            else {
+               uint32_t pw = cmp_w;
+               bool psg = false;
+               expr_self_type(fc, env, pat, &pw, &psg);
+               pv = lower_expr(fc, env, ssa, pat, pw, psg);
+               if (pw < cmp_w)
+                  pv = emit_resize(fc, pv, cmp_w, all_sg);
+            }
             fc->preserve_xz = saved_pxz;
             const vlog_case_kind_t mk = (ckind == V_CASE_INSIDE) ? V_CASE_Z : ckind;
             m = emit_case_match(fc, sel_v, pv, mk);
