@@ -230,6 +230,7 @@ struct _nvc_thread {
    thread_fn_t     fn;
    void           *arg;
    int             victim;
+   bool            abandoned;
    uint32_t        rngstate;
 #ifdef __MINGW32__
    HANDLE          handle;
@@ -268,6 +269,7 @@ static parking_bay_t parking_bays[PARKING_BAYS] = {
 static nvc_thread_t    *threads[MAX_THREADS];
 static unsigned         max_workers = 0;
 static int              running_threads = 0;
+static int              abandoned_threads = 0;
 static unsigned         max_thread_id = 0;
 static bool             should_stop = false;
 static globalq_t        globalq __attribute__((aligned(64)));
@@ -385,7 +387,7 @@ static void join_worker_threads(void)
 
    for (int i = 1; i < MAX_THREADS; i++) {
       nvc_thread_t *t = atomic_load(&threads[i]);
-      if (t != NULL)
+      if (t != NULL && !atomic_load(&t->abandoned))
          APUSH(join_list, t);
    }
 
@@ -410,12 +412,44 @@ static void join_worker_threads(void)
       }
    }
 
-   assert(atomic_load(&running_threads) == 1);
+   assert(atomic_load(&running_threads) <= 1 + atomic_load(&abandoned_threads));
 
 #ifdef DEBUG
    for (int i = 0; i < PARKING_BAYS; i++)
       assert(parking_bays[i].parked == 0);
 #endif
+}
+
+#ifdef __GLIBC__
+static void join_worker_threads_status(int status, void *arg)
+{
+   join_worker_threads();
+
+   // An abandoned thread may still be inside a library that cannot be
+   // interrupted: end the process without running static destructors
+   // under it.  This handler is registered first so it runs last
+   if (atomic_load(&abandoned_threads) > 0) {
+      fflush(NULL);
+      _exit(status);
+   }
+}
+#endif
+
+bool thread_abandon(nvc_thread_t *thread)
+{
+#ifdef __GLIBC__
+   assert(thread->kind == USER_THREAD);
+   atomic_store(&thread->abandoned, true);
+   atomic_add(&abandoned_threads, 1);
+   return true;
+#else
+   return false;
+#endif
+}
+
+int thread_get_id(const nvc_thread_t *thread)
+{
+   return thread->id;
 }
 
 static nvc_thread_t *thread_new(thread_fn_t fn, void *arg, thread_kind_t kind,
@@ -531,7 +565,11 @@ void thread_init(void)
       atexit(print_lock_stats);
 #endif
 
+#ifdef __GLIBC__
+   on_exit(join_worker_threads_status, NULL);
+#else
    atexit(join_worker_threads);
+#endif
 
 #ifdef POSIX_SUSPEND
    sem_init(&stop_sem, 0, 0);

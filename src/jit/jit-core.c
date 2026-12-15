@@ -120,6 +120,8 @@ struct _jit_pool {
    unsigned       spec_count;
    unsigned       spec_cap;
    bool           stop;
+   bool           abandoned;   // A worker was left inside a compile
+   bool           done[MAX_THREADS];
    jit_mutex_t    mtx;
    jit_cond_t     cv;
 };
@@ -171,7 +173,7 @@ typedef struct _jit {
 static void jit_transition(jit_thread_local_t *thread, jit_t *j,
                            jit_state_t from, jit_state_t to);
 static void jit_diag_cb(diag_t *d, void *arg);
-static void jit_pool_destroy(jit_t *j);
+static bool jit_pool_destroy(jit_t *j);
 
 static void jit_oom_cb(mspace_t *m, size_t size, void *ctx)
 {
@@ -283,7 +285,9 @@ void jit_free(jit_t *j)
 {
    jit_pool_drain(load_acquire(&j->pool));
    store_release(&j->shutdown, true);
-   jit_pool_destroy(j);
+   if (jit_pool_destroy(j))
+      return;   // A worker is still compiling: leave the state to it
+
    async_barrier();
 
    for (int i = 0; i < j->next_handle; i++)
@@ -1913,6 +1917,10 @@ static void jit_pool_drain(jit_pool_t *pool)
    }
 }
 
+// How long to wait for a worker that is still compiling when the pool is
+// stopped before abandoning it
+#define JIT_POOL_GRACE_MS 200
+
 static void jit_pool_stop_and_join(jit_pool_t *pool)
 {
    if (pool == NULL)
@@ -1930,11 +1938,42 @@ static void jit_pool_stop_and_join(jit_pool_t *pool)
    jit_cond_broadcast(&pool->cv);
    jit_mutex_unlock(&pool->mtx);
 
-   for (unsigned i = 0; i < pool->nworkers; i++) {
-      if (pool->workers[i] != NULL) {
-         thread_join(pool->workers[i]);
-         pool->workers[i] = NULL;
+   // A compile by the code generator cannot be interrupted and its result
+   // is no longer wanted (the simulation is over): rather than wait for it
+   // the worker is left running, the JIT state it uses is kept alive and
+   // the process ends without running static destructors
+   const uint64_t deadline = get_timestamp_us() + JIT_POOL_GRACE_MS * 1000;
+   for (;;) {
+      bool all_done = true;
+      jit_mutex_lock(&pool->mtx);
+      for (unsigned i = 0; i < pool->nworkers; i++) {
+         if (pool->workers[i] != NULL
+             && !pool->done[thread_get_id(pool->workers[i])])
+            all_done = false;
       }
+      jit_mutex_unlock(&pool->mtx);
+
+      if (all_done || get_timestamp_us() >= deadline)
+         break;
+
+      usleep(500);
+   }
+
+   for (unsigned i = 0; i < pool->nworkers; i++) {
+      nvc_thread_t *t = pool->workers[i];
+      if (t == NULL)
+         continue;
+
+      jit_mutex_lock(&pool->mtx);
+      const bool done = pool->done[thread_get_id(t)];
+      jit_mutex_unlock(&pool->mtx);
+
+      if (!done && thread_abandon(t))
+         pool->abandoned = true;
+      else
+         thread_join(t);
+
+      pool->workers[i] = NULL;
    }
 }
 
@@ -1979,6 +2018,7 @@ static void *jit_pool_worker(void *arg)
          jit_cond_wait(&pool->cv, &pool->mtx);
 
       if (pool->stop) {
+         pool->done[thread_id()] = true;
          jit_mutex_unlock(&pool->mtx);
          jit_exit_thread();
          return NULL;
@@ -2008,6 +2048,11 @@ static void *jit_pool_worker(void *arg)
       }
       pool->in_flight++;
       jit_mutex_unlock(&pool->mtx);
+
+      // Test hook: make every compile take this many milliseconds longer
+      const char *slow = getenv("NVC_JIT_SLOW_COMPILE");
+      if (slow != NULL && !jit_is_shutdown(job.func->jit))
+         usleep(atoi(slow) * 1000);
 
       if (job.prep && !jit_is_shutdown(job.func->jit)) {
          // Ahead-of-time compile (jit_precompile): the main thread has not
@@ -2152,11 +2197,11 @@ static void jit_pool_enqueue_spec(jit_pool_t *pool, jit_func_t *f)
    jit_mutex_unlock(&pool->mtx);
 }
 
-static void jit_pool_destroy(jit_t *j)
+static bool jit_pool_destroy(jit_t *j)
 {
    jit_pool_t *pool = load_acquire(&j->pool);
    if (pool == NULL)
-      return;
+      return false;
 
    {
       SCOPED_LOCK(jit_pools_lock);
@@ -2169,6 +2214,9 @@ static void jit_pool_destroy(jit_t *j)
    }
 
    jit_pool_stop_and_join(pool);
+   if (pool->abandoned)
+      return true;   // The worker still uses the pool
+
    assert(pool->in_flight == 0);
 
    jit_cond_destroy(&pool->cv);
@@ -2178,6 +2226,7 @@ static void jit_pool_destroy(jit_t *j)
    free(pool->workers);
    free(pool);
    store_release(&j->pool, NULL);
+   return false;
 }
 
 void jit_check_hint(jit_func_t *f)

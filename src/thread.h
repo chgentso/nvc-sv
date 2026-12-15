@@ -66,6 +66,12 @@ typedef void *(*thread_fn_t)(void *);
 nvc_thread_t *thread_create(thread_fn_t fn, void *arg, const char *fmt, ...)
   __attribute__((format(printf, 3, 4)));
 void *thread_join(nvc_thread_t *thread);
+int thread_get_id(const nvc_thread_t *thread);
+
+// Give up a thread that is still running at process exit instead of
+// joining it: the process then ends with _exit after all the other exit
+// handlers.  Returns false where that is not supported
+bool thread_abandon(nvc_thread_t *thread);
 
 nvc_thread_t *get_thread(int id);
 
