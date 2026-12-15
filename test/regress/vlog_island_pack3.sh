@@ -9,6 +9,9 @@ export NVC_SV_ENGINE=islands
 # non-blocking assignments in one time step and always @(...) blocks
 # waiting for flip-flop outputs, two domains in one island, a force and
 # release of a register, with and without waves and speculative variants.
+# The sparse memory has 4096 elements: with --wave every element is dumped
+# (31 MB of VCD per run at 65536 elements, which made the test slower than
+# its time limit on a loaded machine).
 # Output and dump must be the same with NVC_ISLAND_PACK_DOM=0 and with
 # --rtl-islands=off.
 
@@ -19,7 +22,7 @@ module pack3_unit #(parameter INC = 1) (input clk, input rst_n,
                                         output logic [7:0] rd,
                                         output logic [15:0] wide);
   logic [7:0] mem [0:15];
-  logic [7:0] big [0:65535];
+  logic [7:0] big [0:4095];
   logic [7:0] g;
   logic [7:0] seen;
   logic [127:0] acc;
@@ -37,7 +40,7 @@ module pack3_unit #(parameter INC = 1) (input clk, input rst_n,
       g <= q;
       if (q[0]) g <= q + 8'd1;   // Overwrites the first value
       mem[q[3:0]] <= q ^ 8'h5a;
-      big[{q, q}] <= q;
+      big[{q[3:0], q}] <= q;
     end
 
   // A second process on the same clock in the same island
@@ -45,7 +48,7 @@ module pack3_unit #(parameter INC = 1) (input clk, input rst_n,
 
   always @(g) seen = g;        // Woken by the flip-flop output
 
-  assign rd = mem[addr] + big[{addr, addr}];
+  assign rd = mem[addr] + big[{addr, addr, addr}];
   assign wide = acc[15:0] ^ {seen, q2};
 endmodule
 
