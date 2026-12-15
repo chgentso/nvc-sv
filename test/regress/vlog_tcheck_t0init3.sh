@@ -3,7 +3,8 @@ set -xe
 # The first change at time zero of a two-state variable is not a timing
 # check event (vlog_tcheck_t0init1.v, vlog_tcheck_t0init2.sv): also with
 # --2state, in every engine, and when the run reads the elaborated design
-# from the library
+# from the library.  vlog_tcheck_t0init5.sh does the same for
+# vlog_tcheck_t0init2.sv
 
 unset NVC_SV_ENGINE NVC_ISLAND_FAST NVC_RTL_ISLANDS NVC_2STATE NVC_2STATE_TIME0
 
@@ -12,7 +13,7 @@ check() {
   ! grep -q -e FAILED -e '\*\*\* Caught' -e fatal_trace -e '\*\* Fatal' $1
 }
 
-for t in vlog_tcheck_t0init1.v vlog_tcheck_t0init2.sv; do
+for t in vlog_tcheck_t0init1.v; do
   top=${t%.*}
   for s in all islands; do
     for e in "isl:--sv-engine=islands" "sv:--sv-engine=fast" \
