@@ -1406,7 +1406,14 @@ static void *lazy_prep_worker(void *arg)
       mir_unit_t *mu = untag_pointer(u->tagged, mir_unit_t);
 
       bool has_loci = false;
-      const bool valid = mir_unit_cache_hash(mu, u->digest, &has_loci);
+      bool valid;
+      if (mu->cache_hash_valid) {
+         memcpy(u->digest, mu->cache_hash, 32);
+         has_loci = mu->cache_hash_has_loci;
+         valid = true;
+      }
+      else
+         valid = mir_unit_cache_hash(mu, u->digest, &has_loci);
       u->hash_valid = valid;
       u->has_loci = has_loci;
 

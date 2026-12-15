@@ -791,7 +791,8 @@ bool svcore_is_cutout_root(tree_t block);
 const core_cutout_t *svcore_find_cutout(tree_t block, ident_t *root_name_out);
 const core_obs_block_t *svcore_find_obs_block(tree_t block,
                                               core_region_t **reg_out);
-void svcore_prepare_design(tree_t top, mir_context_t *mc, cover_data_t *cover);
+void svcore_prepare_design(tree_t top, mir_context_t *mc, cover_data_t *cover,
+                           bool precompile);
 
 // core-opt.c
 void svcore_opt_region(core_region_t *r);

@@ -658,12 +658,35 @@ bool mir_contains_unit(mir_context_t *mc, ident_t name)
    return chash_get(mc->map, name) != NULL;
 }
 
+void mir_unit_set_precomputed_hash(mir_unit_t *mu, const uint8_t digest[32],
+                                   bool has_loci)
+{
+   memcpy(mu->cache_hash, digest, 32);
+   mu->cache_hash_has_loci = has_loci;
+   mu->cache_hash_valid = true;
+}
+
 bool mir_get_precomputed_hash(mir_context_t *mc, ident_t name,
                               uint8_t digest[32], object_t **obj_out,
                               bool *has_loci)
 {
    void *ptr = chash_get(mc->map, name);
-   if (ptr == NULL || pointer_tag(ptr) != UNIT_LAZY_PERSIST)
+   if (ptr == NULL)
+      return false;
+
+   if (pointer_tag(ptr) == UNIT_GENERATED) {
+      const mir_unit_t *mu = untag_pointer(ptr, mir_unit_t);
+      if (!mu->cache_hash_valid || mu->cache_hash_has_loci)
+         return false;
+      memcpy(digest, mu->cache_hash, 32);
+      if (obj_out != NULL)
+         *obj_out = mu->object;
+      if (has_loci != NULL)
+         *has_loci = false;
+      return true;
+   }
+
+   if (pointer_tag(ptr) != UNIT_LAZY_PERSIST)
       return false;
 
    const mir_lazy_stub_t *stub = untag_pointer(ptr, mir_lazy_stub_t);

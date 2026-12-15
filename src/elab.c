@@ -15163,7 +15163,7 @@ tree_t elab(object_t **top, int ntop, jit_t *jit, unit_registry_t *ur,
 
    // --sv-engine=core: flatten eligible Verilog subtrees into word-level DFG
    if (!reheat_skip_elab_lower())
-      svcore_prepare_design(e, mc, cover);
+      svcore_prepare_design(e, mc, cover, true);
 
    elab_check_net_aliases(e);
 

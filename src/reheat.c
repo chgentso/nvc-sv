@@ -945,7 +945,7 @@ void reheat_lower_at_elab(tree_t top, unit_registry_t *ur, mir_context_t *mc,
    vlog_island_lower_reset_thread_kept_arena();
    vhdl_island_lower_eager_variants(true);
 
-   svcore_prepare_design(top, mc, cover);
+   svcore_prepare_design(top, mc, cover, true);
 
    reheat_lower_verilog_all(top, ntops, &ctx, opt_get_int(OPT_LOWER_THREADS));
 
@@ -1440,7 +1440,7 @@ void reheat(tree_t top, unit_registry_t *ur, mir_context_t *mc,
    vlog_island_lower_lazy_gen(true);
    vlog_island_lower_reset_thread_kept_arena();
 
-   svcore_prepare_design(top, mc, cover);
+   svcore_prepare_design(top, mc, cover, false);
 
    reheat_lower_verilog_all(top, ntops, &ctx, opt_get_int(OPT_LOWER_THREADS));
 

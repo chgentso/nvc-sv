@@ -59,6 +59,8 @@ bool mir_contains_unit(mir_context_t *mc, ident_t name);
 bool mir_get_precomputed_hash(mir_context_t *mc, ident_t name,
                               uint8_t digest[32], object_t **obj_out,
                               bool *has_loci);
+void mir_unit_set_precomputed_hash(mir_unit_t *mu, const uint8_t digest[32],
+                                   bool has_loci);
 
 typedef bool (*mir_file_fn_t)(const char *file, void *ctx);
 void mir_lower_file(mir_context_t *mc, mir_file_fn_t fn, void *ctx);

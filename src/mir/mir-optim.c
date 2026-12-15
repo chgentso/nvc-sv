@@ -342,6 +342,11 @@ static void mir_do_liveness(mir_unit_t *mu, mir_optim_t *opt)
 {
    // Algorithm from "Engineering a Compiler" chapter 8.6
 
+   if (mu->blocks.count <= 1) {
+      opt->nglobal = 0;
+      return;
+   }
+
    // Most nodes are only used in the block which defines them so the sets
    // only have a bit for each of those which are not
    int *bitpos LOCAL = xmalloc_array(mu->num_nodes, sizeof(int));
@@ -1170,19 +1175,6 @@ static void ra_compute_postorder(mir_optim_t *opt, mir_block_t block,
    *(*tailp)++ = block;
 }
 
-static int live_range_cmp(const void *a, const void *b)
-{
-   const live_range_t *la = a;
-   const live_range_t *lb = b;
-
-   if (la->first < lb->first)
-      return -1;
-   else if (la->first > lb->first)
-      return 1;
-   else
-      return 0;
-}
-
 static void mir_do_ra(mir_unit_t *mu, mir_optim_t *opt)
 {
    opt->ra = xmalloc_flex(sizeof(ra_state_t), mu->num_nodes,
@@ -1213,10 +1205,11 @@ static void mir_do_ra(mir_unit_t *mu, mir_optim_t *opt)
       opt->ra->block_start[i] = UINT_MAX;
 
    // Number nodes in reverse post-order
-   for (int i = tailp - postorder - 1, index = 0; i >= 0; i--) {
+   unsigned total_rpo = 0;
+   for (int i = tailp - postorder - 1; i >= 0; i--) {
       mir_block_t this = postorder[i];
-      opt->ra->block_start[this.id] = index;
-      index += mir_block_data(mu, this)->num_nodes;
+      opt->ra->block_start[this.id] = total_rpo;
+      total_rpo += mir_block_data(mu, this)->num_nodes;
    }
 
    mask_clearall(&visited);
@@ -1231,7 +1224,27 @@ static void mir_do_ra(mir_unit_t *mu, mir_optim_t *opt)
 
    mask_free(&visited);
 
-   qsort(opt->ra->lrg, mu->num_nodes, sizeof(live_range_t), live_range_cmp);
+   // O(N) counting sort by lrg->first in [0, total_rpo), skipping void/dead nodes
+   unsigned *cnt LOCAL = xcalloc_array(total_rpo + 1u, sizeof(unsigned));
+   for (int i = 0; i < mu->num_nodes; i++) {
+      const live_range_t lr = opt->ra->lrg[i];
+      if (!mir_is_null(lr.value)) {
+         assert(lr.first < total_rpo);
+         cnt[lr.first + 1u]++;
+      }
+   }
+   for (unsigned p = 1; p <= total_rpo; p++)
+      cnt[p] += cnt[p - 1u];
+   const unsigned nlive = cnt[total_rpo];
+
+   live_range_t *sorted LOCAL = xmalloc_array(MAX(1u, nlive), sizeof(live_range_t));
+   for (int i = 0; i < mu->num_nodes; i++) {
+      const live_range_t lr = opt->ra->lrg[i];
+      if (!mir_is_null(lr.value))
+         sorted[cnt[lr.first]++] = lr;
+   }
+   if (nlive > 0)
+      memcpy(opt->ra->lrg, sorted, nlive * sizeof(live_range_t));
 
    assert(mu->vregs == NULL);
    mu->vregs = xmalloc_array(mu->num_nodes, sizeof(mir_vreg_t));
@@ -1241,13 +1254,13 @@ static void mir_do_ra(mir_unit_t *mu, mir_optim_t *opt)
       mu->vregs[i] = null_vreg;
 
    live_range_t **active LOCAL =
-      xmalloc_array(mu->num_nodes, sizeof(live_range_t *));
+      xmalloc_array(MAX(1u, nlive), sizeof(live_range_t *));
 
    A(mir_vreg_t) free_small[9] = {};
    SCOPED_A(mir_vreg_t) free_large = AINIT;
 
    // Linear scan algorithm modified to remove spilling (min-heap on active->last)
-   for (int i = 0, nactive = 0; i < mu->num_nodes; i++) {
+   for (unsigned i = 0, nactive = 0; i < nlive; i++) {
       const unsigned cur_first = opt->ra->lrg[i].first;
       // Expire all active intervals ending strictly before cur_first
       while (nactive > 0 && active[0]->last < cur_first) {
@@ -1280,9 +1293,6 @@ static void mir_do_ra(mir_unit_t *mu, mir_optim_t *opt)
       }
 
       const live_range_t *this = &opt->ra->lrg[i];
-      if (mir_is_null(this->value))
-         continue;    // Does not produce value
-
       assert(this->value.tag == MIR_TAG_NODE);
 
       const int width = mir_get_slots(mu, mir_get_type(mu, this->value));
@@ -1313,11 +1323,11 @@ static void mir_do_ra(mir_unit_t *mu, mir_optim_t *opt)
       }
 
       // Push onto active min-heap ordered by last
-      assert(nactive < mu->num_nodes);
-      int pos = nactive++;
+      assert(nactive < nlive);
+      unsigned pos = nactive++;
       live_range_t *item = &opt->ra->lrg[i];
       while (pos > 0) {
-         int parent = (pos - 1) >> 1;
+         unsigned parent = (pos - 1) >> 1;
          if (active[parent]->last <= item->last)
             break;
          active[pos] = active[parent];
@@ -1329,8 +1339,11 @@ static void mir_do_ra(mir_unit_t *mu, mir_optim_t *opt)
    for (int w = 0; w <= 8; w++)
       ACLEAR(free_small[w]);
 
-   if (opt_get_verbose(OPT_RA_VERBOSE, istr(mu->name)))
+   if (opt_get_verbose(OPT_RA_VERBOSE, istr(mu->name))) {
+      for (int i = (int)nlive; i < mu->num_nodes; i++)
+         opt->ra->lrg[i] = null_lrg;
       mir_dump_optim(mu, opt);
+   }
 
    free(opt->ra->block_start);
    free(opt->ra);

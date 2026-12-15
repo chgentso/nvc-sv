@@ -3031,6 +3031,7 @@ static void commit_or_share_unit(emit_ctx_t *ec, mir_unit_t *mu, uint32_t nnodes
             ec->shared_units++;
          }
          else {
+            mir_unit_set_precomputed_hash(mu, digest, has_loci);
             mir_put_unit(ec->mc, mu);
             ec->emitted_units++;
          }
@@ -3117,7 +3118,7 @@ static uint32_t finish_unit(emit_ctx_t *ec)
       }
    }
 
-   mir_optimise(mu, MIR_PASS_O1);
+   mir_optimise(mu, MIR_PASS_O0);
 
    uint32_t nnodes = 0;
    const unsigned nb = mir_count_blocks(mu);
@@ -3140,7 +3141,7 @@ static uint32_t finish_mw_unit(emit_ctx_t *ec, mir_value_t en_mask)
       mir_build_return(mu, mir_const(mu, ec->t_offset, 1));
    }
 
-   mir_optimise(mu, MIR_PASS_O1);
+   mir_optimise(mu, MIR_PASS_O0);
 
    uint32_t nnodes = 0;
    const unsigned nb = mir_count_blocks(mu);

@@ -236,6 +236,9 @@ typedef struct _mir_unit {
    unsigned         num_vregs;
    mir_vreg_t      *vregs;
    ident_t          deferred_parent;
+   uint8_t          cache_hash[32];
+   bool             cache_hash_valid;
+   bool             cache_hash_has_loci;
 #ifdef DEBUG
    text_buf_t      *comments;
 #endif

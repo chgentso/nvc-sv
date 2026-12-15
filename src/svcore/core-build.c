@@ -363,7 +363,8 @@ static bool core_auto_post_opt_ok(const core_region_t *r, const char **why)
    return true;
 }
 
-void svcore_prepare_design(tree_t top, mir_context_t *mc, cover_data_t *cover)
+void svcore_prepare_design(tree_t top, mir_context_t *mc, cover_data_t *cover,
+                           bool precompile)
 {
    if (!svcore_is_enabled(cover)) {
       if (current_design != NULL && current_design->top == top)
@@ -406,7 +407,8 @@ void svcore_prepare_design(tree_t top, mir_context_t *mc, cover_data_t *cover)
 
       svcore_schedule_design(cd);
       svcore_emit_design(cd, mc);
-      svcore_precompile_design(cd, mc);
+      if (precompile)
+         svcore_precompile_design(cd, mc);
    }
 }
 
