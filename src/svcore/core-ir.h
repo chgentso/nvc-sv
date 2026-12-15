@@ -590,6 +590,7 @@ typedef struct {
    int32_t         unfired_nid;
    uint32_t        unfired_slot;
    A(int32_t)      sens_nets;
+   core_u32_list_t mem_sens;     // memories (index) whose writes fire it
    uint32_t        dirty_steps_off;
    core_u32_list_t cons_ff;
    core_u32_list_t cons_mw;

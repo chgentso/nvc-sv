@@ -43,7 +43,7 @@
 // Serialized Binary Descriptor Format (persisted in .elab.mir const data)
 
 #define CORE_DESC_MAGIC    0x45524F43u   // "CORE"
-#define CORE_DESC_VERSION  19u
+#define CORE_DESC_VERSION  20u
 
 typedef struct {
    uint32_t off;     // Offset into u64_pool
@@ -322,6 +322,8 @@ typedef struct {
    uint32_t cons_ff_count;
    uint32_t cons_mw_off;
    uint32_t cons_mw_count;
+   uint32_t mem_off;      // u32_pool: memories whose writes fire the block
+   uint32_t mem_count;
    uint32_t flags;
    core_desc_smask_t dirty_steps;
 } core_desc_astar_t;
@@ -1356,6 +1358,9 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
       const uint32_t cmw_off = u32_pool.count;
       for (unsigned k = 0; k < sa->cons_mw.count; k++)
          APUSH(u32_pool, sa->cons_mw.items[k]);
+      const uint32_t amem_off = u32_pool.count;
+      for (unsigned k = 0; k < sa->mem_sens.count; k++)
+         APUSH(u32_pool, sa->mem_sens.items[k]);
       core_desc_astar_t da = {
          .unfired_slot  = sa->unfired_slot,
          .sens_off      = s_off,
@@ -1364,6 +1369,8 @@ void *svcore_build_desc(const core_region_t *r, size_t *out_size)
          .cons_ff_count = sa->cons_ff.count,
          .cons_mw_off   = cmw_off,
          .cons_mw_count = sa->cons_mw.count,
+         .mem_off       = amem_off,
+         .mem_count     = sa->mem_sens.count,
          .flags         = sa->flags,
       };
       if (sa->dirty_steps_off != UINT32_MAX && smw > 0)
@@ -1758,6 +1765,9 @@ struct _core_rt_region {
    uint32_t          n_unfired_astars;
    uint8_t          *astar_unfired;
    uint8_t          *astar_queued;
+   uint8_t          *astar_mem_hit;     // a memory of the guard was written
+   uint32_t         *mem_astar_off;     // memory -> astars CSR
+   uint32_t         *mem_astar_pool;
    A(uint32_t)       dirty_astars;
    uint32_t         *in_astar_off;
    uint32_t         *in_astar_pool;
@@ -4887,6 +4897,34 @@ void *x_svcore_register(const void *desc_blob, size_t size)
    if (h->n_astars > 0) {
       reg->astar_unfired = xcalloc_array(h->n_astars, 1);
       reg->astar_queued = xcalloc_array(h->n_astars, 1);
+      reg->astar_mem_hit = xcalloc_array(h->n_astars, 1);
+      reg->mem_astar_off = xcalloc_array(h->n_mems + 1u, sizeof(uint32_t));
+      uint32_t nmp = 0;
+      for (uint32_t ai = 0; ai < h->n_astars; ai++) {
+         const core_desc_astar_t *as = &(reg->d.astars[ai]);
+         for (uint32_t k = 0; k < as->mem_count; k++) {
+            const uint32_t mi = reg->d.u32_pool[as->mem_off + k];
+            if (mi < h->n_mems) {
+               reg->mem_astar_off[mi + 1]++;
+               nmp++;
+            }
+         }
+      }
+      for (uint32_t mi = 0; mi < h->n_mems; mi++)
+         reg->mem_astar_off[mi + 1] += reg->mem_astar_off[mi];
+      if (nmp > 0) {
+         reg->mem_astar_pool = xmalloc_array(nmp, sizeof(uint32_t));
+         uint32_t *fill LOCAL = xmalloc_array(h->n_mems + 1u, sizeof(uint32_t));
+         memcpy(fill, reg->mem_astar_off, (h->n_mems + 1u) * sizeof(uint32_t));
+         for (uint32_t ai = 0; ai < h->n_astars; ai++) {
+            const core_desc_astar_t *as = &(reg->d.astars[ai]);
+            for (uint32_t k = 0; k < as->mem_count; k++) {
+               const uint32_t mi = reg->d.u32_pool[as->mem_off + k];
+               if (mi < h->n_mems)
+                  reg->mem_astar_pool[fill[mi]++] = ai;
+            }
+         }
+      }
    }
 
    if (h->n_astar_sens > 0) {
@@ -5446,6 +5484,7 @@ void rt_svcore_reset(rt_model_t *m, rt_svcore_mgr_t *mgr)
          reg->state_a[sl] = 1;
          reg->state_b[sl] = 0;
          reg->astar_unfired[ai] = 1;
+         reg->astar_mem_hit[ai] = 0;
          reg->astar_queued[ai] = 1;
          APUSH(reg->dirty_astars, ai);
       }
@@ -5777,8 +5816,8 @@ static bool check_unfired_astars(core_rt_region_t *reg,
       if (!reg->astar_unfired[ai])
          continue;
       const core_desc_astar_t *as = &(d->astars[ai]);
-      bool triggered = false;
-      for (uint32_t k = 0; k < as->sens_count; k++) {
+      bool triggered = reg->astar_mem_hit[ai] != 0;
+      for (uint32_t k = 0; k < as->sens_count && !triggered; k++) {
          const uint32_t sn_idx = as->sens_off + k;
          const core_desc_astar_sens_t *sn = &(d->astar_sens[sn_idx]);
          if (slot_differs_from_init(reg, sn_idx)) {
@@ -5799,6 +5838,7 @@ static bool check_unfired_astars(core_rt_region_t *reg,
       if (triggered) {
          reg->state_a[as->unfired_slot] = 0;
          reg->astar_unfired[ai] = 0;
+         reg->astar_mem_hit[ai] = 0;
          reg->n_unfired_astars--;
          if (d->hdr->step_gating_ok)
             desc_smask_or(reg->dirty_steps, d->u64_pool, as->dirty_steps);
@@ -6315,6 +6355,20 @@ static bool commit_mw_bank(core_rt_region_t *reg, uint32_t mb_i, bool was_4s,
          reg->st_memwr_commits++;
          if (wrote_chg) {
             bank_changed = true;
+            if (unlikely(reg->n_unfired_astars > 0
+                         && reg->mem_astar_off != NULL)) {
+               for (uint32_t q = reg->mem_astar_off[mw->mem_idx];
+                    q < reg->mem_astar_off[mw->mem_idx + 1]; q++) {
+                  const uint32_t ai = reg->mem_astar_pool[q];
+                  if (reg->astar_unfired[ai]) {
+                     reg->astar_mem_hit[ai] = 1;
+                     if (!reg->astar_queued[ai]) {
+                        reg->astar_queued[ai] = 1;
+                        APUSH(reg->dirty_astars, ai);
+                     }
+                  }
+               }
+            }
             if (reg->has_mem_out) {
                if (!reg->mem_changed[mw->mem_idx]) {
                   reg->mem_changed[mw->mem_idx] = 1;
@@ -7118,6 +7172,9 @@ void rt_svcore_mgr_free(rt_svcore_mgr_t *mgr)
       ACLEAR(reg->dirty_astars);
       free(reg->astar_unfired);
       free(reg->astar_queued);
+      free(reg->astar_mem_hit);
+      free(reg->mem_astar_off);
+      free(reg->mem_astar_pool);
       free(reg->in_astar_off);
       free(reg->in_astar_pool);
       free(reg->ff_astar_off);

@@ -169,6 +169,7 @@ void svcore_sched_free(core_sched_t *s)
 
    for (unsigned i = 0; i < s->astars.count; i++) {
       ACLEAR(s->astars.items[i].sens_nets);
+      ACLEAR(s->astars.items[i].mem_sens);
       ACLEAR(s->astars.items[i].cons_ff);
       ACLEAR(s->astars.items[i].cons_mw);
    }
@@ -1261,8 +1262,16 @@ bool svcore_schedule_region(core_region_t *r)
       };
       for (unsigned j = 0; j < as->sens_nets.count; j++) {
          const int32_t snid = core_net_find(r, as->sens_nets.items[j]);
-         if (r->nets.items[snid].is_mem)
+         if (r->nets.items[snid].is_mem) {
+            const uint32_t mi = s->mem_idx_of_net[snid];
+            bool mdup = false;
+            for (unsigned k = 0; k < sa.mem_sens.count; k++) {
+               if (sa.mem_sens.items[k] == mi) { mdup = true; break; }
+            }
+            if (!mdup && mi != CORE_NO_SLOT)
+               APUSH(sa.mem_sens, mi);
             continue;
+         }
          bool dup = false;
          for (unsigned k = 0; k < sa.sens_nets.count; k++) {
             if (sa.sens_nets.items[k] == snid) { dup = true; break; }

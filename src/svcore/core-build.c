@@ -9356,10 +9356,10 @@ static void emit_comb_always_results(flat_ctx_t *fc, blk_env_t *env,
 
       if (any_pure_comb || ssa->viols.count > 0) {
          A(int32_t) filt = AINIT;
+         // Memory nets stay in the list: a write to the memory fires the
+         // block (the runtime watches the memories of an unfired guard)
          for (unsigned i = 0; i < n_sens; i++) {
             const int32_t snid = core_net_find(fc->r, sens_nets[i]);
-            if (fc->r->nets.items[snid].is_mem)
-               continue;
             bool dup = false;
             for (unsigned j = 0; j < filt.count; j++) {
                if (filt.items[j] == snid) { dup = true; break; }
