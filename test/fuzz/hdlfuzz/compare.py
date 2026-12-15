@@ -513,6 +513,12 @@ def compare_case(results, ref=None, levels=("L0", "L1", "L3"),
             v.diffs.append(d)
         if res.svsim_run:
             v.info["%s.svsim_bodies" % name] = res.svsim_bodies
+        if res.core_run:
+            # the core engine falls back to the islands for a design it
+            # cannot take: not a finding, but the run proves nothing
+            v.info["%s.core_regions" % name] = res.core_regions
+            if res.outcome == "ok" and res.engine != "core":
+                v.notes.append("%s: no region ran in the core engine" % name)
     for name, res in results.items():
         if name.startswith("base."):
             # baseline build: compared with the same configuration of the

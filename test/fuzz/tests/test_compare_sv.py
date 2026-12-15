@@ -582,7 +582,27 @@ class TestSvsimEngine(unittest.TestCase):
                     self.assertIn("svsim_wave", c.needs, n)
         self.assertFalse(run.CONFIGS["svsim"].waves)
         self.assertTrue(run.CONFIGS["svsim_w"].waves)
+        # the core engine is compared with a waveform too, and proves itself
+        self.assertFalse(run.CONFIGS["core"].waves)
+        self.assertTrue(run.CONFIGS["core_w"].waves)
+        self.assertTrue(run.CONFIGS["core_w"].core)
+        self.assertIn("--sv-engine=core", run.CONFIGS["core_w"].elab_args)
         self.assertEqual(run.expand_configs(["psv"]), ["pref", "psvsim"])
+
+
+class TestCoreStats(unittest.TestCase):
+    def test_parse_core_stats(self):
+        res = run.RunResult("core_w")
+        out = ("SVCORE-OPT: 1 regions optimised in 0.0ms: verts=1->1\n"
+               "  opt-region[0] work.t.dut: verts=9->8\n"
+               "FZ S 0 o0=01\n"
+               "SVCORE-RT: regions=2 2s_share=100.0% comb=(2s=1)\n")
+        text = run.parse_core_stats(res, out)
+        self.assertEqual(text, "FZ S 0 o0=01\n")
+        self.assertEqual((res.core_regions, res.engine), (2, "core"))
+        res = run.RunResult("core_w")
+        run.parse_core_stats(res, "SVCORE-SCHED: 0/1 regions ok\n")
+        self.assertEqual((res.core_regions, res.engine), (0, "islands"))
 
 
 class TestProbeGlitch(unittest.TestCase):

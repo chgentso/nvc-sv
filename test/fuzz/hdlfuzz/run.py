@@ -87,6 +87,9 @@ class Config:
     # NVC_SVSIM_STATS=1 so that a design-wide fallback to the RTL islands is
     # an error and the result records whether svsim took the DUT
     svsim: bool = False
+    # the run must prove it ran the core engine: NVC_SV_CORE_STATS prints
+    # "SVCORE-RT: regions=N" (see parse_core_stats)
+    core: bool = False
     # tiers S1D/S1E/S1C (gen_sdf): elaborate with the SDF file of the case
     # (--sdf, --delay), the baked design (the SDF values written into
     # per-instance cell copies, no SDF), or only dump the annotation
@@ -142,6 +145,10 @@ CONFIGS: Dict[str, Config] = {c.name: c for c in (
     # Flat word-level SV core engine (--sv-engine=core), without waves
     Config("core", elab_args=("--sv-engine=core",), waves=False,
            needs=("sv_engine",)),
+    # ... and with a waveform, compared per time step with "ref" (the run
+    # must prove it ran the core engine: Config.core)
+    Config("core_w", elab_args=("--sv-engine=core",), needs=("sv_engine",),
+           core=True),
     Config("core4s", elab_args=("--sv-engine=core",), waves=False,
            run_env=(("NVC_SV_CORE_4S", "1"),), needs=("sv_engine",)),
     # --2state: the whole design 2-state (--2state=all) in the reference,
@@ -389,6 +396,8 @@ class RunResult:
     # configs or when the run printed no engine line (crash, strict error)
     svsim_run: bool = False               # an SV engine config (Config.svsim)
     engine: str = ""
+    core_run: bool = False                # a core engine config (Config.core)
+    core_regions: int = 0                 # regions run by the core runtime
     svsim_bodies: int = 0                 # bodies run by svsim
     svsim_fallbacks: Tuple[str, ...] = () # per-body fallback reasons
     gold: str = ""                        # sdf_records: the expected records
@@ -572,6 +581,8 @@ def run_nvc(tools: Tools, case, cfg: Config, workdir, elab_done: dict,
         # of every body is printed (see parse_svsim_stats)
         env["NVC_SVSIM_STRICT"] = "1"
         env["NVC_SVSIM_STATS"] = "1"
+    if cfg.core:
+        env["NVC_SV_CORE_STATS"] = "1"
     if cfg.probe:
         plugin = probe_plugin(tools.build, case)
         if plugin is None:
@@ -590,6 +601,10 @@ def run_nvc(tools: Tools, case, cfg: Config, workdir, elab_done: dict,
     if cfg.svsim:
         res.svsim_run = True
         text = parse_svsim_stats(res, text)
+    if cfg.core:
+        res.core_run = True
+    if cfg.core:
+        text = parse_core_stats(res, text)
     res.stage, res.rc, res.text, res.wall = "run", rc, text, w
     res.outcome = finished(case, classify(rc, text, to), text)
     if waves and os.path.exists(wave):
@@ -669,6 +684,33 @@ def parse_svsim_stats(res: RunResult, text):
         res.engine = "svsim"
     elif res.svsim_fallbacks:
         res.engine = "islands"
+    return "\n".join(keep) + ("\n" if text.endswith("\n") else "")
+
+
+CORE_RT_RE = re.compile(r'^SVCORE-RT: regions=(\d+) ')
+
+
+# the other lines of the statistics (indented detail lines of the SVCORE-*
+# summaries)
+CORE_NOISE_RE = re.compile(
+    r'^\s*(SVCORE|opt-region\[|sched\[|clk_dom\[|arst_dom\[|region\[|'
+    r'comb\[|ff_bank\[|mw_bank\[|op-hist:|case_sel:|\.\.\. \()')
+
+
+def parse_core_stats(res: RunResult, text):
+    """Engine of a core run from the NVC_SV_CORE_STATS lines (regions the
+    core runtime ran); returns the text without the SVCORE lines, which the
+    reference runs do not print."""
+    keep = []
+    for line in text.splitlines():
+        m = CORE_RT_RE.match(line)
+        if m:
+            res.core_regions += int(m.group(1))
+            continue
+        if CORE_NOISE_RE.match(line):
+            continue
+        keep.append(line)
+    res.engine = "core" if res.core_regions else "islands"
     return "\n".join(keep) + ("\n" if text.endswith("\n") else "")
 
 
