@@ -1512,6 +1512,7 @@ static c_sysFuncCall *build_sysFuncCall(vlog_node_t where, c_callback *callback,
 }
 
 static jit_t *vpi_get_jit(vpi_context_t *c);
+static rt_model_t *vpi_get_model(vpi_context_t *c);
 
 static void *vpi_param_value_cb(jit_scalar_t *args, void *ctx)
 {
@@ -1553,8 +1554,22 @@ static bool vpi_shared_param_value(vlog_node_t v, c_abstractScope *scope,
       return false;
 
    jit_t *jit = vpi_get_jit(vpi_context());
-   mir_unit_t *thunk = vlog_lower_thunk(jit_get_mir(jit),
-                                        vlog_ident(scope->where), expr);
+
+   ident_t parent = vlog_ident(scope->where);
+   rt_model_t *m = vpi_get_model(vpi_context());
+   if (rt_svcore_is_root_scope(m, scope->rtscope)
+       || rt_svcore_is_shell_scope(m, scope->rtscope)) {
+      // The context is that of the observer shell which holds its own
+      // copy of the parameters rather than the shared module body
+      tree_t hier = tree_decl(scope->rtscope->where, 0);
+      ident_t obs_name = ident_prefix(tree_ident(hier), ident_new("$core_obs"),
+                                      '$');
+      if (!mir_contains_unit(jit_get_mir(jit), obs_name))
+         return false;
+      parent = obs_name;
+   }
+
+   mir_unit_t *thunk = vlog_lower_thunk(jit_get_mir(jit), parent, expr);
 
    int64_t value;
    const bool ok = jit_call_thunk2(jit, thunk, context,
