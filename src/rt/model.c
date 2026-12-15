@@ -17947,7 +17947,11 @@ static inline bool tc_sig_event_now(rt_nexus_t *n, uint32_t count, uint64_t now)
 static inline bool tc_initial_bit(const rt_signal_t *s, uint8_t last)
 {
    // At time zero a bit whose last value is x or z, or zero in a
-   // two-state signal, still has the value it started with
+   // two-state signal, still has the value it started with, unless
+   // --strict-timing-checks asks for every change to be an event
+   if (unlikely(opt_get_int(OPT_STRICT_TIMING_CHECKS)))
+      return false;
+
    if (last >= 2)
       return true;
 

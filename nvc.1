@@ -1494,6 +1494,17 @@ Enable or disable fast compiled island dispatch and synchronisation
 Disable speculative two-state variants of RTL islands for this run
 (same as
 .Ev NVC_ISLAND_SPEC=0 ) .
+.\" --strict-timing-checks
+.It Fl \-strict-timing-checks
+Count the first value a signal takes at time zero as a timing check event.
+By default a Verilog timing check ignores it: a change at time zero out
+of the x or z a signal starts with, or out of the zero a two-state
+variable starts with, is not an event, so an input tied to a constant
+does not report violations against changes just after time zero.
+With this option every change is an event, as the edge table of IEEE 1800
+9.4.2 gives it (x to 1 is a rising edge).
+Also accepted as a global option; same as
+.Ev NVC_STRICT_TIMING_CHECKS=1 .
 .\" --debug-stmts
 .It Fl \-debug\-stmts
 Generate code that calls the statement hook of the VPI extension

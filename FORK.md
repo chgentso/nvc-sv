@@ -237,7 +237,8 @@ details of each option.  Known limits are in [TODO.md](TODO.md).
   constant does not report violations against changes just after time zero
   (a change from x to 1 is otherwise a posedge, 9.4.2).  The same holds for
   a change out of the zero a two-state variable starts with (a `bit`, or
-  a variable with `--2state=all`).  The path delays of an
+  a variable with `--2state=all`); `--strict-timing-checks` at run time
+  counts them as events.  The path delays of an
   instance are kept in its output port connection, not in the body shared
   by instances, and are applied by a kernel process of the instance:
   the RTL islands and svsim match the kernel because the delay of a path

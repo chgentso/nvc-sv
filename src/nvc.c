@@ -365,6 +365,7 @@ enum {
    OPT_CLI_NO_TWO_STATE_TIME0,
    OPT_CLI_NO_SPECIFY,
    OPT_CLI_NO_TIMING_CHECKS,
+   OPT_CLI_STRICT_TIMING_CHECKS,
    OPT_CLI_DELAY,
    OPT_CLI_THREADS,
    OPT_CLI_REPORT_ORDER,
@@ -1821,6 +1822,7 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
       { "no-island-fast",no_argument,       0, OPT_CLI_NO_ISLAND_FAST },
       { "no-island-spec",no_argument,       0, OPT_CLI_NO_ISLAND_SPEC },
       { "no-2state-time0", no_argument,     0, OPT_CLI_NO_TWO_STATE_TIME0 },
+      { "strict-timing-checks", no_argument, 0, OPT_CLI_STRICT_TIMING_CHECKS },
       { "threads",       required_argument, 0, OPT_CLI_THREADS },
       { "report-order",  required_argument, 0, OPT_CLI_REPORT_ORDER },
       { "access",        required_argument, 0, OPT_CLI_ACCESS },
@@ -1982,6 +1984,9 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
          break;
       case OPT_CLI_NO_ISLAND_SPEC:
          opt_set_int(OPT_ISLAND_SPEC, 0);
+         break;
+      case OPT_CLI_STRICT_TIMING_CHECKS:
+         opt_set_int(OPT_STRICT_TIMING_CHECKS, 1);
          break;
       case OPT_CLI_NO_TWO_STATE_TIME0:
          set_two_state_time0(false);
@@ -3651,6 +3656,10 @@ static void usage(void)
            { "--no-island-spec",
              "Do not use the speculative two-state variants of RTL "
              "islands (same as NVC_ISLAND_SPEC=0)" },
+           { "--strict-timing-checks",
+             "Count the first value a signal takes at time zero as a "
+             "timing check event (default: not an event; same as "
+             "NVC_STRICT_TIMING_CHECKS=1)" },
            { "--report-order={stable,immediate}",
              "Write the output of the processes of a delta cycle in the "
              "order they start, or as it happens (default stable; "
@@ -3963,6 +3972,7 @@ int main(int argc, char **argv)
       { "2state",        optional_argument, 0, OPT_CLI_TWO_STATE },
       { "2state-time0",  no_argument,       0, OPT_CLI_TWO_STATE_TIME0 },
       { "no-2state-time0", no_argument,     0, OPT_CLI_NO_TWO_STATE_TIME0 },
+      { "strict-timing-checks", no_argument, 0, OPT_CLI_STRICT_TIMING_CHECKS },
       { "no-specify",    no_argument,       0, OPT_CLI_NO_SPECIFY },
       { "no-timing-checks", no_argument,    0, OPT_CLI_NO_TIMING_CHECKS },
       { "delay",         required_argument, 0, OPT_CLI_DELAY },
@@ -4079,6 +4089,9 @@ int main(int argc, char **argv)
          break;
       case OPT_CLI_NO_TIMING_CHECKS:
          opt_set_int(OPT_NO_TIMING_CHECKS, 1);
+         break;
+      case OPT_CLI_STRICT_TIMING_CHECKS:
+         opt_set_int(OPT_STRICT_TIMING_CHECKS, 1);
          break;
       case OPT_CLI_DELAY:
          if (strcmp(optarg, "min") == 0)

@@ -122,7 +122,10 @@ See GATE-LEVEL.md.
   `--2state=islands` without being two-state, and its first change at time zero is still an event.  So is that of
   a four-state net that copies a two-state variable, such as `wire w = b;`, when the net takes the starting zero
   first and then follows the variable to 1 at time zero, which depends on the order of the processes and differs
-  between the engines.
+  between the engines: for a variable or net `always_comb` copies from a variable another process sets at time
+  zero, the RTL islands and svsim see one change from x, the kernel, the fast engine and the core engine two
+  (the core engine agrees with the kernel).  `--strict-timing-checks` counts every change at time zero as an
+  event.
 - SDF back-annotation, remaining limits (each is a warning or a message, not a crash):
   - `NOCHANGE` and `BIDIRECTSKEW` entries are not applied (a warning); `$timeskew`, `$fullskew` and `$nochange`
     checks are not modelled (a warning each), so there is nothing to annotate.
