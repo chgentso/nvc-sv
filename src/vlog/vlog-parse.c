@@ -10576,6 +10576,26 @@ static vlog_node_t p_cond_predicate(void)
    return v;
 }
 
+static bool p_opt_scope_qualifier(void)
+{
+   // [ $unit :: | { package_identifier :: | class_identifier :: } ]
+   //
+   // Sets up qualify_unit or qualify_scope for the select which follows
+
+   if (is_unit_scope()) {
+      consume(tSYSTASK);
+      consume(tSCOPE);
+      qualify_unit = true;
+      return true;
+   }
+   else if (peek() == tID && (peek_nth(2) == tSCOPE || is_specialised_scope())) {
+      qualify_scope = p_scope_prefix();
+      return true;
+   }
+   else
+      return false;
+}
+
 static vlog_node_t p_event_control(void)
 {
    // @ hierarchical_event_identifier | @ ( event_expression )
@@ -10587,11 +10607,14 @@ static vlog_node_t p_event_control(void)
 
    vlog_node_t v = vlog_new(V_EVENT_CONTROL);
 
-   switch (one_of(tLPAREN, tTIMES, tPARENSTAR, tID)) {
+   const bool scoped = p_opt_scope_qualifier();
+
+   switch (scoped ? tID : one_of(tLPAREN, tTIMES, tPARENSTAR, tID)) {
    case tID:
       {
          vlog_node_t event = vlog_new(V_EVENT);
-         vlog_node_t decl = vlog_symtab_query(symtab, state.last_lval.ident);
+         const ident_t id = scoped ? p_identifier() : state.last_lval.ident;
+         vlog_node_t decl = scoped ? NULL : vlog_symtab_query(symtab, id);
          if (sva_is_decl(decl) && vlog_subkind(decl) == V_SVA_SEQUENCE
              && peek() != tDOT) {
             vlog_set_subkind(event, V_EVENT_POSEDGE);
@@ -10599,7 +10622,7 @@ static vlog_node_t p_event_control(void)
          }
          else {
             vlog_set_subkind(event, V_EVENT_LEVEL);
-            vlog_set_value(event, p_select(state.last_lval.ident));
+            vlog_set_value(event, p_select(id));
          }
          vlog_set_loc(event, CURRENT_LOC);
          vlog_add_param(v, event);
@@ -10631,8 +10654,19 @@ static vlog_node_t p_delay_value(void)
    switch (peek()) {
    case tREAL:
       return p_real_number();
+   case tSYSTASK:
+      if (is_unit_scope()) {
+         p_opt_scope_qualifier();
+         return p_select(p_identifier());
+      }
+      return p_unsigned_number();
    case tID:
       {
+         if (peek_nth(2) == tSCOPE || is_specialised_scope()) {
+            p_opt_scope_qualifier();
+            return p_select(p_identifier());   // Name in a package or class
+         }
+
          if (peek_nth(2) == tDOT)
             return p_select(p_identifier());   // Member of a class or struct
 
@@ -12875,8 +12909,7 @@ static vlog_node_t p_event_trigger(void)
    }
 
    vlog_node_t v = vlog_new(V_EVENT_TRIGGER);
-   if (peek() == tID && (peek_nth(2) == tSCOPE || is_specialised_scope()))
-      qualify_scope = p_scope_prefix();
+   p_opt_scope_qualifier();
    vlog_node_t target = (peek() == tTHIS || peek() == tSUPER)
       ? p_select(NULL) : p_select(p_identifier());
    if (vlog_kind(target) == V_REF)
