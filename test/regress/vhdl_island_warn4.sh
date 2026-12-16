@@ -103,22 +103,22 @@ begin
 end architecture;
 VHDL_EOF
 
-nvc --std=2008 --work=w_off -a warn4.vhd
-nvc --std=2008 --work=w_off --rtl-islands=off -e warn4_tb -r > off.log 2>&1
+nvc --ieee-warn-limit=0 --std=2008 --work=w_off -a warn4.vhd
+nvc --ieee-warn-limit=0 --std=2008 --work=w_off --rtl-islands=off -e warn4_tb -r > off.log 2>&1
 test $(grep -c 'metavalue detected' off.log) -gt 20
 
-nvc --std=2008 --work=w_b -a warn4.vhd
-NVC_DUMP_ISLANDS=1 nvc --std=2008 --work=w_b --rtl-islands=hier -e warn4_tb \
+nvc --ieee-warn-limit=0 --std=2008 --work=w_b -a warn4.vhd
+NVC_DUMP_ISLANDS=1 nvc --ieee-warn-limit=0 --std=2008 --work=w_b --rtl-islands=hier -e warn4_tb \
     > b_dump.log
 cat b_dump.log
 grep -q 'WARN4_TB.DUT islands=1 fused_procs=4/4' b_dump.log
-nvc --std=2008 --work=w_b -r warn4_tb > b.log 2>&1
-nvc --std=2008 --work=w_b -r --no-island-fast warn4_tb > bnf.log 2>&1
-NVC_ISLAND_ACT=0 nvc --std=2008 --work=w_b -r warn4_tb > bna.log 2>&1
+nvc --ieee-warn-limit=0 --std=2008 --work=w_b -r warn4_tb > b.log 2>&1
+nvc --ieee-warn-limit=0 --std=2008 --work=w_b -r --no-island-fast warn4_tb > bnf.log 2>&1
+NVC_ISLAND_ACT=0 nvc --ieee-warn-limit=0 --std=2008 --work=w_b -r warn4_tb > bna.log 2>&1
 
-nvc --std=2008 --work=w_s -a warn4.vhd
-NVC_ISLAND_SPEC=1 nvc --std=2008 --work=w_s --rtl-islands=hier -e warn4_tb
-nvc --std=2008 --work=w_s -r warn4_tb > s.log 2>&1
+nvc --ieee-warn-limit=0 --std=2008 --work=w_s -a warn4.vhd
+NVC_ISLAND_SPEC=1 nvc --ieee-warn-limit=0 --std=2008 --work=w_s --rtl-islands=hier -e warn4_tb
+nvc --ieee-warn-limit=0 --std=2008 --work=w_s -r warn4_tb > s.log 2>&1
 
 sed -i '/^\*\* Debug: /d' *.log   # debug builds only
 for m in b bnf bna s; do

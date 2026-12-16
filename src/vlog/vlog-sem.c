@@ -3750,8 +3750,25 @@ static void vlog_check_sva_decl(vlog_node_t v)
    }
 }
 
+static void sva_multi_clock_cb(vlog_node_t v, void *ctx)
+{
+   // The clocking event at the root of a property has been moved into the
+   // specification by the parser so any other one is a second clock
+   bool *reported = ctx;
+   if (*reported || vlog_kind(v) != V_SVA_OP
+       || vlog_subkind(v) != V_SVA_CLOCKED)
+      return;
+
+   error_at(vlog_loc(v), "sorry, assertions with multiple clocks are not "
+            "supported");
+   *reported = true;
+}
+
 static void vlog_check_prop_spec(vlog_node_t v)
 {
+   bool reported = false;
+   vlog_visit(vlog_value(v), sva_multi_clock_cb, &reported);
+
    if (vlog_has_target(v))
       vlog_check(vlog_target(v));
 

@@ -4095,3 +4095,9 @@ wave_direct2    shell
 wave_direct3    shell
 wave_direct4    shell
 wave_direct6    shell
+ieeewarn1       normal,gold,2008
+svamulticlk1    shell
+install1        shell
+uvmsrc1         shell
+plusargs9       shell
+cmdhint1        shell

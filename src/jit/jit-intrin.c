@@ -467,11 +467,104 @@ static void __ieee_msg(jit_func_t *func, jit_anchor_t *caller,
    va_end(ap);
 }
 
+// A warning from an IEEE package called again and again from one place in
+// the design (a metavalue on a counter's input every clock) can produce
+// gigabytes of output: print the first --ieee-warn-limit of them and count
+// the rest.  Reports and assertions in the user's own code are not limited.
+#define IEEE_WARN_SITES 1024
+
+typedef struct {
+   const char    *fmt;
+   jit_func_t    *func;
+   jit_handle_t   handle;
+   uint32_t       irpos;
+   uint64_t       count;
+} ieee_warn_site_t;
+
+static ieee_warn_site_t  ieee_warn_sites[IEEE_WARN_SITES];
+static int               ieee_warn_nsites;
+static nvc_lock_t        ieee_warn_lock;
+
+// Returns true if this warning should be printed
+static bool ieee_warn_count(jit_func_t *func, jit_anchor_t *caller,
+                            const char *fmt)
+{
+   const int limit = opt_get_int(OPT_IEEE_WARN_LIMIT);
+   if (limit <= 0)
+      return true;
+
+   jit_func_t *cf = caller != NULL ? caller->func : NULL;
+   const uint32_t irpos = caller != NULL ? caller->irpos : 0;
+
+   SCOPED_LOCK(ieee_warn_lock);
+
+   ieee_warn_site_t *s = NULL;
+   for (int i = 0; i < ieee_warn_nsites; i++) {
+      ieee_warn_site_t *it = &(ieee_warn_sites[i]);
+      if (it->fmt == fmt && it->func == cf && it->irpos == irpos
+          && it->handle == func->handle) {
+         s = it;
+         break;
+      }
+   }
+
+   if (s == NULL) {
+      if (ieee_warn_nsites == IEEE_WARN_SITES)
+         return true;   // Table full: stop limiting
+      s = &(ieee_warn_sites[ieee_warn_nsites++]);
+      s->fmt = fmt;
+      s->func = cf;
+      s->irpos = irpos;
+      s->handle = func->handle;
+   }
+
+   s->count++;
+
+   if (s->count == limit + 1) {
+      diag_t *d = diag_new(DIAG_NOTE, NULL);
+      diag_printf(d, "further warnings like the previous one from this "
+                  "call site are suppressed (use $bold$--ieee-warn-limit$$ "
+                  "to change)");
+      diag_emit(d);
+   }
+
+   return s->count <= limit;
+}
+
+void jit_ieee_warn_summary(void)
+{
+   const int limit = opt_get_int(OPT_IEEE_WARN_LIMIT);
+
+   SCOPED_LOCK(ieee_warn_lock);
+
+   uint64_t total = 0;
+   int sites = 0;
+   for (int i = 0; i < ieee_warn_nsites; i++) {
+      const ieee_warn_site_t *s = &(ieee_warn_sites[i]);
+      if (limit > 0 && s->count > limit) {
+         total += s->count - limit;
+         sites++;
+      }
+   }
+
+   if (total > 0) {
+      diag_t *d = diag_new(DIAG_NOTE, NULL);
+      diag_printf(d, "%"PRIu64" warnings from IEEE packages were suppressed "
+                  "at %d call site%s", total, sites, sites == 1 ? "" : "s");
+      diag_hint(d, NULL, "use $bold$--ieee-warn-limit=0$$ to print all of "
+                "them or $bold$--ieee-warnings=off$$ to disable them");
+      diag_emit(d);
+   }
+}
+
 __attribute__((cold, noinline))
 static void ieee_warn(jit_func_t *func, jit_anchor_t *caller,
                       const char *fmt, ...)
 {
    if (opt_get_int(OPT_IEEE_WARNINGS) != IEEE_WARNINGS_ON)
+      return;
+
+   if (!ieee_warn_count(func, caller, fmt))
       return;
 
    va_list ap;

@@ -506,6 +506,7 @@ def probe_build(build: Build, tools_env=None):
                   is not None,
                   "access": re.search(r'--access(?![-\w])', text) is not None,
                   "access_file": "--access-file" in text,
+                  "ieee_warn_limit": "--ieee-warn-limit" in text,
                   "sdf_records": sdf_records_option(build, tools_env),
                   "probe": any(os.path.exists(os.path.join(build.lib, n + e))
                                for n in ("vhpi_test", "vpi_test")
@@ -524,8 +525,12 @@ def _std_arg(case):
 
 def _nvc_base(tools, case, workdir):
     # the library 'work' lives in the cwd of each call (the elab dir)
-    return [tools.build.bin, "-L" + tools.build.lib] + _std_arg(case) + \
-        ["--work=work"]
+    # The limit on repeated IEEE package warnings counts per call site, which
+    # the engines reach differently: compare every warning
+    limit = ["--ieee-warn-limit=0"] \
+        if tools.build.caps.get("ieee_warn_limit") else []
+    return [tools.build.bin, "-L" + tools.build.lib] + limit + \
+        _std_arg(case) + ["--work=work"]
 
 
 def run_nvc(tools: Tools, case, cfg: Config, workdir, elab_done: dict,

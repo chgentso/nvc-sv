@@ -6,6 +6,8 @@ with a small example.
 
 ## SystemVerilog
 
+- Assertions with more than one clocking event (multi-clock sequences and properties) are not supported: analysis stops with a "sorry" error.
+
 - always_comb event deferral: an `@(posedge v)` or `@(negedge v)` waiter misses a pulse (0 -> 1 -> 0) that an
   always_comb/always_latch process makes within one activation, because the edge trigger is evaluated against
   the final value.  Plain `@(v)` waiters do resume (IEEE 1800-2017 9.4.2).  Pinned by test svcombposedge1.
@@ -178,6 +180,7 @@ See GATE-LEVEL.md.
 ## VHDL
 
 - VHDL-1987 (`--std=1987`) is not supported.
+- IEEE package warnings are limited per call site (`--ieee-warn-limit`, default 10); `report` and `assert` statements of the design itself are not.
 - PSL support is partial: a property without a clock is a sorry (declare a `default clock`), and the built-in
   function `next()` cannot be used directly in a property.
 - A force with mode `in` acts on the driving value like a force with mode `out` (IEEE 1076-2008 10.5.2.1,

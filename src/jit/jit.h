@@ -183,5 +183,6 @@ void jit_abort(void);
 
 __attribute__((noreturn))
 void jit_abort_with_status(int code);
+void jit_ieee_warn_summary(void);
 
 #endif   // _JIT_H

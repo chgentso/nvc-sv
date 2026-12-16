@@ -95,6 +95,17 @@ typedef struct {
    unsigned         scan_errors;
 } cmd_state_t;
 
+static void fatal_not_elaborated(cmd_state_t *state)
+{
+   diag_t *d = diag_new(DIAG_FATAL, NULL);
+   diag_printf(d, "%s not elaborated", istr(state->top_level));
+   diag_hint(d, NULL, "elaborate it first with $bold$%s -e <top>$$, or "
+             "analyse, elaborate and run in one command with "
+             "$bold$%s -a <file> -e <top> -r$$", PACKAGE, PACKAGE);
+   diag_emit(d);
+   fatal_exit(EXIT_FAILURE);
+}
+
 const char copy_string[] =
    "Copyright (C) 2011-2026  Nick Gasson\n"
    "This program comes with ABSOLUTELY NO WARRANTY. This is free software, "
@@ -374,6 +385,7 @@ enum {
    OPT_CLI_ACCESS_FILE,
    OPT_CLI_ACCESS_REPORT,
    OPT_CLI_STATUS_FILE,
+   OPT_CLI_IEEE_WARN_LIMIT,
    OPT_CLI_DUMP_ARRAYS_BITS,
    OPT_CLI_SDF_RECORDS,
    OPT_CLI_DUMP_SDF_RECORDS,
@@ -1785,6 +1797,32 @@ static void imply_wave_glob_cb(const char *glob, bool include, void *ctx)
    access_imply_wave_glob(glob, include, "--wave");
 }
 
+static bool block_has_verilog(tree_t b)
+{
+   const int ndecls = tree_decls(b);
+   for (int i = 0; i < ndecls; i++) {
+      if (tree_kind(tree_decl(b, i)) == T_VERILOG)
+         return true;
+   }
+
+   const int nstmts = tree_stmts(b);
+   for (int i = 0; i < nstmts; i++) {
+      tree_t s = tree_stmt(b, i);
+      switch (tree_kind(s)) {
+      case T_VERILOG:
+         return true;
+      case T_BLOCK:
+         if (block_has_verilog(s))
+            return true;
+         break;
+      default:
+         break;
+      }
+   }
+
+   return false;
+}
+
 static int run_cmd(int argc, char **argv, cmd_state_t *state)
 {
    // Reports from the simulation keep their text form
@@ -1802,6 +1840,7 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
       { "format",        required_argument, 0, 'f' },
       { "include",       required_argument, 0, 'i' },
       { "ieee-warnings", required_argument, 0, 'I' },   // DEPRECATED 1.16
+      { "ieee-warn-limit", required_argument, 0, OPT_CLI_IEEE_WARN_LIMIT },
       { "exclude",       required_argument, 0, 'e' },
       { "exit-severity", required_argument, 0, 'x' },
       { "dump-arrays",   optional_argument, 0, 'a' },
@@ -1985,6 +2024,9 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
       case OPT_CLI_NO_ISLAND_SPEC:
          opt_set_int(OPT_ISLAND_SPEC, 0);
          break;
+      case OPT_CLI_IEEE_WARN_LIMIT:
+         opt_set_int(OPT_IEEE_WARN_LIMIT, parse_int(optarg));
+         break;
       case OPT_CLI_STRICT_TIMING_CHECKS:
          opt_set_int(OPT_STRICT_TIMING_CHECKS, 1);
          break;
@@ -2051,7 +2093,7 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
    const unit_meta_t *meta = NULL;
    object_t *obj = lib_get_generic(state->work, ename, &meta);
    if (obj == NULL)
-      fatal("%s not elaborated", istr(state->top_level));
+      fatal_not_elaborated(state);
 
    tree_t top = tree_from_object(obj);
    assert(top != NULL);
@@ -2185,7 +2227,7 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
       vpi_context_initialise(state->vpi, top, state->model, state->jit,
                              nplusargs, plusargs);
    }
-   else if (nplusargs > 0)
+   else if (nplusargs > 0 && !block_has_verilog(top))
       warnf("found plusargs on command line but no VHPI plugin was loaded");
 
    if (pli_plugins != NULL)
@@ -2215,6 +2257,8 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
    model_run(state->model, stop_time);
 
    set_ctrl_c_handler(NULL, NULL);
+
+   jit_ieee_warn_summary();
 
    const int rc = model_exit_status(state->model);
 
@@ -2719,7 +2763,7 @@ static int netlist_cmd(int argc, char **argv, cmd_state_t *state)
    ident_t ename = ident_prefix(state->top_level, well_known(W_ELAB), '.');
    object_t *obj = lib_get_generic(state->work, ename, NULL);
    if (obj == NULL)
-      fatal("%s not elaborated", istr(state->top_level));
+      fatal_not_elaborated(state);
 
    tree_t top = tree_from_object(obj);
    assert(top != NULL);
@@ -2797,7 +2841,7 @@ static int do_cmd(int argc, char **argv, cmd_state_t *state)
       ident_t ename = ident_prefix(state->top_level, well_known(W_ELAB), '.');
       top = lib_get(state->work, ename);
       if (top == NULL)
-         fatal("%s not elaborated", istr(state->top_level));
+         fatal_not_elaborated(state);
    }
 
    access_imply_full("--do");
@@ -2895,7 +2939,7 @@ static int interact_cmd(int argc, char **argv, cmd_state_t *state)
       ident_t ename = ident_prefix(state->top_level, well_known(W_ELAB), '.');
       top = lib_get(state->work, ename);
       if (top == NULL)
-         fatal("%s not elaborated", istr(state->top_level));
+         fatal_not_elaborated(state);
    }
 
    access_imply_full("-i");
@@ -3496,6 +3540,8 @@ static void usage(void)
            { "-H SIZE", "Set the maximum heap size to SIZE bytes" },
            { "--ieee-warnings={on,off,off-at-0}",
              "Enable or disable warnings from IEEE packages" },
+           { "--ieee-warn-limit=N", "Print at most N identical warnings from "
+             "one place in an IEEE package, 0 for no limit (default 10)" },
            { "--ignore-time", "Skip source file timestamp check" },
            { "--jit-cache={on,off,clear}",
              "Enable, disable, or clear persistent JIT object cache" },
@@ -3928,8 +3974,20 @@ static int process_command(int argc, char **argv, cmd_state_t *state)
    case 'Z':
       return scan_files_cmd(argc, argv, state);
    default:
-      fatal("missing command, try $bold$%s --help$$ for usage", PACKAGE);
-      return EXIT_FAILURE;
+      {
+         diag_t *d = diag_new(DIAG_FATAL, NULL);
+         diag_printf(d, "missing command, try $bold$%s --help$$ for usage",
+                     PACKAGE);
+
+         file_info_t info;
+         if (argc > 0 && get_file_info(argv[0], &info)
+             && info.type == FILE_REGULAR)
+            diag_hint(d, NULL, "to analyse, elaborate and run a file use "
+                      "$bold$%s -a %s -e <top> -r$$", PACKAGE, argv[0]);
+
+         diag_emit(d);
+         fatal_exit(EXIT_FAILURE);
+      }
    }
 }
 
@@ -3954,6 +4012,7 @@ int main(int argc, char **argv)
       { "messages",      required_argument, 0, 'I' },
       { "map",           required_argument, 0, 'p' },
       { "ieee-warnings", required_argument, 0, 'W' },
+      { "ieee-warn-limit", required_argument, 0, OPT_CLI_IEEE_WARN_LIMIT },
       { "ignore-time",   no_argument,       0, 'i' },
       { "force-init",    no_argument,       0, 'f' }, // DEPRECATED 1.7
       { "stderr",        required_argument, 0, 'E' },
@@ -4089,6 +4148,9 @@ int main(int argc, char **argv)
          break;
       case OPT_CLI_NO_TIMING_CHECKS:
          opt_set_int(OPT_NO_TIMING_CHECKS, 1);
+         break;
+      case OPT_CLI_IEEE_WARN_LIMIT:
+         opt_set_int(OPT_IEEE_WARN_LIMIT, parse_int(optarg));
          break;
       case OPT_CLI_STRICT_TIMING_CHECKS:
          opt_set_int(OPT_STRICT_TIMING_CHECKS, 1);

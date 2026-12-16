@@ -313,6 +313,15 @@ void push_file(const char *file, const loc_t *srcloc)
       }
    }
 
+   if (fd < 0 && file[0] != DIR_SEP[0]) {
+      // The UVM sources shipped in a binary package are found without -I
+      LOCAL_TEXT_BUF tb = tb_new();
+      get_data_dir(tb);
+      tb_cat(tb, DIR_SEP "uvm-src" DIR_SEP);
+      tb_cat(tb, file);
+      checked_sprintf(actual, sizeof(actual), "%s", tb_get(tb));
+      fd = open(actual, O_RDONLY);
+   }
    if (fd < 0) {
       diag_t *d = diag_new(DIAG_ERROR, srcloc);
       diag_scan_visible(d);
