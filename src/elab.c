@@ -2361,14 +2361,21 @@ static int elab_instance_array_count(vlog_node_t inst)
    // The number of elements in all the dimensions or zero if the bounds
    // are not constant
 
-   int count = 1;
+   uint64_t count = 1;
    const int ndims = vlog_ranges(inst);
    for (int i = 0; i < ndims; i++) {
       int64_t left, right;
       if (!elab_instance_array_dim(inst, i, &left, &right))
          return 0;
 
-      count *= llabs(left - right) + 1;
+      const uint64_t span =
+         left >= right ? (uint64_t)left - right : (uint64_t)right - left;
+      if (span >= INT32_MAX || (count *= span + 1) > INT32_MAX) {
+         error_at(vlog_loc(inst), "sorry, array of instances %pQ has more "
+                  "elements than the maximum supported %d", vlog_ident(inst),
+                  INT32_MAX);
+         return 0;
+      }
    }
 
    return count;
