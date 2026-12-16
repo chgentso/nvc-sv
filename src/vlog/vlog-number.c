@@ -310,6 +310,34 @@ number_t number_new(const char *str, const loc_t *loc)
       }
    }
 
+   if (unsized && *str != '"') {
+      // The width of an unsized number is at least 32 bits and large enough
+      // for all the digits (IEEE 1800 5.7.1)
+      int bits = 0;
+      switch (*p) {
+      case 'B': case 'b': bits = 1; break;
+      case 'O': case 'o': bits = 3; break;
+      case 'H': case 'h': bits = 4; break;
+      case 'D': case 'd': bits = 0; break;
+      default: break;
+      }
+
+      if (bits > 0 || *p == 'D' || *p == 'd') {
+         const char *q = p + 1;
+         while (isspace_iso88591(*q) || *q == '0' || *q == '_')
+            q++;   // Leading zeros do not need bits
+
+         int64_t ndigits = 0;
+         for (; *q; q++)
+            ndigits += *q != '_';
+
+         const int64_t need = bits > 0 ? ndigits * bits
+            : (int64_t)(ndigits * 3.3219281) + 1;   // Digits of decimal
+         if (need > width)
+            width = MIN(need, MAX_NUMBER_WIDTH);
+      }
+   }
+
    bignum_t *result;
    bignum_scratch(width, issigned, 1, &result);
 

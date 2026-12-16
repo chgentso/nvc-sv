@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: an unsized based literal with more digits than fit in 32 bits (`'h9000_0000_0000_0000_0000`, `'d123456789123456789123456789`) gets the width its digits need instead of being truncated to 32 bits with an "excess digits" warning (IEEE 1800 5.7.1).
 - SystemVerilog: `export "DPI-C"` and a declaration of type `process` are accepted at compilation-unit scope.
 - SystemVerilog: the initial value of a static variable in a subroutine may use an array method with a `with` clause, the iterator is not an automatic variable of the subroutine.
 - SystemVerilog: `@ (*` and `)` separated by a newline is the implicit event control `@(*)`.
