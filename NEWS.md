@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: a macro whose text redefines or undefines the macro itself (`` `define D `define D 5 ``) is expanded correctly; the preprocessor read the freed text of the old definition.
 - SystemVerilog: a real literal in a parameterised class no longer stops the analysis with "unhandled character 'a' in format".
 - SystemVerilog: a decimal literal with a very large size (`16777216'd1`) is read in time proportional to its digits instead of hanging the analysis.
 - SystemVerilog: a class with very many properties no longer makes the analysis take quadratic time while the methods behind `%p` are added.

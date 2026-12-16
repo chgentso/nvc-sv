@@ -60,6 +60,8 @@ typedef struct {
    arg_list_t  args;
    bool        has_args;
    bool        error;
+   int         expanding;   // Expansions of this macro in progress
+   bool        retired;     // Redefined or undefined while expanding
 } macro_t;
 
 typedef enum {
@@ -100,6 +102,17 @@ static void free_macro(macro_t *m)
       free(m->args.items[i].def);
    ACLEAR(m->args);
    free(m);
+}
+
+static void retire_macro(macro_t *m)
+{
+   // The scanner may still be reading the text of a macro which redefines
+   // or undefines itself: it is freed when its last expansion ends
+
+   if (m->expanding > 0)
+      m->retired = true;
+   else
+      free_macro(m);
 }
 
 static void free_macros(void)
@@ -670,7 +683,7 @@ static macro_t *p_text_macro_name(void)
 
    macro_t *old = hash_get(macros, m->name);
    if (old != NULL)
-      free_macro(old);   // Redefined
+      retire_macro(old);   // Redefined
 
    hash_put(macros, m->name, m);
    return m;
@@ -1111,6 +1124,7 @@ static void p_text_macro_usage(void)
 
    APUSH(macro_locs, loc);
    push_buffer(tb_get(m->text), tb_len(m->text), FILE_INVALID);
+   m->expanding++;
 
    while (not_at_token(tEOF))
       p_block_of_text();
@@ -1130,6 +1144,9 @@ static void p_text_macro_usage(void)
 
    pop_buffer();
    APOP(macro_locs);
+
+   if (--m->expanding == 0 && m->retired)
+      free_macro(m);
 
    if (emit_loc)
       tb_printf(output, "\n`__nvc_pop\n");
@@ -1386,7 +1403,7 @@ static void p_undef_compiler_directive(void)
    macro_t *old = hash_get(macros, id);
    if (old != NULL) {
       hash_delete(macros, id);
-      free_macro(old);
+      retire_macro(old);
    }
 }
 
