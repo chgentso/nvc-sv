@@ -2522,6 +2522,62 @@ static vlog_node_t elab_bit_slice(vlog_node_t value, unsigned from,
    return ps;
 }
 
+static vlog_node_t elab_unpacked_element(vlog_node_t value, int pos,
+                                         int count)
+{
+   // An unpacked array with one element for each instance is connected
+   // element by element from the left (IEEE 1800-2017 23.3.3.5) or null if
+   // the connection is not such an array
+
+   vlog_node_t ref = value;
+   int64_t left, right;
+   bool selected = false;
+
+   if (vlog_kind(value) == V_PART_SELECT
+       && vlog_subkind(value) == V_RANGE_CONST
+       && vlog_kind(vlog_value(value)) == V_REF) {
+      ref = vlog_value(value);
+      if (!vlog_get_const(vlog_left(value), &left)
+          || !vlog_get_const(vlog_right(value), &right))
+         return NULL;
+      selected = true;
+   }
+
+   if (vlog_kind(ref) != V_REF || !vlog_has_ref(ref))
+      return NULL;
+
+   vlog_node_t decl = vlog_ref(ref);
+   switch (vlog_kind(decl)) {
+   case V_VAR_DECL:
+   case V_NET_DECL:
+   case V_PORT_DECL:
+      break;
+   default:
+      return NULL;
+   }
+
+   if (vlog_ranges(decl) != 1)
+      return NULL;
+
+   vlog_node_t dim = vlog_range(decl, 0);
+   if (vlog_subkind(dim) != V_DIM_UNPACKED || !vlog_has_left(dim))
+      return NULL;
+
+   if (!selected && (!vlog_get_const(vlog_left(dim), &left)
+                     || !vlog_get_const(vlog_right(dim), &right)))
+      return NULL;
+
+   if (llabs(left - right) + 1 != count)
+      return NULL;
+
+   vlog_node_t bs = vlog_new(V_BIT_SELECT);
+   vlog_set_loc(bs, vlog_loc(value));
+   vlog_set_value(bs, ref);
+   vlog_add_param(bs, elab_number(left >= right ? left - pos : left + pos,
+                                  vlog_loc(value)));
+   return bs;
+}
+
 static vlog_node_t elab_array_port_value(vlog_node_t inst, vlog_node_t port,
                                          vlog_node_t value)
 {
@@ -2532,6 +2588,12 @@ static vlog_node_t elab_array_port_value(vlog_node_t inst, vlog_node_t port,
 
    if (vlog_kind(value) == V_HIER_REF && !vlog_has_ref(value))
       return value;   // Bound later and takes the width of the port
+
+   if (count >= 2) {
+      vlog_node_t elem = elab_unpacked_element(value, pos, count);
+      if (elem != NULL)
+         return elem;
+   }
 
    const unsigned pw = vlog_width(port), vw = vlog_width(value);
 

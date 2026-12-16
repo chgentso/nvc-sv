@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: a one-dimensional unpacked array connected to a port of an array of instances with one element per instance is divided between the instances element by element from the left (IEEE 1800-2017 23.3.3.5); every instance was connected to the whole array ("multiple sources"). Instance arrays with several dimensions are connected to unpacked arrays of several dimensions only for vectors.
 - SystemVerilog: a concatenation connected to a port of an array of instances is divided at any bit position (`mc[7:0] (.a({in[3:0], in[3:0]}))`, parts that straddle the elements, parts selected with `+:`); it reported that the parts did not match the ports.
 - SystemVerilog: a value parameter of a parameterised class whose type is a package-scoped type (`class c #(parameter pf::cfg_t Cfg)`) keeps that type, so its members can be used (`Cfg.CcNumTl`); it was typed as a plain logic and rejected as not a struct.
 - SystemVerilog: a modport can be selected on a virtual interface handle (`drv = cntxt.vif.active_mp;`, IEEE 1800-2017 25.9); it was reported as an unknown interface member.

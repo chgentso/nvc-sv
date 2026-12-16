@@ -4098,3 +4098,4 @@ vlog_iface_array_wild verilog
 vlog_vif_modport_sel verilog
 vlog_class_param_pkg_struct verilog
 vlog_inst_array_concat verilog
+vlog_inst_array_unpacked verilog
