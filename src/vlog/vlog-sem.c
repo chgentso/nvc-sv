@@ -2404,6 +2404,18 @@ static void vlog_check_enum_decl(vlog_node_t v)
    vlog_check_decls(v);
 
    vlog_node_t base = vlog_has_type(v) ? vlog_get_type(vlog_type(v)) : NULL;
+
+   // The base type has packed dimensions only (1800-2017 section 6.19)
+   const int nbase_ranges =
+      base != NULL && vlog_kind(base) == V_DATA_TYPE ? vlog_ranges(base) : 0;
+   for (int i = 0; i < nbase_ranges; i++) {
+      vlog_node_t r = vlog_range(base, i);
+      if (vlog_kind(r) == V_DIMENSION && vlog_subkind(r) == V_DIM_UNSIZED) {
+         error_at(vlog_loc(r), "the base type of an enumeration cannot have "
+                  "an unsized dimension");
+         return;
+      }
+   }
    const bool four_state = base != NULL && vlog_kind(base) == V_DATA_TYPE
       && vlog_subkind(base) != DT_BYTE && vlog_subkind(base) != DT_SHORTINT
       && vlog_subkind(base) != DT_INT && vlog_subkind(base) != DT_LONGINT
