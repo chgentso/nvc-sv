@@ -22635,7 +22635,12 @@ static void put_generic_tokens(text_buf_t *tb, const tokenq_t *tokens, int n)
          tb_catn(tb, tb_get(t->lval.text), tb_len(t->lval.text));
          break;
       case tREAL:
-         tb_printf(tb, "%a", t->lval.real);
+         {
+            // Exact in hexadecimal, which the printf of tb_printf lacks
+            char buf[64];
+            snprintf(buf, sizeof(buf), "%a", t->lval.real);
+            tb_cat(tb, buf);
+         }
          break;
       default:
          break;

@@ -4124,3 +4124,4 @@ cmpb_typename3    verilog,gold
 cmpb_typename4    verilog,gold
 cmpb_typename5    verilog,gold
 crashb_drvstr1    verilog,gold
+crashb_realgen1   verilog,gold

@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: a real literal in a parameterised class no longer stops the analysis with "unhandled character 'a' in format".
 - SystemVerilog: a decimal literal with a very large size (`16777216'd1`) is read in time proportional to its digits instead of hanging the analysis.
 - SystemVerilog: a class with very many properties no longer makes the analysis take quadratic time while the methods behind `%p` are added.
 - SystemVerilog: `foreach` over the name of a void function is reported instead of crashing the parser.
