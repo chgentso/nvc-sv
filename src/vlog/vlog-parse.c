@@ -14325,7 +14325,14 @@ static void p_rs_production(rs_seq_t *seq)
       for (int i = 0; i < nports; i++) {
          vlog_node_t port = vlog_port(hdr, i);
          vlog_node_t d = vlog_new(V_LOCAL_DECL);
-         vlog_set_ident(d, vlog_ident(port));
+         if (vlog_has_ident(port))
+            vlog_set_ident(d, vlog_ident(port));
+         else {
+            // Only a prototype can leave out the name of an argument
+            error_at(vlog_loc(port), "argument of production %pQ has "
+                     "no name", prod->name);
+            vlog_set_ident(d, error_marker());
+         }
          vlog_set_type(d, vlog_type(port));
          vlog_set_loc(d, vlog_loc(port));
          if (vlog_has_value(port))
@@ -14337,8 +14344,10 @@ static void p_rs_production(rs_seq_t *seq)
    consume(tCOLON);
 
    vlog_symtab_push(symtab, scope);
-   for (int i = 0; i < prod->nformals; i++)
-      vlog_symtab_put(symtab, prod->formals[i]);
+   for (int i = 0; i < prod->nformals; i++) {
+      if (vlog_ident(prod->formals[i]) != error_marker())
+         vlog_symtab_put(symtab, prod->formals[i]);
+   }
 
    ident_t saved_return = rs_return_name;
    rs_return_name = prod->block;
@@ -17886,7 +17895,8 @@ static void p_class_constructor_arg(vlog_node_t parent, v_port_kind_t *kind,
    BEGIN("class constructor argument");
 
    vlog_node_t v = p_tf_port_item(kind, dt);
-   vlog_symtab_put(symtab, v);
+   if (vlog_has_ident(v))   // Unnamed in a prototype or after an error
+      vlog_symtab_put(symtab, v);
    vlog_add_param(parent, v);
 }
 

@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: a class constructor argument without a name after a syntax error (`function new(;`) no longer crashes the parser, and an argument of a `randsequence` production without a name is reported.
 - SystemVerilog: an event control or a cast with nested brackets longer than the parser can look ahead (about 2000 tokens) is parsed as an expression instead of stopping with an internal error.
 - SystemVerilog: the end of the file inside a class method body or a parameterised class is reported once; the parser no longer crashes on the cut-short body.
 - SystemVerilog: an enum name whose range is missing its number (`enum { s[t] }`) is a syntax error; the parser freed memory it did not own and could crash.

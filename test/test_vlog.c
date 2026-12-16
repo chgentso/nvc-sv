@@ -5774,6 +5774,45 @@ START_TEST(test_crash22)
 }
 END_TEST
 
+START_TEST(test_crash23)
+{
+   // A constructor argument without a name after a syntax error
+
+   const error_t expect[] = {
+      {  2, "unexpected ; while parsing class constructor declaration, "
+         "expecting one of , or )" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/vlog/crash23.sv");
+
+   while (vlog_parse() != NULL)
+      ;
+
+   check_expected_errors();
+}
+END_TEST
+
+START_TEST(test_crash27)
+{
+   // An argument of a randsequence production must have a name
+
+   const error_t expect[] = {
+      {  4, "argument of production 'f' has no name" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/vlog/crash27.sv");
+
+   while (vlog_parse() != NULL)
+      ;
+
+   check_expected_errors();
+}
+END_TEST
+
 START_TEST(test_reheat_missing_recovery)
 {
    static const char *src =
@@ -6477,6 +6516,8 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_crash20);
    tcase_add_test(tc, test_crash21);
    tcase_add_test(tc, test_crash22);
+   tcase_add_test(tc, test_crash23);
+   tcase_add_test(tc, test_crash27);
    tcase_add_test(tc, test_reheat_missing_recovery);
    tcase_add_test(tc, test_dly_solve);
    tcase_add_test(tc, test_sdfval_codec);
