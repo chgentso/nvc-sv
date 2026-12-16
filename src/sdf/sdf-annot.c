@@ -1210,6 +1210,24 @@ static void emit(resolve_t *rc, const sdf_srec_t *sr, sdf_rec_t r,
    int64_t vals[SDF_NVALS];
    make_vals(rc, sr, &r, vals, clamp_tcheck);
 
+   if (r.kind == SDF_R_NET) {
+      // A net delay belongs to the module of its load and is rounded to
+      // the time precision of that module
+      const vlog_kind_t bk = vlog_kind(rc->body);
+      const int64_t ival = bk == V_MODULE || bk == V_INST_BODY
+         ? vlog_ival(rc->body) : 0;
+      const unsigned log10 = VLOG_TIME_LOG10(ival);
+      if (log10 > 0 && log10 != VLOG_TIME_UNSCALED) {
+         for (unsigned i = 0; i < r.nvals; i++) {
+            if (!(r.present & (1 << i)))
+               continue;
+            const int64_t mag = vals[i] < 0 ? -vals[i] : vals[i];
+            const int64_t rnd = vlog_round_time(mag, log10);
+            vals[i] = vals[i] < 0 ? -rnd : rnd;
+         }
+      }
+   }
+
    if (r.kind == SDF_R_PULSE && (sr->kind == S_REC_PATHPULSEP))
       r.flags |= SDF_RF_PERCENT;
 
@@ -1921,6 +1939,29 @@ static ident_t scope_name(vlog_node_t v)
    }
 }
 
+static ident_t scope_path(ident_t hier, const char *name)
+{
+   // The module instance argument is a hierarchical name (1800-2017
+   // 23.8): its first component is found in the calling scope or in
+   // one of the scopes enclosing it, such as the top level module
+   const char *h = istr(hier);
+   const char *dot = strchr(name, '.');
+   const size_t n = dot ? (size_t)(dot - name) : strlen(name);
+
+   const char *best = NULL;
+   for (const char *p = strchr(h, '.'); p != NULL; p = strchr(p + 1, '.')) {
+      const char *comp = p + 1;
+      if (strncmp(comp, name, n) == 0 && (comp[n] == '.' || comp[n] == '\0'))
+         best = comp + n;
+   }
+
+   if (best == NULL)
+      return ident_prefix(hier, ident_new(name), '.');
+
+   ident_t base = ident_new_n(h, best - h);
+   return dot ? ident_prefix(base, ident_new(dot + 1), '.') : base;
+}
+
 static void collect_cb(vlog_node_t v, void *ctx)
 {
    collect_t *c = ctx;
@@ -1946,11 +1987,11 @@ static void collect_cb(vlog_node_t v, void *ctx)
 
    ident_t where = c->hier;
    if (string_arg(v, 1, scope, sizeof(scope)) && scope[0] != '\0')
-      where = ident_prefix(c->hier, ident_new(scope), '.');
+      where = scope_path(c->hier, scope);
    else if (vlog_params(v) > 1 && vlog_kind(vlog_param(v, 1)) != V_EMPTY) {
       ident_t name = scope_name(vlog_param(v, 1));
       if (name != NULL)
-         where = ident_prefix(c->hier, name, '.');
+         where = scope_path(c->hier, istr(name));
    }
 
    struct {
@@ -2021,6 +2062,40 @@ static void collect_cb(vlog_node_t v, void *ctx)
               false);
 }
 
+static bool is_sdf_call(vlog_node_t s)
+{
+   return vlog_kind(s) == V_SYS_TCALL
+      && vlog_ident(s) == ident_new("$sdf_annotate");
+}
+
+static unsigned count_late_calls(vlog_node_t s, bool late)
+{
+   // Calls that follow a delay or event control: those run after time zero
+   // but the annotation is made at elaboration
+   switch (vlog_kind(s)) {
+   case V_TIMING:
+      late = true;
+      // Fall-through
+   case V_INITIAL:
+   case V_SEQ_BLOCK:
+      {
+         unsigned n = 0;
+         const int nstmts = vlog_stmts(s);
+         for (int i = 0; i < nstmts; i++) {
+            vlog_node_t c = vlog_stmt(s, i);
+            n += count_late_calls(c, late);
+            if (vlog_kind(c) == V_TIMING && vlog_kind(s) != V_TIMING)
+               late = true;
+         }
+         return n;
+      }
+   case V_SYS_TCALL:
+      return late && is_sdf_call(s);
+   default:
+      return 0;
+   }
+}
+
 static void collect_calls(sdf_annot_t *a, ident_t hier, vlog_node_t body)
 {
    if (module_info(a, body)->ncalls == 0)
@@ -2034,11 +2109,20 @@ static void collect_calls(sdf_annot_t *a, ident_t hier, vlog_node_t body)
 
    collect_t use = { .annot = a, .hier = hier };
    const int nstmts = vlog_stmts(body);
+   unsigned nlate = 0;
    for (int i = 0; i < nstmts; i++) {
       vlog_node_t s = vlog_stmt(body, i);
-      if (vlog_kind(s) == V_INITIAL)
+      if (vlog_kind(s) == V_INITIAL) {
          vlog_visit_only(s, collect_cb, &use, V_SYS_TCALL);
+         nlate += count_late_calls(s, false);
+      }
    }
+
+   if (nlate > 0)
+      annot_diag(a, D_UNSUP, "%u $sdf_annotate call%s in instance %s after a "
+                 "delay or event control %s annotated at elaboration, not "
+                 "when %s executed", nlate, nlate == 1 ? "" : "s", istr(hier),
+                 nlate == 1 ? "is" : "are", nlate == 1 ? "it is" : "they are");
 
    if (use.nfound < all.nfound)
       annot_diag(a, D_UNSUP, "%u $sdf_annotate call%s in instance %s outside "

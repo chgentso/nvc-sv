@@ -3929,6 +3929,9 @@ vlog_lib_negcache1 shell
 sdf_rec1        shell
 sdf_call1       shell
 sdf_call2       shell
+sdf_call3       shell
+sdf_call4       shell
+sdf_netprec1    shell
 sdf_cli1        shell
 sdf_dots1       shell
 sdf_scope1      shell
