@@ -4094,3 +4094,4 @@ cmpb_scopename1    verilog,gold
 cmpb_propcase1    verilog,gold
 cmpb_parenstar1    verilog,gold
 cmpb_withstatic1    verilog,gold
+cmpb_unititem1    verilog,gold

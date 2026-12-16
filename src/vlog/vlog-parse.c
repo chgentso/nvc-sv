@@ -32322,6 +32322,8 @@ static bool at_namespace_item(void)
       return peek_nth(2) == tCLASS;
    case tCONSTRAINT:
       return true;
+   case tEXPORT:
+      return peek_nth(2) == tSTRING;   // DPI export
    case tCLASS:    case tVIRTUAL:  case tTYPEDEF:   case tNETTYPE:   case tIMPORT:
    case tPARAMETER: case tLOCALPARAM: case tFUNCTION: case tTASK:
    case tSTATIC:   case tAUTOMATIC: case tCONST:    case tVAR:
@@ -32339,7 +32341,8 @@ static bool at_namespace_item(void)
          vlog_node_t d = peek_reference();
          if (d == NULL && (peek_nth(2) == tID || peek_nth(2) == tHASH)) {
             const ident_t id = peek_ident_nth(1);
-            return id == ident_new("semaphore") || id == ident_new("mailbox");
+            return id == ident_new("semaphore") || id == ident_new("mailbox")
+               || id == ident_new("process");
          }
 
          return d != NULL && is_data_type(d);
