@@ -564,6 +564,18 @@ number_t number_new(const char *str, const loc_t *loc)
       }
    }
 
+   if (unsized && radix == RADIX_DEC && width > 32 && *str != '"') {
+      // The width of the estimate is only an upper bound: use that of the value
+      int hb = width - 1;
+      while (hb > 31 && !(result->words[hb / 64] >> (hb % 64) & 1))
+         hb--;
+
+      if (hb + 1 < width) {
+         char *sized LOCAL = xasprintf("%d%s", hb + 1, str);
+         return number_new(sized, loc);
+      }
+   }
+
    return number_intern(result);
 }
 
