@@ -16385,12 +16385,27 @@ static void name_anonymous_type(vlog_node_t v, bool is_enum)
    vlog_set_ident(v, ident_new(tb_get(tb)));
 }
 
-static bool type_contains_decl(vlog_node_t dt, vlog_node_t target)
+static bool type_refers_to(vlog_node_t dt, vlog_node_t target, int depth)
 {
-   for (int depth = 0; dt != NULL && depth < 32; depth++) {
+   // True if the type is the target or holds it: through the members of
+   // a struct or union too, which cannot hold themselves either
+
+   for (; dt != NULL && depth < 32; depth++) {
       if (dt == target)
          return true;
       switch (vlog_kind(dt)) {
+      case V_STRUCT_DECL:
+      case V_UNION_DECL:
+         {
+            const int ndecls = vlog_decls(dt);
+            for (int i = 0; i < ndecls; i++) {
+               vlog_node_t d = vlog_decl(dt, i);
+               if (vlog_kind_has_type(vlog_kind(d)) && vlog_has_type(d)
+                   && type_refers_to(vlog_type(d), target, depth + 1))
+                  return true;
+            }
+         }
+         return false;
       case V_TYPE_DECL:
       case V_DATA_TYPE:
       case V_ENUM_DECL:
@@ -16494,7 +16509,7 @@ static vlog_node_t p_type_declaration(void)
        && (vlog_flags(existing) & VLOG_F_FORWARD)) {
       v = existing;
       vlog_clear_flags(v, VLOG_F_FORWARD);
-      if (type_contains_decl(dt, v)) {
+      if (type_refers_to(dt, v, 0)) {
          error_at(&state.last_loc, "recursive typedef %pQ", id);
          dt = logic_type();
       }
@@ -16516,7 +16531,7 @@ static vlog_node_t p_type_declaration(void)
        && (vlog_flags(fwd_cls) & VLOG_F_FORWARD)) {
       // A bare forward typedef completed through a type that was declared
       // with the forward name itself
-      if (type_contains_decl(dt, fwd_cls)) {
+      if (type_refers_to(dt, fwd_cls, 0)) {
          error_at(&state.last_loc, "recursive typedef %pQ", id);
          dt = logic_type();
       }
