@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SDF: an `INTERCONNECT`, `PORT` or `NETDELAY` delay is rounded to the time precision of the module of its load, as the delays of a module are.
 - SDF: a `$sdf_annotate` call after a delay or event control is still annotated at elaboration; a warning now says so instead of silently using the wrong delays.
 - SDF: the module instance argument of `$sdf_annotate` is looked up as a hierarchical name, so `$sdf_annotate("f.sdf", top)` inside module `top` (or naming an enclosing instance) annotates that instance instead of a nonexistent child of it.
 - SystemVerilog: `--sv-engine=core` with `--wave` publishes the nets of a step that ran with a tight compare against the values published last instead of walking each net through the generic publish path, which was the largest cost of a waveform on a core region: main-thread cycles of the run fall 1.51x on the ice40 PicoRV32 netlist, 1.36x on the ice40 NEORV32 netlist, 1.25x on C906 CoreMark, 1.15x on CV32E40P and 1.03x on VeeR-EH1 compared with 0.27.0.  The run without `--wave` is unchanged.

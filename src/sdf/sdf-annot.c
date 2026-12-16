@@ -1210,6 +1210,24 @@ static void emit(resolve_t *rc, const sdf_srec_t *sr, sdf_rec_t r,
    int64_t vals[SDF_NVALS];
    make_vals(rc, sr, &r, vals, clamp_tcheck);
 
+   if (r.kind == SDF_R_NET) {
+      // A net delay belongs to the module of its load and is rounded to
+      // the time precision of that module
+      const vlog_kind_t bk = vlog_kind(rc->body);
+      const int64_t ival = bk == V_MODULE || bk == V_INST_BODY
+         ? vlog_ival(rc->body) : 0;
+      const unsigned log10 = VLOG_TIME_LOG10(ival);
+      if (log10 > 0 && log10 != VLOG_TIME_UNSCALED) {
+         for (unsigned i = 0; i < r.nvals; i++) {
+            if (!(r.present & (1 << i)))
+               continue;
+            const int64_t mag = vals[i] < 0 ? -vals[i] : vals[i];
+            const int64_t rnd = vlog_round_time(mag, log10);
+            vals[i] = vals[i] < 0 ? -rnd : rnd;
+         }
+      }
+   }
+
    if (r.kind == SDF_R_PULSE && (sr->kind == S_REC_PATHPULSEP))
       r.flags |= SDF_RF_PERCENT;
 
