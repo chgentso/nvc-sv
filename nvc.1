@@ -1276,7 +1276,12 @@ in RTL islands.  The engine, and with
 .Cm auto
 the choices, are stored with the elaborated design; the
 .Ev NVC_SV_ENGINE
-environment variable gives the default.  With
+environment variable gives the default.  With a waveform
+.Pq Fl \-wave
+the core engine has to look at every net of its regions, and on very large
+designs, such as a gate-level netlist or a CPU with tens of thousands of nets,
+.Fl \-sv-engine=fast
+can be faster; it is worth trying both.  With
 .Ev NVC_SVSIM_STATS=1
 during elaboration each choice is printed with its reason.
 .\" --stats

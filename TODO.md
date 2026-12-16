@@ -145,7 +145,8 @@ See GATE-LEVEL.md.
   - SDF needs the paths and checks to exist in the cell library: it cannot create them, and it annotates
     SystemVerilog and Verilog instances only.
 
-- A port connected to a concatenation or another expression which is not a net or a constant select of one is not dumped to the waveform (a note is printed once); its nets are dumped where they are declared.
+- A port connected to a select of a member of a packed structure or union (`.din(s.f[7:0])`) is not dumped to the waveform by the fast engine (a note is printed once); the core engine dumps it, and the nets are dumped where they are declared.
+- `--sv-engine=core` with `--wave` still visits about eight nets for every one that changes: the compiled comb units are shared between regions and address the state through a slot map, so they cannot mark the nets they write, and the change groups of a step do not separate the dump-only nets.  The scan is a compare loop over one-word entries; a publish with no scan at all (measured with a recorded list of the nets that change) would be another 1.2-1.4x.  On very large designs `--sv-engine=fast` is faster with `--wave`.
 
 ## Mixed VHDL and SystemVerilog
 

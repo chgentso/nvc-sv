@@ -297,7 +297,8 @@ details of each option.  Known limits are in [TODO.md](TODO.md).
   `--sv-engine=fast` and `--sv-engine=islands` (or `NVC_SV_ENGINE`)
   force one of them.  Waveforms, VPI/VHPI plugins, DPI, `force`/`release`
   and the debugger work with all three.  `--stats` and `NVC_SVSIM_STATS`
-  print engine statistics.
+  print engine statistics.  With `--wave` on very large designs `--sv-engine=fast` can be
+  faster than the core engine; try both.
 - Reduced signal visibility (`--access=auto`, default): signals that no
   process, VPI/DPI call, waveform or debugger request needs are not kept
   as separate kernel signals.  `--access=full` (or `NVC_ACCESS=full`)
