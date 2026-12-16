@@ -4086,3 +4086,4 @@ svcore_pubscan1 shell
 record40        normal,2008
 issue1792       normal,2008
 config23        normal,2008
+attr_base1      normal

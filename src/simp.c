@@ -787,7 +787,6 @@ static tree_t simp_attr_ref(tree_t t, simp_ctx_t *ctx)
             // Try to rewrite expressions like X'RANGE(1)'LEFT to X'LEFT(1)
             switch (tree_subkind(name)) {
             case ATTR_RANGE:
-            case ATTR_BASE:
             case ATTR_REVERSE_RANGE:
                {
                   tree_t prefix = tree_name(name);
