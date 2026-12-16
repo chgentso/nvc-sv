@@ -2710,8 +2710,17 @@ static tree_t resolve_selected_name(nametab_t *tab, tree_t t, bool allow_fcall)
       }
 
       tree_t sel = try_resolve_name(tab, sym);
-      if (sel == NULL)
-         should_not_reach_here();
+      if (sel == NULL) {
+         // Overloaded name such as an enumeration literal of several
+         // types: report the ambiguity
+         if ((sel = resolve_name(tab, tree_loc(t), qual)) == NULL) {
+            tree_t dummy = tree_new(T_REF);
+            tree_set_ident(dummy, qual);
+            tree_set_loc(dummy, tree_loc(t));
+            tree_set_type(dummy, type_new(T_NONE));
+            return dummy;
+         }
+      }
 
       bool is_fcall = false;
       if (is_subprogram(sel))
@@ -5671,8 +5680,11 @@ static tree_t solve_array_ref(nametab_t *tab, tree_t t)
       return _solve_types(tab, conv);
 
    if (!tree_has_type(deref)) {
-      error_at(tree_loc(deref), "%pC %pI cannot be indexed", deref,
-               tree_ident(deref));
+      if (class_of(deref) == C_DEFAULT)
+         error_at(tree_loc(deref), "%pI cannot be indexed", tree_ident(deref));
+      else
+         error_at(tree_loc(deref), "%pC %pI cannot be indexed", deref,
+                  tree_ident(deref));
       tree_set_type(deref, type_new(T_NONE));
    }
 

@@ -5354,7 +5354,17 @@ static void p_external_pathname(tree_t name)
       p_package_pathname(name);
       break;
    default:
-      one_of(tDOT, tCARET, tID, tAT);
+      {
+         one_of(tDOT, tCARET, tID, tAT);
+
+         // The checker expects an object simple name as the last part
+         tree_t pe = tree_new(T_PATH_ELT);
+         tree_set_subkind(pe, PE_SIMPLE);
+         tree_set_ident(pe, error_marker());
+         tree_set_loc(pe, CURRENT_LOC);
+
+         tree_add_part(name, pe);
+      }
    }
 }
 
@@ -16696,7 +16706,9 @@ static tree_t p_concurrent_statement(void)
             else
                conc = p_concurrent_procedure_call_statement(label, name);
 
-            tree_set_flag(conc, TREE_F_POSTPONED);
+            // After an invalid procedure call this is the bare call
+            if (tree_kind(conc) != T_PCALL)
+               tree_set_flag(conc, TREE_F_POSTPONED);
             return conc;
          }
          else

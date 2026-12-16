@@ -639,7 +639,11 @@ class_t class_of(tree_t t)
    case T_CONTEXT:
       return C_CONTEXT;
    case T_GROUP:
+   case T_GROUP_TEMPLATE:
       return C_GROUP;
+   case T_ATTR_SPEC:
+   case T_TYPE_CONV:
+      return C_DEFAULT;
    default:
       fatal_trace("missing class_of for %s", tree_kind_str(tree_kind(t)));
    }

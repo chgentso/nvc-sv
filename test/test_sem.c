@@ -4713,6 +4713,33 @@ START_TEST(test_genfail)
 }
 END_TEST
 
+START_TEST(test_badkind)
+{
+   set_standard(STD_19);
+
+   input_from_file(TESTDIR "/sem/badkind.vhd");
+
+   const error_t expect[] = {
+      {  2, "ambiguous use of enumeration literal STD.STANDARD.'1'" },
+      {  3, "signal name BADKIND_PKG in disconnection specification must "
+         "denote a guarded signal" },
+      { 13, "type mark GRP_T does not denote a type or a subtype" },
+      { 14, "no visible declaration for NODECL" },
+      { 16, "invalid object class type for port T" },
+      { 20, "signal name B in disconnection specification must denote a "
+         "guarded signal" },
+      { 24, "invalid use of group GRP_T" },
+      { 25, "NODECL cannot be indexed" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   parse_and_check(T_PACKAGE, T_ENTITY, T_ARCH);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_sem_tests(void)
 {
    Suite *s = suite_create("sem");
@@ -4934,6 +4961,7 @@ Suite *get_sem_tests(void)
    tcase_add_test(tc_core, test_nonobj);
    tcase_add_test(tc_core, test_stdname);
    tcase_add_test(tc_core, test_genfail);
+   tcase_add_test(tc_core, test_badkind);
    suite_add_tcase(s, tc_core);
 
    return s;

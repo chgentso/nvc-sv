@@ -5390,6 +5390,9 @@ static bool sem_check_port_actual(formal_map_t *formals, int nformals,
 
    assert(type != NULL);
 
+   if (decl != NULL && class_of(decl) == C_TYPE)
+      return false;   // Invalid port class was reported earlier
+
    if (!sem_check(value, tab))
       return false;
 
@@ -7637,12 +7640,13 @@ static bool sem_check_disconnect(tree_t t, nametab_t *tab)
       decl = (base != NULL && tree_has_ref(base)) ? tree_ref(base) : NULL;
       sig_type = tree_type(ref);
    }
-   else
-      sig_type = tree_type(decl);
 
    if (decl == NULL || class_of(decl) != C_SIGNAL || !is_guarded_signal(decl))
       sem_error(t, "signal name %pI in disconnection specification must denote "
                 "a guarded signal", tree_ident(t));
+
+   if (sig_type == NULL)
+      sig_type = tree_type(decl);
 
    type_t type = tree_type(t);
    if (!type_eq(sig_type, type))
