@@ -2053,8 +2053,22 @@ static void vlog_check_port_decl(vlog_node_t v)
       vlog_check_ranges(v);
    }
 
-   if (vlog_has_value(v))
+   if (vlog_has_value(v)) {
       vlog_check_expr(vlog_value(v));
+
+      // Only an input port can have a default value and only a variable
+      // output port an initial value (1800-2017 A.2.1.2 footnote 2)
+      switch (vlog_subkind(v)) {
+      case V_PORT_INOUT:
+      case V_PORT_REF:
+         error_at(vlog_loc(vlog_value(v)), "%s port %pQ cannot have a "
+                  "default or initial value", vlog_subkind(v) == V_PORT_REF
+                  ? "ref" : "inout", vlog_ident(v));
+         break;
+      default:
+         break;
+      }
+   }
 }
 
 static const char *vlog_bad_net_type(vlog_node_t type)

@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: an `inout` or `ref` port with a default value (`inout logic a = 1`) is an error.
 - SystemVerilog: the initial value of a variable of a built-in type is checked as an assignment, so `chandle h = 0;` is an error (crashed at elaboration).
 - SystemVerilog: a select of a port declared with an empty range (`module m([] d)`) after the error for the range no longer crashes.
 - SystemVerilog: `$bits` or an array query function such as `$size` with the name of a module or instance as its argument is an error (crashed).
