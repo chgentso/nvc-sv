@@ -458,6 +458,8 @@ typedef enum {
    V_GATE_RTRANIF0,
    V_GATE_RTRANIF1,
    V_GATE_ALIAS,
+   V_GATE_NMOS,
+   V_GATE_PMOS,
 } vlog_gate_kind_t;
 
 typedef enum {

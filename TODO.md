@@ -56,7 +56,9 @@ with a small example.
   outside the block").  `NVC_GEN_SHARE=off` compiles each iteration on its own and avoids it.
 - Bidirectional pass switches `tran`, `rtran`, `tranif0`, `tranif1`, `rtranif0` and `rtranif1` (IEEE 1800-2017
   28.8) are a sorry ("switch primitives are not supported").  The MOS switches (`nmos`, `pmos`, `cmos` and the
-  resistive forms) and `pullup`/`pulldown` are supported.
+  resistive forms) and `pullup`/`pulldown` are supported.  A MOS switch drives strong rather than the strength of
+  its data input (28.13, reduced by the resistive forms, 28.14), gives x where Table 28-6 has L or H, and accepts a
+  drive strength, which the grammar does not allow.
 - Separate rise, fall and turn-off delays (`assign #(1, 2, 3) y = d;`) on a net wider than one bit are a sorry.
 - An array of queues or dynamic arrays with more than one fixed-size unpacked dimension (`int q[2][2][$]`) is a
   sorry.

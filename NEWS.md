@@ -4,6 +4,9 @@ first public release, then the history of upstream nvc from which nvc-sv was
 forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
+## Unreleased
+- SystemVerilog: `nmos`, `pmos` and `cmos` switches and their resistive forms pass a z data input as z (IEEE 1800-2017 28.7, Table 28-6); since 0.26.1 a conducting switch drove x, as an enabled `bufif0`/`bufif1` does, and a switch with an x or z control always did. Sources using these switches must be analysed again.
+
 ## nvc-sv 0.27.0 - 2026-12-15
 - SystemVerilog: `--sv-engine=core` evaluates a case selector and its items at their own width and sign and extends them to the common width afterwards (IEEE 1800 12.5); a signed selector expression such as `s - 4'sb0001` with a one bit signed `s` was zero-extended in the operands and a match was missed.
 - SystemVerilog: a signed sized literal with x or z bits (`3'sb1xx & 8'hff`) is no longer sign-extended in an unsigned expression (IEEE 1800-2017 11.8.1); it was filled with ones.

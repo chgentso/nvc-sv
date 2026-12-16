@@ -902,10 +902,10 @@ PROTECT           ?i:protect
 <VLOG>"buf"              { return tBUF; }
 <VLOG>"bufif0"           { return tBUFIF0; }
 <VLOG>"bufif1"           { return tBUFIF1; }
-<VLOG>"nmos"             { return tBUFIF1; }
-<VLOG>"rnmos"            { return tBUFIF1; }
-<VLOG>"pmos"             { return tBUFIF0; }
-<VLOG>"rpmos"            { return tBUFIF0; }
+<VLOG>"nmos"             { return tNMOS; }
+<VLOG>"rnmos"            { return tNMOS; }
+<VLOG>"pmos"             { return tPMOS; }
+<VLOG>"rpmos"            { return tPMOS; }
 <VLOG>"cmos"             { return tCMOS; }
 <VLOG>"rcmos"            { return tCMOS; }
 <VLOG>"notif0"           { return tNOTIF0; }

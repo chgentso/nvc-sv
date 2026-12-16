@@ -1171,6 +1171,8 @@ static vlog_gate_kind_t get_gate_kind(token_t tok)
    case tRTRAN:    return V_GATE_RTRAN;
    case tRTRANIF0: return V_GATE_RTRANIF0;
    case tRTRANIF1: return V_GATE_RTRANIF1;
+   case tNMOS:     return V_GATE_NMOS;
+   case tPMOS:     return V_GATE_PMOS;
    default:        should_not_reach_here();
    }
 }
@@ -25794,7 +25796,7 @@ static void p_cmos_switch_instance(vlog_node_t mod, vlog_node_t delay)
    vlog_set_subkind(st, ST_STRONG);
 
    vlog_node_t n = vlog_new(V_GATE_INST);
-   vlog_set_subkind(n, V_GATE_BUFIF1);
+   vlog_set_subkind(n, V_GATE_NMOS);
    vlog_add_param(n, st);
 
    p_gate_instance_name(n);
@@ -25826,7 +25828,7 @@ static void p_cmos_switch_instance(vlog_node_t mod, vlog_node_t delay)
    consume(tRPAREN);
 
    vlog_node_t p = vlog_new(V_GATE_INST);
-   vlog_set_subkind(p, V_GATE_BUFIF0);
+   vlog_set_subkind(p, V_GATE_PMOS);
    vlog_set_ident(p, ident_prefix(vlog_ident(n), ident_new("pmos"), '$'));
    vlog_add_param(p, st);
 
@@ -25939,7 +25941,7 @@ static void p_gate_instantiation(vlog_node_t mod)
    token_t token = one_of(tPULLDOWN, tPULLUP, tAND, tNAND, tOR, tNOR,
                           tXOR, tXNOR, tNOT, tBUF, tBUFIF0, tBUFIF1,
                           tNOTIF0, tNOTIF1, tTRAN, tRTRAN, tTRANIF0, tTRANIF1,
-                          tRTRANIF0, tRTRANIF1, tCMOS);
+                          tRTRANIF0, tRTRANIF1, tCMOS, tNMOS, tPMOS);
 
    switch (token) {
    case tCMOS:
@@ -26024,6 +26026,8 @@ static void p_gate_instantiation(vlog_node_t mod)
    case tBUFIF1:
    case tNOTIF0:
    case tNOTIF1:
+   case tNMOS:
+   case tPMOS:
       {
          vlog_node_t st;
          if (peek() == tLPAREN && peek_nth(2) != tID)
@@ -28819,6 +28823,8 @@ static void p_module_or_generate_item_1(vlog_node_t mod)
    case tRTRANIF0:
    case tRTRANIF1:
    case tCMOS:
+   case tNMOS:
+   case tPMOS:
       p_gate_instantiation(mod);
       break;
    case tDEFPARAM:
@@ -28974,6 +28980,8 @@ static void p_non_port_module_item(vlog_node_t mod)
    case tRTRANIF0:
    case tRTRANIF1:
    case tCMOS:
+   case tNMOS:
+   case tPMOS:
    case tTYPEDEF:
    case tNETTYPE:
    case tENUM:

@@ -689,5 +689,7 @@ void reset_sdf_parser(void);
 #define tLIBLIST       726
 #define tINCDIR        727
 #define tINCLUDEWORD   728
+#define tNMOS          729
+#define tPMOS          730
 
 #endif  // _SCAN_H
