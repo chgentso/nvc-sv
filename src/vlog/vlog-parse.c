@@ -31118,7 +31118,8 @@ static void expand_port_exprs(vlog_node_t mod, unsigned first)
       vlog_add_decl(mod, decl);
       vlog_set_ref(port, decl);
 
-      vlog_node_t other = vlog_symtab_query(symtab, name);
+      // Only a declaration in the module clashes, not one outside it
+      vlog_node_t other = vlog_symtab_query_local(symtab, name);
       if (other != NULL && vlog_kind(other) != V_MODULE) {
          diag_t *d = diag_new(DIAG_ERROR, loc);
          diag_printf(d, "sorry, port %pQ with the name of a declaration "
