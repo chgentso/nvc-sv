@@ -59,13 +59,51 @@ the waves and `nvc-sv -r --surfer tb_top` runs the bench live in Surfer.
 - A waveform viewer that controls the running simulation, a debugger, a
   VS Code IDE and a command-line runner for CI, all free software.
 
-How fast: on the XuanTie C906 RISC-V core running CoreMark (RTL,
-four-state, one thread), nvc-sv 0.27.0 analyses, elaborates and runs the
-design in about 16 s, of which the run is 12 s.  Verilator, which
-translates the design to two-state C++, needs about a minute to build
-the same model (with 15 parallel compiler jobs) and then runs it in
-4 s.  nvc-sv is the shorter way from an edit to a result; Verilator is
-faster for many long runs of one build.
+How fast: CoreMark on two RISC-V cores of the RTLMeter collection,
+measured on 2026-12-16 on one desktop machine (Intel Core i7-12700KF,
+Linux) with nvc-sv 0.27.0 and Verilator 5.055, the reference for speed
+among open simulators.  Wall-clock seconds, medians of three runs; every
+simulation runs on one thread and all print the same CoreMark result.
+
+| XuanTie C906, 2.6 million clock cycles | build | first run | later runs |
+|----------------------------------------|------:|----------:|-----------:|
+| nvc-sv, four-state (default)           |     1 |       100 |         89 |
+| nvc-sv, `--2state=all`                 |     1 |        42 |         39 |
+| Verilator, two-state                   |    47 |        27 |         27 |
+
+| XuanTie C910, 0.2 million clock cycles | build | first run | later runs |
+|----------------------------------------|------:|----------:|-----------:|
+| nvc-sv, four-state (default)           |     7 |        90 |         48 |
+| nvc-sv, `--2state=all`                 |     6 |        44 |         26 |
+| Verilator, two-state                   |   120 |        45 |         45 |
+
+"Build" is analysis and elaboration for nvc-sv; for Verilator it is the
+translation and the C++ compilation with four compiler jobs (101 s and
+386 s with one job, 49 s and 89 s with fifteen), with the options of
+RTLMeter (`--timing`) and the default compiler flags.  nvc-sv compiles
+the design to native code during the first run, here on up to four
+cores, and keeps the code for later runs.
+
+From an edit to the first result nvc-sv takes 43 s in two-state and 101
+s in four-state mode on the C906, and 50 s and 97 s on the C910;
+Verilator, built with four compiler jobs, takes 74 s and 165 s.  Over
+repeated runs of one build Verilator is 1.5 times as fast as two-state
+nvc-sv and 3.3 times as fast as four-state nvc-sv on the C906; on the
+C910 it is level with four-state nvc-sv (7% faster) and two-state nvc-sv
+is 1.7 times as fast.
+
+What nvc-sv simulates that Verilator, by its documentation, does not:
+
+- VHDL, and VHDL mixed with SystemVerilog in one hierarchy; Verilator
+  reads Verilog and SystemVerilog.
+- Four-state values (`x` and `z`) as the default; Verilator is "mostly a
+  two-state simulator".
+- Gate-level timing: `specify` path delays, timing checks and SDF
+  back-annotation, which Verilator ignores.
+- Constrained random with a built-in solver that samples the solutions
+  uniformly; Verilator supports constraints, too, and solves them with
+  an external SMT solver (Z3) that has to be installed where the
+  simulation runs.
 
 ## Main features
 
