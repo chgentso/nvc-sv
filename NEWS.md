@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: a statement label (`CHECK: assert (1);`) may have the name of a type declared in an outer scope.
 - SystemVerilog: a modport expression can name a member of a nested interface instance (`modport mp (output .w(inner.val))`); it was rejected as not a net or variable and then crashed with a write to a frozen arena.
 - SystemVerilog: a slice of an array of instances can be an indexed part select (`arr[i*N +: N]`, `arr[k -: N]`) as well as a constant range.
 - SystemVerilog: a `bind` directive whose target module or interface is declared later in the file (`bind target_m checker_m chk (.v(val));` before `module target_m`) binds once the file has been read instead of reporting that the target cannot be found.

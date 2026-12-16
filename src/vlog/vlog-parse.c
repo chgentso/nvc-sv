@@ -1316,7 +1316,9 @@ static bool scan_type_declaration(void)
                return true;
          }
 
-         return (dt != NULL && is_data_type(dt) && peek_nth(2) != tDOT)
+         // A label can have the name of a type declared in an outer scope
+         return (dt != NULL && is_data_type(dt) && peek_nth(2) != tDOT
+                 && peek_nth(2) != tCOLON)
             || peek_nth(2) == tHASH;
       }
    default:
