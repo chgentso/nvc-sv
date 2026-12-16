@@ -5007,9 +5007,9 @@ static void p_list_of_arguments(vlog_node_t call)
             drop_token(&state);
          }
 
-         ident_t last = ident_new(tb_get(path));
-         if (!simple || tb_len(path) == 0 || expect_id)
-            last = ident_new(" ");
+         // The path is empty when the argument is missing
+         const bool valid = simple && tb_len(path) > 0 && !expect_id;
+         ident_t last = ident_new(valid ? tb_get(path) : " ");
 
          vlog_node_t str = vlog_new(V_STRING);
          vlog_set_number(str, number_from_string(istr(last),

@@ -6039,6 +6039,25 @@ START_TEST(test_crash34)
 }
 END_TEST
 
+START_TEST(test_crash35)
+{
+   // The scope argument of an assertion control task at end of file
+
+   const error_t expect[] = {
+      {  3, "unexpected end of file" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/vlog/crash35.sv");
+
+   while (vlog_parse() != NULL)
+      ;
+
+   check_expected_errors();
+}
+END_TEST
+
 START_TEST(test_reheat_missing_recovery)
 {
    static const char *src =
@@ -6755,6 +6774,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_crash31);
    tcase_add_test(tc, test_crash33);
    tcase_add_test(tc, test_crash34);
+   tcase_add_test(tc, test_crash35);
    tcase_add_test(tc, test_reheat_missing_recovery);
    tcase_add_test(tc, test_dly_solve);
    tcase_add_test(tc, test_sdfval_codec);
