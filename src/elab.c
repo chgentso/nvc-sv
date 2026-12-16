@@ -11270,7 +11270,26 @@ static void elab_instance(tree_t t, const elab_ctx_t *ctx)
    switch (tree_kind(ref)) {
    case T_ENTITY:
       {
-         tree_t arch = elab_pick_arch(ref, tree_loc(new), ctx);
+         tree_t arch = NULL;
+         ident_t arch_name = NULL;
+         if (tree_class(t) == C_ENTITY && tree_has_ident2(t)
+             && ident_runtil(tree_ident2(t), '-') != tree_ident2(t)) {
+            arch_name = ident_rfrom(tree_ident2(t), '-');
+            // The architecture named in a direct entity instantiation is
+            // not looked up until now
+            ident_t ename = tree_ident(ref);
+            lib_t lib = elab_find_lib(ename, ctx);
+            ident_t qual =
+               ident_prefix(ident_prefix(lib_name(lib), ident_rfrom(ename, '.'),
+                                         '.'), arch_name, '-');
+            if ((arch = lib_get_qualified(qual)) == NULL
+                || tree_kind(arch) != T_ARCH) {
+               fatal_at(tree_loc(new), "architecture %pI of entity %pI not "
+                        "found", arch_name, tree_ident(ref));
+            }
+         }
+         else
+            arch = elab_pick_arch(ref, tree_loc(new), ctx);
          elab_architecture(new, arch, ctx);
       }
       break;

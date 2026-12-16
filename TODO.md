@@ -192,6 +192,7 @@ See GATE-LEVEL.md.
   found by full name.
 
 ## VHDL
+- A signal parameter of array type given by individual association of several elements is not supported (reported at analysis).
 
 - VHDL-1987 (`--std=1987`) is not supported.
 - IEEE package warnings are limited per call site (`--ieee-warn-limit`, default 10); `report` and `assert` statements of the design itself are not.

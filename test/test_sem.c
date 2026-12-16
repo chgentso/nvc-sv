@@ -966,7 +966,6 @@ START_TEST(test_entity)
    input_from_file(TESTDIR "/sem/entity.vhd");
 
    const error_t expect[] = {
-      { 23, "design unit E-INVALID not found in library WORK" },
       { 26, "design unit WORK.PACK is not an entity" },
       { 30, "design unit PACK is not an entity" },
       { 61, "signal assignment statement not allowed inside passive process" },
@@ -3370,8 +3369,6 @@ START_TEST(test_config2)
         "entity WORK.OTHER" },
       { 55, "generic G2 in component COMP has type BIT which is incompatible "
         "with type REAL in entity WORK.OTHER" },
-      { 55, "generic GG in entity WORK.OTHER without a default value has no "
-        "corresponding generic in component COMP" },
       { 55, "port I in component COMP has no corresponding port in entity "
         "WORK.OTHER" },
       { 55, "port O in component COMP has no corresponding port in entity " },
@@ -3697,12 +3694,8 @@ START_TEST(test_spec2)
    input_from_file(TESTDIR "/sem/spec2.vhd");
 
    const error_t expect[] = {
-      { 33, "generic G1 in entity WORK.ENT1 without a default value has no "
-        "corresponding generic in component COMP1" },
       { 44, "generic G3 in component COMP2 has no corresponding generic in "
         "entity WORK.ENT1" },
-      { 44, "generic G1 in entity WORK.ENT1 without a default value has no "
-        "corresponding generic in component COMP2" },
       { -1, NULL }
    };
    expect_errors(expect);

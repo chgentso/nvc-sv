@@ -452,7 +452,7 @@ static void predef_match_op(vhdl_gen_t *g, tree_t decl, subprogram_kind_t kind)
          mir_value_t rcmp = mir_build_cmp(g->mu, MIR_CMP_NEQ, right, dontcare);
          mir_value_t and = mir_build_and(g->mu, lcmp, rcmp);
 
-         const char *msg =
+         static const char msg[] =
             "STD_LOGIC_1164: '-' operand for matching ordering operator";
          mir_value_t msg_buf = mir_const_string(g->mu, msg);
          mir_value_t msg_ptr = mir_build_address_of(g->mu, msg_buf);

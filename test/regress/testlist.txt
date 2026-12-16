@@ -4151,3 +4151,12 @@ sv_concat_sel1  verilog
 sv_assoc_nested1 verilog
 sv_event_assoc1 verilog
 sv_real_array_arg1 verilog
+config23        normal,2008
+attr_base1      normal
+bind1           normal
+bind2           shell
+config24        normal,2008
+textio_bool1    normal
+textio_bool2    normal,2008
+matchmsg1       shell,2008
+sigassoc1       shell
