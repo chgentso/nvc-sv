@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: two nested loop generate constructs with the same genvar are an error (IEEE 1800-2017 27.4; crashed at elaboration).
 - SystemVerilog: an `inout` or `ref` port with a default value (`inout logic a = 1`) is an error.
 - SystemVerilog: the initial value of a variable of a built-in type is checked as an assignment, so `chandle h = 0;` is an error (crashed at elaboration).
 - SystemVerilog: a select of a port declared with an empty range (`module m([] d)`) after the error for the range no longer crashes.

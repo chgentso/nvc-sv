@@ -4156,3 +4156,4 @@ vlog_bitsscope1 shell,verilog
 vlog_unsized_port1 shell,verilog
 vlog_chandle_init1 shell,verilog
 vlog_port_default2 shell,verilog
+vlog_nested_genvar1 shell,verilog

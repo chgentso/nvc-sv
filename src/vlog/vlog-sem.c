@@ -2797,6 +2797,28 @@ static void vlog_check_case(vlog_node_t v)
    }
 }
 
+static A(vlog_node_t) loop_genvars = AINIT;
+
+static vlog_node_t vlog_loop_genvar(vlog_node_t v)
+{
+   // The genvar assigned by the initialisation of a loop generate scheme
+
+   vlog_node_t init = vlog_left(v);
+   if (vlog_kind(v) != V_FOR_GENERATE || vlog_stmts(init) == 0)
+      return NULL;
+
+   vlog_node_t s0 = vlog_stmt(init, 0);
+   if (!vlog_has_target(s0))
+      return NULL;
+
+   vlog_node_t target = vlog_target(s0);
+   if (vlog_kind(target) != V_REF || !vlog_has_ref(target)
+       || vlog_kind(vlog_ref(target)) != V_GENVAR_DECL)
+      return NULL;
+
+   return vlog_ref(target);
+}
+
 static void vlog_check_for_loop(vlog_node_t v)
 {
    vlog_node_t init = vlog_left(v);
@@ -2810,7 +2832,25 @@ static void vlog_check_for_loop(vlog_node_t v)
    assert(vlog_kind(step) == V_FOR_STEP);
    vlog_check_stmts(step);
 
+   // Two nested loop generate constructs cannot use the same genvar as
+   // the inner one would see the localparam of the outer (27.4)
+   vlog_node_t genvar = vlog_loop_genvar(v);
+   for (int i = 0; genvar != NULL && i < loop_genvars.count; i++) {
+      if (loop_genvars.items[i] == genvar) {
+         error_at(vlog_loc(vlog_stmt(init, 0)), "genvar %pQ is already the "
+                  "index of an enclosing loop generate construct",
+                  vlog_ident(genvar));
+         return;
+      }
+   }
+
+   if (genvar != NULL)
+      APUSH(loop_genvars, genvar);
+
    vlog_check_stmts(v);
+
+   if (genvar != NULL)
+      loop_genvars.count--;
 }
 
 static void vlog_check_repeat(vlog_node_t v)
