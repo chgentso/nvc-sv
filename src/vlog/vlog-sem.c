@@ -119,6 +119,7 @@ static type_mask_t get_type_mask(vlog_node_t v)
    case V_TASK_DECL:
       return TM_VOID;
    case V_MODULE:
+   case V_MOD_INST:
       return TM_INTEGRAL;   // Scope given to a system task
    default:
       CANNOT_HANDLE(v);
