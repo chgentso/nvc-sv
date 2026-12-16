@@ -1017,7 +1017,7 @@ static PLI_INT32 timeformat_tf(PLI_BYTE8 *userdata)
       time_format.valid     = true;
       time_format.units     = get_int_arg(units);
       time_format.precision = get_int_arg(precision);
-      time_format.width     = get_int_arg(width);
+      time_format.width     = MAX(get_int_arg(width), 0);
 
       vpi_release_handle(width);
       vpi_release_handle(suffix);
