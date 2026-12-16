@@ -426,6 +426,10 @@ static bool vlog_is_context_operand(vlog_node_t v)
 static mir_value_t vlog_lower_rvalue(vlog_gen_t *g, vlog_node_t v);
 static mir_value_t vlog_array_slice_ptr(vlog_gen_t *g, vlog_node_t v,
                                         mir_value_t obj);
+static bool vlog_slice_in_range(vlog_node_t v);
+static void vlog_store_slice_clipped(vlog_gen_t *g, vlog_node_t v,
+                                     mir_value_t obj, unsigned count,
+                                     const type_info_t *eti, mir_value_t flat);
 static bool vlog_is_unpacked_struct(vlog_node_t type)
 {
    if (type == NULL)
@@ -6262,7 +6266,8 @@ static void vlog_assign_variable_raw(vlog_gen_t *g, vlog_node_t target,
          else if (mir_points_to_vector(g->mu, lvalue1.obj)) {
             vlog_node_t sdims[MAX_UNPACKED_DIMS];
             const int sn = vlog_unpacked_dims(rhs, sdims);
-            if (sn > 0 && vlog_unpacked_count(sdims, sn) == count) {
+            if (sn > 0 && vlog_unpacked_count(sdims, sn) == count
+                && vlog_slice_in_range(target) && vlog_slice_in_range(rhs)) {
                vlog_select_t src = vlog_lower_select(g, rhs);
                if (mir_points_to_vector(g->mu, src.obj)) {
                   mir_type_t t_offset = mir_offset_type(g->mu);
@@ -6292,9 +6297,15 @@ static void vlog_assign_variable_raw(vlog_gen_t *g, vlog_node_t target,
          if (!mir_is_null(value) && mir_points_to_vector(g->mu, lvalue1.obj)) {
             mir_type_t t_flat = vlog_vec_type_for(
                g->mu, eti->type, count * eti->size, false);
-            vlog_store_flat_array(
-               g, vlog_array_slice_ptr(g, target, lvalue1.obj), count, eti,
-               vlog_lower_cast(g, t_flat, value));
+            mir_value_t flat = vlog_lower_cast(g, t_flat, value);
+            if (!vlog_slice_in_range(target)
+                && !mir_is_signal(g->mu, lvalue1.obj))
+               vlog_store_slice_clipped(g, target, lvalue1.obj, count, eti,
+                                        flat);
+            else
+               vlog_store_flat_array(
+                  g, vlog_array_slice_ptr(g, target, lvalue1.obj), count, eti,
+                  flat);
             return;
          }
       }
@@ -11424,11 +11435,168 @@ static mir_value_t vlog_lower_partial_select(vlog_gen_t *g,
    return mir_build_pack(g->mu, select->type, tmp);
 }
 
+static mir_value_t vlog_array_slice_start(vlog_gen_t *g, vlog_node_t v,
+                                          vlog_node_t dim, mir_value_t *index)
+{
+   // Offset in the array of the first element of a slice in memory order
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   *index = vlog_lower_rvalue(g, vlog_left(v));
+   mir_value_t start = vlog_lower_array_off(g, dim, *index);
+
+   const vlog_range_kind_t kind = vlog_subkind(v);
+   if (kind != V_RANGE_CONST) {
+      const bool is_up = vlog_is_up(dim);
+      const bool same_dir = (kind == V_RANGE_POS && is_up)
+         || (kind == V_RANGE_NEG && !is_up);
+      if (!same_dir)
+         start = mir_build_sub(g->mu, t_offset, start,
+                               mir_const(g->mu, t_offset, vlog_size(v) - 1));
+   }
+
+   return start;
+}
+
+static bool vlog_slice_in_range(vlog_node_t v)
+{
+   // A slice of a one dimensional unpacked array whose bounds are
+   // constant and inside the array, so that its elements can be addressed
+   // directly; true for anything else
+
+   if (vlog_kind(v) != V_PART_SELECT)
+      return true;
+
+   vlog_node_t bdims[MAX_UNPACKED_DIMS];
+   if (vlog_unpacked_dims(vlog_value(v), bdims) != 1)
+      return true;
+
+   int64_t dl, dr, left, right;
+   if (!vlog_bounds(bdims[0], &dl, &dr)
+       || !vlog_get_const(vlog_left(v), &left))
+      return false;
+
+   const int64_t n = vlog_size(v);
+   switch (vlog_subkind(v)) {
+   case V_RANGE_CONST:
+      if (!vlog_get_const(vlog_right(v), &right))
+         return false;
+      break;
+   case V_RANGE_POS:
+      right = left + n - 1;
+      break;
+   default:
+      right = left - n + 1;
+      break;
+   }
+
+   return MIN(left, right) >= MIN(dl, dr) && MAX(left, right) <= MAX(dl, dr);
+}
+
+static mir_value_t vlog_slice_elem_valid(vlog_gen_t *g, mir_value_t known,
+                                         mir_value_t off, int64_t dsize)
+{
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_value_t ge = mir_build_cmp(g->mu, MIR_CMP_GEQ, off,
+                                  mir_const(g->mu, t_offset, 0));
+   mir_value_t lt = mir_build_cmp(g->mu, MIR_CMP_LT, off,
+                                  mir_const(g->mu, t_offset, dsize));
+   return mir_build_and(g->mu, known, mir_build_and(g->mu, ge, lt));
+}
+
+static mir_value_t vlog_load_slice_clipped(vlog_gen_t *g, vlog_node_t v,
+                                           mir_value_t obj,
+                                           const type_info_t *eti)
+{
+   // Gather the elements of a slice of a one dimensional unpacked array
+   // held in memory which may be partly or wholly outside the array: an
+   // element outside reads as a nonexistent entry (1800-2017 section
+   // 7.4.6, table 7-1), x here which becomes zero for a two-state type
+
+   vlog_node_t bdims[MAX_UNPACKED_DIMS];
+   vlog_unpacked_dims(vlog_value(v), bdims);
+
+   mir_value_t index;
+   mir_value_t start = vlog_array_slice_start(g, v, bdims[0], &index);
+   mir_value_t known = vlog_index_valid(g, index);
+
+   const unsigned count = vlog_size(v);
+   const int64_t dsize = vlog_size(bdims[0]);
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_type_t t_total = mir_vec4_type(g->mu, count * eti->size, false);
+   mir_type_t t_elem = mir_vec4_type(g->mu, eti->size, false);
+   mir_value_t zero = mir_const(g->mu, t_offset, 0);
+   mir_value_t xelem = vlog_lower_x(g, t_elem);
+
+   mir_value_t result = vlog_lower_x(g, t_total);
+   for (int i = 0; i < count; i++) {
+      mir_value_t off = mir_build_add(g->mu, t_offset, start,
+                                      mir_const(g->mu, t_offset, i));
+      mir_value_t valid = vlog_slice_elem_valid(g, known, off, dsize);
+      mir_value_t safe = mir_build_select(g->mu, t_offset, valid, off, zero);
+      mir_value_t ptr = mir_build_array_ref(g->mu, obj, safe);
+      mir_value_t elem =
+         mir_build_cast(g->mu, t_elem, mir_build_load(g->mu, ptr));
+      elem = mir_build_select(g->mu, t_elem, valid, elem, xelem);
+      result = mir_build_insert(g->mu, elem, result,
+                                mir_const(g->mu, t_offset, i * eti->size));
+   }
+
+   return result;
+}
+
+static void vlog_store_slice_clipped(vlog_gen_t *g, vlog_node_t v,
+                                     mir_value_t obj, unsigned count,
+                                     const type_info_t *eti, mir_value_t flat)
+{
+   // Scatter a vector into a slice of a one dimensional unpacked array
+   // held in memory where writing an element outside the array does
+   // nothing (1800-2017 section 7.4.6)
+
+   vlog_node_t bdims[MAX_UNPACKED_DIMS];
+   vlog_unpacked_dims(vlog_value(v), bdims);
+
+   mir_value_t index;
+   mir_value_t start = vlog_array_slice_start(g, v, bdims[0], &index);
+   mir_value_t known = vlog_index_valid(g, index);
+
+   const int64_t dsize = vlog_size(bdims[0]);
+
+   mir_type_t t_offset = mir_offset_type(g->mu);
+   mir_type_t t_elem = vlog_vec_type_for(
+      g->mu, mir_get_type(g->mu, flat), eti->size, false);
+
+   for (int i = 0; i < count; i++) {
+      mir_value_t off = mir_build_add(g->mu, t_offset, start,
+                                      mir_const(g->mu, t_offset, i));
+      mir_value_t valid = vlog_slice_elem_valid(g, known, off, dsize);
+
+      int64_t cvalid;
+      if (mir_get_const(g->mu, valid, &cvalid) && !cvalid)
+         continue;
+
+      mir_block_t store_bb = mir_add_block(g->mu);
+      mir_block_t skip_bb = mir_add_block(g->mu);
+      mir_build_cond(g->mu, valid, store_bb, skip_bb);
+
+      mir_set_cursor(g->mu, store_bb, MIR_APPEND);
+      mir_value_t part = mir_build_extract(g->mu, t_elem, flat,
+                                           mir_const(g->mu, t_offset,
+                                                     i * eti->size));
+      mir_value_t ptr = mir_build_array_ref(g->mu, obj, off);
+      mir_build_store(g->mu, ptr, vlog_lower_cast(g, eti->type, part));
+      mir_build_jump(g->mu, skip_bb);
+
+      mir_set_cursor(g->mu, skip_bb, MIR_APPEND);
+   }
+}
+
 static mir_value_t vlog_array_slice_ptr(vlog_gen_t *g, vlog_node_t v,
                                         mir_value_t obj)
 {
    // Point to the first element of a slice of a one dimensional unpacked
-   // array held in memory, otherwise return the object unchanged
+   // array held in memory, otherwise return the object unchanged.  The
+   // slice must be inside the array: see vlog_slice_in_range.
 
    if (vlog_kind(v) != V_PART_SELECT)
       return obj;
@@ -11439,20 +11607,8 @@ static mir_value_t vlog_array_slice_ptr(vlog_gen_t *g, vlog_node_t v,
        || mir_is_signal(g->mu, obj) || !mir_points_to_vector(g->mu, obj))
       return obj;
 
-   mir_type_t t_offset = mir_offset_type(g->mu);
-   mir_value_t start = vlog_lower_array_off(
-      g, bdims[0], vlog_lower_rvalue(g, vlog_left(v)));
-
-   const vlog_range_kind_t kind = vlog_subkind(v);
-   if (kind != V_RANGE_CONST) {
-      const bool is_up = vlog_is_up(bdims[0]);
-      const bool same_dir = (kind == V_RANGE_POS && is_up)
-         || (kind == V_RANGE_NEG && !is_up);
-      if (!same_dir)
-         start = mir_build_sub(g->mu, t_offset, start,
-                               mir_const(g->mu, t_offset, vlog_size(v) - 1));
-   }
-
+   mir_value_t index;
+   mir_value_t start = vlog_array_slice_start(g, v, bdims[0], &index);
    return mir_build_array_ref(g->mu, obj, start);
 }
 
@@ -11466,10 +11622,12 @@ static mir_value_t vlog_lower_rvalue_select_bits(vlog_gen_t *g, vlog_node_t v)
          vlog_select_t whole = vlog_lower_select(g, base);
          if (!mir_is_signal(g->mu, whole.obj)
              && mir_points_to_vector(g->mu, whole.obj)) {
+            const type_info_t *eti = vlog_array_elem_info(g, base);
+            if (!vlog_slice_in_range(v))
+               return vlog_load_slice_clipped(g, v, whole.obj, eti);
+
             mir_value_t obj = vlog_array_slice_ptr(g, v, whole.obj);
-            return vlog_load_flat_array(
-               g, obj, vlog_size(v),
-               vlog_array_elem_info(g, base), false);
+            return vlog_load_flat_array(g, obj, vlog_size(v), eti, false);
          }
       }
    }

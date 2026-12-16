@@ -4161,3 +4161,4 @@ vlog_top_default1 verilog,gold
 vlog_evtport2 shell,verilog
 vlog_modpkg_clash1 shell,verilog
 vlog_iface_top1 shell,verilog
+vlog_slice_oob1 verilog,gold

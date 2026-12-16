@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: a slice partly or wholly outside an unpacked parameter, automatic variable or class property (`A[3:2]` of `A[2:0]`) reads the default value for the missing elements and a write to them does nothing; it read outside the array (a stack overflow when folding a parameter).
 - SystemVerilog: elaborating a module with interface ports as the top-level unit gives an error at the port that says an interface port cannot be left unconnected (IEEE 1800-2017 23.3.3.4) and to elaborate the module which instantiates it.
 - SystemVerilog: an instance of a module whose library unit was replaced by a package of the same name, or `-e` of a package, is an error that says so (crashed).
 - SystemVerilog: an event port of a module connected to a net or variable which is not an event is an error (crashed).
