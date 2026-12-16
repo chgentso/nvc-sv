@@ -4307,7 +4307,11 @@ static vlog_node_t p_select(ident_t id)
    select_scope = NULL;
 
    vlog_node_t prefix;
-   if (id == NULL && peek() == tSUPER) {
+   if (id == NULL && (peek() == tSUPER || (peek() == tTHIS
+                                            && peek_nth(2) == tDOT
+                                            && peek_nth(3) == tSUPER))) {
+      if (optional(tTHIS))
+         consume(tDOT);   // this.super is the same as super
       consume(tSUPER);
       prefix = vlog_new(V_THIS);
       vlog_set_flags(prefix, VLOG_F_STATIC);   // Non-virtual calls
