@@ -5077,6 +5077,11 @@ static type_mask_t vlog_check_cond_expr(vlog_node_t v)
       return TM_UNION;
    else if ((common & TM(DT_STRING)) && !(common & TM_CONST))
       return TM(DT_STRING);
+   else if (common & TM(DT_STRING)) {
+      // Constant strings such as literals can be used as integral too
+      return (common & (TM_INTEGRAL | TM(DT_STRING)))
+         | (vmask & lmask & rmask & TM_CONST);
+   }
 
    return TM_INTEGRAL | (vmask & lmask & rmask & TM_CONST);
 }

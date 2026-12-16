@@ -4089,3 +4089,4 @@ vlog_sysarg_fwd_inst verilog,gold
 vlog_bits_pkg_dims verilog
 vlog_property_pkg verilog
 vlog_defparam_mtm verilog
+vlog_cond_const_string verilog

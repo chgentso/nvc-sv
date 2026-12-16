@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: a conditional expression of two constant strings (`s != (c ? "a" : "b")`, or of two string localparams) is a string in a comparison with a string variable; it was typed integral (IEEE 1800-2017 11.4.11).
 - SystemVerilog: a `defparam` value written as `min:typ:max` (`defparam i.P = 1:2:3;`) is accepted and the component is chosen by `--delay`; it was rejected as not constant.
 - SystemVerilog: a property or sequence declared in a package can be used with a package scope (`assert property (@(posedge clk) pkg::p)`); it ended elaboration with an internal error.
 - SystemVerilog: `$bits(pkg::type_t [3:0])` applies the packed dimensions to a type named through a package scope (IEEE 1800-2017 20.6.2); it ended elaboration with an internal error.
