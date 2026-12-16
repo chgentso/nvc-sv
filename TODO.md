@@ -137,7 +137,8 @@ See GATE-LEVEL.md.
     this is unchecked.
   - `RETAIN` entries and pulse limits given with delay values (`PATHPULSE` inside a delay list) are ignored
     (one message with the counts); `PATHPULSE` entries of their own are applied.
-  - `$sdf_annotate` is collected at elaboration only: a call outside an `initial` block or with a file name
+  - `$sdf_annotate` is collected at elaboration only (a call after a delay or event control is annotated at
+    time zero, with a warning): a call outside an `initial` block or with a file name
     that is not a constant string is ignored with a warning (use `--sdf`).  Its `config_file` argument is not
     supported (a warning), one log is written for the whole run (`--sdf-log`, else the first `log_file`), and
     the instance is a hierarchical name looked up from the calling module outwards (a name starting with the
