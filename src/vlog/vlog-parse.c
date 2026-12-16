@@ -31285,6 +31285,9 @@ static void p_list_of_udp_port_identifiers(vlog_node_t udp, v_port_kind_t kind)
    } while (peek_nth(2) == tID && optional(tCOMMA));
 }
 
+// Initial value given with the output declaration of a sequential UDP
+static vlog_node_t udp_port_init = NULL;
+
 static void p_udp_output_declaration(vlog_node_t udp, bool *has_reg)
 {
    // { attribute_instance } output port_identifier
@@ -31315,6 +31318,18 @@ static void p_udp_output_declaration(vlog_node_t udp, bool *has_reg)
 
    vlog_add_decl(udp, v);
    vlog_symtab_put(symtab, v);
+
+   if (isreg && optional(tEQ)) {
+      vlog_node_t ref = vlog_new(V_REF);
+      vlog_set_ident(ref, id);
+      vlog_set_loc(ref, &state.last_loc);
+      vlog_set_ref(ref, v);
+
+      udp_port_init = vlog_new(V_BASSIGN);
+      vlog_set_target(udp_port_init, ref);
+      vlog_set_value(udp_port_init, p_integral_number());
+      vlog_set_loc(udp_port_init, CURRENT_LOC);
+   }
 }
 
 static void p_udp_input_declaration(vlog_node_t udp)
@@ -31680,6 +31695,10 @@ static vlog_node_t p_sequential_body(void)
 
    if (peek() == tINITIAL)
       vlog_add_stmt(v, p_udp_initial_statement());
+   else if (udp_port_init != NULL)
+      vlog_add_stmt(v, udp_port_init);
+
+   udp_port_init = NULL;
 
    consume(tTABLE);
 

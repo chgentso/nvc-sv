@@ -4087,3 +4087,4 @@ record40        normal,2008
 issue1792       normal,2008
 cmpb_scoped1    verilog,gold
 cmpb_ansi1      verilog,gold
+cmpb_udp1       verilog,gold
