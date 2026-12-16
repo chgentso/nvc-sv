@@ -4680,6 +4680,18 @@ START_TEST(test_nonobj)
 }
 END_TEST
 
+START_TEST(test_stdname)
+{
+   set_standard(STD_08);
+
+   input_from_file(TESTDIR "/sem/stdname.vhd");
+
+   parse_and_check(T_ENTITY, T_ARCH);
+
+   fail_if_errors();
+}
+END_TEST
+
 Suite *get_sem_tests(void)
 {
    Suite *s = suite_create("sem");
@@ -4899,6 +4911,7 @@ Suite *get_sem_tests(void)
    tcase_add_test(tc_core, test_nestedpkg);
    tcase_add_test(tc_core, test_vital2);
    tcase_add_test(tc_core, test_nonobj);
+   tcase_add_test(tc_core, test_stdname);
    suite_add_tcase(s, tc_core);
 
    return s;

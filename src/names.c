@@ -3328,9 +3328,12 @@ tree_t find_std(nametab_t *tab)
    else if (opt_get_int(OPT_BOOTSTRAP))
       return (tab->std = tab->top_scope->container);
    else {
-      tab->std = resolve_name(tab, NULL, ident_new("STD.STANDARD"));
+      // Load the package from library STD directly rather than by name
+      // as a declaration named STD such as the unit being analysed may
+      // hide the library name (LRM 08 section 12.3)
+      tab->std = lib_get_qualified(well_known(W_STD_STANDARD));
       if (tab->std == NULL)
-         fatal_trace("cannot continue without STD.STANDARD");
+         fatal("cannot continue without STD.STANDARD");
 
       return tab->std;
    }
