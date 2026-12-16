@@ -568,6 +568,30 @@ static bool is_std_builtin_type(void)
       || is_std_prefix("semaphore");
 }
 
+static bool is_virtual_subroutine(vlog_node_t ptype)
+{
+   // A function of the interface of a virtual interface called without
+   // parentheses (IEEE 1800-2017 13.4)
+
+   if (ptype == NULL || vlog_kind(ptype) != V_DATA_TYPE
+       || vlog_subkind(ptype) != DT_VIRTUAL || peek() != tID)
+      return false;
+
+   vlog_node_t iface = vlog_virtual_iface(ptype);
+   if (iface == NULL)
+      return false;
+
+   ident_t id = peek_ident_nth(1);
+   const int ndecls = vlog_decls(iface);
+   for (int i = 0; i < ndecls; i++) {
+      vlog_node_t d = vlog_decl(iface, i);
+      if (vlog_kind(d) == V_FUNC_DECL && vlog_ident(d) == id)
+         return true;
+   }
+
+   return false;
+}
+
 static bool is_mode_query(vlog_node_t prefix)
 {
    // constraint_mode and rand_mode can be written without parentheses to
@@ -4428,7 +4452,7 @@ static vlog_node_t p_select(ident_t id)
          }
 
          if (peek_nth(2) == tLPAREN || is_array_method_call(prefix)
-             || is_mode_query(prefix)
+             || is_mode_query(prefix) || is_virtual_subroutine(ptype)
              || (ptype != NULL && vlog_kind(ptype) == V_ENUM_DECL)
              || (ptype != NULL && vlog_kind(ptype) == V_DATA_TYPE
                  && vlog_subkind(ptype) == DT_STRING)
