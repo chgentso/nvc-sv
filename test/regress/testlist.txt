@@ -4090,3 +4090,4 @@ sv_string_cond1 verilog
 sv_wait_real1   verilog
 sv_concat_sel1  verilog
 sv_assoc_nested1 verilog
+sv_event_assoc1 verilog

@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: `-> e[k]` and `@(e[k])` on an element of an associative array of events create the entry; they used a temporary default so a wait never woke.
 - SystemVerilog: `blks[1].rf[10] = v`, an element of an associative-array member of a structure held in an associative array, creates the entry `blks[1]`; it wrote to a temporary and the outer array stayed empty.
 - SystemVerilog: a bit or part select of a concatenation of a single constant (`{16'h1234}[0]`) stopped with an internal error "cannot handle V_NUMBER in vlog_lower_select"; a non-constant select of it is a clean "sorry".
 - SystemVerilog: `wait (!r)` of a `real` no longer stops with an internal error "cannot handle V_UNARY in vlog_lower_unary".

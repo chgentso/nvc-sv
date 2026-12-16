@@ -14222,6 +14222,16 @@ static void vlog_wait_resume(vlog_gen_t *g)
       vlog_lower_disabled_check(g, g->wait_gs);
 }
 
+static mir_value_t vlog_lower_event_ref(vlog_gen_t *g, vlog_node_t v)
+{
+   // Naming an element of an associative array of events creates it
+   const bool saved = g->for_write;
+   g->for_write = true;
+   mir_value_t result = vlog_lower_rvalue(g, v);
+   g->for_write = saved;
+   return result;
+}
+
 static void vlog_lower_event_wait(vlog_gen_t *g, mir_value_t event)
 {
    mir_value_t args[] = { event };
@@ -15468,7 +15478,7 @@ static void vlog_lower_poll_control_inner(vlog_gen_t *g, vlog_node_t ctrl)
       if (vlog_is_event_item(e)) {
          // Remember whether it has already been triggered in this time step
          mir_type_t t_offset = mir_offset_type(g->mu);
-         mir_value_t args[] = { vlog_lower_rvalue(g, vlog_value(e)) };
+         mir_value_t args[] = { vlog_lower_event_ref(g, vlog_value(e)) };
          mir_value_t now = mir_build_fcall(g->mu,
                                            ident_new("__sv_event_triggered"),
                                            t_offset, MIR_NULL_STAMP, args, 1);
@@ -15533,7 +15543,7 @@ static void vlog_lower_poll_control_inner(vlog_gen_t *g, vlog_node_t ctrl)
       if (vlog_is_event_item(e)) {
          mir_type_t t_offset = mir_offset_type(g->mu);
          mir_value_t zero = mir_const(g->mu, t_offset, 0);
-         mir_value_t args[] = { vlog_lower_rvalue(g, vlog_value(e)) };
+         mir_value_t args[] = { vlog_lower_event_ref(g, vlog_value(e)) };
          mir_value_t now = mir_build_fcall(g->mu,
                                            ident_new("__sv_event_triggered"),
                                            t_offset, MIR_NULL_STAMP, args, 1);
@@ -15968,7 +15978,7 @@ static void vlog_lower_event_or_delay(vlog_gen_t *g, vlog_node_t ctrl)
    case V_EVENT_CONTROL:
       if (vlog_is_event_wait(ctrl)) {
          mir_value_t event =
-            vlog_lower_rvalue(g, vlog_value(vlog_param(ctrl, 0)));
+            vlog_lower_event_ref(g, vlog_value(vlog_param(ctrl, 0)));
          vlog_lower_event_wait(g, event);
          break;
       }
@@ -40614,9 +40624,9 @@ static bool vlog_lower_one_stmt(vlog_gen_t *g, vlog_node_t s, gen_stack_t *gs)
       break;
    case V_EVENT_TRIGGER:
       if (vlog_subkind(s) == 0)
-         vlog_lower_event_trigger(g, vlog_lower_rvalue(g, vlog_value(s)));
+         vlog_lower_event_trigger(g, vlog_lower_event_ref(g, vlog_value(s)));
       else {
-         mir_value_t event = vlog_lower_rvalue(g, vlog_value(s));
+         mir_value_t event = vlog_lower_event_ref(g, vlog_value(s));
          mir_type_t t_offset = mir_offset_type(g->mu);
          mir_value_t after = mir_const(g->mu, t_offset, 0);
          if (vlog_has_delay(s))
