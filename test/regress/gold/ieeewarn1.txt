@@ -1,0 +1,4 @@
+9ns+0: NUMERIC_STD.TO_INTEGER: metavalue detected, returning 0
+10ns+0: further warnings like the previous one from this call site are suppressed
+100ns+0: NUMERIC_STD.TO_INTEGER: metavalue detected, returning 0
+90 warnings from IEEE packages were suppressed at 1 call site

@@ -374,6 +374,7 @@ enum {
    OPT_CLI_ACCESS_FILE,
    OPT_CLI_ACCESS_REPORT,
    OPT_CLI_STATUS_FILE,
+   OPT_CLI_IEEE_WARN_LIMIT,
    OPT_CLI_DUMP_ARRAYS_BITS,
    OPT_CLI_SDF_RECORDS,
    OPT_CLI_DUMP_SDF_RECORDS,
@@ -1802,6 +1803,7 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
       { "format",        required_argument, 0, 'f' },
       { "include",       required_argument, 0, 'i' },
       { "ieee-warnings", required_argument, 0, 'I' },   // DEPRECATED 1.16
+      { "ieee-warn-limit", required_argument, 0, OPT_CLI_IEEE_WARN_LIMIT },
       { "exclude",       required_argument, 0, 'e' },
       { "exit-severity", required_argument, 0, 'x' },
       { "dump-arrays",   optional_argument, 0, 'a' },
@@ -1984,6 +1986,9 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
          break;
       case OPT_CLI_NO_ISLAND_SPEC:
          opt_set_int(OPT_ISLAND_SPEC, 0);
+         break;
+      case OPT_CLI_IEEE_WARN_LIMIT:
+         opt_set_int(OPT_IEEE_WARN_LIMIT, parse_int(optarg));
          break;
       case OPT_CLI_STRICT_TIMING_CHECKS:
          opt_set_int(OPT_STRICT_TIMING_CHECKS, 1);
@@ -2215,6 +2220,8 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
    model_run(state->model, stop_time);
 
    set_ctrl_c_handler(NULL, NULL);
+
+   jit_ieee_warn_summary();
 
    const int rc = model_exit_status(state->model);
 
@@ -3496,6 +3503,8 @@ static void usage(void)
            { "-H SIZE", "Set the maximum heap size to SIZE bytes" },
            { "--ieee-warnings={on,off,off-at-0}",
              "Enable or disable warnings from IEEE packages" },
+           { "--ieee-warn-limit=N", "Print at most N identical warnings from "
+             "one place in an IEEE package, 0 for no limit (default 10)" },
            { "--ignore-time", "Skip source file timestamp check" },
            { "--jit-cache={on,off,clear}",
              "Enable, disable, or clear persistent JIT object cache" },
@@ -3954,6 +3963,7 @@ int main(int argc, char **argv)
       { "messages",      required_argument, 0, 'I' },
       { "map",           required_argument, 0, 'p' },
       { "ieee-warnings", required_argument, 0, 'W' },
+      { "ieee-warn-limit", required_argument, 0, OPT_CLI_IEEE_WARN_LIMIT },
       { "ignore-time",   no_argument,       0, 'i' },
       { "force-init",    no_argument,       0, 'f' }, // DEPRECATED 1.7
       { "stderr",        required_argument, 0, 'E' },
@@ -4089,6 +4099,9 @@ int main(int argc, char **argv)
          break;
       case OPT_CLI_NO_TIMING_CHECKS:
          opt_set_int(OPT_NO_TIMING_CHECKS, 1);
+         break;
+      case OPT_CLI_IEEE_WARN_LIMIT:
+         opt_set_int(OPT_IEEE_WARN_LIMIT, parse_int(optarg));
          break;
       case OPT_CLI_STRICT_TIMING_CHECKS:
          opt_set_int(OPT_STRICT_TIMING_CHECKS, 1);

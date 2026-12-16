@@ -176,6 +176,7 @@ See GATE-LEVEL.md.
 ## VHDL
 
 - VHDL-1987 (`--std=1987`) is not supported.
+- IEEE package warnings are limited per call site (`--ieee-warn-limit`, default 10) but the warnings of the VHDL island fast path and `report`/`assert` statements of the design itself are not.
 - PSL support is partial: a property without a clock is a sorry (declare a `default clock`), and the built-in
   function `next()` cannot be used directly in a property.
 - A force with mode `in` acts on the driving value like a force with mode `out` (IEEE 1076-2008 10.5.2.1,
