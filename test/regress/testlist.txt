@@ -4092,3 +4092,4 @@ bind2           shell
 config24        normal,2008
 textio_bool1    normal
 textio_bool2    normal,2008
+matchmsg1       shell,2008
