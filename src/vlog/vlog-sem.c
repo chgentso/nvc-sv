@@ -5200,6 +5200,48 @@ static type_mask_t vlog_check_cast_call(vlog_node_t v)
    return TM(DT_INT);
 }
 
+static bool vlog_is_type_query(vlog_node_t v)
+{
+   // $bits and the array query functions
+
+   if (vlog_params(v) < 1)
+      return false;
+   else if (vlog_subkind(v) == V_SYSTF_BITS)
+      return true;
+   else if (vlog_subkind(v) != V_SYSTF_NONE)
+      return false;
+
+   static const char *const names[] = {
+      "$size", "$left", "$right", "$low", "$high", "$increment",
+      "$dimensions", "$unpacked_dimensions",
+   };
+
+   ident_t id = vlog_ident(v);
+   for (int i = 0; i < ARRAY_LEN(names); i++) {
+      if (id == ident_new(names[i]))
+         return true;
+   }
+
+   return false;
+}
+
+static bool vlog_is_scope_name(vlog_node_t d)
+{
+   switch (vlog_kind(d)) {
+   case V_MODULE:
+   case V_PROGRAM:
+   case V_PACKAGE:
+   case V_MOD_INST:
+   case V_INST_LIST:
+   case V_INST_BODY:
+   case V_GEN_BLOCK:
+   case V_PRIMITIVE:
+      return true;
+   default:
+      return false;
+   }
+}
+
 static type_mask_t vlog_check_sys_fcall(vlog_node_t v)
 {
    ident_t id = vlog_ident(v);
@@ -5224,6 +5266,18 @@ static type_mask_t vlog_check_sys_fcall(vlog_node_t v)
          }
       }
       return TM_INTEGRAL;
+   }
+
+   if (vlog_is_type_query(v)) {
+      // The argument is an expression or a data type (20.6.2, 20.7)
+      vlog_node_t arg = vlog_param(v, 0);
+      if (vlog_kind(arg) == V_REF && vlog_has_ref(arg)
+          && vlog_is_scope_name(vlog_ref(arg))) {
+         error_at(vlog_loc(arg), "argument of %pQ must be an expression or a "
+                  "data type but %pQ is the name of a scope", id,
+                  vlog_ident(arg));
+         return TM_ERROR;
+      }
    }
 
    type_mask_t mask = vlog_check_params(v);
