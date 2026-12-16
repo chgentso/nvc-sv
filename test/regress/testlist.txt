@@ -4085,3 +4085,5 @@ wavevlogport5 shell
 svcore_pubscan1 shell
 vpi_wdirect1    shell
 wave_direct1    shell
+wave_direct2    shell
+wave_direct3    shell
