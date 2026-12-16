@@ -5934,6 +5934,25 @@ START_TEST(test_crash29)
 }
 END_TEST
 
+START_TEST(test_crash30)
+{
+   // A member that is a task has no type for an assignment pattern
+
+   const error_t expect[] = {
+      {  8, "cannot determine type of assignment pattern" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   input_from_file(TESTDIR "/vlog/crash30.sv");
+
+   while (vlog_parse() != NULL)
+      ;
+
+   check_expected_errors();
+}
+END_TEST
+
 START_TEST(test_reheat_missing_recovery)
 {
    static const char *src =
@@ -6645,6 +6664,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_crash32);
    tcase_add_test(tc, test_crash28);
    tcase_add_test(tc, test_crash29);
+   tcase_add_test(tc, test_crash30);
    tcase_add_test(tc, test_reheat_missing_recovery);
    tcase_add_test(tc, test_dly_solve);
    tcase_add_test(tc, test_sdfval_codec);

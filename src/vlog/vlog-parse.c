@@ -7444,8 +7444,10 @@ static vlog_node_t pattern_type_of(vlog_node_t lhs)
    if (type == NULL && vlog_kind(lhs) == V_BIT_SELECT)
       type = vlog_select_type_packed(lhs);
    if (type == NULL) {
+      // The member may be a subroutine, which has no type to give
       vlog_node_t decl = hier_member_decl(lhs);
-      if (decl != NULL && vlog_has_type(decl))
+      if (decl != NULL && vlog_kind_has_type(vlog_kind(decl))
+          && vlog_has_type(decl))
          type = vlog_get_type(vlog_type(decl));
    }
 
