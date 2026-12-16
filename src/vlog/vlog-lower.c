@@ -21683,7 +21683,12 @@ static mir_value_t vlog_lower_dyn_element(vlog_gen_t *g, vlog_node_t v,
    mir_type_t t_offset = mir_offset_type(g->mu);
 
    vlog_node_t value = vlog_value(v);
+
+   // Writing an element of a member creates the entry of an associative
+   // array which holds the structure
+   g->for_write = for_write && vlog_kind(value) == V_MEMBER_REF;
    mir_value_t slot = vlog_lower_select(g, value).obj;
+   g->for_write = false;
 
    vlog_node_t type = vlog_get_type(value);
 
