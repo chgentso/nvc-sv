@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: `@ (*` and `)` separated by a newline is the implicit event control `@(*)`.
 - SystemVerilog: a property case statement with only a default item is accepted.
 - SystemVerilog: `name::f()` in a class with a method called `name` finds the class or package `name`, the method no longer hides it.
 - SystemVerilog: an empty parameter value assignment `#()` after the name of a class without parameters is accepted (`class d extends base#();`).

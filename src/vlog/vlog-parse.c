@@ -10639,7 +10639,8 @@ static vlog_node_t p_event_control(void)
 
    const bool scoped = p_opt_scope_qualifier();
 
-   switch (scoped ? tID : one_of(tLPAREN, tTIMES, tPARENSTAR, tID)) {
+   switch (scoped ? tID : one_of(tLPAREN, tTIMES, tPARENSTAR, tATTRBEGIN,
+                                 tID)) {
    case tID:
       {
          vlog_node_t event = vlog_new(V_EVENT);
@@ -10665,6 +10666,9 @@ static vlog_node_t p_event_control(void)
          p_event_expression(v);
          consume(tRPAREN);
       }
+      break;
+   case tATTRBEGIN:
+      consume(tRPAREN);   // "(*" and ")" separated by a newline
       break;
    case tTIMES:
    case tPARENSTAR:

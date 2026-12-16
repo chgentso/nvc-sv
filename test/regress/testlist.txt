@@ -4092,3 +4092,4 @@ cmpb_thissuper1    verilog,gold
 cmpb_emptyparams1    verilog,gold
 cmpb_scopename1    verilog,gold
 cmpb_propcase1    verilog,gold
+cmpb_parenstar1    verilog,gold
