@@ -59,21 +59,21 @@ begin
 end architecture;
 VHDL_EOF
 
-nvc --std=2008 --work=w_off -a warn6.vhd
-nvc --std=2008 --work=w_off --rtl-islands=off -e warn6_tb
+nvc --ieee-warn-limit=0 --std=2008 --work=w_off -a warn6.vhd
+nvc --ieee-warn-limit=0 --std=2008 --work=w_off --rtl-islands=off -e warn6_tb
 
-nvc --std=2008 --work=w_b -a warn6.vhd
-NVC_DUMP_ISLANDS=1 nvc --std=2008 --work=w_b --rtl-islands=hier -e warn6_tb \
+nvc --ieee-warn-limit=0 --std=2008 --work=w_b -a warn6.vhd
+NVC_DUMP_ISLANDS=1 nvc --ieee-warn-limit=0 --std=2008 --work=w_b --rtl-islands=hier -e warn6_tb \
     > b_dump.log
 cat b_dump.log
 grep -q 'WARN6_TB.DUT islands=1 fused_procs=4/4' b_dump.log
 
 for w in on off off-at-0; do
-    nvc --std=2008 --work=w_off -r --ieee-warnings=$w warn6_tb > off_$w.out 2>&1
-    nvc --std=2008 --work=w_b -r --ieee-warnings=$w warn6_tb > b_$w.out 2>&1
-    nvc --std=2008 --work=w_b -r --ieee-warnings=$w --no-island-fast \
+    nvc --ieee-warn-limit=0 --std=2008 --work=w_off -r --ieee-warnings=$w warn6_tb > off_$w.out 2>&1
+    nvc --ieee-warn-limit=0 --std=2008 --work=w_b -r --ieee-warnings=$w warn6_tb > b_$w.out 2>&1
+    nvc --ieee-warn-limit=0 --std=2008 --work=w_b -r --ieee-warnings=$w --no-island-fast \
         warn6_tb > bnf_$w.out 2>&1
-    NVC_ISLAND_ACT=0 nvc --std=2008 --work=w_b -r --ieee-warnings=$w \
+    NVC_ISLAND_ACT=0 nvc --ieee-warn-limit=0 --std=2008 --work=w_b -r --ieee-warnings=$w \
         warn6_tb > bna_$w.out 2>&1
 done
 
