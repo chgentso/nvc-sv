@@ -298,10 +298,15 @@ static void format_radix(ostream_t *out, vpiHandle arg, char radix, int fwidth,
          if (vpi_chk_error(NULL))
             break;
 
-         const s_vpi_strengthval *st = argval.value.strength;
+         // One strength per bit, most significant first, joined by _
+         const int nbits = MAX(vpi_get(vpiSize, arg), 1);
+         for (int bit = nbits - 1; bit >= 0; bit--) {
+         const s_vpi_strengthval *st = &argval.value.strength[bit];
+         if (bit != nbits - 1)
+            ostream_putc(out, '_');
          if (st->logic == vpiZ) {
             ostream_puts(out, "HiZ");
-            break;
+            continue;
          }
 
          const PLI_INT32 level = st->logic == vpi0 ? st->s0
@@ -321,6 +326,7 @@ static void format_radix(ostream_t *out, vpiHandle arg, char radix, int fwidth,
          ostream_puts(out, name);
          ostream_putc(out, st->logic == vpi0 ? '0'
                       : st->logic == vpi1 ? '1' : 'X');
+         }
       }
       break;
    case 'd':
@@ -1017,7 +1023,7 @@ static PLI_INT32 timeformat_tf(PLI_BYTE8 *userdata)
       time_format.valid     = true;
       time_format.units     = get_int_arg(units);
       time_format.precision = get_int_arg(precision);
-      time_format.width     = get_int_arg(width);
+      time_format.width     = MAX(get_int_arg(width), 0);
 
       vpi_release_handle(width);
       vpi_release_handle(suffix);
@@ -1174,6 +1180,8 @@ static PLI_INT32 fopen_tf(PLI_BYTE8 *userdata)
    return 0;
 }
 
+static void monitor_fclose(PLI_INT32 fd);
+
 static PLI_INT32 fclose_tf(PLI_BYTE8 *userdata)
 {
    vpiHandle call = vpi_handle(vpiSysTfCall, NULL);
@@ -1182,6 +1190,7 @@ static PLI_INT32 fclose_tf(PLI_BYTE8 *userdata)
    vpiHandle argv = vpi_iterate(vpiArgument, call);
    vpiHandle fd_arg = vpi_scan(argv);
    if (fd_arg != NULL) {
+      monitor_fclose(get_int_arg(fd_arg));
       sv_fd_free(get_int_arg(fd_arg));
       vpi_release_handle(fd_arg);
    }
@@ -1509,6 +1518,8 @@ static PLI_INT32 scan_format(scan_src_t *src, const char *fmt, vpiHandle argv)
                || *p == 't') {
          if (!scan_digits(src, *p, tok, sizeof(tok)))
             break;
+         if (tok[strspn(tok, "_")] == '\0')
+            break;   // Only underscores is not a number
       }
       else
          jit_msg(NULL, DIAG_WARN, "unknown scanf format specifier '%c'", *p);
@@ -1821,6 +1832,15 @@ static monitor_t *monitor_find(int n, bool create)
    };
    APUSH(monitors, m);
    return &(monitors.items[monitors.count - 1]);
+}
+
+static void monitor_fclose(PLI_INT32 fd)
+{
+   // The descriptor may be reused by a later $fopen
+   for (unsigned i = 0; i < monitors.count; i++) {
+      if (monitors.items[i].fmon && monitors.items[i].fd == fd)
+         monitors.items[i].active = false;
+   }
 }
 
 static void monitor_toggle(vpiHandle kick)
@@ -2555,6 +2575,7 @@ static PLI_INT32 urandom_tf(PLI_BYTE8 *userdata)
 
    uint64_t draw;
    const bool own = seedp == &i_seed && model_rng_draw(&draw);
+   const bool reseed = seedp == &a_seed;
 
    s_vpi_value result = {
       .format = vpiIntVal,
@@ -2562,6 +2583,10 @@ static PLI_INT32 urandom_tf(PLI_BYTE8 *userdata)
                  : rtl_dist_uniform(seedp, INT32_MIN, INT32_MAX) },
    };
    vpi_put_value(call, &result, NULL, 0);
+
+   // A seed argument reinitialises the generator (IEEE 1800 18.13.1)
+   if (reseed)
+      i_seed = a_seed;
 
    vpi_release_handle(call);
    return 0;

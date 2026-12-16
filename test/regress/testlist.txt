@@ -4123,3 +4123,9 @@ cmpb_typename2    verilog,gold
 cmpb_typename3    verilog,gold
 cmpb_typename4    verilog,gold
 cmpb_typename5    verilog,gold
+svtimefmt3 verilog
+svstrvec1 verilog
+svfmonclose1 verilog
+svurandseed1 verilog
+svscanseed1 verilog
+svkilljoin1 verilog
