@@ -12394,7 +12394,10 @@ static void p_selected_expressions(tree_t stmt, tree_t target)
 
    BEGIN("selected waveforms");
 
-   type_t with_type = tree_type(tree_value(stmt));
+   // The selector has no type if it names a design unit or label
+   tree_t selector = tree_value(stmt);
+   type_t with_type =
+      tree_has_type(selector) ? tree_type(selector) : type_new(T_NONE);
 
    do {
       tree_t expr = p_expression();
@@ -12577,8 +12580,9 @@ static tree_t p_simple_force_assignment(ident_t label, tree_t target)
       tree_set_type(target, (target_type = type_new(T_NONE)));
    }
    else {
+      // The target has no type if it does not denote an object
       target = solve_types(nametab, target, NULL);
-      target_type = tree_type(target);
+      target_type = get_type_or_null(target) ?: type_new(T_NONE);
    }
 
    tree_t t = tree_new(T_FORCE);
@@ -12613,7 +12617,7 @@ static tree_t p_simple_release_assignment(ident_t label, tree_t target)
    }
    else {
       target = solve_types(nametab, target, NULL);
-      target_type = tree_type(target);
+      target_type = get_type_or_null(target);
    }
 
    tree_t t = tree_new(T_RELEASE);
@@ -13768,7 +13772,10 @@ static void p_selected_waveforms(tree_t stmt, tree_t target, tree_t reject)
 
    BEGIN("selected waveforms");
 
-   type_t with_type = tree_type(tree_value(stmt));
+   // The selector has no type if it names a design unit or label
+   tree_t selector = tree_value(stmt);
+   type_t with_type =
+      tree_has_type(selector) ? tree_type(selector) : type_new(T_NONE);
 
    do {
       tree_t expr = NULL;

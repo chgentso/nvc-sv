@@ -6409,7 +6409,9 @@ static tree_t solve_array_aggregate(nametab_t *tab, tree_t t, type_t type)
                tree_set_value(a, (value = try));
          }
 
-         if (type_eq(tree_type(value), t1)) {
+         // The value has no type if it names a design unit or label
+         type_t vtype = get_type_or_null(value);
+         if (vtype != NULL && type_eq(vtype, t1)) {
             // VHDL-2008 slice in aggregate
             switch (kind) {
             case A_RANGE: tree_set_subkind(a, A_SLICE); break;
@@ -7058,12 +7060,15 @@ tree_t solve_port_default(nametab_t *tab, tree_t expr, type_t type)
 
 tree_t solve_known_subtype(nametab_t *tab, tree_t expr, tree_t target)
 {
-   assert(tree_has_type(target));
+   // The target has no type when it names something that is not an
+   // object such as a design unit or label: the checker reports that
+   // and the error type suppresses cascading errors for the value
+   type_t type = get_type_or_null(target);
 
-   type_set_t ts = { .target = target };
+   type_set_t ts = { .target = type != NULL ? target : NULL };
    type_set_push(tab, &ts);
 
-   type_set_add(tab, tree_type(target), NULL);
+   type_set_add(tab, type ?: type_new(T_NONE), NULL);
 
    tree_t result = _solve_types(tab, expr);
 
@@ -7079,7 +7084,7 @@ tree_t solve_target(nametab_t *tab, tree_t target, tree_t value)
       type_set_push(tab, &ts);
 
       value = _solve_types(tab, value);
-      value_type = tree_type(value);
+      value_type = get_type_or_null(value);
 
       type_set_pop(tab, &ts);
    }

@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- VHDL: an assignment, force or release whose target names something that is not an object (a design unit or a label, as in `arch <= x;` or `lbl := 1;`), and a selected assignment whose selector is such a name, are reported as an invalid use of that name; analysis crashed.
 - SystemVerilog: `--sv-engine=core` with `--wave` writes the nets which only the waveform reads (no hierarchical name, observer, force, VPI access or port connection uses them) straight from the state of the engine to the FST or VCD dump instead of publishing them to kernel signals first: the main thread runs 1.2-1.5x faster with `--wave` (RISC-V cores, a netlist and an FPGA netlist; instructions 1.36-1.49x fewer), and the dump is identical.  A net which gets a reader at run time (a VPI callback or read, a late hierarchical name) goes back to the kernel path with its current value.  Memories dumped with `--dump-arrays`, ports and designs run with `--threads` above one keep the kernel path.  `NVC_WAVE_DIRECT=0` turns the direct feed off when debugging.
 - `nvc-sv hello.vhd` (a file without a command) and `-r` of a unit that is not elaborated now say what to type instead of only "missing command" and "not elaborated".
 - A `` `include `` of a file that is not found in the include directories is also searched in `<prefix>/share/nvc-sv/uvm-src` of a binary package, so `nvc-sv -a tb.sv -e top -r +UVM_TESTNAME=test` finds `uvm_macros.svh` without `-I`.

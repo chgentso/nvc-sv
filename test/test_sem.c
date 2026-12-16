@@ -4655,6 +4655,31 @@ START_TEST(test_vital2)
 }
 END_TEST
 
+START_TEST(test_nonobj)
+{
+   set_standard(STD_08);
+
+   input_from_file(TESTDIR "/sem/nonobj.vhd");
+
+   const error_t expect[] = {
+      {  7, "invalid use of entity NONOBJ" },
+      {  8, "invalid use of architecture TEST" },
+      { 13, "invalid use of architecture TEST" },
+      { 14, "invalid use of label P1" },
+      { 15, "invalid use of label P1" },
+      { 16, "invalid use of entity NONOBJ" },
+      { 17, "invalid use of architecture TEST" },
+      { 18, "invalid use of entity NONOBJ" },
+      { -1, NULL }
+   };
+   expect_errors(expect);
+
+   parse_and_check(T_ENTITY, T_ARCH);
+
+   check_expected_errors();
+}
+END_TEST
+
 Suite *get_sem_tests(void)
 {
    Suite *s = suite_create("sem");
@@ -4873,6 +4898,7 @@ Suite *get_sem_tests(void)
    tcase_add_test(tc_core, test_garray);
    tcase_add_test(tc_core, test_nestedpkg);
    tcase_add_test(tc_core, test_vital2);
+   tcase_add_test(tc_core, test_nonobj);
    suite_add_tcase(s, tc_core);
 
    return s;
