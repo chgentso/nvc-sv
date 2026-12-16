@@ -4090,3 +4090,4 @@ cmpb_ansi1      verilog,gold
 cmpb_udp1       verilog,gold
 cmpb_thissuper1    verilog,gold
 cmpb_emptyparams1    verilog,gold
+cmpb_scopename1    verilog,gold

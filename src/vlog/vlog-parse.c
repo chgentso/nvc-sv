@@ -6667,6 +6667,16 @@ static vlog_node_t p_scope_prefix(void)
          const bool was_unit = qualify_unit;
          qualify_unit = false;
          vlog_node_t d = declared;
+         if (d != NULL && (vlog_kind(d) == V_FUNC_DECL
+                           || vlog_kind(d) == V_TASK_DECL)) {
+            // A method of the enclosing class does not hide the name of a
+            // class or package used as a scope prefix
+            vlog_node_t u = vlog_symtab_query_unit(symtab, id);
+            if (u != NULL)
+               d = declared = u;
+            else
+               d = NULL;
+         }
          if (d != NULL && vlog_kind(d) == V_TYPE_DECL)
             d = vlog_get_type(d);
 

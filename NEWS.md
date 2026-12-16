@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: `name::f()` in a class with a method called `name` finds the class or package `name`, the method no longer hides it.
 - SystemVerilog: an empty parameter value assignment `#()` after the name of a class without parameters is accepted (`class d extends base#();`).
 - SystemVerilog: `this.super.m` is accepted as `super.m` (IEEE 1800 8.15).
 - SystemVerilog: an ANSI UDP header accepts the initial value of a sequential output, `primitive p (output reg o = 1'b0, input i)` (IEEE 1800 29.3).
