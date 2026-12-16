@@ -5048,9 +5048,20 @@ static vlog_node_t p_system_tf_call(vlog_kind_t kind)
          return n;
       }
 
-      if (subk == V_SYSTF_BITS && peek() == tID && peek_nth(2) == tLSQUARE) {
-         vlog_node_t td = vlog_symtab_query(symtab, peek_ident_nth(1));
-         if (td != NULL && is_data_type(td)) {
+      vlog_node_t bits_td = NULL;
+      if (subk == V_SYSTF_BITS && peek() == tID && peek_nth(2) == tLSQUARE)
+         bits_td = vlog_symtab_query(symtab, peek_ident_nth(1));
+      else if (subk == V_SYSTF_BITS && peek() == tID && peek_nth(2) == tSCOPE
+               && peek_nth(3) == tID && peek_nth(4) == tLSQUARE) {
+         // A type in a package with packed dimensions
+         vlog_node_t pack = package_by_name(peek_ident_nth(1));
+         if (pack != NULL)
+            bits_td = vlog_scope_member(pack, peek_ident_nth(3));
+      }
+
+      if (bits_td != NULL) {
+         vlog_node_t td = bits_td;
+         if (is_data_type(td)) {
             vlog_node_t dt = p_data_type();
             if (peek() == tLSQUARE) {
                parse_error(&state.last_loc, "packed dimensions cannot be added "
