@@ -19520,6 +19520,13 @@ static void p_covergroup_declaration(vlog_node_t parent)
 
       if (vlog_kind(parent) == V_PACKAGE)
          cov_sorry(cp, "a clocking event on a covergroup in a package");
+      else if (vlog_kind(parent) == V_NAMESPACE) {
+         // The sampling process is expanded into the enclosing scope and
+         // the compilation unit cannot hold a process
+         cov_sorry_at(cp, &state.last_loc, "a clocking event at "
+                      "compilation-unit scope");
+         g->has_event = false;
+      }
    }
 
    consume(tSEMI);

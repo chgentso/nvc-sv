@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: a covergroup with a clocking event declared in the compilation unit is reported as not supported instead of crashing the parser.
 - SystemVerilog: a clocking signal whose expression names an undeclared signal (`output q = nosuch;`) is reported once instead of crashing the parser.
 - SystemVerilog: a clocking block in a package or in the compilation unit is reported as not allowed there instead of crashing the parser.
 - SystemVerilog: a parenthesis after `assign` or a gate keyword that does not start a drive strength is a syntax error instead of an internal error, and a single gate instance whose output terminal is a concatenation (`not ({y}, a);`) gets a "sorry, not supported".

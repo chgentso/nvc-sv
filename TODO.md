@@ -6,6 +6,8 @@ with a small example.
 
 ## SystemVerilog
 
+- A covergroup with a clocking event declared at compilation-unit scope (outside any module, interface or
+  package) is rejected with a sorry, as in a package: its sampling process has no scope to go in.
 - A concatenation as the output terminal of a single gate instance (`not ({y}, a);`) is rejected with a sorry:
   lowering has no gate target for a concatenation yet (an array of instances splits it and works).
 - Assertions with more than one clocking event (multi-clock sequences and properties) are not supported: analysis stops with a "sorry" error.
