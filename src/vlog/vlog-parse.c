@@ -16511,6 +16511,13 @@ static vlog_node_t p_type_declaration(void)
    vlog_node_t fwd_cls = vlog_symtab_query_local(symtab, vlog_ident(v));
    if (fwd_cls != NULL && vlog_kind(fwd_cls) == V_CLASS_DECL
        && (vlog_flags(fwd_cls) & VLOG_F_FORWARD)) {
+      // A bare forward typedef completed through a type that was declared
+      // with the forward name itself
+      if (type_contains_decl(dt, fwd_cls)) {
+         error_at(&state.last_loc, "recursive typedef %pQ", id);
+         dt = logic_type();
+      }
+
       for (int i = 0; i < forward_classes.count; i++) {
          if (forward_classes.items[i] == fwd_cls) {
             for (int j = i; j < forward_classes.count - 1; j++)

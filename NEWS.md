@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: a bare forward typedef completed through a type declared with it (`typedef t; typedef t u; typedef u t;`) is reported as a recursive typedef instead of crashing at elaboration.
 - SystemVerilog: a covergroup with a clocking event declared in the compilation unit is reported as not supported instead of crashing the parser.
 - SystemVerilog: a clocking signal whose expression names an undeclared signal (`output q = nosuch;`) is reported once instead of crashing the parser.
 - SystemVerilog: a clocking block in a package or in the compilation unit is reported as not allowed there instead of crashing the parser.
