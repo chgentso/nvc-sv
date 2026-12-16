@@ -4091,3 +4091,4 @@ vlog_property_pkg verilog
 vlog_defparam_mtm verilog
 vlog_cond_const_string verilog
 vlog_const_func_bits_ctype verilog
+vlog_nansi_port_param verilog

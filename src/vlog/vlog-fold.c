@@ -1642,6 +1642,27 @@ static vlog_node_t vlog_fold_post_cb(vlog_node_t v, void *context)
    }
 }
 
+static void param_dep_cb(vlog_node_t v, void *ctx)
+{
+   bool *found = ctx;
+   if (!vlog_has_ref(v))
+      return;
+
+   vlog_node_t d = vlog_ref(v);
+   if (vlog_kind(d) == V_PARAM_DECL)
+      *found = true;
+   else if (vlog_kind(d) == V_LOCALPARAM && vlog_has_value(d))
+      vlog_visit_only(vlog_value(d), param_dep_cb, found, V_REF);
+}
+
+static bool depends_on_param(vlog_node_t v)
+{
+   // The value may be overridden when the module is instantiated
+   bool found = false;
+   vlog_visit_only(v, param_dep_cb, &found, V_REF);
+   return found;
+}
+
 static void fold_check_port_ranges(vlog_node_t mod)
 {
    // The consistency check in the semantic pass cannot evaluate calls to
@@ -1666,6 +1687,11 @@ static void fold_check_port_ranges(vlog_node_t mod)
          if (vlog_subkind(pr) == V_DIM_UNSIZED
              || vlog_subkind(rr) == V_DIM_UNSIZED)
             continue;
+
+         if (depends_on_param(vlog_left(pr)) || depends_on_param(vlog_right(pr))
+             || depends_on_param(vlog_left(rr))
+             || depends_on_param(vlog_right(rr)))
+            continue;   // Compared with the values of the instance
 
          int64_t pl, pright, rl, rright;
          if (!vlog_get_const(vlog_left(pr), &pl)
