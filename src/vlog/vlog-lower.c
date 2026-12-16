@@ -14400,9 +14400,11 @@ static mir_value_t vlog_lower_poll_value(vlog_gen_t *g, vlog_node_t event)
       return cast;
 
    // An edge is detected on the least significant bit
+   // (bit 0 is the last element of the vector representation)
    mir_type_t t_offset = mir_offset_type(g->mu);
+   const int size = mir_get_size(g->mu, mir_get_type(g->mu, cast));
    return mir_build_extract(g->mu, mir_vec4_type(g->mu, 1, false), cast,
-                            mir_const(g->mu, t_offset, 0));
+                            mir_const(g->mu, t_offset, size - 1));
 }
 
 static mir_value_t vlog_poll_is_bit(vlog_gen_t *g, mir_value_t value, int bit)
