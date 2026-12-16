@@ -314,6 +314,12 @@ bool vlog_range_bound(vlog_node_t v, int64_t *value)
 
 bool vlog_bounds(vlog_node_t v, int64_t *left, int64_t *right)
 {
+   if (vlog_kind(v) == V_DIMENSION && vlog_subkind(v) == V_DIM_UNSIZED) {
+      // An open array or an error such as [] for a port has no bounds
+      *left = *right = 0;
+      return false;
+   }
+
    bool is_defined = true;
    is_defined &= vlog_get_const(vlog_left(v), left);
    is_defined &= vlog_get_const(vlog_right(v), right);
