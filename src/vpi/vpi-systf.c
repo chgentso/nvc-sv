@@ -1180,6 +1180,8 @@ static PLI_INT32 fopen_tf(PLI_BYTE8 *userdata)
    return 0;
 }
 
+static void monitor_fclose(PLI_INT32 fd);
+
 static PLI_INT32 fclose_tf(PLI_BYTE8 *userdata)
 {
    vpiHandle call = vpi_handle(vpiSysTfCall, NULL);
@@ -1188,6 +1190,7 @@ static PLI_INT32 fclose_tf(PLI_BYTE8 *userdata)
    vpiHandle argv = vpi_iterate(vpiArgument, call);
    vpiHandle fd_arg = vpi_scan(argv);
    if (fd_arg != NULL) {
+      monitor_fclose(get_int_arg(fd_arg));
       sv_fd_free(get_int_arg(fd_arg));
       vpi_release_handle(fd_arg);
    }
@@ -1827,6 +1830,15 @@ static monitor_t *monitor_find(int n, bool create)
    };
    APUSH(monitors, m);
    return &(monitors.items[monitors.count - 1]);
+}
+
+static void monitor_fclose(PLI_INT32 fd)
+{
+   // The descriptor may be reused by a later $fopen
+   for (unsigned i = 0; i < monitors.count; i++) {
+      if (monitors.items[i].fmon && monitors.items[i].fd == fd)
+         monitors.items[i].active = false;
+   }
 }
 
 static void monitor_toggle(vpiHandle kick)

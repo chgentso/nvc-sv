@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: `$fclose` stops the `$fmonitor` that writes to the file, so a later `$fopen` that reuses the descriptor no longer receives its output.
 - SystemVerilog: `%v` of a vector prints the strength of every bit, most significant first and joined by `_` (`We0_Pu1`), and `vpi_get_value` with `vpiStrengthVal` returns one `s_vpi_strengthval` per bit.
 - SystemVerilog: `$timeformat` with a negative minimum field width treats it as 0 instead of padding the time to a huge width.
 - SystemVerilog: `--sv-engine=core` with `--wave` publishes the nets of a step that ran with a tight compare against the values published last instead of walking each net through the generic publish path, which was the largest cost of a waveform on a core region: main-thread cycles of the run fall 1.51x on the ice40 PicoRV32 netlist, 1.36x on the ice40 NEORV32 netlist, 1.25x on C906 CoreMark, 1.15x on CV32E40P and 1.03x on VeeR-EH1 compared with 0.27.0.  The run without `--wave` is unchanged.
