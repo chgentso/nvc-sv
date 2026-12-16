@@ -2551,6 +2551,35 @@ START_TEST(test_number3)
 }
 END_TEST
 
+START_TEST(test_number4)
+{
+   // A decimal literal costs its digits, not its size
+
+   uint64_t a, b;
+
+   number_t big = number_new("16777216'd12", NULL);
+   ck_assert_int_eq(number_width(big), 16777216);
+   number_word(big, 0, &a, &b);
+   ck_assert_uint_eq(a, 12);
+   ck_assert_uint_eq(b, 0);
+   number_word(big, 1, &a, &b);
+   ck_assert_uint_eq(a, 0);
+
+   number_t two65 = number_new("100'd36893488147419103232", NULL);
+   number_word(two65, 0, &a, &b);
+   ck_assert_uint_eq(a, 0);
+   number_word(two65, 1, &a, &b);
+   ck_assert_uint_eq(a, 2);
+
+   number_t wrap = number_new("4'd17", NULL);
+   ck_assert_int_eq(number_integer(wrap), 1);
+
+   number_t full = number_new("64'd18446744073709551615", NULL);
+   number_word(full, 0, &a, &b);
+   ck_assert_uint_eq(a, UINT64_MAX);
+}
+END_TEST
+
 START_TEST(test_pp20)
 {
    add_include_dir(TESTDIR "/vlog");
@@ -6555,6 +6584,7 @@ Suite *get_vlog_tests(void)
    tcase_add_test(tc, test_pp19);
    tcase_add_test(tc, test_pp21);
    tcase_add_test(tc, test_pp22);
+   tcase_add_test(tc, test_number4);
    tcase_add_test(tc, test_pp20);
    tcase_add_test(tc, test_crv1);
    tcase_add_test(tc, test_crv2);
