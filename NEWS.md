@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: a property or sequence declared in a package can be used with a package scope (`assert property (@(posedge clk) pkg::p)`); it ended elaboration with an internal error.
 - SystemVerilog: `$bits(pkg::type_t [3:0])` applies the packed dimensions to a type named through a package scope (IEEE 1800-2017 20.6.2); it ended elaboration with an internal error.
 - SystemVerilog: a module instance declared after its use as the scope argument of a system task (`$sdf_annotate("f.sdf", inst)`, `$printtimescale(inst)`) no longer stops elaboration with an internal error.
 - SystemVerilog: `--sv-engine=core` with `--wave` publishes the nets of a step that ran with a tight compare against the values published last instead of walking each net through the generic publish path, which was the largest cost of a waveform on a core region: main-thread cycles of the run fall 1.51x on the ice40 PicoRV32 netlist, 1.36x on the ice40 NEORV32 netlist, 1.25x on C906 CoreMark, 1.15x on CV32E40P and 1.03x on VeeR-EH1 compared with 0.27.0.  The run without `--wave` is unchanged.

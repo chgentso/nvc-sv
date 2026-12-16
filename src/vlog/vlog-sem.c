@@ -4253,6 +4253,14 @@ static type_mask_t vlog_check_ref(vlog_node_t v)
        && (vlog_flags(vlog_ref(v)) & VLOG_F_FORWARD))
       return TM_INTEGRAL | TM(DT_STRING);
 
+   if (vlog_kind(vlog_ref(v)) == V_SVA_DECL) {
+      // The parser instantiates properties and sequences where they are
+      // used; a reference that is left over has a form it did not expect
+      error_at(vlog_loc(v), "sorry, a property or sequence named through "
+               "a package scope is not supported");
+      return TM_ERROR;
+   }
+
    return get_type_mask(vlog_ref(v));
 }
 

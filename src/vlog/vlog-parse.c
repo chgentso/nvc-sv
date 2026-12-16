@@ -10513,6 +10513,19 @@ static vlog_node_t p_sva_unary(void)
    case tID:
       {
          vlog_node_t d = peek_reference();
+         if (peek_nth(2) == tSCOPE && peek_nth(3) == tID) {
+            // A property or sequence declared in a package
+            vlog_node_t pack = package_by_name(peek_ident_nth(1));
+            vlog_node_t pd = pack ? vlog_scope_member(pack, peek_ident_nth(3))
+               : NULL;
+            if (sva_is_decl(pd)) {
+               consume(tID);
+               consume(tSCOPE);
+               head = p_sva_instance(pd);
+               return p_boolean_abbrev(head);
+            }
+         }
+
          if (sva_is_decl(d) && peek_nth(2) == tDOT)
             parse_error(&state.last_loc, "sorry, sequence methods are not "
                         "supported");

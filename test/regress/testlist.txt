@@ -4087,3 +4087,4 @@ record40        normal,2008
 issue1792       normal,2008
 vlog_sysarg_fwd_inst verilog,gold
 vlog_bits_pkg_dims verilog
+vlog_property_pkg verilog
