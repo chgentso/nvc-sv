@@ -288,6 +288,10 @@ static A(vlog_node_t) pending_disables = AINIT;
 static A(cov_toks_t) pending_binds = AINIT;
 static A(ident_t) pending_bind_scopes = AINIT;
 static ident_t bind_scope = NULL;   // Module a replayed bind directive is in
+static A(cov_toks_t) late_binds = AINIT;   // Target not declared yet
+static A(ident_t) late_bind_scopes = AINIT;
+static bool bind_final = false;   // Late binds are being replayed
+static bool bind_deferred = false;   // Replayed bind found no target yet
 static A(cov_toks_t) pending_units = AINIT;
 static A(bool)       pending_unit_owned = AINIT;   // Tokens not kept by a checker
 static vlog_node_t p_description(void);
@@ -32775,6 +32779,14 @@ static vlog_node_t p_bind_directive(void)
       } while (optional(tCOMMA));
    }
 
+   if (entity == NULL && (mod == NULL || vlog_kind(mod) != V_MODULE)
+       && !bind_final && replay_class != NULL) {
+      // The target may be declared later in the file
+      bind_deferred = true;
+      drop_tokens_until(&state, tSEMI);
+      return NULL;
+   }
+
    if (entity == NULL && (mod == NULL || vlog_kind(mod) != V_MODULE)) {
       error_at(&target_loc, "cannot find module or interface %pI to bind into",
                target);
@@ -33245,6 +33257,13 @@ static vlog_node_t end_of_file(void)
       free_token_texts(pending_binds.items[i].t, pending_binds.items[i].n);
       free((tokenq_t *)pending_binds.items[i].t);
    }
+   for (int i = 0; i < late_binds.count; i++) {
+      free_token_texts(late_binds.items[i].t, late_binds.items[i].n);
+      free((tokenq_t *)late_binds.items[i].t);
+   }
+   ACLEAR(late_binds);
+   ACLEAR(late_bind_scopes);
+   bind_final = false;
    ACLEAR(pending_units);
    ACLEAR(pending_unit_owned);
    ACLEAR(pending_binds);
@@ -33259,6 +33278,24 @@ static vlog_node_t end_of_file(void)
    return NULL;
 }
 
+static bool release_late_binds(void)
+{
+   // The targets of these are declared by now if at all
+
+   if (late_binds.count == 0)
+      return false;
+
+   for (int i = 0; i < late_binds.count; i++) {
+      APUSH(pending_binds, late_binds.items[i]);
+      APUSH(pending_bind_scopes, late_bind_scopes.items[i]);
+   }
+
+   ACLEAR(late_binds);
+   ACLEAR(late_bind_scopes);
+   bind_final = true;
+   return true;
+}
+
 static vlog_node_t p_source_text(void)
 {
    // [ timeunits_declaration ] { description }
@@ -33268,7 +33305,26 @@ static vlog_node_t p_source_text(void)
    for (;;) {
       if (peek() == tEOF) {
          discard_global_arena();
+
+         if (release_late_binds())
+            return vlog_parse();
+
          return end_of_file();
+      }
+
+      if (replay_class == NULL && bind_scope == NULL && peek() == tID
+          && peek_ident_nth(1) == ident_new("bind") && peek_nth(2) == tID
+          && peek_nth(3) != tDOT && peek_nth(3) != tCOLON
+          && lookup_interface(peek_ident_nth(2)) == NULL
+          && lookup_vhdl_entity(peek_ident_nth(2)) == NULL) {
+         // The target may be declared later in the file
+         static const token_t stops[] = { tSEMI, tEOF };
+         cov_toks_t toks = cov_capture(stops, false);
+         consume(tSEMI);
+         APUSH(late_binds, toks);
+         APUSH(late_bind_scopes, NULL);
+         p_directive_list();
+         continue;
       }
 
       if (p_repeated_design_unit()) {
@@ -33373,9 +33429,18 @@ vlog_node_t vlog_parse(void)
       pending_bind_scopes.count--;
 
       make_new_arena();
+      bind_deferred = false;
       vlog_node_t b = bind_replay(toks, true);
-      free_token_texts(toks.t, toks.n);
-      free((tokenq_t *)toks.t);
+      if (bind_deferred) {
+         // Keep the tokens until the whole file has been read
+         APUSH(late_binds, toks);
+         APUSH(late_bind_scopes, bind_scope);
+         bind_deferred = false;
+      }
+      else {
+         free_token_texts(toks.t, toks.n);
+         free((tokenq_t *)toks.t);
+      }
       bind_scope = NULL;
       if (b != NULL)
          return b;
@@ -33402,8 +33467,11 @@ vlog_node_t vlog_parse(void)
 
    p_directive_list();
 
-   if (peek() == tEOF)
+   if (peek() == tEOF) {
+      if (release_late_binds())
+         return vlog_parse();
       return end_of_file();
+   }
 
    make_new_arena();
 
