@@ -15836,15 +15836,34 @@ static void p_list_of_variable_decl_assignments(vlog_node_t parent,
    } while (optional(tCOMMA));
 }
 
+typedef struct {
+   vlog_node_t found;
+   vlog_node_t inner[8];   // Iterators declared inside the initial value
+   int         ninner;
+} static_init_locals_t;
+
 static void static_init_local_cb(vlog_node_t v, void *ctx)
 {
+   static_init_locals_t *sl = ctx;
+
+   if (vlog_kind(v) == V_LOCAL_DECL) {
+      if (sl->ninner < ARRAY_LEN(sl->inner))
+         sl->inner[sl->ninner++] = v;
+      return;
+   }
+
    if (vlog_kind(v) != V_REF || !vlog_has_ref(v))
       return;
 
    switch (vlog_kind(vlog_ref(v))) {
-   case V_TF_PORT_DECL:
    case V_LOCAL_DECL:
-      *(vlog_node_t *)ctx = v;
+      for (int i = 0; i < sl->ninner; i++) {
+         if (sl->inner[i] == vlog_ref(v))
+            return;   // Declared by a with clause within the initial value
+      }
+      // Fall-through
+   case V_TF_PORT_DECL:
+      sl->found = v;
       break;
    default:
       break;
@@ -15915,9 +15934,10 @@ static void p_static_local_decls(vlog_node_t parent, vlog_node_t home,
          diag_emit(dg);
       }
 
-      vlog_node_t local = NULL;
+      static_init_locals_t sl = { .found = NULL, .ninner = 0 };
       if (vlog_has_value(d))
-         vlog_visit(vlog_value(d), static_init_local_cb, &local);
+         vlog_visit(vlog_value(d), static_init_local_cb, &sl);
+      vlog_node_t local = sl.found;
 
       if (local != NULL && vlog_kind(vlog_ref(local)) == V_TF_PORT_DECL
           && !proc_automatic) {

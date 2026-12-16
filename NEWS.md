@@ -5,6 +5,7 @@ forked: the upstream changes after 1.23.0 that are merged into nvc-sv, and the
 upstream releases up to 1.23.1.
 
 ## Unreleased
+- SystemVerilog: the initial value of a static variable in a subroutine may use an array method with a `with` clause, the iterator is not an automatic variable of the subroutine.
 - SystemVerilog: `@ (*` and `)` separated by a newline is the implicit event control `@(*)`.
 - SystemVerilog: a property case statement with only a default item is accepted.
 - SystemVerilog: `name::f()` in a class with a method called `name` finds the class or package `name`, the method no longer hides it.
